@@ -238,7 +238,7 @@
 	--warning-fill: color-mix(in srgb, var(--warning-soft) 85%, transparent);
 }
 
-:root[data-window-material] :is(input:focus, textarea:focus, select:focus, .font-picker:focus-within, .size-picker:focus-within, .editor-number:focus-within, .page-control:focus-within) {
+:root[data-window-material] :is(input:focus, textarea:focus, select:focus, .font-picker:focus-within, .size-picker:focus-within, .assistant-model-combo:focus-within, .editor-number:focus-within, .page-control:focus-within) {
 	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
 }
 
@@ -1034,6 +1034,7 @@ a:focus-visible {
 	height: var(--control-height);
 	border: 1px solid var(--line);
 	background: var(--control-fill);
+	overflow: hidden;
 }
 
 .font-picker #textFont,
@@ -1075,9 +1076,10 @@ a:focus-visible {
 	justify-content: center;
 	width: 20px;
 	min-width: 20px;
+	height: 100%;
 	padding: 0;
 	border: 0;
-	border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
+	border-radius: 0;
 	background: transparent;
 }
 
@@ -2502,6 +2504,7 @@ button:not(:disabled):hover {
 .form-row input[type="file"] {
 	padding: 0;
 	color: var(--text-muted);
+	overflow: hidden;
 }
 
 .form-row input[type="file"]::file-selector-button {
@@ -2510,7 +2513,7 @@ button:not(:disabled):hover {
 	padding: 0 8px;
 	border: 0;
 	border-right: 1px solid var(--line);
-	border-radius: calc(var(--radius-control) - 1px) 0 0 calc(var(--radius-control) - 1px);
+	border-radius: 0;
 	background: var(--panel-fill);
 	color: var(--text);
 	font: inherit;
@@ -3165,26 +3168,54 @@ body[data-hide-meta] .meta-panel {
 }
 
 .assistant-model-combo {
-	position: relative;
 	display: flex;
+	align-items: stretch;
 	flex: 1;
 	min-width: 0;
+	height: var(--control-height);
+	border: 1px solid var(--line);
+	border-radius: var(--radius-control);
+	background: var(--control-fill);
+	overflow: hidden;
 }
 
-.assistant-model-combo:has(> .assistant-model-toggle:not([hidden])) .assistant-model-input {
-	padding-right: 26px;
+.assistant-model-combo:focus-within {
+	border-color: var(--accent);
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
+}
+
+.assistant-model-combo:has(> .assistant-model-input:disabled) {
+	opacity: 0.48;
+}
+
+.assistant-model-combo > .assistant-model-input {
+	flex: 1;
+	width: 0;
+	min-width: 0;
+	height: 100%;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+}
+
+.assistant-model-combo > .assistant-model-input:focus {
+	border-color: transparent;
+	box-shadow: none;
+}
+
+.assistant-model-combo :is(.assistant-model-input, .assistant-model-toggle):disabled {
+	opacity: 1;
 }
 
 .assistant-model-combo .assistant-model-toggle:not([hidden]) {
-	position: absolute;
-	top: 1px;
-	right: 1px;
-	bottom: 1px;
+	flex: none;
 	width: 24px;
-	height: auto;
+	height: 100%;
 	padding: 0;
 	border: 0;
-	border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
+	border-radius: 0;
 	background: transparent;
 	color: var(--text);
 	display: inline-flex;
@@ -3200,7 +3231,7 @@ body[data-hide-meta] .meta-panel {
 	mask: var(--dropdown-arrow) center / contain no-repeat;
 }
 
-.assistant-model-combo .assistant-model-toggle:hover {
+.assistant-model-combo .assistant-model-toggle:not(:disabled):hover {
 	background: var(--hover-fill);
 }
 
