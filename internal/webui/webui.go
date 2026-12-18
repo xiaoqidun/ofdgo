@@ -2843,9 +2843,12 @@ func encodeResultBytes(result apiResult) []byte {
 // 返回: string 标准化RGB字符串
 func colorHexToRGB(raw string) string {
 	colorValue := strings.TrimSpace(raw)
-	if len(colorValue) == 7 && colorValue[0] == '#' {
-		if rgb, err := hex.DecodeString(colorValue[1:]); err == nil && len(rgb) == 3 {
-			return fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2])
+	if len(colorValue) > 0 && colorValue[0] == '#' {
+		hexStr := colorValue[1:]
+		if len(hexStr) == 6 || len(hexStr) == 8 {
+			if rgba, err := hex.DecodeString(hexStr); err == nil && len(rgba) >= 3 {
+				return fmt.Sprintf("%d %d %d", rgba[0], rgba[1], rgba[2])
+			}
 		}
 	}
 	return colorValue

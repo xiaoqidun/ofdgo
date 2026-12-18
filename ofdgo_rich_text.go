@@ -470,14 +470,8 @@ func (f TextFormat) validate() error {
 	}
 	for _, color := range []string{f.Color, f.Background} {
 		if color != "" {
-			values, err := creationNumbers(color, 3)
-			if err != nil {
-				return fmt.Errorf("rich text color requires three RGB components: %w", err)
-			}
-			for _, value := range values {
-				if value < 0 || value > 255 {
-					return fmt.Errorf("rich text RGB components must be between 0 and 255")
-				}
+			if err := validateRGBAColor(color); err != nil {
+				return fmt.Errorf("rich text %w", err)
 			}
 		}
 	}
@@ -802,7 +796,7 @@ func richTextObject(format TextFormat) TextObject {
 	if format.Bold {
 		weight = 700
 	}
-	return TextObject{Font: format.Font, Size: format.Size, Weight: weight, Italic: format.Italic, Fill: &fill, Stroke: &stroke, FillColor: &FillColor{Value: richColor(format.Color)}}
+	return TextObject{Font: format.Font, Size: format.Size, Weight: weight, Italic: format.Italic, Fill: &fill, Stroke: &stroke, FillColor: fillColorFromString(richColor(format.Color))}
 }
 
 // richColor 将空前景色转换为标准黑色
@@ -828,7 +822,7 @@ func richUnion(a, b Box) Box {
 // 返回: GraphicObject 路径图元
 func richRectangle(box Box, color string) GraphicObject {
 	fill, stroke := true, false
-	return GraphicObject{Type: "PathObject", PathObject: &PathObject{Boundary: editorBoxString(box), Fill: &fill, Stroke: &stroke, FillColor: &FillColor{Value: color}, AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H))}}
+	return GraphicObject{Type: "PathObject", PathObject: &PathObject{Boundary: editorBoxString(box), Fill: &fill, Stroke: &stroke, FillColor: fillColorFromString(color), AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H))}}
 }
 
 // LayoutRichText 生成局部坐标的标准文字和路径，不修改页面或编辑历史

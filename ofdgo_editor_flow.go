@@ -1128,7 +1128,7 @@ func (s *flowLayoutState) appendDivider(blk FlowBlock) error {
 			LineWidthSet:    true,
 			Stroke:          &stroke,
 			Fill:            &fill,
-			StrokeColor:     &StrokeColor{Value: color},
+			StrokeColor:     strokeColorFromString(color),
 			AbbreviatedData: fmt.Sprintf("M 0 %s L %s %s", ofdNumber(midY), ofdNumber(box.W), ofdNumber(midY)),
 		},
 	})
@@ -1904,7 +1904,11 @@ func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
 		}
 		sliceH := pad*2 + usedBodyH
 		startY := s.cursorY
-		bgID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: sliceH}, bgColor))
+		bgObj, err := s.flowFillRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: sliceH}, bgColor, c.Gradient)
+		if err != nil {
+			return err
+		}
+		bgID, err := s.editor.AddObject(s.curPage, bgObj)
 		if err != nil {
 			return err
 		}
@@ -2163,7 +2167,11 @@ func (s *flowLayoutState) appendCodeBlock(blk FlowBlock) error {
 		}
 		boxH := measured.pad*2 + headerH + usedBodyH
 		startY := s.cursorY
-		bgID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: boxH}, bgColor))
+		bgObj, err := s.flowFillRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: boxH}, bgColor, c.Gradient)
+		if err != nil {
+			return err
+		}
+		bgID, err := s.editor.AddObject(s.curPage, bgObj)
 		if err != nil {
 			return err
 		}
@@ -3076,7 +3084,7 @@ func (s *flowLayoutState) appendSVGBlock(blk FlowBlock) error {
 // 入参: col 单栏配置, colW 单栏总宽毫米
 // 返回: float64 生效内边距毫米, bool 是否启用卡片样式
 func columnCardPadding(col FlowColumn, colW float64) (float64, bool) {
-	if col.Background == "" && col.BorderColor == "" && col.BorderWidth <= 0 && col.Padding <= 0 {
+	if col.Background == "" && col.Gradient == nil && col.BorderColor == "" && col.BorderWidth <= 0 && col.Padding <= 0 {
 		return 0, false
 	}
 	pad := defaultFlowColumnPadding
@@ -3164,8 +3172,12 @@ func (s *flowLayoutState) appendColumnsBlock(blk FlowBlock) error {
 		pad, hasCard := columnCardPadding(col, widths[i])
 		if hasCard {
 			cardBox := Box{X: colX, Y: startY, W: widths[i], H: maxH}
-			if col.Background != "" {
-				bgID, err := s.editor.AddObject(s.curPage, richRectangle(cardBox, normalizeFlowColor(col.Background, defaultFlowCalloutBackground)))
+			if col.Background != "" || col.Gradient != nil {
+				bgObj, err := s.flowFillRectangle(cardBox, normalizeFlowColor(col.Background, defaultFlowCalloutBackground), col.Gradient)
+				if err != nil {
+					return err
+				}
+				bgID, err := s.editor.AddObject(s.curPage, bgObj)
 				if err != nil {
 					return err
 				}
@@ -3214,6 +3226,30 @@ func (s *flowLayoutState) appendColumnsBlock(blk FlowBlock) error {
 	return nil
 }
 
+// flowFillRectangle 构造支持纯色半透明或标准OFD线性/径向渐变的矩形背景路径对象
+// 入参: box 页面坐标矩形范围, bgColor 纯色回退值, grad 可选渐变定义
+// 返回: GraphicObject 路径图元, error 渐变构造错误
+func (s *flowLayoutState) flowFillRectangle(box Box, bgColor string, grad *Gradient) (GraphicObject, error) {
+	if grad == nil {
+		return richRectangle(box, bgColor), nil
+	}
+	fc, err := s.editor.GradientFillColor(Box{W: box.W, H: box.H}, *grad)
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	fill, stroke := true, false
+	return GraphicObject{
+		Type: "PathObject",
+		PathObject: &PathObject{
+			Boundary:        editorBoxString(box),
+			Fill:            &fill,
+			Stroke:          &stroke,
+			FillColor:       fc,
+			AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H)),
+		},
+	}, nil
+}
+
 // flowBorderRectangle 构造描边向内收敛的矩形边框路径对象
 // 入参: box 矩形毫米范围, strokeColor 描边颜色, lineWidth 线宽毫米
 // 返回: GraphicObject 标准路径对象
@@ -3230,7 +3266,7 @@ func flowBorderRectangle(box Box, strokeColor string, lineWidth float64) Graphic
 			LineWidthSet:    true,
 			Stroke:          &stroke,
 			Fill:            &fill,
-			StrokeColor:     &StrokeColor{Value: strokeColor},
+			StrokeColor:     strokeColorFromString(strokeColor),
 			AbbreviatedData: fmt.Sprintf("M %s %s L %s %s L %s %s L %s %s C", ofdNumber(x1), ofdNumber(y1), ofdNumber(x2), ofdNumber(y1), ofdNumber(x2), ofdNumber(y2), ofdNumber(x1), ofdNumber(y2)),
 		},
 	}

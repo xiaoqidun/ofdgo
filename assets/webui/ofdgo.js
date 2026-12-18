@@ -20374,7 +20374,7 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 		el.textColor.dataset.mixed = textColorMixed ? "1" : "";
 		el.textColorButton.title = selection && !text.color ? "字色不同" : "字色";
 		if (reset || el.textColor.disabled || document.activeElement !== el.textColor) {
-			el.textColor.value = textColorMixed ? "#010101" : text.color || textColorChoice;
+			el.textColor.value = textColorMixed ? "#010101" : (text.color || textColorChoice).slice(0, 7);
 		}
 		syncColorIndicator(el.textColor);
 	}

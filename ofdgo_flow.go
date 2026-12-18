@@ -214,25 +214,27 @@ type FlowSVG struct {
 	CaptionColor string  `json:"captionColor,omitempty"`
 }
 
-// FlowCallout 定义带左侧强调色条与浅底纹的提示或引用框排版模型
+// FlowCallout 定义带左侧强调色条与浅底纹或渐变的提示或引用框排版模型
 type FlowCallout struct {
 	Title       string    `json:"title,omitempty"`
 	Text        string    `json:"text,omitempty"`
 	Runs        []FlowRun `json:"runs,omitempty"`
 	BorderColor string    `json:"borderColor,omitempty"`
 	Background  string    `json:"background,omitempty"`
+	Gradient    *Gradient `json:"gradient,omitempty"`
 	AccentWidth float64   `json:"accentWidth,omitempty"`
 	Padding     float64   `json:"padding,omitempty"`
 }
 
-// FlowCode 定义带可选语言标签、左强调色条与浅底纹的流式代码块
+// FlowCode 定义带可选语言标签、左强调色条与浅底纹或渐变的流式代码块
 type FlowCode struct {
-	Language    string  `json:"language,omitempty"`
-	Code        string  `json:"code"`
-	BorderColor string  `json:"borderColor,omitempty"`
-	Background  string  `json:"background,omitempty"`
-	AccentWidth float64 `json:"accentWidth,omitempty"`
-	Padding     float64 `json:"padding,omitempty"`
+	Language    string    `json:"language,omitempty"`
+	Code        string    `json:"code"`
+	BorderColor string    `json:"borderColor,omitempty"`
+	Background  string    `json:"background,omitempty"`
+	Gradient    *Gradient `json:"gradient,omitempty"`
+	AccentWidth float64   `json:"accentWidth,omitempty"`
+	Padding     float64   `json:"padding,omitempty"`
 }
 
 // FlowTOCEntry 定义正文目录块中的单条目录项，Level从1开始，Page为从1开始的页码（0表示不显示页码）
@@ -260,10 +262,11 @@ type FlowHeading struct {
 	Y     float64 `json:"y,omitempty"`
 }
 
-// FlowColumn 定义并排多栏容器中的单栏宽度权重、可选卡片样式与子排版块序列
+// FlowColumn 定义并排多栏容器中的单栏宽度权重、可选卡片样式或渐变与子排版块序列
 type FlowColumn struct {
 	Width       float64     `json:"width,omitempty"`
 	Background  string      `json:"background,omitempty"`
+	Gradient    *Gradient   `json:"gradient,omitempty"`
 	BorderColor string      `json:"borderColor,omitempty"`
 	BorderWidth float64     `json:"borderWidth,omitempty"`
 	Padding     float64     `json:"padding,omitempty"`
@@ -627,6 +630,11 @@ func (c FlowCallout) Validate() error {
 			return err
 		}
 	}
+	if c.Gradient != nil {
+		if err := c.Gradient.Validate(); err != nil {
+			return fmt.Errorf("callout gradient: %w", err)
+		}
+	}
 	for _, run := range c.Runs {
 		if err := run.Validate(); err != nil {
 			return err
@@ -654,6 +662,11 @@ func (c FlowCode) Validate() error {
 	if c.Background != "" {
 		if _, err := normalizeHeaderFooterColor(c.Background); err != nil {
 			return err
+		}
+	}
+	if c.Gradient != nil {
+		if err := c.Gradient.Validate(); err != nil {
+			return fmt.Errorf("code gradient: %w", err)
 		}
 	}
 	return nil
@@ -699,6 +712,11 @@ func (col FlowColumn) validateDepth(depth int) error {
 	if col.Background != "" {
 		if _, err := normalizeHeaderFooterColor(col.Background); err != nil {
 			return fmt.Errorf("background: %w", err)
+		}
+	}
+	if col.Gradient != nil {
+		if err := col.Gradient.Validate(); err != nil {
+			return fmt.Errorf("gradient: %w", err)
 		}
 	}
 	if col.BorderColor != "" {

@@ -1446,14 +1446,8 @@ func validTableBorderScope(s TableBorderScope) bool {
 // 入参: value RGB颜色字符串
 // 返回: error 校验失败原因
 func validateTableColor(value string) error {
-	values, err := creationNumbers(value, 3)
-	if err != nil {
-		return fmt.Errorf("table color requires three RGB components: %w", err)
-	}
-	for _, component := range values {
-		if component < 0 || component > 255 {
-			return fmt.Errorf("table RGB components must be between 0 and 255")
-		}
+	if err := validateRGBAColor(value); err != nil {
+		return fmt.Errorf("table %w", err)
 	}
 	return nil
 }
@@ -3007,7 +3001,7 @@ func buildTableBorderObjects(table Table, colOffsets, rowOffsets []float64) ([]G
 			LineWidth:       b.Width,
 			LineWidthSet:    true,
 			Cap:             "Butt",
-			StrokeColor:     &StrokeColor{Value: b.Color},
+			StrokeColor:     strokeColorFromString(b.Color),
 			AbbreviatedData: fmt.Sprintf("M %s %s L %s %s", ofdNumber(x1-box.X), ofdNumber(y1-box.Y), ofdNumber(x2-box.X), ofdNumber(y2-box.Y)),
 		}
 		switch b.Style {

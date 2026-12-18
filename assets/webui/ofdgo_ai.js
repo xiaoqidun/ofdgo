@@ -43,8 +43,8 @@ const RICH_RUNS_SCHEMA = {
 			text: { type: "string" },
 			font: { type: "string" },
 			fontSize: { type: "number", description: "字号pt" },
-			color: { type: "string", description: "颜色#RRGGBB" },
-			background: { type: "string", description: "底纹#RRGGBB" },
+			color: { type: "string", description: "颜色#RRGGBB或带透明度#RRGGBBAA" },
+			background: { type: "string", description: "底纹#RRGGBB或带透明度#RRGGBBAA" },
 			bold: { type: "boolean" },
 			italic: { type: "boolean" },
 			underline: { type: "boolean" },
@@ -61,6 +61,27 @@ const RICH_RUNS_SCHEMA = {
 		},
 		required: ["text"],
 	},
+};
+const GRADIENT_SCHEMA = {
+	type: "object",
+	description: "标准OFD矢量渐变（支持linear线性与radial径向及色标透明度）",
+	properties: {
+		type: { type: "string", enum: ["linear", "radial"], description: "渐变类型，默认linear" },
+		angle: { type: "number", description: "linear角度（度），0为左到右，90为上到下，默认0" },
+		stops: {
+			type: "array",
+			description: "至少2个色标，按offset(0-1)排列",
+			items: {
+				type: "object",
+				properties: {
+					offset: { type: "number", description: "位置0至1" },
+					color: { type: "string", description: "颜色#RRGGBB或#RRGGBBAA" },
+				},
+				required: ["offset", "color"],
+			},
+		},
+	},
+	required: ["stops"],
 };
 const unsupportedVision = new Set();
 const unsupportedMultimodalToolOutput = new Set();
@@ -106,9 +127,9 @@ const AI_PROMPTS = {
 	},
 	buildSystemPrompt(visionEnabled, summary = "") {
 		const rules = [
-			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB；文档正文、标题、列表与表格严禁输出Emoji或非标准装饰符号（如✅、✓、★、🚀、🔹），一律使用标准中英文字符与标点以免触发字体缺字错误。",
+			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色支持#RRGGBB或带透明度的#RRGGBBAA（如#087f6d80）；文档正文、标题、列表与表格严禁输出Emoji或非标准装饰符号（如✅、✓、★、🚀、🔹），一律使用标准中英文字符与标点以免触发字体缺字错误。",
 			"新建与原地修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接原地修改，否则先查询对象，文本被截断或需精修局部runs格式时调get_object_detail，修改外部PDF/OFD散行段落优先用edit_paragraph原地聚合改稿并自动顺延，表格用manage_table，电子发票用manage_invoice，批注水印用manage_annotations，避免删除重建。",
-			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页排版（支持多级标题同步左侧大纲autoOutline、前置自动收敛且默认可点击的toc正文目录、sectionBreak分节独立纸张与眉脚、{heading}/{heading1}/{author}动态章节页眉、code代码块、nodes多级嵌套列表、callout长框自动跨页、行内link链接、多级复合表头headerRows与autoColWidths自适应列宽续表、原生矢量svg块、image贴图与columns卡片分栏）；封面、海报或自由定位组合insert_shape、insert_svg、insert_image与insert_text，多对象排布用layout_objects。",
+			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页排版（支持多级标题同步左侧大纲autoOutline、前置自动收敛且默认可点击的toc正文目录、sectionBreak分节独立纸张与眉脚、{heading}/{heading1}/{author}动态章节页眉、code代码块、nodes多级嵌套列表、callout/code/columns卡片半透明与gradient线性/径向渐变、行内link链接、多级复合表头headerRows与autoColWidths自适应列宽续表、原生矢量svg块、image贴图）；封面、海报或自由定位组合insert_shape（原生支持opacity透明度与fillGradient/strokeGradient线性/径向渐变）、insert_svg、insert_image与insert_text，多对象排布用layout_objects。",
 			"长文档续排：撰写多页长文或书稿时按章节连续分批调用append_flow_content，紧接上一批须同时传入返回的startPage=endPage与startY=cursorY（另起新页用pageBreak或sectionBreak），已有眉脚会自动刷新总页数，直至全部内容完整交付，勿省略或中途停手。",
 			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/clipPath/marker且无外链的SVG（优先直接编译为OFD原生矢量图元，清晰缩放且文字可检索）；用户贴图（imageRef）与文档已有图片（resourceID）均可用于insert_image或流式image块。",
 			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页（inspect_page_image既可自适应高清截整页，也可传objectID或resourceID提取单张原图查看细节），一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
@@ -1055,6 +1076,30 @@ function resolveMoveInsertSlot(range, targetPage, pageCount) {
 	return pageCount;
 }
 
+function normalizeGradientInput(raw) {
+	if (!raw || typeof raw !== "object") return null;
+	const rawStops = Array.isArray(raw.stops) ? raw.stops : [];
+	const stops = [];
+	for (const s of rawStops) {
+		if (!s || typeof s !== "object") continue;
+		const color = String(s.color || "").trim();
+		const offset = Number(s.offset);
+		if (!color || !Number.isFinite(offset)) continue;
+		stops.push({ offset: Math.max(0, Math.min(1, offset)), color });
+	}
+	if (stops.length < 2) return null;
+	const type = String(raw.type || "linear").toLowerCase() === "radial" ? "radial" : "linear";
+	const angle = Number.isFinite(Number(raw.angle)) ? Number(raw.angle) : 0;
+	return { type, angle, stops };
+}
+
+function parseHexAlpha(raw) {
+	const s = String(raw || "").trim();
+	if (/^#[0-9a-f]{8}$/i.test(s)) return parseInt(s.slice(7, 9), 16);
+	if (/^#[0-9a-f]{4}$/i.test(s)) return parseInt(s[4] + s[4], 16);
+	return null;
+}
+
 async function normalizeFlowRunsInput(rawRuns, bindFont) {
 	const out = [];
 	for (const r of Array.isArray(rawRuns) ? rawRuns : []) {
@@ -1929,25 +1974,27 @@ const AI_TOOLS = [
 							},
 							callout: {
 								type: "object",
-								description: "提示或引用框规范（超长内容自动跨页续排）",
+								description: "提示或引用框规范（超长内容自动跨页续排，支持半透明色与矢量渐变底纹）",
 								properties: {
 									title: { type: "string" },
 									text: { type: "string" },
 									runs: RICH_RUNS_SCHEMA,
-									borderColor: { type: "string" },
-									background: { type: "string" },
+									borderColor: { type: "string", description: "颜色#RRGGBB或#RRGGBBAA" },
+									background: { type: "string", description: "底纹#RRGGBB或#RRGGBBAA" },
+									gradient: GRADIENT_SCHEMA,
 									accentWidth: { type: "number" },
 									padding: { type: "number" },
 								},
 							},
 							code: {
 								type: "object",
-								description: "等宽底纹代码块规范（支持语言标签与长代码按行跨页续排）",
+								description: "等宽底纹代码块规范（支持语言标签、渐变/半透明底纹与长代码按行跨页续排）",
 								properties: {
 									language: { type: "string" },
 									code: { type: "string" },
-									borderColor: { type: "string" },
-									background: { type: "string" },
+									borderColor: { type: "string", description: "颜色#RRGGBB或#RRGGBBAA" },
+									background: { type: "string", description: "底纹#RRGGBB或#RRGGBBAA" },
+									gradient: GRADIENT_SCHEMA,
 									accentWidth: { type: "number" },
 									padding: { type: "number" },
 								},
@@ -1982,8 +2029,9 @@ const AI_TOOLS = [
 									type: "object",
 									properties: {
 										width: { type: "number" },
-										background: { type: "string", description: "卡片底纹#RRGGBB" },
-										borderColor: { type: "string", description: "卡片边框色#RRGGBB" },
+										background: { type: "string", description: "卡片底纹#RRGGBB或#RRGGBBAA" },
+										gradient: GRADIENT_SCHEMA,
+										borderColor: { type: "string", description: "卡片边框色#RRGGBB或#RRGGBBAA" },
 										borderWidth: { type: "number", description: "卡片边框线宽mm" },
 										padding: { type: "number", description: "卡片内边距mm" },
 										blocks: { type: "array", items: { type: "object" } },
@@ -2166,6 +2214,8 @@ const AI_TOOLS = [
 						accentWidth: nonNeg(cSrc.accentWidth),
 						padding: nonNeg(cSrc.padding),
 					};
+					const grad = normalizeGradientInput(cSrc.gradient);
+					if (grad) callout.gradient = grad;
 					if (Array.isArray(cSrc.runs) && cSrc.runs.length) callout.runs = await normalizeFlowRunsInput(cSrc.runs, bindFont);
 					blk.callout = callout;
 				}
@@ -2179,6 +2229,8 @@ const AI_TOOLS = [
 						accentWidth: nonNeg(cSrc.accentWidth),
 						padding: nonNeg(cSrc.padding),
 					};
+					const grad = normalizeGradientInput(cSrc.gradient);
+					if (grad) blk.code.gradient = grad;
 				}
 				if (blkType === "toc") {
 					const tSrc = rawBlk.toc && typeof rawBlk.toc === "object" ? rawBlk.toc : rawBlk;
@@ -2207,6 +2259,8 @@ const AI_TOOLS = [
 						}
 						const colSpec = { width: nonNeg(col?.width), blocks: colBlocks };
 						if (col?.background) colSpec.background = String(col.background);
+						const colGrad = normalizeGradientInput(col?.gradient);
+						if (colGrad) colSpec.gradient = colGrad;
 						if (col?.borderColor) colSpec.borderColor = String(col.borderColor);
 						if (nonNeg(col?.borderWidth)) colSpec.borderWidth = nonNeg(col.borderWidth);
 						if (nonNeg(col?.padding)) colSpec.padding = nonNeg(col.padding);
@@ -2317,7 +2371,7 @@ const AI_TOOLS = [
 				runs: RICH_RUNS_SCHEMA,
 				font: { type: "string" },
 				fontSize: { type: "number", description: "字号pt，默认12" },
-				color: { type: "string", description: "颜色#RRGGBB" },
+				color: { type: "string", description: "颜色#RRGGBB或#RRGGBBAA" },
 				bold: { type: "boolean" },
 				italic: { type: "boolean" },
 				underline: { type: "boolean" },
@@ -2507,12 +2561,12 @@ const AI_TOOLS = [
 				keepTotalWidth: { type: "boolean", description: "resize_col时是否保持表格总宽不变" },
 				preset: { type: "string", enum: ["grid", "three-line", "zebra", "plain"] },
 				header: { type: "boolean", description: "preset是否将首行作为表头，默认true" },
-				background: { type: "string", description: "单元格底纹#RRGGBB" },
+				background: { type: "string", description: "单元格底纹#RRGGBB或#RRGGBBAA" },
 				valign: { type: "string", enum: ["top", "middle", "bottom"] },
 				borderScope: { type: "string", enum: ["all", "outer", "inner", "top", "bottom", "left", "right", "none", "three-line"] },
 				borderStyle: { type: "string", enum: ["none", "solid", "dashed", "dotted"] },
 				borderWidth: { type: "number", description: "边框线宽mm" },
-				borderColor: { type: "string", description: "边框颜色#RRGGBB" },
+				borderColor: { type: "string", description: "边框颜色#RRGGBB或#RRGGBBAA" },
 				font: { type: "string" },
 				fontSize: { type: "number", description: "字号pt" },
 				color: { type: "string" },
@@ -2682,7 +2736,7 @@ const AI_TOOLS = [
 	{
 		name: "insert_shape",
 		label: () => "插入图形",
-		description: "在指定页插入矢量图形（直线/箭头/双箭头/矩形/椭圆）。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；rectangle/ellipse为左上角坐标与宽高。",
+		description: "在指定页插入矢量图形（直线/箭头/双箭头/矩形/椭圆），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；rectangle/ellipse为左上角坐标与宽高。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2692,15 +2746,19 @@ const AI_TOOLS = [
 				y: { type: "number", description: "起点或左上角Y坐标mm（支持0）" },
 				w: { type: "number", description: "宽度或水平位移mm（竖直线传0）" },
 				h: { type: "number", description: "高度或垂直位移mm（水平线传0）" },
-				fill: { type: "boolean", description: "是否填充" },
-				fillColor: { type: "string", description: "填充色#RRGGBB" },
+				fill: { type: "boolean", description: "是否填充（提供fillGradient时默认true）" },
+				fillColor: { type: "string", description: "填充色#RRGGBB或#RRGGBBAA" },
+				fillGradient: GRADIENT_SCHEMA,
 				stroke: { type: "boolean", description: "是否描边，默认true" },
-				strokeColor: { type: "string", description: "描边色#RRGGBB" },
+				strokeColor: { type: "string", description: "描边色#RRGGBB或#RRGGBBAA" },
+				strokeGradient: GRADIENT_SCHEMA,
 				lineWidth: { type: "number", description: "线宽mm，默认0.5" },
+				opacity: { type: "number", description: "整体不透明度0至1（默认1）" },
 			},
 			required: ["shape", "x", "y", "w", "h"],
 		},
 		async run(ctx, args) {
+			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
@@ -2717,12 +2775,22 @@ const AI_TOOLS = [
 				w = Math.max(0.2, w);
 				h = Math.max(0.2, h);
 			}
-			const fill = isLine ? false : Boolean(args.fill);
+			const fillGradient = isLine ? null : normalizeGradientInput(args.fillGradient);
+			const strokeGradient = normalizeGradientInput(args.strokeGradient);
+			const fill = isLine ? false : (typeof args.fill === "boolean" ? args.fill : Boolean(fillGradient));
 			const stroke = args.stroke !== false;
-			const ok = await ctx.changeDocument(
-				"ofdgoInsertShape", pageIdx, shape, x, y, w, h,
-				fill, args.fillColor || "#e2f0ed", stroke, args.strokeColor || "#087f6d", Number(args.lineWidth) || 0.5
-			);
+			const extra = {};
+			if (args.opacity !== undefined && Number.isFinite(Number(args.opacity))) {
+				extra.opacity = Math.max(0, Math.min(1, Number(args.opacity)));
+			}
+			if (fillGradient) extra.fillGradient = fillGradient;
+			if (strokeGradient) extra.strokeGradient = strokeGradient;
+			const shapeArgs = [
+				pageIdx, shape, x, y, w, h,
+				fill, args.fillColor || "#e2f0ed", stroke, args.strokeColor || "#087f6d", Number(args.lineWidth) || 0.5,
+			];
+			if (Object.keys(extra).length) shapeArgs.push(JSON.stringify(extra));
+			const ok = await ctx.changeDocument("ofdgoInsertShape", ...shapeArgs);
 			if (!ok) throw new Error("插入图形失败");
 			const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 			await ctx.navigatePage(pageIdx);
@@ -2753,7 +2821,9 @@ const AI_TOOLS = [
 				h: { type: "number", description: "add时高度mm" },
 				remark: { type: "string", description: "add或update的批注说明文字" },
 				creator: { type: "string", description: "可选作者名，默认OFDGo" },
-				color: { type: "string", description: "add时颜色#RRGGBB" },
+				color: { type: "string", description: "add时颜色#RRGGBB或#RRGGBBAA" },
+				opacity: { type: "number", description: "add时可选不透明度0至1（高亮默认约0.43）" },
+				alpha: { type: "integer", description: "add时可选不透明度0至255（与opacity二选一）" },
 			},
 			required: ["action"],
 		},
@@ -2788,6 +2858,15 @@ const AI_TOOLS = [
 			if (act === "add") {
 				const pageIdx = clampPage(args.page, now.doc?.pageCount, now.pageIndex + 1) - 1;
 				const isHighlight = args.kind === "highlight";
+				let alpha = isHighlight ? 110 : 255;
+				if (args.alpha !== undefined && Number.isFinite(Number(args.alpha))) {
+					alpha = Math.max(0, Math.min(255, Math.round(Number(args.alpha))));
+				} else if (args.opacity !== undefined && Number.isFinite(Number(args.opacity))) {
+					alpha = Math.max(0, Math.min(255, Math.round(Number(args.opacity) * 255)));
+				} else {
+					const parsedA = parseHexAlpha(args.color);
+					if (parsedA !== null) alpha = parsedA;
+				}
 				const payload = {
 					kind: isHighlight ? "highlight" : "note",
 					pages: String(pageIdx + 1),
@@ -2796,7 +2875,7 @@ const AI_TOOLS = [
 					width: Math.max(4, Number(args.w ?? args.width) || 30),
 					height: Math.max(4, Number(args.h ?? args.height) || 8),
 					color: args.color || (isHighlight ? "#fde047" : "#0f766e"),
-					alpha: isHighlight ? 110 : 255,
+					alpha,
 					text: String(args.remark || ""),
 					creator: String(args.creator || "OFDGo"),
 				};
@@ -3131,7 +3210,7 @@ const AI_TOOLS = [
 	{
 		name: "update_object",
 		label: () => "修改对象",
-		description: "全能原地修改已有对象（无需删除重建）：支持富文本与普通文字改内容/runs混排/字体/字号/颜色/粗斜/下划线/对齐/行距/框宽，图形改填充/描边/线宽/透明度，图片改适配/裁剪，及任意对象的绝对定位(x,y)/缩放(width,height)/平移(dx,dy)/旋转(angle)/层级(order)/多对象对齐(alignObjects)/等距分布(distribute)。富文本改宽请用frameWidth（高度由内容与行距自动决定，勿传height拉伸）。",
+		description: "全能原地修改已有对象（无需删除重建）：支持富文本与普通文字改内容/runs混排/字体/字号/颜色(#RRGGBB或#RRGGBBAA)/粗斜/下划线/对齐/行距/框宽，图形改填充/描边/线宽/线性或径向渐变(fillGradient/strokeGradient)/透明度(opacity)，图片改适配/裁剪，及任意对象的绝对定位(x,y)/缩放(width,height)/平移(dx,dy)/旋转(angle)/层级(order)/多对象对齐(alignObjects)/等距分布(distribute)。富文本改宽请用frameWidth（高度由内容与行距自动决定，勿传height拉伸）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -3153,9 +3232,11 @@ const AI_TOOLS = [
 				frameWidth: { type: "number", description: "富文本框宽度mm（富文本改宽专用）" },
 				shiftFollowing: { type: "boolean", description: "富文本内容增减导致高度变化时是否自动顺延同栏下方内容防叠字，默认true" },
 				fill: { type: "boolean", description: "图形是否填充" },
-				fillColor: { type: "string", description: "图形填充色#RRGGBB" },
+				fillColor: { type: "string", description: "图形填充色#RRGGBB或#RRGGBBAA" },
+				fillGradient: GRADIENT_SCHEMA,
 				stroke: { type: "boolean", description: "图形是否描边" },
-				strokeColor: { type: "string", description: "图形描边色#RRGGBB" },
+				strokeColor: { type: "string", description: "图形描边色#RRGGBB或#RRGGBBAA" },
+				strokeGradient: GRADIENT_SCHEMA,
 				lineWidth: { type: "number", description: "图形线宽mm" },
 				opacity: { type: "number", description: "对象不透明度0至1" },
 				x: { type: "number", description: "目标绝对X坐标mm" },
@@ -3301,16 +3382,24 @@ const AI_TOOLS = [
 					}
 				}
 			}
-			const hasPathStyle = typeof args.fill === "boolean" || args.fillColor !== undefined || typeof args.stroke === "boolean" || args.strokeColor !== undefined || args.lineWidth !== undefined;
+			const fillGradient = normalizeGradientInput(args.fillGradient);
+			const strokeGradient = normalizeGradientInput(args.strokeGradient);
+			const hasPathStyle = typeof args.fill === "boolean" || args.fillColor !== undefined || Boolean(fillGradient)
+				|| typeof args.stroke === "boolean" || args.strokeColor !== undefined || Boolean(strokeGradient) || args.lineWidth !== undefined;
 			if (hasPathStyle) {
-				const ok = await ctx.changeDocument(
-					"ofdgoUpdatePathStyle", pageIdx, hitIDs,
-					typeof args.fill === "boolean" ? args.fill : null,
+				const pathExtra = {};
+				if (fillGradient) pathExtra.fillGradient = fillGradient;
+				if (strokeGradient) pathExtra.strokeGradient = strokeGradient;
+				const pathArgs = [
+					pageIdx, hitIDs,
+					typeof args.fill === "boolean" ? args.fill : (fillGradient ? true : null),
 					args.fillColor !== undefined ? String(args.fillColor) : null,
-					typeof args.stroke === "boolean" ? args.stroke : null,
+					typeof args.stroke === "boolean" ? args.stroke : (strokeGradient ? true : null),
 					args.strokeColor !== undefined ? String(args.strokeColor) : null,
-					args.lineWidth !== undefined ? Number(args.lineWidth) : null
-				);
+					args.lineWidth !== undefined ? Number(args.lineWidth) : null,
+				];
+				if (Object.keys(pathExtra).length) pathArgs.push(JSON.stringify(pathExtra));
+				const ok = await ctx.changeDocument("ofdgoUpdatePathStyle", ...pathArgs);
 				if (!ok) throw new Error("修改图形样式失败");
 				changed = true;
 			}

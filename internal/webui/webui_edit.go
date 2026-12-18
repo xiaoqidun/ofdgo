@@ -73,6 +73,14 @@ type flowContentActionInfo struct {
 	SelectedIDs []string         `json:"selectedIDs,omitempty"`
 }
 
+// pathExtraStyle 描述图形插入与样式更新时的可选透明度及线性/径向渐变扩展参数
+type pathExtraStyle struct {
+	Opacity        *float64        `json:"opacity"`
+	Alpha          *int            `json:"alpha"`
+	FillGradient   *ofdgo.Gradient `json:"fillGradient"`
+	StrokeGradient *ofdgo.Gradient `json:"strokeGradient"`
+}
+
 // webuiBoxString 将矩形格式化为无科学计数法的OFD边界字符串
 // 入参: box 矩形范围
 // 返回: string 边界文本
@@ -199,14 +207,61 @@ func parseBrowserRGB(value string) (string, error) {
 	if value == "" {
 		return "", nil
 	}
-	if len(value) != 7 || value[0] != '#' {
+	if len(value) == 0 || value[0] != '#' {
 		return "", fmt.Errorf("invalid RGB color %q", value)
 	}
-	rgb, err := hex.DecodeString(value[1:])
+	hexStr := value[1:]
+	switch len(hexStr) {
+	case 3:
+		hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2]})
+	case 4:
+		hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2], hexStr[3], hexStr[3]})
+	case 6, 8:
+	default:
+		return "", fmt.Errorf("invalid RGB color %q", value)
+	}
+	rgba, err := hex.DecodeString(hexStr)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d %d %d", rgb[0], rgb[1], rgb[2]), nil
+	if len(rgba) == 4 && rgba[3] < 255 {
+		return fmt.Sprintf("%d %d %d %d", rgba[0], rgba[1], rgba[2], rgba[3]), nil
+	}
+	return fmt.Sprintf("%d %d %d", rgba[0], rgba[1], rgba[2]), nil
+}
+
+// parsePathExtraStyle 解析以JSON对象文本传入的路径扩展样式
+// 入参: raw 浏览器传入的可选扩展样式JSON字符串
+// 返回: pathExtraStyle 解析结果, bool 是否传入有效扩展样式, error 格式或取值错误
+func parsePathExtraStyle(raw platformValue) (pathExtraStyle, bool, error) {
+	trimmed := strings.TrimSpace(optionalString(raw))
+	if !strings.HasPrefix(trimmed, "{") {
+		return pathExtraStyle{}, false, nil
+	}
+	var out pathExtraStyle
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return pathExtraStyle{}, false, fmt.Errorf("invalid path extra style: %w", err)
+	}
+	if out.Opacity == nil && out.Alpha == nil && out.FillGradient == nil && out.StrokeGradient == nil {
+		return pathExtraStyle{}, false, nil
+	}
+	if out.Opacity != nil && (math.IsNaN(*out.Opacity) || math.IsInf(*out.Opacity, 0) || *out.Opacity < 0 || *out.Opacity > 1) {
+		return pathExtraStyle{}, false, fmt.Errorf("path opacity must be between 0 and 1")
+	}
+	if out.Alpha != nil && (*out.Alpha < 0 || *out.Alpha > 255) {
+		return pathExtraStyle{}, false, fmt.Errorf("path alpha must be between 0 and 255")
+	}
+	if out.FillGradient != nil {
+		if err := out.FillGradient.Validate(); err != nil {
+			return pathExtraStyle{}, false, err
+		}
+	}
+	if out.StrokeGradient != nil {
+		if err := out.StrokeGradient.Validate(); err != nil {
+			return pathExtraStyle{}, false, err
+		}
+	}
+	return out, true, nil
 }
 
 // parseRawTableBorderSide 将浏览器单边边框参数转换为核心引擎结构
@@ -4329,8 +4384,10 @@ func (e *businessEngine) browserRichText(value ofdgo.RichText) map[string]any {
 // 入参: value RGB分量
 // 返回: string 十六进制颜色
 func (e *businessEngine) richTextColorHex(value string) string {
-	var r, g, b int
-	fmt.Sscan(value, &r, &g, &b)
+	var r, g, b, a int
+	if n, _ := fmt.Sscan(value, &r, &g, &b, &a); n == 4 && a >= 0 && a < 255 {
+		return fmt.Sprintf("#%02x%02x%02x%02x", r, g, b, a)
+	}
 	return fmt.Sprintf("#%02x%02x%02x", r, g, b)
 }
 
@@ -7297,18 +7354,35 @@ func (e *businessEngine) syncEditorBackends(editor *ofdgo.Editor, backends ofdgo
 // 入参: fill 颜色, value 十六进制色值
 // 返回: error 错误信息
 func (e *businessEngine) setEditorColor(fill *ofdgo.FillColor, value string) error {
-	if len(value) != 7 || value[0] != '#' {
+	if len(value) == 0 || value[0] != '#' {
 		return fmt.Errorf("invalid RGB color %q", value)
 	}
-	rgb, err := hex.DecodeString(value[1:])
+	hexStr := value[1:]
+	switch len(hexStr) {
+	case 3:
+		hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2]})
+	case 4:
+		hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2], hexStr[3], hexStr[3]})
+	case 6, 8:
+	default:
+		return fmt.Errorf("invalid RGB color %q", value)
+	}
+	rgba, err := hex.DecodeString(hexStr)
 	if err != nil {
 		return err
 	}
-	converted, err := e.currentEditor.RGBColor(color.NRGBA{R: rgb[0], G: rgb[1], B: rgb[2], A: 255})
+	alphaVal := uint8(255)
+	hasExplicitAlpha := len(rgba) == 4
+	if hasExplicitAlpha {
+		alphaVal = rgba[3]
+	}
+	converted, err := e.currentEditor.RGBColor(color.NRGBA{R: rgba[0], G: rgba[1], B: rgba[2], A: alphaVal})
 	if err != nil {
 		return err
 	}
-	converted.Alpha = fill.Alpha
+	if !hasExplicitAlpha {
+		converted.Alpha = fill.Alpha
+	}
 	*fill = *converted
 	return nil
 }
@@ -7369,24 +7443,45 @@ func (e *businessEngine) pathStyleFromJS(args []platformValue) (ofdgo.PathStyle,
 	return style, nil
 }
 
-// setPathStyle 应用图形填充、描边和线宽
-// 入参: object 路径对象, args 填充开关及色值、描边开关及色值、线宽，null保持原值
-// 返回: error 错误信息
-func (e *businessEngine) setPathStyle(object *ofdgo.PathObject, args []platformValue) error {
-	style, err := e.pathStyleFromJS(args)
-	if err != nil {
-		return err
+// applyPathExtraStyle 将可选透明度与局部盒渐变合入路径样式增量
+// 入参: style 目标样式增量指针, extra 扩展样式, localBox 路径局部坐标盒
+// 返回: error 渐变构造错误
+func (e *businessEngine) applyPathExtraStyle(style *ofdgo.PathStyle, extra pathExtraStyle, localBox ofdgo.Box) error {
+	if extra.Alpha != nil {
+		a := *extra.Alpha
+		style.Alpha = &a
+	} else if extra.Opacity != nil {
+		a := int(math.Round(*extra.Opacity * 255))
+		style.Alpha = &a
 	}
-	updated, err := ofdgo.StylePath(*object, style)
-	if err != nil {
-		return err
+	if extra.FillGradient != nil {
+		fc, err := e.currentEditor.GradientFillColor(localBox, *extra.FillGradient)
+		if err != nil {
+			return err
+		}
+		style.FillColor = fc
+		if style.Fill == nil {
+			t := true
+			style.Fill = &t
+		}
 	}
-	*object = updated
+	if extra.StrokeGradient != nil {
+		fc, err := e.currentEditor.GradientFillColor(localBox, *extra.StrokeGradient)
+		if err != nil {
+			return err
+		}
+		sc := ofdgo.StrokeColor(*fc)
+		style.StrokeColor = &sc
+		if style.Stroke == nil {
+			t := true
+			style.Stroke = &t
+		}
+	}
 	return nil
 }
 
-// insertShape 创建标准路径图形
-// 入参: args 页码、图形类型、范围和绘制样式
+// insertShape 创建标准路径图形，支持可选透明度与线性/径向渐变扩展样式
+// 入参: args 页码、图形类型、范围、绘制样式及可选扩展样式与父容器路径
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 	if err := e.requireActiveEditor(); err != nil {
@@ -7401,22 +7496,90 @@ func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := e.setPathStyle(&path, args[6:]); err != nil {
+	style, err := e.pathStyleFromJS(args[6:])
+	if err != nil {
 		return nil, err
 	}
-	return e.insertEditorObject(page, ofdgo.GraphicObject{Type: "PathObject", PathObject: &path}, args[11:])
+	scopeArgs := args[11:]
+	if len(args) > 11 {
+		extra, hasExtra, extraErr := parsePathExtraStyle(args[11])
+		if extraErr != nil {
+			return nil, extraErr
+		}
+		if hasExtra {
+			localBox := ofdgo.Box{W: max(0.01, math.Abs(box.W)), H: max(0.01, math.Abs(box.H))}
+			if b, bErr := ofdgo.ParseBox(path.Boundary); bErr == nil && b.W > 0 && b.H > 0 {
+				localBox = ofdgo.Box{W: b.W, H: b.H}
+			}
+			if err := e.applyPathExtraStyle(&style, extra, localBox); err != nil {
+				return nil, err
+			}
+			scopeArgs = args[12:]
+		}
+	}
+	updated, err := ofdgo.StylePath(path, style)
+	if err != nil {
+		return nil, err
+	}
+	return e.insertEditorObject(page, ofdgo.GraphicObject{Type: "PathObject", PathObject: &updated}, scopeArgs)
 }
 
-// updatePathStyle 原子更新选中路径的绘制样式，保留未修改属性
-// 入参: args 页码、对象标识列表和绘制样式
+// updatePathStyle 原子更新选中路径的绘制样式，支持可选透明度与按对象局部盒生成的渐变，保留未修改属性
+// 入参: args 页码、对象标识列表、绘制样式及可选扩展样式
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) updatePathStyle(args []platformValue) (any, error) {
 	return e.changeObjects(func() error {
+		page := args[0].Int()
+		ids := e.stringsFromJS(args[1])
 		style, err := e.pathStyleFromJS(args[2:])
 		if err != nil {
 			return err
 		}
-		return e.currentEditor.UpdatePathStyle(args[0].Int(), e.stringsFromJS(args[1]), style)
+		if len(args) > 7 {
+			extra, hasExtra, extraErr := parsePathExtraStyle(args[7])
+			if extraErr != nil {
+				return extraErr
+			}
+			if hasExtra {
+				if extra.FillGradient == nil && extra.StrokeGradient == nil {
+					if err := e.applyPathExtraStyle(&style, extra, ofdgo.Box{W: 1, H: 1}); err != nil {
+						return err
+					}
+					return e.currentEditor.UpdatePathStyle(page, ids, style)
+				}
+				pageContent, pageErr := e.currentEditor.Page(page)
+				if pageErr != nil {
+					return pageErr
+				}
+				boxByID := make(map[string]ofdgo.Box, len(ids))
+				for _, layer := range pageContent.Content.Layer {
+					for _, obj := range layer.Objects {
+						if obj.Type == "PathObject" && obj.PathObject != nil {
+							if b, bErr := ofdgo.ParseBox(obj.PathObject.Boundary); bErr == nil && b.W > 0 && b.H > 0 {
+								boxByID[obj.PathObject.ID] = ofdgo.Box{W: b.W, H: b.H}
+							}
+						}
+					}
+				}
+				return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+					for _, id := range ids {
+						localBox, ok := boxByID[id]
+						if !ok {
+							localBox = ofdgo.Box{W: 100, H: 100}
+						}
+						itemStyle := style
+						if err := e.applyPathExtraStyle(&itemStyle, extra, localBox); err != nil {
+							return err
+						}
+						if err := editor.UpdatePathStyle(page, []string{id}, itemStyle); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+		}
+		return e.currentEditor.UpdatePathStyle(page, ids, style)
 	})
 }
 

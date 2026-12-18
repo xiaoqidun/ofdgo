@@ -16,15 +16,31 @@ package ofdgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"image/color"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
+
+// GradientStop 定义渐变色标偏移与颜色（支持#RGB/#RGBA/#RRGGBB/#RRGGBBAA或OFD RGB/RGBA）
+type GradientStop struct {
+	Offset float64 `json:"offset"`
+	Color  string  `json:"color"`
+}
+
+// Gradient 定义线性或径向标准OFD矢量渐变填充，支持角度与色标透明度
+type Gradient struct {
+	Type  string         `json:"type,omitempty"`
+	Angle float64        `json:"angle,omitempty"`
+	Stops []GradientStop `json:"stops"`
+}
 
 // PatternStyle 图案尺寸、步进和变换增量，nil字段保持原值，单位为毫米
 type PatternStyle struct {
@@ -42,6 +58,107 @@ type editorValidation struct {
 	composites map[string]bool
 	vectors    map[string]bool
 	paths      map[string]bool
+}
+
+// parseColorRGBA 解析#RGB/#RGBA/#RRGGBB/#RRGGBBAA或OFD RGB/RGBA空格色值为非预乘RGBA
+// 入参: raw 原始颜色文本
+// 返回: color.NRGBA 非预乘颜色, bool 是否解析成功
+func parseColorRGBA(raw string) (color.NRGBA, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return color.NRGBA{}, false
+	}
+	if strings.HasPrefix(s, "#") {
+		hexStr := s[1:]
+		switch len(hexStr) {
+		case 3:
+			hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2], 'f', 'f'})
+		case 4:
+			hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2], hexStr[3], hexStr[3]})
+		case 6:
+			hexStr += "ff"
+		case 8:
+		default:
+			return color.NRGBA{}, false
+		}
+		b, err := hex.DecodeString(hexStr)
+		if err != nil || len(b) != 4 {
+			return color.NRGBA{}, false
+		}
+		return color.NRGBA{R: b[0], G: b[1], B: b[2], A: b[3]}, true
+	}
+	fields := strings.Fields(s)
+	if len(fields) != 3 && len(fields) != 4 {
+		return color.NRGBA{}, false
+	}
+	values, err := creationNumbers(s, len(fields))
+	if err != nil {
+		return color.NRGBA{}, false
+	}
+	for _, v := range values {
+		if v < 0 || v > 255 {
+			return color.NRGBA{}, false
+		}
+	}
+	a := uint8(255)
+	if len(values) == 4 {
+		a = uint8(math.Round(values[3]))
+	}
+	return color.NRGBA{R: uint8(math.Round(values[0])), G: uint8(math.Round(values[1])), B: uint8(math.Round(values[2])), A: a}, true
+}
+
+// formatOFDRGBA 将非预乘RGBA格式化为OFD空格RGB（不透明）或RGBA（半透明）文本
+// 入参: c 非预乘颜色
+// 返回: string 规整颜色文本
+func formatOFDRGBA(c color.NRGBA) string {
+	if c.A == 255 {
+		return fmt.Sprintf("%d %d %d", c.R, c.G, c.B)
+	}
+	return fmt.Sprintf("%d %d %d %d", c.R, c.G, c.B, c.A)
+}
+
+// validateRGBAColor 校验三或四分量OFD空格RGB/RGBA颜色字符串
+// 入参: value 颜色文本
+// 返回: error 格式或越界错误
+func validateRGBAColor(value string) error {
+	fields := strings.Fields(value)
+	if len(fields) != 3 && len(fields) != 4 {
+		return fmt.Errorf("color requires 3 RGB or 4 RGBA components")
+	}
+	values, err := creationNumbers(value, len(fields))
+	if err != nil {
+		return fmt.Errorf("invalid color components: %w", err)
+	}
+	for _, component := range values {
+		if component < 0 || component > 255 {
+			return fmt.Errorf("color components must be between 0 and 255")
+		}
+	}
+	return nil
+}
+
+// fillColorFromString 将支持RGBA透明度的颜色文本转换为标准OFD FillColor
+// 入参: raw 颜色文本
+// 返回: *FillColor 标准填充色
+func fillColorFromString(raw string) *FillColor {
+	if c, ok := parseColorRGBA(raw); ok {
+		fc := &FillColor{Value: fmt.Sprintf("%d %d %d", c.R, c.G, c.B)}
+		if c.A < 255 {
+			a := int(c.A)
+			fc.Alpha = &a
+		}
+		return fc
+	}
+	return &FillColor{Value: raw}
+}
+
+// strokeColorFromString 将支持RGBA透明度的颜色文本转换为标准OFD StrokeColor
+// 入参: raw 颜色文本
+// 返回: *StrokeColor 标准描边色
+func strokeColorFromString(raw string) *StrokeColor {
+	fc := fillColorFromString(raw)
+	sc := StrokeColor(*fc)
+	return &sc
 }
 
 // isStandardRGBColorSpace 判断颜色空间是否为无配置文件且无调色板的8位标准RGB
@@ -135,6 +252,87 @@ func collectObjectReferences(object GraphicObject, used map[string]bool) {
 			}
 		}
 	}
+}
+
+// Validate 校验渐变类型、角度与色标列表合法性
+// 返回: error 校验错误
+func (g Gradient) Validate() error {
+	kind := strings.ToLower(strings.TrimSpace(g.Type))
+	if kind != "" && kind != "linear" && kind != "radial" {
+		return fmt.Errorf("unsupported gradient type %q", g.Type)
+	}
+	if !finite(g.Angle) {
+		return fmt.Errorf("gradient angle must be finite")
+	}
+	if len(g.Stops) < 2 {
+		return fmt.Errorf("gradient requires at least 2 stops")
+	}
+	for i, stop := range g.Stops {
+		if !finite(stop.Offset) || stop.Offset < 0 || stop.Offset > 1 {
+			return fmt.Errorf("gradient stop %d offset must be between 0 and 1", i)
+		}
+		if _, ok := parseColorRGBA(stop.Color); !ok {
+			return fmt.Errorf("gradient stop %d has invalid color %q", i, stop.Color)
+		}
+	}
+	return nil
+}
+
+// GradientFillColor 按局部包围盒构造标准OFD线性或径向渐变填充色并绑定有效RGB颜色空间
+// 入参: box 局部坐标包围盒（毫米）, gradient 渐变定义
+// 返回: *FillColor 标准渐变填充色, error 参数或颜色空间错误
+func (e *Editor) GradientFillColor(box Box, gradient Gradient) (*FillColor, error) {
+	if err := gradient.Validate(); err != nil {
+		return nil, err
+	}
+	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+		return nil, fmt.Errorf("gradient target box must have positive finite dimensions")
+	}
+	baseColor, err := e.RGBColor(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+	if err != nil {
+		return nil, err
+	}
+	stops := slices.Clone(gradient.Stops)
+	slices.SortStableFunc(stops, func(a, b GradientStop) int { return cmp.Compare(a.Offset, b.Offset) })
+	segments := make([]ShdSegment, 0, len(stops))
+	for _, stop := range stops {
+		c, _ := parseColorRGBA(stop.Color)
+		shdColor := ShdColor{Value: fmt.Sprintf("%d %d %d", c.R, c.G, c.B), ColorSpace: baseColor.ColorSpace}
+		if c.A < 255 {
+			a := int(c.A)
+			shdColor.Alpha = &a
+		}
+		segments = append(segments, ShdSegment{Position: stop.Offset, Color: shdColor})
+	}
+	cx, cy := box.X+box.W/2, box.Y+box.H/2
+	if strings.EqualFold(strings.TrimSpace(gradient.Type), "radial") {
+		rEnd := max(0.01, math.Hypot(box.W/2, box.H/2))
+		return &FillColor{
+			RadialShd: &RadialShd{
+				MapType:     "Direct",
+				StartPoint:  fmt.Sprintf("%s %s", ofdNumber(cx), ofdNumber(cy)),
+				StartRadius: 0,
+				EndPoint:    fmt.Sprintf("%s %s", ofdNumber(cx), ofdNumber(cy)),
+				EndRadius:   rEnd,
+				Extend:      "3",
+				Segment:     segments,
+			},
+		}, nil
+	}
+	rad := gradient.Angle * math.Pi / 180
+	dx, dy := math.Cos(rad), math.Sin(rad)
+	halfSpan := (math.Abs(dx)*box.W + math.Abs(dy)*box.H) / 2
+	x1, y1 := cx-dx*halfSpan, cy-dy*halfSpan
+	x2, y2 := cx+dx*halfSpan, cy+dy*halfSpan
+	return &FillColor{
+		AxialShd: &AxialShd{
+			MapType:    "Direct",
+			StartPoint: fmt.Sprintf("%s %s", ofdNumber(x1), ofdNumber(y1)),
+			EndPoint:   fmt.Sprintf("%s %s", ofdNumber(x2), ofdNumber(y2)),
+			Extend:     "3",
+			Segment:    segments,
+		},
+	}, nil
 }
 
 // AddColorSpace 注册颜色空间和可选ICC快照，相同配置共用文件，ID与Profile由库生成

@@ -409,25 +409,11 @@ func normalizeHeaderFooterColor(raw string) (string, error) {
 	if s == "" {
 		return "", nil
 	}
-	if strings.HasPrefix(s, "#") {
-		hexStr := s[1:]
-		if len(hexStr) == 3 {
-			hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2]})
-		}
-		if len(hexStr) != 6 {
-			return "", fmt.Errorf("invalid hex color %q", raw)
-		}
-		b, err := hex.DecodeString(hexStr)
-		if err != nil {
-			return "", fmt.Errorf("invalid hex color %q: %w", raw, err)
-		}
-		return fmt.Sprintf("%d %d %d", b[0], b[1], b[2]), nil
+	c, ok := parseColorRGBA(s)
+	if !ok {
+		return "", fmt.Errorf("invalid color %q", raw)
 	}
-	if err := validateTableColor(s); err != nil {
-		return "", err
-	}
-	values, _ := creationNumbers(s, 3)
-	return fmt.Sprintf("%d %d %d", int(math.Round(values[0])), int(math.Round(values[1])), int(math.Round(values[2]))), nil
+	return formatOFDRGBA(c), nil
 }
 
 // normalizeHeaderFooterBand 规整单侧页眉或页脚颜色字段
@@ -948,7 +934,7 @@ func buildHeaderFooterUnderlinePaths(obj *TextObject, box Box, color string, alp
 			Fill:            &fill,
 			Stroke:          &stroke,
 			Alpha:           alpha,
-			FillColor:       &FillColor{Value: color},
+			FillColor:       fillColorFromString(color),
 			AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(rect.W), ofdNumber(rect.W), ofdNumber(rect.H), ofdNumber(rect.H)),
 		}
 		paths = append(paths, GraphicObject{Type: "PathObject", PathObject: p})
@@ -983,7 +969,7 @@ func buildHeaderFooterRuleLine(x1, x2, y float64, line HeaderFooterLine, alpha *
 			LineWidth:       w,
 			LineWidthSet:    true,
 			Cap:             "Butt",
-			StrokeColor:     &StrokeColor{Value: color},
+			StrokeColor:     strokeColorFromString(color),
 			AbbreviatedData: fmt.Sprintf("M 0 %s L %s %s", ofdNumber(half), ofdNumber(box.W), ofdNumber(half)),
 		}
 		if dashed {

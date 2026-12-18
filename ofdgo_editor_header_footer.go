@@ -510,7 +510,7 @@ func (e *Editor) buildHeaderFooterBandObjects(isFooter bool, band HeaderFooterBa
 				Fill:      &fill,
 				Stroke:    &stroke,
 				Alpha:     alpha,
-				FillColor: &FillColor{Value: textColor},
+				FillColor: fillColorFromString(textColor),
 				Boundary:  editorBoxString(Box{X: sb.x, Y: phys.Y, W: sb.w, H: max(lineH*2, size*2)}),
 			}
 			opts := TextLayout{AutoBidi: true, Wrap: sb.wrap, Align: sb.align, LineHeight: band.LineHeight}

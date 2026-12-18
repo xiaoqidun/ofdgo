@@ -2839,6 +2839,26 @@ func (e *Editor) richTextColors(object *GraphicObject) error {
 		if paint == nil {
 			continue
 		}
+		if paint.AxialShd != nil {
+			rgb, err := e.RGBColor(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+			if err != nil {
+				return err
+			}
+			for i := range paint.AxialShd.Segment {
+				paint.AxialShd.Segment[i].Color.ColorSpace = rgb.ColorSpace
+			}
+			continue
+		}
+		if paint.RadialShd != nil {
+			rgb, err := e.RGBColor(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+			if err != nil {
+				return err
+			}
+			for i := range paint.RadialShd.Segment {
+				paint.RadialShd.Segment[i].Color.ColorSpace = rgb.ColorSpace
+			}
+			continue
+		}
 		var r, g, b float64
 		if _, err := fmt.Sscan(paint.Value, &r, &g, &b); err != nil {
 			return err
