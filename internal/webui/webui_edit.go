@@ -1827,22 +1827,25 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 // 入参: args 页面索引、注解标识数组、操作及参数
 // 返回: any 编辑状态, error 错误信息
 func (e *businessEngine) changeAnnotations(args []platformValue) (any, error) {
-	return e.changeObjects(func() error {
-		ids := e.stringsFromJS(args[1])
-		for i := range ids {
-			ids[i] = strings.TrimPrefix(ids[i], "annotation:")
+	if len(args) < 3 {
+		return nil, fmt.Errorf("missing annotation arguments")
+	}
+	action := args[2].String()
+	switch action {
+	case "update", "move":
+		if len(args) < 5 {
+			return nil, fmt.Errorf("missing annotation %s arguments", action)
 		}
-		switch args[2].String() {
-		case "update":
-			if len(ids) != 1 {
-				return fmt.Errorf("select one annotation to update")
-			}
-			return e.currentEditor.UpdateAnnotation(args[0].Int(), ids[0], args[3].String(), args[4].String())
-		case "move":
-			return e.currentEditor.MoveAnnotations(args[0].Int(), ids, args[3].Float(), args[4].Float())
-		case "delete":
-			return e.currentEditor.DeleteAnnotations(args[0].Int(), ids)
-		case "deleteBatch":
+	case "deleteBatch":
+		if len(args) < 4 {
+			return nil, fmt.Errorf("missing annotation batch arguments")
+		}
+	case "delete":
+	default:
+		return nil, fmt.Errorf("unsupported annotation action %q", action)
+	}
+	return e.changeObjects(func() error {
+		if action == "deleteBatch" {
 			var groups []struct {
 				Page int      `json:"page"`
 				IDs  []string `json:"ids"`
@@ -1850,23 +1853,43 @@ func (e *businessEngine) changeAnnotations(args []platformValue) (any, error) {
 			if err := json.Unmarshal([]byte(args[3].String()), &groups); err != nil {
 				return err
 			}
+			byPage := make(map[int][]string, len(groups))
+			var pages []int
 			for _, g := range groups {
-				cleaned := make([]string, 0, len(g.IDs))
 				for _, id := range g.IDs {
-					if trimmed := strings.TrimSpace(strings.TrimPrefix(id, "annotation:")); trimmed != "" {
-						cleaned = append(cleaned, trimmed)
+					trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "annotation:"))
+					if trimmed == "" {
+						continue
+					}
+					if _, exists := byPage[g.Page]; !exists {
+						pages = append(pages, g.Page)
+					}
+					if !slices.Contains(byPage[g.Page], trimmed) {
+						byPage[g.Page] = append(byPage[g.Page], trimmed)
 					}
 				}
-				if len(cleaned) == 0 {
-					continue
-				}
-				if err := e.currentEditor.DeleteAnnotations(g.Page, cleaned); err != nil {
+			}
+			for _, page := range pages {
+				if err := e.currentEditor.DeleteAnnotations(page, byPage[page]); err != nil {
 					return err
 				}
 			}
 			return nil
+		}
+		ids := e.stringsFromJS(args[1])
+		for i := range ids {
+			ids[i] = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(ids[i]), "annotation:"))
+		}
+		switch action {
+		case "update":
+			if len(ids) != 1 {
+				return fmt.Errorf("select one annotation to update")
+			}
+			return e.currentEditor.UpdateAnnotation(args[0].Int(), ids[0], args[3].String(), args[4].String())
+		case "move":
+			return e.currentEditor.MoveAnnotations(args[0].Int(), ids, args[3].Float(), args[4].Float())
 		default:
-			return fmt.Errorf("unsupported annotation action %q", args[2].String())
+			return e.currentEditor.DeleteAnnotations(args[0].Int(), ids)
 		}
 	})
 }
@@ -1909,11 +1932,17 @@ func (e *businessEngine) readAnnotation(args []platformValue) (any, error) {
 // 入参: args 当前页面、JSON选项、字体字节、图片字节
 // 返回: any 文档信息及新选区, error 错误信息
 func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
+	if len(args) < 4 {
+		return nil, fmt.Errorf("missing annotation arguments")
+	}
 	var options annotationOptions
 	if err := json.Unmarshal([]byte(args[1].String()), &options); err != nil {
 		return nil, err
 	}
 	if options.Kind == "link" && options.ID != "" && options.Keep {
+		if err := e.requireActiveEditor(); err != nil {
+			return nil, err
+		}
 		return e.editorSummary(), nil
 	}
 	page := args[0].Int()
@@ -1973,7 +2002,7 @@ func (e *businessEngine) writeAnnotation(args []platformValue) (any, error) {
 			}
 			return e.currentEditor.UpdateAnnotationLink(page, options.ID, target)
 		}
-		if options.Width <= 0 || options.Height <= 0 || options.Alpha < 0 || options.Alpha > 255 {
+		if math.IsNaN(options.Width) || math.IsInf(options.Width, 0) || math.IsNaN(options.Height) || math.IsInf(options.Height, 0) || options.Width <= 0 || options.Height <= 0 || options.Alpha < 0 || options.Alpha > 255 {
 			return fmt.Errorf("invalid annotation dimensions or opacity")
 		}
 		pages, err := ofdgo.ParsePageRange(options.Pages, e.currentEditor.PageCount())

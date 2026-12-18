@@ -26,6 +26,9 @@ import (
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
+// flowTextReplacer 规整流式文本中的回车换行与制表符
+var flowTextReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "  ")
+
 // flowLayoutState 维护单次流式排版事务中的游标位置、页面尺寸、字体缓存与待提交标引
 type flowLayoutState struct {
 	ctx           context.Context
@@ -316,6 +319,12 @@ func (s *flowLayoutState) placeRichText(rt RichText, insetX, spaceBefore, spaceA
 			return err
 		}
 		curW := max(10.0, s.contentW-insetX)
+		if maxL := max(0.0, curW*0.35); current.Layout.LeftIndent > maxL {
+			if current.Layout.FirstLineIndent < 0 {
+				current.Layout.FirstLineIndent = -maxL
+			}
+			current.Layout.LeftIndent = maxL
+		}
 		var layoutRes richLayout
 		var h float64
 		if math.Abs(curW-cachedW) < 0.01 {
@@ -447,7 +456,7 @@ func (s *flowLayoutState) estimateBlockMinHeight(blk FlowBlock, width float64, f
 		}
 		return sb + max(lw, 0.2) + sa, nil
 	case FlowBlockTitle, FlowBlockHeading, FlowBlockParagraph:
-		paras, sb, sa, size, err := s.prepareTextParagraphs(blk)
+		paras, sb, sa, size, err := s.prepareTextParagraphs(blk, width)
 		if err != nil || len(paras) == 0 {
 			return 0, err
 		}
@@ -671,7 +680,7 @@ func (s *flowLayoutState) appendDivider(blk FlowBlock) error {
 func (s *flowLayoutState) resolveRunsByParagraph(rawRuns []FlowRun, baseFmt TextFormat) ([][]RichTextRun, error) {
 	groups := [][]RichTextRun{{}}
 	for _, r := range rawRuns {
-		text := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(r.Text, "\r\n", "\n"), "\r", "\n"), "\t", "  ")
+		text := flowTextReplacer.Replace(r.Text)
 		if text == "" {
 			continue
 		}
@@ -719,9 +728,9 @@ func (s *flowLayoutState) resolveRunsByParagraph(rawRuns []FlowRun, baseFmt Text
 }
 
 // prepareTextParagraphs 根据标题或正文块构造标准富文本段落序列及默认间距参数
-// 入参: blk 文本排版块
+// 入参: blk 文本排版块, width 可用宽度毫米
 // 返回: []RichText 段落序列, float64 段前距, float64 段后距, float64 字号, error 字体解析错误
-func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock) ([]RichText, float64, float64, float64, error) {
+func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock, width float64) ([]RichText, float64, float64, float64, error) {
 	fontID, err := s.resolveFont(blk.Font)
 	if err != nil {
 		return nil, 0, 0, 0, err
@@ -771,12 +780,7 @@ func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock) ([]RichText, floa
 	}
 	lh := blk.LineHeight
 	if lh <= 0 && blk.Type == FlowBlockParagraph {
-		lh = s.spec.LineHeight
-		if lh <= 0 {
-			lh = math.Round(size*1.45*100) / 100
-		} else {
-			lh = max(lh, math.Round(size*1.2*100)/100)
-		}
+		lh = resolveFlowLineHeight(0, s.spec.LineHeight, size, 1.45)
 	}
 	baseFmt := TextFormat{
 		Font:      fontID,
@@ -792,7 +796,7 @@ func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock) ([]RichText, floa
 		Wrap:            true,
 		Align:           align,
 		LineHeight:      lh,
-		FirstLineIndent: blk.Indent,
+		FirstLineIndent: min(blk.Indent, max(0.0, width*0.4)),
 	}
 	rawRuns := blk.Runs
 	if len(rawRuns) == 0 {
@@ -817,7 +821,7 @@ func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock) ([]RichText, floa
 // 入参: blk 文本排版块
 // 返回: error 字体或排版错误
 func (s *flowLayoutState) appendTextBlock(blk FlowBlock) error {
-	paras, sb, sa, size, err := s.prepareTextParagraphs(blk)
+	paras, sb, sa, size, err := s.prepareTextParagraphs(blk, s.contentW)
 	if err != nil {
 		return err
 	}
@@ -902,16 +906,7 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 	if size <= 0 {
 		size = s.docSize
 	}
-	lh := blk.LineHeight
-	if lh <= 0 {
-		lh = s.spec.LineHeight
-		if lh > 0 {
-			lh = max(lh, math.Round(size*1.2*100)/100)
-		}
-	}
-	if lh <= 0 {
-		lh = math.Round(size*1.5*100) / 100
-	}
+	lh := resolveFlowLineHeight(blk.LineHeight, s.spec.LineHeight, size, 1.5)
 	sa := blk.SpaceAfter
 	if sa <= 0 {
 		sa = 1.8
@@ -1037,16 +1032,7 @@ func (s *flowLayoutState) measureCallout(blk FlowBlock, width float64) ([]flowMe
 	if size <= 0 {
 		size = s.docSize
 	}
-	lh := blk.LineHeight
-	if lh <= 0 {
-		lh = s.spec.LineHeight
-		if lh > 0 {
-			lh = max(lh, math.Round(size*1.2*100)/100)
-		}
-	}
-	if lh <= 0 {
-		lh = math.Round(size*1.5*100) / 100
-	}
+	lh := resolveFlowLineHeight(blk.LineHeight, s.spec.LineHeight, size, 1.5)
 	align := strings.ToLower(strings.TrimSpace(blk.Align))
 	if align == "" {
 		align = "left"
@@ -1297,6 +1283,22 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 		}
 		return fallback
 	}
+	if tSpec.Preset != "" {
+		if err := tbl.ApplyPreset(tSpec.Preset, hasHeader); err != nil {
+			return err
+		}
+		if hasHeader && tSpec.HeaderBackground != "" {
+			bg := normalizeFlowColor(tSpec.HeaderBackground, defaultFlowTableHeaderBg)
+			for c := range colCount {
+				tbl.Cells[0][c].Background = bg
+			}
+		}
+	} else if hasHeader {
+		bg := normalizeFlowColor(tSpec.HeaderBackground, defaultFlowTableHeaderBg)
+		for c := range colCount {
+			tbl.Cells[0][c].Background = bg
+		}
+	}
 	headerFmt := bodyFmt
 	headerFmt.Bold = true
 	rowOffset := 0
@@ -1337,22 +1339,6 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 				return err
 			}
 			tbl.Cells[rIdx][c].Content = rt
-		}
-	}
-	if tSpec.Preset != "" {
-		if err := tbl.ApplyPreset(tSpec.Preset, hasHeader); err != nil {
-			return err
-		}
-		if hasHeader && tSpec.HeaderBackground != "" {
-			bg := normalizeFlowColor(tSpec.HeaderBackground, defaultFlowTableHeaderBg)
-			for c := range colCount {
-				tbl.Cells[0][c].Background = bg
-			}
-		}
-	} else if hasHeader {
-		bg := normalizeFlowColor(tSpec.HeaderBackground, defaultFlowTableHeaderBg)
-		for c := range colCount {
-			tbl.Cells[0][c].Background = bg
 		}
 	}
 	for _, m := range tSpec.Merges {
@@ -1706,11 +1692,24 @@ func formatFlowListPrefix(style FlowListStyle, num int) string {
 	}
 }
 
+// resolveFlowLineHeight 按块级、文档级与默认倍率计算生效行高（毫米）
+// 入参: blockLH 块级行高, docLH 文档默认行高, size 字号毫米, factor 默认倍率
+// 返回: float64 生效行高毫米
+func resolveFlowLineHeight(blockLH, docLH, size, factor float64) float64 {
+	if blockLH > 0 {
+		return blockLH
+	}
+	if docLH > 0 {
+		return max(docLH, math.Round(size*1.2*100)/100)
+	}
+	return math.Round(size*factor*100) / 100
+}
+
 // normalizeFlowText 规整文本中的回车换行与制表符，按需将换行折叠为空格
 // 入参: raw 原始文本, singleLine 是否折叠换行为空格
 // 返回: string 规整后文本
 func normalizeFlowText(raw string, singleLine bool) string {
-	s := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n"), "\t", "  ")
+	s := flowTextReplacer.Replace(raw)
 	if singleLine {
 		return strings.ReplaceAll(s, "\n", " ")
 	}

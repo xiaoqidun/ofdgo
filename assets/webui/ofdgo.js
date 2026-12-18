@@ -1,6 +1,6 @@
 import { createAssistantFeature } from "./ofdgo_ai.js";
-import { SVG_NAMESPACE, CanvasEditor, canEditObject, editTextValue, richTextModel, richTextAlignment, richTextLayout, fontFaceStyle, missingGlyphMessage, objectEditReason, selectedText, lineShape, selectionBounds, pagePoint, createHeaderFooterController } from "./ofdgo_edit.js";
-import { FontManager, FontPicker, SizePicker, parseTextSizePoints, textFontSource, groupFontRangeLocally, stripSubsetFontPrefix, normalizeFontAlias, fontChoiceStyle, fontChoiceAliases, fontAliasesIntersect } from "./ofdgo_font.js";
+import { SVG_NAMESPACE, CanvasEditor, canEditObject, richTextModel, richTextAlignment, richTextLayout, fontFaceStyle, missingGlyphMessage, objectEditReason, selectedText, lineShape, selectionBounds, pagePoint, createHeaderFooterController } from "./ofdgo_edit.js";
+import { FontManager, FontPicker, SizePicker, parseTextSizePoints, textFontSource, groupFontRangeLocally, normalizeFontAlias, fontChoiceStyle, fontChoiceAliases, fontAliasesIntersect } from "./ofdgo_font.js";
 import { nativeHost, createEngineWorker, engineLimits, documentBytes, saveFilePicker, directoryPicker } from "./ofdgo_host.js";
 import { PrintDialog } from "./ofdgo_print.js";
 import { createTableController } from "./ofdgo_table.js";
@@ -4601,7 +4601,7 @@ async function closeApplicationWindow() {
 
 function createDocumentTab(value = createDocumentState()) {
 	return { id: ++workspace.nextID, state: value, resources: createResourceManager(), settings: createSettings(),
-		invoice: createInvoicePanel(), stamp: createStampDraft(), worker: null, promise: null, closed: false, localFonts: [], fontDataCache: new Map(), fontDataBytes: 0, view: null, status: STATUS.ready,
+		invoice: createInvoicePanel(), stamp: createStampDraft(), worker: null, promise: null, closed: false, localFonts: [], matchedUserFonts: null, fontDataCache: new Map(), fontDataBytes: 0, view: null, status: STATUS.ready,
 		busy: false, exportingSelection: false, lightEditTask: false, lightEditPromise: null, lightEditQueue: null, editPreparing: false, editSwitching: false, progress: null, opening: null, importLoadingSeq: 0, loadingSeq: 0, pendingAutoFonts: false, touched: Date.now() };
 }
 
@@ -4984,6 +4984,10 @@ async function mountDocumentTab(tab) {
 			}
 			if (tab.configurePending && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
+				if (fontManager.needsUserFontMatch() && !tab.matchedUserFonts) {
+					await matchDocumentUserFonts(openSeq, tab);
+					if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
+				}
 				state.doc = await callWASM("ofdgoConfigure", await fontManager.sessionFiles(true), state.renderAnnotations);
 				tab.configurePending = false;
 				configured = true;
@@ -9038,7 +9042,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args) {
 		const textSelection = name === "ofdgoUpdateTextSelection";
 		const commitParagraph = name === "ofdgoCommitParagraph";
 		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
-		const runChangeCall = () => ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)
+		const runChangeCall = () => item && ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)
 			? callWASM(name, item.index, ids, ...args)
 			: commitParagraph
 			? callWASM(name, item.index, item.paragraphIDs, ...args)
@@ -11159,8 +11163,11 @@ async function runDocumentAutoLocalFonts(openSeq, tab = documentTab()) {
 	tab.pendingAutoFonts = false;
 	tab.fontTask = true;
 	try {
-		const loaded = await autoLoadDocumentLocalFonts(openSeq, tab, true, true);
-		if (loaded && isForegroundDocument(tab) && openSeq === state.openSeq) {
+		const matchedUsers = fontManager.needsUserFontMatch() ? await matchDocumentUserFonts(openSeq, tab) : false;
+		const loaded = fontManager.canReadLocal() && fontManager.permission !== "denied" && (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise)
+			? await autoLoadDocumentLocalFonts(openSeq, tab, true, true)
+			: false;
+		if ((matchedUsers || loaded) && isForegroundDocument(tab) && openSeq === state.openSeq) {
 			return await applySilentAutoFontChange(tab, openSeq);
 		}
 		return false;
@@ -11175,7 +11182,9 @@ async function runPendingAutoFonts(tab = documentTab()) {
 	if (!state.doc || !state.ready || tab.opening || tab.editTask || tab.lightEditTask || tab.fontTask || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return;
 	if (state.sourceFormat && !state.sourceComplete && !state.editorInfo) return;
 	tab.pendingAutoFonts = false;
-	if (!fontManager.canReadLocal() || fontManager.permission === "denied") return;
+	const canUserMatch = fontManager.needsUserFontMatch();
+	const canLocal = fontManager.canReadLocal() && fontManager.permission !== "denied";
+	if (!canUserMatch && !canLocal) return;
 	const openSeq = state.openSeq;
 	if (state.doc.detailsPending || !state.doc.fonts?.length || state.doc.fonts.some(font => font.status === "pending")) {
 		loadDocumentDetails(openSeq);
@@ -11183,9 +11192,9 @@ async function runPendingAutoFonts(tab = documentTab()) {
 	}
 	const needsLocalFonts = state.doc.fonts.some(font => font.used > 0 && !font.embedded && (font.status === "missing" || font.status === "fallback"));
 	if (!needsLocalFonts) return;
-	if (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise) {
+	if (canUserMatch || (canLocal && (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise))) {
 		await runDocumentAutoLocalFonts(openSeq, tab);
-	} else if (fontManager.permission === "prompt" && !tab.error && !state.doc.detailsError) {
+	} else if (canLocal && fontManager.permission === "prompt" && !tab.error && !state.doc.detailsError) {
 		setStatus("文档含未内嵌字体，可点击系统字体自动匹配");
 	}
 }
@@ -11198,12 +11207,14 @@ async function loadDocumentLocalFonts(available, openSeq, tab = documentTab(), a
 	if (!docFonts.length || docFonts.every((font) => font.embedded)) {
 		if (append) return false;
 		tab.localFonts = [];
-	tab.matchedUserFonts = null;
+		tab.matchedUserFonts = null;
+		if (isForegroundDocument(tab)) {
+			fontManager.localFonts = tab.localFonts;
+			fontManager.matchedUserFontIDs = null;
+		}
 		if (!silent) {
 			tab.status = docFonts.length ? "字体均已内嵌" : "暂无文档字体";
 			if (isForegroundDocument(tab)) {
-				fontManager.localFonts = tab.localFonts;
-	fontManager.matchedUserFontIDs = tab.matchedUserFonts || null;
 				setStatus(tab.status);
 				updateFontSummary();
 				renderFontList();
@@ -12367,14 +12378,16 @@ async function loadDocumentDetails(openSeq, details) {
 				const needsLocalFonts = info.fonts?.some(font => font.used > 0 && !font.embedded && (font.status === "missing" || font.status === "fallback"));
 				Object.assign(state.doc, info, { signaturesChecked: true, detailsPending: false, detailsError: "" });
 				renderMeta();
-				if (needsLocalFonts && fontManager.canReadLocal() && fontManager.permission !== "denied") {
-					if (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise) {
+				const canUserMatch = fontManager.needsUserFontMatch();
+				const canLocal = fontManager.canReadLocal() && fontManager.permission !== "denied";
+				if (needsLocalFonts && (canUserMatch || canLocal)) {
+					if (canUserMatch || (canLocal && (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise))) {
 						if (!document.body.hasAttribute("data-busy") && !tab.fontTask) {
 							await runDocumentAutoLocalFonts(openSeq, tab);
 						} else {
 							tab.pendingAutoFonts = true;
 						}
-					} else if (fontManager.permission === "prompt" && !fontManager.catalogLoaded && !tab.error && !state.doc.detailsError && isForegroundDocument(tab) && openSeq === state.openSeq) {
+					} else if (canLocal && fontManager.permission === "prompt" && !fontManager.catalogLoaded && !tab.error && !state.doc.detailsError && isForegroundDocument(tab) && openSeq === state.openSeq) {
 						setStatus("文档含未内嵌字体，可点击系统字体自动匹配");
 					}
 				}
@@ -22067,7 +22080,12 @@ function mountAssistantFeature() {
 		callWASM: (n, ...a) => callTabWASM(documentTab(), n, ...a, wasmCallOptions({ silent: true })),
 		changeDocument: (n, ...a) => changeDocument(n, null, ...a),
 		renderPage: i => runViewAction(() => pageView.renderPage(i)),
-		openTargetTab: async () => { if (state.doc) await openEmptyDocumentTab(); return documentTab(); },
+		openTargetTab: async () => {
+			if (state.doc) await openEmptyDocumentTab();
+			const target = documentTab();
+			if (target.state.doc) throw new Error("无法新建标签页");
+			return target;
+		},
 		finishCreate: async (t, doc) => {
 			Object.assign(t.state, { editing: true, editorInfo: buildEditorInfo(doc), dirty: true, doc });
 			if (isForegroundDocument(t)) { await openDocument({ doc, skipAutoFonts: true, openSeq: t.state.openSeq }); updateTextFonts(null, true); updateControls(); }

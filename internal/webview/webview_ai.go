@@ -31,9 +31,9 @@ import (
 
 // 原生AI接口单次响应体、错误体、流式单行上限及非流式默认超时常量
 const (
-	aiMaxFetchBodyBytes  = 8 << 20
-	aiMaxErrorBodyBytes  = 256 << 10
-	aiMaxStreamLineBytes = 4 << 20
+	aiMaxFetchBodyBytes   = 8 << 20
+	aiMaxErrorBodyBytes   = 256 << 10
+	aiMaxStreamLineBytes  = 4 << 20
 	aiDefaultFetchTimeout = 90 * time.Second
 )
 

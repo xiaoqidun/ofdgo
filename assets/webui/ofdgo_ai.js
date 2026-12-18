@@ -83,8 +83,8 @@ const FALLBACK_CHINESE_FONTS = ["黑体", "宋体", "仿宋", "楷体"];
 
 const AI_PROMPTS = {
 	testPing: "Say OK",
-	omittedImage: "[历史页面图已省略]",
-	unsupportedVision: "[当前模型不支持看图，请改用读取页面文本或对象工具]",
+	omittedImage: "[历史图片已省略]",
+	unsupportedVision: "[当前模型不支持看图，已略过图片输入；仍可读取页面文本/对象或按imageRef插入本地图片]",
 	imagePreviewLabel: "页面预览图：",
 	foldLongText(text) {
 		const raw = String(text || "");
@@ -97,7 +97,7 @@ const AI_PROMPTS = {
 			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接针对其ID原地修改，否则先查询对象或读取表格，再用update_object、manage_table或manage_annotations原地处理，避免删除重建。",
 			"排版分工：成篇正文、报告、公文与多页内容优先用append_flow_content自动分页流式排版（支持中式层级编号与悬挂缩进列表、表格单元格富文本混排、用户贴图image块与首页不同眉脚），并结合可用字体区分层级；封面、海报或局部自由定位可组合insert_shape、insert_svg、insert_image与insert_text，按底层到顶层顺序插入避免遮挡。",
 			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）既可用于识图参考，也可直接用insert_image或流式image块按imageRef插入文档。",
-			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票、批注与截页，一切以工具真实返回为准不编造；" + (visionEnabled ? "复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "避免重复无效调用。"),
+			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页，一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
 			"用简洁中文回复最终结果，不使用多余表情符号。",
 		];
 		const lines = [
@@ -163,6 +163,12 @@ const AI_PROMPTS = {
 function ptToMM(pt) {
 	const n = Number(pt);
 	if (!Number.isFinite(n) || n <= 0) return 0;
+	return Math.round(n * 2) / 2 * PT_TO_MM;
+}
+
+function signedPtToMM(pt) {
+	const n = Number(pt);
+	if (!Number.isFinite(n) || n === 0) return 0;
 	return Math.round(n * 2) / 2 * PT_TO_MM;
 }
 
@@ -1034,7 +1040,7 @@ const AI_TOOLS = [
 				color: { type: "string" },
 				headerFooter: {
 					type: "object",
-					description: "可选页眉页脚，文本支持{page}/{total}/{date}/{title}/{bates}变量",
+					description: "可选页眉页脚，文本支持{page}/{total}/{date}/{title}/{filename}/{bates}变量",
 					properties: {
 						font: { type: "string", description: "眉脚字体名" },
 						fontSize: { type: "number", description: "眉脚字号pt" },
@@ -1042,7 +1048,7 @@ const AI_TOOLS = [
 						differentFirst: { type: "boolean", description: "为true时首页不显示眉脚" },
 						overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"] },
 						pageStart: { type: "integer", description: "起始页码，默认1" },
-						pageStyle: { type: "string", enum: ["arabic", "roman", "Roman", "chinese", "Chinese", "alpha", "Alpha"] },
+						pageStyle: { type: "string", enum: ["arabic", "padded", "chinese", "chineseUpper", "romanUpper", "romanLower", "alphaUpper", "alphaLower"] },
 						headerLeft: { type: "string" },
 						headerCenter: { type: "string" },
 						headerRight: { type: "string" },
@@ -1077,7 +1083,7 @@ const AI_TOOLS = [
 							underline: { type: "boolean" },
 							strikeout: { type: "boolean" },
 							color: { type: "string" },
-							align: { type: "string", enum: ["left", "center", "right", "justify"] },
+							align: { type: "string", enum: ["left", "center", "right", "justify", "distributed"] },
 							indent: { type: "number", description: "段落为首行缩进mm（两字符约=字号pt×0.706），列表为整体左缩进mm" },
 							lineHeight: { type: "number", description: "行距pt，0或省略为自动行距" },
 							spaceBefore: { type: "number", description: "段前距mm" },
@@ -1678,12 +1684,12 @@ const AI_TOOLS = [
 	{
 		name: "insert_shape",
 		label: () => "插入图形",
-		description: "在指定页插入矢量图形（直线/箭头/双箭头/矩形/椭圆）。line/arrow/doubleArrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；rectangle/ellipse为左上角坐标与宽高。",
+		description: "在指定页插入矢量图形（直线/箭头/双箭头/矩形/椭圆）。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；rectangle/ellipse为左上角坐标与宽高。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
-				shape: { type: "string", enum: ["line", "arrow", "doubleArrow", "rectangle", "ellipse"] },
+				shape: { type: "string", enum: ["line", "arrow", "double-arrow", "rectangle", "ellipse"] },
 				x: { type: "number", description: "起点或左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "起点或左上角Y坐标mm（支持0）" },
 				w: { type: "number", description: "宽度或水平位移mm（竖直线传0）" },
@@ -1700,8 +1706,9 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
-			const shape = String(args.shape || "rectangle");
-			const isLine = shape === "line" || shape === "arrow" || shape === "doubleArrow";
+			const rawShape = String(args.shape || "rectangle");
+			const shape = rawShape === "doubleArrow" ? "double-arrow" : rawShape;
+			const isLine = shape === "line" || shape === "arrow" || shape === "double-arrow";
 			const x = finiteCoord(args.x, 20);
 			const y = finiteCoord(args.y, 20);
 			let w = finiteCoord(args.w, 30);
@@ -1889,7 +1896,7 @@ const AI_TOOLS = [
 				text,
 				color: args.color || "#88929a",
 				size,
-				alpha: Math.max(10, Math.min(255, Number(args.alpha) || 50)),
+				alpha: Math.max(10, Math.min(255, Math.round(Number(args.alpha) || 50))),
 				angle: Number.isFinite(args.angle) ? args.angle : -35,
 				tile: args.tile !== false,
 				gap: Number(args.gap) > 0 ? Number(args.gap) : 36,
@@ -1905,7 +1912,7 @@ const AI_TOOLS = [
 	{
 		name: "manage_header_footer",
 		label: a => a?.action === "remove" ? "清除眉脚" : "应用眉脚",
-		description: "应用或清除托管页眉、页脚、分隔线、自动页码({page}/{total}/{date}/{title}/{bates})。",
+		description: "应用或清除托管页眉、页脚、分隔线、自动页码({page}/{total}/{date}/{title}/{filename}/{bates})。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1918,7 +1925,7 @@ const AI_TOOLS = [
 				differentFirst: { type: "boolean", description: "为true时首页不显示页眉页脚" },
 				overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"], description: "与正文重叠处理：overlay叠加/shrink缩页避让/overwrite覆写" },
 				pageStart: { type: "integer", description: "起始页码，默认1" },
-				pageStyle: { type: "string", enum: ["arabic", "roman", "Roman", "chinese", "Chinese", "alpha", "Alpha"] },
+				pageStyle: { type: "string", enum: ["arabic", "padded", "chinese", "chineseUpper", "romanUpper", "romanLower", "alphaUpper", "alphaLower"] },
 				headerLeft: { type: "string" },
 				headerCenter: { type: "string" },
 				headerRight: { type: "string" },
@@ -2207,7 +2214,7 @@ const AI_TOOLS = [
 						rt.layout = { ...(rt.layout || {}) };
 						if (args.align) rt.layout.align = String(args.align);
 						if (args.lineHeight !== undefined) rt.layout.lineHeight = Number(args.lineHeight) > 0 ? ptToMM(args.lineHeight) : 0;
-						if (args.letterSpacing !== undefined) rt.layout.letterSpacing = ptToMM(args.letterSpacing);
+						if (args.letterSpacing !== undefined) rt.layout.letterSpacing = signedPtToMM(args.letterSpacing);
 						const boxArg = effFrameWidth ? { frameWidth: Math.max(10, Number(effFrameWidth)) } : null;
 						const ok = await ctx.changeDocument("ofdgoSaveRichText", pageIdx, tid, JSON.stringify(rt), boxArg, binder.payload());
 						if (!ok) throw new Error("修改富文本失败");
@@ -2224,11 +2231,11 @@ const AI_TOOLS = [
 					if (args.text !== undefined) {
 						let curSize = ptToMM(args.fontSize);
 						if (!curSize && plainObj?.size) curSize = plainObj.size;
-						const font = await ctx.resolveFont(args.font || "", { needBytes: Boolean(args.font) });
+						const fontBytes = args.font ? (await ctx.resolveFont(args.font, { needBytes: true })).bytes || null : null;
 						const ok = await ctx.changeDocument(
 							"ofdgoUpdateText", pageIdx, plainPrimary,
 							normalizeModelText(String(args.text)),
-							font.bytes || null, curSize || ptToMM(10.5), args.color || null, true
+							fontBytes, curSize || ptToMM(10.5), args.color || null, true
 						);
 						if (!ok) throw new Error("修改文字失败");
 						changed = true;
@@ -2258,7 +2265,7 @@ const AI_TOOLS = [
 						const layoutPatch = {};
 						if (args.align) layoutPatch.align = String(args.align);
 						if (args.lineHeight !== undefined) layoutPatch.lineHeight = Number(args.lineHeight) > 0 ? ptToMM(args.lineHeight) : 0;
-						if (args.letterSpacing !== undefined) layoutPatch.letterSpacing = ptToMM(args.letterSpacing);
+						if (args.letterSpacing !== undefined) layoutPatch.letterSpacing = signedPtToMM(args.letterSpacing);
 						const ok = await ctx.changeDocument("ofdgoLayoutTexts", pageIdx, remainingPlain, JSON.stringify(layoutPatch));
 						if (!ok) throw new Error("修改段落排版失败");
 						changed = true;
@@ -2316,7 +2323,7 @@ const AI_TOOLS = [
 				let nw = hasW ? Math.max(0.2, Number(args.width)) : curBox.width;
 				let nh = hasH ? Math.max(0.2, Number(args.height)) : curBox.height;
 				let ok = false;
-				if (targetIDs.length === 1 && curBox.shape) {
+				if (targetIDs.length === 1 && (curBox.shape === "rectangle" || curBox.shape === "ellipse")) {
 					ok = await ctx.changeDocument("ofdgoReshapeObject", pageIdx, primaryID, nx, ny, nw, nh);
 				} else {
 					if (!curBox.capabilities?.stretch && curBox.width > 0 && curBox.height > 0) {
@@ -2377,7 +2384,7 @@ const AI_TOOLS = [
 	{
 		name: "delete_objects",
 		label: () => "删除对象",
-		description: "按对象ID批量删除指定页上的对象。",
+		description: "按对象ID批量删除指定页上的正文/图形/图片/表格对象（删除批注或水印请改用manage_annotations）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2524,7 +2531,8 @@ function isContextOverflowError(err) {
 
 function isVisionUnsupportedError(err) {
 	const msg = String(err?.message || err || "");
-	return /(image|vision|multimodal|media|input_image)/i.test(msg) && /(not support|unsupported|does not support|cannot|invalid|unknown|only text|not allow|not accept|bad request|unrecognized)/i.test(msg);
+	return (/(image|vision|multimodal|media|input_image)/i.test(msg) && /(not support|unsupported|does not support|cannot|invalid|unknown|only text|not allow|not accept|bad request|unrecognized)/i.test(msg))
+		|| /(不支持|无法处理|仅支持纯文本).*(图|视觉|多模态)|(图|视觉|多模态).*(不支持|不可用)/.test(msg);
 }
 
 function isRetryableStreamError(err) {
@@ -2722,7 +2730,7 @@ async function testAIConnection(protocol, profile, signal) {
 		body = { model, max_tokens: 16, messages: [{ role: "user", content: AI_PROMPTS.testPing }] };
 	} else {
 		url = `${ep}/responses`;
-		body = { model, input: AI_PROMPTS.testPing, max_output_tokens: 16 };
+		body = { model, input: AI_PROMPTS.testPing, store: false, max_output_tokens: 16 };
 	}
 	const resp = await aiFetch({ url, method: "POST", headers, body: JSON.stringify(body) }, signal);
 	if (!resp.ok) throw new Error(parseAPIError(resp.body, resp.status));
@@ -2992,6 +3000,7 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 		if (type === "content_block_start" && obj.content_block) {
 			const b = obj.content_block;
 			if (b.type === "thinking") blocks.set(obj.index, { type: "thinking", thinking: b.thinking || "", signature: b.signature || "" });
+			else if (b.type === "redacted_thinking") blocks.set(obj.index, { type: "redacted_thinking", data: b.data || "" });
 			else if (b.type === "text") blocks.set(obj.index, { type: "text", text: b.text || "" });
 			else if (b.type === "tool_use") blocks.set(obj.index, { type: "tool_use", id: b.id, name: b.name, inputText: "" });
 			return;
@@ -3028,6 +3037,8 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 			const item = { type: "thinking", thinking: b.thinking };
 			if (b.signature) item.signature = b.signature;
 			assistantContent.push(item);
+		} else if (b.type === "redacted_thinking") {
+			assistantContent.push({ type: "redacted_thinking", data: b.data });
 		} else if (b.type === "text") {
 			if (b.text) assistantContent.push({ type: "text", text: b.text });
 		} else if (b.type === "tool_use") {
@@ -3832,15 +3843,35 @@ class AssistantController {
 			event.stopPropagation();
 			void this.addAttachments(imageFiles);
 		});
+		if (this.options.attachments) {
+			const bar = this.options.attachments;
+			bar.addEventListener("dragover", event => {
+				if (!this.draggingAttRef) return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+			});
+			bar.addEventListener("drop", event => {
+				if (!this.draggingAttRef) return;
+				event.preventDefault();
+				event.stopPropagation();
+			});
+		}
 		if (panel && box) {
 			let dragDepth = 0;
+			const clearDropActive = () => document.querySelector(".viewer-panel")?.classList.remove("drop-active");
+			const resetDragUI = () => {
+				dragDepth = 0;
+				box.classList.remove("drag-over");
+				clearDropActive();
+			};
 			const hasDragFiles = dt => Boolean(!this.draggingAttRef && dt && Array.from(dt.types || []).includes("Files"));
 			panel.addEventListener("dragenter", event => {
 				if (!hasDragFiles(event.dataTransfer)) return;
 				event.preventDefault();
 				event.stopPropagation();
 				dragDepth++;
-				document.querySelector("#viewerPanel")?.classList.remove("drop-active");
+				clearDropActive();
 				box.classList.add("drag-over");
 			});
 			panel.addEventListener("dragover", event => {
@@ -3848,7 +3879,7 @@ class AssistantController {
 				event.preventDefault();
 				event.stopPropagation();
 				event.dataTransfer.dropEffect = "copy";
-				document.querySelector("#viewerPanel")?.classList.remove("drop-active");
+				clearDropActive();
 				box.classList.add("drag-over");
 			});
 			panel.addEventListener("dragleave", event => {
@@ -3861,11 +3892,11 @@ class AssistantController {
 				if (!hasDragFiles(event.dataTransfer)) return;
 				event.preventDefault();
 				event.stopPropagation();
-				dragDepth = 0;
-				box.classList.remove("drag-over");
+				resetDragUI();
 				const files = [...(event.dataTransfer?.files || [])].filter(isSupportedImageFile);
 				if (files.length) void this.addAttachments(files);
 			});
+			document.addEventListener("dragend", resetDragUI);
 		}
 		input.addEventListener("input", () => {
 			input.style.height = "auto";
@@ -4094,7 +4125,7 @@ class AssistantController {
 
 		const buildResumePrompt = async () => {
 			const latestCtx = await this.options.getContextPrompt("", abortController.signal);
-			return AI_PROMPTS.buildResumeTurn(latestCtx, userText, turnRecord.steps);
+			return AI_PROMPTS.buildResumeTurn(latestCtx, effectiveText, turnRecord.steps);
 		};
 
 		const pushUserMessage = content => {
@@ -4117,10 +4148,12 @@ class AssistantController {
 					}
 				}
 			} else if (protocol === "anthropic") {
-				const userContent = toolOutputs.map(({ tc, text, imageBase64 }) => {
+				const userContent = toolOutputs.map(({ tc, text, imageBase64, isError }) => {
 					const blocks = [{ type: "text", text }];
 					if (imageBase64) blocks.push({ type: "image", source: { type: "base64", media_type: "image/png", data: imageBase64 } });
-					return { type: "tool_result", tool_use_id: tc.id, content: blocks };
+					const entry = { type: "tool_result", tool_use_id: tc.id, content: blocks };
+					if (isError) entry.is_error = true;
+					return entry;
 				});
 				session.anthropicMessages.push({ role: "user", content: userContent });
 			}
@@ -4316,18 +4349,19 @@ class AssistantController {
 				const toolOutputs = [];
 				for (const tc of result.toolCalls) {
 					if (abortController.signal.aborted) {
-						toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "" });
+						toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "", isError: true });
 						continue;
 					}
 					if (this.options.getTab() !== ownerTab) {
 						tabSwitched = true;
-						toolOutputs.push({ tc, text: JSON.stringify({ error: "当前已切换文档标签" }), imageBase64: "" });
+						toolOutputs.push({ tc, text: JSON.stringify({ error: "当前已切换文档标签" }), imageBase64: "", isError: true });
 						continue;
 					}
 					const label = formatToolLabel(tc.name, tc.args);
 					const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
 					let outputObj;
 					let imageBase64 = "";
+					let isError = false;
 					try {
 						const prevTabId = ownerTab?.id;
 						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal);
@@ -4348,6 +4382,7 @@ class AssistantController {
 						turnRecord.steps.push(textLabel);
 						stepHadSuccess = true;
 					} catch (err) {
+						isError = true;
 						if (err?.code === "TAB_SWITCHED") tabSwitched = true;
 						if (err?.name === "AbortError" || abortController.signal.aborted) {
 							chip.className = "ai-step skipped";
@@ -4360,7 +4395,7 @@ class AssistantController {
 						}
 					}
 					this.scrollToBottom(ts);
-					toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64 });
+					toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64, isError });
 				}
 				if (protocol === "gemini") {
 					geminiInput = toolOutputs.map(({ tc, text, imageBase64 }) => {
