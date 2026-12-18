@@ -5734,7 +5734,7 @@ function paintShape(node, shape, box) {
 }
 
 export function createHeaderFooterController(deps) {
-	const { el, getState, documentTab, documentContentKey, isForegroundDocument, formDialogOpen, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, pageView, updateObjectControls, updatePendingChanges, syncColorIndicator, displayPoints } = deps;
+	const { el, getState, documentTab, documentContentKey, isForegroundDocument, formDialogOpen, callTabWASM, changeDocument, fontManager, fontPicker, sizePicker, textFormatButtons, textFontChoice, editorFonts, readTextFont, setStatus, canvasEditor, ensureLocalFonts, pageView, updateObjectControls, updatePendingChanges, syncColorIndicator, displayPoints } = deps;
 	const HF_PT_TO_MM = 25.4 / 72;
 	const HF_MM_TO_PT = 72 / 25.4;
 	const HF_LINE_GAP_MM = 1.6;
@@ -7264,6 +7264,7 @@ export function createHeaderFooterController(deps) {
 			const owner = documentTab();
 			const state = getState();
 			if (hfState.opening || !owner || !owner.state.editing || !owner.state.ready || document.body.hasAttribute("data-busy")) return;
+			if (ensureLocalFonts) void ensureLocalFonts({ tab: owner, syncEditor: true }).then(() => { if (hfState.active) controller.syncToolbar(false); });
 			const seq = ++hfState.loadSeq;
 			hfState.opening = true;
 			canvasEditor.setTool("");

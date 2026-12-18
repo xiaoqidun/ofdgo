@@ -358,12 +358,14 @@ const headerFooterController = createHeaderFooterController({
 	readTextFont,
 	setStatus,
 	canvasEditor,
+	ensureLocalFonts,
 	pageView,
 	updateObjectControls,
 	updatePendingChanges,
 	syncColorIndicator,
 	displayPoints,
 });
+let localFontAutoPrompted = false;
 let remoteDownload = null;
 let wasmWorker = null;
 let wasmRequestID = 0;
@@ -705,6 +707,7 @@ async function openPrintPanel() {
 	if (flushed && await flushed === false) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab) || !tab.state.doc || !tab.state.ready || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
+	if (docNeedsLocalFonts(tab.state.doc)) void ensureLocalFonts({ tab, syncEditor: false, matchDocument: true });
 	tab.print ||= createPrintDialog(tab);
 	tab.print.open({tab, document:documentEntryKey(tab.state.doc.documents?.[tab.state.doc.documentIndex || 0]), call:(name, ...args) => callTabWASM(tab, name, ...args), page:tab.state.pageIndex,
 		selection:tab.state.pageSelection.size ? selectedPageIndexes() : [], annotations:tab.state.renderAnnotations,
@@ -1124,6 +1127,10 @@ annotationFields.CreateForm.addEventListener("submit", async event => {
 		if (entry.kind === "watermark" && !image || entry.kind === "replace" && value("Font") === "current") {
 			let choice = state.textDefaults.fontChoice || state.textFonts[Number(fontPicker.value)];
 			if (!choice || choice.disabled) {
+				if (!state.textFonts.length) {
+					await requestLocalFontsBeforeOpen();
+					updateTextFonts(canvasEditor.selected, true);
+				}
 				if (!state.textFontInitialized) await initializeTextFont(owner);
 				if (!isForegroundDocument(owner) || openSeq !== owner.state.openSeq || owner.state.annotationCreate !== entry) return;
 				choice = state.textDefaults.fontChoice || state.textFonts[Number(fontPicker.value)];
@@ -1967,6 +1974,7 @@ el.closeButton.addEventListener("pointerdown", event => event.preventDefault());
 el.closeButton.addEventListener("click", () => closeDocument().catch(error => showError(error, false)));
 batchElements.Button.addEventListener("click", async () => {
 	const tab = documentTab();
+	void ensureLocalFonts({ tab, syncEditor: false });
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab)) return;
 	if (!batch.formats.length) {
@@ -2046,7 +2054,10 @@ batchElements.Panel.addEventListener("drop", event => {
 	event.preventDefault();
 	if (nativeHost) return;
 	event.stopPropagation();
-	if (!batch.running) addBatchFiles(event.dataTransfer.files);
+	if (!batch.running) {
+		void ensureLocalFonts({ tab: documentTab(), syncEditor: false });
+		addBatchFiles(event.dataTransfer.files);
+	}
 });
 batchElements.Destination.querySelector('[value="directory"]').disabled = !nativeHost && !window.showDirectoryPicker;
 batchElements.Destination.value = nativeHost || window.showDirectoryPicker ? "directory" : "archive";
@@ -5517,6 +5528,7 @@ async function toggleEditor() {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	if (!state.doc || !state.ready || tab.editPreparing || tab.editSwitching || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
+	if (!state.editing) void ensureLocalFonts({ tab, syncEditor: true });
 	if (state.editorInfo && (state.editing || !state.editorSyncPending)) {
 		tab.editPreparing = true;
 		let busy = false;
@@ -5827,6 +5839,7 @@ async function openCreatePanel(insert = false, packageDocument = false) {
 		return;
 	}
 	const tab = documentTab();
+	if (!insert) void ensureLocalFonts({ tab, syncEditor: true });
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab) || workspace.closing || state.saving && packageDocument || document.body.hasAttribute("data-busy")) return;
 	el.createForm.reset();
@@ -6252,6 +6265,10 @@ async function submitRedactForm(event) {
 	el.redactSubmit.disabled = true;
 	el.redactStatus.textContent = "";
 	try {
+		if (overlayText && !state.textFonts.length) {
+			await ensureLocalFonts({ tab, syncEditor: true, forcePrompt: true });
+			if (!isForegroundDocument(tab) || !el.redactPanel.open) return;
+		}
 		const fontData = overlayText ? await resolveAvailableFontBytes(tab) : null;
 		if (!isForegroundDocument(tab) || !el.redactPanel.open) return;
 		let saved;
@@ -6347,6 +6364,7 @@ function openObjectPicker(items = canvasEditor.pageItems(state.pageIndex)) {
 }
 
 function openAnnotationCreate(kind, index, box = null, item = null, info = null) {
+	if (kind === "watermark" || kind === "replace") void ensureLocalFonts({ tab: documentTab(), syncEditor: true });
 	const page = state.doc.pages[index];
 	const width = Math.min(60, page.width), height = 12;
 	state.annotationCreate = { kind, index, item, info, openSeq: state.openSeq, height: box?.height || height };
@@ -7344,6 +7362,7 @@ async function loadEditorFonts(requestPermission = true, tab = documentTab(), wa
 	const tasks = waitPending ? [target.fontCatalogLoading, target.fontFacesLoading].filter(Boolean) : [];
 	if (!target.fontCatalogLoading && fontManager.canReadLocal() && !fontManager.catalogLoaded && fontManager.permission !== "denied"
 		&& (requestPermission || fontManager.permission === "granted")) {
+		if (!nativeHost && fontManager.permission !== "granted") localFontAutoPrompted = true;
 		target.fontCatalogLoading = (async () => {
 			try {
 				await fontManager.queryLocal();
@@ -9187,8 +9206,8 @@ async function openOFDFromDrop(event) {
 	}
 	const otherIndexes = files.map((file, index) => imageFiles.includes(file) ? -1 : index).filter(index => index >= 0);
 	if (!otherIndexes.length) return;
-	if (otherIndexes.some(index => isDocumentFile(files[index])) && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
-		fontManager.queryLocal().catch(() => {});
+	if (otherIndexes.some(index => isDocumentFile(files[index]))) {
+		void ensureLocalFonts({ tab: documentTab(), syncEditor: false });
 	}
 	const resolvedHandles = await Promise.all(handles);
 	for (const index of otherIndexes) {
@@ -10425,6 +10444,7 @@ async function loadLocalFonts() {
 		return;
 	}
 	tab.fontTask = true;
+	if (!nativeHost && fontManager.permission !== "granted") localFontAutoPrompted = true;
 	setBusy(true, state.doc ? "正在匹配字体" : "正在请求授权", 12, state.doc ? STATUS.fonts : "正在请求授权", tab);
 	try {
 		await nextFrame();
@@ -10447,12 +10467,42 @@ async function loadLocalFonts() {
 	}
 }
 
+function docNeedsLocalFonts(doc) {
+	return Boolean(doc?.fonts?.some(font => !font.embedded && (font.used === undefined || font.used > 0) && (!font.status || font.status === "missing" || font.status === "fallback")));
+}
+
+function ensureLocalFonts(options = {}) {
+	const { tab = documentTab(), forcePrompt = false, syncEditor = true, matchDocument = false } = options;
+	if (!fontManager.canReadLocal() || fontManager.catalogLoaded || fontManager.permission === "denied") {
+		return Promise.resolve(fontManager.catalog);
+	}
+	const isPrompt = !nativeHost && fontManager.permission !== "granted";
+	if (isPrompt && !forcePrompt && localFontAutoPrompted) {
+		return Promise.resolve([]);
+	}
+	if (isPrompt) localFontAutoPrompted = true;
+	const openSeq = tab?.state?.openSeq;
+	return fontManager.queryLocal().then(available => {
+		if (syncEditor) {
+			refreshEditorFonts();
+			if (tab && !tab.closed && tab.state.ready && tab.state.editing) {
+				void loadEditorFonts(false, tab).catch(() => {});
+			}
+		}
+		if (matchDocument && tab && !tab.closed && openSeq === tab.state.openSeq && docNeedsLocalFonts(tab.state.doc)) {
+			void runDocumentAutoLocalFonts(openSeq, tab).catch(() => {});
+		}
+		return available;
+	}).catch(() => []);
+}
+
 async function requestLocalFontsBeforeOpen() {
 	const tab = documentTab();
 	if (!fontManager.canReadLocal() || fontManager.catalogLoaded || fontManager.permission === "denied") {
 		return;
 	}
 	if (tab.fontTask) return;
+	if (!nativeHost && fontManager.permission !== "granted") localFontAutoPrompted = true;
 	tab.fontTask = true;
 	setBusy(true, "正在请求授权", 12, "正在请求授权", tab);
 	try {
@@ -14951,6 +15001,7 @@ async function openExportPanel() {
 	if (flushed && await flushed === false) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 	if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
+	if (docNeedsLocalFonts(state.doc)) void ensureLocalFonts({ tab, syncEditor: false, matchDocument: true });
 	if (!workspace.exportFormats.length) {
 		await loadExportFormats(tab).catch(() => {});
 		if (!isForegroundDocument(tab) || !state.doc || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
@@ -15394,7 +15445,7 @@ async function runBatch() {
 	const needsLocalFonts = jobs.some(item => /\.(pdf|xps|oxps)$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
 		|| (item.format || defaultFormat.value) === "ofd" && batchElements.FontMode.value === "1");
 	try {
-		if (needsLocalFonts && fontManager.canReadLocal() && (nativeHost || fontManager.permission === "granted") && !fontManager.catalogLoaded) {
+		if (needsLocalFonts && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
 			fontManager.queryLocal().catch(() => {});
 		}
 		if (archive) {
@@ -15412,8 +15463,8 @@ async function runBatch() {
 			batchElements.Status.textContent = "转换取消";
 			return;
 		}
-		if (needsLocalFonts && fontManager.canReadLocal() && (nativeHost || fontManager.permission === "granted") && !fontManager.catalogLoaded) {
-			await fontManager.queryLocal().catch(() => {});
+		if (needsLocalFonts && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted" || fontManager.catalogPromise)) {
+			await (fontManager.catalogPromise || fontManager.queryLocal()).catch(() => {});
 		}
 		if (batch.canceled) {
 			batchElements.Status.textContent = "转换取消";
@@ -21079,6 +21130,9 @@ function switchStampTab(name) {
 
 function openStampLibraryPanel() {
 	if (!state.doc || !state.editing || !state.ready || isDocumentBusy()) return;
+	void ensureLocalFonts({ tab: documentTab(), syncEditor: true }).then(available => {
+		if (available?.length && el.stampLibraryPanel.open) scheduleVisualSealPreview();
+	});
 	el.stampLibraryStatus.textContent = "";
 	el.stampLibraryPanel.showModal();
 	switchStampTab("generator");
@@ -21475,8 +21529,7 @@ function mountAssistantFeature() {
 		cancelReads: cancelEditorEntryPendingReads, setTabBusy: setBusy,
 		finishSource: completeSource, releaseSrc: s => nativeHost && releaseNative(s),
 		editorFonts: () => editorFonts(null),
-		queryFonts: (t = documentTab()) => fontManager.canReadLocal() && !fontManager.catalogLoaded && fontManager.permission !== "denied"
-			? fontManager.queryLocal().then(() => { refreshEditorFonts(); void loadEditorFonts(false, t); }).catch(() => {}) : Promise.resolve(),
+		queryFonts: (t = documentTab()) => ensureLocalFonts({ tab: t, syncEditor: true }),
 		warmFonts: (t = documentTab()) => { void loadEditorFonts(false, t).catch(() => {}); },
 		probeFont: (f, t = documentTab()) => fontManager.loadFileFaces(f, t.state.ready ? inspectEditorFont(t) : null),
 		ensureEngine: ensureTabEngine, callTab: callTabWASM,

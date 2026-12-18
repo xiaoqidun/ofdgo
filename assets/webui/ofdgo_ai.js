@@ -25,7 +25,6 @@ const SVG_RENDER_DPI = 300;
 const SVG_MAX_PIXEL_DIM = 2400;
 const ANTHROPIC_MAX_TOKENS = 16384;
 const STREAM_RETRY_DELAYS = [1200, 2800];
-const EDIT_INTENT_RE = /(新建|创建|生成|撰写|起草|写一|做一|排版|公文|通知|函|报告|合同|简报|简历|表格|字体|字号|改|修|换|插|加|添|删|水印|批注|高亮|页眉|页脚|目录|图表|柱状图|折线图|饼图|流程图|svg|图片|配图|插图)/i;
 const SVG_ALLOWED_TAGS = new Set([
 	"svg", "g", "defs", "title", "desc", "path", "rect", "circle", "ellipse",
 	"line", "polyline", "polygon", "text", "tspan", "lineargradient", "radialgradient",
@@ -5766,7 +5765,7 @@ class AssistantController {
 		};
 
 		const buildResumePrompt = async () => {
-			const latestCtx = await this.options.getContextPrompt("", abortController.signal, ownerTab);
+			const latestCtx = await this.options.getContextPrompt(abortController.signal, ownerTab);
 			return AI_PROMPTS.buildResumeTurn(latestCtx, effectiveText, turnRecord.steps, turnRecord.memory);
 		};
 
@@ -5846,7 +5845,7 @@ class AssistantController {
 		let userMsgPushedLen = -1;
 
 		try {
-			const contextHeader = await this.options.getContextPrompt(effectiveText, abortController.signal, ownerTab);
+			const contextHeader = await this.options.getContextPrompt(abortController.signal, ownerTab);
 			const attNote = AI_PROMPTS.buildAttachmentNote(turnAttachments);
 			const promptBody = attNote ? `${attNote}\n${effectiveText}` : effectiveText;
 			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, promptBody);
@@ -6643,7 +6642,6 @@ export function createAssistantFeature(api) {
 		await waitTabIdle(tab, signal);
 		if (!tab.state.editing) throw new Error("无法进入编辑");
 	};
-	let browserFontPrompted = false;
 	const collectAvailableFonts = tab => {
 		const live = api.editorFonts();
 		const fallback = tab?.state?.textFonts || [];
@@ -6664,34 +6662,24 @@ export function createAssistantFeature(api) {
 		for (const f of fallback) if (!f?.embedded) push(f);
 		return out;
 	};
-	const ensureFontCatalog = async (allowPrompt = false, signal = null, targetTab = null) => {
+	const ensureFontCatalog = async (signal = null, targetTab = null) => {
 		const tab = targetTab || api.getTab();
-		const hasExternal = collectAvailableFonts(tab).some(f => !f.embedded);
-		if (!hasExternal) {
-			if (nativeHost) {
-				await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
-			} else if (allowPrompt && !browserFontPrompted && typeof window.queryLocalFonts === "function") {
-				browserFontPrompted = true;
-				await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
-			}
-		}
+		await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
 		api.warmFonts(tab);
 		return tab;
 	};
-	const listAvailableFonts = async (limit = 16, allowPrompt = false, signal = null, targetTab = null) => {
-		const tab = await ensureFontCatalog(allowPrompt, signal, targetTab);
+	const listAvailableFonts = async (limit = 16, signal = null, targetTab = null) => {
+		const tab = await ensureFontCatalog(signal, targetTab);
 		return pickPromptFontNames(collectAvailableFonts(tab), limit);
 	};
-	const getContextPrompt = async (userText = "", signal = null, targetTab = null) => {
+	const getContextPrompt = async (signal = null, targetTab = null) => {
 		const tab = targetTab || api.getTab();
 		const cur = tab?.state || api.getState();
-		const wantsEdit = !cur.doc || EDIT_INTENT_RE.test(String(userText || ""));
-		const allowPrompt = !nativeHost && wantsEdit;
-		const fonts = await listAvailableFonts(16, allowPrompt, signal, tab);
+		const fonts = await listAvailableFonts(16, signal, tab);
 		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length, getSelectedObjects(tab), controller.listAttachments(tab?.id));
 	};
 	const resolveFont = async (requested = "", options = {}, signal = null, targetTab = null) => {
-		const tab = await ensureFontCatalog(false, signal, targetTab);
+		const tab = await ensureFontCatalog(signal, targetTab);
 		const fonts = collectAvailableFonts(tab);
 		const externals = fonts.filter(f => !f.embedded);
 		const needBytes = Boolean(options?.needBytes);
@@ -6831,9 +6819,9 @@ export function createAssistantFeature(api) {
 				await ensureEditing(ownerTab, signal);
 				assertOwnerAlive();
 			},
-			listAvailableFonts: (limit = 16, allowPrompt = false) => {
+			listAvailableFonts: (limit = 16) => {
 				assertOwnerAlive();
-				return listAvailableFonts(limit, allowPrompt, signal, ownerTab);
+				return listAvailableFonts(limit, signal, ownerTab);
 			},
 			resolveFont: (requested = "", options = {}) => {
 				assertOwnerAlive();
