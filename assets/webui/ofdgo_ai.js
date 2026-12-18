@@ -6,9 +6,9 @@ const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1";
 const GEMINI_NON_CHAT_RE = /(embedding|imagen|veo|aqa|tts|audio|robotics|computer-use|lyria|nano-banana|-image\b|^antigravity|^deep-research)/i;
 const CONTEXT_CHAR_LIMIT = 120000;
 const TOOL_FOLD_CHAR_LIMIT = 2400;
-const READ_PAGES_CHAR_BUDGET = 28000;
+const READ_PAGES_CHAR_BUDGET = 48000;
 const KEEP_RECENT_TURNS = 4;
-const MAX_IN_TURN_IMAGES = 2;
+const MAX_IN_TURN_IMAGES = 4;
 const MAX_PENDING_IMAGES = 5;
 const MAX_SESSION_IMAGES = 20;
 const MAX_SESSION_IMAGE_BYTES = 64 * 1024 * 1024;
@@ -29,8 +29,6 @@ const SVG_ALLOWED_TAGS = new Set([
 ]);
 const ORDER_ALIASES = { front: "top", top: "top", back: "bottom", bottom: "bottom", forward: "up", up: "up", backward: "down", down: "down" };
 const SVG_ALIGN_SET = new Set(["left", "center", "right"]);
-const MAX_CONSECUTIVE_TOOL_ERRORS = 6;
-const MAX_CONSECUTIVE_REPEAT_CALLS = 4;
 const MODEL_FETCH_TIMEOUT_MS = 20000;
 const RICH_RUNS_SCHEMA = {
 	type: "array",
@@ -52,6 +50,7 @@ const RICH_RUNS_SCHEMA = {
 	},
 };
 const unsupportedVision = new Set();
+const unsupportedMultimodalToolOutput = new Set();
 
 const AI_PRESETS = [
 	{ id: "custom", label: "自由配置", protocol: "openai", endpoint: "" },
@@ -95,7 +94,7 @@ const AI_PROMPTS = {
 		const rules = [
 			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB。",
 			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接针对其ID原地修改，否则先查询对象或读取表格，再用update_object、manage_table或manage_annotations原地处理，避免删除重建。",
-			"排版分工：成篇正文、报告、公文与多页内容优先用append_flow_content自动分页流式排版（支持中式层级编号与悬挂缩进列表、表格单元格富文本混排、用户贴图image块与首页不同眉脚），并结合可用字体区分层级；封面、海报或局部自由定位可组合insert_shape、insert_svg、insert_image与insert_text，按底层到顶层顺序插入避免遮挡。",
+			"排版分工：成篇正文、报告、公文与多页内容优先用append_flow_content自动分页流式排版（支持中式层级编号与悬挂缩进列表、表格单元格富文本混排、用户贴图image块与首页不同眉脚），并结合可用字体区分层级；撰写多页长文档或书籍时按章节连续分批调用append_flow_content续接排版（用上一批返回的endPage与cursorY或pageBreak衔接），直至全部内容完整交付，勿省略或中途停手；封面、海报或局部自由定位可组合insert_shape、insert_svg、insert_image与insert_text，按底层到顶层顺序插入避免遮挡。",
 			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）既可用于识图参考，也可直接用insert_image或流式image块按imageRef插入文档。",
 			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页，一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
 			"用简洁中文回复最终结果，不使用多余表情符号。",
@@ -140,8 +139,11 @@ const AI_PROMPTS = {
 	buildResumeTurn(ctxHeader, userText, steps) {
 		const base = AI_PROMPTS.buildUserTurn(ctxHeader, userText);
 		if (!steps.length) return base;
-		return `${base}\n\n[本轮已完成]\n${steps.join("、")}\n\n历史对话已压缩，请基于当前文档继续未完成步骤，切勿重复新建文档或重复写入已完成内容。`;
+		const recent = steps.length > 30 ? `（共${steps.length}步，最近30步：${steps.slice(-30).join("、")}）` : steps.join("、");
+		return `${base}\n\n[本轮已完成]\n${recent}\n\n历史对话已压缩，请结合当前文档最新页数与内容无缝继续全部未完成步骤，切勿重复新建文档、重复写入已完成章节或提前结束。`;
 	},
+	continueTruncated: "上一条输出因单次长度上限被截断，请紧接上文继续输出并完成全部剩余内容，切勿重复已输出部分。",
+	truncatedToolArgsError: "工具参数JSON不完整（可能因单次输出过长被截断），请拆分为较小批次（例如按章节分批调用append_flow_content）继续完成剩余内容，切勿重复已写入部分。",
 	buildCompactPrompt(summary, transcript) {
 		return [
 			"请将以下文档编辑对话历史压缩为800至1200字的高保真中文摘要，完整保留：1）用户核心目标、格式规范与具体参数约定；2）文档关键结构、已完成的修改及对象/页码信息；3）待办或未完事项。仅输出摘要正文。",
@@ -153,7 +155,7 @@ const AI_PROMPTS = {
 		const parts = [];
 		if (summary) parts.push(summary.slice(0, 1600));
 		for (const rec of records) {
-			const steps = rec.steps?.length ? `（${rec.steps.slice(0, 12).join("、")}）` : "";
+			const steps = rec.steps?.length ? `（共${rec.steps.length}步：${rec.steps.slice(-20).join("、")}）` : "";
 			parts.push(`用户：${String(rec.user || "").slice(0, 300)}${steps}；回复：${String(rec.reply || "").slice(0, 360)}`);
 		}
 		return parts.join("\n").slice(0, 4000);
@@ -315,9 +317,9 @@ function pickPromptFontNames(fonts, limit = 16) {
 }
 
 function serializeOutlines(items, depth = 0, limit = { count: 0 }) {
-	if (!Array.isArray(items) || depth > 6) return [];
+	if (!Array.isArray(items) || depth > 12) return [];
 	const out = [];
-	for (let i = 0; i < items.length && limit.count < 80; i++) {
+	for (let i = 0; i < items.length && limit.count < 1000; i++) {
 		const it = items[i];
 		limit.count++;
 		const node = { index: i, title: it?.title || "", page: it?.page || 0 };
@@ -827,7 +829,7 @@ const AI_TOOLS = [
 					editing: Boolean(st.editing),
 					currentPage: st.pageIndex + 1,
 					pageCount: st.doc.pageCount,
-					pages: (st.doc.pages || []).slice(0, 50).map((p, i) => ({ page: i + 1, width: p.width, height: p.height })),
+					pages: (st.doc.pages || []).map((p, i) => ({ page: i + 1, width: p.width, height: p.height })),
 					availableFonts: await ctx.listAvailableFonts(40),
 					selectedObjects: ctx.getSelectedObjects(),
 					hasHeaderFooter: Boolean(st.lastHeaderFooterResult?.rules?.length),
@@ -839,7 +841,7 @@ const AI_TOOLS = [
 	{
 		name: "read_pages_text",
 		label: () => "读取文本",
-		description: "按页码范围读取文档纯文本（单次最多10页）。",
+		description: "按页码范围读取文档纯文本。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -850,8 +852,9 @@ const AI_TOOLS = [
 		async run(ctx, args) {
 			const st = ctx.requireDoc();
 			const start = clampPage(args.startPage, st.doc.pageCount, 1);
-			const end = Math.max(start, Math.min(st.doc.pageCount, Math.min(start + 9, clampPage(args.endPage, st.doc.pageCount, start))));
-			const perPageLimit = Math.min(8000, Math.max(2400, Math.floor(READ_PAGES_CHAR_BUDGET / (end - start + 1))));
+			const end = Math.max(start, Math.min(st.doc.pageCount, clampPage(args.endPage, st.doc.pageCount, start)));
+			const count = end - start + 1;
+			const perPageLimit = count === 1 ? READ_PAGES_CHAR_BUDGET : Math.max(2400, Math.floor(READ_PAGES_CHAR_BUDGET / count));
 			const pages = [];
 			let remaining = READ_PAGES_CHAR_BUDGET;
 			let truncated = false;
@@ -876,6 +879,7 @@ const AI_TOOLS = [
 				query: { type: "string", description: "关键词或正则" },
 				regex: { type: "boolean" },
 				caseSensitive: { type: "boolean" },
+				limit: { type: "integer", description: "最多返回条数，默认80" },
 			},
 			required: ["query"],
 		},
@@ -883,10 +887,11 @@ const AI_TOOLS = [
 			const st = ctx.requireDoc();
 			const query = String(args.query || "");
 			if (!query) throw new Error("缺少关键词");
+			const limit = Math.max(1, Math.min(500, Math.trunc(Number(args.limit) || 80)));
 			const opts = { regex: Boolean(args.regex), caseSensitive: Boolean(args.caseSensitive), wholeWord: false, crossLine: true };
-			const raw = await ctx.callWASM("ofdgoSearchPages", 0, st.doc.pageCount, query, 50, opts);
+			const raw = await ctx.callWASM("ofdgoSearchPages", 0, st.doc.pageCount, query, limit, opts);
 			const list = Array.isArray(raw) ? raw : [];
-			const matches = list.slice(0, 30).map(m => {
+			const matches = list.map(m => {
 				const b = m.boxes?.[0];
 				return {
 					page: (m.page ?? 0) + 1,
@@ -908,7 +913,7 @@ const AI_TOOLS = [
 				page: { type: "integer", description: "页码，默认当前页" },
 				kind: { type: "string", enum: ["all", "text", "table", "shape", "image"], description: "筛选对象类型，默认all" },
 				offset: { type: "integer", description: "分页偏移，默认0" },
-				limit: { type: "integer", description: "返回条数上限，默认80，最大200" },
+				limit: { type: "integer", description: "返回条数上限，默认120，最大500" },
 			},
 		},
 		async run(ctx, args) {
@@ -926,7 +931,7 @@ const AI_TOOLS = [
 				return k === filter;
 			});
 			const offset = Math.max(0, Math.trunc(Number(args.offset) || 0));
-			const limit = Math.max(1, Math.min(200, Math.trunc(Number(args.limit) || 80)));
+			const limit = Math.max(1, Math.min(500, Math.trunc(Number(args.limit) || 120)));
 			const slice = filtered.slice(offset, offset + limit).map(describePageObject);
 			return {
 				detail: `共${filtered.length}项`,
@@ -1770,7 +1775,7 @@ const AI_TOOLS = [
 					if (kindFilter && kindFilter !== "all" && normalizeAnnotationKind(it.type, it.subtype) !== kindFilter) return false;
 					return true;
 				});
-				const list = filtered.slice(0, 120).map(it => ({
+				const list = filtered.map(it => ({
 					id: it.id,
 					page: it.page,
 					kind: normalizeAnnotationKind(it.type, it.subtype),
@@ -1782,7 +1787,7 @@ const AI_TOOLS = [
 					width: roundMM(it.width),
 					height: roundMM(it.height),
 				}));
-				return { detail: `共${filtered.length}项`, result: { total: filtered.length, truncated: filtered.length > list.length, annotations: list } };
+				return { detail: `共${filtered.length}项`, result: { total: filtered.length, annotations: list } };
 			}
 			await ctx.ensureEditing();
 			const now = ctx.getState();
@@ -2535,6 +2540,22 @@ function isVisionUnsupportedError(err) {
 		|| /(不支持|无法处理|仅支持纯文本).*(图|视觉|多模态)|(图|视觉|多模态).*(不支持|不可用)/.test(msg);
 }
 
+function isToolOutputArrayUnsupportedError(err) {
+	if (!err || isVisionUnsupportedError(err)) return false;
+	const status = Number(err.status) || 0;
+	if (status && status !== 400 && status !== 422) return false;
+	const msg = String(err.message || err || "");
+	return /(function_call_output|input\[\d+\]\.output|\boutput\b).*(string|expected.*string|invalid.*type|must be a string|cannot be.*array|array.*not.*support)|invalid_type.*\boutput\b/i.test(msg);
+}
+
+function isGeminiInteractionResetError(err) {
+	if (!err) return false;
+	const status = Number(err.status) || 0;
+	if (status && status !== 400 && status !== 404) return false;
+	const msg = String(err.message || err || "");
+	return /(previous_interaction|interaction.*(not found|expired|invalid|closed|failed)|function_result|tool.*call.*match)/i.test(msg);
+}
+
 function isRetryableStreamError(err) {
 	if (!err || err.name === "AbortError") return false;
 	const status = Number(err.status) || 0;
@@ -2642,10 +2663,11 @@ async function runSSEStream(req, onJSON, signal) {
 function collectOpenAIFunctionCall(item, toolCalls) {
 	if (item?.type !== "function_call") return;
 	let parsedArgs = {};
+	let parseError = false;
 	if (typeof item.arguments === "string" && item.arguments.trim()) {
-		try { parsedArgs = JSON.parse(item.arguments); } catch {}
+		try { parsedArgs = JSON.parse(item.arguments); } catch { parseError = true; }
 	}
-	toolCalls.push({ id: item.call_id || item.id, name: item.name, args: parsedArgs });
+	toolCalls.push({ id: item.call_id || item.id, name: item.name, args: parsedArgs, parseError });
 }
 
 async function probeGeminiModelAvailable(ep, headers, name, signal) {
@@ -2847,10 +2869,11 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			const step = steps.get(obj.index ?? obj.step_id);
 			if (step?.type === "function_call") {
 				let parsedArgs = step.argsObj && Object.keys(step.argsObj).length ? step.argsObj : {};
+				let parseError = false;
 				if (step.argsText.trim()) {
-					try { parsedArgs = JSON.parse(step.argsText); } catch {}
+					try { parsedArgs = JSON.parse(step.argsText); } catch { parseError = true; }
 				}
-				toolCalls.push({ id: step.callId, name: step.name, args: parsedArgs });
+				toolCalls.push({ id: step.callId, name: step.name, args: parsedArgs, parseError });
 			}
 		}
 	}, signal);
@@ -2925,10 +2948,22 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 				if (outTok > 0) outputTokens = outTok;
 				if (rTok > 0) thoughtTokens = rTok;
 			}
-			if (Array.isArray(obj.response?.output) && !completedItems.length) {
-				for (const item of obj.response.output) {
-					completedItems.push(item);
-					collectOpenAIFunctionCall(item, toolCalls);
+			if (Array.isArray(obj.response?.output)) {
+				if (!completedItems.length) {
+					for (const item of obj.response.output) {
+						completedItems.push(item);
+						collectOpenAIFunctionCall(item, toolCalls);
+					}
+				} else {
+					const seenCalls = new Set(toolCalls.map(tc => tc.id).filter(Boolean));
+					for (const item of obj.response.output) {
+						const cid = item?.type === "function_call" ? (item.call_id || item.id) : "";
+						if (cid && !seenCalls.has(cid)) {
+							seenCalls.add(cid);
+							completedItems.push(item);
+							collectOpenAIFunctionCall(item, toolCalls);
+						}
+					}
 				}
 			}
 		}
@@ -3043,11 +3078,12 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 			if (b.text) assistantContent.push({ type: "text", text: b.text });
 		} else if (b.type === "tool_use") {
 			let parsedInput = {};
+			let parseError = false;
 			if (b.inputText.trim()) {
-				try { parsedInput = JSON.parse(b.inputText); } catch {}
+				try { parsedInput = JSON.parse(b.inputText); } catch { parseError = true; }
 			}
 			assistantContent.push({ type: "tool_use", id: b.id, name: b.name, input: parsedInput });
-			toolCalls.push({ id: b.id, name: b.name, args: parsedInput });
+			toolCalls.push({ id: b.id, name: b.name, args: parsedInput, parseError });
 		}
 	}
 	if (assistantContent.length) {
@@ -3073,6 +3109,208 @@ function findUserTurnIndices(list) {
 	return starts;
 }
 
+function sanitizeOpenAIInput(list) {
+	if (!Array.isArray(list) || !list.length) return;
+	const out = [];
+	let pendingReasoning = [];
+	const brokenText = JSON.stringify({ error: "上次操作未完成" });
+	let i = 0;
+	while (i < list.length) {
+		const item = list[i];
+		if (!item || typeof item !== "object") {
+			i++;
+			continue;
+		}
+		if (item.type === "reasoning") {
+			pendingReasoning.push(item);
+			i++;
+			continue;
+		}
+		if (item.type === "function_call_output") {
+			i++;
+			continue;
+		}
+		if (item.type === "function_call") {
+			const groupItems = [];
+			const callIds = [];
+			while (i < list.length && (list[i]?.type === "function_call" || list[i]?.type === "reasoning")) {
+				const cur = list[i++];
+				groupItems.push(cur);
+				if (cur.type === "function_call") {
+					const cid = cur.call_id || cur.id;
+					if (cid) callIds.push(cid);
+				}
+			}
+			const wanted = new Set(callIds);
+			const matched = new Map();
+			const deferredUsers = [];
+			while (i < list.length) {
+				const cur = list[i];
+				if (!cur || typeof cur !== "object") {
+					i++;
+					continue;
+				}
+				if (cur.type === "function_call_output") {
+					if (cur.call_id && wanted.has(cur.call_id) && !matched.has(cur.call_id)) {
+						matched.set(cur.call_id, cur);
+					}
+					i++;
+					continue;
+				}
+				if (cur.role === "user" && !isRealUserTurnItem(cur) && matched.size < wanted.size) {
+					deferredUsers.push(cur);
+					i++;
+					continue;
+				}
+				break;
+			}
+			const hasNext = i < list.length;
+			if (!callIds.length) {
+				pendingReasoning = [];
+				continue;
+			}
+			if (matched.size < callIds.length && !hasNext) {
+				pendingReasoning = [];
+				continue;
+			}
+			out.push(...pendingReasoning, ...groupItems);
+			pendingReasoning = [];
+			for (const cid of callIds) {
+				out.push(matched.get(cid) || { type: "function_call_output", call_id: cid, output: brokenText });
+			}
+			out.push(...deferredUsers);
+			continue;
+		}
+		if (item.role === "user") {
+			pendingReasoning = [];
+			out.push(item);
+		} else {
+			out.push(...pendingReasoning, item);
+			pendingReasoning = [];
+		}
+		i++;
+	}
+	list.splice(0, list.length, ...out);
+}
+
+function normalizeAnthropicBlocks(content) {
+	if (Array.isArray(content)) return content.filter(Boolean);
+	const text = String(content || "");
+	return text ? [{ type: "text", text }] : [];
+}
+
+function sanitizeAnthropicMessages(list) {
+	if (!Array.isArray(list) || !list.length) return;
+	const brokenText = JSON.stringify({ error: "上次操作未完成" });
+	const normalized = [];
+	for (const msg of list) {
+		if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue;
+		const blocks = normalizeAnthropicBlocks(msg.content);
+		if (!blocks.length) continue;
+		normalized.push({ role: msg.role, content: blocks });
+	}
+	const out = [];
+	let i = 0;
+	while (i < normalized.length) {
+		const msg = normalized[i];
+		if (!out.length && msg.role !== "user") {
+			i++;
+			continue;
+		}
+		if (msg.role === "user") {
+			const clean = msg.content.filter(b => b.type !== "tool_result");
+			if (clean.length) out.push({ role: "user", content: clean });
+			i++;
+			continue;
+		}
+		const toolUses = msg.content.filter(b => b.type === "tool_use" && b.id);
+		if (!toolUses.length) {
+			out.push(msg);
+			i++;
+			continue;
+		}
+		const next = normalized[i + 1];
+		const wanted = toolUses.map(b => b.id);
+		const wantedSet = new Set(wanted);
+		if (!next || next.role !== "user") {
+			if (i + 1 >= normalized.length) {
+				i++;
+				continue;
+			}
+			out.push(msg);
+			out.push({
+				role: "user",
+				content: wanted.map(id => ({ type: "tool_result", tool_use_id: id, is_error: true, content: [{ type: "text", text: brokenText }] })),
+			});
+			i++;
+			continue;
+		}
+		const resultMap = new Map();
+		const extras = [];
+		for (const b of next.content) {
+			if (b.type === "tool_result") {
+				if (b.tool_use_id && wantedSet.has(b.tool_use_id) && !resultMap.has(b.tool_use_id)) {
+					resultMap.set(b.tool_use_id, b);
+				}
+			} else {
+				extras.push(b);
+			}
+		}
+		if (!resultMap.size && !extras.length && i + 2 >= normalized.length) {
+			i += 2;
+			continue;
+		}
+		const fixedResults = wanted.map(id => resultMap.get(id) || { type: "tool_result", tool_use_id: id, is_error: true, content: [{ type: "text", text: brokenText }] });
+		out.push(msg);
+		out.push({ role: "user", content: [...fixedResults, ...extras] });
+		i += 2;
+	}
+	const merged = [];
+	for (const msg of out) {
+		const prev = merged[merged.length - 1];
+		if (prev && prev.role === msg.role) prev.content = [...prev.content, ...msg.content];
+		else merged.push(msg);
+	}
+	list.splice(0, list.length, ...merged);
+}
+
+function downgradeOpenAIToolOutputImages(session) {
+	const oa = session.openaiInput;
+	if (!Array.isArray(oa) || !oa.length) return false;
+	const next = [];
+	let changed = false;
+	let i = 0;
+	while (i < oa.length) {
+		if (oa[i]?.type === "function_call_output") {
+			const groupImages = [];
+			while (i < oa.length && oa[i]?.type === "function_call_output") {
+				const item = oa[i++];
+				if (Array.isArray(item.output)) {
+					changed = true;
+					const texts = [];
+					for (const part of item.output) {
+						if (part?.type === "input_image" && part.image_url) groupImages.push(part);
+						else if (typeof part?.text === "string" && part.text) texts.push(part.text);
+					}
+					next.push({ ...item, output: texts.join("\n") || "{}" });
+				} else {
+					next.push(item);
+				}
+			}
+			if (groupImages.length) {
+				next.push({
+					role: "user",
+					content: [{ type: "input_text", text: AI_PROMPTS.imagePreviewLabel }, ...groupImages],
+				});
+			}
+			continue;
+		}
+		next.push(oa[i++]);
+	}
+	if (changed) oa.splice(0, oa.length, ...next);
+	return changed;
+}
+
 function pruneSession(session) {
 	const oa = session.openaiInput;
 	const oaUserIdx = findUserTurnIndices(oa);
@@ -3086,15 +3324,29 @@ function pruneSession(session) {
 			if (i < oaImageCutoff) {
 				item.content = item.content.map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
 			} else if (!isRealUserTurnItem(item)) {
-				oaCurImages.push(item);
+				oaCurImages.push({ field: "content", item });
 			}
 		}
-		if (i < oaToolCutoff && item.type === "function_call_output" && typeof item.output === "string" && item.output.length > TOOL_FOLD_CHAR_LIMIT) {
-			item.output = AI_PROMPTS.foldLongText(item.output);
+		if (item.type === "function_call_output") {
+			if (Array.isArray(item.output)) {
+				if (item.output.some(p => p?.type === "input_image")) {
+					if (i < oaImageCutoff) {
+						item.output = item.output.map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
+					} else {
+						oaCurImages.push({ field: "output", item });
+					}
+				}
+				if (i < oaToolCutoff && item.output.some(p => p?.type === "input_text" && typeof p.text === "string" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
+					item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+				}
+			} else if (i < oaToolCutoff && typeof item.output === "string" && item.output.length > TOOL_FOLD_CHAR_LIMIT) {
+				item.output = AI_PROMPTS.foldLongText(item.output);
+			}
 		}
 	}
 	for (let i = 0; i < oaCurImages.length - MAX_IN_TURN_IMAGES; i++) {
-		oaCurImages[i].content = oaCurImages[i].content.map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
+		const entry = oaCurImages[i];
+		entry.item[entry.field] = entry.item[entry.field].map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
 	}
 	const an = session.anthropicMessages;
 	const anUserIdx = findUserTurnIndices(an);
@@ -3150,6 +3402,12 @@ function estimatePayloadChars(payload) {
 				} else if (typeof part?.text === "string") total += part.text.length;
 				else { try { total += JSON.stringify(part).length; } catch {} }
 			}
+		} else if (item.type === "function_call_output" && Array.isArray(item.output)) {
+			for (const part of item.output) {
+				if (part?.type === "input_image" || part?.type === "image") total += 1200;
+				else if (typeof part?.text === "string") total += part.text.length;
+			}
+			total += 32;
 		} else if (typeof item.output === "string") {
 			total += item.output.length + 32;
 		} else if (typeof item.content === "string") {
@@ -3181,6 +3439,8 @@ function estimatePayloadTokens(payload) {
 				total += estimatePayloadTokens(item.content);
 			} else if (typeof item.text === "string") {
 				total += estimateTokens(item.text);
+			} else if (item.type === "function_call_output" && Array.isArray(item.output)) {
+				total += estimatePayloadTokens(item.output) + 10;
 			} else if (typeof item.output === "string") {
 				total += estimateTokens(item.output) + 10;
 			} else if (typeof item.content === "string") {
@@ -3241,6 +3501,8 @@ function stripSessionImages(session, geminiInput) {
 	for (const item of session.openaiInput) {
 		if (item?.role === "user" && Array.isArray(item.content)) {
 			item.content = item.content.map(part => part?.type === "input_image" ? { type: "input_text", text: note } : part);
+		} else if (item?.type === "function_call_output" && Array.isArray(item.output)) {
+			item.output = item.output.map(part => part?.type === "input_image" ? { type: "input_text", text: note } : part);
 		}
 	}
 	for (const msg of session.anthropicMessages) {
@@ -4062,7 +4324,11 @@ class AssistantController {
 		let lastCompactStep = -99;
 		let lastOverflowStep = -99;
 		let visionRetried = false;
+		let toolArrayRetried = false;
+		let geminiResetRetried = false;
 		let sentImageInStep = false;
+		let sentArrayToolOutput = false;
+		let emptyTruncatedCount = 0;
 		let fullText = "";
 		let pendingThink = "";
 		let renderDirty = false;
@@ -4135,19 +4401,34 @@ class AssistantController {
 
 		const pushToolOutputs = toolOutputs => {
 			if (protocol === "openai") {
+				const useArrayOutput = !unsupportedMultimodalToolOutput.has(visionKey);
+				let usedArray = false;
+				const fallbackImages = [];
 				for (const { tc, text, imageBase64 } of toolOutputs) {
-					session.openaiInput.push({ type: "function_call_output", call_id: tc.id, output: text });
-					if (imageBase64) {
+					if (imageBase64 && useArrayOutput) {
+						usedArray = true;
 						session.openaiInput.push({
-							role: "user",
-							content: [
-								{ type: "input_text", text: AI_PROMPTS.imagePreviewLabel },
+							type: "function_call_output",
+							call_id: tc.id,
+							output: [
+								{ type: "input_text", text },
 								{ type: "input_image", image_url: `data:image/png;base64,${imageBase64}` },
 							],
 						});
+					} else {
+						session.openaiInput.push({ type: "function_call_output", call_id: tc.id, output: text });
+						if (imageBase64) fallbackImages.push({ type: "input_image", image_url: `data:image/png;base64,${imageBase64}` });
 					}
 				}
-			} else if (protocol === "anthropic") {
+				if (fallbackImages.length) {
+					session.openaiInput.push({
+						role: "user",
+						content: [{ type: "input_text", text: AI_PROMPTS.imagePreviewLabel }, ...fallbackImages],
+					});
+				}
+				return usedArray;
+			}
+			if (protocol === "anthropic") {
 				const userContent = toolOutputs.map(({ tc, text, imageBase64, isError }) => {
 					const blocks = [{ type: "text", text }];
 					if (imageBase64) blocks.push({ type: "image", source: { type: "base64", media_type: "image/png", data: imageBase64 } });
@@ -4157,19 +4438,19 @@ class AssistantController {
 				});
 				session.anthropicMessages.push({ role: "user", content: userContent });
 			}
+			return false;
 		};
 
 		let gotAssistantTurn = false;
 		let userMsgPushedLen = -1;
-		let consecutiveErrSteps = 0;
-		let lastBatchSig = "";
-		let repeatBatchCount = 0;
 
 		try {
 			const contextHeader = await this.options.getContextPrompt(effectiveText, abortController.signal);
 			const attNote = AI_PROMPTS.buildAttachmentNote(turnAttachments);
 			const promptBody = attNote ? `${attNote}\n${effectiveText}` : effectiveText;
 			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, promptBody);
+			if (protocol === "openai") sanitizeOpenAIInput(session.openaiInput);
+			else if (protocol === "anthropic") sanitizeAnthropicMessages(session.anthropicMessages);
 			pruneSession(session);
 			if (session.transcript.length >= 2 && estimateSessionChars(session, protocol) > CONTEXT_CHAR_LIMIT) {
 				await compactSession(session, protocol, profile, abortController.signal, KEEP_RECENT_TURNS);
@@ -4204,6 +4485,8 @@ class AssistantController {
 
 			for (let step = 0; ; step++) {
 				if (abortController.signal.aborted) break;
+				if (protocol === "openai") sanitizeOpenAIInput(session.openaiInput);
+				else if (protocol === "anthropic") sanitizeAnthropicMessages(session.anthropicMessages);
 				pruneSession(session);
 				if (step > 0 && step - lastCompactStep >= 2 && estimateSessionChars(session, protocol) > CONTEXT_CHAR_LIMIT * 1.35) {
 					await compactSession(session, protocol, profile, abortController.signal, 0, turnRecord);
@@ -4275,9 +4558,19 @@ class AssistantController {
 						}
 					}
 				} catch (err) {
+					if (protocol === "openai" && sentArrayToolOutput && !toolArrayRetried && isToolOutputArrayUnsupportedError(err)) {
+						toolArrayRetried = true;
+						sentArrayToolOutput = false;
+						unsupportedMultimodalToolOutput.add(visionKey);
+						if (downgradeOpenAIToolOutputImages(session)) {
+							step--;
+							continue;
+						}
+					}
 					if (sentImageInStep && !visionRetried && isVisionUnsupportedError(err)) {
 						visionRetried = true;
 						sentImageInStep = false;
+						sentArrayToolOutput = false;
 						unsupportedVision.add(visionKey);
 						geminiInput = stripSessionImages(session, geminiInput);
 						step--;
@@ -4292,6 +4585,17 @@ class AssistantController {
 						if (!gotAssistantTurn) userMsgPushedLen = 0;
 						pushUserMessage(resumeText);
 						geminiInput = resumeText;
+						step--;
+						continue;
+					}
+					if (protocol === "gemini" && session.geminiInteractionId && !geminiResetRetried && isGeminiInteractionResetError(err)) {
+						geminiResetRetried = true;
+						const records = [...session.transcript, turnRecord];
+						session.summary = AI_PROMPTS.buildFallbackSummary(session.summary, records.slice(-12));
+						session.geminiInteractionId = "";
+						session.geminiEstTokens = 0;
+						session.estimatedChars = session.summary.length;
+						geminiInput = await buildResumePrompt();
 						step--;
 						continue;
 					}
@@ -4324,27 +4628,28 @@ class AssistantController {
 				finishThink();
 				paintSpeed(true);
 				sentImageInStep = false;
+				sentArrayToolOutput = false;
 				if (!result.toolCalls.length) {
 					if (result.truncated) {
-						fullText = `${fullText.trimEnd()}\n\n（输出已达模型长度上限，可回复“继续”补充剩余内容）`;
-						mdRenderer.update(fullText);
-					} else if (!fullText.trim()) {
+						emptyTruncatedCount = turnText.trim() ? 0 : emptyTruncatedCount + 1;
+						if (emptyTruncatedCount < 2 && !abortController.signal.aborted) {
+							this.appendStepNote(stepsWrap, "done", "自动续写 · 接续输出", ts);
+							pushUserMessage(AI_PROMPTS.continueTruncated);
+							if (protocol === "gemini") geminiInput = AI_PROMPTS.continueTruncated;
+							continue;
+						}
+					}
+					if (!fullText.trim()) {
 						fullText = "已完成";
 						mdRenderer.update(fullText);
 					}
 					break;
 				}
+				emptyTruncatedCount = 0;
 				if (turnText && !fullText.endsWith("\n")) {
 					fullText += "\n";
 					mdRenderer.update(fullText);
 				}
-				const batchSig = JSON.stringify(result.toolCalls.map(tc => [tc.name, tc.args || {}]));
-				if (batchSig === lastBatchSig) repeatBatchCount++;
-				else {
-					lastBatchSig = batchSig;
-					repeatBatchCount = 1;
-				}
-				let stepHadSuccess = false;
 				let tabSwitched = false;
 				const toolOutputs = [];
 				for (const tc of result.toolCalls) {
@@ -4358,6 +4663,11 @@ class AssistantController {
 						continue;
 					}
 					const label = formatToolLabel(tc.name, tc.args);
+					if (tc.parseError) {
+						this.appendStepNote(stepsWrap, "failed", `${label} · 参数被截断，将自动分批续写`, ts);
+						toolOutputs.push({ tc, text: JSON.stringify({ error: AI_PROMPTS.truncatedToolArgsError }), imageBase64: "", isError: true });
+						continue;
+					}
 					const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
 					let outputObj;
 					let imageBase64 = "";
@@ -4380,7 +4690,6 @@ class AssistantController {
 						chip.className = "ai-step done";
 						chip.textContent = textLabel;
 						turnRecord.steps.push(textLabel);
-						stepHadSuccess = true;
 					} catch (err) {
 						isError = true;
 						if (err?.code === "TAB_SWITCHED") tabSwitched = true;
@@ -4404,14 +4713,11 @@ class AssistantController {
 						return { type: "function_result", name: tc.name, call_id: tc.id, result: parts };
 					});
 				} else {
-					pushToolOutputs(toolOutputs);
+					sentArrayToolOutput = pushToolOutputs(toolOutputs);
 				}
-				consecutiveErrSteps = stepHadSuccess ? 0 : consecutiveErrSteps + 1;
 				let haltNote = "";
 				if (abortController.signal.aborted) haltNote = "任务中止 · 已停止";
 				else if (tabSwitched) haltNote = "任务中止 · 已切标签";
-				else if (repeatBatchCount >= MAX_CONSECUTIVE_REPEAT_CALLS) haltNote = "任务中止 · 重复调用";
-				else if (consecutiveErrSteps >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续异常";
 				if (haltNote) {
 					this.appendStepNote(stepsWrap, "skipped", haltNote, ts);
 					if (protocol === "anthropic") {
@@ -4429,6 +4735,8 @@ class AssistantController {
 			} else if (protocol === "anthropic" && session.anthropicMessages.at(-1)?.role === "user") {
 				session.anthropicMessages.push({ role: "assistant", content: [{ type: "text", text: "本次操作未完成。" }] });
 			}
+			if (protocol === "openai") sanitizeOpenAIInput(session.openaiInput);
+			else if (protocol === "anthropic") sanitizeAnthropicMessages(session.anthropicMessages);
 			if (stepGenStart > 0 && stepEstTokens > 0) {
 				genMs += Math.max(50, (stepLastDelta || performance.now()) - stepGenStart);
 				completedTokens += Math.round(stepEstTokens);

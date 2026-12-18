@@ -33,7 +33,7 @@ import (
 const (
 	aiMaxFetchBodyBytes   = 8 << 20
 	aiMaxErrorBodyBytes   = 256 << 10
-	aiMaxStreamLineBytes  = 4 << 20
+	aiMaxStreamLineBytes  = 16 << 20
 	aiDefaultFetchTimeout = 90 * time.Second
 )
 
@@ -45,7 +45,7 @@ var aiTransport = &http.Transport{
 	MaxIdleConns:          16,
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   15 * time.Second,
-	ResponseHeaderTimeout: 90 * time.Second,
+	ResponseHeaderTimeout: 300 * time.Second,
 }
 
 // aiClient 供原生端AI接口复用的无总超时HTTP客户端，禁止HTTPS降级并在跨域重定向时剥离敏感认证头
