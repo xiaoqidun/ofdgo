@@ -1342,7 +1342,7 @@ func (e *Editor) formatTargetsText(page int, paths []ObjectPath, patch TextForma
 			if err := value.ApplyFormat(0, value.Len(), patch); err != nil {
 				return err
 			}
-			if err := e.updateRichTextFrame(page, id, value, 0, 0, reflow); err != nil {
+			if err := e.updateRichTextFrame(page, id, value, 0, 0, reflow, false); err != nil {
 				return err
 			}
 		}

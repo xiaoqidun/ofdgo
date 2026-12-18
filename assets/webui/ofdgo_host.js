@@ -55,7 +55,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+	"ofdgoListHeaderFooter", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
 	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
@@ -2300,6 +2300,21 @@ export async function aiFetch(req, signal) {
 	};
 }
 
+const AI_STREAM_IDLE_TIMEOUT_MS = 120000;
+
+function parseRetryAfterHeaderMs(raw) {
+	const s = String(raw || "").trim();
+	if (!s) return 0;
+	const secs = Number(s);
+	if (Number.isFinite(secs) && secs > 0) return Math.min(60000, Math.round(secs * 1000));
+	const ts = Date.parse(s);
+	if (Number.isFinite(ts)) {
+		const diff = ts - Date.now();
+		if (diff > 0) return Math.min(60000, diff);
+	}
+	return 0;
+}
+
 export async function aiStream(req, onLine, signal) {
 	if (nativeHost) {
 		ensureNativeAIEvents();
@@ -2327,7 +2342,14 @@ export async function aiStream(req, onLine, signal) {
 			}
 			signal?.addEventListener("abort", onAbort, { once: true });
 			aiStreamListeners.set(id, payload => {
-				if (payload.type === "line") {
+				if (payload.type === "lines" && Array.isArray(payload.lines)) {
+					try {
+						for (const line of payload.lines) onLine(line || "");
+					} catch (err) {
+						nativeHost.notify("intelligence.cancel", { id });
+						finish(err);
+					}
+				} else if (payload.type === "line") {
 					try { onLine(payload.line || ""); } catch (err) { nativeHost.notify("intelligence.cancel", { id }); finish(err); }
 				} else if (payload.type === "done") {
 					finish();
@@ -2336,6 +2358,7 @@ export async function aiStream(req, onLine, signal) {
 				} else if (payload.type === "error") {
 					const err = new Error(payload.message || (payload.status ? `HTTP ${payload.status}` : "请求失败"));
 					err.status = payload.status || 0;
+					if (payload.retryAfterMs > 0) err.retryAfterMs = payload.retryAfterMs;
 					finish(err);
 				}
 			});
@@ -2355,15 +2378,29 @@ export async function aiStream(req, onLine, signal) {
 		const msg = (await resp.text()).trim();
 		const err = new Error(msg || `HTTP ${resp.status}`);
 		err.status = resp.status;
+		const retryAfterMs = parseRetryAfterHeaderMs(resp.headers?.get("retry-after"));
+		if (retryAfterMs > 0) err.retryAfterMs = retryAfterMs;
 		throw err;
 	}
 	const reader = resp.body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
 	let completed = false;
+	let idleTimer = null;
+	const readChunkWithTimeout = () => new Promise((resolve, reject) => {
+		clearTimeout(idleTimer);
+		idleTimer = setTimeout(() => {
+			reader.cancel().catch(() => {});
+			reject(new Error("流式响应读取超时"));
+		}, AI_STREAM_IDLE_TIMEOUT_MS);
+		reader.read().then(
+			res => { clearTimeout(idleTimer); resolve(res); },
+			err => { clearTimeout(idleTimer); reject(err); },
+		);
+	});
 	try {
 		while (true) {
-			const { value, done } = await reader.read();
+			const { value, done } = await readChunkWithTimeout();
 			if (value) {
 				buffer += decoder.decode(value, { stream: true });
 				let start = 0;
@@ -2383,6 +2420,7 @@ export async function aiStream(req, onLine, signal) {
 			}
 		}
 	} finally {
+		clearTimeout(idleTimer);
 		if (!completed) await reader.cancel().catch(() => {});
 		reader.releaseLock();
 	}

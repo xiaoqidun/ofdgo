@@ -7796,7 +7796,8 @@ async function insertObject(event) {
 			? await callWASM("ofdgoChangeCompositeObjects", item.index, objectParent(item), [item.id], "image", data)
 			: item ? await callWASM("ofdgoReplaceImage", item.index, item.id, data, fit)
 			: await callWASM("ofdgoInsertImage", index, data, x, y, page.width - x * 2);
-		if (tab.closed || state.doc !== originalDocument || state.editorInfo?.revision !== revision) return;
+		if (tab.closed || state.wasmSeq !== wasmSeq) return;
+		if (!ai && (state.doc !== originalDocument || state.editorInfo?.revision !== revision)) return;
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
 			const foreground = isForegroundDocument(tab);
 			documentDialogs.closeFor(tab, el.insertPanel);
@@ -8269,8 +8270,8 @@ const LIGHT_EDIT_OPERATIONS = new Set([
 	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop",
 	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
 	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
-	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
-	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoChangePage", "ofdgoBatchPages",
+	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
+	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoChangePage", "ofdgoBatchPages", "ofdgoChangeInvoice",
 	"ofdgoUndo", "ofdgoRedo",
 ]);
 
@@ -8290,10 +8291,14 @@ function flushPendingFontTasks(tab) {
 
 async function changeDocument(name, item, ...args) {
 	const aiTab = item?.[AI_ORIGIN] || null;
+	const aiSignal = aiTab ? item?.signal || null : null;
 	const ai = Boolean(aiTab);
 	if (ai) item = null;
+	if (aiSignal?.aborted) throw new DOMException("已中止请求", "AbortError");
 	const tab = aiTab || documentTab(), state = tab.state;
-	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
+	const callWASM = aiSignal
+		? (op, ...rest) => callTabWASM(tab, op, ...rest, wasmCallOptions({ silent: true, signal: aiSignal }))
+		: (op, ...rest) => callTabWASM(tab, op, ...rest);
 	if (tab.closed || !state.editing || (ai ? tab.busy : document.body.hasAttribute("data-busy"))) {
 		return;
 	}
@@ -8309,6 +8314,7 @@ async function changeDocument(name, item, ...args) {
 		try {
 			await previous.catch(() => {});
 			while (tab.lightEditPromise) await tab.lightEditPromise.catch(() => {});
+			if (aiSignal?.aborted) throw new DOMException("已中止请求", "AbortError");
 			if (tab.closed || tab.state !== state || (!ai && !isForegroundDocument(tab)) || !state.editing || state.wasmSeq !== queuedWasmSeq || state.sessionSeq !== queuedSessionSeq || (ai ? tab.busy : document.body.hasAttribute("data-busy"))) {
 				return;
 			}
@@ -8416,7 +8422,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const scoped = members.some(member => member.scoped);
 		const ids = item ? Array.isArray(item.id) && !item.items ? item.id : members.map(member => member.id) : [];
 		const annotated = !scoped && ids.some(id => typeof id === "string" && (id.startsWith("annotation:") || id.startsWith("signature:")));
-		const inserting = ["ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertInk", "ofdgoInsertTable"].includes(name) || name === "ofdgoSaveRichText" && !item;
+		const inserting = ["ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable"].includes(name) || name === "ofdgoSaveRichText" && !item;
 		const editingAnnotation = name === "ofdgoWriteAnnotation" && Boolean(state.annotationCreate?.item);
 		const scopedRichText = scoped && name === "ofdgoSaveRichText";
 		if (scopedRichText) args.push(scope);
@@ -8425,9 +8431,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
 		const runChangeCall = () => item && ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)
 			? callWASM(name, item.index, ids, ...args)
-			: commitParagraph
+			: item && commitParagraph
 			? callWASM(name, item.index, item.paragraphIDs, ...args)
-			: textSelection
+			: item && textSelection
 			? callWASM(name, item.index, item.selectionIDs, ...args)
 			: scoped && operation && (scope === null || operation === "copy" && members.some(member => member.container !== members[0].container))
 			? callWASM("ofdgoChangeSelection", item.index, ids, operation, ...args)
@@ -8461,7 +8467,8 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		} else {
 			doc = await runChangeCall();
 		}
-		if (tab.closed || state.doc !== originalDocument || state.editorInfo?.revision !== revision) return;
+		if (tab.closed || state.wasmSeq !== wasmSeq) return;
+		if (!ai && (state.doc !== originalDocument || state.editorInfo?.revision !== revision)) return;
 		if (name === "ofdgoProcessFonts") state.fontProcessResult = doc.fontChanges || [];
 		if (name === "ofdgoReplaceText") state.lastReplaceResult = doc.replaceResult || null;
 		if (name === "ofdgoRedactRegions" || name === "ofdgoRedactSearch") state.lastRedactReport = doc.report || null;
@@ -10241,6 +10248,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	const previousIndex = workspace.tabs.indexOf(previous);
 	const replacePrevious = previousIndex >= 0 && !workspace.switching && !previous.closed && !previous.replacing
 		&& !previous.closing && !previous.state.doc && !previous.opening && !previous.state.dirty && !previous.error
+		&& !assistantFeature?.isProtectedTab?.(previous)
 		&& !documentDialogs?.current(previous)?.stack.length;
 	if (replacePrevious) {
 		previous.replacing = true;
@@ -21472,8 +21480,11 @@ function mountAssistantFeature() {
 		warmFonts: (t = documentTab()) => { void loadEditorFonts(false, t).catch(() => {}); },
 		probeFont: (f, t = documentTab()) => fontManager.loadFileFaces(f, t.state.ready ? inspectEditorFont(t) : null),
 		ensureEngine: ensureTabEngine, callTab: callTabWASM,
+		recoverFont: (t, id, text, item = null) => recoverEmbeddedFont(t || documentTab(), id, text, item),
 		callWASM: (t, n, ...a) => callTabWASM(t || documentTab(), n, ...a, wasmCallOptions({ silent: true })),
+		callWASMSignal: (t, sig, n, ...a) => callTabWASM(t || documentTab(), n, ...a, wasmCallOptions({ silent: true, signal: sig })),
 		changeDocument: (t, n, ...a) => changeDocument(n, { [AI_ORIGIN]: t || documentTab() }, ...a),
+		changeDocumentSignal: (t, sig, n, ...a) => changeDocument(n, { [AI_ORIGIN]: t || documentTab(), signal: sig }, ...a),
 		renderPage: (i, o) => runViewAction(() => pageView.renderPage(i, { fit: false, ...o })),
 		openEmptyTab: openEmptyDocumentTab,
 		addTab: () => { const t = createDocumentTab(); copyApplicationPreferences(t.state); workspace.tabs.push(t); renderDocumentTabs(); return t; },

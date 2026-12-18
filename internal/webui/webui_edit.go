@@ -120,13 +120,22 @@ func newTableBorderNoneMap() map[string]any {
 	return map[string]any{"visible": false, "style": string(ofdgo.TableBorderNone), "width": 0.0, "color": ""}
 }
 
-// remapFlowBlockFonts 递归将流式块、段内混排片段及多栏子块中的临时字体键替换为文档字体标识
+// remapFlowBlockFonts 递归将流式块、段内混排片段、嵌套列表、分节眉脚及多栏子块中的临时字体键替换为文档字体标识
 // 入参: blocks 流式块切片, fontMap 临时键到字体标识映射
 func remapFlowBlockFonts(blocks []ofdgo.FlowBlock, fontMap map[string]string) {
 	remapRuns := func(runs []ofdgo.FlowRun) {
 		for i := range runs {
 			if id, ok := fontMap[strings.TrimSpace(runs[i].Font)]; ok {
 				runs[i].Font = id
+			}
+		}
+	}
+	var remapNodes func([]ofdgo.FlowListNode)
+	remapNodes = func(nodes []ofdgo.FlowListNode) {
+		for i := range nodes {
+			remapRuns(nodes[i].Runs)
+			if len(nodes[i].Children) > 0 {
+				remapNodes(nodes[i].Children)
 			}
 		}
 	}
@@ -137,6 +146,9 @@ func remapFlowBlockFonts(blocks []ofdgo.FlowBlock, fontMap map[string]string) {
 		remapRuns(blocks[i].Runs)
 		for j := range blocks[i].RichItems {
 			remapRuns(blocks[i].RichItems[j])
+		}
+		if len(blocks[i].Nodes) > 0 {
+			remapNodes(blocks[i].Nodes)
 		}
 		if blocks[i].Callout != nil {
 			remapRuns(blocks[i].Callout.Runs)
@@ -149,6 +161,14 @@ func remapFlowBlockFonts(blocks []ofdgo.FlowBlock, fontMap map[string]string) {
 				for k := range blocks[i].Table.RichRows[j] {
 					remapRuns(blocks[i].Table.RichRows[j][k])
 				}
+			}
+		}
+		if blocks[i].Section != nil && blocks[i].Section.HeaderFooter != nil {
+			if id, ok := fontMap[strings.TrimSpace(blocks[i].Section.HeaderFooter.Header.Font)]; ok {
+				blocks[i].Section.HeaderFooter.Header.Font = id
+			}
+			if id, ok := fontMap[strings.TrimSpace(blocks[i].Section.HeaderFooter.Footer.Font)]; ok {
+				blocks[i].Section.HeaderFooter.Footer.Font = id
 			}
 		}
 		for j := range blocks[i].Columns {
@@ -4364,11 +4384,20 @@ func (e *businessEngine) saveRichText(args []platformValue) (any, error) {
 				return err
 			}
 			offset, width := 0.0, 0.0
-			if !isNilValue(box) && box.Get("frameWidth").Type() == platformTypeNumber {
-				width = box.Get("frameWidth").Float()
-				if box.Get("frameOffset").Type() == platformTypeNumber {
-					offset = box.Get("frameOffset").Float()
+			shiftFollowing := false
+			if !isNilValue(box) {
+				if box.Get("frameWidth").Type() == platformTypeNumber {
+					width = box.Get("frameWidth").Float()
+					if box.Get("frameOffset").Type() == platformTypeNumber {
+						offset = box.Get("frameOffset").Float()
+					}
 				}
+				if box.Get("shiftFollowing").Type() == platformTypeBoolean {
+					shiftFollowing = box.Get("shiftFollowing").Bool()
+				}
+			}
+			if shiftFollowing {
+				return e.currentEditor.UpdateTargetRichTextFlow(page, path, value, offset, width)
 			}
 			return e.currentEditor.UpdateTargetRichText(page, path, value, offset, width)
 		}
@@ -7628,6 +7657,78 @@ func (e *businessEngine) changeAtomicObjects(apply func() error) (any, error) {
 	return e.previewEditor(e.currentEditor, e.currentSession.Renderer.RenderAnnotations())
 }
 
+// insertSVG 将SVG源码解析为原生OFD矢量复合对象并插入指定页面
+// 入参: args 页码、SVG源码文本、横纵坐标毫米、目标宽高毫米及可选字体标识与字体字节
+// 返回: any 文档信息及选中对象, error 解析、超集特性、缺字或提交错误
+func (e *businessEngine) insertSVG(args []platformValue) (any, error) {
+	if len(args) < 5 {
+		return nil, fmt.Errorf("missing insert svg arguments")
+	}
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	svgText := optionalString(args[1])
+	if strings.TrimSpace(svgText) == "" {
+		return nil, fmt.Errorf("svg content is empty")
+	}
+	x, y, width := args[2].Float(), args[3].Float(), args[4].Float()
+	height := 0.0
+	if len(args) > 5 && args[5].Type() == platformTypeNumber {
+		height = args[5].Float()
+	}
+	if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) || math.IsNaN(width) || math.IsInf(width, 0) || math.IsNaN(height) || math.IsInf(height, 0) || width < 0 || height < 0 {
+		return nil, fmt.Errorf("invalid svg placement")
+	}
+	fontID := ""
+	if len(args) > 6 {
+		fontID = strings.TrimSpace(optionalString(args[6]))
+	}
+	var fontData []byte
+	if len(args) > 7 && !isNilValue(args[7]) {
+		data, err := e.bytesFromJS(args[7])
+		if err != nil {
+			return nil, err
+		}
+		fontData = data
+	}
+	content, err := e.currentSession.pageContent(page)
+	if err != nil {
+		return nil, err
+	}
+	pageBox, err := e.currentSession.pageBox(page, content)
+	if err != nil {
+		return nil, err
+	}
+	var id string
+	result, err := e.changeObjects(func() error {
+		ctx := e.operationContext()
+		resolvedFont := fontID
+		if len(fontData) > 0 {
+			added, addErr := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if addErr != nil {
+				return addErr
+			}
+			resolvedFont = added
+		}
+		targetBox := ofdgo.Box{X: max(0, x) + pageBox.X, Y: max(0, y) + pageBox.Y, W: width, H: height}
+		addedID, addErr := e.currentEditor.AddSVGContext(ctx, page, targetBox, []byte(svgText), ofdgo.SVGOptions{Font: resolvedFont})
+		if addErr != nil {
+			return addErr
+		}
+		id = addedID
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	info, ok := result.(editorInfo)
+	if !ok {
+		return result, nil
+	}
+	return editorSelectionInfo{editorInfo: info, SelectedIDs: []string{id}}, nil
+}
+
 // insertImage 按原始比例创建图片对象，支持传入二进制图片数据或复用已有图片资源标识
 // 入参: args 页码、图片数据或资源标识、横纵坐标和宽度
 // 返回: any 文档信息, error 错误信息
@@ -8044,7 +8145,12 @@ func (e *businessEngine) tableAction(args []platformValue) (any, error) {
 		Header         *bool                `json:"header"`
 		Preset         ofdgo.TablePreset    `json:"preset"`
 		Grid           [][]string           `json:"grid"`
-		Range          ofdgo.TableCellRange `json:"range"`
+		Cells          []struct {
+			Row  int    `json:"row"`
+			Col  int    `json:"col"`
+			Text string `json:"text"`
+		} `json:"cells"`
+		Range ofdgo.TableCellRange `json:"range"`
 	}
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 		return nil, err
@@ -8150,6 +8256,21 @@ func (e *businessEngine) tableAction(args []platformValue) (any, error) {
 								return err
 							}
 						}
+					}
+				}
+				return nil
+			})
+		case "updateCells":
+			return e.currentEditor.MutateTable(page, id, func(t *ofdgo.Table) error {
+				for _, item := range payload.Cells {
+					if item.Row < 0 || item.Row >= t.RowCount() || item.Col < 0 || item.Col >= t.ColCount() {
+						return fmt.Errorf("table cell (%d,%d) out of range", item.Row, item.Col)
+					}
+					if t.Cells[item.Row][item.Col].Covered {
+						continue
+					}
+					if err := t.SetCellText(item.Row, item.Col, item.Text, ofdgo.TextFormat{}); err != nil {
+						return err
 					}
 				}
 				return nil
@@ -8602,6 +8723,24 @@ func (e *businessEngine) headerFooterActionResult(result any, applied ofdgo.Head
 		NextBates:      applied.NextBates,
 		Rules:          rules,
 		ManagedObjects: managed,
+	}, nil
+}
+
+// listHeaderFooter 以只读方式返回当前文档托管的页眉页脚规则与对象映射，不触发写屏障
+// 入参: args 无必需参数
+// 返回: any 规则列表与对象映射, error 读取错误
+func (e *businessEngine) listHeaderFooter(args []platformValue) (any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
+	rules, managed, err := e.serializedHeaderFooterState()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"rules":          rules,
+		"managedObjects": managed,
+		"title":          strings.TrimSpace(e.currentEditor.Info.Title),
 	}, nil
 }
 

@@ -532,6 +532,87 @@ func headerFooterRuleUsesToken(rule HeaderFooterRule, name string) bool {
 	return checkBand(rule.Header) || checkBand(rule.Footer)
 }
 
+// headerFooterTemplateVars 汇总页眉页脚模板变量展开所需的当前页值集合
+type headerFooterTemplateVars struct {
+	page     string
+	total    string
+	docTotal string
+	date     string
+	bates    string
+	title    string
+	author   string
+	filename string
+	heading  string
+	heading1 string
+}
+
+// headerFooterRuleUsesHeading 判断页眉页脚规则任意启用槽位是否包含动态章节标题占位符
+// 入参: rule 页眉页脚规则
+// 返回: bool 是否使用{heading}或{heading1}
+func headerFooterRuleUsesHeading(rule HeaderFooterRule) bool {
+	hasHeading := func(s string) bool {
+		low := strings.ToLower(s)
+		return strings.Contains(low, "{heading}") || strings.Contains(low, "{heading1}")
+	}
+	checkSlots := func(s HeaderFooterSlots) bool {
+		return hasHeading(s.Left) || hasHeading(s.Center) || hasHeading(s.Right)
+	}
+	checkBand := func(b HeaderFooterBand) bool {
+		if checkSlots(b.Normal) {
+			return true
+		}
+		if rule.DifferentFirst && checkSlots(b.First) {
+			return true
+		}
+		return rule.DifferentOddEven && checkSlots(b.Even)
+	}
+	return checkBand(rule.Header) || checkBand(rule.Footer)
+}
+
+// buildHeaderFooterHeadingMaps 根据文档目录树构造每页对应的当前章标题与当前节标题映射表
+// 入参: outlines 文档目录树, pageCount 总页数
+// 返回: []string 每页最近任意级标题, []string 每页最近一级章标题
+func buildHeaderFooterHeadingMaps(outlines []OutlineInfo, pageCount int) ([]string, []string) {
+	if pageCount <= 0 || len(outlines) == 0 {
+		return nil, nil
+	}
+	anyByPage := make([]string, pageCount)
+	topByPage := make([]string, pageCount)
+	var walk func([]OutlineInfo, int)
+	walk = func(items []OutlineInfo, depth int) {
+		for _, it := range items {
+			title := strings.TrimSpace(it.Title)
+			if title != "" && it.Page >= 1 && it.Page <= pageCount {
+				idx := it.Page - 1
+				if anyByPage[idx] == "" {
+					anyByPage[idx] = title
+				}
+				if depth == 1 && topByPage[idx] == "" {
+					topByPage[idx] = title
+				}
+			}
+			if len(it.Children) > 0 {
+				walk(it.Children, depth+1)
+			}
+		}
+	}
+	walk(outlines, 1)
+	curAny, curTop := "", ""
+	for i := range pageCount {
+		if anyByPage[i] != "" {
+			curAny = anyByPage[i]
+		} else {
+			anyByPage[i] = curAny
+		}
+		if topByPage[i] != "" {
+			curTop = topByPage[i]
+		} else {
+			topByPage[i] = curTop
+		}
+	}
+	return anyByPage, topByPage
+}
+
 // clearHeaderFooterBand 清空单侧页眉或页脚带的全部文本槽位与分隔线
 // 入参: band 目标页眉或页脚带指针
 func clearHeaderFooterBand(band *HeaderFooterBand) {
@@ -542,9 +623,9 @@ func clearHeaderFooterBand(band *HeaderFooterBand) {
 }
 
 // expandHeaderFooterTemplate 展开页眉页脚槽位中的全部内置变量占位符
-// 入参: tmpl 模板字符串, pageStr 当前页码, totalStr 节总页数, docTotalStr 文档总页数, dateStr 日期, batesStr 贝茨号, title 文档标题, filename 文件名
+// 入参: tmpl 模板字符串, vars 当前页变量集合
 // 返回: string 展开并规整后的待排版文本
-func expandHeaderFooterTemplate(tmpl, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename string) string {
+func expandHeaderFooterTemplate(tmpl string, vars headerFooterTemplateVars) string {
 	if tmpl == "" {
 		return ""
 	}
@@ -556,31 +637,43 @@ func expandHeaderFooterTemplate(tmpl, pageStr, totalStr, docTotalStr, dateStr, b
 				token := strings.ToLower(strings.TrimSpace(tmpl[i+1 : i+end]))
 				switch token {
 				case "page":
-					out.WriteString(pageStr)
+					out.WriteString(vars.page)
 					i += end + 1
 					continue
 				case "total":
-					out.WriteString(totalStr)
+					out.WriteString(vars.total)
 					i += end + 1
 					continue
 				case "doc_total":
-					out.WriteString(docTotalStr)
+					out.WriteString(vars.docTotal)
 					i += end + 1
 					continue
 				case "date":
-					out.WriteString(dateStr)
+					out.WriteString(vars.date)
 					i += end + 1
 					continue
 				case "bates":
-					out.WriteString(batesStr)
+					out.WriteString(vars.bates)
 					i += end + 1
 					continue
 				case "title":
-					out.WriteString(title)
+					out.WriteString(vars.title)
+					i += end + 1
+					continue
+				case "author":
+					out.WriteString(vars.author)
 					i += end + 1
 					continue
 				case "filename":
-					out.WriteString(filename)
+					out.WriteString(vars.filename)
+					i += end + 1
+					continue
+				case "heading":
+					out.WriteString(vars.heading)
+					i += end + 1
+					continue
+				case "heading1":
+					out.WriteString(vars.heading1)
 					i += end + 1
 					continue
 				}

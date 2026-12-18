@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
@@ -111,7 +112,11 @@ func (e *Editor) AddTable(page int, pos Point, table Table) (string, error) {
 // 入参: startPage 起始零基页面索引, box 每页表格可用区域（毫米）, table 完整表格模型
 // 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
 func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlacement, error) {
-	return e.addTableFlowBoxes(context.Background(), startPage, box, box, 0, 0, table)
+	return e.addTableFlowBoxes(context.Background(), startPage, table, tableFlowOptions{
+		firstBox:     box,
+		nextBox:      box,
+		repeatHeader: true,
+	})
 }
 
 // Table 读取指定对象的独立结构化表格副本，非表格返回ErrNotTable，摘要不匹配时拒绝覆盖
@@ -396,16 +401,154 @@ func validTableFlowBox(box Box) bool {
 	return finite(box.X) && finite(box.Y) && finite(box.W) && finite(box.H) && box.W > 0 && box.H > 0
 }
 
-// addTableFlowBoxes 按首页与续页独立可用区域自动分页插入多页续表，列宽统一按首页宽度缩放
-// 入参: ctx 取消Context, startPage 起始零基页面索引, firstBox 首页表格可用区域, nextBox 续页表格可用区域, nextPageW/nextPageH 续页新建页宽高（<=0沿用首页）, table 完整表格模型
+// tableFlowOptions 描述多页续表排版的首页区域、续页区域、表头重复与动态页框计算回调
+type tableFlowOptions struct {
+	firstBox     Box
+	nextBox      Box
+	nextPageW    float64
+	nextPageH    float64
+	repeatHeader bool
+	pageBoxFn    func(pageIdx int) (Box, error)
+}
+
+// tableCellSpanWidth 计算指定主格覆盖的列总宽度（毫米）
+// 入参: t 表格模型, col 起始列, colSpan 列跨度
+// 返回: float64 合并格总宽毫米
+func tableCellSpanWidth(t Table, col, colSpan int) float64 {
+	total := 0.0
+	for dc := 0; dc < colSpan && col+dc < len(t.Columns); dc++ {
+		total += t.Columns[col+dc].Width
+	}
+	return total
+}
+
+// splitTableCellByHeight 按可用高度将超长表格单元格富文本沿视觉行切分为本页段与续页段
+// 入参: e 编辑器, pageIdx 当前零基页码, cell 源单元格, spanW 单元格总宽毫米, availH 单元格可用总高毫米, pad 单元格内边距
+// 返回: TableCell 本页单元格, TableCell 续页单元格, bool 是否发生切分, error 排版错误
+func splitTableCellByHeight(e *Editor, pageIdx int, cell TableCell, spanW, availH float64, pad TablePadding) (TableCell, TableCell, bool, error) {
+	innerW := max(4.0, spanW-pad.Left-pad.Right)
+	innerH := availH - pad.Top - pad.Bottom
+	if innerH <= 0 || cell.Content.Len() == 0 {
+		return cell, TableCell{}, false, nil
+	}
+	unbind := e.bindPageIndex(pageIdx)
+	lRes, err := e.layoutRichText(cell.Content, innerW)
+	unbind()
+	if err != nil {
+		return cell, TableCell{}, false, err
+	}
+	frameH := lRes.bounds.Y + lRes.bounds.H - min(0, lRes.bounds.Y)
+	if frameH <= innerH+0.05 || len(lRes.lines) < 2 {
+		return cell, TableCell{}, false, nil
+	}
+	fitLines := 0
+	for _, ln := range lRes.lines {
+		if ln.bottom <= innerH+0.05 {
+			fitLines++
+		} else {
+			break
+		}
+	}
+	if fitLines == 0 {
+		fitLines = 1
+	}
+	if fitLines >= len(lRes.lines) {
+		return cell, TableCell{}, false, nil
+	}
+	splitPos := lRes.lines[fitLines-1].end
+	totalRunes := cell.Content.Len()
+	if splitPos <= 0 || splitPos >= totalRunes {
+		return cell, TableCell{}, false, nil
+	}
+	head := cloneTableCell(cell)
+	head.Content = sliceRichText(cell.Content, 0, splitPos, false)
+	tail := cloneTableCell(cell)
+	tail.Content = sliceRichText(cell.Content, splitPos, totalRunes, true)
+	return head, tail, true, nil
+}
+
+// splitOversizedTableRow 将超高非合并单行拆分为本页行与插在后方的续页行，避免单行文本冲出页底
+// 入参: e 编辑器, pageIdx 当前页码, t 表格指针, rowIdx 目标行号, availH 本页可用高毫米
+// 返回: bool 是否拆分成功, error 排版错误
+func splitOversizedTableRow(e *Editor, pageIdx int, t *Table, rowIdx int, availH float64) (bool, error) {
+	cols := len(t.Columns)
+	for c := range cols {
+		cell := t.Cells[rowIdx][c]
+		if cell.Covered || cell.RowSpan > 1 {
+			return false, nil
+		}
+	}
+	headRow := make([]TableCell, cols)
+	tailRow := make([]TableCell, cols)
+	didSplit := false
+	for c := range cols {
+		if headRow[c].Covered {
+			continue
+		}
+		src := t.Cells[rowIdx][c]
+		if src.Covered {
+			headRow[c] = TableCell{Covered: true}
+			tailRow[c] = TableCell{Covered: true}
+			continue
+		}
+		_, cs := cellSpan(src)
+		spanW := tableCellSpanWidth(*t, c, cs)
+		pad := t.effectivePadding(src)
+		head, tail, ok, err := splitTableCellByHeight(e, pageIdx, src, spanW, availH, pad)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			didSplit = true
+			headRow[c] = head
+			tailRow[c] = tail
+		} else {
+			headRow[c] = cloneTableCell(src)
+			emptyTail := newEmptyTableCell(cellDefaultFormat(src))
+			emptyTail.ColSpan = cs
+			emptyTail.RowSpan = 1
+			emptyTail.Background = src.Background
+			emptyTail.VAlign = src.VAlign
+			emptyTail.Padding = cloneTablePadding(src.Padding)
+			emptyTail.Borders = cloneTableBorders(src.Borders)
+			tailRow[c] = emptyTail
+		}
+		for dc := 1; dc < cs && c+dc < cols; dc++ {
+			headRow[c+dc] = TableCell{Covered: true}
+			tailRow[c+dc] = TableCell{Covered: true}
+		}
+	}
+	if !didSplit {
+		return false, nil
+	}
+	contMeta := t.Rows[rowIdx]
+	contMeta.AutoHeight = true
+	contMeta.Height = 0
+	newRows := make([]TableRow, 0, len(t.Rows)+1)
+	newRows = append(newRows, t.Rows[:rowIdx+1]...)
+	newRows = append(newRows, contMeta)
+	newRows = append(newRows, t.Rows[rowIdx+1:]...)
+	t.Rows = newRows
+	t.Cells[rowIdx] = headRow
+	newCells := make([][]TableCell, 0, len(t.Cells)+1)
+	newCells = append(newCells, t.Cells[:rowIdx+1]...)
+	newCells = append(newCells, tailRow)
+	newCells = append(newCells, t.Cells[rowIdx+1:]...)
+	t.Cells = newCells
+	return true, nil
+}
+
+// addTableFlowBoxes 按首页与续页动态可用区域自动分页插入多页续表，支持多级表头重复、超高单行拆页及跨页合并格续文
+// 入参: ctx 取消Context, startPage 起始零基页面索引, table 完整表格模型, opts 分页与页框选项
 // 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
-func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox, nextBox Box, nextPageW, nextPageH float64, table Table) ([]TablePlacement, error) {
+func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Table, opts tableFlowOptions) ([]TablePlacement, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	firstBox, nextBox := opts.firstBox, opts.nextBox
 	if !validTableFlowBox(firstBox) || !validTableFlowBox(nextBox) {
 		return nil, fmt.Errorf("invalid table flow box")
 	}
@@ -417,12 +560,19 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 		if err := table.Validate(); err != nil {
 			return err
 		}
-		scaled := table.Clone()
-		if total := scaled.TotalWidth(); total > 0 && total != firstBox.W {
-			ratio := firstBox.W / total
-			for i := range scaled.Columns {
-				scaled.Columns[i].Width = max(defaultTableMinColWidth, scaled.Columns[i].Width*ratio)
+		work := table.Clone()
+		scaleTableToWidth := func(targetW float64) {
+			if total := work.TotalWidth(); total > 0 && math.Abs(total-targetW) > 0.05 {
+				ratio := targetW / total
+				for i := range work.Columns {
+					work.Columns[i].Width = max(defaultTableMinColWidth, work.Columns[i].Width*ratio)
+				}
 			}
+		}
+		scaleTableToWidth(firstBox.W)
+		layoutWork := func(page int) (tableLayoutResult, error) {
+			defer e.bindPageIndex(page)()
+			return e.layoutTable(work)
 		}
 		var full tableLayoutResult
 		if err := func() error {
@@ -432,13 +582,13 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 					return err
 				}
 				promoted := make(map[string]string)
-				for r := range scaled.Cells {
-					for c := range scaled.Cells[r] {
-						if scaled.Cells[r][c].Covered {
+				for r := range work.Cells {
+					for c := range work.Cells[r] {
+						if work.Cells[r][c].Covered {
 							continue
 						}
-						for i := range scaled.Cells[r][c].Content.Runs {
-							fontID := scaled.Cells[r][c].Content.Runs[i].Format.Font
+						for i := range work.Cells[r][c].Content.Runs {
+							fontID := work.Cells[r][c].Content.Runs[i].Format.Font
 							if fontID == "" {
 								continue
 							}
@@ -451,44 +601,46 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 								}
 								promoted[fontID] = mapped
 							}
-							scaled.Cells[r][c].Content.Runs[i].Format.Font = mapped
+							work.Cells[r][c].Content.Runs[i].Format.Font = mapped
 						}
 					}
 				}
 			}
 			var err error
-			full, err = e.layoutTable(scaled)
+			full, err = e.layoutTable(work)
 			return err
 		}(); err != nil {
 			return err
 		}
 		var headerRows []int
-		for r, row := range scaled.Rows {
-			if row.Header {
-				headerRows = append(headerRows, r)
+		if opts.repeatHeader {
+			for r, row := range work.Rows {
+				if row.Header {
+					headerRows = append(headerRows, r)
+				}
 			}
 		}
 		pageBox, err := e.pageAreaBox(startPage)
 		if err != nil {
 			return err
 		}
-		newPageW, newPageH := nextPageW, nextPageH
+		newPageW, newPageH := opts.nextPageW, opts.nextPageH
 		if newPageW <= 0 || !finite(newPageW) {
 			newPageW = pageBox.W
 		}
 		if newPageH <= 0 || !finite(newPageH) {
 			newPageH = pageBox.H
 		}
-		rows, cols := len(scaled.Rows), len(scaled.Columns)
-		owners := buildTableOwnerGrid(scaled)
+		cols := len(work.Columns)
+		owners := buildTableOwnerGrid(work)
 		cursor := 0
 		pageIdx := startPage
-		if rows > 0 && firstBox.Y > nextBox.Y+0.05 {
+		if len(work.Rows) > 0 && firstBox.Y > nextBox.Y+0.05 {
 			minStartH := 0.0
 			seenData := false
-			for r := 0; r < rows; r++ {
+			for r := 0; r < len(work.Rows); r++ {
 				minStartH += full.layout.RowHeights[r]
-				if !scaled.Rows[r].Header {
+				if !work.Rows[r].Header {
 					seenData = true
 					break
 				}
@@ -497,15 +649,40 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 				pageIdx = startPage + 1
 			}
 		}
+		carried := make(map[int]TableCell)
 		var metaItems []tableMetadataItem
-		for cursor < rows {
+		for cursor < len(work.Rows) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			curBox := firstBox
 			if pageIdx > startPage {
+				if pageIdx >= len(e.pages) {
+					added, err := e.AddPage(newPageW, newPageH)
+					if err != nil {
+						return err
+					}
+					pageIdx = added
+				}
 				curBox = nextBox
+				if opts.pageBoxFn != nil {
+					dynBox, err := opts.pageBoxFn(pageIdx)
+					if err != nil {
+						return err
+					}
+					if validTableFlowBox(dynBox) {
+						curBox = dynBox
+					}
+				}
+				if math.Abs(work.TotalWidth()-curBox.W) > 0.1 {
+					scaleTableToWidth(curBox.W)
+					full, err = layoutWork(pageIdx)
+					if err != nil {
+						return err
+					}
+				}
 			}
+			rows := len(work.Rows)
 			var repeatedHeaderH float64
 			for _, hr := range headerRows {
 				if hr < cursor {
@@ -517,6 +694,23 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 			if repeatedHeaderH > 0 && repeatedHeaderH < curBox.H {
 				avail -= repeatedHeaderH
 				pageHeaders = headerRows
+			}
+			if !work.Rows[cursor].Header && full.layout.RowHeights[cursor] > avail+0.05 {
+				atTop := pageIdx > startPage || curBox.Y <= nextBox.Y+0.05 || full.layout.RowHeights[cursor] > nextBox.H-repeatedHeaderH+0.05
+				if atTop {
+					didSplit, err := splitOversizedTableRow(e, pageIdx, &work, cursor, avail)
+					if err != nil {
+						return err
+					}
+					if didSplit {
+						full, err = layoutWork(pageIdx)
+						if err != nil {
+							return err
+						}
+						owners = buildTableOwnerGrid(work)
+						rows = len(work.Rows)
+					}
+				}
 			}
 			end := cursor + 1
 			used := full.layout.RowHeights[cursor]
@@ -530,13 +724,13 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 			}
 			allHeader := true
 			for r := cursor; r < end; r++ {
-				if !scaled.Rows[r].Header {
+				if !work.Rows[r].Header {
 					allHeader = false
 					break
 				}
 			}
 			if allHeader && end < rows {
-				for end < rows && scaled.Rows[end].Header {
+				for end < rows && work.Rows[end].Header {
 					end++
 				}
 				if end < rows {
@@ -560,7 +754,7 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 				if candidate > cursor {
 					hasData := false
 					for r := cursor; r < candidate; r++ {
-						if !scaled.Rows[r].Header {
+						if !work.Rows[r].Header {
 							hasData = true
 							break
 						}
@@ -577,7 +771,58 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox,
 				}
 				pageIdx = added
 			}
-			slice := tableSliceRows(scaled, pageHeaders, cursor, end-1, full.layout.RowHeights)
+			slice := tableSliceRows(work, pageHeaders, cursor, end-1, full.layout.RowHeights)
+			sliceHeaderCount := 0
+			for _, hr := range pageHeaders {
+				if hr < cursor {
+					sliceHeaderCount++
+				}
+			}
+			if len(carried) > 0 {
+				for col, carriedCell := range carried {
+					if col < cols && sliceHeaderCount < len(slice.Cells) && !slice.Cells[sliceHeaderCount][col].Covered {
+						slice.Cells[sliceHeaderCount][col].Content = cloneTableRichText(carriedCell.Content)
+						rs, _ := cellSpan(slice.Cells[sliceHeaderCount][col])
+						for dr := range rs {
+							if sliceHeaderCount+dr < len(slice.Rows) {
+								slice.Rows[sliceHeaderCount+dr].AutoHeight = true
+							}
+						}
+					}
+				}
+				clear(carried)
+			}
+			if end < rows {
+				for c := range cols {
+					or, oc, ok := owners.at(end, c)
+					if !ok || oc != c || or >= end {
+						continue
+					}
+					sliceRow := sliceHeaderCount + max(0, or-cursor)
+					if sliceRow >= len(slice.Cells) || slice.Cells[sliceRow][c].Covered {
+						continue
+					}
+					srcCell := slice.Cells[sliceRow][c]
+					if srcCell.Content.Len() == 0 {
+						continue
+					}
+					upperStart := max(or, cursor)
+					upperH := 0.0
+					for r := upperStart; r < end; r++ {
+						upperH += full.layout.RowHeights[r]
+					}
+					_, cs := cellSpan(srcCell)
+					spanW := tableCellSpanWidth(work, c, cs)
+					head, tail, okSplit, err := splitTableCellByHeight(e, pageIdx, srcCell, spanW, upperH, work.effectivePadding(srcCell))
+					if err != nil {
+						return err
+					}
+					if okSplit {
+						slice.Cells[sliceRow][c].Content = head.Content
+						carried[c] = tail
+					}
+				}
+			}
 			unbind := e.bindPageIndex(pageIdx)
 			object, meta, err := e.prepareTable(Point{X: curBox.X, Y: curBox.Y}, slice)
 			if err != nil {

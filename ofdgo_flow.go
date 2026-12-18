@@ -41,12 +41,16 @@ const (
 	FlowBlockTable FlowBlockKind = "table"
 	// FlowBlockImage 流式配图与图注排版块
 	FlowBlockImage FlowBlockKind = "image"
+	// FlowBlockSVG 流式原生SVG矢量图与图注排版块
+	FlowBlockSVG FlowBlockKind = "svg"
 	// FlowBlockColumns 并排多栏排版块
 	FlowBlockColumns FlowBlockKind = "columns"
 	// FlowBlockSpacer 垂直留白排版块
 	FlowBlockSpacer FlowBlockKind = "spacer"
 	// FlowBlockPageBreak 强制换页排版块
 	FlowBlockPageBreak FlowBlockKind = "pageBreak"
+	// FlowBlockSectionBreak 流式分节换页排版块
+	FlowBlockSectionBreak FlowBlockKind = "sectionBreak"
 )
 
 // 流式列表编号与符号风格常量
@@ -121,17 +125,46 @@ type FlowDocument struct {
 	Blocks       []FlowBlock       `json:"blocks"`
 }
 
+// FlowLink 定义流式行内或目录跳转目标，URI与1基页码二选一
+type FlowLink struct {
+	URI  string  `json:"uri,omitempty"`
+	Page int     `json:"page,omitempty"`
+	Top  float64 `json:"top,omitempty"`
+}
+
 // FlowRun 定义段内局部富文本片段，未显式设置的样式自动继承所属排版块
 type FlowRun struct {
-	Text       string  `json:"text"`
-	Font       string  `json:"font,omitempty"`
-	FontSize   float64 `json:"fontSize,omitempty"`
-	Color      string  `json:"color,omitempty"`
-	Background string  `json:"background,omitempty"`
-	Bold       *bool   `json:"bold,omitempty"`
-	Italic     *bool   `json:"italic,omitempty"`
-	Underline  *bool   `json:"underline,omitempty"`
-	Strikeout  *bool   `json:"strikeout,omitempty"`
+	Text       string    `json:"text"`
+	Font       string    `json:"font,omitempty"`
+	FontSize   float64   `json:"fontSize,omitempty"`
+	Color      string    `json:"color,omitempty"`
+	Background string    `json:"background,omitempty"`
+	Bold       *bool     `json:"bold,omitempty"`
+	Italic     *bool     `json:"italic,omitempty"`
+	Underline  *bool     `json:"underline,omitempty"`
+	Strikeout  *bool     `json:"strikeout,omitempty"`
+	Link       *FlowLink `json:"link,omitempty"`
+}
+
+// FlowListNode 定义支持多级嵌套的流式列表树节点
+type FlowListNode struct {
+	Text      string         `json:"text,omitempty"`
+	Runs      []FlowRun      `json:"runs,omitempty"`
+	ListStyle FlowListStyle  `json:"listStyle,omitempty"`
+	ListStart int            `json:"listStart,omitempty"`
+	Children  []FlowListNode `json:"children,omitempty"`
+}
+
+// FlowSection 定义流式分节后的页面尺寸、四周边距与独立页眉页脚规则
+type FlowSection struct {
+	PageWidth    float64           `json:"pageWidth,omitempty"`
+	PageHeight   float64           `json:"pageHeight,omitempty"`
+	MarginTop    float64           `json:"marginTop,omitempty"`
+	MarginBottom float64           `json:"marginBottom,omitempty"`
+	MarginLeft   float64           `json:"marginLeft,omitempty"`
+	MarginRight  float64           `json:"marginRight,omitempty"`
+	HeaderFooter *HeaderFooterRule `json:"headerFooter,omitempty"`
+	ClearHeader  bool              `json:"clearHeader,omitempty"`
 }
 
 // FlowTableMerge 定义流式表格单元格合并区间（零基行列，含表头第0行）
@@ -142,12 +175,15 @@ type FlowTableMerge struct {
 	ColSpan int `json:"colSpan"`
 }
 
-// FlowTable 定义自动分页流式表格的数据、列宽、对齐、预设风格与合并规则
+// FlowTable 定义自动分页流式表格的数据、列宽、对齐、多级表头、预设风格与合并规则
 type FlowTable struct {
 	Headers          []string         `json:"headers,omitempty"`
 	RichHeaders      [][]FlowRun      `json:"richHeaders,omitempty"`
 	Rows             [][]string       `json:"rows,omitempty"`
 	RichRows         [][][]FlowRun    `json:"richRows,omitempty"`
+	HeaderRows       int              `json:"headerRows,omitempty"`
+	RepeatHeader     *bool            `json:"repeatHeader,omitempty"`
+	AutoColWidths    *bool            `json:"autoColWidths,omitempty"`
 	ColWidths        []float64        `json:"colWidths,omitempty"`
 	ColAligns        []string         `json:"colAligns,omitempty"`
 	Preset           TablePreset      `json:"preset,omitempty"`
@@ -159,6 +195,17 @@ type FlowTable struct {
 type FlowImage struct {
 	Data         []byte  `json:"data,omitempty"`
 	ResourceID   string  `json:"resourceID,omitempty"`
+	Width        float64 `json:"width,omitempty"`
+	Height       float64 `json:"height,omitempty"`
+	Align        string  `json:"align,omitempty"`
+	Caption      string  `json:"caption,omitempty"`
+	CaptionSize  float64 `json:"captionSize,omitempty"`
+	CaptionColor string  `json:"captionColor,omitempty"`
+}
+
+// FlowSVG 定义流式原生SVG矢量图源码、目标毫米尺寸、对齐方式与可选图注
+type FlowSVG struct {
+	SVG          string  `json:"svg"`
 	Width        float64 `json:"width,omitempty"`
 	Height       float64 `json:"height,omitempty"`
 	Align        string  `json:"align,omitempty"`
@@ -190,24 +237,27 @@ type FlowCode struct {
 
 // FlowTOCEntry 定义正文目录块中的单条目录项，Level从1开始，Page为从1开始的页码（0表示不显示页码）
 type FlowTOCEntry struct {
-	Level int    `json:"level,omitempty"`
-	Title string `json:"title"`
-	Page  int    `json:"page"`
+	Level int     `json:"level,omitempty"`
+	Title string  `json:"title"`
+	Page  int     `json:"page"`
+	Top   float64 `json:"top,omitempty"`
 }
 
-// FlowTOC 定义流式正文目录块的标题、引导点线风格、层级缩进与条目序列，Entries为空时自动从文档目录大纲生成
+// FlowTOC 定义流式正文目录块的标题、引导点线风格、层级缩进、可点击开关与条目序列，Entries为空时自动从正文或文档大纲生成
 type FlowTOC struct {
-	Title   string         `json:"title,omitempty"`
-	Leader  string         `json:"leader,omitempty"`
-	Indent  float64        `json:"indent,omitempty"`
-	Entries []FlowTOCEntry `json:"entries,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	Leader    string         `json:"leader,omitempty"`
+	Indent    float64        `json:"indent,omitempty"`
+	Clickable *bool          `json:"clickable,omitempty"`
+	Entries   []FlowTOCEntry `json:"entries,omitempty"`
 }
 
-// FlowHeading 记录流式排版中单个标题块的层级（从1开始）、纯文本标题与零基落位页码
+// FlowHeading 记录流式排版中单个标题块的层级（从1开始）、纯文本标题、零基落位页码及纵坐标毫米
 type FlowHeading struct {
-	Level int    `json:"level"`
-	Title string `json:"title"`
-	Page  int    `json:"page"`
+	Level int     `json:"level"`
+	Title string  `json:"title"`
+	Page  int     `json:"page"`
+	Y     float64 `json:"y,omitempty"`
 }
 
 // FlowColumn 定义并排多栏容器中的单栏宽度权重、可选卡片样式与子排版块序列
@@ -220,39 +270,42 @@ type FlowColumn struct {
 	Blocks      []FlowBlock `json:"blocks"`
 }
 
-// FlowBlock 定义单个流式排版块，支持文本混排、提示框、代码块、目录、分隔线、续表、配图、多栏、留白与分页符
+// FlowBlock 定义单个流式排版块，支持文本混排、嵌套列表、提示框、代码块、目录、分隔线、续表、配图、多栏、留白、分页与分节符
 type FlowBlock struct {
-	Type         FlowBlockKind `json:"type"`
-	Text         string        `json:"text,omitempty"`
-	Runs         []FlowRun     `json:"runs,omitempty"`
-	Items        []string      `json:"items,omitempty"`
-	RichItems    [][]FlowRun   `json:"richItems,omitempty"`
-	Ordered      bool          `json:"ordered,omitempty"`
-	ListStyle    FlowListStyle `json:"listStyle,omitempty"`
-	ListStart    int           `json:"listStart,omitempty"`
-	Level        int           `json:"level,omitempty"`
-	Font         string        `json:"font,omitempty"`
-	FontSize     float64       `json:"fontSize,omitempty"`
-	Bold         bool          `json:"bold,omitempty"`
-	Italic       bool          `json:"italic,omitempty"`
-	Underline    bool          `json:"underline,omitempty"`
-	Strikeout    bool          `json:"strikeout,omitempty"`
-	Color        string        `json:"color,omitempty"`
-	Align        string        `json:"align,omitempty"`
-	Indent       float64       `json:"indent,omitempty"`
-	LineHeight   float64       `json:"lineHeight,omitempty"`
-	SpaceBefore  float64       `json:"spaceBefore,omitempty"`
-	SpaceAfter   float64       `json:"spaceAfter,omitempty"`
-	KeepWithNext *bool         `json:"keepWithNext,omitempty"`
-	LineWidth    float64       `json:"lineWidth,omitempty"`
-	Height       float64       `json:"height,omitempty"`
-	Table        *FlowTable    `json:"table,omitempty"`
-	Image        *FlowImage    `json:"image,omitempty"`
-	Callout      *FlowCallout  `json:"callout,omitempty"`
-	Code         *FlowCode     `json:"code,omitempty"`
-	TOC          *FlowTOC      `json:"toc,omitempty"`
-	Columns      []FlowColumn  `json:"columns,omitempty"`
-	ColumnGap    float64       `json:"columnGap,omitempty"`
+	Type         FlowBlockKind  `json:"type"`
+	Text         string         `json:"text,omitempty"`
+	Runs         []FlowRun      `json:"runs,omitempty"`
+	Items        []string       `json:"items,omitempty"`
+	RichItems    [][]FlowRun    `json:"richItems,omitempty"`
+	Nodes        []FlowListNode `json:"nodes,omitempty"`
+	Ordered      bool           `json:"ordered,omitempty"`
+	ListStyle    FlowListStyle  `json:"listStyle,omitempty"`
+	ListStart    int            `json:"listStart,omitempty"`
+	Level        int            `json:"level,omitempty"`
+	Font         string         `json:"font,omitempty"`
+	FontSize     float64        `json:"fontSize,omitempty"`
+	Bold         bool           `json:"bold,omitempty"`
+	Italic       bool           `json:"italic,omitempty"`
+	Underline    bool           `json:"underline,omitempty"`
+	Strikeout    bool           `json:"strikeout,omitempty"`
+	Color        string         `json:"color,omitempty"`
+	Align        string         `json:"align,omitempty"`
+	Indent       float64        `json:"indent,omitempty"`
+	LineHeight   float64        `json:"lineHeight,omitempty"`
+	SpaceBefore  float64        `json:"spaceBefore,omitempty"`
+	SpaceAfter   float64        `json:"spaceAfter,omitempty"`
+	KeepWithNext *bool          `json:"keepWithNext,omitempty"`
+	LineWidth    float64        `json:"lineWidth,omitempty"`
+	Height       float64        `json:"height,omitempty"`
+	Table        *FlowTable     `json:"table,omitempty"`
+	Image        *FlowImage     `json:"image,omitempty"`
+	SVG          *FlowSVG       `json:"svg,omitempty"`
+	Callout      *FlowCallout   `json:"callout,omitempty"`
+	Code         *FlowCode      `json:"code,omitempty"`
+	TOC          *FlowTOC       `json:"toc,omitempty"`
+	Section      *FlowSection   `json:"section,omitempty"`
+	Columns      []FlowColumn   `json:"columns,omitempty"`
+	ColumnGap    float64        `json:"columnGap,omitempty"`
 }
 
 // FlowResult 返回流式排版的起止零基页码、新增页数、创建对象标识、标题落位记录及最终纵坐标
@@ -312,6 +365,78 @@ func (b FlowBlock) Validate() error {
 	return b.validateDepth(0)
 }
 
+// Validate 校验流式跳转目标合法性
+// 返回: error 校验错误
+func (l FlowLink) Validate() error {
+	uri := strings.TrimSpace(l.URI)
+	if (uri == "") == (l.Page <= 0) {
+		return fmt.Errorf("flow link requires exactly one of uri or positive page")
+	}
+	if uri != "" && !structureXMLText(uri) {
+		return fmt.Errorf("invalid flow link uri")
+	}
+	if l.Page < 0 {
+		return fmt.Errorf("invalid flow link page")
+	}
+	if !finite(l.Top) || l.Top < 0 {
+		return fmt.Errorf("invalid flow link top")
+	}
+	return nil
+}
+
+// Validate 校验嵌套列表树节点及子节点合法性
+// 返回: error 校验错误
+func (n FlowListNode) Validate() error {
+	return n.validateDepth(0)
+}
+
+// validateDepth 按嵌套层级校验列表树节点（最多6层）
+// 入参: depth 当前嵌套深度
+// 返回: error 校验错误
+func (n FlowListNode) validateDepth(depth int) error {
+	if depth >= 6 {
+		return fmt.Errorf("nested list exceeds maximum depth")
+	}
+	if !structureXMLText(n.Text) {
+		return fmt.Errorf("invalid list node text")
+	}
+	if n.ListStart < 0 {
+		return fmt.Errorf("invalid list node start")
+	}
+	switch n.ListStyle {
+	case "", FlowListBullet, FlowListDash, FlowListDecimal, FlowListChinese, FlowListChineseParen:
+	default:
+		return fmt.Errorf("invalid list node style %q", n.ListStyle)
+	}
+	for _, run := range n.Runs {
+		if err := run.Validate(); err != nil {
+			return err
+		}
+	}
+	for i, child := range n.Children {
+		if err := child.validateDepth(depth + 1); err != nil {
+			return fmt.Errorf("child %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// Validate 校验流式分节的页面尺寸、四周边距与页眉页脚规则合法性
+// 返回: error 校验错误
+func (s FlowSection) Validate() error {
+	for _, v := range []float64{s.PageWidth, s.PageHeight, s.MarginTop, s.MarginBottom, s.MarginLeft, s.MarginRight} {
+		if !finite(v) || v < 0 {
+			return fmt.Errorf("invalid section metric")
+		}
+	}
+	if s.HeaderFooter != nil {
+		if err := s.HeaderFooter.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Validate 校验单个段内富文本片段字段合法性
 // 返回: error 校验错误
 func (r FlowRun) Validate() error {
@@ -328,6 +453,11 @@ func (r FlowRun) Validate() error {
 	}
 	if r.Background != "" {
 		if _, err := normalizeHeaderFooterColor(r.Background); err != nil {
+			return err
+		}
+	}
+	if r.Link != nil {
+		if err := r.Link.Validate(); err != nil {
 			return err
 		}
 	}
@@ -401,6 +531,9 @@ func (t FlowTable) Validate() error {
 	if len(t.Headers) > 0 || len(t.RichHeaders) > 0 {
 		totalRows++
 	}
+	if t.HeaderRows < 0 || t.HeaderRows > totalRows {
+		return fmt.Errorf("invalid table headerRows %d", t.HeaderRows)
+	}
 	for i, m := range t.Merges {
 		if m.Row < 0 || m.Col < 0 || m.RowSpan < 1 || m.ColSpan < 1 || m.Row+m.RowSpan > totalRows || m.Col+m.ColSpan > cols {
 			return fmt.Errorf("invalid table merge (%d,%d,%d,%d)", m.Row, m.Col, m.RowSpan, m.ColSpan)
@@ -438,6 +571,35 @@ func (im FlowImage) Validate() error {
 	}
 	if im.CaptionColor != "" {
 		if _, err := normalizeHeaderFooterColor(im.CaptionColor); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate 校验流式SVG矢量图的源码、尺寸、对齐及图注样式合法性
+// 返回: error 校验错误
+func (sv FlowSVG) Validate() error {
+	if strings.TrimSpace(sv.SVG) == "" {
+		return fmt.Errorf("svg block requires svg content")
+	}
+	if !structureXMLText(sv.Caption) {
+		return fmt.Errorf("invalid svg caption")
+	}
+	for _, v := range []float64{sv.Width, sv.Height, sv.CaptionSize} {
+		if !finite(v) || v < 0 {
+			return fmt.Errorf("invalid svg metric")
+		}
+	}
+	if sv.Align != "" {
+		switch strings.ToLower(strings.TrimSpace(sv.Align)) {
+		case "left", "center", "right":
+		default:
+			return fmt.Errorf("invalid svg align %q", sv.Align)
+		}
+	}
+	if sv.CaptionColor != "" {
+		if _, err := normalizeHeaderFooterColor(sv.CaptionColor); err != nil {
 			return err
 		}
 	}
@@ -512,7 +674,7 @@ func (t FlowTOC) Validate() error {
 		return fmt.Errorf("invalid toc leader %q", t.Leader)
 	}
 	for _, entry := range t.Entries {
-		if entry.Level < 0 || entry.Page < 0 || !structureXMLText(entry.Title) {
+		if entry.Level < 0 || entry.Page < 0 || !finite(entry.Top) || entry.Top < 0 || !structureXMLText(entry.Title) {
 			return fmt.Errorf("invalid toc entry")
 		}
 	}
@@ -557,11 +719,11 @@ func (col FlowColumn) validateDepth(depth int) error {
 // 返回: error 校验错误
 func (b FlowBlock) validateDepth(depth int) error {
 	switch b.Type {
-	case FlowBlockTitle, FlowBlockHeading, FlowBlockParagraph, FlowBlockList, FlowBlockCallout, FlowBlockCode, FlowBlockTOC, FlowBlockDivider, FlowBlockTable, FlowBlockImage, FlowBlockColumns, FlowBlockSpacer, FlowBlockPageBreak:
+	case FlowBlockTitle, FlowBlockHeading, FlowBlockParagraph, FlowBlockList, FlowBlockCallout, FlowBlockCode, FlowBlockTOC, FlowBlockDivider, FlowBlockTable, FlowBlockImage, FlowBlockSVG, FlowBlockColumns, FlowBlockSpacer, FlowBlockPageBreak, FlowBlockSectionBreak:
 	default:
 		return fmt.Errorf("unsupported block type %q", b.Type)
 	}
-	if depth > 0 && (b.Type == FlowBlockColumns || b.Type == FlowBlockTable || b.Type == FlowBlockPageBreak || b.Type == FlowBlockTOC) {
+	if depth > 0 && (b.Type == FlowBlockColumns || b.Type == FlowBlockTable || b.Type == FlowBlockPageBreak || b.Type == FlowBlockSectionBreak || b.Type == FlowBlockTOC) {
 		return fmt.Errorf("block type %q is not allowed inside columns", b.Type)
 	}
 	if !structureXMLText(b.Text) {
@@ -608,6 +770,11 @@ func (b FlowBlock) validateDepth(depth int) error {
 			}
 		}
 	}
+	for i, node := range b.Nodes {
+		if err := node.Validate(); err != nil {
+			return fmt.Errorf("list node %d: %w", i, err)
+		}
+	}
 	switch b.Type {
 	case FlowBlockTable:
 		if b.Table == nil {
@@ -619,6 +786,11 @@ func (b FlowBlock) validateDepth(depth int) error {
 			return fmt.Errorf("image block requires image specification")
 		}
 		return b.Image.Validate()
+	case FlowBlockSVG:
+		if b.SVG == nil {
+			return fmt.Errorf("svg block requires svg specification")
+		}
+		return b.SVG.Validate()
 	case FlowBlockCallout:
 		if b.Callout != nil {
 			return b.Callout.Validate()
@@ -630,6 +802,10 @@ func (b FlowBlock) validateDepth(depth int) error {
 	case FlowBlockTOC:
 		if b.TOC != nil {
 			return b.TOC.Validate()
+		}
+	case FlowBlockSectionBreak:
+		if b.Section != nil {
+			return b.Section.Validate()
 		}
 	case FlowBlockColumns:
 		if len(b.Columns) < 2 || len(b.Columns) > 4 {

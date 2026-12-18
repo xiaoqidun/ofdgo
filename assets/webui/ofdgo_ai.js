@@ -14,7 +14,11 @@ const MAX_SESSION_IMAGES = 20;
 const MAX_SESSION_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024;
 const VISION_IMAGE_MAX_DIM = 1600;
+const VISION_IMAGE_COMPRESS_THRESHOLD = 1536 * 1024;
+const VISION_IMAGE_MAX_SIDE = 1800;
 const THUMB_IMAGE_MAX_DIM = 96;
+const MAX_CONSECUTIVE_TOOL_ERRORS = 3;
+const KEEP_IN_TURN_FULL_TOOLS = 3;
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const PT_TO_MM = 25.4 / 72;
 const SVG_RENDER_DPI = 300;
@@ -32,7 +36,7 @@ const SVG_ALIGN_SET = new Set(["left", "center", "right"]);
 const MODEL_FETCH_TIMEOUT_MS = 20000;
 const RICH_RUNS_SCHEMA = {
 	type: "array",
-	description: "段内局部混排片段（支持局部粗体/斜体/下划线/删除线/颜色/底纹/字号pt/字体）",
+	description: "段内局部混排片段（支持局部粗体/斜体/下划线/删除线/颜色/底纹/字号pt/字体/行内链接）",
 	items: {
 		type: "object",
 		properties: {
@@ -45,6 +49,15 @@ const RICH_RUNS_SCHEMA = {
 			italic: { type: "boolean" },
 			underline: { type: "boolean" },
 			strikeout: { type: "boolean" },
+			link: {
+				type: "object",
+				description: "可选行内可点击链接（外部uri或文档内部1基page与可选top纵坐标mm）",
+				properties: {
+					uri: { type: "string", description: "外部网址" },
+					page: { type: "integer", description: "内部跳转页码（从1开始）" },
+					top: { type: "number", description: "可选目标页纵坐标mm" },
+				},
+			},
 		},
 		required: ["text"],
 	},
@@ -83,6 +96,7 @@ const FALLBACK_CHINESE_FONTS = ["黑体", "宋体", "仿宋", "楷体"];
 const AI_PROMPTS = {
 	testPing: "Say OK",
 	omittedImage: "[历史图片已省略]",
+	payloadStrippedImage: "[因单次请求体积超限已省略本步图片，请继续基于文本与工具数据处理]",
 	unsupportedVision: "[当前模型不支持看图，已略过图片输入；仍可读取页面文本/对象或按imageRef插入本地图片]",
 	imagePreviewLabel: "页面预览图：",
 	foldLongText(text) {
@@ -92,16 +106,16 @@ const AI_PROMPTS = {
 	},
 	buildSystemPrompt(visionEnabled, summary = "") {
 		const rules = [
-			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB。",
-			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接针对其ID原地修改，否则先查询对象或读取表格，再用update_object、manage_table或manage_annotations原地处理，避免删除重建。",
-			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页排版（支持多级标题同步左侧大纲autoOutline、toc正文目录、code代码块、中式列表、表格富文本混排、columns卡片分栏、贴图imageRef与文档图resourceID复用、首页/奇偶页眉脚），并配合可用字体区分层级；封面、海报或自由定位组合insert_shape、insert_svg、insert_image与insert_text（均返回objectID与外接框），多对象对齐/分布/跨页复制用layout_objects，按底到顶顺序插入防遮挡。",
-			"长文档续排：撰写多页长文或书稿时按章节连续分批调用append_flow_content，紧接上一批须同时传入返回的startPage=endPage与startY=cursorY（另起新页则在blocks首项加pageBreak），已有眉脚会自动刷新总页数，直至全部内容完整交付，勿省略或中途停手。",
-			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）与文档已有图片（resourceID）均可用于insert_image或流式image块直接插入文档。",
-			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页（inspect_page_image既可按自适应高清截整页，也可传objectID或resourceID提取单张高清原图查看细节），一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
+			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB；文档正文、标题、列表与表格严禁输出Emoji或非标准装饰符号（如✅、✓、★、🚀、🔹），一律使用标准中英文字符与标点以免触发字体缺字错误。",
+			"新建与原地修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接原地修改，否则先查询对象，文本被截断或需精修局部runs格式时调get_object_detail，修改外部PDF/OFD散行段落优先用edit_paragraph原地聚合改稿并自动顺延，表格用manage_table，电子发票用manage_invoice，批注水印用manage_annotations，避免删除重建。",
+			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页排版（支持多级标题同步左侧大纲autoOutline、前置自动收敛且默认可点击的toc正文目录、sectionBreak分节独立纸张与眉脚、{heading}/{heading1}/{author}动态章节页眉、code代码块、nodes多级嵌套列表、callout长框自动跨页、行内link链接、多级复合表头headerRows与autoColWidths自适应列宽续表、原生矢量svg块、image贴图与columns卡片分栏）；封面、海报或自由定位组合insert_shape、insert_svg、insert_image与insert_text，多对象排布用layout_objects。",
+			"长文档续排：撰写多页长文或书稿时按章节连续分批调用append_flow_content，紧接上一批须同时传入返回的startPage=endPage与startY=cursorY（另起新页用pageBreak或sectionBreak），已有眉脚会自动刷新总页数，直至全部内容完整交付，勿省略或中途停手。",
+			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/clipPath/marker且无外链的SVG（优先直接编译为OFD原生矢量图元，清晰缩放且文字可检索）；用户贴图（imageRef）与文档已有图片（resourceID）均可用于insert_image或流式image块。",
+			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页（inspect_page_image既可自适应高清截整页，也可传objectID或resourceID提取单张原图查看细节），一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
 			"用简洁中文回复最终结果，不使用多余表情符号。",
 		];
 		const lines = [
-			"你是OFDGo智能体，可直接调用工具解读、检索、排版、绘图与原地精修当前OFD/PDF/XPS文档，每次编辑均实时呈现并可由编辑器撤销。",
+			"你是OFDGo智能体，可直接调用工具解读、检索、排版、绘图、编辑发票与原地精修当前OFD/PDF/XPS文档，每次编辑均实时呈现并可由编辑器撤销。",
 			"原则：",
 			...rules.map((r, i) => `${i + 1}.${r}`),
 		];
@@ -137,11 +151,29 @@ const AI_PROMPTS = {
 	buildUserTurn(ctxHeader, userText) {
 		return ctxHeader ? `[当前]\n${ctxHeader}\n\n[请求]\n${userText}` : userText;
 	},
-	buildResumeTurn(ctxHeader, userText, steps) {
+	buildResumeTurn(ctxHeader, userText, steps, memory = null) {
 		const base = AI_PROMPTS.buildUserTurn(ctxHeader, userText);
-		if (!steps.length) return base;
-		const recent = steps.length > 30 ? `（共${steps.length}步，最近30步：${steps.slice(-30).join("、")}）` : steps.join("、");
-		return `${base}\n\n[本轮已完成]\n${recent}\n\n历史对话已压缩，请结合当前文档最新页数与内容无缝继续全部未完成步骤，切勿重复新建文档、重复写入已完成章节或提前结束。`;
+		const sections = [base];
+		if (steps.length) {
+			const recent = steps.length > 30 ? `（共${steps.length}步，最近30步：${steps.slice(-30).join("、")}）` : steps.join("、");
+			sections.push(`[本轮已完成]\n${recent}`);
+		}
+		if (memory) {
+			const memLines = [];
+			if (memory.lastFlow) {
+				memLines.push(`最近流式续排游标：startPage=${memory.lastFlow.endPage}, startY=${memory.lastFlow.cursorY}mm（已排版第${memory.lastFlow.startPage}-${memory.lastFlow.endPage}页）`);
+			}
+			if (memory.readPages?.length) {
+				memLines.push(`已读文本页码：${memory.readPages.slice(-10).join("、")}`);
+			}
+			if (memory.recentObjects?.length) {
+				memLines.push(`近期对象：${memory.recentObjects.slice(-8).join("；")}`);
+			}
+			if (memLines.length) sections.push(`[工作记忆]\n${memLines.join("\n")}`);
+		}
+		if (sections.length === 1) return base;
+		sections.push("历史对话已压缩，请结合当前文档最新页数、工作记忆与内容无缝继续全部未完成步骤，切勿重复新建文档、重复写入已完成章节或提前结束。");
+		return sections.join("\n\n");
 	},
 	continueTruncated: "上一条输出因单次长度上限被截断，请紧接上文继续输出并完成全部剩余内容，切勿重复已输出部分。",
 	truncatedToolArgsError: "工具参数JSON不完整（可能因单次输出过长被截断），请拆分为较小批次（例如按章节分批调用append_flow_content）继续完成剩余内容，切勿重复已写入部分。",
@@ -241,14 +273,18 @@ function raceAbort(promise, signal) {
 	});
 }
 
+function isStyledFontFace(f) {
+	return Boolean(f?.bold || f?.italic || /\b(bold|italic|oblique|black|heavy|thin|light|medium|semibold|demibold|extrabold|ultralight)\b/i.test(String(f?.style || "")));
+}
+
 function findFontChoice(fonts, requested, allowFallback = true) {
 	const enabled = (fonts || []).filter(f => f && !f.disabled);
 	if (!enabled.length) return null;
 	const q = normFontKey(requested);
 	if (!q) return null;
 	const ordered = [
-		...enabled.filter(f => !f.bold && !f.italic),
-		...enabled.filter(f => f.bold || f.italic),
+		...enabled.filter(f => !isStyledFontFace(f)),
+		...enabled.filter(f => isStyledFontFace(f)),
 	];
 	const matchAliases = aliases => {
 		for (const alias of aliases) {
@@ -287,8 +323,8 @@ function findFontChoice(fonts, requested, allowFallback = true) {
 function pickPromptFontNames(fonts, limit = 16) {
 	const enabled = (fonts || []).filter(f => f && !f.disabled);
 	const ordered = [
-		...enabled.filter(f => !f.bold && !f.italic),
-		...enabled.filter(f => f.bold || f.italic),
+		...enabled.filter(f => !isStyledFontFace(f)),
+		...enabled.filter(f => isStyledFontFace(f)),
 	];
 	const seen = new Set();
 	const embedded = [];
@@ -314,7 +350,7 @@ function pickPromptFontNames(fonts, limit = 16) {
 		if (matchedIdx >= 0) ranked[matchedIdx].push(label);
 		else rest.push(label);
 	}
-	return [...embedded, ...ranked.flat(), ...rest].slice(0, limit);
+	return [...ranked.flat(), ...rest, ...embedded].slice(0, limit);
 }
 
 function serializeOutlines(items, depth = 0, limit = { count: 0 }) {
@@ -586,6 +622,85 @@ async function renderSVGToPNG(rawSVG, widthMM = 0, heightMM = 0, preferredFont =
 		return { bytes: new Uint8Array(await pngBlob.arrayBuffer()), widthMM: wMM, heightMM: hMM };
 	} finally {
 		URL.revokeObjectURL(url);
+	}
+}
+
+async function optimizeVisionImageBytes(bytes, maxBytes = VISION_IMAGE_COMPRESS_THRESHOLD, maxSide = VISION_IMAGE_MAX_SIDE) {
+	if (!bytes?.byteLength) return { bytes, mime: "image/png" };
+	if (bytes.byteLength <= maxBytes) return { bytes, mime: "image/png" };
+	const blob = new Blob([bytes], { type: "image/png" });
+	const url = URL.createObjectURL(blob);
+	try {
+		const img = await new Promise((resolve, reject) => {
+			const el = new Image();
+			el.onload = () => resolve(el);
+			el.onerror = () => reject(new Error("图像解码失败"));
+			el.src = url;
+		});
+		const srcW = img.naturalWidth || img.width || 0;
+		const srcH = img.naturalHeight || img.height || 0;
+		if (!srcW || !srcH) return { bytes, mime: "image/png" };
+		const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+		const dstW = Math.max(1, Math.round(srcW * scale));
+		const dstH = Math.max(1, Math.round(srcH * scale));
+		const canvas = document.createElement("canvas");
+		canvas.width = dstW;
+		canvas.height = dstH;
+		const c2d = canvas.getContext("2d");
+		c2d.fillStyle = "#ffffff";
+		c2d.fillRect(0, 0, dstW, dstH);
+		c2d.drawImage(img, 0, 0, dstW, dstH);
+		const jpegBlob = await new Promise((resolve, reject) => {
+			canvas.toBlob(b => b ? resolve(b) : reject(new Error("JPEG编码失败")), "image/jpeg", 0.85);
+		});
+		const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
+		if (jpegBytes.byteLength > 0 && jpegBytes.byteLength < bytes.byteLength) {
+			return { bytes: jpegBytes, mime: "image/jpeg" };
+		}
+		return { bytes, mime: "image/png" };
+	} catch {
+		return { bytes, mime: "image/png" };
+	} finally {
+		URL.revokeObjectURL(url);
+	}
+}
+
+function formatMissingGlyphError(err) {
+	const mg = err?.missingGlyphs;
+	if (!mg || typeof mg !== "object") return err;
+	const chars = String(mg.characters || "").trim();
+	const codes = Array.isArray(mg.codepoints) && mg.codepoints.length ? mg.codepoints.slice(0, 6).join(",") : "";
+	const fontLabel = String(mg.fontName || mg.fontID || "").trim();
+	const loc = String(mg.location || "").trim();
+	const parts = [];
+	if (fontLabel) parts.push(`字体「${fontLabel}」`);
+	parts.push(chars ? `缺少字符「${chars}」${codes ? `(${codes})` : ""}` : "缺少部分字形");
+	if (loc) parts.push(`（位于${loc}）`);
+	const next = new Error(`${parts.join("")}，请改用标准中英文字符或切换其他可用字体`);
+	next.missingGlyphs = mg;
+	if (err.code) next.code = err.code;
+	return next;
+}
+
+async function commitWithFontRecovery(ctx, cmd, args, fontArgIdx, checkText = "", targetItem = null) {
+	const attempted = new Set();
+	const extra = Array.isArray(args[fontArgIdx]) ? [...args[fontArgIdx]] : [];
+	while (true) {
+		try {
+			return await ctx.changeDocument(cmd, ...args);
+		} catch (err) {
+			const fontID = err?.missingGlyphs?.fontID;
+			if (!fontID || attempted.has(fontID)) throw formatMissingGlyphError(err);
+			attempted.add(fontID);
+			const missingChars = String(err.missingGlyphs?.characters || "");
+			const probeText = [...new Set([...String(checkText || ""), ...missingChars])].join("");
+			const recovered = await ctx.recoverFont(fontID, probeText, targetItem).catch(() => null);
+			if (!recovered?.data) throw formatMissingGlyphError(err);
+			const existingIdx = extra.findIndex(item => item?.key === fontID);
+			if (existingIdx >= 0) extra[existingIdx] = { key: fontID, data: recovered.data };
+			else extra.push({ key: fontID, data: recovered.data });
+			args[fontArgIdx] = extra;
+		}
 	}
 }
 
@@ -957,7 +1072,38 @@ async function normalizeFlowRunsInput(rawRuns, bindFont) {
 		if (typeof r.italic === "boolean") item.italic = r.italic;
 		if (typeof r.underline === "boolean") item.underline = r.underline;
 		if (typeof r.strikeout === "boolean") item.strikeout = r.strikeout;
+		if (r.link && typeof r.link === "object") {
+			const link = {};
+			if (r.link.uri) link.uri = String(r.link.uri).trim();
+			if (Number(r.link.page) > 0) link.page = Math.trunc(Number(r.link.page));
+			if (Number(r.link.top) > 0) link.top = Number(r.link.top);
+			if (link.uri || link.page) item.link = link;
+		}
 		out.push(item);
+	}
+	return out;
+}
+
+async function normalizeFlowListNodes(rawNodes, bindFont, depth = 0) {
+	if (!Array.isArray(rawNodes) || depth > 8) return [];
+	const out = [];
+	for (const raw of rawNodes) {
+		if (typeof raw === "string") {
+			out.push({ text: normalizeModelText(raw) });
+			continue;
+		}
+		if (!raw || typeof raw !== "object") continue;
+		const node = {};
+		if (raw.text !== undefined) node.text = normalizeModelText(String(raw.text ?? ""));
+		if (Array.isArray(raw.runs) && raw.runs.length) node.runs = await normalizeFlowRunsInput(raw.runs, bindFont);
+		if (typeof raw.ordered === "boolean") node.ordered = raw.ordered;
+		if (raw.listStyle) node.listStyle = String(raw.listStyle);
+		if (Number(raw.listStart) > 0) node.listStart = Math.trunc(Number(raw.listStart));
+		if (Array.isArray(raw.children) && raw.children.length) {
+			const children = await normalizeFlowListNodes(raw.children, bindFont, depth + 1);
+			if (children.length) node.children = children;
+		}
+		if (node.text !== undefined || node.runs?.length || node.children?.length) out.push(node);
 	}
 	return out;
 }
@@ -1011,7 +1157,13 @@ const AI_TOOLS = [
 			const pages = [];
 			let remaining = READ_PAGES_CHAR_BUDGET;
 			let truncated = false;
+			let nextPage = 0;
 			for (let p = start; p <= end; p++) {
+				if (remaining <= 0) {
+					truncated = true;
+					nextPage = p;
+					break;
+				}
 				const raw = String(await ctx.callWASM("ofdgoPagesText", p - 1, p - 1) || "");
 				const limit = Math.min(perPageLimit, Math.max(0, remaining));
 				const text = raw.slice(0, limit);
@@ -1019,7 +1171,11 @@ const AI_TOOLS = [
 				remaining -= text.length;
 				pages.push({ page: p, text });
 			}
-			return { detail: start === end ? `第${start}页` : `第${start}-${end}页`, result: { totalPages: st.doc.pageCount, truncated, pages } };
+			const readEnd = pages.length ? pages[pages.length - 1].page : start;
+			return {
+				detail: start === readEnd ? `第${start}页` : `第${start}-${readEnd}页`,
+				result: { totalPages: st.doc.pageCount, truncated, ...(nextPage ? { nextPage } : {}), pages },
+			};
 		},
 	},
 	{
@@ -1093,6 +1249,422 @@ const AI_TOOLS = [
 		},
 	},
 	{
+		name: "get_object_detail",
+		label: () => "详查对象",
+		description: "按对象ID查询指定页对象的完整未截断详情（含富文本完整正文与逐段runs格式、字号pt、真实字体名、排版选项、普通文字完整正文或表格全量单元格矩阵），适合精修前读取长文本或局部混排。",
+		parameters: {
+			type: "object",
+			properties: {
+				page: { type: "integer", description: "页码（1基），默认当前页" },
+				id: { type: "string", description: "单个对象ID" },
+				ids: { type: "array", items: { type: "string" }, description: "批量查询对象ID数组（最多20项）" },
+			},
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			await ctx.ensureEditing();
+			const st = ctx.getState();
+			const page = clampPage(args.page, st.doc.pageCount, st.pageIndex + 1);
+			const pageIdx = page - 1;
+			const targetIDs = [];
+			if (Array.isArray(args.ids)) {
+				for (const v of args.ids) {
+					const s = String(v || "").trim();
+					if (s && !targetIDs.includes(s)) targetIDs.push(s);
+				}
+			}
+			const singleID = String(args.id || "").trim();
+			if (singleID && !targetIDs.includes(singleID)) targetIDs.unshift(singleID);
+			if (!targetIDs.length) throw new Error("缺少对象ID");
+			const limitedIDs = targetIDs.slice(0, 20);
+			const det = await ctx.callWASM("ofdgoObjectDetail", pageIdx, limitedIDs);
+			const rawObjs = Array.isArray(det?.objects) ? det.objects : [];
+			const docFontNames = new Map((st.doc?.fonts || []).map(f => [String(f.id || ""), String(f.fontName || f.name || f.id || "")]));
+			const details = [];
+			for (const o of rawObjs) {
+				const kind = classifyPageObject(o);
+				const item = {
+					id: o.id,
+					kind,
+					x: roundMM(o.x),
+					y: roundMM(o.y),
+					width: roundMM(o.width),
+					height: roundMM(o.height),
+				};
+				if (kind === "richText") {
+					const snap = await ctx.callWASM("ofdgoGetRichText", pageIdx, o.id, false).catch(() => null);
+					const model = snap && !snap.unsupported ? (snap.model || (Array.isArray(snap.runs) ? snap : null)) : o.richText;
+					const runs = Array.isArray(model?.runs) ? model.runs : [];
+					item.text = runs.map(r => r?.text || "").join("") || String(o.text || "");
+					item.runs = runs.map(r => {
+						const f = r?.format || {};
+						const outRun = { text: String(r?.text || "") };
+						if (f.font) {
+							outRun.fontID = String(f.font);
+							if (docFontNames.has(String(f.font))) outRun.fontName = docFontNames.get(String(f.font));
+						}
+						if (f.size) outRun.fontSize = mmToPt(f.size);
+						if (f.color) outRun.color = f.color;
+						if (f.background) outRun.background = f.background;
+						if (f.bold) outRun.bold = true;
+						if (f.italic) outRun.italic = true;
+						if (f.underline) outRun.underline = true;
+						if (f.strikeout) outRun.strikeout = true;
+						return outRun;
+					});
+					if (model?.layout) {
+						item.layout = {
+							align: model.layout.align || "left",
+							wrap: model.layout.wrap !== false,
+							lineHeight: model.layout.lineHeight ? mmToPt(model.layout.lineHeight) : 0,
+							letterSpacing: model.layout.letterSpacing ? mmToPt(model.layout.letterSpacing) : 0,
+						};
+					}
+					if (snap?.frame?.width) item.frameWidth = roundMM(snap.frame.width);
+				} else if (kind === "text") {
+					item.text = String(o.text || "");
+					if (o.font) item.fontID = String(o.font);
+					if (o.fontName) item.fontName = String(o.fontName);
+					if (o.size) item.fontSize = mmToPt(o.size);
+					if (o.color) item.color = o.color;
+					if (o.align) item.align = o.align;
+					if (o.lineHeight) item.lineHeight = mmToPt(o.lineHeight);
+				} else if (kind === "table") {
+					const { rows, cols, matrix, merges } = buildTableMatrix(o.table);
+					item.rows = rows;
+					item.cols = cols;
+					item.colWidths = (o.table?.colWidths || []).map(w => roundMM(w));
+					item.cells = matrix;
+					item.merges = merges;
+				} else if (kind === "path") {
+					if (o.shape) item.shape = o.shape;
+					if (o.fill !== undefined) item.fill = Boolean(o.fill);
+					if (o.fillColor) item.fillColor = o.fillColor;
+					if (o.stroke !== undefined) item.stroke = Boolean(o.stroke);
+					if (o.strokeColor) item.strokeColor = o.strokeColor;
+					if (o.lineWidth) item.lineWidth = roundMM(o.lineWidth);
+				} else if (kind === "image") {
+					if (o.imageResource) item.resourceID = String(o.imageResource);
+					if (Number(o.imageWidth) > 0 && Number(o.imageHeight) > 0) {
+						item.pixelWidth = Math.trunc(Number(o.imageWidth));
+						item.pixelHeight = Math.trunc(Number(o.imageHeight));
+					}
+				} else if (o.text) {
+					item.text = String(o.text);
+				}
+				details.push(item);
+			}
+			return { detail: `共${details.length}项`, result: { page, count: details.length, objects: details } };
+		},
+	},
+	{
+		name: "edit_paragraph",
+		label: a => a?.action === "list" ? "识别段落" : "改写段落",
+		description: "面向外部导入PDF/OFD散行文字的智能段落识别与原地改写：action=list探测指定页聚合逻辑段落及成员ID列表；action=update按完整段落原地重排提交并默认顺延同栏下方内容防叠字（无需删除散行重建）。",
+		parameters: {
+			type: "object",
+			properties: {
+				action: { type: "string", enum: ["list", "update"], description: "list识别段落，update原地改写段落" },
+				page: { type: "integer", description: "页码（1基），默认当前页" },
+				paragraphIndex: { type: "integer", description: "update时可选指定list返回的1基段落序号（与ids二选一）" },
+				ids: { type: "array", items: { type: "string" }, description: "update时的段落成员对象ID列表（可从list获得）" },
+				text: { type: "string", description: "update时的新段落纯文本（text与runs二选一）" },
+				runs: RICH_RUNS_SCHEMA,
+				font: { type: "string", description: "可选覆盖字体名" },
+				fontSize: { type: "number", description: "可选覆盖字号pt" },
+				color: { type: "string", description: "可选覆盖颜色#RRGGBB" },
+				bold: { type: "boolean" },
+				italic: { type: "boolean" },
+				underline: { type: "boolean" },
+				strikeout: { type: "boolean" },
+				align: { type: "string", enum: ["left", "center", "right", "justify"] },
+				lineHeight: { type: "number", description: "可选行距pt，传0恢复自动" },
+				frameWidth: { type: "number", description: "可选段落框宽度mm" },
+				shiftFollowing: { type: "boolean", description: "内容行数变化时是否自动顺延下方同栏内容防叠字，默认true" },
+			},
+			required: ["action"],
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			await ctx.ensureEditing();
+			const st = ctx.getState();
+			const page = clampPage(args.page, st.doc.pageCount, st.pageIndex + 1);
+			const pageIdx = page - 1;
+			const detected = await ctx.callWASM("ofdgoDetectParagraphs", pageIdx);
+			const list = Array.isArray(detected) ? detected : [];
+			const act = String(args.action || "list");
+			if (act === "list") {
+				const paragraphs = list.map((p, idx) => ({
+					paragraphIndex: idx + 1,
+					ids: Array.isArray(p.ids) ? p.ids : [],
+					lineCount: Number(p.lineCount) || 1,
+					align: p.align || "left",
+					reflow: Boolean(p.reflow),
+					bounds: p.bounds ? { x: roundMM(p.bounds.x), y: roundMM(p.bounds.y), width: roundMM(p.bounds.width), height: roundMM(p.bounds.height) } : null,
+					text: (p.model?.runs || []).map(r => r?.text || "").join(""),
+				}));
+				return { detail: `共${paragraphs.length}段`, result: { page, total: paragraphs.length, paragraphs } };
+			}
+			if (act !== "update") throw new Error(`不支持的段落操作：${act}`);
+			let target = null;
+			const argIDs = Array.isArray(args.ids) ? args.ids.map(v => String(v || "").trim()).filter(Boolean) : [];
+			if (Number(args.paragraphIndex) > 0) {
+				target = list[Math.trunc(Number(args.paragraphIndex)) - 1] || null;
+			} else if (argIDs.length) {
+				target = list.find(p => Array.isArray(p.ids) && p.ids.length && argIDs.every(id => p.ids.includes(id))) || null;
+			}
+			const commitIDs = argIDs.length ? argIDs : (Array.isArray(target?.ids) ? target.ids : []);
+			if (!commitIDs.length) throw new Error("未找到指定段落，请先调用edit_paragraph(action=list)获取段落序号或ID列表");
+			const baseModel = target?.model || { runs: [], layout: { autoBidi: true, wrap: true, align: "left" } };
+			const binder = makeRichTextFontBinder(ctx);
+			const newFontRef = args.font ? await binder.bind(args.font) : "";
+			const fallbackFont = newFontRef || baseModel.runs?.[0]?.format?.font || await binder.bind("");
+			const firstFmt = baseModel.runs?.[0]?.format || { font: fallbackFont, size: ptToMM(10.5), color: "#000000", bold: false, italic: false, underline: false, strikeout: false, shadow: false, background: "" };
+			const patchFmt = fmt => ({
+				...fmt,
+				font: newFontRef || fmt.font || fallbackFont,
+				size: args.fontSize ? ptToMM(args.fontSize) : fmt.size,
+				color: args.color ? String(args.color) : fmt.color,
+				bold: typeof args.bold === "boolean" ? args.bold : fmt.bold,
+				italic: typeof args.italic === "boolean" ? args.italic : fmt.italic,
+				underline: typeof args.underline === "boolean" ? args.underline : fmt.underline,
+				strikeout: typeof args.strikeout === "boolean" ? args.strikeout : fmt.strikeout,
+			});
+			const rt = {
+				autoWidth: false,
+				runs: [],
+				layout: { ...(baseModel.layout || { autoBidi: true, wrap: true }) },
+			};
+			if (Array.isArray(args.runs) && args.runs.length) {
+				rt.runs = await buildRichRuns(args.runs, patchFmt(firstFmt), binder);
+			} else if (args.text !== undefined) {
+				rt.runs = [{ text: normalizeModelText(String(args.text)), format: patchFmt(firstFmt) }];
+			} else {
+				rt.runs = (baseModel.runs || []).map(r => ({ ...r, format: patchFmt(r.format || firstFmt) }));
+			}
+			if (!rt.runs.length) throw new Error("缺少有效段落内容");
+			if (args.align) rt.layout.align = String(args.align);
+			if (args.lineHeight !== undefined) rt.layout.lineHeight = Number(args.lineHeight) > 0 ? ptToMM(args.lineHeight) : 0;
+			const bounds = target?.bounds || { x: 20, y: 20, width: 170, height: 10 };
+			const frame = {
+				x: Number(bounds.x) || 0,
+				y: Number(bounds.y) || 0,
+				width: Math.max(10, Number(args.frameWidth) || Number(bounds.width) || 170),
+				height: Math.max(4, Number(bounds.height) || 10),
+			};
+			const shiftFollowing = args.shiftFollowing !== false;
+			const checkText = rt.runs.map(r => r.text || "").join("");
+			const ok = await commitWithFontRecovery(
+				ctx,
+				"ofdgoCommitParagraph",
+				[pageIdx, commitIDs, JSON.stringify(rt), frame, binder.payload(), shiftFollowing],
+				4,
+				checkText,
+				{ index: pageIdx, paragraphIDs: commitIDs }
+			);
+			if (!ok) throw new Error("改写段落失败");
+			const createdID = ctx.getState().lastChangedIDs?.[0] || commitIDs[0];
+			await ctx.navigatePage(pageIdx);
+			return { detail: `第${page}页`, result: await describeCreatedObject(ctx, pageIdx, { shiftFollowing }, createdID) };
+		},
+	},
+	{
+		name: "manage_invoice",
+		label: a => ({ create: "新建发票", patch: "修改发票", set: "更新发票", generate: "生成票面", sync: "同步票面" }[a?.action] || "编辑发票"),
+		description: "创建或原地编辑OFD结构化电子发票并同步票面：create新建电子发票（默认同步生成票面页）；set按规范字段原地更新已有发票并同步票面；patch按原始XML节点路径精准修补叶节点；generate为已有结构化发票生成标准票面页；sync将结构化发票数据同步回已绑定票面文字。修改前请先调get_invoices查看现有发票字段与明细。",
+		parameters: {
+			type: "object",
+			properties: {
+				action: { type: "string", enum: ["create", "set", "patch", "generate", "sync"], description: "发票操作类型" },
+				invoiceIndex: { type: "integer", description: "目标发票序号（1基，默认1；用于set/patch/generate/sync）" },
+				kind: { type: "string", description: "create可选票种（默认einv）" },
+				standard: { type: "string", description: "create可选标准（默认e-invoice）" },
+				version: { type: "string", description: "create可选版本（默认0.3）" },
+				number: { type: "string", description: "发票号码" },
+				code: { type: "string", description: "发票代码" },
+				date: { type: "string", description: "开票日期（如2026-06-01）" },
+				currency: { type: "string", description: "币种（默认CNY）" },
+				amount: { type: "string", description: "不含税金额原文（如1000.00）" },
+				taxAmount: { type: "string", description: "税额原文（如60.00）" },
+				totalAmount: { type: "string", description: "价税合计原文（如1060.00）" },
+				remarks: { type: "string", description: "备注" },
+				buyer: {
+					type: "object",
+					description: "购买方信息",
+					properties: {
+						name: { type: "string" }, taxId: { type: "string" }, address: { type: "string" },
+						phone: { type: "string" }, bank: { type: "string" }, account: { type: "string" },
+					},
+				},
+				seller: {
+					type: "object",
+					description: "销售方信息",
+					properties: {
+						name: { type: "string" }, taxId: { type: "string" }, address: { type: "string" },
+						phone: { type: "string" }, bank: { type: "string" }, account: { type: "string" },
+					},
+				},
+				items: {
+					type: "array",
+					description: "商品或服务明细行列表",
+					items: {
+						type: "object",
+						properties: {
+							name: { type: "string" }, specification: { type: "string" }, unit: { type: "string" },
+							quantity: { type: "string" }, unitPrice: { type: "string" }, amount: { type: "string" },
+							taxRate: { type: "string" }, taxAmount: { type: "string" },
+						},
+					},
+				},
+				changes: {
+					type: "array",
+					description: "patch操作专用：按fact的source.nodePath原地修补叶节点",
+					items: {
+						type: "object",
+						properties: {
+							nodePath: { type: "string" },
+							value: { type: "string" },
+							nil: { type: "boolean" },
+							delete: { type: "boolean" },
+						},
+						required: ["nodePath"],
+					},
+				},
+				synchronize: { type: "boolean", description: "set/patch后是否自动同步票面绑定文字，默认true" },
+				generatePage: { type: "boolean", description: "create时是否同时生成发票信息页，默认true" },
+				font: { type: "string", description: "create/generate票面使用的字体名" },
+				fontSize: { type: "number", description: "create/generate票面字号pt（默认10）" },
+				pageWidth: { type: "number", description: "create/generate票面宽度mm（默认210）" },
+				pageHeight: { type: "number", description: "create/generate票面高度mm（默认297）" },
+				margin: { type: "number", description: "create/generate票面边距mm（默认15）" },
+			},
+			required: ["action"],
+		},
+		async run(ctx, args) {
+			const act = String(args.action || "");
+			if (act === "create" && !ctx.getState().doc) {
+				await ctx.createBlankDocument("电子发票", Number(args.pageWidth) > 20 ? Number(args.pageWidth) : 210, Number(args.pageHeight) > 20 ? Number(args.pageHeight) : 297);
+			}
+			ctx.requireDoc();
+			await ctx.ensureEditing();
+			const buildParty = (base, patch) => {
+				if (!patch || typeof patch !== "object") return base || {};
+				const out = { ...(base || {}) };
+				for (const k of ["name", "taxId", "address", "phone", "bank", "account"]) {
+					if (patch[k] !== undefined) out[k] = String(patch[k]);
+				}
+				return out;
+			};
+			const buildItems = list => list.filter(it => it && typeof it === "object").map(it => {
+				const row = {};
+				for (const k of ["name", "specification", "unit", "quantity", "unitPrice", "amount", "taxRate", "taxAmount"]) {
+					if (it[k] !== undefined) row[k] = String(it[k]);
+				}
+				return row;
+			});
+			const prepareLayoutAndFont = async () => {
+				const font = await ctx.resolveFont(args.font || "", { needBytes: !args.font });
+				if (!nativeHost && !font.fontID && !font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+				const layout = {
+					font: font.fontID || "",
+					fontSize: args.fontSize ? ptToMM(args.fontSize) : 3.5,
+					pageWidth: Number(args.pageWidth) > 20 ? Number(args.pageWidth) : 210,
+					pageHeight: Number(args.pageHeight) > 20 ? Number(args.pageHeight) : 297,
+					margin: Number(args.margin) > 0 ? Number(args.margin) : 15,
+				};
+				return { layout, fontData: font.bytes ? bytesToBase64(font.bytes) : undefined };
+			};
+			const st = ctx.getState();
+			const scope = {
+				documentIndex: st.doc?.documentIndex || 0,
+				version: st.doc?.documentVersion || "",
+				revision: st.editorInfo?.revision,
+			};
+			if (act === "create") {
+				const listed = await ctx.callWASM("ofdgoInvoices").catch(() => ({}));
+				const formats = Array.isArray(listed?.formats) ? listed.formats : [];
+				const defFmt = formats.find(f => f?.create && f.kind === "einv") || formats.find(f => f?.create) || { kind: "einv", standard: "e-invoice", version: "0.3" };
+				const invoice = {
+					kind: String(args.kind || defFmt.kind || "einv"),
+					standard: String(args.standard || defFmt.standard || "e-invoice"),
+					version: String(args.version || defFmt.version || "0.3"),
+					buyer: buildParty({}, args.buyer),
+					seller: buildParty({}, args.seller),
+				};
+				for (const k of ["number", "code", "date", "currency", "amount", "taxAmount", "totalAmount", "remarks"]) {
+					if (args[k] !== undefined) invoice[k] = String(args[k]);
+				}
+				if (Array.isArray(args.items) && args.items.length) invoice.items = buildItems(args.items);
+				const req = { ...scope, operation: "create", invoice, options: {} };
+				if (args.generatePage !== false) {
+					const { layout, fontData } = await prepareLayoutAndFont();
+					req.options.layout = layout;
+					if (fontData) req.fontData = fontData;
+				}
+				const ok = await ctx.changeDocument("ofdgoChangeInvoice", JSON.stringify(req));
+				if (!ok) throw new Error("创建电子发票失败");
+				const after = ctx.getState();
+				await ctx.navigatePage(Math.max(0, (after.doc?.pageCount || 1) - 1));
+				return {
+					detail: invoice.number ? `号码${invoice.number}` : "已创建",
+					result: { ok: true, pageCount: after.doc?.pageCount || 1, invoiceResult: after.doc?.invoiceResult || null },
+				};
+			}
+			const listed = await ctx.callWASM("ofdgoInvoices");
+			const invoices = Array.isArray(listed?.report?.invoices) ? listed.report.invoices : [];
+			if (!invoices.length) throw new Error("当前文档不包含结构化电子发票");
+			const targetPos = Math.max(0, Math.min(invoices.length - 1, (Math.trunc(Number(args.invoiceIndex) || 1)) - 1));
+			const targetInv = invoices[targetPos];
+			const source = Array.isArray(targetInv?.sources) && targetInv.sources.length ? targetInv.sources[0] : null;
+			if (!source?.kind) throw new Error("无法定位电子发票来源");
+			let sourceIndex = 0;
+			for (let i = 0; i < targetPos; i++) {
+				const s = invoices[i]?.sources?.[0];
+				if (s && s.kind === source.kind && s.id === source.id && s.fileLoc === source.fileLoc) sourceIndex++;
+			}
+			const detail = await ctx.callWASM("ofdgoInvoice", JSON.stringify({ ...scope, source, index: sourceIndex }));
+			const digest = String(detail?.digest || "");
+			if (!digest) throw new Error("读取电子发票摘要失败");
+			const req = { ...scope, operation: act, source, index: sourceIndex, digest };
+			if (act === "set") {
+				const base = detail?.invoice && typeof detail.invoice === "object" ? { ...detail.invoice } : { ...targetInv };
+				for (const k of ["number", "code", "date", "currency", "amount", "taxAmount", "totalAmount", "remarks"]) {
+					if (args[k] !== undefined) base[k] = String(args[k]);
+				}
+				if (args.buyer) base.buyer = buildParty(base.buyer, args.buyer);
+				if (args.seller) base.seller = buildParty(base.seller, args.seller);
+				if (Array.isArray(args.items)) base.items = buildItems(args.items);
+				req.invoice = base;
+				req.synchronize = args.synchronize !== false;
+			} else if (act === "patch") {
+				const rawChanges = Array.isArray(args.changes) ? args.changes : [];
+				if (!rawChanges.length) throw new Error("缺少patch修改项changes");
+				req.changes = rawChanges.map(ch => ({
+					source: { nodePath: String(ch.nodePath || "") },
+					value: ch.value !== undefined ? String(ch.value) : "",
+					nil: Boolean(ch.nil),
+					delete: Boolean(ch.delete),
+					revision: digest,
+				}));
+				req.synchronize = args.synchronize !== false;
+			} else if (act === "generate") {
+				const { layout, fontData } = await prepareLayoutAndFont();
+				req.layout = layout;
+				if (fontData) req.fontData = fontData;
+			} else if (act !== "sync") {
+				throw new Error(`不支持的发票操作：${act}`);
+			}
+			const ok = await ctx.changeDocument("ofdgoChangeInvoice", JSON.stringify(req));
+			if (!ok) throw new Error("电子发票操作失败");
+			const after = ctx.getState();
+			if (act === "generate") await ctx.navigatePage(Math.max(0, (after.doc?.pageCount || 1) - 1));
+			return {
+				detail: `第${targetPos + 1}张`,
+				result: { ok: true, pageCount: after.doc?.pageCount || 1, invoiceResult: after.doc?.invoiceResult || null },
+			};
+		},
+	},
+	{
 		name: "get_outlines",
 		label: () => "读取目录",
 		description: "读取文档目录大纲树（节点索引路径、标题与目标页码）。",
@@ -1137,8 +1709,9 @@ const AI_TOOLS = [
 			if (objectID || resourceID) {
 				const inspected = await ctx.callWASM("ofdgoInspectImage", pageIdx, objectID, resourceID, VISION_IMAGE_MAX_DIM);
 				const data = inspected?.data || inspected;
-				const pngBytes = data?.bytes ? new Uint8Array(data.bytes) : null;
-				if (!pngBytes?.length) throw new Error("读取图片失败");
+				const rawBytes = data?.bytes ? new Uint8Array(data.bytes) : null;
+				if (!rawBytes?.length) throw new Error("读取图片失败");
+				const optimized = await optimizeVisionImageBytes(rawBytes);
 				return {
 					detail: resourceID ? `资源${resourceID}` : `第${pageIdx + 1}页`,
 					result: {
@@ -1150,7 +1723,8 @@ const AI_TOOLS = [
 						pixelWidth: Number(data.pixelWidth) || 0,
 						pixelHeight: Number(data.pixelHeight) || 0,
 					},
-					imageBase64: bytesToBase64(pngBytes),
+					imageBase64: bytesToBase64(optimized.bytes),
+					imageMime: optimized.mime,
 				};
 			}
 			const pageInfo = st.doc.pages[pageIdx] || { width: 210, height: 297 };
@@ -1158,12 +1732,14 @@ const AI_TOOLS = [
 			const autoDPI = Math.max(96, Math.min(200, Math.round(VISION_IMAGE_MAX_DIM / (maxSideMM / 25.4))));
 			const dpi = Number(args.dpi) > 0 ? Math.max(96, Math.min(240, Math.round(Number(args.dpi)))) : autoDPI;
 			const exported = await ctx.callWASM("ofdgoExportPage", pageIdx, "png", dpi, st.renderBackend || "auto", null);
-			const pngBytes = exported?.blob ? new Uint8Array(await exported.blob.arrayBuffer()) : null;
-			if (!pngBytes?.length) throw new Error("截页失败");
+			const rawBytes = exported?.blob ? new Uint8Array(await exported.blob.arrayBuffer()) : null;
+			if (!rawBytes?.length) throw new Error("截页失败");
+			const optimized = await optimizeVisionImageBytes(rawBytes);
 			return {
 				detail: `第${pageIdx + 1}页`,
 				result: { mode: "page", page: pageIdx + 1, dpi, width: pageInfo.width, height: pageInfo.height },
-				imageBase64: bytesToBase64(pngBytes),
+				imageBase64: bytesToBase64(optimized.bytes),
+				imageMime: optimized.mime,
 			};
 		},
 	},
@@ -1210,7 +1786,7 @@ const AI_TOOLS = [
 	{
 		name: "append_flow_content",
 		label: () => "流式排版",
-		description: "流式自动排版并分页生成标准OFD内容：支持标题、多级标题（默认防孤立、返回真实落位页码并可autoOutline一键同步大纲）、toc正文目录页（带点线引导符，entries省略时自动读取文档大纲）、code等宽底纹代码块（支持语言栏与长代码跨页续排）、段内runs混排与长段自动跨页续排、多风格悬挂缩进列表（bullet/dash/decimal/chinese/chineseParen与richItems混排）、callout提示框、分隔线、跨页续表（列对齐/preset/合并单元格/richHeaders与richRows单元格混排）、svg图表配图与image图片（支持用户贴图imageRef或复用文档已有resourceID）、columns并排多栏（支持单栏底纹/细边框等高卡片）、留白、分页与首页/奇偶页不同眉脚（分批续排自动刷新全篇总页数）。尺寸单位mm，字号与行距单位pt。",
+		description: "流式自动排版并分页生成标准OFD内容：支持标题、多级标题（默认防孤立、返回真实落位页码并可autoOutline一键同步大纲）、前置自动收敛且默认可点击跳转的toc正文目录、sectionBreak流式分节（独立纸张宽高/边距/页眉页脚）、code代码块、段内runs混排与行内link链接、多风格悬挂缩进与nodes多级嵌套列表、callout提示框（长框自动跨页）、分隔线、跨页续表（多级复合表头headerRows/repeatHeader/autoColWidths自适应列宽/合并单元格/跨页RowSpan拆文续传/富文本混排）、原生矢量svg图与image图片（imageRef/resourceID）、columns卡片分栏、留白、分页与首页/奇偶页不同眉脚（支持{heading}/{heading1}/{author}动态章节变量，分批续排自动刷新总页数）。尺寸单位mm，字号与行距单位pt。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1227,7 +1803,7 @@ const AI_TOOLS = [
 				autoOutline: { type: "boolean", description: "为true时按本批heading层级与真实页码自动追加写入左侧OFD目录大纲" },
 				headerFooter: {
 					type: "object",
-					description: "可选页眉页脚，支持首页不同与奇偶页不同，文本支持{page}/{total}/{date}/{title}/{filename}/{bates}变量",
+					description: "可选页眉页脚，支持首页不同与奇偶页不同，文本支持{page}/{total}/{date}/{title}/{author}/{filename}/{heading}/{heading1}/{bates}变量",
 					properties: {
 						font: { type: "string", description: "眉脚字体名" },
 						fontSize: { type: "number", description: "眉脚字号pt" },
@@ -1267,12 +1843,27 @@ const AI_TOOLS = [
 					items: {
 						type: "object",
 						properties: {
-							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "code", "toc", "divider", "table", "svg", "image", "columns", "spacer", "pageBreak"] },
+							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "code", "toc", "divider", "table", "svg", "image", "columns", "spacer", "pageBreak", "sectionBreak"] },
 							text: { type: "string" },
 							runs: RICH_RUNS_SCHEMA,
 							level: { type: "integer", description: "1-3" },
 							items: { type: "array", items: { type: "string" } },
 							richItems: { type: "array", items: RICH_RUNS_SCHEMA, description: "富文本混排列表项数组" },
+							nodes: {
+								type: "array",
+								description: "多级嵌套列表节点数组（每项支持text/runs/ordered/listStyle/listStart/children子数组）",
+								items: {
+									type: "object",
+									properties: {
+										text: { type: "string" },
+										runs: RICH_RUNS_SCHEMA,
+										ordered: { type: "boolean" },
+										listStyle: { type: "string", enum: ["bullet", "dash", "decimal", "chinese", "chineseParen"] },
+										listStart: { type: "integer" },
+										children: { type: "array", items: { type: "object" } },
+									},
+								},
+							},
 							ordered: { type: "boolean" },
 							listStyle: { type: "string", enum: ["bullet", "dash", "decimal", "chinese", "chineseParen"], description: "列表编号与符号风格（自动悬挂缩进，chinese为一、，chineseParen为（一））" },
 							listStart: { type: "integer", description: "有序列表起始序号，默认1" },
@@ -1292,12 +1883,25 @@ const AI_TOOLS = [
 							lineWidth: { type: "number", description: "分隔线宽mm" },
 							height: { type: "number", description: "spacer高度mm或svg/image目标高mm" },
 							width: { type: "number", description: "svg/image块目标宽mm" },
-							svg: { type: "string", description: "完整<svg>源码：需含viewBox，仅用标准图形/path/text/渐变/clipPath，禁用script/foreignObject/外链图，文字留足边距防裁边" },
+							svg: { type: "string", description: "完整<svg>源码：需含viewBox，仅用标准图形/path/text/渐变/clipPath/marker，禁用script/foreignObject/外链图，优先原生矢量编译入包" },
 							imageRef: { type: "string", description: "image块引用的用户贴图标识（如img_1），与resourceID二选一" },
 							resourceID: { type: "string", description: "image块复用的文档内已有图片资源ID（可从list_page_objects获得）" },
 							caption: { type: "string", description: "svg/image块图注" },
 							captionSize: { type: "number", description: "图注字号pt" },
 							captionColor: { type: "string", description: "图注颜色#RRGGBB" },
+							section: {
+								type: "object",
+								description: "sectionBreak分节后的新页面尺寸、四周边距与本节独立页眉页脚",
+								properties: {
+									pageWidth: { type: "number", description: "新节页宽mm（如横向A4传297）" },
+									pageHeight: { type: "number", description: "新节页高mm（如横向A4传210）" },
+									marginTop: { type: "number" },
+									marginBottom: { type: "number" },
+									marginLeft: { type: "number" },
+									marginRight: { type: "number" },
+									headerFooter: { type: "object", description: "本节独立页眉页脚（结构同顶层headerFooter）" },
+								},
+							},
 							table: {
 								type: "object",
 								description: "表格块规范",
@@ -1308,6 +1912,9 @@ const AI_TOOLS = [
 									richRows: { type: "array", items: { type: "array", items: RICH_RUNS_SCHEMA }, description: "可选表体富文本单元格二维数组（优先于rows，支持局部加粗/标红/底纹/换行）" },
 									colWidths: { type: "array", items: { type: "number" }, description: "列宽比例权重数组（长度须等于列数，按总和归一化铺满正文宽）" },
 									colAligns: { type: "array", items: { type: "string", enum: ["left", "center", "right"] } },
+									headerRows: { type: "integer", description: "复合表头行数（默认有headers时为1，跨页续表时重复）" },
+									repeatHeader: { type: "boolean", description: "跨页续表是否重复表头，默认true" },
+									autoColWidths: { type: "boolean", description: "未传colWidths时是否按单元格内容自适应分配列宽" },
 									preset: { type: "string", enum: ["grid", "three-line", "zebra", "plain"] },
 									headerBackground: { type: "string" },
 									merges: {
@@ -1322,7 +1929,7 @@ const AI_TOOLS = [
 							},
 							callout: {
 								type: "object",
-								description: "提示或引用框规范",
+								description: "提示或引用框规范（超长内容自动跨页续排）",
 								properties: {
 									title: { type: "string" },
 									text: { type: "string" },
@@ -1347,11 +1954,12 @@ const AI_TOOLS = [
 							},
 							toc: {
 								type: "object",
-								description: "正文目录块规范（entries省略时自动读取文档现有左侧大纲及同批前序标题生成目录）",
+								description: "正文目录块规范（可置于正文最前，entries省略时自动按文档已有大纲与本批全部后序标题自动收敛真实页码，并默认附带可点击内部跳转）",
 								properties: {
 									title: { type: "string", description: "目录标题，如“目录”" },
 									leader: { type: "string", enum: ["dots", "line", "none"], description: "引导符样式，默认dots" },
 									indent: { type: "number", description: "层级缩进增量mm，默认5.5" },
+									clickable: { type: "boolean", description: "是否生成可点击页内跳转链接，默认true" },
 									entries: {
 										type: "array",
 										items: {
@@ -1360,6 +1968,7 @@ const AI_TOOLS = [
 												level: { type: "integer", description: "层级1-4" },
 												title: { type: "string" },
 												page: { type: "integer", description: "显示页码（从1开始）" },
+												top: { type: "number", description: "可选目标页纵坐标mm" },
 											},
 											required: ["title"],
 										},
@@ -1368,7 +1977,7 @@ const AI_TOOLS = [
 							},
 							columns: {
 								type: "array",
-								description: "并排多栏（2至4栏），每栏含width权重、可选卡片样式(background/borderColor/borderWidth/padding)与blocks子块数组（不可嵌套table/columns/pageBreak/toc）",
+								description: "并排多栏（2至4栏），每栏含width权重、可选卡片样式(background/borderColor/borderWidth/padding)与blocks子块数组（不可嵌套table/columns/pageBreak/sectionBreak/toc）",
 								items: {
 									type: "object",
 									properties: {
@@ -1395,6 +2004,7 @@ const AI_TOOLS = [
 			const baseFont = await ctx.resolveFont(args.font || "");
 			if (!nativeHost && !baseFont.fontID && !baseFont.bytes) throw new Error("请先在文档栏点击系统或添加字体");
 			const extraImages = [];
+			const svgTargets = [];
 			const usedNames = new Set();
 			const binder = makeRichTextFontBinder(ctx, usedNames);
 			const docFontRef = binder.seed(args.font || "", baseFont);
@@ -1403,27 +2013,40 @@ const AI_TOOLS = [
 			const convertBlock = async rawBlk => {
 				if (!rawBlk || typeof rawBlk !== "object") return null;
 				const blkType = String(rawBlk.type || "");
-				if (blkType === "svg" || blkType === "image") {
-					const rawSVG = rawBlk.svg || rawBlk.image?.svg || "";
-					const isSVG = blkType === "svg" || Boolean(rawSVG);
-					let imgKey = "";
-					let widthMM = nonNeg(rawBlk.width || rawBlk.image?.width);
-					let heightMM = nonNeg(rawBlk.height || rawBlk.image?.height);
-					if (isSVG) {
-						const rendered = await renderSVGToPNG(rawSVG, widthMM || (heightMM ? 0 : 140), heightMM, baseFont.name);
+				if (blkType === "svg" || (blkType === "image" && (rawBlk.svg || rawBlk.image?.svg))) {
+					const rawSVG = String(rawBlk.svg || rawBlk.image?.svg || "");
+					const widthMM = nonNeg(rawBlk.width || rawBlk.image?.width);
+					const heightMM = nonNeg(rawBlk.height || rawBlk.image?.height);
+					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
+					const out = {
+						type: "svg",
+						font: rawBlk.font ? await bindFont(rawBlk.font) : "",
+						spaceBefore: nonNeg(rawBlk.spaceBefore),
+						spaceAfter: nonNeg(rawBlk.spaceAfter),
+						svg: {
+							svg: rawSVG,
+							width: widthMM || (heightMM ? 0 : 140),
+							height: heightMM,
+							align: SVG_ALIGN_SET.has(rawAlign) ? rawAlign : "center",
+							caption: normalizeModelText(rawBlk.caption || rawBlk.image?.caption || ""),
+							captionSize: rawBlk.captionSize ? ptToMM(rawBlk.captionSize) : (rawBlk.image?.captionSize ? ptToMM(rawBlk.image.captionSize) : 0),
+							captionColor: rawBlk.captionColor || rawBlk.image?.captionColor || "",
+						},
+					};
+					if (typeof rawBlk.keepWithNext === "boolean") out.keepWithNext = rawBlk.keepWithNext;
+					svgTargets.push(out);
+					return out;
+				}
+				if (blkType === "image") {
+					let imgKey = String(rawBlk.resourceID || rawBlk.image?.resourceID || "").trim();
+					const widthMM = nonNeg(rawBlk.width || rawBlk.image?.width);
+					const heightMM = nonNeg(rawBlk.height || rawBlk.image?.height);
+					if (!imgKey) {
+						const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
+						const att = ctx.getAttachment(ref);
+						if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "请提供imageRef贴图或resourceID文档图片资源");
 						imgKey = `__ai_img_${extraImages.length + 1}`;
-						extraImages.push({ key: imgKey, data: rendered.bytes });
-						widthMM = rendered.widthMM;
-						heightMM = rendered.heightMM;
-					} else {
-						imgKey = String(rawBlk.resourceID || rawBlk.image?.resourceID || "").trim();
-						if (!imgKey) {
-							const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
-							const att = ctx.getAttachment(ref);
-							if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "请提供imageRef贴图或resourceID文档图片资源");
-							imgKey = `__ai_img_${extraImages.length + 1}`;
-							extraImages.push({ key: imgKey, data: att.bytes });
-						}
+						extraImages.push({ key: imgKey, data: att.bytes });
 					}
 					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
 					const out = {
@@ -1454,6 +2077,9 @@ const AI_TOOLS = [
 						blk.richItems.push(await normalizeFlowRunsInput(itemRuns, bindFont));
 					}
 				}
+				if (Array.isArray(rawBlk.nodes) && rawBlk.nodes.length) {
+					blk.nodes = await normalizeFlowListNodes(rawBlk.nodes, bindFont);
+				}
 				if (typeof rawBlk.ordered === "boolean") blk.ordered = rawBlk.ordered;
 				if (rawBlk.listStyle) blk.listStyle = String(rawBlk.listStyle);
 				if (Number(rawBlk.listStart) > 0) blk.listStart = Math.trunc(Number(rawBlk.listStart));
@@ -1473,6 +2099,22 @@ const AI_TOOLS = [
 				if (typeof rawBlk.keepWithNext === "boolean") blk.keepWithNext = rawBlk.keepWithNext;
 				if (nonNeg(rawBlk.lineWidth)) blk.lineWidth = nonNeg(rawBlk.lineWidth);
 				if (nonNeg(rawBlk.height)) blk.height = nonNeg(rawBlk.height);
+				if (blkType === "sectionBreak") {
+					const sSrc = rawBlk.section && typeof rawBlk.section === "object" ? rawBlk.section : rawBlk;
+					const sec = {};
+					if (nonNeg(sSrc.pageWidth)) sec.pageWidth = nonNeg(sSrc.pageWidth);
+					if (nonNeg(sSrc.pageHeight)) sec.pageHeight = nonNeg(sSrc.pageHeight);
+					if (nonNeg(sSrc.marginTop)) sec.marginTop = nonNeg(sSrc.marginTop);
+					if (nonNeg(sSrc.marginBottom)) sec.marginBottom = nonNeg(sSrc.marginBottom);
+					if (nonNeg(sSrc.marginLeft)) sec.marginLeft = nonNeg(sSrc.marginLeft);
+					if (nonNeg(sSrc.marginRight)) sec.marginRight = nonNeg(sSrc.marginRight);
+					if (sSrc.headerFooter && typeof sSrc.headerFooter === "object") {
+						const secHFFont = sSrc.headerFooter.font ? await bindFont(sSrc.headerFooter.font) : "";
+						const builtSecHF = buildHeaderFooterRuleSpec(sSrc.headerFooter, secHFFont, secHFFont);
+						if (builtSecHF) sec.headerFooter = builtSecHF;
+					}
+					if (Object.keys(sec).length) blk.section = sec;
+				}
 				if (blkType === "table") {
 					const src = rawBlk.table && typeof rawBlk.table === "object" ? rawBlk.table : rawBlk;
 					const headers = Array.isArray(src.headers) ? src.headers : (Array.isArray(src.columns) ? src.columns : []);
@@ -1508,6 +2150,9 @@ const AI_TOOLS = [
 						headerBackground: src.headerBackground || src.headerBg || "",
 						merges,
 					};
+					if (Number(src.headerRows) > 0) blk.table.headerRows = Math.trunc(Number(src.headerRows));
+					if (typeof src.repeatHeader === "boolean") blk.table.repeatHeader = src.repeatHeader;
+					if (typeof src.autoColWidths === "boolean") blk.table.autoColWidths = src.autoColWidths;
 					if (richHeaders.length) blk.table.richHeaders = richHeaders;
 					if (richRows.length) blk.table.richRows = richRows;
 				}
@@ -1541,6 +2186,7 @@ const AI_TOOLS = [
 						level: Number(e?.level) > 0 ? Math.trunc(Number(e.level)) : 1,
 						title: normalizeModelText(String(e?.title || "")),
 						page: Number(e?.page) > 0 ? Math.trunc(Number(e.page)) : 0,
+						...(Number(e?.top) > 0 ? { top: Number(e.top) } : {}),
 					})).filter(e => e.title.trim()) : [];
 					blk.toc = {
 						title: normalizeModelText(String(tSrc.title || "")),
@@ -1548,6 +2194,7 @@ const AI_TOOLS = [
 						indent: nonNeg(tSrc.indent),
 						entries,
 					};
+					if (typeof tSrc.clickable === "boolean") blk.toc.clickable = tSrc.clickable;
 				}
 				if (blkType === "columns" && Array.isArray(rawBlk.columns)) {
 					blk.columnGap = nonNeg(rawBlk.columnGap);
@@ -1593,9 +2240,44 @@ const AI_TOOLS = [
 			const startPage = Number(args.startPage) > 0 ? Number(args.startPage) - 1 : -1;
 			const startY = Number(args.startY) > 0 ? Number(args.startY) : 0;
 			ctx.getState().lastFlowResult = null;
-			const extraFontPayload = binder.payload();
-			const extraImagePayload = extraImages.length ? extraImages.map(({ key, data }) => ({ key, data })) : null;
-			const ok = await ctx.changeDocument("ofdgoAppendFlowContent", startPage, startY, JSON.stringify(spec), docFontRef ? null : baseFont.bytes, extraFontPayload, extraImagePayload);
+			const commitFlow = async () => {
+				const extraFontPayload = binder.payload();
+				const extraImagePayload = extraImages.length ? extraImages.map(({ key, data }) => ({ key, data })) : null;
+				return commitWithFontRecovery(
+					ctx,
+					"ofdgoAppendFlowContent",
+					[startPage, startY, JSON.stringify(spec), docFontRef ? null : baseFont.bytes, extraFontPayload, extraImagePayload],
+					4,
+					""
+				);
+			};
+			let ok = false;
+			try {
+				ok = await commitFlow();
+			} catch (err) {
+				if (err?.code === "unsupportedSVG" && svgTargets.length) {
+					for (const target of svgTargets) {
+						const rawSVG = target.svg?.svg || "";
+						const rendered = await renderSVGToPNG(rawSVG, target.svg?.width || 140, target.svg?.height || 0, baseFont.name);
+						const imgKey = `__ai_img_${extraImages.length + 1}`;
+						extraImages.push({ key: imgKey, data: rendered.bytes });
+						target.type = "image";
+						target.image = {
+							resourceID: imgKey,
+							width: rendered.widthMM,
+							height: rendered.heightMM,
+							align: target.svg?.align || "center",
+							caption: target.svg?.caption || "",
+							captionSize: target.svg?.captionSize || 0,
+							captionColor: target.svg?.captionColor || "",
+						};
+						delete target.svg;
+					}
+					ok = await commitFlow();
+				} else {
+					throw err;
+				}
+			}
 			if (!ok) throw new Error("排版写入失败");
 			if (spec.headerFooter) {
 				const curState = ctx.getState();
@@ -1604,7 +2286,7 @@ const AI_TOOLS = [
 			}
 			const flow = ctx.getState().lastFlowResult || { startPage: 0, endPage: ctx.getState().pageIndex, addedPages: 0, objectIDs: [], headings: [] };
 			await ctx.navigatePage(flow.endPage);
-			const headings = Array.isArray(flow.headings) ? flow.headings.map(h => ({ level: h.level, title: h.title, page: h.page + 1 })) : [];
+			const headings = Array.isArray(flow.headings) ? flow.headings.map(h => ({ level: h.level, title: h.title, page: h.page + 1, ...(h.y ? { y: roundMM(h.y) } : {}) })) : [];
 			return {
 				detail: `共${spec.blocks.length}项`,
 				result: {
@@ -1684,7 +2366,8 @@ const AI_TOOLS = [
 				},
 			};
 			const box = { x: finiteCoord(args.x, 20), y: finiteCoord(args.y, 20), width: Math.max(10, Number(args.width) || 80), height: 10 };
-			const ok = await ctx.changeDocument("ofdgoSaveRichText", pageIdx, "", JSON.stringify(rt), box, binder.payload());
+			const checkText = runs.map(r => r.text || "").join("");
+			const ok = await commitWithFontRecovery(ctx, "ofdgoSaveRichText", [pageIdx, "", JSON.stringify(rt), box, binder.payload()], 4, checkText, { index: pageIdx });
 			if (!ok) throw new Error("插入文字失败");
 			const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 			await ctx.navigatePage(pageIdx);
@@ -1693,35 +2376,57 @@ const AI_TOOLS = [
 	},
 	{
 		name: "insert_svg",
-		label: () => "插入配图",
-		description: "将标准SVG图表、流程图、架构图或装饰矢量图安全净化并以300DPI高清图片插入指定页毫米坐标，返回新建objectID与外接框。",
+		label: () => "插入矢量",
+		description: "将标准SVG图表、流程图、架构图或装饰矢量图优先直接编译为OFD原生矢量复合对象插入指定页毫米坐标（支持无损缩放与文字检索，含滤镜/遮罩等超集特性时自动退回300DPI高清图片兜底），返回新建objectID与外接框。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
-				svg: { type: "string", description: "完整<svg>...</svg>源码：需含viewBox，仅用标准图形/path/text/渐变/clipPath，禁用script/foreignObject/外链图，文字留足边距防裁边" },
+				svg: { type: "string", description: "完整<svg>...</svg>源码：需含viewBox，仅用标准图形/path/text/渐变/clipPath/marker，禁用script/foreignObject/外链图，文字留足边距防裁边" },
 				x: { type: "number", description: "左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "左上角Y坐标mm（支持0）" },
 				width: { type: "number", description: "目标宽度mm（默认120）" },
 				height: { type: "number", description: "可选目标高度mm，留空按viewBox比例自动计算" },
+				font: { type: "string", description: "可选SVG内文字使用的字体名" },
 			},
 			required: ["svg", "x", "y"],
 		},
 		async run(ctx, args) {
+			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
 			const rawW = Number(args.width) || 0;
 			const rawH = Number(args.height) || 0;
-			const prefFont = (await ctx.listAvailableFonts(1, false))[0] || "";
-			const rendered = await renderSVGToPNG(args.svg, rawW || (rawH ? 0 : 120), rawH, prefFont);
+			const wMM = rawW || (rawH ? 0 : 120);
+			const hMM = rawH;
 			const x = finiteCoord(args.x, 20);
 			const y = finiteCoord(args.y, 20);
-			const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, rendered.bytes, x, y, rendered.widthMM);
-			if (!ok) throw new Error("插入配图失败");
+			const font = await ctx.resolveFont(args.font || "");
+			let vector = true;
+			let fallbackW = wMM;
+			let fallbackH = hMM;
+			try {
+				const ok = await ctx.changeDocument("ofdgoInsertSVG", pageIdx, String(args.svg || ""), x, y, wMM, hMM, font.fontID || "", font.bytes || null);
+				if (!ok) throw new Error("插入矢量失败");
+			} catch (err) {
+				if (err?.code === "unsupportedSVG") {
+					vector = false;
+					const rendered = await renderSVGToPNG(args.svg, wMM, hMM, font.name || "");
+					fallbackW = rendered.widthMM;
+					fallbackH = rendered.heightMM;
+					const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, rendered.bytes, x, y, rendered.widthMM);
+					if (!ok) throw new Error("插入配图失败");
+				} else {
+					throw err;
+				}
+			}
 			const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 			await ctx.navigatePage(pageIdx);
-			return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { x: roundMM(x), y: roundMM(y), width: roundMM(rendered.widthMM), height: roundMM(rendered.heightMM) }, createdID) };
+			return {
+				detail: `第${pageIdx + 1}页`,
+				result: await describeCreatedObject(ctx, pageIdx, { vector, x: roundMM(x), y: roundMM(y), width: roundMM(fallbackW), ...(fallbackH ? { height: roundMM(fallbackH) } : {}) }, createdID),
+			};
 		},
 	},
 	{
@@ -1827,9 +2532,18 @@ const AI_TOOLS = [
 			let pageIdx = clampPage(args.page, totalPages, st.pageIndex + 1) - 1;
 			const wantedID = args.id ? String(args.id).trim() : "";
 			const findTableOnPage = async pIdx => {
-				const objsRes = await ctx.callWASM("ofdgoPageObjects", pIdx, false);
-				const tables = (objsRes?.objects || []).filter(o => o?.table || o?.type === "TableObject");
-				return wantedID ? tables.find(o => o.id === wantedID) : tables[0];
+				if (wantedID) {
+					const det = await ctx.callWASM("ofdgoObjectDetail", pIdx, [wantedID]);
+					const hit = (det?.objects || []).find(o => o?.id === wantedID && (o?.table || o?.type === "TableObject"));
+					if (hit) return hit;
+				}
+				const objsRes = await ctx.callWASM("ofdgoPageObjects", pIdx, true);
+				const candidates = (objsRes?.objects || []).filter(o => o?.table || o?.type === "TableObject");
+				const picked = wantedID ? candidates.find(o => o.id === wantedID) : candidates[0];
+				if (!picked) return null;
+				if (picked.table) return picked;
+				const det = await ctx.callWASM("ofdgoObjectDetail", pIdx, [picked.id]);
+				return (det?.objects || []).find(o => o?.id === picked.id) || picked;
 			};
 			let target = await findTableOnPage(pageIdx);
 			if (!target && !args.page) {
@@ -1894,10 +2608,9 @@ const AI_TOOLS = [
 					const ok = await ctx.changeDocument("ofdgoTableAction", pageIdx, id, "pasteCells", JSON.stringify({ startRow: minR, startCol: minC, grid }));
 					if (!ok) throw new Error("更新表格失败");
 				} else {
-					for (const item of parsedCells) {
-						const ok = await ctx.changeDocument("ofdgoTableAction", pageIdx, id, "pasteCells", JSON.stringify({ startRow: item.r, startCol: item.c, grid: [[item.t]] }));
-						if (!ok) throw new Error(`更新单元格(${item.r + 1},${item.c + 1})失败`);
-					}
+					const updates = parsedCells.map(item => ({ row: item.r, col: item.c, text: item.t }));
+					const ok = await ctx.changeDocument("ofdgoTableAction", pageIdx, id, "updateCells", JSON.stringify({ cells: updates }));
+					if (!ok) throw new Error("更新表格单元格失败");
 				}
 				await ctx.navigatePage(pageIdx);
 				return { detail: `共${cells.length}格`, result: { ok: true, page: pageIdx + 1, id, updated: cells.length } };
@@ -2199,7 +2912,7 @@ const AI_TOOLS = [
 	{
 		name: "manage_header_footer",
 		label: a => a?.action === "list" ? "读取眉脚" : a?.action === "remove" ? "清除眉脚" : "应用眉脚",
-		description: "查询、应用或清除托管页眉、页脚、分隔线、首页/奇偶页不同眉脚及自动页码({page}/{total}/{date}/{title}/{filename}/{bates})。",
+		description: "查询、应用或清除托管页眉、页脚、分隔线、首页/奇偶页不同眉脚及动态占位符({page}/{total}/{date}/{title}/{author}/{filename}/{heading}/{heading1}/{bates})。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2242,7 +2955,7 @@ const AI_TOOLS = [
 		async run(ctx, args) {
 			await ctx.ensureEditing();
 			if (args.action === "list") {
-				const res = await ctx.callWASM("ofdgoHeaderFooterAction", "list", "");
+				const res = await ctx.callWASM("ofdgoListHeaderFooter");
 				const rules = Array.isArray(res?.rules) ? res.rules : [];
 				return { detail: `共${rules.length}条`, result: { total: rules.length, rules } };
 			}
@@ -2393,7 +3106,7 @@ const AI_TOOLS = [
 	{
 		name: "replace_text",
 		label: () => "替换文本",
-		description: "全文或指定页文本/正则替换并自动重排。",
+		description: "全文或指定页文本/正则替换并自动重排（同步支持普通文字、富文本段落与结构化表格单元格）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2438,6 +3151,7 @@ const AI_TOOLS = [
 				lineHeight: { type: "number", description: "行距pt，传0可恢复自动行距" },
 				letterSpacing: { type: "number", description: "字距pt" },
 				frameWidth: { type: "number", description: "富文本框宽度mm（富文本改宽专用）" },
+				shiftFollowing: { type: "boolean", description: "富文本内容增减导致高度变化时是否自动顺延同栏下方内容防叠字，默认true" },
 				fill: { type: "boolean", description: "图形是否填充" },
 				fillColor: { type: "string", description: "图形填充色#RRGGBB" },
 				stroke: { type: "boolean", description: "图形是否描边" },
@@ -2479,7 +3193,7 @@ const AI_TOOLS = [
 			if (singleID && !targetIDs.includes(singleID)) targetIDs.unshift(singleID);
 			if (!targetIDs.length) throw new Error("缺少对象ID");
 			const primaryID = targetIDs[0];
-			const objsRes = await ctx.callWASM("ofdgoPageObjects", pageIdx, false);
+			const objsRes = await ctx.callWASM("ofdgoObjectDetail", pageIdx, targetIDs);
 			const objMap = new Map((objsRes?.objects || []).map(o => [o.id, o]));
 			const hitIDs = targetIDs.filter(tid => objMap.has(tid));
 			if (!hitIDs.length) throw new Error("未找到指定对象");
@@ -2529,8 +3243,10 @@ const AI_TOOLS = [
 						if (args.align) rt.layout.align = String(args.align);
 						if (args.lineHeight !== undefined) rt.layout.lineHeight = Number(args.lineHeight) > 0 ? ptToMM(args.lineHeight) : 0;
 						if (args.letterSpacing !== undefined) rt.layout.letterSpacing = signedPtToMM(args.letterSpacing);
-						const boxArg = effFrameWidth ? { frameWidth: Math.max(10, Number(effFrameWidth)) } : null;
-						const ok = await ctx.changeDocument("ofdgoSaveRichText", pageIdx, tid, JSON.stringify(rt), boxArg, binder.payload());
+						const boxArg = { shiftFollowing: args.shiftFollowing !== false };
+						if (effFrameWidth) boxArg.frameWidth = Math.max(10, Number(effFrameWidth));
+						const checkText = rt.runs.map(r => r.text || "").join("");
+						const ok = await commitWithFontRecovery(ctx, "ofdgoSaveRichText", [pageIdx, tid, JSON.stringify(rt), boxArg, binder.payload()], 4, checkText, { index: pageIdx, id: tid });
 						if (!ok) throw new Error("修改富文本失败");
 					};
 					for (const tid of richTargets) {
@@ -2624,7 +3340,7 @@ const AI_TOOLS = [
 			const hasAbsPos = args.x !== undefined || args.y !== undefined;
 			let curBox = found;
 			if ((hasAbsSize || hasAbsPos) && changed) {
-				const latest = await ctx.callWASM("ofdgoPageObjects", pageIdx, false).catch(() => null);
+				const latest = await ctx.callWASM("ofdgoObjectDetail", pageIdx, [mainID]).catch(() => null);
 				const refreshed = (latest?.objects || []).find(o => o.id === mainID);
 				if (refreshed) curBox = refreshed;
 			}
@@ -2905,7 +3621,13 @@ function parseAPIError(text, status) {
 
 function isContextOverflowError(err) {
 	const msg = String(err?.message || err || "");
-	return /context[_ -]?length|maximum context|too many tokens|token limit|exceeds.*(context|limit|window)|prompt is too long|input is too long|request too large|http 413/i.test(msg);
+	return /context[_ -]?length|maximum context|too many tokens|token limit|exceeds.*(context|limit|window)|prompt is too long|input is too long|request too large/i.test(msg);
+}
+
+function isPayloadTooLargeError(err) {
+	if (Number(err?.status) === 413) return true;
+	const msg = String(err?.message || err || "");
+	return /http 413|payload too large|request entity too large/i.test(msg);
 }
 
 function isVisionUnsupportedError(err) {
@@ -2932,8 +3654,9 @@ function isGeminiInteractionResetError(err) {
 
 function isRetryableStreamError(err) {
 	if (!err || err.name === "AbortError") return false;
+	if (err.incompleteStream) return true;
 	const status = Number(err.status) || 0;
-	if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+	if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) return true;
 	const msg = String(err.message || err || "");
 	return /rate limit|too many requests|overloaded|temporarily unavailable|bad gateway|gateway timeout|network|fetch failed|econnreset|eof|broken pipe|timeout/i.test(msg);
 }
@@ -3181,6 +3904,7 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 	let outputTokens = 0;
 	let thoughtTokens = 0;
 	let truncated = false;
+	let streamCompleted = false;
 	let interactionId = session.geminiInteractionId || "";
 	const steps = new Map();
 	const toolCalls = [];
@@ -3200,6 +3924,7 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 		if (type === "error") throw new Error(obj.error?.message || obj.message || "模型返回错误");
 		if (obj.interaction?.id) interactionId = obj.interaction.id;
 		if (obj.interaction?.status === "incomplete" || obj.finish_reason === "MAX_TOKENS") truncated = true;
+		if (type === "interaction.complete" || obj.finish_reason) streamCompleted = true;
 		const u = obj.interaction?.usage;
 		if (u && typeof u === "object") {
 			const inTok = (Number(u.total_input_tokens) || 0) || (Number(u.total_cached_tokens) || 0);
@@ -3276,6 +4001,11 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			}
 		}
 	}, signal);
+	if (!streamCompleted) {
+		const err = new Error("模型响应流异常中断");
+		err.incompleteStream = true;
+		throw err;
+	}
 	const reqEnd = performance.now();
 	const hadInteraction = Boolean(session.geminiInteractionId);
 	if (interactionId) session.geminiInteractionId = interactionId;
@@ -3307,6 +4037,8 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 	let outputTokens = 0;
 	let thoughtTokens = 0;
 	let truncated = false;
+	let streamCompleted = false;
+	const pendingFnCalls = new Map();
 	const completedItems = [];
 	const toolCalls = [];
 	const emitDelta = delta => {
@@ -3331,12 +4063,32 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 		} else if ((type === "response.reasoning_text.delta" || type === "response.reasoning_summary_text.delta") && typeof obj.delta === "string") {
 			thinking += obj.delta;
 			emitDelta({ type: "thinking", text: obj.delta });
+		} else if (type === "response.output_item.added" && obj.item?.type === "function_call") {
+			const key = String(obj.item.id || obj.item.call_id || obj.output_index || pendingFnCalls.size);
+			pendingFnCalls.set(key, {
+				type: "function_call",
+				id: obj.item.id || "",
+				call_id: obj.item.call_id || obj.item.id || "",
+				name: obj.item.name || "",
+				arguments: typeof obj.item.arguments === "string" ? obj.item.arguments : "",
+			});
 		} else if (type === "response.function_call_arguments.delta" && typeof obj.delta === "string") {
+			const key = String(obj.item_id || obj.call_id || obj.output_index || "");
+			const pending = pendingFnCalls.get(key) || [...pendingFnCalls.values()].at(-1);
+			if (pending) pending.arguments += obj.delta;
 			emitDelta({ type: "tool", text: obj.delta });
 		} else if (type === "response.output_item.done" && obj.item) {
+			if (obj.item.type === "function_call") {
+				for (const [k, v] of pendingFnCalls.entries()) {
+					if (k === String(obj.item.id || "") || k === String(obj.item.call_id || "") || k === String(obj.output_index || "") || (v.call_id && v.call_id === (obj.item.call_id || obj.item.id))) {
+						pendingFnCalls.delete(k);
+					}
+				}
+			}
 			completedItems.push(obj.item);
 			collectOpenAIFunctionCall(obj.item, toolCalls);
 		} else if (type === "response.completed" || type === "response.incomplete") {
+			streamCompleted = true;
 			if (type === "response.incomplete" || obj.response?.status === "incomplete") truncated = true;
 			const u = obj.response?.usage;
 			if (u && typeof u === "object") {
@@ -3367,6 +4119,11 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 			}
 		}
 	}, signal);
+	if (!streamCompleted && (pendingFnCalls.size > 0 || !completedItems.length)) {
+		const err = new Error("模型响应流异常中断");
+		err.incompleteStream = true;
+		throw err;
+	}
 	const reqEnd = performance.now();
 	if (!inputTokens) {
 		inputTokens = Math.round(estimateTokens(systemPrompt) + estimatePayloadTokens(tools) + estimatePayloadTokens(session.openaiInput));
@@ -3395,6 +4152,8 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 	let cacheCreateIn = 0;
 	let outputTokens = 0;
 	let truncated = false;
+	let streamCompleted = false;
+	let hasStopReason = false;
 	const blocks = new Map();
 	const toolCalls = [];
 	const emitDelta = delta => {
@@ -3427,8 +4186,13 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 			return;
 		}
 		if (type === "message_delta") {
+			if (obj.delta?.stop_reason) hasStopReason = true;
 			if (obj.delta?.stop_reason === "max_tokens") truncated = true;
 			applyUsage(obj.usage);
+			return;
+		}
+		if (type === "message_stop") {
+			streamCompleted = true;
 			return;
 		}
 		if (type === "content_block_start" && obj.content_block) {
@@ -3459,6 +4223,11 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 			}
 		}
 	}, signal);
+	if (!streamCompleted && !hasStopReason) {
+		const err = new Error("模型响应流异常中断");
+		err.incompleteStream = true;
+		throw err;
+	}
 	const reqEnd = performance.now();
 	let inputTokens = baseIn + cacheReadIn + cacheCreateIn;
 	if (!inputTokens) {
@@ -3729,6 +4498,7 @@ function pruneSession(session) {
 	const oaImageCutoff = oaUserIdx.length > 1 ? oaUserIdx[oaUserIdx.length - 1] : 0;
 	const oaToolCutoff = oaUserIdx.length > KEEP_RECENT_TURNS ? oaUserIdx[oaUserIdx.length - KEEP_RECENT_TURNS] : 0;
 	const oaCurImages = [];
+	const oaCurTurnTools = [];
 	for (let i = 0; i < oa.length; i++) {
 		const item = oa[i];
 		if (!item) continue;
@@ -3750,10 +4520,24 @@ function pruneSession(session) {
 				}
 				if (i < oaToolCutoff && item.output.some(p => p?.type === "input_text" && typeof p.text === "string" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
 					item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+				} else if (i >= oaImageCutoff) {
+					oaCurTurnTools.push(item);
 				}
 			} else if (i < oaToolCutoff && typeof item.output === "string" && item.output.length > TOOL_FOLD_CHAR_LIMIT) {
 				item.output = AI_PROMPTS.foldLongText(item.output);
+			} else if (i >= oaImageCutoff) {
+				oaCurTurnTools.push(item);
 			}
+		}
+	}
+	for (let i = 0; i < oaCurTurnTools.length - KEEP_IN_TURN_FULL_TOOLS; i++) {
+		const item = oaCurTurnTools[i];
+		if (Array.isArray(item.output)) {
+			if (item.output.some(p => p?.type === "input_text" && typeof p.text === "string" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
+				item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+			}
+		} else if (typeof item.output === "string" && item.output.length > TOOL_FOLD_CHAR_LIMIT) {
+			item.output = AI_PROMPTS.foldLongText(item.output);
 		}
 	}
 	for (let i = 0; i < oaCurImages.length - MAX_IN_TURN_IMAGES; i++) {
@@ -3765,6 +4549,7 @@ function pruneSession(session) {
 	const anImageCutoff = anUserIdx.length > 1 ? anUserIdx[anUserIdx.length - 1] : 0;
 	const anToolCutoff = anUserIdx.length > KEEP_RECENT_TURNS ? anUserIdx[anUserIdx.length - KEEP_RECENT_TURNS] : 0;
 	const anCurImageBlocks = [];
+	const anCurTurnToolBlocks = [];
 	for (let i = 0; i < an.length; i++) {
 		const msg = an[i];
 		if (!msg || !Array.isArray(msg.content)) continue;
@@ -3782,7 +4567,15 @@ function pruneSession(session) {
 			}
 			if (i < anToolCutoff && block.content.some(p => p?.type === "text" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
 				block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+			} else if (i >= anImageCutoff) {
+				anCurTurnToolBlocks.push(block);
 			}
+		}
+	}
+	for (let i = 0; i < anCurTurnToolBlocks.length - KEEP_IN_TURN_FULL_TOOLS; i++) {
+		const block = anCurTurnToolBlocks[i];
+		if (block.content.some(p => p?.type === "text" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
+			block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: AI_PROMPTS.foldLongText(p.text) } : p);
 		}
 	}
 	for (let i = 0; i < anCurImageBlocks.length - MAX_IN_TURN_IMAGES; i++) {
@@ -3908,8 +4701,7 @@ async function compactSession(session, protocol, profile, signal, keepTurns = KE
 	session.transcript = session.transcript.slice(-Math.max(1, keepTurns));
 }
 
-function stripSessionImages(session, geminiInput) {
-	const note = AI_PROMPTS.unsupportedVision;
+function stripSessionImages(session, geminiInput, note = AI_PROMPTS.unsupportedVision) {
 	for (const item of session.openaiInput) {
 		if (item?.role === "user" && Array.isArray(item.content)) {
 			item.content = item.content.map(part => part?.type === "input_image" ? { type: "input_text", text: note } : part);
@@ -4320,6 +5112,14 @@ class AssistantController {
 
 	get running() {
 		return this.getTabState().running;
+	}
+
+	isTabProtected(tabId) {
+		const ts = this.tabStates.get(tabId);
+		if (!ts) return false;
+		if (ts.running || ts.pendingAttachments?.length || ts.attachments?.size || ts.session?.transcript?.length) return true;
+		const domCount = this.currentTabId === tabId ? (this.options.messages?.childElementCount || 0) : (ts.fragment?.childElementCount || 0);
+		return domCount > 0;
 	}
 
 	renameProfile(oldName, newName) {
@@ -4787,7 +5587,7 @@ class AssistantController {
 		this.setStateRunning(ts, true);
 
 		const visionKey = `${protocol}|${ep}|${profile.model}`;
-		const turnRecord = { user: effectiveText, steps: [], reply: "" };
+		const turnRecord = { user: effectiveText, steps: [], reply: "", memory: { lastFlow: null, recentObjects: [], readPages: [] } };
 
 		const switchedProtocol = Boolean(session.protocol && session.protocol !== protocol);
 		const switchedGeminiTarget = protocol === "gemini" && Boolean((session.profileName && session.profileName !== profile.name) || (session.model && session.model !== profile.model));
@@ -4808,11 +5608,14 @@ class AssistantController {
 		let lastCompactStep = -99;
 		let lastOverflowStep = -99;
 		let visionRetried = false;
+		let payloadImageRetried = false;
 		let toolArrayRetried = false;
 		let geminiResetRetried = false;
 		let sentImageInStep = false;
 		let sentArrayToolOutput = false;
 		let emptyTruncatedCount = 0;
+		let lastErrorSig = "";
+		let consecutiveErrorCount = 0;
 		let fullText = "";
 		let pendingThink = "";
 		let renderDirty = false;
@@ -4875,7 +5678,31 @@ class AssistantController {
 
 		const buildResumePrompt = async () => {
 			const latestCtx = await this.options.getContextPrompt("", abortController.signal, ownerTab);
-			return AI_PROMPTS.buildResumeTurn(latestCtx, effectiveText, turnRecord.steps);
+			return AI_PROMPTS.buildResumeTurn(latestCtx, effectiveText, turnRecord.steps, turnRecord.memory);
+		};
+
+		const recordToolMemory = (toolName, resultObj) => {
+			if (!resultObj || typeof resultObj !== "object") return;
+			const mem = turnRecord.memory;
+			if (toolName === "append_flow_content" && Number(resultObj.endPage) > 0) {
+				mem.lastFlow = { startPage: Number(resultObj.startPage) || 1, endPage: Number(resultObj.endPage), cursorY: Number(resultObj.cursorY) || 0 };
+			}
+			if (toolName === "read_pages_text" && Array.isArray(resultObj.pages) && resultObj.pages.length) {
+				const firstP = resultObj.pages[0].page;
+				const lastP = resultObj.pages[resultObj.pages.length - 1].page;
+				const label = firstP === lastP ? `第${firstP}页` : `第${firstP}-${lastP}页`;
+				if (!mem.readPages.includes(label)) mem.readPages.push(label);
+				if (mem.readPages.length > 20) mem.readPages.shift();
+			}
+			const ids = [];
+			if (resultObj.objectID) ids.push(String(resultObj.objectID));
+			else if (Array.isArray(resultObj.ids)) ids.push(...resultObj.ids.slice(0, 3).map(String));
+			else if (Array.isArray(resultObj.objectIDs)) ids.push(...resultObj.objectIDs.slice(0, 3).map(String));
+			if (ids.length) {
+				const pagePrefix = Number(resultObj.page) > 0 ? `第${resultObj.page}页 ` : "";
+				const entry = `${pagePrefix}id=${ids.join(",")}`;
+				mem.recentObjects = [...mem.recentObjects.filter(v => v !== entry), entry].slice(-12);
+			}
 		};
 
 		const pushUserMessage = content => {
@@ -4888,7 +5715,8 @@ class AssistantController {
 				const useArrayOutput = !unsupportedMultimodalToolOutput.has(visionKey);
 				let usedArray = false;
 				const fallbackImages = [];
-				for (const { tc, text, imageBase64 } of toolOutputs) {
+				for (const { tc, text, imageBase64, imageMime } of toolOutputs) {
+					const mime = imageMime || "image/png";
 					if (imageBase64 && useArrayOutput) {
 						usedArray = true;
 						session.openaiInput.push({
@@ -4896,12 +5724,12 @@ class AssistantController {
 							call_id: tc.id,
 							output: [
 								{ type: "input_text", text },
-								{ type: "input_image", image_url: `data:image/png;base64,${imageBase64}` },
+								{ type: "input_image", image_url: `data:${mime};base64,${imageBase64}` },
 							],
 						});
 					} else {
 						session.openaiInput.push({ type: "function_call_output", call_id: tc.id, output: text });
-						if (imageBase64) fallbackImages.push({ type: "input_image", image_url: `data:image/png;base64,${imageBase64}` });
+						if (imageBase64) fallbackImages.push({ type: "input_image", image_url: `data:${mime};base64,${imageBase64}` });
 					}
 				}
 				if (fallbackImages.length) {
@@ -4913,9 +5741,9 @@ class AssistantController {
 				return usedArray;
 			}
 			if (protocol === "anthropic") {
-				const userContent = toolOutputs.map(({ tc, text, imageBase64, isError }) => {
+				const userContent = toolOutputs.map(({ tc, text, imageBase64, imageMime, isError }) => {
 					const blocks = [{ type: "text", text }];
-					if (imageBase64) blocks.push({ type: "image", source: { type: "base64", media_type: "image/png", data: imageBase64 } });
+					if (imageBase64) blocks.push({ type: "image", source: { type: "base64", media_type: imageMime || "image/png", data: imageBase64 } });
 					const entry = { type: "tool_result", tool_use_id: tc.id, content: blocks };
 					if (isError) entry.is_error = true;
 					return entry;
@@ -5033,8 +5861,9 @@ class AssistantController {
 							break;
 						} catch (streamErr) {
 							if (!receivedAnyDelta && attempt < STREAM_RETRY_DELAYS.length && isRetryableStreamError(streamErr)) {
+								const delayMs = Number(streamErr?.retryAfterMs) > 0 ? Math.min(30000, Math.round(Number(streamErr.retryAfterMs))) : STREAM_RETRY_DELAYS[attempt];
 								const retryChip = this.appendStepNote(stepsWrap, "running", `重试请求 · 第${attempt + 1}次`, ts);
-								await abortableDelay(STREAM_RETRY_DELAYS[attempt], abortController.signal);
+								await abortableDelay(delayMs, abortController.signal);
 								retryChip.className = "ai-step done";
 								continue;
 							}
@@ -5051,6 +5880,15 @@ class AssistantController {
 							continue;
 						}
 					}
+					if (sentImageInStep && !payloadImageRetried && isPayloadTooLargeError(err)) {
+						payloadImageRetried = true;
+						sentImageInStep = false;
+						sentArrayToolOutput = false;
+						geminiInput = stripSessionImages(session, geminiInput, AI_PROMPTS.payloadStrippedImage);
+						this.appendStepNote(stepsWrap, "done", "优化载荷 · 已省略本步大图", ts);
+						step--;
+						continue;
+					}
 					if (sentImageInStep && !visionRetried && isVisionUnsupportedError(err)) {
 						visionRetried = true;
 						sentImageInStep = false;
@@ -5060,7 +5898,7 @@ class AssistantController {
 						step--;
 						continue;
 					}
-					if (lastOverflowStep !== step && isContextOverflowError(err)) {
+					if (lastOverflowStep !== step && (isContextOverflowError(err) || isPayloadTooLargeError(err))) {
 						lastOverflowStep = step;
 						lastCompactStep = step;
 						await compactSession(session, protocol, profile, abortController.signal, 0, turnRecord);
@@ -5155,6 +5993,7 @@ class AssistantController {
 					const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
 					let outputObj;
 					let imageBase64 = "";
+					let imageMime = "image/png";
 					let isError = false;
 					try {
 						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, nextTab => {
@@ -5166,9 +6005,11 @@ class AssistantController {
 						});
 						if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
 							imageBase64 = execRes.imageBase64;
+							imageMime = execRes.imageMime || "image/png";
 							sentImageInStep = true;
 						}
 						outputObj = execRes?.result ?? { ok: true };
+						recordToolMemory(tc.name, outputObj);
 						const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
 						chip.className = "ai-step done";
 						chip.textContent = textLabel;
@@ -5187,12 +6028,24 @@ class AssistantController {
 						}
 					}
 					this.scrollToBottom(ts);
-					toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64, isError });
+					toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64, imageMime, isError });
+				}
+				const allFailed = toolOutputs.length > 0 && toolOutputs.every(o => o.isError);
+				if (allFailed && !abortController.signal.aborted && !tabClosed) {
+					const errSig = toolOutputs.map(o => `${o.tc.name}|${JSON.stringify(o.tc.args || {})}|${o.text}`).join(";;");
+					if (errSig === lastErrorSig) consecutiveErrorCount++;
+					else {
+						lastErrorSig = errSig;
+						consecutiveErrorCount = 1;
+					}
+				} else {
+					lastErrorSig = "";
+					consecutiveErrorCount = 0;
 				}
 				if (protocol === "gemini") {
-					geminiInput = toolOutputs.map(({ tc, text, imageBase64 }) => {
+					geminiInput = toolOutputs.map(({ tc, text, imageBase64, imageMime }) => {
 						const parts = [{ type: "text", text }];
-						if (imageBase64) parts.push({ type: "image", data: imageBase64, mime_type: "image/png" });
+						if (imageBase64) parts.push({ type: "image", data: imageBase64, mime_type: imageMime || "image/png" });
 						return { type: "function_result", name: tc.name, call_id: tc.id, result: parts };
 					});
 				} else {
@@ -5201,6 +6054,7 @@ class AssistantController {
 				let haltNote = "";
 				if (abortController.signal.aborted) haltNote = "任务中止 · 已停止";
 				else if (tabClosed) haltNote = "任务中止 · 标签关闭";
+				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续相同错误已熔断";
 				if (haltNote) {
 					this.appendStepNote(stepsWrap, "skipped", haltNote, ts);
 					if (protocol === "anthropic") {
@@ -5577,6 +6431,7 @@ export function createAssistantFeature(api) {
 			if (!tab.busy && !tab.editSwitching && !fgBusy) return;
 			await abortableDelay(40, signal);
 		}
+		throw new Error("文档操作繁忙超时，请稍后重试");
 	};
 	const flashBox = (pageIndex, box, tab = api.getTab()) => {
 		if (!isTabForeground(tab)) return;
@@ -5749,17 +6604,15 @@ export function createAssistantFeature(api) {
 	const resolveFont = async (requested = "", options = {}, signal = null, targetTab = null) => {
 		const tab = await ensureFontCatalog(false, signal, targetTab);
 		const fonts = collectAvailableFonts(tab);
+		const externals = fonts.filter(f => !f.embedded);
 		const needBytes = Boolean(options?.needBytes);
-		let choice = requested ? findFontChoice(fonts, requested) : null;
+		let choice = requested ? (findFontChoice(externals, requested) || findFontChoice(fonts, requested)) : null;
 		if (choice && needBytes && choice.embedded) {
-			const external = findFontChoice(fonts.filter(f => !f.embedded), requested);
+			const external = findFontChoice(externals, requested);
 			if (external) choice = external;
 		}
 		if (!choice) {
-			const embedded = !needBytes ? fonts.find(f => f.embedded) : null;
-			if (embedded) return { fontID: embedded.id.slice(9), bytes: null, name: fontChoiceLabel(embedded), choiceKey: embedded.id || "" };
-			const externals = fonts.filter(f => !f.embedded);
-			choice = tab.state.textDefaults.fontChoice || null;
+			choice = tab.state.textFontInitialized ? (tab.state.textDefaults.fontChoice || null) : null;
 			if (!choice) {
 				for (const group of DEFAULT_FONT_FAMILIES) {
 					for (const pref of group) {
@@ -5781,7 +6634,7 @@ export function createAssistantFeature(api) {
 					}
 				}
 			}
-			if (!choice) choice = externals[0] || fonts[0];
+			if (!choice) choice = externals[0] || (!needBytes ? fonts.find(f => f.embedded) : null) || fonts[0];
 		}
 		if (!choice) return { fontID: "", bytes: null, name: "", choiceKey: "" };
 		if (choice.embedded && typeof choice.id === "string" && choice.id.startsWith("embedded:")) {
@@ -5857,13 +6710,28 @@ export function createAssistantFeature(api) {
 			getSelectedObjects: () => getSelectedObjects(ownerTab),
 			callWASM: (cmd, ...rest) => {
 				assertOwnerAlive();
-				return raceAbort(api.callWASM(ownerTab, cmd, ...rest), signal);
+				const call = api.callWASMSignal ? api.callWASMSignal(ownerTab, signal, cmd, ...rest) : api.callWASM(ownerTab, cmd, ...rest);
+				return raceAbort(call, signal);
 			},
 			changeDocument: async (cmd, ...rest) => {
 				assertOwnerAlive();
+				if (isTabForeground(ownerTab) && api.canvasEditor?.input && typeof api.canvasEditor.commitText === "function") {
+					await raceAbort(Promise.resolve(api.canvasEditor.commitText()), signal);
+					assertOwnerAlive();
+				}
 				await waitTabIdle(ownerTab, signal);
 				assertOwnerAlive();
-				return raceAbort(api.changeDocument(ownerTab, cmd, ...rest), signal);
+				try {
+					const call = api.changeDocumentSignal ? api.changeDocumentSignal(ownerTab, signal, cmd, ...rest) : api.changeDocument(ownerTab, cmd, ...rest);
+					return await raceAbort(call, signal);
+				} catch (err) {
+					throw formatMissingGlyphError(err);
+				}
+			},
+			recoverFont: (id, text, item = null) => {
+				assertOwnerAlive();
+				if (typeof api.recoverFont !== "function") return Promise.resolve(null);
+				return raceAbort(api.recoverFont(ownerTab, id, text, item), signal);
 			},
 			navigatePage: (pageIdx, box, hl, explicit = false) => {
 				assertOwnerAlive();
@@ -6058,10 +6926,13 @@ export function createAssistantFeature(api) {
 		if (!res.saved || res.hostChanged || res.nameError) return;
 		const active = getActiveProfile(settings);
 		if (!active || !active.model) return;
+		const testSignal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+			? AbortSignal.timeout(MODEL_FETCH_TIMEOUT_MS)
+			: undefined;
 		setBusy(true);
 		api.setStatus("正在测试", true);
 		try {
-			const ms = await testAIConnection(active.protocol, active);
+			const ms = await testAIConnection(active.protocol, active, testSignal);
 			api.setStatus(`连接正常 · ${ms} ms`, false);
 		} catch (err) {
 			api.reportError(err);
@@ -6087,6 +6958,7 @@ export function createAssistantFeature(api) {
 		commitControls,
 		switchSession: id => controller.switchTab(id),
 		dropSession: id => controller.dropTab(id),
+		isProtectedTab: tab => Boolean(tab && controller.isTabProtected(tab.id)),
 		hideTip: () => controller.hideMetricsTip(),
 	};
 }

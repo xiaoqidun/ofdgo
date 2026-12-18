@@ -94,13 +94,21 @@ type richLayoutLine struct {
 	bottom float64
 }
 
-// richLayout 保存局部标准对象、含墨迹的边界及各片段的字体锚点序号
+// richLayoutSpanBox 保存富文本单个视觉片段的逻辑字符区间与局部物理边界
+type richLayoutSpanBox struct {
+	start int
+	end   int
+	box   Box
+}
+
+// richLayout 保存局部标准对象、含墨迹的边界、视觉片段盒及各片段的字体锚点序号
 type richLayout struct {
-	width   float64
-	objects []GraphicObject
-	bounds  Box
-	anchors []int
-	lines   []richLayoutLine
+	width     float64
+	objects   []GraphicObject
+	bounds    Box
+	anchors   []int
+	lines     []richLayoutLine
+	spanBoxes []richLayoutSpanBox
 }
 
 // richMetrics 保存片段字体、共用基线度量和实际需要的合成样式
@@ -1084,6 +1092,13 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 					result.objects = append(result.objects, richRectangle(Box{X: span.x, Y: y + ascent - format.Size*0.3, W: decorationWidth, H: thickness}, richColor(format.Color)))
 				}
 				result.bounds = richUnion(result.bounds, Box{X: span.x, Y: y, W: max(0, span.width), H: height})
+				if span.width > 0 {
+					result.spanBoxes = append(result.spanBoxes, richLayoutSpanBox{
+						start: from + span.start,
+						end:   from + span.end,
+						box:   Box{X: span.x, Y: y, W: span.width, H: height},
+					})
+				}
 			}
 			advance := height
 			if local.LineHeight > 0 {

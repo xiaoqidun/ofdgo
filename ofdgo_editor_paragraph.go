@@ -1802,14 +1802,22 @@ func (e *Editor) shiftFollowingParagraphs(page int, root *ObjectPath, selfID str
 				barriers = append(barriers, box)
 				continue
 			}
-			isText := object.Type == "TextObject"
-			if !isText && object.Type == "CompositeObject" {
+			isMovable := object.Type == "TextObject"
+			if !isMovable && object.Type == "CompositeObject" {
 				if _, richErr := e.RichText(page, id); richErr == nil {
-					isText = true
+					isMovable = true
+				} else if _, tblErr := e.Table(page, id); tblErr == nil {
+					isMovable = true
 				}
 			}
+			if !isMovable && object.Type == "PathObject" && box.H <= 3.0 && box.W >= oldBox.W*0.35 {
+				isMovable = true
+			}
+			if !isMovable && object.Type == "ImageObject" && box.W <= oldBox.W*1.15 && box.H < pageBox.H*0.75 {
+				isMovable = true
+			}
 			entry, exists := info[id]
-			if !isText || !exists || !entry.Capabilities.Transform {
+			if !isMovable || !exists || !entry.Capabilities.Transform {
 				barriers = append(barriers, box)
 				continue
 			}

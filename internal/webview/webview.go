@@ -3868,6 +3868,25 @@ func (h *host) emitError(name string, value any) error {
 	return w.Emit(name, value)
 }
 
+// emitContext 带上下文背压向当前窗口发送事件，队列满时阻塞等待UI线程排空
+// 入参: ctx 等待上下文, name 事件名称, value 事件数据
+// 返回: error 上下文取消或关闭错误
+func (h *host) emitContext(ctx context.Context, name string, value any) error {
+	if h.emitFn != nil {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		return h.emitFn(name, value)
+	}
+	w := h.waitWindow()
+	if w == nil {
+		return guigo.ErrClosed
+	}
+	return w.EmitContext(ctx, name, value)
+}
+
 // openPaths 将操作系统提供的文件登记后交给界面
 // 入参: names 文件路径列表
 func (h *host) openPaths(names []string) {

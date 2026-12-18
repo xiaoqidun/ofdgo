@@ -438,13 +438,34 @@ func (e *Editor) AddRichText(page int, box Box, value RichText) (string, error) 
 // 入参: page 页面索引, id 对象标识, value 完整富文本
 // 返回: error 识别、排版或提交错误
 func (e *Editor) UpdateRichText(page int, id string, value RichText) error {
-	return e.updateRichTextFrame(page, id, value, 0, 0, false)
+	return e.updateRichTextFrame(page, id, value, 0, 0, false, false)
+}
+
+// UpdateRichTextFlow 原子替换富文本内容并自动顺延或收拢下方同栏段落、表格、分隔线与配图，防止改稿叠字
+// 入参: page 页面索引, id 对象标识, value 完整富文本
+// 返回: error 识别、排版或提交错误
+func (e *Editor) UpdateRichTextFlow(page int, id string, value RichText) error {
+	return e.updateRichTextFrame(page, id, value, 0, 0, false, true)
 }
 
 // UpdateTargetRichText 一次提交正文或组合内富文本的内容和局部宽度，保留页面变换
 // 入参: page 页面索引, path 完整对象路径, value 富文本, offset 局部偏移, width 宽度，零值保留宽度模式
 // 返回: error 路径、尺寸或排版错误
 func (e *Editor) UpdateTargetRichText(page int, path ObjectPath, value RichText, offset, width float64) error {
+	return e.updateTargetRichText(page, path, value, offset, width, false)
+}
+
+// UpdateTargetRichTextFlow 一次提交正文或组合内富文本内容和局部宽度，顶层对象自动顺延下方同栏内容防叠字
+// 入参: page 页面索引, path 完整对象路径, value 富文本, offset 局部偏移, width 宽度，零值保留宽度模式
+// 返回: error 路径、尺寸或排版错误
+func (e *Editor) UpdateTargetRichTextFlow(page int, path ObjectPath, value RichText, offset, width float64) error {
+	return e.updateTargetRichText(page, path, value, offset, width, true)
+}
+
+// updateTargetRichText 统一分发正文或组合内富文本更新与可选下方顺延
+// 入参: page 页面索引, path 完整对象路径, value 富文本, offset 局部偏移, width 可选宽度, shiftFollowing 是否自动顺延下方内容
+// 返回: error 路径、尺寸或排版错误
+func (e *Editor) updateTargetRichText(page int, path ObjectPath, value RichText, offset, width float64, shiftFollowing bool) error {
 	if !finite(offset) || !finite(width) || width < 0 || width == 0 && offset != 0 {
 		return fmt.Errorf("invalid text frame")
 	}
@@ -452,7 +473,7 @@ func (e *Editor) UpdateTargetRichText(page int, path ObjectPath, value RichText,
 		if path.Annotation != "" || path.Template != "" {
 			return ErrNotRichText
 		}
-		return e.updateRichTextFrame(page, path.ID, value, offset, width, false)
+		return e.updateRichTextFrame(page, path.ID, value, offset, width, false, shiftFollowing)
 	}
 	index := path.Children[len(path.Children)-1]
 	path.Children = path.Children[:len(path.Children)-1]
@@ -470,7 +491,7 @@ func (e *Editor) ResizeRichTextFrame(page int, id string, offset, width float64)
 	if err != nil {
 		return err
 	}
-	return e.updateRichTextFrame(page, id, value, offset, width, false)
+	return e.updateRichTextFrame(page, id, value, offset, width, false, false)
 }
 
 // DeleteRichText 原子删除富文本及其标引，不删除其他实例引用的共享资源
@@ -706,7 +727,7 @@ func (e *Editor) ReflowRichText(page int, path ObjectPath, value RichText) error
 		if path.Annotation != "" || path.Template != "" {
 			return ErrNotRichText
 		}
-		return e.updateRichTextFrame(page, path.ID, value, 0, 0, true)
+		return e.updateRichTextFrame(page, path.ID, value, 0, 0, true, false)
 	}
 	index := path.Children[len(path.Children)-1]
 	path.Children = path.Children[:len(path.Children)-1]
@@ -731,23 +752,24 @@ func (e *Editor) LayoutTextFrame(page int, path ObjectPath, options TextLayout, 
 		value.AutoWidth = !options.Wrap
 	}
 	if len(path.Children) == 0 {
-		return e.updateRichTextFrame(page, path.ID, value, offset, width, true)
+		return e.updateRichTextFrame(page, path.ID, value, offset, width, true, false)
 	}
 	index := path.Children[len(path.Children)-1]
 	path.Children = path.Children[:len(path.Children)-1]
 	return e.updateCompositeRichText(page, path, index, value, offset, width, true)
 }
 
-// updateRichTextFrame 统一提交正文或编辑框变化，width为零时沿用原宽度模式
-// 入参: page 页面索引, id 对象标识, value 新内容, offset 局部偏移, width 可选宽度, reflow 是否显式重排原文
+// updateRichTextFrame 统一提交正文或编辑框变化，width为零时沿用原宽度模式，可选自动顺延下方同栏内容
+// 入参: page 页面索引, id 对象标识, value 新内容, offset 局部偏移, width 可选宽度, reflow 是否显式重排原文, shiftFollowing 是否自动顺延下方内容
 // 返回: error 校验或提交错误
-func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset, width float64, reflow bool) error {
-	return e.Transaction(func(e *Editor) error {
+func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset, width float64, reflow, shiftFollowing bool) error {
+	err := e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
 		old, err := e.Object(page, id)
 		if err != nil {
 			return err
 		}
+		oldBox, hasOldBox := objectBoundaryBox(old)
 		current, frame, matrix, err := e.PrepareRichText(page, ObjectPath{ID: id}, reflow)
 		if err != nil {
 			return err
@@ -799,8 +821,21 @@ func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset
 		if err := e.updateObjects(page, []GraphicObject{object}, true); err != nil {
 			return err
 		}
-		return e.putRichTextMetadata(page, id, meta, index)
+		if err := e.putRichTextMetadata(page, id, meta, index); err != nil {
+			return err
+		}
+		if shiftFollowing && hasOldBox {
+			if newBox, ok := objectBoundaryBox(object); ok {
+				lh := value.Layout.LineHeight
+				if lh <= 0 && len(value.Runs) > 0 {
+					lh = value.Runs[0].Format.Size * 1.4
+				}
+				return e.shiftFollowingParagraphs(page, nil, id, -1, oldBox, newBox, lh)
+			}
+		}
+		return nil
 	})
+	return e.enrichMissingGlyphError(err, "")
 }
 
 // richTextObject 读取对象的编辑标引并校验标准内容

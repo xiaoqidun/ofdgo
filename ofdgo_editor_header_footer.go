@@ -445,12 +445,12 @@ func (e *Editor) defaultHeaderFooterFont() string {
 }
 
 // buildHeaderFooterBandObjects 构建单页一侧（页眉或页脚）的全部标准OFD图元并计算垂直安全带范围
-// 入参: isFooter 是否页脚, band 带配置, slots 当前页生效模板, phys 页面物理边界, fontID 共享字体标识, metrics 字体度量, pageStr/totalStr/docTotalStr/dateStr/batesStr/title/filename 变量值
+// 入参: isFooter 是否页脚, band 带配置, slots 当前页生效模板, phys 页面物理边界, fontID 共享字体标识, metrics 字体度量, vars 当前页变量集合
 // 返回: headerFooterBandRender 构建结果, error 排版或字形错误
-func (e *Editor) buildHeaderFooterBandObjects(isFooter bool, band HeaderFooterBand, slots HeaderFooterSlots, phys Box, fontID string, metrics FontMetrics, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename string) (headerFooterBandRender, error) {
-	leftText := expandHeaderFooterTemplate(slots.Left, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename)
-	centerText := expandHeaderFooterTemplate(slots.Center, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename)
-	rightText := expandHeaderFooterTemplate(slots.Right, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename)
+func (e *Editor) buildHeaderFooterBandObjects(isFooter bool, band HeaderFooterBand, slots HeaderFooterSlots, phys Box, fontID string, metrics FontMetrics, vars headerFooterTemplateVars) (headerFooterBandRender, error) {
+	leftText := expandHeaderFooterTemplate(slots.Left, vars)
+	centerText := expandHeaderFooterTemplate(slots.Center, vars)
+	rightText := expandHeaderFooterTemplate(slots.Right, vars)
 	hasText := leftText != "" || centerText != "" || rightText != ""
 	hasLine := band.Line.Style != "" && band.Line.Style != HeaderFooterLineNone
 	if !hasText && !hasLine {
@@ -985,9 +985,16 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		dateStr = formatHeaderFooterDate(rule.DateFormat, now)
 	}
 	title := strings.TrimSpace(e.Info.Title)
+	author := strings.TrimSpace(e.Info.Author)
 	filename := strings.TrimSpace(rule.Filename)
 	if filename == "" {
 		filename = title
+	}
+	var headingAny, headingTop []string
+	if headerFooterRuleUsesHeading(rule) {
+		if outlines, err := e.Outlines(); err == nil {
+			headingAny, headingTop = buildHeaderFooterHeadingMaps(outlines, docTotal)
+		}
 	}
 	usesBates := headerFooterRuleUsesBates(rule)
 	batesStart := rule.Bates.Start
@@ -1037,11 +1044,27 @@ func (e *Editor) applySingleHeaderFooterRule(ctx context.Context, rule HeaderFoo
 		if err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 		}
-		headerRender, err := e.buildHeaderFooterBandObjects(false, rule.Header, headerSlots, phys, headerFontID, headerMetrics, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename)
+		vars := headerFooterTemplateVars{
+			page:     pageStr,
+			total:    totalStr,
+			docTotal: docTotalStr,
+			date:     dateStr,
+			bates:    batesStr,
+			title:    title,
+			author:   author,
+			filename: filename,
+		}
+		if pageIdx < len(headingAny) {
+			vars.heading = headingAny[pageIdx]
+		}
+		if pageIdx < len(headingTop) {
+			vars.heading1 = headingTop[pageIdx]
+		}
+		headerRender, err := e.buildHeaderFooterBandObjects(false, rule.Header, headerSlots, phys, headerFontID, headerMetrics, vars)
 		if err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 		}
-		footerRender, err := e.buildHeaderFooterBandObjects(true, rule.Footer, footerSlots, phys, footerFontID, footerMetrics, pageStr, totalStr, docTotalStr, dateStr, batesStr, title, filename)
+		footerRender, err := e.buildHeaderFooterBandObjects(true, rule.Footer, footerSlots, phys, footerFontID, footerMetrics, vars)
 		if err != nil {
 			return headerFooterStoredEntry{}, HeaderFooterResult{}, err
 		}

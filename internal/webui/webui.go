@@ -1401,6 +1401,9 @@ func failureResult(err error) apiResult {
 	if errors.As(err, &result.MissingGlyphs) {
 		result.ReasonCode = ofdgo.EditMissingGlyphs
 	}
+	if errors.Is(err, ofdgo.ErrUnsupportedSVGFeature) && result.Code == "" {
+		result.Code = "unsupportedSVG"
+	}
 	return result
 }
 
@@ -12156,6 +12159,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoInsertTable":                e.insertTable,
 		"ofdgoTableAction":                e.tableAction,
 		"ofdgoHeaderFooterAction":         e.headerFooterAction,
+		"ofdgoListHeaderFooter":           e.listHeaderFooter,
 		"ofdgoAppendFlowContent":          e.appendFlowContent,
 		"ofdgoTableCellRichText":          e.tableCellRichText,
 		"ofdgoStyleTableCells":            e.styleTableCells,
@@ -12163,6 +12167,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoCheckTextFont":              e.checkTextFont,
 		"ofdgoFontPreferenceOrder":        e.fontPreferenceOrder,
 		"ofdgoInsertImage":                e.insertImage,
+		"ofdgoInsertSVG":                  e.insertSVG,
 		"ofdgoInsertShape":                e.insertShape,
 		"ofdgoUpdatePathStyle":            e.updatePathStyle,
 		"ofdgoReplaceImage":               e.replaceImage,

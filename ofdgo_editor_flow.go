@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -25,6 +26,37 @@ import (
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
+
+// errFlowTOCDryRun 标识前置自动目录多遍试排的内部无损回滚哨兵错误
+var errFlowTOCDryRun = errors.New("flow toc dry run")
+
+// flowRunLinkRange 记录单段富文本内某段行内链接对应的逻辑rune区间与跳转目标
+type flowRunLinkRange struct {
+	start int
+	end   int
+	link  FlowLink
+}
+
+// flowPendingLink 暂存流式排版阶段收集的待提交链接注解坐标与目标
+type flowPendingLink struct {
+	page int
+	box  Box
+	link FlowLink
+}
+
+// flowSectionRecord 记录流式分节对应的零基物理页闭区间及生效页眉页脚规则
+type flowSectionRecord struct {
+	startPage int
+	endPage   int
+	rule      *HeaderFooterRule
+}
+
+// flowListItem 描述平铺展开后的单条列表项富文本、行内链接及左侧缩进
+type flowListItem struct {
+	rt     RichText
+	links  []flowRunLinkRange
+	insetX float64
+}
 
 // flowTextReplacer 规整流式文本中的回车换行与制表符
 var flowTextReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "  ")
@@ -60,12 +92,21 @@ type flowLayoutState struct {
 	objectIDs          []string
 	headings           []FlowHeading
 	richMetaItems      []richTextMetadataItem
+	pendingLinks       []flowPendingLink
+	autoTOCEntries     []FlowTOCEntry
+	dryRun             bool
+	sections           []flowSectionRecord
+	curSectionStart    int
+	curSectionRule     *HeaderFooterRule
+	hasSectionHF       bool
 }
 
 // flowMeasuredRich 缓存已完成测高且可直接复用于落盘的富文本排版条目
 type flowMeasuredRich struct {
 	rt     RichText
 	layout richLayout
+	h      float64
+	links  []flowRunLinkRange
 }
 
 // flowMeasuredImage 缓存无副作用测算得到的配图毫米尺寸、间距与可选图注排版结果
@@ -98,7 +139,87 @@ type flowMeasuredCode struct {
 	accentW float64
 }
 
-// AppendFlowContent 按流式文档规范自动计算行高、分页、续段与跨页续表，整批写入单步撤销事务
+// hasLeadingAutoTOC 判断块序列中是否存在位于后续标题之前的自动目录块
+// 入参: blocks 流式排版块序列
+// 返回: bool 是否需要前置自动目录多遍页码收敛
+func hasLeadingAutoTOC(blocks []FlowBlock) bool {
+	firstAutoTOC := -1
+	lastHeading := -1
+	for i, blk := range blocks {
+		if blk.Type == FlowBlockTOC && (blk.TOC == nil || len(blk.TOC.Entries) == 0) {
+			if firstAutoTOC < 0 {
+				firstAutoTOC = i
+			}
+		}
+		if blk.Type == FlowBlockHeading {
+			lastHeading = i
+		}
+	}
+	return firstAutoTOC >= 0 && lastHeading > firstAutoTOC
+}
+
+// mergeAutoTOCEntries 将文档已有大纲与本次流式标题合并去重为目录条目序列
+// 入参: existing 文档已有大纲展开条目, headings 本次排版标题落位记录
+// 返回: []FlowTOCEntry 合并去重后的目录条目
+func mergeAutoTOCEntries(existing []FlowTOCEntry, headings []FlowHeading) []FlowTOCEntry {
+	out := make([]FlowTOCEntry, 0, len(existing)+len(headings))
+	type tocKey struct {
+		level int
+		title string
+		page  int
+	}
+	seen := make(map[tocKey]struct{}, len(existing)+len(headings))
+	for _, it := range existing {
+		lvl := it.Level
+		if lvl <= 0 {
+			lvl = 1
+		}
+		key := tocKey{level: lvl, title: strings.TrimSpace(it.Title), page: it.Page}
+		if key.title == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		it.Level = lvl
+		out = append(out, it)
+	}
+	for _, h := range headings {
+		lvl := h.Level
+		if lvl <= 0 {
+			lvl = 1
+		}
+		title := strings.TrimSpace(h.Title)
+		if title == "" {
+			continue
+		}
+		key := tocKey{level: lvl, title: title, page: h.Page + 1}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, FlowTOCEntry{Level: lvl, Title: title, Page: h.Page + 1, Top: h.Y})
+	}
+	return out
+}
+
+// tocEntriesConverged 判断前后两轮试排得到的目录条目页码与标题是否已完全收敛
+// 入参: prev 上轮条目, next 本轮条目
+// 返回: bool 是否完全一致
+func tocEntriesConverged(prev, next []FlowTOCEntry) bool {
+	if len(prev) != len(next) {
+		return false
+	}
+	for i := range prev {
+		if prev[i].Level != next[i].Level || prev[i].Page != next[i].Page || prev[i].Title != next[i].Title {
+			return false
+		}
+	}
+	return true
+}
+
+// AppendFlowContent 按流式文档规范自动计算行高、分页、续段、前置可点击目录与跨页续表，整批写入单步撤销事务
 // 入参: ctx 取消Context（可为nil）, startPage 起始零基页码（负值表示末页）, startY 起始纵坐标毫米（小于顶边距时按顶边距起始）, spec 流式文档规范
 // 返回: FlowResult 排版页码范围与创建对象标识, error 校验、字体或提交错误
 func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY float64, spec FlowDocument) (FlowResult, error) {
@@ -117,12 +238,49 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 	if err := spec.Validate(); err != nil {
 		return FlowResult{}, err
 	}
+	var prefillTOC []FlowTOCEntry
+	if hasLeadingAutoTOC(spec.Blocks) {
+		existingOutlines, err := e.Outlines()
+		if err != nil {
+			return FlowResult{}, err
+		}
+		baseEntries := flattenOutlinesToTOC(existingOutlines, 1)
+		for range 3 {
+			var trialHeadings []FlowHeading
+			dryErr := e.Transaction(func(e *Editor) error {
+				st, _, err := e.newFlowLayoutState(ctx, startPage, startY, spec)
+				if err != nil {
+					return err
+				}
+				st.dryRun = true
+				st.autoTOCEntries = prefillTOC
+				if err := st.appendBlocks(spec.Blocks); err != nil {
+					return err
+				}
+				trialHeadings = st.headings
+				return errFlowTOCDryRun
+			})
+			if !errors.Is(dryErr, errFlowTOCDryRun) {
+				return FlowResult{}, dryErr
+			}
+			nextEntries := mergeAutoTOCEntries(baseEntries, trialHeadings)
+			if len(prefillTOC) > 0 && tocEntriesConverged(prefillTOC, nextEntries) {
+				prefillTOC = nextEntries
+				break
+			}
+			prefillTOC = nextEntries
+			if len(nextEntries) == 0 {
+				break
+			}
+		}
+	}
 	var result FlowResult
 	err := e.Transaction(func(e *Editor) error {
 		st, resolvedStartPage, err := e.newFlowLayoutState(ctx, startPage, startY, spec)
 		if err != nil {
 			return err
 		}
+		st.autoTOCEntries = prefillTOC
 		if err := st.appendBlocks(spec.Blocks); err != nil {
 			return err
 		}
@@ -134,40 +292,11 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 				return err
 			}
 		}
-		if spec.HeaderFooter != nil {
-			hadHF := false
-			if st.addedPages > 0 {
-				var hfErr error
-				hadHF, hfErr = e.HasHeaderFooterRules(ctx)
-				if hfErr != nil {
-					return hfErr
-				}
-			}
-			rule := *spec.HeaderFooter
-			if strings.TrimSpace(rule.Header.Font) == "" && rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
-				rule.Header.Font = st.defaultFontID
-			}
-			if strings.TrimSpace(rule.Footer.Font) == "" && rule.Footer.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
-				rule.Footer.Font = st.defaultFontID
-			}
-			if _, err := e.ApplyHeaderFooter(ctx, rule); err != nil {
-				return err
-			}
-			if hadHF && st.addedPages > 0 {
-				if err := e.RefreshHeaderFooter(ctx); err != nil {
-					return err
-				}
-			}
-		} else if st.addedPages > 0 {
-			hasHF, err := e.HasHeaderFooterRules(ctx)
-			if err != nil {
-				return err
-			}
-			if hasHF {
-				if err := e.RefreshHeaderFooter(ctx); err != nil {
-					return err
-				}
-			}
+		if err := st.applySectionHeadersFooters(); err != nil {
+			return err
+		}
+		if err := st.commitPendingLinks(); err != nil {
+			return err
 		}
 		result = FlowResult{
 			StartPage:  resolvedStartPage,
@@ -183,6 +312,144 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 		return FlowResult{}, err
 	}
 	return result, nil
+}
+
+// applySectionHeadersFooters 在流式排版收尾统一应用分节或整篇页眉页脚规则
+// 返回: error 页眉页脚应用错误
+func (s *flowLayoutState) applySectionHeadersFooters() error {
+	e := s.editor
+	if s.hasSectionHF {
+		sections := append(append([]flowSectionRecord(nil), s.sections...), flowSectionRecord{
+			startPage: s.curSectionStart,
+			endPage:   s.curPage,
+			rule:      s.curSectionRule,
+		})
+		for _, sec := range sections {
+			if sec.rule == nil || sec.endPage < sec.startPage {
+				continue
+			}
+			rule := *sec.rule
+			if strings.TrimSpace(rule.Pages) == "" {
+				rule.Pages = fmt.Sprintf("%d-%d", sec.startPage+1, sec.endPage+1)
+			}
+			if strings.TrimSpace(rule.Header.Font) == "" && rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
+				rule.Header.Font = s.defaultFontID
+			}
+			if strings.TrimSpace(rule.Footer.Font) == "" && rule.Footer.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
+				rule.Footer.Font = s.defaultFontID
+			}
+			if _, err := e.ApplyHeaderFooter(s.ctx, rule); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if s.spec.HeaderFooter != nil {
+		hadHF := false
+		if s.addedPages > 0 {
+			var hfErr error
+			hadHF, hfErr = e.HasHeaderFooterRules(s.ctx)
+			if hfErr != nil {
+				return hfErr
+			}
+		}
+		rule := *s.spec.HeaderFooter
+		if strings.TrimSpace(rule.Header.Font) == "" && rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
+			rule.Header.Font = s.defaultFontID
+		}
+		if strings.TrimSpace(rule.Footer.Font) == "" && rule.Footer.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
+			rule.Footer.Font = s.defaultFontID
+		}
+		if _, err := e.ApplyHeaderFooter(s.ctx, rule); err != nil {
+			return err
+		}
+		if hadHF && s.addedPages > 0 {
+			return e.RefreshHeaderFooter(s.ctx)
+		}
+		return nil
+	}
+	if s.addedPages > 0 {
+		hasHF, err := e.HasHeaderFooterRules(s.ctx)
+		if err != nil {
+			return err
+		}
+		if hasHF {
+			return e.RefreshHeaderFooter(s.ctx)
+		}
+	}
+	return nil
+}
+
+// commitPendingLinks 批量写入流式目录与行内超链接对应的标准OFD链接注解
+// 返回: error 注解写入错误
+func (s *flowLayoutState) commitPendingLinks() error {
+	if s.dryRun || len(s.pendingLinks) == 0 {
+		return nil
+	}
+	pages := make([]int, 0, len(s.pendingLinks))
+	links := make([]LinkAnnotation, 0, len(s.pendingLinks))
+	for _, item := range s.pendingLinks {
+		if item.page < 0 || item.page >= len(s.editor.pages) || item.box.W <= 0 || item.box.H <= 0 {
+			continue
+		}
+		var target AnnotationLink
+		if uri := strings.TrimSpace(item.link.URI); uri != "" {
+			target.URI = &URI{URI: uri}
+		} else if item.link.Page > 0 && item.link.Page <= len(s.editor.pages) {
+			destPageID := s.editor.pages[item.link.Page-1].ID
+			dest := &Dest{Type: "Fit", PageID: destPageID}
+			if item.link.Top > 0 {
+				top := item.link.Top
+				dest.Type = "XYZ"
+				dest.Top = &top
+			}
+			target.Dest = dest
+		} else {
+			continue
+		}
+		pages = append(pages, item.page)
+		links = append(links, LinkAnnotation{Box: item.box, Target: target})
+	}
+	if len(links) == 0 {
+		return nil
+	}
+	_, err := s.editor.AddLinkAnnotationsContext(s.ctx, pages, links)
+	return err
+}
+
+// collectLayoutLinks 根据段内链接区间与视觉片段盒收集当前页面精确逐行链接热区
+// 入参: page 零基页码, baseX/baseY 段落落位坐标, layoutRes 富文本排版结果, links 段内链接区间, runeOffset 当前片段在原段起始rune偏移
+func (s *flowLayoutState) collectLayoutLinks(page int, baseX, baseY float64, layoutRes richLayout, links []flowRunLinkRange, runeOffset int) {
+	if s.dryRun || len(links) == 0 || len(layoutRes.spanBoxes) == 0 {
+		return
+	}
+	for _, lr := range links {
+		localStart := lr.start - runeOffset
+		localEnd := lr.end - runeOffset
+		if localEnd <= 0 {
+			continue
+		}
+		var merged []Box
+		for _, sb := range layoutRes.spanBoxes {
+			if sb.end <= localStart || sb.start >= localEnd {
+				continue
+			}
+			box := Box{X: baseX + sb.box.X, Y: baseY + sb.box.Y, W: sb.box.W, H: sb.box.H}
+			if len(merged) > 0 {
+				prev := merged[len(merged)-1]
+				if math.Abs(prev.Y-box.Y) < 0.25 && math.Abs(prev.H-box.H) < 0.25 && box.X <= prev.X+prev.W+1.0 {
+					right := max(prev.X+prev.W, box.X+box.W)
+					left := min(prev.X, box.X)
+					merged[len(merged)-1] = Box{X: left, Y: min(prev.Y, box.Y), W: right - left, H: max(prev.H, box.H)}
+					continue
+				}
+			}
+			merged = append(merged, box)
+		}
+		for _, box := range merged {
+			s.pendingLinks = append(s.pendingLinks, flowPendingLink{page: page, box: box, link: lr.link})
+		}
+	}
 }
 
 // newFlowLayoutState 初始化流式排版上下文、首页尺寸、边距、默认字体与起始游标
@@ -253,9 +520,11 @@ func (e *Editor) newFlowLayoutState(ctx context.Context, startPage int, startY f
 			strings.TrimSpace(spec.Font): defaultFontID,
 			defaultFontID:                defaultFontID,
 		},
-		curPage:    startPage,
-		addedPages: addedPages,
-		objectIDs:  []string{},
+		curPage:         startPage,
+		addedPages:      addedPages,
+		objectIDs:       []string{},
+		curSectionStart: startPage,
+		curSectionRule:  spec.HeaderFooter,
 	}
 	st.applyPageMetrics(phys)
 	st.cursorY = st.topY
@@ -359,28 +628,41 @@ func (s *flowLayoutState) commitRichLayout(x, y float64, rt RichText, layoutRes 
 // 入参: rt 富文本模型, insetX 左侧缩进毫米, spaceBefore 段前距毫米, spaceAfter 段后距毫米, allowSplit 是否允许长段按行跨页续排
 // 返回: int 首个片段实际落位的零基页码, error 排版或写入错误
 func (s *flowLayoutState) placeRichText(rt RichText, insetX, spaceBefore, spaceAfter float64, allowSplit bool) (int, error) {
+	page, _, err := s.placeRichTextWithLinks(rt, nil, insetX, spaceBefore, spaceAfter, allowSplit)
+	return page, err
+}
+
+// placeRichTextWithLinks 按需自动换页或长段按行跨页续排落盘富文本并收集行内超链接热区
+// 入参: rt 富文本模型, links 段内行内链接区间, insetX 左侧缩进毫米, spaceBefore 段前距毫米, spaceAfter 段后距毫米, allowSplit 是否允许长段按行跨页续排
+// 返回: int 首个片段实际落位的零基页码, float64 首片落位纵坐标毫米, error 排版或写入错误
+func (s *flowLayoutState) placeRichTextWithLinks(rt RichText, links []flowRunLinkRange, insetX, spaceBefore, spaceAfter float64, allowSplit bool) (int, float64, error) {
 	if !s.atPageTop && spaceBefore > 0 {
 		s.cursorY += spaceBefore
 	}
 	firstPage := -1
-	commit := func(r RichText, l richLayout) (int, error) {
+	firstY := 0.0
+	runeOffset := 0
+	commit := func(r RichText, l richLayout) (int, float64, error) {
 		if firstPage < 0 {
 			firstPage = s.curPage
+			firstY = s.cursorY
 		}
-		usedH, err := s.commitRichLayout(s.contentX+insetX, s.cursorY, r, l)
+		drawX, drawY := s.contentX+insetX, s.cursorY
+		usedH, err := s.commitRichLayout(drawX, drawY, r, l)
 		if err != nil {
-			return firstPage, err
+			return firstPage, firstY, err
 		}
+		s.collectLayoutLinks(s.curPage, drawX, drawY, l, links, runeOffset)
 		s.cursorY += usedH + spaceAfter
 		s.atPageTop = false
-		return firstPage, nil
+		return firstPage, firstY, nil
 	}
 	current := rt
 	var cachedLayout richLayout
 	cachedW, cachedH := -1.0, 0.0
 	for {
 		if err := s.ctx.Err(); err != nil {
-			return firstPage, err
+			return firstPage, firstY, err
 		}
 		curW := max(10.0, s.contentW-insetX)
 		if maxL := max(0.0, curW*0.35); current.Layout.LeftIndent > maxL {
@@ -397,7 +679,7 @@ func (s *flowLayoutState) placeRichText(rt RichText, insetX, spaceBefore, spaceA
 			var err error
 			layoutRes, h, err = s.layoutRich(current, curW)
 			if err != nil {
-				return firstPage, err
+				return firstPage, firstY, err
 			}
 			cachedLayout, cachedW, cachedH = layoutRes, curW, h
 		}
@@ -418,7 +700,7 @@ func (s *flowLayoutState) placeRichText(rt RichText, insetX, spaceBefore, spaceA
 		if !canSplit {
 			if !s.atPageTop {
 				if err := s.nextPage(); err != nil {
-					return firstPage, err
+					return firstPage, firstY, err
 				}
 				continue
 			}
@@ -442,16 +724,20 @@ func (s *flowLayoutState) placeRichText(rt RichText, insetX, spaceBefore, spaceA
 		tail := sliceRichText(current, splitPos, totalRunes, true)
 		headLayout, _, err := s.layoutRich(head, curW)
 		if err != nil {
-			return firstPage, err
+			return firstPage, firstY, err
 		}
 		if firstPage < 0 {
 			firstPage = s.curPage
+			firstY = s.cursorY
 		}
-		if _, err := s.commitRichLayout(s.contentX+insetX, s.cursorY, head, headLayout); err != nil {
-			return firstPage, err
+		drawX, drawY := s.contentX+insetX, s.cursorY
+		if _, err := s.commitRichLayout(drawX, drawY, head, headLayout); err != nil {
+			return firstPage, firstY, err
 		}
+		s.collectLayoutLinks(s.curPage, drawX, drawY, headLayout, links, runeOffset)
+		runeOffset += splitPos
 		if err := s.nextPage(); err != nil {
-			return firstPage, err
+			return firstPage, firstY, err
 		}
 		current = tail
 		cachedW = -1.0
@@ -483,7 +769,7 @@ func (s *flowLayoutState) appendBlocks(blocks []FlowBlock) error {
 			}
 		}
 		if err := s.appendBlock(blk); err != nil {
-			return err
+			return s.editor.enrichMissingGlyphError(err, fmt.Sprintf("block %d (%s)", i, blk.Type))
 		}
 	}
 	return nil
@@ -494,7 +780,7 @@ func (s *flowLayoutState) appendBlocks(blocks []FlowBlock) error {
 // 返回: float64 估算高度毫米, error 字体或测高错误
 func (s *flowLayoutState) estimateBlockMinHeight(blk FlowBlock, width float64, forNext, atTop, dropAfter bool) (float64, error) {
 	switch blk.Type {
-	case FlowBlockPageBreak:
+	case FlowBlockPageBreak, FlowBlockSectionBreak:
 		return 0, nil
 	case FlowBlockSpacer:
 		if atTop {
@@ -523,7 +809,7 @@ func (s *flowLayoutState) estimateBlockMinHeight(blk FlowBlock, width float64, f
 		}
 		return sb + max(lw, 0.2) + sa, nil
 	case FlowBlockTitle, FlowBlockHeading, FlowBlockParagraph:
-		paras, sb, sa, size, err := s.prepareTextParagraphs(blk, width)
+		paras, _, sb, sa, size, err := s.prepareTextParagraphs(blk, width)
 		if err != nil || len(paras) == 0 {
 			return 0, err
 		}
@@ -564,16 +850,16 @@ func (s *flowLayoutState) estimateBlockMinHeight(blk FlowBlock, width float64, f
 		}
 		return sb + h + sa, nil
 	case FlowBlockList:
-		items, sb, sa, insetX, err := s.prepareListItems(blk, width)
+		items, sb, sa, err := s.prepareListItems(blk, width)
 		if err != nil || len(items) == 0 {
 			return 0, err
 		}
 		if atTop {
 			sb = 0
 		}
-		itemW := max(10.0, width-insetX)
 		if forNext {
-			layoutRes, h, err := s.layoutRich(items[0], itemW)
+			itemW := max(10.0, width-items[0].insetX)
+			layoutRes, h, err := s.layoutRich(items[0].rt, itemW)
 			if err != nil {
 				return 0, err
 			}
@@ -584,7 +870,8 @@ func (s *flowLayoutState) estimateBlockMinHeight(blk FlowBlock, width float64, f
 		}
 		totalH := sb
 		for idx, item := range items {
-			_, ih, err := s.layoutRich(item, itemW)
+			itemW := max(10.0, width-item.insetX)
+			_, ih, err := s.layoutRich(item.rt, itemW)
 			if err != nil {
 				return 0, err
 			}
@@ -610,6 +897,23 @@ func (s *flowLayoutState) estimateBlockMinHeight(blk FlowBlock, width float64, f
 		return sb + defaultFlowMinTableRemainH, nil
 	case FlowBlockImage:
 		measured, err := s.measureImage(blk, width)
+		if err != nil || measured.h <= 0 {
+			return 0, err
+		}
+		sb := measured.sb
+		if atTop {
+			sb = 0
+		}
+		totalH := measured.h + measured.capReserve
+		if forNext {
+			return sb + min(totalH, max(defaultFlowMinTableRemainH*1.5, (s.limitY-s.topY)*0.5)), nil
+		}
+		if dropAfter {
+			return sb + totalH, nil
+		}
+		return sb + totalH + measured.sa, nil
+	case FlowBlockSVG:
+		measured, err := s.measureSVG(blk, width)
 		if err != nil || measured.h <= 0 {
 			return 0, err
 		}
@@ -695,6 +999,11 @@ func (s *flowLayoutState) appendBlock(blk FlowBlock) error {
 			return nil
 		}
 		return s.nextPage()
+	case FlowBlockSectionBreak:
+		if s.noBreak {
+			return nil
+		}
+		return s.appendSectionBreak(blk)
 	case FlowBlockSpacer:
 		return s.appendSpacer(blk)
 	case FlowBlockDivider:
@@ -713,9 +1022,54 @@ func (s *flowLayoutState) appendBlock(blk FlowBlock) error {
 		return s.appendTableBlock(blk)
 	case FlowBlockImage:
 		return s.appendImageBlock(blk)
+	case FlowBlockSVG:
+		return s.appendSVGBlock(blk)
 	case FlowBlockColumns:
 		return s.appendColumnsBlock(blk)
 	}
+	return nil
+}
+
+// appendSectionBreak 结束当前分节并按新节纸张尺寸、边距与页眉页脚规则开启新页
+// 入参: blk 分节排版块
+// 返回: error 换页或增页错误
+func (s *flowLayoutState) appendSectionBreak(blk FlowBlock) error {
+	s.sections = append(s.sections, flowSectionRecord{
+		startPage: s.curSectionStart,
+		endPage:   s.curPage,
+		rule:      s.curSectionRule,
+	})
+	if sec := blk.Section; sec != nil {
+		if sec.PageWidth > 0 {
+			s.pageW = sec.PageWidth
+		}
+		if sec.PageHeight > 0 {
+			s.pageH = sec.PageHeight
+		}
+		if sec.MarginTop > 0 {
+			s.marginTop = sec.MarginTop
+		}
+		if sec.MarginBottom > 0 {
+			s.marginBottom = sec.MarginBottom
+		}
+		if sec.MarginLeft > 0 {
+			s.marginLeft = sec.MarginLeft
+		}
+		if sec.MarginRight > 0 {
+			s.marginRight = sec.MarginRight
+		}
+		if sec.ClearHeader {
+			s.curSectionRule = nil
+			s.hasSectionHF = true
+		} else if sec.HeaderFooter != nil {
+			s.curSectionRule = sec.HeaderFooter
+			s.hasSectionHF = true
+		}
+	}
+	if err := s.nextPage(); err != nil {
+		return err
+	}
+	s.curSectionStart = s.curPage
 	return nil
 }
 
@@ -794,7 +1148,17 @@ func (s *flowLayoutState) appendDivider(blk FlowBlock) error {
 // 入参: rawRuns 原始混排片段, baseFmt 基础文字格式
 // 返回: [][]RichTextRun 按段切分后的富文本片段组, error 字体解析错误
 func (s *flowLayoutState) resolveRunsByParagraph(rawRuns []FlowRun, baseFmt TextFormat) ([][]RichTextRun, error) {
+	groups, _, err := s.resolveRunsByParagraphWithLinks(rawRuns, baseFmt)
+	return groups, err
+}
+
+// resolveRunsByParagraphWithLinks 将混排片段按换行拆分为自然段并记录各段行内超链接字符区间
+// 入参: rawRuns 原始混排片段, baseFmt 基础文字格式
+// 返回: [][]RichTextRun 富文本片段组, [][]flowRunLinkRange 每段链接区间列表, error 字体解析错误
+func (s *flowLayoutState) resolveRunsByParagraphWithLinks(rawRuns []FlowRun, baseFmt TextFormat) ([][]RichTextRun, [][]flowRunLinkRange, error) {
 	groups := [][]RichTextRun{{}}
+	linkGroups := [][]flowRunLinkRange{{}}
+	runeCounts := []int{0}
 	for _, r := range rawRuns {
 		text := flowTextReplacer.Replace(r.Text)
 		if text == "" {
@@ -804,7 +1168,7 @@ func (s *flowLayoutState) resolveRunsByParagraph(rawRuns []FlowRun, baseFmt Text
 		if strings.TrimSpace(r.Font) != "" {
 			fid, err := s.resolveFont(r.Font)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			fmtCopy.Font = fid
 		}
@@ -833,23 +1197,35 @@ func (s *flowLayoutState) resolveRunsByParagraph(rawRuns []FlowRun, baseFmt Text
 		for idx, part := range parts {
 			if idx > 0 {
 				groups = append(groups, []RichTextRun{})
+				linkGroups = append(linkGroups, []flowRunLinkRange{})
+				runeCounts = append(runeCounts, 0)
 			}
 			if part != "" {
 				last := len(groups) - 1
+				startRune := runeCounts[last]
+				nRunes := len([]rune(part))
 				groups[last] = append(groups[last], RichTextRun{Text: part, Format: fmtCopy})
+				runeCounts[last] = startRune + nRunes
+				if r.Link != nil {
+					linkGroups[last] = append(linkGroups[last], flowRunLinkRange{
+						start: startRune,
+						end:   startRune + nRunes,
+						link:  *r.Link,
+					})
+				}
 			}
 		}
 	}
-	return groups, nil
+	return groups, linkGroups, nil
 }
 
-// prepareTextParagraphs 根据标题或正文块构造标准富文本段落序列及默认间距参数
+// prepareTextParagraphs 根据标题或正文块构造标准富文本段落序列、行内链接区间及默认间距参数
 // 入参: blk 文本排版块, width 可用宽度毫米
-// 返回: []RichText 段落序列, float64 段前距, float64 段后距, float64 字号, error 字体解析错误
-func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock, width float64) ([]RichText, float64, float64, float64, error) {
+// 返回: []RichText 段落序列, [][]flowRunLinkRange 各段链接区间, float64 段前距, float64 段后距, float64 字号, error 字体解析错误
+func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock, width float64) ([]RichText, [][]flowRunLinkRange, float64, float64, float64, error) {
 	fontID, err := s.resolveFont(blk.Font)
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return nil, nil, 0, 0, 0, err
 	}
 	size := blk.FontSize
 	align := strings.ToLower(strings.TrimSpace(blk.Align))
@@ -918,26 +1294,29 @@ func (s *flowLayoutState) prepareTextParagraphs(blk FlowBlock, width float64) ([
 	if len(rawRuns) == 0 {
 		rawRuns = []FlowRun{{Text: blk.Text}}
 	}
-	groups, err := s.resolveRunsByParagraph(rawRuns, baseFmt)
+	groups, linkGroups, err := s.resolveRunsByParagraphWithLinks(rawRuns, baseFmt)
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return nil, nil, 0, 0, 0, err
 	}
 	out := make([]RichText, 0, len(groups))
-	for _, runs := range groups {
+	outLinks := make([][]flowRunLinkRange, 0, len(groups))
+	for i, runs := range groups {
 		if len(runs) == 0 || strings.TrimSpace(richRunsPlainText(runs)) == "" {
 			out = append(out, RichText{})
+			outLinks = append(outLinks, nil)
 			continue
 		}
 		out = append(out, RichText{Runs: runs, Layout: layout})
+		outLinks = append(outLinks, linkGroups[i])
 	}
-	return out, sb, sa, size, nil
+	return out, outLinks, sb, sa, size, nil
 }
 
-// appendTextBlock 排版标题、多级标题或正文段落块，支持段内混排与长段落自然跨页续排
+// appendTextBlock 排版标题、多级标题或正文段落块，支持段内混排、行内超链接与长段落自然跨页续排
 // 入参: blk 文本排版块
 // 返回: error 字体或排版错误
 func (s *flowLayoutState) appendTextBlock(blk FlowBlock) error {
-	paras, sb, sa, size, err := s.prepareTextParagraphs(blk, s.contentW)
+	paras, paraLinks, sb, sa, size, err := s.prepareTextParagraphs(blk, s.contentW)
 	if err != nil {
 		return err
 	}
@@ -951,6 +1330,7 @@ func (s *flowLayoutState) appendTextBlock(blk FlowBlock) error {
 	}
 	placedFirst := false
 	headingPage := -1
+	headingY := 0.0
 	var headingParts []string
 	for idx, rt := range paras {
 		if err := s.ctx.Err(); err != nil {
@@ -977,13 +1357,14 @@ func (s *flowLayoutState) appendTextBlock(blk FlowBlock) error {
 		if s.suppressSpaceAfter && idx == lastNonEmpty {
 			pAfter = 0
 		}
-		pageIdx, err := s.placeRichText(rt, 0, pBefore, pAfter, allowSplit)
+		pageIdx, placedY, err := s.placeRichTextWithLinks(rt, paraLinks[idx], 0, pBefore, pAfter, allowSplit)
 		if err != nil {
 			return err
 		}
 		if blk.Type == FlowBlockHeading && !s.noBreak {
 			if headingPage < 0 {
 				headingPage = pageIdx
+				headingY = placedY
 			}
 			if part := strings.TrimSpace(richRunsPlainText(rt.Runs)); part != "" {
 				headingParts = append(headingParts, part)
@@ -999,6 +1380,7 @@ func (s *flowLayoutState) appendTextBlock(blk FlowBlock) error {
 			Level: level,
 			Title: strings.Join(headingParts, " "),
 			Page:  headingPage,
+			Y:     headingY,
 		})
 	}
 	return nil
@@ -1043,13 +1425,75 @@ func (s *flowLayoutState) resolveListStyle(blk FlowBlock, fontID string) FlowLis
 	return style
 }
 
-// prepareListItems 解析多风格有序或无序列表（含富文本混排与悬挂缩进）为富文本序列及缩进间距
+// nestedFlowListStyle 返回未显式指定风格的子列表默认递进编号或符号风格
+// 入参: parent 父级列表风格
+// 返回: FlowListStyle 子级默认列表风格
+func nestedFlowListStyle(parent FlowListStyle) FlowListStyle {
+	switch parent {
+	case FlowListChinese:
+		return FlowListChineseParen
+	case FlowListChineseParen:
+		return FlowListDecimal
+	case FlowListDecimal:
+		return FlowListBullet
+	case FlowListBullet:
+		return FlowListDash
+	default:
+		return FlowListBullet
+	}
+}
+
+// resolveExplicitListStyle 结合显式风格与字体字形可用性返回生效列表风格
+// 入参: style 期望风格, fontID 已解析字体标识
+// 返回: FlowListStyle 生效列表风格
+func (s *flowLayoutState) resolveExplicitListStyle(style FlowListStyle, fontID string) FlowListStyle {
+	if style == FlowListBullet {
+		if font, err := s.editor.editorFont(fontID); err == nil && font != nil && font.GlyphIndex('•') == 0 {
+			return FlowListDash
+		}
+	}
+	return style
+}
+
+// mergeParagraphRunsAndLinks 将按行切分的富文本与行内链接以空格合为单条列表项片段序列
+// 入参: groups 分段富文本组, linkGroups 分段链接区间组, prefixOffset 前缀字符偏移
+// 返回: []RichTextRun 合并后的片段列表, []flowRunLinkRange 合并后的链接区间
+func mergeParagraphRunsAndLinks(groups [][]RichTextRun, linkGroups [][]flowRunLinkRange, prefixOffset int) ([]RichTextRun, []flowRunLinkRange) {
+	var out []RichTextRun
+	var outLinks []flowRunLinkRange
+	pos := prefixOffset
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		if len(out) > 0 {
+			out = append(out, RichTextRun{Text: " ", Format: g[0].Format})
+			pos++
+		}
+		if i < len(linkGroups) {
+			for _, lr := range linkGroups[i] {
+				outLinks = append(outLinks, flowRunLinkRange{
+					start: pos + lr.start,
+					end:   pos + lr.end,
+					link:  lr.link,
+				})
+			}
+		}
+		for _, r := range g {
+			pos += len([]rune(r.Text))
+		}
+		out = append(out, g...)
+	}
+	return out, outLinks
+}
+
+// prepareListItems 解析多风格、多级嵌套有序或无序列表为带缩进与行内链接的富文本序列
 // 入参: blk 列表排版块, width 可用宽度毫米
-// 返回: []RichText 列表项富文本, float64 段前距, float64 段后距, float64 缩进毫米, error 字体错误
-func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]RichText, float64, float64, float64, error) {
+// 返回: []flowListItem 列表项列表, float64 段前距, float64 段后距, error 字体错误
+func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]flowListItem, float64, float64, error) {
 	fontID, err := s.resolveFont(blk.Font)
 	if err != nil {
-		return nil, 0, 0, 0, err
+		return nil, 0, 0, err
 	}
 	size := blk.FontSize
 	if size <= 0 {
@@ -1064,14 +1508,13 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 	if align == "" {
 		align = "left"
 	}
-	insetX := min(6.0, width*0.1)
+	baseInset := min(6.0, width*0.1)
 	if blk.Indent > 0 {
-		insetX = min(blk.Indent, width*0.4)
+		baseInset = min(blk.Indent, width*0.4)
 	}
-	itemW := max(10.0, width-insetX)
-	maxHang := max(0.0, itemW*0.35)
+	nestedStep := min(5.5, width*0.08)
 	useHang := align == "left" || align == "justify"
-	style := s.resolveListStyle(blk, fontID)
+	rootStyle := s.resolveListStyle(blk, fontID)
 	startNum := blk.ListStart
 	if startNum <= 0 {
 		startNum = 1
@@ -1086,39 +1529,95 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 		Strikeout: blk.Strikeout,
 	}
 	layout := TextLayout{AutoBidi: true, Wrap: true, Align: align, LineHeight: lh}
-	lastPrefix := ""
-	lastHangW := 0.0
-	buildLayout := func(prefix string) TextLayout {
+	hangCache := make(map[string]float64)
+	buildLayout := func(prefix string, insetX float64) TextLayout {
 		itemLayout := layout
 		if !useHang {
 			return itemLayout
 		}
-		if prefix != lastPrefix {
-			lastPrefix = prefix
-			lastHangW = min(maxHang, s.measureFlowPrefixWidth(fontID, size, prefix))
+		itemW := max(10.0, width-insetX)
+		maxHang := max(0.0, itemW*0.35)
+		w, ok := hangCache[prefix]
+		if !ok {
+			w = s.measureFlowPrefixWidth(fontID, size, prefix)
+			hangCache[prefix] = w
 		}
-		if lastHangW > 0 {
-			itemLayout.LeftIndent = lastHangW
-			itemLayout.FirstLineIndent = -lastHangW
+		hangW := min(maxHang, w)
+		if hangW > 0 {
+			itemLayout.LeftIndent = hangW
+			itemLayout.FirstLineIndent = -hangW
 		}
 		return itemLayout
 	}
-	var out []RichText
+	var out []flowListItem
+	if len(blk.Nodes) > 0 {
+		var walkNodes func(nodes []FlowListNode, style FlowListStyle, start, depth int) error
+		walkNodes = func(nodes []FlowListNode, style FlowListStyle, start, depth int) error {
+			effStyle := s.resolveExplicitListStyle(style, fontID)
+			insetX := min(baseInset+float64(depth)*nestedStep, width*0.45)
+			idx := 0
+			for _, node := range nodes {
+				rawRuns := node.Runs
+				if len(rawRuns) == 0 && strings.TrimSpace(node.Text) != "" {
+					rawRuns = []FlowRun{{Text: node.Text}}
+				}
+				if len(rawRuns) > 0 {
+					groups, linkGroups, err := s.resolveRunsByParagraphWithLinks(rawRuns, baseFmt)
+					if err != nil {
+						return err
+					}
+					prefix := formatFlowListPrefix(effStyle, start+idx)
+					merged, mergedLinks := mergeParagraphRunsAndLinks(groups, linkGroups, len([]rune(prefix)))
+					if len(merged) > 0 && strings.TrimSpace(richRunsPlainText(merged)) != "" {
+						idx++
+						runs := append([]RichTextRun{{Text: prefix, Format: baseFmt}}, merged...)
+						out = append(out, flowListItem{
+							rt:     RichText{Runs: runs, Layout: buildLayout(prefix, insetX)},
+							links:  mergedLinks,
+							insetX: insetX,
+						})
+					}
+				}
+				if len(node.Children) > 0 {
+					childStyle := node.ListStyle
+					if childStyle == "" {
+						childStyle = nestedFlowListStyle(effStyle)
+					}
+					childStart := node.ListStart
+					if childStart <= 0 {
+						childStart = 1
+					}
+					if err := walkNodes(node.Children, childStyle, childStart, depth+1); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if err := walkNodes(blk.Nodes, rootStyle, startNum, 0); err != nil {
+			return nil, 0, 0, err
+		}
+		return out, blk.SpaceBefore, sa, nil
+	}
 	if len(blk.RichItems) > 0 {
 		idx := 0
 		for _, itemRuns := range blk.RichItems {
-			groups, err := s.resolveRunsByParagraph(itemRuns, baseFmt)
+			groups, linkGroups, err := s.resolveRunsByParagraphWithLinks(itemRuns, baseFmt)
 			if err != nil {
-				return nil, 0, 0, 0, err
+				return nil, 0, 0, err
 			}
-			merged := mergeParagraphRunsWithSpace(groups)
+			prefix := formatFlowListPrefix(rootStyle, startNum+idx)
+			merged, mergedLinks := mergeParagraphRunsAndLinks(groups, linkGroups, len([]rune(prefix)))
 			if len(merged) == 0 || strings.TrimSpace(richRunsPlainText(merged)) == "" {
 				continue
 			}
-			prefix := formatFlowListPrefix(style, startNum+idx)
 			idx++
 			runs := append([]RichTextRun{{Text: prefix, Format: baseFmt}}, merged...)
-			out = append(out, RichText{Runs: runs, Layout: buildLayout(prefix)})
+			out = append(out, flowListItem{
+				rt:     RichText{Runs: runs, Layout: buildLayout(prefix, baseInset)},
+				links:  mergedLinks,
+				insetX: baseInset,
+			})
 		}
 	} else {
 		idx := 0
@@ -1127,26 +1626,29 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 			if trimmed == "" {
 				continue
 			}
-			prefix := formatFlowListPrefix(style, startNum+idx)
+			prefix := formatFlowListPrefix(rootStyle, startNum+idx)
 			idx++
-			out = append(out, RichText{
-				Runs:   []RichTextRun{{Text: prefix + trimmed, Format: baseFmt}},
-				Layout: buildLayout(prefix),
+			out = append(out, flowListItem{
+				rt: RichText{
+					Runs:   []RichTextRun{{Text: prefix + trimmed, Format: baseFmt}},
+					Layout: buildLayout(prefix, baseInset),
+				},
+				insetX: baseInset,
 			})
 		}
 	}
-	return out, blk.SpaceBefore, sa, insetX, nil
+	return out, blk.SpaceBefore, sa, nil
 }
 
-// appendListBlock 排版有序或无序列表条目，支持段内混排与长条目自然跨页续排
+// appendListBlock 排版有序、无序或多级嵌套列表条目，支持段内混排、行内链接与长条目自然跨页续排
 // 入参: blk 列表排版块
 // 返回: error 字体或排版错误
 func (s *flowLayoutState) appendListBlock(blk FlowBlock) error {
-	items, sb, sa, insetX, err := s.prepareListItems(blk, s.contentW)
+	items, sb, sa, err := s.prepareListItems(blk, s.contentW)
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	for idx, rt := range items {
+	for idx, item := range items {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
@@ -1162,7 +1664,7 @@ func (s *flowLayoutState) appendListBlock(blk FlowBlock) error {
 				pAfter = max(sa, 3.0)
 			}
 		}
-		if _, err := s.placeRichText(rt, insetX, pBefore, pAfter, true); err != nil {
+		if _, _, err := s.placeRichTextWithLinks(item.rt, item.links, item.insetX, pBefore, pAfter, true); err != nil {
 			return err
 		}
 	}
@@ -1220,7 +1722,7 @@ func (s *flowLayoutState) measureCallout(blk FlowBlock, width float64) ([]flowMe
 		if err != nil {
 			return nil, 0, 0, 0, 0, 0, err
 		}
-		items = append(items, flowMeasuredRich{rt: rt, layout: lRes})
+		items = append(items, flowMeasuredRich{rt: rt, layout: lRes, h: h})
 		innerH += h
 	}
 	bodyFmt := TextFormat{
@@ -1243,12 +1745,12 @@ func (s *flowLayoutState) measureCallout(blk FlowBlock, width float64) ([]flowMe
 		rawRuns = []FlowRun{{Text: blk.Text}}
 	}
 	if len(rawRuns) > 0 {
-		groups, err := s.resolveRunsByParagraph(rawRuns, bodyFmt)
+		groups, linkGroups, err := s.resolveRunsByParagraphWithLinks(rawRuns, bodyFmt)
 		if err != nil {
 			return nil, 0, 0, 0, 0, 0, err
 		}
 		layout := TextLayout{AutoBidi: true, Wrap: true, Align: align, LineHeight: lh}
-		for _, runs := range groups {
+		for i, runs := range groups {
 			if len(runs) == 0 || strings.TrimSpace(richRunsPlainText(runs)) == "" {
 				continue
 			}
@@ -1260,7 +1762,7 @@ func (s *flowLayoutState) measureCallout(blk FlowBlock, width float64) ([]flowMe
 			if len(items) > 0 {
 				innerH += 1.6
 			}
-			items = append(items, flowMeasuredRich{rt: rt, layout: lRes})
+			items = append(items, flowMeasuredRich{rt: rt, layout: lRes, h: h, links: linkGroups[i]})
 			innerH += h
 		}
 	}
@@ -1270,7 +1772,7 @@ func (s *flowLayoutState) measureCallout(blk FlowBlock, width float64) ([]flowMe
 	return items, innerH + pad*2, sb, sa, pad, accentW, nil
 }
 
-// appendCalloutBlock 绘制带左侧强调色条与浅底纹的提示或引用框，整体防拆页
+// appendCalloutBlock 绘制带左侧强调色条与浅底纹的提示或引用框，短框防拆页，超长框按段与视觉行自然跨页续排
 // 入参: blk 提示框块
 // 返回: error 排版或写入错误
 func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
@@ -1279,56 +1781,165 @@ func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
 	if err != nil || len(items) == 0 {
 		return err
 	}
-	if !s.atPageTop {
-		s.cursorY += sb
-	}
-	if !s.noBreak && !s.atPageTop && s.cursorY+boxH > s.limitY+0.05 {
-		if err := s.nextPage(); err != nil {
-			return err
-		}
-		if math.Abs(s.contentW-measuredW) > 0.01 {
-			items, boxH, sb, sa, pad, accentW, err = s.measureCallout(blk, s.contentW)
-			if err != nil || len(items) == 0 {
-				return err
-			}
-		}
-	}
 	c := FlowCallout{}
 	if blk.Callout != nil {
 		c = *blk.Callout
 	}
 	bgColor := normalizeFlowColor(c.Background, defaultFlowCalloutBackground)
 	borderColor := normalizeFlowColor(c.BorderColor, defaultFlowCalloutBorderColor)
-	startY := s.cursorY
-	bgObj := richRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: boxH}, bgColor)
-	bgID, err := s.editor.AddObject(s.curPage, bgObj)
-	if err != nil {
-		return err
+	if !s.atPageTop {
+		s.cursorY += sb
 	}
-	s.objectIDs = append(s.objectIDs, bgID)
-	barObj := richRectangle(Box{X: s.contentX, Y: startY, W: accentW, H: boxH}, borderColor)
-	barID, err := s.editor.AddObject(s.curPage, barObj)
-	if err != nil {
-		return err
-	}
-	s.objectIDs = append(s.objectIDs, barID)
-	textX := s.contentX + accentW + pad
-	curY := startY + pad
-	for i, item := range items {
-		if i > 0 {
-			curY += 1.6
+	fullPageH := max(10.0, s.limitY-s.topY)
+	if !s.noBreak && !s.atPageTop && s.cursorY+boxH > s.limitY+0.05 && boxH <= fullPageH+0.05 {
+		if err := s.nextPage(); err != nil {
+			return err
 		}
-		usedH, err := s.commitRichLayout(textX, curY, item.rt, item.layout)
+	}
+	idx := 0
+	for {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		if math.Abs(s.contentW-measuredW) > 0.01 {
+			measuredW = s.contentW
+			innerW := max(10.0, measuredW-accentW-pad*2)
+			for i := idx; i < len(items); i++ {
+				lRes, h, err := s.layoutRich(items[i].rt, innerW)
+				if err != nil {
+					return err
+				}
+				items[i].layout = lRes
+				items[i].h = h
+			}
+		}
+		availH := s.limitY - s.cursorY
+		end := idx
+		usedBodyH := 0.0
+		if s.noBreak {
+			end = len(items)
+			for i := idx; i < end; i++ {
+				if i > idx {
+					usedBodyH += 1.6
+				}
+				usedBodyH += items[i].h
+			}
+		} else {
+			for end < len(items) {
+				gap := 0.0
+				if end > idx {
+					gap = 1.6
+				}
+				nextH := pad*2 + usedBodyH + gap + items[end].h
+				if end > idx && nextH > availH+0.05 {
+					break
+				}
+				if end == idx && nextH > availH+0.05 {
+					it := items[end]
+					if len(it.layout.lines) > 1 {
+						remLineH := availH - pad*2
+						fitVis := 0
+						for _, vln := range it.layout.lines {
+							if vln.bottom <= remLineH+0.05 {
+								fitVis++
+							} else {
+								break
+							}
+						}
+						if fitVis == 0 && !s.atPageTop {
+							break
+						}
+						if fitVis == 0 {
+							fitVis = 1
+						}
+						if fitVis < len(it.layout.lines) {
+							splitPos := it.layout.lines[fitVis-1].end
+							totalRunes := it.rt.Len()
+							if splitPos > 0 && splitPos < totalRunes {
+								innerW := max(10.0, s.contentW-accentW-pad*2)
+								headRT := sliceRichText(it.rt, 0, splitPos, false)
+								tailRT := sliceRichText(it.rt, splitPos, totalRunes, true)
+								headL, headH, err := s.layoutRich(headRT, innerW)
+								if err != nil {
+									return err
+								}
+								tailL, tailH, err := s.layoutRich(tailRT, innerW)
+								if err != nil {
+									return err
+								}
+								var headLinks, tailLinks []flowRunLinkRange
+								for _, lr := range it.links {
+									if lr.start < splitPos {
+										headLinks = append(headLinks, flowRunLinkRange{start: lr.start, end: min(lr.end, splitPos), link: lr.link})
+									}
+									if lr.end > splitPos {
+										tailLinks = append(tailLinks, flowRunLinkRange{start: max(0, lr.start-splitPos), end: lr.end - splitPos, link: lr.link})
+									}
+								}
+								headItem := flowMeasuredRich{rt: headRT, layout: headL, h: headH, links: headLinks}
+								tailItem := flowMeasuredRich{rt: tailRT, layout: tailL, h: tailH, links: tailLinks}
+								updated := make([]flowMeasuredRich, 0, len(items)+1)
+								updated = append(updated, items[:end]...)
+								updated = append(updated, headItem, tailItem)
+								updated = append(updated, items[end+1:]...)
+								items = updated
+								usedBodyH += headH
+								end++
+								break
+							}
+						}
+					} else if !s.atPageTop {
+						break
+					}
+				}
+				usedBodyH += gap + items[end].h
+				end++
+			}
+			if end == idx && idx < len(items) && !s.atPageTop {
+				if err := s.nextPage(); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		sliceH := pad*2 + usedBodyH
+		startY := s.cursorY
+		bgID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: s.contentW, H: sliceH}, bgColor))
 		if err != nil {
 			return err
 		}
-		curY += usedH
+		s.objectIDs = append(s.objectIDs, bgID)
+		barID, err := s.editor.AddObject(s.curPage, richRectangle(Box{X: s.contentX, Y: startY, W: accentW, H: sliceH}, borderColor))
+		if err != nil {
+			return err
+		}
+		s.objectIDs = append(s.objectIDs, barID)
+		textX := s.contentX + accentW + pad
+		curY := startY + pad
+		for i := idx; i < end; i++ {
+			if i > idx {
+				curY += 1.6
+			}
+			usedH, err := s.commitRichLayout(textX, curY, items[i].rt, items[i].layout)
+			if err != nil {
+				return err
+			}
+			s.collectLayoutLinks(s.curPage, textX, curY, items[i].layout, items[i].links, 0)
+			curY += usedH
+		}
+		idx = end
+		if idx >= len(items) || s.noBreak {
+			if s.suppressSpaceAfter {
+				sa = 0
+			}
+			s.cursorY = startY + sliceH + sa
+			s.atPageTop = false
+			break
+		}
+		if err := s.nextPage(); err != nil {
+			return err
+		}
 	}
-	if s.suppressSpaceAfter {
-		sa = 0
-	}
-	s.cursorY = startY + boxH + sa
-	s.atPageTop = false
 	return nil
 }
 
@@ -1611,39 +2222,17 @@ func (s *flowLayoutState) appendTOCBlock(blk FlowBlock) error {
 	}
 	rawEntries := toc.Entries
 	if len(rawEntries) == 0 {
-		outlines, err := s.editor.Outlines()
-		if err != nil {
-			return err
-		}
-		rawEntries = flattenOutlinesToTOC(outlines, 1)
-		if len(s.headings) > 0 {
-			type tocKey struct {
-				level int
-				title string
-				page  int
+		if len(s.autoTOCEntries) > 0 {
+			rawEntries = s.autoTOCEntries
+		} else {
+			outlines, err := s.editor.Outlines()
+			if err != nil {
+				return err
 			}
-			seen := make(map[tocKey]struct{}, len(rawEntries))
-			for _, it := range rawEntries {
-				lvl := it.Level
-				if lvl <= 0 {
-					lvl = 1
-				}
-				seen[tocKey{level: lvl, title: strings.TrimSpace(it.Title), page: it.Page}] = struct{}{}
-			}
-			for _, h := range s.headings {
-				lvl := h.Level
-				if lvl <= 0 {
-					lvl = 1
-				}
-				key := tocKey{level: lvl, title: strings.TrimSpace(h.Title), page: h.Page + 1}
-				if _, dup := seen[key]; dup {
-					continue
-				}
-				seen[key] = struct{}{}
-				rawEntries = append(rawEntries, FlowTOCEntry{Level: lvl, Title: h.Title, Page: h.Page + 1})
-			}
+			rawEntries = mergeAutoTOCEntries(flattenOutlinesToTOC(outlines, 1), s.headings)
 		}
 	}
+	clickable := toc.Clickable == nil || *toc.Clickable
 	entries := make([]FlowTOCEntry, 0, len(rawEntries))
 	for _, entry := range rawEntries {
 		if label := strings.TrimSpace(normalizeFlowText(entry.Title, true)); label != "" {
@@ -1838,6 +2427,13 @@ func (s *flowLayoutState) appendTOCBlock(blk FlowBlock) error {
 				}
 			}
 		}
+		if clickable && hasPage && !s.dryRun {
+			s.pendingLinks = append(s.pendingLinks, flowPendingLink{
+				page: s.curPage,
+				box:  Box{X: s.contentX + indentX, Y: rowY, W: max(4.0, s.contentW-indentX), H: rowH},
+				link: FlowLink{Page: entry.Page, Top: entry.Top},
+			})
+		}
 		rowAfter := sa
 		if idx == len(entries)-1 {
 			rowAfter = max(sa, 3.5)
@@ -1876,7 +2472,69 @@ func (s *flowLayoutState) resolveTableCellRichText(rawRuns []FlowRun, fallback s
 	return RichText{Runs: runs, Layout: layout}, nil
 }
 
-// appendTableBlock 构表、应用预设与合并单元格，并按首页与续页独立高度自动分页插入跨页续表
+// computeAutoTableColWidths 基于各列单格内容自然宽度进行阻尼加权计算自适应列宽，保证总宽精确匹配totalW
+// 入参: tbl 已填充内容的表格模型, totalW 目标表格总宽毫米
+// 返回: []float64 各列宽度毫米
+func (s *flowLayoutState) computeAutoTableColWidths(tbl Table, totalW float64) []float64 {
+	cols := len(tbl.Columns)
+	if cols == 0 {
+		return nil
+	}
+	if cols == 1 {
+		return []float64{totalW}
+	}
+	scores := make([]float64, cols)
+	hasContent := false
+	for r := range tbl.Cells {
+		for c := range cols {
+			cell := tbl.Cells[r][c]
+			if cell.Covered || cell.ColSpan > 1 {
+				continue
+			}
+			pad := tbl.effectivePadding(cell)
+			text := strings.TrimSpace(richRunsPlainText(cell.Content.Runs))
+			if text == "" {
+				continue
+			}
+			hasContent = true
+			fmt0 := cellDefaultFormat(cell)
+			maxLineW := 0.0
+			for _, ln := range strings.Split(text, "\n") {
+				w := s.measureFlowPrefixWidth(fmt0.Font, fmt0.Size, strings.TrimSpace(ln))
+				if w > maxLineW {
+					maxLineW = w
+				}
+			}
+			natW := maxLineW + pad.Left + pad.Right + 1.5
+			damped := min(natW, 20.0) + math.Sqrt(max(0.0, natW-20.0))*3.2
+			if damped > scores[c] {
+				scores[c] = damped
+			}
+		}
+	}
+	if !hasContent {
+		return nil
+	}
+	minW := min(defaultTableMinColWidth, totalW/float64(cols))
+	sum := 0.0
+	for c := range cols {
+		if scores[c] < minW {
+			scores[c] = minW
+		}
+		sum += scores[c]
+	}
+	if sum <= 0 {
+		return nil
+	}
+	widths := make([]float64, cols)
+	extra := max(0.0, totalW-minW*float64(cols))
+	for c := range cols {
+		widths[c] = minW + extra*(scores[c]/sum)
+	}
+	return widths
+}
+
+// appendTableBlock 构表、应用预设与合并单元格，并按首页与续页动态可用区域自动分页插入跨页续表
 // 入参: blk 表格排版块
 // 返回: error 字体或排版错误
 func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
@@ -1925,12 +2583,20 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 	if hasHeader {
 		rowCount++
 	}
+	headerRowCount := tSpec.HeaderRows
+	if headerRowCount == 0 && hasHeader {
+		headerRowCount = 1
+	}
+	if headerRowCount > rowCount {
+		headerRowCount = rowCount
+	}
 	bodyFmt := TextFormat{
 		Font:  fontID,
 		Size:  size,
 		Color: normalizeFlowColor(blk.Color, s.docColor),
 	}
 	tbl := NewTable(rowCount, colCount, s.contentW, bodyFmt)
+	explicitWidths := false
 	if len(tSpec.ColWidths) == colCount {
 		total := 0.0
 		allPositive := true
@@ -1945,6 +2611,7 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 			for c, w := range tSpec.ColWidths {
 				tbl.Columns[c].Width = max(defaultTableMinColWidth, s.contentW*(w/total))
 			}
+			explicitWidths = true
 		}
 	}
 	colAlign := func(col int, fallback string) string {
@@ -1956,26 +2623,37 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 		return fallback
 	}
 	if tSpec.Preset != "" {
-		if err := tbl.ApplyPreset(tSpec.Preset, hasHeader); err != nil {
+		if err := tbl.ApplyPreset(tSpec.Preset, headerRowCount > 0); err != nil {
 			return err
 		}
-		if hasHeader && tSpec.HeaderBackground != "" {
+		if headerRowCount > 0 && tSpec.HeaderBackground != "" {
 			bg := normalizeFlowColor(tSpec.HeaderBackground, defaultFlowTableHeaderBg)
-			for c := range colCount {
-				tbl.Cells[0][c].Background = bg
+			for r := range headerRowCount {
+				for c := range colCount {
+					tbl.Cells[r][c].Background = bg
+				}
+			}
+		} else if headerRowCount > 1 {
+			bg := tbl.Cells[0][0].Background
+			for r := 1; r < headerRowCount; r++ {
+				for c := range colCount {
+					tbl.Cells[r][c].Background = bg
+				}
 			}
 		}
-	} else if hasHeader {
+	} else if headerRowCount > 0 {
 		bg := normalizeFlowColor(tSpec.HeaderBackground, defaultFlowTableHeaderBg)
-		for c := range colCount {
-			tbl.Cells[0][c].Background = bg
+		for r := range headerRowCount {
+			for c := range colCount {
+				tbl.Cells[r][c].Background = bg
+			}
 		}
 	}
 	headerFmt := bodyFmt
 	headerFmt.Bold = true
 	rowOffset := 0
 	if hasHeader {
-		tbl.Rows[0].Header = true
+		tbl.Rows[0].Header = headerRowCount > 0
 		tbl.Rows[0].AutoHeight = true
 		for c := range colCount {
 			var rawRuns []FlowRun
@@ -1996,7 +2674,15 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 	}
 	for ri := range bodyRowCount {
 		rIdx := ri + rowOffset
+		isHdr := rIdx < headerRowCount
+		tbl.Rows[rIdx].Header = isHdr
 		tbl.Rows[rIdx].AutoHeight = true
+		cellFmt := bodyFmt
+		defaultAlign := "left"
+		if isHdr {
+			cellFmt = headerFmt
+			defaultAlign = "center"
+		}
 		for c := range colCount {
 			var rawRuns []FlowRun
 			if ri < len(tSpec.RichRows) && c < len(tSpec.RichRows[ri]) {
@@ -2006,7 +2692,7 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 			if ri < len(tSpec.Rows) && c < len(tSpec.Rows[ri]) {
 				cellText = tSpec.Rows[ri][c]
 			}
-			rt, err := s.resolveTableCellRichText(rawRuns, cellText, bodyFmt, colAlign(c, "left"))
+			rt, err := s.resolveTableCellRichText(rawRuns, cellText, cellFmt, colAlign(c, defaultAlign))
 			if err != nil {
 				return err
 			}
@@ -2025,18 +2711,40 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 			}
 		}
 	}
+	if !explicitWidths && (tSpec.AutoColWidths == nil || *tSpec.AutoColWidths) {
+		if autoWidths := s.computeAutoTableColWidths(tbl, s.contentW); len(autoWidths) == colCount {
+			for c, w := range autoWidths {
+				tbl.Columns[c].Width = w
+			}
+		}
+	}
 	pagesBefore := len(s.editor.pages)
 	firstAvailH := max(10.0, s.limitY-s.cursorY)
 	nextAvailH := max(10.0, s.limitY-s.topY)
-	placements, err := s.editor.addTableFlowBoxes(
-		s.ctx,
-		s.curPage,
-		Box{X: s.contentX, Y: s.cursorY, W: s.contentW, H: firstAvailH},
-		Box{X: s.contentX, Y: s.topY, W: s.contentW, H: nextAvailH},
-		s.pageW,
-		s.pageH,
-		tbl,
-	)
+	repeatHeader := tSpec.RepeatHeader == nil || *tSpec.RepeatHeader
+	placements, err := s.editor.addTableFlowBoxes(s.ctx, s.curPage, tbl, tableFlowOptions{
+		firstBox:     Box{X: s.contentX, Y: s.cursorY, W: s.contentW, H: firstAvailH},
+		nextBox:      Box{X: s.contentX, Y: s.topY, W: s.contentW, H: nextAvailH},
+		nextPageW:    s.pageW,
+		nextPageH:    s.pageH,
+		repeatHeader: repeatHeader,
+		pageBoxFn: func(pIdx int) (Box, error) {
+			pBox, err := s.editor.pageAreaBox(pIdx)
+			if err != nil {
+				return Box{}, err
+			}
+			ml := min(s.marginLeft, pBox.W*0.35)
+			mr := min(s.marginRight, pBox.W*0.35)
+			mt := min(s.marginTop, pBox.H*0.35)
+			mb := min(s.marginBottom, pBox.H*0.35)
+			return Box{
+				X: pBox.X + ml,
+				Y: pBox.Y + mt,
+				W: max(10.0, pBox.W-ml-mr),
+				H: max(10.0, pBox.H-mt-mb),
+			}, nil
+		},
+	})
 	if err != nil {
 		return err
 	}
@@ -2206,6 +2914,142 @@ func (s *flowLayoutState) appendImageBlock(blk FlowBlock) error {
 			Boundary:   editorBoxString(box),
 		},
 	})
+	if err != nil {
+		return err
+	}
+	s.objectIDs = append(s.objectIDs, id)
+	s.cursorY += measured.h
+	if measured.caption != nil {
+		s.cursorY += defaultFlowImageCaptionGap
+		usedH, err := s.commitRichLayout(s.contentX, s.cursorY, measured.caption.rt, measured.caption.layout)
+		if err != nil {
+			return err
+		}
+		s.cursorY += usedH
+	}
+	sa := measured.sa
+	if s.suppressSpaceAfter {
+		sa = 0
+	}
+	s.cursorY += sa
+	s.atPageTop = false
+	return nil
+}
+
+// measureSVG 无副作用测算流式SVG矢量图与图注在指定宽度下的缩放尺寸与间距
+// 入参: blk SVG排版块, width 可用宽度毫米
+// 返回: flowMeasuredImage 尺寸与图注测算结果, error 解析或测高错误
+func (s *flowLayoutState) measureSVG(blk FlowBlock, width float64) (flowMeasuredImage, error) {
+	sv := blk.SVG
+	if sv == nil {
+		return flowMeasuredImage{}, nil
+	}
+	natW, natH, err := parseSVGDimensions([]byte(sv.SVG))
+	if err != nil {
+		return flowMeasuredImage{}, err
+	}
+	sb := blk.SpaceBefore
+	if sb <= 0 {
+		sb = 2.5
+	}
+	sa := blk.SpaceAfter
+	if sa <= 0 {
+		sa = 4.0
+	}
+	var capMeasured *flowMeasuredRich
+	capReserve := 0.0
+	if caption := strings.TrimSpace(normalizeFlowText(sv.Caption, false)); caption != "" {
+		fontID, err := s.resolveFont(blk.Font)
+		if err != nil {
+			return flowMeasuredImage{}, err
+		}
+		capSize := sv.CaptionSize
+		if capSize <= 0 {
+			capSize = defaultFlowCaptionSize
+		}
+		capColor := normalizeFlowColor(sv.CaptionColor, defaultFlowCaptionColor)
+		capAlign := strings.ToLower(strings.TrimSpace(sv.Align))
+		if capAlign == "" {
+			capAlign = "center"
+		}
+		rt := RichText{
+			Runs:   []RichTextRun{{Text: caption, Format: TextFormat{Font: fontID, Size: capSize, Color: capColor}}},
+			Layout: TextLayout{AutoBidi: true, Wrap: true, Align: capAlign, LineHeight: math.Round(capSize*1.45*100) / 100},
+		}
+		lRes, h, err := s.layoutRich(rt, width)
+		if err != nil {
+			return flowMeasuredImage{}, err
+		}
+		capMeasured = &flowMeasuredRich{rt: rt, layout: lRes, h: h}
+		capReserve = defaultFlowImageCaptionGap + h
+	}
+	w, h := resolveSVGTargetSize(sv.Width, sv.Height, natW, natH)
+	maxPageH := max(16.0, s.limitY-s.topY-capReserve)
+	if w > width {
+		scale := width / w
+		w *= scale
+		h *= scale
+	}
+	if h > maxPageH {
+		scale := maxPageH / h
+		w *= scale
+		h *= scale
+	}
+	return flowMeasuredImage{w: w, h: h, sb: sb, sa: sa, capReserve: capReserve, caption: capMeasured}, nil
+}
+
+// appendSVGBlock 将流式SVG源码转换为原生OFD矢量复合对象，绑定图注并防拆页落盘
+// 入参: blk SVG排版块
+// 返回: error SVG转换或排版错误
+func (s *flowLayoutState) appendSVGBlock(blk FlowBlock) error {
+	sv := blk.SVG
+	if sv == nil {
+		return nil
+	}
+	measuredW, measuredPageH := s.contentW, s.limitY-s.topY
+	measured, err := s.measureSVG(blk, measuredW)
+	if err != nil {
+		return err
+	}
+	totalH := measured.h + measured.capReserve
+	if !s.atPageTop {
+		s.cursorY += measured.sb
+	}
+	if !s.noBreak && !s.atPageTop && s.cursorY+totalH > s.limitY+0.05 {
+		if err := s.nextPage(); err != nil {
+			return err
+		}
+		if math.Abs(s.contentW-measuredW) > 0.01 || math.Abs((s.limitY-s.topY)-measuredPageH) > 0.01 {
+			measured, err = s.measureSVG(blk, s.contentW)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	align := strings.ToLower(strings.TrimSpace(sv.Align))
+	svgX := s.contentX
+	switch align {
+	case "right":
+		svgX = s.contentX + max(0, s.contentW-measured.w)
+	case "", "center":
+		svgX = s.contentX + max(0, (s.contentW-measured.w)/2)
+	}
+	fontID, err := s.resolveFont(blk.Font)
+	if err != nil {
+		return err
+	}
+	root, viewBox, _, _, err := parseSVGDocument([]byte(sv.SVG))
+	if err != nil {
+		return err
+	}
+	box := Box{X: svgX, Y: s.cursorY, W: measured.w, H: measured.h}
+	unbind := s.editor.bindPageIndex(s.curPage)
+	obj, err := s.editor.buildSVGComposite(s.ctx, root, viewBox, box, SVGOptions{Font: fontID})
+	unbind()
+	if err != nil {
+		return err
+	}
+	id, err := s.editor.AddObject(s.curPage, obj)
 	if err != nil {
 		return err
 	}

@@ -41,11 +41,13 @@ const textNamespace = "https://ofdgo.aite.me/ns/text/1"
 // errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
 var errNoTextReplaced = errors.New("no text replaced")
 
-// MissingGlyphError 字体缺字错误，FontID为OFD字体资源标识，Characters按首次出现顺序保留不重复的缺失字符
+// MissingGlyphError 字体缺字错误，FontID为OFD字体资源标识，FontName为字体名，Characters按首次出现顺序保留不重复的缺失字符
 // 可通过errors.As从编辑错误中取得，不表示字体缺失或文件损坏
 type MissingGlyphError struct {
 	FontID     string `json:"fontID"`
+	FontName   string `json:"fontName,omitempty"`
 	Characters string `json:"characters"`
+	Location   string `json:"location,omitempty"`
 }
 
 // TextLayout 本地横向段落选项
@@ -116,7 +118,7 @@ type richRangeEdit struct {
 	replacement string
 }
 
-// Error 返回缺失字符的Unicode码点
+// Error 返回缺失字符、Unicode码点、字体名与位置诊断
 // 返回: string 错误描述
 func (e *MissingGlyphError) Error() string {
 	if e == nil {
@@ -124,9 +126,65 @@ func (e *MissingGlyphError) Error() string {
 	}
 	var codes []string
 	for _, char := range e.Characters {
-		codes = append(codes, fmt.Sprintf("U+%04X", char))
+		codes = append(codes, fmt.Sprintf("%q(U+%04X)", char, char))
 	}
-	return fmt.Sprintf("font %q does not contain %s", e.FontID, strings.Join(codes, ", "))
+	label := fmt.Sprintf("%q", e.FontID)
+	if name := strings.TrimSpace(e.FontName); name != "" && name != e.FontID {
+		label = fmt.Sprintf("%q(%s)", e.FontID, name)
+	}
+	msg := fmt.Sprintf("font %s does not contain %s", label, strings.Join(codes, ", "))
+	if loc := strings.TrimSpace(e.Location); loc != "" {
+		msg = fmt.Sprintf("%s at %s", msg, loc)
+	}
+	return msg
+}
+
+// enrichMissingGlyphError 为缺字错误补充字体名称与可选出错位置信息
+// 入参: err 原始错误, location 可选出错位置描述
+// 返回: error 补充后的错误
+func (e *Editor) enrichMissingGlyphError(err error, location string) error {
+	var missing *MissingGlyphError
+	if !errors.As(err, &missing) || missing == nil {
+		return err
+	}
+	if missing.FontName == "" && missing.FontID != "" {
+		missing.FontName = e.fontDisplayName(missing.FontID)
+	}
+	if missing.Location == "" && location != "" {
+		missing.Location = location
+	}
+	return err
+}
+
+// fontDisplayName 根据字体资源标识解析可读字体名
+// 入参: id 字体资源标识
+// 返回: string 字体名称（未找到时为空）
+func (e *Editor) fontDisplayName(id string) string {
+	key := editorResourceID(id)
+	if key == "" {
+		return ""
+	}
+	for _, res := range e.resources {
+		if res.font != nil && editorResourceID(res.font.ID) == key {
+			if name := strings.TrimSpace(res.font.FontName); name != "" {
+				return name
+			}
+			return strings.TrimSpace(res.font.FamilyName)
+		}
+	}
+	if e.source != nil && e.source.reader != nil {
+		if fonts, err := e.source.reader.DocumentFonts(); err == nil {
+			for _, f := range fonts {
+				if editorResourceID(f.ID) == key {
+					if name := strings.TrimSpace(f.FontName); name != "" {
+						return name
+					}
+					return strings.TrimSpace(f.FamilyName)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // StyleText 原子更新同页文字样式，全部校验通过后提交一次撤销记录
@@ -594,6 +652,12 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 			}
 			richEdits := make(map[string][]richRangeEdit)
 			richOrder := make([]string, 0)
+			type tableCellKey struct {
+				row int
+				col int
+			}
+			tableEdits := make(map[string]map[tableCellKey][]richRangeEdit)
+			tableOrder := make([]string, 0)
 			var plainMatches []TextMatch
 			for _, m := range matches {
 				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
@@ -601,6 +665,21 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 						richOrder = append(richOrder, compID)
 					}
 					richEdits[compID] = append(richEdits[compID], richRangeEdit{
+						start:       start,
+						end:         end,
+						replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
+					})
+					continue
+				}
+				if tblID, row, col, start, end, ok := e.locateTableCellMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
+					byCell, seen := tableEdits[tblID]
+					if !seen {
+						byCell = make(map[tableCellKey][]richRangeEdit)
+						tableEdits[tblID] = byCell
+						tableOrder = append(tableOrder, tblID)
+					}
+					key := tableCellKey{row: row, col: col}
+					byCell[key] = append(byCell[key], richRangeEdit{
 						start:       start,
 						end:         end,
 						replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
@@ -648,10 +727,13 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				var saveErr error
 				if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
 					saveErr = e.DeleteObject(page, compID)
+				} else if options.Reflow {
+					saveErr = e.UpdateRichTextFlow(page, compID, updated)
 				} else {
 					saveErr = e.UpdateRichText(page, compID, updated)
 				}
 				if saveErr != nil {
+					saveErr = e.enrichMissingGlyphError(saveErr, "")
 					var missing *MissingGlyphError
 					if errors.As(saveErr, &missing) && firstMissing == nil {
 						firstMissing = missing
@@ -659,6 +741,61 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 					result.Skipped += applied
 					continue
 				}
+				result.Replaced += applied
+				pageReplaced += applied
+			}
+			for _, tblID := range tableOrder {
+				byCell := tableEdits[tblID]
+				fid, fErr := ensureFont()
+				if fErr != nil {
+					return fErr
+				}
+				applied := 0
+				skipped := 0
+				mutErr := e.MutateTable(page, tblID, func(tbl *Table) error {
+					for key, edits := range byCell {
+						if key.row < 0 || key.row >= len(tbl.Cells) || key.col < 0 || key.col >= len(tbl.Cells[key.row]) || tbl.Cells[key.row][key.col].Covered {
+							skipped += len(edits)
+							continue
+						}
+						slices.SortFunc(edits, func(a, b richRangeEdit) int {
+							if a.start > b.start {
+								return -1
+							}
+							if a.start < b.start {
+								return 1
+							}
+							return 0
+						})
+						cellRT := tbl.Cells[key.row][key.col].Content
+						lastStart := math.MaxInt
+						cellApplied := 0
+						for _, ed := range edits {
+							if ed.end > lastStart {
+								skipped++
+								continue
+							}
+							cellRT = replaceRichTextRange(cellRT, ed.start, ed.end, ed.replacement, fid)
+							lastStart = ed.start
+							cellApplied++
+						}
+						if cellApplied > 0 {
+							tbl.Cells[key.row][key.col].Content = cellRT
+							applied += cellApplied
+						}
+					}
+					return nil
+				})
+				if mutErr != nil {
+					mutErr = e.enrichMissingGlyphError(mutErr, "")
+					var missing *MissingGlyphError
+					if errors.As(mutErr, &missing) && firstMissing == nil {
+						firstMissing = missing
+					}
+					result.Skipped += applied + skipped
+					continue
+				}
+				result.Skipped += skipped
 				result.Replaced += applied
 				pageReplaced += applied
 			}
@@ -1272,6 +1409,9 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match, caseSensitive); ok {
 			return e.applyRichTextMatch(page, compID, start, end, replacement, fontID)
 		}
+		if tblID, row, col, start, end, ok := e.locateTableCellMatch(page, pageBox, match, caseSensitive); ok {
+			return e.applyTableCellMatch(page, tblID, row, col, start, end, replacement, fontID)
+		}
 		if objErr != nil {
 			return objErr
 		}
@@ -1299,6 +1439,9 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 	if !allTopText {
 		if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, match, caseSensitive); ok {
 			return e.applyRichTextMatch(page, compID, start, end, replacement, fontID)
+		}
+		if tblID, row, col, start, end, ok := e.locateTableCellMatch(page, pageBox, match, caseSensitive); ok {
+			return e.applyTableCellMatch(page, tblID, row, col, start, end, replacement, fontID)
 		}
 		return fmt.Errorf("matched objects are not directly editable text")
 	}
@@ -1379,6 +1522,127 @@ func (e *Editor) applyRichTextMatch(page int, compID string, start, end int, rep
 		return e.DeleteObject(page, compID)
 	}
 	return e.UpdateRichText(page, compID, updated)
+}
+
+// applyTableCellMatch 对已定位的结构化表格单元格执行码点区间替换并自动重算表格布局
+// 入参: page 页面索引, tableID 表格对象标识, row/col 单元格行列索引, start/end 码点区间, replacement 替换文本, fontID 可选字体标识
+// 返回: error 编辑错误
+func (e *Editor) applyTableCellMatch(page int, tableID string, row, col, start, end int, replacement, fontID string) error {
+	err := e.MutateTable(page, tableID, func(tbl *Table) error {
+		if row < 0 || row >= len(tbl.Cells) || col < 0 || col >= len(tbl.Cells[row]) || tbl.Cells[row][col].Covered {
+			return fmt.Errorf("table cell (%d,%d) is not editable", row, col)
+		}
+		tbl.Cells[row][col].Content = replaceRichTextRange(tbl.Cells[row][col].Content, start, end, replacement, fontID)
+		return nil
+	})
+	return e.enrichMissingGlyphError(err, "")
+}
+
+// locateTableCellMatch 校验搜索命中归属的结构化表格主单元格并定位其精确码点区间
+// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写
+// 返回: string 表格对象标识, int 行索引, int 列索引, int 起始码点, int 结束码点, bool 是否精确定位
+func (e *Editor) locateTableCellMatch(page int, pageBox Box, match TextMatch, caseSensitive bool) (string, int, int, int, int, bool) {
+	content, err := e.page(page)
+	if err != nil {
+		return "", 0, 0, 0, 0, false
+	}
+	parts := match.Parts
+	if len(parts) == 0 {
+		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
+	}
+	for _, layer := range content.Content.Layer {
+		for _, object := range layer.Objects {
+			if object.Type != "CompositeObject" {
+				continue
+			}
+			id := object.CompositeObject.ID
+			compBox, ok := objectBoundaryBox(object)
+			if ok && !matchBoxesOverlapObject(match.Boxes, pageBox, compBox) {
+				continue
+			}
+			_, entry, tbl, err := e.loadTableObject(page, id)
+			if err != nil {
+				continue
+			}
+			members, err := e.CompositeObjects(page, ObjectPath{ID: id})
+			if err != nil || len(members) == 0 {
+				continue
+			}
+			masters := tableMasterCoords(tbl)
+			if len(masters) == 0 || len(masters) != len(entry.metadata.Anchors) {
+				continue
+			}
+			type cellSpanRange struct {
+				masterIdx int
+				minAnchor int
+			}
+			ranges := make([]cellSpanRange, 0, len(masters))
+			for mi, anchors := range entry.metadata.Anchors {
+				minA := -1
+				for _, a := range anchors {
+					if a >= 0 && (minA < 0 || a < minA) {
+						minA = a
+					}
+				}
+				if minA >= 0 {
+					ranges = append(ranges, cellSpanRange{masterIdx: mi, minAnchor: minA})
+				}
+			}
+			slices.SortFunc(ranges, func(a, b cellSpanRange) int {
+				if a.minAnchor < b.minAnchor {
+					return -1
+				}
+				if a.minAnchor > b.minAnchor {
+					return 1
+				}
+				return 0
+			})
+			type textCellHit struct {
+				masterIdx int
+				offset    int
+			}
+			memberCell := make(map[string]textCellHit, len(members))
+			for ri, rg := range ranges {
+				endIdx := len(members)
+				if ri+1 < len(ranges) {
+					endIdx = ranges[ri+1].minAnchor
+				}
+				cum := 0
+				for idx := rg.minAnchor; idx < endIdx && idx < len(members); idx++ {
+					m := members[idx]
+					if m.Object.Type == "TextObject" && m.Object.TextObject != nil {
+						mid := m.Object.TextObject.ID
+						if _, exists := memberCell[mid]; !exists {
+							memberCell[mid] = textCellHit{masterIdx: rg.masterIdx, offset: cum}
+						}
+						cum += utf8.RuneCountInString(m.Object.TextObject.Text())
+					}
+				}
+			}
+			firstHit, ok0 := memberCell[parts[0].ID]
+			if !ok0 {
+				continue
+			}
+			sameCell := true
+			for _, part := range parts[1:] {
+				h, exists := memberCell[part.ID]
+				if !exists || h.masterIdx != firstHit.masterIdx {
+					sameCell = false
+					break
+				}
+			}
+			if !sameCell {
+				continue
+			}
+			coord := masters[firstHit.masterIdx]
+			cellRT := tbl.Cells[coord.row][coord.col].Content
+			targetApprox := firstHit.offset + parts[0].Start
+			if s, endPos, matched := matchRichTextRange(cellRT, match, targetApprox, caseSensitive); matched {
+				return id, coord.row, coord.col, s, endPos, true
+			}
+		}
+	}
+	return "", 0, 0, 0, 0, false
 }
 
 // locateRichTextMatch 严格校验搜索命中归属的顶层富文本对象并定位其精确码点区间

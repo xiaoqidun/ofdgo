@@ -25,16 +25,21 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
-// 原生AI接口单次响应体、错误体、流式单行上限及非流式默认超时常量
+// 原生AI接口单次响应体、错误体、流式单行上限、空闲超时及批聚合常量
 const (
 	aiMaxFetchBodyBytes   = 8 << 20
 	aiMaxErrorBodyBytes   = 256 << 10
 	aiMaxStreamLineBytes  = 16 << 20
 	aiDefaultFetchTimeout = 90 * time.Second
+	aiStreamIdleTimeout   = 120 * time.Second
+	aiStreamBatchInterval = 16 * time.Millisecond
+	aiStreamBatchLimit    = 64
 )
 
 // aiTransport 复用支持系统代理与长流式响应的原生HTTP传输层
@@ -123,7 +128,7 @@ func (h *host) aiFetch(ctx context.Context, args map[string]any) (map[string]any
 	}, nil
 }
 
-// aiStream 启动原生SSE流式请求并通过ofdgo.intelligence事件逐行推回前端
+// aiStream 启动原生SSE流式请求并通过ofdgo.intelligence事件按背压批聚合推回前端
 // 入参: args 前端请求参数（含唯一流id）
 // 返回: any 启动结果, error 校验错误
 func (h *host) aiStream(args map[string]any) (any, error) {
@@ -164,6 +169,12 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		h.aiMu.Unlock()
 		return v
 	}
+	emitTerminal := func(payload map[string]any) {
+		if isSuperseded() {
+			return
+		}
+		_ = h.emitContext(baseCtx, "ofdgo.intelligence", payload)
+	}
 	go func() {
 		defer func() {
 			cancel()
@@ -175,9 +186,7 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		}()
 		req, reqErr := newAIHTTPRequest(streamCtx, reqArgs)
 		if reqErr != nil {
-			if !isSuperseded() {
-				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": reqErr.Error()})
-			}
+			emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": reqErr.Error()})
 			return
 		}
 		resp, doErr := aiClient.Do(req)
@@ -186,10 +195,10 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 				return
 			}
 			if streamCtx.Err() != nil {
-				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
 				return
 			}
-			h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": doErr.Error()})
+			emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": doErr.Error()})
 			return
 		}
 		defer resp.Body.Close()
@@ -199,42 +208,107 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 				return
 			}
 			if streamCtx.Err() != nil {
-				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
 				return
 			}
-			h.emit("ofdgo.intelligence", map[string]any{
+			ev := map[string]any{
 				"id":      reqArgs.ID,
 				"type":    "error",
 				"status":  resp.StatusCode,
 				"message": strings.TrimSpace(string(rawErr)),
-			})
+			}
+			if retryMS := parseRetryAfterMS(resp.Header.Get("Retry-After")); retryMS > 0 {
+				ev["retryAfterMs"] = retryMS
+			}
+			emitTerminal(ev)
 			return
 		}
+		var idleTimedOut atomic.Bool
+		idleTimer := time.AfterFunc(aiStreamIdleTimeout, func() {
+			idleTimedOut.Store(true)
+			_ = resp.Body.Close()
+			cancel()
+		})
+		defer idleTimer.Stop()
 		reader := bufio.NewReaderSize(resp.Body, 32<<10)
+		pending := make([]string, 0, aiStreamBatchLimit)
+		lastFlush := time.Now()
+		flushLines := func() bool {
+			if len(pending) == 0 {
+				return true
+			}
+			batch := append([]string(nil), pending...)
+			pending = pending[:0]
+			lastFlush = time.Now()
+			if err := h.emitContext(streamCtx, "ofdgo.intelligence", map[string]any{
+				"id":    reqArgs.ID,
+				"type":  "lines",
+				"lines": batch,
+			}); err != nil {
+				return false
+			}
+			return true
+		}
 		for {
 			line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
+			if len(line) > 0 {
+				idleTimer.Reset(aiStreamIdleTimeout)
+			}
 			if isSuperseded() {
 				return
 			}
 			if readErr != nil && streamCtx.Err() != nil {
-				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				if idleTimedOut.Load() {
+					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": "流式响应读取超时"})
+					return
+				}
+				emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
 				return
 			}
 			if len(line) > 0 {
-				trimmed := strings.TrimRight(line, "\r\n")
-				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "line", "line": trimmed})
+				pending = append(pending, strings.TrimRight(line, "\r\n"))
+				if len(pending) >= aiStreamBatchLimit || reader.Buffered() == 0 || time.Since(lastFlush) >= aiStreamBatchInterval {
+					if !flushLines() {
+						if !isSuperseded() && streamCtx.Err() != nil && !idleTimedOut.Load() {
+							emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
+						}
+						return
+					}
+				}
 			}
 			if readErr != nil {
+				if !flushLines() {
+					return
+				}
 				if errors.Is(readErr, io.EOF) {
-					h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "done"})
+					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "done"})
 				} else {
-					h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": readErr.Error()})
+					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": readErr.Error()})
 				}
 				return
 			}
 		}
 	}()
 	return nil, nil
+}
+
+// parseRetryAfterMS 解析HTTP Retry-After响应头并返回限流重试毫秒数（上限60秒）
+// 入参: raw 响应头原文
+// 返回: int 重试毫秒数，无效时为0
+func parseRetryAfterMS(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(s, 64); err == nil && secs > 0 {
+		return int(min(60000.0, secs*1000.0))
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		if d := time.Until(ts); d > 0 {
+			return int(min(int64(60000), d.Milliseconds()))
+		}
+	}
+	return 0
 }
 
 // aiCancel 中止指定标识的在途AI流式HTTP请求
