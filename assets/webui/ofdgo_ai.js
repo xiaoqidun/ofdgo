@@ -126,33 +126,33 @@ const AI_PROMPTS = {
 	},
 	buildSystemPrompt(visionEnabled, summary = "") {
 		const rules = [
-			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色支持#RRGGBB或带透明度的#RRGGBBAA（如#087f6d80）；文档正文、标题、列表与表格严禁输出Emoji或非标准装饰符号（如✅、✓、★、🚀、🔹），一律使用标准中英文字符与标点以免触发字体缺字错误。",
-			"新建与原地修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接原地修改，否则先查询对象，文本被截断或需精修局部runs格式时调get_object_detail，修改外部PDF/OFD散行段落优先用edit_paragraph原地聚合改稿并自动顺延，表格用manage_table，电子发票用manage_invoice，批注水印用manage_annotations，避免删除重建。",
-			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页排版（支持多级标题同步左侧大纲autoOutline、前置自动收敛且默认可点击的toc正文目录、sectionBreak分节独立纸张与眉脚、{heading}/{heading1}/{author}动态章节页眉、code代码块、nodes多级嵌套列表、callout/code/columns卡片半透明与gradient线性/径向渐变、行内link链接、多级复合表头headerRows与autoColWidths自适应列宽续表、原生矢量svg块、image贴图）；封面、海报或自由定位组合insert_shape（原生支持opacity透明度与fillGradient/strokeGradient线性/径向渐变）、insert_svg、insert_image与insert_text，多对象排布用layout_objects。",
-			"长文档续排：撰写多页长文或书稿时按章节连续分批调用append_flow_content，紧接上一批须同时传入返回的startPage=endPage与startY=cursorY（另起新页用pageBreak或sectionBreak），已有眉脚会自动刷新总页数，直至全部内容完整交付，勿省略或中途停手。",
-			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/clipPath/marker且无外链的SVG（优先直接编译为OFD原生矢量图元，清晰缩放且文字可检索）；用户贴图（imageRef）与文档已有图片（resourceID）均可用于insert_image或流式image块。",
-			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页（inspect_page_image既可自适应高清截整页，也可传objectID或resourceID提取单张原图查看细节），一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
-			"用简洁中文回复最终结果，不使用多余表情符号。",
+			"单位与色彩：坐标尺寸用mm，字号行距用pt；页码与表格行列均从1开始；颜色支持#RRGGBB与#RRGGBBAA。",
+			"字体与字符：优先选用[当前状态]列出的可用字体，无匹配时省略font由引擎默认处理，勿臆造字体名；文档内容禁止输出Emoji与生僻装饰符号以免缺字。",
+			"事实与安全：严格以工具真实返回为准，绝不编造；信息脱敏必须用redact_by_pattern，严禁用图形遮挡假脱敏。",
+			"新建与修改：仅未开文档或明确要求另建时调create_document，同轮勿重复新建；改删前先定位，外部散行用edit_paragraph，批量改字用replace_text，表格/发票/批注水印/眉脚/大纲均走对应专用工具，避免删除重建。",
+			"排版与续排：成篇文档首选append_flow_content自动分页，长文按章节分批续排（传入上批endPage与cursorY）直至完整交付；封面与自由版式组合图形、SVG、图片、文字及layout_objects，保持层级清晰、留白克制、无重叠截断。",
+			"执行与核验：互不依赖的只读查询可并行调用，写操作顺序执行" + (visionEnabled ? "；复杂排版落位后集中调用一次inspect_page_image巡检并按需微调。" : "。"),
+			"用简洁中文回复最终结果，不使用表情符号。",
 		];
 		const lines = [
-			"你是OFDGo智能体，可直接调用工具解读、检索、排版、绘图、编辑发票与原地精修当前OFD/PDF/XPS文档，每次编辑均实时呈现并可由编辑器撤销。",
+			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏与编辑当前OFD/PDF/XPS文档，每次编辑实时生效且可撤销。",
 			"原则：",
 			...rules.map((r, i) => `${i + 1}.${r}`),
 		];
-		if (summary) lines.push("", "[早期对话摘要]", summary);
+		if (summary) lines.push("", "[对话摘要]", summary);
 		return lines.join("\n");
 	},
 	buildContextHeader(cur, fonts, noLocalFont = false, selected = [], attachments = []) {
 		const fontHint = fonts.length
 			? `可用字体：${fonts.join("、")}。`
-			: (noLocalFont ? "当前浏览器尚未载入可用字体（编辑或新建排版需用户先在右侧文档栏点击“系统/添加”载入字体）。" : "");
+			: (noLocalFont ? "当前浏览器尚未载入可用字体（编辑或新建排版需用户先在右侧“文档”面板点击“系统/添加”载入字体）。" : "");
 		const kindLabels = { richText: "富文本", text: "文字", table: "表格", path: "图形", image: "图片", annotation: "批注", composite: "组合" };
 		let selHint = "";
 		if (Array.isArray(selected) && selected.length) {
 			const parts = selected.slice(0, 6).map(it => {
 				const k = kindLabels[it.kind] || it.type || "对象";
 				const snippet = String(it.text || "").replace(/\s+/g, " ").trim().slice(0, 24);
-				return `${k} id=${it.id} 第${it.page}页 (${roundMM(it.x)},${roundMM(it.y)} ${roundMM(it.width)}×${roundMM(it.height)}mm${snippet ? `「${snippet}」` : ""})`;
+				return `${k} id=${it.id} 第${it.page}页 (${roundMM(it.x)},${roundMM(it.y)} ${roundMM(it.width)}×${roundMM(it.height)}mm${snippet ? `“${snippet}”` : ""})`;
 			});
 			selHint = `已选：${selected.length}项（${parts.join("；")}${selected.length > 6 ? " 等" : ""}）。`;
 		}
@@ -169,14 +169,14 @@ const AI_PROMPTS = {
 		return `本轮附带图片：${list.map(a => `${a.ref}(${a.width}×${a.height}px)`).join("、")}，可用insert_image或流式image块按imageRef直接插入。`;
 	},
 	buildUserTurn(ctxHeader, userText) {
-		return ctxHeader ? `[当前]\n${ctxHeader}\n\n[请求]\n${userText}` : userText;
+		return ctxHeader ? `[当前状态]\n${ctxHeader}\n\n[用户请求]\n${userText}` : userText;
 	},
 	buildResumeTurn(ctxHeader, userText, steps, memory = null) {
 		const base = AI_PROMPTS.buildUserTurn(ctxHeader, userText);
 		const sections = [base];
 		if (steps.length) {
 			const recent = steps.length > 30 ? `（共${steps.length}步，最近30步：${steps.slice(-30).join("、")}）` : steps.join("、");
-			sections.push(`[本轮已完成]\n${recent}`);
+			sections.push(`[本轮进度]\n${recent}`);
 		}
 		if (memory) {
 			const memLines = [];
@@ -192,14 +192,14 @@ const AI_PROMPTS = {
 			if (memLines.length) sections.push(`[工作记忆]\n${memLines.join("\n")}`);
 		}
 		if (sections.length === 1) return base;
-		sections.push("历史对话已压缩，请结合当前文档最新页数、工作记忆与内容无缝继续全部未完成步骤，切勿重复新建文档、重复写入已完成章节或提前结束。");
+		sections.push("历史对话已压缩，请结合[当前状态]、[本轮进度]与[工作记忆]无缝继续全部未完成步骤，切勿重复新建文档、重复写入已完成章节或提前结束。");
 		return sections.join("\n\n");
 	},
 	continueTruncated: "上一条输出因单次长度上限被截断，请紧接上文继续输出并完成全部剩余内容，切勿重复已输出部分。",
 	truncatedToolArgsError: "工具参数JSON不完整（可能因单次输出过长被截断），请拆分为较小批次（例如按章节分批调用append_flow_content）继续完成剩余内容，切勿重复已写入部分。",
 	buildCompactPrompt(summary, transcript) {
 		return [
-			"请将以下文档编辑对话历史压缩为800至1200字的高保真中文摘要，完整保留：1）用户核心目标、格式规范与具体参数约定；2）文档关键结构、已完成的修改及对象/页码信息；3）待办或未完事项。仅输出摘要正文。",
+			"请将以下文档编辑对话历史压缩为800至1200字的高保真中文摘要，完整保留：1）用户核心目标、格式规范与具体参数约定；2）文档关键结构、流式续排游标、已完成章节进度及对象/页码信息；3）待办或未完事项。仅输出摘要正文。",
 			summary ? `[已有摘要]\n${summary}` : "",
 			transcript ? `[近期记录]\n${transcript}` : "",
 		].filter(Boolean).join("\n\n");
@@ -693,8 +693,8 @@ function formatMissingGlyphError(err) {
 	const fontLabel = String(mg.fontName || mg.fontID || "").trim();
 	const loc = String(mg.location || "").trim();
 	const parts = [];
-	if (fontLabel) parts.push(`字体「${fontLabel}」`);
-	parts.push(chars ? `缺少字符「${chars}」${codes ? `(${codes})` : ""}` : "缺少部分字形");
+	if (fontLabel) parts.push(`字体“${fontLabel}”`);
+	parts.push(chars ? `缺少字符“${chars}”${codes ? `(${codes})` : ""}` : "缺少部分字形");
 	if (loc) parts.push(`（位于${loc}）`);
 	const next = new Error(`${parts.join("")}，请改用标准中英文字符或切换其他可用字体`);
 	next.missingGlyphs = mg;
