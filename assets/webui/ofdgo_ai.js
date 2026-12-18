@@ -3975,10 +3975,10 @@ async function testAIConnection(protocol, profile, signal) {
 		body = { model, input: AI_PROMPTS.testPing };
 	} else if (protocol === "anthropic") {
 		url = `${ep}/messages`;
-		body = { model, max_tokens: 16, messages: [{ role: "user", content: AI_PROMPTS.testPing }] };
+		body = { model, max_tokens: 64, messages: [{ role: "user", content: AI_PROMPTS.testPing }] };
 	} else {
 		url = `${ep}/responses`;
-		body = { model, input: AI_PROMPTS.testPing, store: false, max_output_tokens: 16 };
+		body = { model, input: AI_PROMPTS.testPing, store: false, max_output_tokens: 64 };
 	}
 	const resp = await aiFetch({ url, method: "POST", headers, body: JSON.stringify(body) }, signal);
 	if (!resp.ok) throw new Error(parseAPIError(resp.body, resp.status));
@@ -3996,22 +3996,33 @@ async function completeSimpleText(protocol, profile, prompt, signal) {
 		resp = await aiFetch({ url: `${ep}/interactions`, method: "POST", headers, body: JSON.stringify({ model, input: prompt }) }, signal);
 		if (!resp.ok) return "";
 		const data = JSON.parse(resp.body || "{}");
-		const outputs = Array.isArray(data?.outputs) ? data.outputs : [];
-		return outputs.map(o => o?.text || (Array.isArray(o?.content) ? o.content.map(c => c?.text || "").join("") : "")).join("\n").trim();
+		const items = Array.isArray(data?.steps) ? data.steps : (Array.isArray(data?.outputs) ? data.outputs : []);
+		return items
+			.filter(o => o && o.type !== "thought")
+			.map(o => typeof o.text === "string" ? o.text : (Array.isArray(o.content) ? o.content.filter(c => c && c.type !== "thought" && typeof c.text === "string").map(c => c.text).join("") : ""))
+			.filter(Boolean)
+			.join("\n")
+			.trim();
 	}
 	if (protocol === "anthropic") {
-		resp = await aiFetch({ url: `${ep}/messages`, method: "POST", headers, body: JSON.stringify({ model, max_tokens: 1800, messages: [{ role: "user", content: prompt }] }) }, signal);
+		resp = await aiFetch({ url: `${ep}/messages`, method: "POST", headers, body: JSON.stringify({ model, max_tokens: 4096, messages: [{ role: "user", content: prompt }] }) }, signal);
 		if (!resp.ok) return "";
 		const data = JSON.parse(resp.body || "{}");
 		const blocks = Array.isArray(data?.content) ? data.content : [];
 		return blocks.filter(b => b?.type === "text" && b.text).map(b => b.text).join("\n").trim();
 	}
-	resp = await aiFetch({ url: `${ep}/responses`, method: "POST", headers, body: JSON.stringify({ model, input: prompt, store: false, max_output_tokens: 1800 }) }, signal);
+	resp = await aiFetch({ url: `${ep}/responses`, method: "POST", headers, body: JSON.stringify({ model, input: prompt, store: false, max_output_tokens: 4096 }) }, signal);
 	if (!resp.ok) return "";
 	const data = JSON.parse(resp.body || "{}");
 	if (typeof data?.output_text === "string" && data.output_text.trim()) return data.output_text.trim();
 	const items = Array.isArray(data?.output) ? data.output : [];
-	return items.flatMap(it => Array.isArray(it?.content) ? it.content : []).filter(c => c?.text).map(c => c.text).join("\n").trim();
+	return items
+		.filter(it => it && it.type !== "reasoning")
+		.flatMap(it => Array.isArray(it.content) ? it.content : [])
+		.filter(c => c && c.type !== "reasoning_text" && typeof c.text === "string")
+		.map(c => c.text)
+		.join("\n")
+		.trim();
 }
 
 async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayload, onDelta, signal) {
@@ -4050,10 +4061,26 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 		body: JSON.stringify(body),
 	}, (ev, obj) => {
 		const type = obj.event_type || ev;
-		if (type === "error") throw new Error(obj.error?.message || obj.message || "模型返回错误");
+		if (type === "error" || type === "interaction.failed" || obj.interaction?.status === "failed") {
+			throw new Error(obj.error?.message || obj.interaction?.error?.message || obj.message || "模型返回错误");
+		}
+		if (type === "interaction.cancelled" || obj.interaction?.status === "cancelled") {
+			const err = new Error("模型响应流异常中断");
+			err.incompleteStream = true;
+			throw err;
+		}
 		if (obj.interaction?.id) interactionId = obj.interaction.id;
-		if (obj.interaction?.status === "incomplete" || obj.finish_reason === "MAX_TOKENS") truncated = true;
-		if (type === "interaction.complete" || obj.finish_reason) streamCompleted = true;
+		const status = obj.interaction?.status;
+		if (type === "interaction.incomplete" || status === "incomplete" || obj.finish_reason === "MAX_TOKENS") truncated = true;
+		if (
+			type === "interaction.completed"
+			|| type === "interaction.complete"
+			|| type === "interaction.incomplete"
+			|| obj.finish_reason
+			|| status === "completed"
+			|| status === "requires_action"
+			|| status === "incomplete"
+		) streamCompleted = true;
 		const u = obj.interaction?.usage;
 		if (u && typeof u === "object") {
 			const inTok = (Number(u.total_input_tokens) || 0) || (Number(u.total_cached_tokens) || 0);
@@ -4108,9 +4135,12 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			}
 			return;
 		}
-		if (type === "interaction.complete" && Array.isArray(obj.interaction?.outputs)) {
+		if (type === "interaction.completed" || type === "interaction.complete" || type === "interaction.incomplete") {
+			const finalItems = Array.isArray(obj.interaction?.steps)
+				? obj.interaction.steps
+				: (Array.isArray(obj.interaction?.outputs) ? obj.interaction.outputs : []);
 			const seenCalls = new Set(toolCalls.map(c => c.id));
-			for (const out of obj.interaction.outputs) {
+			for (const out of finalItems) {
 				if (!out || typeof out !== "object") continue;
 				if (out.type === "function_call") {
 					const cid = out.call_id || out.id || String(toolCalls.length);
@@ -4123,9 +4153,14 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 						}
 						toolCalls.push({ id: cid, name: out.name || "", args: parsedArgs, parseError });
 					}
-				} else if (out.type === "text" && typeof out.text === "string" && !text) {
-					text = out.text;
-					emitDelta({ type: "text", text: out.text });
+				} else if ((out.type === "model_output" || out.type === "text") && !text) {
+					const outText = typeof out.text === "string"
+						? out.text
+						: (Array.isArray(out.content) ? out.content.filter(c => c && c.type !== "thought" && typeof c.text === "string").map(c => c.text).join("") : "");
+					if (outText) {
+						text = outText;
+						emitDelta({ type: "text", text: outText });
+					}
 				}
 			}
 		}
@@ -4185,6 +4220,11 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 		const type = obj.type || ev;
 		if (type === "error" || type === "response.failed") {
 			throw new Error(obj.error?.message || obj.response?.error?.message || obj.message || "模型请求失败");
+		}
+		if (type === "response.cancelled" || obj.response?.status === "cancelled") {
+			const err = new Error("模型响应流异常中断");
+			err.incompleteStream = true;
+			throw err;
 		}
 		if (type === "response.output_text.delta" && typeof obj.delta === "string") {
 			text += obj.delta;
@@ -4280,6 +4320,7 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 	let cacheReadIn = 0;
 	let cacheCreateIn = 0;
 	let outputTokens = 0;
+	let thoughtTokens = 0;
 	let truncated = false;
 	let streamCompleted = false;
 	let hasStopReason = false;
@@ -4297,10 +4338,12 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 		const crTok = Number(u.cache_read_input_tokens) || 0;
 		const ccTok = Number(u.cache_creation_input_tokens) || 0;
 		const oTok = Number(u.output_tokens) || 0;
+		const tTok = Number(u.output_tokens_details?.thinking_tokens) || Number(u.thinking_tokens) || 0;
 		if (iTok > 0) baseIn = iTok;
 		if (crTok > 0) cacheReadIn = crTok;
 		if (ccTok > 0) cacheCreateIn = ccTok;
 		if (oTok > 0) outputTokens = oTok;
+		if (tTok > 0) thoughtTokens = tTok;
 	};
 	await runSSEStream({
 		url: `${ep}/messages`,
@@ -4386,7 +4429,7 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 	if (assistantContent.length) {
 		session.anthropicMessages.push({ role: "assistant", content: assistantContent });
 	}
-	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens: 0, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
+	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
 }
 
 function isRealUserTurnItem(item) {
