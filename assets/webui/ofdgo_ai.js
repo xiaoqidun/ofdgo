@@ -4130,6 +4130,8 @@ class AssistantController {
 		this.tabStates.set(this.currentTabId, this.newTabState());
 		this.cachedModels = loadCachedModels();
 		this.draggingAttRef = "";
+		this.metricsHovered = false;
+		this.metricsTip = null;
 		this.bindPanel();
 	}
 
@@ -4389,11 +4391,51 @@ class AssistantController {
 		}
 	}
 
+	ensureMetricsTip() {
+		if (!this.metricsTip) {
+			const tip = document.createElement("div");
+			tip.className = "assistant-metrics-tip";
+			tip.setAttribute("role", "tooltip");
+			tip.hidden = true;
+			document.body.append(tip);
+			this.metricsTip = tip;
+		}
+		return this.metricsTip;
+	}
+
+	hideMetricsTip() {
+		if (this.metricsTip) this.metricsTip.hidden = true;
+	}
+
+	syncMetricsTip(ts = this.getTabState()) {
+		const el = this.options.metrics;
+		const text = ts?.metricsTitle || "";
+		if (!el || el.hidden || !text || (!this.metricsHovered && !el.matches(":hover")) || this.options.panel?.hidden) {
+			this.hideMetricsTip();
+			return;
+		}
+		const tip = this.ensureMetricsTip();
+		tip.textContent = text;
+		tip.hidden = false;
+		const rect = el.getBoundingClientRect();
+		if (!rect.width || !rect.height) {
+			tip.hidden = true;
+			return;
+		}
+		const tipW = tip.offsetWidth;
+		const tipH = tip.offsetHeight;
+		const left = Math.max(8, Math.min(window.innerWidth - tipW - 8, Math.round(rect.right - tipW)));
+		const top = rect.top - tipH - 6 >= 8 ? Math.round(rect.top - tipH - 6) : Math.round(rect.bottom + 6);
+		tip.style.left = `${left}px`;
+		tip.style.top = `${top}px`;
+	}
+
 	paintStateMetrics(ts) {
 		const el = this.options.metrics;
 		el.textContent = ts.metricsText;
-		el.title = ts.metricsTitle;
+		el.removeAttribute("title");
 		el.hidden = !ts.metricsText;
+		this.syncMetricsTip(ts);
 	}
 
 	setStateMetrics(ts, text, title = "") {
@@ -4434,6 +4476,10 @@ class AssistantController {
 		tabActions.hidden = !showAssistant;
 		infoContent.hidden = showAssistant;
 		panel.hidden = !showAssistant;
+		if (!showAssistant) {
+			this.metricsHovered = false;
+			this.hideMetricsTip();
+		}
 	}
 
 	setActiveTab(tab) {
@@ -4589,6 +4635,22 @@ class AssistantController {
 			if (this.running) this.stop();
 			this.resetConversation();
 		});
+		const metrics = this.options.metrics;
+		if (metrics) {
+			metrics.addEventListener("pointerenter", () => {
+				this.metricsHovered = true;
+				this.syncMetricsTip();
+			});
+			metrics.addEventListener("pointerleave", () => {
+				this.metricsHovered = false;
+				this.hideMetricsTip();
+			});
+			window.addEventListener("blur", () => {
+				this.metricsHovered = false;
+				this.hideMetricsTip();
+			});
+			window.addEventListener("resize", () => this.syncMetricsTip());
+		}
 		this.syncRunningUI();
 	}
 

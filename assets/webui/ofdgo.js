@@ -18582,6 +18582,7 @@ function createOutlineList(outlines, path = [], collapseDeep = false) {
 		}
 	};
 	walk(outlines || [], path, path.length);
+	outlineVirtualHost.dataset.flat = String(!(outlines || []).some(item => item.children?.length));
 	const top = state.outlineView?.top ?? state.navigationScroll.get(el.outlinesTab) ?? 0;
 	const view = { items, collapseDeep, editing: state.editing, top };
 	state.outlineView = view;
@@ -18656,7 +18657,7 @@ async function handleOutlineClick(event) {
 		outlineList.measure();
 		return;
 	}
-	const link = event.target.closest("button.outline-link");
+	const link = row.querySelector("button.outline-link");
 	if (!link) return;
 	event.preventDefault();
 	const tab = documentTab();
