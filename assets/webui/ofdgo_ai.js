@@ -1816,7 +1816,7 @@ const AI_TOOLS = [
 		parameters: {
 			type: "object",
 			properties: {
-				title: { type: "string" },
+				title: { type: "string", description: "简洁文档标题，同步用作默认文件名" },
 				width: { type: "number", description: "宽mm，默认210" },
 				height: { type: "number", description: "高mm，默认297" },
 			},
@@ -2046,7 +2046,7 @@ const AI_TOOLS = [
 			required: ["blocks"],
 		},
 		async run(ctx, args) {
-			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
+			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
 			const baseFont = await ctx.resolveFont(args.font || "");
 			if (!nativeHost && !baseFont.fontID && !baseFont.bytes) throw new Error("请先在文档栏点击系统或添加字体");
@@ -2445,7 +2445,7 @@ const AI_TOOLS = [
 			required: ["svg", "x", "y"],
 		},
 		async run(ctx, args) {
-			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
+			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
@@ -2499,7 +2499,7 @@ const AI_TOOLS = [
 			required: ["x", "y"],
 		},
 		async run(ctx, args) {
-			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
+			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
@@ -2757,7 +2757,7 @@ const AI_TOOLS = [
 			required: ["shape", "x", "y", "w", "h"],
 		},
 		async run(ctx, args) {
-			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
+			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
@@ -6750,13 +6750,16 @@ export function createAssistantFeature(api) {
 	};
 	const createBlankDocument = async (title, width, height, fromTab = null, onTabReady = null) => {
 		const w = Number.isFinite(width) && width > 20 ? width : 210, h = Number.isFinite(height) && height > 20 ? height : 297;
-		const docTitle = String(title || "未命名").trim() || "未命名";
+		const rawTitle = String(title || "").replace(/\s+/g, " ").trim();
+		const docTitle = rawTitle || "OFDGo";
 		const target = await openTargetTab(fromTab || api.getTab());
 		if (onTabReady && target && target !== fromTab) onTabReady(target);
 		await api.ensureEngine(target);
 		const doc = await api.callTab(target, "ofdgoCreateDocument", docTitle, w, h, target.state.renderAnnotations);
 		if (!target.closed) {
-			const safeBase = docTitle.replace(/[\\/:*?"<>|]+/g, "_").replace(/\.ofd$/i, "") || "未命名";
+			const safeBase = rawTitle && rawTitle !== "未命名"
+				? rawTitle.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").replace(/\.ofd$/i, "").replace(/^[.\s_]+|[.\s_]+$/g, "").slice(0, 32).trim() || "OFDGo"
+				: "OFDGo";
 			Object.assign(target.state, { fileName: `${safeBase}.ofd`, editing: true, editorInfo: api.editorInfo(doc), dirty: true, doc });
 			if (isTabForeground(target)) await api.mountCreated(target, doc);
 			else { api.clearCaches(target.state); await api.refreshTab(target); }

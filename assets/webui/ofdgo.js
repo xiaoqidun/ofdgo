@@ -470,7 +470,7 @@ function createDocumentState() {
 		sourceHandle: null,
 		sourceFormat: "",
 		sourceComplete: false,
-		fileName: "ofdgo.ofd",
+		fileName: "OFDGo.ofd",
 		openSeq: 0,
 		sessionSeq: 0,
 		pageSeq: 0,
@@ -10339,7 +10339,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.saveHandle = format === "ofd" && !remote ? handle || null : null;
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
 		tab.state.conversionWarnings = [];
-		tab.state.fileName = (name || "ofdgo.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
+		tab.state.fileName = (name || "OFDGo.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
 		if (remote && !/\.ofd$/i.test(tab.state.fileName)) tab.state.fileName += ".ofd";
 		tab.state.doc = doc;
 		tab.state.pageIndex = remote?.pageIndex || 0;
@@ -20843,8 +20843,8 @@ function downloadBytes(bytes, mime, name) {
 }
 
 function baseFileName() {
-	const base = (state.fileName || state.doc?.title || "ofdgo").replace(/\.[^.]+$/, "");
-	return base.replace(/[\\/:*?"<>|]+/g, "_").trim() || "ofdgo";
+	const base = (state.fileName || state.doc?.title || "OFDGo").replace(/\.[^.]+$/, "");
+	return base.replace(/[\\/:*?"<>|]+/g, "_").trim() || "OFDGo";
 }
 
 function pageFileName(extension) {
