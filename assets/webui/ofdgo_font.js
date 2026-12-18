@@ -1,5 +1,13 @@
 import { bindDropdownPointer, positionDropdown } from "./ofdgo_util.js";
 
+export const DEFAULT_FONT_FAMILIES = [
+	["DengXian", "等线"],
+	["Microsoft YaHei", "微软雅黑"],
+	["PingFang SC", "苹方-简", "苹方 简体"],
+	["Noto Sans SC", "Noto Sans CJK SC"],
+	["Source Han Sans SC", "Source Han Sans CN", "思源黑体", "思源黑体 CN"],
+];
+
 const DATABASE = "ofdgo";
 const DATABASE_VERSION = 2;
 const FACE_META_STORE = "faceMeta";
@@ -677,6 +685,8 @@ export class FontManager {
 		this._blobCacheBytes = 0;
 		this._blobPending = new Map();
 		this._faceMetaCache = null;
+		this._fileFacesPending = new Map();
+		this._wasmInspectQueue = Promise.resolve();
 		this.onPermissionChange = onPermissionChange;
 		this.channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(DATABASE) : null;
 		if (this.channel) {
@@ -1004,47 +1014,117 @@ export class FontManager {
 		this._localEntriesCache = null;
 	}
 
-	async loadFaces(inspect, current = () => true) {
-		const concurrency = Math.min(6, Math.max(4, navigator.hardwareConcurrency || 4));
-		const pendingUsers = this.userFonts.filter(font => font.enabled && !font.faces);
-		if (pendingUsers.length && current()) {
-			let userCursor = 0;
-			const userWorkers = Math.min(concurrency, pendingUsers.length);
-			await Promise.all(Array.from({ length: userWorkers }, async () => {
-				while (current()) {
-					const idx = userCursor++;
-					if (idx >= pendingUsers.length) break;
-					const file = pendingUsers[idx];
-					if (!file.enabled || file.faces) continue;
-					try {
-						let faces = null;
-						if (file.data instanceof Blob) faces = await probeSFNTFacesFromBlob(file.data);
-						if (!current()) return;
-						if (!faces) faces = await inspect(await this.read(file), false);
-						if (!current()) return;
-						file.faces = faces;
-					} catch {
-						if (!current()) return;
-						file.faces = [];
-					}
-				}
-			}));
+	_enqueueWASMInspect(task) {
+		const run = this._wasmInspectQueue.then(task, task);
+		this._wasmInspectQueue = run.then(() => {}, () => {});
+		return run;
+	}
+
+	async loadFileFaces(file, inspect = null, current = () => true, metaCache = null, persist = true) {
+		if (!file || !file.enabled) return null;
+		if (file.faces) return file.faces;
+		const cache = metaCache || await this.loadFaceMetaCache();
+		if (!current()) return null;
+		const metaKey = userFaceMetaKey(file);
+		const cached = metaKey ? cache.get(metaKey) : null;
+		if (cached && Array.isArray(cached.faces) && cached.faces.length) {
+			file.faces = cached.faces;
+			return file.faces;
 		}
-		const pending = this.catalog.filter(font => font.blob && !font.menuFamily && !font.metadataFailed);
-		if (!pending.length || !current()) return;
+		const pendingKey = metaKey || file.id || file;
+		let pending = this._fileFacesPending.get(pendingKey);
+		if (!pending) {
+			pending = (async () => {
+				try {
+					let faces = await probeSFNTFaces(file.data);
+					if (!current()) return null;
+					if (!faces && typeof inspect === "function") {
+						faces = await this._enqueueWASMInspect(async () => {
+							if (!current()) return null;
+							return inspect(await this.read(file), false);
+						});
+					}
+					if (!current()) return null;
+					if (Array.isArray(faces) && faces.length) {
+						file.faces = faces;
+						if (metaKey) {
+							const record = { key: metaKey, faces };
+							cache.set(metaKey, record);
+							if (persist) this.saveFaceMetaEntries([record]);
+						}
+						return faces;
+					}
+					if (typeof inspect === "function") {
+						file.faces = [];
+						return [];
+					}
+					return null;
+				} catch {
+					if (current() && typeof inspect === "function") file.faces = [];
+					return null;
+				}
+			})().finally(() => {
+				if (this._fileFacesPending.get(pendingKey) === pending) this._fileFacesPending.delete(pendingKey);
+			});
+			this._fileFacesPending.set(pendingKey, pending);
+		}
+		return pending;
+	}
+
+	async loadFaces(inspect, current = () => true) {
+		const concurrency = Math.min(4, Math.max(2, navigator.hardwareConcurrency || 4));
+		const pendingUsers = this.userFonts.filter(font => font.enabled && !font.faces);
+		const pendingCatalog = this.catalog.filter(font => font.blob && !font.menuFamily && !font.metadataFailed);
+		if (!pendingUsers.length && !pendingCatalog.length || !current()) return;
 		const metaCache = await this.loadFaceMetaCache();
 		if (!current()) return;
+		if (pendingUsers.length && current()) {
+			const uncachedUsers = [];
+			for (let i = 0; i < pendingUsers.length; i++) {
+				const file = pendingUsers[i];
+				if (!file.enabled || file.faces) continue;
+				const metaKey = userFaceMetaKey(file);
+				const cached = metaKey ? metaCache.get(metaKey) : null;
+				if (cached && Array.isArray(cached.faces) && cached.faces.length) {
+					file.faces = cached.faces;
+				} else {
+					uncachedUsers.push(file);
+				}
+			}
+			if (uncachedUsers.length && current()) {
+				const newUserMeta = [];
+				let userCursor = 0;
+				const userWorkers = Math.min(concurrency, uncachedUsers.length);
+				await Promise.all(Array.from({ length: userWorkers }, async () => {
+					while (current()) {
+						const idx = userCursor++;
+						if (idx >= uncachedUsers.length) break;
+						const file = uncachedUsers[idx];
+						if (!file.enabled || file.faces) continue;
+						const metaKey = userFaceMetaKey(file);
+						const hadKey = metaKey && metaCache.has(metaKey);
+						const faces = await this.loadFileFaces(file, inspect, current, metaCache, false);
+						if (!current()) return;
+						if (metaKey && !hadKey && Array.isArray(faces) && faces.length) {
+							newUserMeta.push({ key: metaKey, faces });
+						}
+					}
+				}));
+				if (newUserMeta.length) this.saveFaceMetaEntries(newUserMeta);
+			}
+		}
+		if (!pendingCatalog.length || !current()) return;
 		const newMeta = [];
 		let dirtyCount = 0;
 		let cursor = 0;
-		const workerCount = Math.min(concurrency, pending.length);
+		const workerCount = Math.min(concurrency, pendingCatalog.length);
 		this.loadingFaces = true;
 		try {
 			await Promise.all(Array.from({ length: workerCount }, async () => {
 				while (current()) {
 					const idx = cursor++;
-					if (idx >= pending.length) break;
-					const font = pending[idx];
+					if (idx >= pendingCatalog.length) break;
+					const font = pendingCatalog[idx];
 					try {
 						const blob = await this.readBlob(font);
 						if (!current()) break;
@@ -1062,10 +1142,15 @@ export class FontManager {
 							});
 							dirtyCount++;
 						} else {
-							let faces = blob instanceof Blob ? await probeSFNTFacesFromBlob(blob) : null;
+							let faces = blob instanceof Blob ? await probeSFNTFaces(blob) : null;
 							if (!current()) break;
-							if (!faces) faces = await inspect(await this.read(font), false);
-							if (!current()) break;
+							if (!faces) {
+								faces = await this._enqueueWASMInspect(async () => {
+									if (!current()) return null;
+									return inspect(await this.read(font), false);
+								});
+							}
+							if (!current() || !faces) break;
 							const psLower = font.postscriptName?.toLocaleLowerCase();
 							const fullLower = font.fullName?.toLocaleLowerCase();
 							const face = faces.find(item => item.postscriptName === font.postscriptName)
@@ -1112,8 +1197,7 @@ export class FontManager {
 	async defaultFont(order, inspect, current = () => true) {
 		const fonts = this.editorFonts().filter(font => !font.disabled);
 		if (!fonts.length) return;
-		const families = [["DengXian", "等线"], ["Microsoft YaHei", "微软雅黑"], ["PingFang SC", "苹方-简", "苹方 简体"],
-			["Noto Sans SC", "Noto Sans CJK SC"], ["Source Han Sans SC", "Source Han Sans CN", "思源黑体", "思源黑体 CN"]];
+		const families = DEFAULT_FONT_FAMILIES;
 		const sample = "中文汉字编辑水印，。！？";
 		if (this.host && typeof this.host.defaultFont === "function" && !this.userFonts.some(font => font.enabled) && this.catalog.length) {
 			try {
@@ -1398,6 +1482,10 @@ function faceMetaKey(font, size) {
 	return `${font.postscriptName || ""}\0${font.style || ""}\0${size}`;
 }
 
+function userFaceMetaKey(file) {
+	return file?.checksum ? `user:${file.checksum}` : "";
+}
+
 function decodeMacRoman(bytes) {
 	let out = "";
 	for (let i = 0; i < bytes.length; i++) {
@@ -1561,16 +1649,34 @@ async function buildTableFaceInfo(tables, index, platform = 3, language = 0x0804
 	};
 }
 
-async function probeSFNTFacesFromBlob(blob) {
-	if (!(blob instanceof Blob) || blob.size < 12) return null;
+async function probeSFNTFaces(source) {
+	let fileSize = 0;
+	let headBytes = null;
+	let rawBytes = null;
 	try {
-		const fileSize = blob.size;
-		const headBytes = new Uint8Array(await blob.slice(0, Math.min(fileSize, SFNT_HEAD_PREFETCH)).arrayBuffer());
+		if (source instanceof Blob) {
+			fileSize = source.size;
+			if (fileSize < 12) return null;
+			headBytes = new Uint8Array(await source.slice(0, Math.min(fileSize, SFNT_HEAD_PREFETCH)).arrayBuffer());
+		} else if (ArrayBuffer.isView(source)) {
+			rawBytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+			fileSize = rawBytes.byteLength;
+			if (fileSize < 12) return null;
+			headBytes = rawBytes;
+		} else if (source instanceof ArrayBuffer) {
+			rawBytes = new Uint8Array(source);
+			fileSize = rawBytes.byteLength;
+			if (fileSize < 12) return null;
+			headBytes = rawBytes;
+		} else {
+			return null;
+		}
 		if (headBytes.byteLength < 12) return null;
 		const readRange = async (offset, length) => {
 			if (offset < 0 || length < 0 || offset + length > fileSize) return null;
+			if (rawBytes) return rawBytes.subarray(offset, offset + length);
 			if (offset + length <= headBytes.byteLength) return headBytes.subarray(offset, offset + length);
-			const buf = await blob.slice(offset, offset + length).arrayBuffer();
+			const buf = await source.slice(offset, offset + length).arrayBuffer();
 			return buf.byteLength === length ? new Uint8Array(buf) : null;
 		};
 		const headView = new DataView(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength);

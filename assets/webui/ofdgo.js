@@ -8037,6 +8037,13 @@ function editorFonts(item) {
 	return [...embedded.values(), ...fonts];
 }
 
+function inspectEditorFont(tab) {
+	return (data, transferable) => {
+		const transfer = !nativeHost && transferable && ArrayBuffer.isView(data) && data.byteLength ? [data.buffer] : undefined;
+		return callTabWASM(tab, "ofdgoFontFaces", data, wasmCallOptions({ priority: 8, background: true, transfer }));
+	};
+}
+
 async function loadEditorFonts(requestPermission = true, tab = documentTab(), waitPending = false) {
 	const target = tab.state;
 	const tasks = waitPending ? [target.fontCatalogLoading, target.fontFacesLoading].filter(Boolean) : [];
@@ -8060,10 +8067,7 @@ async function loadEditorFonts(requestPermission = true, tab = documentTab(), wa
 		const current = () => !tab.closed && !target.wasmExited && target.wasmSeq === wasmSeq;
 		target.fontFacesLoading = (async () => {
 			try {
-				await fontManager.loadFaces((data, transferable) => {
-					const transfer = !nativeHost && transferable && ArrayBuffer.isView(data) && data.byteLength ? [data.buffer] : undefined;
-					return callTabWASM(tab, "ofdgoFontFaces", data, wasmCallOptions({ priority: 8, background: true, transfer }));
-				}, current);
+				await fontManager.loadFaces(inspectEditorFont(tab), current);
 				refreshEditorFonts();
 			} finally {
 				target.fontFacesLoading = false;
@@ -22124,8 +22128,12 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 function mountAssistantFeature() {
 	return createAssistantFeature({
 		pageView, canvasEditor, editButton: el.editButton, mmToPx: MM_TO_PX,
-		getState: () => state, getTab: documentTab, initFont: initializeTextFont, updateFonts: updateTextFonts, readFont: readTextFont,
-		editorFonts: () => editorFonts(null), loadFonts: req => loadEditorFonts(Boolean(req), documentTab(), true),
+		getState: () => state, getTab: documentTab, readFont: readTextFont,
+		editorFonts: () => editorFonts(null),
+		queryFonts: () => fontManager.canReadLocal() && !fontManager.catalogLoaded && fontManager.permission !== "denied"
+			? fontManager.queryLocal().then(() => { refreshEditorFonts(); void loadEditorFonts(false, documentTab()); }).catch(() => {}) : Promise.resolve(),
+		warmFonts: () => { void loadEditorFonts(false, documentTab()).catch(() => {}); },
+		probeFont: (file, tab = documentTab()) => fontManager.loadFileFaces(file, tab.state.ready ? inspectEditorFont(tab) : null),
 		ensureEngine: ensureTabEngine, callTab: callTabWASM,
 		callWASM: (n, ...a) => callTabWASM(documentTab(), n, ...a, wasmCallOptions({ silent: true })),
 		changeDocument: (n, ...a) => changeDocument(n, null, ...a),

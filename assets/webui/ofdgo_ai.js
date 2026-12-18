@@ -1,4 +1,5 @@
 import { aiFetch, aiStream, nativeHost } from "./ofdgo_host.js";
+import { DEFAULT_FONT_FAMILIES } from "./ofdgo_font.js";
 
 const MODELS_KEY = "ofdgo.intelligence.models";
 const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1";
@@ -52,34 +53,26 @@ const AI_PRESETS = [
 	{ id: "deepseek-anthropic", label: "DeepSeek (Anthropic)", protocol: "anthropic", endpoint: "https://api.deepseek.com/anthropic/v1" },
 ];
 
-const FONT_ALIASES = [
-	["方正小标宋简体", "方正小标宋", "小标宋简体", "小标宋", "fzxbsjw", "fzxbsjt", "fzxiaobiaosongb05s", "fzxiaobiaosong"],
-	["仿宋_gb2312", "仿宋gb2312", "仿宋", "fangsonggb2312", "fangsong", "stfangsong", "fzfangsong"],
-	["楷体_gb2312", "楷体gb2312", "楷体", "kaitigb2312", "kaiti", "stkaiti", "kaitisc", "fzkai", "biaokai"],
-	["黑体", "simhei", "heiti", "stheiti", "heitisc", "fzhei", "pingfangsc", "pingfang", "苹方"],
-	["宋体", "simsun", "nsimsun", "songti", "stsong", "songtisc", "新宋体", "中易宋体"],
-	["微软雅黑", "microsoftyahei", "microsoftyaheiui", "msyh", "雅黑"],
-	["等线", "dengxian"],
-	["思源黑体", "notosanssc", "notosanscjksc", "sourcehansanssc", "sourcehansanscn", "sourcehansans"],
-	["思源宋体", "notoserifsc", "notoserifcjksc", "sourcehanserifsc", "sourcehanserifcn", "sourcehanserif"],
-	["隶书", "lisu", "simli"],
-	["幼圆", "youyuan"],
-	["华文行楷", "stxingkai"],
-	["华文新魏", "stxinwei"],
-	["华文中宋", "stzhongsong"],
+const FONT_GROUPS = [
+	{ id: "dengxian", label: "等线", aliases: ["等线", "dengxian", "deng"], fallback: ["yahei", "pingfang", "notosans", "heiti"] },
+	{ id: "yahei", label: "微软雅黑", aliases: ["微软雅黑", "microsoftyahei", "microsoftyaheiui", "msyh", "雅黑"], fallback: ["dengxian", "pingfang", "notosans", "heiti"] },
+	{ id: "pingfang", label: "苹方", aliases: ["苹方", "苹方简", "苹方简体", "pingfangsc", "pingfang"], fallback: ["notosans", "yahei", "dengxian", "heiti"] },
+	{ id: "notosans", label: "思源黑体", aliases: ["思源黑体", "思源黑体cn", "notosanssc", "notosanscjksc", "sourcehansanssc", "sourcehansanscn", "sourcehansans"], fallback: ["pingfang", "yahei", "dengxian", "heiti"] },
+	{ id: "heiti", label: "黑体", aliases: ["黑体", "simhei", "heiti", "stheiti", "heitisc", "fzhei"], fallback: ["yahei", "pingfang", "notosans", "dengxian"] },
+	{ id: "songti", label: "宋体", aliases: ["宋体", "simsun", "nsimsun", "songti", "stsong", "songtisc", "新宋体", "中易宋体"], fallback: ["notoserif", "fangsong", "dengxian"] },
+	{ id: "notoserif", label: "思源宋体", aliases: ["思源宋体", "notoserifsc", "notoserifcjksc", "sourcehanserifsc", "sourcehanserifcn", "sourcehanserif"], fallback: ["songti", "fangsong", "dengxian"] },
+	{ id: "fangsong", label: "仿宋", aliases: ["仿宋gb2312", "仿宋", "simfang", "fangsonggb2312", "fangsong", "stfangsong", "fzfangsong"], fallback: ["songti", "notoserif", "kaiti", "dengxian"] },
+	{ id: "kaiti", label: "楷体", aliases: ["楷体gb2312", "楷体", "simkai", "kaitigb2312", "kaiti", "stkaiti", "kaitisc", "fzkai", "biaokai"], fallback: ["fangsong", "songti", "notoserif", "dengxian"] },
+	{ id: "xiaobiaosong", label: "方正小标宋简体", aliases: ["方正小标宋简体", "方正小标宋", "小标宋简体", "小标宋", "fzxbsjw", "fzxbsjt", "fzxiaobiaosongb05s", "fzxiaobiaosong"], fallback: ["zhongsong", "songti", "notoserif", "yahei", "dengxian"] },
+	{ id: "zhongsong", label: "华文中宋", aliases: ["华文中宋", "stzhongsong"], fallback: ["songti", "notoserif", "dengxian"] },
+	{ id: "lisu", label: "隶书", aliases: ["隶书", "lisu", "simli"], fallback: ["kaiti", "songti"] },
+	{ id: "youyuan", label: "幼圆", aliases: ["幼圆", "youyuan"], fallback: ["yahei", "dengxian"] },
+	{ id: "xingkai", label: "华文行楷", aliases: ["华文行楷", "stxingkai"], fallback: ["kaiti", "fangsong"] },
+	{ id: "xinwei", label: "华文新魏", aliases: ["华文新魏", "stxinwei"], fallback: ["zhongsong", "songti"] },
 ];
 
-const FONT_FALLBACK_GROUPS = [
-	[0, 4, 8, 5, 6],
-	[1, 4, 8, 2, 6],
-	[2, 1, 4, 8, 6],
-	[3, 5, 7, 6],
-	[4, 8, 1, 6],
-	[5, 3, 7, 6],
-	[6, 5, 7, 3],
-	[7, 5, 3, 6],
-	[8, 4, 1, 6],
-];
+const FONT_GROUP_MAP = new Map(FONT_GROUPS.map(g => [g.id, g]));
+const FALLBACK_CHINESE_FONTS = ["黑体", "宋体", "仿宋", "楷体"];
 
 const AI_PROMPTS = {
 	testPing: "Say OK",
@@ -161,22 +154,60 @@ function clampPage(raw, total, fallback = 1) {
 }
 
 function normFontKey(name) {
-	return String(name || "").toLowerCase().replace(/[\s_-]+/g, "");
+	return String(name || "").replace(/\.(?:ttf|otf|ttc|otc)$/i, "").toLowerCase().replace(/[\s_-]+/g, "");
 }
 
 function fontChoiceKeys(f) {
 	return [
 		f.menuFamily, f.fullName, f.name, f.family, f.fontName, f.postscriptName,
 		...(Array.isArray(f.names) ? f.names : []),
-		f.id?.startsWith("embedded:") ? f.id.slice(9) : "",
+		typeof f.id === "string" && f.id.startsWith("embedded:") ? f.id.slice(9) : "",
 	].map(normFontKey).filter(Boolean);
 }
 
-function fontChoiceLabel(f) {
-	return String(f?.menuFamily || f?.fullName || f?.name || f?.family || "").trim();
+function findFontGroup(q) {
+	if (!q) return null;
+	for (const g of FONT_GROUPS) {
+		if (g.aliases.some(a => normFontKey(a) === q)) return g;
+	}
+	let best = null;
+	let bestLen = 0;
+	for (const g of FONT_GROUPS) {
+		for (const a of g.aliases) {
+			const ak = normFontKey(a);
+			if ((ak.length >= 6 || /[\u4e00-\u9fff]/.test(ak)) && ak.length > bestLen && q.includes(ak)) {
+				best = g;
+				bestLen = ak.length;
+			}
+		}
+	}
+	return best;
 }
 
-function findFontChoice(fonts, requested) {
+function fontChoiceLabel(f) {
+	const rich = String(f?.menuFamily || f?.fullName || f?.family || "").trim();
+	if (rich) return rich;
+	const raw = String(f?.name || "").trim().replace(/\.(?:ttf|otf|ttc|otc)$/i, "");
+	if (!raw) return "";
+	const key = normFontKey(raw);
+	const exact = FONT_GROUPS.find(g => g.aliases.some(a => normFontKey(a) === key));
+	return exact ? exact.label : raw;
+}
+
+function raceAbort(promise, signal) {
+	if (!signal) return promise;
+	if (signal.aborted) return Promise.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+	return new Promise((resolve, reject) => {
+		const onAbort = () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+		signal.addEventListener("abort", onAbort, { once: true });
+		Promise.resolve(promise).then(
+			val => { signal.removeEventListener("abort", onAbort); resolve(val); },
+			err => { signal.removeEventListener("abort", onAbort); reject(err); }
+		);
+	});
+}
+
+function findFontChoice(fonts, requested, allowFallback = true) {
 	const enabled = (fonts || []).filter(f => f && !f.disabled);
 	if (!enabled.length) return null;
 	const q = normFontKey(requested);
@@ -185,13 +216,13 @@ function findFontChoice(fonts, requested) {
 		...enabled.filter(f => !f.bold && !f.italic),
 		...enabled.filter(f => f.bold || f.italic),
 	];
-	const matchAliases = group => {
-		for (const alias of group) {
+	const matchAliases = aliases => {
+		for (const alias of aliases) {
 			const ak = normFontKey(alias);
 			const exact = ordered.find(f => fontChoiceKeys(f).includes(ak));
 			if (exact) return exact;
 		}
-		for (const alias of group) {
+		for (const alias of aliases) {
 			const ak = normFontKey(alias);
 			const partial = ordered.find(f => fontChoiceKeys(f).some(k => k.includes(ak)));
 			if (partial) return partial;
@@ -201,20 +232,19 @@ function findFontChoice(fonts, requested) {
 	for (const f of ordered) {
 		if (fontChoiceKeys(f).includes(q)) return f;
 	}
-	const groupIdx = FONT_ALIASES.findIndex(g => g.some(a => normFontKey(a) === q || q.includes(normFontKey(a))));
-	if (groupIdx >= 0) {
-		const hit = matchAliases(FONT_ALIASES[groupIdx]);
+	const group = findFontGroup(q);
+	if (group) {
+		const hit = matchAliases(group.aliases);
 		if (hit) return hit;
 	}
 	const partial = ordered.find(f => fontChoiceKeys(f).some(k => k.includes(q) || q.includes(k)));
 	if (partial) return partial;
-	if (groupIdx >= 0) {
-		const chain = FONT_FALLBACK_GROUPS.find(c => c[0] === groupIdx);
-		if (chain) {
-			for (let i = 1; i < chain.length; i++) {
-				const fb = matchAliases(FONT_ALIASES[chain[i]]);
-				if (fb) return fb;
-			}
+	if (allowFallback && group?.fallback?.length) {
+		for (const fbID of group.fallback) {
+			const fbGroup = FONT_GROUP_MAP.get(fbID);
+			if (!fbGroup) continue;
+			const fb = matchAliases(fbGroup.aliases);
+			if (fb) return fb;
 		}
 	}
 	return null;
@@ -226,19 +256,31 @@ function pickPromptFontNames(fonts, limit = 16) {
 		...enabled.filter(f => !f.bold && !f.italic),
 		...enabled.filter(f => f.bold || f.italic),
 	];
-	const priority = FONT_ALIASES.flat().map(normFontKey);
 	const seen = new Set();
-	const primary = [];
+	const embedded = [];
+	const ranked = Array.from({ length: FONT_GROUPS.length }, () => []);
 	const rest = [];
 	for (const f of ordered) {
 		const label = fontChoiceLabel(f);
 		if (!label || seen.has(label)) continue;
 		seen.add(label);
+		if (f.embedded) {
+			embedded.push(label);
+			continue;
+		}
 		const keys = fontChoiceKeys(f);
-		if (f.embedded || keys.some(k => priority.some(p => k === p || k.includes(p)))) primary.push(label);
+		let matchedIdx = -1;
+		for (const k of keys) {
+			const g = findFontGroup(k);
+			if (g) {
+				matchedIdx = FONT_GROUPS.indexOf(g);
+				break;
+			}
+		}
+		if (matchedIdx >= 0) ranked[matchedIdx].push(label);
 		else rest.push(label);
 	}
-	return [...primary, ...rest].slice(0, limit);
+	return [...embedded, ...ranked.flat(), ...rest].slice(0, limit);
 }
 
 function serializeOutlines(items, depth = 0, limit = { count: 0 }) {
@@ -822,7 +864,7 @@ const AI_TOOLS = [
 		},
 		async run(ctx, args) {
 			const created = await ctx.createBlankDocument(args.title, args.width, args.height);
-			const availableFonts = await ctx.listAvailableFonts(24, true);
+			const availableFonts = await ctx.listAvailableFonts(24);
 			return { detail: `共${created.pageCount || 1}页`, result: { ...created, availableFonts } };
 		},
 	},
@@ -3254,8 +3296,6 @@ class AssistantController {
 		this.setStateRunning(ts, true);
 
 		const visionKey = `${protocol}|${ep}|${profile.model}`;
-		const contextHeader = await this.options.getContextPrompt(userText);
-		const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, userText);
 		const turnRecord = { user: userText, steps: [], reply: "" };
 
 		const switchedProtocol = Boolean(session.protocol && session.protocol !== protocol);
@@ -3326,11 +3366,11 @@ class AssistantController {
 		};
 
 		const buildResumePrompt = async () => {
-			const latestCtx = await this.options.getContextPrompt();
+			const latestCtx = await this.options.getContextPrompt("", abortController.signal);
 			return AI_PROMPTS.buildResumeTurn(latestCtx, userText, turnRecord.steps);
 		};
 
-		const pushUserMessage = (content = promptWithContext) => {
+		const pushUserMessage = content => {
 			if (protocol === "openai") session.openaiInput.push({ role: "user", content });
 			else if (protocol === "anthropic") session.anthropicMessages.push({ role: "user", content });
 		};
@@ -3366,6 +3406,8 @@ class AssistantController {
 		let repeatBatchCount = 0;
 
 		try {
+			const contextHeader = await this.options.getContextPrompt(userText, abortController.signal);
+			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, userText);
 			pruneSession(session);
 			if (session.transcript.length >= 2 && estimateSessionChars(session, protocol) > CONTEXT_CHAR_LIMIT) {
 				await compactSession(session, protocol, profile, abortController.signal, KEEP_RECENT_TURNS);
@@ -3373,7 +3415,7 @@ class AssistantController {
 				this.appendStepNote(stepsWrap, "done", "压缩对话 · 已精简", ts);
 			}
 			userMsgPushedLen = protocol === "openai" ? session.openaiInput.length : protocol === "anthropic" ? session.anthropicMessages.length : -1;
-			pushUserMessage();
+			pushUserMessage(promptWithContext);
 			let geminiInput = promptWithContext;
 
 			for (let step = 0; ; step++) {
@@ -3520,7 +3562,7 @@ class AssistantController {
 					let imageBase64 = "";
 					try {
 						const prevTabId = ownerTab?.id;
-						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab);
+						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal);
 						if (tc.name === "create_document") {
 							ownerTab = this.options.getTab();
 							if (ownerTab && prevTabId !== undefined && ownerTab.id !== prevTabId) {
@@ -3539,9 +3581,15 @@ class AssistantController {
 						stepHadSuccess = true;
 					} catch (err) {
 						if (err?.code === "TAB_SWITCHED") tabSwitched = true;
-						chip.className = "ai-step failed";
-						chip.textContent = `${label} · ${err.message || err}`;
-						outputObj = { error: String(err.message || err) };
+						if (err?.name === "AbortError" || abortController.signal.aborted) {
+							chip.className = "ai-step skipped";
+							chip.textContent = `${label} · 已中止`;
+							outputObj = { error: "用户已中止" };
+						} else {
+							chip.className = "ai-step failed";
+							chip.textContent = `${label} · ${err.message || err}`;
+							outputObj = { error: String(err.message || err) };
+						}
 					}
 					this.scrollToBottom(ts);
 					toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64 });
@@ -3941,15 +3989,16 @@ export function createAssistantFeature(api) {
 		if (highlight && box) flashBox(pageIndex, box);
 	};
 	const getSelectedObjects = () => api.canvasEditor.selected ? (api.canvasEditor.selected.items || [api.canvasEditor.selected]).map(it => ({ id: it.id, type: it.type, x: it.x, y: it.y, width: it.width, height: it.height, text: it.text || "" })) : [];
-	const ensureEditing = async () => {
+	const ensureEditing = async (signal = null) => {
 		const cur = api.getState();
 		if (!cur.doc) throw new Error("未开文档");
 		if (cur.editing) return;
 		if (api.editButton.disabled) throw new Error("当前不可进入编辑");
 		api.editButton.click();
 		for (let i = 0; i < 120; i++) {
+			if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
 			if (api.getState().editing && !document.body.hasAttribute("data-busy")) return;
-			await new Promise(r => window.setTimeout(r, 50));
+			await abortableDelay(50, signal);
 		}
 		if (!api.getState().editing) throw new Error("无法进入编辑");
 	};
@@ -3974,39 +4023,33 @@ export function createAssistantFeature(api) {
 		for (const f of fallback) push(f);
 		return out;
 	};
-	const ensureFontCatalog = async (needInit = false, allowPrompt = false) => {
+	const ensureFontCatalog = async (allowPrompt = false, signal = null) => {
 		const tab = api.getTab();
-		if (allowPrompt && !nativeHost && typeof api.loadFonts === "function") {
-			const hasExternal = collectAvailableFonts(tab).some(f => !f.embedded);
-			if (!hasExternal && !browserFontPrompted) {
+		const hasExternal = collectAvailableFonts(tab).some(f => !f.embedded);
+		if (!hasExternal && typeof api.queryFonts === "function") {
+			if (nativeHost) {
+				await raceAbort(api.queryFonts(), signal).catch(err => { if (err?.name === "AbortError") throw err; });
+			} else if (allowPrompt && !browserFontPrompted && typeof window.queryLocalFonts === "function") {
 				browserFontPrompted = true;
-				await api.loadFonts(true).catch(() => {});
+				await raceAbort(api.queryFonts(), signal).catch(err => { if (err?.name === "AbortError") throw err; });
 			}
 		}
-		if (needInit) {
-			if (!tab.state.textFontInitialized) {
-				await api.ensureEngine(tab).catch(() => {});
-				await api.initFont(tab).catch(() => {});
-			} else if (typeof api.loadFonts === "function") {
-				await api.loadFonts(false).catch(() => {});
-			}
-		}
-		try { api.updateFonts(api.canvasEditor.selected, true, true); } catch {}
+		if (typeof api.warmFonts === "function") api.warmFonts();
 		return tab;
 	};
-	const listAvailableFonts = async (limit = 16, needInit = false, allowPrompt = false) => {
-		const tab = await ensureFontCatalog(needInit, allowPrompt);
+	const listAvailableFonts = async (limit = 16, allowPrompt = false, signal = null) => {
+		const tab = await ensureFontCatalog(allowPrompt, signal);
 		return pickPromptFontNames(collectAvailableFonts(tab), limit);
 	};
-	const getContextPrompt = async (userText = "") => {
+	const getContextPrompt = async (userText = "", signal = null) => {
 		const cur = api.getState();
 		const wantsEdit = !cur.doc || EDIT_INTENT_RE.test(String(userText || ""));
 		const allowPrompt = !nativeHost && wantsEdit;
-		const fonts = await listAvailableFonts(16, Boolean(cur.doc) || allowPrompt, allowPrompt);
+		const fonts = await listAvailableFonts(16, allowPrompt, signal);
 		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length);
 	};
-	const resolveFont = async (requested = "", options = {}) => {
-		const tab = await ensureFontCatalog(true, false);
+	const resolveFont = async (requested = "", options = {}, signal = null) => {
+		const tab = await ensureFontCatalog(false, signal);
 		const fonts = collectAvailableFonts(tab);
 		const needBytes = Boolean(options?.needBytes);
 		let choice = requested ? findFontChoice(fonts, requested) : null;
@@ -4017,17 +4060,55 @@ export function createAssistantFeature(api) {
 		if (!choice) {
 			const embedded = !needBytes ? fonts.find(f => f.embedded) : null;
 			if (embedded) return { fontID: embedded.id.slice(9), bytes: null, name: fontChoiceLabel(embedded), choiceKey: embedded.id || "" };
-			choice = tab.state.textDefaults.fontChoice || fonts.find(f => !f.embedded) || fonts[0];
+			const externals = fonts.filter(f => !f.embedded);
+			choice = tab.state.textDefaults.fontChoice || null;
+			if (!choice) {
+				for (const group of DEFAULT_FONT_FAMILIES) {
+					for (const pref of group) {
+						const hit = findFontChoice(externals, pref, false);
+						if (hit) {
+							choice = hit;
+							break;
+						}
+					}
+					if (choice) break;
+				}
+			}
+			if (!choice) {
+				for (const pref of FALLBACK_CHINESE_FONTS) {
+					const hit = findFontChoice(externals, pref, false);
+					if (hit) {
+						choice = hit;
+						break;
+					}
+				}
+			}
+			if (!choice) choice = externals[0] || fonts[0];
 		}
 		if (!choice) return { fontID: "", bytes: null, name: "", choiceKey: "" };
-		if (choice.embedded && choice.id?.startsWith("embedded:")) {
+		if (choice.embedded && typeof choice.id === "string" && choice.id.startsWith("embedded:")) {
 			const fontID = choice.id.slice(9);
 			if (!needBytes) return { fontID, bytes: null, name: fontChoiceLabel(choice), choiceKey: choice.id };
-			const loaded = await api.callWASM("ofdgoEditorFont", fontID, false).catch(() => null);
+			const loaded = await raceAbort(api.callWASM("ofdgoEditorFont", fontID, false), signal).catch(err => {
+				if (err?.name === "AbortError") throw err;
+				return null;
+			});
 			return { fontID, bytes: loaded?.bytes || null, name: fontChoiceLabel(choice), choiceKey: choice.id };
 		}
-		const bytes = await api.readFont(choice, tab);
-		return { fontID: "", bytes, name: fontChoiceLabel(choice), choiceKey: choice.id || choice.postscriptName || choice.key || choice.name || "" };
+		if (!choice.file && choice.data && !choice.faces && typeof api.probeFont === "function") {
+			const faces = await raceAbort(api.probeFont(choice, tab), signal).catch(err => {
+				if (err?.name === "AbortError") throw err;
+				return null;
+			});
+			if (Array.isArray(faces) && faces.length) {
+				const expanded = faces.map(face => ({ ...face, id: face.index ? `${choice.id}:${face.index}` : choice.id, name: choice.name, file: choice }));
+				choice = (requested ? findFontChoice(expanded, requested) : null)
+					|| expanded.find(f => !f.bold && !f.italic)
+					|| expanded[0];
+			}
+		}
+		const bytes = await raceAbort(api.readFont(choice, tab), signal);
+		return { fontID: "", bytes, name: fontChoiceLabel(choice), choiceKey: String(choice.id ?? choice.postscriptName ?? choice.key ?? choice.name ?? "") };
 	};
 	const createBlankDocument = async (title, width, height) => {
 		const w = Number.isFinite(width) && width > 20 ? width : 210, h = Number.isFinite(height) && height > 20 ? height : 297;
@@ -4054,10 +4135,11 @@ export function createAssistantFeature(api) {
 		resolveFont,
 		createBlankDocument,
 	};
-	const executeTool = async (name, args, ownerTab) => {
+	const executeTool = async (name, args, ownerTab, signal = null) => {
 		const tool = TOOL_MAP.get(name);
 		if (!tool) throw new Error(`未知工具：${name}`);
 		const assertOwnerTab = () => {
+			if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
 			if (ownerTab && api.getTab() !== ownerTab) {
 				const err = new Error("当前已切换文档标签");
 				err.code = "TAB_SWITCHED";
@@ -4068,24 +4150,26 @@ export function createAssistantFeature(api) {
 			...toolContext,
 			callWASM: (cmd, ...rest) => {
 				assertOwnerTab();
-				return api.callWASM(cmd, ...rest);
+				return raceAbort(api.callWASM(cmd, ...rest), signal);
 			},
 			changeDocument: (cmd, ...rest) => {
 				assertOwnerTab();
-				return api.changeDocument(cmd, ...rest);
+				return raceAbort(api.changeDocument(cmd, ...rest), signal);
 			},
 			navigatePage: (pageIdx, box, hl) => {
 				assertOwnerTab();
-				return navigatePage(pageIdx, box, hl);
+				return raceAbort(navigatePage(pageIdx, box, hl), signal);
 			},
 			ensureEditing: async () => {
 				assertOwnerTab();
-				await ensureEditing();
+				await ensureEditing(signal);
 				assertOwnerTab();
 			},
+			listAvailableFonts: (limit = 16, allowPrompt = false) => listAvailableFonts(limit, allowPrompt, signal),
+			resolveFont: (requested = "", options = {}) => resolveFont(requested, options, signal),
 			createBlankDocument: async (title, width, height) => {
 				assertOwnerTab();
-				const res = await createBlankDocument(title, width, height);
+				const res = await raceAbort(createBlankDocument(title, width, height), signal);
 				ownerTab = api.getTab();
 				return res;
 			},
