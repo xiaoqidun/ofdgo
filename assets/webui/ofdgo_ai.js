@@ -4346,12 +4346,13 @@ class AssistantController {
 	migrateTab(fromId, toId) {
 		if (fromId === toId || fromId === undefined || toId === undefined) return;
 		const src = this.tabStates.get(fromId);
+		const wasCurrent = this.currentTabId === fromId;
 		if (!src) {
-			this.switchTab(toId);
+			if (wasCurrent) this.switchTab(toId);
 			return;
 		}
 		const prevBox = this.options.messages;
-		if (this.currentTabId === fromId) {
+		if (wasCurrent) {
 			while (prevBox.firstChild) src.fragment.append(prevBox.firstChild);
 		}
 		this.tabStates.set(fromId, this.newTabState());
@@ -4361,12 +4362,14 @@ class AssistantController {
 			this.clearTabAttachments(existing);
 		}
 		this.tabStates.set(toId, src);
-		this.currentTabId = toId;
-		prevBox.replaceChildren(src.fragment);
-		prevBox.scrollTop = src.autoScroll ? prevBox.scrollHeight : src.scrollTop;
-		this.paintStateMetrics(src);
-		this.renderAttachments(src);
-		this.syncRunningUI();
+		if (wasCurrent) this.currentTabId = toId;
+		if (wasCurrent || this.currentTabId === toId) {
+			prevBox.replaceChildren(src.fragment);
+			prevBox.scrollTop = src.autoScroll ? prevBox.scrollHeight : src.scrollTop;
+			this.paintStateMetrics(src);
+			this.renderAttachments(src);
+			this.syncRunningUI();
+		}
 	}
 
 	dropTab(tabId) {
@@ -4804,7 +4807,7 @@ class AssistantController {
 		};
 
 		const buildResumePrompt = async () => {
-			const latestCtx = await this.options.getContextPrompt("", abortController.signal);
+			const latestCtx = await this.options.getContextPrompt("", abortController.signal, ownerTab);
 			return AI_PROMPTS.buildResumeTurn(latestCtx, effectiveText, turnRecord.steps);
 		};
 
@@ -4859,7 +4862,7 @@ class AssistantController {
 		let userMsgPushedLen = -1;
 
 		try {
-			const contextHeader = await this.options.getContextPrompt(effectiveText, abortController.signal);
+			const contextHeader = await this.options.getContextPrompt(effectiveText, abortController.signal, ownerTab);
 			const attNote = AI_PROMPTS.buildAttachmentNote(turnAttachments);
 			const promptBody = attNote ? `${attNote}\n${effectiveText}` : effectiveText;
 			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, promptBody);
@@ -4898,7 +4901,7 @@ class AssistantController {
 			for (const att of turnAttachments) att.visionBase64 = "";
 
 			for (let step = 0; ; step++) {
-				if (abortController.signal.aborted) break;
+				if (abortController.signal.aborted || ownerTab?.closed) break;
 				if (protocol === "openai") sanitizeOpenAIInput(session.openaiInput);
 				else if (protocol === "anthropic") sanitizeAnthropicMessages(session.anthropicMessages);
 				pruneSession(session);
@@ -5064,16 +5067,16 @@ class AssistantController {
 					fullText += "\n";
 					mdRenderer.update(fullText);
 				}
-				let tabSwitched = false;
+				let tabClosed = false;
 				const toolOutputs = [];
 				for (const tc of result.toolCalls) {
 					if (abortController.signal.aborted) {
 						toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "", isError: true });
 						continue;
 					}
-					if (this.options.getTab() !== ownerTab) {
-						tabSwitched = true;
-						toolOutputs.push({ tc, text: JSON.stringify({ error: "当前已切换文档标签" }), imageBase64: "", isError: true });
+					if (ownerTab?.closed) {
+						tabClosed = true;
+						toolOutputs.push({ tc, text: JSON.stringify({ error: "文档标签已关闭" }), imageBase64: "", isError: true });
 						continue;
 					}
 					const label = formatToolLabel(tc.name, tc.args);
@@ -5087,14 +5090,13 @@ class AssistantController {
 					let imageBase64 = "";
 					let isError = false;
 					try {
-						const prevTabId = ownerTab?.id;
-						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal);
-						if (tc.name === "create_document") {
-							ownerTab = this.options.getTab();
-							if (ownerTab && prevTabId !== undefined && ownerTab.id !== prevTabId) {
-								this.migrateTab(prevTabId, ownerTab.id);
+						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, nextTab => {
+							if (nextTab && nextTab !== ownerTab) {
+								const prevId = ownerTab?.id;
+								ownerTab = nextTab;
+								if (prevId !== undefined && nextTab.id !== prevId) this.migrateTab(prevId, nextTab.id);
 							}
-						}
+						});
 						if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
 							imageBase64 = execRes.imageBase64;
 							sentImageInStep = true;
@@ -5106,7 +5108,7 @@ class AssistantController {
 						turnRecord.steps.push(textLabel);
 					} catch (err) {
 						isError = true;
-						if (err?.code === "TAB_SWITCHED") tabSwitched = true;
+						if (err?.code === "TAB_CLOSED") tabClosed = true;
 						if (err?.name === "AbortError" || abortController.signal.aborted) {
 							chip.className = "ai-step skipped";
 							chip.textContent = `${label} · 已中止`;
@@ -5131,7 +5133,7 @@ class AssistantController {
 				}
 				let haltNote = "";
 				if (abortController.signal.aborted) haltNote = "任务中止 · 已停止";
-				else if (tabSwitched) haltNote = "任务中止 · 已切标签";
+				else if (tabClosed) haltNote = "任务中止 · 标签关闭";
 				if (haltNote) {
 					this.appendStepNote(stepsWrap, "skipped", haltNote, ts);
 					if (protocol === "anthropic") {
@@ -5495,10 +5497,25 @@ export function createAssistantFeature(api) {
 		busy = flag;
 		syncActionButtons();
 	};
-	const flashBox = (pageIndex, box) => {
+	const isTabForeground = tab => Boolean(tab && (typeof api.isForeground === "function" ? api.isForeground(tab) : api.getTab() === tab));
+	const waitTabIdle = async (tab, signal = null) => {
+		for (let i = 0; i < 400; i++) {
+			if (signal?.aborted) throw new DOMException("已中止请求", "AbortError");
+			if (!tab || tab.closed) {
+				const err = new Error("文档标签已关闭");
+				err.code = "TAB_CLOSED";
+				throw err;
+			}
+			const fgBusy = isTabForeground(tab) && document.body.hasAttribute("data-busy");
+			if (!tab.busy && !tab.editSwitching && !fgBusy) return;
+			await abortableDelay(40, signal);
+		}
+	};
+	const flashBox = (pageIndex, box, tab = api.getTab()) => {
+		if (!isTabForeground(tab)) return;
 		const shell = api.pageView.pageShell(pageIndex);
 		const surface = shell?._surface;
-		const page = api.getState().doc?.pages?.[pageIndex];
+		const page = tab?.state?.doc?.pages?.[pageIndex];
 		if (!surface || !page || !box) return;
 		const mark = document.createElement("div");
 		mark.className = "ai-flash-box";
@@ -5511,8 +5528,14 @@ export function createAssistantFeature(api) {
 		surface.append(mark);
 		window.setTimeout(() => mark.remove(), 1250);
 	};
-	const navigatePage = async (pageIndex, box = null, highlight = false, explicit = false) => {
-		const st = api.getState();
+	const navigatePage = async (tab, pageIndex, box = null, highlight = false, explicit = false) => {
+		if (!tab || tab.closed) return;
+		if (!isTabForeground(tab)) {
+			const count = tab.state?.doc?.pageCount || 0;
+			if (count > 0) tab.state.pageIndex = Math.max(0, Math.min(pageIndex, count - 1));
+			return;
+		}
+		const st = tab.state;
 		const pairIdx = st.pageLayout > 1 ? api.pageView.pairPageIndex(st.pageIndex) : -1;
 		const rendered = Boolean(api.pageView.pageShell(pageIndex)?.classList.contains("rendered"));
 		const alreadyVisible = rendered && (st.pageIndex === pageIndex || pairIdx === pageIndex || api.pageView.isPageInViewport(pageIndex));
@@ -5521,10 +5544,11 @@ export function createAssistantFeature(api) {
 				await api.renderPage(pageIndex);
 			}
 		}
-		if (highlight && box) flashBox(pageIndex, box);
+		if (highlight && box) flashBox(pageIndex, box, tab);
 	};
-	const getSelectedObjects = () => {
-		const st = api.getState();
+	const getSelectedObjects = (tab = api.getTab()) => {
+		if (!isTabForeground(tab)) return [];
+		const st = tab?.state;
 		const fallbackPage = (st?.pageIndex || 0) + 1;
 		return api.canvasEditor.selected
 			? (api.canvasEditor.selected.items || [api.canvasEditor.selected]).map(it => ({
@@ -5540,25 +5564,66 @@ export function createAssistantFeature(api) {
 			}))
 			: [];
 	};
-	const ensureEditing = async (signal = null) => {
-		const cur = api.getState();
+	const enableTabEditing = async tab => {
+		if (!tab || tab.closed || tab.state.editing) return;
+		if (isTabForeground(tab)) return api.toggleEditor();
+		const s = tab.state;
+		if (!s.doc || !s.ready || s.exporting || tab.busy || tab.editPreparing || tab.editSwitching) return;
+		await api.waitLightEdit(tab);
+		if (tab.closed || tab.state !== s || s.editing || tab.busy) return;
+		if (isTabForeground(tab)) return api.toggleEditor();
+		const orig = s.doc, src = s.ofdBytes, prev = s.editorInfo?.revision;
+		let adopted = false, keepPending = false;
+		tab.editSwitching = true;
+		api.cancelReads(tab);
+		api.setTabBusy(true, "", 0, "", tab);
+		try {
+			if (s.editorInfo && !s.editorSyncPending) {
+				const synced = await api.callTab(tab, "ofdgoSetEditing", true);
+				if (tab.closed || tab.state !== s) return;
+				s.editing = true;
+				if (s.doc && synced) Object.assign(s.doc, { attachments: synced.attachments || [], attachmentError: synced.attachmentError || "" });
+			} else {
+				const doc = api.normalizeDoc(await api.callTab(tab, "ofdgoEditDocument", s.pageIndex));
+				if (tab.closed || s.doc !== orig) return;
+				adopted = true;
+				keepPending = Boolean(doc.pendingSource);
+				if (!s.editorInfo || prev === s.savedRevision) s.savedRevision = doc.revision;
+				Object.assign(s, {
+					editorSyncPending: false, doc, editorInfo: api.editorInfo(doc), editing: true,
+					ofdBytes: null, conversionWarnings: [], objectClipboardToken: null, styleClipboard: null,
+					dirty: s.encryptionDirty || s.fontDirty || doc.revision !== s.savedRevision,
+				});
+				if (keepPending) Object.assign(s, { sourceComplete: false, pendingSourceRelease: src });
+			}
+			Object.assign(s, { selectObjects: true, panMode: false });
+			api.clearCaches(s);
+			await api.refreshTab(tab);
+			if (keepPending) api.finishSource(tab);
+		} finally {
+			if (adopted && !keepPending) await api.releaseSrc(src);
+			tab.editSwitching = false;
+			if (!tab.closed) api.setTabBusy(false, "", 0, "", tab);
+		}
+	};
+	const ensureEditing = async (tab = api.getTab(), signal = null) => {
+		if (!tab || tab.closed) {
+			const err = new Error("文档标签已关闭");
+			err.code = "TAB_CLOSED";
+			throw err;
+		}
+		const cur = tab.state;
 		if (!cur.doc) throw new Error("未开文档");
 		if (cur.editing) {
-			for (let i = 0; i < 400; i++) {
-				if (signal?.aborted) throw new DOMException("已中止请求", "AbortError");
-				if (!document.body.hasAttribute("data-busy")) return;
-				await abortableDelay(50, signal);
-			}
+			await waitTabIdle(tab, signal);
 			return;
 		}
-		if (api.editButton.disabled) throw new Error("当前不可进入编辑");
-		api.editButton.click();
-		for (let i = 0; i < 400; i++) {
-			if (signal?.aborted) throw new DOMException("已中止请求", "AbortError");
-			if (api.getState().editing && !document.body.hasAttribute("data-busy")) return;
-			await abortableDelay(50, signal);
-		}
-		if (!api.getState().editing) throw new Error("无法进入编辑");
+		if (!cur.ready || cur.exporting) throw new Error("当前不可进入编辑");
+		await waitTabIdle(tab, signal);
+		if (cur.editing) return;
+		await raceAbort(Promise.resolve(enableTabEditing(tab)), signal);
+		await waitTabIdle(tab, signal);
+		if (!tab.state.editing) throw new Error("无法进入编辑");
 	};
 	let browserFontPrompted = false;
 	const collectAvailableFonts = tab => {
@@ -5577,37 +5642,38 @@ export function createAssistantFeature(api) {
 			out.push(f);
 		};
 		for (const f of docEmbedded) push(f);
-		for (const f of live) push(f);
-		for (const f of fallback) push(f);
+		for (const f of live) if (!f?.embedded) push(f);
+		for (const f of fallback) if (!f?.embedded) push(f);
 		return out;
 	};
-	const ensureFontCatalog = async (allowPrompt = false, signal = null) => {
-		const tab = api.getTab();
+	const ensureFontCatalog = async (allowPrompt = false, signal = null, targetTab = null) => {
+		const tab = targetTab || api.getTab();
 		const hasExternal = collectAvailableFonts(tab).some(f => !f.embedded);
 		if (!hasExternal && typeof api.queryFonts === "function") {
 			if (nativeHost) {
-				await raceAbort(api.queryFonts(), signal).catch(err => { if (err?.name === "AbortError") throw err; });
+				await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
 			} else if (allowPrompt && !browserFontPrompted && typeof window.queryLocalFonts === "function") {
 				browserFontPrompted = true;
-				await raceAbort(api.queryFonts(), signal).catch(err => { if (err?.name === "AbortError") throw err; });
+				await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
 			}
 		}
-		if (typeof api.warmFonts === "function") api.warmFonts();
+		if (typeof api.warmFonts === "function") api.warmFonts(tab);
 		return tab;
 	};
-	const listAvailableFonts = async (limit = 16, allowPrompt = false, signal = null) => {
-		const tab = await ensureFontCatalog(allowPrompt, signal);
+	const listAvailableFonts = async (limit = 16, allowPrompt = false, signal = null, targetTab = null) => {
+		const tab = await ensureFontCatalog(allowPrompt, signal, targetTab);
 		return pickPromptFontNames(collectAvailableFonts(tab), limit);
 	};
-	const getContextPrompt = async (userText = "", signal = null) => {
-		const cur = api.getState();
+	const getContextPrompt = async (userText = "", signal = null, targetTab = null) => {
+		const tab = targetTab || api.getTab();
+		const cur = tab?.state || api.getState();
 		const wantsEdit = !cur.doc || EDIT_INTENT_RE.test(String(userText || ""));
 		const allowPrompt = !nativeHost && wantsEdit;
-		const fonts = await listAvailableFonts(16, allowPrompt, signal);
-		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length, getSelectedObjects(), controller.listAttachments());
+		const fonts = await listAvailableFonts(16, allowPrompt, signal, tab);
+		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length, getSelectedObjects(tab), controller.listAttachments(tab?.id));
 	};
-	const resolveFont = async (requested = "", options = {}, signal = null) => {
-		const tab = await ensureFontCatalog(false, signal);
+	const resolveFont = async (requested = "", options = {}, signal = null, targetTab = null) => {
+		const tab = await ensureFontCatalog(false, signal, targetTab);
 		const fonts = collectAvailableFonts(tab);
 		const needBytes = Boolean(options?.needBytes);
 		let choice = requested ? findFontChoice(fonts, requested) : null;
@@ -5647,7 +5713,7 @@ export function createAssistantFeature(api) {
 		if (choice.embedded && typeof choice.id === "string" && choice.id.startsWith("embedded:")) {
 			const fontID = choice.id.slice(9);
 			if (!needBytes) return { fontID, bytes: null, name: fontChoiceLabel(choice), choiceKey: choice.id };
-			const loaded = await raceAbort(api.callWASM("ofdgoEditorFont", fontID, false), signal).catch(err => {
+			const loaded = await raceAbort(api.callWASM(tab, "ofdgoEditorFont", fontID, false), signal).catch(err => {
 				if (err?.name === "AbortError") throw err;
 				return null;
 			});
@@ -5668,68 +5734,86 @@ export function createAssistantFeature(api) {
 		const bytes = await raceAbort(api.readFont(choice, tab), signal);
 		return { fontID: "", bytes, name: fontChoiceLabel(choice), choiceKey: String(choice.id ?? choice.postscriptName ?? choice.key ?? choice.name ?? "") };
 	};
-	const createBlankDocument = async (title, width, height) => {
+	const openTargetTab = async (from = api.getTab()) => {
+		if (from && !from.closed && !from.state.doc) return from;
+		if (!from || isTabForeground(from)) {
+			await api.openEmptyTab();
+			const target = api.getTab();
+			if (target.state.doc) throw new Error("无法新建标签页");
+			return target;
+		}
+		return api.addTab();
+	};
+	const createBlankDocument = async (title, width, height, fromTab = null) => {
 		const w = Number.isFinite(width) && width > 20 ? width : 210, h = Number.isFinite(height) && height > 20 ? height : 297;
 		const docTitle = String(title || "未命名").trim() || "未命名";
-		const target = await api.openTargetTab();
+		const target = await openTargetTab(fromTab || api.getTab());
 		await api.ensureEngine(target);
 		const doc = await api.callTab(target, "ofdgoCreateDocument", docTitle, w, h, target.state.renderAnnotations);
-		await api.finishCreate(target, doc);
-		return { title: docTitle, width: w, height: h, pageCount: doc.pageCount };
+		if (!target.closed) {
+			Object.assign(target.state, { editing: true, editorInfo: api.editorInfo(doc), dirty: true, doc });
+			if (isTabForeground(target)) await api.mountCreated(target, doc);
+			else { api.clearCaches(target.state); await api.refreshTab(target); }
+		}
+		return { target, info: { title: docTitle, width: w, height: h, pageCount: doc.pageCount } };
 	};
-	const toolContext = {
-		getState: api.getState,
-		requireDoc: () => {
-			const st = api.getState();
-			if (!st.doc) throw new Error("未开文档");
-			return st;
-		},
-		callWASM: api.callWASM,
-		changeDocument: api.changeDocument,
-		navigatePage,
-		getSelectedObjects,
-		ensureEditing,
-		listAvailableFonts,
-		resolveFont,
-		createBlankDocument,
-	};
-	const executeTool = async (name, args, ownerTab, signal = null) => {
+	const executeTool = async (name, args, ownerTab, signal = null, onTabChange = null) => {
 		const tool = TOOL_MAP.get(name);
 		if (!tool) throw new Error(`未知工具：${name}`);
-		const assertOwnerTab = () => {
+		const assertOwnerAlive = () => {
 			if (signal?.aborted) throw new DOMException("已中止请求", "AbortError");
-			if (ownerTab && api.getTab() !== ownerTab) {
-				const err = new Error("当前已切换文档标签");
-				err.code = "TAB_SWITCHED";
+			if (!ownerTab || ownerTab.closed) {
+				const err = new Error("文档标签已关闭");
+				err.code = "TAB_CLOSED";
 				throw err;
 			}
 		};
 		const scopedCtx = {
-			...toolContext,
-			callWASM: (cmd, ...rest) => {
-				assertOwnerTab();
-				return raceAbort(api.callWASM(cmd, ...rest), signal);
+			getState: () => {
+				assertOwnerAlive();
+				return ownerTab.state;
 			},
-			changeDocument: (cmd, ...rest) => {
-				assertOwnerTab();
-				return raceAbort(api.changeDocument(cmd, ...rest), signal);
+			requireDoc: () => {
+				assertOwnerAlive();
+				if (!ownerTab.state.doc) throw new Error("未开文档");
+				return ownerTab.state;
+			},
+			getSelectedObjects: () => getSelectedObjects(ownerTab),
+			callWASM: (cmd, ...rest) => {
+				assertOwnerAlive();
+				return raceAbort(api.callWASM(ownerTab, cmd, ...rest), signal);
+			},
+			changeDocument: async (cmd, ...rest) => {
+				assertOwnerAlive();
+				await waitTabIdle(ownerTab, signal);
+				assertOwnerAlive();
+				return raceAbort(api.changeDocument(ownerTab, cmd, ...rest), signal);
 			},
 			navigatePage: (pageIdx, box, hl, explicit = false) => {
-				assertOwnerTab();
-				return raceAbort(navigatePage(pageIdx, box, hl, explicit), signal);
+				assertOwnerAlive();
+				return raceAbort(navigatePage(ownerTab, pageIdx, box, hl, explicit), signal);
 			},
 			ensureEditing: async () => {
-				assertOwnerTab();
-				await ensureEditing(signal);
-				assertOwnerTab();
+				assertOwnerAlive();
+				await ensureEditing(ownerTab, signal);
+				assertOwnerAlive();
 			},
-			listAvailableFonts: (limit = 16, allowPrompt = false) => listAvailableFonts(limit, allowPrompt, signal),
-			resolveFont: (requested = "", options = {}) => resolveFont(requested, options, signal),
+			listAvailableFonts: (limit = 16, allowPrompt = false) => {
+				assertOwnerAlive();
+				return listAvailableFonts(limit, allowPrompt, signal, ownerTab);
+			},
+			resolveFont: (requested = "", options = {}) => {
+				assertOwnerAlive();
+				return resolveFont(requested, options, signal, ownerTab);
+			},
 			createBlankDocument: async (title, width, height) => {
-				assertOwnerTab();
-				const res = await raceAbort(createBlankDocument(title, width, height), signal);
-				ownerTab = api.getTab();
-				return res;
+				assertOwnerAlive();
+				const { target, info } = await raceAbort(createBlankDocument(title, width, height, ownerTab), signal);
+				if (target && target !== ownerTab) {
+					ownerTab = target;
+					if (typeof onTabChange === "function") onTabChange(target);
+				}
+				return info;
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};

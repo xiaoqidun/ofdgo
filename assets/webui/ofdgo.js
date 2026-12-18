@@ -8482,8 +8482,6 @@ async function insertObject(event) {
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
 			if (el.insertPanel.open) {
 				el.insertStatus.textContent = err.message;
-			} else if (ai) {
-				throw err;
 			} else {
 				showError(err, false);
 			}
@@ -8910,7 +8908,7 @@ const TOOLBAR_INPUT_OPERATIONS = new Set([
 	"ofdgoStyleTextFonts", "ofdgoFormatTableCells", "ofdgoFormatText", "ofdgoStyleText",
 	"ofdgoUpdateText", "ofdgoLayoutTexts", "ofdgoLayoutText", "ofdgoUpdatePathStyle", "ofdgoStyleTableCells",
 ]);
-const AI_ORIGIN = {};
+const AI_ORIGIN = Symbol();
 
 function flushPendingFontTasks(tab) {
 	if (!tab || tab.closed || !isForegroundDocument(tab)) return;
@@ -8921,11 +8919,12 @@ function flushPendingFontTasks(tab) {
 }
 
 async function changeDocument(name, item, ...args) {
-	const ai = item === AI_ORIGIN;
+	const aiTab = item?.[AI_ORIGIN] || null;
+	const ai = Boolean(aiTab);
 	if (ai) item = null;
-	const tab = documentTab(), state = tab.state;
+	const tab = aiTab || documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
-	if (!state.editing || document.body.hasAttribute("data-busy")) {
+	if (tab.closed || !state.editing || (ai ? tab.busy : document.body.hasAttribute("data-busy"))) {
 		return;
 	}
 	if (tab.lightEditTask || tab.lightEditQueue) {
@@ -8940,7 +8939,7 @@ async function changeDocument(name, item, ...args) {
 		try {
 			await previous.catch(() => {});
 			while (tab.lightEditPromise) await tab.lightEditPromise.catch(() => {});
-			if (tab.closed || tab.state !== state || !isForegroundDocument(tab) || !state.editing || state.wasmSeq !== queuedWasmSeq || state.sessionSeq !== queuedSessionSeq || document.body.hasAttribute("data-busy")) {
+			if (tab.closed || tab.state !== state || (!ai && !isForegroundDocument(tab)) || !state.editing || state.wasmSeq !== queuedWasmSeq || state.sessionSeq !== queuedSessionSeq || (ai ? tab.busy : document.body.hasAttribute("data-busy"))) {
 				return;
 			}
 			if (name === "ofdgoUndo" && !state.editorInfo?.canUndo || name === "ofdgoRedo" && !state.editorInfo?.canRedo) {
@@ -8988,18 +8987,19 @@ async function changeDocument(name, item, ...args) {
 }
 
 async function runChangeDocument(tab, state, callWASM, name, item, args, ai = false) {
-	if (!state.editing || document.body.hasAttribute("data-busy") || tab.lightEditTask) {
+	if (tab.closed || !state.editing || (ai ? tab.busy : document.body.hasAttribute("data-busy")) || tab.lightEditTask) {
 		return;
 	}
 	let openSeq = state.openSeq;
+	const fg = isForegroundDocument(tab);
 	const active = document.activeElement;
 	const focusCanvas = !TOOLBAR_INPUT_OPERATIONS.has(name);
 	const toolbarFocus = !focusCanvas && el.editorTools.contains(active) && active.matches('input:not([type="color"]), textarea') ? active : null;
-	const previous = pageView.currentPageInfo() || state.doc.pages[Math.min(state.pageIndex, state.doc.pages.length - 1)] || {};
+	const previous = (fg ? pageView.currentPageInfo() : null) || state.doc.pages[Math.min(state.pageIndex, state.doc.pages.length - 1)] || {};
 	const originalDocument = state.doc;
-	const before = editorLocation(), revision = state.editorInfo.revision, wasmSeq = state.wasmSeq;
+	const before = fg ? editorLocation() : null, revision = state.editorInfo.revision, wasmSeq = state.wasmSeq;
 	const restoring = name === "ofdgoUndo" || name === "ofdgoRedo";
-	const { scrollLeft, scrollTop } = el.viewerPanel;
+	const { scrollLeft, scrollTop } = fg ? el.viewerPanel : { scrollLeft: 0, scrollTop: 0 };
 	const importing = name === "ofdgoImportPages" || name === "ofdgoImportImages" || name === "ofdgoImportDocuments";
 	const changingFont = name === "ofdgoChangeFontBinding" || name === "ofdgoProcessFonts";
 	const lightEdit = (ai || LIGHT_EDIT_OPERATIONS.has(name)) && !importing && !changingFont;
@@ -9092,11 +9092,23 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			doc = await runChangeCall();
 		}
 		if (tab.closed || state.doc !== originalDocument || state.editorInfo?.revision !== revision) return;
-		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
+		if (name === "ofdgoProcessFonts") state.fontProcessResult = doc.fontChanges || [];
+		if (name === "ofdgoReplaceText") state.lastReplaceResult = doc.replaceResult || null;
+		if (name === "ofdgoRedactRegions" || name === "ofdgoRedactSearch") state.lastRedactReport = doc.report || null;
+		if (name === "ofdgoHeaderFooterAction") state.lastHeaderFooterResult = { rules: Array.isArray(doc.rules) ? doc.rules : [], managedObjects: doc.managedObjects && typeof doc.managedObjects === "object" ? doc.managedObjects : {} };
+		if (name === "ofdgoAppendFlowContent") state.lastFlowResult = doc.flow || null;
+		state.lastChangedIDs = Array.isArray(doc.selectedIDs) ? doc.selectedIDs : [];
+		if (!fg || !isForegroundDocument(tab) || openSeq !== state.openSeq) {
 			if (!tab.closed && doc.pages) {
+				if (doc.revision === state.editorInfo?.revision) return true;
 				tab.state.doc = doc;
 				tab.state.editorInfo = buildEditorInfo(doc);
 				tab.state.dirty = state.encryptionDirty || state.fontDirty || doc.revision !== state.savedRevision;
+				if (name === "ofdgoAppendFlowContent" && Number.isInteger(doc.flow?.endPage) && doc.flow.endPage >= 0 && doc.flow.endPage < doc.pageCount) {
+					tab.state.pageIndex = doc.flow.endPage;
+				} else if (tab.state.pageIndex >= doc.pageCount) {
+					tab.state.pageIndex = Math.max(0, doc.pageCount - 1);
+				}
 				clearTabPageCaches(tab.state);
 				await refreshDocumentTab(tab);
 				return true;
@@ -9104,12 +9116,6 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			return;
 		}
 		if (name === "ofdgoChangeInvoice") invoicePanel.result = doc.invoiceResult;
-		if (name === "ofdgoProcessFonts") state.fontProcessResult = doc.fontChanges || [];
-		if (name === "ofdgoReplaceText") state.lastReplaceResult = doc.replaceResult || null;
-		if (name === "ofdgoRedactRegions" || name === "ofdgoRedactSearch") state.lastRedactReport = doc.report || null;
-		if (name === "ofdgoHeaderFooterAction") state.lastHeaderFooterResult = { rules: Array.isArray(doc.rules) ? doc.rules : [], managedObjects: doc.managedObjects && typeof doc.managedObjects === "object" ? doc.managedObjects : {} };
-		if (name === "ofdgoAppendFlowContent") state.lastFlowResult = doc.flow || null;
-		state.lastChangedIDs = Array.isArray(doc.selectedIDs) ? doc.selectedIDs : [];
 		const isRichTextCommit = name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText";
 		if (doc.changes?.fontsChanged || changingFont || restoring) state.recoveredFonts?.clear();
 		if (doc.revision === state.editorInfo?.revision && !(isRichTextCommit && canvasEditor.input?.refreshPending)) {
@@ -9304,6 +9310,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		refreshManagement = false;
 		if (changingFont) err.message = fontBindingError(err.message);
 		if (name === "ofdgoChangeInvoice") err.message = invoiceIssues([err.message]);
+		if (ai) throw err;
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
 			if ((name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText" || name === "ofdgoUpdateText" || name === "ofdgoUpdateTextSelection") && canvasEditor.input?.saving) {
 				canvasEditor.setTextError(err);
@@ -9355,8 +9362,6 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				el.stampLibraryStatus.textContent = err.message;
 			} else if (resourceElements.Panel.open) {
 				resourceElements.Status.textContent = resourceError(err.message);
-			} else if (ai) {
-				throw err;
 			} else {
 				showError(err, false);
 			}
@@ -14996,8 +15001,6 @@ async function downloadResource(attachment, api, label) {
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) {
 			if (err.name === "AbortError") {
 				setStatus("下载已取消");
-			} else if (ai) {
-				throw err;
 			} else {
 				showError(err, false);
 			}
@@ -22055,28 +22058,25 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 
 function mountAssistantFeature() {
 	return createAssistantFeature({
-		pageView, canvasEditor, editButton: el.editButton, mmToPx: MM_TO_PX,
+		pageView, canvasEditor, mmToPx: MM_TO_PX,
 		getState: () => state, getTab: documentTab, readFont: readTextFont,
+		isForeground: isForegroundDocument, toggleEditor, waitLightEdit,
+		normalizeDoc: normalizeDocument, editorInfo: buildEditorInfo,
+		clearCaches: clearTabPageCaches, refreshTab: refreshDocumentTab,
+		cancelReads: cancelEditorEntryPendingReads, setTabBusy: setBusy,
+		finishSource: completeSource, releaseSrc: s => nativeHost && releaseNative(s),
 		editorFonts: () => editorFonts(null),
-		queryFonts: () => fontManager.canReadLocal() && !fontManager.catalogLoaded && fontManager.permission !== "denied"
-			? fontManager.queryLocal().then(() => { refreshEditorFonts(); void loadEditorFonts(false, documentTab()); }).catch(() => {}) : Promise.resolve(),
-		warmFonts: () => { void loadEditorFonts(false, documentTab()).catch(() => {}); },
-		probeFont: (file, tab = documentTab()) => fontManager.loadFileFaces(file, tab.state.ready ? inspectEditorFont(tab) : null),
+		queryFonts: (t = documentTab()) => fontManager.canReadLocal() && !fontManager.catalogLoaded && fontManager.permission !== "denied"
+			? fontManager.queryLocal().then(() => { refreshEditorFonts(); void loadEditorFonts(false, t); }).catch(() => {}) : Promise.resolve(),
+		warmFonts: (t = documentTab()) => { void loadEditorFonts(false, t).catch(() => {}); },
+		probeFont: (f, t = documentTab()) => fontManager.loadFileFaces(f, t.state.ready ? inspectEditorFont(t) : null),
 		ensureEngine: ensureTabEngine, callTab: callTabWASM,
-		callWASM: (n, ...a) => callTabWASM(documentTab(), n, ...a, wasmCallOptions({ silent: true })),
-		changeDocument: (n, ...a) => changeDocument(n, AI_ORIGIN, ...a),
+		callWASM: (t, n, ...a) => callTabWASM(t || documentTab(), n, ...a, wasmCallOptions({ silent: true })),
+		changeDocument: (t, n, ...a) => changeDocument(n, { [AI_ORIGIN]: t || documentTab() }, ...a),
 		renderPage: (i, o) => runViewAction(() => pageView.renderPage(i, { fit: false, ...o })),
-		openTargetTab: async () => {
-			if (state.doc) await openEmptyDocumentTab();
-			const target = documentTab();
-			if (target.state.doc) throw new Error("无法新建标签页");
-			return target;
-		},
-		finishCreate: async (t, doc) => {
-			Object.assign(t.state, { editing: true, editorInfo: buildEditorInfo(doc), dirty: true, doc });
-			if (isForegroundDocument(t)) { await openDocument({ doc, skipAutoFonts: true, silentBusy: true, openSeq: t.state.openSeq }); updateTextFonts(null, true); updateControls(); }
-			updateWorkspaceDirty();
-		},
+		openEmptyTab: openEmptyDocumentTab,
+		addTab: () => { const t = createDocumentTab(); workspace.tabs.push(t); renderDocumentTabs(); return t; },
+		mountCreated: async (t, doc) => { await openDocument({ doc, skipAutoFonts: true, silentBusy: true, openSeq: t.state.openSeq }); updateTextFonts(null, true); updateControls(); updateWorkspaceDirty(); },
 		setStatus: (t, b) => setAppearanceStatus(t, b, "assistant"),
 		reportError: e => reportAppearanceError(e, "assistant"),
 	});
