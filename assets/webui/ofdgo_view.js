@@ -3216,7 +3216,7 @@ export function createPageView(context) {
 						delete page.images;
 						imagesAdopted = true;
 						if (!task.preview && page.imageNames.length > 0) {
-							if (task.upgrade || task.refresh && state.editing) {
+							if (task.upgrade || task.refresh && (state.editing || page.raster)) {
 								await decodeImagesBounded(state, page.imageNames, MAX_IMAGE_DECODE_CONCURRENCY);
 							} else if (priority <= 2 || task.index === state.pageIndex || rt.inViewportPages.has(task.index) || state.visiblePages.has(task.index)) {
 								enqueueImageDecode(state, task.openSeq, page.imageNames);

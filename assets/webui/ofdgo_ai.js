@@ -95,7 +95,7 @@ const AI_PROMPTS = {
 			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB。",
 			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接针对其ID原地修改，否则先查询对象或读取表格，再用update_object、manage_table或manage_annotations原地处理，避免删除重建。",
 			"排版分工：成篇正文、报告、公文与多页书稿优先用append_flow_content自动分页排版（支持多级标题同步左侧大纲autoOutline、toc正文目录、code代码块、中式列表、表格富文本混排、columns卡片分栏、贴图imageRef与文档图resourceID复用、首页/奇偶页眉脚），并配合可用字体区分层级；封面、海报或自由定位组合insert_shape、insert_svg、insert_image与insert_text（均返回objectID与外接框），多对象对齐/分布/跨页复制用layout_objects，按底到顶顺序插入防遮挡。",
-			"长文档续排：撰写多页长文或书稿时按章节连续分批调用append_flow_content，用上一批返回的endPage与cursorY或pageBreak衔接（已有眉脚自动刷新总页数），直至全部内容完整交付，勿省略或中途停手。",
+			"长文档续排：撰写多页长文或书稿时按章节连续分批调用append_flow_content，紧接上一批须同时传入返回的startPage=endPage与startY=cursorY（另起新页则在blocks首项加pageBreak），已有眉脚会自动刷新总页数，直至全部内容完整交付，勿省略或中途停手。",
 			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）与文档已有图片（resourceID）均可用于insert_image或流式image块直接插入文档。",
 			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票" + (visionEnabled ? "、批注与截页（inspect_page_image既可按自适应高清截整页，也可传objectID或resourceID提取单张高清原图查看细节），一切以工具真实返回为准不编造；复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "与批注，一切以工具真实返回为准不编造；避免重复无效调用。"),
 			"用简洁中文回复最终结果，不使用多余表情符号。",
@@ -127,7 +127,7 @@ const AI_PROMPTS = {
 			attHint = `已贴图片：${attachments.map(a => `${a.ref}(${a.width}×${a.height}px)`).join("、")}。`;
 		}
 		return cur.doc
-			? `文件：${cur.doc.name || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${selHint}${attHint}${fontHint}`
+			? `文件：${cur.fileName || cur.doc.title || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${selHint}${attHint}${fontHint}`
 			: `未打开文档。${attHint}${fontHint}`;
 	},
 	buildAttachmentNote(list) {
@@ -975,7 +975,7 @@ const AI_TOOLS = [
 				detail: `共${st.doc.pageCount}页`,
 				result: {
 					opened: true,
-					name: st.doc.name || "",
+					name: st.fileName || "",
 					title: st.doc.title || "",
 					author: st.doc.author || "",
 					subject: st.doc.subject || "",
@@ -1214,8 +1214,8 @@ const AI_TOOLS = [
 		parameters: {
 			type: "object",
 			properties: {
-				startPage: { type: "integer", description: "起始页（0或省略为末页）" },
-				startY: { type: "number", description: "起始纵坐标mm(0为顶边距)" },
+				startPage: { type: "integer", description: "起始页（1基；0或省略为末页；续排紧接上一批时须同时传startPage=endPage与startY=cursorY）" },
+				startY: { type: "number", description: "起始纵坐标mm（小于顶边距时按顶边距起始；续排时传上一批返回的cursorY）" },
 				marginTop: { type: "number" },
 				marginBottom: { type: "number" },
 				marginLeft: { type: "number" },
@@ -1296,6 +1296,8 @@ const AI_TOOLS = [
 							imageRef: { type: "string", description: "image块引用的用户贴图标识（如img_1），与resourceID二选一" },
 							resourceID: { type: "string", description: "image块复用的文档内已有图片资源ID（可从list_page_objects获得）" },
 							caption: { type: "string", description: "svg/image块图注" },
+							captionSize: { type: "number", description: "图注字号pt" },
+							captionColor: { type: "string", description: "图注颜色#RRGGBB" },
 							table: {
 								type: "object",
 								description: "表格块规范",
@@ -1401,41 +1403,27 @@ const AI_TOOLS = [
 			const convertBlock = async rawBlk => {
 				if (!rawBlk || typeof rawBlk !== "object") return null;
 				const blkType = String(rawBlk.type || "");
-				if (blkType === "svg" || (blkType === "image" && (rawBlk.svg || rawBlk.image?.svg))) {
+				if (blkType === "svg" || blkType === "image") {
 					const rawSVG = rawBlk.svg || rawBlk.image?.svg || "";
-					const rawW = nonNeg(rawBlk.width || rawBlk.image?.width);
-					const rawH = nonNeg(rawBlk.height || rawBlk.image?.height);
-					const rendered = await renderSVGToPNG(rawSVG, rawW || (rawH ? 0 : 140), rawH, baseFont.name);
-					const imgKey = `__ai_img_${extraImages.length + 1}`;
-					extraImages.push({ key: imgKey, data: rendered.bytes });
-					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
-					const out = {
-						type: "image",
-						font: rawBlk.font ? await bindFont(rawBlk.font) : "",
-						spaceBefore: nonNeg(rawBlk.spaceBefore),
-						spaceAfter: nonNeg(rawBlk.spaceAfter),
-						image: {
-							resourceID: imgKey,
-							width: rendered.widthMM,
-							height: rendered.heightMM,
-							align: SVG_ALIGN_SET.has(rawAlign) ? rawAlign : "center",
-							caption: normalizeModelText(rawBlk.caption || rawBlk.image?.caption || ""),
-							captionSize: rawBlk.captionSize ? ptToMM(rawBlk.captionSize) : (rawBlk.image?.captionSize ? ptToMM(rawBlk.image.captionSize) : 0),
-							captionColor: rawBlk.captionColor || rawBlk.image?.captionColor || "",
-						},
-					};
-					if (typeof rawBlk.keepWithNext === "boolean") out.keepWithNext = rawBlk.keepWithNext;
-					return out;
-				}
-				if (blkType === "image") {
-					const reuseID = String(rawBlk.resourceID || rawBlk.image?.resourceID || "").trim();
-					let imgKey = reuseID;
-					if (!imgKey) {
-						const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
-						const att = ctx.getAttachment(ref);
-						if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "请提供imageRef贴图或resourceID文档图片资源");
+					const isSVG = blkType === "svg" || Boolean(rawSVG);
+					let imgKey = "";
+					let widthMM = nonNeg(rawBlk.width || rawBlk.image?.width);
+					let heightMM = nonNeg(rawBlk.height || rawBlk.image?.height);
+					if (isSVG) {
+						const rendered = await renderSVGToPNG(rawSVG, widthMM || (heightMM ? 0 : 140), heightMM, baseFont.name);
 						imgKey = `__ai_img_${extraImages.length + 1}`;
-						extraImages.push({ key: imgKey, data: att.bytes });
+						extraImages.push({ key: imgKey, data: rendered.bytes });
+						widthMM = rendered.widthMM;
+						heightMM = rendered.heightMM;
+					} else {
+						imgKey = String(rawBlk.resourceID || rawBlk.image?.resourceID || "").trim();
+						if (!imgKey) {
+							const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
+							const att = ctx.getAttachment(ref);
+							if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "请提供imageRef贴图或resourceID文档图片资源");
+							imgKey = `__ai_img_${extraImages.length + 1}`;
+							extraImages.push({ key: imgKey, data: att.bytes });
+						}
 					}
 					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
 					const out = {
@@ -1445,8 +1433,8 @@ const AI_TOOLS = [
 						spaceAfter: nonNeg(rawBlk.spaceAfter),
 						image: {
 							resourceID: imgKey,
-							width: nonNeg(rawBlk.width || rawBlk.image?.width),
-							height: nonNeg(rawBlk.height || rawBlk.image?.height),
+							width: widthMM,
+							height: heightMM,
 							align: SVG_ALIGN_SET.has(rawAlign) ? rawAlign : "center",
 							caption: normalizeModelText(rawBlk.caption || rawBlk.image?.caption || ""),
 							captionSize: rawBlk.captionSize ? ptToMM(rawBlk.captionSize) : (rawBlk.image?.captionSize ? ptToMM(rawBlk.image.captionSize) : 0),
@@ -1609,6 +1597,11 @@ const AI_TOOLS = [
 			const extraImagePayload = extraImages.length ? extraImages.map(({ key, data }) => ({ key, data })) : null;
 			const ok = await ctx.changeDocument("ofdgoAppendFlowContent", startPage, startY, JSON.stringify(spec), docFontRef ? null : baseFont.bytes, extraFontPayload, extraImagePayload);
 			if (!ok) throw new Error("排版写入失败");
+			if (spec.headerFooter) {
+				const curState = ctx.getState();
+				const existingRules = Array.isArray(curState.lastHeaderFooterResult?.rules) ? curState.lastHeaderFooterResult.rules : [];
+				curState.lastHeaderFooterResult = { rules: existingRules.length ? existingRules : [spec.headerFooter], managedObjects: curState.lastHeaderFooterResult?.managedObjects || {} };
+			}
 			const flow = ctx.getState().lastFlowResult || { startPage: 0, endPage: ctx.getState().pageIndex, addedPages: 0, objectIDs: [], headings: [] };
 			await ctx.navigatePage(flow.endPage);
 			const headings = Array.isArray(flow.headings) ? flow.headings.map(h => ({ level: h.level, title: h.title, page: h.page + 1 })) : [];
@@ -1778,7 +1771,7 @@ const AI_TOOLS = [
 	{
 		name: "manage_table",
 		label: a => ({ read: "读取表格", update_cells: "更新表格", style_cells: "美化表格", preset: "美化表格" }[a?.action] || "调整表格"),
-		description: "原地读取或修改已有表格（无需删除重建）：支持read读全表、update_cells批量改格、style_cells改底纹/边框/文字样式、insert_row/delete_rows/insert_col/delete_cols、merge/split合并拆分、resize_col/resize_row/distribute_cols/distribute_rows与preset风格。行列均从1开始且第1行包含表头；改前可先read确认行列索引与内容。",
+		description: "原地读取或修改已有表格（新建表格请用append_flow_content的table块）：支持read读全表、update_cells批量改格、style_cells改底纹/边框/文字样式、insert_row/delete_rows/insert_col/delete_cols、merge/split合并拆分、resize_col/resize_row/distribute_cols/distribute_rows与preset风格。行列均从1开始且第1行包含表头；改前可先read确认行列索引与内容。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2003,8 +1996,8 @@ const AI_TOOLS = [
 			const isLine = shape === "line" || shape === "arrow" || shape === "double-arrow";
 			const x = finiteCoord(args.x, 20);
 			const y = finiteCoord(args.y, 20);
-			let w = finiteCoord(args.w, 30);
-			let h = finiteCoord(args.h, isLine ? 0 : 15);
+			let w = finiteCoord(args.w ?? args.width, 30);
+			let h = finiteCoord(args.h ?? args.height, isLine ? 0 : 15);
 			if (isLine) {
 				if (Math.abs(w) < 0.01 && Math.abs(h) < 0.01) w = 30;
 			} else {
@@ -2036,7 +2029,7 @@ const AI_TOOLS = [
 			type: "object",
 			properties: {
 				action: { type: "string", enum: ["list", "add", "update", "delete"], description: "操作类型" },
-				page: { type: "integer", description: "页码（1基；list时省略为全部页，add/update必传）" },
+				page: { type: "integer", description: "页码（1基；list时省略为全部页，add/update/delete默认当前页）" },
 				pages: { type: "string", description: "delete按类型批量删除时的页码范围如1-3，留空为全部页" },
 				kind: { type: "string", enum: ["all", "note", "highlight", "watermark", "stamp", "link"], description: "add支持highlight/note；list与delete可按类型筛选" },
 				id: { type: "string", description: "update或单条delete时的注解ID" },
@@ -2087,8 +2080,8 @@ const AI_TOOLS = [
 					pages: String(pageIdx + 1),
 					x: finiteCoord(args.x, 20),
 					y: finiteCoord(args.y, 20),
-					width: Math.max(4, Number(args.w) || 30),
-					height: Math.max(4, Number(args.h) || 8),
+					width: Math.max(4, Number(args.w ?? args.width) || 30),
+					height: Math.max(4, Number(args.h ?? args.height) || 8),
 					color: args.color || (isHighlight ? "#fde047" : "#0f766e"),
 					alpha: isHighlight ? 110 : 255,
 					text: String(args.remark || ""),
@@ -2183,7 +2176,7 @@ const AI_TOOLS = [
 			if (!text) throw new Error("缺少水印文字");
 			const now = ctx.getState();
 			const total = now.doc?.pageCount || 1;
-			const size = ptToMM(args.size) || ptToMM(36);
+			const size = ptToMM(args.size ?? args.fontSize) || ptToMM(36);
 			const payload = {
 				kind: "watermark",
 				pages: String(args.pages || "").trim() || (total > 1 ? `1-${total}` : "1"),
@@ -2563,12 +2556,11 @@ const AI_TOOLS = [
 					}
 					if (args.font !== undefined && (args.text === undefined || remainingPlain.length > 1)) {
 						const font = await ctx.resolveFont(args.font, { needBytes: true });
-						if (font.bytes) {
-							const fontTargets = args.text !== undefined ? remainingPlain.slice(1) : remainingPlain;
-							const ok = await ctx.changeDocument("ofdgoStyleText", pageIdx, fontTargets, font.bytes, 0, null);
-							if (!ok) throw new Error("修改字体失败");
-							changed = true;
-						}
+						if (!font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+						const fontTargets = args.text !== undefined ? remainingPlain.slice(1) : remainingPlain;
+						const ok = await ctx.changeDocument("ofdgoStyleText", pageIdx, fontTargets, font.bytes, 0, null);
+						if (!ok) throw new Error("修改字体失败");
+						changed = true;
 					}
 					const fmtPatch = {};
 					if (args.fontSize !== undefined && (args.text === undefined || remainingPlain.length > 1)) fmtPatch.size = ptToMM(args.fontSize);
@@ -2786,12 +2778,15 @@ const AI_TOOLS = [
 	{
 		name: "redact_by_pattern",
 		label: () => "密文脱敏",
-		description: "按关键词或正则对全文执行密文涂黑脱敏（未保存前可撤销）。",
+		description: "按关键词或正则对指定页范围或全文执行密文涂黑脱敏（未保存前可撤销）。",
 		parameters: {
 			type: "object",
 			properties: {
 				query: { type: "string", description: "敏感词或正则" },
 				regex: { type: "boolean" },
+				caseSensitive: { type: "boolean", description: "是否区分大小写，默认false" },
+				page: { type: "integer", description: "可选单页页码（1基）" },
+				pages: { type: "string", description: "可选页码范围如1-3，留空为全部页" },
 			},
 			required: ["query"],
 		},
@@ -2799,8 +2794,11 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const query = String(args.query || "").trim();
 			if (!query) throw new Error("缺少脱敏关键词或正则");
-			const opts = { regex: Boolean(args.regex), caseSensitive: false, wholeWord: false, crossLine: true };
-			const ok = await ctx.changeDocument("ofdgoRedactSearch", [], query, opts, JSON.stringify({ fillColor: "#000000", overlayText: "" }), null);
+			const total = ctx.getState().doc?.pageCount || 1;
+			const pageSet = Number(args.page) > 0 ? new Set([clampPage(args.page, total, 1)]) : parsePageScopeSet(args.pages, total);
+			const pageIndices = pageSet ? [...pageSet].map(p => p - 1) : [];
+			const opts = { regex: Boolean(args.regex), caseSensitive: Boolean(args.caseSensitive), wholeWord: false, crossLine: true };
+			const ok = await ctx.changeDocument("ofdgoRedactSearch", pageIndices, query, opts, JSON.stringify({ fillColor: "#000000", overlayText: "" }), null);
 			if (!ok) throw new Error("脱敏失败");
 			const report = ctx.getState().lastRedactReport || {};
 			const count = (report.removedText || 0) + (report.maskedImages || 0) + (report.maskedPaths || 0) + (report.removedAnnotations || 0) || (Array.isArray(report.pages) ? report.pages.length : 0);
@@ -4410,7 +4408,7 @@ class AssistantController {
 	syncMetricsTip(ts = this.getTabState()) {
 		const el = this.options.metrics;
 		const text = ts?.metricsTitle || "";
-		if (!el || el.hidden || !text || (!this.metricsHovered && !el.matches(":hover")) || this.options.panel?.hidden) {
+		if (!el || el.hidden || !text || (!this.metricsHovered && !el.matches(":hover")) || this.options.panel?.hidden || document.body.hasAttribute("data-hide-meta")) {
 			this.hideMetricsTip();
 			return;
 		}
@@ -4418,14 +4416,15 @@ class AssistantController {
 		tip.textContent = text;
 		tip.hidden = false;
 		const rect = el.getBoundingClientRect();
-		if (!rect.width || !rect.height) {
+		const tipRect = tip.getBoundingClientRect();
+		if (!rect.width || !rect.height || !tipRect.width || !tipRect.height) {
 			tip.hidden = true;
 			return;
 		}
-		const tipW = tip.offsetWidth;
-		const tipH = tip.offsetHeight;
-		const left = Math.max(8, Math.min(window.innerWidth - tipW - 8, Math.round(rect.right - tipW)));
-		const top = rect.top - tipH - 6 >= 8 ? Math.round(rect.top - tipH - 6) : Math.round(rect.bottom + 6);
+		const dpr = window.devicePixelRatio || 1;
+		const snap = v => Math.round(v * dpr) / dpr;
+		const left = snap(Math.max(8, Math.min(window.innerWidth - tipRect.width - 8, rect.right - tipRect.width)));
+		const top = snap(rect.top - tipRect.height - 6 >= 8 ? rect.top - tipRect.height - 6 : rect.bottom + 6);
 		tip.style.left = `${left}px`;
 		tip.style.top = `${top}px`;
 	}
@@ -4648,6 +4647,12 @@ class AssistantController {
 			window.addEventListener("blur", () => {
 				this.metricsHovered = false;
 				this.hideMetricsTip();
+			});
+			window.addEventListener("pointerdown", () => {
+				if (!metrics.matches(":hover")) {
+					this.metricsHovered = false;
+					this.hideMetricsTip();
+				}
 			});
 			window.addEventListener("resize", () => this.syncMetricsTip());
 		}
@@ -5559,7 +5564,7 @@ export function createAssistantFeature(api) {
 		busy = flag;
 		syncActionButtons();
 	};
-	const isTabForeground = tab => Boolean(tab && (typeof api.isForeground === "function" ? api.isForeground(tab) : api.getTab() === tab));
+	const isTabForeground = tab => Boolean(tab && api.isForeground(tab));
 	const waitTabIdle = async (tab, signal = null) => {
 		for (let i = 0; i < 400; i++) {
 			if (signal?.aborted) throw new DOMException("已中止请求", "AbortError");
@@ -5650,6 +5655,9 @@ export function createAssistantFeature(api) {
 				if (tab.closed || s.doc !== orig) return;
 				adopted = true;
 				keepPending = Boolean(doc.pendingSource);
+				tab.worker?.configurePages?.(null);
+				tab.resources?.views?.clear();
+				if (!s.editorInfo) s.editorViews.clear();
 				if (!s.editorInfo || prev === s.savedRevision) s.savedRevision = doc.revision;
 				Object.assign(s, {
 					editorSyncPending: false, doc, editorInfo: api.editorInfo(doc), editing: true,
@@ -5660,12 +5668,16 @@ export function createAssistantFeature(api) {
 			}
 			Object.assign(s, { selectObjects: true, panMode: false });
 			api.clearCaches(s);
+			tab.editSwitching = false;
 			await api.refreshTab(tab);
 			if (keepPending) api.finishSource(tab);
 		} finally {
 			if (adopted && !keepPending) await api.releaseSrc(src);
 			tab.editSwitching = false;
-			if (!tab.closed) api.setTabBusy(false, "", 0, "", tab);
+			if (!tab.closed) {
+				api.setTabBusy(false, "", 0, "", tab);
+				if (isTabForeground(tab)) api.syncControls();
+			}
 		}
 	};
 	const ensureEditing = async (tab = api.getTab(), signal = null) => {
@@ -5689,7 +5701,7 @@ export function createAssistantFeature(api) {
 	};
 	let browserFontPrompted = false;
 	const collectAvailableFonts = tab => {
-		const live = typeof api.editorFonts === "function" ? api.editorFonts() : [];
+		const live = api.editorFonts();
 		const fallback = tab?.state?.textFonts || [];
 		const docEmbedded = (tab?.state?.doc?.fonts || [])
 			.filter(f => f?.embedded && f.id)
@@ -5711,7 +5723,7 @@ export function createAssistantFeature(api) {
 	const ensureFontCatalog = async (allowPrompt = false, signal = null, targetTab = null) => {
 		const tab = targetTab || api.getTab();
 		const hasExternal = collectAvailableFonts(tab).some(f => !f.embedded);
-		if (!hasExternal && typeof api.queryFonts === "function") {
+		if (!hasExternal) {
 			if (nativeHost) {
 				await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
 			} else if (allowPrompt && !browserFontPrompted && typeof window.queryLocalFonts === "function") {
@@ -5719,7 +5731,7 @@ export function createAssistantFeature(api) {
 				await raceAbort(api.queryFonts(tab), signal).catch(err => { if (err?.name === "AbortError") throw err; });
 			}
 		}
-		if (typeof api.warmFonts === "function") api.warmFonts(tab);
+		api.warmFonts(tab);
 		return tab;
 	};
 	const listAvailableFonts = async (limit = 16, allowPrompt = false, signal = null, targetTab = null) => {
@@ -5781,7 +5793,7 @@ export function createAssistantFeature(api) {
 			});
 			return { fontID, bytes: loaded?.bytes || null, name: fontChoiceLabel(choice), choiceKey: choice.id };
 		}
-		if (!choice.file && choice.data && !choice.faces && typeof api.probeFont === "function") {
+		if (!choice.file && choice.data && !choice.faces) {
 			const faces = await raceAbort(api.probeFont(choice, tab), signal).catch(err => {
 				if (err?.name === "AbortError") throw err;
 				return null;
@@ -5806,14 +5818,16 @@ export function createAssistantFeature(api) {
 		}
 		return api.addTab();
 	};
-	const createBlankDocument = async (title, width, height, fromTab = null) => {
+	const createBlankDocument = async (title, width, height, fromTab = null, onTabReady = null) => {
 		const w = Number.isFinite(width) && width > 20 ? width : 210, h = Number.isFinite(height) && height > 20 ? height : 297;
 		const docTitle = String(title || "未命名").trim() || "未命名";
 		const target = await openTargetTab(fromTab || api.getTab());
+		if (onTabReady && target && target !== fromTab) onTabReady(target);
 		await api.ensureEngine(target);
 		const doc = await api.callTab(target, "ofdgoCreateDocument", docTitle, w, h, target.state.renderAnnotations);
 		if (!target.closed) {
-			Object.assign(target.state, { editing: true, editorInfo: api.editorInfo(doc), dirty: true, doc });
+			const safeBase = docTitle.replace(/[\\/:*?"<>|]+/g, "_").replace(/\.ofd$/i, "") || "未命名";
+			Object.assign(target.state, { fileName: `${safeBase}.ofd`, editing: true, editorInfo: api.editorInfo(doc), dirty: true, doc });
 			if (isTabForeground(target)) await api.mountCreated(target, doc);
 			else { api.clearCaches(target.state); await api.refreshTab(target); }
 		}
@@ -5870,11 +5884,10 @@ export function createAssistantFeature(api) {
 			},
 			createBlankDocument: async (title, width, height) => {
 				assertOwnerAlive();
-				const { target, info } = await raceAbort(createBlankDocument(title, width, height, ownerTab), signal);
-				if (target && target !== ownerTab) {
+				const { info } = await raceAbort(createBlankDocument(title, width, height, ownerTab, target => {
 					ownerTab = target;
-					if (typeof onTabChange === "function") onTabChange(target);
-				}
+					if (onTabChange) onTabChange(target);
+				}), signal);
 				return info;
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
@@ -6074,5 +6087,6 @@ export function createAssistantFeature(api) {
 		commitControls,
 		switchSession: id => controller.switchTab(id),
 		dropSession: id => controller.dropTab(id),
+		hideTip: () => controller.hideMetricsTip(),
 	};
 }

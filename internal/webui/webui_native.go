@@ -1364,7 +1364,7 @@ func nativeReplacesDocument(name string, args []any) bool {
 func nativePreservesSessionState(name string) bool {
 	switch name {
 	case "ofdgoDiscardSave", "ofdgoDiscardObjects", "ofdgoClearImport", "ofdgoLoadImport",
-		"ofdgoSetBatchFonts", "ofdgoCopyObjects", "ofdgoCaptureObjects", "ofdgoCaptureStyle",
+		"ofdgoSetBatchFonts", "ofdgoCaptureObjects", "ofdgoCaptureStyle",
 		"ofdgoExportObjects", "ofdgoSourceContext":
 		return true
 	}

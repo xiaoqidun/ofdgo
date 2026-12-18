@@ -99,7 +99,7 @@ type flowMeasuredCode struct {
 }
 
 // AppendFlowContent 按流式文档规范自动计算行高、分页、续段与跨页续表，整批写入单步撤销事务
-// 入参: ctx 取消Context（可为nil）, startPage 起始零基页码（负值表示末页）, startY 起始纵坐标毫米（<=0表示顶边距）, spec 流式文档规范
+// 入参: ctx 取消Context（可为nil）, startPage 起始零基页码（负值表示末页）, startY 起始纵坐标毫米（小于顶边距时按顶边距起始）, spec 流式文档规范
 // 返回: FlowResult 排版页码范围与创建对象标识, error 校验、字体或提交错误
 func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY float64, spec FlowDocument) (FlowResult, error) {
 	if e == nil {
@@ -135,6 +135,14 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 			}
 		}
 		if spec.HeaderFooter != nil {
+			hadHF := false
+			if st.addedPages > 0 {
+				var hfErr error
+				hadHF, hfErr = e.HasHeaderFooterRules(ctx)
+				if hfErr != nil {
+					return hfErr
+				}
+			}
 			rule := *spec.HeaderFooter
 			if strings.TrimSpace(rule.Header.Font) == "" && rule.Header.hasText(rule.DifferentFirst, rule.DifferentOddEven) {
 				rule.Header.Font = st.defaultFontID
@@ -145,7 +153,7 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 			if _, err := e.ApplyHeaderFooter(ctx, rule); err != nil {
 				return err
 			}
-			if st.addedPages > 0 {
+			if hadHF && st.addedPages > 0 {
 				if err := e.RefreshHeaderFooter(ctx); err != nil {
 					return err
 				}

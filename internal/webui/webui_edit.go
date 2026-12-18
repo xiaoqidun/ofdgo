@@ -884,10 +884,6 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				}
 				if object.Type == "ImageObject" {
 					item["imageResource"] = object.ImageObject.ResourceID
-					if sz, imgErr := e.currentEditor.ImageSize(object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
-						item["imageWidth"] = sz.X
-						item["imageHeight"] = sz.Y
-					}
 				}
 				if object.Type == "TextObject" {
 					item["bounds"] = e.editorBox(box)
@@ -971,6 +967,12 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 					}
 				}
 				e.editorAppearance(entry.item, entry.object, entry.paint, entry.scale)
+				if entry.object.Type == "ImageObject" && entry.object.ImageObject != nil {
+					if sz, imgErr := e.currentEditor.PageImageSize(index, entry.object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
+						entry.item["imageWidth"] = sz.X
+						entry.item["imageHeight"] = sz.Y
+					}
+				}
 				if entry.object.Type == "CompositeObject" {
 					if tableSnap, isTable := tableSnapshots[entry.id]; isTable {
 						e.editorTable(entry.item, entry.object, tableSnap.table, index, tableSnap.frame, tableSnap.matrix, tableSnap.layout)
@@ -1816,10 +1818,6 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 		}
 		if object.Type == "ImageObject" {
 			item["imageResource"] = object.ImageObject.ResourceID
-			if sz, imgErr := e.currentEditor.ImageSize(object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
-				item["imageWidth"] = sz.X
-				item["imageHeight"] = sz.Y
-			}
 		}
 		if object.Type == "TextObject" {
 			item["bounds"] = e.editorBox(box)
@@ -1857,6 +1855,12 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 		}
 		e.withEditor(func() {
 			e.editorAppearance(item, object, capability.Paint, scale)
+			if object.Type == "ImageObject" && object.ImageObject != nil {
+				if sz, imgErr := e.currentEditor.PageImageSize(index, object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
+					item["imageWidth"] = sz.X
+					item["imageHeight"] = sz.Y
+				}
+			}
 			if object.Type == "CompositeObject" {
 				if isTable {
 					e.editorTable(item, object, tableVal, index, tableFrame, tableMatrix, tableLayout)

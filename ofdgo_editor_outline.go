@@ -223,8 +223,8 @@ func (e *Editor) buildOutlineElementsXML(items []OutlineInfo) ([]byte, error) {
 		}
 		attrs := ofdAttrs{}
 		attrs.add("Title", info.Title)
-		if info.Expanded {
-			attrs.add("Expanded", "true")
+		if !info.Expanded {
+			attrs.add("Expanded", "false")
 		}
 		elem, err := editorXMLContainer("OutlineElem", attrs, inner)
 		if err != nil {

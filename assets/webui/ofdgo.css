@@ -3098,6 +3098,8 @@ body[data-hide-meta] .meta-panel {
 	font-size: 11px;
 	line-height: 1.4;
 	font-variant-numeric: tabular-nums;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	white-space: nowrap;
 	pointer-events: none;
 	user-select: none;
@@ -4342,7 +4344,7 @@ body[data-hide-meta] .meta-panel {
 .outline-row {
 	display: flex;
 	align-items: flex-start;
-	padding: 0 4px 0 calc(4px + var(--outline-depth, 0) * 16px);
+	padding: 0 4px 0 calc(4px + min(var(--outline-depth, 0), 6) * 16px);
 	border-block: 1px solid transparent;
 	border-radius: calc(var(--radius-control) + 1px);
 	background-clip: padding-box;
@@ -4458,6 +4460,23 @@ button.outline-toggle:not(:disabled):hover {
 
 .outline-row:has(> .outline-link.selected) .outline-page {
 	color: var(--accent);
+}
+
+@media (forced-colors: active) {
+	.outline-toggle::before {
+		forced-color-adjust: none;
+		background: ButtonText;
+	}
+
+	.outline-toggle-spacer::before {
+		forced-color-adjust: none;
+		background: GrayText;
+	}
+
+	.outline-row:has(> .outline-link.selected) > .outline-toggle::before,
+	.outline-row:has(> .outline-link.selected) > .outline-toggle-spacer::before {
+		background: HighlightText;
+	}
 }
 
 #outlineList :focus-visible,
@@ -4641,10 +4660,6 @@ button.outline-toggle:not(:disabled):hover {
 	color: var(--text-muted);
 	font-size: 12px;
 	font-variant-numeric: tabular-nums;
-}
-
-button.outline-link:hover {
-	color: var(--accent-strong);
 }
 
 .page-list {
@@ -5318,10 +5333,6 @@ button.outline-link:hover {
 .form-check input[type="checkbox"] {
 	margin: 0;
 	accent-color: var(--accent);
-}
-
-.outline-link.selected {
-	color: var(--accent-strong);
 }
 
 .page-list-item {

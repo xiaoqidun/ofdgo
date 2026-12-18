@@ -2692,7 +2692,7 @@ func (e *Editor) sourceImageMediaPath(id string) (*MultiMedia, string, bool) {
 	for i := len(e.pageScope) - 1; i >= 0; i-- {
 		if parsed := e.pageScope[i]; parsed != nil {
 			if media, ok := parsed.medias.get(id); ok {
-				if !strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+				if !isImageMediaType(media.Type) {
 					return nil, "", false
 				}
 				if rel, ok := parsed.resPaths.get(id); ok && rel != "" {
@@ -2703,7 +2703,7 @@ func (e *Editor) sourceImageMediaPath(id string) (*MultiMedia, string, bool) {
 		}
 	}
 	if media, ok := reader.resolveMediaScoped(nil, id); ok {
-		if strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+		if isImageMediaType(media.Type) {
 			if rel, ok := reader.resolveResPathScoped(nil, id); ok && rel != "" {
 				return &media, reader.ResPath(rel), true
 			}
@@ -2713,7 +2713,7 @@ func (e *Editor) sourceImageMediaPath(id string) (*MultiMedia, string, bool) {
 		if parsed == nil {
 			continue
 		}
-		if media, ok := parsed.medias.get(id); ok && strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+		if media, ok := parsed.medias.get(id); ok && isImageMediaType(media.Type) {
 			if rel, ok := parsed.resPaths.get(id); ok && rel != "" {
 				return &media, reader.ResPath(rel), true
 			}
@@ -2741,12 +2741,12 @@ func (e *Editor) hasScopedImage(scope []*parsedRes, id string) bool {
 	for i := len(scope) - 1; i >= 0; i-- {
 		if parsed := scope[i]; parsed != nil {
 			if media, ok := parsed.medias.get(key); ok {
-				return strings.EqualFold(strings.TrimSpace(media.Type), "Image")
+				return isImageMediaType(media.Type)
 			}
 		}
 	}
 	if media, ok := e.source.reader.resolveMediaScoped(nil, key); ok {
-		return strings.EqualFold(strings.TrimSpace(media.Type), "Image")
+		return isImageMediaType(media.Type)
 	}
 	return false
 }
@@ -2774,7 +2774,7 @@ func (e *Editor) ensureSharedImageResource(ctx context.Context, id string) (stri
 	var srcScope *parsedRes
 	for i := len(e.pageScope) - 1; i >= 0; i-- {
 		if parsed := e.pageScope[i]; parsed != nil {
-			if media, ok := parsed.medias.get(key); ok && strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+			if media, ok := parsed.medias.get(key); ok && isImageMediaType(media.Type) {
 				srcScope = parsed
 				break
 			}
@@ -2789,7 +2789,7 @@ func (e *Editor) ensureSharedImageResource(ctx context.Context, id string) (stri
 			if parsed == nil {
 				continue
 			}
-			if media, ok := parsed.medias.get(key); ok && strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+			if media, ok := parsed.medias.get(key); ok && isImageMediaType(media.Type) {
 				srcScope = parsed
 				break
 			}
