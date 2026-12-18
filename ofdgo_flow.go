@@ -19,6 +19,7 @@ import (
 	"strings"
 )
 
+// 流式排版块类型常量
 const (
 	// FlowBlockTitle 标题排版块
 	FlowBlockTitle FlowBlockKind = "title"
@@ -48,6 +49,7 @@ const (
 	FlowBlockPageBreak FlowBlockKind = "pageBreak"
 )
 
+// 流式列表编号与符号风格常量
 const (
 	// FlowListBullet 实心圆点无序列表
 	FlowListBullet FlowListStyle = "bullet"
@@ -186,7 +188,7 @@ type FlowCode struct {
 	Padding     float64 `json:"padding,omitempty"`
 }
 
-// FlowTOCEntry 定义正文目录块中的单条目录项，页码从1开始
+// FlowTOCEntry 定义正文目录块中的单条目录项，Level从1开始，Page为从1开始的页码（0表示不显示页码）
 type FlowTOCEntry struct {
 	Level int    `json:"level,omitempty"`
 	Title string `json:"title"`
@@ -201,7 +203,7 @@ type FlowTOC struct {
 	Entries []FlowTOCEntry `json:"entries,omitempty"`
 }
 
-// FlowHeading 记录流式排版中单个标题块的层级、纯文本标题与零基落位页码
+// FlowHeading 记录流式排版中单个标题块的层级（从1开始）、纯文本标题与零基落位页码
 type FlowHeading struct {
 	Level int    `json:"level"`
 	Title string `json:"title"`
@@ -253,7 +255,7 @@ type FlowBlock struct {
 	ColumnGap    float64       `json:"columnGap,omitempty"`
 }
 
-// FlowResult 返回流式排版的起止页码、新增页数、创建对象标识、标题落位记录及最终纵坐标
+// FlowResult 返回流式排版的起止零基页码、新增页数、创建对象标识、标题落位记录及最终纵坐标
 type FlowResult struct {
 	StartPage  int           `json:"startPage"`
 	EndPage    int           `json:"endPage"`
@@ -313,6 +315,9 @@ func (b FlowBlock) Validate() error {
 // Validate 校验单个段内富文本片段字段合法性
 // 返回: error 校验错误
 func (r FlowRun) Validate() error {
+	if !structureXMLText(r.Text) {
+		return fmt.Errorf("invalid run text")
+	}
 	if !finite(r.FontSize) || r.FontSize < 0 {
 		return fmt.Errorf("invalid run fontSize")
 	}
@@ -333,9 +338,19 @@ func (r FlowRun) Validate() error {
 // 返回: error 校验错误
 func (t FlowTable) Validate() error {
 	cols := max(len(t.Headers), len(t.RichHeaders))
+	for _, h := range t.Headers {
+		if !structureXMLText(h) {
+			return fmt.Errorf("invalid table header text")
+		}
+	}
 	for _, row := range t.Rows {
 		if len(row) > cols {
 			cols = len(row)
+		}
+		for _, cell := range row {
+			if !structureXMLText(cell) {
+				return fmt.Errorf("invalid table cell text")
+			}
 		}
 	}
 	for _, row := range t.RichRows {
@@ -386,9 +401,15 @@ func (t FlowTable) Validate() error {
 	if len(t.Headers) > 0 || len(t.RichHeaders) > 0 {
 		totalRows++
 	}
-	for _, m := range t.Merges {
+	for i, m := range t.Merges {
 		if m.Row < 0 || m.Col < 0 || m.RowSpan < 1 || m.ColSpan < 1 || m.Row+m.RowSpan > totalRows || m.Col+m.ColSpan > cols {
 			return fmt.Errorf("invalid table merge (%d,%d,%d,%d)", m.Row, m.Col, m.RowSpan, m.ColSpan)
+		}
+		for j := i + 1; j < len(t.Merges); j++ {
+			o := t.Merges[j]
+			if m.Row < o.Row+o.RowSpan && o.Row < m.Row+m.RowSpan && m.Col < o.Col+o.ColSpan && o.Col < m.Col+m.ColSpan {
+				return fmt.Errorf("overlapping table merges (%d,%d,%d,%d) and (%d,%d,%d,%d)", m.Row, m.Col, m.RowSpan, m.ColSpan, o.Row, o.Col, o.RowSpan, o.ColSpan)
+			}
 		}
 	}
 	return nil
@@ -399,6 +420,9 @@ func (t FlowTable) Validate() error {
 func (im FlowImage) Validate() error {
 	if len(im.Data) == 0 && strings.TrimSpace(im.ResourceID) == "" {
 		return fmt.Errorf("image block requires data or resourceID")
+	}
+	if !structureXMLText(im.Caption) {
+		return fmt.Errorf("invalid image caption")
 	}
 	for _, v := range []float64{im.Width, im.Height, im.CaptionSize} {
 		if !finite(v) || v < 0 {
@@ -423,6 +447,9 @@ func (im FlowImage) Validate() error {
 // Validate 校验提示或引用框的颜色、内边距与混排片段合法性
 // 返回: error 校验错误
 func (c FlowCallout) Validate() error {
+	if !structureXMLText(c.Title) || !structureXMLText(c.Text) {
+		return fmt.Errorf("invalid callout text")
+	}
 	for _, v := range []float64{c.AccentWidth, c.Padding} {
 		if !finite(v) || v < 0 {
 			return fmt.Errorf("invalid callout metric")
@@ -446,9 +473,12 @@ func (c FlowCallout) Validate() error {
 	return nil
 }
 
-// Validate 校验代码块尺寸、颜色配置合法性
+// Validate 校验代码块文本、尺寸与颜色配置合法性
 // 返回: error 校验错误
 func (c FlowCode) Validate() error {
+	if !structureXMLText(c.Language) || !structureXMLText(c.Code) {
+		return fmt.Errorf("invalid code text")
+	}
 	for _, v := range []float64{c.AccentWidth, c.Padding} {
 		if !finite(v) || v < 0 {
 			return fmt.Errorf("invalid code metric")
@@ -470,6 +500,9 @@ func (c FlowCode) Validate() error {
 // Validate 校验目录块缩进、引导符风格及条目合法性
 // 返回: error 校验错误
 func (t FlowTOC) Validate() error {
+	if !structureXMLText(t.Title) {
+		return fmt.Errorf("invalid toc title")
+	}
 	if !finite(t.Indent) || t.Indent < 0 {
 		return fmt.Errorf("invalid toc indent")
 	}
@@ -479,8 +512,41 @@ func (t FlowTOC) Validate() error {
 		return fmt.Errorf("invalid toc leader %q", t.Leader)
 	}
 	for _, entry := range t.Entries {
-		if entry.Level < 0 || entry.Page < 0 {
+		if entry.Level < 0 || entry.Page < 0 || !structureXMLText(entry.Title) {
 			return fmt.Errorf("invalid toc entry")
+		}
+	}
+	return nil
+}
+
+// Validate 校验多栏单栏样式配置及内部子排版块合法性
+// 返回: error 校验错误
+func (col FlowColumn) Validate() error {
+	return col.validateDepth(1)
+}
+
+// validateDepth 按嵌套层级校验单栏样式及内部子排版块合法性
+// 入参: depth 子块所在嵌套深度
+// 返回: error 校验错误
+func (col FlowColumn) validateDepth(depth int) error {
+	for _, v := range []float64{col.Width, col.BorderWidth, col.Padding} {
+		if !finite(v) || v < 0 {
+			return fmt.Errorf("invalid column metric")
+		}
+	}
+	if col.Background != "" {
+		if _, err := normalizeHeaderFooterColor(col.Background); err != nil {
+			return fmt.Errorf("background: %w", err)
+		}
+	}
+	if col.BorderColor != "" {
+		if _, err := normalizeHeaderFooterColor(col.BorderColor); err != nil {
+			return fmt.Errorf("borderColor: %w", err)
+		}
+	}
+	for j, child := range col.Blocks {
+		if err := child.validateDepth(depth); err != nil {
+			return fmt.Errorf("block %d: %w", j, err)
 		}
 	}
 	return nil
@@ -497,6 +563,14 @@ func (b FlowBlock) validateDepth(depth int) error {
 	}
 	if depth > 0 && (b.Type == FlowBlockColumns || b.Type == FlowBlockTable || b.Type == FlowBlockPageBreak || b.Type == FlowBlockTOC) {
 		return fmt.Errorf("block type %q is not allowed inside columns", b.Type)
+	}
+	if !structureXMLText(b.Text) {
+		return fmt.Errorf("invalid block text")
+	}
+	for _, item := range b.Items {
+		if !structureXMLText(item) {
+			return fmt.Errorf("invalid list item text")
+		}
 	}
 	if b.Level < 0 {
 		return fmt.Errorf("invalid block level")
@@ -562,25 +636,8 @@ func (b FlowBlock) validateDepth(depth int) error {
 			return fmt.Errorf("columns block requires 2 to 4 columns")
 		}
 		for i, col := range b.Columns {
-			for _, v := range []float64{col.Width, col.BorderWidth, col.Padding} {
-				if !finite(v) || v < 0 {
-					return fmt.Errorf("invalid column %d metric", i)
-				}
-			}
-			if col.Background != "" {
-				if _, err := normalizeHeaderFooterColor(col.Background); err != nil {
-					return fmt.Errorf("column %d background: %w", i, err)
-				}
-			}
-			if col.BorderColor != "" {
-				if _, err := normalizeHeaderFooterColor(col.BorderColor); err != nil {
-					return fmt.Errorf("column %d borderColor: %w", i, err)
-				}
-			}
-			for j, child := range col.Blocks {
-				if err := child.validateDepth(depth + 1); err != nil {
-					return fmt.Errorf("column %d block %d: %w", i, j, err)
-				}
+			if err := col.validateDepth(depth + 1); err != nil {
+				return fmt.Errorf("column %d: %w", i, err)
 			}
 		}
 	}

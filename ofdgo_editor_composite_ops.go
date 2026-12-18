@@ -630,6 +630,16 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 			if srcOrigin := e.snapshotOrigin(source); srcOrigin != nil && srcOrigin.page != nil && srcOrigin.page.original != nil {
 				srcScope = srcOrigin.page.original.pageResources
 				restoreOrigin = e.bindPageResources(srcOrigin.page.original)
+			} else if e.source != nil && source.Type == "ImageObject" && source.ImageObject != nil && source.ImageObject.ResourceID != "" {
+				if !e.hasScopedImage(dstScope, source.ImageObject.ResourceID) {
+					mapped, promErr := e.ensureSharedImageResource(context.Background(), source.ImageObject.ResourceID)
+					if promErr != nil {
+						return promErr
+					}
+					imgCopy := *source.ImageObject
+					imgCopy.ResourceID = mapped
+					source.ImageObject = &imgCopy
+				}
 			}
 			id, err := e.nextID()
 			if err != nil {

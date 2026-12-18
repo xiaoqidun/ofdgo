@@ -840,6 +840,16 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 		if origin := e.snapshotOrigin(object); origin != nil && origin.page != nil && origin.page.original != nil {
 			srcScope = origin.page.original.pageResources
 			restoreOrigin = e.bindPageResources(origin.page.original)
+		} else if e.source != nil && object.Type == "ImageObject" && object.ImageObject != nil && strings.TrimSpace(object.ImageObject.ResourceID) != "" {
+			if !e.hasScopedImage(dstScope, object.ImageObject.ResourceID) {
+				mapped, promErr := e.ensureSharedImageResource(ctx, object.ImageObject.ResourceID)
+				if promErr != nil {
+					return nil, promErr
+				}
+				imgCopy := *object.ImageObject
+				imgCopy.ResourceID = mapped
+				object.ImageObject = &imgCopy
+			}
 		}
 		result[i] = formatUnitID(baseMaxID + uint64(i) + 1)
 		copied, err := validation.prepareCopiedObject(result[i], object)

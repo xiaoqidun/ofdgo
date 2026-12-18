@@ -27,6 +27,7 @@ import (
 	"io/fs"
 	"math"
 	"net/url"
+	"path"
 	"reflect"
 	"slices"
 	"strconv"
@@ -44,6 +45,8 @@ const (
 	defaultTableBorderRGB = "139 154 162"
 	// defaultTableBorderHex 表格默认边框十六进制色值
 	defaultTableBorderHex = "#8b9aa2"
+	// webuiMaxInspectImageBytes 阅读态按图提取时的单图最大允许字节数
+	webuiMaxInspectImageBytes = 64 << 20
 )
 
 // rawTableBorderSide 表示浏览器传入的单边边框配置
@@ -68,6 +71,47 @@ type flowContentActionInfo struct {
 	editorInfo
 	Flow        ofdgo.FlowResult `json:"flow"`
 	SelectedIDs []string         `json:"selectedIDs,omitempty"`
+}
+
+// webuiBoxString 将矩形格式化为无科学计数法的OFD边界字符串
+// 入参: box 矩形范围
+// 返回: string 边界文本
+func webuiBoxString(box ofdgo.Box) string {
+	format := func(v float64) string {
+		if math.Abs(v) < 1e-9 {
+			return "0"
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return format(box.X) + " " + format(box.Y) + " " + format(box.W) + " " + format(box.H)
+}
+
+// sameWebUIObjectID 按去前导零数字归一化比较对象标识是否等价
+// 入参: a, b 待比较标识
+// 返回: bool 是否等价
+func sameWebUIObjectID(a, b string) bool {
+	na, nb := strings.TrimSpace(a), strings.TrimSpace(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	ua, errA := strconv.ParseUint(na, 10, 64)
+	ub, errB := strconv.ParseUint(nb, 10, 64)
+	return errA == nil && errB == nil && ua == ub
+}
+
+// findPageImageResourceID 在图层对象列表中按归一化标识查找匹配图片对象的资源标识
+// 入参: objects 图形对象列表, targetID 目标图片对象标识
+// 返回: string 图片资源标识，未找到时为空
+func findPageImageResourceID(objects []ofdgo.GraphicObject, targetID string) string {
+	for _, obj := range objects {
+		if obj.Type == "ImageObject" && obj.ImageObject != nil && sameWebUIObjectID(obj.ImageObject.ID, targetID) {
+			return strings.TrimSpace(obj.ImageObject.ResourceID)
+		}
+	}
+	return ""
 }
 
 // newTableBorderNoneMap 创建不可见单元格边框的独立摘要映射
@@ -4623,23 +4667,47 @@ func (e *businessEngine) reshapeLine(args []platformValue) (any, error) {
 	})
 }
 
-// copyObjects 复制选区并返回新对象标识，复用字体和图片资源
-// 入参: args 页码、对象标识列表和位移
+// copyObjects 复制选区到同页或指定目标页并返回新对象标识，复用字体和图片资源
+// 入参: args 源页码、对象标识列表、横纵位移及可选目标页码
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) copyObjects(args []platformValue) (any, error) {
+	if len(args) < 4 {
+		return nil, fmt.Errorf("missing copy objects arguments")
+	}
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
 	}
-	sourcePage := args[0].Int()
+	if args[0].Type() != platformTypeNumber {
+		return nil, fmt.Errorf("invalid source page index")
+	}
+	srcFloat := args[0].Float()
+	if math.IsNaN(srcFloat) || math.IsInf(srcFloat, 0) || math.Trunc(srcFloat) != srcFloat {
+		return nil, fmt.Errorf("invalid source page index")
+	}
+	sourcePage := int(srcFloat)
 	targetPage := sourcePage
-	if len(args) > 4 && args[4].Type() == platformTypeNumber {
-		targetPage = args[4].Int()
+	if len(args) > 4 && !isNilValue(args[4]) {
+		if args[4].Type() != platformTypeNumber {
+			return nil, fmt.Errorf("invalid target page index")
+		}
+		dstFloat := args[4].Float()
+		if math.IsNaN(dstFloat) || math.IsInf(dstFloat, 0) || math.Trunc(dstFloat) != dstFloat {
+			return nil, fmt.Errorf("invalid target page index")
+		}
+		targetPage = int(dstFloat)
+	}
+	if targetPage < 0 || targetPage >= e.currentEditor.PageCount() {
+		return nil, fmt.Errorf("target page %d out of range", targetPage)
+	}
+	dx, dy := args[2].Float(), args[3].Float()
+	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
+		return nil, fmt.Errorf("invalid copy offset")
 	}
 	objects, err := e.currentEditor.Objects(sourcePage, e.stringsFromJS(args[1]))
 	if err != nil {
 		return nil, err
 	}
-	return e.copyEditorObjects(targetPage, objects, args[2].Float(), args[3].Float())
+	return e.copyEditorObjects(targetPage, objects, dx, dy)
 }
 
 // captureObjects 保存独立选区快照，不修改文档或历史
@@ -5175,24 +5243,37 @@ func (e *businessEngine) resizeObjects(args []platformValue) (any, error) {
 	})
 }
 
-// changeOutline 新增、修改或删除层级目录
-// 入参: args 操作、层级索引、标题及目标页面索引
+// changeOutline 新增、修改、删除、整树替换或清空层级目录
+// 入参: args 操作（add/update/delete/replace/clear）、层级索引、标题或目录树JSON及目标页面索引
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) changeOutline(args []platformValue) (any, error) {
+	if len(args) < 2 {
+		return nil, fmt.Errorf("missing outline arguments")
+	}
+	action := strings.TrimSpace(optionalString(args[0]))
 	path := e.indexesFromJS(args[1])
 	info, err := e.changeObjects(func() error {
-		switch args[0].String() {
+		switch action {
 		case "add":
+			if len(args) < 4 {
+				return fmt.Errorf("missing outline add arguments")
+			}
 			var err error
 			path, err = e.currentEditor.AddOutline(path, args[2].String(), args[3].Int())
 			return err
 		case "update":
+			if len(args) < 4 {
+				return fmt.Errorf("missing outline update arguments")
+			}
 			return e.currentEditor.UpdateOutline(path, args[2].String(), args[3].Int())
 		case "delete":
 			err := e.currentEditor.DeleteOutline(path)
 			path = nil
 			return err
 		case "replace":
+			if len(args) < 3 {
+				return fmt.Errorf("missing outline tree payload")
+			}
 			var items []ofdgo.OutlineInfo
 			if err := json.Unmarshal([]byte(optionalString(args[2])), &items); err != nil {
 				return fmt.Errorf("invalid outline tree: %w", err)
@@ -5203,7 +5284,7 @@ func (e *businessEngine) changeOutline(args []platformValue) (any, error) {
 			path = nil
 			return e.currentEditor.SetOutlines(nil)
 		default:
-			return fmt.Errorf("unsupported outline action %q", args[0].String())
+			return fmt.Errorf("unsupported outline action %q", action)
 		}
 	})
 	if err != nil {
@@ -5663,13 +5744,8 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 				return nil, err
 			}
 			for _, layer := range content.Content.Layer {
-				for _, obj := range layer.Objects {
-					if obj.Type == "ImageObject" && obj.ImageObject != nil && obj.ImageObject.ID == objectID {
-						resourceID = strings.TrimSpace(obj.ImageObject.ResourceID)
-						break
-					}
-				}
-				if resourceID != "" {
+				if found := findPageImageResourceID(layer.Objects, objectID); found != "" {
+					resourceID = found
 					break
 				}
 			}
@@ -5682,7 +5758,11 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	var format string
 	if e.currentEditor != nil {
 		var err error
-		rawData, format, err = e.currentEditor.ImageData(ctx, resourceID)
+		if page >= 0 {
+			rawData, format, err = e.currentEditor.PageImageData(ctx, page, resourceID)
+		} else {
+			rawData, format, err = e.currentEditor.ImageData(ctx, resourceID)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -5692,14 +5772,20 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 			return nil, err
 		}
 		format = strings.ToLower(strings.TrimSpace(meta.Format))
+		if format == "" {
+			format = strings.TrimPrefix(strings.ToLower(path.Ext(meta.Location)), ".")
+		}
 		stream, err := e.currentSession.Reader.OpenImage(ctx, resourceID)
 		if err != nil {
 			return nil, err
 		}
-		rawData, err = io.ReadAll(stream)
+		rawData, err = io.ReadAll(io.LimitReader(stream, webuiMaxInspectImageBytes+1))
 		_ = stream.Close()
 		if err != nil {
 			return nil, err
+		}
+		if len(rawData) > webuiMaxInspectImageBytes {
+			return nil, fmt.Errorf("image exceeds maximum preview size")
 		}
 	}
 	var output bytes.Buffer
@@ -7542,8 +7628,15 @@ func (e *businessEngine) changeAtomicObjects(apply func() error) (any, error) {
 // 入参: args 页码、图片数据或资源标识、横纵坐标和宽度
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) insertImage(args []platformValue) (any, error) {
+	if len(args) < 5 {
+		return nil, fmt.Errorf("missing insert image arguments")
+	}
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
+	}
+	x, y, width := args[2].Float(), args[3].Float(), args[4].Float()
+	if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) || math.IsNaN(width) || math.IsInf(width, 0) || width <= 0 {
+		return nil, fmt.Errorf("invalid image placement")
 	}
 	reuseResourceID := ""
 	var data []byte
@@ -7582,8 +7675,20 @@ func (e *businessEngine) insertImage(args []platformValue) (any, error) {
 		if err != nil {
 			return err
 		}
-		width := args[4].Float()
-		box := ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: width, H: width * float64(size.Y) / float64(size.X)}
+		if size.X <= 0 || size.Y <= 0 {
+			return fmt.Errorf("invalid image dimensions")
+		}
+		box := ofdgo.Box{X: x, Y: y, W: width, H: width * float64(size.Y) / float64(size.X)}
+		if box.X < 0 {
+			box.X = 0
+		}
+		if box.X >= pageBox.W {
+			box.X = math.Max(0, pageBox.W-math.Min(box.W, pageBox.W))
+		}
+		if availW := pageBox.W - box.X; box.W > availW {
+			box.H *= availW / box.W
+			box.W = availW
+		}
 		if box.Y < 0 {
 			box.Y = 0
 		}
@@ -7597,7 +7702,7 @@ func (e *businessEngine) insertImage(args []platformValue) (any, error) {
 		box.X += pageBox.X
 		box.Y += pageBox.Y
 		object := ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &ofdgo.ImageObject{
-			ResourceID: resourceID, Boundary: fmt.Sprintf("%g %g %g %g", box.X, box.Y, box.W, box.H),
+			ResourceID: resourceID, Boundary: webuiBoxString(box),
 		}}
 		id, err = e.addEditorObject(page, object, args[5:])
 		return err
@@ -8613,6 +8718,9 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 	startY := 0.0
 	if args[1].Type() == platformTypeNumber {
 		startY = args[1].Float()
+		if math.IsNaN(startY) || math.IsInf(startY, 0) {
+			return nil, fmt.Errorf("invalid flow startY")
+		}
 	}
 	payload := optionalString(args[2])
 	var spec ofdgo.FlowDocument
@@ -8679,9 +8787,13 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 	}
 	var flowRes ofdgo.FlowResult
 	result, err := e.changeObjects(func() error {
+		ctx := e.operationContext()
 		if len(extraFonts) > 0 {
 			fontMap := make(map[string]string, len(extraFonts))
 			for _, item := range extraFonts {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: item.data}, 0)
 				if err != nil {
 					return err
@@ -8704,7 +8816,10 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 		if len(extraImages) > 0 {
 			imageMap := make(map[string]string, len(extraImages))
 			for _, item := range extraImages {
-				imgID, err := e.currentEditor.AddImageContext(e.operationContext(), item.data)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				imgID, err := e.currentEditor.AddImageContext(ctx, item.data)
 				if err != nil {
 					return err
 				}
@@ -8713,13 +8828,15 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 			remapFlowBlockImages(spec.Blocks, imageMap)
 		}
 		if len(fontData) > 0 && strings.TrimSpace(spec.Font) == "" {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			fontID, err := e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
 			if err != nil {
 				return err
 			}
 			spec.Font = fontID
 		}
-		ctx := e.operationContext()
 		res, err := e.currentEditor.AppendFlowContent(ctx, startPage, startY, spec)
 		if err != nil {
 			return err

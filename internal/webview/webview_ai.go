@@ -62,6 +62,8 @@ var aiClient = &http.Client{
 			}
 			if !strings.EqualFold(prev.Host, req.URL.Host) {
 				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
 				req.Header.Del("x-api-key")
 				req.Header.Del("x-goog-api-key")
 			}
@@ -79,9 +81,10 @@ type aiRequestArgs struct {
 	Body    string
 }
 
-// aiStreamCancel 标识单次在途AI流式请求的独立取消句柄
+// aiStreamCancel 标识单次在途AI流式请求的独立取消句柄及覆盖状态
 type aiStreamCancel struct {
-	cancel context.CancelFunc
+	cancel     context.CancelFunc
+	superseded bool
 }
 
 // parseAIRequestArgs 校验并提取AI HTTP请求参数，仅允许http与https地址
@@ -139,7 +142,11 @@ func newAIHTTPRequest(ctx context.Context, reqArgs aiRequestArgs) (*http.Request
 		return nil, err
 	}
 	for k, v := range reqArgs.Headers {
-		req.Header.Set(k, v)
+		key := strings.TrimSpace(k)
+		if key == "" || strings.EqualFold(key, "Host") {
+			continue
+		}
+		req.Header.Set(key, v)
 	}
 	return req, nil
 }
@@ -232,10 +239,19 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		h.aiCancels = make(map[string]*aiStreamCancel)
 	}
 	old := h.aiCancels[reqArgs.ID]
+	if old != nil {
+		old.superseded = true
+	}
 	h.aiCancels[reqArgs.ID] = entry
 	h.aiMu.Unlock()
 	if old != nil {
 		old.cancel()
+	}
+	isSuperseded := func() bool {
+		h.aiMu.Lock()
+		v := entry.superseded
+		h.aiMu.Unlock()
+		return v
 	}
 	go func() {
 		defer func() {
@@ -248,11 +264,16 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		}()
 		req, reqErr := newAIHTTPRequest(streamCtx, reqArgs)
 		if reqErr != nil {
-			h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": reqErr.Error()})
+			if !isSuperseded() {
+				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "error", "message": reqErr.Error()})
+			}
 			return
 		}
 		resp, doErr := aiClient.Do(req)
 		if doErr != nil {
+			if isSuperseded() {
+				return
+			}
 			if streamCtx.Err() != nil {
 				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
 				return
@@ -263,6 +284,9 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, aiMaxErrorBodyBytes))
+			if isSuperseded() {
+				return
+			}
 			if streamCtx.Err() != nil {
 				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
 				return
@@ -278,6 +302,9 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		reader := bufio.NewReaderSize(resp.Body, 32<<10)
 		for {
 			line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
+			if isSuperseded() {
+				return
+			}
 			if readErr != nil && streamCtx.Err() != nil {
 				h.emit("ofdgo.intelligence", map[string]any{"id": reqArgs.ID, "type": "aborted"})
 				return

@@ -1347,6 +1347,23 @@ func (e *Editor) ImageSize(id string) (image.Point, error) {
 // 入参: ctx 取消Context（可为nil）, id 图片资源标识
 // 返回: []byte 原始图片字节副本, string 小写格式名称, error 资源、读取或取消错误
 func (e *Editor) ImageData(ctx context.Context, id string) ([]byte, string, error) {
+	if e == nil {
+		return nil, "", fmt.Errorf("editor is nil")
+	}
+	return e.editorImageData(ctx, id)
+}
+
+// PageImageData 在指定页面资源作用域下读取图片资源原始编码字节及格式名称
+// 入参: ctx 取消Context（可为nil）, page 零基页面索引, id 图片资源标识
+// 返回: []byte 原始图片字节副本, string 小写格式名称, error 索引、资源、读取或取消错误
+func (e *Editor) PageImageData(ctx context.Context, page int, id string) ([]byte, string, error) {
+	if e == nil {
+		return nil, "", fmt.Errorf("editor is nil")
+	}
+	if _, err := e.page(page); err != nil {
+		return nil, "", err
+	}
+	defer e.bindPageIndex(page)()
 	return e.editorImageData(ctx, id)
 }
 

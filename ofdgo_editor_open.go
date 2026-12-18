@@ -2604,7 +2604,7 @@ func (e *Editor) editorImage(id string) (image.Point, error) {
 		return image.Point{}, fmt.Errorf("image resource %q not found", id)
 	}
 	reader := e.source.reader
-	fullPath, ok := e.sourceResPath(id)
+	_, fullPath, ok := e.sourceImageMediaPath(id)
 	if !ok {
 		return image.Point{}, fmt.Errorf("image resource %q not found", id)
 	}
@@ -2640,13 +2640,14 @@ func (e *Editor) editorImage(id string) (image.Point, error) {
 // 入参: ctx 取消Context, id 图片资源标识
 // 返回: []byte 图片字节副本, string 格式名称, error 资源或读取错误
 func (e *Editor) editorImageData(ctx context.Context, id string) ([]byte, string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
 	for _, resource := range e.resources {
-		if resource.image != nil && sameResourceID(resource.image.ID, id) {
+		if resource.image != nil && sameResourceID(resource.image.ID, id) && isImageMediaType(resource.image.Type) {
 			format := strings.ToLower(strings.TrimSpace(resource.image.Format))
 			if format == "" {
 				format = strings.TrimPrefix(strings.ToLower(path.Ext(resource.name)), ".")
@@ -2657,16 +2658,154 @@ func (e *Editor) editorImageData(ctx context.Context, id string) ([]byte, string
 	if e.source == nil {
 		return nil, "", fmt.Errorf("image resource %q not found", id)
 	}
-	fullPath, ok := e.sourceResPath(id)
+	media, fullPath, ok := e.sourceImageMediaPath(id)
 	if !ok {
 		return nil, "", fmt.Errorf("image resource %q not found", id)
 	}
-	data, err := e.source.reader.readFileView(fullPath)
+	data, err := e.source.reader.readFileViewContext(ctx, fullPath)
 	if err != nil {
 		return nil, "", err
 	}
-	format := strings.TrimPrefix(strings.ToLower(path.Ext(fullPath)), ".")
+	format := strings.ToLower(strings.TrimSpace(media.Format))
+	if format == "" {
+		format = strings.TrimPrefix(strings.ToLower(path.Ext(fullPath)), ".")
+	}
 	return bytes.Clone(data), format, nil
+}
+
+// isImageMediaType 判断多媒体声明是否为图片类型，空类型按图片兼容处理
+// 入参: typ 多媒体类型字段
+// 返回: bool 是否为图片类型
+func isImageMediaType(typ string) bool {
+	trimmed := strings.TrimSpace(typ)
+	return trimmed == "" || strings.EqualFold(trimmed, "Image")
+}
+
+// sourceImageMediaPath 按页面作用域、文档级缓存及全文档页级资源顺序定位图片多媒体声明及包内路径
+// 入参: id 图片资源标识
+// 返回: *MultiMedia 图片多媒体声明, string 包内路径, bool 是否找到合法图片资源
+func (e *Editor) sourceImageMediaPath(id string) (*MultiMedia, string, bool) {
+	if e.source == nil {
+		return nil, "", false
+	}
+	reader := e.source.reader
+	for i := len(e.pageScope) - 1; i >= 0; i-- {
+		if parsed := e.pageScope[i]; parsed != nil {
+			if media, ok := parsed.medias.get(id); ok {
+				if !strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+					return nil, "", false
+				}
+				if rel, ok := parsed.resPaths.get(id); ok && rel != "" {
+					return &media, reader.ResPath(rel), true
+				}
+				return nil, "", false
+			}
+		}
+	}
+	if media, ok := reader.resolveMediaScoped(nil, id); ok {
+		if strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+			if rel, ok := reader.resolveResPathScoped(nil, id); ok && rel != "" {
+				return &media, reader.ResPath(rel), true
+			}
+		}
+	}
+	for _, parsed := range e.ensureSourcePageResources() {
+		if parsed == nil {
+			continue
+		}
+		if media, ok := parsed.medias.get(id); ok && strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+			if rel, ok := parsed.resPaths.get(id); ok && rel != "" {
+				return &media, reader.ResPath(rel), true
+			}
+		}
+	}
+	return nil, "", false
+}
+
+// hasScopedImage 判断指定图片资源标识在编辑态新增资源、文档级资源或给定页面局部作用域中是否可见
+// 入参: scope 页面局部资源作用域, id 图片资源标识
+// 返回: bool 是否为可见的合法图片资源
+func (e *Editor) hasScopedImage(scope []*parsedRes, id string) bool {
+	key := editorResourceID(id)
+	if key == "" {
+		return false
+	}
+	for _, res := range e.resources {
+		if res.image != nil && sameResourceID(res.image.ID, key) && isImageMediaType(res.image.Type) {
+			return true
+		}
+	}
+	if e.source == nil || e.source.reader == nil {
+		return false
+	}
+	for i := len(scope) - 1; i >= 0; i-- {
+		if parsed := scope[i]; parsed != nil {
+			if media, ok := parsed.medias.get(key); ok {
+				return strings.EqualFold(strings.TrimSpace(media.Type), "Image")
+			}
+		}
+	}
+	if media, ok := e.source.reader.resolveMediaScoped(nil, key); ok {
+		return strings.EqualFold(strings.TrimSpace(media.Type), "Image")
+	}
+	return false
+}
+
+// ensureSharedImageResource 校验图片资源并在其仅存在于源文档页级资源时将其提升为文档级共享图片资源
+// 入参: ctx 取消Context, id 图片资源标识
+// 返回: string 文档级可用图片资源标识, error 校验、提升或取消错误
+func (e *Editor) ensureSharedImageResource(ctx context.Context, id string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	key := strings.TrimSpace(id)
+	if key == "" {
+		return "", fmt.Errorf("image resource %q not found", id)
+	}
+	if e.hasScopedImage(nil, key) {
+		return key, nil
+	}
+	if e.source == nil {
+		return "", fmt.Errorf("image resource %q not found", id)
+	}
+	var srcScope *parsedRes
+	for i := len(e.pageScope) - 1; i >= 0; i-- {
+		if parsed := e.pageScope[i]; parsed != nil {
+			if media, ok := parsed.medias.get(key); ok && strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+				srcScope = parsed
+				break
+			}
+		}
+	}
+	if srcScope == nil {
+		scopes, err := e.ensureSourcePageResourcesContext(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, parsed := range scopes {
+			if parsed == nil {
+				continue
+			}
+			if media, ok := parsed.medias.get(key); ok && strings.EqualFold(strings.TrimSpace(media.Type), "Image") {
+				srcScope = parsed
+				break
+			}
+		}
+	}
+	if srcScope == nil {
+		return "", fmt.Errorf("image resource %q not found", id)
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return "", err
+	}
+	mapped, _, err := e.promoteScopedResource(key, "Image", []*parsedRes{srcScope}, nil, true, make(map[string]bool))
+	if err != nil {
+		return "", err
+	}
+	return mapped, nil
 }
 
 // validateImageMask 校验蒙版与原图尺寸一致且仅包含不透明黑白像素

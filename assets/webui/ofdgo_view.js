@@ -4083,12 +4083,43 @@ export function createPageView(context) {
 				svg = pageView.parseSVG(page.svg, `p${openSeq}-${index}`, state.svgImages, page);
 			}
 			svg.classList.add("ofd-svg");
-			if (options.upgrade && shell.classList.contains("rendered") && pageView.displayMode() === "raster") {
+			if ((options.patch || options.upgrade) && shell.classList.contains("rendered") && pageView.displayMode() === "raster") {
 				const existingRaster = surface.querySelector(":scope > .ofd-svg");
 				if (existingRaster) {
-					existingRaster.replaceWith(svg);
-					surface._page = page;
-					clearFlowPageError(shell, index);
+					const applyRaster = () => {
+						if (openSeq !== context.state.openSeq || !shell.isConnected) return;
+						const cur = surface.querySelector(":scope > .ofd-svg");
+						if (cur) cur.replaceWith(svg);
+						else surface.prepend(svg);
+						surface._page = page;
+						clearFlowPageError(shell, index);
+						if (options.patch) {
+							if (!page.annotationsDeferred && (!page.annotationsHash || surface.dataset.annotationsHash !== page.annotationsHash)) {
+								context.mountAnnotationNotes(index, surface, page.annotations);
+								if (page.annotationsHash) surface.dataset.annotationsHash = page.annotationsHash;
+							}
+							if (!page.linksHash || surface.dataset.linksHash !== page.linksHash) {
+								for (const link of surface.querySelectorAll(":scope > .page-link")) link.remove();
+								if (page.links?.length) context.mountPageLinks(page, surface);
+								if (page.linksHash) surface.dataset.linksHash = page.linksHash;
+							}
+							pageView.syncPageSearchHighlights(index, surface);
+							const info = pageView.pageInfo(index);
+							if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) pageView.layoutPageShell(shell, info);
+						}
+					};
+					const imgNode = svg.querySelector("image");
+					const href = imgNode?.getAttribute("href") || imgNode?.getAttributeNS("http://www.w3.org/1999/xlink", "href") || "";
+					if (href) {
+						const seq = (surface._rasterSeq = (surface._rasterSeq || 0) + 1);
+						const pre = new Image();
+						pre.src = href;
+						pre.decode().catch(() => {}).then(() => {
+							if (surface._rasterSeq === seq) applyRaster();
+						});
+					} else {
+						applyRaster();
+					}
 					return;
 				}
 			}
@@ -4247,6 +4278,60 @@ export function createPageView(context) {
 				}
 			}
 			if (page.imageNames?.length) enqueueImageDecode(state, openSeq, page.imageNames);
+		},
+
+		mountCachedPages(openSeq, primaryIndex, pairIdx = -1) {
+			const state = context.state;
+			if (openSeq !== state.openSeq) return;
+			for (const [index, cachedPage] of state.pageCache) {
+				if (cachedPage.previewOnly) continue;
+				if (index === primaryIndex || index === pairIdx || pageView.pageShell(index)) {
+					pageView.mountPageSVG(index, cachedPage, openSeq, false);
+				}
+			}
+		},
+
+		async patchChangedPages(changedSet, targetPageIndex, openSeq, skipScroll = false) {
+			const state = context.state;
+			const pairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(targetPageIndex) : -1;
+			const visible = [];
+			for (const idx of changedSet) {
+				pageView.cancelPageTasks(idx);
+				state.thumbCache.delete(idx);
+				const shell = pageView.pageShell(idx);
+				const inView = Boolean(shell && (idx === targetPageIndex || idx === pairIdx || state.visiblePages.has(idx) || pageView.isPageInViewport(idx)));
+				if (inView) {
+					visible.push(idx);
+				} else {
+					state.pageCache.delete(idx);
+					state.detachedPages.delete(idx);
+					context.canvasEditor.detachPage(idx);
+					if (shell) {
+						const surface = shellSurface(shell);
+						if (surface) {
+							context.releaseMediaPlayers(surface);
+							context.clearSurfaceOverlays(surface, false);
+							surface.replaceChildren();
+							surface._page = null;
+							delete surface.dataset.textHash;
+							delete surface.dataset.annotationsHash;
+							delete surface.dataset.linksHash;
+						}
+						delete shell.dataset.textPending;
+						shell.classList.remove("rendered");
+					}
+				}
+			}
+			if (visible.length) {
+				const loaded = await Promise.all(visible.map(idx => pageView.loadPageData(idx, { openSeq, priority: 0, refresh: true }).then(page => [idx, page])));
+				if (openSeq !== state.openSeq) return;
+				for (const [idx, page] of loaded) {
+					pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+				}
+			}
+			if (!skipScroll && targetPageIndex >= 0 && !visible.includes(targetPageIndex)) {
+				await pageView.renderPage(targetPageIndex, { openSeq, keepBusy: true, waitPair: true, fit: false });
+			}
 		},
 
 		applyDeferredPageText(index, data, openSeq, loadSeq, tab) {

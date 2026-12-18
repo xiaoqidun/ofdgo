@@ -57,7 +57,6 @@ type ImagePageOptions struct {
 	OnProgress    func(stage string, completed, total int) error
 }
 
-// ImagePreviewInfo 保存图片按方向和密度换算后的毫米尺寸
 // ImagePreviewInfo 保存预览原图的物理尺寸（毫米）与方向校正后的原始像素尺寸
 type ImagePreviewInfo struct {
 	Width       float64 `json:"width"`

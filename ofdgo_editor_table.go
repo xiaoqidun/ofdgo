@@ -111,7 +111,7 @@ func (e *Editor) AddTable(page int, pos Point, table Table) (string, error) {
 // 入参: startPage 起始零基页面索引, box 每页表格可用区域（毫米）, table 完整表格模型
 // 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
 func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlacement, error) {
-	return e.addTableFlowBoxes(startPage, box, box, table)
+	return e.addTableFlowBoxes(context.Background(), startPage, box, box, 0, 0, table)
 }
 
 // Table 读取指定对象的独立结构化表格副本，非表格返回ErrNotTable，摘要不匹配时拒绝覆盖
@@ -397,9 +397,15 @@ func validTableFlowBox(box Box) bool {
 }
 
 // addTableFlowBoxes 按首页与续页独立可用区域自动分页插入多页续表，列宽统一按首页宽度缩放
-// 入参: startPage 起始零基页面索引, firstBox 首页表格可用区域, nextBox 续页表格可用区域, table 完整表格模型
+// 入参: ctx 取消Context, startPage 起始零基页面索引, firstBox 首页表格可用区域, nextBox 续页表格可用区域, nextPageW/nextPageH 续页新建页宽高（<=0沿用首页）, table 完整表格模型
 // 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
-func (e *Editor) addTableFlowBoxes(startPage int, firstBox, nextBox Box, table Table) ([]TablePlacement, error) {
+func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, firstBox, nextBox Box, nextPageW, nextPageH float64, table Table) ([]TablePlacement, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !validTableFlowBox(firstBox) || !validTableFlowBox(nextBox) {
 		return nil, fmt.Errorf("invalid table flow box")
 	}
@@ -466,12 +472,36 @@ func (e *Editor) addTableFlowBoxes(startPage int, firstBox, nextBox Box, table T
 		if err != nil {
 			return err
 		}
+		newPageW, newPageH := nextPageW, nextPageH
+		if newPageW <= 0 || !finite(newPageW) {
+			newPageW = pageBox.W
+		}
+		if newPageH <= 0 || !finite(newPageH) {
+			newPageH = pageBox.H
+		}
 		rows, cols := len(scaled.Rows), len(scaled.Columns)
 		owners := buildTableOwnerGrid(scaled)
 		cursor := 0
 		pageIdx := startPage
+		if rows > 0 && firstBox.Y > nextBox.Y+0.05 {
+			minStartH := 0.0
+			seenData := false
+			for r := 0; r < rows; r++ {
+				minStartH += full.layout.RowHeights[r]
+				if !scaled.Rows[r].Header {
+					seenData = true
+					break
+				}
+			}
+			if (seenData || minStartH > 0) && minStartH > firstBox.H+0.01 && minStartH <= nextBox.H+0.01 {
+				pageIdx = startPage + 1
+			}
+		}
 		var metaItems []tableMetadataItem
 		for cursor < rows {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			curBox := firstBox
 			if pageIdx > startPage {
 				curBox = nextBox
@@ -541,7 +571,7 @@ func (e *Editor) addTableFlowBoxes(startPage int, firstBox, nextBox Box, table T
 				}
 			}
 			if pageIdx >= len(e.pages) {
-				added, err := e.AddPage(pageBox.W, pageBox.H)
+				added, err := e.AddPage(newPageW, newPageH)
 				if err != nil {
 					return err
 				}
@@ -574,7 +604,7 @@ func (e *Editor) addTableFlowBoxes(startPage int, firstBox, nextBox Box, table T
 			cursor = end
 			pageIdx++
 		}
-		return e.appendTableAggregateMetadataBatch(context.Background(), -1, metaItems)
+		return e.appendTableAggregateMetadataBatch(ctx, -1, metaItems)
 	})
 	if err != nil {
 		return nil, err

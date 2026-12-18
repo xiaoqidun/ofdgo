@@ -124,6 +124,9 @@ func (e *Editor) AddOutline(parent []int, title string, page int) ([]int, error)
 // 入参: items 目标层级目录树
 // 返回: error 校验或写入错误
 func (e *Editor) SetOutlines(items []OutlineInfo) error {
+	if e == nil {
+		return fmt.Errorf("editor is nil")
+	}
 	if !e.materializingPending {
 		if err := e.ensurePendingNavigationContext(context.Background()); err != nil {
 			return err
@@ -137,9 +140,15 @@ func (e *Editor) SetOutlines(items []OutlineInfo) error {
 	if err != nil {
 		return err
 	}
-	content, err := e.buildOutlineElementsXML(items, root.name.Space)
+	content, err := e.buildOutlineElementsXML(items)
 	if err != nil {
 		return err
+	}
+	if len(content) > 0 {
+		content, err = editorXMLGenerated(content, root.name.Space)
+		if err != nil {
+			return err
+		}
 	}
 	return e.setOutlineXML(editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, content)}))
 }
@@ -148,6 +157,9 @@ func (e *Editor) SetOutlines(items []OutlineInfo) error {
 // 入参: items 待追加的层级目录树
 // 返回: error 校验或写入错误
 func (e *Editor) AppendOutlines(items []OutlineInfo) error {
+	if e == nil {
+		return fmt.Errorf("editor is nil")
+	}
 	if len(items) == 0 {
 		return nil
 	}
@@ -164,9 +176,15 @@ func (e *Editor) AppendOutlines(items []OutlineInfo) error {
 	if err != nil {
 		return err
 	}
-	added, err := e.buildOutlineElementsXML(items, root.name.Space)
+	added, err := e.buildOutlineElementsXML(items)
 	if err != nil {
 		return err
+	}
+	if len(added) > 0 {
+		added, err = editorXMLGenerated(added, root.name.Space)
+		if err != nil {
+			return err
+		}
 	}
 	var content []byte
 	if root.open != root.end {
@@ -176,15 +194,15 @@ func (e *Editor) AppendOutlines(items []OutlineInfo) error {
 	return e.setOutlineXML(editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, content)}))
 }
 
-// buildOutlineElementsXML 递归校验并编码目录节点序列为符合目标命名空间的OFD元素片段
-// 入参: items 目录节点切片, space 目标命名空间
+// buildOutlineElementsXML 递归校验并编码目录节点序列为标准OFD元素片段
+// 入参: items 目录节点切片
 // 返回: []byte 编码结果, error 校验或编码错误
-func (e *Editor) buildOutlineElementsXML(items []OutlineInfo, space string) ([]byte, error) {
+func (e *Editor) buildOutlineElementsXML(items []OutlineInfo) ([]byte, error) {
 	var out []byte
 	for _, info := range items {
 		pageIdx := -1
 		if info.Page < 0 {
-			return nil, fmt.Errorf("page index %d out of range", info.Page-1)
+			return nil, fmt.Errorf("outline page %d out of range", info.Page)
 		}
 		if info.Page > 0 {
 			pageIdx = info.Page - 1
@@ -197,7 +215,7 @@ func (e *Editor) buildOutlineElementsXML(items []OutlineInfo, space string) ([]b
 			inner = append(inner, act...)
 		}
 		if len(info.Children) > 0 {
-			childrenXML, err := e.buildOutlineElementsXML(info.Children, "")
+			childrenXML, err := e.buildOutlineElementsXML(info.Children)
 			if err != nil {
 				return nil, err
 			}
@@ -211,12 +229,6 @@ func (e *Editor) buildOutlineElementsXML(items []OutlineInfo, space string) ([]b
 		elem, err := editorXMLContainer("OutlineElem", attrs, inner)
 		if err != nil {
 			return nil, err
-		}
-		if space != "" {
-			elem, err = editorXMLGenerated(elem, space)
-			if err != nil {
-				return nil, err
-			}
 		}
 		out = append(out, elem...)
 	}
