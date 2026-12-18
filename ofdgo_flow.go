@@ -44,6 +44,19 @@ const (
 	FlowBlockPageBreak FlowBlockKind = "pageBreak"
 )
 
+const (
+	// FlowListBullet 实心圆点无序列表
+	FlowListBullet FlowListStyle = "bullet"
+	// FlowListDash 短横线无序列表
+	FlowListDash FlowListStyle = "dash"
+	// FlowListDecimal 阿拉伯数字有序列表
+	FlowListDecimal FlowListStyle = "decimal"
+	// FlowListChinese 中文顿号层级编号
+	FlowListChinese FlowListStyle = "chinese"
+	// FlowListChineseParen 中文括号层级编号
+	FlowListChineseParen FlowListStyle = "chineseParen"
+)
+
 // 流式排版默认尺寸、字号与颜色常量
 const (
 	defaultFlowPageWidth          = 210.0
@@ -72,6 +85,9 @@ const (
 
 // FlowBlockKind 定义流式文档排版块类型
 type FlowBlockKind string
+
+// FlowListStyle 定义流式列表编号与符号风格
+type FlowListStyle string
 
 // FlowDocument 定义流式自动分页排版文档规范，全部长度与行高单位均为毫米
 type FlowDocument struct {
@@ -113,7 +129,9 @@ type FlowTableMerge struct {
 // FlowTable 定义自动分页流式表格的数据、列宽、对齐、预设风格与合并规则
 type FlowTable struct {
 	Headers          []string         `json:"headers,omitempty"`
+	RichHeaders      [][]FlowRun      `json:"richHeaders,omitempty"`
 	Rows             [][]string       `json:"rows,omitempty"`
+	RichRows         [][][]FlowRun    `json:"richRows,omitempty"`
 	ColWidths        []float64        `json:"colWidths,omitempty"`
 	ColAligns        []string         `json:"colAligns,omitempty"`
 	Preset           TablePreset      `json:"preset,omitempty"`
@@ -158,6 +176,8 @@ type FlowBlock struct {
 	Items        []string      `json:"items,omitempty"`
 	RichItems    [][]FlowRun   `json:"richItems,omitempty"`
 	Ordered      bool          `json:"ordered,omitempty"`
+	ListStyle    FlowListStyle `json:"listStyle,omitempty"`
+	ListStart    int           `json:"listStart,omitempty"`
 	Level        int           `json:"level,omitempty"`
 	Font         string        `json:"font,omitempty"`
 	FontSize     float64       `json:"fontSize,omitempty"`
@@ -259,14 +279,35 @@ func (r FlowRun) Validate() error {
 // Validate 校验流式表格配置、列宽、对齐、预设风格与合并区间合法性
 // 返回: error 校验错误
 func (t FlowTable) Validate() error {
-	cols := len(t.Headers)
+	cols := max(len(t.Headers), len(t.RichHeaders))
 	for _, row := range t.Rows {
+		if len(row) > cols {
+			cols = len(row)
+		}
+	}
+	for _, row := range t.RichRows {
 		if len(row) > cols {
 			cols = len(row)
 		}
 	}
 	if cols == 0 {
 		return fmt.Errorf("table block requires headers or rows")
+	}
+	for _, cell := range t.RichHeaders {
+		for _, run := range cell {
+			if err := run.Validate(); err != nil {
+				return err
+			}
+		}
+	}
+	for _, row := range t.RichRows {
+		for _, cell := range row {
+			for _, run := range cell {
+				if err := run.Validate(); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	for _, w := range t.ColWidths {
 		if !finite(w) || w < 0 {
@@ -288,8 +329,8 @@ func (t FlowTable) Validate() error {
 			return err
 		}
 	}
-	totalRows := len(t.Rows)
-	if len(t.Headers) > 0 {
+	totalRows := max(len(t.Rows), len(t.RichRows))
+	if len(t.Headers) > 0 || len(t.RichHeaders) > 0 {
 		totalRows++
 	}
 	for _, m := range t.Merges {
@@ -366,6 +407,14 @@ func (b FlowBlock) validateDepth(depth int) error {
 	}
 	if b.Level < 0 {
 		return fmt.Errorf("invalid block level")
+	}
+	if b.ListStart < 0 {
+		return fmt.Errorf("invalid list start")
+	}
+	switch b.ListStyle {
+	case "", FlowListBullet, FlowListDash, FlowListDecimal, FlowListChinese, FlowListChineseParen:
+	default:
+		return fmt.Errorf("invalid list style %q", b.ListStyle)
 	}
 	for _, val := range []float64{b.FontSize, b.Indent, b.LineHeight, b.SpaceBefore, b.SpaceAfter, b.LineWidth, b.Height, b.ColumnGap} {
 		if !finite(val) || val < 0 {

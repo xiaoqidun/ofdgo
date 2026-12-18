@@ -671,7 +671,7 @@ func (s *flowLayoutState) appendDivider(blk FlowBlock) error {
 func (s *flowLayoutState) resolveRunsByParagraph(rawRuns []FlowRun, baseFmt TextFormat) ([][]RichTextRun, error) {
 	groups := [][]RichTextRun{{}}
 	for _, r := range rawRuns {
-		text := strings.ReplaceAll(strings.ReplaceAll(r.Text, "\r\n", "\n"), "\r", "\n")
+		text := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(r.Text, "\r\n", "\n"), "\r", "\n"), "\t", "  ")
 		if text == "" {
 			continue
 		}
@@ -851,7 +851,46 @@ func (s *flowLayoutState) appendTextBlock(blk FlowBlock) error {
 	return nil
 }
 
-// prepareListItems 解析有序或无序列表（含富文本混排条目）为富文本序列及缩进间距
+// measureFlowPrefixWidth 计算列表项目符号或编号前缀的精确水平步进宽度（毫米）
+// 入参: fontID 文档字体标识, size 字号毫米, prefix 前缀文本
+// 返回: float64 前缀步进宽度毫米
+func (s *flowLayoutState) measureFlowPrefixWidth(fontID string, size float64, prefix string) float64 {
+	font, err := s.editor.editorFont(fontID)
+	if err != nil || font == nil || font.UnitsPerEm() == 0 {
+		return 0
+	}
+	scale := size / float64(font.UnitsPerEm())
+	w := 0.0
+	for _, r := range prefix {
+		w += float64(font.GlyphAdvance(font.GlyphIndex(r))) * scale
+	}
+	if !finite(w) || w < 0 {
+		return 0
+	}
+	return w
+}
+
+// resolveListStyle 结合显式风格、有序标记与字体字形可用性返回生效列表风格
+// 入参: blk 列表排版块, fontID 已解析文档字体标识
+// 返回: FlowListStyle 生效列表风格
+func (s *flowLayoutState) resolveListStyle(blk FlowBlock, fontID string) FlowListStyle {
+	style := blk.ListStyle
+	if style == "" {
+		if blk.Ordered {
+			style = FlowListDecimal
+		} else {
+			style = FlowListBullet
+		}
+	}
+	if style == FlowListBullet {
+		if font, err := s.editor.editorFont(fontID); err == nil && font != nil && font.GlyphIndex('•') == 0 {
+			return FlowListDash
+		}
+	}
+	return style
+}
+
+// prepareListItems 解析多风格有序或无序列表（含富文本混排与悬挂缩进）为富文本序列及缩进间距
 // 入参: blk 列表排版块, width 可用宽度毫米
 // 返回: []RichText 列表项富文本, float64 段前距, float64 段后距, float64 缩进毫米, error 字体错误
 func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]RichText, float64, float64, float64, error) {
@@ -881,6 +920,18 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 	if align == "" {
 		align = "left"
 	}
+	insetX := min(6.0, width*0.1)
+	if blk.Indent > 0 {
+		insetX = min(blk.Indent, width*0.4)
+	}
+	itemW := max(10.0, width-insetX)
+	maxHang := max(0.0, itemW*0.35)
+	useHang := align == "left" || align == "justify"
+	style := s.resolveListStyle(blk, fontID)
+	startNum := blk.ListStart
+	if startNum <= 0 {
+		startNum = 1
+	}
 	baseFmt := TextFormat{
 		Font:      fontID,
 		Size:      size,
@@ -891,6 +942,23 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 		Strikeout: blk.Strikeout,
 	}
 	layout := TextLayout{AutoBidi: true, Wrap: true, Align: align, LineHeight: lh}
+	lastPrefix := ""
+	lastHangW := 0.0
+	buildLayout := func(prefix string) TextLayout {
+		itemLayout := layout
+		if !useHang {
+			return itemLayout
+		}
+		if prefix != lastPrefix {
+			lastPrefix = prefix
+			lastHangW = min(maxHang, s.measureFlowPrefixWidth(fontID, size, prefix))
+		}
+		if lastHangW > 0 {
+			itemLayout.LeftIndent = lastHangW
+			itemLayout.FirstLineIndent = -lastHangW
+		}
+		return itemLayout
+	}
 	var out []RichText
 	if len(blk.RichItems) > 0 {
 		idx := 0
@@ -903,13 +971,10 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 			if len(merged) == 0 || strings.TrimSpace(richRunsPlainText(merged)) == "" {
 				continue
 			}
-			prefix := "• "
-			if blk.Ordered {
-				prefix = strconv.Itoa(idx+1) + ". "
-			}
+			prefix := formatFlowListPrefix(style, startNum+idx)
 			idx++
 			runs := append([]RichTextRun{{Text: prefix, Format: baseFmt}}, merged...)
-			out = append(out, RichText{Runs: runs, Layout: layout})
+			out = append(out, RichText{Runs: runs, Layout: buildLayout(prefix)})
 		}
 	} else {
 		idx := 0
@@ -918,18 +983,15 @@ func (s *flowLayoutState) prepareListItems(blk FlowBlock, width float64) ([]Rich
 			if trimmed == "" {
 				continue
 			}
-			prefix := "• "
-			if blk.Ordered {
-				prefix = strconv.Itoa(idx+1) + ". "
-			}
+			prefix := formatFlowListPrefix(style, startNum+idx)
 			idx++
 			out = append(out, RichText{
 				Runs:   []RichTextRun{{Text: prefix + trimmed, Format: baseFmt}},
-				Layout: layout,
+				Layout: buildLayout(prefix),
 			})
 		}
 	}
-	return out, blk.SpaceBefore, sa, min(6.0, width*0.1), nil
+	return out, blk.SpaceBefore, sa, insetX, nil
 }
 
 // appendListBlock 排版有序或无序列表条目，支持段内混排与长条目自然跨页续排
@@ -1128,6 +1190,34 @@ func (s *flowLayoutState) appendCalloutBlock(blk FlowBlock) error {
 	return nil
 }
 
+// resolveTableCellRichText 构建表格单元格富文本，优先使用局部混排片段并保留单元格内换行
+// 入参: rawRuns 单元格富文本片段, fallback 纯文本回退内容, baseFmt 单元格基础格式, align 水平对齐方式
+// 返回: RichText 单元格富文本, error 字体解析错误
+func (s *flowLayoutState) resolveTableCellRichText(rawRuns []FlowRun, fallback string, baseFmt TextFormat, align string) (RichText, error) {
+	layout := TextLayout{AutoBidi: true, Wrap: true, Align: align}
+	if len(rawRuns) == 0 {
+		return RichText{
+			Runs:   []RichTextRun{{Text: normalizeFlowText(fallback, false), Format: baseFmt}},
+			Layout: layout,
+		}, nil
+	}
+	groups, err := s.resolveRunsByParagraph(rawRuns, baseFmt)
+	if err != nil {
+		return RichText{}, err
+	}
+	var runs []RichTextRun
+	for i, g := range groups {
+		if i > 0 {
+			runs = append(runs, RichTextRun{Text: "\n", Format: baseFmt})
+		}
+		runs = append(runs, g...)
+	}
+	if len(runs) == 0 {
+		runs = []RichTextRun{{Text: "", Format: baseFmt}}
+	}
+	return RichText{Runs: runs, Layout: layout}, nil
+}
+
 // appendTableBlock 构表、应用预设与合并单元格，并按首页与续页独立高度自动分页插入跨页续表
 // 入参: blk 表格排版块
 // 返回: error 字体或排版错误
@@ -1160,14 +1250,20 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 			return err
 		}
 	}
-	hasHeader := len(tSpec.Headers) > 0
-	colCount := len(tSpec.Headers)
+	hasHeader := len(tSpec.Headers) > 0 || len(tSpec.RichHeaders) > 0
+	colCount := max(len(tSpec.Headers), len(tSpec.RichHeaders))
 	for _, r := range tSpec.Rows {
 		if len(r) > colCount {
 			colCount = len(r)
 		}
 	}
-	rowCount := len(tSpec.Rows)
+	for _, r := range tSpec.RichRows {
+		if len(r) > colCount {
+			colCount = len(r)
+		}
+	}
+	bodyRowCount := max(len(tSpec.Rows), len(tSpec.RichRows))
+	rowCount := bodyRowCount
 	if hasHeader {
 		rowCount++
 	}
@@ -1208,29 +1304,39 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 		tbl.Rows[0].Header = true
 		tbl.Rows[0].AutoHeight = true
 		for c := range colCount {
+			var rawRuns []FlowRun
+			if c < len(tSpec.RichHeaders) {
+				rawRuns = tSpec.RichHeaders[c]
+			}
 			cellText := ""
 			if c < len(tSpec.Headers) {
-				cellText = normalizeFlowText(tSpec.Headers[c], false)
+				cellText = tSpec.Headers[c]
 			}
-			tbl.Cells[0][c].Content = RichText{
-				Runs:   []RichTextRun{{Text: cellText, Format: headerFmt}},
-				Layout: TextLayout{AutoBidi: true, Wrap: true, Align: colAlign(c, "center")},
+			rt, err := s.resolveTableCellRichText(rawRuns, cellText, headerFmt, colAlign(c, "center"))
+			if err != nil {
+				return err
 			}
+			tbl.Cells[0][c].Content = rt
 		}
 		rowOffset = 1
 	}
-	for ri, row := range tSpec.Rows {
+	for ri := range bodyRowCount {
 		rIdx := ri + rowOffset
 		tbl.Rows[rIdx].AutoHeight = true
 		for c := range colCount {
+			var rawRuns []FlowRun
+			if ri < len(tSpec.RichRows) && c < len(tSpec.RichRows[ri]) {
+				rawRuns = tSpec.RichRows[ri][c]
+			}
 			cellText := ""
-			if c < len(row) {
-				cellText = normalizeFlowText(row[c], false)
+			if ri < len(tSpec.Rows) && c < len(tSpec.Rows[ri]) {
+				cellText = tSpec.Rows[ri][c]
 			}
-			tbl.Cells[rIdx][c].Content = RichText{
-				Runs:   []RichTextRun{{Text: cellText, Format: bodyFmt}},
-				Layout: TextLayout{AutoBidi: true, Wrap: true, Align: colAlign(c, "left")},
+			rt, err := s.resolveTableCellRichText(rawRuns, cellText, bodyFmt, colAlign(c, "left"))
+			if err != nil {
+				return err
 			}
+			tbl.Cells[rIdx][c].Content = rt
 		}
 	}
 	if tSpec.Preset != "" {
@@ -1582,11 +1688,29 @@ func computeColumnWidths(cols []FlowColumn, totalW, gap float64) ([]float64, flo
 	return widths, effGap
 }
 
-// normalizeFlowText 规整文本中的回车换行为LF，按需将换行折叠为空格
+// formatFlowListPrefix 根据列表风格与序号生成项目符号或层级编号前缀
+// 入参: style 生效列表风格, num 1基条目序号
+// 返回: string 格式化前缀文本
+func formatFlowListPrefix(style FlowListStyle, num int) string {
+	switch style {
+	case FlowListDash:
+		return "- "
+	case FlowListDecimal:
+		return strconv.Itoa(num) + ". "
+	case FlowListChinese:
+		return formatChineseNumber(num, false) + "、"
+	case FlowListChineseParen:
+		return "（" + formatChineseNumber(num, false) + "）"
+	default:
+		return "• "
+	}
+}
+
+// normalizeFlowText 规整文本中的回车换行与制表符，按需将换行折叠为空格
 // 入参: raw 原始文本, singleLine 是否折叠换行为空格
 // 返回: string 规整后文本
 func normalizeFlowText(raw string, singleLine bool) string {
-	s := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	s := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n"), "\t", "  ")
 	if singleLine {
 		return strings.ReplaceAll(s, "\n", " ")
 	}

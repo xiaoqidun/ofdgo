@@ -97,6 +97,16 @@ func remapFlowBlockFonts(blocks []ofdgo.FlowBlock, fontMap map[string]string) {
 		if blocks[i].Callout != nil {
 			remapRuns(blocks[i].Callout.Runs)
 		}
+		if blocks[i].Table != nil {
+			for j := range blocks[i].Table.RichHeaders {
+				remapRuns(blocks[i].Table.RichHeaders[j])
+			}
+			for j := range blocks[i].Table.RichRows {
+				for k := range blocks[i].Table.RichRows[j] {
+					remapRuns(blocks[i].Table.RichRows[j][k])
+				}
+			}
+		}
 		for j := range blocks[i].Columns {
 			remapFlowBlockFonts(blocks[i].Columns[j].Blocks, fontMap)
 		}
@@ -1813,7 +1823,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 	return map[string]any{"index": index, "objects": details}, nil
 }
 
-// changeAnnotations 修改注解说明、平移或删除同页注解，复用会话历史与预览
+// changeAnnotations 修改注解说明、平移、删除同页注解或跨页原子批量删除注解，复用会话历史与预览
 // 入参: args 页面索引、注解标识数组、操作及参数
 // 返回: any 编辑状态, error 错误信息
 func (e *businessEngine) changeAnnotations(args []platformValue) (any, error) {
@@ -1832,6 +1842,29 @@ func (e *businessEngine) changeAnnotations(args []platformValue) (any, error) {
 			return e.currentEditor.MoveAnnotations(args[0].Int(), ids, args[3].Float(), args[4].Float())
 		case "delete":
 			return e.currentEditor.DeleteAnnotations(args[0].Int(), ids)
+		case "deleteBatch":
+			var groups []struct {
+				Page int      `json:"page"`
+				IDs  []string `json:"ids"`
+			}
+			if err := json.Unmarshal([]byte(args[3].String()), &groups); err != nil {
+				return err
+			}
+			for _, g := range groups {
+				cleaned := make([]string, 0, len(g.IDs))
+				for _, id := range g.IDs {
+					if trimmed := strings.TrimSpace(strings.TrimPrefix(id, "annotation:")); trimmed != "" {
+						cleaned = append(cleaned, trimmed)
+					}
+				}
+				if len(cleaned) == 0 {
+					continue
+				}
+				if err := e.currentEditor.DeleteAnnotations(g.Page, cleaned); err != nil {
+					return err
+				}
+			}
+			return nil
 		default:
 			return fmt.Errorf("unsupported annotation action %q", args[2].String())
 		}

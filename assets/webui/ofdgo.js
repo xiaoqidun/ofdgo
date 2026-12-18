@@ -1,6 +1,6 @@
 import { createAssistantFeature } from "./ofdgo_ai.js";
 import { SVG_NAMESPACE, CanvasEditor, canEditObject, editTextValue, richTextModel, richTextAlignment, richTextLayout, fontFaceStyle, missingGlyphMessage, objectEditReason, selectedText, lineShape, selectionBounds, pagePoint, createHeaderFooterController } from "./ofdgo_edit.js";
-import { FontManager, FontPicker, SizePicker, parseTextSizePoints } from "./ofdgo_font.js";
+import { FontManager, FontPicker, SizePicker, parseTextSizePoints, textFontSource, groupFontRangeLocally, stripSubsetFontPrefix, normalizeFontAlias, fontChoiceStyle, fontChoiceAliases, fontAliasesIntersect } from "./ofdgo_font.js";
 import { nativeHost, createEngineWorker, engineLimits, documentBytes, saveFilePicker, directoryPicker } from "./ofdgo_host.js";
 import { PrintDialog } from "./ofdgo_print.js";
 import { createTableController } from "./ofdgo_table.js";
@@ -4784,6 +4784,7 @@ function detachDocumentView() {
 		state.searchRunning = false;
 	}
 	tab.localFonts = fontManager.localFonts;
+	tab.matchedUserFonts = fontManager.matchedUserFontIDs;
 	if (state.createImageQueue) {
 		state.createImageQueue.observer?.disconnect();
 		state.createImageQueue.drag = null;
@@ -4844,6 +4845,7 @@ function attachDocumentTab(tab) {
 	wasmWorker?.setForeground?.(true);
 	remoteDownload = tab.download || null;
 	fontManager.localFonts = tab.localFonts;
+	fontManager.matchedUserFontIDs = tab.matchedUserFonts || null;
 	advanceDocumentSequence();
 	pageView.syncDetachedPagesOpenSeq(state, state.openSeq);
 	if (state.annotationCreate) state.annotationCreate.openSeq = state.openSeq;
@@ -4982,7 +4984,7 @@ async function mountDocumentTab(tab) {
 			}
 			if (tab.configurePending && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
-				state.doc = await callWASM("ofdgoConfigure", await fontManager.files(fontManager.records()), state.renderAnnotations);
+				state.doc = await callWASM("ofdgoConfigure", await fontManager.sessionFiles(true), state.renderAnnotations);
 				tab.configurePending = false;
 				configured = true;
 				clearTabPageCaches(state);
@@ -5105,6 +5107,7 @@ async function releaseDocumentTab(tab) {
 	tab.state.versionCache = null;
 	tab.state.documentCache = null;
 	tab.localFonts = [];
+	tab.matchedUserFonts = null;
 	tab.view = null;
 	tab.fontBinding = null;
 	tab.attachmentEdit = null;
@@ -7383,53 +7386,11 @@ function textFontRuns(item) {
 	return (item?.items || [item || state.textDefaults]).flatMap(item => item.richText?.runs || [{ text: item.text || "", format: { font: item.font || "", bold: Boolean(item.bold), italic: Boolean(item.italic) } }]);
 }
 
-function textFontSource(font) {
-	return font.embedded ? "embedded" : font.file || ["stored", "upload"].includes(font.source) ? "upload" : "system";
-}
-
 function textFontIdentity(font) {
 	return `${textFontSource(font)}:${font.embedded ? font.richKey || font.id?.slice(9) : font.id ?? font.postscriptName}`;
 }
 
 let systemFontGroupCache = { version: -1, catalog: null, groups: null };
-
-function groupFontRangeLocally(fonts, start, end, offset = 0) {
-	const count = end - start;
-	const groups = [];
-	const keys = new Array(count);
-	const styles = new Map();
-	const ambiguous = new Set();
-	for (let i = 0; i < count; i++) {
-		const font = fonts[start + i];
-		const familyKey = font?.familyKey || "";
-		const key = `${familyKey}\0${textFontSource(font)}`;
-		keys[i] = key;
-		if (!familyKey) continue;
-		const styleBit = (font.bold ? 1 : 0) | (font.italic ? 2 : 0);
-		const prevMask = styles.get(key) || 0;
-		if (prevMask & (1 << styleBit)) ambiguous.add(key);
-		styles.set(key, prevMask | (1 << styleBit));
-	}
-	const indexes = new Map();
-	for (let i = 0; i < count; i++) {
-		const font = fonts[start + i];
-		const key = keys[i];
-		const index = offset + i;
-		if (!font?.familyKey || ambiguous.has(key)) {
-			groups.push([index]);
-			continue;
-		}
-		let groupIdx = indexes.get(key);
-		if (groupIdx === undefined) {
-			groupIdx = groups.length;
-			indexes.set(key, groupIdx);
-			groups.push([index]);
-		} else {
-			groups[groupIdx].push(index);
-		}
-	}
-	return groups;
-}
 
 function getCachedSystemFontGroups() {
 	const catalog = fontManager.catalog;
@@ -7652,50 +7613,6 @@ async function changeRangeFormat(key, value) {
 		if (isForegroundDocument(tab) && (!editing || canvasEditor.input === editing)) showError(error, false);
 		return false;
 	}
-}
-
-function stripSubsetFontPrefix(name) {
-	const value = String(name || "").trim();
-	return /^[A-Z]{6}\+/.test(value) ? value.slice(7).trim() : value;
-}
-
-function normalizeFontAlias(name) {
-	let cleaned = stripSubsetFontPrefix(name).replace(/\\/g, "/");
-	const slash = cleaned.lastIndexOf("/");
-	if (slash >= 0) cleaned = cleaned.slice(slash + 1);
-	cleaned = cleaned.replace(/\.(?:ttf|otf|ttc|otc|woff2?|pfb|pfa)$/i, "");
-	return cleaned.normalize("NFKC").toLocaleLowerCase().replace(/[\s_-]+/g, "");
-}
-
-function fontChoiceStyle(font) {
-	const style = String(font?.style || font?.menuStyle || "");
-	const bold = typeof font?.bold === "boolean" ? font.bold : /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i.test(style);
-	const italic = typeof font?.italic === "boolean" ? font.italic : /\b(?:italic|oblique)\b|斜体/i.test(style);
-	return { bold, italic };
-}
-
-function fontChoiceAliases(font) {
-	const set = new Set();
-	if (!font) return set;
-	const add = value => {
-		const norm = normalizeFontAlias(value);
-		if (norm) set.add(norm);
-	};
-	add(font.postscriptName);
-	add(font.fullName);
-	add(font.family);
-	add(font.menuFamily);
-	add(font.name);
-	add(font.fontName);
-	add(font.familyName);
-	for (const alias of font.names || []) add(alias);
-	return set;
-}
-
-function fontAliasesIntersect(a, b) {
-	if (!a.size || !b.size) return false;
-	for (const value of a) if (b.has(value)) return true;
-	return false;
 }
 
 async function recoverEmbeddedFont(tab, id, text, item = null) {
@@ -10981,7 +10898,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 			if (!current()) return;
 			let converted;
 			try {
-				converted = await openWithCredentials(await fontManager.files(fontManager.userFonts), tab.state.openSeq, bytes, false, true, tab);
+				converted = await openWithCredentials(await fontManager.sessionFiles(false, true), tab.state.openSeq, bytes, false, true, tab);
 			} finally {
 				if (current()) {
 					tab.state.exportRequestID = 0;
@@ -10993,7 +10910,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		}
 		await ensureTabEngine(tab);
 		if (!current()) return;
-		const doc = convertedDoc || await openWithCredentials(await fontManager.files(fontManager.userFonts), tab.state.openSeq, bytes, false, false, tab);
+		const doc = convertedDoc || await openWithCredentials(await fontManager.sessionFiles(false, false), tab.state.openSeq, bytes, false, false, tab);
 		if (!current()) return;
 		tab.state.saveHandle = format === "ofd" && !remote ? handle || null : null;
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
@@ -11070,13 +10987,9 @@ async function openSelectedFonts(event) {
 	tab.fontTask = true;
 	setBusy(true, "正在读取字体", 10, STATUS.fonts, tab);
 	try {
-		const fonts = [];
-		for (let i = 0; i < files.length; i += 1) {
-			setProgress(`正在读取字体 · ${i + 1} / ${files.length}`, 10 + Math.round(i / files.length * 60), "", tab);
-			const file = files[i];
-			fonts.push(fontManager.record(file.name, new Uint8Array(await file.arrayBuffer()), "upload"));
-		}
-		const { saved, changed } = await fontManager.add(fonts);
+		const { saved, changed } = await fontManager.addFiles(files, (done, total) => {
+			setProgress(`正在读取字体 · ${done} / ${total}`, 10 + Math.round(done / total * 60), "", tab);
+		});
 		if (changed) {
 			await applyFontChange(tab);
 			if (isForegroundDocument(tab) && resourceElements.Panel.open) await resourceTask(loadManagedResources);
@@ -11185,7 +11098,7 @@ async function applySilentAutoFontChange(tab, openSeq) {
 		return false;
 	}
 	const previousFonts = new Map((state.doc.fonts || []).map(f => [f.id, `${f.status || ""}:${f.matched || ""}`]));
-	const fonts = await fontManager.files(fontManager.records());
+	const fonts = await fontManager.sessionFiles(true);
 	if (!isForegroundDocument(tab) || openSeq !== state.openSeq || state.editing || hasPendingCanvasEdit(tab) || state.saving || state.exporting) {
 		if (!tab.closed) tab.configurePending = true;
 		return false;
@@ -11285,10 +11198,12 @@ async function loadDocumentLocalFonts(available, openSeq, tab = documentTab(), a
 	if (!docFonts.length || docFonts.every((font) => font.embedded)) {
 		if (append) return false;
 		tab.localFonts = [];
+	tab.matchedUserFonts = null;
 		if (!silent) {
 			tab.status = docFonts.length ? "字体均已内嵌" : "暂无文档字体";
 			if (isForegroundDocument(tab)) {
 				fontManager.localFonts = tab.localFonts;
+	fontManager.matchedUserFontIDs = tab.matchedUserFonts || null;
 				setStatus(tab.status);
 				updateFontSummary();
 				renderFontList();
@@ -11346,6 +11261,21 @@ async function selectLocalFonts(fonts, tab = documentTab()) {
 	return [...new Set(matched.map((name) => available.get(name)))];
 }
 
+async function matchDocumentUserFonts(openSeq, tab = documentTab()) {
+	const st = tab.state, wasmSeq = st.wasmSeq;
+	const ok = () => !tab.closed && wasmSeq === st.wasmSeq && (openSeq === undefined || openSeq === st.openSeq);
+	if (!ok() || !fontManager.needsUserFontMatch() || !st.doc?.fonts?.some(f => !f.embedded)) {
+		tab.matchedUserFonts = null;
+		if (isForegroundDocument(tab)) fontManager.matchedUserFontIDs = null;
+		return false;
+	}
+	const { ids, changed } = await fontManager.matchUserFonts(keys => callTabWASM(tab, "ofdgoMatchFontFiles", keys), tab.matchedUserFonts);
+	if (!ok()) return false;
+	tab.matchedUserFonts = ids;
+	if (isForegroundDocument(tab)) fontManager.matchedUserFontIDs = ids;
+	return changed;
+}
+
 function scheduleFontSync() {
 	state.fontSyncPending = true;
 	syncUserFonts();
@@ -11394,16 +11324,23 @@ function updateFontSummary() {
 
 async function applyFontChange(tab = documentTab()) {
 	const state = tab.state;
-	for (const target of workspace.tabs) if (target !== tab) target.configurePending = true;
+	for (const target of workspace.tabs) {
+		if (target !== tab) {
+			target.configurePending = true;
+			target.matchedUserFonts = null;
+		}
+	}
 	if (!isForegroundDocument(tab)) { if (!tab.closed) tab.configurePending = true; return; }
 	updateFontSummary();
 	renderFontList();
 	if (!state.doc) {
 		return;
 	}
+	if (fontManager.needsUserFontMatch()) await matchDocumentUserFonts(state.openSeq, tab);
+	else { tab.matchedUserFonts = null; fontManager.matchedUserFontIDs = null; }
 	if (hasPendingCanvasEdit(tab)) {
 		const openSeq = state.openSeq;
-		const fonts = await fontManager.files(fontManager.records());
+		const fonts = await fontManager.sessionFiles(true);
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) { if (!tab.closed) tab.configurePending = true; return; }
 		await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations);
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) { if (!tab.closed) tab.configurePending = true; return; }
@@ -11445,7 +11382,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 	setBusy(true);
 	let deferredRelease = false;
 	try {
-		const fonts = fontsChanged ? await fontManager.files(fontManager.records()) : null;
+		const fonts = fontsChanged ? await fontManager.sessionFiles(true) : null;
 		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 		if (fontsChanged) {
 			const doc = normalizeDocument(await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations));
@@ -11468,7 +11405,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 			}
 		}
 		const needsPageSource = !nativeHost && !state.editorInfo && !state.doc.encryption?.encrypted && Boolean(state.ofdBytes);
-		const pageFonts = needsPageSource ? (fonts ?? await fontManager.files(fontManager.records())) : null;
+		const pageFonts = needsPageSource ? (fonts ?? await fontManager.sessionFiles(true)) : null;
 		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 		tab.worker.configurePages?.(needsPageSource ? {
 			file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: state.doc.documentIndex, version: state.doc.documentVersion, compatibility: compatibilityPayload()
@@ -11927,6 +11864,8 @@ async function openDocument(options = {}) {
 	else if (!options.keepSearchResults && state.searchQuery) resetSearch(false);
 	if (resetLocalFonts) {
 		fontManager.localFonts = [];
+		tab.matchedUserFonts = null;
+		fontManager.matchedUserFontIDs = null;
 		updateFontSummary();
 		renderFontList();
 	}
@@ -11946,7 +11885,7 @@ async function openDocument(options = {}) {
 			return;
 		}
 		const fonts = !options.doc && (!options.reuseSession || options.fontsChanged)
-			? await fontManager.files(resetLocalFonts ? fontManager.userFonts : fontManager.records()) : null;
+			? await fontManager.sessionFiles(!resetLocalFonts) : null;
 		if (openSeq !== state.openSeq) {
 			return;
 		}
@@ -12020,44 +11959,34 @@ async function openDocument(options = {}) {
 		} else {
 			state.fitMode = options.fitMode;
 		}
-		const needsAutoFonts = !options.skipAutoFonts
-			&& state.doc?.fonts?.some(font => !font.embedded)
-			&& fontManager.canReadLocal()
-			&& fontManager.permission !== "denied";
-		if (needsAutoFonts) {
+		const hasUnembedded = !options.skipAutoFonts && state.doc?.fonts?.some(f => !f.embedded);
+		let matchedFonts = false;
+		if (hasUnembedded && fontManager.needsUserFontMatch()) {
+			matchedFonts = await matchDocumentUserFonts(openSeq, tab);
+			if (openSeq !== state.openSeq) return;
+		}
+		if (hasUnembedded && fontManager.canReadLocal() && fontManager.permission !== "denied") {
 			if (fontManager.catalogLoaded) {
-				if (await autoLoadDocumentLocalFonts(openSeq, tab, Boolean(options.keepLocalFonts))) {
-					if (openSeq !== state.openSeq) {
-						return;
-					}
-					await openDocument({
-						pageIndex,
-						fitMode: state.fitMode,
-						scale: state.scale,
-						resetScroll: options.resetScroll,
-						keepSearch: options.keepSearch,
-						restoreTab: options.restoreTab,
-						skipAutoFonts: true,
-						openSeq,
-						reuseSession: true,
-						fontsChanged: true,
-						activateActions: options.activateActions,
-						preferredNavTab,
-					});
-					return;
-				}
+				if (await autoLoadDocumentLocalFonts(openSeq, tab, Boolean(options.keepLocalFonts))) matchedFonts = true;
+				if (openSeq !== state.openSeq) return;
 			} else {
 				tab.pendingAutoFonts = true;
-				if (nativeHost || fontManager.permission === "granted") {
-					fontManager.queryLocal().catch(() => {});
-				}
+				if (nativeHost || fontManager.permission === "granted") fontManager.queryLocal().catch(() => {});
 			}
+		}
+		if (matchedFonts) {
+			await openDocument({
+				pageIndex, fitMode: state.fitMode, scale: state.scale, resetScroll: options.resetScroll,
+				keepSearch: options.keepSearch, restoreTab: options.restoreTab, skipAutoFonts: true,
+				openSeq, reuseSession: true, fontsChanged: true, activateActions: options.activateActions, preferredNavTab,
+			});
+			return;
 		}
 		if (openSeq !== state.openSeq) {
 			return;
 		}
 		const needsPageSource = !nativeHost && !state.editorInfo && !doc.encryption?.encrypted && Boolean(state.ofdBytes);
-		const pageFonts = needsPageSource ? (fonts ?? await fontManager.files(fontManager.records())) : null;
+		const pageFonts = needsPageSource ? (fonts ?? await fontManager.sessionFiles(true)) : null;
 		if (state.editing) scheduleBackgroundTextFont(tab);
 		if (openSeq !== state.openSeq) return;
 		tab.worker.configurePages?.(needsPageSource ? {
@@ -16084,7 +16013,7 @@ async function runBatch() {
 		batch.fontData = new Map();
 		batchElements.Status.textContent = "正在准备";
 		const first = await startBatchWorker();
-		const fonts = await fontManager.files(fontManager.records());
+		const fonts = await fontManager.sessionFiles(true, true);
 		batchFontKey = fonts.length ? randomID() : "";
 		const batchFontArg = batchFontKey || null;
 		if (batchFontKey) {
@@ -20467,7 +20396,7 @@ async function processAllFonts(mode) {
 				if (!tab.closed && isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc) {
 					const loaded = await loadDocumentLocalFonts(available, openSeq, tab, true);
 					if ((loaded || tab.configurePending) && !tab.closed && isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc) {
-						const fonts = await fontManager.files(fontManager.records());
+						const fonts = await fontManager.sessionFiles(true);
 						if (!tab.closed && isForegroundDocument(tab) && openSeq === state.openSeq && state.editing && state.doc) {
 							await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations);
 							tab.configurePending = false;

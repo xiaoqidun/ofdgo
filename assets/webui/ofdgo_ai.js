@@ -9,12 +9,17 @@ const TOOL_FOLD_CHAR_LIMIT = 2400;
 const READ_PAGES_CHAR_BUDGET = 28000;
 const KEEP_RECENT_TURNS = 4;
 const MAX_IN_TURN_IMAGES = 2;
+const MAX_PENDING_IMAGES = 4;
+const MAX_SESSION_IMAGES = 12;
+const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024;
+const VISION_IMAGE_MAX_DIM = 1600;
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const PT_TO_MM = 25.4 / 72;
 const SVG_RENDER_DPI = 300;
 const SVG_MAX_PIXEL_DIM = 2400;
 const ANTHROPIC_MAX_TOKENS = 16384;
 const STREAM_RETRY_DELAYS = [1200, 2800];
-const EDIT_INTENT_RE = /(新建|创建|生成|撰写|起草|写一|做一|排版|公文|通知|函|报告|合同|简报|简历|表格|字体|字号|改|修|换|插|加|添|删|水印|页眉|页脚|目录|图表|柱状图|折线图|饼图|流程图|svg)/i;
+const EDIT_INTENT_RE = /(新建|创建|生成|撰写|起草|写一|做一|排版|公文|通知|函|报告|合同|简报|简历|表格|字体|字号|改|修|换|插|加|添|删|水印|批注|高亮|页眉|页脚|目录|图表|柱状图|折线图|饼图|流程图|svg|图片|配图|插图)/i;
 const SVG_ALLOWED_TAGS = new Set([
 	"svg", "g", "defs", "title", "desc", "path", "rect", "circle", "ellipse",
 	"line", "polyline", "polygon", "text", "tspan", "lineargradient", "radialgradient",
@@ -87,10 +92,10 @@ const AI_PROMPTS = {
 	buildSystemPrompt(visionEnabled, summary = "") {
 		const rules = [
 			"硬约定：坐标与间距单位mm，字号与行距单位pt，页码与表格行列（含表头）均从1开始，颜色用#RRGGBB。",
-			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；修改已有内容、样式、坐标或表格时，先查询对象或读取表格，再用update_object或manage_table原地修改，避免删除重建。",
-			"排版分工：成篇正文、报告、公文与多页内容优先用append_flow_content自动分页流式排版，并结合可用字体区分标题与正文层级；封面、海报或局部自由定位可组合insert_shape、insert_svg与insert_text，按底层到顶层顺序插入避免遮挡。",
-			"图表绘制：需要柱状图、折线图、饼图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG。",
-			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票与截页，一切以工具真实返回为准不编造；" + (visionEnabled ? "复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "避免重复无效调用。"),
+			"新建与修改：仅未打开文档或用户明确要求另建时调用create_document，同轮勿重复新建；若[当前]已列出画布选中对象可直接针对其ID原地修改，否则先查询对象或读取表格，再用update_object、manage_table或manage_annotations原地处理，避免删除重建。",
+			"排版分工：成篇正文、报告、公文与多页内容优先用append_flow_content自动分页流式排版（支持中式层级编号与悬挂缩进列表、表格单元格富文本混排、用户贴图image块与首页不同眉脚），并结合可用字体区分层级；封面、海报或局部自由定位可组合insert_shape、insert_svg、insert_image与insert_text，按底层到顶层顺序插入避免遮挡。",
+			"图表与插图：需要统计图、流程图、架构图或装饰矢量图时，用流式svg块或insert_svg生成带明确viewBox、清晰中文标注、仅用标准图形/path/text/渐变/裁切且无外链的SVG；用户贴入的本地图片（imageRef）既可用于识图参考，也可直接用insert_image或流式image块按imageRef插入文档。",
+			"执行与核验：改删前先查询定位，阅读解读优先读文本、发票、批注与截页，一切以工具真实返回为准不编造；" + (visionEnabled ? "复杂排版或自由封面全部落位后再集中调用一次inspect_page_image复核并按需原地微调，避免逐项重复截页或无效重试。" : "避免重复无效调用。"),
 			"用简洁中文回复最终结果，不使用多余表情符号。",
 		];
 		const lines = [
@@ -101,13 +106,31 @@ const AI_PROMPTS = {
 		if (summary) lines.push("", "[早期对话摘要]", summary);
 		return lines.join("\n");
 	},
-	buildContextHeader(cur, fonts, noLocalFont = false) {
+	buildContextHeader(cur, fonts, noLocalFont = false, selected = [], attachments = []) {
 		const fontHint = fonts.length
 			? `可用字体：${fonts.join("、")}。`
 			: (noLocalFont ? "当前浏览器尚未载入可用字体（编辑或新建排版需用户先在右侧文档栏点击“系统/添加”载入字体）。" : "");
+		const kindLabels = { richText: "富文本", text: "文字", table: "表格", path: "图形", image: "图片", annotation: "批注", composite: "组合" };
+		let selHint = "";
+		if (Array.isArray(selected) && selected.length) {
+			const parts = selected.slice(0, 6).map(it => {
+				const k = kindLabels[it.kind] || it.type || "对象";
+				const snippet = String(it.text || "").replace(/\s+/g, " ").trim().slice(0, 24);
+				return `${k} id=${it.id} 第${it.page}页 (${roundMM(it.x)},${roundMM(it.y)} ${roundMM(it.width)}×${roundMM(it.height)}mm${snippet ? `「${snippet}」` : ""})`;
+			});
+			selHint = `已选：${selected.length}项（${parts.join("；")}${selected.length > 6 ? " 等" : ""}）。`;
+		}
+		let attHint = "";
+		if (Array.isArray(attachments) && attachments.length) {
+			attHint = `已贴图片：${attachments.map(a => `${a.ref}(${a.width}×${a.height}px)`).join("、")}。`;
+		}
 		return cur.doc
-			? `文件：${cur.doc.name || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${fontHint}`
-			: `未打开文档。${fontHint}`;
+			? `文件：${cur.doc.name || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${selHint}${attHint}${fontHint}`
+			: `未打开文档。${attHint}${fontHint}`;
+	},
+	buildAttachmentNote(list) {
+		if (!Array.isArray(list) || !list.length) return "";
+		return `本轮附带图片：${list.map(a => `${a.ref}(${a.width}×${a.height}px)`).join("、")}，可用insert_image或流式image块按imageRef直接插入。`;
 	},
 	buildUserTurn(ctxHeader, userText) {
 		return ctxHeader ? `[当前]\n${ctxHeader}\n\n[请求]\n${userText}` : userText;
@@ -314,6 +337,67 @@ function bytesToBase64(bytes) {
 	return btoa(bin);
 }
 
+function isSupportedImageFile(file) {
+	if (!file || typeof file.size !== "number" || file.size <= 0 || file.size > MAX_IMAGE_FILE_BYTES) return false;
+	const t = String(file.type || "").toLowerCase();
+	if (t === "image/png" || t === "image/jpeg" || t === "image/webp" || t === "image/gif" || t === "image/bmp") return true;
+	return !t && IMAGE_FILE_EXT_RE.test(String(file.name || ""));
+}
+
+async function prepareAttachmentImage(file) {
+	const srcURL = URL.createObjectURL(file);
+	try {
+		const img = await new Promise((resolve, reject) => {
+			const el = new Image();
+			el.onload = () => resolve(el);
+			el.onerror = () => reject(new Error("图片读取失败"));
+			el.src = srcURL;
+		});
+		const width = img.naturalWidth || img.width || 0;
+		const height = img.naturalHeight || img.height || 0;
+		if (!width || !height) throw new Error("图片尺寸无效");
+		const encodeCanvas = (w, h, outMime, quality) => new Promise((resolve, reject) => {
+			const canvas = document.createElement("canvas");
+			canvas.width = w;
+			canvas.height = h;
+			const c2d = canvas.getContext("2d");
+			if (outMime === "image/jpeg") {
+				c2d.fillStyle = "#ffffff";
+				c2d.fillRect(0, 0, w, h);
+			}
+			c2d.drawImage(img, 0, 0, w, h);
+			canvas.toBlob(b => b ? resolve(b) : reject(new Error("图片编码失败")), outMime, quality);
+		});
+		const rawType = String(file.type || "").toLowerCase();
+		let mime = rawType === "image/jpeg" ? "image/jpeg" : rawType === "image/png" ? "image/png" : "";
+		let bytes;
+		if (mime) {
+			bytes = new Uint8Array(await file.arrayBuffer());
+		} else {
+			mime = "image/png";
+			const pngBlob = await encodeCanvas(width, height, "image/png");
+			bytes = new Uint8Array(await pngBlob.arrayBuffer());
+		}
+		let visionMime = mime;
+		let visionBase64;
+		const maxSide = Math.max(width, height);
+		if (maxSide <= VISION_IMAGE_MAX_DIM && bytes.length <= 2 * 1024 * 1024) {
+			visionBase64 = bytesToBase64(bytes);
+		} else {
+			const scale = maxSide > VISION_IMAGE_MAX_DIM ? VISION_IMAGE_MAX_DIM / maxSide : 1;
+			const vw = Math.max(1, Math.round(width * scale));
+			const vh = Math.max(1, Math.round(height * scale));
+			visionMime = "image/jpeg";
+			const vBlob = await encodeCanvas(vw, vh, "image/jpeg", 0.85);
+			visionBase64 = bytesToBase64(new Uint8Array(await vBlob.arrayBuffer()));
+		}
+		const thumbURL = URL.createObjectURL(new Blob([bytes], { type: mime }));
+		return { name: String(file.name || ""), mime, bytes, width, height, visionMime, visionBase64, thumbURL };
+	} finally {
+		URL.revokeObjectURL(srcURL);
+	}
+}
+
 function roundMM(v) {
 	const n = Number(v);
 	return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
@@ -486,11 +570,62 @@ function buildTableMatrix(tbl) {
 
 function classifyPageObject(o) {
 	if (o?.table || o?.type === "TableObject") return "table";
+	if (o?.type === "Annotation" || (typeof o?.id === "string" && o.id.startsWith("annotation:"))) return "annotation";
 	if (o?.richText) return "richText";
 	if (o?.type === "TextObject") return "text";
 	if (o?.type === "PathObject") return "path";
 	if (o?.type === "ImageObject") return "image";
 	return "composite";
+}
+
+function normalizeAnnotationKind(rawType, rawSubtype) {
+	const t = String(rawType || "").toLowerCase();
+	const sub = String(rawSubtype || "").toLowerCase();
+	if (t === "link" || (t === "path" && sub === "link")) return "link";
+	if (t === "highlight") return "highlight";
+	if (t === "watermark") return "watermark";
+	if (t === "stamp") return "stamp";
+	if (t === "path" || t === "note") return "note";
+	return t || "note";
+}
+
+function parsePageScopeSet(raw, total) {
+	const s = String(raw || "").trim();
+	if (!s) return null;
+	const set = new Set();
+	for (const part of s.split(/[,\s]+/)) {
+		const token = part.trim();
+		if (!token) continue;
+		const seg = token.split("-");
+		if (seg.length === 2) {
+			const a = Number(seg[0]);
+			const b = Number(seg[1]);
+			if (Number.isInteger(a) && Number.isInteger(b)) {
+				const lo = Math.max(1, Math.min(a, b));
+				const hi = Math.min(total, Math.max(a, b));
+				for (let p = lo; p <= hi; p++) set.add(p);
+			}
+		} else {
+			const p = Number(token);
+			if (Number.isInteger(p) && p >= 1 && p <= total) set.add(p);
+		}
+	}
+	return set;
+}
+
+async function fetchAllAnnotations(ctx) {
+	const st = ctx.requireDoc();
+	if (nativeHost) {
+		const items = await ctx.callWASM("ofdgoAnnotationInfos");
+		return Array.isArray(items) ? items : [];
+	}
+	const out = [];
+	const total = st.doc.pageCount || 0;
+	for (let p = 0; p < total; p += 256) {
+		const batch = await ctx.callWASM("ofdgoAnnotationInfos", p, Math.min(256, total - p));
+		if (Array.isArray(batch)) out.push(...batch);
+	}
+	return out;
 }
 
 function describePageObject(o) {
@@ -871,7 +1006,7 @@ const AI_TOOLS = [
 	{
 		name: "append_flow_content",
 		label: () => "流式排版",
-		description: "流式自动排版并分页生成标准OFD内容：支持标题、多级标题（默认防孤立）、段内runs混排与长段自动跨页续排、列表（支持richItems混排）、callout提示框、分隔线、跨页续表（列对齐/grid/three-line/zebra/plain预设/合并单元格）、svg高清图表配图（含图注）、columns并排多栏（签章落款防拆页）、留白、分页与眉脚。尺寸单位mm，字号与行距单位pt。",
+		description: "流式自动排版并分页生成标准OFD内容：支持标题、多级标题（默认防孤立）、段内runs混排与长段自动跨页续排、多风格悬挂缩进列表（bullet/dash/decimal/chinese/chineseParen与richItems混排）、callout提示框、分隔线、跨页续表（列对齐/preset/合并单元格/richHeaders与richRows单元格混排）、svg图表配图与image用户贴图（含图注）、columns并排多栏（签章落款防拆页）、留白、分页与首页不同眉脚。尺寸单位mm，字号与行距单位pt。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -887,9 +1022,15 @@ const AI_TOOLS = [
 				color: { type: "string" },
 				headerFooter: {
 					type: "object",
-					description: "可选页眉页脚，文本支持{page}/{total}/{date}/{title}变量",
+					description: "可选页眉页脚，文本支持{page}/{total}/{date}/{title}/{bates}变量",
 					properties: {
 						font: { type: "string", description: "眉脚字体名" },
+						fontSize: { type: "number", description: "眉脚字号pt" },
+						color: { type: "string", description: "眉脚颜色#RRGGBB" },
+						differentFirst: { type: "boolean", description: "为true时首页不显示眉脚" },
+						overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"] },
+						pageStart: { type: "integer", description: "起始页码，默认1" },
+						pageStyle: { type: "string", enum: ["arabic", "roman", "Roman", "chinese", "Chinese", "alpha", "Alpha"] },
 						headerLeft: { type: "string" },
 						headerCenter: { type: "string" },
 						headerRight: { type: "string" },
@@ -898,6 +1039,9 @@ const AI_TOOLS = [
 						footerRight: { type: "string" },
 						headerLine: { type: "string", enum: ["none", "solid", "dashed", "double"] },
 						footerLine: { type: "string", enum: ["none", "solid", "dashed", "double"] },
+						batesPrefix: { type: "string" },
+						batesStart: { type: "integer" },
+						batesDigits: { type: "integer" },
 					},
 				},
 				blocks: {
@@ -905,13 +1049,15 @@ const AI_TOOLS = [
 					items: {
 						type: "object",
 						properties: {
-							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "divider", "table", "svg", "columns", "spacer", "pageBreak"] },
+							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "divider", "table", "svg", "image", "columns", "spacer", "pageBreak"] },
 							text: { type: "string" },
 							runs: RICH_RUNS_SCHEMA,
 							level: { type: "integer", description: "1-3" },
 							items: { type: "array", items: { type: "string" } },
 							richItems: { type: "array", items: RICH_RUNS_SCHEMA, description: "富文本混排列表项数组" },
 							ordered: { type: "boolean" },
+							listStyle: { type: "string", enum: ["bullet", "dash", "decimal", "chinese", "chineseParen"], description: "列表编号与符号风格（自动悬挂缩进，chinese为一、，chineseParen为（一））" },
+							listStart: { type: "integer", description: "有序列表起始序号，默认1" },
 							font: { type: "string", description: "该块字体名（可覆盖默认字体）" },
 							fontSize: { type: "number", description: "字号pt" },
 							bold: { type: "boolean" },
@@ -920,22 +1066,25 @@ const AI_TOOLS = [
 							strikeout: { type: "boolean" },
 							color: { type: "string" },
 							align: { type: "string", enum: ["left", "center", "right", "justify"] },
-							indent: { type: "number", description: "首行缩进mm（两字符约=字号pt×0.706）" },
+							indent: { type: "number", description: "段落为首行缩进mm（两字符约=字号pt×0.706），列表为整体左缩进mm" },
 							lineHeight: { type: "number", description: "行距pt，0或省略为自动行距" },
 							spaceBefore: { type: "number", description: "段前距mm" },
 							spaceAfter: { type: "number", description: "段后距mm" },
 							keepWithNext: { type: "boolean", description: "是否与下一块同页防孤立" },
 							lineWidth: { type: "number", description: "分隔线宽mm" },
-							height: { type: "number", description: "spacer高度mm或svg目标高mm" },
-							width: { type: "number", description: "svg块目标宽mm" },
+							height: { type: "number", description: "spacer高度mm或svg/image目标高mm" },
+							width: { type: "number", description: "svg/image块目标宽mm" },
 							svg: { type: "string", description: "完整<svg>源码：需含viewBox，仅用标准图形/path/text/渐变/clipPath，禁用script/foreignObject/外链图，文字留足边距防裁边" },
-							caption: { type: "string", description: "svg块图注" },
+							imageRef: { type: "string", description: "image块引用的用户贴图标识（如img_1），省略取最近一张" },
+							caption: { type: "string", description: "svg/image块图注" },
 							table: {
 								type: "object",
 								description: "表格块规范",
 								properties: {
 									headers: { type: "array", items: { type: "string" } },
+									richHeaders: { type: "array", items: RICH_RUNS_SCHEMA, description: "可选表头富文本单元格数组（优先于headers）" },
 									rows: { type: "array", items: { type: "array", items: { type: "string" } } },
+									richRows: { type: "array", items: { type: "array", items: RICH_RUNS_SCHEMA }, description: "可选表体富文本单元格二维数组（优先于rows，支持局部加粗/标红/底纹/换行）" },
 									colWidths: { type: "array", items: { type: "number" }, description: "列宽比例权重数组（长度须等于列数，按总和归一化铺满正文宽）" },
 									colAligns: { type: "array", items: { type: "string", enum: ["left", "center", "right"] } },
 									preset: { type: "string", enum: ["grid", "three-line", "zebra", "plain"] },
@@ -965,7 +1114,7 @@ const AI_TOOLS = [
 							},
 							columns: {
 								type: "array",
-								description: "并排多栏（2至4栏），每栏含width权重与blocks子块数组（支持title/heading/paragraph/list/callout/divider/svg/spacer，不可嵌套table/columns/pageBreak）",
+								description: "并排多栏（2至4栏），每栏含width权重与blocks子块数组（支持title/heading/paragraph/list/callout/divider/svg/image/spacer，不可嵌套table/columns/pageBreak）",
 								items: {
 									type: "object",
 									properties: {
@@ -1003,7 +1152,7 @@ const AI_TOOLS = [
 					const imgKey = `__ai_img_${extraImages.length + 1}`;
 					extraImages.push({ key: imgKey, data: rendered.bytes });
 					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
-					const imgBlk = {
+					return {
 						type: "image",
 						font: rawBlk.font ? await bindFont(rawBlk.font) : "",
 						spaceBefore: Number(rawBlk.spaceBefore) || 0,
@@ -1018,7 +1167,29 @@ const AI_TOOLS = [
 							captionColor: rawBlk.captionColor || rawBlk.image?.captionColor || "",
 						},
 					};
-					return imgBlk;
+				}
+				if (blkType === "image") {
+					const ref = String(rawBlk.imageRef || rawBlk.image?.imageRef || "").trim();
+					const att = ctx.getAttachment(ref);
+					if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "当前会话没有可用贴图");
+					const imgKey = `__ai_img_${extraImages.length + 1}`;
+					extraImages.push({ key: imgKey, data: att.bytes });
+					const rawAlign = String(rawBlk.align || rawBlk.image?.align || "center").toLowerCase();
+					return {
+						type: "image",
+						font: rawBlk.font ? await bindFont(rawBlk.font) : "",
+						spaceBefore: Number(rawBlk.spaceBefore) || 0,
+						spaceAfter: Number(rawBlk.spaceAfter) || 0,
+						image: {
+							resourceID: imgKey,
+							width: Number(rawBlk.width || rawBlk.image?.width) || 0,
+							height: Number(rawBlk.height || rawBlk.image?.height) || 0,
+							align: SVG_ALIGN_SET.has(rawAlign) ? rawAlign : "center",
+							caption: normalizeModelText(rawBlk.caption || rawBlk.image?.caption || ""),
+							captionSize: rawBlk.captionSize ? ptToMM(rawBlk.captionSize) : (rawBlk.image?.captionSize ? ptToMM(rawBlk.image.captionSize) : 0),
+							captionColor: rawBlk.captionColor || rawBlk.image?.captionColor || "",
+						},
+					};
 				}
 				const blk = { type: blkType };
 				if (rawBlk.text !== undefined) blk.text = normalizeModelText(String(rawBlk.text));
@@ -1031,6 +1202,8 @@ const AI_TOOLS = [
 					}
 				}
 				if (typeof rawBlk.ordered === "boolean") blk.ordered = rawBlk.ordered;
+				if (rawBlk.listStyle) blk.listStyle = String(rawBlk.listStyle);
+				if (Number(rawBlk.listStart) > 0) blk.listStart = Math.trunc(Number(rawBlk.listStart));
 				if (rawBlk.level) blk.level = Number(rawBlk.level);
 				if (rawBlk.font) blk.font = await bindFont(rawBlk.font);
 				if (rawBlk.fontSize) blk.fontSize = ptToMM(rawBlk.fontSize);
@@ -1051,6 +1224,22 @@ const AI_TOOLS = [
 					const src = rawBlk.table && typeof rawBlk.table === "object" ? rawBlk.table : rawBlk;
 					const headers = Array.isArray(src.headers) ? src.headers : (Array.isArray(src.columns) ? src.columns : []);
 					const rows = Array.isArray(src.rows) ? src.rows.map(r => Array.isArray(r) ? r.map(c => normalizeModelText(String(c ?? ""))) : []) : [];
+					const richHeaders = [];
+					if (Array.isArray(src.richHeaders) && src.richHeaders.length) {
+						for (const cellRuns of src.richHeaders) {
+							richHeaders.push(await normalizeFlowRunsInput(cellRuns, bindFont));
+						}
+					}
+					const richRows = [];
+					if (Array.isArray(src.richRows) && src.richRows.length) {
+						for (const rowCells of src.richRows) {
+							const convertedRow = [];
+							for (const cellRuns of Array.isArray(rowCells) ? rowCells : []) {
+								convertedRow.push(await normalizeFlowRunsInput(cellRuns, bindFont));
+							}
+							richRows.push(convertedRow);
+						}
+					}
 					const merges = Array.isArray(src.merges) ? src.merges.map(m => ({
 						row: Math.max(0, (Number(m.row) || 1) - 1),
 						col: Math.max(0, (Number(m.col) || 1) - 1),
@@ -1066,6 +1255,8 @@ const AI_TOOLS = [
 						headerBackground: src.headerBackground || src.headerBg || "",
 						merges,
 					};
+					if (richHeaders.length) blk.table.richHeaders = richHeaders;
+					if (richRows.length) blk.table.richRows = richRows;
 				}
 				if (blkType === "callout") {
 					const cSrc = rawBlk.callout && typeof rawBlk.callout === "object" ? rawBlk.callout : rawBlk;
@@ -1113,6 +1304,8 @@ const AI_TOOLS = [
 			if (args.headerFooter && typeof args.headerFooter === "object") {
 				const hf = args.headerFooter;
 				const hfFont = hf.font ? await bindFont(hf.font) : "";
+				const hfSize = ptToMM(hf.fontSize);
+				const hfColor = hf.color ? String(hf.color) : "";
 				const hLeft = hf.headerLeft || hf.header?.left || hf.header?.normal?.left || "";
 				const hCenter = hf.headerCenter || hf.header?.center || hf.header?.normal?.center || "";
 				const hRight = hf.headerRight || hf.header?.right || hf.header?.normal?.right || "";
@@ -1123,16 +1316,27 @@ const AI_TOOLS = [
 				const fLine = hf.footerLine || hf.footer?.line?.style || "";
 				if (hLeft || hCenter || hRight || fLeft || fCenter || fRight || (hLine && hLine !== "none") || (fLine && fLine !== "none")) {
 					spec.headerFooter = {
+						differentFirst: Boolean(hf.differentFirst),
+						overlap: hf.overlap || "overlay",
+						pageStart: Number(hf.pageStart) > 0 ? Math.trunc(Number(hf.pageStart)) : 1,
+						pageStyle: hf.pageStyle ? String(hf.pageStyle) : "",
 						header: {
 							font: hfFont,
+							size: hfSize || undefined,
+							color: hfColor || undefined,
 							normal: { left: hLeft, center: hCenter, right: hRight },
 							line: hLine && hLine !== "none" ? { style: hLine } : undefined,
 						},
 						footer: {
 							font: hfFont,
+							size: hfSize || undefined,
+							color: hfColor || undefined,
 							normal: { left: fLeft, center: fCenter, right: fRight },
 							line: fLine && fLine !== "none" ? { style: fLine } : undefined,
 						},
+						bates: hf.batesPrefix || hf.batesStart || hf.batesDigits
+							? { prefix: hf.batesPrefix || "", start: Number(hf.batesStart) || 1, digits: Number(hf.batesDigits) || 6 }
+							: undefined,
 					};
 				}
 			}
@@ -1248,6 +1452,37 @@ const AI_TOOLS = [
 			if (!ok) throw new Error("插入配图失败");
 			await ctx.navigatePage(pageIdx);
 			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1, width: roundMM(rendered.widthMM), height: roundMM(rendered.heightMM) } };
+		},
+	},
+	{
+		name: "insert_image",
+		label: () => "插入图片",
+		description: "将用户粘贴或拖入会话的本地图片按原始高清画质插入指定页毫米坐标（按原图宽高比自动计算高度）。",
+		parameters: {
+			type: "object",
+			properties: {
+				page: { type: "integer", description: "页码，默认当前页" },
+				imageRef: { type: "string", description: "用户贴图引用标识（如img_1），省略取最近一张" },
+				x: { type: "number", description: "左上角X坐标mm（支持0）" },
+				y: { type: "number", description: "左上角Y坐标mm（支持0）" },
+				width: { type: "number", description: "目标宽度mm，默认80" },
+			},
+			required: ["x", "y"],
+		},
+		async run(ctx, args) {
+			if (!ctx.getState().doc) await ctx.createBlankDocument("未命名", 210, 297);
+			await ctx.ensureEditing();
+			const st = ctx.getState();
+			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
+			const ref = String(args.imageRef || "").trim();
+			const att = ctx.getAttachment(ref);
+			if (!att) throw new Error(ref ? `未找到贴图：${ref}` : "当前会话没有可用贴图");
+			const wMM = Number(args.width) > 0 ? Number(args.width) : 80;
+			const hMM = att.width > 0 ? wMM * att.height / att.width : wMM;
+			const ok = await ctx.changeDocument("ofdgoInsertImage", pageIdx, att.bytes, finiteCoord(args.x, 20), finiteCoord(args.y, 20), wMM);
+			if (!ok) throw new Error("插入图片失败");
+			await ctx.navigatePage(pageIdx);
+			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1, imageRef: att.ref, width: roundMM(wMM), height: roundMM(hMM) } };
 		},
 	},
 	{
@@ -1477,50 +1712,141 @@ const AI_TOOLS = [
 		},
 	},
 	{
-		name: "add_annotation",
-		label: a => a?.kind === "highlight" ? "添加高亮" : "添加批注",
-		description: "在指定页毫米坐标添加高亮或批注注解。",
+		name: "manage_annotations",
+		label: a => {
+			if (a?.action === "list") return "读取批注";
+			if (a?.action === "update") return "修改批注";
+			if (a?.action === "delete") return a?.kind === "watermark" ? "清除水印" : "删除批注";
+			return a?.kind === "highlight" ? "添加高亮" : "添加批注";
+		},
+		description: "查询、添加、修改或删除批注、高亮与水印：list按页/类型列出全文档批注；add在指定页添加高亮或批注；update按页与ID原地修改批注说明/作者；delete按ID精确删除或按kind（如watermark/note/highlight/all）及页码范围单步原子清除。",
 		parameters: {
 			type: "object",
 			properties: {
-				page: { type: "integer", description: "页码（1基）" },
-				kind: { type: "string", enum: ["highlight", "note"] },
-				x: { type: "number", description: "左上角X坐标mm" },
-				y: { type: "number", description: "左上角Y坐标mm" },
-				w: { type: "number", description: "宽度mm" },
-				h: { type: "number", description: "高度mm" },
-				remark: { type: "string", description: "批注或高亮说明文字" },
-				color: { type: "string", description: "颜色#RRGGBB" },
+				action: { type: "string", enum: ["list", "add", "update", "delete"], description: "操作类型" },
+				page: { type: "integer", description: "页码（1基；list时省略为全部页，add/update必传）" },
+				pages: { type: "string", description: "delete按类型批量删除时的页码范围如1-3，留空为全部页" },
+				kind: { type: "string", enum: ["all", "note", "highlight", "watermark", "stamp", "link"], description: "add支持highlight/note；list与delete可按类型筛选" },
+				id: { type: "string", description: "update或单条delete时的注解ID" },
+				ids: { type: "array", items: { type: "string" }, description: "delete同页多条注解ID列表" },
+				x: { type: "number", description: "add时左上角X坐标mm" },
+				y: { type: "number", description: "add时左上角Y坐标mm" },
+				w: { type: "number", description: "add时宽度mm" },
+				h: { type: "number", description: "add时高度mm" },
+				remark: { type: "string", description: "add或update的批注说明文字" },
+				creator: { type: "string", description: "可选作者名，默认OFDGo" },
+				color: { type: "string", description: "add时颜色#RRGGBB" },
 			},
-			required: ["page", "kind", "x", "y", "w", "h"],
+			required: ["action"],
 		},
 		async run(ctx, args) {
+			const act = String(args.action || "list");
+			if (act === "list") {
+				const st = ctx.requireDoc();
+				const raw = await fetchAllAnnotations(ctx);
+				const pageFilter = Number(args.page) > 0 ? clampPage(args.page, st.doc.pageCount, 1) : 0;
+				const kindFilter = String(args.kind || "all").toLowerCase();
+				const filtered = raw.filter(it => {
+					if (pageFilter && Number(it.page) !== pageFilter) return false;
+					if (kindFilter && kindFilter !== "all" && normalizeAnnotationKind(it.type, it.subtype) !== kindFilter) return false;
+					return true;
+				});
+				const list = filtered.slice(0, 120).map(it => ({
+					id: it.id,
+					page: it.page,
+					kind: normalizeAnnotationKind(it.type, it.subtype),
+					remark: it.remark || "",
+					creator: it.creator || "",
+					visible: it.visible !== false,
+					x: roundMM(it.x),
+					y: roundMM(it.y),
+					width: roundMM(it.width),
+					height: roundMM(it.height),
+				}));
+				return { detail: `共${filtered.length}项`, result: { total: filtered.length, truncated: filtered.length > list.length, annotations: list } };
+			}
 			await ctx.ensureEditing();
 			const now = ctx.getState();
-			const pageIdx = clampPage(args.page, now.doc?.pageCount, 1) - 1;
-			const isHighlight = args.kind === "highlight";
-			const payload = {
-				kind: isHighlight ? "highlight" : "note",
-				pages: String(pageIdx + 1),
-				x: finiteCoord(args.x, 20),
-				y: finiteCoord(args.y, 20),
-				width: Math.max(4, Number(args.w) || 30),
-				height: Math.max(4, Number(args.h) || 8),
-				color: args.color || (isHighlight ? "#fde047" : "#0f766e"),
-				alpha: isHighlight ? 110 : 255,
-				text: String(args.remark || ""),
-				creator: "OFDGo",
-			};
-			const ok = await ctx.changeDocument("ofdgoWriteAnnotation", pageIdx, JSON.stringify(payload), null, null);
-			if (!ok) throw new Error("添加注解失败");
-			await ctx.navigatePage(pageIdx);
-			return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1 } };
+			if (act === "add") {
+				const pageIdx = clampPage(args.page, now.doc?.pageCount, now.pageIndex + 1) - 1;
+				const isHighlight = args.kind === "highlight";
+				const payload = {
+					kind: isHighlight ? "highlight" : "note",
+					pages: String(pageIdx + 1),
+					x: finiteCoord(args.x, 20),
+					y: finiteCoord(args.y, 20),
+					width: Math.max(4, Number(args.w) || 30),
+					height: Math.max(4, Number(args.h) || 8),
+					color: args.color || (isHighlight ? "#fde047" : "#0f766e"),
+					alpha: isHighlight ? 110 : 255,
+					text: String(args.remark || ""),
+					creator: String(args.creator || "OFDGo"),
+				};
+				const ok = await ctx.changeDocument("ofdgoWriteAnnotation", pageIdx, JSON.stringify(payload), null, null);
+				if (!ok) throw new Error("添加批注失败");
+				await ctx.navigatePage(pageIdx);
+				return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1 } };
+			}
+			if (act === "update") {
+				const id = String(args.id || "").trim().replace(/^annotation:/, "");
+				if (!id) throw new Error("缺少注解ID");
+				const pageIdx = clampPage(args.page, now.doc?.pageCount, now.pageIndex + 1) - 1;
+				const cur = await ctx.callWASM("ofdgoReadAnnotation", pageIdx, id).catch(() => ({}));
+				const remark = args.remark !== undefined ? String(args.remark) : String(cur?.remark || "");
+				const creator = args.creator !== undefined ? String(args.creator) : String(cur?.creator || "OFDGo");
+				const ok = await ctx.changeDocument("ofdgoChangeAnnotations", pageIdx, [id], "update", remark, creator);
+				if (!ok) throw new Error("修改批注失败");
+				await ctx.navigatePage(pageIdx);
+				return { detail: `第${pageIdx + 1}页`, result: { ok: true, page: pageIdx + 1, id } };
+			}
+			if (act === "delete") {
+				const directIDs = [];
+				if (Array.isArray(args.ids)) {
+					for (const v of args.ids) {
+						const s = String(v || "").trim().replace(/^annotation:/, "");
+						if (s && !directIDs.includes(s)) directIDs.push(s);
+					}
+				}
+				const singleID = String(args.id || "").trim().replace(/^annotation:/, "");
+				if (singleID && !directIDs.includes(singleID)) directIDs.unshift(singleID);
+				if (directIDs.length) {
+					const pageIdx = clampPage(args.page, now.doc?.pageCount, now.pageIndex + 1) - 1;
+					const ok = await ctx.changeDocument("ofdgoChangeAnnotations", pageIdx, directIDs, "delete");
+					if (!ok) throw new Error("删除批注失败");
+					return { detail: `共${directIDs.length}项`, result: { ok: true, page: pageIdx + 1, deleted: directIDs.length } };
+				}
+				const kindFilter = String(args.kind || "").toLowerCase();
+				if (!kindFilter) throw new Error("请提供注解ID或要清除的kind类型");
+				const raw = await fetchAllAnnotations(ctx);
+				const total = now.doc?.pageCount || 1;
+				const pageSet = Number(args.page) > 0 ? new Set([clampPage(args.page, total, 1)]) : parsePageScopeSet(args.pages, total);
+				const grouped = new Map();
+				let totalDeleted = 0;
+				for (const it of raw) {
+					const pNum = Number(it.page) || 0;
+					if (pNum < 1) continue;
+					if (pageSet && !pageSet.has(pNum)) continue;
+					if (kindFilter !== "all" && normalizeAnnotationKind(it.type, it.subtype) !== kindFilter) continue;
+					const pIdx = pNum - 1;
+					if (!grouped.has(pIdx)) grouped.set(pIdx, []);
+					grouped.get(pIdx).push(String(it.id));
+					totalDeleted++;
+				}
+				if (!totalDeleted) return { detail: "无匹配项", result: { ok: true, deleted: 0 } };
+				const groups = [...grouped.entries()].map(([page, ids]) => ({ page, ids }));
+				const ok = groups.length === 1
+					? await ctx.changeDocument("ofdgoChangeAnnotations", groups[0].page, groups[0].ids, "delete")
+					: await ctx.changeDocument("ofdgoChangeAnnotations", 0, [], "deleteBatch", JSON.stringify(groups));
+				if (!ok) throw new Error("删除批注失败");
+				return { detail: `共${totalDeleted}项`, result: { ok: true, deleted: totalDeleted, pages: groups.length } };
+			}
+			throw new Error(`不支持的批注操作：${act}`);
 		},
 	},
 	{
 		name: "add_watermark",
 		label: () => "添加水印",
-		description: "在指定页范围添加文字水印（支持平铺、角度、透明度与字号颜色）。",
+		description: "在指定页范围添加文字水印（支持平铺、角度、透明度与字号颜色；查询或清除水印请用manage_annotations）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1575,8 +1901,12 @@ const AI_TOOLS = [
 				ruleID: { type: "string", description: "remove时可选指定规则ID，留空清除全部" },
 				pages: { type: "string", description: "页码范围如1-5，留空为全部" },
 				font: { type: "string", description: "可选眉脚字体名" },
+				fontSize: { type: "number", description: "可选眉脚字号pt" },
+				color: { type: "string", description: "可选眉脚颜色#RRGGBB" },
 				differentFirst: { type: "boolean", description: "为true时首页不显示页眉页脚" },
 				overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"], description: "与正文重叠处理：overlay叠加/shrink缩页避让/overwrite覆写" },
+				pageStart: { type: "integer", description: "起始页码，默认1" },
+				pageStyle: { type: "string", enum: ["arabic", "roman", "Roman", "chinese", "Chinese", "alpha", "Alpha"] },
 				headerLeft: { type: "string" },
 				headerCenter: { type: "string" },
 				headerRight: { type: "string" },
@@ -1599,17 +1929,25 @@ const AI_TOOLS = [
 			}
 			const font = await ctx.resolveFont(args.font || "");
 			if (!nativeHost && !font.fontID && !font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+			const hfSize = ptToMM(args.fontSize);
+			const hfColor = args.color ? String(args.color) : "";
 			const rule = {
 				pages: args.pages || "",
 				differentFirst: Boolean(args.differentFirst),
 				overlap: args.overlap || "overlay",
+				pageStart: Number(args.pageStart) > 0 ? Math.trunc(Number(args.pageStart)) : 1,
+				pageStyle: args.pageStyle ? String(args.pageStyle) : "",
 				header: {
 					font: font.fontID,
+					size: hfSize || undefined,
+					color: hfColor || undefined,
 					normal: { left: args.headerLeft || "", center: args.headerCenter || "", right: args.headerRight || "" },
 					line: args.headerLine && args.headerLine !== "none" ? { style: args.headerLine } : undefined,
 				},
 				footer: {
 					font: font.fontID || (font.bytes ? "__same_as_header__" : ""),
+					size: hfSize || undefined,
+					color: hfColor || undefined,
 					normal: { left: args.footerLeft || "", center: args.footerCenter || "", right: args.footerRight || "" },
 					line: args.footerLine && args.footerLine !== "none" ? { style: args.footerLine } : undefined,
 				},
@@ -2418,13 +2756,24 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 	};
 	if (session.geminiInteractionId) body.previous_interaction_id = session.geminiInteractionId;
 	else body.system_instruction = systemPrompt;
+	const reqStart = performance.now();
+	let firstDeltaAt = 0;
+	let lastDeltaAt = 0;
 	let text = "";
 	let thinking = "";
+	let inputTokens = 0;
 	let outputTokens = 0;
+	let thoughtTokens = 0;
 	let truncated = false;
 	let interactionId = session.geminiInteractionId || "";
 	const steps = new Map();
 	const toolCalls = [];
+	const emitDelta = delta => {
+		const now = performance.now();
+		if (!firstDeltaAt) firstDeltaAt = now;
+		lastDeltaAt = now;
+		onDelta(delta);
+	};
 	await runSSEStream({
 		url: `${ep}/interactions?alt=sse`,
 		method: "POST",
@@ -2437,11 +2786,14 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 		if (obj.interaction?.status === "incomplete" || obj.finish_reason === "MAX_TOKENS") truncated = true;
 		const u = obj.interaction?.usage;
 		if (u && typeof u === "object") {
-			const outTok = (Number(u.total_output_tokens) || 0) + (Number(u.total_thought_tokens) || 0);
-			if (outTok > 0) outputTokens = outTok;
-			else if ((Number(u.total_tokens) || 0) > (Number(u.total_input_tokens) || 0)) {
-				outputTokens = Number(u.total_tokens) - Number(u.total_input_tokens);
-			}
+			const inTok = (Number(u.total_input_tokens) || 0) || (Number(u.total_cached_tokens) || 0);
+			const oTok = Number(u.total_output_tokens) || 0;
+			const tTok = Number(u.total_thought_tokens) || 0;
+			const totTok = Number(u.total_tokens) || 0;
+			if (inTok > 0) inputTokens = inTok;
+			if (tTok > 0) thoughtTokens = tTok;
+			if (totTok > inTok && inTok > 0) outputTokens = totTok - inTok;
+			else if (oTok + tTok > 0) outputTokens = oTok + tTok;
 		}
 		if (type === "step.start" && obj.step) {
 			const k = obj.index ?? obj.step_id ?? obj.step.id;
@@ -2460,14 +2812,14 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			if (d.type === "text" && typeof d.text === "string") {
 				if (step?.type === "thought") {
 					thinking += d.text;
-					onDelta({ type: "thinking", text: d.text });
+					emitDelta({ type: "thinking", text: d.text });
 				} else {
 					text += d.text;
-					onDelta({ type: "text", text: d.text });
+					emitDelta({ type: "text", text: d.text });
 				}
 			} else if (d.type === "arguments_delta" && step && typeof d.arguments === "string") {
 				step.argsText += d.arguments;
-				onDelta({ type: "tool", text: d.arguments });
+				emitDelta({ type: "tool", text: d.arguments });
 			}
 			return;
 		}
@@ -2482,9 +2834,16 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			}
 		}
 	}, signal);
+	const reqEnd = performance.now();
+	const hadInteraction = Boolean(session.geminiInteractionId);
 	if (interactionId) session.geminiInteractionId = interactionId;
+	const addedInTok = estimatePayloadTokens(inputPayload) + (hadInteraction ? 0 : estimateTokens(systemPrompt) + estimatePayloadTokens(tools));
+	const stepOutEst = estimateTokens(text) + estimateTokens(thinking) + estimatePayloadTokens(toolCalls);
+	const estInTok = Math.round((session.geminiEstTokens || 0) + addedInTok);
+	session.geminiEstTokens = estInTok + Math.round(outputTokens > 0 ? outputTokens : stepOutEst);
+	if (!inputTokens && estInTok > 0) inputTokens = estInTok;
 	session.estimatedChars += estimatePayloadChars(inputPayload) + text.length + thinking.length + JSON.stringify(toolCalls).length;
-	return { text, thinking, toolCalls, outputTokens, truncated };
+	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
 }
 
 async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, signal) {
@@ -2497,12 +2856,23 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 		tools: tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })),
 		input: session.openaiInput,
 	};
+	const reqStart = performance.now();
+	let firstDeltaAt = 0;
+	let lastDeltaAt = 0;
 	let text = "";
 	let thinking = "";
+	let inputTokens = 0;
 	let outputTokens = 0;
+	let thoughtTokens = 0;
 	let truncated = false;
 	const completedItems = [];
 	const toolCalls = [];
+	const emitDelta = delta => {
+		const now = performance.now();
+		if (!firstDeltaAt) firstDeltaAt = now;
+		lastDeltaAt = now;
+		onDelta(delta);
+	};
 	await runSSEStream({
 		url: `${ep}/responses`,
 		method: "POST",
@@ -2515,19 +2885,26 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 		}
 		if (type === "response.output_text.delta" && typeof obj.delta === "string") {
 			text += obj.delta;
-			onDelta({ type: "text", text: obj.delta });
+			emitDelta({ type: "text", text: obj.delta });
 		} else if ((type === "response.reasoning_text.delta" || type === "response.reasoning_summary_text.delta") && typeof obj.delta === "string") {
 			thinking += obj.delta;
-			onDelta({ type: "thinking", text: obj.delta });
+			emitDelta({ type: "thinking", text: obj.delta });
 		} else if (type === "response.function_call_arguments.delta" && typeof obj.delta === "string") {
-			onDelta({ type: "tool", text: obj.delta });
+			emitDelta({ type: "tool", text: obj.delta });
 		} else if (type === "response.output_item.done" && obj.item) {
 			completedItems.push(obj.item);
 			collectOpenAIFunctionCall(obj.item, toolCalls);
 		} else if (type === "response.completed" || type === "response.incomplete") {
 			if (type === "response.incomplete" || obj.response?.status === "incomplete") truncated = true;
-			const outTok = Number(obj.response?.usage?.output_tokens) || 0;
-			if (outTok > 0) outputTokens = outTok;
+			const u = obj.response?.usage;
+			if (u && typeof u === "object") {
+				const inTok = Number(u.input_tokens) || 0;
+				const outTok = Number(u.output_tokens) || 0;
+				const rTok = Number(u.output_tokens_details?.reasoning_tokens) || 0;
+				if (inTok > 0) inputTokens = inTok;
+				if (outTok > 0) outputTokens = outTok;
+				if (rTok > 0) thoughtTokens = rTok;
+			}
 			if (Array.isArray(obj.response?.output) && !completedItems.length) {
 				for (const item of obj.response.output) {
 					completedItems.push(item);
@@ -2536,8 +2913,12 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 			}
 		}
 	}, signal);
+	const reqEnd = performance.now();
+	if (!inputTokens) {
+		inputTokens = Math.round(estimateTokens(systemPrompt) + estimatePayloadTokens(tools) + estimatePayloadTokens(session.openaiInput));
+	}
 	for (const item of completedItems) session.openaiInput.push(item);
-	return { text, thinking, toolCalls, outputTokens, truncated };
+	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
 }
 
 async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelta, signal) {
@@ -2550,12 +2931,35 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 		tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
 		messages: session.anthropicMessages,
 	};
+	const reqStart = performance.now();
+	let firstDeltaAt = 0;
+	let lastDeltaAt = 0;
 	let text = "";
 	let thinking = "";
+	let baseIn = 0;
+	let cacheReadIn = 0;
+	let cacheCreateIn = 0;
 	let outputTokens = 0;
 	let truncated = false;
 	const blocks = new Map();
 	const toolCalls = [];
+	const emitDelta = delta => {
+		const now = performance.now();
+		if (!firstDeltaAt) firstDeltaAt = now;
+		lastDeltaAt = now;
+		onDelta(delta);
+	};
+	const applyUsage = u => {
+		if (!u || typeof u !== "object") return;
+		const iTok = Number(u.input_tokens) || 0;
+		const crTok = Number(u.cache_read_input_tokens) || 0;
+		const ccTok = Number(u.cache_creation_input_tokens) || 0;
+		const oTok = Number(u.output_tokens) || 0;
+		if (iTok > 0) baseIn = iTok;
+		if (crTok > 0) cacheReadIn = crTok;
+		if (ccTok > 0) cacheCreateIn = ccTok;
+		if (oTok > 0) outputTokens = oTok;
+	};
 	await runSSEStream({
 		url: `${ep}/messages`,
 		method: "POST",
@@ -2564,10 +2968,13 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 	}, (ev, obj) => {
 		const type = obj.type || ev;
 		if (type === "error") throw new Error(obj.error?.message || obj.message || "模型返回错误");
+		if (type === "message_start") {
+			applyUsage(obj.message?.usage);
+			return;
+		}
 		if (type === "message_delta") {
 			if (obj.delta?.stop_reason === "max_tokens") truncated = true;
-			const outTok = Number(obj.usage?.output_tokens) || 0;
-			if (outTok > 0) outputTokens = outTok;
+			applyUsage(obj.usage);
 			return;
 		}
 		if (type === "content_block_start" && obj.content_block) {
@@ -2584,19 +2991,24 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 			if (d.type === "text_delta" && typeof d.text === "string") {
 				block.text += d.text;
 				text += d.text;
-				onDelta({ type: "text", text: d.text });
+				emitDelta({ type: "text", text: d.text });
 			} else if (d.type === "thinking_delta" && typeof d.thinking === "string") {
 				block.thinking += d.thinking;
 				thinking += d.thinking;
-				onDelta({ type: "thinking", text: d.thinking });
+				emitDelta({ type: "thinking", text: d.thinking });
 			} else if (d.type === "signature_delta" && typeof d.signature === "string") {
 				block.signature += d.signature;
 			} else if (d.type === "input_json_delta" && typeof d.partial_json === "string") {
 				block.inputText += d.partial_json;
-				onDelta({ type: "tool", text: d.partial_json });
+				emitDelta({ type: "tool", text: d.partial_json });
 			}
 		}
 	}, signal);
+	const reqEnd = performance.now();
+	let inputTokens = baseIn + cacheReadIn + cacheCreateIn;
+	if (!inputTokens) {
+		inputTokens = Math.round(estimateTokens(systemPrompt) + estimatePayloadTokens(tools) + estimatePayloadTokens(session.anthropicMessages));
+	}
 	const assistantContent = [];
 	for (const idx of [...blocks.keys()].sort((a, b) => a - b)) {
 		const b = blocks.get(idx);
@@ -2618,13 +3030,22 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 	if (assistantContent.length) {
 		session.anthropicMessages.push({ role: "assistant", content: assistantContent });
 	}
-	return { text, thinking, toolCalls, outputTokens, truncated };
+	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens: 0, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
+}
+
+function isRealUserTurnItem(item) {
+	if (!item || item.role !== "user") return false;
+	if (typeof item.content === "string") return true;
+	if (!Array.isArray(item.content) || !item.content.length) return false;
+	if (item.content.some(p => p?.type === "tool_result")) return false;
+	if (item.content.some(p => p?.type === "input_text" && p.text === AI_PROMPTS.imagePreviewLabel)) return false;
+	return true;
 }
 
 function findUserTurnIndices(list) {
 	const starts = [];
 	for (let i = 0; i < list.length; i++) {
-		if (list[i]?.role === "user" && typeof list[i].content === "string") starts.push(i);
+		if (isRealUserTurnItem(list[i])) starts.push(i);
 	}
 	return starts;
 }
@@ -2641,7 +3062,7 @@ function pruneSession(session) {
 		if (item.role === "user" && Array.isArray(item.content) && item.content.some(p => p?.type === "input_image")) {
 			if (i < oaImageCutoff) {
 				item.content = item.content.map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
-			} else {
+			} else if (!isRealUserTurnItem(item)) {
 				oaCurImages.push(item);
 			}
 		}
@@ -2660,6 +3081,9 @@ function pruneSession(session) {
 	for (let i = 0; i < an.length; i++) {
 		const msg = an[i];
 		if (!msg || !Array.isArray(msg.content)) continue;
+		if (i < anImageCutoff && msg.role === "user" && msg.content.some(p => p?.type === "image")) {
+			msg.content = msg.content.map(p => p?.type === "image" ? { type: "text", text: AI_PROMPTS.omittedImage } : p);
+		}
 		for (const block of msg.content) {
 			if (!block || block.type !== "tool_result" || !Array.isArray(block.content)) continue;
 			if (block.content.some(p => p?.type === "image")) {
@@ -2714,6 +3138,43 @@ function estimatePayloadChars(payload) {
 	return total;
 }
 
+function estimatePayloadTokens(payload) {
+	if (!payload) return 0;
+	if (typeof payload === "string") return estimateTokens(payload);
+	if (Array.isArray(payload)) {
+		let total = 0;
+		for (const item of payload) {
+			if (!item || typeof item !== "object") {
+				total += estimateTokens(String(item || ""));
+				continue;
+			}
+			if (item.type === "image" || item.type === "input_image") {
+				total += 1000;
+			} else if (item.type === "function_result" && Array.isArray(item.result)) {
+				total += estimatePayloadTokens(item.result);
+			} else if (item.role === "user" && Array.isArray(item.content)) {
+				total += estimatePayloadTokens(item.content);
+			} else if (item.type === "tool_result" && Array.isArray(item.content)) {
+				total += estimatePayloadTokens(item.content);
+			} else if (typeof item.text === "string") {
+				total += estimateTokens(item.text);
+			} else if (typeof item.output === "string") {
+				total += estimateTokens(item.output) + 10;
+			} else if (typeof item.content === "string") {
+				total += estimateTokens(item.content) + 6;
+			} else {
+				try { total += estimateTokens(JSON.stringify(item)); } catch {}
+			}
+		}
+		return total;
+	}
+	if (typeof payload === "object") {
+		if (payload.type === "image" || payload.type === "input_image") return 1000;
+		if (typeof payload.text === "string") return estimateTokens(payload.text);
+	}
+	try { return estimateTokens(JSON.stringify(payload)); } catch { return 0; }
+}
+
 function estimateSessionChars(session, protocol) {
 	if (protocol === "openai") return estimatePayloadChars(session.openaiInput) + session.summary.length;
 	if (protocol === "anthropic") return estimatePayloadChars(session.anthropicMessages) + session.summary.length;
@@ -2736,6 +3197,7 @@ async function compactSession(session, protocol, profile, signal, keepTurns = KE
 	const fallbackRecords = activeTurn ? [...session.transcript.slice(-11), activeTurn] : session.transcript.slice(-12);
 	session.summary = (nextSummary || AI_PROMPTS.buildFallbackSummary(session.summary, fallbackRecords)).slice(0, 4500);
 	session.geminiInteractionId = "";
+	session.geminiEstTokens = 0;
 	session.estimatedChars = session.summary.length;
 	if (keepTurns <= 0) {
 		session.openaiInput = [];
@@ -2760,14 +3222,17 @@ function stripSessionImages(session, geminiInput) {
 	}
 	for (const msg of session.anthropicMessages) {
 		if (!Array.isArray(msg?.content)) continue;
-		for (const block of msg.content) {
+		msg.content = msg.content.map(block => {
+			if (block?.type === "image") return { type: "text", text: note };
 			if (block?.type === "tool_result" && Array.isArray(block.content)) {
-				block.content = block.content.map(part => part?.type === "image" ? { type: "text", text: note } : part);
+				return { ...block, content: block.content.map(part => part?.type === "image" ? { type: "text", text: note } : part) };
 			}
-		}
+			return block;
+		});
 	}
 	if (Array.isArray(geminiInput)) {
 		return geminiInput.map(item => {
+			if (item?.type === "image") return { type: "text", text: note };
 			if (item?.type === "function_result" && Array.isArray(item.result)) {
 				return { ...item, result: item.result.map(part => part?.type === "image" ? { type: "text", text: note } : part) };
 			}
@@ -2974,6 +3439,7 @@ class AssistantController {
 			protocol: "",
 			model: "",
 			geminiInteractionId: "",
+			geminiEstTokens: 0,
 			openaiInput: [],
 			anthropicMessages: [],
 			summary: "",
@@ -2986,6 +3452,9 @@ class AssistantController {
 		return {
 			session: this.newSession(),
 			fragment: document.createDocumentFragment(),
+			pendingAttachments: [],
+			attachments: new Map(),
+			attSeq: 0,
 			metricsText: "",
 			metricsTitle: "",
 			scrollTop: 0,
@@ -2993,6 +3462,116 @@ class AssistantController {
 			running: false,
 			abortController: null,
 		};
+	}
+
+	revokeTabAttachments(ts) {
+		if (!ts) return;
+		const seen = new Set();
+		for (const att of ts.pendingAttachments || []) {
+			if (att?.thumbURL && !seen.has(att.thumbURL)) {
+				seen.add(att.thumbURL);
+				URL.revokeObjectURL(att.thumbURL);
+			}
+		}
+		for (const att of ts.attachments?.values?.() || []) {
+			if (att?.thumbURL && !seen.has(att.thumbURL)) {
+				seen.add(att.thumbURL);
+				URL.revokeObjectURL(att.thumbURL);
+			}
+		}
+		ts.pendingAttachments = [];
+		ts.attachments?.clear?.();
+		ts.attSeq = 0;
+	}
+
+	getAttachment(ref = "", tabId = this.currentTabId) {
+		const ts = this.tabStates.get(tabId) || this.getTabState();
+		if (!ts?.attachments?.size) return null;
+		const key = String(ref || "").trim();
+		if (key) return ts.attachments.get(key) || null;
+		let latest = null;
+		for (const att of ts.attachments.values()) latest = att;
+		return latest;
+	}
+
+	listAttachments(tabId = this.currentTabId) {
+		const ts = this.tabStates.get(tabId) || this.getTabState();
+		if (!ts?.attachments?.size) return [];
+		return [...ts.attachments.values()];
+	}
+
+	archiveAttachments(ts, list) {
+		if (!Array.isArray(list) || !list.length) return;
+		const keepRefs = new Set(list.map(a => a.ref));
+		for (const att of list) ts.attachments.set(att.ref, att);
+		while (ts.attachments.size > MAX_SESSION_IMAGES) {
+			const oldestKey = [...ts.attachments.keys()].find(k => !keepRefs.has(k));
+			if (!oldestKey) break;
+			const old = ts.attachments.get(oldestKey);
+			ts.attachments.delete(oldestKey);
+			if (old?.thumbURL) URL.revokeObjectURL(old.thumbURL);
+		}
+	}
+
+	renderAttachments(ts = this.getTabState()) {
+		const bar = this.options.attachments;
+		if (!bar) return;
+		const list = ts.pendingAttachments || [];
+		bar.hidden = !list.length;
+		if (!list.length) {
+			bar.replaceChildren();
+			return;
+		}
+		bar.replaceChildren(...list.map(att => {
+			const wrap = document.createElement("div");
+			wrap.className = "assistant-att-item";
+			wrap.title = `${att.ref} · ${att.width}×${att.height} px`;
+			const img = document.createElement("img");
+			img.className = "assistant-att-thumb";
+			img.src = att.thumbURL;
+			img.alt = att.name || att.ref;
+			const del = document.createElement("button");
+			del.type = "button";
+			del.className = "assistant-att-remove";
+			del.title = "移除图片";
+			del.textContent = "×";
+			del.addEventListener("click", () => this.removePendingAttachment(att.ref));
+			wrap.append(img, del);
+			return wrap;
+		}));
+	}
+
+	removePendingAttachment(ref) {
+		const ts = this.getTabState();
+		const idx = ts.pendingAttachments.findIndex(a => a.ref === ref);
+		if (idx < 0) return;
+		const [removed] = ts.pendingAttachments.splice(idx, 1);
+		if (removed?.thumbURL && !ts.attachments.has(removed.ref)) URL.revokeObjectURL(removed.thumbURL);
+		this.renderAttachments(ts);
+		this.syncSendState();
+	}
+
+	async addAttachments(files) {
+		const ts = this.getTabState();
+		const valid = [...(files || [])].filter(isSupportedImageFile);
+		if (!valid.length) return;
+		const room = Math.max(0, MAX_PENDING_IMAGES - ts.pendingAttachments.length);
+		if (!room) return;
+		for (const file of valid.slice(0, room)) {
+			try {
+				const prepared = await prepareAttachmentImage(file);
+				if (ts.pendingAttachments.length >= MAX_PENDING_IMAGES) {
+					URL.revokeObjectURL(prepared.thumbURL);
+					break;
+				}
+				const ref = `img_${++ts.attSeq}`;
+				ts.pendingAttachments.push({ ...prepared, ref });
+			} catch {}
+		}
+		if (this.getTabState() === ts) {
+			this.renderAttachments(ts);
+			this.syncSendState();
+		}
 	}
 
 	getTabState(tabId = this.currentTabId) {
@@ -3021,6 +3600,7 @@ class AssistantController {
 		box.append(next.fragment);
 		box.scrollTop = next.autoScroll ? box.scrollHeight : next.scrollTop;
 		this.paintStateMetrics(next);
+		this.renderAttachments(next);
 		this.syncRunningUI();
 	}
 
@@ -3037,12 +3617,16 @@ class AssistantController {
 		}
 		this.tabStates.set(fromId, this.newTabState());
 		const existing = this.tabStates.get(toId);
-		if (existing && existing !== src) existing.abortController?.abort();
+		if (existing && existing !== src) {
+			existing.abortController?.abort();
+			this.revokeTabAttachments(existing);
+		}
 		this.tabStates.set(toId, src);
 		this.currentTabId = toId;
 		prevBox.replaceChildren(src.fragment);
 		prevBox.scrollTop = src.autoScroll ? prevBox.scrollHeight : src.scrollTop;
 		this.paintStateMetrics(src);
+		this.renderAttachments(src);
 		this.syncRunningUI();
 	}
 
@@ -3050,6 +3634,7 @@ class AssistantController {
 		const ts = this.tabStates.get(tabId);
 		if (!ts) return;
 		ts.abortController?.abort();
+		this.revokeTabAttachments(ts);
 		this.tabStates.delete(tabId);
 		if (this.currentTabId === tabId) {
 			const fallbackId = this.options.getTab()?.id ?? 0;
@@ -3057,6 +3642,7 @@ class AssistantController {
 			const next = this.getTabState(fallbackId);
 			this.options.messages.replaceChildren(next.fragment);
 			this.paintStateMetrics(next);
+			this.renderAttachments(next);
 			this.syncRunningUI();
 		}
 	}
@@ -3138,13 +3724,14 @@ class AssistantController {
 	syncSendState() {
 		const { input, sendButton } = this.options;
 		const isRunning = this.running;
+		const hasPending = this.getTabState().pendingAttachments.length > 0;
 		sendButton.textContent = isRunning ? "停止" : "发送";
 		sendButton.dataset.running = String(isRunning);
-		sendButton.disabled = !isRunning && !input.value.trim();
+		sendButton.disabled = !isRunning && !input.value.trim() && !hasPending;
 	}
 
 	bindPanel() {
-		const { form, input, clearButton, metaTabs, infoTab, assistantTab, messages } = this.options;
+		const { panel, form, box, input, clearButton, metaTabs, infoTab, assistantTab, messages } = this.options;
 		infoTab.addEventListener("click", () => this.setActiveTab("info"));
 		assistantTab.addEventListener("click", () => this.setActiveTab("assistant"));
 		metaTabs.addEventListener("keydown", event => {
@@ -3167,20 +3754,67 @@ class AssistantController {
 				this.stop();
 				return;
 			}
+			const ts = this.getTabState();
 			const text = input.value.trim();
-			if (!text) return;
+			const atts = ts.pendingAttachments.slice();
+			if (!text && !atts.length) return;
+			ts.pendingAttachments = [];
+			this.renderAttachments(ts);
 			input.value = "";
 			input.style.height = "";
 			input.style.overflowY = "hidden";
 			this.syncSendState();
-			this.sendPrompt(text);
+			this.sendPrompt(text, atts);
 		});
 		input.addEventListener("keydown", event => {
 			if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
 				event.preventDefault();
-				if (!this.running && input.value.trim()) form.requestSubmit();
+				if (!this.running && (input.value.trim() || this.getTabState().pendingAttachments.length)) form.requestSubmit();
 			}
 		});
+		input.addEventListener("paste", event => {
+			const items = [...(event.clipboardData?.items || [])];
+			const imageFiles = items.filter(it => it.kind === "file" && it.type.startsWith("image/")).map(it => it.getAsFile()).filter(Boolean);
+			if (!imageFiles.length) return;
+			event.preventDefault();
+			event.stopPropagation();
+			void this.addAttachments(imageFiles);
+		});
+		if (panel && box) {
+			let dragDepth = 0;
+			const hasDragFiles = dt => Boolean(dt && Array.from(dt.types || []).includes("Files"));
+			panel.addEventListener("dragenter", event => {
+				if (!hasDragFiles(event.dataTransfer)) return;
+				event.preventDefault();
+				event.stopPropagation();
+				dragDepth++;
+				document.querySelector("#viewerPanel")?.classList.remove("drop-active");
+				box.classList.add("drag-over");
+			});
+			panel.addEventListener("dragover", event => {
+				if (!hasDragFiles(event.dataTransfer)) return;
+				event.preventDefault();
+				event.stopPropagation();
+				event.dataTransfer.dropEffect = "copy";
+				document.querySelector("#viewerPanel")?.classList.remove("drop-active");
+				box.classList.add("drag-over");
+			});
+			panel.addEventListener("dragleave", event => {
+				if (!dragDepth) return;
+				event.stopPropagation();
+				dragDepth = Math.max(0, dragDepth - 1);
+				if (!dragDepth) box.classList.remove("drag-over");
+			});
+			panel.addEventListener("drop", event => {
+				if (!hasDragFiles(event.dataTransfer)) return;
+				event.preventDefault();
+				event.stopPropagation();
+				dragDepth = 0;
+				box.classList.remove("drag-over");
+				const files = [...(event.dataTransfer?.files || [])].filter(isSupportedImageFile);
+				if (files.length) void this.addAttachments(files);
+			});
+		}
 		input.addEventListener("input", () => {
 			input.style.height = "auto";
 			const sh = input.scrollHeight;
@@ -3198,12 +3832,15 @@ class AssistantController {
 
 	resetConversation() {
 		const ts = this.getTabState();
+		this.revokeTabAttachments(ts);
 		ts.session = this.newSession();
 		ts.autoScroll = true;
 		ts.scrollTop = 0;
 		ts.fragment = document.createDocumentFragment();
 		this.options.messages.replaceChildren();
+		this.renderAttachments(ts);
 		this.clearMetrics(ts);
+		this.syncSendState();
 	}
 
 	stop() {
@@ -3244,13 +3881,18 @@ class AssistantController {
 		return chip;
 	}
 
-	async sendPrompt(userText) {
+	async sendPrompt(userText, turnAttachments = []) {
 		const currentTab = this.options.getTab();
 		if (currentTab && currentTab.id !== this.currentTabId) this.switchTab(currentTab.id);
 		const ts = this.getTabState();
 		const session = ts.session;
 		const profile = this.activeProfile();
 		if (!profile) {
+			if (turnAttachments.length) {
+				ts.pendingAttachments.unshift(...turnAttachments);
+				this.renderAttachments(ts);
+				this.syncSendState();
+			}
 			this.appendMessage("error", ts).textContent = "请先新增配置";
 			return;
 		}
@@ -3258,13 +3900,33 @@ class AssistantController {
 		try {
 			({ ep } = validateProfile(profile, true));
 		} catch (err) {
+			if (turnAttachments.length) {
+				ts.pendingAttachments.unshift(...turnAttachments);
+				this.renderAttachments(ts);
+				this.syncSendState();
+			}
 			this.appendMessage("error", ts).textContent = err.message || "配置无效";
 			return;
 		}
 		const protocol = profile.protocol;
+		if (turnAttachments.length) this.archiveAttachments(ts, turnAttachments);
+		const effectiveText = userText || (turnAttachments.length ? "请结合附带图片处理当前文档。" : "");
 		ts.autoScroll = true;
 		const userNode = this.appendMessage("user", ts, true);
-		userNode.textContent = userText;
+		if (turnAttachments.length) {
+			const imgsWrap = document.createElement("div");
+			imgsWrap.className = "ai-msg-images";
+			for (const att of turnAttachments) {
+				const img = document.createElement("img");
+				img.className = "ai-msg-image";
+				img.src = att.thumbURL;
+				img.alt = att.name || att.ref;
+				img.title = `${att.ref} · ${att.width}×${att.height} px`;
+				imgsWrap.append(img);
+			}
+			userNode.append(imgsWrap);
+		}
+		if (userText) userNode.append(document.createTextNode(userText));
 		const turnNode = this.appendMessage("assistant", ts, true);
 		const stepsWrap = document.createElement("div");
 		stepsWrap.className = "ai-steps";
@@ -3296,13 +3958,14 @@ class AssistantController {
 		this.setStateRunning(ts, true);
 
 		const visionKey = `${protocol}|${ep}|${profile.model}`;
-		const turnRecord = { user: userText, steps: [], reply: "" };
+		const turnRecord = { user: effectiveText, steps: [], reply: "" };
 
 		const switchedProtocol = Boolean(session.protocol && session.protocol !== protocol);
 		const switchedGeminiTarget = protocol === "gemini" && Boolean((session.profileName && session.profileName !== profile.name) || (session.model && session.model !== profile.model));
 		if (session.transcript.length && (switchedProtocol || switchedGeminiTarget)) {
 			session.summary = AI_PROMPTS.buildFallbackSummary(session.summary, session.transcript.slice(-12));
 			session.geminiInteractionId = "";
+			session.geminiEstTokens = 0;
 			if (switchedProtocol) {
 				session.openaiInput = [];
 				session.anthropicMessages = [];
@@ -3345,22 +4008,34 @@ class AssistantController {
 			renderRaf = requestAnimationFrame(flushRender);
 		};
 
-		const turnReqStart = performance.now();
 		let firstTokenMs = 0;
 		let genMs = 0;
+		let stepReqStart = 0;
 		let stepGenStart = 0;
+		let stepLastDelta = 0;
+		let totalInputTokens = 0;
 		let completedTokens = 0;
 		let stepEstTokens = 0;
 		let lastMetricPaint = 0;
 
+		const formatMetricsTitle = (inTok, outTok, sec, ttftMs) => {
+			const parts = [];
+			if (inTok > 0) parts.push(`输入 ${inTok} token`);
+			parts.push(`输出 ${outTok} token`);
+			parts.push(`生成 ${sec.toFixed(1)} s`);
+			if (ttftMs > 0) parts.push(`首字 ${(ttftMs / 1000).toFixed(1)} s`);
+			return parts.join(" · ");
+		};
+
 		const paintSpeed = (force = false) => {
 			const now = performance.now();
 			if (!force && now - lastMetricPaint < 150) return;
-			const activeMs = stepGenStart > 0 ? now - stepGenStart : 0;
+			const activeMs = stepGenStart > 0 ? Math.max(0, (force ? (stepLastDelta || now) : now) - stepGenStart) : 0;
 			const totalSec = (genMs + activeMs) / 1000;
-			const totalTok = completedTokens + stepEstTokens;
+			const totalTok = completedTokens + Math.round(stepEstTokens);
 			if (totalTok > 0 && totalSec >= 0.08) {
-				this.setStateMetrics(ts, `${Math.max(1, Math.round(totalTok / totalSec))} token/s`, ts.metricsTitle);
+				const speed = Math.max(1, Math.round(totalTok / totalSec));
+				this.setStateMetrics(ts, `${speed} token/s`, formatMetricsTitle(totalInputTokens, totalTok, totalSec, firstTokenMs));
 				lastMetricPaint = now;
 			}
 		};
@@ -3406,8 +4081,10 @@ class AssistantController {
 		let repeatBatchCount = 0;
 
 		try {
-			const contextHeader = await this.options.getContextPrompt(userText, abortController.signal);
-			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, userText);
+			const contextHeader = await this.options.getContextPrompt(effectiveText, abortController.signal);
+			const attNote = AI_PROMPTS.buildAttachmentNote(turnAttachments);
+			const promptBody = attNote ? `${attNote}\n${effectiveText}` : effectiveText;
+			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, promptBody);
 			pruneSession(session);
 			if (session.transcript.length >= 2 && estimateSessionChars(session, protocol) > CONTEXT_CHAR_LIMIT) {
 				await compactSession(session, protocol, profile, abortController.signal, KEEP_RECENT_TURNS);
@@ -3415,8 +4092,29 @@ class AssistantController {
 				this.appendStepNote(stepsWrap, "done", "压缩对话 · 已精简", ts);
 			}
 			userMsgPushedLen = protocol === "openai" ? session.openaiInput.length : protocol === "anthropic" ? session.anthropicMessages.length : -1;
-			pushUserMessage(promptWithContext);
+			const attachVision = turnAttachments.length > 0 && !unsupportedVision.has(visionKey);
 			let geminiInput = promptWithContext;
+			if (attachVision) {
+				sentImageInStep = true;
+				if (protocol === "openai") {
+					pushUserMessage([
+						{ type: "input_text", text: promptWithContext },
+						...turnAttachments.map(a => ({ type: "input_image", image_url: `data:${a.visionMime};base64,${a.visionBase64}` })),
+					]);
+				} else if (protocol === "anthropic") {
+					pushUserMessage([
+						{ type: "text", text: promptWithContext },
+						...turnAttachments.map(a => ({ type: "image", source: { type: "base64", media_type: a.visionMime, data: a.visionBase64 } })),
+					]);
+				} else {
+					geminiInput = [
+						{ type: "text", text: promptWithContext },
+						...turnAttachments.map(a => ({ type: "image", data: a.visionBase64, mime_type: a.visionMime })),
+					];
+				}
+			} else {
+				pushUserMessage(promptWithContext);
+			}
 
 			for (let step = 0; ; step++) {
 				if (abortController.signal.aborted) break;
@@ -3434,7 +4132,9 @@ class AssistantController {
 				const systemPrompt = AI_PROMPTS.buildSystemPrompt(visionEnabled, session.summary);
 				let turnText = "";
 				let receivedAnyDelta = false;
+				stepReqStart = performance.now();
 				stepGenStart = 0;
+				stepLastDelta = 0;
 				stepEstTokens = 0;
 				const onDelta = delta => {
 					if (!delta?.text) return;
@@ -3442,8 +4142,9 @@ class AssistantController {
 					const now = performance.now();
 					if (!stepGenStart) {
 						stepGenStart = now;
-						if (!firstTokenMs) firstTokenMs = Math.max(1, now - turnReqStart);
+						if (!firstTokenMs) firstTokenMs = Math.max(1, now - stepReqStart);
 					}
+					stepLastDelta = now;
 					stepEstTokens += estimateTokens(delta.text);
 					if (delta.type === "thinking") {
 						if (thinkDetails.hidden || !thinkDetails.classList.contains("running")) {
@@ -3468,6 +4169,7 @@ class AssistantController {
 				try {
 					for (let attempt = 0; ; attempt++) {
 						try {
+							stepReqStart = performance.now();
 							if (protocol === "gemini") {
 								result = await streamTurnGemini(profile, systemPrompt, tools, session, geminiInput, onDelta, abortController.signal);
 							} else if (protocol === "anthropic") {
@@ -3511,14 +4213,27 @@ class AssistantController {
 				}
 				gotAssistantTurn = true;
 				flushRender();
-				if (stepGenStart > 0) {
-					genMs += Math.max(50, performance.now() - stepGenStart);
-					completedTokens += result.outputTokens > 0 ? result.outputTokens : Math.max(1, Math.round(stepEstTokens));
-				} else if (result.outputTokens > 0) {
-					genMs += Math.max(50, performance.now() - turnReqStart);
-					completedTokens += result.outputTokens;
+				if (result.inputTokens > 0) totalInputTokens += result.inputTokens;
+				const stepOut = result.outputTokens > 0
+					? result.outputTokens
+					: (stepEstTokens > 0
+						? Math.max(1, Math.round(stepEstTokens))
+						: (result.toolCalls.length ? Math.max(1, Math.round(estimatePayloadTokens(result.toolCalls))) : 0));
+				if (stepOut > 0) {
+					const reqElapsedMs = Math.max(50, result.reqEnd - result.reqStart);
+					const streamSpanMs = result.firstDeltaAt > 0 && result.lastDeltaAt >= result.firstDeltaAt ? result.lastDeltaAt - result.firstDeltaAt : 0;
+					const waitBeforeFirstMs = result.firstDeltaAt > 0 ? Math.max(0, result.firstDeltaAt - result.reqStart) : reqElapsedMs;
+					const visibleThinkTok = estimateTokens(result.thinking);
+					const hiddenThought = (result.thoughtTokens > 0 && visibleThinkTok < result.thoughtTokens * 0.5)
+						|| (result.outputTokens > 0 && stepEstTokens > 0 && result.outputTokens > stepEstTokens * 1.8 && streamSpanMs < waitBeforeFirstMs);
+					const stepDurMs = result.firstDeltaAt > 0
+						? ((hiddenThought || streamSpanMs < 250) ? Math.max(50, result.lastDeltaAt - result.reqStart) : streamSpanMs)
+						: reqElapsedMs;
+					genMs += stepDurMs;
+					completedTokens += stepOut;
 				}
 				stepGenStart = 0;
+				stepLastDelta = 0;
 				stepEstTokens = 0;
 				finishThink();
 				paintSpeed(true);
@@ -3627,7 +4342,7 @@ class AssistantController {
 				session.anthropicMessages.push({ role: "assistant", content: [{ type: "text", text: "本次操作未完成。" }] });
 			}
 			if (stepGenStart > 0 && stepEstTokens > 0) {
-				genMs += Math.max(50, performance.now() - stepGenStart);
+				genMs += Math.max(50, (stepLastDelta || performance.now()) - stepGenStart);
 				completedTokens += Math.round(stepEstTokens);
 			}
 			if (err?.name === "AbortError") {
@@ -3649,7 +4364,7 @@ class AssistantController {
 					this.setStateMetrics(
 						ts,
 						`${speed} token/s`,
-						`输出 ${completedTokens} token · 生成 ${sec.toFixed(1)}s${firstTokenMs ? ` · 首字 ${(firstTokenMs / 1000).toFixed(1)}s` : ""}`
+						formatMetricsTitle(totalInputTokens, completedTokens, sec, firstTokenMs)
 					);
 				} else {
 					this.clearMetrics(ts);
@@ -3712,6 +4427,7 @@ export function createAssistantFeature(api) {
 		messages: document.querySelector("#assistantMessages"),
 		form: document.querySelector("#assistantForm"),
 		box: document.querySelector(".assistant-box"),
+		attachments: document.querySelector("#assistantAttachments"),
 		input: document.querySelector("#assistantInput"),
 		quickModelButton: document.querySelector("#assistantQuickModel"),
 		quickModelLabel: document.querySelector("#assistantQuickModelLabel"),
@@ -3988,7 +4704,23 @@ export function createAssistantFeature(api) {
 		}
 		if (highlight && box) flashBox(pageIndex, box);
 	};
-	const getSelectedObjects = () => api.canvasEditor.selected ? (api.canvasEditor.selected.items || [api.canvasEditor.selected]).map(it => ({ id: it.id, type: it.type, x: it.x, y: it.y, width: it.width, height: it.height, text: it.text || "" })) : [];
+	const getSelectedObjects = () => {
+		const st = api.getState();
+		const fallbackPage = (st?.pageIndex || 0) + 1;
+		return api.canvasEditor.selected
+			? (api.canvasEditor.selected.items || [api.canvasEditor.selected]).map(it => ({
+				id: it.id,
+				type: it.type,
+				kind: classifyPageObject(it),
+				page: Number.isInteger(it.index) ? it.index + 1 : fallbackPage,
+				x: roundMM(it.x),
+				y: roundMM(it.y),
+				width: roundMM(it.width),
+				height: roundMM(it.height),
+				text: it.text || "",
+			}))
+			: [];
+	};
 	const ensureEditing = async (signal = null) => {
 		const cur = api.getState();
 		if (!cur.doc) throw new Error("未开文档");
@@ -4046,7 +4778,7 @@ export function createAssistantFeature(api) {
 		const wantsEdit = !cur.doc || EDIT_INTENT_RE.test(String(userText || ""));
 		const allowPrompt = !nativeHost && wantsEdit;
 		const fonts = await listAvailableFonts(16, allowPrompt, signal);
-		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length);
+		return AI_PROMPTS.buildContextHeader(cur, fonts, !nativeHost && !fonts.length, getSelectedObjects(), controller.listAttachments());
 	};
 	const resolveFont = async (requested = "", options = {}, signal = null) => {
 		const tab = await ensureFontCatalog(false, signal);
@@ -4173,6 +4905,7 @@ export function createAssistantFeature(api) {
 				ownerTab = api.getTab();
 				return res;
 			},
+			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};
 		return tool.run(scopedCtx, args || {});
 	};
@@ -4184,6 +4917,8 @@ export function createAssistantFeature(api) {
 		infoContent: ui.infoContent,
 		panel: ui.panel,
 		form: ui.form,
+		box: ui.box,
+		attachments: ui.attachments,
 		input: ui.input,
 		quickModelButton: ui.quickModelButton,
 		quickModelLabel: ui.quickModelLabel,
@@ -4342,7 +5077,7 @@ export function createAssistantFeature(api) {
 		api.setStatus("正在测试", true);
 		try {
 			const ms = await testAIConnection(active.protocol, active);
-			api.setStatus(`连接正常 · ${ms}ms`, false);
+			api.setStatus(`连接正常 · ${ms} ms`, false);
 		} catch (err) {
 			api.reportError(err);
 		} finally {

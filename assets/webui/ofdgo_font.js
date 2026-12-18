@@ -20,6 +20,9 @@ const SFNT_MAX_FACES = 4096;
 const SFNT_MAX_TABLES = 4096;
 const SFNT_MAX_TABLE_BYTES = 4 * 1024 * 1024;
 const FACE_BATCH_INVALIDATE = 24;
+const FONT_STORE_BATCH = 16;
+const USER_FONT_EAGER_LIMIT = 24;
+const CONVERT_FONT_FALLBACK_LIMIT = 16;
 const FONT_PICKER_VIRTUAL_THRESHOLD = 36;
 const FONT_PICKER_OVERSCAN = 6;
 const FONT_PICKER_DEFAULT_HEIGHT = 30;
@@ -687,6 +690,7 @@ export class FontManager {
 		this._faceMetaCache = null;
 		this._fileFacesPending = new Map();
 		this._wasmInspectQueue = Promise.resolve();
+		this.matchedUserFontIDs = null;
 		this.onPermissionChange = onPermissionChange;
 		this.channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(DATABASE) : null;
 		if (this.channel) {
@@ -801,11 +805,11 @@ export class FontManager {
 	async store(fonts) {
 		const records = new Map();
 		for (const font of fonts) {
-			const checksum = await sha256Hex(font.data);
+			const checksum = font.checksum || await sha256Hex(font.data);
 			if (!records.has(checksum)) {
 				records.set(checksum, {
 					name: font.name,
-					data: new Blob([font.data]),
+					data: font.data instanceof Blob ? font.data : new Blob([font.data]),
 					enabled: font.enabled,
 					checksum,
 				});
@@ -1220,6 +1224,138 @@ export class FontManager {
 			}
 		}
 		if (current()) return fonts[fallback];
+	}
+
+	needsUserFontMatch() {
+		let count = 0;
+		for (let i = 0; i < this.userFonts.length; i++) {
+			if (this.userFonts[i].enabled) {
+				count++;
+				if (count > USER_FONT_EAGER_LIMIT) return true;
+			}
+		}
+		return false;
+	}
+
+	async hydrateUserFaces() {
+		const pending = this.userFonts.filter(f => f.enabled && !f.faces && f.checksum);
+		if (!pending.length) return;
+		const cache = await this.loadFaceMetaCache();
+		for (let i = 0; i < pending.length; i++) {
+			const file = pending[i];
+			const cached = cache.get(userFaceMetaKey(file));
+			if (cached && Array.isArray(cached.faces) && cached.faces.length) file.faces = cached.faces;
+		}
+	}
+
+	userEntries() {
+		const entries = new Map();
+		const addKey = (name, font) => {
+			const trimmed = String(name || "").trim();
+			if (!trimmed) return;
+			const key = /\.(?:ttf|otf|ttc|otc)$/i.test(trimmed) ? trimmed : `${trimmed}.ttf`;
+			if (!entries.has(key)) entries.set(key, font);
+		};
+		for (let i = 0; i < this.userFonts.length; i++) {
+			const font = this.userFonts[i];
+			if (!font.enabled) continue;
+			addKey(font.name, font);
+			if (Array.isArray(font.faces)) {
+				for (let j = 0; j < font.faces.length; j++) {
+					const face = font.faces[j];
+					addKey(face.fullName, font);
+					addKey(face.family, font);
+					addKey(face.menuFamily, font);
+					addKey(face.postscriptName, font);
+					if (Array.isArray(face.names)) {
+						for (let k = 0; k < face.names.length; k++) addKey(face.names[k], font);
+					}
+				}
+			}
+		}
+		return entries;
+	}
+
+	async matchUserFonts(matchFn, prev = null) {
+		await this.hydrateUserFaces();
+		const entries = this.userEntries();
+		const matched = entries.size ? await matchFn([...entries.keys()]) : [];
+		const ids = new Set(matched.map(name => entries.get(name)?.id).filter(Boolean));
+		const same = prev instanceof Set && prev.size === ids.size && [...ids].every(id => prev.has(id));
+		return { ids, changed: !same && ids.size > 0 };
+	}
+
+	sessionFiles(includeLocal = true, convertFallback = false) {
+		if (!this.needsUserFontMatch()) {
+			return this.files(includeLocal ? this.records() : this.userFonts);
+		}
+		let users = [];
+		if (this.matchedUserFontIDs instanceof Set) {
+			users = this.userFonts.filter(f => f.enabled && this.matchedUserFontIDs.has(f.id));
+		} else if (convertFallback) {
+			const prefKeys = [...DEFAULT_FONT_FAMILIES.flat(), "simsun", "simhei", "simfang", "simkai", "msyh", "deng", "宋体", "黑体", "仿宋", "楷体"].map(normalizeAliasKey);
+			const primary = [];
+			const rest = [];
+			for (let i = 0; i < this.userFonts.length; i++) {
+				const f = this.userFonts[i];
+				if (!f.enabled) continue;
+				const keys = [f.name, ...(Array.isArray(f.faces) ? f.faces.flatMap(fc => [fc.menuFamily, fc.fullName, fc.family, fc.postscriptName]) : [])].filter(Boolean).map(normalizeAliasKey);
+				if (keys.some(k => prefKeys.includes(k))) primary.push(f);
+				else rest.push(f);
+			}
+			users = [...primary, ...rest].slice(0, CONVERT_FONT_FALLBACK_LIMIT);
+		}
+		return this.files(includeLocal ? [...this.localFonts, ...users] : users);
+	}
+
+	async addFiles(files, onProgress = null) {
+		const list = Array.from(files || []);
+		if (!list.length) return { saved: true, changed: false };
+		let saved = true;
+		let persistedAny = false;
+		const metaCache = await this.loadFaceMetaCache();
+		for (let start = 0; start < list.length; start += FONT_STORE_BATCH) {
+			const end = Math.min(list.length, start + FONT_STORE_BATCH);
+			const batch = [];
+			const metaBatch = [];
+			for (let i = start; i < end; i++) {
+				onProgress?.(i + 1, list.length);
+				const file = list[i];
+				const bytes = new Uint8Array(await file.arrayBuffer());
+				const checksum = await sha256Hex(bytes);
+				const faces = await probeSFNTFaces(bytes);
+				const blob = file instanceof Blob && file.size === bytes.byteLength ? file : new Blob([bytes]);
+				const rec = this.record(file.name, blob, "upload");
+				rec.checksum = checksum;
+				if (Array.isArray(faces) && faces.length) {
+					rec.faces = faces;
+					const metaKey = userFaceMetaKey(rec);
+					if (metaKey && !metaCache.has(metaKey)) {
+						const entry = { key: metaKey, faces };
+						metaCache.set(metaKey, entry);
+						metaBatch.push(entry);
+					}
+				}
+				batch.push(rec);
+			}
+			if (saved) {
+				try {
+					await this.store(batch);
+					persistedAny = true;
+					if (metaBatch.length) await this.saveFaceMetaEntries(metaBatch);
+				} catch {
+					saved = false;
+					this.userFonts.push(...batch);
+				}
+			} else {
+				this.userFonts.push(...batch);
+			}
+		}
+		const changed = persistedAny ? (await this.restore()) || !saved : true;
+		if (saved && navigator.storage?.persist) {
+			navigator.storage.persist().catch(() => false);
+		}
+		return { saved, changed };
 	}
 
 	async add(fonts) {
@@ -1743,4 +1879,90 @@ async function probeSFNTFaces(source) {
 	} catch {
 		return null;
 	}
+}
+
+export function textFontSource(font) {
+	return font.embedded ? "embedded" : font.file || ["stored", "upload"].includes(font.source) ? "upload" : "system";
+}
+
+export function groupFontRangeLocally(fonts, start, end, offset = 0) {
+	const count = end - start;
+	const groups = [];
+	const keys = new Array(count);
+	const styles = new Map();
+	const ambiguous = new Set();
+	for (let i = 0; i < count; i++) {
+		const font = fonts[start + i];
+		const familyKey = font?.familyKey || "";
+		const key = `${familyKey}\0${textFontSource(font)}`;
+		keys[i] = key;
+		if (!familyKey) continue;
+		const styleBit = (font.bold ? 1 : 0) | (font.italic ? 2 : 0);
+		const prevMask = styles.get(key) || 0;
+		if (prevMask & (1 << styleBit)) ambiguous.add(key);
+		styles.set(key, prevMask | (1 << styleBit));
+	}
+	const indexes = new Map();
+	for (let i = 0; i < count; i++) {
+		const font = fonts[start + i];
+		const key = keys[i];
+		const index = offset + i;
+		if (!font?.familyKey || ambiguous.has(key)) {
+			groups.push([index]);
+			continue;
+		}
+		let groupIdx = indexes.get(key);
+		if (groupIdx === undefined) {
+			groupIdx = groups.length;
+			indexes.set(key, groupIdx);
+			groups.push([index]);
+		} else {
+			groups[groupIdx].push(index);
+		}
+	}
+	return groups;
+}
+
+export function stripSubsetFontPrefix(name) {
+	const value = String(name || "").trim();
+	return /^[A-Z]{6}\+/.test(value) ? value.slice(7).trim() : value;
+}
+
+export function normalizeFontAlias(name) {
+	let cleaned = stripSubsetFontPrefix(name).replace(/\\/g, "/");
+	const slash = cleaned.lastIndexOf("/");
+	if (slash >= 0) cleaned = cleaned.slice(slash + 1);
+	cleaned = cleaned.replace(/\.(?:ttf|otf|ttc|otc|woff2?|pfb|pfa)$/i, "");
+	return cleaned.normalize("NFKC").toLocaleLowerCase().replace(/[\s_-]+/g, "");
+}
+
+export function fontChoiceStyle(font) {
+	const style = String(font?.style || font?.menuStyle || "");
+	const bold = typeof font?.bold === "boolean" ? font.bold : /\b(?:bold|semibold|demibold|extrabold|ultrabold|black|heavy)\b|粗体|加粗|特粗/i.test(style);
+	const italic = typeof font?.italic === "boolean" ? font.italic : /\b(?:italic|oblique)\b|斜体/i.test(style);
+	return { bold, italic };
+}
+
+export function fontChoiceAliases(font) {
+	const set = new Set();
+	if (!font) return set;
+	const add = value => {
+		const norm = normalizeFontAlias(value);
+		if (norm) set.add(norm);
+	};
+	add(font.postscriptName);
+	add(font.fullName);
+	add(font.family);
+	add(font.menuFamily);
+	add(font.name);
+	add(font.fontName);
+	add(font.familyName);
+	for (const alias of font.names || []) add(alias);
+	return set;
+}
+
+export function fontAliasesIntersect(a, b) {
+	if (!a.size || !b.size) return false;
+	for (const value of a) if (b.has(value)) return true;
+	return false;
 }
