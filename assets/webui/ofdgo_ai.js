@@ -9,10 +9,12 @@ const TOOL_FOLD_CHAR_LIMIT = 2400;
 const READ_PAGES_CHAR_BUDGET = 28000;
 const KEEP_RECENT_TURNS = 4;
 const MAX_IN_TURN_IMAGES = 2;
-const MAX_PENDING_IMAGES = 4;
-const MAX_SESSION_IMAGES = 12;
+const MAX_PENDING_IMAGES = 5;
+const MAX_SESSION_IMAGES = 20;
+const MAX_SESSION_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024;
 const VISION_IMAGE_MAX_DIM = 1600;
+const THUMB_IMAGE_MAX_DIM = 96;
 const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const PT_TO_MM = 25.4 / 72;
 const SVG_RENDER_DPI = 300;
@@ -391,8 +393,18 @@ async function prepareAttachmentImage(file) {
 			const vBlob = await encodeCanvas(vw, vh, "image/jpeg", 0.85);
 			visionBase64 = bytesToBase64(new Uint8Array(await vBlob.arrayBuffer()));
 		}
-		const thumbURL = URL.createObjectURL(new Blob([bytes], { type: mime }));
-		return { name: String(file.name || ""), mime, bytes, width, height, visionMime, visionBase64, thumbURL };
+		const thumbScale = Math.min(1, THUMB_IMAGE_MAX_DIM / maxSide);
+		const tw = Math.max(1, Math.round(width * thumbScale));
+		const th = Math.max(1, Math.round(height * thumbScale));
+		const tCanvas = document.createElement("canvas");
+		tCanvas.width = tw;
+		tCanvas.height = th;
+		const tCtx = tCanvas.getContext("2d");
+		tCtx.fillStyle = "#ffffff";
+		tCtx.fillRect(0, 0, tw, th);
+		tCtx.drawImage(img, 0, 0, tw, th);
+		const thumbURL = tCanvas.toDataURL("image/jpeg", 0.78);
+		return { name: String(file.name || ""), mime, bytes, byteLength: bytes.byteLength, width, height, visionMime, visionBase64, thumbURL };
 	} finally {
 		URL.revokeObjectURL(srcURL);
 	}
@@ -3430,6 +3442,7 @@ class AssistantController {
 		this.currentTabId = options.getTab()?.id ?? 0;
 		this.tabStates.set(this.currentTabId, this.newTabState());
 		this.cachedModels = loadCachedModels();
+		this.draggingAttRef = "";
 		this.bindPanel();
 	}
 
@@ -3464,21 +3477,8 @@ class AssistantController {
 		};
 	}
 
-	revokeTabAttachments(ts) {
+	clearTabAttachments(ts) {
 		if (!ts) return;
-		const seen = new Set();
-		for (const att of ts.pendingAttachments || []) {
-			if (att?.thumbURL && !seen.has(att.thumbURL)) {
-				seen.add(att.thumbURL);
-				URL.revokeObjectURL(att.thumbURL);
-			}
-		}
-		for (const att of ts.attachments?.values?.() || []) {
-			if (att?.thumbURL && !seen.has(att.thumbURL)) {
-				seen.add(att.thumbURL);
-				URL.revokeObjectURL(att.thumbURL);
-			}
-		}
 		ts.pendingAttachments = [];
 		ts.attachments?.clear?.();
 		ts.attSeq = 0;
@@ -3488,10 +3488,17 @@ class AssistantController {
 		const ts = this.tabStates.get(tabId) || this.getTabState();
 		if (!ts?.attachments?.size) return null;
 		const key = String(ref || "").trim();
-		if (key) return ts.attachments.get(key) || null;
-		let latest = null;
-		for (const att of ts.attachments.values()) latest = att;
-		return latest;
+		let hit = null;
+		if (key) {
+			hit = ts.attachments.get(key) || null;
+		} else {
+			for (const att of ts.attachments.values()) hit = att;
+		}
+		if (hit) {
+			ts.attachments.delete(hit.ref);
+			ts.attachments.set(hit.ref, hit);
+		}
+		return hit;
 	}
 
 	listAttachments(tabId = this.currentTabId) {
@@ -3503,13 +3510,18 @@ class AssistantController {
 	archiveAttachments(ts, list) {
 		if (!Array.isArray(list) || !list.length) return;
 		const keepRefs = new Set(list.map(a => a.ref));
-		for (const att of list) ts.attachments.set(att.ref, att);
-		while (ts.attachments.size > MAX_SESSION_IMAGES) {
+		for (const att of list) {
+			ts.attachments.delete(att.ref);
+			ts.attachments.set(att.ref, att);
+		}
+		let totalBytes = 0;
+		for (const att of ts.attachments.values()) totalBytes += att.byteLength || att.bytes?.byteLength || 0;
+		while (ts.attachments.size > MAX_SESSION_IMAGES || totalBytes > MAX_SESSION_IMAGE_BYTES) {
 			const oldestKey = [...ts.attachments.keys()].find(k => !keepRefs.has(k));
 			if (!oldestKey) break;
 			const old = ts.attachments.get(oldestKey);
 			ts.attachments.delete(oldestKey);
-			if (old?.thumbURL) URL.revokeObjectURL(old.thumbURL);
+			totalBytes -= old?.byteLength || old?.bytes?.byteLength || 0;
 		}
 	}
 
@@ -3522,20 +3534,64 @@ class AssistantController {
 			bar.replaceChildren();
 			return;
 		}
+		const canSort = list.length > 1;
 		bar.replaceChildren(...list.map(att => {
 			const wrap = document.createElement("div");
 			wrap.className = "assistant-att-item";
-			wrap.title = `${att.ref} · ${att.width}×${att.height} px`;
+			wrap.dataset.ref = att.ref;
+			wrap.draggable = canSort;
 			const img = document.createElement("img");
 			img.className = "assistant-att-thumb";
 			img.src = att.thumbURL;
-			img.alt = att.name || att.ref;
+			img.alt = att.name || "";
+			img.draggable = false;
 			const del = document.createElement("button");
 			del.type = "button";
 			del.className = "assistant-att-remove";
-			del.title = "移除图片";
+			del.title = "移除";
 			del.textContent = "×";
+			del.draggable = false;
 			del.addEventListener("click", () => this.removePendingAttachment(att.ref));
+			if (canSort) {
+				wrap.addEventListener("dragstart", event => {
+					if (event.target === del) {
+						event.preventDefault();
+						return;
+					}
+					this.draggingAttRef = att.ref;
+					wrap.classList.add("dragging");
+					if (event.dataTransfer) {
+						event.dataTransfer.effectAllowed = "move";
+						event.dataTransfer.setData("application/x-ofdgo-att", att.ref);
+					}
+				});
+				wrap.addEventListener("dragover", event => {
+					if (!this.draggingAttRef || this.draggingAttRef === att.ref) return;
+					event.preventDefault();
+					event.stopPropagation();
+					if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+					const curList = ts.pendingAttachments;
+					const fromIdx = curList.findIndex(a => a.ref === this.draggingAttRef);
+					const toIdx = curList.findIndex(a => a.ref === att.ref);
+					if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+					const [moved] = curList.splice(fromIdx, 1);
+					curList.splice(toIdx, 0, moved);
+					const draggingEl = bar.querySelector(".assistant-att-item.dragging");
+					if (draggingEl && draggingEl !== wrap) {
+						if (fromIdx < toIdx) wrap.after(draggingEl);
+						else wrap.before(draggingEl);
+					}
+				});
+				wrap.addEventListener("drop", event => {
+					if (!this.draggingAttRef) return;
+					event.preventDefault();
+					event.stopPropagation();
+				});
+				wrap.addEventListener("dragend", () => {
+					this.draggingAttRef = "";
+					wrap.classList.remove("dragging");
+				});
+			}
 			wrap.append(img, del);
 			return wrap;
 		}));
@@ -3545,8 +3601,7 @@ class AssistantController {
 		const ts = this.getTabState();
 		const idx = ts.pendingAttachments.findIndex(a => a.ref === ref);
 		if (idx < 0) return;
-		const [removed] = ts.pendingAttachments.splice(idx, 1);
-		if (removed?.thumbURL && !ts.attachments.has(removed.ref)) URL.revokeObjectURL(removed.thumbURL);
+		ts.pendingAttachments.splice(idx, 1);
 		this.renderAttachments(ts);
 		this.syncSendState();
 	}
@@ -3560,10 +3615,7 @@ class AssistantController {
 		for (const file of valid.slice(0, room)) {
 			try {
 				const prepared = await prepareAttachmentImage(file);
-				if (ts.pendingAttachments.length >= MAX_PENDING_IMAGES) {
-					URL.revokeObjectURL(prepared.thumbURL);
-					break;
-				}
+				if (ts.pendingAttachments.length >= MAX_PENDING_IMAGES) break;
 				const ref = `img_${++ts.attSeq}`;
 				ts.pendingAttachments.push({ ...prepared, ref });
 			} catch {}
@@ -3619,7 +3671,7 @@ class AssistantController {
 		const existing = this.tabStates.get(toId);
 		if (existing && existing !== src) {
 			existing.abortController?.abort();
-			this.revokeTabAttachments(existing);
+			this.clearTabAttachments(existing);
 		}
 		this.tabStates.set(toId, src);
 		this.currentTabId = toId;
@@ -3634,7 +3686,7 @@ class AssistantController {
 		const ts = this.tabStates.get(tabId);
 		if (!ts) return;
 		ts.abortController?.abort();
-		this.revokeTabAttachments(ts);
+		this.clearTabAttachments(ts);
 		this.tabStates.delete(tabId);
 		if (this.currentTabId === tabId) {
 			const fallbackId = this.options.getTab()?.id ?? 0;
@@ -3782,7 +3834,7 @@ class AssistantController {
 		});
 		if (panel && box) {
 			let dragDepth = 0;
-			const hasDragFiles = dt => Boolean(dt && Array.from(dt.types || []).includes("Files"));
+			const hasDragFiles = dt => Boolean(!this.draggingAttRef && dt && Array.from(dt.types || []).includes("Files"));
 			panel.addEventListener("dragenter", event => {
 				if (!hasDragFiles(event.dataTransfer)) return;
 				event.preventDefault();
@@ -3832,7 +3884,7 @@ class AssistantController {
 
 	resetConversation() {
 		const ts = this.getTabState();
-		this.revokeTabAttachments(ts);
+		this.clearTabAttachments(ts);
 		ts.session = this.newSession();
 		ts.autoScroll = true;
 		ts.scrollTop = 0;
@@ -3920,8 +3972,8 @@ class AssistantController {
 				const img = document.createElement("img");
 				img.className = "ai-msg-image";
 				img.src = att.thumbURL;
-				img.alt = att.name || att.ref;
-				img.title = `${att.ref} · ${att.width}×${att.height} px`;
+				img.alt = att.name || "";
+				img.draggable = false;
 				imgsWrap.append(img);
 			}
 			userNode.append(imgsWrap);
@@ -4115,6 +4167,7 @@ class AssistantController {
 			} else {
 				pushUserMessage(promptWithContext);
 			}
+			for (const att of turnAttachments) att.visionBase64 = "";
 
 			for (let step = 0; ; step++) {
 				if (abortController.signal.aborted) break;

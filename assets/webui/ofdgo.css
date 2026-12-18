@@ -2673,8 +2673,8 @@ body[data-hide-meta] .meta-panel {
 }
 
 .ai-msg-images {
-	display: flex;
-	flex-wrap: wrap;
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
 	gap: 6px;
 	margin-bottom: 5px;
 }
@@ -2684,13 +2684,15 @@ body[data-hide-meta] .meta-panel {
 }
 
 .ai-msg-image {
-	width: 44px;
-	height: 44px;
+	width: 100%;
+	aspect-ratio: 1;
 	object-fit: cover;
 	border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
 	border-radius: 4px;
 	background: var(--control-fill);
 	display: block;
+	user-select: none;
+	-webkit-user-drag: none;
 }
 
 .ai-msg-assistant {
@@ -2916,55 +2918,64 @@ body[data-hide-meta] .meta-panel {
 }
 
 .assistant-attachments:not([hidden]) {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 6px;
-	padding: 8px 8px 0;
+	display: grid;
+	grid-template-columns: repeat(5, minmax(0, 1fr));
+	gap: 8px;
+	padding: 10px 10px 2px;
 }
 
 .assistant-att-item {
 	position: relative;
-	width: 38px;
-	height: 38px;
+	aspect-ratio: 1;
+	min-width: 0;
 	border: 1px solid var(--line);
 	border-radius: 4px;
 	background: var(--well-fill);
-	overflow: visible;
-	flex: none;
+	overflow: hidden;
+	user-select: none;
+}
+
+.assistant-att-item[draggable="true"] {
+	cursor: grab;
+}
+
+.assistant-att-item.dragging {
+	opacity: 0.4;
+	cursor: grabbing;
 }
 
 .assistant-att-thumb {
 	width: 100%;
 	height: 100%;
 	object-fit: cover;
-	border-radius: 3px;
 	display: block;
+	user-select: none;
+	-webkit-user-drag: none;
+	pointer-events: none;
 }
 
 .assistant-att-remove {
 	position: absolute;
-	top: -5px;
-	right: -5px;
-	width: 15px;
-	height: 15px;
+	top: 2px;
+	right: 2px;
+	width: 14px;
+	height: 14px;
 	padding: 0;
-	border: 1px solid var(--line);
+	border: 0;
 	border-radius: 50%;
-	background: var(--panel-fill);
-	color: var(--text-secondary);
+	background: rgba(15, 23, 42, 0.56);
+	color: #fff;
 	font-size: 11px;
 	line-height: 1;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	cursor: pointer;
-	opacity: 0.92;
+	transition: background-color 0.15s ease;
 }
 
 .assistant-att-remove:hover {
-	border-color: var(--danger);
-	color: var(--danger);
-	opacity: 1;
+	background: var(--danger);
 }
 
 .assistant-input {
