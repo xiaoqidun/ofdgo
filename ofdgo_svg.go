@@ -38,87 +38,6 @@ const (
 // ErrUnsupportedSVGFeature 表示SVG包含无法以纯矢量表达的超集特性（如滤镜、外嵌HTML或蒙版）
 var ErrUnsupportedSVGFeature = errors.New("unsupported svg feature")
 
-// SVGOptions 配置原生SVG转OFD矢量导入选项
-type SVGOptions struct {
-	Font string `json:"font,omitempty"`
-}
-
-// svgNode 表示解析后的轻量SVG元素树节点
-type svgNode struct {
-	name     string
-	attrs    map[string]string
-	children []*svgNode
-	text     string
-}
-
-// svgPaint 描述SVG填充或描边的纯色、渐变引用与不透明度
-type svgPaint struct {
-	none        bool
-	current     bool
-	urlID       string
-	rgb         string
-	alpha       float64
-	hasExplicit bool
-}
-
-// svgStyle 保存沿SVG元素树继承的当前绘制与文字样式
-type svgStyle struct {
-	fill             svgPaint
-	stroke           svgPaint
-	fillOpacity      float64
-	strokeOpacity    float64
-	opacity          float64
-	strokeWidth      float64
-	lineCap          string
-	lineJoin         string
-	miterLimit       float64
-	dashPattern      []float64
-	dashOffset       float64
-	fillRule         string
-	fontSize         float64
-	bold             bool
-	italic           bool
-	textAnchor       string
-	dominantBaseline string
-	color            string
-	markerStart      string
-	markerEnd        string
-	clipPath         string
-	hidden           bool
-}
-
-// svgGradient 描述线性或径向渐变定义
-type svgGradient struct {
-	kind  string
-	attrs map[string]string
-	href  string
-	stops []svgGradientStop
-}
-
-// svgGradientStop 描述单个渐变色标
-type svgGradientStop struct {
-	offset  float64
-	rgb     string
-	opacity float64
-}
-
-// svgConverter 维护单次SVG到OFD图元转换的引用索引、样式继承与资源状态
-type svgConverter struct {
-	ctx       context.Context
-	editor    *Editor
-	fontID    string
-	fontReady bool
-	defs      map[string]*svgNode
-	grads     map[string]*svgGradient
-	clips     map[string]*svgNode
-	markers   map[string]*svgNode
-	objects   []GraphicObject
-	viewBox   Box
-	targetW   float64
-	targetH   float64
-	useStack  map[string]bool
-}
-
 // svgNamedColors 映射SVG与CSS标准命名颜色到OFD空格RGB三元组
 var svgNamedColors = map[string]string{
 	"aliceblue": "240 248 255", "antiquewhite": "250 235 215", "aqua": "0 255 255",
@@ -173,55 +92,93 @@ var svgNamedColors = map[string]string{
 	"yellowgreen": "154 205 50",
 }
 
-// AddSVG 将SVG源码解析为原生OFD矢量复合图元并插入指定页面，单次提交计入一条撤销记录
-// 入参: page 零基页面索引, box 目标毫米位置与尺寸（宽或高为0时按SVG固有比例推导）, svgData SVG字节, options 导入选项
-// 返回: string 新建复合对象标识, error 校验、超集特性、缺字或提交错误
-func (e *Editor) AddSVG(page int, box Box, svgData []byte, options SVGOptions) (string, error) {
-	return e.AddSVGContext(context.Background(), page, box, svgData, options)
+// SVGOptions 配置原生SVG转OFD矢量导入选项
+type SVGOptions struct {
+	Font string `json:"font,omitempty"`
 }
 
-// AddSVGContext 带取消上下文将SVG源码解析为原生OFD矢量复合图元并插入指定页面
-// 入参: ctx 取消Context, page 零基页面索引, box 目标毫米位置与尺寸, svgData SVG字节, options 导入选项
-// 返回: string 新建复合对象标识, error 校验、超集特性、缺字或提交错误
-func (e *Editor) AddSVGContext(ctx context.Context, page int, box Box, svgData []byte, options SVGOptions) (string, error) {
-	if e == nil {
-		return "", fmt.Errorf("editor is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W < 0 || box.H < 0 {
-		return "", fmt.Errorf("invalid svg target box")
-	}
-	root, viewBox, natWMM, natHMM, err := parseSVGDocument(svgData)
-	if err != nil {
-		return "", err
-	}
-	targetW, targetH := resolveSVGTargetSize(box.W, box.H, natWMM, natHMM)
-	var id string
-	err = e.Transaction(func(e *Editor) error {
-		if _, err := e.page(page); err != nil {
-			return err
-		}
-		defer e.bindPageIndex(page)()
-		obj, err := e.buildSVGComposite(ctx, root, viewBox, Box{X: box.X, Y: box.Y, W: targetW, H: targetH}, options)
-		if err != nil {
-			return err
-		}
-		addedID, err := e.AddObject(page, obj)
-		if err != nil {
-			return err
-		}
-		id = addedID
-		return nil
-	})
-	if err != nil {
-		return "", e.enrichMissingGlyphError(err, "")
-	}
-	return id, nil
+// svgNode 表示解析后的轻量SVG元素树节点
+type svgNode struct {
+	name     string
+	attrs    map[string]string
+	children []*svgNode
+	text     string
+}
+
+// svgPaint 描述SVG填充或描边的纯色、渐变引用与不透明度
+type svgPaint struct {
+	none        bool
+	current     bool
+	urlID       string
+	rgb         string
+	alpha       float64
+	hasExplicit bool
+}
+
+// svgClipRef 记录生效裁切路径标识及其定义时的变换矩阵
+type svgClipRef struct {
+	id  string
+	mat Matrix
+}
+
+// svgStyle 保存沿SVG元素树继承的当前绘制与文字样式
+type svgStyle struct {
+	fill             svgPaint
+	stroke           svgPaint
+	fillOpacity      float64
+	strokeOpacity    float64
+	opacity          float64
+	strokeWidth      float64
+	lineCap          string
+	lineJoin         string
+	miterLimit       float64
+	dashPattern      []float64
+	dashOffset       float64
+	fillRule         string
+	fontSize         float64
+	bold             bool
+	italic           bool
+	textAnchor       string
+	dominantBaseline string
+	color            string
+	markerStart      string
+	markerEnd        string
+	clipPath         string
+	clipPaths        []svgClipRef
+	hidden           bool
+}
+
+// svgGradient 描述线性或径向渐变定义
+type svgGradient struct {
+	kind  string
+	attrs map[string]string
+	href  string
+	stops []svgGradientStop
+}
+
+// svgGradientStop 描述单个渐变色标
+type svgGradientStop struct {
+	offset  float64
+	rgb     string
+	opacity float64
+}
+
+// svgConverter 维护单次SVG到OFD图元转换的引用索引、样式继承与资源状态
+type svgConverter struct {
+	ctx         context.Context
+	editor      *Editor
+	fontID      string
+	fontReady   bool
+	defs        map[string]*svgNode
+	grads       map[string]*svgGradient
+	clips       map[string]*svgNode
+	markers     map[string]*svgNode
+	objects     []GraphicObject
+	viewBox     Box
+	targetW     float64
+	targetH     float64
+	useStack    map[string]bool
+	markerStack map[string]bool
 }
 
 // parseSVGDimensions 无副作用解析SVG文档的固有毫米宽高（基于viewBox或width/height属性）
@@ -396,69 +353,9 @@ func isUnsupportedSVGElement(name string) bool {
 	}
 }
 
-// buildSVGComposite 将已解析的SVG文档转换为可落盘的标准OFD复合对象并注册独立复合矢量资源
-// 入参: ctx 取消Context, root SVG根节点, viewBox 用户视口, box 目标页面毫米框, options 导入选项
-// 返回: GraphicObject 标准复合对象, error 转换、缺字或资源注册错误
-func (e *Editor) buildSVGComposite(ctx context.Context, root *svgNode, viewBox, box Box, options SVGOptions) (GraphicObject, error) {
-	conv := &svgConverter{
-		ctx:      ctx,
-		editor:   e,
-		fontID:   strings.TrimSpace(options.Font),
-		defs:     make(map[string]*svgNode),
-		grads:    make(map[string]*svgGradient),
-		clips:    make(map[string]*svgNode),
-		markers:  make(map[string]*svgNode),
-		viewBox:  viewBox,
-		targetW:  box.W,
-		targetH:  box.H,
-		useStack: make(map[string]bool),
-	}
-	conv.collectDefs(root)
-	sx := box.W / max(viewBox.W, 1e-6)
-	sy := box.H / max(viewBox.H, 1e-6)
-	scale := min(sx, sy)
-	offX := (box.W - viewBox.W*scale) / 2
-	offY := (box.H - viewBox.H*scale) / 2
-	rootMat := Matrix{a: scale, d: scale, e: offX - viewBox.X*scale, f: offY - viewBox.Y*scale}
-	baseStyle := defaultSVGStyle()
-	if err := conv.walkChildren(root, rootMat, baseStyle); err != nil {
-		return GraphicObject{}, err
-	}
-	if len(conv.objects) == 0 {
-		return GraphicObject{}, fmt.Errorf("svg contains no drawable vector objects")
-	}
-	if err := e.prepareSourceIDs(); err != nil {
-		return GraphicObject{}, err
-	}
-	for i := range conv.objects {
-		if err := e.bindSVGObjectColors(&conv.objects[i]); err != nil {
-			return GraphicObject{}, err
-		}
-		if conv.objects[i].Type == "TextObject" && e.source != nil && len(e.pageScope) > 0 {
-			mapped, _, err := e.promoteScopedResource(conv.objects[i].TextObject.Font, "Font", e.pageScope, nil, true, make(map[string]bool))
-			if err != nil {
-				return GraphicObject{}, err
-			}
-			conv.objects[i].TextObject.Font = mapped
-		}
-	}
-	resourceID, err := e.addOwnedVector(ctx, conv.objects, box.W, box.H)
-	if err != nil {
-		return GraphicObject{}, err
-	}
-	return GraphicObject{
-		Type: "CompositeObject",
-		CompositeObject: &CompositeObject{
-			ResourceID: resourceID,
-			Boundary:   editorBoxString(box),
-		},
-	}, nil
-}
-
 // bindSVGObjectColors 为SVG生成的图元纯色与渐变色标绑定文档sRGB色彩空间
-// 入参: object 图形对象指针
-// 返回: error 色彩空间注册错误
-func (e *Editor) bindSVGObjectColors(object *GraphicObject) error {
+// 入参: object 图形对象指针, colorSpaceID sRGB色彩空间标识
+func bindSVGObjectColors(object *GraphicObject, colorSpaceID string) {
 	var colors []*FillColor
 	switch object.Type {
 	case "TextObject":
@@ -470,50 +367,26 @@ func (e *Editor) bindSVGObjectColors(object *GraphicObject) error {
 			colors = []*FillColor{object.PathObject.FillColor, (*FillColor)(object.PathObject.StrokeColor)}
 		}
 	}
-	bindSpace := func(val string) (string, error) {
-		var r, g, b float64
-		if _, err := fmt.Sscan(val, &r, &g, &b); err != nil {
-			return "", err
-		}
-		rgb, err := e.RGBColor(color.NRGBA{R: uint8(r), G: uint8(g), B: uint8(b), A: 255})
-		if err != nil {
-			return "", err
-		}
-		return rgb.ColorSpace, nil
-	}
 	for _, paint := range colors {
 		if paint == nil {
 			continue
 		}
 		if paint.AxialShd != nil {
 			for i := range paint.AxialShd.Segment {
-				if cs, err := bindSpace(paint.AxialShd.Segment[i].Color.Value); err != nil {
-					return err
-				} else {
-					paint.AxialShd.Segment[i].Color.ColorSpace = cs
-				}
+				paint.AxialShd.Segment[i].Color.ColorSpace = colorSpaceID
 			}
 			continue
 		}
 		if paint.RadialShd != nil {
 			for i := range paint.RadialShd.Segment {
-				if cs, err := bindSpace(paint.RadialShd.Segment[i].Color.Value); err != nil {
-					return err
-				} else {
-					paint.RadialShd.Segment[i].Color.ColorSpace = cs
-				}
+				paint.RadialShd.Segment[i].Color.ColorSpace = colorSpaceID
 			}
 			continue
 		}
 		if paint.Value != "" {
-			if cs, err := bindSpace(paint.Value); err != nil {
-				return err
-			} else {
-				paint.ColorSpace = cs
-			}
+			paint.ColorSpace = colorSpaceID
 		}
 	}
-	return nil
 }
 
 // defaultSVGStyle 返回符合SVG规范初始继承值的默认样式
@@ -533,25 +406,6 @@ func defaultSVGStyle() svgStyle {
 		fontSize:      14,
 		textAnchor:    "start",
 		color:         "0 0 0",
-	}
-}
-
-// collectDefs 递归收集SVG文档中的id定义、渐变、裁切路径与箭头标记
-// 入参: node 当前节点
-func (c *svgConverter) collectDefs(node *svgNode) {
-	if id := strings.TrimSpace(node.attrs["id"]); id != "" {
-		c.defs[id] = node
-		switch node.name {
-		case "lineargradient", "radialgradient":
-			c.grads[id] = parseSVGGradient(node)
-		case "clippath":
-			c.clips[id] = node
-		case "marker":
-			c.markers[id] = node
-		}
-	}
-	for _, ch := range node.children {
-		c.collectDefs(ch)
 	}
 }
 
@@ -581,785 +435,6 @@ func parseSVGGradient(node *svgNode) *svgGradient {
 		g.stops = append(g.stops, svgGradientStop{offset: offset, rgb: paint.rgb, opacity: paint.alpha * op})
 	}
 	return g
-}
-
-// walkChildren 按绘制顺序遍历子节点并转换为OFD图元
-// 入参: parent 父节点, mat 当前累积矩阵, parentStyle 父级继承样式
-// 返回: error 转换或取消错误
-func (c *svgConverter) walkChildren(parent *svgNode, mat Matrix, parentStyle svgStyle) error {
-	for _, ch := range parent.children {
-		if err := c.ctx.Err(); err != nil {
-			return err
-		}
-		if err := c.walkNode(ch, mat, parentStyle); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// walkNode 处理单个SVG元素的样式继承、矩阵变换与图元发射
-// 入参: node 当前元素, parentMat 父级变换矩阵, parentStyle 父级样式
-// 返回: error 转换或缺字错误
-func (c *svgConverter) walkNode(node *svgNode, parentMat Matrix, parentStyle svgStyle) error {
-	switch node.name {
-	case "defs", "title", "desc", "metadata", "lineargradient", "radialgradient", "clippath", "marker", "symbol", "#text":
-		return nil
-	}
-	st, err := c.inheritStyle(node, parentStyle)
-	if err != nil {
-		return err
-	}
-	if st.hidden {
-		return nil
-	}
-	mat := parentMat
-	if tf := strings.TrimSpace(node.attrs["transform"]); tf != "" {
-		local, err := parseSVGTransform(tf)
-		if err != nil {
-			return err
-		}
-		mat = mat.Multiply(local)
-	}
-	switch node.name {
-	case "g", "a", "svg":
-		if node.name == "svg" && node != nil {
-			tx := parseSVGCoord(node.attrs["x"], c.viewBox.W)
-			ty := parseSVGCoord(node.attrs["y"], c.viewBox.H)
-			if tx != 0 || ty != 0 {
-				mat = mat.Multiply(TranslationMatrix(tx, ty))
-			}
-		}
-		return c.walkChildren(node, mat, st)
-	case "use":
-		return c.emitUse(node, mat, st)
-	case "path":
-		path, err := parseSVGPathData(node.attrs["d"])
-		if err != nil || len(path) == 0 {
-			return err
-		}
-		return c.emitPath(path, mat, st)
-	case "rect":
-		path := buildSVGRectPath(node.attrs, c.viewBox)
-		if len(path) == 0 {
-			return nil
-		}
-		return c.emitPath(path, mat, st)
-	case "circle":
-		path := buildSVGCirclePath(node.attrs, c.viewBox)
-		if len(path) == 0 {
-			return nil
-		}
-		return c.emitPath(path, mat, st)
-	case "ellipse":
-		path := buildSVGEllipsePath(node.attrs, c.viewBox)
-		if len(path) == 0 {
-			return nil
-		}
-		return c.emitPath(path, mat, st)
-	case "line":
-		path := buildSVGLinePath(node.attrs, c.viewBox)
-		if len(path) == 0 {
-			return nil
-		}
-		return c.emitPath(path, mat, st)
-	case "polyline":
-		path := buildSVGPolyPath(node.attrs["points"], false)
-		if len(path) == 0 {
-			return nil
-		}
-		return c.emitPath(path, mat, st)
-	case "polygon":
-		path := buildSVGPolyPath(node.attrs["points"], true)
-		if len(path) == 0 {
-			return nil
-		}
-		return c.emitPath(path, mat, st)
-	case "text":
-		return c.emitText(node, mat, st)
-	}
-	return nil
-}
-
-// emitUse 展开<use>引用节点并防止循环引用
-// 入参: node use元素, mat 当前矩阵, st 当前样式
-// 返回: error 转换错误
-func (c *svgConverter) emitUse(node *svgNode, mat Matrix, st svgStyle) error {
-	ref := strings.TrimPrefix(strings.TrimSpace(firstNonEmpty(node.attrs["href"], node.attrs["xlink:href"])), "#")
-	if ref == "" || c.useStack[ref] {
-		return nil
-	}
-	target := c.defs[ref]
-	if target == nil {
-		return nil
-	}
-	c.useStack[ref] = true
-	defer delete(c.useStack, ref)
-	tx := parseSVGCoord(node.attrs["x"], c.viewBox.W)
-	ty := parseSVGCoord(node.attrs["y"], c.viewBox.H)
-	if tx != 0 || ty != 0 {
-		mat = mat.Multiply(TranslationMatrix(tx, ty))
-	}
-	if target.name == "symbol" {
-		return c.walkChildren(target, mat, st)
-	}
-	return c.walkNode(target, mat, st)
-}
-
-// emitPath 将GeometryPath经矩阵变换、渐变与裁切处理后输出为标准OFD PathObject及可选箭头标记
-// 入参: rawPath SVG用户坐标系路径, mat 到目标毫米的变换矩阵, st 当前样式
-// 返回: error 几何或渐变错误
-func (c *svgConverter) emitPath(rawPath GeometryPath, mat Matrix, st svgStyle) error {
-	doFill := !st.fill.none && st.fill.alpha*st.fillOpacity*st.opacity > 0.001
-	doStroke := !st.stroke.none && st.strokeWidth > 0 && st.stroke.alpha*st.strokeOpacity*st.opacity > 0.001
-	if !doFill && !doStroke {
-		return nil
-	}
-	curves, err := rawPath.Curves(0.05)
-	if err != nil {
-		return err
-	}
-	transformed, err := curves.Transform(mat)
-	if err != nil {
-		return err
-	}
-	bounds, err := transformed.Bounds()
-	if err != nil {
-		return err
-	}
-	scaleFactor := math.Sqrt(math.Abs(mat.a*mat.d - mat.b*mat.c))
-	if !finite(scaleFactor) || scaleFactor <= 0 {
-		scaleFactor = 1
-	}
-	lineWidth := st.strokeWidth * scaleFactor
-	pad := 0.0
-	if doStroke {
-		pad = max(lineWidth, 0.2) * 0.6
-	}
-	objBox := Box{
-		X: bounds.X - pad,
-		Y: bounds.Y - pad,
-		W: max(0.1, bounds.W+pad*2),
-		H: max(0.1, bounds.H+pad*2),
-	}
-	localPath, err := transformed.Transform(TranslationMatrix(-objBox.X, -objBox.Y))
-	if err != nil {
-		return err
-	}
-	abbr, err := localPath.OFD()
-	if err != nil || abbr == "" {
-		return err
-	}
-	pathObj := &PathObject{
-		Boundary:        editorBoxString(objBox),
-		AbbreviatedData: abbr,
-		Fill:            &doFill,
-		Stroke:          &doStroke,
-		Rule:            st.fillRule,
-	}
-	if doFill {
-		fc := c.buildFillColor(st.fill, st.fillOpacity*st.opacity, bounds, objBox, mat)
-		pathObj.FillColor = &fc
-	}
-	if doStroke {
-		sc := c.buildFillColor(st.stroke, st.strokeOpacity*st.opacity, bounds, objBox, mat)
-		strokeColor := StrokeColor(sc)
-		pathObj.StrokeColor = &strokeColor
-		pathObj.LineWidth = max(0.05, lineWidth)
-		pathObj.LineWidthSet = true
-		pathObj.Cap = st.lineCap
-		pathObj.Join = st.lineJoin
-		if st.miterLimit > 0 {
-			pathObj.MiterLimit = st.miterLimit
-			pathObj.MiterLimitSet = true
-		}
-		if len(st.dashPattern) > 0 {
-			parts := make([]string, len(st.dashPattern))
-			for i, d := range st.dashPattern {
-				parts[i] = ofdNumber(max(0.05, d*scaleFactor))
-			}
-			pathObj.DashPattern = strings.Join(parts, " ")
-			pathObj.DashPatternSet = true
-			if st.dashOffset != 0 {
-				off := st.dashOffset * scaleFactor
-				pathObj.DashOffset = &off
-			}
-		}
-	}
-	if st.clipPath != "" {
-		if clips, err := c.buildClips(st.clipPath, mat, objBox); err == nil && clips != nil {
-			pathObj.Clips = clips
-		}
-	}
-	c.objects = append(c.objects, GraphicObject{Type: "PathObject", PathObject: pathObj})
-	if st.markerStart != "" || st.markerEnd != "" {
-		if err := c.emitMarkers(rawPath, mat, st); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// emitMarkers 在路径首尾节点处按切线方向展开SVG <marker>箭头图元
-// 入参: rawPath 原始用户坐标路径, mat 变换矩阵, st 当前样式
-// 返回: error 展开错误
-func (c *svgConverter) emitMarkers(rawPath GeometryPath, mat Matrix, st svgStyle) error {
-	p0, dir0, p1, dir1, ok := pathEndTangents(rawPath)
-	if !ok {
-		return nil
-	}
-	place := func(markerID string, pt Point, dir Point) error {
-		mNode := c.markers[markerID]
-		if mNode == nil {
-			return nil
-		}
-		refX := parseSVGFloat(mNode.attrs["refx"], 0)
-		refY := parseSVGFloat(mNode.attrs["refy"], 0)
-		mW := parseSVGFloat(mNode.attrs["markerwidth"], 3)
-		mH := parseSVGFloat(mNode.attrs["markerheight"], 3)
-		units := strings.TrimSpace(mNode.attrs["markerunits"])
-		scaleUnit := st.strokeWidth
-		if strings.EqualFold(units, "userSpaceOnUse") || scaleUnit <= 0 {
-			scaleUnit = 1
-		}
-		angle := math.Atan2(dir.Y, dir.X)
-		orient := strings.TrimSpace(mNode.attrs["orient"])
-		if orient != "" && !strings.EqualFold(orient, "auto") && !strings.EqualFold(orient, "auto-start-reverse") {
-			if deg, err := strconv.ParseFloat(strings.TrimSuffix(orient, "deg"), 64); err == nil && finite(deg) {
-				angle = deg * math.Pi / 180
-			}
-		}
-		cosA, sinA := math.Cos(angle), math.Sin(angle)
-		localMat := Matrix{a: cosA, b: sinA, c: -sinA, d: cosA, e: pt.X, f: pt.Y}
-		vb, hasVB := parseSVGViewBox(mNode.attrs["viewbox"])
-		if hasVB && vb.W > 0 && vb.H > 0 {
-			sx := (mW * scaleUnit) / vb.W
-			sy := (mH * scaleUnit) / vb.H
-			localMat = localMat.Multiply(Matrix{a: sx, d: sy, e: -refX * sx, f: -refY * sy})
-		} else {
-			localMat = localMat.Multiply(Matrix{a: scaleUnit, d: scaleUnit, e: -refX * scaleUnit, f: -refY * scaleUnit})
-		}
-		mStyle := defaultSVGStyle()
-		mStyle.fill = st.stroke
-		if mStyle.fill.none {
-			mStyle.fill = st.fill
-		}
-		mStyle.opacity = st.opacity
-		return c.walkChildren(mNode, mat.Multiply(localMat), mStyle)
-	}
-	if st.markerStart != "" {
-		if err := place(st.markerStart, p0, Point{X: -dir0.X, Y: -dir0.Y}); err != nil {
-			return err
-		}
-	}
-	if st.markerEnd != "" {
-		if err := place(st.markerEnd, p1, dir1); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// buildFillColor 构造纯色或轴向/径向渐变OFD FillColor结构
-// 入参: paint SVG画笔, opacity 综合不透明度, geomBounds 路径全局边界, objBox 对象包围盒, mat 变换矩阵
-// 返回: FillColor OFD填充色
-func (c *svgConverter) buildFillColor(paint svgPaint, opacity float64, geomBounds, objBox Box, mat Matrix) FillColor {
-	alpha := clampAlphaByte(paint.alpha * opacity)
-	if paint.urlID != "" {
-		if g := c.resolveGradient(paint.urlID); g != nil && len(g.stops) >= 2 {
-			if fc, ok := c.buildGradientFillColor(g, opacity, geomBounds, objBox, mat); ok {
-				return fc
-			}
-		}
-	}
-	rgb := paint.rgb
-	if rgb == "" {
-		rgb = "0 0 0"
-	}
-	fc := FillColor{Value: rgb}
-	if alpha < 255 {
-		fc.Alpha = &alpha
-	}
-	return fc
-}
-
-// resolveGradient 沿xlink:href/href继承链解析渐变属性与色标
-// 入参: id 渐变标识
-// 返回: *svgGradient 合并后的渐变定义
-func (c *svgConverter) resolveGradient(id string) *svgGradient {
-	visited := make(map[string]bool)
-	var chain []*svgGradient
-	cur := id
-	for cur != "" && !visited[cur] {
-		visited[cur] = true
-		g := c.grads[cur]
-		if g == nil {
-			break
-		}
-		chain = append(chain, g)
-		cur = g.href
-	}
-	if len(chain) == 0 {
-		return nil
-	}
-	merged := &svgGradient{kind: chain[0].kind, attrs: make(map[string]string)}
-	for i := len(chain) - 1; i >= 0; i-- {
-		for k, v := range chain[i].attrs {
-			merged.attrs[k] = v
-		}
-		if len(chain[i].stops) > 0 {
-			merged.stops = chain[i].stops
-		}
-	}
-	return merged
-}
-
-// buildGradientFillColor 将SVG线性或径向渐变映射为OFD标准AxialShd或RadialShd
-// 入参: g 合并后的渐变定义, opacity 综合不透明度, geomBounds 几何边界, objBox 对象包围盒, mat 变换矩阵
-// 返回: FillColor 渐变填充色, bool 是否构造成功
-func (c *svgConverter) buildGradientFillColor(g *svgGradient, opacity float64, geomBounds, objBox Box, mat Matrix) (FillColor, bool) {
-	segments := make([]ShdSegment, 0, len(g.stops))
-	for _, s := range g.stops {
-		a := clampAlphaByte(s.opacity * opacity)
-		col := ShdColor{Value: s.rgb}
-		if a < 255 {
-			col.Alpha = &a
-		}
-		segments = append(segments, ShdSegment{Position: s.offset, Color: col})
-	}
-	if len(segments) < 2 {
-		return FillColor{}, false
-	}
-	userSpace := strings.EqualFold(strings.TrimSpace(g.attrs["gradientunits"]), "userSpaceOnUse")
-	gradMat := IdentityMatrix()
-	if tf := strings.TrimSpace(g.attrs["gradienttransform"]); tf != "" {
-		if parsed, err := parseSVGTransform(tf); err == nil {
-			gradMat = parsed
-		}
-	}
-	mapPoint := func(px, py float64) (float64, float64) {
-		if userSpace {
-			tx, ty := mat.Multiply(gradMat).Transform(px, py)
-			return tx - objBox.X, ty - objBox.Y
-		}
-		tx, ty := gradMat.Transform(px, py)
-		return (geomBounds.X + tx*geomBounds.W) - objBox.X, (geomBounds.Y + ty*geomBounds.H) - objBox.Y
-	}
-	extend := "3"
-	mapType := "Direct"
-	switch strings.ToLower(strings.TrimSpace(g.attrs["spreadmethod"])) {
-	case "repeat":
-		mapType = "Repeat"
-	case "reflect":
-		mapType = "Reflect"
-	}
-	if g.kind == "lineargradient" {
-		refW, refH := 1.0, 1.0
-		if userSpace {
-			refW, refH = c.viewBox.W, c.viewBox.H
-		}
-		x1 := parseSVGNumberOrPercent(g.attrs["x1"], 0, refW)
-		y1 := parseSVGNumberOrPercent(g.attrs["y1"], 0, refH)
-		x2 := parseSVGNumberOrPercent(g.attrs["x2"], refW, refW)
-		y2 := parseSVGNumberOrPercent(g.attrs["y2"], 0, refH)
-		sx, sy := mapPoint(x1, y1)
-		ex, ey := mapPoint(x2, y2)
-		return FillColor{
-			AxialShd: &AxialShd{
-				MapType:    mapType,
-				Extend:     extend,
-				StartPoint: fmt.Sprintf("%s %s", ofdNumber(sx), ofdNumber(sy)),
-				EndPoint:   fmt.Sprintf("%s %s", ofdNumber(ex), ofdNumber(ey)),
-				Segment:    segments,
-			},
-		}, true
-	}
-	refW, refH := 1.0, 1.0
-	if userSpace {
-		refW, refH = c.viewBox.W, c.viewBox.H
-	}
-	cx := parseSVGNumberOrPercent(g.attrs["cx"], 0.5*refW, refW)
-	cy := parseSVGNumberOrPercent(g.attrs["cy"], 0.5*refH, refH)
-	r := parseSVGNumberOrPercent(g.attrs["r"], 0.5*refW, refW)
-	fx := parseSVGNumberOrPercent(g.attrs["fx"], cx, refW)
-	fy := parseSVGNumberOrPercent(g.attrs["fy"], cy, refH)
-	sx, sy := mapPoint(fx, fy)
-	ex, ey := mapPoint(cx, cy)
-	endR := r * max(geomBounds.W, geomBounds.H)
-	if userSpace {
-		scaleF := math.Sqrt(math.Abs(mat.a*mat.d - mat.b*mat.c))
-		endR = r * max(scaleF, 1e-6)
-	}
-	return FillColor{
-		RadialShd: &RadialShd{
-			MapType:     mapType,
-			Extend:      extend,
-			StartPoint:  fmt.Sprintf("%s %s", ofdNumber(sx), ofdNumber(sy)),
-			StartRadius: 0,
-			EndPoint:    fmt.Sprintf("%s %s", ofdNumber(ex), ofdNumber(ey)),
-			EndRadius:   max(0.01, endR),
-			Segment:     segments,
-		},
-	}, true
-}
-
-// buildClips 将SVG <clipPath>内的矢量形状转换为OFD标准Clips裁剪结构
-// 入参: clipID 裁切路径标识, mat 当前元素变换矩阵, objBox 当前对象包围盒
-// 返回: *Clips OFD裁剪结构, error 转换错误
-func (c *svgConverter) buildClips(clipID string, mat Matrix, objBox Box) (*Clips, error) {
-	node := c.clips[clipID]
-	if node == nil {
-		return nil, nil
-	}
-	var areas []ClipArea
-	for _, ch := range node.children {
-		var p GeometryPath
-		var err error
-		switch ch.name {
-		case "path":
-			p, err = parseSVGPathData(ch.attrs["d"])
-		case "rect":
-			p = buildSVGRectPath(ch.attrs, c.viewBox)
-		case "circle":
-			p = buildSVGCirclePath(ch.attrs, c.viewBox)
-		case "ellipse":
-			p = buildSVGEllipsePath(ch.attrs, c.viewBox)
-		case "polygon":
-			p = buildSVGPolyPath(ch.attrs["points"], true)
-		}
-		if err != nil || len(p) == 0 {
-			continue
-		}
-		cm := mat
-		if tf := strings.TrimSpace(ch.attrs["transform"]); tf != "" {
-			if local, tErr := parseSVGTransform(tf); tErr == nil {
-				cm = cm.Multiply(local)
-			}
-		}
-		curves, err := p.Curves(0.05)
-		if err != nil {
-			continue
-		}
-		shifted, err := curves.Transform(TranslationMatrix(-objBox.X, -objBox.Y).Multiply(cm))
-		if err != nil {
-			continue
-		}
-		abbr, err := shifted.OFD()
-		if err != nil || abbr == "" {
-			continue
-		}
-		fill := true
-		areas = append(areas, ClipArea{
-			Path: []PathObject{{
-				Boundary:        editorBoxString(Box{W: objBox.W, H: objBox.H}),
-				Fill:            &fill,
-				AbbreviatedData: abbr,
-			}},
-		})
-	}
-	if len(areas) == 0 {
-		return nil, nil
-	}
-	return &Clips{Clip: []Clip{{Area: areas}}}, nil
-}
-
-// ensureFont 解析并缓存SVG文字渲染所需的精确文档字体标识
-// 返回: string 文档字体标识, FontMetrics 字体度量, error 字体不可用错误
-func (c *svgConverter) ensureFont() (string, FontMetrics, error) {
-	if c.fontReady {
-		m, err := c.editor.editorFont(c.fontID)
-		return c.fontID, m, err
-	}
-	resolved, m, err := c.editor.resolveHeaderFooterBandFont(c.ctx, c.fontID, true)
-	if err != nil {
-		return "", nil, fmt.Errorf("svg text requires an available font: %w", err)
-	}
-	c.fontID = resolved
-	c.fontReady = true
-	return resolved, m, nil
-}
-
-// emitText 将SVG <text>及子<tspan>转换为原生可搜索、可旋转缩放的OFD TextObject
-// 入参: node text节点, mat 变换矩阵, st 当前样式
-// 返回: error 字体或排版错误
-func (c *svgConverter) emitText(node *svgNode, mat Matrix, st svgStyle) error {
-	if st.fill.none || st.fill.alpha*st.fillOpacity*st.opacity <= 0.001 {
-		return nil
-	}
-	type textSeg struct {
-		text  string
-		x     float64
-		y     float64
-		hasX  bool
-		hasY  bool
-		dx    float64
-		dy    float64
-		style svgStyle
-	}
-	baseX := parseSVGCoord(node.attrs["x"], c.viewBox.W) + parseSVGCoord(node.attrs["dx"], c.viewBox.W)
-	baseY := parseSVGCoord(node.attrs["y"], c.viewBox.H) + parseSVGCoord(node.attrs["dy"], c.viewBox.H)
-	var segs []textSeg
-	if len(node.children) == 0 {
-		if t := collapseSVGTextSpace(node.text); t != "" {
-			segs = append(segs, textSeg{text: t, x: baseX, y: baseY, hasX: true, hasY: true, style: st})
-		}
-	} else {
-		if t := collapseSVGTextSpace(node.text); t != "" {
-			segs = append(segs, textSeg{text: t, x: baseX, y: baseY, hasX: true, hasY: true, style: st})
-		}
-		for _, ch := range node.children {
-			if ch.name == "#text" {
-				if t := collapseSVGTextSpace(ch.text); t != "" {
-					segs = append(segs, textSeg{text: t, style: st})
-				}
-				continue
-			}
-			if ch.name != "tspan" {
-				continue
-			}
-			cst, err := c.inheritStyle(ch, st)
-			if err != nil {
-				return err
-			}
-			if cst.hidden {
-				continue
-			}
-			t := collapseSVGTextSpace(ch.text)
-			if t == "" {
-				continue
-			}
-			_, hasX := ch.attrs["x"]
-			_, hasY := ch.attrs["y"]
-			segs = append(segs, textSeg{
-				text:  t,
-				x:     parseSVGCoord(ch.attrs["x"], c.viewBox.W),
-				y:     parseSVGCoord(ch.attrs["y"], c.viewBox.H),
-				hasX:  hasX,
-				hasY:  hasY,
-				dx:    parseSVGCoord(ch.attrs["dx"], c.viewBox.W),
-				dy:    parseSVGCoord(ch.attrs["dy"], c.viewBox.H),
-				style: cst,
-			})
-		}
-	}
-	if len(segs) == 0 {
-		return nil
-	}
-	fontID, metrics, err := c.ensureFont()
-	if err != nil {
-		return err
-	}
-	upem := float64(max(metrics.UnitsPerEm(), 1))
-	curX, curY := baseX, baseY
-	for i, seg := range segs {
-		if i > 0 {
-			if seg.hasX {
-				curX = seg.x
-			}
-			if seg.hasY {
-				curY = seg.y
-			}
-			curX += seg.dx
-			curY += seg.dy
-		}
-		runes := []rune(seg.text)
-		var missing []rune
-		advances := make([]float64, len(runes))
-		totalW := 0.0
-		fontSize := max(1.0, seg.style.fontSize)
-		scale := fontSize / upem
-		for ri, r := range runes {
-			gid := metrics.GlyphIndex(r)
-			if gid == 0 {
-				missing = append(missing, r)
-				continue
-			}
-			adv := float64(metrics.GlyphAdvance(gid)) * scale
-			advances[ri] = adv
-			totalW += adv
-		}
-		if err := missingGlyphError(fontID, missing); err != nil {
-			return err
-		}
-		startX := curX
-		switch seg.style.textAnchor {
-		case "middle":
-			startX -= totalW / 2
-		case "end":
-			startX -= totalW
-		}
-		baselineY := curY
-		switch seg.style.dominantBaseline {
-		case "middle", "central":
-			baselineY += fontSize * 0.35
-		case "hanging", "text-before-edge":
-			baselineY += fontSize * 0.82
-		}
-		ascent := fontSize * 0.88
-		descent := fontSize * 0.25
-		localBox := Box{
-			X: startX,
-			Y: baselineY - ascent,
-			W: max(0.2, totalW),
-			H: max(0.2, ascent+descent),
-		}
-		worldBox := mat.TransformBox(localBox)
-		worldBox.W = max(0.2, worldBox.W)
-		worldBox.H = max(0.2, worldBox.H)
-		textCTM := TranslationMatrix(-worldBox.X, -worldBox.Y).Multiply(mat)
-		deltaParts := make([]string, 0, max(0, len(advances)-1))
-		for ri := 0; ri+1 < len(advances); ri++ {
-			deltaParts = append(deltaParts, ofdNumber(advances[ri]))
-		}
-		alpha := clampAlphaByte(seg.style.fill.alpha * seg.style.fillOpacity * seg.style.opacity)
-		fc := FillColor{Value: firstNonEmpty(seg.style.fill.rgb, "0 0 0")}
-		if alpha < 255 {
-			fc.Alpha = &alpha
-		}
-		weight := 400
-		if seg.style.bold {
-			weight = 700
-		}
-		textObj := &TextObject{
-			Boundary:  editorBoxString(worldBox),
-			CTM:       textCTM.String(),
-			Font:      fontID,
-			Size:      fontSize,
-			Weight:    weight,
-			Italic:    seg.style.italic,
-			FillColor: &fc,
-			TextCode: []TextCode{{
-				X:      ofdNumber(startX),
-				Y:      ofdNumber(baselineY),
-				DeltaX: strings.Join(deltaParts, " "),
-				Value:  seg.text,
-			}},
-		}
-		c.objects = append(c.objects, GraphicObject{Type: "TextObject", TextObject: textObj})
-		curX = startX + totalW
-	}
-	return nil
-}
-
-// inheritStyle 按SVG演示属性与内联style规则从父级样式推导当前节点样式
-// 入参: node 当前元素, parent 父级样式
-// 返回: svgStyle 当前样式, error 解析错误
-func (c *svgConverter) inheritStyle(node *svgNode, parent svgStyle) (svgStyle, error) {
-	st := parent
-	st.clipPath = ""
-	attrs := mergedSVGStyleAttrs(node)
-	if strings.EqualFold(attrs["display"], "none") || strings.EqualFold(attrs["visibility"], "hidden") {
-		st.hidden = true
-		return st, nil
-	}
-	if v, ok := attrs["color"]; ok && v != "" {
-		if p := parseSVGPaint(v, st.color); !p.none && !p.current && p.rgb != "" {
-			st.color = p.rgb
-		}
-	}
-	if v, ok := attrs["opacity"]; ok && v != "" {
-		st.opacity *= min(1, max(0, parseSVGFloat(v, 1)))
-	}
-	if v, ok := attrs["fill"]; ok && v != "" {
-		st.fill = parseSVGPaint(v, st.color)
-	}
-	if v, ok := attrs["fill-opacity"]; ok && v != "" {
-		st.fillOpacity = min(1, max(0, parseSVGFloat(v, 1)))
-	}
-	if v, ok := attrs["fill-rule"]; ok && v != "" {
-		if strings.EqualFold(v, "evenodd") {
-			st.fillRule = "Even-Odd"
-		} else {
-			st.fillRule = "NonZero"
-		}
-	}
-	if v, ok := attrs["stroke"]; ok && v != "" {
-		st.stroke = parseSVGPaint(v, st.color)
-	}
-	if v, ok := attrs["stroke-opacity"]; ok && v != "" {
-		st.strokeOpacity = min(1, max(0, parseSVGFloat(v, 1)))
-	}
-	if v, ok := attrs["stroke-width"]; ok && v != "" {
-		if w, ok := parseSVGLengthUser(v, c.viewBox.W); ok && w >= 0 {
-			st.strokeWidth = w
-		}
-	}
-	if v, ok := attrs["stroke-linecap"]; ok && v != "" {
-		switch strings.ToLower(v) {
-		case "round":
-			st.lineCap = "Round"
-		case "square":
-			st.lineCap = "Square"
-		default:
-			st.lineCap = "Butt"
-		}
-	}
-	if v, ok := attrs["stroke-linejoin"]; ok && v != "" {
-		switch strings.ToLower(v) {
-		case "round":
-			st.lineJoin = "Round"
-		case "bevel":
-			st.lineJoin = "Bevel"
-		default:
-			st.lineJoin = "Miter"
-		}
-	}
-	if v, ok := attrs["stroke-miterlimit"]; ok && v != "" {
-		if ml := parseSVGFloat(v, 4); ml > 0 {
-			st.miterLimit = ml
-		}
-	}
-	if v, ok := attrs["stroke-dasharray"]; ok && v != "" {
-		if strings.EqualFold(v, "none") {
-			st.dashPattern = nil
-		} else {
-			st.dashPattern = parseSVGFloatList(v)
-		}
-	}
-	if v, ok := attrs["stroke-dashoffset"]; ok && v != "" {
-		st.dashOffset = parseSVGFloat(v, 0)
-	}
-	if v, ok := attrs["font-size"]; ok && v != "" {
-		if sz, ok := parseSVGLengthUser(v, st.fontSize); ok && sz > 0 {
-			st.fontSize = sz
-		}
-	}
-	if v, ok := attrs["font-weight"]; ok && v != "" {
-		low := strings.ToLower(v)
-		if low == "bold" || low == "bolder" {
-			st.bold = true
-		} else if low == "normal" || low == "lighter" {
-			st.bold = false
-		} else if w, err := strconv.Atoi(low); err == nil {
-			st.bold = w >= 600
-		}
-	}
-	if v, ok := attrs["font-style"]; ok && v != "" {
-		low := strings.ToLower(v)
-		st.italic = low == "italic" || low == "oblique"
-	}
-	if v, ok := attrs["text-anchor"]; ok && v != "" {
-		st.textAnchor = strings.ToLower(v)
-	}
-	if v, ok := attrs["dominant-baseline"]; ok && v != "" {
-		st.dominantBaseline = strings.ToLower(v)
-	}
-	if v, ok := attrs["marker-start"]; ok {
-		st.markerStart = parseSVGURLRef(v)
-	}
-	if v, ok := attrs["marker-end"]; ok {
-		st.markerEnd = parseSVGURLRef(v)
-	}
-	if v, ok := attrs["clip-path"]; ok {
-		st.clipPath = parseSVGURLRef(v)
-	}
-	if st.fill.current {
-		st.fill.rgb = st.color
-	}
-	if st.stroke.current {
-		st.stroke.rgb = st.color
-	}
-	return st, nil
 }
 
 // mergedSVGStyleAttrs 合并节点演示属性与内联style声明，内联style优先级更高
@@ -1410,12 +485,19 @@ func parseSVGPaint(raw, currentColor string) svgPaint {
 	if strings.HasPrefix(low, "#") {
 		hex := low[1:]
 		switch len(hex) {
-		case 3:
+		case 3, 4:
 			r, e1 := strconv.ParseUint(strings.Repeat(hex[0:1], 2), 16, 8)
 			g, e2 := strconv.ParseUint(strings.Repeat(hex[1:2], 2), 16, 8)
 			b, e3 := strconv.ParseUint(strings.Repeat(hex[2:3], 2), 16, 8)
+			a := 1.0
+			if len(hex) == 4 {
+				av, e4 := strconv.ParseUint(strings.Repeat(hex[3:4], 2), 16, 8)
+				if e4 == nil {
+					a = float64(av) / 255.0
+				}
+			}
 			if e1 == nil && e2 == nil && e3 == nil {
-				return svgPaint{rgb: fmt.Sprintf("%d %d %d", r, g, b), alpha: 1, hasExplicit: true}
+				return svgPaint{rgb: fmt.Sprintf("%d %d %d", r, g, b), alpha: a, hasExplicit: true}
 			}
 		case 6, 8:
 			r, e1 := strconv.ParseUint(hex[0:2], 16, 8)
@@ -2189,4 +1271,965 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// AddSVG 将SVG源码解析为原生OFD矢量复合图元并插入指定页面，单次提交计入一条撤销记录
+// 入参: page 零基页面索引, box 目标毫米位置与尺寸（宽或高为0时按SVG固有比例推导）, svgData SVG字节, options 导入选项
+// 返回: string 新建复合对象标识, error 校验、超集特性、缺字或提交错误
+func (e *Editor) AddSVG(page int, box Box, svgData []byte, options SVGOptions) (string, error) {
+	return e.AddSVGContext(context.Background(), page, box, svgData, options)
+}
+
+// AddSVGContext 带取消上下文将SVG源码解析为原生OFD矢量复合图元并插入指定页面
+// 入参: ctx 取消Context, page 零基页面索引, box 目标毫米位置与尺寸, svgData SVG字节, options 导入选项
+// 返回: string 新建复合对象标识, error 校验、超集特性、缺字或提交错误
+func (e *Editor) AddSVGContext(ctx context.Context, page int, box Box, svgData []byte, options SVGOptions) (string, error) {
+	if e == nil {
+		return "", fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W < 0 || box.H < 0 {
+		return "", fmt.Errorf("invalid svg target box")
+	}
+	root, viewBox, natWMM, natHMM, err := parseSVGDocument(svgData)
+	if err != nil {
+		return "", err
+	}
+	targetW, targetH := resolveSVGTargetSize(box.W, box.H, natWMM, natHMM)
+	var id string
+	err = e.Transaction(func(e *Editor) error {
+		if _, err := e.page(page); err != nil {
+			return err
+		}
+		defer e.bindPageIndex(page)()
+		obj, err := e.buildSVGComposite(ctx, root, viewBox, Box{X: box.X, Y: box.Y, W: targetW, H: targetH}, options)
+		if err != nil {
+			return err
+		}
+		addedID, err := e.AddObject(page, obj)
+		if err != nil {
+			return err
+		}
+		id = addedID
+		return nil
+	})
+	if err != nil {
+		return "", e.enrichMissingGlyphError(err, "")
+	}
+	return id, nil
+}
+
+// buildSVGComposite 将已解析的SVG文档转换为可落盘的标准OFD复合对象并注册独立复合矢量资源
+// 入参: ctx 取消Context, root SVG根节点, viewBox 用户视口, box 目标页面毫米框, options 导入选项
+// 返回: GraphicObject 标准复合对象, error 转换、缺字或资源注册错误
+func (e *Editor) buildSVGComposite(ctx context.Context, root *svgNode, viewBox, box Box, options SVGOptions) (GraphicObject, error) {
+	conv := &svgConverter{
+		ctx:         ctx,
+		editor:      e,
+		fontID:      strings.TrimSpace(options.Font),
+		defs:        make(map[string]*svgNode),
+		grads:       make(map[string]*svgGradient),
+		clips:       make(map[string]*svgNode),
+		markers:     make(map[string]*svgNode),
+		viewBox:     viewBox,
+		targetW:     box.W,
+		targetH:     box.H,
+		useStack:    make(map[string]bool),
+		markerStack: make(map[string]bool),
+	}
+	conv.collectDefs(root)
+	sx := box.W / max(viewBox.W, 1e-6)
+	sy := box.H / max(viewBox.H, 1e-6)
+	scale := min(sx, sy)
+	offX := (box.W - viewBox.W*scale) / 2
+	offY := (box.H - viewBox.H*scale) / 2
+	rootMat := Matrix{a: scale, d: scale, e: offX - viewBox.X*scale, f: offY - viewBox.Y*scale}
+	baseStyle := defaultSVGStyle()
+	if err := conv.walkChildren(root, rootMat, baseStyle); err != nil {
+		return GraphicObject{}, err
+	}
+	if len(conv.objects) == 0 {
+		return GraphicObject{}, fmt.Errorf("svg contains no drawable vector objects")
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return GraphicObject{}, err
+	}
+	baseRGB, err := e.RGBColor(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	for i := range conv.objects {
+		bindSVGObjectColors(&conv.objects[i], baseRGB.ColorSpace)
+		if conv.objects[i].Type == "TextObject" && e.source != nil && len(e.pageScope) > 0 {
+			mapped, _, err := e.promoteScopedResource(conv.objects[i].TextObject.Font, "Font", e.pageScope, nil, true, make(map[string]bool))
+			if err != nil {
+				return GraphicObject{}, err
+			}
+			conv.objects[i].TextObject.Font = mapped
+		}
+	}
+	resourceID, err := e.addOwnedVector(ctx, conv.objects, box.W, box.H)
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	return GraphicObject{
+		Type: "CompositeObject",
+		CompositeObject: &CompositeObject{
+			ResourceID: resourceID,
+			Boundary:   editorBoxString(box),
+		},
+	}, nil
+}
+
+// collectDefs 递归收集SVG文档中的id定义、渐变、裁切路径与箭头标记
+// 入参: node 当前节点
+func (c *svgConverter) collectDefs(node *svgNode) {
+	if id := strings.TrimSpace(node.attrs["id"]); id != "" {
+		c.defs[id] = node
+		switch node.name {
+		case "lineargradient", "radialgradient":
+			c.grads[id] = parseSVGGradient(node)
+		case "clippath":
+			c.clips[id] = node
+		case "marker":
+			c.markers[id] = node
+		}
+	}
+	for _, ch := range node.children {
+		c.collectDefs(ch)
+	}
+}
+
+// walkChildren 按绘制顺序遍历子节点并转换为OFD图元
+// 入参: parent 父节点, mat 当前累积矩阵, parentStyle 父级继承样式
+// 返回: error 转换或取消错误
+func (c *svgConverter) walkChildren(parent *svgNode, mat Matrix, parentStyle svgStyle) error {
+	for _, ch := range parent.children {
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.walkNode(ch, mat, parentStyle); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// walkNode 处理单个SVG元素的样式继承、矩阵变换与图元发射
+// 入参: node 当前元素, parentMat 父级变换矩阵, parentStyle 父级样式
+// 返回: error 转换或缺字错误
+func (c *svgConverter) walkNode(node *svgNode, parentMat Matrix, parentStyle svgStyle) error {
+	switch node.name {
+	case "defs", "title", "desc", "metadata", "lineargradient", "radialgradient", "clippath", "marker", "symbol", "#text":
+		return nil
+	}
+	st, err := c.inheritStyle(node, parentStyle)
+	if err != nil {
+		return err
+	}
+	if st.hidden {
+		return nil
+	}
+	mat := parentMat
+	if tf := strings.TrimSpace(node.attrs["transform"]); tf != "" {
+		local, err := parseSVGTransform(tf)
+		if err != nil {
+			return err
+		}
+		mat = mat.Multiply(local)
+	}
+	if st.clipPath != "" {
+		nextClips := make([]svgClipRef, len(st.clipPaths), len(st.clipPaths)+1)
+		copy(nextClips, st.clipPaths)
+		st.clipPaths = append(nextClips, svgClipRef{id: st.clipPath, mat: mat})
+		st.clipPath = ""
+	}
+	switch node.name {
+	case "g", "a", "svg":
+		if node.name == "svg" {
+			tx := parseSVGCoord(node.attrs["x"], c.viewBox.W)
+			ty := parseSVGCoord(node.attrs["y"], c.viewBox.H)
+			if tx != 0 || ty != 0 {
+				mat = mat.Multiply(TranslationMatrix(tx, ty))
+			}
+		}
+		return c.walkChildren(node, mat, st)
+	case "use":
+		return c.emitUse(node, mat, st)
+	case "path":
+		path, err := parseSVGPathData(node.attrs["d"])
+		if err != nil || len(path) == 0 {
+			return err
+		}
+		return c.emitPath(path, mat, st)
+	case "rect":
+		path := buildSVGRectPath(node.attrs, c.viewBox)
+		if len(path) == 0 {
+			return nil
+		}
+		return c.emitPath(path, mat, st)
+	case "circle":
+		path := buildSVGCirclePath(node.attrs, c.viewBox)
+		if len(path) == 0 {
+			return nil
+		}
+		return c.emitPath(path, mat, st)
+	case "ellipse":
+		path := buildSVGEllipsePath(node.attrs, c.viewBox)
+		if len(path) == 0 {
+			return nil
+		}
+		return c.emitPath(path, mat, st)
+	case "line":
+		path := buildSVGLinePath(node.attrs, c.viewBox)
+		if len(path) == 0 {
+			return nil
+		}
+		return c.emitPath(path, mat, st)
+	case "polyline":
+		path := buildSVGPolyPath(node.attrs["points"], false)
+		if len(path) == 0 {
+			return nil
+		}
+		return c.emitPath(path, mat, st)
+	case "polygon":
+		path := buildSVGPolyPath(node.attrs["points"], true)
+		if len(path) == 0 {
+			return nil
+		}
+		return c.emitPath(path, mat, st)
+	case "text":
+		return c.emitText(node, mat, st)
+	}
+	return nil
+}
+
+// emitUse 展开<use>引用节点并防止循环引用
+// 入参: node use元素, mat 当前矩阵, st 当前样式
+// 返回: error 转换错误
+func (c *svgConverter) emitUse(node *svgNode, mat Matrix, st svgStyle) error {
+	ref := strings.TrimPrefix(strings.TrimSpace(firstNonEmpty(node.attrs["href"], node.attrs["xlink:href"])), "#")
+	if ref == "" || c.useStack[ref] {
+		return nil
+	}
+	target := c.defs[ref]
+	if target == nil {
+		return nil
+	}
+	c.useStack[ref] = true
+	defer delete(c.useStack, ref)
+	tx := parseSVGCoord(node.attrs["x"], c.viewBox.W)
+	ty := parseSVGCoord(node.attrs["y"], c.viewBox.H)
+	if tx != 0 || ty != 0 {
+		mat = mat.Multiply(TranslationMatrix(tx, ty))
+	}
+	if target.name == "symbol" {
+		return c.walkChildren(target, mat, st)
+	}
+	return c.walkNode(target, mat, st)
+}
+
+// emitPath 将GeometryPath经矩阵变换、渐变与裁切处理后输出为标准OFD PathObject及可选箭头标记
+// 入参: rawPath SVG用户坐标系路径, mat 到目标毫米的变换矩阵, st 当前样式
+// 返回: error 几何或渐变错误
+func (c *svgConverter) emitPath(rawPath GeometryPath, mat Matrix, st svgStyle) error {
+	doFill := !st.fill.none && st.fill.alpha*st.fillOpacity*st.opacity > 0.001
+	doStroke := !st.stroke.none && st.strokeWidth > 0 && st.stroke.alpha*st.strokeOpacity*st.opacity > 0.001
+	if !doFill && !doStroke {
+		return nil
+	}
+	scaleFactor := math.Sqrt(math.Abs(mat.a*mat.d - mat.b*mat.c))
+	if !finite(scaleFactor) || scaleFactor <= 0 {
+		scaleFactor = 1
+	}
+	curves, err := rawPath.Curves(0.05 / max(scaleFactor, 1e-3))
+	if err != nil {
+		return err
+	}
+	transformed, err := curves.Transform(mat)
+	if err != nil {
+		return err
+	}
+	bounds, err := transformed.Bounds()
+	if err != nil {
+		return err
+	}
+	lineWidth := st.strokeWidth * scaleFactor
+	pad := 0.0
+	if doStroke {
+		pad = max(lineWidth, 0.2) * 0.6
+	}
+	objBox := Box{
+		X: bounds.X - pad,
+		Y: bounds.Y - pad,
+		W: max(0.1, bounds.W+pad*2),
+		H: max(0.1, bounds.H+pad*2),
+	}
+	localPath, err := transformed.Transform(TranslationMatrix(-objBox.X, -objBox.Y))
+	if err != nil {
+		return err
+	}
+	abbr, err := localPath.OFD()
+	if err != nil || abbr == "" {
+		return err
+	}
+	pathObj := &PathObject{
+		Boundary:        editorBoxString(objBox),
+		AbbreviatedData: abbr,
+		Fill:            &doFill,
+		Stroke:          &doStroke,
+		Rule:            st.fillRule,
+	}
+	if doFill {
+		fc := c.buildFillColor(st.fill, st.fillOpacity*st.opacity, bounds, objBox, mat)
+		pathObj.FillColor = &fc
+	}
+	if doStroke {
+		sc := c.buildFillColor(st.stroke, st.strokeOpacity*st.opacity, bounds, objBox, mat)
+		strokeColor := StrokeColor(sc)
+		pathObj.StrokeColor = &strokeColor
+		pathObj.LineWidth = max(0.05, lineWidth)
+		pathObj.LineWidthSet = true
+		pathObj.Cap = st.lineCap
+		pathObj.Join = st.lineJoin
+		if st.miterLimit > 0 {
+			pathObj.MiterLimit = st.miterLimit
+			pathObj.MiterLimitSet = true
+		}
+		if len(st.dashPattern) > 0 {
+			parts := make([]string, len(st.dashPattern))
+			for i, d := range st.dashPattern {
+				parts[i] = ofdNumber(max(0.05, d*scaleFactor))
+			}
+			pathObj.DashPattern = strings.Join(parts, " ")
+			pathObj.DashPatternSet = true
+			if st.dashOffset != 0 {
+				off := st.dashOffset * scaleFactor
+				pathObj.DashOffset = &off
+			}
+		}
+	}
+	if len(st.clipPaths) > 0 {
+		if clips, err := c.buildClips(st.clipPaths, objBox); err == nil && clips != nil {
+			pathObj.Clips = clips
+		}
+	}
+	c.objects = append(c.objects, GraphicObject{Type: "PathObject", PathObject: pathObj})
+	if st.markerStart != "" || st.markerEnd != "" {
+		if err := c.emitMarkers(rawPath, mat, st); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitMarkers 在路径首尾节点处按切线方向展开SVG <marker>箭头图元
+// 入参: rawPath 原始用户坐标路径, mat 变换矩阵, st 当前样式
+// 返回: error 展开错误
+func (c *svgConverter) emitMarkers(rawPath GeometryPath, mat Matrix, st svgStyle) error {
+	p0, dir0, p1, dir1, ok := pathEndTangents(rawPath)
+	if !ok {
+		return nil
+	}
+	place := func(markerID string, pt Point, dir Point, isStart bool) error {
+		if markerID == "" || c.markerStack[markerID] || len(c.markerStack) >= 8 {
+			return nil
+		}
+		mNode := c.markers[markerID]
+		if mNode == nil {
+			return nil
+		}
+		c.markerStack[markerID] = true
+		defer delete(c.markerStack, markerID)
+		refX := parseSVGFloat(mNode.attrs["refx"], 0)
+		refY := parseSVGFloat(mNode.attrs["refy"], 0)
+		mW := parseSVGFloat(mNode.attrs["markerwidth"], 3)
+		mH := parseSVGFloat(mNode.attrs["markerheight"], 3)
+		units := strings.TrimSpace(mNode.attrs["markerunits"])
+		scaleUnit := st.strokeWidth
+		if strings.EqualFold(units, "userSpaceOnUse") || scaleUnit <= 0 {
+			scaleUnit = 1
+		}
+		orient := strings.TrimSpace(mNode.attrs["orient"])
+		if isStart && strings.EqualFold(orient, "auto-start-reverse") {
+			dir = Point{X: -dir.X, Y: -dir.Y}
+		}
+		angle := math.Atan2(dir.Y, dir.X)
+		if orient != "" && !strings.EqualFold(orient, "auto") && !strings.EqualFold(orient, "auto-start-reverse") {
+			if deg, err := strconv.ParseFloat(strings.TrimSuffix(orient, "deg"), 64); err == nil && finite(deg) {
+				angle = deg * math.Pi / 180
+			}
+		}
+		cosA, sinA := math.Cos(angle), math.Sin(angle)
+		localMat := Matrix{a: cosA, b: sinA, c: -sinA, d: cosA, e: pt.X, f: pt.Y}
+		vb, hasVB := parseSVGViewBox(mNode.attrs["viewbox"])
+		if hasVB && vb.W > 0 && vb.H > 0 {
+			sx := (mW * scaleUnit) / vb.W
+			sy := (mH * scaleUnit) / vb.H
+			localMat = localMat.Multiply(Matrix{a: sx, d: sy, e: -refX * sx, f: -refY * sy})
+		} else {
+			localMat = localMat.Multiply(Matrix{a: scaleUnit, d: scaleUnit, e: -refX * scaleUnit, f: -refY * scaleUnit})
+		}
+		mStyle := defaultSVGStyle()
+		mStyle.fill = st.stroke
+		if mStyle.fill.none {
+			mStyle.fill = st.fill
+		}
+		mStyle.opacity = st.opacity
+		return c.walkChildren(mNode, mat.Multiply(localMat), mStyle)
+	}
+	if st.markerStart != "" {
+		if err := place(st.markerStart, p0, dir0, true); err != nil {
+			return err
+		}
+	}
+	if st.markerEnd != "" {
+		if err := place(st.markerEnd, p1, dir1, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// buildFillColor 构造纯色或轴向/径向渐变OFD FillColor结构
+// 入参: paint SVG画笔, opacity 综合不透明度, geomBounds 路径全局边界, objBox 对象包围盒, mat 变换矩阵
+// 返回: FillColor OFD填充色
+func (c *svgConverter) buildFillColor(paint svgPaint, opacity float64, geomBounds, objBox Box, mat Matrix) FillColor {
+	alpha := clampAlphaByte(paint.alpha * opacity)
+	if paint.urlID != "" {
+		if g := c.resolveGradient(paint.urlID); g != nil && len(g.stops) >= 2 {
+			if fc, ok := c.buildGradientFillColor(g, opacity, geomBounds, objBox, mat); ok {
+				return fc
+			}
+		}
+	}
+	rgb := paint.rgb
+	if rgb == "" {
+		rgb = "0 0 0"
+	}
+	fc := FillColor{Value: rgb}
+	if alpha < 255 {
+		fc.Alpha = &alpha
+	}
+	return fc
+}
+
+// resolveGradient 沿xlink:href/href继承链解析渐变属性与色标
+// 入参: id 渐变标识
+// 返回: *svgGradient 合并后的渐变定义
+func (c *svgConverter) resolveGradient(id string) *svgGradient {
+	visited := make(map[string]bool)
+	var chain []*svgGradient
+	cur := id
+	for cur != "" && !visited[cur] {
+		visited[cur] = true
+		g := c.grads[cur]
+		if g == nil {
+			break
+		}
+		chain = append(chain, g)
+		cur = g.href
+	}
+	if len(chain) == 0 {
+		return nil
+	}
+	merged := &svgGradient{kind: chain[0].kind, attrs: make(map[string]string)}
+	for i := len(chain) - 1; i >= 0; i-- {
+		for k, v := range chain[i].attrs {
+			merged.attrs[k] = v
+		}
+		if len(chain[i].stops) > 0 {
+			merged.stops = chain[i].stops
+		}
+	}
+	return merged
+}
+
+// buildGradientFillColor 将SVG线性或径向渐变映射为OFD标准AxialShd或RadialShd
+// 入参: g 合并后的渐变定义, opacity 综合不透明度, geomBounds 几何边界, objBox 对象包围盒, mat 变换矩阵
+// 返回: FillColor 渐变填充色, bool 是否构造成功
+func (c *svgConverter) buildGradientFillColor(g *svgGradient, opacity float64, geomBounds, objBox Box, mat Matrix) (FillColor, bool) {
+	segments := make([]ShdSegment, 0, len(g.stops))
+	prevOff := 0.0
+	for _, s := range g.stops {
+		off := min(1, max(prevOff, s.offset))
+		prevOff = off
+		a := clampAlphaByte(s.opacity * opacity)
+		col := ShdColor{Value: s.rgb}
+		if a < 255 {
+			col.Alpha = &a
+		}
+		segments = append(segments, ShdSegment{Position: off, Color: col})
+	}
+	if len(segments) < 2 {
+		return FillColor{}, false
+	}
+	userSpace := strings.EqualFold(strings.TrimSpace(g.attrs["gradientunits"]), "userSpaceOnUse")
+	gradMat := IdentityMatrix()
+	if tf := strings.TrimSpace(g.attrs["gradienttransform"]); tf != "" {
+		if parsed, err := parseSVGTransform(tf); err == nil {
+			gradMat = parsed
+		}
+	}
+	mapPoint := func(px, py float64) (float64, float64) {
+		if userSpace {
+			tx, ty := mat.Multiply(gradMat).Transform(px, py)
+			return tx - objBox.X, ty - objBox.Y
+		}
+		tx, ty := gradMat.Transform(px, py)
+		return (geomBounds.X + tx*geomBounds.W) - objBox.X, (geomBounds.Y + ty*geomBounds.H) - objBox.Y
+	}
+	extend := "3"
+	mapType := "Direct"
+	switch strings.ToLower(strings.TrimSpace(g.attrs["spreadmethod"])) {
+	case "repeat":
+		mapType = "Repeat"
+	case "reflect":
+		mapType = "Reflect"
+	}
+	if g.kind == "lineargradient" {
+		refW, refH := 1.0, 1.0
+		if userSpace {
+			refW, refH = c.viewBox.W, c.viewBox.H
+		}
+		x1 := parseSVGNumberOrPercent(g.attrs["x1"], 0, refW)
+		y1 := parseSVGNumberOrPercent(g.attrs["y1"], 0, refH)
+		x2 := parseSVGNumberOrPercent(g.attrs["x2"], refW, refW)
+		y2 := parseSVGNumberOrPercent(g.attrs["y2"], 0, refH)
+		sx, sy := mapPoint(x1, y1)
+		ex, ey := mapPoint(x2, y2)
+		mapUnit := 0.0
+		if mapType == "Repeat" || mapType == "Reflect" {
+			span := math.Hypot(ex-sx, ey-sy)
+			if finite(span) && span > 1e-6 {
+				mapUnit = span
+			} else {
+				mapType = "Direct"
+			}
+		}
+		return FillColor{
+			AxialShd: &AxialShd{
+				MapType:    mapType,
+				MapUnit:    mapUnit,
+				Extend:     extend,
+				StartPoint: fmt.Sprintf("%s %s", ofdNumber(sx), ofdNumber(sy)),
+				EndPoint:   fmt.Sprintf("%s %s", ofdNumber(ex), ofdNumber(ey)),
+				Segment:    segments,
+			},
+		}, true
+	}
+	refW, refH := 1.0, 1.0
+	if userSpace {
+		refW, refH = c.viewBox.W, c.viewBox.H
+	}
+	cx := parseSVGNumberOrPercent(g.attrs["cx"], 0.5*refW, refW)
+	cy := parseSVGNumberOrPercent(g.attrs["cy"], 0.5*refH, refH)
+	r := parseSVGNumberOrPercent(g.attrs["r"], 0.5*refW, refW)
+	fx := parseSVGNumberOrPercent(g.attrs["fx"], cx, refW)
+	fy := parseSVGNumberOrPercent(g.attrs["fy"], cy, refH)
+	sx, sy := mapPoint(fx, fy)
+	ex, ey := mapPoint(cx, cy)
+	endR := r * max(geomBounds.W, geomBounds.H)
+	if userSpace {
+		scaleF := math.Sqrt(math.Abs(mat.a*mat.d - mat.b*mat.c))
+		endR = r * max(scaleF, 1e-6)
+	}
+	effEndR := max(0.01, endR)
+	mapUnit := 0.0
+	if mapType == "Repeat" || mapType == "Reflect" {
+		if finite(effEndR) && effEndR > 1e-6 {
+			mapUnit = effEndR
+		} else {
+			mapType = "Direct"
+		}
+	}
+	return FillColor{
+		RadialShd: &RadialShd{
+			MapType:     mapType,
+			MapUnit:     mapUnit,
+			Extend:      extend,
+			StartPoint:  fmt.Sprintf("%s %s", ofdNumber(sx), ofdNumber(sy)),
+			StartRadius: 0,
+			EndPoint:    fmt.Sprintf("%s %s", ofdNumber(ex), ofdNumber(ey)),
+			EndRadius:   effEndR,
+			Segment:     segments,
+		},
+	}, true
+}
+
+// buildClips 将累积的SVG <clipPath>引用链转换为OFD标准Clips裁剪结构
+// 入参: clipRefs 生效裁切引用链, objBox 当前对象包围盒
+// 返回: *Clips OFD裁剪结构, error 转换错误
+func (c *svgConverter) buildClips(clipRefs []svgClipRef, objBox Box) (*Clips, error) {
+	var clips []Clip
+	for _, ref := range clipRefs {
+		node := c.clips[ref.id]
+		if node == nil {
+			continue
+		}
+		var areas []ClipArea
+		for _, ch := range node.children {
+			var p GeometryPath
+			var err error
+			switch ch.name {
+			case "path":
+				p, err = parseSVGPathData(ch.attrs["d"])
+			case "rect":
+				p = buildSVGRectPath(ch.attrs, c.viewBox)
+			case "circle":
+				p = buildSVGCirclePath(ch.attrs, c.viewBox)
+			case "ellipse":
+				p = buildSVGEllipsePath(ch.attrs, c.viewBox)
+			case "polygon":
+				p = buildSVGPolyPath(ch.attrs["points"], true)
+			}
+			if err != nil || len(p) == 0 {
+				continue
+			}
+			cm := ref.mat
+			if tf := strings.TrimSpace(ch.attrs["transform"]); tf != "" {
+				if local, tErr := parseSVGTransform(tf); tErr == nil {
+					cm = cm.Multiply(local)
+				}
+			}
+			sf := math.Sqrt(math.Abs(cm.a*cm.d - cm.b*cm.c))
+			if !finite(sf) || sf <= 0 {
+				sf = 1
+			}
+			curves, err := p.Curves(0.05 / max(sf, 1e-3))
+			if err != nil {
+				continue
+			}
+			shifted, err := curves.Transform(TranslationMatrix(-objBox.X, -objBox.Y).Multiply(cm))
+			if err != nil {
+				continue
+			}
+			abbr, err := shifted.OFD()
+			if err != nil || abbr == "" {
+				continue
+			}
+			fill := true
+			areas = append(areas, ClipArea{
+				Path: []PathObject{{
+					Boundary:        editorBoxString(Box{W: objBox.W, H: objBox.H}),
+					Fill:            &fill,
+					AbbreviatedData: abbr,
+				}},
+			})
+		}
+		if len(areas) > 0 {
+			clips = append(clips, Clip{Area: areas})
+		}
+	}
+	if len(clips) == 0 {
+		return nil, nil
+	}
+	return &Clips{Clip: clips}, nil
+}
+
+// ensureFont 解析并缓存SVG文字渲染所需的精确文档字体标识
+// 返回: string 文档字体标识, FontMetrics 字体度量, error 字体不可用错误
+func (c *svgConverter) ensureFont() (string, FontMetrics, error) {
+	if c.fontReady {
+		m, err := c.editor.editorFont(c.fontID)
+		return c.fontID, m, err
+	}
+	resolved, m, err := c.editor.resolveHeaderFooterBandFont(c.ctx, c.fontID, true)
+	if err != nil {
+		return "", nil, fmt.Errorf("svg text requires an available font: %w", err)
+	}
+	c.fontID = resolved
+	c.fontReady = true
+	return resolved, m, nil
+}
+
+// emitText 将SVG <text>及子<tspan>转换为原生可搜索、可旋转缩放的OFD TextObject
+// 入参: node text节点, mat 变换矩阵, st 当前样式
+// 返回: error 字体或排版错误
+func (c *svgConverter) emitText(node *svgNode, mat Matrix, st svgStyle) error {
+	if st.fill.none || st.fill.alpha*st.fillOpacity*st.opacity <= 0.001 {
+		return nil
+	}
+	type textSeg struct {
+		text  string
+		x     float64
+		y     float64
+		hasX  bool
+		hasY  bool
+		dx    float64
+		dy    float64
+		style svgStyle
+	}
+	baseX := parseSVGCoord(node.attrs["x"], c.viewBox.W) + parseSVGCoord(node.attrs["dx"], c.viewBox.W)
+	baseY := parseSVGCoord(node.attrs["y"], c.viewBox.H) + parseSVGCoord(node.attrs["dy"], c.viewBox.H)
+	var segs []textSeg
+	if len(node.children) == 0 {
+		if t := collapseSVGTextSpace(node.text); t != "" {
+			segs = append(segs, textSeg{text: t, x: baseX, y: baseY, hasX: true, hasY: true, style: st})
+		}
+	} else {
+		if t := collapseSVGTextSpace(node.text); t != "" {
+			segs = append(segs, textSeg{text: t, x: baseX, y: baseY, hasX: true, hasY: true, style: st})
+		}
+		for _, ch := range node.children {
+			if ch.name == "#text" {
+				if t := collapseSVGTextSpace(ch.text); t != "" {
+					segs = append(segs, textSeg{text: t, style: st})
+				}
+				continue
+			}
+			if ch.name != "tspan" {
+				continue
+			}
+			cst, err := c.inheritStyle(ch, st)
+			if err != nil {
+				return err
+			}
+			if cst.hidden {
+				continue
+			}
+			t := collapseSVGTextSpace(ch.text)
+			if t == "" {
+				continue
+			}
+			_, hasX := ch.attrs["x"]
+			_, hasY := ch.attrs["y"]
+			segs = append(segs, textSeg{
+				text:  t,
+				x:     parseSVGCoord(ch.attrs["x"], c.viewBox.W),
+				y:     parseSVGCoord(ch.attrs["y"], c.viewBox.H),
+				hasX:  hasX,
+				hasY:  hasY,
+				dx:    parseSVGCoord(ch.attrs["dx"], c.viewBox.W),
+				dy:    parseSVGCoord(ch.attrs["dy"], c.viewBox.H),
+				style: cst,
+			})
+		}
+	}
+	if len(segs) == 0 {
+		return nil
+	}
+	fontID, metrics, err := c.ensureFont()
+	if err != nil {
+		return err
+	}
+	upem := float64(max(metrics.UnitsPerEm(), 1))
+	curX, curY := baseX, baseY
+	for _, seg := range segs {
+		if seg.hasX {
+			curX = seg.x
+		}
+		if seg.hasY {
+			curY = seg.y
+		}
+		curX += seg.dx
+		curY += seg.dy
+		runes := []rune(seg.text)
+		var missing []rune
+		advances := make([]float64, len(runes))
+		totalW := 0.0
+		fontSize := max(1e-3, seg.style.fontSize)
+		scale := fontSize / upem
+		for ri, r := range runes {
+			gid := metrics.GlyphIndex(r)
+			if gid == 0 {
+				missing = append(missing, r)
+				continue
+			}
+			adv := float64(metrics.GlyphAdvance(gid)) * scale
+			advances[ri] = adv
+			totalW += adv
+		}
+		if err := missingGlyphError(fontID, missing); err != nil {
+			return err
+		}
+		startX := curX
+		switch seg.style.textAnchor {
+		case "middle":
+			startX -= totalW / 2
+		case "end":
+			startX -= totalW
+		}
+		baselineY := curY
+		switch seg.style.dominantBaseline {
+		case "middle", "central":
+			baselineY += fontSize * 0.35
+		case "hanging", "text-before-edge":
+			baselineY += fontSize * 0.82
+		}
+		ascent := fontSize * 0.88
+		descent := fontSize * 0.25
+		localBox := Box{
+			X: startX,
+			Y: baselineY - ascent,
+			W: max(0.2, totalW),
+			H: max(0.2, ascent+descent),
+		}
+		worldBox := mat.TransformBox(localBox)
+		worldBox.W = max(0.2, worldBox.W)
+		worldBox.H = max(0.2, worldBox.H)
+		textCTM := TranslationMatrix(-worldBox.X, -worldBox.Y).Multiply(mat)
+		deltaParts := make([]string, 0, max(0, len(advances)-1))
+		for ri := 0; ri+1 < len(advances); ri++ {
+			deltaParts = append(deltaParts, ofdNumber(advances[ri]))
+		}
+		alpha := clampAlphaByte(seg.style.fill.alpha * seg.style.fillOpacity * seg.style.opacity)
+		fc := FillColor{Value: firstNonEmpty(seg.style.fill.rgb, "0 0 0")}
+		if alpha < 255 {
+			fc.Alpha = &alpha
+		}
+		weight := 400
+		if seg.style.bold {
+			weight = 700
+		}
+		textObj := &TextObject{
+			Boundary:  editorBoxString(worldBox),
+			CTM:       textCTM.String(),
+			Font:      fontID,
+			Size:      fontSize,
+			Weight:    weight,
+			Italic:    seg.style.italic,
+			FillColor: &fc,
+			TextCode: []TextCode{{
+				X:      ofdNumber(startX),
+				Y:      ofdNumber(baselineY),
+				DeltaX: strings.Join(deltaParts, " "),
+				Value:  escapeOFDText(seg.text),
+			}},
+		}
+		if len(seg.style.clipPaths) > 0 {
+			if clips, err := c.buildClips(seg.style.clipPaths, worldBox); err == nil && clips != nil {
+				textObj.Clips = clips
+			}
+		}
+		c.objects = append(c.objects, GraphicObject{Type: "TextObject", TextObject: textObj})
+		curX = startX + totalW
+	}
+	return nil
+}
+
+// inheritStyle 按SVG演示属性与内联style规则从父级样式推导当前节点样式
+// 入参: node 当前元素, parent 父级样式
+// 返回: svgStyle 当前样式, error 解析错误
+func (c *svgConverter) inheritStyle(node *svgNode, parent svgStyle) (svgStyle, error) {
+	st := parent
+	st.clipPath = ""
+	attrs := mergedSVGStyleAttrs(node)
+	if strings.EqualFold(attrs["display"], "none") || strings.EqualFold(attrs["visibility"], "hidden") {
+		st.hidden = true
+		return st, nil
+	}
+	if v, ok := attrs["color"]; ok && v != "" {
+		if p := parseSVGPaint(v, st.color); !p.none && !p.current && p.rgb != "" {
+			st.color = p.rgb
+		}
+	}
+	if v, ok := attrs["opacity"]; ok && v != "" {
+		st.opacity *= min(1, max(0, parseSVGFloat(v, 1)))
+	}
+	if v, ok := attrs["fill"]; ok && v != "" {
+		st.fill = parseSVGPaint(v, st.color)
+	}
+	if v, ok := attrs["fill-opacity"]; ok && v != "" {
+		st.fillOpacity = min(1, max(0, parseSVGFloat(v, 1)))
+	}
+	if v, ok := attrs["fill-rule"]; ok && v != "" {
+		if strings.EqualFold(v, "evenodd") {
+			st.fillRule = "Even-Odd"
+		} else {
+			st.fillRule = "NonZero"
+		}
+	}
+	if v, ok := attrs["stroke"]; ok && v != "" {
+		st.stroke = parseSVGPaint(v, st.color)
+	}
+	if v, ok := attrs["stroke-opacity"]; ok && v != "" {
+		st.strokeOpacity = min(1, max(0, parseSVGFloat(v, 1)))
+	}
+	if v, ok := attrs["stroke-width"]; ok && v != "" {
+		if w, ok := parseSVGLengthUser(v, c.viewBox.W); ok && w >= 0 {
+			st.strokeWidth = w
+		}
+	}
+	if v, ok := attrs["stroke-linecap"]; ok && v != "" {
+		switch strings.ToLower(v) {
+		case "round":
+			st.lineCap = "Round"
+		case "square":
+			st.lineCap = "Square"
+		default:
+			st.lineCap = "Butt"
+		}
+	}
+	if v, ok := attrs["stroke-linejoin"]; ok && v != "" {
+		switch strings.ToLower(v) {
+		case "round":
+			st.lineJoin = "Round"
+		case "bevel":
+			st.lineJoin = "Bevel"
+		default:
+			st.lineJoin = "Miter"
+		}
+	}
+	if v, ok := attrs["stroke-miterlimit"]; ok && v != "" {
+		if ml := parseSVGFloat(v, 4); ml > 0 {
+			st.miterLimit = ml
+		}
+	}
+	if v, ok := attrs["stroke-dasharray"]; ok && v != "" {
+		if strings.EqualFold(v, "none") {
+			st.dashPattern = nil
+		} else {
+			st.dashPattern = parseSVGFloatList(v)
+		}
+	}
+	if v, ok := attrs["stroke-dashoffset"]; ok && v != "" {
+		st.dashOffset = parseSVGFloat(v, 0)
+	}
+	if v, ok := attrs["font-size"]; ok && v != "" {
+		if sz, ok := parseSVGLengthUser(v, st.fontSize); ok && sz > 0 {
+			st.fontSize = sz
+		}
+	}
+	if v, ok := attrs["font-weight"]; ok && v != "" {
+		low := strings.ToLower(v)
+		if low == "bold" || low == "bolder" {
+			st.bold = true
+		} else if low == "normal" || low == "lighter" {
+			st.bold = false
+		} else if w, err := strconv.Atoi(low); err == nil {
+			st.bold = w >= 600
+		}
+	}
+	if v, ok := attrs["font-style"]; ok && v != "" {
+		low := strings.ToLower(v)
+		st.italic = low == "italic" || low == "oblique"
+	}
+	if v, ok := attrs["text-anchor"]; ok && v != "" {
+		st.textAnchor = strings.ToLower(v)
+	}
+	if v, ok := attrs["dominant-baseline"]; ok && v != "" {
+		st.dominantBaseline = strings.ToLower(v)
+	}
+	if v, ok := attrs["marker-start"]; ok {
+		st.markerStart = parseSVGURLRef(v)
+	}
+	if v, ok := attrs["marker-end"]; ok {
+		st.markerEnd = parseSVGURLRef(v)
+	}
+	if v, ok := attrs["clip-path"]; ok {
+		st.clipPath = parseSVGURLRef(v)
+	}
+	if st.fill.current {
+		st.fill.rgb = st.color
+	}
+	if st.stroke.current {
+		st.stroke.rgb = st.color
+	}
+	return st, nil
 }

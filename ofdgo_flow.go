@@ -321,6 +321,42 @@ type FlowResult struct {
 	CursorY    float64       `json:"cursorY"`
 }
 
+// validFlowAlign 判断对齐关键字是否受流式排版支持
+// 入参: raw 原始对齐文本
+// 返回: bool 是否合法
+func validFlowAlign(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "left", "center", "right", "justify", "distributed":
+		return true
+	default:
+		return false
+	}
+}
+
+// flowHeadingSize 根据标题级别返回默认字号（毫米）
+// 入参: level 标题级别（1至3）
+// 返回: float64 标题默认字号
+func flowHeadingSize(level int) float64 {
+	switch level {
+	case 1:
+		return defaultFlowHeading1Size
+	case 2:
+		return defaultFlowHeading2Size
+	default:
+		return defaultFlowHeading3Size
+	}
+}
+
+// normalizeFlowColor 将十六进制或OFD空格RGB颜色规整为OFD三元组，空值返回fallback
+// 入参: raw 原始颜色文本, fallback 默认颜色
+// 返回: string OFD颜色值
+func normalizeFlowColor(raw, fallback string) string {
+	if normalized, err := normalizeHeaderFooterColor(raw); err == nil && normalized != "" {
+		return normalized
+	}
+	return fallback
+}
+
 // Validate 校验流式排版文档及全部块字段的合法性
 // 返回: error 校验错误
 func (d FlowDocument) Validate() error {
@@ -836,40 +872,4 @@ func (b FlowBlock) validateDepth(depth int) error {
 		}
 	}
 	return nil
-}
-
-// validFlowAlign 判断对齐关键字是否受流式排版支持
-// 入参: raw 原始对齐文本
-// 返回: bool 是否合法
-func validFlowAlign(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "left", "center", "right", "justify", "distributed":
-		return true
-	default:
-		return false
-	}
-}
-
-// flowHeadingSize 根据标题级别返回默认字号（毫米）
-// 入参: level 标题级别（1至3）
-// 返回: float64 标题默认字号
-func flowHeadingSize(level int) float64 {
-	switch level {
-	case 1:
-		return defaultFlowHeading1Size
-	case 2:
-		return defaultFlowHeading2Size
-	default:
-		return defaultFlowHeading3Size
-	}
-}
-
-// normalizeFlowColor 将十六进制或OFD空格RGB颜色规整为OFD三元组，空值返回fallback
-// 入参: raw 原始颜色文本, fallback 默认颜色
-// 返回: string OFD颜色值
-func normalizeFlowColor(raw, fallback string) string {
-	if normalized, err := normalizeHeaderFooterColor(raw); err == nil && normalized != "" {
-		return normalized
-	}
-	return fallback
 }

@@ -4,10 +4,10 @@ go 1.26.0
 
 require (
 	github.com/andybalholm/brotli v1.3.0
-	github.com/emmansun/gmsm v0.45.5
+	github.com/emmansun/gmsm v0.45.6
 	github.com/go-text/typesetting v0.3.5
 	github.com/xiaoqidun/gfxgo v1.0.9
-	github.com/xiaoqidun/guigo v1.1.12-0.20261218122702-e75064d652a5
+	github.com/xiaoqidun/guigo v1.1.12
 	github.com/xiaoqidun/j2kgo v1.0.13
 	github.com/xiaoqidun/jbig2 v1.2.3
 	github.com/xiaoqidun/jxlgo v1.0.3
@@ -21,5 +21,5 @@ require (
 
 require (
 	github.com/ebitengine/purego v0.11.3 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.61.0 // indirect
 )

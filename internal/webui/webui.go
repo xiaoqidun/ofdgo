@@ -2845,6 +2845,9 @@ func colorHexToRGB(raw string) string {
 	colorValue := strings.TrimSpace(raw)
 	if len(colorValue) > 0 && colorValue[0] == '#' {
 		hexStr := colorValue[1:]
+		if len(hexStr) == 3 || len(hexStr) == 4 {
+			hexStr = string([]byte{hexStr[0], hexStr[0], hexStr[1], hexStr[1], hexStr[2], hexStr[2]})
+		}
 		if len(hexStr) == 6 || len(hexStr) == 8 {
 			if rgba, err := hex.DecodeString(hexStr); err == nil && len(rgba) >= 3 {
 				return fmt.Sprintf("%d %d %d", rgba[0], rgba[1], rgba[2])

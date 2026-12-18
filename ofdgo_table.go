@@ -287,6 +287,789 @@ func NewTable(rows, cols int, width float64, format TextFormat) Table {
 	}
 }
 
+// defaultTableStyle 返回新建表格默认样式
+// 返回: TableStyle 默认表格样式
+func defaultTableStyle() TableStyle {
+	return TableStyle{
+		Border:  TableBorder{Style: TableBorderSolid, Width: defaultTableBorderWidth, Color: defaultTableBorderColor},
+		Padding: TablePadding{Top: defaultTablePadV, Right: defaultTablePadH, Bottom: defaultTablePadV, Left: defaultTablePadH},
+		VAlign:  TableVAlignMiddle,
+		Preset:  TablePresetGrid,
+	}
+}
+
+// newEmptyTableCell 创建含空文本锚点的标准单元格
+// 入参: format 默认文字格式
+// 返回: TableCell 初始化单元格
+func newEmptyTableCell(format TextFormat) TableCell {
+	return TableCell{
+		RowSpan: 1,
+		ColSpan: 1,
+		Content: RichText{
+			Runs:   []RichTextRun{{Text: "", Format: format}},
+			Layout: TextLayout{Wrap: true, Align: "left"},
+		},
+	}
+}
+
+// cellSpan 返回单元格规范化的跨行和跨列数
+// 入参: cell 目标单元格
+// 返回: int 跨行数, int 跨列数
+func cellSpan(cell TableCell) (int, int) {
+	return max(1, cell.RowSpan), max(1, cell.ColSpan)
+}
+
+// cellDefaultFormat 返回单元格首片段格式作为新内容继承基线
+// 入参: cell 目标单元格
+// 返回: TextFormat 默认文字格式
+func cellDefaultFormat(cell TableCell) TextFormat {
+	if len(cell.Content.Runs) > 0 {
+		return cell.Content.Runs[0].Format
+	}
+	return TextFormat{Size: 3.704, Color: "0 0 0"}
+}
+
+// cellDefaultLayout 返回单元格生效段落排版作为新单元格继承基线
+// 入参: cell 目标单元格
+// 返回: TextLayout 段落排版配置
+func cellDefaultLayout(cell TableCell) TextLayout {
+	layout := cell.Content.Layout
+	if len(cell.Content.Paragraphs) > 0 {
+		p := cell.Content.Paragraphs[0]
+		if p.Align != "" {
+			layout.Align = p.Align
+		}
+		if p.LineHeight != nil {
+			layout.LineHeight = *p.LineHeight
+		}
+		if p.LetterSpacing != nil {
+			layout.LetterSpacing = *p.LetterSpacing
+		}
+		if p.LeftIndent != nil {
+			layout.LeftIndent = *p.LeftIndent
+		}
+		if p.RightIndent != nil {
+			layout.RightIndent = *p.RightIndent
+		}
+		if p.FirstLineIndent != nil {
+			layout.FirstLineIndent = *p.FirstLineIndent
+		}
+	}
+	layout.Wrap = true
+	if layout.Align == "" {
+		layout.Align = "left"
+	}
+	return layout
+}
+
+// sanitizeTableText 清洗不兼容表格排版控制字符
+// 入参: text 原始文本
+// 返回: string 清洗后文本
+func sanitizeTableText(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.ReplaceAll(text, "\t", " ")
+}
+
+// mergeTableBorder 合并非零边框覆盖字段
+// 入参: base 基准边框, patch 覆盖增量
+// 返回: TableBorder 合并后的边框
+func mergeTableBorder(base, patch TableBorder) TableBorder {
+	if patch.Style != "" {
+		base.Style = patch.Style
+	}
+	if patch.Width > 0 {
+		base.Width = patch.Width
+	}
+	if patch.Color != "" {
+		base.Color = patch.Color
+	}
+	return base
+}
+
+// resolveVisibleTableBorder 为非清除边框补齐缺省线型、线宽和颜色
+// 入参: b 合并后的边框样式
+// 返回: TableBorder 完整可见边框样式
+func resolveVisibleTableBorder(b TableBorder) TableBorder {
+	if b.Style == "" || b.Style == TableBorderNone {
+		b.Style = TableBorderSolid
+	}
+	if b.Width <= 0 {
+		b.Width = defaultTableBorderWidth
+	}
+	if b.Color == "" {
+		b.Color = defaultTableBorderColor
+	}
+	return b
+}
+
+// validTableVAlign 校验垂直对齐枚举值
+// 入参: v 垂直对齐值
+// 返回: bool 是否合法
+func validTableVAlign(v TableVerticalAlign) bool {
+	return v == "" || v == TableVAlignTop || v == TableVAlignMiddle || v == TableVAlignBottom
+}
+
+// validTableBorderScope 校验边框作用范围枚举值
+// 入参: s 边框作用范围
+// 返回: bool 是否合法
+func validTableBorderScope(s TableBorderScope) bool {
+	switch s {
+	case "", TableBorderScopeAll, TableBorderScopeOuter, TableBorderScopeInner, TableBorderScopeTop, TableBorderScopeBottom, TableBorderScopeLeft, TableBorderScopeRight, TableBorderScopeNone, TableBorderScopeThreeLine:
+		return true
+	default:
+		return false
+	}
+}
+
+// validateTableColor 校验表格RGB颜色三元组
+// 入参: value RGB颜色字符串
+// 返回: error 校验失败原因
+func validateTableColor(value string) error {
+	if err := validateRGBAColor(value); err != nil {
+		return fmt.Errorf("table %w", err)
+	}
+	return nil
+}
+
+// validateTableBorder 校验单条边框样式及数值范围
+// 入参: b 边框配置
+// 返回: error 校验失败原因
+func validateTableBorder(b TableBorder) error {
+	switch b.Style {
+	case "", TableBorderNone, TableBorderSolid, TableBorderDashed, TableBorderDotted:
+	default:
+		return fmt.Errorf("invalid table border style %q", b.Style)
+	}
+	if !finite(b.Width) || b.Width < 0 {
+		return fmt.Errorf("invalid table border width")
+	}
+	if b.Color != "" {
+		if err := validateTableColor(b.Color); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateTablePadding 校验单元格四边内边距
+// 入参: p 内边距配置
+// 返回: error 校验失败原因
+func validateTablePadding(p TablePadding) error {
+	if !finite(p.Top) || !finite(p.Right) || !finite(p.Bottom) || !finite(p.Left) || p.Top < 0 || p.Right < 0 || p.Bottom < 0 || p.Left < 0 {
+		return fmt.Errorf("invalid table padding")
+	}
+	return nil
+}
+
+// validateTableStyle 校验表格默认样式
+// 入参: s 表格样式配置
+// 返回: error 校验失败原因
+func validateTableStyle(s TableStyle) error {
+	if err := validateTableBorder(s.Border); err != nil {
+		return err
+	}
+	if err := validateTablePadding(s.Padding); err != nil {
+		return err
+	}
+	if !validTableVAlign(s.VAlign) {
+		return fmt.Errorf("invalid table vertical alignment %q", s.VAlign)
+	}
+	switch s.Preset {
+	case "", TablePresetGrid, TablePresetThreeLine, TablePresetZebra, TablePresetPlain:
+		return nil
+	default:
+		return fmt.Errorf("invalid table preset %q", s.Preset)
+	}
+}
+
+// validateTableCell 校验单个主单元格样式与富文本内容
+// 入参: c 主单元格模型
+// 返回: error 校验失败原因
+func validateTableCell(c TableCell) error {
+	if c.RowSpan < 0 || c.ColSpan < 0 {
+		return fmt.Errorf("negative cell span")
+	}
+	if c.Background != "" {
+		if err := validateTableColor(c.Background); err != nil {
+			return err
+		}
+	}
+	for _, b := range []*TableBorder{c.Borders.Top, c.Borders.Right, c.Borders.Bottom, c.Borders.Left} {
+		if b != nil {
+			if err := validateTableBorder(*b); err != nil {
+				return err
+			}
+		}
+	}
+	if c.Padding != nil {
+		if err := validateTablePadding(*c.Padding); err != nil {
+			return err
+		}
+	}
+	if !validTableVAlign(c.VAlign) {
+		return fmt.Errorf("invalid cell vertical alignment %q", c.VAlign)
+	}
+	return c.Content.Validate()
+}
+
+// tableGridValid 校验表格行列维度与单元格二维网格尺寸一致
+// 入参: t 表格模型
+// 返回: bool 网格维度是否有效
+func tableGridValid(t Table) bool {
+	rows, cols := len(t.Rows), len(t.Columns)
+	if rows == 0 || cols == 0 || len(t.Cells) != rows {
+		return false
+	}
+	for r := range rows {
+		if len(t.Cells[r]) != cols {
+			return false
+		}
+	}
+	return true
+}
+
+// tableMasterCoords 按行优先顺序返回所有主单元格坐标
+// 入参: t 表格模型
+// 返回: []tableMasterCoord 主单元格坐标列表
+func tableMasterCoords(t Table) []tableMasterCoord {
+	if !tableGridValid(t) {
+		return nil
+	}
+	coords := make([]tableMasterCoord, 0, len(t.Rows)*len(t.Columns))
+	for r := range t.Rows {
+		for c := range t.Columns {
+			if !t.Cells[r][c].Covered {
+				coords = append(coords, tableMasterCoord{row: r, col: c})
+			}
+		}
+	}
+	return coords
+}
+
+// buildTableOwnerGrid 构建O(R*C)扁平主单元格坐标映射，用于消除重复回溯扫描
+// 入参: t 表格模型
+// 返回: tableOwnerGrid 扁平主格映射
+func buildTableOwnerGrid(t Table) tableOwnerGrid {
+	if !tableGridValid(t) {
+		return tableOwnerGrid{}
+	}
+	rows, cols := len(t.Rows), len(t.Columns)
+	ownerRow := make([]int, rows*cols)
+	ownerCol := make([]int, rows*cols)
+	for i := range ownerRow {
+		ownerRow[i] = -1
+	}
+	for r := range rows {
+		for c := range cols {
+			cell := t.Cells[r][c]
+			if cell.Covered {
+				continue
+			}
+			rs, cs := cellSpan(cell)
+			for dr := range rs {
+				if r+dr >= rows {
+					break
+				}
+				base := (r + dr) * cols
+				for dc := range cs {
+					if c+dc >= cols {
+						break
+					}
+					ownerRow[base+c+dc], ownerCol[base+c+dc] = r, c
+				}
+			}
+		}
+	}
+	return tableOwnerGrid{rows: rows, cols: cols, row: ownerRow, col: ownerCol}
+}
+
+// tableSliceRows 提取闭区间行构成独立子表，按需前置表头行并保持跨页合并格列跨度、覆盖拓扑与截断高度
+// 入参: t 完整表格, headerRows 表头行索引列表, startRow 起始行, endRow 结束行, rowHeights 整表测量行高，可选
+// 返回: Table 独立分页子表
+func tableSliceRows(t Table, headerRows []int, startRow, endRow int, rowHeights []float64) Table {
+	selected := make([]int, 0, len(headerRows)+endRow-startRow+1)
+	for _, hr := range headerRows {
+		if hr < startRow {
+			selected = append(selected, hr)
+		}
+	}
+	for r := startRow; r <= endRow; r++ {
+		selected = append(selected, r)
+	}
+	cols := len(t.Columns)
+	out := Table{
+		Columns: slices.Clone(t.Columns),
+		Rows:    make([]TableRow, len(selected)),
+		Cells:   make([][]TableCell, len(selected)),
+		Style:   t.Style,
+	}
+	indexOf := make(map[int]int, len(selected))
+	for i, srcRow := range selected {
+		indexOf[srcRow] = i
+		out.Rows[i] = t.Rows[srcRow]
+		out.Cells[i] = make([]TableCell, cols)
+	}
+	owners := buildTableOwnerGrid(t)
+	hasHeights := len(rowHeights) == len(t.Rows)
+	for i, srcRow := range selected {
+		for c := range cols {
+			if out.Cells[i][c].Covered {
+				continue
+			}
+			src := t.Cells[srcRow][c]
+			if !src.Covered {
+				cell := cloneTableCell(src)
+				rs, cs := cellSpan(cell)
+				span := 1
+				for dr := 1; dr < rs; dr++ {
+					if idx, ok := indexOf[srcRow+dr]; ok && idx == i+span {
+						span++
+					} else {
+						break
+					}
+				}
+				if span < rs && hasHeights {
+					for dr := range span {
+						if out.Rows[i+dr].AutoHeight {
+							out.Rows[i+dr].Height = rowHeights[srcRow+dr]
+							out.Rows[i+dr].AutoHeight = false
+						}
+					}
+				}
+				cell.RowSpan, cell.ColSpan = span, cs
+				out.Cells[i][c] = cell
+				for dr := range span {
+					for dc := range cs {
+						if dr == 0 && dc == 0 {
+							continue
+						}
+						if i+dr < len(selected) && c+dc < cols {
+							out.Cells[i+dr][c+dc] = TableCell{Covered: true}
+						}
+					}
+				}
+				continue
+			}
+			or, oc, ok := owners.at(srcRow, c)
+			if !ok {
+				continue
+			}
+			ref := t.Cells[or][oc]
+			origRS, origCS := cellSpan(ref)
+			remRS := 1
+			for dr := 1; srcRow+dr <= or+origRS-1; dr++ {
+				if idx, exists := indexOf[srcRow+dr]; exists && idx == i+remRS {
+					remRS++
+				} else {
+					break
+				}
+			}
+			if remRS < origRS && hasHeights {
+				for dr := range remRS {
+					if out.Rows[i+dr].AutoHeight {
+						out.Rows[i+dr].Height = rowHeights[srcRow+dr]
+						out.Rows[i+dr].AutoHeight = false
+					}
+				}
+			}
+			spanCols := origCS
+			if c != oc || c+spanCols > cols {
+				spanCols = 1
+			}
+			cell := newEmptyTableCell(cellDefaultFormat(ref))
+			cell.RowSpan = remRS
+			cell.ColSpan = spanCols
+			cell.Background = ref.Background
+			cell.VAlign = ref.VAlign
+			cell.Padding = cloneTablePadding(ref.Padding)
+			cell.Borders = cloneTableBorders(ref.Borders)
+			out.Cells[i][c] = cell
+			for dr := range remRS {
+				for dc := range spanCols {
+					if dr == 0 && dc == 0 {
+						continue
+					}
+					if i+dr < len(selected) && c+dc < cols {
+						out.Cells[i+dr][c+dc] = TableCell{Covered: true}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// cloneTableRichText 零反射深拷贝单元格富文本模型
+// 入参: rt 源富文本
+// 返回: RichText 独立副本
+func cloneTableRichText(rt RichText) RichText {
+	out := RichText{
+		AutoWidth: rt.AutoWidth,
+		Runs:      slices.Clone(rt.Runs),
+		Layout:    rt.Layout,
+	}
+	if rt.Paragraphs != nil {
+		out.Paragraphs = make([]RichTextParagraph, len(rt.Paragraphs))
+		for i, p := range rt.Paragraphs {
+			out.Paragraphs[i] = RichTextParagraph{
+				Align:           p.Align,
+				LineHeight:      cloneFloat64Ptr(p.LineHeight),
+				LetterSpacing:   cloneFloat64Ptr(p.LetterSpacing),
+				LeftIndent:      cloneFloat64Ptr(p.LeftIndent),
+				RightIndent:     cloneFloat64Ptr(p.RightIndent),
+				FirstLineIndent: cloneFloat64Ptr(p.FirstLineIndent),
+			}
+		}
+	}
+	return out
+}
+
+// cloneTableBorder 零反射拷贝单条边框指针
+// 入参: b 源边框指针
+// 返回: *TableBorder 独立副本
+func cloneTableBorder(b *TableBorder) *TableBorder {
+	if b == nil {
+		return nil
+	}
+	copied := *b
+	return &copied
+}
+
+// cloneTableBorders 零反射拷贝单元格四边边框覆写
+// 入参: b 源边框集合
+// 返回: TableBorders 独立副本
+func cloneTableBorders(b TableBorders) TableBorders {
+	return TableBorders{
+		Top:    cloneTableBorder(b.Top),
+		Right:  cloneTableBorder(b.Right),
+		Bottom: cloneTableBorder(b.Bottom),
+		Left:   cloneTableBorder(b.Left),
+	}
+}
+
+// cloneTablePadding 零反射拷贝单元格内边距指针
+// 入参: p 源内边距指针
+// 返回: *TablePadding 独立副本
+func cloneTablePadding(p *TablePadding) *TablePadding {
+	if p == nil {
+		return nil
+	}
+	copied := *p
+	return &copied
+}
+
+// cloneTableCell 零反射深拷贝单个表格单元格
+// 入参: c 源单元格
+// 返回: TableCell 独立副本
+func cloneTableCell(c TableCell) TableCell {
+	return TableCell{
+		RowSpan:    c.RowSpan,
+		ColSpan:    c.ColSpan,
+		Covered:    c.Covered,
+		Background: c.Background,
+		Borders:    cloneTableBorders(c.Borders),
+		Padding:    cloneTablePadding(c.Padding),
+		VAlign:     c.VAlign,
+		Content:    cloneTableRichText(c.Content),
+	}
+}
+
+// explicitSharedBorder 裁决相邻两侧显式覆写边框，双方均未覆写时返回nil沿用表格默认边框
+// 入参: a 首侧显式边框, hasA 首侧存在标记, b 次侧显式边框, hasB 次侧存在标记
+// 返回: *TableBorder 裁决后的显式边框副本
+func explicitSharedBorder(a *TableBorder, hasA bool, b *TableBorder, hasB bool) *TableBorder {
+	if a == nil && b == nil {
+		return nil
+	}
+	if a != nil && b == nil {
+		return cloneTableBorder(a)
+	}
+	if b != nil && a == nil {
+		return cloneTableBorder(b)
+	}
+	picked := pickSharedBorder(*a, true, hasA, *b, true, hasB)
+	return &picked
+}
+
+// applyTableCellClip 为固定行高溢出图元附加单元格内框裁剪区
+// 入参: obj 待裁剪图元指针, clipBox 裁剪矩形（W或H<=0时使用零面积路径裁剪）
+func applyTableCellClip(obj *GraphicObject, clipBox Box) {
+	var rawBoundary string
+	switch obj.Type {
+	case "TextObject":
+		if obj.TextObject == nil {
+			return
+		}
+		rawBoundary = obj.TextObject.Boundary
+	case "PathObject":
+		if obj.PathObject == nil {
+			return
+		}
+		rawBoundary = obj.PathObject.Boundary
+	default:
+		return
+	}
+	objBox, err := ParseBox(rawBoundary)
+	if err != nil {
+		return
+	}
+	local := Box{X: clipBox.X - objBox.X, Y: clipBox.Y - objBox.Y, W: clipBox.W, H: clipBox.H}
+	bound := local
+	abbr := fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(local.W), ofdNumber(local.W), ofdNumber(local.H), ofdNumber(local.H))
+	if local.W <= 0 || local.H <= 0 {
+		bound = Box{X: local.X, Y: local.Y, W: max(local.W, 1e-3), H: max(local.H, 1e-3)}
+		abbr = "M 0 0 L 0 0 C"
+	}
+	clip := &Clips{
+		Clip: []Clip{{
+			Area: []ClipArea{{
+				Path: []PathObject{{
+					Boundary:        editorBoxString(bound),
+					AbbreviatedData: abbr,
+				}},
+			}},
+		}},
+	}
+	if obj.TextObject != nil {
+		obj.TextObject.Clips = clip
+	} else if obj.PathObject != nil {
+		obj.PathObject.Clips = clip
+	}
+}
+
+// buildTableBorderObjects 按共享边去重裁决并合并共线线段生成标准OFD边框路径
+// 入参: table 表格模型, colOffsets 列累积偏移坐标, rowOffsets 行累积偏移坐标
+// 返回: []GraphicObject 边框路径图元列表, Box 边框整体外接矩形
+func buildTableBorderObjects(table Table, colOffsets, rowOffsets []float64) ([]GraphicObject, Box) {
+	rows, cols := len(table.Rows), len(table.Columns)
+	owners := buildTableOwnerGrid(table)
+	hEdges := make([]TableBorder, (rows+1)*cols)
+	vStride := cols + 1
+	vEdges := make([]TableBorder, rows*vStride)
+	def := table.effectiveDefaultBorder()
+	resolve := func(explicit *TableBorder) (TableBorder, bool) {
+		if explicit != nil {
+			b := *explicit
+			if b.Style == "" {
+				b.Style = TableBorderSolid
+			}
+			if b.Style != TableBorderNone {
+				if b.Width <= 0 {
+					b.Width = def.Width
+				}
+				if b.Width <= 0 {
+					b.Width = defaultTableBorderWidth
+				}
+				if b.Color == "" {
+					b.Color = def.Color
+				}
+				if b.Color == "" {
+					b.Color = defaultTableBorderColor
+				}
+			}
+			return b, true
+		}
+		return def, false
+	}
+	for r := range rows + 1 {
+		rowBase := r * cols
+		for c := range cols {
+			if r > 0 && r < rows {
+				or1, oc1, ok1 := owners.at(r-1, c)
+				or2, oc2, ok2 := owners.at(r, c)
+				if ok1 && ok2 && or1 == or2 && oc1 == oc2 {
+					continue
+				}
+			}
+			var topB, botB TableBorder
+			var topExp, botExp, hasTop, hasBot bool
+			if r > 0 {
+				if or, oc, ok := owners.at(r-1, c); ok {
+					topB, topExp = resolve(table.Cells[or][oc].Borders.Bottom)
+					hasTop = true
+				}
+			}
+			if r < rows {
+				if or, oc, ok := owners.at(r, c); ok {
+					botB, botExp = resolve(table.Cells[or][oc].Borders.Top)
+					hasBot = true
+				}
+			}
+			hEdges[rowBase+c] = pickSharedBorder(topB, topExp, hasTop, botB, botExp, hasBot)
+		}
+	}
+	for r := range rows {
+		rowBase := r * vStride
+		for c := range cols + 1 {
+			if c > 0 && c < cols {
+				or1, oc1, ok1 := owners.at(r, c-1)
+				or2, oc2, ok2 := owners.at(r, c)
+				if ok1 && ok2 && or1 == or2 && oc1 == oc2 {
+					continue
+				}
+			}
+			var leftB, rightB TableBorder
+			var leftExp, rightExp, hasLeft, hasRight bool
+			if c > 0 {
+				if or, oc, ok := owners.at(r, c-1); ok {
+					leftB, leftExp = resolve(table.Cells[or][oc].Borders.Right)
+					hasLeft = true
+				}
+			}
+			if c < cols {
+				if or, oc, ok := owners.at(r, c); ok {
+					rightB, rightExp = resolve(table.Cells[or][oc].Borders.Left)
+					hasRight = true
+				}
+			}
+			vEdges[rowBase+c] = pickSharedBorder(leftB, leftExp, hasLeft, rightB, rightExp, hasRight)
+		}
+	}
+	visibleBorder := func(b TableBorder) bool {
+		return b.Style != "" && b.Style != TableBorderNone && b.Width > 0
+	}
+	var objects []GraphicObject
+	var bounds Box
+	hasBounds := false
+	addLine := func(x1, y1, x2, y2 float64, b TableBorder) {
+		if !visibleBorder(b) {
+			return
+		}
+		half := b.Width / 2
+		minX, maxX := min(x1, x2), max(x1, x2)
+		minY, maxY := min(y1, y2), max(y1, y2)
+		box := Box{X: minX - half, Y: minY - half, W: maxX - minX + b.Width, H: maxY - minY + b.Width}
+		fill, stroke := false, true
+		path := &PathObject{
+			Boundary:        editorBoxString(box),
+			Fill:            &fill,
+			Stroke:          &stroke,
+			LineWidth:       b.Width,
+			LineWidthSet:    true,
+			Cap:             "Butt",
+			StrokeColor:     strokeColorFromString(b.Color),
+			AbbreviatedData: fmt.Sprintf("M %s %s L %s %s", ofdNumber(x1-box.X), ofdNumber(y1-box.Y), ofdNumber(x2-box.X), ofdNumber(y2-box.Y)),
+		}
+		switch b.Style {
+		case TableBorderDashed:
+			path.DashPattern = fmt.Sprintf("%s %s", ofdNumber(max(0.8, b.Width*3.2)), ofdNumber(max(0.6, b.Width*2.2)))
+			path.DashPatternSet = true
+		case TableBorderDotted:
+			path.DashPattern = fmt.Sprintf("%s %s", ofdNumber(max(0.35, b.Width)), ofdNumber(max(0.5, b.Width*1.8)))
+			path.DashPatternSet = true
+		}
+		objects = append(objects, GraphicObject{Type: "PathObject", PathObject: path})
+		if !hasBounds {
+			bounds, hasBounds = box, true
+		} else {
+			bounds = richUnion(bounds, box)
+		}
+	}
+	crossWidthV := func(r, c int) float64 {
+		var w float64
+		if r > 0 && visibleBorder(vEdges[(r-1)*vStride+c]) {
+			w = max(w, vEdges[(r-1)*vStride+c].Width)
+		}
+		if r < rows && visibleBorder(vEdges[r*vStride+c]) {
+			w = max(w, vEdges[r*vStride+c].Width)
+		}
+		return w / 2
+	}
+	for r := range rows + 1 {
+		y := rowOffsets[r]
+		rowBase := r * cols
+		for c := 0; c < cols; {
+			b := hEdges[rowBase+c]
+			if !visibleBorder(b) {
+				c++
+				continue
+			}
+			end := c + 1
+			for end < cols && hEdges[rowBase+end] == b {
+				end++
+			}
+			x1 := colOffsets[c]
+			if c == 0 || !visibleBorder(hEdges[rowBase+c-1]) {
+				x1 -= crossWidthV(r, c)
+			}
+			x2 := colOffsets[end]
+			if end == cols || !visibleBorder(hEdges[rowBase+end]) {
+				x2 += crossWidthV(r, end)
+			}
+			addLine(x1, y, x2, y, b)
+			c = end
+		}
+	}
+	for c := range cols + 1 {
+		x := colOffsets[c]
+		for r := 0; r < rows; {
+			b := vEdges[r*vStride+c]
+			if !visibleBorder(b) {
+				r++
+				continue
+			}
+			end := r + 1
+			for end < rows && vEdges[end*vStride+c] == b {
+				end++
+			}
+			addLine(x, rowOffsets[r], x, rowOffsets[end], b)
+			r = end
+		}
+	}
+	return objects, bounds
+}
+
+// pickSharedBorder 裁决相邻单元格共享边的最终样式
+// 入参: a 首侧边框, aExp 首侧是否显式设置, hasA 首侧是否存在, b 次侧边框, bExp 次侧是否显式设置, hasB 次侧是否存在
+// 返回: TableBorder 胜出边框样式
+func pickSharedBorder(a TableBorder, aExp, hasA bool, b TableBorder, bExp, hasB bool) TableBorder {
+	if !hasA {
+		return b
+	}
+	if !hasB {
+		return a
+	}
+	if aExp && !bExp {
+		return a
+	}
+	if bExp && !aExp {
+		return b
+	}
+	if a.Style == TableBorderNone && b.Style != TableBorderNone {
+		return b
+	}
+	if b.Style == TableBorderNone && a.Style != TableBorderNone {
+		return a
+	}
+	if b.Width > a.Width+1e-6 {
+		return b
+	}
+	if a.Width > b.Width+1e-6 {
+		return a
+	}
+	if borderStyleRank(b.Style) > borderStyleRank(a.Style) {
+		return b
+	}
+	return a
+}
+
+// borderStyleRank 返回边框线型冲突裁决权重
+// 入参: style 边框线型
+// 返回: int 裁决权重
+func borderStyleRank(style TableBorderStyle) int {
+	switch style {
+	case TableBorderSolid:
+		return 3
+	case TableBorderDashed:
+		return 2
+	case TableBorderDotted:
+		return 1
+	default:
+		return 0
+	}
+}
+
 // Clone 返回表格模型的零反射独立深拷贝
 // 返回: Table 独立副本
 func (t Table) Clone() Table {
@@ -1307,303 +2090,6 @@ func (t *Table) ApplyPreset(preset TablePreset, header bool) error {
 	return nil
 }
 
-// defaultTableStyle 返回新建表格默认样式
-// 返回: TableStyle 默认表格样式
-func defaultTableStyle() TableStyle {
-	return TableStyle{
-		Border:  TableBorder{Style: TableBorderSolid, Width: defaultTableBorderWidth, Color: defaultTableBorderColor},
-		Padding: TablePadding{Top: defaultTablePadV, Right: defaultTablePadH, Bottom: defaultTablePadV, Left: defaultTablePadH},
-		VAlign:  TableVAlignMiddle,
-		Preset:  TablePresetGrid,
-	}
-}
-
-// newEmptyTableCell 创建含空文本锚点的标准单元格
-// 入参: format 默认文字格式
-// 返回: TableCell 初始化单元格
-func newEmptyTableCell(format TextFormat) TableCell {
-	return TableCell{
-		RowSpan: 1,
-		ColSpan: 1,
-		Content: RichText{
-			Runs:   []RichTextRun{{Text: "", Format: format}},
-			Layout: TextLayout{Wrap: true, Align: "left"},
-		},
-	}
-}
-
-// cellSpan 返回单元格规范化的跨行和跨列数
-// 入参: cell 目标单元格
-// 返回: int 跨行数, int 跨列数
-func cellSpan(cell TableCell) (int, int) {
-	return max(1, cell.RowSpan), max(1, cell.ColSpan)
-}
-
-// cellDefaultFormat 返回单元格首片段格式作为新内容继承基线
-// 入参: cell 目标单元格
-// 返回: TextFormat 默认文字格式
-func cellDefaultFormat(cell TableCell) TextFormat {
-	if len(cell.Content.Runs) > 0 {
-		return cell.Content.Runs[0].Format
-	}
-	return TextFormat{Size: 3.704, Color: "0 0 0"}
-}
-
-// cellDefaultLayout 返回单元格生效段落排版作为新单元格继承基线
-// 入参: cell 目标单元格
-// 返回: TextLayout 段落排版配置
-func cellDefaultLayout(cell TableCell) TextLayout {
-	layout := cell.Content.Layout
-	if len(cell.Content.Paragraphs) > 0 {
-		p := cell.Content.Paragraphs[0]
-		if p.Align != "" {
-			layout.Align = p.Align
-		}
-		if p.LineHeight != nil {
-			layout.LineHeight = *p.LineHeight
-		}
-		if p.LetterSpacing != nil {
-			layout.LetterSpacing = *p.LetterSpacing
-		}
-		if p.LeftIndent != nil {
-			layout.LeftIndent = *p.LeftIndent
-		}
-		if p.RightIndent != nil {
-			layout.RightIndent = *p.RightIndent
-		}
-		if p.FirstLineIndent != nil {
-			layout.FirstLineIndent = *p.FirstLineIndent
-		}
-	}
-	layout.Wrap = true
-	if layout.Align == "" {
-		layout.Align = "left"
-	}
-	return layout
-}
-
-// sanitizeTableText 清洗不兼容表格排版控制字符
-// 入参: text 原始文本
-// 返回: string 清洗后文本
-func sanitizeTableText(text string) string {
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
-	return strings.ReplaceAll(text, "\t", " ")
-}
-
-// mergeTableBorder 合并非零边框覆盖字段
-// 入参: base 基准边框, patch 覆盖增量
-// 返回: TableBorder 合并后的边框
-func mergeTableBorder(base, patch TableBorder) TableBorder {
-	if patch.Style != "" {
-		base.Style = patch.Style
-	}
-	if patch.Width > 0 {
-		base.Width = patch.Width
-	}
-	if patch.Color != "" {
-		base.Color = patch.Color
-	}
-	return base
-}
-
-// resolveVisibleTableBorder 为非清除边框补齐缺省线型、线宽和颜色
-// 入参: b 合并后的边框样式
-// 返回: TableBorder 完整可见边框样式
-func resolveVisibleTableBorder(b TableBorder) TableBorder {
-	if b.Style == "" || b.Style == TableBorderNone {
-		b.Style = TableBorderSolid
-	}
-	if b.Width <= 0 {
-		b.Width = defaultTableBorderWidth
-	}
-	if b.Color == "" {
-		b.Color = defaultTableBorderColor
-	}
-	return b
-}
-
-// validTableVAlign 校验垂直对齐枚举值
-// 入参: v 垂直对齐值
-// 返回: bool 是否合法
-func validTableVAlign(v TableVerticalAlign) bool {
-	return v == "" || v == TableVAlignTop || v == TableVAlignMiddle || v == TableVAlignBottom
-}
-
-// validTableBorderScope 校验边框作用范围枚举值
-// 入参: s 边框作用范围
-// 返回: bool 是否合法
-func validTableBorderScope(s TableBorderScope) bool {
-	switch s {
-	case "", TableBorderScopeAll, TableBorderScopeOuter, TableBorderScopeInner, TableBorderScopeTop, TableBorderScopeBottom, TableBorderScopeLeft, TableBorderScopeRight, TableBorderScopeNone, TableBorderScopeThreeLine:
-		return true
-	default:
-		return false
-	}
-}
-
-// validateTableColor 校验表格RGB颜色三元组
-// 入参: value RGB颜色字符串
-// 返回: error 校验失败原因
-func validateTableColor(value string) error {
-	if err := validateRGBAColor(value); err != nil {
-		return fmt.Errorf("table %w", err)
-	}
-	return nil
-}
-
-// validateTableBorder 校验单条边框样式及数值范围
-// 入参: b 边框配置
-// 返回: error 校验失败原因
-func validateTableBorder(b TableBorder) error {
-	switch b.Style {
-	case "", TableBorderNone, TableBorderSolid, TableBorderDashed, TableBorderDotted:
-	default:
-		return fmt.Errorf("invalid table border style %q", b.Style)
-	}
-	if !finite(b.Width) || b.Width < 0 {
-		return fmt.Errorf("invalid table border width")
-	}
-	if b.Color != "" {
-		if err := validateTableColor(b.Color); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// validateTablePadding 校验单元格四边内边距
-// 入参: p 内边距配置
-// 返回: error 校验失败原因
-func validateTablePadding(p TablePadding) error {
-	if !finite(p.Top) || !finite(p.Right) || !finite(p.Bottom) || !finite(p.Left) || p.Top < 0 || p.Right < 0 || p.Bottom < 0 || p.Left < 0 {
-		return fmt.Errorf("invalid table padding")
-	}
-	return nil
-}
-
-// validateTableStyle 校验表格默认样式
-// 入参: s 表格样式配置
-// 返回: error 校验失败原因
-func validateTableStyle(s TableStyle) error {
-	if err := validateTableBorder(s.Border); err != nil {
-		return err
-	}
-	if err := validateTablePadding(s.Padding); err != nil {
-		return err
-	}
-	if !validTableVAlign(s.VAlign) {
-		return fmt.Errorf("invalid table vertical alignment %q", s.VAlign)
-	}
-	switch s.Preset {
-	case "", TablePresetGrid, TablePresetThreeLine, TablePresetZebra, TablePresetPlain:
-		return nil
-	default:
-		return fmt.Errorf("invalid table preset %q", s.Preset)
-	}
-}
-
-// validateTableCell 校验单个主单元格样式与富文本内容
-// 入参: c 主单元格模型
-// 返回: error 校验失败原因
-func validateTableCell(c TableCell) error {
-	if c.RowSpan < 0 || c.ColSpan < 0 {
-		return fmt.Errorf("negative cell span")
-	}
-	if c.Background != "" {
-		if err := validateTableColor(c.Background); err != nil {
-			return err
-		}
-	}
-	for _, b := range []*TableBorder{c.Borders.Top, c.Borders.Right, c.Borders.Bottom, c.Borders.Left} {
-		if b != nil {
-			if err := validateTableBorder(*b); err != nil {
-				return err
-			}
-		}
-	}
-	if c.Padding != nil {
-		if err := validateTablePadding(*c.Padding); err != nil {
-			return err
-		}
-	}
-	if !validTableVAlign(c.VAlign) {
-		return fmt.Errorf("invalid cell vertical alignment %q", c.VAlign)
-	}
-	return c.Content.Validate()
-}
-
-// tableGridValid 校验表格行列维度与单元格二维网格尺寸一致
-// 入参: t 表格模型
-// 返回: bool 网格维度是否有效
-func tableGridValid(t Table) bool {
-	rows, cols := len(t.Rows), len(t.Columns)
-	if rows == 0 || cols == 0 || len(t.Cells) != rows {
-		return false
-	}
-	for r := range rows {
-		if len(t.Cells[r]) != cols {
-			return false
-		}
-	}
-	return true
-}
-
-// tableMasterCoords 按行优先顺序返回所有主单元格坐标
-// 入参: t 表格模型
-// 返回: []tableMasterCoord 主单元格坐标列表
-func tableMasterCoords(t Table) []tableMasterCoord {
-	if !tableGridValid(t) {
-		return nil
-	}
-	coords := make([]tableMasterCoord, 0, len(t.Rows)*len(t.Columns))
-	for r := range t.Rows {
-		for c := range t.Columns {
-			if !t.Cells[r][c].Covered {
-				coords = append(coords, tableMasterCoord{row: r, col: c})
-			}
-		}
-	}
-	return coords
-}
-
-// buildTableOwnerGrid 构建O(R*C)扁平主单元格坐标映射，用于消除重复回溯扫描
-// 入参: t 表格模型
-// 返回: tableOwnerGrid 扁平主格映射
-func buildTableOwnerGrid(t Table) tableOwnerGrid {
-	if !tableGridValid(t) {
-		return tableOwnerGrid{}
-	}
-	rows, cols := len(t.Rows), len(t.Columns)
-	ownerRow := make([]int, rows*cols)
-	ownerCol := make([]int, rows*cols)
-	for i := range ownerRow {
-		ownerRow[i] = -1
-	}
-	for r := range rows {
-		for c := range cols {
-			cell := t.Cells[r][c]
-			if cell.Covered {
-				continue
-			}
-			rs, cs := cellSpan(cell)
-			for dr := range rs {
-				if r+dr >= rows {
-					break
-				}
-				base := (r + dr) * cols
-				for dc := range cs {
-					if c+dc >= cols {
-						break
-					}
-					ownerRow[base+c+dc], ownerCol[base+c+dc] = r, c
-				}
-			}
-		}
-	}
-	return tableOwnerGrid{rows: rows, cols: cols, row: ownerRow, col: ownerCol}
-}
-
 // at 查询指定网格坐标所属的主单元格坐标
 // 入参: r 行索引, c 列索引
 // 返回: int 主格行索引, int 主格列索引, bool 是否有效
@@ -1617,197 +2103,6 @@ func (g tableOwnerGrid) at(r, c int) (int, int, bool) {
 		return 0, 0, false
 	}
 	return or, g.col[idx], true
-}
-
-// tableSliceRows 提取闭区间行构成独立子表，按需前置表头行并保持跨页合并格列跨度、覆盖拓扑与截断高度
-// 入参: t 完整表格, headerRows 表头行索引列表, startRow 起始行, endRow 结束行, rowHeights 整表测量行高，可选
-// 返回: Table 独立分页子表
-func tableSliceRows(t Table, headerRows []int, startRow, endRow int, rowHeights []float64) Table {
-	selected := make([]int, 0, len(headerRows)+endRow-startRow+1)
-	for _, hr := range headerRows {
-		if hr < startRow {
-			selected = append(selected, hr)
-		}
-	}
-	for r := startRow; r <= endRow; r++ {
-		selected = append(selected, r)
-	}
-	cols := len(t.Columns)
-	out := Table{
-		Columns: slices.Clone(t.Columns),
-		Rows:    make([]TableRow, len(selected)),
-		Cells:   make([][]TableCell, len(selected)),
-		Style:   t.Style,
-	}
-	indexOf := make(map[int]int, len(selected))
-	for i, srcRow := range selected {
-		indexOf[srcRow] = i
-		out.Rows[i] = t.Rows[srcRow]
-		out.Cells[i] = make([]TableCell, cols)
-	}
-	owners := buildTableOwnerGrid(t)
-	hasHeights := len(rowHeights) == len(t.Rows)
-	for i, srcRow := range selected {
-		for c := range cols {
-			if out.Cells[i][c].Covered {
-				continue
-			}
-			src := t.Cells[srcRow][c]
-			if !src.Covered {
-				cell := cloneTableCell(src)
-				rs, cs := cellSpan(cell)
-				span := 1
-				for dr := 1; dr < rs; dr++ {
-					if idx, ok := indexOf[srcRow+dr]; ok && idx == i+span {
-						span++
-					} else {
-						break
-					}
-				}
-				if span < rs && hasHeights {
-					for dr := range span {
-						if out.Rows[i+dr].AutoHeight {
-							out.Rows[i+dr].Height = rowHeights[srcRow+dr]
-							out.Rows[i+dr].AutoHeight = false
-						}
-					}
-				}
-				cell.RowSpan, cell.ColSpan = span, cs
-				out.Cells[i][c] = cell
-				for dr := range span {
-					for dc := range cs {
-						if dr == 0 && dc == 0 {
-							continue
-						}
-						if i+dr < len(selected) && c+dc < cols {
-							out.Cells[i+dr][c+dc] = TableCell{Covered: true}
-						}
-					}
-				}
-				continue
-			}
-			or, oc, ok := owners.at(srcRow, c)
-			if !ok {
-				continue
-			}
-			ref := t.Cells[or][oc]
-			origRS, origCS := cellSpan(ref)
-			remRS := 1
-			for dr := 1; srcRow+dr <= or+origRS-1; dr++ {
-				if idx, exists := indexOf[srcRow+dr]; exists && idx == i+remRS {
-					remRS++
-				} else {
-					break
-				}
-			}
-			if remRS < origRS && hasHeights {
-				for dr := range remRS {
-					if out.Rows[i+dr].AutoHeight {
-						out.Rows[i+dr].Height = rowHeights[srcRow+dr]
-						out.Rows[i+dr].AutoHeight = false
-					}
-				}
-			}
-			spanCols := origCS
-			if c != oc || c+spanCols > cols {
-				spanCols = 1
-			}
-			cell := newEmptyTableCell(cellDefaultFormat(ref))
-			cell.RowSpan = remRS
-			cell.ColSpan = spanCols
-			cell.Background = ref.Background
-			cell.VAlign = ref.VAlign
-			cell.Padding = cloneTablePadding(ref.Padding)
-			cell.Borders = cloneTableBorders(ref.Borders)
-			out.Cells[i][c] = cell
-			for dr := range remRS {
-				for dc := range spanCols {
-					if dr == 0 && dc == 0 {
-						continue
-					}
-					if i+dr < len(selected) && c+dc < cols {
-						out.Cells[i+dr][c+dc] = TableCell{Covered: true}
-					}
-				}
-			}
-		}
-	}
-	return out
-}
-
-// cloneTableRichText 零反射深拷贝单元格富文本模型
-// 入参: rt 源富文本
-// 返回: RichText 独立副本
-func cloneTableRichText(rt RichText) RichText {
-	out := RichText{
-		AutoWidth: rt.AutoWidth,
-		Runs:      slices.Clone(rt.Runs),
-		Layout:    rt.Layout,
-	}
-	if rt.Paragraphs != nil {
-		out.Paragraphs = make([]RichTextParagraph, len(rt.Paragraphs))
-		for i, p := range rt.Paragraphs {
-			out.Paragraphs[i] = RichTextParagraph{
-				Align:           p.Align,
-				LineHeight:      cloneFloat64Ptr(p.LineHeight),
-				LetterSpacing:   cloneFloat64Ptr(p.LetterSpacing),
-				LeftIndent:      cloneFloat64Ptr(p.LeftIndent),
-				RightIndent:     cloneFloat64Ptr(p.RightIndent),
-				FirstLineIndent: cloneFloat64Ptr(p.FirstLineIndent),
-			}
-		}
-	}
-	return out
-}
-
-// cloneTableBorder 零反射拷贝单条边框指针
-// 入参: b 源边框指针
-// 返回: *TableBorder 独立副本
-func cloneTableBorder(b *TableBorder) *TableBorder {
-	if b == nil {
-		return nil
-	}
-	copied := *b
-	return &copied
-}
-
-// cloneTableBorders 零反射拷贝单元格四边边框覆写
-// 入参: b 源边框集合
-// 返回: TableBorders 独立副本
-func cloneTableBorders(b TableBorders) TableBorders {
-	return TableBorders{
-		Top:    cloneTableBorder(b.Top),
-		Right:  cloneTableBorder(b.Right),
-		Bottom: cloneTableBorder(b.Bottom),
-		Left:   cloneTableBorder(b.Left),
-	}
-}
-
-// cloneTablePadding 零反射拷贝单元格内边距指针
-// 入参: p 源内边距指针
-// 返回: *TablePadding 独立副本
-func cloneTablePadding(p *TablePadding) *TablePadding {
-	if p == nil {
-		return nil
-	}
-	copied := *p
-	return &copied
-}
-
-// cloneTableCell 零反射深拷贝单个表格单元格
-// 入参: c 源单元格
-// 返回: TableCell 独立副本
-func cloneTableCell(c TableCell) TableCell {
-	return TableCell{
-		RowSpan:    c.RowSpan,
-		ColSpan:    c.ColSpan,
-		Covered:    c.Covered,
-		Background: c.Background,
-		Borders:    cloneTableBorders(c.Borders),
-		Padding:    cloneTablePadding(c.Padding),
-		VAlign:     c.VAlign,
-		Content:    cloneTableRichText(c.Content),
-	}
 }
 
 // applyBorderScope 按范围设置选区边框，清除边时同步清理相邻单元格的对侧共享边
@@ -2276,23 +2571,6 @@ func (t Table) sampleColCell(owners tableOwnerGrid, row, index, refCol int) (Tab
 		return cell, or
 	}
 	return t.sampleCell(row, refCol), -1
-}
-
-// explicitSharedBorder 裁决相邻两侧显式覆写边框，双方均未覆写时返回nil沿用表格默认边框
-// 入参: a 首侧显式边框, hasA 首侧存在标记, b 次侧显式边框, hasB 次侧存在标记
-// 返回: *TableBorder 裁决后的显式边框副本
-func explicitSharedBorder(a *TableBorder, hasA bool, b *TableBorder, hasB bool) *TableBorder {
-	if a == nil && b == nil {
-		return nil
-	}
-	if a != nil && b == nil {
-		return cloneTableBorder(a)
-	}
-	if b != nil && a == nil {
-		return cloneTableBorder(b)
-	}
-	picked := pickSharedBorder(*a, true, hasA, *b, true, hasB)
-	return &picked
 }
 
 // sampleRowHorizontalBorder 提取相邻两行在指定列处的显式共享水平边框
@@ -2843,282 +3121,4 @@ func (e *Editor) layoutTable(table Table) (tableLayoutResult, error) {
 		bounds:  bounds,
 		anchors: anchors,
 	}, nil
-}
-
-// applyTableCellClip 为固定行高溢出图元附加单元格内框裁剪区
-// 入参: obj 待裁剪图元指针, clipBox 裁剪矩形（W或H<=0时使用零面积路径裁剪）
-func applyTableCellClip(obj *GraphicObject, clipBox Box) {
-	var rawBoundary string
-	switch obj.Type {
-	case "TextObject":
-		if obj.TextObject == nil {
-			return
-		}
-		rawBoundary = obj.TextObject.Boundary
-	case "PathObject":
-		if obj.PathObject == nil {
-			return
-		}
-		rawBoundary = obj.PathObject.Boundary
-	default:
-		return
-	}
-	objBox, err := ParseBox(rawBoundary)
-	if err != nil {
-		return
-	}
-	local := Box{X: clipBox.X - objBox.X, Y: clipBox.Y - objBox.Y, W: clipBox.W, H: clipBox.H}
-	bound := local
-	abbr := fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(local.W), ofdNumber(local.W), ofdNumber(local.H), ofdNumber(local.H))
-	if local.W <= 0 || local.H <= 0 {
-		bound = Box{X: local.X, Y: local.Y, W: max(local.W, 1e-3), H: max(local.H, 1e-3)}
-		abbr = "M 0 0 L 0 0 C"
-	}
-	clip := &Clips{
-		Clip: []Clip{{
-			Area: []ClipArea{{
-				Path: []PathObject{{
-					Boundary:        editorBoxString(bound),
-					AbbreviatedData: abbr,
-				}},
-			}},
-		}},
-	}
-	if obj.TextObject != nil {
-		obj.TextObject.Clips = clip
-	} else if obj.PathObject != nil {
-		obj.PathObject.Clips = clip
-	}
-}
-
-// buildTableBorderObjects 按共享边去重裁决并合并共线线段生成标准OFD边框路径
-// 入参: table 表格模型, colOffsets 列累积偏移坐标, rowOffsets 行累积偏移坐标
-// 返回: []GraphicObject 边框路径图元列表, Box 边框整体外接矩形
-func buildTableBorderObjects(table Table, colOffsets, rowOffsets []float64) ([]GraphicObject, Box) {
-	rows, cols := len(table.Rows), len(table.Columns)
-	owners := buildTableOwnerGrid(table)
-	hEdges := make([]TableBorder, (rows+1)*cols)
-	vStride := cols + 1
-	vEdges := make([]TableBorder, rows*vStride)
-	def := table.effectiveDefaultBorder()
-	resolve := func(explicit *TableBorder) (TableBorder, bool) {
-		if explicit != nil {
-			b := *explicit
-			if b.Style == "" {
-				b.Style = TableBorderSolid
-			}
-			if b.Style != TableBorderNone {
-				if b.Width <= 0 {
-					b.Width = def.Width
-				}
-				if b.Width <= 0 {
-					b.Width = defaultTableBorderWidth
-				}
-				if b.Color == "" {
-					b.Color = def.Color
-				}
-				if b.Color == "" {
-					b.Color = defaultTableBorderColor
-				}
-			}
-			return b, true
-		}
-		return def, false
-	}
-	for r := range rows + 1 {
-		rowBase := r * cols
-		for c := range cols {
-			if r > 0 && r < rows {
-				or1, oc1, ok1 := owners.at(r-1, c)
-				or2, oc2, ok2 := owners.at(r, c)
-				if ok1 && ok2 && or1 == or2 && oc1 == oc2 {
-					continue
-				}
-			}
-			var topB, botB TableBorder
-			var topExp, botExp, hasTop, hasBot bool
-			if r > 0 {
-				if or, oc, ok := owners.at(r-1, c); ok {
-					topB, topExp = resolve(table.Cells[or][oc].Borders.Bottom)
-					hasTop = true
-				}
-			}
-			if r < rows {
-				if or, oc, ok := owners.at(r, c); ok {
-					botB, botExp = resolve(table.Cells[or][oc].Borders.Top)
-					hasBot = true
-				}
-			}
-			hEdges[rowBase+c] = pickSharedBorder(topB, topExp, hasTop, botB, botExp, hasBot)
-		}
-	}
-	for r := range rows {
-		rowBase := r * vStride
-		for c := range cols + 1 {
-			if c > 0 && c < cols {
-				or1, oc1, ok1 := owners.at(r, c-1)
-				or2, oc2, ok2 := owners.at(r, c)
-				if ok1 && ok2 && or1 == or2 && oc1 == oc2 {
-					continue
-				}
-			}
-			var leftB, rightB TableBorder
-			var leftExp, rightExp, hasLeft, hasRight bool
-			if c > 0 {
-				if or, oc, ok := owners.at(r, c-1); ok {
-					leftB, leftExp = resolve(table.Cells[or][oc].Borders.Right)
-					hasLeft = true
-				}
-			}
-			if c < cols {
-				if or, oc, ok := owners.at(r, c); ok {
-					rightB, rightExp = resolve(table.Cells[or][oc].Borders.Left)
-					hasRight = true
-				}
-			}
-			vEdges[rowBase+c] = pickSharedBorder(leftB, leftExp, hasLeft, rightB, rightExp, hasRight)
-		}
-	}
-	visibleBorder := func(b TableBorder) bool {
-		return b.Style != "" && b.Style != TableBorderNone && b.Width > 0
-	}
-	var objects []GraphicObject
-	var bounds Box
-	hasBounds := false
-	addLine := func(x1, y1, x2, y2 float64, b TableBorder) {
-		if !visibleBorder(b) {
-			return
-		}
-		half := b.Width / 2
-		minX, maxX := min(x1, x2), max(x1, x2)
-		minY, maxY := min(y1, y2), max(y1, y2)
-		box := Box{X: minX - half, Y: minY - half, W: maxX - minX + b.Width, H: maxY - minY + b.Width}
-		fill, stroke := false, true
-		path := &PathObject{
-			Boundary:        editorBoxString(box),
-			Fill:            &fill,
-			Stroke:          &stroke,
-			LineWidth:       b.Width,
-			LineWidthSet:    true,
-			Cap:             "Butt",
-			StrokeColor:     strokeColorFromString(b.Color),
-			AbbreviatedData: fmt.Sprintf("M %s %s L %s %s", ofdNumber(x1-box.X), ofdNumber(y1-box.Y), ofdNumber(x2-box.X), ofdNumber(y2-box.Y)),
-		}
-		switch b.Style {
-		case TableBorderDashed:
-			path.DashPattern = fmt.Sprintf("%s %s", ofdNumber(max(0.8, b.Width*3.2)), ofdNumber(max(0.6, b.Width*2.2)))
-			path.DashPatternSet = true
-		case TableBorderDotted:
-			path.DashPattern = fmt.Sprintf("%s %s", ofdNumber(max(0.35, b.Width)), ofdNumber(max(0.5, b.Width*1.8)))
-			path.DashPatternSet = true
-		}
-		objects = append(objects, GraphicObject{Type: "PathObject", PathObject: path})
-		if !hasBounds {
-			bounds, hasBounds = box, true
-		} else {
-			bounds = richUnion(bounds, box)
-		}
-	}
-	crossWidthV := func(r, c int) float64 {
-		var w float64
-		if r > 0 && visibleBorder(vEdges[(r-1)*vStride+c]) {
-			w = max(w, vEdges[(r-1)*vStride+c].Width)
-		}
-		if r < rows && visibleBorder(vEdges[r*vStride+c]) {
-			w = max(w, vEdges[r*vStride+c].Width)
-		}
-		return w / 2
-	}
-	for r := range rows + 1 {
-		y := rowOffsets[r]
-		rowBase := r * cols
-		for c := 0; c < cols; {
-			b := hEdges[rowBase+c]
-			if !visibleBorder(b) {
-				c++
-				continue
-			}
-			end := c + 1
-			for end < cols && hEdges[rowBase+end] == b {
-				end++
-			}
-			x1 := colOffsets[c]
-			if c == 0 || !visibleBorder(hEdges[rowBase+c-1]) {
-				x1 -= crossWidthV(r, c)
-			}
-			x2 := colOffsets[end]
-			if end == cols || !visibleBorder(hEdges[rowBase+end]) {
-				x2 += crossWidthV(r, end)
-			}
-			addLine(x1, y, x2, y, b)
-			c = end
-		}
-	}
-	for c := range cols + 1 {
-		x := colOffsets[c]
-		for r := 0; r < rows; {
-			b := vEdges[r*vStride+c]
-			if !visibleBorder(b) {
-				r++
-				continue
-			}
-			end := r + 1
-			for end < rows && vEdges[end*vStride+c] == b {
-				end++
-			}
-			addLine(x, rowOffsets[r], x, rowOffsets[end], b)
-			r = end
-		}
-	}
-	return objects, bounds
-}
-
-// pickSharedBorder 裁决相邻单元格共享边的最终样式
-// 入参: a 首侧边框, aExp 首侧是否显式设置, hasA 首侧是否存在, b 次侧边框, bExp 次侧是否显式设置, hasB 次侧是否存在
-// 返回: TableBorder 胜出边框样式
-func pickSharedBorder(a TableBorder, aExp, hasA bool, b TableBorder, bExp, hasB bool) TableBorder {
-	if !hasA {
-		return b
-	}
-	if !hasB {
-		return a
-	}
-	if aExp && !bExp {
-		return a
-	}
-	if bExp && !aExp {
-		return b
-	}
-	if a.Style == TableBorderNone && b.Style != TableBorderNone {
-		return b
-	}
-	if b.Style == TableBorderNone && a.Style != TableBorderNone {
-		return a
-	}
-	if b.Width > a.Width+1e-6 {
-		return b
-	}
-	if a.Width > b.Width+1e-6 {
-		return a
-	}
-	if borderStyleRank(b.Style) > borderStyleRank(a.Style) {
-		return b
-	}
-	return a
-}
-
-// borderStyleRank 返回边框线型冲突裁决权重
-// 入参: style 边框线型
-// 返回: int 裁决权重
-func borderStyleRank(style TableBorderStyle) int {
-	switch style {
-	case TableBorderSolid:
-		return 3
-	case TableBorderDashed:
-		return 2
-	case TableBorderDotted:
-		return 1
-	default:
-		return 0
-	}
 }

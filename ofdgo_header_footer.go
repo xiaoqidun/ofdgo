@@ -222,6 +222,20 @@ type headerFooterBandRender struct {
 	active  bool
 }
 
+// headerFooterTemplateVars 汇总页眉页脚模板变量展开所需的当前页值集合
+type headerFooterTemplateVars struct {
+	page     string
+	total    string
+	docTotal string
+	date     string
+	bates    string
+	title    string
+	author   string
+	filename string
+	heading  string
+	heading1 string
+}
+
 // FormatPageNumber 按指定样式格式化正整数页码
 // 入参: n 页码数值, style 页码样式, total 参考总页数（用于补零位数推导）
 // 返回: string 格式化页码
@@ -516,20 +530,6 @@ func headerFooterRuleUsesToken(rule HeaderFooterRule, name string) bool {
 		return rule.DifferentOddEven && checkSlots(b.Even)
 	}
 	return checkBand(rule.Header) || checkBand(rule.Footer)
-}
-
-// headerFooterTemplateVars 汇总页眉页脚模板变量展开所需的当前页值集合
-type headerFooterTemplateVars struct {
-	page     string
-	total    string
-	docTotal string
-	date     string
-	bates    string
-	title    string
-	author   string
-	filename string
-	heading  string
-	heading1 string
 }
 
 // headerFooterRuleUsesHeading 判断页眉页脚规则任意启用槽位是否包含动态章节标题占位符
@@ -1099,26 +1099,6 @@ func collectOtherHeaderFooterRefs(entries []headerFooterStoredEntry, skipIdx int
 	return otherRefsByPage
 }
 
-// valid 判断缩容变换参数是否有效且为真实缩小变换
-// 返回: bool 参数是否有效
-func (s headerFooterShrinkState) valid() bool {
-	return finite(s.Scale) && finite(s.TX) && finite(s.TY) && s.Scale > 1e-6 && s.Scale < 1
-}
-
-// inverseMatrix 返回单页缩容变换对应的解析逆矩阵
-// 返回: Matrix 还原仿射矩阵
-func (s headerFooterShrinkState) inverseMatrix() Matrix {
-	inv := 1 / s.Scale
-	return Matrix{a: inv, d: inv, e: -s.TX * inv, f: -s.TY * inv}
-}
-
-// equalTransform 判断两次缩容的缩放与平移是否在误差容限内一致
-// 入参: other 待比较的缩容矩阵
-// 返回: bool 是否一致
-func (s headerFooterShrinkState) equalTransform(other Matrix) bool {
-	return math.Abs(s.Scale-other.a) <= 1e-5 && math.Abs(s.TX-other.e) <= 1e-3 && math.Abs(s.TY-other.f) <= 1e-3
-}
-
 // headerFooterShrinkMatrix 计算页面为避让页眉页脚所需的等比缩容仿射矩阵
 // 入参: phys 页面物理边界, headerRender 页眉构建结果, footerRender 页脚构建结果
 // 返回: Matrix 缩容矩阵, bool 是否需要缩容
@@ -1161,6 +1141,26 @@ func collectOtherHeaderFooterShrunk(entries []headerFooterStoredEntry, skipIdx i
 		}
 	}
 	return out
+}
+
+// valid 判断缩容变换参数是否有效且为真实缩小变换
+// 返回: bool 参数是否有效
+func (s headerFooterShrinkState) valid() bool {
+	return finite(s.Scale) && finite(s.TX) && finite(s.TY) && s.Scale > 1e-6 && s.Scale < 1
+}
+
+// inverseMatrix 返回单页缩容变换对应的解析逆矩阵
+// 返回: Matrix 还原仿射矩阵
+func (s headerFooterShrinkState) inverseMatrix() Matrix {
+	inv := 1 / s.Scale
+	return Matrix{a: inv, d: inv, e: -s.TX * inv, f: -s.TY * inv}
+}
+
+// equalTransform 判断两次缩容的缩放与平移是否在误差容限内一致
+// 入参: other 待比较的缩容矩阵
+// 返回: bool 是否一致
+func (s headerFooterShrinkState) equalTransform(other Matrix) bool {
+	return math.Abs(s.Scale-other.a) <= 1e-5 && math.Abs(s.TX-other.e) <= 1e-3 && math.Abs(s.TY-other.f) <= 1e-3
 }
 
 // IsEmpty 判断三栏文本模板是否全部为空

@@ -470,7 +470,7 @@ function createDocumentState() {
 		sourceHandle: null,
 		sourceFormat: "",
 		sourceComplete: false,
-		fileName: "OFDGo.ofd",
+		fileName: "未命名.ofd",
 		openSeq: 0,
 		sessionSeq: 0,
 		pageSeq: 0,
@@ -8657,7 +8657,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			nextSelection = { index: item.index, ids: doc.selectedIDs };
 			canvasEditor.pendingSelection = nextSelection;
 		}
-		if (textSelection || commitParagraph) {
+		if (!ai && item && (textSelection || commitParagraph)) {
 			if (postSelection && doc.selectedIDs?.length && doc.pages?.[item.index]) {
 				rememberAfter = { page: doc.pages[item.index].id, ids: doc.selectedIDs.filter(id => typeof id === "string") };
 			}
@@ -8705,7 +8705,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				const flowEndPage = name === "ofdgoAppendFlowContent" && Number.isInteger(doc.flow?.endPage) && doc.flow.endPage >= 0 && doc.flow.endPage < doc.pageCount ? doc.flow.endPage : -1;
 				const pageIndex = postTarget ? postTarget.index : restoredIndex >= 0 ? restoredIndex : flowEndPage >= 0 ? flowEndPage : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
 				const page = doc.pages[pageIndex];
-				const keepScroll = flowEndPage < 0 && doc.pageIndex === undefined && page.id === previous.id && pageIndex === state.pageIndex
+				const keepScroll = (flowEndPage < 0 || flowEndPage === state.pageIndex) && doc.pageIndex === undefined && page.id === previous.id && pageIndex === state.pageIndex
 					&& page.width === previous.width && page.height === previous.height;
 				const keepSearch = name === "ofdgoReplaceText" || name === "ofdgoRedactSearch" || restoring;
 				const fallbackSelection = !clearSelection && item && typeof item.index === "number" && ids.length ? { index: item.index, ids } : null;
@@ -10339,7 +10339,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.saveHandle = format === "ofd" && !remote ? handle || null : null;
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
 		tab.state.conversionWarnings = [];
-		tab.state.fileName = (name || "OFDGo.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
+		tab.state.fileName = (name || "未命名.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
 		if (remote && !/\.ofd$/i.test(tab.state.fileName)) tab.state.fileName += ".ofd";
 		tab.state.doc = doc;
 		tab.state.pageIndex = remote?.pageIndex || 0;
@@ -10480,6 +10480,9 @@ function ensureLocalFonts(options = {}) {
 	if (isPrompt && !forcePrompt && localFontAutoPrompted) {
 		return Promise.resolve([]);
 	}
+	if (isPrompt && navigator.userActivation && !navigator.userActivation.isActive) {
+		return Promise.resolve([]);
+	}
 	if (isPrompt) localFontAutoPrompted = true;
 	const openSeq = tab?.state?.openSeq;
 	return fontManager.queryLocal().then(available => {
@@ -10493,7 +10496,10 @@ function ensureLocalFonts(options = {}) {
 			void runDocumentAutoLocalFonts(openSeq, tab).catch(() => {});
 		}
 		return available;
-	}).catch(() => []);
+	}).catch(err => {
+		if (err?.name === "SecurityError") localFontAutoPrompted = false;
+		return [];
+	});
 }
 
 async function requestLocalFontsBeforeOpen() {
@@ -11495,7 +11501,7 @@ async function openDocument(options = {}) {
 				}
 			}
 		}
-		if (!options.keepPreview && !fastRestore) {
+		if (!options.keepPreview && !fastRestore && !options.silentBusy) {
 			const placeholder = document.createElement("div");
 			placeholder.className = "page-list-placeholder";
 			placeholder.textContent = "正在加载页面";
@@ -11592,7 +11598,7 @@ async function openDocument(options = {}) {
 		} else {
 			if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
 			el.pageFrame.style.visibility = "";
-			setBusy(false, "", 0, "", tab);
+			if (!options.silentBusy) setBusy(false, "", 0, "", tab);
 			updateControls();
 			renderMeta(false);
 			if (options.restoreTab || pageView.thumbnailsVisible()) pageView.renderPageList();
@@ -20843,8 +20849,8 @@ function downloadBytes(bytes, mime, name) {
 }
 
 function baseFileName() {
-	const base = (state.fileName || state.doc?.title || "OFDGo").replace(/\.[^.]+$/, "");
-	return base.replace(/[\\/:*?"<>|]+/g, "_").trim() || "OFDGo";
+	const base = (state.fileName || state.doc?.title || "未命名").replace(/\.[^.]+$/, "");
+	return base.replace(/[\\/:*?"<>|]+/g, "_").trim() || "未命名";
 }
 
 function pageFileName(extension) {
@@ -21543,7 +21549,7 @@ function mountAssistantFeature() {
 		addTab: () => { const t = createDocumentTab(); copyApplicationPreferences(t.state); workspace.tabs.push(t); renderDocumentTabs(); return t; },
 		mountCreated: async (t, doc) => {
 			await openDocument({ doc, skipAutoFonts: true, silentBusy: true, openSeq: t.state.openSeq });
-			if (isForegroundDocument(t)) { updateTextFonts(null, true); updateControls(); }
+			if (isForegroundDocument(t)) updateTextFonts(null, true);
 			else if (!t.closed) { clearTabPageCaches(t.state); await refreshDocumentTab(t); }
 			updateWorkspaceDirty();
 		},

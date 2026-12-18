@@ -68,6 +68,243 @@ type tableMetadataItem struct {
 	payload []byte
 }
 
+// tableFlowOptions 描述多页续表排版的首页区域、续页区域、表头重复与动态页框计算回调
+type tableFlowOptions struct {
+	firstBox     Box
+	nextBox      Box
+	nextPageW    float64
+	nextPageH    float64
+	repeatHeader bool
+	pageBoxFn    func(pageIdx int) (Box, error)
+}
+
+// validTableFlowBox 校验流式续表可用区域的有限性与正尺寸
+// 入参: box 表格可用区域
+// 返回: bool 是否有效
+func validTableFlowBox(box Box) bool {
+	return finite(box.X) && finite(box.Y) && finite(box.W) && finite(box.H) && box.W > 0 && box.H > 0
+}
+
+// tableCellSpanWidth 计算指定主格覆盖的列总宽度（毫米）
+// 入参: t 表格模型, col 起始列, colSpan 列跨度
+// 返回: float64 合并格总宽毫米
+func tableCellSpanWidth(t Table, col, colSpan int) float64 {
+	total := 0.0
+	for dc := 0; dc < colSpan && col+dc < len(t.Columns); dc++ {
+		total += t.Columns[col+dc].Width
+	}
+	return total
+}
+
+// splitTableCellByHeight 按可用高度将超长表格单元格富文本沿视觉行切分为本页段与续页段
+// 入参: e 编辑器, pageIdx 当前零基页码, cell 源单元格, spanW 单元格总宽毫米, availH 单元格可用总高毫米, pad 单元格内边距
+// 返回: TableCell 本页单元格, TableCell 续页单元格, bool 是否发生切分, error 排版错误
+func splitTableCellByHeight(e *Editor, pageIdx int, cell TableCell, spanW, availH float64, pad TablePadding) (TableCell, TableCell, bool, error) {
+	innerW := max(4.0, spanW-pad.Left-pad.Right)
+	innerH := availH - pad.Top - pad.Bottom
+	if innerH <= 0 || cell.Content.Len() == 0 {
+		return cell, TableCell{}, false, nil
+	}
+	unbind := e.bindPageIndex(pageIdx)
+	lRes, err := e.layoutRichText(cell.Content, innerW)
+	unbind()
+	if err != nil {
+		return cell, TableCell{}, false, err
+	}
+	frameH := lRes.bounds.Y + lRes.bounds.H - min(0, lRes.bounds.Y)
+	if frameH <= innerH+0.05 || len(lRes.lines) < 2 {
+		return cell, TableCell{}, false, nil
+	}
+	fitLines := 0
+	for _, ln := range lRes.lines {
+		if ln.bottom <= innerH+0.05 {
+			fitLines++
+		} else {
+			break
+		}
+	}
+	if fitLines == 0 {
+		fitLines = 1
+	}
+	if fitLines >= len(lRes.lines) {
+		return cell, TableCell{}, false, nil
+	}
+	splitPos := lRes.lines[fitLines-1].end
+	totalRunes := cell.Content.Len()
+	if splitPos <= 0 || splitPos >= totalRunes {
+		return cell, TableCell{}, false, nil
+	}
+	head := cloneTableCell(cell)
+	head.Content = sliceRichText(cell.Content, 0, splitPos, false)
+	tail := cloneTableCell(cell)
+	tail.Content = sliceRichText(cell.Content, splitPos, totalRunes, true)
+	return head, tail, true, nil
+}
+
+// splitOversizedTableRow 将超高单行（不含跨行合并）拆分为本页行与插在后方的续页行，避免单行文本冲出页底
+// 入参: e 编辑器, pageIdx 当前页码, t 表格指针, owners 单元格归属网格, rowIdx 目标行号, availH 本页可用高毫米
+// 返回: bool 是否拆分成功, error 排版错误
+func splitOversizedTableRow(e *Editor, pageIdx int, t *Table, owners tableOwnerGrid, rowIdx int, availH float64) (bool, error) {
+	cols := len(t.Columns)
+	for c := range cols {
+		cell := t.Cells[rowIdx][c]
+		if cell.RowSpan > 1 {
+			return false, nil
+		}
+		if cell.Covered {
+			if or, _, ok := owners.at(rowIdx, c); !ok || or < rowIdx {
+				return false, nil
+			}
+		}
+	}
+	headRow := make([]TableCell, cols)
+	tailRow := make([]TableCell, cols)
+	didSplit := false
+	for c := range cols {
+		if headRow[c].Covered {
+			continue
+		}
+		src := t.Cells[rowIdx][c]
+		if src.Covered {
+			headRow[c] = TableCell{Covered: true}
+			tailRow[c] = TableCell{Covered: true}
+			continue
+		}
+		_, cs := cellSpan(src)
+		spanW := tableCellSpanWidth(*t, c, cs)
+		pad := t.effectivePadding(src)
+		head, tail, ok, err := splitTableCellByHeight(e, pageIdx, src, spanW, availH, pad)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			didSplit = true
+			headRow[c] = head
+			tailRow[c] = tail
+		} else {
+			headRow[c] = cloneTableCell(src)
+			emptyTail := newEmptyTableCell(cellDefaultFormat(src))
+			emptyTail.ColSpan = cs
+			emptyTail.RowSpan = 1
+			emptyTail.Background = src.Background
+			emptyTail.VAlign = src.VAlign
+			emptyTail.Padding = cloneTablePadding(src.Padding)
+			emptyTail.Borders = cloneTableBorders(src.Borders)
+			tailRow[c] = emptyTail
+		}
+		for dc := 1; dc < cs && c+dc < cols; dc++ {
+			headRow[c+dc] = TableCell{Covered: true}
+			tailRow[c+dc] = TableCell{Covered: true}
+		}
+	}
+	if !didSplit {
+		return false, nil
+	}
+	contMeta := t.Rows[rowIdx]
+	contMeta.AutoHeight = true
+	contMeta.Height = 0
+	newRows := make([]TableRow, 0, len(t.Rows)+1)
+	newRows = append(newRows, t.Rows[:rowIdx+1]...)
+	newRows = append(newRows, contMeta)
+	newRows = append(newRows, t.Rows[rowIdx+1:]...)
+	t.Rows = newRows
+	t.Cells[rowIdx] = headRow
+	newCells := make([][]TableCell, 0, len(t.Cells)+1)
+	newCells = append(newCells, t.Cells[:rowIdx+1]...)
+	newCells = append(newCells, tailRow)
+	newCells = append(newCells, t.Cells[rowIdx+1:]...)
+	t.Cells = newCells
+	return true, nil
+}
+
+// tablePlacement 根据逻辑坐标与负向偏移计算标准复合对象边界和变换矩阵
+// 入参: meta 表格标引元数据, matrix 逻辑坐标到页面变换
+// 返回: CompositeObject 组合对象几何定位
+func tablePlacement(meta tableMetadata, matrix Matrix) CompositeObject {
+	matrix = matrix.Multiply(TranslationMatrix(-meta.Offset[0], -meta.Offset[1]))
+	box := matrix.TransformBox(meta.Extent)
+	return CompositeObject{Boundary: editorBoxString(box), CTM: TranslationMatrix(-box.X, -box.Y).Multiply(matrix).String()}
+}
+
+// cloneTableMetadata 零反射深拷贝表格标引元数据
+// 入参: meta 源表格标引元数据
+// 返回: tableMetadata 独立副本
+func cloneTableMetadata(meta tableMetadata) tableMetadata {
+	out := tableMetadata{
+		Version: meta.Version,
+		Value:   meta.Value.Clone(),
+		Frame:   meta.Frame,
+		Extent:  meta.Extent,
+		Offset:  meta.Offset,
+		Digest:  meta.Digest,
+	}
+	if meta.Anchors != nil {
+		out.Anchors = make([][]int, len(meta.Anchors))
+		for i := range meta.Anchors {
+			out.Anchors[i] = slices.Clone(meta.Anchors[i])
+		}
+	}
+	return out
+}
+
+// tableMetadataFontSafe 核对表格标引JSON不包含字体资源编号、覆盖格内容或未知字段
+// 入参: value 表格标引JSON文本
+// 返回: bool 是否可安全由标准图元统计字体引用
+func tableMetadataFontSafe(value string) bool {
+	var meta tableMetadata
+	decoder := json.NewDecoder(bytes.NewBufferString(value))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&meta); err != nil {
+		return false
+	}
+	if decoder.Decode(new(any)) != io.EOF || meta.Version != 1 || len(meta.Digest) != 64 {
+		return false
+	}
+	if !tableGridValid(meta.Value) {
+		return false
+	}
+	for r := range meta.Value.Cells {
+		for c := range meta.Value.Cells[r] {
+			if meta.Value.Cells[r][c].Covered {
+				if len(meta.Value.Cells[r][c].Content.Runs) != 0 {
+					return false
+				}
+				continue
+			}
+			for i := range meta.Value.Cells[r][c].Content.Runs {
+				if meta.Value.Cells[r][c].Content.Runs[i].Format.Font != "" {
+					return false
+				}
+				meta.Value.Cells[r][c].Content.Runs[i].Format.Font = "1"
+			}
+		}
+	}
+	return meta.Value.Validate() == nil
+}
+
+// parseTableMetadata 解码并校验单条表格语义JSON，提前拦截畸形网格维度
+// 入参: text 原始JSON文本, meta 输出结构指针
+// 返回: error 解码或字段校验错误
+func parseTableMetadata(text string, meta *tableMetadata) error {
+	if err := json.Unmarshal([]byte(text), meta); err != nil {
+		return err
+	}
+	if meta.Version != 1 || meta.Frame.X != 0 || meta.Frame.Y != 0 || !finite(meta.Frame.W) || !finite(meta.Frame.H) || meta.Frame.W <= 0 || meta.Frame.H <= 0 || len(meta.Digest) != 64 {
+		return fmt.Errorf("invalid table metadata version or frame")
+	}
+	if meta.Extent.X != 0 || meta.Extent.Y != 0 || !finite(meta.Extent.W) || !finite(meta.Extent.H) || meta.Extent.W <= 0 || meta.Extent.H <= 0 || !finite(meta.Offset[0]) || !finite(meta.Offset[1]) || meta.Offset[0] < 0 || meta.Offset[1] < 0 || meta.Offset[0] > meta.Extent.W || meta.Offset[1] > meta.Extent.H {
+		return fmt.Errorf("invalid table metadata extent")
+	}
+	if !tableGridValid(meta.Value) {
+		return fmt.Errorf("invalid table metadata grid")
+	}
+	masters := tableMasterCoords(meta.Value)
+	if len(masters) == 0 || len(meta.Anchors) != len(masters) {
+		return fmt.Errorf("invalid table metadata anchors")
+	}
+	return nil
+}
+
 // LayoutTable 测量表格排版后的行列尺寸与单元格几何，不修改文档或编辑历史
 // 入参: table 表格模型
 // 返回: TableLayout 排版几何, error 校验或排版错误
@@ -394,150 +631,6 @@ func (e *Editor) ApplyTablePreset(page int, id string, preset TablePreset, heade
 	})
 }
 
-// validTableFlowBox 校验流式续表可用区域的有限性与正尺寸
-// 入参: box 表格可用区域
-// 返回: bool 是否有效
-func validTableFlowBox(box Box) bool {
-	return finite(box.X) && finite(box.Y) && finite(box.W) && finite(box.H) && box.W > 0 && box.H > 0
-}
-
-// tableFlowOptions 描述多页续表排版的首页区域、续页区域、表头重复与动态页框计算回调
-type tableFlowOptions struct {
-	firstBox     Box
-	nextBox      Box
-	nextPageW    float64
-	nextPageH    float64
-	repeatHeader bool
-	pageBoxFn    func(pageIdx int) (Box, error)
-}
-
-// tableCellSpanWidth 计算指定主格覆盖的列总宽度（毫米）
-// 入参: t 表格模型, col 起始列, colSpan 列跨度
-// 返回: float64 合并格总宽毫米
-func tableCellSpanWidth(t Table, col, colSpan int) float64 {
-	total := 0.0
-	for dc := 0; dc < colSpan && col+dc < len(t.Columns); dc++ {
-		total += t.Columns[col+dc].Width
-	}
-	return total
-}
-
-// splitTableCellByHeight 按可用高度将超长表格单元格富文本沿视觉行切分为本页段与续页段
-// 入参: e 编辑器, pageIdx 当前零基页码, cell 源单元格, spanW 单元格总宽毫米, availH 单元格可用总高毫米, pad 单元格内边距
-// 返回: TableCell 本页单元格, TableCell 续页单元格, bool 是否发生切分, error 排版错误
-func splitTableCellByHeight(e *Editor, pageIdx int, cell TableCell, spanW, availH float64, pad TablePadding) (TableCell, TableCell, bool, error) {
-	innerW := max(4.0, spanW-pad.Left-pad.Right)
-	innerH := availH - pad.Top - pad.Bottom
-	if innerH <= 0 || cell.Content.Len() == 0 {
-		return cell, TableCell{}, false, nil
-	}
-	unbind := e.bindPageIndex(pageIdx)
-	lRes, err := e.layoutRichText(cell.Content, innerW)
-	unbind()
-	if err != nil {
-		return cell, TableCell{}, false, err
-	}
-	frameH := lRes.bounds.Y + lRes.bounds.H - min(0, lRes.bounds.Y)
-	if frameH <= innerH+0.05 || len(lRes.lines) < 2 {
-		return cell, TableCell{}, false, nil
-	}
-	fitLines := 0
-	for _, ln := range lRes.lines {
-		if ln.bottom <= innerH+0.05 {
-			fitLines++
-		} else {
-			break
-		}
-	}
-	if fitLines == 0 {
-		fitLines = 1
-	}
-	if fitLines >= len(lRes.lines) {
-		return cell, TableCell{}, false, nil
-	}
-	splitPos := lRes.lines[fitLines-1].end
-	totalRunes := cell.Content.Len()
-	if splitPos <= 0 || splitPos >= totalRunes {
-		return cell, TableCell{}, false, nil
-	}
-	head := cloneTableCell(cell)
-	head.Content = sliceRichText(cell.Content, 0, splitPos, false)
-	tail := cloneTableCell(cell)
-	tail.Content = sliceRichText(cell.Content, splitPos, totalRunes, true)
-	return head, tail, true, nil
-}
-
-// splitOversizedTableRow 将超高非合并单行拆分为本页行与插在后方的续页行，避免单行文本冲出页底
-// 入参: e 编辑器, pageIdx 当前页码, t 表格指针, rowIdx 目标行号, availH 本页可用高毫米
-// 返回: bool 是否拆分成功, error 排版错误
-func splitOversizedTableRow(e *Editor, pageIdx int, t *Table, rowIdx int, availH float64) (bool, error) {
-	cols := len(t.Columns)
-	for c := range cols {
-		cell := t.Cells[rowIdx][c]
-		if cell.Covered || cell.RowSpan > 1 {
-			return false, nil
-		}
-	}
-	headRow := make([]TableCell, cols)
-	tailRow := make([]TableCell, cols)
-	didSplit := false
-	for c := range cols {
-		if headRow[c].Covered {
-			continue
-		}
-		src := t.Cells[rowIdx][c]
-		if src.Covered {
-			headRow[c] = TableCell{Covered: true}
-			tailRow[c] = TableCell{Covered: true}
-			continue
-		}
-		_, cs := cellSpan(src)
-		spanW := tableCellSpanWidth(*t, c, cs)
-		pad := t.effectivePadding(src)
-		head, tail, ok, err := splitTableCellByHeight(e, pageIdx, src, spanW, availH, pad)
-		if err != nil {
-			return false, err
-		}
-		if ok {
-			didSplit = true
-			headRow[c] = head
-			tailRow[c] = tail
-		} else {
-			headRow[c] = cloneTableCell(src)
-			emptyTail := newEmptyTableCell(cellDefaultFormat(src))
-			emptyTail.ColSpan = cs
-			emptyTail.RowSpan = 1
-			emptyTail.Background = src.Background
-			emptyTail.VAlign = src.VAlign
-			emptyTail.Padding = cloneTablePadding(src.Padding)
-			emptyTail.Borders = cloneTableBorders(src.Borders)
-			tailRow[c] = emptyTail
-		}
-		for dc := 1; dc < cs && c+dc < cols; dc++ {
-			headRow[c+dc] = TableCell{Covered: true}
-			tailRow[c+dc] = TableCell{Covered: true}
-		}
-	}
-	if !didSplit {
-		return false, nil
-	}
-	contMeta := t.Rows[rowIdx]
-	contMeta.AutoHeight = true
-	contMeta.Height = 0
-	newRows := make([]TableRow, 0, len(t.Rows)+1)
-	newRows = append(newRows, t.Rows[:rowIdx+1]...)
-	newRows = append(newRows, contMeta)
-	newRows = append(newRows, t.Rows[rowIdx+1:]...)
-	t.Rows = newRows
-	t.Cells[rowIdx] = headRow
-	newCells := make([][]TableCell, 0, len(t.Cells)+1)
-	newCells = append(newCells, t.Cells[:rowIdx+1]...)
-	newCells = append(newCells, tailRow)
-	newCells = append(newCells, t.Cells[rowIdx+1:]...)
-	t.Cells = newCells
-	return true, nil
-}
-
 // addTableFlowBoxes 按首页与续页动态可用区域自动分页插入多页续表，支持多级表头重复、超高单行拆页及跨页合并格续文
 // 入参: ctx 取消Context, startPage 起始零基页面索引, table 完整表格模型, opts 分页与页框选项
 // 返回: []TablePlacement 各页落地表格位置及行范围, error 校验、分页或提交错误
@@ -570,6 +663,7 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 			}
 		}
 		scaleTableToWidth(firstBox.W)
+		lastScaledW := firstBox.W
 		layoutWork := func(page int) (tableLayoutResult, error) {
 			defer e.bindPageIndex(page)()
 			return e.layoutTable(work)
@@ -674,8 +768,9 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 						curBox = dynBox
 					}
 				}
-				if math.Abs(work.TotalWidth()-curBox.W) > 0.1 {
+				if math.Abs(curBox.W-lastScaledW) > 0.1 {
 					scaleTableToWidth(curBox.W)
+					lastScaledW = curBox.W
 					full, err = layoutWork(pageIdx)
 					if err != nil {
 						return err
@@ -698,7 +793,7 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 			if !work.Rows[cursor].Header && full.layout.RowHeights[cursor] > avail+0.05 {
 				atTop := pageIdx > startPage || curBox.Y <= nextBox.Y+0.05 || full.layout.RowHeights[cursor] > nextBox.H-repeatedHeaderH+0.05
 				if atTop {
-					didSplit, err := splitOversizedTableRow(e, pageIdx, &work, cursor, avail)
+					didSplit, err := splitOversizedTableRow(e, pageIdx, &work, owners, cursor, avail)
 					if err != nil {
 						return err
 					}
@@ -855,94 +950,6 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 		return nil, err
 	}
 	return placements, nil
-}
-
-// tablePlacement 根据逻辑坐标与负向偏移计算标准复合对象边界和变换矩阵
-// 入参: meta 表格标引元数据, matrix 逻辑坐标到页面变换
-// 返回: CompositeObject 组合对象几何定位
-func tablePlacement(meta tableMetadata, matrix Matrix) CompositeObject {
-	matrix = matrix.Multiply(TranslationMatrix(-meta.Offset[0], -meta.Offset[1]))
-	box := matrix.TransformBox(meta.Extent)
-	return CompositeObject{Boundary: editorBoxString(box), CTM: TranslationMatrix(-box.X, -box.Y).Multiply(matrix).String()}
-}
-
-// cloneTableMetadata 零反射深拷贝表格标引元数据
-// 入参: meta 源表格标引元数据
-// 返回: tableMetadata 独立副本
-func cloneTableMetadata(meta tableMetadata) tableMetadata {
-	out := tableMetadata{
-		Version: meta.Version,
-		Value:   meta.Value.Clone(),
-		Frame:   meta.Frame,
-		Extent:  meta.Extent,
-		Offset:  meta.Offset,
-		Digest:  meta.Digest,
-	}
-	if meta.Anchors != nil {
-		out.Anchors = make([][]int, len(meta.Anchors))
-		for i := range meta.Anchors {
-			out.Anchors[i] = slices.Clone(meta.Anchors[i])
-		}
-	}
-	return out
-}
-
-// tableMetadataFontSafe 核对表格标引JSON不包含字体资源编号、覆盖格内容或未知字段
-// 入参: value 表格标引JSON文本
-// 返回: bool 是否可安全由标准图元统计字体引用
-func tableMetadataFontSafe(value string) bool {
-	var meta tableMetadata
-	decoder := json.NewDecoder(bytes.NewBufferString(value))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&meta); err != nil {
-		return false
-	}
-	if decoder.Decode(new(any)) != io.EOF || meta.Version != 1 || len(meta.Digest) != 64 {
-		return false
-	}
-	if !tableGridValid(meta.Value) {
-		return false
-	}
-	for r := range meta.Value.Cells {
-		for c := range meta.Value.Cells[r] {
-			if meta.Value.Cells[r][c].Covered {
-				if len(meta.Value.Cells[r][c].Content.Runs) != 0 {
-					return false
-				}
-				continue
-			}
-			for i := range meta.Value.Cells[r][c].Content.Runs {
-				if meta.Value.Cells[r][c].Content.Runs[i].Format.Font != "" {
-					return false
-				}
-				meta.Value.Cells[r][c].Content.Runs[i].Format.Font = "1"
-			}
-		}
-	}
-	return meta.Value.Validate() == nil
-}
-
-// parseTableMetadata 解码并校验单条表格语义JSON，提前拦截畸形网格维度
-// 入参: text 原始JSON文本, meta 输出结构指针
-// 返回: error 解码或字段校验错误
-func parseTableMetadata(text string, meta *tableMetadata) error {
-	if err := json.Unmarshal([]byte(text), meta); err != nil {
-		return err
-	}
-	if meta.Version != 1 || meta.Frame.X != 0 || meta.Frame.Y != 0 || !finite(meta.Frame.W) || !finite(meta.Frame.H) || meta.Frame.W <= 0 || meta.Frame.H <= 0 || len(meta.Digest) != 64 {
-		return fmt.Errorf("invalid table metadata version or frame")
-	}
-	if meta.Extent.X != 0 || meta.Extent.Y != 0 || !finite(meta.Extent.W) || !finite(meta.Extent.H) || meta.Extent.W <= 0 || meta.Extent.H <= 0 || !finite(meta.Offset[0]) || !finite(meta.Offset[1]) || meta.Offset[0] < 0 || meta.Offset[1] < 0 || meta.Offset[0] > meta.Extent.W || meta.Offset[1] > meta.Extent.H {
-		return fmt.Errorf("invalid table metadata extent")
-	}
-	if !tableGridValid(meta.Value) {
-		return fmt.Errorf("invalid table metadata grid")
-	}
-	masters := tableMasterCoords(meta.Value)
-	if len(masters) == 0 || len(meta.Anchors) != len(masters) {
-		return fmt.Errorf("invalid table metadata anchors")
-	}
-	return nil
 }
 
 // commitLoadedTable 在事务和页面资源作用域内提交已校验表格的图形替换与标引更新

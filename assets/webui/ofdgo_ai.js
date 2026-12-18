@@ -35,7 +35,7 @@ const SVG_ALIGN_SET = new Set(["left", "center", "right"]);
 const MODEL_FETCH_TIMEOUT_MS = 20000;
 const RICH_RUNS_SCHEMA = {
 	type: "array",
-	description: "段内局部混排片段（支持局部粗体/斜体/下划线/删除线/颜色/底纹/字号pt/字体/行内链接）",
+	description: "段内局部混排片段（支持局部粗体/斜体/下划线/删除线/颜色/底纹/字号pt/字体）",
 	items: {
 		type: "object",
 		properties: {
@@ -48,6 +48,17 @@ const RICH_RUNS_SCHEMA = {
 			italic: { type: "boolean" },
 			underline: { type: "boolean" },
 			strikeout: { type: "boolean" },
+		},
+		required: ["text"],
+	},
+};
+const FLOW_RUNS_SCHEMA = {
+	type: "array",
+	description: "段内局部混排片段（支持局部粗体/斜体/下划线/删除线/颜色/底纹/字号pt/字体/行内链接）",
+	items: {
+		type: "object",
+		properties: {
+			...RICH_RUNS_SCHEMA.items.properties,
 			link: {
 				type: "object",
 				description: "可选行内可点击链接（外部uri或文档内部1基page与可选top纵坐标mm）",
@@ -1128,6 +1139,10 @@ async function normalizeFlowRunsInput(rawRuns, bindFont) {
 	return out;
 }
 
+function missingFontError() {
+	return new Error(nativeHost ? "未找到可用字体，请确认系统或文档中存在可用字体" : "请先在右侧“文档”面板点击“系统”或“添加”载入字体");
+}
+
 async function normalizeFlowListNodes(rawNodes, bindFont, depth = 0) {
 	if (!Array.isArray(rawNodes) || depth > 8) return [];
 	const out = [];
@@ -1140,8 +1155,8 @@ async function normalizeFlowListNodes(rawNodes, bindFont, depth = 0) {
 		const node = {};
 		if (raw.text !== undefined) node.text = normalizeModelText(String(raw.text ?? ""));
 		if (Array.isArray(raw.runs) && raw.runs.length) node.runs = await normalizeFlowRunsInput(raw.runs, bindFont);
-		if (typeof raw.ordered === "boolean") node.ordered = raw.ordered;
 		if (raw.listStyle) node.listStyle = String(raw.listStyle);
+		else if (typeof raw.ordered === "boolean") node.listStyle = raw.ordered ? "decimal" : "bullet";
 		if (Number(raw.listStart) > 0) node.listStart = Math.trunc(Number(raw.listStart));
 		if (Array.isArray(raw.children) && raw.children.length) {
 			const children = await normalizeFlowListNodes(raw.children, bindFont, depth + 1);
@@ -1416,7 +1431,7 @@ const AI_TOOLS = [
 				runs: RICH_RUNS_SCHEMA,
 				font: { type: "string", description: "可选覆盖字体名" },
 				fontSize: { type: "number", description: "可选覆盖字号pt" },
-				color: { type: "string", description: "可选覆盖颜色#RRGGBB" },
+				color: { type: "string", description: "可选覆盖颜色（支持#RRGGBB或#RRGGBBAA）" },
 				bold: { type: "boolean" },
 				italic: { type: "boolean" },
 				underline: { type: "boolean" },
@@ -1489,7 +1504,27 @@ const AI_TOOLS = [
 			if (!rt.runs.length) throw new Error("缺少有效段落内容");
 			if (args.align) rt.layout.align = String(args.align);
 			if (args.lineHeight !== undefined) rt.layout.lineHeight = Number(args.lineHeight) > 0 ? ptToMM(args.lineHeight) : 0;
-			const bounds = target?.bounds || { x: 20, y: 20, width: 170, height: 10 };
+			let bounds = target?.bounds || null;
+			if (!bounds) {
+				const detailRes = await ctx.callWASM("ofdgoObjectDetail", pageIdx, commitIDs).catch(() => null);
+				const items = Array.isArray(detailRes?.objects) ? detailRes.objects : [];
+				if (items.length) {
+					let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+					for (const obj of items) {
+						const ox = Number(obj?.x), oy = Number(obj?.y), ow = Number(obj?.width), oh = Number(obj?.height);
+						if (Number.isFinite(ox) && Number.isFinite(oy) && Number.isFinite(ow) && Number.isFinite(oh)) {
+							if (ox < minX) minX = ox;
+							if (oy < minY) minY = oy;
+							if (ox + ow > maxX) maxX = ox + ow;
+							if (oy + oh > maxY) maxY = oy + oh;
+						}
+					}
+					if (Number.isFinite(minX) && Number.isFinite(minY)) {
+						bounds = { x: minX, y: minY, width: Math.max(10, maxX - minX), height: Math.max(4, maxY - minY) };
+					}
+				}
+			}
+			if (!bounds) throw new Error("未找到指定段落对象，请先调用edit_paragraph(action=list)定位");
 			const frame = {
 				x: Number(bounds.x) || 0,
 				y: Number(bounds.y) || 0,
@@ -1608,7 +1643,7 @@ const AI_TOOLS = [
 			});
 			const prepareLayoutAndFont = async () => {
 				const font = await ctx.resolveFont(args.font || "", { needBytes: !args.font });
-				if (!nativeHost && !font.fontID && !font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+				if (!nativeHost && !font.fontID && !font.bytes) throw missingFontError();
 				const layout = {
 					font: font.fontID || "",
 					fontSize: args.fontSize ? ptToMM(args.fontSize) : 3.5,
@@ -1851,7 +1886,7 @@ const AI_TOOLS = [
 					properties: {
 						font: { type: "string", description: "眉脚字体名" },
 						fontSize: { type: "number", description: "眉脚字号pt" },
-						color: { type: "string", description: "眉脚颜色#RRGGBB" },
+						color: { type: "string", description: "眉脚颜色（支持#RRGGBB或#RRGGBBAA）" },
 						differentFirst: { type: "boolean", description: "为true时首页单独设置或隐藏眉脚" },
 						differentOddEven: { type: "boolean", description: "为true时奇偶页分别使用normal(奇数)与even(偶数)槽位" },
 						overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"] },
@@ -1889,10 +1924,10 @@ const AI_TOOLS = [
 						properties: {
 							type: { type: "string", enum: ["title", "heading", "paragraph", "list", "callout", "code", "toc", "divider", "table", "svg", "image", "columns", "spacer", "pageBreak", "sectionBreak"] },
 							text: { type: "string" },
-							runs: RICH_RUNS_SCHEMA,
+							runs: FLOW_RUNS_SCHEMA,
 							level: { type: "integer", description: "1-3" },
 							items: { type: "array", items: { type: "string" } },
-							richItems: { type: "array", items: RICH_RUNS_SCHEMA, description: "富文本混排列表项数组" },
+							richItems: { type: "array", items: FLOW_RUNS_SCHEMA, description: "富文本混排列表项数组" },
 							nodes: {
 								type: "array",
 								description: "多级嵌套列表节点数组（每项支持text/runs/ordered/listStyle/listStart/children子数组）",
@@ -1900,7 +1935,7 @@ const AI_TOOLS = [
 									type: "object",
 									properties: {
 										text: { type: "string" },
-										runs: RICH_RUNS_SCHEMA,
+										runs: FLOW_RUNS_SCHEMA,
 										ordered: { type: "boolean" },
 										listStyle: { type: "string", enum: ["bullet", "dash", "decimal", "chinese", "chineseParen"] },
 										listStart: { type: "integer" },
@@ -1932,7 +1967,7 @@ const AI_TOOLS = [
 							resourceID: { type: "string", description: "image块复用的文档内已有图片资源ID（可从list_page_objects获得）" },
 							caption: { type: "string", description: "svg/image块图注" },
 							captionSize: { type: "number", description: "图注字号pt" },
-							captionColor: { type: "string", description: "图注颜色#RRGGBB" },
+							captionColor: { type: "string", description: "图注颜色（支持#RRGGBB或#RRGGBBAA）" },
 							section: {
 								type: "object",
 								description: "sectionBreak分节后的新页面尺寸、四周边距与本节独立页眉页脚",
@@ -1951,9 +1986,9 @@ const AI_TOOLS = [
 								description: "表格块规范",
 								properties: {
 									headers: { type: "array", items: { type: "string" } },
-									richHeaders: { type: "array", items: RICH_RUNS_SCHEMA, description: "可选表头富文本单元格数组（优先于headers）" },
+									richHeaders: { type: "array", items: FLOW_RUNS_SCHEMA, description: "可选表头富文本单元格数组（优先于headers）" },
 									rows: { type: "array", items: { type: "array", items: { type: "string" } } },
-									richRows: { type: "array", items: { type: "array", items: RICH_RUNS_SCHEMA }, description: "可选表体富文本单元格二维数组（优先于rows，支持局部加粗/标红/底纹/换行）" },
+									richRows: { type: "array", items: { type: "array", items: FLOW_RUNS_SCHEMA }, description: "可选表体富文本单元格二维数组（优先于rows，支持局部加粗/标红/底纹/换行）" },
 									colWidths: { type: "array", items: { type: "number" }, description: "列宽比例权重数组（长度须等于列数，按总和归一化铺满正文宽）" },
 									colAligns: { type: "array", items: { type: "string", enum: ["left", "center", "right"] } },
 									headerRows: { type: "integer", description: "复合表头行数（默认有headers时为1，跨页续表时重复）" },
@@ -1977,7 +2012,7 @@ const AI_TOOLS = [
 								properties: {
 									title: { type: "string" },
 									text: { type: "string" },
-									runs: RICH_RUNS_SCHEMA,
+									runs: FLOW_RUNS_SCHEMA,
 									borderColor: { type: "string", description: "颜色#RRGGBB或#RRGGBBAA" },
 									background: { type: "string", description: "底纹#RRGGBB或#RRGGBBAA" },
 									gradient: GRADIENT_SCHEMA,
@@ -2049,7 +2084,7 @@ const AI_TOOLS = [
 			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
 			await ctx.ensureEditing();
 			const baseFont = await ctx.resolveFont(args.font || "");
-			if (!nativeHost && !baseFont.fontID && !baseFont.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+			if (!nativeHost && !baseFont.fontID && !baseFont.bytes) throw missingFontError();
 			const extraImages = [];
 			const svgTargets = [];
 			const usedNames = new Set();
@@ -2386,7 +2421,7 @@ const AI_TOOLS = [
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
 			const binder = makeRichTextFontBinder(ctx);
 			const baseFontRef = await binder.bind(args.font || "");
-			if (!nativeHost && !baseFontRef) throw new Error("请先在文档栏点击系统或添加字体");
+			if (!nativeHost && !baseFontRef) throw missingFontError();
 			const baseSize = ptToMM(args.fontSize || 12);
 			const baseFmt = {
 				font: baseFontRef,
@@ -2962,7 +2997,7 @@ const AI_TOOLS = [
 		async run(ctx, args) {
 			await ctx.ensureEditing();
 			const font = await ctx.resolveFont(args.font || "", { needBytes: true });
-			if (!font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+			if (!font.bytes) throw missingFontError();
 			const text = String(args.text || "").trim();
 			if (!text) throw new Error("缺少水印文字");
 			const now = ctx.getState();
@@ -2999,7 +3034,7 @@ const AI_TOOLS = [
 				pages: { type: "string", description: "页码范围如1-5，留空为全部" },
 				font: { type: "string", description: "可选眉脚字体名" },
 				fontSize: { type: "number", description: "可选眉脚字号pt" },
-				color: { type: "string", description: "可选眉脚颜色#RRGGBB" },
+				color: { type: "string", description: "可选眉脚颜色（支持#RRGGBB或#RRGGBBAA）" },
 				differentFirst: { type: "boolean", description: "为true时首页单独设置或隐藏眉脚" },
 				differentOddEven: { type: "boolean", description: "为true时奇偶页分别使用常规(奇数)与even(偶数)槽位" },
 				overlap: { type: "string", enum: ["overlay", "shrink", "overwrite"], description: "与正文重叠处理：overlay叠加/shrink缩页避让/overwrite覆写" },
@@ -3043,7 +3078,7 @@ const AI_TOOLS = [
 				return { detail: "已清除", result: { ok: true } };
 			}
 			const font = await ctx.resolveFont(args.font || "");
-			if (!nativeHost && !font.fontID && !font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+			if (!nativeHost && !font.fontID && !font.bytes) throw missingFontError();
 			const footerFont = font.fontID || (font.bytes ? "__same_as_header__" : "");
 			const rule = buildHeaderFooterRuleSpec(args, font.fontID, footerFont);
 			if (!rule) throw new Error("请至少填写页眉、页脚文本或分隔线");
@@ -3220,7 +3255,7 @@ const AI_TOOLS = [
 				runs: RICH_RUNS_SCHEMA,
 				font: { type: "string", description: "新字体名" },
 				fontSize: { type: "number", description: "新字号pt" },
-				color: { type: "string", description: "新文字颜色#RRGGBB" },
+				color: { type: "string", description: "新文字颜色（支持#RRGGBB或#RRGGBBAA）" },
 				bold: { type: "boolean" },
 				italic: { type: "boolean" },
 				underline: { type: "boolean" },
@@ -3352,7 +3387,7 @@ const AI_TOOLS = [
 					}
 					if (args.font !== undefined && (args.text === undefined || remainingPlain.length > 1)) {
 						const font = await ctx.resolveFont(args.font, { needBytes: true });
-						if (!font.bytes) throw new Error("请先在文档栏点击系统或添加字体");
+						if (!font.bytes) throw missingFontError();
 						const fontTargets = args.text !== undefined ? remainingPlain.slice(1) : remainingPlain;
 						const ok = await ctx.changeDocument("ofdgoStyleText", pageIdx, fontTargets, font.bytes, 0, null);
 						if (!ok) throw new Error("修改字体失败");
@@ -3385,10 +3420,16 @@ const AI_TOOLS = [
 			const strokeGradient = normalizeGradientInput(args.strokeGradient);
 			const hasPathStyle = typeof args.fill === "boolean" || args.fillColor !== undefined || Boolean(fillGradient)
 				|| typeof args.stroke === "boolean" || args.strokeColor !== undefined || Boolean(strokeGradient) || args.lineWidth !== undefined;
+			const allPathTargets = hitIDs.length > 0 && hitIDs.every(id => objMap.get(id)?.type === "PathObject");
+			let opacityMerged = false;
 			if (hasPathStyle) {
 				const pathExtra = {};
 				if (fillGradient) pathExtra.fillGradient = fillGradient;
 				if (strokeGradient) pathExtra.strokeGradient = strokeGradient;
+				if (args.opacity !== undefined && allPathTargets) {
+					pathExtra.opacity = Math.max(0, Math.min(1, Number(args.opacity)));
+					opacityMerged = true;
+				}
 				const pathArgs = [
 					pageIdx, hitIDs,
 					typeof args.fill === "boolean" ? args.fill : (fillGradient ? true : null),
@@ -3402,7 +3443,7 @@ const AI_TOOLS = [
 				if (!ok) throw new Error("修改图形样式失败");
 				changed = true;
 			}
-			if (args.opacity !== undefined) {
+			if (args.opacity !== undefined && !opacityMerged) {
 				const alpha = Math.max(0, Math.min(255, Math.round(Number(args.opacity) * 255)));
 				const ok = await ctx.changeDocument("ofdgoStyleObjects", pageIdx, hitIDs, { alpha });
 				if (!ok) throw new Error("修改透明度失败");
@@ -5221,11 +5262,13 @@ class AssistantController {
 		const prev = this.getTabState(this.currentTabId);
 		const box = this.options.messages;
 		prev.scrollTop = box.scrollTop;
+		this.switchingScroll = true;
 		while (box.firstChild) prev.fragment.append(box.firstChild);
 		this.currentTabId = tabId;
 		const next = this.getTabState(tabId);
 		box.append(next.fragment);
 		box.scrollTop = next.autoScroll ? box.scrollHeight : next.scrollTop;
+		requestAnimationFrame(() => { this.switchingScroll = false; });
 		this.paintStateMetrics(next);
 		this.renderAttachments(next);
 		this.syncRunningUI();
@@ -5241,6 +5284,7 @@ class AssistantController {
 		}
 		const prevBox = this.options.messages;
 		if (wasCurrent) {
+			this.switchingScroll = true;
 			while (prevBox.firstChild) src.fragment.append(prevBox.firstChild);
 		}
 		this.tabStates.set(fromId, this.newTabState());
@@ -5252,8 +5296,10 @@ class AssistantController {
 		this.tabStates.set(toId, src);
 		if (wasCurrent) this.currentTabId = toId;
 		if (wasCurrent || this.currentTabId === toId) {
+			this.switchingScroll = true;
 			prevBox.replaceChildren(src.fragment);
 			prevBox.scrollTop = src.autoScroll ? prevBox.scrollHeight : src.scrollTop;
+			requestAnimationFrame(() => { this.switchingScroll = false; });
 			this.paintStateMetrics(src);
 			this.renderAttachments(src);
 			this.syncRunningUI();
@@ -5419,6 +5465,7 @@ class AssistantController {
 			(nextTab === "assistant" ? assistantTab : infoTab).focus();
 		});
 		messages.addEventListener("scroll", () => {
+			if (this.switchingScroll) return;
 			const ts = this.getTabState();
 			ts.autoScroll = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 36;
 			ts.scrollTop = messages.scrollTop;
@@ -6552,6 +6599,17 @@ export function createAssistantFeature(api) {
 		if (explicit || !alreadyVisible) {
 			if (st.pageIndex !== pageIndex || !rendered) {
 				await api.renderPage(pageIndex);
+			} else if (explicit && box) {
+				const shell = api.pageView.pageShell(pageIndex);
+				const pageInfo = st.doc?.pages?.[pageIndex];
+				const scroller = shell?.closest?.(".viewer-panel");
+				if (shell && pageInfo?.height > 0 && scroller) {
+					const shellRect = shell.getBoundingClientRect();
+					const scrollerRect = scroller.getBoundingClientRect();
+					const ratioY = Math.max(0, Math.min(1, ((Number(box.y) || 0) + (Number(box.height) || 0) / 2) / pageInfo.height));
+					const targetY = scroller.scrollTop + (shellRect.top - scrollerRect.top) + shellRect.height * ratioY - scroller.clientHeight / 2;
+					scroller.scrollTop = Math.max(0, targetY);
+				}
 			}
 		}
 		if (highlight && box) flashBox(pageIndex, box, tab);
@@ -6751,15 +6809,16 @@ export function createAssistantFeature(api) {
 	const createBlankDocument = async (title, width, height, fromTab = null, onTabReady = null) => {
 		const w = Number.isFinite(width) && width > 20 ? width : 210, h = Number.isFinite(height) && height > 20 ? height : 297;
 		const rawTitle = String(title || "").replace(/\s+/g, " ").trim();
-		const docTitle = rawTitle || "OFDGo";
+		const docTitle = rawTitle || "未命名";
 		const target = await openTargetTab(fromTab || api.getTab());
 		if (onTabReady && target && target !== fromTab) onTabReady(target);
 		await api.ensureEngine(target);
-		const doc = await api.callTab(target, "ofdgoCreateDocument", docTitle, w, h, target.state.renderAnnotations);
+		const rawDoc = await api.callTab(target, "ofdgoCreateDocument", docTitle, w, h, target.state.renderAnnotations);
+		const doc = api.normalizeDoc ? api.normalizeDoc(rawDoc) : rawDoc;
 		if (!target.closed) {
-			const safeBase = rawTitle && rawTitle !== "未命名"
-				? rawTitle.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").replace(/\.ofd$/i, "").replace(/^[.\s_]+|[.\s_]+$/g, "").slice(0, 32).trim() || "OFDGo"
-				: "OFDGo";
+			const safeBase = rawTitle
+				? rawTitle.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").replace(/\.ofd$/i, "").replace(/^[.\s_]+|[.\s_]+$/g, "").slice(0, 32).trim() || "未命名"
+				: "未命名";
 			Object.assign(target.state, { fileName: `${safeBase}.ofd`, editing: true, editorInfo: api.editorInfo(doc), dirty: true, doc });
 			if (isTabForeground(target)) await api.mountCreated(target, doc);
 			else { api.clearCaches(target.state); await api.refreshTab(target); }

@@ -5704,8 +5704,7 @@ export function createPageView(context) {
 				thumb.dataset.renderKey = renderKey;
 				thumb._page = cachedDom.page || null;
 			} else {
-				const readyPage = (page.index === context.state.pageIndex || page.index === pageView.pairPageIndex(context.state.pageIndex))
-					&& !context.state.viewerFastScroll && !context.state.viewerScrollTimer
+				const readyPage = !context.state.viewerFastScroll && !context.state.viewerScrollTimer
 					? pageView.getThumbnailPage(page.index)
 					: null;
 				if (readyPage?.svg) {
@@ -6223,27 +6222,33 @@ export function createPageView(context) {
 				return;
 			}
 			const prevNode = thumbSVGNode(container);
-			if (prevNode) revokeThumbNode(prevNode);
-			container._svgNode = null;
-			delete container.dataset.renderKey;
-			delete container.dataset.pendingRenderKey;
-			container.replaceChildren();
 			if (!svgText) {
+				if (prevNode) revokeThumbNode(prevNode);
+				container._svgNode = null;
+				delete container.dataset.renderKey;
+				delete container.dataset.pendingRenderKey;
+				container.replaceChildren();
 				container._page = null;
 				container.classList.remove("error");
 				container.classList.add("pending");
 				container.textContent = String(index + 1);
 				return;
 			}
+			const commitThumbNode = (node, pageObj) => {
+				const oldNode = thumbSVGNode(container);
+				container.classList.remove("pending", "error");
+				container.replaceChildren(node);
+				if (oldNode && oldNode !== node) revokeThumbNode(oldNode);
+				container._svgNode = node;
+				delete container.dataset.pendingRenderKey;
+				container.dataset.renderKey = renderKey;
+				container._page = pageObj;
+			};
 			const detached = getDetachedThumbs(context.state);
 			const cached = detached.get(index);
 			if (cached && cached.renderKey === renderKey) {
 				detached.delete(index);
-				container.classList.remove("pending", "error");
-				container.append(cached.svg);
-				container._svgNode = cached.svg;
-				container.dataset.renderKey = renderKey;
-				container._page = cached.page || page || pageView.getThumbnailPage(index);
+				commitThumbNode(cached.svg, cached.page || page || pageView.getThumbnailPage(index));
 				return;
 			}
 			const resolvedPage = page || pageView.getThumbnailPage(index);
@@ -6257,11 +6262,15 @@ export function createPageView(context) {
 						img.draggable = false;
 						img.alt = "";
 						img.src = imageEntry.url;
-						container.classList.remove("pending", "error");
-						container.append(img);
-						container._svgNode = img;
-						container.dataset.renderKey = renderKey;
-						container._page = resolvedPage;
+						if (prevNode && typeof img.decode === "function") {
+							container.dataset.pendingRenderKey = renderKey;
+							img.decode().catch(() => {}).then(() => {
+								if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) return;
+								commitThumbNode(img, resolvedPage);
+							});
+						} else {
+							commitThumbNode(img, resolvedPage);
+						}
 						return;
 					}
 				}
@@ -6292,12 +6301,18 @@ export function createPageView(context) {
 							}
 						}, { once: true });
 						img.src = blobUrl;
-						container.classList.remove("pending", "error");
-						container.replaceChildren(img);
-						container._svgNode = img;
-						delete container.dataset.pendingRenderKey;
-						container.dataset.renderKey = renderKey;
-						container._page = resolvedPage;
+						if (thumbSVGNode(container) && typeof img.decode === "function") {
+							container.dataset.pendingRenderKey = renderKey;
+							img.decode().catch(() => {}).then(() => {
+								if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) {
+									revokeThumbNode(img);
+									return;
+								}
+								commitThumbNode(img, resolvedPage);
+							});
+						} else {
+							commitThumbNode(img, resolvedPage);
+						}
 					};
 					const inlineInfo = canInlineThumbImages(resolvedPage, context.state.svgImages, svgText);
 					if (inlineInfo?.ready) {
@@ -6309,9 +6324,11 @@ export function createPageView(context) {
 					} else if (inlineInfo?.needed?.length) {
 						container.dataset.pendingRenderKey = renderKey;
 						container._page = resolvedPage;
-						container.classList.remove("error");
-						container.classList.add("pending");
-						container.textContent = String(index + 1);
+						if (!prevNode) {
+							container.classList.remove("error");
+							container.classList.add("pending");
+							container.textContent = String(index + 1);
+						}
 						Promise.all(inlineInfo.needed.map(item => loadImageDataURL(item.entry))).then(() => {
 							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) return;
 							try {
@@ -6320,14 +6337,11 @@ export function createPageView(context) {
 									mountBlobImg(standalone);
 								} else {
 									const isolated = createIsolatedThumbNode(pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage, { isolated: true }));
-									container.classList.remove("pending", "error");
-									container.replaceChildren(isolated);
-									container._svgNode = isolated;
-									delete container.dataset.pendingRenderKey;
-									container.dataset.renderKey = renderKey;
-									container._page = resolvedPage;
+									commitThumbNode(isolated, resolvedPage);
 								}
 							} catch {
+								const oldNode = thumbSVGNode(container);
+								if (oldNode) revokeThumbNode(oldNode);
 								container._svgNode = null;
 								container._page = null;
 								delete container.dataset.renderKey;
@@ -6341,8 +6355,7 @@ export function createPageView(context) {
 					}
 				}
 				const isolated = createIsolatedThumbNode(pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage, { isolated: true }));
-				container.classList.remove("pending", "error");
-				container.append(isolated);
+				commitThumbNode(isolated, resolvedPage);
 				container._svgNode = isolated;
 				container.dataset.renderKey = renderKey;
 				container._page = resolvedPage;

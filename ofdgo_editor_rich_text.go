@@ -183,6 +183,22 @@ func richTextAutoWidthOffset(current, next RichText, oldWidth, newWidth float64)
 // 入参: objects 标准子对象
 // 返回: string 稳定内容摘要
 func richTextDigest(objects []GraphicObject) string {
+	clearPaintSpace := func(paint *FillColor) {
+		if paint == nil {
+			return
+		}
+		paint.ColorSpace = ""
+		if paint.AxialShd != nil {
+			for i := range paint.AxialShd.Segment {
+				paint.AxialShd.Segment[i].Color.ColorSpace = ""
+			}
+		}
+		if paint.RadialShd != nil {
+			for i := range paint.RadialShd.Segment {
+				paint.RadialShd.Segment[i].Color.ColorSpace = ""
+			}
+		}
+	}
 	copy := cloneEditorData(objects)
 	for i := range copy {
 		o := &copy[i]
@@ -193,21 +209,13 @@ func richTextDigest(objects []GraphicObject) string {
 			o.TextObject.Font = ""
 			o.TextObject.CGTransform = nil
 			o.TextObject.layout = nil
-			if o.TextObject.FillColor != nil {
-				o.TextObject.FillColor.ColorSpace = ""
-			}
-			if o.TextObject.StrokeColor != nil {
-				o.TextObject.StrokeColor.ColorSpace = ""
-			}
+			clearPaintSpace(o.TextObject.FillColor)
+			clearPaintSpace((*FillColor)(o.TextObject.StrokeColor))
 		}
 		if o.PathObject != nil {
 			o.PathObject.ID = ""
-			if o.PathObject.FillColor != nil {
-				o.PathObject.FillColor.ColorSpace = ""
-			}
-			if o.PathObject.StrokeColor != nil {
-				o.PathObject.StrokeColor.ColorSpace = ""
-			}
+			clearPaintSpace(o.PathObject.FillColor)
+			clearPaintSpace((*FillColor)(o.PathObject.StrokeColor))
 		}
 	}
 	data, _ := json.Marshal(copy)

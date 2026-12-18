@@ -92,6 +92,114 @@ type aiStreamCancel struct {
 	superseded bool
 }
 
+// parseRetryAfterMS 解析HTTP Retry-After响应头并返回限流重试毫秒数（上限60秒）
+// 入参: raw 响应头原文
+// 返回: int 重试毫秒数，无效时为0
+func parseRetryAfterMS(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(s, 64); err == nil && secs > 0 {
+		return int(min(60000.0, secs*1000.0))
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		if d := time.Until(ts); d > 0 {
+			return int(min(int64(60000), d.Milliseconds()))
+		}
+	}
+	return 0
+}
+
+// parseAIRequestArgs 校验并提取AI请求参数，仅允许http与https地址
+// 入参: args 前端参数映射
+// 返回: aiRequestArgs 规范化参数, error 参数校验错误
+func parseAIRequestArgs(args map[string]any) (aiRequestArgs, error) {
+	rawURL, _ := args["url"].(string)
+	rawURL = strings.TrimSpace(rawURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed == nil {
+		return aiRequestArgs{}, fmt.Errorf("接口地址无效")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return aiRequestArgs{}, fmt.Errorf("接口地址无效")
+	}
+	method, _ := args["method"].(string)
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = http.MethodPost
+	}
+	if method != http.MethodGet && method != http.MethodPost {
+		return aiRequestArgs{}, fmt.Errorf("请求方法不支持")
+	}
+	var headers map[string]string
+	if rawHeaders, ok := args["headers"].(map[string]any); ok && len(rawHeaders) > 0 {
+		headers = make(map[string]string, len(rawHeaders))
+		for k, v := range rawHeaders {
+			if s, ok := v.(string); ok {
+				headers[k] = s
+			}
+		}
+	}
+	id, _ := args["id"].(string)
+	body, _ := args["body"].(string)
+	return aiRequestArgs{
+		ID:      strings.TrimSpace(id),
+		URL:     rawURL,
+		Method:  method,
+		Headers: headers,
+		Body:    body,
+	}, nil
+}
+
+// newAIHTTPRequest 按校验后的参数构造带Context和请求头的HTTP请求
+// 入参: ctx 调用Context, reqArgs 规范化请求参数
+// 返回: *http.Request HTTP请求对象, error 构造错误
+func newAIHTTPRequest(ctx context.Context, reqArgs aiRequestArgs) (*http.Request, error) {
+	var bodyReader io.Reader
+	if reqArgs.Method == http.MethodPost {
+		bodyReader = strings.NewReader(reqArgs.Body)
+	}
+	req, err := http.NewRequestWithContext(ctx, reqArgs.Method, reqArgs.URL, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range reqArgs.Headers {
+		key := strings.TrimSpace(k)
+		if key == "" || strings.EqualFold(key, "Host") {
+			continue
+		}
+		req.Header.Set(key, v)
+	}
+	return req, nil
+}
+
+// readLimitedLine 按单行字节上限读取一行SSE数据，短行直接返回避免冗余拷贝
+// 入参: reader 缓冲读取器, limit 单行最大字节数
+// 返回: string 单行内容, error 读取或超限错误
+func readLimitedLine(reader *bufio.Reader, limit int) (string, error) {
+	chunk, err := reader.ReadSlice('\n')
+	if len(chunk) > limit {
+		return "", fmt.Errorf("响应单行超过大小限制")
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return string(chunk), err
+	}
+	var buf strings.Builder
+	buf.Write(chunk)
+	for {
+		chunk, err = reader.ReadSlice('\n')
+		if buf.Len()+len(chunk) > limit {
+			return "", fmt.Errorf("响应单行超过大小限制")
+		}
+		buf.Write(chunk)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return buf.String(), err
+		}
+	}
+}
+
 // aiFetch 执行非流式AI接口请求（如拉取模型列表或连接测试）并返回状态码与响应文本
 // 入参: ctx 调用Context, args 前端请求参数
 // 返回: map[string]any 状态与响应正文, error 网络或校验错误
@@ -249,6 +357,18 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 			}
 			return true
 		}
+		emitStreamStop := func() {
+			if isSuperseded() {
+				return
+			}
+			if idleTimedOut.Load() {
+				emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": "流式响应读取超时"})
+				return
+			}
+			if streamCtx.Err() != nil {
+				emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
+			}
+		}
 		for {
 			line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
 			if len(line) > 0 {
@@ -258,26 +378,21 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 				return
 			}
 			if readErr != nil && streamCtx.Err() != nil {
-				if idleTimedOut.Load() {
-					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": "流式响应读取超时"})
-					return
-				}
-				emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
+				emitStreamStop()
 				return
 			}
 			if len(line) > 0 {
 				pending = append(pending, strings.TrimRight(line, "\r\n"))
 				if len(pending) >= aiStreamBatchLimit || reader.Buffered() == 0 || time.Since(lastFlush) >= aiStreamBatchInterval {
 					if !flushLines() {
-						if !isSuperseded() && streamCtx.Err() != nil && !idleTimedOut.Load() {
-							emitTerminal(map[string]any{"id": reqArgs.ID, "type": "aborted"})
-						}
+						emitStreamStop()
 						return
 					}
 				}
 			}
 			if readErr != nil {
 				if !flushLines() {
+					emitStreamStop()
 					return
 				}
 				if errors.Is(readErr, io.EOF) {
@@ -290,25 +405,6 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		}
 	}()
 	return nil, nil
-}
-
-// parseRetryAfterMS 解析HTTP Retry-After响应头并返回限流重试毫秒数（上限60秒）
-// 入参: raw 响应头原文
-// 返回: int 重试毫秒数，无效时为0
-func parseRetryAfterMS(raw string) int {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0
-	}
-	if secs, err := strconv.ParseFloat(s, 64); err == nil && secs > 0 {
-		return int(min(60000.0, secs*1000.0))
-	}
-	if ts, err := http.ParseTime(s); err == nil {
-		if d := time.Until(ts); d > 0 {
-			return int(min(int64(60000), d.Milliseconds()))
-		}
-	}
-	return 0
 }
 
 // aiCancel 中止指定标识的在途AI流式HTTP请求
@@ -338,94 +434,5 @@ func (h *host) cancelAllAI() {
 	h.aiMu.Unlock()
 	for _, entry := range cancels {
 		entry.cancel()
-	}
-}
-
-// parseAIRequestArgs 校验并提取AI请求参数，仅允许http与https地址
-// 入参: args 前端参数映射
-// 返回: aiRequestArgs 规范化参数, error 参数校验错误
-func parseAIRequestArgs(args map[string]any) (aiRequestArgs, error) {
-	rawURL, _ := args["url"].(string)
-	rawURL = strings.TrimSpace(rawURL)
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed == nil {
-		return aiRequestArgs{}, fmt.Errorf("接口地址无效")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
-		return aiRequestArgs{}, fmt.Errorf("接口地址无效")
-	}
-	method, _ := args["method"].(string)
-	method = strings.ToUpper(strings.TrimSpace(method))
-	if method == "" {
-		method = http.MethodPost
-	}
-	if method != http.MethodGet && method != http.MethodPost {
-		return aiRequestArgs{}, fmt.Errorf("请求方法不支持")
-	}
-	var headers map[string]string
-	if rawHeaders, ok := args["headers"].(map[string]any); ok && len(rawHeaders) > 0 {
-		headers = make(map[string]string, len(rawHeaders))
-		for k, v := range rawHeaders {
-			if s, ok := v.(string); ok {
-				headers[k] = s
-			}
-		}
-	}
-	id, _ := args["id"].(string)
-	body, _ := args["body"].(string)
-	return aiRequestArgs{
-		ID:      strings.TrimSpace(id),
-		URL:     rawURL,
-		Method:  method,
-		Headers: headers,
-		Body:    body,
-	}, nil
-}
-
-// newAIHTTPRequest 按校验后的参数构造带Context和请求头的HTTP请求
-// 入参: ctx 调用Context, reqArgs 规范化请求参数
-// 返回: *http.Request HTTP请求对象, error 构造错误
-func newAIHTTPRequest(ctx context.Context, reqArgs aiRequestArgs) (*http.Request, error) {
-	var bodyReader io.Reader
-	if reqArgs.Method == http.MethodPost {
-		bodyReader = strings.NewReader(reqArgs.Body)
-	}
-	req, err := http.NewRequestWithContext(ctx, reqArgs.Method, reqArgs.URL, bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range reqArgs.Headers {
-		key := strings.TrimSpace(k)
-		if key == "" || strings.EqualFold(key, "Host") {
-			continue
-		}
-		req.Header.Set(key, v)
-	}
-	return req, nil
-}
-
-// readLimitedLine 按单行字节上限读取一行SSE数据，短行直接返回避免冗余拷贝
-// 入参: reader 缓冲读取器, limit 单行最大字节数
-// 返回: string 单行内容, error 读取或超限错误
-func readLimitedLine(reader *bufio.Reader, limit int) (string, error) {
-	chunk, err := reader.ReadSlice('\n')
-	if len(chunk) > limit {
-		return "", fmt.Errorf("响应单行超过大小限制")
-	}
-	if !errors.Is(err, bufio.ErrBufferFull) {
-		return string(chunk), err
-	}
-	var buf strings.Builder
-	buf.Write(chunk)
-	for {
-		chunk, err = reader.ReadSlice('\n')
-		if buf.Len()+len(chunk) > limit {
-			return "", fmt.Errorf("响应单行超过大小限制")
-		}
-		buf.Write(chunk)
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return buf.String(), err
-		}
 	}
 }

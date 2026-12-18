@@ -232,36 +232,36 @@ func parseBrowserRGB(value string) (string, error) {
 
 // parsePathExtraStyle 解析以JSON对象文本传入的路径扩展样式
 // 入参: raw 浏览器传入的可选扩展样式JSON字符串
-// 返回: pathExtraStyle 解析结果, bool 是否传入有效扩展样式, error 格式或取值错误
-func parsePathExtraStyle(raw platformValue) (pathExtraStyle, bool, error) {
+// 返回: pathExtraStyle 解析结果, bool 是否消费该JSON参数槽位, bool 是否包含有效样式字段, error 格式或取值错误
+func parsePathExtraStyle(raw platformValue) (pathExtraStyle, bool, bool, error) {
 	trimmed := strings.TrimSpace(optionalString(raw))
 	if !strings.HasPrefix(trimmed, "{") {
-		return pathExtraStyle{}, false, nil
+		return pathExtraStyle{}, false, false, nil
 	}
 	var out pathExtraStyle
 	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return pathExtraStyle{}, false, fmt.Errorf("invalid path extra style: %w", err)
+		return pathExtraStyle{}, false, false, fmt.Errorf("invalid path extra style: %w", err)
 	}
 	if out.Opacity == nil && out.Alpha == nil && out.FillGradient == nil && out.StrokeGradient == nil {
-		return pathExtraStyle{}, false, nil
+		return pathExtraStyle{}, true, false, nil
 	}
 	if out.Opacity != nil && (math.IsNaN(*out.Opacity) || math.IsInf(*out.Opacity, 0) || *out.Opacity < 0 || *out.Opacity > 1) {
-		return pathExtraStyle{}, false, fmt.Errorf("path opacity must be between 0 and 1")
+		return pathExtraStyle{}, false, false, fmt.Errorf("path opacity must be between 0 and 1")
 	}
 	if out.Alpha != nil && (*out.Alpha < 0 || *out.Alpha > 255) {
-		return pathExtraStyle{}, false, fmt.Errorf("path alpha must be between 0 and 255")
+		return pathExtraStyle{}, false, false, fmt.Errorf("path alpha must be between 0 and 255")
 	}
 	if out.FillGradient != nil {
 		if err := out.FillGradient.Validate(); err != nil {
-			return pathExtraStyle{}, false, err
+			return pathExtraStyle{}, false, false, err
 		}
 	}
 	if out.StrokeGradient != nil {
 		if err := out.StrokeGradient.Validate(); err != nil {
-			return pathExtraStyle{}, false, err
+			return pathExtraStyle{}, false, false, err
 		}
 	}
-	return out, true, nil
+	return out, true, true, nil
 }
 
 // parseRawTableBorderSide 将浏览器单边边框参数转换为核心引擎结构
@@ -7444,9 +7444,9 @@ func (e *businessEngine) pathStyleFromJS(args []platformValue) (ofdgo.PathStyle,
 }
 
 // applyPathExtraStyle 将可选透明度与局部盒渐变合入路径样式增量
-// 入参: style 目标样式增量指针, extra 扩展样式, localBox 路径局部坐标盒
+// 入参: editor 目标编辑器, style 目标样式增量指针, extra 扩展样式, localBox 路径局部坐标盒
 // 返回: error 渐变构造错误
-func (e *businessEngine) applyPathExtraStyle(style *ofdgo.PathStyle, extra pathExtraStyle, localBox ofdgo.Box) error {
+func (e *businessEngine) applyPathExtraStyle(editor *ofdgo.Editor, style *ofdgo.PathStyle, extra pathExtraStyle, localBox ofdgo.Box) error {
 	if extra.Alpha != nil {
 		a := *extra.Alpha
 		style.Alpha = &a
@@ -7455,7 +7455,7 @@ func (e *businessEngine) applyPathExtraStyle(style *ofdgo.PathStyle, extra pathE
 		style.Alpha = &a
 	}
 	if extra.FillGradient != nil {
-		fc, err := e.currentEditor.GradientFillColor(localBox, *extra.FillGradient)
+		fc, err := editor.GradientFillColor(localBox, *extra.FillGradient)
 		if err != nil {
 			return err
 		}
@@ -7466,7 +7466,7 @@ func (e *businessEngine) applyPathExtraStyle(style *ofdgo.PathStyle, extra pathE
 		}
 	}
 	if extra.StrokeGradient != nil {
-		fc, err := e.currentEditor.GradientFillColor(localBox, *extra.StrokeGradient)
+		fc, err := editor.GradientFillColor(localBox, *extra.StrokeGradient)
 		if err != nil {
 			return err
 		}
@@ -7502,19 +7502,21 @@ func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 	}
 	scopeArgs := args[11:]
 	if len(args) > 11 {
-		extra, hasExtra, extraErr := parsePathExtraStyle(args[11])
+		extra, consumed, hasExtra, extraErr := parsePathExtraStyle(args[11])
 		if extraErr != nil {
 			return nil, extraErr
+		}
+		if consumed {
+			scopeArgs = args[12:]
 		}
 		if hasExtra {
 			localBox := ofdgo.Box{W: max(0.01, math.Abs(box.W)), H: max(0.01, math.Abs(box.H))}
 			if b, bErr := ofdgo.ParseBox(path.Boundary); bErr == nil && b.W > 0 && b.H > 0 {
 				localBox = ofdgo.Box{W: b.W, H: b.H}
 			}
-			if err := e.applyPathExtraStyle(&style, extra, localBox); err != nil {
+			if err := e.applyPathExtraStyle(e.currentEditor, &style, extra, localBox); err != nil {
 				return nil, err
 			}
-			scopeArgs = args[12:]
 		}
 	}
 	updated, err := ofdgo.StylePath(path, style)
@@ -7536,13 +7538,13 @@ func (e *businessEngine) updatePathStyle(args []platformValue) (any, error) {
 			return err
 		}
 		if len(args) > 7 {
-			extra, hasExtra, extraErr := parsePathExtraStyle(args[7])
+			extra, _, hasExtra, extraErr := parsePathExtraStyle(args[7])
 			if extraErr != nil {
 				return extraErr
 			}
 			if hasExtra {
 				if extra.FillGradient == nil && extra.StrokeGradient == nil {
-					if err := e.applyPathExtraStyle(&style, extra, ofdgo.Box{W: 1, H: 1}); err != nil {
+					if err := e.applyPathExtraStyle(e.currentEditor, &style, extra, ofdgo.Box{W: 1, H: 1}); err != nil {
 						return err
 					}
 					return e.currentEditor.UpdatePathStyle(page, ids, style)
@@ -7568,7 +7570,7 @@ func (e *businessEngine) updatePathStyle(args []platformValue) (any, error) {
 							localBox = ofdgo.Box{W: 100, H: 100}
 						}
 						itemStyle := style
-						if err := e.applyPathExtraStyle(&itemStyle, extra, localBox); err != nil {
+						if err := e.applyPathExtraStyle(editor, &itemStyle, extra, localBox); err != nil {
 							return err
 						}
 						if err := editor.UpdatePathStyle(page, []string{id}, itemStyle); err != nil {
@@ -7835,6 +7837,9 @@ func (e *businessEngine) insertSVG(args []platformValue) (any, error) {
 	if strings.TrimSpace(svgText) == "" {
 		return nil, fmt.Errorf("svg content is empty")
 	}
+	if args[2].Type() != platformTypeNumber || args[3].Type() != platformTypeNumber || args[4].Type() != platformTypeNumber {
+		return nil, fmt.Errorf("invalid svg placement")
+	}
 	x, y, width := args[2].Float(), args[3].Float(), args[4].Float()
 	height := 0.0
 	if len(args) > 5 && args[5].Type() == platformTypeNumber {
@@ -7901,6 +7906,9 @@ func (e *businessEngine) insertImage(args []platformValue) (any, error) {
 	}
 	if err := e.requireActiveEditor(); err != nil {
 		return nil, err
+	}
+	if args[2].Type() != platformTypeNumber || args[3].Type() != platformTypeNumber || args[4].Type() != platformTypeNumber {
+		return nil, fmt.Errorf("invalid svg placement")
 	}
 	x, y, width := args[2].Float(), args[3].Float(), args[4].Float()
 	if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) || math.IsNaN(width) || math.IsInf(width, 0) || width <= 0 {

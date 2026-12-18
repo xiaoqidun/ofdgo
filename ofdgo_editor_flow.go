@@ -30,6 +30,12 @@ import (
 // errFlowTOCDryRun 标识前置自动目录多遍试排的内部无损回滚哨兵错误
 var errFlowTOCDryRun = errors.New("flow toc dry run")
 
+// flowTextReplacer 规整流式文本中的回车换行与制表符
+var flowTextReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "  ")
+
+// flowCodeReplacer 规整代码块文本中的回车换行与四空格制表符
+var flowCodeReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "    ")
+
 // flowRunLinkRange 记录单段富文本内某段行内链接对应的逻辑rune区间与跳转目标
 type flowRunLinkRange struct {
 	start int
@@ -57,12 +63,6 @@ type flowListItem struct {
 	links  []flowRunLinkRange
 	insetX float64
 }
-
-// flowTextReplacer 规整流式文本中的回车换行与制表符
-var flowTextReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "  ")
-
-// flowCodeReplacer 规整代码块文本中的回车换行与四空格制表符
-var flowCodeReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\t", "    ")
 
 // flowLayoutState 维护单次流式排版事务中的游标位置、页面尺寸、字体缓存与待提交标引
 type flowLayoutState struct {
@@ -117,6 +117,8 @@ type flowMeasuredImage struct {
 	sa         float64
 	capReserve float64
 	caption    *flowMeasuredRich
+	svgRoot    *svgNode
+	svgViewBox Box
 }
 
 // flowMeasuredCodeLine 缓存单行代码测高结果，空行textLayout为空
@@ -219,6 +221,292 @@ func tocEntriesConverged(prev, next []FlowTOCEntry) bool {
 	return true
 }
 
+// nestedFlowListStyle 返回未显式指定风格的子列表默认递进编号或符号风格
+// 入参: parent 父级列表风格
+// 返回: FlowListStyle 子级默认列表风格
+func nestedFlowListStyle(parent FlowListStyle) FlowListStyle {
+	switch parent {
+	case FlowListChinese:
+		return FlowListChineseParen
+	case FlowListChineseParen:
+		return FlowListDecimal
+	case FlowListDecimal:
+		return FlowListBullet
+	case FlowListBullet:
+		return FlowListDash
+	default:
+		return FlowListBullet
+	}
+}
+
+// mergeParagraphRunsAndLinks 将按行切分的富文本与行内链接以空格合为单条列表项片段序列
+// 入参: groups 分段富文本组, linkGroups 分段链接区间组, prefixOffset 前缀字符偏移
+// 返回: []RichTextRun 合并后的片段列表, []flowRunLinkRange 合并后的链接区间
+func mergeParagraphRunsAndLinks(groups [][]RichTextRun, linkGroups [][]flowRunLinkRange, prefixOffset int) ([]RichTextRun, []flowRunLinkRange) {
+	var out []RichTextRun
+	var outLinks []flowRunLinkRange
+	pos := prefixOffset
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		if len(out) > 0 {
+			out = append(out, RichTextRun{Text: " ", Format: g[0].Format})
+			pos++
+		}
+		if i < len(linkGroups) {
+			for _, lr := range linkGroups[i] {
+				outLinks = append(outLinks, flowRunLinkRange{
+					start: pos + lr.start,
+					end:   pos + lr.end,
+					link:  lr.link,
+				})
+			}
+		}
+		for _, r := range g {
+			pos += len([]rune(r.Text))
+		}
+		out = append(out, g...)
+	}
+	return out, outLinks
+}
+
+// columnCardPadding 计算单栏卡片样式生效内边距并钳制防越界，未启用卡片样式时返回0
+// 入参: col 单栏配置, colW 单栏总宽毫米
+// 返回: float64 生效内边距毫米, bool 是否启用卡片样式
+func columnCardPadding(col FlowColumn, colW float64) (float64, bool) {
+	if col.Background == "" && col.Gradient == nil && col.BorderColor == "" && col.BorderWidth <= 0 && col.Padding <= 0 {
+		return 0, false
+	}
+	pad := defaultFlowColumnPadding
+	if col.Padding > 0 {
+		pad = col.Padding
+	}
+	return min(pad, max(0.0, (colW-10.0)/2)), true
+}
+
+// flowBorderRectangle 构造描边向内收敛的矩形边框路径对象
+// 入参: box 矩形毫米范围, strokeColor 描边颜色, lineWidth 线宽毫米
+// 返回: GraphicObject 标准路径对象
+func flowBorderRectangle(box Box, strokeColor string, lineWidth float64) GraphicObject {
+	stroke, fill := true, false
+	half := min(lineWidth/2, min(box.W, box.H)/4)
+	x1, y1 := half, half
+	x2, y2 := max(half, box.W-half), max(half, box.H-half)
+	return GraphicObject{
+		Type: "PathObject",
+		PathObject: &PathObject{
+			Boundary:        editorBoxString(box),
+			LineWidth:       lineWidth,
+			LineWidthSet:    true,
+			Stroke:          &stroke,
+			Fill:            &fill,
+			StrokeColor:     strokeColorFromString(strokeColor),
+			AbbreviatedData: fmt.Sprintf("M %s %s L %s %s L %s %s L %s %s C", ofdNumber(x1), ofdNumber(y1), ofdNumber(x2), ofdNumber(y1), ofdNumber(x2), ofdNumber(y2), ofdNumber(x1), ofdNumber(y2)),
+		},
+	}
+}
+
+// buildOutlineTreeFromHeadings 按标题层级将扁平标题落位序列构造为嵌套OFD目录树（页码转为1基）
+// 入参: headings 流式标题落位记录
+// 返回: []OutlineInfo 层级目录树
+func buildOutlineTreeFromHeadings(headings []FlowHeading) []OutlineInfo {
+	type outlineNode struct {
+		level    int
+		info     OutlineInfo
+		children []*outlineNode
+	}
+	var roots []*outlineNode
+	var stack []*outlineNode
+	for _, h := range headings {
+		title := strings.TrimSpace(h.Title)
+		if title == "" {
+			continue
+		}
+		lvl := h.Level
+		if lvl <= 0 {
+			lvl = 1
+		}
+		node := &outlineNode{level: lvl, info: OutlineInfo{Title: title, Expanded: true, Page: h.Page + 1}}
+		for len(stack) > 0 && stack[len(stack)-1].level >= lvl {
+			stack = stack[:len(stack)-1]
+		}
+		if len(stack) == 0 {
+			roots = append(roots, node)
+		} else {
+			parent := stack[len(stack)-1]
+			parent.children = append(parent.children, node)
+		}
+		stack = append(stack, node)
+	}
+	var materialize func([]*outlineNode) []OutlineInfo
+	materialize = func(nodes []*outlineNode) []OutlineInfo {
+		out := make([]OutlineInfo, len(nodes))
+		for i, n := range nodes {
+			item := n.info
+			if len(n.children) > 0 {
+				item.Children = materialize(n.children)
+			}
+			out[i] = item
+		}
+		return out
+	}
+	return materialize(roots)
+}
+
+// flattenOutlinesToTOC 将嵌套目录大纲树按先序遍历展开为流式目录块条目列表
+// 入参: items 目录树节点, level 当前1基层级
+// 返回: []FlowTOCEntry 展开后的目录条目
+func flattenOutlinesToTOC(items []OutlineInfo, level int) []FlowTOCEntry {
+	var out []FlowTOCEntry
+	for _, it := range items {
+		if title := strings.TrimSpace(it.Title); title != "" {
+			out = append(out, FlowTOCEntry{Level: level, Title: title, Page: it.Page})
+		}
+		if len(it.Children) > 0 {
+			out = append(out, flattenOutlinesToTOC(it.Children, level+1)...)
+		}
+	}
+	return out
+}
+
+// shouldKeepWithNext 判断排版块是否应与后续块保持同页，多级标题默认启用防孤立
+// 入参: blk 排版块
+// 返回: bool 是否启用防孤立
+func shouldKeepWithNext(blk FlowBlock) bool {
+	if blk.KeepWithNext != nil {
+		return *blk.KeepWithNext
+	}
+	return blk.Type == FlowBlockHeading
+}
+
+// computeColumnWidths 按比例权重分配多栏宽度并钳制栏间距，保证各栏保底宽度且总宽不超界
+// 入参: cols 栏列表, totalW 可用总宽毫米, gap 期望栏间距毫米
+// 返回: []float64 各栏宽度毫米, float64 钳制后的有效栏间距毫米
+func computeColumnWidths(cols []FlowColumn, totalW, gap float64) ([]float64, float64) {
+	n := len(cols)
+	maxGap := max(0.0, (totalW-float64(n)*10.0)/float64(max(1, n-1)))
+	effGap := min(gap, maxGap)
+	avail := max(0.0, totalW-effGap*float64(n-1))
+	minW := min(10.0, avail/float64(n))
+	extra := max(0.0, avail-minW*float64(n))
+	sum := 0.0
+	allPositive := true
+	for _, col := range cols {
+		if col.Width <= 0 {
+			allPositive = false
+			break
+		}
+		sum += col.Width
+	}
+	widths := make([]float64, n)
+	if allPositive && sum > 0 {
+		for i, col := range cols {
+			widths[i] = minW + extra*(col.Width/sum)
+		}
+		return widths, effGap
+	}
+	each := avail / float64(n)
+	for i := range widths {
+		widths[i] = each
+	}
+	return widths, effGap
+}
+
+// formatFlowListPrefix 根据列表风格与序号生成项目符号或层级编号前缀
+// 入参: style 生效列表风格, num 1基条目序号
+// 返回: string 格式化前缀文本
+func formatFlowListPrefix(style FlowListStyle, num int) string {
+	switch style {
+	case FlowListDash:
+		return "- "
+	case FlowListDecimal:
+		return strconv.Itoa(num) + ". "
+	case FlowListChinese:
+		return formatChineseNumber(num, false) + "、"
+	case FlowListChineseParen:
+		return "（" + formatChineseNumber(num, false) + "）"
+	default:
+		return "• "
+	}
+}
+
+// resolveFlowLineHeight 按块级、文档级与默认倍率计算生效行高（毫米）
+// 入参: blockLH 块级行高, docLH 文档默认行高, size 字号毫米, factor 默认倍率
+// 返回: float64 生效行高毫米
+func resolveFlowLineHeight(blockLH, docLH, size, factor float64) float64 {
+	if blockLH > 0 {
+		return blockLH
+	}
+	if docLH > 0 {
+		return max(docLH, math.Round(size*1.2*100)/100)
+	}
+	return math.Round(size*factor*100) / 100
+}
+
+// normalizeFlowText 规整文本中的回车换行与制表符，按需将换行折叠为空格
+// 入参: raw 原始文本, singleLine 是否折叠换行为空格
+// 返回: string 规整后文本
+func normalizeFlowText(raw string, singleLine bool) string {
+	s := flowTextReplacer.Replace(raw)
+	if singleLine {
+		return strings.ReplaceAll(s, "\n", " ")
+	}
+	return s
+}
+
+// sliceRichText 按逻辑rune偏移截取富文本片段区间，可选清除首行缩进用于跨页续段
+// 入参: rt 原富文本, from 起始rune索引, to 结束rune索引, dropIndent 是否清除首行缩进
+// 返回: RichText 截取后的富文本片段
+func sliceRichText(rt RichText, from, to int, dropIndent bool) RichText {
+	out := RichText{Layout: rt.Layout, AutoWidth: rt.AutoWidth}
+	if dropIndent {
+		out.Layout.FirstLineIndent = 0
+	}
+	pos := 0
+	for _, run := range rt.Runs {
+		runes := []rune(run.Text)
+		end := pos + len(runes)
+		if end > from && pos < to {
+			lo := max(from, pos) - pos
+			hi := min(to, end) - pos
+			if hi > lo {
+				out.Runs = append(out.Runs, RichTextRun{Text: string(runes[lo:hi]), Format: run.Format})
+			}
+		}
+		pos = end
+	}
+	return out
+}
+
+// richRunsPlainText 拼接富文本片段的纯文本内容用于空白判断
+// 入参: runs 富文本片段列表
+// 返回: string 拼接后纯文本
+func richRunsPlainText(runs []RichTextRun) string {
+	var b strings.Builder
+	for _, r := range runs {
+		b.WriteString(r.Text)
+	}
+	return b.String()
+}
+
+// mergeParagraphRunsWithSpace 将按行切分的富文本片段组以空格合为单条列表项片段序列
+// 入参: groups 分段富文本组
+// 返回: []RichTextRun 合并后的片段列表
+func mergeParagraphRunsWithSpace(groups [][]RichTextRun) []RichTextRun {
+	var out []RichTextRun
+	for _, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		if len(out) > 0 {
+			out = append(out, RichTextRun{Text: " ", Format: g[0].Format})
+		}
+		out = append(out, g...)
+	}
+	return out
+}
+
 // AppendFlowContent 按流式文档规范自动计算行高、分页、续段、前置可点击目录与跨页续表，整批写入单步撤销事务
 // 入参: ctx 取消Context（可为nil）, startPage 起始零基页码（负值表示末页）, startY 起始纵坐标毫米（小于顶边距时按顶边距起始）, spec 流式文档规范
 // 返回: FlowResult 排版页码范围与创建对象标识, error 校验、字体或提交错误
@@ -319,6 +607,14 @@ func (e *Editor) AppendFlowContent(ctx context.Context, startPage int, startY fl
 func (s *flowLayoutState) applySectionHeadersFooters() error {
 	e := s.editor
 	if s.hasSectionHF {
+		hadHF := false
+		if s.addedPages > 0 {
+			var hfErr error
+			hadHF, hfErr = e.HasHeaderFooterRules(s.ctx)
+			if hfErr != nil {
+				return hfErr
+			}
+		}
 		sections := append(append([]flowSectionRecord(nil), s.sections...), flowSectionRecord{
 			startPage: s.curSectionStart,
 			endPage:   s.curPage,
@@ -341,6 +637,9 @@ func (s *flowLayoutState) applySectionHeadersFooters() error {
 			if _, err := e.ApplyHeaderFooter(s.ctx, rule); err != nil {
 				return err
 			}
+		}
+		if hadHF && s.addedPages > 0 {
+			return e.RefreshHeaderFooter(s.ctx)
 		}
 		return nil
 	}
@@ -434,7 +733,15 @@ func (s *flowLayoutState) collectLayoutLinks(page int, baseX, baseY float64, lay
 			if sb.end <= localStart || sb.start >= localEnd {
 				continue
 			}
-			box := Box{X: baseX + sb.box.X, Y: baseY + sb.box.Y, W: sb.box.W, H: sb.box.H}
+			bx := baseX + sb.box.X
+			bw := sb.box.W
+			if total := sb.end - sb.start; total > 0 && (sb.start < localStart || sb.end > localEnd) {
+				lo := max(sb.start, localStart)
+				hi := min(sb.end, localEnd)
+				bx = baseX + sb.box.X + sb.box.W*float64(lo-sb.start)/float64(total)
+				bw = max(0.2, sb.box.W*float64(hi-lo)/float64(total))
+			}
+			box := Box{X: bx, Y: baseY + sb.box.Y, W: bw, H: sb.box.H}
 			if len(merged) > 0 {
 				prev := merged[len(merged)-1]
 				if math.Abs(prev.Y-box.Y) < 0.25 && math.Abs(prev.H-box.H) < 0.25 && box.X <= prev.X+prev.W+1.0 {
@@ -1425,24 +1732,6 @@ func (s *flowLayoutState) resolveListStyle(blk FlowBlock, fontID string) FlowLis
 	return style
 }
 
-// nestedFlowListStyle 返回未显式指定风格的子列表默认递进编号或符号风格
-// 入参: parent 父级列表风格
-// 返回: FlowListStyle 子级默认列表风格
-func nestedFlowListStyle(parent FlowListStyle) FlowListStyle {
-	switch parent {
-	case FlowListChinese:
-		return FlowListChineseParen
-	case FlowListChineseParen:
-		return FlowListDecimal
-	case FlowListDecimal:
-		return FlowListBullet
-	case FlowListBullet:
-		return FlowListDash
-	default:
-		return FlowListBullet
-	}
-}
-
 // resolveExplicitListStyle 结合显式风格与字体字形可用性返回生效列表风格
 // 入参: style 期望风格, fontID 已解析字体标识
 // 返回: FlowListStyle 生效列表风格
@@ -1453,38 +1742,6 @@ func (s *flowLayoutState) resolveExplicitListStyle(style FlowListStyle, fontID s
 		}
 	}
 	return style
-}
-
-// mergeParagraphRunsAndLinks 将按行切分的富文本与行内链接以空格合为单条列表项片段序列
-// 入参: groups 分段富文本组, linkGroups 分段链接区间组, prefixOffset 前缀字符偏移
-// 返回: []RichTextRun 合并后的片段列表, []flowRunLinkRange 合并后的链接区间
-func mergeParagraphRunsAndLinks(groups [][]RichTextRun, linkGroups [][]flowRunLinkRange, prefixOffset int) ([]RichTextRun, []flowRunLinkRange) {
-	var out []RichTextRun
-	var outLinks []flowRunLinkRange
-	pos := prefixOffset
-	for i, g := range groups {
-		if len(g) == 0 {
-			continue
-		}
-		if len(out) > 0 {
-			out = append(out, RichTextRun{Text: " ", Format: g[0].Format})
-			pos++
-		}
-		if i < len(linkGroups) {
-			for _, lr := range linkGroups[i] {
-				outLinks = append(outLinks, flowRunLinkRange{
-					start: pos + lr.start,
-					end:   pos + lr.end,
-					link:  lr.link,
-				})
-			}
-		}
-		for _, r := range g {
-			pos += len([]rune(r.Text))
-		}
-		out = append(out, g...)
-	}
-	return out, outLinks
 }
 
 // prepareListItems 解析多风格、多级嵌套有序或无序列表为带缩进与行内链接的富文本序列
@@ -2616,8 +2873,17 @@ func (s *flowLayoutState) appendTableBlock(blk FlowBlock) error {
 			total += w
 		}
 		if allPositive && total > 0 {
-			for c, w := range tSpec.ColWidths {
-				tbl.Columns[c].Width = max(defaultTableMinColWidth, s.contentW*(w/total))
+			minSum := defaultTableMinColWidth * float64(colCount)
+			if s.contentW > minSum {
+				extra := s.contentW - minSum
+				for c, w := range tSpec.ColWidths {
+					tbl.Columns[c].Width = defaultTableMinColWidth + extra*(w/total)
+				}
+			} else {
+				each := s.contentW / float64(colCount)
+				for c := range tSpec.ColWidths {
+					tbl.Columns[c].Width = each
+				}
 			}
 			explicitWidths = true
 		}
@@ -2952,7 +3218,7 @@ func (s *flowLayoutState) measureSVG(blk FlowBlock, width float64) (flowMeasured
 	if sv == nil {
 		return flowMeasuredImage{}, nil
 	}
-	natW, natH, err := parseSVGDimensions([]byte(sv.SVG))
+	root, viewBox, natW, natH, err := parseSVGDocument([]byte(sv.SVG))
 	if err != nil {
 		return flowMeasuredImage{}, err
 	}
@@ -3003,7 +3269,7 @@ func (s *flowLayoutState) measureSVG(blk FlowBlock, width float64) (flowMeasured
 		w *= scale
 		h *= scale
 	}
-	return flowMeasuredImage{w: w, h: h, sb: sb, sa: sa, capReserve: capReserve, caption: capMeasured}, nil
+	return flowMeasuredImage{w: w, h: h, sb: sb, sa: sa, capReserve: capReserve, caption: capMeasured, svgRoot: root, svgViewBox: viewBox}, nil
 }
 
 // appendSVGBlock 将流式SVG源码转换为原生OFD矢量复合对象，绑定图注并防拆页落盘
@@ -3034,42 +3300,51 @@ func (s *flowLayoutState) appendSVGBlock(blk FlowBlock) error {
 			}
 		}
 	}
-	align := strings.ToLower(strings.TrimSpace(sv.Align))
-	svgX := s.contentX
-	switch align {
-	case "right":
-		svgX = s.contentX + max(0, s.contentW-measured.w)
-	case "", "center":
-		svgX = s.contentX + max(0, (s.contentW-measured.w)/2)
-	}
-	fontID, err := s.resolveFont(blk.Font)
-	if err != nil {
-		return err
-	}
-	root, viewBox, _, _, err := parseSVGDocument([]byte(sv.SVG))
-	if err != nil {
-		return err
-	}
-	box := Box{X: svgX, Y: s.cursorY, W: measured.w, H: measured.h}
-	unbind := s.editor.bindPageIndex(s.curPage)
-	obj, err := s.editor.buildSVGComposite(s.ctx, root, viewBox, box, SVGOptions{Font: fontID})
-	unbind()
-	if err != nil {
-		return err
-	}
-	id, err := s.editor.AddObject(s.curPage, obj)
-	if err != nil {
-		return err
-	}
-	s.objectIDs = append(s.objectIDs, id)
-	s.cursorY += measured.h
-	if measured.caption != nil {
-		s.cursorY += defaultFlowImageCaptionGap
-		usedH, err := s.commitRichLayout(s.contentX, s.cursorY, measured.caption.rt, measured.caption.layout)
+	if !s.dryRun {
+		align := strings.ToLower(strings.TrimSpace(sv.Align))
+		svgX := s.contentX
+		switch align {
+		case "right":
+			svgX = s.contentX + max(0, s.contentW-measured.w)
+		case "", "center":
+			svgX = s.contentX + max(0, (s.contentW-measured.w)/2)
+		}
+		fontID, err := s.resolveFont(blk.Font)
 		if err != nil {
 			return err
 		}
-		s.cursorY += usedH
+		root, viewBox := measured.svgRoot, measured.svgViewBox
+		if root == nil {
+			root, viewBox, _, _, err = parseSVGDocument([]byte(sv.SVG))
+			if err != nil {
+				return err
+			}
+		}
+		box := Box{X: svgX, Y: s.cursorY, W: measured.w, H: measured.h}
+		unbind := s.editor.bindPageIndex(s.curPage)
+		obj, err := s.editor.buildSVGComposite(s.ctx, root, viewBox, box, SVGOptions{Font: fontID})
+		unbind()
+		if err != nil {
+			return err
+		}
+		id, err := s.editor.AddObject(s.curPage, obj)
+		if err != nil {
+			return err
+		}
+		s.objectIDs = append(s.objectIDs, id)
+	}
+	s.cursorY += measured.h
+	if measured.caption != nil {
+		s.cursorY += defaultFlowImageCaptionGap
+		if s.dryRun {
+			s.cursorY += measured.caption.h
+		} else {
+			usedH, err := s.commitRichLayout(s.contentX, s.cursorY, measured.caption.rt, measured.caption.layout)
+			if err != nil {
+				return err
+			}
+			s.cursorY += usedH
+		}
 	}
 	sa := measured.sa
 	if s.suppressSpaceAfter {
@@ -3078,20 +3353,6 @@ func (s *flowLayoutState) appendSVGBlock(blk FlowBlock) error {
 	s.cursorY += sa
 	s.atPageTop = false
 	return nil
-}
-
-// columnCardPadding 计算单栏卡片样式生效内边距并钳制防越界，未启用卡片样式时返回0
-// 入参: col 单栏配置, colW 单栏总宽毫米
-// 返回: float64 生效内边距毫米, bool 是否启用卡片样式
-func columnCardPadding(col FlowColumn, colW float64) (float64, bool) {
-	if col.Background == "" && col.Gradient == nil && col.BorderColor == "" && col.BorderWidth <= 0 && col.Padding <= 0 {
-		return 0, false
-	}
-	pad := defaultFlowColumnPadding
-	if col.Padding > 0 {
-		pad = col.Padding
-	}
-	return min(pad, max(0.0, (colW-10.0)/2)), true
 }
 
 // measureColumns 无副作用估算并排多栏各栏宽度、钳制栏间距与整体最大高度，供整块防拆页及等高卡片使用
@@ -3248,226 +3509,4 @@ func (s *flowLayoutState) flowFillRectangle(box Box, bgColor string, grad *Gradi
 			AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdNumber(box.W), ofdNumber(box.W), ofdNumber(box.H), ofdNumber(box.H)),
 		},
 	}, nil
-}
-
-// flowBorderRectangle 构造描边向内收敛的矩形边框路径对象
-// 入参: box 矩形毫米范围, strokeColor 描边颜色, lineWidth 线宽毫米
-// 返回: GraphicObject 标准路径对象
-func flowBorderRectangle(box Box, strokeColor string, lineWidth float64) GraphicObject {
-	stroke, fill := true, false
-	half := min(lineWidth/2, min(box.W, box.H)/4)
-	x1, y1 := half, half
-	x2, y2 := max(half, box.W-half), max(half, box.H-half)
-	return GraphicObject{
-		Type: "PathObject",
-		PathObject: &PathObject{
-			Boundary:        editorBoxString(box),
-			LineWidth:       lineWidth,
-			LineWidthSet:    true,
-			Stroke:          &stroke,
-			Fill:            &fill,
-			StrokeColor:     strokeColorFromString(strokeColor),
-			AbbreviatedData: fmt.Sprintf("M %s %s L %s %s L %s %s L %s %s C", ofdNumber(x1), ofdNumber(y1), ofdNumber(x2), ofdNumber(y1), ofdNumber(x2), ofdNumber(y2), ofdNumber(x1), ofdNumber(y2)),
-		},
-	}
-}
-
-// buildOutlineTreeFromHeadings 按标题层级将扁平标题落位序列构造为嵌套OFD目录树（页码转为1基）
-// 入参: headings 流式标题落位记录
-// 返回: []OutlineInfo 层级目录树
-func buildOutlineTreeFromHeadings(headings []FlowHeading) []OutlineInfo {
-	type outlineNode struct {
-		level    int
-		info     OutlineInfo
-		children []*outlineNode
-	}
-	var roots []*outlineNode
-	var stack []*outlineNode
-	for _, h := range headings {
-		title := strings.TrimSpace(h.Title)
-		if title == "" {
-			continue
-		}
-		lvl := h.Level
-		if lvl <= 0 {
-			lvl = 1
-		}
-		node := &outlineNode{level: lvl, info: OutlineInfo{Title: title, Expanded: true, Page: h.Page + 1}}
-		for len(stack) > 0 && stack[len(stack)-1].level >= lvl {
-			stack = stack[:len(stack)-1]
-		}
-		if len(stack) == 0 {
-			roots = append(roots, node)
-		} else {
-			parent := stack[len(stack)-1]
-			parent.children = append(parent.children, node)
-		}
-		stack = append(stack, node)
-	}
-	var materialize func([]*outlineNode) []OutlineInfo
-	materialize = func(nodes []*outlineNode) []OutlineInfo {
-		out := make([]OutlineInfo, len(nodes))
-		for i, n := range nodes {
-			item := n.info
-			if len(n.children) > 0 {
-				item.Children = materialize(n.children)
-			}
-			out[i] = item
-		}
-		return out
-	}
-	return materialize(roots)
-}
-
-// flattenOutlinesToTOC 将嵌套目录大纲树按先序遍历展开为流式目录块条目列表
-// 入参: items 目录树节点, level 当前1基层级
-// 返回: []FlowTOCEntry 展开后的目录条目
-func flattenOutlinesToTOC(items []OutlineInfo, level int) []FlowTOCEntry {
-	var out []FlowTOCEntry
-	for _, it := range items {
-		if title := strings.TrimSpace(it.Title); title != "" {
-			out = append(out, FlowTOCEntry{Level: level, Title: title, Page: it.Page})
-		}
-		if len(it.Children) > 0 {
-			out = append(out, flattenOutlinesToTOC(it.Children, level+1)...)
-		}
-	}
-	return out
-}
-
-// shouldKeepWithNext 判断排版块是否应与后续块保持同页，多级标题默认启用防孤立
-// 入参: blk 排版块
-// 返回: bool 是否启用防孤立
-func shouldKeepWithNext(blk FlowBlock) bool {
-	if blk.KeepWithNext != nil {
-		return *blk.KeepWithNext
-	}
-	return blk.Type == FlowBlockHeading
-}
-
-// computeColumnWidths 按比例权重分配多栏宽度并钳制栏间距，保证各栏保底宽度且总宽不超界
-// 入参: cols 栏列表, totalW 可用总宽毫米, gap 期望栏间距毫米
-// 返回: []float64 各栏宽度毫米, float64 钳制后的有效栏间距毫米
-func computeColumnWidths(cols []FlowColumn, totalW, gap float64) ([]float64, float64) {
-	n := len(cols)
-	maxGap := max(0.0, (totalW-float64(n)*10.0)/float64(max(1, n-1)))
-	effGap := min(gap, maxGap)
-	avail := max(0.0, totalW-effGap*float64(n-1))
-	minW := min(10.0, avail/float64(n))
-	extra := max(0.0, avail-minW*float64(n))
-	sum := 0.0
-	allPositive := true
-	for _, col := range cols {
-		if col.Width <= 0 {
-			allPositive = false
-			break
-		}
-		sum += col.Width
-	}
-	widths := make([]float64, n)
-	if allPositive && sum > 0 {
-		for i, col := range cols {
-			widths[i] = minW + extra*(col.Width/sum)
-		}
-		return widths, effGap
-	}
-	each := avail / float64(n)
-	for i := range widths {
-		widths[i] = each
-	}
-	return widths, effGap
-}
-
-// formatFlowListPrefix 根据列表风格与序号生成项目符号或层级编号前缀
-// 入参: style 生效列表风格, num 1基条目序号
-// 返回: string 格式化前缀文本
-func formatFlowListPrefix(style FlowListStyle, num int) string {
-	switch style {
-	case FlowListDash:
-		return "- "
-	case FlowListDecimal:
-		return strconv.Itoa(num) + ". "
-	case FlowListChinese:
-		return formatChineseNumber(num, false) + "、"
-	case FlowListChineseParen:
-		return "（" + formatChineseNumber(num, false) + "）"
-	default:
-		return "• "
-	}
-}
-
-// resolveFlowLineHeight 按块级、文档级与默认倍率计算生效行高（毫米）
-// 入参: blockLH 块级行高, docLH 文档默认行高, size 字号毫米, factor 默认倍率
-// 返回: float64 生效行高毫米
-func resolveFlowLineHeight(blockLH, docLH, size, factor float64) float64 {
-	if blockLH > 0 {
-		return blockLH
-	}
-	if docLH > 0 {
-		return max(docLH, math.Round(size*1.2*100)/100)
-	}
-	return math.Round(size*factor*100) / 100
-}
-
-// normalizeFlowText 规整文本中的回车换行与制表符，按需将换行折叠为空格
-// 入参: raw 原始文本, singleLine 是否折叠换行为空格
-// 返回: string 规整后文本
-func normalizeFlowText(raw string, singleLine bool) string {
-	s := flowTextReplacer.Replace(raw)
-	if singleLine {
-		return strings.ReplaceAll(s, "\n", " ")
-	}
-	return s
-}
-
-// sliceRichText 按逻辑rune偏移截取富文本片段区间，可选清除首行缩进用于跨页续段
-// 入参: rt 原富文本, from 起始rune索引, to 结束rune索引, dropIndent 是否清除首行缩进
-// 返回: RichText 截取后的富文本片段
-func sliceRichText(rt RichText, from, to int, dropIndent bool) RichText {
-	out := RichText{Layout: rt.Layout, AutoWidth: rt.AutoWidth}
-	if dropIndent {
-		out.Layout.FirstLineIndent = 0
-	}
-	pos := 0
-	for _, run := range rt.Runs {
-		runes := []rune(run.Text)
-		end := pos + len(runes)
-		if end > from && pos < to {
-			lo := max(from, pos) - pos
-			hi := min(to, end) - pos
-			if hi > lo {
-				out.Runs = append(out.Runs, RichTextRun{Text: string(runes[lo:hi]), Format: run.Format})
-			}
-		}
-		pos = end
-	}
-	return out
-}
-
-// richRunsPlainText 拼接富文本片段的纯文本内容用于空白判断
-// 入参: runs 富文本片段列表
-// 返回: string 拼接后纯文本
-func richRunsPlainText(runs []RichTextRun) string {
-	var b strings.Builder
-	for _, r := range runs {
-		b.WriteString(r.Text)
-	}
-	return b.String()
-}
-
-// mergeParagraphRunsWithSpace 将按行切分的富文本片段组以空格合为单条列表项片段序列
-// 入参: groups 分段富文本组
-// 返回: []RichTextRun 合并后的片段列表
-func mergeParagraphRunsWithSpace(groups [][]RichTextRun) []RichTextRun {
-	var out []RichTextRun
-	for _, g := range groups {
-		if len(g) == 0 {
-			continue
-		}
-		if len(out) > 0 {
-			out = append(out, RichTextRun{Text: " ", Format: g[0].Format})
-		}
-		out = append(out, g...)
-	}
-	return out
 }

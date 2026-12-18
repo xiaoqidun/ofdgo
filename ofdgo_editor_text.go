@@ -118,6 +118,616 @@ type richRangeEdit struct {
 	replacement string
 }
 
+// pageTableTextHit 记录表格复合对象内部单个文本成员所属主单元格与码点偏移
+type pageTableTextHit struct {
+	masterIdx int
+	offset    int
+}
+
+// cachedPageTable 保存单页内单个结构化表格的解析快照与成员映射
+type cachedPageTable struct {
+	id         string
+	hasBox     bool
+	box        Box
+	tbl        Table
+	masters    []tableMasterCoord
+	memberCell map[string]pageTableTextHit
+}
+
+// pageTableMatchCache 缓存单页结构化表格定位索引以避免批量替换重复解析
+type pageTableMatchCache struct {
+	loaded bool
+	tables []cachedPageTable
+}
+
+// missingGlyphError 汇总缺失字符，无缺字时返回nil
+// 入参: id 字体资源标识, characters 缺失字符
+// 返回: error 缺字诊断
+func missingGlyphError(id string, characters []rune) error {
+	if len(characters) == 0 {
+		return nil
+	}
+	seen := make(map[rune]bool)
+	var value strings.Builder
+	for _, char := range characters {
+		if !seen[char] {
+			seen[char] = true
+			value.WriteRune(char)
+		}
+	}
+	return &MissingGlyphError{FontID: id, Characters: value.String()}
+}
+
+// rewriteTextDeltas 按需读取并局部替换字符步进，保留末尾附加位移及其重复编码
+// 入参: value 原位移, old 原字符, replacement 替换字符, start 起点, end 终点, oldAdvance 原字符步进, advance 新增字符步进
+// 返回: string 更新后的位移数组
+func rewriteTextDeltas(value string, old, replacement []rune, start, end int, oldAdvance func(int, rune) float64, advance func(rune) float64) string {
+	deltas := textPositionValues{data: value, compressed: true}
+	steps := make([]float64, len(old))
+	complete := len(old) == 0
+	for i, char := range old {
+		steps[i] = oldAdvance(i, char)
+		delta, ok := deltas.next()
+		if ok || i < len(old)-1 && deltas.present {
+			steps[i] = delta
+		}
+		complete = ok
+	}
+	tracking := 0.0
+	if len(old) > 0 && (len(old) > 1 || deltas.present) {
+		index := min(start, max(0, len(old)-2))
+		tracking = steps[index] - oldAdvance(index, old[index])
+	}
+	if !complete && start == len(old) && len(old) > 0 && len(replacement) > 0 {
+		steps[len(old)-1] += tracking
+	}
+	result := append([]float64(nil), steps[:start]...)
+	for _, char := range replacement {
+		result = append(result, advance(char)+tracking)
+	}
+	result = append(result, steps[end:]...)
+	if !complete {
+		result = result[:len(result)-1]
+	}
+	var output strings.Builder
+	write := func(field string) {
+		if output.Len() != 0 {
+			output.WriteByte(' ')
+		}
+		output.WriteString(field)
+	}
+	for _, delta := range result {
+		write(ofdNumber(delta))
+	}
+	if deltas.repeat > 0 {
+		if deltas.repeat > 1 {
+			write("g")
+			write(strconv.Itoa(deltas.repeat))
+		}
+		write(ofdNumber(deltas.value))
+	}
+	if tail := strings.TrimSpace(deltas.data); tail != "" {
+		write(tail)
+	}
+	return output.String()
+}
+
+// breakTextLines 优先使用Unicode断行机会，过长词仅在字素边界折行，不丢弃空白
+// 入参: runes 段落字符, advances 含字距的字符步进, width 本地排版宽度, wrap 是否自动折行, spacing 附加字距, indent 首行缩进
+// 返回: [][2]int 各行的字符起止索引，左闭右开
+func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, spacing, indent float64) [][2]int {
+	if !wrap || len(runes) == 0 {
+		return [][2]int{{0, len(runes)}}
+	}
+	var seg segmenter.Segmenter
+	seg.Init(runes)
+	breaks := make([]bool, len(runes)+1)
+	for it := seg.LineIterator(); it.Next(); {
+		line := it.Line()
+		breaks[line.Offset+len(line.Text)] = true
+	}
+	var ends []int
+	for it := seg.GraphemeIterator(); it.Next(); {
+		cluster := it.Grapheme()
+		ends = append(ends, cluster.Offset+len(cluster.Text))
+	}
+	sums := make([]float64, len(runes)+1)
+	for i, advance := range advances {
+		sums[i+1] = sums[i] + advance
+	}
+	var lines [][2]int
+	for start, cursor := 0, 0; start < len(runes); {
+		available := width
+		if start == 0 {
+			available -= indent
+		}
+		end, legal, next := start, start, cursor
+		for next < len(ends) {
+			candidate := ends[next]
+			visible := candidate
+			for visible > start && runes[visible-1] == ' ' {
+				visible--
+			}
+			length := sums[visible] - sums[start]
+			if visible > start {
+				length -= spacing
+			}
+			if length > available && end > start {
+				break
+			}
+			end = candidate
+			next++
+			if breaks[end] {
+				legal = end
+			}
+			if length > available {
+				break
+			}
+		}
+		if end < len(runes) && legal > start {
+			end = legal
+		}
+		lines = append(lines, [2]int{start, end})
+		start = end
+		for cursor < len(ends) && ends[cursor] <= start {
+			cursor++
+		}
+	}
+	return lines
+}
+
+// alignTextLine 将段落对齐转换为标准X和DeltaX，两端对齐保留段落末行左对齐
+// 入参: runes 行内字符, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点
+// 返回: float64 行首X坐标, string 字符间的DeltaX序列
+func alignTextLine(runes []rune, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool) (float64, string) {
+	end := len(runes)
+	for end > 0 && runes[end-1] == ' ' {
+		end--
+	}
+	length := 0.0
+	for _, advance := range advances[:end] {
+		length += advance
+	}
+	if end > 0 {
+		length -= spacing
+	}
+	x, extra := 0.0, max(0, width-length)
+	if alignment == "center" {
+		x = extra / 2
+	} else if alignment == "right" {
+		x = extra
+	}
+	gaps := make(map[int]bool)
+	if alignment == "justify" && justify && extra > 0 {
+		var seg segmenter.Segmenter
+		seg.Init(runes[:end])
+		for it := seg.LineIterator(); it.Next(); {
+			line := it.Line()
+			at := line.Offset + len(line.Text)
+			if at < end {
+				gaps[at-1] = true
+			}
+		}
+	}
+	if alignment == "distributed" && extra > 0 {
+		var seg segmenter.Segmenter
+		seg.Init(runes[:end])
+		for it := seg.GraphemeIterator(); it.Next(); {
+			cluster := it.Grapheme()
+			at := cluster.Offset + len(cluster.Text)
+			if at < end && (clusters == nil || clusters[at]) {
+				gaps[at-1] = true
+			}
+		}
+	}
+	deltas := make([]string, max(0, len(runes)-1))
+	for i := range deltas {
+		advance := advances[i]
+		if gaps[i] {
+			advance += extra / float64(len(gaps))
+		}
+		deltas[i] = ofdNumber(advance)
+	}
+	return x, strings.Join(deltas, " ")
+}
+
+// spaceTextAdvances 将字距加入各字素末尾，不拆散组合字符
+// 入参: runes 段落字符, advances 待更新的字符步进, spacing 附加毫米字距
+func spaceTextAdvances(runes []rune, advances []float64, spacing float64) {
+	if spacing == 0 {
+		return
+	}
+	var seg segmenter.Segmenter
+	seg.Init(runes)
+	for it := seg.GraphemeIterator(); it.Next(); {
+		cluster := it.Grapheme()
+		advances[cluster.Offset+len(cluster.Text)-1] += spacing
+	}
+}
+
+// textAdvanceDeltas 按步进函数生成字符间的标准增量位移序列
+// 入参: content 字符序列, advance 字符步进函数
+// 返回: string 空格分隔的位移序列
+func textAdvanceDeltas(content []rune, advance func(rune) float64) string {
+	if len(content) <= 1 {
+		return ""
+	}
+	deltas := make([]string, len(content)-1)
+	for i := range deltas {
+		deltas[i] = ofdNumber(advance(content[i]))
+	}
+	return strings.Join(deltas, " ")
+}
+
+// fillMissingTextDeltas 尽量保留原有自定义字距，仅在缺失或长度不足时按新字体步进补齐
+// 入参: raw 原增量位移序列, runes 字符序列, advance 新字体字符步进函数
+// 返回: string 补齐后的增量位移序列
+func fillMissingTextDeltas(raw string, runes []rune, advance func(rune) float64) string {
+	need := len(runes) - 1
+	if need <= 0 {
+		return raw
+	}
+	if raw == "" {
+		return textAdvanceDeltas(runes, advance)
+	}
+	values := textPositionValues{data: raw, compressed: true}
+	existing := make([]float64, 0, need)
+	for len(existing) < need {
+		v, ok := values.next()
+		if !ok {
+			break
+		}
+		existing = append(existing, v)
+	}
+	if len(existing) == need {
+		return raw
+	}
+	deltas := make([]string, need)
+	for i := 0; i < len(existing); i++ {
+		deltas[i] = ofdNumber(existing[i])
+	}
+	for i := len(existing); i < need; i++ {
+		deltas[i] = ofdNumber(advance(runes[i]))
+	}
+	return strings.Join(deltas, " ")
+}
+
+// updateTextDeltasForFont 在更换新字体并清除旧子集CGTransform后按新字体度量补齐缺失步进并保留自定义字距
+// 入参: obj 文字对象指针, sfnt 新字体度量
+func updateTextDeltasForFont(obj *TextObject, sfnt FontMetrics) {
+	unit := obj.Size / float64(sfnt.UnitsPerEm())
+	if obj.HScale != 0 {
+		unit *= obj.HScale
+	}
+	vertical := obj.ReadDirection == 90 || obj.ReadDirection == 270
+	advance := func(char rune) float64 {
+		return float64(sfnt.GlyphAdvance(sfnt.GlyphIndex(char))) * unit
+	}
+	verticalAdvance := func(char rune) float64 {
+		if obj.CharDirection == 90 || obj.CharDirection == 270 {
+			return advance(char)
+		}
+		return obj.Size
+	}
+	for i := range obj.TextCode {
+		if obj.TextCode[i].Index != "" {
+			continue
+		}
+		runes := textCodeRunes(obj.TextCode[i].Value)
+		if vertical {
+			obj.TextCode[i].DeltaY = fillMissingTextDeltas(obj.TextCode[i].DeltaY, runes, verticalAdvance)
+			continue
+		}
+		obj.TextCode[i].DeltaX = fillMissingTextDeltas(obj.TextCode[i].DeltaX, runes, advance)
+	}
+}
+
+// textHasComplexHorizontalOffsets 判断水平文本定位是否存在负横向步进或非零纵向偏移
+// 入参: obj 文本对象
+// 返回: bool 是否包含需要重排的复杂定位偏移
+func textHasComplexHorizontalOffsets(obj TextObject) bool {
+	for _, code := range obj.TextCode {
+		if code.DeltaX != "" {
+			for _, value := range parseFloats(code.DeltaX) {
+				if value < 0 {
+					return true
+				}
+			}
+		}
+		if code.DeltaY != "" {
+			for _, value := range parseFloats(code.DeltaY) {
+				if value != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// textHasCombinedCGTransform 判断字形映射列表是否包含多对一或一对多组合映射
+// 入参: transforms 字形映射列表
+// 返回: bool 是否包含组合映射
+func textHasCombinedCGTransform(transforms []CGTransform) bool {
+	for _, transform := range transforms {
+		if transform.CodeCount != transform.GlyphCount {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteTextCGTransforms 按单段增删区间平移并裁剪一对一字形映射，保留未改字符原字形
+// 入参: transforms 已按位置排序的一对一字形映射, editStart 替换起点, editEnd 替换终点, insertLen 新增字符数
+// 返回: []CGTransform 更新后的字形映射列表
+func rewriteTextCGTransforms(transforms []CGTransform, editStart, editEnd, insertLen int) []CGTransform {
+	delta := insertLen - (editEnd - editStart)
+	result := make([]CGTransform, 0, len(transforms))
+	for _, transform := range transforms {
+		tStart := transform.CodePosition
+		tEnd := tStart + transform.CodeCount
+		if tEnd <= editStart {
+			result = append(result, transform)
+			continue
+		}
+		if tStart >= editEnd {
+			transform.CodePosition += delta
+			result = append(result, transform)
+			continue
+		}
+		glyphs := splitGlyphIDs(transform.Glyphs)
+		if tStart < editStart {
+			keep := editStart - tStart
+			result = append(result, CGTransform{
+				CodePosition: tStart,
+				CodeCount:    keep,
+				GlyphCount:   keep,
+				Glyphs:       strings.Join(glyphs[:keep], " "),
+			})
+		}
+		if tEnd > editEnd {
+			keepStart := editEnd - tStart
+			keep := tEnd - editEnd
+			result = append(result, CGTransform{
+				CodePosition: editEnd + delta,
+				CodeCount:    keep,
+				GlyphCount:   keep,
+				Glyphs:       strings.Join(glyphs[keepStart:], " "),
+			})
+		}
+	}
+	return result
+}
+
+// expandReplaceText 在正则模式下结合前后上下文展开捕获组占位符，字面模式原样返回替换文本
+// 入参: compiled 预编译查询, before 命中前文, matched 命中原文, after 命中后文, replacement 替换模板
+// 返回: string 展开后的替换内容
+func expandReplaceText(compiled *compiledSearchQuery, before, matched, after, replacement string) string {
+	if compiled == nil || compiled.re == nil {
+		return replacement
+	}
+	if before != "" || after != "" {
+		full := before + matched + after
+		wantStart, wantEnd := len(before), len(before)+len(matched)
+		for _, sub := range compiled.re.FindAllStringSubmatchIndex(full, -1) {
+			if len(sub) >= 2 && sub[0] == wantStart && sub[1] == wantEnd {
+				return string(compiled.re.ExpandString(nil, replacement, full, sub))
+			}
+		}
+	}
+	sub := compiled.re.FindStringSubmatchIndex(matched)
+	if sub == nil {
+		return replacement
+	}
+	return string(compiled.re.ExpandString(nil, replacement, matched, sub))
+}
+
+// matchBoxesOverlapObject 校验搜索命中的视口高亮框是否与页面物理对象边界在容差内相交
+// 入参: boxes 视口高亮框, pageBox 页面物理原点区域, objBox 对象物理边界
+// 返回: bool 是否相交
+func matchBoxesOverlapObject(boxes []Box, pageBox, objBox Box) bool {
+	if len(boxes) == 0 {
+		return true
+	}
+	expanded := Box{X: objBox.X - 2, Y: objBox.Y - 2, W: objBox.W + 4, H: objBox.H + 4}
+	for _, b := range boxes {
+		pb := Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H}
+		if boxesIntersect(pb, expanded) {
+			return true
+		}
+	}
+	return false
+}
+
+// newPageTableMatchCache 创建单页表格定位缓存
+// 返回: *pageTableMatchCache 缓存实例
+func newPageTableMatchCache() *pageTableMatchCache {
+	return &pageTableMatchCache{}
+}
+
+// matchRichTextRange 在已解析富文本内按大小写策略与上下文匹配精准码点区间
+// 入参: rich 已解析富文本, match 搜索命中项, targetApprox 近似起始码点（负数表示不按偏移优先）, caseSensitive 是否区分大小写
+// 返回: int 起始码点, int 结束码点, bool 是否精确定位
+func matchRichTextRange(rich RichText, match TextMatch, targetApprox int, caseSensitive bool) (int, int, bool) {
+	fullRunes := []rune(rich.Text())
+	needle := []rune(match.Text)
+	if len(needle) == 0 {
+		return 0, 0, false
+	}
+	eq := func(a, b string) bool {
+		if caseSensitive {
+			return a == b
+		}
+		return strings.EqualFold(a, b)
+	}
+	type span struct{ s, e int }
+	var candidates []span
+	for i := 0; i+len(needle) <= len(fullRunes); i++ {
+		if eq(string(fullRunes[i:i+len(needle)]), match.Text) {
+			candidates = append(candidates, span{i, i + len(needle)})
+		}
+	}
+	if len(candidates) == 0 {
+		compactNeedle := compactSearchText(match.Text)
+		compactLen := utf8.RuneCountInString(compactNeedle)
+		if compactLen > 0 {
+			for i := 0; i < len(fullRunes); i++ {
+				if unicode.IsSpace(fullRunes[i]) {
+					continue
+				}
+				var acc strings.Builder
+				accRunes := 0
+				for j := i; j < len(fullRunes); j++ {
+					if !unicode.IsSpace(fullRunes[j]) {
+						acc.WriteRune(fullRunes[j])
+						accRunes++
+					}
+					if accRunes >= compactLen {
+						if eq(acc.String(), compactNeedle) {
+							candidates = append(candidates, span{i, j + 1})
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, 0, false
+	}
+	best := candidates[0]
+	bestScore := math.MaxInt
+	beforeRunes := []rune(match.Before)
+	afterRunes := []rune(match.After)
+	for _, cand := range candidates {
+		score := 0
+		if targetApprox >= 0 {
+			dist := cand.s - targetApprox
+			if dist < 0 {
+				dist = -dist
+			}
+			score = dist
+		}
+		if len(beforeRunes) > 0 {
+			bLen := min(len(beforeRunes), cand.s)
+			if bLen > 0 && !eq(string(fullRunes[cand.s-bLen:cand.s]), string(beforeRunes[len(beforeRunes)-bLen:])) {
+				score += 10000
+			}
+		}
+		if len(afterRunes) > 0 {
+			aLen := min(len(afterRunes), len(fullRunes)-cand.e)
+			if aLen > 0 && !eq(string(fullRunes[cand.e:cand.e+aLen]), string(afterRunes[:aLen])) {
+				score += 10000
+			}
+		}
+		if score < bestScore {
+			bestScore = score
+			best = cand
+		}
+	}
+	return best.s, best.e, true
+}
+
+// locateSelectionMatchRange 将多对象搜索命中区段映射为合并选区文本中的严格连续码点区间
+// 入参: analysis 文本选区分析结果, parts 命中对象片段, matched 命中原文
+// 返回: int 选区起始码点, int 选区结束码点, bool 是否成功定位
+func locateSelectionMatchRange(analysis TextSelectionAnalysis, parts []TextMatchPart, matched string) (int, int, bool) {
+	partRange := make(map[string][2]int, len(analysis.Parts))
+	for _, p := range analysis.Parts {
+		partRange[p.ID] = [2]int{p.Start, p.End}
+	}
+	type interval struct{ s, e int }
+	intervals := make([]interval, 0, len(parts))
+	for _, part := range parts {
+		pr, ok := partRange[part.ID]
+		if !ok {
+			return 0, 0, false
+		}
+		s, e := pr[0]+part.Start, pr[0]+part.End
+		if s < pr[0] || e > pr[1] || e < s {
+			return 0, 0, false
+		}
+		intervals = append(intervals, interval{s, e})
+	}
+	if len(intervals) == 0 {
+		return 0, 0, false
+	}
+	slices.SortFunc(intervals, func(a, b interval) int {
+		if a.s < b.s {
+			return -1
+		}
+		if a.s > b.s {
+			return 1
+		}
+		return 0
+	})
+	analysisRunes := []rune(analysis.Text)
+	minPos, maxPos := intervals[0].s, intervals[0].e
+	for _, iv := range intervals[1:] {
+		if iv.s > maxPos {
+			gap := string(analysisRunes[maxPos:iv.s])
+			if gap != "\n" && gap != " " {
+				return 0, 0, false
+			}
+		}
+		if iv.e > maxPos {
+			maxPos = iv.e
+		}
+	}
+	if minPos < 0 || maxPos < minPos || maxPos > len(analysisRunes) {
+		return 0, 0, false
+	}
+	if matched != "" && !strings.EqualFold(compactSearchText(string(analysisRunes[minPos:maxPos])), compactSearchText(matched)) {
+		return 0, 0, false
+	}
+	return minPos, maxPos, true
+}
+
+// replaceRichTextRange 替换RichText中指定码点区间的内容并尽量保留原位置字符样式
+// 入参: rich 原始富文本, start 起始码点, end 结束码点, replacement 替换内容, fontID 可选覆盖字体
+// 返回: RichText 更新后的富文本
+func replaceRichTextRange(rich RichText, start, end int, replacement, fontID string) RichText {
+	result := cloneEditorData(rich)
+	var runs []RichTextRun
+	pos := 0
+	inserted := false
+	for _, run := range result.Runs {
+		r := []rune(run.Text)
+		nextPos := pos + len(r)
+		if nextPos <= start || pos >= end {
+			runs = append(runs, run)
+			pos = nextPos
+			continue
+		}
+		if pos < start {
+			runs = append(runs, RichTextRun{Text: string(r[:start-pos]), Format: run.Format})
+		}
+		if !inserted {
+			if replacement != "" {
+				format := run.Format
+				if fontID != "" {
+					format.Font = fontID
+				}
+				runs = append(runs, RichTextRun{Text: replacement, Format: format})
+			}
+			inserted = true
+		}
+		if nextPos > end {
+			runs = append(runs, RichTextRun{Text: string(r[end-pos:]), Format: run.Format})
+		}
+		pos = nextPos
+	}
+	if !inserted && replacement != "" && len(result.Runs) > 0 {
+		format := result.Runs[len(result.Runs)-1].Format
+		if fontID != "" {
+			format.Font = fontID
+		}
+		runs = append(runs, RichTextRun{Text: replacement, Format: format})
+	}
+	result.Runs = slices.Clip(runs)
+	return result
+}
+
 // Error 返回缺失字符、Unicode码点、字体名与位置诊断
 // 返回: string 错误描述
 func (e *MissingGlyphError) Error() string {
@@ -658,6 +1268,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 			}
 			tableEdits := make(map[string]map[tableCellKey][]richRangeEdit)
 			tableOrder := make([]string, 0)
+			tableCache := newPageTableMatchCache()
 			var plainMatches []TextMatch
 			for _, m := range matches {
 				if compID, start, end, ok := e.locateRichTextMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
@@ -671,7 +1282,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 					})
 					continue
 				}
-				if tblID, row, col, start, end, ok := e.locateTableCellMatch(page, pageBox, m, options.Search.CaseSensitive); ok {
+				if tblID, row, col, start, end, ok := e.locateTableCellMatchCached(page, pageBox, m, options.Search.CaseSensitive, tableCache); ok {
 					byCell, seen := tableEdits[tblID]
 					if !seen {
 						byCell = make(map[tableCellKey][]richRangeEdit)
@@ -746,6 +1357,10 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 			}
 			for _, tblID := range tableOrder {
 				byCell := tableEdits[tblID]
+				totalEdits := 0
+				for _, edits := range byCell {
+					totalEdits += len(edits)
+				}
 				fid, fErr := ensureFont()
 				if fErr != nil {
 					return fErr
@@ -792,7 +1407,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 					if errors.As(mutErr, &missing) && firstMissing == nil {
 						firstMissing = missing
 					}
-					result.Skipped += applied + skipped
+					result.Skipped += totalEdits
 					continue
 				}
 				result.Skipped += skipped
@@ -840,288 +1455,6 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 		return TextReplaceResult{}, err
 	}
 	return result, nil
-}
-
-// missingGlyphError 汇总缺失字符，无缺字时返回nil
-// 入参: id 字体资源标识, characters 缺失字符
-// 返回: error 缺字诊断
-func missingGlyphError(id string, characters []rune) error {
-	if len(characters) == 0 {
-		return nil
-	}
-	seen := make(map[rune]bool)
-	var value strings.Builder
-	for _, char := range characters {
-		if !seen[char] {
-			seen[char] = true
-			value.WriteRune(char)
-		}
-	}
-	return &MissingGlyphError{FontID: id, Characters: value.String()}
-}
-
-// rewriteTextDeltas 按需读取并局部替换字符步进，保留末尾附加位移及其重复编码
-// 入参: value 原位移, old 原字符, replacement 替换字符, start 起点, end 终点, oldAdvance 原字符步进, advance 新增字符步进
-// 返回: string 更新后的位移数组
-func rewriteTextDeltas(value string, old, replacement []rune, start, end int, oldAdvance func(int, rune) float64, advance func(rune) float64) string {
-	deltas := textPositionValues{data: value, compressed: true}
-	steps := make([]float64, len(old))
-	complete := len(old) == 0
-	for i, char := range old {
-		steps[i] = oldAdvance(i, char)
-		delta, ok := deltas.next()
-		if ok || i < len(old)-1 && deltas.present {
-			steps[i] = delta
-		}
-		complete = ok
-	}
-	tracking := 0.0
-	if len(old) > 0 && (len(old) > 1 || deltas.present) {
-		index := min(start, max(0, len(old)-2))
-		tracking = steps[index] - oldAdvance(index, old[index])
-	}
-	if !complete && start == len(old) && len(old) > 0 && len(replacement) > 0 {
-		steps[len(old)-1] += tracking
-	}
-	result := append([]float64(nil), steps[:start]...)
-	for _, char := range replacement {
-		result = append(result, advance(char)+tracking)
-	}
-	result = append(result, steps[end:]...)
-	if !complete {
-		result = result[:len(result)-1]
-	}
-	var output strings.Builder
-	write := func(field string) {
-		if output.Len() != 0 {
-			output.WriteByte(' ')
-		}
-		output.WriteString(field)
-	}
-	for _, delta := range result {
-		write(ofdNumber(delta))
-	}
-	if deltas.repeat > 0 {
-		if deltas.repeat > 1 {
-			write("g")
-			write(strconv.Itoa(deltas.repeat))
-		}
-		write(ofdNumber(deltas.value))
-	}
-	if tail := strings.TrimSpace(deltas.data); tail != "" {
-		write(tail)
-	}
-	return output.String()
-}
-
-// breakTextLines 优先使用Unicode断行机会，过长词仅在字素边界折行，不丢弃空白
-// 入参: runes 段落字符, advances 含字距的字符步进, width 本地排版宽度, wrap 是否自动折行, spacing 附加字距, indent 首行缩进
-// 返回: [][2]int 各行的字符起止索引，左闭右开
-func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, spacing, indent float64) [][2]int {
-	if !wrap || len(runes) == 0 {
-		return [][2]int{{0, len(runes)}}
-	}
-	var seg segmenter.Segmenter
-	seg.Init(runes)
-	breaks := make([]bool, len(runes)+1)
-	for it := seg.LineIterator(); it.Next(); {
-		line := it.Line()
-		breaks[line.Offset+len(line.Text)] = true
-	}
-	var ends []int
-	for it := seg.GraphemeIterator(); it.Next(); {
-		cluster := it.Grapheme()
-		ends = append(ends, cluster.Offset+len(cluster.Text))
-	}
-	sums := make([]float64, len(runes)+1)
-	for i, advance := range advances {
-		sums[i+1] = sums[i] + advance
-	}
-	var lines [][2]int
-	for start, cursor := 0, 0; start < len(runes); {
-		available := width
-		if start == 0 {
-			available -= indent
-		}
-		end, legal, next := start, start, cursor
-		for next < len(ends) {
-			candidate := ends[next]
-			visible := candidate
-			for visible > start && runes[visible-1] == ' ' {
-				visible--
-			}
-			length := sums[visible] - sums[start]
-			if visible > start {
-				length -= spacing
-			}
-			if length > available && end > start {
-				break
-			}
-			end = candidate
-			next++
-			if breaks[end] {
-				legal = end
-			}
-			if length > available {
-				break
-			}
-		}
-		if end < len(runes) && legal > start {
-			end = legal
-		}
-		lines = append(lines, [2]int{start, end})
-		start = end
-		for cursor < len(ends) && ends[cursor] <= start {
-			cursor++
-		}
-	}
-	return lines
-}
-
-// alignTextLine 将段落对齐转换为标准X和DeltaX，两端对齐保留段落末行左对齐
-// 入参: runes 行内字符, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点
-// 返回: float64 行首X坐标, string 字符间的DeltaX序列
-func alignTextLine(runes []rune, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool) (float64, string) {
-	end := len(runes)
-	for end > 0 && runes[end-1] == ' ' {
-		end--
-	}
-	length := 0.0
-	for _, advance := range advances[:end] {
-		length += advance
-	}
-	if end > 0 {
-		length -= spacing
-	}
-	x, extra := 0.0, max(0, width-length)
-	if alignment == "center" {
-		x = extra / 2
-	} else if alignment == "right" {
-		x = extra
-	}
-	gaps := make(map[int]bool)
-	if alignment == "justify" && justify && extra > 0 {
-		var seg segmenter.Segmenter
-		seg.Init(runes[:end])
-		for it := seg.LineIterator(); it.Next(); {
-			line := it.Line()
-			at := line.Offset + len(line.Text)
-			if at < end {
-				gaps[at-1] = true
-			}
-		}
-	}
-	if alignment == "distributed" && extra > 0 {
-		var seg segmenter.Segmenter
-		seg.Init(runes[:end])
-		for it := seg.GraphemeIterator(); it.Next(); {
-			cluster := it.Grapheme()
-			at := cluster.Offset + len(cluster.Text)
-			if at < end && (clusters == nil || clusters[at]) {
-				gaps[at-1] = true
-			}
-		}
-	}
-	deltas := make([]string, max(0, len(runes)-1))
-	for i := range deltas {
-		advance := advances[i]
-		if gaps[i] {
-			advance += extra / float64(len(gaps))
-		}
-		deltas[i] = ofdNumber(advance)
-	}
-	return x, strings.Join(deltas, " ")
-}
-
-// spaceTextAdvances 将字距加入各字素末尾，不拆散组合字符
-// 入参: runes 段落字符, advances 待更新的字符步进, spacing 附加毫米字距
-func spaceTextAdvances(runes []rune, advances []float64, spacing float64) {
-	if spacing == 0 {
-		return
-	}
-	var seg segmenter.Segmenter
-	seg.Init(runes)
-	for it := seg.GraphemeIterator(); it.Next(); {
-		cluster := it.Grapheme()
-		advances[cluster.Offset+len(cluster.Text)-1] += spacing
-	}
-}
-
-// textAdvanceDeltas 按步进函数生成字符间的标准增量位移序列
-// 入参: content 字符序列, advance 字符步进函数
-// 返回: string 空格分隔的位移序列
-func textAdvanceDeltas(content []rune, advance func(rune) float64) string {
-	if len(content) <= 1 {
-		return ""
-	}
-	deltas := make([]string, len(content)-1)
-	for i := range deltas {
-		deltas[i] = ofdNumber(advance(content[i]))
-	}
-	return strings.Join(deltas, " ")
-}
-
-// fillMissingTextDeltas 尽量保留原有自定义字距，仅在缺失或长度不足时按新字体步进补齐
-// 入参: raw 原增量位移序列, runes 字符序列, advance 新字体字符步进函数
-// 返回: string 补齐后的增量位移序列
-func fillMissingTextDeltas(raw string, runes []rune, advance func(rune) float64) string {
-	need := len(runes) - 1
-	if need <= 0 {
-		return raw
-	}
-	if raw == "" {
-		return textAdvanceDeltas(runes, advance)
-	}
-	values := textPositionValues{data: raw, compressed: true}
-	existing := make([]float64, 0, need)
-	for len(existing) < need {
-		v, ok := values.next()
-		if !ok {
-			break
-		}
-		existing = append(existing, v)
-	}
-	if len(existing) == need {
-		return raw
-	}
-	deltas := make([]string, need)
-	for i := 0; i < len(existing); i++ {
-		deltas[i] = ofdNumber(existing[i])
-	}
-	for i := len(existing); i < need; i++ {
-		deltas[i] = ofdNumber(advance(runes[i]))
-	}
-	return strings.Join(deltas, " ")
-}
-
-// updateTextDeltasForFont 在更换新字体并清除旧子集CGTransform后按新字体度量补齐缺失步进并保留自定义字距
-// 入参: obj 文字对象指针, sfnt 新字体度量
-func updateTextDeltasForFont(obj *TextObject, sfnt FontMetrics) {
-	unit := obj.Size / float64(sfnt.UnitsPerEm())
-	if obj.HScale != 0 {
-		unit *= obj.HScale
-	}
-	vertical := obj.ReadDirection == 90 || obj.ReadDirection == 270
-	advance := func(char rune) float64 {
-		return float64(sfnt.GlyphAdvance(sfnt.GlyphIndex(char))) * unit
-	}
-	verticalAdvance := func(char rune) float64 {
-		if obj.CharDirection == 90 || obj.CharDirection == 270 {
-			return advance(char)
-		}
-		return obj.Size
-	}
-	for i := range obj.TextCode {
-		if obj.TextCode[i].Index != "" {
-			continue
-		}
-		runes := textCodeRunes(obj.TextCode[i].Value)
-		if vertical {
-			obj.TextCode[i].DeltaY = fillMissingTextDeltas(obj.TextCode[i].DeltaY, runes, verticalAdvance)
-			continue
-		}
-		obj.TextCode[i].DeltaX = fillMissingTextDeltas(obj.TextCode[i].DeltaX, runes, advance)
-	}
 }
 
 // textDigest 计算与字体编号无关的文字定位摘要
@@ -1250,123 +1583,6 @@ func (e *Editor) replaceTextFont(text *TextObject, id string) error {
 	}
 	text.Font, text.CGTransform = id, transforms
 	return nil
-}
-
-// textHasComplexHorizontalOffsets 判断水平文本定位是否存在负横向步进或非零纵向偏移
-// 入参: obj 文本对象
-// 返回: bool 是否包含需要重排的复杂定位偏移
-func textHasComplexHorizontalOffsets(obj TextObject) bool {
-	for _, code := range obj.TextCode {
-		if code.DeltaX != "" {
-			for _, value := range parseFloats(code.DeltaX) {
-				if value < 0 {
-					return true
-				}
-			}
-		}
-		if code.DeltaY != "" {
-			for _, value := range parseFloats(code.DeltaY) {
-				if value != 0 {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// textHasCombinedCGTransform 判断字形映射列表是否包含多对一或一对多组合映射
-// 入参: transforms 字形映射列表
-// 返回: bool 是否包含组合映射
-func textHasCombinedCGTransform(transforms []CGTransform) bool {
-	for _, transform := range transforms {
-		if transform.CodeCount != transform.GlyphCount {
-			return true
-		}
-	}
-	return false
-}
-
-// rewriteTextCGTransforms 按单段增删区间平移并裁剪一对一字形映射，保留未改字符原字形
-// 入参: transforms 已按位置排序的一对一字形映射, editStart 替换起点, editEnd 替换终点, insertLen 新增字符数
-// 返回: []CGTransform 更新后的字形映射列表
-func rewriteTextCGTransforms(transforms []CGTransform, editStart, editEnd, insertLen int) []CGTransform {
-	delta := insertLen - (editEnd - editStart)
-	result := make([]CGTransform, 0, len(transforms))
-	for _, transform := range transforms {
-		tStart := transform.CodePosition
-		tEnd := tStart + transform.CodeCount
-		if tEnd <= editStart {
-			result = append(result, transform)
-			continue
-		}
-		if tStart >= editEnd {
-			transform.CodePosition += delta
-			result = append(result, transform)
-			continue
-		}
-		glyphs := splitGlyphIDs(transform.Glyphs)
-		if tStart < editStart {
-			keep := editStart - tStart
-			result = append(result, CGTransform{
-				CodePosition: tStart,
-				CodeCount:    keep,
-				GlyphCount:   keep,
-				Glyphs:       strings.Join(glyphs[:keep], " "),
-			})
-		}
-		if tEnd > editEnd {
-			keepStart := editEnd - tStart
-			keep := tEnd - editEnd
-			result = append(result, CGTransform{
-				CodePosition: editEnd + delta,
-				CodeCount:    keep,
-				GlyphCount:   keep,
-				Glyphs:       strings.Join(glyphs[keepStart:], " "),
-			})
-		}
-	}
-	return result
-}
-
-// expandReplaceText 在正则模式下结合前后上下文展开捕获组占位符，字面模式原样返回替换文本
-// 入参: compiled 预编译查询, before 命中前文, matched 命中原文, after 命中后文, replacement 替换模板
-// 返回: string 展开后的替换内容
-func expandReplaceText(compiled *compiledSearchQuery, before, matched, after, replacement string) string {
-	if compiled == nil || compiled.re == nil {
-		return replacement
-	}
-	if before != "" || after != "" {
-		full := before + matched + after
-		wantStart, wantEnd := len(before), len(before)+len(matched)
-		for _, sub := range compiled.re.FindAllStringSubmatchIndex(full, -1) {
-			if len(sub) >= 2 && sub[0] == wantStart && sub[1] == wantEnd {
-				return string(compiled.re.ExpandString(nil, replacement, full, sub))
-			}
-		}
-	}
-	sub := compiled.re.FindStringSubmatchIndex(matched)
-	if sub == nil {
-		return replacement
-	}
-	return string(compiled.re.ExpandString(nil, replacement, matched, sub))
-}
-
-// matchBoxesOverlapObject 校验搜索命中的视口高亮框是否与页面物理对象边界在容差内相交
-// 入参: boxes 视口高亮框, pageBox 页面物理原点区域, objBox 对象物理边界
-// 返回: bool 是否相交
-func matchBoxesOverlapObject(boxes []Box, pageBox, objBox Box) bool {
-	if len(boxes) == 0 {
-		return true
-	}
-	expanded := Box{X: objBox.X - 2, Y: objBox.Y - 2, W: objBox.W + 4, H: objBox.H + 4}
-	for _, b := range boxes {
-		pb := Box{X: b.X + pageBox.X, Y: b.Y + pageBox.Y, W: b.W, H: b.H}
-		if boxesIntersect(pb, expanded) {
-			return true
-		}
-	}
-	return false
 }
 
 // replaceSingleMatch 在当前事务内应用单处搜索命中替换，自动路由至单对象、选区重排或富文本对象
@@ -1542,104 +1758,124 @@ func (e *Editor) applyTableCellMatch(page int, tableID string, row, col, start, 
 // 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写
 // 返回: string 表格对象标识, int 行索引, int 列索引, int 起始码点, int 结束码点, bool 是否精确定位
 func (e *Editor) locateTableCellMatch(page int, pageBox Box, match TextMatch, caseSensitive bool) (string, int, int, int, int, bool) {
-	content, err := e.page(page)
-	if err != nil {
-		return "", 0, 0, 0, 0, false
-	}
+	return e.locateTableCellMatchCached(page, pageBox, match, caseSensitive, nil)
+}
+
+// locateTableCellMatchCached 复用单页表格索引缓存定位搜索命中归属的主单元格与码点区间
+// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写, cache 可选单页缓存
+// 返回: string 表格对象标识, int 行索引, int 列索引, int 起始码点, int 结束码点, bool 是否精确定位
+func (e *Editor) locateTableCellMatchCached(page int, pageBox Box, match TextMatch, caseSensitive bool, cache *pageTableMatchCache) (string, int, int, int, int, bool) {
 	parts := match.Parts
 	if len(parts) == 0 {
 		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
 	}
-	for _, layer := range content.Content.Layer {
-		for _, object := range layer.Objects {
-			if object.Type != "CompositeObject" {
-				continue
-			}
-			id := object.CompositeObject.ID
-			compBox, ok := objectBoundaryBox(object)
-			if ok && !matchBoxesOverlapObject(match.Boxes, pageBox, compBox) {
-				continue
-			}
-			_, entry, tbl, err := e.loadTableObject(page, id)
-			if err != nil {
-				continue
-			}
-			members, err := e.CompositeObjects(page, ObjectPath{ID: id})
-			if err != nil || len(members) == 0 {
-				continue
-			}
-			masters := tableMasterCoords(tbl)
-			if len(masters) == 0 || len(masters) != len(entry.metadata.Anchors) {
-				continue
-			}
-			type cellSpanRange struct {
-				masterIdx int
-				minAnchor int
-			}
-			ranges := make([]cellSpanRange, 0, len(masters))
-			for mi, anchors := range entry.metadata.Anchors {
-				minA := -1
-				for _, a := range anchors {
-					if a >= 0 && (minA < 0 || a < minA) {
-						minA = a
-					}
+	if cache == nil {
+		cache = newPageTableMatchCache()
+	}
+	if !cache.loaded {
+		cache.loaded = true
+		content, err := e.page(page)
+		if err != nil {
+			return "", 0, 0, 0, 0, false
+		}
+		type cellSpanRange struct {
+			masterIdx int
+			minAnchor int
+		}
+		for _, layer := range content.Content.Layer {
+			for _, object := range layer.Objects {
+				if object.Type != "CompositeObject" {
+					continue
 				}
-				if minA >= 0 {
-					ranges = append(ranges, cellSpanRange{masterIdx: mi, minAnchor: minA})
+				id := object.CompositeObject.ID
+				compBox, hasBox := objectBoundaryBox(object)
+				_, entry, tbl, err := e.loadTableObject(page, id)
+				if err != nil {
+					continue
 				}
-			}
-			slices.SortFunc(ranges, func(a, b cellSpanRange) int {
-				if a.minAnchor < b.minAnchor {
-					return -1
+				members, err := e.CompositeObjects(page, ObjectPath{ID: id})
+				if err != nil || len(members) == 0 {
+					continue
 				}
-				if a.minAnchor > b.minAnchor {
-					return 1
+				masters := tableMasterCoords(tbl)
+				if len(masters) == 0 || len(masters) != len(entry.metadata.Anchors) {
+					continue
 				}
-				return 0
-			})
-			type textCellHit struct {
-				masterIdx int
-				offset    int
-			}
-			memberCell := make(map[string]textCellHit, len(members))
-			for ri, rg := range ranges {
-				endIdx := len(members)
-				if ri+1 < len(ranges) {
-					endIdx = ranges[ri+1].minAnchor
-				}
-				cum := 0
-				for idx := rg.minAnchor; idx < endIdx && idx < len(members); idx++ {
-					m := members[idx]
-					if m.Object.Type == "TextObject" && m.Object.TextObject != nil {
-						mid := m.Object.TextObject.ID
-						if _, exists := memberCell[mid]; !exists {
-							memberCell[mid] = textCellHit{masterIdx: rg.masterIdx, offset: cum}
+				ranges := make([]cellSpanRange, 0, len(masters))
+				for mi, anchors := range entry.metadata.Anchors {
+					minA := -1
+					for _, a := range anchors {
+						if a >= 0 && (minA < 0 || a < minA) {
+							minA = a
 						}
-						cum += utf8.RuneCountInString(m.Object.TextObject.Text())
+					}
+					if minA >= 0 {
+						ranges = append(ranges, cellSpanRange{masterIdx: mi, minAnchor: minA})
 					}
 				}
-			}
-			firstHit, ok0 := memberCell[parts[0].ID]
-			if !ok0 {
-				continue
-			}
-			sameCell := true
-			for _, part := range parts[1:] {
-				h, exists := memberCell[part.ID]
-				if !exists || h.masterIdx != firstHit.masterIdx {
-					sameCell = false
-					break
+				slices.SortFunc(ranges, func(a, b cellSpanRange) int {
+					if a.minAnchor < b.minAnchor {
+						return -1
+					}
+					if a.minAnchor > b.minAnchor {
+						return 1
+					}
+					return 0
+				})
+				memberCell := make(map[string]pageTableTextHit, len(members))
+				for ri, rg := range ranges {
+					endIdx := len(members)
+					if ri+1 < len(ranges) {
+						endIdx = ranges[ri+1].minAnchor
+					}
+					cum := 0
+					for idx := rg.minAnchor; idx < endIdx && idx < len(members); idx++ {
+						m := members[idx]
+						if m.Object.Type == "TextObject" && m.Object.TextObject != nil {
+							mid := m.Object.TextObject.ID
+							if _, exists := memberCell[mid]; !exists {
+								memberCell[mid] = pageTableTextHit{masterIdx: rg.masterIdx, offset: cum}
+							}
+							cum += utf8.RuneCountInString(m.Object.TextObject.Text())
+						}
+					}
 				}
+				cache.tables = append(cache.tables, cachedPageTable{
+					id:         id,
+					hasBox:     hasBox,
+					box:        compBox,
+					tbl:        tbl,
+					masters:    masters,
+					memberCell: memberCell,
+				})
 			}
-			if !sameCell {
-				continue
+		}
+	}
+	for i := range cache.tables {
+		ct := &cache.tables[i]
+		if ct.hasBox && !matchBoxesOverlapObject(match.Boxes, pageBox, ct.box) {
+			continue
+		}
+		firstHit, ok0 := ct.memberCell[parts[0].ID]
+		if !ok0 {
+			continue
+		}
+		sameCell := true
+		for _, part := range parts[1:] {
+			h, exists := ct.memberCell[part.ID]
+			if !exists || h.masterIdx != firstHit.masterIdx {
+				sameCell = false
+				break
 			}
-			coord := masters[firstHit.masterIdx]
-			cellRT := tbl.Cells[coord.row][coord.col].Content
-			targetApprox := firstHit.offset + parts[0].Start
-			if s, endPos, matched := matchRichTextRange(cellRT, match, targetApprox, caseSensitive); matched {
-				return id, coord.row, coord.col, s, endPos, true
-			}
+		}
+		if !sameCell {
+			continue
+		}
+		coord := ct.masters[firstHit.masterIdx]
+		cellRT := ct.tbl.Cells[coord.row][coord.col].Content
+		targetApprox := firstHit.offset + parts[0].Start
+		if s, endPos, matched := matchRichTextRange(cellRT, match, targetApprox, caseSensitive); matched {
+			return ct.id, coord.row, coord.col, s, endPos, true
 		}
 	}
 	return "", 0, 0, 0, 0, false
@@ -1716,89 +1952,6 @@ func (e *Editor) locateRichTextRange(page int, compID string, match TextMatch, t
 	return matchRichTextRange(rich, match, targetApprox, caseSensitive)
 }
 
-// matchRichTextRange 在已解析富文本内按大小写策略与上下文匹配精准码点区间
-// 入参: rich 已解析富文本, match 搜索命中项, targetApprox 近似起始码点（负数表示不按偏移优先）, caseSensitive 是否区分大小写
-// 返回: int 起始码点, int 结束码点, bool 是否精确定位
-func matchRichTextRange(rich RichText, match TextMatch, targetApprox int, caseSensitive bool) (int, int, bool) {
-	fullRunes := []rune(rich.Text())
-	needle := []rune(match.Text)
-	if len(needle) == 0 {
-		return 0, 0, false
-	}
-	eq := func(a, b string) bool {
-		if caseSensitive {
-			return a == b
-		}
-		return strings.EqualFold(a, b)
-	}
-	type span struct{ s, e int }
-	var candidates []span
-	for i := 0; i+len(needle) <= len(fullRunes); i++ {
-		if eq(string(fullRunes[i:i+len(needle)]), match.Text) {
-			candidates = append(candidates, span{i, i + len(needle)})
-		}
-	}
-	if len(candidates) == 0 {
-		compactNeedle := compactSearchText(match.Text)
-		compactLen := utf8.RuneCountInString(compactNeedle)
-		if compactLen > 0 {
-			for i := 0; i < len(fullRunes); i++ {
-				if unicode.IsSpace(fullRunes[i]) {
-					continue
-				}
-				var acc strings.Builder
-				accRunes := 0
-				for j := i; j < len(fullRunes); j++ {
-					if !unicode.IsSpace(fullRunes[j]) {
-						acc.WriteRune(fullRunes[j])
-						accRunes++
-					}
-					if accRunes >= compactLen {
-						if eq(acc.String(), compactNeedle) {
-							candidates = append(candidates, span{i, j + 1})
-						}
-						break
-					}
-				}
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		return 0, 0, false
-	}
-	best := candidates[0]
-	bestScore := math.MaxInt
-	beforeRunes := []rune(match.Before)
-	afterRunes := []rune(match.After)
-	for _, cand := range candidates {
-		score := 0
-		if targetApprox >= 0 {
-			dist := cand.s - targetApprox
-			if dist < 0 {
-				dist = -dist
-			}
-			score = dist
-		}
-		if len(beforeRunes) > 0 {
-			bLen := min(len(beforeRunes), cand.s)
-			if bLen > 0 && !eq(string(fullRunes[cand.s-bLen:cand.s]), string(beforeRunes[len(beforeRunes)-bLen:])) {
-				score += 10000
-			}
-		}
-		if len(afterRunes) > 0 {
-			aLen := min(len(afterRunes), len(fullRunes)-cand.e)
-			if aLen > 0 && !eq(string(fullRunes[cand.e:cand.e+aLen]), string(afterRunes[:aLen])) {
-				score += 10000
-			}
-		}
-		if score < bestScore {
-			bestScore = score
-			best = cand
-		}
-	}
-	return best.s, best.e, true
-}
-
 // pageCompositeIDSet 收集当前页面全部顶层复合对象的归一化标识集合
 // 入参: page 零基页码
 // 返回: map[string]bool 复合对象标识集合
@@ -1834,104 +1987,4 @@ func (e *Editor) findNewPageCompositeID(page int, before map[string]bool) string
 		}
 	}
 	return ""
-}
-
-// locateSelectionMatchRange 将多对象搜索命中区段映射为合并选区文本中的严格连续码点区间
-// 入参: analysis 文本选区分析结果, parts 命中对象片段, matched 命中原文
-// 返回: int 选区起始码点, int 选区结束码点, bool 是否成功定位
-func locateSelectionMatchRange(analysis TextSelectionAnalysis, parts []TextMatchPart, matched string) (int, int, bool) {
-	partRange := make(map[string][2]int, len(analysis.Parts))
-	for _, p := range analysis.Parts {
-		partRange[p.ID] = [2]int{p.Start, p.End}
-	}
-	type interval struct{ s, e int }
-	intervals := make([]interval, 0, len(parts))
-	for _, part := range parts {
-		pr, ok := partRange[part.ID]
-		if !ok {
-			return 0, 0, false
-		}
-		s, e := pr[0]+part.Start, pr[0]+part.End
-		if s < pr[0] || e > pr[1] || e < s {
-			return 0, 0, false
-		}
-		intervals = append(intervals, interval{s, e})
-	}
-	if len(intervals) == 0 {
-		return 0, 0, false
-	}
-	slices.SortFunc(intervals, func(a, b interval) int {
-		if a.s < b.s {
-			return -1
-		}
-		if a.s > b.s {
-			return 1
-		}
-		return 0
-	})
-	analysisRunes := []rune(analysis.Text)
-	minPos, maxPos := intervals[0].s, intervals[0].e
-	for _, iv := range intervals[1:] {
-		if iv.s > maxPos {
-			gap := string(analysisRunes[maxPos:iv.s])
-			if gap != "\n" && gap != " " {
-				return 0, 0, false
-			}
-		}
-		if iv.e > maxPos {
-			maxPos = iv.e
-		}
-	}
-	if minPos < 0 || maxPos < minPos || maxPos > len(analysisRunes) {
-		return 0, 0, false
-	}
-	if matched != "" && !strings.EqualFold(compactSearchText(string(analysisRunes[minPos:maxPos])), compactSearchText(matched)) {
-		return 0, 0, false
-	}
-	return minPos, maxPos, true
-}
-
-// replaceRichTextRange 替换RichText中指定码点区间的内容并尽量保留原位置字符样式
-// 入参: rich 原始富文本, start 起始码点, end 结束码点, replacement 替换内容, fontID 可选覆盖字体
-// 返回: RichText 更新后的富文本
-func replaceRichTextRange(rich RichText, start, end int, replacement, fontID string) RichText {
-	result := cloneEditorData(rich)
-	var runs []RichTextRun
-	pos := 0
-	inserted := false
-	for _, run := range result.Runs {
-		r := []rune(run.Text)
-		nextPos := pos + len(r)
-		if nextPos <= start || pos >= end {
-			runs = append(runs, run)
-			pos = nextPos
-			continue
-		}
-		if pos < start {
-			runs = append(runs, RichTextRun{Text: string(r[:start-pos]), Format: run.Format})
-		}
-		if !inserted {
-			if replacement != "" {
-				format := run.Format
-				if fontID != "" {
-					format.Font = fontID
-				}
-				runs = append(runs, RichTextRun{Text: replacement, Format: format})
-			}
-			inserted = true
-		}
-		if nextPos > end {
-			runs = append(runs, RichTextRun{Text: string(r[end-pos:]), Format: run.Format})
-		}
-		pos = nextPos
-	}
-	if !inserted && replacement != "" && len(result.Runs) > 0 {
-		format := result.Runs[len(result.Runs)-1].Format
-		if fontID != "" {
-			format.Font = fontID
-		}
-		runs = append(runs, RichTextRun{Text: replacement, Format: format})
-	}
-	result.Runs = slices.Clip(runs)
-	return result
 }
