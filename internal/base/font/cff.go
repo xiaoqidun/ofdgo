@@ -795,7 +795,6 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	defer releaseCFFSanitizeScratch(scratch)
 	arena := scratch.arena
 	ends := scratch.ends
-	output := &scratch.output
 	var stack [48]float64
 	var steps int
 	for gid, cs := range charStrings {
@@ -806,9 +805,9 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 				return nil, err
 			}
 		}
-		output.Reset()
 		steps = 0
-		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, output: output, stripHints: true}
+		baseOff := len(arena)
+		state := type2State{font: font, args: stack[:0], widthTarget: target, width: font.def, seed: font.seed + uint64(gid), steps: &steps, out: &arena, outBase: baseOff, stripHints: true}
 		if !isIdentityCFFMatrix(matrices[fdSelect[gid]]) {
 			state.matrix = &matrices[fdSelect[gid]]
 		}
@@ -818,7 +817,6 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		if _, err := state.run(cs, 0); err != nil {
 			return nil, fmt.Errorf("CFF glyph %d: %w", gid, err)
 		}
-		arena = append(arena, output.Bytes()...)
 		ends = append(ends, len(arena))
 	}
 	scratch.arena = arena

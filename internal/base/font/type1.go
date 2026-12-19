@@ -401,46 +401,70 @@ func type1BinaryStart(token string) bool {
 	return token == "RD" || token == "-|"
 }
 
+// appendType2Number 零分配向字节切片追加编码后的Type2有符号定点操作数
+// 入参: dst 目标字节切片, value 操作数
+// 返回: []byte 追加后的字节切片, error 越界错误
+func appendType2Number(dst []byte, value float64) ([]byte, error) {
+	if !(value >= -32768 && value < 32768) {
+		return dst, fmt.Errorf("Type2 operand out of range")
+	}
+	iv := int32(value)
+	if float64(iv) == value {
+		if iv >= -107 && iv <= 107 {
+			return append(dst, byte(iv+139)), nil
+		}
+		if iv >= 108 && iv <= 1131 {
+			v := iv - 108
+			return append(dst, byte(247+v>>8), byte(v)), nil
+		}
+		if iv <= -108 && iv >= -1131 {
+			v := -iv - 108
+			return append(dst, byte(251+v>>8), byte(v)), nil
+		}
+		u := uint16(int16(iv))
+		return append(dst, 28, byte(u>>8), byte(u)), nil
+	}
+	fixed := math.Round(value * 65536)
+	if fixed < math.MinInt32 || fixed > math.MaxInt32 {
+		return dst, fmt.Errorf("Type2 fixed operand out of range")
+	}
+	u := uint32(int32(fixed))
+	return append(dst, 255, byte(u>>24), byte(u>>16), byte(u>>8), byte(u)), nil
+}
+
+// appendType2Width 零分配向字节切片追加Type2字宽编码，超出单操作数范围时以倍增指令保持数值
+// 入参: dst 目标字节切片, width 字宽
+// 返回: []byte 追加后的字节切片, error 非有限数值或编码错误
+func appendType2Width(dst []byte, width float64) ([]byte, error) {
+	if !finite(width) {
+		return dst, fmt.Errorf("invalid Type2 width")
+	}
+	steps := 0
+	for width < -32768 || width >= 32768 {
+		width /= 2
+		steps++
+	}
+	var err error
+	dst, err = appendType2Number(dst, width)
+	if err != nil {
+		return dst, err
+	}
+	for range steps {
+		dst = append(dst, 12, 27, 12, 10)
+	}
+	return dst, nil
+}
+
 // encodeType2Number 编码Type2字形指令的有符号定点操作数
 // 入参: target 目标字节流, value 操作数
 // 返回: error 错误信息
 func encodeType2Number(target *bytes.Buffer, value float64) error {
-	if !finite(value) || value < -32768 || value >= 32768 {
-		return fmt.Errorf("Type2 operand out of range")
-	}
-	if value == math.Trunc(value) {
-		integer := int(value)
-		switch {
-		case integer >= -107 && integer <= 107:
-			target.WriteByte(byte(integer + 139))
-		case integer >= 108 && integer <= 1131:
-			integer -= 108
-			var buf [2]byte
-			buf[0] = byte(247 + integer>>8)
-			buf[1] = byte(integer)
-			target.Write(buf[:])
-		case integer <= -108 && integer >= -1131:
-			integer = -integer - 108
-			var buf [2]byte
-			buf[0] = byte(251 + integer>>8)
-			buf[1] = byte(integer)
-			target.Write(buf[:])
-		default:
-			var buf [3]byte
-			buf[0] = 28
-			binary.BigEndian.PutUint16(buf[1:], uint16(int16(integer)))
-			target.Write(buf[:])
-		}
-		return nil
-	}
-	fixed := math.Round(value * 65536)
-	if fixed < math.MinInt32 || fixed > math.MaxInt32 {
-		return fmt.Errorf("Type2 fixed operand out of range")
-	}
 	var buf [5]byte
-	buf[0] = 255
-	binary.BigEndian.PutUint32(buf[1:], uint32(int32(fixed)))
-	target.Write(buf[:])
+	encoded, err := appendType2Number(buf[:0], value)
+	if err != nil {
+		return err
+	}
+	target.Write(encoded)
 	return nil
 }
 
@@ -448,20 +472,12 @@ func encodeType2Number(target *bytes.Buffer, value float64) error {
 // 入参: target 目标字节流, width 字宽
 // 返回: error 非有限数值或编码错误
 func encodeType2Width(target *bytes.Buffer, width float64) error {
-	if !finite(width) {
-		return fmt.Errorf("invalid Type2 width")
-	}
-	steps := 0
-	for width < -32768 || width >= 32768 {
-		width /= 2
-		steps++
-	}
-	if err := encodeType2Number(target, width); err != nil {
+	var buf [32]byte
+	encoded, err := appendType2Width(buf[:0], width)
+	if err != nil {
 		return err
 	}
-	for range steps {
-		target.Write([]byte{12, 27, 12, 10})
-	}
+	target.Write(encoded)
 	return nil
 }
 

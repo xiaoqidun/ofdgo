@@ -250,6 +250,10 @@
 	--line: color-mix(in srgb, var(--text) 12%, transparent);
 }
 
+:root[data-window-material] .form-dialog:not([open]) {
+	backdrop-filter: none;
+}
+
 :root[data-window-material] :is(.convert-table th, .resource-heading) {
 	background: var(--popup-fill);
 	backdrop-filter: blur(16px);
@@ -1589,6 +1593,10 @@ button:not(:disabled):hover {
 	color: var(--text);
 	box-shadow: var(--shadow-soft);
 	font-size: 14px;
+}
+
+.form-dialog:not([open]) {
+	contain: strict;
 }
 
 .form-dialog:focus {

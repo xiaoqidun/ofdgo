@@ -221,17 +221,14 @@ func (f *Outliner) EmptyGlyph(glyph uint16) (bool, error) {
 	if end-start < 10 {
 		return false, fmt.Errorf("truncated TrueType glyph header")
 	}
-	data, err := f.Font.trueTypeGlyphData(glyph)
-	if err != nil {
-		return false, err
-	}
-	if len(data) < 10 {
+	var hdr [10]byte
+	if !f.Font.trueTypeGlyphHeader(glyph, start, end, &hdr) {
 		return false, fmt.Errorf("truncated TrueType glyph header")
 	}
-	return int16(binary.BigEndian.Uint16(data[0:2])) == 0, nil
+	return int16(binary.BigEndian.Uint16(hdr[0:2])) == 0, nil
 }
 
-// FastGlyphBounds 直接从TrueType glyf十字节头读取未缩放设计边界，空字形返回empty为真
+// FastGlyphBounds 直接从TrueType glyf十字节头读取未缩放设计边界，零map查表且零临时分配，空字形返回empty为真
 // 入参: glyph 字形编号
 // 返回: int16 最小横坐标, int16 最小纵坐标, int16 最大横坐标, int16 最大纵坐标, bool 是否为空字形, bool 是否成功获取
 func (f *Outliner) FastGlyphBounds(glyph uint16) (int16, int16, int16, int16, bool, bool) {
@@ -248,17 +245,17 @@ func (f *Outliner) FastGlyphBounds(glyph uint16) (int16, int16, int16, int16, bo
 	if end-start < 10 {
 		return 0, 0, 0, 0, false, false
 	}
-	data, err := f.Font.trueTypeGlyphData(glyph)
-	if err != nil || len(data) < 10 {
+	var hdr [10]byte
+	if !f.Font.trueTypeGlyphHeader(glyph, start, end, &hdr) {
 		return 0, 0, 0, 0, false, false
 	}
-	if int16(binary.BigEndian.Uint16(data[0:2])) == 0 {
+	if int16(binary.BigEndian.Uint16(hdr[0:2])) == 0 {
 		return 0, 0, 0, 0, true, true
 	}
-	xMin := int16(binary.BigEndian.Uint16(data[2:4]))
-	yMin := int16(binary.BigEndian.Uint16(data[4:6]))
-	xMax := int16(binary.BigEndian.Uint16(data[6:8]))
-	yMax := int16(binary.BigEndian.Uint16(data[8:10]))
+	xMin := int16(binary.BigEndian.Uint16(hdr[2:4]))
+	yMin := int16(binary.BigEndian.Uint16(hdr[4:6]))
+	xMax := int16(binary.BigEndian.Uint16(hdr[6:8]))
+	yMax := int16(binary.BigEndian.Uint16(hdr[8:10]))
 	if xMin >= xMax || yMin >= yMax {
 		return 0, 0, 0, 0, false, false
 	}

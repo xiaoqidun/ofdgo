@@ -166,6 +166,29 @@ function extractRenderFrame(payload) {
 	return null;
 }
 
+function materializeFontBlobs(fonts, reader = null) {
+	if (!Array.isArray(fonts) || !fonts.length) return fonts;
+	let hasBlob = false;
+	for (let i = 0; i < fonts.length; i++) {
+		if (fonts[i]?.data instanceof Blob) {
+			hasBlob = true;
+			break;
+		}
+	}
+	if (!hasBlob) return fonts;
+	const syncReader = reader || new FileReaderSync();
+	const out = new Array(fonts.length);
+	for (let i = 0; i < fonts.length; i++) {
+		const font = fonts[i];
+		if (font?.data instanceof Blob) {
+			out[i] = { ...font, data: new Uint8Array(syncReader.readAsArrayBuffer(font.data)) };
+		} else {
+			out[i] = font;
+		}
+	}
+	return out;
+}
+
 function prepareRenderFramePayload(rawFrame) {
 	if (!rawFrame || rawFrame.byteLength < 4) return null;
 	const wasmBuffer = engineMemory?.buffer || null;
@@ -180,16 +203,16 @@ function prepareRenderFramePayload(rawFrame) {
 	const data = typeof meta?.ok === "boolean" && meta.data && typeof meta.data === "object" ? meta.data : meta;
 	const dataBase = data?.relativeOffsets ? 4 + metaLen : 0;
 	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg);
+	let svgText = null;
 	if (!svgSafe && data && typeof data.svgOffset === "number" && typeof data.svgLength === "number" && data.svgLength > 0) {
 		const svgStart = dataBase + data.svgOffset;
 		if (svgStart >= dataBase && svgStart + data.svgLength <= frame.byteLength) {
-			if (isSVGMarkupSafeFast(utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength)))) {
-				svgSafe = true;
-			}
+			svgText = utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength));
+			if (isSVGMarkupSafeFast(svgText)) svgSafe = true;
 		}
 	}
 	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer ? [frame.buffer] : [];
-	return { frame, meta, svgSafe, transfer };
+	return { frame, svgSafe, svgText, transfer };
 }
 
 function zeroBuffer(value) {
@@ -321,7 +344,9 @@ function requestFont(engine, id, signal, name, done) {
 		signal?.addEventListener("abort", cancel, { once: true });
 		fontRequests.set(request, result => {
 			try {
-				finish(result?.bytes ?? null, result?.error || "", !!(result?.aborted || signal?.aborted));
+				let bytes = result?.bytes ?? null;
+				if (bytes instanceof Blob) bytes = new Uint8Array(new FileReaderSync().readAsArrayBuffer(bytes));
+				finish(bytes, result?.error || "", !!(result?.aborted || signal?.aborted));
 			} catch (err) {
 				finish(null, err?.message || "字体加载失败", !!signal?.aborted);
 			}
@@ -422,13 +447,14 @@ async function handleBatchMessage(engine, { id, name, args }) {
 					chunks = [];
 				}
 			};
+			const resolvedFonts = materializeFontBlobs(fonts, reader);
 			payload = await globalThis.ofdgoEngineCall(engine.id, "ofdgoConvertFile", checkpoint, read(file), file.size, options, write,
 				(phase, completed, total, done) => {
 					try { postMessage({ id, type: "conversion", phase, completed, total, ...memoryMetrics() }); } catch {}
 					finish(done);
 				},
 				(action, pageName, done) => Promise.resolve().then(() => boundary(action, pageName)).then(() => finish(done), err => finish(done, err)),
-				checkpoint, fonts, (name, done) => requestFont(engine, id, signal, name, done));
+				checkpoint, resolvedFonts, (name, done) => requestFont(engine, id, signal, name, done));
 		} else {
 			const [entries, handle, compression] = args;
 			if (handle) output = await handle.createWritable();
@@ -511,6 +537,11 @@ async function handleMessage(engine, { id, name, args }) {
 			const source = { file: args[0] }, reader = new FileReaderSync();
 			if (name !== "ofdgoLoadImport") engine.source = source;
 			args[0] = { size: source.file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(source.file.slice(offset, offset + size))) };
+		}
+		if (name === "ofdgoOpen" || name === "ofdgoOpenSource") {
+			args[1] = materializeFontBlobs(args[1]);
+		} else if (name === "ofdgoConfigure" || name === "ofdgoSetBatchFonts") {
+			args[0] = materializeFontBlobs(args[0]);
 		}
 		if (name === "ofdgoDetectFormat") {
 			const file = args[0], reader = new FileReaderSync();
@@ -632,8 +663,9 @@ async function handleMessage(engine, { id, name, args }) {
 					return;
 				}
 				if (packed) {
-					const message = { id, ok: true, __frame: packed.frame, __frameMeta: packed.meta, ...memoryMetrics() };
+					const message = { id, ok: true, __frame: packed.frame, ...memoryMetrics() };
 					if (packed.svgSafe) message.__frameSvgSafe = true;
+					if (packed.svgText !== null) message.__frameSvg = packed.svgText;
 					if (started !== null) message.elapsed = performance.now() - started;
 					postMessage(message, packed.transfer);
 					return;
@@ -744,7 +776,7 @@ self.onmessage = ({ data }) => {
 		}
 		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null, sourceContextBound: false, activeSourceOp: null };
 		engines.set(engineID, engine);
-		engine.pending = runtimeReady.then(async () => {
+		engine.init = engine.pending = runtimeReady.then(async () => {
 			if (engine.closed) return;
 			const opened = decodeWASMPayload(globalThis.ofdgoEngineOpen(engineID));
 			if (!opened.ok) throw new Error(opened.error);
@@ -795,6 +827,25 @@ self.onmessage = ({ data }) => {
 		return;
 	}
 	engine.operations.set(data.id, { controller: new AbortController(), flag: createCancelFlag(data) });
+	if (data.name === "ofdgoSaveSnapshot") {
+		engine.init.then(() => {
+			if (engine.closed) {
+				engine.operations.delete(data.id);
+				self.postMessage({ engineID, id: data.id, ok: false, error: "unknown or closed engine", ...memoryMetrics() });
+				return;
+			}
+			const operation = handleMessage(engine, data).catch(error => {
+				engine.operations.delete(data.id);
+				self.postMessage({ engineID, id: data.id, ok: false, error: error.message, ...memoryMetrics() });
+			});
+			engine.active.add(operation);
+			operation.finally(() => engine.active.delete(operation));
+		}, error => {
+			engine.operations.delete(data.id);
+			self.postMessage({ engineID, id: data.id, ok: false, error: error?.message || "引擎未就绪", ...memoryMetrics() });
+		});
+		return;
+	}
 	engine.pending = engine.pending.then(() => {
 		const operation = (data.name === "ofdgoConvertFile" || data.name === "ofdgoPackFiles" ? handleBatchMessage(engine, data) : handleMessage(engine, data)).catch(error => {
 			engine.operations.delete(data.id);
@@ -802,7 +853,7 @@ self.onmessage = ({ data }) => {
 		});
 		engine.active.add(operation);
 		operation.finally(() => engine.active.delete(operation));
-		if (data.name !== "ofdgoSaveSnapshot") return operation;
+		return operation;
 	});
 };
 self.postMessage({ type: "module" });

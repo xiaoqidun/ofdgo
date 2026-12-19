@@ -29,11 +29,13 @@ import (
 // EditorChanges 描述最近一次修改或历史回放的刷新范围
 // All表示文档结构或共享资源变化；否则Pages为受影响的零基页码
 // FontsChanged表示文档级或页面局部字体声明发生变化
+// FontsOverwritten表示已有字体声明、字体文件或局部字体资源被覆写、替换或移除，纯新增字体为false
 // 返回值只覆盖最近一次操作，调用方应在每次操作后读取
 type EditorChanges struct {
-	All          bool  `json:"all"`
-	Pages        []int `json:"pages,omitempty"`
-	FontsChanged bool  `json:"fontsChanged,omitempty"`
+	All              bool  `json:"all"`
+	Pages            []int `json:"pages,omitempty"`
+	FontsChanged     bool  `json:"fontsChanged,omitempty"`
+	FontsOverwritten bool  `json:"fontsOverwritten,omitempty"`
 }
 
 // editorChange 页面或对象操作及其修订标识
@@ -272,6 +274,70 @@ func samePDFDestinations(a, b *pdfDestinations) bool {
 	return maps.Equal(a.targets, b.targets)
 }
 
+// diffEditorFontResources 比较两份资源列表中的字体声明与数据，区分纯尾部新增字体与覆写已有字体
+// 入参: a 事务前资源列表, b 事务后资源列表, beforeSource 事务前源快照
+// 返回: changed 是否发生字体变化, overwritten 是否覆写、替换或移除已有字体
+func diffEditorFontResources(a, b []editorResource, beforeSource *editorSource) (changed, overwritten bool) {
+	ia, ib := 0, 0
+	var seenBefore map[string]bool
+	for {
+		for ia < len(a) && a[ia].font == nil {
+			ia++
+		}
+		for ib < len(b) && b[ib].font == nil {
+			ib++
+		}
+		if ia == len(a) {
+			break
+		}
+		if ib == len(b) {
+			return true, true
+		}
+		fa, fb := a[ia], b[ib]
+		if *fa.font != *fb.font || fa.upgradedSource != fb.upgradedSource || fa.name != fb.name || len(fa.data) != len(fb.data) || (len(fa.data) > 0 && &fa.data[0] != &fb.data[0] && !bytes.Equal(fa.data, fb.data)) {
+			return true, true
+		}
+		if seenBefore == nil {
+			seenBefore = make(map[string]bool, 8)
+		}
+		if key := editorResourceID(fa.font.ID); key != "" {
+			seenBefore[key] = true
+		} else {
+			seenBefore[fa.font.ID] = true
+		}
+		ia++
+		ib++
+	}
+	for ; ib < len(b); ib++ {
+		fb := b[ib]
+		if fb.font == nil {
+			continue
+		}
+		changed = true
+		if fb.upgradedSource {
+			return true, true
+		}
+		key := editorResourceID(fb.font.ID)
+		if key == "" {
+			key = fb.font.ID
+		}
+		if seenBefore[key] {
+			return true, true
+		}
+		if beforeSource != nil && beforeSource.reader != nil {
+			if _, ok := beforeSource.reader.fontCache[fb.font.ID]; ok {
+				return true, true
+			}
+			if key != fb.font.ID {
+				if _, ok := beforeSource.reader.fontCache[key]; ok {
+					return true, true
+				}
+			}
+		}
+	}
+	return changed, false
+}
+
 // sameEditorFontResources 比较两份资源列表中的字体声明与数据是否完全一致
 // 入参: a 事务前资源列表, b 事务后资源列表
 // 返回: bool 是否一致
@@ -348,7 +414,12 @@ func sameEditorSourceFonts(a, b *editorSource) bool {
 // Changes 获取最近一次有效修改的独立刷新范围
 // 返回: EditorChanges 变化范围；未发生修改时为空
 func (e *Editor) Changes() EditorChanges {
-	return EditorChanges{All: e.changes.All, Pages: slices.Clone(e.changes.Pages), FontsChanged: e.changes.FontsChanged}
+	return EditorChanges{
+		All:              e.changes.All,
+		Pages:            slices.Clone(e.changes.Pages),
+		FontsChanged:     e.changes.FontsChanged,
+		FontsOverwritten: e.changes.FontsOverwritten,
+	}
 }
 
 // Transaction 将多项修改作为一次原子操作提交，失败时保留原文档及历史
@@ -389,7 +460,7 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	changed := e.revision != before.revision
 	changes := *pending
 	if e.transactionChanges != pending {
-		changes = EditorChanges{All: true, FontsChanged: true}
+		changes = EditorChanges{All: true, FontsChanged: true, FontsOverwritten: true}
 	}
 	e.transactionChanges = before.transactionChanges
 	e.transactionConsumed = before.transactionConsumed
@@ -405,8 +476,13 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	e.backends, e.fontDirs, e.fontFS = before.backends, before.fontDirs, before.fontFS
 	e.SetRuntime(before.runtime)
 	e.fontSourcesCache = before.fontSourcesCache
-	if changed && !changes.FontsChanged && e.transactionFontsChanged(&before, changes) {
-		changes.FontsChanged = true
+	if changed && (!changes.FontsChanged || !changes.FontsOverwritten) {
+		if fc, fo := e.transactionFontDiff(&before, changes); fc {
+			changes.FontsChanged = true
+			if fo {
+				changes.FontsOverwritten = true
+			}
+		}
 	}
 	if !e.sameDocument(&before) || fontConfigChanged {
 		e.fontRenderer, e.fontMetrics = nil, make(map[string]FontMetrics)
@@ -424,11 +500,17 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	if changed {
 		e.serial, e.revision = before.serial, before.revision
 		e.recordTransactionConsumed(before, changes, pendingConsumed)
-	} else if changes.FontsChanged {
+	} else if changes.FontsChanged || changes.FontsOverwritten {
 		if before.transactionChanges != nil {
 			before.transactionChanges.FontsChanged = true
+			if changes.FontsOverwritten {
+				before.transactionChanges.FontsOverwritten = true
+			}
 		}
 		e.changes.FontsChanged = true
+		if changes.FontsOverwritten {
+			e.changes.FontsOverwritten = true
+		}
 	}
 	committed = true
 	return nil
@@ -541,6 +623,10 @@ func (e *Editor) Revision() uint64 {
 func (c *EditorChanges) merge(change EditorChanges) {
 	if change.FontsChanged {
 		c.FontsChanged = true
+	}
+	if change.FontsOverwritten {
+		c.FontsChanged = true
+		c.FontsOverwritten = true
 	}
 	if c.All {
 		return
@@ -1229,7 +1315,7 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 // recordTransaction 记录事务快照，单页对象事务仅存按页增量，结构级事务保留完整快照
 // 入参: before 修改前的文档状态, changes 可选的事务变化范围
 func (e *Editor) recordTransaction(before Editor, changes ...EditorChanges) {
-	scope := EditorChanges{All: true, FontsChanged: true}
+	scope := EditorChanges{All: true, FontsChanged: true, FontsOverwritten: true}
 	if len(changes) != 0 {
 		scope = changes[0]
 	}
@@ -1450,12 +1536,27 @@ func (e *Editor) syncLoadedSourcePages() {
 	}
 }
 
-// transactionFontsChanged 核验事务前后是否发生文档级字体声明或变更页PageRes变化
+// transactionFontDiff 核验事务前后是否发生文档级字体声明或变更页PageRes变化，并区分纯新增与覆写
 // 入参: before 事务前编辑器快照, scope 事务变更范围
-// 返回: bool 是否发生字体声明变化
-func (e *Editor) transactionFontsChanged(before *Editor, scope EditorChanges) bool {
-	if !e.sameDocument(before) || !maps.Equal(before.fonts, e.fonts) || !sameEditorFontResources(before.resources, e.resources) || !sameEditorSourceFonts(before.source, e.source) {
-		return true
+// 返回: changed 是否发生字体声明变化, overwritten 是否覆写、替换或移除已有字体
+func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (changed, overwritten bool) {
+	if !e.sameDocument(before) || !sameEditorSourceFonts(before.source, e.source) {
+		return true, true
+	}
+	resChanged, resOverwritten := diffEditorFontResources(before.resources, e.resources, before.source)
+	if resOverwritten {
+		return true, true
+	}
+	if resChanged {
+		changed = true
+	}
+	if !maps.Equal(before.fonts, e.fonts) {
+		changed = true
+		for id, bf := range before.fonts {
+			if ef, ok := e.fonts[id]; !ok || ef != bf {
+				return true, true
+			}
+		}
 	}
 	checkPageRes := func(bp, ep PageContent) bool {
 		if isUnloadedSourcePage(bp) && e.source != nil {
@@ -1472,14 +1573,14 @@ func (e *Editor) transactionFontsChanged(before *Editor, scope EditorChanges) bo
 	}
 	if !scope.All {
 		if len(before.pages) != len(e.pages) {
-			return true
+			return true, true
 		}
 		for _, index := range scope.Pages {
 			if index < 0 || index >= len(e.pages) || checkPageRes(before.pages[index], e.pages[index]) {
-				return true
+				return true, true
 			}
 		}
-		return false
+		return changed, false
 	}
 	if len(before.pages) == len(e.pages) {
 		sameOrder := true
@@ -1489,11 +1590,11 @@ func (e *Editor) transactionFontsChanged(before *Editor, scope EditorChanges) bo
 				break
 			}
 			if checkPageRes(before.pages[i], e.pages[i]) {
-				return true
+				return true, true
 			}
 		}
 		if sameOrder {
-			return false
+			return changed, false
 		}
 	}
 	afterByID := make(map[string]PageContent, len(e.pages))
@@ -1505,18 +1606,18 @@ func (e *Editor) transactionFontsChanged(before *Editor, scope EditorChanges) bo
 		beforeByID[p.ID] = p
 		if np, ok := afterByID[p.ID]; !ok {
 			if !before.pageNoLocalRes(i) {
-				return true
+				return true, true
 			}
 		} else if checkPageRes(p, np) {
-			return true
+			return true, true
 		}
 	}
 	for i, p := range e.pages {
 		if _, ok := beforeByID[p.ID]; !ok && !e.pageNoLocalRes(i) {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return changed, false
 }
 
 // markFontChange 标记新增或升级字体声明，同步刷新最近变更、当前事务及待消费跟踪集合
@@ -1526,8 +1627,14 @@ func (e *Editor) markFontChange(id string, upgraded bool) {
 		return
 	}
 	e.changes.FontsChanged = true
+	if upgraded {
+		e.changes.FontsOverwritten = true
+	}
 	if e.transactionChanges != nil {
 		e.transactionChanges.FontsChanged = true
+		if upgraded {
+			e.transactionChanges.FontsOverwritten = true
+		}
 	}
 	if e.pendingFonts == nil {
 		e.pendingFonts = make(map[string]bool)
@@ -1740,9 +1847,15 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 		e.objectIndices = nil
 		return nil
 	}
+	if scope.FontsOverwritten {
+		scope.FontsChanged = true
+	}
 	consumed := e.consumePendingFonts(scope)
 	if len(consumed) != 0 {
 		scope.FontsChanged = true
+		if slices.Contains(consumed, "") {
+			scope.FontsOverwritten = true
+		}
 		if e.transactionConsumed != nil {
 			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
 		}

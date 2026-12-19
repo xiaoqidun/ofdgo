@@ -1408,7 +1408,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 		fontsChanged = hasMaterializedFont || !sameEditorSourceFonts(before.source, next.source) || !sameEditorFontResources(before.resources, next.resources)
 	}
 	e.restoreResourceSnapshot(*next)
-	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsChanged}); change != nil {
 		after := e.transactionSnapshot()
 		after.pdfDestinations = e.pdfDestinations.clone()
 		before.history, after.history = nil, nil

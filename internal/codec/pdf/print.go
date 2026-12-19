@@ -24,6 +24,7 @@ import (
 	"maps"
 	"strconv"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -231,7 +232,8 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 	}
 	var imgBuf bytes.Buffer
 	var content bytes.Buffer
-	var zw *zlib.Writer
+	zw := gfxgo.AcquireZlibWriter(&imgBuf, zlib.DefaultCompression)
+	defer gfxgo.ReleaseZlibWriter(zw)
 	var row []byte
 	for i, sheet := range sheets {
 		if err := ctx.Err(); err != nil {
@@ -260,11 +262,7 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 			row = row[:rowBytes]
 		}
 		imgBuf.Reset()
-		if zw == nil {
-			zw = zlib.NewWriter(&imgBuf)
-		} else {
-			zw.Reset(&imgBuf)
-		}
+		zw.Reset(&imgBuf)
 		if rgba, ok := img.(*image.RGBA); ok {
 			for y := b.Min.Y; y < b.Max.Y; y++ {
 				if err := ctx.Err(); err != nil {

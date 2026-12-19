@@ -22,7 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"image/color"
+	"image/draw"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"io/fs"
 	"math"
@@ -5815,6 +5819,32 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 			maxDim = min(max(v, 64), 4096)
 		}
 	}
+	outFormat := "png"
+	jpegQuality := 85
+	if len(args) > 4 && !isNilValue(args[4]) {
+		switch args[4].Type() {
+		case platformTypeString:
+			outFormat = strings.ToLower(strings.TrimSpace(args[4].String()))
+		case platformTypeObject:
+			if v := args[4].Get("format"); v.Type() == platformTypeString {
+				outFormat = strings.ToLower(strings.TrimSpace(v.String()))
+			}
+			if v := args[4].Get("jpegQuality"); v.Type() == platformTypeNumber {
+				f := v.Float()
+				if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > 100 {
+					return nil, fmt.Errorf("invalid jpegQuality %v", f)
+				}
+				jpegQuality = int(f)
+			}
+		}
+	}
+	if outFormat == "" || outFormat == "png" {
+		outFormat = "png"
+	} else if outFormat == "jpg" || outFormat == "jpeg" {
+		outFormat = "jpg"
+	} else {
+		return nil, fmt.Errorf("unsupported inspect image format %s", outFormat)
+	}
 	if resourceID == "" && objectID != "" {
 		if page < 0 {
 			return nil, fmt.Errorf("missing page index for image object")
@@ -5883,14 +5913,33 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	outBytes := output.Bytes()
+	outMIME := "image/png"
+	if outFormat == "jpg" {
+		decoded, err := png.Decode(bytes.NewReader(outBytes))
+		if err != nil {
+			return nil, err
+		}
+		bounds := decoded.Bounds()
+		canvas := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+		draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
+		draw.Draw(canvas, canvas.Bounds(), decoded, bounds.Min, draw.Over)
+		var jpgBuf bytes.Buffer
+		if err := jpeg.Encode(&jpgBuf, canvas, &jpeg.Options{Quality: jpegQuality}); err != nil {
+			return nil, err
+		}
+		outBytes = jpgBuf.Bytes()
+		outMIME = "image/jpeg"
+	}
 	return successResult(map[string]any{
 		"resourceID":  resourceID,
 		"format":      format,
+		"mime":        outMIME,
 		"pixelWidth":  info.PixelWidth,
 		"pixelHeight": info.PixelHeight,
 		"width":       info.Width,
 		"height":      info.Height,
-		"bytes":       bytesToJS(output.Bytes()),
+		"bytes":       bytesToJS(outBytes),
 	}), nil
 }
 
@@ -7034,7 +7083,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 	ctx := e.operationContext()
 	if e.currentSession != nil && editor == e.currentEditor && e.currentSession.Reader != nil && e.currentSession.doc != nil && e.currentSession.Renderer.RenderAnnotations() == annotations {
 		changes := editor.Changes()
-		if !changes.All && len(changes.Pages) > 0 && !changes.FontsChanged && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() && previewPagesAnnotationsMatch(ctx, editor, e.currentSession, changes.Pages) {
+		if !changes.All && len(changes.Pages) > 0 && !changes.FontsOverwritten && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() && previewPagesAnnotationsMatch(ctx, editor, e.currentSession, changes.Pages) {
 			sess := e.currentSession
 			if e.forkLock != nil {
 				e.forkLock.Lock()
@@ -7056,7 +7105,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 				sess.baseRevision = sess.revision
 				sess.revision = editor.Revision()
 				sess.summaryChanges = &changes
-				sess.detailsUnchanged = true
+				sess.detailsUnchanged = !changes.FontsChanged
 				for _, pageIdx := range changes.Pages {
 					sess.invalidatePageCache(pageIdx)
 					if pageIdx >= 0 && pageIdx < len(sess.pageCapCache) {
@@ -7186,11 +7235,12 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		}
 		changes := editor.Changes()
 		sameFonts := sameDocument && !changes.FontsChanged
+		sameFontCache := sameDocument && !changes.FontsOverwritten
 		if sameDocument {
 			if e.forkLock != nil {
 				e.forkLock.Lock()
 			}
-			nextSession.Renderer.InheritCache(e.currentSession.Renderer, sameFonts)
+			nextSession.Renderer.InheritCache(e.currentSession.Renderer, sameFontCache)
 			if e.forkLock != nil {
 				e.forkLock.Unlock()
 			}
@@ -7210,7 +7260,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 				e.forkLock.Unlock()
 			}
 			nextSession.detailsUnchanged = sameDetails
-			if sameFonts {
+			if sameFontCache {
 				if e.currentSession.tryLockFontScan() {
 					e.currentSession.fontScanStateMu.Lock()
 					sourceScan := e.currentSession.fontScan

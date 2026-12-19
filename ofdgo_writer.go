@@ -1216,6 +1216,9 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			}
 			if existing := baseSnap.fontCache[f.ID]; existing == nil || *existing != f {
 				pendingFonts = append(pendingFonts, &f)
+				if existing != nil {
+					overwroteRes = true
+				}
 			}
 		}
 		if res.image != nil {
@@ -1225,6 +1228,9 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 					mm.MediaFile = finalPath
 					if existing, ok := baseSnap.mediaCache[mm.ID]; !ok || existing != mm {
 						pendingMedias = append(pendingMedias, mm)
+						if ok {
+							overwroteRes = true
+						}
 					}
 				}
 			}
@@ -1236,6 +1242,9 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			}
 			if existing := baseSnap.colorSpaceCache[cs.ID]; existing == nil || existing.Profile != cs.Profile || existing.Type != cs.Type {
 				pendingSpaces = append(pendingSpaces, &cs)
+				if existing != nil {
+					overwroteRes = true
+				}
 			}
 		}
 		if res.definition() != "" && clean != "" {

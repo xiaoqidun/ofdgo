@@ -341,6 +341,12 @@ type pdfGroupCacheKey struct {
 	firstText  *pdfgo.TextMark
 }
 
+// pdfCompositeRefImage 保存同页内按间接流引用复用的PDF图像元数据与已解码分量
+type pdfCompositeRefImage struct {
+	img  *pdfgo.Image
+	comp *pdfgo.ImageComponents
+}
+
 // pdfCompositeCache 在单页内复用几何、图像分量及蒙版内容
 type pdfCompositeCache struct {
 	runtime         *Runtime
@@ -351,6 +357,7 @@ type pdfCompositeCache struct {
 	pdfNodeBounds   map[pdfCompositeKey]pdfConservativeBounds
 	pdfGroupBounds  map[pdfGroupCacheKey]pdfConservativeBounds
 	images          map[*pdfgo.Image]*pdfgo.ImageComponents
+	imagesByRef     map[pdfSharedCompKey][]pdfCompositeRefImage
 	imageMatrix     map[*pdfgo.ImageMark]pdfgo.Matrix
 	imageProcesses  map[pdfImageProcessKey]*pdfgo.ImageProcess
 	imageGrayLUTs   map[pdfImageGrayLUTKey]*pdfImageGrayLUTEntry
@@ -1218,7 +1225,7 @@ func compositeNodeSupportsRGBA32F(node *pdfCompositeNode, space *pdfgo.ColorSpac
 		return true
 	}
 	s, fill, stroke := node.stylePtr()
-	if s.AlphaIsShape || s.Transfer != nil || s.Halftone != nil || s.FillOverprint || s.StrokeOverprint || fill && stroke {
+	if s.AlphaIsShape || s.Transfer != nil || s.Halftone != nil || fill && stroke {
 		return false
 	}
 	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
@@ -1276,7 +1283,7 @@ func compositeNodeSupportsFast32(node *pdfCompositeNode, space *pdfgo.ColorSpace
 		return true
 	}
 	s, fill, stroke := node.stylePtr()
-	if s.Transfer != nil || s.Halftone != nil || s.FillOverprint || s.StrokeOverprint {
+	if s.Transfer != nil || s.Halftone != nil || (fill && stroke && (s.FillOverprint || s.StrokeOverprint) && s.Fill.Alpha == s.Stroke.Alpha) {
 		return false
 	}
 	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
@@ -2468,6 +2475,53 @@ func (c *pdfCompositeCache) conservativePDFBounds(node pdfCompositeNode, inverse
 		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
 	}
 	return store(pdfConservativeBounds{unbounded: true})
+}
+
+// decodeImageComponents 依次复用单页指针缓存、同页流引用缓存与跨页共享单飞缓存解码只读图像分量
+// 入参: p PDF导入器, img 源图像
+// 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
+func (c *pdfCompositeCache) decodeImageComponents(p *pdfImporter, img *pdfgo.Image) (*pdfgo.ImageComponents, error) {
+	if source := c.images[img]; source != nil {
+		return source, nil
+	}
+	allowRef := !p.hasReferenceDocuments()
+	var refKey pdfSharedCompKey
+	hasRef := allowRef && img != nil && img.Stream != nil && img.Stream.Reference != (pdfgo.Reference{})
+	if hasRef {
+		refKey = pdfSharedCompKey{
+			ref:     img.Stream.Reference,
+			w:       img.Width,
+			h:       img.Height,
+			bpc:     img.BitsPerComponent,
+			imgMask: img.ImageMask,
+			intent:  img.Intent,
+			strict:  img.Warning == nil,
+		}
+		for _, item := range c.imagesByRef[refKey] {
+			if pdfgo.EqualObject(item.img.ColorSpace, img.ColorSpace) && pdfgo.EqualObject(item.img.Decode, img.Decode) && pdfgo.EqualObject(item.img.Mask, img.Mask) && pdfgo.EqualObject(item.img.SoftMask, img.SoftMask) {
+				c.images[img] = item.comp
+				return item.comp, nil
+			}
+		}
+	}
+	var source *pdfgo.ImageComponents
+	var err error
+	if p.sharedImages != nil && hasRef {
+		source, err = p.sharedImages.decodeComponents(p.ctx, img, true)
+	} else {
+		source, err = img.DecodeComponentsViewContext(p.ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.images[img] = source
+	if hasRef {
+		if c.imagesByRef == nil {
+			c.imagesByRef = make(map[pdfSharedCompKey][]pdfCompositeRefImage)
+		}
+		c.imagesByRef[refKey] = append(c.imagesByRef[refKey], pdfCompositeRefImage{img: img, comp: source})
+	}
+	return source, nil
 }
 
 // compositingCache 按需创建单页合成缓存，页面切换时由导入器释放
@@ -4473,11 +4527,9 @@ func (p *pdfImporter) prewarmFast32(cache *pdfCompositeCache, space *pdfgo.Color
 					return err
 				}
 				if proc == nil && cache.images[mark.Image] == nil {
-					src, dErr := mark.Image.DecodeComponentsViewContext(p.ctx)
-					if dErr != nil {
+					if _, dErr := cache.decodeImageComponents(p, mark.Image); dErr != nil {
 						return dErr
 					}
-					cache.images[mark.Image] = src
 				}
 				if proc == nil && !mark.Image.ImageMask && !mark.Image.Interpolate && curSpace != nil && curSpace.Components() == 3 {
 					if src := cache.images[mark.Image]; src != nil && src.Space != nil && !curSpace.Equal(src.Space) && !(src.Space.Model == "DeviceGray" && !src.Space.Calibrated() && curSpace.Model == "DeviceRGB" && !curSpace.Calibrated()) {

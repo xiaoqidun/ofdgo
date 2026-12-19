@@ -209,6 +209,10 @@ type pdfRenderer struct {
 	localFontEntries  map[*codecpdf.FontSource]*codecpdf.FontEntry
 	localBoundUnicode map[*codecpdf.FontEntry]map[uint16]rune
 	textGlyphBuf      []pdfTextPreparedGlyph
+	textBatchBuf      []pdfGlyphItem
+	textCodeGlyphBuf  []codecpdf.TextGlyph
+	textBatchIDs      map[uint16]bool
+	pathSegBuf        []codecpdf.SimplePathSeg
 	imageScale        float64
 	imageError        error
 	pattern           bool
@@ -333,6 +337,50 @@ func newPDFPageRenderer(session *pdfStreamSession, ctx context.Context, r *Rende
 		height:   height,
 		content:  codecpdf.NewContentBuilder(session),
 	}
+}
+
+// resetForPage 重置单页渲染器状态以供工作协程跨页复用ContentBuilder与全部局部缓存
+// 入参: ctx 取消Context, r 渲染器, width 页面宽度(毫米), height 页面高度(毫米)
+func (p *pdfRenderer) resetForPage(ctx context.Context, r *Renderer, width, height float64) {
+	p.ctx = ctx
+	p.renderer = r
+	if p.geometry == nil {
+		p.geometry, _ = r.Geometry()
+	}
+	p.activeComp = nil
+	p.width = width
+	p.height = height
+	p.content.Reset()
+	p.contentStack = p.contentStack[:0]
+	p.sizeStack = p.sizeStack[:0]
+	p.groupAlphas = p.groupAlphas[:0]
+	if cap(p.textGlyphBuf) > 4096 {
+		p.textGlyphBuf = nil
+	} else {
+		p.textGlyphBuf = p.textGlyphBuf[:0]
+	}
+	if cap(p.textBatchBuf) > 4096 {
+		p.textBatchBuf = nil
+	} else {
+		p.textBatchBuf = p.textBatchBuf[:0]
+	}
+	if cap(p.textCodeGlyphBuf) > 4096 {
+		p.textCodeGlyphBuf = nil
+	} else {
+		p.textCodeGlyphBuf = p.textCodeGlyphBuf[:0]
+	}
+	clear(p.textBatchIDs)
+	if cap(p.pathSegBuf) > 4096 {
+		p.pathSegBuf = nil
+	} else {
+		p.pathSegBuf = p.pathSegBuf[:0]
+	}
+	p.imageScale = 0
+	p.imageError = nil
+	p.pattern = false
+	clear(p.patternReferences)
+	p.patternPage = nil
+	p.text = PageText{}
 }
 
 // newPDFFormRenderer 为PDF Form XObject创建独占的流式渲染器
@@ -1373,6 +1421,239 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 	return nil
 }
 
+// tryEmitDirectSimplePath 对默认几何后端的无弧纯色路径走零中间分配直出快路，严格保持坐标变换、裁剪消元与点子路径语义等价
+// 入参: object 路径对象, matrix 页面变换矩阵, linear 线性矩阵, rc 已解析裁剪, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, options 描边样式
+// 返回: bool 是否已由直出快路处理, error 解析或非有限坐标错误
+func (p *pdfRenderer) tryEmitDirectSimplePath(object PathObject, matrix, linear Matrix, rc *resolvedClip, fillPaint, strokePaint Paint, shouldFill, shouldStroke bool, options StrokeOptions) (bool, error) {
+	if _, ok := p.geometry.(DefaultBackend); !ok || object.AbbreviatedData == "" {
+		return false, nil
+	}
+	doFill := shouldFill && paintVisible(fillPaint)
+	doStroke := shouldStroke && paintVisible(strokePaint)
+	if !doFill && !doStroke {
+		if _, err := walkGeometryPath(object.AbbreviatedData, nil); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+	if doFill && fillPaint.Kind != PaintSolid {
+		return false, nil
+	}
+	if doStroke {
+		if strokePaint.Kind != PaintSolid || !matrixIsSimilarity(linear) || len(options.Dashes) > 0 || validateStrokeOptions(options) != nil {
+			return false, nil
+		}
+		if doFill && fillPaint.Color.A != strokePaint.Color.A {
+			return false, nil
+		}
+	}
+	segs := p.pathSegBuf[:0]
+	hasArc := false
+	hasNonFinite := false
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	var startX, startY float64
+	point, drawn, active, pointSubpath := false, false, false, false
+	h := p.height
+	updateBounds := func(x, y float64) {
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+	}
+	_, err := walkGeometryPath(object.AbbreviatedData, func(s GeometrySegment) {
+		if hasArc || hasNonFinite {
+			return
+		}
+		switch s.Verb {
+		case GeometryMove:
+			if point && drawn {
+				pointSubpath = true
+			}
+			px, py := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(px) || !finite(py) {
+				hasNonFinite = true
+				return
+			}
+			updateBounds(px, py)
+			startX, startY = px, py
+			point, drawn, active = true, false, true
+			segs = append(segs, codecpdf.SimplePathSeg{Verb: codecpdf.SimplePathMove, X0: px, Y0: h - py})
+		case GeometryLine:
+			px, py := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(px) || !finite(py) {
+				hasNonFinite = true
+				return
+			}
+			updateBounds(px, py)
+			point = point && px == startX && py == startY
+			drawn, active = true, true
+			segs = append(segs, codecpdf.SimplePathSeg{Verb: codecpdf.SimplePathLine, X0: px, Y0: h - py})
+		case GeometryQuad:
+			cx, cy := matrix.Transform(s.Control1.X, s.Control1.Y)
+			px, py := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(cx) || !finite(cy) || !finite(px) || !finite(py) {
+				hasNonFinite = true
+				return
+			}
+			updateBounds(cx, cy)
+			updateBounds(px, py)
+			point = point && px == startX && py == startY && cx == startX && cy == startY
+			drawn, active = true, true
+			segs = append(segs, codecpdf.SimplePathSeg{Verb: codecpdf.SimplePathQuad, X0: cx, Y0: h - cy, X1: px, Y1: h - py})
+		case GeometryCubic:
+			c1x, c1y := matrix.Transform(s.Control1.X, s.Control1.Y)
+			c2x, c2y := matrix.Transform(s.Control2.X, s.Control2.Y)
+			px, py := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(c1x) || !finite(c1y) || !finite(c2x) || !finite(c2y) || !finite(px) || !finite(py) {
+				hasNonFinite = true
+				return
+			}
+			updateBounds(c1x, c1y)
+			updateBounds(c2x, c2y)
+			point = point && px == startX && py == startY && c1x == startX && c1y == startY && c2x == startX && c2y == startY
+			drawn, active = true, true
+			segs = append(segs, codecpdf.SimplePathSeg{Verb: codecpdf.SimplePathCubic, X0: c1x, Y0: h - c1y, X1: c2x, Y1: h - c2y, X2: px, Y2: h - py})
+		case GeometryClose:
+			if point && active {
+				pointSubpath = true
+			}
+			point, drawn, active = true, false, false
+			segs = append(segs, codecpdf.SimplePathSeg{Verb: codecpdf.SimplePathClose})
+		case GeometryArc:
+			hasArc = true
+		}
+	})
+	p.pathSegBuf = segs
+	if err != nil {
+		return true, err
+	}
+	if len(segs) == 0 {
+		return true, nil
+	}
+	if point && drawn {
+		pointSubpath = true
+	}
+	if hasArc || hasNonFinite || (doStroke && options.Cap == "Round" && pointSubpath) {
+		return false, nil
+	}
+	hasClipRect := false
+	var clipRect gfxgo.Rect
+	var pdfClip gfxgo.Path
+	if rc != nil && !rc.none() {
+		if rc.hasRect {
+			eliminated := false
+			const eps = 1e-6
+			if !doStroke {
+				if minX >= rc.rect.X-eps && minY >= rc.rect.Y-eps && maxX <= rc.rect.X+rc.rect.W+eps && maxY <= rc.rect.Y+rc.rect.H+eps {
+					eliminated = true
+				}
+			} else if options.Width == 0 {
+				if minX >= rc.rect.X-eps && minY >= rc.rect.Y-eps && maxX <= rc.rect.X+rc.rect.W+eps && maxY <= rc.rect.Y+rc.rect.H+eps {
+					eliminated = true
+				}
+			} else {
+				half := options.Width / 2
+				var padX, padY float64
+				if len(segs) == 2 && segs[0].Verb == codecpdf.SimplePathMove && segs[1].Verb == codecpdf.SimplePathLine {
+					endPad := 0.0
+					if options.Cap == "Round" || options.Cap == "Square" {
+						endPad = half
+					}
+					dx := segs[1].X0 - segs[0].X0
+					dy := segs[1].Y0 - segs[0].Y0
+					switch {
+					case dx == 0 && dy == 0:
+						padX, padY = endPad, endPad
+					case dy == 0:
+						padX, padY = endPad, half
+					case dx == 0:
+						padX, padY = half, endPad
+					default:
+						length := math.Hypot(dx, dy)
+						if finite(length) && length > 0 {
+							tx, ty := dx/length, dy/length
+							padX, padY = math.Abs(ty)*half, math.Abs(tx)*half
+							switch options.Cap {
+							case "Round":
+								padX, padY = half, half
+							case "Square":
+								padX += math.Abs(tx) * half
+								padY += math.Abs(ty) * half
+							}
+						} else {
+							padX, padY = math.Inf(1), math.Inf(1)
+						}
+					}
+				} else {
+					factor := 1.0
+					if options.Cap == "Square" {
+						factor = math.Sqrt2
+					}
+					if options.Join != "Round" && options.Join != "Bevel" {
+						ml := options.MiterLimit
+						if ml <= 0 {
+							ml = defaultMiterLimit
+						} else if ml < 1 {
+							ml = max(defaultMiterLimit, 10.0)
+						}
+						if ml > factor {
+							factor = ml
+						}
+					}
+					padX = half * factor
+					padY = padX
+				}
+				if minX-padX >= rc.rect.X-eps && minY-padY >= rc.rect.Y-eps && maxX+padX <= rc.rect.X+rc.rect.W+eps && maxY+padY <= rc.rect.Y+rc.rect.H+eps {
+					eliminated = true
+				}
+			}
+			if !eliminated {
+				hasClipRect = true
+				clipRect = gfxgo.RectXYWH(rc.rect.X, h-(rc.rect.Y+rc.rect.H), rc.rect.W, rc.rect.H)
+			}
+		} else {
+			clip := rc.materialize()
+			if clip != nil && len(*clip) == 0 {
+				return true, nil
+			}
+			if clip != nil {
+				var clipErr error
+				pdfClip, clipErr = pdfGeometryClipPath(clip, h)
+				if clipErr != nil || pdfClip.Empty() {
+					return true, clipErr
+				}
+			}
+		}
+	}
+	rule := gfxgo.FillNonZero
+	if object.Rule == "Even-Odd" {
+		rule = gfxgo.FillEvenOdd
+	}
+	pathStyle := codecpdf.PathStyle{
+		HasFill:   doFill,
+		HasStroke: doStroke,
+		FillRule:  rule,
+	}
+	if doFill {
+		pathStyle.Fill = gfxgo.Solid(gfxgo.FromPremulRGBA(fillPaint.Color))
+	}
+	if doStroke {
+		pathStyle.Stroke = gfxgo.Solid(gfxgo.FromPremulRGBA(strokePaint.Color))
+		pathStyle.Style = gfxStrokeStyleFromOptions(options)
+	}
+	p.content.RenderSimplePath(segs, pathStyle, doFill && !doStroke, hasClipRect, clipRect, pdfClip)
+	return true, nil
+}
+
 // drawPathObject 将OFD路径对象写入PDF内容流，保留纯色原生描边、矢量渐变与底纹平铺
 // 入参: object 路径对象, state 继承状态
 // 返回: error 渲染或编码错误
@@ -1390,22 +1671,11 @@ func (p *pdfRenderer) drawPathObject(object PathObject, state RenderState) error
 		return nil
 	}
 	matrix, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
-	local := object
-	local.Boundary = "0 0 1 1"
-	local.CTM = ""
-	localPath, err := p.geometry.Path(local)
+	rc, err := p.renderer.resolveObjectClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
 	if err != nil {
 		return err
 	}
-	path, err := p.geometry.Transform(localPath, matrix)
-	if err != nil {
-		return err
-	}
-	clip, err := p.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
-	if err != nil {
-		return err
-	}
-	if clip != nil && len(*clip) == 0 {
+	if rc.empty {
 		return nil
 	}
 	useGroup := shouldFill && shouldStroke && objAlpha < 255
@@ -1415,7 +1685,6 @@ func (p *pdfRenderer) drawPathObject(object PathObject, state RenderState) error
 	}
 	compiler := semanticCompiler{renderer: p.renderer, geometry: p.geometry}
 	style := compiler.objectStyle(styleObj, state.Defaults, linear)
-	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	var fillPaint Paint
 	if shouldFill {
 		fillPaint, err = p.renderer.ResolvePaint(style.fill)
@@ -1457,6 +1726,25 @@ func (p *pdfRenderer) drawPathObject(object PathObject, state RenderState) error
 			defer p.EndTransparencyGroup()
 		}
 	}
+	if handled, fastErr := p.tryEmitDirectSimplePath(object, matrix, linear, &rc, fillPaint, strokePaint, shouldFill, shouldStroke, style.options); handled {
+		return fastErr
+	}
+	local := object
+	local.Boundary = "0 0 1 1"
+	local.CTM = ""
+	localPath, err := p.geometry.Path(local)
+	if err != nil {
+		return err
+	}
+	path, err := p.geometry.Transform(localPath, matrix)
+	if err != nil {
+		return err
+	}
+	clip := rc.materialize()
+	if clip != nil && len(*clip) == 0 {
+		return nil
+	}
+	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	if shouldFill && paintVisible(fillPaint) && shouldStroke && paintVisible(strokePaint) && len(localPath) > 0 &&
 		fillPaint.Kind == PaintSolid && strokePaint.Kind == PaintSolid && fillPaint.Color.A == strokePaint.Color.A &&
 		matrixIsSimilarity(linear) && len(style.options.Dashes) == 0 && (style.options.Cap != "Round" || !hasPointSubpath(path)) &&
@@ -2277,6 +2565,7 @@ func (p *pdfRenderer) drawTextObject(object TextObject, state RenderState) error
 func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string, fontSrc *codecpdf.FontSource, sfntMetrics sfntFontMetrics, hasSFNT bool, transforms map[int]textGlyphTransform, sizeMM, hScale float64, matrix, glyphLinear Matrix, fauxBold, fauxItalic float64, fillPaint, strokePaint Paint, shouldFill, shouldStroke, pdfFauxBold bool, textStyle *codecpdf.TextStrokeStyle, rc *resolvedClip) (bool, error) {
 	numGlyphs := int(fontSrc.SFNT.NumGlyphs())
 	entry := p.fontEntryCached(fontSrc)
+	needGlyphText := entry != nil && entry.StandardName != ""
 	needsActual := obj.ReadDirection != 0 || obj.CharDirection != 0
 	lines := newTextLineScanner(obj)
 	allInsideBoundary := rc != nil && rc.hasRect && hasSFNT
@@ -2315,6 +2604,8 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 	prepared := p.textGlyphBuf[:0]
 	codePos := 0
 	hasContent := false
+	minPX, minPY := math.Inf(1), math.Inf(1)
+	maxPX, maxPY := math.Inf(-1), math.Inf(-1)
 	for _, tc := range obj.TextCode {
 		if tc.Value != "" || tc.Index != "" {
 			hasContent = true
@@ -2334,25 +2625,29 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 				pos := positioner.Next()
 				px, py := matrix.Transform(pos.X, pos.Y)
 				if allInsideBoundary {
-					shape, ok := sfntMetrics.fastGlyphBounds(gid, sizeMM)
-					if !ok {
-						allInsideBoundary = false
-					} else if shape != (Box{}) {
-						if boundPad > 0 {
-							shape = Box{X: shape.X - boundPad, Y: shape.Y - boundPad, W: shape.W + 2*boundPad, H: shape.H + 2*boundPad}
-						}
-						gbox := Matrix{a: boundMat.a, b: boundMat.b, c: boundMat.c, d: boundMat.d, e: px, f: py}.TransformBox(shape)
-						if gbox.X-strokePad < clipRect.X || gbox.Y-strokePad < clipRect.Y || gbox.X+gbox.W+strokePad > clipRect.X+clipRect.W || gbox.Y+gbox.H+strokePad > clipRect.Y+clipRect.H {
-							allInsideBoundary = false
-						}
+					if px < minPX {
+						minPX = px
+					}
+					if px > maxPX {
+						maxPX = px
+					}
+					if py < minPY {
+						minPY = py
+					}
+					if py > maxPY {
+						maxPY = py
 					}
 				}
 				if ch > 0xFFFF {
 					needsActual = true
 				}
+				var glyphText string
+				if needGlyphText {
+					glyphText = string(ch)
+				}
 				prepared = append(prepared, pdfTextPreparedGlyph{
 					id:         gid,
-					text:       string(ch),
+					text:       glyphText,
 					bindRune:   ch,
 					posX:       pos.X,
 					posY:       pos.Y,
@@ -2389,7 +2684,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 					}
 				}
 			}
-			if tc.Index != "" && glyph.Text == "" && len(runes) == len(glyphs) {
+			if needGlyphText && tc.Index != "" && glyph.Text == "" && len(runes) == len(glyphs) {
 				glyph.Text = string(runes[idx])
 			}
 			pos := positioner.Next()
@@ -2401,17 +2696,17 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 				continue
 			}
 			if allInsideBoundary {
-				shape, okBound := sfntMetrics.fastGlyphBounds(gid, sizeMM)
-				if !okBound {
-					allInsideBoundary = false
-				} else if shape != (Box{}) {
-					if boundPad > 0 {
-						shape = Box{X: shape.X - boundPad, Y: shape.Y - boundPad, W: shape.W + 2*boundPad, H: shape.H + 2*boundPad}
-					}
-					gbox := Matrix{a: boundMat.a, b: boundMat.b, c: boundMat.c, d: boundMat.d, e: px, f: py}.TransformBox(shape)
-					if gbox.X < clipRect.X || gbox.Y < clipRect.Y || gbox.X+gbox.W > clipRect.X+clipRect.W || gbox.Y+gbox.H > clipRect.Y+clipRect.H {
-						allInsideBoundary = false
-					}
+				if px < minPX {
+					minPX = px
+				}
+				if px > maxPX {
+					maxPX = px
+				}
+				if py < minPY {
+					minPY = py
+				}
+				if py > maxPY {
+					maxPY = py
 				}
 			}
 			bindCh := rune(-1)
@@ -2442,9 +2737,13 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 					bindCh = ch
 				}
 			}
+			var glyphText string
+			if needGlyphText {
+				glyphText = glyph.Text
+			}
 			prepared = append(prepared, pdfTextPreparedGlyph{
 				id:         gid,
-				text:       glyph.Text,
+				text:       glyphText,
 				bindRune:   bindCh,
 				posX:       pos.X,
 				posY:       pos.Y,
@@ -2458,6 +2757,57 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 	p.textGlyphBuf = prepared
 	if !hasContent {
 		return true, nil
+	}
+	if allInsideBoundary && len(prepared) > 0 && !math.IsInf(minPX, 1) {
+		globalShape, hasGlobal := sfntMetrics.fontGlobalBounds(sizeMM)
+		var globalBase Box
+		needRefine := true
+		if hasGlobal {
+			if boundPad > 0 {
+				globalShape = Box{X: globalShape.X - boundPad, Y: globalShape.Y - boundPad, W: globalShape.W + 2*boundPad, H: globalShape.H + 2*boundPad}
+			}
+			globalBase = boundMat.TransformBox(globalShape)
+			if globalBase.X+minPX-strokePad >= clipRect.X && globalBase.Y+minPY-strokePad >= clipRect.Y && globalBase.X+globalBase.W+maxPX+strokePad <= clipRect.X+clipRect.W && globalBase.Y+globalBase.H+maxPY+strokePad <= clipRect.Y+clipRect.H {
+				needRefine = false
+			}
+		}
+		if needRefine {
+			var releaseBatch func()
+			for i := range prepared {
+				item := prepared[i]
+				if item.id == 0 {
+					continue
+				}
+				if hasGlobal && globalBase.X+item.px-strokePad >= clipRect.X && globalBase.Y+item.py-strokePad >= clipRect.Y && globalBase.X+globalBase.W+item.px+strokePad <= clipRect.X+clipRect.W && globalBase.Y+globalBase.H+item.py+strokePad <= clipRect.Y+clipRect.H {
+					continue
+				}
+				shape, okBound, hit := sfntMetrics.cachedFastGlyphBounds(item.id, sizeMM)
+				if !hit {
+					if releaseBatch == nil {
+						releaseBatch = sfntMetrics.BeginGlyphBatch()
+					}
+					shape, okBound = sfntMetrics.fastGlyphBounds(item.id, sizeMM)
+				}
+				if !okBound {
+					allInsideBoundary = false
+					break
+				}
+				if shape == (Box{}) {
+					continue
+				}
+				if boundPad > 0 {
+					shape = Box{X: shape.X - boundPad, Y: shape.Y - boundPad, W: shape.W + 2*boundPad, H: shape.H + 2*boundPad}
+				}
+				gbox := Matrix{a: boundMat.a, b: boundMat.b, c: boundMat.c, d: boundMat.d, e: item.px, f: item.py}.TransformBox(shape)
+				if gbox.X-strokePad < clipRect.X || gbox.Y-strokePad < clipRect.Y || gbox.X+gbox.W+strokePad > clipRect.X+clipRect.W || gbox.Y+gbox.H+strokePad > clipRect.Y+clipRect.H {
+					allInsideBoundary = false
+					break
+				}
+			}
+			if releaseBatch != nil {
+				releaseBatch()
+			}
+		}
 	}
 	for i := range prepared {
 		item := &prepared[i]
@@ -2518,8 +2868,16 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 	}
 	gfxFill := gfxgo.Solid(gfxgo.FromPremulRGBA(fillColor))
 	isCFF := fontSrc.SFNT.IsCFF
-	var batch []pdfGlyphItem
+	batch := p.textBatchBuf[:0]
 	var batchIDs map[uint16]bool
+	if isCFF {
+		if p.textBatchIDs == nil {
+			p.textBatchIDs = make(map[uint16]bool, 64)
+		} else {
+			clear(p.textBatchIDs)
+		}
+		batchIDs = p.textBatchIDs
+	}
 	var batchY, batchPX, batchPY float64
 	gMat := glyphLinear.Multiply(Matrix{a: hScale, d: 1})
 	makeTextMat := func(px, py float64) gfxgo.Matrix {
@@ -2534,7 +2892,10 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		if len(batch) <= len(textGlyphsBuf) {
 			glyphs = textGlyphsBuf[:len(batch)]
 		} else {
-			glyphs = make([]codecpdf.TextGlyph, len(batch))
+			if cap(p.textCodeGlyphBuf) < len(batch) {
+				p.textCodeGlyphBuf = make([]codecpdf.TextGlyph, len(batch))
+			}
+			glyphs = p.textCodeGlyphBuf[:len(batch)]
 		}
 		unitScale := hScale * mmPerEm
 		x0 := batch[0].x
@@ -2576,9 +2937,6 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 				batchY, batchPX, batchPY = item.posY, item.px, item.py
 			}
 			if isCFF {
-				if batchIDs == nil {
-					batchIDs = make(map[uint16]bool)
-				}
 				batchIDs[item.id] = true
 			}
 			batch = append(batch, pdfGlyphItem{glyph: textGlyph{Text: item.text}, id: item.id, x: item.posX})
@@ -2590,6 +2948,7 @@ func (p *pdfRenderer) emitNativePDFTextSinglePass(obj TextObject, fontID string,
 		p.content.RenderGlyphs(fontSrc, sizeMM, false, gfxFill, makeTextMat(item.px, item.py), inlineFauxBold, fauxItalic, textGlyphsBuf[:1])
 	}
 	flushBatch()
+	p.textBatchBuf = batch[:0]
 	p.content.EndNativeTextScope(scopeMark, p.content.SpanCount() > firstBT)
 	return true, nil
 }
@@ -3330,7 +3689,7 @@ func probePDFRawPNG(ctx context.Context, data []byte, checkColor bool) *codecpdf
 				if idatCount == 0 {
 					firstIDAT = payload
 				} else if idatCount == 1 {
-					idatBuf = make([]byte, 0, len(firstIDAT)+n)
+					idatBuf = make([]byte, 0, max(len(firstIDAT)+n, len(data)-offset+len(firstIDAT)+n))
 					idatBuf = append(idatBuf, firstIDAT...)
 					idatBuf = append(idatBuf, payload...)
 				} else {
@@ -3487,7 +3846,7 @@ func probePDFRawRGBAPNG(ctx context.Context, data []byte, checkColor bool) *code
 				if idatCount == 0 {
 					firstIDAT = payload
 				} else if idatCount == 1 {
-					idatBuf = make([]byte, 0, len(firstIDAT)+n)
+					idatBuf = make([]byte, 0, max(len(firstIDAT)+n, len(data)-offset+len(firstIDAT)+n))
 					idatBuf = append(idatBuf, firstIDAT...)
 					idatBuf = append(idatBuf, payload...)
 				} else {
@@ -3710,13 +4069,16 @@ func tryPDFRawImageMode(ctx context.Context, data []byte, allowRGBAPNG bool) *pd
 		return nil
 	}
 	if baseimage.IsPNG(data) {
+		if len(data) >= 26 && data[25] == 6 {
+			if allowRGBAPNG {
+				if raw := probePDFRawRGBAPNG(ctx, data, true); raw != nil {
+					return &pdfRawImage{raw: raw}
+				}
+			}
+			return nil
+		}
 		if raw := probePDFRawPNG(ctx, data, true); raw != nil {
 			return &pdfRawImage{raw: raw}
-		}
-		if allowRGBAPNG {
-			if raw := probePDFRawRGBAPNG(ctx, data, true); raw != nil {
-				return &pdfRawImage{raw: raw}
-			}
 		}
 		return nil
 	}

@@ -42,6 +42,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/guigo"
 	"github.com/xiaoqidun/ofdgo"
@@ -145,6 +146,9 @@ type host struct {
 	fonts               []map[string]any
 	fontEntries         []nativeFontEntry
 	fontFiles           map[string]string
+	fontPrimaryNames    []string
+	fontAliasKeys       []string
+	fontAliasMap        map[string]int
 	fontCache           fontDataCache
 	fontFlightMu        sync.Mutex
 	fontFlights         map[string]*fontFlight
@@ -237,6 +241,20 @@ type fontFlight struct {
 	done chan struct{}
 	data []byte
 	err  error
+}
+
+// docResourcePutItem 描述批量写入或查询文档只读资源池的单条输入
+type docResourcePutItem struct {
+	name     string
+	mimeType string
+	data     []byte
+}
+
+// docResourceLookupResult 描述批量查询文档只读资源池的单条结果
+type docResourceLookupResult struct {
+	url  string
+	size int
+	hit  bool
 }
 
 // docResourceItem 保存只读文档资源缓存中的单条数据及媒体类型
@@ -398,6 +416,7 @@ type directRawPageData struct {
 	PreviewOnly     bool             `json:"previewOnly"`
 	SVG             string           `json:"svg"`
 	TrustedSVG      bool             `json:"trustedSvg,omitempty"`
+	SVGPrefixSafe   bool             `json:"svgPrefixSafe,omitempty"`
 	TextDeferred    bool             `json:"textDeferred,omitempty"`
 	ObjectsDeferred bool             `json:"objectsDeferred,omitempty"`
 	HasOpenAction   *bool            `json:"hasOpenAction,omitempty"`
@@ -486,7 +505,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
 	bindings := make(map[string]guigo.HandlerFunc)
-	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "fonts.default", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "intelligence", "intelligence.fetch", "intelligence.stream", "intelligence.cancel", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
+	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.callRaw", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "fonts.default", "fonts.match", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "window.waitPrint", "closing.ack", "config.query", "appearance", "compatibility", "intelligence", "intelligence.fetch", "intelligence.stream", "intelligence.cancel", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
 	winOptions.Handler = h.httpHandler()
@@ -621,6 +640,25 @@ func clearsPrintStreams(name string) bool {
 		return true
 	}
 	return false
+}
+
+// isEmptyKnownResourceArg 判断前端传入的已知资源参数是否为空
+// 入参: value 已知资源参数值
+// 返回: bool 是否为空
+func isEmptyKnownResourceArg(value any) bool {
+	if value == nil {
+		return true
+	}
+	switch list := value.(type) {
+	case []any:
+		return len(list) == 0
+	case []string:
+		return len(list) == 0
+	case string:
+		return list == ""
+	default:
+		return false
+	}
 }
 
 // filterKnownResources 单锁批量过滤已不在当前文档资源令牌桶中的已知资源名称，确保被淘汰资源自动重下发
@@ -1385,6 +1423,7 @@ func hostDirectCalls() []string {
 		"ofdgo.host.intelligence.stream",
 		"ofdgo.host.intelligence.cancel",
 		"ofdgo.host.fonts.default",
+		"ofdgo.host.fonts.match",
 	}
 }
 
@@ -1428,9 +1467,10 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		MinWidth:           360,
 		MinHeight:          240,
 		Center:             true,
-		Maximized:          true,
-		MaxConcurrentCalls: max(32, runtime.GOMAXPROCS(0)*2),
-		DirectCalls:        hostDirectCalls(),
+		Maximized:                true,
+		MaxFastMemoryStreamBytes: 8 << 20,
+		MaxConcurrentCalls:       max(32, runtime.GOMAXPROCS(0)*2),
+		DirectCalls:              hostDirectCalls(),
 	}
 	return appOptions, winOptions, nil
 }
@@ -1938,6 +1978,149 @@ func hasOtherConditionalHeaders(r *http.Request) bool {
 		r.Header.Get("If-Range") != ""
 }
 
+// nativeLocalFontName 生成与前端fontManager.localName一致的系统字体主名称
+// 入参: face 字体面信息
+// 返回: string 带.ttf后缀的主名称
+func nativeLocalFontName(face basefont.Face) string {
+	name := face.FullName
+	if name == "" {
+		name = face.Family
+	}
+	if name == "" {
+		name = face.PostScriptName
+	}
+	if name == "" {
+		name = "local-font"
+	}
+	return name + ".ttf"
+}
+
+// buildNativeFontAliases 按与前端一致的样式优先级构建系统字体别名索引表
+// 入参: entries 已扫描字体条目列表, disabled 可选禁用字体主名称集合
+// 返回: []string 主名称平行切片, []string 去重后的别名键列表, map[string]int 别名到字体索引的映射
+func buildNativeFontAliases(entries []nativeFontEntry, disabled map[string]bool) ([]string, []string, map[string]int) {
+	type aliasChoice struct {
+		name     string
+		index    int
+		priority int
+	}
+	primaryNames := make([]string, len(entries))
+	byLower := make(map[string]aliasChoice, len(entries)*3)
+	order := make([]string, 0, len(entries)*3)
+	for i, entry := range entries {
+		face := entry.face
+		primary := nativeLocalFontName(face)
+		primaryNames[i] = primary
+		if disabled[primary] {
+			continue
+		}
+		priority := 1
+		if !face.Bold && !face.Italic {
+			priority = 4
+		} else if face.Bold && !face.Italic {
+			priority = 3
+		} else if !face.Bold {
+			priority = 2
+		}
+		var names [4]string
+		n := 0
+		names[n] = primary
+		n++
+		if face.Family != "" {
+			names[n] = face.Family + ".ttf"
+			n++
+		}
+		if face.PostScriptName != "" {
+			names[n] = face.PostScriptName + ".ttf"
+			n++
+		}
+		if familyStyle := strings.TrimSpace(face.Family + " " + face.Style); familyStyle != "" {
+			names[n] = familyStyle + ".ttf"
+			n++
+		}
+		addAlias := func(alias string) {
+			if alias == "" {
+				return
+			}
+			lower := strings.ToLower(alias)
+			prev, exists := byLower[lower]
+			if !exists {
+				byLower[lower] = aliasChoice{name: alias, index: i, priority: priority}
+				order = append(order, lower)
+				return
+			}
+			if priority > prev.priority {
+				byLower[lower] = aliasChoice{name: alias, index: i, priority: priority}
+			}
+		}
+		for _, alias := range names[:n] {
+			addAlias(alias)
+		}
+		for _, alias := range face.Names {
+			if alias != "" {
+				addAlias(alias + ".ttf")
+			}
+		}
+	}
+	keys := make([]string, 0, len(order))
+	aliasMap := make(map[string]int, len(order))
+	for _, lower := range order {
+		choice := byLower[lower]
+		keys = append(keys, choice.name)
+		aliasMap[choice.name] = choice.index
+	}
+	return primaryNames, keys, aliasMap
+}
+
+// parseDisabledFontSet 解析前端传入的禁用本地字体主名称集合
+// 入参: value 禁用名称切片或空值
+// 返回: map[string]bool 禁用字体主名称集合
+func parseDisabledFontSet(value any) map[string]bool {
+	switch list := value.(type) {
+	case []any:
+		if len(list) == 0 {
+			return nil
+		}
+		out := make(map[string]bool, len(list))
+		for _, item := range list {
+			if name, ok := item.(string); ok && name != "" {
+				out[name] = true
+			}
+		}
+		return out
+	case []string:
+		if len(list) == 0 {
+			return nil
+		}
+		out := make(map[string]bool, len(list))
+		for _, name := range list {
+			if name != "" {
+				out[name] = true
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// sfntCoversText 检查已解析SFNT字体是否完整覆盖样本文字中的所有非换行字符
+// 入参: sfnt 字体实例, text 待检查样本文字
+// 返回: bool 是否完整覆盖
+func sfntCoversText(sfnt *basefont.SFNT, text string) bool {
+	seen := make(map[rune]bool)
+	for _, char := range text {
+		if char == '\r' || char == '\n' || seen[char] {
+			continue
+		}
+		seen[char] = true
+		if sfnt.GlyphIndex(char) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // get 查询缓存并在命中时刷新最近使用顺序
 // 入参: key 字体缓存键
 // 返回: []byte 字体数据, bool 是否命中
@@ -2084,25 +2267,16 @@ func (s *docResourceStore) has(engineID, token, name string) bool {
 	return hit
 }
 
-// put 将只读资源写入指定令牌桶并返回原生零拷贝直读路径及令牌是否已过期
-// 入参: engineID 会话标识, token 文档令牌, name 资源名称, mimeType 媒体类型, data 只读字节
-// 返回: string 原生资源路径, bool 令牌是否已过期
-func (s *docResourceStore) put(engineID, token, name, mimeType string, data []byte) (string, bool) {
-	if name == "" || token == "" || len(data) == 0 {
-		return "", token == ""
+// putLocked 在持写锁状态下将单条只读资源写入指定令牌桶并返回原生零拷贝直读路径
+// 入参: bucket 目标文档令牌桶, token 文档令牌, name 资源名称, mimeType 媒体类型, data 只读字节, protected 本批禁止淘汰的资源名称集合
+// 返回: string 原生资源路径，超出容量预算时返回空串
+func (s *docResourceStore) putLocked(bucket *docResourceBucket, token, name, mimeType string, data []byte, protected map[string]struct{}) string {
+	if name == "" || len(data) == 0 {
+		return ""
 	}
 	size := int64(len(data))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.engineTokens[engineID] != token {
-		return "", true
-	}
-	bucket := s.buckets[token]
-	if bucket == nil {
-		return "", true
-	}
 	if s.maxBytes > 0 && size > s.maxBytes {
-		return "", false
+		return ""
 	}
 	var nextVersion uint64
 	if existing := bucket.items[name]; existing != nil && len(existing.item.data) > 0 {
@@ -2113,7 +2287,7 @@ func (s *docResourceStore) put(engineID, token, name, mimeType string, data []by
 			}
 			existing.accessed.Store(true)
 			s.touchLocked(existing)
-			return docResourceURL(token, name, existing.version), false
+			return docResourceURL(token, name, existing.version)
 		}
 		if mimeType == "" {
 			mimeType = existing.item.mime
@@ -2126,9 +2300,13 @@ func (s *docResourceStore) put(engineID, token, name, mimeType string, data []by
 		s.totalBytes -= oldSize
 		existing.item.data = nil
 	}
+	protectToken := ""
+	if len(protected) > 0 {
+		protectToken = token
+	}
 	for s.maxBytes > 0 && s.totalBytes+size > s.maxBytes {
-		if !s.evictOneLocked() {
-			return "", false
+		if !s.evictOneLocked(protectToken, protected) {
+			return ""
 		}
 	}
 	entry := &docResourceEntry{token: token, name: name, version: nextVersion, item: docResourceItem{mime: mimeType, data: data}}
@@ -2136,7 +2314,111 @@ func (s *docResourceStore) put(engineID, token, name, mimeType string, data []by
 	s.linkTailLocked(entry)
 	bucket.bytes += size
 	s.totalBytes += size
-	return docResourceURL(token, name, nextVersion), false
+	return docResourceURL(token, name, nextVersion)
+}
+
+// put 将只读资源写入指定令牌桶并返回原生零拷贝直读路径及令牌是否已过期
+// 入参: engineID 会话标识, token 文档令牌, name 资源名称, mimeType 媒体类型, data 只读字节
+// 返回: string 原生资源路径, bool 令牌是否已过期
+func (s *docResourceStore) put(engineID, token, name, mimeType string, data []byte) (string, bool) {
+	if name == "" || token == "" || len(data) == 0 {
+		return "", token == ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.engineTokens[engineID] != token {
+		return "", true
+	}
+	bucket := s.buckets[token]
+	if bucket == nil {
+		return "", true
+	}
+	return s.putLocked(bucket, token, name, mimeType, data, nil), false
+}
+
+// syncBatch 在单次锁内同步整页资源的写入与只读查询，全查询走单次读锁，含写入走单次写锁并保护本批资源不被同批写入淘汰
+// 入参: engineID 会话标识, token 文档令牌, items 整页资源项列表（非空data写入，空data查询）
+// 返回: []docResourceLookupResult 各条目路径与命中状态, bool 令牌是否已过期
+func (s *docResourceStore) syncBatch(engineID, token string, items []docResourcePutItem) ([]docResourceLookupResult, bool) {
+	if len(items) == 0 {
+		return nil, false
+	}
+	writeCount := 0
+	for i := range items {
+		if len(items[i].data) > 0 {
+			writeCount++
+		}
+	}
+	results := make([]docResourceLookupResult, len(items))
+	if writeCount == 0 {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if token == "" {
+			token = s.engineTokens[engineID]
+		}
+		if token == "" || s.engineTokens[engineID] != token {
+			return results, true
+		}
+		bucket := s.buckets[token]
+		if bucket == nil {
+			return results, true
+		}
+		for i, item := range items {
+			if item.name == "" {
+				continue
+			}
+			entry := bucket.items[item.name]
+			if entry == nil || len(entry.item.data) == 0 {
+				continue
+			}
+			entry.accessed.Store(true)
+			results[i] = docResourceLookupResult{url: docResourceURL(token, item.name, entry.version), size: len(entry.item.data), hit: true}
+		}
+		return results, false
+	}
+	if token == "" {
+		return results, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.engineTokens[engineID] != token {
+		return results, true
+	}
+	bucket := s.buckets[token]
+	if bucket == nil {
+		return results, true
+	}
+	var protected map[string]struct{}
+	if len(items) > 1 {
+		protected = make(map[string]struct{}, len(items))
+	}
+	for i, item := range items {
+		if len(item.data) > 0 || item.name == "" {
+			continue
+		}
+		entry := bucket.items[item.name]
+		if entry == nil || len(entry.item.data) == 0 {
+			continue
+		}
+		entry.accessed.Store(true)
+		s.touchLocked(entry)
+		results[i] = docResourceLookupResult{url: docResourceURL(token, item.name, entry.version), size: len(entry.item.data), hit: true}
+		if protected != nil {
+			protected[item.name] = struct{}{}
+		}
+	}
+	for i, item := range items {
+		if len(item.data) == 0 {
+			continue
+		}
+		if resURL := s.putLocked(bucket, token, item.name, item.mimeType, item.data, protected); resURL != "" {
+			results[i] = docResourceLookupResult{url: resURL, size: len(item.data), hit: true}
+			if protected != nil && item.name != "" {
+				protected[item.name] = struct{}{}
+			}
+		}
+	}
+	return results, false
 }
 
 // filterExisting 在单次读锁内批量过滤仍存在于当前令牌桶中的已知资源名切片
@@ -2322,31 +2604,41 @@ func (s *docResourceStore) touchLocked(entry *docResourceEntry) {
 	s.linkTailLocked(entry)
 }
 
-// evictOneLocked 在持锁状态下按Second-Chance Clock策略淘汰全局最久未访问的一条只读资源
+// evictOneLocked 在持锁状态下按Second-Chance Clock策略淘汰全局最久未访问的一条非保护只读资源
+// 入参: protectToken 本批保护令牌, protected 本批禁止淘汰的资源名称集合
 // 返回: bool 是否成功淘汰一条资源
-func (s *docResourceStore) evictOneLocked() bool {
+func (s *docResourceStore) evictOneLocked(protectToken string, protected map[string]struct{}) bool {
 	if s.lruHead == nil {
 		return false
 	}
 	scanned := 0
-	for s.lruHead != nil {
-		candidate := s.lruHead
-		if candidate != s.lruTail && candidate.accessed.Swap(false) && scanned < 64 {
-			s.touchLocked(candidate)
-			scanned++
-			continue
-		}
-		s.unlinkLocked(candidate)
-		if bucket := s.buckets[candidate.token]; bucket != nil {
-			if current := bucket.items[candidate.name]; current == candidate {
-				delete(bucket.items, candidate.name)
-				size := int64(len(candidate.item.data))
-				bucket.bytes -= size
-				s.totalBytes -= size
+	for pass := 0; pass < 2; pass++ {
+		for cur := s.lruHead; cur != nil; {
+			next := cur.next
+			if protectToken != "" && cur.token == protectToken {
+				if _, ok := protected[cur.name]; ok {
+					cur = next
+					continue
+				}
 			}
+			if pass == 0 && scanned < 64 && cur.accessed.Swap(false) {
+				s.touchLocked(cur)
+				scanned++
+				cur = next
+				continue
+			}
+			s.unlinkLocked(cur)
+			if bucket := s.buckets[cur.token]; bucket != nil {
+				if current := bucket.items[cur.name]; current == cur {
+					delete(bucket.items, cur.name)
+					size := int64(len(cur.item.data))
+					bucket.bytes -= size
+					s.totalBytes -= size
+				}
+			}
+			cur.item.data = nil
+			return true
 		}
-		candidate.item.data = nil
-		return true
 	}
 	return false
 }
@@ -4757,6 +5049,8 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return nil, err
 		}
 		return map[string]any{"index": idx}, nil
+	case "fonts.match":
+		return h.matchNativeLocalFontsByEngine(ctx, text("engine"), args["disabled"])
 	case "title":
 		return nil, h.applyWindowTitle(text("title"))
 	case "window.info", "window.drag", "window.close", "window.waitPrint":
@@ -4898,6 +5192,25 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 		}
 		defer gate.runlock()
 	}
+	if callName == "ofdgoMatchNativeLocalFonts" {
+		var disabledArg any
+		if len(values) > 0 {
+			disabledArg = values[0]
+		}
+		matched, matchErr := h.matchNativeLocalFonts(operation, engine, disabledArg)
+		if matchErr != nil {
+			errMap := map[string]any{"ok": false, "error": matchErr.Error(), "hasNativeFile": false}
+			if rawMode {
+				return marshalCallRawJSON(errMap)
+			}
+			return errMap, nil
+		}
+		okMap := map[string]any{"ok": true, "hasNativeFile": false, "data": matched}
+		if rawMode {
+			return marshalCallRawJSON(okMap)
+		}
+		return okMap, nil
+	}
 	docToken := ""
 	if h.docResources != nil {
 		docToken = h.docResources.currentToken(id)
@@ -4913,10 +5226,21 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 			}
 		}
 		if callName == "ofdgoRenderPage" && len(values) > 4 {
-			values = append([]any(nil), values...)
-			values[4] = filterKnownResources(h.docResources, id, docToken, values[4])
-			if len(values) > 5 {
-				values[5] = filterKnownResources(h.docResources, id, docToken, values[5])
+			hasKnown4 := !isEmptyKnownResourceArg(values[4])
+			hasKnown5 := len(values) > 5 && !isEmptyKnownResourceArg(values[5])
+			if hasKnown4 || hasKnown5 {
+				values = append([]any(nil), values...)
+				if engine.KnownResource != nil {
+					values[4] = nil
+					if len(values) > 5 {
+						values[5] = nil
+					}
+				} else {
+					values[4] = filterKnownResources(h.docResources, id, docToken, values[4])
+					if len(values) > 5 {
+						values[5] = filterKnownResources(h.docResources, id, docToken, values[5])
+					}
+				}
 			}
 		}
 	}
@@ -4937,12 +5261,22 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 	}
 	if rawMode && callName == "ofdgoRenderPage" {
 		directRes := engine.RenderPageDirect(operation, values, emitFn)
-		finishCall(directRes.OK)
 		pageCtx := guigo.PageContext(ctx)
 		if err := operation.Err(); err != nil {
+			finishCall(false)
 			return guigo.Result{}, err
 		}
-		return h.encodeRenderPageDirectRaw(pageCtx, id, docToken, directRes)
+		rawRes, retryNeeded, err := h.encodeRenderPageDirectRawMode(pageCtx, id, docToken, directRes, true)
+		if err == nil && retryNeeded && operation.Err() == nil && pageCtx.Err() == nil {
+			directRes = engine.RenderPageDirect(operation, values, emitFn)
+			if err := operation.Err(); err != nil {
+				finishCall(false)
+				return guigo.Result{}, err
+			}
+			rawRes, _, err = h.encodeRenderPageDirectRawMode(pageCtx, id, docToken, directRes, false)
+		}
+		finishCall(directRes.OK)
+		return rawRes, err
 	}
 	result := engine.CallDirect(operation, callName, values, emitFn)
 	succeeded := result != nil && result["ok"] == true
@@ -5008,8 +5342,16 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 // 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, res 强类型页面渲染结果
 // 返回: guigo.Result 原始流或安全托管响应, error 编码错误
 func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken string, res webui.DirectRenderPageResult) (guigo.Result, error) {
+	out, _, err := h.encodeRenderPageDirectRawMode(ctx, engineID, docToken, res, false)
+	return out, err
+}
+
+// encodeRenderPageDirectRawMode 编码强类型页面直出帧并在允许重试时检测跨页淘汰导致的已知图像缺失
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, res 强类型页面渲染结果, allowRetry 是否允许检测缺失并触发重渲染
+// 返回: guigo.Result 原始流或安全托管响应, bool 是否需要重渲染补齐缺失图像, error 编码错误
+func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docToken string, res webui.DirectRenderPageResult, allowRetry bool) (guigo.Result, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return guigo.Result{}, err
+		return guigo.Result{}, false, err
 	}
 	if !res.OK {
 		envelope := directRawPageEnvelope{
@@ -5020,24 +5362,56 @@ func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken
 			Canceled:      res.Canceled,
 			HasNativeFile: false,
 		}
-		return marshalCallRawJSON(envelope)
+		rawRes, err := marshalCallRawJSON(envelope)
+		return rawRes, false, err
 	}
 	hasNative := false
 	imagesFallback := false
 	var managedFiles []string
-	images := make([]directRawImage, len(res.Images))
+	imgCount := len(res.Images)
+	fontCount := len(res.Fonts)
+	totalResources := imgCount + fontCount
+	var batchResults []docResourceLookupResult
+	batchExpired := false
+	if h.docResources != nil && totalResources > 0 {
+		var stackItems [16]docResourcePutItem
+		var batchItems []docResourcePutItem
+		if totalResources <= len(stackItems) {
+			batchItems = stackItems[:totalResources]
+		} else {
+			batchItems = make([]docResourcePutItem, totalResources)
+		}
+		for i, img := range res.Images {
+			batchItems[i] = docResourcePutItem{name: img.Name, mimeType: img.MIME, data: img.Bytes}
+		}
+		for i, font := range res.Fonts {
+			mimeType := ""
+			if len(font.Data) > 0 {
+				mimeType = fontMIME(font.Data)
+			}
+			batchItems[imgCount+i] = docResourcePutItem{name: font.Name, mimeType: mimeType, data: font.Data}
+		}
+		batchResults, batchExpired = h.docResources.syncBatch(engineID, docToken, batchItems)
+		if allowRetry && !batchExpired {
+			for i, img := range res.Images {
+				if len(img.Bytes) == 0 && img.Name != "" && (len(batchResults) <= i || !batchResults[i].hit) {
+					return guigo.Result{}, true, nil
+				}
+			}
+		}
+	}
+	images := make([]directRawImage, imgCount)
 	for i, img := range res.Images {
 		entry := directRawImage{Name: img.Name, MIME: img.MIME}
 		if len(img.Bytes) > 0 {
-			if h.docResources != nil {
-				resURL, expired := h.docResources.put(engineID, docToken, img.Name, img.MIME, img.Bytes)
-				if resURL != "" {
-					entry.URL = resURL
-					entry.Size = len(img.Bytes)
+			if len(batchResults) > i {
+				if batchResults[i].hit {
+					entry.URL = batchResults[i].url
+					entry.Size = batchResults[i].size
 					images[i] = entry
 					continue
 				}
-				if expired {
+				if batchExpired {
 					images[i] = entry
 					continue
 				}
@@ -5049,27 +5423,25 @@ func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken
 			}
 			hasNative = true
 			imagesFallback = true
-		} else if h.docResources != nil {
-			if resURL, size, hit := h.docResources.lookup(engineID, docToken, img.Name); hit {
-				entry.URL = resURL
-				entry.Size = size
-			}
+		} else if len(batchResults) > i && batchResults[i].hit {
+			entry.URL = batchResults[i].url
+			entry.Size = batchResults[i].size
 		}
 		images[i] = entry
 	}
-	fonts := make([]directRawFont, len(res.Fonts))
+	fonts := make([]directRawFont, fontCount)
 	for i, font := range res.Fonts {
 		entry := directRawFont{Name: font.Name, Weight: font.Weight, Style: font.Style}
+		pos := imgCount + i
 		if len(font.Data) > 0 {
-			if h.docResources != nil {
-				resURL, expired := h.docResources.put(engineID, docToken, font.Name, fontMIME(font.Data), font.Data)
-				if resURL != "" {
-					entry.URL = resURL
-					entry.Size = len(font.Data)
+			if len(batchResults) > pos {
+				if batchResults[pos].hit {
+					entry.URL = batchResults[pos].url
+					entry.Size = batchResults[pos].size
 					fonts[i] = entry
 					continue
 				}
-				if expired {
+				if batchExpired {
 					fonts[i] = entry
 					continue
 				}
@@ -5080,11 +5452,9 @@ func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken
 				managedFiles = append(managedFiles, fid)
 			}
 			hasNative = true
-		} else if h.docResources != nil {
-			if resURL, size, hit := h.docResources.lookup(engineID, docToken, font.Name); hit {
-				entry.URL = resURL
-				entry.Size = size
-			}
+		} else if len(batchResults) > pos && batchResults[pos].hit {
+			entry.URL = batchResults[pos].url
+			entry.Size = batchResults[pos].size
 		}
 		fonts[i] = entry
 	}
@@ -5095,7 +5465,7 @@ func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken
 	}
 	if err := ctx.Err(); err != nil {
 		releaseManaged()
-		return guigo.Result{}, err
+		return guigo.Result{}, false, err
 	}
 	textRaw := json.RawMessage(res.TextJSON)
 	if len(textRaw) == 0 {
@@ -5123,6 +5493,7 @@ func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken
 		Height:          res.Height,
 		PreviewOnly:     res.PreviewOnly,
 		TrustedSVG:      trustedSVG,
+		SVGPrefixSafe:   res.SVGPrefixSafe,
 		TextDeferred:    res.TextDeferred,
 		ObjectsDeferred: res.ObjectsDeferred,
 		HasOpenAction:   res.HasOpenAction,
@@ -5143,19 +5514,19 @@ func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken
 		raw, err := marshalNoEscape(envelope)
 		if err != nil {
 			releaseManaged()
-			return guigo.Result{}, err
+			return guigo.Result{}, false, err
 		}
 		if err := ctx.Err(); err != nil {
 			releaseManaged()
-			return guigo.Result{}, err
+			return guigo.Result{}, false, err
 		}
-		return guigo.Result{Value: json.RawMessage(raw), Discard: releaseManaged}, nil
+		return guigo.Result{Value: json.RawMessage(raw), Discard: releaseManaged}, false, nil
 	}
 	parts, discard, err := marshalNoEscapeFrameParts(envelope, res.SVGBytes)
 	if err != nil {
-		return guigo.Result{}, err
+		return guigo.Result{}, false, err
 	}
-	return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
+	return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, false, nil
 }
 
 // encodeCallRaw 将引擎调用结果编码为callRaw单次原始字节帧或无转义JSON直出响应，含托管临时资源时回退支持失败释放的安全响应路径
@@ -5211,7 +5582,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					default:
 						out[key] = item
 					}
-				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg":
+				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg", "svgPrefixSafe":
 					out[key] = item
 				default:
 					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -5881,13 +6252,27 @@ func (h *host) encodeRenderImages(ctx context.Context, engineID, docToken string
 	return out
 }
 
-// encodeRenderImagesTracked 将图片字节登记到只读文档内存池并报告是否回退写入了临时文件句柄
+// encodeRenderImagesTracked 将图片字节批量登记到只读文档内存池并报告是否回退写入了临时文件句柄
 // 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 图片列表
 // 返回: any 零拷贝图片描述列表, bool 是否写入了nativeFile回退句柄
 func (h *host) encodeRenderImagesTracked(ctx context.Context, engineID, docToken string, value any) (any, bool) {
 	items, ok := value.([]any)
 	if !ok {
 		return value, false
+	}
+	var batchResults []docResourceLookupResult
+	batchExpired := false
+	if h.docResources != nil && len(items) > 0 {
+		batchItems := make([]docResourcePutItem, len(items))
+		for i, item := range items {
+			if imageMap, ok := item.(map[string]any); ok {
+				name, _ := imageMap["name"].(string)
+				mimeType, _ := imageMap["mime"].(string)
+				raw, _ := imageMap["bytes"].([]byte)
+				batchItems[i] = docResourcePutItem{name: name, mimeType: mimeType, data: raw}
+			}
+		}
+		batchResults, batchExpired = h.docResources.syncBatch(engineID, docToken, batchItems)
 	}
 	out := make([]any, len(items))
 	hasNative := false
@@ -5901,26 +6286,23 @@ func (h *host) encodeRenderImagesTracked(ctx context.Context, engineID, docToken
 		mimeType, _ := imageMap["mime"].(string)
 		entry := map[string]any{"name": name, "mime": mimeType}
 		if raw, ok := imageMap["bytes"].([]byte); ok && len(raw) > 0 {
-			if h.docResources != nil {
-				resURL, expired := h.docResources.put(engineID, docToken, name, mimeType, raw)
-				if resURL != "" {
-					entry["url"] = resURL
-					entry["size"] = len(raw)
+			if len(batchResults) > i {
+				if batchResults[i].hit {
+					entry["url"] = batchResults[i].url
+					entry["size"] = batchResults[i].size
 					out[i] = entry
 					continue
 				}
-				if expired {
+				if batchExpired {
 					out[i] = entry
 					continue
 				}
 			}
 			entry["bytes"] = h.files.bytes(ctx, raw)
 			hasNative = true
-		} else if h.docResources != nil {
-			if resURL, size, hit := h.docResources.lookup(engineID, docToken, name); hit {
-				entry["url"] = resURL
-				entry["size"] = size
-			}
+		} else if len(batchResults) > i && batchResults[i].hit {
+			entry["url"] = batchResults[i].url
+			entry["size"] = batchResults[i].size
 		}
 		out[i] = entry
 	}
@@ -5935,13 +6317,33 @@ func (h *host) encodeRenderFonts(ctx context.Context, engineID, docToken string,
 	return out
 }
 
-// encodeRenderFontsTracked 将字体字节登记到只读文档内存池并报告是否回退写入了临时文件句柄
+// encodeRenderFontsTracked 将字体字节批量登记到只读文档内存池并报告是否回退写入了临时文件句柄
 // 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 字体列表
 // 返回: any 零拷贝字体描述列表, bool 是否写入了nativeFile回退句柄
 func (h *host) encodeRenderFontsTracked(ctx context.Context, engineID, docToken string, value any) (any, bool) {
 	items, ok := value.([]any)
 	if !ok {
 		return value, false
+	}
+	var batchResults []docResourceLookupResult
+	batchExpired := false
+	if h.docResources != nil && len(items) > 0 {
+		batchItems := make([]docResourcePutItem, len(items))
+		for i, item := range items {
+			if fontMap, ok := item.(map[string]any); ok {
+				name, _ := fontMap["name"].(string)
+				raw, _ := fontMap["data"].([]byte)
+				if len(raw) == 0 {
+					raw, _ = fontMap["bytes"].([]byte)
+				}
+				mimeType := ""
+				if len(raw) > 0 {
+					mimeType = fontMIME(raw)
+				}
+				batchItems[i] = docResourcePutItem{name: name, mimeType: mimeType, data: raw}
+			}
+		}
+		batchResults, batchExpired = h.docResources.syncBatch(engineID, docToken, batchItems)
 	}
 	out := make([]any, len(items))
 	hasNative := false
@@ -5951,7 +6353,6 @@ func (h *host) encodeRenderFontsTracked(ctx context.Context, engineID, docToken 
 			out[i] = item
 			continue
 		}
-		name, _ := fontMap["name"].(string)
 		entry := make(map[string]any, len(fontMap)+2)
 		for k, v := range fontMap {
 			if k == "data" || k == "bytes" {
@@ -5964,26 +6365,23 @@ func (h *host) encodeRenderFontsTracked(ctx context.Context, engineID, docToken 
 			raw, _ = fontMap["bytes"].([]byte)
 		}
 		if len(raw) > 0 {
-			if h.docResources != nil {
-				resURL, expired := h.docResources.put(engineID, docToken, name, fontMIME(raw), raw)
-				if resURL != "" {
-					entry["url"] = resURL
-					entry["size"] = len(raw)
+			if len(batchResults) > i {
+				if batchResults[i].hit {
+					entry["url"] = batchResults[i].url
+					entry["size"] = batchResults[i].size
 					out[i] = entry
 					continue
 				}
-				if expired {
+				if batchExpired {
 					out[i] = entry
 					continue
 				}
 			}
 			entry["data"] = h.files.bytes(ctx, raw)
 			hasNative = true
-		} else if h.docResources != nil {
-			if resURL, size, hit := h.docResources.lookup(engineID, docToken, name); hit {
-				entry["url"] = resURL
-				entry["size"] = size
-			}
+		} else if len(batchResults) > i && batchResults[i].hit {
+			entry["url"] = batchResults[i].url
+			entry["size"] = batchResults[i].size
 		}
 		out[i] = entry
 	}
@@ -6443,6 +6841,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 	h.fonts = fonts
 	h.fontEntries = fontEntries
 	h.fontFiles = fontFiles
+	h.fontPrimaryNames, h.fontAliasKeys, h.fontAliasMap = buildNativeFontAliases(fontEntries, nil)
 	if cachePath != "" && (dirty.Load() || len(nextEntries) != len(cachedEntries)) {
 		snapshot := fontIndexCache{
 			Version:  fontIndexCacheVersion,
@@ -6457,6 +6856,99 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 	return nil
 }
 
+// matchNativeLocalFontsByEngine 按会话标识在原生宿主内完成系统字体与当前文档缺失字体的闭环匹配
+// 入参: ctx 调用Context, engineID 会话标识, disabledArg 可选禁用字体主名称列表
+// 返回: map[string]any 匹配到的少量字体元数据与可用总数, error 匹配错误
+func (h *host) matchNativeLocalFontsByEngine(ctx context.Context, engineID string, disabledArg any) (map[string]any, error) {
+	if engineID == "" {
+		return nil, fmt.Errorf("missing engine ID")
+	}
+	h.mu.Lock()
+	engine := h.engines[engineID]
+	gate := h.engineGateLocked(engineID)
+	h.mu.Unlock()
+	if engine == nil {
+		return nil, fmt.Errorf("会话已关闭")
+	}
+	if err := gate.rlock(ctx); err != nil {
+		return nil, err
+	}
+	defer gate.runlock()
+	return h.matchNativeLocalFonts(ctx, engine, disabledArg)
+}
+
+// matchNativeLocalFonts 使用宿主已扫描的系统字体别名表在Go内闭环匹配当前文档所需字体，仅返回命中子集
+// 入参: ctx 调用Context, engine 原生引擎会话, disabledArg 可选禁用字体主名称列表
+// 返回: map[string]any 包含availableCount和命中fonts子集的映射, error 匹配或取消错误
+func (h *host) matchNativeLocalFonts(ctx context.Context, engine *webui.NativeEngine, disabledArg any) (map[string]any, error) {
+	if err := h.waitFonts(ctx); err != nil {
+		return nil, err
+	}
+	availableCount := len(h.fonts)
+	if availableCount == 0 {
+		return map[string]any{"availableCount": 0, "fonts": []map[string]any{}}, nil
+	}
+	disabled := parseDisabledFontSet(disabledArg)
+	primaryNames := h.fontPrimaryNames
+	aliasKeys := h.fontAliasKeys
+	aliasMap := h.fontAliasMap
+	if len(disabled) > 0 || len(primaryNames) != len(h.fontEntries) {
+		primaryNames, aliasKeys, aliasMap = buildNativeFontAliases(h.fontEntries, disabled)
+	}
+	if len(aliasKeys) == 0 {
+		return map[string]any{"availableCount": availableCount, "fonts": []map[string]any{}}, nil
+	}
+	res := engine.CallDirect(ctx, "ofdgoMatchFontFiles", []any{aliasKeys}, nil)
+	if res == nil || res["ok"] != true {
+		if errText, ok := res["error"].(string); ok && errText != "" {
+			return nil, fmt.Errorf("%s", errText)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("匹配系统字体失败")
+	}
+	rawData := res["data"]
+	if pj, ok := rawData.(webui.PureJSON); ok {
+		rawData = pj.Value
+	}
+	var matchedAliases []string
+	switch raw := rawData.(type) {
+	case []string:
+		matchedAliases = raw
+	case []any:
+		matchedAliases = make([]string, 0, len(raw))
+		for _, item := range raw {
+			if name, ok := item.(string); ok && name != "" {
+				matchedAliases = append(matchedAliases, name)
+			}
+		}
+	}
+	matched := make([]map[string]any, 0, len(matchedAliases))
+	seen := make(map[int]int, len(matchedAliases))
+	for _, alias := range matchedAliases {
+		fontIdx, ok := aliasMap[alias]
+		if !ok || fontIdx < 0 || fontIdx >= len(h.fonts) {
+			continue
+		}
+		if pos, exists := seen[fontIdx]; exists {
+			prevNames, _ := matched[pos]["matchedNames"].([]string)
+			matched[pos]["matchedNames"] = append(prevNames, alias)
+			continue
+		}
+		src := h.fonts[fontIdx]
+		item := make(map[string]any, len(src)+2)
+		for k, v := range src {
+			item[k] = v
+		}
+		item["name"] = primaryNames[fontIdx]
+		item["matchedNames"] = []string{alias}
+		seen[fontIdx] = len(matched)
+		matched = append(matched, item)
+	}
+	return map[string]any{"availableCount": availableCount, "fonts": matched}, nil
+}
+
 // readFontFile 读取单个系统字体文件字节
 // 入参: path 字体文件路径
 // 返回: []byte 字体文件数据, error 读取错误
@@ -6467,7 +6959,7 @@ func (h *host) readFontFile(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
-// selectDefaultFont 在原生宿主侧按偏好顺序与字形覆盖度选定默认编辑字体索引，避免大体积字体跨IPC往返传输
+// selectDefaultFont 在原生宿主侧按偏好顺序与按需表级字形覆盖检查选定默认编辑字体索引，避免整文件读盘与跨IPC传输
 // 入参: ctx 调用Context, families 偏好字体族别名组, text 需完整覆盖的样本文字
 // 返回: int 命中字体在h.fonts中的零基索引，无可用时返回-1, error 取消或字体加载错误
 func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text string) (int, error) {
@@ -6475,7 +6967,7 @@ func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text 
 		return -1, err
 	}
 	entries := h.fontEntries
-	if len(entries) == 0 {
+	if len(entries) == 0 || !utf8.ValidString(text) {
 		return -1, nil
 	}
 	faces := make([]basefont.Face, len(entries))
@@ -6484,27 +6976,45 @@ func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text 
 	}
 	order := basefont.PreferenceOrder(faces, families)
 	fallback := -1
-	fileCache := make(map[string][]byte, 8)
+	var fileCache map[string][]byte
 	for _, idx := range order {
 		if err := ctx.Err(); err != nil {
 			return -1, err
 		}
 		entry := entries[idx]
-		raw, loaded := fileCache[entry.path]
-		if !loaded {
-			cacheKey := entry.path + "\x00" + strconv.Itoa(entry.face.Index)
-			if cached, hit := h.fontCache.get(cacheKey); hit && len(cached) > 0 {
-				missing, err := (ofdgo.FontFile{Data: cached}).MissingGlyphs(0, text)
-				if err == nil {
-					if missing == "" {
-						return idx, nil
-					}
-					if fallback < 0 || idx < fallback {
-						fallback = idx
-					}
+		cacheKey := entry.path + "\x00" + strconv.Itoa(entry.face.Index)
+		if cached, hit := h.fontCache.get(cacheKey); hit && len(cached) > 0 {
+			missing, err := (ofdgo.FontFile{Data: cached}).MissingGlyphs(0, text)
+			if err == nil {
+				if missing == "" {
+					return idx, nil
+				}
+				if fallback < 0 || idx < fallback {
+					fallback = idx
+				}
+			}
+			continue
+		}
+		if h.fontReader == nil {
+			sfnt, _, lazyErr := basefont.OpenSFNTFileLazy(ctx, entry.path, entry.face.Index)
+			if lazyErr == nil {
+				if sfntCoversText(sfnt, text) {
+					return idx, nil
+				}
+				if fallback < 0 || idx < fallback {
+					fallback = idx
 				}
 				continue
 			}
+			if errors.Is(lazyErr, context.Canceled) || errors.Is(lazyErr, context.DeadlineExceeded) {
+				return -1, lazyErr
+			}
+		}
+		if fileCache == nil {
+			fileCache = make(map[string][]byte, 4)
+		}
+		raw, loaded := fileCache[entry.path]
+		if !loaded {
 			var err error
 			raw, err = h.readFontFile(entry.path)
 			if err != nil {
@@ -6514,6 +7024,15 @@ func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text 
 			fileCache[entry.path] = raw
 		}
 		if len(raw) == 0 {
+			continue
+		}
+		if sfnt, parseErr := basefont.ParseSFNTAt(bytes.NewReader(raw), int64(len(raw)), entry.face.Index); parseErr == nil {
+			if sfntCoversText(sfnt, text) {
+				return idx, nil
+			}
+			if fallback < 0 || idx < fallback {
+				fallback = idx
+			}
 			continue
 		}
 		missing, err := (ofdgo.FontFile{Data: raw}).MissingGlyphs(entry.face.Index, text)

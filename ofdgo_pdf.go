@@ -261,6 +261,7 @@ type pdfImporter struct {
 	sourcePages             map[pdfgo.Reference]bool
 	prunedAction            bool
 	workerImageChecksums    map[string][32]byte
+	workerFontChecksums     map[string][32]byte
 	destinationBoxes        map[pdfgo.Reference]Box
 	imageIDs                map[pdfImageKey][]pdfImageResource
 	imageContents           *renderCache[pdfImageContentKey, pdfImageContent]
@@ -400,6 +401,26 @@ type pdfPageWorkResult struct {
 	warnings            []pdfWarningEntry
 	needsSerial         bool
 	err                 error
+}
+
+// pdfRemapState 承载零接口装箱的强类型图形对象资源标识重映射状态
+type pdfRemapState struct {
+	idMap      map[string]string
+	chained    bool
+	seenText   map[*TextObject]struct{}
+	seenPath   map[*PathObject]struct{}
+	seenImage  map[*ImageObject]struct{}
+	seenComp   map[*CompositeObject]struct{}
+	seenBlock  map[*PageBlock]struct{}
+	seenColor  map[*FillColor]struct{}
+	seenShdCol map[*ShdColor]struct{}
+	seenAxial  map[*AxialShd]struct{}
+	seenRadial map[*RadialShd]struct{}
+	seenGour   map[*GouraudShd]struct{}
+	seenLaGour map[*LaGouraudShd]struct{}
+	seenPat    map[*Pattern]struct{}
+	seenClips  map[*Clips]struct{}
+	seenBorder map[*ImageBorder]struct{}
 }
 
 // newPDFImport 建立PDF页面索引和文档信息，不转换页面图元
@@ -881,206 +902,31 @@ func adaptPDFReferenceResolver(resolver PDFReferenceResolver) codecpdf.Reference
 	}
 }
 
-// remapGraphicObjects 递归重映射图形对象中的字体、图像、颜色空间及复合图形资源标识
+// remapGraphicObjects 强类型零装箱递归重映射图形对象中的字体、图像、颜色空间及复合图形资源标识
 // 入参: objects 待重映射对象切片, idMap 旧标识到新标识映射表
 func remapGraphicObjects(objects []GraphicObject, idMap map[string]string) {
-	if len(idMap) == 0 {
+	if len(idMap) == 0 || len(objects) == 0 {
 		return
 	}
-	seen := make(map[any]bool)
-	remapID := func(id *string) {
-		if id == nil || *id == "" || seen[id] {
-			return
+	hasChange := false
+	chained := false
+	for k, v := range idMap {
+		if k == v {
+			continue
 		}
-		seen[id] = true
-		if next, ok := idMap[*id]; ok {
-			*id = next
-		}
-	}
-	var remapColor func(color *FillColor)
-	var remapClips func(clips *Clips)
-	var remapText func(text *TextObject)
-	var remapPath func(path *PathObject)
-	var remapImage func(img *ImageObject)
-	var remapComposite func(comp *CompositeObject)
-	var remapPageBlock func(block *PageBlock)
-	var remapOne func(obj *GraphicObject)
-	remapShdColor := func(color *ShdColor) {
-		if color == nil || seen[color] {
-			return
-		}
-		seen[color] = true
-		remapID(&color.ColorSpace)
-	}
-	remapColor = func(color *FillColor) {
-		if color == nil || seen[color] {
-			return
-		}
-		seen[color] = true
-		remapID(&color.ColorSpace)
-		if color.AxialShd != nil && !seen[color.AxialShd] {
-			seen[color.AxialShd] = true
-			for i := range color.AxialShd.Segment {
-				remapShdColor(&color.AxialShd.Segment[i].Color)
-			}
-		}
-		if color.RadialShd != nil && !seen[color.RadialShd] {
-			seen[color.RadialShd] = true
-			for i := range color.RadialShd.Segment {
-				remapShdColor(&color.RadialShd.Segment[i].Color)
-			}
-		}
-		if color.GouraudShd != nil && !seen[color.GouraudShd] {
-			seen[color.GouraudShd] = true
-			for i := range color.GouraudShd.Point {
-				remapShdColor(&color.GouraudShd.Point[i].Color)
-			}
-			remapShdColor(color.GouraudShd.BackColor)
-		}
-		if color.LaGouraudShd != nil && !seen[color.LaGouraudShd] {
-			seen[color.LaGouraudShd] = true
-			for i := range color.LaGouraudShd.Point {
-				remapShdColor(&color.LaGouraudShd.Point[i].Color)
-			}
-			remapShdColor(color.LaGouraudShd.BackColor)
-		}
-		if color.Pattern != nil && !seen[color.Pattern] {
-			seen[color.Pattern] = true
-			cell := &color.Pattern.CellContent
-			remapID(&cell.Thumbnail)
-			for i := range cell.Objects {
-				remapOne(&cell.Objects[i])
-			}
-			for i := range cell.TextObject {
-				remapText(&cell.TextObject[i])
-			}
-			for i := range cell.PathObject {
-				remapPath(&cell.PathObject[i])
-			}
-			for i := range cell.ImageObject {
-				remapImage(&cell.ImageObject[i])
-			}
-			for i := range cell.CompositeObject {
-				remapComposite(&cell.CompositeObject[i])
-			}
-			for i := range cell.PageBlock {
-				remapPageBlock(&cell.PageBlock[i])
+		hasChange = true
+		if !chained {
+			if next, ok := idMap[v]; ok && next != v {
+				chained = true
 			}
 		}
 	}
-	remapClips = func(clips *Clips) {
-		if clips == nil || seen[clips] {
-			return
-		}
-		seen[clips] = true
-		for i := range clips.Clip {
-			if seen[&clips.Clip[i]] {
-				continue
-			}
-			seen[&clips.Clip[i]] = true
-			for j := range clips.Clip[i].Area {
-				area := &clips.Clip[i].Area[j]
-				if seen[area] {
-					continue
-				}
-				seen[area] = true
-				remapID(&area.DrawParam)
-				for k := range area.Text {
-					remapText(&area.Text[k])
-				}
-				for k := range area.Path {
-					remapPath(&area.Path[k])
-				}
-			}
-		}
+	if !hasChange {
+		return
 	}
-	remapText = func(text *TextObject) {
-		if text == nil || seen[text] {
-			return
-		}
-		seen[text] = true
-		remapID(&text.Font)
-		remapID(&text.DrawParam)
-		remapColor(text.FillColor)
-		remapColor((*FillColor)(text.StrokeColor))
-		remapClips(text.Clips)
-	}
-	remapPath = func(path *PathObject) {
-		if path == nil || seen[path] {
-			return
-		}
-		seen[path] = true
-		remapID(&path.DrawParam)
-		remapColor(path.FillColor)
-		remapColor((*FillColor)(path.StrokeColor))
-		remapClips(path.Clips)
-	}
-	remapImage = func(img *ImageObject) {
-		if img == nil || seen[img] {
-			return
-		}
-		seen[img] = true
-		remapID(&img.ResourceID)
-		remapID(&img.ImageMask)
-		remapID(&img.Substitution)
-		remapID(&img.DrawParam)
-		remapClips(img.Clips)
-		if img.Border != nil && !seen[img.Border] {
-			seen[img.Border] = true
-			remapColor((*FillColor)(img.Border.BorderColor))
-		}
-	}
-	remapComposite = func(comp *CompositeObject) {
-		if comp == nil || seen[comp] {
-			return
-		}
-		seen[comp] = true
-		remapID(&comp.ResourceID)
-		remapID(&comp.DrawParam)
-		remapClips(comp.Clips)
-	}
-	remapPageBlock = func(block *PageBlock) {
-		if block == nil || seen[block] {
-			return
-		}
-		seen[block] = true
-		for i := range block.Objects {
-			remapOne(&block.Objects[i])
-		}
-		for i := range block.TextObject {
-			remapText(&block.TextObject[i])
-		}
-		for i := range block.PathObject {
-			remapPath(&block.PathObject[i])
-		}
-		for i := range block.ImageObject {
-			remapImage(&block.ImageObject[i])
-		}
-		for i := range block.CompositeObject {
-			remapComposite(&block.CompositeObject[i])
-		}
-		for i := range block.PageBlock {
-			remapPageBlock(&block.PageBlock[i])
-		}
-	}
-	remapOne = func(obj *GraphicObject) {
-		if obj == nil || seen[obj] {
-			return
-		}
-		seen[obj] = true
-		switch obj.Type {
-		case "TextObject", "Text":
-			remapText(obj.TextObject)
-		case "PathObject", "Path":
-			remapPath(obj.PathObject)
-		case "ImageObject":
-			remapImage(obj.ImageObject)
-		case "CompositeObject":
-			remapComposite(obj.CompositeObject)
-		}
-	}
+	state := pdfRemapState{idMap: idMap, chained: chained}
 	for i := range objects {
-		remapOne(&objects[i])
+		state.remapOne(&objects[i])
 	}
 }
 
@@ -1161,6 +1007,349 @@ func cloneResourceFilesByKind(src map[string]map[string]string) map[string]map[s
 		dst[k] = maps.Clone(bucket)
 	}
 	return dst
+}
+
+// remapID 原地替换单个非空资源标识
+// 入参: id 待替换标识指针
+func (s *pdfRemapState) remapID(id *string) {
+	if *id == "" {
+		return
+	}
+	if next, ok := s.idMap[*id]; ok {
+		*id = next
+	}
+}
+
+// remapShdColor 原地重映射渐变节点颜色空间标识
+// 入参: color 渐变颜色指针
+func (s *pdfRemapState) remapShdColor(color *ShdColor) {
+	if color == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenShdCol[color]; ok {
+			return
+		}
+		if s.seenShdCol == nil {
+			s.seenShdCol = make(map[*ShdColor]struct{}, 8)
+		}
+		s.seenShdCol[color] = struct{}{}
+	}
+	s.remapID(&color.ColorSpace)
+}
+
+// remapColor 递归重映射填充或描边颜色及其渐变、底纹中的资源标识
+// 入参: color 填充或描边颜色指针
+func (s *pdfRemapState) remapColor(color *FillColor) {
+	if color == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenColor[color]; ok {
+			return
+		}
+		if s.seenColor == nil {
+			s.seenColor = make(map[*FillColor]struct{}, 16)
+		}
+		s.seenColor[color] = struct{}{}
+	}
+	s.remapID(&color.ColorSpace)
+	if color.AxialShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenAxial[color.AxialShd]; ok {
+				skip = true
+			} else {
+				if s.seenAxial == nil {
+					s.seenAxial = make(map[*AxialShd]struct{}, 4)
+				}
+				s.seenAxial[color.AxialShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.AxialShd.Segment {
+				s.remapShdColor(&color.AxialShd.Segment[i].Color)
+			}
+		}
+	}
+	if color.RadialShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenRadial[color.RadialShd]; ok {
+				skip = true
+			} else {
+				if s.seenRadial == nil {
+					s.seenRadial = make(map[*RadialShd]struct{}, 4)
+				}
+				s.seenRadial[color.RadialShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.RadialShd.Segment {
+				s.remapShdColor(&color.RadialShd.Segment[i].Color)
+			}
+		}
+	}
+	if color.GouraudShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenGour[color.GouraudShd]; ok {
+				skip = true
+			} else {
+				if s.seenGour == nil {
+					s.seenGour = make(map[*GouraudShd]struct{}, 4)
+				}
+				s.seenGour[color.GouraudShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.GouraudShd.Point {
+				s.remapShdColor(&color.GouraudShd.Point[i].Color)
+			}
+			s.remapShdColor(color.GouraudShd.BackColor)
+		}
+	}
+	if color.LaGouraudShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenLaGour[color.LaGouraudShd]; ok {
+				skip = true
+			} else {
+				if s.seenLaGour == nil {
+					s.seenLaGour = make(map[*LaGouraudShd]struct{}, 4)
+				}
+				s.seenLaGour[color.LaGouraudShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.LaGouraudShd.Point {
+				s.remapShdColor(&color.LaGouraudShd.Point[i].Color)
+			}
+			s.remapShdColor(color.LaGouraudShd.BackColor)
+		}
+	}
+	if color.Pattern != nil {
+		if _, ok := s.seenPat[color.Pattern]; !ok {
+			if s.seenPat == nil {
+				s.seenPat = make(map[*Pattern]struct{}, 4)
+			}
+			s.seenPat[color.Pattern] = struct{}{}
+			cell := &color.Pattern.CellContent
+			s.remapID(&cell.Thumbnail)
+			for i := range cell.Objects {
+				s.remapOne(&cell.Objects[i])
+			}
+			for i := range cell.TextObject {
+				s.remapText(&cell.TextObject[i])
+			}
+			for i := range cell.PathObject {
+				s.remapPath(&cell.PathObject[i])
+			}
+			for i := range cell.ImageObject {
+				s.remapImage(&cell.ImageObject[i])
+			}
+			for i := range cell.CompositeObject {
+				s.remapComposite(&cell.CompositeObject[i])
+			}
+			for i := range cell.PageBlock {
+				s.remapPageBlock(&cell.PageBlock[i])
+			}
+		}
+	}
+}
+
+// remapClips 递归重映射裁剪区域内文本与路径对象的资源标识
+// 入参: clips 裁剪集合指针
+func (s *pdfRemapState) remapClips(clips *Clips) {
+	if clips == nil {
+		return
+	}
+	if _, ok := s.seenClips[clips]; ok {
+		return
+	}
+	if s.seenClips == nil {
+		s.seenClips = make(map[*Clips]struct{}, 8)
+	}
+	s.seenClips[clips] = struct{}{}
+	for i := range clips.Clip {
+		for j := range clips.Clip[i].Area {
+			area := &clips.Clip[i].Area[j]
+			s.remapID(&area.DrawParam)
+			for k := range area.Text {
+				s.remapText(&area.Text[k])
+			}
+			for k := range area.Path {
+				s.remapPath(&area.Path[k])
+			}
+		}
+	}
+}
+
+// remapText 原地重映射文本对象的字体、绘制参数、颜色与裁剪资源标识
+// 入参: text 文本对象指针
+func (s *pdfRemapState) remapText(text *TextObject) {
+	if text == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenText[text]; ok {
+			return
+		}
+		if s.seenText == nil {
+			s.seenText = make(map[*TextObject]struct{}, 16)
+		}
+		s.seenText[text] = struct{}{}
+	}
+	s.remapID(&text.Font)
+	s.remapID(&text.DrawParam)
+	if text.FillColor != nil {
+		s.remapColor(text.FillColor)
+	}
+	if text.StrokeColor != nil {
+		s.remapColor((*FillColor)(text.StrokeColor))
+	}
+	if text.Clips != nil {
+		s.remapClips(text.Clips)
+	}
+}
+
+// remapPath 原地重映射路径对象的绘制参数、颜色与裁剪资源标识
+// 入参: path 路径对象指针
+func (s *pdfRemapState) remapPath(path *PathObject) {
+	if path == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenPath[path]; ok {
+			return
+		}
+		if s.seenPath == nil {
+			s.seenPath = make(map[*PathObject]struct{}, 16)
+		}
+		s.seenPath[path] = struct{}{}
+	}
+	s.remapID(&path.DrawParam)
+	if path.FillColor != nil {
+		s.remapColor(path.FillColor)
+	}
+	if path.StrokeColor != nil {
+		s.remapColor((*FillColor)(path.StrokeColor))
+	}
+	if path.Clips != nil {
+		s.remapClips(path.Clips)
+	}
+}
+
+// remapImage 原地重映射图像对象的媒体、遮罩、替代、边框与裁剪资源标识
+// 入参: img 图像对象指针
+func (s *pdfRemapState) remapImage(img *ImageObject) {
+	if img == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenImage[img]; ok {
+			return
+		}
+		if s.seenImage == nil {
+			s.seenImage = make(map[*ImageObject]struct{}, 8)
+		}
+		s.seenImage[img] = struct{}{}
+	}
+	s.remapID(&img.ResourceID)
+	s.remapID(&img.ImageMask)
+	s.remapID(&img.Substitution)
+	s.remapID(&img.DrawParam)
+	if img.Clips != nil {
+		s.remapClips(img.Clips)
+	}
+	if img.Border != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenBorder[img.Border]; ok {
+				skip = true
+			} else {
+				if s.seenBorder == nil {
+					s.seenBorder = make(map[*ImageBorder]struct{}, 4)
+				}
+				s.seenBorder[img.Border] = struct{}{}
+			}
+		}
+		if !skip && img.Border.BorderColor != nil {
+			s.remapColor((*FillColor)(img.Border.BorderColor))
+		}
+	}
+}
+
+// remapComposite 原地重映射复合图形对象的引用、绘制参数与裁剪资源标识
+// 入参: comp 复合图形对象指针
+func (s *pdfRemapState) remapComposite(comp *CompositeObject) {
+	if comp == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenComp[comp]; ok {
+			return
+		}
+		if s.seenComp == nil {
+			s.seenComp = make(map[*CompositeObject]struct{}, 8)
+		}
+		s.seenComp[comp] = struct{}{}
+	}
+	s.remapID(&comp.ResourceID)
+	s.remapID(&comp.DrawParam)
+	if comp.Clips != nil {
+		s.remapClips(comp.Clips)
+	}
+}
+
+// remapPageBlock 递归重映射页块内全部图形对象的资源标识
+// 入参: block 页块指针
+func (s *pdfRemapState) remapPageBlock(block *PageBlock) {
+	if block == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenBlock[block]; ok {
+			return
+		}
+		if s.seenBlock == nil {
+			s.seenBlock = make(map[*PageBlock]struct{}, 8)
+		}
+		s.seenBlock[block] = struct{}{}
+	}
+	for i := range block.Objects {
+		s.remapOne(&block.Objects[i])
+	}
+	for i := range block.TextObject {
+		s.remapText(&block.TextObject[i])
+	}
+	for i := range block.PathObject {
+		s.remapPath(&block.PathObject[i])
+	}
+	for i := range block.ImageObject {
+		s.remapImage(&block.ImageObject[i])
+	}
+	for i := range block.CompositeObject {
+		s.remapComposite(&block.CompositeObject[i])
+	}
+	for i := range block.PageBlock {
+		s.remapPageBlock(&block.PageBlock[i])
+	}
+}
+
+// remapOne 分派重映射单个图形包装对象
+// 入参: obj 图形对象指针
+func (s *pdfRemapState) remapOne(obj *GraphicObject) {
+	switch obj.Type {
+	case "TextObject", "Text":
+		s.remapText(obj.TextObject)
+	case "PathObject", "Path":
+		s.remapPath(obj.PathObject)
+	case "ImageObject":
+		s.remapImage(obj.ImageObject)
+	case "CompositeObject":
+		s.remapComposite(obj.CompositeObject)
+	}
 }
 
 // newBaseVisitor 创建统一携带告警、引用解析与PostScript策略的基础访问器
@@ -3258,10 +3447,14 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 					res.addedMetrics[item.font.ID] = metrics
 				}
 				if item.font.FontFile != "" && len(item.data) != 0 {
+					checksum, ok := workerImporter.workerFontChecksums[item.font.ID]
+					if !ok {
+						checksum = sha256.Sum256(item.data)
+					}
 					if res.addedFontHashes == nil {
 						res.addedFontHashes = make(map[string][32]byte)
 					}
-					res.addedFontHashes[item.font.ID] = sha256.Sum256(item.data)
+					res.addedFontHashes[item.font.ID] = checksum
 				}
 			}
 			if item.image != nil {
@@ -3380,7 +3573,10 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 					return err
 				}
 				if len(res.optimizedImages) != 0 {
-					checksum := sha256.Sum256(resource.data)
+					checksum := meta.checksum
+					if !ok || checksum == ([32]byte{}) {
+						checksum = sha256.Sum256(resource.data)
+					}
 					if opt, ok := res.optimizedImages[checksum]; ok {
 						importer.editor.markOptimizedImageHash(checksum, opt)
 					}
@@ -4581,6 +4777,7 @@ func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot
 		selectedOnly:         mainImporter.selectedOnly,
 		sourcePages:          mainImporter.sourcePages,
 		workerImageChecksums: make(map[string][32]byte),
+		workerFontChecksums:  make(map[string][32]byte),
 		compression:          mainImporter.compression,
 		imageWorkers:         max(1, imgWorkers),
 		sharedImages:         sharedImages,

@@ -459,20 +459,10 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 				maxY = y
 			}
 			items = append(items, gfxgo.GlyphItem{GID: uint32(gid), X: x, Y: y})
-			if needText || allInsideBoundary {
-				var shape Box
-				if needText {
-					var err error
-					shape, err = sfnt.GlyphBounds(gid, size)
-					if err != nil {
-						return directGlyphRun{}, false, err
-					}
-				} else {
-					var ok bool
-					shape, ok = sfnt.fastGlyphBounds(gid, size)
-					if !ok {
-						allInsideBoundary = false
-					}
+			if needText {
+				shape, err := sfnt.GlyphBounds(gid, size)
+				if err != nil {
+					return directGlyphRun{}, false, err
 				}
 				hasShape := shape != (Box{})
 				transform := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d, e: x, f: y}
@@ -487,37 +477,35 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 						allInsideBoundary = false
 					}
 				}
-				if needText {
-					width := float64(sfnt.GlyphAdvance(gid)) * unit
-					bounds := Box{Y: -float64(ascent) * unit, W: width, H: (float64(ascent) + float64(descent)) * unit}
-					if hasShape {
-						bounds = unionTextBox(bounds, shape)
+				width := float64(sfnt.GlyphAdvance(gid)) * unit
+				bounds := Box{Y: -float64(ascent) * unit, W: width, H: (float64(ascent) + float64(descent)) * unit}
+				if hasShape {
+					bounds = unionTextBox(bounds, shape)
+				}
+				var box Box
+				if hasShape {
+					var pathErr error
+					box, pathErr = r.resolveClippedGlyphBoxResolved(geometry, prepared, metrics, gid, size, nil, shape, transform, &rc, &scratchPlaced)
+					if pathErr != nil {
+						return directGlyphRun{}, false, pathErr
 					}
-					var box Box
-					if hasShape {
-						var pathErr error
-						box, pathErr = r.resolveClippedGlyphBoxResolved(geometry, prepared, metrics, gid, size, nil, shape, transform, &rc, &scratchPlaced)
-						if pathErr != nil {
-							return directGlyphRun{}, false, pathErr
-						}
+				}
+				spanStart, spanEnd := i, i+1
+				if spans != nil {
+					spanStart, spanEnd = spans[i][0], spans[i][1]
+				}
+				startIdx, endIdx := textOffset+spanStart, textOffset+spanEnd
+				if runeRemap != nil {
+					maxPos := len(runeRemap) - 1
+					startIdx = runeRemap[min(startIdx, maxPos)]
+					endIdx = runeRemap[min(endIdx, maxPos)]
+				}
+				if startIdx < endIdx {
+					for j := startIdx; j < endIdx && j < len(textRun.Boxes); j++ {
+						textRun.Boxes[j] = unionTextBox(textRun.Boxes[j], box)
 					}
-					spanStart, spanEnd := i, i+1
-					if spans != nil {
-						spanStart, spanEnd = spans[i][0], spans[i][1]
-					}
-					startIdx, endIdx := textOffset+spanStart, textOffset+spanEnd
-					if runeRemap != nil {
-						maxPos := len(runeRemap) - 1
-						startIdx = runeRemap[min(startIdx, maxPos)]
-						endIdx = runeRemap[min(endIdx, maxPos)]
-					}
-					if startIdx < endIdx {
-						for j := startIdx; j < endIdx && j < len(textRun.Boxes); j++ {
-							textRun.Boxes[j] = unionTextBox(textRun.Boxes[j], box)
-						}
-						if err := textRun.addGeometrySpanResolved(geometry, startIdx, endIdx, bounds, transform, &rc); err != nil {
-							return directGlyphRun{}, false, err
-						}
+					if err := textRun.addGeometrySpanResolved(geometry, startIdx, endIdx, bounds, transform, &rc); err != nil {
+						return directGlyphRun{}, false, err
 					}
 				}
 			}
@@ -528,6 +516,58 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 				textOffset += len(runes)
 			} else {
 				textOffset++
+			}
+		}
+	}
+	if !needText && allInsideBoundary && len(items) > 0 {
+		linearGlyph := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d}
+		var boldPad float64
+		if bold {
+			boldPad = size * 0.04
+		}
+		globalShape, hasGlobal := sfnt.fontGlobalBounds(size)
+		var globalBase Box
+		needRefine := true
+		if hasGlobal {
+			if boldPad > 0 {
+				globalShape = Box{X: globalShape.X - boldPad, Y: globalShape.Y - boldPad, W: globalShape.W + 2*boldPad, H: globalShape.H + 2*boldPad}
+			}
+			globalBase = linearGlyph.TransformBox(globalShape)
+			if globalBase.X+minX >= clipRect.X && globalBase.Y+minY >= clipRect.Y && globalBase.X+globalBase.W+maxX <= clipRect.X+clipRect.W && globalBase.Y+globalBase.H+maxY <= clipRect.Y+clipRect.H {
+				needRefine = false
+			}
+		}
+		if needRefine {
+			var releaseBatch func()
+			for _, item := range items {
+				if hasGlobal && globalBase.X+item.X >= clipRect.X && globalBase.Y+item.Y >= clipRect.Y && globalBase.X+globalBase.W+item.X <= clipRect.X+clipRect.W && globalBase.Y+globalBase.H+item.Y <= clipRect.Y+clipRect.H {
+					continue
+				}
+				shape, ok, hit := sfnt.cachedFastGlyphBounds(uint16(item.GID), size)
+				if !hit {
+					if releaseBatch == nil {
+						releaseBatch = sfnt.BeginGlyphBatch()
+					}
+					shape, ok = sfnt.fastGlyphBounds(uint16(item.GID), size)
+				}
+				if !ok {
+					allInsideBoundary = false
+					break
+				}
+				if shape == (Box{}) {
+					continue
+				}
+				if boldPad > 0 {
+					shape = Box{X: shape.X - boldPad, Y: shape.Y - boldPad, W: shape.W + 2*boldPad, H: shape.H + 2*boldPad}
+				}
+				gbox := Matrix{a: glyphMat.a, b: glyphMat.b, c: glyphMat.c, d: glyphMat.d, e: item.X, f: item.Y}.TransformBox(shape)
+				if gbox.X < clipRect.X || gbox.Y < clipRect.Y || gbox.X+gbox.W > clipRect.X+clipRect.W || gbox.Y+gbox.H > clipRect.Y+clipRect.H {
+					allInsideBoundary = false
+					break
+				}
+			}
+			if releaseBatch != nil {
+				releaseBatch()
 			}
 		}
 	}

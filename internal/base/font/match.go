@@ -21,6 +21,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 )
 
 // 字体匹配按精确、部分和模糊匹配排列，零值表示未匹配
@@ -29,10 +32,10 @@ const (
 	MatchExact
 	MatchPartial
 	MatchFuzzy
-	patternMatcherCacheLimit = 512
+	patternMatcherCacheLimit = 4096
 )
 
-// matchRules、fontNameReplacer、knownStyleSuffixes与patternMatcherCache维护字体匹配规则与只读匹配器缓存
+// matchRules、exactRuleIndex、knownStyleSuffixes与patternMatcherCache维护字体匹配规则与无锁匹配器缓存
 var (
 	matchRules = normalizeMatchRules([]matchRule{
 		{
@@ -311,7 +314,7 @@ var (
 			System: "DejaVu Serif",
 		},
 	})
-	fontNameReplacer   = strings.NewReplacer(" ", "", "-", "", "_", "", ",", "", "(", "", ")", "", "（", "", "）", "")
+	exactRuleIndex     = buildExactRuleIndex(matchRules)
 	knownStyleSuffixes = [...]string{
 		"r", "regular", "normal", "roman", "常规",
 		"b", "bd", "bold",
@@ -319,8 +322,8 @@ var (
 		"bi", "bolditalic", "boldoblique", "boldslanted",
 		"italicbold", "obliquebold", "slantedbold",
 	}
-	patternMatcherCacheMu sync.RWMutex
-	patternMatcherCache   = make(map[string]patternMatcher, 128)
+	patternMatcherCache      sync.Map
+	patternMatcherCacheCount atomic.Int64
 )
 
 // candidateFace 共享同一字体文件字面的规范化内部名称及首字节位图
@@ -367,6 +370,7 @@ type FileIndex struct {
 type matchRule struct {
 	Keys            []string
 	Names           []string
+	normNames       []string
 	Files           []string
 	FallbackFiles   []string
 	System          string
@@ -420,13 +424,115 @@ func NormalizeName(name string) string {
 	if ascii {
 		return normalizeASCIIFontName(name)
 	}
-	name = strings.ReplaceAll(name, "\\", "/")
-	name = path.Base(strings.TrimSpace(name))
-	if IsFontFileName(name) {
-		name = strings.TrimSuffix(name, path.Ext(name))
+	return normalizeUnicodeFontName(name)
+}
+
+// normalizeUnicodeFontName 无genericReplacer零或单分配规范化含非ASCII字符的字体名称
+// 入参: name 含非ASCII字符的字体名称
+// 返回: string 规范化后的字体名称
+func normalizeUnicodeFontName(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return "."
 	}
-	name = strings.ToLower(strings.TrimSpace(name))
-	return fontNameReplacer.Replace(name)
+	lastSep := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' || s[i] == '\\' {
+			lastSep = i
+			break
+		}
+	}
+	if lastSep == len(s)-1 {
+		for len(s) > 0 && (s[len(s)-1] == '/' || s[len(s)-1] == '\\') {
+			s = s[:len(s)-1]
+		}
+		if len(s) == 0 {
+			return "/"
+		}
+		lastSep = -1
+		for i := len(s) - 1; i >= 0; i-- {
+			if s[i] == '/' || s[i] == '\\' {
+				lastSep = i
+				break
+			}
+		}
+	}
+	if lastSep >= 0 {
+		s = s[lastSep+1:]
+	}
+	if IsFontFileName(s) {
+		s = s[:len(s)-4]
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	clean := true
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if (b >= 'A' && b <= 'Z') || b == ' ' || b == '-' || b == '_' || b == ',' || b == '(' || b == ')' {
+				clean = false
+				break
+			}
+			i++
+			continue
+		}
+		if b >= 0xE4 && b <= 0xE9 && i+2 < len(s) {
+			i += 3
+			continue
+		}
+		if b == 0xEF && i+2 < len(s) && s[i+1] == 0xBC && (s[i+2] == 0x88 || s[i+2] == 0x89) {
+			clean = false
+			break
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if unicode.ToLower(r) != r {
+			clean = false
+			break
+		}
+		i += sz
+	}
+	if clean {
+		return s
+	}
+	var stackBuf [128]byte
+	var dst []byte
+	if len(s) <= len(stackBuf) {
+		dst = stackBuf[:0]
+	} else {
+		dst = make([]byte, 0, len(s))
+	}
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b == ' ' || b == '-' || b == '_' || b == ',' || b == '(' || b == ')' {
+				i++
+				continue
+			}
+			dst = append(dst, asciiLower(b))
+			i++
+			continue
+		}
+		if b >= 0xE4 && b <= 0xE9 && i+2 < len(s) {
+			dst = append(dst, s[i], s[i+1], s[i+2])
+			i += 3
+			continue
+		}
+		if b == 0xEF && i+2 < len(s) && s[i+1] == 0xBC && (s[i+2] == 0x88 || s[i+2] == 0x89) {
+			i += 3
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		lr := unicode.ToLower(r)
+		if lr == r {
+			dst = append(dst, s[i:i+sz]...)
+		} else {
+			dst = utf8.AppendRune(dst, lr)
+		}
+		i += sz
+	}
+	return string(dst)
 }
 
 // SplitNameStyle 从字体名称提取基础家族名称与粗斜体样式，兼容逗号分隔与Oblique/Slanted命名
@@ -1152,23 +1258,21 @@ func matchFileCandidatesWithFallback(candidates []FileCandidate, index *FileInde
 	return matches
 }
 
-// cachedPatternMatcher 从进程级只读缓存获取预构建的字体文件匹配器
+// cachedPatternMatcher 从进程级无锁缓存获取预构建的字体文件匹配器
 // 入参: pattern 匹配模式
 // 返回: patternMatcher 预构建匹配器副本
 func cachedPatternMatcher(pattern string) patternMatcher {
-	patternMatcherCacheMu.RLock()
-	cached, ok := patternMatcherCache[pattern]
-	patternMatcherCacheMu.RUnlock()
-	if ok {
-		return cached
+	if v, ok := patternMatcherCache.Load(pattern); ok {
+		return v.(patternMatcher)
 	}
 	matcher := newPatternMatcher(pattern)
-	patternMatcherCacheMu.Lock()
-	if len(patternMatcherCache) >= patternMatcherCacheLimit {
-		clear(patternMatcherCache)
+	if patternMatcherCacheCount.Load() >= patternMatcherCacheLimit {
+		patternMatcherCache.Clear()
+		patternMatcherCacheCount.Store(0)
 	}
-	patternMatcherCache[pattern] = matcher
-	patternMatcherCacheMu.Unlock()
+	if _, loaded := patternMatcherCache.LoadOrStore(pattern, matcher); !loaded {
+		patternMatcherCacheCount.Add(1)
+	}
 	return matcher
 }
 
@@ -1184,12 +1288,13 @@ func newPatternMatcher(pattern string) patternMatcher {
 	if matcher.stem != "" {
 		setFirstByteBit(&matcher.stemFirst, matcher.stem)
 		matcher.stemMask = strCharMask(matcher.stem)
-		for _, alias := range ExactCandidateNames(matcher.stem) {
-			alias = NormalizeName(alias)
-			if alias != "" && alias != matcher.stem && !slices.Contains(matcher.aliases, alias) {
-				matcher.aliases = append(matcher.aliases, alias)
-				matcher.aliasMasks = append(matcher.aliasMasks, strCharMask(alias))
-				setFirstByteBit(&matcher.stemFirst, alias)
+		for _, ruleIdx := range exactRuleIndex[matcher.stem] {
+			for _, alias := range matchRules[ruleIdx].normNames {
+				if alias != "" && alias != matcher.stem && !slices.Contains(matcher.aliases, alias) {
+					matcher.aliases = append(matcher.aliases, alias)
+					matcher.aliasMasks = append(matcher.aliasMasks, strCharMask(alias))
+					setFirstByteBit(&matcher.stemFirst, alias)
+				}
 			}
 		}
 	}
@@ -1210,7 +1315,7 @@ func newPatternMatcher(pattern string) patternMatcher {
 	return matcher
 }
 
-// normalizeMatchRules 预处理固定字体规则的匹配名称，保留候选名称及顺序
+// normalizeMatchRules 预处理固定字体规则的匹配名称与归一化候选名称，保留候选名称及顺序
 // 入参: rules 字体匹配规则
 // 返回: []matchRule 预处理后的规则
 func normalizeMatchRules(rules []matchRule) []matchRule {
@@ -1224,8 +1329,31 @@ func normalizeMatchRules(rules []matchRule) []matchRule {
 				rule.Keys = append(rule.Keys, key)
 			}
 		}
+		normNames := make([]string, 0, len(rule.Names)+1)
+		if sys := NormalizeName(rule.System); sys != "" {
+			normNames = append(normNames, sys)
+		}
+		for _, item := range rule.Names {
+			if norm := NormalizeName(item); norm != "" && !slices.Contains(normNames, norm) {
+				normNames = append(normNames, norm)
+			}
+		}
+		rule.normNames = normNames
 	}
 	return rules
+}
+
+// buildExactRuleIndex 构建规范键到匹配规则下标的只读倒排索引，供精确别名O(1)查询
+// 入参: rules 预处理后的字体匹配规则
+// 返回: map[string][]int 键到规则下标列表映射
+func buildExactRuleIndex(rules []matchRule) map[string][]int {
+	index := make(map[string][]int, len(rules)*6)
+	for i := range rules {
+		for _, key := range rules[i].Keys {
+			index[key] = append(index[key], i)
+		}
+	}
+	return index
 }
 
 // qualifiedNames 获取保留名称后缀的字体候选

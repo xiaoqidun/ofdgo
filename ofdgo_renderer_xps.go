@@ -84,6 +84,7 @@ type xpsStreamSession struct {
 	fontShards  [xpsStreamShardCount]xpsFontShard
 	imageShards [xpsStreamShardCount]xpsImageShard
 	pngEncoder  *gfxgo.PNGEncoder
+	pageWorkers int
 	pageAnchors map[int][]xpsPageAnchor
 	anchorSeen  map[string]bool
 	errVal      atomic.Pointer[error]
@@ -143,9 +144,10 @@ type xpsExportImage struct {
 	viewboxH float64
 }
 
-// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML、批注、只读解析内容与延迟链接标记，供渲染阶段复用以消除重复解压
+// xpsPreloadedPage 保存在链接预扫阶段已读取的页面原始XML、释放回调、批注、只读解析内容与延迟链接标记，供渲染阶段复用以消除重复解压
 type xpsPreloadedPage struct {
 	raw              []byte
+	rawRelease       func()
 	content          *PageContent
 	annots           []Annotation
 	annotsLoaded     bool
@@ -374,44 +376,44 @@ func xpsAnnotationsGotoDests(annots []Annotation, bookmarks map[string]Dest) ([]
 	return dests, hasActions, false
 }
 
-// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回已读取原始XML字节、批注及内存源标记
+// xpsProbePageLinks 判定未预加载页面是否含动作或页内Goto跳转，同时返回池化读取的原始XML字节、释放回调、批注及内存源标记
 // 入参: ctx 取消Context, r 渲染器, source 页面描述, checkTplAct 模板是否含动作, checkTplGoto 模板是否含Goto, checkCompAct 复合图元是否含动作, checkCompGoto 复合图元是否含Goto
-// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, bool 原始字节是否已在内存映射中, []Annotation 已加载批注, bool 是否已加载批注, error 注释读取或取消错误
-func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, bool, []Annotation, bool, error) {
+// 返回: bool 是否可能含动作, bool 是否可能含Goto跳转, []byte 已解压原始XML字节, func() 字节缓冲释放回调, bool 原始字节是否已在内存映射中, []Annotation 已加载批注, bool 是否已加载批注, error 注释读取或取消错误
+func xpsProbePageLinks(ctx context.Context, r *Renderer, source Page, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto bool) (bool, bool, []byte, func(), bool, []Annotation, bool, error) {
 	if r.reader == nil || source.BaseLoc == "" || source.ID == "" {
-		return true, true, nil, false, nil, false, nil
+		return true, true, nil, nil, false, nil, false, nil
 	}
 	if r.reader.pageReady != nil && !r.reader.pageReady[source.ID] {
-		return true, true, nil, false, nil, false, nil
+		return true, true, nil, nil, false, nil, false, nil
 	}
 	fullPath := r.reader.ResPath(source.BaseLoc)
 	cleanPath := r.reader.resolvePackagePath(fullPath)
 	_, inMem := r.reader.files[cleanPath]
 	if r.reader.memPages != nil && !inMem && r.reader.memPages[cleanPath] != nil {
-		return true, true, nil, false, nil, false, nil
+		return true, true, nil, nil, false, nil, false, nil
 	}
 	var loadedAnnots []Annotation
 	annotsLoaded := false
 	if r.renderAnnotations && readerMayHavePageAnnotations(r.reader, source.ID) {
 		annots, err := r.reader.pageAnnotationsContext(ctx, source.ID)
 		if err != nil {
-			return false, false, nil, false, nil, false, err
+			return false, false, nil, nil, false, nil, false, err
 		}
 		loadedAnnots = annots
 		annotsLoaded = true
 	}
-	raw, err := r.reader.readFileViewContext(ctx, fullPath)
+	raw, release, err := r.reader.readFileViewPooledContext(ctx, fullPath)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, false, nil, false, nil, false, ctx.Err()
+			return false, false, nil, nil, false, nil, false, ctx.Err()
 		}
-		return true, true, nil, false, loadedAnnots, annotsLoaded, nil
+		return true, true, nil, nil, false, loadedAnnots, annotsLoaded, nil
 	}
 	hasActions, hasGoto := xpsRawXMLActionFlags(raw, checkTplAct, checkTplGoto, checkCompAct, checkCompGoto)
-	return hasActions, hasGoto, raw, inMem, loadedAnnots, annotsLoaded, nil
+	return hasActions, hasGoto, raw, release, inMem, loadedAnnots, annotsLoaded, nil
 }
 
-// xpsScanRawGotoDests 轻量跳扫原始页面XML中的Actions块并提取CLICK事件Goto目标，免整页反序列化图元
+// xpsScanRawGotoDests 轻量扫描原始页面XML中的Actions块并提取可见图元的CLICK事件Goto目标，支持Template与Visible免整页反序列化
 // 入参: raw 页面原始XML字节, bookmarks 文档命名书签映射
 // 返回: []Dest 页面内Goto跳转目标列表, bool 是否安全命中轻量扫描路径
 func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
@@ -427,7 +429,7 @@ func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
 	if bytes.Contains(raw, []byte("<!--")) || bytes.Contains(raw, []byte("<![CDATA[")) || bytes.Contains(raw, []byte("<!ENTITY")) {
 		return nil, false
 	}
-	if bytes.Contains(raw, []byte("CompositeObject")) || bytes.Contains(raw, []byte("Template")) || bytes.Contains(raw, []byte("PageRes")) || bytes.Contains(raw, []byte("Visible")) {
+	if bytes.Contains(raw, []byte("CompositeObject")) && bytes.Contains(raw, []byte("PageRes")) {
 		return nil, false
 	}
 	s := fastXMLScannerPool.Get().(*fastXMLScanner)
@@ -462,6 +464,9 @@ func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
 	}
 	if bytes.Contains(raw[s.pos:], []byte("xmlns")) {
 		return nil, false
+	}
+	if bytes.Contains(raw[s.pos:], []byte("Visible")) {
+		return xpsScanRawGotoDestsVisible(s, raw, bookmarks)
 	}
 	var dests []Dest
 	var actions []Action
@@ -518,6 +523,187 @@ func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
 			}
 		}
 		cur = s.pos
+	}
+	return dests, true
+}
+
+// xpsScanRawGotoDestsVisible 单趟无反射状态机跟踪祖先Visible状态并提取可见Actions块中的CLICK事件Goto目标
+// 入参: s 已定位至Page根元素之后的快速XML扫描器, raw 页面原始XML字节, bookmarks 文档命名书签映射
+// 返回: []Dest 可见Goto跳转目标列表, bool 是否安全命中轻量扫描路径
+func xpsScanRawGotoDestsVisible(s *fastXMLScanner, raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
+	var dests []Dest
+	var actions []Action
+	var hiddenStack [64]bool
+	depth := 1
+	hiddenDepth := 0
+	n := len(raw)
+	cur := s.pos
+	for cur < n {
+		rel := bytes.IndexByte(raw[cur:], '<')
+		if rel < 0 {
+			break
+		}
+		tagStart := cur + rel
+		if tagStart+1 >= n {
+			return nil, false
+		}
+		next := raw[tagStart+1]
+		if next == '?' {
+			end := bytes.Index(raw[tagStart+2:], []byte("?>"))
+			if end < 0 {
+				return nil, false
+			}
+			cur = tagStart + 2 + end + 2
+			continue
+		}
+		if next == '!' {
+			return nil, false
+		}
+		if next == '/' {
+			end := bytes.IndexByte(raw[tagStart+2:], '>')
+			if end < 0 {
+				return nil, false
+			}
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+			if depth > 0 && hiddenStack[depth] {
+				hiddenDepth--
+				hiddenStack[depth] = false
+			}
+			cur = tagStart + 2 + end + 1
+			if depth == 0 {
+				break
+			}
+			continue
+		}
+		pos := tagStart + 1
+		nameStart := pos
+		colon := -1
+		for pos < n && !isXMLByteSpace(raw[pos]) && raw[pos] != '>' && raw[pos] != '/' {
+			b := raw[pos]
+			if b == '<' || b == '"' || b == '\'' || b == '=' {
+				return nil, false
+			}
+			if b == ':' {
+				colon = pos
+			}
+			pos++
+		}
+		if pos == nameStart {
+			return nil, false
+		}
+		local := raw[nameStart:pos]
+		if colon >= 0 {
+			local = raw[colon+1 : pos]
+		}
+		if len(local) == 7 && string(local) == "Actions" {
+			s.pos = tagStart + 1
+			tag, tagOK := s.parseStartTag(tagStart)
+			if !tagOK || s.failed {
+				return nil, false
+			}
+			actions = actions[:0]
+			if !s.decodeActions(tag, &actions) || s.failed {
+				return nil, false
+			}
+			if hiddenDepth == 0 {
+				for _, act := range actions {
+					if act.Event == "CLICK" && act.Goto != nil {
+						if dest := gotoDest(act.Goto, bookmarks); dest != nil && dest.PageID != "" {
+							dests = append(dests, *dest)
+						}
+					}
+				}
+			}
+			cur = s.pos
+			continue
+		}
+		selfClose := false
+		isHidden := false
+		for {
+			for pos < n && isXMLByteSpace(raw[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return nil, false
+			}
+			if raw[pos] == '>' {
+				pos++
+				break
+			}
+			if raw[pos] == '/' {
+				if pos+1 >= n || raw[pos+1] != '>' {
+					return nil, false
+				}
+				selfClose = true
+				pos += 2
+				break
+			}
+			aStart := pos
+			aColon := -1
+			for pos < n && !isXMLByteSpace(raw[pos]) && raw[pos] != '=' {
+				b := raw[pos]
+				if b == '<' || b == '>' || b == '/' || b == '"' || b == '\'' {
+					return nil, false
+				}
+				if b == ':' {
+					aColon = pos
+				}
+				pos++
+			}
+			if pos == aStart {
+				return nil, false
+			}
+			aLocal := raw[aStart:pos]
+			if aColon >= 0 {
+				aLocal = raw[aColon+1 : pos]
+			}
+			for pos < n && isXMLByteSpace(raw[pos]) {
+				pos++
+			}
+			if pos >= n || raw[pos] != '=' {
+				return nil, false
+			}
+			pos++
+			for pos < n && isXMLByteSpace(raw[pos]) {
+				pos++
+			}
+			if pos >= n || (raw[pos] != '"' && raw[pos] != '\'') {
+				return nil, false
+			}
+			quote := raw[pos]
+			pos++
+			valStart := pos
+			endQ := bytes.IndexByte(raw[pos:], quote)
+			if endQ < 0 {
+				return nil, false
+			}
+			aVal := raw[valStart : valStart+endQ]
+			pos += endQ + 1
+			if len(aLocal) == 7 && string(aLocal) == "Visible" {
+				if string(aVal) == "false" {
+					isHidden = true
+				} else if string(aVal) != "true" {
+					return nil, false
+				}
+			}
+		}
+		if !selfClose {
+			if depth >= len(hiddenStack) {
+				return nil, false
+			}
+			hiddenStack[depth] = isHidden
+			if isHidden {
+				hiddenDepth++
+			}
+			depth++
+		}
+		cur = pos
+	}
+	if depth != 0 {
+		return nil, false
 	}
 	return dests, true
 }
@@ -1003,9 +1189,10 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 	if len(pages) > 1 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
 		w := conversionWorkers(r.runtime().context(ctx))
 		if w > 1 {
-			workers = min(len(pages), min(w, 8))
+			workers = min(len(pages), w)
 		}
 	}
+	s.pageWorkers = workers
 	if r.reader != nil {
 		if r.renderAnnotations {
 			if _, docErr := r.reader.docContext(ctx); docErr == nil {
@@ -1043,12 +1230,22 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 		if len(forkedRenderers) == 0 {
 			workers = 1
+			s.pageWorkers = 1
 		}
 	}
 	s.pageAnchors = make(map[int][]xpsPageAnchor)
 	s.anchorSeen = make(map[string]bool)
 	var cachedLinks map[int][]PageLink
 	var preloaded []xpsPreloadedPage
+	defer func() {
+		for i := range preloaded {
+			if preloaded[i].rawRelease != nil {
+				preloaded[i].rawRelease()
+				preloaded[i].rawRelease = nil
+				preloaded[i].raw = nil
+			}
+		}
+	}()
 	if !r.printing {
 		cachedLinks, preloaded, err = s.collectNavigationAnchors(ctx, r, docIdx, pages, pageIDToIndex, forkedRenderers)
 		if err != nil {
@@ -1074,6 +1271,10 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 				content = preloaded[idx].content
 			} else if len(preloaded[idx].raw) > 0 && pageRenderer.reader != nil {
 				content, err = xpsDecodePageFromRaw(pageCtx, pageRenderer.reader, pageCopy.Source, preloaded[idx].raw)
+				if preloaded[idx].rawRelease != nil {
+					preloaded[idx].rawRelease()
+					preloaded[idx].rawRelease = nil
+				}
 				preloaded[idx].raw = nil
 			}
 		}
@@ -1161,6 +1362,9 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		pageParts[i] = pagePart
 		pages[i].Content = nil
 		if i < len(preloaded) {
+			if preloaded[i].rawRelease != nil {
+				preloaded[i].rawRelease()
+			}
 			preloaded[i] = xpsPreloadedPage{}
 		}
 		if progress != nil {
@@ -1183,7 +1387,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 	} else {
 		workerCtx, cancelWorkers := context.WithCancel(ctx)
-		window := min(len(pages), len(forkedRenderers)*2)
+		window := min(len(pages), max(len(forkedRenderers)+4, min(len(forkedRenderers)*2, 32)))
 		jobs := make(chan int, window)
 		slots := make([]chan xpsCompiledPage, window)
 		for k := range window {
@@ -1353,11 +1557,22 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 			}
 		}
 	}
-	const preloadBudget int64 = 64 << 20
+	const preloadBudget int64 = 192 << 20
+	const contentBudget int64 = 48 << 20
 	preloaded := make([]xpsPreloadedPage, len(pages))
+	releasePreloaded := func() {
+		for i := range preloaded {
+			if preloaded[i].rawRelease != nil {
+				preloaded[i].rawRelease()
+				preloaded[i].rawRelease = nil
+				preloaded[i].raw = nil
+			}
+		}
+	}
 	perPageLinks := make([][]PageLink, len(pages))
 	perPageDests := make([][]Dest, len(pages))
 	var preloadUsed atomic.Int64
+	var contentUsed atomic.Int64
 	tryReserve := func(size int64) bool {
 		if size <= 0 {
 			return false
@@ -1368,18 +1583,39 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 		preloadUsed.Add(-size)
 		return false
 	}
+	tryReserveContent := func(size int64) bool {
+		if size <= 0 {
+			return false
+		}
+		if contentUsed.Add(size) > contentBudget {
+			contentUsed.Add(-size)
+			return false
+		}
+		if tryReserve(size) {
+			return true
+		}
+		contentUsed.Add(-size)
+		return false
+	}
 	scanOne := func(scanCtx context.Context, scanRenderer *Renderer, i int) error {
 		if err := scanCtx.Err(); err != nil {
 			return err
 		}
 		var raw []byte
+		var rawRelease func()
+		defer func() {
+			if rawRelease != nil {
+				rawRelease()
+			}
+		}()
 		inMem := false
 		if pages[i].Content == nil && scanRenderer.reader != nil {
-			hasActions, hasGoto, rawBytes, rawInMem, loadedAnnots, annotsLoaded, probeErr := xpsProbePageLinks(scanCtx, scanRenderer, pages[i].Source, anyTplAct, anyTplGoto, anyCompAct, anyCompGoto)
+			hasActions, hasGoto, rawBytes, releaseFn, rawInMem, loadedAnnots, annotsLoaded, probeErr := xpsProbePageLinks(scanCtx, scanRenderer, pages[i].Source, anyTplAct, anyTplGoto, anyCompAct, anyCompGoto)
 			if probeErr != nil {
 				return probeErr
 			}
 			raw = rawBytes
+			rawRelease = releaseFn
 			inMem = rawInMem
 			if annotsLoaded {
 				preloaded[i].annots = loadedAnnots
@@ -1401,6 +1637,8 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 					}
 					if !inMem && len(raw) > 0 && tryReserve(int64(len(raw))) {
 						preloaded[i].raw = raw
+						preloaded[i].rawRelease = rawRelease
+						rawRelease = nil
 					}
 					if hasActions {
 						preloaded[i].needCompileLinks = true
@@ -1417,6 +1655,8 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 						}
 						if !inMem && tryReserve(int64(len(raw))) {
 							preloaded[i].raw = raw
+							preloaded[i].rawRelease = rawRelease
+							rawRelease = nil
 						}
 						preloaded[i].needCompileLinks = true
 						return nil
@@ -1444,10 +1684,12 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 		}
 		if pages[i].Content == nil {
 			est := int64(max(4096, len(raw)*8))
-			if tryReserve(est) {
+			if tryReserveContent(est) {
 				preloaded[i].content = content
 			} else if !inMem && len(raw) > 0 && tryReserve(int64(len(raw))) {
 				preloaded[i].raw = raw
+				preloaded[i].rawRelease = rawRelease
+				rawRelease = nil
 			}
 		}
 		links, err := scanRenderer.PageLinksContext(scanCtx, content)
@@ -1485,14 +1727,17 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 		}
 		wg.Wait()
 		if errPtr := firstErr.Load(); errPtr != nil {
+			releasePreloaded()
 			return nil, nil, *errPtr
 		}
 		if err := ctx.Err(); err != nil {
+			releasePreloaded()
 			return nil, nil, err
 		}
 	} else {
 		for i := range pages {
 			if err := scanOne(ctx, r, i); err != nil {
+				releasePreloaded()
 				return nil, nil, err
 			}
 		}
@@ -1835,7 +2080,12 @@ func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xps
 	if s.compression.Mode == CompressionLossless {
 		level = 6
 	}
-	if err := gfxgo.EncodePNGContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: level, Workers: 1, Encoder: s.pngEncoder, KnownOpaque: opaque}); err != nil {
+	totalWorkers := conversionWorkers(ctx)
+	pngWorkers := max(1, totalWorkers/max(1, s.pageWorkers))
+	if pngWorkers == 1 && b.Dx()*b.Dy() >= 512*512 {
+		pngWorkers = min(4, totalWorkers)
+	}
+	if err := gfxgo.EncodePNGContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: level, Workers: pngWorkers, Encoder: s.pngEncoder, KnownOpaque: opaque}); err != nil {
 		return xpsExportImage{}, err
 	}
 	return s.addRawImage(ctx, buf.Bytes(), fw, fh)

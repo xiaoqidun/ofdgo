@@ -1096,10 +1096,10 @@ export class CanvasEditor {
 					this.options.onTextAutoWidth(item);
 					return;
 				}
-				this.options.onEdit(item, (canEditObject(item, "children") || item.type === "TableObject") ? pagePoint(event.clientX, event.clientY, item.surface.getBoundingClientRect(), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
+				this.options.onEdit(item, (canEditObject(item, "children") || item.type === "TableObject") ? pagePoint(event.clientX, event.clientY, this.getSurfaceRect(item.surface), item.page, this.options.rotation()) : null, event.ctrlKey || event.metaKey);
 			}
 		});
-		viewer.addEventListener("scroll", () => { this.invalidateRects(); this.scroll(); });
+		viewer.addEventListener("scroll", () => { this.invalidateRects(); this.scroll(); }, { passive: true });
 		window.addEventListener("blur", () => { this.cancel(); this.commitNudge(); });
 		window.addEventListener("resize", () => { this.invalidateRects(); this.cancel(); });
 		this.resizeObserver = null;
@@ -1222,7 +1222,7 @@ export class CanvasEditor {
 	}
 
 	shouldKeepVirtualNode(item) {
-		return Boolean(item && (item.note || item === this.hovered || this.isSelectedItem(item) && this.selectedSet.size <= VIRTUAL_EDIT_THRESHOLD || this.drag?.erased?.has(item)
+		return Boolean(item && (item.note || item === this.hovered || this.isSelectedItem(item) && this.selectedSet.size <= VIRTUAL_EDIT_THRESHOLD || this.drag?.item === item || this.drag?.erased?.has(item)
 			|| this.parentItems.has(item) || this.input?.item === item || this.crop?.item === item));
 	}
 
@@ -1506,8 +1506,8 @@ export class CanvasEditor {
 			ranked[i] = { object, order: order ?? 0, index: i };
 		}
 		ranked.sort((a, b) => a.order - b.order || a.index - b.index);
-		const virtual = ranked.length > VIRTUAL_EDIT_THRESHOLD;
-		layer.dataset.virtual = virtual ? "1" : "";
+		const virtual = true;
+		layer.dataset.virtual = "1";
 		const seenIds = new Set();
 		const mountedNodes = [];
 		const byId = new Map();
@@ -2415,7 +2415,7 @@ export class CanvasEditor {
 				const surface = event.target.closest(".page-surface");
 				const page = this.pages.get(surface);
 				const point = target?.type === "TableObject" && target.surface
-					? pagePoint(event.clientX, event.clientY, target.surface.getBoundingClientRect(), target.page, this.options.rotation())
+					? pagePoint(event.clientX, event.clientY, this.getSurfaceRect(target.surface), target.page, this.options.rotation())
 					: null;
 				if (this.input.composing) {
 					this.input.pendingSelectTarget = { target, index: page?.index, point };
@@ -2442,7 +2442,7 @@ export class CanvasEditor {
 			event.preventDefault();
 			this.focus();
 			const { item, box } = this.crop;
-			const rect = item.surface.getBoundingClientRect(), rotation = this.options.rotation();
+			const rect = this.getSurfaceRect(item.surface), rotation = this.options.rotation();
 			this.drag = { crop: true, box: { ...box }, pointerID: event.pointerId, corner: resizeCorner(this.crop.node, event),
 				page: item.page, surface: item.surface, rect, rotation, ...viewerMetrics,
 				origin: pagePoint(event.clientX, event.clientY, rect, item.page, rotation),
@@ -2492,7 +2492,7 @@ export class CanvasEditor {
 		}
 		if (corner === "rotate") {
 			if (!canRotateObject(item)) return;
-			const rect = item.surface.getBoundingClientRect(), rotation = this.options.rotation();
+			const rect = this.getSurfaceRect(item.surface), rotation = this.options.rotation();
 			const center = rotationCenter(item);
 			const from = pagePoint(event.clientX, event.clientY, rect, item.page, rotation);
 			const startAngle = Math.atan2(from.y - center.y, from.x - center.x) * 180 / Math.PI;
@@ -2506,7 +2506,7 @@ export class CanvasEditor {
 		if (!canEditObject(item, "move")) return;
 		this.drag = {
 			item, pointerID: event.pointerId, corner,
-			rect: item.surface.getBoundingClientRect(), rotation: this.options.rotation(),
+			rect: this.getSurfaceRect(item.surface), rotation: this.options.rotation(),
 			...viewerMetrics,
 			clientX: event.clientX, clientY: event.clientY,
 			tableClickSelect: Boolean(wasSelected && !item.items && item.type === "TableObject" && !corner && !anchorHit),

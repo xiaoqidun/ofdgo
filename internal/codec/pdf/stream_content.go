@@ -15,9 +15,9 @@
 package pdf
 
 import (
-	"bytes"
 	"cmp"
 	"image/color"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -28,6 +28,26 @@ import (
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/unicode/norm"
 )
+
+// SimplePathVerb 标识零中间分配PDF路径快路的操作段类型
+const (
+	SimplePathMove uint8 = iota
+	SimplePathLine
+	SimplePathQuad
+	SimplePathCubic
+	SimplePathClose
+)
+
+// defaultPDFDashes 保存PDF页面默认无虚线状态只读切片，避免每页重复分配
+var defaultPDFDashes = []float64{0}
+
+// SimplePathSeg 保存已变换到PDF毫米坐标的单条路径段，供ContentBuilder直接流式写出
+type SimplePathSeg struct {
+	Verb   uint8
+	X0, Y0 float64
+	X1, Y1 float64
+	X2, Y2 float64
+}
 
 // ContentResourceSink 为内容流构建器提供线程安全的全局PDF资源登记回调
 type ContentResourceSink interface {
@@ -159,11 +179,10 @@ func newContentBuilder(sink ContentResourceSink, state contentGState) *ContentBu
 	return b
 }
 
-// NewContentBuilder 创建页面内容流构建器并按ISO 32000-1页面默认值初始化图形状态
-// 入参: sink 全局资源登记回调
-// 返回: *ContentBuilder 内容流构建器
-func NewContentBuilder(sink ContentResourceSink) *ContentBuilder {
-	return newContentBuilder(sink, contentGState{
+// defaultPageGState 返回ISO 32000-1页面默认图形状态
+// 返回: contentGState 页面默认图形状态
+func defaultPageGState() contentGState {
+	return contentGState{
 		alpha:          255,
 		alphaValid:     true,
 		fillColor:      color.RGBA{A: 255},
@@ -174,10 +193,17 @@ func NewContentBuilder(sink ContentResourceSink) *ContentBuilder {
 		lineCap:        0,
 		lineJoin:       0,
 		miterLimit:     10,
-		dashes:         []float64{0},
+		dashes:         defaultPDFDashes,
 		textPos:        gfxgo.Identity(),
 		textRenderMode: 0,
-	})
+	}
+}
+
+// NewContentBuilder 创建页面内容流构建器并按ISO 32000-1页面默认值初始化图形状态
+// 入参: sink 全局资源登记回调
+// 返回: *ContentBuilder 内容流构建器
+func NewContentBuilder(sink ContentResourceSink) *ContentBuilder {
+	return newContentBuilder(sink, defaultPageGState())
 }
 
 // NewFormContentBuilder 创建Form XObject内容流构建器，不假设继承自调用点的图形状态为默认值
@@ -372,6 +398,64 @@ func appendTransformedPathPDF(dst []byte, path gfxgo.Path, m gfxgo.Matrix, strip
 	return dst, lastClosed
 }
 
+// simplePathAxisRect 识别已变换简单路径段是否为单一轴对齐矩形以启用紧凑re操作符
+// 入参: segs PDF毫米坐标路径段, requireClosed 是否要求显式闭合
+// 返回: gfxgo.Rect 矩形范围, bool 是否为单一轴对齐矩形
+func simplePathAxisRect(segs []SimplePathSeg, requireClosed bool) (gfxgo.Rect, bool) {
+	if len(segs) < 4 || len(segs) > 6 {
+		return gfxgo.Rect{}, false
+	}
+	var pts [5]gfxgo.Point
+	n := 0
+	closed := false
+	for _, seg := range segs {
+		switch seg.Verb {
+		case SimplePathMove:
+			if n != 0 {
+				return gfxgo.Rect{}, false
+			}
+			pts[0] = gfxgo.Pt(seg.X0, seg.Y0)
+			n = 1
+		case SimplePathLine:
+			if closed || n == 0 || n >= 5 {
+				return gfxgo.Rect{}, false
+			}
+			pts[n] = gfxgo.Pt(seg.X0, seg.Y0)
+			n++
+		case SimplePathClose:
+			if closed {
+				return gfxgo.Rect{}, false
+			}
+			closed = true
+		default:
+			return gfxgo.Rect{}, false
+		}
+	}
+	if n == 5 {
+		if pts[4].Dist(pts[0]) > 1e-6 {
+			return gfxgo.Rect{}, false
+		}
+		n = 4
+	}
+	if n != 4 || (requireClosed && !closed) {
+		return gfxgo.Rect{}, false
+	}
+	a, b, c, d := pts[0], pts[1], pts[2], pts[3]
+	const eps = 1e-6
+	eq := func(u, v float64) bool { return math.Abs(u-v) <= eps }
+	axisAligned := (eq(a.Y, b.Y) && eq(b.X, c.X) && eq(c.Y, d.Y) && eq(d.X, a.X)) ||
+		(eq(a.X, b.X) && eq(b.Y, c.Y) && eq(c.X, d.X) && eq(d.Y, a.Y))
+	if !axisAligned {
+		return gfxgo.Rect{}, false
+	}
+	x0, x1 := min(a.X, c.X), max(a.X, c.X)
+	y0, y1 := min(a.Y, c.Y), max(a.Y, c.Y)
+	if x1 <= x0 || y1 <= y0 {
+		return gfxgo.Rect{}, false
+	}
+	return gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}, true
+}
+
 // Dictionary 将资源集合转换为标准PDF Resources字典
 // 返回: pdfgo.Dictionary 资源字典
 func (r *ContentResources) Dictionary() pdfgo.Dictionary {
@@ -407,32 +491,106 @@ func (r *ContentResources) Dictionary() pdfgo.Dictionary {
 	return dict
 }
 
-// Key 生成确定性资源签名，用于跨页共享完全相同的Resources间接对象
-// 返回: string 资源签名字符串
-func (r *ContentResources) Key() string {
-	var buf bytes.Buffer
-	writeMap := func(tag byte, m map[pdfgo.Name]pdfgo.Reference) {
+// Reset 清空资源集合并保留底层映射容量供跨页复用
+func (r *ContentResources) Reset() {
+	clear(r.Fonts)
+	clear(r.XObjects)
+	clear(r.ExtGStates)
+	clear(r.Patterns)
+}
+
+// Clone 复制当前引用的非空资源子表，供异步写出与页面复用隔离
+// 返回: *ContentResources 独立资源副本
+func (r *ContentResources) Clone() *ContentResources {
+	out := &ContentResources{}
+	if len(r.Fonts) > 0 {
+		out.Fonts = maps.Clone(r.Fonts)
+	}
+	if len(r.XObjects) > 0 {
+		out.XObjects = maps.Clone(r.XObjects)
+	}
+	if len(r.ExtGStates) > 0 {
+		out.ExtGStates = maps.Clone(r.ExtGStates)
+	}
+	if len(r.Patterns) > 0 {
+		out.Patterns = maps.Clone(r.Patterns)
+	}
+	return out
+}
+
+// AppendKey 零分配将确定性资源签名追加到目标切片，复用调用方排序缓冲
+// 入参: dst 目标字节切片, sortScratch 可选排序复用切片指针
+// 返回: []byte 追加签名后的切片
+func (r *ContentResources) AppendKey(dst []byte, sortScratch *[]pdfgo.Name) []byte {
+	var stackKeys [16]pdfgo.Name
+	appendMap := func(tag byte, m map[pdfgo.Name]pdfgo.Reference) {
 		if len(m) == 0 {
 			return
 		}
-		buf.WriteByte(tag)
-		keys := make([]pdfgo.Name, 0, len(m))
+		dst = append(dst, tag)
+		if len(m) == 1 {
+			for k, v := range m {
+				dst = append(dst, k...)
+				dst = append(dst, '=')
+				dst = strconv.AppendInt(dst, v.Number, 10)
+				dst = append(dst, ';')
+			}
+			return
+		}
+		var keys []pdfgo.Name
+		if sortScratch != nil {
+			keys = (*sortScratch)[:0]
+		} else if len(m) <= len(stackKeys) {
+			keys = stackKeys[:0]
+		} else {
+			keys = make([]pdfgo.Name, 0, len(m))
+		}
 		for k := range m {
 			keys = append(keys, k)
 		}
 		slices.SortFunc(keys, func(a, b pdfgo.Name) int { return cmp.Compare(a, b) })
 		for _, k := range keys {
-			buf.WriteString(string(k))
-			buf.WriteByte('=')
-			buf.WriteString(strconv.FormatInt(m[k].Number, 10))
-			buf.WriteByte(';')
+			dst = append(dst, k...)
+			dst = append(dst, '=')
+			dst = strconv.AppendInt(dst, m[k].Number, 10)
+			dst = append(dst, ';')
+		}
+		if sortScratch != nil {
+			*sortScratch = keys[:0]
 		}
 	}
-	writeMap('F', r.Fonts)
-	writeMap('X', r.XObjects)
-	writeMap('G', r.ExtGStates)
-	writeMap('P', r.Patterns)
-	return buf.String()
+	appendMap('F', r.Fonts)
+	appendMap('X', r.XObjects)
+	appendMap('G', r.ExtGStates)
+	appendMap('P', r.Patterns)
+	return dst
+}
+
+// Key 生成确定性资源签名，用于跨页共享完全相同的Resources间接对象
+// 返回: string 资源签名字符串
+func (r *ContentResources) Key() string {
+	var buf [256]byte
+	return string(r.AppendKey(buf[:0], nil))
+}
+
+// Reset 重置页面内容流构建器以便工作协程跨页复用缓冲、资源表与局部字形映射缓存
+func (b *ContentBuilder) Reset() {
+	if cap(b.buf) > 1<<20 {
+		b.buf = make([]byte, 0, 1024)
+	} else {
+		b.buf = b.buf[:0]
+	}
+	b.buf = pdfgo.AppendNumber(b.buf, PtPerMM, 7)
+	b.buf = append(b.buf, " 0 0 "...)
+	b.buf = pdfgo.AppendNumber(b.buf, PtPerMM, 7)
+	b.buf = append(b.buf, " 0 0 cm"...)
+	b.resources.Reset()
+	b.state = defaultPageGState()
+	b.inText = false
+	b.spanCount = 0
+	b.forcedTextMode = false
+	b.forcedRenderMode = 0
+	b.forcedTextGS = false
 }
 
 // Resources 返回当前内容流实际引用的资源集合
@@ -486,6 +644,173 @@ func matrixIsSimilarity(m gfxgo.Matrix) (float64, bool) {
 	}
 	scale := math.Sqrt(math.Abs(m.Determinant()))
 	return scale, finite(scale) && scale > 0
+}
+
+// appendSimplePathOps 将已变换的PDF毫米坐标路径段流式追加到内容流，自动优化矩形re、二次转三次曲线与尾部h剥离
+// 入参: segs PDF毫米坐标路径段, stripTrailingClose 是否剥离尾部h, requireClosed 矩形快路是否要求显式闭合, closeOpen 是否自动闭合开放子路径
+// 返回: bool 尾部是否含闭合指令
+func (b *ContentBuilder) appendSimplePathOps(segs []SimplePathSeg, stripTrailingClose, requireClosed, closeOpen bool) bool {
+	if rect, ok := simplePathAxisRect(segs, requireClosed); ok {
+		b.buf = append(b.buf, ' ')
+		b.buf = appendCoord(b.buf, rect.Min.X)
+		b.buf = append(b.buf, ' ')
+		b.buf = appendCoord(b.buf, rect.Min.Y)
+		b.buf = append(b.buf, ' ')
+		b.buf = appendCoord(b.buf, rect.Width())
+		b.buf = append(b.buf, ' ')
+		b.buf = appendCoord(b.buf, rect.Height())
+		b.buf = append(b.buf, " re"...)
+		return false
+	}
+	dst := b.buf
+	var prevX, prevY, startX, startY float64
+	open := false
+	lastClosed := false
+	lastCloseOffset := -1
+	for _, seg := range segs {
+		if closeOpen && seg.Verb == SimplePathMove && open {
+			lastCloseOffset = len(dst)
+			dst = append(dst, " h"...)
+			open = false
+		}
+		lastClosed = false
+		lastCloseOffset = -1
+		switch seg.Verb {
+		case SimplePathMove:
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.X0)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.Y0)
+			dst = append(dst, " m"...)
+			prevX, prevY, startX, startY = seg.X0, seg.Y0, seg.X0, seg.Y0
+			open = true
+		case SimplePathLine:
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.X0)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.Y0)
+			dst = append(dst, " l"...)
+			prevX, prevY = seg.X0, seg.Y0
+			open = true
+		case SimplePathQuad:
+			c1x := prevX + 2*(seg.X0-prevX)/3
+			c1y := prevY + 2*(seg.Y0-prevY)/3
+			c2x := seg.X1 + 2*(seg.X0-seg.X1)/3
+			c2y := seg.Y1 + 2*(seg.Y0-seg.Y1)/3
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, c1x)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, c1y)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, c2x)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, c2y)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.X1)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.Y1)
+			dst = append(dst, " c"...)
+			prevX, prevY = seg.X1, seg.Y1
+			open = true
+		case SimplePathCubic:
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.X0)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.Y0)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.X1)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.Y1)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.X2)
+			dst = append(dst, ' ')
+			dst = appendCoord(dst, seg.Y2)
+			dst = append(dst, " c"...)
+			prevX, prevY = seg.X2, seg.Y2
+			open = true
+		case SimplePathClose:
+			lastCloseOffset = len(dst)
+			dst = append(dst, " h"...)
+			lastClosed = true
+			prevX, prevY = startX, startY
+			open = false
+		}
+	}
+	if closeOpen && open {
+		lastCloseOffset = len(dst)
+		dst = append(dst, " h"...)
+		lastClosed = true
+	}
+	if stripTrailingClose && lastClosed && lastCloseOffset >= 0 {
+		b.buf = dst[:lastCloseOffset]
+		return true
+	}
+	b.buf = dst
+	return lastClosed
+}
+
+// RenderSimplePath 零中间Path分配直接将已变换到PDF毫米坐标的路径段写出为紧凑PDF绘制指令，支持矩形或路径裁剪
+// 入参: segs PDF毫米坐标路径段, style 纯色填充或描边样式, closeOpen 仅填充时是否自动闭合开放子路径, hasClipRect 是否施加轴对齐矩形裁剪, clipRect 矩形裁剪区域, clipPath 非矩形裁剪路径
+func (b *ContentBuilder) RenderSimplePath(segs []SimplePathSeg, style PathStyle, closeOpen, hasClipRect bool, clipRect gfxgo.Rect, clipPath gfxgo.Path) {
+	if len(segs) == 0 {
+		return
+	}
+	b.EndText()
+	hasClip := hasClipRect || !clipPath.Empty()
+	var saved contentGState
+	if hasClip {
+		saved = b.cloneState()
+		b.buf = append(b.buf, " q"...)
+		if hasClipRect {
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCoord(b.buf, clipRect.Min.X)
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCoord(b.buf, clipRect.Min.Y)
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCoord(b.buf, clipRect.Width())
+			b.buf = append(b.buf, ' ')
+			b.buf = appendCoord(b.buf, clipRect.Height())
+			b.buf = append(b.buf, " re W n"...)
+		} else {
+			b.buf = appendClipPathOps(b.buf, clipPath)
+		}
+	}
+	id := gfxgo.Identity()
+	if style.HasFill && !style.HasStroke {
+		b.setFill(style.Fill, id)
+		b.appendSimplePathOps(segs, false, false, closeOpen)
+		if style.FillRule == gfxgo.FillEvenOdd {
+			b.buf = append(b.buf, " f*"...)
+		} else {
+			b.buf = append(b.buf, " f"...)
+		}
+	} else if !style.HasFill && style.HasStroke {
+		b.setStroke(style.Stroke, id)
+		b.setStrokeStyle(style.Style)
+		closed := b.appendSimplePathOps(segs, true, true, false)
+		if closed {
+			b.buf = append(b.buf, " s"...)
+		} else {
+			b.buf = append(b.buf, " S"...)
+		}
+	} else if style.HasFill && style.HasStroke {
+		b.setFill(style.Fill, id)
+		b.setStroke(style.Stroke, id)
+		b.setStrokeStyle(style.Style)
+		closed := b.appendSimplePathOps(segs, true, true, false)
+		if closed {
+			b.buf = append(b.buf, " b"...)
+		} else {
+			b.buf = append(b.buf, " B"...)
+		}
+		if style.FillRule == gfxgo.FillEvenOdd {
+			b.buf = append(b.buf, '*')
+		}
+	}
+	if hasClip {
+		b.buf = append(b.buf, " Q"...)
+		b.state = saved
+	}
 }
 
 // RenderPathWithClip 在独立图形状态中施加原生矢量裁剪路径并输出单条PDF路径指令
@@ -1205,7 +1530,7 @@ func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
 			return
 		}
 		b.buf = append(b.buf, " [] 0 d"...)
-		b.state.dashes = []float64{0}
+		b.state.dashes = defaultPDFDashes
 		return
 	}
 	dashes := make([]float64, len(arr)+1)

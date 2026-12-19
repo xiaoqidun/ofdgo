@@ -9,8 +9,9 @@ export const DEFAULT_FONT_FAMILIES = [
 ];
 
 const DATABASE = "ofdgo";
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 const FACE_META_STORE = "faceMeta";
+const FONT_BLOBS_STORE = "fontBlobs";
 const FONT_READ_CACHE_LIMIT = 8;
 const FONT_READ_CACHE_BYTES = 32 * 1024 * 1024;
 const FONT_BLOB_CACHE_LIMIT = 64;
@@ -713,7 +714,7 @@ export class FontManager {
 		if (!this.database) {
 			this.database = new Promise((resolve, reject) => {
 				const request = indexedDB.open(DATABASE, DATABASE_VERSION);
-				request.onupgradeneeded = () => {
+				request.onupgradeneeded = (event) => {
 					const db = request.result;
 					if (!db.objectStoreNames.contains("fonts")) {
 						const store = db.createObjectStore("fonts", { keyPath: "id", autoIncrement: true });
@@ -721,6 +722,25 @@ export class FontManager {
 					}
 					if (!db.objectStoreNames.contains(FACE_META_STORE)) {
 						db.createObjectStore(FACE_META_STORE, { keyPath: "key" });
+					}
+					if (!db.objectStoreNames.contains(FONT_BLOBS_STORE)) {
+						const blobStore = db.createObjectStore(FONT_BLOBS_STORE, { keyPath: "id" });
+						if (event.oldVersion > 0 && event.oldVersion < 3) {
+							const fontsStore = request.transaction.objectStore("fonts");
+							fontsStore.openCursor().onsuccess = (cursorEvent) => {
+								const cursor = cursorEvent.target.result;
+								if (!cursor) return;
+								const rec = cursor.value;
+								if (rec && rec.data !== undefined) {
+									const blob = rec.data instanceof Blob ? rec.data : new Blob([rec.data]);
+									blobStore.put({ id: rec.id, data: blob });
+									const { data: _dropped, ...meta } = rec;
+									meta.size = rec.size ?? blob.size ?? 0;
+									cursor.update(meta);
+								}
+								cursor.continue();
+							};
+						}
 					}
 				};
 				request.onsuccess = () => {
@@ -807,24 +827,65 @@ export class FontManager {
 		for (const font of fonts) {
 			const checksum = font.checksum || await sha256Hex(font.data);
 			if (!records.has(checksum)) {
+				const blob = font.data instanceof Blob ? font.data : new Blob([font.data]);
 				records.set(checksum, {
-					name: font.name,
-					data: font.data instanceof Blob ? font.data : new Blob([font.data]),
-					enabled: font.enabled,
-					checksum,
+					meta: {
+						name: font.name,
+						enabled: font.enabled,
+						checksum,
+						size: blob.size,
+					},
+					blob,
 				});
 			}
 		}
-		await this.transaction("readwrite", (store) => {
-			for (const font of records.values()) {
-				const request = store.index("checksum").getKey(font.checksum);
-				request.onsuccess = () => {
-					if (request.result === undefined) {
-						store.add(font);
-					}
-				};
+		const db = await this.openDatabase();
+		await new Promise((resolve, reject) => {
+			const tx = db.transaction(["fonts", FONT_BLOBS_STORE], "readwrite");
+			const fontsStore = tx.objectStore("fonts");
+			const blobStore = tx.objectStore(FONT_BLOBS_STORE);
+			tx.oncomplete = () => {
+				this.channel?.postMessage(null);
+				resolve();
+			};
+			tx.onabort = () => reject(tx.error || new Error("字体保存失败"));
+			try {
+				for (const entry of records.values()) {
+					const request = fontsStore.index("checksum").getKey(entry.meta.checksum);
+					request.onsuccess = () => {
+						if (request.result === undefined) {
+							const addReq = fontsStore.add(entry.meta);
+							addReq.onsuccess = () => {
+								blobStore.put({ id: addReq.result, data: entry.blob });
+							};
+						}
+					};
+				}
+			} catch (err) {
+				tx.abort();
+				reject(err);
 			}
 		});
+	}
+
+	async readStoredBlob(id) {
+		const db = await this.openDatabase();
+		if (db.objectStoreNames.contains(FONT_BLOBS_STORE)) {
+			const record = await new Promise((resolve, reject) => {
+				const tx = db.transaction(FONT_BLOBS_STORE, "readonly");
+				const req = tx.objectStore(FONT_BLOBS_STORE).get(id);
+				req.onsuccess = () => resolve(req.result || null);
+				req.onerror = () => reject(req.error);
+			});
+			if (record?.data !== undefined) {
+				return record.data instanceof Blob ? record.data : new Blob([record.data]);
+			}
+		}
+		const fallback = await this.transaction("readonly", (store) => store.get(id));
+		if (fallback?.data !== undefined) {
+			return fallback.data instanceof Blob ? fallback.data : new Blob([fallback.data]);
+		}
+		return null;
 	}
 
 	updateStored(id, changes) {
@@ -838,8 +899,24 @@ export class FontManager {
 		});
 	}
 
-	deleteStored(id) {
-		return this.transaction("readwrite", (store) => store.delete(id));
+	async deleteStored(id) {
+		const db = await this.openDatabase();
+		const stores = db.objectStoreNames.contains(FONT_BLOBS_STORE) ? ["fonts", FONT_BLOBS_STORE] : ["fonts"];
+		await new Promise((resolve, reject) => {
+			const tx = db.transaction(stores, "readwrite");
+			tx.oncomplete = () => {
+				this.channel?.postMessage(null);
+				resolve();
+			};
+			tx.onabort = () => reject(tx.error || new Error("字体删除失败"));
+			try {
+				tx.objectStore("fonts").delete(id);
+				if (stores.length > 1) tx.objectStore(FONT_BLOBS_STORE).delete(id);
+			} catch (err) {
+				tx.abort();
+				reject(err);
+			}
+		});
 	}
 
 	queryLocal() {
@@ -874,11 +951,13 @@ export class FontManager {
 			if (!font.enabled) {
 				continue;
 			}
-			const data = await this.read(font);
+			const data = this.host ? await this.read(font) : (await this.readBlob(font) || await this.read(font));
+			if (!data) continue;
 			const item = { name: font.name, data };
 			if (font.checksum) item.checksum = font.checksum;
 			if (data?.byteLength !== undefined) item.size = data.byteLength;
 			else if (data?.size !== undefined) item.size = data.size;
+			else if (font.size !== undefined) item.size = font.size;
 			result.push(item);
 		}
 		return result;
@@ -945,7 +1024,7 @@ export class FontManager {
 		if (item.nativeFile) return item.nativeFile;
 		if (item.data instanceof Blob) return item.data;
 		const key = this._cacheKey(item);
-		if (item.blob) {
+		if (item.blob || item.source === "stored" && item.id != null) {
 			const cached = this._blobCache.get(key);
 			if (cached) {
 				this._blobCache.delete(key);
@@ -954,7 +1033,7 @@ export class FontManager {
 			}
 			let pending = this._blobPending.get(key);
 			if (!pending) {
-				pending = Promise.resolve(item.blob()).then(blob => {
+				pending = Promise.resolve(item.blob ? item.blob() : this.readStoredBlob(item.id)).then(blob => {
 					if (blob instanceof Blob) this._touchBlobCache(key, blob);
 					return blob;
 				}).finally(() => {
@@ -980,7 +1059,7 @@ export class FontManager {
 
 	async read(font) {
 		if (font.nativeFile) return font.nativeFile;
-		if (font.blob || font.data instanceof Blob) {
+		if (font.blob || font.data instanceof Blob || font.source === "stored" && font.id != null) {
 			const key = this._cacheKey(font);
 			const cached = this._readCache.get(key);
 			if (cached) {
@@ -991,7 +1070,8 @@ export class FontManager {
 			let pending = this._readPending.get(key);
 			if (!pending) {
 				pending = (async () => {
-					const blob = font.blob ? await this.readBlob(font) : font.data;
+					const blob = font.data instanceof Blob ? font.data : await this.readBlob(font);
+					if (!blob) throw new Error("字体数据不可用");
 					const bytes = new Uint8Array(await blob.arrayBuffer());
 					this._touchReadCache(key, bytes);
 					return bytes;
@@ -1040,7 +1120,8 @@ export class FontManager {
 		if (!pending) {
 			pending = (async () => {
 				try {
-					let faces = await probeSFNTFaces(file.data);
+					const sourceData = file.data || await this.readBlob(file);
+					let faces = sourceData ? await probeSFNTFaces(sourceData) : null;
 					if (!current()) return null;
 					if (!faces && typeof inspect === "function") {
 						faces = await this._enqueueWASMInspect(async () => {
@@ -1390,12 +1471,17 @@ export class FontManager {
 	async restore() {
 		const stored = await this.listStored();
 		const previous = new Map(this.userFonts.map((font) => [font.id, font]));
-		const fonts = stored.map((font) => ({
-			...font,
-			data: previous.get(font.id)?.checksum === font.checksum ? previous.get(font.id).data : font.data,
-			faces: previous.get(font.id)?.checksum === font.checksum ? previous.get(font.id).faces : undefined,
-			source: "stored",
-		}));
+		const fonts = stored.map((font) => {
+			const prev = previous.get(font.id);
+			const same = prev?.checksum === font.checksum;
+			const { data, ...meta } = font;
+			return {
+				...meta,
+				...(data !== undefined ? { data } : {}),
+				faces: same ? prev.faces : undefined,
+				source: "stored",
+			};
+		});
 		fonts.push(...this.userFonts.filter((font) => font.source === "upload"));
 		if (fonts.length === this.userFonts.length && fonts.every((font, index) => {
 			const old = this.userFonts[index];
@@ -1427,19 +1513,26 @@ export class FontManager {
 		return `${name}.ttf`;
 	}
 
-	localEntries(fonts = this.catalog) {
+	localEntries(fonts = this.catalog, localFonts = this.localFonts) {
+		const useOwn = localFonts === this.localFonts;
 		const cached = this._localEntriesCache;
-		if (cached && cached.fonts === fonts && cached.localFonts === this.localFonts && cached.version === this.catalogVersion && cached.disabledVersion === this.disabledVersion && (cached.entries.size > 0 || !fonts.length)) {
+		if (useOwn && cached && cached.fonts === fonts && cached.localFonts === localFonts && cached.version === this.catalogVersion && cached.disabledVersion === this.disabledVersion && (cached.entries.size > 0 || !fonts.length)) {
 			return cached.entries;
 		}
 		let disabled = null;
-		const localFonts = this.localFonts;
-		for (let i = 0; i < localFonts.length; i++) {
-			const font = localFonts[i];
+		let disabledList = null;
+		const list = localFonts || [];
+		for (let i = 0; i < list.length; i++) {
+			const font = list[i];
 			if (!font.enabled) {
 				disabled ||= new Set();
 				disabled.add(font.name);
+				(disabledList ||= []).push(font.name);
 			}
+		}
+		const disabledKey = disabledList ? disabledList.sort().join("\0") : "";
+		if (!useOwn && cached && cached.fonts === fonts && cached.version === this.catalogVersion && cached.disabledKey === disabledKey && (cached.entries.size > 0 || !fonts.length)) {
+			return cached.entries;
 		}
 		const entries = new Map();
 		const byLower = new Map();
@@ -1473,7 +1566,7 @@ export class FontManager {
 				}
 			}
 		}
-		this._localEntriesCache = { fonts, localFonts, version: this.catalogVersion, disabledVersion: this.disabledVersion, entries };
+		this._localEntriesCache = { fonts, localFonts: useOwn ? localFonts : null, version: this.catalogVersion, disabledVersion: useOwn ? this.disabledVersion : -1, disabledKey, entries };
 		return entries;
 	}
 

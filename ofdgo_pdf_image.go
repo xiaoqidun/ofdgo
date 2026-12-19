@@ -96,15 +96,42 @@ type pdfSharedImageEntry struct {
 	elem      *list.Element
 }
 
+// pdfSharedCompKey 按间接引用与解码基础参数定位跨工作协程共享的已解码图像分量
+type pdfSharedCompKey struct {
+	ref     pdfgo.Reference
+	w, h    int
+	bpc     int
+	imgMask bool
+	intent  pdfgo.Name
+	strict  bool
+}
+
+// pdfSharedCompEntry 保存跨工作协程去重解码的单张只读ImageComponents结果及有界LRU状态
+type pdfSharedCompEntry struct {
+	key        pdfSharedCompKey
+	colorSpace pdfgo.Object
+	decode     pdfgo.Array
+	mask       pdfgo.Object
+	softMask   pdfgo.Object
+	done       chan struct{}
+	comp       *pdfgo.ImageComponents
+	err        error
+	cost       int
+	elem       *list.Element
+}
+
 // pdfSharedImageCache 在多核并发转换期间按流与参数去重编解码图像，并受Runtime内存预算有界LRU控制
 type pdfSharedImageCache struct {
-	mu        sync.Mutex
-	runtime   *Runtime
-	limit     int
-	used      int
-	refCounts map[pdfgo.Reference]int
-	entries   map[pdfImageKey][]*pdfSharedImageEntry
-	order     list.List
+	mu          sync.Mutex
+	runtime     *Runtime
+	limit       int
+	used        int
+	refCounts   map[pdfgo.Reference]int
+	entries     map[pdfImageKey][]*pdfSharedImageEntry
+	order       list.List
+	compEntries map[pdfSharedCompKey][]*pdfSharedCompEntry
+	compOrder   list.List
+	compUsed    int
 }
 
 // newPDFSharedImageCache 创建采用默认32MiB预算的跨工作协程有界LRU图像编码缓存
@@ -229,7 +256,118 @@ func (c *pdfSharedImageCache) clear() {
 	clear(c.entries)
 	c.order.Init()
 	c.used = 0
+	clear(c.compEntries)
+	c.compOrder.Init()
+	c.compUsed = 0
 	c.mu.Unlock()
+}
+
+// removeCompEntryLocked 从分量哈希桶与LRU链表移除指定条目并回收配额
+// 入参: entry 待移除分量条目
+func (c *pdfSharedImageCache) removeCompEntryLocked(entry *pdfSharedCompEntry) {
+	if entry.elem != nil {
+		c.compOrder.Remove(entry.elem)
+		entry.elem = nil
+		c.compUsed -= entry.cost
+		entry.cost = 0
+	}
+	items := c.compEntries[entry.key]
+	for i, item := range items {
+		if item == entry {
+			items = append(items[:i], items[i+1:]...)
+			if len(items) == 0 {
+				delete(c.compEntries, entry.key)
+			} else {
+				c.compEntries[entry.key] = items
+			}
+			return
+		}
+	}
+}
+
+// evictCompLocked 按LRU顺序淘汰超出当前预算的已解码图像分量条目
+// 入参: limit 目标预算上限
+func (c *pdfSharedImageCache) evictCompLocked(limit int) {
+	for c.compUsed > limit {
+		back := c.compOrder.Back()
+		if back == nil {
+			c.compUsed = 0
+			return
+		}
+		c.removeCompEntryLocked(back.Value.(*pdfSharedCompEntry))
+	}
+}
+
+// decodeComponents 跨工作协程单飞去重解码并返回只读PDF图像分量，避免多页共享背景图重复解码
+// 入参: ctx 取消Context, img PDF源图像, allowRefKey 是否允许按主文档对象引用去重
+// 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
+func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.Image, allowRefKey bool) (*pdfgo.ImageComponents, error) {
+	if c == nil || !allowRefKey || img == nil || img.Stream == nil || img.Stream.Reference == (pdfgo.Reference{}) || !c.shouldCache(img.Stream.Reference) {
+		return img.DecodeComponentsViewContext(ctx)
+	}
+	key := pdfSharedCompKey{
+		ref:     img.Stream.Reference,
+		w:       img.Width,
+		h:       img.Height,
+		bpc:     img.BitsPerComponent,
+		imgMask: img.ImageMask,
+		intent:  img.Intent,
+		strict:  img.Warning == nil,
+	}
+	c.mu.Lock()
+	for _, item := range c.compEntries[key] {
+		if pdfgo.EqualObject(item.colorSpace, img.ColorSpace) && pdfgo.EqualObject(item.decode, img.Decode) && pdfgo.EqualObject(item.mask, img.Mask) && pdfgo.EqualObject(item.softMask, img.SoftMask) {
+			if item.elem != nil {
+				c.compOrder.MoveToFront(item.elem)
+			}
+			c.mu.Unlock()
+			select {
+			case <-item.done:
+				if item.err != nil && (errors.Is(item.err, context.Canceled) || errors.Is(item.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					return img.DecodeComponentsViewContext(ctx)
+				}
+				return item.comp, item.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	entry := &pdfSharedCompEntry{
+		key:        key,
+		colorSpace: img.ColorSpace,
+		decode:     img.Decode,
+		mask:       img.Mask,
+		softMask:   img.SoftMask,
+		done:       make(chan struct{}),
+	}
+	if c.compEntries == nil {
+		c.compEntries = make(map[pdfSharedCompKey][]*pdfSharedCompEntry)
+	}
+	c.compEntries[key] = append(c.compEntries[key], entry)
+	c.mu.Unlock()
+	comp, err := img.DecodeComponentsViewContext(ctx)
+	c.mu.Lock()
+	entry.comp, entry.err = comp, err
+	limit := c.effectiveLimitLocked()
+	if err != nil || comp == nil || limit <= 0 {
+		c.removeCompEntryLocked(entry)
+	} else {
+		cost := max(4096, img.Width*img.Height*4)
+		if len(comp.Pix) > 0 {
+			cost = max(cost, len(comp.Pix)*2)
+		}
+		if cost > limit {
+			c.removeCompEntryLocked(entry)
+		} else {
+			entry.cost = cost
+			entry.elem = c.compOrder.PushFront(entry)
+			c.compUsed += cost
+			c.evictCompLocked(limit)
+		}
+	}
+	close(entry.done)
+	c.mu.Unlock()
+	return comp, err
 }
 
 // pdfImageLossyFilter 检查图像底层流末级滤镜是否为JPXDecode、JXLDecode或DCTDecode

@@ -1371,17 +1371,21 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
 	e.syncSourceFontIndexAfterCommit(before, &after, reader, updates, docChanged, annChanged, tagChanged, extChanged, versionChanged, docResDirty, len(dirtyResFiles) != 0, len(dirtyPageHeaders) != 0)
+	fontsOverwritten := fontsChanged
 	var consumed []string
 	if !e.materializingPending {
 		consumed = e.consumePendingFontsInPartsFast(updates)
 	}
 	if len(consumed) != 0 {
 		fontsChanged = true
+		if slices.Contains(consumed, "") {
+			fontsOverwritten = true
+		}
 		if e.transactionConsumed != nil {
 			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
 		}
 	}
-	scope := EditorChanges{All: true, FontsChanged: fontsChanged}
+	scope := EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsOverwritten}
 	if scopedPage >= 0 && scopedPage < len(e.pages) && !docChanged && !versionChanged && !fontsChanged && !docResDirty && !annChanged && !attChanged && !extChanged && len(dirtyResFiles) == 0 && len(dirtyPageHeaders) == 0 && !nonXMLDirty {
 		scope = EditorChanges{Pages: []int{scopedPage}}
 	}
@@ -1677,17 +1681,21 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			fontsChanged = annotationPartsAffectFonts(ctx, base, prevDoc, doc, reader, false, docChanged, versionChanged, docResDirty, dirtyResFiles, dirtyPageHeaders, nil, nil, updates)
 		}
 	}
+	fontsOverwritten := fontsChanged
 	var consumed []string
 	if !e.materializingPending {
 		consumed = e.consumePendingFontsInPartsFast(updates)
 	}
 	if len(consumed) != 0 {
 		fontsChanged = true
+		if slices.Contains(consumed, "") {
+			fontsOverwritten = true
+		}
 		if e.transactionConsumed != nil {
 			*e.transactionConsumed = append(*e.transactionConsumed, consumed...)
 		}
 	}
-	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsOverwritten}); change != nil {
 		if len(consumed) != 0 {
 			change.consumedFonts = append(change.consumedFonts, consumed...)
 		}

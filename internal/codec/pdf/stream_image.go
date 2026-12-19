@@ -24,7 +24,6 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
-	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
@@ -36,13 +35,6 @@ const (
 	maxExportImagePixels       uint64 = 128 << 20
 	maxExportImageResizePixels uint64 = 16 << 20
 	maxExportImageBuffer       uint64 = 256 << 20
-)
-
-// pdfImageZlibPools与pdfPNGZlibReaderPool复用图像压缩与PNG RGBA流式解压器
-var (
-	pdfImageZlibPools    [12]sync.Pool
-	pdfPNGZlibReaderPool sync.Pool
-	pdfEmptyZlibStream   = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
 )
 
 // EncodedImageStream 保存已编码待流式写出的PDF图像及可选软蒙版数据
@@ -1061,30 +1053,24 @@ func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, 
 	tryBoth := compression.Mode == pdfgo.CompressionLossless
 	streamPass := func(useMainUp, useAlphaUp, needMain, needAlpha bool) ([]byte, []byte, error) {
 		var mainBuf, alphaBuf bytes.Buffer
-		var mainZW, alphaZW *zlib.Writer
-		mainSlot, alphaSlot := -1, -1
-		var err error
+		var mainZW, alphaZW *gfxgo.ZlibWriter
 		if needMain {
 			mainBuf.Grow(min(max(256, w*h/2), 4<<20))
-			mainZW, mainSlot, err = acquireImageZlibWriter(&mainBuf, level)
-			if err != nil {
-				return nil, nil, err
-			}
+			mainZW = gfxgo.AcquireZlibWriter(&mainBuf, level)
 			defer func() {
 				if mainZW != nil {
 					_ = mainZW.Close()
+					gfxgo.ReleaseZlibWriter(mainZW)
 				}
 			}()
 		}
 		if needAlpha {
 			alphaBuf.Grow(min(max(256, w*h/4), 2<<20))
-			alphaZW, alphaSlot, err = acquireImageZlibWriter(&alphaBuf, level)
-			if err != nil {
-				return nil, nil, err
-			}
+			alphaZW = gfxgo.AcquireZlibWriter(&alphaBuf, level)
 			defer func() {
 				if alphaZW != nil {
 					_ = alphaZW.Close()
+					gfxgo.ReleaseZlibWriter(alphaZW)
 				}
 			}()
 		}
@@ -1190,14 +1176,14 @@ func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, 
 			if err := mainZW.Close(); err != nil {
 				return nil, nil, err
 			}
-			releaseImageZlibWriter(mainZW, mainSlot)
+			gfxgo.ReleaseZlibWriter(mainZW)
 			mainZW = nil
 		}
 		if alphaZW != nil {
 			if err := alphaZW.Close(); err != nil {
 				return nil, nil, err
 			}
-			releaseImageZlibWriter(alphaZW, alphaSlot)
+			gfxgo.ReleaseZlibWriter(alphaZW)
 			alphaZW = nil
 		}
 		return mainBuf.Bytes(), alphaBuf.Bytes(), nil
@@ -1441,13 +1427,11 @@ func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfg
 	streamPass := func(useUp bool) ([]byte, error) {
 		var buf bytes.Buffer
 		buf.Grow(min(max(256, n), 4<<20))
-		zw, slot, err := acquireImageZlibWriter(&buf, level)
-		if err != nil {
-			return nil, err
-		}
+		zw := gfxgo.AcquireZlibWriter(&buf, level)
 		defer func() {
 			if zw != nil {
 				_ = zw.Close()
+				gfxgo.ReleaseZlibWriter(zw)
 			}
 		}()
 		rgbCur := make([]byte, w*3)
@@ -1477,7 +1461,7 @@ func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfg
 		if err := zw.Close(); err != nil {
 			return nil, err
 		}
-		releaseImageZlibWriter(zw, slot)
+		gfxgo.ReleaseZlibWriter(zw)
 		zw = nil
 		return buf.Bytes(), nil
 	}
@@ -1561,62 +1545,6 @@ func makeIndexedImageDict(width, height, hival int, palette []byte, bpc int, dec
 	return dict
 }
 
-// acquireImageZlibWriter 从对象池借用并绑定目标缓冲的zlib压缩写入器
-// 入参: dst 输出缓冲, level zlib压缩级别
-// 返回: *zlib.Writer 压缩写入器, int 池槽位, error 级别错误
-func acquireImageZlibWriter(dst io.Writer, level int) (*zlib.Writer, int, error) {
-	slot := zlibPoolSlot(level)
-	if slot >= 0 {
-		if cached := pdfImageZlibPools[slot].Get(); cached != nil {
-			zw := cached.(*zlib.Writer)
-			zw.Reset(dst)
-			return zw, slot, nil
-		}
-	}
-	zw, err := zlib.NewWriterLevel(dst, level)
-	if err != nil {
-		return nil, -1, err
-	}
-	return zw, slot, nil
-}
-
-// releaseImageZlibWriter 将已关闭的zlib压缩写入器解除输出引用并归还对象池
-// 入参: zw 压缩写入器, slot 池槽位
-func releaseImageZlibWriter(zw *zlib.Writer, slot int) {
-	if zw == nil || slot < 0 {
-		return
-	}
-	zw.Reset(io.Discard)
-	pdfImageZlibPools[slot].Put(zw)
-}
-
-// acquirePNGStreamZlibReader 借用并重置用于PNG RGBA流式分流的zlib解压器
-// 入参: src 源读取器
-// 返回: io.ReadCloser 解压器, error 流头错误
-func acquirePNGStreamZlibReader(src io.Reader) (io.ReadCloser, error) {
-	if v := pdfPNGZlibReaderPool.Get(); v != nil {
-		zr := v.(io.ReadCloser)
-		if err := zr.(zlib.Resetter).Reset(src, nil); err != nil {
-			_ = zr.(zlib.Resetter).Reset(bytes.NewReader(pdfEmptyZlibStream), nil)
-			pdfPNGZlibReaderPool.Put(zr)
-			return nil, err
-		}
-		return zr, nil
-	}
-	return zlib.NewReader(src)
-}
-
-// releasePNGStreamZlibReader 解除源引用并将zlib解压器归还对象池
-// 入参: zr 解压器
-func releasePNGStreamZlibReader(zr io.ReadCloser) {
-	if zr == nil {
-		return
-	}
-	if zr.(zlib.Resetter).Reset(bytes.NewReader(pdfEmptyZlibStream), nil) == nil {
-		pdfPNGZlibReaderPool.Put(zr)
-	}
-}
-
 // pngStreamPaeth 按RFC 2083计算Paeth滤波预测字节
 // 入参: a 左邻, b 上邻, c 左上邻
 // 返回: byte 预测字节
@@ -1642,56 +1570,69 @@ func pngStreamPaeth(a, b, c byte) byte {
 	return c
 }
 
-// encodeRawRGBAPNGStreaming 单遍解压8位RGBA PNG的IDAT载荷并直接行级分流压缩为PDF RGB流与可选8位SMask，零整图NRGBA分配
+// encodeRawRGBAPNGStreaming 单遍解压8位RGBA PNG的IDAT载荷并直接行级分流压缩为PDF RGB流与惰性8位SMask，零整图NRGBA分配
 // 入参: ctx 取消Context, idat 合并IDAT载荷, w 图像宽, h 图像高, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 解码、压缩或取消错误
 func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int, interpolate *bool) (EncodedImageStream, error) {
 	if _, err := checkedSampleBytes(w, h, 4); err != nil {
 		return EncodedImageStream{}, err
 	}
-	zr, err := acquirePNGStreamZlibReader(bytes.NewReader(idat))
+	zr, err := gfxgo.AcquireZlibReader(bytes.NewReader(idat))
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
-	defer releasePNGStreamZlibReader(zr)
+	defer gfxgo.ReleaseZlibReader(zr)
 	n := w * h
 	rgbUseUp := h > 1 && n*3 >= 64
 	alphaUseUp := h > 1 && n >= 64
 	var rgbBuf, alphaBuf bytes.Buffer
 	rgbBuf.Grow(min(max(256, len(idat)), 4<<20))
-	alphaBuf.Grow(min(max(256, len(idat)/3), 2<<20))
-	rgbZW, rgbSlot, err := acquireImageZlibWriter(&rgbBuf, level)
-	if err != nil {
-		return EncodedImageStream{}, err
-	}
+	rgbZW := gfxgo.AcquireZlibWriter(&rgbBuf, level)
 	defer func() {
 		if rgbZW != nil {
 			_ = rgbZW.Close()
+			gfxgo.ReleaseZlibWriter(rgbZW)
 		}
 	}()
-	alphaZW, alphaSlot, err := acquireImageZlibWriter(&alphaBuf, level)
-	if err != nil {
-		return EncodedImageStream{}, err
-	}
+	var alphaZW *gfxgo.ZlibWriter
 	defer func() {
 		if alphaZW != nil {
 			_ = alphaZW.Close()
+			gfxgo.ReleaseZlibWriter(alphaZW)
 		}
 	}()
 	rowBytes := w * 4
-	rawRow := make([]byte, 1+rowBytes)
-	curRGBA := make([]byte, rowBytes)
-	prevRGBA := make([]byte, rowBytes)
-	rgbCur := make([]byte, w*3)
-	aCur := make([]byte, w)
-	var rgbPrev, rgbEnc, aPrev, aEnc []byte
+	rgbRowLen := w * 3
+	arenaLen := (1 + rowBytes) + rowBytes + rowBytes + rgbRowLen + w
 	if rgbUseUp {
-		rgbPrev = make([]byte, w*3)
-		rgbEnc = make([]byte, w*3+1)
+		arenaLen += rgbRowLen + (rgbRowLen + 1)
 	}
 	if alphaUseUp {
-		aPrev = make([]byte, w)
-		aEnc = make([]byte, w+1)
+		arenaLen += w + (w + 1)
+	}
+	arena := make([]byte, arenaLen)
+	off := 0
+	rawRow := arena[off : off+1+rowBytes]
+	off += 1 + rowBytes
+	curRGBA := arena[off : off+rowBytes]
+	off += rowBytes
+	prevRGBA := arena[off : off+rowBytes]
+	off += rowBytes
+	rgbCur := arena[off : off+rgbRowLen]
+	off += rgbRowLen
+	aCur := arena[off : off+w]
+	off += w
+	var rgbPrev, rgbEnc, aPrev, aEnc []byte
+	if rgbUseUp {
+		rgbPrev = arena[off : off+rgbRowLen]
+		off += rgbRowLen
+		rgbEnc = arena[off : off+rgbRowLen+1]
+		off += rgbRowLen + 1
+	}
+	if alphaUseUp {
+		aPrev = arena[off : off+w]
+		off += w
+		aEnc = arena[off : off+w+1]
 	}
 	hasAlpha := false
 	for y := range h {
@@ -1736,12 +1677,13 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 		default:
 			return EncodedImageStream{}, fmt.Errorf("unsupported PNG filter type %d", filter)
 		}
+		rowHasAlpha := false
 		for x := range w {
 			si, ri := x*4, x*3
 			a := curRGBA[si+3]
 			aCur[x] = a
 			if a != 255 {
-				hasAlpha = true
+				rowHasAlpha = true
 			}
 			if a != 0 {
 				rgbCur[ri], rgbCur[ri+1], rgbCur[ri+2] = curRGBA[si], curRGBA[si+1], curRGBA[si+2]
@@ -1749,23 +1691,63 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 				rgbCur[ri], rgbCur[ri+1], rgbCur[ri+2] = 0, 0, 0
 			}
 		}
-		var rPrev, alPrev []byte
+		var rPrev []byte
 		if y > 0 {
 			rPrev = rgbPrev
-			alPrev = aPrev
 		}
 		if err := writeStreamRow(rgbZW, rgbCur, rPrev, rgbEnc, rgbUseUp); err != nil {
 			return EncodedImageStream{}, err
 		}
-		if err := writeStreamRow(alphaZW, aCur, alPrev, aEnc, alphaUseUp); err != nil {
-			return EncodedImageStream{}, err
+		if !hasAlpha && rowHasAlpha {
+			hasAlpha = true
+			alphaBuf.Grow(min(max(256, len(idat)/3), 2<<20))
+			alphaZW = gfxgo.AcquireZlibWriter(&alphaBuf, level)
+			if y > 0 {
+				if alphaUseUp {
+					aEnc[0] = 2
+					for i := 1; i <= w; i++ {
+						aEnc[i] = 255
+					}
+					if _, err := alphaZW.Write(aEnc); err != nil {
+						return EncodedImageStream{}, err
+					}
+					clear(aEnc[1:])
+					for range y - 1 {
+						if _, err := alphaZW.Write(aEnc); err != nil {
+							return EncodedImageStream{}, err
+						}
+					}
+					for i := range w {
+						aPrev[i] = 255
+					}
+				} else {
+					opaqueRow := make([]byte, w)
+					for i := range w {
+						opaqueRow[i] = 255
+					}
+					for range y {
+						if _, err := alphaZW.Write(opaqueRow); err != nil {
+							return EncodedImageStream{}, err
+						}
+					}
+				}
+			}
+		}
+		if hasAlpha {
+			var alPrev []byte
+			if y > 0 {
+				alPrev = aPrev
+			}
+			if err := writeStreamRow(alphaZW, aCur, alPrev, aEnc, alphaUseUp); err != nil {
+				return EncodedImageStream{}, err
+			}
+			if alphaUseUp {
+				aPrev, aCur = aCur, aPrev
+			}
 		}
 		prevRGBA, curRGBA = curRGBA, prevRGBA
 		if rgbUseUp {
 			rgbPrev, rgbCur = rgbCur, rgbPrev
-		}
-		if alphaUseUp {
-			aPrev, aCur = aCur, aPrev
 		}
 	}
 	var extra [1]byte
@@ -1778,13 +1760,15 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 	if err := rgbZW.Close(); err != nil {
 		return EncodedImageStream{}, err
 	}
-	releaseImageZlibWriter(rgbZW, rgbSlot)
+	gfxgo.ReleaseZlibWriter(rgbZW)
 	rgbZW = nil
-	if err := alphaZW.Close(); err != nil {
-		return EncodedImageStream{}, err
+	if alphaZW != nil {
+		if err := alphaZW.Close(); err != nil {
+			return EncodedImageStream{}, err
+		}
+		gfxgo.ReleaseZlibWriter(alphaZW)
+		alphaZW = nil
 	}
-	releaseImageZlibWriter(alphaZW, alphaSlot)
-	alphaZW = nil
 	var rgbParms pdfgo.Dictionary
 	if rgbUseUp {
 		rgbParms = makeUpDecodeParms(w, 3, 8)
@@ -1981,10 +1965,10 @@ func probeRGBA8Image(ctx context.Context, pixels image.Image) (rgba8ProbeResult,
 	return res, nil
 }
 
-// writeStreamRow 将单行样本按原始或PNG Up预测器直喂zlib写入器
+// writeStreamRow 将单行样本按原始或PNG Up预测器直喂gfxgo高速zlib写入器
 // 入参: zw zlib写入器, cur 当前行样本, prev 上一行样本(首行为nil), enc 预测输出行(长度len(cur)+1), useUp 是否启用Up预测器
 // 返回: error 写入错误
-func writeStreamRow(zw *zlib.Writer, cur, prev, enc []byte, useUp bool) error {
+func writeStreamRow(zw *gfxgo.ZlibWriter, cur, prev, enc []byte, useUp bool) error {
 	if !useUp {
 		_, err := zw.Write(cur)
 		return err
@@ -2038,29 +2022,24 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 	tryBoth := compression.Mode == pdfgo.CompressionLossless
 	streamPass := func(useMainUp, useAlphaUp, needMain, needAlpha bool) ([]byte, []byte, error) {
 		var mainBuf, alphaBuf bytes.Buffer
-		var mainZW, alphaZW *zlib.Writer
-		mainSlot, alphaSlot := -1, -1
+		var mainZW, alphaZW *gfxgo.ZlibWriter
 		if needMain {
 			mainBuf.Grow(min(max(256, w*h/2), 4<<20))
-			mainZW, mainSlot, err = acquireImageZlibWriter(&mainBuf, level)
-			if err != nil {
-				return nil, nil, err
-			}
+			mainZW = gfxgo.AcquireZlibWriter(&mainBuf, level)
 			defer func() {
 				if mainZW != nil {
 					_ = mainZW.Close()
+					gfxgo.ReleaseZlibWriter(mainZW)
 				}
 			}()
 		}
 		if needAlpha {
 			alphaBuf.Grow(min(max(256, w*h/4), 2<<20))
-			alphaZW, alphaSlot, err = acquireImageZlibWriter(&alphaBuf, level)
-			if err != nil {
-				return nil, nil, err
-			}
+			alphaZW = gfxgo.AcquireZlibWriter(&alphaBuf, level)
 			defer func() {
 				if alphaZW != nil {
 					_ = alphaZW.Close()
+					gfxgo.ReleaseZlibWriter(alphaZW)
 				}
 			}()
 		}
@@ -2156,14 +2135,14 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 			if err := mainZW.Close(); err != nil {
 				return nil, nil, err
 			}
-			releaseImageZlibWriter(mainZW, mainSlot)
+			gfxgo.ReleaseZlibWriter(mainZW)
 			mainZW = nil
 		}
 		if alphaZW != nil {
 			if err := alphaZW.Close(); err != nil {
 				return nil, nil, err
 			}
-			releaseImageZlibWriter(alphaZW, alphaSlot)
+			gfxgo.ReleaseZlibWriter(alphaZW)
 			alphaZW = nil
 		}
 		return mainBuf.Bytes(), alphaBuf.Bytes(), nil
@@ -2270,17 +2249,6 @@ func tryLossyJPEG(ctx context.Context, img image.Image, quality, maxBytes int) (
 	return nil, false
 }
 
-// zlibPoolSlot 将zlib压缩级别映射到池槽位索引
-// 入参: level zlib压缩级别
-// 返回: int 池槽位索引，非法级别返回-1
-func zlibPoolSlot(level int) int {
-	slot := level + 2
-	if slot < 0 || slot >= len(pdfImageZlibPools) {
-		return -1
-	}
-	return slot
-}
-
 // preferUpPredictor 通过8步长低开销行采样提前判定PNG Up预测器是否优于纯Flate
 // 入参: raw 紧凑样本字节, height 高度, rowBytes 单行字节数
 // 返回: bool 是否优先选择PNG Up预测器
@@ -2306,27 +2274,19 @@ func preferUpPredictor(raw []byte, height, rowBytes int) bool {
 	return upScore < plainScore
 }
 
-// compressImageSamplesUp 单行流式应用PNG Up预测器并写入池化zlib压缩器，避免整图临时缓冲分配
+// compressImageSamplesUp 单行流式应用PNG Up预测器并写入池化gfxgo高速zlib压缩器，避免整图临时缓冲分配
 // 入参: raw 紧凑样本字节, height 高度, rowBytes 单行字节数, level zlib级别
 // 返回: []byte 压缩载荷, error 压缩错误
 func compressImageSamplesUp(raw []byte, height, rowBytes, level int) ([]byte, error) {
 	var zbuf bytes.Buffer
 	zbuf.Grow(min(max(256, len(raw)/2), 4<<20))
-	var zw *zlib.Writer
-	slot := zlibPoolSlot(level)
-	if slot >= 0 {
-		if cached := pdfImageZlibPools[slot].Get(); cached != nil {
-			zw = cached.(*zlib.Writer)
-			zw.Reset(&zbuf)
+	zw := gfxgo.AcquireZlibWriter(&zbuf, level)
+	defer func() {
+		if zw != nil {
+			_ = zw.Close()
+			gfxgo.ReleaseZlibWriter(zw)
 		}
-	}
-	if zw == nil {
-		var err error
-		zw, err = zlib.NewWriterLevel(&zbuf, level)
-		if err != nil {
-			return nil, err
-		}
-	}
+	}()
 	rowBuf := make([]byte, rowBytes+1)
 	rowBuf[0] = 2
 	var prev []byte
@@ -2340,7 +2300,6 @@ func compressImageSamplesUp(raw []byte, height, rowBytes, level int) ([]byte, er
 			}
 		}
 		if _, err := zw.Write(rowBuf); err != nil {
-			_ = zw.Close()
 			return nil, err
 		}
 		prev = src
@@ -2348,10 +2307,8 @@ func compressImageSamplesUp(raw []byte, height, rowBytes, level int) ([]byte, er
 	if err := zw.Close(); err != nil {
 		return nil, err
 	}
-	if slot >= 0 {
-		zw.Reset(io.Discard)
-		pdfImageZlibPools[slot].Put(zw)
-	}
+	gfxgo.ReleaseZlibWriter(zw)
+	zw = nil
 	return zbuf.Bytes(), nil
 }
 

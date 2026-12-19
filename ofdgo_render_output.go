@@ -111,10 +111,23 @@ type pdfSharedPageRef struct {
 type pdfCompiledPage struct {
 	digest           [32]byte
 	compressed       []byte
+	resRef           pdfgo.Reference
+	resKey           []byte
 	resources        *codecpdf.ContentResources
 	usesTransparency bool
 	contentForNav    *PageContent
 	err              error
+}
+
+// pdfExportWorker 封装单个PDF导出编译工作协程跨页独占复用的渲染器、压缩器与资源签名缓存
+type pdfExportWorker struct {
+	session      *pdfStreamSession
+	pdfOut       *pdfRenderer
+	zw           *gfxgo.ZlibWriter
+	zbuf         []byte
+	resKeyBuf    []byte
+	resKeySort   []pdfgo.Name
+	localResRefs map[string]pdfgo.Reference
 }
 
 // pdfDeferredPage 保存因含跨页视频或延迟音频需在文档末尾写出的页面字典骨架
@@ -347,58 +360,87 @@ func buildPDFInfoDict(r *Renderer) (pdfgo.Dictionary, error) {
 	return dict, nil
 }
 
-// compilePDFPage 在独立Goroutine或主Goroutine中完成单页内容读取、单遍内容流生成与gfxgo零锁高速zlib预压缩
-// 入参: ctx 取消Context, r 当前工作渲染器, session 共享PDF会话, page 页面描述, checkNav 是否检查页面导航, zbuf 复用压缩切片缓冲, localFonts 工作Goroutine私有字体来源缓存
-// 返回: pdfCompiledPage 编译结果, int 原始未压缩字节数
-func compilePDFPage(ctx context.Context, r *Renderer, session *pdfStreamSession, page RenderDocumentPage, checkNav bool, zbuf *[]byte, localFonts map[pdfFontSourceKey]*codecpdf.FontSource) (pdfCompiledPage, int) {
-	content, err := page.ReadContent(ctx, r.reader)
-	if err != nil {
-		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, 0
-	}
-	pdfOut := newPDFPageRenderer(session, ctx, r, page.Box.W, page.Box.H)
-	pdfOut.localFontSources = localFonts
-	renderErr := pdfOut.renderPage(content, false)
-	if renderErr != nil {
-		return pdfCompiledPage{err: renderErr}, 0
-	}
-	if pdfOut.imageError != nil {
-		return pdfCompiledPage{err: pdfOut.imageError}, 0
-	}
-	raw := pdfOut.content.Bytes()
-	digest := sha256.Sum256(raw)
+// newPDFExportWorker 创建独占复用压缩器、内容流构建器与局部缓存的PDF单页编译工作器
+// 入参: session 共享PDF会话
+// 返回: *pdfExportWorker 工作器实例
+func newPDFExportWorker(session *pdfStreamSession) *pdfExportWorker {
 	lvl := 6
 	if session.compressLevel == zlib.BestCompression {
 		lvl = 9
 	} else if session.compressLevel >= 0 && session.compressLevel <= 9 {
 		lvl = session.compressLevel
 	}
-	scratch := (*zbuf)[:0]
-	scratch, err = gfxgo.CompressZlibAppend(scratch, raw, lvl)
-	*zbuf = scratch
-	if err != nil {
-		return pdfCompiledPage{err: err}, 0
+	return &pdfExportWorker{
+		session:      session,
+		zw:           gfxgo.AcquireZlibWriter(nil, lvl),
+		resKeyBuf:    make([]byte, 0, 256),
+		localResRefs: make(map[string]pdfgo.Reference, 8),
 	}
+}
+
+// compilePDFPage 在独立Goroutine或主Goroutine中复用pdfExportWorker完成单页内容读取、渲染、压缩、压缩后SHA-256摘要与零分配资源键查询
+// 入参: ctx 取消Context, r 当前工作渲染器, w 工作器独占复用状态, page 页面描述, checkNav 是否检查页面导航
+// 返回: pdfCompiledPage 编译结果, int 原始未压缩字节数
+func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page RenderDocumentPage, checkNav bool) (pdfCompiledPage, int) {
+	content, err := page.ReadContent(ctx, r.reader)
+	if err != nil {
+		return pdfCompiledPage{err: fmt.Errorf("failed to read page: %w", err)}, 0
+	}
+	if w.pdfOut == nil {
+		w.pdfOut = newPDFPageRenderer(w.session, ctx, r, page.Box.W, page.Box.H)
+		w.pdfOut.localFontSources = make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
+	} else {
+		w.pdfOut.resetForPage(ctx, r, page.Box.W, page.Box.H)
+	}
+	renderErr := w.pdfOut.renderPage(content, false)
+	if renderErr != nil {
+		return pdfCompiledPage{err: renderErr}, 0
+	}
+	if w.pdfOut.imageError != nil {
+		return pdfCompiledPage{err: w.pdfOut.imageError}, 0
+	}
+	raw := w.pdfOut.content.Bytes()
+	scratch := w.zw.CompressAppend(w.zbuf[:0], raw)
+	w.zbuf = scratch
+	digest := sha256.Sum256(scratch)
 	compressed := make([]byte, len(scratch))
 	copy(compressed, scratch)
 	if cap(scratch) > 1<<20 {
-		*zbuf = nil
+		w.zbuf = nil
 	}
 	var navContent *PageContent
 	if checkNav && pageNeedsPDFNavigation(r, content) {
 		navContent = content
 	}
-	res := pdfOut.content.Resources()
+	res := w.pdfOut.content.Resources()
 	usesTransparency := res != nil && (len(res.ExtGStates) > 0 || len(res.XObjects) > 0 || len(res.Patterns) > 0)
+	var resRef pdfgo.Reference
+	var resKey []byte
+	var clonedRes *codecpdf.ContentResources
+	if res != nil {
+		w.resKeyBuf = res.AppendKey(w.resKeyBuf[:0], &w.resKeySort)
+		if cachedRef, ok := w.localResRefs[string(w.resKeyBuf)]; ok {
+			resRef = cachedRef
+		} else if sharedRef, ok := w.session.graphics.LookupResourceDictRef(w.resKeyBuf); ok {
+			w.localResRefs[string(w.resKeyBuf)] = sharedRef
+			resRef = sharedRef
+		} else {
+			resKey = slices.Clone(w.resKeyBuf)
+			clonedRes = res.Clone()
+		}
+	}
 	return pdfCompiledPage{
 		digest:           digest,
 		compressed:       compressed,
-		resources:        res,
+		resRef:           resRef,
+		resKey:           resKey,
+		resources:        clonedRes,
 		usesTransparency: usesTransparency,
 		contentForNav:    navContent,
 	}, len(raw)
 }
 
-// commitCompiledPDFPage 按内容摘要与资源签名去重并流式写出单页内容流与资源字典
+// commitCompiledPDFPage 按压缩流摘要与预查资源引用去重并流式写出单页内容流与资源字典
 // 入参: sw 流式PDF写出器, session 共享PDF会话, res 已编译页面数据
 // 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
 func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
@@ -410,7 +452,16 @@ func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, re
 		}
 		session.contentRefs[res.digest] = contentRef
 	}
-	resRef, err := session.graphics.ResourceDictRef(sw, res.resources)
+	if res.resRef.Number != 0 {
+		return contentRef, res.resRef, nil
+	}
+	var resRef pdfgo.Reference
+	var err error
+	if len(res.resKey) > 0 {
+		resRef, err = session.graphics.ResourceDictRefWithKey(sw, res.resources, res.resKey)
+	} else {
+		resRef, err = session.graphics.ResourceDictRef(sw, res.resources)
+	}
 	if err != nil {
 		return pdfgo.Reference{}, pdfgo.Reference{}, err
 	}
@@ -612,24 +663,75 @@ func collectPDFSharedTemplates(ctx context.Context, r *Renderer, doc *Document, 
 	if len(templates) == 0 {
 		return nil
 	}
-	counts := make(map[string]int, len(templates))
-	for _, page := range pages {
-		var refs []Template
-		if page.Content != nil {
-			refs = page.Content.Template
-		} else if page.Source.BaseLoc != "" {
-			hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
-			if err != nil {
-				return nil
+	var counts map[string]int
+	if hint := r.reader.exportTemplates; hint != nil {
+		r.reader.exportTemplates = nil
+		if hint.doc == doc && hint.length == len(pages) && len(r.reader.currentFiles()) == 0 {
+			matched := true
+			if hint.allPages {
+				if len(doc.Pages.Page) != len(pages) {
+					matched = false
+				} else {
+					for i, page := range pages {
+						if page.Content != nil || page.Source.BaseLoc != doc.Pages.Page[i].BaseLoc {
+							matched = false
+							break
+						}
+					}
+				}
+			} else if len(hint.indices) == len(pages) {
+				for i, page := range pages {
+					idx := hint.indices[i]
+					if page.Content != nil || idx < 0 || idx >= len(doc.Pages.Page) || page.Source.BaseLoc != doc.Pages.Page[idx].BaseLoc {
+						matched = false
+						break
+					}
+				}
+			} else {
+				matched = false
 			}
-			refs = hdr.Template
+			if matched {
+				counts = hint.counts
+			}
 		}
-		for _, ref := range refs {
-			key := editorResourceID(ref.TemplateID)
-			if key == "" {
-				key = ref.TemplateID
+	}
+	if counts == nil {
+		counts = make(map[string]int, len(templates))
+		var refsByLoc map[string][]Template
+		if len(pages) > 1 {
+			refsByLoc = make(map[string][]Template, min(len(pages), 1024))
+		}
+		for _, page := range pages {
+			var refs []Template
+			if page.Content != nil {
+				refs = page.Content.Template
+			} else if page.Source.BaseLoc != "" {
+				if refsByLoc != nil {
+					if cached, ok := refsByLoc[page.Source.BaseLoc]; ok {
+						refs = cached
+					} else {
+						hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
+						if err != nil {
+							return nil
+						}
+						refs = hdr.Template
+						refsByLoc[page.Source.BaseLoc] = refs
+					}
+				} else {
+					hdr, err := r.reader.readPageHeaderContext(ctx, page.Source)
+					if err != nil {
+						return nil
+					}
+					refs = hdr.Template
+				}
 			}
-			counts[key]++
+			for _, ref := range refs {
+				key := editorResourceID(ref.TemplateID)
+				if key == "" {
+					key = ref.TemplateID
+				}
+				counts[key]++
+			}
 		}
 	}
 	shared := make(map[*PageContent]bool)
@@ -695,7 +797,12 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
+	defer func() {
+		r.pageContext = prevCtx
+		if r.reader != nil {
+			r.reader.exportTemplates = nil
+		}
+	}()
 	extension, render, err := r.outputRenderer(format)
 	if err != nil {
 		return err
@@ -2088,7 +2195,12 @@ func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocu
 	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
+	defer func() {
+		r.pageContext = prevCtx
+		if r.reader != nil {
+			r.reader.exportTemplates = nil
+		}
+	}()
 	if err := r.backends.PDF.RenderPDF(ctx, r, pages, writer, progress); err != nil {
 		return err
 	}
@@ -2261,23 +2373,42 @@ func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, pr
 		for i, index := range indices {
 			refs[i] = doc.Pages.Page[index]
 		}
-		if err := r.reader.preloadPageHeadersContext(ctx, refs); err != nil {
+		if err := r.reader.preloadExportPageHeadersContext(ctx, refs); err != nil {
 			return nil, err
 		}
 	}
 	defaultBox, defaultBoxErr := parsePageAreaBox(doc.CommonData.PageArea)
 	hasDefaultBox := defaultBoxErr == nil
-	hasDocTemplates := len(r.reader.currentTemplates()) > 0
-	var boxByLoc map[string]Box
+	docTemplates := r.reader.currentTemplates()
+	hasDocTemplates := len(docTemplates) > 0
+	type exportPageMeta struct {
+		box       Box
+		templates []Template
+	}
+	var metaByLoc map[string]exportPageMeta
 	if len(indices) > 1 {
-		boxByLoc = make(map[string]Box, min(len(indices), 1024))
+		metaByLoc = make(map[string]exportPageMeta, min(len(indices), 1024))
+	}
+	var tplCounts map[string]int
+	collectTpl := hasDocTemplates && len(r.reader.currentFiles()) == 0
+	if collectTpl {
+		tplCounts = make(map[string]int, len(docTemplates))
 	}
 	pages := make([]RenderDocumentPage, len(indices))
 	for i, index := range indices {
 		ref := doc.Pages.Page[index]
-		if boxByLoc != nil && ref.BaseLoc != "" {
-			if cached, ok := boxByLoc[ref.BaseLoc]; ok {
-				pages[i] = RenderDocumentPage{Source: ref, Box: cached}
+		if metaByLoc != nil && ref.BaseLoc != "" {
+			if cached, ok := metaByLoc[ref.BaseLoc]; ok {
+				if collectTpl {
+					for _, tpl := range cached.templates {
+						key := editorResourceID(tpl.TemplateID)
+						if key == "" {
+							key = tpl.TemplateID
+						}
+						tplCounts[key]++
+					}
+				}
+				pages[i] = RenderDocumentPage{Source: ref, Box: cached.box}
 				continue
 			}
 		}
@@ -2294,10 +2425,37 @@ func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, pr
 				return nil, fmt.Errorf("failed to read page %d area: %w", index+1, err)
 			}
 		}
-		if boxByLoc != nil && ref.BaseLoc != "" {
-			boxByLoc[ref.BaseLoc] = box
+		if collectTpl {
+			for _, tpl := range page.Template {
+				key := editorResourceID(tpl.TemplateID)
+				if key == "" {
+					key = tpl.TemplateID
+				}
+				tplCounts[key]++
+			}
+		}
+		if metaByLoc != nil && ref.BaseLoc != "" {
+			metaByLoc[ref.BaseLoc] = exportPageMeta{box: box, templates: page.Template}
 		}
 		pages[i] = RenderDocumentPage{Source: ref, Box: box}
+	}
+	if collectTpl && len(pages) > 0 {
+		allPages := len(indices) == len(doc.Pages.Page)
+		if allPages {
+			for i, idx := range indices {
+				if idx != i {
+					allPages = false
+					break
+				}
+			}
+		}
+		hint := &exportTemplateCountCache{doc: doc, length: len(pages), allPages: allPages, counts: tplCounts}
+		if !allPages {
+			hint.indices = slices.Clone(indices)
+		}
+		r.reader.exportTemplates = hint
+	} else {
+		r.reader.exportTemplates = nil
 	}
 	return pages, nil
 }
@@ -2388,7 +2546,12 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
+	defer func() {
+		r.pageContext = prevCtx
+		if r.reader != nil {
+			r.reader.exportTemplates = nil
+		}
+	}()
 	if err := r.backends.XPS.RenderXPS(ctx, r, format, pages, writer, progress); err != nil {
 		return err
 	}
@@ -2627,9 +2790,9 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		}
 		return ctx.Err()
 	}
-	var zbuf []byte
-	mainFonts := make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
-	firstRes, _ := compilePDFPage(ctx, r, session, pages[0], !r.printing, &zbuf, mainFonts)
+	mainWorker := newPDFExportWorker(session)
+	defer mainWorker.close()
+	firstRes, _ := compilePDFPage(ctx, r, mainWorker, pages[0], !r.printing)
 	if firstRes.err != nil {
 		return fmt.Errorf("failed to render page 1: %w", firstRes.err)
 	}
@@ -2681,7 +2844,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 					continue
 				}
 			}
-			res, _ := compilePDFPage(ctx, r, session, page, !r.printing, &zbuf, mainFonts)
+			res, _ := compilePDFPage(ctx, r, mainWorker, page, !r.printing)
 			if res.err != nil {
 				return fmt.Errorf("failed to render page %d: %w", i+1, res.err)
 			}
@@ -2731,7 +2894,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 						continue
 					}
 				}
-				res, _ := compilePDFPage(ctx, r, session, page, !r.printing, &zbuf, mainFonts)
+				res, _ := compilePDFPage(ctx, r, mainWorker, page, !r.printing)
 				if res.err != nil {
 					return fmt.Errorf("failed to render page %d: %w", i+1, res.err)
 				}
@@ -2763,14 +2926,14 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 				wg.Add(1)
 				go func(workerRenderer *Renderer) {
 					defer wg.Done()
-					var workerZBuf []byte
-					workerFonts := make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
+					worker := newPDFExportWorker(session)
+					defer worker.close()
 					for job := range jobs {
 						if workerCtx.Err() != nil {
 							slots[job.pos%window] <- pdfCompiledPage{err: workerCtx.Err()}
 							continue
 						}
-						res, _ := compilePDFPage(workerCtx, workerRenderer, session, pages[job.page], !r.printing, &workerZBuf, workerFonts)
+						res, _ := compilePDFPage(workerCtx, workerRenderer, worker, pages[job.page], !r.printing)
 						slots[job.pos%window] <- res
 					}
 				}(forked)
@@ -2803,7 +2966,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 						}
 						continue
 					}
-					res, _ := compilePDFPage(ctx, r, session, pages[i], !r.printing, &zbuf, mainFonts)
+					res, _ := compilePDFPage(ctx, r, mainWorker, pages[i], !r.printing)
 					if res.err != nil {
 						loopErr = fmt.Errorf("failed to render page %d: %w", i+1, res.err)
 						break
@@ -2967,4 +3130,12 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		}
 	}
 	return sw.Finish(catalog, info)
+}
+
+// close 归还工作器独占复用的zlib压缩器至gfxgo池
+func (w *pdfExportWorker) close() {
+	if w != nil && w.zw != nil {
+		gfxgo.ReleaseZlibWriter(w.zw)
+		w.zw = nil
+	}
 }

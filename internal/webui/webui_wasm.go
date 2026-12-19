@@ -39,6 +39,8 @@ const (
 	editorObjectCacheBytes   = 4 << 20
 	// wasmInlineSVGMaxBytes 定义WASM端内联SVG字符串的最大字节阈值，达到或超限时转为UTF-8字节数组零拷贝传输
 	wasmInlineSVGMaxBytes = 16 << 10
+	// wasmMaxPooledJSONBuf 定义WASM帧JSON编码缓冲池允许归还的最大字节容量
+	wasmMaxPooledJSONBuf = 512 << 10
 	// wasmCallbackReleaseGrace 定义取消后等待浏览器异步兜底回调的最大宽限时间
 	wasmCallbackReleaseGrace = 5 * time.Second
 	// 浏览器JS参数类型常量
@@ -48,6 +50,11 @@ const (
 	platformTypeObject   = js.TypeObject
 	platformTypeFunction = js.TypeFunction
 )
+
+// wasmJSONBufPool 复用WASM页面帧JSON编码缓冲，减少中间切片分配与字节拷贝
+var wasmJSONBufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
 
 // platformValue 浏览器参数值
 type platformValue = js.Value
@@ -730,16 +737,34 @@ func newWasmEngineRegistry(runtime *ofdgo.Runtime) *wasmEngineRegistry {
 	return &wasmEngineRegistry{runtime: runtime, slots: make(map[string]*wasmEngineSlot)}
 }
 
-// marshalNoEscapeWASMJSON 以无HTML转义方式编码WASM页面帧元数据，遇非有限浮点自动规整后重试
-// 入参: value 待编码元数据对象
-// 返回: []byte 紧凑JSON字节, error 编码错误
-func marshalNoEscapeWASMJSON(value any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+// acquireWASMJSONBuf 从对象池借用并重置临时JSON编码缓冲
+// 返回: *bytes.Buffer 已清空的字节缓冲
+func acquireWASMJSONBuf() *bytes.Buffer {
+	buf := wasmJSONBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+// releaseWASMJSONBuf 将容量在预算内的临时JSON编码缓冲归还对象池
+// 入参: buf 待归还字节缓冲
+func releaseWASMJSONBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > wasmMaxPooledJSONBuf {
+		return
+	}
+	buf.Reset()
+	wasmJSONBufPool.Put(buf)
+}
+
+// encodeNoEscapeWASMJSONTo 以无HTML转义方式向目标缓冲编码JSON，遇非有限浮点自动规整后重试
+// 入参: buf 目标字节缓冲, value 待编码对象
+// 返回: []byte 指向buf底层内存的紧凑JSON切片, error 编码错误
+func encodeNoEscapeWASMJSONTo(buf *bytes.Buffer, value any) ([]byte, error) {
+	buf.Reset()
+	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(value); err != nil {
 		buf.Reset()
-		enc = json.NewEncoder(&buf)
+		enc = json.NewEncoder(buf)
 		enc.SetEscapeHTML(false)
 		if retryErr := enc.Encode(sanitizeJSONFloats(value)); retryErr != nil {
 			return nil, retryErr
@@ -749,48 +774,85 @@ func marshalNoEscapeWASMJSON(value any) ([]byte, error) {
 	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
 		raw = raw[:len(raw)-1]
 	}
-	out := make([]byte, len(raw))
-	copy(out, raw)
-	return out, nil
+	return raw, nil
 }
 
-// wasmRawJSONField 将页面文本或注解字段归一化为可直接嵌入帧元数据的JSON原始消息
-// 入参: value 字段原始值, fallback 空值回退JSON
-// 返回: any 合法JSON原始消息或原对象
-func wasmRawJSONField(value any, fallback string) any {
+// marshalNoEscapeWASMJSON 以无HTML转义方式编码WASM页面帧元数据，复用池化缓冲减少临时内存开销
+// 入参: value 待编码元数据对象
+// 返回: []byte 紧凑JSON字节, error 编码错误
+func marshalNoEscapeWASMJSON(value any) ([]byte, error) {
+	buf := acquireWASMJSONBuf()
+	defer releaseWASMJSONBuf(buf)
+	raw, err := encodeNoEscapeWASMJSONTo(buf, value)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(raw), nil
+}
+
+// wasmJSONSegmentBytes 将页面文本、注解、对象或链接字段转换为可直接写入帧尾部的原始UTF-8 JSON字节
+// 入参: value 字段原始值, fallback 空值回退JSON字节, ownedBuf 用于暂存新编码缓冲的归还列表指针
+// 返回: []byte 尾部段JSON字节, error 编码错误
+func wasmJSONSegmentBytes(value any, fallback []byte, ownedBuf *[]*bytes.Buffer) ([]byte, error) {
 	switch raw := value.(type) {
 	case nil:
-		return json.RawMessage(fallback)
+		return fallback, nil
 	case json.RawMessage:
 		if len(raw) == 0 {
-			return json.RawMessage(fallback)
+			return fallback, nil
 		}
-		return raw
+		return raw, nil
 	case []byte:
 		if len(raw) == 0 {
-			return json.RawMessage(fallback)
+			return fallback, nil
 		}
-		return json.RawMessage(raw)
+		return raw, nil
 	case string:
 		if len(raw) == 0 {
-			return json.RawMessage(fallback)
+			return fallback, nil
 		}
-		return json.RawMessage(raw)
-	default:
-		return value
+		return []byte(raw), nil
+	case []any:
+		if len(raw) == 0 {
+			return fallback, nil
+		}
 	}
+	buf := acquireWASMJSONBuf()
+	raw, err := encodeNoEscapeWASMJSONTo(buf, value)
+	if err != nil {
+		releaseWASMJSONBuf(buf)
+		return nil, err
+	}
+	*ownedBuf = append(*ownedBuf, buf)
+	return raw, nil
 }
 
-// encodeWASMPageFrame 将ofdgoRenderPage结果打包为单块连续二进制帧[4B uint32BE metaLen][metaJSON][svg][fonts][images]
+// encodeWASMPageFrame 将ofdgoRenderPage结果打包为单块连续二进制帧[4B uint32BE metaLen][metaJSON][svg][text][annotations][objects?][links][fonts][images]
 // 入参: data 页面渲染原始映射
 // 返回: []byte 连续二进制帧字节切片, error 编码错误
 func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
+	var pooledBufs []*bytes.Buffer
+	defer func() {
+		for _, buf := range pooledBufs {
+			releaseWASMJSONBuf(buf)
+		}
+	}()
 	var svgBytes []byte
-	meta := make(map[string]any, len(data)+4)
+	var textBytes []byte
+	var annotationsBytes []byte
+	var objectsBytes []byte
+	var linksBytes []byte
+	hasText := false
+	hasAnnotations := false
+	hasObjects := false
+	hasLinks := false
+	meta := make(map[string]any, len(data)+12)
 	var fontBlobs []wasmFrameBlob
 	var imageBlobs []wasmFrameBlob
 	var fontEntries []map[string]any
 	var imageEntries []map[string]any
+	emptyObjectJSON := []byte("{}")
+	emptyArrayJSON := []byte("[]")
 	for key, item := range data {
 		switch key {
 		case "svg":
@@ -801,9 +863,36 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 				svgBytes = []byte(v)
 			}
 		case "text":
-			meta[key] = wasmRawJSONField(item, "{}")
+			var err error
+			textBytes, err = wasmJSONSegmentBytes(item, emptyObjectJSON, &pooledBufs)
+			if err != nil {
+				return nil, err
+			}
+			hasText = true
 		case "annotations":
-			meta[key] = wasmRawJSONField(item, "[]")
+			var err error
+			annotationsBytes, err = wasmJSONSegmentBytes(item, emptyArrayJSON, &pooledBufs)
+			if err != nil {
+				return nil, err
+			}
+			hasAnnotations = true
+		case "objects":
+			if item == nil {
+				continue
+			}
+			var err error
+			objectsBytes, err = wasmJSONSegmentBytes(item, emptyArrayJSON, &pooledBufs)
+			if err != nil {
+				return nil, err
+			}
+			hasObjects = true
+		case "links":
+			var err error
+			linksBytes, err = wasmJSONSegmentBytes(item, emptyArrayJSON, &pooledBufs)
+			if err != nil {
+				return nil, err
+			}
+			hasLinks = true
 		case "fonts":
 			if list, ok := item.([]any); ok {
 				fontEntries = make([]map[string]any, 0, len(list))
@@ -864,6 +953,29 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 		meta["svgSafe"] = true
 	}
 	cursor := len(svgBytes)
+	meta["relativeOffsets"] = true
+	meta["svgOffset"] = 0
+	meta["svgLength"] = len(svgBytes)
+	if hasText {
+		meta["textOffset"] = cursor
+		meta["textLength"] = len(textBytes)
+		cursor += len(textBytes)
+	}
+	if hasAnnotations {
+		meta["annotationsOffset"] = cursor
+		meta["annotationsLength"] = len(annotationsBytes)
+		cursor += len(annotationsBytes)
+	}
+	if hasObjects {
+		meta["objectsOffset"] = cursor
+		meta["objectsLength"] = len(objectsBytes)
+		cursor += len(objectsBytes)
+	}
+	if hasLinks {
+		meta["linksOffset"] = cursor
+		meta["linksLength"] = len(linksBytes)
+		cursor += len(linksBytes)
+	}
 	for i := range fontBlobs {
 		fontBlobs[i].relOff = cursor
 		cursor += len(fontBlobs[i].data)
@@ -873,9 +985,6 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 		cursor += len(imageBlobs[i].data)
 	}
 	tailTotal := cursor
-	meta["relativeOffsets"] = true
-	meta["svgOffset"] = 0
-	meta["svgLength"] = len(svgBytes)
 	for i := range fontBlobs {
 		fontBlobs[i].target["offset"] = fontBlobs[i].relOff
 		fontBlobs[i].target["length"] = len(fontBlobs[i].data)
@@ -884,7 +993,9 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 		imageBlobs[i].target["offset"] = imageBlobs[i].relOff
 		imageBlobs[i].target["length"] = len(imageBlobs[i].data)
 	}
-	metaJSON, err := marshalNoEscapeWASMJSON(meta)
+	metaBuf := acquireWASMJSONBuf()
+	defer releaseWASMJSONBuf(metaBuf)
+	metaJSON, err := encodeNoEscapeWASMJSONTo(metaBuf, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -897,6 +1008,22 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 	pos := 4 + len(metaJSON)
 	copy(frame[pos:], svgBytes)
 	pos += len(svgBytes)
+	if hasText {
+		copy(frame[pos:], textBytes)
+		pos += len(textBytes)
+	}
+	if hasAnnotations {
+		copy(frame[pos:], annotationsBytes)
+		pos += len(annotationsBytes)
+	}
+	if hasObjects {
+		copy(frame[pos:], objectsBytes)
+		pos += len(objectsBytes)
+	}
+	if hasLinks {
+		copy(frame[pos:], linksBytes)
+		pos += len(linksBytes)
+	}
 	for i := range fontBlobs {
 		copy(frame[pos:], fontBlobs[i].data)
 		pos += len(fontBlobs[i].data)
@@ -936,13 +1063,15 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 		callArgs = callArgs[:12]
 	}
 	if name == "ofdgoSaveSnapshot" {
-		snapshot, runtime, lifeCtx, snapErr := slot.takeSaveSnapshot()
+		snapshot, runtime, _, snapErr := slot.takeSaveSnapshot()
 		if snapErr != nil {
 			return nil, snapErr
 		}
+		reqCtx, cleanupReq := slot.registerRequest(wasmCheckpointKey(checkpoint))
 		return func() (any, error) {
+			defer cleanupReq()
 			defer func() { _ = snapshot.Close() }()
-			output := &businessEngine{runtime: runtime, ctx: lifeCtx}
+			output := &businessEngine{runtime: runtime, ctx: reqCtx}
 			if !isNilValue(checkpoint) {
 				operation := output.newOutputContext(checkpoint)
 				defer operation.cancel()

@@ -42,7 +42,7 @@ import (
 )
 
 // largeAssetSize 大资产阈值
-const largeAssetSize = 1 << 20
+const largeAssetSize = 2 << 20
 
 // assetTypes 扩展名媒体类型与压缩标志
 var assetTypes = map[string]struct {

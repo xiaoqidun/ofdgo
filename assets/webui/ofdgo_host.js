@@ -22,7 +22,7 @@ const LOW_READ_OPERATIONS = new Set([
 	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
 	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
 	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
-	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoMatchFontFiles",
+	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts",
 ]);
 const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoSearchPages"]);
 const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]);
@@ -38,12 +38,13 @@ const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoStructureTargets", "ofdgoStyleResource", "ofdgoFontMenu",
 	"ofdgoListHeaderFooter", "ofdgoActionList", "ofdgoDocumentVersions",
 	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoOutputFormats", "ofdgoExportFormats",
+	"ofdgoMatchNativeLocalFonts",
 ]);
 const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
 	"ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoGetRichText", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
+	"ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
 	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings",
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoRenderBackends",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
@@ -71,6 +72,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
 	"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
 ]);
+const NATIVE_HOST_READ_OPERATIONS = new Set(["ofdgoMatchNativeLocalFonts"]);
 const ONE_WAY_HOST_METHODS = new Set(["release", "drop.release", "title", "window.drag", "engine.cancel", "intelligence.cancel"]);
 const SOURCE_REPLACE_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument",
@@ -84,13 +86,17 @@ function replacesSourceSession(name, args) {
 	return SOURCE_REPLACE_OPERATIONS.has(name) || name === "ofdgoImportImages" && Number(args?.[2]) < 0;
 }
 
+function isReadOnlyOperation(name) {
+	return READ_ONLY_OPERATIONS.has(name) || NATIVE_HOST_READ_OPERATIONS.has(name);
+}
+
 function operationPriority(data) {
 	if (typeof data.priority === "number") return data.priority;
 	if (data.name === "ofdgoRenderPage") {
 		if (typeof data.args?.[7] === "number") return data.args[7];
 		return data.args?.[6] ? 5 : data.preload ? 4 : 2;
 	}
-	if (!READ_ONLY_OPERATIONS.has(data.name)) return data.background ? 8 : 0;
+	if (!isReadOnlyOperation(data.name)) return data.background ? 8 : 0;
 	if (BACKGROUND_FONT_OPERATIONS.has(data.name)) {
 		if (data.name === "ofdgoLoadSource") return 9;
 		return data.background ? 8 : 7;
@@ -131,9 +137,11 @@ function preloadEngineModule() {
 function unpackRenderFrame(message) {
 	const rawFrame = message.__frame;
 	const preMeta = message.__frameMeta;
+	const preSvg = typeof message.__frameSvg === "string" ? message.__frameSvg : null;
 	const frameSvgSafe = Boolean(message.__frameSvgSafe);
 	delete message.__frame;
 	delete message.__frameMeta;
+	delete message.__frameSvg;
 	delete message.__frameSvgSafe;
 	const frame = new Uint8Array(rawFrame.buffer, rawFrame.byteOffset, rawFrame.byteLength);
 	if (frame.byteLength < 4) throw new Error("响应帧格式无效");
@@ -155,7 +163,11 @@ function unpackRenderFrame(message) {
 	const dataBase = data.relativeOffsets ? 4 + metaLen : 0;
 	delete data.relativeOffsets;
 	if (frameSvgSafe) data.svgSafe = true;
-	if (typeof data.svgOffset === "number" && typeof data.svgLength === "number") {
+	if (preSvg !== null) {
+		data.svg = preSvg;
+		delete data.svgOffset;
+		delete data.svgLength;
+	} else if (typeof data.svgOffset === "number" && typeof data.svgLength === "number") {
 		const svgStart = dataBase + data.svgOffset;
 		if (data.svgLength > 0 && svgStart >= dataBase && svgStart + data.svgLength <= frame.byteLength) {
 			data.svg = utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength));
@@ -172,7 +184,9 @@ function unpackRenderFrame(message) {
 			if (!font || typeof font.offset !== "number" || typeof font.length !== "number") continue;
 			const start = dataBase + font.offset;
 			if (font.length > 0 && start >= dataBase && start + font.length <= frame.byteLength) {
-				font.data = frame.slice(start, start + font.length);
+				font.data = frame.byteLength <= font.length * 2
+					? frame.subarray(start, start + font.length)
+					: frame.slice(start, start + font.length);
 			}
 			delete font.offset;
 			delete font.length;
@@ -258,6 +272,7 @@ function unpackWASMMessage(message) {
 		revokeResponseBlobImages(message.data);
 		delete message.__frame;
 		delete message.__frameMeta;
+		delete message.__frameSvg;
 		delete message.__frameSvgSafe;
 		delete message.__rawResultBytes;
 		delete message.data;
@@ -500,7 +515,7 @@ class BrowserScheduler {
 				const owner = this.owner(task.worker, task.data);
 				const group = getGroup(task.worker, task.data.engineID);
 				group.anyOrders.push(task.order);
-				if (!readOnly) group.writeOrders.push(task.order);
+				if (!readOnly && task.data.name !== "ofdgoSaveSnapshot") group.writeOrders.push(task.order);
 				if (!task.worker.batch && owner?.foreground !== false && taskPrio <= 3) {
 					if (readOnly) group.highReadOrders.push(task.order);
 					else group.highWriteOrders.push(task.order);
@@ -544,14 +559,15 @@ class BrowserScheduler {
 						}
 						continue;
 					}
-					const blockedOrder = readOnly ? minOrder(group.writeOrders, group, "writeHead") : minOrder(group.anyOrders, group, "anyHead");
+					const isSnapshot = task.data.name === "ofdgoSaveSnapshot";
+					const blockedOrder = readOnly || isSnapshot ? minOrder(group.writeOrders, group, "writeHead") : minOrder(group.anyOrders, group, "anyHead");
 					if (blockedOrder < task.order) { remaining.push(task); continue; }
 					const stat = getEngineStat(task.worker, task.data.engineID, false);
-					const busy = Boolean(stat && stat.nonSnapshot > 0);
+					const busy = !isSnapshot && Boolean(stat && stat.nonSnapshot > 0);
 					if (busy && task.worker.primary && task.data.name === "ofdgoRenderPage" && taskPrio <= 2) {
 						this.cancelActiveSource(task.worker, task.data.engineID);
 					}
-					const snapshot = task.data.name === "ofdgoSaveSnapshot" && Boolean(stat && stat.snapshot > 0);
+					const snapshot = isSnapshot && Boolean(stat && stat.snapshot > 0);
 					const interactive = task.worker.primary && owner?.foreground === true && taskPrio <= 3;
 					const blockedByHighOnShared = task.worker.shared && taskPrio >= 6 && ((workerHighActive.get(task.worker) || 0) > 0 || unblockedHighFgCount > 0);
 					const continuing = task.worker.primary && Boolean(stat && stat.total > 0);
@@ -1098,18 +1114,25 @@ class BrowserEngine {
 		}, SLOT_IDLE_TTL_MS);
 	}
 
+	packSlotFonts(list) {
+		return (list || []).map(font => {
+			if (!font || font.data === undefined) return font;
+			const raw = font.data;
+			const data = raw instanceof Blob ? raw : (ArrayBuffer.isView(raw) || raw instanceof ArrayBuffer ? new Blob([raw]) : raw);
+			return { name: font.name, data, size: font.size ?? raw?.byteLength ?? raw?.size ?? 0, checksum: font.checksum || "" };
+		});
+	}
+
 	broadcastSlotConfig(name, args) {
 		this.revision++;
 		this.primaryPages.clear();
 		this.sessionKnownFonts.clear();
 		this.sessionKnownImages.clear();
-		if (this.pageSource) {
-			if (name === "ofdgoSetCompatibility") {
-				const compat = args?.[0] ? {...args[0]} : null;
-				this.pageSource.compatibility = compat;
-				if (this.source) this.source.compatibility = compat;
-			} else if (name === "ofdgoConfigure") {
-				const fonts = (args?.[0] || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data, size:font.size ?? font.data?.byteLength ?? font.data?.size ?? 0, checksum:font.checksum || ""} : font);
+		let slotArgs = args;
+		if (name === "ofdgoConfigure") {
+			const fonts = this.packSlotFonts(args?.[0]);
+			slotArgs = [fonts, ...(args || []).slice(1)];
+			if (this.pageSource) {
 				this.pageSource.fonts = fonts;
 				this.pageSource.annotations = args?.[1];
 				if (this.source) {
@@ -1117,6 +1140,10 @@ class BrowserEngine {
 					this.source.annotations = args?.[1];
 				}
 			}
+		} else if (this.pageSource && name === "ofdgoSetCompatibility") {
+			const compat = args?.[0] ? {...args[0]} : null;
+			this.pageSource.compatibility = compat;
+			if (this.source) this.source.compatibility = compat;
 		}
 		for (const slot of [...this.slots]) {
 			if (slot.active) this.cancelSlot(slot, slot.active.requestID);
@@ -1126,7 +1153,7 @@ class BrowserEngine {
 			const previous = slot.ready;
 			slot.ready = previous.catch(() => {}).then(async () => {
 				if (!this.slots.has(slot)) return;
-				await this.callSlot(slot, name, args);
+				await this.callSlot(slot, name, slotArgs);
 				if (this.slots.has(slot)) {
 					slot.readyDone = true;
 					if (!slot.busy) this.scheduleSlotIdle(slot);
@@ -1143,7 +1170,7 @@ class BrowserEngine {
 	configurePages(source) {
 		if (typeof source?.pageLayout === "number" && source.pageLayout > 0) this.pageLayout = source.pageLayout > 1 ? 2 : 1;
 		const current = this.pageSource;
-		const fonts = (source?.fonts || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data, size:font.size ?? font.data?.byteLength ?? font.data?.size ?? 0, checksum:font.checksum || ""} : font);
+		const fonts = this.packSlotFonts(source?.fonts);
 		const sameNames = JSON.stringify(source?.fontNames || []) === JSON.stringify(current?.fontNames || []);
 		const sameCompatibility = JSON.stringify(source?.compatibility || null) === JSON.stringify(current?.compatibility || null);
 		const sameFonts = current ? sameFontList(fonts, current.fonts) : false;
@@ -1441,7 +1468,7 @@ class BrowserEngine {
 			}
 			if (SLOT_SYNC_OPERATIONS.has(data.name) && this.slots.size > 0) {
 				this.broadcastSlotConfig(data.name, data.args);
-			} else {
+			} else if (data.name !== "ofdgoSaveSnapshot") {
 				this.invalidatePages();
 			}
 		}
@@ -2124,7 +2151,7 @@ class NativeHost {
 					return;
 				}
 				if (data.type === "font") return;
-				const parallel = READ_ONLY_OPERATIONS.has(data.name);
+				const parallel = isReadOnlyOperation(data.name);
 				if (parallel && data.preload && worker.pagesPaused) {
 					emit({id:data.id, ok:false, canceled:true, error:"预加载已暂停"});
 					return;
@@ -2197,6 +2224,9 @@ class NativeHost {
 						}
 						catch (error) { await host.release(result, {temporaryOnly:true}); throw error; }
 						if (closed) { await host.release(result, {temporaryOnly:true}); return; }
+						if (data.name === "ofdgoMatchNativeLocalFonts" && Array.isArray(decoded?.data?.fonts)) {
+							decoded.data.fonts = decoded.data.fonts.map(({file, ...font}) => file ? {...font, nativeFile: new NativeFile(file)} : font);
+						}
 						emit({id:data.id, ...decoded});
 					} finally {
 						if (slotHeld) releaseReadSlot();

@@ -2671,7 +2671,7 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 		}
 	}
 	e.pages = slices.Insert(e.pages, at, added...)
-	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsChanged}); change != nil {
 		var afterTail editorTailResources
 		var origTail editorTailResources
 		change.undo = func(e *Editor) {

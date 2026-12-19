@@ -33,11 +33,11 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
-// 磁盘懒读取小页块移位、块大小与环形槽数量常量
+// 磁盘懒读取页块移位、块大小与LRU槽数量常量
 const (
-	diskLazyPageShift = 14
+	diskLazyPageShift = 16
 	diskLazyPageSize  = 1 << diskLazyPageShift
-	diskLazyPageSlots = 8
+	diskLazyPageSlots = 64
 )
 
 // sfntGlyphDataSlot 保存按需读取的单字形原始字节及无锁状态标记
@@ -49,19 +49,39 @@ type sfntGlyphDataSlot struct {
 // sfntGlyphDataBlock 保存256个连续字形的按需字节缓存槽
 type sfntGlyphDataBlock [256]sfntGlyphDataSlot
 
-// diskLazyPage 保存磁盘字体按需读取的对齐16KB页块缓冲
+// sfntBMPBlock 保存256个连续BMP码点的直查字形编号表
+type sfntBMPBlock [256]uint16
+
+// sfntBMPTable 保存256个按需填充的BMP码点直查块指针
+type sfntBMPTable struct {
+	blocks [256]atomic.Pointer[sfntBMPBlock]
+}
+
+// diskLazyPage 保存磁盘字体按需读取的对齐64KB页块缓冲及LRU访问计数
 type diskLazyPage struct {
 	offset int64
 	data   []byte
+	used   uint64
 }
 
-// diskLazyReaderAt 为磁盘字体提供短开只读及有界页块缓存的随机读取实现，绝不常驻文件句柄
+// diskLazyFlight 合并同页块并发磁盘读取的单飞状态
+type diskLazyFlight struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+// diskLazyReaderAt 为磁盘字体提供短开只读、64槽LRU页块缓存、分块单飞及受控短租约句柄的随机读取实现
 type diskLazyReaderAt struct {
-	path  string
-	size  int64
-	mu    sync.Mutex
-	next  int
-	pages [diskLazyPageSlots]diskLazyPage
+	path      string
+	size      int64
+	mu        sync.Mutex
+	clock     uint64
+	pages     [diskLazyPageSlots]diskLazyPage
+	inflight  map[int64]*diskLazyFlight
+	leaseMu   sync.RWMutex
+	leaseFile *os.File
+	leaseRefs int
 }
 
 // sfntReverseGroup 保存按起始字形编号排序的连续区间及前缀最大结束编号
@@ -92,7 +112,12 @@ type sfntLazyState struct {
 type SFNT struct {
 	Tables                             map[string][]byte
 	IsTrueType, IsCFF                  bool
+	headTable, locaTable, glyfTable    []byte
+	hmtxTable, vmtxTable               []byte
+	locaFormat                         uint16
+	fontBBox                           [4]int16
 	cmaps                              []sfntCmap
+	bmp                                atomic.Pointer[sfntBMPTable]
 	hasUnicodeCmap                     bool
 	hasSymbolCmap                      bool
 	hasCmapVariations                  bool
@@ -272,10 +297,25 @@ func parseSFNTTablesCore(table map[string][]byte, isTrueType, isCFF bool) (*SFNT
 	if len(head) != 54 || len(maxp) < 6 || len(hhea) < 36 {
 		return nil, fmt.Errorf("missing or truncated font metrics")
 	}
-	f := &SFNT{Tables: table, IsTrueType: isTrueType, IsCFF: isCFF}
+	f := &SFNT{
+		Tables:     table,
+		IsTrueType: isTrueType,
+		IsCFF:      isCFF,
+		headTable:  head,
+		locaTable:  table["loca"],
+		glyfTable:  table["glyf"],
+		hmtxTable:  table["hmtx"],
+		vmtxTable:  table["vmtx"],
+		fontBBox: [4]int16{
+			int16(binary.BigEndian.Uint16(head[36:])),
+			int16(binary.BigEndian.Uint16(head[38:])),
+			int16(binary.BigEndian.Uint16(head[40:])),
+			int16(binary.BigEndian.Uint16(head[42:])),
+		},
+	}
 	f.units, f.count = binary.BigEndian.Uint16(head[18:]), binary.BigEndian.Uint16(maxp[4:])
 	f.horizontal = binary.BigEndian.Uint16(hhea[34:])
-	if f.units < 16 || f.units > 16384 || f.count == 0 || f.IsTrueType == f.IsCFF || !validSFNTMetrics(table["hmtx"], f.count, f.horizontal) {
+	if f.units < 16 || f.units > 16384 || f.count == 0 || f.IsTrueType == f.IsCFF || !validSFNTMetrics(f.hmtxTable, f.count, f.horizontal) {
 		return nil, fmt.Errorf("invalid font outlines or horizontal metrics")
 	}
 	if vhea := table["vhea"]; vhea != nil {
@@ -283,21 +323,25 @@ func parseSFNTTablesCore(table map[string][]byte, isTrueType, isCFF bool) (*SFNT
 			return nil, fmt.Errorf("truncated vertical metrics header")
 		}
 		f.vertical = binary.BigEndian.Uint16(vhea[34:])
-		if !validSFNTMetrics(table["vmtx"], f.count, f.vertical) {
+		if !validSFNTMetrics(f.vmtxTable, f.count, f.vertical) {
 			return nil, fmt.Errorf("invalid vertical metrics")
 		}
 	}
 	if f.IsTrueType {
 		format := binary.BigEndian.Uint16(head[50:])
-		if format > 1 || len(table["loca"]) < (int(f.count)+1)*(2+2*int(format)) {
+		if format > 1 || len(f.locaTable) < (int(f.count)+1)*(2+2*int(format)) {
 			return nil, fmt.Errorf("invalid glyph location table")
 		}
+		f.locaFormat = format
 	}
 	if err := f.loadCmaps(table["cmap"]); err != nil {
 		return nil, err
 	}
 	return f, nil
 }
+
+// nopFontRelease 空操作释放函数，避免无句柄字体额外闭包分配
+func nopFontRelease() {}
 
 // loadCmaps 解析并校验cmap表内容后更新SFNT字符映射状态
 // 入参: cmapData 原始cmap表字节
@@ -308,6 +352,7 @@ func (f *SFNT) loadCmaps(cmapData []byte) error {
 		return err
 	}
 	f.cmaps = cmaps
+	f.bmp.Store(nil)
 	f.hasUnicodeCmap = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.isUnicode() })
 	f.hasSymbolCmap = !f.hasUnicodeCmap && slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return !c.duplicate && c.isSymbol() })
 	f.hasCmapVariations = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.format == 14 })
@@ -443,6 +488,27 @@ func (f *SFNT) UnitsPerEm() uint16 { return f.units }
 // 返回: uint16 字形数
 func (f *SFNT) NumGlyphs() uint16 { return f.count }
 
+// FontBBox 返回head表声明的全局字体设计单位边界框，无效或非正尺寸时返回false
+// 返回: int16 最小横坐标, int16 最小纵坐标, int16 最大横坐标, int16 最大纵坐标, bool 边界框是否有效
+func (f *SFNT) FontBBox() (int16, int16, int16, int16, bool) {
+	if f == nil || f.fontBBox[0] >= f.fontBBox[2] || f.fontBBox[1] >= f.fontBBox[3] {
+		return 0, 0, 0, 0, false
+	}
+	return f.fontBBox[0], f.fontBBox[1], f.fontBBox[2], f.fontBBox[3], true
+}
+
+// BeginGlyphBatch 为磁盘懒加载字体的批量字形读取开启受控短租约只读句柄，调用方须立即defer释放
+// 返回: func() 释放句柄回调
+func (f *SFNT) BeginGlyphBatch() func() {
+	if f == nil || f.lazy == nil {
+		return nopFontRelease
+	}
+	if dr, ok := f.lazy.reader.(*diskLazyReaderAt); ok && dr != nil {
+		return dr.openLease()
+	}
+	return nopFontRelease
+}
+
 // CmapEntries 返回各编码记录的映射项总数，共享子表按记录分别计数
 // 返回: uint64 用于缓存预算的映射项数量
 func (f *SFNT) CmapEntries() uint64 {
@@ -453,19 +519,31 @@ func (f *SFNT) CmapEntries() uint64 {
 	return count
 }
 
-// GlyphIndex 按Unicode优先级顺序查找字符，仅在无Unicode子表时回退非Unicode子表
+// GlyphIndex 按Unicode优先级顺序查找字符，BMP码点走两级无锁直查表，仅在无Unicode子表时回退非Unicode子表
 // 入参: char 字符
 // 返回: uint16 字形编号
 func (f *SFNT) GlyphIndex(char rune) uint16 {
-	for _, cmap := range f.cmaps {
-		if f.skipCmap(cmap) {
-			continue
+	if uint32(char) <= 0xFFFF {
+		table := f.bmp.Load()
+		if table == nil {
+			created := new(sfntBMPTable)
+			if f.bmp.CompareAndSwap(nil, created) {
+				table = created
+			} else {
+				table = f.bmp.Load()
+			}
 		}
-		if gid, ok := cmap.lookup(char); ok && gid != 0 {
-			return gid
+		bi := uint32(char) >> 8
+		blk := table.blocks[bi].Load()
+		if blk == nil {
+			blk = f.buildBMPBlock(uint16(bi << 8))
+			if !table.blocks[bi].CompareAndSwap(nil, blk) {
+				blk = table.blocks[bi].Load()
+			}
 		}
+		return blk[uint32(char)&0xFF]
 	}
-	return 0
+	return f.lookupCmap(char)
 }
 
 // GlyphToUnicode 返回指定字形在Unicode优先级编码表下对应的全部字符
@@ -584,7 +662,11 @@ func (f *SFNT) GlyphAdvance(gid uint16) uint16 {
 	if gid >= f.count {
 		return 0
 	}
-	return binary.BigEndian.Uint16(f.Tables["hmtx"][int(min(gid, f.horizontal-1))*4:])
+	hmtx := f.hmtxTable
+	if hmtx == nil {
+		hmtx = f.Tables["hmtx"]
+	}
+	return binary.BigEndian.Uint16(hmtx[int(min(gid, f.horizontal-1))*4:])
 }
 
 // GlyphVerticalAdvance 返回纵向字距，无垂直度量时使用em高度
@@ -597,7 +679,11 @@ func (f *SFNT) GlyphVerticalAdvance(gid uint16) uint16 {
 	if gid >= f.count {
 		return 0
 	}
-	return binary.BigEndian.Uint16(f.Tables["vmtx"][int(min(gid, f.vertical-1))*4:])
+	vmtx := f.vmtxTable
+	if vmtx == nil {
+		vmtx = f.Tables["vmtx"]
+	}
+	return binary.BigEndian.Uint16(vmtx[int(min(gid, f.vertical-1))*4:])
 }
 
 // VerticalMetrics 依据OS/2排版标志选择行度量，缺失时使用hhea
@@ -758,6 +844,138 @@ func (f *SFNT) materializeFromReader(reader io.ReaderAt) ([]byte, error) {
 	return data, nil
 }
 
+// lookupCmap 按编码子表优先级直接查询单个字符的字形编号
+// 入参: char 字符
+// 返回: uint16 字形编号
+func (f *SFNT) lookupCmap(char rune) uint16 {
+	for _, cmap := range f.cmaps {
+		if f.skipCmap(cmap) {
+			continue
+		}
+		if gid, ok := cmap.lookup(char); ok && gid != 0 {
+			return gid
+		}
+	}
+	return 0
+}
+
+// buildBMPBlock 按编码子表优先级一次构建256个连续BMP码点的直查块
+// 入参: base 块起始码点，低8位为0
+// 返回: *sfntBMPBlock 填充完成的直查块
+func (f *SFNT) buildBMPBlock(base uint16) *sfntBMPBlock {
+	blk := new(sfntBMPBlock)
+	endCode := uint32(base) + 255
+	for _, cmap := range f.cmaps {
+		if f.skipCmap(cmap) {
+			continue
+		}
+		if cmap.format4 != nil {
+			f4 := cmap.format4
+			low, high := 0, f4.segCount
+			for low < high {
+				mid := low + (high-low)/2
+				if binary.BigEndian.Uint16(f4.data[f4.endPos+mid*2:]) < base {
+					low = mid + 1
+				} else {
+					high = mid
+				}
+			}
+			for seg := low; seg < f4.segCount; seg++ {
+				segStart := uint32(binary.BigEndian.Uint16(f4.data[f4.startPos+seg*2:]))
+				if segStart > endCode {
+					break
+				}
+				segEnd := uint32(binary.BigEndian.Uint16(f4.data[f4.endPos+seg*2:]))
+				if segStart == 0xFFFF && segEnd == 0xFFFF {
+					continue
+				}
+				lo := max(uint32(base), segStart)
+				hi := min(endCode, segEnd)
+				if lo > hi {
+					continue
+				}
+				delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+seg*2:])
+				rangeOffsetPos := f4.rangePos + seg*2
+				rangeOffset := binary.BigEndian.Uint16(f4.data[rangeOffsetPos:])
+				if rangeOffset == 0 {
+					for c := lo; c <= hi; c++ {
+						if blk[c-uint32(base)] == 0 {
+							if gid := uint16(uint16(c) + delta); gid != 0 {
+								blk[c-uint32(base)] = gid
+							}
+						}
+					}
+				} else {
+					for c := lo; c <= hi; c++ {
+						if blk[c-uint32(base)] != 0 {
+							continue
+						}
+						gidPos := rangeOffsetPos + int(rangeOffset) + int(c-segStart)*2
+						if gidPos+2 <= len(f4.data) {
+							if raw := binary.BigEndian.Uint16(f4.data[gidPos:]); raw != 0 {
+								if gid := uint16(raw + delta); gid != 0 {
+									blk[c-uint32(base)] = gid
+								}
+							}
+						}
+					}
+				}
+			}
+			continue
+		}
+		if cmap.mapping != nil {
+			if len(cmap.mapping) <= 256 {
+				for ch, gid := range cmap.mapping {
+					if gid != 0 && uint32(ch) >= uint32(base) && uint32(ch) <= endCode && blk[uint32(ch)-uint32(base)] == 0 {
+						blk[uint32(ch)-uint32(base)] = gid
+					}
+				}
+			} else {
+				for i := uint32(0); i < 256; i++ {
+					if blk[i] == 0 {
+						if gid, ok := cmap.mapping[rune(uint32(base)+i)]; ok && gid != 0 {
+							blk[i] = gid
+						}
+					}
+				}
+			}
+			continue
+		}
+		if len(cmap.groups) >= 12 {
+			nGroups := len(cmap.groups) / 12
+			low, high := 0, nGroups
+			for low < high {
+				mid := low + (high-low)/2
+				if binary.BigEndian.Uint32(cmap.groups[mid*12+4:]) < uint32(base) {
+					low = mid + 1
+				} else {
+					high = mid
+				}
+			}
+			for g := low; g < nGroups; g++ {
+				group := cmap.groups[g*12:]
+				first := binary.BigEndian.Uint32(group)
+				if first > endCode {
+					break
+				}
+				last := binary.BigEndian.Uint32(group[4:])
+				startGlyph := uint64(binary.BigEndian.Uint32(group[8:]))
+				lo := max(uint32(base), first)
+				hi := min(endCode, last)
+				for c := lo; c <= hi; c++ {
+					if !utf8.ValidRune(rune(c)) || blk[c-uint32(base)] != 0 {
+						continue
+					}
+					if gid := startGlyph + uint64(c-first); gid > 0 && gid <= 65535 {
+						blk[c-uint32(base)] = uint16(gid)
+					}
+				}
+			}
+		}
+	}
+	return blk
+}
+
 // hasTable 判断原字体表目录或已加载表中是否存在指定表标签
 // 入参: tag 四字节表标签
 // 返回: bool 是否存在
@@ -794,16 +1012,21 @@ func (f *SFNT) hasBitmapTables() bool {
 	return f != nil && ((f.lazy != nil && f.lazy.hasBitmap) || hasBitmapTables(f.Tables))
 }
 
-// trueTypeGlyphRange 按loca表计算单个TrueType字形在glyf表内的字节起止偏移，不触碰glyf数据
+// trueTypeGlyphRange 按预缓存loca切片计算单个TrueType字形在glyf表内的字节起止偏移，零map查表且不触碰glyf数据
 // 入参: id 字形编号
 // 返回: uint64 起始偏移, uint64 结束偏移, error 索引或边界错误
 func (f *SFNT) trueTypeGlyphRange(id uint16) (uint64, uint64, error) {
-	head, loca := f.Tables["head"], f.Tables["loca"]
-	if len(head) < 52 {
-		return 0, 0, fmt.Errorf("truncated TrueType head")
+	loca, format := f.locaTable, f.locaFormat
+	if loca == nil {
+		head := f.Tables["head"]
+		loca = f.Tables["loca"]
+		if len(head) < 52 {
+			return 0, 0, fmt.Errorf("truncated TrueType head")
+		}
+		format = binary.BigEndian.Uint16(head[50:])
 	}
 	var start, end uint64
-	switch binary.BigEndian.Uint16(head[50:]) {
+	switch format {
 	case 0:
 		offset := int(id) * 2
 		if offset+4 > len(loca) {
@@ -820,7 +1043,9 @@ func (f *SFNT) trueTypeGlyphRange(id uint16) (uint64, uint64, error) {
 		return 0, 0, fmt.Errorf("invalid TrueType loca format")
 	}
 	var glyfLen uint64
-	if glyf := f.Tables["glyf"]; glyf != nil {
+	if f.glyfTable != nil {
+		glyfLen = uint64(len(f.glyfTable))
+	} else if glyf := f.Tables["glyf"]; glyf != nil {
 		glyfLen = uint64(len(glyf))
 	} else if f.lazy != nil {
 		glyfLen = f.lazy.glyfLength
@@ -829,6 +1054,42 @@ func (f *SFNT) trueTypeGlyphRange(id uint16) (uint64, uint64, error) {
 		return 0, 0, fmt.Errorf("invalid TrueType glyph %d range", id)
 	}
 	return start, end, nil
+}
+
+// trueTypeGlyphHeader 零堆分配读取TrueType单字形前10字节头，优先直读内存glyf或单字形缓存
+// 入参: id 字形编号, start 字形起始偏移, end 字形结束偏移, dst 目标10字节数组指针
+// 返回: bool 是否读取成功
+func (f *SFNT) trueTypeGlyphHeader(id uint16, start, end uint64, dst *[10]byte) bool {
+	if end-start < 10 {
+		return false
+	}
+	glyf := f.glyfTable
+	if glyf == nil {
+		glyf = f.Tables["glyf"]
+	}
+	if glyf != nil {
+		if end > uint64(len(glyf)) {
+			return false
+		}
+		copy(dst[:], glyf[start:start+10])
+		return true
+	}
+	lazy := f.lazy
+	if lazy == nil {
+		return false
+	}
+	bi, si := id>>8, id&0xFF
+	if block := lazy.glyfBlocks[bi].Load(); block != nil {
+		slot := &block[si]
+		if slot.state.Load() == 2 && len(slot.data) >= 10 {
+			copy(dst[:], slot.data[:10])
+			return true
+		}
+	}
+	if lazy.reader == nil {
+		return false
+	}
+	return readAtFull(lazy.reader, dst[:], int64(lazy.glyfOffset+start)) == nil
 }
 
 // trueTypeGlyphData 按loca索引读取单字形原始字节，glyf未全量加载时走无锁缓存及按需随机读
@@ -842,19 +1103,23 @@ func (f *SFNT) trueTypeGlyphData(id uint16) ([]byte, error) {
 // 入参: id 字形编号, override 可选外部只读随机流
 // 返回: []byte 只读字形原始字节, error 索引或读取错误
 func (f *SFNT) trueTypeGlyphDataWithReader(id uint16, override io.ReaderAt) ([]byte, error) {
-	if glyf := f.Tables["glyf"]; glyf != nil {
-		return trueTypeGlyphData(f.Tables, id)
-	}
-	lazy := f.lazy
-	if lazy == nil {
-		return nil, fmt.Errorf("missing lazy glyf state")
-	}
 	start, end, err := f.trueTypeGlyphRange(id)
 	if err != nil {
 		return nil, err
 	}
 	if start == end {
 		return nil, nil
+	}
+	glyf := f.glyfTable
+	if glyf == nil {
+		glyf = f.Tables["glyf"]
+	}
+	if glyf != nil {
+		return glyf[start:end], nil
+	}
+	lazy := f.lazy
+	if lazy == nil {
+		return nil, fmt.Errorf("missing lazy glyf state")
 	}
 	bi, si := id>>8, id&0xFF
 	if block := lazy.glyfBlocks[bi].Load(); block != nil {
@@ -891,7 +1156,105 @@ func (f *SFNT) trueTypeGlyphDataWithReader(id uint16, override io.ReaderAt) ([]b
 	return buf, nil
 }
 
-// ReadAt 实现短开只读磁盘随机访问并使用有界16KB页块缓存合并相邻字形读取，绝不持有打开句柄
+// openLease 为批量读取开启受控懒打开短租约，仅发生真实磁盘未命中时才打开句柄，引用归零时立即关闭
+// 返回: func() 释放短租约回调
+func (r *diskLazyReaderAt) openLease() func() {
+	r.leaseMu.Lock()
+	r.leaseRefs++
+	r.leaseMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.leaseMu.Lock()
+			r.leaseRefs--
+			if r.leaseRefs <= 0 {
+				r.leaseRefs = 0
+				if r.leaseFile != nil {
+					_ = r.leaseFile.Close()
+					r.leaseFile = nil
+				}
+			}
+			r.leaseMu.Unlock()
+		})
+	}
+}
+
+// acquireLeaseFile 在活跃批量租约期间按需懒打开只读文件句柄
+func (r *diskLazyReaderAt) acquireLeaseFile() {
+	r.leaseMu.Lock()
+	if r.leaseRefs > 0 && r.leaseFile == nil {
+		if f, err := os.Open(r.path); err == nil {
+			r.leaseFile = f
+		}
+	}
+	r.leaseMu.Unlock()
+}
+
+// readFromDisk 优先复用当前活跃短租约句柄，无活跃租约时短开短关磁盘只读句柄读取指定区间
+// 入参: p 目标缓冲, off 文件偏移
+// 返回: int 实际读取字节数, error 读取错误
+func (r *diskLazyReaderAt) readFromDisk(p []byte, off int64) (int, error) {
+	r.leaseMu.RLock()
+	f := r.leaseFile
+	hasLease := r.leaseRefs > 0
+	if f != nil {
+		n, err := f.ReadAt(p, off)
+		r.leaseMu.RUnlock()
+		return n, err
+	}
+	r.leaseMu.RUnlock()
+	if hasLease {
+		r.acquireLeaseFile()
+		r.leaseMu.RLock()
+		if f := r.leaseFile; f != nil {
+			n, err := f.ReadAt(p, off)
+			r.leaseMu.RUnlock()
+			return n, err
+		}
+		r.leaseMu.RUnlock()
+	}
+	file, err := os.Open(r.path)
+	if err != nil {
+		return 0, err
+	}
+	n, err := file.ReadAt(p, off)
+	_ = file.Close()
+	return n, err
+}
+
+// readFullFromDisk 优先复用短租约句柄读满目标缓冲，无租约时短开只读句柄读满后立即关闭
+// 入参: p 目标缓冲, off 文件偏移
+// 返回: error 读取错误
+func (r *diskLazyReaderAt) readFullFromDisk(p []byte, off int64) error {
+	r.leaseMu.RLock()
+	f := r.leaseFile
+	hasLease := r.leaseRefs > 0
+	if f != nil {
+		err := readAtFull(f, p, off)
+		r.leaseMu.RUnlock()
+		return err
+	}
+	r.leaseMu.RUnlock()
+	if hasLease {
+		r.acquireLeaseFile()
+		r.leaseMu.RLock()
+		if f := r.leaseFile; f != nil {
+			err := readAtFull(f, p, off)
+			r.leaseMu.RUnlock()
+			return err
+		}
+		r.leaseMu.RUnlock()
+	}
+	file, err := os.Open(r.path)
+	if err != nil {
+		return err
+	}
+	err = readAtFull(file, p, off)
+	_ = file.Close()
+	return err
+}
+
+// ReadAt 实现64槽LRU×64KB块缓存与分块单飞的磁盘随机访问，无批量租约时绝不持有打开句柄
 // 入参: p 目标缓冲, off 文件偏移
 // 返回: int 实际读取字节数, error 读取错误
 func (r *diskLazyReaderAt) ReadAt(p []byte, off int64) (int, error) {
@@ -917,6 +1280,8 @@ func (r *diskLazyReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			if pg.offset == pageOff && len(pg.data) > 0 {
 				localOff := int(off - pageOff)
 				if localOff+want <= len(pg.data) {
+					r.clock++
+					pg.used = r.clock
 					n := copy(p[:want], pg.data[localOff:localOff+want])
 					r.mu.Unlock()
 					if eof {
@@ -926,31 +1291,64 @@ func (r *diskLazyReaderAt) ReadAt(p []byte, off int64) (int, error) {
 				}
 			}
 		}
+		if r.inflight != nil {
+			if fl, ok := r.inflight[pageOff]; ok {
+				r.mu.Unlock()
+				<-fl.done
+				if fl.err != nil {
+					return 0, fl.err
+				}
+				localOff := int(off - pageOff)
+				n := copy(p[:want], fl.data[localOff:localOff+want])
+				if eof {
+					return n, io.EOF
+				}
+				return n, nil
+			}
+		} else {
+			r.inflight = make(map[int64]*diskLazyFlight, 4)
+		}
+		fl := &diskLazyFlight{done: make(chan struct{})}
+		r.inflight[pageOff] = fl
 		r.mu.Unlock()
 		pageLen := int(min(int64(diskLazyPageSize), r.size-pageOff))
 		pageBuf := make([]byte, pageLen)
-		file, err := os.Open(r.path)
-		if err != nil {
-			return 0, err
-		}
-		err = readAtFull(file, pageBuf, pageOff)
-		_ = file.Close()
-		if err != nil {
-			return 0, err
-		}
+		err := r.readFullFromDisk(pageBuf, pageOff)
+		fl.data, fl.err = pageBuf, err
 		r.mu.Lock()
-		dup := false
-		for i := range r.pages {
-			if r.pages[i].offset == pageOff && len(r.pages[i].data) > 0 {
-				dup = true
-				break
+		delete(r.inflight, pageOff)
+		if err == nil {
+			dup := false
+			victim := 0
+			minUsed := ^uint64(0)
+			for i := range r.pages {
+				pg := &r.pages[i]
+				if len(pg.data) == 0 {
+					victim = i
+					minUsed = 0
+					break
+				}
+				if pg.offset == pageOff {
+					r.clock++
+					pg.used = r.clock
+					dup = true
+					break
+				}
+				if pg.used < minUsed {
+					minUsed = pg.used
+					victim = i
+				}
+			}
+			if !dup {
+				r.clock++
+				r.pages[victim] = diskLazyPage{offset: pageOff, data: pageBuf, used: r.clock}
 			}
 		}
-		if !dup {
-			r.pages[r.next] = diskLazyPage{offset: pageOff, data: pageBuf}
-			r.next = (r.next + 1) % diskLazyPageSlots
-		}
 		r.mu.Unlock()
+		close(fl.done)
+		if err != nil {
+			return 0, err
+		}
 		localOff := int(off - pageOff)
 		n := copy(p[:want], pageBuf[localOff:localOff+want])
 		if eof {
@@ -958,12 +1356,7 @@ func (r *diskLazyReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		}
 		return n, nil
 	}
-	file, err := os.Open(r.path)
-	if err != nil {
-		return 0, err
-	}
-	n, err := file.ReadAt(p[:want], off)
-	_ = file.Close()
+	n, err := r.readFromDisk(p[:want], off)
 	if err == nil && eof {
 		return n, io.EOF
 	}
@@ -1534,9 +1927,16 @@ func (f *SFNT) glyphCharacters(gid uint16) []rune {
 // 入参: gid 字形编号, vertical 是否读取顶部边距
 // 返回: int16 边距
 func (f *SFNT) sideBearing(gid uint16, vertical bool) int16 {
-	data, count := f.Tables["hmtx"], f.horizontal
+	data, count := f.hmtxTable, f.horizontal
 	if vertical {
-		data, count = f.Tables["vmtx"], f.vertical
+		data, count = f.vmtxTable, f.vertical
+	}
+	if data == nil {
+		if vertical {
+			data = f.Tables["vmtx"]
+		} else {
+			data = f.Tables["hmtx"]
+		}
 	}
 	if count == 0 || gid >= f.count {
 		return 0

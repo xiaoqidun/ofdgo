@@ -148,6 +148,21 @@ func editorResourceReferenceKind(key string, resource bool) int {
 // 入参: value 标识文本
 // 返回: string 标准十进制标识，无效时为空
 func editorResourceID(value string) string {
+	if n := len(value); n > 0 && n <= 10 && value[0] >= '1' && value[0] <= '9' {
+		var id uint64
+		fast := true
+		for i := 0; i < n; i++ {
+			c := value[i]
+			if c < '0' || c > '9' {
+				fast = false
+				break
+			}
+			id = id*10 + uint64(c-'0')
+		}
+		if fast && id <= 0xFFFFFFFF {
+			return value
+		}
+	}
 	id, err := strconv.ParseUint(strings.Trim(value, " \t\r\n"), 10, 32)
 	if err != nil || id == 0 {
 		return ""

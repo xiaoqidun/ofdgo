@@ -30,12 +30,15 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"math/bits"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -100,7 +103,31 @@ var (
 			return &svgPageVisitor{}
 		},
 	}
+	svgGlyphOutlinePool = sync.Pool{
+		New: func() any {
+			return &svgGlyphOutlineBuilder{path: make(GeometryPath, 0, 128)}
+		},
+	}
 )
+
+// svgGlyphOutlineBuilder 提供可池化复用的字形轮廓构建缓冲，消除频繁扩容导致的堆分配
+type svgGlyphOutlineBuilder struct {
+	path GeometryPath
+}
+
+// svgPrescanTextKey 按原始TextCode切片指针、数量与页内字体序号定位预扫字形编号序列
+type svgPrescanTextKey struct {
+	ptr    *TextCode
+	count  int
+	fontID uint32
+}
+
+// svgPrescanTextEntry 记录预扫字形编号序列在复用缓冲中的区间与分片长度起始偏移
+type svgPrescanTextEntry struct {
+	idStart   int
+	idLen     int
+	lensStart int
+}
 
 // packed1BitImage 为支持1-bit打包位图零展开直读的隐式Interface
 type packed1BitImage interface {
@@ -388,14 +415,17 @@ type svgPageVisitor struct {
 	glyphFontPtrIDs       map[*PreparedFont]uint32
 	glyphFontSeq          uint32
 	glyphPrescan          map[svgEMGlyphKey]uint16
+	prescanText           map[svgPrescanTextKey]svgPrescanTextEntry
+	prescanGlyphIDs       []uint16
+	prescanCodeLens       []int
 	emGlyphSeen           map[svgEMGlyphKey]uint8
 	emGlyphDefs           map[svgEMGlyphKey]svgEMGlyphDef
 	glyphSeen             map[svgGlyphDefKey]uint8
 	glyphDefs             map[svgGlyphDefKey]string
 	glyphBodies           map[svgGlyphDefKey]svgCachedGlyphBody
 	glyphBodyArena        []byte
-	shapeSeen             map[uint64][][]byte
-	shapeDefs             map[uint64][]svgBytesDefEntry
+	shapeSeen             map[[2]uint64]struct{}
+	shapeDefs             map[[2]uint64]string
 	objects               map[*GraphicObject]string
 	exportObjects         []svgExportObject
 	exportCursor          int
@@ -427,6 +457,7 @@ type svgPageVisitor struct {
 	qOps                  []svgQuantOp
 	emPaths               []GeometryPath
 	glyphScratch          []GeometrySegment
+	glyphOutlineBuf       svgGlyphOutlineBuilder
 	textDepth             int
 	b64Buf                *[]byte
 	pendingPath           []byte
@@ -649,6 +680,23 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 			v.glyphPrescan = nil
 		}
 	}
+	if v.prescanText != nil {
+		if clearSVGMap(len(v.prescanText)) {
+			clear(v.prescanText)
+		} else {
+			v.prescanText = nil
+		}
+	}
+	if cap(v.prescanGlyphIDs) > 16384 {
+		v.prescanGlyphIDs = nil
+	} else {
+		v.prescanGlyphIDs = v.prescanGlyphIDs[:0]
+	}
+	if cap(v.prescanCodeLens) > 4096 {
+		v.prescanCodeLens = nil
+	} else {
+		v.prescanCodeLens = v.prescanCodeLens[:0]
+	}
 	if v.emGlyphSeen != nil {
 		if clearSVGMap(len(v.emGlyphSeen)) {
 			clear(v.emGlyphSeen)
@@ -743,6 +791,11 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	} else {
 		v.glyphScratch = v.glyphScratch[:0]
 	}
+	if cap(v.glyphOutlineBuf.path) > 4096 {
+		v.glyphOutlineBuf.path = nil
+	} else {
+		v.glyphOutlineBuf.path = v.glyphOutlineBuf.path[:0]
+	}
 	clear(v.images)
 	v.images = nil
 	clear(v.exportObjects)
@@ -820,6 +873,78 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.pendingHasStroke = false
 	v.pattern = false
 	svgVisitorPool.Put(v)
+}
+
+// forEachTextCodeRune 零分配流式解码OFD文本编码中的Unicode字符与十六进制转义序列
+// 入参: value 文本编码内容, fn 逐字符回调
+func forEachTextCodeRune(value string, fn func(rune)) {
+	if strings.ContainsAny(value, "\r\n") {
+		value = strings.TrimSpace(value)
+	}
+	if !strings.Contains(value, "\\") {
+		for _, ch := range value {
+			fn(ch)
+		}
+		return
+	}
+	for i := 0; i < len(value); {
+		if value[i] == '\\' && i+5 <= len(value) {
+			if code, ok := parseHex4Code(value[i+1 : i+5]); ok {
+				decoded := rune(code)
+				if !utf16.IsSurrogate(decoded) {
+					fn(decoded)
+					i += 5
+					continue
+				}
+				if decoded >= 0xd800 && decoded <= 0xdbff && i+10 <= len(value) && value[i+5] == '\\' {
+					if low, ok := parseHex4Code(value[i+6 : i+10]); ok && low >= 0xdc00 && low <= 0xdfff {
+						fn(utf16.DecodeRune(decoded, rune(low)))
+						i += 10
+						continue
+					}
+				}
+			}
+		}
+		ch, width := utf8.DecodeRuneInString(value[i:])
+		fn(ch)
+		i += width
+	}
+}
+
+// hashSVGQuantOps128 对归零后的定点量化路径指令流式计算128位结构哈希，零字符串格式化与零堆分配
+// 入参: ops 量化路径指令, ox 水平归零偏移, oy 垂直归零偏移, prec 坐标小数位数
+// 返回: [2]uint64 128位结构哈希
+func hashSVGQuantOps128(ops []svgQuantOp, ox, oy int64, prec int) [2]uint64 {
+	mix := func(h1, h2, v uint64) (uint64, uint64) {
+		hi1, lo1 := bits.Mul64(h1^v, 0x9e3779b97f4a7c15)
+		hi2, lo2 := bits.Mul64(h2^bits.RotateLeft64(v, 27), 0xbf58476d1ce4e5b9)
+		return lo1 ^ hi1, lo2 ^ hi2
+	}
+	h1 := uint64(len(ops)) ^ (uint64(prec) << 32) ^ 0x243f6a8885a308d3
+	h2 := uint64(len(ops))*0x94d049bb133111eb ^ uint64(prec) ^ 0x13198a2e03707344
+	for _, op := range ops {
+		h1, h2 = mix(h1, h2, uint64(op.verb)+0x517cc1b727220a95)
+		switch op.verb {
+		case GeometryMove, GeometryLine:
+			h1, h2 = mix(h1, h2, uint64(op.x-ox))
+			h1, h2 = mix(h1, h2, uint64(op.y-oy))
+		case GeometryQuad:
+			h1, h2 = mix(h1, h2, uint64(op.c1x-ox))
+			h1, h2 = mix(h1, h2, uint64(op.c1y-oy))
+			h1, h2 = mix(h1, h2, uint64(op.x-ox))
+			h1, h2 = mix(h1, h2, uint64(op.y-oy))
+		case GeometryCubic:
+			h1, h2 = mix(h1, h2, uint64(op.c1x-ox))
+			h1, h2 = mix(h1, h2, uint64(op.c1y-oy))
+			h1, h2 = mix(h1, h2, uint64(op.c2x-ox))
+			h1, h2 = mix(h1, h2, uint64(op.c2y-oy))
+			h1, h2 = mix(h1, h2, uint64(op.x-ox))
+			h1, h2 = mix(h1, h2, uint64(op.y-oy))
+		}
+	}
+	h1, h2 = mix(h1, h2, h2^uint64(len(ops)))
+	h2, h1 = mix(h2, h1, h1^0xd6e8feb86659fd93)
+	return [2]uint64{h1, h2}
 }
 
 // RenderStampToSVG 构造独立透明背景单页视图并将印章渲染为SVG
@@ -1823,13 +1948,12 @@ func svgPixelDigest(ctx context.Context, img image.Image, limit int) ([32]byte, 
 		if len(raw) == 0 {
 			return [32]byte{}, false
 		}
+		sum, mime := encoded.ContentMeta()
 		h := sha256.New()
 		h.Write([]byte("encoded:"))
-		h.Write([]byte(encoded.MIME()))
+		h.Write([]byte(mime))
 		h.Write([]byte{0})
-		if !writeDigestBytes(ctx, h, raw) {
-			return [32]byte{}, false
-		}
+		h.Write(sum[:])
 		var digest [32]byte
 		h.Sum(digest[:0])
 		return digest, true
@@ -1939,6 +2063,35 @@ func svgPixelDigest(ctx context.Context, img image.Image, limit int) ([32]byte, 
 	var digest [32]byte
 	h.Sum(digest[:0])
 	return digest, true
+}
+
+// MoveTo 开始子路径
+// 入参: x 横坐标, y 纵坐标
+func (p *svgGlyphOutlineBuilder) MoveTo(x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryMove, End: Point{X: x, Y: -y}})
+}
+
+// LineTo 添加直线
+// 入参: x 横坐标, y 纵坐标
+func (p *svgGlyphOutlineBuilder) LineTo(x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryLine, End: Point{X: x, Y: -y}})
+}
+
+// QuadTo 添加二次贝塞尔曲线
+// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
+func (p *svgGlyphOutlineBuilder) QuadTo(cx, cy, x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: cx, Y: -cy}, End: Point{X: x, Y: -y}})
+}
+
+// CubeTo 添加三次贝塞尔曲线
+// 入参: ax 第一控制点横坐标, ay 第一控制点纵坐标, bx 第二控制点横坐标, by 第二控制点纵坐标, x 终点横坐标, y 终点纵坐标
+func (p *svgGlyphOutlineBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryCubic, Control1: Point{X: ax, Y: -ay}, Control2: Point{X: bx, Y: -by}, End: Point{X: x, Y: -y}})
+}
+
+// Close 闭合当前子路径
+func (p *svgGlyphOutlineBuilder) Close() {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryClose})
 }
 
 // clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
@@ -2263,15 +2416,38 @@ func (r *Renderer) RenderFontPreview(ctx context.Context, id string, writer io.W
 	if !ok {
 		return fmt.Errorf("font outlines: %w", ErrBackendUnavailable)
 	}
+	var sfntMetrics sfntFontMetrics
+	var hasSFNT bool
+	var previewOutline *svgGlyphOutlineBuilder
+	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
+		sfntMetrics = sfnt
+		hasSFNT = true
+		previewOutline = svgGlyphOutlinePool.Get().(*svgGlyphOutlineBuilder)
+		defer func() {
+			if cap(previewOutline.path) <= 4096 {
+				previewOutline.path = previewOutline.path[:0]
+				svgGlyphOutlinePool.Put(previewOutline)
+			}
+		}()
+	}
 	var paths bytes.Buffer
 	count := 0
 	for glyph := uint16(1); glyph < metrics.NumGlyphs() && count < 32; glyph++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		outline, err := outlines.GlyphOutline(glyph, 24)
-		if err != nil {
-			return err
+		var outline GeometryPath
+		if hasSFNT {
+			previewOutline.path = previewOutline.path[:0]
+			if err := sfntMetrics.outlines.Path(previewOutline, glyph, 24.0/float64(sfntMetrics.UnitsPerEm())); err != nil {
+				return err
+			}
+			outline = previewOutline.path
+		} else {
+			outline, err = outlines.GlyphOutline(glyph, 24)
+			if err != nil {
+				return err
+			}
 		}
 		box, err := outline.Bounds()
 		if err != nil {
@@ -3736,6 +3912,150 @@ func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) er
 	return nil
 }
 
+// preparedOutlinesEM 使用池化轮廓构建缓冲批量提取并缓存单位EM空间字形轮廓，消除反复扩容分配
+// 入参: prepared 字体, metrics 度量, glyphs 字形编号, dst 可选复用结果切片, reentrant 是否处于重入渲染
+// 返回: []GeometryPath 同序只读EM轮廓, error 能力或解析错误
+func (v *svgPageVisitor) preparedOutlinesEM(prepared *PreparedFont, metrics FontMetrics, glyphs []uint16, dst []GeometryPath, reentrant bool) ([]GeometryPath, error) {
+	sfnt, isSFNT := asSFNTFontMetrics(metrics)
+	if !isSFNT {
+		return v.renderer.preparedOutlinesEM(prepared, metrics, glyphs, dst)
+	}
+	if len(glyphs) == 0 {
+		return dst[:0], nil
+	}
+	key := glyphOutlineKey{digest: prepared.digest}
+	if key.digest == ([32]byte{}) {
+		key.font = prepared
+	}
+	var result []GeometryPath
+	if cap(dst) >= len(glyphs) {
+		result = dst[:len(glyphs)]
+		clear(result)
+	} else {
+		result = make([]GeometryPath, len(glyphs))
+	}
+	var idxArr [64]int
+	var missArr [64]uint16
+	var indices []int
+	missing := missArr[:0]
+	var unique map[uint16]int
+	for i, glyph := range glyphs {
+		if i&63 == 0 && v.ctx != nil {
+			if err := v.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		key.glyph = glyph
+		if path, ok := v.renderer.glyphOutlines.get(key); ok {
+			result[i] = path
+			continue
+		}
+		if indices == nil {
+			if len(glyphs) <= len(idxArr) {
+				indices = idxArr[:len(glyphs)]
+			} else {
+				indices = make([]int, len(glyphs))
+			}
+			for j := range indices {
+				indices[j] = -1
+			}
+		}
+		index := -1
+		if unique != nil {
+			if existing, ok := unique[glyph]; ok {
+				index = existing
+			}
+		} else {
+			for k, m := range missing {
+				if m == glyph {
+					index = k
+					break
+				}
+			}
+		}
+		if index < 0 {
+			if len(missing) == 16 && unique == nil {
+				unique = make(map[uint16]int, len(glyphs))
+				for k, m := range missing {
+					unique[m] = k
+				}
+			}
+			index = len(missing)
+			missing = append(missing, glyph)
+			if unique != nil {
+				unique[glyph] = index
+			}
+		}
+		indices[i] = index
+	}
+	if len(missing) == 0 {
+		return result, nil
+	}
+	var builder *svgGlyphOutlineBuilder
+	if reentrant {
+		builder = svgGlyphOutlinePool.Get().(*svgGlyphOutlineBuilder)
+		defer func() {
+			if cap(builder.path) <= 4096 {
+				builder.path = builder.path[:0]
+				svgGlyphOutlinePool.Put(builder)
+			}
+		}()
+	} else {
+		if cap(v.glyphOutlineBuf.path) < 128 {
+			v.glyphOutlineBuf.path = make(GeometryPath, 0, 128)
+		}
+		builder = &v.glyphOutlineBuf
+	}
+	scale := 1.0 / float64(sfnt.UnitsPerEm())
+	numGlyphs := sfnt.NumGlyphs()
+	var pathArr [16]GeometryPath
+	var paths []GeometryPath
+	if len(missing) <= len(pathArr) {
+		paths = pathArr[:len(missing)]
+	} else {
+		paths = make([]GeometryPath, len(missing))
+	}
+	var batchBuf [16]glyphOutlineBatchItem
+	batchItems := batchBuf[:0]
+	if len(missing) > len(batchBuf) {
+		batchItems = make([]glyphOutlineBatchItem, 0, len(missing))
+	}
+	for i, glyph := range missing {
+		if i&15 == 0 && v.ctx != nil {
+			if err := v.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if glyph >= numGlyphs {
+			return nil, fmt.Errorf("invalid glyph or size")
+		}
+		builder.path = builder.path[:0]
+		if err := sfnt.outlines.Path(builder, glyph, scale); err != nil {
+			return nil, err
+		}
+		var path GeometryPath
+		if len(builder.path) > 0 {
+			path = make(GeometryPath, len(builder.path))
+			copy(path, builder.path)
+		}
+		paths[i] = path
+		key.glyph = glyph
+		batchItems = append(batchItems, glyphOutlineBatchItem{key: key, path: path, cost: len(path)*96 + 128})
+	}
+	if v.ctx != nil {
+		if err := v.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	v.renderer.glyphOutlines.putBatch(batchItems)
+	for i, index := range indices {
+		if index >= 0 {
+			result[i] = paths[index]
+		}
+	}
+	return result, nil
+}
+
 // drawTextObjectDirect 在默认几何后端下读取EM空间共享字形轮廓并就地变换量化写入SVG，免除segArena整段堆分配
 // 入参: object 文字对象, state 继承状态, shouldFill 是否填充, shouldStroke 是否描边, needText 是否同步采集页面文本
 // 返回: bool 是否已由直写路径处理, error 渲染或写入错误
@@ -3800,12 +4120,16 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 	}
 	ascent, descent, _ := metrics.VerticalMetrics()
 	unit := size / float64(metrics.UnitsPerEm())
+	origTextCodes := object.TextCode
 	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
 	effectiveObj := object
 	effectiveObj.Size = size
-	var trEntryBuf [8]textGlyphTransformEntry
-	var trGlyphBuf [16]textGlyph
-	trCursor, _, _ := v.renderer.textObjectGlyphTransformCursorInto(id, object, trEntryBuf[:0], trGlyphBuf[:0])
+	var trCursor textGlyphTransformCursor
+	if len(object.CGTransform) > 0 {
+		var trEntryBuf [8]textGlyphTransformEntry
+		var trGlyphBuf [16]textGlyph
+		trCursor, _, _ = v.renderer.textObjectGlyphTransformCursorInto(id, object, trEntryBuf[:0], trGlyphBuf[:0])
+	}
 	var textRun TextRun
 	var runeRemap []int
 	var lines textLineScanner
@@ -3887,8 +4211,15 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 	clipRect := rc.rect
 	clipIsRect := rc.hasRect
 	var glyphBoundsProvider FontGlyphBounds
+	var sfntBounds sfntFontMetrics
+	hasSFNTBounds := false
 	if needText {
-		glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
+		if sfnt, ok := asSFNTFontMetrics(metrics); ok {
+			sfntBounds = sfnt
+			hasSFNTBounds = true
+		} else {
+			glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
+		}
 	}
 	fastSolidFill := drawVisible && shouldFill && !shouldStroke && paintVisible(fill) && fill.Kind == PaintSolid
 	useGlyphReuse := fastSolidFill && !v.mergeGlyphPaths && !v.collectClips
@@ -3896,7 +4227,7 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 	var baseGlyphKey svgGlyphDefKey
 	var emGlyphFontID uint32
 	var emGlyphFlags uint8
-	if useGlyphReuse || useGlyphBodyCache {
+	if useGlyphReuse || useGlyphBodyCache || (len(v.prescanText) > 0 && len(object.CGTransform) == 0 && len(origTextCodes) > 0) {
 		var fontPtr *PreparedFont
 		if prepared.digest == ([32]byte{}) {
 			fontPtr = prepared
@@ -3905,15 +4236,24 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 			emGlyphFlags |= 1
 		}
 		emGlyphFontID = v.glyphFontKeyID(prepared.digest, fontPtr)
-		baseGlyphKey = svgGlyphDefKey{
-			fontID: emGlyphFontID,
-			flags:  emGlyphFlags,
-			size:   normFloatBits(size),
-			a:      normFloatBits(glyphMat.a),
-			b:      normFloatBits(glyphMat.b),
-			c:      normFloatBits(glyphMat.c),
-			d:      normFloatBits(glyphMat.d),
+		if useGlyphReuse || useGlyphBodyCache {
+			baseGlyphKey = svgGlyphDefKey{
+				fontID: emGlyphFontID,
+				flags:  emGlyphFlags,
+				size:   normFloatBits(size),
+				a:      normFloatBits(glyphMat.a),
+				b:      normFloatBits(glyphMat.b),
+				c:      normFloatBits(glyphMat.c),
+				d:      normFloatBits(glyphMat.d),
+			}
 		}
+	}
+	var prescanEntry svgPrescanTextEntry
+	hasPrescanIDs := false
+	prescanPos := 0
+	if len(v.prescanText) > 0 && len(object.CGTransform) == 0 && len(origTextCodes) > 0 && len(origTextCodes) == len(object.TextCode) {
+		prescanEntry, hasPrescanIDs = v.prescanText[svgPrescanTextKey{ptr: unsafe.SliceData(origTextCodes), count: len(origTextCodes), fontID: emGlyphFontID}]
+		prescanPos = prescanEntry.idStart
 	}
 	prec, scale := svgPrecisionScale(v.precision)
 	fscale := float64(scale)
@@ -3929,27 +4269,34 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 	}()
 	codeOffset, textOffset := 0, 0
 	var glyphBuf [32]textGlyph
-	for _, code := range object.TextCode {
+	for ci, code := range object.TextCode {
 		if needText && lines.next(code) {
 			textOffset++
 		}
-		runes := textCodeRunes(code.Value)
 		var idBuf [64]uint16
 		var ids []uint16
 		var spans [][2]int
+		runeCount := 0
 		if code.Index == "" && len(trCursor.entries) == 0 {
-			if len(runes) <= len(idBuf) {
-				ids = idBuf[:len(runes)]
+			if hasPrescanIDs {
+				if prescanEntry.lensStart < 0 {
+					ids = v.prescanGlyphIDs[prescanEntry.idStart : prescanEntry.idStart+prescanEntry.idLen]
+				} else {
+					n := v.prescanCodeLens[prescanEntry.lensStart+ci]
+					ids = v.prescanGlyphIDs[prescanPos : prescanPos+n]
+					prescanPos += n
+				}
+				runeCount = len(ids)
 			} else {
-				ids = make([]uint16, len(runes))
-			}
-			for i, r := range runes {
-				ids[i] = metrics.GlyphIndex(r)
-			}
-			if needText {
-				spans = trCursor.spans(runes, codeOffset)
+				ids = idBuf[:0]
+				forEachTextCodeRune(code.Value, func(r rune) {
+					ids = append(ids, metrics.GlyphIndex(r))
+				})
+				runeCount = len(ids)
 			}
 		} else {
+			runes := textCodeRunes(code.Value)
+			runeCount = len(runes)
 			var glyphs []textGlyph
 			if code.Index != "" {
 				glyphs = v.renderer.parseIndexGlyphs(code.Index, id)
@@ -3973,8 +4320,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 				}
 				gid := uint16(glyph.GlyphID)
 				if glyph.GlyphID < 0 {
-					characters := []rune(glyph.Text)
-					gid = metrics.GlyphIndex(characters[0])
+					ch, _ := utf8.DecodeRuneInString(glyph.Text)
+					gid = metrics.GlyphIndex(ch)
 				}
 				ids[i] = gid
 			}
@@ -3982,9 +4329,9 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 		var emPaths []GeometryPath
 		if drawVisible || (needText && glyphBoundsProvider == nil) {
 			if reentrant {
-				emPaths, err = v.renderer.preparedOutlinesEM(prepared, metrics, ids, nil)
+				emPaths, err = v.preparedOutlinesEM(prepared, metrics, ids, nil, true)
 			} else {
-				emPaths, err = v.renderer.preparedOutlinesEM(prepared, metrics, ids, v.emPaths)
+				emPaths, err = v.preparedOutlinesEM(prepared, metrics, ids, v.emPaths, false)
 				if err == nil {
 					v.emPaths = emPaths
 				}
@@ -4018,7 +4365,19 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 				bounds := Box{Y: -float64(ascent) * unit, W: width, H: (float64(ascent) + float64(descent)) * unit}
 				var shape Box
 				hasShape := false
-				if glyphBoundsProvider != nil {
+				if hasSFNTBounds {
+					if cached, hit := sfntBounds.cachedGlyphBounds(gid, size); hit {
+						shape = cached
+						hasShape = shape != (Box{})
+					} else if len(emPath) > 0 {
+						shape, err = emPath.Bounds()
+						if err != nil {
+							return true, err
+						}
+						shape = Box{X: shape.X * size, Y: shape.Y * size, W: shape.W * size, H: shape.H * size}
+						hasShape = shape != (Box{})
+					}
+				} else if glyphBoundsProvider != nil {
 					shape, err = glyphBoundsProvider.GlyphBounds(gid, size)
 					if err != nil {
 						return true, err
@@ -4046,8 +4405,13 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 						return true, err
 					}
 				}
-				span := spans[i]
-				startIdx, endIdx := textOffset+span[0], textOffset+span[1]
+				var startIdx, endIdx int
+				if spans != nil {
+					span := spans[i]
+					startIdx, endIdx = textOffset+span[0], textOffset+span[1]
+				} else {
+					startIdx, endIdx = textOffset+i, textOffset+i+1
+				}
 				if runeRemap != nil {
 					maxPos := len(runeRemap) - 1
 					startIdx = runeRemap[min(startIdx, maxPos)]
@@ -4211,10 +4575,10 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 				}
 			}
 		}
-		codeOffset += len(runes)
+		codeOffset += runeCount
 		if needText {
 			if code.Index == "" {
-				textOffset += len(runes)
+				textOffset += runeCount
 			} else {
 				textOffset++
 			}
@@ -4319,6 +4683,53 @@ func (v *svgPageVisitor) prescanPageGlyphCounts(page *PageContent) {
 		}
 		key := svgEMGlyphKey{fontID: pf.fontKeyID, flags: flags}
 		if len(obj.CGTransform) == 0 {
+			allDirect := true
+			for _, code := range obj.TextCode {
+				if code.Index != "" {
+					allDirect = false
+					break
+				}
+			}
+			if allDirect {
+				tKey := svgPrescanTextKey{ptr: unsafe.SliceData(obj.TextCode), count: len(obj.TextCode), fontID: pf.fontKeyID}
+				if existing, ok := v.prescanText[tKey]; ok {
+					for _, gid := range v.prescanGlyphIDs[existing.idStart : existing.idStart+existing.idLen] {
+						if gid != 0 {
+							key.glyphID = gid
+							if v.glyphPrescan[key] < math.MaxUint16 {
+								v.glyphPrescan[key]++
+							}
+						}
+					}
+					return
+				}
+				idStart := len(v.prescanGlyphIDs)
+				lensStart := -1
+				if len(obj.TextCode) > 1 {
+					lensStart = len(v.prescanCodeLens)
+				}
+				for _, code := range obj.TextCode {
+					cStart := len(v.prescanGlyphIDs)
+					forEachTextCodeRune(code.Value, func(ch rune) {
+						gid := pf.metrics.GlyphIndex(ch)
+						v.prescanGlyphIDs = append(v.prescanGlyphIDs, gid)
+						if gid != 0 {
+							key.glyphID = gid
+							if v.glyphPrescan[key] < math.MaxUint16 {
+								v.glyphPrescan[key]++
+							}
+						}
+					})
+					if lensStart >= 0 {
+						v.prescanCodeLens = append(v.prescanCodeLens, len(v.prescanGlyphIDs)-cStart)
+					}
+				}
+				if v.prescanText == nil {
+					v.prescanText = make(map[svgPrescanTextKey]svgPrescanTextEntry, 64)
+				}
+				v.prescanText[tKey] = svgPrescanTextEntry{idStart: idStart, idLen: len(v.prescanGlyphIDs) - idStart, lensStart: lensStart}
+				return
+			}
 			for _, code := range obj.TextCode {
 				if code.Index != "" {
 					glyphs := v.renderer.parseIndexGlyphs(code.Index, fontID)
@@ -4332,29 +4743,14 @@ func (v *svgPageVisitor) prescanPageGlyphCounts(page *PageContent) {
 					}
 					continue
 				}
-				val := code.Value
-				if strings.ContainsAny(val, "\r\n") {
-					val = strings.TrimSpace(val)
-				}
-				if !strings.Contains(val, "\\") {
-					for _, ch := range val {
-						if gid := pf.metrics.GlyphIndex(ch); gid != 0 {
-							key.glyphID = gid
-							if v.glyphPrescan[key] < math.MaxUint16 {
-								v.glyphPrescan[key]++
-							}
-						}
-					}
-					continue
-				}
-				for _, ch := range textCodeRunes(val) {
+				forEachTextCodeRune(code.Value, func(ch rune) {
 					if gid := pf.metrics.GlyphIndex(ch); gid != 0 {
 						key.glyphID = gid
 						if v.glyphPrescan[key] < math.MaxUint16 {
 							v.glyphPrescan[key]++
 						}
 					}
-				}
+				})
 			}
 			return
 		}
@@ -4626,9 +5022,13 @@ func appendSVGShortFloatParsed(buf []byte, v float64, prec int) ([]byte, float64
 	}
 	var tmp [32]byte
 	raw := strconv.AppendFloat(tmp[:0], v, 'g', prec, 64)
-	parsed, err := strconv.ParseFloat(string(raw), 64)
-	if err != nil {
-		parsed = v
+	parsed, ok := parseOFDFastFloatCore(raw)
+	if !ok {
+		var err error
+		parsed, err = strconv.ParseFloat(string(raw), 64)
+		if err != nil {
+			parsed = v
+		}
 	}
 	s := raw
 	if len(s) >= 2 && s[0] == '0' && s[1] == '.' {
@@ -5732,83 +6132,67 @@ func (v *svgPageVisitor) writeSolidQuantPath(srcPath GeometryPath, srcMatrix Mat
 // 返回: bool 是否已由use复用写出, error 写入错误
 func (v *svgPageVisitor) tryWriteReusableShape(qOps []svgQuantOp, box svgIntBox, prec int, scale int64, c color.RGBA, evenOdd bool, clip *GeometryPath) (bool, error) {
 	ox, oy := box.minX, box.minY
-	dBuf := v.pathData[:0]
-	var cursor svgPathCursor
-	for i, op := range qOps {
-		switch op.verb {
-		case GeometryMove:
-			qOps[i].x -= ox
-			qOps[i].y -= oy
-		case GeometryLine:
-			qOps[i].x -= ox
-			qOps[i].y -= oy
-		case GeometryQuad:
-			qOps[i].c1x -= ox
-			qOps[i].c1y -= oy
-			qOps[i].x -= ox
-			qOps[i].y -= oy
-		case GeometryCubic:
-			qOps[i].c1x -= ox
-			qOps[i].c1y -= oy
-			qOps[i].c2x -= ox
-			qOps[i].c2y -= oy
-			qOps[i].x -= ox
-			qOps[i].y -= oy
+	hash := hashSVGQuantOps128(qOps, ox, oy, prec)
+	defID, defined := v.shapeDefs[hash]
+	if defined {
+		if defID == "" {
+			return false, nil
 		}
-	}
-	dBuf = appendCompactSVGGeomOps(dBuf, qOps, prec, scale, &cursor)
-	for i, op := range qOps {
-		switch op.verb {
-		case GeometryMove:
-			qOps[i].x += ox
-			qOps[i].y += oy
-		case GeometryLine:
-			qOps[i].x += ox
-			qOps[i].y += oy
-		case GeometryQuad:
-			qOps[i].c1x += ox
-			qOps[i].c1y += oy
-			qOps[i].x += ox
-			qOps[i].y += oy
-		case GeometryCubic:
-			qOps[i].c1x += ox
-			qOps[i].c1y += oy
-			qOps[i].c2x += ox
-			qOps[i].c2y += oy
-			qOps[i].x += ox
-			qOps[i].y += oy
-		}
-	}
-	v.pathData = dBuf
-	if len(dBuf) < 88 {
-		return false, nil
-	}
-	if v.hashSeed == (maphash.Seed{}) {
-		v.hashSeed = maphash.MakeSeed()
-	}
-	hash := maphash.Bytes(v.hashSeed, dBuf)
-	defID := ""
-	defined := false
-	for _, item := range v.shapeDefs[hash] {
-		if bytes.Equal(item.data, dBuf) {
-			defID = item.id
-			defined = true
-			break
-		}
-	}
-	if !defined {
-		seen := false
-		for _, prev := range v.shapeSeen[hash] {
-			if bytes.Equal(prev, dBuf) {
-				seen = true
-				break
-			}
-		}
-		if !seen {
+	} else {
+		if _, seen := v.shapeSeen[hash]; !seen {
 			if v.shapeSeen == nil {
-				v.shapeSeen = make(map[uint64][][]byte)
+				v.shapeSeen = make(map[[2]uint64]struct{})
 			}
-			v.shapeSeen[hash] = append(v.shapeSeen[hash], bytes.Clone(dBuf))
+			v.shapeSeen[hash] = struct{}{}
+			return false, nil
+		}
+		dBuf := v.pathData[:0]
+		var cursor svgPathCursor
+		for i, op := range qOps {
+			switch op.verb {
+			case GeometryMove, GeometryLine:
+				qOps[i].x -= ox
+				qOps[i].y -= oy
+			case GeometryQuad:
+				qOps[i].c1x -= ox
+				qOps[i].c1y -= oy
+				qOps[i].x -= ox
+				qOps[i].y -= oy
+			case GeometryCubic:
+				qOps[i].c1x -= ox
+				qOps[i].c1y -= oy
+				qOps[i].c2x -= ox
+				qOps[i].c2y -= oy
+				qOps[i].x -= ox
+				qOps[i].y -= oy
+			}
+		}
+		dBuf = appendCompactSVGGeomOps(dBuf, qOps, prec, scale, &cursor)
+		for i, op := range qOps {
+			switch op.verb {
+			case GeometryMove, GeometryLine:
+				qOps[i].x += ox
+				qOps[i].y += oy
+			case GeometryQuad:
+				qOps[i].c1x += ox
+				qOps[i].c1y += oy
+				qOps[i].x += ox
+				qOps[i].y += oy
+			case GeometryCubic:
+				qOps[i].c1x += ox
+				qOps[i].c1y += oy
+				qOps[i].c2x += ox
+				qOps[i].c2y += oy
+				qOps[i].x += ox
+				qOps[i].y += oy
+			}
+		}
+		v.pathData = dBuf
+		if len(dBuf) < 88 {
+			if v.shapeDefs == nil {
+				v.shapeDefs = make(map[[2]uint64]string)
+			}
+			v.shapeDefs[hash] = ""
 			return false, nil
 		}
 		v.hasSVGDefs = true
@@ -5823,9 +6207,9 @@ func (v *svgPageVisitor) tryWriteReusableShape(qOps []svgQuantOp, box svgIntBox,
 			return true, err
 		}
 		if v.shapeDefs == nil {
-			v.shapeDefs = make(map[uint64][]svgBytesDefEntry)
+			v.shapeDefs = make(map[[2]uint64]string)
 		}
-		v.shapeDefs[hash] = append(v.shapeDefs[hash], svgBytesDefEntry{data: bytes.Clone(dBuf), id: defID})
+		v.shapeDefs[hash] = defID
 	}
 	v.flushPendingPath()
 	if v.err != nil {
@@ -7275,8 +7659,12 @@ func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point
 		options = v.renderer.compression
 	}
 	resource := SVGImage{MIME: "image/png"}
+	var knownSum [32]byte
+	hasKnownSum := false
 	if encoded, ok := img.(*EncodedImage); ok && !encoded.inner.NeedsColorTransform() {
-		resource.MIME, resource.Data = encoded.MIME(), encoded.Bytes()
+		knownSum, resource.MIME = encoded.ContentMeta()
+		resource.Data = encoded.Bytes()
+		hasKnownSum = true
 		if options.Mode != CompressionUnchanged {
 			data, err := pdfgo.OptimizeImageResource(v.ctx, resource.Data, options.pdfOptions(), target)
 			if v.ctx.Err() != nil {
@@ -7284,6 +7672,7 @@ func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point
 			}
 			if err == nil {
 				resource.Data = data
+				hasKnownSum = false
 			}
 		}
 	} else {
@@ -7337,9 +7726,13 @@ func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point
 	if bytes.HasPrefix(resource.Data, []byte{255, 216}) {
 		resource.MIME = "image/jpeg"
 	}
-	sum, err := sha256Context(v.ctx, resource.Data)
-	if err != nil {
-		return SVGImage{}, err
+	sum := knownSum
+	if !hasKnownSum {
+		var err error
+		sum, err = sha256Context(v.ctx, resource.Data)
+		if err != nil {
+			return SVGImage{}, err
+		}
 	}
 	resource.Name = fmt.Sprintf("ofdgo-image-%x", sum)
 	return resource, nil

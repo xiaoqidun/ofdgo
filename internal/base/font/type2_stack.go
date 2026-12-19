@@ -140,10 +140,10 @@ func (s *type2State) calculate(op int) error {
 	return s.push(value)
 }
 
-// draw 校验Type2路径指令并推进当前点，保留曲线及Flex编码
-// 入参: op 操作符
+// draw 校验Type2路径指令并推进当前点，无变换直出时零重编码拷贝连续原字节，保留曲线及Flex编码
+// 入参: op 操作符, raw 可选未改动连续原指令字节
 // 返回: error 路径操作数或输出错误
-func (s *type2State) draw(op int) error {
+func (s *type2State) draw(op int, raw []byte) error {
 	a := s.args
 	valid := true
 	dx, dy := 0.0, 0.0
@@ -258,20 +258,33 @@ func (s *type2State) draw(op int) error {
 	default:
 		valid = false
 	}
-	if !valid || !finite(s.x+dx) || !finite(s.y+dy) {
+	nx, ny := s.x+dx, s.y+dy
+	if !valid || !finite(nx) || !finite(ny) {
 		return fmt.Errorf("invalid Type2 path operands for operator %d", op)
 	}
-	var err error
-	if s.matrix != nil {
-		err = s.emitTransformedPath(op, a)
+	if len(raw) > 0 {
+		dst := append(*s.out, raw...)
+		*s.out = dst
+		if len(dst)-s.outBase > 65535 {
+			return fmt.Errorf("expanded Type2 charstring exceeds 65535 bytes")
+		}
 	} else {
-		err = s.emit(op, a)
+		var err error
+		if s.matrix != nil {
+			err = s.emitTransformedPath(op, a)
+		} else {
+			err = s.emit(op, a)
+		}
+		if err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
+	s.x, s.y = nx, ny
+	if s.matrix == nil && !s.component {
+		s.outX, s.outY = nx, ny
+	} else {
+		s.outX, s.outY = s.transformedPoint()
 	}
-	s.x, s.y = s.x+dx, s.y+dy
-	s.outX, s.outY = s.transformedPoint()
 	s.args = s.args[:0]
 	return nil
 }

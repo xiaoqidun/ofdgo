@@ -392,6 +392,7 @@ type pageSVG struct {
 	SVG           string              `json:"svg"`
 	SVGBytes      []byte              `json:"-"`
 	TrustedSVG    bool                `json:"trustedSvg,omitempty"`
+	SVGPrefixSafe bool                `json:"svgPrefixSafe,omitempty"`
 	HasOpenAction *bool               `json:"hasOpenAction,omitempty"`
 	Links         []ofdgo.PageLink    `json:"-"`
 	Fonts         []ofdgo.SVGFont     `json:"-"`
@@ -429,6 +430,7 @@ type DirectRenderPageResult struct {
 	Height          float64
 	PreviewOnly     bool
 	TrustedSVG      bool
+	SVGPrefixSafe   bool
 	TextDeferred    bool
 	ObjectsDeferred bool
 	HasOpenAction   *bool
@@ -614,6 +616,7 @@ type pageTextRun struct {
 // exportOptions 保存单次导出解析出的扩展编码参数
 type exportOptions struct {
 	jpegQuality int
+	maxSide     int
 }
 
 // pageBoxInfo 按页索引缓存真实区域，valid区分未读取与零值区域
@@ -2735,11 +2738,12 @@ func sameCompatibility(a, b ofdgo.CompatibilityOptions) bool {
 	return a == b
 }
 
-// parseKnownResourceArg 解析数组或换行分隔字符串形式的已知资源名称集合
+// parseKnownResourceArg 延迟分配并解析数组或换行分隔字符串形式的已知资源名称集合
 // 入参: value 平台参数值, known 目标集合
-func parseKnownResourceArg(value platformValue, known map[string]bool) {
+// 返回: map[string]bool 更新后的已知资源集合
+func parseKnownResourceArg(value platformValue, known map[string]bool) map[string]bool {
 	if isNilValue(value) {
-		return
+		return known
 	}
 	if value.Type() == platformTypeString {
 		raw := value.String()
@@ -2751,16 +2755,24 @@ func parseKnownResourceArg(value platformValue, known map[string]bool) {
 				item, raw = raw, ""
 			}
 			if item != "" {
+				if known == nil {
+					known = make(map[string]bool)
+				}
 				known[item] = true
 			}
 		}
-		return
+		return known
 	}
-	for j := 0; j < value.Length(); j++ {
+	n := value.Length()
+	for j := 0; j < n; j++ {
 		if name := value.Index(j).String(); name != "" {
+			if known == nil {
+				known = make(map[string]bool, n-j)
+			}
 			known[name] = true
 		}
 	}
+	return known
 }
 
 // jsFloatPtr 将可选浮点指针转换为浏览器可直接接收的数值或nil
@@ -3869,9 +3881,35 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 		return ofdgo.OutputFormat{}, err
 	}
 	renderer := s.Renderer
-	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") && dpi != renderer.DPI() {
+	targetDPI := dpi
+	if format.Value == "png" || format.Value == "jpg" {
+		if targetDPI <= 0 {
+			targetDPI = renderer.DPI()
+		}
+		if opts.maxSide > 0 {
+			if box, boxErr := s.pageBox(index, page); boxErr == nil {
+				maxSideMM := max(box.W, box.H)
+				if maxSideMM > 0 {
+					curMaxPx := int(math.Max(1, math.Floor(maxSideMM*(targetDPI/25.4)+0.5)))
+					if curMaxPx > opts.maxSide {
+						capped := (float64(opts.maxSide) - 0.5) * 25.4 / maxSideMM
+						if opts.maxSide == 1 || capped <= 0 {
+							capped = float64(opts.maxSide) * 25.4 / maxSideMM
+						}
+						for capped > 0 && int(math.Max(1, math.Floor(maxSideMM*(capped/25.4)+0.5))) > opts.maxSide {
+							capped = math.Nextafter(capped, 0)
+						}
+						if capped > 0 {
+							targetDPI = capped
+						}
+					}
+				}
+			}
+		}
+	}
+	if targetDPI > 0 && (format.Value == "png" || format.Value == "jpg") && targetDPI != renderer.DPI() {
 		prevDPI := renderer.DPI()
-		if err := renderer.SetDPI(dpi); err != nil {
+		if err := renderer.SetDPI(targetDPI); err != nil {
 			return ofdgo.OutputFormat{}, err
 		}
 		defer func() { _ = renderer.SetDPI(prevDPI) }()
@@ -4588,19 +4626,17 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 	copy(svgBytes, buf.Bytes())
 	fonts := make(map[string][]byte, len(resources.Fonts))
 	keep := make(map[string]bool, len(resources.Fonts))
-	for i, font := range resources.Fonts {
+	for _, font := range resources.Fonts {
 		keep[font.Name] = true
 		if len(font.Data) > 0 {
 			fonts[font.Name] = font.Data
 		}
-		if known[font.Name] || (hooks.knownResource != nil && hooks.knownResource(font.Name)) {
-			resources.Fonts[i].Data = nil
-		}
 	}
 	s.retainPageSVGFonts(fonts, keep)
 	trustedSVG := resources.TrustedSVG || (hooks.imageURLPrefix != "" && len(resources.Fonts) == 0)
+	svgPrefixSafe := resources.TrustedSVG
 	if preview {
-		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, Fonts: resources.Fonts, Images: resources.Images}, nil
+		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, Fonts: resources.Fonts, Images: resources.Images}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return pageSVG{}, err
@@ -4623,7 +4659,7 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		hasOpenAction = &hasOpen
 		s.storeOpenActionCache(index, hasOpen)
 	}
-	return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, HasOpenAction: hasOpenAction, Links: links, Fonts: resources.Fonts, Images: resources.Images, Annotations: annotations}, nil
+	return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, HasOpenAction: hasOpenAction, Links: links, Fonts: resources.Fonts, Images: resources.Images, Annotations: annotations}, nil
 }
 
 // clearSVGFonts 清空当前会话缓存的页面字体数据及LRU顺序
@@ -4636,6 +4672,25 @@ func (s *session) clearSVGFonts() {
 	s.svgFontOrder = nil
 	s.svgFontBytes = 0
 	s.svgFontMu.Unlock()
+}
+
+// takeSVGFonts 原子取出并清空当前会话缓存的页面字体数据
+// 返回: map[string][]byte 取出的字体映射，为空时返回nil
+func (s *session) takeSVGFonts() map[string][]byte {
+	if s == nil {
+		return nil
+	}
+	s.svgFontMu.Lock()
+	if len(s.svgFonts) == 0 {
+		s.svgFontMu.Unlock()
+		return nil
+	}
+	fonts := s.svgFonts
+	s.svgFonts = nil
+	s.svgFontOrder = nil
+	s.svgFontBytes = 0
+	s.svgFontMu.Unlock()
+	return fonts
 }
 
 // transferSVGFontsTo 将当前会话缓存的页面字体及LRU元数据转移至目标会话
@@ -9067,9 +9122,9 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 	skipText := len(args) > 10 && args[10].Type() == platformTypeBoolean && args[10].Bool()
 	textDeferred := skipText && !preview
 	objectsMode := parseRenderObjectsMode(args, skipText)
-	known := make(map[string]bool)
+	var known map[string]bool
 	for i := 4; i < min(len(args), 6); i++ {
-		parseKnownResourceArg(args[i], known)
+		known = parseKnownResourceArg(args[i], known)
 	}
 	if _, err := e.currentSession.setBackend(backend); err != nil {
 		return DirectRenderPageResult{}, err
@@ -9152,10 +9207,22 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 	if err := ctx.Err(); err != nil {
 		return DirectRenderPageResult{}, err
 	}
-	if page.Annotations == nil {
+	var links []any
+	if preview {
 		annotations = []byte("[]")
 	} else {
-		annotations, err = json.Marshal(page.Annotations)
+		if page.Annotations == nil {
+			annotations = []byte("[]")
+		} else {
+			annotations, err = json.Marshal(page.Annotations)
+			if err != nil {
+				return DirectRenderPageResult{}, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return DirectRenderPageResult{}, err
+		}
+		links, err = e.linkResults(page.Links)
 		if err != nil {
 			return DirectRenderPageResult{}, err
 		}
@@ -9163,25 +9230,17 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 	if err := ctx.Err(); err != nil {
 		return DirectRenderPageResult{}, err
 	}
-	links, err := e.linkResults(page.Links)
-	if err != nil {
-		return DirectRenderPageResult{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return DirectRenderPageResult{}, err
-	}
 	fonts := make([]DirectRenderFont, len(page.Fonts))
 	for i, font := range page.Fonts {
 		entry := DirectRenderFont{Name: font.Name, Weight: font.Weight, Style: font.Style}
-		if len(args) > 4 && !known[font.Name] && (hooks.knownResource == nil || !hooks.knownResource(font.Name)) {
-			entry.HasData = true
-			if len(font.Data) > 0 {
-				entry.Data = font.Data
-			} else {
-				entry.Data = e.currentSession.svgFontLookup(font.Name)
-			}
-		} else if len(args) <= 4 && len(font.Data) > 0 {
+		if len(font.Data) > 0 {
 			entry.Data = font.Data
+			if len(args) > 4 {
+				entry.HasData = true
+			}
+		} else if len(args) > 4 && !known[font.Name] && (hooks.knownResource == nil || !hooks.knownResource(font.Name)) {
+			entry.HasData = true
+			entry.Data = e.currentSession.svgFontLookup(font.Name)
 		}
 		fonts[i] = entry
 	}
@@ -9198,6 +9257,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 		Height:          page.Height,
 		PreviewOnly:     preview,
 		TrustedSVG:      page.TrustedSVG,
+		SVGPrefixSafe:   page.SVGPrefixSafe,
 		TextDeferred:    textDeferred,
 		ObjectsDeferred: objectsDeferred,
 		HasOpenAction:   page.HasOpenAction,
@@ -9247,6 +9307,9 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 	}
 	if typed.TrustedSVG {
 		result["trustedSvg"] = true
+	}
+	if typed.SVGPrefixSafe {
+		result["svgPrefixSafe"] = true
 	}
 	if typed.TextDeferred {
 		result["textDeferred"] = true
@@ -9627,15 +9690,32 @@ func (e *businessEngine) resolvedPageID(id string) string {
 	return id
 }
 
-// pagesText 在单次Context中提取闭区间页面原文，支持取消
-// 入参: args 起始页、结束页及可选取消检查回调
-// 返回: any 合并后的页面原文, error 提取或取消错误
+// pagesText 在单次Context中提取闭区间页面原文，支持并发提取、按页数组返回与取消
+// 入参: args 起始页、结束页、可选按页返回开关或选项对象及可选取消检查回调
+// 返回: any 合并后的页面原文或按页原文数组, error 提取或取消错误
 func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
+	perPage := false
+	checkpointIndex := -1
+	if len(args) > 2 {
+		if args[len(args)-1].Type() == platformTypeFunction {
+			checkpointIndex = len(args) - 1
+		}
+		if checkpointIndex != 2 {
+			if args[2].Type() == platformTypeBoolean {
+				perPage = args[2].Bool()
+			} else if args[2].Type() == platformTypeObject && !isNilValue(args[2]) {
+				perPage = optionalBool(args[2].Get("perPage"))
+			}
+		}
+	}
 	count := len(e.currentSession.doc.Pages.Page)
 	if count == 0 {
+		if perPage {
+			return []string{}, nil
+		}
 		return "", nil
 	}
 	start, end := 0, count-1
@@ -9645,35 +9725,180 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 	if len(args) > 1 && !isNilValue(args[1]) {
 		end = min(count-1, args[1].Int())
 	}
+	if start > end {
+		if perPage {
+			return []string{}, nil
+		}
+		return "", nil
+	}
 	ctx := e.currentSession.outputContext()
-	if len(args) > 2 && args[2].Type() == platformTypeFunction {
-		operation := e.newOutputContext(args[2])
+	if checkpointIndex >= 0 {
+		operation := e.newOutputContext(args[checkpointIndex])
 		defer operation.cancel()
 		ctx = operation
 	}
-	var parts []string
-	for page := start; page <= end; page++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	total := end - start + 1
+	texts := make([]string, total)
+	if e.source == nil {
+		var uncached []int
+		for page := start; page <= end; page++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if cached := e.currentSession.cachedPageText(page); cached != nil {
+				texts[page-start] = cached.String()
+			} else {
+				uncached = append(uncached, page)
+			}
 		}
-		if err := e.prepareSourceText(ctx, page); err != nil {
-			return nil, err
+		if len(uncached) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
+			if err := e.extractPagesTextParallel(ctx, start, uncached, texts); err != nil {
+				return nil, err
+			}
+		} else {
+			for _, page := range uncached {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				text, err := e.currentSession.pageTextStringContext(ctx, page)
+				if err != nil {
+					return nil, err
+				}
+				texts[page-start] = text
+			}
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		text, err := e.currentSession.pageTextStringContext(ctx, page)
-		if err != nil {
-			return nil, err
-		}
-		if text != "" {
-			parts = append(parts, text)
+	} else {
+		batchSize := max(4, min(16, runtime.GOMAXPROCS(0)*2))
+		for offset := 0; offset < total; offset += batchSize {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			batchEnd := min(total, offset+batchSize)
+			var needConvert []int
+			for i := offset; i < batchEnd; i++ {
+				page := start + i
+				if e.currentSession.cachedPageText(page) == nil && !e.source.importer.Ready(page) {
+					needConvert = append(needConvert, page)
+				}
+			}
+			if len(needConvert) > 1 {
+				if err := e.source.importer.ConvertPages(ctx, needConvert); err != nil {
+					return nil, e.sourceError(err)
+				}
+			}
+			for i := offset; i < batchEnd; i++ {
+				page := start + i
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if err := e.prepareSourceText(ctx, page); err != nil {
+					return nil, err
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				text, err := e.currentSession.pageTextStringContext(ctx, page)
+				if err != nil {
+					return nil, err
+				}
+				texts[i] = text
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if perPage {
+		return texts, nil
+	}
+	parts := make([]string, 0, total)
+	for _, text := range texts {
+		if text != "" {
+			parts = append(parts, text)
+		}
+	}
 	return strings.Join(parts, "\n"), nil
+}
+
+// extractPagesTextParallel 使用有界工作池派生独立只读渲染器并发提取多页原文并按原页序写入
+// 入参: ctx 取消Context, start 区间起始页码, pages 未缓存页码列表, texts 目标结果切片
+// 返回: error 提取或取消错误
+func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int, pages []int, texts []string) error {
+	workers := min(runtime.GOMAXPROCS(0), 8, len(pages)/2)
+	if workers < 2 {
+		workers = 2
+	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	forked := make([]*ofdgo.Renderer, 0, workers)
+	defer func() {
+		for _, renderer := range forked {
+			if renderer == nil {
+				continue
+			}
+			reader := renderer.Reader()
+			_ = renderer.Close()
+			if reader != nil {
+				_ = reader.Close()
+			}
+		}
+	}()
+	if e.forkLock != nil {
+		e.forkLock.Lock()
+	}
+	for range workers {
+		renderer, err := e.currentSession.Renderer.Fork(workCtx)
+		if err != nil {
+			if e.forkLock != nil {
+				e.forkLock.Unlock()
+			}
+			return err
+		}
+		forked = append(forked, renderer)
+	}
+	if e.forkLock != nil {
+		e.forkLock.Unlock()
+	}
+	var next atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	var wg sync.WaitGroup
+	wg.Add(len(forked))
+	for _, renderer := range forked {
+		go func(r *ofdgo.Renderer) {
+			defer wg.Done()
+			for {
+				if workCtx.Err() != nil {
+					return
+				}
+				idx := int(next.Add(1) - 1)
+				if idx >= len(pages) {
+					return
+				}
+				pageIdx := pages[idx]
+				var pageText *ofdgo.PageText
+				var err error
+				if cached, ok := e.currentSession.cachedPage(pageIdx); ok {
+					pageText, err = r.PageTextContext(workCtx, cached)
+				} else {
+					pageText, err = r.PageTextByIndexContext(workCtx, pageIdx)
+				}
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				texts[pageIdx-start] = pageText.String()
+			}
+		}(renderer)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 // searchPage 搜索OFD页面文字
@@ -9712,35 +9937,130 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	}
 	var results []pageSearchMatch
 	if e.source == nil {
-		var pending []int
-		flushPending := func() error {
-			if len(pending) == 0 || len(results) >= limit {
-				pending = pending[:0]
-				return nil
+		var cachedPages []int
+		var uncachedPages []int
+		for page := start; page < start+count; page++ {
+			if e.currentSession.cachedPageText(page) == nil && !e.currentSession.hasCachedPage(page) {
+				uncachedPages = append(uncachedPages, page)
+			} else {
+				cachedPages = append(cachedPages, page)
 			}
+		}
+		if len(cachedPages) == 0 {
 			err := e.currentSession.Renderer.SearchTextWithOptions(ctx, query, options, func(page int, match ofdgo.TextMatch) error {
 				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
 				if len(results) >= limit {
 					return io.EOF
 				}
 				return nil
-			}, pending...)
-			pending = pending[:0]
+			}, uncachedPages...)
 			if err != nil && err != io.EOF {
-				return err
+				return nil, err
+			}
+			return results, ctx.Err()
+		}
+		if len(uncachedPages) == 0 {
+			for _, page := range cachedPages {
+				matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
+				if err != nil {
+					return nil, err
+				}
+				for _, match := range matches {
+					results = append(results, pageSearchMatch{TextMatch: match, Page: page})
+				}
+				if len(results) >= limit {
+					break
+				}
+			}
+			return results, ctx.Err()
+		}
+		type cachedPageGroup struct {
+			page    int
+			matches []ofdgo.TextMatch
+		}
+		cachedGroups := make([]cachedPageGroup, 0, len(cachedPages))
+		cachedTotal := 0
+		cutoffPage := math.MaxInt
+		for _, page := range cachedPages {
+			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-cachedTotal, options)
+			if err != nil {
+				return nil, err
+			}
+			if len(matches) > 0 {
+				cachedGroups = append(cachedGroups, cachedPageGroup{page: page, matches: matches})
+				cachedTotal += len(matches)
+				if cachedTotal >= limit {
+					cutoffPage = page
+					break
+				}
+			}
+		}
+		if cutoffPage != math.MaxInt {
+			kept := uncachedPages[:0]
+			for _, page := range uncachedPages {
+				if page < cutoffPage {
+					kept = append(kept, page)
+				}
+			}
+			uncachedPages = kept
+		}
+		ci := 0
+		flushCachedBefore := func(page int) error {
+			for ci < len(cachedGroups) && cachedGroups[ci].page < page {
+				group := cachedGroups[ci]
+				for _, match := range group.matches {
+					results = append(results, pageSearchMatch{TextMatch: match, Page: group.page})
+					if len(results) >= limit {
+						return io.EOF
+					}
+				}
+				ci++
 			}
 			return nil
 		}
-		for page := start; page < start+count; page++ {
-			if e.currentSession.cachedPageText(page) == nil && !e.currentSession.hasCachedPage(page) {
-				pending = append(pending, page)
-				continue
-			}
-			if err := flushPending(); err != nil {
+		if len(uncachedPages) > 0 {
+			err := e.currentSession.Renderer.SearchTextWithOptions(ctx, query, options, func(page int, match ofdgo.TextMatch) error {
+				if flushErr := flushCachedBefore(page); flushErr != nil {
+					return flushErr
+				}
+				results = append(results, pageSearchMatch{TextMatch: match, Page: page})
+				if len(results) >= limit {
+					return io.EOF
+				}
+				return nil
+			}, uncachedPages...)
+			if err != nil && err != io.EOF {
 				return nil, err
 			}
-			if len(results) >= limit {
-				break
+		}
+		if len(results) < limit {
+			_ = flushCachedBefore(math.MaxInt)
+		}
+		return results, ctx.Err()
+	}
+	sourceCtx := e.currentSession.outputContext()
+	batchSize := max(4, min(16, runtime.GOMAXPROCS(0)*2))
+	for offset := 0; offset < count && len(results) < limit; offset += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batchEnd := min(count, offset+batchSize)
+		var needConvert []int
+		for i := offset; i < batchEnd; i++ {
+			page := start + i
+			if e.currentSession.cachedPageText(page) == nil && !e.source.importer.Ready(page) {
+				needConvert = append(needConvert, page)
+			}
+		}
+		if len(needConvert) > 1 {
+			if err := e.source.importer.ConvertPages(sourceCtx, needConvert); err != nil {
+				return nil, e.sourceError(err)
+			}
+		}
+		for i := offset; i < batchEnd; i++ {
+			page := start + i
+			if err := e.prepareSourceText(sourceCtx, page); err != nil {
+				return nil, err
 			}
 			matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
 			if err != nil {
@@ -9752,25 +10072,6 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 			if len(results) >= limit {
 				break
 			}
-		}
-		if err := flushPending(); err != nil {
-			return nil, err
-		}
-		return results, ctx.Err()
-	}
-	for page := start; page < start+count; page++ {
-		if err := e.prepareSourceText(e.currentSession.outputContext(), page); err != nil {
-			return nil, err
-		}
-		matches, err := e.currentSession.searchPageContext(ctx, page, query, limit-len(results), options)
-		if err != nil {
-			return nil, err
-		}
-		for _, match := range matches {
-			results = append(results, pageSearchMatch{TextMatch: match, Page: page})
-		}
-		if len(results) >= limit {
-			break
 		}
 	}
 	return results, ctx.Err()
@@ -10022,6 +10323,13 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 			}
 			opts.jpegQuality = int(f)
 		}
+		if v := optionsArg.Get("maxSide"); v.Type() == platformTypeNumber {
+			f := v.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > 16384 {
+				return nil, 0, -1, exportOptions{}, nil, fmt.Errorf("invalid maxSide %v", f)
+			}
+			opts.maxSide = int(f)
+		}
 		if v := optionsArg.Get("svgPathMerge"); !isNilValue(v) {
 			var mergeErr error
 			mergeOpts, mergeErr = svgPathMergeFromJS(v)
@@ -10068,6 +10376,8 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		fontFS:       current.fontFS,
 		doc:          current.doc,
 		pageCache:    current.pageCache,
+		pageMetaMu:   current.pageMetaMu,
+		boxCache:     current.boxCache,
 		editor:       current.editor,
 	}
 	cleanup := func() {

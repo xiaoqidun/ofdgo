@@ -29,6 +29,7 @@ import (
 	"sync"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/go-text/typesetting/font/opentype/tables"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -1810,6 +1811,9 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			return fmt.Errorf("PDF font %s resource: %w", font.Name, err)
 		}
 		p.editor.fontMetrics[id] = imported.metrics
+		if p.workerFontChecksums != nil {
+			p.workerFontChecksums[id] = imported.checksum
+		}
 	} else if id == "" {
 		var err error
 		if embedded {
@@ -1819,6 +1823,9 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			id, err = p.editor.addFontResource(imported.resource, imported.checksum)
 			if err == nil {
 				p.editor.fontMetrics[id] = imported.metrics
+				if p.workerFontChecksums != nil {
+					p.workerFontChecksums[id] = imported.checksum
+				}
 			}
 		} else {
 			if font.Recovered {
@@ -3169,6 +3176,8 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			finishShared(nil, false, false, nil)
 		}
 	}()
+	var srcProgramSum [32]byte
+	hasSrcProgramSum := false
 	if sharedEntry != nil {
 		var glyphMapSum [32]byte
 		hasGlyphMap := false
@@ -3185,7 +3194,9 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			}
 		}
 		if keyValid {
-			sharedKey = pdfSharedFontKey{sum: sha256.Sum256(source.Program), size: len(source.Program), name: source.Name, subtype: source.Subtype, programType: source.ProgramType, glyphMapSum: glyphMapSum, hasGlyphMap: hasGlyphMap, strict: p.warning == nil}
+			srcProgramSum = sha256.Sum256(source.Program)
+			hasSrcProgramSum = true
+			sharedKey = pdfSharedFontKey{sum: srcProgramSum, size: len(source.Program), name: source.Name, subtype: source.Subtype, programType: source.ProgramType, glyphMapSum: glyphMapSum, hasGlyphMap: hasGlyphMap, strict: p.warning == nil}
 			p.sharedFonts.mu.Lock()
 			existing, ok := p.sharedFonts.entries[sharedKey]
 			if !ok {
@@ -3263,7 +3274,12 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		finishShared(nil, false, false, err)
 		return nil, err
 	}
-	programSum := sha256.Sum256(program)
+	var programSum [32]byte
+	if hasSrcProgramSum && len(program) == len(source.Program) && (len(program) == 0 || unsafe.SliceData(program) == unsafe.SliceData(source.Program) || bytes.Equal(program, source.Program)) {
+		programSum = srcProgramSum
+	} else {
+		programSum = sha256.Sum256(program)
+	}
 	key := pdfFontProgramKey{checksum: programSum, name: source.Name}
 	if cached := p.fontPrograms[key]; cached != nil {
 		result.resource, result.metrics, result.checksum = cached.resource, cached.metrics, cached.checksum
@@ -3274,7 +3290,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			finishShared(nil, false, false, err)
 			return nil, err
 		}
-		if bytes.Equal(result.resource.Data, program) {
+		if len(result.resource.Data) == len(program) && (len(program) == 0 || unsafe.SliceData(result.resource.Data) == unsafe.SliceData(program) || bytes.Equal(result.resource.Data, program)) {
 			result.checksum = programSum
 		} else {
 			result.checksum = sha256.Sum256(result.resource.Data)

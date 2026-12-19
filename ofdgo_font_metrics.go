@@ -193,6 +193,15 @@ type sfntGlyphBoundsSlot struct {
 // sfntGlyphBoundsBlock 保存256个连续字形的无量纲边界
 type sfntGlyphBoundsBlock [256]sfntGlyphBoundsSlot
 
+// sfntFastGlyphBoundsSlot 保存单个字形的原始设计单位整数边界及无锁原子状态
+type sfntFastGlyphBoundsSlot struct {
+	state atomic.Uint32
+	bbox  [4]int16
+}
+
+// sfntFastGlyphBoundsBlock 保存256个连续字形的快速边界缓存块
+type sfntFastGlyphBoundsBlock [256]sfntFastGlyphBoundsSlot
+
 // FontResource 保存独立字体数据、标准元信息与只读度量，不包含绘图库类型
 type FontResource struct {
 	FontMetrics
@@ -230,15 +239,16 @@ type sfntFontMetrics struct {
 	bounds   *sfntFontBounds
 }
 
-// sfntFontBounds 缓存已成功提取的无量纲字形边界与只读写出数据，不保留轮廓或失败结果
+// sfntFontBounds 缓存已成功提取的无量纲字形边界、快速整数边界与只读写出数据，不保留轮廓
 type sfntFontBounds struct {
-	blocks    [256]atomic.Pointer[sfntGlyphBoundsBlock]
-	writeOnce sync.Once
-	written   []byte
-	digest    [32]byte
-	faceOnce  sync.Once
-	face      FontFace
-	faceErr   error
+	blocks                [256]atomic.Pointer[sfntGlyphBoundsBlock]
+	fastGlyphBoundsBlocks [256]atomic.Pointer[sfntFastGlyphBoundsBlock]
+	writeOnce             sync.Once
+	written               []byte
+	digest                [32]byte
+	faceOnce              sync.Once
+	face                  FontFace
+	faceErr               error
 }
 
 // glyphGeometry 将字体轮廓转换为纵轴向下的几何路径
@@ -796,24 +806,106 @@ func (f sfntFontMetrics) cachedGlyphBounds(glyph uint16, size float64) (Box, boo
 	}
 }
 
-// fastGlyphBounds 快速获取字形保守边界，优先读原子缓存，TrueType直读glyf头，CFF按需缓存精确边界
+// fontGlobalBounds 返回字体head表全局FontBBox缩放后的保守超集边界，无效时返回false
+// 入参: size 字号，单位为毫米
+// 返回: Box 全局保守边界, bool 是否可用
+func (f sfntFontMetrics) fontGlobalBounds(size float64) (Box, bool) {
+	if !rasterPositive(size) || f.SFNT == nil {
+		return Box{}, false
+	}
+	xMin, yMin, xMax, yMax, ok := f.SFNT.FontBBox()
+	if !ok {
+		return Box{}, false
+	}
+	scale := size / float64(f.UnitsPerEm())
+	pad := 2 * scale
+	return Box{
+		X: float64(xMin)*scale - pad,
+		Y: -float64(yMax)*scale - pad,
+		W: float64(xMax-xMin)*scale + 2*pad,
+		H: float64(yMax-yMin)*scale + 2*pad,
+	}, true
+}
+
+// storeFastGlyphBounds 原子写入单字形快速整数边界或空/无效标记至两级无锁块缓存
+// 入参: glyph 字形编号, state 状态码(1有效带pad/2空/4无效/5有效精确), bbox 原始设计单位整数边界
+func (f sfntFontMetrics) storeFastGlyphBounds(glyph uint16, state uint32, bbox [4]int16) {
+	bi, si := glyph>>8, glyph&0xFF
+	block := f.bounds.fastGlyphBoundsBlocks[bi].Load()
+	if block == nil {
+		created := new(sfntFastGlyphBoundsBlock)
+		if f.bounds.fastGlyphBoundsBlocks[bi].CompareAndSwap(nil, created) {
+			block = created
+		} else {
+			block = f.bounds.fastGlyphBoundsBlocks[bi].Load()
+		}
+	}
+	slot := &block[si]
+	if slot.state.CompareAndSwap(0, 3) {
+		slot.bbox = bbox
+		slot.state.Store(state)
+	}
+}
+
+// cachedFastGlyphBounds 仅从无锁精确与整数块缓存查询字形边界，未命中时不触发任何字库表读取
+// 入参: glyph 字形编号, size 字号，单位为毫米
+// 返回: Box 字形边界, bool 边界是否有效, bool 是否命中内存缓存
+func (f sfntFontMetrics) cachedFastGlyphBounds(glyph uint16, size float64) (Box, bool, bool) {
+	if cached, ok := f.cachedGlyphBounds(glyph, size); ok {
+		return cached, true, true
+	}
+	if !rasterPositive(size) || glyph >= f.NumGlyphs() {
+		return Box{}, false, true
+	}
+	if block := f.bounds.fastGlyphBoundsBlocks[glyph>>8].Load(); block != nil {
+		slot := &block[glyph&0xFF]
+		switch slot.state.Load() {
+		case 1:
+			scale := size / float64(f.UnitsPerEm())
+			pad := 2 * scale
+			b := slot.bbox
+			return Box{
+				X: float64(b[0])*scale - pad,
+				Y: -float64(b[3])*scale - pad,
+				W: float64(b[2]-b[0])*scale + 2*pad,
+				H: float64(b[3]-b[1])*scale + 2*pad,
+			}, true, true
+		case 2:
+			return Box{}, true, true
+		case 4:
+			return Box{}, false, true
+		case 5:
+			scale := size / float64(f.UnitsPerEm())
+			b := slot.bbox
+			return Box{
+				X: float64(b[0]) * scale,
+				Y: -float64(b[3]) * scale,
+				W: float64(b[2]-b[0]) * scale,
+				H: float64(b[3]-b[1]) * scale,
+			}, true, true
+		}
+	}
+	return Box{}, false, false
+}
+
+// fastGlyphBounds 快速获取字形保守边界，优先命中无锁精确或整数块缓存，TrueType直读glyf头，CFF缓存精确与整数结果
 // 入参: glyph 字形编号, size 字号，单位为毫米
 // 返回: Box 字形边界, bool 是否成功获取
 func (f sfntFontMetrics) fastGlyphBounds(glyph uint16, size float64) (Box, bool) {
-	if cached, ok := f.cachedGlyphBounds(glyph, size); ok {
-		return cached, true
-	}
-	if !rasterPositive(size) || glyph >= f.NumGlyphs() {
-		return Box{}, false
+	if box, ok, hit := f.cachedFastGlyphBounds(glyph, size); hit {
+		return box, ok
 	}
 	if f.IsTrueType {
 		xMin, yMin, xMax, yMax, empty, ok := f.outlines.FastGlyphBounds(glyph)
 		if !ok {
+			f.storeFastGlyphBounds(glyph, 4, [4]int16{})
 			return Box{}, false
 		}
 		if empty {
+			f.storeFastGlyphBounds(glyph, 2, [4]int16{})
 			return Box{}, true
 		}
+		f.storeFastGlyphBounds(glyph, 1, [4]int16{xMin, yMin, xMax, yMax})
 		scale := size / float64(f.UnitsPerEm())
 		pad := 2 * scale
 		return Box{
@@ -825,7 +917,18 @@ func (f sfntFontMetrics) fastGlyphBounds(glyph uint16, size float64) (Box, bool)
 	}
 	box, err := f.GlyphBounds(glyph, size)
 	if err != nil {
+		f.storeFastGlyphBounds(glyph, 4, [4]int16{})
 		return Box{}, false
+	}
+	if box == (Box{}) {
+		f.storeFastGlyphBounds(glyph, 2, [4]int16{})
+		return Box{}, true
+	}
+	inv := float64(f.UnitsPerEm()) / size
+	x0, x1 := math.Floor(box.X*inv), math.Ceil((box.X+box.W)*inv)
+	y0, y1 := math.Floor(-(box.Y+box.H)*inv), math.Ceil(-box.Y*inv)
+	if x0 >= math.MinInt16 && x1 <= math.MaxInt16 && y0 >= math.MinInt16 && y1 <= math.MaxInt16 {
+		f.storeFastGlyphBounds(glyph, 5, [4]int16{int16(x0), int16(y0), int16(x1), int16(y1)})
 	}
 	return box, true
 }

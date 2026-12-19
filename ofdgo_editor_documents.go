@@ -119,7 +119,7 @@ func (e *Editor) SelectDocumentContext(ctx context.Context, index int) error {
 		return err
 	}
 	*e = next
-	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: true})
+	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: true, FontsOverwritten: true})
 	return nil
 }
 
@@ -805,7 +805,7 @@ func (e *Editor) editDocumentSnapshotCore(ctx context.Context, reader *Reader, r
 		afterAdopt(&next, reader)
 	}
 	*e = next
-	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: !sameDoc})
+	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: !sameDoc, FontsOverwritten: !sameDoc})
 	return nil
 }
 

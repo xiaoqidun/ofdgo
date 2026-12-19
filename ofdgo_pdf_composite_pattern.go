@@ -648,13 +648,9 @@ func (p *pdfImporter) directCompositeNode(node pdfCompositeNode, space *pdfgo.Co
 					return false, err
 				}
 				if !native {
-					source := p.compositingCache().images[node.image.Image]
-					if source == nil {
-						source, err = node.image.Image.DecodeComponentsViewContext(p.ctx)
-						if err != nil {
-							return false, err
-						}
-						p.compositingCache().images[node.image.Image] = source
+					source, err := p.compositingCache().decodeImageComponents(p, node.image.Image)
+					if err != nil {
+						return false, err
 					}
 					if source.Space.Model == "DeviceRGB" && source.Space.Device() {
 						return false, nil

@@ -2131,22 +2131,27 @@ func (e *NativeEngine) renderIdleLimit() int {
 	return max(4, e.renderParallelism()*2)
 }
 
-// returnIdleWorkerLocked 在持有renderMu状态下合并工作会话字体缓存并按容量上限归还或淘汰工作会话
+// mergeWorkerSVGFonts 在renderMu锁外将工作会话字体缓存合并至主会话，避免锁内嵌套获取svgFontMu
+// 入参: mainSession 关联主会话, worker 待归还工作会话, retain 是否允许归还复用
+func (e *NativeEngine) mergeWorkerSVGFonts(mainSession, worker *session, retain bool) {
+	if !retain || mainSession == nil || worker == nil || worker.source != mainSession {
+		return
+	}
+	if fonts := worker.takeSVGFonts(); len(fonts) > 0 {
+		mainSession.retainSVGFonts(fonts)
+	}
+}
+
+// returnIdleWorkerLocked 在持有renderMu状态下按容量上限归还或淘汰工作会话
 // 入参: mainSession 关联主会话, worker 待归还工作会话, retain 是否允许归还复用
 // 返回: *session 需在锁外关闭释放的工作会话，保留复用时返回nil
 func (e *NativeEngine) returnIdleWorkerLocked(mainSession, worker *session, retain bool) *session {
 	if worker == nil {
 		return nil
 	}
-	if retain && mainSession != nil && e.activeSession == mainSession && worker.source == mainSession {
-		if len(worker.svgFonts) > 0 {
-			mainSession.retainSVGFonts(worker.svgFonts)
-			worker.clearSVGFonts()
-		}
-		if len(e.renderIdle) < e.renderIdleLimit() {
-			e.renderIdle = append(e.renderIdle, worker)
-			return nil
-		}
+	if retain && mainSession != nil && e.activeSession == mainSession && worker.source == mainSession && len(e.renderIdle) < e.renderIdleLimit() {
+		e.renderIdle = append(e.renderIdle, worker)
+		return nil
 	}
 	return worker
 }
@@ -2165,6 +2170,7 @@ func (e *NativeEngine) endReadTask(id uint64, mainSession, worker *session, reta
 	if stopTrack != nil {
 		stopTrack()
 	}
+	e.mergeWorkerSVGFonts(mainSession, worker, retain)
 	e.renderMu.Lock()
 	discard := e.returnIdleWorkerLocked(mainSession, worker, retain)
 	e.renderCount--
@@ -2191,6 +2197,7 @@ func (e *NativeEngine) endBgTask(id uint64, mainSession, worker *session, retain
 	if stopTrack != nil {
 		stopTrack()
 	}
+	e.mergeWorkerSVGFonts(mainSession, worker, retain)
 	e.renderMu.Lock()
 	discard := e.returnIdleWorkerLocked(mainSession, worker, retain)
 	e.bgCount--
@@ -3298,6 +3305,9 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	if typed.TrustedSVG {
 		page["trustedSvg"] = true
 	}
+	if typed.SVGPrefixSafe {
+		page["svgPrefixSafe"] = true
+	}
 	if typed.TextDeferred {
 		page["textDeferred"] = true
 	}
@@ -4353,8 +4363,10 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.ctx = nil
 		worker.ofdProtectedRead = false
 		worker.ofdProtected = false
+		keepWorker := retain && reflect.DeepEqual(worker.Renderer.Backends(), baseBackends)
+		e.mergeWorkerSVGFonts(current, worker, keepWorker)
 		e.renderMu.Lock()
-		discard := e.returnIdleWorkerLocked(current, worker, retain && reflect.DeepEqual(worker.Renderer.Backends(), baseBackends))
+		discard := e.returnIdleWorkerLocked(current, worker, keepWorker)
 		e.renderMu.Unlock()
 		if discard != nil {
 			_ = discard.close()

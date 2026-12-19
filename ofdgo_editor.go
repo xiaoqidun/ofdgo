@@ -1160,7 +1160,7 @@ func (e *Editor) DeletePages(indexes []int) error {
 	}
 	previousRemoved := e.removedPages
 	remove(e)
-	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged}); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsChanged}); change != nil {
 		change.undo = func(e *Editor) {
 			e.removedPages = previousRemoved
 			pages := make([]PageContent, len(e.pages)+len(saved))

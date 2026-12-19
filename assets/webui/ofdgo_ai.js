@@ -656,10 +656,11 @@ async function renderSVGToPNG(rawSVG, widthMM = 0, heightMM = 0, preferredFont =
 	}
 }
 
-async function optimizeVisionImageBytes(bytes, maxBytes = VISION_IMAGE_COMPRESS_THRESHOLD, maxSide = VISION_IMAGE_MAX_SIDE) {
-	if (!bytes?.byteLength) return { bytes, mime: "image/png" };
-	if (bytes.byteLength <= maxBytes) return { bytes, mime: "image/png" };
-	const blob = new Blob([bytes], { type: "image/png" });
+async function optimizeVisionImageBytes(bytes, maxBytes = VISION_IMAGE_COMPRESS_THRESHOLD, maxSide = VISION_IMAGE_MAX_SIDE, sourceMime = "image/png") {
+	const mime = sourceMime === "image/jpg" ? "image/jpeg" : (sourceMime || "image/png");
+	if (!bytes?.byteLength) return { bytes, mime };
+	if (bytes.byteLength <= maxBytes && (mime === "image/jpeg" || mime === "image/png")) return { bytes, mime };
+	const blob = new Blob([bytes], { type: mime });
 	const url = URL.createObjectURL(blob);
 	try {
 		const img = await new Promise((resolve, reject) => {
@@ -670,7 +671,7 @@ async function optimizeVisionImageBytes(bytes, maxBytes = VISION_IMAGE_COMPRESS_
 		});
 		const srcW = img.naturalWidth || img.width || 0;
 		const srcH = img.naturalHeight || img.height || 0;
-		if (!srcW || !srcH) return { bytes, mime: "image/png" };
+		if (!srcW || !srcH) return { bytes, mime };
 		const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
 		const dstW = Math.max(1, Math.round(srcW * scale));
 		const dstH = Math.max(1, Math.round(srcH * scale));
@@ -688,9 +689,9 @@ async function optimizeVisionImageBytes(bytes, maxBytes = VISION_IMAGE_COMPRESS_
 		if (jpegBytes.byteLength > 0 && jpegBytes.byteLength < bytes.byteLength) {
 			return { bytes: jpegBytes, mime: "image/jpeg" };
 		}
-		return { bytes, mime: "image/png" };
+		return { bytes, mime };
 	} catch {
-		return { bytes, mime: "image/png" };
+		return { bytes, mime };
 	} finally {
 		URL.revokeObjectURL(url);
 	}
@@ -1217,13 +1218,16 @@ const AI_TOOLS = [
 			let remaining = READ_PAGES_CHAR_BUDGET;
 			let truncated = false;
 			let nextPage = 0;
-			for (let p = start; p <= end; p++) {
+			const rawBatch = await ctx.callWASM("ofdgoPagesText", start - 1, end - 1, true);
+			const pageTexts = Array.isArray(rawBatch) ? rawBatch : [String(rawBatch || "")];
+			for (let idx = 0; idx < count; idx++) {
+				const p = start + idx;
 				if (remaining <= 0) {
 					truncated = true;
 					nextPage = p;
 					break;
 				}
-				const raw = String(await ctx.callWASM("ofdgoPagesText", p - 1, p - 1) || "");
+				const raw = String(pageTexts[idx] ?? "");
 				const limit = Math.min(perPageLimit, Math.max(0, remaining));
 				const text = raw.slice(0, limit);
 				if (raw.length > text.length) truncated = true;
@@ -1786,11 +1790,12 @@ const AI_TOOLS = [
 			const objectID = String(args.objectID || "").trim();
 			const resourceID = String(args.resourceID || "").trim();
 			if (objectID || resourceID) {
-				const inspected = await ctx.callWASM("ofdgoInspectImage", pageIdx, objectID, resourceID, VISION_IMAGE_MAX_DIM);
+				const inspected = await ctx.callWASM("ofdgoInspectImage", pageIdx, objectID, resourceID, VISION_IMAGE_MAX_DIM, { format: "jpg", jpegQuality: 85 });
 				const data = inspected?.data || inspected;
 				const rawBytes = data?.bytes ? new Uint8Array(data.bytes) : null;
 				if (!rawBytes?.length) throw new Error("读取图片失败");
-				const optimized = await optimizeVisionImageBytes(rawBytes);
+				const srcMime = data?.mime || "image/png";
+				const optimized = await optimizeVisionImageBytes(rawBytes, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
 				return {
 					detail: resourceID ? `资源${resourceID}` : `第${pageIdx + 1}页`,
 					result: {
@@ -1810,10 +1815,11 @@ const AI_TOOLS = [
 			const maxSideMM = Math.max(20, Number(pageInfo.width) || 210, Number(pageInfo.height) || 297);
 			const autoDPI = Math.max(96, Math.min(200, Math.round(VISION_IMAGE_MAX_DIM / (maxSideMM / 25.4))));
 			const dpi = Number(args.dpi) > 0 ? Math.max(96, Math.min(240, Math.round(Number(args.dpi)))) : autoDPI;
-			const exported = await ctx.callWASM("ofdgoExportPage", pageIdx, "png", dpi, st.renderBackend || "auto", null);
+			const exported = await ctx.callWASM("ofdgoExportPage", pageIdx, "jpg", dpi, st.renderBackend || "auto", { jpegQuality: 85, maxSide: VISION_IMAGE_MAX_DIM }, null);
 			const rawBytes = exported?.blob ? new Uint8Array(await exported.blob.arrayBuffer()) : null;
 			if (!rawBytes?.length) throw new Error("截页失败");
-			const optimized = await optimizeVisionImageBytes(rawBytes);
+			const srcMime = exported?.mime || exported?.blob?.type || "image/jpeg";
+			const optimized = await optimizeVisionImageBytes(rawBytes, VISION_IMAGE_COMPRESS_THRESHOLD, VISION_IMAGE_MAX_SIDE, srcMime);
 			return {
 				detail: `第${pageIdx + 1}页`,
 				result: { mode: "page", page: pageIdx + 1, dpi, width: pageInfo.width, height: pageInfo.height },
@@ -5070,42 +5076,107 @@ function buildMarkdownBlockNode(blk) {
 
 function createMarkdownStreamRenderer(container) {
 	let prevKeys = [];
+	let prevTailBlocks = [];
 	let committedCount = 0;
-	let committedOffset = 0;
-	let committedPrefix = "";
+	let tailBuffer = "";
+	let lastLength = 0;
+	let lastHeadSig = "";
+	let lastTailSig = "";
+	let pendingCR = false;
+	const resetAll = () => {
+		if (container.childNodes.length) container.replaceChildren();
+		prevKeys = [];
+		prevTailBlocks = [];
+		committedCount = 0;
+		tailBuffer = "";
+		lastLength = 0;
+		lastHeadSig = "";
+		lastTailSig = "";
+		pendingCR = false;
+	};
 	return {
 		update(raw) {
-			const norm = String(raw || "").replace(/\r\n/g, "\n");
-			if (!norm.trim()) {
+			const str = String(raw || "");
+			if (!str) {
+				resetAll();
+				return;
+			}
+			const incremental = lastLength > 0
+				&& str.length >= lastLength
+				&& str.startsWith(lastHeadSig)
+				&& str.slice(Math.max(0, lastLength - 32), lastLength) === lastTailSig;
+			if (incremental) {
+				if (str.length === lastLength) return;
+				let delta = str.slice(lastLength);
+				if (pendingCR) {
+					if (delta.charCodeAt(0) === 10) {
+						tailBuffer = tailBuffer.slice(0, -1) + "\n";
+						delta = delta.slice(1);
+					}
+					pendingCR = false;
+				}
+				if (delta.includes("\r")) {
+					pendingCR = delta.charCodeAt(delta.length - 1) === 13;
+					delta = delta.replace(/\r\n/g, "\n");
+				}
+				tailBuffer += delta;
+			} else {
+				resetAll();
+				pendingCR = str.charCodeAt(str.length - 1) === 13;
+				tailBuffer = str.includes("\r") ? str.replace(/\r\n/g, "\n") : str;
+			}
+			lastLength = str.length;
+			lastHeadSig = str.slice(0, 32);
+			lastTailSig = str.slice(Math.max(0, lastLength - 32), lastLength);
+			if (!committedCount && !tailBuffer.trim()) {
 				if (prevKeys.length) {
 					container.replaceChildren();
 					prevKeys = [];
-					committedCount = 0;
-					committedOffset = 0;
-					committedPrefix = "";
+					prevTailBlocks = [];
 				}
 				return;
 			}
-			const incremental = committedOffset > 0 && norm.length >= committedOffset && norm.startsWith(committedPrefix);
-			if (!incremental) {
-				committedCount = 0;
-				committedOffset = 0;
-				committedPrefix = "";
-			}
-			const baseOffset = committedOffset;
-			const tailBlocks = splitMarkdownBlocks(baseOffset > 0 ? norm.slice(baseOffset) : norm);
+			const tailBlocks = splitMarkdownBlocks(tailBuffer);
 			let tailPrefix = 0;
 			const existingTailLen = prevKeys.length - committedCount;
 			while (tailPrefix < existingTailLen && tailPrefix < tailBlocks.length && prevKeys[committedCount + tailPrefix] === tailBlocks[tailPrefix].key) {
 				tailPrefix++;
 			}
 			const keepTotal = committedCount + tailPrefix;
-			while (container.childNodes.length > keepTotal) container.lastChild.remove();
-			for (let i = tailPrefix; i < tailBlocks.length; i++) {
-				container.append(buildMarkdownBlockNode(tailBlocks[i]));
+			const canAppendCodeInPlace = tailBlocks.length > 0
+				&& tailPrefix === tailBlocks.length - 1
+				&& existingTailLen === tailBlocks.length
+				&& container.childNodes.length === committedCount + existingTailLen
+				&& prevTailBlocks[tailPrefix]?.type === "pre"
+				&& tailBlocks[tailPrefix].type === "pre"
+				&& tailBlocks[tailPrefix].content.startsWith(prevTailBlocks[tailPrefix].content);
+			if (canAppendCodeInPlace) {
+				const lastEl = container.lastChild;
+				const codeEl = lastEl?.tagName === "PRE" ? lastEl.firstElementChild : null;
+				if (codeEl?.tagName === "CODE") {
+					const suffix = tailBlocks[tailPrefix].content.slice(prevTailBlocks[tailPrefix].content.length);
+					if (suffix) {
+						if (codeEl.firstChild?.nodeType === 3) codeEl.firstChild.appendData(suffix);
+						else codeEl.append(document.createTextNode(suffix));
+					}
+					prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
+					prevTailBlocks = tailBlocks;
+				} else {
+					while (container.childNodes.length > keepTotal) container.lastChild.remove();
+					container.append(buildMarkdownBlockNode(tailBlocks[tailPrefix]));
+					prevKeys.length = committedCount;
+					for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
+					prevTailBlocks = tailBlocks;
+				}
+			} else {
+				while (container.childNodes.length > keepTotal) container.lastChild.remove();
+				for (let i = tailPrefix; i < tailBlocks.length; i++) {
+					container.append(buildMarkdownBlockNode(tailBlocks[i]));
+				}
+				prevKeys.length = committedCount;
+				for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
+				prevTailBlocks = tailBlocks;
 			}
-			prevKeys.length = committedCount;
-			for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
 			if (tailBlocks.length > 2) {
 				let advance = 0;
 				for (let i = 0; i < tailBlocks.length - 2; i++) {
@@ -5114,10 +5185,10 @@ function createMarkdownStreamRenderer(container) {
 				}
 				if (advance > 0) {
 					const endRel = tailBlocks[advance - 1].endOffset;
-					if (endRel > 0 && baseOffset + endRel <= norm.length) {
-						committedOffset = baseOffset + endRel;
-						committedPrefix = norm.slice(0, committedOffset);
+					if (endRel > 0 && endRel <= tailBuffer.length) {
+						tailBuffer = tailBuffer.slice(endRel);
 						committedCount += advance;
+						prevTailBlocks = tailBlocks.slice(advance);
 					}
 				}
 			}
@@ -5498,6 +5569,7 @@ class AssistantController {
 		if (!showAssistant) {
 			this.metricsHovered = false;
 			this.hideMetricsTip();
+			this.options.onInfoVisible?.();
 		}
 	}
 
@@ -5709,14 +5781,18 @@ class AssistantController {
 	scrollToBottom(ts = this.getTabState(), force = false) {
 		if (this.getTabState() !== ts) return;
 		if (!force && !ts.autoScroll) return;
+		const applyBottom = targetTs => {
+			const box = this.options.messages;
+			const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
+			box.scrollTop = maxTop;
+			targetTs.scrollTop = maxTop;
+		};
 		if (force) {
 			if (this._scrollRaf) {
 				cancelAnimationFrame(this._scrollRaf);
 				this._scrollRaf = 0;
 			}
-			const box = this.options.messages;
-			box.scrollTop = box.scrollHeight;
-			ts.scrollTop = box.scrollTop;
+			applyBottom(ts);
 			return;
 		}
 		this._scrollPendingTs = ts;
@@ -5726,9 +5802,7 @@ class AssistantController {
 			const targetTs = this._scrollPendingTs;
 			this._scrollPendingTs = null;
 			if (!targetTs || this.getTabState() !== targetTs || !targetTs.autoScroll) return;
-			const box = this.options.messages;
-			box.scrollTop = box.scrollHeight;
-			targetTs.scrollTop = box.scrollTop;
+			applyBottom(targetTs);
 		});
 	}
 
@@ -5857,6 +5931,7 @@ class AssistantController {
 		let consecutiveErrorCount = 0;
 		let fullText = "";
 		let pendingThink = "";
+		let thinkTextNode = null;
 		let renderDirty = false;
 		let renderRaf = 0;
 
@@ -5867,7 +5942,12 @@ class AssistantController {
 			}
 			let touched = false;
 			if (pendingThink) {
-				thinkBody.append(document.createTextNode(pendingThink));
+				if (!thinkTextNode) {
+					thinkTextNode = document.createTextNode(pendingThink);
+					thinkBody.append(thinkTextNode);
+				} else {
+					thinkTextNode.appendData(pendingThink);
+				}
 				pendingThink = "";
 				if (thinkDetails.open) touched = true;
 			}
@@ -5876,7 +5956,7 @@ class AssistantController {
 				renderDirty = false;
 				touched = true;
 			}
-			if (touched) this.scrollToBottom(ts);
+			if (touched && ts.autoScroll) this.scrollToBottom(ts, true);
 		};
 		const scheduleRender = () => {
 			if (renderRaf) return;
@@ -6215,9 +6295,92 @@ class AssistantController {
 				const toolOutputs = [];
 				const batchRefreshTools = result.toolCalls.length > 1;
 				const visualReadTools = new Set(["inspect_page_image", "navigate_page"]);
+				const concurrentReadTools = new Set(["read_pages_text", "search_text", "inspect_page_image", "get_document_info"]);
+				const isConcurrentReadTool = name => concurrentReadTools.has(name) || (name === "list_page_objects" && Boolean(ownerTab?.state?.editing));
+				const maxReadConcurrency = nativeHost ? Math.min(4, Math.max(2, nativeHost.parallelism || 2)) : 2;
 				if (batchRefreshTools && ownerTab) this.options.beginToolBatch?.(ownerTab);
 				try {
-					for (const tc of result.toolCalls) {
+					const calls = result.toolCalls;
+					let callIdx = 0;
+					while (callIdx < calls.length) {
+						const firstTc = calls[callIdx];
+						if (!abortController.signal.aborted && !ownerTab?.closed && !firstTc.parseError && isConcurrentReadTool(firstTc.name)) {
+							let endIdx = callIdx + 1;
+							while (endIdx < calls.length && !calls[endIdx].parseError && isConcurrentReadTool(calls[endIdx].name)) endIdx++;
+							if (endIdx - callIdx > 1) {
+								const runCalls = calls.slice(callIdx, endIdx);
+								callIdx = endIdx;
+								if (batchRefreshTools && ownerTab && runCalls.some(item => visualReadTools.has(item.name))) {
+									await this.options.flushToolBatch?.(ownerTab);
+								}
+								const runChips = runCalls.map(item => this.appendStepNote(stepsWrap, "running", `${formatToolLabel(item.name, item.args)} · 进行中`, ts));
+								const runResults = new Array(runCalls.length);
+								let cursor = 0;
+								const workers = Math.min(maxReadConcurrency, runCalls.length);
+								await Promise.all(Array.from({ length: workers }, async () => {
+									while (true) {
+										const i = cursor++;
+										if (i >= runCalls.length) break;
+										const tc = runCalls[i];
+										const label = formatToolLabel(tc.name, tc.args);
+										const chip = runChips[i];
+										if (abortController.signal.aborted) {
+											chip.className = "ai-step skipped";
+											chip.textContent = `${label} · 已中止`;
+											runResults[i] = { tc, outputObj: { error: "用户已中止" }, imageBase64: "", imageMime: "image/png", isError: true, textLabel: "" };
+											continue;
+										}
+										if (ownerTab?.closed) {
+											tabClosed = true;
+											chip.className = "ai-step failed";
+											chip.textContent = `${label} · 文档标签已关闭`;
+											runResults[i] = { tc, outputObj: { error: "文档标签已关闭" }, imageBase64: "", imageMime: "image/png", isError: true, textLabel: "" };
+											continue;
+										}
+										try {
+											const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, null);
+											let imageBase64 = "";
+											let imageMime = "image/png";
+											if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
+												imageBase64 = execRes.imageBase64;
+												imageMime = execRes.imageMime || "image/png";
+												sentImageInStep = true;
+											}
+											const outputObj = execRes?.result ?? { ok: true };
+											const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
+											chip.className = "ai-step done";
+											chip.textContent = textLabel;
+											runResults[i] = { tc, outputObj, imageBase64, imageMime, isError: false, textLabel };
+										} catch (err) {
+											if (err?.code === "TAB_CLOSED") tabClosed = true;
+											let outputObj;
+											if (err?.name === "AbortError" || abortController.signal.aborted) {
+												chip.className = "ai-step skipped";
+												chip.textContent = `${label} · 已中止`;
+												outputObj = { error: "用户已中止" };
+											} else {
+												chip.className = "ai-step failed";
+												chip.textContent = `${label} · ${err.message || err}`;
+												outputObj = { error: String(err.message || err) };
+											}
+											runResults[i] = { tc, outputObj, imageBase64: "", imageMime: "image/png", isError: true, textLabel: "" };
+										}
+									}
+								}));
+								for (let i = 0; i < runResults.length; i++) {
+									const entry = runResults[i];
+									if (!entry.isError) {
+										recordToolMemory(entry.tc.name, entry.outputObj);
+										turnRecord.steps.push(entry.textLabel);
+									}
+									toolOutputs.push({ tc: entry.tc, text: JSON.stringify(entry.outputObj), imageBase64: entry.imageBase64, imageMime: entry.imageMime, isError: entry.isError });
+								}
+								this.scrollToBottom(ts);
+								continue;
+							}
+						}
+						const tc = firstTc;
+						callIdx++;
 						if (abortController.signal.aborted) {
 							toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "", isError: true });
 							continue;
@@ -6751,54 +6914,73 @@ export function createAssistantFeature(api) {
 			}))
 			: [];
 	};
-	const enableTabEditing = async tab => {
-		if (!tab || tab.closed || tab.state.editing) return;
-		if (isTabForeground(tab)) return api.toggleEditor();
-		const s = tab.state;
-		if (!s.doc || !s.ready || s.exporting || tab.busy || tab.editPreparing || tab.editSwitching) return;
-		await api.waitLightEdit(tab);
-		if (tab.closed || tab.state !== s || s.editing || tab.busy) return;
-		if (isTabForeground(tab)) return api.toggleEditor();
-		const orig = s.doc, src = s.ofdBytes, prev = s.editorInfo?.revision;
-		let adopted = false, keepPending = false;
-		tab.editSwitching = true;
-		api.cancelReads(tab);
-		api.setTabBusy(true, "", 0, "", tab);
-		try {
-			if (s.editorInfo && !s.editorSyncPending) {
-				const synced = await api.callTab(tab, "ofdgoSetEditing", true);
-				if (tab.closed || tab.state !== s) return;
-				s.editing = true;
-				if (s.doc && synced) Object.assign(s.doc, { attachments: synced.attachments || [], attachmentError: synced.attachmentError || "" });
-			} else {
-				const doc = api.normalizeDoc(await api.callTab(tab, "ofdgoEditDocument", s.pageIndex));
-				if (tab.closed || s.doc !== orig) return;
-				adopted = true;
-				keepPending = Boolean(doc.pendingSource);
-				tab.worker?.configurePages?.(null);
-				tab.resources?.views?.clear();
-				if (!s.editorInfo) s.editorViews.clear();
-				if (!s.editorInfo || prev === s.savedRevision) s.savedRevision = doc.revision;
-				Object.assign(s, {
-					editorSyncPending: false, doc, editorInfo: api.editorInfo(doc), editing: true,
-					ofdBytes: null, conversionWarnings: [], objectClipboardToken: null, styleClipboard: null,
-					dirty: s.encryptionDirty || s.fontDirty || doc.revision !== s.savedRevision,
-				});
-				if (keepPending) Object.assign(s, { sourceComplete: false, pendingSourceRelease: src });
+	const enableTabEditing = tab => {
+		if (!tab || tab.closed || tab.state.editing) return Promise.resolve();
+		if (tab.enableEditingPromise) return tab.enableEditingPromise;
+		let task = null;
+		let settled = false;
+		task = (async () => {
+			try {
+				if (tab.closed || tab.state.editing) return;
+				if (isTabForeground(tab)) {
+					await api.toggleEditor();
+					return;
+				}
+				const s = tab.state;
+				if (!s.doc || !s.ready || s.exporting || tab.busy || tab.editPreparing || tab.editSwitching) return;
+				await api.waitLightEdit(tab);
+				if (tab.closed || tab.state !== s || s.editing || tab.busy) return;
+				if (isTabForeground(tab)) {
+					await api.toggleEditor();
+					return;
+				}
+				const orig = s.doc, src = s.ofdBytes, prev = s.editorInfo?.revision;
+				let adopted = false, keepPending = false;
+				tab.editSwitching = true;
+				api.cancelReads(tab);
+				api.setTabBusy(true, "", 0, "", tab);
+				try {
+					if (s.editorInfo && !s.editorSyncPending) {
+						const synced = await api.callTab(tab, "ofdgoSetEditing", true);
+						if (tab.closed || tab.state !== s) return;
+						s.editing = true;
+						if (s.doc && synced) Object.assign(s.doc, { attachments: synced.attachments || [], attachmentError: synced.attachmentError || "" });
+					} else {
+						const doc = api.normalizeDoc(await api.callTab(tab, "ofdgoEditDocument", s.pageIndex));
+						if (tab.closed || s.doc !== orig) return;
+						adopted = true;
+						keepPending = Boolean(doc.pendingSource);
+						tab.worker?.configurePages?.(null);
+						tab.resources?.views?.clear();
+						if (!s.editorInfo) s.editorViews.clear();
+						if (!s.editorInfo || prev === s.savedRevision) s.savedRevision = doc.revision;
+						Object.assign(s, {
+							editorSyncPending: false, doc, editorInfo: api.editorInfo(doc), editing: true,
+							ofdBytes: null, conversionWarnings: [], objectClipboardToken: null, styleClipboard: null,
+							dirty: s.encryptionDirty || s.fontDirty || doc.revision !== s.savedRevision,
+						});
+						if (keepPending) Object.assign(s, { sourceComplete: false, pendingSourceRelease: src });
+					}
+					Object.assign(s, { selectObjects: true, panMode: false });
+					api.clearCaches(s);
+					tab.editSwitching = false;
+					await api.refreshTab(tab);
+					if (keepPending) api.finishSource(tab);
+				} finally {
+					if (adopted && !keepPending) await api.releaseSrc(src);
+					tab.editSwitching = false;
+					if (!tab.closed) {
+						api.setTabBusy(false, "", 0, "", tab);
+						if (isTabForeground(tab)) api.syncControls();
+					}
+				}
+			} finally {
+				settled = true;
+				if (tab.enableEditingPromise === task) tab.enableEditingPromise = null;
 			}
-			Object.assign(s, { selectObjects: true, panMode: false });
-			api.clearCaches(s);
-			tab.editSwitching = false;
-			await api.refreshTab(tab);
-			if (keepPending) api.finishSource(tab);
-		} finally {
-			if (adopted && !keepPending) await api.releaseSrc(src);
-			tab.editSwitching = false;
-			if (!tab.closed) {
-				api.setTabBusy(false, "", 0, "", tab);
-				if (isTabForeground(tab)) api.syncControls();
-			}
-		}
+		})();
+		if (!settled) tab.enableEditingPromise = task;
+		return task;
 	};
 	const ensureEditing = async (tab = api.getTab(), signal = null) => {
 		if (!tab || tab.closed) {
@@ -6813,6 +6995,11 @@ export function createAssistantFeature(api) {
 			return;
 		}
 		if (!cur.ready || cur.exporting) throw new Error("当前不可进入编辑");
+		if (tab.enableEditingPromise) {
+			await raceAbort(tab.enableEditingPromise, signal);
+			await waitTabIdle(tab, signal);
+			if (tab.state.editing) return;
+		}
 		await waitTabIdle(tab, signal);
 		if (cur.editing) return;
 		await raceAbort(Promise.resolve(enableTabEditing(tab)), signal);
@@ -6900,7 +7087,7 @@ export function createAssistantFeature(api) {
 			});
 			return { fontID, bytes: loaded?.bytes || null, name: fontChoiceLabel(choice), choiceKey: choice.id };
 		}
-		if (!choice.file && choice.data && !choice.faces) {
+		if (!choice.file && (choice.data || choice.source === "stored") && !choice.faces) {
 			const faces = await raceAbort(api.probeFont(choice, tab), signal).catch(err => {
 				if (err?.name === "AbortError") throw err;
 				return null;
@@ -7042,6 +7229,7 @@ export function createAssistantFeature(api) {
 		executeTool,
 		beginToolBatch: api.beginToolBatch,
 		flushToolBatch: api.flushToolBatch,
+		onInfoVisible: api.onInfoVisible,
 	});
 	ui.quickModelButton.addEventListener("click", () => {
 		if (controller.running) return;
