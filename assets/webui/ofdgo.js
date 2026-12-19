@@ -365,6 +365,8 @@ const headerFooterController = createHeaderFooterController({
 	syncColorIndicator,
 	displayPoints,
 });
+const documentTabNodes = new WeakMap();
+let lastActiveDocumentTab = null;
 let localFontAutoPrompted = false;
 let remoteDownload = null;
 let wasmWorker = null;
@@ -3842,16 +3844,30 @@ function applyTitleBarInfo(info) {
 }
 
 function updateTitleBarIcons() {
-	const scale = window.devicePixelRatio;
-	el.documentTitleBar.style.setProperty("--titlebar-icon-size", `${Math.floor(10 * scale) / scale}px`);
-	el.documentTitleBar.style.setProperty("--titlebar-settings-icon-size", `${Math.floor(12 * scale) / scale}px`);
+	const scale = window.devicePixelRatio || 1;
+	const iconSize = `${Math.floor(10 * scale) / scale}px`;
+	const settingsSize = `${Math.floor(12 * scale) / scale}px`;
+	if (el.documentTitleBar.style.getPropertyValue("--titlebar-icon-size") !== iconSize) {
+		el.documentTitleBar.style.setProperty("--titlebar-icon-size", iconSize);
+	}
+	if (el.documentTitleBar.style.getPropertyValue("--titlebar-settings-icon-size") !== settingsSize) {
+		el.documentTitleBar.style.setProperty("--titlebar-settings-icon-size", settingsSize);
+	}
 	const icons = [...el.documentTitleBar.querySelectorAll(".close-icon, .new-icon, .settings-icon, .update-icon")];
-	for (const icon of icons) icon.style.inset = "";
-	const offsets = icons.map(icon => {
+	const next = icons.map(icon => {
 		const bounds = icon.getBoundingClientRect();
-		return `${Math.round(bounds.y * scale) / scale - bounds.y}px auto auto ${Math.round(bounds.x * scale) / scale - bounds.x}px`;
+		const baseX = bounds.x - (icon._alignX || 0);
+		const baseY = bounds.y - (icon._alignY || 0);
+		return [Math.round(baseX * scale) / scale - baseX, Math.round(baseY * scale) / scale - baseY];
 	});
-	icons.forEach((icon, index) => icon.style.inset = offsets[index]);
+	icons.forEach((icon, index) => {
+		const [dx, dy] = next[index];
+		if (icon._alignInit && icon._alignX === dx && icon._alignY === dy) return;
+		icon._alignX = dx;
+		icon._alignY = dy;
+		icon._alignInit = true;
+		icon.style.inset = `${dy}px auto auto ${dx}px`;
+	});
 }
 
 function updateTitleBarRegions() {
@@ -4060,77 +4076,115 @@ function copyApplicationPreferences(target) {
 	target.textDefaults = { ...defaults, ...(target.textDefaults.fontChoice ? {fontChoice: target.textDefaults.fontChoice} : {}) };
 }
 
+function replaceDocumentTabNode(previous, next) {
+	const entry = documentTabNodes.get(previous);
+	if (!entry) return;
+	documentTabNodes.delete(previous);
+	entry.tab = next;
+	documentTabNodes.set(next, entry);
+}
+
+function createDocumentTabNode(tab) {
+	const item = document.createElement("div");
+	item.className = "document-tab";
+	item.draggable = true;
+	const name = document.createElement("span");
+	name.className = "document-tab-name";
+	const close = document.createElement("button");
+	close.type = "button";
+	close.className = "document-tab-close";
+	close.title = "关闭";
+	const icon = document.createElement("span");
+	icon.className = "close-icon";
+	close.append(icon);
+	item.append(name, close);
+	const entry = { tab, item, name, close };
+	item._tabEntry = entry;
+	close.addEventListener("click", async event => {
+		event.stopPropagation();
+		await closeTab(entry.tab);
+	});
+	item.addEventListener("click", () => activateDocumentTab(entry.tab));
+	item.addEventListener("auxclick", async event => {
+		if (event.button !== 1) return;
+		event.preventDefault();
+		await closeTab(entry.tab);
+	});
+	item.addEventListener("dragstart", event => {
+		if (event.target.closest("button")) { event.preventDefault(); return; }
+		event.dataTransfer.setData("application/x-ofdgo-tab", String(entry.tab.id));
+		event.dataTransfer.effectAllowed = "move";
+	});
+	item.addEventListener("dragover", event => {
+		if (Array.from(event.dataTransfer.types).includes("application/x-ofdgo-tab")) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
+	});
+	item.addEventListener("drop", event => {
+		const index = workspace.tabs.findIndex(value => String(value.id) === event.dataTransfer.getData("application/x-ofdgo-tab"));
+		if (index < 0) return;
+		event.preventDefault();
+		event.stopPropagation();
+		const bounds = item.getBoundingClientRect();
+		const after = event.clientX > bounds.left + bounds.width / 2;
+		const [moved] = workspace.tabs.splice(index, 1);
+		if (moved === entry.tab) workspace.tabs.splice(index, 0, moved);
+		else workspace.tabs.splice(workspace.tabs.indexOf(entry.tab) + Number(after), 0, moved);
+		renderDocumentTabs();
+	});
+	item.addEventListener("keydown", async event => {
+		if (!["ArrowLeft", "ArrowRight", "Home", "End", "Delete"].includes(event.key) || event.target !== item) return;
+		event.preventDefault();
+		if (event.key === "Delete") { await closeTab(entry.tab); return; }
+		const index = workspace.tabs.indexOf(entry.tab), count = workspace.tabs.length;
+		const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + count) % count;
+		if (await activateDocumentTab(workspace.tabs[next])) el.documentTabs.querySelector('[data-selected="true"]')?.focus();
+	});
+	documentTabNodes.set(tab, entry);
+	return entry;
+}
+
 function renderDocumentTabs() {
-	documentTab();
-	const focused = el.documentTabs.contains(document.activeElement) ? document.activeElement.closest(".document-tab")?.dataset.id : null;
-	el.documentTabs.replaceChildren();
-	for (const tab of workspace.tabs) {
-		const item = document.createElement("div");
-		item.className = "document-tab";
-		item.dataset.id = String(tab.id);
-		item.dataset.selected = String(tab === workspace.active);
-		item.tabIndex = tab === workspace.active ? 0 : -1;
-		item.draggable = true;
-		const name = document.createElement("span");
-		name.className = "document-tab-name";
-		const title = tab.state.doc || tab.opening || tab.error ? tab.state.fileName : "新标签";
-		name.textContent = `${tab.state.dirty ? "● " : ""}${title}`;
-		item.title = `${title}${tab.opening ? ` · ${STATUS.opening}` : tab.state.saving ? " · 正在保存" : tab.error ? ` · ${tab.error}` : ""}`;
-		item.dataset.loading = String(Boolean(tab.opening));
-		item.dataset.error = String(Boolean(tab.error));
-		if (tab.error) name.textContent = `! ${name.textContent}`;
-		const close = document.createElement("button");
-		close.type = "button";
-		close.className = "document-tab-close";
-		close.title = "关闭";
-		const icon = document.createElement("span");
-		icon.className = "close-icon";
-		close.append(icon);
-		close.disabled = !nativeHost && !tab.state.doc && !tab.opening && !tab.error && workspace.tabs.length === 1;
-		close.addEventListener("click", async event => {
-			event.stopPropagation();
-			await closeTab(tab);
-		});
-		item.append(name, close);
-		item.addEventListener("click", () => activateDocumentTab(tab));
-		item.addEventListener("auxclick", async event => {
-			if (event.button !== 1) return;
-			event.preventDefault();
-			await closeTab(tab);
-		});
-		item.addEventListener("dragstart", event => {
-			if (event.target.closest("button")) { event.preventDefault(); return; }
-			event.dataTransfer.setData("application/x-ofdgo-tab", String(tab.id));
-			event.dataTransfer.effectAllowed = "move";
-		});
-		item.addEventListener("dragover", event => {
-			if (Array.from(event.dataTransfer.types).includes("application/x-ofdgo-tab")) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; }
-		});
-		item.addEventListener("drop", event => {
-			const index = workspace.tabs.findIndex(value => String(value.id) === event.dataTransfer.getData("application/x-ofdgo-tab"));
-			if (index < 0) return;
-			event.preventDefault();
-			event.stopPropagation();
-			const bounds = item.getBoundingClientRect();
-			const after = event.clientX > bounds.left + bounds.width / 2;
-			const [moved] = workspace.tabs.splice(index, 1);
-			if (moved === tab) workspace.tabs.splice(index, 0, moved);
-			else workspace.tabs.splice(workspace.tabs.indexOf(tab) + Number(after), 0, moved);
-			renderDocumentTabs();
-		});
-		item.addEventListener("keydown", async event => {
-			if (!["ArrowLeft", "ArrowRight", "Home", "End", "Delete"].includes(event.key) || event.target !== item) return;
-			event.preventDefault();
-			if (event.key === "Delete") { await closeTab(tab); return; }
-			const index = workspace.tabs.indexOf(tab), count = workspace.tabs.length;
-			const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + count) % count;
-			if (await activateDocumentTab(workspace.tabs[next])) el.documentTabs.querySelector('[data-selected="true"]')?.focus();
-		});
-		el.documentTabs.append(item);
+	const active = documentTab();
+	const currentSet = new Set(workspace.tabs);
+	let structureChanged = false;
+	for (const node of [...el.documentTabs.children]) {
+		if (!currentSet.has(node._tabEntry?.tab)) {
+			node.remove();
+			structureChanged = true;
+		}
 	}
-	revealPanelTab(el.documentTabs);
-	if (focused) el.documentTabs.querySelector(`[data-id="${focused}"]`)?.focus({preventScroll: true});
-	updateTitleBarRegions();
+	const singleTab = workspace.tabs.length === 1;
+	for (let index = 0; index < workspace.tabs.length; index++) {
+		const tab = workspace.tabs[index];
+		const entry = documentTabNodes.get(tab) || createDocumentTabNode(tab);
+		const { item, name, close } = entry;
+		const idText = String(tab.id);
+		if (item.dataset.id !== idText) item.dataset.id = idText;
+		const selected = tab === active;
+		const selectedText = String(selected);
+		if (item.dataset.selected !== selectedText) item.dataset.selected = selectedText;
+		const nextTabIndex = selected ? 0 : -1;
+		if (item.tabIndex !== nextTabIndex) item.tabIndex = nextTabIndex;
+		const title = tab.state.doc || tab.opening || tab.error ? tab.state.fileName : "新标签";
+		const label = `${tab.error ? "! " : ""}${tab.state.dirty ? "● " : ""}${title}`;
+		if (name.textContent !== label) name.textContent = label;
+		const tooltip = `${title}${tab.opening ? ` · ${STATUS.opening}` : tab.state.saving ? " · 正在保存" : tab.error ? ` · ${tab.error}` : ""}`;
+		if (item.title !== tooltip) item.title = tooltip;
+		const loadingText = String(Boolean(tab.opening));
+		if (item.dataset.loading !== loadingText) item.dataset.loading = loadingText;
+		const errorText = String(Boolean(tab.error));
+		if (item.dataset.error !== errorText) item.dataset.error = errorText;
+		const closeDisabled = !nativeHost && !tab.state.doc && !tab.opening && !tab.error && singleTab;
+		if (close.disabled !== closeDisabled) close.disabled = closeDisabled;
+		const existing = el.documentTabs.children[index] || null;
+		if (existing !== item) {
+			el.documentTabs.insertBefore(item, existing);
+			structureChanged = true;
+		}
+	}
+	const activeChanged = active !== lastActiveDocumentTab;
+	lastActiveDocumentTab = active;
+	if (structureChanged || activeChanged) revealPanelTab(el.documentTabs);
+	if (structureChanged) updateTitleBarRegions();
 }
 
 async function commitDocumentView() {
@@ -4322,7 +4376,9 @@ async function activateDocumentTab(tab, closing = false) {
 	workspace.switching = true;
 	try {
 		try {
-			if ((hasPendingCanvasEdit() || !documentTab().busy) && !await commitDocumentView()) return false;
+			const activeTab = documentTab();
+			const needCommit = hasPendingCanvasEdit(activeTab) || Boolean(activeTab.state.editing && !activeTab.busy);
+			if (needCommit && !await commitDocumentView()) return false;
 			if (tab.closed || tab === documentTab()) return tab === documentTab();
 			detachDocumentView();
 			attachDocumentTab(tab);
@@ -4657,8 +4713,15 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 				const empty = createDocumentTab();
 				empty.id = tab.id;
 				workspace.tabs[index] = empty;
-			} else workspace.tabs.splice(index, 1);
-			if (!workspace.tabs.length) workspace.tabs.push(createDocumentTab());
+				replaceDocumentTabNode(tab, empty);
+			} else {
+				workspace.tabs.splice(index, 1);
+				if (!workspace.tabs.length) {
+					const empty = createDocumentTab();
+					workspace.tabs.push(empty);
+					replaceDocumentTabNode(tab, empty);
+				}
+			}
 			if (selected) attachDocumentTab(workspace.tabs[Math.min(index, workspace.tabs.length - 1)]);
 			workspace.switching = false;
 			await releaseDocumentTab(tab);
@@ -6171,13 +6234,16 @@ async function createDocument(event) {
 	if (replace) {
 		previous.replacing = true;
 		workspace.tabs[index] = tab;
+		replaceDocumentTabNode(previous, tab);
 	} else workspace.tabs.push(tab);
 	if (!await activateDocumentTab(tab) && workspace.active !== tab) {
 		const currentIndex = workspace.tabs.findIndex(item => item.id === tab.id);
 		if (replace) {
 			previous.replacing = false;
-			if (currentIndex >= 0 && !previous.closed) workspace.tabs[currentIndex] = previous;
-			else if (currentIndex >= 0) workspace.tabs.splice(currentIndex, 1);
+			if (currentIndex >= 0 && !previous.closed) {
+				workspace.tabs[currentIndex] = previous;
+				replaceDocumentTabNode(tab, previous);
+			} else if (currentIndex >= 0) workspace.tabs.splice(currentIndex, 1);
 		} else if (currentIndex >= 0) {
 			workspace.tabs.splice(currentIndex, 1);
 		}
@@ -10326,6 +10392,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	if (replacePrevious) {
 		previous.replacing = true;
 		workspace.tabs[previousIndex] = tab;
+		replaceDocumentTabNode(previous, tab);
 	} else {
 		workspace.tabs.push(tab);
 	}
@@ -10338,7 +10405,10 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 			if (!activated && workspace.active === previous && !previous.closed) {
 				previous.replacing = false;
 				const currentIndex = workspace.tabs.indexOf(tab);
-				if (currentIndex >= 0) workspace.tabs[currentIndex] = previous;
+				if (currentIndex >= 0) {
+					workspace.tabs[currentIndex] = previous;
+					replaceDocumentTabNode(tab, previous);
+				}
 				await releaseDocumentTab(tab);
 				renderDocumentTabs();
 				return false;
@@ -10347,7 +10417,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 				await releaseDocumentTab(previous);
 			}
 		}
-		renderDocumentTabs();
+		if (!activated) renderDocumentTabs();
 		if (!current()) return;
 		const downloaded = remote ? await downloadRemoteDocument(remote, tab, request.controller) : null;
 		if (!current()) return;
@@ -16134,7 +16204,6 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				if (wasmSeq === state.wasmSeq) updateControls();
 			} else if (workspace.active === tab) tab.controlsPending = true;
 			updateWorkspaceDirty();
-			renderDocumentTabs();
 		} finally {
 			finishSave?.();
 			if (tab.saveCompletion === saveCompletion) tab.saveCompletion = null;
