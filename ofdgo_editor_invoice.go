@@ -195,6 +195,31 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 	for _, field := range invoiceLayoutFields(after) {
 		values[fieldKey{field.field, field.item}] = field.value
 	}
+	markFactAliases := func(a, b InvoiceFact) {
+		if mapped, ok := invoiceFactBinding(before, a); ok {
+			if next, valid := invoiceFactBinding(after, b); valid && mapped.Field == next.Field && mapped.Item == next.Item {
+				bound[fieldKey{mapped.Field, mapped.Item}] = true
+			}
+		}
+		if a.Source.NodePath == "" || a.Source.NodePath != b.Source.NodePath {
+			return
+		}
+		for i, candidate := range before.Facts {
+			if candidate.Source.NodePath == a.Source.NodePath && i < len(after.Facts) && after.Facts[i].Source.NodePath == b.Source.NodePath {
+				bound[fieldKey{fmt.Sprintf("facts.%d", i), -1}] = true
+			}
+		}
+		for i, item := range before.Items {
+			if i >= len(after.Items) {
+				continue
+			}
+			for j, candidate := range item.Fields {
+				if candidate.Source.NodePath == a.Source.NodePath && j < len(after.Items[i].Fields) && after.Items[i].Fields[j].Source.NodePath == b.Source.NodePath {
+					bound[fieldKey{fmt.Sprintf("items.fields.%d", j), i}] = true
+				}
+			}
+		}
+	}
 	for _, binding := range bindings {
 		bound[fieldKey{binding.Field, binding.Item}] = true
 		var oldFacts, newFacts []InvoiceFact
@@ -216,9 +241,31 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 			if a.Name != b.Name || a.Namespace != b.Namespace || a.Context != b.Context || a.Unit != b.Unit {
 				return fmt.Errorf("bound invoice fact identity changed")
 			}
-			if mapped, ok := invoiceEDRMFactBinding(before, a); ok {
-				if next, valid := invoiceEDRMFactBinding(after, b); valid && mapped.Field == next.Field && mapped.Item == next.Item {
-					bound[fieldKey{mapped.Field, mapped.Item}] = true
+			markFactAliases(a, b)
+			continue
+		}
+		for i, a := range before.Facts {
+			if i < len(after.Facts) {
+				if mapped, ok := invoiceFactBinding(before, a); ok && mapped.Field == binding.Field && mapped.Item == binding.Item {
+					if next, valid := invoiceFactBinding(after, after.Facts[i]); valid && next.Field == binding.Field && next.Item == binding.Item {
+						bound[fieldKey{fmt.Sprintf("facts.%d", i), -1}] = true
+						markFactAliases(a, after.Facts[i])
+					}
+				}
+			}
+		}
+		for i, item := range before.Items {
+			if i >= len(after.Items) {
+				continue
+			}
+			for j, a := range item.Fields {
+				if j < len(after.Items[i].Fields) {
+					if mapped, ok := invoiceFactBinding(before, a); ok && mapped.Field == binding.Field && mapped.Item == binding.Item {
+						if next, valid := invoiceFactBinding(after, after.Items[i].Fields[j]); valid && next.Field == binding.Field && next.Item == binding.Item {
+							bound[fieldKey{fmt.Sprintf("items.fields.%d", j), i}] = true
+							markFactAliases(a, after.Items[i].Fields[j])
+						}
+					}
 				}
 			}
 		}

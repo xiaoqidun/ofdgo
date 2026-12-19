@@ -53,6 +53,30 @@ type invoiceLayoutField struct {
 	item                int
 }
 
+// invoiceSyncLine 保存原票面单行横向范围与基线纵坐标
+type invoiceSyncLine struct {
+	minX     float64
+	maxRight float64
+	y        float64
+}
+
+// invoiceSyncStyle 保存原票面文字的基线、行距、对齐、步进比例与原视觉边界
+type invoiceSyncStyle struct {
+	hasOrigin     bool
+	baseY         float64
+	lineHeight    float64
+	align         string
+	leftX         float64
+	centerX       float64
+	rightX        float64
+	advanceScale  float64
+	hasOrigBounds bool
+	origMinX      float64
+	origMaxX      float64
+	origMinY      float64
+	origMaxY      float64
+}
+
 // invoiceAppearanceMatches 比较票面Unicode字符序列，仅忽略回车与换行，保留全部空格
 // 不校验显式换行、软折行、位置或可见性，字形索引文本无法确定原文时返回false
 // 入参: text 票面文字对象, value 结构化字段原文
@@ -175,6 +199,81 @@ func invoiceLayoutFactVisible(invoice Invoice, fact InvoiceFact) bool {
 		}
 	}
 	return true
+}
+
+// invoiceFactBinding 识别各类规范原始事实与公共摘要字段的同一语义映射
+// 入参: value 发票数据, fact 原始业务事实
+// 返回: InvoiceBinding 对应公共字段关联, bool 是否明确映射
+func invoiceFactBinding(value Invoice, fact InvoiceFact) (InvoiceBinding, bool) {
+	if binding, ok := invoiceEDRMFactBinding(value, fact); ok {
+		return binding, true
+	}
+	findItem := func(field string) (InvoiceBinding, bool) {
+		for i, item := range value.Items {
+			for _, existing := range item.Fields {
+				if fact.Source.NodePath != "" && existing.Source.NodePath == fact.Source.NodePath {
+					return InvoiceBinding{Field: field, Item: i}, true
+				}
+			}
+		}
+		return InvoiceBinding{}, false
+	}
+	probe := Invoice{Items: []InvoiceItem{{}}}
+	if kind, _ := invoiceTaxonomy(fact.Namespace); kind != "" && kind == value.Kind {
+		if field := invoiceXMLField(&probe, kind, fact.Name); field != nil {
+			*field = "mapped"
+			for _, candidate := range invoiceLayoutFields(probe) {
+				if candidate.value == "mapped" && candidate.item < 0 {
+					return InvoiceBinding{Field: candidate.field, Item: -1}, true
+				}
+			}
+		}
+		probe = Invoice{Items: []InvoiceItem{{}}}
+		if field := invoiceItemField(&probe.Items[0], kind, fact.Name); field != nil {
+			*field = "mapped"
+			for _, candidate := range invoiceLayoutFields(probe) {
+				if candidate.value == "mapped" && candidate.item >= 0 {
+					return findItem(candidate.field)
+				}
+			}
+		}
+	}
+	if fact.Namespace == "" && fact.Source.NodePath != "" {
+		var clean strings.Builder
+		valid := true
+		for _, segment := range strings.Split(strings.TrimPrefix(fact.Source.NodePath, "/"), "/") {
+			name, index, ok := strings.Cut(segment, "[")
+			if !ok || !strings.HasPrefix(name, "{}") || !strings.HasSuffix(index, "]") {
+				valid = false
+				break
+			}
+			clean.WriteByte('/')
+			clean.WriteString(strings.TrimPrefix(name, "{}"))
+		}
+		if valid {
+			if clean.String() == "/EInvoice/Header/Version" {
+				return InvoiceBinding{Field: "version", Item: -1}, true
+			}
+			if field, _ := invoicePlainField(&probe, nil, clean.String()); field != nil {
+				*field = "mapped"
+				for _, candidate := range invoiceLayoutFields(probe) {
+					if candidate.value == "mapped" && candidate.item < 0 {
+						return InvoiceBinding{Field: candidate.field, Item: -1}, true
+					}
+				}
+			}
+			probe = Invoice{Items: []InvoiceItem{{}}}
+			if field, _ := invoicePlainField(&probe, &probe.Items[0], clean.String()); field != nil {
+				*field = "mapped"
+				for _, candidate := range invoiceLayoutFields(probe) {
+					if candidate.value == "mapped" && candidate.item >= 0 {
+						return findItem(candidate.field)
+					}
+				}
+			}
+		}
+	}
+	return InvoiceBinding{}, false
 }
 
 // invoiceEDRMFactBinding 按2019版完整路径识别摘要与原始字段的同一语义
@@ -312,6 +411,443 @@ func invoiceBindingValue(invoice Invoice, binding InvoiceBinding) (string, error
 	return "", fmt.Errorf("invalid invoice binding field %q item %d", binding.Field, binding.Item)
 }
 
+// invoiceGlyphBounds 计算指定字形在当前字号与横向缩放下的边界框
+// 入参: metrics 字体度量, glyph 字形索引, size 字号mm, hScale 横向缩放比例
+// 返回: Box 字形边界框, error 度量或轮廓错误
+func invoiceGlyphBounds(metrics FontMetrics, glyph uint16, size, hScale float64) (Box, error) {
+	var bounds Box
+	var err error
+	if provider, ok := metrics.(FontGlyphBounds); ok {
+		bounds, err = provider.GlyphBounds(glyph, size)
+	} else if outlines, ok := metrics.(FontOutlines); ok {
+		var outline GeometryPath
+		outline, err = outlines.GlyphOutline(glyph, size)
+		if err == nil {
+			bounds, err = outline.Bounds()
+		}
+	} else {
+		return Box{}, fmt.Errorf("invoice layout requires glyph outlines")
+	}
+	if err != nil {
+		return Box{}, err
+	}
+	bounds.X *= hScale
+	bounds.W *= hScale
+	return bounds, nil
+}
+
+// invoiceTextStyle 从原票面文字提取基线、行距、水平对齐、字距比例与原视觉边界
+// 入参: text 原文字对象, frame 本地排版框, metrics 字体度量
+// 返回: invoiceSyncStyle 原位版式特征
+func invoiceTextStyle(text *TextObject, frame Box, metrics FontMetrics) invoiceSyncStyle {
+	unit := text.Size / float64(metrics.UnitsPerEm())
+	hScale := text.HScale
+	if hScale == 0 {
+		hScale = 1
+	}
+	ascender, descender, gap := metrics.VerticalMetrics()
+	defaultLineHeight := math.Max(text.Size, float64(int(ascender)+int(descender)+int(gap))*unit)
+	style := invoiceSyncStyle{lineHeight: defaultLineHeight, align: "left", leftX: frame.X, advanceScale: 1}
+	if len(text.TextCode) == 0 {
+		return style
+	}
+	var origGlyphs map[int]uint16
+	if len(text.CGTransform) > 0 {
+		origGlyphs = make(map[int]uint16)
+		for _, tr := range text.CGTransform {
+			if tr.CodeCount != tr.GlyphCount {
+				continue
+			}
+			for j, g := range parseInts(tr.Glyphs) {
+				if j < tr.CodeCount && g > 0 && g <= 0xffff {
+					origGlyphs[tr.CodePosition+j] = uint16(g)
+				}
+			}
+		}
+	}
+	type placedGlyph struct {
+		pt         Point
+		glyph      uint16
+		natAdv     float64
+		explicitDX float64
+		hasDX      bool
+	}
+	origins := textCodeOrigins(text.TextCode, float64(ascender)*unit)
+	var placed []placedGlyph
+	var ratios []float64
+	codeOffset := 0
+	for _, code := range origins {
+		runes := textCodeRunes(code.Value)
+		if len(runes) == 0 {
+			continue
+		}
+		pos := NewTextPositioner(code, 0)
+		dxs := code.GetDeltaX()
+		pts := make([]Point, len(runes))
+		glyphs := make([]uint16, len(runes))
+		for j, ch := range runes {
+			pts[j] = pos.Next()
+			glyph := origGlyphs[codeOffset+j]
+			if glyph == 0 {
+				glyph = metrics.GlyphIndex(ch)
+			}
+			glyphs[j] = glyph
+		}
+		codeOffset += len(runes)
+		for j := range runes {
+			pt := pts[j]
+			if !finite(pt.X) || !finite(pt.Y) {
+				continue
+			}
+			natAdv := 0.0
+			if glyphs[j] != 0 {
+				natAdv = float64(metrics.GlyphAdvance(glyphs[j])) * unit * hScale
+			}
+			item := placedGlyph{pt: pt, glyph: glyphs[j], natAdv: natAdv}
+			if j+1 < len(runes) && finite(pts[j+1].X) && finite(pts[j+1].Y) && math.Abs(pts[j+1].Y-pt.Y) <= text.Size*0.2 {
+				dx := pts[j+1].X - pt.X
+				if dx > 1e-6 {
+					item.explicitDX, item.hasDX = dx, true
+					if natAdv > 1e-6 {
+						ratios = append(ratios, dx/natAdv)
+					}
+				}
+			} else if j < len(dxs) && finite(dxs[j]) && dxs[j] > 1e-6 {
+				if natAdv <= 1e-6 || (dxs[j]/natAdv >= 0.4 && dxs[j]/natAdv <= 2.0) {
+					item.explicitDX, item.hasDX = dxs[j], true
+					if natAdv > 1e-6 {
+						ratios = append(ratios, dxs[j]/natAdv)
+					}
+				}
+			}
+			placed = append(placed, item)
+		}
+	}
+	if len(placed) == 0 {
+		return style
+	}
+	validRatios := ratios[:0]
+	for _, ratio := range ratios {
+		if finite(ratio) && ratio >= 0.4 && ratio <= 2.0 {
+			validRatios = append(validRatios, ratio)
+		}
+	}
+	if len(validRatios) > 0 {
+		slices.Sort(validRatios)
+		med := validRatios[len(validRatios)/2]
+		consistent := true
+		for _, ratio := range validRatios {
+			if ratio < med*0.85 || ratio > med*1.15 {
+				consistent = false
+				break
+			}
+		}
+		if consistent && math.Abs(med-1.0) > 0.02 {
+			style.advanceScale = med
+		}
+	}
+	var lines []invoiceSyncLine
+	for _, item := range placed {
+		charAdv := item.natAdv * style.advanceScale
+		if item.hasDX {
+			charAdv = item.explicitDX
+		}
+		rightEdge := item.pt.X + math.Max(0, charAdv)
+		lineIdx := -1
+		for k := range lines {
+			if math.Abs(lines[k].y-item.pt.Y) <= text.Size*0.2 {
+				lineIdx = k
+				break
+			}
+		}
+		if lineIdx < 0 {
+			lines = append(lines, invoiceSyncLine{minX: item.pt.X, maxRight: rightEdge, y: item.pt.Y})
+		} else {
+			lines[lineIdx].minX = math.Min(lines[lineIdx].minX, item.pt.X)
+			lines[lineIdx].maxRight = math.Max(lines[lineIdx].maxRight, rightEdge)
+		}
+		if item.glyph != 0 {
+			if gb, err := invoiceGlyphBounds(metrics, item.glyph, text.Size, hScale); err == nil && finite(gb.X) && finite(gb.Y) && finite(gb.W) && finite(gb.H) && (gb.W > 0 || gb.H > 0) {
+				gx0, gy0 := item.pt.X+gb.X, item.pt.Y+gb.Y
+				gx1, gy1 := math.Max(gx0+gb.W, rightEdge), gy0+gb.H
+				if !style.hasOrigBounds {
+					style.origMinX, style.origMaxX, style.origMinY, style.origMaxY = gx0, gx1, gy0, gy1
+					style.hasOrigBounds = true
+				} else {
+					style.origMinX = math.Min(style.origMinX, gx0)
+					style.origMaxX = math.Max(style.origMaxX, gx1)
+					style.origMinY = math.Min(style.origMinY, gy0)
+					style.origMaxY = math.Max(style.origMaxY, gy1)
+				}
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return style
+	}
+	slices.SortFunc(lines, func(a, b invoiceSyncLine) int {
+		if a.y < b.y {
+			return -1
+		}
+		if a.y > b.y {
+			return 1
+		}
+		return 0
+	})
+	style.hasOrigin = true
+	style.baseY = lines[0].y
+	if len(lines) >= 2 && lines[1].y > lines[0].y+text.Size*0.5 {
+		style.lineHeight = lines[1].y - lines[0].y
+	}
+	if len(lines) >= 2 {
+		minLeft, maxLeft := lines[0].minX, lines[0].minX
+		minRight, maxRight := lines[0].maxRight, lines[0].maxRight
+		minMid, maxMid := (lines[0].minX+lines[0].maxRight)*0.5, (lines[0].minX+lines[0].maxRight)*0.5
+		for _, line := range lines[1:] {
+			minLeft, maxLeft = math.Min(minLeft, line.minX), math.Max(maxLeft, line.minX)
+			minRight, maxRight = math.Min(minRight, line.maxRight), math.Max(maxRight, line.maxRight)
+			mid := (line.minX + line.maxRight) * 0.5
+			minMid, maxMid = math.Min(minMid, mid), math.Max(maxMid, mid)
+		}
+		tol := math.Max(0.3, text.Size*0.2)
+		leftAligned := maxLeft-minLeft <= tol
+		rightAligned := maxRight-minRight <= tol
+		centerAligned := maxMid-minMid <= tol
+		if rightAligned && !leftAligned {
+			style.align = "right"
+			style.rightX = maxRight
+			return style
+		}
+		if centerAligned && !leftAligned && !rightAligned {
+			style.align = "center"
+			style.centerX = (minMid + maxMid) * 0.5
+			return style
+		}
+		style.align = "left"
+		style.leftX = minLeft
+		return style
+	}
+	origX, origRight := lines[0].minX, lines[0].maxRight
+	leftGap := origX - frame.X
+	rightGap := (frame.X + frame.W) - origRight
+	centerTol := math.Max(0.4, text.Size*0.25)
+	rightTol := math.Max(0.8, text.Size*0.75)
+	minRightLeftGap := math.Max(0.5, text.Size*0.5)
+	if leftGap >= minRightLeftGap && rightGap >= -text.Size*0.25 && rightGap <= rightTol && rightGap < leftGap*0.35 {
+		style.align = "right"
+		style.rightX = origRight
+	} else if leftGap > 0.2 && rightGap > 0.2 && math.Abs(leftGap-rightGap) <= centerTol {
+		style.align = "center"
+		style.centerX = (origX + origRight) * 0.5
+	} else {
+		style.align = "left"
+		style.leftX = origX
+	}
+	return style
+}
+
+// invoiceSyncText 保留原票面基线、对齐、字距比例与样式并原位更新文字内容，不改写对象框或附加自动排版标引
+// 入参: text 已有票面文字对象, value 新字段原文, metrics 字体度量
+// 返回: error 缺字或越界错误
+func invoiceSyncText(text *TextObject, value string, metrics FontMetrics) error {
+	frame, err := text.TextFrame()
+	if err != nil {
+		return err
+	}
+	if value == "" {
+		return fmt.Errorf("empty invoice field requires removing its binding and text object")
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n")
+	if !utf8.ValidString(normalized) || strings.Contains(normalized, "\t") || strings.Trim(normalized, "\n") == "" {
+		return fmt.Errorf("invoice text contains no display characters")
+	}
+	if metrics.UnitsPerEm() == 0 {
+		return fmt.Errorf("invalid invoice font units")
+	}
+	style := invoiceTextStyle(text, frame, metrics)
+	if !style.hasOrigin {
+		if _, err := invoiceLayoutText(text, normalized, metrics); err != nil {
+			return err
+		}
+		text.layout = nil
+		return nil
+	}
+	unit := text.Size / float64(metrics.UnitsPerEm())
+	hScale := text.HScale
+	if hScale == 0 {
+		hScale = 1
+	}
+	availWidth := frame.W
+	if style.align == "left" && style.leftX > frame.X && frame.X+frame.W-style.leftX > text.Size {
+		availWidth = frame.X + frame.W - style.leftX
+	}
+	type syncRow struct {
+		runes    []rune
+		glyphs   []uint16
+		advances []float64
+		x        float64
+		y        float64
+	}
+	var rows []syncRow
+	var missing []rune
+	lineNum := 0
+	for _, paragraph := range strings.Split(normalized, "\n") {
+		runes := []rune(paragraph)
+		if len(runes) == 0 {
+			lineNum++
+			continue
+		}
+		glyphs := make([]uint16, len(runes))
+		advances := make([]float64, len(runes))
+		for i, ch := range runes {
+			glyph := metrics.GlyphIndex(ch)
+			if glyph == 0 {
+				missing = append(missing, ch)
+				continue
+			}
+			glyphs[i] = glyph
+			adv := float64(metrics.GlyphAdvance(glyph)) * unit * hScale * style.advanceScale
+			if !finite(adv) || adv < 0 {
+				return fmt.Errorf("invalid invoice glyph geometry")
+			}
+			advances[i] = adv
+		}
+		if len(missing) > 0 {
+			continue
+		}
+		lineSpans := breakTextLines(runes, advances, availWidth, true, 0, 0)
+		for _, span := range lineSpans {
+			lineRunes := runes[span[0]:span[1]]
+			lineGlyphs := glyphs[span[0]:span[1]]
+			lineAdvs := advances[span[0]:span[1]]
+			lineW := 0.0
+			for _, adv := range lineAdvs {
+				lineW += adv
+			}
+			x := style.leftX
+			switch style.align {
+			case "right":
+				x = style.rightX - lineW
+				if x < frame.X {
+					x = frame.X
+				}
+			case "center":
+				x = style.centerX - lineW*0.5
+				if x < frame.X {
+					x = frame.X
+				} else if x+lineW > frame.X+frame.W {
+					x = math.Max(frame.X, frame.X+frame.W-lineW)
+				}
+			default:
+				if x+lineW > frame.X+frame.W && x > frame.X {
+					x = math.Max(frame.X, frame.X+frame.W-lineW)
+				}
+			}
+			y := style.baseY + float64(lineNum)*style.lineHeight
+			lineNum++
+			if !finite(x) || !finite(y) {
+				return fmt.Errorf("text position exceeds finite range")
+			}
+			rows = append(rows, syncRow{runes: lineRunes, glyphs: lineGlyphs, advances: lineAdvs, x: x, y: y})
+		}
+	}
+	if err := missingGlyphError(text.Font, missing); err != nil {
+		return err
+	}
+	allowedLeft, allowedRight := frame.X, frame.X+frame.W
+	allowedTop, allowedBottom := frame.Y, frame.Y+frame.H
+	if style.hasOrigBounds {
+		allowedLeft = math.Min(allowedLeft, style.origMinX)
+		allowedRight = math.Max(allowedRight, style.origMaxX)
+		allowedTop = math.Min(allowedTop, style.origMinY)
+		allowedBottom = math.Max(allowedBottom, style.origMaxY)
+	}
+	minX, maxX, minY, maxY := math.Inf(1), math.Inf(-1), math.Inf(1), math.Inf(-1)
+	for _, row := range rows {
+		cx := row.x
+		for i, glyph := range row.glyphs {
+			gb, err := invoiceGlyphBounds(metrics, glyph, text.Size, hScale)
+			if err != nil {
+				return err
+			}
+			if !finite(gb.X) || !finite(gb.Y) || !finite(gb.W) || !finite(gb.H) {
+				return fmt.Errorf("invalid invoice glyph geometry")
+			}
+			minX = math.Min(minX, cx)
+			maxX = math.Max(maxX, cx+row.advances[i])
+			if gb.W > 0 || gb.H > 0 {
+				minX = math.Min(minX, cx+gb.X)
+				maxX = math.Max(maxX, cx+gb.X+gb.W)
+				minY = math.Min(minY, row.y+gb.Y)
+				maxY = math.Max(maxY, row.y+gb.Y+gb.H)
+			}
+			cx += row.advances[i]
+		}
+	}
+	if !math.IsInf(minY, 0) && maxY > allowedBottom+1e-6 {
+		shiftY := maxY - allowedBottom
+		if minY-shiftY >= allowedTop-1e-3 {
+			for i := range rows {
+				rows[i].y -= shiftY
+			}
+			minY -= shiftY
+			maxY -= shiftY
+		}
+	}
+	if !math.IsInf(minY, 0) && minY < allowedTop-1e-6 {
+		shiftY := allowedTop - minY
+		if maxY+shiftY <= allowedBottom+1e-3 {
+			for i := range rows {
+				rows[i].y += shiftY
+			}
+			minY += shiftY
+			maxY += shiftY
+		}
+	}
+	if !math.IsInf(minX, 0) && minX < allowedLeft-1e-6 {
+		shiftX := allowedLeft - minX
+		if maxX+shiftX <= allowedRight+1e-3 {
+			for i := range rows {
+				rows[i].x += shiftX
+			}
+			minX += shiftX
+			maxX += shiftX
+		}
+	}
+	if !math.IsInf(maxX, 0) && maxX > allowedRight+1e-6 {
+		shiftX := maxX - allowedRight
+		if minX-shiftX >= allowedLeft-1e-3 {
+			for i := range rows {
+				rows[i].x -= shiftX
+			}
+			minX -= shiftX
+			maxX -= shiftX
+		}
+	}
+	if !math.IsInf(minX, 0) && (minX < allowedLeft-1e-3 || maxX > allowedRight+1e-3) || !math.IsInf(minY, 0) && (minY < allowedTop-1e-3 || maxY > allowedBottom+1e-3) {
+		return fmt.Errorf("invoice text exceeds binding frame")
+	}
+	codes := make([]TextCode, 0, len(rows))
+	round6 := func(v float64) float64 {
+		return math.Round(v*1e6) / 1e6
+	}
+	for _, row := range rows {
+		var deltas string
+		if len(row.advances) > 1 {
+			parts := make([]string, len(row.advances)-1)
+			for i := range parts {
+				parts[i] = ofdNumber(round6(row.advances[i]))
+			}
+			deltas = strings.Join(parts, " ")
+		}
+		codes = append(codes, TextCode{X: ofdNumber(round6(row.x)), Y: ofdNumber(round6(row.y)), DeltaX: deltas, Value: escapeOFDText(string(row.runes))})
+	}
+	text.TextCode = codes
+	text.CGTransform = nil
+	text.layout = nil
+	return nil
+}
+
 // invoiceLayoutText 按实际字形及步进检查折行容量，并将负侧承移入原框
 // 入参: text 普通横向文字, value 字段原文, metrics 字体度量
 // 返回: float64 内容高度, error 缺字或越界错误
@@ -329,11 +865,11 @@ func invoiceLayoutText(text *TextObject, value string, metrics FontMetrics) (flo
 	if err := LayoutText(text, value, TextLayout{Wrap: true}, metrics); err != nil {
 		return 0, err
 	}
-	outlines, ok := metrics.(FontOutlines)
-	if !ok {
-		return 0, fmt.Errorf("invoice layout requires glyph outlines")
-	}
 	unit := text.Size / float64(metrics.UnitsPerEm())
+	hScale := text.HScale
+	if hScale == 0 {
+		hScale = 1
+	}
 	_, descender, _ := metrics.VerticalMetrics()
 	left, top, right, bottom := 0.0, 0.0, 0.0, 0.0
 	for _, code := range text.TextCode {
@@ -351,22 +887,13 @@ func invoiceLayoutText(text *TextObject, value string, metrics FontMetrics) (flo
 			if glyph == 0 {
 				return 0, fmt.Errorf("invoice font has no glyph for %U", char)
 			}
-			var bounds Box
-			if provider, ok := metrics.(FontGlyphBounds); ok {
-				bounds, err = provider.GlyphBounds(glyph, text.Size)
-			} else {
-				var outline GeometryPath
-				outline, err = outlines.GlyphOutline(glyph, text.Size)
-				if err == nil {
-					bounds, err = outline.Bounds()
-				}
-			}
+			bounds, err := invoiceGlyphBounds(metrics, glyph, text.Size, hScale)
 			if err != nil {
 				return 0, err
 			}
 			left, top = math.Min(left, x+bounds.X), math.Min(top, y+bounds.Y)
 			right, bottom = math.Max(right, x+bounds.X+bounds.W), math.Max(bottom, y+bounds.Y+bounds.H)
-			x += float64(metrics.GlyphAdvance(glyph)) * unit
+			x += float64(metrics.GlyphAdvance(glyph)) * unit * hScale
 			right = math.Max(right, x)
 		}
 	}
@@ -662,7 +1189,7 @@ func (e *Editor) AppendInvoicePages(ctx context.Context, invoice Invoice, option
 	return bindings, nil
 }
 
-// SyncInvoicePages 原子更新显式绑定的普通横向文字，不新增、移动或缩小对象
+// SyncInvoicePages 原子更新显式绑定的横向文字，保留原基线、对齐、字距与绘制样式，不新增、移动或缩小对象
 // 不接受重复绑定、空文本、缺失对象及超出原框的内容；可嵌入上层事务与结构化数据一起提交
 // 入参: ctx 取消上下文, invoice 发票数据, bindings 当前文档字段绑定
 // 返回: error 绑定、字体或容量错误
@@ -709,14 +1236,26 @@ func (e *Editor) SyncInvoicePages(ctx context.Context, invoice Invoice, bindings
 				return fmt.Errorf("invoice binding %q is not text", binding.Field)
 			}
 			text := object.TextObject
-			if text.CTM != "" || text.Clips != nil || text.Italic || text.Weight > 400 || text.DrawParam != "" || text.Stroke != nil && *text.Stroke || text.HScale != 0 && text.HScale != 1 {
-				return fmt.Errorf("invoice binding %q requires plain untransformed text", binding.Field)
+			if invoiceAppearanceMatches(*text, value) {
+				continue
+			}
+			if text.ReadDirection != 0 || text.CharDirection != 0 || !finite(text.Size) || text.Size <= 0 || !finite(text.HScale) || text.HScale < 0 {
+				return fmt.Errorf("invoice binding %q requires horizontal text", binding.Field)
+			}
+			if text.CTM != "" {
+				if _, err := creationNumbers(text.CTM, 6); err != nil {
+					return fmt.Errorf("invoice binding %q requires valid text transform", binding.Field)
+				}
+				m := NewMatrix(text.CTM)
+				if m.b != 0 || m.c != 0 || m.a <= 0 || m.d <= 0 {
+					return fmt.Errorf("invoice binding %q requires axis-aligned text", binding.Field)
+				}
 			}
 			metrics, err := editor.editorFont(text.Font)
 			if err != nil {
 				return err
 			}
-			if _, err := invoiceLayoutText(text, value, metrics); err != nil {
+			if err := invoiceSyncText(text, value, metrics); err != nil {
 				return fmt.Errorf("invoice field %s: %w", binding.Field, err)
 			}
 			if err := editor.UpdateObject(binding.PageIndex, binding.ObjectID, object); err != nil {
