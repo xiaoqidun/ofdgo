@@ -7,7 +7,7 @@ require (
 	github.com/emmansun/gmsm v0.45.6
 	github.com/go-text/typesetting v0.3.5
 	github.com/xiaoqidun/gfxgo v1.0.10
-	github.com/xiaoqidun/guigo v1.1.13
+	github.com/xiaoqidun/guigo v1.1.14
 	github.com/xiaoqidun/j2kgo v1.0.14
 	github.com/xiaoqidun/jbig2 v1.2.3
 	github.com/xiaoqidun/jxlgo v1.0.4

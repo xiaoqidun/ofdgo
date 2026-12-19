@@ -75,6 +75,12 @@ type applicationConfig struct {
 	Intelligence   applicationIntelligence   `json:"intelligence"`
 }
 
+// applicationConfigSnapshot 在持久化配置基础上附带当前平台的静态宿主能力
+type applicationConfigSnapshot struct {
+	applicationConfig
+	AssociationSupported bool `json:"associationSupported"`
+}
+
 // defaultApplicationConfig 返回桌面端各项设置的初始默认值
 // 返回: applicationConfig 默认配置
 func defaultApplicationConfig() applicationConfig {
@@ -376,6 +382,15 @@ func (h *host) queryConfig() applicationConfig {
 	out := h.config
 	out.Intelligence = h.config.Intelligence.clone()
 	return out
+}
+
+// queryConfigSnapshot 返回面向前端的配置快照与平台静态文件关联支持状态
+// 返回: applicationConfigSnapshot 前端初始化配置快照
+func (h *host) queryConfigSnapshot() applicationConfigSnapshot {
+	return applicationConfigSnapshot{
+		applicationConfig:    h.queryConfig(),
+		AssociationSupported: guigo.FileAssociationSupported(),
+	}
 }
 
 // setIntelligence 校验并原子保存智能引擎配置

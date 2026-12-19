@@ -1574,6 +1574,7 @@ button:not(:disabled):hover {
 }
 
 .form-dialog {
+	position: fixed;
 	inset: 0;
 	width: 320px;
 	max-width: calc(100% - 24px);
@@ -1589,9 +1590,8 @@ button:not(:disabled):hover {
 	font-size: 14px;
 }
 
-.form-dialog::backdrop {
-	top: var(--titlebar-height, 36px);
-	background: var(--backdrop);
+.form-dialog:focus {
+	outline: none;
 }
 
 .form-dialog > form {
@@ -4886,6 +4886,7 @@ button.outline-toggle:not(:disabled):hover {
 
 .viewer-panel {
 	position: relative;
+	isolation: isolate;
 	min-width: 0;
 	min-height: 0;
 	overflow: auto;

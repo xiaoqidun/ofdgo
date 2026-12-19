@@ -1376,6 +1376,10 @@ func hostDirectCalls() []string {
 		"ofdgo.host.window.waitPrint",
 		"ofdgo.host.closing.ack",
 		"ofdgo.host.config.query",
+		"ofdgo.host.appearance",
+		"ofdgo.host.compatibility",
+		"ofdgo.host.association.query",
+		"ofdgo.host.printer.query",
 		"ofdgo.host.intelligence",
 		"ofdgo.host.intelligence.fetch",
 		"ofdgo.host.intelligence.stream",
@@ -4236,7 +4240,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	flag := func(key string) bool { value, _ := args[key].(bool); return value }
 	switch name {
 	case "config.query":
-		return h.queryConfig(), nil
+		return h.queryConfigSnapshot(), nil
 	case "appearance":
 		return nil, h.setTheme(text("theme"), flag("dark"), text("material"))
 	case "compatibility":

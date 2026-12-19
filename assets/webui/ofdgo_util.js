@@ -124,21 +124,18 @@ export class VirtualList {
 }
 
 export class DocumentDialogs {
-	constructor({ document: root = document, targets = [], titlebar = null, onOpen = null } = {}) {
-		Object.assign(this, { document: root, targets, titlebar, onOpen, owner: null, records: new Map(), tabs: new Map(), released: new WeakSet(), inert: new Map(), styles: new Map() });
-		this.backdrop = root.createElement("div");
-		this.backdrop.className = "document-dialog-backdrop";
-		this.backdrop.hidden = true;
-		Object.assign(this.backdrop.style, { position: "fixed", inset: "0", background: "var(--backdrop)", zIndex: "1000" });
-		root.body.append(this.backdrop);
+	constructor({ document: root = document, titlebar = null, onOpen = null } = {}) {
+		Object.assign(this, { document: root, titlebar, onOpen, owner: null, records: new Map(), tabs: new Map(), appStack: [], released: new WeakSet(), inert: new Map(), styles: new Map(), previousFocus: null });
+		this.backdrop = this.createBackdrop(1000, false);
+		this.appBackdrop = this.createBackdrop(2000, true);
+		root.body.append(this.backdrop, this.appBackdrop);
 		root.addEventListener("keydown", event => {
-			if (event.defaultPrevented || this.applicationOpen()) return;
-			const panel = this.current()?.stack.at(-1);
+			if (event.defaultPrevented) return;
+			const application = this.applicationOpen();
+			const panel = this.activePanel();
 			if (!panel) return;
 			if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
-				const selector = "button, input, select, textarea, a[href], [tabindex], [contenteditable=true]";
-				const elements = [this.titlebar, panel].filter(Boolean).flatMap(root => [...root.querySelectorAll(selector)])
-					.filter(node => node.tabIndex >= 0 && !node.disabled && !node.closest("[inert]") && node.getClientRects().length);
+				const elements = this.focusables(application ? [panel] : [this.titlebar, panel]);
 				const index = elements.indexOf(root.activeElement), direction = event.shiftKey ? -1 : 1;
 				const target = index < 0 ? event.shiftKey ? elements.at(-1) : elements[0] : elements[(index + direction + elements.length) % elements.length];
 				event.preventDefault();
@@ -147,52 +144,99 @@ export class DocumentDialogs {
 				return;
 			}
 			if (event.key !== "Escape") return;
+			if (root.querySelector?.(":popover-open")) return;
 			event.preventDefault();
 			event.stopPropagation();
 			this.cancel(panel);
 		}, true);
-		this.backdrop.addEventListener("pointerdown", event => {
-			event.preventDefault();
-			this.backdropTarget = this.current()?.stack.at(-1) || null;
-			if (!this.backdropTarget || !this.records.get(this.backdropTarget)?.backdropClose) this.focus();
-		});
-		this.backdrop.addEventListener("click", () => {
-			const top = this.current()?.stack.at(-1);
-			const target = this.backdropTarget;
-			this.backdropTarget = null;
-			if (top && top === target && this.records.get(top)?.backdropClose) this.cancel(top);
-		});
+		root.addEventListener("focusin", event => {
+			const panel = this.activePanel();
+			if (!panel) return;
+			const target = event.target;
+			if (!(target instanceof root.defaultView.Node)) return;
+			if (panel.contains(target) || (!this.applicationOpen() && this.titlebar?.contains(target))) return;
+			const element = target instanceof root.defaultView.Element ? target : target.parentElement;
+			if (element?.closest?.("[popover]")) return;
+			this.focus();
+		}, true);
 		root.defaultView.addEventListener("resize", () => this.paint());
+	}
+
+	createBackdrop(zIndex, application) {
+		const node = this.document.createElement("div");
+		node.className = "document-dialog-backdrop";
+		node.hidden = true;
+		Object.assign(node.style, { position: "fixed", inset: "0", background: "var(--backdrop)", zIndex: String(zIndex) });
+		let target = null;
+		const topPanel = () => application ? this.appStack.at(-1) || null : this.current()?.stack.at(-1) || null;
+		node.addEventListener("pointerdown", event => {
+			event.preventDefault();
+			target = topPanel();
+			if (!target || !this.records.get(target)?.backdropClose) this.focus();
+		});
+		node.addEventListener("click", () => {
+			const top = topPanel();
+			const pressed = target;
+			target = null;
+			if (top && top === pressed && this.records.get(top)?.backdropClose) this.cancel(top);
+		});
+		return node;
+	}
+
+	activePanel() {
+		return this.appStack.at(-1) || this.current()?.stack.at(-1) || null;
+	}
+
+	focusables(roots) {
+		const selector = "button, input, select, textarea, a[href], [tabindex], [contenteditable=true]";
+		return roots.filter(Boolean).flatMap(scope => [...scope.querySelectorAll(selector)])
+			.filter(node => node.tabIndex >= 0 && !node.disabled && !node.closest("[inert], [hidden]") && node.getClientRects().length);
+	}
+
+	dismissPopovers() {
+		for (const node of this.document.querySelectorAll?.(":popover-open") || []) {
+			try { node.hidePopover(); } catch {}
+		}
+	}
+
+	rememberFocus() {
+		if (this.activePanel()) return;
+		const active = this.document.activeElement;
+		this.previousFocus = active && active !== this.document.body && active !== this.document.documentElement ? active : null;
+	}
+
+	restorePreviousFocus() {
+		if (this.activePanel()) return;
+		const saved = this.previousFocus;
+		this.previousFocus = null;
+		if (saved?.isConnected && typeof saved.focus === "function" && !saved.disabled && !saved.closest?.("[inert], [hidden]")) {
+			saved.focus({ preventScroll: true });
+		}
 	}
 
 	register(panel, { shared = true, persistent = false, backdropClose = false } = {}) {
 		if (this.records.has(panel)) return panel;
-		const record = { show: panel.show.bind(panel), showModal: panel.showModal.bind(panel), close: panel.close.bind(panel), owner: null, application: false, shared, backdropClose, clicks: new WeakMap(), initial: shared && !persistent ? this.snapshot(panel) : null };
+		if (!panel.hasAttribute("tabindex")) panel.tabIndex = -1;
+		const record = { show: panel.show.bind(panel), owner: null, application: false, shared, backdropClose, clicks: new WeakMap(), initial: shared && !persistent ? this.snapshot(panel) : null };
 		this.records.set(panel, record);
 		panel.showModal = panel.show = () => this.openFor(this.owner, panel);
 		panel.close = value => {
-			if (record.application) record.close(value);
+			if (record.application) this.closeApplication(panel, value);
 			else this.closeFor(this.owner, panel, value);
 		};
-		panel.requestClose = value => {
-			if (record.application) {
-				const event = new this.document.defaultView.Event("cancel", { cancelable: true });
-				if (panel.dispatchEvent(event)) record.close(value);
-			} else this.cancel(panel, value);
-		};
-		panel.addEventListener("close", () => {
-			if (record.application) { record.application = false; this.paint(); }
-		});
+		panel.requestClose = value => this.cancel(panel, value);
 		panel.addEventListener("click", event => { record.clicks.set(event, this.owner); }, true);
 		panel.addEventListener("click", event => {
 			if (!record.application && (record.clicks.get(event) !== this.owner || !this.current()?.stack.includes(panel))) event.preventDefault();
 		});
 		panel.addEventListener("submit", event => {
-			if (record.application || event.defaultPrevented) return;
+			if (event.defaultPrevented) return;
 			const method = event.submitter?.getAttribute("formmethod") || event.target.getAttribute("method");
 			if (method?.toLowerCase() !== "dialog") return;
 			event.preventDefault();
-			this.closeFor(this.owner, panel, event.submitter?.value || "");
+			const value = event.submitter?.value || "";
+			if (record.application) this.closeApplication(panel, value);
+			else this.closeFor(this.owner, panel, value);
 		});
 		return panel;
 	}
@@ -220,9 +264,11 @@ export class DocumentDialogs {
 		const entry = this.entry(tab, panel);
 		if (setup) entry.setup.push(setup);
 		const state = this.tabs.get(tab);
+		if (tab === this.owner) this.rememberFocus();
 		state.stack = state.stack.filter(value => value !== panel);
 		state.stack.push(panel);
 		if (tab !== this.owner) return panel;
+		this.dismissPopovers();
 		this.onOpen?.(panel);
 		this.unpaint();
 		this.records.get(panel).owner = tab;
@@ -275,7 +321,8 @@ export class DocumentDialogs {
 		if (visible) {
 			this.paint();
 			panel.dispatchEvent(new this.document.defaultView.Event("close"));
-			this.focus();
+			if (this.activePanel()) this.focus();
+			else this.restorePreviousFocus();
 		}
 		resolve?.(result);
 	}
@@ -290,8 +337,12 @@ export class DocumentDialogs {
 	}
 
 	cancel(panel, value) {
+		if (!panel.open) return;
+		const record = this.records.get(panel);
 		const event = new this.document.defaultView.Event("cancel", { cancelable: true });
-		if (panel.dispatchEvent(event)) this.closeFor(this.owner, panel, value);
+		if (!panel.dispatchEvent(event)) return;
+		if (record?.application) this.closeApplication(panel, value);
+		else this.closeFor(this.owner, panel, value);
 	}
 
 	suspend(tab) {
@@ -336,7 +387,8 @@ export class DocumentDialogs {
 			if (!panel.open) this.records.get(panel).show();
 		}
 		this.paint();
-		this.focus(true);
+		if (this.activePanel()) this.focus(true);
+		else this.previousFocus = null;
 		return true;
 	}
 
@@ -367,14 +419,34 @@ export class DocumentDialogs {
 		this.register(panel);
 		if (allowStacked ? this.current()?.stack.includes(panel) : [...this.tabs.values()].some(state => state.stack.includes(panel))) throw new Error("Document dialog is already in use");
 		const record = this.records.get(panel);
+		this.rememberFocus();
+		this.dismissPopovers();
 		this.onOpen?.(panel);
+		this.unpaint();
 		record.application = true;
-		try { record.showModal(); }
-		catch (error) { record.application = false; throw error; }
+		this.appStack = this.appStack.filter(value => value !== panel);
+		this.appStack.push(panel);
+		if (!panel.open) record.show();
+		this.paint();
+		this.focus();
+	}
+
+	closeApplication(panel, value) {
+		const record = this.records.get(panel);
+		if (!record?.application) return;
+		this.unpaint();
+		if (value !== undefined) panel.returnValue = String(value);
+		record.application = false;
+		this.appStack = this.appStack.filter(item => item !== panel);
+		panel.removeAttribute("open");
+		this.paint();
+		panel.dispatchEvent(new this.document.defaultView.Event("close"));
+		if (this.activePanel()) this.focus();
+		else this.restorePreviousFocus();
 	}
 
 	applicationOpen() {
-		return [...this.records.values()].some(record => record.application);
+		return this.appStack.length > 0;
 	}
 
 	prepare(entry, panel) {
@@ -442,43 +514,66 @@ export class DocumentDialogs {
 		this.styles.clear();
 	}
 
+	setInert(node) {
+		if (!node || this.inert.has(node)) return;
+		this.inert.set(node, node.inert);
+		node.inert = true;
+	}
+
+	positionPanel(panel, inset, zIndex) {
+		const values = { position: "fixed", inset: `${inset}px 0 0`, zIndex: String(zIndex), maxHeight: `calc(100dvh - ${inset + 24}px)`, "--dialog-inset": `${inset}px` };
+		const styles = new Map();
+		for (const [key, value] of Object.entries(values)) {
+			const name = key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
+			styles.set(name, [panel.style.getPropertyValue(name), panel.style.getPropertyPriority(name)]);
+			panel.style.setProperty(name, value);
+		}
+		this.styles.set(panel, styles);
+	}
+
 	paint() {
 		this.unpaint();
-		const stack = this.current()?.stack || [];
-		const top = stack.at(-1);
-		this.backdrop.hidden = !top;
-		if (!top) return;
+		const docStack = this.current()?.stack || [];
+		const appStack = this.appStack;
+		const hasDoc = docStack.length > 0;
+		const hasApp = appStack.length > 0;
+		this.backdrop.hidden = !hasDoc;
+		this.appBackdrop.hidden = !hasApp;
+		if (!hasDoc && !hasApp) return;
 		const inset = Math.max(0, this.titlebar?.getBoundingClientRect().bottom || 0);
-		this.backdrop.style.top = `${inset}px`;
-		this.backdrop.style.zIndex = String(1000 + (stack.length - 1) * 2);
-		const disable = node => {
-			if (!node || node === this.titlebar || node === this.backdrop || this.records.has(node)) return;
-			if (node.contains(this.titlebar) || [...this.records.keys()].some(panel => node.contains(panel))) {
-				for (const child of node.children) disable(child);
-				return;
+		if (hasDoc) {
+			this.backdrop.style.top = `${inset}px`;
+			this.backdrop.style.zIndex = String(1000 + (docStack.length - 1) * 2);
+			const docTop = docStack.at(-1);
+			for (const [index, panel] of docStack.entries()) {
+				if (hasApp || panel !== docTop) this.setInert(panel);
+				this.positionPanel(panel, inset, 1001 + index * 2);
 			}
-			if (!this.inert.has(node)) this.inert.set(node, node.inert);
-			node.inert = true;
-		};
-		for (const target of typeof this.targets === "function" ? this.targets() : this.targets) disable(target);
-		for (const [index, panel] of stack.entries()) {
-			if (panel !== top) { this.inert.set(panel, panel.inert); panel.inert = true; }
-			const values = { position: "fixed", inset: `${inset}px 0 0`, zIndex: String(1001 + index * 2), maxHeight: `calc(100dvh - ${inset + 24}px)`, "--dialog-inset": `${inset}px` };
-			const styles = new Map();
-			for (const [key, value] of Object.entries(values)) {
-				const name = key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
-				styles.set(name, [panel.style.getPropertyValue(name), panel.style.getPropertyPriority(name)]);
-				panel.style.setProperty(name, value);
+		}
+		if (hasApp) {
+			this.appBackdrop.style.top = `${inset}px`;
+			this.appBackdrop.style.zIndex = String(2000 + (appStack.length - 1) * 2);
+			if (this.titlebar) this.setInert(this.titlebar);
+			const appTop = appStack.at(-1);
+			for (const [index, panel] of appStack.entries()) {
+				if (panel !== appTop) this.setInert(panel);
+				this.positionPanel(panel, inset, 2001 + index * 2);
 			}
-			this.styles.set(panel, styles);
 		}
 	}
 
 	focus(restore = false) {
-		const panel = this.current()?.stack.at(-1);
-		if (!panel || this.applicationOpen()) return;
+		const application = this.applicationOpen();
+		const panel = this.activePanel();
+		if (!panel) return;
+		const candidates = this.focusables([panel]);
+		const preferred = candidates.find(node => node.hasAttribute("autofocus")) || candidates[0] || panel;
+		if (application) {
+			if (!panel.contains(this.document.activeElement)) preferred.focus({ preventScroll: true });
+			return;
+		}
 		const saved = restore ? this.current().entries.get(panel)?.snapshot?.focus || this.current().entries.get(panel)?.focus : null;
-		const target = saved?.isConnected && panel.contains(saved) ? saved : panel.querySelector("[autofocus], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]") || panel;
+		const target = saved?.isConnected && panel.contains(saved) && !saved.disabled && !saved.closest?.("[inert], [hidden]") && saved.getClientRects().length ? saved : preferred;
 		if (restore || !panel.contains(this.document.activeElement)) target.focus({ preventScroll: true });
 		const selection = restore && this.current().entries.get(panel)?.snapshot?.selection;
 		if (selection?.anchor?.isConnected && selection.focus?.isConnected) this.document.getSelection().setBaseAndExtent(selection.anchor, selection.start, selection.focus, selection.end);

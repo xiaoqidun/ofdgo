@@ -375,7 +375,6 @@ let documentDialogs = null;
 let confirmationTask = Promise.resolve();
 let cancelPageTouch = null;
 let createImagePicker = null;
-let aboutBackdrop = false;
 let sealPreview = null;
 let structureXMLSequence = 0;
 
@@ -1964,11 +1963,6 @@ el.pageForm.addEventListener("submit", async (event) => {
 });
 el.aboutButton.addEventListener("click", openAboutPanel);
 el.associationSection.addEventListener("click", changeFileAssociation);
-el.aboutPanel.addEventListener("pointerdown", event => { aboutBackdrop = event.target === el.aboutPanel; });
-el.aboutPanel.addEventListener("click", event => {
-	if (aboutBackdrop && event.target === el.aboutPanel) el.aboutPanel.close();
-	aboutBackdrop = false;
-});
 el.ofdButton.addEventListener("click", openOFDFile);
 el.closeButton.addEventListener("pointerdown", event => event.preventDefault());
 el.closeButton.addEventListener("click", () => closeDocument().catch(error => showError(error, false)));
@@ -2857,39 +2851,52 @@ function formDialogOpen() {
 		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || el.headerFooterPanel.open || tableController.isDialogOpen();
 }
 
+let aboutVersionText = "";
+
 async function openAboutPanel() {
+	if (aboutVersionText) {
+		el.aboutVersion.textContent = aboutVersionText;
+		documentDialogs.showApplication(el.aboutPanel);
+		return;
+	}
 	el.aboutVersion.textContent = "读取中";
 	documentDialogs.showApplication(el.aboutPanel);
 	let raw = "";
 	try {
 		const response = await fetch("./", { cache: "no-store" });
-		if (response.ok) raw = response.headers.get("X-OFDGo-Build-Version") || "";
+		if (!response.ok) {
+			if (el.aboutPanel.open) el.aboutVersion.textContent = "版本信息不可用";
+			return;
+		}
+		raw = response.headers.get("X-OFDGo-Build-Version") || "";
 	} catch {
 		if (el.aboutPanel.open) el.aboutVersion.textContent = "版本信息不可用";
 		return;
 	}
-	if (!el.aboutPanel.open) return;
 	const value = raw.trim();
+	let formatted = "";
 	if (!value || value.toLowerCase() === "develop") {
-		el.aboutVersion.textContent = "develop";
-		return;
+		formatted = "develop";
+	} else if (/^[vV]?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value)) {
+		formatted = value;
+	} else {
+		const match = /^(\d+)-([0-9a-f]{40}|[0-9a-f]{64})$/i.exec(value);
+		const seconds = Number(match?.[1]);
+		const date = new Date(seconds * 1000);
+		if (match && Number.isSafeInteger(seconds) && seconds > 0 && !Number.isNaN(date.getTime())) {
+			const day = date.toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).replaceAll("/", "");
+			formatted = `${day}-${match[2].slice(0, 7)}`;
+		}
 	}
-	if (/^[vV]?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(value)) {
-		el.aboutVersion.textContent = value;
-		return;
-	}
-	const match = /^(\d+)-([0-9a-f]{40}|[0-9a-f]{64})$/i.exec(value);
-	const seconds = Number(match?.[1]);
-	const date = new Date(seconds * 1000);
-	if (!match || !Number.isSafeInteger(seconds) || seconds <= 0 || Number.isNaN(date.getTime())) {
-		el.aboutVersion.textContent = "版本信息异常";
-		return;
-	}
-	const day = date.toLocaleDateString("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).replaceAll("/", "");
-	el.aboutVersion.textContent = `${day}-${match[2].slice(0, 7)}`;
+	if (formatted) aboutVersionText = formatted;
+	if (!el.aboutPanel.open) return;
+	el.aboutVersion.textContent = formatted || "版本信息异常";
 }
 
+const APPEARANCE_QUERY_TTL = 15000;
 const appearanceStatus = new Map();
+let associationQueriedAt = 0;
+let printerQueriedAt = 0;
 
 function activeAppearanceCategory() {
 	return el.appearancePanel.querySelector('[data-appearance-category][data-selected="true"]')?.dataset.appearanceCategory || "theme";
@@ -2933,6 +2940,16 @@ function restoreAppearanceStatus(category) {
 	setAppearanceStatus(fallback, false, category, Boolean(fallback));
 }
 
+function ensureAppearanceCategoryData(category) {
+	if (!nativeHost) return;
+	const now = performance.now();
+	if (category === "association" && (!associationQueriedAt || now - associationQueriedAt >= APPEARANCE_QUERY_TTL)) {
+		void refreshFileAssociations();
+	} else if (category === "printer" && (!printerQueriedAt || now - printerQueriedAt >= APPEARANCE_QUERY_TTL)) {
+		void refreshVirtualPrinter();
+	}
+}
+
 function selectAppearanceCategory(value) {
 	const previous = activeAppearanceCategory();
 	if (previous !== value) restoreAppearanceStatus(previous);
@@ -2940,6 +2957,7 @@ function selectAppearanceCategory(value) {
 	for (const section of el.appearancePanel.querySelectorAll("[data-appearance-page]")) section.hidden = section.dataset.appearancePage !== value;
 	el.appearancePanel.querySelector(".appearance-content").scrollTop = 0;
 	renderAppearanceStatus();
+	if (el.appearancePanel.open) ensureAppearanceCategoryData(value);
 }
 
 async function refreshFileAssociations(keepMessage = false) {
@@ -2949,6 +2967,7 @@ async function refreshFileAssociations(keepMessage = false) {
 	for (const label of el.associationSection.querySelectorAll(".association-state")) label.textContent = "查询中";
 	try {
 		const states = await nativeHost.call("association.query", {});
+		associationQueriedAt = performance.now();
 		el.associationCategory.hidden = !states.user.supported;
 		if (el.associationCategory.hidden && el.associationCategory.dataset.selected === "true") {
 			selectAppearanceCategory("theme");
@@ -3103,6 +3122,7 @@ async function refreshVirtualPrinter() {
 	if (!virtualPrinterState) setAppearanceStatus("正在查询打印状态", true, "printer");
 	try {
 		renderVirtualPrinter(await nativeHost.call("printer.query", {}));
+		printerQueriedAt = performance.now();
 	} catch (error) {
 		el.printerState.textContent = "不可用";
 		el.printerSystemState.textContent = "不可用";
@@ -3121,6 +3141,7 @@ async function applyVirtualPrinterSettings(next = readVirtualPrinterControls()) 
 	setVirtualPrinterBusy(true);
 	try {
 		renderVirtualPrinter(await nativeHost.call("printer.update", next));
+		printerQueriedAt = performance.now();
 	} catch (error) {
 		renderVirtualPrinter(virtualPrinterState, error.message);
 	} finally {
@@ -3180,6 +3201,7 @@ async function changeSystemPrinter(action) {
 	setAppearanceStatus(`正在${verb}系统打印机`, true, "printer");
 	try {
 		renderVirtualPrinter(await nativeHost.call(`printer.${action}`, {}));
+		printerQueriedAt = performance.now();
 	} catch (error) {
 		renderVirtualPrinter(virtualPrinterState, error.message);
 	} finally {
@@ -4545,7 +4567,7 @@ async function requestCloseAction(title, message, save, tab = documentTab()) {
 		if (save) saveButton.textContent = save;
 		el.closePanel.querySelector('[value="discard"]').textContent = save ? "放弃" : "停止并关闭";
 		el.closePanel.returnValue = "cancel";
-		el.closePanel.inert = false;
+		el.closePanel.firstElementChild.inert = false;
 	};
 	if (!workspace.closing) return documentDialogs.request(el.closePanel, tab, setup);
 	setup();
@@ -4558,7 +4580,7 @@ async function requestCloseAction(title, message, save, tab = documentTab()) {
 		el.closeMessage.textContent = "文档尚未保存";
 		el.closePanel.querySelector('[value="save"]').hidden = false;
 		el.closePanel.querySelector('[value="discard"]').textContent = "放弃";
-		el.closePanel.inert = document.body.hasAttribute("data-busy");
+		el.closePanel.firstElementChild.inert = document.body.hasAttribute("data-busy");
 	}
 }
 
@@ -5630,7 +5652,6 @@ async function toggleEditor() {
 					pageView.applyFit(false);
 					pageView.restoreScaleAnchor(anchor);
 					if (state.editing) upgradeVisibleEditPagesInPlace(tab, openSeq);
-					if (!state.editing) pageView.hydratePendingTextLayers();
 					if (state.editing && state.doc?.pendingSource) completeSource(tab);
 					return;
 				}
@@ -9486,10 +9507,7 @@ async function boot() {
 		syncCompatibilityControls();
 		assistantFeature.syncControls();
 		documentDialogs.showApplication(el.appearancePanel);
-		if (nativeHost) {
-			void refreshFileAssociations();
-			void refreshVirtualPrinter();
-		}
+		ensureAppearanceCategoryData(activeAppearanceCategory());
 	});
 	el.appearanceProgress.addEventListener("click", () => {
 		if (window.getSelection()?.toString()) return;
@@ -9546,9 +9564,8 @@ async function boot() {
 		applyCompatibilitySettings(loadCompatibilitySettings(), false);
 	});
 	documentDialogs = new DocumentDialogs({document, titlebar: el.documentTitleBar,
-		targets: () => [...document.body.children].filter(node => node !== el.documentTitleBar),
-		onOpen: () => { fontPicker.close(); sizePicker.close(); selectPicker.close(); tableController.closeGridPopover(); closeFloatingMediaPlayers(); }});
-	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel, backdropClose: panel === el.exportPanel});
+		onOpen: () => { pageView.yieldForInteraction(2); fontPicker.close(); sizePicker.close(); selectPicker.close(); tableController.closeGridPopover(); closeFloatingMediaPlayers(); }});
+	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel, backdropClose: panel === el.exportPanel || panel === el.aboutPanel});
 	const bootTab = documentTab();
 	documentDialogs.setOwner(bootTab);
 	const openSeq = bootTab.state.openSeq;
@@ -9563,6 +9580,7 @@ async function boot() {
 			nativeHost.bridge.on("ofdgo.closing.aborted", restoreCloseProtection);
 			new ResizeObserver(updateTitleBarRegions).observe(el.documentTitleBar);
 			const configTask = nativeHost.call("config.query", {}).then(stored => {
+				if (typeof stored?.associationSupported === "boolean") el.associationCategory.hidden = !stored.associationSupported;
 				applyCompatibilitySettings(stored?.compatibility, false);
 				void assistantFeature.applySettings(stored?.intelligence, false);
 			}).catch(() => {});
@@ -11202,8 +11220,7 @@ function finishCredentials(credentials) {
 	el.credentialsFile.textContent = "";
 	el.credentialsFile.title = "";
 	el.credentialsFileRow.hidden = true;
-	const wasOpen = el.credentialsPanel.open;
-	if (wasOpen) el.credentialsPanel.close();
+	if (el.credentialsPanel.open) el.credentialsPanel.close();
 	const complete = () => {
 		const valid = request.batch ? !batch.canceled : !request.tab?.closed && (!request.tab?.opening || !request.tab.opening.controller.signal.aborted) && (request.tab?.opening || request.openSeq === state.openSeq || request.tab === workspace.active);
 		if (valid) request.resolve(credentials);
@@ -11216,8 +11233,7 @@ function finishCredentials(credentials) {
 		if (!credentialRequest && !workspace.batchCredentials) credentialRequest = documentTab().credentials || null;
 		notifyCredentialsAvailable();
 	};
-	if (wasOpen && request.batch) el.credentialsPanel.addEventListener("close", complete, { once: true });
-	else complete();
+	complete();
 }
 
 function prepareCredentialsDialog(request, code, pdf, fileName, type) {
@@ -20958,7 +20974,7 @@ function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab())
 	renderSecurity();
 	updateDisplayControls();
 	el.editButton.disabled = busy || Boolean(sealPreview || resourceManager.pick) || !state.doc || !state.ready || state.exporting;
-	el.closePanel.inert = busy && !el.closePanel.open;
+	el.closePanel.firstElementChild.inert = busy && !el.closePanel.open;
 	el.createForm.inert = busy && !state.imageImporting;
 	updateCreateOptions();
 	el.insertForm.inert = busy;
