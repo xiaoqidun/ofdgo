@@ -1498,9 +1498,12 @@ export function createTableController(deps) {
 		const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
 		el.editorImageGroup.hidden = isTable;
 		el.editorTableGroup.hidden = !isTable;
-		el.shapeFillLabel.textContent = isTable ? "底纹" : "填充";
-		el.shapeStrokeLabel.textContent = isTable ? "边框" : "描边";
-		el.shapeGroupTitle.textContent = isTable ? "样式" : "图形";
+		const fillLabel = isTable ? "底纹" : "填充";
+		if (el.shapeFillLabel.textContent !== fillLabel) el.shapeFillLabel.textContent = fillLabel;
+		const strokeLabel = isTable ? "边框" : "描边";
+		if (el.shapeStrokeLabel.textContent !== strokeLabel) el.shapeStrokeLabel.textContent = strokeLabel;
+		const groupTitle = isTable ? "样式" : "图形";
+		if (el.shapeGroupTitle.textContent !== groupTitle) el.shapeGroupTitle.textContent = groupTitle;
 		if (!isTable) {
 			if (st.activeDragCleanup) cancelDrag(tab);
 			if (st.tableID && !getCanvasEditor().input?.item?.tableCell) {

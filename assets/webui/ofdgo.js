@@ -7333,24 +7333,19 @@ async function validateRichText(item, model, width, fonts = [], tab = documentTa
 }
 
 function saveRichText(item, model, fonts = [], box = item) {
-	const tab = documentTab();
 	if (item.tableCell) {
-		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
-		return changeDocument("ofdgoTableCellRichText", item.tableCell.item, item.tableCell.row, item.tableCell.col, JSON.stringify(model),
-			() => validateRichText(item, model, width, fonts, tab));
+		return changeDocument("ofdgoTableCellRichText", item.tableCell.item, item.tableCell.row, item.tableCell.col, JSON.stringify(model), [...fonts]);
 	}
 	if (item.paragraphIDs) {
 		const width = box.frameWidth ?? item.textFrame?.width ?? box.width;
 		const boundary = { x: box.x, y: box.y, width, height: box.height };
-		return changeDocument("ofdgoCommitParagraph", item, JSON.stringify(model), boundary,
-			() => validateRichText(item, model, width, fonts, tab), true);
+		return changeDocument("ofdgoCommitParagraph", item, JSON.stringify(model), boundary, [...fonts], true);
 	}
 	const boundary = { x: box.x, y: box.y, width: box.width, height: box.height };
 	if (item.richReflow) boundary.reflow = true;
 	if (box.frameWidth !== undefined) Object.assign(boundary, { frameWidth: box.frameWidth, frameOffset: box.frameOffset || 0 });
 	return changeDocument("ofdgoSaveRichText", item.draft ? null : item,
-		...(item.draft ? [item.index, ""] : []), JSON.stringify(model), boundary,
-		() => validateRichText(item, model, box.frameWidth ?? item.textFrame?.width ?? item.width, fonts, tab));
+		...(item.draft ? [item.index, ""] : []), JSON.stringify(model), boundary, [...fonts]);
 }
 
 function textIndents(item) {
@@ -7679,21 +7674,20 @@ async function changeTextFace(font, key, value) {
 			if (!saved && isForegroundDocument(tab)) updateTextFonts(canvasEditor.selected, true);
 			return saved;
 		}
-		const busy = {};
-		tab.editTask = busy;
-		setBusy(true, "", 0, "", tab);
 		let data = null;
-		try {
-			data = await readTextFont(font, tab);
-		} catch (error) {
-			if (current()) {
-				updateTextFonts(canvasEditor.selected, true);
-				showError(error, false);
+		const loaded = await runLightTask(tab, openSeq, async () => {
+			try {
+				data = await readTextFont(font, tab);
+				return true;
+			} catch (error) {
+				if (current()) {
+					updateTextFonts(canvasEditor.selected, true);
+					showError(error, false);
+				}
+				return false;
 			}
-			return false;
-		} finally {
-			if (tab.editTask === busy) { tab.editTask = false; setBusy(false, "", 0, "", tab); }
-		}
+		});
+		if (!loaded) return false;
 		if (!current() || canvasEditor.selected !== targetTable) {
 			if (isForegroundDocument(tab)) updateTextFonts(canvasEditor.selected, true);
 			return false;
@@ -7707,26 +7701,25 @@ async function changeTextFace(font, key, value) {
 		const bold = key === "bold" ? value : Boolean(state.textDefaults.bold), italic = key === "italic" ? value : Boolean(state.textDefaults.italic);
 		let selected = source;
 		if (source?.familyKey && (key || bold || italic)) {
-			const busy = {};
-			tab.editTask = busy;
-			setBusy(true, "", 0, "", tab);
-			try {
-				const available = source.embedded ? (state.doc?.fonts || []).filter(font => font.embedded || font.status === "matched").map(font => documentFontChoice(font.id)) : fontManager.editorFonts();
-				const fonts = [source, ...available.filter(font => textFontIdentity(font) !== textFontIdentity(source))].filter(font => font.familyKey === source.familyKey && textFontSource(font) === textFontSource(source));
-				const groups = await groupTextFonts(fonts);
-				if (!current()) return false;
-				const index = fonts.findIndex(choice => textFontIdentity(choice) === textFontIdentity(source));
-				const faces = (groups.find(group => group.includes(index)) || []).map(index => fonts[index]);
-				const result = await callTabWASM(tab, "ofdgoFontMenu", JSON.stringify({ faces: faces.map(({ bold, italic }) => ({ bold, italic })), bold, italic }));
-				if (!current()) return false;
-				selected = faces[result.index] || (font ? source : null);
-				if (!selected) throw new Error("此字体没有对应款式");
-			} catch (error) {
-				if (current()) showError(error, false);
-				return false;
-			} finally {
-				if (tab.editTask === busy) { tab.editTask = false; setBusy(false, "", 0, "", tab); }
-			}
+			const resolved = await runLightTask(tab, openSeq, async () => {
+				try {
+					const available = source.embedded ? (state.doc?.fonts || []).filter(font => font.embedded || font.status === "matched").map(font => documentFontChoice(font.id)) : fontManager.editorFonts();
+					const fonts = [source, ...available.filter(font => textFontIdentity(font) !== textFontIdentity(source))].filter(font => font.familyKey === source.familyKey && textFontSource(font) === textFontSource(source));
+					const groups = await groupTextFonts(fonts);
+					if (!current()) return false;
+					const index = fonts.findIndex(choice => textFontIdentity(choice) === textFontIdentity(source));
+					const faces = (groups.find(group => group.includes(index)) || []).map(index => fonts[index]);
+					const result = await callTabWASM(tab, "ofdgoFontMenu", JSON.stringify({ faces: faces.map(({ bold, italic }) => ({ bold, italic })), bold, italic }));
+					if (!current()) return false;
+					selected = faces[result.index] || (font ? source : null);
+					if (!selected) throw new Error("此字体没有对应款式");
+					return true;
+				} catch (error) {
+					if (current()) showError(error, false);
+					return false;
+				}
+			});
+			if (!resolved) return false;
 		}
 		state.textDefaults.fontChoice = selected;
 		state.textDefaults.bold = Boolean(bold || selected?.bold);
@@ -7749,10 +7742,7 @@ async function changeTextFace(font, key, value) {
 	if (!editing || editing.composing) return false;
 	if (editing.item.selectionIDs || editing.source && !editing.rich && !key) {
 		if (key || !font || font.disabled) return false;
-		const task = (async () => {
-			const busy = {};
-			tab.editTask = busy;
-			setBusy(true, "", 0, "", tab);
+		const task = runLightTask(tab, openSeq, async () => {
 			try {
 				const sameEmbedded = !editing.item.selectionIDs && font.embedded && font.id?.slice(9) === editing.item.font;
 				const data = sameEmbedded && editing.fontResource ? editing.fontResource
@@ -7768,10 +7758,8 @@ async function changeTextFace(font, key, value) {
 			} catch (error) {
 				if (current()) { updateTextFonts(canvasEditor.selected, true); showError(error, false); }
 				return false;
-			} finally {
-				if (tab.editTask === busy) { tab.editTask = false; setBusy(false, "", 0, "", tab); }
 			}
-		})();
+		}).then(Boolean);
 		editing.fontTask = task;
 		try { return await task; }
 		finally { if (editing?.fontTask === task) editing.fontTask = null; }
@@ -7801,10 +7789,7 @@ async function changeTextFace(font, key, value) {
 				? rich.model.runs.filter(run => run.format.font === replaceFontID)
 				: rich.selectedRuns();
 			const before = rich.model.runs, caret = rich.selection().join();
-			const busy = {};
-			tab.editTask = busy;
-			setBusy(true, "", 0, "", tab);
-			try {
+			return Boolean(await runLightTask(tab, openSeq, async () => {
 				const result = await prepareTextFaces(tab, runs, font, key, value, rich);
 				if (!current() || rich.model.runs !== before || rich.selection().join() !== caret || editing.composing || editing.saving) return false;
 				for (const entry of result.prepared) {
@@ -7824,9 +7809,7 @@ async function changeTextFace(font, key, value) {
 				updateTextFonts(canvasEditor.selected, true);
 				updateObjectControls(canvasEditor.selected);
 				return true;
-			} finally {
-				if (tab.editTask === busy) { tab.editTask = false; setBusy(false, "", 0, "", tab); }
-			}
+			}));
 		} catch (error) {
 			if (current()) { updateTextFonts(canvasEditor.selected, true); showError(error, false); }
 			return false;
@@ -8340,30 +8323,16 @@ function updateDrawingControls() {
 	el.shapeWidth.disabled = styleDisabled || !line && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke);
 }
 
-const LIGHT_BUSY_DELAY_MS = 450;
-
 async function runLightTask(tab, openSeq, task) {
 	if (!tab || tab.closed || !tab.state.editing || tab.lightEditTask || tab.lightEditQueue || document.body.hasAttribute("data-busy")) return;
 	let finishLightEdit = null;
-	const busyToken = {};
 	tab.lightEditTask = true;
 	tab.lightEditPromise = new Promise(resolve => { finishLightEdit = resolve; });
-	const busyTimer = window.setTimeout(() => {
-		if (tab.lightEditTask && isForegroundDocument(tab) && openSeq === tab.state.openSeq) {
-			tab.editTask = busyToken;
-			setBusy(true, "", 0, "", tab);
-		}
-	}, LIGHT_BUSY_DELAY_MS);
 	try {
 		return await task();
 	} finally {
-		window.clearTimeout(busyTimer);
-		const ownedBusy = tab.editTask === busyToken;
 		tab.lightEditTask = false;
-		if (ownedBusy) {
-			tab.editTask = false;
-			setBusy(false, "", 0, "", tab);
-		} else if (!tab.lightEditQueue && isForegroundDocument(tab)) flushPendingFontTasks(tab);
+		if (!tab.lightEditQueue && isForegroundDocument(tab)) flushPendingFontTasks(tab);
 		tab.lightEditPromise = null;
 		finishLightEdit();
 	}
@@ -8489,20 +8458,11 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 	state.imageImporting = name === "ofdgoImportImages";
 	if (importing) state.importing = true;
 	if (name === "ofdgoProcessFonts") state.fontProcessResult = null;
-	let lightBusyTimer = null;
 	let finishLightEdit = null;
 	const busyToken = {};
 	if (lightEdit) {
 		tab.lightEditTask = true;
 		tab.lightEditPromise = new Promise(resolve => { finishLightEdit = resolve; });
-		if (!ai) {
-			lightBusyTimer = window.setTimeout(() => {
-				if (tab.lightEditTask && isForegroundDocument(tab) && openSeq === state.openSeq) {
-					tab.editTask = busyToken;
-					setBusy(true, "", null, "", tab);
-				}
-			}, LIGHT_BUSY_DELAY_MS);
-		}
 	} else {
 		tab.editTask = busyToken;
 		setBusy(true, importing ? name === "ofdgoImportDocuments" ? "正在导入文档" : "正在导入页面" : name === "ofdgoProcessFonts" ? args[0] === 2 ? "正在外置字体" : "正在嵌入字体" : "", null);
@@ -8568,6 +8528,29 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 					if (!recovered) throw error;
 					recoveredFonts.push({ key: fontID, data: recovered.data });
 					args[fontArgIndex] = recoveredFonts;
+				}
+			}
+		} else if (name === "ofdgoSaveRichText" || name === "ofdgoCommitParagraph" || name === "ofdgoTableCellRichText") {
+			const modelArgIndex = name === "ofdgoTableCellRichText" ? 2 : name === "ofdgoSaveRichText" && !item ? 2 : 0;
+			const fontArgIndex = name === "ofdgoTableCellRichText" ? 3 : name === "ofdgoSaveRichText" && !item ? 4 : 2;
+			const targetItem = item || { index: args[0] };
+			const prepared = Array.isArray(args[fontArgIndex]) ? [...args[fontArgIndex]] : [];
+			const attempted = new Set();
+			let parsedModel = null;
+			while (true) {
+				try {
+					doc = await runChangeCall();
+					break;
+				} catch (error) {
+					const fontID = error.missingGlyphs?.fontID;
+					if (!fontID || attempted.has(fontID) || prepared.some(font => font.key === fontID) || tab.closed || state.wasmSeq !== wasmSeq || openSeq !== state.openSeq) throw error;
+					attempted.add(fontID);
+					parsedModel ||= typeof args[modelArgIndex] === "string" ? JSON.parse(args[modelArgIndex]) : args[modelArgIndex];
+					const checkText = (parsedModel?.runs || []).filter(run => run.format?.font === fontID).map(run => run.text || "").join("");
+					const recovered = await recoverEmbeddedFont(tab, fontID, checkText, targetItem);
+					if (!recovered || tab.closed || state.wasmSeq !== wasmSeq || openSeq !== state.openSeq) throw error;
+					prepared.push({ key: fontID, data: recovered.data });
+					args[fontArgIndex] = prepared;
 				}
 			}
 		} else {
@@ -8725,7 +8708,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		let nextSelection = null;
 		if (!ai && (name === "ofdgoCopyObjects" || ["ofdgoPasteObjects", "ofdgoImportObjects"].includes(name) || name === "ofdgoGroupObjects" || inserting || name === "ofdgoWriteAnnotation" && !editingAnnotation)) {
 			state.selectObjects = true;
-			if (name !== "ofdgoInsertInk") canvasEditor.setTool("");
+			if (name !== "ofdgoInsertInk" && canvasEditor.tool) canvasEditor.setTool("");
 			pageView.setPan(false);
 			if (postSelection && name !== "ofdgoInsertInk" && doc.selectedIDs?.length && doc.pages?.[postPageIndex]) {
 				rememberAfter = { page: doc.pages[postPageIndex].id, ids: doc.selectedIDs.filter(id => typeof id === "string") };
@@ -8915,7 +8898,6 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		}
 	} finally {
 		if (progressTimer !== null) window.clearTimeout(progressTimer);
-		if (lightBusyTimer !== null) window.clearTimeout(lightBusyTimer);
 		const ownedBusy = tab.editTask === busyToken;
 		tab.lightEditTask = false;
 		if (ownedBusy) tab.editTask = false;
@@ -10737,7 +10719,7 @@ async function applySilentAutoFontChange(tab, openSeq) {
 async function runDocumentAutoLocalFonts(openSeq, tab = documentTab()) {
 	const state = tab.state;
 	if (!tab || tab.closed || !isForegroundDocument(tab) || !state.doc || openSeq !== state.openSeq) return false;
-	if (tab.fontTask || document.body.hasAttribute("data-busy")) {
+	if (tab.fontTask || document.body.hasAttribute("data-busy") || tab.lightEditTask || tab.lightEditQueue) {
 		tab.pendingAutoFonts = true;
 		return false;
 	}
@@ -10875,7 +10857,7 @@ function scheduleFontSync() {
 
 async function syncUserFonts() {
 	const tab = documentTab(), state = tab.state;
-	if (!state.ready || !state.fontSyncPending || state.fontSyncing || tab.fontTask || document.hidden || document.body.hasAttribute("data-busy") || document.activeElement?.classList.contains("font-name-input")) {
+	if (!state.ready || !state.fontSyncPending || state.fontSyncing || tab.fontTask || tab.lightEditTask || tab.lightEditQueue || document.hidden || document.body.hasAttribute("data-busy") || document.activeElement?.classList.contains("font-name-input")) {
 		return;
 	}
 	state.fontSyncPending = false;
@@ -10884,7 +10866,7 @@ async function syncUserFonts() {
 	try {
 		const changed = await fontManager.restore();
 		if (!changed) return;
-		if (tab.closed || !isForegroundDocument(tab) || tab.fontTask || document.body.hasAttribute("data-busy")) {
+		if (tab.closed || !isForegroundDocument(tab) || tab.fontTask || tab.lightEditTask || tab.lightEditQueue || document.body.hasAttribute("data-busy")) {
 			state.fontSyncPending = true;
 			return;
 		}
@@ -19249,7 +19231,8 @@ function renderMeta(keepDetails = false) {
 	el.metaType.textContent = doc.docType || "-";
 	el.metaVersion.textContent = doc.version || "-";
 	el.metaFonts.textContent = String(doc.fontCount || 0);
-	el.pageTotal.textContent = String(doc.pageCount || 0);
+	const totalText = String(doc.pageCount || 0);
+	if (el.pageTotal.textContent !== totalText) el.pageTotal.textContent = totalText;
 	if (keepDetails && doc.detailsPending) return;
 	el.metaSignatures.textContent = doc.detailsPending && !doc.signaturesChecked ? "正在检查签名" : doc.detailsError ? "读取失败" : String(doc.signatureCount || 0);
 	updateStructureControls();
@@ -20517,8 +20500,10 @@ function updateControls(options = {}) {
 	el.panButton.disabled = !hasDoc;
 	el.continuousButton.disabled = !hasDoc;
 	el.pageLayoutButton.disabled = pageCount < 2 || document.body.hasAttribute("data-busy");
-	el.pageLayoutButton.textContent = state.pageLayoutPreference === 1 ? "单页" : "双页";
-	el.pageLayoutButton.dataset.short = state.pageLayoutPreference === 1 ? "单" : "双";
+	const pageLayoutText = state.pageLayoutPreference === 1 ? "单页" : "双页";
+	if (el.pageLayoutButton.textContent !== pageLayoutText) el.pageLayoutButton.textContent = pageLayoutText;
+	const pageLayoutShort = state.pageLayoutPreference === 1 ? "单" : "双";
+	if (el.pageLayoutButton.dataset.short !== pageLayoutShort) el.pageLayoutButton.dataset.short = pageLayoutShort;
 	el.fitButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "width"));
 	el.fitHeightButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "height"));
 	updateAnnotationButton();
@@ -20656,16 +20641,19 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	el.cropImageButton.disabled = disabled || item.type !== "ImageObject" || !canEditObject(item, "cropImage");
 	el.saveImageButton.disabled = disabled || !item.imageResource;
 	el.imageFit.disabled = el.cropImageButton.disabled || cropping || Boolean(item.scoped && !canEditObject(item, "fitImage"));
-	el.cropImageButton.textContent = cropping ? "完成" : "裁剪";
+	const cropText = cropping ? "完成" : "裁剪";
+	if (el.cropImageButton.textContent !== cropText) el.cropImageButton.textContent = cropText;
 	el.cropImageButton.setAttribute("data-pressed", String(cropping));
-	el.resetCropButton.textContent = cropping ? "取消" : "还原";
+	const resetCropText = cropping ? "取消" : "还原";
+	if (el.resetCropButton.textContent !== resetCropText) el.resetCropButton.textContent = resetCropText;
 	el.resetCropButton.disabled = canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && (item.scoped ? !item.cropped : !item.imageBounds || ["x", "y", "width", "height"].every(key => Math.abs(item[key] - item.imageBounds[key]) < 1e-9));
 	updateObjectDistribution(item, el.objectAlign.disabled);
 	el.editObjectButton.disabled = disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText)
 		: item.type === "TableObject" ? !canEditObject(item, "table")
 		: !canEditObject(item, "children") && (item.type === "PathObject"
 		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : item.type === "ImageObject" ? "replaceImage" : "update")));
-	el.editObjectButton.textContent = item?.type === "ImageObject" ? "替换" : "修改";
+	const editObjectText = item?.type === "ImageObject" ? "替换" : "修改";
+	if (el.editObjectButton.textContent !== editObjectText) el.editObjectButton.textContent = editObjectText;
 	el.multiSelectButton.disabled = !state.editing || !canvasEditor.enabled || !state.ready || state.exporting;
 	const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
 	const selection = isTable ? currentTextStyle() : selectedText(item);
@@ -21181,9 +21169,12 @@ function exportFormatUsesDPI(value) {
 
 function updateCompressionControl() {
 	const label = el.outputCompression.selectedOptions[0]?.textContent || "";
-	el.compressionValue.textContent = label;
-	el.compressionValue.dataset.short = ["原", "无", "轻", "均", "强"][Number(el.outputCompression.value)] || "";
-	el.outputCompression.title = label ? `压缩模式：${label}` : "压缩模式";
+	if (el.compressionValue.textContent !== label) {
+		el.compressionValue.textContent = label;
+		el.outputCompression.title = label ? `压缩模式：${label}` : "压缩模式";
+	}
+	const shortLabel = ["原", "无", "轻", "均", "强"][Number(el.outputCompression.value)] || "";
+	if (el.compressionValue.dataset.short !== shortLabel) el.compressionValue.dataset.short = shortLabel;
 }
 
 function updateExportControls() {
@@ -21194,8 +21185,10 @@ function updateExportControls() {
 
 function updateDPIControl() {
 	el.imageDPI.disabled = !state.ready || !state.doc || state.editing || state.exporting || document.body.hasAttribute("data-busy") || pageView.displayMode() !== "raster";
-	el.imageDPI.title = `位图精度：${currentImageDPI()} DPI`;
-	el.dpiValue.textContent = String(currentImageDPI());
+	const dpiText = String(currentImageDPI());
+	const dpiTitle = `位图精度：${dpiText} DPI`;
+	if (el.imageDPI.title !== dpiTitle) el.imageDPI.title = dpiTitle;
+	if (el.dpiValue.textContent !== dpiText) el.dpiValue.textContent = dpiText;
 	updateExportControls();
 	updateCompressionControl();
 }

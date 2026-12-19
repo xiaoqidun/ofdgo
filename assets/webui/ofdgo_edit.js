@@ -7198,9 +7198,9 @@ export function createHeaderFooterController(deps) {
 			el.textColor.dataset.mixed = "";
 			if (reset || document.activeElement !== el.textColor) el.textColor.value = band.color || "#5a626a";
 			syncColorIndicator(el.textColor);
-			el.shapeGroupTitle.textContent = "样式";
-			el.shapeFillLabel.textContent = "填充";
-			el.shapeStrokeLabel.textContent = "边线";
+			if (el.shapeGroupTitle.textContent !== "样式") el.shapeGroupTitle.textContent = "样式";
+			if (el.shapeFillLabel.textContent !== "填充") el.shapeFillLabel.textContent = "填充";
+			if (el.shapeStrokeLabel.textContent !== "边线") el.shapeStrokeLabel.textContent = "边线";
 			el.shapeFill.disabled = el.shapeFillColor.disabled = true;
 			el.shapeFill.setAttribute("data-pressed", "false");
 			const hasLine = Boolean(band.line.style && band.line.style !== "none");
