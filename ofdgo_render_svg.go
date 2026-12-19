@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
+	"hash/maphash"
 	"html"
 	"image"
 	"image/color"
@@ -292,6 +293,22 @@ type svgStampFragment struct {
 	clipDefs []svgClipDef
 }
 
+// svgBytesDefEntry 保存页内maphash桶中的原始字节内容与去重定义标识，保证零哈希碰撞风险
+type svgBytesDefEntry struct {
+	data []byte
+	id   string
+}
+
+// svgStrokeMergeKey 标识可安全合并为单条原生SVG路径的连续纯色实线描边样式
+type svgStrokeMergeKey struct {
+	color      color.RGBA
+	width      float64
+	cap        string
+	join       string
+	miterLimit float64
+	clipID     string
+}
+
 // svgClipDef 保存原生SVG裁剪路径标识、路径数据与奇偶裁剪规则标志
 type svgClipDef struct {
 	id      string
@@ -362,7 +379,8 @@ type svgPageVisitor struct {
 	transparentEdges      map[image.Image]transparentEdgeResult
 	seen                  map[string]bool
 	clipRects             map[Box]string
-	gradDefs              map[[32]byte]string
+	hashSeed              maphash.Seed
+	gradDefs              map[uint64][]svgBytesDefEntry
 	embeddedImgDefs       map[svgEmbeddedImageDefKey]string
 	embeddedImgPtrs       map[svgImageKey]string
 	largeImgSeen          map[svgEmbeddedImageDefKey]struct{}
@@ -376,8 +394,8 @@ type svgPageVisitor struct {
 	glyphDefs             map[svgGlyphDefKey]string
 	glyphBodies           map[svgGlyphDefKey]svgCachedGlyphBody
 	glyphBodyArena        []byte
-	shapeSeen             map[[32]byte]struct{}
-	shapeDefs             map[[32]byte]string
+	shapeSeen             map[uint64][][]byte
+	shapeDefs             map[uint64][]svgBytesDefEntry
 	objects               map[*GraphicObject]string
 	exportObjects         []svgExportObject
 	exportCursor          int
@@ -421,6 +439,11 @@ type svgPageVisitor struct {
 	pendingHasUnion       bool
 	pendingHasPath        bool
 	pendingMicroGrid      bool
+	pendingStrokePath     []byte
+	pendingStrokeKey      svgStrokeMergeKey
+	pendingStrokeCursor   svgPathCursor
+	pendingStrokeOps      int
+	pendingHasStroke      bool
 	styleGroupDepth       uint8
 	styleGroupClip        string
 	styleGroupFill        color.RGBA
@@ -475,7 +498,7 @@ type SVGResources struct {
 
 // PreviewOptions 指定页面显示方式，光栅预览不提供SVG对象分组
 // RasterFormat指定光栅预览编码格式，空或"png"为PNG，"jpeg"/"jpg"(不区分大小写)为JPEG；JPEGQuality非正数默认85
-// PNGCompressionLevel指定光栅预览及矢量预览需重编图像的无损PNG压缩等级(1至9，0默认5，1为最快无损)
+// PNGCompressionLevel指定光栅预览及矢量预览需重编图像的无损PNG压缩等级(PNGNoCompression或1至9，0默认5，1为最快压缩无损)
 // RasterResourceKey指定可选光栅预览稳定资源名，非空时复用该键并跳过整页图像SHA-256计算
 // KnownResources与KnownResource标识调用方已持有的资源以避免重复返回数据，ReadOnlyResources为true时返回只读共享字节切片
 // IDPrefix指定SVG内部局部ID前缀，ImageURLPrefix非空时为外链图片xlink:href追加转义前缀
@@ -790,6 +813,11 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.pendingOps = 0
 	v.pendingHasUnion = false
 	v.pendingHasPath = false
+	v.pendingStrokePath = v.pendingStrokePath[:0]
+	v.pendingStrokeKey = svgStrokeMergeKey{}
+	v.pendingStrokeCursor = svgPathCursor{}
+	v.pendingStrokeOps = 0
+	v.pendingHasStroke = false
 	v.pattern = false
 	svgVisitorPool.Put(v)
 }
@@ -2138,7 +2166,7 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 	}()
 	if !options.Raster {
 		renderCtx := ctx
-		if options.PNGCompressionLevel >= 1 && options.PNGCompressionLevel <= 9 {
+		if options.PNGCompressionLevel == PNGNoCompression || (options.PNGCompressionLevel >= 1 && options.PNGCompressionLevel <= 9) {
 			renderCtx = WithPNGCompressionLevel(ctx, options.PNGCompressionLevel)
 		}
 		if options.Objects {
@@ -2173,7 +2201,7 @@ func (r *Renderer) RenderPreviewContext(ctx context.Context, page *PageContent, 
 		}
 	} else {
 		renderCtx := ctx
-		if options.PNGCompressionLevel >= 1 && options.PNGCompressionLevel <= 9 {
+		if options.PNGCompressionLevel == PNGNoCompression || (options.PNGCompressionLevel >= 1 && options.PNGCompressionLevel <= 9) {
 			renderCtx = WithPNGCompressionLevel(ctx, options.PNGCompressionLevel)
 		}
 		if err := r.RenderToPNGContext(renderCtx, page, pixelWriter); err != nil {
@@ -5437,6 +5465,12 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 			return err
 		}
 	}
+	if v.pendingHasStroke {
+		v.flushPendingStrokePath()
+		if v.err != nil {
+			return v.err
+		}
+	}
 	opt := v.pathMerge
 	isMicro := ops <= 6 && box.maxX-box.minX <= 2*scale && box.maxY-box.minY <= 2*scale
 	if opt.Mode == SVGPathMergeFull {
@@ -5749,14 +5783,32 @@ func (v *svgPageVisitor) tryWriteReusableShape(qOps []svgQuantOp, box svgIntBox,
 	if len(dBuf) < 88 {
 		return false, nil
 	}
-	hash := sha256.Sum256(dBuf)
-	defID, defined := v.shapeDefs[hash]
+	if v.hashSeed == (maphash.Seed{}) {
+		v.hashSeed = maphash.MakeSeed()
+	}
+	hash := maphash.Bytes(v.hashSeed, dBuf)
+	defID := ""
+	defined := false
+	for _, item := range v.shapeDefs[hash] {
+		if bytes.Equal(item.data, dBuf) {
+			defID = item.id
+			defined = true
+			break
+		}
+	}
 	if !defined {
-		if _, seen := v.shapeSeen[hash]; !seen {
-			if v.shapeSeen == nil {
-				v.shapeSeen = make(map[[32]byte]struct{})
+		seen := false
+		for _, prev := range v.shapeSeen[hash] {
+			if bytes.Equal(prev, dBuf) {
+				seen = true
+				break
 			}
-			v.shapeSeen[hash] = struct{}{}
+		}
+		if !seen {
+			if v.shapeSeen == nil {
+				v.shapeSeen = make(map[uint64][][]byte)
+			}
+			v.shapeSeen[hash] = append(v.shapeSeen[hash], bytes.Clone(dBuf))
 			return false, nil
 		}
 		v.hasSVGDefs = true
@@ -5771,9 +5823,9 @@ func (v *svgPageVisitor) tryWriteReusableShape(qOps []svgQuantOp, box svgIntBox,
 			return true, err
 		}
 		if v.shapeDefs == nil {
-			v.shapeDefs = make(map[[32]byte]string)
+			v.shapeDefs = make(map[uint64][]svgBytesDefEntry)
 		}
-		v.shapeDefs[hash] = defID
+		v.shapeDefs[hash] = append(v.shapeDefs[hash], svgBytesDefEntry{data: bytes.Clone(dBuf), id: defID})
 	}
 	v.flushPendingPath()
 	if v.err != nil {
@@ -5826,10 +5878,6 @@ func (v *svgPageVisitor) tryWriteReusableShape(qOps []svgQuantOp, box svgIntBox,
 // 入参: path 页面路径, c 描边颜色, options 描边选项, clip 可选裁剪
 // 返回: error 写入错误
 func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, options StrokeOptions, clip *GeometryPath) error {
-	v.flushPendingPath()
-	if v.err != nil {
-		return v.err
-	}
 	var clipID string
 	if clip != nil {
 		var err error
@@ -5841,6 +5889,52 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 	prec, scale := svgPrecisionScale(v.precision)
 	qOps, _, _, compactOK := svgInspectGeomPath(path, float64(scale), v.qOps)
 	v.qOps = qOps
+	canMergeStroke := (!v.hasObjects || v.suppressObjects > 0) && v.pathMerge.Mode == SVGPathMergeFull && c.A == 255 && len(options.Dashes) == 0 && compactOK && len(qOps) > 0 && len(qOps) <= 12 && qOps[0].verb == GeometryMove
+	if canMergeStroke {
+		ml := options.MiterLimit
+		if ml <= 0 && !options.MiterLimitSet {
+			ml = defaultMiterLimit
+		}
+		key := svgStrokeMergeKey{color: c, width: options.Width, cap: options.Cap, join: options.Join, miterLimit: ml, clipID: clipID}
+		if v.pendingHasPath {
+			v.flushPendingPathOnly()
+		}
+		if v.styleGroupDepth > 0 {
+			v.closeStyleGroup()
+		}
+		if v.err != nil {
+			return v.err
+		}
+		if v.pendingHasStroke && (v.pendingStrokeKey != key || v.pendingStrokeOps+len(qOps) > 128 || len(v.pendingStrokePath) >= 4096) {
+			v.flushPendingStrokePath()
+			if v.err != nil {
+				return v.err
+			}
+		}
+		if !v.pendingHasStroke {
+			out := v.pendingStrokePath[:0]
+			if clipID != "" {
+				out = append(out, `<g clip-path="url(#`...)
+				out = append(out, clipID...)
+				out = append(out, `)">`...)
+			}
+			out = append(out, `<path d="`...)
+			v.pendingStrokeCursor = svgPathCursor{}
+			out = appendCompactSVGGeomOps(out, qOps, prec, scale, &v.pendingStrokeCursor)
+			v.pendingStrokePath = out
+			v.pendingStrokeKey = key
+			v.pendingStrokeOps = len(qOps)
+			v.pendingHasStroke = true
+			return nil
+		}
+		v.pendingStrokePath = appendCompactSVGGeomOps(v.pendingStrokePath, qOps, prec, scale, &v.pendingStrokeCursor)
+		v.pendingStrokeOps += len(qOps)
+		return nil
+	}
+	v.flushPendingPath()
+	if v.err != nil {
+		return v.err
+	}
 	output := v.pathData[:0]
 	if clipID != "" {
 		output = append(output, `<g clip-path="url(#`...)
@@ -6136,9 +6230,20 @@ func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bo
 		body = append(body, `</radialGradient>`...)
 	}
 	v.defBuf = body
-	sum := sha256.Sum256(body)
+	if v.hashSeed == (maphash.Seed{}) {
+		v.hashSeed = maphash.MakeSeed()
+	}
+	sum := maphash.Bytes(v.hashSeed, body)
 	v.hasSVGDefs = true
-	gradID, exists := v.gradDefs[sum]
+	gradID := ""
+	exists := false
+	for _, item := range v.gradDefs[sum] {
+		if bytes.Equal(item.data, body) {
+			gradID = item.id
+			exists = true
+			break
+		}
+	}
 	if !exists {
 		gradID = v.nextDefID('d')
 		out := append(v.scratch[:0], tagOpen...)
@@ -6151,9 +6256,9 @@ func (v *svgPageVisitor) fillGradient(path GeometryPath, paint Paint, evenOdd bo
 			return err
 		}
 		if v.gradDefs == nil {
-			v.gradDefs = make(map[[32]byte]string)
+			v.gradDefs = make(map[uint64][]svgBytesDefEntry)
 		}
-		v.gradDefs[sum] = gradID
+		v.gradDefs[sum] = append(v.gradDefs[sum], svgBytesDefEntry{data: bytes.Clone(body), id: gradID})
 	}
 	var clipID string
 	if clip != nil {
@@ -6388,6 +6493,7 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 			transparentEdges:      v.transparentEdges,
 			seen:                  v.seen,
 			clipRects:             v.clipRects,
+			hashSeed:              v.hashSeed,
 			gradDefs:              v.gradDefs,
 			embeddedImgDefs:       v.embeddedImgDefs,
 			embeddedImgPtrs:       v.embeddedImgPtrs,
@@ -6441,6 +6547,7 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		}
 		v.images = sub.images
 		v.clipRects = sub.clipRects
+		v.hashSeed = sub.hashSeed
 		v.gradDefs = sub.gradDefs
 		v.embeddedImgDefs = sub.embeddedImgDefs
 		v.embeddedImgPtrs = sub.embeddedImgPtrs
@@ -7298,8 +7405,55 @@ func svgBorderHasMixedAlpha(pix []byte, stride, w, h int) bool {
 	return false
 }
 
+// flushPendingStrokePath 输出并清空已合并缓冲的纯色实线描边路径
+func (v *svgPageVisitor) flushPendingStrokePath() {
+	if !v.pendingHasStroke {
+		return
+	}
+	key := v.pendingStrokeKey
+	output := append(v.pendingStrokePath, `" fill="none"`...)
+	output = appendSVGStrokeAttr(output, key.color)
+	output = append(output, ` stroke-width="`...)
+	output = appendOFDNumber(output, key.width)
+	output = append(output, '"')
+	switch key.cap {
+	case "Round":
+		output = append(output, ` stroke-linecap="round"`...)
+	case "Square":
+		output = append(output, ` stroke-linecap="square"`...)
+	}
+	switch key.join {
+	case "Round":
+		output = append(output, ` stroke-linejoin="round"`...)
+	case "Bevel":
+		output = append(output, ` stroke-linejoin="bevel"`...)
+	default:
+		if key.miterLimit != 4 {
+			output = append(output, ` stroke-miterlimit="`...)
+			output = appendOFDNumber(output, key.miterLimit)
+			output = append(output, '"')
+		}
+	}
+	output = append(output, '/', '>')
+	if key.clipID != "" {
+		output = append(output, `</g>`...)
+	}
+	if v.err == nil {
+		_, v.err = v.writer.Write(output)
+		v.checkSpill()
+	}
+	v.pendingStrokePath = output[:0]
+	v.pendingStrokeKey = svgStrokeMergeKey{}
+	v.pendingStrokeCursor = svgPathCursor{}
+	v.pendingStrokeOps = 0
+	v.pendingHasStroke = false
+}
+
 // flushPendingPathOnly 输出并清空已合并缓冲的纯色矢量路径，不主动关闭兼容的外层样式分组
 func (v *svgPageVisitor) flushPendingPathOnly() {
+	if v.pendingHasStroke {
+		v.flushPendingStrokePath()
+	}
 	if !v.pendingHasPath {
 		return
 	}

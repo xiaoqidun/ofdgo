@@ -43,6 +43,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// PNGNoCompression 表示RFC2083标准无损无压缩PNG等级，适用于本地高DPI实时光栅预览
+const PNGNoCompression = gfxgo.PNGNoCompression
+
 // xmpNamespace 表示XMP元数据命名空间
 const xmpNamespace = "http://ns.adobe.com/xap/1.0/"
 
@@ -168,7 +171,7 @@ func WithRenderWorkerQuota(ctx context.Context, tileWorkers, encodeWorkers int) 
 	})
 }
 
-// WithPNGCompressionLevel 将无损PNG压缩等级(1至9)绑定至Context，未设置或越界时默认5
+// WithPNGCompressionLevel 将无损PNG压缩等级(PNGNoCompression或1至9)绑定至Context，未设置或越界时默认5
 // 入参: ctx 基础Context，nil使用后台Context, level 无损压缩等级
 // 返回: context.Context 携带PNG压缩等级的子Context
 func WithPNGCompressionLevel(ctx context.Context, level int) context.Context {
@@ -543,12 +546,12 @@ func resolveEncodeWorkers(rt *Runtime, explicit int) int {
 	return min(8, runtime.GOMAXPROCS(0))
 }
 
-// pngCompressionLevel 读取当前Context的无损PNG压缩等级，有效范围1至9，默认5
+// pngCompressionLevel 读取当前Context的无损PNG压缩等级，有效值为PNGNoCompression或1至9，默认5
 // 入参: ctx 当前Context
 // 返回: int 无损PNG压缩等级
 func pngCompressionLevel(ctx context.Context) int {
 	if ctx != nil {
-		if level, ok := ctx.Value(pngCompressionLevelKey{}).(int); ok && level >= 1 && level <= 9 {
+		if level, ok := ctx.Value(pngCompressionLevelKey{}).(int); ok && (level == PNGNoCompression || (level >= 1 && level <= 9)) {
 			return level
 		}
 	}
@@ -1790,7 +1793,7 @@ func (r *Renderer) renderPagesParallel(ctx context.Context, indices []int, forma
 // 入参: ctx 取消Context, indices 零基页索引, format 输出格式, textOnly 是否仅读文本图元, raster 是否参与图像内存调度, workers 总可用并发核数, precompressLevel 预压缩等级(-1关闭, 0..9启用), onTask 按页序任务结果回调
 // 返回: error 渲染、消费或取消错误
 func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, format string, textOnly, raster bool, workers, precompressLevel int, onTask func(i int, task *convertPageTask) error) error {
-	doc, err := r.reader.docContext(ctx)
+	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -1811,6 +1814,11 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	defer cancel()
 	if r.renderAnnotations && r.reader != nil && (r.reader.doc != nil || r.reader.ofd != nil) {
 		if err := r.reader.ensureAnnotationIndexContext(runCtx); err != nil {
+			return err
+		}
+	}
+	if doc.Signatures != "" && r.reader != nil {
+		if err := r.reader.ensureSignatureIndexContext(runCtx); err != nil {
 			return err
 		}
 	}
@@ -2514,7 +2522,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	if len(pages) > 2 && r.OnPageText == nil && r.reader != nil && rendererUsesDefaultBackends(r.backends) {
 		w := conversionWorkers(r.runtime().context(ctx))
 		if w > 1 {
-			workers = min(len(pages)-1, min(w, 8))
+			workers = min(len(pages)-1, w)
 		}
 	}
 	baseLocCache := make(map[pdfPageBaseLocKey]pdfSharedPageRef)

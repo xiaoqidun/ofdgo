@@ -19,7 +19,6 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"compress/flate"
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
@@ -441,14 +440,6 @@ var eiselLemirePow5 = [696][2]uint64{
 	{0xa7655d1d2103911f, 0x6f8e118f0f0e2195}, {0xd13eb46469447567, 0x4b7195f2d2d1a9fb},
 }
 
-// defaultDeflaterPool 复用默认压缩级别的Deflate压缩器，消除并发页写出反复初始化哈希表与窗口的堆分配
-var defaultDeflaterPool = sync.Pool{
-	New: func() any {
-		w, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-		return w
-	},
-}
-
 // ofdXMLAttrSafe 标记可直接整段写出而无需XML转义的ASCII安全字节
 var ofdXMLAttrSafe = func() [256]uint8 {
 	var table [256]uint8
@@ -592,23 +583,17 @@ type resetFlateWriter interface {
 	Reset(io.Writer)
 }
 
-// acquireDefaultDeflater 从对象池借用默认级别Deflate压缩器并重置输出目标
+// acquireDefaultDeflater 从gfxgo全局强热池借用默认级别DEFLATE压缩器
 // 入参: writer 目标输出流
-// 返回: *flate.Writer 压缩器
-func acquireDefaultDeflater(writer io.Writer) *flate.Writer {
-	w := defaultDeflaterPool.Get().(*flate.Writer)
-	w.Reset(writer)
-	return w
+// 返回: *gfxgo.FlateWriter 压缩器
+func acquireDefaultDeflater(writer io.Writer) *gfxgo.FlateWriter {
+	return gfxgo.AcquireFlateWriter(writer, 6)
 }
 
-// releaseDefaultDeflater 清空输出引用并将默认级别Deflate压缩器归还对象池
+// releaseDefaultDeflater 将默认级别DEFLATE压缩器归还gfxgo全局强热池
 // 入参: w 待归还压缩器
-func releaseDefaultDeflater(w *flate.Writer) {
-	if w == nil {
-		return
-	}
-	w.Reset(io.Discard)
-	defaultDeflaterPool.Put(w)
+func releaseDefaultDeflater(w *gfxgo.FlateWriter) {
+	gfxgo.ReleaseFlateWriter(w)
 }
 
 // NewFileOutput 创建本地保存目标并记录当前文件状态，不创建或修改文件
@@ -783,6 +768,7 @@ func newSnapshotZipReader(data *editorSnapshotBuffer) (*zip.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	registerFastZipDecompressor(reader)
 	if data.temp != nil {
 		runtime.AddCleanup(ra, cleanupSnapshotHandle, data.temp)
 	}

@@ -18,7 +18,6 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
-	"compress/flate"
 	"context"
 	"encoding/binary"
 	"encoding/xml"
@@ -36,6 +35,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -72,14 +72,6 @@ const (
 	zipParallelMinBytes   = 256 << 10
 	maxOutputPooledBuf    = 2 << 20
 )
-
-// outputDeflaterPool 复用最高压缩等级编码器，不保留输出流引用
-var outputDeflaterPool = sync.Pool{
-	New: func() any {
-		writer, _ := flate.NewWriter(io.Discard, flate.BestCompression)
-		return writer
-	},
-}
 
 // zipCopyBufPool 复用ZIP流式读取与复制所需的32KiB缓冲
 var zipCopyBufPool = sync.Pool{
@@ -145,7 +137,7 @@ type outputOptimization struct {
 	protectedDocs    map[int]bool
 	protectedFiles   map[string]bool
 	completed        int
-	deflater         *flate.Writer
+	deflater         *gfxgo.FlateWriter
 	resources        *editorResourceSelection
 	references       *renderCache[editorScanKey, editorScanValue]
 	scan             *packageScanSnapshot
@@ -192,7 +184,7 @@ type zipParallelWriter struct {
 	inFlight   int64
 	copyBufPtr *[]byte
 	copyBuf    []byte
-	deflater   *flate.Writer
+	deflater   *gfxgo.FlateWriter
 	group      sync.WaitGroup
 	optimize   bool
 	syncDirect bool
@@ -457,23 +449,17 @@ func newZipParallelWriterWithHint(editor *Editor, archive *zip.Writer, ctx conte
 	return writer
 }
 
-// acquireOutputDeflater 从对象池获取并重置最高等级压缩器
+// acquireOutputDeflater 从gfxgo全局强热池借用最高等级DEFLATE压缩器
 // 入参: writer 编码目标
-// 返回: *flate.Writer 压缩器
-func acquireOutputDeflater(writer io.Writer) *flate.Writer {
-	deflater := outputDeflaterPool.Get().(*flate.Writer)
-	deflater.Reset(writer)
-	return deflater
+// 返回: *gfxgo.FlateWriter 压缩器
+func acquireOutputDeflater(writer io.Writer) *gfxgo.FlateWriter {
+	return gfxgo.AcquireFlateWriter(writer, 9)
 }
 
-// releaseOutputDeflater 清理输出引用并归还压缩器到对象池
+// releaseOutputDeflater 归还最高等级DEFLATE压缩器到gfxgo全局强热池
 // 入参: deflater 压缩器
-func releaseOutputDeflater(deflater *flate.Writer) {
-	if deflater == nil {
-		return
-	}
-	deflater.Reset(io.Discard)
-	outputDeflaterPool.Put(deflater)
+func releaseOutputDeflater(deflater *gfxgo.FlateWriter) {
+	gfxgo.ReleaseFlateWriter(deflater)
 }
 
 // isPrecompressedOutputExt 判断条目扩展名是否属于已高度压缩的媒体或归档格式
@@ -658,7 +644,7 @@ func releaseOutputBytesBuf(buf *bytes.Buffer) {
 // compressDefaultBytesWithDeflater 使用默认压缩器完整压缩内存数据并响应取消，返回池化缓冲由调用方写出后归还
 // 入参: ctx 取消Context, deflater 压缩器, data 未压缩数据
 // 返回: []byte DEFLATE编码字节, *bytes.Buffer 池化缓冲, error 取消或编码错误
-func compressDefaultBytesWithDeflater(ctx context.Context, deflater *flate.Writer, data []byte) ([]byte, *bytes.Buffer, error) {
+func compressDefaultBytesWithDeflater(ctx context.Context, deflater *gfxgo.FlateWriter, data []byte) ([]byte, *bytes.Buffer, error) {
 	compressed := acquireOutputBytesBuf(min(len(data)/3+256, 256<<10))
 	deflater.Reset(compressed)
 	for offset := 0; offset < len(data); {
@@ -690,7 +676,7 @@ func compressDefaultBytesWithDeflater(ctx context.Context, deflater *flate.Write
 // compressOutputBytesWithDeflater 使用指定压缩器压缩内存数据并限制候选体积，超限即归还池化缓冲零垃圾退出
 // 入参: ctx 取消Context, deflater 压缩器, data 未压缩数据, limit 候选体积上限
 // 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 取消或编码错误
-func compressOutputBytesWithDeflater(ctx context.Context, deflater *flate.Writer, data []byte, limit int) ([]byte, *bytes.Buffer, error) {
+func compressOutputBytesWithDeflater(ctx context.Context, deflater *gfxgo.FlateWriter, data []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	bound := min(limit, outputOptimizationBufferLimit)
 	compressed := acquireOutputBytesBuf(min(bound/2+256, 256<<10))
 	output := &outputCompressionBuffer{buffer: compressed, limit: bound}
@@ -734,7 +720,7 @@ func compressOutputBytesWithDeflater(ctx context.Context, deflater *flate.Writer
 // compressOutputFileWithDeflater 分块重压缩ZIP条目，超过体积上限时立即早停并归还池化缓冲
 // 入参: ctx 取消Context, deflater 压缩器, file 原始条目, buffer 读取缓冲, limit 候选体积上限
 // 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 读取、编码或取消错误
-func compressOutputFileWithDeflater(ctx context.Context, deflater *flate.Writer, file *zip.File, buffer []byte, limit int) ([]byte, *bytes.Buffer, error) {
+func compressOutputFileWithDeflater(ctx context.Context, deflater *gfxgo.FlateWriter, file *zip.File, buffer []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	input, err := file.Open()
 	if err != nil {
 		return nil, nil, err
@@ -989,8 +975,8 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 
 // compressor 获取当前输出独占的压缩器，重置后不复用上一次编码状态
 // 入参: writer 编码目标
-// 返回: *flate.Writer 压缩器
-func (o *outputOptimization) compressor(writer io.Writer) *flate.Writer {
+// 返回: *gfxgo.FlateWriter 压缩器
+func (o *outputOptimization) compressor(writer io.Writer) *gfxgo.FlateWriter {
 	if o.deflater == nil {
 		o.deflater = acquireOutputDeflater(writer)
 		return o.deflater
@@ -1028,34 +1014,29 @@ func (w *zipParallelWriter) ensureCopyBuf() []byte {
 	return w.copyBuf
 }
 
-// ensureDeflater 在单线程同步直压模式下按需从对象池借用单个flate.Writer，在close时重置归还
-// 返回: *flate.Writer 复用的压缩器
-func (w *zipParallelWriter) ensureDeflater() *flate.Writer {
+// ensureDeflater 在单线程同步直压模式下按需从强热池借用单个gfxgo.FlateWriter，在close时归还
+// 返回: *gfxgo.FlateWriter 复用的压缩器
+func (w *zipParallelWriter) ensureDeflater() *gfxgo.FlateWriter {
 	if w.deflater != nil {
 		return w.deflater
 	}
 	if w.optimize {
 		w.deflater = acquireOutputDeflater(io.Discard)
 	} else {
-		w.deflater = archiveDefaultDeflaterPool.Get().(*flate.Writer)
-		w.deflater.Reset(io.Discard)
+		w.deflater = acquireDefaultDeflater(io.Discard)
 	}
 	return w.deflater
 }
 
 // workerLoop 复用池化压缩器与32KiB读取缓冲并行处理预压缩任务
 func (w *zipParallelWriter) workerLoop() {
-	var deflater *flate.Writer
+	var deflater *gfxgo.FlateWriter
 	if w.optimize {
 		deflater = acquireOutputDeflater(io.Discard)
 		defer releaseOutputDeflater(deflater)
 	} else {
-		deflater = archiveDefaultDeflaterPool.Get().(*flate.Writer)
-		deflater.Reset(io.Discard)
-		defer func() {
-			deflater.Reset(io.Discard)
-			archiveDefaultDeflaterPool.Put(deflater)
-		}()
+		deflater = acquireDefaultDeflater(io.Discard)
+		defer releaseDefaultDeflater(deflater)
 	}
 	bufPtr, buffer := acquireZipCopyBuf()
 	defer releaseZipCopyBuf(bufPtr)
@@ -1085,7 +1066,7 @@ func (e *zipPreparedEntry) release() {
 
 // prepareEntry 执行单个内存或原ZIP条目的预压缩与校验和计算
 // 入参: entry 任务条目, deflater 复用压缩器, buffer 读取缓冲
-func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *flate.Writer, buffer []byte) {
+func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *gfxgo.FlateWriter, buffer []byte) {
 	if entry.file != nil {
 		file := entry.file
 		limit := min(file.CompressedSize64, file.UncompressedSize64)
@@ -1508,12 +1489,7 @@ func (w *zipParallelWriter) close() {
 		}
 	}
 	if w.deflater != nil {
-		if w.optimize {
-			releaseOutputDeflater(w.deflater)
-		} else {
-			w.deflater.Reset(io.Discard)
-			archiveDefaultDeflaterPool.Put(w.deflater)
-		}
+		gfxgo.ReleaseFlateWriter(w.deflater)
 		w.deflater = nil
 	}
 	if w.copyBufPtr != nil {

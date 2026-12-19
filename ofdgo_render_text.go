@@ -69,9 +69,11 @@ type glyphOutlineKey struct {
 
 // directGlyphRun 保存直录模式下可直接提交给gfxgo.Recorder.DrawGlyphRun的字形运行、裁剪与可选同步文本运行
 type directGlyphRun struct {
-	run     gfxgo.GlyphRun
-	clip    *GeometryPath
-	textRun TextRun
+	run         gfxgo.GlyphRun
+	clip        *GeometryPath
+	clipRect    Box
+	hasClipRect bool
+	textRun     TextRun
 }
 
 // resolvedClip 保存值类型轴对齐矩形裁剪快轨或复杂路径裁剪，避免常规Boundary裁剪分配GeometryPath
@@ -467,7 +469,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 					}
 				} else {
 					var ok bool
-					shape, ok = sfnt.cachedGlyphBounds(gid, size)
+					shape, ok = sfnt.fastGlyphBounds(gid, size)
 					if !ok {
 						allInsideBoundary = false
 					}
@@ -530,11 +532,18 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 		}
 	}
 	var resultClip *GeometryPath
+	var resultClipRect Box
+	hasClipRect := false
 	if !allInsideBoundary {
-		resultClip = rc.materialize()
+		if rc.hasRect {
+			resultClipRect = rc.rect
+			hasClipRect = true
+		} else {
+			resultClip = rc.materialize()
+		}
 	}
 	if len(items) == 0 {
-		return directGlyphRun{clip: resultClip, textRun: textRun}, true, nil
+		return directGlyphRun{clip: resultClip, clipRect: resultClipRect, hasClipRect: hasClipRect, textRun: textRun}, true, nil
 	}
 	asc := max(float64(ascent)*unit, size)
 	desc := max(float64(descent)*unit, size*0.5)
@@ -565,8 +574,10 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			Bounds:     bounds,
 			Outline:    directGlyphOutlineFunc(sfnt, prepared.digest, bold, r.glyphOutlines),
 		},
-		clip:    resultClip,
-		textRun: textRun,
+		clip:        resultClip,
+		clipRect:    resultClipRect,
+		hasClipRect: hasClipRect,
+		textRun:     textRun,
 	}, true, nil
 }
 

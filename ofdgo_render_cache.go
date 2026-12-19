@@ -15,7 +15,6 @@
 package ofdgo
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"image"
@@ -65,7 +64,9 @@ type Runtime struct {
 	used             atomic.Int64
 	limit            atomic.Int64
 	checked          atomic.Int64
-	order            list.List
+	orderHead        *cacheNode
+	orderTail        *cacheNode
+	orderLen         int
 	sharded          []shardedCacheHook
 }
 
@@ -113,14 +114,28 @@ type glyphOutlineBatchItem struct {
 	cost int
 }
 
-// cacheNode 保存共享缓存成本、唯一扣减标记、Clock访问位与弱引用淘汰操作
+// cacheNodeOwner 为全局淘汰节点提供零闭包弱存活探测与本地淘汰钩子
+type cacheNodeOwner interface {
+	nodeAlive() bool
+	nodeEvict()
+}
+
+// cacheNode 保存共享缓存成本、唯一扣减标记、Clock访问位与侵入式全局淘汰链表指针
 type cacheNode struct {
 	cost       int64
 	removed    atomic.Bool
 	referenced atomic.Bool
-	element    *list.Element
-	alive      func() bool
-	evict      func()
+	prev       *cacheNode
+	next       *cacheNode
+	inOrder    bool
+	owner      cacheNodeOwner
+}
+
+// renderCacheNode 将全局淘汰节点与弱引用缓存句柄合并为单次堆分配对象，消除双闭包与list.Element装箱
+type renderCacheNode[K comparable, V any] struct {
+	cacheNode
+	cache weak.Pointer[renderCache[K, V]]
+	entry weak.Pointer[renderCacheEntry[K, V]]
 }
 
 // renderCache 按估算字节数限制派生渲染数据，淘汰不修改源资源
@@ -128,8 +143,10 @@ type renderCache[K comparable, V any] struct {
 	mu          sync.RWMutex
 	runtime     *Runtime
 	limit, used int
-	entries     map[K]*list.Element
-	order       list.List
+	entries     map[K]*renderCacheEntry[K, V]
+	head        *renderCacheEntry[K, V]
+	tail        *renderCacheEntry[K, V]
+	count       int
 	loading     map[K]*renderCacheLoad[V]
 }
 
@@ -140,13 +157,15 @@ type renderCacheLoad[V any] struct {
 	err   error
 }
 
-// renderCacheEntry 保存缓存值、Clock访问位及内存成本
+// renderCacheEntry 保存缓存值、Clock访问位、内存成本及侵入式双向链表指针
 type renderCacheEntry[K comparable, V any] struct {
 	key        K
 	value      V
 	cost       int
 	node       *cacheNode
 	referenced atomic.Bool
+	prev       *renderCacheEntry[K, V]
+	next       *renderCacheEntry[K, V]
 }
 
 // imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
@@ -519,6 +538,56 @@ func (r *Runtime) trim(limit int64) {
 	}
 }
 
+// pushOrderFrontLocked 在持有Runtime锁时将节点插入全局侵入式淘汰链表头部
+// 入参: node 待插入节点
+func (r *Runtime) pushOrderFrontLocked(node *cacheNode) {
+	if node == nil || node.inOrder {
+		return
+	}
+	node.prev = nil
+	node.next = r.orderHead
+	if r.orderHead != nil {
+		r.orderHead.prev = node
+	} else {
+		r.orderTail = node
+	}
+	r.orderHead = node
+	node.inOrder = true
+	r.orderLen++
+}
+
+// removeOrderLocked 在持有Runtime锁时将节点从全局侵入式淘汰链表摘除
+// 入参: node 待摘除节点
+func (r *Runtime) removeOrderLocked(node *cacheNode) {
+	if node == nil || !node.inOrder {
+		return
+	}
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		r.orderHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		r.orderTail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+	node.inOrder = false
+	r.orderLen--
+}
+
+// moveOrderFrontLocked 在持有Runtime锁时将已在链表中的节点移至头部
+// 入参: node 目标节点
+func (r *Runtime) moveOrderFrontLocked(node *cacheNode) {
+	if node == nil || !node.inOrder || r.orderHead == node {
+		return
+	}
+	r.removeOrderLocked(node)
+	r.pushOrderFrontLocked(node)
+}
+
 // detachNodes 批量从全局淘汰链表移除已本地删除的节点
 // 入参: nodes 待移除节点切片
 func (r *Runtime) detachNodes(nodes []*cacheNode) {
@@ -527,9 +596,8 @@ func (r *Runtime) detachNodes(nodes []*cacheNode) {
 	}
 	r.mu.Lock()
 	for _, node := range nodes {
-		if node.element != nil {
-			r.order.Remove(node.element)
-			node.element = nil
+		if node != nil && node.inOrder {
+			r.removeOrderLocked(node)
 		}
 	}
 	r.mu.Unlock()
@@ -540,7 +608,7 @@ func (r *Runtime) detachNodes(nodes []*cacheNode) {
 // 返回: bool 是否成功弹出节点
 func (r *Runtime) evictOne(force bool) bool {
 	r.mu.Lock()
-	n := r.order.Len()
+	n := r.orderLen
 	if n == 0 {
 		r.mu.Unlock()
 		return r.evictShardedOne(force)
@@ -549,14 +617,12 @@ func (r *Runtime) evictOne(force bool) bool {
 	if !force {
 		limit := min(64, n)
 		for range limit {
-			item := r.order.Back()
-			if item == nil {
+			node := r.orderTail
+			if node == nil {
 				break
 			}
-			node := item.Value.(*cacheNode)
-			if node.removed.Load() || (node.alive != nil && !node.alive()) {
-				r.order.Remove(item)
-				node.element = nil
+			if node.removed.Load() || (node.owner != nil && !node.owner.nodeAlive()) {
+				r.removeOrderLocked(node)
 				if node.removed.CompareAndSwap(false, true) {
 					r.used.Add(-node.cost)
 				}
@@ -564,20 +630,17 @@ func (r *Runtime) evictOne(force bool) bool {
 				return true
 			}
 			if node.referenced.Swap(false) {
-				r.order.MoveToFront(item)
+				r.moveOrderFrontLocked(node)
 				continue
 			}
-			r.order.Remove(item)
-			node.element = nil
+			r.removeOrderLocked(node)
 			victim = node
 			break
 		}
 	}
 	if victim == nil {
-		if item := r.order.Back(); item != nil {
-			node := item.Value.(*cacheNode)
-			r.order.Remove(item)
-			node.element = nil
+		if node := r.orderTail; node != nil {
+			r.removeOrderLocked(node)
 			victim = node
 		}
 	}
@@ -587,35 +650,102 @@ func (r *Runtime) evictOne(force bool) bool {
 	}
 	if victim.removed.CompareAndSwap(false, true) {
 		r.used.Add(-victim.cost)
-		if victim.alive == nil || victim.alive() {
-			victim.evict()
+		if victim.owner != nil && victim.owner.nodeAlive() {
+			victim.owner.nodeEvict()
 		}
 	}
 	return true
 }
 
+// nodeAlive 判断弱引用的缓存实例及对应条目是否仍存活
+// 返回: bool 是否存活
+func (n *renderCacheNode[K, V]) nodeAlive() bool {
+	return n.cache.Value() != nil && n.entry.Value() != nil
+}
+
+// nodeEvict 在锁外安全淘汰仍匹配当前节点的本地缓存条目
+func (n *renderCacheNode[K, V]) nodeEvict() {
+	cache := n.cache.Value()
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	current := n.entry.Value()
+	if current == nil {
+		return
+	}
+	if cache.entries[current.key] != current || current.node != &n.cacheNode {
+		return
+	}
+	cache.used -= current.cost
+	cache.unlinkLocal(current)
+	delete(cache.entries, current.key)
+}
+
+// pushLocalFront 在持有本地锁时将条目插入本地侵入式链表头部
+// 入参: entry 待插入条目
+func (c *renderCache[K, V]) pushLocalFront(entry *renderCacheEntry[K, V]) {
+	entry.prev = nil
+	entry.next = c.head
+	if c.head != nil {
+		c.head.prev = entry
+	} else {
+		c.tail = entry
+	}
+	c.head = entry
+	c.count++
+}
+
+// unlinkLocal 在持有本地锁时将条目从本地侵入式链表摘除
+// 入参: entry 待摘除条目
+func (c *renderCache[K, V]) unlinkLocal(entry *renderCacheEntry[K, V]) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else {
+		c.head = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else {
+		c.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+	c.count--
+}
+
+// moveLocalFront 在持有本地锁时将条目移至本地链表头部
+// 入参: entry 目标条目
+func (c *renderCache[K, V]) moveLocalFront(entry *renderCacheEntry[K, V]) {
+	if c.head == entry {
+		return
+	}
+	c.unlinkLocal(entry)
+	c.pushLocalFront(entry)
+}
+
 // evictLocalVictim 在持有写锁时按Second-Chance Clock淘汰本地最冷条目并返回待摘除全局节点
 // 返回: *cacheNode 待从全局队列摘除的节点
 func (c *renderCache[K, V]) evictLocalVictim() *cacheNode {
-	n := c.order.Len()
+	n := c.count
 	if n == 0 {
 		return nil
 	}
 	limit := min(64, n)
 	for range limit {
-		item := c.order.Back()
-		if item == nil {
+		entry := c.tail
+		if entry == nil {
 			return nil
 		}
-		entry := item.Value.(*renderCacheEntry[K, V])
 		if entry.referenced.Swap(false) {
-			c.order.MoveToFront(item)
+			c.moveLocalFront(entry)
 			continue
 		}
-		return c.removeLocal(item)
+		return c.removeLocal(entry)
 	}
-	if item := c.order.Back(); item != nil {
-		return c.removeLocal(item)
+	if entry := c.tail; entry != nil {
+		return c.removeLocal(entry)
 	}
 	return nil
 }
@@ -623,31 +753,30 @@ func (c *renderCache[K, V]) evictLocalVictim() *cacheNode {
 // putLocked 在持有本地缓存锁时替换本地条目并按本地预算淘汰
 // 入参: key 缓存键, value 缓存值, cost 字节成本
 func (c *renderCache[K, V]) putLocked(key K, value V, cost int) {
-	if item := c.entries[key]; item != nil {
-		c.removeLocal(item)
+	if existing := c.entries[key]; existing != nil {
+		c.removeLocal(existing)
 	}
 	if cost <= 0 || cost > c.limit {
 		return
 	}
 	if c.entries == nil {
-		c.entries = make(map[K]*list.Element)
+		c.entries = make(map[K]*renderCacheEntry[K, V])
 	}
-	for cost > c.limit-c.used && c.order.Len() > 0 {
+	for cost > c.limit-c.used && c.count > 0 {
 		c.evictLocalVictim()
 	}
 	entry := &renderCacheEntry[K, V]{key: key, value: value, cost: cost}
-	item := c.order.PushFront(entry)
-	c.entries[key] = item
+	c.pushLocalFront(entry)
+	c.entries[key] = entry
 	c.used += cost
 }
 
 // removeLocal 删除本地条目并在未扣减时归还全局字节计数，需持有本地缓存锁
-// 入参: item 缓存条目
+// 入参: entry 缓存条目
 // 返回: *cacheNode 待从全局队列摘除的节点
-func (c *renderCache[K, V]) removeLocal(item *list.Element) *cacheNode {
-	entry := item.Value.(*renderCacheEntry[K, V])
+func (c *renderCache[K, V]) removeLocal(entry *renderCacheEntry[K, V]) *cacheNode {
 	c.used -= entry.cost
-	c.order.Remove(item)
+	c.unlinkLocal(entry)
 	delete(c.entries, entry.key)
 	if entry.node != nil && entry.node.removed.CompareAndSwap(false, true) {
 		c.runtime.used.Add(-entry.node.cost)
@@ -664,8 +793,8 @@ func (c *renderCache[K, V]) delete(key K) {
 	}
 	var detached *cacheNode
 	c.mu.Lock()
-	if item := c.entries[key]; item != nil {
-		detached = c.removeLocal(item)
+	if entry := c.entries[key]; entry != nil {
+		detached = c.removeLocal(entry)
 	}
 	c.mu.Unlock()
 	if c.runtime != nil && detached != nil {
@@ -680,8 +809,8 @@ func (c *renderCache[K, V]) clear() {
 	}
 	var detached []*cacheNode
 	c.mu.Lock()
-	for c.order.Len() != 0 {
-		if node := c.removeLocal(c.order.Back()); node != nil {
+	for c.tail != nil {
+		if node := c.removeLocal(c.tail); node != nil {
 			detached = append(detached, node)
 		}
 	}
@@ -696,8 +825,7 @@ func (c *renderCache[K, V]) clear() {
 // 返回: V 缓存值, bool 是否命中
 func (c *renderCache[K, V]) get(key K) (V, bool) {
 	c.mu.RLock()
-	if item := c.entries[key]; item != nil {
-		entry := item.Value.(*renderCacheEntry[K, V])
+	if entry := c.entries[key]; entry != nil {
 		if !entry.referenced.Load() {
 			entry.referenced.Store(true)
 		}
@@ -723,8 +851,8 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	var detached []*cacheNode
 	if cost <= 0 || cost > c.limit || r != nil && int64(cost) > r.limit.Load() {
 		c.mu.Lock()
-		if item := c.entries[key]; item != nil {
-			if node := c.removeLocal(item); node != nil {
+		if existing := c.entries[key]; existing != nil {
+			if node := c.removeLocal(existing); node != nil {
 				detached = append(detached, node)
 			}
 		}
@@ -739,67 +867,45 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	}
 	var added *cacheNode
 	c.mu.Lock()
-	if item := c.entries[key]; item != nil {
-		if node := c.removeLocal(item); node != nil {
+	if existing := c.entries[key]; existing != nil {
+		if node := c.removeLocal(existing); node != nil {
 			detached = append(detached, node)
 		}
 	}
 	if c.entries == nil {
-		c.entries = make(map[K]*list.Element)
+		c.entries = make(map[K]*renderCacheEntry[K, V])
 	}
-	for cost > c.limit-c.used && c.order.Len() > 0 {
+	for cost > c.limit-c.used && c.count > 0 {
 		if node := c.evictLocalVictim(); node != nil {
 			detached = append(detached, node)
 		}
 	}
 	entry := &renderCacheEntry[K, V]{key: key, value: value, cost: cost}
-	item := c.order.PushFront(entry)
-	c.entries[key] = item
+	c.pushLocalFront(entry)
+	c.entries[key] = entry
 	c.used += cost
 	if r != nil {
-		ref, entryRef := weak.Make(c), weak.Make(item)
-		var node *cacheNode
-		node = &cacheNode{
-			cost: int64(cost),
-			alive: func() bool {
-				return ref.Value() != nil && entryRef.Value() != nil
-			},
-			evict: func() {
-				cache := ref.Value()
-				if cache == nil {
-					return
-				}
-				cache.mu.Lock()
-				defer cache.mu.Unlock()
-				previous := entryRef.Value()
-				if previous == nil {
-					return
-				}
-				current := previous.Value.(*renderCacheEntry[K, V])
-				if cache.entries[current.key] != previous || current.node != node {
-					return
-				}
-				cache.used -= current.cost
-				cache.order.Remove(previous)
-				delete(cache.entries, current.key)
-			},
+		rcNode := &renderCacheNode[K, V]{
+			cacheNode: cacheNode{cost: int64(cost)},
+			cache:     weak.Make(c),
+			entry:     weak.Make(entry),
 		}
-		entry.node = node
+		rcNode.owner = rcNode
+		entry.node = &rcNode.cacheNode
 		r.used.Add(int64(cost))
-		added = node
+		added = &rcNode.cacheNode
 	}
 	c.mu.Unlock()
 	if r != nil {
 		if len(detached) != 0 || added != nil {
 			r.mu.Lock()
 			for _, node := range detached {
-				if node.element != nil {
-					r.order.Remove(node.element)
-					node.element = nil
+				if node != nil && node.inOrder {
+					r.removeOrderLocked(node)
 				}
 			}
 			if added != nil && !added.removed.Load() {
-				added.element = r.order.PushFront(added)
+				r.pushOrderFrontLocked(added)
 			}
 			r.mu.Unlock()
 		}
@@ -822,8 +928,7 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 			return zero, err
 		}
 		c.mu.RLock()
-		if item := c.entries[key]; item != nil {
-			entry := item.Value.(*renderCacheEntry[K, V])
+		if entry := c.entries[key]; entry != nil {
 			if !entry.referenced.Load() {
 				entry.referenced.Store(true)
 			}
@@ -836,8 +941,7 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 		}
 		c.mu.RUnlock()
 		c.mu.Lock()
-		if item := c.entries[key]; item != nil {
-			entry := item.Value.(*renderCacheEntry[K, V])
+		if entry := c.entries[key]; entry != nil {
 			if !entry.referenced.Load() {
 				entry.referenced.Store(true)
 			}

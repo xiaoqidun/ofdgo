@@ -827,9 +827,8 @@ func (c *PageTextCache) Len() int {
 func (c *PageTextCache) Range(visit func(int, *PageText) bool) {
 	c.cache.mu.RLock()
 	defer c.cache.mu.RUnlock()
-	for entry := c.cache.order.Back(); entry != nil; entry = entry.Prev() {
-		value := entry.Value.(*renderCacheEntry[int, *pageTextEntry])
-		if !visit(value.key, value.value.text) {
+	for entry := c.cache.tail; entry != nil; entry = entry.prev {
+		if !visit(entry.key, entry.value.text) {
 			return
 		}
 	}
@@ -862,7 +861,7 @@ func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, qu
 		}
 		cost := entry.text.MemorySize() + search.searchSize() + 128
 		c.cache.mu.Lock()
-		if current := c.cache.entries[index]; current != nil && current.Value.(*renderCacheEntry[int, *pageTextEntry]).value == entry && cost <= int64(c.cache.limit) {
+		if current := c.cache.entries[index]; current != nil && current.value == entry && cost <= int64(c.cache.limit) {
 			c.cache.putLocked(index, &pageTextEntry{text: entry.text, search: search}, int(cost))
 		}
 		c.cache.mu.Unlock()

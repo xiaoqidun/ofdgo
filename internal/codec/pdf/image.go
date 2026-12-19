@@ -16,16 +16,17 @@ package pdf
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/adler32"
 	"image"
 	"image/color"
 	"io"
 	"math"
 	"sync"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -33,12 +34,15 @@ import (
 // cmykStripTargetBytes 控制CMYK压缩TIFF单个Strip的目标未压缩字节数
 const cmykStripTargetBytes = 128 << 10
 
-// cmykZlibPool、cmykZlibReaderPool与emptyCMYKZlibStream分别复用CMYK TIFF zlib写入器、校验解压器及复位空流
-var (
-	cmykZlibPool        sync.Pool
-	cmykZlibReaderPool  sync.Pool
-	emptyCMYKZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
-)
+// cmykRowBufPool 复用CMYK TIFF行差分缓冲以减少大图重复分配
+var cmykRowBufPool sync.Pool
+
+// cmykZlibStreamWriter 基于gfxgo高速DEFLATE封装标准RFC 1950 zlib压缩流
+type cmykZlibStreamWriter struct {
+	dst   *bytes.Buffer
+	fw    *gfxgo.FlateWriter
+	adler uint32
+}
 
 // StencilImage 按当前填充色读取模板图像，不分配整幅彩色样本
 type StencilImage struct {
@@ -392,42 +396,15 @@ func tryDirectCMYKFlateTIFF(ctx context.Context, reader *pdfgo.Reader, source *p
 	return data, true, nil
 }
 
-// acquireCMYKZlibReader 从对象池借用并重置zlib解压器
-// 入参: src 源字节读取器
-// 返回: io.ReadCloser zlib解压器, error 流头错误
-func acquireCMYKZlibReader(src io.Reader) (io.ReadCloser, error) {
-	if v := cmykZlibReaderPool.Get(); v != nil {
-		zr := v.(io.ReadCloser)
-		if err := zr.(zlib.Resetter).Reset(src, nil); err != nil {
-			_ = zr.(zlib.Resetter).Reset(bytes.NewReader(emptyCMYKZlibStream), nil)
-			cmykZlibReaderPool.Put(zr)
-			return nil, err
-		}
-		return zr, nil
-	}
-	return zlib.NewReader(src)
-}
-
-// releaseCMYKZlibReader 解除源引用并将zlib解压器归还对象池
-// 入参: zr zlib解压器
-func releaseCMYKZlibReader(zr io.ReadCloser) {
-	if zr == nil {
-		return
-	}
-	if zr.(zlib.Resetter).Reset(bytes.NewReader(emptyCMYKZlibStream), nil) == nil {
-		cmykZlibReaderPool.Put(zr)
-	}
-}
-
 // verifyCMYKFlateStream 流式验证CMYK原始Flate解压总字节数与Adler-32校验和完整性
 // 入参: ctx 取消Context, raw 原始Deflate压缩数据, wantBytes 期望解压字节数
 // 返回: bool 压缩流是否完整无误
 func verifyCMYKFlateStream(ctx context.Context, raw []byte, wantBytes uint64) bool {
-	zr, err := acquireCMYKZlibReader(bytes.NewReader(raw))
+	zr, err := gfxgo.AcquireZlibReader(bytes.NewReader(raw))
 	if err != nil {
 		return false
 	}
-	defer releaseCMYKZlibReader(zr)
+	defer gfxgo.ReleaseZlibReader(zr)
 	var buf [32 << 10]byte
 	var total uint64
 	for {
@@ -624,26 +601,56 @@ func ImageProcessColorants(image *pdfgo.Image) ([4]bool, bool, error) {
 	return mask, mask != ([4]bool{}), nil
 }
 
-// acquireCMYKZlib 从对象池获取复用默认压缩级别的zlib写入器
+// acquireCMYKZlib 从gfxgo全局强热池借用高速DEFLATE并初始化RFC 1950 zlib流写入器
 // 入参: dst 输出缓冲
-// 返回: *zlib.Writer 压缩写入器
-func acquireCMYKZlib(dst *bytes.Buffer) *zlib.Writer {
-	if cached := cmykZlibPool.Get(); cached != nil {
-		w := cached.(*zlib.Writer)
-		w.Reset(dst)
-		return w
+// 返回: *cmykZlibStreamWriter 压缩写入器
+func acquireCMYKZlib(dst *bytes.Buffer) *cmykZlibStreamWriter {
+	return &cmykZlibStreamWriter{
+		dst:   dst,
+		fw:    gfxgo.AcquireFlateWriter(dst, 6),
+		adler: 1,
 	}
-	return zlib.NewWriter(dst)
 }
 
-// releaseCMYKZlib 重置并归还zlib写入器至对象池
+// releaseCMYKZlib 归还底层gfxgo高速DEFLATE压缩器
 // 入参: w 待归还压缩写入器
-func releaseCMYKZlib(w *zlib.Writer) {
-	if w == nil {
+func releaseCMYKZlib(w *cmykZlibStreamWriter) {
+	if w == nil || w.fw == nil {
 		return
 	}
-	w.Reset(io.Discard)
-	cmykZlibPool.Put(w)
+	gfxgo.ReleaseFlateWriter(w.fw)
+	w.fw = nil
+	w.dst = nil
+}
+
+// updateAdler32 增量更新RFC 1950 Adler-32校验和
+// 入参: s 当前校验状态, p 新增数据切片
+// 返回: uint32 更新后的校验状态
+func updateAdler32(s uint32, p []byte) uint32 {
+	if len(p) == 0 {
+		return s
+	}
+	if s == 1 {
+		return adler32.Checksum(p)
+	}
+	const mod = 65521
+	s1 := s & 0xffff
+	s2 := s >> 16
+	for len(p) > 0 {
+		var chunk []byte
+		if len(p) > 5552 {
+			chunk, p = p[:5552], p[5552:]
+		} else {
+			chunk, p = p, nil
+		}
+		for _, b := range chunk {
+			s1 += uint32(b)
+			s2 += s1
+		}
+		s1 %= mod
+		s2 %= mod
+	}
+	return s2<<16 | s1
 }
 
 // encodeCMYKTIFFPixels 默认启用Tag 317=2水平差分与多Strip压缩编码CMYK无损TIFF，预留头部避免二次拷贝
@@ -675,11 +682,29 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 		return nil, false, err
 	}
 	headerLen := int(layout.dataOffset)
-	estSize := headerLen + min(width*height*pixelBytes/2+stripCount*64, 4<<20)
+	estSize := headerLen + min(width*height*pixelBytes/2+stripCount*64, 32<<20)
 	buf := bytes.NewBuffer(make([]byte, headerLen, estSize))
 	stripOffsets := make([]uint32, stripCount)
 	stripCounts := make([]uint32, stripCount)
-	row := make([]byte, width*pixelBytes)
+	rowBytes := width * pixelBytes
+	var row []byte
+	var rowPtr *[]byte
+	if rowBytes <= 1<<20 {
+		if pooled, ok := cmykRowBufPool.Get().(*[]byte); ok && cap(*pooled) >= rowBytes {
+			rowPtr = pooled
+			row = (*pooled)[:rowBytes]
+		}
+	}
+	if row == nil {
+		row = make([]byte, rowBytes)
+		if rowBytes <= 1<<20 {
+			tmp := row
+			rowPtr = &tmp
+		}
+	}
+	if rowPtr != nil {
+		defer cmykRowBufPool.Put(rowPtr)
+	}
 	var rowRaw8 []byte
 	var rowRaw16 []uint16
 	if !hasCMYK8 && eightBit {
@@ -691,7 +716,6 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 	writer := acquireCMYKZlib(buf)
 	defer releaseCMYKZlib(writer)
 	bounds := components.Rect
-	rowBytes := width * pixelBytes
 	for s := range stripCount {
 		yStart := s * rowsPerStrip
 		yEnd := min(height, yStart+rowsPerStrip)
@@ -889,4 +913,34 @@ func (s *NativeImage) NRGBA64At(x, y int) color.NRGBA64 {
 	values, alpha := s.Source.ValuesAt(x, y)
 	rgb, _ := OutputColor(s.Space, values)
 	return color.NRGBA64{R: uint16(math.Round(rgb[0] * 65535)), G: uint16(math.Round(rgb[1] * 65535)), B: uint16(math.Round(rgb[2] * 65535)), A: uint16(math.Round(alpha * 65535))}
+}
+
+// Reset 重置zlib流并写入标准两字节默认压缩头
+// 入参: dst 目标输出缓冲
+func (w *cmykZlibStreamWriter) Reset(dst *bytes.Buffer) {
+	w.dst = dst
+	w.adler = 1
+	dst.WriteByte(0x78)
+	dst.WriteByte(0x9c)
+	w.fw.Reset(dst)
+}
+
+// Write 压缩字节并增量更新Adler-32校验和
+// 入参: p 输入像素行
+// 返回: int 写入字节数, error 压缩错误
+func (w *cmykZlibStreamWriter) Write(p []byte) (int, error) {
+	w.adler = updateAdler32(w.adler, p)
+	return w.fw.Write(p)
+}
+
+// Close 结束DEFLATE块并追加四字节大端Adler-32尾校验
+// 返回: error 冲刷错误
+func (w *cmykZlibStreamWriter) Close() error {
+	if err := w.fw.Close(); err != nil {
+		return err
+	}
+	var tail [4]byte
+	binary.BigEndian.PutUint32(tail[:], w.adler)
+	_, err := w.dst.Write(tail[:])
+	return err
 }

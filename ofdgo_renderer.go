@@ -50,6 +50,10 @@ type Renderer struct {
 	OnPageText            func(*PageContent, *PageText)
 	OnExportProgress      func(completed, total int) error
 	drawParams            map[string]*DrawParam
+	resolvedDrawParams    map[string]*DrawParam
+	resolvedDPDocIdx      *resourceIndex[*DrawParam]
+	resolvedDPDocLen      int
+	resolvedDPScopeLen    int
 	compositeGraphicUnits map[string]*CompositeGraphicUnit
 	hasBaseScope          bool
 	scopedDrawParams      map[string]*DrawParam
@@ -877,6 +881,10 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	}
 	r.reader = reader
 	_, r.drawParams = reader.currentDrawParams()
+	r.resolvedDrawParams = nil
+	r.resolvedDPDocIdx = nil
+	r.resolvedDPDocLen = 0
+	r.resolvedDPScopeLen = 0
 	_, r.compositeGraphicUnits = reader.currentComposites()
 	r.hasBaseScope = false
 	r.scopedDrawParams = nil
@@ -925,6 +933,10 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	r.reader = reader
 	r.syncBoundSnapshot(reader)
 	_, r.drawParams = reader.currentDrawParams()
+	r.resolvedDrawParams = nil
+	r.resolvedDPDocIdx = nil
+	r.resolvedDPDocLen = 0
+	r.resolvedDPScopeLen = 0
 	_, r.compositeGraphicUnits = reader.currentComposites()
 	r.hasBaseScope = false
 	r.scopedDrawParams = nil
@@ -996,9 +1008,11 @@ func (r *Renderer) ResolvedDrawParam(id string) (*DrawParam, bool) {
 				if r.scopedDrawParams == nil || len(r.scopedDrawParams) == 0 && len(dpCache) != 0 {
 					r.scopedDrawParams = dpCache
 					r.drawParams = r.mergeScopedDrawParams(r.scopedDrawParams, r.pageResources)
+					r.resolvedDrawParams = nil
 				}
 			} else if r.drawParams == nil || len(r.drawParams) == 0 && len(dpCache) != 0 {
 				r.drawParams = dpCache
+				r.resolvedDrawParams = nil
 			}
 		}
 	}
@@ -1057,6 +1071,10 @@ func (r *Renderer) bindPageResources(page *PageContent) func() {
 func (r *Renderer) bindParsedResources(res []*parsedRes) func() {
 	prevRes := r.pageResources
 	prevDrawParams := r.drawParams
+	prevResolvedDP := r.resolvedDrawParams
+	prevResolvedDocIdx := r.resolvedDPDocIdx
+	prevResolvedDocLen := r.resolvedDPDocLen
+	prevResolvedScopeLen := r.resolvedDPScopeLen
 	prevComposites := r.compositeGraphicUnits
 	prevHasBase := r.hasBaseScope
 	prevBaseDP := r.scopedDrawParams
@@ -1068,10 +1086,15 @@ func (r *Renderer) bindParsedResources(res []*parsedRes) func() {
 	}
 	r.pageResources = res
 	r.drawParams = r.mergeScopedDrawParams(r.scopedDrawParams, res)
+	r.resolvedDrawParams = nil
 	r.compositeGraphicUnits = r.mergeScopedComposites(r.scopedComposites, res)
 	return func() {
 		r.pageResources = prevRes
 		r.drawParams = prevDrawParams
+		r.resolvedDrawParams = prevResolvedDP
+		r.resolvedDPDocIdx = prevResolvedDocIdx
+		r.resolvedDPDocLen = prevResolvedDocLen
+		r.resolvedDPScopeLen = prevResolvedScopeLen
 		r.compositeGraphicUnits = prevComposites
 		r.hasBaseScope = prevHasBase
 		r.scopedDrawParams = prevBaseDP
@@ -1405,23 +1428,88 @@ func (r *Renderer) rawDrawParam(id string) *DrawParam {
 	return nil
 }
 
-// getDrawParam 解析绘制参数继承链，按实际资源识别循环引用
+// getDrawParam 解析绘制参数继承链，无Relative时零分配直返，继承链走栈上判环与页级作用域缓存
 // 入参: id 参数标识, visited 已访问资源
 // 返回: *DrawParam 绘制参数
 func (r *Renderer) getDrawParam(id string, visited map[*DrawParam]bool) *DrawParam {
 	dp := r.rawDrawParam(id)
-	if dp == nil || visited[dp] {
+	if dp == nil {
 		return nil
 	}
-	if visited == nil {
-		visited = make(map[*DrawParam]bool)
-	}
-	visited[dp] = true
-	if dp.Relative != "" {
-		base := r.getDrawParam(dp.Relative, visited)
-		if base != nil {
+	if visited != nil {
+		if visited[dp] {
+			return nil
+		}
+		if dp.Relative == "" {
+			return dp
+		}
+		visited[dp] = true
+		if base := r.getDrawParam(dp.Relative, visited); base != nil {
 			return mergeDrawParam(*base, dp)
 		}
+		return dp
+	}
+	if dp.Relative == "" {
+		return dp
+	}
+	if r.reader == nil || r.reader.ofd == nil {
+		var stackBuf [8]*DrawParam
+		stackBuf[0] = dp
+		return r.resolveDrawParamChain(dp, stackBuf[:1], nil)
+	}
+	docIdx, docCache := r.reader.currentDrawParams()
+	docLen := len(docCache)
+	scopeLen := len(r.drawParams)
+	if r.resolvedDrawParams != nil && r.resolvedDPDocIdx == docIdx && r.resolvedDPDocLen == docLen && r.resolvedDPScopeLen == scopeLen {
+		if cached, ok := r.resolvedDrawParams[id]; ok {
+			return cached
+		}
+	} else {
+		r.resolvedDrawParams = make(map[string]*DrawParam, 8)
+		r.resolvedDPDocIdx = docIdx
+		r.resolvedDPDocLen = docLen
+		r.resolvedDPScopeLen = scopeLen
+	}
+	var stackBuf [8]*DrawParam
+	stackBuf[0] = dp
+	resolved := r.resolveDrawParamChain(dp, stackBuf[:1], nil)
+	r.resolvedDrawParams[id] = resolved
+	return resolved
+}
+
+// resolveDrawParamChain 使用栈上固定数组判环展平绘制参数继承链，超深继承时回退映射
+// 入参: dp 当前绘制参数, stack 已访问栈切片, overflow 超长链判环映射
+// 返回: *DrawParam 展平后的绘制参数
+func (r *Renderer) resolveDrawParamChain(dp *DrawParam, stack []*DrawParam, overflow map[*DrawParam]bool) *DrawParam {
+	if dp.Relative == "" {
+		return dp
+	}
+	next := r.rawDrawParam(dp.Relative)
+	if next == nil {
+		return dp
+	}
+	for _, seen := range stack {
+		if seen == next {
+			return dp
+		}
+	}
+	if overflow != nil && overflow[next] {
+		return dp
+	}
+	if next.Relative == "" {
+		return mergeDrawParam(*next, dp)
+	}
+	if len(stack) < cap(stack) {
+		stack = append(stack, next)
+	} else {
+		if overflow == nil {
+			overflow = make(map[*DrawParam]bool, 8)
+		}
+		overflow[next] = true
+	}
+	base := r.resolveDrawParamChain(next, stack, overflow)
+	if base != nil {
+		return mergeDrawParam(*base, dp)
 	}
 	return dp
 }

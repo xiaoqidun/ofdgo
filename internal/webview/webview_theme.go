@@ -122,10 +122,13 @@ func stripWASMPreload(data []byte) []byte {
 // themeIndex 在页面首次绘制前移除浏览器WASM预加载并注入当前外观主题、材质属性与宿主深浅色初始标记
 // 返回: []byte 页面内容, error 资源读取错误
 func (h *host) themeIndex() ([]byte, error) {
-	data, err := webuiassets.NativeFS.ReadFile("index.html")
-	if err != nil {
-		return nil, err
-	}
+	data, _, err := h.themeIndexWithETag()
+	return data, err
+}
+
+// themeIndexWithETag 获取并按主题、材质与宿主深浅色状态缓存渲染后的首页字节与强ETag
+// 返回: []byte 页面内容, string 强ETag, error 资源读取错误
+func (h *host) themeIndexWithETag() ([]byte, string, error) {
 	h.configMu.Lock()
 	theme, material := h.config.Appearance.Theme, h.config.Appearance.Material
 	hostDark, ready := h.systemDark, h.systemDarkReady
@@ -154,6 +157,18 @@ func (h *host) themeIndex() ([]byte, error) {
 	default:
 		material = string(guigo.WindowSolid)
 	}
+	cacheKey := theme + "|" + material + "|" + strconv.FormatBool(hostDark)
+	h.configMu.Lock()
+	if h.themeIndexKey == cacheKey && len(h.themeIndexData) > 0 {
+		cachedData, cachedETag := h.themeIndexData, h.themeIndexETag
+		h.configMu.Unlock()
+		return cachedData, cachedETag, nil
+	}
+	h.configMu.Unlock()
+	data, err := webuiassets.NativeFS.ReadFile("index.html")
+	if err != nil {
+		return nil, "", err
+	}
 	effectiveTheme := "light"
 	if resolveThemeDarkWithSystem(theme, hostDark) {
 		effectiveTheme = "dark"
@@ -172,7 +187,14 @@ func (h *host) themeIndex() ([]byte, error) {
 	data = stripWASMPreload(data)
 	themeScript := []byte(`<script src="./ofdgo_theme.js"></script>`)
 	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
-	return bytes.Replace(data, themeScript, inject, 1), nil
+	rendered := bytes.Replace(data, themeScript, inject, 1)
+	etag := contentETag(rendered)
+	h.configMu.Lock()
+	h.themeIndexKey = cacheKey
+	h.themeIndexData = rendered
+	h.themeIndexETag = etag
+	h.configMu.Unlock()
+	return rendered, etag, nil
 }
 
 // handleSystemThemeChanged 响应操作系统深浅色变化，同步更新宿主标题栏配色与背景色并推送事件至前端

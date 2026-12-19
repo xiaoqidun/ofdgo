@@ -247,13 +247,20 @@ type glyphGeometry struct{ path GeometryPath }
 // sfntResourceMetrics 隔离资源解析器的度量实现
 type sfntResourceMetrics struct{ *basefont.SFNT }
 
+// fontShapeState 保存单次并发塑形独占的字体视图、HarfBuzz引擎与复写缓冲，避免并发共享Face缓存竞态
+type fontShapeState struct {
+	face *typefont.Face
+	font *harfbuzz.Font
+	buf  *harfbuzz.Buffer
+}
+
 // fontShaper 使用字体度量和原始数据提供可配置塑形，不依赖绘图后端
 type fontShaper struct {
 	metrics     FontMetrics
-	shapeMu     sync.Mutex
-	shapeFont   *harfbuzz.Font
-	shapeFace   *typefont.Face
-	shapeBuffer *harfbuzz.Buffer
+	shapeOnce   sync.Once
+	shapeOTFont *typefont.Font
+	shapeErr    error
+	shapePool   sync.Pool
 }
 
 // shapingFace 固定双向排版的字体来源，不隐式替换字体
@@ -789,6 +796,40 @@ func (f sfntFontMetrics) cachedGlyphBounds(glyph uint16, size float64) (Box, boo
 	}
 }
 
+// fastGlyphBounds 快速获取字形保守边界，优先读原子缓存，TrueType直读glyf头，CFF按需缓存精确边界
+// 入参: glyph 字形编号, size 字号，单位为毫米
+// 返回: Box 字形边界, bool 是否成功获取
+func (f sfntFontMetrics) fastGlyphBounds(glyph uint16, size float64) (Box, bool) {
+	if cached, ok := f.cachedGlyphBounds(glyph, size); ok {
+		return cached, true
+	}
+	if !rasterPositive(size) || glyph >= f.NumGlyphs() {
+		return Box{}, false
+	}
+	if f.IsTrueType {
+		xMin, yMin, xMax, yMax, empty, ok := f.outlines.FastGlyphBounds(glyph)
+		if !ok {
+			return Box{}, false
+		}
+		if empty {
+			return Box{}, true
+		}
+		scale := size / float64(f.UnitsPerEm())
+		pad := 2 * scale
+		return Box{
+			X: float64(xMin)*scale - pad,
+			Y: -float64(yMax)*scale - pad,
+			W: float64(xMax-xMin)*scale + 2*pad,
+			H: float64(yMax-yMin)*scale + 2*pad,
+		}, true
+	}
+	box, err := f.GlyphBounds(glyph, size)
+	if err != nil {
+		return Box{}, false
+	}
+	return box, true
+}
+
 // GlyphBounds 返回字形轮廓的精确边界，按无量纲数组索引缓存消除锁争用与满表清空
 // 入参: glyph 字形编号, size 字号，单位为毫米
 // 返回: Box 字形边界, error 字形解析错误
@@ -1133,27 +1174,29 @@ func (f *fontShaper) shapeTextRun(runes []rune, start, end int, size float64, op
 	if start == end {
 		return nil, nil
 	}
-	f.shapeMu.Lock()
-	defer f.shapeMu.Unlock()
-	if f.shapeFont == nil {
+	f.shapeOnce.Do(func() {
 		face, err := typefont.ParseTTF(bytes.NewReader(f.metrics.Write()))
 		if err != nil {
-			return nil, fmt.Errorf("shaping font: %w", err)
+			f.shapeErr = fmt.Errorf("shaping font: %w", err)
+			return
 		}
-		f.shapeFont = harfbuzz.NewFont(face)
-		f.shapeFace = face
-		f.shapeBuffer = harfbuzz.NewBuffer()
+		f.shapeOTFont = face.Font
+		f.shapePool.Put(&fontShapeState{face: face, font: harfbuzz.NewFont(face), buf: harfbuzz.NewBuffer()})
+	})
+	if f.shapeErr != nil {
+		return nil, f.shapeErr
 	}
+	state := f.acquireShapeState()
+	defer f.releaseShapeState(state)
 	if options.Bidi {
-		return f.shapeBidiText(runes, size, props, features)
+		return f.shapeBidiText(state.face, runes, size, props, features)
 	}
-	buffer := f.shapeBuffer
+	buffer := state.buf
 	buffer.Clear()
-	defer f.releaseShapeBuffer()
 	buffer.Props = props
 	buffer.AddRunes(runes, start, end-start)
 	buffer.GuessSegmentProperties()
-	buffer.Shape(f.shapeFont, features)
+	buffer.Shape(state.font, features)
 	unit := size / float64(f.metrics.UnitsPerEm())
 	result := make([]ShapedGlyph, len(buffer.Info))
 	var x, y float64
@@ -1183,21 +1226,35 @@ func (f *fontShaper) shapeTextRun(runes []rune, start, end int, size float64, op
 	return result, nil
 }
 
-// releaseShapeBuffer 释放原文上下文和超限缓冲，普通文本继续复用已有容量
-func (f *fontShaper) releaseShapeBuffer() {
-	buffer := f.shapeBuffer
-	if cap(buffer.Info) > fontShapingBufferLimit || cap(buffer.Pos) > fontShapingBufferLimit {
-		f.shapeBuffer = harfbuzz.NewBuffer()
+// acquireShapeState 从字体实例池借出独占塑形状态，池空时基于只读字库创建新视图
+// 返回: *fontShapeState 独占塑形状态
+func (f *fontShaper) acquireShapeState() *fontShapeState {
+	if state, ok := f.shapePool.Get().(*fontShapeState); ok && state != nil {
+		return state
+	}
+	face := typefont.NewFace(f.shapeOTFont)
+	return &fontShapeState{face: face, font: harfbuzz.NewFont(face), buf: harfbuzz.NewBuffer()}
+}
+
+// releaseShapeState 清理原文上下文并归还独占塑形状态到字体实例池
+// 入参: state 待归还塑形状态
+func (f *fontShaper) releaseShapeState(state *fontShapeState) {
+	if state == nil {
 		return
 	}
-	buffer.Clear()
-	buffer.AddRunes(nil, 0, 0)
+	if state.buf == nil || cap(state.buf.Info) > fontShapingBufferLimit || cap(state.buf.Pos) > fontShapingBufferLimit {
+		state.buf = harfbuzz.NewBuffer()
+	} else {
+		state.buf.Clear()
+		state.buf.AddRunes(nil, 0, 0)
+	}
+	f.shapePool.Put(state)
 }
 
 // shapeBidiText 使用现有分段和行排列引擎生成单行双向字形
-// 入参: runes 原文, size 毫米字号, props 段落属性, features 字体特性
+// 入参: face 独占字体视图, runes 原文, size 毫米字号, props 段落属性, features 字体特性
 // 返回: []ShapedGlyph 字形, error 错误信息
-func (f *fontShaper) shapeBidiText(runes []rune, size float64, props harfbuzz.SegmentProperties, features []harfbuzz.Feature) ([]ShapedGlyph, error) {
+func (f *fontShaper) shapeBidiText(face *typefont.Face, runes []rune, size float64, props harfbuzz.SegmentProperties, features []harfbuzz.Feature) ([]ShapedGlyph, error) {
 	if len(runes) == 0 {
 		return nil, nil
 	}
@@ -1205,7 +1262,7 @@ func (f *fontShaper) shapeBidiText(runes []rune, size float64, props harfbuzz.Se
 	if props.Direction == harfbuzz.RightToLeft {
 		direction = di.DirectionRTL
 	}
-	input := shaping.Input{Text: runes, RunEnd: len(runes), Direction: direction, Face: f.shapeFace, Size: fixed.I(int(f.metrics.UnitsPerEm())), Script: props.Script, Language: props.Language}
+	input := shaping.Input{Text: runes, RunEnd: len(runes), Direction: direction, Face: face, Size: fixed.I(int(f.metrics.UnitsPerEm())), Script: props.Script, Language: props.Language}
 	for _, feature := range features {
 		input.FontFeatures = append(input.FontFeatures, shaping.FontFeature{Tag: feature.Tag, Value: feature.Value})
 	}
@@ -1214,7 +1271,7 @@ func (f *fontShaper) shapeBidiText(runes []rune, size float64, props harfbuzz.Se
 	var wrapper shaping.LineWrapper
 	var runs []shaping.Output
 	var advance int64
-	for _, part := range segmenter.Split(input, shapingFace{f.shapeFace}) {
+	for _, part := range segmenter.Split(input, shapingFace{face}) {
 		if props.Script != 0 {
 			part.Script = props.Script
 		}

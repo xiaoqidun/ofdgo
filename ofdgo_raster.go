@@ -426,6 +426,9 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 	}
 	bounds := img.Bounds()
 	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
+	if _, ok := rawKey.(interface{ Packed1Bit() ([]byte, int, bool) }); ok {
+		pxBytes = int64((bounds.Dx()+7)/8) * int64(bounds.Dy())
+	}
 	canCache := state.surfaceCache != nil && ptrKey && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
 	var useSharedCache bool
 	if state.batchExport {

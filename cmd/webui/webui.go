@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,9 +226,10 @@ func (s *assetServer) load() {
 	})
 }
 
-// precompress 后台预压缩Brotli缓存
+// precompress 后台并行预压缩小资产并随后预压缩大资产Brotli缓存
 func (s *assetServer) precompress() {
 	s.load()
+	var small []*staticAsset
 	var large []*staticAsset
 	for _, asset := range s.assets {
 		if !asset.compressible {
@@ -237,7 +239,26 @@ func (s *assetServer) precompress() {
 			large = append(large, asset)
 			continue
 		}
-		asset.compress("br")
+		small = append(small, asset)
+	}
+	if len(small) > 0 {
+		workers := min(len(small), max(1, runtime.GOMAXPROCS(0)))
+		jobs := make(chan *staticAsset, len(small))
+		for _, asset := range small {
+			jobs <- asset
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for asset := range jobs {
+					asset.compress("br")
+				}
+			}()
+		}
+		wg.Wait()
 	}
 	for _, asset := range large {
 		asset.compress("br")

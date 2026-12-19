@@ -18,7 +18,6 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/xml"
@@ -36,6 +35,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -149,7 +149,7 @@ type editorSourcePage struct {
 
 // editorMaxIDScanner 复用工作协程的解压器与读缓冲以加速包内XML标识扫描
 type editorMaxIDScanner struct {
-	flate io.ReadCloser
+	flate *gfxgo.FlateReader
 	buf   bytes.Buffer
 }
 
@@ -1198,10 +1198,10 @@ func (e *Editor) FontData(id string) ([]byte, error) {
 	return sfnt.Write(), nil
 }
 
-// close 释放复用的解压器资源
+// close 归还复用的高速解压器至全局池
 func (s *editorMaxIDScanner) close() {
 	if s.flate != nil {
-		_ = s.flate.Close()
+		gfxgo.ReleaseFlateReader(s.flate)
 		s.flate = nil
 	}
 }
@@ -1223,9 +1223,9 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 			var src io.Reader = raw
 			if zf.Method == zip.Deflate {
 				if s.flate == nil {
-					s.flate = flate.NewReader(raw)
+					s.flate = gfxgo.AcquireFlateReader(raw)
 				} else {
-					_ = s.flate.(flate.Resetter).Reset(raw, nil)
+					_ = s.flate.Reset(raw, nil)
 				}
 				src = s.flate
 			}
@@ -1330,9 +1330,9 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 			var src io.Reader = raw
 			if zf.Method == zip.Deflate {
 				if s.flate == nil {
-					s.flate = flate.NewReader(raw)
+					s.flate = gfxgo.AcquireFlateReader(raw)
 				} else {
-					_ = s.flate.(flate.Resetter).Reset(raw, nil)
+					_ = s.flate.Reset(raw, nil)
 				}
 				src = s.flate
 			}

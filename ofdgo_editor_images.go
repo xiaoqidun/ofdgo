@@ -16,7 +16,6 @@ package ofdgo
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -26,6 +25,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
 	"github.com/xiaoqidun/jxlgo"
 	"github.com/xiaoqidun/jxrgo"
@@ -35,9 +35,6 @@ import (
 
 // pngBinaryProbeLimit 限制黑白检查读取的压缩数据与块头总量
 const pngBinaryProbeLimit = 4 << 20
-
-// pngBinaryZlibPool 复用PNG黑白探测所需的zlib解压器，避免频繁分配32KB滑动窗口
-var pngBinaryZlibPool sync.Pool
 
 // ImagePageSource 图片页面来源，按列表顺序逐张读取，每张图片处理完成后不再引用返回数据
 // Read不可重入修改编辑器，取消时应返回Context错误
@@ -1318,23 +1315,11 @@ func pngNonBinaryImage(ctx context.Context, data []byte) bool {
 		probe.data = probe.data[int(length):]
 		probe.remaining -= int(length)
 	}
-	var stream io.ReadCloser
-	if pooled := pngBinaryZlibPool.Get(); pooled != nil {
-		if resetter, ok := pooled.(zlib.Resetter); ok && resetter.Reset(&probe, nil) == nil {
-			stream = pooled.(io.ReadCloser)
-		}
+	stream, err := gfxgo.AcquireZlibReader(&probe)
+	if err != nil {
+		return false
 	}
-	if stream == nil {
-		var err error
-		stream, err = zlib.NewReader(&probe)
-		if err != nil {
-			return false
-		}
-	}
-	defer func() {
-		_ = stream.Close()
-		pngBinaryZlibPool.Put(stream)
-	}()
+	defer gfxgo.ReleaseZlibReader(stream)
 	row := make([]byte, int(size)+1)
 	previous := make([]byte, int(size))
 	rows := min(int64(height), 64, (1<<20)/int64(len(row)))

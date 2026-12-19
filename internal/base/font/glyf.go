@@ -231,6 +231,40 @@ func (f *Outliner) EmptyGlyph(glyph uint16) (bool, error) {
 	return int16(binary.BigEndian.Uint16(data[0:2])) == 0, nil
 }
 
+// FastGlyphBounds 直接从TrueType glyf十字节头读取未缩放设计边界，空字形返回empty为真
+// 入参: glyph 字形编号
+// 返回: int16 最小横坐标, int16 最小纵坐标, int16 最大横坐标, int16 最大纵坐标, bool 是否为空字形, bool 是否成功获取
+func (f *Outliner) FastGlyphBounds(glyph uint16) (int16, int16, int16, int16, bool, bool) {
+	if f == nil || f.Font == nil || !f.Font.IsTrueType {
+		return 0, 0, 0, 0, false, false
+	}
+	start, end, err := f.Font.trueTypeGlyphRange(glyph)
+	if err != nil {
+		return 0, 0, 0, 0, false, false
+	}
+	if start == end {
+		return 0, 0, 0, 0, true, true
+	}
+	if end-start < 10 {
+		return 0, 0, 0, 0, false, false
+	}
+	data, err := f.Font.trueTypeGlyphData(glyph)
+	if err != nil || len(data) < 10 {
+		return 0, 0, 0, 0, false, false
+	}
+	if int16(binary.BigEndian.Uint16(data[0:2])) == 0 {
+		return 0, 0, 0, 0, true, true
+	}
+	xMin := int16(binary.BigEndian.Uint16(data[2:4]))
+	yMin := int16(binary.BigEndian.Uint16(data[4:6]))
+	xMax := int16(binary.BigEndian.Uint16(data[6:8]))
+	yMax := int16(binary.BigEndian.Uint16(data[8:10]))
+	if xMin >= xMax || yMin >= yMax {
+		return 0, 0, 0, 0, false, false
+	}
+	return xMin, yMin, xMax, yMax, false, true
+}
+
 // Path 按字体设计坐标提取闭合轮廓，TrueType保留字形指令处理
 // 入参: path 路径接收器, glyph 字形编号, scale 字体单位缩放
 // 返回: error 字形解析错误

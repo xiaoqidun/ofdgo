@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
-	"compress/zlib"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -30,7 +29,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
@@ -42,9 +40,6 @@ const imageCacheLimit = 64 << 20
 
 // errPNGFastPathUnsupported 标记当前PNG含非8位、交错或色彩配置等需走标准解码回退的特性
 var errPNGFastPathUnsupported = errors.New("png fast surface decode unsupported")
-
-// pngZlibReaderPool 复用PNG快速表面解码的zlib解压器以降低堆分配
-var pngZlibReaderPool sync.Pool
 
 // pngIDATReader 零拷贝串联PNG多个IDAT块供zlib流式读取
 type pngIDATReader struct {
@@ -1285,24 +1280,13 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 		return nil, errPNGFastPathUnsupported
 	}
 	idatReader := pngIDATReader{chunks: idats}
-	var zr io.ReadCloser
-	var zErr error
-	if pooledReader := pngZlibReaderPool.Get(); pooledReader != nil {
-		if resetter, ok := pooledReader.(zlib.Resetter); ok && resetter.Reset(&idatReader, nil) == nil {
-			zr = pooledReader.(io.ReadCloser)
-		}
-	}
-	if zr == nil {
-		zr, zErr = zlib.NewReader(&idatReader)
-		if zErr != nil {
-			return nil, zErr
-		}
+	zr, zErr := gfxgo.AcquireZlibReader(&idatReader)
+	if zErr != nil {
+		return nil, zErr
 	}
 	putZlib := func() {
 		if zr != nil {
-			if resetter, ok := zr.(zlib.Resetter); ok && resetter.Reset(bytes.NewReader(emptyZlibStream), nil) == nil {
-				pngZlibReaderPool.Put(zr)
-			}
+			gfxgo.ReleaseZlibReader(zr)
 			zr = nil
 		}
 	}
@@ -1336,7 +1320,7 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 		}
 		if _, err := io.ReadFull(zr, cur); err != nil {
 			surf.Release()
-			_ = zr.Close()
+			putZlib()
 			return nil, err
 		}
 		ft := cur[0]
@@ -1465,7 +1449,7 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 				idx := int(row[x])
 				if idx >= palCount {
 					surf.Release()
-					_ = zr.Close()
+					putZlib()
 					return nil, fmt.Errorf("png palette index %d out of range", idx)
 				}
 				c := palPremul[idx]
@@ -1478,7 +1462,7 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 	var trailing [1]byte
 	if n, err := zr.Read(trailing[:]); err != io.EOF || n != 0 {
 		surf.Release()
-		_ = zr.Close()
+		putZlib()
 		if err == nil {
 			return nil, fmt.Errorf("unexpected trailing png data")
 		}
@@ -1486,6 +1470,7 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 	}
 	if err := zr.Close(); err != nil {
 		surf.Release()
+		putZlib()
 		return nil, err
 	}
 	putZlib()

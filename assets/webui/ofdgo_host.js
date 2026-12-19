@@ -4,10 +4,12 @@ const WRITE_CHUNK_BYTES = 4 * 1024 * 1024;
 const CANCEL_SLOT_COUNT = 256;
 const CANCELED_ID_TTL_MS = 60000;
 const SLOT_IDLE_TTL_MS = 45000;
+const SLOT_RECYCLE_POOL_LIMIT = 2;
 const SLOT_LINEAR_HARD_LIMIT = 1536 * 1024 * 1024;
 const TOTAL_LINEAR_HARD_LIMIT = 3072 * 1024 * 1024;
 const HEAP_EXCEED_STREAK_LIMIT = 3;
 const engineRuntimes = new Map();
+const idlePageWorkers = new Map();
 const utf8Decoder = new TextDecoder();
 const PAYLOAD_URL_FIELDS = [["textUrl", "text", false], ["annotationsUrl", "annotations", false], ["objectsUrl", "objects", true]];
 const SKIP_DECODE_FIELDS = new Set(["text", "runs", "searchMatches", "objects", "annotations", "links", "contours", "outlines", "structures", "glyphs", "positions", "points", "matrix", "boxes"]);
@@ -31,6 +33,11 @@ const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoDocumentNavigation", "ofdgoStructureObjects", "ofdgoStructureXML",
 	"ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoGetRichText", "ofdgoRichTextFonts",
 	"ofdgoFontFaces", "ofdgoFontFace", "ofdgoEditorFont", "ofdgoSVGFontData", "ofdgoPrintSide",
+	"ofdgoInvoices", "ofdgoInvoice", "ofdgoEditorInfo", "ofdgoImages",
+	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
+	"ofdgoStructureTargets", "ofdgoStyleResource", "ofdgoFontMenu",
+	"ofdgoListHeaderFooter", "ofdgoActionList", "ofdgoDocumentVersions",
+	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoOutputFormats", "ofdgoExportFormats",
 ]);
 const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
@@ -668,6 +675,10 @@ class BrowserWorker {
 		this.worker.onmessage = event => {
 			const msg = event.data;
 			if (this.closed || msg.type === "module") return;
+			if (!this.shared && msg.engineID && msg.engineID !== this.engineID) {
+				if (!msg.type) revokeResponseBlobImages(msg.data);
+				return;
+			}
 			if (!msg.type && msg.id != null) {
 				const key = requestKey(this, msg);
 				this.releaseCancelSlot(key);
@@ -812,9 +823,40 @@ class BrowserWorker {
 		engineScheduler.drain();
 	}
 
+	reopen(options = {}) {
+		if (this.closed || this.shared) return false;
+		const oldID = this.engineID;
+		this.requests.clear();
+		this.operations.clear();
+		this.canceledIDs.clear();
+		for (const slot of this.activeCancelSlots.values()) this.freeCancelSlots?.push(slot);
+		this.activeCancelSlots.clear();
+		this.onmessage = null;
+		this.onerror = null;
+		this.onmessageerror = null;
+		this.reclaim = null;
+		this.reservation = 0;
+		this.foreground = true;
+		this.pagesPaused = false;
+		this.engineID = `engine-${++engineSequence}`;
+		try {
+			if (oldID) this.worker.postMessage({ type: "close", engineID: oldID });
+			this.worker.postMessage({ type: "open", engineID: this.engineID, transient: !!options.page });
+			return true;
+		} catch {
+			this.terminate();
+			return false;
+		}
+	}
+
 	terminate() {
 		if (this.closed) return;
 		this.closed = true;
+		const pooled = idlePageWorkers.get(this);
+		if (pooled) {
+			clearTimeout(pooled.timer);
+			idlePageWorkers.delete(this);
+		}
 		if (engineRuntimes.get(this.url) === this) engineRuntimes.delete(this.url);
 		this.closingSessions.clear();
 		this.canceledIDs.clear();
@@ -822,6 +864,49 @@ class BrowserWorker {
 		this.worker.terminate();
 		engineScheduler.remove(this);
 	}
+}
+
+function acquireIdlePageWorker(url) {
+	const normalized = String(url || "./ofdgo_wasm.js");
+	for (const [worker, entry] of idlePageWorkers) {
+		if (worker.closed || entry.url !== normalized) continue;
+		clearTimeout(entry.timer);
+		idlePageWorkers.delete(worker);
+		if (worker.reopen({ page: true })) return worker;
+	}
+	return null;
+}
+
+function recyclePageWorker(worker) {
+	if (!worker || worker.closed || worker.shared || worker.batch || idlePageWorkers.has(worker)) return false;
+	if (worker.requests.size > 0 || worker.operations.size > 0) return false;
+	if (idlePageWorkers.size >= SLOT_RECYCLE_POOL_LIMIT) return false;
+	if (worker.linearMemory >= SLOT_LINEAR_HARD_LIMIT / 2 || engineScheduler?.nearLinearHardLimit(128 << 20)) return false;
+	const oldID = worker.engineID;
+	worker.engineID = null;
+	if (engineScheduler) {
+		engineScheduler.queue = engineScheduler.queue.filter(task => task.worker !== worker);
+	}
+	worker.requests.clear();
+	worker.operations.clear();
+	worker.canceledIDs.clear();
+	for (const slot of worker.activeCancelSlots.values()) worker.freeCancelSlots?.push(slot);
+	worker.activeCancelSlots.clear();
+	worker.onmessage = null;
+	worker.onerror = null;
+	worker.onmessageerror = null;
+	worker.reservation = 0;
+	worker.reclaim = () => worker.terminate();
+	try {
+		if (oldID) worker.worker.postMessage({ type: "close", engineID: oldID });
+	} catch {
+		worker.terminate();
+		return false;
+	}
+	const timer = setTimeout(() => worker.terminate(), SLOT_IDLE_TTL_MS);
+	idlePageWorkers.set(worker, { timer, url: worker.url });
+	engineScheduler?.drain();
+	return true;
 }
 
 class BrowserSession {
@@ -1091,7 +1176,7 @@ class BrowserEngine {
 		this.primary.postMessage({type:"source", file});
 		if (this.source) this.source.file = file;
 		if (this.pageSource) this.pageSource.file = file;
-		for (const slot of [...this.slots]) this.closeSlot(slot);
+		for (const slot of [...this.slots]) this.closeSlot(slot, undefined, true);
 	}
 
 	setForeground(foreground) {
@@ -1108,7 +1193,7 @@ class BrowserEngine {
 		for (const slot of this.slots) slot.worker.pausePages(this.pagesPaused);
 	}
 
-	invalidatePages() {
+	invalidatePages(recycle = !this.closed) {
 		this.cancelWarmupSlot();
 		this.revision++;
 		this.primaryPages.clear();
@@ -1120,18 +1205,19 @@ class BrowserEngine {
 		this.startupTime = 0;
 		this.primary.pageTime = 0;
 		this.primary.pageCount = 0;
-		for (const slot of [...this.slots]) this.closeSlot(slot);
+		for (const slot of [...this.slots]) this.closeSlot(slot, undefined, recycle && !this.closed);
 	}
 
-	closeSlot(slot, error = new DOMException("页面加载已取消", "AbortError")) {
+	closeSlot(slot, error = new DOMException("页面加载已取消", "AbortError"), recycle = false) {
 		if (!this.slots.delete(slot)) return;
 		this.clearSlotIdle(slot);
+		const wasBusy = Boolean(slot.active || slot.busy);
 		if (slot.active) {
 			clearTimeout(slot.active.timer);
 			slot.active.timer = 0;
 			slot.active = null;
 		}
-		slot.worker.terminate();
+		if (!recycle || wasBusy || !slot.readyDone || !recyclePageWorker(slot.worker)) slot.worker.terminate();
 		for (const [id, request] of this.fontRequests) if (request.worker === slot.worker) this.fontRequests.delete(id);
 		slot.rejectReady(error);
 		for (const pending of slot.pending.values()) pending.reject(error);
@@ -2240,7 +2326,8 @@ export function engineLimits() {
 
 export function createEngineWorker(options = {}) {
 	if (nativeHost) return nativeHost.worker();
-	if (options.page || options.batch) return new BrowserWorker(options);
+	if (options.page) return acquireIdlePageWorker(options.url) || new BrowserWorker(options);
+	if (options.batch) return new BrowserWorker(options);
 	if (options.primary) return new BrowserSession(options);
 	return new BrowserEngine(options);
 }
@@ -2427,5 +2514,6 @@ export async function aiStream(req, onLine, signal) {
 }
 
 function requestKey(worker, data) {
-	return worker.shared ? `${data.engineID}:${data.id}` : data.id;
+	const id = data.engineID || worker.engineID || "";
+	return id ? `${id}:${data.id}` : data.id;
 }

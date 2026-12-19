@@ -4926,6 +4926,13 @@ function splitMarkdownBlocks(raw) {
 	const text = String(raw || "").replace(/\r\n/g, "\n");
 	if (!text.trim()) return [];
 	const lines = text.split("\n");
+	const lineOffsets = new Int32Array(lines.length + 1);
+	let cursor = 0;
+	for (let idx = 0; idx < lines.length; idx++) {
+		lineOffsets[idx] = cursor;
+		cursor += lines[idx].length + 1;
+	}
+	lineOffsets[lines.length] = text.length;
 	const blocks = [];
 	const splitCells = row => row.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
 	const isTableDivider = row => /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(row.trim());
@@ -4943,14 +4950,15 @@ function splitMarkdownBlocks(raw) {
 				codeLines.push(lines[i]);
 				i++;
 			}
-			if (i < lines.length) i++;
+			const closed = i < lines.length;
+			if (closed) i++;
 			const content = codeLines.join("\n");
-			blocks.push({ key: `pre:${content}`, type: "pre", content });
+			blocks.push({ key: `pre:${content}`, type: "pre", content, endOffset: lineOffsets[i], closed });
 			continue;
 		}
 		if (/^[-*_]{3,}$/.test(trimmed)) {
-			blocks.push({ key: "hr", type: "hr" });
 			i++;
+			blocks.push({ key: "hr", type: "hr", endOffset: lineOffsets[i], closed: true });
 			continue;
 		}
 		if (trimmed.includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
@@ -4963,13 +4971,13 @@ function splitMarkdownBlocks(raw) {
 				rows.push(splitCells(lines[i]));
 				i++;
 			}
-			blocks.push({ key: `table:${rawLines.join("\n")}`, type: "table", headers, rows });
+			blocks.push({ key: `table:${rawLines.join("\n")}`, type: "table", headers, rows, endOffset: lineOffsets[i], closed: i < lines.length });
 			continue;
 		}
 		const heading = trimmed.match(/^#{1,4}\s+(.+)$/);
 		if (heading) {
-			blocks.push({ key: `h4:${heading[1]}`, type: "h4", text: heading[1] });
 			i++;
+			blocks.push({ key: `h4:${heading[1]}`, type: "h4", text: heading[1], endOffset: lineOffsets[i], closed: i < lines.length });
 			continue;
 		}
 		const ul = trimmed.match(/^[-*•]\s+(.+)$/);
@@ -4984,7 +4992,7 @@ function splitMarkdownBlocks(raw) {
 				items.push(m[1]);
 				i++;
 			}
-			blocks.push({ key: `${tag}:${items.join("\n")}`, type: tag, items });
+			blocks.push({ key: `${tag}:${items.join("\n")}`, type: tag, items, endOffset: lineOffsets[i], closed: i < lines.length });
 			continue;
 		}
 		const paraLines = [];
@@ -4995,10 +5003,11 @@ function splitMarkdownBlocks(raw) {
 			i++;
 		}
 		if (paraLines.length) {
-			blocks.push({ key: `p:${paraLines.join("\n")}`, type: "p", lines: paraLines });
+			blocks.push({ key: `p:${paraLines.join("\n")}`, type: "p", lines: paraLines, endOffset: lineOffsets[i], closed: i < lines.length });
 		} else {
-			blocks.push({ key: `p:${lines[i]}`, type: "p", lines: [lines[i]] });
+			const lineText = lines[i];
 			i++;
+			blocks.push({ key: `p:${lineText}`, type: "p", lines: [lineText], endOffset: lineOffsets[i], closed: i < lines.length });
 		}
 	}
 	return blocks;
@@ -5061,23 +5070,57 @@ function buildMarkdownBlockNode(blk) {
 
 function createMarkdownStreamRenderer(container) {
 	let prevKeys = [];
+	let committedCount = 0;
+	let committedOffset = 0;
+	let committedPrefix = "";
 	return {
 		update(raw) {
-			const blocks = splitMarkdownBlocks(raw);
-			if (!blocks.length) {
+			const norm = String(raw || "").replace(/\r\n/g, "\n");
+			if (!norm.trim()) {
 				if (prevKeys.length) {
 					container.replaceChildren();
 					prevKeys = [];
+					committedCount = 0;
+					committedOffset = 0;
+					committedPrefix = "";
 				}
 				return;
 			}
-			let prefix = 0;
-			while (prefix < prevKeys.length && prefix < blocks.length && prevKeys[prefix] === blocks[prefix].key) prefix++;
-			while (container.childNodes.length > prefix) container.lastChild.remove();
-			for (let i = prefix; i < blocks.length; i++) {
-				container.append(buildMarkdownBlockNode(blocks[i]));
+			const incremental = committedOffset > 0 && norm.length >= committedOffset && norm.startsWith(committedPrefix);
+			if (!incremental) {
+				committedCount = 0;
+				committedOffset = 0;
+				committedPrefix = "";
 			}
-			prevKeys = blocks.map(b => b.key);
+			const baseOffset = committedOffset;
+			const tailBlocks = splitMarkdownBlocks(baseOffset > 0 ? norm.slice(baseOffset) : norm);
+			let tailPrefix = 0;
+			const existingTailLen = prevKeys.length - committedCount;
+			while (tailPrefix < existingTailLen && tailPrefix < tailBlocks.length && prevKeys[committedCount + tailPrefix] === tailBlocks[tailPrefix].key) {
+				tailPrefix++;
+			}
+			const keepTotal = committedCount + tailPrefix;
+			while (container.childNodes.length > keepTotal) container.lastChild.remove();
+			for (let i = tailPrefix; i < tailBlocks.length; i++) {
+				container.append(buildMarkdownBlockNode(tailBlocks[i]));
+			}
+			prevKeys.length = committedCount;
+			for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
+			if (tailBlocks.length > 2) {
+				let advance = 0;
+				for (let i = 0; i < tailBlocks.length - 2; i++) {
+					if (!tailBlocks[i].closed) break;
+					advance = i + 1;
+				}
+				if (advance > 0) {
+					const endRel = tailBlocks[advance - 1].endOffset;
+					if (endRel > 0 && baseOffset + endRel <= norm.length) {
+						committedOffset = baseOffset + endRel;
+						committedPrefix = norm.slice(0, committedOffset);
+						committedCount += advance;
+					}
+				}
+			}
 		},
 	};
 }
@@ -5666,9 +5709,27 @@ class AssistantController {
 	scrollToBottom(ts = this.getTabState(), force = false) {
 		if (this.getTabState() !== ts) return;
 		if (!force && !ts.autoScroll) return;
-		const box = this.options.messages;
-		box.scrollTop = box.scrollHeight;
-		ts.scrollTop = box.scrollTop;
+		if (force) {
+			if (this._scrollRaf) {
+				cancelAnimationFrame(this._scrollRaf);
+				this._scrollRaf = 0;
+			}
+			const box = this.options.messages;
+			box.scrollTop = box.scrollHeight;
+			ts.scrollTop = box.scrollTop;
+			return;
+		}
+		this._scrollPendingTs = ts;
+		if (this._scrollRaf) return;
+		this._scrollRaf = requestAnimationFrame(() => {
+			this._scrollRaf = 0;
+			const targetTs = this._scrollPendingTs;
+			this._scrollPendingTs = null;
+			if (!targetTs || this.getTabState() !== targetTs || !targetTs.autoScroll) return;
+			const box = this.options.messages;
+			box.scrollTop = box.scrollHeight;
+			targetTs.scrollTop = box.scrollTop;
+		});
 	}
 
 	appendMessage(role, ts = this.getTabState(), forceScroll = false) {
@@ -6152,61 +6213,76 @@ class AssistantController {
 				}
 				let tabClosed = false;
 				const toolOutputs = [];
-				for (const tc of result.toolCalls) {
-					if (abortController.signal.aborted) {
-						toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "", isError: true });
-						continue;
-					}
-					if (ownerTab?.closed) {
-						tabClosed = true;
-						toolOutputs.push({ tc, text: JSON.stringify({ error: "文档标签已关闭" }), imageBase64: "", isError: true });
-						continue;
-					}
-					const label = formatToolLabel(tc.name, tc.args);
-					if (tc.parseError) {
-						this.appendStepNote(stepsWrap, "failed", `${label} · 参数被截断，将自动分批续写`, ts);
-						toolOutputs.push({ tc, text: JSON.stringify({ error: AI_PROMPTS.truncatedToolArgsError }), imageBase64: "", isError: true });
-						continue;
-					}
-					const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
-					let outputObj;
-					let imageBase64 = "";
-					let imageMime = "image/png";
-					let isError = false;
-					try {
-						const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, nextTab => {
-							if (nextTab && nextTab !== ownerTab) {
-								const prevId = ownerTab?.id;
-								ownerTab = nextTab;
-								if (prevId !== undefined && nextTab.id !== prevId) this.migrateTab(prevId, nextTab.id);
+				const batchRefreshTools = result.toolCalls.length > 1;
+				const visualReadTools = new Set(["inspect_page_image", "navigate_page"]);
+				if (batchRefreshTools && ownerTab) this.options.beginToolBatch?.(ownerTab);
+				try {
+					for (const tc of result.toolCalls) {
+						if (abortController.signal.aborted) {
+							toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "", isError: true });
+							continue;
+						}
+						if (ownerTab?.closed) {
+							tabClosed = true;
+							toolOutputs.push({ tc, text: JSON.stringify({ error: "文档标签已关闭" }), imageBase64: "", isError: true });
+							continue;
+						}
+						if (batchRefreshTools && visualReadTools.has(tc.name) && ownerTab) {
+							await this.options.flushToolBatch?.(ownerTab);
+						}
+						const label = formatToolLabel(tc.name, tc.args);
+						if (tc.parseError) {
+							this.appendStepNote(stepsWrap, "failed", `${label} · 参数被截断，将自动分批续写`, ts);
+							toolOutputs.push({ tc, text: JSON.stringify({ error: AI_PROMPTS.truncatedToolArgsError }), imageBase64: "", isError: true });
+							continue;
+						}
+						const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
+						let outputObj;
+						let imageBase64 = "";
+						let imageMime = "image/png";
+						let isError = false;
+						try {
+							const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, nextTab => {
+								if (nextTab && nextTab !== ownerTab) {
+									const prevTab = ownerTab;
+									const prevId = prevTab?.id;
+									ownerTab = nextTab;
+									if (batchRefreshTools) {
+										if (prevTab) void this.options.flushToolBatch?.(prevTab, true);
+										this.options.beginToolBatch?.(nextTab);
+									}
+									if (prevId !== undefined && nextTab.id !== prevId) this.migrateTab(prevId, nextTab.id);
+								}
+							});
+							if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
+								imageBase64 = execRes.imageBase64;
+								imageMime = execRes.imageMime || "image/png";
+								sentImageInStep = true;
 							}
-						});
-						if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
-							imageBase64 = execRes.imageBase64;
-							imageMime = execRes.imageMime || "image/png";
-							sentImageInStep = true;
+							outputObj = execRes?.result ?? { ok: true };
+							recordToolMemory(tc.name, outputObj);
+							const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
+							chip.className = "ai-step done";
+							chip.textContent = textLabel;
+							turnRecord.steps.push(textLabel);
+						} catch (err) {
+							isError = true;
+							if (err?.code === "TAB_CLOSED") tabClosed = true;
+							if (err?.name === "AbortError" || abortController.signal.aborted) {
+								chip.className = "ai-step skipped";
+								chip.textContent = `${label} · 已中止`;
+								outputObj = { error: "用户已中止" };
+							} else {
+								chip.className = "ai-step failed";
+								chip.textContent = `${label} · ${err.message || err}`;
+								outputObj = { error: String(err.message || err) };
+							}
 						}
-						outputObj = execRes?.result ?? { ok: true };
-						recordToolMemory(tc.name, outputObj);
-						const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
-						chip.className = "ai-step done";
-						chip.textContent = textLabel;
-						turnRecord.steps.push(textLabel);
-					} catch (err) {
-						isError = true;
-						if (err?.code === "TAB_CLOSED") tabClosed = true;
-						if (err?.name === "AbortError" || abortController.signal.aborted) {
-							chip.className = "ai-step skipped";
-							chip.textContent = `${label} · 已中止`;
-							outputObj = { error: "用户已中止" };
-						} else {
-							chip.className = "ai-step failed";
-							chip.textContent = `${label} · ${err.message || err}`;
-							outputObj = { error: String(err.message || err) };
-						}
+						this.scrollToBottom(ts);
+						toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64, imageMime, isError });
 					}
-					this.scrollToBottom(ts);
-					toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64, imageMime, isError });
+				} finally {
+					if (batchRefreshTools && ownerTab) await this.options.flushToolBatch?.(ownerTab, true);
 				}
 				const allFailed = toolOutputs.length > 0 && toolOutputs.every(o => o.isError);
 				if (allFailed && !abortController.signal.aborted && !tabClosed) {
@@ -6964,6 +7040,8 @@ export function createAssistantFeature(api) {
 		getTab: api.getTab,
 		getContextPrompt,
 		executeTool,
+		beginToolBatch: api.beginToolBatch,
+		flushToolBatch: api.flushToolBatch,
 	});
 	ui.quickModelButton.addEventListener("click", () => {
 		if (controller.running) return;

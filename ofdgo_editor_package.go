@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/cipher"
 	"encoding/xml"
@@ -31,6 +30,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // editorStagedFileThreshold 定义大图重压结果直写临时暂存文件以释放堆内存的字节门槛
@@ -51,8 +52,7 @@ type editorStagedPage struct {
 
 // editorPageStager 复用单次保存的页面压缩器，不跨文档共享状态
 type editorPageStager struct {
-	compressor *flate.Writer
-	pooled     bool
+	compressor *gfxgo.FlateWriter
 }
 
 // editorPageEncoding 同步统计编码字节及CRC，保留实际写入错误
@@ -166,14 +166,14 @@ func (p *editorStagedPage) open() io.ReadCloser {
 			return &errReadCloser{err: err}
 		}
 		if p.method == zip.Deflate {
-			return &stagedFlateFileReader{base: raw, reader: flate.NewReader(raw)}
+			return &stagedFlateFileReader{base: raw, reader: &pooledGfxFlateReadCloser{reader: gfxgo.AcquireFlateReader(raw)}}
 		}
 		return raw
 	}
 	if p.method != zip.Deflate {
 		return io.NopCloser(bytes.NewReader(p.data))
 	}
-	return flate.NewReader(bytes.NewReader(p.data))
+	return &pooledGfxFlateReadCloser{reader: gfxgo.AcquireFlateReader(bytes.NewReader(p.data))}
 }
 
 // Read 从加密落盘暂存文件按偏移流式解密读取字节
@@ -212,18 +212,13 @@ func (r *stagedFlateFileReader) Close() error {
 	return err2
 }
 
-// release 释放输出引用并按需归还对象池中的压缩器
+// release 释放输出引用并归还压缩器至gfxgo全局强热池
 func (s *editorPageStager) release() {
 	if s.compressor == nil {
 		return
 	}
-	if s.pooled {
-		releaseOutputDeflater(s.compressor)
-	} else {
-		releaseDefaultDeflater(s.compressor)
-	}
+	gfxgo.ReleaseFlateWriter(s.compressor)
 	s.compressor = nil
-	s.pooled = false
 }
 
 // encode 边编码边按写出模式压缩或直接存储自产页面，同步收集引用及用字
@@ -239,7 +234,6 @@ func (s *editorPageStager) encode(editor *Editor, page PageContent, references *
 		if s.compressor == nil {
 			if editor.output != nil && editor.output.options.Mode != CompressionUnchanged {
 				s.compressor = acquireOutputDeflater(&data)
-				s.pooled = true
 			} else {
 				s.compressor = acquireDefaultDeflater(&data)
 			}
@@ -341,7 +335,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					var deflater *flate.Writer
+					var deflater *gfxgo.FlateWriter
 					if !storeOnly {
 						if optimize {
 							deflater = acquireOutputDeflater(io.Discard)

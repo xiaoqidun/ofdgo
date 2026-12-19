@@ -6356,9 +6356,6 @@ export function createPageView(context) {
 				}
 				const isolated = createIsolatedThumbNode(pageView.parseSVG(svgText, `t${openSeq}-${index}`, context.state.svgImages, resolvedPage, { isolated: true }));
 				commitThumbNode(isolated, resolvedPage);
-				container._svgNode = isolated;
-				container.dataset.renderKey = renderKey;
-				container._page = resolvedPage;
 			} catch {
 				container._svgNode = null;
 				container._page = null;
@@ -7621,11 +7618,12 @@ export function createPageView(context) {
 						const h = boxHeight >= 50 && boxHeight <= 300 && Number.isFinite(boxHeight) ? boxHeight : 100;
 						metrics = { w, h };
 						if (textWidthCache.size >= TEXT_WIDTH_CACHE_LIMIT) {
-							textWidthCache.delete(textWidthCache.keys().next().value);
+							let drop = TEXT_WIDTH_CACHE_LIMIT >> 2;
+							for (const k of textWidthCache.keys()) {
+								textWidthCache.delete(k);
+								if (--drop <= 0) break;
+							}
 						}
-						textWidthCache.set(textValue, metrics);
-					} else {
-						textWidthCache.delete(textValue);
 						textWidthCache.set(textValue, metrics);
 					}
 					const [a, b, c, d, e, f] = item.matrix;

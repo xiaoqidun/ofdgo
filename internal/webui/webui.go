@@ -4526,7 +4526,11 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		normFmt := strings.ToLower(strings.TrimSpace(rasterFormat))
 		if normFmt == "" || normFmt == "png" {
 			normFmt = "png"
-			pngLevel = 1
+			if hooks.imageURLPrefix != "" {
+				pngLevel = ofdgo.PNGNoCompression
+			} else {
+				pngLevel = 1
+			}
 		}
 		var flags uint32
 		if preview {

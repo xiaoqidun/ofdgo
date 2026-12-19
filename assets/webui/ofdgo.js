@@ -8679,6 +8679,42 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const singlePageEdit = candidateSinglePage && sameTargetPageSize && !multiPageAllChanged;
 		const inPlacePage = singlePageEdit && !doc.resynchronized;
 		const partialRefresh = !doc.resynchronized && !changingFont && Boolean(changedPages?.length) && samePagesGeometry(state.doc, doc);
+		if (ai && tab.aiBatch?.active && (inPlacePage || partialRefresh)) {
+			const prevDoc = state.doc;
+			if (!doc.detailsUnchanged || doc.detailsPending || doc.detailsError) {
+				tab.aiBatch.detailsChanged = true;
+			}
+			if (prevDoc) {
+				for (const key of ["structures", "structureError", "fontCount", "signatureCount", "ofdSignatureProtected", "signatureError", "attachmentError", "attachments", "fonts", "signatures"]) {
+					if (doc[key] === undefined && prevDoc[key] !== undefined) doc[key] = prevDoc[key];
+				}
+			}
+			if (tab.aiBatch.detailsChanged) doc.detailsUnchanged = false;
+			state.doc = doc;
+			tab.aiBatch.lastDoc = doc;
+			tab.aiBatch.openSeq = openSeq;
+			tab.aiBatch.clearSelection = tab.aiBatch.clearSelection || clearSelection;
+			if (inPlacePage && targetPageIndex >= 0 && targetPageIndex < doc.pageCount) tab.aiBatch.dirtyPages.add(targetPageIndex);
+			if (changedPages?.length) {
+				for (const idx of changedPages) {
+					if (Number.isInteger(idx) && idx >= 0 && idx < doc.pageCount) tab.aiBatch.dirtyPages.add(idx);
+				}
+			}
+			if (isForegroundDocument(tab) && !restoring) rememberEditorView(before, revision, rememberAfter);
+			return true;
+		}
+		if (ai && tab.aiBatch?.active) {
+			for (const idx of tab.aiBatch.dirtyPages) {
+				state.pageCache.delete(idx);
+				state.thumbCache.delete(idx);
+				state.detachedPages.delete(idx);
+			}
+			if (tab.aiBatch.detailsChanged) doc.detailsUnchanged = false;
+			tab.aiBatch.dirtyPages.clear();
+			tab.aiBatch.lastDoc = null;
+			tab.aiBatch.clearSelection = false;
+			tab.aiBatch.detailsChanged = false;
+		}
 		if (singlePageUndo && location) canvasEditor.pendingSelection = { index: singleChangedPage, ids: location.ids };
 		if (inPlacePage) {
 			await refreshEditorPage(doc, targetPageIndex, openSeq, clearSelection, { inPlace: true, savedRichID });
@@ -11313,8 +11349,32 @@ async function openDocument(options = {}) {
 		const bounds = pageView.pageShell(index)?.getBoundingClientRect();
 		return bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom;
 	}).map((index) => state.doc.pages[index].id) : [];
-	const thumbnailPreviews = options.preserveThumbnails ? new Map([...state.pageCache.values()]
-		.filter((page) => page.id !== state.doc.pages[state.pageIndex].id).map((page) => [page.id, page])) : null;
+	let thumbnailPreviews = null;
+	let preservedPages = null;
+	if (options.preserveThumbnails) {
+		thumbnailPreviews = new Map();
+		const activePageID = state.doc?.pages?.[state.pageIndex]?.id;
+		const nextDoc = options.doc || null;
+		const changedIDSet = new Set();
+		if (nextDoc && !nextDoc.changes?.all && Array.isArray(nextDoc.changes?.pages)) {
+			for (const idx of nextDoc.changes.pages) {
+				const p = nextDoc.pages?.[idx];
+				if (p?.id) changedIDSet.add(p.id);
+			}
+		}
+		const canPreserveFullPages = Boolean(nextDoc?.changes && !nextDoc.changes.all && !nextDoc.changes.fontsChanged && !nextDoc.resynchronized);
+		for (const page of state.thumbCache.values()) {
+			if (page?.id && !changedIDSet.has(page.id)) thumbnailPreviews.set(page.id, page);
+		}
+		for (const page of state.pageCache.values()) {
+			if (!page?.id || changedIDSet.has(page.id)) continue;
+			if (page.id !== activePageID) thumbnailPreviews.set(page.id, page);
+			if (canPreserveFullPages) {
+				preservedPages ??= new Map();
+				preservedPages.set(page.id, page);
+			}
+		}
+	}
 	if (!state.ready || state.wasmExited) {
 		try {
 			await ensureWASM();
@@ -11464,15 +11524,28 @@ async function openDocument(options = {}) {
 		if (options.keepPreview) {
 			pageView.resetPageLoading();
 			clearTabPageCaches(state, { releaseResources: false });
+			const revPatch = doc.revision != null ? { revision: doc.revision } : null;
 			if (thumbnailPreviews?.size) {
 				for (const [id, preview] of thumbnailPreviews) {
 					const index = pageIndexByID(doc.pages, id);
-					if (index >= 0) state.thumbCache.set(index, { ...preview, previewOnly: true });
+					if (index >= 0) state.thumbCache.set(index, { ...preview, ...revPatch, index, number: index + 1, previewOnly: true });
+				}
+			}
+			const preservedIndices = new Set();
+			if (preservedPages?.size) {
+				for (const [id, cachedPage] of preservedPages) {
+					const index = pageIndexByID(doc.pages, id);
+					const nextInfo = index >= 0 ? doc.pages[index] : null;
+					if (nextInfo && nextInfo.width === cachedPage.width && nextInfo.height === cachedPage.height) {
+						state.pageCache.set(index, { ...cachedPage, ...revPatch, index, number: index + 1 });
+						preservedIndices.add(index);
+					}
 				}
 			}
 			const pairPreview = state.pageLayout > 1 ? pageView.pairPageIndex(pageIndex) : -1;
 			const prevPreview = state.continuous && pageIndex > 0 ? pageIndex - 1 : -1;
-			const indices = [...new Set([pageIndex, ...(pairPreview >= 0 ? [pairPreview] : []), ...(prevPreview >= 0 ? [prevPreview] : []), ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)])];
+			const indices = [...new Set([pageIndex, ...(pairPreview >= 0 ? [pairPreview] : []), ...(prevPreview >= 0 ? [prevPreview] : []), ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)])]
+				.filter(index => !preservedIndices.has(index));
 			if (options.throwError) {
 				await Promise.all(indices.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true, selection: options.selection })));
 			} else {
@@ -17470,6 +17543,7 @@ function rebuildSearchMatchMap(target = state) {
 }
 
 function appendSearchMatch(target, match) {
+	match._idx = target.searchMatches.length;
 	target.searchMatches.push(match);
 	if (!target.searchMatchMap) target.searchMatchMap = new Map();
 	let list = target.searchMatchMap.get(match.page);
@@ -17671,7 +17745,12 @@ async function refreshSearchPages(pages, openSeq) {
 		const nextMatches = [];
 		for (const page of orderedPages) {
 			const bucket = target.searchMatchMap.get(page);
-			if (bucket?.length) nextMatches.push(...bucket);
+			if (bucket?.length) {
+				for (let i = 0; i < bucket.length; i++) {
+					bucket[i]._idx = nextMatches.length;
+					nextMatches.push(bucket[i]);
+				}
+			}
 		}
 		target.searchMatches = nextMatches;
 		target.searchTruncated = truncated;
@@ -17940,7 +18019,7 @@ async function selectSearchMatch(index) {
 	const seq = state.searchSeq;
 	const sessionSeq = state.sessionSeq;
 	const openSeq = state.openSeq;
-	clearSearchHighlights();
+	syncCurrentSearchHighlight(index);
 	renderSearchResults();
 	const navigation = target.pageNavigation = { openSeq, index: match.page };
 	let landed = false;
@@ -17955,7 +18034,14 @@ async function selectSearchMatch(index) {
 		if (target !== state || seq !== state.searchSeq || sessionSeq !== state.sessionSeq || openSeq !== state.openSeq || state.searchIndex !== index || state.pageIndex !== match.page || state.pageNavigation !== navigation) {
 			return;
 		}
-		for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
+		for (const shell of el.svgHost.children) {
+			const pIdx = Number(shell.dataset.pageIndex);
+			const surf = shell._surface || shell.querySelector(":scope > .page-surface");
+			if (surf && surf.dataset.hasSearchMark !== "1" && state.searchMatchMap?.get(pIdx)?.length) {
+				renderSearchHighlights(pIdx);
+			}
+		}
+		syncCurrentSearchHighlight(index);
 		const shell = pageView.pageShell(match.page);
 		const mark = shell?.querySelector(".search-highlight.current") || shell?.querySelector(".search-highlight");
 		if (mark) {
@@ -17998,6 +18084,19 @@ async function selectSearchMatch(index) {
 	}
 }
 
+function syncCurrentSearchHighlight(index) {
+	if (!searchMarkedSurfaces.size) return;
+	const targetIdx = String(index);
+	for (const surface of searchMarkedSurfaces) {
+		for (const mark of surface.querySelectorAll(":scope > .search-highlight.current")) {
+			if (mark.dataset.matchIdx !== targetIdx) mark.classList.remove("current");
+		}
+		for (const mark of surface.querySelectorAll(`:scope > .search-highlight[data-match-idx="${targetIdx}"]`)) {
+			mark.classList.add("current");
+		}
+	}
+}
+
 function clearSearchHighlights() {
 	if (!searchMarkedSurfaces.size) return;
 	for (const surface of searchMarkedSurfaces) {
@@ -18027,21 +18126,25 @@ function renderSearchHighlights(index) {
 		return;
 	}
 	const current = state.searchMatches[state.searchIndex];
+	const frag = document.createDocumentFragment();
 	let added = false;
 	for (const match of pageMatches) {
 		const isCurrent = match === current;
+		const matchIdx = String(match._idx ?? state.searchMatches.indexOf(match));
 		for (const box of match.boxes || []) {
 			const mark = document.createElement("span");
 			mark.className = isCurrent ? "search-highlight current" : "search-highlight";
+			mark.dataset.matchIdx = matchIdx;
 			mark.style.left = `${box.X * MM_TO_PX}px`;
 			mark.style.top = `${box.Y * MM_TO_PX}px`;
 			mark.style.width = `${box.W * MM_TO_PX}px`;
 			mark.style.height = `${box.H * MM_TO_PX}px`;
-			surface.append(mark);
+			frag.append(mark);
 			added = true;
 		}
 	}
 	if (added) {
+		surface.append(frag);
 		surface.dataset.hasSearchMark = "1";
 		searchMarkedSurfaces.add(surface);
 	}
@@ -21641,6 +21744,44 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 	}
 });
 
+function beginAIBatch(tab) {
+	if (!tab || tab.closed) return;
+	tab.aiBatch = { active: true, dirtyPages: new Set(), lastDoc: null, clearSelection: false, detailsChanged: false, openSeq: tab.state.openSeq };
+}
+
+async function flushAIBatch(tab, end = false) {
+	const batch = tab?.aiBatch;
+	if (!batch) return;
+	const pages = [...batch.dirtyPages];
+	const doc = batch.lastDoc;
+	const clearSel = batch.clearSelection;
+	const openSeq = batch.openSeq;
+	batch.dirtyPages.clear();
+	batch.lastDoc = null;
+	batch.clearSelection = false;
+	batch.detailsChanged = false;
+	if (end) tab.aiBatch = null;
+	if (!tab || tab.closed || !doc || !pages.length) return;
+	if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) {
+		if (pages.length === 1 && pageView.pageShell(pages[0])) {
+			await refreshEditorPage(doc, pages[0], openSeq, clearSel, { inPlace: true });
+		} else {
+			const pageIdx = Math.min(tab.state.pageIndex, Math.max(0, doc.pageCount - 1));
+			await refreshChangedPages(doc, pages, pageIdx, openSeq, clearSel, null, true);
+		}
+		if (isForegroundDocument(tab) && openSeq === tab.state.openSeq && el.annotationsTab.getAttribute("data-selected") === "true") {
+			await loadAnnotationSummary();
+		}
+	} else if (!tab.closed) {
+		for (const idx of pages) {
+			tab.state.pageCache.delete(idx);
+			tab.state.thumbCache.delete(idx);
+			tab.state.detachedPages.delete(idx);
+		}
+		await refreshDocumentTab(tab);
+	}
+}
+
 function mountAssistantFeature() {
 	return createAssistantFeature({
 		pageView, canvasEditor, mmToPx: MM_TO_PX,
@@ -21648,6 +21789,7 @@ function mountAssistantFeature() {
 		isForeground: isForegroundDocument, toggleEditor, waitLightEdit,
 		normalizeDoc: normalizeDocument, editorInfo: buildEditorInfo,
 		clearCaches: clearTabPageCaches, refreshTab: refreshDocumentTab,
+		beginToolBatch: beginAIBatch, flushToolBatch: flushAIBatch,
 		cancelReads: cancelEditorEntryPendingReads, setTabBusy: setBusy,
 		finishSource: completeSource, releaseSrc: s => nativeHost && releaseNative(s),
 		editorFonts: () => editorFonts(null),

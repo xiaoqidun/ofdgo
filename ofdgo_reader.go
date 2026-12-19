@@ -16,9 +16,7 @@ package ofdgo
 
 import (
 	"archive/zip"
-	"bufio"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/xml"
@@ -35,6 +33,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // ambiguousLowerPath 标记归档中存在多个仅大小写不同的同名路径
@@ -66,17 +66,6 @@ var ErrEntryTooLarge = errors.New("package entry exceeds size limit")
 
 // nextReaderArchiveID 为只读ZIP阅读器分配唯一缓存标识
 var nextReaderArchiveID atomic.Uint64
-
-// zipFlateEOF 作为归还池化解压器时切断底层数据源引用的空读取器
-var zipFlateEOF = bytes.NewReader(nil)
-
-// zipFlateReaderPool 复用带32KiB读缓冲的DEFLATE解压器
-var zipFlateReaderPool = sync.Pool{
-	New: func() any {
-		br := bufio.NewReaderSize(zipFlateEOF, 32<<10)
-		return &pooledZipFlateReader{br: br, fr: flate.NewReader(br)}
-	},
-}
 
 // zipReadBufTiers 定义池化ZIP解压缓冲的分档容量，最高2MiB
 var zipReadBufTiers = [6]int{4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20, maxZipPooledBuf}
@@ -260,7 +249,7 @@ type readerLiveStore struct {
 
 // pageHeaderScanner 复用单工作协程的解压器与缓冲区以快速解析页面头部
 type pageHeaderScanner struct {
-	flate io.ReadCloser
+	flate *gfxgo.FlateReader
 	buf   []byte
 }
 
@@ -271,12 +260,6 @@ type archiveMaxIDCache struct {
 	encrypted *encryptedPackageSource
 	ready     bool
 	maxID     uint64
-}
-
-// pooledZipFlateReader 绑定复用读缓冲与flate解压器，避免flate.Reset隐式分配bufio.Reader
-type pooledZipFlateReader struct {
-	br *bufio.Reader
-	fr io.ReadCloser
 }
 
 // zipReadBufHandle 封装分档池化解压缓冲及其零分配归还闭包
@@ -1019,24 +1002,6 @@ func recordLowerPath(lower map[string]string, name string) {
 	}
 }
 
-// acquireZipFlateReader 从对象池获取并重置DEFLATE解压器
-// 入参: raw 原始压缩流
-// 返回: *pooledZipFlateReader 已重置的池化解压器
-func acquireZipFlateReader(raw io.Reader) *pooledZipFlateReader {
-	p := zipFlateReaderPool.Get().(*pooledZipFlateReader)
-	p.br.Reset(raw)
-	_ = p.fr.(flate.Resetter).Reset(p.br, nil)
-	return p
-}
-
-// releaseZipFlateReader 清除底层流引用并将解压器归还对象池
-// 入参: p 待归还的池化解压器
-func releaseZipFlateReader(p *pooledZipFlateReader) {
-	p.br.Reset(zipFlateEOF)
-	_ = p.fr.(flate.Resetter).Reset(zipFlateEOF, nil)
-	zipFlateReaderPool.Put(p)
-}
-
 // zipReadBufTier 返回可容纳指定字节数的最小缓冲池档位，超出2MiB上限时返回-1
 // 入参: need 所需字节数
 // 返回: int 档位索引，超限时为-1
@@ -1168,8 +1133,8 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 		}
 		return readZipStreamBoundedInternal(ctx, raw, zf, name, limit, true)
 	}
-	p := acquireZipFlateReader(raw)
-	defer releaseZipFlateReader(p)
+	fr := gfxgo.AcquireFlateReader(raw)
+	defer gfxgo.ReleaseFlateReader(fr)
 	prealloc := 512
 	if zf.UncompressedSize64 > 0 {
 		est := zf.UncompressedSize64
@@ -1182,7 +1147,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 		prealloc = int(est)
 	}
 	if prealloc > maxZipPooledBuf {
-		return readZipStreamBoundedInternal(ctx, p.fr, zf, name, limit, true)
+		return readZipStreamBoundedInternal(ctx, fr, zf, name, limit, true)
 	}
 	*busy = true
 	usingScratch := true
@@ -1200,7 +1165,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 		if len(out) == cap(out) {
 			if zf.UncompressedSize64 > 0 && uint64(len(out)) == zf.UncompressedSize64 {
 				var probe [1]byte
-				pn, perr := p.fr.Read(probe[:])
+				pn, perr := fr.Read(probe[:])
 				if pn == 0 && perr == io.EOF {
 					break
 				}
@@ -1256,7 +1221,7 @@ func readZipFilePooledWithScratchContext(ctx context.Context, zf *zip.File, name
 				readEnd = len(out) + int(rem) + 1
 			}
 		}
-		n, readErr := p.fr.Read(out[len(out):readEnd])
+		n, readErr := fr.Read(out[len(out):readEnd])
 		if n > 0 {
 			chunk := out[len(out) : len(out)+n]
 			sum = crc32.Update(sum, crc32.IEEETable, chunk)
@@ -1379,9 +1344,9 @@ func readZipFileInternal(ctx context.Context, zf *zip.File, name string, limit i
 		}
 		return readZipStreamBoundedInternal(ctx, raw, zf, name, limit, pooled)
 	}
-	p := acquireZipFlateReader(raw)
-	defer releaseZipFlateReader(p)
-	return readZipStreamBoundedInternal(ctx, p.fr, zf, name, limit, pooled)
+	fr := gfxgo.AcquireFlateReader(raw)
+	defer gfxgo.ReleaseFlateReader(fr)
+	return readZipStreamBoundedInternal(ctx, fr, zf, name, limit, pooled)
 }
 
 // readZipStreamBoundedInternal 按有界精确预分配或分档池化缓冲流式读取条目，读满声明长度时以栈探测EOF避免无谓翻倍扩容
@@ -2970,12 +2935,13 @@ func (r *Reader) docStructureContext(ctx context.Context) (*Document, error) {
 	doc.Signatures = view.versionSignaturesContext(ctx, docAttr.Signatures)
 	r.cloneMutableState(&view)
 	loadState := &resLoadState{}
-	for _, res := range doc.CommonData.PublicRes {
-		if err := view.loadResContext(ctx, res, loadState); err != nil {
-			return nil, err
-		}
+	allRes := make([]string, 0, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes))
+	allRes = append(allRes, doc.CommonData.PublicRes...)
+	allRes = append(allRes, doc.CommonData.DocumentRes...)
+	if err := view.preloadDocResContext(ctx, allRes); err != nil {
+		return nil, err
 	}
-	for _, res := range doc.CommonData.DocumentRes {
+	for _, res := range allRes {
 		if err := view.loadResContext(ctx, res, loadState); err != nil {
 			return nil, err
 		}
@@ -3948,6 +3914,138 @@ func (r *Reader) parseResFileContext(ctx context.Context, fullPath string) (*par
 	return parsed, nil
 }
 
+// preloadDocResContext 在包含多个独立资源文件时并行预解码至共享与局部缓存，保持最终按原声明顺序合并
+// 入参: ctx 取消Context, resPaths 资源相对路径列表
+// 返回: error 预解码或取消错误
+func (r *Reader) preloadDocResContext(ctx context.Context, resPaths []string) error {
+	if len(resPaths) < 2 || r.encryptedSource() != nil {
+		return nil
+	}
+	workers := min(conversionWorkers(ctx), 8)
+	if workers <= 1 {
+		return nil
+	}
+	unique := make([]string, 0, len(resPaths))
+	inFilesFlags := make([]bool, 0, len(resPaths))
+	seen := make(map[string]bool, len(resPaths))
+	files := r.currentFiles()
+	for _, raw := range resPaths {
+		if raw == "" {
+			continue
+		}
+		fullPath := cleanPackagePath(r.ResPath(raw))
+		if fullPath == "" || fullPath == "." || seen[fullPath] || r.resourcesRead[fullPath] {
+			continue
+		}
+		if r.resFileCache != nil {
+			if _, ok := r.resFileCache[fullPath]; ok {
+				continue
+			}
+		}
+		_, inFiles := files[r.resolvePackagePath(fullPath)]
+		if !inFiles && r.resFiles != nil {
+			if cached, ok := r.resFiles.get(fullPath); ok && cached != nil {
+				if !r.forked {
+					if r.resFileCache == nil {
+						r.resFileCache = make(map[string]*parsedRes, len(resPaths))
+					}
+					r.resFileCache[fullPath] = cached
+				}
+				continue
+			}
+		}
+		seen[fullPath] = true
+		unique = append(unique, fullPath)
+		inFilesFlags = append(inFilesFlags, inFiles)
+	}
+	if len(unique) < 2 {
+		return nil
+	}
+	workers = min(workers, len(unique))
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make([]*parsedRes, len(unique))
+	jobs := make(chan int, len(unique))
+	for i := range unique {
+		jobs <- i
+	}
+	close(jobs)
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			local := *r
+			local.zipReadScratch = nil
+			local.zipReadScratchBusy = false
+			local.zipScratchRelease = nil
+			defer func() {
+				if local.zipReadScratch != nil {
+					local.zipReadScratch.put()
+					local.zipReadScratch = nil
+				}
+			}()
+			for idx := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				fullPath := unique[idx]
+				var parsed *parsedRes
+				var err error
+				if !inFilesFlags[idx] && r.resFiles != nil {
+					parsed, err = r.resFiles.load(runCtx, fullPath, func() (*parsedRes, int, error) {
+						p, cost, decErr := local.decodeResFileContext(runCtx, fullPath)
+						if decErr != nil {
+							return nil, 0, decErr
+						}
+						if p == nil {
+							return nil, 0, errResFileNotExist
+						}
+						return p, cost, nil
+					})
+					if errors.Is(err, errResFileNotExist) {
+						parsed, err = nil, nil
+					}
+				} else {
+					parsed, _, err = local.decodeResFileContext(runCtx, fullPath)
+				}
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				results[idx] = parsed
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for i, fullPath := range unique {
+		if results[i] == nil {
+			continue
+		}
+		if !inFilesFlags[i] && r.resFiles != nil && r.forked {
+			continue
+		}
+		if r.resFileCache == nil {
+			r.resFileCache = make(map[string]*parsedRes, len(unique))
+		}
+		r.resFileCache[fullPath] = results[i]
+	}
+	return nil
+}
+
 // decodeResFileContext 读取并解码单个资源XML为parsedRes结构及其估算成本
 // 入参: ctx 取消Context, fullPath 规范化资源文件包内路径
 // 返回: *parsedRes 资源表, int 估算成本字节数, error 读取、解析或取消错误
@@ -3960,9 +4058,15 @@ func (r *Reader) decodeResFileContext(ctx context.Context, fullPath string) (*pa
 		return nil, 0, fmt.Errorf("failed to read resource %s: %w", fullPath, err)
 	}
 	dataLen := len(data)
-	var res Res
-	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
-	err = decoder.Decode(&res)
+	res, fastOK, fastErr := decodeResFast(ctx, data)
+	if fastErr != nil {
+		release()
+		return nil, 0, fastErr
+	}
+	if !fastOK {
+		decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
+		err = decoder.Decode(&res)
+	}
 	release()
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to unmarshal resource %s: %w", fullPath, err)
@@ -5001,9 +5105,9 @@ func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string) (
 				var reader io.Reader = raw
 				if zf.Method == zip.Deflate {
 					if s.flate == nil {
-						s.flate = flate.NewReader(raw)
+						s.flate = gfxgo.AcquireFlateReader(raw)
 					} else {
-						_ = s.flate.(flate.Resetter).Reset(raw, nil)
+						_ = s.flate.Reset(raw, nil)
 					}
 					reader = s.flate
 				}
@@ -5023,10 +5127,10 @@ func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string) (
 	return r.parsePageHeaderStreamContext(ctx, name)
 }
 
-// close 释放复用的解压器资源
+// close 归还复用的高速解压器至全局池
 func (s *pageHeaderScanner) close() {
 	if s.flate != nil {
-		_ = s.flate.Close()
+		gfxgo.ReleaseFlateReader(s.flate)
 		s.flate = nil
 	}
 }

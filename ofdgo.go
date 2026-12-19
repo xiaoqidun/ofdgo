@@ -285,6 +285,7 @@ func NewReaderContext(ctx context.Context, input *Input, options ...ReaderOption
 	if err != nil {
 		return nil, err
 	}
+	registerFastZipDecompressor(zr)
 	reader := &Reader{
 		path:       input.path,
 		zip:        zr,
@@ -636,6 +637,7 @@ func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
 	if pathCaseChanged {
 		if r.reader != nil {
 			r.drawParams = r.reader.drawParamCache
+			r.resolvedDrawParams = nil
 			r.compositeGraphicUnits = r.reader.compositeGraphicUnitCache
 			r.hasBaseScope = false
 			r.scopedDrawParams = nil

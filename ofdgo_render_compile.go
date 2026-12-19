@@ -24,6 +24,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
@@ -103,6 +104,233 @@ func newSemanticCompiler(r *Renderer) (*semanticCompiler, error) {
 		return nil, err
 	}
 	return &semanticCompiler{renderer: r, geometry: geometry, patterns: newRenderCache[patternCellKey, []RasterCommand](nil, 8<<20)}, nil
+}
+
+// rectGfxPath 借用池化PathBuilder构造轴对齐矩形gfxgo.Path
+// 入参: rect 目标矩形
+// 返回: gfxgo.Path 矩形路径
+func rectGfxPath(rect gfxgo.Rect) gfxgo.Path {
+	b := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
+	b.AddRect(rect)
+	p := b.Build()
+	b.Reset()
+	gfxPathBuilderPool.Put(b)
+	return p
+}
+
+// isDefaultGeometryBackend 判断几何后端是否为内置默认实现
+// 入参: geometry 几何后端
+// 返回: bool 是否为内置默认后端
+func isDefaultGeometryBackend(geometry GeometryBackend) bool {
+	switch geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
+}
+
+// gfxStrokeConservativeBounds 零分配计算gfxgo.Path描边的精确保守外接矩形，独立线段与矩形免miter放大
+// 入参: path 目标路径, options 描边样式
+// 返回: Box 描边保守外接矩形, bool 是否成功计算有限范围
+func gfxStrokeConservativeBounds(path gfxgo.Path, options StrokeOptions) (Box, bool) {
+	if path.Empty() || !finite(options.Width) || options.Width < 0 {
+		return Box{}, false
+	}
+	if options.Width == 0 {
+		pb := path.Bounds()
+		w, h := pb.Width(), pb.Height()
+		if !finite(pb.Min.X) || !finite(pb.Min.Y) || !finite(w) || !finite(h) {
+			return Box{}, false
+		}
+		return Box{X: pb.Min.X, Y: pb.Min.Y, W: w, H: h}, true
+	}
+	half := options.Width / 2
+	if path.Len()%2 == 0 {
+		segmentsOnly := true
+		var minX, minY, maxX, maxY float64
+		endPad := 0.0
+		if options.Cap == "Round" || options.Cap == "Square" {
+			endPad = half
+		}
+		var p0 gfxgo.Point
+		idx := 0
+		for seg := range path.Segments() {
+			if idx%2 == 0 {
+				if seg.Verb != gfxgo.VerbMove {
+					segmentsOnly = false
+					break
+				}
+				p0 = seg.P0
+			} else {
+				if seg.Verb != gfxgo.VerbLine {
+					segmentsOnly = false
+					break
+				}
+				p1 := seg.P0
+				if !finite(p0.X) || !finite(p0.Y) || !finite(p1.X) || !finite(p1.Y) {
+					return Box{}, false
+				}
+				dx, dy := p1.X-p0.X, p1.Y-p0.Y
+				var sx0, sy0, sx1, sy1 float64
+				switch {
+				case dx == 0 && dy == 0:
+					sx0, sy0, sx1, sy1 = p0.X-endPad, p0.Y-endPad, p0.X+endPad, p0.Y+endPad
+				case dy == 0:
+					sx0, sx1 = min(p0.X, p1.X)-endPad, max(p0.X, p1.X)+endPad
+					sy0, sy1 = p0.Y-half, p0.Y+half
+				case dx == 0:
+					sx0, sx1 = p0.X-half, p0.X+half
+					sy0, sy1 = min(p0.Y, p1.Y)-endPad, max(p0.Y, p1.Y)+endPad
+				default:
+					length := math.Hypot(dx, dy)
+					if !finite(length) || length == 0 {
+						return Box{}, false
+					}
+					tx, ty := dx/length, dy/length
+					radX, radY := math.Abs(ty)*half, math.Abs(tx)*half
+					switch options.Cap {
+					case "Round":
+						radX, radY = half, half
+					case "Square":
+						radX += math.Abs(tx) * half
+						radY += math.Abs(ty) * half
+					}
+					sx0, sx1 = min(p0.X, p1.X)-radX, max(p0.X, p1.X)+radX
+					sy0, sy1 = min(p0.Y, p1.Y)-radY, max(p0.Y, p1.Y)+radY
+				}
+				if idx == 1 {
+					minX, minY, maxX, maxY = sx0, sy0, sx1, sy1
+				} else {
+					minX, minY = min(minX, sx0), min(minY, sy0)
+					maxX, maxY = max(maxX, sx1), max(maxY, sy1)
+				}
+			}
+			idx++
+		}
+		if segmentsOnly && idx > 0 {
+			w, h := maxX-minX, maxY-minY
+			if !finite(minX) || !finite(minY) || !finite(w) || !finite(h) {
+				return Box{}, false
+			}
+			return Box{X: minX, Y: minY, W: w, H: h}, true
+		}
+	}
+	if rect, ok := path.Rect(); ok {
+		out := Box{X: rect.Min.X - half, Y: rect.Min.Y - half, W: rect.Width() + options.Width, H: rect.Height() + options.Width}
+		if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+			return Box{}, false
+		}
+		return out, true
+	}
+	pb := path.Bounds()
+	w, h := pb.Width(), pb.Height()
+	if !finite(pb.Min.X) || !finite(pb.Min.Y) || !finite(w) || !finite(h) {
+		return Box{}, false
+	}
+	factor := 1.0
+	if options.Cap == "Square" {
+		factor = math.Sqrt2
+	}
+	if options.Join != "Round" && options.Join != "Bevel" {
+		ml := options.MiterLimit
+		if ml <= 0 && !options.MiterLimitSet {
+			ml = defaultMiterLimit
+		} else if !finite(ml) {
+			return Box{}, false
+		} else if ml < 1 {
+			ml = max(defaultMiterLimit, 10.0)
+		}
+		if ml > factor {
+			factor = ml
+		}
+	}
+	margin := half * factor
+	out := Box{X: pb.Min.X - margin, Y: pb.Min.Y - margin, W: w + margin*2, H: h + margin*2}
+	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+		return Box{}, false
+	}
+	return out, true
+}
+
+// abbreviatedDataToGfxPath 单遍解析OFD紧缩路径并原地应用矩阵直写gfxgo.Path，遇椭圆弧返回ok=false回退曲线展开
+// 入参: data 紧缩路径字符串, matrix 目标仿射矩阵, closeSubpaths 是否自动闭合开放子路径
+// 返回: gfxgo.Path 目标路径, bool 是否走直写快轨, error 路径解析或坐标溢出错误
+func abbreviatedDataToGfxPath(data string, matrix Matrix, closeSubpaths bool) (gfxgo.Path, bool, error) {
+	if data == "" {
+		return gfxgo.Path{}, true, nil
+	}
+	b := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
+	hasArc := false
+	invalidCoord := false
+	open := false
+	_, err := walkGeometryPath(data, func(s GeometrySegment) {
+		if hasArc || invalidCoord {
+			return
+		}
+		switch s.Verb {
+		case GeometryMove:
+			if closeSubpaths && open {
+				b.Close()
+			}
+			ex, ey := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(ex) || !finite(ey) {
+				invalidCoord = true
+				return
+			}
+			b.MoveTo(gfxgo.Pt(ex, ey))
+			open = true
+		case GeometryLine:
+			ex, ey := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(ex) || !finite(ey) {
+				invalidCoord = true
+				return
+			}
+			b.LineTo(gfxgo.Pt(ex, ey))
+			open = true
+		case GeometryQuad:
+			c1x, c1y := matrix.Transform(s.Control1.X, s.Control1.Y)
+			ex, ey := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(c1x) || !finite(c1y) || !finite(ex) || !finite(ey) {
+				invalidCoord = true
+				return
+			}
+			b.QuadTo(gfxgo.Pt(c1x, c1y), gfxgo.Pt(ex, ey))
+			open = true
+		case GeometryCubic:
+			c1x, c1y := matrix.Transform(s.Control1.X, s.Control1.Y)
+			c2x, c2y := matrix.Transform(s.Control2.X, s.Control2.Y)
+			ex, ey := matrix.Transform(s.End.X, s.End.Y)
+			if !finite(c1x) || !finite(c1y) || !finite(c2x) || !finite(c2y) || !finite(ex) || !finite(ey) {
+				invalidCoord = true
+				return
+			}
+			b.CubicTo(gfxgo.Pt(c1x, c1y), gfxgo.Pt(c2x, c2y), gfxgo.Pt(ex, ey))
+			open = true
+		case GeometryClose:
+			b.Close()
+			open = false
+		case GeometryArc:
+			hasArc = true
+		}
+	})
+	if err != nil {
+		b.Reset()
+		gfxPathBuilderPool.Put(b)
+		return gfxgo.Path{}, false, err
+	}
+	if hasArc || invalidCoord {
+		b.Reset()
+		gfxPathBuilderPool.Put(b)
+		return gfxgo.Path{}, false, nil
+	}
+	if closeSubpaths && open {
+		b.Close()
+	}
+	p := b.Build()
+	b.Reset()
+	gfxPathBuilderPool.Put(b)
+	return p, true, nil
 }
 
 // paintVisible 判断画刷是否产生可见输出
@@ -829,17 +1057,6 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 		return nil
 	}
 	matrix, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
-	local := object
-	local.Boundary = "0 0 1 1"
-	local.CTM = ""
-	localPath, err := c.geometry.Path(local)
-	if err != nil {
-		return err
-	}
-	path, err := c.geometry.Transform(localPath, matrix)
-	if err != nil {
-		return err
-	}
 	var clip *GeometryPath
 	var patternClip *GeometryPath
 	var gfxLayers []gfxClipLayer
@@ -857,9 +1074,10 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 			patternClip = &rect
 		}
 	} else {
-		clip, err = c.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
-		if err != nil {
-			return err
+		var clipErr error
+		clip, clipErr = c.renderer.objectGeometryClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
+		if clipErr != nil {
+			return clipErr
 		}
 	}
 	useGroup := !c.measure && shouldFill && shouldStroke && objAlpha < 255
@@ -870,6 +1088,7 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 	style := c.objectStyle(styleObj, state.Defaults, linear)
 	shading, _ := renderObjectMatrix(object.Boundary, IdentityMatrix(), state)
 	var fillPaint Paint
+	var err error
 	if shouldFill {
 		fillPaint, err = c.renderer.ResolvePaint(style.fill)
 		if err != nil {
@@ -904,6 +1123,90 @@ func (c *semanticCompiler) pathObject(object PathObject, state RenderState) erro
 				}
 			}
 		}
+	}
+	fillVis := shouldFill && paintVisible(fillPaint)
+	strokeVis := shouldStroke && paintVisible(strokePaint)
+	if !c.measure && !fillVis && !strokeVis {
+		return nil
+	}
+	if c.gfxRec != nil && !c.measure && isDefaultGeometryBackend(c.geometry) && strings.IndexByte(object.AbbreviatedData, 'A') < 0 {
+		if (!fillVis || fillPaint.Kind == PaintSolid) && (!strokeVis || (strokePaint.Kind == PaintSolid && matrixIsSimilarity(linear))) {
+			gfxPath, okDirect, directErr := abbreviatedDataToGfxPath(object.AbbreviatedData, matrix, false)
+			if directErr != nil {
+				return directErr
+			}
+			if okDirect {
+				if gfxPath.Empty() {
+					return nil
+				}
+				if strokeVis {
+					if err := validateStrokeOptions(style.options); err != nil {
+						return err
+					}
+				}
+				if len(gfxLayers) > 0 {
+					var targetBounds *Box
+					var bounds Box
+					hasBounds, boundsOK := false, true
+					if fillVis {
+						pb := gfxPath.Bounds()
+						w, h := pb.Width(), pb.Height()
+						if finite(pb.Min.X) && finite(pb.Min.Y) && finite(w) && finite(h) {
+							bounds, hasBounds = Box{X: pb.Min.X, Y: pb.Min.Y, W: w, H: h}, true
+						} else {
+							boundsOK = false
+						}
+					}
+					if boundsOK && strokeVis {
+						if sb, ok := gfxStrokeConservativeBounds(gfxPath, style.options); ok {
+							if hasBounds {
+								bounds = richUnion(bounds, sb)
+							} else {
+								bounds, hasBounds = sb, true
+							}
+						} else {
+							boundsOK = false
+						}
+					}
+					if boundsOK && hasBounds {
+						targetBounds = &bounds
+					}
+					pushed := c.pushGfxClipStack(gfxLayers, targetBounds)
+					defer c.popGfxClipStack(pushed)
+				}
+				if useGroup {
+					c.BeginTransparencyGroup(objAlpha)
+					defer c.EndTransparencyGroup()
+				}
+				c.gfxRec.SetMatrix(c.gfxPxScale)
+				if fillVis {
+					rule := gfxgo.FillNonZero
+					if object.Rule == "Even-Odd" {
+						rule = gfxgo.FillEvenOdd
+					}
+					c.gfxRec.Fill(gfxPath, rule, gfxgo.Solid(gfxgo.FromPremulRGBA(fillPaint.Color)))
+				}
+				if strokeVis {
+					st := gfxStrokeStyleFromOptions(style.options)
+					if st.Tolerance <= 0 {
+						st.Tolerance = max(0.002, 0.25/c.gfxScale)
+					}
+					c.gfxRec.Stroke(gfxPath, st, gfxgo.Solid(gfxgo.FromPremulRGBA(strokePaint.Color)))
+				}
+				return nil
+			}
+		}
+	}
+	local := object
+	local.Boundary = "0 0 1 1"
+	local.CTM = ""
+	localPath, err := c.geometry.Path(local)
+	if err != nil {
+		return err
+	}
+	path, err := c.geometry.Transform(localPath, matrix)
+	if err != nil {
+		return err
 	}
 	if len(gfxLayers) > 0 {
 		var targetBounds *Box
@@ -1089,13 +1392,17 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 						}
 					}
 					var clipPath gfxgo.Path
-					if !useNativeClip && directRun.clip != nil && len(*directRun.clip) > 0 {
-						clipPath, err = geometryPathToGfxPath(c.geometry, *directRun.clip)
-						if err != nil {
-							return err
-						}
-						if clipPath.Empty() {
-							return nil
+					if !useNativeClip {
+						if directRun.hasClipRect {
+							clipPath = rectGfxPath(gfxgo.RectXYWH(directRun.clipRect.X, directRun.clipRect.Y, directRun.clipRect.W, directRun.clipRect.H))
+						} else if directRun.clip != nil && len(*directRun.clip) > 0 {
+							clipPath, err = geometryPathToGfxPath(c.geometry, *directRun.clip)
+							if err != nil {
+								return err
+							}
+							if clipPath.Empty() {
+								return nil
+							}
 						}
 					}
 					if useGroup {
@@ -1559,27 +1866,59 @@ func (c *semanticCompiler) resolveGfxClipStack(clips *Clips, boundary string, lo
 				if singlePath == nil {
 					return nil, Box{}, false, true, nil
 				}
-				raw, err := ParseGeometryPath(singlePath.AbbreviatedData)
-				if err != nil {
-					return nil, Box{}, false, false, err
-				}
-				if len(raw) == 0 {
-					return nil, Box{}, false, true, nil
-				}
 				areaCTM := clipMat.Multiply(NewMatrix(singleArea.CTM))
 				pBox, _ := ParseBox(singlePath.Boundary)
 				pLocal := NewMatrix(singlePath.CTM)
 				m := areaCTM.Multiply(TranslationMatrix(pBox.X, pBox.Y)).Multiply(pLocal)
-				transformed, err := c.geometry.Transform(geometryClose(raw), m)
-				if err != nil {
-					return nil, Box{}, false, false, err
-				}
 				rule := gfxgo.FillNonZero
 				if singlePath.Rule == "Even-Odd" {
 					rule = gfxgo.FillEvenOdd
 				}
-				if empty, err := addGeomPath(transformed, rule); err != nil || empty {
-					return nil, Box{}, false, empty, err
+				if isDefaultGeometryBackend(c.geometry) && strings.IndexByte(singlePath.AbbreviatedData, 'A') < 0 {
+					gp, okDirect, directErr := abbreviatedDataToGfxPath(singlePath.AbbreviatedData, m, true)
+					if directErr != nil {
+						return nil, Box{}, false, false, directErr
+					}
+					if okDirect {
+						if gp.Empty() {
+							return nil, Box{}, false, true, nil
+						}
+						pb := gp.Bounds()
+						if !intersectBounds(Box{X: pb.Min.X, Y: pb.Min.Y, W: pb.Width(), H: pb.Height()}) {
+							return nil, Box{}, false, true, nil
+						}
+						nonRect = append(nonRect, gfxClipLayer{path: gp, rule: rule})
+					} else {
+						raw, err := ParseGeometryPath(singlePath.AbbreviatedData)
+						if err != nil {
+							return nil, Box{}, false, false, err
+						}
+						if len(raw) == 0 {
+							return nil, Box{}, false, true, nil
+						}
+						transformed, err := c.geometry.Transform(geometryClose(raw), m)
+						if err != nil {
+							return nil, Box{}, false, false, err
+						}
+						if empty, err := addGeomPath(transformed, rule); err != nil || empty {
+							return nil, Box{}, false, empty, err
+						}
+					}
+				} else {
+					raw, err := ParseGeometryPath(singlePath.AbbreviatedData)
+					if err != nil {
+						return nil, Box{}, false, false, err
+					}
+					if len(raw) == 0 {
+						return nil, Box{}, false, true, nil
+					}
+					transformed, err := c.geometry.Transform(geometryClose(raw), m)
+					if err != nil {
+						return nil, Box{}, false, false, err
+					}
+					if empty, err := addGeomPath(transformed, rule); err != nil || empty {
+						return nil, Box{}, false, empty, err
+					}
 				}
 				if singlePath.Boundary != "" || singlePath.Clips != nil {
 					subLayers, _, _, subEmpty, subErr := c.resolveGfxClipStack(singlePath.Clips, singlePath.Boundary, pLocal, RenderState{Parent: &areaCTM, BoundaryInCTM: true})
@@ -1632,15 +1971,13 @@ func (c *semanticCompiler) resolveGfxClipStack(clips *Clips, boundary string, lo
 	}
 	layers := make([]gfxClipLayer, 0, len(nonRect)+1)
 	if hasRect {
-		var b gfxgo.PathBuilder
-		b.AddRect(gfxgo.RectXYWH(rectBox.X, rectBox.Y, rectBox.W, rectBox.H))
-		layers = append(layers, gfxClipLayer{path: b.Build(), rule: gfxgo.FillNonZero, isRect: true, rect: rectBox})
+		layers = append(layers, gfxClipLayer{rule: gfxgo.FillNonZero, isRect: true, rect: rectBox})
 	}
 	layers = append(layers, nonRect...)
 	return layers, clipBounds, hasBounds, false, nil
 }
 
-// pushGfxClipStack 将原生裁剪层压入gfxgo.Recorder裁剪栈，按可选目标外接矩形跳过冗余全包含矩形层
+// pushGfxClipStack 将原生裁剪层压入gfxgo.Recorder裁剪栈，按可选目标外接矩形跳过冗余全包含矩形层并延迟构造矩形路径
 // 入参: layers 裁剪层列表, targetBounds 可选目标图元外接矩形
 // 返回: int 实际压栈层数
 func (c *semanticCompiler) pushGfxClipStack(layers []gfxClipLayer, targetBounds *Box) int {
@@ -1657,7 +1994,11 @@ func (c *semanticCompiler) pushGfxClipStack(layers []gfxClipLayer, targetBounds 
 		if pushed == 0 {
 			c.gfxRec.SetMatrix(c.gfxPxScale)
 		}
-		c.gfxRec.PushClip(layer.path, layer.rule)
+		clipPath := layer.path
+		if layer.isRect && clipPath.Empty() {
+			clipPath = rectGfxPath(gfxgo.RectXYWH(layer.rect.X, layer.rect.Y, layer.rect.W, layer.rect.H))
+		}
+		c.gfxRec.PushClip(clipPath, layer.rule)
 		pushed++
 	}
 	return pushed

@@ -463,11 +463,7 @@ func optimizeJXRResource(ctx context.Context, data []byte, options CompressionOp
 	if rx > 0 && ry > 0 && !math.IsNaN(rx) && !math.IsNaN(ry) && !math.IsInf(rx, 0) && !math.IsInf(ry, 0) {
 		density = baseimage.Density{X: rx / 0.0254, Y: ry / 0.0254, Unit: 1}
 	}
-	raster, err := dec.Decode(ctx)
-	if err != nil {
-		return data, ctx.Err()
-	}
-	pixels, err := raster.Display(ctx, &jxrgo.DisplayOptions{ApplyICC: true, Limits: jxrgo.Limits{MaxMemoryBytes: uint64(outputOptimizationBufferLimit)}})
+	pixels, err := dec.DecodeDisplay(ctx)
 	if err != nil || pixels == nil {
 		return data, ctx.Err()
 	}

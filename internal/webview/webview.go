@@ -100,6 +100,9 @@ type host struct {
 	themeDark           bool
 	systemDark          bool
 	systemDarkReady     bool
+	themeIndexKey       string
+	themeIndexData      []byte
+	themeIndexETag      string
 	printerOpMu         sync.Mutex
 	printerMu           sync.Mutex
 	printerServer       *printer.Server
@@ -1593,15 +1596,32 @@ func marshalNoEscapeFrameMultiParts(meta any, tails [][]byte) ([][]byte, func(),
 	return parts, discard, nil
 }
 
-// marshalCallRawJSON 将响应值以无HTML转义方式封装为application/json直出Result
+// marshalCallRawJSON 将响应值以无HTML转义与池化零拷贝方式封装为application/json直出Result
 // 入参: value 响应值
 // 返回: guigo.Result JSON原始直出结果, error 编码错误
 func marshalCallRawJSON(value any) (guigo.Result, error) {
-	raw, err := marshalNoEscape(value)
-	if err != nil {
-		return guigo.Result{}, err
+	jb := noEscapeJSONPool.Get().(*noEscapeJSONBuffer)
+	jb.buf.Reset()
+	if err := jb.enc.Encode(value); err != nil {
+		jb.buf.Reset()
+		jb.enc = json.NewEncoder(&jb.buf)
+		jb.enc.SetEscapeHTML(false)
+		if retryErr := jb.enc.Encode(webui.SanitizeJSONFloats(value)); retryErr != nil {
+			putNoEscapeJSONBuffer(jb)
+			return guigo.Result{}, retryErr
+		}
 	}
-	return guigo.Result{RawBytes: raw, ContentType: "application/json"}, nil
+	raw := jb.buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	var releaseOnce sync.Once
+	discard := func() {
+		releaseOnce.Do(func() {
+			putNoEscapeJSONBuffer(jb)
+		})
+	}
+	return guigo.Result{RawBytes: raw, ContentType: "application/json", Discard: discard}, nil
 }
 
 // mayExceedInlinePayload 零假阴性快速判断结果序列化后是否有可能超过内联阈值
@@ -3172,7 +3192,7 @@ func (h *host) httpHandler() http.Handler {
 		}
 		develop := isDevelopBuild()
 		if name == "index.html" {
-			data, err := h.themeIndex()
+			data, cachedETag, err := h.themeIndexWithETag()
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
@@ -3184,10 +3204,9 @@ func (h *host) httpHandler() http.Handler {
 			if develop {
 				header.Set("Cache-Control", "no-store")
 			} else {
-				etag := contentETag(data)
 				header.Set("Cache-Control", indexAssetCacheControl)
-				header.Set("ETag", etag)
-				if matchETag(r.Header.Get("If-None-Match"), etag) {
+				header.Set("ETag", cachedETag)
+				if matchETag(r.Header.Get("If-None-Match"), cachedETag) {
 					w.WriteHeader(http.StatusNotModified)
 					return
 				}
@@ -3471,15 +3490,16 @@ func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*g
 	var contentType, etag string
 	cacheControl := "no-store"
 	if name == "index.html" {
+		var cachedETag string
 		var err error
-		data, err = h.themeIndex()
+		data, cachedETag, err = h.themeIndexWithETag()
 		if err != nil {
 			return nil, false
 		}
 		contentType = "text/html; charset=utf-8"
 		if !isDevelopBuild() {
 			cacheControl = indexAssetCacheControl
-			etag = contentETag(data)
+			etag = cachedETag
 		}
 	} else {
 		meta, found := nativeStaticAssetMeta(name)
@@ -3617,14 +3637,15 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		var data []byte
 		var err error
 		if name == "index.html" {
-			data, err = h.themeIndex()
+			var cachedETag string
+			data, cachedETag, err = h.themeIndexWithETag()
 			if err != nil {
 				return nil, nil
 			}
 			contentType = "text/html; charset=utf-8"
 			if !isDevelopBuild() {
 				cacheControl = indexAssetCacheControl
-				etag = contentETag(data)
+				etag = cachedETag
 			}
 		} else {
 			meta, ok := nativeStaticAssetMeta(name)

@@ -242,7 +242,7 @@
 	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
 }
 
-:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .progress-panel, .assistant-preset-menu) {
+:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu) {
 	backdrop-filter: blur(16px);
 }
 

@@ -1888,6 +1888,18 @@ export class CanvasEditor {
 				node.style.transformOrigin = `${originX}px ${originY}px`;
 				node.style.transform = `rotate(${change.angle}deg)`;
 			};
+			if (this.drag?.item === item && !this.drag.proxyOverlay) this.mountDragProxy(this.drag);
+			const activeProxy = this.drag?.item === item ? this.drag.proxyOverlay : null;
+			if (activeProxy) {
+				activeProxy.style.transformOrigin = `${cxPx}px ${cyPx}px`;
+				activeProxy.style.transform = `rotate(${change.angle}deg)`;
+				for (const member of item.items || [item]) {
+					member.previewed = true;
+					if (item.items && member.node) rotateNode(member.node, member.x, member.y);
+				}
+				rotateNode(item.node, item.x, item.y);
+				return;
+			}
 			for (const member of item.items || [item]) {
 				member.previewed = true;
 				member.artwork?.setAttribute("transform", `rotate(${change.angle} ${cx} ${cy})`);
@@ -1916,9 +1928,11 @@ export class CanvasEditor {
 			}
 			const activeProxy = this.drag?.item === item ? this.drag.proxyOverlay : null;
 			if (activeProxy) {
+				activeProxy.style.transformOrigin = "";
 				activeProxy.style.transform = translateCss;
 				return;
 			}
+			if (this.drag?.proxyOverlay) return;
 			if (item.items && item.items.length > 1) {
 				const groupRecord = this.ensureMultiDragGroup(item);
 				const translate = `translate(${change.x} ${change.y})`;
@@ -1936,7 +1950,20 @@ export class CanvasEditor {
 			}
 			return;
 		}
-		if (this.drag?.item === item && this.drag.proxyOverlay) this.drag.proxyOverlay.style.transform = "";
+		if (this.drag?.item === item && this.drag.corner && !this.drag.proxyOverlay && change.scale !== 1) {
+			this.mountDragProxy(this.drag);
+		}
+		const activeScaleProxy = this.drag?.item === item ? this.drag.proxyOverlay : null;
+		if (activeScaleProxy) {
+			if (change.x || change.y || change.scale !== 1) {
+				const scale = change.scale, x = item.x * (1 - scale) + change.x, y = item.y * (1 - scale) + change.y;
+				activeScaleProxy.style.transformOrigin = "0 0";
+				activeScaleProxy.style.transform = `translate3d(${x * PX_PER_MM}px, ${y * PX_PER_MM}px, 0) scale(${scale})`;
+			} else {
+				activeScaleProxy.style.transformOrigin = "";
+				activeScaleProxy.style.transform = "";
+			}
+		}
 		if (item._dragGroup) this.unmountMultiDragGroup(item);
 		item.previewed = Boolean(change.x || change.y || change.scale !== 1);
 		if (item.node) {
@@ -1949,7 +1976,7 @@ export class CanvasEditor {
 				y: change.y + (member.y - item.y) * (change.scale - 1), scale: change.scale,
 			});
 		}
-		if (item.artwork) {
+		if (item.artwork && !activeScaleProxy && !this.drag?.proxyOverlay) {
 			const scale = change.scale, x = item.x * (1 - scale) + change.x, y = item.y * (1 - scale) + change.y;
 			if (x || y || scale !== 1) item.artwork.setAttribute("transform", `translate(${x} ${y}) scale(${scale})`);
 			else item.artwork.removeAttribute("transform");
@@ -3191,13 +3218,14 @@ export class CanvasEditor {
 			drag.tip?.remove();
 			drag.item.surface.classList.remove("edit-rotating");
 			this.releaseCapture(drag.pointerID);
-			this.syncActiveEditShells();
+			const finishProxy = () => {
+				this.unmountDragProxy(drag);
+				this.restoreItem(drag.item);
+				this.syncActiveEditShells();
+			};
 			if (Math.abs(drag.delta) > 1e-4 && this.options.onRotate) {
-				Promise.resolve(this.options.onRotate(drag.item, drag.delta)).then(
-					() => this.restoreItem(drag.item),
-					() => this.restoreItem(drag.item)
-				);
-			} else this.restoreItem(drag.item);
+				Promise.resolve(this.options.onRotate(drag.item, drag.delta)).then(finishProxy, finishProxy);
+			} else finishProxy();
 			return;
 		}
 		if (drag.shape) {

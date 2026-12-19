@@ -40,6 +40,7 @@ const (
 	aiStreamIdleTimeout   = 120 * time.Second
 	aiStreamBatchInterval = 16 * time.Millisecond
 	aiStreamBatchLimit    = 64
+	aiStreamBatchBytes    = 64 << 10
 )
 
 // aiTransport 复用支持系统代理与长流式响应的原生HTTP传输层
@@ -84,6 +85,12 @@ type aiRequestArgs struct {
 	Method  string
 	Headers map[string]string
 	Body    string
+}
+
+// aiStreamLine 表示异步读行Goroutine向批聚合主循环传递的单行结果
+type aiStreamLine struct {
+	line string
+	err  error
 }
 
 // aiStreamCancel 标识单次在途AI流式请求的独立取消句柄及覆盖状态
@@ -339,15 +346,54 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		})
 		defer idleTimer.Stop()
 		reader := bufio.NewReaderSize(resp.Body, 32<<10)
+		lineCh := make(chan aiStreamLine, aiStreamBatchLimit)
+		go func() {
+			defer close(lineCh)
+			for {
+				line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
+				select {
+				case lineCh <- aiStreamLine{line: line, err: readErr}:
+				case <-streamCtx.Done():
+					return
+				}
+				if readErr != nil {
+					return
+				}
+			}
+		}()
 		pending := make([]string, 0, aiStreamBatchLimit)
-		lastFlush := time.Now()
+		pendingBytes := 0
+		flushTimer := time.NewTimer(aiStreamBatchInterval)
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		defer flushTimer.Stop()
+		timerArmed := false
+		var timerCh <-chan time.Time
+		disarmTimer := func() {
+			if !timerArmed {
+				return
+			}
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			timerArmed = false
+			timerCh = nil
+		}
 		flushLines := func() bool {
+			disarmTimer()
 			if len(pending) == 0 {
 				return true
 			}
 			batch := append([]string(nil), pending...)
 			pending = pending[:0]
-			lastFlush = time.Now()
+			pendingBytes = 0
 			if err := h.emitContext(streamCtx, "ofdgo.intelligence", map[string]any{
 				"id":    reqArgs.ID,
 				"type":  "lines",
@@ -370,37 +416,68 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 			}
 		}
 		for {
-			line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
-			if len(line) > 0 {
-				idleTimer.Reset(aiStreamIdleTimeout)
-			}
-			if isSuperseded() {
-				return
-			}
-			if readErr != nil && streamCtx.Err() != nil {
+			select {
+			case <-streamCtx.Done():
 				emitStreamStop()
 				return
-			}
-			if len(line) > 0 {
-				pending = append(pending, strings.TrimRight(line, "\r\n"))
-				if len(pending) >= aiStreamBatchLimit || reader.Buffered() == 0 || time.Since(lastFlush) >= aiStreamBatchInterval {
-					if !flushLines() {
-						emitStreamStop()
-						return
-					}
+			case <-timerCh:
+				timerArmed = false
+				timerCh = nil
+				if isSuperseded() {
+					return
 				}
-			}
-			if readErr != nil {
 				if !flushLines() {
 					emitStreamStop()
 					return
 				}
-				if errors.Is(readErr, io.EOF) {
-					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "done"})
-				} else {
-					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": readErr.Error()})
+			case item, ok := <-lineCh:
+				if isSuperseded() {
+					return
 				}
-				return
+				if !ok {
+					if streamCtx.Err() != nil {
+						emitStreamStop()
+						return
+					}
+					if !flushLines() {
+						emitStreamStop()
+						return
+					}
+					emitTerminal(map[string]any{"id": reqArgs.ID, "type": "done"})
+					return
+				}
+				if item.err != nil && streamCtx.Err() != nil {
+					emitStreamStop()
+					return
+				}
+				if len(item.line) > 0 {
+					idleTimer.Reset(aiStreamIdleTimeout)
+					trimmed := strings.TrimRight(item.line, "\r\n")
+					pending = append(pending, trimmed)
+					pendingBytes += len(trimmed)
+					if len(pending) >= aiStreamBatchLimit || pendingBytes >= aiStreamBatchBytes {
+						if !flushLines() {
+							emitStreamStop()
+							return
+						}
+					} else if !timerArmed {
+						flushTimer.Reset(aiStreamBatchInterval)
+						timerArmed = true
+						timerCh = flushTimer.C
+					}
+				}
+				if item.err != nil {
+					if !flushLines() {
+						emitStreamStop()
+						return
+					}
+					if errors.Is(item.err, io.EOF) {
+						emitTerminal(map[string]any{"id": reqArgs.ID, "type": "done"})
+					} else {
+						emitTerminal(map[string]any{"id": reqArgs.ID, "type": "error", "message": item.err.Error()})
+					}
+					return
+				}
 			}
 		}
 	}()

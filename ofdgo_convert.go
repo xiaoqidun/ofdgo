@@ -1290,6 +1290,7 @@ func detectFormatContext(ctx context.Context, input *Input, compatibility Compat
 	}
 	archive, err := zip.NewReader(input, size)
 	if err == nil {
+		registerFastZipDecompressor(archive)
 		reader := &Reader{zip: archive, compatibility: compatibility}
 		if err := reader.indexPackage(); err != nil {
 			return "", err

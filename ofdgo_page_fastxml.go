@@ -5227,3 +5227,777 @@ func (s *fastXMLScanner) streamTextObject(tag fastXMLTag, cfg *streamPageTextCon
 	appendStreamTextString(dst, pos.Run.Text)
 	return true
 }
+
+// decodeResFast 在标准UTF-8资源XML上执行零反射流式解码，遇特殊编码或异常语法返回false以回退标准库
+// 入参: ctx 取消Context, data 资源XML原始字节
+// 返回: Res 资源结构, bool 是否完成快速解码, error 取消错误
+func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Res{}, false, err
+	}
+	if len(data) < 7 {
+		return Res{}, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return Res{}, false, nil
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.arena = graphicObjectArena{}
+	s.internLen = 0
+	s.scratchCodes = s.scratchCodes[:0]
+	s.scratchPending = s.scratchPending[:0]
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	s.steps = 0
+	s.clipDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		s.arena = graphicObjectArena{}
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		clear(s.scratchCodes[:cap(s.scratchCodes)])
+		s.scratchCodes = s.scratchCodes[:0]
+		clear(s.scratchPending[:cap(s.scratchPending)])
+		s.scratchPending = s.scratchPending[:0]
+		clear(s.scratchCG[:cap(s.scratchCG)])
+		s.scratchCG = s.scratchCG[:0]
+		s.scratchOffsets = s.scratchOffsets[:0]
+		s.scratchLengths = s.scratchLengths[:0]
+		if cap(s.textScratch) > 64<<10 {
+			s.textScratch = nil
+		} else {
+			s.textScratch = s.textScratch[:0]
+		}
+		if cap(s.chunkScratch) > 64<<10 {
+			s.chunkScratch = nil
+		} else {
+			s.chunkScratch = s.chunkScratch[:0]
+		}
+		s.err = nil
+		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+			fastXMLScannerPool.Put(s)
+		}
+	}()
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Res" {
+		if s.err != nil {
+			return Res{}, false, s.err
+		}
+		if err := ctx.Err(); err != nil {
+			return Res{}, false, err
+		}
+		return Res{}, false, nil
+	}
+	res := Res{XMLName: xml.Name{Space: root.space, Local: "Res"}}
+	for _, a := range root.attrs {
+		if string(a.local) == "BaseLoc" {
+			v, decOK := decodeXMLAttrValue(a.val)
+			if !decOK {
+				return Res{}, false, nil
+			}
+			res.BaseLoc = v
+			break
+		}
+	}
+	if !root.selfEnd {
+		parentName := res.XMLName
+		for {
+			child, childOK := s.nextChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					return Res{}, false, s.err
+				}
+				break
+			}
+			if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+				if !s.skipElement(child) {
+					return Res{}, false, s.err
+				}
+				continue
+			}
+			switch string(child.local) {
+			case "ColorSpaces":
+				if !s.decodeResColorSpaces(child, &res.ColorSpaces.ColorSpace) {
+					return Res{}, false, s.err
+				}
+			case "Fonts":
+				if !s.decodeResFonts(child, &res.Fonts.Font) {
+					return Res{}, false, s.err
+				}
+			case "MultiMedias":
+				if !s.decodeResMultiMedias(child, &res.MultiMedias.MultiMedia) {
+					return Res{}, false, s.err
+				}
+			case "DrawParams":
+				if !s.decodeResDrawParams(child, &res.DrawParams.DrawParam) {
+					return Res{}, false, s.err
+				}
+			case "CompositeGraphicUnits":
+				if !s.decodeResCompositeUnits(child, &res.CompositeGraphicUnits.CompositeGraphicUnit) {
+					return Res{}, false, s.err
+				}
+			default:
+				if !s.skipElement(child) {
+					return Res{}, false, s.err
+				}
+			}
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return Res{}, false, err
+		}
+		return Res{}, false, s.err
+	}
+	return res, true, nil
+}
+
+// decodeResColorSpaces 零反射解码ColorSpaces集合
+// 入参: parent ColorSpaces起始标签, dst 输出颜色空间切片指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeResColorSpaces(parent fastXMLTag, dst *[]ColorSpace) bool {
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "ColorSpace" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		cs := ColorSpace{BitsPerComponent: 8}
+		for _, a := range child.attrs {
+			switch string(a.local) {
+			case "ID":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				cs.ID = v
+			case "Type":
+				v, decOK := s.decodeAttrIntern(a.val)
+				if !decOK {
+					return false
+				}
+				cs.Type = v
+			case "Profile":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				cs.Profile = v
+			case "BitsPerComponent":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					bits, err := strconv.Atoi(trimmed)
+					if err != nil {
+						return false
+					}
+					cs.BitsPerComponent = bits
+					cs.bitsSet = true
+				}
+			}
+		}
+		if !child.selfEnd {
+			csName := xml.Name{Space: child.space, Local: string(child.local)}
+			for {
+				sub, subOK := s.nextChildOrEnd(child.fullName)
+				if !subOK {
+					s.popNS(child.nsMark)
+					if s.failed {
+						return false
+					}
+					break
+				}
+				if !ofdXMLChild(csName, xml.Name{Space: sub.space, Local: string(sub.local)}) || string(sub.local) != "Palette" {
+					if !s.skipElement(sub) {
+						return false
+					}
+					continue
+				}
+				if !sub.selfEnd {
+					palName := xml.Name{Space: sub.space, Local: string(sub.local)}
+					for {
+						cv, cvOK := s.nextChildOrEnd(sub.fullName)
+						if !cvOK {
+							s.popNS(sub.nsMark)
+							if s.failed {
+								return false
+							}
+							break
+						}
+						if !ofdXMLChild(palName, xml.Name{Space: cv.space, Local: string(cv.local)}) || string(cv.local) != "CV" {
+							if !s.skipElement(cv) {
+								return false
+							}
+							continue
+						}
+						text, textOK := s.readCharData(cv)
+						if !textOK {
+							return false
+						}
+						cs.Palette = append(cs.Palette, text)
+					}
+				} else {
+					s.popNS(sub.nsMark)
+				}
+			}
+		} else {
+			s.popNS(child.nsMark)
+		}
+		*dst = append(*dst, cs)
+	}
+}
+
+// decodeResFonts 零反射解码Fonts集合
+// 入参: parent Fonts起始标签, dst 输出字体切片指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeResFonts(parent fastXMLTag, dst *[]Font) bool {
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Font" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		font := Font{Charset: "unicode"}
+		for _, a := range child.attrs {
+			switch string(a.local) {
+			case "ID":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				font.ID = v
+			case "FontName":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				font.FontName = v
+			case "FamilyName":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				font.FamilyName = v
+			case "Charset":
+				v, decOK := s.decodeAttrIntern(a.val)
+				if !decOK {
+					return false
+				}
+				if strings.TrimSpace(v) != "" {
+					font.Charset = v
+				}
+			case "Italic":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					flag, err := strconv.ParseBool(trimmed)
+					if err != nil {
+						return false
+					}
+					font.Italic = flag
+				}
+			case "Bold":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					flag, err := strconv.ParseBool(trimmed)
+					if err != nil {
+						return false
+					}
+					font.Bold = flag
+				}
+			case "Serif":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					flag, err := strconv.ParseBool(trimmed)
+					if err != nil {
+						return false
+					}
+					font.Serif = flag
+				}
+			case "FixedWidth":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					flag, err := strconv.ParseBool(trimmed)
+					if err != nil {
+						return false
+					}
+					font.FixedWidth = flag
+				}
+			}
+		}
+		if !child.selfEnd {
+			fontName := xml.Name{Space: child.space, Local: string(child.local)}
+			for {
+				sub, subOK := s.nextChildOrEnd(child.fullName)
+				if !subOK {
+					s.popNS(child.nsMark)
+					if s.failed {
+						return false
+					}
+					break
+				}
+				if !ofdXMLChild(fontName, xml.Name{Space: sub.space, Local: string(sub.local)}) || string(sub.local) != "FontFile" {
+					if !s.skipElement(sub) {
+						return false
+					}
+					continue
+				}
+				text, textOK := s.readCharData(sub)
+				if !textOK {
+					return false
+				}
+				font.FontFile = text
+			}
+		} else {
+			s.popNS(child.nsMark)
+		}
+		*dst = append(*dst, font)
+	}
+}
+
+// decodeResMultiMedias 零反射解码MultiMedias集合
+// 入参: parent MultiMedias起始标签, dst 输出多媒体切片指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeResMultiMedias(parent fastXMLTag, dst *[]MultiMedia) bool {
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "MultiMedia" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		var mm MultiMedia
+		for _, a := range child.attrs {
+			switch string(a.local) {
+			case "ID":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				mm.ID = v
+			case "Type":
+				v, decOK := s.decodeAttrIntern(a.val)
+				if !decOK {
+					return false
+				}
+				mm.Type = v
+			case "Format":
+				v, decOK := s.decodeAttrIntern(a.val)
+				if !decOK {
+					return false
+				}
+				mm.Format = v
+			}
+		}
+		if !child.selfEnd {
+			mmName := xml.Name{Space: child.space, Local: string(child.local)}
+			for {
+				sub, subOK := s.nextChildOrEnd(child.fullName)
+				if !subOK {
+					s.popNS(child.nsMark)
+					if s.failed {
+						return false
+					}
+					break
+				}
+				if !ofdXMLChild(mmName, xml.Name{Space: sub.space, Local: string(sub.local)}) || string(sub.local) != "MediaFile" {
+					if !s.skipElement(sub) {
+						return false
+					}
+					continue
+				}
+				text, textOK := s.readCharData(sub)
+				if !textOK {
+					return false
+				}
+				mm.MediaFile = text
+			}
+		} else {
+			s.popNS(child.nsMark)
+		}
+		*dst = append(*dst, mm)
+	}
+}
+
+// decodeResDrawParams 零反射解码DrawParams集合
+// 入参: parent DrawParams起始标签, dst 输出绘制参数切片指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeResDrawParams(parent fastXMLTag, dst *[]DrawParam) bool {
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "DrawParam" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		var dp DrawParam
+		for _, a := range child.attrs {
+			switch string(a.local) {
+			case "ID":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				dp.ID = v
+			case "Relative":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				dp.Relative = v
+			case "Join":
+				v, decOK := s.decodeAttrIntern(a.val)
+				if !decOK {
+					return false
+				}
+				dp.Join = v
+			case "Cap":
+				v, decOK := s.decodeAttrIntern(a.val)
+				if !decOK {
+					return false
+				}
+				dp.Cap = v
+			case "DashPattern":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				dp.DashPattern = v
+				dp.DashPatternSet = v == ""
+			case "LineWidth":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					num, err := strconv.ParseFloat(trimmed, 64)
+					if err != nil {
+						return false
+					}
+					dp.LineWidth = num
+				}
+				dp.LineWidthSet = dp.LineWidth == 0
+			case "MiterLimit":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					num, err := strconv.ParseFloat(trimmed, 64)
+					if err != nil {
+						return false
+					}
+					dp.MiterLimit = num
+				}
+				dp.MiterLimitSet = dp.MiterLimit == 0
+			case "DashOffset":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				dp.DashOffset = new(float64)
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					num, err := strconv.ParseFloat(trimmed, 64)
+					if err != nil {
+						return false
+					}
+					*dp.DashOffset = num
+				}
+			}
+		}
+		if !child.selfEnd {
+			dpName := xml.Name{Space: child.space, Local: string(child.local)}
+			for {
+				sub, subOK := s.nextChildOrEnd(child.fullName)
+				if !subOK {
+					s.popNS(child.nsMark)
+					if s.failed {
+						return false
+					}
+					break
+				}
+				if !ofdXMLChild(dpName, xml.Name{Space: sub.space, Local: string(sub.local)}) {
+					if !s.skipElement(sub) {
+						return false
+					}
+					continue
+				}
+				switch string(sub.local) {
+				case "FillColor":
+					fc, fcOK := s.decodeFillColor(sub)
+					if !fcOK {
+						return false
+					}
+					dp.FillColor = fc
+				case "StrokeColor":
+					fc, fcOK := s.decodeFillColor(sub)
+					if !fcOK {
+						return false
+					}
+					sc := StrokeColor(*fc)
+					dp.StrokeColor = &sc
+				default:
+					if !s.skipElement(sub) {
+						return false
+					}
+				}
+			}
+		} else {
+			s.popNS(child.nsMark)
+		}
+		*dst = append(*dst, dp)
+	}
+}
+
+// decodeResCompositeUnits 零反射解码CompositeGraphicUnits集合
+// 入参: parent CompositeGraphicUnits起始标签, dst 输出复合图元切片指针
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeResCompositeUnits(parent fastXMLTag, dst *[]CompositeGraphicUnit) bool {
+	if parent.selfEnd {
+		s.popNS(parent.nsMark)
+		return true
+	}
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			s.popNS(parent.nsMark)
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "CompositeGraphicUnit" {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		var cgu CompositeGraphicUnit
+		for _, a := range child.attrs {
+			switch string(a.local) {
+			case "ID":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				cgu.ID = v
+			case "Width":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if v != "" {
+					cgu.extentSet = true
+					num, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil {
+						return false
+					}
+					cgu.Width = num
+				}
+			case "Height":
+				v, decOK := decodeXMLAttrValue(a.val)
+				if !decOK {
+					return false
+				}
+				if v != "" {
+					cgu.extentSet = true
+					num, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil {
+						return false
+					}
+					cgu.Height = num
+				}
+			}
+		}
+		if !child.selfEnd {
+			if !s.decodeResCompositeChildren(child, &cgu) {
+				return false
+			}
+		}
+		s.popNS(child.nsMark)
+		*dst = append(*dst, cgu)
+	}
+}
+
+// decodeResCompositeChildren 零反射解码CompositeGraphicUnit或其Content子节点内容
+// 入参: parent 容器起始标签, cgu 目标复合图元
+// 返回: bool 是否成功
+func (s *fastXMLScanner) decodeResCompositeChildren(parent fastXMLTag, cgu *CompositeGraphicUnit) bool {
+	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
+	for {
+		child, ok := s.nextChildOrEnd(parent.fullName)
+		if !ok {
+			return !s.failed
+		}
+		if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+			if !s.skipElement(child) {
+				return false
+			}
+			continue
+		}
+		switch string(child.local) {
+		case "Thumbnail":
+			v, decOK := s.readCharData(child)
+			if !decOK {
+				return false
+			}
+			cgu.Thumbnail = strings.TrimSpace(v)
+		case "Substitution":
+			v, decOK := s.readCharData(child)
+			if !decOK {
+				return false
+			}
+			cgu.Substitution = strings.TrimSpace(v)
+		case "Content":
+			if !child.selfEnd {
+				if !s.decodeResCompositeChildren(child, cgu) {
+					return false
+				}
+			}
+			s.popNS(child.nsMark)
+		case "TextObject":
+			obj := s.arena.allocText()
+			if !s.decodeTextObject(child, obj, false) {
+				return false
+			}
+			cgu.Objects = append(cgu.Objects, GraphicObject{Type: "TextObject", TextObject: obj})
+			cgu.TextObject = append(cgu.TextObject, *obj)
+		case "PathObject":
+			obj := s.arena.allocPath()
+			if !s.decodePathObject(child, obj) {
+				return false
+			}
+			cgu.Objects = append(cgu.Objects, GraphicObject{Type: "PathObject", PathObject: obj})
+			cgu.PathObject = append(cgu.PathObject, *obj)
+		case "ImageObject":
+			obj := s.arena.allocImage()
+			if !s.decodeImageObject(child, obj) {
+				return false
+			}
+			cgu.Objects = append(cgu.Objects, GraphicObject{Type: "ImageObject", ImageObject: obj})
+			cgu.ImageObject = append(cgu.ImageObject, *obj)
+		case "CompositeObject":
+			obj := s.arena.allocComposite()
+			if !s.decodeCompositeObject(child, obj, false) {
+				return false
+			}
+			cgu.Objects = append(cgu.Objects, GraphicObject{Type: "CompositeObject", CompositeObject: obj})
+			cgu.CompositeObject = append(cgu.CompositeObject, *obj)
+		case "PageBlock":
+			var id string
+			for _, a := range child.attrs {
+				if string(a.local) == "ID" {
+					v, decOK := decodeXMLAttrValue(a.val)
+					if !decOK {
+						return false
+					}
+					id = v
+					break
+				}
+			}
+			block := PageBlock{ID: id}
+			before := len(cgu.Objects)
+			if !child.selfEnd {
+				if !s.decodeLayerChildren(child, &cgu.Objects, &block.PageBlock, []string{id}, false, true) {
+					return false
+				}
+			}
+			s.popNS(child.nsMark)
+			if len(cgu.Objects) > before {
+				added := cgu.Objects[before:]
+				block.Objects = make([]GraphicObject, len(added))
+				copy(block.Objects, added)
+				for i := range added {
+					if len(added[i].pageBlocks) != 1 {
+						continue
+					}
+					switch added[i].Type {
+					case "TextObject":
+						block.TextObject = append(block.TextObject, *added[i].TextObject)
+					case "PathObject":
+						block.PathObject = append(block.PathObject, *added[i].PathObject)
+					case "ImageObject":
+						block.ImageObject = append(block.ImageObject, *added[i].ImageObject)
+					case "CompositeObject":
+						block.CompositeObject = append(block.CompositeObject, *added[i].CompositeObject)
+					}
+				}
+			}
+			cgu.PageBlock = append(cgu.PageBlock, block)
+		default:
+			if !s.skipElement(child) {
+				return false
+			}
+		}
+	}
+}

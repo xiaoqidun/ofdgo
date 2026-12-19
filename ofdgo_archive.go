@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"fmt"
 	"hash/crc32"
@@ -32,14 +31,6 @@ import (
 
 // archiveParallelMaxBytes 限制单条目并发预压缩的内存上限，超限文件回退主线程流式写出
 const archiveParallelMaxBytes = 32 << 20
-
-// archiveDefaultDeflaterPool 复用默认压缩等级编码器，不保留输出流引用
-var archiveDefaultDeflaterPool = sync.Pool{
-	New: func() any {
-		writer, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-		return writer
-	},
-}
 
 // ArchiveFile 描述已生成的归档文件，不关闭调用方提供的源读取器
 type ArchiveFile struct {
@@ -65,6 +56,11 @@ type archiveEntryTask struct {
 // pooledGfxFlateWriteCloser 包装gfxgo池化高速DEFLATE压缩器并在关闭时自动归还
 type pooledGfxFlateWriteCloser struct {
 	writer *gfxgo.FlateWriter
+}
+
+// pooledGfxFlateReadCloser 包装gfxgo池化高速DEFLATE解压器并在关闭时自动归还
+type pooledGfxFlateReadCloser struct {
+	reader *gfxgo.FlateReader
 }
 
 // WriteArchive 分块归档文件，保持文件内容，有损选项在此仅提高ZIP压缩等级
@@ -325,6 +321,47 @@ func (p *pooledGfxFlateWriteCloser) Close() error {
 	gfxgo.ReleaseFlateWriter(p.writer)
 	p.writer = nil
 	return err
+}
+
+// Read 读取解压后的字节
+// 入参: data 目标缓冲
+// 返回: int 读取字节数, error 读取或校验错误
+func (p *pooledGfxFlateReadCloser) Read(data []byte) (int, error) {
+	if p.reader == nil {
+		return 0, io.EOF
+	}
+	return p.reader.Read(data)
+}
+
+// WriteTo 零拷贝直通将解压数据写入目标流
+// 入参: dst 目标输出流
+// 返回: int64 写入字节数, error 读写错误
+func (p *pooledGfxFlateReadCloser) WriteTo(dst io.Writer) (int64, error) {
+	if p.reader == nil {
+		return 0, nil
+	}
+	return p.reader.WriteTo(dst)
+}
+
+// Close 归还池化DEFLATE解压器
+// 返回: error 关闭错误
+func (p *pooledGfxFlateReadCloser) Close() error {
+	if p.reader != nil {
+		gfxgo.ReleaseFlateReader(p.reader)
+		p.reader = nil
+	}
+	return nil
+}
+
+// registerFastZipDecompressor 为ZIP阅读器注册gfxgo池化高速DEFLATE解压器
+// 入参: reader ZIP阅读器
+func registerFastZipDecompressor(reader *zip.Reader) {
+	if reader == nil {
+		return
+	}
+	reader.RegisterDecompressor(zip.Deflate, func(src io.Reader) io.ReadCloser {
+		return &pooledGfxFlateReadCloser{reader: gfxgo.AcquireFlateReader(src)}
+	})
 }
 
 // configureArchive 统一归档压缩等级并接入gfxgo高速池化DEFLATE压缩器复用
