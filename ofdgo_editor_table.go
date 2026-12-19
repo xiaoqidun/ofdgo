@@ -1546,13 +1546,11 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 	docBuf.WriteString("</Table>")
 	tagData := docBuf.Bytes()
 	filePath := packageAvailableName(base.reader, nil, e.packageName("Tags/Table.xml"))
-	attrs := ofdAttrs{}
-	attrs.add("TypeID", tableTagType)
-	attrs.add("NameSpace", tableNamespace)
+	tag := CustomTag{TypeID: tableTagType, NameSpace: tableNamespace, FileLoc: "/" + filePath}
 	if base.document.CustomTags.Path != "" && base.customTagCountReady {
 		indexName := base.reader.ResPath(base.document.CustomTags.Path)
 		if existing, readErr := base.reader.readFileViewContext(ctx, indexName); readErr == nil {
-			entry, encErr := editorXMLContainer("CustomTag", attrs, editorXMLText("FileLoc", "/"+filePath))
+			entry, encErr := editorCustomTagEntryXML(nil, tag)
 			if encErr == nil {
 				entry = bytes.TrimPrefix(entry, []byte(xml.Header))
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
@@ -1571,7 +1569,7 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 	if err != nil {
 		return err
 	}
-	entry, err := container.containerXML("CustomTag", attrs, container.textXML("FileLoc", "/"+filePath))
+	entry, err := editorCustomTagEntryXML(container, tag)
 	if err != nil {
 		return err
 	}

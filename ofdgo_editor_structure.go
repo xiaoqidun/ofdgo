@@ -668,8 +668,9 @@ func editorStructureIndexContext(ctx context.Context, base *editorSource, parts 
 		container := root.child("CustomTags")
 		if container == nil || len(container.children) == 0 {
 			name = packageAvailableName(base.reader, nil, path.Join(base.reader.rootDir, "CustomTags.xml"))
-			data, err = root.containerXML("CustomTags", nil, nil)
+			data, err = (&editorXML{name: xml.Name{Space: root.name.Space}}).containerXML("CustomTags", nil, nil)
 			if err == nil {
+				data = append([]byte(xml.Header), data...)
 				root, err = parseEditorXMLContext(ctx, data)
 			}
 			if err != nil {
@@ -699,6 +700,24 @@ func editorStructureNode(root *editorXML, path []int) (*editorXML, error) {
 		root = root.children[index]
 	}
 	return root, nil
+}
+
+// editorCustomTagEntryXML 编码标引入口节点，parent为空时复用标准ofd前缀作用域
+// 入参: parent 目标标引索引容器，可为nil, tag 标引入口
+// 返回: []byte CustomTag节点XML, error 编码错误
+func editorCustomTagEntryXML(parent *editorXML, tag CustomTag) ([]byte, error) {
+	if parent == nil {
+		parent = &editorXML{name: xml.Name{Space: ofdNamespace2016}, attrs: []xml.Attr{{Name: xml.Name{Space: "xmlns", Local: "ofd"}, Value: ofdNamespace2016}}}
+	}
+	var attrs ofdAttrs
+	attrs.add("TypeID", tag.TypeID)
+	attrs.add("NameSpace", tag.NameSpace)
+	var content []byte
+	if tag.SchemaLoc != "" {
+		content = append(content, parent.textXML("SchemaLoc", tag.SchemaLoc)...)
+	}
+	content = append(content, parent.textXML("FileLoc", tag.FileLoc)...)
+	return parent.containerXML("CustomTag", attrs, content)
 }
 
 // Structure 获取当前编辑状态的标引，包括页面和图元删除后的引用调整
@@ -968,18 +987,10 @@ func (e *Editor) addStructureXML(ctx context.Context, tag CustomTag, data []byte
 		tag.SchemaLoc = "/" + name
 	}
 	tag.FileLoc = "/" + e.packageName("Tags/Tag.xml")
-	var attrs ofdAttrs
-	attrs.add("TypeID", tag.TypeID)
-	attrs.add("NameSpace", tag.NameSpace)
 	if base.document.CustomTags.Path != "" && base.customTagCountReady {
 		indexName := base.reader.ResPath(base.document.CustomTags.Path)
 		if existing, readErr := base.reader.readFileViewContext(ctx, indexName); readErr == nil {
-			var content []byte
-			if tag.SchemaLoc != "" {
-				content = append(content, editorXMLText("SchemaLoc", tag.SchemaLoc)...)
-			}
-			content = append(content, editorXMLText("FileLoc", tag.FileLoc)...)
-			entry, encErr := editorXMLContainer("CustomTag", attrs, content)
+			entry, encErr := editorCustomTagEntryXML(nil, tag)
 			if encErr == nil {
 				entry = bytes.TrimPrefix(entry, []byte(xml.Header))
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
@@ -1005,12 +1016,7 @@ func (e *Editor) addStructureXML(ctx context.Context, tag CustomTag, data []byte
 	if err != nil {
 		return 0, err
 	}
-	var content []byte
-	if tag.SchemaLoc != "" {
-		content = append(content, container.textXML("SchemaLoc", tag.SchemaLoc)...)
-	}
-	content = append(content, container.textXML("FileLoc", tag.FileLoc)...)
-	entry, err := container.containerXML("CustomTag", attrs, content)
+	entry, err := editorCustomTagEntryXML(container, tag)
 	if err != nil {
 		return 0, err
 	}

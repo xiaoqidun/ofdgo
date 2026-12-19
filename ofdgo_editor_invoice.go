@@ -45,6 +45,8 @@ type InvoiceUpdateResult struct {
 	Source       InvoiceSource  `json:"source"`
 	Digest       string         `json:"digest"`
 	Synchronized bool           `json:"synchronized"`
+	Synced       int            `json:"synced"`
+	Unbound      int            `json:"unbound,omitempty"`
 	Issues       []InvoiceIssue `json:"issues,omitempty"`
 }
 
@@ -83,6 +85,12 @@ type invoiceBindingEntry struct {
 	index    int
 	record   invoiceBindingRecord
 	bindings []InvoiceBinding
+}
+
+// invoiceFieldKey 唯一标识发票字段及明细索引
+type invoiceFieldKey struct {
+	field string
+	item  int
 }
 
 // invoiceWritableReport 检查待写入载荷包含可识别发票且没有解析诊断
@@ -179,26 +187,40 @@ func invoiceRemapBindings(before, after Invoice, bindings []InvoiceBinding) ([]I
 	return result, nil
 }
 
-// invoiceBindingCoverage 检查修改字段的票面关联覆盖情况
-// 入参: before 原发票, after 新发票, bindings 显式关联
-// 返回: error 未绑定字段错误
-func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) error {
-	type fieldKey struct {
-		field string
-		item  int
-	}
-	old, values := make(map[fieldKey]string), make(map[fieldKey]string)
-	bound := make(map[fieldKey]bool)
+// invoiceChangedFields 收集修改前后值发生变化的发票字段键集合
+// 入参: before 原发票, after 新发票
+// 返回: map[invoiceFieldKey]bool 发生变化字段集合
+func invoiceChangedFields(before, after Invoice) map[invoiceFieldKey]bool {
+	old, values := make(map[invoiceFieldKey]string), make(map[invoiceFieldKey]string)
 	for _, field := range invoiceLayoutFields(before) {
-		old[fieldKey{field.field, field.item}] = field.value
+		old[invoiceFieldKey{field.field, field.item}] = field.value
 	}
 	for _, field := range invoiceLayoutFields(after) {
-		values[fieldKey{field.field, field.item}] = field.value
+		values[invoiceFieldKey{field.field, field.item}] = field.value
 	}
+	changed := make(map[invoiceFieldKey]bool)
+	for key, value := range old {
+		if value != values[key] {
+			changed[key] = true
+		}
+	}
+	for key, value := range values {
+		if value != old[key] {
+			changed[key] = true
+		}
+	}
+	return changed
+}
+
+// invoiceBoundFieldSet 计算显式绑定覆盖的全部字段集合（含同源NodePath与摘要字段等价别名）
+// 入参: before 原发票, after 新发票, bindings 显式关联
+// 返回: map[invoiceFieldKey]bool 已绑定字段集合, error 绑定身份错误
+func invoiceBoundFieldSet(before, after Invoice, bindings []InvoiceBinding) (map[invoiceFieldKey]bool, error) {
+	bound := make(map[invoiceFieldKey]bool)
 	markFactAliases := func(a, b InvoiceFact) {
 		if mapped, ok := invoiceFactBinding(before, a); ok {
 			if next, valid := invoiceFactBinding(after, b); valid && mapped.Field == next.Field && mapped.Item == next.Item {
-				bound[fieldKey{mapped.Field, mapped.Item}] = true
+				bound[invoiceFieldKey{mapped.Field, mapped.Item}] = true
 			}
 		}
 		if a.Source.NodePath == "" || a.Source.NodePath != b.Source.NodePath {
@@ -206,7 +228,7 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 		}
 		for i, candidate := range before.Facts {
 			if candidate.Source.NodePath == a.Source.NodePath && i < len(after.Facts) && after.Facts[i].Source.NodePath == b.Source.NodePath {
-				bound[fieldKey{fmt.Sprintf("facts.%d", i), -1}] = true
+				bound[invoiceFieldKey{fmt.Sprintf("facts.%d", i), -1}] = true
 			}
 		}
 		for i, item := range before.Items {
@@ -215,31 +237,31 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 			}
 			for j, candidate := range item.Fields {
 				if candidate.Source.NodePath == a.Source.NodePath && j < len(after.Items[i].Fields) && after.Items[i].Fields[j].Source.NodePath == b.Source.NodePath {
-					bound[fieldKey{fmt.Sprintf("items.fields.%d", j), i}] = true
+					bound[invoiceFieldKey{fmt.Sprintf("items.fields.%d", j), i}] = true
 				}
 			}
 		}
 	}
 	for _, binding := range bindings {
-		bound[fieldKey{binding.Field, binding.Item}] = true
+		bound[invoiceFieldKey{binding.Field, binding.Item}] = true
 		var oldFacts, newFacts []InvoiceFact
 		name := ""
 		if strings.HasPrefix(binding.Field, "facts.") {
 			oldFacts, newFacts, name = before.Facts, after.Facts, strings.TrimPrefix(binding.Field, "facts.")
 		} else if strings.HasPrefix(binding.Field, "items.fields.") {
 			if binding.Item < 0 || binding.Item >= len(before.Items) || binding.Item >= len(after.Items) {
-				return fmt.Errorf("bound invoice item changed")
+				return nil, fmt.Errorf("bound invoice item changed")
 			}
 			oldFacts, newFacts, name = before.Items[binding.Item].Fields, after.Items[binding.Item].Fields, strings.TrimPrefix(binding.Field, "items.fields.")
 		}
 		if name != "" {
 			index, err := strconv.Atoi(name)
 			if err != nil || index < 0 || index >= len(oldFacts) || index >= len(newFacts) {
-				return fmt.Errorf("bound invoice fact changed")
+				return nil, fmt.Errorf("bound invoice fact changed")
 			}
 			a, b := oldFacts[index], newFacts[index]
 			if a.Name != b.Name || a.Namespace != b.Namespace || a.Context != b.Context || a.Unit != b.Unit {
-				return fmt.Errorf("bound invoice fact identity changed")
+				return nil, fmt.Errorf("bound invoice fact identity changed")
 			}
 			markFactAliases(a, b)
 			continue
@@ -248,7 +270,7 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 			if i < len(after.Facts) {
 				if mapped, ok := invoiceFactBinding(before, a); ok && mapped.Field == binding.Field && mapped.Item == binding.Item {
 					if next, valid := invoiceFactBinding(after, after.Facts[i]); valid && next.Field == binding.Field && next.Item == binding.Item {
-						bound[fieldKey{fmt.Sprintf("facts.%d", i), -1}] = true
+						bound[invoiceFieldKey{fmt.Sprintf("facts.%d", i), -1}] = true
 						markFactAliases(a, after.Facts[i])
 					}
 				}
@@ -262,7 +284,7 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 				if j < len(after.Items[i].Fields) {
 					if mapped, ok := invoiceFactBinding(before, a); ok && mapped.Field == binding.Field && mapped.Item == binding.Item {
 						if next, valid := invoiceFactBinding(after, after.Items[i].Fields[j]); valid && next.Field == binding.Field && next.Item == binding.Item {
-							bound[fieldKey{fmt.Sprintf("items.fields.%d", j), i}] = true
+							bound[invoiceFieldKey{fmt.Sprintf("items.fields.%d", j), i}] = true
 							markFactAliases(a, after.Items[i].Fields[j])
 						}
 					}
@@ -270,17 +292,136 @@ func invoiceBindingCoverage(before, after Invoice, bindings []InvoiceBinding) er
 			}
 		}
 	}
-	for key, value := range old {
-		if value != values[key] && !bound[key] {
-			return fmt.Errorf("changed invoice field %s has no appearance binding", key.field)
+	return bound, nil
+}
+
+// invoiceMatchBindings 基于双向唯一原则自动匹配发票字段与页面文字图元，不猜测歧义重复项
+// 入参: ctx 取消上下文, editor 当前文档编辑器, invoice 发票数据, existing 已有绑定, occupied 其他发票已占用图元集合
+// 返回: []InvoiceBinding 保留已有并追加唯一匹配的新绑定列表, error 取消或页面错误
+func invoiceMatchBindings(ctx context.Context, editor *Editor, invoice Invoice, existing []InvoiceBinding, occupied map[string]bool) ([]InvoiceBinding, error) {
+	boundFields, err := invoiceBoundFieldSet(invoice, invoice, existing)
+	if err != nil {
+		boundFields = make(map[invoiceFieldKey]bool)
+		for _, b := range existing {
+			boundFields[invoiceFieldKey{b.Field, b.Item}] = true
 		}
 	}
-	for key, value := range values {
-		if value != old[key] && !bound[key] {
-			return fmt.Errorf("changed invoice field %s has no appearance binding", key.field)
+	usedObjects := make(map[string]bool, len(occupied)+len(existing))
+	for key := range occupied {
+		usedObjects[key] = true
+	}
+	for _, b := range existing {
+		page, err := editor.Page(b.PageIndex)
+		if err == nil {
+			usedObjects[editorResourceID(page.ID)+"/"+editorResourceID(b.ObjectID)] = true
 		}
 	}
-	return nil
+	type textCandidate struct {
+		pageIndex int
+		objectID  string
+		key       string
+		text      TextObject
+	}
+	var candidates []textCandidate
+	for pageIdx := 0; pageIdx < editor.PageCount(); pageIdx++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		page, err := editor.Page(pageIdx)
+		if err != nil {
+			return nil, err
+		}
+		counts := make(map[string]int)
+		for _, layer := range page.Content.Layer {
+			for _, obj := range layer.Objects {
+				if id := editorResourceID(editorObjectID(obj)); id != "" {
+					counts[id]++
+				}
+			}
+		}
+		for _, layer := range page.Content.Layer {
+			for _, obj := range layer.Objects {
+				if obj.Type != "TextObject" || obj.TextObject == nil {
+					continue
+				}
+				id := obj.TextObject.ID
+				if id == "" || counts[editorResourceID(id)] != 1 {
+					continue
+				}
+				key := editorResourceID(page.ID) + "/" + editorResourceID(id)
+				if usedObjects[key] {
+					continue
+				}
+				raw, ok := invoiceTextRaw(*obj.TextObject)
+				if !ok || strings.TrimSpace(raw) == "" {
+					continue
+				}
+				candidates = append(candidates, textCandidate{pageIndex: pageIdx, objectID: id, key: key, text: *obj.TextObject})
+			}
+		}
+	}
+	var fields []invoiceLayoutField
+	for _, field := range invoiceLayoutFields(invoice) {
+		if strings.TrimSpace(field.value) == "" || field.field == "kind" || field.field == "standard" || field.field == "version" || field.field == "currency" {
+			continue
+		}
+		if boundFields[invoiceFieldKey{field.field, field.item}] {
+			continue
+		}
+		fields = append(fields, field)
+	}
+	fieldHits := make([][]int, len(fields))
+	objHitCount := make([]int, len(candidates))
+	for fi, field := range fields {
+		for ci, cand := range candidates {
+			if invoiceAppearanceMatches(cand.text, field.value) {
+				fieldHits[fi] = append(fieldHits[fi], ci)
+				objHitCount[ci]++
+			}
+		}
+	}
+	result := slices.Clone(existing)
+	for fi, hits := range fieldHits {
+		if len(hits) != 1 {
+			continue
+		}
+		ci := hits[0]
+		if objHitCount[ci] != 1 {
+			continue
+		}
+		cand := candidates[ci]
+		result = append(result, InvoiceBinding{Field: fields[fi].field, Item: fields[fi].item, PageIndex: cand.pageIndex, ObjectID: cand.objectID})
+	}
+	return result, ctx.Err()
+}
+
+// invoiceOccupiedTargets 收集文档内除指定发票外已被其他发票关联占用的图元集合
+// 入参: ctx 取消上下文, r 当前读取器, excludeIndices 需要排除的标引索引集合
+// 返回: map[string]bool 已占用图元集合, error 标引解析错误
+func invoiceOccupiedTargets(ctx context.Context, r *Reader, excludeIndices map[int]bool) (map[string]bool, error) {
+	structures, err := r.StructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	occupied := make(map[string]bool)
+	for i, structure := range structures {
+		if excludeIndices[i] || structure.TypeID != invoiceTagType || structure.Namespace != invoiceNamespace || structure.Error != "" || structure.Root == nil {
+			continue
+		}
+		var walk func(*StructureNode)
+		walk = func(node *StructureNode) {
+			for _, ref := range node.References {
+				for _, id := range ref.ObjectIDs {
+					occupied[editorResourceID(ref.PageID)+"/"+editorResourceID(id)] = true
+				}
+			}
+			for j := range node.Children {
+				walk(&node.Children[j])
+			}
+		}
+		walk(structure.Root)
+	}
+	return occupied, ctx.Err()
 }
 
 // InvoiceCapabilities 获取当前文档版本的发票操作能力
@@ -355,10 +496,12 @@ func (r *Reader) InvoiceCapabilities(ctx context.Context, source InvoiceSource, 
 		}
 		return result, nil
 	}
+	hasEntry := false
 	for _, entry := range entries {
 		if entry.record.Invoice != index {
 			continue
 		}
+		hasEntry = true
 		result.Generate = false
 		result.Reasons["generate"] = "请先解除已有票面关联"
 		result.Sync = result.Edit && len(entry.bindings) > 0
@@ -393,10 +536,59 @@ func (r *Reader) InvoiceCapabilities(ctx context.Context, source InvoiceSource, 
 			_ = editor.Close()
 		}
 	}
+	if !hasEntry && result.Edit && result.Bind {
+		result.Sync = true
+	}
 	if !result.Sync && result.Reasons["sync"] == "" {
-		result.Reasons["sync"] = "当前发票没有可同步的票面关联"
+		result.Reasons["sync"] = "当前发票不支持票面同步"
 	}
 	return result, ctx.Err()
+}
+
+// MatchInvoiceBindings 在保留已有绑定基础上，按双向唯一原则自动匹配当前发票字段与页面文字图元
+// 只读计算建议关联列表，不修改文档内容，跳过歧义重复项与已被其他发票占用的图元
+// 入参: ctx 取消上下文, source 精确来源, index 来源内从0开始的发票索引
+// 返回: []InvoiceBinding 合并后的建议绑定列表, error 来源、索引或读取错误
+func (r *Reader) MatchInvoiceBindings(ctx context.Context, source InvoiceSource, index int) ([]InvoiceBinding, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	data, err := r.ExportInvoice(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	report, err := r.readInvoiceXML(ctx, data, source)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(report.Invoices) {
+		return nil, fmt.Errorf("invoice index out of range")
+	}
+	if report.Invoices[index].Standard == ofdNamespace2016 {
+		return r.invoiceReferenceBindings(ctx, report.Invoices[index])
+	}
+	entries, err := r.invoiceBindings(ctx, source, InvoiceDigest(data), true)
+	if err != nil {
+		return nil, err
+	}
+	var existing []InvoiceBinding
+	exclude := make(map[int]bool)
+	for _, entry := range entries {
+		if entry.record.Invoice == index {
+			existing = entry.bindings
+			exclude[entry.index] = true
+		}
+	}
+	occupied, err := invoiceOccupiedTargets(ctx, r, exclude)
+	if err != nil {
+		return nil, err
+	}
+	editor, err := r.EditorContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer editor.Close()
+	return invoiceMatchBindings(ctx, editor, report.Invoices[index], existing, occupied)
 }
 
 // InvoiceBindings 读取当前来源指定发票的持久化票面关联，页码按当前页序解析
@@ -524,6 +716,21 @@ func (e *Editor) GenerateInvoicePages(ctx context.Context, source InvoiceSource,
 		}
 		return ctx.Err()
 	})
+}
+
+// MatchInvoiceBindings 在编辑快照中按双向唯一原则自动匹配发票字段与页面文字图元，不修改文档
+// 入参: ctx 取消上下文, source 精确来源, index 来源内从0开始的发票索引
+// 返回: []InvoiceBinding 合并后的建议绑定列表, error 快照或匹配错误
+func (e *Editor) MatchInvoiceBindings(ctx context.Context, source InvoiceSource, index int) ([]InvoiceBinding, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r, err := e.Reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return r.MatchInvoiceBindings(ctx, source, index)
 }
 
 // Invoices 获取编辑状态的发票提取结果，不修改文档
@@ -703,12 +910,56 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 			return err
 		}
 		entries, err := r.invoiceBindings(ctx, source, digest, true)
+		var occupied map[string]bool
+		if err == nil && synchronize {
+			exclude := make(map[int]bool, len(entries))
+			for _, entry := range entries {
+				exclude[entry.index] = true
+			}
+			occupied, err = invoiceOccupiedTargets(ctx, r, exclude)
+		}
 		r.Close()
 		if err != nil {
 			return err
 		}
+		autoMatched := make(map[int][]InvoiceBinding)
 		if synchronize && len(entries) == 0 {
-			return fmt.Errorf("invoice has no appearance bindings")
+			for idx := 0; idx < len(previous.Invoices) && idx < len(report.Invoices); idx++ {
+				changed := invoiceChangedFields(previous.Invoices[idx], report.Invoices[idx])
+				if len(changed) == 0 {
+					continue
+				}
+				suggested, matchErr := invoiceMatchBindings(ctx, next, previous.Invoices[idx], nil, occupied)
+				if matchErr != nil {
+					return matchErr
+				}
+				var matched []InvoiceBinding
+				for _, b := range suggested {
+					covered, bErr := invoiceBoundFieldSet(previous.Invoices[idx], report.Invoices[idx], []InvoiceBinding{b})
+					if bErr != nil {
+						continue
+					}
+					hit := false
+					for key := range changed {
+						if covered[key] {
+							hit = true
+							break
+						}
+					}
+					if hit {
+						matched = append(matched, b)
+						if pg, pgErr := next.Page(b.PageIndex); pgErr == nil {
+							occupied[editorResourceID(pg.ID)+"/"+editorResourceID(b.ObjectID)] = true
+						}
+					}
+				}
+				if len(matched) > 0 {
+					autoMatched[idx] = matched
+				}
+			}
+			if len(autoMatched) == 0 {
+				return fmt.Errorf("invoice has no appearance bindings")
+			}
 		}
 		pages := make(map[string]string)
 		for _, entry := range entries {
@@ -729,6 +980,7 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 			return err
 		}
 		newDigest := InvoiceDigest(actual)
+		totalSynced, totalUnbound := 0, 0
 		for _, entry := range entries {
 			if entry.record.Invoice < 0 || entry.record.Invoice >= len(report.Invoices) {
 				return fmt.Errorf("bound invoice no longer exists")
@@ -739,13 +991,16 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 				if err := next.rebuildInvoicePages(ctx, report.Invoices[entry.record.Invoice], entry); err != nil {
 					return err
 				}
+				totalSynced += len(entry.bindings)
 				continue
 			}
 			if entry.record.Invoice >= len(previous.Invoices) {
 				return fmt.Errorf("bound invoice no longer exists")
 			}
+			beforeInv := previous.Invoices[entry.record.Invoice]
+			afterInv := report.Invoices[entry.record.Invoice]
 			originalBindings := slices.Clone(entry.bindings)
-			entry.bindings, err = invoiceRemapBindings(previous.Invoices[entry.record.Invoice], report.Invoices[entry.record.Invoice], entry.bindings)
+			entry.bindings, err = invoiceRemapBindings(beforeInv, afterInv, entry.bindings)
 			if err != nil {
 				return err
 			}
@@ -757,13 +1012,70 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 				}
 				entry.bindings[i].PageIndex = page
 			}
+			bindingsAppended := false
 			if synchronize {
-				if err := invoiceBindingCoverage(previous.Invoices[entry.record.Invoice], report.Invoices[entry.record.Invoice], originalBindings); err != nil {
+				changed := invoiceChangedFields(beforeInv, afterInv)
+				boundSet, err := invoiceBoundFieldSet(beforeInv, afterInv, originalBindings)
+				if err != nil {
 					return err
 				}
-				if err := next.SyncInvoicePages(ctx, report.Invoices[entry.record.Invoice], entry.bindings); err != nil {
+				missingChanged := make(map[invoiceFieldKey]bool)
+				for key := range changed {
+					if !boundSet[key] {
+						missingChanged[key] = true
+					}
+				}
+				if len(missingChanged) > 0 {
+					suggested, matchErr := invoiceMatchBindings(ctx, next, beforeInv, entry.bindings, occupied)
+					if matchErr == nil && len(suggested) > len(entry.bindings) {
+						for _, b := range suggested[len(entry.bindings):] {
+							covered, bErr := invoiceBoundFieldSet(beforeInv, afterInv, []InvoiceBinding{b})
+							if bErr != nil {
+								continue
+							}
+							hit := false
+							for key := range missingChanged {
+								if covered[key] {
+									hit = true
+									break
+								}
+							}
+							if hit {
+								remapped, rErr := invoiceRemapBindings(beforeInv, afterInv, []InvoiceBinding{b})
+								if rErr == nil && len(remapped) == 1 {
+									entry.bindings = append(entry.bindings, remapped[0])
+									bindingsAppended = true
+									for key := range covered {
+										boundSet[key] = true
+										delete(missingChanged, key)
+									}
+									if pg, pgErr := next.Page(b.PageIndex); pgErr == nil {
+										occupied[editorResourceID(pg.ID)+"/"+editorResourceID(b.ObjectID)] = true
+									}
+								}
+							}
+						}
+					}
+				}
+				synced, err := next.syncInvoicePages(ctx, afterInv, entry.bindings)
+				if err != nil {
 					return err
 				}
+				totalSynced += synced
+				totalUnbound += len(missingChanged)
+				if len(changed) > 0 && synced == 0 && len(missingChanged) > 0 {
+					return fmt.Errorf("changed invoice fields have no matching appearance binding")
+				}
+			}
+			if bindingsAppended {
+				root, err := next.invoiceBindingRoot(entry.record, entry.bindings)
+				if err != nil {
+					return err
+				}
+				if err := next.editStructure(entry.index, func(_ []byte, _ *editorXML, _ CustomTag) ([]byte, error) { return encodeStructureNode(root) }); err != nil {
+					return err
+				}
+				continue
 			}
 			encoded, err := json.Marshal(entry.record)
 			if err != nil {
@@ -795,7 +1107,35 @@ func (e *Editor) UpdateInvoice(ctx context.Context, source InvoiceSource, digest
 				return err
 			}
 		}
-		result = InvoiceUpdateResult{Source: updated, Digest: newDigest, Synchronized: synchronize}
+		if synchronize && len(entries) == 0 {
+			for idx := 0; idx < len(previous.Invoices) && idx < len(report.Invoices); idx++ {
+				matched := autoMatched[idx]
+				if len(matched) == 0 {
+					continue
+				}
+				beforeInv, afterInv := previous.Invoices[idx], report.Invoices[idx]
+				remapped, err := invoiceRemapBindings(beforeInv, afterInv, matched)
+				if err != nil {
+					return err
+				}
+				if err := next.SetInvoiceBindings(ctx, updated, idx, remapped); err != nil {
+					return err
+				}
+				synced, err := next.syncInvoicePages(ctx, afterInv, remapped)
+				if err != nil {
+					return err
+				}
+				totalSynced += synced
+				changed := invoiceChangedFields(beforeInv, afterInv)
+				boundSet, _ := invoiceBoundFieldSet(beforeInv, afterInv, matched)
+				for key := range changed {
+					if !boundSet[key] {
+						totalUnbound++
+					}
+				}
+			}
+		}
+		result = InvoiceUpdateResult{Source: updated, Digest: newDigest, Synchronized: synchronize, Synced: totalSynced, Unbound: totalUnbound}
 		if !synchronize {
 			result.Issues = append(result.Issues, InvoiceIssue{Code: "appearance-not-synchronized", Message: "invoice appearance was not synchronized", Source: updated})
 		}

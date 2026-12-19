@@ -31,6 +31,115 @@ import (
 	"unicode/utf8"
 )
 
+// invoiceFactLabels 常见国标发票原始字段4字中文名称映射
+var invoiceFactLabels = map[string]string{
+	"PassengerName":                                      "旅客姓名",
+	"ValidIdNumber":                                      "证件号码",
+	"Endorsement":                                        "签注信息",
+	"NumberOfGpOrder":                                    "采购单号",
+	"ElectronicInvoiceAirTransportReceiptNumber":         "发票号码",
+	"QrCode":                                             "二维条码",
+	"DepartureStation":                                   "出发站点",
+	"DestinationStation":                                 "到达站点",
+	"FlightSegment":                                      "航段序号",
+	"Carrier":                                            "承运单位",
+	"Flight":                                             "航班号码",
+	"Class":                                              "座位等级",
+	"CarrierDate":                                        "乘机日期",
+	"DepartureTime":                                      "起飞时间",
+	"FareBasis":                                          "客票级别",
+	"EffectiveDate":                                      "生效日期",
+	"ExpirationDate":                                     "截止日期",
+	"FreeBaggageAllowance":                               "免费行李",
+	"Fare":                                               "票价金额",
+	"FuelSurcharge":                                      "燃油附加",
+	"VatRate":                                            "税率数值",
+	"VatTaxAmount":                                       "税额数值",
+	"CivilAviationDevelopmentFund":                       "民航基金",
+	"OtherTaxes":                                         "其他税费",
+	"TotalAmount":                                        "合计金额",
+	"ETicketNumber":                                      "客票号码",
+	"VerificationCode":                                   "验真代码",
+	"Insurance":                                          "保险费用",
+	"AgentCode":                                          "网点代号",
+	"IssueParty":                                         "填开单位",
+	"IssueDate":                                          "填开日期",
+	"IssuingStatus":                                      "开票状态",
+	"MarkingOfDomesticOrInternational":                   "航线标识",
+	"NameOfPurchaser":                                    "购方名称",
+	"NameOfSeller":                                       "销方名称",
+	"UnifiedSocialCreditCodeOfPurchaser":                 "购方税号",
+	"TaxpayerIdentificationNumberUnifiedSocialCreditCodeOfPurchaser": "购方税号",
+	"TaxpayerIdentificationNumberUnifiedSocialCreditCodeOfSeller":    "销方税号",
+	"AddressAndTelephoneOfPurchaser":                     "购方电话",
+	"AddressAndTelephoneOfSeller":                        "销方电话",
+	"BankAccountOfPurchaser":                             "购方账号",
+	"BankAccountOfSeller":                                "销方账号",
+	"CodeOfInvoice":                                      "发票代码",
+	"NumberOfInvoice":                                    "发票号码",
+	"IdentifyingCode":                                    "校验代码",
+	"NumberOfInvoiceMachine":                             "机器编号",
+	"TaxControlCode":                                     "密码区码",
+	"InvoiceCode":                                        "发票代码",
+	"InvoiceNo":                                          "发票号码",
+	"InvoiceCheckCode":                                   "校验代码",
+	"MachineNo":                                          "机器编号",
+	"BuyerName":                                          "购方名称",
+	"BuyerTaxID":                                         "购方税号",
+	"BuyerAddrTel":                                       "购方电话",
+	"BuyerFinancialAccount":                              "购方账号",
+	"SellerName":                                         "销方名称",
+	"SellerTaxID":                                        "销方税号",
+	"SellerAddrTel":                                      "销方电话",
+	"SellerFinancialAccount":                             "销方账号",
+	"TaxExclusiveTotalAmount":                            "不含税额",
+	"TaxTotalAmount":                                     "合计税额",
+	"TaxInclusiveTotalAmount":                            "价税合计",
+	"InvoiceClerk":                                       "开票人员",
+	"Payee":                                              "收款人员",
+	"Checker":                                            "复核人员",
+	"Note":                                               "备注说明",
+	"Remarks":                                            "备注说明",
+	"Item":                                               "项目名称",
+	"Specification":                                      "规格型号",
+	"MeasurementDimension":                               "计量单位",
+	"Quantity":                                           "项目数量",
+	"Price":                                              "项目单价",
+	"Amount":                                             "项目金额",
+	"TaxScheme":                                          "项目税率",
+	"TaxAmount":                                          "项目税额",
+	"ElectronicInvoiceRailTicketNumber":                  "发票号码",
+	"TrainNumber":                                        "列车车次",
+	"SeatClass":                                          "席别等级",
+	"SeatNumber":                                         "座位号码",
+	"CarriageNumber":                                     "车厢号码",
+	"ElectronicTicketNumber":                             "电子客票",
+	"TicketPrice":                                        "票面金额",
+	"DateOfDeparture":                                    "乘车日期",
+	"TimeOfDeparture":                                    "开车时间",
+	"IdNumber":                                           "证件号码",
+	"InvoiceNumber":                                      "发票号码",
+	"IssueTime":                                          "开票时间",
+	"RequestTime":                                        "请求时间",
+	"BuyerIdNum":                                         "购方税号",
+	"SellerIdNum":                                        "销方税号",
+	"TotalAmWithoutTax":                                  "不含税额",
+	"TotalTaxAm":                                         "合计税额",
+	"TotalTax-includedAmount":                            "价税合计",
+	"Drawer":                                             "开票人员",
+	"Remark":                                             "备注说明",
+	"ItemName":                                           "项目名称",
+	"SpecMod":                                            "规格型号",
+	"MeaUnits":                                           "计量单位",
+	"UnPrice":                                            "项目单价",
+	"TaxRate":                                            "项目税率",
+	"ComTaxAm":                                           "项目税额",
+	"TypeCode":                                           "发票类型",
+	"TypeName":                                           "票种名称",
+	"DocID":                                              "文档标识",
+	"Version":                                            "版本编号",
+}
+
 // InvoiceFormat 描述已适配格式，校验不代表完整XSD验证或发票验真
 type InvoiceFormat struct {
 	Kind     string `json:"kind"`
@@ -48,6 +157,7 @@ type InvoiceFormat struct {
 type InvoiceFieldDescriptor struct {
 	Field    string `json:"field"`
 	Label    string `json:"label"`
+	Code     string `json:"code,omitempty"`
 	Group    string `json:"group"`
 	Type     string `json:"type"`
 	Item     int    `json:"item"`
@@ -207,7 +317,11 @@ func InvoiceFields(value Invoice) []InvoiceFieldDescriptor {
 		result = append(result, d)
 	}
 	appendFact := func(fact InvoiceFact, field string, item, index int) {
-		d := InvoiceFieldDescriptor{Field: field, Label: fact.Name, Group: "facts", Type: "text", Item: item, Value: fact.Value, Bindable: value.Standard != ofdNamespace2016}
+		label := invoiceFactLabels[fact.Name]
+		if label == "" {
+			label = fact.Name
+		}
+		d := InvoiceFieldDescriptor{Field: field, Label: label, Code: fact.Name, Group: "facts", Type: "text", Item: item, Value: fact.Value, Bindable: value.Standard != ofdNamespace2016}
 		if item >= 0 {
 			d.Group = "items"
 		}

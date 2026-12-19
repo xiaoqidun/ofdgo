@@ -2523,18 +2523,10 @@ func (e *Editor) addValidatedStructureXML(ctx context.Context, tag CustomTag, da
 		tag.SchemaLoc = "/" + name
 	}
 	tag.FileLoc = "/" + e.packageName("Tags/Tag.xml")
-	var attrs ofdAttrs
-	attrs.add("TypeID", tag.TypeID)
-	attrs.add("NameSpace", tag.NameSpace)
 	if base.document.CustomTags.Path != "" && base.customTagCountReady {
 		indexName := base.reader.ResPath(base.document.CustomTags.Path)
 		if existing, readErr := base.reader.readFileViewContext(ctx, indexName); readErr == nil {
-			var content []byte
-			if tag.SchemaLoc != "" {
-				content = append(content, editorXMLText("SchemaLoc", tag.SchemaLoc)...)
-			}
-			content = append(content, editorXMLText("FileLoc", tag.FileLoc)...)
-			entry, encErr := editorXMLContainer("CustomTag", attrs, content)
+			entry, encErr := editorCustomTagEntryXML(nil, tag)
 			if encErr == nil {
 				entry = bytes.TrimPrefix(entry, []byte(xml.Header))
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
@@ -2561,12 +2553,7 @@ func (e *Editor) addValidatedStructureXML(ctx context.Context, tag CustomTag, da
 	if err != nil {
 		return 0, err
 	}
-	var content []byte
-	if tag.SchemaLoc != "" {
-		content = append(content, container.textXML("SchemaLoc", tag.SchemaLoc)...)
-	}
-	content = append(content, container.textXML("FileLoc", tag.FileLoc)...)
-	entry, err := container.containerXML("CustomTag", attrs, content)
+	entry, err := editorCustomTagEntryXML(container, tag)
 	if err != nil {
 		return 0, err
 	}

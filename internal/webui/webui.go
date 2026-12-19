@@ -3280,6 +3280,97 @@ func previewPagesAnnotationsMatch(ctx context.Context, editor *ofdgo.Editor, ses
 	return true
 }
 
+// mergeInvoiceModelChanges 将基本与明细层的实际改动合入已应用原始字段补丁的发票模型
+// 入参: before 原发票, edited 基本与明细草稿, patched 已应用补丁的发票
+// 返回: ofdgo.Invoice 合并后的发票模型
+func mergeInvoiceModelChanges(before, edited, patched ofdgo.Invoice) ofdgo.Invoice {
+	mergeParty := func(orig, next, dst *ofdgo.InvoiceParty) {
+		if next.Name != orig.Name {
+			dst.Name = next.Name
+		}
+		if next.TaxID != orig.TaxID {
+			dst.TaxID = next.TaxID
+		}
+		if next.Address != orig.Address {
+			dst.Address = next.Address
+		}
+		if next.Phone != orig.Phone {
+			dst.Phone = next.Phone
+		}
+		if next.Bank != orig.Bank {
+			dst.Bank = next.Bank
+		}
+		if next.Account != orig.Account {
+			dst.Account = next.Account
+		}
+	}
+	if edited.Number != before.Number {
+		patched.Number = edited.Number
+	}
+	if edited.Code != before.Code {
+		patched.Code = edited.Code
+	}
+	if edited.Date != before.Date {
+		patched.Date = edited.Date
+	}
+	if edited.Currency != before.Currency {
+		patched.Currency = edited.Currency
+	}
+	if edited.Status != before.Status {
+		patched.Status = edited.Status
+	}
+	if edited.Amount != before.Amount {
+		patched.Amount = edited.Amount
+	}
+	if edited.TaxAmount != before.TaxAmount {
+		patched.TaxAmount = edited.TaxAmount
+	}
+	if edited.TotalAmount != before.TotalAmount {
+		patched.TotalAmount = edited.TotalAmount
+	}
+	if edited.Remarks != before.Remarks {
+		patched.Remarks = edited.Remarks
+	}
+	mergeParty(&before.Buyer, &edited.Buyer, &patched.Buyer)
+	mergeParty(&before.Seller, &edited.Seller, &patched.Seller)
+	if !reflect.DeepEqual(edited.Items, before.Items) {
+		if len(edited.Items) == len(before.Items) && len(patched.Items) == len(before.Items) {
+			items := append([]ofdgo.InvoiceItem(nil), patched.Items...)
+			for i := range items {
+				orig, next := before.Items[i], edited.Items[i]
+				if next.Name != orig.Name {
+					items[i].Name = next.Name
+				}
+				if next.Specification != orig.Specification {
+					items[i].Specification = next.Specification
+				}
+				if next.Unit != orig.Unit {
+					items[i].Unit = next.Unit
+				}
+				if next.Quantity != orig.Quantity {
+					items[i].Quantity = next.Quantity
+				}
+				if next.UnitPrice != orig.UnitPrice {
+					items[i].UnitPrice = next.UnitPrice
+				}
+				if next.Amount != orig.Amount {
+					items[i].Amount = next.Amount
+				}
+				if next.TaxRate != orig.TaxRate {
+					items[i].TaxRate = next.TaxRate
+				}
+				if next.TaxAmount != orig.TaxAmount {
+					items[i].TaxAmount = next.TaxAmount
+				}
+			}
+			patched.Items = items
+		} else {
+			patched.Items = edited.Items
+		}
+	}
+	return patched
+}
+
 // hasExternalRefs 判断会话是否存在尚未归还的外部只读快照引用
 // 返回: bool 是否存在外部只读引用
 func (s *session) hasExternalRefs() bool {
@@ -8307,6 +8398,26 @@ func (e *businessEngine) documentInvoice(args []platformValue) (any, error) {
 	return map[string]any{"invoice": value, "standardLabel": standardLabel, "fields": ofdgo.InvoiceFields(value), "capabilities": capabilities, "bindings": bindings, "digest": ofdgo.InvoiceDigest(data), "xml": string(data), "issues": report.Issues}, nil
 }
 
+// matchDocumentInvoiceBindings 按双向唯一原则自动匹配发票字段与页面文字图元
+// 入参: args 来源与发票索引
+// 返回: any 建议绑定列表, error 来源、索引或匹配错误
+func (e *businessEngine) matchDocumentInvoiceBindings(args []platformValue) (any, error) {
+	request, err := e.decodeInvoiceRequest(args)
+	if err != nil {
+		return nil, err
+	}
+	r, close, err := e.currentInvoiceReader()
+	if err != nil {
+		return nil, err
+	}
+	defer close()
+	bindings, err := r.MatchInvoiceBindings(e.operationContext(), request.Source, request.Index)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"bindings": bindings}, nil
+}
+
 // exportDocumentInvoice 导出发票原文
 // 入参: args 发票来源
 // 返回: any 原始字节, error 来源或读取错误
@@ -8638,7 +8749,7 @@ func (e *businessEngine) applyInvoiceBatch(ctx context.Context, editor *ofdgo.Ed
 	revision := editor.Revision()
 	models, bindings := make(map[int]bool), make(map[int]bool)
 	patched := make(map[string]bool)
-	hasSet, hasPatch := false, false
+	hasPatch := false
 	for _, operation := range request.Operations {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -8660,7 +8771,7 @@ func (e *businessEngine) applyInvoiceBatch(ctx context.Context, editor *ofdgo.Ed
 			if models[operation.Index] {
 				return result, fmt.Errorf("duplicate invoice model update")
 			}
-			models[operation.Index], hasSet = true, true
+			models[operation.Index] = true
 		case "patch":
 			if len(operation.Changes) == 0 {
 				return result, fmt.Errorf("empty invoice field update")
@@ -8690,22 +8801,18 @@ func (e *businessEngine) applyInvoiceBatch(ctx context.Context, editor *ofdgo.Ed
 			return result, fmt.Errorf("unsupported invoice batch action")
 		}
 	}
-	if hasSet && hasPatch {
-		return result, fmt.Errorf("invoice batch cannot mix model and raw field updates")
-	}
 	var changes []ofdgo.InvoiceFieldChange
-	for _, operation := range request.Operations {
+	var setOp *invoiceRequest
+	for i := range request.Operations {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		operation := &request.Operations[i]
 		switch operation.Operation {
 		case "set":
-			data, err = ofdgo.UpdateInvoiceXML(ctx, data, operation.Index, operation.Invoice)
+			setOp = operation
 		case "patch":
 			changes = append(changes, operation.Changes...)
-		}
-		if err != nil {
-			return result, err
 		}
 	}
 	if len(changes) != 0 {
@@ -8716,6 +8823,23 @@ func (e *businessEngine) applyInvoiceBatch(ctx context.Context, editor *ofdgo.Ed
 			changes[i].Source.FileLoc = ""
 		}
 		data, err = ofdgo.PatchInvoice(ctx, data, changes)
+		if err != nil {
+			return result, err
+		}
+	}
+	if setOp != nil {
+		targetInvoice := setOp.Invoice
+		if hasPatch {
+			patchedReport, parseErr := ofdgo.DecodeInvoices(ctx, data)
+			if parseErr != nil {
+				return result, parseErr
+			}
+			if setOp.Index < 0 || setOp.Index >= len(patchedReport.Invoices) {
+				return result, fmt.Errorf("invoice index out of range")
+			}
+			targetInvoice = mergeInvoiceModelChanges(report.Invoices[setOp.Index], setOp.Invoice, patchedReport.Invoices[setOp.Index])
+		}
+		data, err = ofdgo.UpdateInvoiceXML(ctx, data, setOp.Index, targetInvoice)
 		if err != nil {
 			return result, err
 		}
@@ -12036,6 +12160,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoDocumentNavigation":         e.documentNavigation,
 		"ofdgoInvoices":                   e.documentInvoices,
 		"ofdgoInvoice":                    e.documentInvoice,
+		"ofdgoMatchInvoiceBindings":       e.matchDocumentInvoiceBindings,
 		"ofdgoExportInvoice":              e.exportDocumentInvoice,
 		"ofdgoValidateInvoice":            e.validateDocumentInvoice,
 		"ofdgoChangeInvoice":              e.changeDocumentInvoice,

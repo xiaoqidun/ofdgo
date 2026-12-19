@@ -1289,6 +1289,32 @@ func (n *editorXML) matchesOFD(name string) bool {
 	return ofdXMLChild(n.parent.name, n.name)
 }
 
+// hasOFDPrefixBinding 检查当前作用域是否已将ofd前缀绑定至目标命名空间
+// 入参: space 目标命名空间
+// 返回: bool 是否可直接复用父级ofd前缀声明
+func (n *editorXML) hasOFDPrefixBinding(space string) bool {
+	if n == nil || space == "" {
+		return false
+	}
+	start := n
+	if n.parent != nil {
+		for _, attr := range n.attrs {
+			if attr.Name.Space == "xmlns" && attr.Name.Local == "ofd" && attr.Value != space {
+				return false
+			}
+		}
+		start = n.parent
+	}
+	for cur := start; cur != nil; cur = cur.parent {
+		for _, attr := range cur.attrs {
+			if attr.Name.Space == "xmlns" && attr.Name.Local == "ofd" {
+				return attr.Value == space
+			}
+		}
+	}
+	return false
+}
+
 // textXML 按所在节点的命名空间编码文本节点
 // 入参: name 节点名称, value 文本
 // 返回: []byte XML片段
@@ -1308,7 +1334,9 @@ func (n *editorXML) containerXML(name string, attrs ofdAttrs, content []byte) ([
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: ""})
 	} else {
 		name = "ofd:" + name
-		attrs.add("xmlns:ofd", n.name.Space)
+		if !n.hasOFDPrefixBinding(n.name.Space) {
+			attrs.add("xmlns:ofd", n.name.Space)
+		}
 	}
 	value := struct {
 		Content []byte `xml:",innerxml"`

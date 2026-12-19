@@ -12382,7 +12382,9 @@ function invoiceIssues(issues, details = false) {
 		"invoice text exceeds original reference slot capacity": "原框空间不足，请缩短文字",
 		"invoice slot requires Font or FontData with the missing characters:": "字体缺字，请更换字体",
 		"invoice references cross columns or reverse reading order": "图元跨列，无法重排",
-		"invoice references do not form adjacent aligned text rows": "图元未对齐，无法重排"
+		"invoice references do not form adjacent aligned text rows": "图元未对齐，无法重排",
+		"invoice has no appearance bindings": "暂无票面绑定，请在票面页匹配或选取图元",
+		"changed invoice fields have no matching appearance binding": "修改字段暂无匹配票面，请在票面页选取绑定"
 	};
 	return [...new Set((issues || []).map(issue => {
 		const message = typeof issue === "string" ? issue : issue.message || issue.code;
@@ -12391,6 +12393,60 @@ function invoiceIssues(issues, details = false) {
 		if (details) return [issue.source?.fileLoc || issue.source?.id || issue.source?.kind, issue.source?.nodePath, issue.field, message].filter(Boolean).join("：");
 		return [issue.field, codes[issue.code] || translated].filter(Boolean).join("：");
 	}).filter(Boolean))].join("\n");
+}
+
+function invoiceFieldTitle(descriptor) {
+	const label = descriptor?.label || descriptor?.field || "未命名";
+	const code = descriptor?.code;
+	const base = code && code !== label ? `${label} · ${code}` : label;
+	return descriptor?.item >= 0 && !base.startsWith(`明细${descriptor.item + 1}`) ? `明细${descriptor.item + 1} · ${base}` : base;
+}
+
+function invoiceBindObject(draft, fieldKey, pageIndex, objectId) {
+	if (!objectId || !fieldKey) throw new Error("请选择字段和图元");
+	const [field, item] = JSON.parse(fieldKey);
+	const previous = draft.bindings.find(binding => binding.pageIndex === pageIndex && binding.objectId === objectId && (binding.field !== field || binding.item !== item));
+	draft.bindings = draft.bindings.filter(binding => !(binding.field === field && binding.item === item) && !(binding.pageIndex === pageIndex && binding.objectId === objectId));
+	draft.bindings.push({ field, item, pageIndex, objectId });
+	draft.page = pageIndex;
+	draft.object = objectId;
+	draft.status = previous ? "已从原字段转移绑定" : "已绑定当前图元";
+	invoiceDirty(draft, "bindings");
+	renderDocumentSettings();
+}
+
+async function matchInvoiceDraftBindings(draft) {
+	const tab = documentTab(), settings = tab.settings;
+	if (!draft.entry || settings.busy) return 0;
+	const sequence = settings.sequence, openSeq = tab.state.openSeq;
+	const result = await callTabWASM(tab, "ofdgoMatchInvoiceBindings", JSON.stringify({ ...draft.scope, source: draft.entry.source, index: draft.entry.index }));
+	if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== tab.state.openSeq || invoiceCurrent() !== draft) return 0;
+	const matched = result.bindings || [];
+	const usedFields = new Set(draft.bindings.map(binding => JSON.stringify([binding.field, binding.item])));
+	const usedObjects = new Set(draft.bindings.map(binding => `${binding.pageIndex}/${binding.objectId}`));
+	let added = 0;
+	for (const binding of matched) {
+		const fieldKey = JSON.stringify([binding.field, binding.item]);
+		const objectKey = `${binding.pageIndex}/${binding.objectId}`;
+		if (usedFields.has(fieldKey) || usedObjects.has(objectKey)) continue;
+		draft.bindings.push(binding);
+		usedFields.add(fieldKey);
+		usedObjects.add(objectKey);
+		added++;
+	}
+	if (added > 0) {
+		const current = draft.bindings.find(binding => JSON.stringify([binding.field, binding.item]) === draft.field);
+		if (current) {
+			draft.page = current.pageIndex;
+			draft.object = current.objectId;
+		}
+		draft.status = `已匹配 ${added} 项票面，共 ${draft.bindings.length} 项`;
+		invoiceDirty(draft, "bindings");
+	} else {
+		draft.status = draft.bindings.length ? `当前已绑定 ${draft.bindings.length} 项，无新增唯一匹配` : "未自动匹配到唯一图元，请手动选取绑定";
+	}
+	renderDocumentSettings();
+	return added;
 }
 
 function invoiceActions(container) {
@@ -12445,13 +12501,23 @@ function renderInvoiceSettings() {
 	if (state.editing) {
 		settingsButton("应用", () => applyInvoiceDraft(draft), !draft.dirty.size, "InvoiceApply");
 		if (draft.entry) settingsButton("同步", async () => {
-			if (!draft.detail.capabilities?.sync || draft.dirty.has("bindings")) {
+			if (!draft.detail.capabilities?.sync) {
 				invoicePanel.tab = "appearance";
-				draft.status = draft.dirty.has("bindings") ? "请先应用票面绑定" : draft.bindings.length ? draft.detail.capabilities?.reasons?.sync || "票面关联不可用" : "票面未绑定，请选择字段和图元后绑定";
+				draft.status = draft.detail.capabilities?.reasons?.sync || "票面关联不可用";
 				renderDocumentSettings();
 				return;
 			}
 			if (draft.dirty.size) {
+				await applyInvoiceDraft(draft, true);
+				return;
+			}
+			if (!draft.bindings.length && draft.detail.capabilities?.bind) {
+				const added = await matchInvoiceDraftBindings(draft);
+				if (!added) {
+					invoicePanel.tab = "appearance";
+					renderDocumentSettings();
+					return;
+				}
 				await applyInvoiceDraft(draft, true);
 				return;
 			}
@@ -12667,13 +12733,34 @@ async function invoiceRefreshFields(draft) {
 }
 
 function renderInvoiceFields(container, draft) {
-	const facts = (draft.invoice.facts || []).map((fact, index) => ({ fact, field: `facts.${index}`, item: -1 }));
+	const itemPaths = new Set();
+	for (const value of draft.invoice.items || []) {
+		for (const fact of value.fields || []) {
+			if (fact.source?.nodePath) itemPaths.add(fact.source.nodePath);
+		}
+	}
+	const facts = [];
+	for (const [index, fact] of (draft.invoice.facts || []).entries()) {
+		if (draft.entry && fact.namespace === "http://www.xbrl.org/2003/instance" && (fact.name === "context" || fact.name === "unit")) continue;
+		if (draft.entry && fact.source?.nodePath && itemPaths.has(fact.source.nodePath)) continue;
+		facts.push({ fact, field: `facts.${index}`, item: -1 });
+	}
 	for (const [item, value] of (draft.invoice.items || []).entries()) {
 		for (const [index, fact] of (value.fields || []).entries()) {
 			facts.push({ fact, field: `items.fields.${index}`, item });
 		}
 	}
-	const options = facts.map(({ fact, item }, index) => [index, `${item >= 0 ? `明细${item + 1} · ` : ""}${fact.name || "未命名"}${fact.context ? ` · ${fact.context}` : ""} · ${index + 1}`]);
+	const nameCounts = new Map();
+	for (const { fact, item } of facts) {
+		const key = `${item}/${fact.name || ""}`;
+		nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+	}
+	const options = facts.map(({ fact, field, item }, index) => {
+		const descriptor = draft.detail.fields?.find(value => value.field === field && value.item === item);
+		const title = descriptor ? invoiceFieldTitle(descriptor) : `${item >= 0 ? `明细${item + 1} · ` : ""}${fact.name || "未命名"}`;
+		const multi = (nameCounts.get(`${item}/${fact.name || ""}`) || 0) > 1;
+		return [index, `${title}${multi && fact.context ? ` · ${fact.context}` : ""}${multi ? ` · ${index + 1}` : ""}`];
+	});
 	const owners = [...(!draft.entry && draft.invoice.standard !== invoiceReferenceStandard ? [[-1, "基本"]] : []), ...(draft.invoice.items || []).flatMap((item, index) => !draft.entry || draft.addedItems.has(item) ? [[index, `明细${index + 1}`]] : [])];
 	if (state.editing && owners.length) {
 		if (!owners.some(([index]) => index === draft.factOwner)) draft.factOwner = owners[0][0];
@@ -12775,8 +12862,29 @@ function renderInvoiceAppearance(container, draft) {
 	const capabilities = draft.detail.capabilities || {};
 	const creatingReference = !draft.entry && draft.invoice.standard === invoiceReferenceStandard;
 	const writable = state.editing && !!draft.entry;
-	const fields = (draft.detail.fields || []).filter(field => field.bindable);
-	const choices = fields.map(field => [JSON.stringify([field.field, field.item]), `${field.item >= 0 ? `明细${field.item + 1} · ` : ""}${field.label}`]);
+	const itemPaths = new Set();
+	for (const value of draft.invoice.items || []) {
+		for (const fact of value.fields || []) {
+			if (fact.source?.nodePath) itemPaths.add(fact.source.nodePath);
+		}
+	}
+	const boundKeys = new Set(draft.bindings.map(binding => JSON.stringify([binding.field, binding.item])));
+	const fields = (draft.detail.fields || []).filter(field => {
+		if (!field.bindable) return false;
+		const key = JSON.stringify([field.field, field.item]);
+		if (boundKeys.has(key)) return true;
+		if (field.field.startsWith("facts.") && field.item < 0) {
+			const idx = Number(field.field.slice(6));
+			const fact = draft.invoice.facts?.[idx];
+			if (fact?.namespace === "http://www.xbrl.org/2003/instance" && (fact.name === "context" || fact.name === "unit")) return false;
+			if (fact?.source?.nodePath && itemPaths.has(fact.source.nodePath)) return false;
+		}
+		return true;
+	});
+	const choices = fields.map(field => {
+		const key = JSON.stringify([field.field, field.item]);
+		return [key, `${invoiceFieldTitle(field)}${boundKeys.has(key) ? " · 已绑" : ""}`];
+	});
 	if (!choices.some(([key]) => key === draft.field)) {
 		draft.field = choices[0]?.[0] || "";
 		const binding = draft.bindings.find(binding => JSON.stringify([binding.field, binding.item]) === draft.field);
@@ -12824,22 +12932,17 @@ function renderInvoiceAppearance(container, draft) {
 			await beginSettingsPick("invoice");
 		}, !writable || !capabilities.bind, "InvoicePick", objectRow, capabilities.reasons?.bind);
 		const actions = invoiceActions(container);
-		settingsButton("绑定", () => {
-			if (!draft.object || !draft.field) throw new Error("请选择字段和图元");
-			const [field, item] = JSON.parse(draft.field);
-			if (draft.bindings.some(binding => binding.pageIndex === draft.page && binding.objectId === draft.object && (binding.field !== field || binding.item !== item))) throw new Error("此图元已绑定其他字段");
-			draft.bindings = draft.bindings.filter(binding => binding.field !== field || binding.item !== item);
-			draft.bindings.push({ field, item, pageIndex: draft.page, objectId: draft.object });
-			invoiceDirty(draft, "bindings");
-			renderDocumentSettings();
-		}, !writable || !capabilities.bind || !draft.field, "InvoiceBind", actions, capabilities.reasons?.bind);
+		settingsButton("匹配", () => matchInvoiceDraftBindings(draft), !writable || !capabilities.bind, "InvoiceMatch", actions, capabilities.reasons?.bind);
+		settingsButton("绑定", () => invoiceBindObject(draft, draft.field, draft.page, draft.object), !writable || !capabilities.bind || !draft.field, "InvoiceBind", actions, capabilities.reasons?.bind);
 		settingsButton("解绑", () => {
 			draft.bindings = draft.bindings.filter(binding => !(JSON.stringify([binding.field, binding.item]) === draft.field && binding.pageIndex === draft.page && binding.objectId === draft.object));
+			draft.status = "已解除当前绑定";
 			invoiceDirty(draft, "bindings");
 			renderDocumentSettings();
 		}, !writable || !capabilities.bind || !bound.length, "InvoiceUnbind", actions);
 		settingsButton("清空", () => {
 			draft.bindings = [];
+			draft.status = "已清空全部绑定";
 			invoiceDirty(draft, "bindings");
 			renderDocumentSettings();
 		}, !writable || !capabilities.bind || !draft.bindings.length, "InvoiceUnbindAll", actions);
@@ -13008,8 +13111,9 @@ async function validateInvoiceDraft(draft) {
 async function applyInvoiceDraft(draft, synchronize = draft.synchronize) {
 	const tab = documentTab(), state = tab.state;
 	if (!state.editing || !draft.dirty.size) return;
-	const request = buildInvoiceRequest(draft);
-	request.synchronize = draft.invoice.standard === invoiceReferenceStandard || synchronize;
+	const sync = draft.invoice.standard === invoiceReferenceStandard || synchronize;
+	const request = buildInvoiceRequest(draft, sync);
+	request.synchronize = sync;
 	if (!await prepareInvoiceRequest(draft, request)) return;
 	if (!isForegroundDocument(tab)) return;
 	if (request.operation === "replace" && !await requestConfirmation("替换此来源中的全部发票原文？" + invoiceOtherDraftWarning(draft))) return;
@@ -13055,7 +13159,7 @@ async function prepareInvoiceRequest(draft, request) {
 			}
 		}
 		if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || doc !== state.doc || scope !== JSON.stringify(invoiceScope()) || invoiceCurrent() !== draft || !settingsElements.Panel.open || !settings.invoice) return false;
-		if (draft.fontChoice !== fontChoice || JSON.stringify(buildInvoiceRequest(draft)) !== snapshot) throw new Error("内容已变更，请重新应用");
+		if (draft.fontChoice !== fontChoice || JSON.stringify(buildInvoiceRequest(draft, request.synchronize)) !== snapshot) throw new Error("内容已变更，请重新应用");
 		return true;
 	} finally {
 		settings.busy = busy;
@@ -13063,11 +13167,11 @@ async function prepareInvoiceRequest(draft, request) {
 	}
 }
 
-function buildInvoiceRequest(draft) {
+function buildInvoiceRequest(draft, synchronize = draft.synchronize) {
 	if (draft.dirty.has("xml") && draft.dirty.size > 1) throw new Error("原文替换与其他修改冲突，草稿已保留，请先还原其中一项");
-	if (draft.dirty.has("model") && draft.dirty.has("fields")) throw new Error("基本、明细与原字段不能同时应用，请先还原一项");
 	const section = draft.dirty.has("xml") ? "xml" : "model";
-	const request = { synchronize: draft.invoice.standard === invoiceReferenceStandard || draft.synchronize };
+	const sync = draft.invoice.standard === invoiceReferenceStandard || synchronize;
+	const request = { synchronize: sync };
 	if (section === "xml") {
 		Object.assign(request, { operation: draft.entry ? "replace" : "import", xml: draft.xml, options: { name: draft.options.name } });
 	} else {
@@ -13086,7 +13190,8 @@ function buildInvoiceRequest(draft) {
 			if (draft.dirty.has("model")) operations.push({ operation: "set", index: draft.entry.index, invoice: draft.invoice });
 			if (draft.dirty.has("fields")) operations.push({ operation: "patch", index: draft.entry.index, changes: structuredClone([...draft.changes.values()]) });
 			if (draft.dirty.has("bindings")) operations.push({ operation: "bindings", index: draft.entry.index, bindings: draft.bindings });
-			Object.assign(request, operations.length === 1 ? operations[0] : { operation: "batch", operations });
+			const useBatch = operations.length > 1 || operations.length === 1 && operations[0].operation === "bindings" && sync;
+			Object.assign(request, useBatch ? { operation: "batch", operations } : operations[0]);
 		}
 	}
 	return request;
@@ -13113,7 +13218,7 @@ async function commitInvoice(draft, request) {
 		invoicePanel.result = null;
 		const changed = await changeDocument("ofdgoChangeInvoice", null, JSON.stringify({ ...draft.scope, source: draft.entry?.source, index: draft.entry?.index || 0, digest: draft.detail.digest, ...request }));
 		if (!changed && (tab.closed || state.editorInfo?.revision === revision)) {
-			if (isForegroundDocument(tab) && settingsElements.Status.textContent === "正在应用修改") settingsElements.Status.textContent = el.statusText.textContent;
+			if (isForegroundDocument(tab) && settingsElements.Status.textContent === "正在应用修改") settingsElements.Status.textContent = invoiceIssues([el.statusText.textContent]) || el.statusText.textContent;
 			return;
 		}
 		const result = invoicePanel.result || state.doc.invoiceResult;
@@ -13139,8 +13244,16 @@ async function commitInvoice(draft, request) {
 		await loadDocumentSettings();
 		if (!isForegroundDocument(tab)) return;
 		const warning = invoiceIssues(result?.issues).replaceAll("\n", " · ");
-		if (warning) {
-			const status = "已应用 · " + warning;
+		const parts = [];
+		if (result?.synchronized) {
+			if (result.synced > 0) parts.push(result.unbound > 0 ? `已同步 ${result.synced} 项票面（${result.unbound} 项未绑定）` : `已同步 ${result.synced} 项票面`);
+			else parts.push("票面已是最新");
+		} else if (warning) {
+			parts.push("已应用");
+		}
+		if (warning) parts.push(warning);
+		if (parts.length) {
+			const status = parts.join(" · ");
 			if (invoiceCurrent()) invoiceCurrent().status = status;
 			settingsElements.Status.textContent = status;
 		}
@@ -13796,7 +13909,10 @@ async function pickSettingsObject(event, picking) {
 		finishResourcePick();
 		if (picking.settings === "invoice") {
 			const draft = invoiceCurrent();
-			if (draft) { draft.page = item.index; draft.object = item.id; renderDocumentSettings(); }
+			if (draft) {
+				if (draft.entry && draft.detail.capabilities?.bind && draft.field) invoiceBindObject(draft, draft.field, item.index, item.id);
+				else { draft.page = item.index; draft.object = item.id; renderDocumentSettings(); }
+			}
 		} else if (picking.settings === "action") {
 			settings.page = item.index;
 			settings.object = item.id;
