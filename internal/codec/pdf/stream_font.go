@@ -18,10 +18,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -107,6 +107,67 @@ type compiledFont struct {
 	err              error
 }
 
+// fastDetMix64 对64位整数执行SplitMix64确定性雪崩混淆
+// 入参: x 输入64位值
+// 返回: uint64 混淆后的64位值
+func fastDetMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+// fastDetHash128 计算跨平台确定性128位非密码学高速指纹，用于字体去重与稳定子集标签
+// 入参: data 输入字节
+// 返回: uint64 低64位摘要, uint64 高64位摘要
+func fastDetHash128(data []byte) (uint64, uint64) {
+	const (
+		p1 = 0x9e3779b185ebca87
+		p2 = 0xc2b2ae3d27d4eb4f
+		p3 = 0x165667b19e3779f9
+		p4 = 0x85ebca77c2b2ae63
+	)
+	n := uint64(len(data))
+	h1 := n ^ p1
+	h2 := n*p2 ^ p3
+	i := 0
+	for ; i+16 <= len(data); i += 16 {
+		k1 := binary.LittleEndian.Uint64(data[i:])
+		k2 := binary.LittleEndian.Uint64(data[i+8:])
+		h1 = bits.RotateLeft64(h1^(k1*p2), 27)*p1 + p4
+		h2 = bits.RotateLeft64(h2^(k2*p3), 31)*p2 + p1
+	}
+	if i+8 <= len(data) {
+		k1 := binary.LittleEndian.Uint64(data[i:])
+		h1 = bits.RotateLeft64(h1^(k1*p2), 27)*p1 + p4
+		i += 8
+	}
+	var tail uint64
+	for shift := uint(0); i < len(data); i, shift = i+1, shift+8 {
+		tail |= uint64(data[i]) << shift
+	}
+	if tail != 0 {
+		h2 ^= tail * p3
+	}
+	h1 = fastDetMix64(h1 ^ n ^ (h2 >> 17))
+	h2 = fastDetMix64(h2 ^ (n * p4) ^ (h1 >> 23))
+	return h1, h2
+}
+
+// fastFontDigest32 将128位确定性非加密指纹扩展为32字节键以兼容FontSource.Digest
+// 入参: data 输入字节
+// 返回: [32]byte 确定性摘要键
+func fastFontDigest32(data []byte) [32]byte {
+	h1, h2 := fastDetHash128(data)
+	var out [32]byte
+	binary.LittleEndian.PutUint64(out[0:8], h1)
+	binary.LittleEndian.PutUint64(out[8:16], h2)
+	binary.LittleEndian.PutUint64(out[16:24], uint64(len(data)))
+	binary.LittleEndian.PutUint64(out[24:32], fastDetMix64(h1^h2^uint64(len(data))))
+	return out
+}
+
 // ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
 // 返回: map[uint16]rune 反向映射表
 func (s *FontSource) ReverseCmap() map[uint16]rune {
@@ -127,7 +188,7 @@ func NewFontSource(name string, data []byte, bold, italic bool) (*FontSource, er
 	if err != nil {
 		return nil, err
 	}
-	return NewFontSourceFromSFNT(name, data, sfnt, sha256.Sum256(data), bold, italic)
+	return NewFontSourceFromSFNT(name, data, sfnt, fastFontDigest32(data), bold, italic)
 }
 
 // NewFontSourceFromSFNT 复用已解析的只读SFNT与内容摘要构造PDF输出字体来源
@@ -141,7 +202,7 @@ func NewFontSourceFromSFNT(name string, data []byte, sfnt *basefont.SFNT, digest
 		name = basefont.SFNTName(sfnt, 6, 4, 1)
 	}
 	if digest == ([32]byte{}) {
-		digest = sha256.Sum256(data)
+		digest = fastFontDigest32(data)
 	}
 	return &FontSource{
 		Digest: digest,
@@ -271,7 +332,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	f := 1000.0 / float64(parsed.UnitsPerEm())
 	widths := make([]int, len(glyphIDs))
 	for subsetGID, gid := range glyphIDs {
-		widths[subsetGID] = int(f*float64(parsed.GlyphAdvance(gid)) + 0.5)
+		widths[subsetGID] = int(math.Round(f * float64(parsed.GlyphAdvance(gid))))
 	}
 	dw := defaultFontWidth(widths)
 	customCMap := !subsetOK && !parsed.IsTrueType
@@ -447,7 +508,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	}, zw
 }
 
-// sfntAscentDescent 从hhea表读取上升高度与下降高度并缩放至千分单位
+// sfntAscentDescent 从hhea表读取上升高度与下降高度并按math.Round缩放至千分单位
 // 入参: parsed 已解析SFNT, f 缩放因子
 // 返回: int 上升高度, int 下降高度(<=0)
 func sfntAscentDescent(parsed *basefont.SFNT, f float64) (int, int) {
@@ -455,8 +516,8 @@ func sfntAscentDescent(parsed *basefont.SFNT, f float64) (int, int) {
 	if len(hhea) < 10 {
 		return 0, 0
 	}
-	ascent := int(f * float64(int16(binary.BigEndian.Uint16(hhea[4:6]))))
-	descent := int(f * float64(int16(binary.BigEndian.Uint16(hhea[6:8]))))
+	ascent := int(math.Round(f * float64(int16(binary.BigEndian.Uint16(hhea[4:6])))))
+	descent := int(math.Round(f * float64(int16(binary.BigEndian.Uint16(hhea[6:8])))))
 	if descent > 0 {
 		descent = -descent
 	}
@@ -479,7 +540,7 @@ func sfntItalicAngle(parsed *basefont.SFNT) float64 {
 	return angle
 }
 
-// sfntCapHeight 从OS/2表读取大写字母高度并缩放至千分单位
+// sfntCapHeight 从OS/2表读取大写字母高度并按math.Round缩放至千分单位
 // 入参: parsed 已解析SFNT, f 缩放因子
 // 返回: int 大写高度
 func sfntCapHeight(parsed *basefont.SFNT, f float64) int {
@@ -487,10 +548,10 @@ func sfntCapHeight(parsed *basefont.SFNT, f float64) int {
 	if len(os2) < 90 || binary.BigEndian.Uint16(os2[0:2]) < 2 {
 		return 0
 	}
-	return int(f * float64(int16(binary.BigEndian.Uint16(os2[88:90]))))
+	return int(math.Round(f * float64(int16(binary.BigEndian.Uint16(os2[88:90])))))
 }
 
-// sfntHeadBBox 从head表读取字形包围盒并缩放至千分单位
+// sfntHeadBBox 从head表读取字形包围盒并按math.Round缩放至千分单位
 // 入参: parsed 已解析SFNT, f 缩放因子
 // 返回: int xMin, int yMin, int xMax, int yMax
 func sfntHeadBBox(parsed *basefont.SFNT, f float64) (int, int, int, int) {
@@ -498,10 +559,10 @@ func sfntHeadBBox(parsed *basefont.SFNT, f float64) (int, int, int, int) {
 	if len(head) < 44 {
 		return 0, 0, 0, 0
 	}
-	return int(f * float64(int16(binary.BigEndian.Uint16(head[36:38])))),
-		int(f * float64(int16(binary.BigEndian.Uint16(head[38:40])))),
-		int(f * float64(int16(binary.BigEndian.Uint16(head[40:42])))),
-		int(f * float64(int16(binary.BigEndian.Uint16(head[42:44]))))
+	return int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[36:38]))))),
+		int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[38:40]))))),
+		int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[40:42]))))),
+		int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[42:44])))))
 }
 
 // defaultFontWidth 从有效字形widths[1:]中选取众数宽度作为CIDFont的DW缺省宽度
@@ -932,17 +993,12 @@ func buildCIDEncodingCMap(cmapName, registry, ordering string, supplement, wMode
 // 入参: program 字体程序字节, refNum 对象编号, vertical 是否竖排
 // 返回: string 六位子集前缀
 func fontSubsetTag(program []byte, refNum int64, vertical bool) string {
-	h := sha256.New()
-	var meta [9]byte
-	binary.LittleEndian.PutUint64(meta[:8], uint64(refNum))
+	h1, h2 := fastDetHash128(program)
+	meta := uint64(refNum) * 0x9e3779b185ebca87
 	if vertical {
-		meta[8] = 1
+		meta ^= 0xc2b2ae3d27d4eb4f
 	}
-	h.Write(meta[:])
-	h.Write(program)
-	var sum [32]byte
-	h.Sum(sum[:0])
-	val := binary.LittleEndian.Uint64(sum[:8])
+	val := fastDetMix64(h1 ^ bits.RotateLeft64(h2, 19) ^ meta)
 	var tag [6]byte
 	for i := range 6 {
 		tag[i] = 'A' + byte(val%26)

@@ -486,8 +486,15 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 			delete(view.files, name)
 		}
 	}
-	if view.zip != nil {
-		pruneReaderZip(&view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
+	if len(removed) != 0 {
+		if view.fastZip != nil && view.zip == nil {
+			if err := view.materializeStdZip(ctx, true); err != nil {
+				return err
+			}
+		}
+		if view.zip != nil {
+			pruneReaderZip(&view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
+		}
 	}
 	if src := view.encryptedSource(); src != nil {
 		view.setEncryptedSource(src.omit(removed))
@@ -1253,7 +1260,7 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 		if resources == nil {
 			resources = scan.reader.runtime
 		}
-		reader = &Reader{zip: scan.reader.zip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
+		reader = &Reader{zip: scan.reader.zip, fastZip: scan.reader.fastZip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
 		if scan.index == scan.reader.documentIndex {
 			reader.selectedVersion = scan.reader.selectedVersion
 		}
@@ -1327,7 +1334,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 			return err
 		}
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	clean := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}

@@ -1569,13 +1569,21 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 	configureArchive(archive, compOpts)
 	pipeline := newZipParallelWriterAll(e, archive, ctx)
 	defer pipeline.close()
-	if reader.zip != nil {
-		_ = archive.SetComment(reader.zip.Comment)
+	srcZip := reader.zip
+	if srcZip == nil && reader.fastZip != nil {
+		var zipErr error
+		srcZip, zipErr = reader.fastZip.stdZipReader()
+		if zipErr != nil {
+			return output.count, zipErr
+		}
+	}
+	if srcZip != nil {
+		_ = archive.SetComment(srcZip.Comment)
 		var buffer []byte
 		if pipeline == nil {
 			buffer = make([]byte, 32*1024)
 		}
-		for _, file := range reader.zip.File {
+		for _, file := range srcZip.File {
 			if file.FileInfo().IsDir() {
 				header := file.FileHeader
 				header.Extra = outputZIPExtra(header.Extra)
@@ -1635,7 +1643,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 			}
 		}
 	}
-	if reader.zip == nil {
+	if srcZip == nil {
 		if src := reader.encryptedSource(); src != nil {
 			buffer := make([]byte, 32*1024)
 			compress := e.output != nil && e.output.options.Mode != CompressionUnchanged
@@ -1783,6 +1791,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	}
 	maps.Copy(files, parts)
 	zipArchive := e.source.reader.zip
+	fastZipArchive := e.source.reader.fastZip
 	var encSource *encryptedPackageSource
 	if src := e.source.reader.encryptedSource(); src != nil {
 		if syncText {
@@ -1790,11 +1799,12 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 			if err != nil {
 				return nil, nil, err
 			}
+			fastZipArchive = nil
 		} else {
 			encSource = src
 		}
 	}
-	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, memoryID: e.ensureMemoryID(), files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
+	reader := &Reader{zip: zipArchive, fastZip: fastZipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, memoryID: e.ensureMemoryID(), files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return nil, nil, err
 	}

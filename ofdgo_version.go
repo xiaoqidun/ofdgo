@@ -563,9 +563,17 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 			}
 		}
 	}
-	if r.zip != nil {
+	srcZip := r.zip
+	if srcZip == nil && r.fastZip != nil {
+		var err error
+		srcZip, err = r.fastZip.stdZipReader()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if srcZip != nil {
 		var kept []*zip.File
-		for _, file := range r.zip.File {
+		for _, file := range srcZip.File {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -574,7 +582,8 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 				kept = append(kept, file)
 			}
 		}
-		next.zip = &zip.Reader{Comment: r.zip.Comment, File: kept}
+		next.zip = &zip.Reader{Comment: srcZip.Comment, File: kept}
+		registerFastZipDecompressor(next.zip)
 		next.archiveID = nextReaderArchiveID.Add(1)
 		next.maxIDCache = &archiveMaxIDCache{}
 	}
@@ -1894,12 +1903,12 @@ func (r *Reader) versionFileUnchanged(ctx context.Context, name string, data []b
 		return true, ctx.Err()
 	}
 	var input io.ReadCloser
-	if file, ok := r.packageFile(name); ok {
-		if file.UncompressedSize64 != uint64(len(data)) {
+	if size, ok := r.archiveUncompressedSize(name); ok {
+		if size != uint64(len(data)) {
 			return false, nil
 		}
 		var err error
-		input, err = file.Open()
+		input, err = r.openFile(name)
 		if err != nil {
 			return false, nil
 		}

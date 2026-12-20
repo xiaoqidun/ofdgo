@@ -1026,6 +1026,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			}
 		}
 		prevResLen := len(p.editor.resources)
+		markedOptimized := false
 		if prepared {
 			id, err = p.editor.addOwnedPreparedImageContext(p.ctx, data, size, format, checksum)
 			if err == nil && p.workerImageChecksums != nil {
@@ -1033,11 +1034,24 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			}
 		} else {
 			id, err = p.editor.addDecodedImageContext(p.ctx, data, decoded)
+			if err == nil && len(p.editor.resources) > prevResLen {
+				stored := p.editor.resources[len(p.editor.resources)-1]
+				if stored.image != nil && stored.image.ID == id && (p.workerImageChecksums != nil || optimized) {
+					sum := sha256.Sum256(stored.data)
+					if p.workerImageChecksums != nil {
+						p.workerImageChecksums[id] = sum
+					}
+					if optimized {
+						p.editor.markOptimizedImageHash(sum, p.compression)
+						markedOptimized = true
+					}
+				}
+			}
 		}
 		if err != nil {
 			return err
 		}
-		if optimized && len(p.editor.resources) > prevResLen {
+		if optimized && !markedOptimized && len(p.editor.resources) > prevResLen {
 			p.editor.markOptimizedImage(id, p.compression)
 		}
 		if cacheable && !p.ephemeral {

@@ -1068,68 +1068,87 @@ func validateStrokeOptions(options StrokeOptions) error {
 	return nil
 }
 
-// geometryToGfxPath 单遍校验并将页面坐标GeometryPath转换为不可变gfxgo.Path
-// 入参: path 几何路径
-// 返回: gfxgo.Path 矢量路径, error 路径校验错误
-func geometryToGfxPath(path GeometryPath) (gfxgo.Path, error) {
+// geometryToGfxBuilder 单遍校验并将页面坐标GeometryPath追加写入可复用gfxgo.PathBuilder，跳过单路径Build堆分配
+// 入参: b 路径构造器, path 几何路径
+// 返回: bool 路径是否为空, error 路径校验错误
+func geometryToGfxBuilder(b *gfxgo.PathBuilder, path GeometryPath) (bool, error) {
 	if len(path) == 0 {
-		return gfxgo.Path{}, nil
+		return true, nil
 	}
-	var b gfxgo.PathBuilder
 	started := false
 	for _, s := range path {
 		switch s.Verb {
 		case GeometryMove:
 			started = true
 			if !finite(s.End.X) || !finite(s.End.Y) {
-				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+				return true, fmt.Errorf("non-finite geometry coordinate")
 			}
 			b.MoveTo(gfxgo.Pt(s.End.X, s.End.Y))
 		case GeometryLine:
 			if !started {
-				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+				return true, fmt.Errorf("geometry path must start with move")
 			}
 			if !finite(s.End.X) || !finite(s.End.Y) {
-				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+				return true, fmt.Errorf("non-finite geometry coordinate")
 			}
 			b.LineTo(gfxgo.Pt(s.End.X, s.End.Y))
 		case GeometryQuad:
 			if !started {
-				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+				return true, fmt.Errorf("geometry path must start with move")
 			}
 			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
-				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+				return true, fmt.Errorf("non-finite geometry coordinate")
 			}
 			b.QuadTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.End.X, s.End.Y))
 		case GeometryCubic:
 			if !started {
-				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+				return true, fmt.Errorf("geometry path must start with move")
 			}
 			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) || !finite(s.Control2.X) || !finite(s.Control2.Y) {
-				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+				return true, fmt.Errorf("non-finite geometry coordinate")
 			}
 			b.CubicTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.Control2.X, s.Control2.Y), gfxgo.Pt(s.End.X, s.End.Y))
 		case GeometryArc:
 			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
-				return gfxgo.Path{}, fmt.Errorf("invalid arc parameters")
+				return true, fmt.Errorf("invalid arc parameters")
 			}
 			if !started {
-				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+				return true, fmt.Errorf("geometry path must start with move")
 			}
 			if !finite(s.End.X) || !finite(s.End.Y) {
-				return gfxgo.Path{}, fmt.Errorf("non-finite geometry coordinate")
+				return true, fmt.Errorf("non-finite geometry coordinate")
 			}
 			b.ArcTo(s.RadiusX, s.RadiusY, s.Rotation, s.Large, s.Sweep, gfxgo.Pt(s.End.X, s.End.Y))
 		case GeometryClose:
 			if !started {
-				return gfxgo.Path{}, fmt.Errorf("geometry path must start with move")
+				return true, fmt.Errorf("geometry path must start with move")
 			}
 			b.Close()
 		default:
-			return gfxgo.Path{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
+			return true, fmt.Errorf("unsupported geometry command %d", s.Verb)
 		}
 	}
-	return b.Build(), nil
+	return !started, nil
+}
+
+// geometryToGfxPath 单遍校验并借用池化PathBuilder将页面坐标GeometryPath转换为不可变gfxgo.Path
+// 入参: path 几何路径
+// 返回: gfxgo.Path 矢量路径, error 路径校验错误
+func geometryToGfxPath(path GeometryPath) (gfxgo.Path, error) {
+	if len(path) == 0 {
+		return gfxgo.Path{}, nil
+	}
+	b := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
+	empty, err := geometryToGfxBuilder(b, path)
+	if err != nil || empty {
+		b.Reset()
+		gfxPathBuilderPool.Put(b)
+		return gfxgo.Path{}, err
+	}
+	p := b.Build()
+	b.Reset()
+	gfxPathBuilderPool.Put(b)
+	return p, nil
 }
 
 // gfxPathToGeometry 将gfxgo.Path转换为GeometryPath，有理二次弧自动转为高精度三次曲线

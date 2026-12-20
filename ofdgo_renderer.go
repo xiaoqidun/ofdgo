@@ -107,6 +107,16 @@ type Renderer struct {
 	renderRGBA            *image.RGBA
 	pngEncoder            *gfxgo.PNGEncoder
 	clipDepth             int
+	trEntryBuf            []textGlyphTransformEntry
+	trGlyphBuf            []textGlyph
+	directGlyphBuf        []gfxgo.GlyphItem
+	directOutlineFuncs    map[directGlyphOutlineCacheKey]gfxgo.GlyphOutlineFunc
+}
+
+// directGlyphOutlineCacheKey 按字体标识与粗体状态缓存直录字形轮廓回调闭包
+type directGlyphOutlineCacheKey struct {
+	fontID uint64
+	bold   bool
 }
 
 // RendererOption 渲染器配置选项
@@ -345,7 +355,7 @@ func sameInheritFontFS(left, right []fs.FS) bool {
 // 入参: left 原阅读器, right 新阅读器
 // 返回: bool 是否同源
 func sameUnindexedReaderSource(left, right *Reader) bool {
-	if left.zip != right.zip || left.encryptedSource() != right.encryptedSource() || left.path != right.path {
+	if left.zip != right.zip || left.fastZip != right.fastZip || left.encryptedSource() != right.encryptedSource() || left.path != right.path {
 		return false
 	}
 	if left.memoryID != 0 && right.memoryID != 0 && left.memoryID != right.memoryID {
@@ -393,14 +403,14 @@ func appendOnlyOverlayFilesTransition(prev, next map[string][]byte, base *Reader
 			return false
 		}
 	}
-	if base != nil && (len(base.fileIndex) > 0 || base.encryptedSource() != nil) {
+	if base != nil && (base.archiveEntryCount() > 0 || base.encryptedSource() != nil) {
 		enc := base.encryptedSource()
 		for name := range next {
 			if _, existed := prev[name]; existed {
 				continue
 			}
 			clean := cleanPackagePath(name)
-			if _, inZip := base.fileIndex[clean]; inZip || (enc != nil && enc.has(clean)) {
+			if base.hasArchivePath(clean) || (enc != nil && enc.has(clean)) {
 				return false
 			}
 		}
@@ -442,14 +452,14 @@ func appendOnlyMemPages(prev, next map[string]*PageContent, base *Reader) bool {
 			return false
 		}
 	}
-	if base != nil && (len(base.fileIndex) > 0 || base.encryptedSource() != nil) {
+	if base != nil && (base.archiveEntryCount() > 0 || base.encryptedSource() != nil) {
 		enc := base.encryptedSource()
 		for name := range next {
 			if _, existed := prev[name]; existed {
 				continue
 			}
 			clean := cleanPackagePath(name)
-			if _, inZip := base.fileIndex[clean]; inZip || (enc != nil && enc.has(clean)) {
+			if base.hasArchivePath(clean) || (enc != nil && enc.has(clean)) {
 				return false
 			}
 		}
@@ -824,6 +834,10 @@ func (r *Renderer) ClearCache() {
 	r.transparentEdges = nil
 	r.renderRGBA = nil
 	r.pngEncoder = nil
+	r.directOutlineFuncs = nil
+	r.directGlyphBuf = nil
+	r.trEntryBuf = nil
+	r.trGlyphBuf = nil
 	if r.fontSourcesCache != nil {
 		r.fontSourcesCache.data.clear()
 		r.fontSourcesCache.collections.clear()
@@ -894,11 +908,19 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.templatePageCache = make(map[string]*PageContent)
 	r.sharedBackendMu.Lock()
 	r.templatePages = nil
+	if r.sharedBackendStates != nil {
+		delete(r.sharedBackendStates, searchTemplateCacheKey{})
+		delete(r.sharedBackendStates, svgTemplateCacheKey{})
+	}
 	r.sharedBackendMu.Unlock()
 	r.backendStates = make(map[any]any)
 	r.transparentEdges = nil
 	r.renderRGBA = nil
 	r.pngEncoder = nil
+	r.directOutlineFuncs = nil
+	r.directGlyphBuf = nil
+	r.trEntryBuf = nil
+	r.trGlyphBuf = nil
 	r.syncBoundSnapshot(reader)
 	r.resetFontCache()
 }
@@ -947,6 +969,8 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	r.templatePages = nil
 	if !appendOnly && r.sharedBackendStates != nil {
 		delete(r.sharedBackendStates, gfxSharedPatternCacheKey{})
+		delete(r.sharedBackendStates, searchTemplateCacheKey{})
+		delete(r.sharedBackendStates, svgTemplateCacheKey{})
 	}
 	r.sharedBackendMu.Unlock()
 	r.transparentEdges = nil

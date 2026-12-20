@@ -120,6 +120,8 @@ type xpsPageScratch struct {
 	scratchRun       []xpsPositionedCluster
 	scratchRunSpans  [][2]int
 	scratchOutlines  []GeometryPath
+	trEntryBuf       []textGlyphTransformEntry
+	trGlyphBuf       []textGlyph
 }
 
 // xpsPageAnchor 记录目标页面需注入的命名坐标锚点
@@ -330,6 +332,54 @@ func xpsDecodePageFromRaw(ctx context.Context, r *Reader, page Page, raw []byte)
 	return &content, nil
 }
 
+// xpsDecodePageFromRawPooled 使用池化页内存竞技场将已读取页面XML解码为只读PageContent并返回释放回调
+// 入参: ctx 取消Context, r 阅读器, page 页面索引描述, raw 已解压页面XML字节
+// 返回: *PageContent 只读页面内容, func() 归还池回调, error 解析或资源加载错误
+func xpsDecodePageFromRawPooled(ctx context.Context, r *Reader, page Page, raw []byte) (*PageContent, func(), error) {
+	if r.pageReady != nil && !r.pageReady[page.ID] {
+		return nil, nil, ErrIncompleteDocument
+	}
+	if r.doc == nil && r.ofd != nil {
+		if _, err := r.docStructureContext(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	content, release, err := decodePageContentPooled(ctx, raw, false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to unmarshal page content: %w", err)
+	}
+	cleanup := func() {
+		if release != nil {
+			release()
+		}
+	}
+	content.ID = page.ID
+	fullPath := r.ResPath(page.BaseLoc)
+	content.pageResources, err = r.collectPageResourcesContext(ctx, fullPath, &content)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	content.Area, err = r.resolvePageAreaContext(ctx, content.Area, content.Template)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if _, err := r.pageAnnotationsContext(ctx, page.ID); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := r.ensurePageStampsContext(ctx, page.ID); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return &content, release, nil
+}
+
 // xpsAnnotationsGotoDests 轻量扫描页面批注外观图元中的CLICK事件Goto跳转目标，不含复合图元时避免整页反序列化
 // 入参: annots 页面批注切片, bookmarks 文档命名书签映射
 // 返回: []Dest 批注内Goto跳转目标, bool 批注是否含动作, bool 批注是否含复合图元需要完整回退
@@ -438,6 +488,8 @@ func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
 	s.pos = pos
 	s.ns = s.ns[:0]
 	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
 	s.internLen = 0
 	s.steps = 0
 	s.clipDepth = 0
@@ -446,6 +498,8 @@ func xpsScanRawGotoDests(raw []byte, bookmarks map[string]Dest) ([]Dest, bool) {
 	defer func() {
 		s.ctx = nil
 		s.data = nil
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
 		clear(s.ns[:cap(s.ns)])
 		s.ns = s.ns[:0]
 		clear(s.attrPool[:cap(s.attrPool)])
@@ -715,7 +769,13 @@ func fillXPSGeometryBuilder(gb *xpsgo.GeometryBuilder, path gfxgo.Path, rule xps
 	if path.Empty() {
 		return nil, nil
 	}
-	curves := path.ToCurves(0.01)
+	curves := path
+	for seg := range path.Segments() {
+		if seg.Verb == gfxgo.VerbConic {
+			curves = path.ToCurves(0.01)
+			break
+		}
+	}
 	if gb == nil {
 		gb = xpsgo.NewGeometryBuilder(rule)
 	} else {
@@ -1262,6 +1322,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 		}
 		pageCopy := pages[idx]
 		var content *PageContent
+		var contentRelease func()
 		var err error
 		if idx < len(preloaded) {
 			if preloaded[idx].annotsLoaded && pageRenderer.reader != nil && pageCopy.Source.ID != "" {
@@ -1270,7 +1331,11 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			if preloaded[idx].content != nil {
 				content = preloaded[idx].content
 			} else if len(preloaded[idx].raw) > 0 && pageRenderer.reader != nil {
-				content, err = xpsDecodePageFromRaw(pageCtx, pageRenderer.reader, pageCopy.Source, preloaded[idx].raw)
+				if pageRenderer.OnPageText == nil {
+					content, contentRelease, err = xpsDecodePageFromRawPooled(pageCtx, pageRenderer.reader, pageCopy.Source, preloaded[idx].raw)
+				} else {
+					content, err = xpsDecodePageFromRaw(pageCtx, pageRenderer.reader, pageCopy.Source, preloaded[idx].raw)
+				}
 				if preloaded[idx].rawRelease != nil {
 					preloaded[idx].rawRelease()
 					preloaded[idx].rawRelease = nil
@@ -1282,10 +1347,17 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 			if pageCopy.Content != nil {
 				content = pageCopy.Content
 			} else if pageRenderer.reader != nil && pageCopy.Source.BaseLoc != "" {
-				content, err = pageRenderer.reader.readPageContentUncached(pageCtx, pageCopy.Source, false)
+				if pageRenderer.OnPageText == nil {
+					content, contentRelease, err = pageRenderer.reader.readPageContentUncachedPooled(pageCtx, pageCopy.Source, false)
+				} else {
+					content, err = pageRenderer.reader.readPageContentUncached(pageCtx, pageCopy.Source, false)
+				}
 			} else {
 				content, err = pageCopy.ReadContent(pageCtx, pageRenderer.reader)
 			}
+		}
+		if contentRelease != nil {
+			defer contentRelease()
 		}
 		if err != nil {
 			return xpsCompiledPage{err: fmt.Errorf("failed to read page %d: %w", idx+1, err)}

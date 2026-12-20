@@ -548,9 +548,10 @@ func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, rea
 	}
 	names := make(map[string]bool)
 	if reader != nil {
-		for name := range reader.fileIndex {
+		reader.forEachArchivePath(func(name string) bool {
 			names[name] = true
-		}
+			return true
+		})
 		for name := range reader.files {
 			names[name] = true
 		}
@@ -1603,7 +1604,7 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 			if isCustomTag {
 				customTagDigest = customTagsScanDigest(customTagMeta)
 			}
-			isImmutable := sourceCache != nil && !replaced && reader != nil && sourceReader != nil && reader.files[key] == nil && reader.zip == sourceReader.zip && reader.encryptedSource() == sourceReader.encryptedSource()
+			isImmutable := sourceCache != nil && !replaced && reader != nil && sourceReader != nil && reader.files[key] == nil && reader.zip == sourceReader.zip && reader.fastZip == sourceReader.fastZip && reader.encryptedSource() == sourceReader.encryptedSource()
 			var sourceKey editorSourceScanKey
 			var scanKey editorScanKey
 			var cached editorScanValue
@@ -2013,7 +2014,7 @@ func (e *Editor) scanOutputResourcesWithRetired(ctx context.Context, reader *Rea
 	}
 	var sourceReader *Reader
 	var sourceCache *renderCache[editorSourceScanKey, editorScanValue]
-	if e.source != nil && e.source.reader != nil && (e.source.reader.zip != nil || e.source.reader.encryptedSource() != nil) {
+	if e.source != nil && e.source.reader != nil && (e.source.reader.hasArchive() || e.source.reader.encryptedSource() != nil) {
 		if e.source.scanCache == nil {
 			e.source.scanCache = newRenderCache[editorSourceScanKey, editorScanValue](e.runtime, 32<<20)
 		}

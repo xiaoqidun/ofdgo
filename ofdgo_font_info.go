@@ -1229,7 +1229,7 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 	}
 	files := r.currentFiles()
 	enc := r.encryptedSource()
-	if len(r.fileIndex) == 0 && len(r.fileNames) == 0 && len(files) == 0 && enc == nil {
+	if r.archiveEntryCount() == 0 && len(r.fileNames) == 0 && len(files) == 0 && enc == nil {
 		return true
 	}
 	pageCount := len(doc.Pages.Page) + len(doc.CommonData.TemplatePage)
@@ -1266,6 +1266,37 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 		markFixed(r.ResPath(loc))
 	}
 	rootDir := strings.TrimPrefix(strings.ReplaceAll(r.rootDir, "\\", "/"), "/")
+	if r.fastZip != nil && r.zip == nil && enc == nil && len(r.fileNames) == 0 && len(files) == 0 && r.fastZip.fileCount() > 0 {
+		seen := make([]uint64, (r.fastZip.fileCount()+63)/64)
+		markPageIdx := func(loc string) {
+			name := resPathFast(r, rootDir, loc)
+			if !isCleanValidPackagePath(name) {
+				name = cleanPackagePath(name)
+			}
+			if idx, ok := r.fastZip.lookup(name); ok {
+				seen[idx>>6] |= 1 << (idx & 63)
+			}
+		}
+		for _, page := range doc.Pages.Page {
+			markPageIdx(page.BaseLoc)
+		}
+		for _, tpl := range doc.CommonData.TemplatePage {
+			markPageIdx(tpl.BaseLoc)
+		}
+		for idx := range r.fastZip.fileCount() {
+			if seen[idx>>6]&(1<<(idx&63)) != 0 {
+				continue
+			}
+			name := r.fastZip.name(idx)
+			if _, ok := fixed[name]; ok {
+				continue
+			}
+			if !isKnownBinaryPackageExt(name) {
+				return true
+			}
+		}
+		return false
+	}
 	if r.zip != nil && enc == nil && len(r.fileNames) == 0 && len(files) == 0 && len(r.fileIndex) > 0 {
 		seen := make([]uint64, (len(r.zip.File)+63)/64)
 		markPageIdx := func(loc string) {
@@ -1324,10 +1355,16 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 		}
 		return !isKnownBinaryPackageExt(clean)
 	}
-	for name := range r.fileIndex {
+	foundCandidate := false
+	r.forEachArchivePath(func(name string) bool {
 		if checkName(name) {
-			return true
+			foundCandidate = true
+			return false
 		}
+		return true
+	})
+	if foundCandidate {
+		return true
 	}
 	for name := range r.fileNames {
 		if checkName(name) {

@@ -74,8 +74,10 @@ type fastXMLScanner struct {
 	pos            int
 	ns             []fastXMLNSBinding
 	attrPool       []fastXMLAttr
-	arena          graphicObjectArena
-	intern         [24]string
+	arena          *graphicObjectArena
+	localArena     graphicObjectArena
+	intern         [64]string
+	internLens     [64]uint8
 	internLen      int
 	scratchCodes   []TextCode
 	scratchPending []fastPendingTransform
@@ -84,10 +86,25 @@ type fastXMLScanner struct {
 	scratchLengths []int
 	textScratch    []byte
 	chunkScratch   []byte
+	orderBufs      [3]bytes.Buffer
 	steps          int
 	clipDepth      int
 	failed         bool
 	err            error
+}
+
+// sharedStreamTemplateEntry 保存单飞模板纯文本流式提取结果
+type sharedStreamTemplateEntry struct {
+	done chan struct{}
+	data []byte
+	ok   bool
+	err  error
+}
+
+// sharedStreamTemplateCache 在并行TXT提取的多个worker之间单飞共享只读模板页纯文本
+type sharedStreamTemplateCache struct {
+	mu    sync.Mutex
+	items map[string]*sharedStreamTemplateEntry
 }
 
 // fastPendingTransform 记录与TextCode交错出现的CGTransform位置，语义与TextObject.UnmarshalXML一致
@@ -105,7 +122,7 @@ type streamPageTextConfig struct {
 	pageResUnbind  func()
 	hasPhysicalBox bool
 	templates      []Template
-	orderBufs      [3]bytes.Buffer
+	orderBufs      *[3]bytes.Buffer
 	orderStarts    [3]int
 	orderEnds      [3]int
 	startOutLen    int
@@ -113,6 +130,7 @@ type streamPageTextConfig struct {
 	lastOrder      int
 	out            *bytes.Buffer
 	tplCache       map[string][]byte
+	sharedTplCache *sharedStreamTemplateCache
 	seenComposites map[*CompositeGraphicUnit]bool
 }
 
@@ -120,6 +138,26 @@ type streamPageTextConfig struct {
 // 入参: ctx 取消Context, data 页面原始字节, textOnly 是否仅提取文字所需对象, fillTyped 是否同时填充Layer按类型切片
 // 返回: PageContent 页面内容, bool 是否完成快速解码, error 取消错误
 func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped bool) (PageContent, bool, error) {
+	return decodePageContentFastWithArena(ctx, data, textOnly, fillTyped, nil)
+}
+
+// decodePageContentFastPooled 使用池化pageContentArena执行只读零反射页面解码，返回释放回调供消费后立即归还池
+// 入参: ctx 取消Context, data 页面原始字节, textOnly 是否仅提取文字所需对象
+// 返回: PageContent 页面内容, func() 池化分配器释放回调, bool 是否完成快速解码, error 取消错误
+func decodePageContentFastPooled(ctx context.Context, data []byte, textOnly bool) (PageContent, func(), bool, error) {
+	pa := acquirePageContentArena()
+	content, ok, err := decodePageContentFastWithArena(ctx, data, textOnly, false, &pa.arena)
+	if !ok || err != nil {
+		pa.Release()
+		return PageContent{}, nopZipRelease, ok, err
+	}
+	return content, pa.release, true, nil
+}
+
+// decodePageContentFastWithArena 使用指定图元分配器执行零反射页面解码，arena为nil时使用独立分配
+// 入参: ctx 取消Context, data 页面原始字节, textOnly 是否仅提取文字所需对象, fillTyped 是否填充按类型切片, arena 可选池化图元分配器
+// 返回: PageContent 页面内容, bool 是否完成快速解码, error 取消错误
+func decodePageContentFastWithArena(ctx context.Context, data []byte, textOnly, fillTyped bool, arena *graphicObjectArena) (PageContent, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return PageContent{}, false, err
 	}
@@ -138,7 +176,12 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	s.pos = pos
 	s.ns = s.ns[:0]
 	s.attrPool = s.attrPool[:0]
-	s.arena = graphicObjectArena{}
+	if arena != nil {
+		s.arena = arena
+	} else {
+		s.localArena = graphicObjectArena{}
+		s.arena = &s.localArena
+	}
 	s.internLen = 0
 	s.scratchCodes = s.scratchCodes[:0]
 	s.scratchPending = s.scratchPending[:0]
@@ -152,7 +195,8 @@ func decodePageContentFast(ctx context.Context, data []byte, textOnly, fillTyped
 	defer func() {
 		s.ctx = nil
 		s.data = nil
-		s.arena = graphicObjectArena{}
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
 		clear(s.ns[:cap(s.ns)])
 		s.ns = s.ns[:0]
 		clear(s.attrPool[:cap(s.attrPool)])
@@ -237,14 +281,106 @@ func (s *fastXMLScanner) popNS(mark int) {
 	}
 }
 
-// decodeAttrIntern 解码XML短属性值并在当前页面定长表内零分配驻留高频重复串
+// allocArenaString 在当前图元分配器不可变分块字符串Arena上切出只读字符串，无分配器时回退普通拷贝
+// 入参: raw 原始UTF-8字节切片
+// 返回: string 只读字符串
+func (s *fastXMLScanner) allocArenaString(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if s.arena != nil {
+		return s.arena.allocString(raw)
+	}
+	return string(raw)
+}
+
+// decodeAttr 解码XML属性值字节并优先在页面不可变字符串Arena上分配，免除逐属性独立堆分配
 // 入参: raw 原始属性值字节
 // 返回: string 解码后字符串, bool 是否合法
-func (s *fastXMLScanner) decodeAttrIntern(raw []byte) (string, bool) {
+func (s *fastXMLScanner) decodeAttr(raw []byte) (string, bool) {
 	if len(raw) == 0 {
 		return "", true
 	}
-	if len(raw) <= 48 {
+	hasSpecial := false
+	for _, b := range raw {
+		if b == '&' || b == '\r' || b == '\n' || b == '\t' {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return s.allocArenaString(raw), true
+	}
+	buf := s.chunkScratch[:0]
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '\r' {
+			buf = append(buf, ' ')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if b == '\n' || b == '\t' {
+			buf = append(buf, ' ')
+			i++
+			continue
+		}
+		if b == '&' {
+			r, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				s.chunkScratch = buf[:0]
+				return "", false
+			}
+			buf = utf8.AppendRune(buf, r)
+			i += adv
+			continue
+		}
+		buf = append(buf, b)
+		i++
+	}
+	v := s.allocArenaString(buf)
+	s.chunkScratch = buf[:0]
+	return v, true
+}
+
+// decodeTextChunk 解码XML字符数据区段并优先在页面不可变字符串Arena上分配，统一CRLF/CR为LF
+// 入参: raw 原始文本区段字节
+// 返回: string 解码后文本, bool 是否合法
+func (s *fastXMLScanner) decodeTextChunk(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	hasSpecial := false
+	for _, b := range raw {
+		if b == '&' || b == '\r' {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return s.allocArenaString(raw), true
+	}
+	buf, ok := appendDecodedXMLTextBytes(s.chunkScratch[:0], raw)
+	if !ok {
+		return "", false
+	}
+	v := s.allocArenaString(buf)
+	s.chunkScratch = buf[:0]
+	return v, true
+}
+
+// decodeAttrIntern 解码XML短属性值并在当前页面64槽驻留表与不可变字符串Arena上零堆分配复用高频属性
+// 入参: raw 原始属性值字节
+// 返回: string 解码后字符串, bool 是否合法
+func (s *fastXMLScanner) decodeAttrIntern(raw []byte) (string, bool) {
+	n := len(raw)
+	if n == 0 {
+		return "", true
+	}
+	if n <= 48 {
 		hasSpecial := false
 		for _, b := range raw {
 			if b == '&' || b == '\r' || b == '\n' || b == '\t' {
@@ -253,20 +389,22 @@ func (s *fastXMLScanner) decodeAttrIntern(raw []byte) (string, bool) {
 			}
 		}
 		if !hasSpecial {
+			un := uint8(n)
 			for i := 0; i < s.internLen; i++ {
-				if s.intern[i] == string(raw) {
+				if s.internLens[i] == un && s.intern[i] == string(raw) {
 					return s.intern[i], true
 				}
 			}
-			v := string(raw)
+			v := s.allocArenaString(raw)
 			if s.internLen < len(s.intern) {
 				s.intern[s.internLen] = v
+				s.internLens[s.internLen] = un
 				s.internLen++
 			}
 			return v, true
 		}
 	}
-	return decodeXMLAttrValue(raw)
+	return s.decodeAttr(raw)
 }
 
 // skipWS 跳过XML空白字符
@@ -836,7 +974,7 @@ func (s *fastXMLScanner) readCharData(tag fastXMLTag) (string, bool) {
 			if bytes.Equal(endName, tag.fullName) {
 				s.pos = endPos + 2 + gt + 1
 				s.popNS(tag.nsMark)
-				return decodeXMLTextChunk(d[start:endPos])
+				return s.decodeTextChunk(d[start:endPos])
 			}
 		}
 	}
@@ -1110,6 +1248,7 @@ func (s *fastXMLScanner) decodeContent(parent fastXMLTag, content *Content, text
 		s.popNS(parent.nsMark)
 		return true
 	}
+	content.Layer = s.arena.allocLayers()
 	parentName := xml.Name{Space: parent.space, Local: string(parent.local)}
 	for {
 		child, ok := s.nextChildOrEnd(parent.fullName)
@@ -1139,19 +1278,19 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 	for _, a := range parent.attrs {
 		switch string(a.local) {
 		case "ID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			layer.ID = v
 		case "Type":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			layer.Type = v
 		case "DrawParam":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1167,7 +1306,7 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 	if textOnly {
 		est = min(max(rem/1024, 4), 1024)
 	}
-	layer.Objects = make([]GraphicObject, 0, est)
+	layer.Objects = s.arena.allocObjects(est)
 	var blocks *[]PageBlock
 	if fillTyped {
 		blocks = &layer.PageBlock
@@ -1175,6 +1314,7 @@ func (s *fastXMLScanner) decodeLayer(parent fastXMLTag, layer *Layer, textOnly, 
 	if !s.decodeLayerChildren(parent, &layer.Objects, blocks, nil, textOnly, fillTyped) {
 		return false
 	}
+	layer.Objects = s.arena.commitObjects(layer.Objects)
 	s.popNS(parent.nsMark)
 	if fillTyped && len(layer.Objects) > 0 {
 		fillTypedObjects(layer.Objects, &layer.TextObject, &layer.PathObject, &layer.ImageObject, &layer.CompositeObject)
@@ -1309,19 +1449,19 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 	for _, a := range tag.attrs {
 		switch string(a.local) {
 		case "ID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			value.ID = v
 		case "Name":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			value.Name = v
 		case "Boundary":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
@@ -1505,31 +1645,31 @@ func (s *fastXMLScanner) decodeTextObject(tag fastXMLTag, value *TextObject, tex
 			for _, a := range child.attrs {
 				switch string(a.local) {
 				case "X":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttrIntern(a.val)
 					if !ok {
 						return false
 					}
 					code.X = v
 				case "Y":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttrIntern(a.val)
 					if !ok {
 						return false
 					}
 					code.Y = v
 				case "DeltaX":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttr(a.val)
 					if !ok {
 						return false
 					}
 					code.DeltaX = v
 				case "DeltaY":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttr(a.val)
 					if !ok {
 						return false
 					}
 					code.DeltaY = v
 				case "Index":
-					v, ok := decodeXMLAttrValue(a.val)
+					v, ok := s.decodeAttr(a.val)
 					if !ok {
 						return false
 					}
@@ -1731,19 +1871,19 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 	for _, a := range tag.attrs {
 		switch string(a.local) {
 		case "ID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			p.ID = v
 		case "Name":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			p.Name = v
 		case "Boundary":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
@@ -1780,7 +1920,7 @@ func (s *fastXMLScanner) decodePathObject(tag fastXMLTag, p *PathObject) bool {
 			}
 			p.DashOffset = s.arena.allocFloat64(v)
 		case "DashPattern":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1892,25 +2032,25 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 	for _, a := range tag.attrs {
 		switch string(a.local) {
 		case "ID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			img.ID = v
 		case "Name":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			img.Name = v
 		case "Boundary":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			img.Boundary = v
 		case "DrawParam":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1923,13 +2063,13 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			img.LineWidth = v
 			img.LineWidthSet = v == 0
 		case "Cap":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			img.Cap = v
 		case "Join":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1948,7 +2088,7 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			}
 			img.DashOffset = s.arena.allocFloat64(v)
 		case "DashPattern":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -1961,13 +2101,13 @@ func (s *fastXMLScanner) decodeImageObject(tag fastXMLTag, img *ImageObject) boo
 			}
 			img.ResourceID = v
 		case "Substitution":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			img.Substitution = v
 		case "ImageMask":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
@@ -2041,31 +2181,31 @@ func (s *fastXMLScanner) decodeCompositeObject(tag fastXMLTag, c *CompositeObjec
 	for _, a := range tag.attrs {
 		switch string(a.local) {
 		case "ID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			c.ID = v
 		case "Name":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			c.Name = v
 		case "ResourceID":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
 			c.ResourceID = v
 		case "Boundary":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttr(a.val)
 			if !ok {
 				return false
 			}
 			c.Boundary = v
 		case "CTM":
-			v, ok := decodeXMLAttrValue(a.val)
+			v, ok := s.decodeAttrIntern(a.val)
 			if !ok {
 				return false
 			}
@@ -3151,13 +3291,13 @@ func (s *fastXMLScanner) decodeClips(tag fastXMLTag) (*Clips, bool) {
 				for _, a := range areaTag.attrs {
 					switch string(a.local) {
 					case "DrawParam":
-						v, ok := decodeXMLAttrValue(a.val)
+						v, ok := s.decodeAttrIntern(a.val)
 						if !ok {
 							return nil, false
 						}
 						area.DrawParam = v
 					case "CTM":
-						v, ok := decodeXMLAttrValue(a.val)
+						v, ok := s.decodeAttrIntern(a.val)
 						if !ok {
 							return nil, false
 						}
@@ -3567,7 +3707,8 @@ func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, err
 	s.pos = pos
 	s.ns = s.ns[:0]
 	s.attrPool = s.attrPool[:0]
-	s.arena = graphicObjectArena{}
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
 	s.internLen = 0
 	s.scratchCodes = s.scratchCodes[:0]
 	s.scratchPending = s.scratchPending[:0]
@@ -3581,7 +3722,8 @@ func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, err
 	defer func() {
 		s.ctx = nil
 		s.data = nil
-		s.arena = graphicObjectArena{}
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
 		clear(s.ns[:cap(s.ns)])
 		s.ns = s.ns[:0]
 		clear(s.attrPool[:cap(s.attrPool)])
@@ -4287,13 +4429,20 @@ func appendDecodedXMLTextBytes(dst, raw []byte) ([]byte, bool) {
 // 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, tplCache 可选模板纯文本复用缓存
 // 返回: bool 是否完成流式提取, error 读取或取消错误
 func (r *Renderer) streamExtractPageText(ctx context.Context, page Page, out *bytes.Buffer, tplCache map[string][]byte) (bool, error) {
-	return r.streamExtractPageTextDepth(ctx, page, out, tplCache, nil, 0)
+	return r.streamExtractPageTextDepth(ctx, page, out, tplCache, nil, nil, 0)
+}
+
+// streamExtractPageTextShared 使用跨worker单飞共享只读模板文本缓存执行零DOM流式页面纯文本提取
+// 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, sharedCache 跨worker共享模板文本缓存
+// 返回: bool 是否完成流式提取, error 读取或取消错误
+func (r *Renderer) streamExtractPageTextShared(ctx context.Context, page Page, out *bytes.Buffer, sharedCache *sharedStreamTemplateCache) (bool, error) {
+	return r.streamExtractPageTextDepth(ctx, page, out, nil, sharedCache, nil, 0)
 }
 
 // streamExtractPageTextDepth 在受控模板递归深度与环路检测保护下执行零DOM流式页面纯文本提取
-// 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, tplCache 可选模板纯文本复用缓存, visited 已访问模板标识与路径栈, depth 当前模板递归深度
+// 入参: ctx 取消Context, page 页面入口, out 目标纯文本输出缓冲, tplCache 单线程模板缓存, sharedCache 跨worker单飞共享模板缓存, visited 已访问模板标识与路径栈, depth 当前模板递归深度
 // 返回: bool 是否完成流式提取, error 读取或取消错误
-func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, out *bytes.Buffer, tplCache map[string][]byte, visited map[string]bool, depth int) (bool, error) {
+func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, out *bytes.Buffer, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, depth int) (bool, error) {
 	if r == nil || r.reader == nil || r.OnPageText != nil || r.printing {
 		return false, nil
 	}
@@ -4339,6 +4488,8 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 	s.pos = pos
 	s.ns = s.ns[:0]
 	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
 	s.internLen = 0
 	s.scratchCodes = s.scratchCodes[:0]
 	s.scratchPending = s.scratchPending[:0]
@@ -4347,6 +4498,9 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 	s.scratchLengths = s.scratchLengths[:0]
 	s.textScratch = s.textScratch[:0]
 	s.chunkScratch = s.chunkScratch[:0]
+	for k := range s.orderBufs {
+		s.orderBufs[k].Reset()
+	}
 	s.steps = 0
 	s.clipDepth = 0
 	s.failed = false
@@ -4354,6 +4508,8 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 	defer func() {
 		s.ctx = nil
 		s.data = nil
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
 		clear(s.ns[:cap(s.ns)])
 		s.ns = s.ns[:0]
 		clear(s.attrPool[:cap(s.attrPool)])
@@ -4378,6 +4534,13 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 		} else {
 			s.chunkScratch = s.chunkScratch[:0]
 		}
+		for k := range s.orderBufs {
+			if s.orderBufs[k].Cap() > 64<<10 {
+				s.orderBufs[k] = bytes.Buffer{}
+			} else {
+				s.orderBufs[k].Reset()
+			}
+		}
 		s.err = nil
 		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
 			fastXMLScannerPool.Put(s)
@@ -4392,14 +4555,16 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 	}
 	startOutLen := out.Len()
 	cfg := streamPageTextConfig{
-		renderer:    r,
-		pagePath:    pagePath,
-		orderStarts: [3]int{-1, -1, -1},
-		orderEnds:   [3]int{-1, -1, -1},
-		startOutLen: startOutLen,
-		lastOrder:   -1,
-		out:         out,
-		tplCache:    tplCache,
+		renderer:       r,
+		pagePath:       pagePath,
+		orderBufs:      &s.orderBufs,
+		orderStarts:    [3]int{-1, -1, -1},
+		orderEnds:      [3]int{-1, -1, -1},
+		startOutLen:    startOutLen,
+		lastOrder:      -1,
+		out:            out,
+		tplCache:       tplCache,
+		sharedTplCache: sharedCache,
 	}
 	defer cfg.close()
 	if !tag.selfEnd {
@@ -4446,7 +4611,7 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 				if r.templateOrder(ref) != order {
 					continue
 				}
-				tplBytes, tplOK, tplErr := r.streamTemplateText(ctx, ref.TemplateID, tplCache, visited, depth)
+				tplBytes, tplOK, tplErr := r.streamTemplateText(ctx, ref.TemplateID, tplCache, sharedCache, visited, depth)
 				if tplErr != nil {
 					out.Truncate(startOutLen)
 					return false, tplErr
@@ -4465,10 +4630,10 @@ func (r *Renderer) streamExtractPageTextDepth(ctx context.Context, page Page, ou
 	return true, ctx.Err()
 }
 
-// streamTemplateText 零DOM提取并按模板ID复用模板页纯文本，具备环路检测与递归深度上限保护
-// 入参: ctx 取消Context, templateID 模板标识, tplCache 可选复用缓存, visited 已访问模板标识与路径栈, depth 当前递归深度
+// streamTemplateText 零DOM提取并按模板ID复用模板页纯文本，支持单线程缓存与跨worker单飞共享缓存
+// 入参: ctx 取消Context, templateID 模板标识, tplCache 单线程缓存, sharedCache 跨worker单飞共享缓存, visited 已访问模板标识与路径栈, depth 当前递归深度
 // 返回: []byte 模板纯文本, bool 是否成功流式提取, error 读取或取消错误
-func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tplCache map[string][]byte, visited map[string]bool, depth int) ([]byte, bool, error) {
+func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, depth int) ([]byte, bool, error) {
 	if depth >= maxStreamTemplateDepth {
 		return nil, false, nil
 	}
@@ -4480,11 +4645,83 @@ func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tp
 	if visited != nil && visited[idKey] {
 		return nil, false, nil
 	}
+	if r.streamTemplateSelfReferenced(templateID, visited) {
+		return nil, false, nil
+	}
+	if sharedCache != nil && depth == 0 {
+		sharedCache.mu.Lock()
+		if sharedCache.items == nil {
+			sharedCache.items = make(map[string]*sharedStreamTemplateEntry, 4)
+		}
+		entry, exists := sharedCache.items[canonicalID]
+		if !exists {
+			entry = &sharedStreamTemplateEntry{done: make(chan struct{})}
+			sharedCache.items[canonicalID] = entry
+			sharedCache.mu.Unlock()
+			var data []byte
+			var ok bool
+			var err error
+			completed := false
+			func() {
+				defer func() {
+					if !completed || err != nil {
+						sharedCache.mu.Lock()
+						if sharedCache.items[canonicalID] == entry {
+							delete(sharedCache.items, canonicalID)
+						}
+						sharedCache.mu.Unlock()
+					}
+					close(entry.done)
+				}()
+				data, ok, err = r.streamTemplateTextCompute(ctx, templateID, canonicalID, nil, nil, make(map[string]bool, 4), depth)
+				entry.data, entry.ok, entry.err = data, ok, err
+				completed = true
+			}()
+			return data, ok, err
+		}
+		sharedCache.mu.Unlock()
+		select {
+		case <-entry.done:
+			if entry.err != nil {
+				return r.streamTemplateTextCompute(ctx, templateID, canonicalID, nil, nil, visited, depth)
+			}
+			return entry.data, entry.ok, nil
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
 	if tplCache != nil {
-		if cached, hit := tplCache[templateID]; hit {
+		if cached, hit := tplCache[canonicalID]; hit {
 			return cached, true, nil
 		}
 	}
+	return r.streamTemplateTextCompute(ctx, templateID, canonicalID, tplCache, sharedCache, visited, depth)
+}
+
+// streamTemplateSelfReferenced 检查目标模板规范路径是否已存在于当前已访问路径栈中，用于阻断页级自引用进入共享缓存
+// 入参: templateID 模板标识, visited 已访问标识与路径栈
+// 返回: bool 是否命中路径自引用
+func (r *Renderer) streamTemplateSelfReferenced(templateID string, visited map[string]bool) bool {
+	if len(visited) == 0 || r.reader == nil || r.reader.doc == nil {
+		return false
+	}
+	for _, tpl := range r.reader.currentTemplates() {
+		if sameResourceID(tpl.ID, templateID) {
+			if tpl.BaseLoc == "" {
+				return false
+			}
+			cleanLoc := r.reader.resolvePackagePath(r.reader.ResPath(tpl.BaseLoc))
+			return cleanLoc != "" && visited["loc:"+cleanLoc]
+		}
+	}
+	return false
+}
+
+// streamTemplateTextCompute 执行单次模板页流式纯文本提取并更新单线程缓存
+// 入参: ctx 取消Context, templateID 模板标识, canonicalID 规范模板标识, tplCache 单线程缓存, sharedCache 共享缓存, visited 已访问栈, depth 当前深度
+// 返回: []byte 模板纯文本, bool 是否成功流式提取, error 读取或取消错误
+func (r *Renderer) streamTemplateTextCompute(ctx context.Context, templateID, canonicalID string, tplCache map[string][]byte, sharedCache *sharedStreamTemplateCache, visited map[string]bool, depth int) ([]byte, bool, error) {
+	idKey := "id:" + canonicalID
 	if r.reader == nil || r.reader.doc == nil {
 		return nil, true, nil
 	}
@@ -4517,13 +4754,13 @@ func (r *Renderer) streamTemplateText(ctx context.Context, templateID string, tp
 		}
 	}()
 	var buf bytes.Buffer
-	ok, err := r.streamExtractPageTextDepth(ctx, Page{BaseLoc: baseLoc}, &buf, tplCache, visited, depth+1)
+	ok, err := r.streamExtractPageTextDepth(ctx, Page{BaseLoc: baseLoc}, &buf, tplCache, sharedCache, visited, depth+1)
 	if err != nil || !ok {
 		return nil, ok, err
 	}
 	res := bytes.Clone(buf.Bytes())
 	if tplCache != nil {
-		tplCache[templateID] = res
+		tplCache[canonicalID] = res
 	}
 	return res, true, nil
 }
@@ -5250,7 +5487,8 @@ func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
 	s.pos = pos
 	s.ns = s.ns[:0]
 	s.attrPool = s.attrPool[:0]
-	s.arena = graphicObjectArena{}
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
 	s.internLen = 0
 	s.scratchCodes = s.scratchCodes[:0]
 	s.scratchPending = s.scratchPending[:0]
@@ -5264,7 +5502,8 @@ func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
 	defer func() {
 		s.ctx = nil
 		s.data = nil
-		s.arena = graphicObjectArena{}
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
 		clear(s.ns[:cap(s.ns)])
 		s.ns = s.ns[:0]
 		clear(s.attrPool[:cap(s.attrPool)])

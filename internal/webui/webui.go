@@ -806,10 +806,18 @@ type outputContext struct {
 
 // sourcePairFlight 合并同页对并发按需转换与批量同步请求，所有等待者取消后才取消底层任务
 type sourcePairFlight struct {
-	done    chan struct{}
-	err     error
-	waiters atomic.Int32
-	cancel  context.CancelFunc
+	done      chan struct{}
+	err       error
+	waiters   atomic.Int32
+	fgWaiters atomic.Int32
+	promoteCh chan struct{}
+	cancel    context.CancelFunc
+}
+
+// pendingBgCancel 记录单次后台转换句柄的取消回调与独立抢占标记
+type pendingBgCancel struct {
+	cancel    context.CancelFunc
+	preempted atomic.Bool
 }
 
 // pendingSource 保存当前标签外部文档的增量转换、输入及操作回调
@@ -818,12 +826,11 @@ type pendingSource struct {
 	lockCh            chan struct{}
 	closed            atomic.Bool
 	finished          atomic.Bool
-	preempted         atomic.Bool
 	foregroundWaiters atomic.Int32
 	fgMu              sync.Mutex
 	fgDone            chan struct{}
 	closedCh          chan struct{}
-	bgCancel          context.CancelFunc
+	bgCancels         map[uint64]*pendingBgCancel
 	bgSeq             uint64
 	pairMu            sync.Mutex
 	pairs             map[int]*sourcePairFlight
@@ -3262,36 +3269,6 @@ func hitObjectAngle(hit ofdgo.PageHitObject) float64 {
 	return angle
 }
 
-// previewPagesAnnotationsMatch 检查局部编辑脏页上的注解集合与当前预览阅读器是否完全一致
-// 入参: ctx 取消Context, editor 编辑实例, sess 当前预览会话, pages 脏页零基索引列表
-// 返回: bool 全部脏页注解一致返回true
-func previewPagesAnnotationsMatch(ctx context.Context, editor *ofdgo.Editor, sess *session, pages []int) bool {
-	if editor == nil || sess == nil || sess.Reader == nil || sess.doc == nil {
-		return false
-	}
-	for _, idx := range pages {
-		if idx < 0 || idx >= len(sess.doc.Pages.Page) {
-			return false
-		}
-		edInfos, err := editor.Annotations(idx)
-		if err != nil {
-			return false
-		}
-		pageID := sess.doc.Pages.Page[idx].ID
-		rdAnnots, rErr := sess.Reader.PageAnnotationsContext(ctx, pageID)
-		if rErr != nil || len(edInfos) != len(rdAnnots) {
-			return false
-		}
-		for i := range edInfos {
-			edAnnot, aErr := editor.Annotation(idx, edInfos[i].ID)
-			if aErr != nil || !reflect.DeepEqual(edAnnot, rdAnnots[i]) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // mergeInvoiceModelChanges 将基本与明细层的实际改动合入已应用原始字段补丁的发票模型
 // 入参: before 原发票, edited 基本与明细草稿, patched 已应用补丁的发票
 // 返回: ofdgo.Invoice 合并后的发票模型
@@ -3671,6 +3648,7 @@ func (s *session) setBackend(name string) (bool, error) {
 	changed := !reflect.DeepEqual(s.Renderer.Backends(), backends)
 	if changed {
 		ofdgo.WithRenderBackends(backends)(s.Renderer)
+		s.bumpRenderEpoch()
 		s.clearBackendRenderers()
 		s.editorObjCache = newEditorObjectCache()
 	}
@@ -3702,6 +3680,7 @@ func (s *session) setFonts(fonts []ofdgo.FontFile, extra ...fs.FS) error {
 		}
 	}
 	s.fontGen++
+	s.bumpRenderEpoch()
 	s.Renderer.SetFontFS(sources...)
 	s.clearBackendRenderers()
 	s.editorObjCache = newEditorObjectCache()
@@ -3786,9 +3765,49 @@ func (s *session) searchPageContext(ctx context.Context, index int, query string
 	return matches, nil
 }
 
-// clearBackendRenderers 关闭并清空会话按后端名持久复用的渲染器缓存
-func (s *session) clearBackendRenderers() {
+// searchPageTextContext 使用本地已提取的页面文字执行搜索，优先复用会话文本索引且不因共享LRU淘汰漏搜
+// 入参: ctx 取消Context, index 页面索引, text 本地页面文字, query 查询文本, limit 结果上限, options 搜索选项
+// 返回: []ofdgo.TextMatch 匹配结果, error 取消或搜索错误
+func (s *session) searchPageTextContext(ctx context.Context, index int, text *ofdgo.PageText, query string, limit int, options ofdgo.SearchOptions) ([]ofdgo.TextMatch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if query == "" || text == nil {
+		return nil, nil
+	}
+	var matches []ofdgo.TextMatch
+	visit := func(match ofdgo.TextMatch) error {
+		matches = append(matches, match)
+		if limit > 0 && len(matches) >= limit {
+			return io.EOF
+		}
+		return nil
+	}
+	cached := false
+	var err error
+	if s.textCache != nil {
+		cached, err = s.textCache.SearchEachWithOptions(ctx, index, query, options, visit)
+	}
+	if !cached && err == nil {
+		err = text.SearchEachWithOptions(ctx, query, options, visit)
+	}
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	return matches, nil
+}
+
+// bumpRenderEpoch 递增会话渲染代数以使跨Worker光栅缓存键与渲染状态立即失效
+func (s *session) bumpRenderEpoch() {
 	if s == nil {
+		return
+	}
+	s.renderEpoch++
+}
+
+// clearBackendRenderers 关闭并清空会话按后端名持久复用的渲染器缓存，仅实际清理非空缓存时递增renderEpoch
+func (s *session) clearBackendRenderers() {
+	if s == nil || len(s.backendRenderers) == 0 {
 		return
 	}
 	s.renderEpoch++
@@ -4792,13 +4811,6 @@ func (s *session) retainPageSVGFonts(fonts map[string][]byte, keep map[string]bo
 		s.svgFontOrder[i] = ""
 	}
 	s.svgFontOrder = kept
-}
-
-// lockFontScan 获取字体扫描状态互斥锁
-func (s *session) lockFontScan() {
-	if s != nil && s.fontScanMu != nil {
-		s.fontScanMu.Lock()
-	}
 }
 
 // tryLockFontScan 非阻塞尝试获取字体扫描状态互斥锁，未配置互斥锁时直接返回true
@@ -6375,32 +6387,73 @@ func (p *pendingSource) unlock() {
 	<-p.ensureLock()
 }
 
-// registerBgCancel 登记当前正在执行的后台转换取消句柄，若已有前台等待者或已关闭则立即中断
+// wakeChan 返回等待单飞任务升级为前台高优的通知Channel，已为高优时直接返回true
+// 入参: mu 保护单飞表与通知Channel的互斥锁
+// 返回: <-chan struct{} 升级唤醒Channel, bool 当前是否已升级为前台高优
+func (f *sourcePairFlight) wakeChan(mu *sync.Mutex) (<-chan struct{}, bool) {
+	if f == nil {
+		return nil, false
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if f.fgWaiters.Load() > 0 {
+		return nil, true
+	}
+	if f.promoteCh == nil {
+		f.promoteCh = make(chan struct{})
+	}
+	return f.promoteCh, false
+}
+
+// addForegroundLocked 在持有pairMu时登记前台等待者并立即唤醒正在礼让等待的后台单飞任务
+func (f *sourcePairFlight) addForegroundLocked() {
+	f.fgWaiters.Add(1)
+	if f.promoteCh != nil {
+		close(f.promoteCh)
+		f.promoteCh = nil
+	}
+}
+
+// registerBgCancel 登记当前正在执行的后台转换取消句柄并分配独立抢占标记，若已有前台等待者或已关闭则立即中断
 // 入参: cancel 后台转换取消回调
 // 返回: uint64 取消句柄序号
 func (p *pendingSource) registerBgCancel(cancel context.CancelFunc) uint64 {
 	p.fgMu.Lock()
 	p.bgSeq++
 	seq := p.bgSeq
-	p.bgCancel = cancel
-	p.preempted.Store(false)
-	if (p.foregroundWaiters.Load() > 0 || p.closed.Load()) && cancel != nil {
+	entry := &pendingBgCancel{cancel: cancel}
+	if p.bgCancels == nil {
+		p.bgCancels = make(map[uint64]*pendingBgCancel, 2)
+	}
+	p.bgCancels[seq] = entry
+	if p.foregroundWaiters.Load() > 0 || p.closed.Load() {
 		if p.foregroundWaiters.Load() > 0 {
-			p.preempted.Store(true)
+			entry.preempted.Store(true)
 		}
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 	}
 	p.fgMu.Unlock()
 	return seq
+}
+
+// bgPreempted 查询指定序号的后台转换句柄是否曾被前台请求抢占
+// 入参: seq 登记时返回的序号
+// 返回: bool 是否被前台抢占
+func (p *pendingSource) bgPreempted(seq uint64) bool {
+	p.fgMu.Lock()
+	entry := p.bgCancels[seq]
+	preempted := entry != nil && entry.preempted.Load()
+	p.fgMu.Unlock()
+	return preempted
 }
 
 // clearBgCancel 注销指定序号的后台转换取消句柄
 // 入参: seq 登记时返回的序号
 func (p *pendingSource) clearBgCancel(seq uint64) {
 	p.fgMu.Lock()
-	if p.bgSeq == seq {
-		p.bgCancel = nil
-	}
+	delete(p.bgCancels, seq)
 	p.fgMu.Unlock()
 }
 
@@ -6408,8 +6461,10 @@ func (p *pendingSource) clearBgCancel(seq uint64) {
 func (p *pendingSource) markClosed() {
 	p.closed.Store(true)
 	p.fgMu.Lock()
-	if p.bgCancel != nil {
-		p.bgCancel()
+	for _, entry := range p.bgCancels {
+		if entry != nil && entry.cancel != nil {
+			entry.cancel()
+		}
 	}
 	if p.closedCh == nil {
 		p.closedCh = make(chan struct{})
@@ -6429,14 +6484,18 @@ func (p *pendingSource) markClosed() {
 	p.pairMu.Unlock()
 }
 
-// beginForeground 登记前台按需同步页面请求，等待数由0转1时立即抢占取消后台转换
+// beginForeground 登记前台按需同步页面请求，并立即抢占取消所有在途后台转换句柄
 func (p *pendingSource) beginForeground() {
 	p.fgMu.Lock()
 	if p.foregroundWaiters.Add(1) == 1 {
 		p.fgDone = make(chan struct{})
-		if p.bgCancel != nil {
-			p.preempted.Store(true)
-			p.bgCancel()
+	}
+	for _, entry := range p.bgCancels {
+		if entry != nil {
+			entry.preempted.Store(true)
+			if entry.cancel != nil {
+				entry.cancel()
+			}
 		}
 	}
 	p.fgMu.Unlock()
@@ -6456,9 +6515,24 @@ func (p *pendingSource) endForeground() {
 // 入参: ctx 取消Context
 // 返回: error 取消错误
 func (p *pendingSource) waitForeground(ctx context.Context) error {
+	return p.waitForegroundWake(ctx, nil)
+}
+
+// waitForegroundWake 等待前台按需同步请求结束，或在所属单飞任务升级为前台高优时立即唤醒返回
+// 入参: ctx 取消Context, flight 所属单飞任务
+// 返回: error 取消错误
+func (p *pendingSource) waitForegroundWake(ctx context.Context, flight *sourcePairFlight) error {
 	for p.foregroundWaiters.Load() > 0 {
 		if p.closed.Load() {
 			return context.Canceled
+		}
+		var wake <-chan struct{}
+		if flight != nil {
+			var promoted bool
+			wake, promoted = flight.wakeChan(&p.pairMu)
+			if promoted {
+				return ctx.Err()
+			}
 		}
 		p.fgMu.Lock()
 		if p.closed.Load() {
@@ -6476,6 +6550,8 @@ func (p *pendingSource) waitForeground(ctx context.Context) error {
 		}
 		select {
 		case <-done:
+		case <-wake:
+			return ctx.Err()
 		case <-closedCh:
 			return context.Canceled
 		case <-ctx.Done():
@@ -7039,6 +7115,7 @@ func (e *businessEngine) retainSourceFonts(pending *pendingSource) {
 	} else {
 		e.currentSession.Renderer.SetFontFS()
 	}
+	e.currentSession.bumpRenderEpoch()
 	e.currentSession.clearBackendRenderers()
 	if retained == nil {
 		e.currentSession.clearSVGFonts()
@@ -7395,7 +7472,7 @@ func (e *businessEngine) checkDocument(name string) error {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground",
 		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats":
 		return nil
-	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected":
+	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected":
 		return nil
 	default:
 		return ofdgo.ErrIncompleteDocument
@@ -7445,7 +7522,7 @@ func (e *businessEngine) prepareSource(name string, args []platformValue) (func(
 		return nil, nil
 	}
 	switch name {
-	case "ofdgoLoadSource", "ofdgoRenderPage", "ofdgoPageText", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoDocumentNavigation", "ofdgoDestinationView":
+	case "ofdgoLoadSource", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoDocumentNavigation", "ofdgoDestinationView":
 	default:
 		return nil, nil
 	}
@@ -7496,7 +7573,7 @@ func (e *businessEngine) prepareSource(name string, args []platformValue) (func(
 			return cancelSource, nil
 		}
 		fallthrough
-	case "ofdgoRenderPage", "ofdgoPageText":
+	case "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions":
 		if len(args) == 0 {
 			cancelSource()
 			return nil, fmt.Errorf("missing page index")
@@ -7927,6 +8004,7 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 	}
 	if len(args) > 1 && args[1].Type() == platformTypeBoolean && e.currentSession.Renderer.RenderAnnotations() != args[1].Bool() {
 		e.currentSession.Renderer.SetRenderAnnotations(args[1].Bool())
+		e.currentSession.bumpRenderEpoch()
 		e.currentSession.clearBackendRenderers()
 		e.currentSession.fontScanStateMu.Lock()
 		e.currentSession.fontAnnotations = args[1].Bool()
@@ -7939,6 +8017,7 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 		if v := opts.Get("transparentBackground"); v.Type() == platformTypeBoolean {
 			if e.currentSession.Renderer.TransparentBackground() != v.Bool() {
 				e.currentSession.Renderer.SetTransparentBackground(v.Bool())
+				e.currentSession.bumpRenderEpoch()
 				e.currentSession.clearBackendRenderers()
 			}
 		}
@@ -7949,6 +8028,7 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 			}
 			if e.currentSession.Renderer.SVGPathMerge() != mergeOpts {
 				e.currentSession.Renderer.SetSVGPathMerge(mergeOpts)
+				e.currentSession.bumpRenderEpoch()
 				e.currentSession.clearBackendRenderers()
 			}
 		}
@@ -8034,6 +8114,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 		s.Reader.SetCompatibility(opts)
 		s.Renderer.SetCompatibility(opts)
 		s.Renderer.ClearCache()
+		s.bumpRenderEpoch()
 		s.clearBackendRenderers()
 		s.pageCache = newSharedPageCache(sessionPageCacheBytes)
 		if s.textCache != nil {
@@ -8110,6 +8191,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 	s.Reader.SetCompatibility(opts)
 	s.Renderer.SetCompatibility(opts)
 	s.Renderer.ClearCache()
+	s.bumpRenderEpoch()
 	s.clearBackendRenderers()
 	s.pageCache = newSharedPageCache(sessionPageCacheBytes)
 	if s.textCache != nil {
@@ -9376,6 +9458,63 @@ func (e *businessEngine) pageTextResult(args []platformValue) (any, error) {
 		"text":        textData,
 		"annotations": annotData,
 	}), nil
+}
+
+// pageInteractions 仅按需提取指定页面的链接与交互注解载荷，跳过SVG渲染与文本提取
+// 入参: args 页面索引及可选链接开关与注解开关
+// 返回: any 页面链接与注解JSON, error 提取或取消错误
+func (e *businessEngine) pageInteractions(args []platformValue) (any, error) {
+	if e.currentSession == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	if len(args) == 0 {
+		return nil, fmt.Errorf("missing page index")
+	}
+	ctx := e.operationContext()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	index := args[0].Int()
+	wantLinks := len(args) < 2 || isNilValue(args[1]) || args[1].Type() != platformTypeBoolean || args[1].Bool()
+	wantAnnotations := len(args) < 3 || isNilValue(args[2]) || args[2].Type() != platformTypeBoolean || args[2].Bool()
+	page, err := e.currentSession.pageContent(index)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"index": index}
+	if wantLinks {
+		rawLinks, linkErr := e.currentSession.Renderer.PageLinksContext(ctx, page)
+		if linkErr != nil {
+			return nil, linkErr
+		}
+		links, convErr := e.linkResults(rawLinks)
+		if convErr != nil {
+			return nil, convErr
+		}
+		result["links"] = links
+	}
+	if wantAnnotations {
+		box, boxErr := e.currentSession.pageBox(index, page)
+		if boxErr != nil {
+			return nil, boxErr
+		}
+		annotations, annErr := e.currentSession.pageAnnotationPreviews(ctx, index, page, box)
+		if annErr != nil {
+			return nil, annErr
+		}
+		if annotations == nil {
+			annotations = []annotationPreview{}
+		}
+		annotData, marshalErr := json.Marshal(annotations)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		result["annotations"] = annotData
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return successPageResult(result), nil
 }
 
 // openLinks 获取文档或页面打开动作，不执行动作
@@ -12518,6 +12657,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoStructureXML":               e.structureXML,
 		"ofdgoChangeStructure":            e.changeStructure,
 		"ofdgoOpenLinks":                  e.openLinks,
+		"ofdgoPageInteractions":           e.pageInteractions,
 		"ofdgoDestinationView":            e.destinationView,
 		"ofdgoRenderBackends":             e.renderBackends,
 		"ofdgoSVGFontData":                e.svgFontData,

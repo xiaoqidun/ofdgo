@@ -31,6 +31,20 @@ const (
 	maxTTCompositeSteps = 4096
 )
 
+// ttGlyphScratchPool 复用TrueType简单字形解析临时缓冲
+var ttGlyphScratchPool = sync.Pool{
+	New: func() any {
+		return &ttGlyphScratch{
+			ends:   make([]uint16, 0, 16),
+			flags:  make([]byte, 0, 128),
+			points: make([]ttPoint, 0, 128),
+		}
+	},
+}
+
+// ttEmptyGlyphData 为空TrueType字形提供只读零值头缓冲，避免空字形堆分配
+var ttEmptyGlyphData [12]byte
+
 // Outliner 缓存字体程序并提取独立字形轮廓
 type Outliner struct {
 	Font     *SFNT
@@ -44,10 +58,18 @@ type Outliner struct {
 	warnings map[uint16]error
 }
 
-// ttCompositeWalk 记录TrueType复合字形递归展开时的环检测与预算状态
+// ttCompositeWalk 使用固定栈数组记录TrueType复合字形递归展开时的环检测与预算状态，避免每个简单字形分配map
 type ttCompositeWalk struct {
-	active map[uint16]bool
-	steps  int
+	stack [maxTTCompositeDepth + 2]uint16
+	depth int
+	steps int
+}
+
+// ttGlyphScratch 池化简单字形解码期间复用的临时切片，消除每字形3次堆分配
+type ttGlyphScratch struct {
+	ends   []uint16
+	flags  []byte
+	points []ttPoint
 }
 
 // ttGlyph 保存字形轮廓及四个度量虚拟点
@@ -56,6 +78,18 @@ type ttGlyph struct {
 	ends    []uint16
 	metrics *[4]ttPoint
 	warning error
+}
+
+// contains 判断指定字形编号是否已在当前递归调用链中
+// 入参: id 字形编号
+// 返回: bool 是否构成环引用
+func (w *ttCompositeWalk) contains(id uint16) bool {
+	for i := range w.depth {
+		if w.stack[i] == id {
+			return true
+		}
+	}
+	return false
 }
 
 // ttRecoverableHint 判断栈参数、区点轮廓及函数引用或控制流错误是否允许保留执行前轮廓
@@ -96,10 +130,10 @@ func trueTypeGlyphData(tables map[string][]byte, id uint16) ([]byte, error) {
 	return glyf[start:end], nil
 }
 
-// readTTSimple 读取简单字形的重复标志、差分坐标和字节码
-// 入参: data 字形数据, count 轮廓数
+// readTTSimpleInto 读取简单字形的重复标志、差分坐标和字节码，优先复用池化切片缓冲
+// 入参: data 字形数据, count 轮廓数, scratch 可选复用临时缓冲
 // 返回: ttGlyph 字形轮廓, []byte 字节码, error 数据错误
-func readTTSimple(data []byte, count int) (ttGlyph, []byte, error) {
+func readTTSimpleInto(data []byte, count int, scratch *ttGlyphScratch) (ttGlyph, []byte, error) {
 	var result ttGlyph
 	if count == 0 && len(data) == 10 {
 		return result, nil, nil
@@ -108,14 +142,24 @@ func readTTSimple(data []byte, count int) (ttGlyph, []byte, error) {
 		return result, nil, fmt.Errorf("truncated TrueType contour endpoints")
 	}
 	pos := 10
+	var ends []uint16
+	if scratch != nil {
+		if cap(scratch.ends) < count {
+			scratch.ends = make([]uint16, 0, count)
+		}
+		ends = scratch.ends[:0]
+	} else if count > 0 {
+		ends = make([]uint16, 0, count)
+	}
 	for i := 0; i < count; i++ {
 		end := binary.BigEndian.Uint16(data[pos:])
 		pos += 2
-		if i > 0 && end <= result.ends[i-1] {
+		if i > 0 && end <= ends[i-1] {
 			return result, nil, fmt.Errorf("unordered TrueType contour endpoints")
 		}
-		result.ends = append(result.ends, end)
+		ends = append(ends, end)
 	}
+	result.ends = ends
 	length := int(binary.BigEndian.Uint16(data[pos:]))
 	pos += 2
 	if length > len(data)-pos {
@@ -127,7 +171,15 @@ func readTTSimple(data []byte, count int) (ttGlyph, []byte, error) {
 	if count > 0 {
 		points = int(result.ends[count-1]) + 1
 	}
-	flags := make([]byte, 0, points)
+	var flags []byte
+	if scratch != nil {
+		if cap(scratch.flags) < points {
+			scratch.flags = make([]byte, 0, points)
+		}
+		flags = scratch.flags[:0]
+	} else {
+		flags = make([]byte, 0, points)
+	}
 	for len(flags) < points {
 		if pos >= len(data) {
 			return result, nil, fmt.Errorf("truncated TrueType point flags")
@@ -149,7 +201,21 @@ func readTTSimple(data []byte, count int) (ttGlyph, []byte, error) {
 			flags = append(flags, flag)
 		}
 	}
-	result.points = make([]ttPoint, points)
+	if scratch != nil {
+		scratch.flags = flags
+	}
+	needPoints := points + 4
+	if scratch != nil {
+		if cap(scratch.points) < needPoints {
+			scratch.points = make([]ttPoint, points, needPoints)
+		} else {
+			scratch.points = scratch.points[:points]
+			clear(scratch.points)
+		}
+		result.points = scratch.points
+	} else {
+		result.points = make([]ttPoint, points, needPoints)
+	}
 	for axis := 0; axis < 2; axis++ {
 		coordinate := int32(0)
 		short, same := byte(2<<axis), byte(16<<axis)
@@ -309,7 +375,17 @@ func (f *Outliner) Path(path glyphPather, glyph uint16, scale float64) error {
 		}
 		return nil
 	}
-	contour, err := f.glyph(glyph, &ttCompositeWalk{active: make(map[uint16]bool)}, 0)
+	scratch := ttGlyphScratchPool.Get().(*ttGlyphScratch)
+	defer func() {
+		if cap(scratch.ends) <= 512 && cap(scratch.flags) <= 4096 && cap(scratch.points) <= 4096 {
+			scratch.ends = scratch.ends[:0]
+			scratch.flags = scratch.flags[:0]
+			scratch.points = scratch.points[:0]
+			ttGlyphScratchPool.Put(scratch)
+		}
+	}()
+	var walk ttCompositeWalk
+	contour, err := f.glyphInto(glyph, &walk, 0, scratch)
 	if err != nil {
 		return err
 	}
@@ -377,6 +453,13 @@ func (f *Outliner) GlyphWarning(id uint16) error {
 // 入参: id 字形编号, walk 复合字形展开状态, depth 当前嵌套深度
 // 返回: ttGlyph 字形轮廓, error 字形错误
 func (f *Outliner) glyph(id uint16, walk *ttCompositeWalk, depth int) (ttGlyph, error) {
+	return f.glyphInto(id, walk, depth, nil)
+}
+
+// glyphInto 解码简单或复合字形并执行对应字节码，顶层简单字形直接复用池化切片缓冲
+// 入参: id 字形编号, walk 复合字形展开状态, depth 当前嵌套深度, scratch 可选复用缓冲
+// 返回: ttGlyph 字形轮廓, error 字形错误
+func (f *Outliner) glyphInto(id uint16, walk *ttCompositeWalk, depth int, scratch *ttGlyphScratch) (ttGlyph, error) {
 	var result ttGlyph
 	if depth > maxTTCompositeDepth {
 		return result, fmt.Errorf("TrueType composite depth limit exceeded")
@@ -385,17 +468,15 @@ func (f *Outliner) glyph(id uint16, walk *ttCompositeWalk, depth int) (ttGlyph, 
 	if walk.steps > maxTTCompositeSteps {
 		return result, fmt.Errorf("TrueType composite expansion limit exceeded")
 	}
-	if id >= f.Font.NumGlyphs() || walk.active[id] {
+	if id >= f.Font.NumGlyphs() || walk.contains(id) {
 		return result, fmt.Errorf("invalid TrueType component reference %d", id)
 	}
-	walk.active[id] = true
-	defer delete(walk.active, id)
 	data, err := f.Font.trueTypeGlyphData(id)
 	if err != nil {
 		return result, err
 	}
 	if len(data) == 0 {
-		data = make([]byte, 12)
+		data = ttEmptyGlyphData[:]
 	}
 	if len(data) < 10 {
 		return result, fmt.Errorf("truncated TrueType glyph %d", id)
@@ -404,9 +485,12 @@ func (f *Outliner) glyph(id uint16, walk *ttCompositeWalk, depth int) (ttGlyph, 
 	phantoms := f.phantomPoints(id, data)
 	var program []byte
 	if n >= 0 {
-		result, program, err = readTTSimple(data, n)
+		result, program, err = readTTSimpleInto(data, n, scratch)
 	} else {
+		walk.stack[walk.depth] = id
+		walk.depth++
 		result, program, err = f.composite(id, data, phantoms, walk, depth)
+		walk.depth--
 	}
 	if err != nil {
 		return result, err
@@ -515,19 +599,23 @@ func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, wal
 			}
 		}
 		matrix := [4]float64{1, 0, 0, 1}
-		indices := []int(nil)
+		var idxArr [4]int
+		idxCount := 0
 		switch flags & 0xc8 {
 		case 8:
-			indices = []int{0}
+			idxArr[0] = 0
+			idxCount = 1
 		case 0x40:
-			indices = []int{0, 3}
+			idxArr[0], idxArr[1] = 0, 3
+			idxCount = 2
 		case 0x80:
-			indices = []int{0, 1, 2, 3}
+			idxArr = [4]int{0, 1, 2, 3}
+			idxCount = 4
 		case 0:
 		default:
 			return result, nil, fmt.Errorf("conflicting TrueType component transforms")
 		}
-		for _, index := range indices {
+		for _, index := range idxArr[:idxCount] {
 			if len(data)-pos < 2 {
 				return result, nil, fmt.Errorf("truncated TrueType component transform")
 			}
@@ -537,7 +625,7 @@ func (f *Outliner) composite(glyph uint16, data []byte, phantoms [4]ttPoint, wal
 		if flags&8 != 0 {
 			matrix[3] = matrix[0]
 		}
-		part, err := f.glyph(id, walk, depth+1)
+		part, err := f.glyphInto(id, walk, depth+1, nil)
 		if err != nil {
 			return result, nil, err
 		}

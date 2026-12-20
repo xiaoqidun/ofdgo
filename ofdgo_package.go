@@ -129,7 +129,7 @@ func packageDataEqual(ctx context.Context, reader *Reader, name string, data []b
 	if current, ok := reader.files[name]; ok {
 		return bytes.Equal(current, data), ctx.Err()
 	}
-	if _, ok := reader.packageFile(name); !ok && !reader.encryptedSource().has(name) {
+	if !reader.hasArchivePath(name) && !reader.encryptedSource().has(name) {
 		return false, nil
 	}
 	stream, err := reader.openFile(name)

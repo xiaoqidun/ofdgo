@@ -16,9 +16,9 @@ package font
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash/maphash"
 	"maps"
 	"math"
 	"slices"
@@ -31,17 +31,33 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// cffCleanLimit与cffArenaPool上限控制CFF不动点缓存与多FD清洗复用池容量
+// cffCleanLimit、cffParsedLimit、字节预算上限与cffArenaPool上限控制CFF清洗缓存、解析缓存与多FD清洗复用池容量
 const (
-	cffCleanLimit        = 512
-	cffArenaPoolMaxBytes = 32 << 20
-	cffEndsPoolMaxLen    = 131072
+	cffCleanLimit          = 512
+	cffParsedLimit         = 128
+	cffCleanCacheMaxBytes  = 48 << 20
+	cffParsedCacheMaxBytes = 32 << 20
+	cffCacheMaxItemBytes   = 16 << 20
+	cffArenaPoolMaxBytes   = 32 << 20
+	cffEndsPoolMaxLen      = 131072
 )
 
-// cffCleanMu、cffCleanKnown与cffSanitizePool分别维护CFF不动点缓存与多FD清洗复用缓冲池
+// CFF清洗缓存的三态阶段枚举
+const (
+	cffStageSanitized cffCleanStage = iota
+	cffStageNormalized
+	cffStageSanitizedNormalized
+)
+
+// cffCleanMu、cffCleanKnown、cffParsedCache与cffSanitizePool分别维护CFF清洗结果缓存、解析结构缓存与多FD清洗复用缓冲池
 var (
+	cffHashSeed1    = maphash.MakeSeed()
+	cffHashSeed2    = maphash.MakeSeed()
 	cffCleanMu      sync.RWMutex
-	cffCleanKnown   = make(map[cffCleanKey]struct{})
+	cffCleanKnown   = make(map[cffCleanKey][]byte)
+	cffCleanBytes   int64
+	cffParsedCache  = make(map[cffParsedKey]*cffParsedEntry)
+	cffParsedBytes  int64
 	cffSanitizePool = sync.Pool{
 		New: func() any {
 			return &cffSanitizeScratch{}
@@ -49,15 +65,31 @@ var (
 	}
 )
 
+// cffCleanStage 区分CFF清洗缓存条目的处理阶段，防止仅规范化记录被清洗加规范化路径误命中
+type cffCleanStage uint8
+
 // cffDict 使用float64存储所有数值，以统一处理整数和实数
 type cffDict map[int][]float64
 
-// cffCleanKey 区分已通过清洗或规范化的CFF字节指纹与设计单位
+// cffCleanKey 区分已通过清洗或规范化的CFF字节指纹、设计单位与处理阶段
 type cffCleanKey struct {
-	sum   [32]byte
+	sum   [16]byte
 	size  int
 	units uint16
-	norm  bool
+	stage cffCleanStage
+}
+
+// cffParsedKey 标识进程级只读CFF解析结果与字宽缓存条目
+type cffParsedKey struct {
+	sum  [16]byte
+	size int
+}
+
+// cffParsedEntry 保存只读单FD Type2执行资源、已计算字宽切片及估算字节占用
+type cffParsedEntry struct {
+	font   *type2Font
+	widths []float64
+	bytes  int64
 }
 
 // cffSanitizeScratch 复用多FD CFF清洗过程中的连续字形缓冲、偏移表与单字形输出缓冲
@@ -76,33 +108,179 @@ type cffIndexPayload struct {
 	size    int
 }
 
-// isCFFClean 检查指定CFF数据是否已处于清洗或指定设计单位的规范化不动点
-// 入参: data CFF字节, units 设计单位, norm 是否检查规范化状态
-// 返回: bool 是否可直接原样返回
-func isCFFClean(data []byte, units uint16, norm bool) bool {
-	if len(data) < 4 {
-		return false
-	}
-	key := cffCleanKey{sum: sha256.Sum256(data), size: len(data), units: units, norm: norm}
-	cffCleanMu.RLock()
-	_, ok := cffCleanKnown[key]
-	cffCleanMu.RUnlock()
-	return ok
+// cffFastHash128 使用双种子硬件加速maphash计算进程内128位高速非加密指纹
+// 入参: data 输入字节
+// 返回: [16]byte 128位指纹
+func cffFastHash128(data []byte) [16]byte {
+	var sum [16]byte
+	binary.LittleEndian.PutUint64(sum[:8], maphash.Bytes(cffHashSeed1, data))
+	binary.LittleEndian.PutUint64(sum[8:], maphash.Bytes(cffHashSeed2, data))
+	return sum
 }
 
-// markCFFClean 记录已处于清洗或指定设计单位规范化不动点的CFF指纹
-// 入参: data CFF字节, units 设计单位, norm 是否记录规范化状态
-func markCFFClean(data []byte, units uint16, norm bool) {
+// lookupCFFClean 查询指定CFF数据是否命中对应处理阶段的结果缓存
+// 入参: data CFF字节, units 设计单位, stage 处理阶段
+// 返回: []byte 缓存的清洗结果字节, bool 是否命中
+func lookupCFFClean(data []byte, units uint16, stage cffCleanStage) ([]byte, bool) {
+	if len(data) < 4 {
+		return nil, false
+	}
+	key := cffCleanKey{sum: cffFastHash128(data), size: len(data), units: units, stage: stage}
+	cffCleanMu.RLock()
+	cached, ok := cffCleanKnown[key]
+	cffCleanMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if cached == nil {
+		return data, true
+	}
+	return cached, true
+}
+
+// markCFFClean 记录已处于指定阶段与设计单位不动点的CFF指纹
+// 入参: data CFF字节, units 设计单位, stage 处理阶段
+func markCFFClean(data []byte, units uint16, stage cffCleanStage) {
 	if len(data) < 4 {
 		return
 	}
-	key := cffCleanKey{sum: sha256.Sum256(data), size: len(data), units: units, norm: norm}
+	key := cffCleanKey{sum: cffFastHash128(data), size: len(data), units: units, stage: stage}
 	cffCleanMu.Lock()
 	if len(cffCleanKnown) >= cffCleanLimit {
 		clear(cffCleanKnown)
+		cffCleanBytes = 0
 	}
-	cffCleanKnown[key] = struct{}{}
+	if old, ok := cffCleanKnown[key]; ok {
+		cffCleanBytes -= int64(len(old))
+	}
+	cffCleanKnown[key] = nil
 	cffCleanMu.Unlock()
+}
+
+// storeCFFCleanResult 缓存原始CFF输入到指定阶段只读输出字节的映射并同时登记输出不动点
+// 入参: in 原始CFF字节, out 清洗或规范化输出字节, units 设计单位, stage 处理阶段
+func storeCFFCleanResult(in, out []byte, units uint16, stage cffCleanStage) {
+	if len(out) < 4 {
+		return
+	}
+	same := len(in) == len(out) && (len(in) == 0 || &in[0] == &out[0] || bytes.Equal(in, out))
+	storeMapping := !same && len(in) >= 4 && len(out) <= cffCacheMaxItemBytes
+	outKey := cffCleanKey{sum: cffFastHash128(out), size: len(out), units: units, stage: stage}
+	var inKey cffCleanKey
+	if storeMapping {
+		inKey = cffCleanKey{sum: cffFastHash128(in), size: len(in), units: units, stage: stage}
+	}
+	cffCleanMu.Lock()
+	if storeMapping {
+		addBytes := int64(len(out))
+		if old, ok := cffCleanKnown[inKey]; ok {
+			addBytes -= int64(len(old))
+		}
+		if len(cffCleanKnown)+2 > cffCleanLimit || cffCleanBytes+addBytes > cffCleanCacheMaxBytes {
+			clear(cffCleanKnown)
+			cffCleanBytes = 0
+		}
+		if old, ok := cffCleanKnown[outKey]; ok {
+			cffCleanBytes -= int64(len(old))
+		}
+		cffCleanKnown[outKey] = nil
+		if old, ok := cffCleanKnown[inKey]; ok {
+			cffCleanBytes -= int64(len(old))
+		}
+		cffCleanKnown[inKey] = out
+		cffCleanBytes += int64(len(out))
+	} else {
+		if len(cffCleanKnown) >= cffCleanLimit {
+			clear(cffCleanKnown)
+			cffCleanBytes = 0
+		}
+		if old, ok := cffCleanKnown[outKey]; ok {
+			cffCleanBytes -= int64(len(old))
+		}
+		cffCleanKnown[outKey] = nil
+	}
+	cffCleanMu.Unlock()
+}
+
+// estimateCFFParsedBytes 估算单条CFF解析缓存条目占用的字节数
+// 入参: data CFF字节, font 只读执行资源, widths 可选字宽切片
+// 返回: int64 估算字节数
+func estimateCFFParsedBytes(data []byte, font *type2Font, widths []float64) int64 {
+	size := int64(len(data)) + int64(len(widths))*8
+	if font != nil {
+		size += int64(len(font.chars)+len(font.locals)+len(font.globals)) * 24
+	}
+	return size
+}
+
+// lookupCFFParsed 查询已缓存的单FD Type2解析结构与可选字宽列表，调用方如需修改font字段须浅拷贝
+// 入参: data CFF字节
+// 返回: *cffParsedEntry 只读解析缓存条目，未命中返回nil
+func lookupCFFParsed(data []byte) *cffParsedEntry {
+	if len(data) < 4 || len(data) > cffCacheMaxItemBytes {
+		return nil
+	}
+	key := cffParsedKey{sum: cffFastHash128(data), size: len(data)}
+	cffCleanMu.RLock()
+	entry := cffParsedCache[key]
+	cffCleanMu.RUnlock()
+	return entry
+}
+
+// storeCFFParsed 缓存只读单FD Type2执行资源及可选精确字宽切片
+// 入参: data CFF字节, font 只读执行资源, widths 可选精确字宽切片
+func storeCFFParsed(data []byte, font *type2Font, widths []float64) {
+	if len(data) < 4 || len(data) > cffCacheMaxItemBytes || font == nil {
+		return
+	}
+	entryBytes := estimateCFFParsedBytes(data, font, widths)
+	if entryBytes > cffParsedCacheMaxBytes {
+		return
+	}
+	key := cffParsedKey{sum: cffFastHash128(data), size: len(data)}
+	cffCleanMu.Lock()
+	if existing := cffParsedCache[key]; existing != nil {
+		if existing.widths == nil && widths != nil {
+			extra := int64(len(widths)) * 8
+			if cffParsedBytes+extra > cffParsedCacheMaxBytes {
+				clear(cffParsedCache)
+				cffParsedBytes = 0
+				cffParsedCache[key] = &cffParsedEntry{font: existing.font, widths: widths, bytes: entryBytes}
+				cffParsedBytes = entryBytes
+			} else {
+				cffParsedCache[key] = &cffParsedEntry{font: existing.font, widths: widths, bytes: existing.bytes + extra}
+				cffParsedBytes += extra
+			}
+		}
+		cffCleanMu.Unlock()
+		return
+	}
+	if len(cffParsedCache) >= cffParsedLimit || cffParsedBytes+entryBytes > cffParsedCacheMaxBytes {
+		clear(cffParsedCache)
+		cffParsedBytes = 0
+	}
+	cffParsedCache[key] = &cffParsedEntry{font: font, widths: widths, bytes: entryBytes}
+	cffParsedBytes += entryBytes
+	cffCleanMu.Unlock()
+}
+
+// sanitizeAndNormalizeCFF 一次性执行CFF清洗与设计坐标规范化并缓存原始到规范化结果的只读映射
+// 入参: data 原始CFF字节, unitsPerEm 目标设计单位，0表示由字体矩阵确定
+// 返回: []byte 清洗并规范化后的只读CFF字节, error 错误信息
+func sanitizeAndNormalizeCFF(data []byte, unitsPerEm uint16) ([]byte, error) {
+	if cached, ok := lookupCFFClean(data, unitsPerEm, cffStageSanitizedNormalized); ok {
+		return cached, nil
+	}
+	sanitized, err := sanitizeCFFReadOnly(data)
+	if err != nil {
+		return nil, err
+	}
+	normalized, err := normalizeCFFCharstringsAtReadOnly(sanitized, unitsPerEm)
+	if err != nil {
+		return nil, err
+	}
+	storeCFFCleanResult(data, normalized, unitsPerEm, cffStageSanitizedNormalized)
+	return normalized, nil
 }
 
 // WrapCFFToOTF 将CFF裸数据包装为OpenType字体格式
@@ -114,12 +292,7 @@ func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
 		return nil, nil, err
 	}
 	mapping := getCmapFromCFF(cffData, int(numGlyphs))
-	sanitized, err := SanitizeCFF(cffData)
-	if err != nil {
-		return nil, nil, err
-	}
-	cffData = sanitized
-	cffData, err = normalizeCFFCharstrings(cffData)
+	cffData, err = sanitizeAndNormalizeCFF(cffData, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -166,10 +339,21 @@ func WrapCFFToOTF(cffData []byte) ([]byte, map[rune]uint16, error) {
 
 // NormalizeCFFCharstringsAt 统一CFF设计坐标，现有OpenType字体使用head表的设计单位
 // 入参: data CFF字体数据, unitsPerEm 设计单位，0时由字体矩阵确定
-// 返回: []byte 标准化后的CFF数据, error 错误信息
+// 返回: []byte 标准化后的CFF数据副本, error 错误信息
 func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
-	if isCFFClean(data, unitsPerEm, true) {
-		return data, nil
+	out, err := normalizeCFFCharstringsAtReadOnly(data, unitsPerEm)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(out), nil
+}
+
+// normalizeCFFCharstringsAtReadOnly 统一CFF设计坐标并返回可供内部只读零拷贝复用的结果切片
+// 入参: data CFF字体数据, unitsPerEm 设计单位，0时由字体矩阵确定
+// 返回: []byte 标准化后的只读CFF数据, error 错误信息
+func normalizeCFFCharstringsAtReadOnly(data []byte, unitsPerEm uint16) ([]byte, error) {
+	if cached, ok := lookupCFFClean(data, unitsPerEm, cffStageNormalized); ok {
+		return cached, nil
 	}
 	if len(data) < 4 || int(data[2]) >= len(data) {
 		return nil, fmt.Errorf("invalid CFF header")
@@ -211,7 +395,7 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 	if !isIdentityCFFMatrix(matrix) {
 		transform = &matrix
 	}
-	chars, changed, err := normalizeType2ProgramsMatrix(data, transform)
+	chars, widths, parsedFont, changed, err := normalizeType2ProgramsMatrixWithWidths(data, transform)
 	if err != nil {
 		return nil, err
 	}
@@ -247,9 +431,12 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 		changed = true
 	}
 	if !changed {
-		markCFFClean(data, reqUnits, true)
+		markCFFClean(data, reqUnits, cffStageNormalized)
 		if reqUnits != unitsPerEm {
-			markCFFClean(data, unitsPerEm, true)
+			markCFFClean(data, unitsPerEm, cffStageNormalized)
+		}
+		if parsedFont != nil && widths != nil {
+			storeCFFParsed(data, parsedFont, widths)
 		}
 		return data, nil
 	}
@@ -316,19 +503,35 @@ func NormalizeCFFCharstringsAt(data []byte, unitsPerEm uint16) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	markCFFClean(out, unitsPerEm, true)
-	if reqUnits == 0 {
-		markCFFClean(out, 0, true)
+	storeCFFCleanResult(data, out, unitsPerEm, cffStageNormalized)
+	if reqUnits != unitsPerEm {
+		storeCFFCleanResult(data, out, reqUnits, cffStageNormalized)
+	}
+	if widths != nil {
+		if outFont, parseErr := readType2FontDirect(out); parseErr == nil {
+			storeCFFParsed(out, outFont, widths)
+		}
 	}
 	return out, nil
 }
 
 // SanitizeCFF 尝试清洗CFF数据，转换CID字体并合并FontMatrix
 // 入参: data 原始CFF数据
-// 返回: []byte 清洗后的CFF数据, error 错误信息
+// 返回: []byte 清洗后的CFF数据副本, error 错误信息
 func SanitizeCFF(data []byte) ([]byte, error) {
-	if isCFFClean(data, 0, false) {
-		return data, nil
+	out, err := sanitizeCFFReadOnly(data)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(out), nil
+}
+
+// sanitizeCFFReadOnly 清洗CFF数据并返回可供内部只读零拷贝复用的结果切片
+// 入参: data 原始CFF数据
+// 返回: []byte 清洗后的只读CFF数据, error 错误信息
+func sanitizeCFFReadOnly(data []byte) ([]byte, error) {
+	if cached, ok := lookupCFFClean(data, 0, cffStageSanitized); ok {
+		return cached, nil
 	}
 	if !isBareCFFData(data) {
 		return nil, fmt.Errorf("invalid CFF header")
@@ -398,11 +601,11 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 		if int(result[2]) != 4 {
 			out, err := normalizeCFFHeader(result)
 			if err == nil {
-				markCFFClean(out, 0, false)
+				storeCFFCleanResult(data, out, 0, cffStageSanitized)
 			}
 			return out, err
 		}
-		markCFFClean(result, 0, false)
+		storeCFFCleanResult(data, result, 0, cffStageSanitized)
 		return result, nil
 	}
 	fdArrOff, err := cffDictOffset(data, topDict, 1236)
@@ -483,14 +686,22 @@ func SanitizeCFF(data []byte) ([]byte, error) {
 		}
 		finalPrivData = encodeCFFDict(pDict)
 	}
+	var out []byte
 	if len(chars)-1 > 64999 && len(ros) == 3 {
-		return encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, globalSubrIndexData, len(chars), cidCharset, charStringsData, nil, finalPrivData, localSubrData)
+		out, err = encodeSanitizedCIDCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, globalSubrIndexData, len(chars), cidCharset, charStringsData, nil, finalPrivData, localSubrData)
+	} else {
+		var charsetData []byte
+		stringIndexData, charsetData, err = sanitizedCFFCharset(stringIndexData, len(chars))
+		if err != nil {
+			return nil, err
+		}
+		out, err = encodeSanitizedCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, stringIndexData, globalSubrIndexData, charsetData, charStringsData, finalPrivData, localSubrData)
 	}
-	stringIndexData, charsetData, err := sanitizedCFFCharset(stringIndexData, len(chars))
 	if err != nil {
 		return nil, err
 	}
-	return encodeSanitizedCFF([]byte{1, 0, 4, 4}, nameIndexData, topDict, stringIndexData, globalSubrIndexData, charsetData, charStringsData, finalPrivData, localSubrData)
+	storeCFFCleanResult(data, out, 0, cffStageSanitized)
+	return out, nil
 }
 
 // GetCFFCIDRuneMap 获取CID到包装字体字符的映射
@@ -582,13 +793,6 @@ func cffCIDToGIDFromCFF(cffData []byte) map[uint16]uint16 {
 		}
 	}
 	return result
-}
-
-// normalizeCFFCharstrings 展开预定义字符集并规范化Type2提示编码，保留轮廓和字宽
-// 入参: data CFF字体数据
-// 返回: []byte 标准化后的CFF数据, error 错误信息
-func normalizeCFFCharstrings(data []byte) ([]byte, error) {
-	return NormalizeCFFCharstringsAt(data, 0)
 }
 
 // replaceCFFCharstrings 替换字形索引并调整后续数据及顶层字典的偏移
@@ -797,6 +1001,8 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	ends := scratch.ends
 	var stack [48]float64
 	var steps int
+	widths := make([]float64, len(charStrings))
+	widthsValid := true
 	for gid, cs := range charStrings {
 		font := &fonts[fdSelect[gid]]
 		if kind == 1 {
@@ -817,6 +1023,14 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		if _, err := state.run(cs, 0); err != nil {
 			return nil, fmt.Errorf("CFF glyph %d: %w", gid, err)
 		}
+		if !state.widthSet && font.def != target.def {
+			widthsValid = false
+		}
+		w := state.width
+		if state.matrix != nil {
+			w *= state.matrix[0]
+		}
+		widths[gid] = w
 		ends = append(ends, len(arena))
 	}
 	scratch.arena = arena
@@ -879,9 +1093,16 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	if err != nil {
 		return nil, err
 	}
-	markCFFClean(out, 0, false)
-	markCFFClean(out, 0, true)
-	markCFFClean(out, units, true)
+	storeCFFCleanResult(data, out, 0, cffStageSanitized)
+	storeCFFCleanResult(data, out, 0, cffStageSanitizedNormalized)
+	storeCFFCleanResult(data, out, units, cffStageSanitizedNormalized)
+	markCFFClean(out, 0, cffStageNormalized)
+	markCFFClean(out, units, cffStageNormalized)
+	if widthsValid {
+		if outFont, parseErr := readType2FontDirect(out); parseErr == nil {
+			storeCFFParsed(out, outFont, widths)
+		}
+	}
 	return out, nil
 }
 
@@ -1741,6 +1962,18 @@ func cffSubrBias(count int) int {
 // 入参: data CFF数据, numGlyphs 字形数量
 // 返回: []uint16 宽度列表, error 字体或执行错误
 func parseCFFWidths(data []byte, numGlyphs int) ([]uint16, error) {
+	if cached := lookupCFFParsed(data); cached != nil && len(cached.widths) == numGlyphs {
+		if numGlyphs == 0 || cached.widths[0] >= 0 {
+			widths := make([]uint16, numGlyphs)
+			for gid, w := range cached.widths {
+				if !finite(w) || w < 0 || w > math.MaxUint16 {
+					return nil, fmt.Errorf("CFF glyph %d width cannot be represented", gid)
+				}
+				widths[gid] = uint16(math.Round(w))
+			}
+			return widths, nil
+		}
+	}
 	font, err := readType2Font(data)
 	if err != nil {
 		return nil, err
@@ -1749,6 +1982,7 @@ func parseCFFWidths(data []byte, numGlyphs int) ([]uint16, error) {
 		return nil, fmt.Errorf("CFF glyph count differs from metrics")
 	}
 	widths := make([]uint16, numGlyphs)
+	rawWidths := make([]float64, numGlyphs)
 	var stack [48]float64
 	var steps int
 	for gid, program := range font.chars {
@@ -1771,8 +2005,10 @@ func parseCFFWidths(data []byte, numGlyphs int) ([]uint16, error) {
 		if !finite(state.width) || state.width < 0 || state.width > math.MaxUint16 {
 			return nil, fmt.Errorf("CFF glyph %d width cannot be represented", gid)
 		}
+		rawWidths[gid] = state.width
 		widths[gid] = uint16(math.Round(state.width))
 	}
+	storeCFFParsed(data, font, rawWidths)
 	return widths, nil
 }
 

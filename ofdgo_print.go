@@ -27,6 +27,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -249,13 +250,17 @@ type PrintLayout struct {
 	Sides       []PrintSide `json:"sides"`
 }
 
-// PrintDocument 固定排版和渲染配置，可串行输出多个纸面，Close后不可再渲染
+// PrintDocument 固定排版和渲染配置，内部以共享只读基座与Renderer.Fork并发池支持多核并行输出，Close后不可再渲染
 // Renderer.PreparePrint借用输入，使用结束前不得关闭或修改源输入及外部字体
 // Editor.PreparePrint创建独立编辑快照，不要求保留原编辑器；外部字体仍须可读
-// 各方法以互斥锁串行执行，Layout返回独立副本；取消只中断当前输出，不销毁任务
+// WriteSVG、RenderImage与Layout支持并发执行，取消只中断当前输出，不销毁任务
 type PrintDocument struct {
-	mu       sync.Mutex
+	stateMu  sync.RWMutex
+	poolMu   sync.Mutex
+	forkMu   sync.Mutex
 	renderer *Renderer
+	pool     []*Renderer
+	maxPool  int
 	layout   PrintLayout
 	options  PrintOptions
 	pages    *renderCache[int, []byte]
@@ -713,8 +718,8 @@ func (p *PrintDocument) Layout() PrintLayout {
 	if p == nil {
 		return PrintLayout{CopiesLimit: -1}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
 	result := p.layout
 	result.Sides = slices.Clone(result.Sides)
 	for i := range result.Sides {
@@ -730,33 +735,105 @@ func (p *PrintDocument) Reconfigure(ctx context.Context, options PrintOptions) (
 	if p == nil {
 		return nil, fmt.Errorf("nil print document")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
 	if p.closed || p.renderer == nil {
 		return nil, fmt.Errorf("print document is closed")
 	}
+	p.forkMu.Lock()
+	defer p.forkMu.Unlock()
 	return p.renderer.PreparePrint(ctx, options)
 }
 
-// Close 释放任务持有的派生缓存和快照，不关闭调用方借入的输入
+// Close 释放任务持有的派生缓存、并发渲染池和快照，不关闭调用方借入的输入
 // 返回: error 资源释放错误
 func (p *PrintDocument) Close() error {
 	if p == nil {
 		return nil
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
 	if p.closed {
 		return nil
 	}
 	p.closed = true
 	p.pages.clear()
-	if p.renderer == nil {
-		return nil
+	p.poolMu.Lock()
+	pooled := p.pool
+	p.pool = nil
+	p.poolMu.Unlock()
+	var err error
+	for _, worker := range pooled {
+		if worker != nil {
+			if closeErr := worker.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
 	}
-	err := p.renderer.Close()
+	if p.renderer == nil {
+		return err
+	}
+	if closeErr := p.renderer.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
 	p.renderer = nil
 	return err
+}
+
+// acquireWorker 在读锁保护下从并发池借用或通过Renderer.Fork派生独立渲染器，调用方必须执行返回释放回调
+// 入参: ctx 输出Context
+// 返回: *Renderer 独立渲染器, func(bool) 归还与解锁回调, error 关闭或派生错误
+func (p *PrintDocument) acquireWorker(ctx context.Context) (*Renderer, func(bool), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	p.stateMu.RLock()
+	if p.closed || p.renderer == nil {
+		p.stateMu.RUnlock()
+		return nil, nil, fmt.Errorf("print document is closed")
+	}
+	var worker *Renderer
+	p.poolMu.Lock()
+	if n := len(p.pool); n > 0 {
+		worker = p.pool[n-1]
+		p.pool[n-1] = nil
+		p.pool = p.pool[:n-1]
+	}
+	p.poolMu.Unlock()
+	if worker == nil {
+		p.forkMu.Lock()
+		var err error
+		worker, err = p.renderer.Fork(ctx)
+		p.forkMu.Unlock()
+		if err != nil {
+			p.stateMu.RUnlock()
+			return nil, nil, err
+		}
+	}
+	released := false
+	release := func(reusable bool) {
+		if released {
+			return
+		}
+		released = true
+		worker.pageContext = nil
+		if reusable && ctx.Err() == nil {
+			p.poolMu.Lock()
+			if len(p.pool) < p.maxPool {
+				p.pool = append(p.pool, worker)
+				worker = nil
+			}
+			p.poolMu.Unlock()
+		}
+		if worker != nil {
+			_ = worker.Close()
+		}
+		p.stateMu.RUnlock()
+	}
+	return worker, release, nil
 }
 
 // PreparePrint 固定当前阅读入口、版本及配置，底层输入由调用方保持存活
@@ -824,7 +901,7 @@ func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*Pri
 	view.printContents = string(o.Contents)
 	view.renderAnnotations = true
 	cleanup = false
-	return &PrintDocument{renderer: view, layout: layout, options: o, pages: newRenderCache[int, []byte](view.runtime(), 32<<20)}, nil
+	return &PrintDocument{renderer: view, maxPool: max(2, min(8, runtime.GOMAXPROCS(0))), layout: layout, options: o, pages: newRenderCache[int, []byte](view.runtime(), 32<<20)}, nil
 }
 
 // PreparePrint 从独立编辑快照创建打印任务，继承编辑器后端与字体配置，不修改源编辑器或撤销记录
@@ -1181,28 +1258,45 @@ func isSVGAttrSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
-// WriteSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源
+// WriteSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源，支持多Goroutine并发调用
 // 入参: ctx 输出Context, side 零基纸面索引, writer 输出流
 // 返回: error 读取、后端、写入或取消错误；失败时调用方丢弃部分输出
 func (p *PrintDocument) WriteSVG(ctx context.Context, side int, writer io.Writer) error {
 	if p == nil {
 		return fmt.Errorf("nil print document")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.renderPrintSVG(ctx, side, writer)
+	worker, release, err := p.acquireWorker(ctx)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() { release(ok) }()
+	if err := p.renderPrintSVGWith(ctx, worker, side, writer); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
-// RenderImage 按指定DPI输出一个纸面的独立白底图像，dpi为0时采用任务配置
+// RenderImage 按指定DPI输出一个纸面的独立白底图像，dpi为0时采用任务配置，支持多Goroutine并发调用
 // 入参: ctx 输出Context, side 零基纸面索引, dpi 输出分辨率
 // 返回: image.Image 纸面图像, error 配置、读取、后端或取消错误
 func (p *PrintDocument) RenderImage(ctx context.Context, side int, dpi float64) (image.Image, error) {
 	if p == nil {
 		return nil, fmt.Errorf("nil print document")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.renderPrintImage(ctx, side, dpi)
+	worker, release, err := p.acquireWorker(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() { release(ok) }()
+	img, err := p.renderPrintImageWith(ctx, worker, side, dpi)
+	if err != nil {
+		return nil, err
+	}
+	ok = true
+	return img, nil
 }
 
 // WriteHTML 输出不含应用脚本的独立打印文档，每个纸面按毫米尺寸分页
@@ -1212,9 +1306,13 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 	if p == nil {
 		return fmt.Errorf("nil print document")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ctx, _, restore, err := p.printSide(ctx, 0)
+	worker, release, err := p.acquireWorker(ctx)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() { release(ok) }()
+	ctx, _, restore, err := p.printSideWith(ctx, worker, 0)
 	if err != nil {
 		return err
 	}
@@ -1240,7 +1338,7 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 				return err
 			}
 			var svg bytes.Buffer
-			if err := p.renderPrintSVG(ctx, i, &svg); err != nil {
+			if err := p.renderPrintSVGWith(ctx, worker, i, &svg); err != nil {
 				return err
 			}
 			body := strings.Replace(svg.String(), "<svg ", `<svg class="sheet" `, 1)
@@ -1248,10 +1346,17 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 				return err
 			}
 		}
-		_, err := io.WriteString(out, "</body></html>")
+		if _, err := io.WriteString(out, "</body></html>"); err != nil {
+			return err
+		}
+		ok = true
+		return nil
+	}
+	if err := p.writeVectorPrintHTMLWith(ctx, worker, out); err != nil {
 		return err
 	}
-	return p.writeVectorPrintHTML(ctx, out)
+	ok = true
+	return nil
 }
 
 // WritePDF 将相同打印布局写成矢量PDF；显式图像或灰度模式按任务DPI输出
@@ -1261,9 +1366,13 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	if p == nil {
 		return fmt.Errorf("nil print document")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ctx, _, restore, err := p.printSide(ctx, 0)
+	worker, release, err := p.acquireWorker(ctx)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() { release(ok) }()
+	ctx, _, restore, err := p.printSideWith(ctx, worker, 0)
 	if err != nil {
 		return err
 	}
@@ -1271,7 +1380,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	if p.renderer.backends.PDF == nil {
+	if worker.backends.PDF == nil {
 		return fmt.Errorf("pdf: %w", ErrBackendUnavailable)
 	}
 	sheets := make([]codecpdf.PrintSheet, len(p.layout.Sides))
@@ -1288,7 +1397,11 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 		}
 	}
 	if raster {
-		return codecpdf.WritePrintImages(ctx, writer, sheets, func(i int) (image.Image, error) { return p.renderPrintImage(ctx, i, p.options.DPI) })
+		if err := codecpdf.WritePrintImages(ctx, writer, sheets, func(i int) (image.Image, error) { return p.renderPrintImageWith(ctx, worker, i, p.options.DPI) }); err != nil {
+			return err
+		}
+		ok = true
+		return nil
 	}
 	var indices []int
 	for _, side := range p.layout.Sides {
@@ -1299,11 +1412,15 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
 	if len(indices) == 0 {
-		return codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets)
+		if err := codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets); err != nil {
+			return err
+		}
+		ok = true
+		return nil
 	}
-	source := editorSnapshotBuffer{encryptSpill: p.renderer.reader != nil && p.renderer.reader.encryption != nil}
+	source := editorSnapshotBuffer{encryptSpill: worker.reader != nil && worker.reader.encryption != nil}
 	defer func() { _ = source.Close() }()
-	if err := p.renderer.RenderToMultiPagePDFContext(ctx, &source, indices...); err != nil {
+	if err := worker.RenderToMultiPagePDFContext(ctx, &source, indices...); err != nil {
 		return err
 	}
 	for i := range sheets {
@@ -1311,7 +1428,11 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
 		}
 	}
-	return codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets)
+	if err := codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // WriteXPS 将相同打印布局输出为带作业级PrintTicket的XPS 1.0矢量或光栅流
@@ -1335,9 +1456,13 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	if p == nil {
 		return fmt.Errorf("nil print document")
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	ctx, _, restore, err := p.printSide(ctx, 0)
+	worker, release, err := p.acquireWorker(ctx)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() { release(ok) }()
+	ctx, _, restore, err := p.printSideWith(ctx, worker, 0)
 	if err != nil {
 		return err
 	}
@@ -1345,14 +1470,14 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	if p.renderer.backends.XPS == nil {
+	if worker.backends.XPS == nil {
 		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
 	}
 	xpsFormat, err := codecxps.OutputFormat(format)
 	if err != nil {
 		return err
 	}
-	swOpts := xpsStreamWriteOptions(p.renderer.compression, true)
+	swOpts := xpsStreamWriteOptions(worker.compression, true)
 	swOpts.EarlyExcludePrintTicket = false
 	ticket, err := p.buildPrintTicket()
 	if err != nil {
@@ -1375,9 +1500,13 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 		}
 	}
 	if raster {
-		return codecxps.WritePrintImages(ctx, writer, xpsFormat, swOpts, ticket, p.renderer.compression.ImageQuality(), p.renderer.compression.Mode == CompressionLossy, sheets, func(i int) (image.Image, error) {
-			return p.renderPrintImage(ctx, i, p.options.DPI)
-		})
+		if err := codecxps.WritePrintImages(ctx, writer, xpsFormat, swOpts, ticket, worker.compression.ImageQuality(), worker.compression.Mode == CompressionLossy, sheets, func(i int) (image.Image, error) {
+			return p.renderPrintImageWith(ctx, worker, i, p.options.DPI)
+		}); err != nil {
+			return err
+		}
+		ok = true
+		return nil
 	}
 	var indices []int
 	for _, sheet := range sheets {
@@ -1388,19 +1517,23 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
 	if len(indices) == 0 {
-		return codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, nil, 0, sheets)
+		if err := codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, nil, 0, sheets); err != nil {
+			return err
+		}
+		ok = true
+		return nil
 	}
-	source := editorSnapshotBuffer{encryptSpill: p.renderer.reader != nil && p.renderer.reader.encryption != nil}
+	source := editorSnapshotBuffer{encryptSpill: worker.reader != nil && worker.reader.encryption != nil}
 	defer func() { _ = source.Close() }()
-	prevDPI := p.renderer.dpi
+	prevDPI := worker.dpi
 	if p.options.DPI > 0 {
-		p.renderer.dpi = p.options.DPI
+		worker.dpi = p.options.DPI
 	}
-	defer func() { p.renderer.dpi = prevDPI }()
+	defer func() { worker.dpi = prevDPI }()
 	if format == "oxps" {
-		err = p.renderer.RenderToMultiPageOpenXPSContext(ctx, &source, indices...)
+		err = worker.RenderToMultiPageOpenXPSContext(ctx, &source, indices...)
 	} else {
-		err = p.renderer.RenderToMultiPageXPSContext(ctx, &source, indices...)
+		err = worker.RenderToMultiPageXPSContext(ctx, &source, indices...)
 	}
 	if err != nil {
 		return err
@@ -1410,7 +1543,11 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
 		}
 	}
-	return codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, &source, source.size, sheets)
+	if err := codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, &source, source.size, sheets); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // buildPrintTicket 根据PrintDocument打印配置构建标准PrintTicket设置
@@ -1451,36 +1588,34 @@ func (p *PrintDocument) buildPrintTicket() (*xpsgo.PrintSettings, error) {
 	return xpsgo.BuildPrintTicket(spec)
 }
 
-// printSide 校验任务及纸面索引，返回归一化Context、当前纸面与恢复回调
-// 入参: ctx 输出Context, index 零基纸面索引
+// printSideWith 校验任务及纸面索引，返回归一化Context、当前纸面与恢复回调
+// 入参: ctx 输出Context, worker 独立渲染器, index 零基纸面索引
 // 返回: context.Context 归一化输出Context, PrintSide 当前纸面, func() Context恢复回调, error 状态、索引或取消错误
-func (p *PrintDocument) printSide(ctx context.Context, index int) (context.Context, PrintSide, func(), error) {
+func (p *PrintDocument) printSideWith(ctx context.Context, worker *Renderer, index int) (context.Context, PrintSide, func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return ctx, PrintSide{}, nil, err
 	}
-	if p.closed || p.renderer == nil {
+	if worker == nil || p.closed {
 		return ctx, PrintSide{}, nil, fmt.Errorf("print document is closed")
 	}
 	if index < 0 || index >= len(p.layout.Sides) {
 		return ctx, PrintSide{}, nil, fmt.Errorf("print side outside layout")
 	}
-	prev := p.renderer.pageContext
-	p.renderer.pageContext = ctx
+	prev := worker.pageContext
+	worker.pageContext = ctx
 	return ctx, p.layout.Sides[index], func() {
-		if p.renderer != nil {
-			p.renderer.pageContext = prev
-		}
+		worker.pageContext = prev
 	}, nil
 }
 
-// renderPrintSVG 按统一布局输出矢量或显式光栅纸面
-// 入参: ctx 输出Context, index 零基纸面索引, writer 输出流
+// renderPrintSVGWith 使用独立渲染器按统一布局输出矢量或显式光栅纸面
+// 入参: ctx 输出Context, worker 独立渲染器, index 零基纸面索引, writer 输出流
 // 返回: error 渲染、写入或取消错误
-func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io.Writer) error {
-	ctx, side, restore, err := p.printSide(ctx, index)
+func (p *PrintDocument) renderPrintSVGWith(ctx context.Context, worker *Renderer, index int, writer io.Writer) error {
+	ctx, side, restore, err := p.printSideWith(ctx, worker, index)
 	if err != nil {
 		return err
 	}
@@ -1488,7 +1623,7 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
-	if p.renderer.backends.SVG == nil {
+	if worker.backends.SVG == nil {
 		return fmt.Errorf("svg: %w", ErrBackendUnavailable)
 	}
 	out := bufio.NewWriter(convertWriter{ctx: ctx, writer: writer, count: new(int64)})
@@ -1496,7 +1631,7 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 		return err
 	}
 	if p.options.Raster || p.options.Grayscale {
-		img, err := p.renderPrintImage(ctx, index, p.options.DPI)
+		img, err := p.renderPrintImageWith(ctx, worker, index, p.options.DPI)
 		if err != nil {
 			return err
 		}
@@ -1519,12 +1654,12 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 				return err
 			}
 			data, err := p.pages.load(ctx, placement.PageIndex, func() ([]byte, int, error) {
-				page, err := p.renderer.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
+				page, err := worker.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
 				if err != nil {
 					return nil, 0, err
 				}
 				var output bytes.Buffer
-				if err := p.renderer.RenderToSVGContext(ctx, page, &output); err != nil {
+				if err := worker.RenderToSVGContext(ctx, page, &output); err != nil {
 					return nil, 0, err
 				}
 				return output.Bytes(), output.Cap(), nil
@@ -1564,11 +1699,34 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 	return out.Flush()
 }
 
-// renderPrintImage 仅保留当前纸面及单个源页图像，不积累整份文档像素
+// renderPrintImage 借用并发渲染器将指定打印纸面渲染为白底栅格图像
 // 入参: ctx 输出Context, index 零基纸面索引, dpi 输出分辨率
 // 返回: image.Image 白底纸面图像, error 渲染或取消错误
 func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi float64) (image.Image, error) {
-	ctx, side, restore, err := p.printSide(ctx, index)
+	if p == nil {
+		return nil, fmt.Errorf("missing print document")
+	}
+	worker, release, err := p.acquireWorker(ctx)
+	if err != nil {
+		return nil, err
+	}
+	reusable := false
+	defer func() {
+		release(reusable)
+	}()
+	img, err := p.renderPrintImageWith(ctx, worker, index, dpi)
+	if err != nil {
+		return nil, err
+	}
+	reusable = true
+	return img, nil
+}
+
+// renderPrintImageWith 使用独立渲染器仅保留当前纸面及单个源页图像，不积累整份文档像素
+// 入参: ctx 输出Context, worker 独立渲染器, index 零基纸面索引, dpi 输出分辨率
+// 返回: image.Image 白底纸面图像, error 渲染或取消错误
+func (p *PrintDocument) renderPrintImageWith(ctx context.Context, worker *Renderer, index int, dpi float64) (image.Image, error) {
+	ctx, side, restore, err := p.printSideWith(ctx, worker, index)
 	if err != nil {
 		return nil, err
 	}
@@ -1584,7 +1742,7 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 	if err != nil {
 		return nil, err
 	}
-	if p.renderer.backends.Raster == nil {
+	if worker.backends.Raster == nil {
 		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -1620,14 +1778,14 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 		key := compiledKey{page: placement.PageIndex, dpi: compileDPI}
 		compiled, ok := compiledCache[key]
 		if !ok {
-			page, err := p.renderer.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
+			page, err := worker.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
 			if err != nil {
 				return nil, err
 			}
-			prevDPI := p.renderer.dpi
-			p.renderer.dpi = compileDPI
-			compiled, err = p.renderer.CompilePageContext(ctx, page)
-			p.renderer.dpi = prevDPI
+			prevDPI := worker.dpi
+			worker.dpi = compileDPI
+			compiled, err = worker.CompilePageContext(ctx, page)
+			worker.dpi = prevDPI
 			if err != nil {
 				return nil, err
 			}
@@ -1637,7 +1795,7 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 		if tilePage == nil || targetRect.Empty() {
 			continue
 		}
-		tileImg, err := p.renderer.backends.Raster.Render(ctx, tilePage)
+		tileImg, err := worker.backends.Raster.Render(ctx, tilePage)
 		if cancelErr := ctx.Err(); cancelErr != nil {
 			return nil, cancelErr
 		}
@@ -1758,10 +1916,10 @@ func (p *PrintDocument) printLines(side PrintSide) [][4]float64 {
 	return result
 }
 
-// writeVectorPrintHTML 以跨页共享单份字体和内联SVG输出矢量打印文档，避免多层Base64膨胀
-// 入参: ctx 输出Context, out 输出流
+// writeVectorPrintHTMLWith 使用独立渲染器以跨页共享单份字体和内联SVG输出矢量打印文档，避免多层Base64膨胀
+// 入参: ctx 输出Context, worker 独立渲染器, out 输出流
 // 返回: error 渲染或写入错误
-func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer) error {
+func (p *PrintDocument) writeVectorPrintHTMLWith(ctx context.Context, worker *Renderer, out io.Writer) error {
 	emitted := make(map[string]bool)
 	pageFragments := make(map[int]string)
 	pageBoxes := make(map[int]Box)
@@ -1774,16 +1932,16 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			page, err := p.renderer.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
+			page, err := worker.reader.readPageContentByIndexReadOnly(ctx, placement.PageIndex, false)
 			if err != nil {
 				return err
 			}
-			box, err := p.renderer.PageBoxContext(ctx, page)
+			box, err := worker.PageBoxContext(ctx, page)
 			if err != nil {
 				return err
 			}
 			var buf bytes.Buffer
-			res, err := p.renderer.RenderPreviewContext(ctx, page, &buf, PreviewOptions{KnownResources: maps.Clone(emitted)})
+			res, err := worker.RenderPreviewContext(ctx, page, &buf, PreviewOptions{KnownResources: maps.Clone(emitted)})
 			if err != nil {
 				return err
 			}

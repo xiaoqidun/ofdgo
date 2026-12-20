@@ -317,7 +317,15 @@ func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
 	}
 	if editor.source != nil && editor.source.reader != nil {
 		reader := editor.source.reader
-		if reader.zip != nil {
+		if reader.fastZip != nil && reader.zip == nil {
+			for i := range reader.fastZip.fileCount() {
+				entries++
+				total += reader.fastZip.entry(i).uncompSize
+				if entries > zipParallelMinEntries || total > zipParallelMinBytes {
+					return entries, total, true
+				}
+			}
+		} else if reader.zip != nil {
 			for _, f := range reader.zip.File {
 				if isZipDirEntry(f) {
 					continue
@@ -340,7 +348,7 @@ func estimateZipWriteScale(editor *Editor) (int, uint64, bool) {
 			}
 		}
 		for name, data := range reader.files {
-			if _, ok := reader.fileIndex[name]; reader.zip == nil || !ok {
+			if !reader.hasArchivePath(name) {
 				entries++
 			}
 			total += uint64(len(data))
@@ -1709,9 +1717,10 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 		}
 		names = structures
 	} else {
-		for name := range r.fileIndex {
+		r.forEachArchivePath(func(name string) bool {
 			names[name] = true
-		}
+			return true
+		})
 		for name := range r.files {
 			names[name] = true
 		}

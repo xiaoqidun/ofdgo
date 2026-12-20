@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
@@ -328,14 +330,15 @@ func colorToRGBA(c color.Color) color.RGBA {
 // 入参: value 颜色分量, index 调色板索引, space 颜色空间标识, alpha 透明度
 // 返回: color.RGBA 标准颜色, error 颜色定义或配置错误
 func (r *Renderer) ResolveColor(value string, index *int, space string, alpha *int) (color.RGBA, error) {
-	kind, values, err := r.colorComponents(value, index, space)
+	cs := r.colorDefinition(space)
+	kind, values, err := r.colorComponentsWithSpace(value, index, space, cs)
 	if err != nil {
 		return color.RGBA{}, err
 	}
 	if alpha != nil && (*alpha < 0 || *alpha > 255) {
 		return color.RGBA{}, fmt.Errorf("color alpha must be between 0 and 255")
 	}
-	profile, err := r.reader.colorProfile(r.colorDefinition(space))
+	profile, err := r.reader.colorProfile(cs)
 	if err != nil {
 		return color.RGBA{}, err
 	}
@@ -390,14 +393,14 @@ func (r *Renderer) ResolvePaint(fill *FillColor) (Paint, error) {
 		}
 		return Paint{Kind: PaintMesh, Mesh: mesh}, nil
 	}
-	base := r.parseFillColor(fill)
+	base, ok := r.parseFillColorRGBA(fill)
 	if r.renderError != nil {
 		return Paint{}, r.renderError
 	}
-	if base == nil {
+	if !ok {
 		return Paint{}, nil
 	}
-	paint := Paint{Kind: PaintSolid, Color: colorToRGBA(base)}
+	paint := Paint{Kind: PaintSolid, Color: base}
 	if node := fill.AxialShd; node != nil {
 		start, end := parseFloats(node.StartPoint), parseFloats(node.EndPoint)
 		stops := r.renderGradientStops(node.Segment, fill.Alpha)
@@ -468,24 +471,84 @@ func (g *profileGradient) At(t float64) color.RGBA {
 	return profileColor([3]float64{r, green, b}, last.Alpha)
 }
 
-// parseColorWithAlpha 解析带透明度的颜色
+// splitColorFields 零分配扫描最多4个空白分隔色值分量，语义与strings.Fields完全等价
+// 入参: s 色值文本
+// 返回: [4]string 分量切片数组, int 有效分量数, bool 是否超出4个分量
+func splitColorFields(s string) ([4]string, int, bool) {
+	var fields [4]string
+	count := 0
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n {
+			b := s[i]
+			if b < utf8.RuneSelf {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+					i++
+					continue
+				}
+				break
+			}
+			ch, sz := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(ch) {
+				i += sz
+				continue
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n {
+			b := s[i]
+			if b < utf8.RuneSelf {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+					break
+				}
+				i++
+				continue
+			}
+			ch, sz := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(ch) {
+				break
+			}
+			i += sz
+		}
+		if count >= 4 {
+			return fields, count, true
+		}
+		fields[count] = s[start:i]
+		count++
+	}
+	return fields, count, false
+}
+
+// parseColorWithAlpha 解析带透明度的颜色，直接返回值类型消除color.Color接口装箱
 // 入参: value 色值, index 调色板索引, space 颜色空间标识, alpha 透明度
-// 返回: color.Color 颜色对象
-func (r *Renderer) parseColorWithAlpha(value string, index *int, space string, alpha *int) color.Color {
+// 返回: color.RGBA 预乘颜色值, bool 是否有效
+func (r *Renderer) parseColorWithAlpha(value string, index *int, space string, alpha *int) (color.RGBA, bool) {
 	result, err := r.ResolveColor(value, index, space, alpha)
 	if err != nil {
 		r.renderError = err
 	}
-	return result
+	return result, true
 }
 
 // colorComponents 读取颜色空间及归一化分量，保留源位深供渐变插值
 // 入参: value 色值, index 调色板索引, space 颜色空间标识
 // 返回: string 颜色模型, [4]float64 单位分量, error 颜色定义错误
 func (r *Renderer) colorComponents(value string, index *int, space string) (string, [4]float64, error) {
-	cs := r.colorDefinition(space)
+	return r.colorComponentsWithSpace(value, index, space, r.colorDefinition(space))
+}
+
+// colorComponentsWithSpace 复用已查得的颜色空间定义并零分配解析归一化色值分量
+// 入参: value 色值, index 调色板索引, space 颜色空间标识, cs 已查得的颜色空间指针
+// 返回: string 颜色模型, [4]float64 单位分量, error 颜色定义错误
+func (r *Renderer) colorComponentsWithSpace(value string, index *int, space string, cs *ColorSpace) (string, [4]float64, error) {
+	fields, fieldCount, overflow := splitColorFields(value)
 	defaultSpace := r.reader != nil && r.reader.doc != nil && r.reader.doc.CommonData.DefaultCS != 0
-	if cs == nil && (defaultSpace || space != "" && (index != nil || len(strings.Fields(value)) != 3)) {
+	if cs == nil && (defaultSpace || space != "" && (index != nil || overflow || fieldCount != 3)) {
 		if space == "" {
 			space = formatUnitID(r.reader.doc.CommonData.DefaultCS)
 		}
@@ -502,11 +565,12 @@ func (r *Renderer) colorComponents(value string, index *int, space string) (stri
 			return "", [4]float64{}, fmt.Errorf("unsupported color depth %d", cs.BitsPerComponent)
 		}
 	}
-	if strings.TrimSpace(value) == "" && index != nil {
+	if fieldCount == 0 && !overflow && index != nil {
 		if cs == nil || *index < 0 || *index >= len(cs.Palette) {
 			return "", [4]float64{}, fmt.Errorf("color palette index out of range")
 		}
 		value = cs.Palette[*index]
+		fields, fieldCount, overflow = splitColorFields(value)
 	}
 	switch kind {
 	case "RGB":
@@ -517,53 +581,65 @@ func (r *Renderer) colorComponents(value string, index *int, space string) (stri
 	default:
 		return "", [4]float64{}, fmt.Errorf("unsupported color space %q", kind)
 	}
-	parts := strings.Fields(value)
 	var components [4]float64
 	limit := 1<<bits - 1
-	if len(parts) != 0 && len(parts) != count {
+	if overflow || (fieldCount != 0 && fieldCount != count) {
 		return "", components, fmt.Errorf("expected %d color components", count)
 	}
-	for i, part := range parts {
+	invLimit := 1.0 / float64(limit)
+	for i := range fieldCount {
+		part := fields[i]
 		v, err := parseColorComponent(part)
 		if err != nil || v < 0 || limit < v {
 			return "", [4]float64{}, fmt.Errorf("invalid color component %q", part)
 		}
-		components[i] = float64(v) / float64(limit)
+		components[i] = float64(v) * invLimit
 	}
 	return kind, components, nil
+}
+
+// parseFillColorRGBA 零装箱解析填充颜色为预乘RGBA值
+// 入参: fillColor 填充颜色节点
+// 返回: color.RGBA 颜色值, bool 是否存在基础纯色
+func (r *Renderer) parseFillColorRGBA(fillColor *FillColor) (color.RGBA, bool) {
+	if fillColor == nil {
+		return color.RGBA{}, false
+	}
+	if fillColor.Pattern != nil || fillColor.GouraudShd != nil || fillColor.LaGouraudShd != nil {
+		return color.RGBA{}, false
+	}
+	if fillColor.AxialShd != nil {
+		return r.parseShdColorRGBA(fillColor.AxialShd.Segment, fillColor.Alpha)
+	}
+	if fillColor.RadialShd != nil {
+		return r.parseShdColorRGBA(fillColor.RadialShd.Segment, fillColor.Alpha)
+	}
+	if fillColor.unsupported && strings.TrimSpace(fillColor.Value) == "" && fillColor.Index == nil {
+		return color.RGBA{}, false
+	}
+	return r.parseColorWithAlpha(fillColor.Value, fillColor.Index, fillColor.ColorSpace, fillColor.Alpha)
+}
+
+// parseShdColorRGBA 零装箱解析渐变首段基础颜色
+// 入参: segments 渐变分段, alpha 透明度
+// 返回: color.RGBA 颜色值, bool 是否有效
+func (r *Renderer) parseShdColorRGBA(segments []ShdSegment, alpha *int) (color.RGBA, bool) {
+	if len(segments) == 0 {
+		return color.RGBA{A: 255}, true
+	}
+	c := segments[0].Color
+	return r.parseColorWithAlpha(c.Value, c.Index, c.ColorSpace, mergeAlpha(c.Alpha, alpha))
 }
 
 // parseFillColor 解析填充颜色
 // 入参: fillColor 填充颜色节点
 // 返回: color.Color 颜色对象
 func (r *Renderer) parseFillColor(fillColor *FillColor) color.Color {
-	if fillColor == nil {
+	c, ok := r.parseFillColorRGBA(fillColor)
+	if !ok {
 		return nil
 	}
-	if fillColor.Pattern != nil || fillColor.GouraudShd != nil || fillColor.LaGouraudShd != nil {
-		return nil
-	}
-	if fillColor.AxialShd != nil {
-		return r.parseShdColor(fillColor.AxialShd.Segment, fillColor.Alpha)
-	}
-	if fillColor.RadialShd != nil {
-		return r.parseShdColor(fillColor.RadialShd.Segment, fillColor.Alpha)
-	}
-	if fillColor.unsupported && strings.TrimSpace(fillColor.Value) == "" && fillColor.Index == nil {
-		return nil
-	}
-	return r.parseColorWithAlpha(fillColor.Value, fillColor.Index, fillColor.ColorSpace, fillColor.Alpha)
-}
-
-// parseShdColor 解析渐变颜色
-// 入参: segments 渐变分段, alpha 透明度
-// 返回: color.Color 颜色对象
-func (r *Renderer) parseShdColor(segments []ShdSegment, alpha *int) color.Color {
-	if len(segments) == 0 {
-		return color.Black
-	}
-	c := segments[0].Color
-	return r.parseColorWithAlpha(c.Value, c.Index, c.ColorSpace, mergeAlpha(c.Alpha, alpha))
+	return c
 }
 
 // renderGradientStops 在源CMYK空间插值，保留截断边界及透明度变化
@@ -618,11 +694,12 @@ func (r *Renderer) profileGradient(segments []ShdSegment, alpha *int) (func(floa
 	}
 	gradient := &profileGradient{positions: gradientPositions(segments), colors: make([]MeshVertex, len(segments))}
 	for i, segment := range segments {
-		kind, values, err := r.colorComponents(segment.Color.Value, segment.Color.Index, segment.Color.ColorSpace)
+		cs := r.colorDefinition(segment.Color.ColorSpace)
+		kind, values, err := r.colorComponentsWithSpace(segment.Color.Value, segment.Color.Index, segment.Color.ColorSpace, cs)
 		if err != nil {
 			return nil, err
 		}
-		profile, err := r.reader.colorProfile(r.colorDefinition(segment.Color.ColorSpace))
+		profile, err := r.reader.colorProfile(cs)
 		if err != nil {
 			return nil, err
 		}

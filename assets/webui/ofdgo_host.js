@@ -18,16 +18,16 @@ const BACKGROUND_FONT_OPERATIONS = new Set([
 ]);
 const LOW_READ_OPERATIONS = new Set([
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoSearchPage", "ofdgoSearchPages",
-	"ofdgoDocumentInfo", "ofdgoAnnotationInfos", "ofdgoInvoices", "ofdgoInvoice",
+	"ofdgoDocumentInfo", "ofdgoAnnotationInfos", "ofdgoInvoices", "ofdgoInvoice", "ofdgoMatchInvoiceBindings",
 	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
 	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
 	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
-	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts",
+	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoPageInteractions", "ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts",
 ]);
 const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoSearchPages"]);
 const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]);
 const RAW_CALL_OPERATIONS = new Set([
-	"ofdgoRenderPage", "ofdgoPageText", "ofdgoPagesText",
+	"ofdgoRenderPage", "ofdgoPageText", "ofdgoPagesText", "ofdgoPageInteractions",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
 	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
 	"ofdgoDocumentNavigation", "ofdgoStructureObjects", "ofdgoStructureXML",
@@ -44,9 +44,9 @@ const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
 	"ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoGetRichText", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
+	"ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoMatchNativeLocalFonts", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
 	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings",
-	"ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoRenderBackends",
+	"ofdgoPageText", "ofdgoPagesText", "ofdgoPageInteractions", "ofdgoParsePageRange", "ofdgoRenderBackends",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoStructureObjects", "ofdgoStructureTargets",
 	"ofdgoStructureXML", "ofdgoStyleResource",
@@ -63,8 +63,8 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoListHeaderFooter", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
+	"ofdgoListHeaderFooter", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageInteractions", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -990,6 +990,23 @@ class BrowserEngine {
 			const data = event.data;
 			if (data.memory) this.memory = data.memory;
 			if (this.source) this.parallelism = engineScheduler.limit;
+			if (data.type === "exit") {
+				this.rejectPrimaryPending(new Error("引擎已退出"));
+			}
+			if (typeof data.id === "number" && data.id < 0) {
+				if (!data.type) {
+					const pending = this.primaryPending.get(data.id);
+					if (pending) {
+						this.primaryPending.delete(data.id);
+						if (data.ok) pending.resolve(data);
+						else pending.reject(Object.assign(new Error(data.error), {code:data.code, name:data.canceled ? "AbortError" : "Error"}));
+					} else if (data.ok && data.data && typeof data.data === "object") {
+						revokeResponseBlobImages(data.data);
+					}
+					this.dispatchPages();
+				}
+				return;
+			}
 			if (data.ok && data.data && typeof data.data === "object") {
 				if (typeof data.data.pageCount === "number" && data.data.pageCount > 0) {
 					this.docPageCount = data.data.pageCount;
@@ -1002,9 +1019,16 @@ class BrowserEngine {
 			this.onmessage?.(event);
 			if (finished) this.dispatchPages();
 		};
-		this.primary.onerror = event => this.onerror?.(event);
-		this.primary.onmessageerror = event => this.onmessageerror?.(event);
+		this.primary.onerror = event => {
+			this.rejectPrimaryPending(new Error("引擎异常"));
+			this.onerror?.(event);
+		};
+		this.primary.onmessageerror = event => {
+			this.rejectPrimaryPending(new Error("引擎消息异常"));
+			this.onmessageerror?.(event);
+		};
 		this.requests = new Map();
+		this.primaryPending = new Map();
 		this.fontRequests = new Map();
 		this.primaryPages = new Set();
 		this.slots = new Set();
@@ -1220,9 +1244,21 @@ class BrowserEngine {
 		for (const slot of this.slots) slot.worker.pausePages(this.pagesPaused);
 	}
 
+	rejectPrimaryPending(error = new DOMException("页面加载已取消", "AbortError"), cancel = false) {
+		if (!this.primaryPending.size) return;
+		for (const [id, pending] of this.primaryPending) {
+			if (cancel) {
+				try { this.primary.postMessage({type:"cancel", id}); } catch {}
+			}
+			pending.reject(error);
+		}
+		this.primaryPending.clear();
+	}
+
 	invalidatePages(recycle = !this.closed) {
 		this.cancelWarmupSlot();
 		this.revision++;
+		this.rejectPrimaryPending(new DOMException("页面加载已取消", "AbortError"), true);
 		this.primaryPages.clear();
 		this.sessionKnownFonts.clear();
 		this.sessionKnownImages.clear();
@@ -1240,8 +1276,19 @@ class BrowserEngine {
 		this.clearSlotIdle(slot);
 		const wasBusy = Boolean(slot.active || slot.busy);
 		if (slot.active) {
-			clearTimeout(slot.active.timer);
-			slot.active.timer = 0;
+			const active = slot.active;
+			if (active.primaryCallID != null) {
+				const primaryCallID = active.primaryCallID;
+				active.primaryCallID = null;
+				const pending = this.primaryPending.get(primaryCallID);
+				if (pending) {
+					this.primaryPending.delete(primaryCallID);
+					pending.reject(error);
+				}
+				try { this.primary.postMessage({type:"cancel", id:primaryCallID}); } catch {}
+			}
+			clearTimeout(active.timer);
+			active.timer = 0;
 			slot.active = null;
 		}
 		if (!recycle || wasBusy || !slot.readyDone || !recyclePageWorker(slot.worker)) slot.worker.terminate();
@@ -1255,6 +1302,17 @@ class BrowserEngine {
 		const active = slot?.active;
 		if (!active || active.requestID !== requestID || active.canceled) return;
 		active.canceled = true;
+		if (active.primaryCallID != null) {
+			const primaryCallID = active.primaryCallID;
+			active.primaryCallID = null;
+			const pending = this.primaryPending.get(primaryCallID);
+			if (pending) {
+				this.primaryPending.delete(primaryCallID);
+				pending.reject(new DOMException("页面加载已取消", "AbortError"));
+			}
+			try { this.primary.postMessage({type:"cancel", id:primaryCallID}); } catch {}
+			return;
+		}
 		if (active.callID != null) {
 			const callID = active.callID;
 			try { slot.worker.postMessage({type:"cancel", id:callID}); } catch {}
@@ -1336,6 +1394,22 @@ class BrowserEngine {
 			slot.pending.set(id, {resolve, reject});
 			try { slot.worker.postMessage({id, name, args, preload}); }
 			catch (error) { slot.pending.delete(id); reject(error); }
+		});
+	}
+
+	callPrimary(name, args, preload = false, priority = null, onId = null) {
+		return new Promise((resolve, reject) => {
+			if (this.closed) { reject(new DOMException("页面加载已取消", "AbortError")); return; }
+			const id = --this.sequence;
+			onId?.(id);
+			this.primaryPending.set(id, {resolve, reject});
+			const payload = {id, name, args, preload};
+			if (typeof priority === "number") {
+				payload.priority = priority;
+				if (priority <= 2) engineScheduler.cancelActiveSource(this.primary.runtime, this.engineID);
+			}
+			try { this.primary.postMessage(payload); }
+			catch (error) { this.primaryPending.delete(id); reject(error); }
 		});
 	}
 
@@ -1509,7 +1583,7 @@ class BrowserEngine {
 		this.clearSlotIdle(slot);
 		slot.busy = true;
 		slot.requestID = data.id;
-		const active = {requestID:data.id, callID:null, canceled:false, timer:0, rejectReady:null};
+		const active = {requestID:data.id, callID:null, primaryCallID:null, canceled:false, timer:0, rejectReady:null};
 		slot.active = active;
 		this.requests.set(data.id, slot);
 		const revision = this.revision;
@@ -1525,7 +1599,8 @@ class BrowserEngine {
 			return this.callSlot(slot, data.name, data.args, !!data.preload, id => {
 				active.callID = id;
 			});
-		}).then(result => {
+		}).then(async result => {
+			active.callID = null;
 			if (active.canceled || revision !== this.revision) {
 				revokeResponseBlobImages(result?.data);
 				throw new DOMException("页面加载已取消", "AbortError");
@@ -1535,13 +1610,37 @@ class BrowserEngine {
 					const annotations = typeof result.data?.annotations === "string"
 						? (JSON.parse(result.data.annotations || "null") || [])
 						: (result.data?.annotations || []);
-					if (annotations.length || result.data?.links?.length) {
-						revokeResponseBlobImages(result?.data);
-						this.primaryPages.add(data.args[0]);
-						this.requests.set(data.id, this.primary);
-						fallback = true;
-						this.primary.postMessage(data, transfer);
-						return;
+					const hasLinks = Boolean(result.data?.links?.length);
+					const hasAnnotations = Boolean(annotations.length);
+					if (hasLinks || hasAnnotations) {
+						try {
+							const patch = await this.callPrimary(
+								"ofdgoPageInteractions",
+								[data.args[0], hasLinks, hasAnnotations],
+								!!data.preload,
+								operationPriority(data),
+								id => { active.primaryCallID = id; },
+							);
+							active.primaryCallID = null;
+							if (active.canceled || revision !== this.revision) {
+								revokeResponseBlobImages(result?.data);
+								throw new DOMException("页面加载已取消", "AbortError");
+							}
+							if (hasLinks && patch?.data && "links" in patch.data) result.data.links = patch.data.links;
+							if (hasAnnotations && patch?.data && "annotations" in patch.data) result.data.annotations = patch.data.annotations;
+						} catch (patchError) {
+							active.primaryCallID = null;
+							if (active.canceled || revision !== this.revision || patchError?.name === "AbortError") {
+								revokeResponseBlobImages(result?.data);
+								throw patchError?.name === "AbortError" ? patchError : new DOMException("页面加载已取消", "AbortError");
+							}
+							revokeResponseBlobImages(result?.data);
+							this.primaryPages.add(data.args[0]);
+							this.requests.set(data.id, this.primary);
+							fallback = true;
+							this.primary.postMessage(data, transfer);
+							return;
+						}
 					}
 				}
 				materializeSlotBlobImages(result.data);

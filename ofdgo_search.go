@@ -44,6 +44,23 @@ var searchPrecheckBufPool = sync.Pool{
 	},
 }
 
+// searchTemplateCacheKey 区分跨渲染器共享的全文搜索模板页预筛文本缓存
+type searchTemplateCacheKey struct{}
+
+// searchTemplateKey 按规范模板标识、模板定位路径、覆写版本与大小写折叠模式索引预筛文本
+type searchTemplateKey struct {
+	templateID   string
+	path         string
+	overwriteRev uint64
+	fold         bool
+}
+
+// searchTemplateEntry 保存模板页按绘制顺序归并后的预筛文本与可信标记
+type searchTemplateEntry struct {
+	text []byte
+	ok   bool
+}
+
 // pageTextSearchCache 绑定只读切片快照与惰性构建的搜索索引以支持同PageText零重建复用
 type pageTextSearchCache struct {
 	runsPtr *TextRun
@@ -197,6 +214,15 @@ type textRunGeometry struct {
 	startBoxBot float64
 	endBoxTop   float64
 	endBoxBot   float64
+}
+
+// clearOnPathCaseChange 标记模板预筛缓存受包路径大小写兼容模式影响
+func (searchTemplateCacheKey) clearOnPathCaseChange() {}
+
+// searchTemplatePrechecks 获取派生渲染器共享的模板页预筛文本单飞缓存
+// 返回: *renderCache[searchTemplateKey, searchTemplateEntry] 共享预筛缓存
+func (r *Renderer) searchTemplatePrechecks() *renderCache[searchTemplateKey, searchTemplateEntry] {
+	return sharedBackendCache[searchTemplateKey, searchTemplateEntry](r, searchTemplateCacheKey{}, 4<<20)
 }
 
 // NewPageTextCache 创建文字索引缓存，预算包含字符区域和条目开销
@@ -919,12 +945,29 @@ func (p *TextSearchIndex) MemorySize() int64 {
 // 入参: preserveNewlines 真实换行处是否保留换行符, queryHasSpace 字面查询是否包含空格
 // 返回: crossLineStream 跨行文本流
 func (p *TextSearchIndex) buildCrossLineStream(preserveNewlines, queryHasSpace bool) crossLineStream {
+	totalBytes := len(p.groups)
+	totalRunes := len(p.groups)
+	anyFolded := false
+	for i := range p.groups {
+		g := &p.groups[i]
+		totalBytes += len(g.raw)
+		totalRunes += len(g.runes)
+		if !anyFolded && g.folded != g.raw {
+			anyFolded = true
+		}
+	}
 	var rawBuf, foldedBuf strings.Builder
-	var runes []rune
-	var sources []crossLineChar
+	rawBuf.Grow(totalBytes)
+	if anyFolded {
+		foldedBuf.Grow(totalBytes)
+	}
+	runes := make([]rune, 0, totalRunes)
+	sources := make([]crossLineChar, 0, totalRunes)
 	appendSep := func(ch byte) {
 		rawBuf.WriteByte(ch)
-		foldedBuf.WriteByte(ch)
+		if anyFolded {
+			foldedBuf.WriteByte(ch)
+		}
 		runes = append(runes, rune(ch))
 		sources = append(sources, crossLineChar{run: -1})
 	}
@@ -938,12 +981,27 @@ func (p *TextSearchIndex) buildCrossLineStream(preserveNewlines, queryHasSpace b
 		}
 		return false
 	}
-	for gi, group := range p.groups {
+	cachedGeomIdx := -1
+	var cachedGeom textRunGeometry
+	for gi := range p.groups {
+		group := &p.groups[gi]
 		if gi > 0 && len(runes) > 0 && len(group.runes) > 0 {
-			prevGroup := p.groups[gi-1]
-			prevRun := p.runs[prevGroup.last-1]
-			currRun := p.runs[group.first]
-			sep := textRunSeparator(prevRun.Text, extractTextRunGeometry(prevRun), currRun.Text, extractTextRunGeometry(currRun))
+			prevGroup := &p.groups[gi-1]
+			prevIdx := prevGroup.last - 1
+			var prevGeom textRunGeometry
+			if prevIdx == cachedGeomIdx {
+				prevGeom = cachedGeom
+			} else {
+				prevGeom = extractTextRunGeometry(p.runs[prevIdx])
+			}
+			currGeom := extractTextRunGeometry(p.runs[group.first])
+			if group.first == group.last-1 {
+				cachedGeomIdx = group.first
+				cachedGeom = currGeom
+			} else {
+				cachedGeomIdx = -1
+			}
+			sep := textRunSeparator(p.runs[prevIdx].Text, prevGeom, p.runs[group.first].Text, currGeom)
 			prev := runes[len(runes)-1]
 			next := group.runes[0]
 			if sep == " " {
@@ -965,20 +1023,29 @@ func (p *TextSearchIndex) buildCrossLineStream(preserveNewlines, queryHasSpace b
 					}
 				}
 			}
+		} else if group.first == group.last-1 && len(group.runes) > 0 && gi+1 < len(p.groups) {
+			cachedGeomIdx = group.first
+			cachedGeom = extractTextRunGeometry(p.runs[group.first])
 		}
+		rawBuf.WriteString(group.raw)
+		if anyFolded {
+			foldedBuf.WriteString(group.folded)
+		}
+		runes = append(runes, group.runes...)
 		for idx := group.first; idx < group.last; idx++ {
-			run := p.runs[idx]
-			charIdx := 0
-			for _, ch := range run.Text {
-				rawBuf.WriteRune(ch)
-				foldedBuf.WriteRune(foldRune(ch))
-				runes = append(runes, ch)
+			k := idx - group.first
+			count := group.offsets[k+1] - group.offsets[k]
+			for charIdx := range count {
 				sources = append(sources, crossLineChar{run: idx, char: charIdx})
-				charIdx++
 			}
 		}
 	}
-	return crossLineStream{runes: runes, raw: rawBuf.String(), folded: foldedBuf.String(), sources: sources}
+	raw := rawBuf.String()
+	folded := raw
+	if anyFolded {
+		folded = foldedBuf.String()
+	}
+	return crossLineStream{runes: runes, raw: raw, folded: folded, sources: sources}
 }
 
 // searchCompiled 使用预编译查询在索引中执行单行或跨行匹配
@@ -1381,6 +1448,13 @@ func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQ
 // 返回: *TextSearchIndex 搜索索引, error 取消错误
 func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 	result := &TextSearchIndex{runs: p.Runs}
+	if len(p.Runs) == 0 {
+		return result, ctx.Err()
+	}
+	var spanStack [64][2]int
+	spans := spanStack[:0]
+	totalOffsets := 0
+	totalRunes := 0
 	for first := 0; first < len(p.Runs); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -1392,30 +1466,85 @@ func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 			}
 			last++
 		}
-		var source strings.Builder
-		offsets := make([]int, last-first+1)
+		spans = append(spans, [2]int{first, last})
+		totalOffsets += last - first + 1
 		for index := first; index < last; index++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			source.WriteString(p.Runs[index].Text)
-			offsets[index-first+1] = offsets[index-first] + utf8.RuneCountInString(p.Runs[index].Text)
+			totalRunes += utf8.RuneCountInString(p.Runs[index].Text)
 		}
-		raw := source.String()
-		var folded strings.Builder
-		folded.Grow(len(raw))
+		first = last
+	}
+	offsetsArena := make([]int, totalOffsets)
+	runesArena := make([]rune, 0, totalRunes)
+	result.groups = make([]textSearchGroup, 0, len(spans))
+	offPos := 0
+	for _, sp := range spans {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		first, last := sp[0], sp[1]
+		offCount := last - first + 1
+		offsets := offsetsArena[offPos : offPos+offCount : offPos+offCount]
+		offPos += offCount
+		var raw string
+		if last == first+1 {
+			raw = p.Runs[first].Text
+			offsets[0] = 0
+			offsets[1] = utf8.RuneCountInString(raw)
+		} else {
+			byteLen := 0
+			for index := first; index < last; index++ {
+				byteLen += len(p.Runs[index].Text)
+			}
+			var source strings.Builder
+			source.Grow(byteLen)
+			offsets[0] = 0
+			for index := first; index < last; index++ {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				txt := p.Runs[index].Text
+				source.WriteString(txt)
+				offsets[index-first+1] = offsets[index-first] + utf8.RuneCountInString(txt)
+			}
+			raw = source.String()
+		}
+		runeStart := len(runesArena)
+		var foldedBuf strings.Builder
+		hasFolded := false
 		polled := 0
-		for _, char := range raw {
-			if polled%256 == 0 {
+		for byteIdx, char := range raw {
+			if polled&255 == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 			}
 			polled++
-			folded.WriteRune(foldRune(char))
+			runesArena = append(runesArena, char)
+			fc := foldRune(char)
+			if !hasFolded {
+				if fc != char {
+					hasFolded = true
+					foldedBuf.Grow(len(raw))
+					foldedBuf.WriteString(raw[:byteIdx])
+					foldedBuf.WriteRune(fc)
+				}
+			} else {
+				foldedBuf.WriteRune(fc)
+			}
 		}
-		result.groups = append(result.groups, textSearchGroup{first: first, last: last, offsets: offsets, runes: []rune(raw), raw: raw, folded: folded.String()})
-		first = last
+		runeEnd := len(runesArena)
+		folded := raw
+		if hasFolded {
+			folded = foldedBuf.String()
+		}
+		result.groups = append(result.groups, textSearchGroup{
+			first:   first,
+			last:    last,
+			offsets: offsets,
+			runes:   runesArena[runeStart:runeEnd:runeEnd],
+			raw:     raw,
+			folded:  folded,
+		})
 	}
 	return result, ctx.Err()
 }
@@ -1502,6 +1631,11 @@ func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, opti
 	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
 		return err
+	}
+	if r.renderAnnotations && r.reader.HasAnnotations() {
+		if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 	}
 	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
 	if err != nil {
@@ -1721,18 +1855,22 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 		}
 	}
 	var page *PageContent
+	var pageRelease func()
 	var err error
 	if rawData != nil {
-		page, err = searchDecodePageFromRaw(ctx, r.reader, pageRef, rawData)
+		page, pageRelease, err = searchDecodePageFromRawPooled(ctx, r.reader, pageRef, rawData)
 		if rawRelease != nil {
 			rawRelease()
 			rawRelease = nil
 		}
 	} else {
-		page, err = r.reader.readPageContentUncached(ctx, pageRef, true)
+		page, pageRelease, err = r.reader.readPageContentUncachedPooled(ctx, pageRef, true)
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if pageRelease != nil {
+		defer pageRelease()
 	}
 	if needle != "" {
 		if matched, complete := r.matchFastPlainPageText(ctx, page, needle, fold); complete && !matched {
@@ -1746,44 +1884,52 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 	return text, true, nil
 }
 
-// searchDecodePageFromRaw 复用预筛阶段已解压的页面XML字节直接解码纯文本页面内容，彻底避免二次ZIP解压
+// searchDecodePageFromRawPooled 使用池化页内存竞技场将已解压页面XML解码为只读纯文本PageContent并返回释放回调
 // 入参: ctx 取消上下文, rd 阅读器, page 页面引用, raw 已解压页面XML原文
-// 返回: *PageContent 只读页面内容, error 读取或解码错误
-func searchDecodePageFromRaw(ctx context.Context, rd *Reader, page Page, raw []byte) (*PageContent, error) {
+// 返回: *PageContent 只读页面内容, func() 归还池回调, error 读取或解码错误
+func searchDecodePageFromRawPooled(ctx context.Context, rd *Reader, page Page, raw []byte) (*PageContent, func(), error) {
 	snap := rd.activeLiveSnapshot()
 	pageReady := rd.pageReady
 	if snap != nil {
 		pageReady = snap.pageReady
 	}
 	if pageReady != nil && !pageReady[page.ID] {
-		return nil, ErrIncompleteDocument
+		return nil, nil, ErrIncompleteDocument
 	}
 	if rd.doc == nil && rd.ofd != nil {
 		if _, err := rd.docStructureContext(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	fullPath := rd.ResPath(page.BaseLoc)
-	content, err := decodePageContent(ctx, raw, true, false)
+	content, release, err := decodePageContentPooled(ctx, raw, true)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, fmt.Errorf("failed to unmarshal page content: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal page content: %w", err)
+	}
+	cleanup := func() {
+		if release != nil {
+			release()
+		}
 	}
 	content.ID = page.ID
 	content.pageResources, err = rd.collectPageResourcesContext(ctx, fullPath, &content)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	content.Area, err = rd.resolvePageAreaContext(ctx, content.Area, content.Template)
 	if err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		cleanup()
+		return nil, nil, err
 	}
-	return &content, nil
+	return &content, release, nil
 }
 
 // precheckRawPageTextContext 零反射提取常规页面TextCode原始字节进行快速预筛，命中或保守放行时移交已解压字节免二次解压
@@ -1794,7 +1940,15 @@ func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page,
 		return true, nil, nil, nil
 	}
 	if r.renderAnnotations && r.reader.HasAnnotations() {
-		return true, nil, nil, nil
+		if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+			if ctx.Err() != nil {
+				return false, nil, nil, ctx.Err()
+			}
+			return true, nil, nil, nil
+		}
+		if readerMayHavePageAnnotations(r.reader, pageRef.ID) && readerPageAnnotationsMayHaveText(ctx, r.reader, pageRef.ID) {
+			return true, nil, nil, nil
+		}
 	}
 	pagePath := r.reader.ResPath(pageRef.BaseLoc)
 	cleanPath := r.reader.resolvePackagePath(pagePath)
@@ -1805,12 +1959,465 @@ func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page,
 	if err != nil {
 		return false, nil, nil, err
 	}
-	mayMatch := precheckRawPageTextBytes(data, needle, fold)
+	mayMatch := r.precheckRawPageTextWithTemplates(ctx, data, needle, fold)
 	if !mayMatch || ctx.Err() != nil {
 		release()
 		return mayMatch, nil, nil, ctx.Err()
 	}
 	return true, data, release, nil
+}
+
+// loadTemplatePrecheckText 单飞读取并缓存模板页按Background/Body/Foreground顺序归一化后的预筛文本
+// 入参: ctx 取消上下文, templateID 模板标识, fold 是否大小写折叠
+// 返回: searchTemplateEntry 预筛文本与可信标志, error 取消或缓存错误
+func (r *Renderer) loadTemplatePrecheckText(ctx context.Context, templateID string, fold bool) (searchTemplateEntry, error) {
+	if r == nil || r.reader == nil {
+		return searchTemplateEntry{ok: false}, nil
+	}
+	if r.reader.doc == nil && r.reader.ofd != nil {
+		if _, err := r.reader.docStructureContext(ctx); err != nil {
+			return searchTemplateEntry{ok: false}, err
+		}
+	}
+	var loc string
+	found := false
+	for _, tpl := range r.reader.currentTemplates() {
+		if sameResourceID(tpl.ID, templateID) {
+			loc = tpl.BaseLoc
+			found = true
+			break
+		}
+	}
+	if !found || loc == "" {
+		return searchTemplateEntry{ok: true}, nil
+	}
+	fullPath := r.reader.ResPath(loc)
+	cleanPath := r.reader.resolvePackagePath(fullPath)
+	if r.reader.currentMemPages()[cleanPath] != nil {
+		return searchTemplateEntry{ok: false}, nil
+	}
+	canonicalID := editorResourceID(templateID)
+	if canonicalID == "" {
+		canonicalID = templateID
+	}
+	pathKey := cleanPath
+	if pathKey == "" {
+		pathKey = fullPath
+	}
+	key := searchTemplateKey{templateID: canonicalID, path: pathKey, overwriteRev: r.reader.liveOverwriteRev(), fold: fold}
+	return r.searchTemplatePrechecks().load(ctx, key, func() (searchTemplateEntry, int, error) {
+		raw, release, err := r.reader.readFileViewPooledContext(ctx, fullPath)
+		if err != nil {
+			if ctx.Err() != nil {
+				return searchTemplateEntry{}, 0, ctx.Err()
+			}
+			return searchTemplateEntry{ok: false}, 64, nil
+		}
+		var b0Stack [512]byte
+		var b2Stack [512]byte
+		bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
+		buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
+		var ok bool
+		buckets, _, ok = scanRawPageTextBuckets(raw, fold, false, false, buckets)
+		release()
+		defer func() {
+			if cap(buckets[1]) <= 256<<10 {
+				*bodyPtr = buckets[1][:0]
+				searchPrecheckBufPool.Put(bodyPtr)
+			}
+		}()
+		if !ok {
+			return searchTemplateEntry{ok: false}, 64, nil
+		}
+		total := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
+		if total == 0 {
+			return searchTemplateEntry{ok: true}, 64, nil
+		}
+		out := make([]byte, 0, total)
+		out = append(out, buckets[0]...)
+		out = append(out, buckets[1]...)
+		out = append(out, buckets[2]...)
+		return searchTemplateEntry{text: out, ok: true}, len(out) + 64, nil
+	})
+}
+
+// precheckRawPageTextWithTemplates 支持多Layer按Type三桶收集与单飞模板文本按ZOrder安全归并的页面快速预筛
+// 入参: ctx 取消上下文, data 页面XML原文, needle 已规范化查询锚点, fold 是否折叠大小写
+// 返回: bool 是否可能命中或需保守放行
+func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []byte, needle string, fold bool) bool {
+	if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
+		return true
+	}
+	var b0Stack [512]byte
+	var b2Stack [512]byte
+	bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
+	buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
+	var tpls []Template
+	var ok bool
+	buckets, tpls, ok = scanRawPageTextBuckets(data, fold, true, false, buckets)
+	defer func() {
+		if cap(buckets[1]) <= 256<<10 {
+			*bodyPtr = buckets[1][:0]
+			searchPrecheckBufPool.Put(bodyPtr)
+		}
+	}()
+	if !ok {
+		return true
+	}
+	needleBytes := unsafe.Slice(unsafe.StringData(needle), len(needle))
+	if len(tpls) == 0 && len(buckets[0]) == 0 && len(buckets[2]) == 0 {
+		if len(buckets[1]) == 0 {
+			return false
+		}
+		return bytes.Contains(buckets[1], needleBytes)
+	}
+	var tplEntriesStack [4]searchTemplateEntry
+	var tplOrdersStack [4]int
+	tplEntries := tplEntriesStack[:0]
+	tplOrders := tplOrdersStack[:0]
+	totalLen := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
+	for _, ref := range tpls {
+		entry, err := r.loadTemplatePrecheckText(ctx, ref.TemplateID, fold)
+		if err != nil || !entry.ok {
+			return true
+		}
+		tplEntries = append(tplEntries, entry)
+		tplOrders = append(tplOrders, r.templateOrder(ref))
+		totalLen += len(entry.text)
+	}
+	if totalLen == 0 {
+		return false
+	}
+	mergedPtr := searchPrecheckBufPool.Get().(*[]byte)
+	merged := (*mergedPtr)[:0]
+	if cap(merged) < totalLen {
+		merged = make([]byte, 0, totalLen)
+	}
+	for order := range 3 {
+		for ti, ord := range tplOrders {
+			if ord == order && len(tplEntries[ti].text) > 0 {
+				merged = append(merged, tplEntries[ti].text...)
+			}
+		}
+		if len(buckets[order]) > 0 {
+			merged = append(merged, buckets[order]...)
+		}
+	}
+	matched := bytes.Contains(merged, needleBytes)
+	if cap(merged) <= 256<<10 {
+		*mergedPtr = merged[:0]
+		searchPrecheckBufPool.Put(mergedPtr)
+	}
+	return matched
+}
+
+// scanRawPageTextBuckets 单趟XML状态机将页面Layer的TextCode归一化文本按Background/Body/Foreground三桶收集并记录Template引用
+// 入参: data 页面或模板XML原文, fold 是否执行大小写折叠, allowTemplates 是否允许收集Template引用, singleBodyOnly 是否仅接受单Body图层, buckets 复用三桶缓冲
+// 返回: [3][]byte 三桶归一化文本, []Template 引用的模板列表, bool 是否可信(遇复杂结构或畸形XML返回false)
+func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bool, buckets [3][]byte) ([3][]byte, []Template, bool) {
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	var stackBuf [32][]byte
+	stack := stackBuf[:0]
+	var tplStack [4]Template
+	tpls := tplStack[:0]
+	rootDone := false
+	inTextCode := false
+	layerCount := 0
+	layerDepth := 0
+	curBucket := 1
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			for j := i; j < n; j++ {
+				if !isXMLByteSpace(data[j]) {
+					return buckets, nil, false
+				}
+			}
+			break
+		}
+		seg := data[i : i+rel]
+		if len(seg) > 0 {
+			if len(stack) == 0 {
+				for _, b := range seg {
+					if !isXMLByteSpace(b) {
+						return buckets, nil, false
+					}
+				}
+			} else if inTextCode {
+				if bytes.IndexByte(seg, '\\') >= 0 {
+					return buckets, nil, false
+				}
+				if bytes.IndexByte(seg, '&') >= 0 {
+					var ok bool
+					buckets[curBucket], ok = appendSimpleXMLUnescapedNormalized(buckets[curBucket], seg, fold)
+					if !ok {
+						return buckets, nil, false
+					}
+				} else {
+					buckets[curBucket] = appendNormalizedSearchBytes(buckets[curBucket], seg, fold)
+				}
+			} else if bytes.IndexByte(seg, '&') >= 0 {
+				return buckets, nil, false
+			}
+		}
+		i += rel
+		if i+1 >= n {
+			return buckets, nil, false
+		}
+		next := data[i+1]
+		if next == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return buckets, nil, false
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if next == '!' {
+			return buckets, nil, false
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return buckets, nil, false
+			}
+			pos := i + 2
+			nameStart := pos
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' {
+				if data[pos] == '<' || data[pos] == '/' || data[pos] == '"' || data[pos] == '\'' {
+					return buckets, nil, false
+				}
+				pos++
+			}
+			if pos == nameStart {
+				return buckets, nil, false
+			}
+			closeName := data[nameStart:pos]
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '>' {
+				return buckets, nil, false
+			}
+			top := stack[len(stack)-1]
+			if !bytes.Equal(top, closeName) {
+				return buckets, nil, false
+			}
+			if len(stack) == layerDepth {
+				layerDepth = 0
+				curBucket = 1
+			}
+			stack = stack[:len(stack)-1]
+			inTextCode = false
+			if len(stack) == 0 {
+				rootDone = true
+			}
+			i = pos + 1
+			continue
+		}
+		if rootDone {
+			return buckets, nil, false
+		}
+		pos := i + 1
+		nameStart := pos
+		colon := -1
+		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+			b := data[pos]
+			if b == '<' || b == '"' || b == '\'' || b == '=' {
+				return buckets, nil, false
+			}
+			if b == ':' {
+				if colon >= 0 {
+					return buckets, nil, false
+				}
+				colon = pos
+			}
+			pos++
+		}
+		if pos == nameStart || colon == nameStart || colon == pos-1 {
+			return buckets, nil, false
+		}
+		fullName := data[nameStart:pos]
+		local := fullName
+		if colon >= 0 {
+			local = data[colon+1 : pos]
+		}
+		isLayer := false
+		isTextCode := false
+		isTemplate := false
+		switch len(local) {
+		case 5:
+			if string(local) == "Layer" {
+				if layerDepth > 0 || (singleBodyOnly && layerCount > 0) {
+					return buckets, nil, false
+				}
+				layerCount++
+				isLayer = true
+			} else if string(local) == "Clips" {
+				return buckets, nil, false
+			}
+		case 7:
+			if string(local) == "Pattern" {
+				return buckets, nil, false
+			}
+		case 8:
+			if string(local) == "TextCode" {
+				isTextCode = true
+			} else if string(local) == "Template" {
+				if !allowTemplates || len(stack) != 1 {
+					return buckets, nil, false
+				}
+				isTemplate = true
+			}
+		case 11:
+			if string(local) == "CellContent" {
+				return buckets, nil, false
+			}
+		case 15:
+			if string(local) == "CompositeObject" {
+				return buckets, nil, false
+			}
+		}
+		nextBucket := 1
+		var tplID, tplZOrder []byte
+		selfClose := false
+		for {
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return buckets, nil, false
+			}
+			if data[pos] == '>' {
+				pos++
+				break
+			}
+			if data[pos] == '/' {
+				if pos+1 >= n || data[pos+1] != '>' {
+					return buckets, nil, false
+				}
+				selfClose = true
+				pos += 2
+				break
+			}
+			aStart := pos
+			aColon := -1
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' {
+				b := data[pos]
+				if b == '<' || b == '>' || b == '/' || b == '"' || b == '\'' {
+					return buckets, nil, false
+				}
+				if b == ':' {
+					aColon = pos
+				}
+				pos++
+			}
+			if pos == aStart {
+				return buckets, nil, false
+			}
+			aLocal := data[aStart:pos]
+			if aColon >= 0 {
+				aLocal = data[aColon+1 : pos]
+			}
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '=' {
+				return buckets, nil, false
+			}
+			pos++
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
+				return buckets, nil, false
+			}
+			quote := data[pos]
+			pos++
+			valStart := pos
+			endQ := bytes.IndexByte(data[pos:], quote)
+			if endQ < 0 || bytes.IndexByte(data[valStart:valStart+endQ], '<') >= 0 {
+				return buckets, nil, false
+			}
+			aVal := data[valStart : valStart+endQ]
+			pos += endQ + 1
+			if pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+				return buckets, nil, false
+			}
+			switch len(aLocal) {
+			case 4:
+				if isLayer && string(aLocal) == "Type" && len(aVal) > 0 {
+					switch string(aVal) {
+					case "Body":
+						nextBucket = 1
+					case "Background":
+						if singleBodyOnly {
+							return buckets, nil, false
+						}
+						nextBucket = 0
+					case "Foreground":
+						if singleBodyOnly {
+							return buckets, nil, false
+						}
+						nextBucket = 2
+					default:
+						return buckets, nil, false
+					}
+				}
+			case 5:
+				if isTextCode && string(aLocal) == "Index" {
+					return buckets, nil, false
+				}
+			case 6:
+				if isTemplate && string(aLocal) == "ZOrder" {
+					if len(aVal) > 0 && string(aVal) != "Background" && string(aVal) != "Body" && string(aVal) != "Foreground" {
+						return buckets, nil, false
+					}
+					tplZOrder = aVal
+				}
+			case 7:
+				if string(aLocal) == "Visible" && string(aVal) != "true" {
+					return buckets, nil, false
+				}
+			case 10:
+				if isTemplate && string(aLocal) == "TemplateID" {
+					if bytes.IndexByte(aVal, '&') >= 0 {
+						return buckets, nil, false
+					}
+					tplID = aVal
+				}
+			}
+		}
+		if isTemplate {
+			if len(tplID) == 0 {
+				return buckets, nil, false
+			}
+			tpls = append(tpls, Template{TemplateID: string(tplID), ZOrder: string(tplZOrder)})
+		}
+		if !selfClose {
+			if inTextCode || len(stack) >= len(stackBuf) {
+				return buckets, nil, false
+			}
+			stack = append(stack, fullName)
+			if isTextCode {
+				inTextCode = true
+			}
+			if isLayer {
+				layerDepth = len(stack)
+				curBucket = nextBucket
+			}
+		} else if len(stack) == 0 {
+			rootDone = true
+		}
+		i = pos
+	}
+	if !rootDone || len(stack) != 0 {
+		return buckets, nil, false
+	}
+	return buckets, tpls, true
 }
 
 // appendNormalizedSearchRune 一步完成Unicode去空白与可选大小写折叠并追加至字节缓冲
@@ -1878,257 +2485,23 @@ func appendNormalizedSearchBytes(dst []byte, seg []byte, fold bool) []byte {
 // 入参: data 页面XML原文, needle 已规范化的紧凑查询锚点, fold 是否执行大小写折叠
 // 返回: bool 是否可能命中或需回退完整解析
 func precheckRawPageTextBytes(data []byte, needle string, fold bool) bool {
-	n := len(data)
-	i := 0
-	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
-		i = 3
-	}
-	var stackBuf [32][]byte
-	stack := stackBuf[:0]
-	rootDone := false
-	layerCount := 0
-	inTextCode := false
 	bufPtr := searchPrecheckBufPool.Get().(*[]byte)
-	buf := (*bufPtr)[:0]
+	buckets := [3][]byte{nil, (*bufPtr)[:0], nil}
+	var ok bool
+	buckets, _, ok = scanRawPageTextBuckets(data, fold, false, true, buckets)
 	defer func() {
-		if cap(buf) <= 256<<10 {
-			*bufPtr = buf[:0]
+		if cap(buckets[1]) <= 256<<10 {
+			*bufPtr = buckets[1][:0]
 			searchPrecheckBufPool.Put(bufPtr)
 		}
 	}()
-	for i < n {
-		rel := bytes.IndexByte(data[i:], '<')
-		if rel < 0 {
-			for j := i; j < n; j++ {
-				if !isXMLByteSpace(data[j]) {
-					return true
-				}
-			}
-			break
-		}
-		seg := data[i : i+rel]
-		if len(seg) > 0 {
-			if len(stack) == 0 {
-				for _, b := range seg {
-					if !isXMLByteSpace(b) {
-						return true
-					}
-				}
-			} else if inTextCode {
-				if bytes.IndexByte(seg, '\\') >= 0 {
-					return true
-				}
-				if bytes.IndexByte(seg, '&') >= 0 {
-					var ok bool
-					buf, ok = appendSimpleXMLUnescapedNormalized(buf, seg, fold)
-					if !ok {
-						return true
-					}
-				} else {
-					buf = appendNormalizedSearchBytes(buf, seg, fold)
-				}
-			} else if bytes.IndexByte(seg, '&') >= 0 {
-				return true
-			}
-		}
-		i += rel
-		if i+1 >= n {
-			return true
-		}
-		next := data[i+1]
-		if next == '?' {
-			end := bytes.Index(data[i+2:], []byte("?>"))
-			if end < 0 {
-				return true
-			}
-			i += 2 + end + 2
-			continue
-		}
-		if next == '!' {
-			return true
-		}
-		if next == '/' {
-			if len(stack) == 0 {
-				return true
-			}
-			pos := i + 2
-			nameStart := pos
-			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' {
-				if data[pos] == '<' || data[pos] == '/' || data[pos] == '"' || data[pos] == '\'' {
-					return true
-				}
-				pos++
-			}
-			if pos == nameStart {
-				return true
-			}
-			closeName := data[nameStart:pos]
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n || data[pos] != '>' {
-				return true
-			}
-			top := stack[len(stack)-1]
-			if !bytes.Equal(top, closeName) {
-				return true
-			}
-			stack = stack[:len(stack)-1]
-			inTextCode = false
-			if len(stack) == 0 {
-				rootDone = true
-			}
-			i = pos + 1
-			continue
-		}
-		if rootDone {
-			return true
-		}
-		pos := i + 1
-		nameStart := pos
-		colon := -1
-		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
-			b := data[pos]
-			if b == '<' || b == '"' || b == '\'' || b == '=' {
-				return true
-			}
-			if b == ':' {
-				if colon >= 0 {
-					return true
-				}
-				colon = pos
-			}
-			pos++
-		}
-		if pos == nameStart || colon == nameStart || colon == pos-1 {
-			return true
-		}
-		fullName := data[nameStart:pos]
-		local := fullName
-		if colon >= 0 {
-			local = data[colon+1 : pos]
-		}
-		isLayer := false
-		isTextCode := false
-		switch len(local) {
-		case 5:
-			if string(local) == "Layer" {
-				layerCount++
-				if layerCount > 1 {
-					return true
-				}
-				isLayer = true
-			}
-		case 8:
-			if string(local) == "TextCode" {
-				isTextCode = true
-			} else if string(local) == "Template" {
-				return true
-			}
-		case 15:
-			if string(local) == "CompositeObject" {
-				return true
-			}
-		}
-		selfClose := false
-		for {
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n {
-				return true
-			}
-			if data[pos] == '>' {
-				pos++
-				break
-			}
-			if data[pos] == '/' {
-				if pos+1 >= n || data[pos+1] != '>' {
-					return true
-				}
-				selfClose = true
-				pos += 2
-				break
-			}
-			aStart := pos
-			aColon := -1
-			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' {
-				b := data[pos]
-				if b == '<' || b == '>' || b == '/' || b == '"' || b == '\'' {
-					return true
-				}
-				if b == ':' {
-					aColon = pos
-				}
-				pos++
-			}
-			if pos == aStart {
-				return true
-			}
-			aLocal := data[aStart:pos]
-			if aColon >= 0 {
-				aLocal = data[aColon+1 : pos]
-			}
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n || data[pos] != '=' {
-				return true
-			}
-			pos++
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
-				return true
-			}
-			quote := data[pos]
-			pos++
-			valStart := pos
-			endQ := bytes.IndexByte(data[pos:], quote)
-			if endQ < 0 || bytes.IndexByte(data[valStart:valStart+endQ], '<') >= 0 {
-				return true
-			}
-			aVal := data[valStart : valStart+endQ]
-			pos += endQ + 1
-			if pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
-				return true
-			}
-			switch len(aLocal) {
-			case 4:
-				if isLayer && string(aLocal) == "Type" && len(aVal) > 0 && string(aVal) != "Body" {
-					return true
-				}
-			case 5:
-				if isTextCode && string(aLocal) == "Index" {
-					return true
-				}
-			case 7:
-				if string(aLocal) == "Visible" && string(aVal) != "true" {
-					return true
-				}
-			}
-		}
-		if !selfClose {
-			if inTextCode || len(stack) >= len(stackBuf) {
-				return true
-			}
-			stack = append(stack, fullName)
-			if isTextCode {
-				inTextCode = true
-			}
-		} else if len(stack) == 0 {
-			rootDone = true
-		}
-		i = pos
-	}
-	if !rootDone || len(stack) != 0 {
+	if !ok {
 		return true
 	}
-	if len(buf) == 0 {
+	if len(buckets[1]) == 0 {
 		return false
 	}
-	return bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle)))
+	return bytes.Contains(buckets[1], unsafe.Slice(unsafe.StringData(needle), len(needle)))
 }
 
 // appendSimpleXMLUnescapedNormalized 解码XML内置实体与数字字符引用并一步归一化追加至字节缓冲，遇未知实体返回false

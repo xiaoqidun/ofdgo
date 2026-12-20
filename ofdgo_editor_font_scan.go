@@ -499,6 +499,7 @@ func editorDocumentViewContext(ctx context.Context, reader *Reader, index int) (
 	next := &Reader{
 		path:            reader.path,
 		zip:             reader.zip,
+		fastZip:         reader.fastZip,
 		encrypted:       reader.encryptedSource(),
 		sourceFile:      reader.sourceFile,
 		archiveID:       reader.archiveID,
@@ -719,7 +720,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 	if resources == nil {
 		resources = reader.runtime
 	}
-	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
+	view := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
 	if view.files == nil {
 		view.files = make(map[string][]byte)
 	}
@@ -727,6 +728,11 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 		for name := range view.files {
 			if removed[cleanPackagePath(name)] {
 				delete(view.files, name)
+			}
+		}
+		if view.fastZip != nil && view.zip == nil {
+			if err := view.materializeStdZip(ctx, true); err != nil {
+				return err
 			}
 		}
 		if view.zip != nil {
@@ -887,8 +893,8 @@ func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, e
 	actual := r.resolvePackagePath(name)
 	if data, ok := r.files[actual]; ok {
 		size = uint64(len(data))
-	} else if file, ok := r.packageFile(actual); ok {
-		size = file.UncompressedSize64
+	} else if entrySize, ok := r.archiveUncompressedSize(actual); ok {
+		size = entrySize
 	} else if src := r.encryptedSource(); src != nil {
 		if entrySize, ok := src.size(actual); ok {
 			size = entrySize
@@ -962,13 +968,12 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 			}
 		}
 	}
-	converged := make(map[[32]byte]bool)
+	convergedFast := make(map[[16]byte]bool)
 	for _, resource := range e.resources {
 		if resource.subset != nil && len(resource.subset.data) != 0 {
-			converged[sha256.Sum256(resource.subset.data)] = true
+			convergedFast[pdfFastHash128(resource.subset.data)] = true
 		}
 	}
-	maps.Copy(converged, compressedFonts)
 	var cache editorSourceFontCache
 	orderedNames := slices.Sorted(maps.Keys(usage))
 	type packageFontEntry struct {
@@ -992,7 +997,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 			return err
 		}
 		key, characters, glyphs := buildEditorSourceFontKey(data, usage[name])
-		if converged[key.source] {
+		if convergedFast[key.source] || (len(compressedFonts) != 0 && compressedFonts[sha256.Sum256(data)]) {
 			continue
 		}
 		entries = append(entries, packageFontEntry{name: name, key: key, data: data, usage: usage[name]})

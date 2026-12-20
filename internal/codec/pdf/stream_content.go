@@ -126,6 +126,7 @@ type ContentBuilder struct {
 	forcedTextMode   bool
 	forcedRenderMode int
 	forcedTextGS     bool
+	dashScratch      []float64
 }
 
 // contentGState 保存当前内容流的PDF图形状态缓存
@@ -591,6 +592,11 @@ func (b *ContentBuilder) Reset() {
 	b.forcedTextMode = false
 	b.forcedRenderMode = 0
 	b.forcedTextGS = false
+	if cap(b.dashScratch) > 64 {
+		b.dashScratch = nil
+	} else {
+		b.dashScratch = b.dashScratch[:0]
+	}
 }
 
 // Resources 返回当前内容流实际引用的资源集合
@@ -845,9 +851,15 @@ func (b *ContentBuilder) RenderPath(path gfxgo.Path, style PathStyle, m gfxgo.Ma
 		if scale, ok := matrixIsSimilarity(m); ok {
 			st.Width *= scale
 			if len(st.Dashes) > 0 {
-				st.DashOffset, st.Dashes = normalizeDashPhase(st.DashOffset, st.Dashes)
+				var dashBuf [16]float64
+				st.DashOffset, st.Dashes = normalizeDashPhaseInto(dashBuf[:0], st.DashOffset, st.Dashes)
 				if len(st.Dashes) > 0 && scale != 1 {
-					scaled := make([]float64, len(st.Dashes))
+					var scaled []float64
+					if len(st.Dashes) <= len(dashBuf) {
+						scaled = dashBuf[:len(st.Dashes)]
+					} else {
+						scaled = make([]float64, len(st.Dashes))
+					}
 					for i, v := range st.Dashes {
 						scaled[i] = v * scale
 					}
@@ -1095,7 +1107,8 @@ func appendTextStrokeStylePrefix(dst []byte, style TextStrokeStyle) []byte {
 		dst = appendCoord(dst, miterLimit)
 		dst = append(dst, " M"...)
 	}
-	dashPhase, arr := normalizePDFDash(style.DashOffset, style.Dashes)
+	var dashBuf [16]float64
+	dashPhase, arr := normalizePDFDashInto(dashBuf[:0], style.DashOffset, style.Dashes)
 	dst = appendPDFDash(dst, dashPhase, arr)
 	c := style.StrokeColor
 	if c.A == 0 {
@@ -1116,7 +1129,22 @@ func appendTextStrokeStylePrefix(dst []byte, style TextStrokeStyle) []byte {
 	return dst
 }
 
-// WriteInvisibleActualText 使用内置标准Type1字体在指定位置写出3 Tr不可见ActualText占位层
+// isPrintableASCII 检查字符串是否全部由可由WinAnsiEncoding直接表达的ASCII可打印字符组成
+// 入参: s 输入字符串
+// 返回: bool 是否全为可打印ASCII
+func isPrintableASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
+// WriteInvisibleActualText 使用内置标准Type1字体在指定位置写出3 Tr不可见ActualText层，优先保留真实ASCII编码并消除硬编码占位字母
 // 入参: m 文本矩阵, fontSize 字号(毫米), text 原文内容, clip 可选页面坐标系裁剪路径
 func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float64, text string, clip gfxgo.Path) {
 	if text == "" {
@@ -1144,7 +1172,13 @@ func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float
 	b.buf = pdfgo.AppendNumber(b.buf, fontSize, 4)
 	b.buf = append(b.buf, " Tf"...)
 	b.appendMatrixOp(m, " Tm")
-	b.buf = append(b.buf, " (x)Tj 0 Tr ET EMC Q"...)
+	b.buf = append(b.buf, ' ')
+	if isPrintableASCII(text) {
+		b.buf = pdfgo.AppendString(b.buf, []byte(text))
+	} else {
+		b.buf = append(b.buf, "( )"...)
+	}
+	b.buf = append(b.buf, "Tj 0 Tr ET EMC Q"...)
 }
 
 // DrawImage 绘制PDF图像XObject并按需施加原生矢量裁剪，隔离图形状态
@@ -1226,14 +1260,10 @@ func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m gfxgo.
 	b.buf = append(b.buf, " Do Q"...)
 }
 
-// cloneState 复制当前图形状态快照
+// cloneState 返回当前只读图形状态快照，dashes保持不可变语义零拷贝共享
 // 返回: contentGState 状态副本
 func (b *ContentBuilder) cloneState() contentGState {
-	st := b.state
-	if len(st.dashes) > 0 {
-		st.dashes = slices.Clone(st.dashes)
-	}
-	return st
+	return b.state
 }
 
 // addFont 登记内容流引用的字体资源
@@ -1452,26 +1482,39 @@ func (b *ContentBuilder) setLineJoin(joinStyle gfxgo.LineJoin, limit float64) {
 	}
 }
 
-// normalizeDashPhase 按完整周期常数时间归约PDF虚线数组与相位至非负半开区间
-// 入参: dashPhase 虚线相位, dashArray 虚线数组
+// normalizeDashPhaseInto 复用调用方缓冲按完整周期归约PDF虚线数组与相位至非负半开区间
+// 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
 // 返回: float64 归约后的相位, []float64 偶数周期有效虚线数组
-func normalizeDashPhase(dashPhase float64, dashArray []float64) (float64, []float64) {
+func normalizeDashPhaseInto(dst []float64, dashPhase float64, dashArray []float64) (float64, []float64) {
 	if len(dashArray) == 0 {
 		return 0, nil
 	}
-	arr := dashArray
-	if len(arr)%2 == 1 {
-		arr = append(slices.Clone(arr), arr...)
-	}
-	total := 0.0
-	for _, d := range arr {
+	half := 0.0
+	for _, d := range dashArray {
 		if !finite(d) || d < 0 {
 			return 0, nil
 		}
-		total += d
+		half += d
+	}
+	total := half
+	odd := len(dashArray)%2 == 1
+	if odd {
+		total = half * 2
 	}
 	if !finite(total) || total <= 0 {
 		return 0, nil
+	}
+	arr := dashArray
+	if odd {
+		need := len(dashArray) * 2
+		if cap(dst) >= need {
+			dst = dst[:need]
+		} else {
+			dst = make([]float64, need)
+		}
+		copy(dst, dashArray)
+		copy(dst[len(dashArray):], dashArray)
+		arr = dst
 	}
 	if !finite(dashPhase) {
 		return 0, arr
@@ -1490,7 +1533,14 @@ func normalizeDashPhase(dashPhase float64, dashArray []float64) (float64, []floa
 // 入参: dashPhase 虚线相位, dashArray 虚线数组
 // 返回: float64 归约后的相位, []float64 有效非全零虚线数组
 func normalizePDFDash(dashPhase float64, dashArray []float64) (float64, []float64) {
-	dashPhase, arr := normalizeDashPhase(dashPhase, dashArray)
+	return normalizePDFDashInto(nil, dashPhase, dashArray)
+}
+
+// normalizePDFDashInto 复用调用方缓冲归约PDF虚线数组与相位，全零时退化为实线
+// 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
+// 返回: float64 归约后的相位, []float64 有效非全零虚线数组
+func normalizePDFDashInto(dst []float64, dashPhase float64, dashArray []float64) (float64, []float64) {
+	dashPhase, arr := normalizeDashPhaseInto(dst, dashPhase, dashArray)
 	if len(arr) == 0 {
 		return 0, nil
 	}
@@ -1524,7 +1574,10 @@ func appendPDFDash(dst []byte, dashPhase float64, arr []float64) []byte {
 // setDashes 更新PDF虚线模式及相位
 // 入参: dashPhase 虚线相位, dashArray 虚线数组
 func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
-	dashPhase, arr := normalizePDFDash(dashPhase, dashArray)
+	dashPhase, arr := normalizePDFDashInto(b.dashScratch[:0], dashPhase, dashArray)
+	if len(arr) > 0 && cap(arr) <= 64 && len(dashArray)%2 == 1 {
+		b.dashScratch = arr[:0]
+	}
 	if len(arr) == 0 {
 		if len(b.state.dashes) == 1 && b.state.dashes[0] == 0 {
 			return
@@ -1533,13 +1586,13 @@ func (b *ContentBuilder) setDashes(dashPhase float64, dashArray []float64) {
 		b.state.dashes = defaultPDFDashes
 		return
 	}
-	dashes := make([]float64, len(arr)+1)
-	copy(dashes, arr)
-	dashes[len(arr)] = dashPhase
-	if slices.Equal(dashes, b.state.dashes) {
+	if len(b.state.dashes) == len(arr)+1 && b.state.dashes[len(arr)] == dashPhase && slices.Equal(b.state.dashes[:len(arr)], arr) {
 		return
 	}
 	b.buf = appendPDFDash(b.buf, dashPhase, arr)
+	dashes := make([]float64, len(arr)+1)
+	copy(dashes, arr)
+	dashes[len(arr)] = dashPhase
 	b.state.dashes = dashes
 }
 

@@ -2,11 +2,21 @@ import { aiFetch, aiStream, nativeHost } from "./ofdgo_host.js";
 import { DEFAULT_FONT_FAMILIES } from "./ofdgo_font.js";
 
 const MODELS_KEY = "ofdgo.intelligence.models";
+const MODEL_LIMITS_KEY = "ofdgo.intelligence.limits";
 const GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1";
 const GEMINI_NON_CHAT_RE = /(embedding|imagen|veo|aqa|tts|audio|robotics|computer-use|lyria|nano-banana|-image\b|^antigravity|^deep-research)/i;
-const CONTEXT_CHAR_LIMIT = 120000;
-const TOOL_FOLD_CHAR_LIMIT = 2400;
-const READ_PAGES_CHAR_BUDGET = 48000;
+const DEFAULT_CONTEXT_TOKENS = 120000;
+const DEFAULT_OUTPUT_TOKENS = 16384;
+const MAX_REQUEST_OUTPUT_TOKENS = 65536;
+const MAX_STEP_TOOL_TOKENS = 64000;
+const MAX_SINGLE_TOOL_TOKENS = 32000;
+const MAX_FOLD_TOOL_TOKENS = 2400;
+const CONTENT_STORE_MAX_ITEMS = 64;
+const CONTENT_STORE_MAX_CHARS = 24 * 1024 * 1024;
+const CONTENT_STORE_MAX_ENTRY_CHARS = 6 * 1024 * 1024;
+const MULTI_PAGE_COLLECT_CHAR_LIMIT = 4 * 1024 * 1024;
+const MAX_OUTLINE_NODES = 5000;
+const MAX_CONSECUTIVE_OVERFLOW_RETRIES = 3;
 const KEEP_RECENT_TURNS = 4;
 const MAX_IN_TURN_IMAGES = 4;
 const MAX_PENDING_IMAGES = 5;
@@ -23,7 +33,6 @@ const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const PT_TO_MM = 25.4 / 72;
 const SVG_RENDER_DPI = 300;
 const SVG_MAX_PIXEL_DIM = 2400;
-const ANTHROPIC_MAX_TOKENS = 16384;
 const STREAM_RETRY_DELAYS = [1200, 2800];
 const SVG_ALLOWED_TAGS = new Set([
 	"svg", "g", "defs", "title", "desc", "path", "rect", "circle", "ellipse",
@@ -130,11 +139,6 @@ const AI_PROMPTS = {
 	payloadStrippedImage: "[因单次请求体积超限已省略本步图片，请继续基于文本与工具数据处理]",
 	unsupportedVision: "[当前模型不支持看图，已略过图片输入；仍可读取页面文本/对象或按imageRef插入本地图片]",
 	imagePreviewLabel: "页面预览图：",
-	foldLongText(text) {
-		const raw = String(text || "");
-		if (raw.length <= TOOL_FOLD_CHAR_LIMIT) return raw;
-		return `${raw.slice(0, 1000)}...(已省略${raw.length - 1000}字)`;
-	},
 	buildSystemPrompt(visionEnabled, summary = "") {
 		const rules = [
 			"单位与色彩：坐标尺寸用mm，字号行距用pt；页码与表格行列均从1开始；颜色支持#RRGGBB与#RRGGBBAA。",
@@ -199,6 +203,12 @@ const AI_PROMPTS = {
 			}
 			if (memory.recentObjects?.length) {
 				memLines.push(`近期对象：${memory.recentObjects.slice(-8).join("；")}`);
+			}
+			if (memory.cachedContents?.length) {
+				memLines.push(`已缓存大内容（可用read_content按id分段续读或query检索）：${memory.cachedContents.join("、")}`);
+			}
+			if (memory.droppedTools?.length) {
+				memLines.push(`因上下文超限已精简刚返回的工具结果：${memory.droppedTools.join("、")}（切勿以相同参数重复全量读取，请改用read_content、分页或缩小范围查询后继续）`);
 			}
 			if (memLines.length) sections.push(`[工作记忆]\n${memLines.join("\n")}`);
 		}
@@ -384,10 +394,14 @@ function pickPromptFontNames(fonts, limit = 16) {
 	return [...ranked.flat(), ...rest, ...embedded].slice(0, limit);
 }
 
-function serializeOutlines(items, depth = 0, limit = { count: 0 }) {
+function serializeOutlines(items, depth = 0, limit = { count: 0, truncated: false }) {
 	if (!Array.isArray(items) || depth > 12) return [];
 	const out = [];
-	for (let i = 0; i < items.length && limit.count < 1000; i++) {
+	for (let i = 0; i < items.length; i++) {
+		if (limit.count >= MAX_OUTLINE_NODES) {
+			limit.truncated = true;
+			break;
+		}
 		const it = items[i];
 		limit.count++;
 		const node = { index: i, title: it?.title || "", page: it?.page || 0 };
@@ -395,6 +409,623 @@ function serializeOutlines(items, depth = 0, limit = { count: 0 }) {
 			node.children = serializeOutlines(it.children, depth + 1, limit);
 		}
 		out.push(node);
+	}
+	return out;
+}
+
+function parsePositiveInt(val) {
+	const n = Number(val);
+	return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function parseFiniteInt(val, fallback) {
+	if (val === undefined || val === null || typeof val === "boolean") return fallback;
+	if (typeof val === "string" && !val.trim()) return fallback;
+	const n = Number(val);
+	return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+function extractModelLimits(protocol, raw) {
+	if (!raw || typeof raw !== "object") return { inputLimit: 0, totalContext: 0, outputLimit: 0 };
+	if (protocol === "gemini") {
+		return {
+			inputLimit: parsePositiveInt(raw.inputTokenLimit),
+			totalContext: 0,
+			outputLimit: parsePositiveInt(raw.outputTokenLimit),
+		};
+	}
+	return {
+		inputLimit: 0,
+		totalContext: parsePositiveInt(raw.context_window) || parsePositiveInt(raw.meta?.n_ctx),
+		outputLimit: parsePositiveInt(raw.max_output_tokens),
+	};
+}
+
+function isModelContextAllowed(limits) {
+	const declared = parsePositiveInt(limits?.inputLimit) || parsePositiveInt(limits?.totalContext);
+	return declared === 0 || declared >= DEFAULT_CONTEXT_TOKENS;
+}
+
+function computeModelBudget(limits) {
+	const inputLimit = parsePositiveInt(limits?.inputLimit);
+	const totalContext = parsePositiveInt(limits?.totalContext);
+	const outputLimit = parsePositiveInt(limits?.outputLimit);
+	let requestMaxOutput = outputLimit > 0 ? Math.min(outputLimit, MAX_REQUEST_OUTPUT_TOKENS) : DEFAULT_OUTPUT_TOKENS;
+	let effectiveInput;
+	if (inputLimit > 0) {
+		effectiveInput = inputLimit;
+		if (inputLimit < requestMaxOutput) {
+			requestMaxOutput = Math.min(requestMaxOutput, Math.max(1024, Math.floor(inputLimit * 0.5)));
+		}
+	} else {
+		const total = totalContext > 0 ? totalContext : DEFAULT_CONTEXT_TOKENS;
+		if (totalContext > 0) {
+			requestMaxOutput = Math.min(requestMaxOutput, MAX_REQUEST_OUTPUT_TOKENS, Math.max(1024, Math.floor(total * 0.35)));
+		}
+		const outputReserve = totalContext > 0 ? requestMaxOutput : Math.min(requestMaxOutput, Math.floor(total * 0.2), 32768);
+		effectiveInput = Math.min(total, Math.max(2048, total - outputReserve));
+		if (effectiveInput + requestMaxOutput > total) {
+			requestMaxOutput = Math.max(256, total - effectiveInput);
+		}
+	}
+	const compactTriggerTokens = Math.max(1024, Math.floor(effectiveInput * 0.72));
+	const stepToolTokens = Math.min(MAX_STEP_TOOL_TOKENS, Math.max(1000, Math.floor(effectiveInput * 0.25)));
+	const singleToolTokens = Math.min(MAX_SINGLE_TOOL_TOKENS, Math.max(600, Math.floor(effectiveInput * 0.14)));
+	const foldToolTokens = Math.min(MAX_FOLD_TOOL_TOKENS, Math.max(400, Math.floor(singleToolTokens * 0.08)));
+	return {
+		inputLimit,
+		totalContext,
+		outputLimit,
+		requestMaxOutput,
+		effectiveInput,
+		compactTriggerTokens,
+		stepToolTokens,
+		singleToolTokens,
+		foldToolTokens,
+	};
+}
+
+function parseOverflowContextLimit(err) {
+	const msg = String(err?.message || err || "");
+	const patterns = [
+		/(?:maximum context length|context[_ -]?length|context window|token limit)[^0-9]{0,24}(\d{4,7})/i,
+		/(?:max(?:imum)?(?: input)? tokens?)[^0-9]{0,24}(\d{4,7})/i,
+		/exceeds?[^0-9]{0,32}(\d{4,7})\s*tokens?/i,
+		/limit(?: of)?\s*(\d{4,7})\s*tokens?/i,
+	];
+	for (const re of patterns) {
+		const m = msg.match(re);
+		const n = parsePositiveInt(m?.[1]);
+		if (n >= 4096) return n;
+	}
+	return 0;
+}
+
+function safeCharBoundary(text, pos) {
+	let idx = Math.max(0, Math.min(text.length, Math.trunc(pos)));
+	if (idx > 0 && idx < text.length) {
+		const prev = text.charCodeAt(idx - 1);
+		const cur = text.charCodeAt(idx);
+		if (prev >= 0xD800 && prev <= 0xDBFF && cur >= 0xDC00 && cur <= 0xDFFF) idx--;
+	}
+	return idx;
+}
+
+function sliceEndByTokens(text, start, maxTokens) {
+	const s = String(text || "");
+	const from = safeCharBoundary(s, start);
+	if (from >= s.length) return s.length;
+	const budget = Math.max(1, Number(maxTokens) || 1);
+	let tokens = 0;
+	let i = from;
+	while (i < s.length) {
+		const code = s.charCodeAt(i);
+		const step = code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length ? 2 : 1;
+		const cost = code > 127 ? 0.65 : 0.28;
+		if (tokens + cost > budget && i > from) break;
+		tokens += cost;
+		i += step;
+	}
+	let end = safeCharBoundary(s, i);
+	if (end < s.length) {
+		const span = end - from;
+		const searchFrom = from + Math.floor(span * 0.85);
+		const nl = s.lastIndexOf("\n", end - 1);
+		if (nl >= searchFrom && nl > from) end = safeCharBoundary(s, nl + 1);
+	}
+	if (end <= from) {
+		const code = s.charCodeAt(from);
+		end = Math.min(s.length, from + (code >= 0xD800 && code <= 0xDBFF ? 2 : 1));
+	}
+	return end;
+}
+
+function createContentStore() {
+	const items = new Map();
+	let seq = 0;
+	let totalChars = 0;
+	const pickEvictKey = preserveId => {
+		let fallback = "";
+		for (const [k, v] of items.entries()) {
+			if (k === preserveId) continue;
+			if (v.kind !== "input") return k;
+			if (!fallback) fallback = k;
+		}
+		return fallback;
+	};
+	const evict = preserveId => {
+		while (items.size > CONTENT_STORE_MAX_ITEMS || totalChars > CONTENT_STORE_MAX_CHARS) {
+			const victimKey = pickEvictKey(preserveId);
+			if (!victimKey) break;
+			const old = items.get(victimKey);
+			items.delete(victimKey);
+			totalChars -= old?.totalChars || 0;
+		}
+	};
+	return {
+		put(kind, source, rawText) {
+			const raw = String(rawText ?? "");
+			let stored = raw;
+			let clipped = false;
+			if (raw.length > CONTENT_STORE_MAX_ENTRY_CHARS) {
+				stored = raw.slice(0, safeCharBoundary(raw, CONTENT_STORE_MAX_ENTRY_CHARS));
+				clipped = true;
+			}
+			const id = `${kind}_${++seq}`;
+			const entry = {
+				id,
+				kind,
+				source: String(source || kind),
+				text: stored,
+				totalChars: stored.length,
+				originalChars: raw.length,
+				clipped,
+			};
+			items.set(id, entry);
+			totalChars += entry.totalChars;
+			evict(id);
+			return entry;
+		},
+		get(id) {
+			const key = String(id || "").trim();
+			if (!key || !items.has(key)) return null;
+			const entry = items.get(key);
+			items.delete(key);
+			items.set(key, entry);
+			return entry;
+		},
+		listSummary(limit = 8) {
+			const arr = [...items.values()];
+			const slice = arr.length > limit ? arr.slice(-limit) : arr;
+			return slice.map(it => `${it.id}(${it.source},${it.totalChars}字)`);
+		},
+		clear() {
+			items.clear();
+			totalChars = 0;
+		},
+	};
+}
+
+function prepareUserTurnContent(userText, budget, store) {
+	const raw = String(userText || "");
+	const limitTokens = Math.max(1000, budget?.singleToolTokens || 12000);
+	if (!raw || estimateTokens(raw) <= limitTokens || !store) {
+		return { text: raw, contentId: "", truncated: false };
+	}
+	const entry = store.put("input", "user", raw);
+	const end = sliceEndByTokens(entry.text, 0, Math.max(600, limitTokens - 220));
+	const head = entry.text.slice(0, end);
+	const remain = Math.max(0, entry.totalChars - end);
+	const clipNote = entry.clipped ? `（原始${entry.originalChars}字符，已缓存前${entry.totalChars}字符）` : "";
+	const tail = `[长输入已缓存为${entry.id}：共${entry.totalChars}字符${clipNote}，以上为第0-${end}字符，剩余${remain}字符。如需查看其余内容或定位细节，请调用read_content(id="${entry.id}", offset=${end})或传query检索。]`;
+	return { text: `${head}\n\n${tail}`, contentId: entry.id, truncated: true };
+}
+
+function packStepToolOutputs(rawEntries, budget, store) {
+	if (!Array.isArray(rawEntries) || !rawEntries.length) return [];
+	const singleCap = Math.max(600, budget?.singleToolTokens || 12000);
+	const stepCap = Math.max(singleCap, budget?.stepToolTokens || 24000);
+	const prepared = rawEntries.map(entry => {
+		const rawText = typeof entry.outputObj === "string" ? entry.outputObj : JSON.stringify(entry.outputObj);
+		const rawTokens = estimateTokens(rawText);
+		const passthrough = Boolean(entry.passthrough);
+		return { entry, rawText, rawTokens, passthrough, cap: Math.min(rawTokens, singleCap) };
+	});
+	let totalPlanned = 0;
+	for (const p of prepared) totalPlanned += p.cap;
+	if (totalPlanned > stepCap) {
+		let remainingBudget = stepCap;
+		let active = prepared.slice();
+		while (active.length) {
+			const share = remainingBudget / active.length;
+			const next = [];
+			let locked = false;
+			for (const p of active) {
+				if (p.cap <= share) {
+					remainingBudget -= p.cap;
+					locked = true;
+				} else {
+					next.push(p);
+				}
+			}
+			if (!locked) {
+				const base = Math.max(0, Math.floor(remainingBudget / active.length));
+				let extra = Math.max(0, Math.floor(remainingBudget) - base * active.length);
+				for (const p of active) {
+					p.cap = base + (extra > 0 ? 1 : 0);
+					if (extra > 0) extra--;
+				}
+				break;
+			}
+			active = next;
+		}
+	}
+	const fitSerialized = (sourceText, buildText, cap) => {
+		const emptyText = buildText(0);
+		const overhead = estimateTokens(emptyText);
+		if (overhead >= cap || !sourceText.length) return emptyText;
+		let end = sliceEndByTokens(sourceText, 0, cap - overhead);
+		let text = buildText(end);
+		let actual = estimateTokens(text);
+		if (actual > cap && end > 0) {
+			const used = Math.max(1, actual - overhead);
+			const target = Math.max(0, cap - overhead);
+			end = safeCharBoundary(sourceText, Math.floor(end * (target / used) * 0.95));
+			text = buildText(end);
+			actual = estimateTokens(text);
+			while (actual > cap && end > 0) {
+				end = safeCharBoundary(sourceText, Math.floor(end * 0.8));
+				text = buildText(end);
+				actual = estimateTokens(text);
+			}
+		}
+		return text;
+	};
+	return prepared.map(({ entry, rawText, rawTokens, passthrough, cap }) => {
+		if (rawTokens > cap) {
+			const obj = entry.outputObj && typeof entry.outputObj === "object" ? entry.outputObj : null;
+			if (passthrough && obj && typeof obj.content === "string" && Array.isArray(obj.returnedRange)) {
+				const baseStart = Number(obj.returnedRange[0]) || 0;
+				const totalChars = Number(obj.totalChars) || (baseStart + obj.content.length);
+				const text = fitSerialized(obj.content, localEnd => {
+					const nextOffset = baseStart + localEnd;
+					return JSON.stringify({
+						...obj,
+						returnedRange: [baseStart, nextOffset],
+						nextOffset,
+						remainingChars: Math.max(0, totalChars - nextOffset),
+						hasMore: nextOffset < totalChars,
+						content: obj.content.slice(0, localEnd),
+					});
+				}, cap);
+				return { tc: entry.tc, text, imageBase64: entry.imageBase64 || "", imageMime: entry.imageMime || "image/png", isError: Boolean(entry.isError) };
+			}
+			if (passthrough && obj && Array.isArray(obj.matches) && obj.matches.length > 0) {
+				const allMatches = obj.matches;
+				const buildMatches = count => {
+					const kept = allMatches.slice(0, count);
+					const cut = allMatches[count];
+					const cutOffset = parseFiniteInt(cut?.offset, NaN);
+					const narrowed = {
+						...obj,
+						matchCount: kept.length,
+						hasMoreMatches: count < allMatches.length || Boolean(obj.hasMoreMatches),
+						matches: kept,
+					};
+					if (count < allMatches.length && Number.isFinite(cutOffset)) narrowed.nextSearchOffset = cutOffset;
+					return JSON.stringify(narrowed);
+				};
+				let used = estimateTokens(buildMatches(0));
+				let count = 0;
+				while (count < allMatches.length) {
+					const itemCost = estimateTokens(JSON.stringify(allMatches[count])) + 0.28;
+					if (used + itemCost > cap) break;
+					used += itemCost;
+					count++;
+				}
+				let text = buildMatches(count);
+				while (count > 0 && estimateTokens(text) > cap) {
+					count--;
+					text = buildMatches(count);
+				}
+				return { tc: entry.tc, text, imageBase64: entry.imageBase64 || "", imageMime: entry.imageMime || "image/png", isError: Boolean(entry.isError) };
+			}
+			const existingId = passthrough && typeof obj?.contentId === "string" ? obj.contentId.trim() : "";
+			const stored = !existingId && store ? store.put("out", entry.tc?.name || "tool", rawText) : null;
+			const contentId = existingId || stored?.id || "";
+			const sourceText = stored ? stored.text : rawText;
+			const text = fitSerialized(sourceText, end => JSON.stringify({
+				truncated: true,
+				...(contentId ? { contentId } : {}),
+				tool: entry.tc?.name || "",
+				totalChars: sourceText.length,
+				...(stored?.clipped ? { originalChars: stored.originalChars, storageClipped: true } : {}),
+				returnedRange: [0, end],
+				nextOffset: end,
+				remainingChars: Math.max(0, sourceText.length - end),
+				hasMore: end < sourceText.length,
+				content: sourceText.slice(0, end),
+				hint: contentId
+					? `输出已完整缓存为${contentId}，可调用read_content(id="${contentId}", offset=${end})续读，或传query快速检索。`
+					: "工具输出已截断，请改用分页或缩小范围查询。",
+			}), cap);
+			return { tc: entry.tc, text, imageBase64: entry.imageBase64 || "", imageMime: entry.imageMime || "image/png", isError: Boolean(entry.isError) };
+		}
+		return { tc: entry.tc, text: rawText, imageBase64: entry.imageBase64 || "", imageMime: entry.imageMime || "image/png", isError: Boolean(entry.isError) };
+	});
+}
+
+function foldToolTextForHistory(text, budget, store) {
+	const raw = String(text || "");
+	const foldLimit = Math.max(400, budget?.foldToolTokens || 1000);
+	if (estimateTokens(raw) <= foldLimit) return raw;
+	let existingId = "";
+	let totalChars = raw.length;
+	if (store && raw.includes('"contentId"')) {
+		try {
+			const parsed = JSON.parse(raw);
+			const cid = typeof parsed?.contentId === "string" ? parsed.contentId.trim() : "";
+			const hit = cid ? store.get(cid) : null;
+			if (hit) {
+				existingId = hit.id;
+				totalChars = hit.totalChars;
+			}
+		} catch {}
+	}
+	let contentId = existingId;
+	if (!contentId && store) {
+		const stored = store.put("fold", "tool", raw);
+		contentId = stored.id;
+		totalChars = stored.totalChars;
+	}
+	const previewEnd = sliceEndByTokens(raw, 0, Math.max(160, Math.floor(foldLimit * 0.45)));
+	const preview = raw.slice(0, previewEnd);
+	if (contentId) {
+		return JSON.stringify({
+			folded: true,
+			contentId,
+			totalChars,
+			preview,
+			hint: `历史输出已折叠并保留在${contentId}，如需回看请调用read_content(id="${contentId}")。`,
+		});
+	}
+	return `${preview}...(已省略${raw.length - preview.length}字)`;
+}
+
+function summarizePageSizes(docOrPages) {
+	const doc = docOrPages && !Array.isArray(docOrPages) ? docOrPages : null;
+	if (doc?.defaultPageSize && doc._pageOverrideMap instanceof Map && doc.pageCount > 0 && (!Array.isArray(doc.pages) || doc.pageCount > 4096)) {
+		const count = doc.pageCount;
+		const baseW = doc.defaultPageSize.width || 210;
+		const baseH = doc.defaultPageSize.height || 297;
+		const diffs = [];
+		for (const [idx, ov] of doc._pageOverrideMap.entries()) {
+			if (!Number.isInteger(idx) || idx < 0 || idx >= count || !ov) continue;
+			const w = ov.width ?? baseW;
+			const h = ov.height ?? baseH;
+			if (w !== baseW || h !== baseH) diffs.push({ idx, w, h });
+		}
+		if (!diffs.length) {
+			return [{ pages: count === 1 ? "1" : `1-${count}`, width: baseW, height: baseH }];
+		}
+		diffs.sort((a, b) => a.idx - b.idx);
+		const out = [];
+		const pushRun = (from, to, w, h) => {
+			if (from > to) return;
+			const prev = out[out.length - 1];
+			if (prev && prev.width === w && prev.height === h && prev._end + 1 === from) {
+				prev._end = to;
+				prev.pages = prev._start === to ? String(to) : `${prev._start}-${to}`;
+			} else {
+				out.push({ _start: from, _end: to, pages: from === to ? String(from) : `${from}-${to}`, width: w, height: h });
+			}
+		};
+		let cursor = 0;
+		for (const { idx, w, h } of diffs) {
+			if (idx > cursor) pushRun(cursor + 1, idx, baseW, baseH);
+			pushRun(idx + 1, idx + 1, w, h);
+			cursor = idx + 1;
+		}
+		if (cursor < count) pushRun(cursor + 1, count, baseW, baseH);
+		return out.map(({ pages, width, height }) => ({ pages, width, height }));
+	}
+	const list = Array.isArray(docOrPages) ? docOrPages : Array.isArray(doc?.pages) ? doc.pages : [];
+	if (!list.length) return [];
+	const out = [];
+	let start = 1;
+	let curW = list[0]?.width;
+	let curH = list[0]?.height;
+	for (let i = 1; i <= list.length; i++) {
+		const p = list[i];
+		if (!p || p.width !== curW || p.height !== curH) {
+			const end = i;
+			out.push({ pages: start === end ? String(start) : `${start}-${end}`, width: curW, height: curH });
+			if (p) {
+				start = i + 1;
+				curW = p.width;
+				curH = p.height;
+			}
+		}
+	}
+	return out;
+}
+
+function invoiceSourceSame(a, b) {
+	return Boolean(a && b && a.kind === b.kind && (a.id || "") === (b.id || "") && (a.fileLoc || "") === (b.fileLoc || "") && (a.nodePath || "") === (b.nodePath || ""));
+}
+
+function resolveInvoiceTarget(invoices, targetPos) {
+	const invoice = invoices[targetPos];
+	const source = Array.isArray(invoice?.sources) && invoice.sources.length ? invoice.sources[0] : null;
+	if (!source?.kind) return null;
+	let sourceIndex = 0;
+	for (let i = 0; i < targetPos; i++) {
+		if (invoiceSourceSame(invoices[i]?.sources?.[0], source)) sourceIndex++;
+	}
+	return { invoice, source, sourceIndex };
+}
+
+function trimInvoiceParty(party) {
+	if (!party || typeof party !== "object") return null;
+	const out = {};
+	let count = 0;
+	for (const k of ["name", "taxId", "address", "phone", "bank", "account"]) {
+		const v = typeof party[k] === "string" ? party[k].trim() : "";
+		if (v) {
+			out[k] = v;
+			count++;
+		}
+	}
+	return count ? out : null;
+}
+
+function formatInvoiceBinding(binding) {
+	const out = {
+		field: String(binding?.field || ""),
+		page: (Number(binding?.pageIndex) || 0) + 1,
+		objectID: String(binding?.objectId || ""),
+	};
+	if (Number.isInteger(binding?.item) && binding.item >= 0) out.item = binding.item;
+	return out;
+}
+
+function normalizeInvoiceBindings(rawList, pageCount) {
+	if (!Array.isArray(rawList)) return [];
+	const out = [];
+	for (const b of rawList) {
+		if (!b || typeof b !== "object") continue;
+		const field = String(b.field || "").trim();
+		const objectId = String(b.objectID ?? b.objectId ?? "").trim();
+		if (!field || !objectId) throw new Error("票面绑定项缺少field或objectID");
+		const item = parseFiniteInt(b.item, -1);
+		const parsedPage = parseFiniteInt(b.page, NaN);
+		const pageIndex = Number.isFinite(parsedPage)
+			? clampPage(parsedPage, pageCount, 1) - 1
+			: Math.max(0, Math.min(Math.max(0, (Number(pageCount) || 1) - 1), parseFiniteInt(b.pageIndex, 0)));
+		out.push({ field, item, pageIndex, objectId });
+	}
+	return out;
+}
+
+function mergeInvoiceBindings(existing, incoming, overwrite = true) {
+	let result = Array.isArray(existing) ? existing.map(b => ({ field: b.field, item: Number.isInteger(b.item) ? b.item : -1, pageIndex: Number(b.pageIndex) || 0, objectId: String(b.objectId || "") })) : [];
+	for (const b of incoming) {
+		if (overwrite) {
+			result = result.filter(cur => !(cur.field === b.field && cur.item === b.item) && !(cur.pageIndex === b.pageIndex && cur.objectId === b.objectId));
+			result.push(b);
+		} else if (!result.some(cur => (cur.field === b.field && cur.item === b.item) || (cur.pageIndex === b.pageIndex && cur.objectId === b.objectId))) {
+			result.push(b);
+		}
+	}
+	return result;
+}
+
+function summarizeInvoice(inv, invoiceIndex, detail, opts = {}) {
+	const itemsOffset = Math.max(0, Math.trunc(Number(opts.itemsOffset) || 0));
+	const itemsLimit = Math.max(1, Math.min(50, Math.trunc(Number(opts.itemsLimit) || 20)));
+	const includeFacts = Boolean(opts.includeFacts);
+	const factsOffset = Math.max(0, Math.trunc(Number(opts.factsOffset) || 0));
+	const factsLimit = Math.max(1, Math.min(100, Math.trunc(Number(opts.factsLimit) || 40)));
+	const out = { invoiceIndex, kind: inv.kind || "", standard: inv.standard || "", version: inv.version || "" };
+	const scalarVals = new Set();
+	for (const k of ["number", "code", "date", "currency", "status", "amount", "taxAmount", "totalAmount", "remarks"]) {
+		const v = typeof inv[k] === "string" ? inv[k].trim() : "";
+		if (v) {
+			out[k] = v;
+			scalarVals.add(v);
+		}
+	}
+	const buyer = trimInvoiceParty(inv.buyer);
+	if (buyer) {
+		out.buyer = buyer;
+		for (const v of Object.values(buyer)) scalarVals.add(v);
+	}
+	const seller = trimInvoiceParty(inv.seller);
+	if (seller) {
+		out.seller = seller;
+		for (const v of Object.values(seller)) scalarVals.add(v);
+	}
+	if (detail?.capabilities) {
+		const c = detail.capabilities;
+		out.capabilities = {
+			edit: Boolean(c.edit),
+			items: Boolean(c.items),
+			bind: Boolean(c.bind),
+			generate: Boolean(c.generate),
+			sync: Boolean(c.sync),
+		};
+	}
+	if (Array.isArray(detail?.bindings)) {
+		out.bindingsCount = detail.bindings.length;
+		if (detail.bindings.length) {
+			out.bindings = detail.bindings.slice(0, 40).map(formatInvoiceBinding);
+			if (detail.bindings.length > 40) out.bindingsHasMore = true;
+		}
+	}
+	const rawItems = Array.isArray(inv.items) ? inv.items : [];
+	const itemFieldPaths = new Set();
+	for (const it of rawItems) {
+		if (!Array.isArray(it?.fields)) continue;
+		for (const f of it.fields) {
+			if (f?.source?.nodePath) itemFieldPaths.add(f.source.nodePath);
+		}
+	}
+	out.itemsTotal = rawItems.length;
+	if (rawItems.length) {
+		const slice = rawItems.slice(itemsOffset, itemsOffset + itemsLimit);
+		out.items = slice.map((it, offset) => {
+			const row = { index: itemsOffset + offset };
+			let stdCount = 0;
+			for (const k of ["name", "specification", "unit", "quantity", "unitPrice", "amount", "taxRate", "taxAmount"]) {
+				const v = typeof it?.[k] === "string" ? it[k].trim() : "";
+				if (v) {
+					row[k] = v;
+					stdCount++;
+				}
+			}
+			if (!stdCount && Array.isArray(it?.fields)) {
+				const extra = [];
+				for (let j = 0; j < it.fields.length && extra.length < 16; j++) {
+					const f = it.fields[j];
+					const val = typeof f?.value === "string" ? f.value.trim() : "";
+					if (!val) continue;
+					const entry = { field: `items.fields.${j}`, name: f.name || "", value: val.slice(0, 160) };
+					if (f.source?.nodePath) entry.nodePath = f.source.nodePath;
+					extra.push(entry);
+				}
+				if (extra.length) row.fields = extra;
+			}
+			return row;
+		});
+		if (itemsOffset > 0) out.itemsOffset = itemsOffset;
+		if (itemsOffset + slice.length < rawItems.length) out.itemsHasMore = true;
+	}
+	const rawFacts = Array.isArray(inv.facts) ? inv.facts : [];
+	out.factsCount = rawFacts.length;
+	if (includeFacts) {
+		const slice = rawFacts.slice(factsOffset, factsOffset + factsLimit);
+		out.facts = slice.map((f, offset) => {
+			const idx = factsOffset + offset;
+			const entry = { field: `facts.${idx}`, name: f?.name || "", value: typeof f?.value === "string" ? f.value.trim().slice(0, 300) : "" };
+			if (f?.nil) entry.nil = true;
+			if (f?.source?.nodePath) entry.nodePath = f.source.nodePath;
+			return entry;
+		});
+		if (factsOffset > 0) out.factsOffset = factsOffset;
+		if (factsOffset + slice.length < rawFacts.length) out.factsHasMore = true;
+	} else if (rawFacts.length) {
+		const extraFields = [];
+		for (let idx = 0; idx < rawFacts.length && extraFields.length < 24; idx++) {
+			const f = rawFacts[idx];
+			const path = f?.source?.nodePath || "";
+			if (path && itemFieldPaths.has(path)) continue;
+			const val = typeof f?.value === "string" ? f.value.trim() : "";
+			if (!val || val.length > 120 || scalarVals.has(val)) continue;
+			const entry = { field: `facts.${idx}`, name: f?.name || "", value: val };
+			if (path) entry.nodePath = path;
+			extraFields.push(entry);
+		}
+		if (extraFields.length) out.extraFields = extraFields;
 	}
 	return out;
 }
@@ -1005,7 +1636,7 @@ function makeRichTextFontBinder(ctx, usedNames = null) {
 				ref = same.key;
 			} else {
 				ref = `__ai_font_${extraFonts.length + 1}`;
-				extraFonts.push({ key: ref, data: f.bytes, choiceKey: f.choiceKey || "" });
+				extraFonts.push({ key: ref, data: f.bytes, choiceKey: f.choiceKey || "", name: f.name || "" });
 			}
 		}
 		if (usedNames && f.name) usedNames.add(f.name);
@@ -1029,6 +1660,7 @@ function makeRichTextFontBinder(ctx, usedNames = null) {
 	return {
 		bind,
 		seed,
+		entries: () => extraFonts.map(({ key, choiceKey, name }) => ({ key, choiceKey, name })),
 		payload: () => extraFonts.length ? extraFonts.map(({ key, data }) => ({ key, data })) : null,
 	};
 }
@@ -1172,7 +1804,7 @@ const AI_TOOLS = [
 	{
 		name: "get_document_info",
 		label: () => "读取文档",
-		description: "获取当前文档概况：文件名、标题、作者、页数、每页尺寸(mm)、当前页、编辑态、选中对象与眉脚状态。",
+		description: "获取当前文档概况：文件名、标题、作者、页数、每页尺寸(mm)区间、当前页、编辑态、选中对象与眉脚状态。",
 		parameters: { type: "object", properties: {} },
 		async run(ctx) {
 			const st = ctx.getState();
@@ -1188,7 +1820,7 @@ const AI_TOOLS = [
 					editing: Boolean(st.editing),
 					currentPage: st.pageIndex + 1,
 					pageCount: st.doc.pageCount,
-					pages: (st.doc.pages || []).map((p, i) => ({ page: i + 1, width: p.width, height: p.height })),
+					pages: summarizePageSizes(st.doc),
 					availableFonts: await ctx.listAvailableFonts(40),
 					selectedObjects: ctx.getSelectedObjects(),
 					hasHeaderFooter: Boolean(st.lastHeaderFooterResult?.rules?.length),
@@ -1200,7 +1832,7 @@ const AI_TOOLS = [
 	{
 		name: "read_pages_text",
 		label: () => "读取文本",
-		description: "按页码范围读取文档纯文本。",
+		description: "按页码范围读取文档纯文本；超长结果会自动缓存，可用read_content分段续读或检索。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -1213,31 +1845,162 @@ const AI_TOOLS = [
 			const start = clampPage(args.startPage, st.doc.pageCount, 1);
 			const end = Math.max(start, Math.min(st.doc.pageCount, clampPage(args.endPage, st.doc.pageCount, start)));
 			const count = end - start + 1;
-			const perPageLimit = count === 1 ? READ_PAGES_CHAR_BUDGET : Math.max(2400, Math.floor(READ_PAGES_CHAR_BUDGET / count));
-			const pages = [];
-			let remaining = READ_PAGES_CHAR_BUDGET;
-			let truncated = false;
-			let nextPage = 0;
 			const rawBatch = await ctx.callWASM("ofdgoPagesText", start - 1, end - 1, true);
 			const pageTexts = Array.isArray(rawBatch) ? rawBatch : [String(rawBatch || "")];
+			if (count === 1) {
+				const text = String(pageTexts[0] ?? "");
+				return {
+					detail: `第${start}页`,
+					result: { totalPages: st.doc.pageCount, truncated: false, pages: [{ page: start, text }] },
+				};
+			}
+			const budget = ctx.getBudget?.() || computeModelBudget(null);
+			const collectLimit = Math.min(MULTI_PAGE_COLLECT_CHAR_LIMIT, Math.max(64000, budget.stepToolTokens * 4));
+			const pages = [];
+			let collected = 0;
+			let truncated = false;
+			let nextPage = 0;
 			for (let idx = 0; idx < count; idx++) {
 				const p = start + idx;
-				if (remaining <= 0) {
+				const text = String(pageTexts[idx] ?? "");
+				if (pages.length > 0 && collected + text.length > collectLimit) {
 					truncated = true;
 					nextPage = p;
 					break;
 				}
-				const raw = String(pageTexts[idx] ?? "");
-				const limit = Math.min(perPageLimit, Math.max(0, remaining));
-				const text = raw.slice(0, limit);
-				if (raw.length > text.length) truncated = true;
-				remaining -= text.length;
 				pages.push({ page: p, text });
+				collected += text.length;
 			}
 			const readEnd = pages.length ? pages[pages.length - 1].page : start;
 			return {
 				detail: start === readEnd ? `第${start}页` : `第${start}-${readEnd}页`,
 				result: { totalPages: st.doc.pageCount, truncated, ...(nextPage ? { nextPage } : {}), pages },
+			};
+		},
+	},
+	{
+		name: "read_content",
+		label: a => a?.query ? "检索缓存" : "读取缓存",
+		description: "按contentId无损分段续读或检索已缓存的大文本（含超长用户输入、被截断的工具输出或已折叠的历史工具结果）。支持按offset/limit续读，或按query关键词/正则直接定位命中片段与精确offset。",
+		parameters: {
+			type: "object",
+			properties: {
+				id: { type: "string", description: "缓存ID（如input_1、out_1、fold_1）" },
+				offset: { type: "integer", description: "起始字符偏移（0基），默认0" },
+				limit: { type: "integer", description: "期望读取字符数上限，受当前模型单次安全预算自动限制" },
+				query: { type: "string", description: "可选关键词或正则；传入后直接返回命中上下文与精确offset" },
+				regex: { type: "boolean", description: "query是否按正则解析，默认false" },
+				caseSensitive: { type: "boolean", description: "query是否区分大小写，默认false" },
+				maxMatches: { type: "integer", description: "检索最多返回命中数，默认20，最大40" },
+			},
+			required: ["id"],
+		},
+		async run(ctx, args) {
+			const id = String(args.id || "").trim();
+			if (!id) throw new Error("缺少缓存ID");
+			const entry = ctx.readContent?.(id);
+			if (!entry) throw new Error(`未找到缓存内容：${id}（可能已过期或清空）`);
+			const budget = ctx.getBudget?.() || computeModelBudget(null);
+			const maxTokens = Math.max(512, budget.singleToolTokens - 200);
+			const text = entry.text;
+			const total = entry.totalChars;
+			const start = safeCharBoundary(text, Math.max(0, Math.min(total, Math.trunc(Number(args.offset) || 0))));
+			const query = String(args.query || "");
+			if (query) {
+				const maxMatches = Math.max(1, Math.min(40, Math.trunc(Number(args.maxMatches) || 20)));
+				const caseSensitive = Boolean(args.caseSensitive);
+				const matches = [];
+				let usedTokens = 0;
+				let hasMoreMatches = false;
+				let nextSearchOffset = 0;
+				const pushMatch = (idx, len) => {
+					const winStart = safeCharBoundary(text, Math.max(0, idx - 120));
+					const winEnd = safeCharBoundary(text, Math.min(total, idx + Math.min(len, 400) + 120));
+					const snippet = text.slice(winStart, winEnd);
+					const cost = estimateTokens(snippet) + 24;
+					if (matches.length > 0 && (matches.length >= maxMatches || usedTokens + cost > maxTokens)) {
+						hasMoreMatches = true;
+						nextSearchOffset = idx;
+						return false;
+					}
+					matches.push({ offset: idx, matchLength: len, snippet });
+					usedTokens += cost;
+					return true;
+				};
+				if (args.regex) {
+					let re;
+					try { re = new RegExp(query, caseSensitive ? "g" : "gi"); } catch (err) { throw new Error(`无效正则：${err.message || err}`); }
+					re.lastIndex = start;
+					let m;
+					while ((m = re.exec(text)) !== null) {
+						if (!pushMatch(m.index, m[0].length)) break;
+						if (m[0].length === 0) re.lastIndex++;
+					}
+				} else {
+					const haystack = caseSensitive ? text : text.toLowerCase();
+					const needle = caseSensitive ? query : query.toLowerCase();
+					let pos = start;
+					while (pos < total) {
+						const idx = haystack.indexOf(needle, pos);
+						if (idx < 0) break;
+						if (!pushMatch(idx, needle.length)) break;
+						pos = idx + Math.max(1, needle.length);
+					}
+				}
+				return {
+					detail: `共${matches.length}处`,
+					passthrough: true,
+					result: {
+						contentId: entry.id,
+						source: entry.source,
+						totalChars: total,
+						query,
+						matchCount: matches.length,
+						hasMoreMatches,
+						...(nextSearchOffset ? { nextSearchOffset } : {}),
+						matches,
+					},
+				};
+			}
+			if (start >= total) {
+				return {
+					detail: "已读完",
+					passthrough: true,
+					result: {
+						contentId: entry.id,
+						source: entry.source,
+						totalChars: total,
+						returnedRange: [total, total],
+						nextOffset: total,
+						remainingChars: 0,
+						hasMore: false,
+						content: "",
+					},
+				};
+			}
+			let end = sliceEndByTokens(text, start, maxTokens);
+			const reqLimit = parsePositiveInt(args.limit);
+			if (reqLimit > 0) {
+				const capped = safeCharBoundary(text, Math.min(total, start + Math.max(200, reqLimit)));
+				if (capped < end) end = capped;
+			}
+			if (end <= start) {
+				const code = text.charCodeAt(start);
+				end = Math.min(total, start + (code >= 0xD800 && code <= 0xDBFF ? 2 : 1));
+			}
+			return {
+				detail: `共${end - start}字`,
+				passthrough: true,
+				result: {
+					contentId: entry.id,
+					source: entry.source,
+					totalChars: total,
+					returnedRange: [start, end],
+					nextOffset: end,
+					remainingChars: Math.max(0, total - end),
+					hasMore: end < total,
+					content: text.slice(start, end),
+				},
 			};
 		},
 	},
@@ -1553,13 +2316,13 @@ const AI_TOOLS = [
 	},
 	{
 		name: "manage_invoice",
-		label: a => ({ create: "新建发票", patch: "修改发票", set: "更新发票", generate: "生成票面", sync: "同步票面" }[a?.action] || "编辑发票"),
-		description: "创建或原地编辑OFD结构化电子发票并同步票面：create新建电子发票（默认同步生成票面页）；set按规范字段原地更新已有发票并同步票面；patch按原始XML节点路径精准修补叶节点；generate为已有结构化发票生成标准票面页；sync将结构化发票数据同步回已绑定票面文字。修改前请先调get_invoices查看现有发票字段与明细。",
+		label: a => ({ create: "新建发票", patch: "修改发票", set: "更新发票", bind: "绑定票面", generate: "生成票面", sync: "同步票面" }[a?.action] || "编辑发票"),
+		description: "创建或原地编辑OFD结构化电子发票并同步票面：create新建发票（默认同步生成票面页）；set按规范字段原地更新并同步票面；patch按facts的nodePath精准修补叶节点；bind设置或自动匹配票面文字图元绑定；generate生成标准票面页；sync将发票数据同步回已绑定票面。修改前先调get_invoices查看字段与现有绑定；若无票面绑定或同步提示缺少绑定，可先用list_page_objects定位对应页文字objectID，再在set/patch中同时传入bindings或先调bind绑定后同步（也可传synchronize:false仅改结构化数据）。",
 		parameters: {
 			type: "object",
 			properties: {
-				action: { type: "string", enum: ["create", "set", "patch", "generate", "sync"], description: "发票操作类型" },
-				invoiceIndex: { type: "integer", description: "目标发票序号（1基，默认1；用于set/patch/generate/sync）" },
+				action: { type: "string", enum: ["create", "set", "patch", "bind", "generate", "sync"], description: "发票操作类型" },
+				invoiceIndex: { type: "integer", description: "目标发票序号（1基，默认1；用于set/patch/bind/generate/sync）" },
 				kind: { type: "string", description: "create可选票种（默认einv）" },
 				standard: { type: "string", description: "create可选标准（默认e-invoice）" },
 				version: { type: "string", description: "create可选版本（默认0.3）" },
@@ -1601,7 +2364,7 @@ const AI_TOOLS = [
 				},
 				changes: {
 					type: "array",
-					description: "patch操作专用：按fact的source.nodePath原地修补叶节点",
+					description: "patch操作专用：按fact的nodePath原地修补叶节点",
 					items: {
 						type: "object",
 						properties: {
@@ -1613,6 +2376,22 @@ const AI_TOOLS = [
 						required: ["nodePath"],
 					},
 				},
+				bindings: {
+					type: "array",
+					description: "票面文字图元绑定（用于bind，或在set/patch中一并绑定并同步票面）",
+					items: {
+						type: "object",
+						properties: {
+							field: { type: "string", description: "字段键名（如buyer.name/seller.name/number/date/totalAmount/items.name/facts.0）" },
+							item: { type: "integer", description: "明细行0基序号（主表字段省略）" },
+							page: { type: "integer", description: "目标页码（1基）" },
+							objectID: { type: "string", description: "页面文字对象ID" },
+						},
+						required: ["field", "page", "objectID"],
+					},
+				},
+				autoMatch: { type: "boolean", description: "按双向唯一原则自动匹配未绑定票面图元（用于bind，或在set/patch时辅助绑定）" },
+				replaceBindings: { type: "boolean", description: "bind专用：是否覆盖现有全部绑定（默认false合并）" },
 				synchronize: { type: "boolean", description: "set/patch后是否自动同步票面绑定文字，默认true" },
 				generatePage: { type: "boolean", description: "create时是否同时生成发票信息页，默认true" },
 				font: { type: "string", description: "create/generate票面使用的字体名" },
@@ -1697,18 +2476,38 @@ const AI_TOOLS = [
 			const invoices = Array.isArray(listed?.report?.invoices) ? listed.report.invoices : [];
 			if (!invoices.length) throw new Error("当前文档不包含结构化电子发票");
 			const targetPos = Math.max(0, Math.min(invoices.length - 1, (Math.trunc(Number(args.invoiceIndex) || 1)) - 1));
-			const targetInv = invoices[targetPos];
-			const source = Array.isArray(targetInv?.sources) && targetInv.sources.length ? targetInv.sources[0] : null;
-			if (!source?.kind) throw new Error("无法定位电子发票来源");
-			let sourceIndex = 0;
-			for (let i = 0; i < targetPos; i++) {
-				const s = invoices[i]?.sources?.[0];
-				if (s && s.kind === source.kind && s.id === source.id && s.fileLoc === source.fileLoc) sourceIndex++;
-			}
+			const resolved = resolveInvoiceTarget(invoices, targetPos);
+			if (!resolved) throw new Error("无法定位电子发票来源");
+			const { invoice: targetInv, source, sourceIndex } = resolved;
 			const detail = await ctx.callWASM("ofdgoInvoice", JSON.stringify({ ...scope, source, index: sourceIndex }));
 			const digest = String(detail?.digest || "");
 			if (!digest) throw new Error("读取电子发票摘要失败");
-			const req = { ...scope, operation: act, source, index: sourceIndex, digest };
+			const buildNextBindings = async (replace = false) => {
+				let next = replace ? [] : (Array.isArray(detail?.bindings) ? detail.bindings : []);
+				if (args.autoMatch) {
+					const matched = await ctx.callWASM("ofdgoMatchInvoiceBindings", JSON.stringify({ ...scope, source, index: sourceIndex }));
+					if (Array.isArray(matched?.bindings) && matched.bindings.length) {
+						next = mergeInvoiceBindings(next, matched.bindings, false);
+					}
+				}
+				if (Array.isArray(args.bindings) && args.bindings.length) {
+					next = mergeInvoiceBindings(next, normalizeInvoiceBindings(args.bindings, st.doc?.pageCount || 1), true);
+				}
+				return next;
+			};
+			if (act === "bind") {
+				if (!args.autoMatch && !Array.isArray(args.bindings)) throw new Error("缺少bindings绑定项或autoMatch参数");
+				const nextBindings = await buildNextBindings(Boolean(args.replaceBindings));
+				const req = { ...scope, operation: "bindings", source, index: sourceIndex, digest, bindings: nextBindings };
+				const ok = await ctx.changeDocument("ofdgoChangeInvoice", JSON.stringify(req));
+				if (!ok) throw new Error("设置发票票面绑定失败");
+				return {
+					detail: `共${nextBindings.length}项`,
+					result: { ok: true, bindingsCount: nextBindings.length, bindings: nextBindings.slice(0, 40).map(formatInvoiceBinding) },
+				};
+			}
+			const hasInlineBindings = Boolean(args.autoMatch || (Array.isArray(args.bindings) && args.bindings.length));
+			let req = { ...scope, operation: act, source, index: sourceIndex, digest };
 			if (act === "set") {
 				const base = detail?.invoice && typeof detail.invoice === "object" ? { ...detail.invoice } : { ...targetInv };
 				for (const k of ["number", "code", "date", "currency", "amount", "taxAmount", "totalAmount", "remarks"]) {
@@ -1717,19 +2516,54 @@ const AI_TOOLS = [
 				if (args.buyer) base.buyer = buildParty(base.buyer, args.buyer);
 				if (args.seller) base.seller = buildParty(base.seller, args.seller);
 				if (Array.isArray(args.items)) base.items = buildItems(args.items);
-				req.invoice = base;
-				req.synchronize = args.synchronize !== false;
+				const synchronize = args.synchronize !== false;
+				if (hasInlineBindings) {
+					const nextBindings = await buildNextBindings(false);
+					req = {
+						...scope,
+						operation: "batch",
+						source,
+						index: sourceIndex,
+						digest,
+						synchronize,
+						operations: [
+							{ operation: "bindings", bindings: nextBindings },
+							{ operation: "set", invoice: base },
+						],
+					};
+				} else {
+					req.invoice = base;
+					req.synchronize = synchronize;
+				}
 			} else if (act === "patch") {
 				const rawChanges = Array.isArray(args.changes) ? args.changes : [];
 				if (!rawChanges.length) throw new Error("缺少patch修改项changes");
-				req.changes = rawChanges.map(ch => ({
+				const changes = rawChanges.map(ch => ({
 					source: { nodePath: String(ch.nodePath || "") },
 					value: ch.value !== undefined ? String(ch.value) : "",
 					nil: Boolean(ch.nil),
 					delete: Boolean(ch.delete),
 					revision: digest,
 				}));
-				req.synchronize = args.synchronize !== false;
+				const synchronize = args.synchronize !== false;
+				if (hasInlineBindings) {
+					const nextBindings = await buildNextBindings(false);
+					req = {
+						...scope,
+						operation: "batch",
+						source,
+						index: sourceIndex,
+						digest,
+						synchronize,
+						operations: [
+							{ operation: "bindings", bindings: nextBindings },
+							{ operation: "patch", changes },
+						],
+					};
+				} else {
+					req.changes = changes;
+					req.synchronize = synchronize;
+				}
 			} else if (act === "generate") {
 				const { layout, fontData } = await prepareLayoutAndFont();
 				req.layout = layout;
@@ -1754,20 +2588,50 @@ const AI_TOOLS = [
 		parameters: { type: "object", properties: {} },
 		async run(ctx) {
 			const st = ctx.requireDoc();
-			const tree = serializeOutlines(st.doc.outlines || []);
-			return { detail: `共${tree.length}项`, result: { outlines: tree } };
+			const state = { count: 0, truncated: false };
+			const tree = serializeOutlines(st.doc.outlines || [], 0, state);
+			return { detail: `共${state.count}项`, result: { outlines: tree, totalNodes: state.count, ...(state.truncated ? { truncated: true } : {}) } };
 		},
 	},
 	{
 		name: "get_invoices",
 		label: () => "读取发票",
-		description: "读取OFD内嵌电子发票全部结构化字段与明细。",
-		parameters: { type: "object", properties: {} },
-		async run(ctx) {
-			ctx.requireDoc();
+		description: "读取OFD内嵌电子发票的结构化字段、票面绑定、编辑能力与分页明细；需修改非规范叶节点时可传includeFacts:true分页读取原始facts节点路径。",
+		parameters: {
+			type: "object",
+			properties: {
+				invoiceIndex: { type: "integer", description: "可选目标发票序号（1基，省略返回全部发票）" },
+				itemsOffset: { type: "integer", description: "明细行分页起始偏移，默认0" },
+				itemsLimit: { type: "integer", description: "每张发票返回明细条数上限，默认20，最大50" },
+				includeFacts: { type: "boolean", description: "是否返回原始XML facts及nodePath，默认false" },
+				factsOffset: { type: "integer", description: "facts分页起始偏移，默认0" },
+				factsLimit: { type: "integer", description: "facts返回条数上限，默认40，最大100" },
+			},
+		},
+		async run(ctx, args) {
+			const st = ctx.requireDoc();
 			const data = await ctx.callWASM("ofdgoInvoices");
 			const list = Array.isArray(data?.report?.invoices) ? data.report.invoices : [];
-			return { detail: `共${list.length}项`, result: { count: list.length, invoices: list, issues: data?.report?.issues || [] } };
+			const scope = {
+				documentIndex: st.doc?.documentIndex || 0,
+				version: st.doc?.documentVersion || "",
+				...(st.editing && st.editorInfo?.revision !== undefined ? { revision: st.editorInfo.revision } : {}),
+			};
+			const targetIdx = parseFiniteInt(args?.invoiceIndex, NaN);
+			const positions = Number.isFinite(targetIdx) && list.length
+				? [Math.max(0, Math.min(list.length - 1, targetIdx - 1))]
+				: list.map((_, i) => i);
+			const invoices = [];
+			for (const pos of positions) {
+				const resolved = resolveInvoiceTarget(list, pos);
+				let detail = null;
+				if (resolved) {
+					detail = await ctx.callWASM("ofdgoInvoice", JSON.stringify({ ...scope, source: resolved.source, index: resolved.sourceIndex })).catch(() => null);
+				}
+				invoices.push(summarizeInvoice(list[pos], pos + 1, detail, args || {}));
+			}
+			const issues = Array.isArray(data?.report?.issues) ? data.report.issues.slice(0, 20).map(is => ({ code: is.code, message: is.message, ...(is.field ? { field: is.field } : {}) })) : [];
+			return { detail: `共${list.length}项`, result: { count: list.length, invoices, ...(issues.length ? { issues } : {}) } };
 		},
 	},
 	{
@@ -2373,6 +3237,16 @@ const AI_TOOLS = [
 				}
 			}
 			if (!ok) throw new Error("排版写入失败");
+			const addedFonts = ctx.getState().lastAddedFonts;
+			if (addedFonts && typeof addedFonts === "object" && ctx.rememberEmbeddedFont) {
+				if (addedFonts.__base__ && baseFont.choiceKey) {
+					ctx.rememberEmbeddedFont(baseFont.choiceKey, addedFonts.__base__, baseFont.name);
+				}
+				for (const entry of binder.entries()) {
+					const fid = addedFonts[entry.key];
+					if (fid && entry.choiceKey) ctx.rememberEmbeddedFont(entry.choiceKey, fid, entry.name);
+				}
+			}
 			if (spec.headerFooter) {
 				const curState = ctx.getState();
 				const existingRules = Array.isArray(curState.lastHeaderFooterResult?.rules) ? curState.lastHeaderFooterResult.rules : [];
@@ -3660,10 +4534,11 @@ const AI_TOOLS = [
 
 const TOOL_MAP = new Map(AI_TOOLS.map(t => [t.name, t]));
 
+const ACTIVE_TOOL_SCHEMAS_VISION = AI_TOOLS.map(({ name, description, parameters }) => ({ name, description, parameters }));
+const ACTIVE_TOOL_SCHEMAS_TEXT = AI_TOOLS.filter(t => !t.visionOnly).map(({ name, description, parameters }) => ({ name, description, parameters }));
+
 function getActiveToolSchemas(visionEnabled) {
-	return AI_TOOLS
-		.filter(t => !t.visionOnly || visionEnabled)
-		.map(({ name, description, parameters }) => ({ name, description, parameters }));
+	return visionEnabled ? ACTIVE_TOOL_SCHEMAS_VISION : ACTIVE_TOOL_SCHEMAS_TEXT;
 }
 
 function formatToolLabel(name, args) {
@@ -3726,6 +4601,55 @@ function saveCachedModels(map, validNames) {
 			if (Array.isArray(list) && list.length) out[name] = list;
 		}
 		localStorage.setItem(MODELS_KEY, JSON.stringify(out));
+	} catch {}
+}
+
+function loadCachedModelLimits() {
+	const map = new Map();
+	try {
+		const raw = localStorage.getItem(MODEL_LIMITS_KEY);
+		if (raw) {
+			const parsed = JSON.parse(raw);
+			if (parsed && typeof parsed === "object") {
+				for (const [name, entries] of Object.entries(parsed)) {
+					if (!entries || typeof entries !== "object") continue;
+					const inner = new Map();
+					for (const [modelId, lim] of Object.entries(entries)) {
+						if (!modelId || !lim || typeof lim !== "object") continue;
+						const inputLimit = parsePositiveInt(lim.inputLimit);
+						const totalContext = parsePositiveInt(lim.totalContext);
+						const outputLimit = parsePositiveInt(lim.outputLimit);
+						if (inputLimit || totalContext || outputLimit) {
+							inner.set(modelId, { inputLimit, totalContext, outputLimit });
+						}
+					}
+					if (inner.size) map.set(name, inner);
+				}
+			}
+		}
+	} catch {}
+	return map;
+}
+
+function saveCachedModelLimits(map, validNames) {
+	try {
+		const out = {};
+		const allow = validNames ? new Set(validNames) : null;
+		for (const [name, inner] of map.entries()) {
+			if (allow && !allow.has(name)) continue;
+			if (!(inner instanceof Map) || !inner.size) continue;
+			const obj = {};
+			for (const [modelId, lim] of inner.entries()) {
+				const inputLimit = parsePositiveInt(lim?.inputLimit);
+				const totalContext = parsePositiveInt(lim?.totalContext);
+				const outputLimit = parsePositiveInt(lim?.outputLimit);
+				if (inputLimit || totalContext || outputLimit) {
+					obj[modelId] = { inputLimit, totalContext, outputLimit };
+				}
+			}
+			if (Object.keys(obj).length) out[name] = obj;
+		}
+		localStorage.setItem(MODEL_LIMITS_KEY, JSON.stringify(out));
 	} catch {}
 }
 
@@ -3930,13 +4854,20 @@ async function fetchAIModels(protocol, profile, signal) {
 		if (!resp.ok) throw new Error(parseAPIError(resp.body, resp.status));
 		const data = JSON.parse(resp.body || "{}");
 		const list = Array.isArray(data.models) ? data.models : [];
-		const candidates = list
+		const allCandidates = list
 			.filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
 			.map(m => ({
 				name: String(m.name || "").replace(/^models\//, ""),
 				canCount: m.supportedGenerationMethods.includes("countTokens"),
+				limits: extractModelLimits("gemini", m),
 			}))
 			.filter(m => m.name && !GEMINI_NON_CHAT_RE.test(m.name));
+		const candidates = [];
+		let filteredCount = 0;
+		for (const item of allCandidates) {
+			if (isModelContextAllowed(item.limits)) candidates.push(item);
+			else filteredCount++;
+		}
 		const probeHeaders = buildProtocolHeaders(protocol, key, true);
 		const keep = new Array(candidates.length).fill(true);
 		let cursor = 0;
@@ -3949,8 +4880,15 @@ async function fetchAIModels(protocol, profile, signal) {
 				keep[idx] = await probeGeminiModelAvailable(ep, probeHeaders, item.name, signal);
 			}
 		}));
-		const filtered = candidates.filter((_, idx) => keep[idx]).map(item => item.name);
-		return filtered.length ? filtered : candidates.map(item => item.name);
+		const probed = candidates.filter((_, idx) => keep[idx]);
+		const finalList = probed.length ? probed : candidates;
+		const limits = new Map();
+		for (const item of finalList) {
+			if (item.limits.inputLimit || item.limits.totalContext || item.limits.outputLimit) {
+				limits.set(item.name, item.limits);
+			}
+		}
+		return { models: finalList.map(item => item.name), limits, filteredCount };
 	}
 	let resp = await aiFetch({
 		url: `${ep}/models`,
@@ -3968,7 +4906,21 @@ async function fetchAIModels(protocol, profile, signal) {
 	if (!resp.ok) throw new Error(parseAPIError(resp.body, resp.status));
 	const data = JSON.parse(resp.body || "{}");
 	const items = Array.isArray(data.data) ? data.data : [];
-	return items.map(m => String(m.id || "")).filter(Boolean);
+	const models = [];
+	const limits = new Map();
+	let filteredCount = 0;
+	for (const m of items) {
+		const id = String(m?.id || "").trim();
+		if (!id) continue;
+		const lim = extractModelLimits(protocol, m);
+		if (!isModelContextAllowed(lim)) {
+			filteredCount++;
+			continue;
+		}
+		models.push(id);
+		if (lim.inputLimit || lim.totalContext || lim.outputLimit) limits.set(id, lim);
+	}
+	return { models, limits, filteredCount };
 }
 
 async function testAIConnection(protocol, profile, signal) {
@@ -4031,12 +4983,27 @@ async function completeSimpleText(protocol, profile, prompt, signal) {
 		.trim();
 }
 
+const toolsSchemaCache = new WeakMap();
+
+function getCachedToolSchemas(tools) {
+	if (!Array.isArray(tools)) return { openai: [], anthropic: [], gemini: [], tokens: 0 };
+	let cached = toolsSchemaCache.get(tools);
+	if (!cached) {
+		const openai = tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters }));
+		const anthropic = tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters }));
+		cached = { openai, anthropic, gemini: openai, tokens: estimatePayloadTokens(tools) };
+		toolsSchemaCache.set(tools, cached);
+	}
+	return cached;
+}
+
 async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayload, onDelta, signal) {
 	const { ep, key, model } = validateProfile(profile, true);
+	const toolSchemas = getCachedToolSchemas(tools);
 	const body = {
 		model,
 		stream: true,
-		tools: tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })),
+		tools: toolSchemas.gemini,
 		input: inputPayload,
 	};
 	if (session.geminiInteractionId) body.previous_interaction_id = session.geminiInteractionId;
@@ -4179,23 +5146,25 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 	const reqEnd = performance.now();
 	const hadInteraction = Boolean(session.geminiInteractionId);
 	if (interactionId) session.geminiInteractionId = interactionId;
-	const addedInTok = estimatePayloadTokens(inputPayload) + (hadInteraction ? 0 : estimateTokens(systemPrompt) + estimatePayloadTokens(tools));
+	const addedInTok = estimatePayloadTokens(inputPayload) + (hadInteraction ? 0 : estimateTokens(systemPrompt) + toolSchemas.tokens);
 	const stepOutEst = estimateTokens(text) + estimateTokens(thinking) + estimatePayloadTokens(toolCalls);
 	const estInTok = Math.round((session.geminiEstTokens || 0) + addedInTok);
-	session.geminiEstTokens = estInTok + Math.round(outputTokens > 0 ? outputTokens : stepOutEst);
+	const serverInputTokens = inputTokens;
+	const realInTok = serverInputTokens > 0 ? serverInputTokens : estInTok;
+	session.geminiEstTokens = realInTok + Math.round(outputTokens > 0 ? outputTokens : stepOutEst);
 	if (!inputTokens && estInTok > 0) inputTokens = estInTok;
-	session.estimatedChars += estimatePayloadChars(inputPayload) + text.length + thinking.length + JSON.stringify(toolCalls).length;
-	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
+	return { text, thinking, toolCalls, inputTokens, serverInputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
 }
 
 async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, signal) {
 	const { ep, key, model } = validateProfile(profile, true);
+	const toolSchemas = getCachedToolSchemas(tools);
 	const body = {
 		model,
 		stream: true,
 		store: false,
 		instructions: systemPrompt,
-		tools: tools.map(t => ({ type: "function", name: t.name, description: t.description, parameters: t.parameters })),
+		tools: toolSchemas.openai,
 		input: session.openaiInput,
 	};
 	const reqStart = performance.now();
@@ -4300,21 +5269,23 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 		throw err;
 	}
 	const reqEnd = performance.now();
+	const serverInputTokens = inputTokens;
 	if (!inputTokens) {
-		inputTokens = Math.round(estimateTokens(systemPrompt) + estimatePayloadTokens(tools) + estimatePayloadTokens(session.openaiInput));
+		inputTokens = Math.round(estimateTokens(systemPrompt) + toolSchemas.tokens + estimatePayloadTokens(session.openaiInput));
 	}
 	for (const item of completedItems) session.openaiInput.push(item);
-	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
+	return { text, thinking, toolCalls, inputTokens, serverInputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
 }
 
-async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelta, signal) {
+async function streamTurnAnthropic(profile, systemPrompt, tools, session, budget, onDelta, signal) {
 	const { ep, key, model } = validateProfile(profile, true);
+	const toolSchemas = getCachedToolSchemas(tools);
 	const body = {
 		model,
-		max_tokens: ANTHROPIC_MAX_TOKENS,
+		max_tokens: budget?.requestMaxOutput || DEFAULT_OUTPUT_TOKENS,
 		stream: true,
 		system: systemPrompt,
-		tools: tools.map(t => ({ name: t.name, description: t.description, input_schema: t.parameters })),
+		tools: toolSchemas.anthropic,
 		messages: session.anthropicMessages,
 	};
 	const reqStart = performance.now();
@@ -4407,9 +5378,10 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 		throw err;
 	}
 	const reqEnd = performance.now();
-	let inputTokens = baseIn + cacheReadIn + cacheCreateIn;
+	const serverInputTokens = baseIn + cacheReadIn + cacheCreateIn;
+	let inputTokens = serverInputTokens;
 	if (!inputTokens) {
-		inputTokens = Math.round(estimateTokens(systemPrompt) + estimatePayloadTokens(tools) + estimatePayloadTokens(session.anthropicMessages));
+		inputTokens = Math.round(estimateTokens(systemPrompt) + toolSchemas.tokens + estimatePayloadTokens(session.anthropicMessages));
 	}
 	const assistantContent = [];
 	for (const idx of [...blocks.keys()].sort((a, b) => a - b)) {
@@ -4435,7 +5407,7 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, onDelt
 	if (assistantContent.length) {
 		session.anthropicMessages.push({ role: "assistant", content: assistantContent });
 	}
-	return { text, thinking, toolCalls, inputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
+	return { text, thinking, toolCalls, inputTokens, serverInputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
 }
 
 function isRealUserTurnItem(item) {
@@ -4670,11 +5642,30 @@ function downgradeOpenAIToolOutputImages(session) {
 	return changed;
 }
 
-function pruneSession(session) {
+function invalidateItemMetrics(item) {
+	if (!item || typeof item !== "object") return;
+	if (Object.prototype.hasOwnProperty.call(item, "_tokens")) item._tokens = -1;
+}
+
+function setHiddenMetric(item, key, value) {
+	if (!item || typeof item !== "object") return;
+	if (Object.prototype.hasOwnProperty.call(item, key)) {
+		item[key] = value;
+	} else {
+		Object.defineProperty(item, key, { value, enumerable: false, writable: true, configurable: true });
+	}
+}
+
+function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TURNS, keepInTurnTools = KEEP_IN_TURN_FULL_TOOLS } = {}) {
+	const store = session?.contentStore || null;
+	const foldLimit = Math.max(400, budget?.foldToolTokens || 1000);
+	const needsFold = text => typeof text === "string" && estimateTokens(text) > foldLimit;
 	const oa = session.openaiInput;
 	const oaUserIdx = findUserTurnIndices(oa);
 	const oaImageCutoff = oaUserIdx.length > 1 ? oaUserIdx[oaUserIdx.length - 1] : 0;
-	const oaToolCutoff = oaUserIdx.length > KEEP_RECENT_TURNS ? oaUserIdx[oaUserIdx.length - KEEP_RECENT_TURNS] : 0;
+	const oaToolCutoff = keepRecentTurns <= 0
+		? oaImageCutoff
+		: (oaUserIdx.length > keepRecentTurns ? oaUserIdx[oaUserIdx.length - keepRecentTurns] : 0);
 	const oaCurImages = [];
 	const oaCurTurnTools = [];
 	for (let i = 0; i < oa.length; i++) {
@@ -4683,6 +5674,7 @@ function pruneSession(session) {
 		if (item.role === "user" && Array.isArray(item.content) && item.content.some(p => p?.type === "input_image")) {
 			if (i < oaImageCutoff) {
 				item.content = item.content.map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
+				invalidateItemMetrics(item);
 			} else if (!isRealUserTurnItem(item)) {
 				oaCurImages.push({ field: "content", item });
 			}
@@ -4692,40 +5684,48 @@ function pruneSession(session) {
 				if (item.output.some(p => p?.type === "input_image")) {
 					if (i < oaImageCutoff) {
 						item.output = item.output.map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
+						invalidateItemMetrics(item);
 					} else {
 						oaCurImages.push({ field: "output", item });
 					}
 				}
-				if (i < oaToolCutoff && item.output.some(p => p?.type === "input_text" && typeof p.text === "string" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
-					item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+				if (i < oaToolCutoff && item.output.some(p => p?.type === "input_text" && needsFold(p.text))) {
+					item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: foldToolTextForHistory(p.text, budget, store) } : p);
+					invalidateItemMetrics(item);
 				} else if (i >= oaImageCutoff) {
 					oaCurTurnTools.push(item);
 				}
-			} else if (i < oaToolCutoff && typeof item.output === "string" && item.output.length > TOOL_FOLD_CHAR_LIMIT) {
-				item.output = AI_PROMPTS.foldLongText(item.output);
+			} else if (i < oaToolCutoff && needsFold(item.output)) {
+				item.output = foldToolTextForHistory(item.output, budget, store);
+				invalidateItemMetrics(item);
 			} else if (i >= oaImageCutoff) {
 				oaCurTurnTools.push(item);
 			}
 		}
 	}
-	for (let i = 0; i < oaCurTurnTools.length - KEEP_IN_TURN_FULL_TOOLS; i++) {
+	for (let i = 0; i < oaCurTurnTools.length - keepInTurnTools; i++) {
 		const item = oaCurTurnTools[i];
 		if (Array.isArray(item.output)) {
-			if (item.output.some(p => p?.type === "input_text" && typeof p.text === "string" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
-				item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+			if (item.output.some(p => p?.type === "input_text" && needsFold(p.text))) {
+				item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: foldToolTextForHistory(p.text, budget, store) } : p);
+				invalidateItemMetrics(item);
 			}
-		} else if (typeof item.output === "string" && item.output.length > TOOL_FOLD_CHAR_LIMIT) {
-			item.output = AI_PROMPTS.foldLongText(item.output);
+		} else if (needsFold(item.output)) {
+			item.output = foldToolTextForHistory(item.output, budget, store);
+			invalidateItemMetrics(item);
 		}
 	}
 	for (let i = 0; i < oaCurImages.length - MAX_IN_TURN_IMAGES; i++) {
 		const entry = oaCurImages[i];
 		entry.item[entry.field] = entry.item[entry.field].map(p => p?.type === "input_image" ? { type: "input_text", text: AI_PROMPTS.omittedImage } : p);
+		invalidateItemMetrics(entry.item);
 	}
 	const an = session.anthropicMessages;
 	const anUserIdx = findUserTurnIndices(an);
 	const anImageCutoff = anUserIdx.length > 1 ? anUserIdx[anUserIdx.length - 1] : 0;
-	const anToolCutoff = anUserIdx.length > KEEP_RECENT_TURNS ? anUserIdx[anUserIdx.length - KEEP_RECENT_TURNS] : 0;
+	const anToolCutoff = keepRecentTurns <= 0
+		? anImageCutoff
+		: (anUserIdx.length > keepRecentTurns ? anUserIdx[anUserIdx.length - keepRecentTurns] : 0);
 	const anCurImageBlocks = [];
 	const anCurTurnToolBlocks = [];
 	for (let i = 0; i < an.length; i++) {
@@ -4733,72 +5733,68 @@ function pruneSession(session) {
 		if (!msg || !Array.isArray(msg.content)) continue;
 		if (i < anImageCutoff && msg.role === "user" && msg.content.some(p => p?.type === "image")) {
 			msg.content = msg.content.map(p => p?.type === "image" ? { type: "text", text: AI_PROMPTS.omittedImage } : p);
+			invalidateItemMetrics(msg);
 		}
 		for (const block of msg.content) {
 			if (!block || block.type !== "tool_result" || !Array.isArray(block.content)) continue;
 			if (block.content.some(p => p?.type === "image")) {
 				if (i < anImageCutoff) {
 					block.content = block.content.map(p => p?.type === "image" ? { type: "text", text: AI_PROMPTS.omittedImage } : p);
+					invalidateItemMetrics(msg);
+					invalidateItemMetrics(block);
 				} else {
-					anCurImageBlocks.push(block);
+					anCurImageBlocks.push({ msg, block });
 				}
 			}
-			if (i < anToolCutoff && block.content.some(p => p?.type === "text" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
-				block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+			if (i < anToolCutoff && block.content.some(p => p?.type === "text" && needsFold(p.text))) {
+				block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: foldToolTextForHistory(p.text, budget, store) } : p);
+				invalidateItemMetrics(msg);
+				invalidateItemMetrics(block);
 			} else if (i >= anImageCutoff) {
-				anCurTurnToolBlocks.push(block);
+				anCurTurnToolBlocks.push({ msg, block });
 			}
 		}
 	}
-	for (let i = 0; i < anCurTurnToolBlocks.length - KEEP_IN_TURN_FULL_TOOLS; i++) {
-		const block = anCurTurnToolBlocks[i];
-		if (block.content.some(p => p?.type === "text" && p.text.length > TOOL_FOLD_CHAR_LIMIT)) {
-			block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: AI_PROMPTS.foldLongText(p.text) } : p);
+	for (let i = 0; i < anCurTurnToolBlocks.length - keepInTurnTools; i++) {
+		const { msg, block } = anCurTurnToolBlocks[i];
+		if (block.content.some(p => p?.type === "text" && needsFold(p.text))) {
+			block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: foldToolTextForHistory(p.text, budget, store) } : p);
+			invalidateItemMetrics(msg);
+			invalidateItemMetrics(block);
 		}
 	}
 	for (let i = 0; i < anCurImageBlocks.length - MAX_IN_TURN_IMAGES; i++) {
-		anCurImageBlocks[i].content = anCurImageBlocks[i].content.map(p => p?.type === "image" ? { type: "text", text: AI_PROMPTS.omittedImage } : p);
+		const { msg, block } = anCurImageBlocks[i];
+		block.content = block.content.map(p => p?.type === "image" ? { type: "text", text: AI_PROMPTS.omittedImage } : p);
+		invalidateItemMetrics(msg);
+		invalidateItemMetrics(block);
 	}
 }
 
-function estimatePayloadChars(payload) {
-	if (typeof payload === "string") return payload.length;
-	if (!Array.isArray(payload)) {
-		try { return JSON.stringify(payload).length; } catch { return 0; }
-	}
+function measurePayloadItemTokens(item) {
+	if (!item || typeof item !== "object") return estimateTokens(String(item || ""));
+	if (typeof item._tokens === "number" && item._tokens >= 0) return item._tokens;
 	let total = 0;
-	for (const item of payload) {
-		if (!item || typeof item !== "object") continue;
-		if (item.type === "function_result" && Array.isArray(item.result)) {
-			for (const part of item.result) {
-				if (part?.type === "image") total += 1200;
-				else if (typeof part?.text === "string") total += part.text.length;
-			}
-		} else if (item.role === "user" && Array.isArray(item.content)) {
-			for (const part of item.content) {
-				if (part?.type === "input_image" || part?.type === "image") total += 1200;
-				else if (part?.type === "tool_result" && Array.isArray(part.content)) {
-					for (const sub of part.content) {
-						if (sub?.type === "image") total += 1200;
-						else if (typeof sub?.text === "string") total += sub.text.length;
-					}
-				} else if (typeof part?.text === "string") total += part.text.length;
-				else { try { total += JSON.stringify(part).length; } catch {} }
-			}
-		} else if (item.type === "function_call_output" && Array.isArray(item.output)) {
-			for (const part of item.output) {
-				if (part?.type === "input_image" || part?.type === "image") total += 1200;
-				else if (typeof part?.text === "string") total += part.text.length;
-			}
-			total += 32;
-		} else if (typeof item.output === "string") {
-			total += item.output.length + 32;
-		} else if (typeof item.content === "string") {
-			total += item.content.length + 16;
-		} else {
-			try { total += JSON.stringify(item).length; } catch {}
-		}
+	if (item.type === "image" || item.type === "input_image") {
+		total = 1000;
+	} else if (item.type === "function_result" && Array.isArray(item.result)) {
+		total = estimatePayloadTokens(item.result);
+	} else if (item.role === "user" && Array.isArray(item.content)) {
+		total = estimatePayloadTokens(item.content);
+	} else if (item.type === "tool_result" && Array.isArray(item.content)) {
+		total = estimatePayloadTokens(item.content);
+	} else if (typeof item.text === "string") {
+		total = estimateTokens(item.text);
+	} else if (item.type === "function_call_output" && Array.isArray(item.output)) {
+		total = estimatePayloadTokens(item.output) + 10;
+	} else if (typeof item.output === "string") {
+		total = estimateTokens(item.output) + 10;
+	} else if (typeof item.content === "string") {
+		total = estimateTokens(item.content) + 6;
+	} else {
+		try { total = estimateTokens(JSON.stringify(item)); } catch {}
 	}
+	setHiddenMetric(item, "_tokens", total);
 	return total;
 }
 
@@ -4807,44 +5803,27 @@ function estimatePayloadTokens(payload) {
 	if (typeof payload === "string") return estimateTokens(payload);
 	if (Array.isArray(payload)) {
 		let total = 0;
-		for (const item of payload) {
-			if (!item || typeof item !== "object") {
-				total += estimateTokens(String(item || ""));
-				continue;
-			}
-			if (item.type === "image" || item.type === "input_image") {
-				total += 1000;
-			} else if (item.type === "function_result" && Array.isArray(item.result)) {
-				total += estimatePayloadTokens(item.result);
-			} else if (item.role === "user" && Array.isArray(item.content)) {
-				total += estimatePayloadTokens(item.content);
-			} else if (item.type === "tool_result" && Array.isArray(item.content)) {
-				total += estimatePayloadTokens(item.content);
-			} else if (typeof item.text === "string") {
-				total += estimateTokens(item.text);
-			} else if (item.type === "function_call_output" && Array.isArray(item.output)) {
-				total += estimatePayloadTokens(item.output) + 10;
-			} else if (typeof item.output === "string") {
-				total += estimateTokens(item.output) + 10;
-			} else if (typeof item.content === "string") {
-				total += estimateTokens(item.content) + 6;
-			} else {
-				try { total += estimateTokens(JSON.stringify(item)); } catch {}
-			}
+		for (let i = 0; i < payload.length; i++) {
+			total += measurePayloadItemTokens(payload[i]);
 		}
 		return total;
 	}
 	if (typeof payload === "object") {
-		if (payload.type === "image" || payload.type === "input_image") return 1000;
-		if (typeof payload.text === "string") return estimateTokens(payload.text);
+		return measurePayloadItemTokens(payload);
 	}
 	try { return estimateTokens(JSON.stringify(payload)); } catch { return 0; }
 }
 
-function estimateSessionChars(session, protocol) {
-	if (protocol === "openai") return estimatePayloadChars(session.openaiInput) + session.summary.length;
-	if (protocol === "anthropic") return estimatePayloadChars(session.anthropicMessages) + session.summary.length;
-	return session.estimatedChars + session.summary.length;
+function estimateSessionTokens(session, protocol, systemPrompt, tools, pendingInput = null, applyScale = true) {
+	const scale = applyScale && Number.isFinite(session?.tokenScale) && session.tokenScale > 0 ? session.tokenScale : 1;
+	const baseSys = estimateTokens(systemPrompt) + getCachedToolSchemas(tools).tokens;
+	const pending = pendingInput ? estimatePayloadTokens(pendingInput) : 0;
+	if (protocol === "openai") return (baseSys + estimatePayloadTokens(session.openaiInput) + pending) * scale;
+	if (protocol === "anthropic") return (baseSys + estimatePayloadTokens(session.anthropicMessages) + pending) * scale;
+	if (session.geminiInteractionId) {
+		return (session.geminiEstTokens || 0) + pending * scale;
+	}
+	return (baseSys + pending) * scale;
 }
 
 async function compactSession(session, protocol, profile, signal, keepTurns = KEEP_RECENT_TURNS, activeTurn = null) {
@@ -4864,7 +5843,6 @@ async function compactSession(session, protocol, profile, signal, keepTurns = KE
 	session.summary = (nextSummary || AI_PROMPTS.buildFallbackSummary(session.summary, fallbackRecords)).slice(0, 4500);
 	session.geminiInteractionId = "";
 	session.geminiEstTokens = 0;
-	session.estimatedChars = session.summary.length;
 	if (keepTurns <= 0) {
 		session.openaiInput = [];
 		session.anthropicMessages = [];
@@ -4883,8 +5861,10 @@ function stripSessionImages(session, geminiInput, note = AI_PROMPTS.unsupportedV
 	for (const item of session.openaiInput) {
 		if (item?.role === "user" && Array.isArray(item.content)) {
 			item.content = item.content.map(part => part?.type === "input_image" ? { type: "input_text", text: note } : part);
+			invalidateItemMetrics(item);
 		} else if (item?.type === "function_call_output" && Array.isArray(item.output)) {
 			item.output = item.output.map(part => part?.type === "input_image" ? { type: "input_text", text: note } : part);
+			invalidateItemMetrics(item);
 		}
 	}
 	for (const msg of session.anthropicMessages) {
@@ -4896,6 +5876,7 @@ function stripSessionImages(session, geminiInput, note = AI_PROMPTS.unsupportedV
 			}
 			return block;
 		});
+		invalidateItemMetrics(msg);
 	}
 	if (Array.isArray(geminiInput)) {
 		return geminiInput.map(item => {
@@ -5205,16 +6186,28 @@ class AssistantController {
 		this.currentTabId = options.getTab()?.id ?? 0;
 		this.tabStates.set(this.currentTabId, this.newTabState());
 		this.cachedModels = loadCachedModels();
+		this.modelLimits = loadCachedModelLimits();
 		this.draggingAttRef = "";
 		this.metricsHovered = false;
 		this.metricsTip = null;
 		this.bindPanel();
 	}
 
+	getModelLimits(profileName, modelId) {
+		if (!profileName || !modelId) return null;
+		return this.modelLimits.get(profileName)?.get(modelId) || null;
+	}
+
+	resolveSessionBudget(profile, session) {
+		if (session?.budgetOverride) return computeModelBudget(session.budgetOverride);
+		return computeModelBudget(this.getModelLimits(profile?.name, profile?.model));
+	}
+
 	newSession() {
 		return {
 			profileName: "",
 			protocol: "",
+			endpoint: "",
 			model: "",
 			geminiInteractionId: "",
 			geminiEstTokens: 0,
@@ -5222,7 +6215,9 @@ class AssistantController {
 			anthropicMessages: [],
 			summary: "",
 			transcript: [],
-			estimatedChars: 0,
+			contentStore: createContentStore(),
+			tokenScale: 1,
+			budgetOverride: null,
 		};
 	}
 
@@ -5473,7 +6468,11 @@ class AssistantController {
 			const fallbackId = this.options.getTab()?.id ?? 0;
 			this.currentTabId = fallbackId;
 			const next = this.getTabState(fallbackId);
-			this.options.messages.replaceChildren(next.fragment);
+			const box = this.options.messages;
+			this.switchingScroll = true;
+			box.replaceChildren(next.fragment);
+			box.scrollTop = next.autoScroll ? box.scrollHeight : next.scrollTop;
+			requestAnimationFrame(() => { this.switchingScroll = false; });
 			this.paintStateMetrics(next);
 			this.renderAttachments(next);
 			this.syncRunningUI();
@@ -5778,21 +6777,22 @@ class AssistantController {
 		return this.getTabState() === ts ? this.options.messages : ts.fragment;
 	}
 
-	scrollToBottom(ts = this.getTabState(), force = false) {
+	scrollToBottom(ts = this.getTabState(), force = false, immediate = false) {
 		if (this.getTabState() !== ts) return;
 		if (!force && !ts.autoScroll) return;
-		const applyBottom = targetTs => {
+		const applyScroll = targetTs => {
 			const box = this.options.messages;
 			const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
-			box.scrollTop = maxTop;
+			if (Math.abs(box.scrollTop - maxTop) >= 1) box.scrollTop = maxTop;
 			targetTs.scrollTop = maxTop;
 		};
-		if (force) {
+		if (force || immediate) {
 			if (this._scrollRaf) {
 				cancelAnimationFrame(this._scrollRaf);
 				this._scrollRaf = 0;
+				this._scrollPendingTs = null;
 			}
-			applyBottom(ts);
+			applyScroll(ts);
 			return;
 		}
 		this._scrollPendingTs = ts;
@@ -5802,7 +6802,7 @@ class AssistantController {
 			const targetTs = this._scrollPendingTs;
 			this._scrollPendingTs = null;
 			if (!targetTs || this.getTabState() !== targetTs || !targetTs.autoScroll) return;
-			applyBottom(targetTs);
+			applyScroll(targetTs);
 		});
 	}
 
@@ -5900,10 +6900,14 @@ class AssistantController {
 		this.setStateRunning(ts, true);
 
 		const visionKey = `${protocol}|${ep}|${profile.model}`;
-		const turnRecord = { user: effectiveText, steps: [], reply: "", memory: { lastFlow: null, recentObjects: [], readPages: [] } };
-
+		if (!session.contentStore) session.contentStore = createContentStore();
 		const switchedProtocol = Boolean(session.protocol && session.protocol !== protocol);
-		const switchedGeminiTarget = protocol === "gemini" && Boolean((session.profileName && session.profileName !== profile.name) || (session.model && session.model !== profile.model));
+		const switchedTarget = Boolean((session.profileName && session.profileName !== profile.name) || (session.endpoint && session.endpoint !== ep) || (session.model && session.model !== profile.model));
+		if (switchedProtocol || switchedTarget) {
+			session.budgetOverride = null;
+			session.tokenScale = 1;
+		}
+		const switchedGeminiTarget = protocol === "gemini" && switchedTarget;
 		if (session.transcript.length && (switchedProtocol || switchedGeminiTarget)) {
 			session.summary = AI_PROMPTS.buildFallbackSummary(session.summary, session.transcript.slice(-12));
 			session.geminiInteractionId = "";
@@ -5912,14 +6916,25 @@ class AssistantController {
 				session.openaiInput = [];
 				session.anthropicMessages = [];
 			}
-			session.estimatedChars = session.summary.length;
 		}
 		session.profileName = profile.name;
 		session.protocol = protocol;
+		session.endpoint = ep;
 		session.model = profile.model;
 
+		let budget = this.resolveSessionBudget(profile, session);
+		const preparedUser = prepareUserTurnContent(effectiveText, budget, session.contentStore);
+		const turnRecord = {
+			user: preparedUser.truncated ? `${effectiveText.slice(0, 800)}...[长输入已缓存为${preparedUser.contentId}]` : effectiveText,
+			steps: [],
+			reply: "",
+			memory: { lastFlow: null, recentObjects: [], readPages: [], droppedTools: [], cachedContents: [] },
+		};
+		const toolRuntime = { contentStore: session.contentStore, getBudget: () => budget };
+
 		let lastCompactStep = -99;
-		let lastOverflowStep = -99;
+		let consecutiveOverflowRetries = 0;
+		let pendingStepTools = [];
 		let visionRetried = false;
 		let payloadImageRetried = false;
 		let toolArrayRetried = false;
@@ -5927,6 +6942,7 @@ class AssistantController {
 		let sentImageInStep = false;
 		let sentArrayToolOutput = false;
 		let emptyTruncatedCount = 0;
+		let lastTruncatedText = "";
 		let lastErrorSig = "";
 		let consecutiveErrorCount = 0;
 		let fullText = "";
@@ -5956,7 +6972,7 @@ class AssistantController {
 				renderDirty = false;
 				touched = true;
 			}
-			if (touched && ts.autoScroll) this.scrollToBottom(ts, true);
+			if (touched && ts.autoScroll) this.scrollToBottom(ts, false, true);
 		};
 		const scheduleRender = () => {
 			if (renderRaf) return;
@@ -5995,9 +7011,29 @@ class AssistantController {
 			}
 		};
 
+		const buildSafeUserPromptText = () => {
+			const limitTokens = Math.max(600, Math.min(budget.singleToolTokens || 12000, Math.floor(budget.compactTriggerTokens * 0.25)));
+			const maxTokens = Math.max(400, limitTokens - 220);
+			let entry = preparedUser.contentId ? session.contentStore.get(preparedUser.contentId) : null;
+			if (!entry) {
+				if (!effectiveText || estimateTokens(effectiveText) <= limitTokens || !session.contentStore) {
+					return effectiveText;
+				}
+				entry = session.contentStore.put("input", "user", effectiveText);
+				preparedUser.contentId = entry.id;
+				preparedUser.truncated = true;
+				turnRecord.user = `${effectiveText.slice(0, 800)}...[长输入已缓存为${entry.id}]`;
+			}
+			const end = sliceEndByTokens(entry.text, 0, maxTokens);
+			const remain = Math.max(0, entry.totalChars - end);
+			const clipNote = entry.clipped ? `（原始${entry.originalChars}字符，已缓存前${entry.totalChars}字符）` : "";
+			return `${entry.text.slice(0, end)}\n\n[长输入已缓存为${entry.id}：共${entry.totalChars}字符${clipNote}，以上为第0-${end}字符，剩余${remain}字符，可用read_content(id="${entry.id}", offset=${end})续读或query检索。]`;
+		};
+
 		const buildResumePrompt = async () => {
 			const latestCtx = await this.options.getContextPrompt(abortController.signal, ownerTab);
-			return AI_PROMPTS.buildResumeTurn(latestCtx, effectiveText, turnRecord.steps, turnRecord.memory);
+			turnRecord.memory.cachedContents = session.contentStore ? session.contentStore.listSummary(8) : [];
+			return AI_PROMPTS.buildResumeTurn(latestCtx, buildSafeUserPromptText(), turnRecord.steps, turnRecord.memory);
 		};
 
 		const recordToolMemory = (toolName, resultObj) => {
@@ -6078,18 +7114,24 @@ class AssistantController {
 		try {
 			const contextHeader = await this.options.getContextPrompt(abortController.signal, ownerTab);
 			const attNote = AI_PROMPTS.buildAttachmentNote(turnAttachments);
-			const promptBody = attNote ? `${attNote}\n${effectiveText}` : effectiveText;
+			const promptBody = attNote ? `${attNote}\n${preparedUser.text}` : preparedUser.text;
 			const promptWithContext = AI_PROMPTS.buildUserTurn(contextHeader, promptBody);
 			if (protocol === "openai") sanitizeOpenAIInput(session.openaiInput);
 			else if (protocol === "anthropic") sanitizeAnthropicMessages(session.anthropicMessages);
-			pruneSession(session);
-			if (session.transcript.length >= 2 && estimateSessionChars(session, protocol) > CONTEXT_CHAR_LIMIT) {
+			pruneSession(session, budget);
+			const initVisionEnabled = !unsupportedVision.has(visionKey);
+			const initTools = getActiveToolSchemas(initVisionEnabled);
+			const initSys = AI_PROMPTS.buildSystemPrompt(initVisionEnabled, session.summary);
+			const attachVision = turnAttachments.length > 0 && initVisionEnabled;
+			const initPendingInput = attachVision
+				? [{ type: "text", text: promptWithContext }, ...turnAttachments.map(() => ({ type: "image" }))]
+				: promptWithContext;
+			if (session.transcript.length >= 2 && estimateSessionTokens(session, protocol, initSys, initTools, initPendingInput) > budget.compactTriggerTokens) {
 				await compactSession(session, protocol, profile, abortController.signal, KEEP_RECENT_TURNS);
 				lastCompactStep = 0;
 				this.appendStepNote(stepsWrap, "done", "压缩对话 · 已精简", ts);
 			}
 			userMsgPushedLen = protocol === "openai" ? session.openaiInput.length : protocol === "anthropic" ? session.anthropicMessages.length : -1;
-			const attachVision = turnAttachments.length > 0 && !unsupportedVision.has(visionKey);
 			let geminiInput = promptWithContext;
 			if (attachVision) {
 				sentImageInStep = true;
@@ -6118,18 +7160,26 @@ class AssistantController {
 				if (abortController.signal.aborted || ownerTab?.closed) break;
 				if (protocol === "openai") sanitizeOpenAIInput(session.openaiInput);
 				else if (protocol === "anthropic") sanitizeAnthropicMessages(session.anthropicMessages);
-				pruneSession(session);
-				if (step > 0 && step - lastCompactStep >= 2 && estimateSessionChars(session, protocol) > CONTEXT_CHAR_LIMIT * 1.35) {
-					await compactSession(session, protocol, profile, abortController.signal, 0, turnRecord);
-					lastCompactStep = step;
-					this.appendStepNote(stepsWrap, "done", "压缩对话 · 已精简", ts);
-					const resumeText = await buildResumePrompt();
-					if (protocol === "gemini") geminiInput = resumeText;
-					else pushUserMessage(resumeText);
+				pruneSession(session, budget);
+				let visionEnabled = !unsupportedVision.has(visionKey);
+				let tools = getActiveToolSchemas(visionEnabled);
+				let systemPrompt = AI_PROMPTS.buildSystemPrompt(visionEnabled, session.summary);
+				const stepPendingInput = protocol === "gemini" ? geminiInput : null;
+				if (step > 0 && step - lastCompactStep >= 2 && estimateSessionTokens(session, protocol, systemPrompt, tools, stepPendingInput) > budget.compactTriggerTokens) {
+					pruneSession(session, budget, { keepRecentTurns: 0, keepInTurnTools: Math.max(1, pendingStepTools.length) });
+					if (estimateSessionTokens(session, protocol, systemPrompt, tools, stepPendingInput) > budget.compactTriggerTokens) {
+						if (pendingStepTools.length) turnRecord.memory.droppedTools = [...pendingStepTools];
+						await compactSession(session, protocol, profile, abortController.signal, 0, turnRecord);
+						lastCompactStep = step;
+						this.appendStepNote(stepsWrap, "done", "压缩对话 · 已精简", ts);
+						const resumeText = await buildResumePrompt();
+						if (protocol === "gemini") geminiInput = resumeText;
+						else pushUserMessage(resumeText);
+						pendingStepTools = [];
+						systemPrompt = AI_PROMPTS.buildSystemPrompt(visionEnabled, session.summary);
+					}
 				}
-				const visionEnabled = !unsupportedVision.has(visionKey);
-				const tools = getActiveToolSchemas(visionEnabled);
-				const systemPrompt = AI_PROMPTS.buildSystemPrompt(visionEnabled, session.summary);
+				const estRawReqTokens = estimateSessionTokens(session, protocol, systemPrompt, tools, protocol === "gemini" ? geminiInput : null, false);
 				let turnText = "";
 				let receivedAnyDelta = false;
 				stepReqStart = performance.now();
@@ -6173,7 +7223,7 @@ class AssistantController {
 							if (protocol === "gemini") {
 								result = await streamTurnGemini(profile, systemPrompt, tools, session, geminiInput, onDelta, abortController.signal);
 							} else if (protocol === "anthropic") {
-								result = await streamTurnAnthropic(profile, systemPrompt, tools, session, onDelta, abortController.signal);
+								result = await streamTurnAnthropic(profile, systemPrompt, tools, session, budget, onDelta, abortController.signal);
 							} else {
 								result = await streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, abortController.signal);
 							}
@@ -6217,15 +7267,25 @@ class AssistantController {
 						step--;
 						continue;
 					}
-					if (lastOverflowStep !== step && (isContextOverflowError(err) || isPayloadTooLargeError(err))) {
-						lastOverflowStep = step;
+					if (consecutiveOverflowRetries < MAX_CONSECUTIVE_OVERFLOW_RETRIES && (isContextOverflowError(err) || isPayloadTooLargeError(err))) {
 						lastCompactStep = step;
+						consecutiveOverflowRetries++;
+						const reported = parseOverflowContextLimit(err);
+						const useReported = reported > 0 && reported < budget.effectiveInput;
+						const nextCtx = useReported ? reported : Math.max(8192, Math.floor(budget.effectiveInput * 0.5));
+						const nextOutput = Math.min(budget.outputLimit || DEFAULT_OUTPUT_TOKENS, Math.max(2048, Math.floor(nextCtx * 0.25)));
+						session.budgetOverride = useReported
+							? { inputLimit: 0, totalContext: nextCtx, outputLimit: nextOutput }
+							: { inputLimit: nextCtx, totalContext: 0, outputLimit: nextOutput };
+						budget = this.resolveSessionBudget(profile, session);
+						if (pendingStepTools.length) turnRecord.memory.droppedTools = [...pendingStepTools];
 						await compactSession(session, protocol, profile, abortController.signal, 0, turnRecord);
 						this.appendStepNote(stepsWrap, "done", "压缩对话 · 已精简", ts);
 						const resumeText = await buildResumePrompt();
 						if (!gotAssistantTurn) userMsgPushedLen = 0;
 						pushUserMessage(resumeText);
 						geminiInput = resumeText;
+						pendingStepTools = [];
 						step--;
 						continue;
 					}
@@ -6235,7 +7295,6 @@ class AssistantController {
 						session.summary = AI_PROMPTS.buildFallbackSummary(session.summary, records.slice(-12));
 						session.geminiInteractionId = "";
 						session.geminiEstTokens = 0;
-						session.estimatedChars = session.summary.length;
 						geminiInput = await buildResumePrompt();
 						step--;
 						continue;
@@ -6243,6 +7302,14 @@ class AssistantController {
 					throw err;
 				}
 				gotAssistantTurn = true;
+				consecutiveOverflowRetries = 0;
+				geminiResetRetried = false;
+				payloadImageRetried = false;
+				pendingStepTools = [];
+				turnRecord.memory.droppedTools = [];
+				if (result.serverInputTokens > 0 && estRawReqTokens > 500) {
+					session.tokenScale = Math.max(0.6, Math.min(2.2, result.serverInputTokens / estRawReqTokens));
+				}
 				flushRender();
 				if (result.inputTokens > 0) totalInputTokens += result.inputTokens;
 				const stepOut = result.outputTokens > 0
@@ -6272,8 +7339,11 @@ class AssistantController {
 				sentArrayToolOutput = false;
 				if (!result.toolCalls.length) {
 					if (result.truncated) {
-						emptyTruncatedCount = turnText.trim() ? 0 : emptyTruncatedCount + 1;
-						if (emptyTruncatedCount < 2 && !abortController.signal.aborted) {
+						const curTrimmed = turnText.trim();
+						emptyTruncatedCount = curTrimmed ? 0 : emptyTruncatedCount + 1;
+						const repeated = Boolean(curTrimmed && lastTruncatedText && (curTrimmed === lastTruncatedText || (curTrimmed.length >= 64 && lastTruncatedText.includes(curTrimmed))));
+						if (emptyTruncatedCount < 2 && !repeated && !abortController.signal.aborted) {
+							if (curTrimmed) lastTruncatedText = curTrimmed;
 							this.appendStepNote(stepsWrap, "done", "自动续写 · 接续输出", ts);
 							pushUserMessage(AI_PROMPTS.continueTruncated);
 							if (protocol === "gemini") geminiInput = AI_PROMPTS.continueTruncated;
@@ -6287,15 +7357,16 @@ class AssistantController {
 					break;
 				}
 				emptyTruncatedCount = 0;
+				lastTruncatedText = "";
 				if (turnText && !fullText.endsWith("\n")) {
 					fullText += "\n";
 					mdRenderer.update(fullText);
 				}
 				let tabClosed = false;
-				const toolOutputs = [];
+				const rawToolOutputs = [];
 				const batchRefreshTools = result.toolCalls.length > 1;
 				const visualReadTools = new Set(["inspect_page_image", "navigate_page"]);
-				const concurrentReadTools = new Set(["read_pages_text", "search_text", "inspect_page_image", "get_document_info"]);
+				const concurrentReadTools = new Set(["read_content", "read_pages_text", "search_text", "inspect_page_image", "get_document_info"]);
 				const isConcurrentReadTool = name => concurrentReadTools.has(name) || (name === "list_page_objects" && Boolean(ownerTab?.state?.editing));
 				const maxReadConcurrency = nativeHost ? Math.min(4, Math.max(2, nativeHost.parallelism || 2)) : 2;
 				if (batchRefreshTools && ownerTab) this.options.beginToolBatch?.(ownerTab);
@@ -6327,18 +7398,18 @@ class AssistantController {
 										if (abortController.signal.aborted) {
 											chip.className = "ai-step skipped";
 											chip.textContent = `${label} · 已中止`;
-											runResults[i] = { tc, outputObj: { error: "用户已中止" }, imageBase64: "", imageMime: "image/png", isError: true, textLabel: "" };
+											runResults[i] = { tc, outputObj: { error: "用户已中止" }, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
 											continue;
 										}
 										if (ownerTab?.closed) {
 											tabClosed = true;
 											chip.className = "ai-step failed";
 											chip.textContent = `${label} · 文档标签已关闭`;
-											runResults[i] = { tc, outputObj: { error: "文档标签已关闭" }, imageBase64: "", imageMime: "image/png", isError: true, textLabel: "" };
+											runResults[i] = { tc, outputObj: { error: "文档标签已关闭" }, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
 											continue;
 										}
 										try {
-											const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, null);
+											const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, null, toolRuntime);
 											let imageBase64 = "";
 											let imageMime = "image/png";
 											if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
@@ -6350,7 +7421,7 @@ class AssistantController {
 											const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
 											chip.className = "ai-step done";
 											chip.textContent = textLabel;
-											runResults[i] = { tc, outputObj, imageBase64, imageMime, isError: false, textLabel };
+											runResults[i] = { tc, outputObj, imageBase64, imageMime, isError: false, passthrough: Boolean(execRes?.passthrough), textLabel };
 										} catch (err) {
 											if (err?.code === "TAB_CLOSED") tabClosed = true;
 											let outputObj;
@@ -6363,7 +7434,7 @@ class AssistantController {
 												chip.textContent = `${label} · ${err.message || err}`;
 												outputObj = { error: String(err.message || err) };
 											}
-											runResults[i] = { tc, outputObj, imageBase64: "", imageMime: "image/png", isError: true, textLabel: "" };
+											runResults[i] = { tc, outputObj, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
 										}
 									}
 								}));
@@ -6373,7 +7444,7 @@ class AssistantController {
 										recordToolMemory(entry.tc.name, entry.outputObj);
 										turnRecord.steps.push(entry.textLabel);
 									}
-									toolOutputs.push({ tc: entry.tc, text: JSON.stringify(entry.outputObj), imageBase64: entry.imageBase64, imageMime: entry.imageMime, isError: entry.isError });
+									rawToolOutputs.push({ tc: entry.tc, outputObj: entry.outputObj, imageBase64: entry.imageBase64, imageMime: entry.imageMime, isError: entry.isError, passthrough: entry.passthrough });
 								}
 								this.scrollToBottom(ts);
 								continue;
@@ -6382,12 +7453,12 @@ class AssistantController {
 						const tc = firstTc;
 						callIdx++;
 						if (abortController.signal.aborted) {
-							toolOutputs.push({ tc, text: JSON.stringify({ error: "用户已中止" }), imageBase64: "", isError: true });
+							rawToolOutputs.push({ tc, outputObj: { error: "用户已中止" }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
 						if (ownerTab?.closed) {
 							tabClosed = true;
-							toolOutputs.push({ tc, text: JSON.stringify({ error: "文档标签已关闭" }), imageBase64: "", isError: true });
+							rawToolOutputs.push({ tc, outputObj: { error: "文档标签已关闭" }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
 						if (batchRefreshTools && visualReadTools.has(tc.name) && ownerTab) {
@@ -6396,7 +7467,7 @@ class AssistantController {
 						const label = formatToolLabel(tc.name, tc.args);
 						if (tc.parseError) {
 							this.appendStepNote(stepsWrap, "failed", `${label} · 参数被截断，将自动分批续写`, ts);
-							toolOutputs.push({ tc, text: JSON.stringify({ error: AI_PROMPTS.truncatedToolArgsError }), imageBase64: "", isError: true });
+							rawToolOutputs.push({ tc, outputObj: { error: AI_PROMPTS.truncatedToolArgsError }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
 						const chip = this.appendStepNote(stepsWrap, "running", `${label} · 进行中`, ts);
@@ -6404,6 +7475,7 @@ class AssistantController {
 						let imageBase64 = "";
 						let imageMime = "image/png";
 						let isError = false;
+						let passthrough = false;
 						try {
 							const execRes = await this.options.executeTool(tc.name, tc.args || {}, ownerTab, abortController.signal, nextTab => {
 								if (nextTab && nextTab !== ownerTab) {
@@ -6416,13 +7488,14 @@ class AssistantController {
 									}
 									if (prevId !== undefined && nextTab.id !== prevId) this.migrateTab(prevId, nextTab.id);
 								}
-							});
+							}, toolRuntime);
 							if (execRes?.imageBase64 && !unsupportedVision.has(visionKey)) {
 								imageBase64 = execRes.imageBase64;
 								imageMime = execRes.imageMime || "image/png";
 								sentImageInStep = true;
 							}
 							outputObj = execRes?.result ?? { ok: true };
+							passthrough = Boolean(execRes?.passthrough);
 							recordToolMemory(tc.name, outputObj);
 							const textLabel = execRes?.detail ? `${label} · ${execRes.detail}` : label;
 							chip.className = "ai-step done";
@@ -6442,11 +7515,12 @@ class AssistantController {
 							}
 						}
 						this.scrollToBottom(ts);
-						toolOutputs.push({ tc, text: JSON.stringify(outputObj), imageBase64, imageMime, isError });
+						rawToolOutputs.push({ tc, outputObj, imageBase64, imageMime, isError, passthrough });
 					}
 				} finally {
 					if (batchRefreshTools && ownerTab) await this.options.flushToolBatch?.(ownerTab, true);
 				}
+				const toolOutputs = packStepToolOutputs(rawToolOutputs, budget, session.contentStore);
 				const allFailed = toolOutputs.length > 0 && toolOutputs.every(o => o.isError);
 				if (allFailed && !abortController.signal.aborted && !tabClosed) {
 					const errSig = toolOutputs.map(o => `${o.tc.name}|${JSON.stringify(o.tc.args || {})}|${o.text}`).join(";;");
@@ -6459,6 +7533,7 @@ class AssistantController {
 					lastErrorSig = "";
 					consecutiveErrorCount = 0;
 				}
+				pendingStepTools = toolOutputs.map(o => o.tc.name);
 				if (protocol === "gemini") {
 					geminiInput = toolOutputs.map(({ tc, text, imageBase64, imageMime }) => {
 						const parts = [{ type: "text", text }];
@@ -6587,7 +7662,11 @@ export function createAssistantFeature(api) {
 	let settings = window.ofdgoConfig.defaultIntelligence();
 	let busy = false;
 	let saveQueue = Promise.resolve();
-	const persistModelCache = (profiles = settings.profiles) => saveCachedModels(controller.cachedModels, profiles.map(p => p.name));
+	const persistModelCache = (profiles = settings.profiles) => {
+		const validNames = profiles.map(p => p.name);
+		saveCachedModels(controller.cachedModels, validNames);
+		saveCachedModelLimits(controller.modelLimits, validNames);
+	};
 	const hideMenu = menu => { if (menu.matches(":popover-open")) menu.hidePopover(); };
 	const renderProviderMenu = () => {
 		const active = getActiveProfile(settings);
@@ -6600,10 +7679,10 @@ export function createAssistantFeature(api) {
 			btn.addEventListener("click", async () => {
 				hideMenu(ui.providerMenu);
 				hideMenu(ui.modelMenu);
-				const { next } = readFromControls();
+				const { next, applyCache } = readFromControls();
 				next.current = prof.name;
 				resetKeyMask();
-				await applySettings(next, true);
+				await applySettings(next, true, applyCache);
 				api.setStatus("", false);
 			});
 			return btn;
@@ -6751,7 +7830,7 @@ export function createAssistantFeature(api) {
 		const next = window.ofdgoConfig.normalizeIntelligence(settings);
 		next.enabled = ui.section.querySelector('input[name="assistantEnabled"]:checked')?.value === "true";
 		const prev = getActiveProfile(next);
-		if (!prev) return { next, hostChanged: false, nameError: "" };
+		if (!prev) return { next, hostChanged: false, nameError: "", applyCache: null };
 		const protocol = ui.protocol.value || prev.protocol;
 		const endpoint = cleanEndpoint(ui.endpoint.value);
 		const prevHost = endpointHost(prev.endpoint);
@@ -6784,17 +7863,27 @@ export function createAssistantFeature(api) {
 		const renamed = name !== prev.name;
 		next.profiles = next.profiles.map(p => p.name === prev.name ? { name, protocol, endpoint, key, model } : p);
 		next.current = name;
-		if (renamed) {
-			const cached = controller.cachedModels.get(prev.name);
-			controller.cachedModels.delete(prev.name);
-			if (cached) controller.cachedModels.set(name, cached);
-			controller.renameProfile(prev.name, name);
-		}
-		if (endpointChanged || protocolChanged) controller.cachedModels.delete(name);
-		if (renamed || endpointChanged || protocolChanged) persistModelCache(next.profiles);
-		return { next, hostChanged, nameError };
+		const applyCache = (renamed || endpointChanged || protocolChanged)
+			? saved => {
+				if (renamed) {
+					const cached = controller.cachedModels.get(prev.name);
+					controller.cachedModels.delete(prev.name);
+					if (cached) controller.cachedModels.set(name, cached);
+					const cachedLimits = controller.modelLimits.get(prev.name);
+					controller.modelLimits.delete(prev.name);
+					if (cachedLimits) controller.modelLimits.set(name, cachedLimits);
+					controller.renameProfile(prev.name, name);
+				}
+				if (endpointChanged || protocolChanged) {
+					controller.cachedModels.delete(name);
+					controller.modelLimits.delete(name);
+				}
+				persistModelCache(saved.profiles);
+			}
+			: null;
+		return { next, hostChanged, nameError, applyCache };
 	};
-	const applySettings = (raw, persist = true) => {
+	const applySettings = (raw, persist = true, onSaved = null) => {
 		const target = window.ofdgoConfig.normalizeIntelligence(raw);
 		if (!persist) {
 			settings = target;
@@ -6809,6 +7898,7 @@ export function createAssistantFeature(api) {
 			controller.setConfig(settings);
 			try {
 				settings = await saveIntelligenceConfig(settings);
+				onSaved?.(settings);
 				syncControls();
 				controller.setConfig(settings);
 				return true;
@@ -6824,9 +7914,9 @@ export function createAssistantFeature(api) {
 		return task;
 	};
 	const commitControls = async () => {
-		const { next, hostChanged, nameError } = readFromControls();
+		const { next, hostChanged, nameError, applyCache } = readFromControls();
 		let saved = true;
-		if (!sameIntelligenceConfig(settings, next)) saved = await applySettings(next, true);
+		if (!sameIntelligenceConfig(settings, next)) saved = await applySettings(next, true, applyCache);
 		if (nameError) api.setStatus(nameError, false);
 		else if (hostChanged) api.setStatus("地址已变，密钥已清", false);
 		return { saved, hostChanged, nameError };
@@ -6837,7 +7927,7 @@ export function createAssistantFeature(api) {
 	};
 	const isTabForeground = tab => Boolean(tab && api.isForeground(tab));
 	const waitTabIdle = async (tab, signal = null) => {
-		for (let i = 0; i < 400; i++) {
+		for (let i = 0; i < 1500; i++) {
 			if (signal?.aborted) throw new DOMException("已中止请求", "AbortError");
 			if (!tab || tab.closed) {
 				const err = new Error("文档标签已关闭");
@@ -7006,12 +8096,39 @@ export function createAssistantFeature(api) {
 		await waitTabIdle(tab, signal);
 		if (!tab.state.editing) throw new Error("无法进入编辑");
 	};
+	const embeddedFontCache = new WeakMap();
+	const getTabFontCache = tab => {
+		const st = tab?.state;
+		if (!st) return null;
+		const openSeq = st.openSeq || 0;
+		const docIdx = st.doc?.documentIndex || 0;
+		const docVer = st.doc?.documentVersion || "";
+		const revision = st.editorInfo?.revision ?? 0;
+		let rec = embeddedFontCache.get(st);
+		if (!rec || rec.openSeq !== openSeq || rec.docIdx !== docIdx || rec.docVer !== docVer) {
+			rec = { openSeq, docIdx, docVer, map: new Map() };
+			embeddedFontCache.set(st, rec);
+		} else {
+			for (const [k, v] of rec.map) {
+				if (revision < (v.addedRevision ?? 0)) rec.map.delete(k);
+			}
+		}
+		return rec.map;
+	};
+	const rememberEmbeddedFont = (tab, choiceKey, fontID, name = "") => {
+		const key = String(choiceKey || "");
+		const id = String(fontID || "").trim();
+		if (!key || !id) return;
+		const cache = getTabFontCache(tab);
+		const addedRevision = tab?.state?.editorInfo?.revision ?? 0;
+		if (cache) cache.set(key, { fontID: id, name: String(name || ""), addedRevision });
+	};
 	const collectAvailableFonts = tab => {
 		const live = api.editorFonts();
 		const fallback = tab?.state?.textFonts || [];
 		const docEmbedded = (tab?.state?.doc?.fonts || [])
 			.filter(f => f?.embedded && f.id)
-			.map(f => ({ id: `embedded:${f.id}`, name: f.fontName || f.id, embedded: true }));
+			.map(f => ({ id: `embedded:${f.id}`, name: f.fontName || f.id, familyName: f.familyName || "", embedded: true, subset: Boolean(f.subset) }));
 		const seen = new Set();
 		const out = [];
 		const push = f => {
@@ -7046,8 +8163,15 @@ export function createAssistantFeature(api) {
 		const tab = await ensureFontCatalog(signal, targetTab);
 		const fonts = collectAvailableFonts(tab);
 		const externals = fonts.filter(f => !f.embedded);
+		const fullEmbedded = fonts.filter(f => f.embedded && !f.subset);
 		const needBytes = Boolean(options?.needBytes);
-		let choice = requested ? (findFontChoice(externals, requested) || findFontChoice(fonts, requested)) : null;
+		const tabCache = !needBytes ? getTabFontCache(tab) : null;
+		let choice = null;
+		if (requested) {
+			choice = (!needBytes ? findFontChoice(fullEmbedded, requested, false) : null)
+				|| findFontChoice(externals, requested)
+				|| findFontChoice(fonts, requested);
+		}
 		if (choice && needBytes && choice.embedded) {
 			const external = findFontChoice(externals, requested);
 			if (external) choice = external;
@@ -7057,7 +8181,7 @@ export function createAssistantFeature(api) {
 			if (!choice) {
 				for (const group of DEFAULT_FONT_FAMILIES) {
 					for (const pref of group) {
-						const hit = findFontChoice(externals, pref, false);
+						const hit = (!needBytes ? findFontChoice(fullEmbedded, pref, false) : null) || findFontChoice(externals, pref, false);
 						if (hit) {
 							choice = hit;
 							break;
@@ -7068,14 +8192,14 @@ export function createAssistantFeature(api) {
 			}
 			if (!choice) {
 				for (const pref of FALLBACK_CHINESE_FONTS) {
-					const hit = findFontChoice(externals, pref, false);
+					const hit = (!needBytes ? findFontChoice(fullEmbedded, pref, false) : null) || findFontChoice(externals, pref, false);
 					if (hit) {
 						choice = hit;
 						break;
 					}
 				}
 			}
-			if (!choice) choice = externals[0] || (!needBytes ? fonts.find(f => f.embedded) : null) || fonts[0];
+			if (!choice) choice = (!needBytes ? fullEmbedded[0] : null) || externals[0] || (!needBytes ? fonts.find(f => f.embedded) : null) || fonts[0];
 		}
 		if (!choice) return { fontID: "", bytes: null, name: "", choiceKey: "" };
 		if (choice.embedded && typeof choice.id === "string" && choice.id.startsWith("embedded:")) {
@@ -7099,8 +8223,29 @@ export function createAssistantFeature(api) {
 					|| expanded[0];
 			}
 		}
+		const choiceKey = String(choice.id ?? choice.postscriptName ?? choice.key ?? choice.name ?? "");
+		const label = fontChoiceLabel(choice);
+		if (!needBytes && tabCache && choiceKey) {
+			const cached = tabCache.get(choiceKey);
+			const st = tab?.state;
+			const docFonts = st?.doc?.fonts;
+			const fontsStale = Boolean(tab?.aiBatch?.active || st?.doc?.detailsPending || st?.doc?.detailsUnchanged === false);
+			const hasDocFont = Array.isArray(docFonts) && docFonts.some(f => f && String(f.id) === String(cached?.fontID));
+			if (cached?.fontID && (hasDocFont || fontsStale)) {
+				return { fontID: cached.fontID, bytes: null, name: cached.name || label, choiceKey };
+			}
+			if (cached) tabCache.delete(choiceKey);
+		}
+		if (!needBytes && fullEmbedded.length && label) {
+			const sameEmbedded = findFontChoice(fullEmbedded, label, false);
+			if (sameEmbedded && typeof sameEmbedded.id === "string" && sameEmbedded.id.startsWith("embedded:")) {
+				const fontID = sameEmbedded.id.slice(9);
+				if (tabCache && choiceKey) tabCache.set(choiceKey, { fontID, name: fontChoiceLabel(sameEmbedded) || label, addedRevision: tab?.state?.editorInfo?.revision ?? 0 });
+				return { fontID, bytes: null, name: fontChoiceLabel(sameEmbedded) || label, choiceKey };
+			}
+		}
 		const bytes = await raceAbort(api.readFont(choice, tab), signal);
-		return { fontID: "", bytes, name: fontChoiceLabel(choice), choiceKey: String(choice.id ?? choice.postscriptName ?? choice.key ?? choice.name ?? "") };
+		return { fontID: "", bytes, name: label, choiceKey };
 	};
 	const openTargetTab = async (from = api.getTab()) => {
 		if (from && !from.closed && !from.state.doc) return from;
@@ -7131,7 +8276,7 @@ export function createAssistantFeature(api) {
 		}
 		return { target, info: { title: docTitle, width: w, height: h, pageCount: doc.pageCount } };
 	};
-	const executeTool = async (name, args, ownerTab, signal = null, onTabChange = null) => {
+	const executeTool = async (name, args, ownerTab, signal = null, onTabChange = null, runtime = null) => {
 		const tool = TOOL_MAP.get(name);
 		if (!tool) throw new Error(`未知工具：${name}`);
 		const assertOwnerAlive = () => {
@@ -7152,6 +8297,11 @@ export function createAssistantFeature(api) {
 				if (!ownerTab.state.doc) throw new Error("未开文档");
 				return ownerTab.state;
 			},
+			readContent: id => {
+				assertOwnerAlive();
+				return runtime?.contentStore?.get(id) || null;
+			},
+			getBudget: () => runtime?.getBudget?.() || computeModelBudget(null),
 			getSelectedObjects: () => getSelectedObjects(ownerTab),
 			callWASM: (cmd, ...rest) => {
 				assertOwnerAlive();
@@ -7194,6 +8344,10 @@ export function createAssistantFeature(api) {
 			resolveFont: (requested = "", options = {}) => {
 				assertOwnerAlive();
 				return resolveFont(requested, options, signal, ownerTab);
+			},
+			rememberEmbeddedFont: (choiceKey, fontID, name = "") => {
+				if (!ownerTab || ownerTab.closed) return;
+				rememberEmbeddedFont(ownerTab, choiceKey, fontID, name);
 			},
 			createBlankDocument: async (title, width, height) => {
 				assertOwnerAlive();
@@ -7243,12 +8397,12 @@ export function createAssistantFeature(api) {
 		btn.textContent = preset.label;
 		btn.addEventListener("click", async () => {
 			hideMenu(ui.presetMenu);
-			const { next } = readFromControls();
+			const { next, applyCache } = readFromControls();
 			const name = uniqueProfileName(preset.label, next.profiles);
 			next.profiles = [...next.profiles, { name, protocol: preset.protocol, endpoint: preset.endpoint, key: "", model: "" }];
 			next.current = name;
 			resetKeyMask();
-			if (await applySettings(next, true)) api.setStatus("已新增", false);
+			if (await applySettings(next, true, applyCache)) api.setStatus("已新增", false);
 		});
 		return btn;
 	}));
@@ -7262,13 +8416,15 @@ export function createAssistantFeature(api) {
 		const next = window.ofdgoConfig.normalizeIntelligence(settings);
 		const active = getActiveProfile(next);
 		if (!active) return;
-		controller.cachedModels.delete(active.name);
 		const remain = next.profiles.filter(p => p.name !== active.name);
 		next.profiles = remain;
 		next.current = remain.length ? remain[0].name : "";
 		resetKeyMask();
-		if (await applySettings(next, true)) {
-			persistModelCache(next.profiles);
+		if (await applySettings(next, true, saved => {
+			controller.cachedModels.delete(active.name);
+			controller.modelLimits.delete(active.name);
+			persistModelCache(saved.profiles);
+		})) {
 			api.setStatus("已删除", false);
 		}
 	});
@@ -7311,13 +8467,13 @@ export function createAssistantFeature(api) {
 	});
 	ui.protocol.addEventListener("change", async () => {
 		hideMenu(ui.modelMenu);
-		const { next, nameError } = readFromControls();
+		const { next, nameError, applyCache } = readFromControls();
 		const active = getActiveProfile(next);
 		if (!active) return;
 		if (!active.endpoint && active.protocol === "gemini") {
 			next.profiles = next.profiles.map(p => p.name === active.name ? { ...p, endpoint: GEMINI_ENDPOINT } : p);
 		}
-		if (await applySettings(next, true)) api.setStatus(nameError || "", false);
+		if (await applySettings(next, true, applyCache)) api.setStatus(nameError || "", false);
 	});
 	for (const radio of ui.section.querySelectorAll('input[type="radio"]')) {
 		radio.addEventListener("change", () => {
@@ -7354,14 +8510,16 @@ export function createAssistantFeature(api) {
 		setBusy(true);
 		api.setStatus("正在拉取", true);
 		try {
-			const models = await fetchAIModels(active.protocol, active, fetchSignal);
+			const { models, limits, filteredCount } = await fetchAIModels(active.protocol, active, fetchSignal);
 			if (settings.profiles.some(p => p.name === targetName)) {
 				controller.cachedModels.set(targetName, models);
+				if (limits.size) controller.modelLimits.set(targetName, limits);
+				else controller.modelLimits.delete(targetName);
 				persistModelCache(settings.profiles);
 				syncControls();
 				if (getActiveProfile(settings)?.name === targetName && !getActiveProfile(settings)?.model && models.length) openModelMenu("");
 			}
-			api.setStatus(models.length ? `已获取${models.length}项` : "无模型", false);
+			api.setStatus(models.length ? `已获取${models.length}项` : (filteredCount > 0 ? "无120K以上模型" : "无模型"), false);
 		} catch (err) {
 			api.reportError(err);
 		} finally {
@@ -7391,8 +8549,9 @@ export function createAssistantFeature(api) {
 	if (!nativeHost) {
 		void applySettings(window.ofdgoConfig.read().intelligence, false);
 		window.addEventListener("storage", event => {
-			if (event.key === MODELS_KEY || event.key === null) {
+			if (event.key === MODELS_KEY || event.key === MODEL_LIMITS_KEY || event.key === null) {
 				controller.cachedModels = loadCachedModels();
+				controller.modelLimits = loadCachedModelLimits();
 				syncControls();
 			}
 			if (event.key === window.ofdgoConfig.storageKey || event.key === null) {

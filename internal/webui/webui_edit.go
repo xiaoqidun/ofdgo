@@ -70,11 +70,12 @@ type headerFooterActionInfo struct {
 	ManagedObjects map[string]map[string][]string `json:"managedObjects,omitempty"`
 }
 
-// flowContentActionInfo 携带文档编辑状态、流式排版统计结果与新创建对象选区
+// flowContentActionInfo 携带文档编辑状态、流式排版统计结果、新增字体映射与新创建对象选区
 type flowContentActionInfo struct {
 	editorInfo
-	Flow        ofdgo.FlowResult `json:"flow"`
-	SelectedIDs []string         `json:"selectedIDs,omitempty"`
+	Flow        ofdgo.FlowResult  `json:"flow"`
+	AddedFonts  map[string]string `json:"addedFonts,omitempty"`
+	SelectedIDs []string          `json:"selectedIDs,omitempty"`
 }
 
 // pathExtraStyle 描述图形插入与样式更新时的可选透明度及线性/径向渐变扩展参数
@@ -7083,7 +7084,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 	ctx := e.operationContext()
 	if e.currentSession != nil && editor == e.currentEditor && e.currentSession.Reader != nil && e.currentSession.doc != nil && e.currentSession.Renderer.RenderAnnotations() == annotations {
 		changes := editor.Changes()
-		if !changes.All && len(changes.Pages) > 0 && !changes.FontsOverwritten && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() && previewPagesAnnotationsMatch(ctx, editor, e.currentSession, changes.Pages) {
+		if !changes.All && len(changes.Pages) > 0 && !changes.FontsOverwritten && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() {
 			sess := e.currentSession
 			if e.forkLock != nil {
 				e.forkLock.Lock()
@@ -7091,6 +7092,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 			syncErr := editor.SyncPreviewReader(ctx, sess.Reader, changes.Pages)
 			if syncErr == nil {
 				sess.Renderer.RebindReaderIncremental(sess.Reader)
+				sess.bumpRenderEpoch()
 				sess.clearBackendRenderers()
 				if nextDoc, docErr := sess.Reader.DocStructureContext(ctx); docErr == nil && nextDoc != nil {
 					sess.doc = nextDoc
@@ -8347,25 +8349,25 @@ func (e *businessEngine) tableAction(args []platformValue) (any, error) {
 		}
 	}
 	var payload struct {
-		Row            int                  `json:"row"`
-		Col            int                  `json:"col"`
-		StartRow       int                  `json:"startRow"`
-		StartCol       int                  `json:"startCol"`
-		EndRow         int                  `json:"endRow"`
-		EndCol         int                  `json:"endCol"`
-		X              float64              `json:"x"`
-		Y              float64              `json:"y"`
-		Width          float64              `json:"width"`
-		Height         float64              `json:"height"`
-		KeepTotalWidth bool                 `json:"keepTotalWidth"`
-		Rows           int                  `json:"rows"`
-		Cols           int                  `json:"cols"`
-		AutoHeight     *bool                `json:"autoHeight"`
-		PadV           *float64             `json:"padV"`
-		PadH           *float64             `json:"padH"`
-		Header         *bool                `json:"header"`
-		Preset         ofdgo.TablePreset    `json:"preset"`
-		Grid           [][]string           `json:"grid"`
+		Row            int               `json:"row"`
+		Col            int               `json:"col"`
+		StartRow       int               `json:"startRow"`
+		StartCol       int               `json:"startCol"`
+		EndRow         int               `json:"endRow"`
+		EndCol         int               `json:"endCol"`
+		X              float64           `json:"x"`
+		Y              float64           `json:"y"`
+		Width          float64           `json:"width"`
+		Height         float64           `json:"height"`
+		KeepTotalWidth bool              `json:"keepTotalWidth"`
+		Rows           int               `json:"rows"`
+		Cols           int               `json:"cols"`
+		AutoHeight     *bool             `json:"autoHeight"`
+		PadV           *float64          `json:"padV"`
+		PadH           *float64          `json:"padH"`
+		Header         *bool             `json:"header"`
+		Preset         ofdgo.TablePreset `json:"preset"`
+		Grid           [][]string        `json:"grid"`
 		Cells          []struct {
 			Row  int    `json:"row"`
 			Col  int    `json:"col"`
@@ -9150,6 +9152,7 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 		}
 	}
 	var flowRes ofdgo.FlowResult
+	var addedFonts map[string]string
 	result, err := e.changeObjects(func() error {
 		ctx := e.operationContext()
 		if len(extraFonts) > 0 {
@@ -9164,6 +9167,7 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 				}
 				fontMap[item.key] = fontID
 			}
+			addedFonts = fontMap
 			if id, ok := fontMap[strings.TrimSpace(spec.Font)]; ok {
 				spec.Font = id
 			}
@@ -9200,6 +9204,10 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 				return err
 			}
 			spec.Font = fontID
+			if addedFonts == nil {
+				addedFonts = make(map[string]string, 1)
+			}
+			addedFonts["__base__"] = fontID
 		}
 		res, err := e.currentEditor.AppendFlowContent(ctx, startPage, startY, spec)
 		if err != nil {
@@ -9214,6 +9222,7 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 	return flowContentActionInfo{
 		editorInfo:  result.(editorInfo),
 		Flow:        flowRes,
+		AddedFonts:  addedFonts,
 		SelectedIDs: flowRes.ObjectIDs,
 	}, nil
 }

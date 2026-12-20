@@ -34,6 +34,7 @@ import (
 	"time"
 )
 
+// 签名写入模式常量
 const (
 	// SignatureAppend 追加签署，要求原活动签名有效且未保护签名列表
 	SignatureAppend SignatureWriteMode = iota
@@ -190,7 +191,7 @@ func signatureDocumentDirectory(ctx context.Context, r *Reader, index int, body 
 		}
 	}
 	if body.versioned {
-		view := &Reader{zip: r.zip, encrypted: r.encryptedSource(), files: r.files, documentIndex: index, runtime: r.runtime, compatibility: r.compatibility}
+		view := &Reader{zip: r.zip, fastZip: r.fastZip, encrypted: r.encryptedSource(), files: r.files, documentIndex: index, runtime: r.runtime, compatibility: r.compatibility}
 		if view.initRootContext(ctx) == nil {
 			if root, err := view.DocumentRootContext(ctx); err == nil {
 				dir := path.Dir(cleanPackagePath(root))
@@ -232,10 +233,19 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 		if err := r.initRootContext(ctx); err != nil {
 			return 0, err
 		}
-	} else if err := r.indexPackageContext(ctx); err != nil {
-		return 0, err
+	} else if r.fastZip == nil || r.zip != nil || len(r.files) > 0 || r.encryptedSource() != nil {
+		if err := r.indexPackageContext(ctx); err != nil {
+			return 0, err
+		}
 	}
 	baseZip := r.zip
+	if baseZip == nil && r.fastZip != nil {
+		var err error
+		baseZip, err = r.fastZip.stdZipReader()
+		if err != nil {
+			return 0, err
+		}
+	}
 	encSource := r.encryptedSource()
 	overlay := make(map[string][]byte, len(r.files)+8)
 	for name, data := range r.files {
@@ -1664,7 +1674,7 @@ func (r *Reader) isSignatureListFile(ctx context.Context, name string) (bool, er
 // 入参: ctx 取消上下文, r 阅读器, verLoc 版本描述文件路径, replaceFrom 需替换的旧路径，可为空, replaceTo 替换目标路径, addFiles 新增文件路径, removeFiles 需移除文件路径
 // 返回: []byte 原始字节, []byte 更新后字节，未改动时为nil, error 读取或编码错误
 func signatureUpdateVersionManifest(ctx context.Context, r *Reader, verLoc, replaceFrom, replaceTo string, addFiles []string, removeFiles map[string]bool) ([]byte, []byte, error) {
-	if r.fileIndex == nil && (r.zip != nil || r.encrypted != nil) {
+	if r.fileIndex == nil && r.fastZip == nil && (r.zip != nil || r.encrypted != nil) {
 		indexed := *r
 		if err := indexed.indexPackageContext(ctx); err != nil {
 			return nil, nil, err

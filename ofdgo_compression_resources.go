@@ -114,8 +114,8 @@ func outputResourceSize(reader *Reader, parts map[string][]byte, name string) (u
 		if data, ok := reader.files[actual]; ok {
 			return uint64(len(data)), nil
 		}
-		if file, ok := reader.packageFile(actual); ok {
-			return file.UncompressedSize64, nil
+		if size, ok := reader.archiveUncompressedSize(actual); ok {
+			return size, nil
 		}
 		if src := reader.encryptedSource(); src != nil {
 			if size, ok := src.size(actual); ok {
@@ -546,9 +546,10 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 	}
 	names := make(map[string]bool)
 	if reader != nil {
-		for name := range reader.fileIndex {
+		reader.forEachArchivePath(func(name string) bool {
 			names[name] = true
-		}
+			return true
+		})
 		for name := range reader.files {
 			names[name] = true
 		}
@@ -2537,7 +2538,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		return false, nil
 	}
 	reader := e.source.reader
-	if reader.zip == nil || reader.ofd == nil || len(reader.ofd.DocBody) == 0 {
+	if !reader.hasArchive() || reader.ofd == nil || len(reader.ofd.DocBody) == 0 {
 		return false, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -2557,12 +2558,13 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 			queue = append(queue, reader.resolvePackagePath(entry))
 		}
 	}
-	seen := make(map[string]bool, len(reader.fileIndex))
+	seen := make(map[string]bool, reader.archiveEntryCount())
 	scannedClean := make(map[string]bool, len(e.pages)+16)
 	patternFound := false
 	type prescanJob struct {
-		name string
-		zf   *zip.File
+		name    string
+		zf      *zip.File
+		fastIdx int
 	}
 	type prescanResult struct {
 		name       string
@@ -2575,11 +2577,18 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		readOK     bool
 		fromCache  bool
 	}
-	scanOne := func(name string, zf *zip.File) prescanResult {
+	scanOne := func(name string, zf *zip.File, fastIdx int) prescanResult {
 		var data []byte
 		release := nopZipRelease
 		var err error
-		if zf != nil && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
+		if fastIdx >= 0 {
+			m := reader.fastZip.entry(fastIdx).method
+			if m == zip.Deflate || m == zip.Store {
+				data, release, err = readFastZipInternal(ctx, reader.fastZip, fastIdx, name, entryLimit, true)
+			} else {
+				data, release, err = reader.readFileViewPooledContext(ctx, name)
+			}
+		} else if zf != nil && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
 			data, release, err = readZipFilePooledContext(ctx, zf, name, entryLimit)
 		} else {
 			data, release, err = reader.readFileViewPooledContext(ctx, name)
@@ -2620,10 +2629,17 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 				continue
 			}
 			var zf *zip.File
+			fastIdx := -1
 			if reader.files[name] == nil {
-				zf, _ = reader.packageFile(name)
+				if reader.fastZip != nil && reader.zip == nil {
+					if idx, ok := reader.fastZip.lookup(name); ok {
+						fastIdx = idx
+					}
+				} else {
+					zf, _ = reader.packageFile(name)
+				}
 			}
-			batch = append(batch, prescanJob{name: name, zf: zf})
+			batch = append(batch, prescanJob{name: name, zf: zf, fastIdx: fastIdx})
 		}
 		queue = queue[:0]
 		if len(batch) == 0 {
@@ -2632,17 +2648,23 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		results := make([]prescanResult, len(batch))
 		var parallelIdxs []int
 		for i, job := range batch {
-			if sourceCache != nil && job.zf != nil {
+			if sourceCache != nil && (job.zf != nil || job.fastIdx >= 0) {
 				if cached, ok := sourceCache.get(editorSourceScanKey{name: job.name}); ok {
 					results[i] = prescanResult{name: job.name, refs: cached.refs, resource: cached.resource, handled: true, safe: true, fromCache: true}
 					continue
 				}
 			}
-			if job.zf != nil && (job.zf.Method == zip.Deflate || job.zf.Method == zip.Store) {
+			if job.fastIdx >= 0 {
+				m := reader.fastZip.entry(job.fastIdx).method
+				if m == zip.Deflate || m == zip.Store {
+					parallelIdxs = append(parallelIdxs, i)
+					continue
+				}
+			} else if job.zf != nil && (job.zf.Method == zip.Deflate || job.zf.Method == zip.Store) {
 				parallelIdxs = append(parallelIdxs, i)
 				continue
 			}
-			results[i] = scanOne(job.name, nil)
+			results[i] = scanOne(job.name, nil, -1)
 		}
 		if len(parallelIdxs) >= 4 && workers > 1 {
 			wCount := min(workers, len(parallelIdxs))
@@ -2660,7 +2682,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 						if ctx.Err() != nil {
 							return
 						}
-						results[idx] = scanOne(batch[idx].name, batch[idx].zf)
+						results[idx] = scanOne(batch[idx].name, batch[idx].zf, batch[idx].fastIdx)
 					}
 				}()
 			}
@@ -2670,7 +2692,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				results[idx] = scanOne(batch[idx].name, batch[idx].zf)
+				results[idx] = scanOne(batch[idx].name, batch[idx].zf, batch[idx].fastIdx)
 			}
 		}
 		if err := ctx.Err(); err != nil {

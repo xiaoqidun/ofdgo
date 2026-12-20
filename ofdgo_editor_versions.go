@@ -1475,19 +1475,26 @@ func (r *Reader) retireVersionFiles(ctx context.Context, candidates map[string]b
 	}
 	delete(candidates, "OFD.xml")
 	delete(candidates, r.resolvePackagePath("OFD.xml"))
-	for name := range candidates {
-		if err := ctx.Err(); err != nil {
-			return err
+	if len(candidates) != 0 {
+		for name := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			delete(r.files, name)
 		}
-		delete(r.files, name)
-	}
-	if r.zip != nil {
-		pruneReaderZip(r, func(file *zip.File) bool {
-			return !candidates[cleanPackagePath(file.Name)]
-		})
-	}
-	if src := r.encryptedSource(); src != nil {
-		r.setEncryptedSource(src.omit(candidates))
+		if r.fastZip != nil && r.zip == nil {
+			if err := r.materializeStdZip(ctx, true); err != nil {
+				return err
+			}
+		}
+		if r.zip != nil {
+			pruneReaderZip(r, func(file *zip.File) bool {
+				return !candidates[cleanPackagePath(file.Name)]
+			})
+		}
+		if src := r.encryptedSource(); src != nil {
+			r.setEncryptedSource(src.omit(candidates))
+		}
 	}
 	return nil
 }

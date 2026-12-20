@@ -133,34 +133,66 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 		defer operation.cancel()
 		ctx = operation
 	}
-	editor := e.currentEditor
-	if editor == nil {
-		var err error
-		editor, err = e.currentSession.Reader.EditorContext(ctx)
+	source := e.currentSession.Renderer
+	var document *ofdgo.PrintDocument
+	var err error
+	if e.currentEditor == nil {
+		document, err = source.PreparePrint(ctx, options)
+	} else {
+		if err = e.currentEditor.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+		var reader *ofdgo.Reader
+		reader, err = e.currentEditor.Reader(ctx)
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = editor.Close() }()
-	} else {
-		mismatch, err := e.editorTargetMismatch()
-		if err != nil {
-			return nil, err
+		defer func() {
+			if reader != nil {
+				_ = reader.Close()
+			}
+		}()
+		mismatch, mismatchErr := e.editorTargetMismatch()
+		if mismatchErr != nil {
+			return nil, mismatchErr
 		}
 		if mismatch {
-			snapshot, err := editor.Snapshot(ctx)
-			if err != nil {
-				return nil, err
+			docIndex := e.currentSession.Reader.DocumentIndex()
+			verID, verErr := e.currentSession.Reader.DocumentVersionID()
+			if verErr != nil {
+				return nil, verErr
 			}
-			defer func() { _ = snapshot.Close() }()
-			if _, err := e.alignEditorTarget(ctx, snapshot); err != nil {
-				return nil, err
+			if reader.DocumentIndex() != docIndex {
+				next, docErr := reader.DocumentContext(ctx, docIndex)
+				if docErr != nil {
+					return nil, docErr
+				}
+				_ = reader.Close()
+				reader = next
 			}
-			editor = snapshot
+			curVer, curVerErr := reader.DocumentVersionID()
+			if curVerErr != nil {
+				return nil, curVerErr
+			}
+			if curVer != verID {
+				next, switchErr := reader.DocumentVersionContext(ctx, verID)
+				if switchErr != nil {
+					return nil, switchErr
+				}
+				_ = reader.Close()
+				reader = next
+			}
 		}
+		dirs, fonts := source.FontSources()
+		renderer := ofdgo.NewRenderer(
+			reader,
+			ofdgo.WithRenderBackends(source.Backends()),
+			ofdgo.WithRenderCompatibility(source.Compatibility()),
+			ofdgo.WithFontDirs(dirs...),
+			ofdgo.WithFontFS(fonts...),
+		)
+		document, err = renderer.PreparePrint(ctx, options)
 	}
-	source := e.currentSession.Renderer
-	dirs, fonts := source.FontSources()
-	document, err := editor.PreparePrint(ctx, options, ofdgo.WithRenderBackends(source.Backends()), ofdgo.WithRenderCompatibility(source.Compatibility()), ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(fonts...))
 	if err != nil {
 		return nil, err
 	}

@@ -1488,8 +1488,8 @@ func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSumma
 			files := r.currentFiles()
 			if data, ok := files[actual]; ok {
 				item.Size = uint64(len(data))
-			} else if file, ok := r.packageFile(actual); ok {
-				item.Size = file.UncompressedSize64
+			} else if size, ok := r.archiveUncompressedSize(actual); ok {
+				item.Size = size
 			} else if size, ok := r.encryptedSource().size(actual); ok {
 				item.Size = size
 			} else {
@@ -2450,8 +2450,8 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			actual := r.resolvePackagePath(item.File)
 			if data, ok := files[actual]; ok {
 				item.Size = uint64(len(data))
-			} else if file, ok := r.packageFile(actual); ok {
-				item.Size = file.UncompressedSize64
+			} else if size, ok := r.archiveUncompressedSize(actual); ok {
+				item.Size = size
 			} else if size, ok := r.encryptedSource().size(actual); ok {
 				item.Size = size
 			} else {

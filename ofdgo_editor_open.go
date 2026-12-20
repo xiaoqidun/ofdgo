@@ -1218,37 +1218,55 @@ func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorPr
 		return editorXMLMaxID(bytes.NewReader(data))
 	}
 	limit := reader.entryLimit()
-	if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
-		if raw, openErr := zf.OpenRaw(); openErr == nil {
-			var src io.Reader = raw
-			if zf.Method == zip.Deflate {
-				if s.flate == nil {
-					s.flate = gfxgo.AcquireFlateReader(raw)
-				} else {
-					_ = s.flate.Reset(raw, nil)
-				}
-				src = s.flate
+	var raw io.Reader
+	var rawMethod uint16
+	var openErr error
+	hasFastRaw := false
+	if reader.fastZip != nil && reader.zip == nil {
+		if idx, ok := reader.fastZip.lookup(clean); ok {
+			ent := reader.fastZip.entry(idx)
+			m := ent.method
+			sz := ent.uncompSize
+			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+				raw, openErr = reader.fastZip.openRaw(idx)
+				rawMethod = m
+				hasFastRaw = openErr == nil
 			}
-			if s.buf.Cap() > 1<<20 {
-				s.buf = bytes.Buffer{}
+		}
+	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		raw, openErr = zf.OpenRaw()
+		rawMethod = zf.Method
+		hasFastRaw = openErr == nil
+	}
+	if hasFastRaw {
+		var src io.Reader = raw
+		if rawMethod == zip.Deflate {
+			if s.flate == nil {
+				s.flate = gfxgo.AcquireFlateReader(raw)
 			} else {
-				s.buf.Reset()
+				_ = s.flate.Reset(raw, nil)
 			}
-			maxRead := int64(editorMaxIDFastLimit)
-			if limit > 0 && limit < maxRead {
-				maxRead = limit
+			src = s.flate
+		}
+		if s.buf.Cap() > 1<<20 {
+			s.buf = bytes.Buffer{}
+		} else {
+			s.buf.Reset()
+		}
+		maxRead := int64(editorMaxIDFastLimit)
+		if limit > 0 && limit < maxRead {
+			maxRead = limit
+		}
+		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
+		if copyErr == nil && n <= maxRead {
+			data := s.buf.Bytes()
+			if id, fast := scanFastOFDXMLMaxID(data); fast {
+				return id, nil
 			}
-			n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
-			if copyErr == nil && n <= maxRead {
-				data := s.buf.Bytes()
-				if id, fast := scanFastOFDXMLMaxID(data); fast {
-					return id, nil
-				}
-				return editorXMLMaxID(bytes.NewReader(data))
-			}
-			if limit > 0 && n > limit {
-				return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-			}
+			return editorXMLMaxID(bytes.NewReader(data))
+		}
+		if limit > 0 && n > limit {
+			return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
 		}
 	}
 	input, err := reader.openFile(clean)
@@ -1325,37 +1343,55 @@ func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Read
 		return fallbackScan(bytes.NewReader(data))
 	}
 	limit := reader.entryLimit()
-	if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
-		if raw, openErr := zf.OpenRaw(); openErr == nil {
-			var src io.Reader = raw
-			if zf.Method == zip.Deflate {
-				if s.flate == nil {
-					s.flate = gfxgo.AcquireFlateReader(raw)
-				} else {
-					_ = s.flate.Reset(raw, nil)
-				}
-				src = s.flate
+	var raw io.Reader
+	var rawMethod uint16
+	var openErr error
+	hasFastRaw := false
+	if reader.fastZip != nil && reader.zip == nil {
+		if idx, ok := reader.fastZip.lookup(clean); ok {
+			ent := reader.fastZip.entry(idx)
+			m := ent.method
+			sz := ent.uncompSize
+			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+				raw, openErr = reader.fastZip.openRaw(idx)
+				rawMethod = m
+				hasFastRaw = openErr == nil
 			}
-			if s.buf.Cap() > 1<<20 {
-				s.buf = bytes.Buffer{}
+		}
+	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		raw, openErr = zf.OpenRaw()
+		rawMethod = zf.Method
+		hasFastRaw = openErr == nil
+	}
+	if hasFastRaw {
+		var src io.Reader = raw
+		if rawMethod == zip.Deflate {
+			if s.flate == nil {
+				s.flate = gfxgo.AcquireFlateReader(raw)
 			} else {
-				s.buf.Reset()
+				_ = s.flate.Reset(raw, nil)
 			}
-			maxRead := int64(editorMaxIDFastLimit)
-			if limit > 0 && limit < maxRead {
-				maxRead = limit
+			src = s.flate
+		}
+		if s.buf.Cap() > 1<<20 {
+			s.buf = bytes.Buffer{}
+		} else {
+			s.buf.Reset()
+		}
+		maxRead := int64(editorMaxIDFastLimit)
+		if limit > 0 && limit < maxRead {
+			maxRead = limit
+		}
+		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
+		if copyErr == nil && n <= maxRead {
+			data := s.buf.Bytes()
+			if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+				return val, found, nil
 			}
-			n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
-			if copyErr == nil && n <= maxRead {
-				data := s.buf.Bytes()
-				if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
-					return val, found, nil
-				}
-				return fallbackScan(bytes.NewReader(data))
-			}
-			if limit > 0 && n > limit {
-				return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-			}
+			return fallbackScan(bytes.NewReader(data))
+		}
+		if limit > 0 && n > limit {
+			return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
 		}
 	}
 	input, err := reader.openFile(clean)
@@ -1461,10 +1497,11 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 		}
 		return maximum, nil
 	}
-	names := make(map[string]bool, len(reader.fileIndex)+len(reader.files))
-	for name := range reader.fileIndex {
+	names := make(map[string]bool, reader.archiveEntryCount()+len(reader.files))
+	reader.forEachArchivePath(func(name string) bool {
 		names[name] = true
-	}
+		return true
+	})
 	for name := range reader.files {
 		names[name] = true
 	}
@@ -1484,7 +1521,7 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 	if cacheableArchive {
 		for name := range reader.files {
 			clean := cleanPackagePath(name)
-			if _, inZip := reader.fileIndex[clean]; inZip || enc.has(clean) {
+			if reader.hasArchivePath(clean) || enc.has(clean) {
 				cacheableArchive = false
 				break
 			}

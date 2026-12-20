@@ -96,20 +96,50 @@ func readWindowsRegistryFonts(root registry.Key, sysDir, userDir string, isUser 
 	return files
 }
 
-// indexWindowsRegistryFontName 剥离注册表字体类型标记并按&拆分多面名登记到Tier-0索引
+// indexWindowsRegistryFontName 剥离注册表字体类型标记并按&拆分多面名、PostScript基名与文件词干登记到Tier-0索引
 // 入参: index 规范化名称索引, rawName 注册表值名, path 规范化字体路径
 func indexWindowsRegistryFontName(index map[string][]registryFontCandidate, rawName, path string) {
 	parts := parseWindowsRegistryFontNames(rawName)
+	var stemBold, stemItalic bool
 	for _, part := range parts {
 		base, bold, italic := SplitNameStyle(part)
+		stemBold = stemBold || bold
+		stemItalic = stemItalic || italic
 		cand := registryFontCandidate{path: path, bold: bold, italic: italic}
 		if norm := NormalizeName(part); norm != "" {
 			appendRegistryCandidate(index, norm, cand)
 		}
 		if baseNorm := NormalizeName(base); baseNorm != "" {
 			appendRegistryCandidate(index, baseNorm, cand)
+			if trimmed := trimRegistryPostScriptSuffix(baseNorm); trimmed != "" && trimmed != baseNorm {
+				appendRegistryCandidate(index, trimmed, cand)
+			}
 		}
 	}
+	baseName := filepath.Base(path)
+	if dot := strings.LastIndexByte(baseName, '.'); dot > 0 {
+		stem := baseName[:dot]
+		stemBase, sb, si := SplitNameStyle(stem)
+		cand := registryFontCandidate{path: path, bold: stemBold || sb, italic: stemItalic || si}
+		if norm := NormalizeName(stem); len(norm) >= 3 {
+			appendRegistryCandidate(index, norm, cand)
+		}
+		if baseNorm := NormalizeName(stemBase); len(baseNorm) >= 3 {
+			appendRegistryCandidate(index, baseNorm, cand)
+		}
+	}
+}
+
+// trimRegistryPostScriptSuffix 剥离注册表规范名尾部的PostScript技术后缀
+// 入参: norm 规范化字体名
+// 返回: string 剥离后缀后的家族名
+func trimRegistryPostScriptSuffix(norm string) string {
+	for _, suffix := range []string{"psmt", "psstd", "std", "mt"} {
+		if strings.HasSuffix(norm, suffix) && len(norm) > len(suffix)+2 {
+			return norm[:len(norm)-len(suffix)]
+		}
+	}
+	return norm
 }
 
 // parseWindowsRegistryFontNames 剥离尾部格式括号标签并拆分&连接的多面字体名称
@@ -252,7 +282,8 @@ func windowsHandleIdentity(path string, needID bool) (string, string) {
 			id = strconv.FormatUint(uint64(info.VolumeSerialNumber), 16) + ":" + strconv.FormatUint(uint64(info.FileIndexHigh), 16) + ":" + strconv.FormatUint(uint64(info.FileIndexLow), 16)
 		}
 	}
-	buf := make([]uint16, 260)
+	var stackBuf [260]uint16
+	buf := stackBuf[:]
 	var finalPath string
 	for {
 		n, pathErr := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), winFileNameNormalized)

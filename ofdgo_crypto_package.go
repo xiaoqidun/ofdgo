@@ -710,7 +710,7 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err := validateEncryptionOptions(options); err != nil {
 		return 0, err
 	}
-	if len(r.fileIndex) == 0 && len(r.files) == 0 && len(r.fileNames) == 0 && r.encryptedSource() == nil {
+	if r.archiveEntryCount() == 0 && len(r.files) == 0 && len(r.fileNames) == 0 && r.encryptedSource() == nil {
 		if err := r.indexPackageContext(ctx); err != nil {
 			return 0, err
 		}
@@ -1717,6 +1717,9 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	if len(settings.credentials) == 0 {
 		return ErrCredentialsRequired
 	}
+	if err := r.materializeStdZip(ctx, true); err != nil {
+		return err
+	}
 	limit := r.entryLimit()
 	nodes := make(map[string]decryptNode, len(r.fileIndex)+len(r.files))
 	for name, idx := range r.fileIndex {
@@ -2006,7 +2009,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			clear(key)
 		}
 	}
-	r.zip, r.files, r.encryption = nil, rawFiles, state
+	r.zip, r.fastZip, r.files, r.encryption = nil, nil, rawFiles, state
 	r.adoptEncryptionHold()
 	delivered = true
 	return nil

@@ -24,6 +24,7 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
@@ -36,6 +37,23 @@ const (
 	maxExportImageResizePixels uint64 = 16 << 20
 	maxExportImageBuffer       uint64 = 256 << 20
 )
+
+// pngStreamStageBytes与上限常量控制流式PNG分块写入粒度与池化缓冲回收上限
+const (
+	pngStreamStageBytes    = 64 << 10
+	pngStreamPoolArenaMax  = 8 << 20
+	pngStreamPoolOutBufMax = 8 << 20
+)
+
+// pngStreamScratchPool 全局池化流式RGBA PNG分流工作区，消除重复行缓冲与zlib目标扩容
+var pngStreamScratchPool = sync.Pool{
+	New: func() any {
+		return &pngStreamScratch{
+			rgbStage:   make([]byte, 0, pngStreamStageBytes),
+			alphaStage: make([]byte, 0, pngStreamStageBytes),
+		}
+	},
+}
 
 // EncodedImageStream 保存已编码待流式写出的PDF图像及可选软蒙版数据
 type EncodedImageStream struct {
@@ -53,6 +71,15 @@ type rgba8ProbeResult struct {
 	alphaBinary   bool
 	rgbPreferUp   bool
 	alphaPreferUp bool
+}
+
+// pngStreamScratch 复用流式RGBA PNG解压分流阶段的行缓冲、64KB分块提交缓冲与压缩输出缓冲
+type pngStreamScratch struct {
+	arena      []byte
+	rgbStage   []byte
+	alphaStage []byte
+	rgbBuf     bytes.Buffer
+	alphaBuf   bytes.Buffer
 }
 
 // EncodeRawImageStream 按压缩配置编码直通JPEG、JPX或JBIG2原始流，无更小候选时零重编码直通
@@ -1545,32 +1572,81 @@ func makeIndexedImageDict(width, height, hival int, palette []byte, bpc int, dec
 	return dict
 }
 
-// pngStreamPaeth 按RFC 2083计算Paeth滤波预测字节
-// 入参: a 左邻, b 上邻, c 左上邻
-// 返回: byte 预测字节
-func pngStreamPaeth(a, b, c byte) byte {
-	pa := int(b) - int(c)
-	pb := int(a) - int(c)
-	pc := pa + pb
-	if pa < 0 {
-		pa = -pa
-	}
-	if pb < 0 {
-		pb = -pb
-	}
-	if pc < 0 {
-		pc = -pc
-	}
-	if pa <= pb && pa <= pc {
-		return a
-	}
-	if pb <= pc {
-		return b
-	}
-	return c
+// acquirePNGStreamScratch 从池中借用流式RGBA PNG工作区并重置分块与输出缓冲
+// 返回: *pngStreamScratch 复用工作区
+func acquirePNGStreamScratch() *pngStreamScratch {
+	s := pngStreamScratchPool.Get().(*pngStreamScratch)
+	s.rgbStage = s.rgbStage[:0]
+	s.alphaStage = s.alphaStage[:0]
+	s.rgbBuf.Reset()
+	s.alphaBuf.Reset()
+	return s
 }
 
-// encodeRawRGBAPNGStreaming 单遍解压8位RGBA PNG的IDAT载荷并直接行级分流压缩为PDF RGB流与惰性8位SMask，零整图NRGBA分配
+// releasePNGStreamScratch 将流式RGBA PNG工作区归还缓冲池，释放超限缓冲防驻留
+// 入参: s 复用工作区
+func releasePNGStreamScratch(s *pngStreamScratch) {
+	if s == nil {
+		return
+	}
+	if cap(s.arena) > pngStreamPoolArenaMax {
+		s.arena = nil
+	}
+	if cap(s.rgbStage) > pngStreamStageBytes*4 {
+		s.rgbStage = make([]byte, 0, pngStreamStageBytes)
+	}
+	if cap(s.alphaStage) > pngStreamStageBytes*4 {
+		s.alphaStage = make([]byte, 0, pngStreamStageBytes)
+	}
+	if s.rgbBuf.Cap() > pngStreamPoolOutBufMax {
+		s.rgbBuf = bytes.Buffer{}
+	} else {
+		s.rgbBuf.Reset()
+	}
+	if s.alphaBuf.Cap() > pngStreamPoolOutBufMax {
+		s.alphaBuf = bytes.Buffer{}
+	} else {
+		s.alphaBuf.Reset()
+	}
+	pngStreamScratchPool.Put(s)
+}
+
+// appendStreamRowStage 将单行原始或Up预测数据追加至64KB分块暂存缓冲，满块时批量提交给ZlibWriter
+// 入参: zw 目标ZlibWriter, stage 复用暂存缓冲, cur 当前行, prev 上一行(首行可为nil), useUp 是否启用Up预测器
+// 返回: []byte 更新后的暂存缓冲, error 压缩写入错误
+func appendStreamRowStage(zw *gfxgo.ZlibWriter, stage, cur, prev []byte, useUp bool) ([]byte, error) {
+	need := len(cur)
+	if useUp {
+		need++
+	}
+	if len(stage) > 0 && len(stage)+need > cap(stage) {
+		if _, err := zw.Write(stage); err != nil {
+			return stage[:0], err
+		}
+		stage = stage[:0]
+	}
+	if need > cap(stage) {
+		stage = make([]byte, 0, max(pngStreamStageBytes, need))
+	}
+	if !useUp {
+		stage = append(stage, cur...)
+		return stage, nil
+	}
+	off := len(stage)
+	stage = stage[:off+need]
+	stage[off] = 2
+	dst := stage[off+1:]
+	if prev == nil {
+		copy(dst, cur)
+	} else {
+		for i, v := range cur {
+			dst[i] = v - prev[i]
+		}
+	}
+	return stage, nil
+}
+
+// encodeRawRGBAPNGStreaming 单遍解压8位RGBA PNG的IDAT载荷并经SIMD反滤波与64KB分块批量压缩为PDF RGB流与惰性8位SMask
 // 入参: ctx 取消Context, idat 合并IDAT载荷, w 图像宽, h 图像高, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 解码、压缩或取消错误
 func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int, interpolate *bool) (EncodedImageStream, error) {
@@ -1585,9 +1661,14 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 	n := w * h
 	rgbUseUp := h > 1 && n*3 >= 64
 	alphaUseUp := h > 1 && n >= 64
-	var rgbBuf, alphaBuf bytes.Buffer
-	rgbBuf.Grow(min(max(256, len(idat)), 4<<20))
-	rgbZW := gfxgo.AcquireZlibWriter(&rgbBuf, level)
+	sc := acquirePNGStreamScratch()
+	defer releasePNGStreamScratch(sc)
+	rgbRowLen := w * 3
+	estRGBCap := min(max(4096, len(idat)+len(idat)/4, rgbRowLen*2), 4<<20)
+	if sc.rgbBuf.Cap() < estRGBCap {
+		sc.rgbBuf.Grow(estRGBCap)
+	}
+	rgbZW := gfxgo.AcquireZlibWriter(&sc.rgbBuf, level)
 	defer func() {
 		if rgbZW != nil {
 			_ = rgbZW.Close()
@@ -1602,38 +1683,37 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 		}
 	}()
 	rowBytes := w * 4
-	rgbRowLen := w * 3
-	arenaLen := (1 + rowBytes) + rowBytes + rowBytes + rgbRowLen + w
+	arenaLen := 2*(1+rowBytes) + rgbRowLen + w
 	if rgbUseUp {
-		arenaLen += rgbRowLen + (rgbRowLen + 1)
+		arenaLen += rgbRowLen
 	}
 	if alphaUseUp {
-		arenaLen += w + (w + 1)
+		arenaLen += w
 	}
-	arena := make([]byte, arenaLen)
+	if cap(sc.arena) < arenaLen {
+		sc.arena = make([]byte, arenaLen)
+	} else {
+		sc.arena = sc.arena[:arenaLen]
+	}
 	off := 0
-	rawRow := arena[off : off+1+rowBytes]
+	rawCur := sc.arena[off : off+1+rowBytes]
 	off += 1 + rowBytes
-	curRGBA := arena[off : off+rowBytes]
-	off += rowBytes
-	prevRGBA := arena[off : off+rowBytes]
-	off += rowBytes
-	rgbCur := arena[off : off+rgbRowLen]
+	rawPrev := sc.arena[off : off+1+rowBytes]
+	off += 1 + rowBytes
+	rgbCur := sc.arena[off : off+rgbRowLen]
 	off += rgbRowLen
-	aCur := arena[off : off+w]
+	aCur := sc.arena[off : off+w]
 	off += w
-	var rgbPrev, rgbEnc, aPrev, aEnc []byte
+	var rgbPrev, aPrev []byte
 	if rgbUseUp {
-		rgbPrev = arena[off : off+rgbRowLen]
+		rgbPrev = sc.arena[off : off+rgbRowLen]
 		off += rgbRowLen
-		rgbEnc = arena[off : off+rgbRowLen+1]
-		off += rgbRowLen + 1
 	}
 	if alphaUseUp {
-		aPrev = arena[off : off+w]
-		off += w
-		aEnc = arena[off : off+w+1]
+		aPrev = sc.arena[off : off+w]
 	}
+	rgbStage := sc.rgbStage[:0]
+	alphaStage := sc.alphaStage[:0]
 	hasAlpha := false
 	for y := range h {
 		if y&63 == 0 {
@@ -1641,42 +1721,19 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 				return EncodedImageStream{}, err
 			}
 		}
-		if _, err := io.ReadFull(zr, rawRow); err != nil {
+		if _, err := io.ReadFull(zr, rawCur); err != nil {
 			return EncodedImageStream{}, err
 		}
-		filter := rawRow[0]
-		src := rawRow[1:]
-		switch filter {
-		case 0:
-			copy(curRGBA, src)
-		case 1:
-			for i := 0; i < 4 && i < rowBytes; i++ {
-				curRGBA[i] = src[i]
-			}
-			for i := 4; i < rowBytes; i++ {
-				curRGBA[i] = src[i] + curRGBA[i-4]
-			}
-		case 2:
-			for i := range rowBytes {
-				curRGBA[i] = src[i] + prevRGBA[i]
-			}
-		case 3:
-			for i := 0; i < 4 && i < rowBytes; i++ {
-				curRGBA[i] = src[i] + (prevRGBA[i] >> 1)
-			}
-			for i := 4; i < rowBytes; i++ {
-				curRGBA[i] = src[i] + byte((int(curRGBA[i-4])+int(prevRGBA[i]))>>1)
-			}
-		case 4:
-			for i := 0; i < 4 && i < rowBytes; i++ {
-				curRGBA[i] = src[i] + pngStreamPaeth(0, prevRGBA[i], 0)
-			}
-			for i := 4; i < rowBytes; i++ {
-				curRGBA[i] = src[i] + pngStreamPaeth(curRGBA[i-4], prevRGBA[i], prevRGBA[i-4])
-			}
-		default:
+		filter := rawCur[0]
+		if filter > 4 {
 			return EncodedImageStream{}, fmt.Errorf("unsupported PNG filter type %d", filter)
 		}
+		curRGBA := rawCur[1:]
+		var prevRGBA []byte
+		if y > 0 {
+			prevRGBA = rawPrev[1:]
+		}
+		gfxgo.UnfilterPNGRow(filter, curRGBA, prevRGBA, 4)
 		rowHasAlpha := false
 		for x := range w {
 			si, ri := x*4, x*3
@@ -1695,30 +1752,31 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 		if y > 0 {
 			rPrev = rgbPrev
 		}
-		if err := writeStreamRow(rgbZW, rgbCur, rPrev, rgbEnc, rgbUseUp); err != nil {
+		rgbStage, err = appendStreamRowStage(rgbZW, rgbStage, rgbCur, rPrev, rgbUseUp)
+		if err != nil {
 			return EncodedImageStream{}, err
 		}
 		if !hasAlpha && rowHasAlpha {
 			hasAlpha = true
-			alphaBuf.Grow(min(max(256, len(idat)/3), 2<<20))
-			alphaZW = gfxgo.AcquireZlibWriter(&alphaBuf, level)
+			estAlphaCap := min(max(2048, len(idat)/3, w*2), 2<<20)
+			if sc.alphaBuf.Cap() < estAlphaCap {
+				sc.alphaBuf.Grow(estAlphaCap)
+			}
+			alphaZW = gfxgo.AcquireZlibWriter(&sc.alphaBuf, level)
 			if y > 0 {
 				if alphaUseUp {
-					aEnc[0] = 2
-					for i := 1; i <= w; i++ {
-						aEnc[i] = 255
-					}
-					if _, err := alphaZW.Write(aEnc); err != nil {
-						return EncodedImageStream{}, err
-					}
-					clear(aEnc[1:])
-					for range y - 1 {
-						if _, err := alphaZW.Write(aEnc); err != nil {
-							return EncodedImageStream{}, err
-						}
-					}
 					for i := range w {
 						aPrev[i] = 255
+					}
+					alphaStage, err = appendStreamRowStage(alphaZW, alphaStage, aPrev, nil, true)
+					if err != nil {
+						return EncodedImageStream{}, err
+					}
+					for range y - 1 {
+						alphaStage, err = appendStreamRowStage(alphaZW, alphaStage, aPrev, aPrev, true)
+						if err != nil {
+							return EncodedImageStream{}, err
+						}
 					}
 				} else {
 					opaqueRow := make([]byte, w)
@@ -1726,7 +1784,8 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 						opaqueRow[i] = 255
 					}
 					for range y {
-						if _, err := alphaZW.Write(opaqueRow); err != nil {
+						alphaStage, err = appendStreamRowStage(alphaZW, alphaStage, opaqueRow, nil, false)
+						if err != nil {
 							return EncodedImageStream{}, err
 						}
 					}
@@ -1738,16 +1797,29 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 			if y > 0 {
 				alPrev = aPrev
 			}
-			if err := writeStreamRow(alphaZW, aCur, alPrev, aEnc, alphaUseUp); err != nil {
+			alphaStage, err = appendStreamRowStage(alphaZW, alphaStage, aCur, alPrev, alphaUseUp)
+			if err != nil {
 				return EncodedImageStream{}, err
 			}
 			if alphaUseUp {
 				aPrev, aCur = aCur, aPrev
 			}
 		}
-		prevRGBA, curRGBA = curRGBA, prevRGBA
+		rawPrev, rawCur = rawCur, rawPrev
 		if rgbUseUp {
 			rgbPrev, rgbCur = rgbCur, rgbPrev
+		}
+	}
+	sc.rgbStage = rgbStage
+	sc.alphaStage = alphaStage
+	if len(rgbStage) > 0 {
+		if _, err := rgbZW.Write(rgbStage); err != nil {
+			return EncodedImageStream{}, err
+		}
+	}
+	if alphaZW != nil && len(alphaStage) > 0 {
+		if _, err := alphaZW.Write(alphaStage); err != nil {
+			return EncodedImageStream{}, err
 		}
 	}
 	var extra [1]byte
@@ -1775,7 +1847,7 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 	}
 	res := EncodedImageStream{
 		Dict: makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", rgbParms, interpolate),
-		Data: rgbBuf.Bytes(),
+		Data: bytes.Clone(sc.rgbBuf.Bytes()),
 	}
 	if hasAlpha {
 		var aParms pdfgo.Dictionary
@@ -1783,7 +1855,7 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 			aParms = makeUpDecodeParms(w, 1, 8)
 		}
 		res.SMaskDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", aParms, interpolate)
-		res.SMaskData = alphaBuf.Bytes()
+		res.SMaskData = bytes.Clone(sc.alphaBuf.Bytes())
 	}
 	return res, nil
 }

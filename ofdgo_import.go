@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Diagnostic 记录文档导入或转换过程中可恢复的问题或语义诊断，Document与Page从1开始，未知时为0
@@ -114,12 +115,93 @@ type lazyEditImportSession interface {
 	hasPendingWork() bool
 }
 
-// Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，入口内建串行互斥护栏，输入源由调用方持有至Close
+// importMetaSnapshot 保存导入会话的不可变元信息与原子页面就绪状态快照
+type importMetaSnapshot struct {
+	format        string
+	documentCount int
+	pageCount     int
+	ready         []atomic.Bool
+	needsReset    atomic.Bool
+}
+
+// Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，采用读写分离与无锁元信息快照支持无阻塞查询及前台抢占，输入源由调用方持有至Close
 // 页面阅读快照独立于后续转换，Finish完成全部页面与全局结构后交付独立编辑文档
 // 转换失败后可用Reset重建，输入及回调在会话存续期间须保持有效
 type Importer struct {
-	opMu    sync.Mutex
-	session importSession
+	sessionMu sync.RWMutex
+	workMu    sync.Mutex
+	meta      atomic.Pointer[importMetaSnapshot]
+	session   importSession
+}
+
+// newImportMetaSnapshot 根据当前导入会话构造不可变元信息与原子状态快照
+// 入参: session 底层格式导入会话
+// 返回: *importMetaSnapshot 元信息与状态快照
+func newImportMetaSnapshot(session importSession) *importMetaSnapshot {
+	if session == nil {
+		return nil
+	}
+	pageCount := max(0, session.PageCount())
+	snap := &importMetaSnapshot{
+		format:        session.Format(),
+		documentCount: session.DocumentCount(),
+		pageCount:     pageCount,
+		ready:         make([]atomic.Bool, pageCount),
+	}
+	for i := range pageCount {
+		if session.Ready(i) {
+			snap.ready[i].Store(true)
+		}
+	}
+	snap.needsReset.Store(session.needsReset())
+	return snap
+}
+
+// syncPageReady 同步指定单页的原子就绪标记与会话重置标记
+// 入参: meta 目标元信息快照, session 底层导入会话, index 零基页码
+func syncPageReady(meta *importMetaSnapshot, session importSession, index int) {
+	if meta == nil || session == nil {
+		return
+	}
+	if index >= 0 && index < len(meta.ready) {
+		meta.ready[index].Store(session.Ready(index))
+	}
+	meta.needsReset.Store(session.needsReset())
+}
+
+// syncPagesReady 批量同步指定页码列表的原子就绪标记与会话重置标记
+// 入参: meta 目标元信息快照, session 底层导入会话, pages 目标零基页码列表
+func syncPagesReady(meta *importMetaSnapshot, session importSession, pages []int) {
+	if meta == nil || session == nil {
+		return
+	}
+	for _, index := range pages {
+		if index >= 0 && index < len(meta.ready) {
+			meta.ready[index].Store(session.Ready(index))
+		}
+	}
+	meta.needsReset.Store(session.needsReset())
+}
+
+// syncAllReady 同步全部页面的原子就绪标记与会话重置标记
+// 入参: meta 目标元信息快照, session 底层导入会话
+func syncAllReady(meta *importMetaSnapshot, session importSession) {
+	if meta == nil || session == nil {
+		return
+	}
+	for i := range meta.ready {
+		meta.ready[i].Store(session.Ready(i))
+	}
+	meta.needsReset.Store(session.needsReset())
+}
+
+// newImporter 构造初始化元信息快照的渐进导入会话包装器
+// 入参: session 底层格式导入会话
+// 返回: *Importer 渐进导入会话
+func newImporter(session importSession) *Importer {
+	imp := &Importer{session: session}
+	imp.meta.Store(newImportMetaSnapshot(session))
+	return imp
 }
 
 // NewImporter 建立PDF、XPS或OpenXPS渐进导入会话与页面索引，不提前转换页面图元
@@ -157,13 +239,13 @@ func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Imp
 		if err != nil {
 			return nil, err
 		}
-		return &Importer{session: session}, nil
+		return newImporter(session), nil
 	case FormatXPS, FormatOXPS:
 		session, err := newXPSImport(ctx, input, options)
 		if err != nil {
 			return nil, err
 		}
-		return &Importer{session: session}, nil
+		return newImporter(session), nil
 	default:
 		return nil, fmt.Errorf("unsupported import format: %s", format)
 	}
@@ -188,12 +270,11 @@ func (m *Importer) InputFormat() string {
 	if m == nil {
 		return ""
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if m.session == nil {
+	meta := m.meta.Load()
+	if meta == nil {
 		return ""
 	}
-	return m.session.Format()
+	return meta.format
 }
 
 // DocumentCount 返回源文档包内固定文档数量
@@ -202,12 +283,11 @@ func (m *Importer) DocumentCount() int {
 	if m == nil {
 		return 0
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if m.session == nil {
+	meta := m.meta.Load()
+	if meta == nil {
 		return 0
 	}
-	return m.session.DocumentCount()
+	return meta.documentCount
 }
 
 // PageCount 返回当前目标文档总页数
@@ -216,12 +296,11 @@ func (m *Importer) PageCount() int {
 	if m == nil {
 		return 0
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if m.session == nil {
+	meta := m.meta.Load()
+	if meta == nil {
 		return 0
 	}
-	return m.session.PageCount()
+	return meta.pageCount
 }
 
 // Ready 查询指定零基页码是否已完成转换
@@ -231,12 +310,11 @@ func (m *Importer) Ready(index int) bool {
 	if m == nil {
 		return false
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if m.session == nil {
+	meta := m.meta.Load()
+	if meta == nil || index < 0 || index >= len(meta.ready) {
 		return false
 	}
-	return m.session.Ready(index)
+	return meta.ready[index].Load()
 }
 
 // ConvertPage 按需转换单个页面，重复调用已就绪页面直接返回nil
@@ -246,11 +324,15 @@ func (m *Importer) ConvertPage(ctx context.Context, index int) error {
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncPageReady(meta, m.session, index)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -264,11 +346,15 @@ func (m *Importer) ConvertPages(ctx context.Context, pages []int) error {
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncPagesReady(meta, m.session, pages)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -284,12 +370,11 @@ func (m *Importer) NeedsReset() bool {
 	if m == nil {
 		return false
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if m.session == nil {
+	meta := m.meta.Load()
+	if meta == nil {
 		return false
 	}
-	return m.session.needsReset()
+	return meta.needsReset.Load()
 }
 
 // EnsureNavigation 补齐启用LazyNavigation时延后解析的大纲、附件与文档打开动作，已加载或非延后会话直接返回nil
@@ -299,11 +384,19 @@ func (m *Importer) EnsureNavigation(ctx context.Context) error {
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer func() {
+		if meta != nil {
+			meta.needsReset.Store(m.session.needsReset())
+		}
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -320,11 +413,15 @@ func (m *Importer) Reader(ctx context.Context, index int) (*Reader, error) {
 	if m == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncPageReady(meta, m.session, index)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -338,13 +435,33 @@ func (m *Importer) SyncReader(ctx context.Context, target *Reader, index int) er
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	if index >= 0 && !m.Ready(index) {
+		m.sessionMu.RLock()
+		if m.session == nil {
+			m.sessionMu.RUnlock()
+			return fmt.Errorf("import session is closed")
+		}
+		meta := m.meta.Load()
+		err := m.session.ConvertPage(ctx, index)
+		syncPageReady(meta, m.session, index)
+		m.sessionMu.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
 	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	meta := m.meta.Load()
+	if index >= 0 {
+		defer syncPageReady(meta, m.session, index)
 	}
 	return m.session.SyncReader(ctx, target, index)
 }
@@ -356,14 +473,43 @@ func (m *Importer) SyncReaderPages(ctx context.Context, target *Reader, pages []
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if m.session == nil {
-		return fmt.Errorf("import session is closed")
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	var needConvert []int
+	for _, p := range pages {
+		if !m.Ready(p) {
+			needConvert = append(needConvert, p)
+		}
+	}
+	if len(needConvert) > 0 {
+		m.sessionMu.RLock()
+		if m.session == nil {
+			m.sessionMu.RUnlock()
+			return fmt.Errorf("import session is closed")
+		}
+		meta := m.meta.Load()
+		var err error
+		if len(needConvert) == 1 {
+			err = m.session.ConvertPage(ctx, needConvert[0])
+		} else {
+			err = m.session.convertPages(ctx, needConvert)
+		}
+		syncPagesReady(meta, m.session, needConvert)
+		m.sessionMu.RUnlock()
+		if err != nil {
+			return err
+		}
+	}
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
+	if m.session == nil {
+		return fmt.Errorf("import session is closed")
+	}
+	meta := m.meta.Load()
+	defer syncPagesReady(meta, m.session, pages)
 	return m.session.SyncReaderPages(ctx, target, pages)
 }
 
@@ -374,8 +520,8 @@ func (m *Importer) PageSynced(target *Reader, index int) bool {
 	if m == nil {
 		return false
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return false
 	}
@@ -389,11 +535,15 @@ func (m *Importer) PageText(ctx context.Context, index int, renderer *Renderer) 
 	if m == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncPageReady(meta, m.session, index)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -407,11 +557,15 @@ func (m *Importer) PDFDestination(ctx context.Context, index int, dest Dest) (PD
 	if m == nil {
 		return PDFDestinationTarget{}, false, fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return PDFDestinationTarget{}, false, fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncPageReady(meta, m.session, index)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -429,8 +583,10 @@ func (m *Importer) SetEncryption(options *EncryptionOptions) error {
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
@@ -444,15 +600,23 @@ func (m *Importer) Reset(ctx context.Context) error {
 	if m == nil {
 		return fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
 	if m.session == nil {
 		return fmt.Errorf("import session is closed")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return m.session.Reset(ctx)
+	err := m.session.Reset(ctx)
+	if err == nil {
+		m.meta.Store(newImportMetaSnapshot(m.session))
+	} else if meta := m.meta.Load(); meta != nil {
+		meta.needsReset.Store(m.session.needsReset())
+	}
+	return err
 }
 
 // Step 渐进推进单步转换工作（单页或多文档子文档分片），返回true表示已就绪可快速Finish
@@ -462,11 +626,15 @@ func (m *Importer) Step(ctx context.Context) (bool, error) {
 	if m == nil {
 		return false, fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return false, fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncAllReady(meta, m.session)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -507,8 +675,10 @@ func (m *Importer) Editor(ctx context.Context, readyPages ...int) (*Editor, erro
 	if m == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
 	if m.session == nil {
 		return nil, fmt.Errorf("import session is closed")
 	}
@@ -522,10 +692,12 @@ func (m *Importer) Editor(ctx context.Context, readyPages ...int) (*Editor, erro
 	if !ok {
 		editor, _, err := m.session.Finish(ctx)
 		if err != nil {
+			syncAllReady(m.meta.Load(), m.session)
 			return nil, err
 		}
 		session := m.session
 		m.session = nil
+		m.meta.Store(nil)
 		_ = session.Close()
 		return editor, nil
 	}
@@ -535,9 +707,11 @@ func (m *Importer) Editor(ctx context.Context, readyPages ...int) (*Editor, erro
 	}
 	editor, err := lazy.takeEditor(ctx, pages)
 	if err != nil {
+		syncPagesReady(m.meta.Load(), m.session, pages)
 		return nil, err
 	}
 	m.session = nil
+	m.meta.Store(nil)
 	return editor, nil
 }
 
@@ -548,11 +722,15 @@ func (m *Importer) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if m == nil {
 		return nil, ImportReport{}, fmt.Errorf("import session is closed")
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
+	m.workMu.Lock()
+	defer m.workMu.Unlock()
+	m.sessionMu.RLock()
+	defer m.sessionMu.RUnlock()
 	if m.session == nil {
 		return nil, ImportReport{}, fmt.Errorf("import session is closed")
 	}
+	meta := m.meta.Load()
+	defer syncAllReady(meta, m.session)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -565,10 +743,13 @@ func (m *Importer) Close() error {
 	if m == nil {
 		return nil
 	}
-	m.opMu.Lock()
+	m.workMu.Lock()
+	m.sessionMu.Lock()
 	session := m.session
 	m.session = nil
-	m.opMu.Unlock()
+	m.meta.Store(nil)
+	m.sessionMu.Unlock()
+	m.workMu.Unlock()
 	if session == nil {
 		return nil
 	}

@@ -29,6 +29,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
@@ -40,6 +41,9 @@ const imageCacheLimit = 64 << 20
 
 // errPNGFastPathUnsupported 标记当前PNG含非8位、交错或色彩配置等需走标准解码回退的特性
 var errPNGFastPathUnsupported = errors.New("png fast surface decode unsupported")
+
+// pngRowBufPool 池化PNG解码期间复用的双扫描行缓冲，超限大行直接由GC回收
+var pngRowBufPool sync.Pool
 
 // pngIDATReader 零拷贝串联PNG多个IDAT块供zlib流式读取
 type pngIDATReader struct {
@@ -1080,31 +1084,31 @@ func pngDiv255(v uint32) byte {
 	return byte((t + (t >> 8)) >> 8)
 }
 
-// pngPaeth 计算RFC2083标准Paeth滤波器预测值
-// 入参: a 左邻像素, b 上邻像素, c 左上像素
-// 返回: byte 预测字节
-func pngPaeth(a, b, c byte) byte {
-	ia, ib, ic := int(a), int(b), int(c)
-	p := ia + ib - ic
-	pa := p - ia
-	if pa < 0 {
-		pa = -pa
+// acquirePNGRowBuf 借用可容纳两个PNG扫描行(共2*(1+rowBytes)字节)的池化缓冲
+// 入参: need 所需字节数
+// 返回: *[]byte 池化切片指针，大尺寸直接分配
+func acquirePNGRowBuf(need int) *[]byte {
+	if need <= 256<<10 {
+		if v := pngRowBufPool.Get(); v != nil {
+			p := v.(*[]byte)
+			if cap(*p) >= need {
+				*p = (*p)[:need]
+				return p
+			}
+			pngRowBufPool.Put(p)
+		}
 	}
-	pb := p - ib
-	if pb < 0 {
-		pb = -pb
+	b := make([]byte, need)
+	return &b
+}
+
+// releasePNGRowBuf 归还常规尺寸PNG扫描行缓冲至对象池
+// 入参: p 扫描行切片指针
+func releasePNGRowBuf(p *[]byte) {
+	if p == nil || cap(*p) > 256<<10 {
+		return
 	}
-	pc := p - ic
-	if pc < 0 {
-		pc = -pc
-	}
-	if pa <= pb && pa <= pc {
-		return a
-	}
-	if pb <= pc {
-		return b
-	}
-	return c
+	pngRowBufPool.Put(p)
 }
 
 // decodePNGToSurfacePooledContext 将标准8位非交错PNG直接流式解码至池化gfxgo.Surface，免除中间NRGBA拷贝
@@ -1306,8 +1310,12 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 		putZlib()
 		return nil, sErr
 	}
-	cur := make([]byte, 1+rowBytes)
-	prev := make([]byte, 1+rowBytes)
+	strideRow := 1 + rowBytes
+	rowBufPtr := acquirePNGRowBuf(strideRow * 2)
+	defer releasePNGRowBuf(rowBufPtr)
+	rowPair := *rowBufPtr
+	cur := rowPair[:strideRow]
+	prev := rowPair[strideRow : strideRow*2]
 	allOpaque := true
 	for y := range h {
 		if y&31 == 0 {
@@ -1324,37 +1332,18 @@ func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Su
 			return nil, err
 		}
 		ft := cur[0]
-		row := cur[1:]
-		pRow := prev[1:]
-		switch ft {
-		case 0:
-		case 1:
-			for i := bpp; i < rowBytes; i++ {
-				row[i] += row[i-bpp]
-			}
-		case 2:
-			for i := range rowBytes {
-				row[i] += pRow[i]
-			}
-		case 3:
-			for i := range bpp {
-				row[i] += pRow[i] >> 1
-			}
-			for i := bpp; i < rowBytes; i++ {
-				row[i] += byte((int(row[i-bpp]) + int(pRow[i])) >> 1)
-			}
-		case 4:
-			for i := range bpp {
-				row[i] += pngPaeth(0, pRow[i], 0)
-			}
-			for i := bpp; i < rowBytes; i++ {
-				row[i] += pngPaeth(row[i-bpp], pRow[i], pRow[i-bpp])
-			}
-		default:
+		if ft > 4 {
 			surf.Release()
 			_ = zr.Close()
+			putZlib()
 			return nil, fmt.Errorf("invalid png filter %d", ft)
 		}
+		row := cur[1:]
+		var pRow []byte
+		if y > 0 {
+			pRow = prev[1:]
+		}
+		gfxgo.UnfilterPNGRow(ft, row, pRow, bpp)
 		if format == gfxgo.PixelGray8 {
 			copy(surf.Data[y*surf.Stride:y*surf.Stride+w], row)
 			cur, prev = prev, cur

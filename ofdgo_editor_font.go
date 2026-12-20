@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/xml"
 	"errors"
@@ -47,8 +46,8 @@ type editorFontUsage struct {
 
 // editorFontSubset 保存单个新增字体及其快照最近一次裁剪结果，不保留历史字形集合
 type editorFontSubset struct {
-	source     [32]byte
-	chars      [32]byte
+	source     [16]byte
+	chars      [16]byte
 	glyphs     []uint16
 	data       []byte
 	remap      map[uint16]uint16
@@ -58,7 +57,7 @@ type editorFontSubset struct {
 
 // editorFontRegistration 记录最近一次成功注册的输入与标识，不保留原始文件
 type editorFontRegistration struct {
-	checksum [32]byte
+	checksum [16]byte
 	name     string
 	index    int
 	id       string
@@ -66,8 +65,8 @@ type editorFontRegistration struct {
 
 // editorSourceFontKey 区分原字体内容及完整用字集合
 type editorSourceFontKey struct {
-	source [32]byte
-	usage  [32]byte
+	source [16]byte
+	usage  [16]byte
 }
 
 // editorSourceFontCache 在单次资源处理中复用裁剪结果，空值表示无体积收益
@@ -167,7 +166,7 @@ func buildEditorSourceFontKey(data []byte, usage *editorFontUsage) (editorSource
 	for _, glyph := range glyphs {
 		encoded = binary.LittleEndian.AppendUint16(encoded, glyph)
 	}
-	return editorSourceFontKey{source: sha256.Sum256(data), usage: sha256.Sum256(encoded)}, characters, glyphs
+	return editorSourceFontKey{source: pdfFastHash128(data), usage: pdfFastHash128(encoded)}, characters, glyphs
 }
 
 // computeEditorFontSubset 无副作用计算字体子集结果，直接复用已解析字体与缓存摘要，安全时启用CGTransform紧凑GID重映射
@@ -194,7 +193,7 @@ func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, d
 	ids := slices.Sorted(maps.Keys(glyphs))
 	chars := slices.Sorted(maps.Keys(usage.chars))
 	charsDigest := editorFontCharsDigest(chars)
-	checksum := sha256.Sum256(data)
+	checksum := pdfFastHash128(data)
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -252,18 +251,18 @@ func editorObjectFontScan(object GraphicObject) bool {
 	return clips != nil || fill != nil && fill.Pattern != nil || stroke != nil && stroke.Pattern != nil
 }
 
-// editorFontCharsDigest 计算排序后字符集合的内容摘要，用于缓存命中校验
+// editorFontCharsDigest 计算排序后字符集合的128位高速内容摘要，用于缓存命中校验
 // 入参: chars 已排序字符切片
-// 返回: [32]byte SHA-256摘要
-func editorFontCharsDigest(chars []rune) [32]byte {
+// 返回: [16]byte 128位高速摘要
+func editorFontCharsDigest(chars []rune) [16]byte {
 	if len(chars) == 0 {
-		return [32]byte{}
+		return [16]byte{}
 	}
 	encoded := make([]byte, 0, len(chars)*4)
 	for _, char := range chars {
 		encoded = binary.LittleEndian.AppendUint32(encoded, uint32(char))
 	}
-	return sha256.Sum256(encoded)
+	return pdfFastHash128(encoded)
 }
 
 // expandEditorFontGlyphs 展开显式字形编号并对CID编码CFF字体执行CID到GID反查，优先复用已解析缓存
@@ -549,7 +548,7 @@ func (e *Editor) addFontFile(file FontFile, index int) (string, error) {
 	if e.backends.FontResources == nil {
 		return "", fmt.Errorf("font resources: %w", ErrBackendUnavailable)
 	}
-	checksum := sha256.Sum256(file.Data)
+	checksum := pdfFastHash128(file.Data)
 	previous := e.fontRegistration
 	if previous.id != "" && previous.checksum == checksum && previous.name == file.Name && previous.index == index {
 		return previous.id, nil
@@ -559,7 +558,7 @@ func (e *Editor) addFontFile(file FontFile, index int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	id, err := e.addFontResource(parsed, sha256.Sum256(parsed.Data))
+	id, err := e.addFontResource(parsed, pdfFastDigest32(parsed.Data))
 	if err == nil {
 		e.fontRegistration = editorFontRegistration{checksum: checksum, name: file.Name, index: index, id: id}
 	}
@@ -597,7 +596,7 @@ func (e *Editor) addExternalFont(name, family, charset string, bold, italic bool
 	} else {
 		keyBuf.WriteByte('0')
 	}
-	key := editorResourceKey{checksum: sha256.Sum256([]byte(keyBuf.String())), kind: "Font/external"}
+	key := editorResourceKey{checksum: pdfFastDigest32([]byte(keyBuf.String())), kind: "Font/external"}
 	if id := e.resourceID[key]; id != "" {
 		return id, nil
 	}

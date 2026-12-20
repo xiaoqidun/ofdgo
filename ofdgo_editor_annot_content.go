@@ -714,7 +714,7 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 							pages[pageID] = true
 							next.annotationPages = pages
 						}
-						return e.commitAnnotationPartsModeContext(ctx, &next, map[string][]byte{existing: patched}, true)
+						return e.commitAnnotationPartsModeScopedPagesContext(ctx, &next, map[string][]byte{existing: patched}, true, indexes)
 					}
 				}
 			}
@@ -783,7 +783,7 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 			pages[e.pages[index].ID] = true
 		}
 		next.annotationPages = pages
-		return e.commitAnnotationPartsModeContext(ctx, &next, parts, true)
+		return e.commitAnnotationPartsModeScopedPagesContext(ctx, &next, parts, true, indexes)
 	}
 	name := reader.ResPath(base.document.Annotations)
 	var data []byte
@@ -955,7 +955,7 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 		pages[e.pages[index].ID] = true
 	}
 	next.annotationPages = pages
-	return e.commitAnnotationPartsModeContext(ctx, &next, parts, true)
+	return e.commitAnnotationPartsModeScopedPagesContext(ctx, &next, parts, true, indexes)
 }
 
 // annotationFiles 获取仍被引用的注解文件，保留原文件中的未知页引用
@@ -1012,6 +1012,125 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 // 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPage 单页索引
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool, scopedPage int) error {
+	if scopedPage >= 0 {
+		return e.commitAnnotationPartsModeScopedPagesContext(ctx, base, parts, appendOnly, []int{scopedPage})
+	}
+	return e.commitAnnotationPartsModeScopedPagesContext(ctx, base, parts, appendOnly, nil)
+}
+
+// docOnlyAnnotationPathChanged 判断两份文档结构是否仅在Annotations索引路径字段上存在差异
+// 入参: prev 原文档结构, next 新文档结构
+// 返回: bool 是否仅Annotations字段变化
+func docOnlyAnnotationPathChanged(prev, next *Document) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	a, b := *prev, *next
+	a.Annotations, b.Annotations = "", ""
+	a.Attachments.Attachment, b.Attachments.Attachment = nil, nil
+	a.CustomTags.CustomTag, b.CustomTags.CustomTag = nil, nil
+	a.Extensions.Extension, b.Extensions.Extension = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
+// normalizeScopedPages 校验、去重并升序排列脏页索引列表
+// 入参: pages 候选零基页码列表, pageCount 当前文档总页数
+// 返回: []int 有效有序页码列表, bool 是否全部合法且非空
+func normalizeScopedPages(pages []int, pageCount int) ([]int, bool) {
+	if len(pages) == 0 || pageCount <= 0 {
+		return nil, false
+	}
+	out := make([]int, 0, len(pages))
+	for _, idx := range pages {
+		if idx < 0 || idx >= pageCount {
+			return nil, false
+		}
+		out = append(out, idx)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	return out, len(out) > 0
+}
+
+// inferAnnotationScopedPages 当提交文件全部属于注解索引与单页注解文件时推断受影响的精准页码列表
+// 入参: pages 当前编辑页面列表, updates 本次提交的包文件映射, docPath 文档根路径, docOnlyAnnot 文档根是否仅注解路径变化, prevAnnPath 原注解索引路径, nextAnnPath 新注解索引路径, prevAnnFiles 原注解文件到页映射, nextAnnFiles 新注解文件到页映射, prevPageAnnFiles 原页到注解文件映射, nextPageAnnFiles 新页到注解文件映射
+// 返回: []int 受影响零基页码列表, bool 是否为纯注解局部页变更
+func inferAnnotationScopedPages(pages []PageContent, updates map[string][]byte, docPath string, docOnlyAnnot bool, prevAnnPath, nextAnnPath string, prevAnnFiles, nextAnnFiles, prevPageAnnFiles, nextPageAnnFiles map[string][]string) ([]int, bool) {
+	if len(pages) == 0 || len(updates) == 0 {
+		return nil, false
+	}
+	affectedIDs := make(map[string]bool)
+	for name := range updates {
+		if name == docPath {
+			if !docOnlyAnnot {
+				return nil, false
+			}
+			continue
+		}
+		if (prevAnnPath != "" && name == prevAnnPath) || (nextAnnPath != "" && name == nextAnnPath) {
+			continue
+		}
+		matched := false
+		if list := prevAnnFiles[name]; len(list) > 0 {
+			matched = true
+			for _, pid := range list {
+				affectedIDs[pid] = true
+			}
+		}
+		if list := nextAnnFiles[name]; len(list) > 0 {
+			matched = true
+			for _, pid := range list {
+				affectedIDs[pid] = true
+			}
+		}
+		if !matched {
+			return nil, false
+		}
+	}
+	for pid, prevList := range prevPageAnnFiles {
+		if !slices.Equal(prevList, nextPageAnnFiles[pid]) {
+			affectedIDs[pid] = true
+		}
+	}
+	for pid, nextList := range nextPageAnnFiles {
+		if !slices.Equal(prevPageAnnFiles[pid], nextList) {
+			affectedIDs[pid] = true
+		}
+	}
+	if len(affectedIDs) == 0 {
+		return nil, false
+	}
+	byID := make(map[string]int, len(pages)*2)
+	for i, page := range pages {
+		byID[page.ID] = i
+		if norm := editorResourceID(page.ID); norm != "" {
+			if _, exists := byID[norm]; !exists {
+				byID[norm] = i
+			}
+		}
+	}
+	result := make([]int, 0, len(affectedIDs))
+	for pid := range affectedIDs {
+		idx, ok := byID[pid]
+		if !ok {
+			if norm := editorResourceID(pid); norm != "" {
+				idx, ok = byID[norm]
+			}
+		}
+		if !ok {
+			return nil, false
+		}
+		result = append(result, idx)
+	}
+	slices.Sort(result)
+	result = slices.Compact(result)
+	return result, len(result) > 0
+}
+
+// commitAnnotationPartsModeScopedPagesContext 执行增量包快照提交并在满足局部页条件时收敛脏页范围
+// 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPages 受影响页码列表
+// 返回: error 结构、读取或取消错误
+func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool, scopedPages []int) error {
 	parts, err := base.reader.versionChanges(ctx, parts)
 	if err != nil {
 		return err
@@ -1137,8 +1256,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 		fileNames := reader.ensureFileNames()
 		for name, data := range updates {
 			oldData, existed := reader.files[name]
-			_, inIndex := reader.fileIndex[name]
-			backups[name] = editorFileBackup{data: oldData, existed: existed, inIndex: inIndex || reader.encryptedSource().has(name) || reader.memPages[name] != nil}
+			backups[name] = editorFileBackup{data: oldData, existed: existed, inIndex: reader.hasArchivePath(name) || reader.encryptedSource().has(name) || reader.memPages[name] != nil}
 			reader.files[name] = data
 			fileNames[name] = true
 		}
@@ -1253,6 +1371,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	if annChanged {
 		probe := *reader
 		probe.doc = doc
+		probe.annotIndexLoaded = false
 		probe.annotationFiles = nil
 		probe.pageAnnotFiles = nil
 		probe.pageAnnotCanon = nil
@@ -1386,8 +1505,27 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 		}
 	}
 	scope := EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsOverwritten}
-	if scopedPage >= 0 && scopedPage < len(e.pages) && !docChanged && !versionChanged && !fontsChanged && !docResDirty && !annChanged && !attChanged && !extChanged && len(dirtyResFiles) == 0 && len(dirtyPageHeaders) == 0 && !nonXMLDirty {
-		scope = EditorChanges{Pages: []int{scopedPage}}
+	if !versionChanged && !fontsChanged && !docResDirty && !attChanged && !extChanged && len(dirtyResFiles) == 0 && len(dirtyPageHeaders) == 0 && !nonXMLDirty {
+		if !docChanged && !annChanged && len(scopedPages) > 0 {
+			if normalized, ok := normalizeScopedPages(scopedPages, len(e.pages)); ok {
+				scope = EditorChanges{Pages: normalized}
+			}
+		} else if !tagChanged {
+			nextAnnPath := ""
+			if doc != nil && doc.Annotations != "" {
+				nextAnnPath = reader.resolvePackagePath(reader.ResPath(doc.Annotations))
+			}
+			docOnlyAnnot := !docChanged || docOnlyAnnotationPathChanged(base.document, doc)
+			if inferred, ok := inferAnnotationScopedPages(e.pages, updates, docPath, docOnlyAnnot, annPath, nextAnnPath, prevAnnFiles, newAnnFiles, prevPageAnnFiles, newPageAnnFiles); ok {
+				if len(scopedPages) > 0 {
+					merged := append(append([]int(nil), inferred...), scopedPages...)
+					if normalized, valid := normalizeScopedPages(merged, len(e.pages)); valid {
+						inferred = normalized
+					}
+				}
+				scope = EditorChanges{Pages: inferred}
+			}
+		}
 	}
 	if change := e.recordChangeScope(scope); change != nil {
 		if len(consumed) != 0 {
@@ -1564,7 +1702,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		files[name] = data
 		updates[name] = data
 	}
-	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
+	reader := &Reader{zip: base.reader.zip, fastZip: base.reader.fastZip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1942,7 +2080,7 @@ func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states m
 		statesByID[stateKey] = maps.Clone(states)
 	}
 	next.annotationStates = statesByID
-	return e.commitAnnotationParts(&next, parts)
+	return e.commitAnnotationPartsModeScopedPagesContext(context.Background(), &next, parts, false, []int{page})
 }
 
 // consumePendingFontsInPartsFast 优先通过零分配UTF-8字节扫描消费待处理字体引用，复杂XML自动回退标准解码

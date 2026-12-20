@@ -246,26 +246,6 @@ func textCodeRuneCount(value string) int {
 	return count
 }
 
-// textCodeGlyphs 获取文本编码对应的绘制字形
-// 入参: runes 文本字符, transforms 字形变换, codeOffset 文本编码偏移
-// 返回: []textGlyph 绘制字形列表
-func textCodeGlyphs(runes []rune, transforms map[int]textGlyphTransform, codeOffset int) []textGlyph {
-	if len(transforms) == 0 {
-		return textRuneGlyphs(runes)
-	}
-	glyphs := make([]textGlyph, 0, len(runes))
-	for i := 0; i < len(runes); {
-		if transform, ok := transforms[codeOffset+i]; ok && i+transform.CodeCount <= len(runes) {
-			glyphs = append(glyphs, transform.Glyphs...)
-			i += transform.CodeCount
-			continue
-		}
-		glyphs = append(glyphs, textGlyph{Text: string(runes[i]), GlyphID: -1})
-		i++
-	}
-	return glyphs
-}
-
 // textRuneGlyphs 转换文本字符为绘制字形
 // 入参: runes 文本字符
 // 返回: []textGlyph 绘制字形列表
@@ -309,6 +289,29 @@ func textCodeRunes(value string) []rune {
 	return runes
 }
 
+// parseHex4Runes 零分配解析4位十六进制rune转义编码为16位无符号值
+// 入参: runes 字符切片, start 起始下标
+// 返回: uint16 解码值, bool 是否全部为合法十六进制数字
+func parseHex4Runes(runes []rune, start int) (uint16, bool) {
+	var v uint16
+	for k := range 4 {
+		r := runes[start+k]
+		var d uint16
+		switch {
+		case r >= '0' && r <= '9':
+			d = uint16(r - '0')
+		case r >= 'a' && r <= 'f':
+			d = uint16(r-'a') + 10
+		case r >= 'A' && r <= 'F':
+			d = uint16(r-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
 // textCodeRunesContext 解码文本字符及转义序列，长文本分段检查取消
 // 入参: ctx 取消上下文，可为nil, value 文本编码内容
 // 返回: []rune 文本字符, error 取消错误
@@ -339,13 +342,13 @@ func textCodeRunesContext(ctx context.Context, value string) ([]rune, error) {
 		}
 		char := runes[i]
 		if char == '\\' && i+4 < len(runes) {
-			if code, err := strconv.ParseUint(string(runes[i+1:i+5]), 16, 16); err == nil {
+			if code, ok := parseHex4Runes(runes, i+1); ok {
 				decoded := rune(code)
 				if !utf16.IsSurrogate(decoded) {
 					char = decoded
 					i += 4
 				} else if decoded >= 0xd800 && decoded <= 0xdbff && i+9 < len(runes) && runes[i+5] == '\\' {
-					if low, err := strconv.ParseUint(string(runes[i+6:i+10]), 16, 16); err == nil && low >= 0xdc00 && low <= 0xdfff {
+					if low, lowOK := parseHex4Runes(runes, i+6); lowOK && low >= 0xdc00 && low <= 0xdfff {
 						char = utf16.DecodeRune(decoded, rune(low))
 						i += 9
 					}
@@ -787,14 +790,6 @@ func appendParsedTextGlyphs(dst []textGlyph, prepared *PreparedFont, glyphs stri
 	return dst, added
 }
 
-// textObjectGlyphTransformCursor 构建基于线性游标的有序字形变换表，零map分配
-// 入参: fontID 字体ID, text 文本对象
-// 返回: textGlyphTransformCursor 线性游标
-func (r *Renderer) textObjectGlyphTransformCursor(fontID string, text TextObject) textGlyphTransformCursor {
-	cursor, _, _ := r.textObjectGlyphTransformCursorInto(fontID, text, nil, nil)
-	return cursor
-}
-
 // textObjectGlyphTransformCursorInto 复用调用方缓冲构建基于线性游标的有序字形变换表，零map分配
 // 入参: fontID 字体ID, text 文本对象, entriesBuf 复用变换项缓冲, poolBuf 复用字形缓冲
 // 返回: textGlyphTransformCursor 线性游标, []textGlyphTransformEntry 复用变换项切片, []textGlyph 复用字形切片
@@ -807,9 +802,21 @@ func (r *Renderer) textObjectGlyphTransformCursorInto(fontID string, text TextOb
 	if cap(entries) < len(text.CGTransform) {
 		entries = make([]textGlyphTransformEntry, 0, len(text.CGTransform))
 	}
+	estGlyphs := len(text.CGTransform) * 2
+	sumGlyphs := 0
+	for _, transform := range text.CGTransform {
+		if transform.GlyphCount > 0 {
+			sumGlyphs += transform.GlyphCount
+		} else {
+			sumGlyphs++
+		}
+	}
+	if sumGlyphs > estGlyphs {
+		estGlyphs = sumGlyphs
+	}
 	pool := poolBuf[:0]
-	if cap(pool) < len(text.CGTransform)*2 {
-		pool = make([]textGlyph, 0, len(text.CGTransform)*2)
+	if cap(pool) < estGlyphs {
+		pool = make([]textGlyph, 0, estGlyphs)
 	}
 	sorted := true
 	hasDup := false
@@ -859,24 +866,6 @@ func (r *Renderer) textObjectGlyphTransformCursorInto(fontID string, text TextOb
 		entries = out
 	}
 	return textGlyphTransformCursor{entries: entries}, entries, pool
-}
-
-// textObjectGlyphTransforms 获取文本对象的字形变换
-// 入参: fontID 字体ID, text 文本对象
-// 返回: map[int]textGlyphTransform 文本位置到字形变换的映射
-func (r *Renderer) textObjectGlyphTransforms(fontID string, text TextObject) map[int]textGlyphTransform {
-	cursor := r.textObjectGlyphTransformCursor(fontID, text)
-	if len(cursor.entries) == 0 {
-		return nil
-	}
-	result := make(map[int]textGlyphTransform, len(cursor.entries))
-	for _, entry := range cursor.entries {
-		result[entry.CodePosition] = textGlyphTransform{
-			CodeCount: entry.CodeCount,
-			Glyphs:    entry.Glyphs,
-		}
-	}
-	return result
 }
 
 // preparedFontForID 优先返回原生准备字体，未命中时回退带私用区映射的准备字体

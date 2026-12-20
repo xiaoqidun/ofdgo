@@ -517,7 +517,9 @@ func (p *pdfImporter) paintedAnnotation(ctx context.Context, page *pdfgo.Page, a
 		stamp = *p
 		stamp.matrix = (pdfgo.Matrix{1, 0, 0, 1, -box.X, -box.Y}).Mul(p.matrix)
 		stamp.patternOffset = pdfgo.Point{X: p.patternOffset.X + box.X, Y: p.patternOffset.Y + box.Y}
+		stamp.localCoords = true
 		stamp.objects = nil
+		stamp.recentTexts = nil
 		stamp.report = ImportReport{}
 		stamp.resetWarnings()
 		stamp.collectAnnotations = false
@@ -819,7 +821,9 @@ func (p *pdfImporter) preRenderPageWidgets(ctx context.Context, page *pdfgo.Page
 		stamp := *p
 		stamp.matrix = (pdfgo.Matrix{1, 0, 0, 1, -box.X, -box.Y}).Mul(p.matrix)
 		stamp.patternOffset = pdfgo.Point{X: p.patternOffset.X + box.X, Y: p.patternOffset.Y + box.Y}
+		stamp.localCoords = true
 		stamp.objects = nil
+		stamp.recentTexts = nil
 		stamp.report = ImportReport{}
 		stamp.resetWarnings()
 		stamp.collectAnnotations = false

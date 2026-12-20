@@ -87,10 +87,27 @@ func readType2Index(data []byte, offset int) ([][]byte, int, error) {
 	return items, end, nil
 }
 
-// readType2Font 读取单FD字体的Type2执行资源，CID字体先经字体规范化
+// readType2Font 读取单FD字体的Type2执行资源并优先复用进程级只读缓存，CID字体先经字体规范化
+// 入参: data CFF字体数据
+// 返回: *type2Font 执行资源浅拷贝, error 错误信息
+func readType2Font(data []byte) (*type2Font, error) {
+	if cached := lookupCFFParsed(data); cached != nil && cached.font != nil {
+		copied := *cached.font
+		return &copied, nil
+	}
+	font, err := readType2FontDirect(data)
+	if err != nil {
+		return nil, err
+	}
+	storeCFFParsed(data, font, nil)
+	copied := *font
+	return &copied, nil
+}
+
+// readType2FontDirect 直接解析单FD字体的Type2执行资源，不查询进程级缓存
 // 入参: data CFF字体数据
 // 返回: *type2Font 执行资源, error 错误信息
-func readType2Font(data []byte) (*type2Font, error) {
+func readType2FontDirect(data []byte) (*type2Font, error) {
 	if !isBareCFFData(data) {
 		return nil, fmt.Errorf("invalid CFF header")
 	}
@@ -218,11 +235,21 @@ func readType2Private(data []byte, values []float64, font *type2Font) (cffDict, 
 // 入参: data CFF字体数据, matrix 设计坐标变换，nil时保留原坐标
 // 返回: [][]byte 字形程序, bool 是否变更, error 错误信息
 func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bool, error) {
+	chars, _, _, changed, err := normalizeType2ProgramsMatrixWithWidths(data, matrix)
+	return chars, changed, err
+}
+
+// normalizeType2ProgramsMatrixWithWidths 单遍规范化字形指令并同步采集每个字形的精确设计宽度
+// 入参: data CFF字体数据, matrix 设计坐标变换，nil时保留原坐标
+// 返回: [][]byte 字形程序, []float64 精确字宽切片(不可用时为nil), *type2Font 已解析执行资源, bool 是否变更, error 错误信息
+func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([][]byte, []float64, *type2Font, bool, error) {
 	font, err := readType2Font(data)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, nil, false, err
 	}
 	result := slices.Clone(font.chars)
+	widths := make([]float64, len(font.chars))
+	widthsValid := true
 	changed := false
 	var stack [48]float64
 	var scratchOut []byte
@@ -237,6 +264,7 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 	for gid, program := range font.chars {
 		if len(program) == 0 {
 			if matrix == nil {
+				widths[gid] = font.def
 				continue
 			}
 			program = []byte{14}
@@ -245,8 +273,9 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 			steps = 0
 			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps}
 			if _, err := state.run(program, 0); err != nil {
-				return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
+				return nil, nil, nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 			}
+			widths[gid] = state.width
 			if !state.changed {
 				continue
 			}
@@ -256,15 +285,20 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 			start := len(arena)
 			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, out: &arena, outBase: start, matrix: matrix, widthTarget: &zeroWidthTarget, stripHints: true}
 			if _, err := state.run(program, 0); err != nil {
-				return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
+				return nil, nil, nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 			}
+			if !state.widthSet && font.def != 0 {
+				widthsValid = false
+			}
+			widths[gid] = state.width * matrix[0]
 			ranges[gid] = [2]int{start, len(arena)}
 		} else {
 			scratchOut = scratchOut[:0]
 			state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, out: &scratchOut}
 			if _, err := state.run(program, 0); err != nil {
-				return nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
+				return nil, nil, nil, false, fmt.Errorf("CFF glyph %d: %w", gid, err)
 			}
+			widths[gid] = state.width
 			result[gid] = bytes.Clone(scratchOut)
 		}
 		changed = true
@@ -274,7 +308,10 @@ func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bo
 			result[gid] = arena[r[0]:r[1]:r[1]]
 		}
 	}
-	return result, changed, nil
+	if !widthsValid {
+		widths = nil
+	}
+	return result, widths, font, changed, nil
 }
 
 // push 按Type2规范附录B校验并追加操作数

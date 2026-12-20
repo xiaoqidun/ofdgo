@@ -889,7 +889,15 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 		renderCtx = withBatchRasterExport(ctx)
 	}
 	for i, index := range indices {
-		page, err := r.reader.readPageContentUncached(ctx, doc.Pages.Page[index], extension == "txt")
+		var page *PageContent
+		var pageRelease func()
+		var err error
+		if r.OnPageText == nil {
+			page, pageRelease, err = r.reader.readPageContentUncachedPooled(ctx, doc.Pages.Page[index], extension == "txt")
+		} else {
+			page, err = r.reader.readPageContentUncached(ctx, doc.Pages.Page[index], extension == "txt")
+			pageRelease = nopZipRelease
+		}
 		if err != nil {
 			return fmt.Errorf("failed to read page %d: %w", index+1, err)
 		}
@@ -898,9 +906,12 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 			Method: method,
 		})
 		if err != nil {
+			pageRelease()
 			return err
 		}
-		if err := render(renderCtx, page, entry); err != nil {
+		err = render(renderCtx, page, entry)
+		pageRelease()
+		if err != nil {
 			return fmt.Errorf("failed to export page %d: %w", index+1, err)
 		}
 		if err := ctx.Err(); err != nil {
@@ -1073,11 +1084,20 @@ func (r *Renderer) renderMultiPageTextSerial(ctx context.Context, pages []Page, 
 		var text *PageText
 		var err error
 		if r.textContentOnly && r.reader != nil && index >= 0 && index < len(pages) {
-			page, readErr := r.reader.readPageContentUncached(ctx, pages[index], true)
-			if readErr != nil {
-				return fmt.Errorf("failed to extract page %d text: %w", index+1, readErr)
+			if r.OnPageText == nil {
+				page, pageRelease, readErr := r.reader.readPageContentUncachedPooled(ctx, pages[index], true)
+				if readErr != nil {
+					return fmt.Errorf("failed to extract page %d text: %w", index+1, readErr)
+				}
+				text, err = r.PageTextContext(ctx, page)
+				pageRelease()
+			} else {
+				page, readErr := r.reader.readPageContentUncached(ctx, pages[index], true)
+				if readErr != nil {
+					return fmt.Errorf("failed to extract page %d text: %w", index+1, readErr)
+				}
+				text, err = r.PageTextContext(ctx, page)
 			}
-			text, err = r.PageTextContext(ctx, page)
 		} else {
 			text, err = r.PageTextByIndexContext(ctx, index)
 		}
@@ -1152,16 +1172,16 @@ func (r *Renderer) renderMultiPageTextParallel(ctx context.Context, pages []Page
 	}
 	canStream := r.OnPageText == nil && !r.printing
 	hasTemplates := r.reader != nil && len(r.reader.currentTemplates()) > 0
+	var sharedTplCache *sharedStreamTemplateCache
+	if canStream && hasTemplates {
+		sharedTplCache = &sharedStreamTemplateCache{}
+	}
 	var wg sync.WaitGroup
 	for _, worker := range clones {
 		wg.Add(1)
 		go func(renderer *Renderer) {
 			defer wg.Done()
 			var pageBuf bytes.Buffer
-			var tplCache map[string][]byte
-			if canStream && hasTemplates {
-				tplCache = make(map[string][]byte, 4)
-			}
 			for job := range jobs {
 				job.buf.Reset()
 				job.err = nil
@@ -1175,7 +1195,7 @@ func (r *Renderer) renderMultiPageTextParallel(ctx context.Context, pages []Page
 					pageIdx := indices[idxPos]
 					if canStream {
 						pageBuf.Reset()
-						ok, streamErr := renderer.streamExtractPageText(runCtx, pages[pageIdx], &pageBuf, tplCache)
+						ok, streamErr := renderer.streamExtractPageTextShared(runCtx, pages[pageIdx], &pageBuf, sharedTplCache)
 						if streamErr != nil {
 							job.err = streamErr
 							job.errPage = pageIdx
@@ -1191,23 +1211,45 @@ func (r *Renderer) renderMultiPageTextParallel(ctx context.Context, pages []Page
 							continue
 						}
 					}
-					page, err := renderer.reader.readPageContentUncached(runCtx, pages[pageIdx], true)
-					if err != nil {
-						job.err = err
-						job.errPage = pageIdx
-						break
-					}
-					text, err := renderer.PageTextContext(runCtx, page)
-					if err != nil {
-						job.err = err
-						job.errPage = pageIdx
-						break
-					}
-					_, err = text.writeTo(&job.buf, job.buf.Len() > 0)
-					if err != nil {
-						job.err = err
-						job.errPage = pageIdx
-						break
+					if renderer.OnPageText == nil {
+						page, pageRelease, err := renderer.reader.readPageContentUncachedPooled(runCtx, pages[pageIdx], true)
+						if err != nil {
+							job.err = err
+							job.errPage = pageIdx
+							break
+						}
+						text, err := renderer.PageTextContext(runCtx, page)
+						pageRelease()
+						if err != nil {
+							job.err = err
+							job.errPage = pageIdx
+							break
+						}
+						_, err = text.writeTo(&job.buf, job.buf.Len() > 0)
+						if err != nil {
+							job.err = err
+							job.errPage = pageIdx
+							break
+						}
+					} else {
+						page, err := renderer.reader.readPageContentUncached(runCtx, pages[pageIdx], true)
+						if err != nil {
+							job.err = err
+							job.errPage = pageIdx
+							break
+						}
+						text, err := renderer.PageTextContext(runCtx, page)
+						if err != nil {
+							job.err = err
+							job.errPage = pageIdx
+							break
+						}
+						_, err = text.writeTo(&job.buf, job.buf.Len() > 0)
+						if err != nil {
+							job.err = err
+							job.errPage = pageIdx
+							break
+						}
 					}
 				}
 				slots[job.batchPos%window] <- job
@@ -1984,6 +2026,10 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	}
 	var avgPageBytes atomic.Int64
 	streamTXT := textOnly && strings.EqualFold(trimmedFormat, "txt") && r.OnPageText == nil && !r.printing && rendererUsesDefaultBackends(r.backends)
+	var sharedTplCache *sharedStreamTemplateCache
+	if streamTXT && r.reader != nil && len(r.reader.currentTemplates()) > 0 {
+		sharedTplCache = &sharedStreamTemplateCache{}
+	}
 	var wg sync.WaitGroup
 	for _, worker := range poolWorkers {
 		wg.Add(1)
@@ -1994,10 +2040,6 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 				fw = gfxgo.AcquireFlateWriter(io.Discard, precompressLevel)
 				defer gfxgo.ReleaseFlateWriter(fw)
 			}
-			var tplCache map[string][]byte
-			if streamTXT {
-				tplCache = make(map[string][]byte, 4)
-			}
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
 					task.err = err
@@ -2007,7 +2049,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 				var renderErr error
 				streamed := false
 				if streamTXT {
-					ok, sErr := w.renderer.streamExtractPageText(runCtx, doc.Pages.Page[task.index], &task.buf, tplCache)
+					ok, sErr := w.renderer.streamExtractPageTextShared(runCtx, doc.Pages.Page[task.index], &task.buf, sharedTplCache)
 					if sErr != nil {
 						task.err = fmt.Errorf("failed to export page %d: %w", task.index+1, sErr)
 						slots[task.pos%window] <- task
@@ -2018,7 +2060,15 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 				var estimated int64
 				acquired := false
 				if !streamed {
-					page, readErr := w.renderer.reader.readPageContentUncached(runCtx, doc.Pages.Page[task.index], textOnly)
+					var page *PageContent
+					var pageRelease func()
+					var readErr error
+					if w.renderer.OnPageText == nil {
+						page, pageRelease, readErr = w.renderer.reader.readPageContentUncachedPooled(runCtx, doc.Pages.Page[task.index], textOnly)
+					} else {
+						page, readErr = w.renderer.reader.readPageContentUncached(runCtx, doc.Pages.Page[task.index], textOnly)
+						pageRelease = nopZipRelease
+					}
 					if readErr != nil {
 						task.err = fmt.Errorf("failed to read page %d: %w", task.index+1, readErr)
 						slots[task.pos%window] <- task
@@ -2027,6 +2077,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 					if pool != nil && raster {
 						estimated = estimateRasterPageBytes(w.renderer, page)
 						if err := pool.acquire(runCtx, true, estimated); err != nil {
+							pageRelease()
 							task.err = err
 							slots[task.pos%window] <- task
 							continue
@@ -2034,6 +2085,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 						acquired = true
 					}
 					renderErr = w.render(renderCtx, page, &task.buf)
+					pageRelease()
 				}
 				if renderErr != nil {
 					task.err = fmt.Errorf("failed to export page %d: %w", task.index+1, renderErr)
@@ -2656,6 +2708,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		return err
 	}
 	session := newPDFStreamSession(sw, r.compression)
+	defer session.close()
 	session.sharedTemplates = collectPDFSharedTemplates(ctx, r, doc, pages)
 	navWriter := codecpdf.NewNavWriter(sw)
 	if !r.printing && len(navigation.attachments) > 0 {
@@ -2809,6 +2862,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	var forkedRenderers []*Renderer
 	var cleanupForks []*Renderer
 	defer func() {
+		session.close()
 		for _, forked := range cleanupForks {
 			_ = forked.Close()
 		}

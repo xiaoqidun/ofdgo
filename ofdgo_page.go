@@ -21,7 +21,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // 页面页块与对象裁剪最大递归嵌套深度限制
@@ -55,6 +58,29 @@ const (
 	ofdXMLLegacy
 	ofdXML2016
 )
+
+// pageContentArenaPool 池化只读批量渲染与导出链路使用的页面对象分配器
+var pageContentArenaPool = sync.Pool{
+	New: func() any {
+		return &pageContentArena{
+			arena: graphicObjectArena{
+				texts:        make([]TextObject, 0, 128),
+				paths:        make([]PathObject, 0, 128),
+				images:       make([]ImageObject, 0, 16),
+				composites:   make([]CompositeObject, 0, 16),
+				textCodes:    make([]TextCode, 0, 256),
+				cgTransforms: make([]CGTransform, 0, 64),
+				fillColors:   make([]FillColor, 0, 128),
+				bools:        make([]bool, 0, 128),
+				ints:         make([]int, 0, 64),
+				floats:       make([]float64, 0, 64),
+				objects:      make([]GraphicObject, 0, 256),
+				layers:       make([]Layer, 0, 4),
+				pooled:       true,
+			},
+		}
+	},
+}
 
 // PageContent 页面内容
 type PageContent struct {
@@ -117,7 +143,7 @@ type GraphicObject struct {
 	pageBlocks      []string
 }
 
-// graphicObjectArena 按递增固定块批量分配图元与常见标量指针，消除逐对象小堆分配与扩容重定位
+// graphicObjectArena 按递增固定块批量分配图元、常见标量指针与只读属性字符串，消除逐对象小堆分配与扩容重定位
 type graphicObjectArena struct {
 	texts        []TextObject
 	paths        []PathObject
@@ -129,6 +155,17 @@ type graphicObjectArena struct {
 	bools        []bool
 	ints         []int
 	floats       []float64
+	objects      []GraphicObject
+	layers       []Layer
+	strSlab      []byte
+	pooled       bool
+}
+
+// pageContentArena 封装可池化复用的只读页面对象分配器，消费结束后通过Release归还对象池
+type pageContentArena struct {
+	arena   graphicObjectArena
+	inUse   atomic.Bool
+	release func()
 }
 
 // CompositeObject 复合图元引用对象
@@ -394,6 +431,72 @@ type graphicObjectTarget struct {
 // ofdXMLNamespace 标识XML命名空间，不代表文档版本或功能支持范围
 type ofdXMLNamespace uint8
 
+// acquirePageContentArena 从全局对象池借用只读页面对象分配器
+// 返回: *pageContentArena 池化分配器
+func acquirePageContentArena() *pageContentArena {
+	a := pageContentArenaPool.Get().(*pageContentArena)
+	a.inUse.Store(true)
+	a.arena.pooled = true
+	if a.release == nil {
+		a.release = a.Release
+	}
+	return a
+}
+
+// Release 清理所有指针与字符串引用并将常规容量分配器归还对象池，超大页块直接交由GC回收
+func (p *pageContentArena) Release() {
+	if p == nil || !p.inUse.CompareAndSwap(true, false) {
+		return
+	}
+	a := &p.arena
+	a.strSlab = nil
+	if len(a.texts) > 0 {
+		clear(a.texts)
+	}
+	if len(a.paths) > 0 {
+		clear(a.paths)
+	}
+	if len(a.images) > 0 {
+		clear(a.images)
+	}
+	if len(a.composites) > 0 {
+		clear(a.composites)
+	}
+	if len(a.textCodes) > 0 {
+		clear(a.textCodes)
+	}
+	if len(a.cgTransforms) > 0 {
+		clear(a.cgTransforms)
+	}
+	if len(a.fillColors) > 0 {
+		clear(a.fillColors)
+	}
+	if cap(a.objects) > 0 {
+		clear(a.objects[:cap(a.objects)])
+	}
+	if cap(a.layers) > 0 {
+		clear(a.layers[:cap(a.layers)])
+	}
+	if cap(a.texts) > 2048 || cap(a.paths) > 2048 || cap(a.images) > 512 || cap(a.composites) > 512 ||
+		cap(a.textCodes) > 4096 || cap(a.cgTransforms) > 1024 || cap(a.fillColors) > 2048 ||
+		cap(a.objects) > 4096 || cap(a.layers) > 64 || cap(a.bools) > 4096 || cap(a.ints) > 2048 || cap(a.floats) > 2048 {
+		return
+	}
+	a.texts = a.texts[:0]
+	a.paths = a.paths[:0]
+	a.images = a.images[:0]
+	a.composites = a.composites[:0]
+	a.textCodes = a.textCodes[:0]
+	a.cgTransforms = a.cgTransforms[:0]
+	a.fillColors = a.fillColors[:0]
+	a.objects = a.objects[:0]
+	a.layers = a.layers[:0]
+	a.bools = a.bools[:0]
+	a.ints = a.ints[:0]
+	a.floats = a.floats[:0]
+	pageContentArenaPool.Put(p)
+}
+
 // UnmarshalXML 读取页面直接子节点，扩展内容不作为页面区域、资源或图层使用
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解析错误
@@ -656,6 +759,69 @@ func (a *graphicObjectArena) allocFloat64(v float64) *float64 {
 	a.floats = a.floats[:idx+1]
 	a.floats[idx] = v
 	return &a.floats[idx]
+}
+
+// allocString 在不可变分块字节Arena上拷贝切片并零额外分配返回只读字符串，满块切换新块绝不原地覆写
+// 入参: raw 原始UTF-8字节切片
+// 返回: string 只读字符串
+func (a *graphicObjectArena) allocString(raw []byte) string {
+	n := len(raw)
+	if n == 0 {
+		return ""
+	}
+	if n > 4096 {
+		return string(raw)
+	}
+	if cap(a.strSlab)-len(a.strSlab) < n {
+		size := 4 << 10
+		if cap(a.strSlab) > 0 {
+			size = 16 << 10
+		}
+		if size < n {
+			size = n
+		}
+		a.strSlab = make([]byte, 0, size)
+	}
+	start := len(a.strSlab)
+	a.strSlab = append(a.strSlab, raw...)
+	return unsafe.String(&a.strSlab[start], n)
+}
+
+// allocObjects 在池化只读模式下优先借用预分配图元切片，否则按预估容量独立分配
+// 入参: est 预估图元数量
+// 返回: []GraphicObject 图元缓冲切片
+func (a *graphicObjectArena) allocObjects(est int) []GraphicObject {
+	if a.pooled && cap(a.objects)-len(a.objects) >= est {
+		start := len(a.objects)
+		return a.objects[start:start:cap(a.objects)]
+	}
+	return make([]GraphicObject, 0, est)
+}
+
+// commitObjects 在池化只读模式下推进共享objects切片游标并锁死单图层切片容量
+// 入参: slice 当前图层已填充图元切片
+// 返回: []GraphicObject 容量锁死的图元切片
+func (a *graphicObjectArena) commitObjects(slice []GraphicObject) []GraphicObject {
+	if !a.pooled || len(slice) == 0 || cap(a.objects) == 0 {
+		return slice
+	}
+	base := a.objects[:cap(a.objects)]
+	start := len(a.objects)
+	if start < len(base) && &slice[0] == &base[start] {
+		end := start + len(slice)
+		a.objects = a.objects[:end]
+		return base[start:end:end]
+	}
+	return slice
+}
+
+// allocLayers 在池化只读模式下借用预分配图层切片，否则返回nil按需增长
+// 返回: []Layer 图层切片
+func (a *graphicObjectArena) allocLayers() []Layer {
+	if a.pooled && len(a.layers) == 0 && cap(a.layers) > 0 {
+		return a.layers[:0]
+	}
+	return nil
 }
 
 // parseXMLFloat 解析XML浮点属性，语义与标准库encoding/xml保持一致

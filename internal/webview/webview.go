@@ -152,6 +152,8 @@ type host struct {
 	fontCache           fontDataCache
 	fontFlightMu        sync.Mutex
 	fontFlights         map[string]*fontFlight
+	printFlightMu       sync.Mutex
+	printFlights        map[string]*printRebuildFlight
 	pendingPaths        []string
 	launchEmitMu        sync.Mutex
 	launchMu            sync.Mutex
@@ -243,6 +245,16 @@ type fontFlight struct {
 	err  error
 }
 
+// printRebuildFlight 保存单个被淘汰打印纸面流并发重建共享的完成通知、取消控制与结果
+type printRebuildFlight struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	svgBytes []byte
+	svgText  string
+	ok       bool
+}
+
 // docResourcePutItem 描述批量写入或查询文档只读资源池的单条输入
 type docResourcePutItem struct {
 	name     string
@@ -292,6 +304,13 @@ type docResourceStore struct {
 	lruTail      *docResourceEntry
 }
 
+// printSideRef 记录被缓存淘汰的打印纸面流重建元信息
+type printSideRef struct {
+	engineID string
+	token    uint64
+	side     int
+}
+
 // svgStreamItem 保存大SVG或大JSON载荷内存流条目数据
 type svgStreamItem struct {
 	engineID      string
@@ -303,6 +322,8 @@ type svgStreamItem struct {
 	createdAt     time.Time
 	readers       int
 	removePending bool
+	printSide     int
+	printToken    uint64
 }
 
 // svgStreamStore 分别管理一次性阅读SVG流、一次性JSON大载荷流及非自毁打印纸面SVG流池
@@ -321,6 +342,7 @@ type svgStreamStore struct {
 	printBytes      int64
 	printItems      map[string]*svgStreamItem
 	printOrder      []string
+	printEvicted    map[string]printSideRef
 	printTokens     map[string]uint64
 	nextPrintToken  uint64
 	timer           *time.Timer
@@ -640,6 +662,30 @@ func clearsPrintStreams(name string) bool {
 		return true
 	}
 	return false
+}
+
+// extractPrintSideIndex 从ofdgoPrintSide参数列表中提取零基纸面索引，无效时返回-1
+// 入参: values 调用参数列表
+// 返回: int 零基纸面索引
+func extractPrintSideIndex(values []any) int {
+	if len(values) == 0 {
+		return -1
+	}
+	switch v := values[0].(type) {
+	case int:
+		if v >= 0 {
+			return v
+		}
+	case int64:
+		if v >= 0 {
+			return int(v)
+		}
+	case float64:
+		if v >= 0 && v == float64(int(v)) {
+			return int(v)
+		}
+	}
+	return -1
 }
 
 // isEmptyKnownResourceArg 判断前端传入的已知资源参数是否为空
@@ -1458,15 +1504,15 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		Icon:        icon,
 	}
 	winOptions := guigo.WindowOptions{
-		Title:              "OFDGo - OFD编辑器",
-		TitleBar:           guigo.TitleBarContent,
-		WindowMaterial:     guigo.WindowSolid,
-		BackgroundColor:    themeBackgroundColor(false),
-		Width:              1440,
-		Height:             900,
-		MinWidth:           360,
-		MinHeight:          240,
-		Center:             true,
+		Title:                    "OFDGo - OFD编辑器",
+		TitleBar:                 guigo.TitleBarContent,
+		WindowMaterial:           guigo.WindowSolid,
+		BackgroundColor:          themeBackgroundColor(false),
+		Width:                    1440,
+		Height:                   900,
+		MinWidth:                 360,
+		MinHeight:                240,
+		Center:                   true,
 		Maximized:                true,
 		MaxFastMemoryStreamBytes: 8 << 20,
 		MaxConcurrentCalls:       max(32, runtime.GOMAXPROCS(0)*2),
@@ -2826,20 +2872,34 @@ func (s *svgStreamStore) currentPrintToken(engineID string) uint64 {
 // 入参: engineID 会话标识, token 调用前快照的打印流令牌, data SVG字节数据
 // 返回: string 打印SVG流路径
 func (s *svgStreamStore) putPrint(engineID string, token uint64, data []byte) string {
-	return s.putPrintStream(engineID, token, data, "")
+	return s.putPrintStream(engineID, token, -1, data, "")
 }
 
 // putPrintText 以零拷贝字符串登记打印纸面非自毁只读大SVG流并返回直读路径
 // 入参: engineID 会话标识, token 调用前快照的打印流令牌, svgText SVG文本
 // 返回: string 打印SVG流路径
 func (s *svgStreamStore) putPrintText(engineID string, token uint64, svgText string) string {
-	return s.putPrintStream(engineID, token, nil, svgText)
+	return s.putPrintStream(engineID, token, -1, nil, svgText)
+}
+
+// putPrintSide 登记绑定纸面索引的打印大SVG字节流，超限淘汰后支持按需重建兜底
+// 入参: engineID 会话标识, token 打印流令牌, side 零基纸面索引, data SVG字节数据
+// 返回: string 打印SVG流路径
+func (s *svgStreamStore) putPrintSide(engineID string, token uint64, side int, data []byte) string {
+	return s.putPrintStream(engineID, token, side, data, "")
+}
+
+// putPrintSideText 登记绑定纸面索引的打印大SVG文本流，超限淘汰后支持按需重建兜底
+// 入参: engineID 会话标识, token 打印流令牌, side 零基纸面索引, svgText SVG文本
+// 返回: string 打印SVG流路径
+func (s *svgStreamStore) putPrintSideText(engineID string, token uint64, side int, svgText string) string {
+	return s.putPrintStream(engineID, token, side, nil, svgText)
 }
 
 // putPrintStream 将字节或文本形式的打印纸面大SVG写入独立打印流池
-// 入参: engineID 会话标识, token 调用前快照的打印流令牌, data 字节数据, text 文本数据
+// 入参: engineID 会话标识, token 调用前快照的打印流令牌, side 零基纸面索引，未知传-1, data 字节数据, text 文本数据
 // 返回: string 打印SVG流路径
-func (s *svgStreamStore) putPrintStream(engineID string, token uint64, data []byte, text string) string {
+func (s *svgStreamStore) putPrintStream(engineID string, token uint64, side int, data []byte, text string) string {
 	size := int64(len(data))
 	if size == 0 {
 		size = int64(len(text))
@@ -2864,10 +2924,68 @@ func (s *svgStreamStore) putPrintStream(engineID string, token uint64, data []by
 		return ""
 	}
 	id := rand.Text()
-	s.printItems[id] = &svgStreamItem{engineID: engineID, contentType: "image/svg+xml; charset=utf-8", data: data, text: text, size: size, createdAt: time.Now()}
+	s.printItems[id] = &svgStreamItem{engineID: engineID, contentType: "image/svg+xml; charset=utf-8", data: data, text: text, size: size, createdAt: time.Now(), printSide: side, printToken: token}
 	s.printOrder = append(s.printOrder, id)
 	s.printBytes += size
 	return "/__native/svg/" + id
+}
+
+// lookupEvictedPrint 查询被超限淘汰的打印纸面流重建元信息，令牌失效或已关闭时返回false
+// 入参: id 流标识
+// 返回: printSideRef 重建元信息, bool 是否可重建
+func (s *svgStreamStore) lookupEvictedPrint(id string) (printSideRef, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.printEvicted == nil {
+		return printSideRef{}, false
+	}
+	ref, ok := s.printEvicted[id]
+	if !ok || ref.side < 0 || ref.token == 0 || s.printTokens[ref.engineID] != ref.token {
+		if ok {
+			delete(s.printEvicted, id)
+		}
+		return printSideRef{}, false
+	}
+	return ref, true
+}
+
+// restoreEvictedPrint 将按需重建后的打印纸面大SVG以原标识回填打印流池，并区分令牌有效性与缓存超限
+// 入参: id 原流标识, ref 重建元信息, data 字节数据, text 文本数据
+// 返回: bool 是否回填缓存成功, bool 打印令牌是否仍然有效
+func (s *svgStreamStore) restoreEvictedPrint(id string, ref printSideRef, data []byte, text string) (bool, bool) {
+	size := int64(len(data))
+	if size == 0 {
+		size = int64(len(text))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || ref.token == 0 || s.printTokens[ref.engineID] != ref.token {
+		delete(s.printEvicted, id)
+		return false, false
+	}
+	if size == 0 || (s.printMaxBytes > 0 && size > s.printMaxBytes) {
+		return false, true
+	}
+	if s.printItems == nil {
+		s.printItems = make(map[string]*svgStreamItem)
+	}
+	if _, exists := s.printItems[id]; exists {
+		delete(s.printEvicted, id)
+		return true, true
+	}
+	for s.printMaxBytes > 0 && len(s.printOrder) > 0 && s.printBytes+size > s.printMaxBytes {
+		if !s.evictOldestPrintLocked() {
+			break
+		}
+	}
+	if s.printMaxBytes > 0 && s.printBytes+size > s.printMaxBytes {
+		return false, true
+	}
+	delete(s.printEvicted, id)
+	s.printItems[id] = &svgStreamItem{engineID: ref.engineID, contentType: "image/svg+xml; charset=utf-8", data: data, text: text, size: size, createdAt: time.Now(), printSide: ref.side, printToken: ref.token}
+	s.printOrder = append(s.printOrder, id)
+	s.printBytes += size
+	return true, true
 }
 
 // acquire 获取大SVG只读字节数据，阅读流返回对称释放闭包，打印流非自毁只读不跟踪删除
@@ -3100,10 +3218,15 @@ func (s *svgStreamStore) clearViewEngineLocked(engineID string) {
 	s.clearEngineFromLocked(engineID, s.payloadItems, &s.payloadOrder, &s.payloadBytes)
 }
 
-// clearPrintEngineLocked 在持锁状态下清理指定会话的独立打印纸面大SVG流
+// clearPrintEngineLocked 在持锁状态下清理指定会话的独立打印纸面大SVG流及淘汰索引
 // 入参: engineID 会话标识
 func (s *svgStreamStore) clearPrintEngineLocked(engineID string) {
 	s.clearEngineFromLocked(engineID, s.printItems, &s.printOrder, &s.printBytes)
+	for id, ref := range s.printEvicted {
+		if ref.engineID == engineID {
+			delete(s.printEvicted, id)
+		}
+	}
 }
 
 // clearEngineFromLocked 在持锁状态下清理指定流池中归属目标会话的全部条目
@@ -3157,6 +3280,7 @@ func (s *svgStreamStore) close() {
 	}
 	s.printOrder = nil
 	s.printBytes = 0
+	s.printEvicted = nil
 	s.printTokens = nil
 	s.mu.Unlock()
 }
@@ -3281,7 +3405,7 @@ func (s *svgStreamStore) evictOldestFromLocked(items map[string]*svgStreamItem, 
 	return false
 }
 
-// evictOldestPrintLocked 淘汰打印流池中最早登记的打印纸面流
+// evictOldestPrintLocked 淘汰打印流池中最早登记的打印纸面流，保留绑定纸面索引的重建元信息
 // 返回: bool 是否成功淘汰
 func (s *svgStreamStore) evictOldestPrintLocked() bool {
 	if len(s.printOrder) == 0 {
@@ -3295,6 +3419,12 @@ func (s *svgStreamStore) evictOldestPrintLocked() bool {
 	if item == nil {
 		return true
 	}
+	if item.printSide >= 0 && item.printToken != 0 && s.printTokens[item.engineID] == item.printToken {
+		if s.printEvicted == nil {
+			s.printEvicted = make(map[string]printSideRef)
+		}
+		s.printEvicted[id] = printSideRef{engineID: item.engineID, token: item.printToken, side: item.printSide}
+	}
 	s.printBytes -= item.size
 	item.data = nil
 	item.text = ""
@@ -3305,6 +3435,7 @@ func (s *svgStreamStore) evictOldestPrintLocked() bool {
 // deleteLocked 在持锁状态下删除指定阅读、载荷或打印内存流条目
 // 入参: id 流标识
 func (s *svgStreamStore) deleteLocked(id string) {
+	delete(s.printEvicted, id)
 	if s.deleteFromLocked(id, s.printItems, &s.printOrder, &s.printBytes) {
 		return
 	}
@@ -3684,6 +3815,120 @@ func (h *host) engineGateLocked(id string) *engineDocGate {
 	return gate
 }
 
+// rebuildEvictedPrintStream 按需并发单飞重建因超过缓存上限被淘汰的打印纸面SVG并尝试回填缓存
+// 入参: ctx 请求Context, id 打印流标识
+// 返回: io.ReaderAt 随机读取器, io.ReadSeeker 顺序读取器, int64 字节大小, string 媒体类型, bool 是否重建成功
+func (h *host) rebuildEvictedPrintStream(ctx context.Context, id string) (io.ReaderAt, io.ReadSeeker, int64, string, bool) {
+	if h.svgStreams == nil {
+		return nil, nil, 0, "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil, nil, 0, "", false
+	}
+	h.printFlightMu.Lock()
+	if ra, rs, size, ct, _, hit, isPrint := h.svgStreams.acquireReader(id, false, false); hit && isPrint {
+		h.printFlightMu.Unlock()
+		return ra, rs, size, ct, true
+	}
+	flight := h.printFlights[id]
+	if flight == nil {
+		ref, ok := h.svgStreams.lookupEvictedPrint(id)
+		if !ok {
+			h.printFlightMu.Unlock()
+			return nil, nil, 0, "", false
+		}
+		flightCtx, cancel := context.WithCancel(context.Background())
+		flight = &printRebuildFlight{done: make(chan struct{}), cancel: cancel, waiters: 1}
+		if h.printFlights == nil {
+			h.printFlights = make(map[string]*printRebuildFlight)
+		}
+		h.printFlights[id] = flight
+		h.printFlightMu.Unlock()
+		go h.runPrintRebuildFlight(flightCtx, id, ref, flight)
+	} else {
+		flight.waiters++
+		h.printFlightMu.Unlock()
+	}
+	select {
+	case <-flight.done:
+		if ctx.Err() != nil || !flight.ok {
+			return nil, nil, 0, "", false
+		}
+		ct := "image/svg+xml; charset=utf-8"
+		if len(flight.svgBytes) > 0 {
+			br := bytes.NewReader(flight.svgBytes)
+			return br, br, int64(len(flight.svgBytes)), ct, true
+		}
+		sr := strings.NewReader(flight.svgText)
+		return sr, sr, int64(len(flight.svgText)), ct, true
+	case <-ctx.Done():
+		h.printFlightMu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 && h.printFlights[id] == flight {
+			delete(h.printFlights, id)
+			flight.cancel()
+		}
+		h.printFlightMu.Unlock()
+		return nil, nil, 0, "", false
+	}
+}
+
+// runPrintRebuildFlight 在后台执行单个被淘汰打印纸面SVG的实时渲染与缓存回填，供并发请求共享结果
+// 入参: ctx 重建任务Context, id 打印流标识, ref 重建元信息, flight 共享等待状态
+func (h *host) runPrintRebuildFlight(ctx context.Context, id string, ref printSideRef, flight *printRebuildFlight) {
+	var svgBytes []byte
+	var svgText string
+	var ok bool
+	defer func() {
+		if recover() != nil {
+			svgBytes, svgText, ok = nil, "", false
+		}
+		flight.cancel()
+		flight.svgBytes = svgBytes
+		flight.svgText = svgText
+		flight.ok = ok
+		h.printFlightMu.Lock()
+		if h.printFlights[id] == flight {
+			delete(h.printFlights, id)
+		}
+		h.printFlightMu.Unlock()
+		close(flight.done)
+	}()
+	h.mu.Lock()
+	engine := h.engines[ref.engineID]
+	h.mu.Unlock()
+	if engine == nil {
+		return
+	}
+	res := engine.CallDirect(ctx, "ofdgoPrintSide", []any{ref.side}, nil)
+	if res == nil || res["ok"] != true {
+		return
+	}
+	data, dataOK := res["data"].(map[string]any)
+	if !dataOK {
+		return
+	}
+	switch v := data["svg"].(type) {
+	case []byte:
+		svgBytes = v
+	case string:
+		svgText = v
+	default:
+		return
+	}
+	if len(svgBytes) == 0 && len(svgText) == 0 {
+		return
+	}
+	if _, tokenValid := h.svgStreams.restoreEvictedPrint(id, ref, svgBytes, svgText); !tokenValid {
+		svgBytes, svgText = nil, ""
+		return
+	}
+	ok = true
+}
+
 // fastStreamResource 以16MiB上限同步提取SVG或JSON载荷内存流直出响应
 // 入参: method 请求方法, id 流标识, wantPayload 是否为JSON载荷流, rangeHeader Range请求头
 // 返回: *guigo.Resource 纯内存资源响应, bool 是否命中
@@ -3887,6 +4132,11 @@ func (h *host) resource(r *http.Request) (*guigo.Resource, error) {
 		}
 		ra, _, streamSize, streamCT, releaseSVG, ok, isPrint := h.svgStreams.acquireReader(id, r.Method == http.MethodGet, false)
 		if !ok {
+			if rebuiltRA, _, rebuiltSize, rebuiltCT, rebuilt := h.rebuildEvictedPrintStream(r.Context(), id); rebuilt {
+				ra, streamSize, streamCT, releaseSVG, ok, isPrint = rebuiltRA, rebuiltSize, rebuiltCT, nil, true, true
+			}
+		}
+		if !ok {
 			return nil, nil
 		}
 		reader, size = ra, streamSize
@@ -4063,6 +4313,11 @@ func (h *host) serveMemoryResource(w http.ResponseWriter, r *http.Request) bool 
 			return true
 		}
 		_, rs, streamSize, streamCT, releaseSVG, ok, isPrint := h.svgStreams.acquireReader(id, r.Method == http.MethodGet, false)
+		if !ok {
+			if _, rebuiltRS, rebuiltSize, rebuiltCT, rebuilt := h.rebuildEvictedPrintStream(r.Context(), id); rebuilt {
+				rs, streamSize, streamCT, releaseSVG, ok, isPrint = rebuiltRS, rebuiltSize, rebuiltCT, nil, true, true
+			}
+		}
 		if !ok {
 			http.NotFound(w, r)
 			return true
@@ -5314,10 +5569,10 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 	var hasManaged bool
 	if succeeded && callName == "ofdgoRenderPage" {
 		encoded, hasManaged = h.encodeRenderPage(pageCtx, id, docToken, result)
-	} else if succeeded && callName == "ofdgoPageText" {
+	} else if succeeded && (callName == "ofdgoPageText" || callName == "ofdgoPageInteractions") {
 		encoded, hasManaged = h.encodePageText(pageCtx, id, docToken, result)
 	} else if succeeded && callName == "ofdgoPrintSide" {
-		encoded, hasManaged = h.encodePrintSide(pageCtx, id, printToken, result)
+		encoded, hasManaged = h.encodePrintSideAt(pageCtx, id, printToken, extractPrintSideIndex(values), result)
 	} else if succeeded && callName == "ofdgoSVGFontData" {
 		encoded, hasManaged = h.encodeSVGFontData(pageCtx, id, docToken, values, result)
 	} else {
@@ -5641,7 +5896,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 			return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
 		}
 	}
-	if succeeded && callName == "ofdgoPageText" {
+	if succeeded && (callName == "ofdgoPageText" || callName == "ofdgoPageInteractions") {
 		if data, ok := result["data"].(map[string]any); ok {
 			out := make(map[string]any, len(data))
 			hasNative := false
@@ -5662,7 +5917,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					default:
 						out[key] = item
 					}
-				case "index":
+				case "index", "links":
 					out[key] = item
 				default:
 					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -5804,10 +6059,11 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 						}
 						if h.svgStreams != nil && svgLen > inlineSVGMaxBytes {
 							var svgURL string
+							sideIdx := extractPrintSideIndex(args)
 							if len(svgBytes) > 0 {
-								svgURL = h.svgStreams.putPrint(engineID, printToken, svgBytes)
+								svgURL = h.svgStreams.putPrintSide(engineID, printToken, sideIdx, svgBytes)
 							} else {
-								svgURL = h.svgStreams.putPrintText(engineID, printToken, svgText)
+								svgURL = h.svgStreams.putPrintSideText(engineID, printToken, sideIdx, svgText)
 							}
 							if svgURL != "" {
 								out["svgUrl"] = svgURL
@@ -6181,6 +6437,13 @@ func (h *host) encodePageText(ctx context.Context, engineID, docToken string, re
 // 入参: ctx 页面Context, engineID 会话标识, printToken 打印流代数令牌, result 原生打印纸面结果
 // 返回: any 零拷贝编码后的纸面响应, bool 是否包含需要托管释放的临时流或文件句柄
 func (h *host) encodePrintSide(ctx context.Context, engineID string, printToken uint64, result map[string]any) (any, bool) {
+	return h.encodePrintSideAt(ctx, engineID, printToken, -1, result)
+}
+
+// encodePrintSideAt 按指定纸面索引对打印纸面SVG结果执行零拷贝编码，支持超限淘汰后按需实时重建
+// 入参: ctx 页面Context, engineID 会话标识, printToken 打印流代数令牌, sideIdx 零基纸面索引, result 原生打印纸面结果
+// 返回: any 零拷贝编码后的纸面响应, bool 是否包含需要托管释放的临时流或文件句柄
+func (h *host) encodePrintSideAt(ctx context.Context, engineID string, printToken uint64, sideIdx int, result map[string]any) (any, bool) {
 	data, ok := result["data"].(map[string]any)
 	if !ok {
 		return h.encode(ctx, result)
@@ -6193,7 +6456,7 @@ func (h *host) encodePrintSide(ctx context.Context, engineID string, printToken 
 			switch svgVal := item.(type) {
 			case []byte:
 				if len(svgVal) > inlineSVGMaxBytes && h.svgStreams != nil {
-					if svgURL := h.svgStreams.putPrint(engineID, printToken, svgVal); svgURL != "" {
+					if svgURL := h.svgStreams.putPrintSide(engineID, printToken, sideIdx, svgVal); svgURL != "" {
 						out["svgUrl"] = svgURL
 						out["svgBytes"] = len(svgVal)
 						hasManaged = true
@@ -6203,7 +6466,7 @@ func (h *host) encodePrintSide(ctx context.Context, engineID string, printToken 
 				out[key] = string(svgVal)
 			case string:
 				if len(svgVal) > inlineSVGMaxBytes && h.svgStreams != nil {
-					if svgURL := h.svgStreams.putPrintText(engineID, printToken, svgVal); svgURL != "" {
+					if svgURL := h.svgStreams.putPrintSideText(engineID, printToken, sideIdx, svgVal); svgURL != "" {
 						out["svgUrl"] = svgURL
 						out["svgBytes"] = len(svgVal)
 						hasManaged = true

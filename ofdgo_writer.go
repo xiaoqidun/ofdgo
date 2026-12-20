@@ -479,6 +479,13 @@ var ofdXMLPool = sync.Pool{
 	},
 }
 
+// writeNewPageBufPool 复用流式写出单页XML时的临时字节缓冲
+var writeNewPageBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
 // Output 创建完整文档的输出事务，可用于文件或远程存储
 // 实现需支持并发调用Begin，按目标协调并发写入并校验版本冲突
 // Begin失败时由实现释放资源；事务持有ctx，提交前应检查取消状态
@@ -778,7 +785,15 @@ func newSnapshotZipReader(data *editorSnapshotBuffer) (*zip.Reader, error) {
 // pruneReaderZip 按保留条件裁剪阅读器ZIP条目并同步刷新归档缓存标识与最大标识缓存
 // 入参: r 目标阅读器, keep 保留条目判定函数
 func pruneReaderZip(r *Reader, keep func(*zip.File) bool) {
-	if r == nil || r.zip == nil {
+	if r == nil {
+		return
+	}
+	if r.zip == nil && r.fastZip != nil {
+		if err := r.materializeStdZip(context.Background(), true); err != nil {
+			return
+		}
+	}
+	if r.zip == nil {
 		return
 	}
 	files := make([]*zip.File, 0, len(r.zip.File))
@@ -788,6 +803,8 @@ func pruneReaderZip(r *Reader, keep func(*zip.File) bool) {
 		}
 	}
 	r.zip = &zip.Reader{Comment: r.zip.Comment, File: files}
+	registerFastZipDecompressor(r.zip)
+	r.fastZip = nil
 	r.archiveID = nextReaderArchiveID.Add(1)
 	r.maxIDCache = &archiveMaxIDCache{}
 	r.fileIndex = nil
@@ -850,7 +867,7 @@ func readerHasUncompactedFonts(reader *Reader) bool {
 	if reader == nil {
 		return false
 	}
-	return reader.uncompactedFonts || reader.zip == nil && reader.encryptedSource() == nil && len(reader.files) != 0
+	return reader.uncompactedFonts || !reader.hasArchive() && reader.encryptedSource() == nil && len(reader.files) != 0
 }
 
 // hasEmbeddedSessionFonts 判断当前会话资源列表是否包含内嵌字体文件
@@ -887,8 +904,15 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 		next.adoptEncryptionHold()
 	}
 	defer next.Close()
-	if reader.zip != nil {
-		next.zip, err = e.copySnapshotArchive(ctx, reader.zip)
+	srcZip := reader.zip
+	if srcZip == nil && reader.fastZip != nil {
+		srcZip, err = reader.fastZip.stdZipReader()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if srcZip != nil {
+		next.zip, err = e.copySnapshotArchive(ctx, srcZip)
 		if err != nil {
 			return nil, err
 		}
@@ -1255,15 +1279,33 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		}
 	}
 	updateAnnotations := false
+	annotIndexChanged := false
+	var dirtyAnnotPages []string
 	var pendingAnnotations string
+	prevDoc := target.doc
+	var nextDoc *Document
+	docResCloned := false
+	pubResCloned := false
+	ensureNextDoc := func() *Document {
+		if nextDoc == nil {
+			copied := *prevDoc
+			nextDoc = &copied
+		}
+		return nextDoc
+	}
+	oldAnnPath := ""
+	if prevDoc.Annotations != "" {
+		oldAnnPath = cleanPackagePath(target.ResPath(prevDoc.Annotations))
+	}
 	if e.source != nil && e.source.reader != nil {
-		pageLocs := make(map[string]bool, len(target.doc.Pages.Page))
-		for _, p := range target.doc.Pages.Page {
+		pageLocs := make(map[string]bool, len(prevDoc.Pages.Page))
+		for _, p := range prevDoc.Pages.Page {
 			pageLocs[cleanPackagePath(target.ResPath(p.BaseLoc))] = true
 		}
+		srcFiles := e.source.reader.currentFiles()
 		srcChanged := false
 		var srcChangedFiles map[string]bool
-		for name, data := range e.source.reader.currentFiles() {
+		for name, data := range srcFiles {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -1286,10 +1328,37 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			srcChangedFiles[name] = true
 			srcChanged = true
 		}
+		for name := range baseSnap.files {
+			if _, exists := srcFiles[name]; exists {
+				continue
+			}
+			if (oldAnnPath != "" && name == oldAnnPath) || len(target.annotationFiles[name]) > 0 {
+				ensureFiles()
+				delete(nextFiles, name)
+				if !target.hasArchivePath(name) && !target.encryptedSource().has(name) {
+					delete(nextNames, name)
+				}
+				if srcChangedFiles == nil {
+					srcChangedFiles = make(map[string]bool)
+				}
+				srcChangedFiles[name] = true
+				srcChanged = true
+				overwroteRes = true
+			}
+		}
 		if srcDoc := e.source.document; srcDoc != nil {
 			for _, loc := range srcDoc.CommonData.DocumentRes {
-				if !slices.Contains(target.doc.CommonData.DocumentRes, loc) {
-					target.doc.CommonData.DocumentRes = append(target.doc.CommonData.DocumentRes, loc)
+				curDocRes := prevDoc.CommonData.DocumentRes
+				if nextDoc != nil {
+					curDocRes = nextDoc.CommonData.DocumentRes
+				}
+				if !slices.Contains(curDocRes, loc) {
+					doc := ensureNextDoc()
+					if !docResCloned {
+						doc.CommonData.DocumentRes = slices.Clone(doc.CommonData.DocumentRes)
+						docResCloned = true
+					}
+					doc.CommonData.DocumentRes = append(doc.CommonData.DocumentRes, loc)
 					addDefPath(loc)
 				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
 					addDefPath(loc)
@@ -1297,19 +1366,71 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 				}
 			}
 			for _, loc := range srcDoc.CommonData.PublicRes {
-				if !slices.Contains(target.doc.CommonData.PublicRes, loc) {
-					target.doc.CommonData.PublicRes = append(target.doc.CommonData.PublicRes, loc)
+				curPubRes := prevDoc.CommonData.PublicRes
+				if nextDoc != nil {
+					curPubRes = nextDoc.CommonData.PublicRes
+				}
+				if !slices.Contains(curPubRes, loc) {
+					doc := ensureNextDoc()
+					if !pubResCloned {
+						doc.CommonData.PublicRes = slices.Clone(doc.CommonData.PublicRes)
+						pubResCloned = true
+					}
+					doc.CommonData.PublicRes = append(doc.CommonData.PublicRes, loc)
 					addDefPath(loc)
 				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
 					addDefPath(loc)
 					overwroteRes = true
 				}
 			}
-			if target.doc.Annotations != srcDoc.Annotations || (srcDoc.Annotations != "" && srcChanged) {
+			if prevDoc.Annotations != srcDoc.Annotations {
 				updateAnnotations = true
+				annotIndexChanged = true
 				pendingAnnotations = srcDoc.Annotations
+			} else if srcDoc.Annotations != "" && srcChanged {
+				annPath := cleanPackagePath(target.ResPath(srcDoc.Annotations))
+				if srcChangedFiles[annPath] || !target.annotIndexLoaded {
+					updateAnnotations = true
+					annotIndexChanged = true
+					pendingAnnotations = srcDoc.Annotations
+				} else {
+					for name := range srcChangedFiles {
+						if pages := target.annotationFiles[name]; len(pages) > 0 {
+							updateAnnotations = true
+							pendingAnnotations = srcDoc.Annotations
+							dirtyAnnotPages = append(dirtyAnnotPages, pages...)
+						}
+					}
+					if !updateAnnotations {
+						for _, idx := range validDirty {
+							pid := prevDoc.Pages.Page[idx].ID
+							for _, af := range target.pageAnnotFiles[pid] {
+								if srcChangedFiles[af] {
+									updateAnnotations = true
+									pendingAnnotations = srcDoc.Annotations
+									dirtyAnnotPages = append(dirtyAnnotPages, pid)
+									break
+								}
+							}
+						}
+					}
+				}
 			}
 		}
+	} else if prevDoc.Annotations != "" || len(target.annotationFiles) > 0 {
+		for name := range baseSnap.files {
+			if (oldAnnPath != "" && name == oldAnnPath) || len(target.annotationFiles[name]) > 0 {
+				ensureFiles()
+				delete(nextFiles, name)
+				if !target.hasArchivePath(name) && !target.encryptedSource().has(name) {
+					delete(nextNames, name)
+				}
+				overwroteRes = true
+			}
+		}
+		updateAnnotations = true
+		annotIndexChanged = true
+		pendingAnnotations = ""
 	}
 	var pendingParsed []*parsedRes
 	if len(defPaths) > 0 {
@@ -1320,6 +1441,7 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		parseView := Reader{
 			ofd:           target.ofd,
 			zip:           target.zip,
+			fastZip:       target.fastZip,
 			rootDir:       target.rootDir,
 			documentIndex: target.documentIndex,
 			documentRoot:  target.documentRoot,
@@ -1331,6 +1453,7 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 			archiveLower:  target.archiveLower,
 			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
 		}
+		defer parseView.releaseZipScratch()
 		for _, defPath := range defPaths {
 			fullPath := target.ResPath(defPath)
 			parsed, err := parseView.parseResFileContext(ctx, fullPath)
@@ -1496,21 +1619,41 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		if len(desiredTemplates) < len(baseSnap.templates) || !slices.Equal(desiredTemplates[:len(baseSnap.templates)], baseSnap.templates) {
 			overwroteTemplates = true
 		}
-		target.doc.CommonData.TemplatePage = desiredTemplates
+		ensureNextDoc().CommonData.TemplatePage = desiredTemplates
 		nextSnap.templates = desiredTemplates
 		snapChanged = true
 	}
 	if updateAnnotations {
-		target.doc.Annotations = pendingAnnotations
-		target.relatedPending = true
-		target.annotIndexLoaded = false
-		target.annots = nil
-		target.pageAnnotsLoaded = nil
-		target.annotationFiles = nil
-		target.pageAnnotFiles = nil
-		target.pageAnnotCanon = nil
-		target.annotCanon = nil
-		target.annotCanonLen = 0
+		if annotIndexChanged {
+			ensureNextDoc().Annotations = pendingAnnotations
+			target.relatedPending = true
+			target.annotIndexLoaded = false
+			target.annots = nil
+			target.pageAnnotsLoaded = nil
+			target.annotationFiles = nil
+			target.pageAnnotFiles = nil
+			target.pageAnnotCanon = nil
+			target.annotCanon = nil
+			target.annotCanonLen = 0
+		} else {
+			for _, pageID := range dirtyAnnotPages {
+				delete(target.annots, pageID)
+				delete(target.pageAnnotsLoaded, pageID)
+			}
+			for _, idx := range validDirty {
+				pageID := prevDoc.Pages.Page[idx].ID
+				delete(target.annots, pageID)
+				delete(target.pageAnnotsLoaded, pageID)
+			}
+			target.annotCanon = nil
+			target.annotCanonLen = 0
+		}
+	}
+	if nextDoc != nil {
+		target.doc = nextDoc
+		if target.docPageIDs != nil && target.docPageIDsDoc == prevDoc {
+			target.docPageIDsDoc = nextDoc
+		}
 	}
 	if !samePDFDestinations(baseSnap.pdfDestinations, e.pdfDestinations) {
 		nextSnap.pdfDestinations = e.pdfDestinations.clone()
@@ -6303,6 +6446,24 @@ func (e *Editor) convertedLossyImages() map[string]bool {
 	return allowed
 }
 
+// acquireWriteNewPageBuf 从池中获取可复用的单页XML编码缓冲
+// 返回: *bytes.Buffer 清零后的缓冲
+func acquireWriteNewPageBuf() *bytes.Buffer {
+	buf := writeNewPageBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+// releaseWriteNewPageBuf 归还单页XML编码缓冲，超限大缓冲直接丢弃以控制常驻堆内存
+// 入参: buf 待归还缓冲
+func releaseWriteNewPageBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > editorStreamPageBufferLimit {
+		return
+	}
+	buf.Reset()
+	writeNewPageBufPool.Put(buf)
+}
+
 // writeStreamingCompressed 按页流式编码直写ZIP并仅对非页面资源执行压缩去重，避免万页XML驻留内存
 // 入参: ctx 取消Context, archive 目标ZIP写出器, output 字节计数包装器, fonts 字体子集表, progress 进度回调
 // 返回: int64 已写入字节数, error 编码或写入错误
@@ -6325,6 +6486,19 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 			e.output.scan.cleanupStagedFiles()
 		}
 	}()
+	type pooledPageSubmission struct {
+		seq int
+		buf *bytes.Buffer
+	}
+	var inFlight []pooledPageSubmission
+	releaseAllInFlight := func() {
+		for i := range inFlight {
+			releaseWriteNewPageBuf(inFlight[i].buf)
+			inFlight[i].buf = nil
+		}
+		inFlight = inFlight[:0]
+	}
+	defer releaseAllInFlight()
 	progressCtx := progress.withContext(ctx)
 	pipeline := newZipParallelWriter(e, archive, ctx)
 	defer pipeline.close()
@@ -6356,19 +6530,33 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 			return output.count, err
 		}
 	} else {
-		var pageBuf bytes.Buffer
+		submitted := 0
+		reclaimCompleted := func() {
+			if pipeline == nil || len(inFlight) == 0 {
+				return
+			}
+			completed := submitted - pipeline.count
+			reclaimed := 0
+			for reclaimed < len(inFlight) && inFlight[reclaimed].seq <= completed {
+				releaseWriteNewPageBuf(inFlight[reclaimed].buf)
+				inFlight[reclaimed].buf = nil
+				reclaimed++
+			}
+			if reclaimed > 0 {
+				copy(inFlight, inFlight[reclaimed:])
+				clear(inFlight[len(inFlight)-reclaimed:])
+				inFlight = inFlight[:len(inFlight)-reclaimed]
+			}
+		}
 		for i, page := range e.pages {
 			if err := progressCtx.report("pages", i, len(e.pages)); err != nil {
 				return output.count, err
 			}
+			reclaimCompleted()
 			name := packagePagePath(e.packageDirectory(), page.ID)
-			if pageBuf.Cap() > editorStreamPageBufferLimit {
-				pageBuf = bytes.Buffer{}
-			} else {
-				pageBuf.Reset()
-			}
+			pageBuf := acquireWriteNewPageBuf()
 			scan := &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, name: name, safe: true}
-			x := acquireOFDXML(&pageBuf, true)
+			x := acquireOFDXML(pageBuf, true)
 			x.ctx = ctx
 			x.references = scan
 			x.glyphRemaps = e.writeGlyphRemaps
@@ -6376,15 +6564,19 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 			err = x.finish()
 			releaseOFDXML(x)
 			if err != nil {
+				releaseWriteNewPageBuf(pageBuf)
 				return output.count, err
 			}
 			data := pageBuf.Bytes()
 			if len(e.removedPages) != 0 && bytes.Contains(data, []byte("PageID")) {
 				pruned, pruneErr := pruneCreatedPageReferences(ctx, data, e.removedPages)
 				if pruneErr != nil {
+					releaseWriteNewPageBuf(pageBuf)
 					return output.count, pruneErr
 				}
 				if !bytes.Equal(pruned, data) {
+					releaseWriteNewPageBuf(pageBuf)
+					pageBuf = nil
 					data = pruned
 					rescan := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
 					_, safe := rescan.scanContext(ctx, bytes.NewReader(data), name)
@@ -6398,16 +6590,35 @@ func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writ
 				}
 				header := zip.FileHeader{Name: name, Method: method}
 				if pipeline != nil {
-					if err := pipeline.submitEntry(header, bytes.Clone(data)); err != nil {
+					if err := pipeline.submitEntry(header, data); err != nil {
+						releaseWriteNewPageBuf(pageBuf)
 						return output.count, err
 					}
-				} else if err := e.writeOutputEntry(archive, header, data); err != nil {
-					return output.count, err
+					if pipeline.syncDirect {
+						releaseWriteNewPageBuf(pageBuf)
+					} else {
+						submitted++
+						if pageBuf != nil {
+							inFlight = append(inFlight, pooledPageSubmission{seq: submitted, buf: pageBuf})
+						}
+					}
+					reclaimCompleted()
+				} else {
+					if err := e.writeOutputEntry(archive, header, data); err != nil {
+						releaseWriteNewPageBuf(pageBuf)
+						return output.count, err
+					}
+					releaseWriteNewPageBuf(pageBuf)
 				}
 				parts[name] = nil
 				generated[name] = editorGeneratedReferences{refs: scan.refs}
 			} else {
-				parts[name] = bytes.Clone(data)
+				if pageBuf != nil {
+					parts[name] = bytes.Clone(data)
+					releaseWriteNewPageBuf(pageBuf)
+				} else {
+					parts[name] = data
+				}
 			}
 		}
 	}

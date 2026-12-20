@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -601,17 +602,6 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 		return nil
 	}
 	matrix, linear := renderObjectMatrix(object.Boundary, NewMatrix(object.CTM), state)
-	local := object
-	local.Boundary = "0 0 1 1"
-	local.CTM = ""
-	localPath, err := r.geometry.Path(local)
-	if err != nil {
-		return err
-	}
-	path, err := r.geometry.Transform(localPath, matrix)
-	if err != nil {
-		return err
-	}
 	rc, err := r.renderer.resolveObjectClip(object.Clips, object.Boundary, NewMatrix(object.CTM), state)
 	if err != nil {
 		return err
@@ -668,6 +658,20 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 			defer r.EndTransparencyGroup()
 		}
 	}
+	if handled, directErr := r.tryEmitDirectSimplePathXPS(object, matrix, linear, &rc, fillPaint, strokePaint, shouldFill, shouldStroke, style.options); handled || directErr != nil {
+		return directErr
+	}
+	local := object
+	local.Boundary = "0 0 1 1"
+	local.CTM = ""
+	localPath, err := r.geometry.Path(local)
+	if err != nil {
+		return err
+	}
+	path, err := r.geometry.Transform(localPath, matrix)
+	if err != nil {
+		return err
+	}
 	var pathBox Box
 	hasPathBox := false
 	if rc.hasRect {
@@ -716,6 +720,305 @@ func (r *xpsPageRenderer) drawPathObject(object PathObject, state RenderState) e
 		return r.strokeGeometry(path, strokePaint, style.options, strokeClip, shading, shading)
 	}
 	return nil
+}
+
+// tryEmitDirectSimplePathXPS 对默认几何后端的无弧纯色路径走单遍walkGeometryPath直出scratch.pathGB快路，跳过中间路径分配与拷贝
+// 入参: object 路径对象, matrix 页面变换矩阵, linear 线性矩阵, rc 已解析裁剪, fillPaint 填充画刷, strokePaint 描边画刷, shouldFill 是否填充, shouldStroke 是否描边, options 描边选项
+// 返回: bool 是否已由直出快路处理, error 解析或构建错误
+func (r *xpsPageRenderer) tryEmitDirectSimplePathXPS(object PathObject, matrix, linear Matrix, rc *resolvedClip, fillPaint, strokePaint Paint, shouldFill, shouldStroke bool, options StrokeOptions) (bool, error) {
+	switch r.geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+	default:
+		return false, nil
+	}
+	if object.AbbreviatedData == "" {
+		return false, nil
+	}
+	doFill := shouldFill && paintVisible(fillPaint)
+	doStroke := shouldStroke && paintVisible(strokePaint)
+	if !doFill && !doStroke {
+		if _, err := walkGeometryPath(object.AbbreviatedData, nil); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+	if doFill && fillPaint.Kind != PaintSolid {
+		return false, nil
+	}
+	if doStroke {
+		if strokePaint.Kind != PaintSolid || !matrixIsSimilarity(linear) || options.Width <= 0 || validateStrokeOptions(options) != nil || slices.Contains(options.Dashes, 0) {
+			return false, nil
+		}
+	}
+	scratch := r.ensureScratch()
+	u := codecxps.UnitPerMM
+	buildDirect := func(filled bool, rule xpsgo.GeometryFillRule) (*xpsgo.Geometry, Box, bool, bool, bool, error) {
+		gb := scratch.pathGB
+		gb.Reset(rule)
+		hasArc := false
+		hasNonFinite := false
+		minX, minY := math.Inf(1), math.Inf(1)
+		maxX, maxY := math.Inf(-1), math.Inf(-1)
+		var strokeTracker directStrokeBoundsTracker
+		if !filled && rc != nil && !rc.none() {
+			strokeTracker.init(options)
+		}
+		var startX, startY float64
+		point, drawn, active, pointSubpath := false, false, false, false
+		var movePt xpsgo.Point
+		pendingMove := false
+		hasFigure := false
+		hasSeg := false
+		updateBounds := func(x, y float64) {
+			if x < minX {
+				minX = x
+			}
+			if x > maxX {
+				maxX = x
+			}
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+		}
+		commitMove := func() bool {
+			if pendingMove {
+				gb.MoveTo(movePt)
+				if !filled {
+					gb.SetFilled(false)
+				}
+				pendingMove = false
+				hasFigure = true
+				hasSeg = false
+				return true
+			}
+			return hasFigure
+		}
+		_, err := walkGeometryPath(object.AbbreviatedData, func(s GeometrySegment) {
+			if hasArc || hasNonFinite {
+				return
+			}
+			switch s.Verb {
+			case GeometryMove:
+				if filled && hasSeg {
+					gb.Close()
+					hasSeg = false
+				}
+				if point && drawn {
+					pointSubpath = true
+				}
+				px, py := matrix.Transform(s.End.X, s.End.Y)
+				if !finite(px) || !finite(py) {
+					hasNonFinite = true
+					return
+				}
+				updateBounds(px, py)
+				strokeTracker.moveTo(px, py)
+				startX, startY = px, py
+				point, drawn, active = true, false, true
+				movePt = xpsgo.Point{X: px * u, Y: py * u}
+				pendingMove = true
+				hasSeg = false
+			case GeometryLine:
+				px, py := matrix.Transform(s.End.X, s.End.Y)
+				if !finite(px) || !finite(py) {
+					hasNonFinite = true
+					return
+				}
+				updateBounds(px, py)
+				strokeTracker.lineTo(px, py)
+				point = point && px == startX && py == startY
+				drawn, active = true, true
+				if commitMove() {
+					gb.LineTo(xpsgo.Point{X: px * u, Y: py * u})
+					hasSeg = true
+				}
+			case GeometryQuad:
+				cx, cy := matrix.Transform(s.Control1.X, s.Control1.Y)
+				px, py := matrix.Transform(s.End.X, s.End.Y)
+				if !finite(cx) || !finite(cy) || !finite(px) || !finite(py) {
+					hasNonFinite = true
+					return
+				}
+				updateBounds(cx, cy)
+				updateBounds(px, py)
+				strokeTracker.curveTo()
+				point = point && px == startX && py == startY && cx == startX && cy == startY
+				drawn, active = true, true
+				if commitMove() {
+					gb.QuadTo(xpsgo.Point{X: cx * u, Y: cy * u}, xpsgo.Point{X: px * u, Y: py * u})
+					hasSeg = true
+				}
+			case GeometryCubic:
+				c1x, c1y := matrix.Transform(s.Control1.X, s.Control1.Y)
+				c2x, c2y := matrix.Transform(s.Control2.X, s.Control2.Y)
+				px, py := matrix.Transform(s.End.X, s.End.Y)
+				if !finite(c1x) || !finite(c1y) || !finite(c2x) || !finite(c2y) || !finite(px) || !finite(py) {
+					hasNonFinite = true
+					return
+				}
+				updateBounds(c1x, c1y)
+				updateBounds(c2x, c2y)
+				updateBounds(px, py)
+				strokeTracker.curveTo()
+				point = point && px == startX && py == startY && c1x == startX && c1y == startY && c2x == startX && c2y == startY
+				drawn, active = true, true
+				if commitMove() {
+					gb.CubicTo(xpsgo.Point{X: c1x * u, Y: c1y * u}, xpsgo.Point{X: c2x * u, Y: c2y * u}, xpsgo.Point{X: px * u, Y: py * u})
+					hasSeg = true
+				}
+			case GeometryClose:
+				if point && active {
+					pointSubpath = true
+				}
+				point, drawn, active = true, false, false
+				strokeTracker.closePath()
+				if hasSeg {
+					gb.Close()
+					hasSeg = false
+					pendingMove = true
+				}
+			case GeometryArc:
+				hasArc = true
+			}
+		})
+		if err != nil {
+			return nil, Box{}, false, false, false, err
+		}
+		if point && drawn {
+			pointSubpath = true
+		}
+		if hasArc || hasNonFinite {
+			return nil, Box{}, false, false, pointSubpath, nil
+		}
+		if filled && hasSeg {
+			gb.Close()
+		}
+		if !hasFigure {
+			return nil, Box{}, true, false, pointSubpath, nil
+		}
+		geo, gErr := gb.View()
+		if gErr != nil {
+			return nil, Box{}, true, false, pointSubpath, gErr
+		}
+		if geo == nil || len(geo.Figures) == 0 {
+			return nil, Box{}, true, false, pointSubpath, nil
+		}
+		bounds := Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+		if strokeTracker.active {
+			if sb, okSB := strokeTracker.finish(minX, minY, maxX, maxY); okSB {
+				bounds = sb
+			} else {
+				bounds = Box{W: -1, H: -1}
+			}
+		}
+		return geo, bounds, true, true, pointSubpath, nil
+	}
+	resolveClip := func(target Box) (*xpsgo.Geometry, bool, error) {
+		if rc == nil || rc.none() {
+			return nil, false, nil
+		}
+		if rc.hasRect {
+			if target.W >= 0 && target.H >= 0 && boxContainsBoxTol(rc.rect, target, 1e-5) {
+				return nil, false, nil
+			}
+			cg, cgErr := scratch.clipGB.Reset(xpsgo.GeometryNonZero).Rect(xpsgo.Rect{X: rc.rect.X * u, Y: rc.rect.Y * u, Width: rc.rect.W * u, Height: rc.rect.H * u}).View()
+			if cgErr != nil {
+				return nil, false, cgErr
+			}
+			if cg == nil || len(cg.Figures) == 0 {
+				return nil, true, nil
+			}
+			return cg, false, nil
+		}
+		return r.buildClipGeometry(rc.materialize(), target)
+	}
+	if doFill {
+		rule := xpsgo.GeometryNonZero
+		if object.Rule == "Even-Odd" {
+			rule = xpsgo.GeometryEvenOdd
+		}
+		geo, pathBox, ok, hasFig, pointSubpath, err := buildDirect(true, rule)
+		if err != nil {
+			return true, err
+		}
+		if !ok || (doStroke && options.Cap == "Round" && pointSubpath) {
+			return false, nil
+		}
+		if hasFig {
+			clipGeo, empty, cErr := resolveClip(pathBox)
+			if cErr != nil {
+				return true, cErr
+			}
+			if !empty {
+				r.flushPendingGlyphs()
+				if err := r.builder.WritePathDirect(geo, &xpsgo.DirectPathOptions{
+					Fill: xpsgo.SolidDirectBrush(unpremultiplyRGBA(fillPaint.Color)),
+					Clip: clipGeo,
+				}); err != nil {
+					return true, err
+				}
+			}
+		}
+	}
+	if doStroke {
+		thickness := options.Width * u
+		if thickness <= 0 {
+			return true, nil
+		}
+		geo, pathBox, ok, hasFig, pointSubpath, err := buildDirect(false, xpsgo.GeometryNonZero)
+		if err != nil {
+			return true, err
+		}
+		if !ok || (options.Cap == "Round" && pointSubpath) {
+			return false, nil
+		}
+		if !hasFig {
+			return true, nil
+		}
+		clipGeo, empty, cErr := resolveClip(pathBox)
+		if cErr != nil {
+			return true, cErr
+		}
+		if empty {
+			return true, nil
+		}
+		capStyle := xpsCapFromString(options.Cap)
+		joinStyle, miter := xpsJoinFromOptions(options.Join, options.MiterLimit)
+		opts := xpsgo.DirectPathOptions{
+			Stroke:             xpsgo.SolidDirectBrush(unpremultiplyRGBA(strokePaint.Color)),
+			StrokeThickness:    thickness,
+			StrokeStartLineCap: capStyle,
+			StrokeEndLineCap:   capStyle,
+			StrokeDashCap:      capStyle,
+			StrokeLineJoin:     joinStyle,
+			Clip:               clipGeo,
+		}
+		if miter >= 1 {
+			opts.StrokeMiterLimit = miter
+		}
+		if len(options.Dashes) > 0 {
+			if offset, okDash := normalizeDashOffset(options.DashOffset, options.Dashes); okDash {
+				scaled := scratch.scratchDashes[:0]
+				for _, v := range options.Dashes {
+					scaled = append(scaled, v/options.Width)
+				}
+				if len(scaled)%2 == 1 {
+					scaled = append(scaled, scaled...)
+				}
+				scratch.scratchDashes = scaled
+				opts.StrokeDashArray = scaled
+				if offset != 0 {
+					opts.StrokeDashOffset = offset / options.Width
+				}
+			}
+		}
+		r.flushPendingGlyphs()
+		return true, r.builder.WritePathDirect(geo, &opts)
+	}
+	return true, nil
 }
 
 // buildClipGeometry 在裁剪未完整覆盖目标边界时生成XPS裁剪几何
@@ -861,9 +1164,9 @@ func (r *xpsPageRenderer) strokeGeometry(path GeometryPath, paint Paint, options
 			opts.StrokeMiterLimit = miter
 		}
 		if len(options.Dashes) > 0 {
-			if offset, dashes := normalizeDashPattern(options.DashOffset, options.Dashes); len(dashes) > 0 {
+			if offset, okDash := normalizeDashOffset(options.DashOffset, options.Dashes); okDash {
 				scaled := scratch.scratchDashes[:0]
-				for _, v := range dashes {
+				for _, v := range options.Dashes {
 					scaled = append(scaled, v/options.Width)
 				}
 				if len(scaled)%2 == 1 {
@@ -1434,9 +1737,14 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 		}
 	}
 	if shouldFill && !shouldStroke && fillPaint.Kind == PaintSolid && fillPaint.Color.A > 0 && object.CharDirection == 0 && prepared.available() && metrics != nil {
-		var trEntryBuf [8]textGlyphTransformEntry
-		var trGlyphBuf [16]textGlyph
-		trCursor, _, _ := r.renderer.textObjectGlyphTransformCursorInto(object.Font, effectiveObj, trEntryBuf[:0], trGlyphBuf[:0])
+		var trCursor textGlyphTransformCursor
+		if len(effectiveObj.CGTransform) > 0 {
+			scratch := r.ensureScratch()
+			var entries []textGlyphTransformEntry
+			var pool []textGlyph
+			trCursor, entries, pool = r.renderer.textObjectGlyphTransformCursorInto(object.Font, effectiveObj, scratch.trEntryBuf[:0], scratch.trGlyphBuf[:0])
+			scratch.trEntryBuf, scratch.trGlyphBuf = entries, pool
+		}
 		if r.emitNativeXPSText(effectiveObj, object.Font, prepared, metrics, trCursor, sizeMM, hScale, matrix, linear, fauxBold, fauxItalic, fillPaint.Color, &rc) {
 			return r.session.sessionErr()
 		}
@@ -1507,6 +1815,30 @@ func cleanGlyphText(s string) string {
 	if s == "" {
 		return ""
 	}
+	clean := true
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' {
+				clean = false
+				break
+			}
+			i++
+			continue
+		}
+		ch, size := utf8.DecodeRuneInString(s[i:])
+		if (ch == utf8.RuneError && size == 1) || isPackedGlyphRune(ch) || !((ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD) || (ch >= 0x10000 && ch <= 0x10FFFF)) {
+			if isPackedGlyphRune(ch) {
+				return ""
+			}
+			clean = false
+			break
+		}
+		i += size
+	}
+	if clean {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
@@ -1575,50 +1907,14 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScr
 		if key.digest == ([32]byte{}) {
 			key.font = prepared
 		}
-		var missing []uint16
-		var seen map[uint16]struct{}
-		for _, g := range glyphs {
-			key.gid = g.gid
-			if _, hit := boundsCache[key]; hit {
-				continue
-			}
-			if seen == nil {
-				seen = make(map[uint16]struct{})
-			}
-			if _, dup := seen[g.gid]; !dup {
-				seen[g.gid] = struct{}{}
-				missing = append(missing, g.gid)
-			}
+		sfnt, hasSFNT := asSFNTFontMetrics(metrics)
+		invUPEM := 0.0
+		if hasSFNT && sfnt.UnitsPerEm() > 0 {
+			invUPEM = 1.0 / float64(sfnt.UnitsPerEm())
 		}
-		if len(missing) > 0 {
-			var dst []GeometryPath
-			if scratch != nil {
-				dst = scratch.scratchOutlines[:0]
-			}
-			outlines, err := r.preparedOutlinesEM(prepared, metrics, missing, dst)
-			if scratch != nil {
-				scratch.scratchOutlines = outlines
-			}
-			if err != nil {
-				return true
-			}
-			for i, gid := range missing {
-				var lb Box
-				if len(outlines[i]) > 0 {
-					lb, err = geometry.Bounds(outlines[i])
-					if err != nil {
-						return true
-					}
-				}
-				key.gid = gid
-				boundsCache[key] = lb
-			}
-		}
-		for _, g := range glyphs {
-			key.gid = g.gid
-			emBox := boundsCache[key]
+		glyphExceeds := func(emBox Box, g xpsPositionedGlyph) bool {
 			if emBox == (Box{}) {
-				continue
+				return false
 			}
 			lb := Box{X: emBox.X * sizeMM, Y: emBox.Y * sizeMM, W: emBox.W * sizeMM, H: emBox.H * sizeMM}
 			if boldPad > 0 {
@@ -1630,7 +1926,74 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScr
 			box := gm.TransformBox(lb)
 			box.X += g.mmX
 			box.Y += g.mmY
-			if box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY {
+			return box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY
+		}
+		var missing []uint16
+		var pending []int
+		var seen map[uint16]struct{}
+		for i, g := range glyphs {
+			key.gid = g.gid
+			if emBox, hit := boundsCache[key]; hit {
+				if glyphExceeds(emBox, g) {
+					return true
+				}
+				continue
+			}
+			if invUPEM > 0 {
+				if xMin, yMin, xMax, yMax, empty, ok := sfnt.outlines.FastGlyphBounds(g.gid); ok {
+					if empty {
+						boundsCache[key] = Box{}
+						continue
+					}
+					fastBox := Box{
+						X: float64(xMin) * invUPEM,
+						Y: -float64(yMax) * invUPEM,
+						W: float64(xMax-xMin) * invUPEM,
+						H: float64(yMax-yMin) * invUPEM,
+					}
+					if !glyphExceeds(fastBox, g) {
+						continue
+					}
+				}
+			}
+			pending = append(pending, i)
+			if seen == nil {
+				seen = make(map[uint16]struct{})
+			}
+			if _, dup := seen[g.gid]; !dup {
+				seen[g.gid] = struct{}{}
+				missing = append(missing, g.gid)
+			}
+		}
+		if len(pending) == 0 {
+			return false
+		}
+		var dst []GeometryPath
+		if scratch != nil {
+			dst = scratch.scratchOutlines[:0]
+		}
+		outlines, err := r.preparedOutlinesEM(prepared, metrics, missing, dst)
+		if scratch != nil {
+			scratch.scratchOutlines = outlines
+		}
+		if err != nil {
+			return true
+		}
+		for i, gid := range missing {
+			var lb Box
+			if len(outlines[i]) > 0 {
+				lb, err = geometry.Bounds(outlines[i])
+				if err != nil {
+					return true
+				}
+			}
+			key.gid = gid
+			boundsCache[key] = lb
+		}
+		for _, idx := range pending {
+			g := glyphs[idx]
+			key.gid = g.gid
+			if glyphExceeds(boundsCache[key], g) {
 				return true
 			}
 		}
@@ -1666,6 +2029,21 @@ func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScr
 		}
 	}
 	return false
+}
+
+// xpsResolveRuneGID 零分配解析单个Unicode码点对应的字体GID，空白字符缺失时回退空格字形
+// 入参: metrics 字体度量, numGlyphs 字体总字形数, ch Unicode码点
+// 返回: uint16 字形编号, bool 是否成功解析
+func xpsResolveRuneGID(metrics FontMetrics, numGlyphs int, ch rune) (uint16, bool) {
+	if gid := metrics.GlyphIndex(ch); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
+		return gid, true
+	}
+	if unicode.IsSpace(ch) {
+		if spaceID := metrics.GlyphIndex(' '); spaceID != 0 && (numGlyphs <= 0 || int(spaceID) < numGlyphs) {
+			return spaceID, true
+		}
+	}
+	return 0, false
 }
 
 // xpsResolveGlyphID 解析OFD字形对应的唯一字体GID，空白字符缺失时回退空格字形
@@ -1834,8 +2212,36 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	}
 	codePos := 0
 	for _, tc := range obj.TextCode {
-		runes := textCodeRunes(tc.Value)
 		positioner := NewTextPositioner(tc, obj.ReadDirection)
+		if tc.Index == "" && len(trCursor.entries) == 0 && !strings.ContainsAny(tc.Value, "\r\n\\") {
+			runeCount := 0
+			for bytePos := 0; bytePos < len(tc.Value); {
+				ch, size := utf8.DecodeRuneInString(tc.Value[bytePos:])
+				gid, resolved := xpsResolveRuneGID(metrics, numGlyphs, ch)
+				if !resolved {
+					scratch.scratchAllGlyphs = allGlyphs
+					scratch.scratchRun = allClusters
+					scratch.scratchRunSpans = runSpans
+					return false
+				}
+				pos := positioner.Next()
+				px, py := matrix.Transform(pos.X, pos.Y)
+				idx := len(allGlyphs)
+				allGlyphs = append(allGlyphs, xpsPositionedGlyph{
+					gid:  gid,
+					xpsX: px * codecxps.UnitPerMM,
+					xpsY: py * codecxps.UnitPerMM,
+					mmX:  px,
+					mmY:  py,
+				})
+				pushCluster(tc.Value[bytePos:bytePos+size], idx, idx+1)
+				bytePos += size
+				runeCount++
+			}
+			codePos += runeCount
+			continue
+		}
+		runes := textCodeRunes(tc.Value)
 		if tc.Index != "" {
 			glyphs := pr.renderer.parseIndexGlyphs(tc.Index, fontID)
 			for i, glyph := range glyphs {
@@ -1886,14 +2292,23 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 					i += tr.CodeCount
 					continue
 				}
-				g := textGlyph{Text: string(runes[i]), GlyphID: -1}
-				idx, resolved := resolveGlyph(g, positioner.Next())
+				gid, resolved := xpsResolveRuneGID(metrics, numGlyphs, runes[i])
 				if !resolved {
 					scratch.scratchAllGlyphs = allGlyphs
 					scratch.scratchRun = allClusters
 					scratch.scratchRunSpans = runSpans
 					return false
 				}
+				pos := positioner.Next()
+				px, py := matrix.Transform(pos.X, pos.Y)
+				idx := len(allGlyphs)
+				allGlyphs = append(allGlyphs, xpsPositionedGlyph{
+					gid:  gid,
+					xpsX: px * codecxps.UnitPerMM,
+					xpsY: py * codecxps.UnitPerMM,
+					mmX:  px,
+					mmY:  py,
+				})
 				pushCluster(string(runes[i]), idx, idx+1)
 				i++
 			}

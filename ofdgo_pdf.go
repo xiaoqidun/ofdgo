@@ -23,7 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/maphash"
 	"image"
+	"io"
 	"maps"
 	"math"
 	"runtime"
@@ -37,6 +39,14 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfInputBlockShift与pdfInputCacheSlots控制本地文件PDF随机读取的固定块只读页缓存规格(32KB×16槽=512KB)
+const (
+	pdfInputBlockShift = 15
+	pdfInputBlockSize  = 1 << pdfInputBlockShift
+	pdfInputCacheSlots = 16
+	pdfInputPassBytes  = 4096
+)
+
 // pdfObjectChunkLimit限制导入暂存片段容量，pdfWarningPageLimit限制同类告警的页级展开条数
 const (
 	pdfObjectChunkLimit = 1024
@@ -45,6 +55,27 @@ const (
 
 // ErrPDFPassword 表示PDF需要正确的用户或所有者密码
 var ErrPDFPassword = errors.New("pdf password required")
+
+// pdfInputCacheSlot 保存单个32KB只读页缓存槽的并发锁、块索引与数据切片
+type pdfInputCacheSlot struct {
+	mu     sync.RWMutex
+	block  int64
+	length int
+	data   []byte
+}
+
+// pdfInputPageCache 为非内存PDF输入提供并发安全的512KB直接映射只读页缓存，折叠小块ReadFile系统调用
+type pdfInputPageCache struct {
+	input *Input
+	size  int64
+	slots [pdfInputCacheSlots]pdfInputCacheSlot
+}
+
+// pdfDualMapHash 使用双种子maphash实现轻量级hash.Hash接口，用于进程内颜色空间与页面内容高速去重
+type pdfDualMapHash struct {
+	h1 maphash.Hash
+	h2 maphash.Hash
+}
 
 // pdfWarningKey 按页码和原始消息聚合重复告警
 type pdfWarningKey struct {
@@ -101,6 +132,7 @@ type PDFReferenceResolver func(context.Context, PDFReference) (PDFReferenceSourc
 // 转换失败后可用Reset重建，输入及回调在会话存续期间须保持有效
 type pdfImport struct {
 	input             *Input
+	inputCache        *pdfInputPageCache
 	importer          *pdfImporter
 	options           ImportOptions
 	docID             string
@@ -213,9 +245,10 @@ type pdfLiveReader struct {
 	docResPath     string
 }
 
-// pdfImportInput 将输入读取绑定到当前转换上下文
+// pdfImportInput 将输入读取绑定到当前转换上下文，非内存源自动启用32KB×16槽只读页缓存
 type pdfImportInput struct {
 	input    *Input
+	cache    *pdfInputPageCache
 	importer *pdfImporter
 }
 
@@ -279,9 +312,11 @@ type pdfImporter struct {
 	inParallelTiles         *atomic.Int32
 	activePageWorkers       *atomic.Int32
 	textItemsScratch        []pdfTextGlyphItem
+	recentTexts             []pdfRecentTextRecord
 	pageBox                 pdfgo.Rectangle
 	pageWidth               float64
 	pageHeight              float64
+	localCoords             bool
 	warning                 func(pdfgo.Diagnostic)
 	warningIndex            map[pdfWarningKey]int
 	warningMsgPages         map[string]int
@@ -362,10 +397,11 @@ type pdfOriginSet struct {
 	started bool
 }
 
-// pdfWorkerInput 为并发工作视图提供带取消检查与动态上下文切换的独立输入包装
+// pdfWorkerInput 为并发工作视图提供带取消检查、共享只读页缓存与动态上下文切换的独立输入包装
 type pdfWorkerInput struct {
 	mu    sync.RWMutex
 	input *Input
+	cache *pdfInputPageCache
 	ctx   context.Context
 }
 
@@ -422,6 +458,163 @@ type pdfRemapState struct {
 	seenClips  map[*Clips]struct{}
 	seenBorder map[*ImageBorder]struct{}
 }
+
+// newPDFInputPageCache 仅在底层输入非纯内存源时创建固定块只读页缓存
+// 入参: input 输入源
+// 返回: *pdfInputPageCache 页缓存实例，纯内存源或空文件返回nil
+func newPDFInputPageCache(input *Input) *pdfInputPageCache {
+	if input == nil || input.mem.Load() != nil {
+		return nil
+	}
+	switch input.reader.(type) {
+	case *bytes.Reader, *strings.Reader:
+		return nil
+	}
+	size := input.Size()
+	if size <= 0 {
+		return nil
+	}
+	c := &pdfInputPageCache{input: input, size: size}
+	for i := range c.slots {
+		c.slots[i].block = -1
+	}
+	return c
+}
+
+// readAt 并发安全地从32KB直接映射只读页缓存读取区间字节，超大块直接透传避免污染缓存
+// 入参: ctx 取消上下文, dst 目标缓冲, off 起始文件偏移
+// 返回: int 实际读取字节数, error 读取、EOF或取消错误
+func (c *pdfInputPageCache) readAt(ctx context.Context, dst []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("negative read offset")
+	}
+	if off >= c.size {
+		return 0, io.EOF
+	}
+	if len(dst) > pdfInputPassBytes {
+		return c.input.ReadAt(dst, off)
+	}
+	total := 0
+	for total < len(dst) {
+		curOff := off + int64(total)
+		if curOff >= c.size {
+			return total, io.EOF
+		}
+		blockIdx := curOff >> pdfInputBlockShift
+		inBlock := int(curOff & (pdfInputBlockSize - 1))
+		slot := &c.slots[blockIdx&(pdfInputCacheSlots-1)]
+		slot.mu.RLock()
+		if slot.block == blockIdx {
+			avail := slot.length - inBlock
+			if avail <= 0 {
+				slot.mu.RUnlock()
+				return total, io.EOF
+			}
+			n := copy(dst[total:], slot.data[inBlock:slot.length])
+			slot.mu.RUnlock()
+			total += n
+			continue
+		}
+		slot.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		slot.mu.Lock()
+		if slot.block != blockIdx {
+			if slot.data == nil {
+				slot.data = make([]byte, pdfInputBlockSize)
+			}
+			slot.block = -1
+			slot.length = 0
+			blockStart := blockIdx << pdfInputBlockShift
+			want := int(min(int64(pdfInputBlockSize), c.size-blockStart))
+			filled := 0
+			var readErr error
+			for filled < want {
+				nr, err := c.input.ReadAt(slot.data[filled:want], blockStart+int64(filled))
+				filled += nr
+				if err != nil {
+					readErr = err
+					break
+				}
+				if nr == 0 {
+					readErr = io.ErrUnexpectedEOF
+					break
+				}
+			}
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				slot.mu.Unlock()
+				return total, readErr
+			}
+			if filled == 0 {
+				slot.mu.Unlock()
+				return total, io.EOF
+			}
+			slot.block = blockIdx
+			slot.length = filled
+		}
+		if inBlock >= slot.length {
+			slot.mu.Unlock()
+			return total, io.EOF
+		}
+		n := copy(dst[total:], slot.data[inBlock:slot.length])
+		slot.mu.Unlock()
+		total += n
+	}
+	return total, nil
+}
+
+// newPDFDualMapHash 初始化绑定进程双种子的128位高速非加密流式哈希器
+// 返回: *pdfDualMapHash 哈希器实例
+func newPDFDualMapHash() *pdfDualMapHash {
+	h := &pdfDualMapHash{}
+	h.h1.SetSeed(pdfFastHashSeed1)
+	h.h2.SetSeed(pdfFastHashSeed2)
+	return h
+}
+
+// Write 将字节流同时写入两路独立maphash累加器
+// 入参: p 输入字节切片
+// 返回: int 写入字节数, error 恒为nil
+func (h *pdfDualMapHash) Write(p []byte) (int, error) {
+	_, _ = h.h1.Write(p)
+	_, _ = h.h2.Write(p)
+	return len(p), nil
+}
+
+// Sum 输出32字节去重键副本以兼容既有摘要映射表类型
+// 入参: b 目标追加切片
+// 返回: []byte 追加32字节指纹后的切片
+func (h *pdfDualMapHash) Sum(b []byte) []byte {
+	var out [32]byte
+	s1 := h.h1.Sum64()
+	s2 := h.h2.Sum64()
+	binary.LittleEndian.PutUint64(out[0:8], s1)
+	binary.LittleEndian.PutUint64(out[8:16], s2)
+	binary.LittleEndian.PutUint64(out[16:24], s1^s2)
+	out[24] = 0x5B
+	return append(b, out[:]...)
+}
+
+// Reset 重置双路maphash状态
+func (h *pdfDualMapHash) Reset() {
+	h.h1.Reset()
+	h.h2.Reset()
+}
+
+// Size 返回输出指纹字节数
+// 返回: int 32字节
+func (h *pdfDualMapHash) Size() int { return 32 }
+
+// BlockSize 返回推荐块大小
+// 返回: int 64字节
+func (h *pdfDualMapHash) BlockSize() int { return 64 }
 
 // newPDFImport 建立PDF页面索引和文档信息，不转换页面图元
 // 内部复制输入密码供Reset使用，Close时清除；其他选项引用需保持有效
@@ -510,7 +703,8 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		}
 		readOptions.Warning = importer.warning
 	}
-	reader, err := pdfgo.NewReaderWithOptions(&pdfImportInput{input: input, importer: importer}, input.Size(), readOptions)
+	inputCache := newPDFInputPageCache(input)
+	reader, err := pdfgo.NewReaderWithOptions(&pdfImportInput{input: input, cache: inputCache, importer: importer}, input.Size(), readOptions)
 	if err != nil {
 		return nil, wrapPDFOpenError(err, len(options.Password) > 0)
 	}
@@ -653,7 +847,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		return nil, err
 	}
 	keep = true
-	return &pdfImport{input: input, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}, navigationPending: navigationPending, oneShot: cfg.oneShot}, nil
+	return &pdfImport{input: input, inputCache: inputCache, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}, navigationPending: navigationPending, oneShot: cfg.oneShot}, nil
 }
 
 // hashPDFObject 按确定性规范序列化PDF对象写入哈希，间接引用保留对象编号
@@ -784,7 +978,7 @@ func clearGraphicObjectID(object *GraphicObject) {
 // 入参: space 颜色空间定义, profileData ICC配置文件字节
 // 返回: [32]byte 颜色空间特征摘要
 func colorSpaceResourceDigest(space ColorSpace, profileData []byte) [32]byte {
-	h := sha256.New()
+	h := newPDFDualMapHash()
 	var buf [8]byte
 	writeU64 := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:], v)
@@ -1493,6 +1687,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.pageBox = page.CropBox
 	p.pageWidth = width
 	p.pageHeight = height
+	p.localCoords = false
 	p.objects = nil
 	p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
 	p.maskClipFailed = nil
@@ -1508,6 +1703,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.patternCells = nil
 	p.patternOrigins = nil
 	p.textOrigins = nil
+	p.recentTexts = p.recentTexts[:0]
 	p.clipPaths = nil
 	p.localFormCounts = nil
 	p.neighborFormRefs = nil
@@ -1528,6 +1724,7 @@ func (p *pdfImporter) clearPageState() {
 	p.patternOffset = pdfgo.Point{}
 	p.movieBounds = nil
 	p.objects = nil
+	p.recentTexts = p.recentTexts[:0]
 	p.annotationData = nil
 	p.annotationBindings = nil
 	p.collectAnnotations = false
@@ -1549,6 +1746,7 @@ func (p *pdfImporter) clearPageState() {
 	p.patternOrigins = nil
 	p.clipTexts = nil
 	p.textOrigins = nil
+	p.recentTexts = p.recentTexts[:0]
 	p.clipPaths = nil
 	p.localFormCounts = nil
 	p.neighborFormRefs = nil
@@ -2037,7 +2235,7 @@ func (p *pdfImporter) pageContentFingerprint(ctx context.Context, page *pdfgo.Pa
 	if p.hasDocumentStructure() && (p.pageHasStructureMarks(page.Reference) || p.resourcesHaveStructure(ctx, page.Resources)) {
 		return [32]byte{}, false
 	}
-	h := sha256.New()
+	h := newPDFDualMapHash()
 	var buf [8]byte
 	writeU64 := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:], v)
@@ -3449,7 +3647,7 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 				if item.font.FontFile != "" && len(item.data) != 0 {
 					checksum, ok := workerImporter.workerFontChecksums[item.font.ID]
 					if !ok {
-						checksum = sha256.Sum256(item.data)
+						checksum = pdfFastDigest32(item.data)
 					}
 					if res.addedFontHashes == nil {
 						res.addedFontHashes = make(map[string][32]byte)
@@ -3539,7 +3737,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 				}
 				fontHash, ok := res.addedFontHashes[resource.font.ID]
 				if !ok {
-					fontHash = sha256.Sum256(resource.data)
+					fontHash = pdfFastDigest32(resource.data)
 				}
 				mainID, err = importer.editor.addFontResource(parsed, fontHash)
 				if err == nil {
@@ -3848,15 +4046,6 @@ func (p *pdfImport) invalidateLivePages(pages ...int) {
 	p.syncMu.RUnlock()
 	live.invalidatePages(pages...)
 	targetSync.invalidatePages(pages...)
-}
-
-// invalidateLiveAllPages 使常驻增量阅读器全部已同步页面重新同步以对齐模板提升变更
-func (p *pdfImport) invalidateLiveAllPages() {
-	p.syncMu.RLock()
-	live, targetSync := p.live, p.targetSync
-	p.syncMu.RUnlock()
-	live.invalidateAll()
-	targetSync.invalidateAll()
 }
 
 // bind 为常驻阅读器初始化增量同步状态
@@ -4169,6 +4358,7 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 		parseView := Reader{
 			ofd:           target.ofd,
 			zip:           target.zip,
+			fastZip:       target.fastZip,
 			rootDir:       target.rootDir,
 			documentIndex: target.documentIndex,
 			documentRoot:  target.documentRoot,
@@ -4478,6 +4668,9 @@ func (r *pdfImportInput) ReadAt(data []byte, offset int64) (int, error) {
 	if err := r.importer.ctx.Err(); err != nil {
 		return 0, err
 	}
+	if r.cache != nil {
+		return r.cache.readAt(r.importer.ctx, data, offset)
+	}
 	return r.input.ReadAt(data, offset)
 }
 
@@ -4711,6 +4904,9 @@ func (w *pdfWorkerInput) ReadAt(data []byte, offset int64) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if w.cache != nil {
+		return w.cache.readAt(ctx, data, offset)
+	}
 	return w.input.ReadAt(data, offset)
 }
 
@@ -4799,7 +4995,7 @@ func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot
 		}
 		workerImporter.warning = workerWarning
 	}
-	workerInput := &pdfWorkerInput{input: p.input, ctx: ctx}
+	workerInput := &pdfWorkerInput{input: p.input, cache: p.inputCache, ctx: ctx}
 	workerReader := mainImporter.reader.Fork(pdfgo.ForkOptions{Source: workerInput, Warning: workerWarning, ShapeText: workerImporter.shapePDFText})
 	workerImporter.reader = workerReader
 	return &pdfPageWorker{

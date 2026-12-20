@@ -343,9 +343,9 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	upem := max(float64(sfnt.UnitsPerEm()), 1)
 	unit := size / upem
 	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
-	var trEntryBuf [8]textGlyphTransformEntry
-	var trGlyphBuf [16]textGlyph
-	trCursor, _, _ := r.textObjectGlyphTransformCursorInto(id, object, trEntryBuf[:0], trGlyphBuf[:0])
+	trCursor, trEntries, trGlyphs := r.textObjectGlyphTransformCursorInto(id, object, r.trEntryBuf, r.trGlyphBuf)
+	r.trEntryBuf = trEntries
+	r.trGlyphBuf = trGlyphs
 	var textRun TextRun
 	var runeRemap []int
 	var lines textLineScanner
@@ -378,7 +378,10 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	for _, code := range object.TextCode {
 		totalEst += len(code.Value)
 	}
-	items := make([]gfxgo.GlyphItem, 0, min(totalEst, 256))
+	items := r.directGlyphBuf[:0]
+	if wantCap := min(totalEst, 256); cap(items) < wantCap {
+		items = make([]gfxgo.GlyphItem, 0, wantCap)
+	}
 	minX, minY := math.Inf(1), math.Inf(1)
 	maxX, maxY := math.Inf(-1), math.Inf(-1)
 	var scratchPlaced []GeometrySegment
@@ -594,6 +597,16 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 		H: (asc + desc) * 1.5,
 	})
 	fontID, flags := directGlyphFontID(prepared.digest, bold)
+	r.directGlyphBuf = items
+	outlineKey := directGlyphOutlineCacheKey{fontID: fontID, bold: bold}
+	outlineFn := r.directOutlineFuncs[outlineKey]
+	if outlineFn == nil {
+		outlineFn = directGlyphOutlineFunc(sfnt, prepared.digest, bold, r.glyphOutlines)
+		if r.directOutlineFuncs == nil {
+			r.directOutlineFuncs = make(map[directGlyphOutlineCacheKey]gfxgo.GlyphOutlineFunc, 8)
+		}
+		r.directOutlineFuncs[outlineKey] = outlineFn
+	}
 	bounds := gfxgo.Rect{
 		Min: gfxgo.Pt(minX+padBox.X, minY+padBox.Y),
 		Max: gfxgo.Pt(maxX+padBox.X+padBox.W, maxY+padBox.Y+padBox.H),
@@ -612,7 +625,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			Rule:       gfxgo.FillNonZero,
 			Flags:      flags,
 			Bounds:     bounds,
-			Outline:    directGlyphOutlineFunc(sfnt, prepared.digest, bold, r.glyphOutlines),
+			Outline:    outlineFn,
 		},
 		clip:        resultClip,
 		clipRect:    resultClipRect,
@@ -927,9 +940,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					metrics, _ = r.preparedMetricsLazy(prepared)
 				}
 			}
-			var trEntryBuf [8]textGlyphTransformEntry
-			var trGlyphBuf [16]textGlyph
-			trCursor, _, _ := r.textObjectGlyphTransformCursorInto(object.Font, effectiveObj, trEntryBuf[:0], trGlyphBuf[:0])
+			trCursor, trEntries, trGlyphs := r.textObjectGlyphTransformCursorInto(object.Font, effectiveObj, r.trEntryBuf, r.trGlyphBuf)
+			r.trEntryBuf = trEntries
+			r.trGlyphBuf = trGlyphs
 			rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, trCursor, metrics)
 		}
 		if rawText != "" {
@@ -972,9 +985,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		if mode != textPosGlyphsOnly {
 			rawText := effectiveObj.Text()
 			if strings.ContainsRune(rawText, '\u00a4') {
-				var trEntryBuf [8]textGlyphTransformEntry
-				var trGlyphBuf [16]textGlyph
-				trCursor, _, _ := r.textObjectGlyphTransformCursorInto(id, effectiveObj, trEntryBuf[:0], trGlyphBuf[:0])
+				trCursor, trEntries, trGlyphs := r.textObjectGlyphTransformCursorInto(id, effectiveObj, r.trEntryBuf, r.trGlyphBuf)
+				r.trEntryBuf = trEntries
+				r.trGlyphBuf = trGlyphs
 				rawText, _, _ = filterPlaceholderRunes(rawText, effectiveObj, trCursor, nil)
 			}
 			if rawText != "" {
@@ -1034,9 +1047,9 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	unit := size / float64(metrics.UnitsPerEm())
 	object.TextCode = textCodeOrigins(object.TextCode, float64(ascent)*unit)
 	effectiveObj.TextCode = object.TextCode
-	var trEntryBuf [8]textGlyphTransformEntry
-	var trGlyphBuf [16]textGlyph
-	trCursor, _, _ := r.textObjectGlyphTransformCursorInto(id, object, trEntryBuf[:0], trGlyphBuf[:0])
+	trCursor, trEntries, trGlyphs := r.textObjectGlyphTransformCursorInto(id, object, r.trEntryBuf, r.trGlyphBuf)
+	r.trEntryBuf = trEntries
+	r.trGlyphBuf = trGlyphs
 	var runeRemap []int
 	if mode != textPosGlyphsOnly {
 		rawText := effectiveObj.Text()

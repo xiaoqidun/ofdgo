@@ -79,6 +79,27 @@ type geometryArc struct {
 	theta, delta float64
 }
 
+// directStrokeBoundsTracker 单遍路径遍历中零分配追踪描边精确保守外接矩形，语义等价于strokePathConservativeBounds
+type directStrokeBoundsTracker struct {
+	opts       StrokeOptions
+	half       float64
+	endPad     float64
+	active     bool
+	segOnly    bool
+	expectLine bool
+	segInvalid bool
+	segCount   int
+	m0x, m0y   float64
+	sMinX      float64
+	sMinY      float64
+	sMaxX      float64
+	sMaxY      float64
+	rectOK     bool
+	rectClosed bool
+	rectN      int
+	rectPts    [5]Point
+}
+
 // IdentityMatrix 返回2D单位仿射变换矩阵
 // 返回: Matrix 单位矩阵
 func IdentityMatrix() Matrix {
@@ -1337,6 +1358,195 @@ func strokePathConservativeBounds(path GeometryPath, options StrokeOptions) (Box
 		return Box{}, false
 	}
 	out := Box{X: pb.X - margin, Y: pb.Y - margin, W: pb.W + 2*margin, H: pb.H + 2*margin}
+	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+		return Box{}, false
+	}
+	return out, true
+}
+
+// init 初始化描边保守外接矩形单遍追踪器
+// 入参: opts 描边选项
+func (t *directStrokeBoundsTracker) init(opts StrokeOptions) {
+	t.opts = opts
+	t.active = true
+	t.half = opts.Width / 2
+	t.endPad = 0
+	if opts.Cap == "Round" || opts.Cap == "Square" {
+		t.endPad = t.half
+	}
+	t.segOnly = true
+	t.expectLine = false
+	t.segInvalid = false
+	t.segCount = 0
+	t.rectOK = true
+	t.rectClosed = false
+	t.rectN = 0
+}
+
+// moveTo 记录变换后的MoveTo顶点
+// 入参: x 横坐标, y 纵坐标
+func (t *directStrokeBoundsTracker) moveTo(x, y float64) {
+	if !t.active {
+		return
+	}
+	if t.segOnly {
+		if t.expectLine {
+			t.segOnly = false
+		} else {
+			t.m0x, t.m0y = x, y
+			t.expectLine = true
+		}
+	}
+	if t.rectOK {
+		if t.rectN == 0 && !t.rectClosed {
+			t.rectPts[0] = Point{X: x, Y: y}
+			t.rectN = 1
+		} else {
+			t.rectOK = false
+		}
+	}
+}
+
+// lineTo 记录变换后的LineTo顶点并增量累积独立线段描边外接矩形
+// 入参: x 横坐标, y 纵坐标
+func (t *directStrokeBoundsTracker) lineTo(x, y float64) {
+	if !t.active {
+		return
+	}
+	if t.segOnly {
+		if !t.expectLine {
+			t.segOnly = false
+		} else {
+			t.expectLine = false
+			dx, dy := x-t.m0x, y-t.m0y
+			var sx0, sy0, sx1, sy1 float64
+			switch {
+			case dx == 0 && dy == 0:
+				sx0, sy0, sx1, sy1 = t.m0x-t.endPad, t.m0y-t.endPad, t.m0x+t.endPad, t.m0y+t.endPad
+			case dy == 0:
+				sx0, sx1 = min(t.m0x, x)-t.endPad, max(t.m0x, x)+t.endPad
+				sy0, sy1 = t.m0y-t.half, t.m0y+t.half
+			case dx == 0:
+				sx0, sx1 = t.m0x-t.half, t.m0x+t.half
+				sy0, sy1 = min(t.m0y, y)-t.endPad, max(t.m0y, y)+t.endPad
+			default:
+				length := math.Hypot(dx, dy)
+				if !finite(length) || length == 0 {
+					t.segInvalid = true
+					t.segOnly = false
+				} else {
+					tx, ty := dx/length, dy/length
+					radX, radY := math.Abs(ty)*t.half, math.Abs(tx)*t.half
+					switch t.opts.Cap {
+					case "Round":
+						radX, radY = t.half, t.half
+					case "Square":
+						radX += math.Abs(tx) * t.half
+						radY += math.Abs(ty) * t.half
+					}
+					sx0, sx1 = min(t.m0x, x)-radX, max(t.m0x, x)+radX
+					sy0, sy1 = min(t.m0y, y)-radY, max(t.m0y, y)+radY
+				}
+			}
+			if t.segOnly {
+				if t.segCount == 0 {
+					t.sMinX, t.sMinY, t.sMaxX, t.sMaxY = sx0, sy0, sx1, sy1
+				} else {
+					t.sMinX, t.sMinY = min(t.sMinX, sx0), min(t.sMinY, sy0)
+					t.sMaxX, t.sMaxY = max(t.sMaxX, sx1), max(t.sMaxY, sy1)
+				}
+				t.segCount++
+			}
+		}
+	}
+	if t.rectOK {
+		if !t.rectClosed && t.rectN >= 1 && t.rectN < 5 {
+			t.rectPts[t.rectN] = Point{X: x, Y: y}
+			t.rectN++
+		} else {
+			t.rectOK = false
+		}
+	}
+}
+
+// curveTo 标记路径含曲线段，退出纯线段与轴对齐矩形快路
+func (t *directStrokeBoundsTracker) curveTo() {
+	if !t.active {
+		return
+	}
+	t.segOnly = false
+	t.rectOK = false
+}
+
+// closePath 标记子路径闭合
+func (t *directStrokeBoundsTracker) closePath() {
+	if !t.active {
+		return
+	}
+	t.segOnly = false
+	if t.rectOK {
+		if !t.rectClosed && (t.rectN == 4 || t.rectN == 5) {
+			t.rectClosed = true
+		} else {
+			t.rectOK = false
+		}
+	}
+}
+
+// finish 结合路径控制点范围输出最终精确保守描边外接矩形
+// 入参: minX 最小横坐标, minY 最小纵坐标, maxX 最大横坐标, maxY 最大纵坐标
+// 返回: Box 描边保守外接矩形, bool 是否成功计算有限范围
+func (t *directStrokeBoundsTracker) finish(minX, minY, maxX, maxY float64) (Box, bool) {
+	if !t.active || !finite(t.opts.Width) || t.opts.Width < 0 || t.segInvalid {
+		return Box{}, false
+	}
+	if t.opts.Width == 0 {
+		out := Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+		if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+			return Box{}, false
+		}
+		return out, true
+	}
+	if t.segOnly && !t.expectLine && t.segCount > 0 {
+		w, h := t.sMaxX-t.sMinX, t.sMaxY-t.sMinY
+		if !finite(t.sMinX) || !finite(t.sMinY) || !finite(w) || !finite(h) {
+			return Box{}, false
+		}
+		return Box{X: t.sMinX, Y: t.sMinY, W: w, H: h}, true
+	}
+	if t.rectOK && (t.rectN == 4 || t.rectN == 5 && t.rectPts[4] == t.rectPts[0]) {
+		a, p1, c, d := t.rectPts[0], t.rectPts[1], t.rectPts[2], t.rectPts[3]
+		if a.X != c.X && a.Y != c.Y && (a.X == p1.X && p1.Y == c.Y && c.X == d.X && d.Y == a.Y || a.Y == p1.Y && p1.X == c.X && c.Y == d.Y && d.X == a.X) {
+			rw, rh := math.Abs(c.X-a.X), math.Abs(c.Y-a.Y)
+			out := Box{X: min(a.X, c.X) - t.half, Y: min(a.Y, c.Y) - t.half, W: rw + t.opts.Width, H: rh + t.opts.Width}
+			if !finite(rw) || !finite(rh) || !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+				return Box{}, false
+			}
+			return out, true
+		}
+	}
+	factor := 1.0
+	if t.opts.Cap == "Square" {
+		factor = math.Sqrt2
+	}
+	if t.opts.Join != "Round" && t.opts.Join != "Bevel" {
+		ml := t.opts.MiterLimit
+		if ml <= 0 && !t.opts.MiterLimitSet {
+			ml = defaultMiterLimit
+		} else if !finite(ml) {
+			return Box{}, false
+		} else if ml < 1 {
+			ml = max(defaultMiterLimit, 10.0)
+		}
+		if ml > factor {
+			factor = ml
+		}
+	}
+	margin := t.half * factor
+	if !finite(margin) {
+		return Box{}, false
+	}
+	out := Box{X: minX - margin, Y: minY - margin, W: (maxX - minX) + 2*margin, H: (maxY - minY) + 2*margin}
 	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
 		return Box{}, false
 	}

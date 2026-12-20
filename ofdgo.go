@@ -16,7 +16,6 @@
 package ofdgo
 
 import (
-	"archive/zip"
 	"bytes"
 	"cmp"
 	"context"
@@ -281,14 +280,13 @@ func NewReaderContext(ctx context.Context, input *Input, options ...ReaderOption
 	if input == nil {
 		return nil, fmt.Errorf("missing input")
 	}
-	zr, err := zip.NewReader(input, input.Size())
+	fz, err := newFastZipReaderContext(ctx, input, input.Size())
 	if err != nil {
 		return nil, err
 	}
-	registerFastZipDecompressor(zr)
 	reader := &Reader{
 		path:       input.path,
-		zip:        zr,
+		fastZip:    fz,
 		sourceFile: input.info,
 	}
 	if err := reader.openContext(ctx, options); err != nil {

@@ -301,7 +301,9 @@ function clearDetachedThumbs(state) {
 }
 
 function releaseDeferredPagePayloads(page) {
-	if (!nativeHost || !page) return;
+	if (!page) return;
+	page._preParsed = null;
+	if (!nativeHost) return;
 	if (page.textUrl || page.annotationsUrl || page.objectsUrl) {
 		nativeHost.release(page, { temporaryOnly: true }).catch(() => {});
 	}
@@ -2257,7 +2259,10 @@ export function createPageView(context) {
 				if (styleCache.visibility !== visibility) { node.style.visibility = visibility; styleCache.visibility = visibility; }
 			}
 			if (!isPageList && rectDirty) context.canvasEditor?.invalidateRects?.();
-			for (const [node, index] of created) view.observe(node, index);
+			const skipObserve = options?.skipObserve || null;
+			for (const [node, index] of created) {
+				if (!skipObserve?.has(index)) view.observe(node, index);
+			}
 			if (selected && changed) selection.getRangeAt(0).selectNodeContents(host);
 			view.anchor = pageView.pageWindowAnchor(view);
 		},
@@ -2781,6 +2786,7 @@ export function createPageView(context) {
 			const hasMedia = hasSurfaceMedia(state.mediaPlayers, surface);
 			if (hasMedia) context.releaseMediaPlayers(surface);
 			const cachedPage = state.pageCache.get(index);
+			if (cachedPage) cachedPage._preParsed = null;
 			if (!state.editing && !hadPendingChunk && !hasMedia && shell.classList.contains("rendered") && cachedPage && !cachedPage.previewOnly) {
 				const svg = surface.querySelector(":scope > .ofd-svg");
 				if (svg) {
@@ -3351,7 +3357,8 @@ export function createPageView(context) {
 						delete page.images;
 						imagesAdopted = true;
 						const fontTask = pageView.loadSVGFonts(page.fonts || [], task.openSeq, tab, state, task.controller.signal);
-						const preParseTask = !task.preview && !state.editing && page.svg && (page.domNodes || (page.domNodes = estimateSVGNodes(page.svg))) <= CHUNKED_SVG_NODE_THRESHOLD
+						const highPriorityVisible = !task.preview && !state.editing && (priority <= 2 || task.index === state.pageIndex || rt.inViewportPages.has(task.index) || state.visiblePages.has(task.index));
+						const preParseTask = highPriorityVisible && page.svg && (page.domNodes || (page.domNodes = estimateSVGNodes(page.svg))) <= CHUNKED_SVG_NODE_THRESHOLD
 							? Promise.resolve().then(() => {
 								if (staleTask() || !page.svg) return;
 								try {
@@ -4187,6 +4194,28 @@ export function createPageView(context) {
 						task.resolve(null);
 					} catch (err) { task.reject(err); }
 				} while (state.pagePresentQueue.size && performance.now() - started < PRESENT_FRAME_BUDGET_MS && frameNodes < PRESENT_MAX_NODES_PER_FRAME);
+				if (!state.pagePresentQueue.size && !state.editing && !state.viewerFastScroll && !state.viewerScrollTimer && performance.now() - started < PRESENT_FRAME_BUDGET_MS - 1.5) {
+					const baseIdx = state.pageIndex;
+					const candidates = state.pageLayout > 1
+						? [baseIdx + 2, baseIdx + 3, baseIdx - 2, baseIdx - 1]
+						: [baseIdx + 1, baseIdx + 2, baseIdx - 1];
+					for (let i = 0; i < candidates.length && performance.now() - started < PRESENT_FRAME_BUDGET_MS - 1; i++) {
+						const idx = candidates[i];
+						if (idx < 0 || idx >= (state.doc?.pageCount || 0)) continue;
+						const cached = state.pageCache.get(idx);
+						if (!cached || cached.previewOnly || !cached.svg || cached._preParsed) continue;
+						const shell = pageView.pageShell(idx);
+						if (shell?.classList.contains("rendered")) continue;
+						const est = cached.domNodes || (cached.domNodes = estimateSVGNodes(cached.svg));
+						if (est > CHUNKED_SVG_NODE_THRESHOLD || frameNodes + est > PRESENT_MAX_NODES_PER_FRAME) continue;
+						try {
+							cached._preParsed = { openSeq, svg: pageView.parseSVG(cached.svg, `p${openSeq}-${idx}`, state.svgImages, cached) };
+							frameNodes += est;
+						} catch {
+							cached._preParsed = null;
+						}
+					}
+				}
 				if (state.pagePresentQueue.size) pageView.schedulePagePresentation();
 				else pageView.scheduleThumbPresentation();
 			});
@@ -4528,15 +4557,24 @@ export function createPageView(context) {
 					}
 				}
 			}
-			if (visible.length) {
-				const loaded = await Promise.all(visible.map(idx => pageView.loadPageData(idx, { openSeq, priority: 0, refresh: true }).then(page => [idx, page])));
-				if (openSeq !== state.openSeq) return;
-				for (const [idx, page] of loaded) {
-					pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+			try {
+				if (visible.length) {
+					const loaded = await Promise.all(visible.map(idx => pageView.loadPageData(idx, { openSeq, priority: 0, refresh: true }).then(page => [idx, page])));
+					if (openSeq !== state.openSeq) return;
+					for (const [idx, page] of loaded) {
+						pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+					}
 				}
-			}
-			if (!skipScroll && targetPageIndex >= 0 && !visible.includes(targetPageIndex)) {
-				await pageView.renderPage(targetPageIndex, { openSeq, keepBusy: true, waitPair: true, fit: false });
+				if (!skipScroll && targetPageIndex >= 0 && !visible.includes(targetPageIndex)) {
+					await pageView.renderPage(targetPageIndex, { openSeq, keepBusy: true, waitPair: true, fit: false });
+				}
+			} finally {
+				if (openSeq === state.openSeq && state.pageWindow) {
+					for (const idx of changedSet) {
+						const shell = state.pageWindow.nodes.get(idx);
+						if (shell) pageView.observeFlowPage(shell);
+					}
+				}
 			}
 		},
 
@@ -5798,7 +5836,8 @@ export function createPageView(context) {
 			const targetTop = options?.targetTop ?? ((view.columns > 1
 				? (rowMetrics(view, pageView.pageRowIndex(view, targetIndex))?.top || 0)
 				: (count > 0 ? itemOffset(view, targetIndex) : 0)) + defaultAnchor.offset);
-			pageView.syncPageWindow(view, targetTop, { metricsReady: true });
+			const syncOpts = options?.skipObserve ? { metricsReady: true, skipObserve: options.skipObserve } : { metricsReady: true };
+			pageView.syncPageWindow(view, targetTop, syncOpts);
 			pageView.resetScrollTracker(view);
 		},
 

@@ -672,10 +672,17 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				delete(reader.files, name)
 			}
 		}
-		if reader.zip != nil {
-			pruneReaderZip(reader, func(file *zip.File) bool {
-				return !removed[cleanPackagePath(file.Name)]
-			})
+		if len(removed) != 0 {
+			if reader.fastZip != nil && reader.zip == nil {
+				if err := reader.materializeStdZip(ctx, true); err != nil {
+					return 0, err
+				}
+			}
+			if reader.zip != nil {
+				pruneReaderZip(reader, func(file *zip.File) bool {
+					return !removed[cleanPackagePath(file.Name)]
+				})
+			}
 		}
 		if src := reader.encryptedSource(); src != nil {
 			reader.setEncryptedSource(src.omit(removed))
@@ -813,7 +820,7 @@ func (e *Editor) editDocumentSnapshotCore(ctx context.Context, reader *Reader, r
 // 入参: ctx 取消上下文, reader 不拥有输入文件的独立阅读器, retiredTags 已淘汰的旧标引路径, sameDoc 是否停留在当前逻辑文档与版本
 // 返回: error 编辑器初始化错误
 func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retiredTags map[string]bool, sameDoc bool) error {
-	if reader.zip != nil && reader.sourceFile == nil {
+	if reader.hasArchive() && reader.sourceFile == nil {
 		reader.sourceFile = e.sourceFile
 	}
 	sameDoc = sameDoc && e.source != nil

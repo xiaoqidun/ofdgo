@@ -1472,9 +1472,17 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 		}
 	}
 	maps.Copy(next.files, overrideFiles)
-	if reader.zip != nil {
+	srcZip := reader.zip
+	if srcZip == nil && reader.fastZip != nil {
+		var err error
+		srcZip, err = reader.fastZip.stdZipReader()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if srcZip != nil {
 		var kept []*zip.File
-		for _, file := range reader.zip.File {
+		for _, file := range srcZip.File {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -1483,7 +1491,8 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 				kept = append(kept, file)
 			}
 		}
-		next.zip = &zip.Reader{Comment: reader.zip.Comment, File: kept}
+		next.zip = &zip.Reader{Comment: srcZip.Comment, File: kept}
+		registerFastZipDecompressor(next.zip)
 		next.archiveID = nextReaderArchiveID.Add(1)
 		next.maxIDCache = &archiveMaxIDCache{}
 	}

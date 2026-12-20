@@ -3999,6 +3999,130 @@ func (p *pdfImporter) compositeRegionBounds(node pdfCompositeNode) (Box, error) 
 	return box, nil
 }
 
+// compositeNodeHasText 递归检测可见合成节点子树中是否包含非零不透明度文字图元
+// 入参: node 合成节点
+// 返回: bool 是否包含有效文字图元
+func compositeNodeHasText(node pdfCompositeNode) bool {
+	if node.group != nil && node.group.Alpha <= 0 {
+		return false
+	}
+	if node.text != nil {
+		_, fill, stroke := node.style()
+		if (fill || stroke) && (!fill || node.text.Style.Fill.Alpha <= 0) && (!stroke || node.text.Style.Stroke.Alpha <= 0) {
+			return false
+		}
+		return true
+	}
+	for i := range node.children {
+		if compositeNodeHasText(node.children[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// compositeClipContainsPath 判断目标裁剪链中是否已存在等价裁剪路径
+// 入参: chain 裁剪链表, target 待查路径
+// 返回: bool 是否已包含
+func compositeClipContainsPath(chain *pdfgo.ClipNode, target pdfgo.Path) bool {
+	for cur := chain; cur != nil; cur = cur.Parent {
+		if sameClipPath(cur.Path, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeCompositeClips 将父节点继承的裁剪链无重复合并到子节点裁剪链
+// 入参: outer 父级裁剪链, inner 子级裁剪链
+// 返回: *pdfgo.ClipNode 合并后的裁剪链
+func mergeCompositeClips(outer, inner *pdfgo.ClipNode) *pdfgo.ClipNode {
+	if outer == nil {
+		return inner
+	}
+	if inner == nil {
+		return outer
+	}
+	merged := inner
+	for _, clipPath := range outer.Slice() {
+		if !compositeClipContainsPath(merged, clipPath) {
+			merged = merged.Append(clipPath)
+		}
+	}
+	return merged
+}
+
+// emitCompositeTextLayer 为局部栅格化的透明组或混合模式节点中的文字补充3 Tr不可见可提取文本层，跳过零透明及裁空节点并继承父裁剪
+// 入参: node 已完成光栅输出的合成节点, parentClips 继承自祖先节点的裁剪链
+// 返回: error 伴生文本转换错误
+func (p *pdfImporter) emitCompositeTextLayer(node pdfCompositeNode, parentClips *pdfgo.ClipNode) error {
+	if node.group != nil && node.group.Alpha <= 0 {
+		return nil
+	}
+	if node.text != nil {
+		_, fill, stroke := node.style()
+		if (fill || stroke) && (!fill || node.text.Style.Fill.Alpha <= 0) && (!stroke || node.text.Style.Stroke.Alpha <= 0) {
+			return nil
+		}
+		mark := *node.text
+		if parentClips != nil {
+			mark.Style.Clips = mergeCompositeClips(parentClips, mark.Style.Clips)
+		}
+		if mark.Style.Clips != nil {
+			if _, _, empty := pdfClipsIntersectionBox(mark.Style.Clips, p.matrix); empty {
+				return nil
+			}
+		}
+		mark.Mode = 3
+		mark.Clip = nil
+		mark.Style.SoftMask = nil
+		mark.Style.BlendMode = "Normal"
+		return p.text(mark)
+	}
+	clips := parentClips
+	if g := node.group; g != nil && g.Bounds.XMax > g.Bounds.XMin && g.Bounds.YMax > g.Bounds.YMin {
+		m := g.Matrix
+		if m == (pdfgo.Matrix{}) {
+			m = pdfgo.Identity()
+		}
+		b := g.Bounds
+		groupRect := pdfgo.Path{
+			Ops: []pdfgo.PathOp{pdfgo.PathMoveTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathClose},
+			Points: []pdfgo.Point{
+				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMin}),
+				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMin}),
+				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMax}),
+				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMax}),
+			},
+		}
+		if !compositeClipContainsPath(clips, groupRect) {
+			clips = clips.Append(groupRect)
+		}
+	}
+	if node.glyph != nil && node.glyph.Style.Clips != nil {
+		clips = mergeCompositeClips(clips, node.glyph.Style.Clips)
+	}
+	for i := range node.children {
+		if err := p.emitCompositeTextLayer(node.children[i], clips); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// finishCompositeRegion 输出局部合成光栅图并按需补充透明组内文字的无填充无描边可提取文本层
+// 入参: output 光栅图像, box 区域边界, node 原合成节点, origin 结构来源
+// 返回: error 图像或伴生文本写入错误
+func (p *pdfImporter) finishCompositeRegion(output *image.NRGBA, box Box, node pdfCompositeNode, origin pdfObjectOrigin) error {
+	if err := p.appendRasterGroup(output, box, 1, origin); err != nil {
+		return err
+	}
+	if compositeNodeHasText(node) {
+		return p.emitCompositeTextLayer(node, nil)
+	}
+	return nil
+}
+
 // compositeRegion 按原始背景计算局部效果，不将组外文字和图形栅格化
 // 入参: backdrop 前序图元, node 当前效果, space 页面混合空间, flatten 是否合并页面背景
 // 返回: error 合成或保存错误
@@ -4258,7 +4382,7 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 				}
 			}
 		}
-		return p.appendRasterGroup(output, box, 1, origins.origin)
+		return p.finishCompositeRegion(output, box, node, origins.origin)
 	}
 	if outputDirty {
 		clear(output.Pix)
@@ -4305,7 +4429,7 @@ func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompo
 		}
 		c.releaseMasks()
 	}
-	return p.appendRasterGroup(output, box, 1, origins.origin)
+	return p.finishCompositeRegion(output, box, node, origins.origin)
 }
 
 // collectCompositeTileJobs 收集与目标图元或背景相交的非空合成块作业列表

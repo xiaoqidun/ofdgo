@@ -197,11 +197,7 @@ func fixTrueTypeMode(data []byte, fixCmap, repairMissingCmap, fixName bool) (boo
 	rawCFF := existingTables["CFF "]
 	if rawCFF != nil {
 		isCFFSfnt = true
-		sanitized, err := SanitizeCFF(rawCFF)
-		if err != nil {
-			return false, data, nil, false, err
-		}
-		normalized, err := NormalizeCFFCharstringsAt(sanitized, headUnits)
+		normalized, err := sanitizeAndNormalizeCFF(rawCFF, headUnits)
 		if err != nil {
 			return false, data, nil, false, err
 		}

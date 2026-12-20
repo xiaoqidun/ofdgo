@@ -21,9 +21,18 @@ import (
 	"maps"
 	"path"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"weak"
+)
+
+// editorPageRefMu与editorPageRefTable维护各编辑器实例弱引用键到按页资源引用增量缓存的全局映射
+var (
+	editorPageRefMu    sync.Mutex
+	editorPageRefTable = make(map[weak.Pointer[Editor]]*editorPageRefTracker)
 )
 
 // EditorChanges 描述最近一次修改或历史回放的刷新范围
@@ -67,6 +76,19 @@ type editorTailResources struct {
 	fontRegistration editorFontRegistration
 	fontBackend      FontResourceBackend
 	maxID            uint64
+}
+
+// editorPageRefTracker 维护单个编辑器的按页资源引用增量缓存与总计数表
+type editorPageRefTracker struct {
+	mu           sync.Mutex
+	valid        bool
+	fullInvalid  bool
+	lastRevision uint64
+	pageIDs      []string
+	pageUnloaded []bool
+	pageRefs     [][]string
+	pageCounts   map[string]int
+	dirtyPages   map[int]bool
 }
 
 // copyEditorPage 复制页面容器，共享经校验且按替换方式更新的对象数据
@@ -403,7 +425,7 @@ func sameEditorSourceFonts(a, b *editorSource) bool {
 			}
 			da, aInFiles := a.reader.files[pa]
 			db, bInFiles := b.reader.files[pb]
-			if aInFiles != bInFiles || (aInFiles && !bytes.Equal(da, db)) || (!aInFiles && (a.reader.zip != b.reader.zip || a.reader.encryptedSource() != b.reader.encryptedSource())) {
+			if aInFiles != bInFiles || (aInFiles && !bytes.Equal(da, db)) || (!aInFiles && (a.reader.zip != b.reader.zip || a.reader.fastZip != b.reader.fastZip || a.reader.encryptedSource() != b.reader.encryptedSource())) {
 				return false
 			}
 		}
@@ -535,7 +557,7 @@ func (e *Editor) SetHistoryLimit(limit int) {
 		return
 	}
 	if len(e.history) == 0 {
-		e.historyBaseRefs = e.referencedEditorResources()
+		e.historyBaseRefs = e.referencedEditorResourcesTracked(EditorChanges{All: true}, e.revision, false)
 		return
 	}
 	if len(e.history) > e.historyLimit {
@@ -590,6 +612,7 @@ func (e *Editor) Undo() bool {
 	e.changes, e.objectIndices = change.changes, nil
 	e.invalidatePreviewPages(change.changes)
 	e.revision = change.before
+	e.invalidatePageRefCache(change.changes, e.revision)
 	return true
 }
 
@@ -608,6 +631,7 @@ func (e *Editor) Redo() bool {
 	e.invalidatePreviewPages(change.changes)
 	e.historyIndex++
 	e.revision = change.after
+	e.invalidatePageRefCache(change.changes, e.revision)
 	return true
 }
 
@@ -756,6 +780,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 	}
 	*e = state
 	e.syncLoadedSourcePages()
+	e.invalidatePageRefCache(EditorChanges{All: true}, e.revision)
 }
 
 // sameResourceView 判断两个编辑状态是否属于同一逻辑文档与版本标识域
@@ -1794,43 +1819,6 @@ func (e *Editor) consumePendingFonts(scope EditorChanges) []string {
 	return consumed
 }
 
-// consumePendingFontsInParts 检查待提交XML增量部件是否引用了待消费新字体，命中后移出集合并返回被消费键列表
-// 入参: parts 待提交包文件映射
-// 返回: []string 本次消费的字体规范键
-func (e *Editor) consumePendingFontsInParts(parts map[string][]byte) []string {
-	if len(e.pendingFonts) == 0 || len(parts) == 0 {
-		return nil
-	}
-	var consumed []string
-	if e.pendingFonts[""] {
-		delete(e.pendingFonts, "")
-		consumed = append(consumed, "")
-	}
-	if len(e.pendingFonts) == 0 {
-		return consumed
-	}
-	for _, data := range parts {
-		if len(e.pendingFonts) == 0 {
-			break
-		}
-		refs, err := editorResourceReferences(data)
-		if err != nil {
-			continue
-		}
-		for _, ref := range refs {
-			key := editorResourceID(ref)
-			if key == "" {
-				key = ref
-			}
-			if e.pendingFonts[key] {
-				delete(e.pendingFonts, key)
-				consumed = append(consumed, key)
-			}
-		}
-	}
-	return consumed
-}
-
 // recordChange 分配修订标识并为已完成的有效修改预留记录
 // 入参: pages 受影响页码，省略表示全局变化
 // 返回: *editorChange 记录，未启用历史时为nil
@@ -1870,6 +1858,9 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 	change := editorChange{before: e.revision, after: e.serial, changes: scope, consumedFonts: consumed}
 	e.revision = e.serial
 	if e.historyLimit == 0 {
+		if e.transactionChanges == nil {
+			e.invalidatePageRefCache(scope, e.revision)
+		}
 		return nil
 	}
 	var dropped []string
@@ -1887,13 +1878,220 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 		e.history[len(e.history)-1] = editorChange{}
 		e.history = e.history[:len(e.history)-1]
 	}
-	change.afterRefs = e.referencedEditorResources()
+	change.afterRefs = e.referencedEditorResourcesTracked(scope, change.before, true)
 	e.history = append(e.history, change)
 	e.historyIndex = len(e.history)
 	if len(dropped) != 0 {
 		e.gcDroppedHistoryResources(dropped, change.afterRefs, true)
 	}
 	return &e.history[e.historyIndex-1]
+}
+
+// removeEditorPageRefTracker 在编辑器实例被垃圾回收时移除其按页资源引用增量缓存
+// 入参: wp 目标编辑器弱引用键
+func removeEditorPageRefTracker(wp weak.Pointer[Editor]) {
+	editorPageRefMu.Lock()
+	delete(editorPageRefTable, wp)
+	editorPageRefMu.Unlock()
+}
+
+// pageRefTracker 获取或按需创建当前编辑器的按页资源引用增量缓存
+// 入参: create 未命中时是否创建并登记弱引用清理
+// 返回: *editorPageRefTracker 按页资源追踪器
+func (e *Editor) pageRefTracker(create bool) *editorPageRefTracker {
+	if e == nil {
+		return nil
+	}
+	wp := weak.Make(e)
+	editorPageRefMu.Lock()
+	tracker := editorPageRefTable[wp]
+	if tracker == nil && create {
+		tracker = &editorPageRefTracker{}
+		editorPageRefTable[wp] = tracker
+		runtime.AddCleanup(e, removeEditorPageRefTracker, wp)
+	}
+	editorPageRefMu.Unlock()
+	return tracker
+}
+
+// invalidatePageRefCache 按变更范围标记增量资源追踪器的脏页或触发全量重建
+// 入参: scope 本次变更范围, revision 变更后的修订标识
+func (e *Editor) invalidatePageRefCache(scope EditorChanges, revision uint64) {
+	tracker := e.pageRefTracker(false)
+	if tracker == nil {
+		return
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if !tracker.valid {
+		return
+	}
+	if scope.All || len(e.pages) != len(tracker.pageIDs) {
+		tracker.fullInvalid = true
+		tracker.dirtyPages = nil
+		tracker.lastRevision = revision
+		return
+	}
+	if tracker.dirtyPages == nil {
+		tracker.dirtyPages = make(map[int]bool, len(scope.Pages))
+	}
+	for _, idx := range scope.Pages {
+		if idx < 0 || idx >= len(e.pages) {
+			tracker.fullInvalid = true
+			tracker.dirtyPages = nil
+			tracker.lastRevision = revision
+			return
+		}
+		tracker.dirtyPages[idx] = true
+	}
+	tracker.lastRevision = revision
+}
+
+// collectPageResourceRefs 扫描单页直接引用的资源规范化去重标识列表
+// 入参: index 零基页码
+// 返回: []string 规范化去重资源标识切片
+func (e *Editor) collectPageResourceRefs(index int) []string {
+	page := e.pages[index]
+	if isUnloadedSourcePage(page) {
+		return nil
+	}
+	used := make(map[string]bool)
+	for _, layer := range page.Content.Layer {
+		if dp := editorResourceID(layer.DrawParam); dp != "" {
+			used[dp] = true
+		}
+		for _, obj := range layer.Objects {
+			collectObjectReferences(obj, used)
+			e.collectInlineCompositeReferences(obj, used)
+		}
+	}
+	if len(used) == 0 {
+		return nil
+	}
+	normalizeResourceReferences(used)
+	if len(used) == 0 {
+		return nil
+	}
+	refs := make([]string, 0, len(used))
+	for k := range used {
+		refs = append(refs, k)
+	}
+	return refs
+}
+
+// rebuildPageRefTracker 全量扫描文档各页并重建按页资源引用表与总计数表
+// 入参: tracker 目标按页资源追踪器
+func (e *Editor) rebuildPageRefTracker(tracker *editorPageRefTracker) {
+	n := len(e.pages)
+	pageIDs := make([]string, n)
+	pageUnloaded := make([]bool, n)
+	pageRefs := make([][]string, n)
+	counts := make(map[string]int)
+	for i := range n {
+		pageIDs[i] = e.pages[i].ID
+		pageUnloaded[i] = isUnloadedSourcePage(e.pages[i])
+		if pageUnloaded[i] {
+			continue
+		}
+		refs := e.collectPageResourceRefs(i)
+		pageRefs[i] = refs
+		for _, key := range refs {
+			counts[key]++
+		}
+	}
+	tracker.valid = true
+	tracker.fullInvalid = false
+	tracker.lastRevision = e.revision
+	tracker.pageIDs = pageIDs
+	tracker.pageUnloaded = pageUnloaded
+	tracker.pageRefs = pageRefs
+	tracker.pageCounts = counts
+	tracker.dirtyPages = nil
+}
+
+// updatePageRefTracker 按脏页集合增量更新按页资源引用与总计数表，结构失配时自动回退全量重建
+// 入参: tracker 目标追踪器, scope 本次变更范围, prevRev 变更前修订标识, incremental 是否允许基于prevRev走增量路径
+func (e *Editor) updatePageRefTracker(tracker *editorPageRefTracker, scope EditorChanges, prevRev uint64, incremental bool) {
+	if !incremental || !tracker.valid || tracker.fullInvalid || scope.All || len(e.pages) != len(tracker.pageIDs) || tracker.lastRevision != prevRev {
+		e.rebuildPageRefTracker(tracker)
+		return
+	}
+	dirty := make(map[int]bool, len(scope.Pages)+len(tracker.dirtyPages))
+	for idx := range tracker.dirtyPages {
+		if idx < 0 || idx >= len(e.pages) {
+			e.rebuildPageRefTracker(tracker)
+			return
+		}
+		dirty[idx] = true
+	}
+	for _, idx := range scope.Pages {
+		if idx < 0 || idx >= len(e.pages) {
+			e.rebuildPageRefTracker(tracker)
+			return
+		}
+		dirty[idx] = true
+	}
+	for i := range e.pages {
+		if e.pages[i].ID != tracker.pageIDs[i] {
+			e.rebuildPageRefTracker(tracker)
+			return
+		}
+		if isUnloadedSourcePage(e.pages[i]) != tracker.pageUnloaded[i] {
+			dirty[i] = true
+		}
+	}
+	for idx := range dirty {
+		for _, oldKey := range tracker.pageRefs[idx] {
+			if c := tracker.pageCounts[oldKey] - 1; c <= 0 {
+				delete(tracker.pageCounts, oldKey)
+			} else {
+				tracker.pageCounts[oldKey] = c
+			}
+		}
+		unloaded := isUnloadedSourcePage(e.pages[idx])
+		tracker.pageUnloaded[idx] = unloaded
+		var newRefs []string
+		if !unloaded {
+			newRefs = e.collectPageResourceRefs(idx)
+		}
+		tracker.pageRefs[idx] = newRefs
+		for _, newKey := range newRefs {
+			tracker.pageCounts[newKey]++
+		}
+	}
+	tracker.dirtyPages = nil
+	tracker.lastRevision = e.revision
+}
+
+// referencedEditorResourcesTracked 基于按页增量资源缓存收集当前文档直接或传递引用的已注册资源规范化标识
+// 入参: scope 本次变更范围, prevRev 变更前修订标识, incremental 是否启用按页增量更新
+// 返回: []string 规范化资源标识切片
+func (e *Editor) referencedEditorResourcesTracked(scope EditorChanges, prevRev uint64, incremental bool) []string {
+	if len(e.resources) == 0 {
+		if tracker := e.pageRefTracker(false); tracker != nil {
+			e.invalidatePageRefCache(scope, e.revision)
+		}
+		return nil
+	}
+	registered := make(map[string]editorResource, len(e.resources))
+	for _, res := range e.resources {
+		if key := editorResourceID(res.id()); key != "" {
+			registered[key] = res
+		}
+	}
+	if len(registered) == 0 {
+		e.invalidatePageRefCache(scope, e.revision)
+		return nil
+	}
+	tracker := e.pageRefTracker(true)
+	tracker.mu.Lock()
+	e.updatePageRefTracker(tracker, scope, prevRev, incremental)
+	used := make(map[string]bool, len(tracker.pageCounts)+16)
+	for key := range tracker.pageCounts {
+		used[key] = true
+	}
+	tracker.mu.Unlock()
+	return e.finishReferencedEditorResources(registered, used)
 }
 
 // collectInlineCompositeReferences 收集无ResourceID的内联复合对象原文中引用的资源标识
@@ -1944,6 +2142,13 @@ func (e *Editor) referencedEditorResources() []string {
 			}
 		}
 	}
+	return e.finishReferencedEditorResources(registered, used)
+}
+
+// finishReferencedEditorResources 合并增量XML包文件引用并计算已注册资源的传递闭包集合
+// 入参: registered 已注册资源映射, used 页面直接引用集合
+// 返回: []string 规范化资源标识切片
+func (e *Editor) finishReferencedEditorResources(registered map[string]editorResource, used map[string]bool) []string {
 	if e.source != nil && e.source.reader != nil && len(e.source.reader.files) != 0 {
 		if e.xmlRefCache == nil {
 			e.xmlRefCache = make(map[string]editorXMLRefEntry)
