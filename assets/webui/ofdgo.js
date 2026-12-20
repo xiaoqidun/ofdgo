@@ -4605,6 +4605,7 @@ async function mountDocumentTab(tab) {
 		if (ownsLoading) tab.loadingSeq = openSeq;
 		let completed = false;
 		try {
+			const liveView = !tab.initialLoad && Boolean(state.pageWindow?.nodes?.size > 0);
 			let configured = false;
 			if (tab.compatibilityPending && !state.saving && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
@@ -4613,7 +4614,7 @@ async function mountDocumentTab(tab) {
 				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
 				if (compatResult?.reloaded && compatResult.doc) state.doc = normalizeDocument(compatResult.doc);
 				configured = true;
-				clearTabPageCaches(state);
+				clearTabPageCaches(state, { releaseResources: !liveView });
 				if (tab.print?.context) tab.print.reload(state.doc ? { pageCount: state.doc.pageCount, permissions: state.doc.permissions } : null);
 			}
 			if (tab.configurePending && !state.wasmExited) {
@@ -4625,7 +4626,7 @@ async function mountDocumentTab(tab) {
 				state.doc = await callWASM("ofdgoConfigure", await fontManager.sessionFiles(true), state.renderAnnotations);
 				tab.configurePending = false;
 				configured = true;
-				clearTabPageCaches(state);
+				clearTabPageCaches(state, { releaseResources: !liveView });
 			}
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			if (tab.refreshPending) {
@@ -4637,19 +4638,24 @@ async function mountDocumentTab(tab) {
 			}
 			const pendingAutoFonts = Boolean(tab.pendingAutoFonts) && (!state.sourceFormat || state.sourceComplete || Boolean(state.editorInfo));
 			const restoreAnchor = !tab.initialLoad && !tab.refreshPending && !configured ? (view?.anchor || null) : null;
+			const keepLivePreview = liveView && (tab.refreshPending || configured);
 			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: state.fitMode || "free", scale: state.scale,
-				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured, silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, resetScroll: Boolean(tab.initialLoad), openSeq });
+				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured,
+				keepPreview: keepLivePreview, preserveThumbnails: keepLivePreview, previewScroll: keepLivePreview ? { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop } : null,
+				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, resetScroll: Boolean(tab.initialLoad), openSeq });
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			tab.configurePending = false;
 			tab.initialLoad = false;
 			tab.refreshPending = false;
 			if (pendingAutoFonts) tab.pendingAutoFonts = false;
-			if (view?.anchor && !restoreAnchor) pageView.restoreScaleAnchor(view.anchor);
+			if (!keepLivePreview && view?.anchor && !restoreAnchor) pageView.restoreScaleAnchor(view.anchor);
 			pageView.flushSizeRelayout(state);
-			showNavigation(view?.navigation || el.pagesTab);
-			el.navigationContent.scrollTop = view?.navigationTop || 0;
-			el.metaContent.scrollTop = view?.metaTop || 0;
-			canvasEditor.setTool(view?.tool || "");
+			if (!keepLivePreview) {
+				showNavigation(view?.navigation || el.pagesTab);
+				el.navigationContent.scrollTop = view?.navigationTop || 0;
+				el.metaContent.scrollTop = view?.metaTop || 0;
+				canvasEditor.setTool(view?.tool || "");
+			}
 			if (state.annotationCreate?.suspended) {
 				state.annotationCreate.suspended = false;
 				state.annotationCreate.openSeq = state.openSeq;
@@ -5882,6 +5888,10 @@ async function toggleEditor() {
 			updateControls();
 			renderOutlines(false);
 			if (state.renderMode === "svg" && state.pageWindow) {
+				syncThumbnailEditingState();
+				pageView.invalidateViewportMetrics(state.pageWindow);
+				pageView.applyFit(false);
+				pageView.restoreScaleAnchor(anchor);
 				let inPlaceOK = true;
 				if (state.editing) {
 					inPlaceOK = await mountVisibleEditObjectsInPlace(tab, openSeq);
@@ -5893,10 +5903,6 @@ async function toggleEditor() {
 					}
 				}
 				if (inPlaceOK) {
-					syncThumbnailEditingState();
-					pageView.invalidateViewportMetrics(state.pageWindow);
-					pageView.applyFit(false);
-					pageView.restoreScaleAnchor(anchor);
 					if (state.editing) upgradeVisibleEditPagesInPlace(tab, openSeq);
 					if (state.editing && state.doc?.pendingSource) completeSource(tab);
 					return;
@@ -6037,6 +6043,9 @@ async function toggleEditor() {
 			renderOutlines(false);
 			loadEditorFonts(false, tab);
 			syncThumbnailEditingState();
+			pageView.invalidateViewportMetrics(state.pageWindow);
+			pageView.applyFit(false);
+			pageView.restoreScaleAnchor(anchor);
 			const inPlaceOK = await mountVisibleEditObjectsInPlace(tab, openSeq);
 			if (tab.closed || tab.state !== state || state.doc !== doc) return;
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
@@ -6045,9 +6054,6 @@ async function toggleEditor() {
 				return;
 			}
 			if (inPlaceOK) {
-				pageView.invalidateViewportMetrics(state.pageWindow);
-				pageView.applyFit(false);
-				pageView.restoreScaleAnchor(anchor);
 				upgradeVisibleEditPagesInPlace(tab, openSeq);
 				setStatus(pageStatus(state.pageIndex, doc.pageCount));
 				scheduleBackgroundTextFont(tab);
@@ -8104,7 +8110,6 @@ async function insertObject(event) {
 		if (inPlace) {
 			await refreshEditorPage(doc, index, openSeq, false, { inPlace: true });
 		} else if (multiPageAllChanged) {
-			openSeq = advanceDocumentSequence(true);
 			const samePage = previous ? pageIndexByID(doc.pages, previous.id) : -1;
 			const targetPage = samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage;
 			const target = doc.pages[targetPage];
@@ -8113,9 +8118,14 @@ async function insertObject(event) {
 			const selection = item
 				? { index: item.index, ids: doc.selectedIDs?.length ? doc.selectedIDs : [item.id] }
 				: { index, ids: doc.selectedIDs };
-			await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex: targetPage, fitMode: state.fitMode, scale: state.scale,
-				keepPreview: true, clearSelection: false, selection,
-				previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+			if (state.pageWindow?.nodes?.size > 0 && samePagesGeometry(originalDocument, doc)) {
+				await refreshAllPagesInPlace(doc, targetPage, openSeq, false, selection, { skipScroll: keepScroll });
+			} else {
+				openSeq = advanceDocumentSequence(true);
+				await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex: targetPage, fitMode: state.fitMode, scale: state.scale,
+					keepPreview: true, preserveThumbnails: true, clearSelection: false, selection,
+					previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+			}
 		} else {
 			openSeq = advanceDocumentSequence(true);
 			await refreshEditorPage(doc, index, openSeq);
@@ -8628,6 +8638,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		return;
 	}
 	let openSeq = state.openSeq;
+	const sessionSeq = state.sessionSeq;
 	const fg = isForegroundDocument(tab);
 	const active = document.activeElement;
 	const focusCanvas = !TOOLBAR_INPUT_OPERATIONS.has(name);
@@ -8753,6 +8764,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			state.lastAddedFonts = doc.addedFonts && typeof doc.addedFonts === "object" ? doc.addedFonts : null;
 		}
 		state.lastChangedIDs = Array.isArray(doc.selectedIDs) ? doc.selectedIDs : [];
+		if (fg && isForegroundDocument(tab) && openSeq !== state.openSeq && sessionSeq === state.sessionSeq && state.pageWindow?.nodes?.size > 0) {
+			openSeq = tab.loadingSeq === state.openSeq ? advanceDocumentSequence(true) : state.openSeq;
+		}
 		if (!fg || !isForegroundDocument(tab) || openSeq !== state.openSeq) {
 			if (!tab.closed && doc.pages) {
 				if (doc.revision === state.editorInfo?.revision) return true;
@@ -8843,7 +8857,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			state.ofdBytes = null;
 			setEditorInfo(doc);
 			openSeq = advanceDocumentSequence();
+			const keepPackagePreview = !documentChanged && Boolean(state.pageWindow?.nodes?.size > 0);
 			await openDocument({ doc, openSeq, keepLocalFonts: documentChanged, skipAutoFonts: !documentChanged, resetScroll: documentChanged, clearSelection: true,
+				keepPreview: keepPackagePreview, preserveThumbnails: keepPackagePreview, previewScroll: keepPackagePreview ? { scrollLeft, scrollTop } : null,
 				pageIndex: documentChanged ? 0 : state.pageIndex, fitMode: state.fitMode, scale: state.scale });
 			if (openSeq === state.openSeq) {
 				if (isForegroundDocument(tab)) {
@@ -8939,10 +8955,11 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const prevPageCount = state.doc?.pageCount || 0;
 		const inPlacePage = singlePageEdit && !doc.resynchronized;
 		const partialRefresh = !doc.resynchronized && !changingFont && Boolean(changedPages?.length) && samePagesGeometry(state.doc, doc);
+		const allInPlace = !changingFont && Boolean(state.pageWindow?.nodes?.size > 0) && samePagesGeometry(state.doc, doc);
 		const knownFlowTail = name === "ofdgoAppendFlowContent" && Number.isInteger(doc.flow?.startPage) && doc.flow.startPage >= 0;
 		const tailAppended = !doc.resynchronized && !changingFont && Boolean(state.pageWindow) && isTailPagesAppended(state.doc, doc) && (!doc.changes?.all || knownFlowTail);
 		const flowEndPage = name === "ofdgoAppendFlowContent" && Number.isInteger(doc.flow?.endPage) && doc.flow.endPage >= 0 && doc.flow.endPage < doc.pageCount ? doc.flow.endPage : -1;
-		if (ai && tab.aiBatch?.active && (inPlacePage || partialRefresh || tailAppended)) {
+		if (ai && tab.aiBatch?.active && (inPlacePage || partialRefresh || tailAppended || allInPlace)) {
 			const prevDoc = state.doc;
 			if (!tab.aiBatch.initialDoc) tab.aiBatch.initialDoc = prevDoc;
 			if (!doc.detailsUnchanged || doc.detailsPending || doc.detailsError) {
@@ -8952,7 +8969,6 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			if (tab.aiBatch.detailsChanged) doc.detailsUnchanged = false;
 			state.doc = doc;
 			tab.aiBatch.lastDoc = doc;
-			tab.aiBatch.openSeq = openSeq;
 			tab.aiBatch.clearSelection = tab.aiBatch.clearSelection || clearSelection;
 			if (tailAppended) {
 				if (!tab.aiBatch.appended) {
@@ -8963,25 +8979,33 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			}
 			if (flowEndPage >= 0) tab.aiBatch.targetPage = flowEndPage;
 			if (inPlacePage && targetPageIndex >= 0 && targetPageIndex < doc.pageCount) tab.aiBatch.dirtyPages.add(targetPageIndex);
-			if (changedPages?.length) {
+			else if (changedPages?.length) {
 				for (const idx of changedPages) {
 					if (Number.isInteger(idx) && idx >= 0 && idx < doc.pageCount) tab.aiBatch.dirtyPages.add(idx);
 				}
-			}
-			if (tailAppended && !changedPages?.length && knownFlowTail) {
+			} else if (tailAppended && knownFlowTail) {
 				for (let idx = doc.flow.startPage; idx < prevPageCount; idx++) tab.aiBatch.dirtyPages.add(idx);
+			} else if (allInPlace) {
+				tab.aiBatch.allDirty = true;
 			}
 			if (isForegroundDocument(tab) && !restoring) rememberEditorView(before, revision, rememberAfter);
 			return true;
 		}
+		let batchAllDirty = false;
 		if (ai && tab.aiBatch?.active) {
-			for (const idx of tab.aiBatch.dirtyPages) {
-				state.pageCache.delete(idx);
-				state.thumbCache.delete(idx);
-				state.detachedPages.delete(idx);
+			batchAllDirty = Boolean(tab.aiBatch.allDirty);
+			if (batchAllDirty) {
+				clearTabPageCaches(state, { releaseResources: false });
+			} else {
+				for (const idx of tab.aiBatch.dirtyPages) {
+					state.pageCache.delete(idx);
+					state.thumbCache.delete(idx);
+					state.detachedPages.delete(idx);
+				}
 			}
 			if (tab.aiBatch.detailsChanged) doc.detailsUnchanged = false;
 			tab.aiBatch.dirtyPages.clear();
+			tab.aiBatch.allDirty = false;
 			tab.aiBatch.initialDoc = null;
 			tab.aiBatch.lastDoc = null;
 			tab.aiBatch.clearSelection = false;
@@ -9009,6 +9033,25 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				for (let idx = prevPageCount; idx < doc.pageCount; idx++) appendedPages.push(idx);
 			}
 			await refreshAppendedPages(doc, prevPageCount, appendedPages, pageIndex, openSeq, clearSelection, restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : nextSelection, ai);
+		} else if (allInPlace) {
+			if (savedRichID && richEditing?.saving) {
+				richEditing.item.id = savedRichID;
+				richEditing.item.draft = false;
+				delete richEditing.item.paragraphIDs;
+				delete richEditing.item.selectionIDs;
+			}
+			const samePage = pageIndexByID(doc.pages, previous.id);
+			const postTarget = postCommit?.target && typeof postCommit.target.index === "number" && typeof postCommit.target.id === "string"
+				&& postCommit.target.index >= 0 && postCommit.target.index < doc.pageCount ? postCommit.target : null;
+			const pageIndex = postTarget ? postTarget.index : restoredIndex >= 0 ? restoredIndex : flowEndPage >= 0 ? flowEndPage : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
+			const page = doc.pages[pageIndex];
+			const keepScroll = (flowEndPage < 0 || flowEndPage === state.pageIndex) && doc.pageIndex === undefined && page.id === previous.id && pageIndex === state.pageIndex
+				&& page.width === previous.width && page.height === previous.height;
+			const keepSearch = name === "ofdgoReplaceText" || name === "ofdgoRedactSearch" || restoring;
+			const fallbackSelection = !clearSelection && item && typeof item.index === "number" && ids.length ? { index: item.index, ids } : null;
+			const targetSelection = ai ? null : postTarget ? { index: postTarget.index, ids: [postTarget.id] }
+				: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : (nextSelection || fallbackSelection);
+			await refreshAllPagesInPlace(doc, pageIndex, openSeq, clearSelection, targetSelection, { skipScroll: ai || keepScroll, keepSearch, savedRichID });
 		} else {
 			openSeq = advanceDocumentSequence(true);
 			if (changingFont) {
@@ -9034,7 +9077,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				const targetSelection = ai ? null : postTarget ? { index: postTarget.index, ids: [postTarget.id] }
 					: restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : (nextSelection || fallbackSelection);
 				await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode: state.fitMode, scale: state.scale,
-					keepPreview: true, preserveThumbnails: true, silentBusy: lightEdit, keepSearch, clearSelection, selection: targetSelection,
+					keepPreview: true, preserveThumbnails: !batchAllDirty, silentBusy: lightEdit, keepSearch, clearSelection, selection: targetSelection,
 					previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
 			}
 		}
@@ -9144,37 +9187,39 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 }
 
 async function refreshFontBinding(doc, openSeq) {
-	const indices = new Set([state.pageIndex, ...state.visiblePages, ...state.visibleThumbnails]);
-	for (const shell of el.svgHost.querySelectorAll(".page-shell.rendered")) indices.add(Number(shell.dataset.pageIndex));
+	const visibleIndices = collectVisibleRefreshIndices(state.pageIndex, doc.pageCount);
+	const visibleSet = new Set(visibleIndices);
 	state.doc = doc;
 	resetSearch();
 	state.documentSelection = null;
 	pageView.resetPageLoading();
-	clearTabPageCaches(state, { releaseResources: false });
+	pageView.invalidatePagesForFontChange(visibleSet);
 	canvasEditor.clear();
 	try {
-		try {
-			const details = await callWASM("ofdgoDocumentInfo");
-			if (openSeq !== state.openSeq) return;
-			Object.assign(doc, details, { detailsPending: false, detailsError: "" });
-		} catch (err) {
-			if (openSeq !== state.openSeq) return;
-			Object.assign(doc, { detailsPending: false, detailsError: err.message });
-		}
-		for (const index of indices) {
-			try {
-				const page = await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
-				if (openSeq !== state.openSeq) return;
-				if (page) {
-					pageView.mountPageSVG(index, page, openSeq);
-					pageView.updateThumbnail(index, openSeq);
-				}
-			} catch (err) {
-				if (openSeq !== state.openSeq) return;
+		const [loaded, details] = await Promise.all([
+			Promise.all(visibleIndices.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true }).then(
+				page => ({ index, page, err: null }),
+				err => ({ index, page: null, err })
+			))),
+			callWASM("ofdgoDocumentInfo").catch(err => ({ detailsError: err.message })),
+		]);
+		if (openSeq !== state.openSeq) return;
+		if (details?.detailsError) Object.assign(doc, { detailsPending: false, detailsError: details.detailsError });
+		else Object.assign(doc, details, { detailsPending: false, detailsError: "" });
+		for (const { index, page, err } of loaded) {
+			if (err) {
 				pageView.unmountPage(index);
 				pageView.markFlowPageError(index, err);
 				pageView.markThumbnailError(index);
 				showError(err, false);
+			} else if (page) {
+				pageView.mountPageSVG(index, page, openSeq, null, { patch: true });
+				if (state.thumbnailWindow?.nodes.has(index)) pageView.queueThumbPresentation(index, openSeq);
+			}
+		}
+		if (pageView.thumbnailsVisible()) {
+			for (const index of state.visibleThumbnails) {
+				if (!visibleSet.has(index)) pageView.renderThumbnail(index, openSeq);
 			}
 		}
 	} finally {
@@ -9183,8 +9228,12 @@ async function refreshFontBinding(doc, openSeq) {
 			renderMeta(true);
 			updateControls();
 			loadDocumentDetails(openSeq);
-			for (const shell of el.svgHost.children) pageView.observeFlowPage(shell);
-			for (const button of el.pageList.children) pageView.observeThumbnail(button, Number(button.dataset.pageIndex), openSeq);
+			if (state.pageWindow) {
+				for (const shell of state.pageWindow.nodes.values()) pageView.observeFlowPage(shell);
+			}
+			if (state.thumbnailWindow) {
+				for (const [index, button] of state.thumbnailWindow.nodes) pageView.observeThumbnail(button, index, openSeq);
+			}
 		}
 	}
 }
@@ -9200,7 +9249,11 @@ function preserveDocumentDetails(doc, previousDoc) {
 
 async function refreshEditorPage(doc, index, openSeq, clearSelection = false, options = {}) {
 	if (doc.resynchronized) {
-		await openDocument({doc, openSeq, skipAutoFonts:true, pageIndex:state.pageIndex, fitMode:state.fitMode, scale:state.scale, keepPreview:true, clearSelection, selection:canvasEditor.pendingSelection, resetEditor:false});
+		if (state.pageWindow?.nodes?.size > 0 && samePagesGeometry(state.doc, doc)) {
+			await refreshAllPagesInPlace(doc, state.pageIndex, openSeq, clearSelection, canvasEditor.pendingSelection, { skipScroll: true, savedRichID: options.savedRichID });
+			return;
+		}
+		await openDocument({doc, openSeq, skipAutoFonts:true, pageIndex:state.pageIndex, fitMode:state.fitMode, scale:state.scale, keepPreview:true, preserveThumbnails:true, clearSelection, selection:canvasEditor.pendingSelection, resetEditor:false});
 		return;
 	}
 	const tab = documentTab();
@@ -9427,7 +9480,9 @@ async function refreshAppendedPages(doc, prevCount, changedPages, targetPageInde
 		if (openSeq !== state.openSeq) return;
 		details = prepared.detailsError ? null : prepared;
 		if (!deferDetails) Object.assign(doc, { detailsPending: false, detailsError: "" }, prepared);
-		for (const idx of changedSet) pageView.scheduleThumbnailRefresh(idx, openSeq);
+		for (const idx of changedSet) {
+			pageView.scheduleThumbnailRefresh(idx, openSeq, state.pageCache.has(idx));
+		}
 		setStatus(pageStatus(state.pageIndex, doc.pageCount));
 	} finally {
 		if (openSeq === state.openSeq) {
@@ -9469,7 +9524,9 @@ async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, 
 		if (openSeq !== state.openSeq) return;
 		details = prepared.detailsError ? null : prepared;
 		if (!deferDetails) Object.assign(doc, { detailsPending: false, detailsError: "" }, prepared);
-		for (const idx of changedSet) pageView.scheduleThumbnailRefresh(idx, openSeq);
+		for (const idx of changedSet) {
+			pageView.scheduleThumbnailRefresh(idx, openSeq, state.pageCache.has(idx));
+		}
 		setStatus(pageStatus(state.pageIndex, doc.pageCount));
 	} finally {
 		if (openSeq === state.openSeq) {
@@ -9477,6 +9534,150 @@ async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, 
 			if (!retained) renderMeta(true);
 			updateControls({ light: retained });
 			if (!retained) loadDocumentDetails(openSeq, details);
+		}
+	}
+}
+
+function collectVisibleRefreshIndices(targetPageIndex, pageCount) {
+	const indices = new Set();
+	if (pageCount < 1) return [];
+	if (Number.isInteger(targetPageIndex) && targetPageIndex >= 0 && targetPageIndex < pageCount) {
+		indices.add(targetPageIndex);
+		if (state.pageLayout > 1) {
+			const pairIdx = pageView.pairPageIndex(targetPageIndex);
+			if (pairIdx >= 0 && pairIdx < pageCount) indices.add(pairIdx);
+		}
+	}
+	const viewport = el.viewerPanel.getBoundingClientRect();
+	const addIfVisible = idx => {
+		if (!Number.isInteger(idx) || idx < 0 || idx >= pageCount || indices.has(idx)) return;
+		const bounds = pageView.pageShell(idx)?.getBoundingClientRect();
+		if (bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom) indices.add(idx);
+	};
+	if (state.pageWindow) {
+		for (const idx of state.pageWindow.nodes.keys()) addIfVisible(idx);
+	}
+	for (const idx of state.visiblePages) addIfVisible(idx);
+	if (!indices.size) {
+		const fallback = Math.min(Math.max(state.pageIndex || 0, 0), pageCount - 1);
+		indices.add(fallback);
+	}
+	return [...indices];
+}
+
+async function refreshAllPagesInPlace(doc, targetPageIndex, openSeq, clearSelection = false, selection = null, options = {}) {
+	const tab = documentTab();
+	const previousDoc = options.previousDoc || state.doc;
+	const outlinesChanged = JSON.stringify(doc.outlines) !== JSON.stringify(previousDoc?.outlines);
+	const deferDetails = Boolean(options.deferDetails ?? tab?.aiBatch?.active);
+	const retained = Boolean(options.reuseDetails) || (doc.detailsUnchanged && !doc.detailsPending && !doc.detailsError) || deferDetails;
+	if (deferDetails && (!doc.detailsUnchanged || doc.detailsPending || doc.detailsError)) {
+		tab.aiBatch.detailsChanged = true;
+	}
+	preserveDocumentDetails(doc, previousDoc);
+	state.doc = doc;
+	if (outlinesChanged) renderOutlines(false);
+	let search = null;
+	if (state.searchQuery) {
+		if (options.keepSearch === false) {
+			resetSearch();
+		} else if (doc.pageCount <= 64) {
+			search = refreshSearchPages(Array.from({ length: doc.pageCount }, (_, i) => i), openSeq);
+			state.searchRefreshPromise = search;
+			search.finally(() => { if (state.searchRefreshPromise === search) state.searchRefreshPromise = null; });
+		} else {
+			resetSearch(false);
+		}
+	}
+	state.documentSelection = null;
+	const targetIdx = Number.isInteger(targetPageIndex) && targetPageIndex >= 0 && targetPageIndex < doc.pageCount
+		? targetPageIndex : Math.min(state.pageIndex, Math.max(0, doc.pageCount - 1));
+	const visibleIndices = collectVisibleRefreshIndices(targetIdx, doc.pageCount);
+	const visibleSet = new Set(visibleIndices);
+	pageView.resetPageLoading();
+	for (const idx of visibleSet) pageView.cancelPageTasks(idx);
+	pageView.invalidatePagesForFontChange(visibleSet);
+	let details;
+	let firstError = null;
+	try {
+		const [loaded, prepared] = await Promise.all([
+			Promise.all(visibleIndices.map(idx => pageView.loadPageData(idx, { openSeq, priority: options.priority ?? 0, refresh: true, selection }).then(
+				page => ({ idx, page, err: null }),
+				err => ({ idx, page: null, err })
+			))),
+			retained ? doc : callWASM("ofdgoDocumentInfo").catch(err => ({ detailsError: err.message })),
+		]);
+		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		if (options.throwError) {
+			const failed = loaded.find(entry => entry.err);
+			if (failed) throw failed.err;
+		}
+		details = prepared?.detailsError ? null : prepared;
+		if (!deferDetails && !options.reuseDetails) Object.assign(doc, { detailsPending: false, detailsError: "" }, prepared);
+		const closingSavingText = Boolean(canvasEditor.input?.saving);
+		if (closingSavingText) {
+			cancelScheduledObjectControlsUpdate();
+			canvasEditor.closeText(true);
+		}
+		if (clearSelection) canvasEditor.clearSelection();
+		if (selection) canvasEditor.pendingSelection = selection;
+		if (!options.skipScroll && targetIdx >= 0 && targetIdx !== state.pageIndex) {
+			pageView.scrollToPage(targetIdx);
+		}
+		for (const { idx, page, err } of loaded) {
+			if (err) {
+				pageView.unmountPage(idx);
+				pageView.markFlowPageError(idx, err);
+				pageView.markThumbnailError(idx);
+				firstError ||= err;
+			} else if (page) {
+				pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+			}
+		}
+		if (closingSavingText) {
+			if (!pageView.pageShell(state.pageIndex) && canvasEditor.selected && (canvasEditor.selected.draft || canvasEditor.selected.paragraphIDs || canvasEditor.selected.selectionIDs)) {
+				canvasEditor.select(null);
+			}
+			updatePendingChanges();
+			syncSelection();
+			if (state.fontRenderPending) window.setTimeout(refreshPendingFonts, 0);
+		}
+		for (const { idx, page, err } of loaded) {
+			if (!err && page && state.thumbnailWindow?.nodes.has(idx)) {
+				pageView.queueThumbPresentation(idx, openSeq);
+			}
+		}
+		if (pageView.thumbnailsVisible()) {
+			for (const idx of state.visibleThumbnails) {
+				if (!visibleSet.has(idx)) pageView.renderThumbnail(idx, openSeq);
+			}
+		}
+		if (firstError && !options.throwError) showError(firstError, false);
+		else if (!options.silentStatus) setStatus(pageStatus(state.pageIndex, doc.pageCount));
+	} catch (err) {
+		if (openSeq === state.openSeq && canvasEditor.input?.saving && canvasEditor.input.rich) {
+			if (options.savedRichID && (canvasEditor.input.item.draft || canvasEditor.input.item.paragraphIDs)) {
+				canvasEditor.input.item.id = options.savedRichID;
+				canvasEditor.input.item.draft = false;
+				delete canvasEditor.input.item.paragraphIDs;
+				delete canvasEditor.input.item.selectionIDs;
+			}
+			canvasEditor.select(canvasEditor.input.item);
+		}
+		throw err;
+	} finally {
+		if (openSeq === state.openSeq && isForegroundDocument(tab)) {
+			pageView.releasePageResources(state);
+			if (!retained) renderMeta(true);
+			updateControls({ light: retained });
+			if (!retained && !deferDetails) loadDocumentDetails(openSeq, details);
+			if (state.pageWindow) {
+				for (const shell of state.pageWindow.nodes.values()) pageView.observeFlowPage(shell);
+			}
+			if (state.thumbnailWindow) {
+				for (const [idx, button] of state.thumbnailWindow.nodes) pageView.observeThumbnail(button, idx, openSeq);
+			}
+			pageView.queueNearbyPages(state.pageIndex, openSeq);
 		}
 	}
 }
@@ -9597,15 +9798,20 @@ async function insertDroppedImages(files, dropTarget = null) {
 				if (inPlace) {
 					await refreshEditorPage(lastDoc, index, openSeq, false, { inPlace: true });
 				} else if (multiPageAllChanged) {
-					openSeq = advanceDocumentSequence(true);
 					const samePage = previous ? pageIndexByID(lastDoc.pages, previous.id) : -1;
 					const targetPage = samePage < 0 ? Math.min(state.pageIndex, lastDoc.pageCount - 1) : samePage;
 					const target = lastDoc.pages[targetPage];
 					const keepScroll = Boolean(previous && target && target.id === previous.id && targetPage === state.pageIndex
 						&& target.width === previous.width && target.height === previous.height);
-					await openDocument({ doc: lastDoc, openSeq, skipAutoFonts: true, pageIndex: targetPage, fitMode: state.fitMode, scale: state.scale,
-						keepPreview: true, clearSelection: false, selection: insertedIDs.length ? { index, ids: insertedIDs } : null,
-						previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+					const selection = insertedIDs.length ? { index, ids: insertedIDs } : null;
+					if (state.pageWindow?.nodes?.size > 0 && samePagesGeometry(originalDocument, lastDoc)) {
+						await refreshAllPagesInPlace(lastDoc, targetPage, openSeq, false, selection, { skipScroll: keepScroll });
+					} else {
+						openSeq = advanceDocumentSequence(true);
+						await openDocument({ doc: lastDoc, openSeq, skipAutoFonts: true, pageIndex: targetPage, fitMode: state.fitMode, scale: state.scale,
+							keepPreview: true, preserveThumbnails: true, clearSelection: false, selection,
+							previewScroll: keepScroll ? { scrollLeft, scrollTop } : null });
+					}
 				} else {
 					openSeq = advanceDocumentSequence(true);
 					await refreshEditorPage(lastDoc, index, openSeq);
@@ -9829,6 +10035,7 @@ function syncActiveCompatibility() {
 		if (tab.closed || openSeq !== tabState.openSeq) return;
 		if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
 		if (!tabState.doc) return;
+		const prevDoc = tabState.doc;
 		if (result?.reloaded && result.doc) tabState.doc = normalizeDocument(result.doc);
 		if (!isForegroundDocument(tab)) {
 			tab.compatibilityPending = true;
@@ -9839,17 +10046,33 @@ function syncActiveCompatibility() {
 			return;
 		}
 		if (tabState.pageWindow) pageView.syncCurrentPageFromScroll();
-		await openDocument({
-			doc: tabState.doc,
-			pageIndex: tabState.pageIndex,
-			fitMode: tabState.fitMode,
-			scale: tabState.scale,
-			skipAutoFonts: true,
-			keepPreview: Boolean(tabState.editorInfo),
-			previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
-			keepSearch: true,
-			restoreTab: true,
-		});
+		if (tabState.pageWindow?.nodes?.size > 0 && samePagesGeometry(prevDoc, tabState.doc)) {
+			const refreshSeq = advanceDocumentSequence(true);
+			const needsPageSource = !nativeHost && !tabState.editorInfo && !tabState.doc.encryption?.encrypted && Boolean(tabState.ofdBytes);
+			if (needsPageSource) {
+				const pageFonts = await fontManager.sessionFiles(true);
+				if (refreshSeq !== tabState.openSeq || !isForegroundDocument(tab)) return;
+				tab.worker.configurePages?.({
+					file: tabState.ofdBytes, fonts: pageFonts, external: Boolean(tabState.sourceFormat), fontNames: tabState.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: tabState.renderAnnotations, document: tabState.doc.documentIndex, version: tabState.doc.documentVersion, compatibility: compatibilityPayload(), pageLayout: tabState.pageLayout
+				});
+			}
+			await refreshAllPagesInPlace(tabState.doc, tabState.pageIndex, refreshSeq, false, null, {
+				previousDoc: prevDoc, skipScroll: true, keepSearch: true, reuseDetails: !result?.reloaded,
+			});
+		} else {
+			await openDocument({
+				doc: tabState.doc,
+				pageIndex: tabState.pageIndex,
+				fitMode: tabState.fitMode,
+				scale: tabState.scale,
+				skipAutoFonts: true,
+				keepPreview: true,
+				preserveThumbnails: true,
+				previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
+				keepSearch: true,
+				restoreTab: true,
+			});
+		}
 		if (tab.print?.context) tab.print.reload(tabState.doc ? { pageCount: tabState.doc.pageCount, permissions: tabState.doc.permissions } : null);
 	}).catch(error => reportAppearanceError(error, "compatibility"));
 }
@@ -11060,7 +11283,7 @@ async function applySilentAutoFontChange(tab, openSeq) {
 		try {
 			const page = await pageView.loadPageData(idx, { openSeq, priority: 3, refresh: true, view: true });
 			if (openSeq !== state.openSeq || !isForegroundDocument(tab) || state.editing || !page) return;
-			pageView.mountPageSVG(idx, page, openSeq);
+			pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
 			if (state.thumbnailWindow?.nodes.has(idx)) pageView.queueThumbPresentation(idx, openSeq);
 		} catch {}
 	}));
@@ -11300,7 +11523,7 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 	const state = tab.state;
 	state.fontRenderPending = false;
 	if (state.pageWindow) pageView.syncCurrentPageFromScroll();
-	const canRefreshInPlace = Boolean(!state.editing && state.doc && state.pageWindow && state.pageWindow.nodes.size > 0 && state.ready && !state.wasmExited);
+	const canRefreshInPlace = Boolean(state.doc && state.pageWindow && state.pageWindow.nodes.size > 0 && state.ready && !state.wasmExited);
 	if (!canRefreshInPlace) {
 		await openDocument({
 			pageIndex: state.pageIndex,
@@ -11309,7 +11532,8 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 			skipAutoFonts: true,
 			reuseSession: true,
 			fontsChanged,
-			keepPreview: Boolean(state.editorInfo),
+			keepPreview: true,
+			preserveThumbnails: true,
 			previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
 		});
 		return;
@@ -11317,12 +11541,8 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 	const openSeq = advanceDocumentSequence(true);
 	const ownsLoading = tab.loadingSeq !== openSeq;
 	if (ownsLoading) tab.loadingSeq = openSeq;
-	const viewport = el.viewerPanel.getBoundingClientRect();
-	const visibleSet = new Set([state.pageIndex]);
-	for (const index of state.visiblePages) {
-		const bounds = pageView.pageShell(index)?.getBoundingClientRect();
-		if (bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom) visibleSet.add(index);
-	}
+	const visibleIndices = collectVisibleRefreshIndices(state.pageIndex, state.doc.pageCount);
+	const visibleSet = new Set(visibleIndices);
 	setBusy(true);
 	let deferredRelease = false;
 	try {
@@ -11342,7 +11562,8 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 					scale: state.scale,
 					skipAutoFonts: true,
 					reuseSession: true,
-					keepPreview: Boolean(state.editorInfo),
+					keepPreview: true,
+					preserveThumbnails: true,
 					previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
 				});
 				return;
@@ -11355,32 +11576,30 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 			file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: state.doc.documentIndex, version: state.doc.documentVersion, compatibility: compatibilityPayload()
 		} : null);
 		pageView.resetPageLoading();
-		clearTabPageCaches(state, { releaseResources: false });
+		for (const idx of visibleSet) pageView.cancelPageTasks(idx);
+		pageView.invalidatePagesForFontChange(visibleSet);
 		deferredRelease = true;
-		for (const [idx, shell] of state.pageWindow.nodes) {
-			if (!visibleSet.has(idx) && shell.classList.contains("rendered")) pageView.unmountPage(idx);
-		}
-		if (state.thumbnailWindow) {
-			for (const button of state.thumbnailWindow.nodes.values()) {
-				const paper = button.querySelector(".thumb-paper");
-				if (paper) delete paper.dataset.renderKey;
-			}
-		}
 		let firstError = null;
-		await Promise.all([...visibleSet].map(async index => {
-			try {
-				const page = await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
-				if (openSeq !== state.openSeq || !isForegroundDocument(tab) || !page) return;
-				pageView.mountPageSVG(index, page, openSeq);
-				if (state.thumbnailWindow?.nodes.has(index)) pageView.updateThumbnail(index, openSeq);
-			} catch (err) {
-				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		const loaded = await Promise.all(visibleIndices.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true }).then(
+			page => ({ index, page, err: null }),
+			err => ({ index, page: null, err })
+		)));
+		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		for (const { index, page, err } of loaded) {
+			if (err) {
 				pageView.unmountPage(index);
 				pageView.markFlowPageError(index, err);
 				firstError ||= err;
+			} else if (page) {
+				pageView.mountPageSVG(index, page, openSeq, null, { patch: true });
+				if (state.thumbnailWindow?.nodes.has(index)) pageView.queueThumbPresentation(index, openSeq);
 			}
-		}));
-		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
+		}
+		if (pageView.thumbnailsVisible()) {
+			for (const index of state.visibleThumbnails) {
+				if (!visibleSet.has(index)) pageView.renderThumbnail(index, openSeq);
+			}
+		}
 		if (firstError) showError(firstError, false);
 		else setStatus(pageStatus(state.pageIndex, state.doc.pageCount));
 		renderMeta(true);
@@ -11410,7 +11629,7 @@ async function toggleAnnotations() {
 	}
 	const tab = documentTab(), state = tab.state;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
-	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy")) return;
+	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy") || tab.displaySwitching) return;
 	const previous = state.renderAnnotations;
 	state.renderAnnotations = !state.renderAnnotations;
 	updateAnnotationButton();
@@ -11418,7 +11637,7 @@ async function toggleAnnotations() {
 		return;
 	}
 	try {
-		await refreshPageDisplay();
+		await refreshPageDisplay(pageView.scaleAnchor(0), undefined, { configure: true });
 	} catch (err) {
 		state.renderAnnotations = previous;
 		if (isForegroundDocument(tab)) {
@@ -11436,18 +11655,60 @@ function updateDisplayControls() {
 	updateDPIControl();
 }
 
-async function refreshPageDisplay(anchor = pageView.scaleAnchor(0), openSeq) {
+async function refreshPageDisplay(anchor = pageView.scaleAnchor(0), openSeq, options = {}) {
+	const tab = documentTab();
 	const selection = state.editing ? { index: canvasEditor.selected?.index ?? state.pageIndex, ids: canvasEditor.items().map(item => item.id).filter(id => typeof id === "string") } : null;
+	if (state.doc && state.pageWindow?.nodes?.size > 0 && state.ready && !state.wasmExited) {
+		const seq = openSeq || advanceDocumentSequence(true);
+		if (seq !== state.openSeq) return;
+		const ownsDisplay = !tab.displaySwitching;
+		tab.displaySwitching = true;
+		try {
+			let nextDoc = state.doc;
+			if (options.configure) {
+				nextDoc = normalizeDocument(await callTabWASM(tab, "ofdgoConfigure", null, state.renderAnnotations));
+				if (seq !== state.openSeq || !isForegroundDocument(tab)) return;
+				const needsPageSource = !nativeHost && !state.editorInfo && !nextDoc.encryption?.encrypted && Boolean(state.ofdBytes);
+				if (needsPageSource) {
+					const pageFonts = await fontManager.sessionFiles(true);
+					if (seq !== state.openSeq || !isForegroundDocument(tab)) return;
+					tab.worker.configurePages?.({
+						file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: nextDoc.documentIndex, version: nextDoc.documentVersion, compatibility: compatibilityPayload(), pageLayout: state.pageLayout
+					});
+				}
+				if (!samePagesGeometry(state.doc, nextDoc)) {
+					await openDocument({
+						doc: nextDoc, pageIndex: state.pageIndex, fitMode: state.fitMode, scale: state.scale,
+						skipAutoFonts: true, keepPreview: true, preserveThumbnails: true, keepSearch: true,
+						previewAnchor: anchor, selection, openSeq: seq, throwError: true,
+					});
+					return;
+				}
+			}
+			syncThumbnailEditingState();
+			if (anchor) {
+				pageView.invalidateViewportMetrics(state.pageWindow);
+				pageView.applyFit(false);
+				pageView.restoreScaleAnchor(anchor);
+			}
+			await refreshAllPagesInPlace(nextDoc, state.pageIndex, seq, false, selection, {
+				skipScroll: true, throwError: true, keepSearch: true, reuseDetails: !options.configure,
+			});
+			return;
+		} finally {
+			if (ownsDisplay) tab.displaySwitching = false;
+		}
+	}
 	await openDocument({
 		pageIndex: state.pageIndex, fitMode: state.fitMode, scale: state.scale,
-		skipAutoFonts: true, reuseSession: true, keepPreview: true, keepSearch: true,
+		skipAutoFonts: true, reuseSession: true, keepPreview: true, preserveThumbnails: true, keepSearch: true,
 		previewAnchor: anchor, selection, openSeq, throwError: true,
 	});
 }
 
 async function changeDisplayMode(mode = state.renderMode) {
 	const tab = documentTab(), state = tab.state;
-	if (document.body.hasAttribute("data-busy")) {
+	if (document.body.hasAttribute("data-busy") || tab.displaySwitching) {
 		el.imageDPI.value = String(state.renderDPI);
 		updateDPIControl();
 		return;
@@ -11459,7 +11720,7 @@ async function changeDisplayMode(mode = state.renderMode) {
 		}
 		return;
 	}
-	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy")) return;
+	if (!isForegroundDocument(tab) || document.body.hasAttribute("data-busy") || tab.displaySwitching) return;
 	if (state.editing) mode = state.renderMode;
 	const dpi = currentImageDPI();
 	if (state.renderDPI === dpi && state.renderMode === mode) return;
@@ -11792,15 +12053,23 @@ async function openDocument(options = {}) {
 	if (openSeq === state.openSeq && isForegroundDocument(tab)) el.pageFrame.style.visibility = "";
 	const previewPosition = options.previewScroll && state.pageWindow ? pageView.pageWindowAnchor(state.pageWindow) : null;
 	const viewport = options.keepPreview ? el.viewerPanel.getBoundingClientRect() : null;
-	const previewIDs = viewport ? [...state.visiblePages].filter((index) => {
-		const bounds = pageView.pageShell(index)?.getBoundingClientRect();
-		return bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom;
-	}).map((index) => state.doc.pages[index].id) : [];
+	const previewIndexSet = new Set();
+	if (viewport && state.doc?.pages) {
+		const checkVisible = index => {
+			if (previewIndexSet.has(index) || !state.doc.pages[index]) return;
+			const bounds = pageView.pageShell(index)?.getBoundingClientRect();
+			if (bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom) previewIndexSet.add(index);
+		};
+		if (state.pageWindow) {
+			for (const index of state.pageWindow.nodes.keys()) checkVisible(index);
+		}
+		for (const index of state.visiblePages) checkVisible(index);
+	}
+	const previewIDs = [...previewIndexSet].map(index => state.doc.pages[index].id);
 	let thumbnailPreviews = null;
 	let preservedPages = null;
 	if (options.preserveThumbnails) {
 		thumbnailPreviews = new Map();
-		const activePageID = state.doc?.pages?.[state.pageIndex]?.id;
 		const nextDoc = options.doc || null;
 		const changedIDSet = new Set();
 		if (nextDoc && !nextDoc.changes?.all && Array.isArray(nextDoc.changes?.pages)) {
@@ -11815,7 +12084,7 @@ async function openDocument(options = {}) {
 		}
 		for (const page of state.pageCache.values()) {
 			if (!page?.id || changedIDSet.has(page.id)) continue;
-			if (page.id !== activePageID) thumbnailPreviews.set(page.id, page);
+			thumbnailPreviews.set(page.id, page);
 			if (canPreserveFullPages) {
 				preservedPages ??= new Map();
 				preservedPages.set(page.id, page);
@@ -11859,6 +12128,7 @@ async function openDocument(options = {}) {
 		options.keepPreview ? setBusy(true) : setBusy(true, "正在打开文档", 20, STATUS.opening);
 	}
 	let details;
+	let transitionThumbs = null;
 	try {
 		if (!options.keepPreview && !fastRestore) {
 			setProgress("正在解析文档", 52);
@@ -11962,6 +12232,8 @@ async function openDocument(options = {}) {
 			await openDocument({
 				pageIndex, fitMode: state.fitMode, scale: state.scale, resetScroll: options.resetScroll,
 				keepSearch: options.keepSearch, restoreTab: options.restoreTab, skipAutoFonts: true,
+				keepPreview: options.keepPreview, preserveThumbnails: options.preserveThumbnails,
+				previewScroll: options.previewScroll, previewAnchor: options.previewAnchor,
 				openSeq, reuseSession: true, fontsChanged: true, activateActions: options.activateActions, preferredNavTab,
 			});
 			return;
@@ -12020,6 +12292,7 @@ async function openDocument(options = {}) {
 		if (options.clearSelection) options.resetEditor === false ? canvasEditor.clearSelection() : canvasEditor.clear();
 		canvasEditor.clearPages(options.resetEditor === false);
 		if (options.selection) canvasEditor.pendingSelection = options.selection;
+		if (options.keepPreview) transitionThumbs = pageView.captureThumbnailNodes();
 		pageView.resetPageFlow(options.keepPreview || options.keepCache, { keepDetached: Boolean(options.restoreTab && options.keepCache) });
 		if (!options.keepPreview && !fastRestore && pageCount > 0) {
 			pageView.loadPageData(pageIndex, { openSeq, priority: 0, view: true }).catch(() => {});
@@ -12068,13 +12341,12 @@ async function openDocument(options = {}) {
 		}
 		const pairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(pageIndex) : -1;
 		if (options.keepPreview) {
-			pageView.mountCachedPages(openSeq, pageIndex, pairIdx);
+			pageView.mountCachedPages(openSeq, pageIndex, pairIdx, { syncImages: true });
 			if (openSeq !== state.openSeq) return;
 			if (previewErrors?.size) {
 				for (const [index, err] of previewErrors) pageView.markFlowPageError(index, err);
 				showError(previewErrors.values().next().value, false);
 			}
-			pageView.releasePageResources();
 		} else if (fastRestore && state.pageWindow) {
 			const primaryPromises = [];
 			for (const index of state.pageWindow.nodes.keys()) {
@@ -12121,7 +12393,10 @@ async function openDocument(options = {}) {
 		if (deferDetailsForAI) tab.aiBatch.detailsChanged = true;
 		const skipDetails = deferDetailsForAI || Boolean(options.restoreTab && !options.fontsChanged && state.doc?.signaturesChecked && !state.doc.detailsPending && (state.sourceComplete || !state.sourceFormat) && !state.doc.pendingSource);
 		if (options.keepPreview) {
-			pageView.renderPageList();
+			const pendingThumbs = transitionThumbs;
+			transitionThumbs = null;
+			pageView.renderPageList(pendingThumbs);
+			pageView.releasePageResources();
 			renderOutlines(false);
 			if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
 			if (options.restoreTab) renderMeta(true);
@@ -12172,6 +12447,10 @@ async function openDocument(options = {}) {
 		}
 		showError(err, true);
 	} finally {
+		if (transitionThumbs) {
+			pageView.discardCapturedThumbnails(transitionThumbs);
+			transitionThumbs = null;
+		}
 		if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
 		if (openSeq === state.openSeq && isForegroundDocument(tab)) el.pageFrame.style.visibility = "";
 		if (!options.silentBusy && (openSeq === state.openSeq || !isForegroundDocument(tab))) setBusy(false, "", 0, "", tab);
@@ -22230,13 +22509,14 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 
 function beginAIBatch(tab) {
 	if (!tab || tab.closed) return;
-	tab.aiBatch = { active: true, dirtyPages: new Set(), initialDoc: null, lastDoc: null, clearSelection: false, detailsChanged: false, appended: false, prevCount: 0, targetPage: -1, openSeq: tab.state.openSeq };
+	tab.aiBatch = { active: true, dirtyPages: new Set(), allDirty: false, initialDoc: null, lastDoc: null, clearSelection: false, detailsChanged: false, appended: false, prevCount: 0, targetPage: -1 };
 }
 
 async function flushAIBatch(tab, end = false) {
 	const batch = tab?.aiBatch;
 	if (!batch) return;
 	const pages = [...batch.dirtyPages];
+	const allDirty = batch.allDirty;
 	const initialDoc = batch.initialDoc;
 	const doc = batch.lastDoc;
 	const clearSel = batch.clearSelection;
@@ -22244,8 +22524,8 @@ async function flushAIBatch(tab, end = false) {
 	const appended = batch.appended;
 	const prevCount = batch.prevCount;
 	const targetPage = batch.targetPage;
-	const openSeq = batch.openSeq;
 	batch.dirtyPages.clear();
+	batch.allDirty = false;
 	batch.initialDoc = null;
 	batch.lastDoc = null;
 	batch.clearSelection = false;
@@ -22257,7 +22537,7 @@ async function flushAIBatch(tab, end = false) {
 		tab.aiBatch = null;
 	}
 	if (!tab || tab.closed) return;
-	if (!doc || !pages.length) {
+	if (!doc || (!pages.length && !allDirty)) {
 		if (doc && initialDoc && isForegroundDocument(tab) && JSON.stringify(doc.outlines) !== JSON.stringify(initialDoc.outlines)) {
 			renderOutlines(false);
 		}
@@ -22267,12 +22547,13 @@ async function flushAIBatch(tab, end = false) {
 		return;
 	}
 	batch.detailsChanged = false;
-	if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) {
-		let currentOpenSeq = openSeq;
+	if (isForegroundDocument(tab) && tab.state.doc === doc) {
+		let currentOpenSeq = tab.state.openSeq;
+		const pageIdx = targetPage >= 0 ? Math.min(targetPage, Math.max(0, doc.pageCount - 1)) : Math.min(tab.state.pageIndex, Math.max(0, doc.pageCount - 1));
 		if (appended) {
-			const pageIdx = targetPage >= 0 ? Math.min(targetPage, Math.max(0, doc.pageCount - 1)) : Math.min(tab.state.pageIndex, Math.max(0, doc.pageCount - 1));
+			const appendedPages = allDirty ? Array.from({ length: doc.pageCount }, (_, i) => i) : pages;
 			if (tab.state.pageWindow) {
-				await refreshAppendedPages(doc, prevCount, pages, pageIdx, openSeq, clearSel, null, true, initialDoc);
+				await refreshAppendedPages(doc, prevCount, appendedPages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc);
 			} else {
 				currentOpenSeq = advanceDocumentSequence(true);
 				await openDocument({
@@ -22280,20 +22561,31 @@ async function flushAIBatch(tab, end = false) {
 					keepPreview: true, preserveThumbnails: true, silentBusy: true, clearSelection: clearSel, selection: null,
 				});
 			}
-		} else if (pages.length === 1 && pageView.pageShell(pages[0])) {
-			await refreshEditorPage(doc, pages[0], openSeq, clearSel, { inPlace: true, previousDoc: initialDoc });
+		} else if (allDirty && tab.state.pageWindow?.nodes?.size > 0) {
+			await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc, deferDetails: !end });
+		} else if (!allDirty && pages.length === 1 && pageView.pageShell(pages[0])) {
+			await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc });
+		} else if (!allDirty) {
+			await refreshChangedPages(doc, pages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc);
 		} else {
-			const pageIdx = targetPage >= 0 ? Math.min(targetPage, Math.max(0, doc.pageCount - 1)) : Math.min(tab.state.pageIndex, Math.max(0, doc.pageCount - 1));
-			await refreshChangedPages(doc, pages, pageIdx, openSeq, clearSel, null, true, initialDoc);
+			currentOpenSeq = advanceDocumentSequence(true);
+			await openDocument({
+				doc, openSeq: currentOpenSeq, skipAutoFonts: true, pageIndex: pageIdx, fitMode: tab.state.fitMode, scale: tab.state.scale,
+				keepPreview: true, preserveThumbnails: true, silentBusy: true, clearSelection: clearSel, selection: null,
+			});
 		}
 		if (isForegroundDocument(tab) && currentOpenSeq === tab.state.openSeq && el.annotationsTab.getAttribute("data-selected") === "true") {
 			await loadAnnotationSummary();
 		}
 	} else if (!tab.closed) {
-		for (const idx of pages) {
-			tab.state.pageCache.delete(idx);
-			tab.state.thumbCache.delete(idx);
-			tab.state.detachedPages.delete(idx);
+		if (allDirty) {
+			clearTabPageCaches(tab.state);
+		} else {
+			for (const idx of pages) {
+				tab.state.pageCache.delete(idx);
+				tab.state.thumbCache.delete(idx);
+				tab.state.detachedPages.delete(idx);
+			}
 		}
 		await refreshDocumentTab(tab);
 	}

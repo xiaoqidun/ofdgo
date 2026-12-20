@@ -125,21 +125,22 @@ var (
 	}
 )
 
-// svgCompactEMCacheKey 区分跨渲染器共享的紧凑预序列化SVG整数EM字形缓存
-type svgCompactEMCacheKey struct{}
+// svgCompactGlyphCacheKey 区分跨渲染器共享的紧凑预序列化毫米级SVG字形缓存
+type svgCompactGlyphCacheKey struct{}
 
-// svgCompactEMGlyphKey 按字体内容摘要与字形编号索引预序列化整数EM路径
-type svgCompactEMGlyphKey struct {
-	digest [32]byte
-	glyph  uint16
+// svgCompactGlyphKey 按字体内容摘要、字形编号、精度与缩放矩阵索引预序列化毫米级字形路径
+type svgCompactGlyphKey struct {
+	digest     [32]byte
+	glyph      uint16
+	prec       uint8
+	a, b, c, d uint64
 }
 
-// svgCompactEMGlyphEntry 保存预序列化整数EM路径字节与单位EM包围盒，绕过80字节GeometrySegment膨胀
-type svgCompactEMGlyphEntry struct {
-	d       string
-	emScale float64
-	fbox    Box
-	valid   bool
+// svgCompactGlyphEntry 保存预序列化毫米级字形路径与包围盒，绕过GeometrySegment膨胀且无需极小scale分组
+type svgCompactGlyphEntry struct {
+	d     string
+	fbox  Box
+	valid bool
 }
 
 // svgGlyphFragmentDef 保存模板或签章SVG片段中可被主页面去重复用的字形路径定义
@@ -156,14 +157,17 @@ type svgClipHashKey struct {
 	evenOdd bool
 }
 
-// svgIntegerEMBuilder 直接将Outliner.Path输出的字体坐标按整数EM格点量化并记录包围盒，跳过GeometrySegment构造
-type svgIntegerEMBuilder struct {
+// svgDirectGlyphBuilder 直接将Outliner.Path输出的字形坐标线性缩放并量化为毫米级定点指令，跳过GeometrySegment构造
+type svgDirectGlyphBuilder struct {
 	ops      []svgQuantOp
-	minX     int64
-	minY     int64
-	maxX     int64
-	maxY     int64
+	m        Matrix
+	fscale   float64
+	minX     float64
+	minY     float64
+	maxX     float64
+	maxY     float64
 	hasPoint bool
+	open     bool
 	invalid  bool
 }
 
@@ -212,19 +216,18 @@ type svgEmbeddedImageDefKey struct {
 	height int
 }
 
-// svgEMGlyphKey 按页内字体序号、字形编号与伪粗体标志去重整数EM空间字形轮廓，支持跨字号复用
+// svgEMGlyphKey 按页内字体序号、字形编号与伪粗体标志索引预扫字形频次
 type svgEMGlyphKey struct {
 	fontID  uint32
 	glyphID uint16
 	flags   uint8
 }
 
-// svgEMGlyphDef 记录已定义进defs的整数EM字形标识、缩放倍率与单位EM包围盒
-type svgEMGlyphDef struct {
-	defID   string
-	emScale float64
-	fbox    Box
-	valid   bool
+// svgDirectGlyphDef 记录已定义进defs的毫米级直出字形标识与包围盒
+type svgDirectGlyphDef struct {
+	defID string
+	fbox  Box
+	valid bool
 }
 
 // svgGlyphDefKey 按页内字体序号、字形编号、字号、伪粗斜标志及线性矩阵(a,b,c,d)去重高频长轮廓字形
@@ -479,8 +482,7 @@ type svgPageVisitor struct {
 	prescanText           map[svgPrescanTextKey]svgPrescanTextEntry
 	prescanGlyphIDs       []uint16
 	prescanCodeLens       []int
-	emGlyphSeen           map[svgEMGlyphKey]uint8
-	emGlyphDefs           map[svgEMGlyphKey]svgEMGlyphDef
+	directGlyphDefs       map[svgGlyphDefKey]svgDirectGlyphDef
 	glyphSeen             map[svgGlyphDefKey]uint8
 	glyphDefs             map[svgGlyphDefKey]string
 	glyphBodies           map[svgGlyphDefKey]svgCachedGlyphBody
@@ -520,7 +522,7 @@ type svgPageVisitor struct {
 	emPaths               []GeometryPath
 	glyphScratch          []GeometrySegment
 	glyphOutlineBuf       svgGlyphOutlineBuilder
-	emIntBuilder          svgIntegerEMBuilder
+	directGlyphBuilder    svgDirectGlyphBuilder
 	trEntryBuf            []textGlyphTransformEntry
 	trGlyphBuf            []textGlyph
 	textDepth             int
@@ -544,19 +546,6 @@ type svgPageVisitor struct {
 	styleGroupClip        string
 	styleGroupFill        color.RGBA
 	styleGroupHasFill     bool
-	styleGroupTransform   []byte
-	emLastValid           bool
-	emLastMatrix          Matrix
-	emLastOutM            Matrix
-	emLastInvM            Matrix
-	emLastTF              []byte
-	emRowActive           bool
-	emRowOriginX          float64
-	emRowOriginY          float64
-	emRowMatrix           Matrix
-	emRowClip             string
-	emRowFill             color.RGBA
-	emRowTF               []byte
 	pattern               bool
 	patternReferences     map[*Pattern]bool
 	patternPage           *Matrix
@@ -660,134 +649,125 @@ func init() {
 	}
 }
 
-// reset 重置整数EM路径收集器状态以复用底层切片
-func (b *svgIntegerEMBuilder) reset() {
+// reset 重置直出字形路径收集器并配置线性缩放矩阵与定点倍率
+// 入参: m 字体EM至页面毫米的线性矩阵, fscale 毫米坐标定点缩放倍率
+func (b *svgDirectGlyphBuilder) reset(m Matrix, fscale float64) {
 	b.ops = b.ops[:0]
+	b.m = m
+	b.fscale = fscale
 	b.minX, b.minY, b.maxX, b.maxY = 0, 0, 0, 0
 	b.hasPoint = false
+	b.open = false
 	b.invalid = false
 }
 
-// quant 将单个EM坐标校验并量化为精确整数格点
-// 入参: v 坐标值
-// 返回: int64 整数格点坐标, bool 是否精确落点
-func (b *svgIntegerEMBuilder) quant(v float64) (int64, bool) {
-	if !finite(v) || math.Abs(v) > 1e9 {
+// transform 将字体坐标系点翻转Y轴后线性映射为页面毫米定点坐标并更新包围盒
+// 入参: x 字体横坐标, y 字体纵坐标
+// 返回: int64 量化横坐标, int64 量化纵坐标, bool 是否有效
+func (b *svgDirectGlyphBuilder) transform(x, y float64) (int64, int64, bool) {
+	px := b.m.a*x - b.m.c*y
+	py := b.m.b*x - b.m.d*y
+	sx, sy := px*b.fscale, py*b.fscale
+	if !finite(sx) || !finite(sy) || math.Abs(sx) > 1e14 || math.Abs(sy) > 1e14 {
 		b.invalid = true
-		return 0, false
+		return 0, 0, false
 	}
-	r := math.Round(v)
-	if math.Abs(v-r) > 2e-3 {
-		b.invalid = true
-		return 0, false
-	}
-	return int64(r), true
-}
-
-// addBox 更新整数EM坐标包围盒
-// 入参: x 横坐标, y 纵坐标
-func (b *svgIntegerEMBuilder) addBox(x, y int64) {
 	if !b.hasPoint {
-		b.minX, b.maxX = x, x
-		b.minY, b.maxY = y, y
+		b.minX, b.maxX = px, px
+		b.minY, b.maxY = py, py
 		b.hasPoint = true
-		return
+	} else {
+		if px < b.minX {
+			b.minX = px
+		}
+		if px > b.maxX {
+			b.maxX = px
+		}
+		if py < b.minY {
+			b.minY = py
+		}
+		if py > b.maxY {
+			b.maxY = py
+		}
 	}
-	if x < b.minX {
-		b.minX = x
-	}
-	if x > b.maxX {
-		b.maxX = x
-	}
-	if y < b.minY {
-		b.minY = y
-	}
-	if y > b.maxY {
-		b.maxY = y
-	}
+	return int64(math.Round(sx)), int64(math.Round(sy)), true
 }
 
-// MoveTo 记录整数EM移动命令并翻转Y轴以匹配SVG页面坐标方向
-// 入参: x 横坐标, y 纵坐标
-func (b *svgIntegerEMBuilder) MoveTo(x, y float64) {
+// MoveTo 记录毫米级字形移动命令
+// 入参: x 字体横坐标, y 字体纵坐标
+func (b *svgDirectGlyphBuilder) MoveTo(x, y float64) {
 	if b.invalid {
 		return
 	}
-	qx, ok1 := b.quant(x)
-	qy, ok2 := b.quant(-y)
-	if !ok1 || !ok2 {
+	if b.open {
+		b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
+	}
+	qx, qy, ok := b.transform(x, y)
+	if !ok {
 		return
 	}
-	b.addBox(qx, qy)
 	b.ops = append(b.ops, svgQuantOp{verb: GeometryMove, x: qx, y: qy})
+	b.open = true
 }
 
-// LineTo 记录整数EM直线命令
-// 入参: x 横坐标, y 纵坐标
-func (b *svgIntegerEMBuilder) LineTo(x, y float64) {
+// LineTo 记录毫米级字形直线命令
+// 入参: x 字体横坐标, y 字体纵坐标
+func (b *svgDirectGlyphBuilder) LineTo(x, y float64) {
 	if b.invalid {
 		return
 	}
-	qx, ok1 := b.quant(x)
-	qy, ok2 := b.quant(-y)
+	qx, qy, ok := b.transform(x, y)
+	if !ok {
+		return
+	}
+	b.ops = append(b.ops, svgQuantOp{verb: GeometryLine, x: qx, y: qy})
+	b.open = true
+}
+
+// QuadTo 记录毫米级字形二次贝塞尔曲线命令
+// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
+func (b *svgDirectGlyphBuilder) QuadTo(cx, cy, x, y float64) {
+	if b.invalid {
+		return
+	}
+	c1x, c1y, ok1 := b.transform(cx, cy)
+	qx, qy, ok2 := b.transform(x, y)
 	if !ok1 || !ok2 {
 		return
 	}
-	b.addBox(qx, qy)
-	b.ops = append(b.ops, svgQuantOp{verb: GeometryLine, x: qx, y: qy})
-}
-
-// QuadTo 记录整数EM二次贝塞尔曲线命令
-// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
-func (b *svgIntegerEMBuilder) QuadTo(cx, cy, x, y float64) {
-	if b.invalid {
-		return
-	}
-	c1x, ok1 := b.quant(cx)
-	c1y, ok2 := b.quant(-cy)
-	qx, ok3 := b.quant(x)
-	qy, ok4 := b.quant(-y)
-	if !ok1 || !ok2 || !ok3 || !ok4 {
-		return
-	}
-	b.addBox(c1x, c1y)
-	b.addBox(qx, qy)
 	b.ops = append(b.ops, svgQuantOp{verb: GeometryQuad, c1x: c1x, c1y: c1y, x: qx, y: qy})
+	b.open = true
 }
 
-// CubeTo 记录整数EM三次贝塞尔曲线命令
+// CubeTo 记录毫米级字形三次贝塞尔曲线命令
 // 入参: ax 第一控制点X, ay 第一控制点Y, bx 第二控制点X, by 第二控制点Y, x 终点X, y 终点Y
-func (b *svgIntegerEMBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
+func (b *svgDirectGlyphBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
 	if b.invalid {
 		return
 	}
-	c1x, ok1 := b.quant(ax)
-	c1y, ok2 := b.quant(-ay)
-	c2x, ok3 := b.quant(bx)
-	c2y, ok4 := b.quant(-by)
-	qx, ok5 := b.quant(x)
-	qy, ok6 := b.quant(-y)
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+	c1x, c1y, ok1 := b.transform(ax, ay)
+	c2x, c2y, ok2 := b.transform(bx, by)
+	qx, qy, ok3 := b.transform(x, y)
+	if !ok1 || !ok2 || !ok3 {
 		return
 	}
-	b.addBox(c1x, c1y)
-	b.addBox(c2x, c2y)
-	b.addBox(qx, qy)
 	b.ops = append(b.ops, svgQuantOp{verb: GeometryCubic, c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: qx, y: qy})
+	b.open = true
 }
 
-// Close 闭合当前整数EM子路径
-func (b *svgIntegerEMBuilder) Close() {
+// Close 闭合当前毫米级字形子路径
+func (b *svgDirectGlyphBuilder) Close() {
 	if b.invalid {
 		return
 	}
 	b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
+	b.open = false
 }
 
-// svgCompactEMGlyphs 获取派生渲染器共享的紧凑预序列化SVG整数EM字形缓存
-// 返回: *renderCache[svgCompactEMGlyphKey, svgCompactEMGlyphEntry] 共享字形缓存
-func (r *Renderer) svgCompactEMGlyphs() *renderCache[svgCompactEMGlyphKey, svgCompactEMGlyphEntry] {
-	return sharedBackendCache[svgCompactEMGlyphKey, svgCompactEMGlyphEntry](r, svgCompactEMCacheKey{}, 8<<20)
+// svgCompactGlyphs 获取派生渲染器共享的紧凑预序列化毫米级SVG字形缓存
+// 返回: *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] 共享字形缓存
+func (r *Renderer) svgCompactGlyphs() *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] {
+	return sharedBackendCache[svgCompactGlyphKey, svgCompactGlyphEntry](r, svgCompactGlyphCacheKey{}, 8<<20)
 }
 
 // memSliceFingerprint 计算只读内存切片长度与SHA-256内容摘要，避免复用缓冲碰撞串图
@@ -946,18 +926,11 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	} else {
 		v.prescanCodeLens = v.prescanCodeLens[:0]
 	}
-	if v.emGlyphSeen != nil {
-		if clearSVGMap(len(v.emGlyphSeen)) {
-			clear(v.emGlyphSeen)
+	if v.directGlyphDefs != nil {
+		if clearSVGMap(len(v.directGlyphDefs)) {
+			clear(v.directGlyphDefs)
 		} else {
-			v.emGlyphSeen = nil
-		}
-	}
-	if v.emGlyphDefs != nil {
-		if clearSVGMap(len(v.emGlyphDefs)) {
-			clear(v.emGlyphDefs)
-		} else {
-			v.emGlyphDefs = nil
+			v.directGlyphDefs = nil
 		}
 	}
 	if v.glyphSeen != nil {
@@ -1045,10 +1018,10 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	} else {
 		v.glyphOutlineBuf.path = v.glyphOutlineBuf.path[:0]
 	}
-	if cap(v.emIntBuilder.ops) > 4096 {
-		v.emIntBuilder.ops = nil
+	if cap(v.directGlyphBuilder.ops) > 4096 {
+		v.directGlyphBuilder.ops = nil
 	} else {
-		v.emIntBuilder.reset()
+		v.directGlyphBuilder.ops = v.directGlyphBuilder.ops[:0]
 	}
 	clear(v.trEntryBuf)
 	if cap(v.trEntryBuf) > 1024 {
@@ -1062,10 +1035,6 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	} else {
 		v.trGlyphBuf = v.trGlyphBuf[:0]
 	}
-	v.emRowActive = false
-	v.emRowClip = ""
-	v.emRowFill = color.RGBA{}
-	v.emRowTF = resetBytes(v.emRowTF)
 	clear(v.images)
 	v.images = nil
 	clear(v.exportObjects)
@@ -1108,20 +1077,6 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.styleGroupClip = ""
 	v.styleGroupFill = color.RGBA{}
 	v.styleGroupHasFill = false
-	if cap(v.styleGroupTransform) > 4096 {
-		v.styleGroupTransform = nil
-	} else {
-		v.styleGroupTransform = v.styleGroupTransform[:0]
-	}
-	v.emLastValid = false
-	v.emLastMatrix = Matrix{}
-	v.emLastOutM = Matrix{}
-	v.emLastInvM = Matrix{}
-	if cap(v.emLastTF) > 4096 {
-		v.emLastTF = nil
-	} else {
-		v.emLastTF = v.emLastTF[:0]
-	}
 	v.patternPageRelative = false
 	v.externalImages = false
 	v.hasObjects = false
@@ -4725,7 +4680,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 	sfntDirect, hasSFNTDirect := asSFNTFontMetrics(metrics)
 	upem := metrics.UnitsPerEm()
 	reentrant := v.textDepth > 0 || (shouldFill && fill.Kind == PaintPattern) || (shouldStroke && stroke.Kind == PaintPattern)
-	canDirectEM := useGlyphReuse && !bold && !needText && !reentrant && hasSFNTDirect && prepared.digest != ([32]byte{}) && upem >= 64 && upem <= 16384
+	canDirectGlyph := useGlyphReuse && !bold && !reentrant && hasSFNTDirect && prepared.digest != ([32]byte{}) && upem >= 64 && upem <= 16384
+	skipBatchEM := canDirectGlyph && !needText
 	var baseGlyphKey svgGlyphDefKey
 	var emGlyphFontID uint32
 	var emGlyphFlags uint8
@@ -4828,7 +4784,7 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 			}
 		}
 		var emPaths []GeometryPath
-		if !canDirectEM && (drawVisible || (needText && glyphBoundsProvider == nil)) {
+		if !skipBatchEM && (drawVisible || (needText && glyphBoundsProvider == nil)) {
 			if reentrant {
 				emPaths, err = v.preparedOutlinesEM(prepared, metrics, ids, nil, true)
 			} else {
@@ -4841,7 +4797,6 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 				return true, err
 			}
 		}
-		rowCandidate := emLinear.b == 0 && emLinear.c == 0 && code.DeltaY == "" && len(ids) >= 3
 		positioner := NewTextPositioner(code, object.ReadDirection)
 		for i, gid := range ids {
 			if i&63 == 0 && v.ctx != nil {
@@ -4851,11 +4806,12 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 			}
 			origin := positioner.Next()
 			x, y := matrix.Transform(origin.X, origin.Y)
-			allowRowGroup := rowCandidate && len(ids)-i >= 3
-			if canDirectEM {
+			if skipBatchEM {
 				if gid != 0 {
+					key := baseGlyphKey
+					key.glyphID = gid
 					emKey := svgEMGlyphKey{fontID: emGlyphFontID, glyphID: gid, flags: emGlyphFlags}
-					handled, directErr := v.writeReusableGlyphIntegerEMDirect(emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, allowRowGroup, fill.Color, &rc)
+					handled, directErr := v.writeReusableGlyphDirect(key, emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, fill.Color, &rc)
 					if directErr != nil {
 						return true, directErr
 					}
@@ -4871,17 +4827,6 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 					continue
 				}
 				emTransform := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d, e: x, f: y}
-				if gid != 0 && len(emPath) >= 10 {
-					key := baseGlyphKey
-					key.glyphID = gid
-					handled, reuseErr := v.writeReusableGlyphEMResolved(key, emPath, emLinear, x, y, fill.Color, &rc)
-					if reuseErr != nil {
-						return true, reuseErr
-					}
-					if handled {
-						continue
-					}
-				}
 				qOps, box, fbox, ops, compactOK := svgInspectTransformedGeomPath(emPath, emTransform, fscale, v.qOps)
 				v.qOps = qOps
 				var effClip *GeometryPath
@@ -5033,27 +4978,26 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 						}
 					}
 				}
-				if useGlyphReuse && gid != 0 {
-					if !bold && len(emPath) >= 4 {
-						emKey := svgEMGlyphKey{fontID: emGlyphFontID, glyphID: gid, flags: emGlyphFlags}
-						handled, err := v.writeReusableGlyphIntegerEMRow(emKey, emPath, upem, emLinear, x, y, allowRowGroup, fill.Color, &rc)
-						if err != nil {
-							return true, err
-						}
-						if handled {
-							continue
-						}
+				if canDirectGlyph && gid != 0 {
+					key := baseGlyphKey
+					key.glyphID = gid
+					emKey := svgEMGlyphKey{fontID: emGlyphFontID, glyphID: gid, flags: emGlyphFlags}
+					handled, err := v.writeReusableGlyphDirect(key, emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, fill.Color, &rc)
+					if err != nil {
+						return true, err
 					}
-					if len(emPath) >= 10 {
-						key := baseGlyphKey
-						key.glyphID = gid
-						handled, err := v.writeReusableGlyphEMResolved(key, emPath, emLinear, x, y, fill.Color, &rc)
-						if err != nil {
-							return true, err
-						}
-						if handled {
-							continue
-						}
+					if handled {
+						continue
+					}
+				} else if useGlyphReuse && gid != 0 && len(emPath) >= 4 {
+					key := baseGlyphKey
+					key.glyphID = gid
+					handled, err := v.writeReusableGlyphEMResolved(key, emPath, emLinear, x, y, fill.Color, &rc)
+					if err != nil {
+						return true, err
+					}
+					if handled {
+						continue
 					}
 				}
 				var qOpsBuf []svgQuantOp
@@ -5461,215 +5405,15 @@ func (v *svgPageVisitor) prescanPageGlyphCounts(page *PageContent) {
 	}
 }
 
-// svgInspectIntegerEMPath 将单位EM轮廓放大至字体整数EM空间并验证所有坐标精确落在整数格点
-// 入参: path 单位EM字形轮廓, emScale EM放大倍率(upem或2*upem), dst 可复用量化指令切片
-// 返回: []svgQuantOp 整数EM指令切片, Box 单位EM包围盒, bool 是否满足整数EM无损条件
-func svgInspectIntegerEMPath(path GeometryPath, emScale float64, dst []svgQuantOp) ([]svgQuantOp, Box, bool) {
-	if len(path) == 0 || !finite(emScale) || emScale <= 0 {
-		return dst[:0], Box{}, false
-	}
-	qOps := dst[:0]
-	if cap(qOps) < len(path) {
-		qOps = make([]svgQuantOp, 0, len(path))
-	}
-	var minX, minY, maxX, maxY int64
-	hasPoint := false
-	quant := func(v float64) (int64, bool) {
-		scaled := v * emScale
-		if !finite(scaled) || math.Abs(scaled) > 1e9 {
-			return 0, false
-		}
-		r := math.Round(scaled)
-		if math.Abs(scaled-r) > 2e-3 {
-			return 0, false
-		}
-		return int64(r), true
-	}
-	addBox := func(x, y int64) {
-		if !hasPoint {
-			minX, maxX = x, x
-			minY, maxY = y, y
-			hasPoint = true
-			return
-		}
-		if x < minX {
-			minX = x
-		}
-		if x > maxX {
-			maxX = x
-		}
-		if y < minY {
-			minY = y
-		}
-		if y > maxY {
-			maxY = y
-		}
-	}
-	for _, seg := range path {
-		switch seg.Verb {
-		case GeometryMove, GeometryLine:
-			qx, ok1 := quant(seg.End.X)
-			qy, ok2 := quant(seg.End.Y)
-			if !ok1 || !ok2 {
-				return qOps[:0], Box{}, false
-			}
-			addBox(qx, qy)
-			qOps = append(qOps, svgQuantOp{verb: seg.Verb, x: qx, y: qy})
-		case GeometryQuad:
-			c1x, ok1 := quant(seg.Control1.X)
-			c1y, ok2 := quant(seg.Control1.Y)
-			qx, ok3 := quant(seg.End.X)
-			qy, ok4 := quant(seg.End.Y)
-			if !ok1 || !ok2 || !ok3 || !ok4 {
-				return qOps[:0], Box{}, false
-			}
-			addBox(c1x, c1y)
-			addBox(qx, qy)
-			qOps = append(qOps, svgQuantOp{verb: GeometryQuad, c1x: c1x, c1y: c1y, x: qx, y: qy})
-		case GeometryCubic:
-			c1x, ok1 := quant(seg.Control1.X)
-			c1y, ok2 := quant(seg.Control1.Y)
-			c2x, ok3 := quant(seg.Control2.X)
-			c2y, ok4 := quant(seg.Control2.Y)
-			qx, ok5 := quant(seg.End.X)
-			qy, ok6 := quant(seg.End.Y)
-			if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
-				return qOps[:0], Box{}, false
-			}
-			addBox(c1x, c1y)
-			addBox(c2x, c2y)
-			addBox(qx, qy)
-			qOps = append(qOps, svgQuantOp{verb: GeometryCubic, c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: qx, y: qy})
-		case GeometryClose:
-			qOps = append(qOps, svgQuantOp{verb: GeometryClose})
-		default:
-			return qOps[:0], Box{}, false
-		}
-	}
-	if !hasPoint {
-		return qOps[:0], Box{}, false
-	}
-	inv := 1 / emScale
-	fbox := Box{
-		X: float64(minX) * inv,
-		Y: float64(minY) * inv,
-		W: float64(maxX-minX) * inv,
-		H: float64(maxY-minY) * inv,
-	}
-	return qOps, fbox, true
-}
-
-// appendSVGShortFloatParsed 追加紧凑有效数字浮点数并返回序列化后对应的精确浮点值
-// 入参: buf 目标缓冲, v 有限浮点数, prec 有效数字位数
-// 返回: []byte 追加后的字节切片, float64 格式化结果解析值
-func appendSVGShortFloatParsed(buf []byte, v float64, prec int) ([]byte, float64) {
-	if v == 0 {
-		return append(buf, '0'), 0
-	}
-	var tmp [32]byte
-	raw := strconv.AppendFloat(tmp[:0], v, 'g', prec, 64)
-	parsed, ok := parseOFDFastFloatCore(raw)
-	if !ok {
-		var err error
-		parsed, err = strconv.ParseFloat(string(raw), 64)
-		if err != nil {
-			parsed = v
-		}
-	}
-	s := raw
-	if len(s) >= 2 && s[0] == '0' && s[1] == '.' {
-		s = s[1:]
-	} else if len(s) >= 3 && s[0] == '-' && s[1] == '0' && s[2] == '.' {
-		buf = append(buf, '-')
-		s = s[2:]
-	}
-	return append(buf, s...), parsed
-}
-
-// formatSVGEMTransform 序列化整数EM复用分组变换属性并返回实际生效的矩阵系数
-// 入参: buf 目标缓冲, m 线性变换矩阵, prec 有效数字位数
-// 返回: []byte 变换属性值字节, Matrix 格式化后生效的线性矩阵
-func formatSVGEMTransform(buf []byte, m Matrix, prec int) ([]byte, Matrix) {
-	if m.b == 0 && m.c == 0 {
-		if math.Abs(m.a-m.d) <= 1e-12*max(math.Abs(m.a), math.Abs(m.d)) {
-			buf = append(buf, "scale("...)
-			var oa float64
-			buf, oa = appendSVGShortFloatParsed(buf, m.a, prec)
-			buf = append(buf, ')')
-			return buf, Matrix{a: oa, d: oa}
-		}
-		buf = append(buf, "scale("...)
-		var oa, od float64
-		buf, oa = appendSVGShortFloatParsed(buf, m.a, prec)
-		buf = append(buf, ' ')
-		buf, od = appendSVGShortFloatParsed(buf, m.d, prec)
-		buf = append(buf, ')')
-		return buf, Matrix{a: oa, d: od}
-	}
-	buf = append(buf, "matrix("...)
-	var oa, ob, oc, od float64
-	buf, oa = appendSVGShortFloatParsed(buf, m.a, prec)
-	buf = append(buf, ' ')
-	buf, ob = appendSVGShortFloatParsed(buf, m.b, prec)
-	buf = append(buf, ' ')
-	buf, oc = appendSVGShortFloatParsed(buf, m.c, prec)
-	buf = append(buf, ' ')
-	buf, od = appendSVGShortFloatParsed(buf, m.d, prec)
-	buf = append(buf, " 0 0)"...)
-	return buf, Matrix{a: oa, b: ob, c: oc, d: od}
-}
-
-// ensureStyleGroup 复用或切换外层样式分组以消除连续同色同裁剪同变换元素的重复属性，同时存在页面裁剪与变换时拆分双层分组
-// 入参: clipID 裁剪定义标识, fill 预乘填充颜色, hasFill 是否输出填充色, transform 变换属性值字节
-func (v *svgPageVisitor) ensureStyleGroup(clipID string, fill color.RGBA, hasFill bool, transform []byte) {
+// ensureStyleGroup 复用或切换外层样式分组以消除连续同色同裁剪元素的重复属性
+// 入参: clipID 裁剪定义标识, fill 预乘填充颜色, hasFill 是否输出填充色
+func (v *svgPageVisitor) ensureStyleGroup(clipID string, fill color.RGBA, hasFill bool) {
 	isDefaultBlack := !hasFill || (fill.A == 255 && fill.R == 0 && fill.G == 0 && fill.B == 0)
-	if v.styleGroupDepth > 0 && v.styleGroupClip == clipID && v.styleGroupHasFill == hasFill && (!hasFill || v.styleGroupFill == fill) && bytes.Equal(v.styleGroupTransform, transform) {
-		return
-	}
-	if clipID != "" && len(transform) > 0 {
-		if v.styleGroupDepth == 2 && v.styleGroupClip == clipID {
-			buf := append(v.scratch[:0], `</g><g`...)
-			if hasFill {
-				buf = appendSVGFillAttr(buf, fill)
-			}
-			buf = append(buf, ` transform="`...)
-			buf = append(buf, transform...)
-			buf = append(buf, `">`...)
-			v.scratch = buf
-			if v.err == nil {
-				_, v.err = v.writer.Write(buf)
-				v.checkSpill()
-			}
-			v.styleGroupFill = fill
-			v.styleGroupHasFill = hasFill
-			v.styleGroupTransform = append(v.styleGroupTransform[:0], transform...)
-			v.emRowActive = false
-			return
-		}
-		v.closeStyleGroup()
-		buf := append(v.scratch[:0], `<g clip-path="url(#`...)
-		buf = append(buf, clipID...)
-		buf = append(buf, `)"><g`...)
-		if hasFill {
-			buf = appendSVGFillAttr(buf, fill)
-		}
-		buf = append(buf, ` transform="`...)
-		buf = append(buf, transform...)
-		buf = append(buf, `">`...)
-		v.scratch = buf
-		if v.err == nil {
-			_, v.err = v.writer.Write(buf)
-			v.checkSpill()
-		}
-		v.styleGroupDepth = 2
-		v.styleGroupClip = clipID
-		v.styleGroupFill = fill
-		v.styleGroupHasFill = hasFill
-		v.styleGroupTransform = append(v.styleGroupTransform[:0], transform...)
+	if v.styleGroupDepth > 0 && v.styleGroupClip == clipID && v.styleGroupHasFill == hasFill && (!hasFill || v.styleGroupFill == fill) {
 		return
 	}
 	v.closeStyleGroup()
-	if clipID == "" && len(transform) == 0 && isDefaultBlack {
+	if clipID == "" && isDefaultBlack {
 		return
 	}
 	buf := append(v.scratch[:0], `<g`...)
@@ -5681,11 +5425,6 @@ func (v *svgPageVisitor) ensureStyleGroup(clipID string, fill color.RGBA, hasFil
 	if hasFill {
 		buf = appendSVGFillAttr(buf, fill)
 	}
-	if len(transform) > 0 {
-		buf = append(buf, ` transform="`...)
-		buf = append(buf, transform...)
-		buf = append(buf, '"')
-	}
 	buf = append(buf, '>')
 	v.scratch = buf
 	if v.err == nil {
@@ -5696,28 +5435,21 @@ func (v *svgPageVisitor) ensureStyleGroup(clipID string, fill color.RGBA, hasFil
 	v.styleGroupClip = clipID
 	v.styleGroupFill = fill
 	v.styleGroupHasFill = hasFill
-	v.styleGroupTransform = append(v.styleGroupTransform[:0], transform...)
 }
 
-// closeStyleGroup 闭合当前打开的单层或双层样式分组
+// closeStyleGroup 闭合当前打开的外层样式分组
 func (v *svgPageVisitor) closeStyleGroup() {
 	if v.styleGroupDepth == 0 {
 		return
 	}
 	if v.err == nil {
-		if v.styleGroupDepth == 2 {
-			_, v.err = io.WriteString(v.writer, `</g></g>`)
-		} else {
-			_, v.err = io.WriteString(v.writer, `</g>`)
-		}
+		_, v.err = io.WriteString(v.writer, `</g>`)
 		v.checkSpill()
 	}
 	v.styleGroupDepth = 0
 	v.styleGroupClip = ""
 	v.styleGroupFill = color.RGBA{}
 	v.styleGroupHasFill = false
-	v.styleGroupTransform = v.styleGroupTransform[:0]
-	v.emRowActive = false
 }
 
 // registerReusableGlyphDef 在主页面defs或模板签章片段定义列表中注册复用字形路径
@@ -5798,358 +5530,125 @@ func (v *svgPageVisitor) preparedOutlineEMSingle(prepared *PreparedFont, sfnt sf
 	return v.glyphOutlineBuf.path, nil
 }
 
-// writeReusableGlyphIntegerEMDirect 绕过GeometrySegment膨胀，直接基于紧凑共享缓存输出SFNT整数EM字形定义与行级分组use
-// 入参: key 跨字号EM字形键, fontDigest 字体摘要, sfnt SFNT度量, gid 字形编号, emLinear 含字号线性矩阵, x/y 页面坐标, allowRowGroup 是否允许开启行级平移组, c 填充色, rc 已解析裁剪
+// writeReusableGlyphDirect 绕过GeometrySegment膨胀，直接基于毫米级共享缓存输出字形定义与无极小scale变换的use引用
+// 入参: key 页内字形去重键, emKey 预扫频次键, fontDigest 字体摘要, sfnt SFNT度量, gid 字形编号, emLinear 含字号线性矩阵, x/y 页面坐标, c 填充色, rc 已解析裁剪
 // 返回: bool 是否已处理(含空字形跳过), error 写入或字形错误
-func (v *svgPageVisitor) writeReusableGlyphIntegerEMDirect(key svgEMGlyphKey, fontDigest [32]byte, sfnt sfntFontMetrics, gid uint16, emLinear Matrix, x, y float64, allowRowGroup bool, c color.RGBA, rc *resolvedClip) (bool, error) {
-	def, cached := v.emGlyphDefs[key]
-	if cached {
+func (v *svgPageVisitor) writeReusableGlyphDirect(key svgGlyphDefKey, emKey svgEMGlyphKey, fontDigest [32]byte, sfnt sfntFontMetrics, gid uint16, emLinear Matrix, x, y float64, c color.RGBA, rc *resolvedClip) (bool, error) {
+	prec, scale := svgPrecisionScale(v.precision)
+	fscale := float64(scale)
+	emitUse := func(def svgDirectGlyphDef) (bool, error) {
+		qx, qy, okXY := svgQuantizeXY(x, y, fscale)
+		if !okXY {
+			return false, nil
+		}
+		var effClip *GeometryPath
+		if rc != nil && !rc.none() {
+			skipClip := rc.hasRect &&
+				x+def.fbox.X >= rc.rect.X-1e-6 &&
+				y+def.fbox.Y >= rc.rect.Y-1e-6 &&
+				x+def.fbox.X+def.fbox.W <= rc.rect.X+rc.rect.W+1e-6 &&
+				y+def.fbox.Y+def.fbox.H <= rc.rect.Y+rc.rect.H+1e-6
+			if !skipClip {
+				effClip = rc.materialize()
+			}
+		}
+		return true, v.writeGlyphUse(def.defID, qx, qy, prec, scale, c, effClip)
+	}
+	if def, cached := v.directGlyphDefs[key]; cached {
 		if !def.valid {
 			return false, nil
 		}
 		if def.defID == "" {
 			return true, nil
 		}
-		return v.writeEMGlyphUseRow(def, emLinear, x, y, allowRowGroup, c, rc)
+		return emitUse(def)
 	}
-	freq := int(v.glyphPrescan[key])
+	freq := int(v.glyphPrescan[emKey])
 	if freq < 2 {
-		seen := v.emGlyphSeen[key]
+		seen := v.glyphSeen[key]
 		if seen < 1 {
-			if v.emGlyphSeen == nil {
-				v.emGlyphSeen = make(map[svgEMGlyphKey]uint8)
+			if v.glyphSeen == nil {
+				v.glyphSeen = make(map[svgGlyphDefKey]uint8)
 			}
-			v.emGlyphSeen[key] = seen + 1
+			v.glyphSeen[key] = seen + 1
 			return false, nil
 		}
 		freq = 2
 	}
-	upem := sfnt.UnitsPerEm()
-	cKey := svgCompactEMGlyphKey{digest: fontDigest, glyph: gid}
-	entry, err := v.renderer.svgCompactEMGlyphs().load(v.ctx, cKey, func() (svgCompactEMGlyphEntry, int, error) {
+	invUpem := 1 / float64(sfnt.UnitsPerEm())
+	scaleMat := Matrix{a: emLinear.a * invUpem, b: emLinear.b * invUpem, c: emLinear.c * invUpem, d: emLinear.d * invUpem}
+	cKey := svgCompactGlyphKey{
+		digest: fontDigest,
+		glyph:  gid,
+		prec:   uint8(prec),
+		a:      normFloatBits(scaleMat.a),
+		b:      normFloatBits(scaleMat.b),
+		c:      normFloatBits(scaleMat.c),
+		d:      normFloatBits(scaleMat.d),
+	}
+	entry, err := v.renderer.svgCompactGlyphs().load(v.ctx, cKey, func() (svgCompactGlyphEntry, int, error) {
 		if gid >= sfnt.NumGlyphs() {
-			return svgCompactEMGlyphEntry{}, 0, fmt.Errorf("invalid glyph or size")
+			return svgCompactGlyphEntry{}, 0, fmt.Errorf("invalid glyph or size")
 		}
-		b := &v.emIntBuilder
-		b.reset()
-		emScale := float64(upem)
+		b := &v.directGlyphBuilder
+		b.reset(scaleMat, fscale)
 		if err := sfnt.outlines.Path(b, gid, 1.0); err != nil {
-			return svgCompactEMGlyphEntry{}, 0, err
+			return svgCompactGlyphEntry{}, 0, err
 		}
-		if b.invalid {
-			b.reset()
-			emScale = float64(upem) * 2
-			if err := sfnt.outlines.Path(b, gid, 2.0); err != nil {
-				return svgCompactEMGlyphEntry{}, 0, err
-			}
+		if b.open {
+			b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
+			b.open = false
 		}
 		if !b.invalid && len(b.ops) == 0 {
-			return svgCompactEMGlyphEntry{valid: true}, 64, nil
+			return svgCompactGlyphEntry{valid: true}, 64, nil
 		}
 		if b.invalid || !b.hasPoint || len(b.ops) < 4 {
-			return svgCompactEMGlyphEntry{valid: false}, 64, nil
+			return svgCompactGlyphEntry{valid: false}, 64, nil
 		}
 		var cursor svgPathCursor
-		dBuf := appendCompactSVGGeomOps(v.pathData[:0], b.ops, 0, 1, &cursor)
+		dBuf := appendCompactSVGGeomOps(v.pathData[:0], b.ops, prec, scale, &cursor)
 		v.pathData = dBuf
 		if len(dBuf) < 32 {
-			return svgCompactEMGlyphEntry{valid: false}, 64, nil
+			return svgCompactGlyphEntry{valid: false}, 64, nil
 		}
-		inv := 1 / emScale
-		fbox := Box{
-			X: float64(b.minX) * inv,
-			Y: float64(b.minY) * inv,
-			W: float64(b.maxX-b.minX) * inv,
-			H: float64(b.maxY-b.minY) * inv,
-		}
+		fbox := Box{X: b.minX, Y: b.minY, W: b.maxX - b.minX, H: b.maxY - b.minY}
 		dStr := string(dBuf)
-		return svgCompactEMGlyphEntry{d: dStr, emScale: emScale, fbox: fbox, valid: true}, len(dStr) + 96, nil
+		return svgCompactGlyphEntry{d: dStr, fbox: fbox, valid: true}, len(dStr) + 96, nil
 	})
 	if err != nil {
 		return true, err
 	}
 	if !entry.valid {
-		if v.emGlyphDefs == nil {
-			v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
+		if v.directGlyphDefs == nil {
+			v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
 		}
-		v.emGlyphDefs[key] = svgEMGlyphDef{valid: false}
+		v.directGlyphDefs[key] = svgDirectGlyphDef{valid: false}
 		return false, nil
 	}
 	if entry.d == "" {
-		if v.emGlyphDefs == nil {
-			v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
+		if v.directGlyphDefs == nil {
+			v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
 		}
-		v.emGlyphDefs[key] = svgEMGlyphDef{valid: true}
+		v.directGlyphDefs[key] = svgDirectGlyphDef{valid: true}
 		return true, nil
 	}
 	if (freq-1)*len(entry.d) < freq*24+16 {
-		if v.emGlyphDefs == nil {
-			v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
+		if v.directGlyphDefs == nil {
+			v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
 		}
-		v.emGlyphDefs[key] = svgEMGlyphDef{valid: false}
+		v.directGlyphDefs[key] = svgDirectGlyphDef{valid: false}
 		return false, nil
 	}
 	defID, err := v.registerReusableGlyphDef(nil, entry.d)
 	if err != nil {
 		return true, err
 	}
-	def = svgEMGlyphDef{defID: defID, emScale: entry.emScale, fbox: entry.fbox, valid: true}
-	if v.emGlyphDefs == nil {
-		v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
+	def := svgDirectGlyphDef{defID: defID, fbox: entry.fbox, valid: true}
+	if v.directGlyphDefs == nil {
+		v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
 	}
-	v.emGlyphDefs[key] = def
-	return v.writeEMGlyphUseRow(def, emLinear, x, y, allowRowGroup, c, rc)
-}
-
-// writeReusableGlyphIntegerEMRow 以整数EM坐标注册字形定义并在条件满足时通过行级平移组输出紧凑use引用
-// 入参: key 跨字号EM字形键, emPath 单位EM轮廓, upem 字体UnitsPerEm, emLinear 含字号线性矩阵, x/y 基线页面坐标, allowRowGroup 是否允许开启行级平移组, c 填充颜色, rc 已解析裁剪
-// 返回: bool 是否已由整数EM复用通道写出, error 写入错误
-func (v *svgPageVisitor) writeReusableGlyphIntegerEMRow(key svgEMGlyphKey, emPath GeometryPath, upem uint16, emLinear Matrix, x, y float64, allowRowGroup bool, c color.RGBA, rc *resolvedClip) (bool, error) {
-	if upem < 64 || upem > 16384 {
-		return false, nil
-	}
-	def, cached := v.emGlyphDefs[key]
-	if cached {
-		if !def.valid {
-			return false, nil
-		}
-		if def.defID == "" {
-			return true, nil
-		}
-		return v.writeEMGlyphUseRow(def, emLinear, x, y, allowRowGroup, c, rc)
-	}
-	freq := int(v.glyphPrescan[key])
-	if freq < 2 {
-		seen := v.emGlyphSeen[key]
-		if seen < 1 {
-			if v.emGlyphSeen == nil {
-				v.emGlyphSeen = make(map[svgEMGlyphKey]uint8)
-			}
-			v.emGlyphSeen[key] = seen + 1
-			return false, nil
-		}
-		freq = 2
-	}
-	emScale := float64(upem)
-	qOps, fbox, ok := svgInspectIntegerEMPath(emPath, emScale, v.qOps)
-	if !ok {
-		emScale = float64(upem) * 2
-		qOps, fbox, ok = svgInspectIntegerEMPath(emPath, emScale, v.qOps)
-	}
-	v.qOps = qOps
-	if !ok {
-		if v.emGlyphDefs == nil {
-			v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
-		}
-		v.emGlyphDefs[key] = svgEMGlyphDef{valid: false}
-		return false, nil
-	}
-	var cursor svgPathCursor
-	dBuf := appendCompactSVGGeomOps(v.pathData[:0], qOps, 0, 1, &cursor)
-	v.pathData = dBuf
-	if len(dBuf) < 32 || (freq-1)*len(dBuf) < freq*24+16 {
-		if v.emGlyphDefs == nil {
-			v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
-		}
-		v.emGlyphDefs[key] = svgEMGlyphDef{valid: false}
-		return false, nil
-	}
-	defID, err := v.registerReusableGlyphDef(dBuf, "")
-	if err != nil {
-		return true, err
-	}
-	def = svgEMGlyphDef{defID: defID, emScale: emScale, fbox: fbox, valid: true}
-	if v.emGlyphDefs == nil {
-		v.emGlyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
-	}
-	v.emGlyphDefs[key] = def
-	return v.writeEMGlyphUseRow(def, emLinear, x, y, allowRowGroup, c, rc)
-}
-
-// writeEMGlyphUseRow 在同色同缩放或行级平移缩放分组内以0.001mm零损精度输出单个字形use引用
-// 入参: def 整数EM字形定义, emLinear 含字号线性矩阵, x/y 基线页面坐标, allowRowGroup 是否允许开启新行级平移组, c 填充颜色, rc 已解析裁剪
-// 返回: bool 是否成功输出, error 写入错误
-func (v *svgPageVisitor) writeEMGlyphUseRow(def svgEMGlyphDef, emLinear Matrix, x, y float64, allowRowGroup bool, c color.RGBA, rc *resolvedClip) (bool, error) {
-	invScale := 1 / def.emScale
-	m := Matrix{a: emLinear.a * invScale, b: emLinear.b * invScale, c: emLinear.c * invScale, d: emLinear.d * invScale}
-	var tfBuf []byte
-	var outM, invM Matrix
-	if v.emLastValid && v.emLastMatrix == m {
-		tfBuf, outM, invM = v.emLastTF, v.emLastOutM, v.emLastInvM
-	} else {
-		if _, ok := m.Invert(); !ok {
-			return false, nil
-		}
-		var loStack [128]byte
-		var ok bool
-		loBuf, loM := formatSVGEMTransform(loStack[:0], m, 9)
-		loInv, ok := loM.Invert()
-		if !ok {
-			return false, nil
-		}
-		outM, invM = loM, loInv
-		v.emLastValid = true
-		v.emLastMatrix = m
-		v.emLastOutM = loM
-		v.emLastInvM = loInv
-		v.emLastTF = append(v.emLastTF[:0], loBuf...)
-		tfBuf = v.emLastTF
-	}
-	maxEM := max(max(math.Abs(def.fbox.X), math.Abs(def.fbox.X+def.fbox.W)), max(math.Abs(def.fbox.Y), math.Abs(def.fbox.Y+def.fbox.H))) * def.emScale
-	if maxEM*(math.Abs(outM.a-m.a)+math.Abs(outM.c-m.c)) >= 0.00025 || maxEM*(math.Abs(outM.b-m.b)+math.Abs(outM.d-m.d)) >= 0.00025 {
-		var hiStack [160]byte
-		hiBuf, hiM := formatSVGEMTransform(hiStack[:0], m, 15)
-		if maxEM*(math.Abs(hiM.a-m.a)+math.Abs(hiM.c-m.c)) >= 0.00025 || maxEM*(math.Abs(hiM.b-m.b)+math.Abs(hiM.d-m.d)) >= 0.00025 {
-			return false, nil
-		}
-		hiInv, ok := hiM.Invert()
-		if !ok {
-			return false, nil
-		}
-		outM, invM = hiM, hiInv
-		v.emLastOutM = hiM
-		v.emLastInvM = hiInv
-		v.emLastTF = append(v.emLastTF[:0], hiBuf...)
-		tfBuf = v.emLastTF
-	}
-	mmPrec, mmScale := svgPrecisionScale(v.precision)
-	targetStep := 0.5 / float64(mmScale)
-	maxAxis := max(math.Abs(outM.a)+math.Abs(outM.c), math.Abs(outM.b)+math.Abs(outM.d))
-	posPrec := 0
-	posScale := int64(1)
-	for posPrec < 6 && maxAxis/float64(posScale) > targetStep {
-		posPrec++
-		posScale *= 10
-	}
-	maxPosErr := min(0.0005, 0.5/float64(mmScale))
-	v.pathCount++
-	if v.pathCount&127 == 0 && v.ctx != nil {
-		if err := v.ctx.Err(); err != nil {
-			v.err = err
-			return true, err
-		}
-	}
-	var clipID string
-	if rc != nil && !rc.none() {
-		skipClip := false
-		if rc.hasRect {
-			tbox := emLinear.TransformBox(def.fbox)
-			tbox.X += x
-			tbox.Y += y
-			skipClip = boxContainsBoxTol(rc.rect, tbox, 1e-6)
-		}
-		if !skipClip {
-			var err error
-			clipID, err = v.ensureClipDefResolved(rc)
-			if err != nil {
-				return true, err
-			}
-		}
-	}
-	axisAligned := emLinear.b == 0 && emLinear.c == 0 && outM.b == 0 && outM.c == 0 && outM.a != 0 && outM.d != 0
-	var qx, qy int64
-	useRowGroup := false
-	openNewRow := false
-	var newOriginX, newOriginY float64
-	if axisAligned && v.emRowActive && v.styleGroupDepth > 0 && v.emRowClip == clipID && v.emRowFill == c && v.emRowMatrix == outM && math.Abs(y-v.emRowOriginY) < maxPosErr {
-		ux := (x - v.emRowOriginX) / outM.a
-		if finite(ux) && math.Abs(ux) <= 1e8 {
-			candX := int64(math.Round(ux * float64(posScale)))
-			rx := v.emRowOriginX + outM.a*float64(candX)/float64(posScale)
-			if finite(rx) && math.Abs(rx-x) < maxPosErr {
-				qx, qy = candX, 0
-				useRowGroup = true
-			}
-		}
-	}
-	if !useRowGroup && allowRowGroup && axisAligned && clipID == "" {
-		oxPrec, oxScale := mmPrec, mmScale
-		oyPrec, oyScale := mmPrec, mmScale
-		qoxInt, qoyInt, okO := svgQuantizeXY(x, y, float64(oxScale))
-		if okO && (qoxInt != 0 || qoyInt != 0) {
-			qox := float64(qoxInt) / float64(oxScale)
-			qoy := float64(qoyInt) / float64(oyScale)
-			if math.Abs(y-qoy) >= maxPosErr && oyPrec < 6 {
-				oyPrec++
-				oyScale *= 10
-				qoyInt = int64(math.Round(y * float64(oyScale)))
-				qoy = float64(qoyInt) / float64(oyScale)
-			}
-			if math.Abs(x-qox) >= maxPosErr && oxPrec < 6 {
-				oxPrec++
-				oxScale *= 10
-				qoxInt = int64(math.Round(x * float64(oxScale)))
-				qox = float64(qoxInt) / float64(oxScale)
-			}
-			if math.Abs(x-qox) < maxPosErr && math.Abs(y-qoy) < maxPosErr {
-				rowTF := append(v.emRowTF[:0], "translate("...)
-				rowTF = appendSVGCoord(rowTF, qoxInt, oxPrec, oxScale, false)
-				rowTF = append(rowTF, ' ')
-				rowTF = appendSVGCoord(rowTF, qoyInt, oyPrec, oyScale, false)
-				rowTF = append(rowTF, ") "...)
-				rowTF = append(rowTF, tfBuf...)
-				v.emRowTF = rowTF
-				qx, qy = 0, 0
-				newOriginX, newOriginY = qox, qoy
-				useRowGroup = true
-				openNewRow = true
-			}
-		}
-	}
-	if !useRowGroup {
-		ux, uy := invM.Transform(x, y)
-		if !finite(ux) || !finite(uy) || math.Abs(ux) > 1e8 || math.Abs(uy) > 1e8 {
-			return false, nil
-		}
-		var okXY bool
-		qx, qy, okXY = svgQuantizeXY(ux, uy, float64(posScale))
-		if !okXY {
-			return false, nil
-		}
-		rx, ry := outM.Transform(float64(qx)/float64(posScale), float64(qy)/float64(posScale))
-		if !finite(rx) || !finite(ry) || math.Abs(rx-x) >= maxPosErr || math.Abs(ry-y) >= maxPosErr {
-			return false, nil
-		}
-	}
-	v.flushPendingPathOnly()
-	if v.err != nil {
-		return true, v.err
-	}
-	if useRowGroup {
-		v.ensureStyleGroup(clipID, c, true, v.emRowTF)
-		if openNewRow {
-			v.emRowActive = true
-			v.emRowOriginX = newOriginX
-			v.emRowOriginY = newOriginY
-			v.emRowMatrix = outM
-			v.emRowClip = clipID
-			v.emRowFill = c
-		}
-	} else {
-		v.ensureStyleGroup(clipID, c, true, tfBuf)
-	}
-	if v.err != nil {
-		return true, v.err
-	}
-	buf := append(v.scratch[:0], `<use`...)
-	if qx != 0 {
-		buf = append(buf, ` x="`...)
-		buf = appendSVGCoord(buf, qx, posPrec, posScale, false)
-		buf = append(buf, '"')
-	}
-	if qy != 0 {
-		buf = append(buf, ` y="`...)
-		buf = appendSVGCoord(buf, qy, posPrec, posScale, false)
-		buf = append(buf, '"')
-	}
-	buf = append(buf, v.hrefAttr()...)
-	buf = append(buf, '#')
-	buf = append(buf, def.defID...)
-	buf = append(buf, `"/>`...)
-	v.scratch = buf
-	_, v.err = v.writer.Write(buf)
-	v.checkSpill()
-	return true, v.err
+	v.directGlyphDefs[key] = def
+	return emitUse(def)
 }
 
 // writeReusableGlyphEMResolved 基于单位EM空间轮廓免segArena输出页内高频复现字形的<defs><path>与<use>，完全在矩形裁剪内时零裁剪物化
@@ -6323,7 +5822,7 @@ func (v *svgPageVisitor) writeGlyphUse(defID string, qx, qy int64, prec int, sca
 			return err
 		}
 	}
-	v.ensureStyleGroup(clipID, c, true, nil)
+	v.ensureStyleGroup(clipID, c, true)
 	if v.err != nil {
 		return v.err
 	}
@@ -6718,7 +6217,7 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 			canMerge := v.pendingFill == c && v.pendingClipID == clipID && (sameRow || nearMicroGrid) && disjointOK && joined.maxX-joined.minX <= maxExtentQ && joined.maxY-joined.minY <= maxExtentQ && v.pendingOps+ops <= opt.MaxOps && len(v.pendingPath) < opt.MaxBytes
 			if !canMerge {
 				if v.pendingFill == c && clipID == "" && v.pendingClipID == "" && !(c.A == 255 && c.R == 0 && c.G == 0 && c.B == 0) {
-					v.ensureStyleGroup("", c, true, nil)
+					v.ensureStyleGroup("", c, true)
 					v.flushPendingPathOnly()
 				} else {
 					v.flushPendingPath()
@@ -6741,7 +6240,7 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 			}
 		}
 	}
-	if v.styleGroupDepth > 0 && (len(v.styleGroupTransform) != 0 || v.styleGroupClip != clipID || !v.styleGroupHasFill || v.styleGroupFill != c) {
+	if v.styleGroupDepth > 0 && (v.styleGroupClip != clipID || !v.styleGroupHasFill || v.styleGroupFill != c) {
 		v.closeStyleGroup()
 	}
 	v.pendingPath = v.pendingPath[:0]
@@ -7639,18 +7138,24 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		delete(v.patternReferences, pattern.Pattern)
 	}()
 	cellClip := geometryRectangle(Box{W: pattern.Width, H: pattern.Height})
-	matScale := max(math.Hypot(matrix.a, matrix.b), math.Hypot(matrix.c, matrix.d))
+	colScale0, colScale1 := math.Hypot(matrix.a, matrix.b), math.Hypot(matrix.c, matrix.d)
+	matScale := max(colScale0, colScale1)
+	minScale := min(colScale0, colScale1)
 	compressDPI := 0
 	if v.renderer != nil {
 		compressDPI = v.renderer.compression.ImageDPI()
 	}
-	if countX*countY >= 2 && !v.collectClips && matScale > 0 && matScale <= 1000 && patternCellCanUseDefs(v.renderer, pattern, compressDPI) {
-		cellPrec := v.precision
-		if cellPrec <= 0 {
-			cellPrec = svgDefaultPrecision
-		}
+	if countX*countY >= 2 && !v.collectClips && minScale >= 0.05 && matScale <= 1000 && patternCellCanUseDefs(v.renderer, pattern, compressDPI) {
+		vPrec, _ := svgPrecisionScale(v.precision)
+		cellPrec := vPrec
 		if matScale > 1 {
 			cellPrec = min(6, cellPrec+int(math.Ceil(math.Log10(matScale))))
+		}
+		var subDirectDefs map[svgGlyphDefKey]svgDirectGlyphDef
+		var subGlyphDefs map[svgGlyphDefKey]string
+		if cellPrec == vPrec {
+			subDirectDefs = v.directGlyphDefs
+			subGlyphDefs = v.glyphDefs
 		}
 		cellBuf := acquireSVGBytesBuf()
 		defer releaseSVGBytesBuf(cellBuf)
@@ -7679,10 +7184,9 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 			glyphFontPtrIDs:       v.glyphFontPtrIDs,
 			glyphFontSeq:          v.glyphFontSeq,
 			glyphPrescan:          v.glyphPrescan,
-			emGlyphSeen:           v.emGlyphSeen,
-			emGlyphDefs:           v.emGlyphDefs,
+			directGlyphDefs:       subDirectDefs,
 			glyphSeen:             v.glyphSeen,
-			glyphDefs:             v.glyphDefs,
+			glyphDefs:             subGlyphDefs,
 			shapeSeen:             v.shapeSeen,
 			shapeDefs:             v.shapeDefs,
 			suppressObjects:       1,
@@ -7732,10 +7236,11 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		v.glyphFontIDs = sub.glyphFontIDs
 		v.glyphFontPtrIDs = sub.glyphFontPtrIDs
 		v.glyphFontSeq = sub.glyphFontSeq
-		v.emGlyphSeen = sub.emGlyphSeen
-		v.emGlyphDefs = sub.emGlyphDefs
+		if cellPrec == vPrec {
+			v.directGlyphDefs = sub.directGlyphDefs
+			v.glyphDefs = sub.glyphDefs
+		}
 		v.glyphSeen = sub.glyphSeen
-		v.glyphDefs = sub.glyphDefs
 		v.shapeSeen = sub.shapeSeen
 		v.shapeDefs = sub.shapeDefs
 		v.hasSVGDefs = v.hasSVGDefs || sub.hasSVGDefs
@@ -8644,7 +8149,7 @@ func (v *svgPageVisitor) flushPendingPathOnly() {
 	if !v.pendingHasPath {
 		return
 	}
-	inheritFill := v.styleGroupDepth > 0 && len(v.styleGroupTransform) == 0 && v.styleGroupClip == v.pendingClipID && v.styleGroupHasFill && v.styleGroupFill == v.pendingFill
+	inheritFill := v.styleGroupDepth > 0 && v.styleGroupClip == v.pendingClipID && v.styleGroupHasFill && v.styleGroupFill == v.pendingFill
 	if v.styleGroupDepth > 0 && !inheritFill {
 		v.closeStyleGroup()
 	}

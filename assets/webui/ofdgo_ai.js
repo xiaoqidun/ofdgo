@@ -2007,7 +2007,7 @@ const AI_TOOLS = [
 	{
 		name: "search_text",
 		label: () => "检索文本",
-		description: "全文关键词或正则检索，返回命中页码、片段与毫米坐标框。",
+		description: "全文关键词或正则检索，返回命中页码、对象ID、片段与毫米坐标框。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2028,8 +2028,14 @@ const AI_TOOLS = [
 			const list = Array.isArray(raw) ? raw : [];
 			const matches = list.map(m => {
 				const b = m.boxes?.[0];
+				const partIDs = Array.isArray(m.parts)
+					? [...new Set(m.parts.map(p => String(p?.id || "").trim()).filter(Boolean))]
+					: [];
+				const objectID = String(m.id || "").trim() || partIDs[0] || "";
 				return {
 					page: (m.page ?? 0) + 1,
+					...(objectID ? { objectID } : {}),
+					...(partIDs.length > 1 ? { objectIDs: partIDs } : {}),
 					text: m.text || "",
 					context: `${m.before || ""}${m.text || ""}${m.after || ""}`,
 					box: b ? { x: b.X, y: b.Y, w: b.W, h: b.H } : null,
@@ -2180,7 +2186,13 @@ const AI_TOOLS = [
 				}
 				details.push(item);
 			}
-			return { detail: `共${details.length}项`, result: { page, count: details.length, objects: details } };
+			const hitSet = new Set(details.map(item => String(item.id || "")));
+			const missingIDs = limitedIDs.filter(id => !hitSet.has(id));
+			if (!details.length) throw new Error("未找到指定对象");
+			return {
+				detail: `共${details.length}项`,
+				result: { page, count: details.length, objects: details, ...(missingIDs.length ? { missingIDs } : {}) },
+			};
 		},
 	},
 	{
