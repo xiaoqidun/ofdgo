@@ -132,6 +132,26 @@ const FONT_GROUPS = [
 
 const FONT_GROUP_MAP = new Map(FONT_GROUPS.map(g => [g.id, g]));
 const FALLBACK_CHINESE_FONTS = ["黑体", "宋体", "仿宋", "楷体"];
+const CONTEXT_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+function formatContextTime(now = new Date()) {
+	const pad2 = n => String(n).padStart(2, "0");
+	let tz = "";
+	try {
+		tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+	} catch {}
+	const offsetMin = -now.getTimezoneOffset();
+	let tzLabel;
+	if (offsetMin === 480 && (tz === "Asia/Shanghai" || !tz)) {
+		tzLabel = "中国标准时间 UTC+08:00";
+	} else {
+		const sign = offsetMin >= 0 ? "+" : "-";
+		const abs = Math.abs(offsetMin);
+		const utcText = `UTC${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+		tzLabel = tz ? `${tz} ${utcText}` : utcText;
+	}
+	return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}（${CONTEXT_WEEKDAYS[now.getDay()]}，${tzLabel}）`;
+}
 
 const AI_PROMPTS = {
 	testPing: "Say OK",
@@ -158,6 +178,7 @@ const AI_PROMPTS = {
 		return lines.join("\n");
 	},
 	buildContextHeader(cur, fonts, noLocalFont = false, selected = [], attachments = []) {
+		const timeHint = `时间：${formatContextTime()}。`;
 		const fontHint = fonts.length
 			? `可用字体：${fonts.join("、")}。`
 			: (noLocalFont ? "当前浏览器尚未载入可用字体（编辑或新建排版需用户先在右侧“文档”面板点击“系统/添加”载入字体）。" : "");
@@ -167,17 +188,19 @@ const AI_PROMPTS = {
 			const parts = selected.slice(0, 6).map(it => {
 				const k = kindLabels[it.kind] || it.type || "对象";
 				const snippet = String(it.text || "").replace(/\s+/g, " ").trim().slice(0, 24);
-				return `${k} id=${it.id} 第${it.page}页 (${roundMM(it.x)},${roundMM(it.y)} ${roundMM(it.width)}×${roundMM(it.height)}mm${snippet ? `“${snippet}”` : ""})`;
+				return `${k} id=${it.id} 第${it.page}页 (${roundMM(it.x)},${roundMM(it.y)} ${roundMM(it.width)}×${roundMM(it.height)}mm${snippet ? ` “${snippet}”` : ""})`;
 			});
-			selHint = `已选：${selected.length}项（${parts.join("；")}${selected.length > 6 ? " 等" : ""}）。`;
+			const extraIDs = selected.slice(6).map(it => String(it.id || "").trim()).filter(Boolean);
+			const extraHint = extraIDs.length ? `；其余id=${extraIDs.slice(0, 44).join(",")}${extraIDs.length > 44 ? " 等" : ""}` : "";
+			selHint = `当前选择：${selected.length}项（${parts.join("；")}${extraHint}）。`;
 		}
 		let attHint = "";
 		if (Array.isArray(attachments) && attachments.length) {
 			attHint = `已贴图片：${attachments.map(a => `${a.ref}(${a.width}×${a.height}px)`).join("、")}。`;
 		}
 		return cur.doc
-			? `文件：${cur.fileName || cur.doc.title || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${selHint}${attHint}${fontHint}`
-			: `未打开文档。${attHint}${fontHint}`;
+			? `${timeHint}文件：${cur.fileName || cur.doc.title || "未命名"}，标题：${cur.doc.title || "-"}，当前：第${cur.pageIndex + 1}页（共${cur.doc.pageCount}页），${cur.editing ? "编辑状态" : "阅读状态"}。${selHint}${attHint}${fontHint}`
+			: `${timeHint}未打开文档。${attHint}${fontHint}`;
 	},
 	buildAttachmentNote(list) {
 		if (!Array.isArray(list) || !list.length) return "";
