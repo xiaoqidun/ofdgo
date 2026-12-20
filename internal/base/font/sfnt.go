@@ -519,6 +519,12 @@ func (f *SFNT) CmapEntries() uint64 {
 	return count
 }
 
+// HasUnicodeCmap 判断字体是否包含常规Unicode字符映射子表
+// 返回: bool 是否含Unicode子表
+func (f *SFNT) HasUnicodeCmap() bool {
+	return f != nil && f.hasUnicodeCmap
+}
+
 // GlyphIndex 按Unicode优先级顺序查找字符，BMP码点走两级无锁直查表，仅在无Unicode子表时回退非Unicode子表
 // 入参: char 字符
 // 返回: uint16 字形编号

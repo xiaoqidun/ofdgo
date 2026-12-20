@@ -267,7 +267,7 @@ func fontIdentity(source *pdfgo.Font) string {
 	return fmt.Sprintf("PDF-%x", checksum[:28])
 }
 
-// cmapNeedsRebuild 检查字体封装字符表是否存在结构错误或交叠区段
+// cmapNeedsRebuild 检查字体封装字符表是否缺失可用Unicode/Windows映射或存在结构错误与交叠区段
 // 入参: data cmap表数据
 // 返回: bool 是否需要按PDF显式字形编号重建
 func cmapNeedsRebuild(data []byte) bool {
@@ -278,13 +278,48 @@ func cmapNeedsRebuild(data []byte) bool {
 	if count == 0 || count > (len(data)-4)/8 {
 		return true
 	}
+	hasUsable := false
 	for index := range count {
-		offset := uint64(binary.BigEndian.Uint32(data[8+8*index:]))
+		record := data[4+8*index:]
+		platform := binary.BigEndian.Uint16(record)
+		encoding := binary.BigEndian.Uint16(record[2:])
+		offset := uint64(binary.BigEndian.Uint32(record[4:]))
 		if offset < uint64(4+8*count) || offset > uint64(len(data)) || uint64(len(data))-offset < 2 {
 			return true
 		}
 		sub := data[int(offset):]
-		if binary.BigEndian.Uint16(sub) == 6 {
+		format := binary.BigEndian.Uint16(sub)
+		switch format {
+		case 0:
+			if len(sub) < 262 {
+				return true
+			}
+		case 4:
+			if len(sub) < 16 {
+				return true
+			}
+			length := int(binary.BigEndian.Uint16(sub[2:]))
+			segmentBytes := int(binary.BigEndian.Uint16(sub[6:]))
+			segments := segmentBytes / 2
+			if segmentBytes == 0 || segmentBytes%2 != 0 || length%2 != 0 || length > len(sub) || 16+8*segments > length {
+				return true
+			}
+			glyphStart := 16 + 8*segments
+			previous := -1
+			for i := 0; i < segments; i++ {
+				end := int(binary.BigEndian.Uint16(sub[14+2*i:]))
+				start := int(binary.BigEndian.Uint16(sub[16+2*segments+2*i:]))
+				if end < start || start <= previous || i == segments-1 && (start != 65535 || end != 65535) {
+					return true
+				}
+				previous = end
+				position := 16 + 6*segments + 2*i
+				rangeOffset := int(binary.BigEndian.Uint16(sub[position:]))
+				if rangeOffset != 0 && (rangeOffset%2 != 0 || position+rangeOffset < glyphStart || position+rangeOffset+2*(end-start+1) > length) {
+					return true
+				}
+			}
+		case 6:
 			if len(sub) < 10 {
 				return true
 			}
@@ -293,37 +328,28 @@ func cmapNeedsRebuild(data []byte) bool {
 			if length%2 != 0 || length > len(sub) || 10+2*glyphs > length || first+glyphs > 65536 {
 				return true
 			}
-			continue
-		}
-		if binary.BigEndian.Uint16(sub) != 4 {
-			continue
-		}
-		if len(sub) < 16 {
-			return true
-		}
-		length := int(binary.BigEndian.Uint16(sub[2:]))
-		segmentBytes := int(binary.BigEndian.Uint16(sub[6:]))
-		segments := segmentBytes / 2
-		if segmentBytes == 0 || segmentBytes%2 != 0 || length%2 != 0 || length > len(sub) || 16+8*segments > length {
-			return true
-		}
-		glyphStart := 16 + 8*segments
-		previous := -1
-		for i := 0; i < segments; i++ {
-			end := int(binary.BigEndian.Uint16(sub[14+2*i:]))
-			start := int(binary.BigEndian.Uint16(sub[16+2*segments+2*i:]))
-			if end < start || start <= previous || i == segments-1 && (start != 65535 || end != 65535) {
+		case 12:
+			if len(sub) < 16 {
 				return true
 			}
-			previous = end
-			position := 16 + 6*segments + 2*i
-			offset := int(binary.BigEndian.Uint16(sub[position:]))
-			if offset != 0 && (offset%2 != 0 || position+offset < glyphStart || position+offset+2*(end-start+1) > length) {
+			length := uint64(binary.BigEndian.Uint32(sub[4:]))
+			groups := uint64(binary.BigEndian.Uint32(sub[12:]))
+			if length < 16 || length > uint64(len(sub)) || groups > (length-16)/12 {
 				return true
 			}
+		case 14:
+			if platform != 0 || encoding != 5 {
+				return true
+			}
+		case 2, 8, 10, 13:
+		default:
+			return true
+		}
+		if (platform == 0 || platform == 3) && format != 14 {
+			hasUsable = true
 		}
 	}
-	return false
+	return !hasUsable
 }
 
 // sfntMissingPadding 判断字体表目录是否引用了未写入的末尾对齐字节

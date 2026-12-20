@@ -2526,6 +2526,14 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 	if !embedded && !outlineDraw {
 		extMetrics = p.fallbackExternalFontMetrics(id)
 	}
+	canOmitTransform := false
+	if embedded {
+		if sfnt, ok := asSFNTFontMetrics(metrics); ok {
+			canOmitTransform = sfnt.HasUnicodeCmap()
+		} else {
+			canOmitTransform = true
+		}
+	}
 	for n, glyph := range mark.Glyphs {
 		if err := p.ctx.Err(); err != nil {
 			return err
@@ -2609,8 +2617,12 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			count := utf8.RuneCountInString(glyph.Text)
 			hasTransform := undefined || count != 1 || (embedded && gid == 0)
 			if !hasTransform && embedded {
-				r, _ := utf8.DecodeRuneInString(glyph.Text)
-				hasTransform = metrics.GlyphIndex(r) != gid
+				if !canOmitTransform {
+					hasTransform = true
+				} else {
+					r, _ := utf8.DecodeRuneInString(glyph.Text)
+					hasTransform = metrics.GlyphIndex(r) != gid
+				}
 			}
 			if mark.Replacement != nil {
 				object.TextCode = append(object.TextCode, TextCode{X: pdfNumbers(itemX), Y: pdfNumbers(itemY), Value: escaped})
