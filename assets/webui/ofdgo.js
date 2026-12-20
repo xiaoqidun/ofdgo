@@ -20,9 +20,9 @@ let objectEditReason = () => "";
 let selectedText = () => null;
 const FRAMED_SHAPES = new Set([
 	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
-	"star", "callout", "check", "cross", "checkbox", "unchecked",
+	"star", "callout", "check", "cross", "checkbox", "radio",
 ]);
-const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross"]);
+const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox"]);
 let lineShape = shape => shape === "line" || shape === "arrow" || shape === "double-arrow";
 let framedShape = shape => FRAMED_SHAPES.has(shape);
 let openShape = shape => OPEN_SHAPES.has(shape);
@@ -22844,10 +22844,10 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 }
 
 const BARCODE_DEFAULTS = {
-	qr: { width: 30, height: 30, placeholder: "输入文本或网址", errorLevel: "M", showText: false },
-	code128: { width: 50, height: 18, placeholder: "输入英文或数字", errorLevel: "", showText: true },
-	ean13: { width: 38, height: 22, placeholder: "输入12或13位数字", errorLevel: "", showText: true },
-	pdf417: { width: 64, height: 20, placeholder: "输入公文或文本", errorLevel: "2", showText: false },
+	qr: { width: 30, height: 30, errorLevel: "M", showText: false },
+	code128: { width: 50, height: 18, errorLevel: "", showText: true },
+	ean13: { width: 38, height: 22, errorLevel: "", showText: true },
+	pdf417: { width: 64, height: 20, errorLevel: "2", showText: false },
 };
 const BARCODE_QR_LEVELS = [["L", "低(L)"], ["M", "中(M)"], ["Q", "高(Q)"], ["H", "极(H)"]];
 const BARCODE_PDF417_LEVELS = ["0", "1", "2", "3", "4", "5", "6", "7", "8"].map(level => [level, level]);
@@ -22891,7 +22891,6 @@ function defaultBarcodePlacement(kind, pageIndex) {
 
 function syncBarcodeKindUI(kind, keepErrorLevel = false) {
 	const cfg = BARCODE_DEFAULTS[kind] || BARCODE_DEFAULTS.qr;
-	el.barcodeContent.placeholder = cfg.placeholder;
 	const is2D = kind === "qr" || kind === "pdf417";
 	el.barcodeErrorRow.hidden = !is2D;
 	el.barcodeShowTextRow.hidden = is2D;

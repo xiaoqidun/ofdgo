@@ -8143,17 +8143,17 @@ select:not([multiple]):not([size])::picker-icon {
 	padding-right: 5px;
 }
 
-.barcode-color {
+.barcode-colors {
 	display: grid;
-	grid-template-columns: 2em minmax(0, 1fr);
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
 	align-items: center;
-	gap: 6px;
+	gap: 8px;
 	min-width: 0;
 }
 
-.barcode-bg {
+.barcode-color {
 	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
+	grid-template-columns: 2em minmax(0, 1fr);
 	align-items: center;
 	gap: 6px;
 	min-width: 0;

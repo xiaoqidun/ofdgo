@@ -41,7 +41,7 @@ const SVG_ALLOWED_TAGS = new Set([
 ]);
 const ORDER_ALIASES = { front: "top", top: "top", back: "bottom", bottom: "bottom", forward: "up", up: "up", backward: "down", down: "down" };
 const LINE_SHAPES = new Set(["line", "arrow", "double-arrow"]);
-const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross"]);
+const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox"]);
 const BARCODE_KINDS = new Set(["qr", "code128", "ean13", "pdf417"]);
 const BARCODE_DEFAULTS = {
 	qr: { width: 30, height: 30, errorLevel: "M", showText: false },
@@ -4131,14 +4131,14 @@ const AI_TOOLS = [
 	{
 		name: "insert_shape",
 		label: () => "插入图形",
-		description: "在指定页插入矢量图形（线条：line直线/arrow箭头/double-arrow双箭头；框体：rectangle矩形/rounded-rectangle圆角矩形/ellipse椭圆/triangle三角形/diamond菱形/hexagon六边形/star五角星/callout气泡/check勾选/cross叉号/checkbox已选复选框/unchecked未选复选框），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；其余12种框体均为左上角坐标与宽高。",
+		description: "在指定页插入矢量图形（线条：line直线/arrow箭头/double-arrow双箭头；框体：rectangle矩形/rounded-rectangle圆角矩形/ellipse椭圆/triangle三角形/diamond菱形/hexagon六边形/star五角星/callout气泡/check勾选/cross叉号/checkbox已选复选框/radio单选框），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；其余12种框体均为左上角坐标与宽高。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
 				shape: {
 					type: "string",
-					enum: ["line", "arrow", "double-arrow", "rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon", "star", "callout", "check", "cross", "checkbox", "unchecked"],
+					enum: ["line", "arrow", "double-arrow", "rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon", "star", "callout", "check", "cross", "checkbox", "radio"],
 				},
 				x: { type: "number", description: "起点或左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "起点或左上角Y坐标mm（支持0）" },

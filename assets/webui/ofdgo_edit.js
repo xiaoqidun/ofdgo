@@ -5197,10 +5197,10 @@ export function textTransform(box, dx, dy, corner) {
 
 export const FRAMED_SHAPES = new Set([
 	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
-	"star", "callout", "check", "cross", "checkbox", "unchecked",
+	"star", "callout", "check", "cross", "checkbox", "radio",
 ]);
 
-export const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross"]);
+export const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox"]);
 
 export function lineShape(shape) {
 	return shape === "line" || shape === "arrow" || shape === "double-arrow";
@@ -5901,9 +5901,11 @@ function framedShapePath(shape, box) {
 		case "cross":
 			return `M${x + w * 0.15} ${y + h * 0.15}L${x + w * 0.85} ${y + h * 0.85}M${x + w * 0.85} ${y + h * 0.15}L${x + w * 0.15} ${y + h * 0.85}`;
 		case "checkbox":
-			return `M${x} ${y}L${x + w} ${y}L${x + w} ${y + h}L${x} ${y + h}ZM${x + w * 0.2} ${y + h * 0.52}L${x + w * 0.42} ${y + h * 0.76}L${x + w * 0.82} ${y + h * 0.26}`;
-		case "unchecked":
-			return roundedRectSVGPath(x, y, w, h, Math.min(w, h) * 0.1);
+			return `${roundedRectSVGPath(x, y, w, h, Math.min(w, h) * 0.14)}M${x + w * 0.2} ${y + h * 0.52}L${x + w * 0.42} ${y + h * 0.76}L${x + w * 0.82} ${y + h * 0.26}`;
+		case "radio": {
+			const rx = w / 2, ry = h / 2, irx = rx * 0.48, iry = ry * 0.48, cy = y + ry, cx = x + rx;
+			return `M${x} ${cy}A${rx} ${ry} 0 0 1 ${x + w} ${cy}A${rx} ${ry} 0 0 1 ${x} ${cy}ZM${cx - irx} ${cy}A${irx} ${iry} 0 0 1 ${cx + irx} ${cy}A${irx} ${iry} 0 0 1 ${cx - irx} ${cy}Z`;
+		}
 		default:
 			return `M${x} ${y}L${x + w} ${y}L${x + w} ${y + h}L${x} ${y + h}Z`;
 	}
