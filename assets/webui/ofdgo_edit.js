@@ -2247,11 +2247,9 @@ export class CanvasEditor {
 			const width = Math.abs(box.width), height = Math.abs(box.height);
 			path.removeAttribute("transform");
 			svg.setAttribute("viewBox", `0 0 ${width || 1} ${height || 1}`);
-			const values = lineShape(item.shape) && item.shape !== "line" ? { d: arrowPath(item.shape, { x: box.x - x, y: box.y - y, width: box.width, height: box.height }) }
-				: item.shape === "line" ? { x1: box.x - x, y1: box.y - y, x2: box.x + box.width - x, y2: box.y + box.height - y }
-				: item.shape === "ellipse" ? { cx: width / 2, cy: height / 2, rx: width / 2, ry: height / 2 }
-					: { x: 0, y: 0, width, height };
-			for (const [key, value] of Object.entries(values)) path.setAttribute(key, String(value));
+			paintShape(path, item.shape, lineShape(item.shape)
+				? { x: box.x - x, y: box.y - y, width: box.width, height: box.height }
+				: { x: 0, y: 0, width, height });
 		}
 	}
 
@@ -3902,7 +3900,7 @@ export class CanvasEditor {
 		if (annotation === "watermark") {
 			Object.assign(style, { fill: false, stroke: true, strokeColor: "var(--accent)", lineWidth: 1 });
 		}
-		if (lineShape(shape)) {
+		if (openShape(shape)) {
 			style.fill = false;
 			style.stroke = true;
 		}
@@ -3934,7 +3932,7 @@ export class CanvasEditor {
 		const preview = document.createElementNS(SVG_NAMESPACE, "svg");
 		preview.classList.add("edit-preview");
 		preview.setAttribute("viewBox", `0 0 ${page.width} ${page.height}`);
-		const node = document.createElementNS(SVG_NAMESPACE, lineShape(shape) && shape !== "line" ? "path" : shape === "rectangle" ? "rect" : shape);
+		const node = document.createElementNS(SVG_NAMESPACE, shapeSVGTag(shape));
 		node.setAttribute("fill", style.fill ? style.fillColor : "none");
 		node.setAttribute("stroke", style.stroke ? style.strokeColor : "none");
 		node.setAttribute("stroke-width", style.lineWidth);
@@ -5197,8 +5195,23 @@ export function textTransform(box, dx, dy, corner) {
 		y: top ? box.height * (1 - scale) : 0, scale };
 }
 
+export const FRAMED_SHAPES = new Set([
+	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
+	"star", "callout", "check", "cross", "checkbox", "unchecked",
+]);
+
+export const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross"]);
+
 export function lineShape(shape) {
 	return shape === "line" || shape === "arrow" || shape === "double-arrow";
+}
+
+export function framedShape(shape) {
+	return FRAMED_SHAPES.has(shape);
+}
+
+export function openShape(shape) {
+	return OPEN_SHAPES.has(shape);
 }
 
 export function selectionBounds(items) {
@@ -5845,14 +5858,66 @@ function cropBox(box, bounds, dx, dy, corner, shift = false) {
 		height: Math.max(0, Math.min(bounds.y + bounds.height, next.y + next.height) - y) };
 }
 
+const STAR_UNIT_POINTS = (() => {
+	const raw = new Array(10);
+	for (let i = 0; i < 6; i++) {
+		const angle = i * Math.PI / 5;
+		const radius = i % 2 === 1 ? 0.382 : 1;
+		raw[i] = [i === 0 || i === 5 ? 0 : Math.sin(angle) * radius, -Math.cos(angle) * radius];
+	}
+	for (let i = 6; i < 10; i++) raw[i] = [-raw[10 - i][0], raw[10 - i][1]];
+	const minX = raw[8][0], maxX = raw[2][0], minY = raw[0][1], maxY = raw[4][1];
+	return raw.map(([px, py]) => [(px - minX) / (maxX - minX), (py - minY) / (maxY - minY)]);
+})();
+
+function shapeSVGTag(shape) {
+	return shape === "line" ? "line" : shape === "ellipse" ? "ellipse" : shape === "rectangle" ? "rect" : "path";
+}
+
+function roundedRectSVGPath(x, y, w, h, r) {
+	return `M${x + r} ${y}L${x + w - r} ${y}A${r} ${r} 0 0 1 ${x + w} ${y + r}L${x + w} ${y + h - r}A${r} ${r} 0 0 1 ${x + w - r} ${y + h}L${x + r} ${y + h}A${r} ${r} 0 0 1 ${x} ${y + h - r}L${x} ${y + r}A${r} ${r} 0 0 1 ${x + r} ${y}Z`;
+}
+
+function framedShapePath(shape, box) {
+	const { x, y, width: w, height: h } = box;
+	if (!(w > 0 && h > 0)) return "";
+	switch (shape) {
+		case "rounded-rectangle":
+			return roundedRectSVGPath(x, y, w, h, Math.min(w, h) * 0.2);
+		case "triangle":
+			return `M${x + w / 2} ${y}L${x + w} ${y + h}L${x} ${y + h}Z`;
+		case "diamond":
+			return `M${x + w / 2} ${y}L${x + w} ${y + h / 2}L${x + w / 2} ${y + h}L${x} ${y + h / 2}Z`;
+		case "hexagon":
+			return `M${x + w * 0.25} ${y}L${x + w * 0.75} ${y}L${x + w} ${y + h * 0.5}L${x + w * 0.75} ${y + h}L${x + w * 0.25} ${y + h}L${x} ${y + h * 0.5}Z`;
+		case "star":
+			return `${STAR_UNIT_POINTS.map(([ux, uy], i) => `${i ? "L" : "M"}${x + ux * w} ${y + uy * h}`).join("")}Z`;
+		case "callout": {
+			const cy = y + h * 0.78;
+			return `M${x} ${y}L${x + w} ${y}L${x + w} ${cy}L${x + w * 0.42} ${cy}L${x + w * 0.2} ${y + h}L${x + w * 0.24} ${cy}L${x} ${cy}Z`;
+		}
+		case "check":
+			return `M${x + w * 0.12} ${y + h * 0.54}L${x + w * 0.38} ${y + h * 0.82}L${x + w * 0.88} ${y + h * 0.18}`;
+		case "cross":
+			return `M${x + w * 0.15} ${y + h * 0.15}L${x + w * 0.85} ${y + h * 0.85}M${x + w * 0.85} ${y + h * 0.15}L${x + w * 0.15} ${y + h * 0.85}`;
+		case "checkbox":
+			return `M${x} ${y}L${x + w} ${y}L${x + w} ${y + h}L${x} ${y + h}ZM${x + w * 0.2} ${y + h * 0.52}L${x + w * 0.42} ${y + h * 0.76}L${x + w * 0.82} ${y + h * 0.26}`;
+		case "unchecked":
+			return roundedRectSVGPath(x, y, w, h, Math.min(w, h) * 0.1);
+		default:
+			return `M${x} ${y}L${x + w} ${y}L${x + w} ${y + h}L${x} ${y + h}Z`;
+	}
+}
+
 function paintShape(node, shape, box) {
 	const { x, y, width, height } = box;
 	const attributes = lineShape(shape) && shape !== "line" ? { d: arrowPath(shape, box) }
 		: shape === "line" ? { x1: x, y1: y, x2: x + width, y2: y + height }
 		: shape === "ellipse" ? { cx: x + width / 2, cy: y + height / 2, rx: width / 2, ry: height / 2 }
-		: { x, y, width, height };
+		: shape === "rectangle" ? { x, y, width, height }
+		: { d: framedShapePath(shape, box) };
 	for (const [key, value] of Object.entries(attributes)) {
-		node.setAttribute(key, value);
+		node.setAttribute(key, String(value));
 	}
 }
 

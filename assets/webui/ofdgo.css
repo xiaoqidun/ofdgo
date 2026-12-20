@@ -8088,3 +8088,138 @@ select:not([multiple]):not([size])::picker-icon {
 .ofd-svg .hf-editing-hidden {
 	visibility: hidden !important;
 }
+
+.barcode-dialog {
+	width: 380px;
+}
+
+.barcode-dialog .form-row[hidden] {
+	display: none;
+}
+
+.barcode-dialog textarea {
+	min-height: calc(var(--control-height) * 2);
+	max-height: 120px;
+	padding: 4px 6px;
+	line-height: 1.45;
+}
+
+.barcode-pair {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 8px;
+	min-width: 0;
+}
+
+.barcode-field {
+	display: grid;
+	grid-template-columns: 1.25em minmax(0, 1fr);
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.barcode-field > span:first-child,
+.barcode-color > span:first-child {
+	color: var(--text-muted);
+	white-space: nowrap;
+}
+
+.barcode-field .editor-number {
+	border-radius: var(--radius-control);
+}
+
+.barcode-dialog .barcode-field .editor-number input {
+	height: 100%;
+	padding: 0 4px 0 6px;
+	border: 0;
+	border-radius: 0;
+	outline: 0;
+	background: transparent;
+	text-align: right;
+}
+
+.barcode-field .editor-number > span {
+	padding-right: 5px;
+}
+
+.barcode-color {
+	display: grid;
+	grid-template-columns: 2em minmax(0, 1fr);
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.barcode-bg {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+
+.barcode-transparent {
+	gap: 4px;
+	white-space: nowrap;
+	color: var(--text-secondary);
+	font-size: 13px;
+}
+
+.barcode-preview {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	height: 120px;
+	margin-bottom: 12px;
+	padding: 10px;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-control);
+	background-color: var(--well-fill);
+	background-image:
+		linear-gradient(45deg, color-mix(in srgb, var(--text) 7%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--text) 7%, transparent) 75%),
+		linear-gradient(45deg, color-mix(in srgb, var(--text) 7%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--text) 7%, transparent) 75%);
+	background-position: 0 0, 6px 6px;
+	background-size: 12px 12px;
+	overflow: hidden;
+}
+
+.barcode-preview-stage {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+	min-width: 0;
+	min-height: 0;
+}
+
+.barcode-preview-stage > svg {
+	display: block;
+	width: 100%;
+	height: 100%;
+	max-width: 100%;
+	max-height: 100%;
+}
+
+.barcode-preview-hint {
+	position: absolute;
+	color: var(--text-muted);
+	font-size: 12px;
+	pointer-events: none;
+}
+
+.barcode-preview-hint[hidden] {
+	display: none;
+}
+
+#barcodeStatus {
+	color: var(--danger);
+}
+
+@media (max-width: 420px) {
+	.barcode-pair {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}

@@ -273,6 +273,7 @@ func (e *Editor) Objects(page int, ids []string) ([]GraphicObject, error) {
 		if err := e.attachRichTextSnapshot(page, &objects[i]); err != nil {
 			return nil, err
 		}
+		e.captureBarcodeClipboard(page, objects[i])
 	}
 	return objects, nil
 }
@@ -296,7 +297,11 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 	if err != nil {
 		return nil, err
 	}
-	if len(metadata) == 0 {
+	barcodes, err := e.copiedBarcodeMetadata(objects)
+	if err != nil {
+		return nil, err
+	}
+	if len(metadata) == 0 && len(barcodes) == 0 {
 		return e.copyObjectsContext(ctx, page, objects, dx, dy)
 	}
 	var ids []string
@@ -308,6 +313,7 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 		}
 		defer e.bindPageIndex(page)()
 		var tableItems []tableMetadataItem
+		var barcodeItems []barcodeMetadataItem
 		for i := range objects {
 			if meta, ok := metadata[i]; ok {
 				if err := ctx.Err(); err != nil {
@@ -321,8 +327,25 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 					return err
 				}
 			}
+			if bmeta, ok := barcodes[i]; ok {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				layer, idx, err := e.findObject(page, ids[i])
+				if err != nil {
+					return err
+				}
+				item, err := e.prepareBarcodeMetadataItem(page, layer.Objects[idx], bmeta)
+				if err != nil {
+					return err
+				}
+				barcodeItems = append(barcodeItems, item)
+			}
 		}
 		if err := e.putTableMetadataBatch(ctx, page, tableItems); err != nil {
+			return err
+		}
+		if err := e.putBarcodeMetadataBatch(ctx, page, barcodeItems); err != nil {
 			return err
 		}
 		return ctx.Err()
@@ -1475,7 +1498,8 @@ func (e *Editor) expandRichTextObjectIDs(page int, ids []string) []string {
 	}
 	richIndex := e.richTextMetadataIndex()
 	tableIndex := e.tableMetadataIndex()
-	if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 {
+	barcodeIndex := e.barcodeMetadataIndex()
+	if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 && len(barcodeIndex.entries) == 0 {
 		return nil
 	}
 	defer e.bindPageIndex(page)()
@@ -1566,12 +1590,16 @@ func (e *Editor) hasRichTextMetadata(page int, ids []string) bool {
 	pageKey := editorResourceID(e.pages[page].ID)
 	richIndex := e.richTextMetadataIndex()
 	tableIndex := e.tableMetadataIndex()
+	barcodeIndex := e.barcodeMetadataIndex()
 	for _, key := range expanded {
 		refKey := pageKey + "/" + key
 		if _, ok := richIndex.entries[refKey]; ok {
 			return true
 		}
 		if _, ok := tableIndex.entries[refKey]; ok {
+			return true
+		}
+		if _, ok := barcodeIndex.entries[refKey]; ok {
 			return true
 		}
 	}
@@ -1592,6 +1620,7 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 	pageKey := editorResourceID(e.pages[page].ID)
 	richIndex := e.richTextMetadataIndex()
 	tableIndex := e.tableMetadataIndex()
+	barcodeIndex := e.barcodeMetadataIndex()
 	baseRemoved := make(map[string]bool, len(expanded))
 	entries := make(map[int]bool)
 	for _, objKey := range expanded {
@@ -1601,6 +1630,9 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 			entries[entry.index] = true
 		}
 		if entry, ok := tableIndex.entries[refKey]; ok {
+			entries[entry.index] = true
+		}
+		if entry, ok := barcodeIndex.entries[refKey]; ok {
 			entries[entry.index] = true
 		}
 	}
@@ -1675,9 +1707,12 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 			continue
 		}
 		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
+		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
 		defaultFile := "Tags/RichText.xml"
 		if isTable {
 			defaultFile = "Tags/Table.xml"
+		} else if isBarcode {
+			defaultFile = barcodeTagFile
 		}
 		parts := make(map[string][]byte)
 		name, err = e.isolateSharedTagFile(ctx, tags, tagIdx, name, defaultFile, parts)

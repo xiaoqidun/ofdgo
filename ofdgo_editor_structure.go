@@ -115,7 +115,8 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 	if err != nil {
 		return nil, err
 	}
-	if !structureOfficial(tag, root.name.Space) {
+	isBarcode := tag.TypeID == barcodeTagType && root.name.Space == barcodeNamespace
+	if !isBarcode && !structureOfficial(tag, root.name.Space) {
 		structure, err := parseStructure(ctx, data, tag)
 		if err != nil {
 			return nil, err
@@ -125,7 +126,7 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 		}
 	}
 	var patches []editorXMLPatch
-	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace || tag.TypeID == tableTagType && root.name.Space == tableNamespace
+	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace || tag.TypeID == tableTagType && root.name.Space == tableNamespace || isBarcode
 	var walk func(*editorXML, int) (int, int, error)
 	walk = func(node *editorXML, depth int) (int, int, error) {
 		if err := ctx.Err(); err != nil {
@@ -211,6 +212,8 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 	for i, tag := range tags {
 		if tag.TypeID == textTagType && tag.NameSpace == textNamespace {
 			knownTags[i] = false
+		} else if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace {
+			knownTags[i] = true
 		}
 	}
 	if !slices.Contains(knownTags, true) {

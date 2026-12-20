@@ -250,6 +250,8 @@ func isKnownResourceSafeTagMeta(tag CustomTag) bool {
 		return tag.TypeID == richTextTagType
 	case tableNamespace:
 		return tag.TypeID == tableTagType
+	case barcodeNamespace:
+		return tag.TypeID == barcodeTagType
 	case headerFooterNamespace:
 		return tag.TypeID == headerFooterTagType
 	case invoiceNamespace:
@@ -451,13 +453,21 @@ func (r *editorResourceRefs) scanCustomTagEntries(ctx context.Context, input io.
 		isRich := tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace
 		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
 		isHeaderFooter := tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace
-		if isText || isRich || isTable || isHeaderFooter {
+		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
+		if isText || isRich || isTable || isHeaderFooter || isBarcode {
 			if tag.SchemaLoc != "" {
 				return false
 			}
-			matched, err := verifyStructureStream(ctx, data, tag, structureVerifyRootMatch)
-			if err != nil || !matched {
-				return false
+			if isBarcode {
+				root, parseErr := parseEditorXMLContext(ctx, data)
+				if parseErr != nil || root.name.Local != "Barcode" || root.name.Space != barcodeNamespace {
+					return false
+				}
+			} else {
+				matched, err := verifyStructureStream(ctx, data, tag, structureVerifyRootMatch)
+				if err != nil || !matched {
+					return false
+				}
 			}
 			if !scannedInternal {
 				local := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
@@ -979,6 +989,7 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 		rich := token.Name.Space == richTextNamespace
 		tbl := token.Name.Space == tableNamespace
 		hf := token.Name.Space == headerFooterNamespace
+		bc := token.Name.Space == barcodeNamespace
 		known := classifyOFDNamespace(token.Name.Space) != ofdXMLUnknown
 		if plain {
 			known = len(s.stack) == 0 && token.Name.Local == "Text" || len(s.stack) == 1 && s.stack[0] == "Text" && token.Name.Local == "ObjectRef"
@@ -1031,7 +1042,20 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			} else {
 				known = false
 			}
-		} else if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") {
+		} else if bc {
+			if len(s.stack) == 0 {
+				known = token.Name.Local == "Barcode"
+			} else if len(s.stack) == 1 && s.stack[0] == "Barcode" {
+				known = token.Name.Local == "Entry"
+				if known {
+					s.richEntry.Reset()
+				}
+			} else if len(s.stack) == 2 && s.stack[0] == "Barcode" && s.stack[1] == "Entry" {
+				known = token.Name.Local == "ObjectRef"
+			} else {
+				known = false
+			}
+		} else if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter" || s.stack[0] == "Barcode") {
 			known = false
 		}
 		if token.Name.Local == "CustomTags" {
@@ -1062,7 +1086,7 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 				}
 			}
 			tag := CustomTag{TypeID: kind, NameSpace: namespace}
-			internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace || kind == headerFooterTagType && namespace == headerFooterNamespace
+			internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace || kind == headerFooterTagType && namespace == headerFooterNamespace || kind == barcodeTagType && namespace == barcodeNamespace
 			if !internalFontSafe && !isKnownResourceSafeTagMeta(tag) {
 				s.safe = false
 				return false
@@ -1107,7 +1131,7 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 				continue
 			}
 			custom := token.Name.Local == "CustomTags" || ctDepth >= 0
-			if attr.Name.Space != "" || (rich || plain || tbl || hf) && (token.Name.Local != "ObjectRef" || attr.Name.Local != "PageRef") || custom && (token.Name.Local != "CustomTag" || attr.Name.Local != "TypeID" && attr.Name.Local != "NameSpace") {
+			if attr.Name.Space != "" || (rich || plain || tbl || hf || bc) && (token.Name.Local != "ObjectRef" || attr.Name.Local != "PageRef") || custom && (token.Name.Local != "CustomTag" || attr.Name.Local != "TypeID" && attr.Name.Local != "NameSpace") {
 				s.safe = false
 				return false
 			}
@@ -1161,15 +1185,15 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 			s.capture = true
 		}
 	case xml.CharData:
-		if len(s.stack) == 1 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") {
-			if (s.stack[0] == "RichText" && s.richHasEntry || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") && len(bytes.Trim(token, " \t\r\n")) != 0 {
+		if len(s.stack) == 1 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter" || s.stack[0] == "Barcode") {
+			if (s.stack[0] == "RichText" && s.richHasEntry || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter" || s.stack[0] == "Barcode") && len(bytes.Trim(token, " \t\r\n")) != 0 {
 				s.safe = false
 				return false
 			}
-			if s.stack[0] != "Table" && s.stack[0] != "HeaderFooter" {
+			if s.stack[0] != "Table" && s.stack[0] != "HeaderFooter" && s.stack[0] != "Barcode" {
 				s.richText.Write(token)
 			}
-		} else if len(s.stack) == 2 && (s.stack[0] == "RichText" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") && s.stack[1] == "Entry" {
+		} else if len(s.stack) == 2 && (s.stack[0] == "RichText" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter" || s.stack[0] == "Barcode") && s.stack[1] == "Entry" {
 			s.richEntry.Write(token)
 		}
 		if len(s.stack) == 0 && len(bytes.Trim(token, " \t\r\n")) != 0 {
@@ -1220,6 +1244,13 @@ func (s *editorReferenceScan) accept(token xml.Token) bool {
 		}
 		if len(s.stack) == 2 && s.stack[0] == "HeaderFooter" && s.stack[1] == "Entry" {
 			if !headerFooterMetadataFontSafe(s.richEntry.String()) {
+				s.safe = false
+				return false
+			}
+			s.richEntry.Reset()
+		}
+		if len(s.stack) == 2 && s.stack[0] == "Barcode" && s.stack[1] == "Entry" {
+			if !barcodeMetadataFontSafe(s.richEntry.String()) {
 				s.safe = false
 				return false
 			}

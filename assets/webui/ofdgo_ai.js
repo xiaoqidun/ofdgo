@@ -41,6 +41,14 @@ const SVG_ALLOWED_TAGS = new Set([
 ]);
 const ORDER_ALIASES = { front: "top", top: "top", back: "bottom", bottom: "bottom", forward: "up", up: "up", backward: "down", down: "down" };
 const LINE_SHAPES = new Set(["line", "arrow", "double-arrow"]);
+const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross"]);
+const BARCODE_KINDS = new Set(["qr", "code128", "ean13", "pdf417"]);
+const BARCODE_DEFAULTS = {
+	qr: { width: 30, height: 30, errorLevel: "M", showText: false },
+	code128: { width: 50, height: 18, errorLevel: "", showText: true },
+	ean13: { width: 38, height: 22, errorLevel: "", showText: true },
+	pdf417: { width: 64, height: 20, errorLevel: "2", showText: false },
+};
 const DASH_PRESETS = { solid: "", dash: "3 2", dot: "0.3 1.5", dashdot: "3 1.5 0.3 1.5" };
 const CAP_MAP = { butt: "Butt", round: "Round", square: "Square" };
 const JOIN_MAP = { miter: "Miter", round: "Round", bevel: "Bevel" };
@@ -169,7 +177,7 @@ const AI_PROMPTS = {
 			"字体与字符：优先选用[当前状态]列出的可用字体，无匹配时省略font由引擎默认处理，勿臆造字体名；文档内容禁止输出Emoji与生僻装饰符号以免缺字。",
 			"事实与安全：严格以工具真实返回为准，绝不编造；信息脱敏必须用redact_by_pattern，严禁用图形遮挡假脱敏。",
 			"新建与修改：仅未开文档或明确要求另建时调create_document，同轮勿重复新建；改删前先定位，外部散行用edit_paragraph，批量改字用replace_text，表格/发票/批注水印/眉脚/大纲均走对应专用工具，避免删除重建。",
-			"排版与续排：成篇文档首选append_flow_content自动分页，长文按章节分批续排（传入上批endPage与cursorY）直至完整交付；封面与自由版式组合图形、SVG、图片、文字及layout_objects，保持层级清晰、留白克制、无重叠截断。",
+			"排版与续排：成篇文档首选append_flow_content自动分页，长文按章节分批续排（传入上批endPage与cursorY）直至完整交付；封面与自由版式组合图形、条码、SVG、图片、文字及layout_objects，保持层级清晰、留白克制、无重叠截断。",
 			"执行与核验：互不依赖的只读查询可并行调用，写操作顺序执行" + (visionEnabled ? "；复杂排版落位后集中调用一次inspect_page_image巡检并按需微调。" : "。"),
 			"用简洁中文回复最终结果，不使用表情符号。",
 		];
@@ -186,12 +194,13 @@ const AI_PROMPTS = {
 		const fontHint = fonts.length
 			? `可用字体：${fonts.join("、")}。`
 			: (noLocalFont ? "当前浏览器尚未载入可用字体（编辑或新建排版需用户先在右侧“文档”面板点击“系统/添加”载入字体）。" : "");
-		const kindLabels = { richText: "富文本", text: "文字", table: "表格", path: "图形", image: "图片", annotation: "批注", signature: "签章", composite: "组合" };
+		const kindLabels = { richText: "富文本", text: "文字", table: "表格", path: "图形", image: "图片", barcode: "条码", annotation: "批注", signature: "签章", composite: "组合" };
 		let selHint = "";
 		if (Array.isArray(selected) && selected.length) {
 			const parts = selected.slice(0, 6).map(it => {
-				const k = kindLabels[it.kind] || it.type || "对象";
-				const snippet = String(it.text || "").replace(/\s+/g, " ").trim().slice(0, 24);
+				const baseKind = kindLabels[it.kind] || it.type || "对象";
+				const k = it.barcode?.kind ? `${baseKind}(${it.barcode.kind})` : baseKind;
+				const snippet = String(it.barcode?.content || it.text || "").replace(/\s+/g, " ").trim().slice(0, 24);
 				return `${k} id=${it.id} 第${it.page}页 (${roundMM(it.x)},${roundMM(it.y)} ${roundMM(it.width)}×${roundMM(it.height)}mm${snippet ? ` “${snippet}”` : ""})`;
 			});
 			const extraIDs = selected.slice(6).map(it => String(it.id || "").trim()).filter(Boolean);
@@ -1424,6 +1433,7 @@ function buildTableMatrix(tbl) {
 
 function classifyPageObject(o) {
 	if (o?.table || o?.type === "TableObject") return "table";
+	if (o?.barcode) return "barcode";
 	if (o?.type === "Signature" || (typeof o?.id === "string" && o.id.startsWith("signature:"))) return "signature";
 	if (o?.type === "Annotation" || (typeof o?.id === "string" && o.id.startsWith("annotation:"))) return "annotation";
 	if (o?.richText) return "richText";
@@ -1784,6 +1794,44 @@ function normalizeObjectActionsInput(rawList, pages) {
 	return out;
 }
 
+function formatBarcodeInfo(bc) {
+	if (!bc || typeof bc !== "object") return undefined;
+	const kind = String(bc.kind || "").trim().toLowerCase();
+	const out = { kind, content: String(bc.content ?? "") };
+	if (bc.errorLevel) out.errorLevel = String(bc.errorLevel);
+	if (kind === "code128" || kind === "ean13") out.showText = Boolean(bc.showText);
+	else if (typeof bc.showText === "boolean" && bc.showText) out.showText = true;
+	if (bc.foreground) out.foreground = String(bc.foreground);
+	if (bc.background) out.background = String(bc.background);
+	return out;
+}
+
+function buildBarcodeOptions(raw, prev = null) {
+	const prevKind = prev?.kind ? String(prev.kind).trim().toLowerCase() : "";
+	const kind = raw.kind !== undefined ? String(raw.kind || "").trim().toLowerCase() : (prevKind || "qr");
+	if (!BARCODE_KINDS.has(kind)) throw new Error("条码类型须为qr、code128、ean13或pdf417");
+	const content = raw.content !== undefined ? String(raw.content) : String(prev?.content ?? "");
+	if (!content.trim()) throw new Error("条码内容不能为空");
+	const sameKind = Boolean(prevKind && prevKind === kind);
+	const def = BARCODE_DEFAULTS[kind];
+	const fgRaw = raw.foreground !== undefined ? String(raw.foreground).trim() : String(prev?.foreground || "").trim();
+	const bgRaw = raw.background !== undefined ? String(raw.background).trim() : String(prev?.background || "").trim();
+	const opts = {
+		kind,
+		content,
+		foreground: fgRaw || "#000000",
+		background: bgRaw || "#ffffff",
+	};
+	if (kind === "qr" || kind === "pdf417") {
+		const errRaw = raw.errorLevel !== undefined ? String(raw.errorLevel).trim() : (sameKind ? String(prev?.errorLevel || "").trim() : "");
+		opts.errorLevel = errRaw || def.errorLevel;
+	}
+	if (kind === "code128" || kind === "ean13") {
+		opts.showText = typeof raw.showText === "boolean" ? raw.showText : (sameKind ? Boolean(prev?.showText) : def.showText);
+	}
+	return opts;
+}
+
 function describePageObject(o) {
 	const kind = classifyPageObject(o);
 	const out = {
@@ -1835,6 +1883,9 @@ function describePageObject(o) {
 			out.pixelHeight = Math.trunc(Number(o.imageHeight));
 		}
 		if (o.cropped) out.cropped = true;
+	} else if (kind === "barcode") {
+		const bc = formatBarcodeInfo(o.barcode);
+		if (bc) out.barcode = bc;
 	} else if (kind === "signature") {
 		if (o.sealName) out.sealName = String(o.sealName);
 		if (o.sealType) out.sealType = String(o.sealType);
@@ -1866,6 +1917,8 @@ async function describeCreatedObject(ctx, pageIdx, fallback = {}, createdID = ""
 				res.pixelWidth = Math.trunc(Number(obj.imageWidth));
 				res.pixelHeight = Math.trunc(Number(obj.imageHeight));
 			}
+			const bc = formatBarcodeInfo(obj.barcode);
+			if (bc) res.barcode = bc;
 		}
 	} catch {}
 	return res;
@@ -2401,7 +2454,7 @@ const AI_TOOLS = [
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
 				parentID: { type: "string", description: "可选父容器ID（传\"template:<id>\"列出指定模板对象，或传复合图元/批注ID列出内部子对象，如\"45\"、\"template:1/0\"）" },
-				kind: { type: "string", enum: ["all", "text", "table", "shape", "image", "composite", "annotation", "signature"], description: "筛选对象类型，默认all" },
+				kind: { type: "string", enum: ["all", "text", "table", "shape", "image", "barcode", "composite", "annotation", "signature"], description: "筛选对象类型，默认all" },
 				offset: { type: "integer", description: "分页偏移，默认0" },
 				limit: { type: "integer", description: "返回条数上限，默认120，最大500" },
 			},
@@ -2437,7 +2490,7 @@ const AI_TOOLS = [
 	{
 		name: "get_object_detail",
 		label: () => "详查对象",
-		description: "按对象ID查询指定页对象的完整未截断详情（含能力、容器/模板来源、旋转角、透明度、虚线/渐变/图案/边框/链接、富文本runs与排版、表格全量矩阵、图片裁剪框及签章元数据），可选读取对象动作列表。",
+		description: "按对象ID查询指定页对象的完整未截断详情（含能力、容器/模板来源、旋转角、透明度、虚线/渐变/图案/边框/链接、富文本runs与排版、表格全量矩阵、条码参数、图片裁剪框及签章元数据），可选读取对象动作列表。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -2575,6 +2628,9 @@ const AI_TOOLS = [
 					else if (o.imageBounds) item.cropped = ["x", "y", "width", "height"].some(k => Math.abs((Number(o[k]) || 0) - (Number(o.imageBounds[k]) || 0)) > 1e-4);
 					const border = formatObjectBorderDetail(o);
 					if (border) item.borderStyle = border;
+				} else if (kind === "barcode") {
+					const bc = formatBarcodeInfo(o.barcode);
+					if (bc) item.barcode = bc;
 				} else if (kind === "signature") {
 					if (o.sealName) item.sealName = String(o.sealName);
 					if (o.sealType) item.sealType = String(o.sealType);
@@ -4075,17 +4131,20 @@ const AI_TOOLS = [
 	{
 		name: "insert_shape",
 		label: () => "插入图形",
-		description: "在指定页插入矢量图形（直线/箭头/双箭头/矩形/椭圆），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；rectangle/ellipse为左上角坐标与宽高。",
+		description: "在指定页插入矢量图形（线条：line直线/arrow箭头/double-arrow双箭头；框体：rectangle矩形/rounded-rectangle圆角矩形/ellipse椭圆/triangle三角形/diamond菱形/hexagon六边形/star五角星/callout气泡/check勾选/cross叉号/checkbox已选复选框/unchecked未选复选框），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；其余12种框体均为左上角坐标与宽高。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
-				shape: { type: "string", enum: ["line", "arrow", "double-arrow", "rectangle", "ellipse"] },
+				shape: {
+					type: "string",
+					enum: ["line", "arrow", "double-arrow", "rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon", "star", "callout", "check", "cross", "checkbox", "unchecked"],
+				},
 				x: { type: "number", description: "起点或左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "起点或左上角Y坐标mm（支持0）" },
 				w: { type: "number", description: "宽度或水平位移mm（竖直线传0）" },
 				h: { type: "number", description: "高度或垂直位移mm（水平线传0）" },
-				fill: { type: "boolean", description: "是否填充（提供fillGradient时默认true）" },
+				fill: { type: "boolean", description: "是否填充（提供fillGradient时默认true；开放图形不填充）" },
 				fillColor: { type: "string", description: "填充色#RRGGBB或#RRGGBBAA" },
 				fillGradient: GRADIENT_SCHEMA,
 				stroke: { type: "boolean", description: "是否描边，默认true" },
@@ -4101,9 +4160,10 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
-			const rawShape = String(args.shape || "rectangle");
-			const shape = rawShape === "doubleArrow" ? "double-arrow" : rawShape;
-			const isLine = shape === "line" || shape === "arrow" || shape === "double-arrow";
+			const rawShape = String(args.shape || "rectangle").trim();
+			const shape = rawShape === "doubleArrow" ? "double-arrow" : (rawShape === "roundedRectangle" ? "rounded-rectangle" : rawShape);
+			const isLine = LINE_SHAPES.has(shape);
+			const isOpen = OPEN_SHAPES.has(shape);
 			const x = finiteCoord(args.x, 20);
 			const y = finiteCoord(args.y, 20);
 			let w = finiteCoord(args.w ?? args.width, 30);
@@ -4114,9 +4174,9 @@ const AI_TOOLS = [
 				w = Math.max(0.2, w);
 				h = Math.max(0.2, h);
 			}
-			const fillGradient = isLine ? null : normalizeGradientInput(args.fillGradient);
+			const fillGradient = isOpen ? null : normalizeGradientInput(args.fillGradient);
 			const strokeGradient = normalizeGradientInput(args.strokeGradient);
-			const fill = isLine ? false : (typeof args.fill === "boolean" ? args.fill : Boolean(fillGradient));
+			const fill = isOpen ? false : (typeof args.fill === "boolean" ? args.fill : Boolean(fillGradient));
 			const stroke = args.stroke !== false;
 			const extra = {};
 			if (args.opacity !== undefined && Number.isFinite(Number(args.opacity))) {
@@ -4134,6 +4194,52 @@ const AI_TOOLS = [
 			const createdID = ctx.getState().lastChangedIDs?.[0] || "";
 			await ctx.navigatePage(pageIdx);
 			return { detail: `第${pageIdx + 1}页`, result: await describeCreatedObject(ctx, pageIdx, { x: roundMM(x), y: roundMM(y), width: roundMM(Math.abs(w)), height: roundMM(Math.abs(h)) }, createdID) };
+		},
+	},
+	{
+		name: "insert_barcode",
+		label: () => "插入条码",
+		description: "在指定页插入纯矢量条码（qr二维码支持中文/URL、code128一维条码、ean13商品条码、pdf417国标公文二维条码），原生支持坐标/尺寸、纠错级别、一维下方明文与前景/背景色，返回新建objectID与外接框。",
+		parameters: {
+			type: "object",
+			properties: {
+				page: { type: "integer", description: "页码（1基），默认当前页" },
+				kind: { type: "string", enum: ["qr", "code128", "ean13", "pdf417"], description: "条码类型，默认qr" },
+				content: { type: "string", description: "条码内容（必填）" },
+				x: { type: "number", description: "左上角X坐标mm（支持0）" },
+				y: { type: "number", description: "左上角Y坐标mm（支持0）" },
+				width: { type: "number", description: "宽度mm（可选；缺省按码制默认：qr 30、code128 50、ean13 38、pdf417 64）" },
+				height: { type: "number", description: "高度mm（可选；缺省按码制默认：qr同width或30、code128 18、ean13 22、pdf417 20）" },
+				errorLevel: { type: "string", description: "纠错级别（可选；qr为L/M/Q/H默认M，pdf417为0-8默认2）" },
+				showText: { type: "boolean", description: "code128/ean13是否显示下方矢量明文，默认true" },
+				foreground: { type: "string", description: "前景色#RRGGBB或#RRGGBBAA，默认#000000" },
+				background: { type: "string", description: "背景色#RRGGBB/#RRGGBBAA或transparent透明底，默认#ffffff" },
+			},
+			required: ["kind", "content", "x", "y"],
+		},
+		async run(ctx, args) {
+			if (!ctx.getState().doc) await ctx.createBlankDocument("", 210, 297);
+			await ctx.ensureEditing();
+			const st = ctx.getState();
+			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
+			const opts = buildBarcodeOptions(args);
+			const def = BARCODE_DEFAULTS[opts.kind];
+			const x = finiteCoord(args.x, 20);
+			const y = finiteCoord(args.y, 20);
+			const rawW = Number(args.width);
+			const rawH = Number(args.height);
+			const hasW = args.width !== undefined && Number.isFinite(rawW) && rawW > 0;
+			const hasH = args.height !== undefined && Number.isFinite(rawH) && rawH > 0;
+			const width = Math.max(4, hasW ? rawW : (opts.kind === "qr" && hasH ? rawH : def.width));
+			const height = Math.max(4, hasH ? rawH : (opts.kind === "qr" && hasW ? rawW : def.height));
+			const ok = await ctx.changeDocument("ofdgoInsertBarcode", pageIdx, x, y, width, height, JSON.stringify(opts));
+			if (!ok) throw new Error("插入条码失败");
+			const createdID = ctx.getState().lastChangedIDs?.[0] || "";
+			await ctx.navigatePage(pageIdx);
+			return {
+				detail: `第${pageIdx + 1}页`,
+				result: await describeCreatedObject(ctx, pageIdx, { x: roundMM(x), y: roundMM(y), width: roundMM(width), height: roundMM(height), barcode: formatBarcodeInfo(opts) }, createdID),
+			};
 		},
 	},
 	{
@@ -4549,7 +4655,7 @@ const AI_TOOLS = [
 	{
 		name: "update_object",
 		label: () => "修改对象",
-		description: "原地修改已有对象（支持正文、template:模板对象、复合子对象及签章；改模板影响绑定页）：支持改文字/富文本与frameWidth、图形样式与shapeKind、图片/签章换图与裁剪边框、透明度/链接/动作，以及定位缩放、平移、旋转、翻转、错切、层级与对齐分布。",
+		description: "原地修改已有对象（支持正文、template:模板对象、复合子对象及签章；改模板影响绑定页）：支持改文字/富文本与frameWidth、图形样式与shapeKind、条码属性、图片/签章换图与裁剪边框、透明度/链接/动作，以及定位缩放、平移、旋转、翻转、错切、层级与对齐分布。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -4582,6 +4688,12 @@ const AI_TOOLS = [
 				cap: { type: "string", enum: ["Butt", "Round", "Square"], description: "线帽" },
 				join: { type: "string", enum: ["Miter", "Round", "Bevel"], description: "拐角" },
 				shapeKind: { type: "string", enum: ["line", "arrow", "double-arrow"], description: "直线/箭头类型" },
+				barcodeKind: { type: "string", enum: ["qr", "code128", "ean13", "pdf417"], description: "条码类型" },
+				barcodeContent: { type: "string", description: "条码内容" },
+				errorLevel: { type: "string", description: "条码纠错级别（qr为L/M/Q/H，pdf417为0-8）" },
+				showText: { type: "boolean", description: "一维条码是否显示下方明文" },
+				foreground: { type: "string", description: "条码前景色#RRGGBB(AA)" },
+				background: { type: "string", description: "条码背景色#RRGGBB(AA)或transparent" },
 				opacity: { type: "number", description: "不透明度0至1" },
 				borderStyle: {
 					type: "object",
@@ -4978,16 +5090,62 @@ const AI_TOOLS = [
 				if (!ok) throw new Error("调整图片适应失败");
 				applied++;
 			}
+			const hasBarcodeEdit = args.barcodeKind !== undefined || args.barcodeContent !== undefined
+				|| args.errorLevel !== undefined || typeof args.showText === "boolean"
+				|| args.foreground !== undefined || args.background !== undefined;
 			const nextLineKind = args.shapeKind !== undefined ? String(args.shapeKind || "").trim().toLowerCase() : "";
 			const hasAbsSize = (!richWidthOnly && args.width !== undefined) || args.height !== undefined;
 			const hasAbsPos = args.x !== undefined || args.y !== undefined;
 			let curBox = found;
-			if ((nextLineKind || hasAbsSize || hasAbsPos) && applied > 0) {
+			if ((hasBarcodeEdit || nextLineKind || hasAbsSize || hasAbsPos) && applied > 0) {
 				const latest = await ctx.callWASM("ofdgoObjectDetail", pageIdx, [mainID]).catch(() => null);
 				const refreshed = (latest?.objects || []).find(o => o.id === mainID);
 				if (refreshed) curBox = refreshed;
 			}
 			let geomHandled = false;
+			if (hasBarcodeEdit) {
+				requested = true;
+				const barcodeTargets = hitIDs.filter(tid => (tid === mainID ? (curBox?.barcode || objMap.get(tid)?.barcode) : objMap.get(tid)?.barcode));
+				if (!barcodeTargets.length) {
+					unsupported = true;
+				} else {
+					const hasExistingTransform = Math.abs(Number(curBox?.angle) || 0) > 1e-4 || Boolean(curBox?.oriented);
+					const mergeBox = hitIDs.length === 1 && barcodeTargets.length === 1 && (hasAbsPos || hasAbsSize) && !nextLineKind && !hasExistingTransform;
+					const patch = {
+						kind: args.barcodeKind,
+						content: args.barcodeContent,
+						errorLevel: args.errorLevel,
+						showText: args.showText,
+						foreground: args.foreground,
+						background: args.background,
+					};
+					if (mergeBox) {
+						const opts = buildBarcodeOptions(patch, curBox?.barcode || objMap.get(mainID)?.barcode);
+						const nx = args.x !== undefined ? finiteCoord(args.x, curBox.x) : curBox.x;
+						const ny = args.y !== undefined ? finiteCoord(args.y, curBox.y) : curBox.y;
+						const hasW = args.width !== undefined;
+						const hasH = args.height !== undefined;
+						let nw = hasW && Number.isFinite(Number(args.width)) ? Math.max(4, Number(args.width)) : Math.max(4, Number(curBox.width) || 30);
+						let nh = hasH && Number.isFinite(Number(args.height)) ? Math.max(4, Number(args.height)) : Math.max(4, Number(curBox.height) || 30);
+						if (opts.kind === "qr" && hasW !== hasH) {
+							if (hasW) nh = nw;
+							else nw = nh;
+						}
+						const ok = await ctx.changeDocument("ofdgoUpdateBarcode", pageIdx, mainID, nx, ny, nw, nh, JSON.stringify(opts));
+						if (!ok) throw new Error("修改条码失败");
+						geomHandled = true;
+						applied++;
+					} else {
+						for (const tid of barcodeTargets) {
+							const prevBC = tid === mainID ? (curBox?.barcode || objMap.get(tid)?.barcode) : objMap.get(tid)?.barcode;
+							const opts = buildBarcodeOptions(patch, prevBC);
+							const ok = await ctx.changeDocument("ofdgoUpdateBarcode", pageIdx, tid, JSON.stringify(opts));
+							if (!ok) throw new Error("修改条码失败");
+							applied++;
+						}
+					}
+				}
+			}
 			if (nextLineKind) {
 				requested = true;
 				if (!LINE_SHAPES.has(nextLineKind)) throw new Error("直线箭头类型须为line、arrow或double-arrow");
@@ -8763,6 +8921,7 @@ export function createAssistantFeature(api) {
 				width: roundMM(it.width),
 				height: roundMM(it.height),
 				text: it.text || "",
+				...(it.barcode ? { barcode: formatBarcodeInfo(it.barcode) } : {}),
 			}))
 			: [];
 	};

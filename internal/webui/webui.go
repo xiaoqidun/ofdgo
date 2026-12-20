@@ -89,6 +89,8 @@ const (
 	webuiTableNamespace        = "https://ofdgo.aite.me/ns/table/1"
 	webuiHeaderFooterTagType   = "OFDGo.HeaderFooter"
 	webuiHeaderFooterNamespace = "https://ofdgo.aite.me/ns/header-footer/1"
+	webuiBarcodeTagType        = "OFDGo.Barcode"
+	webuiBarcodeNamespace      = "https://ofdgo.aite.me/ns/barcode/1"
 )
 
 // pageCapabilityValidBit 标记页面能力缓存条目已精确计算
@@ -1873,7 +1875,7 @@ func sameExternalCustomTags(ctx context.Context, previous, current *ofdgo.Reader
 	return slices.Equal(externalCustomTags(prevTags), externalCustomTags(currTags))
 }
 
-// externalCustomTags 过滤掉编辑器内部普通文字、富文本、表格与页眉页脚排版标引
+// externalCustomTags 过滤掉编辑器内部普通文字、富文本、表格、页眉页脚与条码排版标引
 // 入参: tags 完整自定义标引列表
 // 返回: []ofdgo.CustomTag 外部自定义标引列表
 func externalCustomTags(tags []ofdgo.CustomTag) []ofdgo.CustomTag {
@@ -1889,6 +1891,9 @@ func externalCustomTags(tags []ofdgo.CustomTag) []ofdgo.CustomTag {
 			continue
 		}
 		if tag.TypeID == webuiHeaderFooterTagType && tag.NameSpace == webuiHeaderFooterNamespace {
+			continue
+		}
+		if tag.TypeID == webuiBarcodeTagType && tag.NameSpace == webuiBarcodeNamespace {
 			continue
 		}
 		result = append(result, tag)
@@ -2554,6 +2559,12 @@ func estimateEditorObjectsBytes(objects []any) int64 {
 		}
 		if tb, ok := item["table"]; ok {
 			total += estimateEditorTableBytes(tb)
+		}
+		if bc, ok := item["barcode"].(map[string]any); ok {
+			total += 256
+			if content, ok := bc["content"].(string); ok {
+				total += int64(len(content))
+			}
 		}
 	}
 	return total
@@ -7561,7 +7572,7 @@ func (e *businessEngine) checkDocument(name string) error {
 		return nil
 	}
 	switch name {
-	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground",
+	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground", "ofdgoPreviewBarcode",
 		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats":
 		return nil
 	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected":
@@ -13116,6 +13127,9 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoFontPreferenceOrder":        e.fontPreferenceOrder,
 		"ofdgoInsertImage":                e.insertImage,
 		"ofdgoInsertSVG":                  e.insertSVG,
+		"ofdgoPreviewBarcode":             e.previewBarcode,
+		"ofdgoInsertBarcode":              e.insertBarcode,
+		"ofdgoUpdateBarcode":              e.updateBarcode,
 		"ofdgoInsertShape":                e.insertShape,
 		"ofdgoUpdatePathStyle":            e.updatePathStyle,
 		"ofdgoReplaceImage":               e.replaceImage,

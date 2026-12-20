@@ -729,6 +729,51 @@ func stripSVGObjectGroup(svg, id string) string {
 	return out.String()
 }
 
+// barcodeInfoMap 将条码信息结构转换为前端对象属性映射
+// 入参: info 条码详情
+// 返回: map[string]any 前端条码描述
+func barcodeInfoMap(info ofdgo.BarcodeInfo) map[string]any {
+	return map[string]any{
+		"kind":       string(info.Kind),
+		"content":    info.Content,
+		"errorLevel": info.ErrorLevel,
+		"showText":   info.ShowText,
+		"foreground": info.Foreground,
+		"background": info.Background,
+	}
+}
+
+// indexBarcodes 将页面条码列表按对象标识建立快速查找表
+// 入参: list 页面条码列表
+// 返回: map[string]ofdgo.BarcodeInfo 按对象标识索引的条码映射
+func indexBarcodes(list []ofdgo.BarcodeInfo) map[string]ofdgo.BarcodeInfo {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make(map[string]ofdgo.BarcodeInfo, len(list))
+	for _, item := range list {
+		if item.ID != "" {
+			out[item.ID] = item
+		}
+	}
+	return out
+}
+
+// applyEditorBarcode 为条码复合对象附带条码属性并修正编辑能力，防止前端工具栏闪灰或拆散条码
+// 入参: item 画布对象映射, info 条码详情
+func applyEditorBarcode(item map[string]any, info ofdgo.BarcodeInfo) {
+	item["barcode"] = barcodeInfoMap(info)
+	if caps, ok := item["capabilities"].(map[string]any); ok {
+		caps["update"] = true
+		caps["children"] = false
+		caps["ungroup"] = false
+		if caps["reasonCode"] == string(ofdgo.EditUnsupportedObject) && caps["transform"] == true && caps["copy"] == true {
+			delete(caps, "reason")
+			delete(caps, "reasonCode")
+		}
+	}
+}
+
 // editorSummary 获取当前编辑文档状态
 // 返回: editorInfo 文档信息
 func (e *businessEngine) editorSummary() editorInfo {
@@ -906,6 +951,7 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 	var page *ofdgo.PageContent
 	var info map[string]ofdgo.ObjectInfo
 	var stamps []ofdgo.SignatureStampCapability
+	var barcodes []ofdgo.BarcodeInfo
 	var revision uint64
 	var err error
 	e.withEditor(func() {
@@ -922,10 +968,14 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 			return
 		}
 		stamps, err = e.currentEditor.PageSignatureStampCapabilities(index)
+		if err == nil {
+			barcodes, _ = e.currentEditor.PageBarcodes(index)
+		}
 	})
 	if err != nil {
 		return nil, err
 	}
+	barcodesByID := indexBarcodes(barcodes)
 	type editorTemplateMembers struct {
 		id         string
 		normID     string
@@ -1137,7 +1187,9 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 		for _, object := range layer.Objects {
 			if object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.Clips == nil {
 				if id, ok := graphicObjectID(object); ok {
-					tableCandidates = append(tableCandidates, id)
+					if _, isBarcode := barcodesByID[id]; !isBarcode {
+						tableCandidates = append(tableCandidates, id)
+					}
 				}
 			}
 		}
@@ -1280,7 +1332,7 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				if object.Type == "PathObject" {
 					path := object.PathObject
 					kind, geometry := path.Shape()
-					if capability.Update && (kind == "" || kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) {
+					if capability.Update && (kind == "" || kind.IsFramed()) {
 						if frameKind, box, matrix := path.ShapeFrame(); frameKind != "" && (kind == "" || !shapeMatrixUpright(matrix)) {
 							if hasOffset {
 								matrix = shift.Multiply(matrix)
@@ -1439,6 +1491,8 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 				if entry.object.Type == "CompositeObject" {
 					if tableSnap, isTable := tableSnapshots[entry.id]; isTable {
 						e.editorTable(entry.item, entry.object, tableSnap.table, index, tableSnap.frame, tableSnap.matrix, tableSnap.layout)
+					} else if bc, isBarcode := barcodesByID[entry.id]; isBarcode {
+						applyEditorBarcode(entry.item, bc)
 					} else if value, richErr := e.currentEditor.RichText(index, entry.id); richErr == nil {
 						if local, matrix, frameErr := e.currentEditor.RichTextFrame(index, entry.id); frameErr == nil {
 							if hasOffset {
@@ -1622,6 +1676,7 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 	var hits []ofdgo.PageHitObject
 	var stamps []ofdgo.SignatureStampCapability
 	var rawStampDetails []ofdgo.SignatureStampDetail
+	var barcodes []ofdgo.BarcodeInfo
 	var revision uint64
 	var err error
 	var detailErr error
@@ -1632,6 +1687,7 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 		if err != nil {
 			return
 		}
+		barcodes, _ = e.currentEditor.PageBarcodes(index)
 		if hasSig {
 			stamps, err = e.currentEditor.PageSignatureStampCapabilities(index)
 			if err == nil && len(stamps) > 0 {
@@ -1642,6 +1698,7 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	barcodesByID := indexBarcodes(barcodes)
 	if detailErr != nil && (ctx.Err() != nil || errors.Is(detailErr, context.Canceled) || errors.Is(detailErr, context.DeadlineExceeded)) {
 		return nil, detailErr
 	}
@@ -1718,6 +1775,10 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 			item["canSaveImage"] = hit.ResourceID != ""
 			if hit.ResourceID != "" {
 				item["imageResource"] = hit.ResourceID
+			}
+		} else if hit.Type == "CompositeObject" {
+			if bc, ok := barcodesByID[hit.ID]; ok {
+				applyEditorBarcode(item, bc)
 			}
 		}
 		objects = append(objects, item)
@@ -2068,6 +2129,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 		return nil, err
 	}
 	var page *ofdgo.PageContent
+	var barcodes []ofdgo.BarcodeInfo
 	var revision uint64
 	var pageErr error
 	e.withEditor(func() {
@@ -2076,10 +2138,14 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 		}
 		revision = e.currentEditor.Revision()
 		page, pageErr = e.currentEditor.PageContext(ctx, index)
+		if pageErr == nil {
+			barcodes, _ = e.currentEditor.PageBarcodes(index)
+		}
 	})
 	if pageErr != nil {
 		return nil, pageErr
 	}
+	barcodesByID := indexBarcodes(barcodes)
 	sessionPage, _ := e.currentSession.pageContent(index)
 	if sessionPage == nil {
 		sessionPage = page
@@ -2461,7 +2527,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 			if infoErr != nil {
 				return
 			}
-			if loc.object.Type == "CompositeObject" && loc.object.CompositeObject != nil && loc.object.CompositeObject.Clips == nil {
+			if _, isBarcode := barcodesByID[id]; !isBarcode && loc.object.Type == "CompositeObject" && loc.object.CompositeObject != nil && loc.object.CompositeObject.Clips == nil {
 				if t, local, mat, lay, tErr := e.currentEditor.TableSnapshot(index, id); tErr == nil {
 					if _, richErr := e.currentEditor.RichText(index, id); richErr != nil {
 						if hasOffset {
@@ -2530,7 +2596,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 			scale = e.editorPathScale(*object.PathObject)
 			path := object.PathObject
 			kind, geometry := path.Shape()
-			if capability.Update && (kind == "" || kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) {
+			if capability.Update && (kind == "" || kind.IsFramed()) {
 				if frameKind, fBox, matrix := path.ShapeFrame(); frameKind != "" && (kind == "" || !shapeMatrixUpright(matrix)) {
 					if hasOffset {
 						matrix = shift.Multiply(matrix)
@@ -2630,6 +2696,8 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 			if object.Type == "CompositeObject" {
 				if isTable {
 					e.editorTable(item, object, tableVal, index, tableFrame, tableMatrix, tableLayout)
+				} else if bc, isBarcode := barcodesByID[id]; isBarcode {
+					applyEditorBarcode(item, bc)
 				} else if value, richErr := e.currentEditor.RichText(index, id); richErr == nil {
 					if local, matrix, frameErr := e.currentEditor.RichTextFrame(index, id); frameErr == nil {
 						if hasOffset {
@@ -3513,7 +3581,7 @@ func (e *businessEngine) buildCompositeMemberBase(pageIndex int, revision uint64
 		item["imageResource"] = member.Object.ImageObject.ResourceID
 	}
 	if kind, geometry := member.Shape(); kind != "" {
-		if (kind == ofdgo.ShapeRectangle || kind == ofdgo.ShapeEllipse) && member.Object.PathObject != nil {
+		if kind.IsFramed() && member.Object.PathObject != nil {
 			if frameKind, shapeBox, matrix := member.ShapeFrame(); frameKind != "" && !shapeMatrixUpright(matrix) {
 				if hasOffset {
 					matrix = shift.Multiply(matrix)
@@ -9143,7 +9211,8 @@ func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	path, err := ofdgo.NewShape(ofdgo.ShapeKind(args[1].String()), box)
+	kind := ofdgo.ShapeKind(args[1].String())
+	path, err := ofdgo.NewShape(kind, box)
 	if err != nil {
 		return nil, err
 	}
@@ -9161,6 +9230,9 @@ func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 			scopeArgs = args[12:]
 		}
 		if hasExtra {
+			if kind.IsOpen() {
+				extra.FillGradient = nil
+			}
 			localBox := ofdgo.Box{W: max(0.01, math.Abs(box.W)), H: max(0.01, math.Abs(box.H))}
 			if b, bErr := ofdgo.ParseBox(path.Boundary); bErr == nil && b.W > 0 && b.H > 0 {
 				localBox = ofdgo.Box{W: b.W, H: b.H}
@@ -9169,6 +9241,10 @@ func (e *businessEngine) insertShape(args []platformValue) (any, error) {
 				return nil, err
 			}
 		}
+	}
+	if kind.IsOpen() {
+		fill, stroke := false, true
+		style.Fill, style.FillColor, style.Stroke = &fill, nil, &stroke
 	}
 	updated, err := ofdgo.StylePath(path, style)
 	if err != nil {
@@ -10969,4 +11045,106 @@ func (e *businessEngine) appendFlowContent(args []platformValue) (any, error) {
 		AddedFonts:  addedFonts,
 		SelectedIDs: flowRes.ObjectIDs,
 	}, nil
+}
+
+// previewBarcode 零写事务即时生成纯矢量条码预览SVG
+// 入参: args 条码选项JSON及可选宽高（毫米）
+// 返回: any 包含svg字段的响应, error 参数解析或编码错误
+func (e *businessEngine) previewBarcode(args []platformValue) (any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("missing barcode preview arguments")
+	}
+	var opts ofdgo.BarcodeOptions
+	if err := json.Unmarshal([]byte(args[0].String()), &opts); err != nil {
+		return nil, err
+	}
+	w, h := 50.0, 20.0
+	if opts.Kind == ofdgo.BarcodeQR {
+		w, h = 30.0, 30.0
+	}
+	if len(args) > 1 && args[1].Type() == platformTypeNumber {
+		if v := args[1].Float(); v > 0 {
+			w = v
+		}
+	}
+	if len(args) > 2 && args[2].Type() == platformTypeNumber {
+		if v := args[2].Float(); v > 0 {
+			h = v
+		}
+	}
+	svg, err := ofdgo.EncodeBarcodeSVG(opts, ofdgo.Box{W: w, H: h})
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{"svg": svg}), nil
+}
+
+// insertBarcode 在指定页面原子插入矢量条码复合对象并返回新选区
+// 入参: args 页码、横纵坐标毫米、宽高毫米及条码选项JSON
+// 返回: any 文档信息及新条码选中标识, error 校验、编码或提交错误
+func (e *businessEngine) insertBarcode(args []platformValue) (any, error) {
+	if len(args) < 6 {
+		return nil, fmt.Errorf("missing barcode insert arguments")
+	}
+	var opts ofdgo.BarcodeOptions
+	if err := json.Unmarshal([]byte(args[5].String()), &opts); err != nil {
+		return nil, err
+	}
+	page := args[0].Int()
+	rawBox := ofdgo.Box{X: args[1].Float(), Y: args[2].Float(), W: args[3].Float(), H: args[4].Float()}
+	var id string
+	result, err := e.changeObjects(func() error {
+		box, err := e.pageBoxFromViewport(page, rawBox)
+		if err != nil {
+			return err
+		}
+		id, err = e.currentEditor.InsertBarcode(page, box, opts)
+		return err
+	})
+	return tableSelectionResult(result, err, id)
+}
+
+// updateBarcode 原位或按新位置尺寸更新页面条码并返回选中标识
+// 入参: args 3参(页码、对象标识、选项JSON)或7参(页码、对象标识、横纵坐标毫米、宽高毫米、选项JSON)
+// 返回: any 文档信息及当前条码选中标识, error 校验、编码或提交错误
+func (e *businessEngine) updateBarcode(args []platformValue) (any, error) {
+	if len(args) != 3 && len(args) < 7 {
+		return nil, fmt.Errorf("missing barcode update arguments")
+	}
+	page := args[0].Int()
+	id := strings.TrimSpace(args[1].String())
+	if id == "" {
+		return nil, fmt.Errorf("missing barcode object id")
+	}
+	var optionsJSON string
+	var rawBox ofdgo.Box
+	hasBox := false
+	if len(args) >= 7 {
+		optionsJSON = args[6].String()
+		if args[2].Type() == platformTypeNumber && args[3].Type() == platformTypeNumber && args[4].Type() == platformTypeNumber && args[5].Type() == platformTypeNumber {
+			w, h := args[4].Float(), args[5].Float()
+			if w > 0 && h > 0 {
+				rawBox = ofdgo.Box{X: args[2].Float(), Y: args[3].Float(), W: w, H: h}
+				hasBox = true
+			}
+		}
+	} else {
+		optionsJSON = args[2].String()
+	}
+	var opts ofdgo.BarcodeOptions
+	if err := json.Unmarshal([]byte(optionsJSON), &opts); err != nil {
+		return nil, err
+	}
+	result, err := e.changeObjects(func() error {
+		var boxPtr *ofdgo.Box
+		if hasBox {
+			box, err := e.pageBoxFromViewport(page, rawBox)
+			if err != nil {
+				return err
+			}
+			boxPtr = &box
+		}
+		return e.currentEditor.UpdateBarcode(page, id, boxPtr, opts)
+	})
+	return tableSelectionResult(result, err, id)
 }

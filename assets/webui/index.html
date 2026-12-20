@@ -120,9 +120,9 @@
 				<button id="insertTextButton" class="button" type="button" data-pressed="false">文字</button>
 				<button id="insertTableButton" class="button" type="button" data-pressed="false">表格</button>
 				<button id="insertImageButton" class="button" type="button">图片</button>
-				<div class="tool-split"><button id="shapeButton" class="button" type="button" data-pressed="false">形状</button><select id="shapeTool"><option value="" hidden>形状</option><option value="rectangle">矩形</option><option value="ellipse">椭圆</option></select></div>
-				<button id="drawLineButton" class="button" type="button" data-pressed="false">直线</button>
-				<div class="tool-split"><button id="arrowButton" class="button" type="button" data-pressed="false">箭头</button><select id="arrowTool"><option value="" hidden>箭头</option><option value="arrow">单向</option><option value="double-arrow">双向</option><option value="line">直线</option></select></div>
+				<div class="tool-split"><button id="shapeButton" class="button" type="button" data-pressed="false">形状</button><select id="shapeTool"><option value="" hidden>形状</option><optgroup label="图形"><option value="rectangle">矩形</option><option value="rounded-rectangle">圆角</option><option value="ellipse">椭圆</option><option value="triangle">三角</option><option value="diamond">菱形</option><option value="hexagon">六边</option><option value="star">星形</option><option value="callout">气泡</option></optgroup><optgroup label="标记"><option value="check">勾选</option><option value="cross">叉号</option><option value="checkbox">选框</option><option value="unchecked">方框</option></optgroup></select></div>
+				<div class="tool-split"><button id="lineButton" class="button" type="button" data-pressed="false">线条</button><select id="lineTool"><option value="" hidden>线条</option><option value="line">直线</option><option value="arrow">单向</option><option value="double-arrow">双向</option></select></div>
+				<div class="tool-split"><button id="barcodeButton" class="button" type="button">条码</button><select id="barcodeTool"><option value="" hidden>条码</option><option value="qr">二维</option><option value="code128">条码</option><option value="ean13">商品</option><option value="pdf417">公文</option></select></div>
 				<div class="tool-split"><button id="penButton" class="button" type="button" data-pressed="false">画笔</button><select id="penTool"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select></div>
 				<select id="annotationTool"><option value="" hidden>注解</option><optgroup label="新增"><option value="note">批注</option><option value="highlight">高亮</option><option value="stamp">印章</option><option value="seal">制章</option><option value="watermark">水印</option><option value="link">链接</option></optgroup><optgroup label="操作"><option value="objects">选取</option><option value="details">说明</option><option value="replace">替换</option></optgroup></select>
 				<span>插入</span>
@@ -1091,6 +1091,38 @@
 					<button id="insertCancel" class="button" type="button">取消</button>
 					<button id="insertSubmit" class="button" type="submit">添加</button>
 				</div>
+			</form>
+		</dialog>
+		<dialog id="barcodePanel" class="form-dialog barcode-dialog">
+			<form id="barcodeForm" novalidate>
+				<h2 id="barcodeTitle" class="form-title">插入条码</h2>
+				<div class="form-row"><label for="barcodeKind">类型</label><select id="barcodeKind"><option value="qr">二维</option><option value="code128">条码</option><option value="ean13">商品</option><option value="pdf417">公文</option></select></div>
+				<div class="form-row"><label for="barcodeContent">内容</label><textarea id="barcodeContent" rows="2" spellcheck="false" autocomplete="off" placeholder="输入文本或网址" autofocus></textarea></div>
+				<div class="form-row">
+					<span>位置</span>
+					<div class="barcode-pair">
+						<label class="barcode-field"><span>X</span><span class="editor-number"><input id="barcodeX" type="number" step="any" required><span>mm</span></span></label>
+						<label class="barcode-field"><span>Y</span><span class="editor-number"><input id="barcodeY" type="number" step="any" required><span>mm</span></span></label>
+					</div>
+				</div>
+				<div class="form-row">
+					<span>尺寸</span>
+					<div class="barcode-pair">
+						<label class="barcode-field"><span>宽</span><span class="editor-number"><input id="barcodeWidth" type="number" min="1" step="any" required><span>mm</span></span></label>
+						<label class="barcode-field"><span>高</span><span class="editor-number"><input id="barcodeHeight" type="number" min="1" step="any" required><span>mm</span></span></label>
+					</div>
+				</div>
+				<div class="form-row">
+					<span>配色</span>
+					<div class="barcode-pair">
+						<label class="barcode-color"><span>前景</span><input id="barcodeForeground" class="color-input" type="color" value="#000000"></label>
+						<div class="barcode-bg"><label class="barcode-color"><span>背景</span><input id="barcodeBackground" class="color-input" type="color" value="#ffffff"></label><label class="form-check barcode-transparent"><input id="barcodeTransparent" type="checkbox"><span>透明</span></label></div>
+					</div>
+				</div>
+				<div id="barcodeErrorRow" class="form-row"><label for="barcodeErrorLevel">容错</label><select id="barcodeErrorLevel"><option value="L">低(L)</option><option value="M" selected>中(M)</option><option value="Q">高(Q)</option><option value="H">极(H)</option></select></div>
+				<div id="barcodeShowTextRow" class="form-row" hidden><span>明文</span><label class="form-check"><input id="barcodeShowText" type="checkbox" checked><span>显示</span></label></div>
+				<div id="barcodePreview" class="barcode-preview"><div id="barcodePreviewStage" class="barcode-preview-stage"></div><span id="barcodePreviewHint" class="barcode-preview-hint">输入内容预览</span></div>
+				<div class="form-actions"><div id="barcodeStatus" class="form-status"></div><button id="barcodeCancel" class="button" type="button">取消</button><button id="barcodeSubmit" class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
 		<dialog id="signPanel" class="form-dialog security-dialog">

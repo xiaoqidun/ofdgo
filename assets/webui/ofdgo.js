@@ -18,7 +18,14 @@ let richTextLayout = null;
 let fontFaceStyle = null;
 let objectEditReason = () => "";
 let selectedText = () => null;
-let lineShape = () => false;
+const FRAMED_SHAPES = new Set([
+	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
+	"star", "callout", "check", "cross", "checkbox", "unchecked",
+]);
+const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross"]);
+let lineShape = shape => shape === "line" || shape === "arrow" || shape === "double-arrow";
+let framedShape = shape => FRAMED_SHAPES.has(shape);
+let openShape = shape => OPEN_SHAPES.has(shape);
 let selectionBounds = items => {
 	let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
 	for (const item of items) {
@@ -94,7 +101,7 @@ let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow drawLineButton arrowButton arrowTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -132,7 +139,7 @@ const selectPicker = new SelectPicker(
 const textFormatButtons = [...document.querySelectorAll("[data-text-format]")];
 const textAlignButtons = [...document.querySelectorAll("[data-text-align]")];
 const textBackground = document.querySelector("#textBackground");
-let shapeToolMode = "rectangle", arrowToolMode = "arrow", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000", shapeFillDefault = false, shapeStrokeDefault = true, shapeWidthDefault = "1";
+let shapeToolMode = "rectangle", lineToolMode = "line", barcodeToolMode = "qr", penToolMode = "pen-round", textColorChoice = "#000000", textBackgroundChoice = "#facc15", shapeFillColorChoice = "#dcefeb", shapeStrokeColorChoice = "#000000", shapeFillDefault = false, shapeStrokeDefault = true, shapeWidthDefault = "1";
 const editorInputs = new Map();
 const annotationFields = Object.fromEntries(["CreateForm", "CreateCancel", "Content", "Old", "Font", "Text", "TextRow", "Color", "Image", "ImageRow", "Author", "LinkKind", "Address", "AddressRow", "Target", "TargetRow", "X", "Y", "Width", "Height", "Angle", "Opacity", "Tile", "Gap", "GapRow", "Placement", "PlacementLabel", "Pick", "Scope", "Pages"].map(key => [key, document.querySelector(`#annotation${key}`)]));
 const annotationList = new VirtualList(el.annotationsList, createAnnotationRow);
@@ -464,6 +471,8 @@ function ensureEditModules() {
 		objectEditReason = editMod.objectEditReason;
 		selectedText = editMod.selectedText;
 		lineShape = editMod.lineShape;
+		framedShape = editMod.framedShape;
+		openShape = editMod.openShape;
 		selectionBounds = editMod.selectionBounds;
 		pagePoint = editMod.pagePoint;
 		const prevPendingSelection = canvasEditor.pendingSelection;
@@ -615,6 +624,7 @@ function createDocumentState() {
 		styleOriginal: null,
 		boundsTarget: null,
 		styleTarget: null,
+		barcodeTarget: null,
 		paragraphTarget: null,
 		objectClipboardToken: null,
 		styleClipboard: null,
@@ -1474,16 +1484,18 @@ for (const [button, direction, command] of [[el.undoButton, -1, "ofdgoUndo"], [e
 		await changeDocument(command);
 	});
 }
-for (const [button, tool] of [[el.drawLineButton, "line"]]) {
-	editorClick(button, () => toggleDrawingTool(tool));
-}
 editorClick(el.shapeButton, () => toggleDrawingTool(shapeToolMode));
 editorSelect(el.shapeTool, tool => {
 	shapeToolMode = tool;
 	activateDrawingTool(tool);
 	updateControls();
 });
-editorClick(el.arrowButton, () => toggleDrawingTool(arrowToolMode));
+editorClick(el.lineButton, () => toggleDrawingTool(lineToolMode));
+editorClick(el.barcodeButton, () => openBarcodePanel(barcodeToolMode));
+editorSelect(el.barcodeTool, kind => {
+	barcodeToolMode = kind;
+	openBarcodePanel(kind);
+});
 editorClick(el.penButton, () => {
 	canvasEditor.select(null);
 	toggleDrawingTool(penToolMode);
@@ -1669,12 +1681,12 @@ for (const [button, ungroup] of [[el.groupObjectsButton, false], [el.ungroupObje
 		}
 	});
 }
-el.arrowTool.addEventListener("change", async () => {
+el.lineTool.addEventListener("change", async () => {
 	const tab = documentTab(), content = documentContentKey(state);
 	const current = () => isForegroundDocument(tab) && state.editing && content === documentContentKey(state) && !document.body.hasAttribute("data-busy");
-	const tool = el.arrowTool.value;
-	el.arrowTool.value = "";
-	if (!current()) return;
+	const tool = el.lineTool.value;
+	el.lineTool.value = "";
+	if (!tool || !current()) return;
 	await waitLightEdit(tab);
 	if (!current()) return;
 	if (!await canvasEditor.flushInk() || !current()) return;
@@ -1682,7 +1694,7 @@ el.arrowTool.addEventListener("change", async () => {
 	if (await canvasEditor.commitText() && current() && await canvasEditor.commitCrop() && current()) {
 		await waitLightEdit(tab);
 		if (!current()) return;
-		if (tool === "arrow" || tool === "double-arrow") arrowToolMode = tool;
+		if (lineShape(tool)) lineToolMode = tool;
 		const item = canvasEditor.selected;
 		if (lineShape(item?.shape)) {
 			const box = item.geometry;
@@ -3015,7 +3027,7 @@ function handleKeyDown(event) {
 function formDialogOpen() {
 	if (documentTab().print?.context) return true;
 	return el.confirmPanel.open || el.appearancePanel.open || Boolean(sealPreview || resourceManager.pick) || el.aboutPanel.open || el.closePanel.open || el.attachmentDialog.open || settingsElements.Panel.open || fontBindingElements.Panel.open || el.signPanel.open || el.verifyPanel.open || el.credentialsPanel.open || el.encryptionPanel.open || batchElements.Panel.open || el.exportPanel.open || el.createPanel.open || el.insertPanel.open || el.pagePanel.open || el.paragraphPanel.open || el.importPanel.open || el.infoPanel.open || el.documentPanel.open
-		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || el.headerFooterPanel.open || tableController.isDialogOpen();
+		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.barcodePanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || el.headerFooterPanel.open || tableController.isDialogOpen();
 }
 
 let aboutVersionText = "";
@@ -3401,6 +3413,7 @@ function snapshotEditorItem(item) {
 		container: item.container,
 		parent: item.parent,
 		richText: Boolean(item.richText),
+		barcode: item.barcode ? { ...item.barcode } : null,
 		capabilities: item.capabilities ? structuredClone(item.capabilities) : null,
 		shape: item.shape,
 		geometry: item.geometry ? { ...item.geometry } : null,
@@ -3478,7 +3491,7 @@ async function openObjectBounds() {
 }
 
 function canCopyStyle(item) {
-	if (item?.type === "Annotation" || item?.richText) return false;
+	if (item?.type === "Annotation" || item?.richText || item?.barcode) return false;
 	if (!item?.scoped) return canEditObject(item, "update");
 	if (item.type === "TextObject") return canEditObject(item, "replaceFont") && canEditObject(item, "paint");
 	if (item.type === "PathObject") return canEditObject(item, "transform") && canEditObject(item, "paint");
@@ -3514,15 +3527,15 @@ async function openObjectStyle() {
 	state.styleTarget = target;
 	const ordered = [...items].sort((a, b) => a.position - b.position);
 	el.groupObjectsButton.disabled = items.length < 2 || !ordered.every((item, index) => canEditObject(item, "copy") && canEditObject(item, "order") && item.container === ordered[0].container && item.position === ordered[0].position + index);
-	el.ungroupObjectButton.disabled = items.length !== 1 || Boolean(items[0].richText) || !canEditObject(items[0], "ungroup");
+	el.ungroupObjectButton.disabled = items.length !== 1 || Boolean(items[0].richText) || Boolean(items[0].barcode) || !canEditObject(items[0], "ungroup");
 	el.copyStyleButton.disabled = items.length !== 1 || !canCopyStyle(items[0]);
 	el.pasteStyleButton.disabled = !state.styleClipboard || !items.every(item => item.type === state.styleClipboard && canCopyStyle(item));
 	const hasSignature = items.some(item => item.type === "Signature");
 	el.exportSelectionButton.disabled = !items.length;
 	const clip = workspace.objectClipboard;
-	const pasteParent = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && canEditObject(items[0], "children")
+	const pasteParent = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && !items[0].barcode && canEditObject(items[0], "children")
 		? items[0].id : pasteScopeParent(canvasEditor.selected);
-	const blockedContainer = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && !canEditObject(items[0], "children");
+	const blockedContainer = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && !items[0].barcode && !canEditObject(items[0], "children");
 	el.pasteIntoButton.disabled = !(clip && state.objectClipboardToken === clip.token) || !pageCan("insert") || blockedContainer;
 	el.pasteIntoButton.textContent = pasteParent ? "粘入容器" : "粘贴";
 	const shared = (key, fallback) => items.every(item => (item[key] ?? fallback) === (items[0][key] ?? fallback)) ? items[0][key] ?? fallback : null;
@@ -4400,6 +4413,7 @@ function detachDocumentView() {
 	sizePicker.changing = null;
 	if (sealPreview) finishSealPosition(true);
 	suspendStampLibrary(tab);
+	suspendBarcodePreview();
 	if (resourceElements.Panel.open) rememberResourceView();
 	documentDialogs.suspend(tab);
 	clearStampLibraryView();
@@ -4534,6 +4548,7 @@ function attachDocumentTab(tab) {
 	canvasEditor.pendingSelection = tab.view?.selection || null;
 	documentDialogs.setOwner(tab);
 	restoreStampLibrary(tab);
+	if (el.barcodePanel.open) restoreBarcodePanel();
 	if (el.createPanel.open && state.createImageQueue) renderCreateImages();
 	workspace.resourceView = resourceElements.Panel.open ? resourceManager : null;
 	pageView.setContinuous(state.continuous);
@@ -5483,7 +5498,8 @@ function defaultLiteCapabilities(raw) {
 	const type = raw?.type || "";
 	const isText = type === "TextObject";
 	const isImage = type === "ImageObject";
-	const isComposite = type === "CompositeObject";
+	const isBarcode = Boolean(raw?.barcode);
+	const isComposite = type === "CompositeObject" && !isBarcode;
 	const isTable = type === "TableObject";
 	const isSig = type === "Signature";
 	return {
@@ -6880,6 +6896,11 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 	}
 	if (item.type === "TableObject" && item.table) {
 		await tableController.editCellAtPoint(item, point);
+		return;
+	}
+	if (item.barcode) {
+		if (!canEditObject(item, "update")) return;
+		openBarcodePanel(item);
 		return;
 	}
 	if (!item.richText && canEditObject(item, "children")) return selectCompositeContent(item, point);
@@ -8530,7 +8551,7 @@ function shapeStyle() {
 function selectedPath(item) {
 	if (!item?.items) return item?.type === "PathObject" ? item : null;
 	if (!item.items.every(member => member.type === "PathObject")) return null;
-	const path = { ...item, type: "PathObject", shape: item.items.every(member => lineShape(member.shape)) ? "line" : "" };
+	const path = { ...item, type: "PathObject", shape: item.items.every(member => lineShape(member.shape)) ? "line" : item.items.every(member => openShape(member.shape)) ? "check" : "" };
 	for (const key of ["fill", "stroke", "fillColor", "strokeColor", "lineWidth"]) {
 		const value = item.items[0][key];
 		path[key] = item.items.every(member => member[key] === value) ? value : undefined;
@@ -8631,9 +8652,9 @@ function updateDrawingControls() {
 	const isHF = headerFooterController.isActive();
 	const path = isTable || isHF ? null : selectedPath(selected);
 	el.insertTextButton.setAttribute("data-pressed", String(tool === "text"));
-	const line = lineShape(tool) || tool.startsWith("pen-") || !tool && lineShape(path?.shape);
+	const open = openShape(tool) || tool.startsWith("pen-") || !tool && openShape(path?.shape);
 	if (!isTable && !isHF) {
-		if (line) {
+		if (open) {
 			setShapePaintState(el.shapeFill, "false");
 			setShapePaintState(el.shapeStroke, "true");
 		} else if (!path && !shapePaintPressed(el.shapeFill) && !shapePaintPressed(el.shapeStroke)) {
@@ -8641,30 +8662,31 @@ function updateDrawingControls() {
 		}
 	}
 	const disabled = !state.editing || !state.ready || state.exporting;
-	el.arrowButton.disabled = el.arrowTool.disabled = disabled || !pageCan("insert");
-	el.arrowButton.setAttribute("data-pressed", String(tool === "arrow" || tool === "double-arrow"));
-	el.arrowTool.dataset.activeValue = !tool && lineShape(path?.shape) ? path.shape : arrowToolMode;
-	el.shapeButton.disabled = el.shapeTool.disabled = el.arrowTool.disabled;
-	el.shapeButton.setAttribute("data-pressed", String(tool === "rectangle" || tool === "ellipse"));
+	const insertDisabled = disabled || !pageCan("insert");
+	el.lineButton.disabled = el.lineTool.disabled = insertDisabled;
+	el.lineButton.setAttribute("data-pressed", String(lineShape(tool)));
+	el.lineTool.dataset.activeValue = !tool && lineShape(path?.shape) ? path.shape : lineToolMode;
+	el.barcodeButton.disabled = el.barcodeTool.disabled = insertDisabled;
+	el.barcodeTool.dataset.activeValue = barcodeToolMode;
+	el.shapeButton.disabled = el.shapeTool.disabled = insertDisabled;
+	el.shapeButton.setAttribute("data-pressed", String(framedShape(tool)));
 	el.shapeTool.dataset.activeValue = shapeToolMode;
-	el.insertTableButton.disabled = el.arrowTool.disabled;
+	el.insertTableButton.disabled = insertDisabled;
 	if (el.insertTableButton.disabled) tableController.closeGridPopover();
-	el.penButton.disabled = el.penTool.disabled = el.arrowTool.disabled;
+	el.penButton.disabled = el.penTool.disabled = insertDisabled;
 	el.penButton.setAttribute("data-pressed", String(tool.startsWith("pen-")));
 	el.penTool.dataset.activeValue = penToolMode;
 	el.annotationTool.disabled = disabled;
 	el.annotationTool.dataset.activeValue = tool.startsWith("annotation:") ? tool.slice("annotation:".length) : "";
-	el.drawLineButton.disabled = disabled || !pageCan("insert");
-	el.drawLineButton.setAttribute("data-pressed", String(tool === "line"));
 	el.eraseButton.disabled = el.eraseMode.disabled = disabled;
 	el.eraseButton.setAttribute("data-pressed", String(tool.startsWith("erase-")));
 	el.selectObjectButton.setAttribute("data-pressed", String(canvasEditor.enabled && !tool));
 	if (isTable || isHF) return;
 	const styleDisabled = disabled || (selected ? !path || !canEditObject(path, "paint") : !pageCan("insert"));
-	el.shapeFill.disabled = el.shapeStroke.disabled = styleDisabled || line;
-	el.shapeFillColor.disabled = styleDisabled || line;
+	el.shapeFill.disabled = el.shapeStroke.disabled = styleDisabled || open;
+	el.shapeFillColor.disabled = styleDisabled || open;
 	el.shapeStrokeColor.disabled = styleDisabled;
-	el.shapeWidth.disabled = styleDisabled || !line && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke);
+	el.shapeWidth.disabled = styleDisabled || !open && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke);
 }
 
 async function runLightTask(tab, openSeq, task) {
@@ -8689,7 +8711,7 @@ const LIGHT_EDIT_OPERATIONS = new Set([
 	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop",
 	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
 	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
-	"ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
+	"ofdgoInsertShape", "ofdgoInsertBarcode", "ofdgoUpdateBarcode", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects",
 	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoChangePage", "ofdgoBatchPages", "ofdgoChangeInvoice",
 	"ofdgoUndo", "ofdgoRedo",
 ]);
@@ -8833,7 +8855,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const scoped = members.some(member => member.scoped);
 		const ids = item ? Array.isArray(item.id) && !item.items ? item.id : members.map(member => member.id) : [];
 		const annotated = !scoped && ids.some(id => typeof id === "string" && (id.startsWith("annotation:") || id.startsWith("signature:")));
-		const inserting = ["ofdgoInsertShape", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable"].includes(name) || name === "ofdgoSaveRichText" && !item;
+		const inserting = ["ofdgoInsertShape", "ofdgoInsertBarcode", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable"].includes(name) || name === "ofdgoSaveRichText" && !item;
 		const editingAnnotation = name === "ofdgoWriteAnnotation" && Boolean(state.annotationCreate?.item);
 		const scopedRichText = scoped && name === "ofdgoSaveRichText";
 		if (scopedRichText) args.push(scope);
@@ -9303,6 +9325,8 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				el.redactStatus.textContent = err.message;
 			} else if (el.stampLibraryPanel.open) {
 				el.stampLibraryStatus.textContent = err.message;
+			} else if (el.barcodePanel.open) {
+				el.barcodeStatus.textContent = formatBarcodeError(err.message);
 			} else if (resourceElements.Panel.open) {
 				resourceElements.Status.textContent = resourceError(err.message);
 			} else {
@@ -21455,6 +21479,7 @@ function objectControlsFingerprint(item) {
 		item?.cropped ? 1 : 0,
 		item?.canSaveImage ? 1 : 0,
 		item?.table ? 1 : 0,
+		item?.barcode ? 1 : 0,
 		editing ? 1 : 0,
 		editing?.composing ? 1 : 0,
 		editing?.reflow ? 1 : 0,
@@ -21523,6 +21548,7 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	el.resetCropButton.disabled = !item?.items && canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && !(item.cropped || hasCropBounds);
 	updateObjectDistribution(item, el.objectAlign.disabled);
 	el.editObjectButton.disabled = disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText) || objectParent(item) === null
+		: item.barcode ? !canEditObject(item, "update")
 		: item.type === "TableObject" ? !canEditObject(item, "table")
 		: !canEditObject(item, "children") && (item.type === "PathObject"
 		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : imageLike ? "replaceImage" : "update")));
@@ -22816,3 +22842,350 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 		reportError: e => reportAppearanceError(e, "assistant"),
 	});
 }
+
+const BARCODE_DEFAULTS = {
+	qr: { width: 30, height: 30, placeholder: "输入文本或网址", errorLevel: "M", showText: false },
+	code128: { width: 50, height: 18, placeholder: "输入英文或数字", errorLevel: "", showText: true },
+	ean13: { width: 38, height: 22, placeholder: "输入12或13位数字", errorLevel: "", showText: true },
+	pdf417: { width: 64, height: 20, placeholder: "输入公文或文本", errorLevel: "2", showText: false },
+};
+const BARCODE_QR_LEVELS = [["L", "低(L)"], ["M", "中(M)"], ["Q", "高(Q)"], ["H", "极(H)"]];
+const BARCODE_PDF417_LEVELS = ["0", "1", "2", "3", "4", "5", "6", "7", "8"].map(level => [level, level]);
+let barcodePreviewTimer = 0;
+let barcodePreviewSeq = 0;
+let barcodeOpening = false;
+
+function normalizeBarcodeColor(raw, fallback) {
+	const value = String(raw || "").trim();
+	if (/^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value)) return value.slice(0, 7).toLowerCase();
+	if (/^#[0-9a-f]{3,4}$/i.test(value)) return `#${value[1]}${value[1]}${value[2]}${value[2]}${value[3]}${value[3]}`.toLowerCase();
+	return fallback;
+}
+
+function formatBarcodeError(message) {
+	const text = String(message || "").trim();
+	if (!text) return "条码参数无效";
+	if (/must not be empty/i.test(text)) return "请输入条码内容";
+	if (/ean-?13.*check|check digit/i.test(text)) return "商品码校验位错误";
+	if (/ean-?13|12 or 13|12.*13.*digit/i.test(text)) return "需输入12或13位数字";
+	if (/code ?128|ascii|printable/i.test(text)) return "仅支持英文、数字和符号";
+	if (/overflow|too long|capacity|exceed/i.test(text)) return "内容超出容量上限";
+	if (/dimension|positive|finite/i.test(text)) return "宽高必须大于0";
+	if (/color/i.test(text)) return "颜色格式无效";
+	if (/error level/i.test(text)) return "容错等级无效";
+	if (/unsupported barcode/i.test(text)) return "不支持的条码类型";
+	return text;
+}
+
+function defaultBarcodePlacement(kind, pageIndex) {
+	const cfg = BARCODE_DEFAULTS[kind] || BARCODE_DEFAULTS.qr;
+	const page = state.doc?.pages?.[pageIndex] || pageView.currentPageInfo() || { width: 210, height: 297 };
+	const maxW = Math.max(4, page.width - 10);
+	const maxH = Math.max(4, page.height - 10);
+	const width = Math.min(cfg.width, maxW);
+	const height = Math.min(cfg.height, maxH);
+	const x = Math.max(0, Math.min(page.width - width, (page.width - width) / 2));
+	const y = Math.max(0, Math.min(page.height - height, Math.min(page.height * 0.22, (page.height - height) / 2)));
+	return { x, y, width, height };
+}
+
+function syncBarcodeKindUI(kind, keepErrorLevel = false) {
+	const cfg = BARCODE_DEFAULTS[kind] || BARCODE_DEFAULTS.qr;
+	el.barcodeContent.placeholder = cfg.placeholder;
+	const is2D = kind === "qr" || kind === "pdf417";
+	el.barcodeErrorRow.hidden = !is2D;
+	el.barcodeShowTextRow.hidden = is2D;
+	if (is2D) {
+		const levels = kind === "qr" ? BARCODE_QR_LEVELS : BARCODE_PDF417_LEVELS;
+		const previous = el.barcodeErrorLevel.value;
+		if (el.barcodeErrorLevel.dataset.kind !== kind) {
+			el.barcodeErrorLevel.replaceChildren(...levels.map(([value, label]) => new Option(label, value)));
+			el.barcodeErrorLevel.dataset.kind = kind;
+		}
+		el.barcodeErrorLevel.value = keepErrorLevel && levels.some(([value]) => value === previous) ? previous : cfg.errorLevel;
+	}
+}
+
+function clearBarcodePreview(hint = "输入内容预览") {
+	el.barcodePreviewStage.replaceChildren();
+	el.barcodePreviewHint.textContent = hint;
+	el.barcodePreviewHint.hidden = false;
+}
+
+function suspendBarcodePreview() {
+	clearTimeout(barcodePreviewTimer);
+	barcodePreviewTimer = 0;
+	barcodePreviewSeq++;
+}
+
+function restoreBarcodePanel() {
+	const kind = BARCODE_DEFAULTS[el.barcodeKind.value] ? el.barcodeKind.value : "qr";
+	syncBarcodeKindUI(kind, true);
+	el.barcodeBackground.disabled = el.barcodeTransparent.checked;
+	if (el.barcodeContent.value) renderBarcodePreview();
+	else clearBarcodePreview("输入内容预览");
+}
+
+function buildBarcodeOptionsFromForm() {
+	const kind = BARCODE_DEFAULTS[el.barcodeKind.value] ? el.barcodeKind.value : "qr";
+	const options = {
+		kind,
+		content: el.barcodeContent.value,
+		foreground: el.barcodeForeground.value || "#000000",
+		background: el.barcodeTransparent.checked ? "transparent" : (el.barcodeBackground.value || "#ffffff"),
+	};
+	if (kind === "qr" || kind === "pdf417") options.errorLevel = el.barcodeErrorLevel.value;
+	else options.showText = el.barcodeShowText.checked;
+	return options;
+}
+
+function scheduleBarcodePreview() {
+	clearTimeout(barcodePreviewTimer);
+	if (!state.ready || !el.barcodePanel.open) return;
+	barcodePreviewTimer = setTimeout(() => {
+		barcodePreviewTimer = 0;
+		renderBarcodePreview();
+	}, 120);
+}
+
+async function renderBarcodePreview() {
+	clearTimeout(barcodePreviewTimer);
+	barcodePreviewTimer = 0;
+	if (!state.ready || !el.barcodePanel.open) return;
+	const content = el.barcodeContent.value;
+	if (!content) {
+		barcodePreviewSeq++;
+		clearBarcodePreview("输入内容预览");
+		el.barcodeStatus.textContent = "";
+		return;
+	}
+	const width = objectDimension(el.barcodeWidth);
+	const height = objectDimension(el.barcodeHeight);
+	if (!(Number.isFinite(width) && Number.isFinite(height) && width > 1e-6 && height > 1e-6)) {
+		barcodePreviewSeq++;
+		clearBarcodePreview("无法预览");
+		el.barcodeStatus.textContent = "宽高必须大于0";
+		return;
+	}
+	const owner = documentTab();
+	const seq = ++barcodePreviewSeq;
+	const optionsJSON = JSON.stringify(buildBarcodeOptionsFromForm());
+	try {
+		const res = await callTabWASM(owner, "ofdgoPreviewBarcode", optionsJSON, width, height);
+		if (seq !== barcodePreviewSeq || !isForegroundDocument(owner) || !el.barcodePanel.open) return;
+		const svgText = typeof res?.svg === "string" ? res.svg : "";
+		const parsed = svgText ? new DOMParser().parseFromString(svgText, "image/svg+xml") : null;
+		const svgNode = parsed?.documentElement;
+		if (!svgNode || svgNode.nodeName.toLowerCase() !== "svg" || parsed.querySelector("parsererror")) {
+			throw new Error("预览生成失败");
+		}
+		svgNode.removeAttribute("width");
+		svgNode.removeAttribute("height");
+		svgNode.setAttribute("preserveAspectRatio", "xMidYMid meet");
+		el.barcodePreviewStage.replaceChildren(document.importNode(svgNode, true));
+		el.barcodePreviewHint.hidden = true;
+		el.barcodeStatus.textContent = "";
+	} catch (err) {
+		if (seq !== barcodePreviewSeq || !isForegroundDocument(owner) || !el.barcodePanel.open) return;
+		clearBarcodePreview("无法预览");
+		el.barcodeStatus.textContent = formatBarcodeError(err?.message);
+	}
+}
+
+async function openBarcodePanel(kindOrItem) {
+	if (el.barcodePanel.open || barcodeOpening) return;
+	if (!state.doc || !state.editing || !state.ready || document.body.hasAttribute("data-busy")) return;
+	const isEdit = Boolean(kindOrItem && typeof kindOrItem === "object");
+	if (isEdit) {
+		let item = kindOrItem;
+		if (item.lite || !item.barcode) {
+			barcodeOpening = true;
+			const tab = documentTab(), openSeq = tab.state.openSeq;
+			try {
+				await ensureObjectDetails(tab, item.index, [item], { priority: 0 });
+			} finally {
+				barcodeOpening = false;
+			}
+			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || el.barcodePanel.open) return;
+			item = canvasEditor.pageItem(item.index, item.id) || item;
+		}
+		if (!item?.barcode || !canEditObject(item, "update")) return;
+		const bc = item.barcode;
+		const kind = BARCODE_DEFAULTS[bc.kind] ? bc.kind : "qr";
+		el.barcodeTitle.textContent = "修改条码";
+		el.barcodeKind.value = kind;
+		el.barcodeContent.value = bc.content || "";
+		setObjectDimension(el.barcodeX, item.x);
+		setObjectDimension(el.barcodeY, item.y);
+		setObjectDimension(el.barcodeWidth, item.width);
+		setObjectDimension(el.barcodeHeight, item.height);
+		el.barcodeForeground.value = normalizeBarcodeColor(bc.foreground, "#000000");
+		const bgRaw = String(bc.background || "").trim();
+		const transparent = /^(transparent|none)$/i.test(bgRaw);
+		el.barcodeTransparent.checked = transparent;
+		el.barcodeBackground.value = transparent ? "#ffffff" : normalizeBarcodeColor(bgRaw, "#ffffff");
+		el.barcodeBackground.disabled = transparent;
+		syncBarcodeKindUI(kind, false);
+		if ((kind === "qr" || kind === "pdf417") && bc.errorLevel != null && bc.errorLevel !== "") {
+			const lvl = String(bc.errorLevel);
+			if ([...el.barcodeErrorLevel.options].some(option => option.value === lvl)) el.barcodeErrorLevel.value = lvl;
+		}
+		el.barcodeShowText.checked = Boolean(bc.showText);
+		state.barcodeTarget = {
+			mode: "update",
+			target: snapshotEditorTarget(item, [item]),
+			pageIndex: item.index,
+			id: item.id,
+			original: { x: item.x, y: item.y, width: item.width, height: item.height },
+			customSize: true,
+			customPos: true,
+			submitting: false,
+		};
+	} else {
+		if (!pageCan("insert")) return;
+		const kind = BARCODE_DEFAULTS[kindOrItem] ? kindOrItem : barcodeToolMode;
+		barcodeToolMode = kind;
+		const pageIndex = state.pageIndex;
+		const placement = defaultBarcodePlacement(kind, pageIndex);
+		el.barcodeTitle.textContent = "插入条码";
+		el.barcodeKind.value = kind;
+		el.barcodeContent.value = "";
+		setObjectDimension(el.barcodeX, placement.x);
+		setObjectDimension(el.barcodeY, placement.y);
+		setObjectDimension(el.barcodeWidth, placement.width);
+		setObjectDimension(el.barcodeHeight, placement.height);
+		el.barcodeForeground.value = "#000000";
+		el.barcodeBackground.value = "#ffffff";
+		el.barcodeTransparent.checked = false;
+		el.barcodeBackground.disabled = false;
+		syncBarcodeKindUI(kind, false);
+		el.barcodeShowText.checked = true;
+		state.barcodeTarget = {
+			mode: "insert",
+			pageIndex,
+			customSize: false,
+			customPos: false,
+			submitting: false,
+		};
+	}
+	el.barcodeStatus.textContent = "";
+	el.barcodeSubmit.disabled = false;
+	clearBarcodePreview("输入内容预览");
+	el.barcodePanel.showModal();
+	el.barcodeContent.focus();
+	updateDrawingControls();
+	if (el.barcodeContent.value) renderBarcodePreview();
+}
+
+el.barcodeKind.addEventListener("change", () => {
+	const kind = BARCODE_DEFAULTS[el.barcodeKind.value] ? el.barcodeKind.value : "qr";
+	const target = state.barcodeTarget;
+	if (target?.mode === "insert") {
+		barcodeToolMode = kind;
+		if (!target.customSize) {
+			const placement = defaultBarcodePlacement(kind, target.pageIndex);
+			setObjectDimension(el.barcodeWidth, placement.width);
+			setObjectDimension(el.barcodeHeight, placement.height);
+			if (!target.customPos) {
+				setObjectDimension(el.barcodeX, placement.x);
+				setObjectDimension(el.barcodeY, placement.y);
+			}
+		}
+		updateDrawingControls();
+	}
+	syncBarcodeKindUI(kind, false);
+	scheduleBarcodePreview();
+});
+el.barcodeContent.addEventListener("input", scheduleBarcodePreview);
+el.barcodeContent.addEventListener("keydown", event => {
+	if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+		event.preventDefault();
+		el.barcodeForm.requestSubmit();
+	}
+});
+for (const input of [el.barcodeX, el.barcodeY]) {
+	input.addEventListener("input", () => {
+		if (state.barcodeTarget) state.barcodeTarget.customPos = true;
+	});
+}
+for (const input of [el.barcodeWidth, el.barcodeHeight]) {
+	input.addEventListener("input", () => {
+		if (state.barcodeTarget) state.barcodeTarget.customSize = true;
+		scheduleBarcodePreview();
+	});
+}
+el.barcodeForeground.addEventListener("input", scheduleBarcodePreview);
+el.barcodeBackground.addEventListener("input", scheduleBarcodePreview);
+el.barcodeTransparent.addEventListener("change", () => {
+	el.barcodeBackground.disabled = el.barcodeTransparent.checked;
+	scheduleBarcodePreview();
+});
+el.barcodeErrorLevel.addEventListener("change", scheduleBarcodePreview);
+el.barcodeShowText.addEventListener("change", scheduleBarcodePreview);
+el.barcodeCancel.addEventListener("click", () => {
+	if (!state.barcodeTarget?.submitting) el.barcodePanel.close();
+});
+el.barcodePanel.addEventListener("cancel", event => {
+	if (state.barcodeTarget?.submitting) event.preventDefault();
+});
+el.barcodePanel.addEventListener("close", () => {
+	suspendBarcodePreview();
+	clearBarcodePreview("输入内容预览");
+	el.barcodeStatus.textContent = "";
+	el.barcodeSubmit.disabled = false;
+	if (!el.barcodePanel.open) state.barcodeTarget = null;
+});
+el.barcodeForm.addEventListener("submit", async event => {
+	event.preventDefault();
+	const target = state.barcodeTarget;
+	if (!target || target.submitting || document.body.hasAttribute("data-busy")) return;
+	if (!el.barcodeContent.value) {
+		el.barcodeStatus.textContent = "请输入条码内容";
+		el.barcodeContent.focus();
+		return;
+	}
+	const x = objectDimension(el.barcodeX);
+	const y = objectDimension(el.barcodeY);
+	const width = objectDimension(el.barcodeWidth);
+	const height = objectDimension(el.barcodeHeight);
+	if (![x, y, width, height].every(Number.isFinite)) {
+		el.barcodeStatus.textContent = "请输入有效数值";
+		return;
+	}
+	if (!(width > 1e-6 && height > 1e-6)) {
+		el.barcodeStatus.textContent = "宽高必须大于0";
+		return;
+	}
+	const owner = documentTab();
+	const optionsJSON = JSON.stringify(buildBarcodeOptionsFromForm());
+	target.submitting = true;
+	el.barcodeSubmit.disabled = true;
+	el.barcodeStatus.textContent = "";
+	try {
+		let saved = false;
+		if (target.mode === "update") {
+			const resolved = resolveEditorTarget(target.target);
+			if (!resolved || resolved.stale) {
+				documentDialogs.closeFor(owner, el.barcodePanel);
+				return;
+			}
+			const item = resolved.item;
+			const orig = target.original;
+			const boundsChanged = Math.abs(x - orig.x) > 1e-6 || Math.abs(y - orig.y) > 1e-6
+				|| Math.abs(width - orig.width) > 1e-6 || Math.abs(height - orig.height) > 1e-6;
+			saved = boundsChanged
+				? Boolean(await changeDocument("ofdgoUpdateBarcode", item, x, y, width, height, optionsJSON))
+				: Boolean(await changeDocument("ofdgoUpdateBarcode", item, optionsJSON));
+		} else {
+			saved = Boolean(await changeDocument("ofdgoInsertBarcode", null, target.pageIndex, x, y, width, height, optionsJSON));
+		}
+		if (saved) {
+			if (!isForegroundDocument(owner)) owner.state.barcodeTarget = null;
+			documentDialogs.closeFor(owner, el.barcodePanel);
+			if (isForegroundDocument(owner) && !canvasEditor.input && !formDialogOpen()) canvasEditor.focus();
+		}
+	} finally {
+		target.submitting = false;
+		if (isForegroundDocument(owner)) el.barcodeSubmit.disabled = false;
+	}
+});

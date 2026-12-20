@@ -639,7 +639,7 @@ func (e *Editor) ApplyCompositeAppearance(page int, path ObjectPath, indexes []i
 	})
 }
 
-// ReshapeCompositeFrame 沿内部矩形或椭圆自身方向拉伸，不修改共享实例
+// ReshapeCompositeFrame 沿内部框体图形自身方向拉伸，不修改共享实例
 // 入参: page 页面索引, path 父路径, index 成员序号, box ShapeFrame局部目标范围
 // 返回: error 错误信息
 func (e *Editor) ReshapeCompositeFrame(page int, path ObjectPath, index int, box Box) error {
@@ -673,7 +673,7 @@ func (e *Editor) ReshapeCompositeFrame(page int, path ObjectPath, index int, box
 // 入参: page 页面索引, path 父路径, index 成员序号, kind 直线类型, box 页面端点
 // 返回: error 错误信息
 func (e *Editor) ReshapeCompositeLine(page int, path ObjectPath, index int, kind ShapeKind, box Box) error {
-	if kind != "" && !lineShapeKind(kind) {
+	if kind != "" && !kind.IsLine() {
 		return fmt.Errorf("unsupported line kind %q", kind)
 	}
 	return e.reshapeCompositeObject(page, path, index, kind, box, true)
@@ -773,7 +773,7 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 	})
 }
 
-// Shape 获取内部基本路径的页面几何，矩形和椭圆要求轴对齐，其他成员返回空类型
+// Shape 获取内部基本路径的页面几何，框体图形要求轴对齐，其他成员返回空类型
 // 返回: ShapeKind 图形类型, Box 几何范围，直线使用起点及有符号端点位移
 func (m CompositeMember) Shape() (ShapeKind, Box) {
 	if m.Object.Type != "PathObject" || !m.Capabilities.Transform {
@@ -787,7 +787,7 @@ func (m CompositeMember) Shape() (ShapeKind, Box) {
 	if !ok {
 		return "", Box{}
 	}
-	if lineShapeKind(kind) {
+	if kind.IsLine() {
 		return kind, transformLineBox(box, parent)
 	}
 	if !matrixAxisAligned(parent) {
@@ -796,13 +796,16 @@ func (m CompositeMember) Shape() (ShapeKind, Box) {
 	return kind, parent.TransformBox(box)
 }
 
-// ShapeFrame 获取内部矩形或椭圆的局部范围及页面变换
+// ShapeFrame 获取内部框体图形的局部范围及页面变换
 // 返回: ShapeKind 图形类型, Box 局部范围, Matrix 页面变换
 func (m CompositeMember) ShapeFrame() (ShapeKind, Box, Matrix) {
 	if m.Object.Type != "PathObject" || !m.Capabilities.Transform {
 		return "", Box{}, Matrix{}
 	}
 	kind, box, _ := m.Object.PathObject.ShapeFrame()
+	if !kind.IsFramed() {
+		return "", Box{}, Matrix{}
+	}
 	if _, ok := m.Matrix.Invert(); !ok {
 		return "", Box{}, Matrix{}
 	}
@@ -898,7 +901,7 @@ func (m CompositeMember) shapeParent() (Matrix, bool) {
 func (e *Editor) reshapeCompositeObject(page int, path ObjectPath, index int, kind ShapeKind, box Box, lineOnly bool) error {
 	return e.editCompositeObjects(page, path, []int{index}, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
 		before, geometry := members[0].Shape()
-		if before == "" || lineOnly && !lineShapeKind(before) {
+		if before == "" || lineOnly && !before.IsLine() {
 			return fmt.Errorf("composite member is not a supported shape")
 		}
 		if kind == "" {
@@ -915,7 +918,7 @@ func (e *Editor) reshapeCompositeObject(page int, path ObjectPath, index int, ki
 		}
 		var path PathObject
 		var err error
-		if lineShapeKind(kind) {
+		if kind.IsLine() {
 			path, err = object.PathObject.ReshapeLine(kind, transformLineBox(box, inverse))
 		} else {
 			if err := validateCreationBox(box); err != nil {
