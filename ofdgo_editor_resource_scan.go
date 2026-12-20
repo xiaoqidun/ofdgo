@@ -458,16 +458,9 @@ func (r *editorResourceRefs) scanCustomTagEntries(ctx context.Context, input io.
 			if tag.SchemaLoc != "" {
 				return false
 			}
-			if isBarcode {
-				root, parseErr := parseEditorXMLContext(ctx, data)
-				if parseErr != nil || root.name.Local != "Barcode" || root.name.Space != barcodeNamespace {
-					return false
-				}
-			} else {
-				matched, err := verifyStructureStream(ctx, data, tag, structureVerifyRootMatch)
-				if err != nil || !matched {
-					return false
-				}
+			matched, err := verifyStructureStream(ctx, data, tag, structureVerifyRootMatch)
+			if err != nil || !matched {
+				return false
 			}
 			if !scannedInternal {
 				local := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}

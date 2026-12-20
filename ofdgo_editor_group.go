@@ -252,7 +252,7 @@ func (e *Editor) UngroupObject(page int, id string) ([]string, error) {
 				origins[objID] = &copy
 				result = append(result, objID)
 			}
-			if err := e.cleanupRichTextMetadata(page, []string{id}); err != nil {
+			if err := e.cleanupUngroupRichTextMetadata(page, []string{id}); err != nil {
 				return err
 			}
 			return e.remapStructureObjects(page, remaps, func() error {
@@ -375,10 +375,16 @@ func (e *Editor) UngroupCompositeObject(page int, path ObjectPath, index int) ([
 		}); err != nil {
 			return err
 		}
+		if path.Template == "" {
+			return e.cleanupUngroupRichTextMetadata(page, []string{outerID})
+		}
 		if err := e.cleanupCompositeRichTextMetadata(page, path, []string{outerID}); err != nil {
 			return err
 		}
-		return e.cleanupCompositeTableMetadata(page, path, []string{outerID})
+		if err := e.cleanupCompositeTableMetadata(page, path, []string{outerID}); err != nil {
+			return err
+		}
+		return e.cleanupCompositeBarcodeMetadata(page, path, []string{outerID})
 	})
 	if err != nil {
 		return nil, err

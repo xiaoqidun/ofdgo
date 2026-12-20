@@ -35,6 +35,7 @@ const (
 	structureVerifyRichTextTag
 	structureVerifyTableTag
 	structureVerifyHeaderFooterTag
+	structureVerifyBarcodeTag
 	structureVerifyCanBind
 	structureVerifyRootMatch
 )
@@ -899,6 +900,21 @@ func verifyStructureFallback(ctx context.Context, data []byte, tag CustomTag, mo
 			}
 		}
 		return true, nil
+	case structureVerifyBarcodeTag:
+		if root.Name != "Barcode" || root.Namespace != barcodeNamespace || len(root.Attributes) != 0 || strings.TrimSpace(root.Text) != "" {
+			return false, nil
+		}
+		for _, item := range root.Children {
+			if item.Name != "Entry" || item.Namespace != barcodeNamespace || len(item.Attributes) != 0 || !barcodeMetadataFontSafe(item.Text) {
+				return false, nil
+			}
+			for _, child := range item.Children {
+				if child.Name != "ObjectRef" || child.Namespace != barcodeNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
 	case structureVerifyCanBind:
 		return structureOfficial(tag, root.Namespace) || structureInvoiceReferences(root), nil
 	case structureVerifyRootMatch:
@@ -913,6 +929,9 @@ func verifyStructureFallback(ctx context.Context, data []byte, tag CustomTag, mo
 		}
 		if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace {
 			return root.Name == "HeaderFooter" && root.Namespace == headerFooterNamespace, nil
+		}
+		if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace {
+			return root.Name == "Barcode" && root.Namespace == barcodeNamespace, nil
 		}
 		return false, nil
 	default:
@@ -1085,6 +1104,10 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 				if rootName != "HeaderFooter" || rootNS != headerFooterNamespace || rootAttrCount != 0 {
 					safe = false
 				}
+			case structureVerifyBarcodeTag:
+				if rootName != "Barcode" || rootNS != barcodeNamespace || rootAttrCount != 0 {
+					safe = false
+				}
 			case structureVerifyCanBind:
 				if !official {
 					if rootNS == ofdNamespace2016 && rootName == "root" {
@@ -1103,6 +1126,8 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 					safe = rootName == "Table" && rootNS == tableNamespace
 				} else if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace {
 					safe = rootName == "HeaderFooter" && rootNS == headerFooterNamespace
+				} else if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace {
+					safe = rootName == "Barcode" && rootNS == barcodeNamespace
 				} else {
 					safe = false
 				}
@@ -1180,11 +1205,23 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 				} else {
 					safe = false
 				}
+			case structureVerifyBarcodeTag:
+				if depth == 1 {
+					if local != "Entry" || space != barcodeNamespace || attrCount != 0 {
+						safe = false
+					}
+				} else if depth == 2 {
+					if stack[1].local != "Entry" || local != "ObjectRef" || space != barcodeNamespace || attrCount != 1 || !hasPageRef {
+						safe = false
+					}
+				} else {
+					safe = false
+				}
 			}
 		}
 		isObjRef := official && local == "ObjectRef"
 		invObjRef := checkInvoice && local == "ObjectRef" && (space == rootNS || space == ofdNamespace2016)
-		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry") || (mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag) && depth == 1 && local == "Entry"
+		capture := isObjRef || invObjRef || mode == structureVerifyTextTag && depth == 0 || mode == structureVerifyRichTextTag && (depth == 0 || depth == 1 && local == "Entry") || (mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag || mode == structureVerifyBarcodeTag) && depth == 1 && local == "Entry"
 		frame := &stack[depth]
 		frame.fullName = fullName
 		frame.local = local
@@ -1204,7 +1241,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 		frame.useTextBuf = false
 		frame.invoiceObjRef = invObjRef
 		if capture {
-			if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag) && depth == 1 && local == "Entry" {
+			if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag || mode == structureVerifyBarcodeTag) && depth == 1 && local == "Entry" {
 				s.entryBuf.Reset()
 			} else if isObjRef || invObjRef {
 				s.streamBuf.Reset()
@@ -1241,7 +1278,7 @@ func verifyStructureStreamFast(ctx context.Context, data []byte, tag CustomTag, 
 			return !rootNonWS, true, nil
 		}
 		return richTextMetadataFontSafe(s.rootTextString()), true, nil
-	case structureVerifyTableTag, structureVerifyHeaderFooterTag:
+	case structureVerifyTableTag, structureVerifyHeaderFooterTag, structureVerifyBarcodeTag:
 		if !safe || rootNonWS {
 			return false, true, nil
 		}
@@ -1386,14 +1423,14 @@ func (s *structureXMLScanner) finishVerifyFrame(frame *structureVerifyFrame, dep
 			*invoiceValid = false
 		}
 	}
-	if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag) && depth == 2 && frame.local == "Entry" && *safe {
+	if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag || mode == structureVerifyBarcodeTag) && depth == 2 && frame.local == "Entry" && *safe {
 		var entryText string
 		if frame.useTextBuf {
 			entryText = s.entryBuf.String()
 		} else if frame.hasText {
 			entryText = string(s.data[frame.textStart:frame.textEnd])
 		}
-		if mode == structureVerifyRichTextTag && !richTextMetadataFontSafe(entryText) || mode == structureVerifyTableTag && !tableMetadataFontSafe(entryText) || mode == structureVerifyHeaderFooterTag && !headerFooterMetadataFontSafe(entryText) {
+		if mode == structureVerifyRichTextTag && !richTextMetadataFontSafe(entryText) || mode == structureVerifyTableTag && !tableMetadataFontSafe(entryText) || mode == structureVerifyHeaderFooterTag && !headerFooterMetadataFontSafe(entryText) || mode == structureVerifyBarcodeTag && !barcodeMetadataFontSafe(entryText) {
 			*safe = false
 		}
 	}
@@ -1538,7 +1575,7 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 		return true
 	}
 	target := &s.streamBuf
-	if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag) && depth == 2 && frame.local == "Entry" {
+	if (mode == structureVerifyRichTextTag || mode == structureVerifyTableTag || mode == structureVerifyHeaderFooterTag || mode == structureVerifyBarcodeTag) && depth == 2 && frame.local == "Entry" {
 		target = &s.entryBuf
 	}
 	if !frame.useTextBuf {

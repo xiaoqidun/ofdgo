@@ -177,7 +177,8 @@ func (e *Editor) eraseCompositeObjects(page int, path ObjectPath, indexes []int,
 	}
 	hasRich := e.source != nil && len(e.richTextMetadataIndex().entries) > 0
 	hasTable := e.source != nil && len(e.tableMetadataIndex().entries) > 0
-	hasMeta := hasRich || hasTable
+	hasBarcode := e.source != nil && len(e.barcodeMetadataIndex().entries) > 0
+	hasMeta := hasRich || hasTable || hasBarcode
 	var removed map[string]bool
 	var ancestorTables map[string]bool
 	if hasTable {
@@ -278,7 +279,10 @@ func (e *Editor) eraseCompositeObjects(page int, path ObjectPath, indexes []int,
 		if err := e.cleanupCompositeRichTextMetadata(page, path, ids); err != nil {
 			return err
 		}
-		return e.cleanupCompositeTableMetadata(page, path, ids)
+		if err := e.cleanupCompositeTableMetadata(page, path, ids); err != nil {
+			return err
+		}
+		return e.cleanupCompositeBarcodeMetadata(page, path, ids)
 	})
 }
 

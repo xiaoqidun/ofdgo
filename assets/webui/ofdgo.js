@@ -20,12 +20,13 @@ let objectEditReason = () => "";
 let selectedText = () => null;
 const FRAMED_SHAPES = new Set([
 	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
-	"star", "callout", "check", "cross", "checkbox", "radio",
+	"star", "callout", "check", "cross", "checkbox", "crossbox",
 ]);
-const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox"]);
+const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox", "crossbox"]);
 let lineShape = shape => shape === "line" || shape === "arrow" || shape === "double-arrow";
 let framedShape = shape => FRAMED_SHAPES.has(shape);
 let openShape = shape => OPEN_SHAPES.has(shape);
+const pathShapeKind = item => item?.shape || item?.oriented?.kind || "";
 let selectionBounds = items => {
 	let x = Infinity, y = Infinity, right = -Infinity, bottom = -Infinity;
 	for (const item of items) {
@@ -1673,7 +1674,7 @@ for (const [button, ungroup] of [[el.groupObjectsButton, false], [el.ungroupObje
 		const owner = documentTab();
 		const resolved = resolveEditorTarget(state.styleTarget);
 		if (!resolved || resolved.stale) { el.objectStylePanel.close(); return; }
-		if (ungroup && resolved.items.some(member => member.richText)) return;
+		if (ungroup && resolved.items.some(member => member.richText || member.barcode)) return;
 		if (await changeDocument("ofdgoGroupObjects", { ...resolved.item, id: resolved.items.map(member => member.id) }, ungroup)) {
 			if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
 			documentDialogs.closeFor(owner, el.objectStylePanel);
@@ -1681,29 +1682,28 @@ for (const [button, ungroup] of [[el.groupObjectsButton, false], [el.ungroupObje
 		}
 	});
 }
-el.lineTool.addEventListener("change", async () => {
-	const tab = documentTab(), content = documentContentKey(state);
-	const current = () => isForegroundDocument(tab) && state.editing && content === documentContentKey(state) && !document.body.hasAttribute("data-busy");
-	const tool = el.lineTool.value;
-	el.lineTool.value = "";
-	if (!tool || !current()) return;
-	await waitLightEdit(tab);
-	if (!current()) return;
-	if (!await canvasEditor.flushInk() || !current()) return;
-	if ((canvasEditor.nudge || canvasEditor.nudgeCommit) && (!await canvasEditor.commitNudge() || !current())) return;
-	if (await canvasEditor.commitText() && current() && await canvasEditor.commitCrop() && current()) {
-		await waitLightEdit(tab);
-		if (!current()) return;
-		if (lineShape(tool)) lineToolMode = tool;
-		const item = canvasEditor.selected;
-		if (lineShape(item?.shape)) {
+editorSelect(el.lineTool, async (tool, tab) => {
+	if (lineShape(tool)) lineToolMode = tool;
+	let item = canvasEditor.selected;
+	if (item && !item.items && item.lite) {
+		const openSeq = tab.state.openSeq;
+		const selectedIndex = item.index, selectedID = item.id;
+		await ensureObjectDetails(tab, selectedIndex, [item], { priority: 0 });
+		if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || document.body.hasAttribute("data-busy")) return;
+		if (canvasEditor.selected?.items || canvasEditor.selected?.index !== selectedIndex || canvasEditor.selected?.id !== selectedID) return;
+		item = canvasEditor.pageItem(selectedIndex, selectedID) || canvasEditor.selected;
+	}
+	if (lineShape(item?.shape)) {
+		if (tool !== item.shape && item.geometry) {
 			const box = item.geometry;
 			await changeDocument("ofdgoReshapeLine", item, box.x, box.y, box.width, box.height, tool);
-			return;
+		} else {
+			updateControls();
 		}
-		activateDrawingTool(tool);
-		updateControls();
+		return;
 	}
+	activateDrawingTool(tool);
+	updateControls();
 });
 el.copyStyleButton.addEventListener("click", async () => {
 	const tab = documentTab(), state = tab.state;
@@ -1723,7 +1723,7 @@ el.pasteStyleButton.addEventListener("click", async () => {
 	const owner = documentTab();
 	const resolved = resolveEditorTarget(state.styleTarget);
 	if (!resolved || resolved.stale) { el.objectStylePanel.close(); return; }
-	if (resolved.items.some(member => member.richText)) return;
+	if (resolved.items.some(member => member.richText || member.barcode)) return;
 	if (await changeDocument("ofdgoPasteStyle", { ...resolved.item, id: resolved.items.map(member => member.id) })) {
 		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
 		documentDialogs.closeFor(owner, el.objectStylePanel);
@@ -1764,7 +1764,7 @@ el.pasteIntoButton.addEventListener("click", async () => {
 		return;
 	}
 	if (!await clip.ready || !isForegroundDocument(owner)) return;
-	const canPasteIntoSelected = resolved.items.length === 1 && resolved.items[0].type === "CompositeObject" && !resolved.items[0].richText && canEditObject(resolved.items[0], "children");
+	const canPasteIntoSelected = resolved.items.length === 1 && resolved.items[0].type === "CompositeObject" && !resolved.items[0].richText && !resolved.items[0].barcode && canEditObject(resolved.items[0], "children");
 	const targetParent = canPasteIntoSelected ? resolved.items[0].id : pasteScopeParent(resolved.item);
 	let dx = 3, dy = 3;
 	if (canPasteIntoSelected && clip.bounds) {
@@ -8551,7 +8551,7 @@ function shapeStyle() {
 function selectedPath(item) {
 	if (!item?.items) return item?.type === "PathObject" ? item : null;
 	if (!item.items.every(member => member.type === "PathObject")) return null;
-	const path = { ...item, type: "PathObject", shape: item.items.every(member => lineShape(member.shape)) ? "line" : item.items.every(member => openShape(member.shape)) ? "check" : "" };
+	const path = { ...item, type: "PathObject", shape: item.items.every(member => lineShape(member.shape)) ? "line" : item.items.every(member => openShape(pathShapeKind(member))) ? "check" : "" };
 	for (const key of ["fill", "stroke", "fillColor", "strokeColor", "lineWidth"]) {
 		const value = item.items[0][key];
 		path[key] = item.items.every(member => member[key] === value) ? value : undefined;
@@ -8597,6 +8597,7 @@ async function changeShapeStyle({ target }) {
 	if (item && (!currentItem || !canEditObject(currentItem, "paint"))) return false;
 	let saved = true;
 	if (currentItem) {
+		if (openShape(pathShapeKind(currentItem)) && (target === el.shapeFill || target === el.shapeFillColor || target === el.shapeStroke)) return false;
 		const enableFill = target === el.shapeFillColor && currentItem.fill !== true;
 		const enableStroke = target === el.shapeStrokeColor && currentItem.stroke !== true;
 		const values = [el.shapeFill, el.shapeFillColor, el.shapeStroke, el.shapeStrokeColor, el.shapeWidth].map(input => {
@@ -8652,7 +8653,7 @@ function updateDrawingControls() {
 	const isHF = headerFooterController.isActive();
 	const path = isTable || isHF ? null : selectedPath(selected);
 	el.insertTextButton.setAttribute("data-pressed", String(tool === "text"));
-	const open = openShape(tool) || tool.startsWith("pen-") || !tool && openShape(path?.shape);
+	const open = openShape(tool) || tool.startsWith("pen-") || !tool && openShape(pathShapeKind(path));
 	if (!isTable && !isHF) {
 		if (open) {
 			setShapePaintState(el.shapeFill, "false");
@@ -9332,6 +9333,9 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			} else {
 				showError(err, false);
 			}
+		} else if (!tab.closed && openSeq === state.openSeq && (name === "ofdgoInsertBarcode" || name === "ofdgoUpdateBarcode")) {
+			const message = formatBarcodeError(err.message);
+			documentDialogs.updateFor(tab, el.barcodePanel, () => { el.barcodeStatus.textContent = message; });
 		}
 	} finally {
 		if (progressTimer !== null) window.clearTimeout(progressTimer);
@@ -22921,7 +22925,8 @@ function restoreBarcodePanel() {
 	const kind = BARCODE_DEFAULTS[el.barcodeKind.value] ? el.barcodeKind.value : "qr";
 	syncBarcodeKindUI(kind, true);
 	el.barcodeBackground.disabled = el.barcodeTransparent.checked;
-	if (el.barcodeContent.value) renderBarcodePreview();
+	el.barcodeSubmit.disabled = Boolean(state.barcodeTarget?.submitting);
+	if (el.barcodeContent.value) renderBarcodePreview(true);
 	else clearBarcodePreview("输入内容预览");
 }
 
@@ -22947,7 +22952,7 @@ function scheduleBarcodePreview() {
 	}, 120);
 }
 
-async function renderBarcodePreview() {
+async function renderBarcodePreview(keepStatus = false) {
 	clearTimeout(barcodePreviewTimer);
 	barcodePreviewTimer = 0;
 	if (!state.ready || !el.barcodePanel.open) return;
@@ -22955,7 +22960,7 @@ async function renderBarcodePreview() {
 	if (!content) {
 		barcodePreviewSeq++;
 		clearBarcodePreview("输入内容预览");
-		el.barcodeStatus.textContent = "";
+		if (!keepStatus) el.barcodeStatus.textContent = "";
 		return;
 	}
 	const width = objectDimension(el.barcodeWidth);
@@ -22983,7 +22988,7 @@ async function renderBarcodePreview() {
 		svgNode.setAttribute("preserveAspectRatio", "xMidYMid meet");
 		el.barcodePreviewStage.replaceChildren(document.importNode(svgNode, true));
 		el.barcodePreviewHint.hidden = true;
-		el.barcodeStatus.textContent = "";
+		if (!keepStatus) el.barcodeStatus.textContent = "";
 	} catch (err) {
 		if (seq !== barcodePreviewSeq || !isForegroundDocument(owner) || !el.barcodePanel.open) return;
 		clearBarcodePreview("无法预览");
@@ -23005,7 +23010,7 @@ async function openBarcodePanel(kindOrItem) {
 			} finally {
 				barcodeOpening = false;
 			}
-			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || el.barcodePanel.open) return;
+			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || document.body.hasAttribute("data-busy") || el.barcodePanel.open) return;
 			item = canvasEditor.pageItem(item.index, item.id) || item;
 		}
 		if (!item?.barcode || !canEditObject(item, "update")) return;
@@ -23029,7 +23034,7 @@ async function openBarcodePanel(kindOrItem) {
 			const lvl = String(bc.errorLevel);
 			if ([...el.barcodeErrorLevel.options].some(option => option.value === lvl)) el.barcodeErrorLevel.value = lvl;
 		}
-		el.barcodeShowText.checked = Boolean(bc.showText);
+		el.barcodeShowText.checked = kind === "code128" || kind === "ean13" ? Boolean(bc.showText) : true;
 		state.barcodeTarget = {
 			mode: "update",
 			target: snapshotEditorTarget(item, [item]),
@@ -23069,7 +23074,12 @@ async function openBarcodePanel(kindOrItem) {
 	}
 	el.barcodeStatus.textContent = "";
 	el.barcodeSubmit.disabled = false;
-	clearBarcodePreview("输入内容预览");
+	if (el.barcodeContent.value) {
+		el.barcodePreviewStage.replaceChildren();
+		el.barcodePreviewHint.hidden = true;
+	} else {
+		clearBarcodePreview("输入内容预览");
+	}
 	el.barcodePanel.showModal();
 	el.barcodeContent.focus();
 	updateDrawingControls();
@@ -23185,6 +23195,8 @@ el.barcodeForm.addEventListener("submit", async event => {
 		}
 	} finally {
 		target.submitting = false;
-		if (isForegroundDocument(owner)) el.barcodeSubmit.disabled = false;
+		if (owner.state.barcodeTarget) owner.state.barcodeTarget.submitting = false;
+		if (isForegroundDocument(owner)) el.barcodeSubmit.disabled = Boolean(owner.state.barcodeTarget?.submitting);
+		else documentDialogs.updateFor(owner, el.barcodePanel, () => { el.barcodeSubmit.disabled = Boolean(owner.state.barcodeTarget?.submitting); });
 	}
 });

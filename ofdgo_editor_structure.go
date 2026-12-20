@@ -115,8 +115,7 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 	if err != nil {
 		return nil, err
 	}
-	isBarcode := tag.TypeID == barcodeTagType && root.name.Space == barcodeNamespace
-	if !isBarcode && !structureOfficial(tag, root.name.Space) {
+	if !structureOfficial(tag, root.name.Space) {
 		structure, err := parseStructure(ctx, data, tag)
 		if err != nil {
 			return nil, err
@@ -126,7 +125,7 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 		}
 	}
 	var patches []editorXMLPatch
-	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace || tag.TypeID == tableTagType && root.name.Space == tableNamespace || isBarcode
+	isRichText := tag.TypeID == richTextTagType && root.name.Space == richTextNamespace || tag.TypeID == tableTagType && root.name.Space == tableNamespace || tag.TypeID == barcodeTagType && root.name.Space == barcodeNamespace
 	var walk func(*editorXML, int) (int, int, error)
 	walk = func(node *editorXML, depth int) (int, int, error) {
 		if err := ctx.Err(); err != nil {
@@ -212,8 +211,6 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 	for i, tag := range tags {
 		if tag.TypeID == textTagType && tag.NameSpace == textNamespace {
 			knownTags[i] = false
-		} else if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace {
-			knownTags[i] = true
 		}
 	}
 	if !slices.Contains(knownTags, true) {
@@ -392,6 +389,9 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 	isolated := make(map[string]string)
 	originals := make(map[string][]byte)
 	redirects := make(map[int]string)
+	removedEntries := make(map[int]bool)
+	keptFiles := make(map[string]bool)
+	emptyBarcodeFiles := make(map[string]bool)
 	for index, tag := range tags {
 		if !knownTags[index] {
 			continue
@@ -427,6 +427,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			}
 		}
 		mappedObjects := make(map[string]map[string][]string)
+		keptRefs := 0
 		updated, err := rewriteStructureReferences(ctx, data, tag, func(page string, ids []string) (string, []string, error) {
 			key := editorResourceID(page)
 			if removedPages[key] {
@@ -453,12 +454,24 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 					kept = append(kept, id)
 				}
 			}
+			keptRefs += len(kept)
 			return page, kept, nil
 		})
 		if err != nil {
 			return err
 		}
+		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
 		if !bytes.Equal(data, updated) {
+			if isBarcode {
+				e.pruneComposites = true
+				if keptRefs == 0 {
+					removedEntries[index] = true
+					if !protected[name] {
+						emptyBarcodeFiles[name] = true
+					}
+					continue
+				}
+			}
 			if protected[name] {
 				target := isolated[name]
 				if target == "" {
@@ -469,24 +482,41 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 				name = target
 			}
 			parts[name] = updated
+			keptFiles[name] = true
+		} else {
+			keptFiles[name] = true
 		}
 	}
-	if len(redirects) != 0 {
-		return e.redirectStructureEntries(parts, redirects)
+	for name := range emptyBarcodeFiles {
+		if !keptFiles[name] {
+			delete(parts, name)
+		}
+	}
+	if len(redirects) != 0 || len(removedEntries) != 0 {
+		return e.patchStructureEntries(parts, redirects, removedEntries)
 	}
 	return nil
 }
 
-// redirectStructureEntries 一次改写输出快照中的标引路径，保留同次页面及索引改动
-// 入参: parts 输出覆盖条目, targets 标引入口序号及新内容路径
+// patchStructureEntries 一次改写或移除输出快照中的标引入口，保留同次页面及索引改动
+// 入参: parts 输出覆盖条目, targets 标引入口序号及新内容路径, removed 待移除的标引入口序号集合
 // 返回: error 索引读取或路径改写错误
-func (e *Editor) redirectStructureEntries(parts map[string][]byte, targets map[int]string) error {
+func (e *Editor) patchStructureEntries(parts map[string][]byte, targets map[int]string, removed map[int]bool) error {
 	name, data, _, entries, err := editorStructureIndex(e.source, parts)
 	if err != nil {
 		return err
 	}
-	patches := make([]editorXMLPatch, 0, len(targets))
+	patches := make([]editorXMLPatch, 0, len(targets)+len(removed))
+	for index := range removed {
+		if index < 0 || index >= len(entries) {
+			return fmt.Errorf("custom tag structure not found: %d", index)
+		}
+		patches = append(patches, editorXMLPatch{start: entries[index].start, end: entries[index].end})
+	}
 	for index, target := range targets {
+		if removed[index] {
+			continue
+		}
 		if index < 0 || index >= len(entries) {
 			return fmt.Errorf("custom tag structure not found: %d", index)
 		}

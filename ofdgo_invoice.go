@@ -231,7 +231,7 @@ func (r *Reader) HasInvoiceCandidates() bool {
 	}
 	if doc.CustomTags.CustomTag != nil {
 		for _, tag := range doc.CustomTags.CustomTag {
-			if tag.TypeID == textTagType && tag.NameSpace == textNamespace || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace || tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace {
+			if tag.TypeID == textTagType && tag.NameSpace == textNamespace || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace || tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace || tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace {
 				continue
 			}
 			return true
@@ -352,7 +352,7 @@ func (r *Reader) InvoicesContext(ctx context.Context) (InvoiceReport, error) {
 		report.Issues = append(report.Issues, InvoiceIssue{Code: "read-error", Message: err.Error(), Source: InvoiceSource{Kind: "tag"}})
 	}
 	for i, tag := range tags {
-		if tag.TypeID == textTagType && tag.NameSpace == textNamespace || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace || tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace {
+		if tag.TypeID == textTagType && tag.NameSpace == textNamespace || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace || tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace || tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace {
 			continue
 		}
 		if err := read(InvoiceSource{Kind: "tag", ID: strconv.Itoa(i), FileLoc: tag.FileLoc}); err != nil {

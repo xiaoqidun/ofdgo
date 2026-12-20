@@ -202,6 +202,9 @@ func structureOfficial(tag CustomTag, namespace string) bool {
 	if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace && namespace == headerFooterNamespace {
 		return true
 	}
+	if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace && namespace == barcodeNamespace {
+		return true
+	}
 	if tag.TypeID == pdfStructureTagType && tag.NameSpace == pdfStructureNamespace && namespace == pdfStructureNamespace {
 		return true
 	}
@@ -545,6 +548,7 @@ func (r *Reader) readStructureContext(ctx context.Context, tag CustomTag) (Struc
 	item.Internal = item.Internal || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace && item.Root.Namespace == richTextNamespace && item.Root.Name == "RichText"
 	item.Internal = item.Internal || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace && item.Root.Namespace == tableNamespace && item.Root.Name == "Table"
 	item.Internal = item.Internal || tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace && item.Root.Namespace == headerFooterNamespace && item.Root.Name == "HeaderFooter"
+	item.Internal = item.Internal || tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace && item.Root.Namespace == barcodeNamespace && item.Root.Name == "Barcode"
 	item.Internal = item.Internal || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace && item.Root.Namespace == invoiceNamespace && item.Root.Name == "Invoice"
 	return item, nil
 }

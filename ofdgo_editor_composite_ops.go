@@ -189,13 +189,14 @@ func resetCompositeImageCrop(node *editorCompositeNode) error {
 	return nil
 }
 
-// DeleteCompositeObjects 删除内部成员，保留容器、未选对象及其他实例，同步清理嵌套富文本与表格标引，一次撤销恢复全部
+// DeleteCompositeObjects 删除内部成员，保留容器、未选对象及其他实例，同步清理嵌套富文本、表格与条码标引，一次撤销恢复全部
 // 入参: page 页面索引, path 父复合路径, indexes 成员序号
 // 返回: error 错误信息
 func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int) error {
 	hasRich := e.source != nil && len(e.richTextMetadataIndex().entries) > 0
 	hasTable := e.source != nil && len(e.tableMetadataIndex().entries) > 0
-	hasMeta := hasRich || hasTable
+	hasBarcode := e.source != nil && len(e.barcodeMetadataIndex().entries) > 0
+	hasMeta := hasRich || hasTable || hasBarcode
 	var removed map[string]bool
 	var ancestorTables map[string]bool
 	if hasTable {
@@ -255,7 +256,10 @@ func (e *Editor) DeleteCompositeObjects(page int, path ObjectPath, indexes []int
 		if err := e.cleanupCompositeRichTextMetadata(page, path, ids); err != nil {
 			return err
 		}
-		return e.cleanupCompositeTableMetadata(page, path, ids)
+		if err := e.cleanupCompositeTableMetadata(page, path, ids); err != nil {
+			return err
+		}
+		return e.cleanupCompositeBarcodeMetadata(page, path, ids)
 	})
 }
 

@@ -323,11 +323,11 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 				if err != nil {
 					return err
 				}
-				if err := e.putRichTextSnapshotInto(page, "", layer.Objects[idx], meta, &tableItems); err != nil {
+				if err := e.putRichTextSnapshotInto(page, "", layer.Objects[idx], meta, &tableItems, &barcodeItems); err != nil {
 					return err
 				}
 			}
-			if bmeta, ok := barcodes[i]; ok {
+			if bmeta, ok := barcodes[i]; ok && (metadata[i] == nil || metadata[i].barcode == nil) {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -1606,16 +1606,36 @@ func (e *Editor) hasRichTextMetadata(page int, ids []string) bool {
 	return false
 }
 
-// cleanupRichTextMetadata 级联清理被销毁、脱敏或解组图元及其嵌套子对象关联的富文本与表格标引
+// cleanupRichTextMetadata 级联清理被销毁或脱敏图元及其嵌套子对象关联的富文本、表格与条码标引
 // 入参: page 页面索引, ids 受影响的图元标识列表
 // 返回: error 标引编辑或删除错误
 func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
-	if e.source == nil {
+	return e.cleanupRichTextMetadataMode(page, ids, false)
+}
+
+// cleanupUngroupRichTextMetadata 清理被解组容器关联的富文本与表格标引，条码仅清理外层自身以保留释放的子条码
+// 入参: page 页面索引, ids 外层图元标识列表
+// 返回: error 标引编辑或删除错误
+func (e *Editor) cleanupUngroupRichTextMetadata(page int, ids []string) error {
+	return e.cleanupRichTextMetadataMode(page, ids, true)
+}
+
+// cleanupRichTextMetadataMode 按模式清理受影响图元关联的富文本、表格与条码标引
+// 入参: page 页面索引, ids 受影响的图元标识列表, preserveNestedBarcode 是否保留嵌套子条码标引
+// 返回: error 标引编辑或删除错误
+func (e *Editor) cleanupRichTextMetadataMode(page int, ids []string, preserveNestedBarcode bool) error {
+	if e.source == nil || len(ids) == 0 {
 		return nil
 	}
 	expanded := e.expandRichTextObjectIDs(page, ids)
 	if len(expanded) == 0 {
 		return nil
+	}
+	directRemoved := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if key := editorResourceID(id); key != "" {
+			directRemoved[key] = true
+		}
 	}
 	pageKey := editorResourceID(e.pages[page].ID)
 	richIndex := e.richTextMetadataIndex()
@@ -1632,8 +1652,10 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 		if entry, ok := tableIndex.entries[refKey]; ok {
 			entries[entry.index] = true
 		}
-		if entry, ok := barcodeIndex.entries[refKey]; ok {
-			entries[entry.index] = true
+		if !preserveNestedBarcode || directRemoved[objKey] {
+			if entry, ok := barcodeIndex.entries[refKey]; ok {
+				entries[entry.index] = true
+			}
 		}
 	}
 	if len(entries) == 0 {
@@ -1660,7 +1682,13 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 		if err != nil {
 			return err
 		}
+		tag := tags[tagIdx]
+		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
+		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
 		removed := maps.Clone(baseRemoved)
+		if isBarcode && preserveNestedBarcode {
+			removed = maps.Clone(directRemoved)
+		}
 		queue := slices.Collect(maps.Keys(removed))
 		for len(queue) != 0 {
 			cur := queue[len(queue)-1]
@@ -1672,7 +1700,6 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 				}
 			}
 		}
-		tag := tags[tagIdx]
 		name := e.source.reader.ResPath(tag.FileLoc)
 		data, readErr := e.source.reader.readFileViewContext(ctx, name)
 		if readErr != nil {
@@ -1701,13 +1728,14 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 				return err
 			}
 			e.invalidateCustomTagsCache()
+			if isBarcode {
+				e.enableBarcodeCompositePrune()
+			}
 			continue
 		}
 		if bytes.Equal(data, updated) {
 			continue
 		}
-		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
-		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
 		defaultFile := "Tags/RichText.xml"
 		if isTable {
 			defaultFile = "Tags/Table.xml"
@@ -1729,6 +1757,9 @@ func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
 			e.updateRichTextTagCache(ctx, name, tagIdx)
 		} else {
 			e.invalidateCustomTagsCache()
+		}
+		if isBarcode {
+			e.enableBarcodeCompositePrune()
 		}
 	}
 	return nil

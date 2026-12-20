@@ -45,6 +45,10 @@ const (
 	pdf417LatchNumeric       = 902
 	pdf417ShiftByte          = 913
 	pdf417LatchByte6         = 924
+	barcodeMaxDimension      = 1e6
+	qrMaxContentLen          = 7089
+	code128MaxContentLen     = 512
+	pdf417MaxContentLen      = 2800
 )
 
 // qrECPerBlock 为ISO/IEC18004表9各版本及纠错等级的单块纠错码字数
@@ -552,6 +556,9 @@ func normalizeBarcodeOptions(options BarcodeOptions) (BarcodeOptions, color.NRGB
 	out.Background = bgNorm
 	switch out.Kind {
 	case BarcodeQR:
+		if len(out.Content) > qrMaxContentLen {
+			return BarcodeOptions{}, color.NRGBA{}, color.NRGBA{}, false, fmt.Errorf("QR content length %d exceeds maximum limit %d", len(out.Content), qrMaxContentLen)
+		}
 		lvl := strings.ToUpper(strings.TrimSpace(out.ErrorLevel))
 		if lvl == "" {
 			lvl = "M"
@@ -562,10 +569,16 @@ func normalizeBarcodeOptions(options BarcodeOptions) (BarcodeOptions, color.NRGB
 		out.ErrorLevel = lvl
 		out.ShowText = false
 	case BarcodeCode128:
+		if len(out.Content) > code128MaxContentLen {
+			return BarcodeOptions{}, color.NRGBA{}, color.NRGBA{}, false, fmt.Errorf("Code 128 content length %d exceeds maximum limit %d", len(out.Content), code128MaxContentLen)
+		}
 		out.ErrorLevel = ""
 	case BarcodeEAN13:
 		out.ErrorLevel = ""
 	case BarcodePDF417:
+		if len(out.Content) > pdf417MaxContentLen {
+			return BarcodeOptions{}, color.NRGBA{}, color.NRGBA{}, false, fmt.Errorf("PDF417 content length %d exceeds maximum limit %d", len(out.Content), pdf417MaxContentLen)
+		}
 		lvl := strings.TrimSpace(out.ErrorLevel)
 		if lvl != "" {
 			if _, _, err := pdf417ParseErrorLevel(lvl); err != nil {
@@ -584,8 +597,8 @@ func normalizeBarcodeOptions(options BarcodeOptions) (BarcodeOptions, color.NRGB
 // 入参: options 条码选项, width 目标宽（毫米）, height 目标高（毫米）
 // 返回: barcodeVector 矢量几何, BarcodeOptions 归一化选项, error 校验或编码错误
 func buildBarcodeVector(options BarcodeOptions, width, height float64) (barcodeVector, BarcodeOptions, error) {
-	if !finite(width) || !finite(height) || width <= 0 || height <= 0 {
-		return barcodeVector{}, BarcodeOptions{}, fmt.Errorf("barcode dimensions must be positive and finite")
+	if !finite(width) || !finite(height) || width <= 0 || height <= 0 || width > barcodeMaxDimension || height > barcodeMaxDimension {
+		return barcodeVector{}, BarcodeOptions{}, fmt.Errorf("barcode dimensions must be positive and within %g mm", barcodeMaxDimension)
 	}
 	norm, fg, bg, hasBG, err := normalizeBarcodeOptions(options)
 	if err != nil {
@@ -675,12 +688,33 @@ func buildBarcodeVector(options BarcodeOptions, width, height float64) (barcodeV
 				charH = charW * 6.0 / 4.0
 			}
 			cy := textTop + (textH-charH)/2
-			vec.strokeWidth = math.Max(charH*0.11, modW*0.45)
-			firstX := ox - charW - math.Max(modW*1.5, (float64(leftQZ)*modW-charW)*0.25)
-			if firstX < modW*0.5 {
-				firstX = math.Max(0.1, (ox-charW)/2)
+			vec.strokeWidth = math.Min(math.Max(charH*0.11, modW*0.45), charW*0.35)
+			firstW, firstH, firstY := charW, charH, cy
+			var firstX float64
+			if ox >= charW {
+				firstX = ox - charW - math.Max(modW*1.5, (ox-charW)*0.25)
+				if firstX < modW*0.5 {
+					firstX = math.Max(0, (ox-charW)/2)
+				}
+			} else if ox > 0 {
+				firstW = math.Min(charW, ox*0.85)
+				firstH = math.Min(charH, firstW*6.0/4.0)
+				firstX = math.Max(0, (ox-firstW)/2)
+				firstY = textTop + (textH-firstH)/2
+			} else {
+				firstW = math.Min(charW, width)
+				firstH = math.Min(charH, firstW*6.0/4.0)
+				firstX = 0
+				firstY = textTop + (textH-firstH)/2
 			}
-			vec.strokes = append(vec.strokes, barcodeGlyphStrokes(fullDigits[0], firstX, cy, charW, charH)...)
+			if firstX+firstW > width {
+				firstW = math.Max(0, width-firstX)
+				firstH = math.Min(firstH, firstW*6.0/4.0)
+				firstY = textTop + (textH-firstH)/2
+			}
+			if firstW > 0 && firstH > 0 {
+				vec.strokes = append(vec.strokes, barcodeGlyphStrokes(fullDigits[0], firstX, firstY, firstW, firstH)...)
+			}
 			for i := 0; i < 6; i++ {
 				cx := ox + float64(3+i*7)*modW + (7*modW-charW)/2
 				vec.strokes = append(vec.strokes, barcodeGlyphStrokes(fullDigits[1+i], cx, cy, charW, charH)...)
@@ -788,7 +822,11 @@ func barcodeLayoutText(text string, x, y, w, h float64) ([]barcodePolyline, floa
 	for i := 0; i < n; i++ {
 		strokes = append(strokes, barcodeGlyphStrokes(text[i], ox+float64(i)*step, oy, charW, charH)...)
 	}
-	return strokes, math.Max(scale*0.65, 0.08)
+	strokeW := math.Max(scale*0.65, 0.08)
+	if maxStroke := charW * 0.35; strokeW > maxStroke {
+		strokeW = maxStroke
+	}
+	return strokes, strokeW
 }
 
 // barcodeGlyphStrokes 将单个可打印ASCII字符解码为局部坐标折线集合
@@ -1407,6 +1445,9 @@ func qrAbs(v int) int {
 // 入参: content 编码文本, errorLevel 纠错等级L/M/Q/H
 // 返回: [][]bool QR矩阵, int 选定版本号1..40, error 容量或参数错误
 func encodeQR(content, errorLevel string) ([][]bool, int, error) {
+	if len(content) > qrMaxContentLen {
+		return nil, 0, fmt.Errorf("QR content length %d exceeds maximum limit %d", len(content), qrMaxContentLen)
+	}
 	ecLevel, err := qrParseErrorLevel(errorLevel)
 	if err != nil {
 		return nil, 0, err
@@ -1485,6 +1526,9 @@ func encodeCode128Codes(content string) ([]int, error) {
 	if n == 0 {
 		return nil, fmt.Errorf("Code 128 content must not be empty")
 	}
+	if n > code128MaxContentLen {
+		return nil, fmt.Errorf("Code 128 content length %d exceeds maximum limit %d", n, code128MaxContentLen)
+	}
 	for i := 0; i < n; i++ {
 		if content[i] > 127 {
 			return nil, fmt.Errorf("Code 128 requires ASCII characters, got byte 0x%02X", content[i])
@@ -1520,7 +1564,7 @@ func encodeCode128Codes(content string) ([]int, error) {
 			if cur >= inf {
 				continue
 			}
-			for _, toSet := range [3]int{1, 0} {
+			for _, toSet := range [2]int{1, 0} {
 				if val := code128CharValue(toSet, ch); val >= 0 {
 					if fromSet == toSet {
 						relax(i+1, toSet, cur+1, i, fromSet, val, -1)
@@ -1912,17 +1956,13 @@ func pdf417EncodeData(data []byte) []int {
 			end++
 		}
 		seg := data[i:end]
-		if len(seg) == 1 && mode == pdf417LatchText {
-			out = append(out, pdf417ShiftByte, int(seg[0]))
+		if len(seg)%6 == 0 {
+			out = append(out, pdf417LatchByte6)
 		} else {
-			if len(seg)%6 == 0 {
-				out = append(out, pdf417LatchByte6)
-			} else {
-				out = append(out, pdf417LatchByte)
-			}
-			out = append(out, pdf417EncodeBytes(seg)...)
-			mode = pdf417LatchByte
+			out = append(out, pdf417LatchByte)
 		}
+		out = append(out, pdf417EncodeBytes(seg)...)
+		mode = pdf417LatchByte
 		i = end
 	}
 	return out
@@ -2016,6 +2056,9 @@ func pdf417RowIndicators(r, rows, cols, ecLevel int) (int, int) {
 // 入参: content 编码文本, errorLevel 纠错等级0..8或空串自动, aspect 目标宽高比
 // 返回: [][]bool 模块矩阵, int 数据列数, int 行数, int 实际纠错等级, error 容量或参数错误
 func encodePDF417(content, errorLevel string, aspect float64) ([][]bool, int, int, int, error) {
+	if len(content) > pdf417MaxContentLen {
+		return nil, 0, 0, 0, fmt.Errorf("PDF417 content length %d exceeds maximum limit %d", len(content), pdf417MaxContentLen)
+	}
 	ecLevel, explicit, err := pdf417ParseErrorLevel(errorLevel)
 	if err != nil {
 		return nil, 0, 0, 0, err

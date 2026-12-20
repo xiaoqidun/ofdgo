@@ -41,7 +41,11 @@ const SVG_ALLOWED_TAGS = new Set([
 ]);
 const ORDER_ALIASES = { front: "top", top: "top", back: "bottom", bottom: "bottom", forward: "up", up: "up", backward: "down", down: "down" };
 const LINE_SHAPES = new Set(["line", "arrow", "double-arrow"]);
-const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox"]);
+const FRAMED_SHAPES = new Set([
+	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
+	"star", "callout", "check", "cross", "checkbox", "crossbox",
+]);
+const OPEN_SHAPES = new Set(["line", "arrow", "double-arrow", "check", "cross", "checkbox", "crossbox"]);
 const BARCODE_KINDS = new Set(["qr", "code128", "ean13", "pdf417"]);
 const BARCODE_DEFAULTS = {
 	qr: { width: 30, height: 30, errorLevel: "M", showText: false },
@@ -4131,14 +4135,14 @@ const AI_TOOLS = [
 	{
 		name: "insert_shape",
 		label: () => "插入图形",
-		description: "在指定页插入矢量图形（线条：line直线/arrow箭头/double-arrow双箭头；框体：rectangle矩形/rounded-rectangle圆角矩形/ellipse椭圆/triangle三角形/diamond菱形/hexagon六边形/star五角星/callout气泡/check勾选/cross叉号/checkbox已选复选框/radio单选框），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；其余12种框体均为左上角坐标与宽高。",
+		description: "在指定页插入矢量图形（线条：line直线/arrow箭头/double-arrow双箭头；框体：rectangle矩形/rounded-rectangle圆角矩形/ellipse椭圆/triangle三角形/diamond菱形/hexagon六边形/star五角星/callout气泡/check勾选/cross叉选/checkbox勾框/crossbox叉框），原生支持透明度(opacity)、纯色/半透明色(#RRGGBB/#RRGGBBAA)及线性/径向渐变(fillGradient/strokeGradient)。line/arrow/double-arrow以(x,y)为起点、(w,h)为终点位移向量（水平线h=0、竖直线w=0、支持负值）；其余12种框体均为左上角坐标与宽高。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
 				shape: {
 					type: "string",
-					enum: ["line", "arrow", "double-arrow", "rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon", "star", "callout", "check", "cross", "checkbox", "radio"],
+					enum: ["line", "arrow", "double-arrow", "rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon", "star", "callout", "check", "cross", "checkbox", "crossbox"],
 				},
 				x: { type: "number", description: "起点或左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "起点或左上角Y坐标mm（支持0）" },
@@ -4160,8 +4164,8 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, st.pageIndex + 1) - 1;
-			const rawShape = String(args.shape || "rectangle").trim();
-			const shape = rawShape === "doubleArrow" ? "double-arrow" : (rawShape === "roundedRectangle" ? "rounded-rectangle" : rawShape);
+			const rawShape = String(args.shape || "rectangle").trim().toLowerCase();
+			const shape = rawShape === "doublearrow" ? "double-arrow" : (rawShape === "roundedrectangle" ? "rounded-rectangle" : rawShape);
 			const isLine = LINE_SHAPES.has(shape);
 			const isOpen = OPEN_SHAPES.has(shape);
 			const x = finiteCoord(args.x, 20);
@@ -4977,6 +4981,7 @@ const AI_TOOLS = [
 				}
 				if (applied === textBefore) unsupported = true;
 			}
+			let curBox = found;
 			const fillGradient = normalizeGradientInput(args.fillGradient);
 			const strokeGradient = normalizeGradientInput(args.strokeGradient);
 			const hasPathStyle = typeof args.fill === "boolean" || args.fillColor !== undefined || Boolean(fillGradient)
@@ -4985,24 +4990,37 @@ const AI_TOOLS = [
 			let opacityMerged = false;
 			if (hasPathStyle) {
 				requested = true;
+				const curShapeKind = curBox?.shape || curBox?.oriented?.kind || "";
+				const isOpenPath = hitIDs.length > 1 && allPathTargets
+					? hitIDs.every(id => {
+						const itemObj = objMap.get(id);
+						return OPEN_SHAPES.has(itemObj?.shape || itemObj?.oriented?.kind || "");
+					})
+					: OPEN_SHAPES.has(curShapeKind);
+				const effFillGrad = isOpenPath ? null : fillGradient;
+				const effFill = isOpenPath ? null : (typeof args.fill === "boolean" ? args.fill : (effFillGrad ? true : null));
+				const effFillColor = isOpenPath ? null : (args.fillColor !== undefined ? String(args.fillColor) : null);
+				const effStroke = typeof args.stroke === "boolean" ? (isOpenPath && !args.stroke ? null : args.stroke) : (strokeGradient ? true : null);
+				const effStrokeColor = args.strokeColor !== undefined ? String(args.strokeColor) : null;
+				const effLineWidth = args.lineWidth !== undefined ? Number(args.lineWidth) : null;
 				const pathExtra = {};
-				if (fillGradient) pathExtra.fillGradient = fillGradient;
+				if (effFillGrad) pathExtra.fillGradient = effFillGrad;
 				if (strokeGradient) pathExtra.strokeGradient = strokeGradient;
-				if (args.opacity !== undefined && allPathTargets) {
-					pathExtra.opacity = Math.max(0, Math.min(1, Number(args.opacity)));
-					opacityMerged = true;
+				const hasEffectivePaint = effFill !== null || effFillColor !== null || effStroke !== null
+					|| effStrokeColor !== null || effLineWidth !== null || Object.keys(pathExtra).length > 0;
+				if (hasEffectivePaint) {
+					if (args.opacity !== undefined && allPathTargets) {
+						pathExtra.opacity = Math.max(0, Math.min(1, Number(args.opacity)));
+						opacityMerged = true;
+					}
+					const paintArgs = [effFill, effFillColor, effStroke, effStrokeColor, effLineWidth];
+					if (Object.keys(pathExtra).length) paintArgs.push(JSON.stringify(pathExtra));
+					const ok = await changePageObjects(ctx, pageIdx, hitIDs, "paint", ...paintArgs);
+					if (!ok) throw new Error("修改图形样式失败");
+					applied++;
+				} else {
+					unsupported = true;
 				}
-				const paintArgs = [
-					typeof args.fill === "boolean" ? args.fill : (fillGradient ? true : null),
-					args.fillColor !== undefined ? String(args.fillColor) : null,
-					typeof args.stroke === "boolean" ? args.stroke : (strokeGradient ? true : null),
-					args.strokeColor !== undefined ? String(args.strokeColor) : null,
-					args.lineWidth !== undefined ? Number(args.lineWidth) : null,
-				];
-				if (Object.keys(pathExtra).length) paintArgs.push(JSON.stringify(pathExtra));
-				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "paint", ...paintArgs);
-				if (!ok) throw new Error("修改图形样式失败");
-				applied++;
 			}
 			const styleObj = {};
 			if (args.opacity !== undefined && !opacityMerged) {
@@ -5096,12 +5114,12 @@ const AI_TOOLS = [
 			const nextLineKind = args.shapeKind !== undefined ? String(args.shapeKind || "").trim().toLowerCase() : "";
 			const hasAbsSize = (!richWidthOnly && args.width !== undefined) || args.height !== undefined;
 			const hasAbsPos = args.x !== undefined || args.y !== undefined;
-			let curBox = found;
 			if ((hasBarcodeEdit || nextLineKind || hasAbsSize || hasAbsPos) && applied > 0) {
 				const latest = await ctx.callWASM("ofdgoObjectDetail", pageIdx, [mainID]).catch(() => null);
 				const refreshed = (latest?.objects || []).find(o => o.id === mainID);
 				if (refreshed) curBox = refreshed;
 			}
+			const hasExistingTransform = Boolean(curBox?.barcode?.hasTransform) || Math.abs(Number(curBox?.angle) || 0) > 1e-4 || Boolean(curBox?.oriented);
 			let geomHandled = false;
 			if (hasBarcodeEdit) {
 				requested = true;
@@ -5109,7 +5127,6 @@ const AI_TOOLS = [
 				if (!barcodeTargets.length) {
 					unsupported = true;
 				} else {
-					const hasExistingTransform = Math.abs(Number(curBox?.angle) || 0) > 1e-4 || Boolean(curBox?.oriented);
 					const mergeBox = hitIDs.length === 1 && barcodeTargets.length === 1 && (hasAbsPos || hasAbsSize) && !nextLineKind && !hasExistingTransform;
 					const patch = {
 						kind: args.barcodeKind,
@@ -5123,10 +5140,12 @@ const AI_TOOLS = [
 						const opts = buildBarcodeOptions(patch, curBox?.barcode || objMap.get(mainID)?.barcode);
 						const nx = args.x !== undefined ? finiteCoord(args.x, curBox.x) : curBox.x;
 						const ny = args.y !== undefined ? finiteCoord(args.y, curBox.y) : curBox.y;
-						const hasW = args.width !== undefined;
-						const hasH = args.height !== undefined;
-						let nw = hasW && Number.isFinite(Number(args.width)) ? Math.max(4, Number(args.width)) : Math.max(4, Number(curBox.width) || 30);
-						let nh = hasH && Number.isFinite(Number(args.height)) ? Math.max(4, Number(args.height)) : Math.max(4, Number(curBox.height) || 30);
+						const rawW = Number(args.width);
+						const rawH = Number(args.height);
+						const hasW = args.width !== undefined && Number.isFinite(rawW) && rawW > 0;
+						const hasH = args.height !== undefined && Number.isFinite(rawH) && rawH > 0;
+						let nw = hasW ? Math.max(4, rawW) : Math.max(4, Number(curBox.width) || 30);
+						let nh = hasH ? Math.max(4, rawH) : Math.max(4, Number(curBox.height) || 30);
 						if (opts.kind === "qr" && hasW !== hasH) {
 							if (hasW) nh = nw;
 							else nw = nh;
@@ -5172,6 +5191,21 @@ const AI_TOOLS = [
 					const nh = args.height !== undefined ? finiteCoord(args.height, g.height) : g.height;
 					if (!(Math.hypot(nw, nh) > 1e-6)) throw new Error("直线长度必须大于0");
 					ok = await changePageObjects(ctx, pageIdx, [mainID], "reshape", nx, ny, nw, nh);
+				} else if (hitIDs.length === 1 && curBox.barcode && !hasExistingTransform) {
+					const opts = buildBarcodeOptions({}, curBox.barcode);
+					const nx = args.x !== undefined ? finiteCoord(args.x, curBox.x) : curBox.x;
+					const ny = args.y !== undefined ? finiteCoord(args.y, curBox.y) : curBox.y;
+					const rawW = Number(args.width);
+					const rawH = Number(args.height);
+					const hasW = args.width !== undefined && Number.isFinite(rawW) && rawW > 0;
+					const hasH = args.height !== undefined && Number.isFinite(rawH) && rawH > 0;
+					let nw = hasW ? Math.max(4, rawW) : Math.max(4, Number(curBox.width) || BARCODE_DEFAULTS[opts.kind].width);
+					let nh = hasH ? Math.max(4, rawH) : Math.max(4, Number(curBox.height) || BARCODE_DEFAULTS[opts.kind].height);
+					if (opts.kind === "qr" && hasW !== hasH) {
+						if (hasW) nh = nw;
+						else nw = nh;
+					}
+					ok = await ctx.changeDocument("ofdgoUpdateBarcode", pageIdx, mainID, nx, ny, nw, nh, JSON.stringify(opts));
 				} else if (hitIDs.length === 1 && curBox.oriented?.matrix?.length === 6 && curBox.oriented?.box) {
 					const [a, b, c, d, e, f] = curBox.oriented.matrix;
 					const det = a * d - b * c;
@@ -5216,7 +5250,7 @@ const AI_TOOLS = [
 					const hasH = args.height !== undefined;
 					let nw = hasW ? Math.max(0.2, Number(args.width)) : curBox.width;
 					let nh = hasH ? Math.max(0.2, Number(args.height)) : curBox.height;
-					if (hitIDs.length === 1 && (curBox.shape === "rectangle" || curBox.shape === "ellipse")) {
+					if (hitIDs.length === 1 && FRAMED_SHAPES.has(curBox.shape)) {
 						ok = await changePageObjects(ctx, pageIdx, [mainID], "reshape", nx, ny, nw, nh);
 					} else {
 						if (!curBox.capabilities?.stretch && curBox.width > 0 && curBox.height > 0) {
@@ -5374,6 +5408,9 @@ const AI_TOOLS = [
 			}
 			if (act === "ungroup") {
 				if (ids.length !== 1) throw new Error("解组仅支持单个组合对象");
+				const objsRes = await ctx.callWASM("ofdgoObjectDetail", pageIdx, ids);
+				const targetObj = (objsRes?.objects || []).find(o => o.id === ids[0]);
+				if (targetObj?.barcode) throw new Error("条码对象不支持解组，请使用update_object修改条码");
 				const ok = await changePageObjects(ctx, pageIdx, ids, "group", true);
 				if (!ok) throw new Error("解组对象失败");
 				const childIDs = Array.isArray(ctx.getState().lastChangedIDs) ? [...ctx.getState().lastChangedIDs] : [];

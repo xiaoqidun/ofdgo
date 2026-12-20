@@ -3323,7 +3323,7 @@ func (x *ofdXML) referenceStart(localName string, attrs ofdAttrs) {
 		x.references = nil
 		return
 	}
-	if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter") {
+	if len(s.stack) > 0 && (s.stack[0] == "RichText" || s.stack[0] == "Text" || s.stack[0] == "Table" || s.stack[0] == "HeaderFooter" || s.stack[0] == "Barcode") {
 		s.safe = false
 		x.references = nil
 		return
@@ -3363,7 +3363,7 @@ func (x *ofdXML) referenceStart(localName string, attrs ofdAttrs) {
 			}
 		}
 		tag := CustomTag{TypeID: kind, NameSpace: namespace}
-		internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace || kind == headerFooterTagType && namespace == headerFooterNamespace
+		internalFontSafe := kind == textTagType && namespace == textNamespace || kind == richTextTagType && namespace == richTextNamespace || kind == tableTagType && namespace == tableNamespace || kind == headerFooterTagType && namespace == headerFooterNamespace || kind == barcodeTagType && namespace == barcodeNamespace
 		if !internalFontSafe && !isKnownResourceSafeTagMeta(tag) {
 			s.safe = false
 			x.references = nil

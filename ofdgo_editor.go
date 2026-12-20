@@ -126,6 +126,7 @@ type Editor struct {
 	objectIndices            map[string]*editorObjectIndex
 	richIndex                *richTextIndex
 	tableIndex               *tableIndex
+	barcodeIndex             *barcodeIndex
 	pageScope                []*parsedRes
 	nameCache                *editorNameCache
 	ownedReader              *Reader
@@ -720,6 +721,7 @@ func (e *Editor) Close() error {
 	e.nameCache = nil
 	e.richIndex = nil
 	e.tableIndex = nil
+	e.barcodeIndex = nil
 	e.history = nil
 	e.historyIndex = 0
 	e.source = nil
@@ -1128,6 +1130,17 @@ func (e *Editor) DeletePages(indexes []int) error {
 	}
 	indexes = slices.Clone(indexes)
 	slices.Sort(indexes)
+	hasBarcode := false
+	if e.source != nil {
+		if index := e.barcodeMetadataIndex(); index.err == nil && len(index.pageHas) > 0 {
+			for _, indexPage := range indexes {
+				if index.pageHas[editorResourceID(e.pages[indexPage].ID)] {
+					hasBarcode = true
+					break
+				}
+			}
+		}
+	}
 	saved := make([]PageContent, len(indexes))
 	remove := func(e *Editor) {
 		for i, index := range indexes {
@@ -1139,6 +1152,9 @@ func (e *Editor) DeletePages(indexes []int) error {
 		}
 		for _, page := range saved {
 			e.removedPages[editorResourceID(page.ID)] = true
+		}
+		if hasBarcode {
+			e.pruneComposites = true
 		}
 		kept, next := e.pages[:0], 0
 		for index, page := range e.pages {
@@ -1159,10 +1175,12 @@ func (e *Editor) DeletePages(indexes []int) error {
 		}
 	}
 	previousRemoved := e.removedPages
+	previousPrune := e.pruneComposites
 	remove(e)
 	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsChanged}); change != nil {
 		change.undo = func(e *Editor) {
 			e.removedPages = previousRemoved
+			e.pruneComposites = previousPrune
 			pages := make([]PageContent, len(e.pages)+len(saved))
 			kept, removed := 0, 0
 			for index := range pages {

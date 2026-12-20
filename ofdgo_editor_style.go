@@ -69,7 +69,7 @@ type editorDrawParamScope struct {
 
 // PathStyle 描述路径对象的页面坐标样式增量，nil字段保持原值
 // LineWidth为页面坐标毫米，应用时按对象CTM自动折算为局部线宽
-// 直线与箭头路径自动禁填并保留描边，非直线路径不可同时关闭填充与描边
+// 开放图形自动禁填并保留描边，闭合图形不可同时关闭填充与描边
 type PathStyle struct {
 	Fill        *bool
 	Stroke      *bool
@@ -236,7 +236,7 @@ func applyImageBorderStyle(object *ImageObject, style ImageBorderStyle) {
 	object.Border = border
 }
 
-// StylePath 按页面坐标增量更新单个路径样式，保留未指定属性并处理CTM线宽折算与直线禁填规则
+// StylePath 按页面坐标增量更新单个路径样式，保留未指定属性并处理CTM线宽折算与开放图形禁填规则
 // 可用于NewShape创建后配置样式，或配合Editor.UpdateObject写入文档
 // 入参: object 原路径对象, style 样式增量
 // 返回: PathObject 独立更新后的路径对象, error 样式校验错误
@@ -257,7 +257,12 @@ func StylePath(object PathObject, style PathStyle) (PathObject, error) {
 	if style.Stroke != nil {
 		stroke = *style.Stroke
 	}
-	if kind, _ := object.Shape(); lineShapeKind(kind) {
+	kind, _ := object.Shape()
+	if kind == "" {
+		kind, _, _ = object.ShapeFrame()
+	}
+	openShape := kind.IsOpen()
+	if openShape {
 		fill, stroke = false, true
 	}
 	if !fill && !stroke {
@@ -285,7 +290,9 @@ func StylePath(object PathObject, style PathStyle) (PathObject, error) {
 		}
 		object.LineWidthSet = width == 0
 	}
-	if style.FillColor != nil {
+	if openShape {
+		object.FillColor = nil
+	} else if style.FillColor != nil {
 		object.FillColor = editorStyleColor(style.FillColor, object.FillColor)
 	}
 	if style.StrokeColor != nil {
@@ -1380,7 +1387,7 @@ func (v *editorValidation) validateImageBorder(border *ImageBorder) error {
 }
 
 // UpdatePathStyle 原子更新选中路径对象的页面坐标样式，保留未修改属性并计入一次撤销记录
-// 线宽按各对象CTM折算为局部线宽，直线与箭头路径自动禁填并保持描边
+// 线宽按各对象CTM折算为局部线宽，开放图形自动禁填并保持描边
 // 入参: page 页面索引, ids 不重复的路径对象标识列表, style 样式增量
 // 返回: error 校验或更新错误
 func (e *Editor) UpdatePathStyle(page int, ids []string, style PathStyle) error {

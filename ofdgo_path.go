@@ -36,7 +36,7 @@ const (
 	ShapeCheck            ShapeKind = "check"
 	ShapeCross            ShapeKind = "cross"
 	ShapeCheckbox         ShapeKind = "checkbox"
-	ShapeRadio            ShapeKind = "radio"
+	ShapeCrossbox         ShapeKind = "crossbox"
 )
 
 // starUnitPoints 归一化至单位矩形的标准五角星顶点坐标
@@ -191,12 +191,9 @@ func NewShape(kind ShapeKind, box Box) (PathObject, error) {
 			object.AbbreviatedData = "M " + x1 + " " + y1 + " L " + x2 + " " + y2 + " M " + x2 + " " + y1 + " L " + x1 + " " + y2
 		case ShapeCheckbox:
 			object.AbbreviatedData = roundedRectPath(box.W, box.H, math.Min(box.W, box.H)*0.14) + " M " + ofdNumber(box.W*0.20) + " " + ofdNumber(box.H*0.52) + " L " + ofdNumber(box.W*0.42) + " " + ofdNumber(box.H*0.76) + " L " + ofdNumber(box.W*0.82) + " " + ofdNumber(box.H*0.26)
-		case ShapeRadio:
-			rx, ry := box.W/2, box.H/2
-			irx, iry := rx*0.48, ry*0.48
-			ix1, ix2 := ofdNumber(rx-irx), ofdNumber(rx+irx)
-			rxs, rys, irxs, irys := ofdNumber(rx), ofdNumber(ry), ofdNumber(irx), ofdNumber(iry)
-			object.AbbreviatedData = "M 0 " + rys + " A " + rxs + " " + rys + " 0 0 1 " + w + " " + rys + " A " + rxs + " " + rys + " 0 0 1 0 " + rys + " C M " + ix1 + " " + rys + " A " + irxs + " " + irys + " 0 0 1 " + ix2 + " " + rys + " A " + irxs + " " + irys + " 0 0 1 " + ix1 + " " + rys + " C"
+		case ShapeCrossbox:
+			x1, x2, y1, y2 := ofdNumber(box.W*0.25), ofdNumber(box.W*0.75), ofdNumber(box.H*0.25), ofdNumber(box.H*0.75)
+			object.AbbreviatedData = roundedRectPath(box.W, box.H, math.Min(box.W, box.H)*0.14) + " M " + x1 + " " + y1 + " L " + x2 + " " + y2 + " M " + x2 + " " + y1 + " L " + x1 + " " + y2
 		}
 	default:
 		return PathObject{}, fmt.Errorf("unsupported shape %q", kind)
@@ -223,13 +220,6 @@ func sameShapePath(a, b []string) bool {
 		}
 	}
 	return true
-}
-
-// lineShapeKind 判断基本图形是否使用直线端点
-// 入参: kind 图形类型
-// 返回: bool 是否为直线或箭头
-func lineShapeKind(kind ShapeKind) bool {
-	return kind.IsLine()
 }
 
 // compensateReshapeOrigin 在路径重塑导致Boundary原点偏移时同步补偿非随CTM裁剪及局部对象着色
@@ -357,7 +347,7 @@ func (k ShapeKind) IsLine() bool {
 // 返回: bool 是否为12种框体图形之一
 func (k ShapeKind) IsFramed() bool {
 	switch k {
-	case ShapeRectangle, ShapeRoundedRectangle, ShapeEllipse, ShapeTriangle, ShapeDiamond, ShapeHexagon, ShapeStar, ShapeCallout, ShapeCheck, ShapeCross, ShapeCheckbox, ShapeRadio:
+	case ShapeRectangle, ShapeRoundedRectangle, ShapeEllipse, ShapeTriangle, ShapeDiamond, ShapeHexagon, ShapeStar, ShapeCallout, ShapeCheck, ShapeCross, ShapeCheckbox, ShapeCrossbox:
 		return true
 	}
 	return false
@@ -366,7 +356,7 @@ func (k ShapeKind) IsFramed() bool {
 // IsOpen 判断基本图形是否为非闭合开放路径
 // 返回: bool 是否默认不填充
 func (k ShapeKind) IsOpen() bool {
-	return k.IsLine() || k == ShapeCheck || k == ShapeCross || k == ShapeCheckbox
+	return k.IsLine() || k == ShapeCheck || k == ShapeCross || k == ShapeCheckbox || k == ShapeCrossbox
 }
 
 // Outline 使用默认几何后端获取SVG轮廓，自定义后端使用Renderer.PathOutline
@@ -420,8 +410,6 @@ func (p PathObject) Shape() (ShapeKind, Box) {
 		kind, box = ShapeRoundedRectangle, Box{W: values[9], H: values[19]}
 	case commands == "MAAC" && len(values) == 16:
 		kind, box = ShapeEllipse, Box{W: values[7], H: values[1] * 2}
-	case commands == "MAACMAAC" && len(values) == 32:
-		kind, box = ShapeRadio, Box{W: values[7], H: values[1] * 2}
 	case commands == "MLLC" && len(values) == 6:
 		kind, box = ShapeTriangle, Box{W: values[2], H: values[3]}
 	case commands == "MLLLLLC" && len(values) == 12:
@@ -436,6 +424,8 @@ func (p PathObject) Shape() (ShapeKind, Box) {
 		kind, box = ShapeCross, Box{W: values[0] + values[2], H: values[1] + values[3]}
 	case commands == "MLALALALACMLL" && len(values) == 44:
 		kind, box = ShapeCheckbox, Box{W: values[9], H: values[19]}
+	case commands == "MLALALALACMLML" && len(values) == 46:
+		kind, box = ShapeCrossbox, Box{W: values[9], H: values[19]}
 	default:
 		return "", Box{}
 	}
@@ -555,12 +545,15 @@ func (p PathObject) reshape(kind ShapeKind, box Box) (PathObject, error) {
 	if box == previous && kind == before {
 		return p, nil
 	}
-	if !finite(box.X) || !finite(box.Y) || !finite(box.X+box.W) || !finite(box.Y+box.H) {
+	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || !finite(box.X+box.W) || !finite(box.Y+box.H) {
 		return PathObject{}, fmt.Errorf("shape coordinates must be finite")
+	}
+	line := kind.IsLine()
+	if !line && (box.W <= 0 || box.H <= 0) {
+		return PathObject{}, fmt.Errorf("shape dimensions must be positive")
 	}
 	m := NewMatrix(p.CTM)
 	var w, h float64
-	line := kind.IsLine()
 	if m.b == 0 && m.c == 0 {
 		w, h = box.W/m.a, box.H/m.d
 	} else if m.a == 0 && m.d == 0 {

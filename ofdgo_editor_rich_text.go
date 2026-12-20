@@ -53,6 +53,7 @@ type richTextMetadata struct {
 type richTextSnapshot struct {
 	metadata *richTextMetadata
 	table    *tableMetadata
+	barcode  *barcodeMetadata
 	children map[int]*richTextSnapshot
 }
 
@@ -349,6 +350,23 @@ func richTextTagsFontSafeTracked(ctx context.Context, reader *Reader, index int)
 				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
 			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyHeaderFooterTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			if !safe {
+				return false, tagFiles, nil
+			}
+			continue
+		}
+		if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace {
+			if tag.SchemaLoc != "" {
+				return false, tagFiles, nil
+			}
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyBarcodeTag)
 			if err != nil {
 				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
@@ -1046,13 +1064,17 @@ func (e *Editor) putCompositeRichTextCopies(page int, path ObjectPath, indexes [
 		return err
 	}
 	var tableItems []tableMetadataItem
+	var barcodeItems []barcodeMetadataItem
 	for i, member := range members {
 		scopePageID := e.richTextScopePageID(page, memberTemplateID(member, path))
-		if err := e.putRichTextSnapshotInto(page, scopePageID, member.Object, values[i], &tableItems); err != nil {
+		if err := e.putRichTextSnapshotInto(page, scopePageID, member.Object, values[i], &tableItems, &barcodeItems); err != nil {
 			return err
 		}
 	}
-	return e.putTableMetadataBatch(context.Background(), page, tableItems)
+	if err := e.putTableMetadataBatch(context.Background(), page, tableItems); err != nil {
+		return err
+	}
+	return e.putBarcodeMetadataBatch(context.Background(), page, barcodeItems)
 }
 
 // prepareRichText 构造独立组合资源和不含字体编号的编辑标引，高度随排版内容自适应
@@ -2620,7 +2642,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		}
 	}
 	if len(groups) == 0 && !hasExistingTouched {
-		return nil, nil
+		return e.collectRetiredBarcodeTags(ctx, parts, nil)
 	}
 	indexName, indexData, container, entries, err := editorStructureIndexContext(ctx, e.source, parts)
 	if err != nil {
@@ -2766,7 +2788,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		addedEntries = append(addedEntries, bytes.TrimPrefix(entryBytes, []byte(xml.Header))...)
 	}
 	if len(patches) == 0 && len(addedEntries) == 0 {
-		return retired, nil
+		return e.collectRetiredBarcodeTags(ctx, parts, retired)
 	}
 	if len(patches) > 0 {
 		indexData = editorPatchXML(indexData, patches)
@@ -2805,7 +2827,68 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		}
 	}
 	parts[indexName] = indexData
-	return retired, nil
+	return e.collectRetiredBarcodeTags(ctx, parts, retired)
+}
+
+// collectRetiredBarcodeTags 收集已被移除出标引索引且无其他入口引用的空OFDGo.Barcode标引文件路径
+// 入参: ctx 取消Context, parts 输出覆盖条目, retired 已有淘汰路径集合
+// 返回: map[string]bool 更新后的淘汰路径集合, error 读取或取消错误
+func (e *Editor) collectRetiredBarcodeTags(ctx context.Context, parts map[string][]byte, retired map[string]bool) (map[string]bool, error) {
+	if e.source == nil || e.source.document == nil {
+		return retired, ctx.Err()
+	}
+	if e.source.document.CustomTags.Path == "" && len(e.source.document.CustomTags.CustomTag) == 0 {
+		return retired, ctx.Err()
+	}
+	indexName := e.source.reader.documentRoot
+	if e.source.document.CustomTags.Path != "" {
+		indexName = e.source.reader.ResPath(e.source.document.CustomTags.Path)
+	}
+	if _, changed := parts[indexName]; !changed {
+		return retired, ctx.Err()
+	}
+	origTags, err := e.source.reader.CustomTagsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var origBarcodePaths []string
+	for _, tag := range origTags {
+		if tag.TypeID != barcodeTagType || tag.NameSpace != barcodeNamespace {
+			continue
+		}
+		if p := cleanPackagePath(e.source.reader.ResPath(tag.FileLoc)); p != "" && p != "." {
+			origBarcodePaths = append(origBarcodePaths, p)
+		}
+	}
+	if len(origBarcodePaths) == 0 {
+		return retired, ctx.Err()
+	}
+	curName, curData, _, curEntries, err := editorStructureIndexContext(ctx, e.source, parts)
+	if err != nil {
+		return nil, err
+	}
+	livePaths := make(map[string]bool, len(curEntries))
+	for _, entry := range curEntries {
+		if locNode := entry.child("FileLoc"); locNode != nil {
+			if locText := strings.TrimSpace(editorImportText(curData, locNode)); locText != "" {
+				livePaths[cleanPackagePath(resolveResourcePath(curName, "", locText))] = true
+				livePaths[cleanPackagePath(e.source.reader.ResPath(locText))] = true
+			}
+		}
+	}
+	for _, tagPath := range origBarcodePaths {
+		if livePaths[tagPath] {
+			continue
+		}
+		if _, inParts := parts[tagPath]; inParts {
+			continue
+		}
+		if retired == nil {
+			retired = make(map[string]bool)
+		}
+		retired[tagPath] = true
+	}
+	return retired, ctx.Err()
 }
 
 // promoteRichText 仅提升已有明确排版或可验证单行定位的普通文字
@@ -2928,6 +3011,9 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 	if err := e.copyTableMetadata(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
 		return err
 	}
+	if err := e.copyBarcodeMetadata(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
+		return err
+	}
 	metadata := source.richTextMetadataIndex()
 	if metadata.err != nil || len(metadata.entries) == 0 {
 		return metadata.err
@@ -3036,13 +3122,14 @@ func (e *Editor) richTextColors(object *GraphicObject) error {
 	return nil
 }
 
-// copiedRichTextMetadata 检查当前文档对象快照的富文本与表格标引，不将外部同号对象误认成本地对象
+// copiedRichTextMetadata 检查当前文档对象快照的富文本、表格与条码标引，不将外部同号对象误认成本地对象
 // 入参: objects 待复制快照
 // 返回: map[int]*richTextSnapshot 需要复制的语义, error 损坏诊断
 func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richTextSnapshot, error) {
 	result := make(map[int]*richTextSnapshot)
 	var richIndex *richTextIndex
 	var tableIndex *tableIndex
+	var barcodeIndex *barcodeIndex
 	for i, object := range objects {
 		if object.Type != "CompositeObject" {
 			continue
@@ -3063,8 +3150,12 @@ func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richT
 			if tableIndex.err != nil {
 				return nil, tableIndex.err
 			}
+			barcodeIndex = e.barcodeMetadataIndex()
+			if barcodeIndex.err != nil {
+				return nil, barcodeIndex.err
+			}
 		}
-		if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 {
+		if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 && len(barcodeIndex.entries) == 0 {
 			continue
 		}
 		for page := range e.pages {
@@ -3097,8 +3188,8 @@ func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richT
 	return e.captureRichTextSnapshotMode(page, object, true)
 }
 
-// captureRichTextSnapshotMode 按需捕获组合树内的富文本与表格标引，不复制共享二进制资源
-// 入参: page 页面索引, object 根对象, includeTable 是否包含表格标引
+// captureRichTextSnapshotMode 按需捕获组合树内的富文本、表格与条码标引，不复制共享二进制资源
+// 入参: page 页面索引, object 根对象, includeTable 是否包含表格与条码标引
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, includeTable bool) (*richTextSnapshot, error) {
 	if object.Type != "CompositeObject" || object.CompositeObject == nil {
@@ -3109,14 +3200,20 @@ func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, inc
 		return nil, richIndex.err
 	}
 	var tableEntries int
+	var barcodeEntries int
 	if includeTable {
 		tableIndex := e.tableMetadataIndex()
 		if tableIndex.err != nil {
 			return nil, tableIndex.err
 		}
 		tableEntries = len(tableIndex.entries)
+		barcodeIndex := e.barcodeMetadataIndex()
+		if barcodeIndex.err != nil {
+			return nil, barcodeIndex.err
+		}
+		barcodeEntries = len(barcodeIndex.entries)
 	}
-	if len(richIndex.entries) == 0 && tableEntries == 0 {
+	if len(richIndex.entries) == 0 && tableEntries == 0 && barcodeEntries == 0 {
 		return nil, nil
 	}
 	active := make(map[string]bool)
@@ -3148,6 +3245,23 @@ func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, inc
 				return &richTextSnapshot{table: &meta}, nil
 			}
 			if !errors.Is(err, ErrNotTable) {
+				return nil, err
+			}
+		}
+		if includeTable && barcodeEntries > 0 {
+			entry, err := e.barcodeEntry(page, editorObjectID(object))
+			if err == nil {
+				if _, err := e.verifyBarcodeObject(object, entry); err != nil {
+					return nil, err
+				}
+				meta := barcodeMetadata{
+					Version: entry.metadata.Version,
+					Options: cloneBarcodeOptions(entry.metadata.Options),
+					Digest:  entry.metadata.Digest,
+				}
+				return &richTextSnapshot{barcode: &meta}, nil
+			}
+			if !errors.Is(err, errNotBarcode) {
 				return nil, err
 			}
 		}
@@ -3187,15 +3301,15 @@ func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, inc
 	return capture(object)
 }
 
-// captureRichTextSnapshotObjects 捕获对象列表内的富文本与表格标引快照
+// captureRichTextSnapshotObjects 捕获对象列表内的富文本、表格与条码标引快照
 // 入参: page 页面索引, objects 图形对象列表
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshotObjects(page int, objects []GraphicObject) (*richTextSnapshot, error) {
 	return e.captureRichTextSnapshotObjectsMode(page, objects, true)
 }
 
-// captureRichTextSnapshotObjectsMode 按需捕获对象列表内的富文本与表格标引快照
-// 入参: page 页面索引, objects 图形对象列表, includeTable 是否包含表格标引
+// captureRichTextSnapshotObjectsMode 按需捕获对象列表内的富文本、表格与条码标引快照
+// 入参: page 页面索引, objects 图形对象列表, includeTable 是否包含表格与条码标引
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshotObjectsMode(page int, objects []GraphicObject, includeTable bool) (*richTextSnapshot, error) {
 	richIndex := e.richTextMetadataIndex()
@@ -3203,14 +3317,20 @@ func (e *Editor) captureRichTextSnapshotObjectsMode(page int, objects []GraphicO
 		return nil, richIndex.err
 	}
 	var tableEntries int
+	var barcodeEntries int
 	if includeTable {
 		tableIndex := e.tableMetadataIndex()
 		if tableIndex.err != nil {
 			return nil, tableIndex.err
 		}
 		tableEntries = len(tableIndex.entries)
+		barcodeIndex := e.barcodeMetadataIndex()
+		if barcodeIndex.err != nil {
+			return nil, barcodeIndex.err
+		}
+		barcodeEntries = len(barcodeIndex.entries)
 	}
-	if len(richIndex.entries) == 0 && tableEntries == 0 {
+	if len(richIndex.entries) == 0 && tableEntries == 0 && barcodeEntries == 0 {
 		return nil, nil
 	}
 	var snapshot *richTextSnapshot
@@ -3229,21 +3349,25 @@ func (e *Editor) captureRichTextSnapshotObjectsMode(page int, objects []GraphicO
 	return snapshot, nil
 }
 
-// putRichTextSnapshot 恢复复制后的嵌套富文本与表格标引，按目标标准内容更新摘要和字体映射
+// putRichTextSnapshot 恢复复制后的嵌套富文本、表格与条码标引，按目标标准内容更新摘要和字体映射
 // 入参: page 目标页, object 复制后的对象, snapshot 来源不可变语义
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *richTextSnapshot) error {
 	var tableItems []tableMetadataItem
-	if err := e.putRichTextSnapshotInto(page, "", object, snapshot, &tableItems); err != nil {
+	var barcodeItems []barcodeMetadataItem
+	if err := e.putRichTextSnapshotInto(page, "", object, snapshot, &tableItems, &barcodeItems); err != nil {
 		return err
 	}
-	return e.putTableMetadataBatch(context.Background(), page, tableItems)
+	if err := e.putTableMetadataBatch(context.Background(), page, tableItems); err != nil {
+		return err
+	}
+	return e.putBarcodeMetadataBatch(context.Background(), page, barcodeItems)
 }
 
-// putRichTextSnapshotInto 递归写入富文本标引并将表格标引收集到批处理切片
-// 入参: page 目标页, scopePageID 目标PageRef标识，为空使用当前页标识, object 复制后的对象, snapshot 来源不可变语义, tableItems 表格待写批次
+// putRichTextSnapshotInto 递归写入富文本标引并将表格与条码标引收集到批处理切片
+// 入参: page 目标页, scopePageID 目标PageRef标识，为空使用当前页标识, object 复制后的对象, snapshot 来源不可变语义, tableItems 表格待写批次, barcodeItems 条码待写批次
 // 返回: error 结构或标引错误
-func (e *Editor) putRichTextSnapshotInto(page int, scopePageID string, object GraphicObject, snapshot *richTextSnapshot, tableItems *[]tableMetadataItem) error {
+func (e *Editor) putRichTextSnapshotInto(page int, scopePageID string, object GraphicObject, snapshot *richTextSnapshot, tableItems *[]tableMetadataItem, barcodeItems *[]barcodeMetadataItem) error {
 	if snapshot.metadata != nil {
 		index := -1
 		templateID := ""
@@ -3266,6 +3390,17 @@ func (e *Editor) putRichTextSnapshotInto(page int, scopePageID string, object Gr
 			item.scopeID = scopePageID
 		}
 		*tableItems = append(*tableItems, item)
+		return nil
+	}
+	if snapshot.barcode != nil {
+		item, err := e.prepareBarcodeMetadataItem(page, object, *snapshot.barcode)
+		if err != nil {
+			return err
+		}
+		if scopePageID != "" && !sameResourceID(scopePageID, e.pages[page].ID) {
+			item.scopeID = scopePageID
+		}
+		*barcodeItems = append(*barcodeItems, item)
 		return nil
 	}
 	if object.Type != "CompositeObject" || object.CompositeObject == nil {
@@ -3294,7 +3429,7 @@ func (e *Editor) putRichTextSnapshotInto(page int, scopePageID string, object Gr
 	i, count := 0, 0
 	for child := range definition.unit.objects() {
 		if value := snapshot.children[i]; value != nil {
-			if err := e.putRichTextSnapshotInto(page, scopePageID, child, value, tableItems); err != nil {
+			if err := e.putRichTextSnapshotInto(page, scopePageID, child, value, tableItems, barcodeItems); err != nil {
 				return err
 			}
 			count++
@@ -3307,15 +3442,16 @@ func (e *Editor) putRichTextSnapshotInto(page int, scopePageID string, object Gr
 	return nil
 }
 
-// putRichTextSnapshotObjects 恢复对象列表中的嵌套富文本与表格标引
+// putRichTextSnapshotObjects 恢复对象列表中的嵌套富文本、表格与条码标引
 // 入参: page 目标页, objects 目标图形对象列表, snapshot 来源不可变语义
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshotObjects(page int, objects []GraphicObject, snapshot *richTextSnapshot) error {
 	var tableItems []tableMetadataItem
+	var barcodeItems []barcodeMetadataItem
 	count := 0
 	for i, child := range objects {
 		if value := snapshot.children[i]; value != nil {
-			if err := e.putRichTextSnapshotInto(page, "", child, value, &tableItems); err != nil {
+			if err := e.putRichTextSnapshotInto(page, "", child, value, &tableItems, &barcodeItems); err != nil {
 				return err
 			}
 			count++
@@ -3324,7 +3460,10 @@ func (e *Editor) putRichTextSnapshotObjects(page int, objects []GraphicObject, s
 	if count != len(snapshot.children) {
 		return fmt.Errorf("copied composite structure differs")
 	}
-	return e.putTableMetadataBatch(context.Background(), page, tableItems)
+	if err := e.putTableMetadataBatch(context.Background(), page, tableItems); err != nil {
+		return err
+	}
+	return e.putBarcodeMetadataBatch(context.Background(), page, barcodeItems)
 }
 
 // formatCompositeText 修改内部富文本格式，普通文字安全提升后保留原实例变换
