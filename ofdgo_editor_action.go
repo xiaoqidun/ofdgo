@@ -190,6 +190,70 @@ func editorActionsXML(actions []Action) ([]byte, error) {
 	return editorXMLStandalone(data[node.start:node.end], node)
 }
 
+// setObjectLinkOnGraphic 更新单个图元的点击链接动作，保留其他动作和点击区域，nil移除链接
+// 入参: object 目标图元指针, label 错误诊断中的对象描述, link 链接目标
+// 返回: error 类型或重复链接错误
+func setObjectLinkOnGraphic(object *GraphicObject, label string, link *AnnotationLink) error {
+	var actions *[]Action
+	switch object.Type {
+	case "TextObject":
+		actions = &object.TextObject.Actions
+	case "PathObject", "Path":
+		actions = &object.PathObject.Actions
+	case "ImageObject":
+		actions = &object.ImageObject.Actions
+	case "CompositeObject":
+		actions = &object.CompositeObject.Actions
+	default:
+		return fmt.Errorf("object %q cannot contain links", label)
+	}
+	*actions = cloneEditorData(*actions)
+	index := -1
+	for j, action := range *actions {
+		if action.Event == "CLICK" && (action.URI != nil || action.Goto != nil) {
+			if index >= 0 {
+				return fmt.Errorf("object %q contains multiple click links", label)
+			}
+			index = j
+		}
+	}
+	if link == nil {
+		if index >= 0 {
+			*actions = slices.Delete(*actions, index, index+1)
+		}
+		return nil
+	}
+	if index < 0 {
+		index = len(*actions)
+		*actions = append(*actions, Action{Event: "CLICK"})
+	}
+	action := &(*actions)[index]
+	action.URI, action.Goto = cloneEditorData(link.URI), nil
+	if link.Dest != nil {
+		action.Goto = &Goto{Dest: cloneEditorData(link.Dest)}
+	}
+	return nil
+}
+
+// setObjectActionsOnGraphic 替换单个图元的完整动作列表，空列表清除动作
+// 入参: object 目标图元指针, label 错误诊断中的对象描述, actions 新动作列表
+// 返回: error 不支持动作的类型错误
+func setObjectActionsOnGraphic(object *GraphicObject, label string, actions []Action) error {
+	switch object.Type {
+	case "TextObject":
+		object.TextObject.Actions = cloneEditorData(actions)
+	case "PathObject", "Path":
+		object.PathObject.Actions = cloneEditorData(actions)
+	case "ImageObject":
+		object.ImageObject.Actions = cloneEditorData(actions)
+	case "CompositeObject":
+		object.CompositeObject.Actions = cloneEditorData(actions)
+	default:
+		return fmt.Errorf("object %q cannot contain actions", label)
+	}
+	return nil
+}
+
 // DocumentActions 获取文档打开动作的独立副本，不执行动作
 // 返回: []Action 动作列表
 func (e *Editor) DocumentActions() []Action {
@@ -550,43 +614,8 @@ func (e *Editor) SetObjectLink(page int, ids []string, link *AnnotationLink) err
 		return err
 	}
 	for i := range objects {
-		var actions *[]Action
-		switch objects[i].Type {
-		case "TextObject":
-			actions = &objects[i].TextObject.Actions
-		case "PathObject":
-			actions = &objects[i].PathObject.Actions
-		case "ImageObject":
-			actions = &objects[i].ImageObject.Actions
-		case "CompositeObject":
-			actions = &objects[i].CompositeObject.Actions
-		default:
-			return fmt.Errorf("object %q cannot contain links", ids[i])
-		}
-		*actions = cloneEditorData(*actions)
-		index := -1
-		for j, action := range *actions {
-			if action.Event == "CLICK" && (action.URI != nil || action.Goto != nil) {
-				if index >= 0 {
-					return fmt.Errorf("object %q contains multiple click links", ids[i])
-				}
-				index = j
-			}
-		}
-		if link == nil {
-			if index >= 0 {
-				*actions = slices.Delete(*actions, index, index+1)
-			}
-			continue
-		}
-		if index < 0 {
-			index = len(*actions)
-			*actions = append(*actions, Action{Event: "CLICK"})
-		}
-		action := &(*actions)[index]
-		action.URI, action.Goto = cloneEditorData(link.URI), nil
-		if link.Dest != nil {
-			action.Goto = &Goto{Dest: cloneEditorData(link.Dest)}
+		if err := setObjectLinkOnGraphic(&objects[i], ids[i], link); err != nil {
+			return err
 		}
 	}
 	return e.updateObjects(page, objects, true)
@@ -604,17 +633,8 @@ func (e *Editor) SetObjectActions(page int, ids []string, actions []Action) erro
 		return err
 	}
 	for i := range objects {
-		switch objects[i].Type {
-		case "TextObject":
-			objects[i].TextObject.Actions = cloneEditorData(actions)
-		case "PathObject", "Path":
-			objects[i].PathObject.Actions = cloneEditorData(actions)
-		case "ImageObject":
-			objects[i].ImageObject.Actions = cloneEditorData(actions)
-		case "CompositeObject":
-			objects[i].CompositeObject.Actions = cloneEditorData(actions)
-		default:
-			return fmt.Errorf("object %q cannot contain actions", ids[i])
+		if err := setObjectActionsOnGraphic(&objects[i], ids[i], actions); err != nil {
+			return err
 		}
 	}
 	return e.updateObjects(page, objects, true)

@@ -925,7 +925,7 @@ func (e *Editor) copyDrawParamAt(id, base string, startLevel int, scopes []edito
 		}
 	}
 	if foundLevel < 0 {
-		return "", fmt.Errorf("draw parameter %q not found", id)
+		return base, nil
 	}
 	key := id
 	if value := editorResourceID(id); value != "" {

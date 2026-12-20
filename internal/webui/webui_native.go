@@ -39,6 +39,7 @@ import (
 // 平台值类型枚举
 const (
 	platformTypeUndefined = iota
+	platformTypeNull
 	platformTypeNumber
 	platformTypeString
 	platformTypeBoolean
@@ -74,6 +75,9 @@ var nativeFields sync.Map
 
 // pureJSONTypes 缓存已验证不含二进制字节与平台包装的强类型纯JSON反射类型
 var pureJSONTypes sync.Map
+
+// platformUndefinedValue 表示原生端键缺省或未定义参数的唯一哨兵值
+var platformUndefinedValue = platformUndefinedType{}
 
 // NativeResolver 将授权标识解析为随机读取源，生命周期由宿主管理
 // 入参: token 资源授权标识
@@ -225,6 +229,9 @@ type nativeCall struct {
 	reserved    *NativeOutputTarget
 	committed   bool
 }
+
+// platformUndefinedType 区分原生端未定义参数与显式JSON空值
+type platformUndefinedType struct{}
 
 // platformValue 仅承载JSON参数、字节与宿主回调，不执行脚本
 type platformValue struct{ value any }
@@ -1179,12 +1186,16 @@ func platformValueOf(v any) platformValue {
 // 返回: platformValue 空参数值
 func platformNull() platformValue { return platformValue{} }
 
+// platformUndefined 返回未定义参数
+// 返回: platformValue 未定义参数值
+func platformUndefined() platformValue { return platformValue{platformUndefinedValue} }
+
 // isArrayValue 判断平台参数是否为非字节切片或数组，常用切片走免反射快路
 // 入参: v 平台参数值
 // 返回: bool 是否为数组或切片
 func isArrayValue(v platformValue) bool {
 	switch v.value.(type) {
-	case nil, []byte:
+	case nil, platformUndefinedType, []byte:
 		return false
 	case []any, []string, []int, []float64:
 		return true
@@ -1204,6 +1215,9 @@ func platformCopyBytes(dst []byte, src platformValue) int {
 // 入参: v 参数值
 // 返回: string JSON字符串
 func platformJSON(v platformValue) string {
+	if v.IsUndefined() {
+		return "null"
+	}
 	data, err := json.Marshal(v.value)
 	if err != nil {
 		panic(err)
@@ -1673,7 +1687,9 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 		return e.dispatchConcurrentPrint(ctx, name, args, emit, direct)
 	}
 	if nativeConcurrentExport(name) {
-		return e.dispatchConcurrentExport(ctx, name, args, emit, direct)
+		if handled, out := e.tryDispatchConcurrentExport(ctx, name, args, emit, direct); handled {
+			return out
+		}
 	}
 	if handled, out := e.tryDispatchConcurrentRead(ctx, name, args, emit, direct); handled {
 		return out
@@ -4695,28 +4711,41 @@ func (e *NativeEngine) snapshotVersionReader(ctx context.Context, current *sessi
 	return reader, nil
 }
 
-// dispatchConcurrentExport 在无全局写门控阻塞下分派并发只读导出任务
+// tryDispatchConcurrentExport 在无全局写门控阻塞下分派并发只读导出任务，需要编辑器上下文时交回串行路径
 // 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
-// 返回: map[string]any 导出结果
-func (e *NativeEngine) dispatchConcurrentExport(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
+// 返回: bool 是否已处理, map[string]any 导出结果
+func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name string, args []any, emit func(any), direct bool) (bool, map[string]any) {
 	if err := e.acquireStateRLock(ctx); err != nil {
-		return nativeFailure(err)
+		return true, nativeFailure(err)
 	}
 	if err := ctx.Err(); err != nil {
 		e.stateMu.RUnlock()
-		return nativeFailure(err)
+		return true, nativeFailure(err)
 	}
 	if e.closedFlag.Load() {
 		e.stateMu.RUnlock()
-		return nativeFailure(fmt.Errorf("native engine is closed"))
+		return true, nativeFailure(fmt.Errorf("native engine is closed"))
 	}
 	if e.source != nil {
 		e.stateMu.RUnlock()
-		return nativeFailure(ofdgo.ErrIncompleteDocument)
+		return true, nativeFailure(ofdgo.ErrIncompleteDocument)
 	}
 	if e.currentSession == nil {
 		e.stateMu.RUnlock()
-		return nativeFailure(fmt.Errorf("ofd document is not opened"))
+		return true, nativeFailure(fmt.Errorf("ofd document is not opened"))
+	}
+	if name == "ofdgoExportImages" {
+		hasSig := false
+		for _, arg := range args {
+			if s, ok := arg.(string); ok && strings.HasPrefix(strings.TrimSpace(s), "signature:") {
+				hasSig = true
+				break
+			}
+		}
+		if e.currentEditor != nil || hasSig {
+			e.stateMu.RUnlock()
+			return false, nil
+		}
 	}
 	current := e.currentSession
 	editor := e.currentEditor
@@ -4739,7 +4768,7 @@ func (e *NativeEngine) dispatchConcurrentExport(ctx context.Context, name string
 		if reused != nil {
 			_ = reused.close()
 		}
-		return nativeFailure(bgErr)
+		return true, nativeFailure(bgErr)
 	}
 	var versionWorker *session
 	canRetain := !needEditorReader
@@ -4748,11 +4777,11 @@ func (e *NativeEngine) dispatchConcurrentExport(ctx context.Context, name string
 		e.endReadTask(readID, current, nil, false)
 		if readErr != nil {
 			e.endBgTask(taskID, current, nil, false, true)
-			return nativeFailure(readErr)
+			return true, nativeFailure(readErr)
 		}
 		versionWorker = &session{Reader: reader, ctx: ctx}
 	}
-	return e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, direct)
+	return true, e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, direct)
 }
 
 // tryDispatchConcurrentRead 尝试在无全局写门控下分派只读并发查询，不满足条件时交回串行路径
@@ -6279,7 +6308,7 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 			return nil, fmt.Errorf("missing output arguments")
 		}
 		c.destination, c.exporting = args[len(args)-1], true
-		args = args[:len(args)-1]
+		args = slices.Clone(args[:len(args)-1])
 		if err := c.open(""); err != nil {
 			return nil, err
 		}
@@ -6392,6 +6421,8 @@ func (c *nativeCall) abort() error {
 func (v platformValue) Type() int {
 	switch v.value.(type) {
 	case nil:
+		return platformTypeNull
+	case platformUndefinedType:
 		return platformTypeUndefined
 	case string:
 		return platformTypeString
@@ -6406,18 +6437,24 @@ func (v platformValue) Type() int {
 	}
 }
 
-// IsNull 检查空参数
-// 返回: bool 是否为空
+// IsNull 检查显式空参数
+// 返回: bool 是否为null
 func (v platformValue) IsNull() bool { return v.value == nil }
 
-// IsUndefined 检查缺省参数
+// IsUndefined 检查缺省或未定义参数
 // 返回: bool 是否未定义
-func (v platformValue) IsUndefined() bool { return v.value == nil }
+func (v platformValue) IsUndefined() bool {
+	_, ok := v.value.(platformUndefinedType)
+	return ok
+}
 
 // String 读取字符串
 // 返回: string 字符串文本
 func (v platformValue) String() string {
-	if v.value == nil {
+	switch v.value.(type) {
+	case nil:
+		return "<null>"
+	case platformUndefinedType:
 		return "<undefined>"
 	}
 	return fmt.Sprint(v.value)
@@ -6462,24 +6499,28 @@ func (v platformValue) Float() float64 {
 // 返回: int 整数值
 func (v platformValue) Int() int { return int(v.Float()) }
 
-// Get 读取对象字段
+// Get 读取对象字段，键不存在时返回未定义参数
 // 入参: key 字段名
 // 返回: platformValue 字段值
 func (v platformValue) Get(key string) platformValue {
 	if m, ok := v.value.(map[string]any); ok {
-		return platformValueOf(m[key])
+		item, exists := m[key]
+		if !exists {
+			return platformUndefined()
+		}
+		return platformValueOf(item)
 	}
 	if key == "length" || key == "byteLength" {
 		return platformValueOf(v.Length())
 	}
-	return platformNull()
+	return platformUndefined()
 }
 
 // Length 读取数组或字符串长度，常用切片走免反射快路
 // 返回: int 元素数量
 func (v platformValue) Length() int {
 	switch s := v.value.(type) {
-	case nil:
+	case nil, platformUndefinedType:
 		return 0
 	case []any:
 		return len(s)

@@ -132,7 +132,7 @@ export function createTableController(deps) {
 	const {
 		el, getState, getCanvasEditor, getDocumentTab, isForegroundDocument,
 		changeDocument, waitLightEdit, runLightTask, commitPendingEdit, hasPendingCanvasEdit,
-		pageCan, visiblePageBounds, updateObjectControls,
+		ensureObjectDetails, pageCan, visiblePageBounds, updateObjectControls,
 		syncColorIndicator, displayPoints, pointsMillimeters, inputMillimeters,
 		requestLocalFontsBeforeOpen, resolveTableInsertFont, loadCellRichFonts,
 		setBusy, showError, getDocumentDialogs, formDialogOpen, closePopovers,
@@ -1065,6 +1065,16 @@ export function createTableController(deps) {
 		return item ? { tab, item } : null;
 	}
 
+	async function ensureTableItem(tab, index, id) {
+		const canvas = getCanvasEditor();
+		let current = canvas.pageItem(index, id);
+		if (current && (current.lite || !current.table) && typeof ensureObjectDetails === "function") {
+			await ensureObjectDetails(tab, index, [current], { priority: 0 });
+			current = canvas.pageItem(index, id);
+		}
+		return current?.type === "TableObject" && current.table ? current : null;
+	}
+
 	async function runAction(item, action, payload = {}, nextRange = undefined) {
 		const tab = getDocumentTab();
 		const st = tabState(tab);
@@ -1074,7 +1084,8 @@ export function createTableController(deps) {
 			setCellSelection(null, null, "whole");
 			return true;
 		}
-		const updated = getCanvasEditor().pageItem(item.index, item.id);
+		const updated = await ensureTableItem(tab, item.index, item.id);
+		if (!isForegroundDocument(tab)) return false;
 		if (updated?.type === "TableObject") {
 			if (nextRange === null) setCellSelection(updated, null, "whole");
 			else if (nextRange) setCellSelection(updated, nextRange, "cells");
@@ -1177,21 +1188,22 @@ export function createTableController(deps) {
 		const idxBefore = mastersBefore.findIndex(c => c.row === tc.row && c.col === tc.col);
 		if (shift && idxBefore === 0) return true;
 		const openSeq = tab.state.openSeq;
-		const isStillTarget = () => {
+		const isStillTarget = (allowLite = false) => {
 			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || !tab.state.editing || canvas.input || formDialogOpen()) return false;
-			const sel = activeItem();
-			if (!sel || sel.id !== tableItem.id || sel.index !== tableItem.index) return false;
+			const sel = allowLite ? canvas.selected : activeItem();
+			if (!sel || sel.items || sel.id !== tableItem.id || sel.index !== tableItem.index) return false;
+			if (allowLite && !sel.table && !sel.lite) return false;
 			const activeEl = document.activeElement;
 			return !activeEl || activeEl === document.body || activeEl === document.documentElement || el.viewerPanel.contains(activeEl);
 		};
 		st.tabbing = true;
 		try {
 			const committed = await canvas.commitText();
-			if (!committed || !isStillTarget()) return true;
+			if (!committed || !isStillTarget(true)) return true;
 			await waitLightEdit(tab);
-			if (!isStillTarget()) return true;
-			const fresh = canvas.pageItem(tableItem.index, tableItem.id);
-			if (!fresh?.table) return true;
+			if (!isStillTarget(true)) return true;
+			const fresh = await ensureTableItem(tab, tableItem.index, tableItem.id);
+			if (!fresh || !isStillTarget()) return true;
 			const masters = fresh.table.cells;
 			const idx = masters.findIndex(c => c.row === tc.row && c.col === tc.col);
 			if (idx < 0) return true;
@@ -1200,9 +1212,9 @@ export function createTableController(deps) {
 			if (nextIdx >= masters.length) {
 				const newRow = fresh.table.rows;
 				if (await runAction(fresh, "insertRow", { row: newRow }, { startRow: newRow, startCol: 0, endRow: newRow, endCol: 0 })) {
-					if (!isStillTarget()) return true;
-					const grown = canvas.pageItem(tableItem.index, tableItem.id);
-					if (grown?.table) await editCell(grown, newRow, 0);
+					if (!isStillTarget(true)) return true;
+					const grown = await ensureTableItem(tab, tableItem.index, tableItem.id);
+					if (grown && isStillTarget()) await editCell(grown, newRow, 0);
 				}
 				return true;
 			}

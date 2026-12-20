@@ -27,16 +27,17 @@ import (
 // 可在当前Editor内粘贴，源对象修改或删除不改变快照，不用于跨文档交换
 // 父路径的祖先成员增删或排序后需重新捕获，避免使用已失效的序号路径
 type CompositeSelection struct {
-	editor     *Editor
-	document   editorDocumentIdentity
-	page       string
-	path       ObjectPath
-	references int
-	containers []int
-	nodes      []*editorCompositeNode
-	source     *editorSourcePage
-	pageScope  []*parsedRes
-	richText   map[int]*richTextSnapshot
+	editor        *Editor
+	document      editorDocumentIdentity
+	page          string
+	path          ObjectPath
+	ownerTemplate string
+	references    int
+	containers    []int
+	nodes         []*editorCompositeNode
+	source        *editorSourcePage
+	pageScope     []*parsedRes
+	richText      map[int]*richTextSnapshot
 }
 
 // templateNodeLayer 查找模板页节点所属的图层节点
@@ -125,13 +126,22 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 		}
 		if j == 0 {
 			owner, container = node.owner, node.span.parent
+			if owner != nil && owner.object.Type == "Page" && node.templateID != "" {
+				pageScope = owner.pageScope
+				selection.pageScope = pageScope
+			}
 		} else if node.span.parent != container {
 			return nil, fmt.Errorf("copy requires members in the same container")
 		}
 		copy := *node
 		copy.owner, copy.span = nil, nil
 		selection.nodes = append(selection.nodes, &copy)
+		prevScope := e.pageScope
+		if path.Template != "" {
+			e.pageScope = pageScope
+		}
 		snapshot, err := e.captureRichTextSnapshot(page, node.object)
+		e.pageScope = prevScope
 		if err != nil {
 			return nil, err
 		}
@@ -140,9 +150,13 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 		}
 	}
 	scope := root.loadedScope(path.Children)
-	for scope != owner {
-		scope = scope.ref
-		selection.references++
+	if owner != scope && owner != nil && owner.object.Type == "Page" {
+		selection.ownerTemplate = owner.pageID
+	} else {
+		for scope != owner {
+			scope = scope.ref
+			selection.references++
+		}
 	}
 	for node := container; node != owner.node; node = node.parent {
 		containers := compositeContainers(node.parent)
@@ -183,10 +197,17 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 		err := e.editCompositeScope(page, path, func(renderer *Renderer, root *editorCompositeNode, _ []*editorCompositeNode) error {
 			scope := root.loadedScope(path.Children)
 			owner := scope
-			for i := 0; i < selection.references; i++ {
-				owner = owner.ref
+			if selection.ownerTemplate != "" {
+				owner = scope.findTemplateOwner(selection.ownerTemplate)
 				if owner == nil {
 					return fmt.Errorf("composite resource container no longer exists")
+				}
+			} else {
+				for i := 0; i < selection.references; i++ {
+					owner = owner.ref
+					if owner == nil {
+						return fmt.Errorf("composite resource container no longer exists")
+					}
 				}
 			}
 			container := owner.node
@@ -338,27 +359,31 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 			return err
 		}
 		style, styleErr := e.compositeMemberStyle(source)
+		wrappedPath := false
 		if styleErr != nil {
-			if source.object.Type != "PathObject" || editReason(styleErr) != EditUnsupportedColor {
+			if editReason(styleErr) != EditUnsupportedColor {
 				return styleErr
 			}
-			copy.setStates(source.states)
-			copy.defaults = source.defaults
-			if !source.boundaryInCTM {
-				if err := copy.convertCoordinates(source.parent, true); err != nil {
+			if source.object.Type == "PathObject" {
+				wrappedPath = true
+				copy.setStates(source.states)
+				copy.defaults = source.defaults
+				if !source.boundaryInCTM {
+					if err := copy.convertCoordinates(source.parent, true); err != nil {
+						return err
+					}
+				}
+				copy, err = e.wrapCompositePath(renderer, copy)
+				if err != nil {
 					return err
 				}
-			}
-			copy, err = e.wrapCompositePath(renderer, copy)
-			if err != nil {
-				return err
 			}
 		}
 		copy.setStates(source.states)
 		copy.defaults = source.defaults
 		copy.drawParams = source.drawParams
 		object := cloneEditorData(copy.object)
-		if styleErr == nil && object.Type != "PathObject" {
+		if !wrappedPath && object.Type != "PathObject" && style.Type != "" {
 			object = style
 		}
 		object = mergeGraphicObjectAlpha(object, source.alpha)
@@ -378,7 +403,7 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 		if err := copy.update(object); err != nil {
 			return err
 		}
-		if !source.boundaryInCTM && styleErr == nil {
+		if !source.boundaryInCTM && !wrappedPath {
 			if err := copy.convertCoordinates(source.parent, true); err != nil {
 				return err
 			}
@@ -609,10 +634,32 @@ func (n *editorCompositeNode) loadedScope(path []int) *editorCompositeNode {
 			if node.ref != nil {
 				collect(node.ref)
 			}
-			nodes = append(nodes, node.children...)
+			if node.orderedChildren != nil {
+				nodes = append(nodes, node.orderedChildren...)
+			} else {
+				nodes = append(nodes, node.children...)
+			}
 		}
 		collect(n)
 		n = nodes[index]
 	}
 	return n
+}
+
+// findTemplateOwner 在模板及其嵌套子模板树中查找指定模板标识对应的根节点
+// 入参: id 模板标识
+// 返回: *editorCompositeNode 命中的模板节点，未命中返回nil
+func (n *editorCompositeNode) findTemplateOwner(id string) *editorCompositeNode {
+	if n == nil {
+		return nil
+	}
+	if n.object.Type == "Page" && sameResourceID(n.pageID, id) {
+		return n
+	}
+	for _, sub := range n.subTemplates {
+		if found := sub.findTemplateOwner(id); found != nil {
+			return found
+		}
+	}
+	return nil
 }

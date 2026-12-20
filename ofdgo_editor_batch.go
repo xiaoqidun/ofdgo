@@ -317,7 +317,7 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 				if err != nil {
 					return err
 				}
-				if err := e.putRichTextSnapshotInto(page, layer.Objects[idx], meta, &tableItems); err != nil {
+				if err := e.putRichTextSnapshotInto(page, "", layer.Objects[idx], meta, &tableItems); err != nil {
 					return err
 				}
 			}

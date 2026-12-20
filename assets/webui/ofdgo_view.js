@@ -3214,6 +3214,13 @@ export function createPageView(context) {
 									continue;
 								}
 								if (loadedObjects) {
+									if (typeof context.prehydratePageObjects === "function") {
+										await context.prehydratePageObjects(tab, cached, task.index, task.selection, { signal: task.controller.signal, priority: pageView.pageRenderPriority(task, state) });
+										if (staleTask()) {
+											task.resolve(null);
+											continue;
+										}
+									}
 									await context.loadEditorMembers(tab, cached, task.index, task.selection);
 									if (staleTask()) {
 										task.resolve(null);
@@ -3299,6 +3306,14 @@ export function createPageView(context) {
 						if (state.editing && !task.preview) {
 							if (state.editorInfo && !Array.isArray(page.objects) && typeof context.loadPageObjects === "function") {
 								await context.loadPageObjects(tab, page, task.index, { signal: task.controller.signal, priority });
+								if (staleTask()) {
+									cleanupAbandonedPage();
+									task.resolve(null);
+									continue;
+								}
+							}
+							if (typeof context.prehydratePageObjects === "function") {
+								await context.prehydratePageObjects(tab, page, task.index, task.selection, { signal: task.controller.signal, priority });
 								if (staleTask()) {
 									cleanupAbandonedPage();
 									task.resolve(null);

@@ -5698,15 +5698,16 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		return nil, nopZipRelease, fmt.Errorf("failed to unmarshal page content: %w", err)
 	}
 	content.ID = page.ID
-	if template {
-		content.Template = nil
+	var areaTemplates []Template
+	if !template {
+		areaTemplates = content.Template
 	}
 	content.pageResources, err = r.collectPageResourcesContext(ctx, fullPath, &content)
 	if err != nil {
 		arenaRelease()
 		return nil, nopZipRelease, err
 	}
-	content.Area, err = r.resolvePageAreaContext(ctx, content.Area, content.Template)
+	content.Area, err = r.resolvePageAreaContext(ctx, content.Area, areaTemplates)
 	if err != nil {
 		arenaRelease()
 		return nil, nopZipRelease, err

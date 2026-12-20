@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 
 	"github.com/xiaoqidun/gfxgo"
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -124,13 +125,14 @@ type editorSource struct {
 
 // editorObjectOrigin 保留原对象的XML语义，供复制和局部更新复用
 type editorObjectOrigin struct {
-	editor   *Editor
-	document editorDocumentIdentity
-	page     *editorSourcePage
-	data     []byte
-	node     *editorXML
-	object   GraphicObject
-	reason   error
+	editor    *Editor
+	document  editorDocumentIdentity
+	page      *editorSourcePage
+	data      []byte
+	node      *editorXML
+	object    GraphicObject
+	reason    error
+	pageScope []*parsedRes
 }
 
 // editorSourcePage 保存页面原文、解析快照及图层和页块内的对象位置
@@ -2318,9 +2320,9 @@ func (e *Editor) objectCapabilities(object GraphicObject, orderable map[*editorX
 		orderable[node.parent] = all.Order
 	}
 	all.Ungroup = all.Order && e.compositeUngroupable(node) && object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.ResourceID != ""
-	all.Copy = editorXMLCopyable(node) && (origin.reason == nil || object.Type == "PathObject" && editReason(origin.reason) == EditUnsupportedColor)
+	all.Copy = editorXMLCopyable(node) && (origin.reason == nil || (object.Type == "PathObject" || object.Type == "TextObject") && editReason(origin.reason) == EditUnsupportedColor)
 	if origin.reason != nil {
-		all.Update, all.Reflow, all.ReplaceFont, all.Paint = false, false, false, false
+		all.Update, all.Reflow, all.ReplaceFont = false, false, false
 		all.Paint = (object.Type == "TextObject" || object.Type == "PathObject") && editReason(origin.reason) == EditUnsupportedColor
 		all.Reason, all.ReasonCode = origin.reason.Error(), editReason(origin.reason)
 	} else if !editorXMLSupported(node) {
@@ -2399,7 +2401,7 @@ func (e *Editor) setObjectOrigin(id string, origin *editorObjectOrigin) {
 func (v *editorValidation) prepareCopiedObject(id string, object GraphicObject) (GraphicObject, error) {
 	e := v.Editor
 	origin := e.snapshotOrigin(object)
-	if origin == nil && object.origin != nil {
+	if origin == nil && object.origin != nil && (object.origin.node != nil || object.origin.editor != nil || object.origin.page != nil) {
 		references := make(map[string]bool)
 		collectObjectReferences(object, references)
 		delete(references, "")
@@ -2411,7 +2413,7 @@ func (v *editorValidation) prepareCopiedObject(id string, object GraphicObject) 
 	if origin == nil {
 		return v.prepareObjectCopy(id, object)
 	}
-	if !editorXMLTransformable(origin.node) || !editorXMLContainersSupported(origin.node) || !editorXMLCopyable(origin.node) || origin.reason != nil && (object.Type != "PathObject" || editReason(origin.reason) != EditUnsupportedColor) {
+	if !editorXMLTransformable(origin.node) || !editorXMLContainersSupported(origin.node) || !editorXMLCopyable(origin.node) || origin.reason != nil && ((object.Type != "PathObject" && object.Type != "TextObject") || editReason(origin.reason) != EditUnsupportedColor) {
 		return GraphicObject{}, fmt.Errorf("object cannot be copied without changing its original structure")
 	}
 	var drawParam string
@@ -2531,7 +2533,17 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 	cacheKey := id
 	if data == nil && external == nil {
 		if localFont, ok := e.pageScopeFont(id); ok && localFont != nil {
-			cacheKey = id + "\x00" + localFont.FontFile + "\x00" + localFont.FontName
+			var flags byte
+			if localFont.Bold {
+				flags |= 1
+			}
+			if localFont.Italic {
+				flags |= 2
+			}
+			if localFont.Serif {
+				flags |= 4
+			}
+			cacheKey = id + "\x00" + localFont.FontFile + "\x00" + localFont.FontName + "\x00" + localFont.FamilyName + "\x00" + string(byte('0'+flags))
 		}
 	}
 	if metrics := e.fontMetrics[cacheKey]; metrics != nil {
@@ -2566,20 +2578,57 @@ func (e *Editor) editorFont(id string) (FontMetrics, error) {
 	if data == nil {
 		return nil, &EditError{Code: EditFontUnavailable, Err: fmt.Errorf("font %q not found", id)}
 	}
-	var sharedDigest [32]byte
+	var rawDigest [32]byte
 	if e.sharedFontMetrics != nil {
-		sharedDigest = sha256.Sum256(data)
-		if cached, hit := e.sharedFontMetrics.get(sharedDigest); hit && cached != nil {
+		rawDigest = sha256.Sum256(data)
+		if cached, hit := e.sharedFontMetrics.get(rawDigest); hit && cached != nil {
 			e.fontMetrics[cacheKey] = cached
 			return cached, nil
 		}
 	}
-	metrics, err := e.backends.Fonts.OpenFont(data)
+	openData := data
+	openDigest := rawDigest
+	usedFixed := false
+	builtinSFNT := isBuiltinSFNTBackend(e.backends.Fonts)
+	if builtinSFNT {
+		if fixed, repaired, _, fixErr := basefont.FixDataForNative(data, true); fixErr == nil && fixed && len(repaired) > 0 {
+			openData = repaired
+			usedFixed = true
+			if e.sharedFontMetrics != nil {
+				openDigest = sha256.Sum256(openData)
+				if cached, hit := e.sharedFontMetrics.get(openDigest); hit && cached != nil {
+					e.fontMetrics[cacheKey] = cached
+					return cached, nil
+				}
+			}
+		}
+	}
+	metrics, err := e.backends.Fonts.OpenFont(openData)
+	if err != nil && usedFixed {
+		if retry, retryErr := e.backends.Fonts.OpenFont(data); retryErr == nil {
+			metrics, err, openData, openDigest = retry, nil, data, rawDigest
+		}
+	}
+	if err != nil && !builtinSFNT {
+		if fixed, repaired, _, fixErr := basefont.FixDataForNative(data, true); fixErr == nil && fixed && len(repaired) > 0 {
+			var retryDigest [32]byte
+			if e.sharedFontMetrics != nil {
+				retryDigest = sha256.Sum256(repaired)
+				if cached, hit := e.sharedFontMetrics.get(retryDigest); hit && cached != nil {
+					e.fontMetrics[cacheKey] = cached
+					return cached, nil
+				}
+			}
+			if retry, retryErr := e.backends.Fonts.OpenFont(repaired); retryErr == nil {
+				metrics, err, openData, openDigest = retry, nil, repaired, retryDigest
+			}
+		}
+	}
 	if err != nil {
 		return nil, &EditError{Code: EditFontUnavailable, Err: err}
 	}
 	if e.sharedFontMetrics != nil {
-		e.sharedFontMetrics.put(sharedDigest, metrics, len(data)+4096)
+		e.sharedFontMetrics.put(openDigest, metrics, len(openData)+4096)
 	}
 	e.fontMetrics[cacheKey] = metrics
 	return metrics, nil

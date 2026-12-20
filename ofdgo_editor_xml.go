@@ -857,6 +857,51 @@ func editorXMLSupported(node *editorXML) bool {
 	return true
 }
 
+// editorXMLTextEditable 判断文字对象XML除渐变和图案着色外是否仅含编辑器可保真修改的标准结构
+// 入参: node 原始文字节点
+// 返回: bool 是否支持文字替换、换字与重排
+func editorXMLTextEditable(node *editorXML) bool {
+	if editorXMLSupported(node) {
+		return true
+	}
+	if node.name.Local != "TextObject" && node.name.Local != "Text" {
+		return false
+	}
+	allowed := "Name Boundary CTM DrawParam Font Size HScale Weight ReadDirection CharDirection LineWidth MiterLimit Join Cap DashPattern DashOffset Italic Visible Stroke Fill Alpha"
+	if node.name.Local == "TextObject" {
+		allowed += " ID"
+	}
+	if !editorXMLAttributes(node, allowed) {
+		return false
+	}
+	for _, child := range node.children {
+		switch child.name.Local {
+		case "FillColor", "StrokeColor":
+			if !editorXMLAttributes(child, "Value Alpha ColorSpace Index") {
+				return false
+			}
+			for _, sub := range child.children {
+				switch sub.name.Local {
+				case "AxialShd", "RadialShd", "GouraudShd", "LaGouraudShd", "Pattern":
+				default:
+					return false
+				}
+			}
+		case "Actions", "CGTransform", "TextCode":
+			if !editorXMLSupported(child) {
+				return false
+			}
+		case "Clips":
+			if node.name.Local != "TextObject" || !editorXMLSupported(child) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // editorXMLTransformable 判断对象是否支持保留原文的几何操作
 // 入参: node 原始对象节点
 // 返回: bool 是否支持

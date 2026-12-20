@@ -45,9 +45,11 @@ type tableMetadata struct {
 	Digest  string     `json:"digest"`
 }
 
-// tableEntry 保存表格标引入口及延迟报告的损坏诊断
+// tableEntry 保存表格标引入口、原始作用域、标引对象标识及延迟报告的损坏诊断
 type tableEntry struct {
 	index    int
+	scopeID  string
+	objectID string
 	metadata tableMetadata
 	err      error
 }
@@ -58,14 +60,25 @@ type tableIndex struct {
 	revision uint64
 	remaps   map[string]int
 	entries  map[string]tableEntry
+	hasObj   map[string]bool
 	err      error
 }
 
 // tableMetadataItem 表示待批量写入表格标引的单条对象记录
 type tableMetadataItem struct {
 	page    int
+	scopeID string
 	id      string
 	payload []byte
+}
+
+// tableEditResult 描述单次表格编辑后的目标模型与锚定边界信息
+type tableEditResult struct {
+	table        Table
+	anchorRight  bool
+	anchorBottom bool
+	oldWidth     float64
+	oldHeight    float64
 }
 
 // tableFlowOptions 描述多页续表排版的首页区域、续页区域、表头重复与动态页框计算回调
@@ -305,6 +318,24 @@ func parseTableMetadata(text string, meta *tableMetadata) error {
 	return nil
 }
 
+// splitTableObjectPath 拆分表格对象路径为顶层对象或父复合路径与成员序号
+// 入参: path 目标对象路径
+// 返回: ObjectPath 父复合路径, int 成员序号, bool 是否为复合路径, error 无效路径返回ErrNotTable
+func splitTableObjectPath(path ObjectPath) (ObjectPath, int, bool, error) {
+	if path.Signature != "" {
+		return ObjectPath{}, 0, false, ErrNotTable
+	}
+	if len(path.Children) == 0 {
+		if path.Template != "" || path.Annotation != "" {
+			return ObjectPath{}, 0, false, ErrNotTable
+		}
+		return ObjectPath{}, 0, false, nil
+	}
+	last := len(path.Children) - 1
+	parent := ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: path.Children[:last]}
+	return parent, path.Children[last], true, nil
+}
+
 // LayoutTable 测量表格排版后的行列尺寸与单元格几何，不修改文档或编辑历史
 // 入参: table 表格模型
 // 返回: TableLayout 排版几何, error 校验或排版错误
@@ -356,42 +387,115 @@ func (e *Editor) AddTableFlow(startPage int, box Box, table Table) ([]TablePlace
 	})
 }
 
+// CompositeTableSnapshot 利用已展开的复合成员快速识别表格并构建模型、局部逻辑框、页面变换及网格几何
+// 入参: page 零基页面索引, member 复合成员快照
+// 返回: Table 独立表格模型, Box 局部逻辑框, Matrix 逻辑坐标到页面变换, TableLayout 网格几何, error 识别或排版错误
+func (e *Editor) CompositeTableSnapshot(page int, member CompositeMember) (Table, Box, Matrix, TableLayout, error) {
+	return e.tableSnapshotFromMember(page, member.templateID, member)
+}
+
 // Table 读取指定对象的独立结构化表格副本，非表格返回ErrNotTable，摘要不匹配时拒绝覆盖
 // 入参: page 零基页面索引, id 对象标识
 // 返回: Table 独立表格模型, error 识别或校验错误
 func (e *Editor) Table(page int, id string) (Table, error) {
-	defer e.bindPageIndex(page)()
-	_, _, table, err := e.loadTableObject(page, id)
-	return table, err
+	return e.TableAt(page, ObjectPath{ID: id})
+}
+
+// TableAt 按完整对象路径读取独立结构化表格副本，支持顶层、模板页及复合对象内表格
+// 入参: page 零基页面索引, path 目标对象路径
+// 返回: Table 独立表格模型, error 识别或校验错误
+func (e *Editor) TableAt(page int, path ObjectPath) (Table, error) {
+	parent, index, composite, err := splitTableObjectPath(path)
+	if err != nil {
+		return Table{}, err
+	}
+	if !composite {
+		defer e.bindPageIndex(page)()
+		_, _, table, err := e.loadTableObject(page, path.ID)
+		return table, err
+	}
+	member, err := e.CompositeObject(page, parent, index)
+	if err != nil {
+		return Table{}, err
+	}
+	if member.Object.Type != "CompositeObject" || member.Object.CompositeObject == nil {
+		return Table{}, ErrNotTable
+	}
+	tplID := memberTemplateID(member, path)
+	entry, matchedTpl, err := e.tableEntryAt(page, tplID, editorObjectID(member.Object))
+	if err != nil {
+		return Table{}, err
+	}
+	if len(member.pageScope) > 0 {
+		prev := e.pageScope
+		e.pageScope = member.pageScope
+		defer func() { e.pageScope = prev }()
+	} else {
+		scopeTpl := tplID
+		if scopeTpl == "" {
+			scopeTpl = matchedTpl
+		}
+		restore, err := e.bindObjectPathScope(context.Background(), page, ObjectPath{Template: scopeTpl})
+		if err != nil {
+			return Table{}, err
+		}
+		defer restore()
+	}
+	return e.decodeTableEntry(member.Object, entry)
 }
 
 // TableSnapshot 一次性读取表格模型、局部逻辑框、页面变换矩阵及完整网格排版几何
 // 入参: page 零基页面索引, id 对象标识
 // 返回: Table 独立表格模型, Box 局部逻辑框, Matrix 逻辑坐标到页面变换, TableLayout 网格几何, error 识别或排版错误
 func (e *Editor) TableSnapshot(page int, id string) (Table, Box, Matrix, TableLayout, error) {
-	defer e.bindPageIndex(page)()
-	object, entry, table, err := e.loadTableObject(page, id)
+	return e.TableSnapshotAt(page, ObjectPath{ID: id})
+}
+
+// TableSnapshotAt 按完整对象路径读取表格模型、局部逻辑框、页面变换矩阵及完整网格排版几何
+// 入参: page 零基页面索引, path 目标对象路径
+// 返回: Table 独立表格模型, Box 局部逻辑框, Matrix 逻辑坐标到页面变换, TableLayout 网格几何, error 识别或排版错误
+func (e *Editor) TableSnapshotAt(page int, path ObjectPath) (Table, Box, Matrix, TableLayout, error) {
+	parent, index, composite, err := splitTableObjectPath(path)
 	if err != nil {
 		return Table{}, Box{}, Matrix{}, TableLayout{}, err
 	}
-	unit := object.CompositeObject
-	box, err := creationBox(unit.Boundary)
+	if !composite {
+		defer e.bindPageIndex(page)()
+		object, entry, table, err := e.loadTableObject(page, path.ID)
+		if err != nil {
+			return Table{}, Box{}, Matrix{}, TableLayout{}, err
+		}
+		unit := object.CompositeObject
+		box, err := creationBox(unit.Boundary)
+		if err != nil {
+			return Table{}, Box{}, Matrix{}, TableLayout{}, err
+		}
+		matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(unit.CTM)).Multiply(TranslationMatrix(entry.metadata.Offset[0], entry.metadata.Offset[1]))
+		layout, err := e.LayoutTable(table)
+		if err != nil {
+			return Table{}, Box{}, Matrix{}, TableLayout{}, err
+		}
+		return table, Box{W: layout.Width, H: layout.Height}, matrix, layout, nil
+	}
+	member, err := e.CompositeObject(page, parent, index)
 	if err != nil {
 		return Table{}, Box{}, Matrix{}, TableLayout{}, err
 	}
-	matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(unit.CTM)).Multiply(TranslationMatrix(entry.metadata.Offset[0], entry.metadata.Offset[1]))
-	layout, err := e.LayoutTable(table)
-	if err != nil {
-		return Table{}, Box{}, Matrix{}, TableLayout{}, err
-	}
-	return table, Box{W: layout.Width, H: layout.Height}, matrix, layout, nil
+	return e.tableSnapshotFromMember(page, memberTemplateID(member, path), member)
 }
 
 // TableFrame 返回表格局部逻辑框、页面变换矩阵及完整网格排版几何
 // 入参: page 零基页面索引, id 对象标识
 // 返回: Box 局部逻辑框, Matrix 逻辑坐标到页面变换, TableLayout 网格几何, error 识别或排版错误
 func (e *Editor) TableFrame(page int, id string) (Box, Matrix, TableLayout, error) {
-	_, frame, matrix, layout, err := e.TableSnapshot(page, id)
+	return e.TableFrameAt(page, ObjectPath{ID: id})
+}
+
+// TableFrameAt 按完整对象路径返回表格局部逻辑框、页面变换矩阵及完整网格排版几何
+// 入参: page 零基页面索引, path 目标对象路径
+// 返回: Box 局部逻辑框, Matrix 逻辑坐标到页面变换, TableLayout 网格几何, error 识别或排版错误
+func (e *Editor) TableFrameAt(page int, path ObjectPath) (Box, Matrix, TableLayout, error) {
+	_, frame, matrix, layout, err := e.TableSnapshotAt(page, path)
 	return frame, matrix, layout, err
 }
 
@@ -399,13 +503,15 @@ func (e *Editor) TableFrame(page int, id string) (Box, Matrix, TableLayout, erro
 // 入参: page 零基页面索引, id 对象标识, table 更新后的完整表格
 // 返回: error 识别、排版或提交错误
 func (e *Editor) UpdateTable(page int, id string, table Table) error {
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		old, entry, _, err := e.loadTableObject(page, id)
-		if err != nil {
-			return err
-		}
-		return e.commitLoadedTable(page, id, old, entry, table, false, false, 0, 0)
+	return e.UpdateTableAt(page, ObjectPath{ID: id}, table)
+}
+
+// UpdateTableAt 按完整对象路径原子替换表格内容与结构，保留容器位置变换并支持撤销重做
+// 入参: page 零基页面索引, path 目标对象路径, table 更新后的完整表格
+// 返回: error 识别、排版或提交错误
+func (e *Editor) UpdateTableAt(page int, path ObjectPath, table Table) error {
+	return e.editTableAt(page, path, func(Table, tableEntry) (tableEditResult, error) {
+		return tableEditResult{table: table}, nil
 	})
 }
 
@@ -413,16 +519,70 @@ func (e *Editor) UpdateTable(page int, id string, table Table) error {
 // 入参: page 零基页面索引, id 对象标识
 // 返回: error 识别或删除错误
 func (e *Editor) DeleteTable(page int, id string) error {
+	return e.DeleteTableAt(page, ObjectPath{ID: id})
+}
+
+// DeleteTableAt 按完整对象路径原子删除表格及其内部标引，不删除其他实例共享的资源
+// 入参: page 零基页面索引, path 目标对象路径
+// 返回: error 识别或删除错误
+func (e *Editor) DeleteTableAt(page int, path ObjectPath) error {
 	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		_, entry, _, err := e.loadTableObject(page, id)
+		parent, index, composite, err := splitTableObjectPath(path)
 		if err != nil {
 			return err
 		}
-		if err := e.deleteTableMetadata(page, id, entry); err != nil {
+		if !composite {
+			defer e.bindPageIndex(page)()
+			_, entry, _, err := e.loadTableObject(page, path.ID)
+			if err != nil {
+				return err
+			}
+			if err := e.deleteTableMetadataScope(page, "", path.ID, entry); err != nil {
+				return err
+			}
+			return e.DeleteObject(page, path.ID)
+		}
+		objID, tplID, entry, err := func() (string, string, tableEntry, error) {
+			member, err := e.CompositeObject(page, parent, index)
+			if err != nil {
+				return "", "", tableEntry{}, err
+			}
+			if member.Object.Type != "CompositeObject" || member.Object.CompositeObject == nil {
+				return "", "", tableEntry{}, ErrNotTable
+			}
+			id := editorObjectID(member.Object)
+			tpl := memberTemplateID(member, path)
+			entry, matchedTpl, err := e.tableEntryAt(page, tpl, id)
+			if err != nil {
+				return "", "", tableEntry{}, err
+			}
+			if len(member.pageScope) > 0 {
+				prev := e.pageScope
+				e.pageScope = member.pageScope
+				defer func() { e.pageScope = prev }()
+			} else {
+				scopeTpl := tpl
+				if scopeTpl == "" {
+					scopeTpl = matchedTpl
+				}
+				restore, err := e.bindObjectPathScope(context.Background(), page, ObjectPath{Template: scopeTpl})
+				if err != nil {
+					return "", "", tableEntry{}, err
+				}
+				defer restore()
+			}
+			if _, err := e.decodeTableEntry(member.Object, entry); err != nil {
+				return "", "", tableEntry{}, err
+			}
+			return id, tpl, entry, nil
+		}()
+		if err != nil {
 			return err
 		}
-		return e.DeleteObject(page, id)
+		if err := e.deleteTableMetadataScope(page, tplID, objID, entry); err != nil {
+			return err
+		}
+		return e.DeleteCompositeObjects(page, parent, []int{index})
 	})
 }
 
@@ -430,16 +590,18 @@ func (e *Editor) DeleteTable(page int, id string) error {
 // 入参: page 零基页面索引, id 对象标识, fn 表格变更回调
 // 返回: error 识别、回调、排版或提交错误
 func (e *Editor) MutateTable(page int, id string, fn func(*Table) error) error {
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		old, entry, table, err := e.loadTableObject(page, id)
-		if err != nil {
-			return err
-		}
+	return e.MutateTableAt(page, ObjectPath{ID: id}, fn)
+}
+
+// MutateTableAt 按完整对象路径原子读取并修改表格，闭包的全部修改合并为单条撤销历史
+// 入参: page 零基页面索引, path 目标对象路径, fn 表格变更回调
+// 返回: error 识别、回调、排版或提交错误
+func (e *Editor) MutateTableAt(page int, path ObjectPath, fn func(*Table) error) error {
+	return e.editTableAt(page, path, func(table Table, _ tableEntry) (tableEditResult, error) {
 		if err := fn(&table); err != nil {
-			return err
+			return tableEditResult{}, err
 		}
-		return e.commitLoadedTable(page, id, old, entry, table, false, false, 0, 0)
+		return tableEditResult{table: table}, nil
 	})
 }
 
@@ -447,7 +609,14 @@ func (e *Editor) MutateTable(page int, id string, fn func(*Table) error) error {
 // 入参: page 零基页面索引, id 表格标识, index 插入位置
 // 返回: error 操作错误
 func (e *Editor) InsertTableRow(page int, id string, index int) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.InsertTableRowAt(page, ObjectPath{ID: id}, index)
+}
+
+// InsertTableRowAt 在指定路径表格的给定索引插入新行
+// 入参: page 零基页面索引, path 表格对象路径, index 插入位置
+// 返回: error 操作错误
+func (e *Editor) InsertTableRowAt(page int, path ObjectPath, index int) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.InsertRow(index, -1)
 	})
 }
@@ -456,7 +625,14 @@ func (e *Editor) InsertTableRow(page int, id string, index int) error {
 // 入参: page 零基页面索引, id 表格标识, start 起始行, end 结束行
 // 返回: error 操作错误
 func (e *Editor) DeleteTableRows(page int, id string, start, end int) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.DeleteTableRowsAt(page, ObjectPath{ID: id}, start, end)
+}
+
+// DeleteTableRowsAt 删除指定路径表格的闭区间行
+// 入参: page 零基页面索引, path 表格对象路径, start 起始行, end 结束行
+// 返回: error 操作错误
+func (e *Editor) DeleteTableRowsAt(page int, path ObjectPath, start, end int) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.DeleteRows(start, end)
 	})
 }
@@ -465,7 +641,14 @@ func (e *Editor) DeleteTableRows(page int, id string, start, end int) error {
 // 入参: page 零基页面索引, id 表格标识, index 插入位置, width 列宽（毫米）
 // 返回: error 操作错误
 func (e *Editor) InsertTableColumn(page int, id string, index int, width float64) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.InsertTableColumnAt(page, ObjectPath{ID: id}, index, width)
+}
+
+// InsertTableColumnAt 在指定路径表格的给定索引插入新列，width<=0时自动均分
+// 入参: page 零基页面索引, path 表格对象路径, index 插入位置, width 列宽（毫米）
+// 返回: error 操作错误
+func (e *Editor) InsertTableColumnAt(page int, path ObjectPath, index int, width float64) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.InsertColumn(index, width)
 	})
 }
@@ -474,7 +657,14 @@ func (e *Editor) InsertTableColumn(page int, id string, index int, width float64
 // 入参: page 零基页面索引, id 表格标识, start 起始列, end 结束列
 // 返回: error 操作错误
 func (e *Editor) DeleteTableColumns(page int, id string, start, end int) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.DeleteTableColumnsAt(page, ObjectPath{ID: id}, start, end)
+}
+
+// DeleteTableColumnsAt 删除指定路径表格的闭区间列
+// 入参: page 零基页面索引, path 表格对象路径, start 起始列, end 结束列
+// 返回: error 操作错误
+func (e *Editor) DeleteTableColumnsAt(page int, path ObjectPath, start, end int) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.DeleteColumns(start, end)
 	})
 }
@@ -483,7 +673,14 @@ func (e *Editor) DeleteTableColumns(page int, id string, start, end int) error {
 // 入参: page 零基页面索引, id 表格标识, r 单元格选区
 // 返回: error 操作错误
 func (e *Editor) MergeTableCells(page int, id string, r TableCellRange) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.MergeTableCellsAt(page, ObjectPath{ID: id}, r)
+}
+
+// MergeTableCellsAt 合并指定路径表格的选区单元格
+// 入参: page 零基页面索引, path 表格对象路径, r 单元格选区
+// 返回: error 操作错误
+func (e *Editor) MergeTableCellsAt(page int, path ObjectPath, r TableCellRange) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.MergeCells(r)
 	})
 }
@@ -492,7 +689,14 @@ func (e *Editor) MergeTableCells(page int, id string, r TableCellRange) error {
 // 入参: page 零基页面索引, id 表格标识, row 行索引, col 列索引
 // 返回: error 操作错误
 func (e *Editor) SplitTableCell(page int, id string, row, col int) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.SplitTableCellAt(page, ObjectPath{ID: id}, row, col)
+}
+
+// SplitTableCellAt 拆分指定路径表格的合并单元格
+// 入参: page 零基页面索引, path 表格对象路径, row 行索引, col 列索引
+// 返回: error 操作错误
+func (e *Editor) SplitTableCellAt(page int, path ObjectPath, row, col int) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.SplitCell(row, col)
 	})
 }
@@ -501,7 +705,14 @@ func (e *Editor) SplitTableCell(page int, id string, row, col int) error {
 // 入参: page 零基页面索引, id 表格标识, col 列索引, width 目标宽度（毫米）, keepTotalWidth 是否锁定总宽
 // 返回: error 操作错误
 func (e *Editor) ResizeTableColumn(page int, id string, col int, width float64, keepTotalWidth bool) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.ResizeTableColumnAt(page, ObjectPath{ID: id}, col, width, keepTotalWidth)
+}
+
+// ResizeTableColumnAt 调整指定路径表格的列宽
+// 入参: page 零基页面索引, path 表格对象路径, col 列索引, width 目标宽度（毫米）, keepTotalWidth 是否锁定总宽
+// 返回: error 操作错误
+func (e *Editor) ResizeTableColumnAt(page int, path ObjectPath, col int, width float64, keepTotalWidth bool) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.ResizeColumn(col, width, keepTotalWidth)
 	})
 }
@@ -510,29 +721,31 @@ func (e *Editor) ResizeTableColumn(page int, id string, col int, width float64, 
 // 入参: page 零基页面索引, id 表格标识, row 行索引, height 目标高度（毫米）
 // 返回: error 操作错误
 func (e *Editor) ResizeTableRow(page int, id string, row int, height float64) error {
+	return e.ResizeTableRowAt(page, ObjectPath{ID: id}, row, height)
+}
+
+// ResizeTableRowAt 调整指定路径表格的行高，目标低于当前排版高度时自动关闭该行自动行高
+// 入参: page 零基页面索引, path 表格对象路径, row 行索引, height 目标高度（毫米）
+// 返回: error 操作错误
+func (e *Editor) ResizeTableRowAt(page int, path ObjectPath, row int, height float64) error {
 	if !finite(height) || height < defaultTableMinRowHeight {
 		return fmt.Errorf("invalid table row resize")
 	}
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		old, entry, table, err := e.loadTableObject(page, id)
-		if err != nil {
-			return err
-		}
+	return e.editTableAt(page, path, func(table Table, _ tableEntry) (tableEditResult, error) {
 		if row < 0 || row >= len(table.Rows) {
-			return fmt.Errorf("invalid table row resize")
+			return tableEditResult{}, fmt.Errorf("invalid table row resize")
 		}
 		if table.Rows[row].AutoHeight {
 			oldLayout, err := e.LayoutTable(table)
 			if err != nil {
-				return err
+				return tableEditResult{}, err
 			}
 			if height < oldLayout.RowHeights[row] {
 				table.Rows[row].AutoHeight = false
 			}
 		}
 		table.Rows[row].Height = height
-		return e.commitLoadedTable(page, id, old, entry, table, false, false, 0, 0)
+		return tableEditResult{table: table}, nil
 	})
 }
 
@@ -540,28 +753,37 @@ func (e *Editor) ResizeTableRow(page int, id string, row int, height float64) er
 // 入参: page 零基页面索引, id 表格标识, width 目标总宽（<=0保持）, height 目标总高（<=0保持）
 // 返回: error 操作错误
 func (e *Editor) ResizeTable(page int, id string, width, height float64) error {
-	return e.ResizeTableFrame(page, id, Box{W: width, H: height})
+	return e.ResizeTableAt(page, ObjectPath{ID: id}, width, height)
+}
+
+// ResizeTableAt 按目标总宽总高等比缩放指定路径表格的列宽和行高，保持文字与边框清晰不变形
+// 入参: page 零基页面索引, path 表格对象路径, width 目标总宽（<=0保持）, height 目标总高（<=0保持）
+// 返回: error 操作错误
+func (e *Editor) ResizeTableAt(page int, path ObjectPath, width, height float64) error {
+	return e.ResizeTableFrameAt(page, path, Box{W: width, H: height})
 }
 
 // ResizeTableFrame 按表格局部目标框缩放列宽和行高，局部X/Y非零时自动锚定对侧右边界或底边界
 // 入参: page 零基页面索引, id 表格标识, local 局部坐标系目标框（W/H<=0保持）
 // 返回: error 参数校验、识别或提交错误
 func (e *Editor) ResizeTableFrame(page int, id string, local Box) error {
+	return e.ResizeTableFrameAt(page, ObjectPath{ID: id}, local)
+}
+
+// ResizeTableFrameAt 按表格局部目标框缩放指定路径表格的列宽和行高，局部X/Y非零时自动锚定对侧右边界或底边界
+// 入参: page 零基页面索引, path 表格对象路径, local 局部坐标系目标框（W/H<=0保持）
+// 返回: error 参数校验、识别或提交错误
+func (e *Editor) ResizeTableFrameAt(page int, path ObjectPath, local Box) error {
 	if !finite(local.X) || !finite(local.Y) || !finite(local.W) || !finite(local.H) {
 		return fmt.Errorf("invalid table resize frame")
 	}
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
-		old, entry, table, err := e.loadTableObject(page, id)
-		if err != nil {
-			return err
-		}
+	return e.editTableAt(page, path, func(table Table, entry tableEntry) (tableEditResult, error) {
 		oldWidth, oldHeight := table.TotalWidth(), entry.metadata.Frame.H
 		var oldRowHeights []float64
 		if local.H > 0 {
 			oldLayout, err := e.LayoutTable(table)
 			if err != nil {
-				return err
+				return tableEditResult{}, err
 			}
 			oldWidth, oldHeight, oldRowHeights = oldLayout.Width, oldLayout.Height, oldLayout.RowHeights
 		}
@@ -582,7 +804,13 @@ func (e *Editor) ResizeTableFrame(page int, id string, local Box) error {
 				table.Rows[i].Height = nextH
 			}
 		}
-		return e.commitLoadedTable(page, id, old, entry, table, local.X != 0, local.Y != 0, oldWidth, oldHeight)
+		return tableEditResult{
+			table:        table,
+			anchorRight:  local.X != 0,
+			anchorBottom: local.Y != 0,
+			oldWidth:     oldWidth,
+			oldHeight:    oldHeight,
+		}, nil
 	})
 }
 
@@ -590,7 +818,14 @@ func (e *Editor) ResizeTableFrame(page int, id string, local Box) error {
 // 入参: page 零基页面索引, id 表格标识
 // 返回: error 操作错误
 func (e *Editor) DistributeTableColumns(page int, id string) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.DistributeTableColumnsAt(page, ObjectPath{ID: id})
+}
+
+// DistributeTableColumnsAt 均分指定路径表格的所有列宽
+// 入参: page 零基页面索引, path 表格对象路径
+// 返回: error 操作错误
+func (e *Editor) DistributeTableColumnsAt(page int, path ObjectPath) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.DistributeColumns()
 	})
 }
@@ -599,7 +834,14 @@ func (e *Editor) DistributeTableColumns(page int, id string) error {
 // 入参: page 零基页面索引, id 表格标识
 // 返回: error 操作错误
 func (e *Editor) DistributeTableRows(page int, id string) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.DistributeTableRowsAt(page, ObjectPath{ID: id})
+}
+
+// DistributeTableRowsAt 均分指定路径表格的所有行高
+// 入参: page 零基页面索引, path 表格对象路径
+// 返回: error 操作错误
+func (e *Editor) DistributeTableRowsAt(page int, path ObjectPath) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.DistributeRows()
 	})
 }
@@ -608,7 +850,14 @@ func (e *Editor) DistributeTableRows(page int, id string) error {
 // 入参: page 零基页面索引, id 表格标识, row 行索引, col 列索引, value 富文本
 // 返回: error 操作错误
 func (e *Editor) SetTableCellRichText(page int, id string, row, col int, value RichText) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.SetTableCellRichTextAt(page, ObjectPath{ID: id}, row, col, value)
+}
+
+// SetTableCellRichTextAt 更新指定路径表格的单个单元格富文本内容
+// 入参: page 零基页面索引, path 表格对象路径, row 行索引, col 列索引, value 富文本
+// 返回: error 操作错误
+func (e *Editor) SetTableCellRichTextAt(page int, path ObjectPath, row, col int, value RichText) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.SetCellRichText(row, col, value)
 	})
 }
@@ -617,7 +866,14 @@ func (e *Editor) SetTableCellRichText(page int, id string, row, col int, value R
 // 入参: page 零基页面索引, id 表格标识, r 单元格选区, update 样式更新项
 // 返回: error 操作错误
 func (e *Editor) StyleTableCells(page int, id string, r TableCellRange, update TableCellStyleUpdate) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.StyleTableCellsAt(page, ObjectPath{ID: id}, r, update)
+}
+
+// StyleTableCellsAt 批量设置指定路径表格的选区单元格样式
+// 入参: page 零基页面索引, path 表格对象路径, r 单元格选区, update 样式更新项
+// 返回: error 操作错误
+func (e *Editor) StyleTableCellsAt(page int, path ObjectPath, r TableCellRange, update TableCellStyleUpdate) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.ApplyCellStyle(r, update)
 	})
 }
@@ -626,7 +882,14 @@ func (e *Editor) StyleTableCells(page int, id string, r TableCellRange, update T
 // 入参: page 零基页面索引, id 表格标识, preset 预设名称, header 是否启用表头行
 // 返回: error 操作错误
 func (e *Editor) ApplyTablePreset(page int, id string, preset TablePreset, header bool) error {
-	return e.MutateTable(page, id, func(t *Table) error {
+	return e.ApplyTablePresetAt(page, ObjectPath{ID: id}, preset, header)
+}
+
+// ApplyTablePresetAt 为指定路径表格应用预设样式
+// 入参: page 零基页面索引, path 表格对象路径, preset 预设名称, header 是否启用表头行
+// 返回: error 操作错误
+func (e *Editor) ApplyTablePresetAt(page int, path ObjectPath, preset TablePreset, header bool) error {
+	return e.MutateTableAt(page, path, func(t *Table) error {
 		return t.ApplyPreset(preset, header)
 	})
 }
@@ -952,29 +1215,147 @@ func (e *Editor) addTableFlowBoxes(ctx context.Context, startPage int, table Tab
 	return placements, nil
 }
 
-// commitLoadedTable 在事务和页面资源作用域内提交已校验表格的图形替换与标引更新
-// 入参: page 零基页面索引, id 对象标识, old 原表格复合对象, entry 原标引入口, table 新表格模型, anchorRight 是否锚定右边界, anchorBottom 是否锚定底边界, oldWidth 原逻辑宽, oldHeight 原逻辑高
-// 返回: error 校验、排版或提交错误
-func (e *Editor) commitLoadedTable(page int, id string, old GraphicObject, entry tableEntry, table Table, anchorRight, anchorBottom bool, oldWidth, oldHeight float64) error {
+// tableSnapshotFromMember 利用复合成员快照解析表格模型、局部逻辑框、页面变换及网格几何
+// 入参: page 零基页面索引, templateID 已知模板标识（空值自动按页与绑定模板解析）, member 复合成员快照
+// 返回: Table 独立表格模型, Box 局部逻辑框, Matrix 逻辑坐标到页面变换, TableLayout 网格几何, error 识别或排版错误
+func (e *Editor) tableSnapshotFromMember(page int, templateID string, member CompositeMember) (Table, Box, Matrix, TableLayout, error) {
+	if _, err := e.page(page); err != nil {
+		return Table{}, Box{}, Matrix{}, TableLayout{}, err
+	}
+	if member.Object.Type != "CompositeObject" || member.Object.CompositeObject == nil {
+		return Table{}, Box{}, Matrix{}, TableLayout{}, ErrNotTable
+	}
+	tplID := memberTemplateID(member, ObjectPath{Template: templateID})
+	entry, matchedTpl, err := e.tableEntryAt(page, tplID, editorObjectID(member.Object))
+	if err != nil {
+		return Table{}, Box{}, Matrix{}, TableLayout{}, err
+	}
+	if len(member.pageScope) > 0 {
+		prev := e.pageScope
+		e.pageScope = member.pageScope
+		defer func() { e.pageScope = prev }()
+	} else {
+		scopeTpl := tplID
+		if scopeTpl == "" {
+			scopeTpl = matchedTpl
+		}
+		restore, err := e.bindObjectPathScope(context.Background(), page, ObjectPath{Template: scopeTpl})
+		if err != nil {
+			return Table{}, Box{}, Matrix{}, TableLayout{}, err
+		}
+		defer restore()
+	}
+	table, err := e.decodeTableEntry(member.Object, entry)
+	if err != nil {
+		return Table{}, Box{}, Matrix{}, TableLayout{}, err
+	}
+	layout, err := e.LayoutTable(table)
+	if err != nil {
+		return Table{}, Box{}, Matrix{}, TableLayout{}, err
+	}
+	matrix := member.Matrix.Multiply(TranslationMatrix(entry.metadata.Offset[0], entry.metadata.Offset[1]))
+	return table, Box{W: layout.Width, H: layout.Height}, matrix, layout, nil
+}
+
+// editTableAt 统一在单次事务内读取、变更并写回顶层、模板页或复合对象内的表格与标引
+// 入参: page 零基页面索引, path 目标对象路径, fn 表格变更回调
+// 返回: error 路径、识别、回调、排版或提交错误
+func (e *Editor) editTableAt(page int, path ObjectPath, fn func(Table, tableEntry) (tableEditResult, error)) error {
+	return e.Transaction(func(e *Editor) error {
+		parent, index, composite, err := splitTableObjectPath(path)
+		if err != nil {
+			return err
+		}
+		if !composite {
+			defer e.bindPageIndex(page)()
+			old, entry, table, err := e.loadTableObject(page, path.ID)
+			if err != nil {
+				return err
+			}
+			res, err := fn(table, entry)
+			if err != nil {
+				return err
+			}
+			return e.commitLoadedTable(page, path, path.ID, old, entry, res)
+		}
+		var oldID string
+		var oldEntry tableEntry
+		var newMeta tableMetadata
+		err = e.editCompositeObjects(page, parent, []int{index}, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
+			node := nodes[0]
+			if node.object.Type != "CompositeObject" || node.object.CompositeObject == nil {
+				return ErrNotTable
+			}
+			tplID := memberTemplateID(members[0], path)
+			if len(members[0].pageScope) > 0 {
+				prevScope := e.pageScope
+				e.pageScope = members[0].pageScope
+				defer func() { e.pageScope = prevScope }()
+			} else if tplID != "" && !sameResourceID(tplID, path.Template) {
+				restoreSub, err := e.bindObjectPathScope(context.Background(), page, ObjectPath{Template: tplID})
+				if err != nil {
+					return err
+				}
+				defer restoreSub()
+			}
+			oldID = editorObjectID(node.object)
+			entry, _, err := e.tableEntryAt(page, tplID, oldID)
+			if err != nil {
+				return err
+			}
+			table, err := e.decodeTableEntry(node.object, entry)
+			if err != nil {
+				return err
+			}
+			unit := node.object.CompositeObject
+			if unit.Clips != nil {
+				return fmt.Errorf("clipped table requires explicit clip removal before update")
+			}
+			res, err := fn(table, entry)
+			if err != nil {
+				return err
+			}
+			updated, meta, err := e.buildUpdatedTableObject(node.object, entry, res)
+			if err != nil {
+				return err
+			}
+			oldEntry, newMeta = entry, meta
+			return node.update(updated)
+		})
+		if err != nil {
+			return err
+		}
+		member, err := e.CompositeObject(page, parent, index)
+		if err != nil {
+			return err
+		}
+		return e.putTableMetadataScope(page, memberTemplateID(member, path), oldID, editorObjectID(member.Object), newMeta, oldEntry)
+	})
+}
+
+// buildUpdatedTableObject 根据原表格复合对象与编辑结果生成新复合对象及内部标引，精确保持父坐标系变换与锚点
+// 入参: old 原表格复合对象, entry 原标引入口, res 表格编辑结果
+// 返回: GraphicObject 新复合对象, tableMetadata 新标引元数据, error 排版或几何错误
+func (e *Editor) buildUpdatedTableObject(old GraphicObject, entry tableEntry, res tableEditResult) (GraphicObject, tableMetadata, error) {
 	unit := old.CompositeObject
 	if unit.Clips != nil {
-		return fmt.Errorf("clipped table requires explicit clip removal before update")
+		return GraphicObject{}, tableMetadata{}, fmt.Errorf("clipped table requires explicit clip removal before update")
 	}
 	box, err := creationBox(unit.Boundary)
 	if err != nil {
-		return err
+		return GraphicObject{}, tableMetadata{}, err
 	}
 	matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(unit.CTM)).Multiply(TranslationMatrix(entry.metadata.Offset[0], entry.metadata.Offset[1]))
-	next, meta, err := e.prepareTable(Point{}, table)
+	next, meta, err := e.prepareTable(Point{}, res.table)
 	if err != nil {
-		return err
+		return GraphicObject{}, tableMetadata{}, err
 	}
 	var shiftX, shiftY float64
-	if anchorRight {
-		shiftX = oldWidth - meta.Frame.W
+	if res.anchorRight {
+		shiftX = res.oldWidth - meta.Frame.W
 	}
-	if anchorBottom {
-		shiftY = oldHeight - meta.Frame.H
+	if res.anchorBottom {
+		shiftY = res.oldHeight - meta.Frame.H
 	}
 	if shiftX != 0 || shiftY != 0 {
 		matrix = matrix.Multiply(TranslationMatrix(shiftX, shiftY))
@@ -984,10 +1365,21 @@ func (e *Editor) commitLoadedTable(page int, id string, old GraphicObject, entry
 	updated.CompositeObject.ResourceID = next.CompositeObject.ResourceID
 	updated.CompositeObject.Boundary = placement.Boundary
 	updated.CompositeObject.CTM = placement.CTM
+	return updated, meta, nil
+}
+
+// commitLoadedTable 在事务和页面资源作用域内提交已校验顶层表格的图形替换与标引更新
+// 入参: page 零基页面索引, path 目标对象路径, id 对象标识, old 原表格复合对象, entry 原标引入口, res 表格编辑结果
+// 返回: error 校验、排版或提交错误
+func (e *Editor) commitLoadedTable(page int, path ObjectPath, id string, old GraphicObject, entry tableEntry, res tableEditResult) error {
+	updated, meta, err := e.buildUpdatedTableObject(old, entry, res)
+	if err != nil {
+		return err
+	}
 	if err := e.updateObjects(page, []GraphicObject{updated}, true); err != nil {
 		return err
 	}
-	return e.putTableMetadata(page, id, meta, entry.index)
+	return e.putTableMetadataScope(page, path.Template, id, id, meta, entry)
 }
 
 // loadTableObject 一次性读取表格对象、标引入口及校验后的独立表格模型，避免重复计算内容摘要
@@ -1047,6 +1439,28 @@ func (e *Editor) verifyTableObject(object GraphicObject, entry tableEntry) ([]Gr
 	return objects, masters, nil
 }
 
+// decodeTableEntry 校验表格标引入口并恢复单元格字体锚点与独立模型
+// 入参: object 目标复合对象, entry 表格标引入口
+// 返回: Table 独立表格模型, error 校验错误
+func (e *Editor) decodeTableEntry(object GraphicObject, entry tableEntry) (Table, error) {
+	objects, masters, err := e.verifyTableObject(object, entry)
+	if err != nil {
+		return Table{}, err
+	}
+	value := entry.metadata.Value.Clone()
+	for i, coord := range masters {
+		runs := value.Cells[coord.row][coord.col].Content.Runs
+		cellAnchors := entry.metadata.Anchors[i]
+		for k, anchor := range cellAnchors {
+			runs[k].Format.Font = objects[anchor].TextObject.Font
+		}
+	}
+	if err := value.Validate(); err != nil {
+		return Table{}, fmt.Errorf("invalid table metadata: %w", err)
+	}
+	return value, nil
+}
+
 // decodeTableObject 从复合对象恢复表格标引入口与独立模型，并校验摘要与字体锚点
 // 入参: page 零基页面索引, object 目标复合对象
 // 返回: tableEntry 标引入口, Table 独立表格模型, error 识别或校验错误
@@ -1058,20 +1472,9 @@ func (e *Editor) decodeTableObject(page int, object GraphicObject) (tableEntry, 
 	if err != nil {
 		return tableEntry{}, Table{}, err
 	}
-	objects, masters, err := e.verifyTableObject(object, entry)
+	value, err := e.decodeTableEntry(object, entry)
 	if err != nil {
 		return tableEntry{}, Table{}, err
-	}
-	value := entry.metadata.Value.Clone()
-	for i, coord := range masters {
-		runs := value.Cells[coord.row][coord.col].Content.Runs
-		cellAnchors := entry.metadata.Anchors[i]
-		for k, anchor := range cellAnchors {
-			runs[k].Format.Font = objects[anchor].TextObject.Font
-		}
-	}
-	if err := value.Validate(); err != nil {
-		return tableEntry{}, Table{}, fmt.Errorf("invalid table metadata: %w", err)
 	}
 	return entry, value, nil
 }
@@ -1183,32 +1586,164 @@ func (e *Editor) prepareTableMetadataItem(object GraphicObject, meta tableMetada
 // 入参: page 零基页面索引, id 对象标识
 // 返回: tableEntry 标引入口, error 缺失或损坏错误
 func (e *Editor) tableEntry(page int, id string) (tableEntry, error) {
-	if page < 0 || page >= len(e.pages) {
-		return tableEntry{}, ErrNotTable
+	entry, _, err := e.tableEntryAt(page, "", id)
+	return entry, err
+}
+
+// tableTemplateID 判断给定标识是否匹配当前文档已定义模板并返回原始模板标识
+// 入参: id 待匹配标识
+// 返回: string 原始模板标识, bool 是否匹配模板
+func (e *Editor) tableTemplateID(id string) (string, bool) {
+	if id == "" || e.source == nil || e.source.document == nil {
+		return "", false
 	}
-	index := e.tableMetadataIndex()
-	if index.err != nil {
-		return tableEntry{}, index.err
+	for _, tpl := range e.source.document.CommonData.TemplatePage {
+		if sameResourceID(tpl.ID, id) {
+			return tpl.ID, true
+		}
 	}
-	objKey := editorResourceID(id)
-	entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]
-	if !ok {
-		if templates, err := e.PageTemplates(page); err == nil {
-			for _, tpl := range templates {
-				if candidate, exists := index.entries[editorResourceID(tpl.TemplateID)+"/"+objKey]; exists {
-					entry, ok = candidate, true
-					break
+	return "", false
+}
+
+// tableTemplateTreeKeys 从指定模板根出发广度优先收集自身及全部嵌套子模板的规范化标识
+// 入参: roots 根模板标识列表
+// 返回: []string 去重后的规范化模板标识列表
+func (e *Editor) tableTemplateTreeKeys(roots []string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(roots))
+	queue := make([]string, 0, len(roots))
+	var keys []string
+	for _, tid := range roots {
+		if key := editorResourceID(tid); key != "" && !seen[key] {
+			seen[key] = true
+			queue = append(queue, key)
+			keys = append(keys, key)
+		}
+	}
+	if e.source == nil || e.source.document == nil || len(queue) == 0 {
+		return keys
+	}
+	tplByID := make(map[string]TemplatePage, len(e.source.document.CommonData.TemplatePage))
+	for _, def := range e.source.document.CommonData.TemplatePage {
+		if key := editorResourceID(def.ID); key != "" {
+			tplByID[key] = def
+		}
+	}
+	for len(queue) != 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		def, exists := tplByID[cur]
+		if !exists {
+			continue
+		}
+		if header, err := e.source.reader.readPageHeaderContext(context.Background(), Page{ID: def.ID, BaseLoc: def.BaseLoc}); err == nil {
+			for _, ref := range header.Template {
+				if subKey := editorResourceID(ref.TemplateID); subKey != "" && !seen[subKey] {
+					seen[subKey] = true
+					queue = append(queue, subKey)
+					keys = append(keys, subKey)
 				}
 			}
 		}
 	}
-	if !ok {
-		return tableEntry{}, ErrNotTable
+	return keys
+}
+
+// tableEntryAt 按页面与可选模板作用域定位表格标引入口，兼容嵌套子模板标识与共享模板绑定页
+// 入参: page 零基页面索引, templateID 目标模板标识（空值按页面与绑定模板自动匹配）, id 对象标识
+// 返回: tableEntry 标引入口, string 命中的模板标识（普通页为空）, error 缺失或损坏错误
+func (e *Editor) tableEntryAt(page int, templateID, id string) (tableEntry, string, error) {
+	if page < 0 || page >= len(e.pages) {
+		return tableEntry{}, "", ErrNotTable
 	}
-	if entry.err != nil {
-		return entry, entry.err
+	index := e.tableMetadataIndex()
+	if index.err != nil {
+		return tableEntry{}, "", index.err
 	}
-	return entry, nil
+	if len(index.entries) == 0 {
+		return tableEntry{}, "", ErrNotTable
+	}
+	objKey := editorResourceID(id)
+	if objKey == "" || !index.hasObj[objKey] {
+		return tableEntry{}, "", ErrNotTable
+	}
+	matchedTemplate := func(entry tableEntry, fallback string) string {
+		if tplID, ok := e.tableTemplateID(entry.scopeID); ok {
+			return tplID
+		}
+		return fallback
+	}
+	if templateID != "" {
+		tplKey := editorResourceID(templateID)
+		if entry, ok := index.entries[tplKey+"/"+objKey]; ok {
+			return entry, templateID, entry.err
+		}
+		if entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]; ok {
+			return entry, templateID, entry.err
+		}
+		if keys, err := e.templateScopeKeys(page, templateID); err == nil {
+			for _, scopeKey := range keys {
+				if entry, ok := index.entries[scopeKey+"/"+objKey]; ok {
+					return entry, matchedTemplate(entry, templateID), entry.err
+				}
+			}
+		}
+		for _, scopeKey := range e.tableTemplateTreeKeys([]string{templateID}) {
+			if entry, ok := index.entries[scopeKey+"/"+objKey]; ok {
+				return entry, matchedTemplate(entry, templateID), entry.err
+			}
+		}
+		return tableEntry{}, "", ErrNotTable
+	}
+	if entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]; ok {
+		return entry, "", entry.err
+	}
+	if templates, err := e.PageTemplates(page); err == nil && len(templates) > 0 {
+		roots := make([]string, 0, len(templates))
+		for _, tpl := range templates {
+			roots = append(roots, tpl.TemplateID)
+			if entry, ok := index.entries[editorResourceID(tpl.TemplateID)+"/"+objKey]; ok {
+				return entry, tpl.TemplateID, entry.err
+			}
+		}
+		for _, tpl := range templates {
+			if keys, err := e.templateScopeKeys(page, tpl.TemplateID); err == nil {
+				for _, scopeKey := range keys {
+					if entry, ok := index.entries[scopeKey+"/"+objKey]; ok {
+						return entry, matchedTemplate(entry, tpl.TemplateID), entry.err
+					}
+				}
+			}
+		}
+		for _, scopeKey := range e.tableTemplateTreeKeys(roots) {
+			if entry, ok := index.entries[scopeKey+"/"+objKey]; ok {
+				return entry, matchedTemplate(entry, ""), entry.err
+			}
+		}
+	}
+	return tableEntry{}, "", ErrNotTable
+}
+
+// tableWriteScopeID 解析表格标引写入的目标作用域标识及是否归属模板
+// 入参: page 零基页面索引, templateID 实际归属模板标识（空值表示普通页）
+// 返回: string 目标作用域标识, bool 是否归属模板
+func (e *Editor) tableWriteScopeID(page int, templateID string) (string, bool) {
+	if templateID != "" {
+		if tplID, ok := e.tableTemplateID(templateID); ok {
+			return tplID, true
+		}
+		if templates, err := e.Templates(); err == nil {
+			for _, tpl := range templates {
+				if sameResourceID(tpl.ID, templateID) {
+					return tpl.ID, true
+				}
+			}
+		}
+		return templateID, true
+	}
+	return e.pages[page].ID, false
 }
 
 // tableMetadataIndex 按来源和修订缓存表格标引，不生成Reader快照
@@ -1223,7 +1758,7 @@ func (e *Editor) tableMetadataIndex() *tableIndex {
 			return index
 		}
 	}
-	index := &tableIndex{source: e.source, revision: e.revision, remaps: e.structureRemapStarts(), entries: make(map[string]tableEntry)}
+	index := &tableIndex{source: e.source, revision: e.revision, remaps: e.structureRemapStarts(), entries: make(map[string]tableEntry), hasObj: make(map[string]bool)}
 	e.tableIndex = index
 	if e.source == nil {
 		return index
@@ -1252,8 +1787,15 @@ func (e *Editor) tableMetadataIndex() *tableIndex {
 				}
 				for _, ref := range node.References {
 					for _, id := range ref.ObjectIDs {
-						key := editorResourceID(ref.PageID) + "/" + editorResourceID(id)
-						index.entries[key] = invalid
+						objKey := editorResourceID(id)
+						key := editorResourceID(ref.PageID) + "/" + objKey
+						cur := invalid
+						cur.scopeID = ref.PageID
+						cur.objectID = id
+						index.entries[key] = cur
+						if objKey != "" {
+							index.hasObj[objKey] = true
+						}
 					}
 				}
 				for idx := range node.Children {
@@ -1273,12 +1815,18 @@ func (e *Editor) tableMetadataIndex() *tableIndex {
 			for _, child := range item.Children {
 				for _, ref := range child.References {
 					for _, id := range ref.ObjectIDs {
-						key := editorResourceID(ref.PageID) + "/" + editorResourceID(id)
+						objKey := editorResourceID(id)
+						key := editorResourceID(ref.PageID) + "/" + objKey
 						cur := entry
+						cur.scopeID = ref.PageID
+						cur.objectID = id
 						if _, exists := index.entries[key]; exists {
 							cur.err = fmt.Errorf("ambiguous table metadata")
 						}
 						index.entries[key] = cur
+						if objKey != "" {
+							index.hasObj[objKey] = true
+						}
 					}
 				}
 			}
@@ -1291,6 +1839,9 @@ func (e *Editor) tableMetadataIndex() *tableIndex {
 					if entry, ok := index.entries[page+"/"+from]; ok {
 						if step >= e.source.structureStarts[entry.index][page] {
 							index.entries[page+"/"+to] = entry
+							if to != "" {
+								index.hasObj[to] = true
+							}
 						}
 					}
 				}
@@ -1304,16 +1855,42 @@ func (e *Editor) tableMetadataIndex() *tableIndex {
 // 入参: page 零基页面索引, id 对象标识, meta 表格元数据, index 原标引入口或-1
 // 返回: error 编码或提交错误
 func (e *Editor) putTableMetadata(page int, id string, meta tableMetadata, index int) error {
+	return e.putTableMetadataScope(page, "", id, id, meta, tableEntry{index: index})
+}
+
+// putTableMetadataScope 按页面或模板作用域添加或替换单条表格聚合标引条目，模板作用域统一绑定模板标识
+// 入参: page 零基页面索引, templateID 实际归属模板标识（空值表示普通页）, oldID 原对象标识, newID 新对象标识, meta 表格元数据, entry 原标引入口
+// 返回: error 编码或提交错误
+func (e *Editor) putTableMetadataScope(page int, templateID, oldID, newID string, meta tableMetadata, entry tableEntry) error {
 	data, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	if index >= 0 {
-		if handled, err := e.updateTableAggregateMetadata(page, id, data, index); err != nil || handled {
+	writeScopeID, isTemplate := e.tableWriteScopeID(page, templateID)
+	if entry.index >= 0 && e.source != nil {
+		fragment, err := encodeRichTextEntryFragment(writeScopeID, newID, data)
+		if err != nil {
+			return err
+		}
+		matchPages := map[string]bool{editorResourceID(writeScopeID): true}
+		if key := editorResourceID(entry.scopeID); key != "" {
+			matchPages[key] = true
+		}
+		targets := make(map[string]bool, 3)
+		for _, id := range []string{oldID, newID, entry.objectID} {
+			if key := editorResourceID(id); key != "" {
+				targets[key] = true
+			}
+		}
+		if handled, err := e.mutateTableAggregateMetadataScope(context.Background(), page, matchPages, targets, writeScopeID, editorResourceID(newID), isTemplate, entry.index, fragment); err != nil || handled {
 			return err
 		}
 	}
-	return e.appendTableAggregateMetadataBatch(context.Background(), page, []tableMetadataItem{{id: id, payload: data}})
+	item := tableMetadataItem{page: page, id: newID, payload: data}
+	if isTemplate {
+		item.scopeID = writeScopeID
+	}
+	return e.appendTableAggregateMetadataBatch(context.Background(), page, []tableMetadataItem{item})
 }
 
 // putTableMetadataBatch 批量提交多条表格标引，按原标引文件分组一次性移除旧记录后单次合并追加写入
@@ -1327,18 +1904,42 @@ func (e *Editor) putTableMetadataBatch(ctx context.Context, page int, items []ta
 		return err
 	}
 	var removeByIndex map[int]map[string]bool
+	var pagesByIndex map[int]map[string]bool
+	var templateByIndex map[int]bool
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entry, err := e.tableEntry(page, item.id); err == nil {
+		if entry, matchedTpl, err := e.tableEntryAt(page, item.scopeID, item.id); err == nil {
 			if removeByIndex == nil {
 				removeByIndex = make(map[int]map[string]bool)
+				pagesByIndex = make(map[int]map[string]bool)
+				templateByIndex = make(map[int]bool)
 			}
 			if removeByIndex[entry.index] == nil {
 				removeByIndex[entry.index] = make(map[string]bool)
+				pagesByIndex[entry.index] = make(map[string]bool)
 			}
 			removeByIndex[entry.index][editorResourceID(item.id)] = true
+			if key := editorResourceID(entry.objectID); key != "" {
+				removeByIndex[entry.index][key] = true
+			}
+			if key := editorResourceID(entry.scopeID); key != "" {
+				pagesByIndex[entry.index][key] = true
+			}
+			if item.scopeID != "" {
+				if key := editorResourceID(item.scopeID); key != "" {
+					pagesByIndex[entry.index][key] = true
+				}
+				templateByIndex[entry.index] = true
+			} else {
+				if page >= 0 && page < len(e.pages) {
+					pagesByIndex[entry.index][editorResourceID(e.pages[page].ID)] = true
+				}
+				if matchedTpl != "" {
+					templateByIndex[entry.index] = true
+				}
+			}
 		} else if !errors.Is(err, ErrNotTable) {
 			return err
 		}
@@ -1348,7 +1949,7 @@ func (e *Editor) putTableMetadataBatch(ctx context.Context, page int, items []ta
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if _, updErr := e.mutateTableAggregateMetadata(ctx, page, removeByIndex[tagIdx], tagIdx, nil); updErr != nil {
+			if _, updErr := e.mutateTableAggregateMetadataScope(ctx, page, pagesByIndex[tagIdx], removeByIndex[tagIdx], "", "", templateByIndex[tagIdx], tagIdx, nil); updErr != nil {
 				return updErr
 			}
 		}
@@ -1479,34 +2080,40 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		itemPage := page
-		if itemPage < 0 {
-			itemPage = item.page
-		}
-		if itemPage < 0 || itemPage >= len(e.pages) {
-			return fmt.Errorf("page index %d out of range", itemPage)
-		}
-		if !multiPage {
-			if scopePage < 0 {
-				scopePage = itemPage
-			} else if scopePage != itemPage {
-				scopePage = -1
-				multiPage = true
+		var pageID string
+		if item.scopeID != "" {
+			pageID = item.scopeID
+			scopePage = -1
+			multiPage = true
+		} else {
+			itemPage := page
+			if itemPage < 0 {
+				itemPage = item.page
 			}
+			if itemPage < 0 || itemPage >= len(e.pages) {
+				return fmt.Errorf("page index %d out of range", itemPage)
+			}
+			if !multiPage {
+				if scopePage < 0 {
+					scopePage = itemPage
+				} else if scopePage != itemPage {
+					scopePage = -1
+					multiPage = true
+				}
+			}
+			pageID = e.pages[itemPage].ID
 		}
-		pageID := e.pages[itemPage].ID
-		pageKey := editorResourceID(pageID)
-		fragment, err := encodeRichTextEntryFragment(pageID, item.id, item.payload)
-		if err != nil {
-			return err
-		}
-		fragBuf.Write(fragment)
-		if objKey := editorResourceID(item.id); objKey != "" {
+		if pageKey, objKey := editorResourceID(pageID), editorResourceID(item.id); pageKey != "" && objKey != "" {
 			if objects[pageKey] == nil {
 				objects[pageKey] = make(map[string]bool)
 			}
 			objects[pageKey][objKey] = true
 		}
+		fragment, err := encodeRichTextEntryFragment(pageID, item.id, item.payload)
+		if err != nil {
+			return err
+		}
+		fragBuf.Write(fragment)
 	}
 	fragments := fragBuf.Bytes()
 	tagPath, tagIndex, found, err := e.findTableAggregateTag(ctx, base)
@@ -1601,11 +2208,11 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 	return nil
 }
 
-// mutateTableAggregateMetadata 在聚合表格标引文件中更新或批量删除目标条目，支持共享文件隔离与重映射物化
-// 入参: ctx 取消Context, page 零基页面索引, targets 规范化对象标识集合, index 标引入口序号, fragment 新Entry片段，nil表示删除
+// mutateTableAggregateMetadataScope 在聚合表格标引文件中按作用域更新或批量删除目标条目，支持模板与普通页隔离提交
+// 入参: ctx 取消Context, page 零基页面索引, matchPages 匹配的作用域集合, targets 规范化对象标识集合, writeScopeID 写入作用域标识, writeObjKey 写入对象标识, isTemplate 是否模板作用域, index 标引入口序号, fragment 新Entry片段，nil表示删除
 // 返回: bool 是否命中并完成处理, error 读取、隔离或提交错误
-func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, targets map[string]bool, index int, fragment []byte) (bool, error) {
-	if e.source == nil || page < 0 || page >= len(e.pages) || len(targets) == 0 {
+func (e *Editor) mutateTableAggregateMetadataScope(ctx context.Context, page int, matchPages, targets map[string]bool, writeScopeID, writeObjKey string, isTemplate bool, index int, fragment []byte) (bool, error) {
+	if e.source == nil || page < 0 || page >= len(e.pages) || len(matchPages) == 0 || len(targets) == 0 {
 		return false, nil
 	}
 	tags, err := e.source.reader.CustomTagsContext(ctx)
@@ -1622,9 +2229,9 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, tar
 	if err != nil {
 		return false, err
 	}
-	targetPage := editorResourceID(e.pages[page].ID)
 	var patches []editorXMLPatch
 	matched := false
+	replaced := false
 	separated := false
 	remainingEntries := 0
 	for _, entryNode := range root.children {
@@ -1642,7 +2249,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, tar
 			var kept []string
 			changed := false
 			for _, objID := range ids {
-				if refPage == targetPage && targets[editorResourceID(objID)] {
+				if matchPages[refPage] && targets[editorResourceID(objID)] {
 					hasTarget = true
 					changed = true
 				} else {
@@ -1665,12 +2272,20 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, tar
 		matched = true
 		if fragment != nil {
 			if !hasOther {
-				patches = append(patches, editorXMLPatch{start: entryNode.start, end: entryNode.end, data: fragment})
+				if !replaced {
+					patches = append(patches, editorXMLPatch{start: entryNode.start, end: entryNode.end, data: fragment})
+					replaced = true
+					remainingEntries++
+				} else {
+					patches = append(patches, editorXMLPatch{start: entryNode.start, end: entryNode.end})
+				}
 			} else {
 				patches = append(patches, refPatches...)
-				separated = true
+				if !replaced {
+					separated = true
+				}
+				remainingEntries++
 			}
-			remainingEntries++
 		} else if !hasOther {
 			patches = append(patches, editorXMLPatch{start: entryNode.start, end: entryNode.end})
 		} else {
@@ -1682,7 +2297,7 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, tar
 		if !matched {
 			return false, nil
 		}
-		if separated {
+		if separated && !replaced {
 			patches = append(patches, editorXMLPatch{start: root.close, end: root.close, data: fragment})
 		}
 	} else {
@@ -1706,34 +2321,37 @@ func (e *Editor) mutateTableAggregateMetadata(ctx context.Context, page int, tar
 	parts[name] = updated
 	var objects map[string]map[string]bool
 	if fragment != nil {
-		objects = map[string]map[string]bool{targetPage: targets}
+		if writeKey := editorResourceID(writeScopeID); writeKey != "" && writeObjKey != "" {
+			objects = map[string]map[string]bool{writeKey: {writeObjKey: true}}
+		}
 	}
-	if err := e.commitStructurePartsPageContext(ctx, e.source, parts, objects, index, page, true); err != nil {
+	scopePage := page
+	if isTemplate {
+		scopePage = -1
+	}
+	if err := e.commitStructurePartsPageContext(ctx, e.source, parts, objects, index, scopePage, true); err != nil {
 		return true, err
 	}
 	e.updateTableTagCache(ctx, name, index)
 	return true, nil
 }
 
-// updateTableAggregateMetadata 更新聚合表格标引中的指定条目
-// 入参: page 零基页面索引, id 对象标识, payload 序列化元数据JSON, index 标引入口序号
-// 返回: bool 是否命中并更新, error 编码或提交错误
-func (e *Editor) updateTableAggregateMetadata(page int, id string, payload []byte, index int) (bool, error) {
-	if e.source == nil {
-		return false, nil
-	}
-	fragment, err := encodeRichTextEntryFragment(e.pages[page].ID, id, payload)
-	if err != nil {
-		return true, err
-	}
-	return e.mutateTableAggregateMetadata(context.Background(), page, map[string]bool{editorResourceID(id): true}, index, fragment)
-}
-
-// deleteTableMetadata 从聚合表格标引中移除指定表格条目，无剩余条目时清理标引文件
-// 入参: page 零基页面索引, id 对象标识, entry 目标标引入口
+// deleteTableMetadataScope 按页面或模板作用域从聚合表格标引中移除指定表格条目，无剩余条目时清理标引文件
+// 入参: page 零基页面索引, templateID 实际归属模板标识（空值表示普通页）, id 对象标识, entry 目标标引入口
 // 返回: error 删除或提交错误
-func (e *Editor) deleteTableMetadata(page int, id string, entry tableEntry) error {
-	_, err := e.mutateTableAggregateMetadata(context.Background(), page, map[string]bool{editorResourceID(id): true}, entry.index, nil)
+func (e *Editor) deleteTableMetadataScope(page int, templateID, id string, entry tableEntry) error {
+	writeScopeID, isTemplate := e.tableWriteScopeID(page, templateID)
+	matchPages := map[string]bool{editorResourceID(writeScopeID): true}
+	if key := editorResourceID(entry.scopeID); key != "" {
+		matchPages[key] = true
+	}
+	targets := make(map[string]bool, 2)
+	for _, candidate := range []string{id, entry.objectID} {
+		if key := editorResourceID(candidate); key != "" {
+			targets[key] = true
+		}
+	}
+	_, err := e.mutateTableAggregateMetadataScope(context.Background(), page, matchPages, targets, writeScopeID, "", isTemplate, entry.index, nil)
 	return err
 }
 
@@ -1751,6 +2369,11 @@ func (e *Editor) collectTablePathAncestorIDs(page int, path ObjectPath, dst map[
 	if path.Template != "" {
 		if keys, err := e.templateScopeKeys(page, path.Template); err == nil && len(keys) > 0 {
 			scopeKeys = keys
+		}
+		for _, subKey := range e.tableTemplateTreeKeys([]string{path.Template}) {
+			if !slices.Contains(scopeKeys, subKey) {
+				scopeKeys = append(scopeKeys, subKey)
+			}
 		}
 	}
 	recordIfTable := func(id string) {
@@ -1787,8 +2410,16 @@ func (e *Editor) cleanupCompositeTableMetadata(page int, path ObjectPath, ids []
 		return nil
 	}
 	scopeKeys, err := e.templateScopeKeys(page, path.Template)
-	if err != nil || len(scopeKeys) == 0 {
+	if err != nil {
 		return err
+	}
+	for _, subKey := range e.tableTemplateTreeKeys([]string{path.Template}) {
+		if !slices.Contains(scopeKeys, subKey) {
+			scopeKeys = append(scopeKeys, subKey)
+		}
+	}
+	if len(scopeKeys) == 0 {
+		return nil
 	}
 	scopeSet := make(map[string]bool, len(scopeKeys))
 	for _, key := range scopeKeys {

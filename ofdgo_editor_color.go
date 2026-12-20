@@ -254,6 +254,41 @@ func collectObjectReferences(object GraphicObject, used map[string]bool) {
 	}
 }
 
+// validatePatternStyle 校验图案布局增量的尺寸、步进及变换矩阵
+// 入参: style 图案布局增量
+// 返回: error 校验错误
+func validatePatternStyle(style PatternStyle) error {
+	for _, size := range []*float64{style.Width, style.Height} {
+		if size != nil && (!finite(*size) || *size <= 0) {
+			return fmt.Errorf("pattern dimensions must be positive and finite")
+		}
+	}
+	for _, step := range []*float64{style.XStep, style.YStep} {
+		if step != nil && (!finite(*step) || *step < 0) {
+			return fmt.Errorf("pattern steps must be nonnegative and finite")
+		}
+	}
+	if style.CTM != nil && *style.CTM != "" {
+		if _, err := creationNumbers(*style.CTM, 6); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// applyPatternStyle 将已校验的图案布局增量应用到目标底纹，保留单元内容与扩展属性
+// 入参: pattern 目标底纹指针, style 图案布局增量
+func applyPatternStyle(pattern *Pattern, style PatternStyle) {
+	for _, pair := range []struct{ value, target *float64 }{{style.Width, &pattern.Width}, {style.Height, &pattern.Height}, {style.XStep, &pattern.XStep}, {style.YStep, &pattern.YStep}} {
+		if pair.value != nil {
+			*pair.target = *pair.value
+		}
+	}
+	if style.CTM != nil {
+		pattern.CTM = *style.CTM
+	}
+}
+
 // Validate 校验渐变类型、角度与色标列表合法性
 // 返回: error 校验错误
 func (g Gradient) Validate() error {
@@ -429,20 +464,8 @@ func (e *Editor) GradientStops(segments []ShdSegment, alpha *int) ([]ColorStop, 
 // 入参: page 页面索引, ids 对象标识, stroke 是否修改描边, style 图案布局增量
 // 返回: error 错误信息
 func (e *Editor) StylePatterns(page int, ids []string, stroke bool, style PatternStyle) error {
-	for _, size := range []*float64{style.Width, style.Height} {
-		if size != nil && (!finite(*size) || *size <= 0) {
-			return fmt.Errorf("pattern dimensions must be positive and finite")
-		}
-	}
-	for _, step := range []*float64{style.XStep, style.YStep} {
-		if step != nil && (!finite(*step) || *step < 0) {
-			return fmt.Errorf("pattern steps must be nonnegative and finite")
-		}
-	}
-	if style.CTM != nil && *style.CTM != "" {
-		if _, err := creationNumbers(*style.CTM, 6); err != nil {
-			return err
-		}
+	if err := validatePatternStyle(style); err != nil {
+		return err
 	}
 	objects, indexes, err := e.selectedObjects(page, ids)
 	if err != nil {
@@ -471,11 +494,11 @@ func (e *Editor) StylePatterns(page int, ids []string, stroke bool, style Patter
 			return fmt.Errorf("object %q does not use a pattern", ids[i])
 		}
 		if fill == nil {
-			base, err := e.editorDrawParam(e.pages[page].Content.Layer[indexes[i].layer].DrawParam, make(map[string]bool))
+			base, err := e.editorDrawParamOptional(e.pages[page].Content.Layer[indexes[i].layer].DrawParam, make(map[string]bool))
 			if err != nil {
 				return err
 			}
-			param, err := e.editorDrawParam(draw, make(map[string]bool))
+			param, err := e.editorDrawParamOptional(draw, make(map[string]bool))
 			if err != nil {
 				return err
 			}
@@ -502,15 +525,7 @@ func (e *Editor) StylePatterns(page int, ids []string, stroke bool, style Patter
 		if fill == nil || fill.Pattern == nil {
 			return fmt.Errorf("object %q does not use a pattern", ids[i])
 		}
-		pattern := fill.Pattern
-		for _, pair := range []struct{ value, target *float64 }{{style.Width, &pattern.Width}, {style.Height, &pattern.Height}, {style.XStep, &pattern.XStep}, {style.YStep, &pattern.YStep}} {
-			if pair.value != nil {
-				*pair.target = *pair.value
-			}
-		}
-		if style.CTM != nil {
-			pattern.CTM = *style.CTM
-		}
+		applyPatternStyle(fill.Pattern, style)
 	}
 	return e.updateObjects(page, objects, true)
 }

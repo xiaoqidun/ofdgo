@@ -1545,7 +1545,7 @@ func (r *Reader) Images(ctx context.Context) ([]ImageInfo, error) {
 			docMediaTypes[name] = mediaTypes
 		}
 		for key, mediaType := range docMediaTypes[name] {
-			if mediaType == "Image" {
+			if isImageMediaType(mediaType) {
 				docEffectiveFile[key] = name
 			} else {
 				delete(docEffectiveFile, key)
@@ -1632,7 +1632,7 @@ func (r *Reader) Image(ctx context.Context, id string) (ImageInfo, error) {
 			if !ok {
 				media, ok = resourceValue(r.mediaCache, id)
 			}
-			if ok && media.Type == "Image" && media.MediaFile != "" {
+			if ok && isImageMediaType(media.Type) && media.MediaFile != "" {
 				location := r.ResPath(media.MediaFile)
 				return ImageInfo{ID: id, Name: path.Base(location), Format: media.Format, Location: location}, nil
 			}
@@ -1650,7 +1650,7 @@ func (r *Reader) Image(ctx context.Context, id string) (ImageInfo, error) {
 				if err := ctx.Err(); err != nil {
 					return ImageInfo{}, err
 				}
-				if imageResourceKey(media.ID) == imageResourceKey(id) && media.Type == "Image" && media.MediaFile != "" {
+				if imageResourceKey(media.ID) == imageResourceKey(id) && isImageMediaType(media.Type) && media.MediaFile != "" {
 					location := resolveResourcePath(name, res.BaseLoc, media.MediaFile)
 					return ImageInfo{ID: id, Name: path.Base(location), Format: media.Format, Location: location}, nil
 				}
@@ -1683,6 +1683,114 @@ func (r *Reader) Image(ctx context.Context, id string) (ImageInfo, error) {
 // 返回: io.ReadCloser 原始图片流, error 读取错误
 func (r *Reader) OpenImage(ctx context.Context, id string) (io.ReadCloser, error) {
 	item, err := r.Image(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	input, err := r.openFile(item.Location)
+	if err != nil {
+		return nil, err
+	}
+	return imageInput{ReadCloser: input, ctx: ctx}, nil
+}
+
+// ImageAt 按页面或模板局部PageRes优先查找指定图片资源，避免被文档级重名标识遮蔽
+// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, target 目标对象路径, id 图片资源标识
+// 返回: ImageInfo 图片资源, error 路径、资源或取消错误
+func (r *Reader) ImageAt(ctx context.Context, page int, target ObjectPath, id string) (ImageInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ImageInfo{}, err
+	}
+	var local []*parsedRes
+	if target.Template != "" {
+		tpl, err := editorTemplateDefinitionContext(ctx, r, target.Template)
+		if err != nil {
+			return ImageInfo{}, err
+		}
+		header, err := r.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+		if err != nil {
+			return ImageInfo{}, err
+		}
+		if len(target.Children) > 0 && len(header.Template) != 0 {
+			chain, err := r.resolveTemplateMemberChainContext(ctx, tpl.ID, target.Children[0])
+			if err != nil {
+				return ImageInfo{}, err
+			}
+			for i, item := range chain {
+				itemHeader := header
+				if i > 0 {
+					itemHeader, err = r.readPageHeaderContext(ctx, Page{ID: item.ID, BaseLoc: item.BaseLoc})
+					if err != nil {
+						return ImageInfo{}, err
+					}
+				}
+				if len(itemHeader.PageRes) == 0 {
+					continue
+				}
+				itemPath := r.resolvePackagePath(r.ResPath(item.BaseLoc))
+				resList, err := r.collectPageResourcesContext(ctx, itemPath, &itemHeader)
+				if err != nil {
+					return ImageInfo{}, err
+				}
+				local = append(local, resList...)
+			}
+		} else if len(header.PageRes) != 0 {
+			tplPath := r.resolvePackagePath(r.ResPath(tpl.BaseLoc))
+			local, err = r.collectPageResourcesContext(ctx, tplPath, &header)
+			if err != nil {
+				return ImageInfo{}, err
+			}
+		}
+	} else if page >= 0 {
+		doc, err := r.docStructureContext(ctx)
+		if err != nil {
+			return ImageInfo{}, err
+		}
+		if page >= len(doc.Pages.Page) {
+			return ImageInfo{}, fmt.Errorf("page index %d out of range", page)
+		}
+		ref := doc.Pages.Page[page]
+		header, err := r.readPageHeaderContext(ctx, ref)
+		if err != nil {
+			return ImageInfo{}, err
+		}
+		if len(header.PageRes) != 0 {
+			pagePath := r.resolvePackagePath(r.ResPath(ref.BaseLoc))
+			local, err = r.collectPageResourcesContext(ctx, pagePath, &header)
+			if err != nil {
+				return ImageInfo{}, err
+			}
+		}
+	}
+	for i := len(local) - 1; i >= 0; i-- {
+		parsed := local[i]
+		if parsed == nil {
+			continue
+		}
+		if media, ok := parsed.medias.get(id); ok {
+			if !isImageMediaType(media.Type) {
+				return ImageInfo{}, fmt.Errorf("image resource %q not found", id)
+			}
+			if rel, ok := parsed.resPaths.get(id); ok && rel != "" {
+				location := r.resolvePackagePath(r.ResPath(rel))
+				return ImageInfo{ID: id, Name: path.Base(location), Format: media.Format, Location: location}, nil
+			}
+			return ImageInfo{}, fmt.Errorf("image resource %q not found", id)
+		}
+	}
+	return r.Image(ctx, id)
+}
+
+// OpenImageAt 按页面或模板局部PageRes优先打开原始图片资源流，不解码、不重采样或重新压缩
+// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, target 目标对象路径, id 图片资源标识
+// 返回: io.ReadCloser 原始图片流, error 读取或取消错误
+func (r *Reader) OpenImageAt(ctx context.Context, page int, target ObjectPath, id string) (io.ReadCloser, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	item, err := r.ImageAt(ctx, page, target, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1780,12 +1888,16 @@ func (r *Reader) parseImageResFileContext(ctx context.Context, name string) ([]I
 			return nil, nil, err
 		}
 		key := imageResourceKey(media.ID)
-		if prevType, exists := mediaTypes[key]; exists && prevType != media.Type {
+		normType := strings.TrimSpace(media.Type)
+		if isImageMediaType(normType) {
+			normType = "Image"
+		}
+		if prevType, exists := mediaTypes[key]; exists && prevType != normType {
 			return nil, nil, fmt.Errorf("conflicting image resource %q", media.ID)
 		}
-		if media.Type != "Image" {
+		if !isImageMediaType(media.Type) {
 			if key != "" {
-				mediaTypes[key] = media.Type
+				mediaTypes[key] = normType
 			}
 			continue
 		}
@@ -1800,7 +1912,7 @@ func (r *Reader) parseImageResFileContext(ctx context.Context, name string) ([]I
 			}
 			continue
 		}
-		mediaTypes[key] = media.Type
+		mediaTypes[key] = normType
 		scoped[key] = item
 		items = append(items, item)
 	}

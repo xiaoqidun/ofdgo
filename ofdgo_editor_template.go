@@ -100,6 +100,195 @@ func editorTemplateDefinitionContext(ctx context.Context, reader *Reader, id str
 	return result, nil
 }
 
+// editorStaticTemplateObject 检查对象是否允许提升为静态模板对象，并返回清空ID后的签名摘要
+// 入参: ctx 取消Context, obj 图形对象, boundIDs 绑定逻辑结构树的对象标识集合
+// 返回: [32]byte 归一化内容摘要, bool 是否允许提升, error 编码或取消错误
+func editorStaticTemplateObject(ctx context.Context, obj GraphicObject, boundIDs map[string]bool) ([32]byte, bool, error) {
+	switch obj.Type {
+	case "PathObject":
+		if len(obj.PathObject.Actions) != 0 || boundIDs[obj.PathObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		copied := *obj.PathObject
+		copied.ID = ""
+		obj.PathObject = &copied
+	case "TextObject":
+		if len(obj.TextObject.Actions) != 0 || boundIDs[obj.TextObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		copied := *obj.TextObject
+		copied.ID = ""
+		obj.TextObject = &copied
+	case "ImageObject":
+		if obj.ImageObject.ResourceID == "" || len(obj.ImageObject.Actions) != 0 || boundIDs[obj.ImageObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		copied := *obj.ImageObject
+		copied.ID = ""
+		obj.ImageObject = &copied
+	case "CompositeObject":
+		if obj.CompositeObject.ResourceID == "" || len(obj.CompositeObject.Actions) != 0 || boundIDs[obj.CompositeObject.ID] {
+			return [32]byte{}, false, nil
+		}
+		copied := *obj.CompositeObject
+		copied.ID = ""
+		obj.CompositeObject = &copied
+	default:
+		return [32]byte{}, false, nil
+	}
+	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.root("ObjWrap", nil)
+		x.object(obj, false)
+		x.end("ObjWrap")
+	})
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return sha256.Sum256(data), true, nil
+}
+
+// editorClearGraphicObjectID 清空图形对象标识以便在模板页中重新分配唯一编号
+// 入参: obj 图形对象副本
+// 返回: GraphicObject 清空标识后的对象
+func editorClearGraphicObjectID(obj GraphicObject) GraphicObject {
+	switch obj.Type {
+	case "PathObject":
+		copied := *obj.PathObject
+		copied.ID = ""
+		obj.PathObject = &copied
+	case "TextObject":
+		copied := *obj.TextObject
+		copied.ID = ""
+		obj.TextObject = &copied
+	case "ImageObject":
+		copied := *obj.ImageObject
+		copied.ID = ""
+		obj.ImageObject = &copied
+	case "CompositeObject":
+		copied := *obj.CompositeObject
+		copied.ID = ""
+		obj.CompositeObject = &copied
+	}
+	return obj
+}
+
+// editorPageSetDigest 生成有序页面索引切片的固定摘要，用于合并同页集连续模板对象
+// 入参: pages 有序页面索引切片
+// 返回: [32]byte 页面集合摘要
+func editorPageSetDigest(pages []int) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	for _, p := range pages {
+		binary.LittleEndian.PutUint64(buf[:], uint64(p))
+		_, _ = h.Write(buf[:])
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// templateStateKey 归一化模板标识，用于索引会话排版及裁剪状态
+// 入参: id 模板标识
+// 返回: string 归一化模板键值
+func templateStateKey(id string) string {
+	if key := editorResourceID(id); key != "" {
+		return key
+	}
+	return id
+}
+
+// compositeNodeDirty 判断复合节点子树是否存在未写回的修改
+// 入参: node 复合节点
+// 返回: bool 是否发生修改
+func compositeNodeDirty(node *editorCompositeNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.changed || len(node.patches) != 0 {
+		return true
+	}
+	if compositeNodeDirty(node.ref) {
+		return true
+	}
+	if slices.ContainsFunc(node.subTemplates, compositeNodeDirty) {
+		return true
+	}
+	return slices.ContainsFunc(node.children, compositeNodeDirty)
+}
+
+// templateNodeSelfDirty 判断模板页自身图元或补丁是否发生修改，不包含嵌套子模板变更
+// 入参: node 模板根节点
+// 返回: bool 模板自身是否发生修改
+func templateNodeSelfDirty(node *editorCompositeNode) bool {
+	if node == nil {
+		return false
+	}
+	return node.changed || len(node.patches) != 0 || slices.ContainsFunc(node.children, compositeNodeDirty)
+}
+
+// compositeNodesEquivalent 判断两个复合节点副本的编辑结果是否完全等价
+// 入参: a 节点副本A, b 节点副本B
+// 返回: bool 是否等价
+func compositeNodesEquivalent(a, b *editorCompositeNode) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.changed != b.changed || a.assignID != b.assignID || !bytes.Equal(a.data, b.data) || !reflect.DeepEqual(a.patches, b.patches) || !reflect.DeepEqual(a.states, b.states) || len(a.children) != len(b.children) {
+		return false
+	}
+	if !compositeNodesEquivalent(a.ref, b.ref) {
+		return false
+	}
+	for i := range a.children {
+		if !compositeNodesEquivalent(a.children[i], b.children[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeTemplatePatches 合并同一物理模板多个副本的XML补丁，去重幂等补丁并拒绝区间冲突
+// 入参: patches 原始补丁列表, dataLen 模板原文长度, templateID 模板标识
+// 返回: []editorXMLPatch 无冲突合并补丁, error 冲突错误
+func mergeTemplatePatches(patches []editorXMLPatch, dataLen int, templateID string) ([]editorXMLPatch, error) {
+	if len(patches) == 0 {
+		return nil, nil
+	}
+	ordered := slices.Clone(patches)
+	slices.SortStableFunc(ordered, func(a, b editorXMLPatch) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		return a.end - b.end
+	})
+	merged := make([]editorXMLPatch, 0, len(ordered))
+	for _, patch := range ordered {
+		if patch.start < 0 || patch.end < patch.start || patch.end > dataLen {
+			return nil, fmt.Errorf("conflicting edits to duplicated template %q", templateID)
+		}
+		if len(merged) == 0 {
+			merged = append(merged, patch)
+			continue
+		}
+		prev := merged[len(merged)-1]
+		if prev.start == patch.start && prev.end == patch.end {
+			if prev.start == prev.end {
+				merged = append(merged, patch)
+				continue
+			}
+			if bytes.Equal(prev.data, patch.data) {
+				continue
+			}
+			return nil, fmt.Errorf("conflicting edits to duplicated template %q", templateID)
+		}
+		if patch.start < prev.end {
+			return nil, fmt.Errorf("conflicting edits to duplicated template %q", templateID)
+		}
+		merged = append(merged, patch)
+	}
+	return merged, nil
+}
+
 // Templates 返回当前文档及所选版本的模板定义副本，省略的ZOrder返回Background
 // 返回: []TemplatePage 独立模板清单, error 文档读取错误
 func (e *Editor) Templates() ([]TemplatePage, error) {
@@ -298,7 +487,7 @@ func (e *Editor) CreateTemplateFromPage(page int, name, zOrder string) (string, 
 		if err != nil {
 			return err
 		}
-		source := r.ResPath(doc.Pages.Page[page].BaseLoc)
+		source := r.resolvePackagePath(r.ResPath(doc.Pages.Page[page].BaseLoc))
 		data, err := r.readFile(source)
 		if err != nil {
 			return err
@@ -745,7 +934,7 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 			retiredIDs = append(retiredIDs, key)
 			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
 			if tpl, ok := tplByID[key]; ok {
-				tplPath := cleanPackagePath(r.ResPath(tpl.BaseLoc))
+				tplPath := r.resolvePackagePath(r.ResPath(tpl.BaseLoc))
 				if tplPath != "" && tplPath != "." {
 					retiredPaths[tplPath] = true
 					if raw, readErr := r.readFile(tplPath); readErr == nil {
@@ -753,7 +942,7 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 							for _, child := range tplRoot.children {
 								if child.matchesOFD("PageRes") && len(child.children) == 0 {
 									if loc := strings.TrimSpace(editorImportText(raw, child)); loc != "" {
-										if resPath := cleanPackagePath(resolveResourcePath(tplPath, "", loc)); resPath != "" && resPath != "." {
+										if resPath := r.resolvePackagePath(resolveResourcePath(tplPath, "", loc)); resPath != "" && resPath != "." {
 											retiredPaths[resPath] = true
 										}
 									}
@@ -787,93 +976,6 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 		}
 		return nil
 	})
-}
-
-// editorStaticTemplateObject 检查对象是否允许提升为静态模板对象，并返回清空ID后的签名摘要
-// 入参: ctx 取消Context, obj 图形对象, boundIDs 绑定逻辑结构树的对象标识集合
-// 返回: [32]byte 归一化内容摘要, bool 是否允许提升, error 编码或取消错误
-func editorStaticTemplateObject(ctx context.Context, obj GraphicObject, boundIDs map[string]bool) ([32]byte, bool, error) {
-	switch obj.Type {
-	case "PathObject":
-		if len(obj.PathObject.Actions) != 0 || boundIDs[obj.PathObject.ID] {
-			return [32]byte{}, false, nil
-		}
-		copied := *obj.PathObject
-		copied.ID = ""
-		obj.PathObject = &copied
-	case "TextObject":
-		if len(obj.TextObject.Actions) != 0 || boundIDs[obj.TextObject.ID] {
-			return [32]byte{}, false, nil
-		}
-		copied := *obj.TextObject
-		copied.ID = ""
-		obj.TextObject = &copied
-	case "ImageObject":
-		if obj.ImageObject.ResourceID == "" || len(obj.ImageObject.Actions) != 0 || boundIDs[obj.ImageObject.ID] {
-			return [32]byte{}, false, nil
-		}
-		copied := *obj.ImageObject
-		copied.ID = ""
-		obj.ImageObject = &copied
-	case "CompositeObject":
-		if obj.CompositeObject.ResourceID == "" || len(obj.CompositeObject.Actions) != 0 || boundIDs[obj.CompositeObject.ID] {
-			return [32]byte{}, false, nil
-		}
-		copied := *obj.CompositeObject
-		copied.ID = ""
-		obj.CompositeObject = &copied
-	default:
-		return [32]byte{}, false, nil
-	}
-	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
-		x.root("ObjWrap", nil)
-		x.object(obj, false)
-		x.end("ObjWrap")
-	})
-	if err != nil {
-		return [32]byte{}, false, err
-	}
-	return sha256.Sum256(data), true, nil
-}
-
-// editorClearGraphicObjectID 清空图形对象标识以便在模板页中重新分配唯一编号
-// 入参: obj 图形对象副本
-// 返回: GraphicObject 清空标识后的对象
-func editorClearGraphicObjectID(obj GraphicObject) GraphicObject {
-	switch obj.Type {
-	case "PathObject":
-		copied := *obj.PathObject
-		copied.ID = ""
-		obj.PathObject = &copied
-	case "TextObject":
-		copied := *obj.TextObject
-		copied.ID = ""
-		obj.TextObject = &copied
-	case "ImageObject":
-		copied := *obj.ImageObject
-		copied.ID = ""
-		obj.ImageObject = &copied
-	case "CompositeObject":
-		copied := *obj.CompositeObject
-		copied.ID = ""
-		obj.CompositeObject = &copied
-	}
-	return obj
-}
-
-// editorPageSetDigest 生成有序页面索引切片的固定摘要，用于合并同页集连续模板对象
-// 入参: pages 有序页面索引切片
-// 返回: [32]byte 页面集合摘要
-func editorPageSetDigest(pages []int) [32]byte {
-	h := sha256.New()
-	var buf [8]byte
-	for _, p := range pages {
-		binary.LittleEndian.PutUint64(buf[:], uint64(p))
-		_, _ = h.Write(buf[:])
-	}
-	var sum [32]byte
-	h.Sum(sum[:0])
-	return sum
 }
 
 // promoteStaticTemplateEdges 将多页首尾重复的静态页眉页脚与背景前景对象提升为标准OFD模板页
@@ -1021,30 +1123,131 @@ func (e *Editor) promoteStaticTemplateEdgesWithBackup(ctx context.Context, bound
 	return promoteEdge("Foreground", false)
 }
 
-// templateStateKey 归一化模板标识，用于索引会话排版及裁剪状态
-// 入参: id 模板标识
-// 返回: string 归一化模板键值
-func templateStateKey(id string) string {
-	if key := editorResourceID(id); key != "" {
-		return key
+// resolveTemplateMemberChainContext 按与渲染器一致的绘制顺序定位模板展开第memberIndex个成员所属的模板链
+// 入参: ctx 取消Context, templateID 顶层模板标识, memberIndex 零基成员序号
+// 返回: []TemplatePage 由顶层模板至实际所属子模板的祖先链, error 越界、读取或取消错误
+func (r *Reader) resolveTemplateMemberChainContext(ctx context.Context, templateID string, memberIndex int) ([]TemplatePage, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return id
-}
-
-// compositeNodeDirty 判断复合节点子树是否存在未写回的修改
-// 入参: node 复合节点
-// 返回: bool 是否发生修改
-func compositeNodeDirty(node *editorCompositeNode) bool {
-	if node == nil {
-		return false
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if node.changed || len(node.patches) != 0 {
-		return true
+	if memberIndex < 0 {
+		return nil, fmt.Errorf("template member index %d out of range", memberIndex)
 	}
-	if compositeNodeDirty(node.ref) {
-		return true
+	doc, err := r.docContext(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return slices.ContainsFunc(node.children, compositeNodeDirty)
+	templates := doc.CommonData.TemplatePage
+	tplOrder := func(ref Template) int {
+		kind := ref.ZOrder
+		if kind == "" {
+			for _, item := range templates {
+				if sameResourceID(item.ID, ref.TemplateID) {
+					kind = item.ZOrder
+					break
+				}
+			}
+		}
+		if kind == "" {
+			kind = "Background"
+		}
+		return layerOrder(kind)
+	}
+	count := 0
+	var walk func(id string, stack []TemplatePage, seen map[string]bool) ([]TemplatePage, bool, error)
+	walk = func(id string, stack []TemplatePage, seen map[string]bool) ([]TemplatePage, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		tpl, err := editorTemplateDefinitionContext(ctx, r, id)
+		if err != nil {
+			if len(stack) == 0 || ctx.Err() != nil {
+				return nil, false, err
+			}
+			return nil, false, nil
+		}
+		key := templateStateKey(tpl.ID)
+		seen[key] = true
+		defer delete(seen, key)
+		tplPath := r.resolvePackagePath(r.ResPath(tpl.BaseLoc))
+		raw, err := r.readFileViewContext(ctx, tplPath)
+		if err != nil {
+			if len(stack) == 0 || ctx.Err() != nil {
+				return nil, false, err
+			}
+			return nil, false, nil
+		}
+		root, err := parseEditorXMLContext(ctx, raw)
+		if err != nil {
+			if len(stack) == 0 || ctx.Err() != nil {
+				return nil, false, err
+			}
+			return nil, false, nil
+		}
+		curStack := append(stack, tpl)
+		content := root.child("Content")
+		var countContainer func(*editorXML) bool
+		countContainer = func(container *editorXML) bool {
+			for _, child := range container.children {
+				if classifyOFDNamespace(child.name.Space) == ofdXMLUnknown {
+					continue
+				}
+				switch child.name.Local {
+				case "PageBlock":
+					if countContainer(child) {
+						return true
+					}
+				case "TextObject", "PathObject", "ImageObject", "CompositeObject":
+					if count == memberIndex {
+						return true
+					}
+					count++
+				}
+			}
+			return false
+		}
+		for order := range 3 {
+			for _, child := range root.children {
+				if !child.matchesOFD("Template") {
+					continue
+				}
+				refID := child.attr("TemplateID")
+				if refID == "" || tplOrder(Template{TemplateID: refID, ZOrder: child.attr("ZOrder")}) != order || seen[templateStateKey(refID)] {
+					continue
+				}
+				foundChain, found, subErr := walk(refID, curStack, seen)
+				if subErr != nil {
+					return nil, false, subErr
+				}
+				if found {
+					return foundChain, true, nil
+				}
+			}
+			if content == nil {
+				continue
+			}
+			for _, layer := range content.children {
+				if !layer.matchesOFD("Layer") || layerOrder(layer.attr("Type")) != order {
+					continue
+				}
+				if countContainer(layer) {
+					return slices.Clone(curStack), true, nil
+				}
+			}
+		}
+		return nil, false, nil
+	}
+	chain, found, err := walk(templateID, nil, make(map[string]bool))
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("template member index %d out of range", memberIndex)
+	}
+	return chain, nil
 }
 
 // canReuseSourceReader 判断当前编辑器状态是否可只读复用源Reader而不重建包快照
@@ -1064,10 +1267,10 @@ func (e *Editor) canReuseSourceReader() bool {
 	return true
 }
 
-// templateLocalScope 按需加载模板页自身的PageRes局部资源列表，满足只读条件时复用源Reader
-// 入参: ctx 取消Context, templateID 模板标识
+// templateLocalScope 按需加载模板页或嵌套子模板成员实际所属模板的PageRes局部资源列表，满足只读条件时复用源Reader
+// 入参: ctx 取消Context, templateID 模板标识, children 可选成员路径序号
 // 返回: []*parsedRes 模板局部资源列表, error 读取、解析或取消错误
-func (e *Editor) templateLocalScope(ctx context.Context, templateID string) ([]*parsedRes, error) {
+func (e *Editor) templateLocalScope(ctx context.Context, templateID string, children []int) ([]*parsedRes, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1095,13 +1298,25 @@ func (e *Editor) templateLocalScope(ctx context.Context, templateID string) ([]*
 	if err != nil {
 		return nil, err
 	}
+	if len(children) > 0 && len(header.Template) != 0 {
+		chain, err := reader.resolveTemplateMemberChainContext(ctx, tpl.ID, children[0])
+		if err != nil {
+			return nil, err
+		}
+		tpl = chain[len(chain)-1]
+		header, err = reader.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(header.PageRes) == 0 {
 		return nil, nil
 	}
-	return reader.collectPageResourcesContext(ctx, reader.ResPath(tpl.BaseLoc), &header)
+	tplPath := reader.resolvePackagePath(reader.ResPath(tpl.BaseLoc))
+	return reader.collectPageResourcesContext(ctx, tplPath, &header)
 }
 
-// bindObjectPathScope 按目标路径绑定模板或页面局部PageRes作用域并返回恢复函数
+// bindObjectPathScope 按目标路径绑定模板、嵌套子模板或页面局部PageRes作用域并返回恢复函数
 // 入参: ctx 取消Context, page 页面索引, path 目标对象路径
 // 返回: func() 恢复原作用域的函数, error 读取或取消错误
 func (e *Editor) bindObjectPathScope(ctx context.Context, page int, path ObjectPath) (func(), error) {
@@ -1112,7 +1327,7 @@ func (e *Editor) bindObjectPathScope(ctx context.Context, page int, path ObjectP
 		return func() {}, err
 	}
 	if path.Template != "" {
-		local, err := e.templateLocalScope(ctx, path.Template)
+		local, err := e.templateLocalScope(ctx, path.Template, path.Children)
 		if err != nil {
 			return func() {}, err
 		}
@@ -1174,6 +1389,18 @@ func (e *Editor) LayoutTextAt(page int, path ObjectPath, obj *TextObject, value 
 	return e.LayoutText(obj, value, options)
 }
 
+// LayoutRichTextAt 按指定页面与对象路径的局部资源作用域排版富文本，不修改文档和历史
+// 入参: page 页面索引, path 目标对象路径, value 富文本模型, width 排版目标宽度，单位为毫米
+// 返回: []GraphicObject 排版生成的图元对象, Box 排版外框, error 路径、字体或排版错误
+func (e *Editor) LayoutRichTextAt(page int, path ObjectPath, value RichText, width float64) ([]GraphicObject, Box, error) {
+	restore, err := e.bindObjectPathScope(context.Background(), page, path)
+	if err != nil {
+		return nil, Box{}, err
+	}
+	defer restore()
+	return e.LayoutRichText(value, width)
+}
+
 // RewriteTextWithFontAt 按指定页面与对象路径的局部资源作用域更换字体并修改定位文字
 // 入参: page 页面索引, path 目标对象路径, obj 文字对象, value 新内容, fontID 目标字体，空值沿用原字体
 // 返回: error 路径、字体、定位或字形错误
@@ -1211,51 +1438,15 @@ func (e *Editor) templateScopeContext(ctx context.Context, page int, path Object
 		}
 		cleanup = func() { _ = reader.Close() }
 	}
-	tpl, err := editorTemplateDefinitionContext(ctx, reader, path.Template)
-	if err != nil {
-		cleanup()
-		return nil, nil, nil, nil, nil, err
-	}
-	tplPath := reader.ResPath(tpl.BaseLoc)
-	raw, err := reader.readFileViewContext(ctx, tplPath)
-	if err != nil {
-		cleanup()
-		return nil, nil, nil, nil, nil, err
-	}
-	data := bytes.Clone(raw)
-	root, err := newEditorCompositeNode(data)
-	if err != nil {
-		cleanup()
-		return nil, nil, nil, nil, nil, err
-	}
-	root.pageID = tpl.ID
-	if e.source != nil {
-		root.setStates(e.source.templateStates[templateStateKey(tpl.ID)])
-	}
-	var pageRes []string
-	for _, child := range root.node.children {
-		if child.matchesOFD("PageRes") && len(child.children) == 0 {
-			if loc := strings.TrimSpace(editorImportText(data, child)); loc != "" {
-				pageRes = append(pageRes, loc)
-			}
-		}
-	}
-	var tplResources []*parsedRes
-	if len(pageRes) != 0 {
-		tplResources, err = reader.collectPageResourcesContext(ctx, tplPath, &PageContent{PageRes: pageRes})
-		if err != nil {
-			cleanup()
-			return nil, nil, nil, nil, nil, err
-		}
-	}
 	renderer := e.newRenderer(reader)
 	renderer.pageContext = ctx
-	renderer.bindParsedResources(tplResources)
-	root.parent, root.visible, root.boundaryInCTM = IdentityMatrix(), true, true
-	if err := e.collectTemplateMembers(root, renderer); err != nil {
+	seen := make(map[string]bool)
+	root, rootMembers, err := e.loadTemplateCompositeNode(ctx, reader, renderer, path.Template, seen)
+	if err != nil {
 		cleanup()
 		return nil, nil, nil, nil, nil, err
 	}
+	renderer.bindParsedResources(root.pageScope)
 	scope := root
 	for depth := 0; ; depth++ {
 		if err = ctx.Err(); err != nil {
@@ -1263,7 +1454,7 @@ func (e *Editor) templateScopeContext(ctx context.Context, page int, path Object
 		}
 		var members []*editorCompositeNode
 		if depth == 0 {
-			members = root.children
+			members = rootMembers
 		} else {
 			members, err = e.compositeMembers(scope, reader, renderer, make(map[string]bool))
 			if err != nil {
@@ -1282,20 +1473,76 @@ func (e *Editor) templateScopeContext(ctx context.Context, page int, path Object
 			break
 		}
 		scope = members[i]
+		renderer.bindParsedResources(compositeNodePageScope(scope))
 	}
 	cleanup()
 	return nil, nil, nil, nil, nil, err
 }
 
-// collectTemplateMembers 按背景、正文、前景顺序展开模板页全部图层及页块内的直接图元
-// 入参: root 模板根节点, renderer 模板度量器
-// 返回: error 解析或结构错误
-func (e *Editor) collectTemplateMembers(root *editorCompositeNode, renderer *Renderer) error {
-	content := root.node.child("Content")
-	if content == nil {
-		root.expanded = true
-		return nil
+// loadTemplateCompositeNode 递归加载模板页及其嵌套子模板的成员节点，通过调用栈seen集合防止循环引用并保留菱形展开
+// 入参: ctx 取消Context, reader 包阅读器, renderer 模板度量器, templateID 目标模板标识, seen 当前调用栈已访问模板键值集合
+// 返回: *editorCompositeNode 模板根节点, []*editorCompositeNode 按绘制顺序展开的成员列表, error 读取或解析错误
+func (e *Editor) loadTemplateCompositeNode(ctx context.Context, reader *Reader, renderer *Renderer, templateID string, seen map[string]bool) (*editorCompositeNode, []*editorCompositeNode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
+	tpl, err := editorTemplateDefinitionContext(ctx, reader, templateID)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := templateStateKey(tpl.ID)
+	seen[key] = true
+	defer delete(seen, key)
+	tplPath := reader.resolvePackagePath(reader.ResPath(tpl.BaseLoc))
+	raw, err := reader.readFileViewContext(ctx, tplPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	data := bytes.Clone(raw)
+	root, err := newEditorCompositeNode(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	root.pageID = tpl.ID
+	root.templateID = tpl.ID
+	if e.source != nil {
+		root.setStates(e.source.templateStates[key])
+	}
+	var pageRes []string
+	for _, child := range root.node.children {
+		if child.matchesOFD("PageRes") && len(child.children) == 0 {
+			if loc := strings.TrimSpace(editorImportText(data, child)); loc != "" {
+				pageRes = append(pageRes, loc)
+			}
+		}
+	}
+	var tplResources []*parsedRes
+	if len(pageRes) != 0 {
+		tplResources, err = reader.collectPageResourcesContext(ctx, tplPath, &PageContent{PageRes: pageRes})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	root.pageScope = tplResources
+	root.parent, root.visible, root.boundaryInCTM = IdentityMatrix(), true, true
+	restore := renderer.bindParsedResources(tplResources)
+	defer restore()
+	ordered, err := e.collectTemplateMembers(ctx, reader, root, renderer, seen)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(root.subTemplates) != 0 {
+		root.orderedChildren = ordered
+	}
+	return root, ordered, nil
+}
+
+// collectTemplateMembers 按背景、正文、前景顺序展开模板页嵌套子模板与全部图层页块内的直接图元
+// 入参: ctx 取消Context, reader 包阅读器, root 模板根节点, renderer 模板度量器, seen 已访问模板键值集合
+// 返回: []*editorCompositeNode 按绘制顺序排列的全部成员, error 解析或结构错误
+func (e *Editor) collectTemplateMembers(ctx context.Context, reader *Reader, root *editorCompositeNode, renderer *Renderer, seen map[string]bool) ([]*editorCompositeNode, error) {
+	content := root.node.child("Content")
+	var ordered []*editorCompositeNode
 	var collect func(*editorXML, *DrawParam, []string) error
 	collect = func(container *editorXML, defaults *DrawParam, drawParams []string) error {
 		for _, child := range container.children {
@@ -1317,15 +1564,45 @@ func (e *Editor) collectTemplateMembers(root *editorCompositeNode, renderer *Ren
 					return err
 				}
 				item.pageID = root.pageID
+				item.templateID = root.templateID
+				item.pageScope = root.pageScope
 				item.parent, item.boundaryInCTM, item.defaults, item.visible, item.span = IdentityMatrix(), true, defaults, true, child
 				item.drawParams = drawParams
 				item.owner = root
 				root.children = append(root.children, item)
+				ordered = append(ordered, item)
 			}
 		}
 		return nil
 	}
 	for order := range 3 {
+		for _, child := range root.node.children {
+			if !child.matchesOFD("Template") {
+				continue
+			}
+			refID := child.attr("TemplateID")
+			if refID == "" {
+				continue
+			}
+			if renderer.templateOrder(Template{TemplateID: refID, ZOrder: child.attr("ZOrder")}) != order {
+				continue
+			}
+			if seen[templateStateKey(refID)] {
+				continue
+			}
+			subRoot, subMembers, subErr := e.loadTemplateCompositeNode(ctx, reader, renderer, refID, seen)
+			if subErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			root.subTemplates = append(root.subTemplates, subRoot)
+			ordered = append(ordered, subMembers...)
+		}
+		if content == nil {
+			continue
+		}
 		for _, layer := range content.children {
 			if !layer.matchesOFD("Layer") || layerOrder(layer.attr("Type")) != order {
 				continue
@@ -1337,7 +1614,7 @@ func (e *Editor) collectTemplateMembers(root *editorCompositeNode, renderer *Ren
 				drawParams = []string{dp}
 			}
 			if err := collect(layer, defaults, drawParams); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
@@ -1356,7 +1633,187 @@ func (e *Editor) collectTemplateMembers(root *editorCompositeNode, renderer *Ren
 		}
 	}
 	root.expanded = true
-	return nil
+	return ordered, nil
+}
+
+// writeTemplateTree 递归写回模板页及发生改动的嵌套子模板，合并菱形重复展开副本并在单次事务提交全部变更
+// 入参: page 页面索引, root 模板根节点
+// 返回: bool 是否有模板发生实际变更, error 合并、写回或提交错误
+func (e *Editor) writeTemplateTree(page int, root *editorCompositeNode) (bool, error) {
+	if len(root.subTemplates) == 0 {
+		restore := e.bindCompositeNodeScope(nil, root)
+		defer restore()
+		if err := e.ensureTemplateNodeIDs(root); err != nil {
+			return false, err
+		}
+		data, changed, err := e.writeCompositeNode(root)
+		if err != nil || !changed {
+			return false, err
+		}
+		if err := e.remapTemplateStructureObjects(page, root.pageID, root.remaps, func() error {
+			return e.writeTemplateScope(page, root.pageID, data, root.states)
+		}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	groups := make(map[string][]*editorCompositeNode)
+	var order []string
+	var walk func(*editorCompositeNode)
+	walk = func(node *editorCompositeNode) {
+		for _, sub := range node.subTemplates {
+			walk(sub)
+		}
+		if !templateNodeSelfDirty(node) {
+			return
+		}
+		key := templateStateKey(node.pageID)
+		if len(groups[key]) == 0 {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], node)
+	}
+	walk(root)
+	if len(order) == 0 {
+		return false, nil
+	}
+	type dirtyTemplate struct {
+		node *editorCompositeNode
+		data []byte
+	}
+	var dirty []dirtyTemplate
+	for _, key := range order {
+		node, data, changed, err := e.writeTemplateCopies(groups[key])
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			dirty = append(dirty, dirtyTemplate{node: node, data: data})
+		}
+	}
+	if len(dirty) == 0 {
+		return false, nil
+	}
+	if err := e.Transaction(func(editor *Editor) error {
+		for _, item := range dirty {
+			node, data := item.node, item.data
+			if err := editor.remapTemplateStructureObjects(page, node.pageID, node.remaps, func() error {
+				return editor.writeTemplateScope(page, node.pageID, data, node.states)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// writeTemplateCopies 将同一物理模板的一个或多个脏副本合并为单一无冲突模板XML与状态映射
+// 入参: nodes 同物理模板的脏副本列表
+// 返回: *editorCompositeNode 合并后的代表节点, []byte 新模板XML, bool 是否发生实际变更, error 冲突或编码错误
+func (e *Editor) writeTemplateCopies(nodes []*editorCompositeNode) (*editorCompositeNode, []byte, bool, error) {
+	base := nodes[0]
+	restore := e.bindCompositeNodeScope(nil, base)
+	defer restore()
+	if len(nodes) == 1 {
+		if err := e.ensureTemplateNodeIDs(base); err != nil {
+			return nil, nil, false, err
+		}
+		data, changed, err := e.writeCompositeNode(base)
+		return base, data, changed, err
+	}
+	for _, copyNode := range nodes[1:] {
+		if !bytes.Equal(copyNode.data, base.data) || len(copyNode.children) != len(base.children) {
+			return nil, nil, false, fmt.Errorf("conflicting edits to duplicated template %q", base.pageID)
+		}
+		if copyNode.changed {
+			base.changed = true
+		}
+		for ci, child := range copyNode.children {
+			if !compositeNodeDirty(child) {
+				continue
+			}
+			if !compositeNodeDirty(base.children[ci]) {
+				base.children[ci] = child
+				continue
+			}
+			if !compositeNodesEquivalent(base.children[ci], child) {
+				return nil, nil, false, fmt.Errorf("conflicting edits to duplicated template %q", base.pageID)
+			}
+		}
+		base.remaps = append(base.remaps, copyNode.remaps...)
+	}
+	if err := e.ensureTemplateNodeIDs(base); err != nil {
+		return nil, nil, false, err
+	}
+	var rawPatches []editorXMLPatch
+	for _, copyNode := range nodes {
+		rawPatches = append(rawPatches, copyNode.patches...)
+	}
+	var dirtyChildren []*editorCompositeNode
+	for _, child := range base.children {
+		childData, childChanged, err := e.writeCompositeNode(child)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if childChanged {
+			if child.span.parent != nil {
+				childData, err = editorXMLStripInheritedNamespaces(childData, child.span.parent)
+				if err != nil {
+					return nil, nil, false, err
+				}
+			}
+			rawPatches = append(rawPatches, editorXMLPatch{child.span.start, child.span.end, childData})
+			base.remaps = append(base.remaps, child.remaps...)
+			dirtyChildren = append(dirtyChildren, child)
+		}
+	}
+	mergedPatches, err := mergeTemplatePatches(rawPatches, len(base.data), base.pageID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	initial := base.inheritedStates
+	mergedStates := maps.Clone(initial)
+	if mergedStates == nil {
+		mergedStates = make(map[string]editorCompositeState)
+	}
+	deletedIDs := make(map[string]bool)
+	updatedStates := make(map[string]editorCompositeState)
+	for _, copyNode := range nodes {
+		for id := range initial {
+			if _, ok := copyNode.states[id]; !ok {
+				deletedIDs[id] = true
+			}
+		}
+		for id, st := range copyNode.states {
+			if orig, ok := initial[id]; !ok || !reflect.DeepEqual(orig, st) {
+				if prev, exists := updatedStates[id]; exists && !reflect.DeepEqual(prev, st) {
+					return nil, nil, false, fmt.Errorf("conflicting edits to duplicated template %q", base.pageID)
+				}
+				updatedStates[id] = st
+			}
+		}
+	}
+	for id := range updatedStates {
+		if deletedIDs[id] {
+			return nil, nil, false, fmt.Errorf("conflicting edits to duplicated template %q", base.pageID)
+		}
+	}
+	for id := range deletedIDs {
+		delete(mergedStates, id)
+	}
+	maps.Copy(mergedStates, updatedStates)
+	for _, child := range dirtyChildren {
+		removeCompositeStates(mergedStates, child.node)
+		maps.Copy(mergedStates, child.states)
+	}
+	statesChanged := (len(mergedStates) != 0 || len(initial) != 0) && !reflect.DeepEqual(mergedStates, initial)
+	changed := base.changed || len(mergedPatches) != 0 || statesChanged
+	data := editorPatchXML(base.data, mergedPatches)
+	base.states = mergedStates
+	return base, data, changed, nil
 }
 
 // ensureTemplateNodeIDs 为模板页内发生修改且缺少或重复标识的图元分配唯一标识，不改动未修改图元
@@ -1507,7 +1964,7 @@ func (e *Editor) writeTemplateScope(page int, templateID string, data []byte, st
 	})
 }
 
-// templateScopeKeys 收集模板操作涉及的全部标引作用域键值，含当前页、模板标识及所有绑定该模板的页面
+// templateScopeKeys 收集模板操作涉及的全部标引作用域键值，含当前页、自身与嵌套子模板及绑定该模板或其祖先模板的页面
 // 入参: page 页面索引, templateID 模板标识
 // 返回: []string 去重后的作用域键值列表, error 读取错误
 func (e *Editor) templateScopeKeys(page int, templateID string) ([]string, error) {
@@ -1523,12 +1980,82 @@ func (e *Editor) templateScopeKeys(page int, templateID string) ([]string, error
 		add(e.pages[page].ID)
 	}
 	add(templateID)
+	targetKey := editorResourceID(templateID)
+	boundTargets := make(map[string]bool)
+	if targetKey != "" {
+		boundTargets[targetKey] = true
+	}
+	if e.source != nil && targetKey != "" {
+		ctx := context.Background()
+		var reader *Reader
+		cleanup := func() {}
+		if e.canReuseSourceReader() {
+			reader = e.source.reader
+		} else {
+			var err error
+			reader, err = e.readerContext(ctx, nil)
+			if err != nil {
+				return nil, err
+			}
+			cleanup = func() { _ = reader.Close() }
+		}
+		doc, err := reader.docContext(ctx)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		if len(doc.CommonData.TemplatePage) != 0 {
+			childrenOf := make(map[string][]string, len(doc.CommonData.TemplatePage))
+			parentsOf := make(map[string][]string, len(doc.CommonData.TemplatePage))
+			for _, tpl := range doc.CommonData.TemplatePage {
+				parentKey := editorResourceID(tpl.ID)
+				if parentKey == "" {
+					continue
+				}
+				header, hErr := reader.readPageHeaderContext(ctx, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+				if hErr != nil {
+					continue
+				}
+				for _, sub := range header.Template {
+					if childKey := editorResourceID(sub.TemplateID); childKey != "" {
+						childrenOf[parentKey] = append(childrenOf[parentKey], childKey)
+						parentsOf[childKey] = append(parentsOf[childKey], parentKey)
+					}
+				}
+			}
+			downVisited := map[string]bool{targetKey: true}
+			downQueue := []string{targetKey}
+			for len(downQueue) != 0 {
+				cur := downQueue[0]
+				downQueue = downQueue[1:]
+				for _, childKey := range childrenOf[cur] {
+					if !downVisited[childKey] {
+						downVisited[childKey] = true
+						add(childKey)
+						downQueue = append(downQueue, childKey)
+					}
+				}
+			}
+			upQueue := []string{targetKey}
+			for len(upQueue) != 0 {
+				cur := upQueue[0]
+				upQueue = upQueue[1:]
+				for _, parentKey := range parentsOf[cur] {
+					if !boundTargets[parentKey] {
+						boundTargets[parentKey] = true
+						upQueue = append(upQueue, parentKey)
+					}
+				}
+			}
+		}
+		cleanup()
+	}
 	refs, err := e.TemplateReferences()
 	if err != nil {
 		return nil, err
 	}
 	for _, ref := range refs {
-		if sameResourceID(ref.Template.TemplateID, templateID) {
+		if key := editorResourceID(ref.Template.TemplateID); key != "" && boundTargets[key] {
 			add(ref.PageID)
 		}
 	}
@@ -1644,7 +2171,7 @@ func (e *Editor) cleanupCompositeRichTextMetadata(page int, path ObjectPath, ids
 			continue
 		}
 		tag := tags[tagIdx]
-		name := e.source.reader.ResPath(tag.FileLoc)
+		name := e.source.reader.resolvePackagePath(e.source.reader.ResPath(tag.FileLoc))
 		data, readErr := e.source.reader.readFileViewContext(ctx, name)
 		if readErr != nil {
 			return readErr

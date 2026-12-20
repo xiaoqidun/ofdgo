@@ -2017,8 +2017,9 @@ func (r *Renderer) loadTemplatePrecheckText(ctx context.Context, templateID stri
 		var b2Stack [512]byte
 		bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
 		buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
+		var subTpls []Template
 		var ok bool
-		buckets, _, ok = scanRawPageTextBuckets(raw, fold, false, false, buckets)
+		buckets, subTpls, ok = scanRawPageTextBuckets(raw, fold, true, false, buckets)
 		release()
 		defer func() {
 			if cap(buckets[1]) <= 256<<10 {
@@ -2026,7 +2027,7 @@ func (r *Renderer) loadTemplatePrecheckText(ctx context.Context, templateID stri
 				searchPrecheckBufPool.Put(bodyPtr)
 			}
 		}()
-		if !ok {
+		if !ok || len(subTpls) > 0 {
 			return searchTemplateEntry{ok: false}, 64, nil
 		}
 		total := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
@@ -2658,6 +2659,47 @@ func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent,
 		}
 		return true
 	}
+	var collectTemplate func(tplID string, tplPage *PageContent, seen map[string]bool) bool
+	collectTemplate = func(tplID string, tplPage *PageContent, seen map[string]bool) bool {
+		restoreTpl := r.bindParsedResources(tplPage.pageResources)
+		for tplOrder := range 3 {
+			if len(tplPage.Template) > 0 {
+				if seen == nil {
+					seen = map[string]bool{templateStateKey(tplID): true}
+				}
+				for _, subRef := range tplPage.Template {
+					if r.templateOrder(subRef) != tplOrder {
+						continue
+					}
+					subKey := templateStateKey(subRef.TemplateID)
+					if subKey == "" || seen[subKey] {
+						continue
+					}
+					subPage := r.loadTemplate(subRef.TemplateID)
+					if subPage == nil {
+						if ctx.Err() != nil {
+							restoreTpl()
+							return false
+						}
+						continue
+					}
+					seen[subKey] = true
+					ok := collectTemplate(subRef.TemplateID, subPage, seen)
+					delete(seen, subKey)
+					if !ok {
+						restoreTpl()
+						return false
+					}
+				}
+			}
+			if !collectLayers(tplPage.Content.Layer, tplOrder) {
+				restoreTpl()
+				return false
+			}
+		}
+		restoreTpl()
+		return true
+	}
 	for order := range 3 {
 		if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
 			break
@@ -2674,14 +2716,9 @@ func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent,
 					}
 					continue
 				}
-				restoreTpl := r.bindParsedResources(tplPage.pageResources)
-				for tplOrder := range 3 {
-					if !collectLayers(tplPage.Content.Layer, tplOrder) {
-						restoreTpl()
-						return false
-					}
+				if !collectTemplate(ref.TemplateID, tplPage, nil) {
+					return false
 				}
-				restoreTpl()
 			}
 		}
 		if !collectLayers(page.Content.Layer, order) {

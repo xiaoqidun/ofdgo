@@ -118,32 +118,35 @@ type richRangeEdit struct {
 	replacement string
 }
 
-// templateTextKey 唯一标识模板页内的成员文字对象，用于多页共享模板替换去重
+// templateTextKey 唯一标识模板页内（含嵌套复合对象内）的成员文字对象，用于多页共享模板替换去重
 type templateTextKey struct {
 	templateKey string
+	pathKey     string
 	index       int
 }
 
 // templateTextHit 表示在模板页内精确定位到的单处文字或富文本匹配
 type templateTextHit struct {
-	templateID  string
-	templateKey string
-	index       int
-	rich        bool
-	start       int
-	end         int
+	templateID     string
+	templateKey    string
+	parentChildren []int
+	index          int
+	rich           bool
+	start          int
+	end            int
 }
 
 // templateTextEditGroup 汇总同一模板成员在一次批量替换中的多处不重叠修改
 type templateTextEditGroup struct {
-	templateID  string
-	templateKey string
-	index       int
-	rich        bool
-	firstPage   int
-	edits       []richRangeEdit
-	seenRanges  map[[2]int]bool
-	pages       map[int]bool
+	templateID     string
+	templateKey    string
+	parentChildren []int
+	index          int
+	rich           bool
+	firstPage      int
+	edits          []richRangeEdit
+	seenRanges     map[[2]int]bool
+	pages          map[int]bool
 }
 
 // cachedTemplateRichMember 缓存模板内富文本复合对象的成员偏移表以加速批量查找
@@ -152,10 +155,12 @@ type cachedTemplateRichMember struct {
 	memberOffset map[string]int
 }
 
-// cachedTemplateMembers 缓存单个模板页的顶层成员列表及其富文本索引
+// cachedTemplateMembers 缓存单个模板页或嵌套复合容器的成员列表、富文本索引及子容器缓存
 type cachedTemplateMembers struct {
-	members []CompositeMember
-	rich    map[int]*cachedTemplateRichMember
+	members  []CompositeMember
+	rich     map[int]*cachedTemplateRichMember
+	notRich  map[int]bool
+	children map[int]*cachedTemplateMembers
 }
 
 // pageTableTextHit 记录表格复合对象内部单个文本成员所属主单元格与码点偏移
@@ -577,6 +582,23 @@ func matchBoxesOverlapObject(boxes []Box, pageBox, objBox Box) bool {
 		}
 	}
 	return false
+}
+
+// templateChildrenPathKey 将模板内嵌套复合子路径序号格式化为唯一去重键
+// 入参: children 嵌套子路径序号列表
+// 返回: string 规范化路径键
+func templateChildrenPathKey(children []int) string {
+	if len(children) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, idx := range children {
+		if i > 0 {
+			b.WriteByte('/')
+		}
+		b.WriteString(strconv.Itoa(idx))
+	}
+	return b.String()
 }
 
 // newPageTableMatchCache 创建单页表格定位缓存
@@ -1343,17 +1365,19 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				}
 				if !e.isTopLevelTextMatch(page, pageBox, m, options.Search.CaseSensitive) {
 					if hit, ok := e.locateTemplateTextMatch(page, pageBox, m, options.Search.CaseSensitive, tplCache); ok {
-						key := templateTextKey{templateKey: hit.templateKey, index: hit.index}
+						pathKey := templateChildrenPathKey(hit.parentChildren)
+						key := templateTextKey{templateKey: hit.templateKey, pathKey: pathKey, index: hit.index}
 						group, exists := tplGroups[key]
 						if !exists {
 							group = &templateTextEditGroup{
-								templateID:  hit.templateID,
-								templateKey: hit.templateKey,
-								index:       hit.index,
-								rich:        hit.rich,
-								firstPage:   page,
-								seenRanges:  make(map[[2]int]bool),
-								pages:       make(map[int]bool),
+								templateID:     hit.templateID,
+								templateKey:    hit.templateKey,
+								parentChildren: slices.Clone(hit.parentChildren),
+								index:          hit.index,
+								rich:           hit.rich,
+								firstPage:      page,
+								seenRanges:     make(map[[2]int]bool),
+								pages:          make(map[int]bool),
 							}
 							tplGroups[key] = group
 							tplOrder = append(tplOrder, key)
@@ -1513,11 +1537,12 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 		}
 		if len(tplOrder) > 0 {
 			type pendingTemplateDelete struct {
-				templateID string
-				firstPage  int
-				indexes    []int
-				applied    int
-				pages      map[int]bool
+				templateID     string
+				parentChildren []int
+				firstPage      int
+				indexes        []int
+				applied        int
+				pages          map[int]bool
 			}
 			deleteMap := make(map[string]*pendingTemplateDelete)
 			deleteOrder := make([]string, 0)
@@ -1536,13 +1561,14 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				if fErr != nil {
 					return fErr
 				}
-				tplPath := ObjectPath{Template: group.templateID}
+				tplPath := ObjectPath{Template: group.templateID, Children: group.parentChildren}
 				members, memErr := e.CompositeObjectsAt(group.firstPage, tplPath, []int{group.index})
 				if memErr != nil || len(members) == 0 {
 					result.Skipped += len(group.edits)
 					continue
 				}
 				member := members[0]
+				delKey := group.templateKey + "|" + key.pathKey
 				if group.rich {
 					rich, _, _, richErr := e.CompositeRichText(group.firstPage, member)
 					if richErr != nil {
@@ -1565,11 +1591,11 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 						continue
 					}
 					if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
-						del, exists := deleteMap[group.templateKey]
+						del, exists := deleteMap[delKey]
 						if !exists {
-							del = &pendingTemplateDelete{templateID: group.templateID, firstPage: group.firstPage, pages: make(map[int]bool)}
-							deleteMap[group.templateKey] = del
-							deleteOrder = append(deleteOrder, group.templateKey)
+							del = &pendingTemplateDelete{templateID: group.templateID, parentChildren: slices.Clone(group.parentChildren), firstPage: group.firstPage, pages: make(map[int]bool)}
+							deleteMap[delKey] = del
+							deleteOrder = append(deleteOrder, delKey)
 						}
 						del.indexes = append(del.indexes, group.index)
 						del.applied += applied
@@ -1620,11 +1646,11 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				}
 				nextText := string(runes)
 				if strings.ReplaceAll(nextText, "\n", "") == "" {
-					del, exists := deleteMap[group.templateKey]
+					del, exists := deleteMap[delKey]
 					if !exists {
-						del = &pendingTemplateDelete{templateID: group.templateID, firstPage: group.firstPage, pages: make(map[int]bool)}
-						deleteMap[group.templateKey] = del
-						deleteOrder = append(deleteOrder, group.templateKey)
+						del = &pendingTemplateDelete{templateID: group.templateID, parentChildren: slices.Clone(group.parentChildren), firstPage: group.firstPage, pages: make(map[int]bool)}
+						deleteMap[delKey] = del
+						deleteOrder = append(deleteOrder, delKey)
 					}
 					del.indexes = append(del.indexes, group.index)
 					del.applied += applied
@@ -1647,9 +1673,12 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 					replacedPageSet[p] = true
 				}
 			}
-			for _, tplKey := range deleteOrder {
-				del := deleteMap[tplKey]
-				if err := e.DeleteCompositeObjects(del.firstPage, ObjectPath{Template: del.templateID}, del.indexes); err != nil {
+			slices.SortStableFunc(deleteOrder, func(a, b string) int {
+				return cmp.Compare(len(deleteMap[b].parentChildren), len(deleteMap[a].parentChildren))
+			})
+			for _, delKey := range deleteOrder {
+				del := deleteMap[delKey]
+				if err := e.DeleteCompositeObjects(del.firstPage, ObjectPath{Template: del.templateID, Children: del.parentChildren}, del.indexes); err != nil {
 					result.Skipped += del.applied
 					continue
 				}
@@ -2227,7 +2256,7 @@ func (e *Editor) isTopLevelTextMatch(page int, pageBox Box, match TextMatch, cas
 	return true
 }
 
-// locateTemplateTextMatch 在页面绑定的模板页中精确定位搜索命中对应的普通文字或富文本成员
+// locateTemplateTextMatch 在页面绑定的模板页（含嵌套子模板与嵌套复合对象）中精确定位搜索命中对应的普通文字或富文本成员
 // 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写, cache 可选跨页模板成员缓存
 // 返回: templateTextHit 模板命中位置, bool 是否定位成功
 func (e *Editor) locateTemplateTextMatch(page int, pageBox Box, match TextMatch, caseSensitive bool, cache map[string]*cachedTemplateMembers) (templateTextHit, bool) {
@@ -2264,56 +2293,76 @@ func (e *Editor) locateTemplateTextMatch(page int, pageBox Box, match TextMatch,
 				cache[tplKey] = entry
 			}
 		}
-		for idx, m := range entry.members {
-			if !matchBoxesOverlapObject(match.Boxes, pageBox, m.Bounds) {
+		if hit, ok := e.locateTemplateTextMatchInEntry(page, pageBox, tplID, tplKey, nil, entry, match, parts, caseSensitive); ok {
+			return hit, true
+		}
+	}
+	return templateTextHit{}, false
+}
+
+// locateTemplateTextMatchInEntry 在单个模板或嵌套复合容器成员列表中递归精确定位搜索命中
+// 入参: page 页面索引, pageBox 页面物理边界, tplID 模板标识, tplKey 规范化模板键, parentChildren 当前嵌套子路径, entry 成员缓存, match 搜索命中项, parts 命中片段列表, caseSensitive 是否区分大小写
+// 返回: templateTextHit 模板命中位置, bool 是否定位成功
+func (e *Editor) locateTemplateTextMatchInEntry(page int, pageBox Box, tplID, tplKey string, parentChildren []int, entry *cachedTemplateMembers, match TextMatch, parts []TextMatchPart, caseSensitive bool) (templateTextHit, bool) {
+	if entry == nil {
+		return templateTextHit{}, false
+	}
+	for idx, m := range entry.members {
+		if m.Bounds.W > 0 && m.Bounds.H > 0 && !matchBoxesOverlapObject(match.Boxes, pageBox, m.Bounds) {
+			continue
+		}
+		if m.Object.Type == "TextObject" && m.Object.TextObject != nil && len(parts) == 1 {
+			part := parts[0]
+			if m.Object.TextObject.ID != part.ID {
 				continue
 			}
-			if m.Object.Type == "TextObject" && m.Object.TextObject != nil && len(parts) == 1 {
-				part := parts[0]
-				if m.Object.TextObject.ID != part.ID {
-					continue
-				}
-				runes := []rune(m.Object.TextObject.Text())
-				if part.Start < 0 || part.End < part.Start || part.End > len(runes) {
-					continue
-				}
-				slice := string(runes[part.Start:part.End])
-				if caseSensitive && slice != match.Text || !caseSensitive && !strings.EqualFold(slice, match.Text) {
-					continue
-				}
-				return templateTextHit{templateID: tplID, templateKey: tplKey, index: idx, start: part.Start, end: part.End}, true
+			runes := []rune(m.Object.TextObject.Text())
+			if part.Start < 0 || part.End < part.Start || part.End > len(runes) {
+				continue
 			}
-			if m.Object.Type == "CompositeObject" && m.Object.CompositeObject != nil {
-				var richEntry *cachedTemplateRichMember
-				if entry.rich != nil {
-					richEntry = entry.rich[idx]
+			slice := string(runes[part.Start:part.End])
+			if caseSensitive && slice != match.Text || !caseSensitive && !strings.EqualFold(slice, match.Text) {
+				continue
+			}
+			return templateTextHit{templateID: tplID, templateKey: tplKey, parentChildren: slices.Clone(parentChildren), index: idx, start: part.Start, end: part.End}, true
+		}
+		if m.Object.Type == "CompositeObject" && m.Object.CompositeObject != nil {
+			childPath := append(slices.Clone(parentChildren), idx)
+			var richEntry *cachedTemplateRichMember
+			if entry.rich != nil {
+				richEntry = entry.rich[idx]
+			}
+			if richEntry == nil && (entry.notRich == nil || !entry.notRich[idx]) {
+				rich, _, _, richErr := e.CompositeRichText(page, m)
+				if richErr == nil {
+					subMembers, subErr := e.CompositeObjects(page, ObjectPath{Template: tplID, Children: childPath})
+					if subErr == nil && len(subMembers) > 0 {
+						offsets := make(map[string]int, len(subMembers))
+						cum := 0
+						for _, sub := range subMembers {
+							if sub.Object.Type == "TextObject" && sub.Object.TextObject != nil {
+								mid := sub.Object.TextObject.ID
+								if _, exists := offsets[mid]; !exists {
+									offsets[mid] = cum
+								}
+								cum += utf8.RuneCountInString(sub.Object.TextObject.Text())
+							}
+						}
+						richEntry = &cachedTemplateRichMember{rich: rich, memberOffset: offsets}
+						if entry.rich == nil {
+							entry.rich = make(map[int]*cachedTemplateRichMember)
+						}
+						entry.rich[idx] = richEntry
+					}
 				}
 				if richEntry == nil {
-					rich, _, _, richErr := e.CompositeRichText(page, m)
-					if richErr != nil {
-						continue
+					if entry.notRich == nil {
+						entry.notRich = make(map[int]bool)
 					}
-					subMembers, subErr := e.CompositeObjects(page, ObjectPath{Template: tplID, Children: []int{idx}})
-					if subErr != nil || len(subMembers) == 0 {
-						continue
-					}
-					offsets := make(map[string]int, len(subMembers))
-					cum := 0
-					for _, sub := range subMembers {
-						if sub.Object.Type == "TextObject" && sub.Object.TextObject != nil {
-							mid := sub.Object.TextObject.ID
-							if _, exists := offsets[mid]; !exists {
-								offsets[mid] = cum
-							}
-							cum += utf8.RuneCountInString(sub.Object.TextObject.Text())
-						}
-					}
-					richEntry = &cachedTemplateRichMember{rich: rich, memberOffset: offsets}
-					if entry.rich == nil {
-						entry.rich = make(map[int]*cachedTemplateRichMember)
-					}
-					entry.rich[idx] = richEntry
+					entry.notRich[idx] = true
 				}
+			}
+			if richEntry != nil {
 				belongs := true
 				for _, part := range parts {
 					if _, exists := richEntry.memberOffset[part.ID]; !exists {
@@ -2321,13 +2370,34 @@ func (e *Editor) locateTemplateTextMatch(page int, pageBox Box, match TextMatch,
 						break
 					}
 				}
-				if !belongs {
-					continue
+				if belongs {
+					targetApprox := richEntry.memberOffset[parts[0].ID] + parts[0].Start
+					if s, endPos, matched := matchRichTextRange(richEntry.rich, match, targetApprox, caseSensitive); matched {
+						return templateTextHit{templateID: tplID, templateKey: tplKey, parentChildren: slices.Clone(parentChildren), index: idx, rich: true, start: s, end: endPos}, true
+					}
 				}
-				targetApprox := richEntry.memberOffset[parts[0].ID] + parts[0].Start
-				if s, endPos, matched := matchRichTextRange(richEntry.rich, match, targetApprox, caseSensitive); matched {
-					return templateTextHit{templateID: tplID, templateKey: tplKey, index: idx, rich: true, start: s, end: endPos}, true
+				continue
+			}
+			if len(childPath) > 16 {
+				continue
+			}
+			var subEntry *cachedTemplateMembers
+			if entry.children != nil {
+				subEntry = entry.children[idx]
+			}
+			if subEntry == nil {
+				subMembers, subErr := e.CompositeObjects(page, ObjectPath{Template: tplID, Children: childPath})
+				subEntry = &cachedTemplateMembers{}
+				if subErr == nil {
+					subEntry.members = subMembers
 				}
+				if entry.children == nil {
+					entry.children = make(map[int]*cachedTemplateMembers)
+				}
+				entry.children[idx] = subEntry
+			}
+			if hit, ok := e.locateTemplateTextMatchInEntry(page, pageBox, tplID, tplKey, childPath, subEntry, match, parts, caseSensitive); ok {
+				return hit, true
 			}
 		}
 	}
@@ -2358,7 +2428,7 @@ func (e *Editor) updateTemplateTextValue(page int, tplPath ObjectPath, index int
 // 入参: page 页面索引, hit 模板命中位置, replacement 替换文本, fontID 可选字体标识, reflow 是否允许重排
 // 返回: error 编辑错误
 func (e *Editor) applyTemplateTextMatch(page int, hit templateTextHit, replacement, fontID string, reflow bool) error {
-	tplPath := ObjectPath{Template: hit.templateID}
+	tplPath := ObjectPath{Template: hit.templateID, Children: hit.parentChildren}
 	members, err := e.CompositeObjectsAt(page, tplPath, []int{hit.index})
 	if err != nil || len(members) == 0 {
 		return err

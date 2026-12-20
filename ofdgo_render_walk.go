@@ -607,23 +607,58 @@ func (r *Renderer) walkTemplatePage(templateID string, template *PageContent, of
 			defer suppressor.endSuppressObjects()
 		}
 	}
-	if hook, ok := visitor.(pageWalkTemplateRenderer); ok {
-		handled, err := hook.renderTemplatePage(template, offsetX, offsetY, pageOrigin)
-		if handled || err != nil {
-			return err
+	if len(template.Template) == 0 {
+		if hook, ok := visitor.(pageWalkTemplateRenderer); ok {
+			handled, err := hook.renderTemplatePage(template, offsetX, offsetY, pageOrigin)
+			if handled || err != nil {
+				return err
+			}
 		}
 	}
-	restoreTpl := r.bindParsedResources(template.pageResources)
-	defer restoreTpl()
 	prevTpl := r.renderingTemplate
 	r.renderingTemplate = true
 	defer func() { r.renderingTemplate = prevTpl }()
-	for templateOrder := range 3 {
-		if err := r.walkLayers(template.Content.Layer, templateOrder, pageOrigin, visitor); err != nil {
-			return err
+	var walkTree func(tplID string, tpl *PageContent, seen map[string]bool) error
+	walkTree = func(tplID string, tpl *PageContent, seen map[string]bool) error {
+		restoreTpl := r.bindParsedResources(tpl.pageResources)
+		defer restoreTpl()
+		for templateOrder := range 3 {
+			if r.reader != nil && r.reader.doc != nil && len(tpl.Template) > 0 {
+				if seen == nil {
+					seen = map[string]bool{templateStateKey(tplID): true}
+				}
+				for _, ref := range tpl.Template {
+					if r.templateOrder(ref) != templateOrder {
+						continue
+					}
+					subKey := templateStateKey(ref.TemplateID)
+					if subKey == "" || seen[subKey] {
+						continue
+					}
+					subTpl := r.loadTemplate(ref.TemplateID)
+					if subTpl == nil {
+						if r.pageContext != nil {
+							if err := r.pageContext.Err(); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					seen[subKey] = true
+					err := walkTree(ref.TemplateID, subTpl, seen)
+					delete(seen, subKey)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if err := r.walkLayers(tpl.Content.Layer, templateOrder, pageOrigin, visitor); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	return nil
+	return walkTree(templateID, template, nil)
 }
 
 // walkAnnotation 访问独立注解外观并保持分组、定位与外观边界裁剪

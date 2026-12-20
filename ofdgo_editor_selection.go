@@ -47,10 +47,17 @@ type TextFontChange struct {
 	To   TextFontStyle `json:"to"`
 }
 
-// editorSelectionPart 保存按绘制顺序排列的顶层或内部对象快照
+// editorSelectionPart 保存按绘制顺序排列的顶层、内部对象或签章外观快照
 type editorSelectionPart struct {
 	objects   []GraphicObject
 	composite *CompositeSelection
+	stamp     *editorStampImage
+}
+
+// editorStampImage 保存签章渲染后的高清透明PNG及页面显示范围，供粘贴与独立导出使用
+type editorStampImage struct {
+	data []byte
+	box  Box
 }
 
 // editorTargetGroup 保存同一父路径的直接成员，结构操作按逆序处理父路径
@@ -383,7 +390,13 @@ func (e *Editor) PasteSelection(page int, selection *ObjectSelection, dx, dy flo
 				return err
 			}
 			var ids []string
-			if part.composite != nil {
+			if part.stamp != nil {
+				var id string
+				id, err = edit.pasteStampImage(page, part.stamp, dx, dy)
+				if err == nil {
+					ids = []string{id}
+				}
+			} else if part.composite != nil {
 				ids, err = edit.PasteCompositeSelection(page, part.composite, dx, dy)
 			} else {
 				ids, err = edit.CopyObjects(page, part.objects, dx, dy)
@@ -417,7 +430,9 @@ func (e *Editor) PasteSelectionToComposite(page int, path ObjectPath, selection 
 				return err
 			}
 			var next []int
-			if part.composite != nil {
+			if part.stamp != nil {
+				next, err = edit.pasteStampImageToComposite(page, path, part.stamp, dx, dy)
+			} else if part.composite != nil {
 				next, err = edit.PasteCompositeObjects(page, path, part.composite, dx, dy)
 			} else {
 				next, err = edit.CopyObjectsToComposite(page, path, part.objects, dx, dy)
@@ -429,66 +444,61 @@ func (e *Editor) PasteSelectionToComposite(page int, path ObjectPath, selection 
 	return indexes, err
 }
 
-// CaptureTargets 捕获跨容器选区，内部快照保留源变换与裁剪，源删除不影响粘贴
+// CaptureTargets 捕获跨容器选区，内部快照保留源变换与裁剪，签章渲染为高清透明PNG，源删除不影响粘贴
 // 入参: page 页面索引, paths 完整对象路径
 // 返回: *ObjectSelection 独立快照, error 路径或资源错误
 func (e *Editor) CaptureTargets(page int, paths []ObjectPath) (*ObjectSelection, error) {
-	objects, annotations, groups, err := editorTargetGroups(paths)
+	return e.captureTargetsContext(context.Background(), page, paths)
+}
+
+// CopyTargets 原子复制跨容器选区并平移，支持正文、注解、组合或模板成员与签章混选，一次撤销恢复全部
+// 入参: page 页面索引, paths 完整对象路径, dx 横向位移，单位为毫米, dy 纵向位移，单位为毫米
+// 返回: []string 新选中画布标识, error 路径、偏移或编辑错误
+func (e *Editor) CopyTargets(page int, paths []ObjectPath, dx, dy float64) ([]string, error) {
+	if !finite(dx) || !finite(dy) {
+		return nil, fmt.Errorf("invalid copy offset")
+	}
+	if page < 0 || page >= len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", page)
+	}
+	regular, signatures, err := splitSignatureTargets(paths)
 	if err != nil {
 		return nil, err
 	}
-	if len(groups) == 0 {
-		return e.CaptureSelection(page, objects, annotations)
+	if len(paths) == 0 {
+		return []string{}, nil
 	}
-	selection, err := e.CaptureSelection(page, nil, annotations)
-	if err != nil {
-		return nil, err
-	}
-	content, err := e.page(page)
-	if err != nil {
-		return nil, err
-	}
-	positions := e.objectPositions(content)
-	paths = slices.Clone(paths)
-	slices.SortStableFunc(paths, func(a, b ObjectPath) int {
-		if a.ID != b.ID {
-			if a.ID == "" {
-				return 1
+	var selected []string
+	err = e.Transaction(func(edit *Editor) error {
+		if len(regular) != 0 {
+			selection, err := edit.CaptureTargets(page, regular)
+			if err != nil {
+				return err
 			}
-			if b.ID == "" {
-				return -1
+			objects, annotations, err := edit.PasteSelection(page, selection, dx, dy)
+			if err != nil {
+				return err
 			}
-			return compareEditorPosition(positions[a.ID], positions[b.ID])
+			selected = append(selected, objects...)
+			for _, id := range annotations {
+				selected = append(selected, "annotation:"+id)
+			}
 		}
-		if a.Template != b.Template {
-			return cmp.Compare(a.Template, b.Template)
+		if len(signatures) != 0 {
+			copied, err := edit.copySignatureStampPaths(context.Background(), page, signatures, page, dx, dy)
+			if err != nil {
+				return err
+			}
+			for _, path := range copied {
+				selected = append(selected, Stamp{SignatureID: path.Signature, ID: path.ID}.ObjectID())
+			}
 		}
-		if a.Annotation != b.Annotation {
-			return cmp.Compare(a.Annotation, b.Annotation)
-		}
-		return slices.Compare(a.Children, b.Children)
+		return nil
 	})
-	for _, path := range paths {
-		if len(path.Children) == 0 {
-			if path.Annotation != "" {
-				continue
-			}
-			items, err := e.Objects(page, []string{path.ID})
-			if err != nil {
-				return nil, err
-			}
-			selection.parts = append(selection.parts, editorSelectionPart{objects: items})
-		} else {
-			index := path.Children[len(path.Children)-1]
-			path.Children = path.Children[:len(path.Children)-1]
-			composite, err := e.CaptureCompositeObjects(page, path, []int{index})
-			if err != nil {
-				return nil, err
-			}
-			selection.parts = append(selection.parts, editorSelectionPart{composite: composite})
-		}
+	if err != nil {
+		return nil, err
 	}
-	return selection, nil
+	return selected, nil
 }
 
 // TransformTargets 按页面坐标原子变换跨容器选区，保留组合结构
@@ -689,17 +699,21 @@ func (e *Editor) ResizeTargets(page int, paths []ObjectPath, box Box) error {
 	return e.TransformTargets(page, paths, Matrix{a: sx, d: sy, e: box.X - bounds.X*sx, f: box.Y - bounds.Y*sy})
 }
 
-// DistributionAxes 获取选区可保持位置顺序的等间距分布方向，不修改文档或历史
+// DistributionAxes 获取选区可保持位置顺序的等间距分布方向，支持签章混选，不修改文档或历史
 // 入参: page 页面索引, paths 按绘制顺序排列的完整路径
 // 返回: []string 可用的horizontal和vertical方向, error 路径或度量错误
 func (e *Editor) DistributionAxes(page int, paths []ObjectPath) ([]string, error) {
-	objects, annotations, groups, err := editorTargetGroups(paths)
+	regular, signatures, err := splitSignatureTargets(paths)
+	if err != nil {
+		return nil, err
+	}
+	objects, annotations, groups, err := editorTargetGroups(regular)
 	if err != nil {
 		return nil, err
 	}
 	var boxes []Box
 	var positions []editorObjectPosition
-	if len(groups) == 0 {
+	if len(groups) == 0 && len(signatures) == 0 {
 		boxes, positions, _, err = e.selectionGeometry(page, objects, annotations)
 	} else {
 		boxes, _, _, err = e.targetGeometry(page, paths)
@@ -723,15 +737,19 @@ func (e *Editor) DistributionAxes(page int, paths []ObjectPath) ([]string, error
 	return axes, nil
 }
 
-// ArrangeTargets 对齐或等距分布跨容器选区，单选对齐页面
+// ArrangeTargets 对齐或等距分布跨容器选区，支持签章参与计算与平移，单选对齐页面
 // 入参: page 页面索引, paths 按绘制顺序排列的完整路径, distribute 是否分布, direction 对齐方向或分布轴
 // 返回: error 路径、方向或编辑错误
 func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, direction string) error {
-	objects, annotations, groups, err := editorTargetGroups(paths)
+	regular, signatures, err := splitSignatureTargets(paths)
 	if err != nil {
 		return err
 	}
-	if len(groups) == 0 {
+	objects, annotations, groups, err := editorTargetGroups(regular)
+	if err != nil {
+		return err
+	}
+	if len(groups) == 0 && len(signatures) == 0 {
 		if distribute {
 			return e.DistributeSelection(page, objects, annotations, direction)
 		}
@@ -741,7 +759,7 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 		return fmt.Errorf("invalid arrangement direction %q", direction)
 	}
 	boxes, _, target, err := e.targetGeometry(page, paths)
-	if err != nil {
+	if err != nil || len(boxes) == 0 {
 		return err
 	}
 	matrices := make([]Matrix, len(paths))
@@ -770,6 +788,8 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 		var topAnnotations []string
 		var topObjectMatrices []Matrix
 		var topAnnotMatrices []Matrix
+		var sigPaths []ObjectPath
+		var sigMatrices []Matrix
 		type memberBatch struct {
 			parent   ObjectPath
 			indexes  []int
@@ -781,6 +801,11 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 				continue
 			}
 			p := paths[i]
+			if p.Signature != "" {
+				sigPaths = append(sigPaths, p)
+				sigMatrices = append(sigMatrices, matrix)
+				continue
+			}
 			if len(p.Children) == 0 {
 				if p.Annotation != "" {
 					topAnnotations = append(topAnnotations, p.Annotation)
@@ -818,6 +843,9 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 			if err := edit.transformSelection(page, topObjects, topAnnotations, topMatrices); err != nil {
 				return err
 			}
+		}
+		if len(sigPaths) != 0 {
+			return edit.transformSignatureStamps(context.Background(), page, sigPaths, sigMatrices)
 		}
 		return nil
 	})
@@ -983,7 +1011,7 @@ func (e *Editor) LayoutTargetsText(page int, paths []ObjectPath, patch RichTextP
 
 // PrepareTargets 将选区及其关联资源复制为独立单页编辑器，来源关闭后仍可使用
 // 不修改来源、历史或组合结构，加密来源须显式允许明文导出
-// 不包含页面模板和签名，指向其他页面的跳转随单页导出移除
+// 不包含页面模板，签章外观以高清透明图片纳入选区，指向其他页面的跳转随单页导出移除
 // 入参: ctx 取消上下文, page 来源页, paths 完整对象路径, allowDecrypted 允许明文导出
 // 返回: *Editor 独立选区，可直接导出或继续编辑, error 路径或资源错误
 func (e *Editor) PrepareTargets(ctx context.Context, page int, paths []ObjectPath, allowDecrypted bool) (*Editor, error) {
@@ -1006,7 +1034,7 @@ func (e *Editor) PrepareTargets(ctx context.Context, page int, paths []ObjectPat
 			snapshot.origins[id] = &copy
 		}
 	}
-	selection, err := snapshot.CaptureTargets(page, paths)
+	selection, err := snapshot.captureTargetsContext(ctx, page, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -1370,4 +1398,125 @@ func (e *Editor) formatTargetsText(page int, paths []ObjectPath, patch TextForma
 		}
 		return nil
 	})
+}
+
+// captureTargetsContext 按取消Context捕获跨容器选区，签章以高清透明PNG形式纳入快照
+// 入参: ctx 取消Context, page 页面索引, paths 完整对象路径
+// 返回: *ObjectSelection 独立快照, error 路径、资源或取消错误
+func (e *Editor) captureTargetsContext(ctx context.Context, page int, paths []ObjectPath) (*ObjectSelection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	regular, signatures, err := splitSignatureTargets(paths)
+	if err != nil {
+		return nil, err
+	}
+	objects, annotations, groups, err := editorTargetGroups(regular)
+	if err != nil {
+		return nil, err
+	}
+	var selection *ObjectSelection
+	if len(groups) == 0 {
+		selection, err = e.CaptureSelection(page, objects, annotations)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		selection, err = e.CaptureSelection(page, nil, annotations)
+		if err != nil {
+			return nil, err
+		}
+		content, err := e.page(page)
+		if err != nil {
+			return nil, err
+		}
+		positions := e.objectPositions(content)
+		ordered := slices.Clone(regular)
+		slices.SortStableFunc(ordered, func(a, b ObjectPath) int {
+			if a.ID != b.ID {
+				if a.ID == "" {
+					return 1
+				}
+				if b.ID == "" {
+					return -1
+				}
+				return compareEditorPosition(positions[a.ID], positions[b.ID])
+			}
+			if a.Template != b.Template {
+				return cmp.Compare(a.Template, b.Template)
+			}
+			if a.Annotation != b.Annotation {
+				return cmp.Compare(a.Annotation, b.Annotation)
+			}
+			return slices.Compare(a.Children, b.Children)
+		})
+		for _, path := range ordered {
+			if len(path.Children) == 0 {
+				if path.Annotation != "" {
+					continue
+				}
+				items, err := e.Objects(page, []string{path.ID})
+				if err != nil {
+					return nil, err
+				}
+				selection.parts = append(selection.parts, editorSelectionPart{objects: items})
+			} else {
+				index := path.Children[len(path.Children)-1]
+				path.Children = path.Children[:len(path.Children)-1]
+				composite, err := e.CaptureCompositeObjects(page, path, []int{index})
+				if err != nil {
+					return nil, err
+				}
+				selection.parts = append(selection.parts, editorSelectionPart{composite: composite})
+			}
+		}
+	}
+	for _, sigPath := range signatures {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		stamp, err := e.signatureStampContext(ctx, page, sigPath)
+		if err != nil {
+			return nil, err
+		}
+		visible := stamp.Bounds()
+		if !signatureWriteBoxValid(visible) {
+			return nil, fmt.Errorf("signature appearance has no visible bounds")
+		}
+		pngData, err := e.renderStampPNG(ctx, stamp, 300)
+		if err != nil {
+			return nil, err
+		}
+		selection.parts = append(selection.parts, editorSelectionPart{stamp: &editorStampImage{data: pngData, box: visible}})
+	}
+	return selection, nil
+}
+
+// pasteStampImage 将已捕获的签章透明PNG作为普通ImageObject按偏移量粘贴至页面
+// 入参: page 目标页面索引, stamp 签章图像快照, dx 横向位移, dy 纵向位移
+// 返回: string 新ImageObject标识, error 参数或编辑错误
+func (e *Editor) pasteStampImage(page int, stamp *editorStampImage, dx, dy float64) (string, error) {
+	box := Box{X: stamp.box.X + dx, Y: stamp.box.Y + dy, W: stamp.box.W, H: stamp.box.H}
+	if err := validateCreationBox(box); err != nil {
+		return "", err
+	}
+	resID, err := e.AddImage(stamp.data)
+	if err != nil {
+		return "", err
+	}
+	return e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &ImageObject{Boundary: editorBoxString(box), ResourceID: resID}})
+}
+
+// pasteStampImageToComposite 将已捕获的签章透明PNG作为普通ImageObject粘贴至复合容器内
+// 入参: page 目标页面索引, path 父复合路径, stamp 签章图像快照, dx 横向位移, dy 纵向位移
+// 返回: []int 新成员序号, error 参数或编辑错误
+func (e *Editor) pasteStampImageToComposite(page int, path ObjectPath, stamp *editorStampImage, dx, dy float64) ([]int, error) {
+	resID, err := e.AddImage(stamp.data)
+	if err != nil {
+		return nil, err
+	}
+	return e.CopyObjectsToComposite(page, path, []GraphicObject{{Type: "ImageObject", ImageObject: &ImageObject{Boundary: editorBoxString(stamp.box), ResourceID: resID}}}, dx, dy)
 }

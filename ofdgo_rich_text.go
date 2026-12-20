@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -707,6 +708,18 @@ func (e *Editor) RichTextFonts(value RichText) (map[string][]byte, error) {
 		fonts[run.Format.Font] = data
 	}
 	return fonts, nil
+}
+
+// RichTextFontsAt 按指定页面与对象路径的局部资源作用域提取富文本实际引用的独立字体数据
+// 入参: page 页面索引, path 目标对象路径, value 富文本内容
+// 返回: map[string][]byte 字体标识及数据, error 路径或字体读取错误
+func (e *Editor) RichTextFontsAt(page int, path ObjectPath, value RichText) (map[string][]byte, error) {
+	restore, err := e.bindObjectPathScope(context.Background(), page, path)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
+	return e.RichTextFonts(value)
 }
 
 // ImportRichText 注册富文本引用的外来字体并返回独立内容，失败时不保留新增资源

@@ -1132,12 +1132,15 @@ func copyStrokeFlags(dst *GraphicObject, src GraphicObject) {
 	}
 }
 
-// copiedObjectStyle 保留复杂路径的原始颜色引用，普通对象沿用有效样式快照
+// copiedObjectStyle 保留复杂路径与文字的原始颜色引用，普通对象沿用有效样式快照
 // 入参: object 原对象, layer 图层绘制参数
 // 返回: GraphicObject 复制快照, error 错误信息
 func (e *Editor) copiedObjectStyle(object GraphicObject, layer string) (GraphicObject, error) {
 	result, err := e.resolveEditorStyle(object, layer)
-	if err != nil && object.Type == "PathObject" && editReason(err) == EditUnsupportedColor {
+	if err != nil && editReason(err) == EditUnsupportedColor {
+		if result.Type != "" {
+			return result, nil
+		}
 		return cloneEditorData(object), nil
 	}
 	return result, err

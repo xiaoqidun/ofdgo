@@ -84,7 +84,14 @@ func structurePageObjectIDs(ctx context.Context, reader *Reader, page Page) (map
 	if _, err := reader.docContext(ctx); err != nil {
 		return nil, err
 	}
-	content, err := reader.readPageContentReadOnly(ctx, page, false, false)
+	isTemplate := false
+	for _, tpl := range reader.currentTemplates() {
+		if sameResourceID(tpl.ID, page.ID) && tpl.BaseLoc == page.BaseLoc {
+			isTemplate = true
+			break
+		}
+	}
+	content, err := reader.readPageContentReadOnly(ctx, page, false, isTemplate)
 	if err != nil {
 		return nil, err
 	}
@@ -209,9 +216,15 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 	if !slices.Contains(knownTags, true) {
 		return nil
 	}
-	pages := make(map[string]bool, len(e.pages))
+	templates := e.source.reader.currentTemplates()
+	pages := make(map[string]bool, len(e.pages)+len(templates))
 	for _, page := range e.pages {
 		pages[editorResourceID(page.ID)] = true
+	}
+	for _, tpl := range templates {
+		if id := editorResourceID(tpl.ID); id != "" {
+			pages[id] = true
+		}
 	}
 	removedPages := make(map[string]bool)
 	removedObjects := make(map[string]map[string]bool)
@@ -263,9 +276,16 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			if err != nil {
 				return err
 			}
-			snapshotPages = make(map[string]Page, len(doc.Pages.Page))
+			snapshotPages = make(map[string]Page, len(doc.Pages.Page)+len(doc.CommonData.TemplatePage))
 			for _, page := range doc.Pages.Page {
 				snapshotPages[editorResourceID(page.ID)] = page
+			}
+			for _, tpl := range doc.CommonData.TemplatePage {
+				if id := editorResourceID(tpl.ID); id != "" {
+					if _, exists := snapshotPages[id]; !exists {
+						snapshotPages[id] = Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}
+					}
+				}
 			}
 		}
 		original := make(map[string]bool)
@@ -278,7 +298,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		}
 		maps.Copy(original, known)
 		page := snapshotPages[key]
-		name := snapshot.ResPath(page.BaseLoc)
+		name := snapshot.resolvePackagePath(snapshot.ResPath(page.BaseLoc))
 		scanned := generated[name]
 		remaining := scanned.objects
 		if remaining == nil || !scanned.matches(parts[name]) {

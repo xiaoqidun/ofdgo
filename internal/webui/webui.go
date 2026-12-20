@@ -3231,25 +3231,26 @@ func liteObjectCapabilities(kind string) map[string]any {
 	isText := kind == "TextObject"
 	isImage := kind == "ImageObject"
 	isComposite := kind == "CompositeObject"
+	isSignature := kind == "Signature"
 	return map[string]any{
-		"update":       true,
-		"paint":        true,
+		"update":       !isSignature,
+		"paint":        !isSignature,
 		"replaceFont":  isText,
-		"reflow":       false,
+		"reflow":       isText,
 		"layoutKnown":  false,
 		"transform":    true,
 		"arrange":      true,
 		"copy":         true,
 		"delete":       true,
-		"order":        true,
+		"order":        !isSignature,
 		"reason":       "",
 		"reasonCode":   "",
-		"replaceImage": isImage,
-		"cropImage":    isImage,
+		"replaceImage": isImage || isSignature,
+		"cropImage":    isImage || isSignature,
 		"fitImage":     isImage,
 		"resetCrop":    false,
 		"ungroup":      isComposite,
-		"stretch":      true,
+		"stretch":      !isText && !isImage && !isSignature,
 		"children":     isComposite,
 		"textContent":  isText,
 		"rewriteText":  isText,
@@ -3360,6 +3361,95 @@ func mergeInvoiceModelChanges(before, edited, patched ofdgo.Invoice) ofdgo.Invoi
 		}
 	}
 	return patched
+}
+
+// imageFormatMIME 返回图片格式扩展名对应的MIME类型
+// 入参: format 图片格式名称
+// 返回: string MIME类型
+func imageFormatMIME(format string) string {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), ".")) {
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "bmp":
+		return "image/bmp"
+	case "webp":
+		return "image/webp"
+	case "tif", "tiff":
+		return "image/tiff"
+	case "svg":
+		return "image/svg+xml"
+	case "jp2", "j2k", "jpc":
+		return "image/jp2"
+	case "jxl":
+		return "image/jxl"
+	case "jxr", "wdp", "hdp":
+		return "image/jxr"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// imageFormatExt 返回规范化的图片文件扩展名
+// 入参: format 图片格式名称
+// 返回: string 小写扩展名
+func imageFormatExt(format string) string {
+	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), "."))
+	switch ext {
+	case "":
+		return "bin"
+	case "jpeg":
+		return "jpg"
+	case "tiff":
+		return "tif"
+	default:
+		return ext
+	}
+}
+
+// browserNativeImageMIME 判断图片格式是否可由浏览器直接解码并返回其MIME类型
+// 入参: format 图片格式名称
+// 返回: string MIME类型, bool 是否浏览器原生支持
+func browserNativeImageMIME(format string) (string, bool) {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(format), ".")) {
+	case "png":
+		return "image/png", true
+	case "jpg", "jpeg":
+		return "image/jpeg", true
+	case "gif":
+		return "image/gif", true
+	case "webp":
+		return "image/webp", true
+	default:
+		return "", false
+	}
+}
+
+// parseExportImagesArgs 解析图片导出参数，统一以末尾回调接收写出函数
+// 入参: args 导出参数列表
+// 返回: string 图片资源标识, platformValue 分块写出回调, int 零基页面索引, string 画布对象标识, error 参数错误
+func parseExportImagesArgs(args []platformValue) (string, platformValue, int, string, error) {
+	if len(args) < 2 {
+		return "", platformValue{}, -1, "", fmt.Errorf("missing export image arguments")
+	}
+	id := strings.TrimSpace(optionalString(args[0]))
+	writeFn := args[len(args)-1]
+	if writeFn.Type() != platformTypeFunction {
+		return "", platformValue{}, -1, "", fmt.Errorf("missing export image writer")
+	}
+	pageIndex := -1
+	objectID := ""
+	extra := args[1 : len(args)-1]
+	if len(extra) > 0 && extra[0].Type() == platformTypeNumber {
+		pageIndex = extra[0].Int()
+	}
+	if len(extra) > 1 {
+		objectID = strings.TrimSpace(optionalString(extra[1]))
+	}
+	return id, writeFn, pageIndex, objectID, nil
 }
 
 // hasExternalRefs 判断会话是否存在尚未归还的外部只读快照引用
@@ -8271,47 +8361,305 @@ func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
 	return e.currentSession.detailsContext(e.operationContext())
 }
 
-// documentImages 读取当前文档的原始图片目录
-// 入参: args 浏览器参数
-// 返回: any 图片目录, error 读取错误
+// documentImages 读取当前文档原始图片目录，支持按页面、模板复合路径或签章查询单图信息
+// 入参: args 可选图片资源标识、零基页面索引及画布对象标识
+// 返回: any 图片目录或单图元数据, error 读取错误
 func (e *businessEngine) documentImages(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
-	if len(args) != 0 {
-		return e.currentSession.Reader.Image(e.operationContext(), args[0].String())
+	ctx := e.operationContext()
+	if len(args) == 0 {
+		return e.currentSession.Reader.Images(ctx)
 	}
-	return e.currentSession.Reader.Images(e.operationContext())
+	id := strings.TrimSpace(optionalString(args[0]))
+	pageIndex := -1
+	if len(args) > 1 && args[1].Type() == platformTypeNumber {
+		pageIndex = args[1].Int()
+	}
+	objectID := ""
+	if len(args) > 2 {
+		objectID = strings.TrimSpace(optionalString(args[2]))
+	}
+	if objectID == "" && strings.HasPrefix(id, "signature:") {
+		objectID = id
+	}
+	if strings.HasPrefix(objectID, "signature:") {
+		if pageIndex < 0 {
+			return nil, fmt.Errorf("missing page index for signature image")
+		}
+		data, format, fileName, err := e.exportSignatureImageData(ctx, pageIndex, objectID, 300)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"id": objectID, "name": fileName, "format": format, "mime": imageFormatMIME(format), "size": len(data)}, nil
+	}
+	if pageIndex >= 0 && objectID != "" {
+		targetPath, err := e.compositePath(objectID)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			id, err = e.resolveObjectImageResourceID(ctx, pageIndex, objectID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if e.currentEditor != nil {
+			data, format, err := e.currentEditor.ImageDataAt(ctx, pageIndex, targetPath, id)
+			if err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
+			if info, infoErr := e.currentSession.Reader.ImageAt(ctx, pageIndex, targetPath, id); infoErr == nil && info.Name != "" {
+				name = info.Name
+			}
+			return map[string]any{"id": id, "name": name, "format": format, "mime": imageFormatMIME(format), "size": len(data)}, nil
+		}
+		return e.currentSession.Reader.ImageAt(ctx, pageIndex, targetPath, id)
+	}
+	if pageIndex >= 0 && id != "" {
+		if e.currentEditor != nil {
+			data, format, err := e.currentEditor.PageImageData(ctx, pageIndex, id)
+			if err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
+			if info, infoErr := e.currentSession.Reader.ImageAt(ctx, pageIndex, ofdgo.ObjectPath{}, id); infoErr == nil && info.Name != "" {
+				name = info.Name
+			}
+			return map[string]any{"id": id, "name": name, "format": format, "mime": imageFormatMIME(format), "size": len(data)}, nil
+		}
+		return e.currentSession.Reader.ImageAt(ctx, pageIndex, ofdgo.ObjectPath{}, id)
+	}
+	return e.currentSession.Reader.Image(ctx, id)
 }
 
-// exportImages 分块保存单幅原始图片或图片归档
-// 入参: args 图片标识和写出回调，空标识保存全部
-// 返回: any 文件类型, error 读写错误
+// exportSignatureImageData 提取签章外观导出图片字节、格式与建议文件名，兼容编辑态与只读态
+// 入参: ctx 取消Context, pageIndex 零基页面索引, objectID 签章画布标识, dpi 渲染分辨率
+// 返回: []byte 图片字节, string 格式名称, string 建议文件名, error 导出错误
+func (e *businessEngine) exportSignatureImageData(ctx context.Context, pageIndex int, objectID string, dpi float64) ([]byte, string, string, error) {
+	stampPath, err := parseSignatureStampPath(objectID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if e.currentEditor != nil {
+		return e.currentEditor.ExportSignatureStampImage(ctx, pageIndex, stampPath, dpi)
+	}
+	if e.currentSession == nil || e.currentSession.Reader == nil {
+		return nil, "", "", fmt.Errorf("ofd document is not opened")
+	}
+	editor, err := e.currentSession.Reader.EditorContext(ctx)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer func() { _ = editor.Close() }()
+	e.syncEditorFontFS(editor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
+	e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
+	return editor.ExportSignatureStampImage(ctx, pageIndex, stampPath, dpi)
+}
+
+// resolveObjectImageResourceID 按页面及对象标识解析对应图片对象的资源标识，兼容编辑态与只读态
+// 入参: ctx 取消Context, pageIndex 零基页面索引, objectID 画布对象标识
+// 返回: string 图片资源标识, error 查找或类型错误
+func (e *businessEngine) resolveObjectImageResourceID(ctx context.Context, pageIndex int, objectID string) (string, error) {
+	if pageIndex < 0 {
+		return "", fmt.Errorf("missing page index for image object")
+	}
+	if e.currentEditor != nil {
+		obj, err := e.editorObjectAt(pageIndex, objectID)
+		if err != nil {
+			return "", err
+		}
+		if obj.Type != "ImageObject" || obj.ImageObject == nil {
+			return "", fmt.Errorf("object %q is not an image", objectID)
+		}
+		resID := strings.TrimSpace(obj.ImageObject.ResourceID)
+		if resID == "" {
+			return "", fmt.Errorf("image resource not found")
+		}
+		return resID, nil
+	}
+	if strings.HasPrefix(objectID, "template:") || strings.Contains(objectID, "/") || strings.HasPrefix(objectID, "annotation:") {
+		targetPath, err := e.compositePath(objectID)
+		if err != nil {
+			return "", err
+		}
+		if len(targetPath.Children) == 0 {
+			return "", fmt.Errorf("object %q is not an image", objectID)
+		}
+		if targetPath.Template != "" && len(targetPath.Children) == 1 {
+			return e.findReadOnlyTemplateImageResourceID(ctx, objectID)
+		}
+		editor, err := e.currentSession.Reader.EditorContext(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = editor.Close() }()
+		parent := ofdgo.ObjectPath{ID: targetPath.ID, Template: targetPath.Template, Annotation: targetPath.Annotation, Children: slices.Clone(targetPath.Children[:len(targetPath.Children)-1])}
+		members, err := editor.CompositeObjectsAt(pageIndex, parent, []int{targetPath.Children[len(targetPath.Children)-1]})
+		if err != nil {
+			return "", err
+		}
+		if len(members) == 0 || members[0].Object.Type != "ImageObject" || members[0].Object.ImageObject == nil {
+			return "", fmt.Errorf("object %q is not an image", objectID)
+		}
+		resID := strings.TrimSpace(members[0].Object.ImageObject.ResourceID)
+		if resID == "" {
+			return "", fmt.Errorf("image resource not found")
+		}
+		return resID, nil
+	}
+	content, err := e.currentSession.pageContent(pageIndex)
+	if err != nil {
+		return "", err
+	}
+	for _, layer := range content.Content.Layer {
+		if found := findPageImageResourceID(layer.Objects, objectID); found != "" {
+			return found, nil
+		}
+	}
+	return "", fmt.Errorf("image resource not found")
+}
+
+// exportImages 分块保存单幅原始图片、作用域图片、签章图片或全部图片归档
+// 入参: args 图片标识、可选零基页面索引与画布对象标识及末尾写出回调，空标识保存全部
+// 返回: any 文件类型及元数据, error 读写错误
 func (e *businessEngine) exportImages(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
-	writer := bufio.NewWriterSize(exportWriter{write: args[1], ctx: e.operationContext()}, 1<<20)
+	id, writeFn, pageIndex, objectID, err := parseExportImagesArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	ctx := e.operationContext()
+	writer := bufio.NewWriterSize(exportWriter{write: writeFn, ctx: ctx}, 1<<20)
 	mime := "application/octet-stream"
-	if id := args[0].String(); id != "" {
-		input, err := e.currentSession.Reader.OpenImage(e.operationContext(), id)
+	out := map[string]any{}
+	if objectID == "" && strings.HasPrefix(id, "signature:") {
+		objectID = id
+	}
+	if strings.HasPrefix(objectID, "signature:") {
+		if pageIndex < 0 {
+			return nil, fmt.Errorf("missing page index for signature image")
+		}
+		data, format, fileName, err := e.exportSignatureImageData(ctx, pageIndex, objectID, 300)
 		if err != nil {
 			return nil, err
 		}
-		defer input.Close()
-		if _, err := io.Copy(writer, input); err != nil {
+		if _, err := writer.Write(data); err != nil {
 			return nil, err
+		}
+		mime = imageFormatMIME(format)
+		out["name"], out["format"], out["size"] = fileName, format, len(data)
+	} else if pageIndex >= 0 && objectID != "" {
+		targetPath, err := e.compositePath(objectID)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			id, err = e.resolveObjectImageResourceID(ctx, pageIndex, objectID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if e.currentEditor != nil {
+			data, format, err := e.currentEditor.ImageDataAt(ctx, pageIndex, targetPath, id)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := writer.Write(data); err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
+			if info, infoErr := e.currentSession.Reader.ImageAt(ctx, pageIndex, targetPath, id); infoErr == nil && info.Name != "" {
+				name = info.Name
+			}
+			mime = imageFormatMIME(format)
+			out["name"], out["format"], out["size"] = name, format, len(data)
+		} else {
+			meta, err := e.currentSession.Reader.ImageAt(ctx, pageIndex, targetPath, id)
+			if err != nil {
+				return nil, err
+			}
+			input, err := e.currentSession.Reader.OpenImageAt(ctx, pageIndex, targetPath, id)
+			if err != nil {
+				return nil, err
+			}
+			defer input.Close()
+			if _, err := io.Copy(writer, input); err != nil {
+				return nil, err
+			}
+			if meta.Format != "" {
+				mime = imageFormatMIME(meta.Format)
+				out["format"] = meta.Format
+			}
+			if meta.Name != "" {
+				out["name"] = meta.Name
+			}
+		}
+	} else if id != "" {
+		if pageIndex >= 0 {
+			if e.currentEditor != nil {
+				data, format, err := e.currentEditor.PageImageData(ctx, pageIndex, id)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := writer.Write(data); err != nil {
+					return nil, err
+				}
+				name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
+				if info, infoErr := e.currentSession.Reader.ImageAt(ctx, pageIndex, ofdgo.ObjectPath{}, id); infoErr == nil && info.Name != "" {
+					name = info.Name
+				}
+				mime = imageFormatMIME(format)
+				out["name"], out["format"], out["size"] = name, format, len(data)
+			} else {
+				input, err := e.currentSession.Reader.OpenImageAt(ctx, pageIndex, ofdgo.ObjectPath{}, id)
+				if err != nil {
+					return nil, err
+				}
+				defer input.Close()
+				if _, err := io.Copy(writer, input); err != nil {
+					return nil, err
+				}
+			}
+		} else if e.currentEditor != nil {
+			data, format, err := e.currentEditor.ImageData(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := writer.Write(data); err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
+			if info, infoErr := e.currentSession.Reader.Image(ctx, id); infoErr == nil && info.Name != "" {
+				name = info.Name
+			}
+			mime = imageFormatMIME(format)
+			out["name"], out["format"], out["size"] = name, format, len(data)
+		} else {
+			input, err := e.currentSession.Reader.OpenImage(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			defer input.Close()
+			if _, err := io.Copy(writer, input); err != nil {
+				return nil, err
+			}
 		}
 	} else {
 		mime = "application/zip"
-		if err := e.currentSession.Reader.WriteImagesZIP(e.operationContext(), writer); err != nil {
+		if err := e.currentSession.Reader.WriteImagesZIP(ctx, writer); err != nil {
 			return nil, err
 		}
 	}
 	if err := writer.Flush(); err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{"mime": mime}), nil
+	out["mime"] = mime
+	return successResult(out), nil
 }
 
 // exportAttachment 分块导出附件
@@ -10790,7 +11138,16 @@ func (e *businessEngine) actionList(args []platformValue) (any, error) {
 	case "page":
 		actions, err = e.currentEditor.PageActions(args[1].Int())
 	case "object":
-		actions, err = e.currentEditor.ObjectActions(args[1].Int(), args[2].String())
+		objectID := args[2].String()
+		if strings.HasPrefix(objectID, "template:") || strings.Contains(objectID, "/") {
+			path, pathErr := e.compositePath(objectID)
+			if pathErr != nil {
+				return nil, pathErr
+			}
+			actions, err = e.currentEditor.CompositeObjectActions(args[1].Int(), path)
+		} else {
+			actions, err = e.currentEditor.ObjectActions(args[1].Int(), objectID)
+		}
 	case "outline":
 		actions, err = e.currentEditor.OutlineActions(e.indexesFromJS(args[3]))
 	default:

@@ -15,7 +15,9 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
+	"encoding/asn1"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -26,6 +28,17 @@ import (
 	"strings"
 )
 
+const (
+	// signatureStampDefaultDPI 签章默认渲染分辨率
+	signatureStampDefaultDPI = 300
+	// signatureStampMaxDPI 签章单次渲染允许的最高分辨率
+	signatureStampMaxDPI = 2400
+	// signatureStampMaxRenderDim 签章渲染单边最大像素上限
+	signatureStampMaxRenderDim = 16384
+	// signatureStampMaxRenderPixels 签章单次渲染最大像素总数上限
+	signatureStampMaxRenderPixels = 64 << 20
+)
+
 // SignatureStampCapability 描述页面中单个签章外观及其编辑能力
 type SignatureStampCapability struct {
 	Stamp        Stamp
@@ -33,11 +46,33 @@ type SignatureStampCapability struct {
 	Capabilities ObjectCapabilities
 }
 
+// SignatureStampDetail 描述页面中单个签章外观的详细元数据与几何边界
+type SignatureStampDetail struct {
+	ID          string     `json:"id"`
+	SignatureID string     `json:"signatureID"`
+	Path        ObjectPath `json:"path"`
+	SealName    string     `json:"sealName,omitempty"`
+	SealType    string     `json:"sealType,omitempty"`
+	Bounds      Box        `json:"bounds"`
+	Clip        Box        `json:"clip"`
+	HasClip     bool       `json:"hasClip"`
+	ImageBounds Box        `json:"imageBounds"`
+}
+
 // signatureStampEdit 保存同一签名描述中的外观修改，原签名值及扩展原样保留
 type signatureStampEdit struct {
 	data    []byte
 	root    *editorXML
 	patches []editorXMLPatch
+}
+
+// signatureStampCopyFile 保存同一签名描述文件在批量克隆过程中的状态与新增节点缓冲
+type signatureStampCopyFile struct {
+	data      []byte
+	root      *editorXML
+	insertPos int
+	used      map[string]bool
+	clones    bytes.Buffer
 }
 
 // signatureWriteStamps 复用Reader定位并检查外观几何参数
@@ -120,13 +155,179 @@ func signatureWriteBox(box Box) string {
 	return strconv.FormatFloat(box.X, 'f', -1, 64) + " " + strconv.FormatFloat(box.Y, 'f', -1, 64) + " " + strconv.FormatFloat(box.W, 'f', -1, 64) + " " + strconv.FormatFloat(box.H, 'f', -1, 64)
 }
 
+// validateSignatureStampPath 校验签章外观对象路径的合法性
+// 入参: path 签章对象路径
+// 返回: error 路径非法错误
+func validateSignatureStampPath(path ObjectPath) error {
+	if path.Signature == "" || path.ID == "" || path.Template != "" || path.Annotation != "" || len(path.Children) != 0 {
+		return fmt.Errorf("invalid signature appearance path")
+	}
+	return nil
+}
+
+// validateSignatureStampDPI 校验签章导出渲染分辨率是否有限且在安全上限内
+// 入参: dpi 渲染分辨率
+// 返回: error 分辨率非法或超限错误
+func validateSignatureStampDPI(dpi float64) error {
+	if !finite(dpi) || dpi <= 0 || dpi > signatureStampMaxDPI {
+		return fmt.Errorf("invalid DPI: %v", dpi)
+	}
+	return nil
+}
+
+// signatureStampFileToken 将签章标识清洗为安全的文件名片段
+// 入参: value 原始标识文本
+// 返回: string 安全文件名片段
+func signatureStampFileToken(value string) string {
+	var b strings.Builder
+	for _, r := range value {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	token := strings.Trim(b.String(), "._")
+	if token == "" {
+		return "stamp"
+	}
+	return token
+}
+
+// signatureStampDirectFormat 判断签章是否可直接导出未裁切的标准位图原图
+// 入参: stamp 签章外观
+// 返回: string 文件扩展名, bool 是否可直出原图
+func signatureStampDirectFormat(stamp Stamp) (string, bool) {
+	if stamp.Clip != nil || len(stamp.Data) == 0 {
+		return "", false
+	}
+	format := strings.ToLower(strings.TrimSpace(stamp.Type))
+	if format == "" {
+		format, _ = probeSealMedia(stamp.Data)
+	}
+	switch format {
+	case "png":
+		return "png", true
+	case "jpeg", "jpg":
+		return "jpg", true
+	case "gif":
+		return "gif", true
+	case "bmp":
+		return "bmp", true
+	case "webp":
+		return "webp", true
+	case "tiff", "tif":
+		return "tif", true
+	default:
+		return "", false
+	}
+}
+
+// signatureStampSealType 返回签章外观的规范媒体类型名称
+// 入参: stamp 签章外观
+// 返回: string 媒体类型名称
+func signatureStampSealType(stamp Stamp) string {
+	format := strings.ToLower(strings.TrimSpace(stamp.Type))
+	if format == "" && len(stamp.Data) > 0 {
+		format, _ = probeSealMedia(stamp.Data)
+	}
+	if format == "ofd" {
+		return "OFD"
+	}
+	if format != "" {
+		return format
+	}
+	if len(stamp.Data) > 0 {
+		return "Image"
+	}
+	return ""
+}
+
+// buildSignatureStampDetail 根据签章外观与印章名称构造统一详情结构
+// 入参: stamp 签章外观, sealName 电子印章名称
+// 返回: SignatureStampDetail 签章详情
+func buildSignatureStampDetail(stamp Stamp, sealName string) SignatureStampDetail {
+	bounds := stamp.Bounds()
+	detail := SignatureStampDetail{
+		ID:          stamp.ID,
+		SignatureID: stamp.SignatureID,
+		Path:        ObjectPath{ID: stamp.ID, Signature: stamp.SignatureID},
+		SealName:    sealName,
+		SealType:    signatureStampSealType(stamp),
+		Bounds:      bounds,
+		HasClip:     stamp.Clip != nil,
+		ImageBounds: stamp.Box,
+	}
+	if detail.HasClip {
+		detail.Clip = bounds
+	}
+	return detail
+}
+
+// extractSESSealName 从外置SES印章或签章值DER中解析电子印章名称
+// 入参: data 原始二进制数据
+// 返回: string 印章名称，非SES结构时为空
+func extractSESSealName(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	var raw asn1.RawValue
+	if rest, err := asn1.Unmarshal(data, &raw); err == nil && len(rest) == 0 && raw.Tag == asn1.TagSequence && raw.Class == asn1.ClassUniversal {
+		if seal, err := parseSESSeal(raw); err == nil && seal != nil && seal.Info.Name != "" {
+			return seal.Info.Name
+		}
+	}
+	if sig, err := parseSESSignature(data); err == nil && sig != nil && sig.Seal != nil {
+		return sig.Seal.Info.Name
+	}
+	return ""
+}
+
+// cloneSignatureStampNode 克隆StampAnnot节点并更新标识、目标页引用与边界，保留原Clip和扩展结构
+// 入参: data 原Signature.xml字节, target 源StampAnnot节点, newID 新标识, dstPageID 目标页标识, box 新边界
+// 返回: []byte 克隆后的节点XML字节, error 编码错误
+func cloneSignatureStampNode(data []byte, target *editorXML, newID, dstPageID string, box Box) ([]byte, error) {
+	patch, err := editorXMLAttributePatch(data, target, "ID", newID)
+	if err != nil {
+		return nil, err
+	}
+	selfClosing := target.open == target.end
+	header := *target
+	header.start, header.open, header.end = 0, len(patch.data), -1
+	if selfClosing {
+		header.end = header.open
+	}
+	patch, err = editorXMLAttributePatch(patch.data, &header, "PageRef", dstPageID)
+	if err != nil {
+		return nil, err
+	}
+	header.open, header.end = len(patch.data), -1
+	if selfClosing {
+		header.end = header.open
+	}
+	patch, err = editorXMLAttributePatch(patch.data, &header, "Boundary", signatureWriteBox(box))
+	if err != nil {
+		return nil, err
+	}
+	if selfClosing {
+		return patch.data, nil
+	}
+	cloned := make([]byte, 0, len(patch.data)+target.end-target.open)
+	cloned = append(cloned, patch.data...)
+	cloned = append(cloned, data[target.open:target.end]...)
+	return cloned, nil
+}
+
 // SignatureStampCapabilities 返回签章外观的编辑能力，不以签名有效性限制编辑
 // 共享历史签名无法独立改写时保留原入口，避免改变其他版本
 // 入参: page 页面索引, path 签名及外观标识
-// 返回: ObjectCapabilities 移动缩放及删除能力, error 外观或读取错误
+// 返回: ObjectCapabilities 签章外观编辑能力, error 外观或读取错误
 func (e *Editor) SignatureStampCapabilities(page int, path ObjectPath) (ObjectCapabilities, error) {
 	if page < 0 || page >= len(e.pages) {
 		return ObjectCapabilities{}, fmt.Errorf("page index %d out of range", page)
+	}
+	if err := validateSignatureStampPath(path); err != nil {
+		return ObjectCapabilities{}, err
 	}
 	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
 		return ObjectCapabilities{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
@@ -143,17 +344,24 @@ func (e *Editor) SignatureStampCapabilities(page int, path ObjectPath) (ObjectCa
 	if err != nil {
 		return ObjectCapabilities{}, err
 	}
-	found := false
-	for _, stamp := range stamps {
-		if stamp.ID == path.ID && stamp.SignatureID == path.Signature {
-			found = true
+	var matched *Stamp
+	for i := range stamps {
+		if stamps[i].ID == path.ID && stamps[i].SignatureID == path.Signature {
+			matched = &stamps[i]
 			break
 		}
 	}
-	if !found {
+	if matched == nil {
 		return ObjectCapabilities{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 	}
-	return reader.signatureStampCapabilities(context.Background(), doc)
+	capability, err := reader.signatureStampCapabilities(context.Background(), doc)
+	if err != nil {
+		return ObjectCapabilities{}, err
+	}
+	if capability.CropImage && matched.Clip != nil {
+		capability.ResetCrop = true
+	}
+	return capability, nil
 }
 
 // PageSignatureStampCapabilities 批量返回指定页面全部签章外观及其编辑能力，复用单次只读快照
@@ -187,13 +395,202 @@ func (e *Editor) PageSignatureStampCapabilities(page int) ([]SignatureStampCapab
 	}
 	result := make([]SignatureStampCapability, len(stamps))
 	for i, stamp := range stamps {
+		itemCap := capability
+		if itemCap.CropImage && stamp.Clip != nil {
+			itemCap.ResetCrop = true
+		}
 		result[i] = SignatureStampCapability{
 			Stamp:        stamp,
 			Path:         ObjectPath{ID: stamp.ID, Signature: stamp.SignatureID},
-			Capabilities: capability,
+			Capabilities: itemCap,
 		}
 	}
 	return result, nil
+}
+
+// SignatureStampDetail 获取页面指定签章外观的详细元数据与几何边界
+// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, path 签章对象路径
+// 返回: SignatureStampDetail 签章详情, error 查找、读取或取消错误
+func (e *Editor) SignatureStampDetail(ctx context.Context, page int, path ObjectPath) (SignatureStampDetail, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SignatureStampDetail{}, err
+	}
+	if err := validateSignatureStampPath(path); err != nil {
+		return SignatureStampDetail{}, err
+	}
+	stamp, err := e.signatureStampContext(ctx, page, path)
+	if err != nil {
+		return SignatureStampDetail{}, err
+	}
+	var sealName string
+	if e.source != nil && e.source.reader != nil {
+		doc, err := e.source.reader.docContext(ctx)
+		if err != nil {
+			return SignatureStampDetail{}, err
+		}
+		names, err := e.source.reader.signatureStampSealNames(ctx, doc, map[string]bool{stamp.SignatureID: true})
+		if err != nil {
+			return SignatureStampDetail{}, err
+		}
+		sealName = names[stamp.SignatureID]
+	}
+	return buildSignatureStampDetail(stamp, sealName), nil
+}
+
+// PageSignatureStampDetails 批量获取页面全部签章外观的详细元数据与几何边界，单次解析签名列表与印章名
+// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引
+// 返回: []SignatureStampDetail 页面签章详情列表, error 页面、读取或取消错误
+func (e *Editor) PageSignatureStampDetails(ctx context.Context, page int) ([]SignatureStampDetail, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if page < 0 || page >= len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", page)
+	}
+	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
+		return []SignatureStampDetail{}, nil
+	}
+	reader := e.source.reader
+	doc, err := reader.docContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if doc.Signatures == "" {
+		return []SignatureStampDetail{}, nil
+	}
+	stamps, err := reader.PageStampsContext(ctx, e.pages[page].ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(stamps) == 0 {
+		return []SignatureStampDetail{}, nil
+	}
+	sigIDs := make(map[string]bool, len(stamps))
+	for _, stamp := range stamps {
+		if stamp.SignatureID != "" {
+			sigIDs[stamp.SignatureID] = true
+		}
+	}
+	names, err := reader.signatureStampSealNames(ctx, doc, sigIDs)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]SignatureStampDetail, len(stamps))
+	for i, stamp := range stamps {
+		result[i] = buildSignatureStampDetail(stamp, names[stamp.SignatureID])
+	}
+	return result, nil
+}
+
+// ExportSignatureStampImage 导出签章外观图片字节，未裁切标准位图直接原样导出，OFD矢量或已裁切签章渲染为高清透明PNG
+// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率，为0时默认300
+// 返回: []byte 图片字节, string 格式扩展名, string 建议文件名, error 导出或取消错误
+func (e *Editor) ExportSignatureStampImage(ctx context.Context, page int, path ObjectPath, dpi float64) ([]byte, string, string, error) {
+	return e.exportSignatureStampImage(ctx, page, path, dpi, false)
+}
+
+// ExportSignatureStampRawImage 只读导出签章完整未裁切原图，在内存副本上忽略Clip，零写事务且支持受保护与多版本共享文档
+// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率，为0时默认300
+// 返回: []byte 图片字节, string 格式扩展名, string 建议文件名, error 导出或取消错误
+func (e *Editor) ExportSignatureStampRawImage(ctx context.Context, page int, path ObjectPath, dpi float64) ([]byte, string, string, error) {
+	return e.exportSignatureStampImage(ctx, page, path, dpi, true)
+}
+
+// CropSignatureStamp 按页面绝对坐标裁剪框裁切签章外观并写入相对Clip，支持完整撤销与重做
+// 入参: page 零基页面索引, path 签章对象路径, box 页面毫米绝对裁剪框
+// 返回: error 参数、查找或提交错误
+func (e *Editor) CropSignatureStamp(page int, path ObjectPath, box Box) error {
+	if !signatureWriteBoxValid(box) {
+		return fmt.Errorf("invalid signature stamp crop box")
+	}
+	if err := validateSignatureStampPath(path); err != nil {
+		return err
+	}
+	return e.editSignatureStampCrop(context.Background(), page, path, &box)
+}
+
+// ResetSignatureStampCrop 清空签章外观的Clip属性以还原完整印章显示，支持完整撤销与重做
+// 入参: page 零基页面索引, path 签章对象路径
+// 返回: error 查找或提交错误
+func (e *Editor) ResetSignatureStampCrop(page int, path ObjectPath) error {
+	if err := validateSignatureStampPath(path); err != nil {
+		return err
+	}
+	return e.editSignatureStampCrop(context.Background(), page, path, nil)
+}
+
+// ReplaceSignatureStampWithImage 在单次原子事务中用新图片替换指定签章外观并移除原StampAnnot，一次撤销恢复原签章
+// 入参: page 零基页面索引, path 签章对象路径, data 图片数据, fit 为contain、cover或空
+// 返回: string 新插入的ImageObject标识, error 参数、解码或编辑错误
+func (e *Editor) ReplaceSignatureStampWithImage(page int, path ObjectPath, data []byte, fit string) (string, error) {
+	if fit != "" && fit != "contain" && fit != "cover" {
+		return "", fmt.Errorf("invalid image fit %q", fit)
+	}
+	if err := validateSignatureStampPath(path); err != nil {
+		return "", err
+	}
+	stamp, err := e.signatureStamp(page, path)
+	if err != nil {
+		return "", err
+	}
+	visible := stamp.Bounds()
+	if !signatureWriteBoxValid(visible) {
+		return "", fmt.Errorf("signature appearance has no visible bounds")
+	}
+	var newID string
+	err = e.Transaction(func(edit *Editor) error {
+		resID, err := edit.AddImage(data)
+		if err != nil {
+			return err
+		}
+		imgObj := ImageObject{Boundary: editorBoxString(visible), ResourceID: resID}
+		if fit != "" {
+			if err := edit.fitImage(&imgObj, fit); err != nil {
+				return err
+			}
+		}
+		newID, err = edit.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &imgObj})
+		if err != nil {
+			return err
+		}
+		return edit.changeSignatureStamps(context.Background(), page, []ObjectPath{path}, nil)
+	})
+	if err != nil {
+		return "", err
+	}
+	return newID, nil
+}
+
+// CopySignatureStamps 在同页内克隆指定签章外观并按偏移量平移，支持完整撤销与重做
+// 入参: page 零基页面索引, paths 签章对象路径列表, dx 横向位移，单位为毫米, dy 纵向位移，单位为毫米
+// 返回: []ObjectPath 新签章对象路径列表, error 参数、查找或提交错误
+func (e *Editor) CopySignatureStamps(page int, paths []ObjectPath, dx, dy float64) ([]ObjectPath, error) {
+	return e.CopySignatureStampsToPage(page, paths, page, dx, dy)
+}
+
+// CopySignatureStampsToPage 将源页指定签章外观克隆到目标页并按偏移量平移，保留原Clip并支持完整撤销与重做
+// 入参: srcPage 源页零基索引, paths 签章对象路径列表, dstPage 目标页零基索引, dx 横向位移，单位为毫米, dy 纵向位移，单位为毫米
+// 返回: []ObjectPath 新签章对象路径列表, error 参数、查找或提交错误
+func (e *Editor) CopySignatureStampsToPage(srcPage int, paths []ObjectPath, dstPage int, dx, dy float64) ([]ObjectPath, error) {
+	if !finite(dx) || !finite(dy) {
+		return nil, fmt.Errorf("invalid signature stamp copy offset")
+	}
+	if srcPage < 0 || srcPage >= len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", srcPage)
+	}
+	if dstPage < 0 || dstPage >= len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", dstPage)
+	}
+	if len(paths) == 0 {
+		return []ObjectPath{}, nil
+	}
+	return e.copySignatureStampPaths(context.Background(), srcPage, paths, dstPage, dx, dy)
 }
 
 // SignaturePageStamps 生成所选页面相同毫米坐标的印章位置并检查页内范围
@@ -255,20 +652,20 @@ func (r *Reader) SignatureSeamStamps(pages []int, box Box) ([]SignatureStamp, er
 }
 
 // signatureStampCapabilities 按文档签章版本依赖返回统一的签章外观编辑能力
-// 入参: ctx 取消上下文, doc 当前文档结构
-// 返回: ObjectCapabilities 移动缩放及删除能力, error 读取错误
+// 入参: ctx 取消Context, doc 当前文档结构
+// 返回: ObjectCapabilities 签章外观编辑能力, error 读取错误
 func (r *Reader) signatureStampCapabilities(ctx context.Context, doc *Document) (ObjectCapabilities, error) {
-	if err := r.signatureStampVersionDependency(ctx, r.ResPath(doc.Signatures)); err != nil {
+	if err := r.signatureStampVersionDependency(ctx, r.resolvePackagePath(r.ResPath(doc.Signatures))); err != nil {
 		if !errors.Is(err, ErrSignatureDependency) {
 			return ObjectCapabilities{}, err
 		}
 		return ObjectCapabilities{Reason: err.Error(), ReasonCode: EditUnsupportedObject}, nil
 	}
-	return ObjectCapabilities{Transform: true, Delete: true, Stretch: true}, nil
+	return ObjectCapabilities{Transform: true, Arrange: true, Copy: true, Delete: true, CropImage: true, ReplaceImage: true, Stretch: true}, nil
 }
 
 // signatureStampVersionDependency 判断文档级签名是否被其他历史入口共用，不改写版本语义
-// 入参: ctx 取消上下文, name 签名列表路径
+// 入参: ctx 取消Context, name 签名列表路径
 // 返回: error 历史依赖或读取错误
 func (r *Reader) signatureStampVersionDependency(ctx context.Context, name string) error {
 	if r.versionInfo != nil {
@@ -293,14 +690,96 @@ func (r *Reader) signatureStampVersionDependency(ctx context.Context, name strin
 	return nil
 }
 
-// signatureStampChanges 隔离其他签名及文档共用的描述文件和列表，不移动签名值与印章数据
-// 入参: ctx 取消上下文, name 当前签名列表, changes 按签名标识保存的外观修改
+// signatureStampSealNames 批量解析指定签名集合对应的SES电子印章名称，单次解析签名列表与去重签名文件
+// 入参: ctx 取消Context, doc 当前文档结构, sigIDs 待解析的签名标识集合
+// 返回: map[string]string 签名标识到印章名称的映射, error 取消错误
+func (r *Reader) signatureStampSealNames(ctx context.Context, doc *Document, sigIDs map[string]bool) (map[string]string, error) {
+	if r == nil || doc == nil || doc.Signatures == "" || len(sigIDs) == 0 {
+		return nil, ctx.Err()
+	}
+	listName := r.resolvePackagePath(r.ResPath(doc.Signatures))
+	if !validPackagePath(listName) {
+		return nil, ctx.Err()
+	}
+	data, err := r.readFileViewContext(ctx, listName)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	var list Signatures
+	if err := xml.Unmarshal(data, &list); err != nil {
+		return nil, ctx.Err()
+	}
+	entries, err := r.viewSignatureEntries(ctx, listName, list)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	names := make(map[string]string, len(sigIDs))
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !sigIDs[entry.ID] {
+			continue
+		}
+		if _, exists := names[entry.ID]; exists {
+			continue
+		}
+		sigPath := r.resolvePackagePath(signatureRefPath(listName, entry.BaseLoc))
+		if !validPackagePath(sigPath) {
+			continue
+		}
+		sigData, readErr := r.readFileViewContext(ctx, sigPath)
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		var sigFile SignatureFile
+		if xml.Unmarshal(sigData, &sigFile) != nil {
+			continue
+		}
+		name := ""
+		if sigFile.SignedInfo.Seal.BaseLoc != "" {
+			if sealPath := r.resolvePackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc)); validPackagePath(sealPath) {
+				if raw, sealErr := r.readFileViewContext(ctx, sealPath); sealErr == nil {
+					name = extractSESSealName(raw)
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+		}
+		if name == "" && sigFile.SignedValue != "" {
+			if valPath := r.resolvePackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue)); validPackagePath(valPath) {
+				if raw, valErr := r.readFileViewContext(ctx, valPath); valErr == nil {
+					name = extractSESSealName(raw)
+				} else if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+			}
+		}
+		names[entry.ID] = name
+		if len(names) == len(sigIDs) {
+			break
+		}
+	}
+	return names, ctx.Err()
+}
+
+// signatureStampChanges 隔离其他签名及文档共用的描述文件和列表，并按需同步MaxSignId，不移动签名值与印章数据
+// 入参: ctx 取消Context, name 当前签名列表, changes 按签名标识保存的外观修改, maxSignID 需同步更新的MaxSignId，为空表示不修改
 // 返回: map[string][]byte 当前入口的独立修改, error 引用或XML错误
-func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes map[string][]byte) (map[string][]byte, error) {
+func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes map[string][]byte, maxSignID string) (map[string][]byte, error) {
 	if err := r.signatureStampVersionDependency(ctx, name); err != nil {
 		return nil, err
 	}
-	cleanName := cleanPackagePath(name)
+	cleanName := r.resolvePackagePath(name)
 	var indexes []int
 	for index := range r.DocumentCount() {
 		if index != r.documentIndex {
@@ -338,7 +817,7 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 	references := make(map[string]int)
 	for _, node := range root.children {
 		if node.matchesOFD("Signature") {
-			references[cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))]++
+			references[r.resolvePackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))]++
 		}
 	}
 	parts := make(map[string][]byte)
@@ -354,7 +833,7 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 		if !ok {
 			continue
 		}
-		source := cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
+		source := r.resolvePackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
 		target := source
 		if shared[source] || otherSigProtected[source] || references[source] > 1 {
 			target = packageAvailableName(r, parts, source)
@@ -368,6 +847,34 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 			return nil, err
 		}
 		patches = append(patches, patch)
+	}
+	if maxSignID != "" {
+		var maxNode *editorXML
+		var firstSig *editorXML
+		for _, node := range root.children {
+			if node.matchesOFD("MaxSignId") && maxNode == nil {
+				maxNode = node
+			} else if node.matchesOFD("Signature") && firstSig == nil {
+				firstSig = node
+			}
+		}
+		if maxNode != nil {
+			beforeMax := editorImportText(data, maxNode)
+			if beforeMax != maxSignID {
+				updatedMax, err := editorXMLTextValue(data, maxNode, beforeMax, maxSignID)
+				if err != nil {
+					return nil, err
+				}
+				patches = append(patches, editorXMLPatch{start: maxNode.start, end: maxNode.end, data: updatedMax})
+			}
+		} else {
+			maxFragment := root.textXML("MaxSignId", maxSignID)
+			if firstSig != nil {
+				patches = append(patches, editorXMLPatch{start: firstSig.start, end: firstSig.start, data: maxFragment})
+			} else {
+				patches = append(patches, editorXMLPatch{start: root.close, end: root.close, data: maxFragment})
+			}
+		}
 	}
 	if len(patches) == 0 {
 		return parts, nil
@@ -388,7 +895,7 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 						continue
 					}
 				}
-				sigPath := cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
+				sigPath := r.resolvePackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
 				if !validPackagePath(sigPath) || !keepKeys[[2]string{node.attr("ID"), sigPath}] {
 					patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
 				}
@@ -421,21 +928,37 @@ func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes
 // 入参: page 页面索引, path 签名及外观标识
 // 返回: Stamp 当前外观, error 页面、签名或读取错误
 func (e *Editor) signatureStamp(page int, path ObjectPath) (Stamp, error) {
+	return e.signatureStampContext(context.Background(), page, path)
+}
+
+// signatureStampContext 按取消Context读取当前页指定签章外观，不借用其他文档或版本的缓存
+// 入参: ctx 取消Context, page 页面索引, path 签名及外观标识
+// 返回: Stamp 当前外观, error 页面、签名、取消或读取错误
+func (e *Editor) signatureStampContext(ctx context.Context, page int, path ObjectPath) (Stamp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Stamp{}, err
+	}
 	if page < 0 || page >= len(e.pages) {
 		return Stamp{}, fmt.Errorf("page index %d out of range", page)
+	}
+	if err := validateSignatureStampPath(path); err != nil {
+		return Stamp{}, err
 	}
 	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
 		return Stamp{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 	}
 	reader := e.source.reader
-	doc, err := reader.Doc()
+	doc, err := reader.docContext(ctx)
 	if err != nil {
 		return Stamp{}, err
 	}
 	if doc.Signatures == "" {
 		return Stamp{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 	}
-	stamps, err := reader.PageStamps(e.pages[page].ID)
+	stamps, err := reader.PageStampsContext(ctx, e.pages[page].ID)
 	if err != nil {
 		return Stamp{}, err
 	}
@@ -447,18 +970,163 @@ func (e *Editor) signatureStamp(page int, path ObjectPath) (Stamp, error) {
 	return Stamp{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 }
 
+// exportSignatureStampImage 导出签章外观图片字节，支持在只读内存副本上忽略Clip以导出完整原图
+// 入参: ctx 取消Context, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率, ignoreClip 是否忽略Clip导出完整原图
+// 返回: []byte 图片字节, string 格式扩展名, string 建议文件名, error 导出或取消错误
+func (e *Editor) exportSignatureStampImage(ctx context.Context, page int, path ObjectPath, dpi float64, ignoreClip bool) ([]byte, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", "", err
+	}
+	if dpi == 0 {
+		dpi = signatureStampDefaultDPI
+	}
+	if err := validateSignatureStampDPI(dpi); err != nil {
+		return nil, "", "", err
+	}
+	if err := validateSignatureStampPath(path); err != nil {
+		return nil, "", "", err
+	}
+	stamp, err := e.signatureStampContext(ctx, page, path)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if ignoreClip {
+		stamp.Clip = nil
+	}
+	base := "seal_" + signatureStampFileToken(stamp.SignatureID) + "_" + signatureStampFileToken(stamp.ID)
+	if ext, ok := signatureStampDirectFormat(stamp); ok {
+		return bytes.Clone(stamp.Data), ext, base + "." + ext, nil
+	}
+	data, err := e.renderStampPNG(ctx, stamp, dpi)
+	if err != nil {
+		return nil, "", "", err
+	}
+	return data, "png", base + ".png", nil
+}
+
+// renderStampPNG 复用编辑器字体与度量缓存构造透明背景单页视图，将签章按当前可见范围渲染为高清透明PNG
+// 入参: ctx 取消Context, stamp 签章外观, dpi 渲染分辨率
+// 返回: []byte 透明底PNG字节, error 渲染或取消错误
+func (e *Editor) renderStampPNG(ctx context.Context, stamp Stamp, dpi float64) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(stamp.Data) == 0 {
+		return nil, fmt.Errorf("empty stamp data")
+	}
+	visible := stamp.Bounds()
+	if !signatureWriteBoxValid(visible) {
+		return nil, fmt.Errorf("invalid stamp visible bounds")
+	}
+	if dpi == 0 {
+		dpi = signatureStampDefaultDPI
+	}
+	if err := validateSignatureStampDPI(dpi); err != nil {
+		return nil, err
+	}
+	wPx, hPx := math.Ceil(visible.W*dpi/25.4), math.Ceil(visible.H*dpi/25.4)
+	if !finite(wPx) || !finite(hPx) || wPx <= 0 || hPx <= 0 || wPx > signatureStampMaxRenderDim || hPx > signatureStampMaxRenderDim || wPx*hPx > signatureStampMaxRenderPixels {
+		return nil, fmt.Errorf("stamp render dimensions %.0fx%.0f exceed limit", wPx, hPx)
+	}
+	preview := stamp
+	preview.Type = strings.ToLower(strings.TrimSpace(stamp.Type))
+	if preview.Type == "" {
+		if mediaType, mediaData := probeSealMedia(stamp.Data); mediaType != "" {
+			preview.Type = mediaType
+			if len(mediaData) > 0 {
+				preview.Data = mediaData
+			}
+		}
+	}
+	preview.Box = Box{X: stamp.Box.X - visible.X, Y: stamp.Box.Y - visible.Y, W: stamp.Box.W, H: stamp.Box.H}
+	if stamp.Clip != nil {
+		clip := *stamp.Clip
+		preview.Clip = &clip
+	}
+	reader := &Reader{
+		stamps:           map[string][]Stamp{"1": {preview}},
+		sigIndexLoaded:   true,
+		pageStampsLoaded: map[string]bool{"1": true},
+		runtime:          e.runtime,
+		compatibility:    e.compatibility,
+	}
+	page := &PageContent{
+		ID:   "1",
+		Area: PageArea{PhysicalBox: fmt.Sprintf("0 0 %s %s", ofdNumber(visible.W), ofdNumber(visible.H))},
+	}
+	renderer := e.newRenderer(reader)
+	defer renderer.Close()
+	if err := renderer.SetDPI(dpi); err != nil {
+		return nil, err
+	}
+	renderer.SetTransparentBackground(true)
+	var buf bytes.Buffer
+	if err := renderer.RenderToPNGContext(ctx, page, &buf); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// loadSignatureStampContext 读取当前快照下的签名列表与活动签名条目
+// 入参: ctx 取消Context, reader 独立快照阅读器, doc 当前文档结构
+// 返回: string 签名列表路径, []byte 签名列表原文, Signatures 解析结果, []Signature 活动签名条目, error 读取或解析错误
+func (e *Editor) loadSignatureStampContext(ctx context.Context, reader *Reader, doc *Document) (string, []byte, Signatures, []Signature, error) {
+	if doc.Signatures == "" {
+		return "", nil, Signatures{}, nil, fmt.Errorf("signature appearance not found")
+	}
+	listName := reader.resolvePackagePath(reader.ResPath(doc.Signatures))
+	data, err := reader.readFileViewContext(ctx, listName)
+	if err != nil {
+		return "", nil, Signatures{}, nil, err
+	}
+	var list Signatures
+	if err := xml.Unmarshal(data, &list); err != nil {
+		return "", nil, Signatures{}, nil, err
+	}
+	entries, err := reader.viewSignatureEntries(ctx, listName, list)
+	if err != nil {
+		return "", nil, Signatures{}, nil, err
+	}
+	return listName, data, list, entries, nil
+}
+
 // changeSignatureStamps 原子修改或移除签章外观，保留签名值，由验签反映修改后的真实状态
-// 入参: ctx 取消上下文, page 页面索引, paths 签章外观路径列表, matrix 变换矩阵
+// 入参: ctx 取消Context, page 页面索引, paths 签章外观路径列表, matrix 变换矩阵，nil表示移除
 // 返回: error 修改或提交错误
 func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []ObjectPath, matrix *Matrix) error {
+	if matrix == nil {
+		return e.transformSignatureStamps(ctx, page, paths, nil)
+	}
+	matrices := make([]Matrix, len(paths))
+	for i := range matrices {
+		matrices[i] = *matrix
+	}
+	return e.transformSignatureStamps(ctx, page, paths, matrices)
+}
+
+// transformSignatureStamps 原子对多个签章外观分别施加平移缩放或批量移除，单次提交快照并记录撤销历史
+// 入参: ctx 取消Context, page 页面索引, paths 签章外观路径列表, matrices 各路径对应矩阵，nil表示全部移除
+// 返回: error 修改或提交错误
+func (e *Editor) transformSignatureStamps(ctx context.Context, page int, paths []ObjectPath, matrices []Matrix) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if matrix != nil && (matrix.b != 0 || matrix.c != 0 || matrix.a <= 0 || matrix.d <= 0) {
-		return fmt.Errorf("signature appearances support translation and positive scaling")
+	if matrices != nil && len(matrices) != len(paths) {
+		return fmt.Errorf("mismatched signature stamp transforms")
+	}
+	for _, matrix := range matrices {
+		if matrix.b != 0 || matrix.c != 0 || matrix.a <= 0 || matrix.d <= 0 {
+			return fmt.Errorf("signature appearances support translation and positive scaling")
+		}
 	}
 	reader, err := e.readerContext(ctx, nil)
 	if err != nil {
@@ -472,22 +1140,13 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	if page < 0 || page >= len(doc.Pages.Page) {
 		return fmt.Errorf("page index %d out of range", page)
 	}
-	listName := reader.ResPath(doc.Signatures)
-	data, err := reader.readFileViewContext(ctx, listName)
-	if err != nil {
-		return err
-	}
-	var list Signatures
-	if err := xml.Unmarshal(data, &list); err != nil {
-		return err
-	}
-	entries, err := reader.viewSignatureEntries(ctx, listName, list)
+	listName, listData, _, entries, err := e.loadSignatureStampContext(ctx, reader, doc)
 	if err != nil {
 		return err
 	}
 	files := make(map[string]*signatureStampEdit)
 	seen := make(map[[2]string]bool, len(paths))
-	for _, path := range paths {
+	for i, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -500,18 +1159,18 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 		if index < 0 {
 			return fmt.Errorf("signature not found: %s", path.Signature)
 		}
-		name := signatureRefPath(listName, entries[index].BaseLoc)
+		name := reader.resolvePackagePath(signatureRefPath(listName, entries[index].BaseLoc))
 		file := files[path.Signature]
 		if file == nil {
-			data, err := reader.readFileViewContext(ctx, name)
+			sigData, err := reader.readFileViewContext(ctx, name)
 			if err != nil {
 				return err
 			}
-			root, err := parseEditorXMLContext(ctx, data)
+			root, err := parseEditorXMLContext(ctx, sigData)
 			if err != nil {
 				return err
 			}
-			file = &signatureStampEdit{data: data, root: root}
+			file = &signatureStampEdit{data: sigData, root: root}
 			files[path.Signature] = file
 		}
 		info := file.root.child("SignedInfo")
@@ -528,10 +1187,11 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 		if target == nil {
 			return fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 		}
-		if matrix == nil {
+		if matrices == nil {
 			file.patches = append(file.patches, editorXMLPatch{start: target.start, end: target.end})
 			continue
 		}
+		matrix := matrices[i]
 		box, err := parseSignatureStampBox(target.attr("Boundary"))
 		if err != nil {
 			return err
@@ -540,7 +1200,7 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 		if !signatureWriteBoxValid(box) {
 			return fmt.Errorf("invalid signature appearance boundary")
 		}
-		if *matrix == IdentityMatrix() {
+		if matrix == IdentityMatrix() {
 			continue
 		}
 		patch, err := editorXMLAttributePatch(file.data, target, "Boundary", signatureWriteBox(box))
@@ -572,6 +1232,281 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 			changes[id] = editorPatchXML(file.data, file.patches)
 		}
 	}
+	return e.commitSignatureStampChanges(ctx, reader, listName, listData, changes, "")
+}
+
+// editSignatureStampCrop 更新或移除单个签章外观的Clip属性并提交快照
+// 入参: ctx 取消Context, page 页面索引, path 签章路径, box 页面绝对裁剪框，nil表示清空Clip
+// 返回: error 修改或提交错误
+func (e *Editor) editSignatureStampCrop(ctx context.Context, page int, path ObjectPath, box *Box) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reader, err := e.readerContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	doc, err := reader.docContext(ctx)
+	if err != nil {
+		return err
+	}
+	if page < 0 || page >= len(doc.Pages.Page) {
+		return fmt.Errorf("page index %d out of range", page)
+	}
+	listName, listData, _, entries, err := e.loadSignatureStampContext(ctx, reader, doc)
+	if err != nil {
+		return err
+	}
+	index := slices.IndexFunc(entries, func(signature Signature) bool { return signature.ID == path.Signature })
+	if index < 0 {
+		return fmt.Errorf("signature not found: %s", path.Signature)
+	}
+	name := reader.resolvePackagePath(signatureRefPath(listName, entries[index].BaseLoc))
+	sigData, err := reader.readFileViewContext(ctx, name)
+	if err != nil {
+		return err
+	}
+	root, err := parseEditorXMLContext(ctx, sigData)
+	if err != nil {
+		return err
+	}
+	info := root.child("SignedInfo")
+	if info == nil {
+		return fmt.Errorf("missing SignedInfo")
+	}
+	var target *editorXML
+	for _, node := range info.children {
+		if node.matchesOFD("StampAnnot") && node.attr("ID") == path.ID && sameResourceID(node.attr("PageRef"), doc.Pages.Page[page].ID) {
+			target = node
+			break
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
+	}
+	var clipVal *string
+	if box != nil {
+		boundary, err := parseSignatureStampBox(target.attr("Boundary"))
+		if err != nil {
+			return err
+		}
+		x0, y0 := max(boundary.X, box.X), max(boundary.Y, box.Y)
+		x1, y1 := min(boundary.X+boundary.W, box.X+box.W), min(boundary.Y+boundary.H, box.Y+box.H)
+		w, h := x1-x0, y1-y0
+		if !finite(w) || !finite(h) || w <= 1e-9 || h <= 1e-9 {
+			return fmt.Errorf("crop box does not intersect signature appearance")
+		}
+		rel := Box{X: x0 - boundary.X, Y: y0 - boundary.Y, W: w, H: h}
+		if !(rel.X <= 1e-9 && rel.Y <= 1e-9 && math.Abs(rel.W-boundary.W) <= 1e-9 && math.Abs(rel.H-boundary.H) <= 1e-9) {
+			encoded := signatureWriteBox(rel)
+			clipVal = &encoded
+		}
+	}
+	if clipVal == nil && !target.hasAttr("Clip") || clipVal != nil && target.hasAttr("Clip") && target.attr("Clip") == *clipVal {
+		return nil
+	}
+	patch, err := editorXMLAttributeChange(sigData, target, "Clip", clipVal)
+	if err != nil {
+		return err
+	}
+	changes := map[string][]byte{path.Signature: editorPatchXML(sigData, []editorXMLPatch{patch})}
+	return e.commitSignatureStampChanges(ctx, reader, listName, listData, changes, "")
+}
+
+// copySignatureStampPaths 扫描全部签名标识上限并在对应Signature.xml中批量克隆StampAnnot，同步更新Signatures.xml的MaxSignId
+// 入参: ctx 取消Context, srcPage 源页索引, paths 源签章路径列表, dstPage 目标页索引, dx 横向位移, dy 纵向位移
+// 返回: []ObjectPath 新签章路径列表, error 克隆或提交错误
+func (e *Editor) copySignatureStampPaths(ctx context.Context, srcPage int, paths []ObjectPath, dstPage int, dx, dy float64) ([]ObjectPath, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !finite(dx) || !finite(dy) {
+		return nil, fmt.Errorf("invalid signature stamp copy offset")
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	reader, err := e.readerContext(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	doc, err := reader.docContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if srcPage < 0 || srcPage >= len(doc.Pages.Page) {
+		return nil, fmt.Errorf("page index %d out of range", srcPage)
+	}
+	if dstPage < 0 || dstPage >= len(doc.Pages.Page) {
+		return nil, fmt.Errorf("page index %d out of range", dstPage)
+	}
+	listName, listData, list, entries, err := e.loadSignatureStampContext(ctx, reader, doc)
+	if err != nil {
+		return nil, err
+	}
+	srcPageID, dstPageID := doc.Pages.Page[srcPage].ID, doc.Pages.Page[dstPage].ID
+	var seq signatureIDSequence
+	seq.observe(list.MaxSignID)
+	allUsed := make(map[string]bool, len(list.List)*2)
+	sigRawCache := make(map[string][]byte, len(list.List))
+	for _, ref := range list.List {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if ref.ID != "" {
+			allUsed[ref.ID] = true
+			seq.observe(ref.ID)
+		}
+		sigLoc := reader.resolvePackagePath(signatureRefPath(listName, ref.BaseLoc))
+		if !validPackagePath(sigLoc) {
+			continue
+		}
+		sigData, ok := sigRawCache[sigLoc]
+		if !ok {
+			var readErr error
+			sigData, readErr = reader.readFileViewContext(ctx, sigLoc)
+			if readErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			sigRawCache[sigLoc] = sigData
+		}
+		sigFile, parseErr := parseSignatureFile(sigData)
+		if parseErr != nil {
+			continue
+		}
+		for _, stamp := range sigFile.SignedInfo.StampAnnot {
+			if stamp.ID != "" {
+				allUsed[stamp.ID] = true
+				seq.observe(stamp.ID)
+			}
+		}
+	}
+	if err := observeDocumentSignatureIDs(ctx, reader, reader.documentIndex, listName, &seq); err != nil {
+		return nil, err
+	}
+	files := make(map[string]*signatureStampCopyFile)
+	seen := make(map[[2]string]bool, len(paths))
+	result := make([]ObjectPath, len(paths))
+	for i, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := validateSignatureStampPath(path); err != nil {
+			return nil, err
+		}
+		key := [2]string{path.Signature, path.ID}
+		if seen[key] {
+			return nil, fmt.Errorf("invalid or duplicate signature appearance path")
+		}
+		seen[key] = true
+		index := slices.IndexFunc(entries, func(signature Signature) bool { return signature.ID == path.Signature })
+		if index < 0 {
+			return nil, fmt.Errorf("signature not found: %s", path.Signature)
+		}
+		file := files[path.Signature]
+		if file == nil {
+			name := reader.resolvePackagePath(signatureRefPath(listName, entries[index].BaseLoc))
+			sigData, ok := sigRawCache[name]
+			if !ok {
+				var readErr error
+				sigData, readErr = reader.readFileViewContext(ctx, name)
+				if readErr != nil {
+					return nil, readErr
+				}
+			}
+			root, err := parseEditorXMLContext(ctx, sigData)
+			if err != nil {
+				return nil, err
+			}
+			info := root.child("SignedInfo")
+			if info == nil {
+				return nil, fmt.Errorf("missing SignedInfo")
+			}
+			used := make(map[string]bool)
+			insertPos := info.close
+			for _, node := range info.children {
+				if node.matchesOFD("StampAnnot") {
+					if id := node.attr("ID"); id != "" {
+						used[id] = true
+						allUsed[id] = true
+						seq.observe(id)
+					}
+					insertPos = node.end
+				}
+			}
+			file = &signatureStampCopyFile{data: sigData, root: root, insertPos: insertPos, used: used}
+			files[path.Signature] = file
+		}
+		info := file.root.child("SignedInfo")
+		var target *editorXML
+		for _, node := range info.children {
+			if node.matchesOFD("StampAnnot") && node.attr("ID") == path.ID && sameResourceID(node.attr("PageRef"), srcPageID) {
+				target = node
+				break
+			}
+		}
+		if target == nil {
+			return nil, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
+		}
+		box, err := parseSignatureStampBox(target.attr("Boundary"))
+		if err != nil {
+			return nil, err
+		}
+		moved := Box{X: box.X + dx, Y: box.Y + dy, W: box.W, H: box.H}
+		if !signatureWriteBoxValid(moved) {
+			return nil, fmt.Errorf("invalid signature appearance boundary")
+		}
+		var newID string
+		for {
+			candidate, err := seq.next()
+			if err != nil {
+				return nil, err
+			}
+			if !allUsed[candidate] && !file.used[candidate] && ofdXMLIDValid(candidate) {
+				newID = candidate
+				allUsed[newID] = true
+				file.used[newID] = true
+				break
+			}
+		}
+		cloned, err := cloneSignatureStampNode(file.data, target, newID, dstPageID, moved)
+		if err != nil {
+			return nil, err
+		}
+		file.clones.Write(cloned)
+		result[i] = ObjectPath{ID: newID, Signature: path.Signature}
+	}
+	changes := make(map[string][]byte, len(files))
+	for id, file := range files {
+		if file.clones.Len() != 0 {
+			changes[id] = editorPatchXML(file.data, []editorXMLPatch{{start: file.insertPos, end: file.insertPos, data: file.clones.Bytes()}})
+		}
+	}
+	maxSignID := ""
+	if len(changes) != 0 {
+		maxSignID = "s" + strconv.FormatUint(uint64(seq), 10)
+	}
+	if err := e.commitSignatureStampChanges(ctx, reader, listName, listData, changes, maxSignID); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// commitSignatureStampChanges 隔离共享签名描述、校验受保护依赖并原子提交资源快照
+// 入参: ctx 取消Context, reader 独立快照阅读器, listName 签名列表路径, listData 签名列表原文, changes 按签名标识保存的修改, maxSignID 需同步更新的MaxSignId
+// 返回: error 依赖、版本或提交错误
+func (e *Editor) commitSignatureStampChanges(ctx context.Context, reader *Reader, listName string, listData []byte, changes map[string][]byte, maxSignID string) error {
 	if len(changes) == 0 {
 		return nil
 	}
@@ -579,7 +1514,7 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	for id := range changes {
 		modified[id] = true
 	}
-	changes, err = reader.signatureStampChanges(ctx, listName, changes)
+	changes, err := reader.signatureStampChanges(ctx, listName, changes, maxSignID)
 	if err != nil {
 		return err
 	}
@@ -591,7 +1526,7 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 	cleanList := reader.resolvePackagePath(listName)
 	detachedPrunedList := ""
 	if changes[ofdPath] != nil && !dependencies[cleanList] {
-		prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanList, data, reader.documentIndex, nil)
+		prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanList, listData, reader.documentIndex, nil)
 		if pruneErr != nil {
 			return pruneErr
 		}
@@ -621,7 +1556,7 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 		}
 	}
 	for _, file := range slices.Sorted(maps.Keys(changes)) {
-		clean := cleanPackagePath(file)
+		clean := reader.resolvePackagePath(file)
 		if detachedPrunedList != "" && clean == detachedPrunedList && !dependencies[clean] {
 			continue
 		}

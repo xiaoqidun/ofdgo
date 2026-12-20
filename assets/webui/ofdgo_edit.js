@@ -1040,6 +1040,7 @@ export class CanvasEditor {
 		this.parentNodes = new Set();
 		this.parentItems = new Set();
 		this.tool = "";
+		this.eraseScope = null;
 		this.clearSeq = 0;
 		this.postCommitSelection = null;
 		this.postCommitSeq = 0;
@@ -1367,6 +1368,7 @@ export class CanvasEditor {
 		this.indexFrames.clear();
 		this.hoverEvent = null;
 		this.hovered = null;
+		this.eraseScope = null;
 		this.pageItemMap.clear();
 		if (!keepInk) this.clearInkQueue(true);
 		this.syncActiveEditShells();
@@ -1413,7 +1415,43 @@ export class CanvasEditor {
 		this.syncActiveEditShells();
 	}
 
-	hydrateObjectDetail(index, detail) {
+	singleSelectionHandles(item) {
+		const handles = !canEditObject(item, "transform") ? [] : lineShape(item.shape) ? ["start", "end"]
+			: item.shape || item.oriented || canEditObject(item, "stretch") ? ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
+				: item.type === "TextObject" && canEditObject(item, "reflow") && canEditObject(item, "layoutKnown") && isAxisAlignedMatrix(item.textFrame?.matrix)
+					? ["nw", "ne", "sw", "se", "w", "e"] : ["nw", "ne", "sw", "se"];
+		if (canRotateObject(item)) handles.push("rotate");
+		return handles;
+	}
+
+	syncSingleSelectionHandles(item) {
+		if (!item?.node) return;
+		const wanted = this.singleSelectionHandles(item);
+		const existing = new Map();
+		for (const child of [...item.node.children]) {
+			const corner = child.dataset.corner;
+			if (!corner) continue;
+			if (wanted.includes(corner) && !existing.has(corner)) existing.set(corner, child);
+			else child.remove();
+		}
+		for (const corner of wanted) {
+			let handle = existing.get(corner);
+			if (!handle) {
+				handle = document.createElement("span");
+				handle.className = `edit-handle edit-${corner}`;
+				handle.dataset.corner = corner;
+				item.node.append(handle);
+			}
+			if (item.type === "TextObject" && (corner === "w" || corner === "e")) {
+				const title = isFixedTextWidth(item) ? "拖动调宽，双击自适应" : "拖动调宽";
+				if (handle.title !== title) handle.title = title;
+			} else if (handle.title) {
+				handle.removeAttribute("title");
+			}
+		}
+	}
+
+	hydrateObjectDetail(index, detail, options = null) {
 		if (!detail || detail.id == null) return null;
 		const entry = this.pageItemMap.get(index);
 		if (!entry) return null;
@@ -1448,25 +1486,84 @@ export class CanvasEditor {
 			if (item.node.title !== title) item.node.title = title;
 			item.node.classList.toggle("edit-contour", item.needContour);
 			item.node.classList.toggle("edit-framed", item.framed);
-			if (!this.drag && !this.input) this.place(item);
+			const isTable = item.type === "TableObject";
+			item.node.classList.toggle("edit-table", isTable);
+			if (isTable) {
+				let frame = item._tableFrame?.parentNode === item.node ? item._tableFrame : item.node.querySelector(":scope > .edit-table-frame");
+				if (!frame) {
+					frame = document.createElement("div");
+					frame.className = "edit-table-frame";
+					item.node.prepend(frame);
+				}
+				item._tableFrame = frame;
+			} else {
+				if (item._tableFrame) {
+					item._tableFrame.remove();
+					item._tableFrame = null;
+				}
+				if (item._tableOverlay) {
+					item._tableOverlay.remove();
+					item._tableOverlay = null;
+				}
+			}
 		}
 		if (this.selected === item && !this.drag && !this.input) {
-			this.setSelection([item], true);
+			this.ensureNode(item);
+			if (item.node) {
+				item.node.classList.add("selected");
+				item.node.classList.remove("multi-selected");
+				item.node.setAttribute("data-pressed", "true");
+			}
+			if (item.needContour) this.ensureContour(item);
+			this.syncSingleSelectionHandles(item);
+			this.place(item);
 		} else if (this.isSelectedItem(item) && !this.drag) {
 			if (item.needContour && this.selectedSet.size <= VIRTUAL_EDIT_THRESHOLD) {
 				this.ensureContour(item);
-				this.place(item);
 			}
+			if (item.node && !this.input) this.place(item);
+			if (!options?.deferMultiSync && this.selected?.items && !this.input) this.syncMultiSelection();
 		} else if (this.hovered === item && item.needContour && this.enabled && !this.tool && !this.input && !this.crop) {
 			this.ensureContour(item);
+			this.place(item);
+		} else if (item.node && !this.drag && !this.input) {
 			this.place(item);
 		}
 		return item;
 	}
 
+	syncMultiSelection() {
+		const selected = this.selected;
+		if (!selected?.items?.length || !selected.node) return;
+		Object.assign(selected, selectionBounds(selected.items));
+		const corners = canEditObject(selected, "transform") ? ["nw", "ne", "sw", "se"] : [];
+		if (canRotateObject(selected)) corners.push("rotate");
+		const existing = [...selected.node.children].map(handle => handle.dataset.corner || "");
+		if (existing.length !== corners.length || existing.some((corner, idx) => corner !== corners[idx])) {
+			selected.node.replaceChildren();
+			for (const corner of corners) {
+				const handle = document.createElement("span");
+				handle.className = `edit-handle edit-${corner}`;
+				handle.dataset.corner = corner;
+				selected.node.append(handle);
+			}
+		}
+		this.place(selected);
+	}
+
 	setTool(tool) {
 		this.cancel();
 		this.setHovered(null);
+		const wasErase = this.tool.startsWith("erase-");
+		const isErase = Boolean(tool && tool.startsWith("erase-"));
+		if (isErase && !wasErase) {
+			const selected = this.items();
+			const scopePage = selected[0]?.index;
+			const scopeParent = selected.length ? this.activeParent(scopePage, selected) : "";
+			this.eraseScope = scopeParent ? { index: scopePage, parent: scopeParent } : null;
+		} else if (!isErase) {
+			this.eraseScope = null;
+		}
 		this.tool = tool;
 		this.viewer.classList.toggle("editing-draw", Boolean(tool));
 		if (tool) {
@@ -2242,20 +2339,7 @@ export class CanvasEditor {
 			const item = items[0];
 			this.ensureNode(item);
 			if (item.needContour) this.ensureContour(item);
-			const handles = !canEditObject(item, "transform") ? [] : lineShape(item.shape) ? ["start", "end"]
-				: item.shape || item.oriented || canEditObject(item, "stretch") ? ["nw", "n", "ne", "e", "se", "s", "sw", "w"]
-					: item.type === "TextObject" && canEditObject(item, "reflow") && canEditObject(item, "layoutKnown") && isAxisAlignedMatrix(item.textFrame?.matrix)
-						? ["nw", "ne", "sw", "se", "w", "e"] : ["nw", "ne", "sw", "se"];
-			if (canRotateObject(item)) handles.push("rotate");
-			for (const corner of handles) {
-				const handle = document.createElement("span");
-				handle.className = `edit-handle edit-${corner}`;
-				handle.dataset.corner = corner;
-				if (item.type === "TextObject" && (corner === "w" || corner === "e")) {
-					handle.title = isFixedTextWidth(item) ? "拖动调宽，双击自适应" : "拖动调宽";
-				}
-				item.node.append(handle);
-			}
+			this.syncSingleSelectionHandles(item);
 			this.place(item);
 		}
 		for (const item of items) {
@@ -2396,6 +2480,7 @@ export class CanvasEditor {
 		this.cancel();
 		this.pendingSelection = null;
 		this.select(null);
+		if (!this.tool.startsWith("erase-")) this.eraseScope = null;
 	}
 
 	start(event) {
@@ -3612,10 +3697,20 @@ export class CanvasEditor {
 		const surface = event.target.closest(".page-surface") || this.nearestSurface(event);
 		const page = this.pages.get(surface);
 		if (!page) return;
+		let eraseParent = "";
+		let items;
+		if (this.tool !== "erase-redact" && this.eraseScope?.parent) {
+			if (this.eraseScope.index !== page.index) return;
+			eraseParent = this.eraseScope.parent;
+			items = page.items.filter(item => (item.parent || "") === eraseParent);
+			if (!items.length) return;
+		} else {
+			items = page.items.filter(item => !(item.parent || ""));
+		}
 		event.preventDefault();
 		this.focus();
 		const rect = surface.getBoundingClientRect(), rotation = this.options.rotation();
-		this.drag = { erase: this.tool, page, surface, items: page.items.filter(item => !item.parent),
+		this.drag = { erase: this.tool, page, surface, parent: eraseParent, items,
 			erased: new Set(), eraseQueue: [], shape: "rectangle", pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY,
 			origin: pagePoint(event.clientX, event.clientY, rect, page, rotation), rect, rotation };
 		if (this.tool === "erase-region") Object.assign(this.drag, this.createPreview(surface, page, "rectangle",
@@ -3705,7 +3800,7 @@ export class CanvasEditor {
 			drag.lastErasePoint = point;
 			if (!prev) {
 				const hitIndex = this.ensureHitIndex(drag.page);
-				const hit = hitIndex.query(point, tolerance).find(item => !item.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
+				const hit = hitIndex.query(point, tolerance).find(item => (item.parent || "") === drag.parent && !drag.erased.has(item) && this.contains(item, point, tolerance));
 				if (hit) this.markErased(drag, hit);
 				continue;
 			}
@@ -3713,7 +3808,7 @@ export class CanvasEditor {
 			const maxX = Math.max(prev.x, point.x) + tolerance, maxY = Math.max(prev.y, point.y) + tolerance;
 			const hitIndex = this.ensureHitIndex(drag.page);
 			const candidates = hitIndex.queryIntersects({ x: minX, y: minY, width: maxX - minX, height: maxY - minY })
-				.filter(item => !item.parent && !drag.erased.has(item));
+				.filter(item => (item.parent || "") === drag.parent && !drag.erased.has(item));
 			if (!candidates.length) continue;
 			const contourCandidates = [];
 			for (let c = 0; c < candidates.length; c++) {

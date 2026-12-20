@@ -213,7 +213,11 @@ function buildCanvasEditorOptions() {
 	},
 	onDelete: (item) => changeDocument(item.items ? "ofdgoDeleteObjects" : "ofdgoDeleteObject", item),
 	onErase: (items, box, points) => {
-		const blocked = items.find(item => !canEditObject(item, box ? "arrange" : "delete"));
+		if (box || points) {
+			items = items.filter(item => item.type !== "Signature");
+			if (!items.length) { setStatus("签章暂不支持局部擦除"); return false; }
+		}
+		const blocked = items.find(item => !canEditObject(item, box || points ? (item.scoped ? "transform" : "arrange") : "delete"));
 		if (blocked) { setStatus(objectEditReason(blocked) || "对象暂不可擦除"); return false; }
 		const item = { index: items[0].index, id: items.map(item => item.id), items };
 		if (points) return changeDocument("ofdgoEraseObjectsPath", item, points);
@@ -293,7 +297,7 @@ let canvasEditor = {
 	},
 	setTool() {}, clear() {}, clearSelection() {}, clearPages() {}, detachPage() {}, cancel() {}, cancelNudge() {}, discardPendingNudge() { return false; },
 	closeText() {}, closeCrop() {}, select() {}, selectAll() {}, setSelection() {}, items() { return []; }, pageItems() { return []; },
-	pageItem() { return null; }, place() {}, placeAll() {}, rebindArtwork() {}, mount() {}, hydrateObjectDetail() { return null; },
+	pageItem() { return null; }, place() {}, placeAll() {}, rebindArtwork() {}, mount() {}, hydrateObjectDetail() { return null; }, syncMultiSelection() {},
 	hasPageInk() { return false; }, isSelectedItem() { return false; }, contains() { return false; }, itemsAt() { return []; },
 	keyDown() {}, setTextError() {}, setTextStyle() {}, previewSourceText() {}, recordSourceText() {}, promoteText() {}, editText() {}, startCrop() {}, textUndo() {},
 	textChanged() { return false; }, cropChanged() { return false; }, nudgeChanged() { return false; },
@@ -313,7 +317,7 @@ const pageView = createPageView({
 	enablePageDrag, formatSize,
 	hasPendingCanvasEdit: (tab = documentTab(), keepText = false) => hasPendingCanvasEdit(tab, keepText === true ? true : { keepText: Boolean(keepText), keepHeaderFooter: true }),
 	isDocumentSelection, isForegroundDocument, mountAnnotationNotes,
-	mountEditorObjects, mountPageLinks, loadPageObjects, onViewerScrollSettled: () => wakeCompleteSource(documentTab()), onRotate: () => tableController.syncOverlay(tableController.activeItem()), pageCan, pageIndexByID, pageStatus,
+	mountEditorObjects, mountPageLinks, loadPageObjects, prehydratePageObjects, onViewerScrollSettled: () => wakeCompleteSource(documentTab()), onRotate: () => tableController.syncOverlay(tableController.activeItem()), pageCan, pageIndexByID, pageStatus,
 	releaseMediaPlayers, renderSearchHighlights, loadEditorMembers, scheduleOpenActions,
 	selectThumbnailPage: (event, index) => headerFooterController.isActive() ? runViewAction(() => pageView.renderPage(index)) : selectThumbnailPage(event, index),
 	setBusy, setPageOpenAction, setProgress, setStatus, showError, syncPageID, syncPageSelection, syncThumbnailTabIndex,
@@ -353,7 +357,7 @@ async function loadCellRichFonts(item, model, tab = documentTab()) {
 		return callTabWASM(tab, name, ...args);
 	};
 	const nonEmpty = model.runs.some(run => run.text);
-	const fontData = nonEmpty ? await callWASM("ofdgoRichTextFonts", JSON.stringify(model)) : [];
+	const fontData = nonEmpty ? await callWASM("ofdgoRichTextFonts", JSON.stringify(model), item.index, item.id) : [];
 	const resources = new Map(fontData.map(font => [font.key, font.data]));
 	const faces = new Map(), pending = [...new Set(model.runs.map(run => run.format.font).filter(Boolean))];
 	await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
@@ -401,6 +405,7 @@ function buildTableControllerOptions() {
 		waitLightEdit,
 		commitPendingEdit,
 		hasPendingCanvasEdit,
+		ensureObjectDetails,
 		pageCan,
 		visiblePageBounds,
 		updateObjectControls,
@@ -1433,7 +1438,7 @@ el.cropImageButton.addEventListener("click", async () => {
 	const tab = documentTab();
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return;
 	const item = canvasEditor.selected;
-	if (isForegroundDocument(tab) && item?.type === "ImageObject") return startImageCrop(item);
+	if (isForegroundDocument(tab) && item && !item.items && (item.type === "ImageObject" || item.type === "Signature") && canEditObject(item, "cropImage")) return startImageCrop(item);
 });
 editorSelect(el.imageFit, mode => {
 	const item = canvasEditor.selected;
@@ -1448,10 +1453,11 @@ el.resetCropButton.addEventListener("click", async () => {
 	const tab = documentTab();
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab, { requireEditing: true })) return;
 	const item = canvasEditor.selected;
-	if (!isForegroundDocument(tab) || !item) return;
-	if (item?.scoped) return changeDocument("ofdgoResetCompositeCrop", item);
+	if (!isForegroundDocument(tab) || !item || item.items) return;
+	if (item.type === "Signature") return changeDocument("ofdgoResetImageCrop", item);
+	if (item.scoped) return changeDocument("ofdgoResetCompositeCrop", item);
 	if (canEditObject(item, "resetCrop")) return changeDocument("ofdgoResetImageCrop", item);
-	if (item?.imageBounds) return canvasEditor.options.onCrop(item, item.imageBounds);
+	if (item.imageBounds) return canvasEditor.options.onCrop(item, item.imageBounds);
 });
 for (const [button, direction, command] of [[el.undoButton, -1, "ofdgoUndo"], [el.redoButton, 1, "ofdgoRedo"]]) {
 	button.addEventListener("click", async () => {
@@ -1941,6 +1947,7 @@ el.objectStyleForm.addEventListener("submit", async event => {
 			}
 		}
 	}
+	if (resolved.items.some(member => member.type === "Signature")) { el.objectStylePanel.close(); return; }
 	const style = readObjectStyle(resolved.item);
 	if (await changeDocument("ofdgoStyleObjects", { ...resolved.item, id: resolved.items.map(member => member.id) }, style)) {
 		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
@@ -1958,8 +1965,10 @@ el.structureAction.addEventListener("change", refreshStructureFields);
 document.querySelector("#structureAttributeAdd").addEventListener("click", () => addStructureAttribute());
 document.querySelector("#structureReferenceAdd").addEventListener("click", () => addStructureReference());
 document.querySelector("#structureSelection").addEventListener("click", () => {
-	const items = canvasEditor.items();
-	if (!items.length) { el.structureStatus.textContent = "尚未选择图元"; return; }
+	const selected = canvasEditor.items();
+	if (!selected.length) { el.structureStatus.textContent = "尚未选择图元"; return; }
+	const items = selected.filter(isPageGraphicItem);
+	if (!items.length) { el.structureStatus.textContent = "仅支持正文图元"; return; }
 	const page = state.doc.pages[items[0].index];
 	addStructureReference({ pageId: page.id, objectIds: items.map(item => item.id) });
 });
@@ -2508,7 +2517,7 @@ document.querySelector("#objectActionsButton").addEventListener("click", async (
 	const resolved = resolveEditorTarget(state.styleTarget);
 	if (!resolved || resolved.stale) { el.objectStylePanel.close(); return; }
 	const item = resolved.item;
-	if (!item || item.scoped || item.items || item.type === "Annotation") return;
+	if (!item || item.items || item.type === "Annotation" || item.type === "Signature") return;
 	const original = state.objectLinkOriginal;
 	if ((el.objectLinkKind.value !== original.kind || el.objectLinkAddress.value !== original.address || el.objectLinkPage.value !== original.page)
 		&& !await requestConfirmation("链接尚未应用，放弃链接更改？")) return;
@@ -3388,6 +3397,7 @@ function snapshotEditorItem(item) {
 		type: item.type,
 		order: item.order,
 		scoped: Boolean(item.scoped),
+		template: item.template,
 		container: item.container,
 		parent: item.parent,
 		richText: Boolean(item.richText),
@@ -3426,13 +3436,14 @@ function resolveEditorTarget(target) {
 }
 
 async function openObjectBounds() {
+	if (el.objectBoundsPanel.open) return;
 	const currentItem = canvasEditor.selected;
 	if (currentItem) {
 		const members = currentItem.items || [currentItem];
 		if (members.some(member => member?.lite)) {
 			const tab = documentTab(), openSeq = tab.state.openSeq;
 			await ensureObjectDetails(tab, currentItem.index, members, { priority: 0 });
-			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || canvasEditor.selected !== currentItem) return;
+			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || canvasEditor.selected !== currentItem || el.objectBoundsPanel.open) return;
 		}
 	}
 	const target = snapshotEditorTarget();
@@ -3487,13 +3498,14 @@ function syncObjectLink(item) {
 }
 
 async function openObjectStyle() {
+	if (el.objectStylePanel.open) return;
 	const currentItem = canvasEditor.selected;
 	if (currentItem) {
 		const members = currentItem.items || [currentItem];
 		if (members.some(member => member?.lite)) {
 			const tab = documentTab(), openSeq = tab.state.openSeq;
 			await ensureObjectDetails(tab, currentItem.index, members, { priority: 0 });
-			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || canvasEditor.selected !== currentItem) return;
+			if (!isForegroundDocument(tab) || openSeq !== tab.state.openSeq || canvasEditor.selected !== currentItem || el.objectStylePanel.open) return;
 		}
 	}
 	const target = snapshotEditorTarget();
@@ -3505,7 +3517,8 @@ async function openObjectStyle() {
 	el.ungroupObjectButton.disabled = items.length !== 1 || Boolean(items[0].richText) || !canEditObject(items[0], "ungroup");
 	el.copyStyleButton.disabled = items.length !== 1 || !canCopyStyle(items[0]);
 	el.pasteStyleButton.disabled = !state.styleClipboard || !items.every(item => item.type === state.styleClipboard && canCopyStyle(item));
-	el.exportSelectionButton.disabled = !items.length || items.some(item => item.type === "Signature");
+	const hasSignature = items.some(item => item.type === "Signature");
+	el.exportSelectionButton.disabled = !items.length;
 	const clip = workspace.objectClipboard;
 	const pasteParent = items.length === 1 && items[0].type === "CompositeObject" && !items[0].richText && canEditObject(items[0], "children")
 		? items[0].id : pasteScopeParent(canvasEditor.selected);
@@ -3513,9 +3526,9 @@ async function openObjectStyle() {
 	el.pasteIntoButton.disabled = !(clip && state.objectClipboardToken === clip.token) || !pageCan("insert") || blockedContainer;
 	el.pasteIntoButton.textContent = pasteParent ? "粘入容器" : "粘贴";
 	const shared = (key, fallback) => items.every(item => (item[key] ?? fallback) === (items[0][key] ?? fallback)) ? items[0][key] ?? fallback : null;
-	el.objectLinkFields.hidden = items.length !== 1 || items[0].scoped || items[0].type === "Annotation";
+	el.objectLinkFields.hidden = items.length !== 1 || items[0].type === "Annotation" || hasSignature;
 	syncObjectLink(items[0]);
-	el.objectBorderFields.hidden = items.length !== 1 || items[0].scoped || items[0].type !== "ImageObject";
+	el.objectBorderFields.hidden = items.length !== 1 || items[0].type !== "ImageObject";
 	const border = items[0].borderStyle ? JSON.parse(items[0].borderStyle) : null;
 	el.borderEnabled.checked = Boolean(border);
 	el.borderWidth.value = String(border?.LineWidth ?? .353);
@@ -3530,7 +3543,7 @@ async function openObjectStyle() {
 		HorizontalRadius: el.borderHorizontal.value, VerticalRadius: el.borderVertical.value,
 		Color: el.borderColor.value, unlocked: false
 	};
-	el.objectGradientFields.hidden = items.length !== 1 || items[0].scoped || items[0].type !== "PathObject" || !items[0].paintSize || !canEditObject(items[0], "paint");
+	el.objectGradientFields.hidden = items.length !== 1 || items[0].type !== "PathObject" || !items[0].paintSize || !canEditObject(items[0], "paint");
 	state.gradientForms = {};
 	for (const target of ["fill", "stroke"]) {
 		const gradient = items[0][`${target}Gradient`], base = gradient ? JSON.parse(gradient.paint) : null;
@@ -3548,7 +3561,7 @@ async function openObjectStyle() {
 	loadGradientForm("fill");
 	state.patternForms = {};
 	for (const target of ["fill", "stroke"]) {
-		const pattern = items.length === 1 && !items[0].scoped && !items[0].richText ? items[0][`${target}Pattern`] : null;
+		const pattern = items.length === 1 && !items[0].richText ? items[0][`${target}Pattern`] : null;
 		if (pattern) state.patternForms[target] = Object.fromEntries(Object.entries(pattern).map(([key, value]) => [key, String(value)]));
 	}
 	state.patternOriginal = JSON.stringify(state.patternForms);
@@ -3557,8 +3570,13 @@ async function openObjectStyle() {
 	el.patternTarget.value = state.patternForms.fill ? "fill" : "stroke";
 	loadPatternForm(el.patternTarget.value);
 	const alpha = items.some(item => item.alphaMixed) ? null : shared("alpha", 255), dash = shared("dashPattern", "");
+	const opacityRow = el.objectOpacity.closest(".form-row");
+	if (opacityRow) opacityRow.hidden = hasSignature;
+	el.objectOpacity.disabled = hasSignature;
 	el.objectOpacity.value = alpha === null ? "" : String(Math.round((1 - alpha / 255) * 10000) / 100);
 	el.objectOpacity.placeholder = alpha === null ? "混合" : "";
+	const styleSubmit = el.objectStyleForm.querySelector('[type="submit"]');
+	if (styleSubmit) styleSubmit.disabled = hasSignature;
 	el.objectStrokeFields.hidden = !items.every(item => item.type === "PathObject" && (!item.scoped || canEditObject(item, "paint")));
 	const dashPresets = { "": "solid", "3 2": "dash", "0.3 1.5": "dot", "3 1.5 0.3 1.5": "dashdot" };
 	const normalizedDash = dash === null ? null : dash.trim().replace(/\s+/g, " ");
@@ -3579,7 +3597,7 @@ function readObjectStyle(item = canvasEditor.selected) {
 	if (!el.objectLinkFields.hidden) {
 		const original = state.objectLinkOriginal, kind = el.objectLinkKind.value;
 		if (kind !== "keep" && (kind !== original.kind || kind === "uri" && el.objectLinkAddress.value !== original.address || kind === "page" && el.objectLinkPage.value !== original.page)) {
-			style.link = kind === "none" ? null : JSON.stringify(kind === "uri"
+			style.link = kind === "none" ? "null" : JSON.stringify(kind === "uri"
 				? { URI: { ...original.link?.URI, URI: el.objectLinkAddress.value.trim() } }
 				: { Dest: { ...(original.link?.Goto?.Dest || { Type: "Fit" }), PageID: state.doc.pages[Number(el.objectLinkPage.value) - 1].id } });
 		}
@@ -5463,24 +5481,33 @@ function cancelEditorEntryPendingReads(tab) {
 
 function defaultLiteCapabilities(raw) {
 	const type = raw?.type || "";
+	const isText = type === "TextObject";
+	const isImage = type === "ImageObject";
+	const isComposite = type === "CompositeObject";
+	const isTable = type === "TableObject";
 	const isSig = type === "Signature";
 	return {
-		move: !isSig,
-		transform: !isSig,
-		arrange: !isSig,
-		copy: !isSig,
-		delete: !isSig,
+		move: true,
+		transform: true,
+		arrange: true,
+		copy: true,
+		delete: true,
 		update: !isSig,
-		order: !isSig,
-		paint: type === "PathObject" || type === "TextObject",
-		textContent: type === "TextObject",
-		rewriteText: type === "TextObject",
-		replaceFont: type === "TextObject",
-		reflow: type === "TextObject",
-		replaceImage: type === "ImageObject",
-		cropImage: type === "ImageObject",
-		table: type === "TableObject",
-		children: type === "CompositeObject",
+		order: !isSig && type !== "Annotation",
+		paint: isText || type === "PathObject" || isTable,
+		textContent: isText,
+		rewriteText: isText,
+		replaceFont: isText,
+		reflow: isText,
+		layoutKnown: false,
+		replaceImage: isImage || isSig,
+		cropImage: isImage || isSig,
+		fitImage: isImage,
+		resetCrop: false,
+		ungroup: isComposite,
+		stretch: isImage || isSig || isTable,
+		table: isTable,
+		children: isComposite,
 	};
 }
 
@@ -5551,6 +5578,64 @@ function scheduleHoverObjectDetail(item) {
 	}, 60);
 }
 
+function mergeObjectDetailsIntoPage(page, details) {
+	if (!page?.objects?.length || !details?.length) return;
+	const indexMap = new Map();
+	for (let i = 0; i < page.objects.length; i++) indexMap.set(page.objects[i].id, i);
+	for (let i = 0; i < details.length; i++) {
+		const detail = details[i];
+		if (!detail || typeof detail.id !== "string") continue;
+		const idx = indexMap.get(detail.id);
+		if (idx !== undefined) page.objects[idx] = { ...page.objects[idx], ...detail, lite: false };
+	}
+}
+
+async function prehydratePageObjects(tab, page, index, selection = null, options = {}) {
+	if (!tab || tab.closed || !page || !Array.isArray(page.objects) || !page.objects.length || tab.objectDetailUnsupported) return;
+	const targetState = tab.state;
+	if (!targetState.editing || !targetState.editorInfo) return;
+	const fg = isForegroundDocument(tab);
+	const pending = selection || (fg ? canvasEditor.pendingSelection : null);
+	const ids = new Set();
+	if (pending?.index === index) {
+		if (Array.isArray(pending.ids)) {
+			for (let i = 0; i < pending.ids.length; i++) {
+				const id = pending.ids[i];
+				if (typeof id === "string" && id) ids.add(id);
+			}
+		} else if (!pending.ids && page.objects.length) {
+			const last = page.objects[page.objects.length - 1];
+			if (typeof last?.id === "string" && last.id) ids.add(last.id);
+		}
+	} else if (fg) {
+		const selectedItems = canvasEditor.items();
+		for (let i = 0; i < selectedItems.length; i++) {
+			const item = selectedItems[i];
+			if (item.index === index && typeof item.id === "string" && item.id) ids.add(item.id);
+		}
+	}
+	if (fg) {
+		const editingItem = canvasEditor.input?.item;
+		const tableItem = editingItem?.tableCell?.item;
+		if (tableItem?.index === index && typeof tableItem.id === "string" && tableItem.id) ids.add(tableItem.id);
+		else if (editingItem?.index === index && typeof editingItem.id === "string" && editingItem.id) ids.add(editingItem.id);
+		const activeTable = tableController.activeItem?.();
+		if (activeTable?.index === index && typeof activeTable.id === "string" && activeTable.id) ids.add(activeTable.id);
+	}
+	if (!ids.size) return;
+	const liteIds = [];
+	for (let i = 0; i < page.objects.length; i++) {
+		const obj = page.objects[i];
+		if (obj?.lite && ids.has(obj.id)) liteIds.push(obj.id);
+	}
+	if (!liteIds.length) return;
+	const openSeq = targetState.openSeq;
+	const revision = targetState.editorInfo.revision;
+	const details = await ensureObjectDetails(tab, index, liteIds, { ...options, skipEditorHydrate: true });
+	if (tab.closed || targetState.openSeq !== openSeq || !targetState.editing || targetState.editorInfo?.revision !== revision) return;
+	mergeObjectDetailsIntoPage(page, details);
+}
+
 async function ensureObjectDetails(tab, pageIndex, itemsOrIds, options = {}) {
 	if (!tab || tab.closed || !itemsOrIds?.length) return [];
 	const targetState = tab.state;
@@ -5568,14 +5653,17 @@ async function ensureObjectDetails(tab, pageIndex, itemsOrIds, options = {}) {
 	}
 	if (!rawIds.length) return [];
 	if (tab.objectDetailUnsupported) {
-		for (let i = 0; i < rawIds.length; i++) {
-			const live = canvasEditor.pageItem(pageIndex, rawIds[i]);
-			if (live) live.lite = false;
+		if (!options.skipEditorHydrate) {
+			for (let i = 0; i < rawIds.length; i++) {
+				const live = canvasEditor.pageItem(pageIndex, rawIds[i]);
+				if (live) live.lite = false;
+			}
 		}
 		return [];
 	}
 	const openSeq = targetState.openSeq;
 	const revision = targetState.editorInfo.revision;
+	const skipEditorHydrate = Boolean(options.skipEditorHydrate);
 	tab.objectDetailInFlight ||= new Map();
 	const pending = [];
 	const toFetch = [];
@@ -5596,45 +5684,60 @@ async function ensureObjectDetails(tab, pageIndex, itemsOrIds, options = {}) {
 				}));
 				if (tab.closed || targetState.openSeq !== openSeq || !targetState.editing || targetState.editorInfo?.revision !== revision) return [];
 				const details = Array.isArray(res?.objects) ? res.objects : Array.isArray(res) ? res : (res && typeof res === "object" && res.id ? [res] : []);
-				const page = targetState.pageCache.get(pageIndex);
-				let updatedSelected = false;
+				const normalized = [];
 				for (let i = 0; i < details.length; i++) {
 					const rawDetail = details[i];
 					if (!rawDetail || typeof rawDetail.id !== "string") continue;
 					const detail = normalizeLiteObject(rawDetail, rawDetail.order ?? 0);
 					detail.lite = false;
-					if (page?.objects) {
-						const idx = page.objects.findIndex(obj => obj.id === detail.id);
-						if (idx >= 0) page.objects[idx] = { ...page.objects[idx], ...detail, lite: false };
+					normalized.push(detail);
+				}
+				const page = targetState.pageCache.get(pageIndex);
+				mergeObjectDetailsIntoPage(page, normalized);
+				const hydrateEditor = !skipEditorHydrate && isForegroundDocument(tab);
+				let updatedSelected = false;
+				let updatedMulti = false;
+				if (hydrateEditor) {
+					for (let i = 0; i < normalized.length; i++) {
+						const hydrated = canvasEditor.hydrateObjectDetail(pageIndex, normalized[i], { deferMultiSync: true });
+						if (hydrated && canvasEditor.isSelectedItem(hydrated)) {
+							updatedSelected = true;
+							if (canvasEditor.selected?.items) updatedMulti = true;
+						}
 					}
-					if (isForegroundDocument(tab)) {
-						const hydrated = canvasEditor.hydrateObjectDetail(pageIndex, detail);
-						if (hydrated && canvasEditor.isSelectedItem(hydrated)) updatedSelected = true;
+					if (updatedMulti && !canvasEditor.drag && !canvasEditor.input) {
+						canvasEditor.syncMultiSelection();
+					}
+					if (updatedSelected) {
+						updateObjectControls(canvasEditor.selected, true);
+						const reason = objectEditReason(canvasEditor.selected);
+						if (reason && targetState.doc && !document.body.hasAttribute("data-busy")) setStatus(reason);
 					}
 				}
-				if (updatedSelected && isForegroundDocument(tab)) {
-					updateObjectControls(canvasEditor.selected, true);
-					const reason = objectEditReason(canvasEditor.selected);
-					if (reason && targetState.doc && !document.body.hasAttribute("data-busy")) setStatus(reason);
-				}
-				return details;
+				return normalized;
 			} catch (err) {
 				if (err?.name === "AbortError") return [];
 				if (/unknown method|not supported|unsupported/i.test(String(err?.message || ""))) {
 					tab.objectDetailUnsupported = true;
-					for (let i = 0; i < toFetch.length; i++) {
-						const live = canvasEditor.pageItem(pageIndex, toFetch[i].id);
-						if (live) live.lite = false;
+					if (!skipEditorHydrate) {
+						for (let i = 0; i < toFetch.length; i++) {
+							const live = canvasEditor.pageItem(pageIndex, toFetch[i].id);
+							if (live) live.lite = false;
+						}
 					}
 				}
 				return [];
 			} finally {
-				for (let i = 0; i < toFetch.length; i++) {
-					if (tab.objectDetailInFlight.get(toFetch[i].key) === req) tab.objectDetailInFlight.delete(toFetch[i].key);
+				if (!skipEditorHydrate) {
+					for (let i = 0; i < toFetch.length; i++) {
+						if (tab.objectDetailInFlight.get(toFetch[i].key) === req) tab.objectDetailInFlight.delete(toFetch[i].key);
+					}
 				}
 			}
 		})();
-		for (let i = 0; i < toFetch.length; i++) tab.objectDetailInFlight.set(toFetch[i].key, req);
+		if (!skipEditorHydrate) {
+			for (let i = 0; i < toFetch.length; i++) tab.objectDetailInFlight.set(toFetch[i].key, req);
+		}
 		pending.push(req);
 	}
 	const results = await Promise.all(pending);
@@ -6753,7 +6856,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 		if (!isForegroundDocument(tab) || seq !== state.openSeq || !state.editing || document.body.hasAttribute("data-busy") || tab.lightEditTask || tab.lightEditQueue || canvasEditor.input) return;
 	}
 	if (item.items) {
-		if (!item.items.every(member => member.type === "TextObject" && !member.richText)) return;
+		if (!item.items.every(member => member.type === "TextObject" && !member.richText) || objectParent(item) === null) return;
 		const openSeq = state.openSeq;
 		await runLightTask(tab, openSeq, async () => {
 			try {
@@ -6795,14 +6898,15 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 		editAnnotationDetails(item);
 		return;
 	}
+	const isImageReplace = item.type === "ImageObject" || item.type === "Signature";
 	if (item.type === "TextObject") {
 		if (!canEditObject(item, "textContent") && !canEditObject(item, "rewriteText")) return;
-	} else if (!canEditObject(item, item.type === "ImageObject" ? "replaceImage" : "update")) return;
+	} else if (!canEditObject(item, isImageReplace ? "replaceImage" : "update")) return;
 	if (item.type === "PathObject") {
 		el.shapeWidth.focus();
 		return;
 	}
-	if (item.type === "ImageObject") {
+	if (isImageReplace) {
 		return openInsertPanel(item);
 	}
 	const openSeq = state.openSeq;
@@ -6871,7 +6975,14 @@ function objectParent(item) {
 function pasteScopeParent(item) {
 	const members = item?.items || (item ? [item] : []);
 	if (!members.length) return "";
-	const parents = members.map(member => member?.parent || "");
+	const parents = members.map(member => {
+		if (member?.parent) return member.parent;
+		if (member?.template && typeof member.id === "string") {
+			const slash = member.id.lastIndexOf("/");
+			if (slash > 0) return member.id.slice(0, slash);
+		}
+		return "";
+	});
 	return parents.every(parent => parent === parents[0]) ? parents[0] || "" : "";
 }
 
@@ -6904,6 +7015,11 @@ async function loadEditorMembers(tab, page, index, selection = canvasEditor.pend
 	for (const id of ids) {
 		const parts = id.split("/");
 		for (let i = 1; i < parts.length; i++) paths.add(parts.slice(0, i).join("/"));
+	}
+	const eraseScope = isForegroundDocument(tab) ? canvasEditor.eraseScope : null;
+	if (eraseScope?.index === index && typeof eraseScope.parent === "string" && eraseScope.parent) {
+		const parts = eraseScope.parent.split("/");
+		for (let i = 1; i <= parts.length; i++) paths.add(parts.slice(0, i).join("/"));
 	}
 	for (const key of [...paths].sort((a, b) => a.split("/").length - b.split("/").length)) {
 		if (page.members.has(key)) continue;
@@ -6958,58 +7074,53 @@ async function startImageCrop(item) {
 	const tab = documentTab(), state = tab.state;
 	const canCrop = () => state.editing && canvasEditor.selected === item && item.imageBounds && canEditObject(item, "cropImage")
 		&& item.surface?.isConnected && Boolean(item.surface.querySelector(".ofd-svg"));
-	if (item?.lite) {
-		const seq = state.openSeq;
-		await ensureObjectDetails(tab, item.index, [item], { priority: 0 });
-		if (!isForegroundDocument(tab) || seq !== state.openSeq || !canCrop()) return;
-	}
-	if (!canCrop()) return;
-	if (item.scoped) {
-		canvasEditor.startCrop(item, { svg: item.surface.querySelector(".ofd-svg").cloneNode(true), urls: [] });
-		return;
-	}
+	if (!state.editing || document.body.hasAttribute("data-busy") || tab.lightEditTask || tab.lightEditQueue || canvasEditor.crop) return;
 	const openSeq = state.openSeq;
-	const urls = [];
-	let mounted = false;
-	tab.editTask = true;
-	setBusy(true, "", 0, "", tab);
-	try {
-		const page = await callTabWASM(tab, "ofdgoPreviewImage", item.index, item.id);
-		if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !canCrop()) return;
-		const images = new Map(state.svgImages);
-		for (const image of page.images) {
-			if (images.has(image.name)) continue;
-			const url = URL.createObjectURL(new Blob([image.bytes], { type: image.mime }));
-			urls.push(url);
-			images.set(image.name, { url });
+	await runLightTask(tab, openSeq, async () => {
+		if (item?.lite) {
+			await ensureObjectDetails(tab, item.index, [item], { priority: 0 });
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !canCrop()) return;
 		}
-		await Promise.all(urls.map(url => {
-			const image = new Image();
-			image.src = url;
-			return image.decode();
-		}));
-		if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !canCrop()) return;
-		const svg = pageView.parseSVG(page.svg, `crop${openSeq}-${item.id}`, images);
-		svg.classList.add("ofd-svg");
-		canvasEditor.startCrop(item, { svg, urls });
-		mounted = true;
-	} catch (err) {
-		if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
-	} finally {
-		if (!mounted) urls.forEach(url => URL.revokeObjectURL(url));
-		tab.editTask = false;
-		setBusy(false, "", 0, "", tab);
-	}
+		if (!canCrop()) return;
+		const urls = [];
+		let mounted = false;
+		try {
+			const page = await callTabWASM(tab, "ofdgoPreviewImage", item.index, item.id);
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !canCrop()) return;
+			const images = new Map(state.svgImages);
+			for (const image of page.images) {
+				if (images.has(image.name)) continue;
+				const url = URL.createObjectURL(new Blob([image.bytes], { type: image.mime }));
+				urls.push(url);
+				images.set(image.name, { url });
+			}
+			await Promise.all(urls.map(url => {
+				const image = new Image();
+				image.src = url;
+				return image.decode();
+			}));
+			if (!isForegroundDocument(tab) || openSeq !== state.openSeq || !canCrop()) return;
+			const svg = pageView.parseSVG(page.svg, `crop${openSeq}-${String(item.id).replace(/[^a-zA-Z0-9_-]/g, "_")}`, images);
+			svg.classList.add("ofd-svg");
+			canvasEditor.startCrop(item, { svg, urls });
+			mounted = true;
+		} catch (err) {
+			if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
+		} finally {
+			if (!mounted) urls.forEach(url => URL.revokeObjectURL(url));
+		}
+	});
 }
 
 function openInsertPanel(item = null) {
-	if (!state.editing || document.body.hasAttribute("data-busy")) {
+	if (!state.editing || document.body.hasAttribute("data-busy") || el.insertPanel.open) {
 		return;
 	}
 	el.insertForm.reset();
 	state.insertObject = item;
-	el.insertTitle.textContent = item ? "替换图片" : "添加图片";
-	el.insertFitRow.hidden = !item || Boolean(item.scoped);
+	el.insertTitle.textContent = item ? (item.type === "Signature" ? "替换签章" : "替换图片") : "添加图片";
+	el.insertFitRow.hidden = !item;
+	el.insertSubmit.disabled = false;
 	el.insertSubmit.textContent = item ? "替换" : "添加";
 	el.insertStatus.textContent = "";
 	el.insertPanel.showModal();
@@ -7124,7 +7235,7 @@ async function loadRichText(item, firstFace, tab = documentTab(), firstData = nu
 	if (prepared.unsupported) return null;
 	const model = prepared.model;
 	const remaining = firstData ? { ...model, runs: model.runs.filter(run => run.format.font !== item.font) } : model;
-	const fontData = remaining.runs.length ? await callWASM("ofdgoRichTextFonts", JSON.stringify(remaining)) : [];
+	const fontData = remaining.runs.length ? await callWASM("ofdgoRichTextFonts", JSON.stringify(remaining), item.index, item.draft ? "" : item.id) : [];
 	const resources = new Map(fontData.map(font => [font.key, font.data]));
 	if (firstData) resources.set(item.font, firstData);
 	const faces = new Map(), pending = [...new Set(model.runs.map(run => run.format.font))];
@@ -7487,7 +7598,8 @@ async function validateRichText(item, model, width, fonts = [], tab = documentTa
 	const prepared = [...fonts], attempted = new Set();
 	while (true) {
 		try {
-			await callWASM("ofdgoPreviewRichText", item.index, item.draft || item.paragraphIDs ? "" : item.id, JSON.stringify(model), width, prepared);
+			const previewObjectKey = item.draft ? "" : (typeof item.paragraphIDs?.[0] === "string" ? item.paragraphIDs[0] : item.id);
+			await callWASM("ofdgoPreviewRichText", item.index, previewObjectKey, JSON.stringify(model), width, prepared);
 			if (tab.closed || wasmSeq !== state.wasmSeq || openSeq !== state.openSeq) throw new Error("文档已更改");
 			return prepared;
 		} catch (error) {
@@ -8041,7 +8153,7 @@ async function insertObject(event) {
 	if (!state.editing || document.body.hasAttribute("data-busy") || el.insertSubmit.disabled) {
 		return;
 	}
-	if (tab.lightEditTask || tab.lightEditPromise || tab.lightEditQueue) {
+	while (tab.lightEditTask || tab.lightEditPromise || tab.lightEditQueue) {
 		await waitLightEdit(tab);
 		if (tab.closed || tab.state !== state || !isForegroundDocument(tab) || !state.editing || document.body.hasAttribute("data-busy") || !el.insertPanel.open || el.insertSubmit.disabled) return;
 	}
@@ -8055,38 +8167,44 @@ async function insertObject(event) {
 		}
 		item = state.insertObject = latest;
 	}
-	const before = editorLocation(), revision = state.editorInfo.revision;
+	const before = editorLocation(), revision = state.editorInfo.revision, wasmSeq = state.wasmSeq;
 	const originalDocument = state.doc;
 	const previous = originalDocument.pages?.[state.pageIndex];
 	const scrollLeft = el.viewerPanel.scrollLeft, scrollTop = el.viewerPanel.scrollTop;
 	const file = el.insertImage.files[0], fit = el.insertFit.value;
+	if (!file) return;
 	const index = item?.index ?? state.pageIndex;
 	const page = state.doc.pages[index];
 	if (!page) return;
 	const x = Math.min(20, page.width / 10);
 	const y = Math.min(20, page.height / 10);
+	const closeStaleInsert = () => {
+		documentDialogs.closeFor(tab, el.insertPanel);
+		if (!item) documentDialogs.closeFor(tab, resourceElements.Panel);
+		if (!isForegroundDocument(tab)) state.insertObject = null;
+		releaseNative(file);
+	};
 	el.insertStatus.textContent = "";
-	tab.editTask = true;
-	setBusy(true, "", 0, "", tab);
+	el.insertSubmit.disabled = true;
+	let finishLightEdit = null;
+	tab.lightEditTask = true;
+	tab.lightEditPromise = new Promise(resolve => { finishLightEdit = resolve; });
 	try {
 		const data = await normalizeImageBytes(file);
-		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
+		if (tab.closed || !isForegroundDocument(tab) || openSeq !== state.openSeq || state.wasmSeq !== wasmSeq) {
+			closeStaleInsert();
 			return;
 		}
 		const doc = item?.scoped
-			? await callWASM("ofdgoChangeCompositeObjects", item.index, objectParent(item), [item.id], "image", data)
+			? await callWASM("ofdgoChangeCompositeObjects", item.index, objectParent(item), [item.id], "image", data, fit)
 			: item ? await callWASM("ofdgoReplaceImage", item.index, item.id, data, fit)
 			: await callWASM("ofdgoInsertImage", index, data, x, y, page.width - x * 2);
-		if (tab.closed || state.wasmSeq !== wasmSeq) return;
-		if (!ai && (state.doc !== originalDocument || state.editorInfo?.revision !== revision)) return;
+		if (tab.closed || state.wasmSeq !== wasmSeq || state.doc !== originalDocument || state.editorInfo?.revision !== revision) {
+			closeStaleInsert();
+			return;
+		}
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq) {
-			const foreground = isForegroundDocument(tab);
-			documentDialogs.closeFor(tab, el.insertPanel);
-			if (!item) documentDialogs.closeFor(tab, resourceElements.Panel);
-			if (!foreground) {
-				state.insertObject = null;
-				releaseNative(file);
-			}
+			closeStaleInsert();
 			state.doc = doc;
 			state.editorInfo = buildEditorInfo(doc);
 			state.dirty = state.encryptionDirty || state.fontDirty || doc.revision !== state.savedRevision;
@@ -8101,23 +8219,33 @@ async function insertObject(event) {
 			return;
 		}
 		setEditorInfo(doc);
-		canvasEditor.pendingSelection = item ? null : { index, ids: doc.selectedIDs };
+		canvasEditor.pendingSelection = !item || doc.selectedIDs?.length ? { index, ids: doc.selectedIDs } : null;
 		state.selectObjects = true;
 		pageView.setPan(false);
-		const oldPage = originalDocument.pages?.[index], newPage = doc.pages?.[index];
+		const changedPages = !doc.changes?.all && Array.isArray(doc.changes?.pages) ? doc.changes.pages : null;
+		const multiChangedPages = Boolean(changedPages && (changedPages.length > 1 || changedPages.length === 1 && changedPages[0] !== index));
 		const multiPageAllChanged = Boolean(doc.changes?.all) && doc.pageCount > 1;
-		const inPlace = !multiPageAllChanged && !doc.resynchronized && Boolean(oldPage && newPage && oldPage.id === newPage.id && oldPage.width === newPage.width && oldPage.height === newPage.height && pageView.pageShell(index));
+		const partialRefresh = multiChangedPages && !doc.resynchronized && samePagesGeometry(originalDocument, doc);
+		const oldPage = originalDocument.pages?.[index], newPage = doc.pages?.[index];
+		const inPlace = !multiPageAllChanged && !multiChangedPages && !doc.resynchronized && Boolean(oldPage && newPage && oldPage.id === newPage.id && oldPage.width === newPage.width && oldPage.height === newPage.height && pageView.pageShell(index));
+		const selection = item
+			? { index: item.index, ids: doc.selectedIDs?.length ? doc.selectedIDs : [item.id] }
+			: { index, ids: doc.selectedIDs };
 		if (inPlace) {
 			await refreshEditorPage(doc, index, openSeq, false, { inPlace: true });
-		} else if (multiPageAllChanged) {
+		} else if (partialRefresh) {
 			const samePage = previous ? pageIndexByID(doc.pages, previous.id) : -1;
 			const targetPage = samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage;
 			const target = doc.pages[targetPage];
 			const keepScroll = Boolean(previous && target && target.id === previous.id && targetPage === state.pageIndex
 				&& target.width === previous.width && target.height === previous.height);
-			const selection = item
-				? { index: item.index, ids: doc.selectedIDs?.length ? doc.selectedIDs : [item.id] }
-				: { index, ids: doc.selectedIDs };
+			await refreshChangedPages(doc, changedPages, targetPage, openSeq, false, selection, keepScroll, originalDocument);
+		} else if (multiPageAllChanged || multiChangedPages) {
+			const samePage = previous ? pageIndexByID(doc.pages, previous.id) : -1;
+			const targetPage = samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage;
+			const target = doc.pages[targetPage];
+			const keepScroll = Boolean(previous && target && target.id === previous.id && targetPage === state.pageIndex
+				&& target.width === previous.width && target.height === previous.height);
 			if (state.pageWindow?.nodes?.size > 0 && samePagesGeometry(originalDocument, doc)) {
 				await refreshAllPagesInPlace(doc, targetPage, openSeq, false, selection, { skipScroll: keepScroll });
 			} else {
@@ -8143,8 +8271,13 @@ async function insertObject(event) {
 			}
 		}
 	} finally {
-		tab.editTask = false;
-		setBusy(false, "", 0, "", tab);
+		el.insertSubmit.disabled = false;
+		tab.lightEditTask = false;
+		if (!tab.lightEditQueue && isForegroundDocument(tab)) flushPendingFontTasks(tab);
+		if (finishLightEdit) {
+			tab.lightEditPromise = null;
+			finishLightEdit();
+		}
 	}
 }
 
@@ -8314,7 +8447,7 @@ async function changeTextStyle(color) {
 		return saved;
 	}
 	if (item.items) {
-		if (color ? !canEditObject(item, "paint") : !canEditObject(item, "layoutKnown") || !canEditObject(item, "reflow")) {
+		if (color ? !canEditObject(item, "paint") : !canEditObject(item, "reflow")) {
 			updateObjectControls(canvasEditor.selected, true);
 			return false;
 		}
@@ -8324,7 +8457,16 @@ async function changeTextStyle(color) {
 		}
 		let saved = true;
 		if (size !== item.size || fill !== null) {
-			saved = Boolean(await changeDocument("ofdgoStyleText", { ...item, id: item.items.map(member => member.id) }, null, color ? 0 : size, fill));
+			const reflow = !color && !canEditObject(item, "layoutKnown");
+			if (reflow && !await confirmTextReflow(item)) {
+				if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
+				return false;
+			}
+			if (!isForegroundDocument(tab)) return false;
+			const target = { ...item, id: item.items.map(member => member.id) };
+			saved = Boolean(reflow
+				? await changeDocument("ofdgoFormatText", target, JSON.stringify({ size }), true)
+				: await changeDocument("ofdgoStyleText", target, null, color ? 0 : size, fill));
 		}
 		if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
 		return saved;
@@ -8340,6 +8482,12 @@ async function changeTextStyle(color) {
 		if (color ? !canEditObject(item, "paint") : !await confirmTextReflow(item)) {
 			if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
 			return false;
+		}
+		if (item.scoped && !color) {
+			if (!isForegroundDocument(tab)) return false;
+			saved = Boolean(await changeDocument("ofdgoUpdateText", item, item.text, null, size, fill, !canEditObject(item, "layoutKnown"))) && isForegroundDocument(tab);
+			if (isForegroundDocument(tab)) updateObjectControls(canvasEditor.selected, true);
+			return saved;
 		}
 		if (!isForegroundDocument(tab)) return false;
 		saved = Boolean(await changeDocument("ofdgoUpdateText", item, color ? null : item.text, null, size, fill)) && isForegroundDocument(tab);
@@ -8678,7 +8826,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const scope = objectParent(item);
 		const operation = { ofdgoTransformObject: "transform", ofdgoTransformObjects: "transform", ofdgoTransformMatrix: "matrix", ofdgoRotateObjects: "rotate", ofdgoFlipObjects: "flip", ofdgoResizeObjects: "resize",
 			ofdgoAlignObject: "align", ofdgoAlignObjects: "align", ofdgoDistributeObjects: "distribute", ofdgoStyleObjects: "style", ofdgoUpdatePathStyle: "paint", ofdgoCompositeTextColor: "textColor",
-			ofdgoUpdateText: "text", ofdgoStyleText: "textStyle", ofdgoFormatText: "formatText", ofdgoCropImage: "crop", ofdgoLayoutText: "layout", ofdgoFitImage: "fit", ofdgoResetCompositeCrop: "resetCrop",
+			ofdgoUpdateText: "text", ofdgoStyleText: "textStyle", ofdgoFormatText: "formatText", ofdgoCropImage: "crop", ofdgoLayoutText: "layout", ofdgoFitImage: "fit", ofdgoResetImageCrop: "resetCrop", ofdgoResetCompositeCrop: "resetCrop",
 			ofdgoReshapeObject: "reshape", ofdgoReshapeLine: "line", ofdgoEraseObjects: "erase", ofdgoEraseObjectsPath: "erasePath", ofdgoPasteStyle: "pasteStyle",
 			ofdgoDeleteObject: "delete", ofdgoDeleteObjects: "delete", ofdgoCopyObjects: "copy", ofdgoOrderObjects: "order", ofdgoGroupObjects: "group" }[name];
 		const members = item?.items ? [...item.items].sort((a, b) => a.order - b.order) : item ? [item] : [];
@@ -8691,18 +8839,21 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		if (scopedRichText) args.push(scope);
 		const textSelection = name === "ofdgoUpdateTextSelection";
 		const commitParagraph = name === "ofdgoCommitParagraph";
-		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
+		const tableOperation = ["ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells"].includes(name);
+		if (scoped && !operation && !textSelection && !commitParagraph && !scopedRichText && !tableOperation && !["ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)) throw new Error("内部对象暂不支持此操作");
 		const runChangeCall = () => item && ["ofdgoStyleText", "ofdgoFormatText", "ofdgoLayoutTexts", "ofdgoStyleTextFonts"].includes(name)
 			? callWASM(name, item.index, ids, ...args)
 			: item && commitParagraph
 			? callWASM(name, item.index, item.paragraphIDs, ...args)
 			: item && textSelection
 			? callWASM(name, item.index, item.selectionIDs, ...args)
+			: item && tableOperation
+			? callWASM(name, item.index, item.id, ...args)
 			: scoped && operation && (scope === null || operation === "copy" && members.some(member => member.container !== members[0].container))
 			? callWASM("ofdgoChangeSelection", item.index, ids, operation, ...args)
 			: scoped && !scopedRichText
 			? callWASM("ofdgoChangeCompositeObjects", item.index, scope, ids, operation, ...args)
-			: annotated && operation ? callWASM("ofdgoChangeSelection", item.index, ids, operation, ...args)
+			: annotated && operation && !["crop", "resetCrop"].includes(operation) ? callWASM("ofdgoChangeSelection", item.index, ids, operation, ...args)
 			: callWASM(name, ...(item ? [item.index, item.id] : []), ...args);
 		let doc;
 		if (name === "ofdgoReplaceTextMatch" || name === "ofdgoReplaceText") {
@@ -12909,6 +13060,10 @@ function isPageGraphicItem(item) {
 	return Boolean(item && !item.scoped && !item.items && item.type !== "Annotation" && item.type !== "Signature");
 }
 
+function isActionGraphicItem(item) {
+	return Boolean(item && !item.items && item.type !== "Annotation" && item.type !== "Signature");
+}
+
 async function openDocumentSettings(invoice = false, options = {}) {
 	if (!state.doc || !state.ready || state.exporting || document.body.hasAttribute("data-busy")) return;
 	if (resourceManager.pick?.settings) { finishResourcePick(); return; }
@@ -12922,7 +13077,8 @@ async function openDocumentSettings(invoice = false, options = {}) {
 	settingsElements.Content.replaceChildren();
 	settingsElements.Actions.replaceChildren();
 	settings.page = options.page ?? state.pageIndex;
-	settings.object = options.object ?? (canvasEditor.selected?.index === settings.page && isPageGraphicItem(canvasEditor.selected) ? canvasEditor.selected.id : "");
+	const targetKind = options.kind || settings.kind;
+	settings.object = options.object ?? (canvasEditor.selected?.index === settings.page && (targetKind === "actions" ? isActionGraphicItem(canvasEditor.selected) : isPageGraphicItem(canvasEditor.selected)) ? canvasEditor.selected.id : "");
 	settings.path = state.outlineSelection || [];
 	settings.selected = -1;
 	settings.drafts.clear();
@@ -12990,7 +13146,16 @@ async function loadDocumentSettings() {
 			if (settings.scope === "object") {
 				const page = await pageView.loadPageData(settings.page);
 				if (!isForegroundDocument(tab) || sequence !== settings.sequence || openSeq !== state.openSeq || !settingsElements.Panel.open) return;
-				data.objects = (page.objects || []).filter(isPageGraphicItem);
+				const pageObjects = [...(page.objects || [])];
+				if (page.members) {
+					const seen = new Set(pageObjects.map(item => item.id));
+					for (const list of page.members.values()) {
+						for (const member of list || []) {
+							if (!seen.has(member.id)) { seen.add(member.id); pageObjects.push(member); }
+						}
+					}
+				}
+				data.objects = pageObjects.filter(isActionGraphicItem);
 				if (!data.objects.some(item => item.id === settings.object)) settings.object = data.objects[0]?.id || "";
 			}
 			if (settings.scope === "outline" && !settings.path.length) settings.path = outlineSettingsChoices()[0]?.[0] ? JSON.parse(outlineSettingsChoices()[0][0]) : [];
@@ -14112,7 +14277,7 @@ function renderActionSettings() {
 	settingsSelect(context, "归属", "Scope", [["document", "文档"], ["page", "页面"], ["object", "图元"], ["outline", "目录"]], settings.scope, value => { settings.scope = value; settings.selected = -1; loadDocumentSettings(); });
 	if (settings.scope === "page" || settings.scope === "object") settingsPages(context, "Page", settings.page, value => { settings.page = Number(value); settings.selected = -1; loadDocumentSettings(); });
 	if (settings.scope === "object") {
-		const objects = settingsSelect(context, "图元", "Object", (settings.data.objects || []).map(item => [item.id, `${item.id} · ${item.text || ({TextObject: "文字", PathObject: "图形", ImageObject: "图片"}[item.type] || "组合")}`]), settings.object, value => { settings.object = value; settings.selected = -1; loadDocumentSettings(); });
+		const objects = settingsSelect(context, "图元", "Object", (settings.data.objects || []).map(item => [item.id, `${item.id} · ${item.text || ({TextObject: "文字", PathObject: "图形", ImageObject: "图片", TableObject: "表格"}[item.type] || "组合")}`]), settings.object, value => { settings.object = value; settings.selected = -1; loadDocumentSettings(); });
 		if (!el.objectStylePanel.open) settingsPickControl(objects, "action");
 	}
 	if (settings.scope === "outline") settingsSelect(context, "目录", "Outline", outlineSettingsChoices(), JSON.stringify(settings.path), value => { settings.path = JSON.parse(value); settings.selected = -1; loadDocumentSettings(); });
@@ -14191,7 +14356,7 @@ function destinationFromSettings() {
 function syncStylePanelTarget(tab) {
 	const targetState = tab.state, targetSettings = tab.settings;
 	if (!isForegroundDocument(tab) || !el.objectStylePanel.open || targetSettings.scope !== "object") return;
-	const item = canvasEditor.pageItems(targetSettings.page).find(entry => entry.id === targetSettings.object && isPageGraphicItem(entry));
+	const item = canvasEditor.pageItems(targetSettings.page).find(entry => entry.id === targetSettings.object && isActionGraphicItem(entry));
 	const fresh = item || targetSettings.data?.objects?.find(entry => entry.id === targetSettings.object);
 	if (item) canvasEditor.select(item);
 	if (!fresh) return;
@@ -14717,7 +14882,7 @@ function suspendSettings(kind) {
 async function pickSettingsObject(event, picking) {
 	const tab = documentTab(), state = tab.state, settings = tab.settings, resourceManager = tab.resources;
 	if (picking.settings === "locate") { finishResourcePick(); return; }
-	const available = canvasEditor.itemsAt(event).filter(item => isPageGraphicItem(item) && !item.draft
+	const available = canvasEditor.itemsAt(event).filter(item => (picking.settings === "action" ? isActionGraphicItem(item) : isPageGraphicItem(item)) && !item.draft
 		&& (picking.settings !== "invoice" || item.type === "TextObject")
 		&& (picking.settings !== "style" || ["TextObject", "PathObject", "CompositeObject"].includes(item.type))
 		&& (picking.settings !== "layer" || item.index === settings.page && !settings.data.page.layers[settings.selected]?.ObjectIDs?.includes(item.id)))
@@ -15122,7 +15287,14 @@ async function locateManagedResource() {
 		const box = location.bounds;
 		await focusPageRegion({page: location.page, x: box.X, y: box.Y, width: box.W, height: box.H}, "资源", "center");
 		if (!isForegroundDocument(tab) || openSeq !== state.openSeq || scope !== documentPanelScope(state) || !state.editing) return;
-		const target = canvasEditor.pageItems(location.page - 1).find(item => item.id === location.object && !item.scoped);
+		const pageItems = canvasEditor.pageItems(location.page - 1);
+		let target = pageItems.find(entry => entry.id === location.object);
+		if (!target && box) {
+			const matchBox = entry => Math.abs(entry.x - box.X) < 0.5 && Math.abs(entry.y - box.Y) < 0.5
+				&& Math.abs(entry.width - box.W) < 0.5 && Math.abs(entry.height - box.H) < 0.5;
+			target = pageItems.find(entry => entry.scoped && (item.kind !== "Image" || entry.type === "ImageObject" && (!entry.imageResource || entry.imageResource === item.id)) && matchBox(entry))
+				|| pageItems.find(entry => entry.scoped && matchBox(entry));
+		}
 		if (target) canvasEditor.select(target);
 	};
 	if (locations.length === 1) await focus(locations[0]);
@@ -15359,17 +15531,23 @@ function openAttachmentDialog(action, attachment) {
 
 async function saveDocumentImage(resource) {
 	if (!resource || !state.doc || document.body.hasAttribute("data-busy")) return;
+	const item = typeof resource === "object" ? resource : null;
 	const seq = state.openSeq;
 	try {
-		const image = await callWASM("ofdgoImages", resource);
+		const image = item
+			? await callWASM("ofdgoImages", item.imageResource || "", item.index, item.id)
+			: await callWASM("ofdgoImages", resource);
 		if (seq !== state.openSeq) return;
-		await downloadResource({id: image.id, fileName: image.name}, "ofdgoExportImages", "图片");
+		const attachment = item
+			? { id: image.id, fileName: image.name, args: [item.imageResource || (item.type === "Signature" ? "" : image.id || ""), item.index, item.id] }
+			: { id: image.id, fileName: image.name };
+		await downloadResource(attachment, "ofdgoExportImages", "图片");
 	} catch (err) {
 		if (seq === state.openSeq) showError(err, false);
 	}
 }
 
-el.saveImageButton.addEventListener("click", () => saveDocumentImage(canvasEditor.selected?.imageResource));
+el.saveImageButton.addEventListener("click", () => saveDocumentImage(canvasEditor.selected));
 
 async function downloadResource(attachment, api, label) {
 	const tab = documentTab(), state = tab.state;
@@ -15388,7 +15566,8 @@ async function downloadResource(attachment, api, label) {
 		if (tab.closed || state.doc !== originalDocument) {
 			return;
 		}
-		const result = await callTabWASM(tab, api, attachment.id, file);
+		const callArgs = Array.isArray(attachment.args) ? [...attachment.args, file] : [attachment.id, file];
+		const result = await callTabWASM(tab, api, ...callArgs);
 		if (tab.closed || state.doc !== originalDocument) {
 			return;
 		}
@@ -21271,6 +21450,11 @@ function objectControlsFingerprint(item) {
 		state.exporting ? 1 : 0,
 		selId,
 		item?.type || "",
+		canvasEditor.crop ? 1 : 0,
+		item?.lite ? 1 : 0,
+		item?.cropped ? 1 : 0,
+		item?.canSaveImage ? 1 : 0,
+		item?.table ? 1 : 0,
 		editing ? 1 : 0,
 		editing?.composing ? 1 : 0,
 		editing?.reflow ? 1 : 0,
@@ -21321,26 +21505,28 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	const disabled = !item || Boolean(item.draft) || !state.ready || state.exporting;
 	el.deleteObjectButton.disabled = disabled || !canEditObject(item, "delete");
 	el.copyObjectButton.disabled = disabled || !canEditObject(item, "copy");
-	el.objectStyleButton.disabled = disabled || !canEditObject(item, "transform") || members.some(member => member.type === "Signature");
+	el.objectStyleButton.disabled = disabled || !canEditObject(item, "transform");
 	const cropping = Boolean(canvasEditor.crop);
 	el.objectBoundsButton.disabled = disabled || cropping || !canEditObject(item, "transform");
 	el.objectAlign.disabled = disabled || cropping || !canEditObject(item, "arrange");
-	el.objectRotate.disabled = el.objectFlip.disabled = disabled || cropping || !canEditObject(item, members.some(member => member.scoped) ? "transform" : "arrange");
-	el.cropImageButton.disabled = disabled || item.type !== "ImageObject" || !canEditObject(item, "cropImage");
-	el.saveImageButton.disabled = disabled || !item.imageResource;
-	el.imageFit.disabled = el.cropImageButton.disabled || cropping || Boolean(item.scoped && !canEditObject(item, "fitImage"));
+	el.objectRotate.disabled = el.objectFlip.disabled = disabled || cropping || members.some(member => member.type === "Signature") || !canEditObject(item, members.some(member => member.scoped) ? "transform" : "arrange");
+	const imageLike = Boolean(item && !item.items && (item.type === "ImageObject" || item.type === "Signature"));
+	el.cropImageButton.disabled = disabled || !imageLike || !canEditObject(item, "cropImage");
+	el.saveImageButton.disabled = disabled || Boolean(item.items) || !item.imageResource && !item.canSaveImage;
+	el.imageFit.disabled = el.cropImageButton.disabled || cropping || item.type !== "ImageObject" || Boolean(item.scoped && !canEditObject(item, "fitImage"));
 	const cropText = cropping ? "完成" : "裁剪";
 	if (el.cropImageButton.textContent !== cropText) el.cropImageButton.textContent = cropText;
 	el.cropImageButton.setAttribute("data-pressed", String(cropping));
 	const resetCropText = cropping ? "取消" : "还原";
 	if (el.resetCropButton.textContent !== resetCropText) el.resetCropButton.textContent = resetCropText;
-	el.resetCropButton.disabled = canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && (item.scoped ? !item.cropped : !item.imageBounds || ["x", "y", "width", "height"].every(key => Math.abs(item[key] - item.imageBounds[key]) < 1e-9));
+	const hasCropBounds = Boolean(item?.imageBounds && ["x", "y", "width", "height"].some(key => Math.abs(item[key] - item.imageBounds[key]) >= 1e-9));
+	el.resetCropButton.disabled = !item?.items && canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && !(item.cropped || hasCropBounds);
 	updateObjectDistribution(item, el.objectAlign.disabled);
-	el.editObjectButton.disabled = disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText)
+	el.editObjectButton.disabled = disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText) || objectParent(item) === null
 		: item.type === "TableObject" ? !canEditObject(item, "table")
 		: !canEditObject(item, "children") && (item.type === "PathObject"
-		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : item.type === "ImageObject" ? "replaceImage" : "update")));
-	const editObjectText = item?.type === "ImageObject" ? "替换" : "修改";
+		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : imageLike ? "replaceImage" : "update")));
+	const editObjectText = imageLike ? "替换" : "修改";
 	if (el.editObjectButton.textContent !== editObjectText) el.editObjectButton.textContent = editObjectText;
 	el.multiSelectButton.disabled = !state.editing || !canvasEditor.enabled || !state.ready || state.exporting;
 	const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
@@ -21350,7 +21536,7 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	const selectionEditing = Boolean(canvasEditor.input?.item.selectionIDs);
 	const textDisabled = !state.editing || !state.ready || state.exporting || Boolean(item?.items && !selection) || Boolean(canvasEditor.input?.composing);
 	fontPicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && !canEditObject(item, "replaceFont"));
-	sizePicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && (!canEditObject(item, "reflow") || Boolean(item?.items && !item.selectionIDs && !item.paragraphIDs) && !canEditObject(item, "layoutKnown")));
+	sizePicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && !canEditObject(item, "reflow"));
 	el.textColorButton.disabled = el.textColor.disabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !isTable && !canEditObject(item, "paint");
 	const formatsDisabled = textDisabled || selectionEditing || Boolean(item && !item.draft && !isTable && (!selection || !canEditObject(item, "textContent")));
 	const mixedFormat = !formatsDisabled && Boolean(canvasEditor.input?.rich || item?.richText || selection?.items || isTable);

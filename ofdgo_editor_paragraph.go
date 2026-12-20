@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 // TextParagraph 保存页面版面自动聚合的逻辑文本段落及流式重排信息
 type TextParagraph struct {
+	IDs             []string
 	Selection       TextSelection
 	Analysis        TextSelectionAnalysis
 	RichText        RichText
@@ -824,6 +826,32 @@ func needsJoinSpace(left, right string) bool {
 	return (isLatinWord(a) || isWesternBreakPunct(a)) && isLatinWord(b)
 }
 
+// paragraphSelectionIDs 将文本选区格式化为标准对象路径标识列表
+// 入参: selection 文本选区
+// 返回: []string 标准对象或模板成员路径标识列表
+func paragraphSelectionIDs(selection TextSelection) []string {
+	if selection.Root == nil {
+		return slices.Clone(selection.IDs)
+	}
+	var prefix string
+	switch {
+	case selection.Root.Template != "":
+		prefix = "template:" + url.QueryEscape(selection.Root.Template)
+	case selection.Root.Annotation != "":
+		prefix = "annotation:" + selection.Root.Annotation
+	default:
+		prefix = selection.Root.ID
+	}
+	for _, child := range selection.Root.Children {
+		prefix += "/" + strconv.Itoa(child)
+	}
+	ids := make([]string, len(selection.Indexes))
+	for i, idx := range selection.Indexes {
+		ids[i] = prefix + "/" + strconv.Itoa(idx)
+	}
+	return ids
+}
+
 // DetectTextParagraph 从指定文字对象出发自动探测同容器内逻辑段落并生成流式富文本
 // 仅聚合水平正向、无阻隔且Z序安全的文本对象，独立单行或无法聚合时安全回退为单对象段落
 // 入参: page 页面索引, seed 种子文字对象路径（支持页面顶层及复合对象内部）
@@ -832,11 +860,28 @@ func (e *Editor) DetectTextParagraph(page int, seed ObjectPath) (TextParagraph, 
 	return e.detectTextParagraph(page, seed, nil)
 }
 
-// DetectTextParagraphs 扫描页面顶层全部可编辑横排文字并返回去重后的逻辑段落列表
+// DetectTextParagraphs 扫描页面顶层及绑定模板页全部可编辑横排文字并返回去重后的逻辑段落列表
 // 入参: page 页面索引
 // 返回: []TextParagraph 按阅读顺序排列的逻辑段落, error 页码或读取错误
 func (e *Editor) DetectTextParagraphs(page int) ([]TextParagraph, error) {
-	defer e.bindPageIndex(page)()
+	return e.DetectTextParagraphsContext(context.Background(), page)
+}
+
+// DetectTextParagraphsContext 按Context取消扫描页面顶层及绑定模板页全部可编辑横排文字并返回去重后的逻辑段落列表
+// 入参: ctx 取消Context, page 页面索引
+// 返回: []TextParagraph 按阅读顺序排列的逻辑段落, error 页码、取消或读取错误
+func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]TextParagraph, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	restore, err := e.bindPageIndexContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
 	content, err := e.page(page)
 	if err != nil {
 		return nil, err
@@ -1052,6 +1097,31 @@ func (e *Editor) DetectTextParagraphs(page int) ([]TextParagraph, error) {
 			result = append(result, paragraph)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if templates, tplErr := e.PageTemplates(page); tplErr == nil && len(templates) > 0 {
+		seenTpl := make(map[string]bool, len(templates))
+		for _, ref := range templates {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			tplID := ref.TemplateID
+			if tplID == "" {
+				continue
+			}
+			tplKey := templateStateKey(tplID)
+			if seenTpl[tplKey] {
+				continue
+			}
+			seenTpl[tplKey] = true
+			tplParagraphs, err := e.detectTemplateTextParagraphsContext(ctx, page, tplID, &snapshot, &pageCache, docID, rev)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, tplParagraphs...)
+		}
+	}
 	slices.SortStableFunc(result, func(a, b TextParagraph) int {
 		if a.Bounds.Y < b.Bounds.Y {
 			return -1
@@ -1087,6 +1157,251 @@ func (e *Editor) DetectTextParagraphs(page int) ([]TextParagraph, error) {
 	return result, nil
 }
 
+// detectTemplateTextParagraphsContext 扫描单个模板页内全部可编辑横排散行文字并聚合为互斥逻辑段落
+// 入参: ctx 取消Context, page 页面索引, tplID 模板标识, snapshot 共享只读事务快照, cache 单页共享选区分析缓存, docID 文档身份, rev 当前修订号
+// 返回: []TextParagraph 模板内探测到的逻辑段落, error 取消错误
+func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page int, tplID string, snapshot *Editor, cache *textSelectionPageCache, docID editorDocumentIdentity, rev uint64) ([]TextParagraph, error) {
+	_, renderer, _, nodes, cleanup, err := e.compositeScopeContext(ctx, page, ObjectPath{Template: tplID})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	defer cleanup()
+	if len(nodes) == 0 {
+		return nil, nil
+	}
+	hasText := false
+	for _, node := range nodes {
+		if node.object.Type == "TextObject" {
+			hasText = true
+			break
+		}
+	}
+	if !hasText {
+		return nil, nil
+	}
+	members, err := e.measureCompositeMembersOptionsContext(ctx, renderer, nodes, false, true)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}
+	var parentOrder []*editorXML
+	parentGroups := make(map[*editorXML][]int)
+	for idx, node := range nodes {
+		parent := node.span.parent
+		if _, exists := parentGroups[parent]; !exists {
+			parentOrder = append(parentOrder, parent)
+		}
+		parentGroups[parent] = append(parentGroups[parent], idx)
+	}
+	tplRoot := ObjectPath{Template: tplID}
+	if cache == nil {
+		cache = &textSelectionPageCache{}
+	}
+	cache.compositeRoot = &tplRoot
+	cache.compositeRenderer = renderer
+	cache.compositeNodes = nodes
+	cache.compositeMembers = members
+	cache.compositeGroups = parentGroups
+	defer func() {
+		cache.compositeRoot = nil
+		cache.compositeRenderer = nil
+		cache.compositeNodes = nil
+		cache.compositeMembers = nil
+		cache.compositeGroups = nil
+	}()
+	analyze := func(selection TextSelection) (TextSelectionAnalysis, error) {
+		analysis, err := snapshot.analyzeTextSelection(page, selection, cache)
+		if err != nil {
+			return TextSelectionAnalysis{}, err
+		}
+		analysis.Selection.editor, analysis.Selection.document, analysis.Selection.revision = e, docID, rev
+		analysis.Selection.page = page
+		return cloneEditorData(analysis), nil
+	}
+	visited := make(map[int]bool, len(nodes))
+	var result []TextParagraph
+	for _, parent := range parentOrder {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		groupIndexes := parentGroups[parent]
+		groupScope := renderer.pageResources
+		if len(groupIndexes) > 0 && members[groupIndexes[0]].templateID != "" {
+			groupScope = members[groupIndexes[0]].pageScope
+		}
+		prevScope := e.pageScope
+		e.pageScope = groupScope
+		var candidates []paragraphCandidate
+		var obstacles []paragraphObstacle
+		var leaderByIdx map[int]paragraphCandidate
+		hasTextSeeds := false
+		for _, idx := range groupIndexes {
+			member := members[idx]
+			if member.Object.Type != "TextObject" {
+				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: member.Object.Type == "ImageObject"})
+				}
+				continue
+			}
+			if !member.Capabilities.RewriteText {
+				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(member.Object.TextObject.Text())})
+				}
+				continue
+			}
+			cand, valid := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix)
+			if !valid {
+				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(member.Object.TextObject.Text())})
+				}
+				continue
+			}
+			hasTextSeeds = true
+			if cand.leader {
+				if leaderByIdx == nil {
+					leaderByIdx = make(map[int]paragraphCandidate)
+				}
+				leaderByIdx[idx] = cand
+				obstacles = append(obstacles, paragraphObstacle{bounds: cand.bounds, isImage: true, isLeader: true})
+				continue
+			}
+			candidates = append(candidates, cand)
+		}
+		if !hasTextSeeds {
+			e.pageScope = prevScope
+			continue
+		}
+		var lines []paragraphLine
+		var lineByIdx map[int]int
+		var candByIdx map[int]paragraphCandidate
+		if len(candidates) > 0 {
+			lines, _ = buildParagraphLines(candidates, obstacles, -1)
+			lineByIdx = make(map[int]int, len(candidates))
+			candByIdx = make(map[int]paragraphCandidate, len(candidates))
+			for lineIdx, line := range lines {
+				for _, item := range line.items {
+					lineByIdx[item.index] = lineIdx
+					candByIdx[item.index] = item
+				}
+			}
+		}
+		usedLines := make([]bool, len(lines))
+		for _, idx := range groupIndexes {
+			member := members[idx]
+			if member.Object.Type != "TextObject" || visited[idx] {
+				continue
+			}
+			if cand, ok := leaderByIdx[idx]; ok {
+				paragraph, err := e.buildTextParagraph(page, &tplRoot, []paragraphLine{singleCandidateLine(cand)}, cand, analyze)
+				if err != nil {
+					visited[idx] = true
+					continue
+				}
+				for _, memberIdx := range paragraph.Selection.Indexes {
+					visited[memberIdx] = true
+				}
+				result = append(result, paragraph)
+				continue
+			}
+			lineIdx, ok := lineByIdx[idx]
+			if !ok {
+				visited[idx] = true
+				continue
+			}
+			line := lines[lineIdx]
+			if line.hasLeader {
+				cand := candByIdx[idx]
+				paragraph, err := e.buildTextParagraph(page, &tplRoot, []paragraphLine{singleCandidateLine(cand)}, cand, analyze)
+				if err != nil {
+					visited[idx] = true
+					continue
+				}
+				for _, memberIdx := range paragraph.Selection.Indexes {
+					visited[memberIdx] = true
+				}
+				result = append(result, paragraph)
+				continue
+			}
+			partialVisited := false
+			for _, item := range line.items {
+				if visited[item.index] {
+					partialVisited = true
+					break
+				}
+			}
+			if partialVisited {
+				filtered := make([]paragraphCandidate, 0, len(candidates))
+				filteredObs := slices.Clone(obstacles)
+				seedPos := -1
+				for _, item := range candidates {
+					if visited[item.index] && item.index != idx {
+						filteredObs = append(filteredObs, paragraphObstacle{bounds: item.bounds, isImage: true, isLeader: item.leader})
+						continue
+					}
+					if item.index == idx {
+						seedPos = len(filtered)
+					}
+					filtered = append(filtered, item)
+				}
+				if seedPos < 0 {
+					visited[idx] = true
+					continue
+				}
+				subLines, subSeedLine := buildParagraphLines(filtered, filteredObs, seedPos)
+				if subSeedLine < 0 {
+					visited[idx] = true
+					continue
+				}
+				var chosen []paragraphLine
+				if subLines[subSeedLine].hasLeader {
+					chosen = []paragraphLine{singleCandidateLine(filtered[seedPos])}
+				} else {
+					chosen, _ = expandParagraphLines(subLines, subSeedLine, filteredObs, nil)
+				}
+				paragraph, err := e.buildTextParagraph(page, &tplRoot, chosen, filtered[seedPos], analyze)
+				if err != nil {
+					visited[idx] = true
+					continue
+				}
+				for _, memberIdx := range paragraph.Selection.Indexes {
+					visited[memberIdx] = true
+				}
+				result = append(result, paragraph)
+				continue
+			}
+			selectedLines, selectedIdxs := expandParagraphLines(lines, lineIdx, obstacles, usedLines)
+			paragraph, err := e.buildTextParagraph(page, &tplRoot, selectedLines, candByIdx[idx], analyze)
+			if err != nil {
+				visited[idx] = true
+				continue
+			}
+			for _, memberIdx := range paragraph.Selection.Indexes {
+				visited[memberIdx] = true
+			}
+			for _, selIdx := range selectedIdxs {
+				allVisited := true
+				for _, item := range lines[selIdx].items {
+					if !visited[item.index] {
+						allVisited = false
+						break
+					}
+				}
+				if allVisited {
+					usedLines[selIdx] = true
+				}
+			}
+			result = append(result, paragraph)
+		}
+		e.pageScope = prevScope
+	}
+	return result, nil
+}
+
 // validateSelectionOrder 允许无遮挡冲突的非连续Z序选区，阻止跳过与选区重叠的同容器对象
 // 入参: page 页面索引, selection 文字选区, parts 选区成员, bounds 选区范围, layer 顶层图层, renderer 复合度量器, nodes 复合节点列表, cache 可选单页只读缓存
 // 返回: error 叠压冲突错误
@@ -1114,6 +1429,19 @@ func (e *Editor) validateSelectionOrder(page int, selection TextSelection, parts
 	minPos, maxPos := positions[0], positions[len(positions)-1]
 	if selection.Root != nil {
 		parent := parts[0].container
+		if cache != nil && len(cache.compositeMembers) == len(nodes) {
+			if group := cache.compositeGroups[parent]; len(group) != 0 {
+				for pos := minPos + 1; pos < maxPos && pos < len(group); pos++ {
+					if selected[pos] {
+						continue
+					}
+					if boxesIntersect(cache.compositeMembers[group[pos]].Bounds, bounds) {
+						return fmt.Errorf("text selection skips overlapping container members")
+					}
+				}
+				return nil
+			}
+		}
 		var skipped []int
 		order := 0
 		for i, node := range nodes {
@@ -1245,6 +1573,11 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 		members, err := e.measureCompositeSelection(renderer, nodes, sameContainer)
 		if err != nil {
 			return nil, nil, -1, err
+		}
+		if len(members) > 0 && members[0].templateID != "" && members[0].pageScope != nil {
+			prevScope := e.pageScope
+			e.pageScope = members[0].pageScope
+			defer func() { e.pageScope = prevScope }()
 		}
 		for i, member := range members {
 			idx := sameContainer[i]
@@ -1688,6 +2021,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		},
 	}
 	return TextParagraph{
+		IDs:             paragraphSelectionIDs(analysis.Selection),
 		Selection:       analysis.Selection,
 		Analysis:        analysis,
 		RichText:        rich,
