@@ -8901,7 +8901,10 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			return true;
 		}
 		const clearSelection = ai
-			? (name === "ofdgoChangeAnnotations" && (args[2] === "delete" || args[2] === "deleteBatch") || ["ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoEraseObjects", "ofdgoEraseObjectsPath"].includes(name))
+			? (name === "ofdgoChangeAnnotations" && (args[2] === "delete" || args[2] === "deleteBatch")
+				|| name === "ofdgoChangeCompositeObjects" && args[3] === "delete"
+				|| name === "ofdgoChangeSelection" && args[2] === "delete"
+				|| ["ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoEraseObjects", "ofdgoEraseObjectsPath"].includes(name))
 			: (!item && !editingAnnotation || name === "ofdgoChangeAnnotations" && (args[2] === "delete" || args[2] === "deleteBatch") || ["ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoEraseObjects", "ofdgoEraseObjectsPath"].includes(name));
 		const postCommit = (isRichTextCommit || ["ofdgoInsertText", "ofdgoUpdateText", "ofdgoUpdateTextSelection"].includes(name))
 			? (canvasEditor.postCommitSelection || canvasEditor.input?.pendingSelectTarget || null) : null;

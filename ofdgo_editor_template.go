@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
+	"image"
 	"maps"
 	"path"
 	"reflect"
@@ -1135,6 +1136,30 @@ func (e *Editor) FontDataAt(page int, path ObjectPath, id string) ([]byte, error
 	}
 	defer restore()
 	return e.FontData(id)
+}
+
+// ImageSizeAt 按指定页面与对象路径的局部资源作用域获取图片像素尺寸
+// 入参: page 页面索引, path 目标对象路径, id 图片资源标识
+// 返回: image.Point 图片像素宽高, error 路径或图片读取错误
+func (e *Editor) ImageSizeAt(page int, path ObjectPath, id string) (image.Point, error) {
+	restore, err := e.bindObjectPathScope(context.Background(), page, path)
+	if err != nil {
+		return image.Point{}, err
+	}
+	defer restore()
+	return e.editorImage(id)
+}
+
+// ImageDataAt 按指定页面与对象路径的局部资源作用域读取图片原始编码字节及格式名称
+// 入参: ctx 取消Context（可为nil）, page 页面索引, path 目标对象路径, id 图片资源标识
+// 返回: []byte 原始图片字节副本, string 小写格式名称, error 路径、资源、读取或取消错误
+func (e *Editor) ImageDataAt(ctx context.Context, page int, path ObjectPath, id string) ([]byte, string, error) {
+	restore, err := e.bindObjectPathScope(ctx, page, path)
+	if err != nil {
+		return nil, "", err
+	}
+	defer restore()
+	return e.editorImageData(ctx, id)
 }
 
 // LayoutTextAt 按指定页面与对象路径的局部资源作用域重排文字，不修改文档和历史

@@ -346,6 +346,52 @@ func effectiveCellBorders(cell ofdgo.TableCell, def ofdgo.TableBorder, defHex st
 	return newTableBorderNoneMap(), borders
 }
 
+// objectLocalPaintBox 提取用于生成渐变坐标的对象局部宽高
+// 入参: obj 图形对象, fallbackBounds 备选页面包围盒
+// 返回: ofdgo.Box 局部尺寸盒
+func objectLocalPaintBox(obj ofdgo.GraphicObject, fallbackBounds ofdgo.Box) ofdgo.Box {
+	if obj.Type == "PathObject" && obj.PathObject != nil {
+		if b, err := ofdgo.ParseBox(obj.PathObject.Boundary); err == nil && b.W > 0 && b.H > 0 {
+			return ofdgo.Box{W: b.W, H: b.H}
+		}
+	}
+	if fallbackBounds.W > 0 && fallbackBounds.H > 0 {
+		return ofdgo.Box{W: fallbackBounds.W, H: fallbackBounds.H}
+	}
+	return ofdgo.Box{W: 100, H: 100}
+}
+
+// webuiLayerOrder 返回与核心遍历一致的OFD图层绘制序号
+// 入参: kind 图层类型
+// 返回: int 0背景、1正文、2前景
+func webuiLayerOrder(kind string) int {
+	switch kind {
+	case "Background":
+		return 0
+	case "Foreground":
+		return 2
+	}
+	return 1
+}
+
+// webuiBoxesOverlapTarget 判断搜索命中视口框集合是否与页面物理坐标目标框相交
+// 入参: boxes 搜索命中视口坐标框, pageBox 页面物理边界, target 页面物理目标框
+// 返回: bool 是否相交
+func webuiBoxesOverlapTarget(boxes []ofdgo.Box, pageBox, target ofdgo.Box) bool {
+	if len(boxes) == 0 || target.W <= 0 || target.H <= 0 {
+		return true
+	}
+	x0, y0, x1, y1 := target.X-2, target.Y-2, target.X+target.W+2, target.Y+target.H+2
+	for _, b := range boxes {
+		bx0, by0 := b.X+pageBox.X, b.Y+pageBox.Y
+		bx1, by1 := bx0+b.W, by0+b.H
+		if bx0 <= x1 && bx1 >= x0 && by0 <= y1 && by1 >= y0 {
+			return true
+		}
+	}
+	return false
+}
+
 // editorSummary 获取当前编辑文档状态
 // 返回: editorInfo 文档信息
 func (e *businessEngine) editorSummary() editorInfo {
@@ -1073,6 +1119,12 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 					}
 				}
 				e.editorAppearance(entry.item, entry.member.Object, entry.member.Capabilities.Paint, entry.member.StrokeScale)
+				if entry.member.Object.Type == "ImageObject" && entry.member.Object.ImageObject != nil {
+					if sz, imgErr := e.currentEditor.ImageSizeAt(index, ofdgo.ObjectPath{Template: entry.templateID}, entry.member.Object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
+						entry.item["imageWidth"] = sz.X
+						entry.item["imageHeight"] = sz.Y
+					}
+				}
 				if entry.member.Object.Type == "CompositeObject" && entry.member.Object.CompositeObject != nil {
 					if value, frame, matrix, richErr := e.currentEditor.CompositeRichText(index, entry.member); richErr == nil {
 						if hasOffset {
@@ -1204,9 +1256,11 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 	}
 	var hits []ofdgo.PageHitObject
 	var stamps []ofdgo.SignatureStampCapability
+	var revision uint64
 	var err error
 	hasSig := e.currentSession.hasSignatureCandidates()
 	e.withEditor(func() {
+		revision = e.currentEditor.Revision()
 		hits, err = e.currentEditor.PageHitObjectsContext(ctx, index)
 		if err != nil {
 			return
@@ -1268,6 +1322,160 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 			item["imageResource"] = hit.ResourceID
 		}
 		objects = append(objects, item)
+	}
+	if sessionPage != nil && len(sessionPage.Template) > 0 && e.currentSession.doc != nil && len(e.currentSession.doc.CommonData.TemplatePage) > 0 {
+		tplDefs := make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
+		for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+			if normID := normalizeTemplateID(tpl.ID); normID != "" {
+				if _, exists := tplDefs[normID]; !exists {
+					tplDefs[normID] = tpl
+				}
+			}
+		}
+		seenTemplates := make(map[string]bool, len(sessionPage.Template))
+		for order := range 3 {
+			for _, ref := range sessionPage.Template {
+				normID := normalizeTemplateID(ref.TemplateID)
+				if normID == "" || seenTemplates[normID] {
+					continue
+				}
+				tpl, ok := tplDefs[normID]
+				if !ok || templateLayerOrder(ref, tpl) != order {
+					continue
+				}
+				seenTemplates[normID] = true
+				key := "template:" + url.QueryEscape(ref.TemplateID)
+				if cached, hitCache := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); hitCache {
+					for memberIdx, member := range cached {
+						box := member.Bounds
+						if box.W <= 0 || box.H <= 0 {
+							continue
+						}
+						x := box.X + offsetX
+						y := box.Y + offsetY
+						item := map[string]any{
+							"id":           fmt.Sprintf("%s/%d", key, memberIdx),
+							"type":         member.Object.Type,
+							"x":            x,
+							"y":            y,
+							"width":        box.W,
+							"height":       box.H,
+							"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+							"order":        memberIdx,
+							"scoped":       true,
+							"template":     ref.TemplateID,
+							"angle":        matrixAngle(member.Matrix),
+							"canEdit":      member.Capabilities.Update,
+							"canResize":    member.Capabilities.Transform,
+							"canRotate":    member.Capabilities.Transform,
+							"canDelete":    member.Capabilities.Delete,
+							"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type),
+							"lite":         true,
+						}
+						if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
+							item["text"] = member.Object.TextObject.Text()
+							item["font"] = member.Object.TextObject.Font
+							item["size"] = member.Object.TextObject.Size
+						} else if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil && member.Object.ImageObject.ResourceID != "" {
+							item["imageResource"] = member.Object.ImageObject.ResourceID
+						}
+						objects = append(objects, item)
+					}
+					continue
+				}
+				tplContent, tplErr := e.currentSession.Reader.PageContentContext(ctx, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+				if tplErr != nil {
+					if ctx.Err() != nil || errors.Is(tplErr, context.Canceled) || errors.Is(tplErr, context.DeadlineExceeded) {
+						return nil, tplErr
+					}
+					continue
+				}
+				memberIdx := 0
+				for drawOrder := range 3 {
+					for _, layer := range tplContent.Content.Layer {
+						if webuiLayerOrder(layer.Type) != drawOrder {
+							continue
+						}
+						for _, obj := range layer.Objects {
+							curIdx := memberIdx
+							memberIdx++
+							if curIdx&255 == 0 {
+								if err := ctx.Err(); err != nil {
+									return nil, err
+								}
+							}
+							var boundary string
+							var visible *bool
+							var alphaVal *int
+							var textStr, fontID, resID string
+							var fontSize float64
+							switch obj.Type {
+							case "TextObject":
+								if t := obj.TextObject; t != nil {
+									boundary, visible, alphaVal = t.Boundary, t.Visible, t.Alpha
+									textStr, fontID, fontSize = t.Text(), t.Font, t.Size
+								}
+							case "PathObject":
+								if p := obj.PathObject; p != nil {
+									boundary, visible, alphaVal = p.Boundary, p.Visible, p.Alpha
+								}
+							case "ImageObject":
+								if im := obj.ImageObject; im != nil {
+									boundary, visible, alphaVal, resID = im.Boundary, im.Visible, im.Alpha, im.ResourceID
+								}
+							case "CompositeObject":
+								if c := obj.CompositeObject; c != nil {
+									boundary, visible, alphaVal, resID = c.Boundary, c.Visible, c.Alpha, c.ResourceID
+								}
+							default:
+								continue
+							}
+							if visible != nil && !*visible {
+								continue
+							}
+							box, boxErr := ofdgo.ParseBox(boundary)
+							if boxErr != nil || box.W <= 0 || box.H <= 0 {
+								continue
+							}
+							alpha := 255
+							if alphaVal != nil {
+								alpha = *alphaVal
+							}
+							x := box.X + offsetX
+							y := box.Y + offsetY
+							item := map[string]any{
+								"id":           fmt.Sprintf("%s/%d", key, curIdx),
+								"type":         obj.Type,
+								"x":            x,
+								"y":            y,
+								"width":        box.W,
+								"height":       box.H,
+								"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+								"order":        curIdx,
+								"scoped":       true,
+								"template":     ref.TemplateID,
+								"angle":        objectAngle(obj),
+								"alpha":        alpha,
+								"canEdit":      true,
+								"canResize":    true,
+								"canRotate":    true,
+								"canDelete":    true,
+								"capabilities": liteObjectCapabilities(obj.Type),
+								"lite":         true,
+							}
+							if obj.Type == "TextObject" {
+								item["text"] = textStr
+								item["font"] = fontID
+								item["size"] = fontSize
+							} else if obj.Type == "ImageObject" && resID != "" {
+								item["imageResource"] = resID
+							}
+							objects = append(objects, item)
+						}
+					}
+				}
+			}
+		}
 	}
 	if sessionPage != nil && sessionPage.ID != "" {
 		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, sessionPage.ID)
@@ -1483,10 +1691,12 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 	needSignature := false
 	for _, id := range ids {
 		switch {
+		case strings.Contains(id, "/"):
+			if strings.HasPrefix(id, "template:") {
+				needTemplate = true
+			}
 		case strings.HasPrefix(id, "annotation:"):
 			needAnnot = true
-		case strings.HasPrefix(id, "template:"):
-			needTemplate = true
 		case strings.HasPrefix(id, "signature:"):
 			needSignature = true
 		default:
@@ -1496,7 +1706,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 	if needPlain {
 		want := make(map[string]bool, len(ids))
 		for _, id := range ids {
-			if !strings.HasPrefix(id, "annotation:") && !strings.HasPrefix(id, "template:") && !strings.HasPrefix(id, "signature:") {
+			if !strings.Contains(id, "/") && !strings.HasPrefix(id, "annotation:") && !strings.HasPrefix(id, "template:") && !strings.HasPrefix(id, "signature:") {
 				want[id] = true
 			}
 		}
@@ -1690,35 +1900,62 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 			})
 			continue
 		}
-		if strings.HasPrefix(id, "template:") {
-			rest := strings.TrimPrefix(id, "template:")
-			rawTpl, memberPart, found := strings.Cut(rest, "/")
-			if !found {
-				continue
-			}
-			tplID, unescErr := url.QueryUnescape(rawTpl)
-			if unescErr != nil {
-				continue
-			}
+		if strings.Contains(id, "/") {
+			sep := strings.LastIndex(id, "/")
+			parentKey, memberPart := id[:sep], id[sep+1:]
 			memberIdx, idxErr := strconv.Atoi(memberPart)
 			if idxErr != nil || memberIdx < 0 {
 				continue
 			}
-			normID := normalizeTemplateID(tplID)
-			tpl, hasTpl := tplDefs[normID]
-			if !hasTpl {
-				continue
-			}
-			var members []ofdgo.CompositeMember
-			var memErr error
-			if cached, ok := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); ok {
-				members = cached
-			} else {
-				e.withEditor(func() {
-					members, memErr = e.currentEditor.CompositeObjectsContext(ctx, index, ofdgo.ObjectPath{Template: tplID})
-					if memErr == nil {
-						e.currentSession.editorObjCache.setTemplateMembers(revision, normID, members)
+			var member ofdgo.CompositeMember
+			var templateAttr, fontTemplateID string
+			var fontLookup func(string) string
+			var imgPath ofdgo.ObjectPath
+			if strings.HasPrefix(parentKey, "template:") && !strings.Contains(parentKey, "/") {
+				rawTpl := strings.TrimPrefix(parentKey, "template:")
+				tplID, unescErr := url.QueryUnescape(rawTpl)
+				if unescErr != nil {
+					continue
+				}
+				normID := normalizeTemplateID(tplID)
+				tpl, hasTpl := tplDefs[normID]
+				if !hasTpl {
+					continue
+				}
+				var members []ofdgo.CompositeMember
+				var memErr error
+				if cached, ok := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); ok {
+					members = cached
+				} else {
+					e.withEditor(func() {
+						members, memErr = e.currentEditor.CompositeObjectsContext(ctx, index, ofdgo.ObjectPath{Template: tplID})
+						if memErr == nil {
+							e.currentSession.editorObjCache.setTemplateMembers(revision, normID, members)
+						}
+					})
+					if memErr != nil {
+						if ctx.Err() != nil || errors.Is(memErr, context.Canceled) || errors.Is(memErr, context.DeadlineExceeded) {
+							return nil, memErr
+						}
+						continue
 					}
+				}
+				if memberIdx >= len(members) {
+					continue
+				}
+				member = members[memberIdx]
+				templateAttr, fontTemplateID = tplID, tplID
+				imgPath = ofdgo.ObjectPath{Template: tplID}
+				fontLookup = e.templateFontLookup(ctx, revision, tplID, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+			} else {
+				parentPath, pathErr := e.compositePath(parentKey)
+				if pathErr != nil {
+					continue
+				}
+				var members []ofdgo.CompositeMember
+				var memErr error
+				e.withEditor(func() {
+					members, memErr = e.currentEditor.CompositeObjectsAt(index, parentPath, []int{memberIdx})
 				})
 				if memErr != nil {
 					if ctx.Err() != nil || errors.Is(memErr, context.Canceled) || errors.Is(memErr, context.DeadlineExceeded) {
@@ -1726,13 +1963,18 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 					}
 					continue
 				}
+				if len(members) == 0 {
+					continue
+				}
+				member = members[0]
+				fontTemplateID = parentPath.Template
+				imgPath = parentPath
+				if fontTemplateID != "" {
+					tpl := tplDefs[normalizeTemplateID(fontTemplateID)]
+					fontLookup = e.templateFontLookup(ctx, revision, fontTemplateID, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+				}
 			}
-			if memberIdx >= len(members) {
-				continue
-			}
-			member := members[memberIdx]
-			fontLookup := e.templateFontLookup(ctx, revision, tplID, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
-			item, buildErr := e.buildCompositeMemberBase(index, "template:"+rawTpl, memberIdx, member, offsetX, offsetY, hasOffset, shift, tplID, tplID, fontLookup)
+			item, buildErr := e.buildCompositeMemberBase(index, parentKey, memberIdx, member, offsetX, offsetY, hasOffset, shift, templateAttr, fontTemplateID, fontLookup)
 			if buildErr != nil {
 				return nil, buildErr
 			}
@@ -1741,6 +1983,12 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 			}
 			e.withEditor(func() {
 				e.editorAppearance(item, member.Object, member.Capabilities.Paint, member.StrokeScale)
+				if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil {
+					if sz, imgErr := e.currentEditor.ImageSizeAt(index, imgPath, member.Object.ImageObject.ResourceID); imgErr == nil && sz.X > 0 && sz.Y > 0 {
+						item["imageWidth"] = sz.X
+						item["imageHeight"] = sz.Y
+					}
+				}
 				if member.Object.Type == "CompositeObject" && member.Object.CompositeObject != nil {
 					if value, frame, matrix, richErr := e.currentEditor.CompositeRichText(index, member); richErr == nil {
 						if hasOffset {
@@ -1752,7 +2000,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 			})
 			if item["richText"] != nil {
 				if fontID, ok := item["font"].(string); ok {
-					item["fontName"] = e.resolveFontName(index, tplID, fontID, fontLookup)
+					item["fontName"] = e.resolveFontName(index, fontTemplateID, fontID, fontLookup)
 				}
 			}
 			item["lite"] = false
@@ -2468,11 +2716,7 @@ func (e *businessEngine) changeSelection(args []platformValue) (any, error) {
 			}
 			return e.currentEditor.CopyTargetsStyle(page, paths, *e.copiedStyle)
 		case "paint", "textColor":
-			style, err := e.editorPaintStyle(operation, args[3:])
-			if err != nil {
-				return err
-			}
-			return e.currentEditor.StyleTargets(page, paths, style)
+			return e.applySelectionPaint(page, e.stringsFromJS(args[1]), paths, operation, args[3:])
 		case "style":
 			return e.currentEditor.StyleTargets(page, paths, e.objectStyle(args[3]))
 		case "erase":
@@ -3035,11 +3279,7 @@ func (e *businessEngine) changeCompositeObjects(args []platformValue) (any, erro
 		case "style":
 			return e.currentEditor.StyleCompositeObjects(page, path, indexes, e.objectStyle(args[4]))
 		case "paint", "textColor":
-			style, err := e.editorPaintStyle(operation, args[4:])
-			if err != nil {
-				return err
-			}
-			return e.currentEditor.StyleCompositeObjects(page, path, indexes, style)
+			return e.applyCompositePaint(page, path, indexes, operation, args[4:])
 		default:
 			return fmt.Errorf("unsupported composite operation")
 		}
@@ -3092,6 +3332,128 @@ func (e *businessEngine) editorPaintStyle(operation string, args []platformValue
 		}
 	}
 	return style, nil
+}
+
+// applyObjectExtraStyle 将透明度与按局部边界生成的渐变填充/描边应用到ObjectStyle
+// 入参: editor 编辑器, style 目标样式指针, extra 扩展样式, localBox 对象局部范围
+// 返回: error 渐变构造错误
+func (e *businessEngine) applyObjectExtraStyle(editor *ofdgo.Editor, style *ofdgo.ObjectStyle, extra pathExtraStyle, localBox ofdgo.Box) error {
+	if extra.Alpha != nil {
+		a := *extra.Alpha
+		style.Alpha = &a
+	} else if extra.Opacity != nil {
+		a := int(math.Round(*extra.Opacity * 255))
+		style.Alpha = &a
+	}
+	if extra.FillGradient != nil {
+		fc, err := editor.GradientFillColor(localBox, *extra.FillGradient)
+		if err != nil {
+			return err
+		}
+		style.FillColor = fc
+		if style.Fill == nil {
+			t := true
+			style.Fill = &t
+		}
+	}
+	if extra.StrokeGradient != nil {
+		fc, err := editor.GradientFillColor(localBox, *extra.StrokeGradient)
+		if err != nil {
+			return err
+		}
+		sc := ofdgo.StrokeColor(*fc)
+		style.StrokeColor = &sc
+		if style.Stroke == nil {
+			t := true
+			style.Stroke = &t
+		}
+	}
+	return nil
+}
+
+// applyCompositePaint 为复合或模板内部成员应用填充、描边及可选渐变和透明度扩展样式
+// 入参: page 页面索引, path 父容器路径, indexes 成员序号, operation 操作名, args 绘制参数及可选扩展JSON
+// 返回: error 样式或编辑错误
+func (e *businessEngine) applyCompositePaint(page int, path ofdgo.ObjectPath, indexes []int, operation string, args []platformValue) error {
+	style, err := e.editorPaintStyle(operation, args)
+	if err != nil {
+		return err
+	}
+	if operation == "paint" && len(args) > 5 {
+		extra, _, hasExtra, extraErr := parsePathExtraStyle(args[5])
+		if extraErr != nil {
+			return extraErr
+		}
+		if hasExtra {
+			if extra.FillGradient == nil && extra.StrokeGradient == nil {
+				if err := e.applyObjectExtraStyle(e.currentEditor, &style, extra, ofdgo.Box{W: 1, H: 1}); err != nil {
+					return err
+				}
+				return e.currentEditor.StyleCompositeObjects(page, path, indexes, style)
+			}
+			members, memErr := e.currentEditor.CompositeObjectsAt(page, path, indexes)
+			if memErr != nil {
+				return memErr
+			}
+			return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+				for i, idx := range indexes {
+					localBox := objectLocalPaintBox(members[i].Object, members[i].Bounds)
+					itemStyle := style
+					if err := e.applyObjectExtraStyle(editor, &itemStyle, extra, localBox); err != nil {
+						return err
+					}
+					if err := editor.StyleCompositeObjects(page, path, []int{idx}, itemStyle); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	}
+	return e.currentEditor.StyleCompositeObjects(page, path, indexes, style)
+}
+
+// applySelectionPaint 为跨容器混选目标应用填充、描边及可选渐变和透明度扩展样式
+// 入参: page 页面索引, ids 画布标识, paths 对象路径, operation 操作名, args 绘制参数及可选扩展JSON
+// 返回: error 样式或编辑错误
+func (e *businessEngine) applySelectionPaint(page int, ids []string, paths []ofdgo.ObjectPath, operation string, args []platformValue) error {
+	style, err := e.editorPaintStyle(operation, args)
+	if err != nil {
+		return err
+	}
+	if operation == "paint" && len(args) > 5 {
+		extra, _, hasExtra, extraErr := parsePathExtraStyle(args[5])
+		if extraErr != nil {
+			return extraErr
+		}
+		if hasExtra {
+			if extra.FillGradient == nil && extra.StrokeGradient == nil {
+				if err := e.applyObjectExtraStyle(e.currentEditor, &style, extra, ofdgo.Box{W: 1, H: 1}); err != nil {
+					return err
+				}
+				return e.currentEditor.StyleTargets(page, paths, style)
+			}
+			return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+				for i, targetPath := range paths {
+					localBox := ofdgo.Box{W: 100, H: 100}
+					if i < len(ids) {
+						if obj, objErr := e.editorObjectAt(page, ids[i]); objErr == nil {
+							localBox = objectLocalPaintBox(obj, ofdgo.Box{})
+						}
+					}
+					itemStyle := style
+					if err := e.applyObjectExtraStyle(editor, &itemStyle, extra, localBox); err != nil {
+						return err
+					}
+					if err := editor.StyleTargets(page, []ofdgo.ObjectPath{targetPath}, itemStyle); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	}
+	return e.currentEditor.StyleTargets(page, paths, style)
 }
 
 // compositeIndexes 将画布成员路径转换为同一范围的序号
@@ -4798,11 +5160,78 @@ func (e *businessEngine) copyObjects(args []platformValue) (any, error) {
 	if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
 		return nil, fmt.Errorf("invalid copy offset")
 	}
-	objects, err := e.currentEditor.Objects(sourcePage, e.stringsFromJS(args[1]))
-	if err != nil {
-		return nil, err
+	ids := e.stringsFromJS(args[1])
+	hasSpecial := false
+	for _, id := range ids {
+		if strings.Contains(id, "/") || strings.HasPrefix(id, "template:") || strings.HasPrefix(id, "annotation:") || strings.HasPrefix(id, "signature:") {
+			hasSpecial = true
+			break
+		}
 	}
-	return e.copyEditorObjects(targetPage, objects, dx, dy)
+	if !hasSpecial {
+		objects, err := e.currentEditor.Objects(sourcePage, ids)
+		if err != nil {
+			return nil, err
+		}
+		return e.copyEditorObjects(targetPage, objects, dx, dy)
+	}
+	if targetPage == sourcePage && len(ids) > 0 {
+		sameScope := true
+		scope := ""
+		for i, id := range ids {
+			sep := strings.LastIndex(id, "/")
+			if sep <= 0 {
+				sameScope = false
+				break
+			}
+			parent := id[:sep]
+			if i == 0 {
+				scope = parent
+			} else if parent != scope {
+				sameScope = false
+				break
+			}
+		}
+		if sameScope && scope != "" {
+			var selected []int
+			result, err := e.changeObjects(func() error {
+				path, err := e.compositePath(scope)
+				if err != nil {
+					return err
+				}
+				indexes, err := e.compositeIndexes(scope, ids)
+				if err != nil {
+					return err
+				}
+				selected, err = e.currentEditor.CopyCompositeObjects(sourcePage, path, indexes, dx, dy)
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(selected) == 0 {
+				return result, nil
+			}
+			doc := editorSelectionInfo{editorInfo: result.(editorInfo)}
+			for _, idx := range selected {
+				doc.SelectedIDs = append(doc.SelectedIDs, fmt.Sprintf("%s/%d", scope, idx))
+			}
+			return doc, nil
+		}
+	}
+	var created []string
+	result, err := e.changeAtomicObjects(func() error {
+		clipboard, err := e.captureEditorSelection(sourcePage, ids)
+		if err != nil {
+			return err
+		}
+		created, err = e.pasteEditorSelection(targetPage, clipboard, dx, dy)
+		return err
+	})
+	if err != nil || len(created) == 0 {
+		return result, err
+	}
+	return editorSelectionInfo{editorInfo: result.(editorInfo), SelectedIDs: created}, nil
 }
 
 // captureObjects 保存独立选区快照，不修改文档或历史
@@ -5846,12 +6275,14 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	} else {
 		return nil, fmt.Errorf("unsupported inspect image format %s", outFormat)
 	}
+	var targetPath ofdgo.ObjectPath
+	var hasTargetPath bool
 	if resourceID == "" && objectID != "" {
 		if page < 0 {
 			return nil, fmt.Errorf("missing page index for image object")
 		}
 		if e.currentEditor != nil {
-			obj, err := e.currentEditor.Object(page, objectID)
+			obj, err := e.editorObjectAt(page, objectID)
 			if err != nil {
 				return nil, err
 			}
@@ -5859,6 +6290,15 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 				return nil, fmt.Errorf("object %q is not an image", objectID)
 			}
 			resourceID = strings.TrimSpace(obj.ImageObject.ResourceID)
+			if parsed, pathErr := e.compositePath(objectID); pathErr == nil {
+				targetPath, hasTargetPath = parsed, true
+			}
+		} else if strings.HasPrefix(objectID, "template:") {
+			found, err := e.findReadOnlyTemplateImageResourceID(ctx, objectID)
+			if err != nil {
+				return nil, err
+			}
+			resourceID = found
 		} else {
 			content, err := e.currentSession.pageContent(page)
 			if err != nil {
@@ -5879,7 +6319,9 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	var format string
 	if e.currentEditor != nil {
 		var err error
-		if page >= 0 {
+		if hasTargetPath && targetPath.Template != "" {
+			rawData, format, err = e.currentEditor.ImageDataAt(ctx, page, targetPath, resourceID)
+		} else if page >= 0 {
 			rawData, format, err = e.currentEditor.PageImageData(ctx, page, resourceID)
 		} else {
 			rawData, format, err = e.currentEditor.ImageData(ctx, resourceID)
@@ -5942,6 +6384,251 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 		"height":      info.Height,
 		"bytes":       bytesToJS(outBytes),
 	}), nil
+}
+
+// findReadOnlyTemplateImageResourceID 在只读会话中按画布模板对象路径查找对应图片资源标识
+// 入参: ctx 取消Context, objectID 画布模板对象标识
+// 返回: string 图片资源标识, error 解析或类型错误
+func (e *businessEngine) findReadOnlyTemplateImageResourceID(ctx context.Context, objectID string) (string, error) {
+	if e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.doc == nil {
+		return "", fmt.Errorf("image resource not found")
+	}
+	rest := strings.TrimPrefix(objectID, "template:")
+	rawTpl, memberPart, found := strings.Cut(rest, "/")
+	if !found || strings.Contains(memberPart, "/") {
+		return "", fmt.Errorf("unsupported template image path %q", objectID)
+	}
+	tplID, err := url.QueryUnescape(rawTpl)
+	if err != nil || tplID == "" {
+		return "", fmt.Errorf("invalid template path %q", objectID)
+	}
+	memberIdx, err := strconv.Atoi(memberPart)
+	if err != nil || memberIdx < 0 {
+		return "", fmt.Errorf("invalid template member index %q", objectID)
+	}
+	normID := normalizeTemplateID(tplID)
+	var tpl ofdgo.TemplatePage
+	matched := false
+	for _, candidate := range e.currentSession.doc.CommonData.TemplatePage {
+		if normalizeTemplateID(candidate.ID) == normID {
+			tpl, matched = candidate, true
+			break
+		}
+	}
+	if !matched {
+		return "", fmt.Errorf("template %q not found", tplID)
+	}
+	tplContent, err := e.currentSession.Reader.PageContentContext(ctx, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+	if err != nil {
+		return "", err
+	}
+	cursor := 0
+	for order := range 3 {
+		for _, layer := range tplContent.Content.Layer {
+			if webuiLayerOrder(layer.Type) != order {
+				continue
+			}
+			for _, obj := range layer.Objects {
+				if cursor == memberIdx {
+					if obj.Type != "ImageObject" || obj.ImageObject == nil {
+						return "", fmt.Errorf("object %q is not an image", objectID)
+					}
+					return strings.TrimSpace(obj.ImageObject.ResourceID), nil
+				}
+				cursor++
+			}
+		}
+	}
+	return "", fmt.Errorf("object %q not found", objectID)
+}
+
+// annotateSearchTemplateObjectIDs 为命中模板页内文字的搜索结果补充可编辑画布对象标识，正文结果保持不变
+// 入参: ctx 取消Context, results 搜索结果切片
+func (e *businessEngine) annotateSearchTemplateObjectIDs(ctx context.Context, results []pageSearchMatch) {
+	if len(results) == 0 || e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.doc == nil || len(e.currentSession.doc.CommonData.TemplatePage) == 0 {
+		return
+	}
+	tplDefs := make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
+	for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+		if normID := normalizeTemplateID(tpl.ID); normID != "" {
+			if _, exists := tplDefs[normID]; !exists {
+				tplDefs[normID] = tpl
+			}
+		}
+	}
+	if len(tplDefs) == 0 {
+		return
+	}
+	byPage := make(map[int][]int)
+	pageOrder := make([]int, 0)
+	for i := range results {
+		p := results[i].Page
+		if _, exists := byPage[p]; !exists {
+			pageOrder = append(pageOrder, p)
+		}
+		byPage[p] = append(byPage[p], i)
+	}
+	type tplTextCandidate struct {
+		canvasID string
+		rawID    string
+		box      ofdgo.Box
+	}
+	tplCandidatesCache := make(map[string][]tplTextCandidate)
+	var revision uint64
+	if e.currentEditor != nil {
+		e.withEditor(func() { revision = e.currentEditor.Revision() })
+	}
+	loadTplCandidates := func(page int, tplID string) []tplTextCandidate {
+		normID := normalizeTemplateID(tplID)
+		if cached, ok := tplCandidatesCache[normID]; ok {
+			return cached
+		}
+		keyPrefix := "template:" + url.QueryEscape(tplID) + "/"
+		var list []tplTextCandidate
+		if e.currentEditor != nil {
+			var members []ofdgo.CompositeMember
+			var memErr error
+			if cached, ok := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); ok {
+				members = cached
+			} else {
+				e.withEditor(func() {
+					members, memErr = e.currentEditor.CompositeObjectsContext(ctx, page, ofdgo.ObjectPath{Template: tplID})
+					if memErr == nil {
+						e.currentSession.editorObjCache.setTemplateMembers(revision, normID, members)
+					}
+				})
+			}
+			if memErr == nil {
+				for idx, m := range members {
+					cid := keyPrefix + strconv.Itoa(idx)
+					if m.Object.Type == "TextObject" && m.Object.TextObject != nil && m.Object.TextObject.ID != "" {
+						list = append(list, tplTextCandidate{canvasID: cid, rawID: m.Object.TextObject.ID, box: m.Bounds})
+					} else if m.Object.Type == "CompositeObject" && m.Object.CompositeObject != nil {
+						var subs []ofdgo.CompositeMember
+						var subErr error
+						e.withEditor(func() {
+							subs, subErr = e.currentEditor.CompositeObjectsContext(ctx, page, ofdgo.ObjectPath{Template: tplID, Children: []int{idx}})
+						})
+						if subErr == nil {
+							for _, sub := range subs {
+								if sub.Object.Type == "TextObject" && sub.Object.TextObject != nil && sub.Object.TextObject.ID != "" {
+									list = append(list, tplTextCandidate{canvasID: cid, rawID: sub.Object.TextObject.ID, box: sub.Bounds})
+								}
+							}
+						}
+					}
+				}
+			}
+		} else if tpl, ok := tplDefs[normID]; ok {
+			if tplContent, err := e.currentSession.Reader.PageContentContext(ctx, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc}); err == nil {
+				cursor := 0
+				for order := range 3 {
+					for _, layer := range tplContent.Content.Layer {
+						if webuiLayerOrder(layer.Type) != order {
+							continue
+						}
+						for _, obj := range layer.Objects {
+							if obj.Type == "TextObject" && obj.TextObject != nil && obj.TextObject.ID != "" {
+								box, _ := ofdgo.ParseBox(obj.TextObject.Boundary)
+								list = append(list, tplTextCandidate{canvasID: keyPrefix + strconv.Itoa(cursor), rawID: obj.TextObject.ID, box: box})
+							}
+							cursor++
+						}
+					}
+				}
+			}
+		}
+		tplCandidatesCache[normID] = list
+		return list
+	}
+	for _, page := range pageOrder {
+		if ctx.Err() != nil {
+			return
+		}
+		content, err := e.currentSession.pageContent(page)
+		if err != nil || content == nil || len(content.Template) == 0 {
+			continue
+		}
+		pageBox, err := e.currentSession.pageBox(page, content)
+		if err != nil {
+			continue
+		}
+		bodyBoxes := make(map[string][]ofdgo.Box)
+		for _, layer := range content.Content.Layer {
+			for _, obj := range layer.Objects {
+				if obj.Type == "TextObject" && obj.TextObject != nil && obj.TextObject.ID != "" {
+					box, _ := ofdgo.ParseBox(obj.TextObject.Boundary)
+					bodyBoxes[obj.TextObject.ID] = append(bodyBoxes[obj.TextObject.ID], box)
+				}
+			}
+		}
+		var pageTplCandidates []tplTextCandidate
+		seenTpl := make(map[string]bool, len(content.Template))
+		for _, ref := range content.Template {
+			normID := normalizeTemplateID(ref.TemplateID)
+			if normID == "" || seenTpl[normID] {
+				continue
+			}
+			seenTpl[normID] = true
+			pageTplCandidates = append(pageTplCandidates, loadTplCandidates(page, ref.TemplateID)...)
+		}
+		if len(pageTplCandidates) == 0 {
+			continue
+		}
+		matchBody := func(rawID string, boxes []ofdgo.Box) bool {
+			for _, b := range bodyBoxes[rawID] {
+				if webuiBoxesOverlapTarget(boxes, pageBox, b) {
+					return true
+				}
+			}
+			return false
+		}
+		resolvePart := func(rawID string, boxes []ofdgo.Box) string {
+			if rawID == "" || matchBody(rawID, boxes) {
+				return ""
+			}
+			for _, cand := range pageTplCandidates {
+				if cand.rawID == rawID && webuiBoxesOverlapTarget(boxes, pageBox, cand.box) {
+					return cand.canvasID
+				}
+			}
+			return ""
+		}
+		for _, idx := range byPage[page] {
+			r := &results[idx]
+			if len(r.Parts) > 1 {
+				mapped := make([]string, 0, len(r.Parts))
+				seenMapped := make(map[string]bool, len(r.Parts))
+				anyTpl := false
+				for _, part := range r.Parts {
+					id := resolvePart(part.ID, r.Boxes)
+					if id != "" {
+						anyTpl = true
+					} else {
+						id = part.ID
+					}
+					if id != "" && !seenMapped[id] {
+						seenMapped[id] = true
+						mapped = append(mapped, id)
+					}
+				}
+				if anyTpl && len(mapped) > 0 {
+					r.ObjectID = mapped[0]
+					if len(mapped) > 1 {
+						r.ObjectIDs = mapped
+					}
+				}
+				continue
+			}
+			rawID := r.ID
+			if rawID == "" && len(r.Parts) == 1 {
+				rawID = r.Parts[0].ID
+			}
+			if mapped := resolvePart(rawID, r.Boxes); mapped != "" {
+				r.ObjectID = mapped
+			}
+		}
+	}
 }
 
 // createDocument 新建单页文档

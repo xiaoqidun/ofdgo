@@ -907,7 +907,9 @@ type businessEngine struct {
 // pageSearchMatch 保存批量搜索匹配及其零基页面索引
 type pageSearchMatch struct {
 	ofdgo.TextMatch
-	Page int `json:"page"`
+	Page      int      `json:"page"`
+	ObjectID  string   `json:"objectID,omitempty"`
+	ObjectIDs []string `json:"objectIDs,omitempty"`
 }
 
 // SanitizeJSONFloats 将值内部非有限浮点规整为零，供JSON编码回退时避免NaN或Inf触发整对象失败
@@ -10096,6 +10098,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 			if err != nil && err != io.EOF {
 				return nil, err
 			}
+			e.annotateSearchTemplateObjectIDs(ctx, results)
 			return results, ctx.Err()
 		}
 		if len(uncachedPages) == 0 {
@@ -10111,6 +10114,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 					break
 				}
 			}
+			e.annotateSearchTemplateObjectIDs(ctx, results)
 			return results, ctx.Err()
 		}
 		type cachedPageGroup struct {
@@ -10175,6 +10179,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		if len(results) < limit {
 			_ = flushCachedBefore(math.MaxInt)
 		}
+		e.annotateSearchTemplateObjectIDs(ctx, results)
 		return results, ctx.Err()
 	}
 	sourceCtx := e.currentSession.outputContext()
@@ -10213,6 +10218,7 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 			}
 		}
 	}
+	e.annotateSearchTemplateObjectIDs(ctx, results)
 	return results, ctx.Err()
 }
 

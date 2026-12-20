@@ -118,6 +118,46 @@ type richRangeEdit struct {
 	replacement string
 }
 
+// templateTextKey 唯一标识模板页内的成员文字对象，用于多页共享模板替换去重
+type templateTextKey struct {
+	templateKey string
+	index       int
+}
+
+// templateTextHit 表示在模板页内精确定位到的单处文字或富文本匹配
+type templateTextHit struct {
+	templateID  string
+	templateKey string
+	index       int
+	rich        bool
+	start       int
+	end         int
+}
+
+// templateTextEditGroup 汇总同一模板成员在一次批量替换中的多处不重叠修改
+type templateTextEditGroup struct {
+	templateID  string
+	templateKey string
+	index       int
+	rich        bool
+	firstPage   int
+	edits       []richRangeEdit
+	seenRanges  map[[2]int]bool
+	pages       map[int]bool
+}
+
+// cachedTemplateRichMember 缓存模板内富文本复合对象的成员偏移表以加速批量查找
+type cachedTemplateRichMember struct {
+	rich         RichText
+	memberOffset map[string]int
+}
+
+// cachedTemplateMembers 缓存单个模板页的顶层成员列表及其富文本索引
+type cachedTemplateMembers struct {
+	members []CompositeMember
+	rich    map[int]*cachedTemplateRichMember
+}
+
 // pageTableTextHit 记录表格复合对象内部单个文本成员所属主单元格与码点偏移
 type pageTableTextHit struct {
 	masterIdx int
@@ -1241,6 +1281,10 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 		}
 		defer reader.Close()
 		renderer := e.newRenderer(reader)
+		tplGroups := make(map[templateTextKey]*templateTextEditGroup)
+		tplOrder := make([]templateTextKey, 0)
+		tplCache := make(map[string]*cachedTemplateMembers)
+		replacedPageSet := make(map[int]bool)
 		for _, page := range indices {
 			text, err := renderer.PageTextByIndex(page)
 			if err != nil {
@@ -1296,6 +1340,36 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 						replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
 					})
 					continue
+				}
+				if !e.isTopLevelTextMatch(page, pageBox, m, options.Search.CaseSensitive) {
+					if hit, ok := e.locateTemplateTextMatch(page, pageBox, m, options.Search.CaseSensitive, tplCache); ok {
+						key := templateTextKey{templateKey: hit.templateKey, index: hit.index}
+						group, exists := tplGroups[key]
+						if !exists {
+							group = &templateTextEditGroup{
+								templateID:  hit.templateID,
+								templateKey: hit.templateKey,
+								index:       hit.index,
+								rich:        hit.rich,
+								firstPage:   page,
+								seenRanges:  make(map[[2]int]bool),
+								pages:       make(map[int]bool),
+							}
+							tplGroups[key] = group
+							tplOrder = append(tplOrder, key)
+						}
+						group.pages[page] = true
+						span := [2]int{hit.start, hit.end}
+						if !group.seenRanges[span] {
+							group.seenRanges[span] = true
+							group.edits = append(group.edits, richRangeEdit{
+								start:       hit.start,
+								end:         hit.end,
+								replacement: expandReplaceText(compiled, m.Before, m.Text, m.After, replacement),
+							})
+						}
+						continue
+					}
 				}
 				plainMatches = append(plainMatches, m)
 			}
@@ -1434,8 +1508,163 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 				pageReplaced++
 			}
 			if pageReplaced > 0 {
-				result.Pages = append(result.Pages, page)
+				replacedPageSet[page] = true
 			}
+		}
+		if len(tplOrder) > 0 {
+			type pendingTemplateDelete struct {
+				templateID string
+				firstPage  int
+				indexes    []int
+				applied    int
+				pages      map[int]bool
+			}
+			deleteMap := make(map[string]*pendingTemplateDelete)
+			deleteOrder := make([]string, 0)
+			for _, key := range tplOrder {
+				group := tplGroups[key]
+				slices.SortFunc(group.edits, func(a, b richRangeEdit) int {
+					if a.start > b.start {
+						return -1
+					}
+					if a.start < b.start {
+						return 1
+					}
+					return 0
+				})
+				fid, fErr := ensureFont()
+				if fErr != nil {
+					return fErr
+				}
+				tplPath := ObjectPath{Template: group.templateID}
+				members, memErr := e.CompositeObjectsAt(group.firstPage, tplPath, []int{group.index})
+				if memErr != nil || len(members) == 0 {
+					result.Skipped += len(group.edits)
+					continue
+				}
+				member := members[0]
+				if group.rich {
+					rich, _, _, richErr := e.CompositeRichText(group.firstPage, member)
+					if richErr != nil {
+						result.Skipped += len(group.edits)
+						continue
+					}
+					updated := rich
+					applied := 0
+					lastStart := math.MaxInt
+					for _, ed := range group.edits {
+						if ed.end > lastStart {
+							result.Skipped++
+							continue
+						}
+						updated = replaceRichTextRange(updated, ed.start, ed.end, ed.replacement, fid)
+						lastStart = ed.start
+						applied++
+					}
+					if applied == 0 {
+						continue
+					}
+					if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
+						del, exists := deleteMap[group.templateKey]
+						if !exists {
+							del = &pendingTemplateDelete{templateID: group.templateID, firstPage: group.firstPage, pages: make(map[int]bool)}
+							deleteMap[group.templateKey] = del
+							deleteOrder = append(deleteOrder, group.templateKey)
+						}
+						del.indexes = append(del.indexes, group.index)
+						del.applied += applied
+						for p := range group.pages {
+							del.pages[p] = true
+						}
+						continue
+					}
+					saveErr := e.UpdateCompositeRichText(group.firstPage, tplPath, group.index, updated, 0, 0)
+					if saveErr != nil {
+						saveErr = e.enrichMissingGlyphError(saveErr, "")
+						var missing *MissingGlyphError
+						if errors.As(saveErr, &missing) && firstMissing == nil {
+							firstMissing = missing
+						}
+						result.Skipped += applied
+						continue
+					}
+					result.Replaced += applied
+					for p := range group.pages {
+						replacedPageSet[p] = true
+					}
+					continue
+				}
+				if member.Object.Type != "TextObject" || member.Object.TextObject == nil {
+					result.Skipped += len(group.edits)
+					continue
+				}
+				runes := []rune(member.Object.TextObject.Text())
+				applied := 0
+				lastStart := math.MaxInt
+				for _, ed := range group.edits {
+					if ed.start < 0 || ed.end < ed.start || ed.end > len(runes) || ed.end > lastStart {
+						result.Skipped++
+						continue
+					}
+					repRunes := []rune(ed.replacement)
+					next := make([]rune, 0, len(runes)-(ed.end-ed.start)+len(repRunes))
+					next = append(next, runes[:ed.start]...)
+					next = append(next, repRunes...)
+					next = append(next, runes[ed.end:]...)
+					runes = next
+					lastStart = ed.start
+					applied++
+				}
+				if applied == 0 {
+					continue
+				}
+				nextText := string(runes)
+				if strings.ReplaceAll(nextText, "\n", "") == "" {
+					del, exists := deleteMap[group.templateKey]
+					if !exists {
+						del = &pendingTemplateDelete{templateID: group.templateID, firstPage: group.firstPage, pages: make(map[int]bool)}
+						deleteMap[group.templateKey] = del
+						deleteOrder = append(deleteOrder, group.templateKey)
+					}
+					del.indexes = append(del.indexes, group.index)
+					del.applied += applied
+					for p := range group.pages {
+						del.pages[p] = true
+					}
+					continue
+				}
+				saveErr := e.updateTemplateTextValue(group.firstPage, tplPath, group.index, nextText, fid, options.Reflow)
+				if saveErr != nil {
+					var missing *MissingGlyphError
+					if errors.As(saveErr, &missing) && firstMissing == nil {
+						firstMissing = missing
+					}
+					result.Skipped += applied
+					continue
+				}
+				result.Replaced += applied
+				for p := range group.pages {
+					replacedPageSet[p] = true
+				}
+			}
+			for _, tplKey := range deleteOrder {
+				del := deleteMap[tplKey]
+				if err := e.DeleteCompositeObjects(del.firstPage, ObjectPath{Template: del.templateID}, del.indexes); err != nil {
+					result.Skipped += del.applied
+					continue
+				}
+				result.Replaced += del.applied
+				for p := range del.pages {
+					replacedPageSet[p] = true
+				}
+			}
+		}
+		if len(replacedPageSet) > 0 {
+			result.Pages = make([]int, 0, len(replacedPageSet))
+			for p := range replacedPageSet {
+				result.Pages = append(result.Pages, p)
+			}
+			slices.Sort(result.Pages)
 		}
 		if result.Replaced == 0 {
 			if firstMissing != nil {
@@ -1628,6 +1857,9 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 		if tblID, row, col, start, end, ok := e.locateTableCellMatch(page, pageBox, match, caseSensitive); ok {
 			return e.applyTableCellMatch(page, tblID, row, col, start, end, replacement, fontID)
 		}
+		if hit, ok := e.locateTemplateTextMatch(page, pageBox, match, caseSensitive, nil); ok {
+			return e.applyTemplateTextMatch(page, hit, replacement, fontID, reflow)
+		}
 		if objErr != nil {
 			return objErr
 		}
@@ -1658,6 +1890,9 @@ func (e *Editor) replaceSingleMatch(page int, match TextMatch, replacement, font
 		}
 		if tblID, row, col, start, end, ok := e.locateTableCellMatch(page, pageBox, match, caseSensitive); ok {
 			return e.applyTableCellMatch(page, tblID, row, col, start, end, replacement, fontID)
+		}
+		if hit, ok := e.locateTemplateTextMatch(page, pageBox, match, caseSensitive, nil); ok {
+			return e.applyTemplateTextMatch(page, hit, replacement, fontID, reflow)
 		}
 		return fmt.Errorf("matched objects are not directly editable text")
 	}
@@ -1950,6 +2185,211 @@ func (e *Editor) locateRichTextRange(page int, compID string, match TextMatch, t
 		return 0, 0, false
 	}
 	return matchRichTextRange(rich, match, targetApprox, caseSensitive)
+}
+
+// isTopLevelTextMatch 判断搜索命中是否归属当前页正文顶层文字对象
+// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写
+// 返回: bool 是否属于正文顶层文字对象
+func (e *Editor) isTopLevelTextMatch(page int, pageBox Box, match TextMatch, caseSensitive bool) bool {
+	parts := match.Parts
+	if len(parts) == 0 {
+		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
+	}
+	if len(parts) == 1 {
+		part := parts[0]
+		obj, err := e.Object(page, part.ID)
+		if err != nil || obj.Type != "TextObject" || obj.TextObject == nil {
+			return false
+		}
+		objBox, ok := objectBoundaryBox(obj)
+		if ok && !matchBoxesOverlapObject(match.Boxes, pageBox, objBox) {
+			return false
+		}
+		runes := []rune(obj.TextObject.Text())
+		if part.Start < 0 || part.End < part.Start || part.End > len(runes) {
+			return false
+		}
+		slice := string(runes[part.Start:part.End])
+		if caseSensitive {
+			return slice == match.Text
+		}
+		return strings.EqualFold(slice, match.Text)
+	}
+	for _, part := range parts {
+		obj, err := e.Object(page, part.ID)
+		if err != nil || obj.Type != "TextObject" || obj.TextObject == nil {
+			return false
+		}
+		if objBox, ok := objectBoundaryBox(obj); ok && !matchBoxesOverlapObject(match.Boxes, pageBox, objBox) {
+			return false
+		}
+	}
+	return true
+}
+
+// locateTemplateTextMatch 在页面绑定的模板页中精确定位搜索命中对应的普通文字或富文本成员
+// 入参: page 页面索引, pageBox 页面物理边界, match 搜索命中项, caseSensitive 是否区分大小写, cache 可选跨页模板成员缓存
+// 返回: templateTextHit 模板命中位置, bool 是否定位成功
+func (e *Editor) locateTemplateTextMatch(page int, pageBox Box, match TextMatch, caseSensitive bool, cache map[string]*cachedTemplateMembers) (templateTextHit, bool) {
+	templates, err := e.PageTemplates(page)
+	if err != nil || len(templates) == 0 {
+		return templateTextHit{}, false
+	}
+	parts := match.Parts
+	if len(parts) == 0 {
+		parts = []TextMatchPart{{ID: match.ID, Run: match.Run, Start: match.Start, End: match.End}}
+	}
+	seenTpl := make(map[string]bool, len(templates))
+	for _, ref := range templates {
+		tplID := ref.TemplateID
+		if tplID == "" {
+			continue
+		}
+		tplKey := templateStateKey(tplID)
+		if seenTpl[tplKey] {
+			continue
+		}
+		seenTpl[tplKey] = true
+		var entry *cachedTemplateMembers
+		if cache != nil {
+			entry = cache[tplKey]
+		}
+		if entry == nil {
+			members, memErr := e.CompositeObjects(page, ObjectPath{Template: tplID})
+			if memErr != nil {
+				continue
+			}
+			entry = &cachedTemplateMembers{members: members}
+			if cache != nil {
+				cache[tplKey] = entry
+			}
+		}
+		for idx, m := range entry.members {
+			if !matchBoxesOverlapObject(match.Boxes, pageBox, m.Bounds) {
+				continue
+			}
+			if m.Object.Type == "TextObject" && m.Object.TextObject != nil && len(parts) == 1 {
+				part := parts[0]
+				if m.Object.TextObject.ID != part.ID {
+					continue
+				}
+				runes := []rune(m.Object.TextObject.Text())
+				if part.Start < 0 || part.End < part.Start || part.End > len(runes) {
+					continue
+				}
+				slice := string(runes[part.Start:part.End])
+				if caseSensitive && slice != match.Text || !caseSensitive && !strings.EqualFold(slice, match.Text) {
+					continue
+				}
+				return templateTextHit{templateID: tplID, templateKey: tplKey, index: idx, start: part.Start, end: part.End}, true
+			}
+			if m.Object.Type == "CompositeObject" && m.Object.CompositeObject != nil {
+				var richEntry *cachedTemplateRichMember
+				if entry.rich != nil {
+					richEntry = entry.rich[idx]
+				}
+				if richEntry == nil {
+					rich, _, _, richErr := e.CompositeRichText(page, m)
+					if richErr != nil {
+						continue
+					}
+					subMembers, subErr := e.CompositeObjects(page, ObjectPath{Template: tplID, Children: []int{idx}})
+					if subErr != nil || len(subMembers) == 0 {
+						continue
+					}
+					offsets := make(map[string]int, len(subMembers))
+					cum := 0
+					for _, sub := range subMembers {
+						if sub.Object.Type == "TextObject" && sub.Object.TextObject != nil {
+							mid := sub.Object.TextObject.ID
+							if _, exists := offsets[mid]; !exists {
+								offsets[mid] = cum
+							}
+							cum += utf8.RuneCountInString(sub.Object.TextObject.Text())
+						}
+					}
+					richEntry = &cachedTemplateRichMember{rich: rich, memberOffset: offsets}
+					if entry.rich == nil {
+						entry.rich = make(map[int]*cachedTemplateRichMember)
+					}
+					entry.rich[idx] = richEntry
+				}
+				belongs := true
+				for _, part := range parts {
+					if _, exists := richEntry.memberOffset[part.ID]; !exists {
+						belongs = false
+						break
+					}
+				}
+				if !belongs {
+					continue
+				}
+				targetApprox := richEntry.memberOffset[parts[0].ID] + parts[0].Start
+				if s, endPos, matched := matchRichTextRange(richEntry.rich, match, targetApprox, caseSensitive); matched {
+					return templateTextHit{templateID: tplID, templateKey: tplKey, index: idx, rich: true, start: s, end: endPos}, true
+				}
+			}
+		}
+	}
+	return templateTextHit{}, false
+}
+
+// updateTemplateTextValue 更新模板内普通文字对象内容并在需要时自动重排
+// 入参: page 页面索引, tplPath 模板根路径, index 成员序号, next 新文本, fontID 可选字体标识, reflow 是否强制重排
+// 返回: error 编辑或字体错误
+func (e *Editor) updateTemplateTextValue(page int, tplPath ObjectPath, index int, next, fontID string, reflow bool) error {
+	style := TextStyle{Font: fontID, Reflow: reflow}
+	err := e.UpdateCompositeText(page, tplPath, index, next, style)
+	if err == nil {
+		return nil
+	}
+	var editErr *EditError
+	if !reflow && errors.As(err, &editErr) && editErr.Code == EditLayoutRequired {
+		style.Reflow = true
+		err = e.UpdateCompositeText(page, tplPath, index, next, style)
+	}
+	if err != nil {
+		return e.enrichMissingGlyphError(err, "")
+	}
+	return nil
+}
+
+// applyTemplateTextMatch 在模板页内应用单处文字或富文本匹配替换，清空时自动删除对应成员
+// 入参: page 页面索引, hit 模板命中位置, replacement 替换文本, fontID 可选字体标识, reflow 是否允许重排
+// 返回: error 编辑错误
+func (e *Editor) applyTemplateTextMatch(page int, hit templateTextHit, replacement, fontID string, reflow bool) error {
+	tplPath := ObjectPath{Template: hit.templateID}
+	members, err := e.CompositeObjectsAt(page, tplPath, []int{hit.index})
+	if err != nil || len(members) == 0 {
+		return err
+	}
+	member := members[0]
+	if hit.rich {
+		rich, _, _, richErr := e.CompositeRichText(page, member)
+		if richErr != nil {
+			return richErr
+		}
+		updated := replaceRichTextRange(rich, hit.start, hit.end, replacement, fontID)
+		if strings.ReplaceAll(updated.Text(), "\n", "") == "" {
+			return e.DeleteCompositeObjects(page, tplPath, []int{hit.index})
+		}
+		if err := e.UpdateCompositeRichText(page, tplPath, hit.index, updated, 0, 0); err != nil {
+			return e.enrichMissingGlyphError(err, "")
+		}
+		return nil
+	}
+	if member.Object.Type != "TextObject" || member.Object.TextObject == nil {
+		return fmt.Errorf("template member %d is not editable text", hit.index)
+	}
+	runes := []rune(member.Object.TextObject.Text())
+	if hit.start < 0 || hit.end < hit.start || hit.end > len(runes) {
+		return fmt.Errorf("match range [%d:%d] out of bounds", hit.start, hit.end)
+	}
+	next := string(runes[:hit.start]) + replacement + string(runes[hit.end:])
+	if strings.ReplaceAll(next, "\n", "") == "" {
+		return e.DeleteCompositeObjects(page, tplPath, []int{hit.index})
+	}
+	return e.updateTemplateTextValue(page, tplPath, hit.index, next, fontID, reflow)
 }
 
 // pageCompositeIDSet 收集当前页面全部顶层复合对象的归一化标识集合

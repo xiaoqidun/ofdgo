@@ -1478,6 +1478,66 @@ async function fetchAllAnnotations(ctx) {
 	return out;
 }
 
+function resolveObjectScope(ids) {
+	const list = Array.isArray(ids) ? ids.filter(id => typeof id === "string" && id) : [];
+	const hasScoped = list.some(id => id.includes("/"));
+	const hasSpecial = list.some(id => id.startsWith("annotation:") || id.startsWith("signature:"));
+	if (!hasScoped && !hasSpecial) return { mode: "top", scope: "" };
+	if (hasScoped) {
+		const parents = list.map(id => id.includes("/") ? id.slice(0, id.lastIndexOf("/")) : "");
+		if (parents.every(p => p && p === parents[0])) return { mode: "composite", scope: parents[0] };
+	}
+	return { mode: "selection", scope: "" };
+}
+
+async function changePageObjects(ctx, pageIdx, ids, op, ...opArgs) {
+	const target = resolveObjectScope(ids);
+	if (target.mode === "composite") {
+		return await ctx.changeDocument("ofdgoChangeCompositeObjects", pageIdx, target.scope, ids, op, ...opArgs);
+	}
+	if (target.mode === "selection") {
+		if (op === "order") throw new Error("跨容器混选不支持调整图层顺序，请仅传入同一容器内的对象ID");
+		if (["text", "resetCrop", "crop", "fit", "reshape"].includes(op)) throw new Error("当前操作不支持多容器混选");
+		return await ctx.changeDocument("ofdgoChangeSelection", pageIdx, ids, op, ...opArgs);
+	}
+	switch (op) {
+		case "delete":
+			return await ctx.changeDocument("ofdgoDeleteObjects", pageIdx, ids);
+		case "text":
+			return await ctx.changeDocument("ofdgoUpdateText", pageIdx, ids[0], ...opArgs);
+		case "paint":
+			return await ctx.changeDocument("ofdgoUpdatePathStyle", pageIdx, ids, ...opArgs);
+		case "style":
+			return await ctx.changeDocument("ofdgoStyleObjects", pageIdx, ids, ...opArgs);
+		case "resetCrop":
+			return await ctx.changeDocument("ofdgoResetImageCrop", pageIdx, ids[0]);
+		case "crop":
+			return await ctx.changeDocument("ofdgoCropImage", pageIdx, ids[0], ...opArgs);
+		case "fit":
+			return await ctx.changeDocument("ofdgoFitImage", pageIdx, ids[0], ...opArgs);
+		case "reshape":
+			return await ctx.changeDocument("ofdgoReshapeObject", pageIdx, ids[0], ...opArgs);
+		case "resize":
+			return await ctx.changeDocument("ofdgoResizeObjects", pageIdx, ids, ...opArgs);
+		case "transform":
+			return ids.length > 1
+				? await ctx.changeDocument("ofdgoTransformObjects", pageIdx, ids, ...opArgs)
+				: await ctx.changeDocument("ofdgoTransformObject", pageIdx, ids[0], ...opArgs);
+		case "rotate":
+			return await ctx.changeDocument("ofdgoRotateObjects", pageIdx, ids, ...opArgs);
+		case "order":
+			return await ctx.changeDocument("ofdgoOrderObjects", pageIdx, ids, ...opArgs);
+		case "align":
+			return ids.length > 1
+				? await ctx.changeDocument("ofdgoAlignObjects", pageIdx, ids, ...opArgs)
+				: await ctx.changeDocument("ofdgoAlignObject", pageIdx, ids[0], ...opArgs);
+		case "distribute":
+			return await ctx.changeDocument("ofdgoDistributeObjects", pageIdx, ids, ...opArgs);
+		default:
+			throw new Error(`不支持的对象操作：${op}`);
+	}
+}
+
 function describePageObject(o) {
 	const kind = classifyPageObject(o);
 	const out = {
@@ -1488,6 +1548,11 @@ function describePageObject(o) {
 		width: roundMM(o.width),
 		height: roundMM(o.height),
 	};
+	if (o.template || (typeof o.id === "string" && o.id.startsWith("template:"))) {
+		out.inTemplate = true;
+		if (o.template) out.templateID = String(o.template);
+	}
+	if (kind === "composite" && o.capabilities?.children) out.hasChildren = true;
 	if (kind === "richText") {
 		const rt = o.richText;
 		const firstFmt = rt?.runs?.[0]?.format || {};
@@ -2051,14 +2116,18 @@ const AI_TOOLS = [
 			const list = Array.isArray(raw) ? raw : [];
 			const matches = list.map(m => {
 				const b = m.boxes?.[0];
-				const partIDs = Array.isArray(m.parts)
+				const partIDs = Array.isArray(m.objectIDs) && m.objectIDs.length
+					? [...new Set(m.objectIDs.map(id => String(id || "").trim()).filter(Boolean))]
+					: Array.isArray(m.parts)
 					? [...new Set(m.parts.map(p => String(p?.id || "").trim()).filter(Boolean))]
 					: [];
-				const objectID = String(m.id || "").trim() || partIDs[0] || "";
+				const objectID = String(m.objectID || "").trim() || String(m.id || "").trim() || partIDs[0] || "";
+				const inTemplate = objectID.startsWith("template:") || partIDs.some(id => id.startsWith("template:"));
 				return {
 					page: (m.page ?? 0) + 1,
 					...(objectID ? { objectID } : {}),
 					...(partIDs.length > 1 ? { objectIDs: partIDs } : {}),
+					...(inTemplate ? { inTemplate: true } : {}),
 					text: m.text || "",
 					context: `${m.before || ""}${m.text || ""}${m.after || ""}`,
 					box: b ? { x: b.X, y: b.Y, w: b.W, h: b.H } : null,
@@ -2070,11 +2139,12 @@ const AI_TOOLS = [
 	{
 		name: "list_page_objects",
 		label: () => "读取对象",
-		description: "列出指定页全部可编辑对象及其完整属性（ID、类型richText/text/table/path/image、毫米坐标框、字号pt、颜色、粗斜、对齐、描边填充及表格行列摘要）。",
+		description: "列出指定页全部可编辑对象（含正文对象与template:模板页内对象）及其完整属性（ID、类型richText/text/table/path/image/composite、毫米坐标框、字号pt、颜色、粗斜、对齐、描边填充及表格行列摘要）；传入parentID可进一步展开组合/复合图元或批注内部子对象。",
 		parameters: {
 			type: "object",
 			properties: {
 				page: { type: "integer", description: "页码，默认当前页" },
+				parentID: { type: "string", description: "可选父复合/模板图元或批注ID（传入时列出其内部子对象，如\"45\"或\"template:1/0\"）" },
 				kind: { type: "string", enum: ["all", "text", "table", "shape", "image"], description: "筛选对象类型，默认all" },
 				offset: { type: "integer", description: "分页偏移，默认0" },
 				limit: { type: "integer", description: "返回条数上限，默认120，最大500" },
@@ -2085,8 +2155,13 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const page = clampPage(args.page, st.doc.pageCount, st.pageIndex + 1);
-			const res = await ctx.callWASM("ofdgoPageObjects", page - 1, false);
-			const all = Array.isArray(res?.objects) ? res.objects : [];
+			const parentID = String(args.parentID || "").trim();
+			const res = parentID
+				? await ctx.callWASM("ofdgoCompositeObjects", page - 1, parentID)
+				: await ctx.callWASM("ofdgoPageObjects", page - 1, false);
+			const all = parentID
+				? (Array.isArray(res) ? res : [])
+				: (Array.isArray(res?.objects) ? res.objects : []);
 			const filter = String(args.kind || "all").toLowerCase();
 			const filtered = filter === "all" ? all : all.filter(o => {
 				const k = classifyPageObject(o);
@@ -2099,7 +2174,7 @@ const AI_TOOLS = [
 			const slice = filtered.slice(offset, offset + limit).map(describePageObject);
 			return {
 				detail: `共${filtered.length}项`,
-				result: { page, total: filtered.length, offset, count: slice.length, hasMore: offset + slice.length < filtered.length, objects: slice },
+				result: { page, ...(parentID ? { parentID } : {}), total: filtered.length, offset, count: slice.length, hasMore: offset + slice.length < filtered.length, objects: slice },
 			};
 		},
 	},
@@ -2146,6 +2221,11 @@ const AI_TOOLS = [
 					width: roundMM(o.width),
 					height: roundMM(o.height),
 				};
+				if (o.template || (typeof o.id === "string" && o.id.startsWith("template:"))) {
+					item.inTemplate = true;
+					if (o.template) item.templateID = String(o.template);
+				}
+				if (kind === "composite" && o.capabilities?.children) item.hasChildren = true;
 				if (kind === "richText") {
 					const snap = await ctx.callWASM("ofdgoGetRichText", pageIdx, o.id, false).catch(() => null);
 					const model = snap && !snap.unsupported ? (snap.model || (Array.isArray(snap.runs) ? snap : null)) : o.richText;
@@ -4134,7 +4214,7 @@ const AI_TOOLS = [
 	{
 		name: "replace_text",
 		label: () => "替换文本",
-		description: "全文或指定页文本/正则替换并自动重排（同步支持普通文字、富文本段落与结构化表格单元格）。",
+		description: "全文或指定页文本/正则替换并自动重排（同步支持普通文字、富文本段落、结构化表格单元格与模板页内文字）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -4159,7 +4239,7 @@ const AI_TOOLS = [
 	{
 		name: "update_object",
 		label: () => "修改对象",
-		description: "全能原地修改已有对象（无需删除重建）：支持富文本与普通文字改内容/runs混排/字体/字号/颜色(#RRGGBB或#RRGGBBAA)/粗斜/下划线/对齐/行距/框宽，图形改填充/描边/线宽/线性或径向渐变(fillGradient/strokeGradient)/透明度(opacity)，图片改适配/裁剪，及任意对象的绝对定位(x,y)/缩放(width,height)/平移(dx,dy)/旋转(angle)/层级(order)/多对象对齐(alignObjects)/等距分布(distribute)。富文本改宽请用frameWidth（高度由内容与行距自动决定，勿传height拉伸）。",
+		description: "全能原地修改已有对象（无需删除重建，支持正文、template:模板页内对象及复合子对象；修改模板对象会同步影响绑定该模板的所有页）：支持富文本与普通文字改内容/runs混排/字体/字号/颜色(#RRGGBB或#RRGGBBAA)/粗斜/下划线/对齐/行距/框宽，图形改填充/描边/线宽/线性或径向渐变(fillGradient/strokeGradient)/透明度(opacity)，图片改适配/裁剪，及任意对象的绝对定位(x,y)/缩放(width,height)/平移(dx,dy)/旋转(angle)/层级(order)/多对象对齐(alignObjects)/等距分布(distribute)。富文本改宽请用frameWidth（高度由内容与行距自动决定，勿传height拉伸）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -4225,9 +4305,9 @@ const AI_TOOLS = [
 			const primaryID = targetIDs[0];
 			const objsRes = await ctx.callWASM("ofdgoObjectDetail", pageIdx, targetIDs);
 			const objMap = new Map((objsRes?.objects || []).map(o => [o.id, o]));
-			const hitIDs = targetIDs.filter(tid => objMap.has(tid));
+			let hitIDs = targetIDs.filter(tid => objMap.has(tid));
 			if (!hitIDs.length) throw new Error("未找到指定对象");
-			const mainID = objMap.has(primaryID) ? primaryID : hitIDs[0];
+			let mainID = objMap.has(primaryID) ? primaryID : hitIDs[0];
 			const found = objMap.get(mainID);
 			let changed = false;
 			let noopPos = false;
@@ -4289,14 +4369,24 @@ const AI_TOOLS = [
 					const plainPrimary = remainingPlain[0];
 					const plainObj = objMap.get(plainPrimary);
 					if (args.text !== undefined) {
+						const nextText = normalizeModelText(String(args.text));
 						let curSize = ptToMM(args.fontSize);
 						if (!curSize && plainObj?.size) curSize = plainObj.size;
-						const fontBytes = args.font ? (await ctx.resolveFont(args.font, { needBytes: true })).bytes || null : null;
-						const ok = await ctx.changeDocument(
-							"ofdgoUpdateText", pageIdx, plainPrimary,
-							normalizeModelText(String(args.text)),
-							fontBytes, curSize || ptToMM(10.5), args.color || null, true
-						);
+						const effSize = curSize || ptToMM(10.5);
+						let fontBytes = args.font ? (await ctx.resolveFont(args.font, { needBytes: true })).bytes || null : null;
+						let ok = false;
+						try {
+							ok = await changePageObjects(ctx, pageIdx, [plainPrimary], "text", nextText, fontBytes, effSize, args.color || null, true);
+						} catch (err) {
+							const fontID = !fontBytes ? err?.missingGlyphs?.fontID : "";
+							if (!fontID) throw formatMissingGlyphError(err);
+							const missingChars = String(err.missingGlyphs?.characters || "");
+							const probeText = [...new Set([...nextText, ...missingChars])].join("");
+							const recovered = await ctx.recoverFont(fontID, probeText, { index: pageIdx, id: plainPrimary }).catch(() => null);
+							if (!recovered?.data) throw formatMissingGlyphError(err);
+							fontBytes = recovered.data;
+							ok = await changePageObjects(ctx, pageIdx, [plainPrimary], "text", nextText, fontBytes, effSize, args.color || null, true);
+						}
 						if (!ok) throw new Error("修改文字失败");
 						changed = true;
 					}
@@ -4345,38 +4435,37 @@ const AI_TOOLS = [
 					pathExtra.opacity = Math.max(0, Math.min(1, Number(args.opacity)));
 					opacityMerged = true;
 				}
-				const pathArgs = [
-					pageIdx, hitIDs,
+				const paintArgs = [
 					typeof args.fill === "boolean" ? args.fill : (fillGradient ? true : null),
 					args.fillColor !== undefined ? String(args.fillColor) : null,
 					typeof args.stroke === "boolean" ? args.stroke : (strokeGradient ? true : null),
 					args.strokeColor !== undefined ? String(args.strokeColor) : null,
 					args.lineWidth !== undefined ? Number(args.lineWidth) : null,
 				];
-				if (Object.keys(pathExtra).length) pathArgs.push(JSON.stringify(pathExtra));
-				const ok = await ctx.changeDocument("ofdgoUpdatePathStyle", ...pathArgs);
+				if (Object.keys(pathExtra).length) paintArgs.push(JSON.stringify(pathExtra));
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "paint", ...paintArgs);
 				if (!ok) throw new Error("修改图形样式失败");
 				changed = true;
 			}
 			if (args.opacity !== undefined && !opacityMerged) {
 				const alpha = Math.max(0, Math.min(255, Math.round(Number(args.opacity) * 255)));
-				const ok = await ctx.changeDocument("ofdgoStyleObjects", pageIdx, hitIDs, { alpha });
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "style", { alpha });
 				if (!ok) throw new Error("修改透明度失败");
 				changed = true;
 			}
 			if (args.resetCrop) {
-				const ok = await ctx.changeDocument("ofdgoResetImageCrop", pageIdx, mainID);
+				const ok = await changePageObjects(ctx, pageIdx, [mainID], "resetCrop");
 				if (!ok) throw new Error("还原图片裁剪失败");
 				changed = true;
 			}
 			if (args.crop && typeof args.crop === "object") {
 				const c = args.crop;
-				const ok = await ctx.changeDocument("ofdgoCropImage", pageIdx, mainID, Number(c.x) || 0, Number(c.y) || 0, Math.max(1, Number(c.w) || 10), Math.max(1, Number(c.h) || 10));
+				const ok = await changePageObjects(ctx, pageIdx, [mainID], "crop", Number(c.x) || 0, Number(c.y) || 0, Math.max(1, Number(c.w) || 10), Math.max(1, Number(c.h) || 10));
 				if (!ok) throw new Error("裁剪图片失败");
 				changed = true;
 			}
 			if (args.fit) {
-				const ok = await ctx.changeDocument("ofdgoFitImage", pageIdx, mainID, String(args.fit));
+				const ok = await changePageObjects(ctx, pageIdx, [mainID], "fit", String(args.fit));
 				if (!ok) throw new Error("调整图片适应失败");
 				changed = true;
 			}
@@ -4397,13 +4486,13 @@ const AI_TOOLS = [
 				let nh = hasH ? Math.max(0.2, Number(args.height)) : curBox.height;
 				let ok = false;
 				if (hitIDs.length === 1 && (curBox.shape === "rectangle" || curBox.shape === "ellipse")) {
-					ok = await ctx.changeDocument("ofdgoReshapeObject", pageIdx, mainID, nx, ny, nw, nh);
+					ok = await changePageObjects(ctx, pageIdx, [mainID], "reshape", nx, ny, nw, nh);
 				} else {
 					if (!curBox.capabilities?.stretch && curBox.width > 0 && curBox.height > 0) {
 						if (hasW && !hasH) nh = nw * curBox.height / curBox.width;
 						else if (hasH && !hasW) nw = nh * curBox.width / curBox.height;
 					}
-					ok = await ctx.changeDocument("ofdgoResizeObjects", pageIdx, hitIDs, nx, ny, nw, nh);
+					ok = await changePageObjects(ctx, pageIdx, hitIDs, "resize", nx, ny, nw, nh);
 				}
 				if (!ok) throw new Error("缩放对象失败");
 				changed = true;
@@ -4411,9 +4500,7 @@ const AI_TOOLS = [
 				const ddx = args.x !== undefined ? finiteCoord(args.x, curBox.x) - curBox.x : 0;
 				const ddy = args.y !== undefined ? finiteCoord(args.y, curBox.y) - curBox.y : 0;
 				if (Math.abs(ddx) > 0.001 || Math.abs(ddy) > 0.001) {
-					const ok = hitIDs.length > 1
-						? await ctx.changeDocument("ofdgoTransformObjects", pageIdx, hitIDs, ddx, ddy, 1)
-						: await ctx.changeDocument("ofdgoTransformObject", pageIdx, mainID, ddx, ddy, 1);
+					const ok = await changePageObjects(ctx, pageIdx, hitIDs, "transform", ddx, ddy, 1);
 					if (!ok) throw new Error("定位对象失败");
 					changed = true;
 				} else {
@@ -4421,31 +4508,34 @@ const AI_TOOLS = [
 				}
 			}
 			if (Number(args.dx) || Number(args.dy)) {
-				const ok = hitIDs.length > 1
-					? await ctx.changeDocument("ofdgoTransformObjects", pageIdx, hitIDs, Number(args.dx) || 0, Number(args.dy) || 0, 1)
-					: await ctx.changeDocument("ofdgoTransformObject", pageIdx, mainID, Number(args.dx) || 0, Number(args.dy) || 0, 1);
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "transform", Number(args.dx) || 0, Number(args.dy) || 0, 1);
 				if (!ok) throw new Error("平移对象失败");
 				changed = true;
 			}
 			if (Number(args.angle)) {
-				const ok = await ctx.changeDocument("ofdgoRotateObjects", pageIdx, hitIDs, Number(args.angle));
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "rotate", Number(args.angle));
 				if (!ok) throw new Error("旋转对象失败");
 				changed = true;
 			}
 			if (args.order) {
 				const mapped = ORDER_ALIASES[String(args.order).toLowerCase()];
 				if (!mapped) throw new Error("层级参数无效");
-				const ok = await ctx.changeDocument("ofdgoOrderObjects", pageIdx, hitIDs, mapped);
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "order", mapped);
 				if (!ok) throw new Error("调整层级失败");
+				const nextIDs = ctx.getState().lastChangedIDs;
+				if (Array.isArray(nextIDs) && nextIDs.length) {
+					hitIDs = [...nextIDs];
+					mainID = hitIDs[0];
+				}
 				changed = true;
 			}
 			if (args.alignObjects) {
-				const ok = await ctx.changeDocument("ofdgoAlignObjects", pageIdx, hitIDs, String(args.alignObjects));
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "align", String(args.alignObjects));
 				if (!ok) throw new Error("对齐对象失败");
 				changed = true;
 			}
 			if (args.distribute) {
-				const ok = await ctx.changeDocument("ofdgoDistributeObjects", pageIdx, hitIDs, String(args.distribute));
+				const ok = await changePageObjects(ctx, pageIdx, hitIDs, "distribute", String(args.distribute));
 				if (!ok) throw new Error("分布对象失败");
 				changed = true;
 			}
@@ -4457,7 +4547,7 @@ const AI_TOOLS = [
 	{
 		name: "layout_objects",
 		label: a => ({ align: "对齐对象", distribute: "分布对象", copy: "复制对象" }[a?.action] || "排布对象"),
-		description: "精准排布页面对象：align对齐（单个相对页面，多个互相对齐）、distribute等距分布（至少3个对象）、copy同页或跨页复制（返回新建objectIDs）。",
+		description: "精准排布页面对象（支持正文、template:模板页内对象、复合子对象及跨容器混选）：align对齐（单个相对页面，多个互相对齐）、distribute等距分布（至少3个对象）、copy同页或跨页复制（返回新建objectIDs）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -4483,9 +4573,7 @@ const AI_TOOLS = [
 			if (act === "align") {
 				const align = String(args.alignment || "").toLowerCase();
 				if (!["left", "center", "right", "top", "middle", "bottom"].includes(align)) throw new Error("对齐方式无效");
-				const ok = ids.length === 1
-					? await ctx.changeDocument("ofdgoAlignObject", pageIdx, ids[0], align)
-					: await ctx.changeDocument("ofdgoAlignObjects", pageIdx, ids, align);
+				const ok = await changePageObjects(ctx, pageIdx, ids, "align", align);
 				if (!ok) throw new Error("对齐对象失败");
 				await ctx.navigatePage(pageIdx);
 				return { detail: `共${ids.length}项`, result: { ok: true, page: pageIdx + 1, count: ids.length, alignment: align } };
@@ -4494,7 +4582,7 @@ const AI_TOOLS = [
 				if (ids.length < 3) throw new Error("等距分布至少需要3个对象");
 				const axis = String(args.axis || "").toLowerCase();
 				if (axis !== "horizontal" && axis !== "vertical") throw new Error("分布方向须为horizontal或vertical");
-				const ok = await ctx.changeDocument("ofdgoDistributeObjects", pageIdx, ids, axis);
+				const ok = await changePageObjects(ctx, pageIdx, ids, "distribute", axis);
 				if (!ok) throw new Error("分布对象失败");
 				await ctx.navigatePage(pageIdx);
 				return { detail: `共${ids.length}项`, result: { ok: true, page: pageIdx + 1, count: ids.length, axis } };
@@ -4515,7 +4603,7 @@ const AI_TOOLS = [
 	{
 		name: "delete_objects",
 		label: () => "删除对象",
-		description: "按对象ID批量删除指定页上的正文/图形/图片/表格对象（删除批注或水印请改用manage_annotations）。",
+		description: "按对象ID批量删除指定页上的正文、图形、图片、表格、template:模板页内对象及复合子对象（删除批注或水印也可改用manage_annotations；删除模板对象会同步影响绑定该模板的所有页）。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -4528,9 +4616,9 @@ const AI_TOOLS = [
 			await ctx.ensureEditing();
 			const st = ctx.getState();
 			const pageIdx = clampPage(args.page, st.doc?.pageCount, 1) - 1;
-			const ids = (Array.isArray(args.ids) ? args.ids : []).map(v => String(v || "").trim()).filter(Boolean);
+			const ids = [...new Set((Array.isArray(args.ids) ? args.ids : []).map(v => String(v || "").trim()).filter(Boolean))];
 			if (!ids.length) throw new Error("缺少对象ID");
-			const ok = await ctx.changeDocument("ofdgoDeleteObjects", pageIdx, ids);
+			const ok = await changePageObjects(ctx, pageIdx, ids, "delete");
 			if (!ok) throw new Error("删除对象失败");
 			return { detail: `共${ids.length}项`, result: { ok: true, deleted: ids.length } };
 		},
