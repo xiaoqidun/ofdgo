@@ -1269,12 +1269,37 @@ func handleID(value any) string {
 	return id
 }
 
-// dialogFilters 将共用界面的文件类型映射到系统对话框
-// 入参: args 对话框参数
-// 返回: []guigo.FileFilter 文件类型列表
-func dialogFilters(args map[string]any) []guigo.FileFilter {
-	filters, _ := dialogFiltersWithMap(args)
-	return filters
+// dialogMIMEExtensions 将常见文档、图片、字体及Office MIME类型映射为系统文件对话框扩展名列表
+// 入参: mimeType 规范化后的小写MIME类型
+// 返回: []string 带点号前缀的文件扩展名切片
+func dialogMIMEExtensions(mimeType string) []string {
+	switch mimeType {
+	case "image/*":
+		return []string{".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".jp2", ".j2k", ".wdp", ".hdp", ".jxr", ".jxl"}
+	case "font/*":
+		return []string{".ttf", ".otf", ".ttc", ".otc"}
+	case "application/ofd":
+		return []string{".ofd"}
+	case "application/pdf":
+		return []string{".pdf"}
+	case "application/vnd.ms-xpsdocument":
+		return []string{".xps"}
+	case "application/oxps":
+		return []string{".oxps"}
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+		return []string{".docx"}
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+		return []string{".xlsx"}
+	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+		return []string{".pptx"}
+	default:
+		values, err := mime.ExtensionsByType(mimeType)
+		if err != nil {
+			return nil
+		}
+		sort.Strings(values)
+		return values
+	}
 }
 
 // dialogFiltersWithMap 将共用界面的文件类型映射到系统对话框并记录每项对应的原始types下标
@@ -1304,18 +1329,7 @@ func dialogFiltersWithMap(args map[string]any) ([]guigo.FileFilter, []int) {
 				extensions = append(extensions, value)
 				continue
 			}
-			switch value {
-			case "image/*":
-				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".jp2", ".j2k", ".wdp", ".hdp", ".jxr", ".jxl")
-			case "font/*":
-				extensions = append(extensions, ".ttf", ".otf", ".ttc", ".otc")
-			default:
-				values, err := mime.ExtensionsByType(value)
-				if err == nil {
-					sort.Strings(values)
-					extensions = append(extensions, values...)
-				}
-			}
+			extensions = append(extensions, dialogMIMEExtensions(value)...)
 		}
 		if pattern := patterns(extensions); pattern != "" {
 			filters = append(filters, guigo.FileFilter{Name: "支持的文件", Pattern: pattern})
@@ -1335,10 +1349,15 @@ func dialogFiltersWithMap(args map[string]any) ([]guigo.FileFilter, []int) {
 		for _, name := range names {
 			values := accept[name]
 			list, _ := values.([]any)
+			added := false
 			for _, extension := range list {
 				if text, ok := extension.(string); ok {
 					extensions = append(extensions, text)
+					added = true
 				}
+			}
+			if !added {
+				extensions = append(extensions, dialogMIMEExtensions(strings.ToLower(strings.TrimSpace(name)))...)
 			}
 		}
 		if pattern := patterns(extensions); pattern != "" {
@@ -2707,15 +2726,6 @@ func (item *svgStreamItem) readSeeker() io.ReadSeeker {
 	return strings.NewReader(item.text)
 }
 
-// rawBytes 返回内存流条目的字节切片，兼容既有直读测试
-// 返回: []byte 字节数据
-func (item *svgStreamItem) rawBytes() []byte {
-	if len(item.data) > 0 {
-		return item.data
-	}
-	return []byte(item.text)
-}
-
 // openEngine 为新打开的会话登记初始文档令牌与打印流令牌
 // 入参: engineID 会话标识, docToken 文档资源令牌
 func (s *svgStreamStore) openEngine(engineID, docToken string) {
@@ -2773,14 +2783,6 @@ func (s *svgStreamStore) putPayloadForDoc(engineID, docToken string, data []byte
 	return s.putStream(engineID, docToken, true, data, text, "/__native/payload/", "application/json; charset=utf-8", true)
 }
 
-// put 登记一次性阅读大SVG字节流并返回直读路径，保持兼容直调与硬预算语义
-// 入参: engineID 会话标识, data SVG字节数据
-// 返回: string 一次性SVG流路径
-func (s *svgStreamStore) put(engineID string, data []byte) string {
-	urlPath, _ := s.putStream(engineID, "", false, data, "", "/__native/svg/", "image/svg+xml; charset=utf-8", false)
-	return urlPath
-}
-
 // putStream 统一将SVG或JSON载荷写入各自独立预算的一次性流池并维护TTL、文档代数校验与淘汰上限
 // 入参: engineID 会话标识, docToken 文档资源令牌, checkToken 是否强制校验docToken, data 字节载荷, text 文本载荷, prefix 路由前缀, contentType 响应类型, isPayload 是否写入独立JSON载荷池
 // 返回: string 一次性流路径, bool 文档令牌是否已失效或存储已关闭
@@ -2835,27 +2837,6 @@ func (s *svgStreamStore) putStream(engineID, docToken string, checkToken bool, d
 	return prefix + id, false
 }
 
-// printTokenFor 获取或初始化指定会话的当前打印流令牌
-// 入参: engineID 会话标识
-// 返回: uint64 当前打印流令牌，存储已关闭时返回0
-func (s *svgStreamStore) printTokenFor(engineID string) uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return 0
-	}
-	if s.printTokens == nil {
-		s.printTokens = make(map[string]uint64)
-	}
-	token := s.printTokens[engineID]
-	if token == 0 {
-		s.nextPrintToken++
-		token = s.nextPrintToken
-		s.printTokens[engineID] = token
-	}
-	return token
-}
-
 // currentPrintToken 读取指定会话当前有效的打印流令牌，未登记或已关闭返回0
 // 入参: engineID 会话标识
 // 返回: uint64 当前打印流令牌
@@ -2866,20 +2847,6 @@ func (s *svgStreamStore) currentPrintToken(engineID string) uint64 {
 		return 0
 	}
 	return s.printTokens[engineID]
-}
-
-// putPrint 登记打印纸面非自毁只读大SVG字节流并返回直读路径，令牌不匹配或会话已关闭时拒绝入池
-// 入参: engineID 会话标识, token 调用前快照的打印流令牌, data SVG字节数据
-// 返回: string 打印SVG流路径
-func (s *svgStreamStore) putPrint(engineID string, token uint64, data []byte) string {
-	return s.putPrintStream(engineID, token, -1, data, "")
-}
-
-// putPrintText 以零拷贝字符串登记打印纸面非自毁只读大SVG流并返回直读路径
-// 入参: engineID 会话标识, token 调用前快照的打印流令牌, svgText SVG文本
-// 返回: string 打印SVG流路径
-func (s *svgStreamStore) putPrintText(engineID string, token uint64, svgText string) string {
-	return s.putPrintStream(engineID, token, -1, nil, svgText)
 }
 
 // putPrintSide 登记绑定纸面索引的打印大SVG字节流，超限淘汰后支持按需重建兜底
@@ -2986,30 +2953,6 @@ func (s *svgStreamStore) restoreEvictedPrint(id string, ref printSideRef, data [
 	s.printOrder = append(s.printOrder, id)
 	s.printBytes += size
 	return true, true
-}
-
-// acquire 获取大SVG只读字节数据，阅读流返回对称释放闭包，打印流非自毁只读不跟踪删除
-// 入参: id 流标识, track 阅读流是否计入活跃读取者引用计数
-// 返回: []byte SVG字节, func(bool) 阅读流释放回调, bool 是否命中, bool 是否为打印流
-func (s *svgStreamStore) acquire(id string, track bool) ([]byte, func(bool), bool, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if item := s.printItems[id]; item != nil {
-		return item.rawBytes(), nil, true, true
-	}
-	item := s.items[id]
-	if item == nil {
-		return nil, nil, false, false
-	}
-	data := item.rawBytes()
-	if !track {
-		return data, nil, true, false
-	}
-	item.readers++
-	var once sync.Once
-	return data, func(remove bool) {
-		once.Do(func() { s.releaseItem(id, item, false, remove) })
-	}, true, false
 }
 
 // acquireReader 获取一次性阅读流或打印流的零拷贝读取接口、大小与媒体类型
@@ -4997,7 +4940,8 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 				}
 			})
 			succeeded := result != nil && result["ok"] == true
-			finishCall(succeeded)
+			keepDetect := operationName == "ofdgoDetectFormat" && result != nil && result["code"] == "credentialsRequired"
+			finishCall(succeeded || keepDetect)
 			encoded, hasManaged := h.encode(page, result)
 			delivered, wasStreamed := h.maybeStreamPayload(id, "", encoded)
 			_, isRawJSON := delivered.(json.RawMessage)
@@ -5535,7 +5479,8 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 	}
 	result := engine.CallDirect(operation, callName, values, emitFn)
 	succeeded := result != nil && result["ok"] == true
-	finishCall(succeeded)
+	keepDetect := callName == "ofdgoDetectFormat" && result != nil && result["code"] == "credentialsRequired"
+	finishCall(succeeded || keepDetect)
 	if succeeded && rotates {
 		h.tokenMu.Lock()
 		if h.docResources != nil {
@@ -5591,14 +5536,6 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 		return guigo.Result{Value: delivered, Discard: func() { h.discard(encoded) }}, nil
 	}
 	return delivered, nil
-}
-
-// encodeRenderPageDirectRaw 直接从强类型DirectRenderPageResult编码callRaw二进制帧，跳过中间两层map[string]any装箱与反射遍历
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, res 强类型页面渲染结果
-// 返回: guigo.Result 原始流或安全托管响应, error 编码错误
-func (h *host) encodeRenderPageDirectRaw(ctx context.Context, engineID, docToken string, res webui.DirectRenderPageResult) (guigo.Result, error) {
-	out, _, err := h.encodeRenderPageDirectRawMode(ctx, engineID, docToken, res, false)
-	return out, err
 }
 
 // encodeRenderPageDirectRawMode 编码强类型页面直出帧并在允许重试时检测跨页淘汰导致的已知图像缺失
@@ -6433,13 +6370,6 @@ func (h *host) encodePageText(ctx context.Context, engineID, docToken string, re
 	return encoded, hasManaged
 }
 
-// encodePrintSide 对打印纸面SVG结果执行零拷贝编码，超过内联阈值时转为非自毁只读打印流
-// 入参: ctx 页面Context, engineID 会话标识, printToken 打印流代数令牌, result 原生打印纸面结果
-// 返回: any 零拷贝编码后的纸面响应, bool 是否包含需要托管释放的临时流或文件句柄
-func (h *host) encodePrintSide(ctx context.Context, engineID string, printToken uint64, result map[string]any) (any, bool) {
-	return h.encodePrintSideAt(ctx, engineID, printToken, -1, result)
-}
-
 // encodePrintSideAt 按指定纸面索引对打印纸面SVG结果执行零拷贝编码，支持超限淘汰后按需实时重建
 // 入参: ctx 页面Context, engineID 会话标识, printToken 打印流代数令牌, sideIdx 零基纸面索引, result 原生打印纸面结果
 // 返回: any 零拷贝编码后的纸面响应, bool 是否包含需要托管释放的临时流或文件句柄
@@ -6507,14 +6437,6 @@ func (h *host) encodePrintSideAt(ctx context.Context, engineID string, printToke
 	return encoded, hasManaged
 }
 
-// encodeRenderImages 将渲染结果中的图片字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 图片列表
-// 返回: any 零拷贝图片描述列表
-func (h *host) encodeRenderImages(ctx context.Context, engineID, docToken string, value any) any {
-	out, _ := h.encodeRenderImagesTracked(ctx, engineID, docToken, value)
-	return out
-}
-
 // encodeRenderImagesTracked 将图片字节批量登记到只读文档内存池并报告是否回退写入了临时文件句柄
 // 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 图片列表
 // 返回: any 零拷贝图片描述列表, bool 是否写入了nativeFile回退句柄
@@ -6570,14 +6492,6 @@ func (h *host) encodeRenderImagesTracked(ctx context.Context, engineID, docToken
 		out[i] = entry
 	}
 	return out, hasNative
-}
-
-// encodeRenderFonts 将渲染结果中的字体字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 字体列表
-// 返回: any 零拷贝字体描述列表
-func (h *host) encodeRenderFonts(ctx context.Context, engineID, docToken string, value any) any {
-	out, _ := h.encodeRenderFontsTracked(ctx, engineID, docToken, value)
-	return out
 }
 
 // encodeRenderFontsTracked 将字体字节批量登记到只读文档内存池并报告是否回退写入了临时文件句柄
@@ -6689,14 +6603,6 @@ func (h *host) encode(ctx context.Context, value any) (any, bool) {
 	}
 	out["hasNativeFile"] = hasNative
 	return out, hasManaged
-}
-
-// encodeValue 以写时复制方式递归登记二进制句柄，仅在发生字节替换时浅拷贝，未修改子树零分配透传
-// 入参: ctx 页面Context, value 任意结果节点
-// 返回: any 编码后的结果节点, bool 子树是否发生字节替换, bool 子树是否包含nativeFile或大载荷流地址
-func (h *host) encodeValue(ctx context.Context, value any) (any, bool, bool) {
-	encoded, changed, hasNative, _ := h.encodeValueTracked(ctx, value)
-	return encoded, changed, hasNative
 }
 
 // encodeValueTracked 以写时复制方式递归登记二进制句柄，同时精确跟踪nativeFile解码需求与临时资源托管需求
@@ -6965,14 +6871,6 @@ func (h *host) readFonts(ctx context.Context) func() {
 		cachePath = defaultFontIndexCachePath()
 	}
 	return h.readFontsFromWithCache(ctx, basefont.SystemFiles(), cachePath)
-}
-
-// readFontsFrom 使用有界并发工作池扫描字体文件列表并按输入顺序稳定汇总目录与别名索引
-// 入参: ctx 宿主生命周期Context, files 待扫描字体路径列表
-func (h *host) readFontsFrom(ctx context.Context, files []string) {
-	if persist := h.readFontsFromWithCache(ctx, files, h.fontIndexPath); persist != nil {
-		persist()
-	}
 }
 
 // readFontsFromWithCache 借助持久化字体元数据缓存仅重解析新增或变更文件并按输入顺序稳定汇总目录

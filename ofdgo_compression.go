@@ -44,15 +44,21 @@ const outputOptimizationBufferLimit = 64 << 20
 
 // 输出压缩模式：原始、无损和有损
 const (
+	// CompressionUnchanged 保持原始图像与流压缩方式不变
 	CompressionUnchanged CompressionMode = iota
+	// CompressionLossless 启用无损压缩优化输出体积
 	CompressionLossless
+	// CompressionLossy 启用有损图像压缩与重采样优化
 	CompressionLossy
 )
 
 // 有损压缩预设：轻压、均衡和强压
 const (
+	// CompressionLight 轻度有损压缩，优先保留清晰度
 	CompressionLight CompressionLevel = iota
+	// CompressionMedium 均衡有损压缩，兼顾清晰度与体积
 	CompressionMedium
+	// CompressionStrong 强力有损压缩，优先减小文件体积
 	CompressionStrong
 )
 
@@ -189,93 +195,6 @@ type zipParallelWriter struct {
 	optimize   bool
 	syncDirect bool
 	closed     bool
-}
-
-// Validate 检查压缩档位、画质及精度范围
-// 返回: error 参数错误
-func (o CompressionOptions) Validate() error {
-	if o.Mode > CompressionLossy {
-		return fmt.Errorf("invalid compression mode %d", o.Mode)
-	}
-	if o.Level > CompressionStrong {
-		return fmt.Errorf("invalid compression level %d", o.Level)
-	}
-	if o.Quality < 0 || o.Quality > 100 {
-		return fmt.Errorf("compression quality must be between 0 and 100")
-	}
-	if o.MaxDPI < 0 || o.MaxDPI > 9600 {
-		return fmt.Errorf("compression max DPI must be between 0 and 9600")
-	}
-	return nil
-}
-
-// ImageQuality 返回有损编码使用的画质
-// 返回: int 编码画质
-func (o CompressionOptions) ImageQuality() int {
-	if o.Quality > 0 {
-		return o.Quality
-	}
-	switch o.Level {
-	case CompressionMedium:
-		return 60
-	case CompressionStrong:
-		return 40
-	default:
-		return 85
-	}
-}
-
-// ImageDPI 返回嵌入图片的降采样目标精度，0表示不降采样
-// 返回: int 目标精度
-func (o CompressionOptions) ImageDPI() int {
-	if o.MaxDPI > 0 {
-		return o.MaxDPI
-	}
-	switch o.Level {
-	case CompressionMedium:
-		return 150
-	case CompressionStrong:
-		return 96
-	default:
-		return 0
-	}
-}
-
-// pdfOptions 转换为PDF底层压缩配置
-// 返回: pdfgo.CompressionOptions PDF压缩选项
-func (o CompressionOptions) pdfOptions() pdfgo.CompressionOptions {
-	return pdfgo.CompressionOptions{
-		Mode:    pdfgo.CompressionMode(o.Mode),
-		Level:   pdfgo.CompressionLevel(o.Level),
-		Quality: o.Quality,
-		MaxDPI:  o.MaxDPI,
-	}
-}
-
-// trackStagedFile 登记本次写出产生的落盘暂存文件路径以便统一清理
-// 入参: path 临时文件路径
-func (s *packageScanSnapshot) trackStagedFile(path string) {
-	if s != nil && path != "" {
-		s.stagedFiles = append(s.stagedFiles, path)
-	}
-}
-
-// cleanupStagedFiles 删除本次写出登记的全部落盘暂存文件
-func (s *packageScanSnapshot) cleanupStagedFiles() {
-	if s == nil {
-		return
-	}
-	for _, p := range s.stagedFiles {
-		_ = os.Remove(p)
-	}
-	s.stagedFiles = nil
-}
-
-// cleanupStaged 清理当前写出会话关联的全部落盘暂存文件
-func (o *outputOptimization) cleanupStaged() {
-	if o != nil && o.scan != nil {
-		o.scan.cleanupStagedFiles()
-	}
 }
 
 // acquireZipCopyBuf 从对象池借用32KiB复制缓冲
@@ -826,6 +745,466 @@ func outputZIPExtra(extra []byte) []byte {
 	return append(output, extra[start:]...)
 }
 
+// isCompressedTIFFFile 仅读取ZIP内TIFF前部字节判定是否已压缩，避免全量解压重压已压缩TIFF
+// 入参: file 原始ZIP条目
+// 返回: bool 是否为已压缩TIFF
+func isCompressedTIFFFile(file *zip.File) bool {
+	ext := strings.ToLower(path.Ext(file.Name))
+	if ext != ".tif" && ext != ".tiff" {
+		return false
+	}
+	rc, err := file.Open()
+	if err != nil {
+		return false
+	}
+	defer rc.Close()
+	buf := make([]byte, min(int(file.UncompressedSize64), 64<<10))
+	n, _ := io.ReadFull(rc, buf)
+	if n < 8 {
+		return false
+	}
+	return isCompressedTIFF(buf[:n])
+}
+
+// scanCompressionImageSafetyFast 单遍零反射扫描结构XML以收集蒙版关联图像并校验命名空间与结构安全性
+// 入参: ctx 取消Context, data 文件字节, name 文件路径, structured 是否结构化XML模式
+// 返回: []string 需保护的规范资源ID列表, bool 是否安全, bool 是否由快速扫描器完成, error 取消错误
+func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name string, structured bool) ([]string, bool, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, false, err
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if len(data) >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
+		return nil, false, false, nil
+	}
+	n := len(data)
+	for pos < n && isXMLSpace(data[pos]) {
+		pos++
+	}
+	if pos >= n || data[pos] != '<' {
+		return nil, !structured && !strings.EqualFold(path.Ext(name), ".xml"), true, nil
+	}
+	type safetyFrame struct {
+		fullName []byte
+		local    string
+		space    string
+		nsMark   int
+	}
+	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
+	stack := make([]safetyFrame, 0, 16)
+	var masks []string
+	seen := false
+	for {
+		s.steps++
+		if s.steps&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, false, err
+			}
+		}
+		if len(stack) == 0 {
+			s.skipWS()
+			if s.pos >= n {
+				return masks, seen, true, nil
+			}
+			if data[s.pos] != '<' {
+				return nil, false, true, nil
+			}
+		} else {
+			lt := bytes.IndexByte(data[s.pos:], '<')
+			if lt < 0 {
+				return nil, false, false, nil
+			}
+			if lt > 0 && !validFastXMLCharData(data[s.pos:s.pos+lt]) {
+				return nil, false, false, nil
+			}
+			s.pos += lt
+		}
+		if s.pos+1 >= n {
+			return nil, false, false, nil
+		}
+		next := data[s.pos+1]
+		if next == '!' {
+			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return nil, false, false, nil
+				}
+				continue
+			}
+			if len(stack) > 0 && s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return nil, false, false, nil
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			return nil, false, false, nil
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return nil, false, false, nil
+			}
+			continue
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return nil, false, false, nil
+			}
+			endStart := s.pos + 2
+			gt := bytes.IndexByte(data[endStart:], '>')
+			if gt < 0 {
+				return nil, false, false, nil
+			}
+			endName := trimRightASCIIWhitespace(data[endStart : endStart+gt])
+			top := stack[len(stack)-1]
+			if !bytes.Equal(endName, top.fullName) {
+				return nil, false, false, nil
+			}
+			s.pos = endStart + gt + 1
+			s.popNS(top.nsMark)
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		p := s.pos + 1
+		if p >= n || !validFastXMLNameStart(data[p]) {
+			return nil, false, false, nil
+		}
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := data[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return nil, false, false, nil
+				}
+				colon = p
+			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
+				return nil, false, false, nil
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return nil, false, false, nil
+		}
+		fullName := data[nameStart:p]
+		var prefix, localBytes []byte
+		if colon >= 0 {
+			prefix = data[nameStart:colon]
+			localBytes = data[colon+1 : p]
+			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
+				return nil, false, false, nil
+			}
+		} else {
+			localBytes = fullName
+		}
+		nsMark := len(s.ns)
+		var resRaw, subRaw, maskRaw []byte
+		var hasRes, hasSub, hasMask, selfEnd bool
+		var seenAttrs [16][]byte
+		seenCount := 0
+		needSpace := false
+		for {
+			wsStart := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n {
+				return nil, false, false, nil
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				if p+1 >= n || data[p+1] != '>' {
+					return nil, false, false, nil
+				}
+				selfEnd = true
+				p += 2
+				break
+			}
+			if needSpace && p == wsStart {
+				return nil, false, false, nil
+			}
+			if !validFastXMLNameStart(data[p]) {
+				return nil, false, false, nil
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := data[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					if aColon >= 0 {
+						return nil, false, false, nil
+					}
+					aColon = p
+				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
+					return nil, false, false, nil
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if aEnd == aStart || p >= n || data[p] != '=' {
+				return nil, false, false, nil
+			}
+			p++
+			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
+				p++
+			}
+			if p >= n || (data[p] != '"' && data[p] != '\'') {
+				return nil, false, false, nil
+			}
+			quote := data[p]
+			p++
+			vStart := p
+			hasAmp := false
+			for p < n && data[p] != quote {
+				b := data[p]
+				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+					return nil, false, false, nil
+				}
+				if b == '&' {
+					hasAmp = true
+				}
+				p++
+			}
+			if p >= n {
+				return nil, false, false, nil
+			}
+			val := data[vStart:p]
+			p++
+			needSpace = true
+			fullAttr := data[aStart:aEnd]
+			if seenCount >= len(seenAttrs) {
+				return nil, false, false, nil
+			}
+			for i := 0; i < seenCount; i++ {
+				if bytes.Equal(seenAttrs[i], fullAttr) {
+					return nil, false, false, nil
+				}
+			}
+			seenAttrs[seenCount] = fullAttr
+			seenCount++
+			if aColon >= 0 {
+				aPrefix := data[aStart:aColon]
+				aLocal := data[aColon+1 : aEnd]
+				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
+					return nil, false, false, nil
+				}
+				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
+					uri, ok := decodeXMLAttrValue(val)
+					if !ok {
+						return nil, false, false, nil
+					}
+					s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
+					continue
+				}
+				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
+					return nil, false, false, nil
+				}
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, false, nil
+					}
+				}
+				continue
+			}
+			aLocal := data[aStart:aEnd]
+			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
+				uri, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false, false, nil
+				}
+				s.ns = append(s.ns, fastXMLNSBinding{prefix: "", uri: uri})
+				continue
+			}
+			switch string(aLocal) {
+			case "ResourceID":
+				resRaw = val
+				hasRes = true
+			case "Substitution":
+				subRaw = val
+				hasSub = true
+			case "ImageMask":
+				maskRaw = val
+				hasMask = true
+			default:
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, false, nil
+					}
+				}
+			}
+		}
+		space, bound := s.lookupNS(prefix)
+		if !bound {
+			return nil, false, false, nil
+		}
+		s.pos = p
+		if len(stack) == 0 && seen {
+			return nil, false, true, nil
+		}
+		seen = true
+		if len(stack) != 0 && classifyOFDNamespace(space) == ofdXMLUnknown && space != stack[len(stack)-1].space {
+			return nil, false, true, nil
+		}
+		local := ""
+		if len(localBytes) == 9 && string(localBytes) == "Extension" {
+			local = "Extension"
+		} else if len(localBytes) == 4 && string(localBytes) == "Data" {
+			local = "Data"
+		}
+		if len(stack) != 0 && stack[len(stack)-1].local == "Extension" && local == "Data" {
+			if !selfEnd && !s.skipElement(fullName) {
+				return nil, false, false, nil
+			}
+			s.popNS(nsMark)
+			continue
+		}
+		if hasMask {
+			mv, ok := decodeXMLAttrValue(maskRaw)
+			if !ok {
+				return nil, false, false, nil
+			}
+			masks = append(masks, editorResourceID(mv))
+			resID := ""
+			if hasRes {
+				rv, ok := decodeXMLAttrValue(resRaw)
+				if !ok {
+					return nil, false, false, nil
+				}
+				resID = editorResourceID(rv)
+			}
+			masks = append(masks, resID)
+			if hasSub {
+				sv, ok := decodeXMLAttrValue(subRaw)
+				if !ok {
+					return nil, false, false, nil
+				}
+				if subID := editorResourceID(sv); subID != "" {
+					masks = append(masks, subID)
+				}
+			}
+		} else {
+			if hasRes && bytes.IndexByte(resRaw, '&') >= 0 {
+				if _, ok := decodeXMLAttrValue(resRaw); !ok {
+					return nil, false, false, nil
+				}
+			}
+			if hasSub && bytes.IndexByte(subRaw, '&') >= 0 {
+				if _, ok := decodeXMLAttrValue(subRaw); !ok {
+					return nil, false, false, nil
+				}
+			}
+		}
+		if selfEnd {
+			s.popNS(nsMark)
+			continue
+		}
+		stack = append(stack, safetyFrame{fullName: fullName, local: local, space: space, nsMark: nsMark})
+	}
+}
+
+// Validate 检查压缩档位、画质及精度范围
+// 返回: error 参数错误
+func (o CompressionOptions) Validate() error {
+	if o.Mode > CompressionLossy {
+		return fmt.Errorf("invalid compression mode %d", o.Mode)
+	}
+	if o.Level > CompressionStrong {
+		return fmt.Errorf("invalid compression level %d", o.Level)
+	}
+	if o.Quality < 0 || o.Quality > 100 {
+		return fmt.Errorf("compression quality must be between 0 and 100")
+	}
+	if o.MaxDPI < 0 || o.MaxDPI > 9600 {
+		return fmt.Errorf("compression max DPI must be between 0 and 9600")
+	}
+	return nil
+}
+
+// ImageQuality 返回有损编码使用的画质
+// 返回: int 编码画质
+func (o CompressionOptions) ImageQuality() int {
+	if o.Quality > 0 {
+		return o.Quality
+	}
+	switch o.Level {
+	case CompressionMedium:
+		return 60
+	case CompressionStrong:
+		return 40
+	default:
+		return 85
+	}
+}
+
+// ImageDPI 返回嵌入图片的降采样目标精度，0表示不降采样
+// 返回: int 目标精度
+func (o CompressionOptions) ImageDPI() int {
+	if o.MaxDPI > 0 {
+		return o.MaxDPI
+	}
+	switch o.Level {
+	case CompressionMedium:
+		return 150
+	case CompressionStrong:
+		return 96
+	default:
+		return 0
+	}
+}
+
+// pdfOptions 转换为PDF底层压缩配置
+// 返回: pdfgo.CompressionOptions PDF压缩选项
+func (o CompressionOptions) pdfOptions() pdfgo.CompressionOptions {
+	return pdfgo.CompressionOptions{
+		Mode:    pdfgo.CompressionMode(o.Mode),
+		Level:   pdfgo.CompressionLevel(o.Level),
+		Quality: o.Quality,
+		MaxDPI:  o.MaxDPI,
+	}
+}
+
+// trackStagedFile 登记本次写出产生的落盘暂存文件路径以便统一清理
+// 入参: path 临时文件路径
+func (s *packageScanSnapshot) trackStagedFile(path string) {
+	if s != nil && path != "" {
+		s.stagedFiles = append(s.stagedFiles, path)
+	}
+}
+
+// cleanupStagedFiles 删除本次写出登记的全部落盘暂存文件
+func (s *packageScanSnapshot) cleanupStagedFiles() {
+	if s == nil {
+		return
+	}
+	for _, p := range s.stagedFiles {
+		_ = os.Remove(p)
+	}
+	s.stagedFiles = nil
+}
+
+// cleanupStaged 清理当前写出会话关联的全部落盘暂存文件
+func (o *outputOptimization) cleanupStaged() {
+	if o != nil && o.scan != nil {
+		o.scan.cleanupStagedFiles()
+	}
+}
+
 // WriteToWithOptions 按指定版式格式与压缩策略写出文档，Format为空默认OFD，签名文档不额外改写OFD资源内容
 // 入参: ctx 取消Context, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
@@ -932,8 +1311,8 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 	return n, tx.Commit()
 }
 
-// writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS或OpenXPS固定版式文档
-// 入参: ctx 取消Context, writer 输出流, format 目标版式格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略
+// writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)文档
+// 入参: ctx 取消Context, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略
 // 返回: int64 已写入字节数, error 渲染或写入错误
 func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, compression CompressionOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
@@ -965,6 +1344,17 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 	if err != nil {
 		return 0, err
 	}
+	if format == FormatDOCX || format == FormatXLSX || format == FormatPPTX {
+		if e.encryption != nil {
+			if e.encryption.options != nil && len(e.encryption.options.Password) > 0 {
+				renderer.SetOutputPassword(e.encryption.options.Password)
+				defer renderer.SetOutputPassword(nil)
+			} else if e.encryption.lease != nil && len(e.encryption.lease.password) > 0 {
+				renderer.SetOutputPassword(e.encryption.lease.password)
+				defer renderer.SetOutputPassword(nil)
+			}
+		}
+	}
 	switch format {
 	case FormatPDF:
 		err = renderer.renderPDFPagesContext(ctx, pages, bw, renderer.OnExportProgress)
@@ -972,6 +1362,12 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 		err = renderer.renderXPSPagesContext(ctx, "xps", pages, bw, renderer.OnExportProgress)
 	case FormatOXPS:
 		err = renderer.renderXPSPagesContext(ctx, "oxps", pages, bw, renderer.OnExportProgress)
+	case FormatDOCX:
+		err = renderer.renderMultiPageDOCXPagesContext(ctx, pages, bw)
+	case FormatXLSX:
+		err = renderer.renderMultiPageXLSXPagesContext(ctx, pages, bw)
+	case FormatPPTX:
+		err = renderer.renderMultiPagePPTXPagesContext(ctx, pages, bw)
 	default:
 		return 0, fmt.Errorf("unsupported document format %q", format)
 	}
@@ -1140,27 +1536,6 @@ func (w *zipParallelWriter) prepareEntry(entry *zipPreparedEntry, deflater *gfxg
 	entry.payload = payload
 	entry.payloadBuf = payloadBuf
 	entry.data = nil
-}
-
-// isCompressedTIFFFile 仅读取ZIP内TIFF前部字节判定是否已压缩，避免全量解压重压已压缩TIFF
-// 入参: file 原始ZIP条目
-// 返回: bool 是否为已压缩TIFF
-func isCompressedTIFFFile(file *zip.File) bool {
-	ext := strings.ToLower(path.Ext(file.Name))
-	if ext != ".tif" && ext != ".tiff" {
-		return false
-	}
-	rc, err := file.Open()
-	if err != nil {
-		return false
-	}
-	defer rc.Close()
-	buf := make([]byte, min(int(file.UncompressedSize64), 64<<10))
-	n, _ := io.ReadFull(rc, buf)
-	if n < 8 {
-		return false
-	}
-	return isCompressedTIFF(buf[:n])
 }
 
 // pushRing 将待写出条目写入环形缓冲尾部
@@ -2657,356 +3032,4 @@ func (r *Renderer) outputContext() context.Context {
 		return r.pageContext
 	}
 	return context.Background()
-}
-
-// scanCompressionImageSafetyFast 单遍零反射扫描结构XML以收集蒙版关联图像并校验命名空间与结构安全性
-// 入参: ctx 取消Context, data 文件字节, name 文件路径, structured 是否结构化XML模式
-// 返回: []string 需保护的规范资源ID列表, bool 是否安全, bool 是否由快速扫描器完成, error 取消错误
-func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name string, structured bool) ([]string, bool, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, false, false, err
-	}
-	pos := 0
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		pos = 3
-	} else if len(data) >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
-		return nil, false, false, nil
-	}
-	n := len(data)
-	for pos < n && isXMLSpace(data[pos]) {
-		pos++
-	}
-	if pos >= n || data[pos] != '<' {
-		return nil, !structured && !strings.EqualFold(path.Ext(name), ".xml"), true, nil
-	}
-	type safetyFrame struct {
-		fullName []byte
-		local    string
-		space    string
-		nsMark   int
-	}
-	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
-	stack := make([]safetyFrame, 0, 16)
-	var masks []string
-	seen := false
-	for {
-		s.steps++
-		if s.steps&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, false, false, err
-			}
-		}
-		if len(stack) == 0 {
-			s.skipWS()
-			if s.pos >= n {
-				return masks, seen, true, nil
-			}
-			if data[s.pos] != '<' {
-				return nil, false, true, nil
-			}
-		} else {
-			lt := bytes.IndexByte(data[s.pos:], '<')
-			if lt < 0 {
-				return nil, false, false, nil
-			}
-			if lt > 0 && !validFastXMLCharData(data[s.pos:s.pos+lt]) {
-				return nil, false, false, nil
-			}
-			s.pos += lt
-		}
-		if s.pos+1 >= n {
-			return nil, false, false, nil
-		}
-		next := data[s.pos+1]
-		if next == '!' {
-			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
-				s.pos += 4
-				if !s.skipComment() {
-					return nil, false, false, nil
-				}
-				continue
-			}
-			if len(stack) > 0 && s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
-				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
-				if idx < 0 {
-					return nil, false, false, nil
-				}
-				s.pos += 9 + idx + 3
-				continue
-			}
-			return nil, false, false, nil
-		}
-		if next == '?' {
-			s.pos += 2
-			if !s.skipPI() {
-				return nil, false, false, nil
-			}
-			continue
-		}
-		if next == '/' {
-			if len(stack) == 0 {
-				return nil, false, false, nil
-			}
-			endStart := s.pos + 2
-			gt := bytes.IndexByte(data[endStart:], '>')
-			if gt < 0 {
-				return nil, false, false, nil
-			}
-			endName := trimRightASCIIWhitespace(data[endStart : endStart+gt])
-			top := stack[len(stack)-1]
-			if !bytes.Equal(endName, top.fullName) {
-				return nil, false, false, nil
-			}
-			s.pos = endStart + gt + 1
-			s.popNS(top.nsMark)
-			stack = stack[:len(stack)-1]
-			continue
-		}
-		p := s.pos + 1
-		if p >= n || !validFastXMLNameStart(data[p]) {
-			return nil, false, false, nil
-		}
-		nameStart := p
-		colon := -1
-		for p < n {
-			c := data[p]
-			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
-				break
-			}
-			if c == ':' {
-				if colon >= 0 {
-					return nil, false, false, nil
-				}
-				colon = p
-			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
-				return nil, false, false, nil
-			}
-			p++
-		}
-		if p == nameStart || p >= n {
-			return nil, false, false, nil
-		}
-		fullName := data[nameStart:p]
-		var prefix, localBytes []byte
-		if colon >= 0 {
-			prefix = data[nameStart:colon]
-			localBytes = data[colon+1 : p]
-			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
-				return nil, false, false, nil
-			}
-		} else {
-			localBytes = fullName
-		}
-		nsMark := len(s.ns)
-		var resRaw, subRaw, maskRaw []byte
-		var hasRes, hasSub, hasMask, selfEnd bool
-		var seenAttrs [16][]byte
-		seenCount := 0
-		needSpace := false
-		for {
-			wsStart := p
-			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
-				p++
-			}
-			if p >= n {
-				return nil, false, false, nil
-			}
-			if data[p] == '>' {
-				p++
-				break
-			}
-			if data[p] == '/' {
-				if p+1 >= n || data[p+1] != '>' {
-					return nil, false, false, nil
-				}
-				selfEnd = true
-				p += 2
-				break
-			}
-			if needSpace && p == wsStart {
-				return nil, false, false, nil
-			}
-			if !validFastXMLNameStart(data[p]) {
-				return nil, false, false, nil
-			}
-			aStart := p
-			aColon := -1
-			for p < n {
-				c := data[p]
-				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
-					break
-				}
-				if c == ':' {
-					if aColon >= 0 {
-						return nil, false, false, nil
-					}
-					aColon = p
-				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
-					return nil, false, false, nil
-				}
-				p++
-			}
-			aEnd := p
-			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
-				p++
-			}
-			if aEnd == aStart || p >= n || data[p] != '=' {
-				return nil, false, false, nil
-			}
-			p++
-			for p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\n' || data[p] == '\r') {
-				p++
-			}
-			if p >= n || (data[p] != '"' && data[p] != '\'') {
-				return nil, false, false, nil
-			}
-			quote := data[p]
-			p++
-			vStart := p
-			hasAmp := false
-			for p < n && data[p] != quote {
-				b := data[p]
-				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-					return nil, false, false, nil
-				}
-				if b == '&' {
-					hasAmp = true
-				}
-				p++
-			}
-			if p >= n {
-				return nil, false, false, nil
-			}
-			val := data[vStart:p]
-			p++
-			needSpace = true
-			fullAttr := data[aStart:aEnd]
-			if seenCount >= len(seenAttrs) {
-				return nil, false, false, nil
-			}
-			for i := 0; i < seenCount; i++ {
-				if bytes.Equal(seenAttrs[i], fullAttr) {
-					return nil, false, false, nil
-				}
-			}
-			seenAttrs[seenCount] = fullAttr
-			seenCount++
-			if aColon >= 0 {
-				aPrefix := data[aStart:aColon]
-				aLocal := data[aColon+1 : aEnd]
-				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
-					return nil, false, false, nil
-				}
-				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
-					uri, ok := decodeXMLAttrValue(val)
-					if !ok {
-						return nil, false, false, nil
-					}
-					s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
-					continue
-				}
-				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
-					return nil, false, false, nil
-				}
-				if hasAmp {
-					if _, ok := decodeXMLAttrValue(val); !ok {
-						return nil, false, false, nil
-					}
-				}
-				continue
-			}
-			aLocal := data[aStart:aEnd]
-			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
-				uri, ok := decodeXMLAttrValue(val)
-				if !ok {
-					return nil, false, false, nil
-				}
-				s.ns = append(s.ns, fastXMLNSBinding{prefix: "", uri: uri})
-				continue
-			}
-			switch string(aLocal) {
-			case "ResourceID":
-				resRaw = val
-				hasRes = true
-			case "Substitution":
-				subRaw = val
-				hasSub = true
-			case "ImageMask":
-				maskRaw = val
-				hasMask = true
-			default:
-				if hasAmp {
-					if _, ok := decodeXMLAttrValue(val); !ok {
-						return nil, false, false, nil
-					}
-				}
-			}
-		}
-		space, bound := s.lookupNS(prefix)
-		if !bound {
-			return nil, false, false, nil
-		}
-		s.pos = p
-		if len(stack) == 0 && seen {
-			return nil, false, true, nil
-		}
-		seen = true
-		if len(stack) != 0 && classifyOFDNamespace(space) == ofdXMLUnknown && space != stack[len(stack)-1].space {
-			return nil, false, true, nil
-		}
-		local := ""
-		if len(localBytes) == 9 && string(localBytes) == "Extension" {
-			local = "Extension"
-		} else if len(localBytes) == 4 && string(localBytes) == "Data" {
-			local = "Data"
-		}
-		if len(stack) != 0 && stack[len(stack)-1].local == "Extension" && local == "Data" {
-			if !selfEnd && !s.skipElement(fullName) {
-				return nil, false, false, nil
-			}
-			s.popNS(nsMark)
-			continue
-		}
-		if hasMask {
-			mv, ok := decodeXMLAttrValue(maskRaw)
-			if !ok {
-				return nil, false, false, nil
-			}
-			masks = append(masks, editorResourceID(mv))
-			resID := ""
-			if hasRes {
-				rv, ok := decodeXMLAttrValue(resRaw)
-				if !ok {
-					return nil, false, false, nil
-				}
-				resID = editorResourceID(rv)
-			}
-			masks = append(masks, resID)
-			if hasSub {
-				sv, ok := decodeXMLAttrValue(subRaw)
-				if !ok {
-					return nil, false, false, nil
-				}
-				if subID := editorResourceID(sv); subID != "" {
-					masks = append(masks, subID)
-				}
-			}
-		} else {
-			if hasRes && bytes.IndexByte(resRaw, '&') >= 0 {
-				if _, ok := decodeXMLAttrValue(resRaw); !ok {
-					return nil, false, false, nil
-				}
-			}
-			if hasSub && bytes.IndexByte(subRaw, '&') >= 0 {
-				if _, ok := decodeXMLAttrValue(subRaw); !ok {
-					return nil, false, false, nil
-				}
-			}
-		}
-		if selfEnd {
-			s.popNS(nsMark)
-			continue
-		}
-		stack = append(stack, safetyFrame{fullName: fullName, local: local, space: space, nsMark: nsMark})
-	}
 }

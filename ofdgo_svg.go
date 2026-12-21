@@ -181,14 +181,6 @@ type svgConverter struct {
 	markerStack map[string]bool
 }
 
-// parseSVGDimensions 无副作用解析SVG文档的固有毫米宽高（基于viewBox或width/height属性）
-// 入参: svgData SVG源码字节
-// 返回: float64 固有宽毫米, float64 固有高毫米, error 解析或安全校验错误
-func parseSVGDimensions(svgData []byte) (float64, float64, error) {
-	_, _, w, h, err := parseSVGDocument(svgData)
-	return w, h, err
-}
-
 // resolveSVGTargetSize 结合调用方给定目标宽高与SVG固有毫米宽高推算最终目标尺寸
 // 入参: wantW/wantH 请求宽高（0表示自动）, natW/natH SVG固有毫米宽高
 // 返回: float64 最终宽毫米, float64 最终高毫米

@@ -4109,16 +4109,6 @@ func (l *pdfLiveReader) invalidatePages(pages ...int) {
 	l.mu.Unlock()
 }
 
-// invalidateAll 线程安全地清空全部已同步页面标记
-func (l *pdfLiveReader) invalidateAll() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	clear(l.syncedPages)
-	l.mu.Unlock()
-}
-
 // sync 将新增页面、资源、注解、标引、大纲及目标映射以准备和原子COW发布两阶段同步到常驻阅读器
 // 入参: ctx 取消上下文, editor 导入编辑器, index 目标页面索引，-1仅同步资源与元信息
 // 返回: error 编码、加载或取消错误

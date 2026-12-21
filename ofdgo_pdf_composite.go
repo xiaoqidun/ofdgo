@@ -3036,14 +3036,6 @@ func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
 	return true
 }
 
-// mergeDirectTextNodes 将严格相邻、同样式且同行紧邻的直通文本图元合并为单个TextMark
-// 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, hasStructure 是否启用逻辑结构绑定, allow 可选后续节点直通校验
-// 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
-func mergeDirectTextNodes(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, hasStructure bool, allow func(pdfCompositeNode) bool) (pdfgo.TextMark, int, bool) {
-	const unit = 25.4 / 72
-	return mergeDirectTextNodesWithMatrix(nodes, start, first, pdfgo.Matrix{unit, 0, 0, -unit, 0, 0}, hasStructure, allow)
-}
-
 // mergeDirectTextNodesWithMatrix 按页面变换矩阵以1e-4毫米基线精度严格无损合并同层相邻同行同样式文本图元
 // 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, pageMatrix 页面变换矩阵, hasDocStructure 文档是否存在逻辑结构树, allow 可选后续节点直通校验
 // 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并

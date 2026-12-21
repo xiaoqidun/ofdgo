@@ -858,45 +858,6 @@ func (b *pdfStructureBindings) reference(pageID string, sequence *pdfgo.ContentS
 	return &refs[len(refs)-1]
 }
 
-// targets 解析结构树中的内容流引用，不将未绘制内容绑定到其他同号区段
-// 入参: ctx 取消上下文, reader 来源阅读器, item 标记内容引用
-// 返回: []StructureReference 独立的目标引用, error 来源或取消错误
-func (refs pdfStructureReferences) targets(ctx context.Context, reader *pdfgo.Reader, item pdfgo.StructureItem) ([]StructureReference, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if item.Type != "MCR" || item.MCID < 0 || item.Page == (pdfgo.Reference{}) {
-		return nil, fmt.Errorf("invalid PDF marked content reference")
-	}
-	key := pdfStructureContent{reader: reader, page: item.Page, mcid: item.MCID}
-	if item.Stream != (pdfgo.Reference{}) {
-		value, err := reader.Resolve(item.Stream)
-		if err != nil {
-			return nil, err
-		}
-		var ok bool
-		key.stream, ok = value.(*pdfgo.Stream)
-		if !ok {
-			return nil, fmt.Errorf("invalid PDF marked content stream")
-		}
-	}
-	var result []StructureReference
-	for _, ref := range refs[key] {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		copy := StructureReference{PageID: ref.PageID}
-		for _, id := range ref.ObjectIDs {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			copy.ObjectIDs = append(copy.ObjectIDs, id)
-		}
-		result = append(result, copy)
-	}
-	return result, ctx.Err()
-}
-
 // append 归并引用并去重，不持有输入切片
 // 入参: ctx 取消上下文, sources 来源引用
 // 返回: error 取消错误

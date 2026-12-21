@@ -119,13 +119,6 @@ func stripWASMPreload(data []byte) []byte {
 	return out
 }
 
-// themeIndex 在页面首次绘制前移除浏览器WASM预加载并注入当前外观主题、材质属性与宿主深浅色初始标记
-// 返回: []byte 页面内容, error 资源读取错误
-func (h *host) themeIndex() ([]byte, error) {
-	data, _, err := h.themeIndexWithETag()
-	return data, err
-}
-
 // themeIndexWithETag 获取并按主题、材质与宿主深浅色状态缓存渲染后的首页字节与强ETag
 // 返回: []byte 页面内容, string 强ETag, error 资源读取错误
 func (h *host) themeIndexWithETag() ([]byte, string, error) {

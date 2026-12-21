@@ -442,31 +442,6 @@ func adjacentTextRuns(before, after TextRun) bool {
 	return false
 }
 
-// textGlyphSpans 将绘制字形映射到原文字符区间
-// 入参: runes 原文字符, transforms 字形变换, offset 文本编码偏移
-// 返回: [][2]int 每个字形对应的字符起止位置
-func textGlyphSpans(runes []rune, transforms map[int]textGlyphTransform, offset int) [][2]int {
-	spans := make([][2]int, 0, len(runes))
-	for i := 0; i < len(runes); {
-		if transform, ok := transforms[offset+i]; ok && i+transform.CodeCount <= len(runes) {
-			if transform.CodeCount == len(transform.Glyphs) {
-				for k := range transform.Glyphs {
-					spans = append(spans, [2]int{i + k, i + k + 1})
-				}
-			} else {
-				for range transform.Glyphs {
-					spans = append(spans, [2]int{i, i + transform.CodeCount})
-				}
-			}
-			i += transform.CodeCount
-		} else {
-			spans = append(spans, [2]int{i, i + 1})
-			i++
-		}
-	}
-	return spans
-}
-
 // unionTextBox 合并同一字符的字形区域
 // 入参: a 已有区域, b 新区域
 // 返回: Box 合并区域
@@ -2482,29 +2457,6 @@ func appendNormalizedSearchBytes(dst []byte, seg []byte, fold bool) []byte {
 	return dst
 }
 
-// precheckRawPageTextBytes 单趟XML状态机扫描常规页面TextCode并一步归一化匹配查询锚点，遇复杂结构或畸形XML保守放行
-// 入参: data 页面XML原文, needle 已规范化的紧凑查询锚点, fold 是否执行大小写折叠
-// 返回: bool 是否可能命中或需回退完整解析
-func precheckRawPageTextBytes(data []byte, needle string, fold bool) bool {
-	bufPtr := searchPrecheckBufPool.Get().(*[]byte)
-	buckets := [3][]byte{nil, (*bufPtr)[:0], nil}
-	var ok bool
-	buckets, _, ok = scanRawPageTextBuckets(data, fold, false, true, buckets)
-	defer func() {
-		if cap(buckets[1]) <= 256<<10 {
-			*bufPtr = buckets[1][:0]
-			searchPrecheckBufPool.Put(bufPtr)
-		}
-	}()
-	if !ok {
-		return true
-	}
-	if len(buckets[1]) == 0 {
-		return false
-	}
-	return bytes.Contains(buckets[1], unsafe.Slice(unsafe.StringData(needle), len(needle)))
-}
-
 // appendSimpleXMLUnescapedNormalized 解码XML内置实体与数字字符引用并一步归一化追加至字节缓冲，遇未知实体返回false
 // 入参: dst 目标缓冲, seg 原始XML文本字节, fold 是否折叠大小写
 // 返回: []byte 追加后的缓冲, bool 是否全部解码成功
@@ -2788,29 +2740,6 @@ func (r *Renderer) matchFastPlainPageText(ctx context.Context, page *PageContent
 		return false, false
 	}
 	return bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))), true
-}
-
-// extractFastPlainPageText 按实际绘制顺序零rune分配拼接页面可读Unicode原文，仅对索引字形等复杂情形回退
-// 入参: ctx 取消上下文, page 页面内容
-// 返回: string 原始文本拼接结果, bool 是否可安全预筛
-func (r *Renderer) extractFastPlainPageText(ctx context.Context, page *PageContent) (string, bool) {
-	var sb strings.Builder
-	complete := r.walkFastPlainPageText(ctx, page, func(val string) {
-		if strings.ContainsAny(val, "\r\n") {
-			val = strings.TrimSpace(val)
-		}
-		if !strings.Contains(val, "\\") {
-			sb.WriteString(val)
-			return
-		}
-		forEachTextCodeRune(val, func(ch rune) {
-			sb.WriteRune(ch)
-		})
-	})
-	if !complete {
-		return "", false
-	}
-	return sb.String(), true
 }
 
 // Token 读取文字页面所需的XML节点，跳过独立路径、图片、裁剪与纯绘制属性

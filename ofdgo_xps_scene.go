@@ -1311,13 +1311,6 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 	return c.emitTextWithExactPositions(ctx, ev, importedFont)
 }
 
-// xpsGlyphsBoundsMM 按字体真实度量、TrueType字形头边界或缓存字形包围盒经linearMat精确计算OFD TextObject毫米外接框
-// 入参: ev 字形绘制事件, font 已注册字体, sizeMM 毫米字号, linearMat 字形线性变换矩阵, boldSim 是否粗体模拟
-// 返回: Box 毫米外接框
-func xpsGlyphsBoundsMM(ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont, sizeMM float64, linearMat xpsgo.Matrix, boldSim bool) Box {
-	return glyphsBoundsMMCached(nil, ev, font, sizeMM, linearMat, boldSim, !codecxps.IsIdentity(linearMat))
-}
-
 // glyphsBoundsMMCached 计算OFD TextObject毫米外接框，TrueType直读glyf头10字节，其余复用无量纲字形边界缓存
 // 入参: boundsCache 可选字体字形边界缓存, ev 字形绘制事件, font 已注册字体, sizeMM 毫米字号, linearMat 线性矩阵, boldSim 是否粗体模拟, useCTM 是否非单位矩阵
 // 返回: Box 毫米外接框

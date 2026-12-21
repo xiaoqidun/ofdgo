@@ -49,21 +49,6 @@ func instanceDirectory(path string) (string, error) {
 	}
 }
 
-// systemFontDirs 返回Windows系统及当前用户字体目录列表
-// 返回: []string 字体目录列表
-func systemFontDirs() []string {
-	var dirs []string
-	if winDir := os.Getenv("WINDIR"); winDir != "" {
-		dirs = append(dirs, filepath.Join(winDir, "Fonts"))
-	} else {
-		dirs = append(dirs, `C:\Windows\Fonts`)
-	}
-	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
-		dirs = append(dirs, filepath.Join(localAppData, "Microsoft", "Windows", "Fonts"))
-	}
-	return dirs
-}
-
 // conversionMemory 预留系统内存后返回可用于新增转换的额度
 // 返回: int64 可用字节数，查询失败时暂停扩容
 func conversionMemory() int64 {

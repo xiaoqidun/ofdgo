@@ -2414,13 +2414,6 @@ func (c *semanticCompiler) fillPatternGfxShared(path GeometryPath, evenOdd bool,
 	return nil
 }
 
-// addImage 保留图像资源、插值开关与页面坐标裁剪，延迟像素采样
-// 入参: img 图像, matrix 像素到页面矩阵, clip 页面裁剪, interpolate 可选插值开关
-// 返回: error 裁剪转换错误
-func (c *semanticCompiler) addImage(img image.Image, matrix Matrix, clip *GeometryPath, interpolate *bool) error {
-	return c.addImageWithLocality(img, "", matrix, clip, interpolate, false, false)
-}
-
 // addImageWithLocality 保留图像资源与跨页复用标记，指导光栅层在池化临时解码与共享Surface缓存间分流
 // 入参: img 图像, resPath 可选图像资源路径, matrix 像素到页面矩阵, clip 页面裁剪, interpolate 可选插值开关, shared 是否明确跨页共享, pagePrivate 是否页面私有资源
 // 返回: error 裁剪转换错误

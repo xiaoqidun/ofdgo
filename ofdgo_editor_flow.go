@@ -490,23 +490,6 @@ func richRunsPlainText(runs []RichTextRun) string {
 	return b.String()
 }
 
-// mergeParagraphRunsWithSpace 将按行切分的富文本片段组以空格合为单条列表项片段序列
-// 入参: groups 分段富文本组
-// 返回: []RichTextRun 合并后的片段列表
-func mergeParagraphRunsWithSpace(groups [][]RichTextRun) []RichTextRun {
-	var out []RichTextRun
-	for _, g := range groups {
-		if len(g) == 0 {
-			continue
-		}
-		if len(out) > 0 {
-			out = append(out, RichTextRun{Text: " ", Format: g[0].Format})
-		}
-		out = append(out, g...)
-	}
-	return out
-}
-
 // AppendFlowContent 按流式文档规范自动计算行高、分页、续段、前置可点击目录与跨页续表，整批写入单步撤销事务
 // 入参: ctx 取消Context（可为nil）, startPage 起始零基页码（负值表示末页）, startY 起始纵坐标毫米（小于顶边距时按顶边距起始）, spec 流式文档规范
 // 返回: FlowResult 排版页码范围与创建对象标识, error 校验、字体或提交错误

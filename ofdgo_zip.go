@@ -35,27 +35,25 @@ import (
 
 // ZIP容器签名、标志位与结构常量
 const (
-	zipSigLFH             uint32 = 0x04034b50
-	zipSigCD              uint32 = 0x02014b50
-	zipSigZIP64EOCD       uint32 = 0x06064b50
-	zipSigZIP64Loc        uint32 = 0x07064b50
-	zipEOCDMinLen                = 22
-	zipEOCDMaxComment            = 65535
-	zip64LocLen                  = 20
-	zip64EOCDMin                 = 56
-	zipCDHeaderLen               = 46
-	zipLFHHeaderLen              = 30
-	zipFlagDataDescriptor uint16 = 1 << 3
-	zipFlagUTF8           uint16 = 1 << 11
-	zipCreatorFAT         uint16 = 0
-	zipCreatorUnix        uint16 = 3
-	zipCreatorNTFS        uint16 = 11
-	zipCreatorVFAT        uint16 = 14
-	zipCreatorMacOS       uint16 = 19
-	zipExtraIDZIP64       uint16 = 0x0001
-	zipUint16Max                 = (1 << 16) - 1
-	zipUint32Max                 = (1 << 32) - 1
-	zipMaxCDReadSize             = 256 << 20
+	zipSigLFH         uint32 = 0x04034b50
+	zipSigCD          uint32 = 0x02014b50
+	zipSigZIP64EOCD   uint32 = 0x06064b50
+	zipSigZIP64Loc    uint32 = 0x07064b50
+	zipEOCDMinLen            = 22
+	zipEOCDMaxComment        = 65535
+	zip64LocLen              = 20
+	zip64EOCDMin             = 56
+	zipCDHeaderLen           = 46
+	zipLFHHeaderLen          = 30
+	zipCreatorFAT     uint16 = 0
+	zipCreatorUnix    uint16 = 3
+	zipCreatorNTFS    uint16 = 11
+	zipCreatorVFAT    uint16 = 14
+	zipCreatorMacOS   uint16 = 19
+	zipExtraIDZIP64   uint16 = 0x0001
+	zipUint16Max             = (1 << 16) - 1
+	zipUint32Max             = (1 << 32) - 1
+	zipMaxCDReadSize         = 256 << 20
 )
 
 // fastZipEntry 描述单个无GC指针的只读ZIP文件索引项
@@ -112,13 +110,6 @@ type fastZipDirectoryEnd struct {
 	dirOffset  int64
 	comment    string
 	zip64      bool
-}
-
-// newFastZipReader 打开只读ZIP索引器并完成路径规范化与重复路径校验
-// 入参: r 随机读取源, size 归档字节数
-// 返回: *fastZipReader 只读ZIP索引器, error 解析或校验错误
-func newFastZipReader(r io.ReaderAt, size int64) (*fastZipReader, error) {
-	return newFastZipReaderContext(context.Background(), r, size)
 }
 
 // newFastZipReaderContext 按取消Context打开只读ZIP索引器并构建零指针索引表

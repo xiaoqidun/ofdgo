@@ -1066,14 +1066,6 @@ scan:
 	return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
 }
 
-// transparentPaddingColor 获取透明补齐颜色
-// 入参: c 边缘颜色
-// 返回: color.NRGBA 补齐颜色
-func transparentPaddingColor(c color.NRGBA) color.NRGBA {
-	c.A = 1
-	return c
-}
-
 // isOpaqueImage 判断图像类型是否天然不含透明通道
 // 入参: img 图像对象
 // 返回: bool 是否天然完全不透明

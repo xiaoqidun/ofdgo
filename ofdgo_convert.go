@@ -32,6 +32,7 @@ import (
 	"time"
 
 	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
+	"github.com/xiaoqidun/ooxgo"
 	"github.com/xiaoqidun/pdfgo"
 	"github.com/xiaoqidun/xpsgo"
 )
@@ -54,6 +55,12 @@ const (
 	FormatXPS = "xps"
 	// FormatOXPS 表示OpenXPS文档格式
 	FormatOXPS = "oxps"
+	// FormatDOCX 表示Word DOCX文档格式
+	FormatDOCX = "docx"
+	// FormatXLSX 表示Excel XLSX工作簿格式
+	FormatXLSX = "xlsx"
+	// FormatPPTX 表示PowerPoint PPTX演示文稿格式
+	FormatPPTX = "pptx"
 )
 
 // convertBufioWriterPool 跨调用复用64KiB转换输出写缓冲，降低小文档冷启动分配
@@ -82,7 +89,9 @@ type ConvertProgress struct {
 // SkipUnchanged仅在未压缩、源格式与目标相同、未选页且字体无变更时不写出数据
 // Strict禁止日期兼容、恢复缺失资源或非无损语义回退，默认在报告中记录诊断警告
 // FallbackRasterDPI指定导入局部合成与复杂画刷回退精度，0沿用渲染器DPI默认300dpi
-// Credentials用于受保护OFD与PDF解密；PasswordUTF8启用PDF UTF-8口令标准准备
+// Credentials用于受保护OFD、PDF及Office解密；PasswordUTF8启用PDF UTF-8口令标准准备
+// OutputPassword非空时对支持加密的输出格式(DOCX/XLSX/PPTX)启用Agile AES-256加密写出
+// KeepPassword为true且未显式指定OutputPassword时，若输入凭据含口令则自动沿用源口令加密输出
 // Pool可由多个独立转换共享，nil时不限制文件间并发
 // Runtime提供共享计算与缓存策略，显式Pool优先控制计算调度
 // 整份PDF同格式输出直接重写PDF对象，其余PDF先转换为OFD对象再输出
@@ -112,6 +121,8 @@ type ConvertOptions struct {
 	FallbackRasterDPI float64
 	Credentials       *Credentials
 	PasswordUTF8      bool
+	OutputPassword    []byte
+	KeepPassword      bool
 	Pool              *ConversionPool
 	Compression       CompressionOptions
 	Compatibility     CompatibilityOptions
@@ -358,8 +369,13 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	size := input.Size()
 	operationInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: size}
 	report.InputFormat = strings.ToLower(strings.TrimSpace(options.InputFormat))
+	encryptedOOX := false
 	if report.InputFormat == "" {
 		report.InputFormat, err = detectFormatContext(ctx, operationInput, effectiveCompat)
+		if errors.Is(err, ErrOOXPassword) {
+			encryptedOOX = true
+			err = nil
+		}
 		if err != nil {
 			return report, err
 		}
@@ -371,7 +387,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		report.InputFormat = FormatOXPS
 	}
 	isXPSInput := report.InputFormat == FormatXPS || report.InputFormat == FormatOXPS
-	if report.InputFormat != FormatPDF && report.InputFormat != FormatOFD && !isXPSInput {
+	isOOXInput := report.InputFormat == FormatDOCX || report.InputFormat == FormatXLSX || report.InputFormat == FormatPPTX || encryptedOOX
+	if report.InputFormat != FormatPDF && report.InputFormat != FormatOFD && !isXPSInput && !isOOXInput {
 		return report, fmt.Errorf("unsupported input format")
 	}
 	if report.InputFormat == FormatPDF && (options.DocumentIndex != 0 || options.VersionID != "" || options.PrimaryVersion) {
@@ -380,10 +397,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	if isXPSInput && (options.VersionID != "" || options.PrimaryVersion) {
 		return report, fmt.Errorf("XPS input does not support version selection")
 	}
-	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
-	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && report.InputFormat == format && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
-	if !skipUnchanged && writer == nil && options.PageOutput == nil {
-		return report, fmt.Errorf("missing output writer")
+	if isOOXInput && (options.DocumentIndex != 0 || options.VersionID != "" || options.PrimaryVersion) {
+		return report, fmt.Errorf("Office input does not support document index or version selection")
 	}
 	var password []byte
 	if options.Credentials != nil && options.Credentials.Password != nil {
@@ -394,6 +409,46 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				password = cred.Password
 				break
 			}
+		}
+	}
+	var outPassword []byte
+	if len(options.OutputPassword) > 0 {
+		outPassword = slices.Clone(options.OutputPassword)
+	} else if options.KeepPassword && len(password) > 0 {
+		outPassword = slices.Clone(password)
+	}
+	defer clear(outPassword)
+	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
+	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && !options.KeepPassword && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
+	if !skipUnchanged && writer == nil && options.PageOutput == nil {
+		return report, fmt.Errorf("missing output writer")
+	}
+	if isOOXInput && skipUnchanged {
+		_, ooxEnc, detErr := ooxgo.DetectFormat(operationInput, size)
+		if detErr != nil && ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		ooxDoc, openErr := ooxgo.Open(operationInput, size, ooxgo.WithPassword(password), ooxgo.WithStrict(options.Strict))
+		if openErr != nil {
+			return report, wrapOOXOpenError(openErr, len(password) > 0)
+		}
+		actual := ooxFormatString(ooxDoc.Format())
+		if actual != "" {
+			report.InputFormat = actual
+		}
+		if !ooxEnc && actual != "" && actual == format {
+			pageCount, pageErr := ooxDoc.PageCount(ctx)
+			_ = ooxDoc.Close()
+			if pageErr != nil {
+				return report, pageErr
+			}
+			report.Pages = pageCount
+			report.Unchanged = true
+			return report, nil
+		}
+		_ = ooxDoc.Close()
+		if writer == nil && options.PageOutput == nil {
+			return report, fmt.Errorf("missing output writer")
 		}
 	}
 	if report.InputFormat == FormatPDF && format == FormatPDF && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" {
@@ -462,8 +517,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	importedPages := 0
 	pushedPages := false
-	switch report.InputFormat {
-	case FormatOFD:
+	switch {
+	case report.InputFormat == FormatOFD:
 		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+4)
 		if options.Credentials != nil {
 			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
@@ -486,7 +541,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		if err != nil {
 			return report, err
 		}
-	case FormatPDF, FormatXPS, FormatOXPS:
+	case report.InputFormat == FormatPDF || isXPSInput || isOOXInput:
 		importOpts := ImportOptions{
 			Runtime:           effectiveRuntime,
 			InputFormat:       report.InputFormat,
@@ -511,6 +566,11 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		var importReport ImportReport
 		if report.InputFormat == FormatPDF {
 			editor, importReport, pushedPages, err = importPDFForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
+		} else if isOOXInput {
+			editor, importReport, pushedPages, err = importOOXForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
+			if importReport.InputFormat != "" {
+				report.InputFormat = importReport.InputFormat
+			}
 		} else {
 			editor, importReport, pushedPages, err = importXPSForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
 		}
@@ -673,6 +733,10 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, err
 	}
 	renderer.SetCompression(options.Compression)
+	if len(outPassword) > 0 {
+		renderer.SetOutputPassword(outPassword)
+		defer renderer.SetOutputPassword(nil)
+	}
 	if options.Backends != nil {
 		WithRenderBackends(*options.Backends)(renderer)
 	}
@@ -688,6 +752,12 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		err = renderer.RenderToMultiPageXPSContext(ctx, bufferedOut, indices...)
 	case FormatOXPS:
 		err = renderer.RenderToMultiPageOpenXPSContext(ctx, bufferedOut, indices...)
+	case FormatDOCX:
+		err = renderer.RenderToMultiPageDOCXContext(ctx, bufferedOut, indices...)
+	case FormatXLSX:
+		err = renderer.RenderToMultiPageXLSXContext(ctx, bufferedOut, indices...)
+	case FormatPPTX:
+		err = renderer.RenderToMultiPagePPTXContext(ctx, bufferedOut, indices...)
 	default:
 		err = convertPagedOutput(ctx, renderer, indices, format, bufferedOut, &report, options.PageOutput, progress)
 	}
@@ -1197,17 +1267,23 @@ func OutputFormats() []OutputFormat {
 		{Value: FormatTXT, Label: "TXT", Extension: FormatTXT, MIME: "text/plain"},
 		{Value: FormatXPS, Label: "XPS", Extension: FormatXPS, MIME: "application/vnd.ms-xpsdocument"},
 		{Value: FormatOXPS, Label: "OXPS", Extension: FormatOXPS, MIME: "application/oxps"},
+		{Value: FormatDOCX, Label: "DOCX", Extension: FormatDOCX, MIME: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{Value: FormatXLSX, Label: "XLSX", Extension: FormatXLSX, MIME: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+		{Value: FormatPPTX, Label: "PPTX", Extension: FormatPPTX, MIME: "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
 	}
 }
 
-// DocumentFormats 返回支持直接另存的固定版式文档格式列表
-// 返回: []OutputFormat 固定版式文档格式列表
+// DocumentFormats 返回支持直接另存的文档格式列表
+// 返回: []OutputFormat 文档格式列表
 func DocumentFormats() []OutputFormat {
 	return []OutputFormat{
 		{Value: FormatOFD, Label: "OFD", Extension: FormatOFD, MIME: "application/ofd"},
 		{Value: FormatPDF, Label: "PDF", Extension: FormatPDF, MIME: "application/pdf"},
 		{Value: FormatXPS, Label: "XPS", Extension: FormatXPS, MIME: "application/vnd.ms-xpsdocument"},
 		{Value: FormatOXPS, Label: "OXPS", Extension: FormatOXPS, MIME: "application/oxps"},
+		{Value: FormatDOCX, Label: "DOCX", Extension: FormatDOCX, MIME: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{Value: FormatXLSX, Label: "XLSX", Extension: FormatXLSX, MIME: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+		{Value: FormatPPTX, Label: "PPTX", Extension: FormatPPTX, MIME: "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
 	}
 }
 
@@ -1223,7 +1299,7 @@ func outputFormatInfo(value string) OutputFormat {
 	return OutputFormat{Value: value}
 }
 
-// normalizeDocumentFormat 校验并规范化固定版式文档输出格式，空值默认OFD
+// normalizeDocumentFormat 校验并规范化文档另存输出格式，空值默认OFD
 // 入参: value 目标格式标识
 // 返回: string 规范化格式标识, error 格式不受支持错误
 func normalizeDocumentFormat(value string) (string, error) {
@@ -1233,17 +1309,18 @@ func normalizeDocumentFormat(value string) (string, error) {
 		return FormatOFD, nil
 	case "openxps":
 		return FormatOXPS, nil
-	case FormatPDF, FormatXPS, FormatOXPS:
+	case FormatPDF, FormatXPS, FormatOXPS, FormatDOCX, FormatXLSX, FormatPPTX:
 		return format, nil
 	default:
 		return "", fmt.Errorf("unsupported document format %q", value)
 	}
 }
 
-// DetectFormat 按文件内容识别OFD、PDF、XPS或OpenXPS，不关闭输入
+// DetectFormat 按文件内容识别OFD、PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)，不关闭输入
+// 遇到未提供口令的加密Office容器时返回ErrOOXPassword，提供口令后返回实际docx、xlsx或pptx格式
 // 识别结果不代表文档完整有效，仍需通过对应阅读器解析
 // 入参: input 输入源, options 可选阅读配置
-// 返回: string 格式标识ofd、pdf、xps或oxps, error 读取错误或不支持的格式
+// 返回: string 格式标识ofd、pdf、xps、oxps、docx、xlsx或pptx, error 读取错误、加密口令错误或不支持的格式
 func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 	var settings readerOptions
 	for _, option := range options {
@@ -1259,12 +1336,36 @@ func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 	if err := settings.compatibility.Validate(); err != nil {
 		return "", err
 	}
-	return detectFormatContext(context.Background(), input, settings.compatibility)
+	format, err := detectFormatContext(context.Background(), input, settings.compatibility)
+	if errors.Is(err, ErrOOXPassword) {
+		var lastErr error
+		for _, cred := range settings.credentials {
+			if len(cred.Password) == 0 {
+				continue
+			}
+			ooxReader, openErr := ooxgo.Open(input, input.Size(), ooxgo.WithPassword(cred.Password))
+			if openErr != nil {
+				lastErr = wrapOOXOpenError(openErr, true)
+				continue
+			}
+			actual := ooxFormatString(ooxReader.Format())
+			_ = ooxReader.Close()
+			if actual != "" {
+				return actual, nil
+			}
+			return "", fmt.Errorf("unsupported input format")
+		}
+		if lastErr != nil {
+			return "", lastErr
+		}
+	}
+	return format, err
 }
 
-// detectFormatContext 按取消Context与兼容选项识别OFD、PDF、XPS或OpenXPS
+// detectFormatContext 按取消Context与兼容选项识别OFD、PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)
+// 遇到未解密的MS-OFFCRYPTO加密Office容器时返回ErrOOXPassword与ErrCredentialsRequired
 // 入参: ctx 取消Context, input 输入源, compatibility 非标准兼容选项
-// 返回: string 格式标识ofd、pdf、xps或oxps, error 读取、取消错误或不支持的格式
+// 返回: string 格式标识ofd、pdf、xps、oxps、docx、xlsx或pptx, error 读取、取消、加密口令或不支持的格式错误
 func detectFormatContext(ctx context.Context, input *Input, compatibility CompatibilityOptions) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1305,12 +1406,26 @@ func detectFormatContext(ctx context.Context, input *Input, compatibility Compat
 		} else if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		if ooxFormat, encrypted, ooxErr := ooxgo.DetectFormat(input, size); ooxErr == nil && !encrypted {
+			if name := ooxFormatString(ooxFormat); name != "" && ooxArchiveHasMainPart(archive, name) {
+				return name, nil
+			}
+		} else if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 	} else {
 		if !errors.Is(err, zip.ErrFormat) {
 			return "", err
 		}
 		if bytes.Contains(data, []byte("%PDF-")) {
 			return FormatPDF, nil
+		}
+		if len(data) >= len(ooxCFBMagic) && bytes.Equal(data[:len(ooxCFBMagic)], ooxCFBMagic[:]) {
+			if _, encrypted, ooxErr := ooxgo.DetectFormat(input, size); ooxErr == nil && encrypted {
+				return "", fmt.Errorf("%w: %w", ErrOOXPassword, ErrCredentialsRequired)
+			} else if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 		}
 	}
 	return "", fmt.Errorf("unsupported input format")
@@ -1666,6 +1781,299 @@ func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, lis
 	return editorPatchXML(listData, dropPatches), keptFiles, ctx.Err()
 }
 
+// acquireConvertBufioWriter 从对象池借用64KiB转换写缓冲并绑定目标流
+// 入参: w 目标输出流
+// 返回: *bufio.Writer 绑定后的写缓冲
+func acquireConvertBufioWriter(w io.Writer) *bufio.Writer {
+	if v := convertBufioWriterPool.Get(); v != nil {
+		bw := v.(*bufio.Writer)
+		bw.Reset(w)
+		return bw
+	}
+	return bufio.NewWriterSize(w, 64<<10)
+}
+
+// releaseConvertBufioWriter 解除目标流引用并将写缓冲归还对象池
+// 入参: bw 待归还写缓冲
+func releaseConvertBufioWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	convertBufioWriterPool.Put(bw)
+}
+
+// ConvertBatch 并发执行多文件文档转换，在批次内自动共享Runtime、ConversionPool与字体来源
+// ContinueOnError为true时继续执行其余项并在对应结果的Err字段记录失败，仅在Context取消或回调出错时返回非空错误
+// ContinueOnError为false时首个单项失败立即取消剩余任务并返回该错误，结果切片仍保留已结束任务明细
+// 入参: ctx 取消Context, items 待转换任务列表, options 批量转换选项
+// 返回: []BatchConvertResult 按输入下标对齐的结果列表, error 批次级或首个失败错误
+func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchConvertOptions) ([]BatchConvertResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if options.Concurrency < 0 {
+		return nil, fmt.Errorf("invalid batch concurrency %d", options.Concurrency)
+	}
+	results := make([]BatchConvertResult, len(items))
+	for i := range items {
+		results[i] = BatchConvertResult{Index: i, Name: items[i].Name}
+	}
+	if len(items) == 0 {
+		return results, nil
+	}
+	var baseReaderOpts readerOptions
+	for _, opt := range options.Base.ReaderOptions {
+		if opt != nil {
+			opt(&baseReaderOpts)
+		}
+	}
+	for i := range baseReaderOpts.credentials {
+		clear(baseReaderOpts.credentials[i].Password)
+	}
+	sharedRuntime := options.Runtime
+	if sharedRuntime == nil {
+		sharedRuntime = options.Base.Runtime
+	}
+	if sharedRuntime == nil {
+		sharedRuntime = baseReaderOpts.runtime
+	}
+	sharedPool := options.Pool
+	if sharedPool == nil {
+		sharedPool = options.Base.Pool
+	}
+	if sharedRuntime == nil {
+		var err error
+		sharedRuntime, err = NewRuntime(RuntimeOptions{})
+		if err != nil {
+			return nil, err
+		}
+	}
+	if sharedPool == nil {
+		sharedPool = sharedRuntime.pool
+	}
+	concurrency := options.Concurrency
+	if concurrency == 0 {
+		concurrency = sharedPool.Parallelism()
+	}
+	workers := min(len(items), max(1, concurrency))
+	runItem := func(runCtx context.Context, idx int, item BatchConvertItem) BatchConvertResult {
+		res := BatchConvertResult{Index: idx, Name: item.Name}
+		if item.Output != nil && item.Writer != nil {
+			res.Err = fmt.Errorf("batch item %d specifies both Output and Writer", idx)
+			return res
+		}
+		itemOpts := mergeBatchItemOptions(options.Base, item.Options, sharedRuntime, sharedPool, options.FontDirs, options.FontFS)
+		defer func() {
+			if itemOpts.Credentials != nil {
+				clear(itemOpts.Credentials.Password)
+			}
+			clear(itemOpts.OutputPassword)
+		}()
+		if item.Output != nil {
+			res.Report, res.Err = ConvertToOutput(runCtx, item.Input, item.Output, itemOpts)
+		} else {
+			res.Report, res.Err = Convert(runCtx, item.Input, item.Writer, itemOpts)
+		}
+		return res
+	}
+	if workers <= 1 {
+		for idx, item := range items {
+			if err := ctx.Err(); err != nil {
+				return results, err
+			}
+			res := runItem(ctx, idx, item)
+			results[idx] = res
+			if options.OnItemDone != nil {
+				if cbErr := options.OnItemDone(res); cbErr != nil {
+					return results, cbErr
+				}
+			}
+			if res.Err != nil && !options.ContinueOnError {
+				return results, res.Err
+			}
+		}
+		return results, ctx.Err()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, len(items))
+	done := make(chan BatchConvertResult, len(items))
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				done <- runItem(runCtx, idx, items[idx])
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	var firstErr error
+	for res := range done {
+		results[res.Index] = res
+		if firstErr == nil && options.OnItemDone != nil {
+			if cbErr := options.OnItemDone(res); cbErr != nil {
+				firstErr = cbErr
+				cancel()
+			}
+		}
+		if firstErr == nil && res.Err != nil && !options.ContinueOnError {
+			firstErr = res.Err
+			cancel()
+		}
+	}
+	if firstErr == nil {
+		firstErr = ctx.Err()
+	}
+	return results, firstErr
+}
+
+// mergeBatchItemOptions 合并批次基准配置、单项覆盖配置与共享运行时调度及字体源
+// 入参: base 批次默认选项, override 单项覆盖选项，可为nil, runtime 共享运行时, pool 共享调度器, fontDirs 共享字体目录, fontFS 共享字体文件系统
+// 返回: ConvertOptions 独立无共享切片的单任务转换选项
+func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtime *Runtime, pool *ConversionPool, fontDirs []string, fontFS []fs.FS) ConvertOptions {
+	opts := base
+	opts.Runtime = runtime
+	opts.Pool = pool
+	opts.Pages = slices.Clone(base.Pages)
+	opts.OutputPassword = slices.Clone(base.OutputPassword)
+	opts.ReaderOptions = slices.Clone(base.ReaderOptions)
+	opts.RendererOptions = slices.Clone(base.RendererOptions)
+	if base.Credentials != nil {
+		cred := *base.Credentials
+		cred.Password = slices.Clone(cred.Password)
+		cred.Certificate = slices.Clone(cred.Certificate)
+		opts.Credentials = &cred
+	}
+	if override != nil {
+		item := *override
+		if item.Runtime != nil {
+			opts.Runtime = item.Runtime
+		}
+		if item.InputFormat != "" {
+			opts.InputFormat = item.InputFormat
+		}
+		if item.OutputFormat != "" {
+			opts.OutputFormat = item.OutputFormat
+		}
+		if item.DocumentIndex != 0 {
+			opts.DocumentIndex = item.DocumentIndex
+		}
+		if item.VersionID != "" && item.PrimaryVersion {
+			opts.VersionID = item.VersionID
+			opts.PrimaryVersion = true
+		} else if item.VersionID != "" {
+			opts.VersionID = item.VersionID
+			opts.PrimaryVersion = false
+		} else if item.PrimaryVersion {
+			opts.PrimaryVersion = true
+			opts.VersionID = ""
+		}
+		if item.ExtractDocument {
+			opts.ExtractDocument = true
+		}
+		trimmedPageRange := strings.TrimSpace(item.PageRange)
+		if item.Pages != nil && trimmedPageRange != "" {
+			opts.Pages = slices.Clone(item.Pages)
+			opts.PageRange = item.PageRange
+		} else if item.Pages != nil {
+			opts.Pages = slices.Clone(item.Pages)
+			opts.PageRange = ""
+		} else if trimmedPageRange != "" {
+			opts.PageRange = item.PageRange
+			opts.Pages = nil
+		}
+		if item.SkipUnchanged {
+			opts.SkipUnchanged = true
+		}
+		if item.Strict {
+			opts.Strict = true
+		}
+		if item.FallbackRasterDPI != 0 {
+			opts.FallbackRasterDPI = item.FallbackRasterDPI
+		}
+		if item.Credentials != nil {
+			cred := *item.Credentials
+			cred.Password = slices.Clone(cred.Password)
+			cred.Certificate = slices.Clone(cred.Certificate)
+			opts.Credentials = &cred
+			opts.PasswordUTF8 = item.PasswordUTF8
+		} else if item.PasswordUTF8 {
+			opts.PasswordUTF8 = true
+		}
+		if item.OutputPassword != nil {
+			opts.OutputPassword = slices.Clone(item.OutputPassword)
+		}
+		if item.KeepPassword {
+			opts.KeepPassword = true
+		}
+		if item.Pool != nil {
+			opts.Pool = item.Pool
+		}
+		if item.Compression != (CompressionOptions{}) {
+			opts.Compression = item.Compression
+		}
+		if item.Compatibility != (CompatibilityOptions{}) {
+			opts.Compatibility = item.Compatibility
+		}
+		if item.FontMode != FontKeep {
+			opts.FontMode = item.FontMode
+		} else if item.OutputFormat != "" && opts.FontMode != FontKeep {
+			target := strings.ToLower(strings.TrimSpace(item.OutputFormat))
+			if target != FormatOFD {
+				opts.FontMode = FontKeep
+			}
+		}
+		if item.Backends != nil {
+			opts.Backends = item.Backends
+		}
+		if len(item.ReaderOptions) > 0 {
+			opts.ReaderOptions = append(opts.ReaderOptions, item.ReaderOptions...)
+		}
+		if len(item.RendererOptions) > 0 {
+			opts.RendererOptions = append(opts.RendererOptions, item.RendererOptions...)
+		}
+		if item.ResolveFile != nil {
+			opts.ResolveFile = item.ResolveFile
+		}
+		if item.ResolveReference != nil {
+			opts.ResolveReference = item.ResolveReference
+		}
+		if item.OnProgress != nil {
+			opts.OnProgress = item.OnProgress
+		}
+		if item.PageOutput != nil {
+			opts.PageOutput = item.PageOutput
+		}
+	}
+	var sharedRenderOpts []RendererOption
+	if len(fontDirs) > 0 {
+		sharedRenderOpts = append(sharedRenderOpts, WithFontDirs(slices.Clone(fontDirs)...))
+	}
+	if len(fontFS) > 0 {
+		sharedRenderOpts = append(sharedRenderOpts, WithFontFS(slices.Clone(fontFS)...))
+	}
+	if len(sharedRenderOpts) > 0 {
+		opts.RendererOptions = append(sharedRenderOpts, opts.RendererOptions...)
+	}
+	return opts
+}
+
 // parallelism 返回有效的并发上限，零值配置回退到GOMAXPROCS
 // 返回: int 有效并发上限
 func (p *ConversionPool) parallelism() int {
@@ -1816,289 +2224,4 @@ func (p *ConversionPool) release(image bool, size int64) {
 		close(p.changed)
 	}
 	p.changed = make(chan struct{})
-}
-
-// acquireConvertBufioWriter 从对象池借用64KiB转换写缓冲并绑定目标流
-// 入参: w 目标输出流
-// 返回: *bufio.Writer 绑定后的写缓冲
-func acquireConvertBufioWriter(w io.Writer) *bufio.Writer {
-	if v := convertBufioWriterPool.Get(); v != nil {
-		bw := v.(*bufio.Writer)
-		bw.Reset(w)
-		return bw
-	}
-	return bufio.NewWriterSize(w, 64<<10)
-}
-
-// releaseConvertBufioWriter 解除目标流引用并将写缓冲归还对象池
-// 入参: bw 待归还写缓冲
-func releaseConvertBufioWriter(bw *bufio.Writer) {
-	if bw == nil {
-		return
-	}
-	bw.Reset(io.Discard)
-	convertBufioWriterPool.Put(bw)
-}
-
-// ConvertBatch 并发执行多文件文档转换，在批次内自动共享Runtime、ConversionPool与字体来源
-// ContinueOnError为true时继续执行其余项并在对应结果的Err字段记录失败，仅在Context取消或回调出错时返回非空错误
-// ContinueOnError为false时首个单项失败立即取消剩余任务并返回该错误，结果切片仍保留已结束任务明细
-// 入参: ctx 取消Context, items 待转换任务列表, options 批量转换选项
-// 返回: []BatchConvertResult 按输入下标对齐的结果列表, error 批次级或首个失败错误
-func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchConvertOptions) ([]BatchConvertResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if options.Concurrency < 0 {
-		return nil, fmt.Errorf("invalid batch concurrency %d", options.Concurrency)
-	}
-	results := make([]BatchConvertResult, len(items))
-	for i := range items {
-		results[i] = BatchConvertResult{Index: i, Name: items[i].Name}
-	}
-	if len(items) == 0 {
-		return results, nil
-	}
-	var baseReaderOpts readerOptions
-	for _, opt := range options.Base.ReaderOptions {
-		if opt != nil {
-			opt(&baseReaderOpts)
-		}
-	}
-	for i := range baseReaderOpts.credentials {
-		clear(baseReaderOpts.credentials[i].Password)
-	}
-	sharedRuntime := options.Runtime
-	if sharedRuntime == nil {
-		sharedRuntime = options.Base.Runtime
-	}
-	if sharedRuntime == nil {
-		sharedRuntime = baseReaderOpts.runtime
-	}
-	sharedPool := options.Pool
-	if sharedPool == nil {
-		sharedPool = options.Base.Pool
-	}
-	if sharedRuntime == nil {
-		var err error
-		sharedRuntime, err = NewRuntime(RuntimeOptions{})
-		if err != nil {
-			return nil, err
-		}
-	}
-	if sharedPool == nil {
-		sharedPool = sharedRuntime.pool
-	}
-	concurrency := options.Concurrency
-	if concurrency == 0 {
-		concurrency = sharedPool.Parallelism()
-	}
-	workers := min(len(items), max(1, concurrency))
-	runItem := func(runCtx context.Context, idx int, item BatchConvertItem) BatchConvertResult {
-		res := BatchConvertResult{Index: idx, Name: item.Name}
-		if item.Output != nil && item.Writer != nil {
-			res.Err = fmt.Errorf("batch item %d specifies both Output and Writer", idx)
-			return res
-		}
-		itemOpts := mergeBatchItemOptions(options.Base, item.Options, sharedRuntime, sharedPool, options.FontDirs, options.FontFS)
-		defer func() {
-			if itemOpts.Credentials != nil {
-				clear(itemOpts.Credentials.Password)
-			}
-		}()
-		if item.Output != nil {
-			res.Report, res.Err = ConvertToOutput(runCtx, item.Input, item.Output, itemOpts)
-		} else {
-			res.Report, res.Err = Convert(runCtx, item.Input, item.Writer, itemOpts)
-		}
-		return res
-	}
-	if workers <= 1 {
-		for idx, item := range items {
-			if err := ctx.Err(); err != nil {
-				return results, err
-			}
-			res := runItem(ctx, idx, item)
-			results[idx] = res
-			if options.OnItemDone != nil {
-				if cbErr := options.OnItemDone(res); cbErr != nil {
-					return results, cbErr
-				}
-			}
-			if res.Err != nil && !options.ContinueOnError {
-				return results, res.Err
-			}
-		}
-		return results, ctx.Err()
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan int, len(items))
-	done := make(chan BatchConvertResult, len(items))
-	for i := range items {
-		jobs <- i
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				if runCtx.Err() != nil {
-					return
-				}
-				done <- runItem(runCtx, idx, items[idx])
-			}
-		}()
-	}
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	var firstErr error
-	for res := range done {
-		results[res.Index] = res
-		if firstErr == nil && options.OnItemDone != nil {
-			if cbErr := options.OnItemDone(res); cbErr != nil {
-				firstErr = cbErr
-				cancel()
-			}
-		}
-		if firstErr == nil && res.Err != nil && !options.ContinueOnError {
-			firstErr = res.Err
-			cancel()
-		}
-	}
-	if firstErr == nil {
-		firstErr = ctx.Err()
-	}
-	return results, firstErr
-}
-
-// mergeBatchItemOptions 合并批次基准配置、单项覆盖配置与共享运行时调度及字体源
-// 入参: base 批次默认选项, override 单项覆盖选项，可为nil, runtime 共享运行时, pool 共享调度器, fontDirs 共享字体目录, fontFS 共享字体文件系统
-// 返回: ConvertOptions 独立无共享切片的单任务转换选项
-func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtime *Runtime, pool *ConversionPool, fontDirs []string, fontFS []fs.FS) ConvertOptions {
-	opts := base
-	opts.Runtime = runtime
-	opts.Pool = pool
-	opts.Pages = slices.Clone(base.Pages)
-	opts.ReaderOptions = slices.Clone(base.ReaderOptions)
-	opts.RendererOptions = slices.Clone(base.RendererOptions)
-	if base.Credentials != nil {
-		cred := *base.Credentials
-		cred.Password = slices.Clone(cred.Password)
-		cred.Certificate = slices.Clone(cred.Certificate)
-		opts.Credentials = &cred
-	}
-	if override != nil {
-		item := *override
-		if item.Runtime != nil {
-			opts.Runtime = item.Runtime
-		}
-		if item.InputFormat != "" {
-			opts.InputFormat = item.InputFormat
-		}
-		if item.OutputFormat != "" {
-			opts.OutputFormat = item.OutputFormat
-		}
-		if item.DocumentIndex != 0 {
-			opts.DocumentIndex = item.DocumentIndex
-		}
-		if item.VersionID != "" && item.PrimaryVersion {
-			opts.VersionID = item.VersionID
-			opts.PrimaryVersion = true
-		} else if item.VersionID != "" {
-			opts.VersionID = item.VersionID
-			opts.PrimaryVersion = false
-		} else if item.PrimaryVersion {
-			opts.PrimaryVersion = true
-			opts.VersionID = ""
-		}
-		if item.ExtractDocument {
-			opts.ExtractDocument = true
-		}
-		trimmedPageRange := strings.TrimSpace(item.PageRange)
-		if item.Pages != nil && trimmedPageRange != "" {
-			opts.Pages = slices.Clone(item.Pages)
-			opts.PageRange = item.PageRange
-		} else if item.Pages != nil {
-			opts.Pages = slices.Clone(item.Pages)
-			opts.PageRange = ""
-		} else if trimmedPageRange != "" {
-			opts.PageRange = item.PageRange
-			opts.Pages = nil
-		}
-		if item.SkipUnchanged {
-			opts.SkipUnchanged = true
-		}
-		if item.Strict {
-			opts.Strict = true
-		}
-		if item.FallbackRasterDPI != 0 {
-			opts.FallbackRasterDPI = item.FallbackRasterDPI
-		}
-		if item.Credentials != nil {
-			cred := *item.Credentials
-			cred.Password = slices.Clone(cred.Password)
-			cred.Certificate = slices.Clone(cred.Certificate)
-			opts.Credentials = &cred
-			opts.PasswordUTF8 = item.PasswordUTF8
-		} else if item.PasswordUTF8 {
-			opts.PasswordUTF8 = true
-		}
-		if item.Pool != nil {
-			opts.Pool = item.Pool
-		}
-		if item.Compression != (CompressionOptions{}) {
-			opts.Compression = item.Compression
-		}
-		if item.Compatibility != (CompatibilityOptions{}) {
-			opts.Compatibility = item.Compatibility
-		}
-		if item.FontMode != FontKeep {
-			opts.FontMode = item.FontMode
-		} else if item.OutputFormat != "" && opts.FontMode != FontKeep {
-			target := strings.ToLower(strings.TrimSpace(item.OutputFormat))
-			if target != FormatOFD {
-				opts.FontMode = FontKeep
-			}
-		}
-		if item.Backends != nil {
-			opts.Backends = item.Backends
-		}
-		if len(item.ReaderOptions) > 0 {
-			opts.ReaderOptions = append(opts.ReaderOptions, item.ReaderOptions...)
-		}
-		if len(item.RendererOptions) > 0 {
-			opts.RendererOptions = append(opts.RendererOptions, item.RendererOptions...)
-		}
-		if item.ResolveFile != nil {
-			opts.ResolveFile = item.ResolveFile
-		}
-		if item.ResolveReference != nil {
-			opts.ResolveReference = item.ResolveReference
-		}
-		if item.OnProgress != nil {
-			opts.OnProgress = item.OnProgress
-		}
-		if item.PageOutput != nil {
-			opts.PageOutput = item.PageOutput
-		}
-	}
-	var sharedRenderOpts []RendererOption
-	if len(fontDirs) > 0 {
-		sharedRenderOpts = append(sharedRenderOpts, WithFontDirs(slices.Clone(fontDirs)...))
-	}
-	if len(fontFS) > 0 {
-		sharedRenderOpts = append(sharedRenderOpts, WithFontFS(slices.Clone(fontFS)...))
-	}
-	if len(sharedRenderOpts) > 0 {
-		opts.RendererOptions = append(sharedRenderOpts, opts.RendererOptions...)
-	}
-	return opts
 }

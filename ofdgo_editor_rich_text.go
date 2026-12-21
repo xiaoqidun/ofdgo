@@ -1564,13 +1564,6 @@ func (e *Editor) updateRichTextTagCache(ctx context.Context, tagPath string, tag
 	e.source.richTextTagKnown = true
 }
 
-// appendRichTextAggregateMetadata 将单条富文本语义追加到统一内部富文本标引文件，避免碎片XML
-// 入参: page 页面索引, id 对象标识, payload 元数据JSON
-// 返回: error 编码或提交错误
-func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []byte) error {
-	return e.appendRichTextAggregateMetadataBatch(context.Background(), []richTextMetadataItem{{page: page, id: id, payload: payload}})
-}
-
 // appendRichTextAggregateMetadataBatch 将多条富文本语义一次性追加到统一内部富文本标引文件
 // 入参: ctx 取消Context, items 待写入的富文本标引条目
 // 返回: error 编码或提交错误

@@ -559,13 +559,6 @@ func objectClippedByBoundary(object GraphicObject, matrix Matrix, renderer *Rend
 	return intrinsic, needsClipContainer
 }
 
-// tightTransformedBounds 计算对象在matrix变换后的紧致外接框，防止连续自由旋转导致Boundary指数膨胀
-// 入参: object 原对象, before 原边界, beforeCTM 原CTM, matrix 父坐标系变换, intrinsic 对象自身CTM前的局部外接框
-// 返回: Box 紧致变换后外接框
-func tightTransformedBounds(object GraphicObject, before Box, beforeCTM Matrix, matrix Matrix, intrinsic Box) Box {
-	return tightTransformedBoundsResolved(object, before, beforeCTM, matrix, intrinsic, false, false)
-}
-
 // tightTransformedBoundsResolved 计算对象变换后的紧致外接框，支持跳过已判定的路径重算并在已裁切时直接回退整框
 // 入参: object 原对象, before 原边界, beforeCTM 原CTM, matrix 父坐标系变换, intrinsic 对象自身CTM前的局部外接框, resolved 是否已完成局部外框判定, clipped 原Boundary是否已裁切对象
 // 返回: Box 紧致变换后外接框

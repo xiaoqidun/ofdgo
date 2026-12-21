@@ -279,6 +279,7 @@ type documentInfo struct {
 	VersionCount          int                 `json:"versionCount"`
 	Documents             []documentEntry     `json:"documents,omitempty"`
 	Encryption            encryptionInfo      `json:"encryption"`
+	Format                string              `json:"format,omitempty"`
 	Version               string              `json:"version"`
 	DocType               string              `json:"docType"`
 	PageCount             int                 `json:"pageCount"`
@@ -615,10 +616,12 @@ type pageTextRun struct {
 	Spans []ofdgo.TextSpan `json:"spans"`
 }
 
-// exportOptions 保存单次导出解析出的扩展编码参数
+// exportOptions 保存单次导出解析出的扩展编码参数与输出口令配置
 type exportOptions struct {
-	jpegQuality int
-	maxSide     int
+	jpegQuality    int
+	maxSide        int
+	outputPassword []byte
+	keepPassword   bool
 }
 
 // pageBoxInfo 按页索引缓存真实区域，valid区分未读取与零值区域
@@ -876,6 +879,7 @@ type businessEngine struct {
 	source            *pendingSource
 	sourceFont        platformValue
 	sourceWarnings    []byte
+	sourcePassword    []byte
 	saveMu            sync.Mutex
 	saveSnapshot      *ofdgo.Editor
 	printDocument     *ofdgo.PrintDocument
@@ -1208,6 +1212,13 @@ func exportFormat(value string) (ofdgo.OutputFormat, bool) {
 	return ofdgo.OutputFormat{}, false
 }
 
+// isOOXFormat 判断格式标识是否为OOXML文档格式
+// 入参: format 文档格式标识
+// 返回: bool 是否为Office格式
+func isOOXFormat(format string) bool {
+	return format == ofdgo.FormatDOCX || format == ofdgo.FormatXLSX || format == ofdgo.FormatPPTX
+}
+
 // securityTime 格式化已提供的安全证据时间，零值不展示
 // 入参: value 时间
 // 返回: string 标准时间文本
@@ -1399,6 +1410,12 @@ func failureResult(err error) apiResult {
 		result.Code, result.Error = "documentPending", "文档尚未准备完成"
 	case errors.Is(err, ofdgo.ErrPDFPassword):
 		result.Code, result.Error = "pdfPassword", "PDF密码缺失或错误"
+	case errors.Is(err, ofdgo.ErrOOXPassword):
+		if errors.Is(err, ofdgo.ErrInvalidCredentials) {
+			result.Code, result.Error = "invalidCredentials", "Office密码错误"
+		} else {
+			result.Code, result.Error = "credentialsRequired", "Office文档已加密"
+		}
 	case errors.Is(err, ofdgo.ErrCredentialsRequired):
 		result.Code, result.Error = "credentialsRequired", "文档已加密"
 	case errors.Is(err, ofdgo.ErrInvalidCredentials):
@@ -3998,6 +4015,9 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 	if !ok {
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
+	if isOOXFormat(format.Value) {
+		return format, s.exportOOX(format.Value, opts, writer, index)
+	}
 	page, err := s.pageContent(index)
 	if err != nil {
 		return ofdgo.OutputFormat{}, err
@@ -4042,7 +4062,7 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 	return format, renderer.RenderToContext(s.outputContext(), page, writer, format.Value)
 }
 
-// exportDocument 导出文档为PDF、TXT、逐页打包ZIP、XPS或OXPS，复用渲染器指针并恢复临时参数
+// exportDocument 导出文档为PDF、TXT、逐页打包ZIP、XPS、OXPS、DOCX、XLSX或PPTX，复用渲染器指针并恢复临时参数
 // 入参: value 导出格式, dpi 图片DPI, opts 扩展导出选项, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: ofdgo.OutputFormat 导出格式, error 错误信息
 func (s *session) exportDocument(value string, dpi float64, opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) (ofdgo.OutputFormat, error) {
@@ -4061,6 +4081,9 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	}
 	if format.Value == "xps" || format.Value == "oxps" {
 		return format, s.exportXPS(format.Value, runtime, writer, indices...)
+	}
+	if isOOXFormat(format.Value) {
+		return format, s.exportOOX(format.Value, opts, writer, indices...)
 	}
 	renderer := s.Renderer
 	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") && dpi != renderer.DPI() {
@@ -4163,6 +4186,30 @@ func (s *session) exportXPS(formatValue string, runtime *ofdgo.Runtime, writer i
 	return s.Renderer.RenderToMultiPageXPSContext(ctx, writer, indices...)
 }
 
+// exportOOX 导出文档或指定页面为DOCX、XLSX或PPTX，支持输出加密口令
+// 入参: formatValue 目标格式（docx、xlsx或pptx）, opts 扩展导出选项, writer 输出流, indices 零基页面索引，省略则全部
+// 返回: error 错误信息
+func (s *session) exportOOX(formatValue string, opts exportOptions, writer io.Writer, indices ...int) error {
+	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
+		return fmt.Errorf("ofd document is not opened")
+	}
+	if len(opts.outputPassword) > 0 {
+		s.Renderer.SetOutputPassword(opts.outputPassword)
+		defer s.Renderer.SetOutputPassword(nil)
+	}
+	ctx := s.outputContext()
+	switch formatValue {
+	case ofdgo.FormatDOCX:
+		return s.Renderer.RenderToMultiPageDOCXContext(ctx, writer, indices...)
+	case ofdgo.FormatXLSX:
+		return s.Renderer.RenderToMultiPageXLSXContext(ctx, writer, indices...)
+	case ofdgo.FormatPPTX:
+		return s.Renderer.RenderToMultiPagePPTXContext(ctx, writer, indices...)
+	default:
+		return fmt.Errorf("unsupported export format %s", formatValue)
+	}
+}
+
 // signatureSeamStamps 按视口页面边界与物理区域差值换算骑缝印章位置
 // 入参: indices 零基页码列表, box 视口基准下的右侧内缩、顶部偏移和完整印章尺寸
 // 返回: []ofdgo.SignatureStamp 骑缝印章位置列表, error 校验或读取错误
@@ -4255,6 +4302,7 @@ func (s *session) summary(indexes []int) documentInfo {
 	info := documentInfo{
 		DocumentIndex:  s.Reader.DocumentIndex(),
 		Encryption:     s.encryptionInfo(),
+		Format:         cmp.Or(s.sourceFormat, ofdgo.FormatOFD),
 		Version:        s.Reader.Version(),
 		DocType:        s.Reader.DocType(),
 		PageCount:      pageCount,
@@ -4580,40 +4628,6 @@ func (s *session) pageAnnotationPreviews(ctx context.Context, index int, page *o
 		annotations[i].Bounds, annotations[i].Contours = bounds, contours
 	}
 	return annotations, nil
-}
-
-// previewHooks 返回会话级别绑定的原生直通预览钩子配置
-// 返回: renderPreviewHooks 预览钩子配置
-func (s *session) previewHooks() renderPreviewHooks {
-	if s == nil {
-		return renderPreviewHooks{}
-	}
-	return renderPreviewHooks{
-		imageURLPrefix:    s.imageURLPrefix,
-		knownResource:     s.knownResource,
-		readOnlyResources: s.readOnlyResources,
-	}
-}
-
-// renderPage 按需生成预览及交互数据，复用渲染器指针并省略调用方已持有的资源字节
-// 入参: index 页面索引, backend 后端组合, dpi 光栅分辨率, raster 光栅显示, preview 仅预览, known 已持有资源, rasterFormat 光栅编码格式, jpegQuality JPEG编码质量
-// 返回: pageSVG 页面结果, error 渲染错误
-func (s *session) renderPage(index int, backend string, dpi float64, raster, preview bool, known map[string]bool, rasterFormat string, jpegQuality int) (pageSVG, error) {
-	page, err := s.renderPageWithOptions(index, backend, dpi, raster, preview, false, known, rasterFormat, jpegQuality)
-	if err != nil {
-		return pageSVG{}, err
-	}
-	if page.SVG == "" && len(page.SVGBytes) > 0 {
-		page.SVG = string(page.SVGBytes)
-	}
-	return page, nil
-}
-
-// renderPageWithOptions 按需生成预览及交互数据，支持首屏延迟文本提取、快速无损PNG档及单调光栅资源键
-// 入参: index 页面索引, backend 后端组合, dpi 光栅分辨率, raster 光栅显示, preview 仅预览, skipText 是否延迟文本提取, known 已持有资源, rasterFormat 光栅编码格式, jpegQuality JPEG编码质量
-// 返回: pageSVG 页面结果, error 渲染错误
-func (s *session) renderPageWithOptions(index int, backend string, dpi float64, raster, preview, skipText bool, known map[string]bool, rasterFormat string, jpegQuality int) (pageSVG, error) {
-	return s.renderPageWithHooks(index, backend, dpi, raster, preview, skipText, known, rasterFormat, jpegQuality, s.previewHooks())
 }
 
 // renderPageWithHooks 按需生成单次只读复用、纯矢量无use预览及原生直通零拷贝SVG页面结果
@@ -6954,8 +6968,20 @@ func (e *businessEngine) detectDocumentFormat(args []platformValue) (any, error)
 	return ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
 }
 
+// setSourcePassword 更新当前会话缓存的源文档解密口令并清零旧缓冲
+// 入参: password 新口令切片，空切片清除缓存
+func (e *businessEngine) setSourcePassword(password []byte) {
+	clear(e.sourcePassword)
+	if len(password) > 0 {
+		e.sourcePassword = slices.Clone(password)
+	} else {
+		e.sourcePassword = nil
+	}
+}
+
 // clearSource 释放当前标签的未完成外部文档转换和输入
 func (e *businessEngine) clearSource() {
+	e.setSourcePassword(nil)
 	e.sourceWarnings = nil
 	e.sourceFont = platformValue{}
 	if e.source == nil {
@@ -6998,7 +7024,7 @@ func (e *businessEngine) sourceContext(args []platformValue) (any, error) {
 	return hasPending, nil
 }
 
-// openSource 建立PDF、XPS或OpenXPS渐进索引，当前页转换由阅读请求触发
+// openSource 建立PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)渐进索引，当前页转换由阅读请求触发
 // 入参: args 输入、字体、密码、注解设置、字体目录、可选导入选项、进度及字体回调
 // 返回: any 文档索引, error 打开错误
 func (e *businessEngine) openSource(args []platformValue) (any, error) {
@@ -7017,39 +7043,51 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	pending := &pendingSource{lockCh: make(chan struct{}, 1), input: input, page: -1, progress: progressArg, font: fontArg, loadedFonts: make(map[string][]byte)}
 	keep := false
-	var password []byte
-	defer func() { clear(password) }()
 	defer func() {
 		if !keep {
 			input.Close()
-			if pending.importer != nil {
-				pending.importer.Close()
-			}
 		}
 	}()
 	fonts, err := e.fontsFromJS(args[1])
 	if err != nil {
 		return nil, err
 	}
-	if !isNilValue(args[2]) {
-		password, err = e.bytesFromJS(args[2])
-		if err != nil {
-			return nil, err
-		}
-	}
-	cancelSource := e.bindSourceOperation(pending)
-	defer cancelSource()
-	format, err := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
+	password, err := e.passwordBytesFromJS(args[2])
 	if err != nil {
 		return nil, err
 	}
+	defer func() { clear(password) }()
+	format, err := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
+	if err != nil && !errors.Is(err, ofdgo.ErrOOXPassword) {
+		return nil, err
+	}
+	summary, err := e.openExternalSource(input, format, fonts, password, args[3].Bool(), e.stringsFromJS(args[4]), optionsArg, progressArg, fontArg)
+	if err != nil {
+		return nil, err
+	}
+	keep = true
+	return summary, nil
+}
+
+// openExternalSource 使用已识别输入建立外部文档渐进导入会话与初始阅读快照，成功时接管input生命周期
+// 入参: input 调用方输入源, format 已识别源格式, fonts 附加字体列表, password 解密口令, renderAnnotations 是否渲染注解, fontNames 按需字体目录, optionsArg 可选导入配置, progressArg 进度回调, fontArg 字体加载回调
+// 返回: any 文档摘要, error 打开或导入错误
+func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, fonts []ofdgo.FontFile, password []byte, renderAnnotations bool, fontNames []string, optionsArg, progressArg, fontArg platformValue) (any, error) {
+	pending := &pendingSource{lockCh: make(chan struct{}, 1), input: input, page: -1, progress: progressArg, font: fontArg, loadedFonts: make(map[string][]byte)}
+	keep := false
+	defer func() {
+		if !keep && pending.importer != nil {
+			pending.importer.Close()
+		}
+	}()
+	cancelSource := e.bindSourceOperation(pending)
+	defer cancelSource()
 	sources := []fs.FS{ofdgo.NewFontFS(fonts)}
 	var lazyFontFS *ofdgo.FontFS
-	if names := e.stringsFromJS(args[4]); len(names) != 0 {
-		pending.fontNames = names
-		lazyFontFS = ofdgo.NewLazyFontFS(names, func(name string) ([]byte, error) {
+	if len(fontNames) != 0 {
+		pending.fontNames = fontNames
+		lazyFontFS = ofdgo.NewLazyFontFS(fontNames, func(name string) ([]byte, error) {
 			pending.loadedMu.Lock()
 			if cached, ok := pending.loadedFonts[name]; ok {
 				pending.loadedMu.Unlock()
@@ -7122,13 +7160,14 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	if importErr != nil {
 		return nil, importErr
 	}
-	if format == "pdf" && len(password) != 0 {
+	actualFormat := importer.InputFormat()
+	if (actualFormat == ofdgo.FormatPDF || isOOXFormat(actualFormat)) && len(password) != 0 {
 		if encErr := importer.SetEncryption(&ofdgo.EncryptionOptions{Password: password}); encErr != nil {
 			_ = importer.Close()
 			return nil, encErr
 		}
 	}
-	pending.format = importer.InputFormat()
+	pending.format = actualFormat
 	pending.importer = importer
 	reader, err := pending.importer.Reader(pending.operation, -1)
 	if err != nil {
@@ -7143,7 +7182,7 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	}
 	sessionOptions := openOptions{
 		Fonts:             fonts,
-		RenderAnnotations: args[3].Bool(),
+		RenderAnnotations: renderAnnotations,
 		RendererOptions:   sessionRendererOpts,
 	}
 	nextSession, err := newSession(reader, sessionOptions)
@@ -7157,6 +7196,9 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	_, _ = e.discardPrint(nil)
 	_ = e.closeCurrentEditor()
 	_ = e.currentSession.close()
+	if (actualFormat == ofdgo.FormatPDF || isOOXFormat(actualFormat)) && len(password) != 0 {
+		e.setSourcePassword(password)
+	}
 	pending.syncGen = 1
 	pending.navLoaded.Store(!importOpts.LazyNavigation)
 	nextSession.sourceSyncGen.Store(1)
@@ -7600,7 +7642,12 @@ func (e *businessEngine) bindSourceContext(pending *pendingSource, baseCtx conte
 		baseCtx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(baseCtx)
-	progress := e.editorOperationProgress(pending.progress)
+	var progress func(string, int, int) error
+	if pending.progress.Type() == platformTypeFunction {
+		progress = e.editorOperationProgress(pending.progress)
+	} else {
+		progress = func(string, int, int) error { return ctx.Err() }
+	}
 	operation := &outputContext{Context: ctx, cancel: cancel, checkpoint: func() error {
 		return progress(pending.stage, pending.completed, pending.total)
 	}}
@@ -7831,7 +7878,7 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	defer convertCtx.cancel()
 	options := ofdgo.ConvertOptions{
 		Runtime:         e.runtime,
-		OutputFormat:    settings.Get("format").String(),
+		OutputFormat:    strings.ToLower(strings.TrimSpace(settings.Get("format").String())),
 		PageRange:       optionalString(settings.Get("pages")),
 		Pool:            e.conversionPool,
 		SkipUnchanged:   true,
@@ -7900,6 +7947,17 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		defer clear(credentials.Password)
 		options.Credentials = &credentials
 		options.PasswordUTF8 = true
+	}
+	if value := settings.Get("keepPassword"); value.Type() == platformTypeBoolean {
+		options.KeepPassword = value.Bool()
+	}
+	if value := settings.Get("outputPassword"); !isNilValue(value) {
+		outPwd, err := e.passwordBytesFromJS(value)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(outPwd)
+		options.OutputPassword = outPwd
 	}
 	var format ofdgo.OutputFormat
 	for _, item := range ofdgo.OutputFormats() {
@@ -8048,16 +8106,28 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	if len(e.fontDirs) > 0 {
 		options.RendererOptions = append(options.RendererOptions, ofdgo.WithFontDirs(e.fontDirs...))
 	}
+	var credPassword []byte
 	if len(args) > 3 && !isNilValue(args[3]) {
 		credentials, err := e.credentialsFromJS(args[3])
 		if err != nil {
 			return nil, err
 		}
-		defer clear(credentials.Password)
+		credPassword = credentials.Password
+		defer clear(credPassword)
 		options.ReaderOptions = append(options.ReaderOptions, ofdgo.WithCredentials(credentials))
 	}
 	reader, err := ofdgo.NewReaderContext(e.operationContext(), input, options.ReaderOptions...)
 	if err != nil {
+		if !errors.Is(err, ofdgo.ErrCredentialsRequired) && !errors.Is(err, ofdgo.ErrInvalidCredentials) {
+			if format, detectErr := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(compat)); (detectErr == nil && isOOXFormat(format)) || errors.Is(detectErr, ofdgo.ErrOOXPassword) {
+				summary, openErr := e.openExternalSource(input, format, fonts, credPassword, renderAnnotations, nil, platformNull(), platformNull(), platformNull())
+				if openErr != nil {
+					return nil, openErr
+				}
+				keep = true
+				return summary, nil
+			}
+		}
 		return nil, err
 	}
 	nextSession, err := newSession(reader, options)
@@ -8075,6 +8145,9 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	if e.currentSession != nil {
 		_ = e.currentSession.close()
 		e.currentSession = nil
+	}
+	if nextSession.Reader.Encryption().Encrypted && len(credPassword) > 0 {
+		e.setSourcePassword(credPassword)
 	}
 	e.currentSession = nextSession
 	nextSession.input = input
@@ -10806,6 +10879,12 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		checkpointIndex = writerIndex + 2
 	}
 	var opts exportOptions
+	keepOutPassword := false
+	defer func() {
+		if !keepOutPassword {
+			clear(opts.outputPassword)
+		}
+	}()
 	var compression ofdgo.CompressionOptions
 	var transparent bool
 	var hasTransparent bool
@@ -10842,6 +10921,19 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 			}
 			hasMerge = true
 		}
+		if v := optionsArg.Get("keepPassword"); v.Type() == platformTypeBoolean {
+			opts.keepPassword = v.Bool()
+		}
+		if v := optionsArg.Get("outputPassword"); !isNilValue(v) {
+			outPwd, pwdErr := e.passwordBytesFromJS(v)
+			if pwdErr != nil {
+				return nil, 0, -1, exportOptions{}, nil, pwdErr
+			}
+			opts.outputPassword = outPwd
+		}
+	}
+	if len(opts.outputPassword) == 0 && opts.keepPassword && current.encryptionInfo().Encrypted && len(e.sourcePassword) > 0 {
+		opts.outputPassword = slices.Clone(e.sourcePassword)
 	}
 	renderer, _, err := current.rendererForBackend(backend)
 	if err != nil {
@@ -10884,7 +10976,10 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		boxCache:     current.boxCache,
 		editor:       current.editor,
 	}
+	outPwd := opts.outputPassword
+	keepOutPassword = true
 	cleanup := func() {
+		clear(outPwd)
 		restore()
 		if cancelOp != nil {
 			cancelOp()
@@ -11378,9 +11473,31 @@ func (e *businessEngine) credentialsFromJS(value platformValue) (ofdgo.Credentia
 		credentials.Certificate, credentials.Decrypter = certificate, decrypter
 		return credentials, nil
 	}
+	field := value.Get("password")
+	if field.Type() == platformTypeString {
+		credentials.Password = []byte(field.String())
+		return credentials, nil
+	}
 	var err error
-	credentials.Password, err = e.bytesFromJS(value.Get("password"))
+	credentials.Password, err = e.bytesFromJS(field)
 	return credentials, err
+}
+
+// passwordBytesFromJS 解析字节切片或UTF-8字符串形式的口令，空值返回nil
+// 入参: value 口令参数值
+// 返回: []byte 口令字节切片, error 参数错误
+func (e *businessEngine) passwordBytesFromJS(value platformValue) ([]byte, error) {
+	if isNilValue(value) {
+		return nil, nil
+	}
+	if value.Type() == platformTypeString {
+		s := value.String()
+		if s == "" {
+			return nil, nil
+		}
+		return []byte(s), nil
+	}
+	return e.bytesFromJS(value)
 }
 
 // securityFilesFromJS 读取会话内的本机证据文件
@@ -12106,14 +12223,22 @@ func (e *businessEngine) importDocumentsFromInput(args []platformValue) (any, er
 // 返回: ofdgo.ConvertOptions 转换配置, func() 凭据清理函数, error 参数错误
 func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, settings platformValue) (ofdgo.ConvertOptions, func(), error) {
 	var password []byte
-	cleanup := func() { clear(password) }
+	var outputPassword []byte
+	cleanup := func() {
+		clear(password)
+		clear(outputPassword)
+	}
 	opts := base
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
+	if len(base.OutputPassword) > 0 {
+		outputPassword = slices.Clone(base.OutputPassword)
+		opts.OutputPassword = outputPassword
+	}
 	if isNilValue(settings) || settings.Type() != platformTypeObject {
 		return opts, cleanup, nil
 	}
 	if v := optionalString(settings.Get("format")); v != "" {
-		opts.OutputFormat = v
+		opts.OutputFormat = strings.ToLower(strings.TrimSpace(v))
 	}
 	if v := optionalString(settings.Get("inputFormat")); v != "" {
 		opts.InputFormat = v
@@ -12180,6 +12305,18 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 		opts.Credentials = &credentials
 		opts.PasswordUTF8 = true
 	}
+	if v := settings.Get("keepPassword"); v.Type() == platformTypeBoolean {
+		opts.KeepPassword = v.Bool()
+	}
+	if v := settings.Get("outputPassword"); !isNilValue(v) {
+		outPwd, err := e.passwordBytesFromJS(v)
+		if err != nil {
+			return opts, cleanup, err
+		}
+		clear(outputPassword)
+		outputPassword = outPwd
+		opts.OutputPassword = outputPassword
+	}
 	return opts, cleanup, nil
 }
 
@@ -12243,6 +12380,7 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		}
 	}()
 	findFormat := func(value string) (ofdgo.OutputFormat, error) {
+		value = strings.ToLower(strings.TrimSpace(value))
 		for _, f := range ofdgo.OutputFormats() {
 			if f.Value == value {
 				return f, nil
@@ -12273,7 +12411,7 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			itemOpts = parsed
 		}
 		if fmtOverride := optionalString(entry.Get("format")); fmtOverride != "" {
-			itemOpts.OutputFormat = fmtOverride
+			itemOpts.OutputFormat = strings.ToLower(strings.TrimSpace(fmtOverride))
 		}
 		if pagesVal := entry.Get("pages"); pagesVal.Type() == platformTypeString {
 			itemOpts.PageRange = strings.TrimSpace(pagesVal.String())
@@ -12352,7 +12490,11 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			"report": platformParseJSON(reportData),
 		}
 		if res.Err != nil {
-			entry["error"] = res.Err.Error()
+			failure := failureResult(res.Err)
+			entry["error"] = failure.Error
+			if failure.Code != "" {
+				entry["code"] = failure.Code
+			}
 		} else {
 			out := outputs[i]
 			entry["mime"] = out.format.MIME
@@ -12399,6 +12541,11 @@ func (e *businessEngine) setEncryption(args []platformValue) (any, error) {
 	}
 	if err := e.currentEditor.SetEncryption(options); err != nil {
 		return nil, err
+	}
+	if options != nil && len(options.Password) > 0 {
+		e.setSourcePassword(options.Password)
+	} else {
+		e.setSourcePassword(nil)
 	}
 	return e.editorSummary(), nil
 }

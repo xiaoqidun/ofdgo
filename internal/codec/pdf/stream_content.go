@@ -1529,13 +1529,6 @@ func normalizeDashPhaseInto(dst []float64, dashPhase float64, dashArray []float6
 	return dashPhase, arr
 }
 
-// normalizePDFDash 按完整周期归约PDF虚线数组与相位，并在4位小数格式化全零时退化为实线
-// 入参: dashPhase 虚线相位, dashArray 虚线数组
-// 返回: float64 归约后的相位, []float64 有效非全零虚线数组
-func normalizePDFDash(dashPhase float64, dashArray []float64) (float64, []float64) {
-	return normalizePDFDashInto(nil, dashPhase, dashArray)
-}
-
 // normalizePDFDashInto 复用调用方缓冲归约PDF虚线数组与相位，全零时退化为实线
 // 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
 // 返回: float64 归约后的相位, []float64 有效非全零虚线数组

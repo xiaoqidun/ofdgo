@@ -1699,29 +1699,6 @@ func (p *PrintDocument) renderPrintSVGWith(ctx context.Context, worker *Renderer
 	return out.Flush()
 }
 
-// renderPrintImage 借用并发渲染器将指定打印纸面渲染为白底栅格图像
-// 入参: ctx 输出Context, index 零基纸面索引, dpi 输出分辨率
-// 返回: image.Image 白底纸面图像, error 渲染或取消错误
-func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi float64) (image.Image, error) {
-	if p == nil {
-		return nil, fmt.Errorf("missing print document")
-	}
-	worker, release, err := p.acquireWorker(ctx)
-	if err != nil {
-		return nil, err
-	}
-	reusable := false
-	defer func() {
-		release(reusable)
-	}()
-	img, err := p.renderPrintImageWith(ctx, worker, index, dpi)
-	if err != nil {
-		return nil, err
-	}
-	reusable = true
-	return img, nil
-}
-
 // renderPrintImageWith 使用独立渲染器仅保留当前纸面及单个源页图像，不积累整份文档像素
 // 入参: ctx 输出Context, worker 独立渲染器, index 零基纸面索引, dpi 输出分辨率
 // 返回: image.Image 白底纸面图像, error 渲染或取消错误

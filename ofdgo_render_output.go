@@ -136,19 +136,6 @@ type pdfDeferredPage struct {
 	dict  pdfgo.Dictionary
 }
 
-// textExportJob 描述多页TXT环形槽并行提取任务
-type textExportJob struct {
-	pos   int
-	index int
-}
-
-// textExportResult 保存单页文本提取结果或错误
-type textExportResult struct {
-	index int
-	text  *PageText
-	err   error
-}
-
 // withBatchRasterExport 附加多页批量光栅导出上下文标记
 // 入参: ctx 基础Context
 // 返回: context.Context 携带批导出标记的Context
@@ -234,13 +221,6 @@ func rendererUsesDefaultBackends(b RenderBackends) bool {
 		(b.SVG == nil || sameBackend(b.SVG, def.SVG)) &&
 		(b.PDF == nil || sameBackend(b.PDF, def.PDF)) &&
 		(b.XPS == nil || sameBackend(b.XPS, def.XPS))
-}
-
-// planRasterParallelWorkers 根据内存预算规划多页光栅并发数与单页内部编码核数
-// 入参: ctx 取消Context, r 渲染器, doc 文档定义, indices 导出页索引, totalWorkers 可用总核数, pool 共享转换调度器
-// 返回: int 页面并发数, int 单页内部并发核数
-func planRasterParallelWorkers(ctx context.Context, r *Renderer, doc *Document, indices []int, totalWorkers int, pool *ConversionPool) (int, int) {
-	return planRasterParallelWorkersMode(ctx, r, doc, indices, totalWorkers, pool, false)
 }
 
 // planRasterParallelWorkersMode 根据内存预算与是否条带流式PNG规划多页光栅并发数与单页内部编码核数
@@ -2337,6 +2317,48 @@ func (r *Renderer) RenderToMultiPageOpenXPS(writer io.Writer, indices ...int) er
 // 返回: error 导出或取消错误
 func (r *Renderer) RenderToMultiPageOpenXPSContext(ctx context.Context, writer io.Writer, indices ...int) error {
 	return r.renderMultiPageXPSContext(ctx, "oxps", writer, indices...)
+}
+
+// RenderToMultiPagePPTX 将文档页面导出为多页可编辑PPTX演示文稿
+// 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 错误信息
+func (r *Renderer) RenderToMultiPagePPTX(writer io.Writer, indices ...int) error {
+	return r.RenderToMultiPagePPTXContext(context.Background(), writer, indices...)
+}
+
+// RenderToMultiPagePPTXContext 按取消Context将文档页面导出为多页可编辑PPTX演示文稿
+// 入参: ctx 取消Context，nil使用后台Context, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToMultiPagePPTXContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	return r.renderMultiPagePPTXContext(ctx, writer, indices...)
+}
+
+// RenderToMultiPageXLSX 将文档页面导出为结构化XLSX工作簿
+// 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 错误信息
+func (r *Renderer) RenderToMultiPageXLSX(writer io.Writer, indices ...int) error {
+	return r.RenderToMultiPageXLSXContext(context.Background(), writer, indices...)
+}
+
+// RenderToMultiPageXLSXContext 按取消Context将文档页面导出为结构化XLSX工作簿
+// 入参: ctx 取消Context，nil使用后台Context, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToMultiPageXLSXContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	return r.renderMultiPageXLSXContext(ctx, writer, indices...)
+}
+
+// RenderToMultiPageDOCX 将文档页面导出为自然流式可编辑DOCX文档
+// 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 错误信息
+func (r *Renderer) RenderToMultiPageDOCX(writer io.Writer, indices ...int) error {
+	return r.RenderToMultiPageDOCXContext(context.Background(), writer, indices...)
+}
+
+// RenderToMultiPageDOCXContext 按取消Context将文档页面导出为自然流式可编辑DOCX文档
+// 入参: ctx 取消Context，nil使用后台Context, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToMultiPageDOCXContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	return r.renderMultiPageDOCXContext(ctx, writer, indices...)
 }
 
 // RenderPagesToXPS 按指定顺序将已解析页面列表导出为XPS 1.0文档

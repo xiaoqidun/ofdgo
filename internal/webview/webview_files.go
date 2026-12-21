@@ -149,13 +149,6 @@ func newFileStore() (*fileStore, error) {
 	return &fileStore{entries: make(map[string]*fileEntry), fontFiles: make(map[string]fontFileMeta), pathIndex: make(map[string]string), children: make(map[string]map[string]struct{}), holders: make(map[string]*fileHolder), writers: make(map[string]*fileWriter), temporary: dir, lockFile: lock, cleanupCancel: cleanupCancel, cleanupDone: cleanupDone}, nil
 }
 
-// dirLatestModTime 递归统计目录自身及全部子项的最新修改时间
-// 入参: root 目标目录路径
-// 返回: time.Time 最新修改时间, error 遍历或读取元信息错误
-func dirLatestModTime(root string) (time.Time, error) {
-	return dirLatestModTimeContext(context.Background(), root)
-}
-
 // dirLatestModTimeContext 递归统计目录自身及全部子项的最新修改时间并响应Context取消
 // 入参: ctx 取消Context, root 目标目录路径
 // 返回: time.Time 最新修改时间, error 遍历或取消错误
@@ -178,12 +171,6 @@ func dirLatestModTimeContext(ctx context.Context, root string) (time.Time, error
 		return nil
 	})
 	return latest, err
-}
-
-// cleanupStaleTempDirs 清理临时根目录下超过保留期且无存活进程占用的旧ofdgo-webview临时目录
-// 入参: root 临时根目录, currentDir 当前进程临时目录, now 当前时间, maxAge 过期时长阈值
-func cleanupStaleTempDirs(root, currentDir string, now time.Time, maxAge time.Duration) {
-	cleanupStaleTempDirsContext(context.Background(), root, currentDir, now, maxAge)
 }
 
 // cleanupStaleTempDirsContext 清理临时根目录下超过保留期且无存活进程占用的旧ofdgo-webview临时目录并响应取消

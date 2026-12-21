@@ -785,23 +785,6 @@ func (c *renderCache[K, V]) removeLocal(entry *renderCacheEntry[K, V]) *cacheNod
 	return nil
 }
 
-// delete 从本地缓存删除指定键并归还全局字节预算
-// 入参: key 缓存键
-func (c *renderCache[K, V]) delete(key K) {
-	if c == nil {
-		return
-	}
-	var detached *cacheNode
-	c.mu.Lock()
-	if entry := c.entries[key]; entry != nil {
-		detached = c.removeLocal(entry)
-	}
-	c.mu.Unlock()
-	if c.runtime != nil && detached != nil {
-		c.runtime.detachNodes([]*cacheNode{detached})
-	}
-}
-
 // clear 释放已有缓存条目并归还共享预算，不取消正在加载的任务
 func (c *renderCache[K, V]) clear() {
 	if c == nil {

@@ -449,13 +449,6 @@ func (f *Outliner) GlyphWarning(id uint16) error {
 	return f.warnings[id]
 }
 
-// glyph 解码简单或复合字形并执行对应字节码，不改写字体资源
-// 入参: id 字形编号, walk 复合字形展开状态, depth 当前嵌套深度
-// 返回: ttGlyph 字形轮廓, error 字形错误
-func (f *Outliner) glyph(id uint16, walk *ttCompositeWalk, depth int) (ttGlyph, error) {
-	return f.glyphInto(id, walk, depth, nil)
-}
-
 // glyphInto 解码简单或复合字形并执行对应字节码，顶层简单字形直接复用池化切片缓冲
 // 入参: id 字形编号, walk 复合字形展开状态, depth 当前嵌套深度, scratch 可选复用缓冲
 // 返回: ttGlyph 字形轮廓, error 字形错误

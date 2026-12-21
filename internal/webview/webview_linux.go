@@ -31,29 +31,6 @@ func instanceDirectory(path string) (string, error) {
 	return filepath.EvalSymlinks(path)
 }
 
-// systemFontDirs 返回Linux系统及当前用户常用字体目录列表
-// 返回: []string 字体目录列表
-func systemFontDirs() []string {
-	home, _ := os.UserHomeDir()
-	dirs := []string{"/usr/share/fonts", "/usr/local/share/fonts"}
-	if home != "" {
-		dirs = append(dirs, filepath.Join(home, ".fonts"))
-	}
-	dataHome := os.Getenv("XDG_DATA_HOME")
-	if dataHome == "" && home != "" {
-		dataHome = filepath.Join(home, ".local", "share")
-	}
-	if dataHome != "" {
-		dirs = append(dirs, filepath.Join(dataHome, "fonts"))
-	}
-	for _, dir := range filepath.SplitList(os.Getenv("XDG_DATA_DIRS")) {
-		if dir != "" {
-			dirs = append(dirs, filepath.Join(dir, "fonts"))
-		}
-	}
-	return dirs
-}
-
 // conversionMemory 预留系统内存后返回可用于新增转换的额度
 // 返回: int64 可用字节数，查询失败时暂停扩容
 func conversionMemory() int64 {

@@ -976,19 +976,6 @@ func geometryPathToGfxPath(geometry GeometryBackend, path GeometryPath) (gfxgo.P
 	return built, nil
 }
 
-// rasterSegmentsToGfxPath 将光栅路径段切片转换为gfxgo.Path
-// 入参: segments 光栅路径段
-// 返回: gfxgo.Path 不可变路径, error 未知指令错误
-func rasterSegmentsToGfxPath(segments []RasterSegment) (gfxgo.Path, error) {
-	if len(segments) == 0 {
-		return gfxgo.Path{}, nil
-	}
-	b := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
-	built, err := buildRasterSegmentsToGfxPath(b, segments)
-	gfxPathBuilderPool.Put(b)
-	return built, err
-}
-
 // buildRasterSegmentsToGfxPath 复用PathBuilder将光栅路径段切片零分配构造成不可变gfxgo.Path
 // 入参: b 复用路径构造器, segments 光栅路径段
 // 返回: gfxgo.Path 不可变路径, error 未知指令错误

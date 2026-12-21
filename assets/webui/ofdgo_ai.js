@@ -186,7 +186,7 @@ const AI_PROMPTS = {
 			"用简洁中文回复最终结果，不使用表情符号。",
 		];
 		const lines = [
-			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏与编辑当前OFD/PDF/XPS文档，每次编辑实时生效且可撤销。",
+			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏与编辑当前OFD/PDF/XPS/DOCX/XLSX/PPTX文档，每次编辑实时生效且可撤销。",
 			"原则：",
 			...rules.map((r, i) => `${i + 1}.${r}`),
 		];

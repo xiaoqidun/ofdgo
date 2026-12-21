@@ -134,12 +134,6 @@ type pdfSharedImageCache struct {
 	compUsed    int
 }
 
-// newPDFSharedImageCache 创建采用默认32MiB预算的跨工作协程有界LRU图像编码缓存
-// 返回: *pdfSharedImageCache 并发安全的图像编码缓存
-func newPDFSharedImageCache() *pdfSharedImageCache {
-	return newPDFSharedImageCacheWithRuntime(nil)
-}
-
 // newPDFSharedImageCacheWithRuntime 创建接入Runtime内存预算的跨工作协程有界LRU图像编码缓存
 // 入参: rt 共享运行时策略，可为nil
 // 返回: *pdfSharedImageCache 并发安全的图像编码缓存

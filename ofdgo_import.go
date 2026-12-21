@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -33,8 +34,8 @@ type Diagnostic struct {
 }
 
 // ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩、延后导航与进度回调
-// InputFormat为空时自动识别输入格式（pdf、xps或oxps）；DocumentIndex与ExtractDocument用于多文档包的目标文档选择
-// Password与PasswordUTF8用于受保护PDF解密；ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
+// InputFormat为空时自动识别输入格式（pdf、xps、oxps、docx、xlsx或pptx）；DocumentIndex与ExtractDocument用于多文档包的目标文档选择
+// Password与PasswordUTF8用于受保护PDF及Office文档解密；ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
 // Strict为true时严格遵循标准并禁用非无损回退；为false时执行可恢复兼容并记录诊断警告
 // FallbackRasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // LazyNavigation为true时PDF打开阶段跳过大纲、附件与文档打开动作解析，于EnsureNavigation、Step或Finish时补齐
@@ -124,7 +125,7 @@ type importMetaSnapshot struct {
 	needsReset    atomic.Bool
 }
 
-// Importer 统一按页渐进导入PDF、XPS或OpenXPS文档，采用读写分离与无锁元信息快照支持无阻塞查询及前台抢占，输入源由调用方持有至Close
+// Importer 统一按页渐进导入PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)文档，采用读写分离与无锁元信息快照支持无阻塞查询及前台抢占，输入源由调用方持有至Close
 // 页面阅读快照独立于后续转换，Finish完成全部页面与全局结构后交付独立编辑文档
 // 转换失败后可用Reset重建，输入及回调在会话存续期间须保持有效
 type Importer struct {
@@ -204,7 +205,7 @@ func newImporter(session importSession) *Importer {
 	return imp
 }
 
-// NewImporter 建立PDF、XPS或OpenXPS渐进导入会话与页面索引，不提前转换页面图元
+// NewImporter 建立PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)渐进导入会话与页面索引，不提前转换页面图元
 // InputFormat为空时自动识别源格式；输入源由调用方持有至Close
 // 入参: ctx 取消Context, input 调用方持有的输入源, options 导入选项
 // 返回: *Importer 渐进导入会话, error 读取或格式错误
@@ -219,10 +220,15 @@ func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Imp
 		return nil, err
 	}
 	format := strings.ToLower(strings.TrimSpace(options.InputFormat))
+	encryptedOOX := false
 	if format == "" {
 		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
 		var err error
 		format, err = detectFormatContext(ctx, probeInput, CompatibilityOptions{})
+		if errors.Is(err, ErrOOXPassword) {
+			encryptedOOX = true
+			err = nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -230,8 +236,8 @@ func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Imp
 	if format == "openxps" {
 		format = FormatOXPS
 	}
-	switch format {
-	case FormatPDF:
+	switch {
+	case format == FormatPDF:
 		if options.DocumentIndex != 0 {
 			return nil, fmt.Errorf("PDF input does not support document index")
 		}
@@ -240,8 +246,17 @@ func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Imp
 			return nil, err
 		}
 		return newImporter(session), nil
-	case FormatXPS, FormatOXPS:
+	case format == FormatXPS || format == FormatOXPS:
 		session, err := newXPSImport(ctx, input, options)
+		if err != nil {
+			return nil, err
+		}
+		return newImporter(session), nil
+	case format == FormatDOCX || format == FormatXLSX || format == FormatPPTX || encryptedOOX:
+		if options.DocumentIndex != 0 {
+			return nil, fmt.Errorf("Office input does not support document index")
+		}
+		session, err := newOOXImport(ctx, input, options)
 		if err != nil {
 			return nil, err
 		}
@@ -251,7 +266,7 @@ func NewImporter(ctx context.Context, input *Input, options ImportOptions) (*Imp
 	}
 }
 
-// Import 将PDF、XPS或OpenXPS文档转换为独立OFD编辑文档，失败时不返回部分结果
+// Import 将PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)文档转换为独立OFD编辑文档，失败时不返回部分结果
 // 返回的编辑文档独立于输入源，函数返回后可关闭输入源
 // 入参: ctx 取消Context, input 输入源, options 导入选项
 // 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 导入错误
@@ -264,7 +279,7 @@ func Import(ctx context.Context, input *Input, options ImportOptions) (*Editor, 
 	return pending.Finish(ctx)
 }
 
-// InputFormat 返回检测到的源文档格式标识（pdf、xps或oxps）
+// InputFormat 返回检测到的源文档格式标识（pdf、xps、oxps、docx、xlsx或pptx）
 // 返回: string 格式标识
 func (m *Importer) InputFormat() string {
 	if m == nil {

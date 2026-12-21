@@ -978,13 +978,6 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 	})
 }
 
-// promoteStaticTemplateEdges 将多页首尾重复的静态页眉页脚与背景前景对象提升为标准OFD模板页
-// 入参: ctx 取消Context, boundIDs 绑定逻辑结构树的对象标识集合
-// 返回: error 模板编码或注册错误
-func (e *Editor) promoteStaticTemplateEdges(ctx context.Context, boundIDs map[string]bool) error {
-	return e.promoteStaticTemplateEdgesWithBackup(ctx, boundIDs, nil)
-}
-
 // promoteStaticTemplateEdgesWithBackup 提升多页首尾重复静态对象为OFD模板页，并在修改页面前按页触发写时复制回调
 // 入参: ctx 取消Context, boundIDs 绑定逻辑结构树的对象标识集合, onModify 首次修改页面前的回调，可为nil
 // 返回: error 模板编码或注册错误

@@ -231,14 +231,6 @@ func readType2Private(data []byte, values []float64, font *type2Font) (cffDict, 
 	return private, nil
 }
 
-// normalizeType2ProgramsMatrix 规范化字形指令并按需变换轮廓与字宽
-// 入参: data CFF字体数据, matrix 设计坐标变换，nil时保留原坐标
-// 返回: [][]byte 字形程序, bool 是否变更, error 错误信息
-func normalizeType2ProgramsMatrix(data []byte, matrix *[6]float64) ([][]byte, bool, error) {
-	chars, _, _, changed, err := normalizeType2ProgramsMatrixWithWidths(data, matrix)
-	return chars, changed, err
-}
-
 // normalizeType2ProgramsMatrixWithWidths 单遍规范化字形指令并同步采集每个字形的精确设计宽度
 // 入参: data CFF字体数据, matrix 设计坐标变换，nil时保留原坐标
 // 返回: [][]byte 字形程序, []float64 精确字宽切片(不可用时为nil), *type2Font 已解析执行资源, bool 是否变更, error 错误信息

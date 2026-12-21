@@ -26,8 +26,7 @@ import (
 
 // 图像直接采样视图格式常量
 const (
-	pdfImageSampleNone uint8 = iota
-	pdfImageSampleRGBA8
+	pdfImageSampleRGBA8 uint8 = iota + 1
 	pdfImageSampleGray8
 	pdfImageSampleCMYK8
 	pdfImageSampleRGBA16
@@ -1801,32 +1800,6 @@ func (c *pdfCompositor) storeMask32Const(mask *pdfgo.SoftMask, val float32) ([]f
 	}
 	c.masks32State[mask] = pdfMask32Entry{constVal: val, isConst: true}
 	return nil, val, true, nil
-}
-
-// storeMask32Data 校验蒙版切片是否退化为常量并缓存至当前合成器，常量时立即释放切片
-// 入参: mask 软蒙版指针, result 单精度蒙版切片
-// 返回: []float32 蒙版切片或nil, float32 常量值, bool 是否常量, error nil
-func (c *pdfCompositor) storeMask32Data(mask *pdfgo.SoftMask, result []float32) ([]float32, float32, bool, error) {
-	if len(result) == 0 {
-		return c.storeMask32Const(mask, 0)
-	}
-	first := result[0]
-	allSame := true
-	for i := 1; i < len(result); i++ {
-		if result[i] != first {
-			allSame = false
-			break
-		}
-	}
-	if allSame {
-		c.releaseMasks32(result)
-		return c.storeMask32Const(mask, first)
-	}
-	if c.masks32State == nil {
-		c.masks32State = map[*pdfgo.SoftMask]pdfMask32Entry{}
-	}
-	c.masks32State[mask] = pdfMask32Entry{data: result}
-	return result, 0, false, nil
 }
 
 // fillMask32Outside 将蒙版结果中位于dirty矩形之外的像素批量填充为常量oobVal

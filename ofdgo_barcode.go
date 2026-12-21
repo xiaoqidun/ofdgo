@@ -43,7 +43,6 @@ const (
 	pdf417LatchText          = 900
 	pdf417LatchByte          = 901
 	pdf417LatchNumeric       = 902
-	pdf417ShiftByte          = 913
 	pdf417LatchByte6         = 924
 	barcodeMaxDimension      = 1e6
 	qrMaxContentLen          = 7089

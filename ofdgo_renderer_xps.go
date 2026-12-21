@@ -273,14 +273,6 @@ func xpsRawXMLActionFlags(raw []byte, checkTplAct, checkTplGoto, checkCompAct, c
 	return hasActions, hasGoto
 }
 
-// xpsRawXMLMayHaveActions 检测原始XML字节是否可能包含动作、组合图元或模板引用
-// 入参: raw 原始XML字节, checkTemplate 是否检查模板引用, checkComposite 是否检查文档级复合图元引用
-// 返回: bool 可能存在动作时为真
-func xpsRawXMLMayHaveActions(raw []byte, checkTemplate, checkComposite bool) bool {
-	hasActions, _ := xpsRawXMLActionFlags(raw, checkTemplate, checkTemplate, checkComposite, checkComposite)
-	return hasActions
-}
-
 // newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
 // 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
 // 返回: *xpsStreamSession 初始化后的写出会话

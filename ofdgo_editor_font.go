@@ -85,28 +85,24 @@ type editorSourceFontTask struct {
 
 // editorSourceFontIndex 缓存源文档级字体声明索引与自定义标引安全脏标记，避免每次注册字体全量重扫
 type editorSourceFontIndex struct {
-	source                  *editorSource
-	reader                  *Reader
-	docIndex                int
-	epoch                   uint64
-	filesLen                int
-	scan                    *editorFontDocument
-	protectedFiles          map[string]bool
-	versionProtected        map[string]bool
-	otherDocFiles           map[string]bool
-	docResFiles             map[string]bool
-	locCount                map[string]int
-	sortedIDs               []string
-	registeredIDs           map[string]bool
-	registeredCount         int
-	hasCustomTags           bool
-	nonTagUnsafe            bool
-	customTagsDirty         bool
-	customTagsFontSafeKnown bool
-	customTagsFontSafe      bool
-	customTagsResSafeKnown  bool
-	customTagsResSafe       bool
-	customTagFiles          map[string]bool
+	source           *editorSource
+	reader           *Reader
+	docIndex         int
+	epoch            uint64
+	filesLen         int
+	scan             *editorFontDocument
+	protectedFiles   map[string]bool
+	versionProtected map[string]bool
+	otherDocFiles    map[string]bool
+	docResFiles      map[string]bool
+	locCount         map[string]int
+	sortedIDs        []string
+	registeredIDs    map[string]bool
+	registeredCount  int
+	hasCustomTags    bool
+	nonTagUnsafe     bool
+	customTagsDirty  bool
+	customTagFiles   map[string]bool
 }
 
 // editorMemoryFontCollector 无闭包递归遍历无外部原文的内存图元树并收集字体用字
@@ -930,8 +926,6 @@ func (e *Editor) invalidateSourceFontCache(customTagsOnly bool) {
 	if customTagsOnly && e.sourceFontIndex != nil {
 		e.sourceFontIndex.epoch = e.sourceEpoch
 		e.sourceFontIndex.customTagsDirty = true
-		e.sourceFontIndex.customTagsFontSafeKnown = false
-		e.sourceFontIndex.customTagsResSafeKnown = false
 		return
 	}
 	e.sourceFontIndex = nil
@@ -976,66 +970,6 @@ func (e *Editor) syncSourceFontIndexAfterCommit(before, after *editorSource, rea
 	}
 }
 
-// customTagsFontSafeCached 返回当前源文档自定义标引的字体安全状态并按脏标记缓存结果
-// 入参: ctx 取消Context
-// 返回: bool 自定义标引是否可排除字体引用, error 读取或取消错误
-func (e *Editor) customTagsFontSafeCached(ctx context.Context) (bool, error) {
-	if e.source == nil || e.source.reader == nil {
-		return true, ctx.Err()
-	}
-	idx := e.sourceFontIndex
-	reader := e.source.reader
-	if idx != nil && idx.source == e.source && idx.reader == reader && idx.docIndex == reader.DocumentIndex() && idx.epoch == e.sourceEpoch && idx.filesLen == len(reader.files) && !idx.customTagsDirty && idx.customTagsFontSafeKnown {
-		return idx.customTagsFontSafe, ctx.Err()
-	}
-	safe, tagFiles, err := richTextTagsFontSafeTracked(ctx, reader, reader.DocumentIndex())
-	if err != nil {
-		return false, err
-	}
-	if idx != nil && idx.source == e.source && idx.reader == reader && idx.docIndex == reader.DocumentIndex() && idx.epoch == e.sourceEpoch && idx.filesLen == len(reader.files) {
-		idx.customTagsFontSafe = safe
-		idx.customTagsFontSafeKnown = true
-		idx.customTagsDirty = false
-		idx.customTagFiles = tagFiles
-		if idx.scan != nil {
-			idx.scan.customTagsSafe = safe
-			idx.scan.customTagFiles = tagFiles
-			idx.scan.unsafe = idx.nonTagUnsafe || (idx.hasCustomTags && !safe)
-		}
-	}
-	return safe, nil
-}
-
-// customTagsResourceSafeCached 返回当前源文档自定义标引的资源安全状态并按脏标记缓存结果
-// 入参: ctx 取消Context
-// 返回: bool 自定义标引是否满足资源引用完整性, error 读取或取消错误
-func (e *Editor) customTagsResourceSafeCached(ctx context.Context) (bool, error) {
-	if e.source == nil || e.source.reader == nil {
-		return true, ctx.Err()
-	}
-	idx := e.sourceFontIndex
-	reader := e.source.reader
-	if idx != nil && idx.source == e.source && idx.reader == reader && idx.docIndex == reader.DocumentIndex() && idx.epoch == e.sourceEpoch && idx.filesLen == len(reader.files) && !idx.customTagsDirty && idx.customTagsResSafeKnown {
-		return idx.customTagsResSafe, ctx.Err()
-	}
-	safe, tagFiles, err := customTagsResourceSafeTracked(ctx, reader, reader.DocumentIndex())
-	if err != nil {
-		return false, err
-	}
-	if idx != nil && idx.source == e.source && idx.reader == reader && idx.docIndex == reader.DocumentIndex() && idx.epoch == e.sourceEpoch && idx.filesLen == len(reader.files) {
-		idx.customTagsResSafe = safe
-		idx.customTagsResSafeKnown = true
-		if len(tagFiles) != 0 {
-			if idx.customTagFiles == nil {
-				idx.customTagFiles = tagFiles
-			} else {
-				maps.Copy(idx.customTagFiles, tagFiles)
-			}
-		}
-	}
-	return safe, nil
-}
-
 // sourceFontScanIndex 获取或增量刷新源文档字体声明索引，仅在标引脏时重验自定义标引
 // 入参: ctx 取消Context
 // 返回: *editorSourceFontIndex 源字体声明索引, bool 是否构建成功
@@ -1051,9 +985,6 @@ func (e *Editor) sourceFontScanIndex(ctx context.Context) (*editorSourceFontInde
 					return nil, false
 				}
 				idx.hasCustomTags = e.source.document.CustomTags.Path != "" || len(e.source.document.CustomTags.CustomTag) != 0 || idx.hasCustomTags
-				idx.customTagsFontSafe = safe
-				idx.customTagsFontSafeKnown = true
-				idx.customTagsResSafeKnown = false
 				idx.customTagFiles = tagFiles
 				idx.scan.customTagsSafe = safe
 				idx.scan.customTagFiles = tagFiles
@@ -1111,24 +1042,22 @@ func (e *Editor) sourceFontScanIndex(ctx context.Context) (*editorSourceFontInde
 	}
 	sortedIDs := slices.Sorted(maps.Keys(scan.fonts))
 	idx := &editorSourceFontIndex{
-		source:                  e.source,
-		reader:                  reader,
-		docIndex:                docIndex,
-		epoch:                   e.sourceEpoch,
-		filesLen:                filesLen,
-		scan:                    scan,
-		protectedFiles:          protectedFiles,
-		versionProtected:        versionProtected,
-		otherDocFiles:           otherDocFiles,
-		docResFiles:             docResFiles,
-		locCount:                locCount,
-		sortedIDs:               sortedIDs,
-		registeredIDs:           make(map[string]bool, len(e.resources)),
-		hasCustomTags:           scan.hasCustomTags,
-		nonTagUnsafe:            scan.nonTagUnsafe,
-		customTagsFontSafeKnown: scan.hasCustomTags,
-		customTagsFontSafe:      scan.customTagsSafe,
-		customTagFiles:          scan.customTagFiles,
+		source:           e.source,
+		reader:           reader,
+		docIndex:         docIndex,
+		epoch:            e.sourceEpoch,
+		filesLen:         filesLen,
+		scan:             scan,
+		protectedFiles:   protectedFiles,
+		versionProtected: versionProtected,
+		otherDocFiles:    otherDocFiles,
+		docResFiles:      docResFiles,
+		locCount:         locCount,
+		sortedIDs:        sortedIDs,
+		registeredIDs:    make(map[string]bool, len(e.resources)),
+		hasCustomTags:    scan.hasCustomTags,
+		nonTagUnsafe:     scan.nonTagUnsafe,
+		customTagFiles:   scan.customTagFiles,
 	}
 	for _, resource := range e.resources {
 		if resource.font != nil {
@@ -2374,24 +2303,6 @@ func (c *editorMemoryFontCollector) collectColor(color *FillColor) error {
 		}
 	}
 	return nil
-}
-
-// collectMemoryObjectFontUsage 直接递归遍历无外部原文的自产图元树收集字体用字，消除逐图元XML序列化与解析
-// 入参: ctx 取消Context, object 图形对象, used 新增字体用字表, mapped 显式字形映射标记
-// 返回: bool 是否包含外部复合资源引用, error 取消错误
-func (e *Editor) collectMemoryObjectFontUsage(ctx context.Context, object GraphicObject, used map[string]*editorFontUsage, mapped map[string]bool) (bool, error) {
-	collector := editorMemoryFontCollector{editor: e, ctx: ctx, used: used, mapped: mapped}
-	if err := collector.collectObject(object); err != nil {
-		return false, err
-	}
-	return collector.hasResourceRef, nil
-}
-
-// collectTextFontUsage 收集文字图元的字符与显式字形编号，支持索引编码及逗号或空白分隔字形列表，异常时放弃该字体裁剪
-// 入参: ctx 取消Context, obj 文字对象, used 新增字体用字表, mapped 显式字形映射标记
-// 返回: error 取消错误
-func (e *Editor) collectTextFontUsage(ctx context.Context, obj TextObject, used map[string]*editorFontUsage, mapped map[string]bool) error {
-	return e.collectTextFontUsagePtr(ctx, &obj, used, mapped)
 }
 
 // collectTextFontUsagePtr 按指针零拷贝收集文字图元的字符与显式字形编号，异常时放弃该字体裁剪

@@ -1308,7 +1308,7 @@ func scrubNativeSecretBytes(value any) {
 	case []byte:
 		clear(v)
 	case map[string]any:
-		for _, field := range []string{"password", "key", "keyPassword"} {
+		for _, field := range []string{"password", "key", "keyPassword", "outputPassword"} {
 			if raw, ok := v[field].([]byte); ok {
 				clear(raw)
 			}
@@ -1350,11 +1350,18 @@ func scrubNativeCallSecrets(name string, args []any) {
 			if items, ok := args[0].([]any); ok {
 				for _, raw := range items {
 					if m, ok := raw.(map[string]any); ok {
+						scrubNativeSecretBytes(m)
 						if opts, exists := m["options"]; exists {
 							scrubNativeSecretBytes(opts)
 						}
 					}
 				}
+			}
+		}
+	case "ofdgoExportDocument", "ofdgoExportPage":
+		for _, arg := range args {
+			if m, ok := arg.(map[string]any); ok {
+				scrubNativeSecretBytes(m)
 			}
 		}
 	case "ofdgoSetEncryption":
@@ -3140,13 +3147,6 @@ func (e *NativeEngine) syncEditorPreviewPage(ctx context.Context, sess *session,
 	return op.ensureEditorPreviewPage(ctx, pageIndex)
 }
 
-// ensurePageSyncedBeforeSlot 在不占用渲染或文字槽位的前提下以前台优先级完成渐进导入页对转换同步及懒编辑页物化
-// 入参: ctx 取消Context, pageIndex 零基页面索引, emit 进度回调
-// 返回: error 转换、同步或取消错误
-func (e *NativeEngine) ensurePageSyncedBeforeSlot(ctx context.Context, pageIndex int, emit func(any)) error {
-	return e.ensurePageSyncedBeforeSlotWithPriority(ctx, pageIndex, emit, true)
-}
-
 // ensurePageSyncedBeforeSlotWithPriority 在不占用渲染或文字槽位的前提下按指定优先级完成渐进导入页对转换同步及懒编辑页物化
 // 入参: ctx 取消Context, pageIndex 零基页面索引, emit 进度回调, foreground 是否为主视口高优请求
 // 返回: error 转换、同步或取消错误
@@ -4550,10 +4550,13 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.detailsUnchanged = current.detailsUnchanged
 		worker.baseRevision = current.baseRevision
 	}
+	sourcePassword := slices.Clone(e.sourcePassword)
+	defer clear(sourcePassword)
 	operation := &businessEngine{
 		runtime:         e.runtime,
 		currentSession:  worker,
 		currentEditor:   e.currentEditor,
+		sourcePassword:  sourcePassword,
 		printDocument:   e.printDocument,
 		pendingImport:   e.pendingImport,
 		copiedObjects:   e.copiedObjects,
@@ -4750,6 +4753,7 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 	current := e.currentSession
 	editor := e.currentEditor
 	compat := e.compatibility
+	sourcePassword := slices.Clone(e.sourcePassword)
 	syncGen := current.sourceSyncGen.Load()
 	needEditorReader := name == "ofdgoExportVersion" && editor != nil
 	var reused *session
@@ -4762,6 +4766,7 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 	taskID, bgErr := e.beginBgTask(ctx, current)
 	e.stateMu.RUnlock()
 	if bgErr != nil {
+		clear(sourcePassword)
 		if needEditorReader {
 			e.endReadTask(readID, current, nil, false)
 		}
@@ -4776,12 +4781,13 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 		reader, readErr := e.snapshotVersionReader(ctx, current, editor)
 		e.endReadTask(readID, current, nil, false)
 		if readErr != nil {
+			clear(sourcePassword)
 			e.endBgTask(taskID, current, nil, false, true)
 			return true, nativeFailure(readErr)
 		}
 		versionWorker = &session{Reader: reader, ctx: ctx}
 	}
-	return true, e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, direct)
+	return true, e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, sourcePassword, direct)
 }
 
 // tryDispatchConcurrentRead 尝试在无全局写门控下分派只读并发查询，不满足条件时交回串行路径
@@ -5438,9 +5444,10 @@ func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, ar
 }
 
 // runConcurrentExport 在已登记的独立只读工作会话上并发执行导出，避免长耗时导出阻塞翻页
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, versionWorker 版本导出独立会话, syncGen 同步代数, taskID 任务编号, canRetain 结束后是否可归还空闲池, compat 兼容选项, direct 是否启用零反射直通
+// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, versionWorker 版本导出独立会话, syncGen 同步代数, taskID 任务编号, canRetain 结束后是否可归还空闲池, compat 兼容选项, sourcePassword 源口令副本, direct 是否启用零反射直通
 // 返回: map[string]any 导出结果
-func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, args []any, emit func(any), current, reused, versionWorker *session, syncGen, taskID uint64, canRetain bool, compat ofdgo.CompatibilityOptions, direct bool) map[string]any {
+func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, args []any, emit func(any), current, reused, versionWorker *session, syncGen, taskID uint64, canRetain bool, compat ofdgo.CompatibilityOptions, sourcePassword []byte, direct bool) map[string]any {
+	defer clear(sourcePassword)
 	var worker *session
 	retain := false
 	workerCtx, workerCancel := context.WithCancel(ctx)
@@ -5471,6 +5478,7 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 	operation := &businessEngine{
 		runtime:        e.runtime,
 		currentSession: worker,
+		sourcePassword: sourcePassword,
 		ctx:            workerCtx,
 		resolveInput:   e.resolveInput,
 		conversionPool: e.conversionPool,
@@ -6194,8 +6202,9 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		archive := options.Get("archive")
 		c.archive = archive.Type() == platformTypeBoolean && archive.Bool()
 		c.base = nativeOutputBase(options.Get("base"))
+		formatName := strings.ToLower(strings.TrimSpace(options.Get("format").String()))
 		for _, f := range ofdgo.OutputFormats() {
-			if f.Value == options.Get("format").String() {
+			if f.Value == formatName {
 				c.mime = f.MIME
 				c.extension, c.paged = f.Extension, f.Paged
 			}

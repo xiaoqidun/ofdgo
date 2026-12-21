@@ -111,6 +111,7 @@ type Renderer struct {
 	trGlyphBuf            []textGlyph
 	directGlyphBuf        []gfxgo.GlyphItem
 	directOutlineFuncs    map[directGlyphOutlineCacheKey]gfxgo.GlyphOutlineFunc
+	outputPassword        []byte
 }
 
 // directGlyphOutlineCacheKey 按字体标识与粗体状态缓存直录字形轮廓回调闭包
@@ -659,6 +660,20 @@ func (r *Renderer) SetSVGPathMerge(options SVGPathMergeOptions) {
 	}
 }
 
+// SetOutputPassword 设置支持加密导出格式的输出口令，传空切片清除口令
+// 入参: password 导出加密口令字节切片
+func (r *Renderer) SetOutputPassword(password []byte) {
+	if r == nil {
+		return
+	}
+	clear(r.outputPassword)
+	if len(password) > 0 {
+		r.outputPassword = slices.Clone(password)
+	} else {
+		r.outputPassword = nil
+	}
+}
+
 // InheritCache 跨快照继承源渲染器的线程安全内容派生缓存，不共享依赖旧包路径或非线程安全缓冲的状态
 // sameFonts为true时沿用字体准备缓存，外部字体源与后端配置一致时同步复用只读字体索引与度量
 // 继承过程须与src串行，完成后两个实例可安全并发渲染
@@ -793,6 +808,8 @@ func (r *Renderer) Close() error {
 	}
 	r.renderRGBA = nil
 	r.pngEncoder = nil
+	clear(r.outputPassword)
+	r.outputPassword = nil
 	if !r.ownsReader {
 		return nil
 	}

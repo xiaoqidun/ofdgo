@@ -671,11 +671,6 @@ func bytesToJS(data []byte) js.Value {
 	return value
 }
 
-// platformValueOf 转换浏览器参数
-// 入参: v Go值
-// 返回: platformValue 浏览器参数值
-func platformValueOf(v any) platformValue { return js.ValueOf(v) }
-
 // platformNull 返回空参数
 // 返回: platformValue 空参数值
 func platformNull() platformValue { return js.Null() }
@@ -775,19 +770,6 @@ func encodeNoEscapeWASMJSONTo(buf *bytes.Buffer, value any) ([]byte, error) {
 		raw = raw[:len(raw)-1]
 	}
 	return raw, nil
-}
-
-// marshalNoEscapeWASMJSON 以无HTML转义方式编码WASM页面帧元数据，复用池化缓冲减少临时内存开销
-// 入参: value 待编码元数据对象
-// 返回: []byte 紧凑JSON字节, error 编码错误
-func marshalNoEscapeWASMJSON(value any) ([]byte, error) {
-	buf := acquireWASMJSONBuf()
-	defer releaseWASMJSONBuf(buf)
-	raw, err := encodeNoEscapeWASMJSONTo(buf, value)
-	if err != nil {
-		return nil, err
-	}
-	return bytes.Clone(raw), nil
 }
 
 // wasmJSONSegmentBytes 将页面文本、注解、对象或链接字段转换为可直接写入帧尾部的原始UTF-8 JSON字节

@@ -2805,30 +2805,6 @@ func (v *editorValidation) validateTrustedImageObject(obj *ImageObject) error {
 	return v.validateTrustedClips(obj.Clips)
 }
 
-// appendValidatedTextObject 为内部受信任导入器零拷贝校验并追加单个文字对象
-// 入参: ctx 取消Context, page 目标页面索引, obj 拥有所有权的文字对象
-// 返回: string 分配的对象标识, error 校验或取消错误
-func (e *Editor) appendValidatedTextObject(ctx context.Context, page int, obj *TextObject) (string, error) {
-	val := &editorValidation{Editor: e}
-	items := []GraphicObject{{Type: "TextObject", TextObject: obj}}
-	if err := val.appendValidatedObjects(ctx, page, items, false, nil); err != nil {
-		return "", err
-	}
-	return obj.ID, nil
-}
-
-// appendValidatedPathObject 为内部受信任导入器零拷贝校验并追加单个路径对象
-// 入参: ctx 取消Context, page 目标页面索引, obj 拥有所有权的路径对象
-// 返回: string 分配的对象标识, error 校验或取消错误
-func (e *Editor) appendValidatedPathObject(ctx context.Context, page int, obj *PathObject) (string, error) {
-	val := &editorValidation{Editor: e}
-	items := []GraphicObject{{Type: "PathObject", PathObject: obj}}
-	if err := val.appendValidatedObjects(ctx, page, items, false, nil); err != nil {
-		return "", err
-	}
-	return obj.ID, nil
-}
-
 // appendValidatedObjects 为内部受信任导入器零拷贝批量校验、赋ID并挂入页面图层，同步维护预收集字体用字
 // 入参: ctx 取消Context, page 目标页面索引, objects 拥有所有权的图元列表, trackFontUsage 是否已完整收集本页字体用字, fontUsage 可选页级预收集字体用字
 // 返回: error 校验或取消错误

@@ -40,12 +40,6 @@ type textGlyph struct {
 	GlyphID int
 }
 
-// textGlyphTransform 字符到字形变换
-type textGlyphTransform struct {
-	CodeCount int
-	Glyphs    []textGlyph
-}
-
 // textGlyphTransformEntry 按字符位置排序的字形变换项
 type textGlyphTransformEntry struct {
 	CodePosition int

@@ -2687,24 +2687,6 @@ func appendCompactList(dst []byte, value string) ([]byte, bool) {
 	return dst, true
 }
 
-// ofdCompactList 将空格分隔的毫米数值序列量化至至多6位小数并去尾零，含非数字字段时原样保留
-// 入参: value 坐标或矩形文本
-// 返回: string 紧凑文本
-func ofdCompactList(value string) string {
-	if value == "" || isCompactNumberList(value) {
-		return value
-	}
-	var stack [128]byte
-	out, ok := appendCompactList(stack[:0], value)
-	if !ok {
-		return value
-	}
-	if len(out) == 0 {
-		return ""
-	}
-	return string(out)
-}
-
 // appendCompactCTM 将紧凑变换矩阵零分配追加至dst，返回是否保留输出以及是否有效6参数矩阵
 // 入参: dst 目标切片, value 变换矩阵文本, omitIdentity 是否省略单位矩阵
 // 返回: []byte 追加后切片, bool 是否为合法6参数矩阵, bool 是否应省略单位阵
@@ -2746,27 +2728,6 @@ func appendCompactCTM(dst []byte, value string, omitIdentity bool) ([]byte, bool
 		}
 	}
 	return dst, true, false
-}
-
-// ofdCompactCTM 按需省略单位变换矩阵，平移分量量化至至多6位小数并保留线性缩放分量精度
-// 入参: value 变换矩阵文本, omitIdentity 是否省略单位矩阵（ImageObject必须保留单位阵以区分自动撑满边界）
-// 返回: string 紧凑变换矩阵
-func ofdCompactCTM(value string, omitIdentity bool) string {
-	if compact, omit := isCompactCTMString(value, omitIdentity); compact {
-		if omit {
-			return ""
-		}
-		return value
-	}
-	var stack [128]byte
-	out, valid, omit := appendCompactCTM(stack[:0], value, omitIdentity)
-	if !valid {
-		return value
-	}
-	if omit {
-		return ""
-	}
-	return string(out)
 }
 
 // appendCompactDelta 零分配将DeltaX或DeltaY量化并执行GB/T 33190标准g N V游程压缩后追加至dst
@@ -2900,21 +2861,6 @@ func isCompactDeltaFast(value string) bool {
 		}
 	}
 	return true
-}
-
-// ofdCompactDelta 按1纳米精度量化DeltaX或DeltaY并启用GB/T 33190标准g N V游程压缩
-// 入参: value 原始位移数组文本
-// 返回: string 紧凑位移数组文本
-func ofdCompactDelta(value string) string {
-	if value == "" || isCompactDeltaFast(value) {
-		return value
-	}
-	var stack [256]byte
-	out, ok := appendCompactDelta(stack[:0], value)
-	if !ok {
-		return value
-	}
-	return string(out)
 }
 
 // writeEscapedTextCode 仅对首尾及连续空格转义为&#x20;，单个中间空格保持原字符
@@ -4447,35 +4393,11 @@ func (a *ofdAttrs) number(name string, value float64) {
 	}
 }
 
-// compactNumber 添加量化至至多6位小数的非零毫米数值属性
-// 入参: name 属性名, value 毫米数值
-func (a *ofdAttrs) compactNumber(name string, value float64) {
-	if value != 0 {
-		a.add(name, ofdCompactNumber(value))
-	}
-}
-
 // flag 添加显式布尔属性
 // 入参: name 属性名, value 布尔值
 func (a *ofdAttrs) flag(name string, value *bool) {
 	if value != nil {
 		a.add(name, strconv.FormatBool(*value))
-	}
-}
-
-// flagDefault 省略等于GB/T 33190规范默认值的布尔属性
-// 入参: name 属性名, value 布尔值, def 标准默认值
-func (a *ofdAttrs) flagDefault(name string, value *bool, def bool) {
-	if value != nil && *value != def {
-		a.add(name, strconv.FormatBool(*value))
-	}
-}
-
-// alpha 添加显式透明度
-// 入参: value 透明度
-func (a *ofdAttrs) alpha(value *int) {
-	if value != nil {
-		a.add("Alpha", strconv.Itoa(*value))
 	}
 }
 

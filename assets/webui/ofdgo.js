@@ -67,9 +67,18 @@ const SAVE_DOCUMENT_FORMATS = [
 	{ value: "pdf", label: "PDF", extension: "pdf", mime: "application/pdf" },
 	{ value: "xps", label: "XPS", extension: "xps", mime: "application/vnd.ms-xpsdocument" },
 	{ value: "oxps", label: "OXPS", extension: "oxps", mime: "application/oxps" },
+	{ value: "docx", label: "DOCX", extension: "docx", mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+	{ value: "xlsx", label: "XLSX", extension: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+	{ value: "pptx", label: "PPTX", extension: "pptx", mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation" },
 ];
+const DOCUMENT_TYPE_LABELS = { ofd: "OFD", pdf: "PDF", xps: "XPS", oxps: "OXPS", docx: "DOCX", xlsx: "XLSX", pptx: "PPTX" };
+const EXTERNAL_SOURCE_FORMATS = new Set(["pdf", "xps", "oxps", "docx", "xlsx", "pptx"]);
+const PASSWORD_ONLY_ERROR_CODES = new Set(["pdfPassword"]);
+const CREDENTIAL_ERROR_CODES = new Set(["credentialsRequired", "invalidCredentials", "pdfPassword"]);
+const SINGLE_FILE_EXPORT_FORMATS = new Set(["pdf", "txt", "xps", "oxps", "docx", "xlsx", "pptx"]);
+const OOX_EXPORT_FORMATS = new Set(["docx", "xlsx", "pptx"]);
 const STATUS = {
-	ready: "选择 OFD、PDF、XPS 文件",
+	ready: "选择 OFD、PDF、XPS、DOCX、XLSX、PPTX 文件",
 	opening: "正在打开文档",
 	engine: "正在准备引擎",
 	recovering: "正在恢复引擎",
@@ -9871,7 +9880,7 @@ async function openOFDFile() {
 	}
 	if (!nativeHost && window.showOpenFilePicker) {
 		try {
-			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"]}}]});
+			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS、DOCX、XLSX、PPTX", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"], "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"]}}]});
 			if (fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
 				fontManager.queryLocal().catch(() => {});
 			}
@@ -10394,7 +10403,7 @@ async function boot() {
 			updateControls();
 			updateLocalFontButton();
 			if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq && !bootTab.state.doc && !bootTab.opening) {
-				setEmpty("选择 OFD、PDF、XPS 文件");
+				setEmpty(STATUS.ready);
 				setStatus(STATUS.ready);
 				setBusy(false, "", 0, "", bootTab);
 			}
@@ -10416,7 +10425,7 @@ async function boot() {
 		updateControls();
 		updateLocalFontButton();
 		if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq && !bootTab.state.doc && !bootTab.opening) {
-			setEmpty("选择 OFD、PDF、XPS 文件");
+			setEmpty(STATUS.ready);
 			setStatus(fontsRestored ? STATUS.ready : "字体读取失败");
 			setBusy(false, "", 0, "", bootTab);
 		}
@@ -11109,7 +11118,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	if (!remote && !isDocumentFile(file)) {
 		el.ofdInput.value = "";
 		await releaseNative([file, handle]);
-		showError(new Error("选择 OFD、PDF、XPS 文件"), !state.doc);
+		showError(new Error(STATUS.ready), !state.doc);
 		return;
 	}
 	const previous = documentTab();
@@ -11161,16 +11170,27 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		const source = downloaded ? downloaded.file : file;
 		const quickFormat = await quickDetectPDFFormat(source);
 		if (!current()) return;
-		const format = quickFormat || await callTabWASM(tab, "ofdgoDetectFormat", source);
+		let format = quickFormat;
+		let encryptedOffice = false;
+		if (!format) {
+			try {
+				format = await callTabWASM(tab, "ofdgoDetectFormat", source);
+			} catch (detectErr) {
+				if (detectErr?.code === "credentialsRequired") encryptedOffice = true;
+				else throw detectErr;
+			}
+		}
 		if (!current()) return;
 		const rawBytes = await documentBytes(source);
 		const bytes = !nativeHost && ArrayBuffer.isView(rawBytes) ? new Blob([rawBytes]) : rawBytes;
 		tab.state.ofdBytes = bytes;
 		tab.state.sourceFile = !nativeHost && bytes instanceof File ? bytes : null;
 		tab.state.sourceHandle = !nativeHost && !remote && handle ? handle : null;
-		const external = ["pdf", "xps", "oxps"].includes(format);
-		tab.state.sourceFormat = external ? format : "";
-		const name = (downloaded ? downloaded.name : file.name) || `ofdgo.${format}`;
+		const external = encryptedOffice || EXTERNAL_SOURCE_FORMATS.has(format);
+		const name = (downloaded ? downloaded.name : file.name) || (format ? `ofdgo.${format}` : "ofdgo.ofd");
+		if (downloaded?.name) tab.state.fileName = name;
+		const sourceFormat = encryptedOffice ? (name.match(/\.(docx|xlsx|pptx)$/i)?.[1]?.toLowerCase() || "") : format;
+		tab.state.sourceFormat = external ? sourceFormat : "";
 		let convertedDoc;
 		if (!current()) {
 			return;
@@ -11197,11 +11217,12 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		if (!current()) return;
 		const doc = convertedDoc || await openWithCredentials(await fontManager.sessionFiles(false, false), tab.state.openSeq, bytes, false, false, tab);
 		if (!current()) return;
+		if (external && doc?.format && doc.format !== "ofd") tab.state.sourceFormat = String(doc.format).toLowerCase();
 		tab.state.saveHandle = format === "ofd" && !remote ? handle || null : null;
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
 		tab.state.conversionWarnings = [];
-		tab.state.fileName = (name || "未命名.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
-		if (remote && !/\.ofd$/i.test(tab.state.fileName)) tab.state.fileName += ".ofd";
+		const openedName = (downloaded ? downloaded.name : file.name) || `ofdgo.${tab.state.sourceFormat || format || "ofd"}`;
+		tab.state.fileName = /\.ofd$/i.test(openedName) ? openedName : `${openedName}.ofd`;
 		tab.state.doc = doc;
 		tab.state.pageIndex = remote?.pageIndex || 0;
 		tab.initialLoad = true;
@@ -11250,7 +11271,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 }
 
 function isDocumentFile(file) {
-	return /\.(ofd|pdf|xps|oxps)$/i.test(file.name || "");
+	return /\.(ofd|pdf|xps|oxps|docx|xlsx|pptx)$/i.test(file.name || "");
 }
 
 async function openSelectedFonts(event) {
@@ -12110,20 +12131,20 @@ function finishCredentials(credentials) {
 	complete();
 }
 
-function prepareCredentialsDialog(request, code, pdf, fileName, type) {
+function prepareCredentialsDialog(request, code, passwordOnly, fileName, type) {
 	credentialRequest = request;
 	el.credentialsFileRow.hidden = !fileName;
 	el.credentialsFile.textContent = fileName;
 	el.credentialsFile.title = fileName;
-	el.credentialsTypeRow.hidden = pdf;
-	el.credentialsUserRow.hidden = pdf;
-	el.credentialsType.value = pdf ? "password" : type || "password";
+	el.credentialsTypeRow.hidden = passwordOnly;
+	el.credentialsUserRow.hidden = passwordOnly;
+	el.credentialsType.value = passwordOnly ? "password" : type || "password";
 	el.credentialsUser.value = "";
 	updateCredentialsType();
 	el.credentialsStatus.textContent = code === "invalidCredentials" ? "解锁失败，请重试" : "";
 }
 
-async function requestCredentials(code, openSeq, pdf = false, tab = documentTab(), fileName = tab.state?.fileName || "") {
+async function requestCredentials(code, openSeq, passwordOnly = false, tab = documentTab(), fileName = tab.state?.fileName || "") {
 	let resolveRequest;
 	const promise = new Promise(resolve => { resolveRequest = resolve; });
 	const request = { resolve: resolveRequest, openSeq, tab };
@@ -12137,7 +12158,7 @@ async function requestCredentials(code, openSeq, pdf = false, tab = documentTab(
 		}
 	}
 	const setup = () => {
-		prepareCredentialsDialog(request, code, pdf, fileName, tab.credentialType);
+		prepareCredentialsDialog(request, code, passwordOnly, fileName, tab.credentialType);
 		el.progressPanel.hidden = true;
 	};
 	documentDialogs.openFor(tab, el.credentialsPanel, setup);
@@ -12145,7 +12166,7 @@ async function requestCredentials(code, openSeq, pdf = false, tab = documentTab(
 	return promise;
 }
 
-async function requestBatchCredentials(code, pdf = false, fileName = "") {
+async function requestBatchCredentials(code, passwordOnly = false, fileName = "") {
 	while (!batch.canceled) {
 		if (workspace.batchCredentials || credentialRequest || el.credentialsPanel.open || documentDialogs.current()?.stack.includes(el.credentialsPanel)) {
 			await new Promise(resolve => credentialWaiters.push(resolve));
@@ -12154,7 +12175,7 @@ async function requestBatchCredentials(code, pdf = false, fileName = "") {
 		return new Promise(resolve => {
 			const request = { resolve, batch: true };
 			workspace.batchCredentials = request;
-			prepareCredentialsDialog(request, code, pdf, fileName, batch.credentialType);
+			prepareCredentialsDialog(request, code, passwordOnly, fileName, batch.credentialType);
 			documentDialogs.showApplication(el.credentialsPanel, { allowStacked: true });
 			(el.credentialsType.value === "certificate" ? el.credentialsCertificate : el.credentialsPassword).focus();
 		});
@@ -12193,13 +12214,14 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 				return result;
 			} catch (err) {
 				if (!current()) break;
-				const pdfPassword = err.code === "pdfPassword";
-				if (!(external ? pdfPassword : ["credentialsRequired", "invalidCredentials", "pdfPassword"].includes(err.code))) throw err;
-				const code = pdfPassword ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
+				if (!CREDENTIAL_ERROR_CODES.has(err.code)) throw err;
+				const passwordOnlyCode = PASSWORD_ONLY_ERROR_CODES.has(err.code);
+				const passwordOnly = external || passwordOnlyCode || /\.(pdf|docx|xlsx|pptx)$/i.test(fileName);
+				const code = passwordOnlyCode ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
 				credentials?.password.fill(0);
 				credentials?.key?.fill(0);
 				credentials?.keyPassword?.fill(0);
-				credentials = await requestCredentials(code, openSeq, pdfPassword, tab, fileName);
+				credentials = await requestCredentials(code, openSeq, passwordOnly, tab, fileName);
 				if (!credentials || !current()) {
 					const canceled = new Error("打开已取消");
 					canceled.name = "AbortError";
@@ -12737,6 +12759,7 @@ function completeSource(tab, force = false) {
 			}
 			state.conversionWarnings = JSON.parse(result.warnings || "null") || [];
 			if (!state.editorInfo && result.doc) {
+				if (result.doc.format && result.doc.format !== "ofd") state.sourceFormat = String(result.doc.format).toLowerCase();
 				const normalized = normalizeDocument(result.doc);
 				if (normalized && !normalized.pages && state.doc?.pages) delete normalized.pages;
 				Object.assign(state.doc, normalized);
@@ -16201,7 +16224,7 @@ function addBatchFiles(files) {
 	let added = false;
 	const discarded = [];
 	for (const file of files) {
-		if (!/\.(ofd|pdf|xps|oxps)$/i.test(file.name)) {
+		if (!isDocumentFile(file)) {
 			rejected = true;
 			discarded.push(file);
 			continue;
@@ -16210,7 +16233,7 @@ function addBatchFiles(files) {
 		added = true;
 	}
 	if (discarded.length) releaseNative(discarded);
-	if (rejected) batchElements.Status.textContent = "仅支持OFD、PDF、XPS";
+	if (rejected) batchElements.Status.textContent = "仅支持OFD、PDF、XPS、DOCX、XLSX、PPTX";
 	if (added && !batch.running) {
 		if (!rejected) batchElements.Status.textContent = "";
 		setBatchProgress(0, 1);
@@ -16415,7 +16438,7 @@ function batchStageLabel(phase, format) {
 	if (phase === "compress" || phase === "write.compress" || phase?.includes("compress")) return "压缩";
 	if (phase?.startsWith("write.")) return "写入";
 	const fontMode = String(batchItemFontMode(format || batchElements.Format.value));
-	return { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[phase] || "处理";
+	return { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", encrypt: "加密", pack: "打包", commit: "保存" }[phase] || "处理";
 }
 
 function updateBatchProgress() {
@@ -16591,7 +16614,7 @@ async function runBatch() {
 	let packed = false;
 	let batchFontKey = "";
 	const results = new Array(jobs.length);
-	const needsLocalFonts = jobs.some(item => /\.(pdf|xps|oxps)$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
+	const needsLocalFonts = jobs.some(item => /\.(pdf|xps|oxps|docx|xlsx|pptx)$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
 		|| (item.format || defaultFormat.value) === "ofd" && batchElements.FontMode.value === "1");
 	try {
 		if (needsLocalFonts && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
@@ -16674,21 +16697,24 @@ async function runBatch() {
 							} else batchStatus(item, archive ? "ready" : "done", archive ? "待存" : "完成");
 							break;
 						} catch (err) {
-							if (batch.canceled || !["credentialsRequired", "invalidCredentials", "pdfPassword"].includes(err.code)) throw err;
-							const code = err.code === "pdfPassword" ? options.credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
+							if (batch.canceled || !CREDENTIAL_ERROR_CODES.has(err.code)) throw err;
+							const passwordOnlyCode = PASSWORD_ONLY_ERROR_CODES.has(err.code);
+							const passwordOnly = passwordOnlyCode || /\.(pdf|docx|xlsx|pptx)$/i.test(item.file.name || "");
+							const code = passwordOnlyCode ? options.credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
 							options.credentials?.password?.fill(0);
 							options.credentials?.key?.fill(0);
 							options.credentials?.keyPassword?.fill(0);
 							const unlock = batch.credentials.then(async () => {
 								if (batch.canceled) throw new DOMException("已取消转换", "AbortError");
-								const credentials = await requestBatchCredentials(code, err.code === "pdfPassword", item.file.name);
+								const credentials = await requestBatchCredentials(code, passwordOnly, item.file.name);
 								if (!credentials || batch.canceled) {
 									credentials?.password?.fill(0);
 									credentials?.key?.fill(0);
 									credentials?.keyPassword?.fill(0);
 									return null;
 								}
-								const preservesEncryption = err.code === "pdfPassword" && format.value === "pdf" && compression.mode !== 0 && !options.pages;
+								const keepOOXPassword = OOX_EXPORT_FORMATS.has(format.value) && Boolean(credentials.password?.length);
+								const preservesEncryption = err.code === "pdfPassword" && format.value === "pdf" && compression.mode !== 0 && !options.pages || keepOOXPassword;
 								if (!preservesEncryption) {
 									batch.confirming = true;
 									try {
@@ -16707,6 +16733,7 @@ async function runBatch() {
 							batch.credentials = unlock.then(() => {}, () => {});
 							options.credentials = await unlock;
 							if (!options.credentials || batch.canceled) throw new DOMException("已取消转换", "AbortError");
+							options.keepPassword = OOX_EXPORT_FORMATS.has(format.value) && Boolean(options.credentials.password?.length);
 						}
 					}
 				} catch (err) {
@@ -16812,6 +16839,14 @@ async function detachOverwrittenSources(file, skipTab = null) {
 	}
 }
 
+function canKeepPasswordExport(doc, formatValue) {
+	if (!OOX_EXPORT_FORMATS.has(formatValue)) return false;
+	const info = doc?.encryption;
+	if (!info?.encrypted || info.policyRequired) return false;
+	if (info.layers === 1 && info.method === "1.1.1") return true;
+	return Array.isArray(info.methods) && info.methods.length === 1 && info.methods[0] === "1.1.1";
+}
+
 async function exportFile(whole, indices = null, value = el.exportFormat.value, saveAs = true) {
 	const tab = documentTab();
 	const state = tab.state;
@@ -16840,7 +16875,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		if (flushed && (await flushed === false || !valid() || document.body.hasAttribute("data-busy"))) return;
 		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
 		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return;
-		if (!initialSaving && state.doc.encryption?.encrypted && !await requestConfirmation("此格式将输出明文，是否继续？")) return;
+		if (!initialSaving && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value) && !await requestConfirmation("此格式将输出明文，是否继续？")) return;
 		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return;
 	} finally {
 		tab.exportPreparing = false;
@@ -16851,7 +16886,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	let saving = initialSaving;
 	const compression = compressionOptions(el.outputCompression.value);
 	const outputOptions = compression.mode ? [compression] : [];
-	const archive = whole && !saving && !["pdf", "txt", "xps", "oxps"].includes(format.value);
+	const archive = whole && !saving && (Boolean(format.paged) || !SINGLE_FILE_EXPORT_FORMATS.has(format.value));
 	const label = archive ? "ZIP" : format.label;
 	const extension = archive ? "zip" : format.extension;
 	const mime = archive ? "application/zip" : format.mime;
@@ -16910,7 +16945,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				state.saving = false;
 				format = targetFormat;
 				dpi = 0;
-				if (state.doc.encryption?.encrypted) {
+				if (state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value)) {
 					setBusy(false, "", 0, "", tab);
 					const confirmed = await requestConfirmation("此格式将输出明文，是否继续？", tab);
 					if (tab.closed || wasmSeq !== state.wasmSeq) return;
@@ -16942,11 +16977,13 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			setBusy(false, "", 0, "", tab);
 			if (active()) updateControls();
 		}
+		const keepPassword = !saving && canKeepPasswordExport(state.doc, format.value);
+		const exportOptions = keepPassword ? [{ ...compression, keepPassword: true }] : outputOptions;
 		const result = readingSave
 			? { label: "OFD", size: state.ofdBytes.size ?? state.ofdBytes.byteLength, mime, blob: state.ofdBytes }
 			: saving ? await callWASM(snapshotPrepared ? "ofdgoSaveSnapshot" : "ofdgoSaveDocument", indices, ...outputOptions, destination) : whole
-			? await callWASM("ofdgoExportDocument", format.value, dpi, indices, state.renderBackend, ...outputOptions, file)
-			: await callWASM("ofdgoExportPage", pageIndex, format.value, dpi, state.renderBackend, ...outputOptions, file);
+			? await callWASM("ofdgoExportDocument", format.value, dpi, indices, state.renderBackend, ...exportOptions, file)
+			: await callWASM("ofdgoExportPage", pageIndex, format.value, dpi, state.renderBackend, ...exportOptions, file);
 		if (snapshotPrepared) snapshotPending = false;
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
 			return;
@@ -20082,6 +20119,12 @@ function conversionWarningText(warning) {
 	return `${location.length ? location.join(" · ") + "：" : ""}${message}`;
 }
 
+function documentTypeLabel(doc, sourceFormat = "") {
+	const format = String(doc?.format || sourceFormat || "").toLowerCase();
+	if (format && format !== "ofd" && DOCUMENT_TYPE_LABELS[format]) return DOCUMENT_TYPE_LABELS[format];
+	return doc?.docType || DOCUMENT_TYPE_LABELS[format] || "-";
+}
+
 function renderMeta(keepDetails = false) {
 	renderSecurity();
 	el.conversionNotice.hidden = !state.conversionWarnings.length;
@@ -20123,7 +20166,8 @@ function renderMeta(keepDetails = false) {
 		field.textContent = value;
 		field.parentElement.hidden = !value;
 	}
-	el.metaType.textContent = doc.docType || "-";
+	const typeText = state.doc ? documentTypeLabel(doc, state.sourceFormat) : "-";
+	if (el.metaType.textContent !== typeText) el.metaType.textContent = typeText;
 	el.metaVersion.textContent = doc.version || "-";
 	el.metaFonts.textContent = String(doc.fontCount || 0);
 	const totalText = String(doc.pageCount || 0);

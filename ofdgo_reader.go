@@ -815,17 +815,6 @@ func isXMLSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-// matchXMLTagPrefix 判断指定位置是否以目标XML标签名开头且紧跟合法分隔符
-// 入参: data XML字节, pos 起始偏移, tag 目标标签前缀
-// 返回: bool 是否匹配
-func matchXMLTagPrefix(data []byte, pos int, tag []byte) bool {
-	if !bytes.HasPrefix(data[pos:], tag) {
-		return false
-	}
-	next := pos + len(tag)
-	return next < len(data) && (data[next] == '>' || data[next] == '/' || isXMLSpace(data[next]))
-}
-
 // scanXMLTagEnd 扫描XML起始标签直至闭合右尖括号，感知属性值引号
 // 入参: data XML字节, pos 标签名后起始偏移
 // 返回: int 闭合后的下一偏移, bool 是否自闭合, bool 是否扫描成功
@@ -851,126 +840,6 @@ func scanXMLTagEnd(data []byte, pos int) (int, bool, bool) {
 		}
 	}
 	return 0, false, false
-}
-
-// scanFastPageHeader 快速判断前导字节是否已包含完整页面头部以及是否为空头部
-// 入参: head 页面前导XML字节
-// 返回: bool 是否已涵盖完整头部, bool 是否不含Area/Template/PageRes
-func scanFastPageHeader(head []byte) (bool, bool) {
-	if len(head) == 0 || bytes.Contains(head, []byte("<!")) {
-		return false, false
-	}
-	pos := 0
-	if bytes.HasPrefix(head, []byte{0xEF, 0xBB, 0xBF}) {
-		pos = 3
-	}
-	for pos < len(head) && isXMLSpace(head[pos]) {
-		pos++
-	}
-	if bytes.HasPrefix(head[pos:], []byte("<?xml")) && pos+5 < len(head) && isXMLSpace(head[pos+5]) {
-		end := bytes.Index(head[pos+5:], []byte("?>"))
-		if end < 0 {
-			return false, false
-		}
-		pos += 5 + end + 2
-		for pos < len(head) && isXMLSpace(head[pos]) {
-			pos++
-		}
-	}
-	var contentTag, endPageTag []byte
-	switch {
-	case matchXMLTagPrefix(head, pos, []byte("<ofd:Page")):
-		contentTag = []byte("<ofd:Content")
-		endPageTag = []byte("</ofd:Page")
-		pos += len("<ofd:Page")
-	case matchXMLTagPrefix(head, pos, []byte("<Page")):
-		contentTag = []byte("<Content")
-		endPageTag = []byte("</Page")
-		pos += len("<Page")
-	default:
-		return false, false
-	}
-	nextPos, selfClosing, ok := scanXMLTagEnd(head, pos)
-	if !ok || selfClosing {
-		return false, false
-	}
-	pos = nextPos
-	depth := 1
-	hasChild := false
-	for pos < len(head) {
-		if depth == 1 {
-			for pos < len(head) && isXMLSpace(head[pos]) {
-				pos++
-			}
-			if pos >= len(head) || head[pos] != '<' {
-				return false, false
-			}
-		} else {
-			rel := bytes.IndexByte(head[pos:], '<')
-			if rel < 0 {
-				return false, false
-			}
-			pos += rel
-		}
-		if pos+1 >= len(head) || head[pos+1] == '?' || head[pos+1] == '!' {
-			return false, false
-		}
-		if head[pos+1] == '/' {
-			if depth == 1 {
-				if !bytes.HasPrefix(head[pos:], endPageTag) {
-					return false, false
-				}
-				end := pos + len(endPageTag)
-				for end < len(head) && isXMLSpace(head[end]) {
-					end++
-				}
-				if end < len(head) && head[end] == '>' {
-					return true, !hasChild
-				}
-				return false, false
-			}
-			end := pos + 2
-			if end >= len(head) || isXMLSpace(head[end]) || head[end] == '>' || head[end] == '<' || head[end] == '/' {
-				return false, false
-			}
-			for end < len(head) && head[end] != '>' {
-				if head[end] == '<' || head[end] == '"' || head[end] == '\'' {
-					return false, false
-				}
-				end++
-			}
-			if end >= len(head) {
-				return false, false
-			}
-			depth--
-			pos = end + 1
-			continue
-		}
-		if depth == 1 && matchXMLTagPrefix(head, pos, contentTag) {
-			endPos, _, ok := scanXMLTagEnd(head, pos+len(contentTag))
-			if !ok || bytes.Contains(head[pos+len(contentTag):endPos], []byte("xmlns")) {
-				return false, false
-			}
-			return true, !hasChild
-		}
-		hasChild = true
-		nameEnd := pos + 1
-		for nameEnd < len(head) && !isXMLSpace(head[nameEnd]) && head[nameEnd] != '>' && head[nameEnd] != '/' && head[nameEnd] != '<' {
-			nameEnd++
-		}
-		if nameEnd == pos+1 || nameEnd >= len(head) {
-			return false, false
-		}
-		endPos, childSelfClosing, ok := scanXMLTagEnd(head, nameEnd)
-		if !ok {
-			return false, false
-		}
-		if !childSelfClosing {
-			depth++
-		}
-		pos = endPos
-	}
-	return false, false
 }
 
 // sameByteSlice 判断两个字节切片是否引用同一段内存和长度，用于识别内存文件覆盖
@@ -5443,31 +5312,6 @@ func (r *Reader) currentFonts() (*resourceIndex[*Font], map[string]*Font) {
 		return snap.docFonts, snap.fontCache
 	}
 	return r.docFonts, r.fontCache
-}
-
-// injectMemoryPage 以原子写时复制快照向阅读器注入单页已构建内容，供渐进同步及并发Fork零XML往返复用
-// 入参: pagePath 规范化页面路径, content 独立页面内容副本
-func (r *Reader) injectMemoryPage(pagePath string, content *PageContent) {
-	prevSnap := r.activeLiveSnapshot()
-	baseMem := r.memPages
-	if prevSnap != nil {
-		baseMem = prevSnap.memPages
-	}
-	nextMem := maps.Clone(baseMem)
-	if nextMem == nil {
-		nextMem = make(map[string]*PageContent, 1)
-	}
-	nextMem[pagePath] = content
-	var nextSnap readerLiveSnapshot
-	if prevSnap != nil {
-		nextSnap = *prevSnap
-	} else {
-		nextSnap = r.captureLiveSnapshot()
-	}
-	nextSnap.memPages = nextMem
-	store := r.ensureLiveStore()
-	store.curr.Store(&nextSnap)
-	r.memPages = nextMem
 }
 
 // materializeMemPagesContext 将阅读器中仅存于内存直挂表的页面按需编码为XML并写入目标文件表

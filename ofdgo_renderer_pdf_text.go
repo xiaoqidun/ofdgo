@@ -4789,13 +4789,6 @@ func verifyPNGIDATStream(ctx context.Context, idat []byte, w, h, colors, plteCou
 	return zr.Close() == nil
 }
 
-// tryPDFRawImage 检测不透明JPEG、非交错8位PNG、JP2/JPX与JBIG2原始流并构造零像素重编码直通对象
-// 入参: ctx 取消Context, data 原始图像字节
-// 返回: *pdfRawImage 可直通图像，不满足条件时为nil
-func tryPDFRawImage(ctx context.Context, data []byte) *pdfRawImage {
-	return tryPDFRawImageMode(ctx, data, false)
-}
-
 // tryPDFRawImageMode 检测JPEG、非交错8位PNG、JP2/JPX与JBIG2原始流并按需启用8位RGBA PNG流式分流
 // 入参: ctx 取消Context, data 原始图像字节, allowRGBAPNG 是否允许8位RGBA PNG走单遍流式分流
 // 返回: *pdfRawImage 可直通图像，不满足条件时为nil

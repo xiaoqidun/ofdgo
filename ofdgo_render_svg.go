@@ -6011,21 +6011,6 @@ func (v *svgPageVisitor) simplifyClip(path GeometryPath, clip *GeometryPath) *Ge
 	return clip
 }
 
-// ensureClipDefResolved 优先按值矩形快查已注册裁剪ID，免去重复物化GeometryPath
-// 入参: rc 已解析裁剪
-// 返回: string 裁剪路径标识, error 编码或写入错误
-func (v *svgPageVisitor) ensureClipDefResolved(rc *resolvedClip) (string, error) {
-	if rc == nil || rc.none() {
-		return "", nil
-	}
-	if rc.hasRect && v.clipRects != nil {
-		if id, ok := v.clipRects[rc.rect]; ok {
-			return id, nil
-		}
-	}
-	return v.ensureClipDef(rc.materialize())
-}
-
 // ensureClipDef 去重注册原生SVG非零规则裁剪路径定义并返回有效ID，矩形裁剪走零SHA-256快查
 // 入参: clip 页面裁剪路径
 // 返回: string 裁剪路径标识, error 编码或写入错误

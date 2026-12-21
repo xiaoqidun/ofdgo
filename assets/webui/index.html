@@ -28,7 +28,7 @@
 		</div>
 		<header class="toolbar-frame">
 			<div class="toolbar app-bar">
-				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
+				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" multiple>
 				<input id="fontInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc,font/*" multiple>
 				<input id="fontDirectoryInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc" webkitdirectory multiple>
 				<div class="tool-group">
@@ -307,7 +307,7 @@
 		<dialog id="convertPanel" class="form-dialog convert-dialog">
 			<form id="convertForm">
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
-				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
+				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
 				<div class="convert-progress"><div id="convertProgress" class="progress-track"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
@@ -503,7 +503,7 @@
 		<dialog id="importPanel" class="form-dialog">
 			<form id="importForm">
 				<h2 id="importTitle" class="form-title">插入页面</h2>
-				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps" required autofocus></div>
+				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" required autofocus></div>
 				<div class="form-row"><label for="importRange">范围</label><select id="importRange"><option value="all">全部</option><option value="custom">指定</option></select></div>
 				<div id="importDocuments" class="document-list" hidden></div>
 				<div id="importPagesRow" class="form-row" hidden><label id="importPagesLabel" for="importPages">页码</label><input id="importPages" type="text" autocomplete="off" spellcheck="false" disabled></div>
@@ -1347,7 +1347,7 @@
 			</aside>
 
 			<section class="viewer-panel" tabindex="0">
-				<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS 文件</div>
+				<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS、DOCX、XLSX、PPTX 文件</div>
 				<div id="progressPanel" class="progress-panel" hidden>
 					<div class="progress-spinner"></div>
 					<div id="progressLabel" class="progress-label">加载中</div>
