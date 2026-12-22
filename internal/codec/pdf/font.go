@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"strings"
 	"unicode/utf16"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -211,7 +212,7 @@ func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program, glyphMap map[
 		tables["cmap"] = basefont.BuildCmapTable(count, mapping)
 		changed = true
 	}
-	if len(basefont.NamesFromTable(tables["name"])) == 0 {
+	if len(basefont.NamesFromTable(tables["name"])) == 0 || wrappedCFF && strings.TrimSpace(source.Name) != "" {
 		fontName := fontIdentity(source)
 		name := utf16.Encode([]rune(fontName))
 		if len(name) > 32767 {
@@ -256,12 +257,12 @@ func FontProgram(source *pdfgo.Font, type1 *basefont.Type1Program, glyphMap map[
 	return result, repair, err
 }
 
-// fontIdentity 返回字体名称或由原始程序生成的稳定封装标识
+// fontIdentity 返回去除PDF子集前缀后的字体名称或由原始程序生成的稳定封装标识
 // 入参: source PDF字体
 // 返回: string 字体标识
 func fontIdentity(source *pdfgo.Font) string {
-	if source.Name != "" {
-		return source.Name
+	if name := EmbeddedFontName(strings.TrimSpace(source.Name)); name != "" {
+		return name
 	}
 	checksum := sha256.Sum256(source.Program)
 	return fmt.Sprintf("PDF-%x", checksum[:28])

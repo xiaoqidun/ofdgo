@@ -100,30 +100,31 @@ func renderObjectMatrix(boundary string, local Matrix, state RenderState) (Matri
 	return matrix, linear
 }
 
-// sfntTablesBold 依据字体自身OS/2字重与head粗体标志判定是否本身已是粗体
-// 入参: tables OpenType字表映射
-// 返回: bool 字体本身是否为粗体
-func sfntTablesBold(tables map[string][]byte) bool {
-	if os2 := tables["OS/2"]; len(os2) >= 6 && binary.BigEndian.Uint16(os2[4:6]) >= 700 {
+// textObjectSameColorStroke 判断文本对象是否已使用同色纯色填充与描边以模拟加粗
+// 入参: r 渲染器, object 文本对象
+// 返回: bool 是否为同色描边加粗文本
+func textObjectSameColorStroke(r *Renderer, object TextObject) bool {
+	if object.Stroke == nil || !*object.Stroke || object.Fill != nil && !*object.Fill {
+		return false
+	}
+	if object.FillColor == nil || object.StrokeColor == nil {
+		return false
+	}
+	if pdfSameSolidOFDColor(object.FillColor, (*FillColor)(object.StrokeColor)) {
 		return true
 	}
-	if head := tables["head"]; len(head) >= 46 && binary.BigEndian.Uint16(head[44:46])&1 != 0 {
-		return true
+	fp, err1 := r.ResolvePaint(object.FillColor)
+	sp, err2 := r.ResolvePaint((*FillColor)(object.StrokeColor))
+	if err1 != nil || err2 != nil || fp.Kind != PaintSolid || sp.Kind != PaintSolid || fp.Color.A == 0 || sp.Color.A == 0 {
+		return false
 	}
-	return false
-}
-
-// sfntTablesItalic 检查字体OS/2与head表是否声明字库本身为斜体
-// 入参: tables OpenType原始表数据
-// 返回: bool 字体本身是否为斜体
-func sfntTablesItalic(tables map[string][]byte) bool {
-	if os2 := tables["OS/2"]; len(os2) >= 64 && binary.BigEndian.Uint16(os2[62:64])&1 != 0 {
-		return true
+	diff := func(a, b uint8) uint8 {
+		if a >= b {
+			return a - b
+		}
+		return b - a
 	}
-	if head := tables["head"]; len(head) >= 46 && binary.BigEndian.Uint16(head[44:46])&2 != 0 {
-		return true
-	}
-	return false
+	return diff(fp.Color.R, sp.Color.R) <= 1 && diff(fp.Color.G, sp.Color.G) <= 1 && diff(fp.Color.B, sp.Color.B) <= 1 && diff(fp.Color.A, sp.Color.A) <= 1
 }
 
 // asSFNTFontMetrics 识别内置只读并发安全的SFNT字体度量实现
@@ -156,46 +157,41 @@ func directGlyphFontID(digest [32]byte, bold bool) (uint64, uint32) {
 	return id, flags
 }
 
+// preparedFontStyleFlags 读取已准备字体的OpenType表以判定字库本身是否为粗体或斜体
+// 入参: prepared 已准备字体, metrics 字体度量
+// 返回: bool 字体本身是否为粗体, bool 字体本身是否为斜体
+func preparedFontStyleFlags(prepared *PreparedFont, metrics FontMetrics) (bool, bool) {
+	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
+		return sfnt.styleFlags()
+	}
+	if !prepared.available() {
+		return false, false
+	}
+	data, err := prepared.materializeData()
+	if err != nil || len(data) == 0 {
+		return false, false
+	}
+	tables, err := basefont.FileTables(data, 0)
+	if err != nil {
+		return false, false
+	}
+	return sfntTableStyleFlags(tables)
+}
+
 // preparedFontBold 读取已准备字体的OpenType表以判定字库本身是否为粗体
 // 入参: prepared 已准备字体, metrics 字体度量
 // 返回: bool 字体本身是否为粗体
 func preparedFontBold(prepared *PreparedFont, metrics FontMetrics) bool {
-	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
-		return sfntTablesBold(sfnt.Tables)
-	}
-	if !prepared.available() {
-		return false
-	}
-	data, err := prepared.materializeData()
-	if err != nil || len(data) == 0 {
-		return false
-	}
-	tables, err := basefont.FileTables(data, 0)
-	if err != nil {
-		return false
-	}
-	return sfntTablesBold(tables)
+	bold, _ := preparedFontStyleFlags(prepared, metrics)
+	return bold
 }
 
 // preparedFontItalic 读取已准备字体的OpenType表以判定字库本身是否为斜体
 // 入参: prepared 已准备字体, metrics 字体度量
 // 返回: bool 字体本身是否为斜体
 func preparedFontItalic(prepared *PreparedFont, metrics FontMetrics) bool {
-	if sfnt, ok := asSFNTFontMetrics(metrics); ok {
-		return sfntTablesItalic(sfnt.Tables)
-	}
-	if !prepared.available() {
-		return false
-	}
-	data, err := prepared.materializeData()
-	if err != nil || len(data) == 0 {
-		return false
-	}
-	tables, err := basefont.FileTables(data, 0)
-	if err != nil {
-		return false
-	}
-	return sfntTablesItalic(tables)
+	_, italic := preparedFontStyleFlags(prepared, metrics)
+	return italic
 }
 
 // directGlyphOutlineFunc 构造不捕获Renderer的线程安全EM空间字形轮廓回调供gfxgo字形缓存零拷贝复用
@@ -255,6 +251,278 @@ func directGlyphOutlineFunc(sfnt sfntFontMetrics, digest [32]byte, bold bool, ou
 		p, err := geometryPathToGfxPath(nil, geometryClose(path))
 		return p, err == nil && !p.Empty()
 	}
+}
+
+// transformGlyphInto 将不含椭圆弧的字形轮廓原地变换写入预分配切片，减少逐字堆分配
+// 入参: dst 预分配目标切片, path 原始字形轮廓, m 仿射变换矩阵
+// 返回: GeometryPath 变换后的轮廓, bool 是否完成原地变换
+func transformGlyphInto(dst []GeometrySegment, path GeometryPath, m Matrix) (GeometryPath, bool) {
+	if len(path) == 0 {
+		return nil, true
+	}
+	for i, s := range path {
+		switch s.Verb {
+		case GeometryMove, GeometryLine:
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: s.Verb, End: Point{X: ex, Y: ey}}
+		case GeometryQuad:
+			c1x, c1y := m.Transform(s.Control1.X, s.Control1.Y)
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: GeometryQuad, Control1: Point{X: c1x, Y: c1y}, End: Point{X: ex, Y: ey}}
+		case GeometryCubic:
+			c1x, c1y := m.Transform(s.Control1.X, s.Control1.Y)
+			c2x, c2y := m.Transform(s.Control2.X, s.Control2.Y)
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: GeometryCubic, Control1: Point{X: c1x, Y: c1y}, Control2: Point{X: c2x, Y: c2y}, End: Point{X: ex, Y: ey}}
+		case GeometryClose:
+			ex, ey := m.Transform(s.End.X, s.End.Y)
+			dst[i] = GeometrySegment{Verb: GeometryClose, End: Point{X: ex, Y: ey}}
+		default:
+			return nil, false
+		}
+	}
+	return GeometryPath(dst[:len(path):len(path)]), true
+}
+
+// clipConvQuadByRect 使用栈上Sutherland-Hodgman精确裁剪凸四边形与轴对齐矩形并返回交集顶点
+// 入参: quad 四个顶点, rect 裁剪矩形
+// 返回: [8]Point 交集顶点缓冲, int 有效顶点数
+func clipConvQuadByRect(quad [4]Point, rect Box) ([8]Point, int) {
+	var bufA, bufB [8]Point
+	copy(bufA[:4], quad[:])
+	n := 4
+	rx0, ry0, rx1, ry1 := rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H
+	clipEdge := func(src *[8]Point, count int, dst *[8]Point, side int) int {
+		if count == 0 {
+			return 0
+		}
+		out := 0
+		prev := src[count-1]
+		inside := func(p Point) bool {
+			switch side {
+			case 0:
+				return p.X >= rx0
+			case 1:
+				return p.X <= rx1
+			case 2:
+				return p.Y >= ry0
+			default:
+				return p.Y <= ry1
+			}
+		}
+		intersect := func(a, b Point) Point {
+			switch side {
+			case 0:
+				t := (rx0 - a.X) / (b.X - a.X)
+				return Point{X: rx0, Y: a.Y + t*(b.Y-a.Y)}
+			case 1:
+				t := (rx1 - a.X) / (b.X - a.X)
+				return Point{X: rx1, Y: a.Y + t*(b.Y-a.Y)}
+			case 2:
+				t := (ry0 - a.Y) / (b.Y - a.Y)
+				return Point{X: a.X + t*(b.X-a.X), Y: ry0}
+			default:
+				t := (ry1 - a.Y) / (b.Y - a.Y)
+				return Point{X: a.X + t*(b.X-a.X), Y: ry1}
+			}
+		}
+		prevIn := inside(prev)
+		for i := range count {
+			cur := src[i]
+			curIn := inside(cur)
+			if curIn {
+				if !prevIn {
+					dst[out] = intersect(prev, cur)
+					out++
+				}
+				dst[out] = cur
+				out++
+			} else if prevIn {
+				dst[out] = intersect(prev, cur)
+				out++
+			}
+			prev, prevIn = cur, curIn
+		}
+		return out
+	}
+	n = clipEdge(&bufA, n, &bufB, 0)
+	n = clipEdge(&bufB, n, &bufA, 1)
+	n = clipEdge(&bufA, n, &bufB, 2)
+	n = clipEdge(&bufB, n, &bufA, 3)
+	return bufA, n
+}
+
+// filterPlaceholderRunes 剔除无Unicode映射字形注入的U+00A4伪占位字符并生成字符索引重映射表
+// 入参: rawText 原始拼接文本, object 文字对象, cursor 有序字形变换游标, metrics 字体度量，可为nil
+// 返回: string 过滤后的纯文本, []int 字符索引重映射表, bool 是否发生过滤
+func filterPlaceholderRunes(rawText string, object TextObject, cursor textGlyphTransformCursor, metrics FontMetrics) (string, []int, bool) {
+	if !strings.ContainsRune(rawText, '\u00a4') {
+		return rawText, nil, false
+	}
+	hasMetrics := metrics != nil
+	var currencyGID uint16
+	if hasMetrics {
+		currencyGID = metrics.GlyphIndex('\u00a4')
+	}
+	entries := cursor.entries
+	isPlaceholder := func(codePos int) bool {
+		for _, tr := range entries {
+			if tr.CodePosition > codePos {
+				break
+			}
+			count := tr.CodeCount
+			if count <= 0 {
+				count = 1
+			}
+			if codePos >= tr.CodePosition && codePos < tr.CodePosition+count {
+				if !hasMetrics || currencyGID == 0 {
+					return true
+				}
+				return len(tr.Glyphs) != 1 || tr.Glyphs[0].GlyphID != int(currencyGID)
+			}
+		}
+		return hasMetrics && currencyGID == 0
+	}
+	lines := newTextLineScanner(object)
+	rawRunes := []rune(rawText)
+	remap := make([]int, len(rawRunes)+1)
+	var b strings.Builder
+	b.Grow(len(rawText))
+	rawIdx, outIdx, codeOffset := 0, 0, 0
+	hasNonBreak := false
+	for _, code := range object.TextCode {
+		if lines.next(code) {
+			if rawIdx < len(rawRunes) {
+				remap[rawIdx] = outIdx
+				b.WriteByte('\n')
+				rawIdx++
+				outIdx++
+			}
+		}
+		if code.Index != "" {
+			if rawIdx < len(rawRunes) {
+				remap[rawIdx] = outIdx
+				b.WriteRune('\uFFFC')
+				rawIdx++
+				outIdx++
+				hasNonBreak = true
+			}
+			codeOffset += len(textCodeRunes(code.Value))
+			continue
+		}
+		runes := textCodeRunes(code.Value)
+		for i, ch := range runes {
+			if rawIdx >= len(rawRunes) {
+				break
+			}
+			remap[rawIdx] = outIdx
+			if ch == '\u00a4' && isPlaceholder(codeOffset+i) {
+				rawIdx++
+				continue
+			}
+			b.WriteRune(ch)
+			rawIdx++
+			outIdx++
+			if ch != '\n' {
+				hasNonBreak = true
+			}
+		}
+		codeOffset += len(runes)
+	}
+	for rawIdx < len(rawRunes) {
+		remap[rawIdx] = outIdx
+		ch := rawRunes[rawIdx]
+		b.WriteRune(ch)
+		rawIdx++
+		outIdx++
+		if ch != '\n' {
+			hasNonBreak = true
+		}
+	}
+	remap[len(rawRunes)] = outIdx
+	if outIdx == len(rawRunes) {
+		return rawText, nil, false
+	}
+	if !hasNonBreak {
+		clear(remap)
+		return "", remap, true
+	}
+	return b.String(), remap, true
+}
+
+// boxHasNonPositiveSize 零分配快检OFD Boundary矩形宽高是否非正，非标准格式时回退ParseBox判定
+// 入参: boundary 矩形边界属性字符串
+// 返回: bool 是否合法且宽或高小于等于0
+func boxHasNonPositiveSize(boundary string) bool {
+	end := len(boundary)
+	for end > 0 && (boundary[end-1] == ' ' || boundary[end-1] == '\t' || boundary[end-1] == '\r' || boundary[end-1] == '\n') {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+	hStart := end
+	for hStart > 0 && boundary[hStart-1] != ' ' && boundary[hStart-1] != '\t' && boundary[hStart-1] != '\r' && boundary[hStart-1] != '\n' {
+		hStart--
+	}
+	hStr := boundary[hStart:end]
+	wEnd := hStart
+	for wEnd > 0 && (boundary[wEnd-1] == ' ' || boundary[wEnd-1] == '\t' || boundary[wEnd-1] == '\r' || boundary[wEnd-1] == '\n') {
+		wEnd--
+	}
+	if wEnd == 0 {
+		return false
+	}
+	wStart := wEnd
+	for wStart > 0 && boundary[wStart-1] != ' ' && boundary[wStart-1] != '\t' && boundary[wStart-1] != '\r' && boundary[wStart-1] != '\n' {
+		wStart--
+	}
+	wStr := boundary[wStart:wEnd]
+	isSimplePositive := func(s string) bool {
+		if len(s) == 0 {
+			return false
+		}
+		hasNonZero := false
+		seenDot := false
+		for i := range len(s) {
+			c := s[i]
+			if c >= '1' && c <= '9' {
+				hasNonZero = true
+			} else if c == '0' {
+			} else if c == '.' && !seenDot {
+				seenDot = true
+			} else {
+				return false
+			}
+		}
+		return hasNonZero
+	}
+	if isSimplePositive(wStr) && isSimplePositive(hStr) {
+		return false
+	}
+	box, err := ParseBox(boundary)
+	return err == nil && (box.W <= 0 || box.H <= 0)
+}
+
+// transformAndMeasureGlyphBox 复用暂存切片变换字形轮廓并按需计算裁剪后的精确边界
+// 入参: geometry 几何后端, path 字形轮廓, transform 目标仿射矩阵, clip 可选裁剪路径, needClip 是否执行几何裁剪, scratch 复用段切片指针
+// 返回: Box 变换及裁剪后的边界, error 变换或裁剪错误
+func transformAndMeasureGlyphBox(geometry GeometryBackend, path GeometryPath, transform Matrix, clip *GeometryPath, needClip bool, scratch *[]GeometrySegment) (Box, error) {
+	if cap(*scratch) < len(path) {
+		*scratch = make([]GeometrySegment, len(path))
+	}
+	placed, ok := transformGlyphInto((*scratch)[:len(path)], path, transform)
+	if !ok {
+		var err error
+		placed, err = geometry.Transform(path, transform)
+		if err != nil {
+			return Box{}, err
+		}
+	}
+	if needClip {
+		return clipGeometryBounds(geometry, placed, clip)
+	}
+	return placed.Bounds()
 }
 
 // prepareDirectGlyphRun 为直录模式下的实色文字快速构建gfxgo.GlyphRun，按需同步采集文本与选区并跳过冗余Boundary矩形裁剪
@@ -318,7 +586,7 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 	}
 	weight := object.Weight
 	italic := object.Italic
-	bold := weight >= 700
+	bold := weight >= 600 && !textObjectSameColorStroke(r, object)
 	if definition := r.fontDefinition(id); definition != nil {
 		if bold && basefont.NoSyntheticBold(definition.FontName, definition.FamilyName) {
 			bold = false
@@ -330,11 +598,14 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 			italic = true
 		}
 	}
-	if bold && sfntTablesBold(sfnt.Tables) {
-		bold = false
-	}
-	if italic && sfntTablesItalic(sfnt.Tables) {
-		italic = false
+	if bold || italic {
+		fontBold, fontItalic := sfnt.styleFlags()
+		if bold && fontBold {
+			bold = false
+		}
+		if italic && fontItalic {
+			italic = false
+		}
 	}
 	if needText && (bold || italic) {
 		return directGlyphRun{}, false, nil
@@ -641,257 +912,6 @@ func (r *Renderer) PositionText(object TextObject, state RenderState) (*Position
 	return r.positionText(object, state, textPosFull)
 }
 
-// transformGlyphInto 将不含椭圆弧的字形轮廓原地变换写入预分配切片，减少逐字堆分配
-// 入参: dst 预分配目标切片, path 原始字形轮廓, m 仿射变换矩阵
-// 返回: GeometryPath 变换后的轮廓, bool 是否完成原地变换
-func transformGlyphInto(dst []GeometrySegment, path GeometryPath, m Matrix) (GeometryPath, bool) {
-	if len(path) == 0 {
-		return nil, true
-	}
-	for i, s := range path {
-		switch s.Verb {
-		case GeometryMove, GeometryLine:
-			ex, ey := m.Transform(s.End.X, s.End.Y)
-			dst[i] = GeometrySegment{Verb: s.Verb, End: Point{X: ex, Y: ey}}
-		case GeometryQuad:
-			c1x, c1y := m.Transform(s.Control1.X, s.Control1.Y)
-			ex, ey := m.Transform(s.End.X, s.End.Y)
-			dst[i] = GeometrySegment{Verb: GeometryQuad, Control1: Point{X: c1x, Y: c1y}, End: Point{X: ex, Y: ey}}
-		case GeometryCubic:
-			c1x, c1y := m.Transform(s.Control1.X, s.Control1.Y)
-			c2x, c2y := m.Transform(s.Control2.X, s.Control2.Y)
-			ex, ey := m.Transform(s.End.X, s.End.Y)
-			dst[i] = GeometrySegment{Verb: GeometryCubic, Control1: Point{X: c1x, Y: c1y}, Control2: Point{X: c2x, Y: c2y}, End: Point{X: ex, Y: ey}}
-		case GeometryClose:
-			ex, ey := m.Transform(s.End.X, s.End.Y)
-			dst[i] = GeometrySegment{Verb: GeometryClose, End: Point{X: ex, Y: ey}}
-		default:
-			return nil, false
-		}
-	}
-	return GeometryPath(dst[:len(path):len(path)]), true
-}
-
-// clipConvQuadByRect 使用栈上Sutherland-Hodgman精确裁剪凸四边形与轴对齐矩形并返回交集顶点
-// 入参: quad 四个顶点, rect 裁剪矩形
-// 返回: [8]Point 交集顶点缓冲, int 有效顶点数
-func clipConvQuadByRect(quad [4]Point, rect Box) ([8]Point, int) {
-	var bufA, bufB [8]Point
-	copy(bufA[:4], quad[:])
-	n := 4
-	rx0, ry0, rx1, ry1 := rect.X, rect.Y, rect.X+rect.W, rect.Y+rect.H
-	clipEdge := func(src *[8]Point, count int, dst *[8]Point, side int) int {
-		if count == 0 {
-			return 0
-		}
-		out := 0
-		prev := src[count-1]
-		inside := func(p Point) bool {
-			switch side {
-			case 0:
-				return p.X >= rx0
-			case 1:
-				return p.X <= rx1
-			case 2:
-				return p.Y >= ry0
-			default:
-				return p.Y <= ry1
-			}
-		}
-		intersect := func(a, b Point) Point {
-			switch side {
-			case 0:
-				t := (rx0 - a.X) / (b.X - a.X)
-				return Point{X: rx0, Y: a.Y + t*(b.Y-a.Y)}
-			case 1:
-				t := (rx1 - a.X) / (b.X - a.X)
-				return Point{X: rx1, Y: a.Y + t*(b.Y-a.Y)}
-			case 2:
-				t := (ry0 - a.Y) / (b.Y - a.Y)
-				return Point{X: a.X + t*(b.X-a.X), Y: ry0}
-			default:
-				t := (ry1 - a.Y) / (b.Y - a.Y)
-				return Point{X: a.X + t*(b.X-a.X), Y: ry1}
-			}
-		}
-		prevIn := inside(prev)
-		for i := range count {
-			cur := src[i]
-			curIn := inside(cur)
-			if curIn {
-				if !prevIn {
-					dst[out] = intersect(prev, cur)
-					out++
-				}
-				dst[out] = cur
-				out++
-			} else if prevIn {
-				dst[out] = intersect(prev, cur)
-				out++
-			}
-			prev, prevIn = cur, curIn
-		}
-		return out
-	}
-	n = clipEdge(&bufA, n, &bufB, 0)
-	n = clipEdge(&bufB, n, &bufA, 1)
-	n = clipEdge(&bufA, n, &bufB, 2)
-	n = clipEdge(&bufB, n, &bufA, 3)
-	return bufA, n
-}
-
-// filterPlaceholderRunes 剔除无Unicode映射字形注入的U+00A4伪占位字符并生成字符索引重映射表
-// 入参: rawText 原始拼接文本, object 文字对象, cursor 有序字形变换游标, metrics 字体度量，可为nil
-// 返回: string 过滤后的纯文本, []int 字符索引重映射表, bool 是否发生过滤
-func filterPlaceholderRunes(rawText string, object TextObject, cursor textGlyphTransformCursor, metrics FontMetrics) (string, []int, bool) {
-	if !strings.ContainsRune(rawText, '\u00a4') {
-		return rawText, nil, false
-	}
-	hasMetrics := metrics != nil
-	var currencyGID uint16
-	if hasMetrics {
-		currencyGID = metrics.GlyphIndex('\u00a4')
-	}
-	entries := cursor.entries
-	isPlaceholder := func(codePos int) bool {
-		for _, tr := range entries {
-			if tr.CodePosition > codePos {
-				break
-			}
-			count := tr.CodeCount
-			if count <= 0 {
-				count = 1
-			}
-			if codePos >= tr.CodePosition && codePos < tr.CodePosition+count {
-				if !hasMetrics || currencyGID == 0 {
-					return true
-				}
-				return len(tr.Glyphs) != 1 || tr.Glyphs[0].GlyphID != int(currencyGID)
-			}
-		}
-		return hasMetrics && currencyGID == 0
-	}
-	lines := newTextLineScanner(object)
-	rawRunes := []rune(rawText)
-	remap := make([]int, len(rawRunes)+1)
-	var b strings.Builder
-	b.Grow(len(rawText))
-	rawIdx, outIdx, codeOffset := 0, 0, 0
-	hasNonBreak := false
-	for _, code := range object.TextCode {
-		if lines.next(code) {
-			if rawIdx < len(rawRunes) {
-				remap[rawIdx] = outIdx
-				b.WriteByte('\n')
-				rawIdx++
-				outIdx++
-			}
-		}
-		if code.Index != "" {
-			if rawIdx < len(rawRunes) {
-				remap[rawIdx] = outIdx
-				b.WriteRune('\uFFFC')
-				rawIdx++
-				outIdx++
-				hasNonBreak = true
-			}
-			codeOffset += len(textCodeRunes(code.Value))
-			continue
-		}
-		runes := textCodeRunes(code.Value)
-		for i, ch := range runes {
-			if rawIdx >= len(rawRunes) {
-				break
-			}
-			remap[rawIdx] = outIdx
-			if ch == '\u00a4' && isPlaceholder(codeOffset+i) {
-				rawIdx++
-				continue
-			}
-			b.WriteRune(ch)
-			rawIdx++
-			outIdx++
-			if ch != '\n' {
-				hasNonBreak = true
-			}
-		}
-		codeOffset += len(runes)
-	}
-	for rawIdx < len(rawRunes) {
-		remap[rawIdx] = outIdx
-		ch := rawRunes[rawIdx]
-		b.WriteRune(ch)
-		rawIdx++
-		outIdx++
-		if ch != '\n' {
-			hasNonBreak = true
-		}
-	}
-	remap[len(rawRunes)] = outIdx
-	if outIdx == len(rawRunes) {
-		return rawText, nil, false
-	}
-	if !hasNonBreak {
-		clear(remap)
-		return "", remap, true
-	}
-	return b.String(), remap, true
-}
-
-// boxHasNonPositiveSize 零分配快检OFD Boundary矩形宽高是否非正，非标准格式时回退ParseBox判定
-// 入参: boundary 矩形边界属性字符串
-// 返回: bool 是否合法且宽或高小于等于0
-func boxHasNonPositiveSize(boundary string) bool {
-	end := len(boundary)
-	for end > 0 && (boundary[end-1] == ' ' || boundary[end-1] == '\t' || boundary[end-1] == '\r' || boundary[end-1] == '\n') {
-		end--
-	}
-	if end == 0 {
-		return false
-	}
-	hStart := end
-	for hStart > 0 && boundary[hStart-1] != ' ' && boundary[hStart-1] != '\t' && boundary[hStart-1] != '\r' && boundary[hStart-1] != '\n' {
-		hStart--
-	}
-	hStr := boundary[hStart:end]
-	wEnd := hStart
-	for wEnd > 0 && (boundary[wEnd-1] == ' ' || boundary[wEnd-1] == '\t' || boundary[wEnd-1] == '\r' || boundary[wEnd-1] == '\n') {
-		wEnd--
-	}
-	if wEnd == 0 {
-		return false
-	}
-	wStart := wEnd
-	for wStart > 0 && boundary[wStart-1] != ' ' && boundary[wStart-1] != '\t' && boundary[wStart-1] != '\r' && boundary[wStart-1] != '\n' {
-		wStart--
-	}
-	wStr := boundary[wStart:wEnd]
-	isSimplePositive := func(s string) bool {
-		if len(s) == 0 {
-			return false
-		}
-		hasNonZero := false
-		seenDot := false
-		for i := range len(s) {
-			c := s[i]
-			if c >= '1' && c <= '9' {
-				hasNonZero = true
-			} else if c == '0' {
-			} else if c == '.' && !seenDot {
-				seenDot = true
-			} else {
-				return false
-			}
-		}
-		return hasNonZero
-	}
-	if isSimplePositive(wStr) && isSimplePositive(hStr) {
-		return false
-	}
-	box, err := ParseBox(boundary)
-	return err == nil && (box.W <= 0 || box.H <= 0)
-}
-
 // positionText 提取原文，按需计算字形轮廓与搜索范围
 // 入参: object 文字对象, state 继承状态, mode 定位模式
 // 返回: *PositionedText 定位结果, error 字体或几何错误
@@ -1025,7 +1045,7 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 	}
 	weight := object.Weight
 	italic := object.Italic
-	bold := weight >= 700
+	bold := weight >= 600 && !textObjectSameColorStroke(r, object)
 	if definition := r.fontDefinition(id); definition != nil {
 		if bold && basefont.NoSyntheticBold(definition.FontName, definition.FamilyName) {
 			bold = false
@@ -1037,11 +1057,14 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 			italic = true
 		}
 	}
-	if bold && preparedFontBold(prepared, metrics) {
-		bold = false
-	}
-	if italic && preparedFontItalic(prepared, metrics) {
-		italic = false
+	if bold || italic {
+		fontBold, fontItalic := preparedFontStyleFlags(prepared, metrics)
+		if fontBold {
+			bold = false
+		}
+		if fontItalic {
+			italic = false
+		}
 	}
 	ascent, descent, _ := metrics.VerticalMetrics()
 	unit := size / float64(metrics.UnitsPerEm())
@@ -1466,27 +1489,6 @@ func (r *Renderer) preparedBoldOutlineEM(prepared *PreparedFont, gid uint16, emP
 	return boldPath, nil
 }
 
-// transformAndMeasureGlyphBox 复用暂存切片变换字形轮廓并按需计算裁剪后的精确边界
-// 入参: geometry 几何后端, path 字形轮廓, transform 目标仿射矩阵, clip 可选裁剪路径, needClip 是否执行几何裁剪, scratch 复用段切片指针
-// 返回: Box 变换及裁剪后的边界, error 变换或裁剪错误
-func transformAndMeasureGlyphBox(geometry GeometryBackend, path GeometryPath, transform Matrix, clip *GeometryPath, needClip bool, scratch *[]GeometrySegment) (Box, error) {
-	if cap(*scratch) < len(path) {
-		*scratch = make([]GeometrySegment, len(path))
-	}
-	placed, ok := transformGlyphInto((*scratch)[:len(path)], path, transform)
-	if !ok {
-		var err error
-		placed, err = geometry.Transform(path, transform)
-		if err != nil {
-			return Box{}, err
-		}
-	}
-	if needClip {
-		return clipGeometryBounds(geometry, placed, clip)
-	}
-	return placed.Bounds()
-}
-
 // resolveClippedGlyphBoxResolved 基于值类型矩形裁剪快轨计算字形精确边界，仅在发生截断时按需物化裁剪路径
 // 入参: geometry 几何后端, prepared 已准备字体, metrics 字体度量, gid 字形编号, size 毫米字号, emPath 已有EM轮廓或nil触发惰性加载, shape 未变换字形边界, transform 目标变换矩阵, rc 已解析裁剪, scratch 复用段切片指针
 // 返回: Box 最终字形边界, error 轮廓加载、变换或裁剪错误
@@ -1686,34 +1688,6 @@ func (r *Renderer) preparedOutlinesEM(prepared *PreparedFont, metrics FontMetric
 	return result, nil
 }
 
-// none 判断是否存在任何有效裁剪限制
-// 返回: bool 是否无裁剪
-func (c *resolvedClip) none() bool {
-	return c == nil || (!c.empty && !c.hasRect && c.path == nil)
-}
-
-// materialize 按需物化并缓存裁剪路径指针，空裁剪或已有路径时直接返回
-// 返回: *GeometryPath 页面坐标裁剪路径
-func (c *resolvedClip) materialize() *GeometryPath {
-	if c == nil {
-		return nil
-	}
-	if c.path != nil {
-		return c.path
-	}
-	if c.empty {
-		p := new(GeometryPath)
-		c.path = p
-		return p
-	}
-	if !c.hasRect {
-		return nil
-	}
-	p := geometryRectangle(c.rect)
-	c.path = &p
-	return c.path
-}
-
 // resolveObjectClip 合并对象外接矩形、显式裁剪和父裁剪，轴对齐矩形路径全程零GeometryPath分配
 // 入参: clips 对象裁剪, boundary 边界, local 局部矩阵, state 继承状态
 // 返回: resolvedClip 值类型或路径裁剪, error 几何错误
@@ -1831,6 +1805,34 @@ func (r *Renderer) imageBorderClip(clips *Clips, boundary string, local Matrix, 
 		return nil, err
 	}
 	return geometry.Clip(r, clips, matrix, parent)
+}
+
+// none 判断是否存在任何有效裁剪限制
+// 返回: bool 是否无裁剪
+func (c *resolvedClip) none() bool {
+	return c == nil || (!c.empty && !c.hasRect && c.path == nil)
+}
+
+// materialize 按需物化并缓存裁剪路径指针，空裁剪或已有路径时直接返回
+// 返回: *GeometryPath 页面坐标裁剪路径
+func (c *resolvedClip) materialize() *GeometryPath {
+	if c == nil {
+		return nil
+	}
+	if c.path != nil {
+		return c.path
+	}
+	if c.empty {
+		p := new(GeometryPath)
+		c.path = p
+		return p
+	}
+	if !c.hasRect {
+		return nil
+	}
+	p := geometryRectangle(c.rect)
+	c.path = &p
+	return c.path
 }
 
 // addGeometrySpanResolved 以公共几何语义收集文字选择区域，矩形裁剪走零物化快轨

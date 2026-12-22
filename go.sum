@@ -8,8 +8,8 @@ github.com/go-text/typesetting v0.3.5 h1:XZPUooClHY0Vf/rFyUyuPRNEkawARaFzLMQcXLS
 github.com/go-text/typesetting v0.3.5/go.mod h1:XZO1hD+nQVyvVa5IicQk7FsCa4PFQaJ2soWAP1f//68=
 github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc h1:8FGo2It5K75XkavhTiCKExUfVaVDS1feBnLCru5qeoY=
 github.com/go-text/typesetting-utils v0.0.0-20260419141703-4ffe8874dabc/go.mod h1:3/62I4La/HBRX9TcTpBj4eipLiwzf+vhI+7whTc9V7o=
-github.com/xiaoqidun/gfxgo v1.0.12 h1:z0sv/Dtaqn1bsDaQ6sBwNub3Z/Q2FxY7hy5KA0cTRuI=
-github.com/xiaoqidun/gfxgo v1.0.12/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
+github.com/xiaoqidun/gfxgo v1.0.13 h1:g2UwLuxfrU1Acl7KkbPuaUHFkDIqE/d7WcGoxr8hSNM=
+github.com/xiaoqidun/gfxgo v1.0.13/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
 github.com/xiaoqidun/guigo v1.1.15 h1:SJJJIwcX09fTCUZKD2ZDdL0UP69EM4/PnyawR1zESXE=
 github.com/xiaoqidun/guigo v1.1.15/go.mod h1:Pf/CuImvgiXBeLFASUPn9+zrd0Zme8HmlEMbQ30Oqn0=
 github.com/xiaoqidun/j2kgo v1.0.16 h1:yZoHrhJSejhxZzEMNCx3pv8ki8Z37Wn8F02xGtIBiHc=
@@ -20,8 +20,8 @@ github.com/xiaoqidun/jxlgo v1.0.5 h1:3pnBN5vrj7b7LCHDtFeBRWOxYuhiaZKhCIc9Qym8ALM
 github.com/xiaoqidun/jxlgo v1.0.5/go.mod h1:ZMkpI+LA/3W0mzpCMjiyqfXvM+IViSDLh9jsQYoMaGc=
 github.com/xiaoqidun/jxrgo v1.0.8 h1:X6Ryi3FRYugFsmimorJjahbV5TASZY+rk5AJLyKMIL0=
 github.com/xiaoqidun/jxrgo v1.0.8/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
-github.com/xiaoqidun/ooxgo v0.0.0-20261222044715-dfd657c33a75 h1:fnvVVWrISJUmW8Nt0Xg3do28esYKEyCemP7FbsWlrvY=
-github.com/xiaoqidun/ooxgo v0.0.0-20261222044715-dfd657c33a75/go.mod h1:kvVTjF03pdV2VT9SlY0P/qmNtGfRWA103FIPmJa37Os=
+github.com/xiaoqidun/ooxgo v0.0.0-20261222090747-3fcbd4cf81c1 h1:HzXD6GKN1A5jlGu8zxB7ag45GwUBYML3p9e8D/xOUK4=
+github.com/xiaoqidun/ooxgo v0.0.0-20261222090747-3fcbd4cf81c1/go.mod h1:Lq9Zn44g/noFbwgEaIYEfRusDDyJQRxSXsQ9RGIybKA=
 github.com/xiaoqidun/pdfgo v1.1.13 h1:rD4BdROrxlu+sIDlgb6mSJ7XWtN7DNyo99EBKdrEYdk=
 github.com/xiaoqidun/pdfgo v1.1.13/go.mod h1:U53RygPwrR/K/LAHnqo6rkll/LocYwM/+k4JB0oAQW0=
 github.com/xiaoqidun/xpsgo v1.0.11 h1:OiFWdX154yvIEvfPOh0xVwe6A43QM2WLmoUuECxhF3M=

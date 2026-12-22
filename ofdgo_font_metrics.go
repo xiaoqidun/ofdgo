@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/go-text/typesetting/di"
@@ -37,7 +38,9 @@ import (
 	"github.com/go-text/typesetting/language"
 	"github.com/go-text/typesetting/shaping"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"golang.org/x/image/math/fixed"
+	"golang.org/x/text/encoding/charmap"
 )
 
 // fontShapingBufferLimit 限制字体实例长期保留的字形缓冲容量
@@ -249,6 +252,9 @@ type sfntFontBounds struct {
 	faceOnce              sync.Once
 	face                  FontFace
 	faceErr               error
+	styleOnce             sync.Once
+	styleBold             bool
+	styleItalic           bool
 }
 
 // glyphGeometry 将字体轮廓转换为纵轴向下的几何路径
@@ -275,6 +281,423 @@ type fontShaper struct {
 
 // shapingFace 固定双向排版的字体来源，不隐式替换字体
 type shapingFace struct{ face *typefont.Face }
+
+// sfntDataNumGlyphs 零分配读取独立SFNT数据maxp表中的字形总数
+// 入参: data SFNT字体字节
+// 返回: uint16 字形总数，无法识别时返回0
+func sfntDataNumGlyphs(data []byte) uint16 {
+	if len(data) < 12 {
+		return 0
+	}
+	numTables := int(binary.BigEndian.Uint16(data[4:6]))
+	if len(data) < 12+numTables*16 {
+		return 0
+	}
+	for i := range numTables {
+		pos := 12 + i*16
+		if data[pos] == 'm' && data[pos+1] == 'a' && data[pos+2] == 'x' && data[pos+3] == 'p' {
+			off := uint64(binary.BigEndian.Uint32(data[pos+8 : pos+12]))
+			length := uint64(binary.BigEndian.Uint32(data[pos+12 : pos+16]))
+			if length >= 6 && off+6 <= uint64(len(data)) {
+				return binary.BigEndian.Uint16(data[int(off)+4 : int(off)+6])
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+// sfntSerif 从OpenType OS/2表家族分类与PANOSE参数识别衬线字体
+// 入参: os2 OS/2表字节
+// 返回: bool 是否为衬线字体
+func sfntSerif(os2 []byte) bool {
+	if len(os2) >= 32 {
+		switch os2[30] {
+		case 1, 2, 3, 4, 5, 7:
+			return true
+		}
+	}
+	return len(os2) >= 42 && os2[32] == 2 && os2[33] >= 2 && os2[33] <= 10
+}
+
+// fontNameTokenStyle 识别单个小写字体名称词元携带的粗体与斜体语义
+// 入参: token 小写名称词元
+// 返回: bool 是否粗体, bool 是否斜体
+func fontNameTokenStyle(token string) (bool, bool) {
+	if token == "" {
+		return false, false
+	}
+	base := token
+	if len(base) > 2 && strings.HasSuffix(base, "mt") {
+		base = base[:len(base)-2]
+	}
+	switch base {
+	case "bolditalic", "boldoblique", "boldslanted", "italicbold", "obliquebold", "slantedbold",
+		"semibolditalic", "demibolditalic", "extrabolditalic", "ultrabolditalic",
+		"semiboldoblique", "demiboldoblique", "extraboldoblique", "ultraboldoblique",
+		"heavyitalic", "heavyoblique", "blackitalic", "blackoblique", "demiitalic", "demioblique":
+		return true, true
+	case "bold", "semibold", "demibold", "extrabold", "ultrabold", "heavy", "black", "demi":
+		return true, false
+	case "italic", "oblique", "slanted":
+		return false, true
+	}
+	for _, suffix := range [...]struct {
+		text   string
+		bold   bool
+		italic bool
+	}{
+		{"semibolditalic", true, true},
+		{"demibolditalic", true, true},
+		{"extrabolditalic", true, true},
+		{"ultrabolditalic", true, true},
+		{"semiboldoblique", true, true},
+		{"demiboldoblique", true, true},
+		{"heavyitalic", true, true},
+		{"blackitalic", true, true},
+		{"bolditalic", true, true},
+		{"boldoblique", true, true},
+		{"boldslanted", true, true},
+		{"italicbold", true, true},
+		{"obliquebold", true, true},
+		{"slantedbold", true, true},
+		{"semibold", true, false},
+		{"demibold", true, false},
+		{"extrabold", true, false},
+		{"ultrabold", true, false},
+		{"bold", true, false},
+		{"heavy", true, false},
+		{"black", true, false},
+		{"italic", false, true},
+		{"oblique", false, true},
+		{"slanted", false, true},
+	} {
+		if len(base) > len(suffix.text) && strings.HasSuffix(base, suffix.text) {
+			return suffix.bold, suffix.italic
+		}
+	}
+	return false, false
+}
+
+// fontNameExtraStyleFlags 基于已清理字体名与初步样式标志补充识别中文粗斜体词与英文分词样式
+// 入参: clean 已剥离子集前缀的字体名称, bold 已有粗体标志, italic 已有斜体标志
+// 返回: bool 合并后的粗体标志, bool 合并后的斜体标志
+func fontNameExtraStyleFlags(clean string, bold, italic bool) (bool, bool) {
+	if clean == "" || bold && italic {
+		return bold, italic
+	}
+	if !bold && (strings.Contains(clean, "粗") || strings.Contains(clean, "大黑") || strings.Contains(clean, "特黑") || strings.Contains(clean, "超黑") || strings.Contains(clean, "重黑")) {
+		bold = true
+	}
+	if !italic && (strings.Contains(clean, "斜体") || strings.Contains(clean, "倾斜")) {
+		italic = true
+	}
+	if bold && italic {
+		return true, true
+	}
+	for _, part := range strings.FieldsFunc(clean, func(r rune) bool {
+		return r == ' ' || r == '-' || r == '_' || r == ',' || r == '/' || r == '.' || r == '(' || r == ')' || r == '\t'
+	}) {
+		tb, ti := fontNameTokenStyle(strings.ToLower(part))
+		bold = bold || tb
+		italic = italic || ti
+		if bold && italic {
+			return true, true
+		}
+	}
+	return bold, italic
+}
+
+// fontNameStyleFlags 从清理后的字体名、字族名与子族名样式词提取粗斜体标志
+// 入参: names 候选名称列表
+// 返回: bool 是否粗体, bool 是否斜体
+func fontNameStyleFlags(names ...string) (bool, bool) {
+	var bold, italic bool
+	for _, raw := range names {
+		clean := codecpdf.EmbeddedFontName(strings.TrimSpace(raw))
+		if clean == "" {
+			continue
+		}
+		_, nb, ni := basefont.SplitNameStyle(clean)
+		bold, italic = fontNameExtraStyleFlags(clean, bold || nb, italic || ni)
+		if bold && italic {
+			return true, true
+		}
+	}
+	return bold, italic
+}
+
+// sfntDecodeNameTable 单次解码OpenType name表并同时提取主名称、字族名、子族名与去重全量名称列表
+// 入参: data name表原始字节
+// 返回: string 字体主名称, string 字体家族名称, string 字体子族名称, []string 去重全量名称列表
+func sfntDecodeNameTable(data []byte) (string, string, string, []string) {
+	if len(data) < 6 || binary.BigEndian.Uint16(data) > 1 {
+		return "", "", "", nil
+	}
+	count := int(binary.BigEndian.Uint16(data[2:]))
+	storage := int(binary.BigEndian.Uint16(data[4:]))
+	if 6+count*12 > storage || storage > len(data) {
+		return "", "", "", nil
+	}
+	type nameRec struct {
+		platform uint16
+		encoding uint16
+		language uint16
+		nameID   uint16
+	}
+	records := make([]nameRec, 0, count)
+	values := make(map[[4]uint16]string)
+	for i := range count {
+		off := 6 + i*12
+		rec := nameRec{
+			platform: binary.BigEndian.Uint16(data[off:]),
+			encoding: binary.BigEndian.Uint16(data[off+2:]),
+			language: binary.BigEndian.Uint16(data[off+4:]),
+			nameID:   binary.BigEndian.Uint16(data[off+6:]),
+		}
+		records = append(records, rec)
+		switch rec.nameID {
+		case 1, 2, 4, 6, 16, 17:
+		default:
+			continue
+		}
+		length := int(binary.BigEndian.Uint16(data[off+8:]))
+		start := storage + int(binary.BigEndian.Uint16(data[off+10:]))
+		end := start + length
+		if end > len(data) {
+			continue
+		}
+		var text string
+		switch {
+		case rec.platform == 0 || rec.platform == 3 && (rec.encoding == 0 || rec.encoding == 1 || rec.encoding == 10):
+			if length%2 != 0 {
+				continue
+			}
+			chars := make([]uint16, length/2)
+			for j := range chars {
+				chars[j] = binary.BigEndian.Uint16(data[start+j*2:])
+			}
+			text = string(utf16.Decode(chars))
+		case rec.platform == 1 && rec.encoding == 0:
+			text, _ = charmap.Macintosh.NewDecoder().String(string(data[start:end]))
+		default:
+			continue
+		}
+		values[[4]uint16{rec.platform, rec.encoding, rec.language, rec.nameID}] = text
+	}
+	pickFirst := func(ids ...uint16) string {
+		for _, id := range ids {
+			for _, rec := range records {
+				if rec.nameID != id {
+					continue
+				}
+				if v := values[[4]uint16{rec.platform, rec.encoding, rec.language, id}]; v != "" {
+					return v
+				}
+			}
+		}
+		return ""
+	}
+	var allNames []string
+	seen := make(map[string]bool)
+	for _, rec := range records {
+		key := [4]uint16{rec.platform, rec.encoding, rec.language, rec.nameID}
+		text := values[key]
+		switch rec.nameID {
+		case 1, 16:
+			key[3]++
+			if style := values[key]; style != "" && text != "" {
+				text += " " + style
+			}
+		case 4, 6:
+		default:
+			continue
+		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			continue
+		}
+		norm := basefont.NormalizeName(trimmed)
+		if norm == "" || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		allNames = append(allNames, trimmed)
+	}
+	return pickFirst(6, 4, 1), pickFirst(16, 1), pickFirst(17, 2), allNames
+}
+
+// sfntBinaryStyleFlags 从head与OS/2二进制表解析字体固有粗斜体标志
+// 入参: tables OpenType字表映射
+// 返回: bool 是否粗体, bool 是否斜体
+func sfntBinaryStyleFlags(tables map[string][]byte) (bool, bool) {
+	var bold, italic bool
+	if head := tables["head"]; len(head) >= 46 {
+		style := binary.BigEndian.Uint16(head[44:46])
+		bold = style&1 != 0
+		italic = style&2 != 0
+	}
+	if os2 := tables["OS/2"]; len(os2) >= 6 {
+		weight := binary.BigEndian.Uint16(os2[4:6])
+		if weight >= 600 && weight <= 1000 {
+			bold = true
+		}
+		if len(os2) >= 64 {
+			sel := binary.BigEndian.Uint16(os2[62:64])
+			if sel&32 != 0 {
+				bold = true
+			}
+			if sel&(1|512) != 0 {
+				italic = true
+			}
+		}
+	}
+	return bold, italic
+}
+
+// sfntTableStyleFlags 综合head、OS/2与name表解析字体真实粗斜体元数据
+// 入参: tables OpenType字表映射
+// 返回: bool 是否粗体, bool 是否斜体
+func sfntTableStyleFlags(tables map[string][]byte) (bool, bool) {
+	bold, italic := sfntBinaryStyleFlags(tables)
+	if (!bold || !italic) && len(tables["name"]) > 0 {
+		nb, ni := fontNameStyleFlags(basefont.NamesFromTable(tables["name"])...)
+		bold = bold || nb
+		italic = italic || ni
+	}
+	return bold, italic
+}
+
+// isBuiltinSFNTBackend 判断字体后端是否使用内置SFNT实现
+// 入参: backend 字体后端
+// 返回: bool 是否为内置SFNT后端
+func isBuiltinSFNTBackend(backend FontBackend) bool {
+	switch backend.(type) {
+	case SFNTBackend, *SFNTBackend, DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
+}
+
+// openFontWithDigest 优先透传已知SHA-256摘要打开字体，对内置只读字节免除大字体克隆
+// 入参: backend 字体后端, data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
+// 返回: FontMetrics 字体度量, error 解析错误
+func openFontWithDigest(backend FontBackend, data []byte, digest [32]byte, immutable bool) (FontMetrics, error) {
+	if isBuiltinSFNTBackend(backend) {
+		return openSFNTFont(data, digest, immutable)
+	}
+	if digestBackend, ok := backend.(FontDigestBackend); ok {
+		return digestBackend.OpenFontByDigest(data, digest)
+	}
+	return backend.OpenFont(data)
+}
+
+// newSFNTFontMetricsFromCached 基于已缓存的只读SFNT与完整只读字节构造字体度量实例
+// 入参: sfnt 只读SFNT实例, raw 完整只读独立字体字节, digest 内容摘要
+// 返回: *sfntFontMetrics 字体度量实例
+func newSFNTFontMetricsFromCached(sfnt *basefont.SFNT, raw []byte, digest [32]byte) *sfntFontMetrics {
+	var singleRaw []byte
+	if len(raw) >= 12 && !bytes.HasPrefix(raw, []byte("ttcf")) {
+		singleRaw = raw
+	}
+	metrics := &sfntFontMetrics{SFNT: sfnt, raw: singleRaw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
+	if digest != ([32]byte{}) && len(singleRaw) > 0 {
+		metrics.bounds.written = singleRaw
+		metrics.bounds.digest = digest
+		metrics.bounds.writeOnce.Do(func() {})
+	}
+	metrics.fontShaper = &fontShaper{metrics: metrics}
+	return metrics
+}
+
+// newLazySFNTFontMetrics 基于表级按需SFNT与元数据表目录指纹构造零整文件读盘的字体度量实例
+// 入参: sfnt 表级按需SFNT实例, digest 元数据表目录指纹
+// 返回: *sfntFontMetrics 懒加载字体度量实例
+func newLazySFNTFontMetrics(sfnt *basefont.SFNT, digest [32]byte) *sfntFontMetrics {
+	metrics := &sfntFontMetrics{SFNT: sfnt, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{digest: digest}}
+	metrics.fontShaper = &fontShaper{metrics: metrics}
+	return metrics
+}
+
+// openSFNTFont 按可选摘要复用进程级只读SFNT缓存构建字体度量
+// 入参: data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
+// 返回: FontMetrics 字体度量, error 解析错误
+func openSFNTFont(data []byte, digest [32]byte, immutable bool) (FontMetrics, error) {
+	converted, err := basefont.DefaultCFF2Font(data)
+	if err != nil {
+		return nil, err
+	}
+	convertedImmutable := immutable
+	if len(converted) != len(data) || (len(data) > 0 && &converted[0] != &data[0]) {
+		digest = [32]byte{}
+		convertedImmutable = true
+	}
+	if !convertedImmutable {
+		converted = bytes.Clone(converted)
+		convertedImmutable = true
+	}
+	sfnt, err := basefont.ParseSFNTCachedImmutableByDigest(digest, converted)
+	if err != nil {
+		return nil, err
+	}
+	return newSFNTFontMetricsFromCached(sfnt, converted, digest), nil
+}
+
+// canonicalLanguageTag 按BCP47语法校验并规范化语言标签，不引入外部语言包
+// 入参: raw 原始语言标签
+// 返回: string 规范化语言标签, error 语法错误
+func canonicalLanguageTag(raw string) (string, error) {
+	normalized := strings.ReplaceAll(raw, "_", "-")
+	if normalized == "" || strings.HasPrefix(normalized, "-") || strings.HasSuffix(normalized, "-") {
+		return "", fmt.Errorf("invalid language tag %q", raw)
+	}
+	parts := strings.Split(normalized, "-")
+	for i, part := range parts {
+		if len(part) == 0 || len(part) > 8 {
+			return "", fmt.Errorf("invalid language tag %q", raw)
+		}
+		alphaOnly := true
+		for j := 0; j < len(part); j++ {
+			c := part[j]
+			isAlpha := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+			isDigit := c >= '0' && c <= '9'
+			if !isAlpha && !isDigit {
+				return "", fmt.Errorf("invalid language tag %q", raw)
+			}
+			if !isAlpha {
+				alphaOnly = false
+			}
+		}
+		if i == 0 {
+			if part == "x" || part == "X" {
+				if len(parts) < 2 {
+					return "", fmt.Errorf("invalid language tag %q", raw)
+				}
+				parts[i] = "x"
+				continue
+			}
+			if !alphaOnly || len(part) == 1 || len(part) == 4 {
+				return "", fmt.Errorf("invalid language tag %q", raw)
+			}
+			parts[i] = strings.ToLower(part)
+			continue
+		}
+		if len(part) == 1 {
+			if i == len(parts)-1 {
+				return "", fmt.Errorf("invalid language tag %q", raw)
+			}
+			parts[i] = strings.ToLower(part)
+		} else if len(part) == 4 && alphaOnly && len(parts[i-1]) > 1 {
+			parts[i] = strings.ToUpper(part[:1]) + strings.ToLower(part[1:])
+		} else if (len(part) == 2 && alphaOnly || len(part) == 3 && !alphaOnly) && len(parts[i-1]) > 1 {
+			parts[i] = strings.ToUpper(part)
+		} else {
+			parts[i] = strings.ToLower(part)
+		}
+	}
+	return strings.Join(parts, "-"), nil
+}
 
 // available 判断已准备字体是否具备可用字库数据或表级按需度量实例
 // 返回: bool 是否可用
@@ -544,31 +967,6 @@ func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 	return prepared, nil
 }
 
-// sfntDataNumGlyphs 零分配读取独立SFNT数据maxp表中的字形总数
-// 入参: data SFNT字体字节
-// 返回: uint16 字形总数，无法识别时返回0
-func sfntDataNumGlyphs(data []byte) uint16 {
-	if len(data) < 12 {
-		return 0
-	}
-	numTables := int(binary.BigEndian.Uint16(data[4:6]))
-	if len(data) < 12+numTables*16 {
-		return 0
-	}
-	for i := range numTables {
-		pos := 12 + i*16
-		if data[pos] == 'm' && data[pos+1] == 'a' && data[pos+2] == 'x' && data[pos+3] == 'p' {
-			off := uint64(binary.BigEndian.Uint32(data[pos+8 : pos+12]))
-			length := uint64(binary.BigEndian.Uint32(data[pos+12 : pos+16]))
-			if length >= 6 && off+6 <= uint64(len(data)) {
-				return binary.BigEndian.Uint16(data[int(off)+4 : int(off)+6])
-			}
-			return 0
-		}
-	}
-	return 0
-}
-
 // fontDigest 计算字体字节内容的SHA-256摘要
 // 入参: data 字体数据
 // 返回: [32]byte 字体摘要
@@ -606,19 +1004,6 @@ func (r *Renderer) resetFontBackendCache() {
 			fonts.resetFonts()
 		}
 	}
-}
-
-// sfntSerif 从OpenType OS/2表家族分类与PANOSE参数识别衬线字体
-// 入参: os2 OS/2表字节
-// 返回: bool 是否为衬线字体
-func sfntSerif(os2 []byte) bool {
-	if len(os2) >= 32 {
-		switch os2[30] {
-		case 1, 2, 3, 4, 5, 7:
-			return true
-		}
-	}
-	return len(os2) >= 42 && os2[32] == 2 && os2[33] >= 2 && os2[33] <= 10
 }
 
 // ResolveFont 按需加载字体资源，保留内嵌数据及外部字体的名称、样式和集合索引匹配
@@ -672,9 +1057,22 @@ func (SFNTBackend) OpenFontResource(file FontFile, index int) (*FontResource, er
 	if err != nil {
 		return nil, err
 	}
-	name := basefont.SFNTName(sfnt, 6, 4, 1)
+	rawName, rawFamily, rawSubfamily, allNames := sfntDecodeNameTable(sfnt.Tables["name"])
+	name := codecpdf.EmbeddedFontName(strings.TrimSpace(rawName))
 	if name == "" {
 		return nil, fmt.Errorf("font has no name")
+	}
+	family := codecpdf.EmbeddedFontName(strings.TrimSpace(rawFamily))
+	bold, italic := sfntBinaryStyleFlags(sfnt.Tables)
+	if !bold || !italic {
+		nb, ni := fontNameStyleFlags(allNames...)
+		bold = bold || nb
+		italic = italic || ni
+		if !bold || !italic {
+			sb, si := fontNameStyleFlags(name, family, rawSubfamily)
+			bold = bold || sb
+			italic = italic || si
+		}
 	}
 	extension := ".ttf"
 	if sfnt.IsCFF {
@@ -682,7 +1080,7 @@ func (SFNTBackend) OpenFontResource(file FontFile, index int) (*FontResource, er
 	}
 	return &FontResource{
 		FontMetrics: sfntResourceMetrics{sfnt}, Data: data, Extension: extension,
-		Font:      Font{FontName: name, FamilyName: basefont.SFNTName(sfnt, 16, 1), Charset: "unicode", Bold: binary.BigEndian.Uint16(sfnt.Tables["head"][44:])&1 != 0, Italic: binary.BigEndian.Uint16(sfnt.Tables["head"][44:])&2 != 0, Serif: sfntSerif(sfnt.Tables["OS/2"]), FixedWidth: len(sfnt.Tables["post"]) >= 16 && binary.BigEndian.Uint32(sfnt.Tables["post"][12:]) != 0},
+		Font:      Font{FontName: name, FamilyName: family, Charset: "unicode", Bold: bold, Italic: italic, Serif: sfntSerif(sfnt.Tables["OS/2"]), FixedWidth: len(sfnt.Tables["post"]) >= 16 && binary.BigEndian.Uint32(sfnt.Tables["post"][12:]) != 0},
 		CanSubset: basefont.Subsettable(sfnt),
 	}, nil
 }
@@ -755,6 +1153,15 @@ func (f sfntFontMetrics) resolvedFace() (FontFace, error) {
 		return FontFace{}, f.bounds.faceErr
 	}
 	return f.bounds.face, nil
+}
+
+// styleFlags 惰性解析并缓存当前字体的真实粗斜体属性
+// 返回: bool 是否粗体, bool 是否斜体
+func (f sfntFontMetrics) styleFlags() (bool, bool) {
+	f.bounds.styleOnce.Do(func() {
+		f.bounds.styleBold, f.bounds.styleItalic = sfntTableStyleFlags(f.Tables)
+	})
+	return f.bounds.styleBold, f.bounds.styleItalic
 }
 
 // resolvedWrite 复用只读写出数据、摘要与首个字面信息，避免重复解析SFNT表
@@ -1051,137 +1458,6 @@ func (f sfntResourceMetrics) Write() []byte {
 		return nil
 	}
 	return slices.Clone(data)
-}
-
-// isBuiltinSFNTBackend 判断字体后端是否使用内置SFNT实现
-// 入参: backend 字体后端
-// 返回: bool 是否为内置SFNT后端
-func isBuiltinSFNTBackend(backend FontBackend) bool {
-	switch backend.(type) {
-	case SFNTBackend, *SFNTBackend, DefaultBackend, *DefaultBackend:
-		return true
-	default:
-		return false
-	}
-}
-
-// openFontWithDigest 优先透传已知SHA-256摘要打开字体，对内置只读字节免除大字体克隆
-// 入参: backend 字体后端, data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
-// 返回: FontMetrics 字体度量, error 解析错误
-func openFontWithDigest(backend FontBackend, data []byte, digest [32]byte, immutable bool) (FontMetrics, error) {
-	if isBuiltinSFNTBackend(backend) {
-		return openSFNTFont(data, digest, immutable)
-	}
-	if digestBackend, ok := backend.(FontDigestBackend); ok {
-		return digestBackend.OpenFontByDigest(data, digest)
-	}
-	return backend.OpenFont(data)
-}
-
-// newSFNTFontMetricsFromCached 基于已缓存的只读SFNT与完整只读字节构造字体度量实例
-// 入参: sfnt 只读SFNT实例, raw 完整只读独立字体字节, digest 内容摘要
-// 返回: *sfntFontMetrics 字体度量实例
-func newSFNTFontMetricsFromCached(sfnt *basefont.SFNT, raw []byte, digest [32]byte) *sfntFontMetrics {
-	var singleRaw []byte
-	if len(raw) >= 12 && !bytes.HasPrefix(raw, []byte("ttcf")) {
-		singleRaw = raw
-	}
-	metrics := &sfntFontMetrics{SFNT: sfnt, raw: singleRaw, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{}}
-	if digest != ([32]byte{}) && len(singleRaw) > 0 {
-		metrics.bounds.written = singleRaw
-		metrics.bounds.digest = digest
-		metrics.bounds.writeOnce.Do(func() {})
-	}
-	metrics.fontShaper = &fontShaper{metrics: metrics}
-	return metrics
-}
-
-// newLazySFNTFontMetrics 基于表级按需SFNT与元数据表目录指纹构造零整文件读盘的字体度量实例
-// 入参: sfnt 表级按需SFNT实例, digest 元数据表目录指纹
-// 返回: *sfntFontMetrics 懒加载字体度量实例
-func newLazySFNTFontMetrics(sfnt *basefont.SFNT, digest [32]byte) *sfntFontMetrics {
-	metrics := &sfntFontMetrics{SFNT: sfnt, outlines: &basefont.Outliner{Font: sfnt}, bounds: &sfntFontBounds{digest: digest}}
-	metrics.fontShaper = &fontShaper{metrics: metrics}
-	return metrics
-}
-
-// openSFNTFont 按可选摘要复用进程级只读SFNT缓存构建字体度量
-// 入参: data 字体字节, digest 可选SHA-256摘要, immutable 调用方是否保证data只读不可变
-// 返回: FontMetrics 字体度量, error 解析错误
-func openSFNTFont(data []byte, digest [32]byte, immutable bool) (FontMetrics, error) {
-	converted, err := basefont.DefaultCFF2Font(data)
-	if err != nil {
-		return nil, err
-	}
-	convertedImmutable := immutable
-	if len(converted) != len(data) || (len(data) > 0 && &converted[0] != &data[0]) {
-		digest = [32]byte{}
-		convertedImmutable = true
-	}
-	if !convertedImmutable {
-		converted = bytes.Clone(converted)
-		convertedImmutable = true
-	}
-	sfnt, err := basefont.ParseSFNTCachedImmutableByDigest(digest, converted)
-	if err != nil {
-		return nil, err
-	}
-	return newSFNTFontMetricsFromCached(sfnt, converted, digest), nil
-}
-
-// canonicalLanguageTag 按BCP47语法校验并规范化语言标签，不引入外部语言包
-// 入参: raw 原始语言标签
-// 返回: string 规范化语言标签, error 语法错误
-func canonicalLanguageTag(raw string) (string, error) {
-	normalized := strings.ReplaceAll(raw, "_", "-")
-	if normalized == "" || strings.HasPrefix(normalized, "-") || strings.HasSuffix(normalized, "-") {
-		return "", fmt.Errorf("invalid language tag %q", raw)
-	}
-	parts := strings.Split(normalized, "-")
-	for i, part := range parts {
-		if len(part) == 0 || len(part) > 8 {
-			return "", fmt.Errorf("invalid language tag %q", raw)
-		}
-		alphaOnly := true
-		for j := 0; j < len(part); j++ {
-			c := part[j]
-			isAlpha := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
-			isDigit := c >= '0' && c <= '9'
-			if !isAlpha && !isDigit {
-				return "", fmt.Errorf("invalid language tag %q", raw)
-			}
-			if !isAlpha {
-				alphaOnly = false
-			}
-		}
-		if i == 0 {
-			if part == "x" || part == "X" {
-				if len(parts) < 2 {
-					return "", fmt.Errorf("invalid language tag %q", raw)
-				}
-				parts[i] = "x"
-				continue
-			}
-			if !alphaOnly || len(part) == 1 || len(part) == 4 {
-				return "", fmt.Errorf("invalid language tag %q", raw)
-			}
-			parts[i] = strings.ToLower(part)
-			continue
-		}
-		if len(part) == 1 {
-			if i == len(parts)-1 {
-				return "", fmt.Errorf("invalid language tag %q", raw)
-			}
-			parts[i] = strings.ToLower(part)
-		} else if len(part) == 4 && alphaOnly && len(parts[i-1]) > 1 {
-			parts[i] = strings.ToUpper(part[:1]) + strings.ToLower(part[1:])
-		} else if (len(part) == 2 && alphaOnly || len(part) == 3 && !alphaOnly) && len(parts[i-1]) > 1 {
-			parts[i] = strings.ToUpper(part)
-		} else {
-			parts[i] = strings.ToLower(part)
-		}
-	}
-	return strings.Join(parts, "-"), nil
 }
 
 // ShapeText 使用默认选项塑形单行文字，不改动原文定位

@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -44,29 +45,25 @@ import (
 	"github.com/xiaoqidun/gfxgo/svg"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
+	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/ooxgo"
 )
 
-// OOXML与OFD物理度量换算基准、光栅分辨率、DOCX块类型、竖排标点模式及视觉效果滤镜常量
+// OOXML与OFD物理度量换算基准、光栅分辨率、DOCX块类型及竖排标点模式常量
 const (
-	ooxMMPerPt              = 25.4 / 72.0
-	ooxPtPerMM              = 72.0 / 25.4
-	ooxDefaultWidthPt       = 595.28
-	ooxDefaultHeightPt      = 841.89
-	ooxSVGFallbackDPI       = 300.0
-	ooxStampRasterDPI       = 300.0
-	ooxDocxBlockLine        = uint8(0)
-	ooxDocxBlockTable       = uint8(1)
-	ooxDocxBlockImage       = uint8(2)
-	ooxDocxBlockShape       = uint8(3)
-	ooxVertPunctNormal      = uint8(0)
-	ooxVertPunctRotate90    = uint8(1)
-	ooxVertPunctTopRight    = uint8(2)
-	ooxEffectFilterBlur     = uint8(0)
-	ooxEffectFilterShadow   = uint8(1)
-	ooxEffectFilterInnerSh  = uint8(2)
-	ooxEffectFilterGlow     = uint8(3)
-	ooxEffectFilterSoftEdge = uint8(4)
+	ooxMMPerPt           = 25.4 / 72.0
+	ooxPtPerMM           = 72.0 / 25.4
+	ooxDefaultWidthPt    = 595.28
+	ooxDefaultHeightPt   = 841.89
+	ooxSVGFallbackDPI    = 300.0
+	ooxStampRasterDPI    = 300.0
+	ooxDocxBlockLine     = uint8(0)
+	ooxDocxBlockTable    = uint8(1)
+	ooxDocxBlockImage    = uint8(2)
+	ooxDocxBlockShape    = uint8(3)
+	ooxVertPunctNormal   = uint8(0)
+	ooxVertPunctRotate90 = uint8(1)
+	ooxVertPunctTopRight = uint8(2)
 )
 
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
@@ -161,9 +158,10 @@ type ooxFontPtrKey struct {
 	index int
 }
 
-// ooxExtFontKey 按字体族与粗斜体样式去重命名外部字体
+// ooxExtFontKey 按字体族、字重档位与粗斜体样式去重命名外部字体
 type ooxExtFontKey struct {
 	family string
+	weight int
 	bold   bool
 	italic bool
 }
@@ -209,14 +207,23 @@ type ooxVertSlot struct {
 	centerY float64
 }
 
-// ooxEffectFilter 实现gfxgo.LocalFilter的三趟盒式近似高斯模糊与阴影发光柔边滤镜
-type ooxEffectFilter struct {
-	mode     uint8
-	radiusPx int
-	offsetX  int
-	offsetY  int
-	color    gfxgo.Color
-	margin   int
+// ooxFontVORGEntry 保存SFNT VORG表中单个字形的垂直原点纵坐标条目
+type ooxFontVORGEntry struct {
+	gid uint16
+	y   int16
+}
+
+// ooxFontOTMeta 缓存单套SFNT字体的GSUB竖排替换、GDEF附标类、VORG原点与vmtx顶部边距元数据
+type ooxFontOTMeta struct {
+	upem           float64
+	vertDefault    map[uint16]uint16
+	vertByLang     map[string]map[uint16]uint16
+	markGlyphs     map[uint16]bool
+	hasVORG        bool
+	defaultVOrigin int16
+	vorgEntries    []ooxFontVORGEntry
+	vmtx           []byte
+	numVMetrics    int
 }
 
 // ooxPlannedGlyph 保存SceneText单个字形预计算后的定位坐标、旋转方向、字体摘要键与彩色图层变换矩阵
@@ -245,7 +252,7 @@ type ooxTextGFXBitmap struct {
 	rect gfxgo.Rect
 }
 
-// ooxTextGFXPlan 保存SceneText离屏特效录制所需的预计算字形轮廓、画刷、彩色层、位图与世界包围盒
+// ooxTextGFXPlan 保存SceneText离屏特效录制所需的预计算字形轮廓、画刷、浮雕阴文标志、彩色层、位图与世界包围盒
 type ooxTextGFXPlan struct {
 	matPt       gfxgo.Matrix
 	worldBounds gfxgo.Rect
@@ -255,6 +262,9 @@ type ooxTextGFXPlan struct {
 	stroke      *ooxgo.SceneStroke
 	strokePaint gfxgo.Paint
 	hasStroke   bool
+	emboss      bool
+	imprint     bool
+	fontSize    float64
 	colorLayers []ooxTextGFXColorLayer
 	bitmaps     []ooxTextGFXBitmap
 }
@@ -295,6 +305,7 @@ type ooxImportSession struct {
 	fontTagByHash     map[ooxFontKey]uint64
 	fontHashByTag     map[uint64][32]byte
 	fontItalicByTag   map[uint64]bool
+	fontOTByTag       map[uint64]*ooxFontOTMeta
 	nextFontTag       uint64
 	fontDataKeep      [][]byte
 	fontsByExt        map[ooxExtFontKey]*ooxImportedFont
@@ -313,14 +324,14 @@ type ooxImportSession struct {
 
 // ooxExportTable 保存从OFDGo.Table标引或几何网格识别提取出的页面结构化表格及占用区域
 type ooxExportTable struct {
-	table             Table
-	framePt           gfxgo.Rect
-	objectIDs         map[string]bool
-	fontNames         map[string]string
-	anchors           [][]int
-	order             int
-	continuedFromPrev bool
-	repeatedHeader    bool
+	table              Table
+	framePt            gfxgo.Rect
+	objectIDs          map[string]bool
+	fontNames          map[string]string
+	anchors            [][]int
+	order              int
+	continuedFromPrev  bool
+	repeatedHeaderRows int
 }
 
 // ooxExtractedText 保存从OFD页面提取出的可编辑文本图元与排版属性（坐标单位pt）
@@ -328,6 +339,7 @@ type ooxExtractedText struct {
 	text        string
 	bounds      gfxgo.Rect
 	unrotBounds gfxgo.Rect
+	baselineY   float64
 	fontFamily  string
 	fontSize    float64
 	bold        bool
@@ -370,17 +382,23 @@ type ooxExtractedImage struct {
 	order    int
 }
 
-// ooxExtractedPage 汇总单页OFD提取出的尺寸、原点偏移、表格、文字、路径、图像与外链信息
+// ooxExtractedPage 汇总单页OFD提取出的尺寸、原点偏移、表格、文字、路径、图像、外链与可选原页渲染引用
 type ooxExtractedPage struct {
-	originX float64
-	originY float64
-	width   float64
-	height  float64
-	tables  []ooxExportTable
-	texts   []ooxExtractedText
-	paths   []ooxExtractedPath
-	images  []ooxExtractedImage
-	links   []PageLink
+	originX      float64
+	originY      float64
+	width        float64
+	height       float64
+	tables       []ooxExportTable
+	texts        []ooxExtractedText
+	paths        []ooxExtractedPath
+	images       []ooxExtractedImage
+	links        []PageLink
+	renderer     *Renderer
+	page         *PageContent
+	pageBox      Box
+	visualLines  []ooxVisualLine
+	linesReady   bool
+	clusterCache *ooxPageClusterCache
 }
 
 // ooxLinkPt 保存预转换至页面pt坐标系的页面外链热区与地址
@@ -391,20 +409,22 @@ type ooxLinkPt struct {
 
 // ooxPageCollector 实现PageVisitor以单遍遍历OFD页面并提取可编辑结构化图元
 type ooxPageCollector struct {
-	ctx      context.Context
-	renderer *Renderer
-	pageBox  Box
-	linksPt  []ooxLinkPt
-	tables   []ooxExportTable
-	texts    []ooxExtractedText
-	paths    []ooxExtractedPath
-	images   []ooxExtractedImage
-	order    int
+	ctx        context.Context
+	renderer   *Renderer
+	pageBox    Box
+	linksPt    []ooxLinkPt
+	tables     []ooxExportTable
+	texts      []ooxExtractedText
+	invisTexts []ooxExtractedText
+	paths      []ooxExtractedPath
+	images     []ooxExtractedImage
+	order      int
 }
 
 // ooxVisualLine 表示按阅读顺序聚合完成的单行视觉文本片段集合
 type ooxVisualLine struct {
 	bounds    gfxgo.Rect
+	baselineY float64
 	items     []ooxExtractedText
 	text      string
 	fontSize  float64
@@ -413,14 +433,59 @@ type ooxVisualLine struct {
 	maxOrder  int
 }
 
+// ooxTOCLineResult 缓存目录行解析结果供页面判定与段落生成阶段复用
+type ooxTOCLineResult struct {
+	parsed     bool
+	left       string
+	page       string
+	isPureDots bool
+	isEntry    bool
+}
+
 // ooxDocxBlockItem 表示DOCX页面按纵坐标排序的统一流式块（文本行、表格、图片或矢量图形）
 type ooxDocxBlockItem struct {
 	kind  uint8
 	y     float64
 	line  *ooxVisualLine
+	toc   ooxTOCLineResult
 	table *ooxExportTable
 	image *ooxExtractedImage
 	shape *ooxExtractedPath
+}
+
+// ooxSceneTablePageData 保存单页预提取的按表格标识分组的场景文本与按方向排序的水平和垂直边段
+type ooxSceneTablePageData struct {
+	textsByTable map[string][]*ooxgo.SceneText
+	hSegs        []ooxGridSeg
+	vSegs        []ooxGridSeg
+}
+
+// ooxPageClusterTextEntry 保存页内可见文字对象及其预计算的页面pt矩阵与包围盒
+type ooxPageClusterTextEntry struct {
+	to        TextObject
+	pagePtMat Matrix
+	rectPt    gfxgo.Rect
+}
+
+// ooxPageClusterGlyphKey 区分流程图框内文字栅格化缓存中的字体标识、字形编号与毫米字号
+type ooxPageClusterGlyphKey struct {
+	fontID string
+	gid    uint16
+	size   uint64
+}
+
+// ooxPageClusterFontCache 缓存流程图框内文字栅格化所需的单套字体度量与轮廓接口
+type ooxPageClusterFontCache struct {
+	metrics  FontMetrics
+	outliner FontOutlines
+}
+
+// ooxPageClusterCache 缓存同页多流程图集群复用的页内文字索引、字体度量与字形路径
+type ooxPageClusterCache struct {
+	scanned bool
+	entries []ooxPageClusterTextEntry
+	fonts   map[string]ooxPageClusterFontCache
+	glyphs  map[ooxPageClusterGlyphKey]gfxgo.Path
 }
 
 // ooxGridSeg 表示用于几何表格重建的水平或垂直基准线段（坐标单位pt）
@@ -466,12 +531,20 @@ type ooxDocxHFLine struct {
 	ruleOnTop  bool
 }
 
-// ooxDocxHFResult 保存检测出的多行页眉页脚模板与各页应剔除的正文行及分隔线索引
+// ooxDocxHFResult 保存检测出的奇偶页与首页页眉页脚模板、罗马/阿拉伯页码节信息与各页剔除索引
 type ooxDocxHFResult struct {
-	headerLines     []ooxDocxHFLine
-	footerLines     []ooxDocxHFLine
-	skipByPage      map[int]map[int]bool
-	skipPathsByPage map[int]map[int]bool
+	headerLines      []ooxDocxHFLine
+	evenHeaderLines  []ooxDocxHFLine
+	footerLines      []ooxDocxHFLine
+	evenFooterLines  []ooxDocxHFLine
+	differentOddEven bool
+	differentFirst   bool
+	headerDist       float64
+	footerDist       float64
+	romanFooterPages map[int]string
+	decimalStartPage int
+	skipByPage       map[int]map[int]bool
+	skipPathsByPage  map[int]map[int]bool
 }
 
 // ooxXLSXBlock 表示XLSX单页按Y坐标交错排布的表格或非表格文本段块
@@ -726,6 +799,7 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		fontTagByHash:   make(map[ooxFontKey]uint64),
 		fontHashByTag:   make(map[uint64][32]byte),
 		fontItalicByTag: make(map[uint64]bool),
+		fontOTByTag:     make(map[uint64]*ooxFontOTMeta),
 		fontsByExt:      make(map[ooxExtFontKey]*ooxImportedFont),
 		imagesByHash:    make(map[[32]byte]ooxCachedImage),
 		svgFontMu:       &sync.Mutex{},
@@ -747,15 +821,16 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 // 入参: tables 字体表映射
 // 返回: int 字重值（默认400）, bool 是否为斜体
 func ooxSFNTWeightAndItalicFromTables(tables map[string][]byte) (int, bool) {
+	bold, italic := sfntTableStyleFlags(tables)
 	weight := 400
 	if os2 := tables["OS/2"]; len(os2) >= 6 {
 		if w := int(binary.BigEndian.Uint16(os2[4:6])); w >= 100 && w <= 1000 {
 			weight = w
 		}
-	} else if sfntTablesBold(tables) {
+	} else if bold {
 		weight = 700
 	}
-	return weight, sfntTablesItalic(tables)
+	return weight, italic
 }
 
 // ooxBuildFontLookup 将Renderer配置的自定义字体目录与字体文件系统桥接为ooxgo.FontLookupFunc并支持FontQuery.Weight字重匹配
@@ -1954,14 +2029,131 @@ func ooxBuildArrowHeadPath(tip, dir gfxgo.Point, end *ooxgo.SceneLineEnd, lineW 
 	}
 }
 
-// ooxBuildTableFromScene 将ooxgo.SceneTable语义表格转换为符合OFDGo.Table校验契约的Table与元数据
-// 入参: st 源场景表格
+// ooxPrepareSceneTablePageData 单遍扫描页面场景元素，按表格标识预分组文本并提取排序后的水平与垂直边框线段
+// 入参: tables 本页场景表格列表, elems 所在页的场景元素列表
+// 返回: ooxSceneTablePageData 预提取的表格文本与有序边段数据
+func ooxPrepareSceneTablePageData(tables []ooxgo.SceneTable, elems []ooxgo.SceneElement) ooxSceneTablePageData {
+	data := ooxSceneTablePageData{textsByTable: make(map[string][]*ooxgo.SceneText)}
+	var unionBounds gfxgo.Rect
+	hasBounds := false
+	for _, st := range tables {
+		if st.Rows <= 0 || st.Cols <= 0 || st.Bounds.Width() <= 0 || st.Bounds.Height() <= 0 {
+			continue
+		}
+		exp := gfxgo.Rect{Min: gfxgo.Pt(st.Bounds.Min.X-4.0, st.Bounds.Min.Y-4.0), Max: gfxgo.Pt(st.Bounds.Max.X+4.0, st.Bounds.Max.Y+4.0)}
+		if !hasBounds {
+			unionBounds = exp
+			hasBounds = true
+		} else {
+			unionBounds = unionBounds.Union(exp)
+		}
+	}
+	if !hasBounds {
+		return data
+	}
+	matStack := []gfxgo.Matrix{gfxgo.Identity()}
+	for _, el := range elems {
+		switch el.Kind {
+		case ooxgo.SceneElementGroupPush:
+			cur := matStack[len(matStack)-1]
+			if el.Group != nil {
+				cur = ooxCombineMatrix(cur, el.Group.Matrix)
+			}
+			matStack = append(matStack, cur)
+		case ooxgo.SceneElementGroupPop:
+			if len(matStack) > 1 {
+				matStack = matStack[:len(matStack)-1]
+			}
+		case ooxgo.SceneElementText:
+			if el.Text != nil && el.Text.TableID != "" {
+				data.textsByTable[el.Text.TableID] = append(data.textsByTable[el.Text.TableID], el.Text)
+			}
+		case ooxgo.SceneElementPath:
+			if el.Path == nil || el.Path.Path.Empty() {
+				continue
+			}
+			curMat := ooxCombineMatrix(matStack[len(matStack)-1], el.Path.Matrix)
+			tp := el.Path.Path.Transform(curMat)
+			tb := tp.Bounds()
+			if tb.Max.X < tb.Min.X || tb.Max.Y < tb.Min.Y {
+				continue
+			}
+			tbExp := gfxgo.Rect{Min: gfxgo.Pt(tb.Min.X-0.5, tb.Min.Y-0.5), Max: gfxgo.Pt(tb.Max.X+0.5, tb.Max.Y+0.5)}
+			if tbExp.Intersect(unionBounds).Empty() {
+				continue
+			}
+			var stroke *ooxgo.SceneStroke
+			if el.Path.Stroke != nil && el.Path.Stroke.Width > 0 {
+				stroke = el.Path.Stroke
+			} else if el.Path.Fill.Kind == ooxgo.ScenePaintSolid && el.Path.Fill.Color.A > 0 {
+				if tb.Height() <= 3.0 && tb.Width() >= 4.0 {
+					stroke = &ooxgo.SceneStroke{Paint: el.Path.Fill, Width: max(tb.Height(), 0.5)}
+				} else if tb.Width() <= 3.0 && tb.Height() >= 4.0 {
+					stroke = &ooxgo.SceneStroke{Paint: el.Path.Fill, Width: max(tb.Width(), 0.5)}
+				}
+			}
+			if stroke == nil {
+				continue
+			}
+			if tb.Height() <= 3.0 && tb.Width() >= 4.0 {
+				data.hSegs = append(data.hSegs, ooxGridSeg{horiz: true, pos: tb.Center().Y, start: tb.Min.X, end: tb.Max.X, stroke: stroke})
+			} else if tb.Width() <= 3.0 && tb.Height() >= 4.0 {
+				data.vSegs = append(data.vSegs, ooxGridSeg{horiz: false, pos: tb.Center().X, start: tb.Min.Y, end: tb.Max.Y, stroke: stroke})
+			} else if el.Path.Stroke != nil {
+				var lastPt gfxgo.Point
+				hasLast := false
+				var firstPt gfxgo.Point
+				for seg := range tp.Segments() {
+					switch seg.Verb {
+					case gfxgo.VerbMove:
+						lastPt = seg.P0
+						firstPt = seg.P0
+						hasLast = true
+					case gfxgo.VerbLine:
+						if hasLast {
+							dx := math.Abs(seg.P0.X - lastPt.X)
+							dy := math.Abs(seg.P0.Y - lastPt.Y)
+							if dy <= 1.5 && dx >= 4.0 {
+								data.hSegs = append(data.hSegs, ooxGridSeg{horiz: true, pos: 0.5 * (lastPt.Y + seg.P0.Y), start: min(lastPt.X, seg.P0.X), end: max(lastPt.X, seg.P0.X), stroke: stroke})
+							} else if dx <= 1.5 && dy >= 4.0 {
+								data.vSegs = append(data.vSegs, ooxGridSeg{horiz: false, pos: 0.5 * (lastPt.X + seg.P0.X), start: min(lastPt.Y, seg.P0.Y), end: max(lastPt.Y, seg.P0.Y), stroke: stroke})
+							}
+						}
+						lastPt = seg.P0
+						hasLast = true
+					case gfxgo.VerbClose:
+						if hasLast {
+							dx := math.Abs(firstPt.X - lastPt.X)
+							dy := math.Abs(firstPt.Y - lastPt.Y)
+							if dy <= 1.5 && dx >= 4.0 {
+								data.hSegs = append(data.hSegs, ooxGridSeg{horiz: true, pos: 0.5 * (lastPt.Y + firstPt.Y), start: min(lastPt.X, firstPt.X), end: max(lastPt.X, firstPt.X), stroke: stroke})
+							} else if dx <= 1.5 && dy >= 4.0 {
+								data.vSegs = append(data.vSegs, ooxGridSeg{horiz: false, pos: 0.5 * (lastPt.X + firstPt.X), start: min(lastPt.Y, firstPt.Y), end: max(lastPt.Y, firstPt.Y), stroke: stroke})
+							}
+						}
+						hasLast = false
+					default:
+						hasLast = false
+					}
+				}
+			}
+		}
+	}
+	slices.SortFunc(data.hSegs, func(a, b ooxGridSeg) int { return cmp.Compare(a.pos, b.pos) })
+	slices.SortFunc(data.vSegs, func(a, b ooxGridSeg) int { return cmp.Compare(a.pos, b.pos) })
+	return data
+}
+
+// ooxBuildTableFromPreparedScene 基于单页预提取的文本分组与有序边框边段还原OFDGo.Table
+// 入参: st 源场景表格, pageData 预提取的页面表格文本与有序边段数据
 // 返回: Table 标准化OFD表格, Box 毫米外接尺寸, bool 是否有效
-func ooxBuildTableFromScene(st ooxgo.SceneTable) (Table, Box, bool) {
+func ooxBuildTableFromPreparedScene(st ooxgo.SceneTable, pageData ooxSceneTablePageData) (Table, Box, bool) {
 	if st.Rows <= 0 || st.Cols <= 0 || st.Bounds.Width() <= 0 || st.Bounds.Height() <= 0 {
 		return Table{}, Box{}, false
 	}
 	cols := make([]TableColumn, st.Cols)
+	colX := make([]float64, st.Cols+1)
+	colX[0] = st.Bounds.Min.X
 	defaultColW := st.Bounds.Width() / float64(st.Cols)
 	totalW := 0.0
 	for c := 0; c < st.Cols; c++ {
@@ -1969,6 +2161,7 @@ func ooxBuildTableFromScene(st ooxgo.SceneTable) (Table, Box, bool) {
 		if c < len(st.ColWidths) && st.ColWidths[c] > 0 {
 			wPt = st.ColWidths[c]
 		}
+		colX[c+1] = colX[c] + wPt
 		wMM := max(wPt*ooxMMPerPt, 1.0)
 		cols[c] = TableColumn{Width: wMM}
 		totalW += wMM
@@ -1985,6 +2178,8 @@ func ooxBuildTableFromScene(st ooxgo.SceneTable) (Table, Box, bool) {
 		}
 	}
 	rows := make([]TableRow, st.Rows)
+	rowY := make([]float64, st.Rows+1)
+	rowY[0] = st.Bounds.Min.Y
 	defaultRowH := st.Bounds.Height() / float64(st.Rows)
 	totalH := 0.0
 	for r := 0; r < st.Rows; r++ {
@@ -1992,9 +2187,81 @@ func ooxBuildTableFromScene(st ooxgo.SceneTable) (Table, Box, bool) {
 		if r < len(st.RowHeights) && st.RowHeights[r] > 0 {
 			hPt = st.RowHeights[r]
 		}
+		rowY[r+1] = rowY[r] + hPt
 		hMM := max(hPt*ooxMMPerPt, 1.0)
 		rows[r] = TableRow{Height: hMM, Header: r == 0 && firstRowShaded && !bodyShaded}
 		totalH += hMM
+	}
+	type cellCoord struct {
+		r, c int
+	}
+	cellTexts := make(map[cellCoord][]*ooxgo.SceneText)
+	if st.ID != "" {
+		for _, tx := range pageData.textsByTable[st.ID] {
+			if tx.TableRow >= 0 && tx.TableRow < st.Rows && tx.TableCol >= 0 && tx.TableCol < st.Cols {
+				cellTexts[cellCoord{r: tx.TableRow, c: tx.TableCol}] = append(cellTexts[cellCoord{r: tx.TableRow, c: tx.TableCol}], tx)
+			}
+		}
+	}
+	sliceRange := func(segs []ooxGridSeg, loPos, hiPos float64) []ooxGridSeg {
+		lo := sort.Search(len(segs), func(i int) bool { return segs[i].pos >= loPos })
+		hi := sort.Search(len(segs), func(i int) bool { return segs[i].pos > hiPos })
+		if lo >= hi {
+			return nil
+		}
+		return segs[lo:hi]
+	}
+	tableHSegs := sliceRange(pageData.hSegs, st.Bounds.Min.Y-4.5, st.Bounds.Max.Y+4.5)
+	tableVSegs := sliceRange(pageData.vSegs, st.Bounds.Min.X-4.5, st.Bounds.Max.X+4.5)
+	hasDetectedBorders := false
+	for _, sg := range tableHSegs {
+		if sg.end >= st.Bounds.Min.X-4.5 && sg.start <= st.Bounds.Max.X+4.5 {
+			hasDetectedBorders = true
+			break
+		}
+	}
+	if !hasDetectedBorders {
+		for _, sg := range tableVSegs {
+			if sg.end >= st.Bounds.Min.Y-4.5 && sg.start <= st.Bounds.Max.Y+4.5 {
+				hasDetectedBorders = true
+				break
+			}
+		}
+	}
+	matchEdgeBorder := func(horiz bool, fixedPos, spanStart, spanEnd float64) *TableBorder {
+		span := spanEnd - spanStart
+		if span <= 1.0 {
+			return nil
+		}
+		segs := tableVSegs
+		if horiz {
+			segs = tableHSegs
+		}
+		if len(segs) == 0 {
+			return ooxTableBorderNone
+		}
+		lo := sort.Search(len(segs), func(i int) bool { return segs[i].pos >= fixedPos-2.5 })
+		covered := 0.0
+		var best *ooxgo.SceneStroke
+		bestOv := 0.0
+		for i := lo; i < len(segs); i++ {
+			sg := segs[i]
+			if sg.pos > fixedPos+2.5 {
+				break
+			}
+			ov := min(sg.end, spanEnd) - max(sg.start, spanStart)
+			if ov > 0 {
+				covered += ov
+				if ov > bestOv+1e-3 || (math.Abs(ov-bestOv) <= 1e-3 && (best == nil || sg.stroke.Width >= best.Width)) {
+					bestOv = ov
+					best = sg.stroke
+				}
+			}
+		}
+		if covered >= span*0.55 && best != nil {
+			return ooxStrokeToTableBorder(best)
+		}
+		return ooxTableBorderNone
 	}
 	cells := make([][]TableCell, st.Rows)
 	for r := 0; r < st.Rows; r++ {
@@ -2042,15 +2309,78 @@ func ooxBuildTableFromScene(st ooxgo.SceneTable) (Table, Box, bool) {
 		case "center", "middle":
 			cell.VAlign = TableVAlignMiddle
 		}
-		txt := sanitizeTableText(sc.Text)
-		if txt != "" {
-			align := strings.ToLower(strings.TrimSpace(sc.Align))
-			if align != "left" && align != "center" && align != "right" && align != "justify" {
-				align = "left"
+		if hasDetectedBorders {
+			cb := sc.Bounds
+			if cb.Empty() {
+				cb = gfxgo.Rect{Min: gfxgo.Pt(colX[sc.Col], rowY[sc.Row]), Max: gfxgo.Pt(colX[sc.Col+cs], rowY[sc.Row+rs])}
 			}
-			cell.Content = RichText{
-				Layout: TextLayout{Align: align, Wrap: true},
-				Runs:   []RichTextRun{{Text: txt, Format: TextFormat{Size: 10.5 * ooxMMPerPt}}},
+			cell.Borders = TableBorders{
+				Top:    matchEdgeBorder(true, cb.Min.Y, cb.Min.X, cb.Max.X),
+				Bottom: matchEdgeBorder(true, cb.Max.Y, cb.Min.X, cb.Max.X),
+				Left:   matchEdgeBorder(false, cb.Min.X, cb.Min.Y, cb.Max.Y),
+				Right:  matchEdgeBorder(false, cb.Max.X, cb.Min.Y, cb.Max.Y),
+			}
+		}
+		align := strings.ToLower(strings.TrimSpace(sc.Align))
+		if align != "left" && align != "center" && align != "right" && align != "justify" {
+			align = "left"
+		}
+		tList := cellTexts[cellCoord{r: sc.Row, c: sc.Col}]
+		if len(tList) > 0 {
+			sort.SliceStable(tList, func(i, j int) bool {
+				yi := tList[i].Y
+				yj := tList[j].Y
+				tol := max(min(tList[i].FontSize, tList[j].FontSize)*0.45, 3.0)
+				if math.Abs(yi-yj) > tol {
+					return yi < yj
+				}
+				return tList[i].X < tList[j].X
+			})
+			var runs []RichTextRun
+			prevY := tList[0].Y
+			prevFS := max(tList[0].FontSize, 8.0)
+			for _, stx := range tList {
+				txt := sanitizeTableText(stx.Text)
+				if txt == "" {
+					continue
+				}
+				fs := stx.FontSize
+				if !finite(fs) || fs <= 0 {
+					fs = 10.5
+				}
+				if len(runs) > 0 && math.Abs(stx.Y-prevY) > max(min(fs, prevFS)*0.55, 3.5) {
+					runs = append(runs, RichTextRun{Text: "\n", Format: TextFormat{Size: fs * ooxMMPerPt}})
+				}
+				clr := stx.Color
+				if stx.Fill != nil && stx.Fill.Kind == ooxgo.ScenePaintSolid && stx.Fill.Color.A > 0 {
+					clr = stx.Fill.Color
+				}
+				fam := strings.TrimSpace(stx.FontFamily)
+				runs = append(runs, RichTextRun{
+					Text: txt,
+					Format: TextFormat{
+						Font:      fam,
+						Size:      fs * ooxMMPerPt,
+						Bold:      stx.Bold || stx.Weight >= 600,
+						Italic:    stx.Italic,
+						Underline: stx.Underline || (stx.UnderlineStyle != "" && stx.UnderlineStyle != "none"),
+						Strikeout: stx.Strikeout || stx.DoubleStrike,
+						Color:     ooxFormatRGB(clr),
+					},
+				})
+				prevY = stx.Y
+				prevFS = fs
+			}
+			if len(runs) > 0 {
+				cell.Content = RichText{Layout: TextLayout{Align: align, Wrap: true}, Runs: runs}
+			}
+		}
+		if len(cell.Content.Runs) == 0 {
+			if txt := sanitizeTableText(sc.Text); txt != "" {
+				cell.Content = RichText{
+					Layout: TextLayout{Align: align, Wrap: true},
+					Runs:   []RichTextRun{{Text: txt, Format: TextFormat{Size: 10.5 * ooxMMPerPt}}},
+				}
 			}
 		}
 		cells[sc.Row][sc.Col] = cell
@@ -2062,11 +2392,15 @@ func ooxBuildTableFromScene(st ooxgo.SceneTable) (Table, Box, bool) {
 			}
 		}
 	}
+	defStyle := TableBorder{Style: TableBorderSolid, Width: 0.25, Color: "128 128 128"}
+	if hasDetectedBorders {
+		defStyle = TableBorder{Style: TableBorderNone}
+	}
 	tbl := Table{
 		Columns: cols,
 		Rows:    rows,
 		Cells:   cells,
-		Style:   TableStyle{Border: TableBorder{Style: TableBorderSolid, Width: 0.25, Color: "128 128 128"}},
+		Style:   TableStyle{Border: defStyle},
 	}
 	if !tableGridValid(tbl) {
 		return Table{}, Box{}, false
@@ -2297,165 +2631,859 @@ func ooxVerticalPunctStyle(r rune) uint8 {
 	return ooxVertPunctNormal
 }
 
-// ooxBoxBlurRadii 按高斯标准差sigma计算三趟盒式模糊的整数半宽序列
-// 入参: sigma 高斯标准差像素值
-// 返回: [3]int 三趟盒式模糊半宽数组
-func ooxBoxBlurRadii(sigma float64) [3]int {
-	if sigma <= 0.1 {
-		return [3]int{0, 0, 0}
+// ooxNormalizeOTLangTag 将BCP47语言码或OpenType语言标签归一化为4字节OpenType语言系统标签
+// 入参: lang 语言字符串
+// 返回: string 归一化OpenType语言标签（无法识别返回空串）
+func ooxNormalizeOTLangTag(lang string) string {
+	s := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(lang, "_", "-")))
+	if s == "" {
+		return ""
 	}
-	wIdeal := math.Sqrt((12.0*sigma*sigma)/3.0 + 1.0)
-	wl := int(math.Floor(wIdeal))
-	if wl%2 == 0 {
-		wl--
+	switch {
+	case strings.HasPrefix(s, "zh-hk"), strings.HasPrefix(s, "zh-mo"):
+		return "ZHH "
+	case strings.HasPrefix(s, "zh-tw"), strings.HasPrefix(s, "zh-hant"):
+		return "ZHT "
+	case strings.HasPrefix(s, "zh"):
+		return "ZHS "
+	case strings.HasPrefix(s, "ja"):
+		return "JAN "
+	case strings.HasPrefix(s, "ko"):
+		return "KOR "
 	}
-	if wl < 1 {
-		wl = 1
+	if len(s) <= 4 {
+		up := strings.ToUpper(s)
+		for len(up) < 4 {
+			up += " "
+		}
+		return up
 	}
-	wu := wl + 2
-	mIdeal := (12.0*sigma*sigma - float64(3*wl*wl+12*wl+9)) / float64(-4*wl-4)
-	m := int(math.Round(mIdeal))
-	var res [3]int
-	for i := 0; i < 3; i++ {
-		if i < m {
-			res[i] = (wl - 1) / 2
+	return ""
+}
+
+// ooxParseFontOTMeta 从SFNT表映射解析GSUB竖排替换、GDEF附标类、VORG垂直原点与vmtx顶部边距元数据
+// 入参: tables SFNT字体表映射
+// 返回: *ooxFontOTMeta OpenType排版元数据缓存
+func ooxParseFontOTMeta(tables map[string][]byte) *ooxFontOTMeta {
+	if len(tables) == 0 {
+		return nil
+	}
+	meta := &ooxFontOTMeta{upem: 1000.0}
+	if head := tables["head"]; len(head) >= 20 {
+		if u := binary.BigEndian.Uint16(head[18:20]); u > 0 {
+			meta.upem = float64(u)
+		}
+	}
+	if vhea := tables["vhea"]; len(vhea) >= 36 {
+		meta.numVMetrics = int(binary.BigEndian.Uint16(vhea[34:36]))
+	}
+	if vmtx := tables["vmtx"]; len(vmtx) >= 4 && meta.numVMetrics > 0 {
+		meta.vmtx = vmtx
+	}
+	if vorg := tables["VORG"]; len(vorg) >= 8 {
+		meta.hasVORG = true
+		meta.defaultVOrigin = int16(binary.BigEndian.Uint16(vorg[4:6]))
+		cnt := int(binary.BigEndian.Uint16(vorg[6:8]))
+		if 8+cnt*4 <= len(vorg) && cnt > 0 {
+			meta.vorgEntries = make([]ooxFontVORGEntry, cnt)
+			for i := 0; i < cnt; i++ {
+				off := 8 + i*4
+				meta.vorgEntries[i] = ooxFontVORGEntry{
+					gid: binary.BigEndian.Uint16(vorg[off : off+2]),
+					y:   int16(binary.BigEndian.Uint16(vorg[off+2 : off+4])),
+				}
+			}
+		}
+	}
+	if gdef := tables["GDEF"]; len(gdef) >= 12 {
+		clsOff := int(binary.BigEndian.Uint16(gdef[4:6]))
+		if clsOff > 0 && clsOff+4 <= len(gdef) {
+			fmtVal := binary.BigEndian.Uint16(gdef[clsOff : clsOff+2])
+			switch fmtVal {
+			case 1:
+				if clsOff+6 <= len(gdef) {
+					startGID := binary.BigEndian.Uint16(gdef[clsOff+2 : clsOff+4])
+					cnt := int(binary.BigEndian.Uint16(gdef[clsOff+4 : clsOff+6]))
+					if clsOff+6+cnt*2 <= len(gdef) {
+						for i := 0; i < cnt; i++ {
+							if binary.BigEndian.Uint16(gdef[clsOff+6+i*2:clsOff+8+i*2]) == 3 {
+								if meta.markGlyphs == nil {
+									meta.markGlyphs = make(map[uint16]bool)
+								}
+								meta.markGlyphs[startGID+uint16(i)] = true
+							}
+						}
+					}
+				}
+			case 2:
+				cnt := int(binary.BigEndian.Uint16(gdef[clsOff+2 : clsOff+4]))
+				if clsOff+4+cnt*6 <= len(gdef) {
+					for i := 0; i < cnt; i++ {
+						off := clsOff + 4 + i*6
+						if binary.BigEndian.Uint16(gdef[off+4:off+6]) == 3 {
+							g0 := binary.BigEndian.Uint16(gdef[off : off+2])
+							g1 := binary.BigEndian.Uint16(gdef[off+2 : off+4])
+							if meta.markGlyphs == nil {
+								meta.markGlyphs = make(map[uint16]bool)
+							}
+							for g := uint32(g0); g <= uint32(g1); g++ {
+								meta.markGlyphs[uint16(g)] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if gsub := tables["GSUB"]; len(gsub) >= 10 {
+		scriptOff := int(binary.BigEndian.Uint16(gsub[4:6]))
+		featOff := int(binary.BigEndian.Uint16(gsub[6:8]))
+		lookupOff := int(binary.BigEndian.Uint16(gsub[8:10]))
+		parseCoverage := func(covOff int) []uint16 {
+			if covOff <= 0 || covOff+4 > len(gsub) {
+				return nil
+			}
+			cf := binary.BigEndian.Uint16(gsub[covOff : covOff+2])
+			cnt := int(binary.BigEndian.Uint16(gsub[covOff+2 : covOff+4]))
+			if cf == 1 && covOff+4+cnt*2 <= len(gsub) {
+				out := make([]uint16, cnt)
+				for i := 0; i < cnt; i++ {
+					out[i] = binary.BigEndian.Uint16(gsub[covOff+4+i*2 : covOff+6+i*2])
+				}
+				return out
+			}
+			if cf == 2 && covOff+4+cnt*6 <= len(gsub) {
+				var out []uint16
+				for i := 0; i < cnt; i++ {
+					off := covOff + 4 + i*6
+					sG := binary.BigEndian.Uint16(gsub[off : off+2])
+					eG := binary.BigEndian.Uint16(gsub[off+2 : off+4])
+					for g := uint32(sG); g <= uint32(eG); g++ {
+						out = append(out, uint16(g))
+					}
+				}
+				return out
+			}
+			return nil
+		}
+		applyLookup := func(lIdx int, dst map[uint16]uint16) {
+			if lookupOff <= 0 || lookupOff+2 > len(gsub) {
+				return
+			}
+			lCnt := int(binary.BigEndian.Uint16(gsub[lookupOff : lookupOff+2]))
+			if lIdx < 0 || lIdx >= lCnt || lookupOff+2+lCnt*2 > len(gsub) {
+				return
+			}
+			lPos := lookupOff + int(binary.BigEndian.Uint16(gsub[lookupOff+2+lIdx*2:lookupOff+4+lIdx*2]))
+			if lPos+6 > len(gsub) {
+				return
+			}
+			lType := binary.BigEndian.Uint16(gsub[lPos : lPos+2])
+			stCnt := int(binary.BigEndian.Uint16(gsub[lPos+4 : lPos+6]))
+			if lPos+6+stCnt*2 > len(gsub) {
+				return
+			}
+			for si := 0; si < stCnt; si++ {
+				stPos := lPos + int(binary.BigEndian.Uint16(gsub[lPos+6+si*2:lPos+8+si*2]))
+				effType := lType
+				if effType == 7 {
+					if stPos+8 > len(gsub) {
+						continue
+					}
+					effType = binary.BigEndian.Uint16(gsub[stPos+2 : stPos+4])
+					stPos += int(binary.BigEndian.Uint32(gsub[stPos+4 : stPos+8]))
+				}
+				if effType != 1 || stPos+6 > len(gsub) {
+					continue
+				}
+				sf := binary.BigEndian.Uint16(gsub[stPos : stPos+2])
+				cov := parseCoverage(stPos + int(binary.BigEndian.Uint16(gsub[stPos+2:stPos+4])))
+				if sf == 1 {
+					delta := int32(int16(binary.BigEndian.Uint16(gsub[stPos+4 : stPos+6])))
+					for _, g := range cov {
+						dst[g] = uint16((int32(g) + delta) & 0xFFFF)
+					}
+				} else if sf == 2 {
+					gCnt := int(binary.BigEndian.Uint16(gsub[stPos+4 : stPos+6]))
+					if stPos+6+gCnt*2 <= len(gsub) {
+						for ci := 0; ci < len(cov) && ci < gCnt; ci++ {
+							dst[cov[ci]] = binary.BigEndian.Uint16(gsub[stPos+6+ci*2 : stPos+8+ci*2])
+						}
+					}
+				}
+			}
+		}
+		type featEntry struct {
+			tag     string
+			lookups []int
+		}
+		var feats []featEntry
+		if featOff > 0 && featOff+2 <= len(gsub) {
+			fCnt := int(binary.BigEndian.Uint16(gsub[featOff : featOff+2]))
+			if featOff+2+fCnt*6 <= len(gsub) {
+				feats = make([]featEntry, fCnt)
+				for fi := 0; fi < fCnt; fi++ {
+					rec := featOff + 2 + fi*6
+					tag := string(gsub[rec : rec+4])
+					fPos := featOff + int(binary.BigEndian.Uint16(gsub[rec+4:rec+6]))
+					var lks []int
+					if (tag == "vert" || tag == "vrt2") && fPos+4 <= len(gsub) {
+						lc := int(binary.BigEndian.Uint16(gsub[fPos+2 : fPos+4]))
+						if fPos+4+lc*2 <= len(gsub) {
+							lks = make([]int, lc)
+							for li := 0; li < lc; li++ {
+								lks[li] = int(binary.BigEndian.Uint16(gsub[fPos+4+li*2 : fPos+6+li*2]))
+							}
+						}
+					}
+					feats[fi] = featEntry{tag: tag, lookups: lks}
+				}
+			}
+		}
+		collectLangSys := func(lsPos int, dst map[uint16]uint16) {
+			if lsPos <= 0 || lsPos+6 > len(gsub) {
+				return
+			}
+			fCnt := int(binary.BigEndian.Uint16(gsub[lsPos+4 : lsPos+6]))
+			if lsPos+6+fCnt*2 > len(gsub) {
+				return
+			}
+			for _, wantTag := range [2]string{"vert", "vrt2"} {
+				for i := 0; i < fCnt; i++ {
+					fIdx := int(binary.BigEndian.Uint16(gsub[lsPos+6+i*2 : lsPos+8+i*2]))
+					if fIdx >= 0 && fIdx < len(feats) && feats[fIdx].tag == wantTag {
+						for _, lk := range feats[fIdx].lookups {
+							applyLookup(lk, dst)
+						}
+					}
+				}
+			}
+		}
+		if scriptOff > 0 && scriptOff+2 <= len(gsub) {
+			sCnt := int(binary.BigEndian.Uint16(gsub[scriptOff : scriptOff+2]))
+			if scriptOff+2+sCnt*6 <= len(gsub) {
+				for si := 0; si < sCnt; si++ {
+					rec := scriptOff + 2 + si*6
+					sPos := scriptOff + int(binary.BigEndian.Uint16(gsub[rec+4:rec+6]))
+					if sPos+4 > len(gsub) {
+						continue
+					}
+					defOff := int(binary.BigEndian.Uint16(gsub[sPos : sPos+2]))
+					if defOff > 0 {
+						if meta.vertDefault == nil {
+							meta.vertDefault = make(map[uint16]uint16)
+						}
+						collectLangSys(sPos+defOff, meta.vertDefault)
+					}
+					lsCnt := int(binary.BigEndian.Uint16(gsub[sPos+2 : sPos+4]))
+					if sPos+4+lsCnt*6 <= len(gsub) {
+						for lsi := 0; lsi < lsCnt; lsi++ {
+							lRec := sPos + 4 + lsi*6
+							lTag := string(gsub[lRec : lRec+4])
+							lOff := int(binary.BigEndian.Uint16(gsub[lRec+4 : lRec+6]))
+							if lOff > 0 {
+								if meta.vertByLang == nil {
+									meta.vertByLang = make(map[string]map[uint16]uint16)
+								}
+								m := meta.vertByLang[lTag]
+								if m == nil {
+									m = make(map[uint16]uint16)
+									meta.vertByLang[lTag] = m
+								}
+								collectLangSys(sPos+lOff, m)
+							}
+						}
+					}
+				}
+			}
+		}
+		if len(meta.vertDefault) == 0 {
+			for _, wantTag := range [2]string{"vert", "vrt2"} {
+				for _, f := range feats {
+					if f.tag == wantTag && len(f.lookups) > 0 {
+						if meta.vertDefault == nil {
+							meta.vertDefault = make(map[uint16]uint16)
+						}
+						for _, lk := range f.lookups {
+							applyLookup(lk, meta.vertDefault)
+						}
+					}
+				}
+			}
+		}
+	}
+	return meta
+}
+
+// ooxFontVertGlyphForLang 按语言系统查询字体GSUB vert/vrt2竖排替换字形编号
+// 入参: meta 字体OpenType元数据, gid 原始字形编号, lang 语言标识
+// 返回: uint16 替换字形编号, bool 是否命中替换
+func ooxFontVertGlyphForLang(meta *ooxFontOTMeta, gid uint16, lang string) (uint16, bool) {
+	if meta == nil || gid == 0 {
+		return 0, false
+	}
+	if tag := ooxNormalizeOTLangTag(lang); tag != "" {
+		if m, ok := meta.vertByLang[tag]; ok {
+			if vg, hit := m[gid]; hit && vg != 0 && vg != gid {
+				return vg, true
+			}
+		}
+	}
+	if vg, hit := meta.vertDefault[gid]; hit && vg != 0 && vg != gid {
+		return vg, true
+	}
+	return 0, false
+}
+
+// ooxFontIsMarkGlyph 结合Unicode组合附标类别与GDEF GlyphClassDef判断字形是否为附标
+// 入参: meta 字体OpenType元数据, gid 字形编号, r Unicode码点
+// 返回: bool 是否为附标字形
+func ooxFontIsMarkGlyph(meta *ooxFontOTMeta, gid uint16, r rune) bool {
+	if unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
+		return true
+	}
+	return meta != nil && gid != 0 && meta.markGlyphs[gid]
+}
+
+// ooxFontVerticalOriginY 查询字体VORG表的字形垂直原点纵坐标（单位FUnits）
+// 入参: meta 字体OpenType元数据, gid 字形编号
+// 返回: float64 垂直原点Y, bool 是否存在VORG表
+func ooxFontVerticalOriginY(meta *ooxFontOTMeta, gid uint16) (float64, bool) {
+	if meta == nil || !meta.hasVORG {
+		return 0, false
+	}
+	lo, hi := 0, len(meta.vorgEntries)-1
+	for lo <= hi {
+		mid := (lo + hi) >> 1
+		e := meta.vorgEntries[mid]
+		if gid < e.gid {
+			hi = mid - 1
+		} else if gid > e.gid {
+			lo = mid + 1
 		} else {
-			res[i] = (wu - 1) / 2
+			return float64(e.y), true
 		}
 	}
-	return res
+	return float64(meta.defaultVOrigin), true
 }
 
-// ooxBoxBlurAlpha1Pass 对单通道Alpha平面执行O(W*H)可分离滑动窗口均值滤波
-// 入参: src 输入平面, tmp 水平缓冲, dst 输出平面, w 宽度像素, h 高度像素, r 滤波半径像素
-func ooxBoxBlurAlpha1Pass(src, tmp, dst []uint8, w, h, r int) {
-	if r <= 0 {
-		copy(dst, src)
-		return
+// ooxFontVerticalTSB 查询字体vmtx表的字形顶部边距（单位FUnits）
+// 入参: meta 字体OpenType元数据, gid 字形编号
+// 返回: float64 顶部边距TSB, bool 是否存在有效vmtx条目
+func ooxFontVerticalTSB(meta *ooxFontOTMeta, gid uint16) (float64, bool) {
+	if meta == nil || len(meta.vmtx) < 4 || meta.numVMetrics <= 0 {
+		return 0, false
 	}
-	diam := 2*r + 1
-	half := diam / 2
-	for y := 0; y < h; y++ {
-		row := y * w
-		fv := int(src[row])
-		lv := int(src[row+w-1])
-		acc := (r + 1) * fv
-		for j := 0; j < r; j++ {
-			idx := j
-			if idx >= w {
-				idx = w - 1
-			}
-			acc += int(src[row+idx])
+	idx := int(gid)
+	if idx < meta.numVMetrics {
+		off := idx*4 + 2
+		if off+2 <= len(meta.vmtx) {
+			return float64(int16(binary.BigEndian.Uint16(meta.vmtx[off : off+2]))), true
 		}
-		for x := 0; x < w; x++ {
-			ri := x + r
-			if ri >= w {
-				acc += lv
-			} else {
-				acc += int(src[row+ri])
-			}
-			li := x - r - 1
-			if li < 0 {
-				acc -= fv
-			} else {
-				acc -= int(src[row+li])
-			}
-			tmp[row+x] = uint8((acc + half) / diam)
+		return 0, false
+	}
+	off := meta.numVMetrics*4 + (idx-meta.numVMetrics)*2
+	if off+2 <= len(meta.vmtx) {
+		return float64(int16(binary.BigEndian.Uint16(meta.vmtx[off : off+2]))), true
+	}
+	return 0, false
+}
+
+// ooxNormalizeFontWeightBucket 将字体字重规整到标准百位档位并同步粗体标记
+// 入参: weight 原始字重, bold 原始粗体标记
+// 返回: int 规整字重档位, bool 是否达到粗体阈值
+func ooxNormalizeFontWeightBucket(weight int, bold bool) (int, bool) {
+	if weight <= 0 {
+		if bold {
+			return 700, true
+		}
+		return 400, false
+	}
+	w := ((weight + 50) / 100) * 100
+	if w < 100 {
+		w = 100
+	}
+	if w > 900 {
+		w = 900
+	}
+	if bold && w < 700 {
+		w = 700
+	}
+	return w, w >= 600 || bold
+}
+
+// ooxNormalizeFontFamily 剥离6位子集前缀并规范化方正与通用印刷字族名称，同时推导字体名隐含的粗斜体标记
+// 入参: raw 原始字体族或字体名
+// 返回: string 规范化字体族名, bool 字体名隐含粗体, bool 字体名隐含斜体
+func ooxNormalizeFontFamily(raw string) (string, bool, bool) {
+	s := codecpdf.EmbeddedFontName(strings.TrimSpace(raw))
+	if s == "" {
+		return "Microsoft YaHei", false, false
+	}
+	low := strings.ToLower(s)
+	inferredBold := strings.Contains(low, "bold") || strings.Contains(low, "semibold") || strings.Contains(low, "demibold") || strings.Contains(low, "extrabold") || strings.Contains(low, "black") || strings.Contains(low, "heavy") || strings.Contains(s, "粗")
+	inferredItalic := strings.Contains(low, "italic") || strings.Contains(low, "oblique")
+	base := s
+	if idx := strings.Index(base, "--"); idx > 0 {
+		base = base[:idx]
+	}
+	for _, suf := range []string{"-GBK-EUC-H", "-GBK-EUC-V", "-GBpc-EUC-H", "-GBpc-EUC-V", "-UniGB-UTF16-H", "-UniGB-UTF16-V", "-UTF8", "-H", "-V"} {
+		if strings.HasSuffix(base, suf) && len(base) > len(suf) {
+			base = base[:len(base)-len(suf)]
+			break
 		}
 	}
-	for x := 0; x < w; x++ {
-		fv := int(tmp[x])
-		lv := int(tmp[(h-1)*w+x])
-		acc := (r + 1) * fv
-		for j := 0; j < r; j++ {
-			idx := j
-			if idx >= h {
-				idx = h - 1
-			}
-			acc += int(tmp[idx*w+x])
+	if idx := strings.IndexByte(base, ','); idx > 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	up := strings.ToUpper(strings.TrimSpace(base))
+	var keyBuf [64]byte
+	keyBytes := keyBuf[:0]
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if c == '-' || c == '_' || c == ' ' {
+			continue
 		}
-		for y := 0; y < h; y++ {
-			bi := y + r
-			if bi >= h {
-				acc += lv
-			} else {
-				acc += int(tmp[bi*w+x])
-			}
-			ti := y - r - 1
-			if ti < 0 {
-				acc -= fv
-			} else {
-				acc -= int(tmp[ti*w+x])
-			}
-			dst[y*w+x] = uint8((acc + half) / diam)
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
+		keyBytes = append(keyBytes, c)
+	}
+	cleanKey := string(keyBytes)
+	switch {
+	case strings.HasPrefix(up, "E-HZ") || strings.HasPrefix(up, "E-BKB"):
+		return "Times New Roman", true, inferredItalic
+	case strings.HasPrefix(up, "E-BX"):
+		return "Times New Roman", inferredBold, true
+	case strings.HasPrefix(up, "E-BZ") || strings.HasPrefix(up, "E-B3") || strings.HasPrefix(up, "E-FZ"):
+		return "Times New Roman", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "fzssk") || strings.HasPrefix(cleanKey, "fzshusong") || strings.HasPrefix(cleanKey, "stsong") || strings.HasPrefix(cleanKey, "songti") || strings.HasPrefix(cleanKey, "adobesongstd"):
+		return "宋体", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "fzhtk") || strings.HasPrefix(cleanKey, "fzht") || strings.HasPrefix(cleanKey, "fzhei"):
+		return "黑体", true, inferredItalic
+	case strings.HasPrefix(cleanKey, "stheiti") || strings.HasPrefix(cleanKey, "heiti") || strings.HasPrefix(cleanKey, "adobeheitistd"):
+		return "黑体", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "fzxbsk") || strings.HasPrefix(cleanKey, "fzxiaobiaosong"):
+		return "方正小标宋简体", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "fzktk") || strings.HasPrefix(cleanKey, "fzkai") || strings.HasPrefix(cleanKey, "stkaiti") || strings.HasPrefix(cleanKey, "kaiti"):
+		return "楷体", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "fzfsk") || strings.HasPrefix(cleanKey, "fzfangsong") || strings.HasPrefix(cleanKey, "stfangsong") || strings.HasPrefix(cleanKey, "fangsong"):
+		return "仿宋", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "fzzdxk") || strings.HasPrefix(cleanKey, "fzdengxian"):
+		return "等线", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "timesnewroman") || cleanKey == "times" || strings.HasPrefix(cleanKey, "timesroman") || strings.HasPrefix(cleanKey, "timesbold") || strings.HasPrefix(cleanKey, "timesitalic"):
+		return "Times New Roman", inferredBold, inferredItalic
+	case strings.HasPrefix(cleanKey, "couriernew") || cleanKey == "courier" || strings.HasPrefix(cleanKey, "courierbold"):
+		return "Courier New", inferredBold, inferredItalic
+	}
+	return base, inferredBold, inferredItalic
+}
+
+// ooxFontCategory 将字族归类为衬线、无衬线黑体、楷体或等宽大类用于段落合并隔离
+// 入参: fam 规范化字体族名
+// 返回: string 字族大类标识
+func ooxFontCategory(fam string) string {
+	low := strings.ToLower(strings.TrimSpace(fam))
+	switch {
+	case strings.Contains(low, "黑") || strings.Contains(low, "hei") || strings.Contains(low, "yahei") || strings.Contains(low, "雅黑") || strings.Contains(low, "等线") || strings.Contains(low, "dengxian") || strings.Contains(low, "arial") || strings.Contains(low, "helvetica") || strings.Contains(low, "calibri") || strings.Contains(low, "sans"):
+		return "sans"
+	case strings.Contains(low, "楷") || strings.Contains(low, "kai"):
+		return "kai"
+	case strings.Contains(low, "courier") || strings.Contains(low, "consolas") || strings.Contains(low, "mono"):
+		return "mono"
+	default:
+		return "serif"
 	}
 }
 
-// ooxBoxBlurAlpha3PassInto 在调用方提供的三块等长缓冲区上对单通道Alpha平面执行三趟近似高斯模糊
-// 入参: cur 输入与当前缓冲, tmp 水平临时缓冲, dst 乒乓输出缓冲, w 宽度像素, h 高度像素, radius 模糊半径像素
-// 返回: []uint8 模糊结果切片
-func ooxBoxBlurAlpha3PassInto(cur, tmp, dst []uint8, w, h, radius int) []uint8 {
-	if w*h == 0 || radius <= 0 {
-		return cur
+// ooxEstimateLatinWidthRatio 估算非东亚字符的视觉字宽与字号比值用于修正方正全角宽hmtx与文本拆分
+// 入参: r Unicode码点
+// 返回: float64 字符宽占字号的比例
+func ooxEstimateLatinWidthRatio(r rune) float64 {
+	if ooxIsCJKRune(r) {
+		return 1.0
 	}
-	for _, r := range ooxBoxBlurRadii(float64(radius) * 0.5) {
-		if r > 0 {
-			ooxBoxBlurAlpha1Pass(cur, tmp, dst, w, h, r)
-			cur, dst = dst, cur
-		}
+	switch r {
+	case ' ', '\t':
+		return 0.28
+	case 'i', 'l', 'I', '!', '|', '.', ',', ':', ';', '\'', '`':
+		return 0.27
+	case 'f', 'j', 'r', 't', '(', ')', '[', ']', '{', '}', '/', '\\', '-', '"':
+		return 0.36
+	case 'm', 'w', 'M', 'W', '@', '%', '&', '—', '–':
+		return 0.74
 	}
-	return cur
+	if r >= 'A' && r <= 'Z' {
+		return 0.62
+	}
+	if r >= '0' && r <= '9' {
+		return 0.50
+	}
+	if r >= 'a' && r <= 'z' {
+		return 0.48
+	}
+	return 0.52
 }
 
-// ooxBoxBlurAlpha3Pass 对单通道Alpha平面执行三趟近似高斯模糊
-// 入参: src 输入平面, w 宽度像素, h 高度像素, radius 模糊半径像素
-// 返回: []uint8 模糊后的Alpha平面
-func ooxBoxBlurAlpha3Pass(src []uint8, w, h, radius int) []uint8 {
-	n := w * h
-	if n == 0 || radius <= 0 {
-		out := make([]uint8, n)
-		copy(out, src)
-		return out
+// ooxShouldSuppressAutoSpace 判断前后字符是否为全角标点附带白边或紧邻汉字场景以避免误插空格
+// 入参: prevR 前一个码点, nextR 后一个码点, gapRatio 视觉间隙与字号比值
+// 返回: bool 是否应抑制自动补空格
+func ooxShouldSuppressAutoSpace(prevR, nextR rune, gapRatio float64) bool {
+	if prevR == ' ' || nextR == ' ' || prevR == '\t' || nextR == '\t' {
+		return true
 	}
-	cur := make([]uint8, n)
-	copy(cur, src)
-	tmp := make([]uint8, n)
-	dst := make([]uint8, n)
-	return ooxBoxBlurAlpha3PassInto(cur, tmp, dst, w, h, radius)
+	switch prevR {
+	case '，', '。', '、', '：', '；', '！', '？', '）', '》', '」', '』', '】', '”', '’', '（', '《', '「', '『', '【', '“', '‘', '—', '…':
+		return gapRatio < 0.75
+	}
+	switch nextR {
+	case '，', '。', '、', '：', '；', '！', '？', '）', '》', '」', '』', '】', '”', '’', '（', '《', '「', '『', '【', '“', '‘', '—', '…':
+		return gapRatio < 0.75
+	}
+	if prevR == '.' && nextR >= '0' && nextR <= '9' {
+		return gapRatio < 0.85
+	}
+	if prevR >= '0' && prevR <= '9' && nextR == '.' {
+		return gapRatio < 0.65
+	}
+	if ooxIsCJKRune(prevR) && ooxIsCJKRune(nextR) {
+		return gapRatio < 0.48
+	}
+	return false
 }
 
-// ooxBoxBlurRGBA3Pass 对预乘RGBA8表面四分量独立执行三趟近似高斯模糊并复用三块临时缓冲
-// 入参: src 源预乘RGBA8表面, radius 模糊半径像素
-// 返回: *gfxgo.Surface 模糊后表面, error 表面创建错误
-func ooxBoxBlurRGBA3Pass(src *gfxgo.Surface, radius int) (*gfxgo.Surface, error) {
-	w, h := src.Width, src.Height
-	dst, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, src.Space)
-	if err != nil {
-		return nil, err
+// ooxParseRomanNumeral 解析ASCII罗马数字（1..199）或全角Unicode罗马数字（Ⅰ..Ⅻ、ⅰ..ⅻ）并返回整数值与大小写标记
+// 入参: s 原始文本
+// 返回: int 对应正整数, bool 是否小写, bool 是否合法罗马数字
+func ooxParseRomanNumeral(s string) (int, bool, bool) {
+	tr := strings.TrimSpace(s)
+	if tr == "" || utf8.RuneCountInString(tr) > 10 {
+		return 0, false, false
 	}
-	n := w * h
-	cur := make([]uint8, n)
-	tmp := make([]uint8, n)
-	buf := make([]uint8, n)
-	for c := 0; c < 4; c++ {
-		for y := 0; y < h; y++ {
-			row := src.Data[y*src.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				cur[base+x] = row[x*4+c]
-			}
+	runes := []rune(tr)
+	if len(runes) == 1 {
+		r := runes[0]
+		if r >= 0x2160 && r <= 0x216B {
+			return int(r-0x2160) + 1, false, true
 		}
-		blurred := ooxBoxBlurAlpha3PassInto(cur, tmp, buf, w, h, radius)
-		for y := 0; y < h; y++ {
-			row := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				row[x*4+c] = blurred[base+x]
-			}
+		if r >= 0x2170 && r <= 0x217B {
+			return int(r-0x2170) + 1, true, true
 		}
 	}
-	return dst, nil
+	allUpper := true
+	allLower := true
+	valOf := func(r rune) int {
+		switch r {
+		case 'I', 'i':
+			return 1
+		case 'V', 'v':
+			return 5
+		case 'X', 'x':
+			return 10
+		case 'L', 'l':
+			return 50
+		case 'C', 'c':
+			return 100
+		default:
+			return 0
+		}
+	}
+	total := 0
+	for i, r := range runes {
+		v := valOf(r)
+		if v == 0 {
+			return 0, false, false
+		}
+		if r >= 'a' && r <= 'z' {
+			allUpper = false
+		} else {
+			allLower = false
+		}
+		if i+1 < len(runes) {
+			nv := valOf(runes[i+1])
+			if nv > v {
+				total -= v
+				continue
+			}
+		}
+		total += v
+	}
+	if (!allUpper && !allLower) || total <= 0 || total > 199 {
+		return 0, false, false
+	}
+	return total, allLower, true
+}
+
+// ooxIsContinuedTableCaption 判断文本行是否为中英文跨页续表标题（如表2(续)、续表、Table 2 (continued)）
+// 入参: s 视觉行文本
+// 返回: bool 是否为续表标题
+func ooxIsContinuedTableCaption(s string) bool {
+	tr := strings.TrimSpace(s)
+	if tr == "" || utf8.RuneCountInString(tr) > 40 {
+		return false
+	}
+	compact := strings.ReplaceAll(strings.ReplaceAll(tr, " ", ""), "\t", "")
+	if strings.HasPrefix(compact, "续表") {
+		return true
+	}
+	if strings.HasPrefix(compact, "表") && (strings.Contains(compact, "(续)") || strings.Contains(compact, "（续）") || strings.Contains(compact, "(续表)") || strings.Contains(compact, "（续表）")) {
+		return true
+	}
+	low := strings.ToLower(tr)
+	if strings.HasPrefix(low, "table") && (strings.Contains(low, "continued") || strings.Contains(low, "cont.")) {
+		return true
+	}
+	return false
+}
+
+// ooxIsFigureOrTableCaption 判断文本行是否为图注或表注并返回类别标识
+// 入参: s 视觉行文本
+// 返回: string 类别（"table"、"figure"或空串）
+func ooxIsFigureOrTableCaption(s string) string {
+	tr := strings.TrimSpace(s)
+	if tr == "" || utf8.RuneCountInString(tr) > 64 {
+		return ""
+	}
+	runes := []rune(tr)
+	if len(runes) >= 2 && (runes[0] == '表' || runes[0] == '图') {
+		j := 1
+		for j < len(runes) && runes[j] == ' ' {
+			j++
+		}
+		if j < len(runes) && ((runes[j] >= '0' && runes[j] <= '9') || (runes[j] >= 'A' && runes[j] <= 'Z')) {
+			k := j + 1
+			for k < len(runes) && ((runes[k] >= '0' && runes[k] <= '9') || runes[k] == '.' || runes[k] == '-' || runes[k] == '—') {
+				k++
+			}
+			if k == len(runes) || runes[k] == ' ' || runes[k] == '　' || runes[k] == '(' || runes[k] == '（' || runes[k] == ':' || runes[k] == '：' {
+				if runes[0] == '表' {
+					return "table"
+				}
+				return "figure"
+			}
+		}
+	}
+	low := strings.ToLower(tr)
+	if strings.HasPrefix(low, "table ") {
+		return "table"
+	}
+	if strings.HasPrefix(low, "figure ") || strings.HasPrefix(low, "fig.") || strings.HasPrefix(low, "fig ") {
+		return "figure"
+	}
+	return ""
+}
+
+// ooxParseTOCLine 解析包含连续点线前导符与末尾页码的目录条目行
+// 入参: s 视觉行文本
+// 返回: string 剥离点线后的左标题, string 右侧页码, bool 是否为纯点线装饰行, bool 是否命中目录行
+func ooxParseTOCLine(s string) (string, string, bool, bool) {
+	tr := strings.TrimSpace(s)
+	if tr == "" {
+		return "", "", false, false
+	}
+	isDot := func(r rune) bool {
+		return r == '…' || r == '.' || r == '·' || r == '．' || r == '⋯'
+	}
+	runes := []rune(tr)
+	dotCount := 0
+	nonSpace := 0
+	for _, r := range runes {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		nonSpace++
+		if isDot(r) {
+			dotCount++
+		}
+	}
+	if nonSpace >= 3 && dotCount == nonSpace {
+		return "", "", true, false
+	}
+	runStart, runEnd := -1, -1
+	bestLen := 0
+	i := 0
+	for i < len(runes) {
+		if !isDot(runes[i]) {
+			i++
+			continue
+		}
+		s0 := i
+		dCnt := 0
+		for i < len(runes) && (isDot(runes[i]) || runes[i] == ' ' || runes[i] == '\t') {
+			if isDot(runes[i]) {
+				dCnt++
+			}
+			i++
+		}
+		e0 := i
+		for e0 > s0 && (runes[e0-1] == ' ' || runes[e0-1] == '\t') {
+			e0--
+		}
+		if dCnt >= 3 && dCnt > bestLen {
+			bestLen = dCnt
+			runStart = s0
+			runEnd = e0
+		}
+	}
+	if runStart < 0 || bestLen < 3 {
+		return "", "", false, false
+	}
+	left := strings.TrimSpace(string(runes[:runStart]))
+	right := strings.TrimSpace(string(runes[runEnd:]))
+	if left == "" || right == "" || utf8.RuneCountInString(right) > 12 {
+		return "", "", false, false
+	}
+	isDigits := true
+	for _, r := range right {
+		if r < '0' || r > '9' {
+			isDigits = false
+			break
+		}
+	}
+	if !isDigits {
+		if _, _, okR := ooxParseRomanNumeral(right); !okR {
+			return "", "", false, false
+		}
+	}
+	return left, right, false, true
+}
+
+// ooxIsCodeLine 判断单行视觉文本是否属于XML或Schema代码行
+// 入参: s 视觉行文本
+// 返回: bool 是否为代码行
+func ooxIsCodeLine(s string) bool {
+	tr := strings.TrimSpace(s)
+	if tr == "" {
+		return false
+	}
+	if strings.HasPrefix(tr, "<") && (strings.Contains(tr, ">") || strings.HasPrefix(tr, "</") || strings.HasPrefix(tr, "<?") || strings.HasPrefix(tr, "<!")) {
+		return true
+	}
+	if strings.HasPrefix(tr, "xmlns:") || strings.HasPrefix(tr, "targetNamespace=") || strings.HasSuffix(tr, "/>") {
+		return true
+	}
+	return false
+}
+
+// ooxIsStandardClauseLine 判断行文本是否为国标或技术文档编号标题并返回建议大纲级别
+// 入参: s 视觉行文本
+// 返回: int 标题级别（1..4，非标题返回0）
+func ooxIsStandardClauseLine(s string) int {
+	tr := strings.TrimSpace(s)
+	runes := []rune(tr)
+	if len(runes) == 0 || len(runes) > 54 {
+		return 0
+	}
+	last := runes[len(runes)-1]
+	if last == '。' || last == '，' || last == ',' || last == '；' || last == ';' || last == '：' || last == ':' {
+		return 0
+	}
+	compact := strings.ReplaceAll(strings.ReplaceAll(tr, " ", ""), "　", "")
+	switch compact {
+	case "前言", "目次", "目录", "引言", "参考文献", "索引":
+		return 1
+	}
+	if strings.HasPrefix(compact, "附录") && len([]rune(compact)) >= 3 {
+		r2 := []rune(compact)[2]
+		if r2 >= 'A' && r2 <= 'Z' {
+			return 1
+		}
+	}
+	if runes[0] >= '0' && runes[0] <= '9' {
+		i := 0
+		dots := 0
+		for i < len(runes) {
+			if runes[i] >= '0' && runes[i] <= '9' {
+				i++
+			} else if runes[i] == '.' && i > 0 && i+1 < len(runes) && runes[i+1] >= '0' && runes[i+1] <= '9' {
+				dots++
+				i++
+			} else {
+				break
+			}
+		}
+		if i > 0 && i < len(runes) && (runes[i] == ' ' || runes[i] == '\t' || runes[i] == '　') {
+			rest := strings.TrimSpace(string(runes[i:]))
+			if rest != "" && utf8.RuneCountInString(rest) <= 40 && dots <= 3 {
+				return dots + 1
+			}
+		}
+	}
+	if runes[0] >= 'A' && runes[0] <= 'Z' && len(runes) >= 4 && runes[1] == '.' && runes[2] >= '0' && runes[2] <= '9' {
+		i := 2
+		dots := 1
+		for i < len(runes) {
+			if runes[i] >= '0' && runes[i] <= '9' {
+				i++
+			} else if runes[i] == '.' && i+1 < len(runes) && runes[i+1] >= '0' && runes[i+1] <= '9' {
+				dots++
+				i++
+			} else {
+				break
+			}
+		}
+		if i < len(runes) && (runes[i] == ' ' || runes[i] == '\t' || runes[i] == '　') {
+			rest := strings.TrimSpace(string(runes[i:]))
+			if rest != "" && utf8.RuneCountInString(rest) <= 40 && dots <= 3 {
+				return min(dots+1, 4)
+			}
+		}
+	}
+	return 0
+}
+
+// ooxSplitTextAtX 在网格内部竖线xCut处按字符视觉宽比例将跨列文本精准拆分为左右两段
+// 入参: txt 原始提取文本, xCut 网格竖线横坐标pt
+// 返回: ooxExtractedText 左侧片段, ooxExtractedText 右侧片段, bool 是否成功拆分
+func ooxSplitTextAtX(txt ooxExtractedText, xCut float64) (ooxExtractedText, ooxExtractedText, bool) {
+	runes := []rune(txt.text)
+	if len(runes) < 2 || xCut <= txt.bounds.Min.X+1.0 || xCut >= txt.bounds.Max.X-1.0 {
+		return ooxExtractedText{}, ooxExtractedText{}, false
+	}
+	cum := make([]float64, len(runes)+1)
+	for i, r := range runes {
+		cum[i+1] = cum[i] + ooxEstimateLatinWidthRatio(r)
+	}
+	total := cum[len(runes)]
+	if total <= 0 {
+		return ooxExtractedText{}, ooxExtractedText{}, false
+	}
+	ratio := (xCut - txt.bounds.Min.X) / txt.bounds.Width()
+	target := ratio * total
+	bestIdx := 1
+	bestScore := math.Inf(1)
+	for i := 1; i < len(runes); i++ {
+		dist := math.Abs(cum[i] - target)
+		score := dist
+		prevR, nextR := runes[i-1], runes[i]
+		if prevR == ' ' || nextR == ' ' {
+			score -= 0.45
+		} else if (prevR >= 'a' && prevR <= 'z') && ((nextR >= 'A' && nextR <= 'Z') || nextR == 'x') {
+			score -= 0.25
+		} else if (prevR >= 'a' && prevR <= 'z') && nextR == ':' {
+			score += 0.35
+		} else if ooxIsCJKRune(prevR) != ooxIsCJKRune(nextR) {
+			score -= 0.20
+		}
+		if score < bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	leftStr := strings.TrimSpace(string(runes[:bestIdx]))
+	rightStr := strings.TrimSpace(string(runes[bestIdx:]))
+	if leftStr == "" || rightStr == "" {
+		return ooxExtractedText{}, ooxExtractedText{}, false
+	}
+	left := txt
+	left.text = leftStr
+	left.bounds = gfxgo.Rect{Min: txt.bounds.Min, Max: gfxgo.Pt(xCut-0.5, txt.bounds.Max.Y)}
+	left.unrotBounds = left.bounds
+	right := txt
+	right.text = rightStr
+	right.bounds = gfxgo.Rect{Min: gfxgo.Pt(xCut+0.5, txt.bounds.Min.Y), Max: txt.bounds.Max}
+	right.unrotBounds = right.bounds
+	return left, right, true
 }
 
 // ooxHasActiveEffects 判断SceneEffects是否包含任意有效视觉效果
@@ -2593,7 +3621,7 @@ func ooxEstimateEffectBoundsPt(base gfxgo.Rect, eff *ooxgo.SceneEffects) gfxgo.R
 	return gfxgo.Rect{Min: gfxgo.Pt(out.Min.X-pad, out.Min.Y-pad), Max: gfxgo.Pt(out.Max.X+pad, out.Max.Y+pad)}
 }
 
-// ooxRecordWithEffects 在gfxgo.Recorder中按标准合成顺序录制外阴影、发光、本体滤镜、本体与倒影
+// ooxRecordWithEffects 在gfxgo.Recorder中复用gfxgo内置高性能LocalFilter按标准合成顺序录制外阴影、发光、本体滤镜、本体与倒影
 // 入参: rec 录制器, eff 视觉效果集合, worldBounds 世界包围盒pt, filterScale 像素缩放倍率, includeBody 是否绘制本体, draw 本体绘制闭包
 func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBounds gfxgo.Rect, filterScale float64, includeBody bool, draw func(r *gfxgo.Recorder)) {
 	if !ooxHasActiveEffects(eff) {
@@ -2606,7 +3634,7 @@ func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBou
 		filterScale = 1.0
 	}
 	if sh := eff.OuterShadow; sh != nil {
-		blurPx := max(0, int(math.Round(sh.Blur*filterScale)))
+		blurSigma := max(0.0, sh.Blur*filterScale*0.5)
 		shClr := sh.Color
 		if shClr.A <= 0 {
 			shClr = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.35}
@@ -2617,11 +3645,10 @@ func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBou
 		}
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &ooxEffectFilter{
-				mode:     ooxEffectFilterShadow,
-				radiusPx: blurPx,
-				color:    shClr,
-				margin:   max(blurPx*2, 1),
+			Filter: gfxgo.DropShadowFilter{
+				Radius:     blurSigma,
+				Color:      shClr,
+				ShadowOnly: true,
 			},
 		})
 		draw(rec)
@@ -2629,18 +3656,17 @@ func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBou
 		rec.Restore()
 	}
 	if gl := eff.Glow; gl != nil && gl.Radius > 0 {
-		radPx := max(1, int(math.Round(gl.Radius*filterScale)))
+		radSigma := max(0.5, gl.Radius*filterScale*0.5)
 		glClr := gl.Color
 		if glClr.A <= 0 {
 			glClr.A = 0.45
 		}
 		rec.PushLayer(gfxgo.LayerSpec{
 			Isolated: true,
-			Filter: &ooxEffectFilter{
-				mode:     ooxEffectFilterGlow,
-				radiusPx: radPx,
-				color:    glClr,
-				margin:   radPx * 2,
+			Filter: gfxgo.GlowFilter{
+				Radius:   radSigma,
+				Color:    glClr,
+				GlowOnly: true,
 			},
 		})
 		draw(rec)
@@ -2649,54 +3675,39 @@ func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBou
 	if includeBody {
 		pushedMain := 0
 		if se := eff.SoftEdge; se != nil && se.Radius > 0 {
-			radPx := max(1, int(math.Round(se.Radius*filterScale)))
 			rec.PushLayer(gfxgo.LayerSpec{
 				Isolated: true,
-				Filter: &ooxEffectFilter{
-					mode:     ooxEffectFilterSoftEdge,
-					radiusPx: radPx,
-					margin:   radPx * 2,
+				Filter: gfxgo.SoftEdgeFilter{
+					Radius: max(1.0, se.Radius*filterScale),
 				},
 			})
 			pushedMain++
 		}
 		if bl := eff.Blur; bl != nil && bl.Radius > 0 {
-			radPx := max(1, int(math.Round(bl.Radius*filterScale)))
 			rec.PushLayer(gfxgo.LayerSpec{
 				Isolated: true,
-				Filter: &ooxEffectFilter{
-					mode:     ooxEffectFilterBlur,
-					radiusPx: radPx,
-					margin:   radPx * 2,
+				Filter: gfxgo.BlurFilter{
+					Radius: max(0.5, bl.Radius*filterScale*0.5),
 				},
 			})
 			pushedMain++
 		}
 		if is := eff.InnerShadow; is != nil {
 			rad := is.Dir * math.Pi / 180.0
-			ox := int(math.Round(is.Dist * math.Cos(rad) * filterScale))
-			oy := int(math.Round(is.Dist * math.Sin(rad) * filterScale))
-			blurPx := max(1, int(math.Round(is.Blur*filterScale)))
+			ox := is.Dist * math.Cos(rad) * filterScale
+			oy := is.Dist * math.Sin(rad) * filterScale
+			blurSigma := max(0.5, is.Blur*filterScale*0.5)
 			isClr := is.Color
 			if isClr.A <= 0 {
 				isClr = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.4}
 			}
-			ax, ay := ox, oy
-			if ax < 0 {
-				ax = -ax
-			}
-			if ay < 0 {
-				ay = -ay
-			}
 			rec.PushLayer(gfxgo.LayerSpec{
 				Isolated: true,
-				Filter: &ooxEffectFilter{
-					mode:     ooxEffectFilterInnerSh,
-					radiusPx: blurPx,
-					offsetX:  ox,
-					offsetY:  oy,
-					color:    isClr,
-					margin:   max(blurPx*2, max(ax, ay)+1),
+				Filter: gfxgo.InnerShadowFilter{
+					DX:     ox,
+					DY:     oy,
+					Radius: blurSigma,
+					Color:  isClr,
 				},
 			})
 			pushedMain++
@@ -2726,8 +3737,7 @@ func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBou
 			},
 		}
 		if rf.Blur > 0 {
-			bPx := max(1, int(math.Round(rf.Blur*filterScale)))
-			layer.Filter = &ooxEffectFilter{mode: ooxEffectFilterBlur, radiusPx: bPx, margin: bPx * 2}
+			layer.Filter = gfxgo.BlurFilter{Radius: max(0.5, rf.Blur*filterScale*0.5)}
 		}
 		rec.Save()
 		rec.PushLayer(layer)
@@ -2903,7 +3913,7 @@ func ooxRecordSceneStrokeGFX(rec *gfxgo.Recorder, path gfxgo.Path, st *ooxgo.Sce
 	}
 }
 
-// ooxRecordSceneTextPlanToGFX 将预构建的SceneText离屏绘制计划与视觉效果录制到gfxgo.Recorder
+// ooxRecordSceneTextPlanToGFX 将预构建的SceneText离屏绘制计划、浮雕阴文与视觉效果录制到gfxgo.Recorder
 // 入参: rec 录制器, plan 预构建字形绘制计划, opacity 不透明度, filterScale 像素倍率, eff 视觉效果, includeBody 是否绘制文本本体
 func ooxRecordSceneTextPlanToGFX(rec *gfxgo.Recorder, plan *ooxTextGFXPlan, opacity, filterScale float64, eff *ooxgo.SceneEffects, includeBody bool) {
 	if rec == nil || plan == nil || plan.worldBounds.Empty() {
@@ -2912,6 +3922,26 @@ func ooxRecordSceneTextPlanToGFX(rec *gfxgo.Recorder, plan *ooxTextGFXPlan, opac
 	drawBody := func(r *gfxgo.Recorder) {
 		r.Save()
 		r.Concat(plan.matPt)
+		if (plan.emboss || plan.imprint) && len(plan.monoPaths) > 0 {
+			off := max(plan.fontSize*0.045, 0.45)
+			tlClr := gfxgo.Color{R: 1, G: 1, B: 1, A: 0.78}
+			brClr := gfxgo.Color{R: 0.25, G: 0.25, B: 0.25, A: 0.65}
+			if plan.imprint && !plan.emboss {
+				tlClr, brClr = brClr, tlClr
+			}
+			r.Save()
+			r.Concat(gfxgo.Translate(-off, -off))
+			for _, mp := range plan.monoPaths {
+				r.Fill(mp, gfxgo.FillNonZero, gfxgo.Solid(tlClr))
+			}
+			r.Restore()
+			r.Save()
+			r.Concat(gfxgo.Translate(off, off))
+			for _, mp := range plan.monoPaths {
+				r.Fill(mp, gfxgo.FillNonZero, gfxgo.Solid(brClr))
+			}
+			r.Restore()
+		}
 		for _, mp := range plan.monoPaths {
 			if plan.hasFill {
 				r.Fill(mp, gfxgo.FillNonZero, plan.fillPaint)
@@ -3472,6 +4502,15 @@ func ooxParseNumericString(s string) (float64, string, bool) {
 	if clean[0] == '0' && len(clean) > 1 && clean[1] != '.' && currency == "" && !isPct && !isPermille {
 		return 0, "", false
 	}
+	if !neg && !accountingParen && currency == "" && !hasComma && !isPct && !isPermille && dotIdx > 0 {
+		intStr := clean[:dotIdx]
+		fracStr := clean[dotIdx+1:]
+		if len(intStr) <= 2 && len(fracStr) == 2 && (fracStr == "10" || fracStr == "20" || fracStr == "30" || fracStr == "40") {
+			if iv, iErr := strconv.Atoi(intStr); iErr == nil && iv >= 1 && iv <= 30 {
+				return 0, "", false
+			}
+		}
+	}
 	v, err := strconv.ParseFloat(clean, 64)
 	if err != nil || !finite(v) {
 		return 0, "", false
@@ -3525,6 +4564,98 @@ func ooxParseNumericString(s string) (float64, string, bool) {
 		return v, "0." + strings.Repeat("0", decPlaces), true
 	}
 	return v, "", true
+}
+
+// ooxIsClauseToken 判断短字符串是否为条款号、章节号或版本号（如4.1、4.10、6.2.1）以避免XLSX误转浮点
+// 入参: s 单元格原始文本
+// 返回: bool 是否为条款或章节编号
+func ooxIsClauseToken(s string) bool {
+	tr := strings.TrimSpace(s)
+	if len(tr) < 3 || len(tr) > 16 {
+		return false
+	}
+	parts := strings.Split(tr, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	for idx, p := range parts {
+		if len(p) == 0 || len(p) > 3 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+		if idx == 0 {
+			iv, err := strconv.Atoi(p)
+			if err != nil || iv < 1 || iv > 99 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ooxIsTextOnlyTableHeader 判断表格列头语义是否属于编号、条款、章节、版本或名称等非数值统计列
+// 入参: header 列头纯文本
+// 返回: bool 是否应保留原字符串不转为浮点数值
+func ooxIsTextOnlyTableHeader(header string) bool {
+	tr := strings.TrimSpace(header)
+	if tr == "" {
+		return false
+	}
+	low := strings.ToLower(tr)
+	for _, numKw := range []string{"金额", "价格", "单价", "总价", "费用", "税额", "数量", "占比", "比率", "税率", "合计", "总计", "小计", "收入", "支出", "预算", "amount", "price", "qty", "rate", "total"} {
+		if strings.Contains(low, numKw) {
+			return false
+		}
+	}
+	for _, kw := range []string{"编号", "序号", "条款", "章节", "条文", "版本", "代号", "标准号", "代码", "名称", "属性", "类型", "元素", "节点", "备注", "说明", "约束", "clause", "section", "version", "code", "name", "type"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return low == "no" || low == "no." || low == "id" || low == "ver"
+}
+
+// ooxEstimateExcelWrappedHeightPt 基于真实可用列宽与显式换行估算Excel自动换行单元格所需行高pt
+// 入参: text 单元格纯文本, fontSize 字号pt, colWidthPt 单元格实际可用列宽pt
+// 返回: float64 估算行高pt
+func ooxEstimateExcelWrappedHeightPt(text string, fontSize, colWidthPt float64) float64 {
+	if fontSize <= 0 {
+		fontSize = 10.0
+	}
+	lineH := max(fontSize*1.42, 14.5)
+	if strings.TrimSpace(text) == "" {
+		return max(lineH+4.0, 18.0)
+	}
+	availW := max(colWidthPt-8.0, fontSize*2.0)
+	totalLines := 0
+	for _, seg := range strings.Split(text, "\n") {
+		if seg == "" {
+			totalLines++
+			continue
+		}
+		segW := 0.0
+		for _, r := range seg {
+			if r > 0x7F {
+				segW += fontSize * 1.06
+			} else if r == ' ' || r == 'i' || r == 'l' || r == 'I' || r == '.' || r == ',' || r == ':' {
+				segW += fontSize * 0.38
+			} else if r >= 'A' && r <= 'Z' {
+				segW += fontSize * 0.72
+			} else {
+				segW += fontSize * 0.58
+			}
+		}
+		lines := max(1, int(math.Ceil(segW/availW)))
+		totalLines += lines
+	}
+	if totalLines < 1 {
+		totalLines = 1
+	}
+	return max(float64(totalLines)*lineH+4.0, 18.0)
 }
 
 // ooxParseDateString 识别常见ISO、斜杠、点分与中文日期时间串并返回time.Time及对应Excel日期格式码
@@ -3929,10 +5060,17 @@ func ooxHydrateTableFrames(r *Renderer, page *PageContent, pageBox Box, tables [
 							continue
 						}
 						if fd := r.fontDefinition(fid); fd != nil {
-							if fd.FamilyName != "" {
-								fnames[fid] = fd.FamilyName
-							} else if fd.FontName != "" {
-								fnames[fid] = fd.FontName
+							rawFam := fd.FamilyName
+							if rawFam == "" {
+								rawFam = fd.FontName
+							}
+							if rawFam != "" {
+								normFam, _, _ := ooxNormalizeFontFamily(rawFam)
+								if normFam != "" {
+									fnames[fid] = normFam
+								} else {
+									fnames[fid] = rawFam
+								}
 							}
 						}
 					}
@@ -3978,21 +5116,100 @@ func ooxExtractPage(ctx context.Context, r *Renderer, page *PageContent, pageBox
 		return nil, err
 	}
 	ep := &ooxExtractedPage{
-		originX: pageBox.X,
-		originY: pageBox.Y,
-		width:   pageBox.W * ooxPtPerMM,
-		height:  pageBox.H * ooxPtPerMM,
-		tables:  collector.tables,
-		texts:   collector.texts,
-		paths:   collector.paths,
-		images:  collector.images,
-		links:   links,
+		originX:  pageBox.X,
+		originY:  pageBox.Y,
+		width:    pageBox.W * ooxPtPerMM,
+		height:   pageBox.H * ooxPtPerMM,
+		tables:   collector.tables,
+		texts:    collector.texts,
+		paths:    collector.paths,
+		images:   collector.images,
+		links:    links,
+		renderer: r,
+		page:     page,
+		pageBox:  pageBox,
 	}
-	ooxAbsorbTextDecorations(ep)
+	if len(collector.invisTexts) > 0 {
+		origVisible := len(ep.texts)
+		type pathYEntry struct {
+			idx  int
+			minY float64
+		}
+		var candPaths []pathYEntry
+		if len(ep.paths) > 0 {
+			candPaths = make([]pathYEntry, 0, len(ep.paths))
+			for pi, p := range ep.paths {
+				if p.isLine || ooxIsHorizontalRule(p, 16.0) {
+					continue
+				}
+				candPaths = append(candPaths, pathYEntry{idx: pi, minY: p.bounds.Min.Y})
+			}
+			slices.SortFunc(candPaths, func(a, b pathYEntry) int { return cmp.Compare(a.minY, b.minY) })
+		}
+		dropPaths := make([]bool, len(ep.paths))
+		hasDrop := false
+		for _, inv := range collector.invisTexts {
+			if strings.TrimSpace(inv.text) == "" {
+				continue
+			}
+			dupVisible := false
+			invArea := max(inv.bounds.Width()*inv.bounds.Height(), 1.0)
+			for _, vis := range ep.texts[:origVisible] {
+				inter := inv.bounds.Intersect(vis.bounds)
+				if !inter.Empty() {
+					ovArea := inter.Width() * inter.Height()
+					minArea := min(invArea, max(vis.bounds.Width()*vis.bounds.Height(), 1.0))
+					if ovArea >= minArea*0.45 || ooxBoxCenterInRect(inv.bounds, vis.bounds) {
+						dupVisible = true
+						break
+					}
+				}
+			}
+			if dupVisible {
+				continue
+			}
+			ep.texts = append(ep.texts, inv)
+			if len(candPaths) == 0 {
+				continue
+			}
+			expBox := gfxgo.Rect{
+				Min: gfxgo.Pt(inv.bounds.Min.X-2.0, inv.bounds.Min.Y-2.0),
+				Max: gfxgo.Pt(inv.bounds.Max.X+2.0, inv.bounds.Max.Y+2.0),
+			}
+			minYLimit := expBox.Min.Y - 1.5
+			maxYLimit := expBox.Max.Y + 1.5
+			maxW := inv.bounds.Width() + 4.0
+			maxH := max(inv.fontSize*1.8, inv.bounds.Height()+4.0)
+			lo := sort.Search(len(candPaths), func(i int) bool { return candPaths[i].minY >= minYLimit })
+			for i := lo; i < len(candPaths); i++ {
+				if candPaths[i].minY > maxYLimit {
+					break
+				}
+				pi := candPaths[i].idx
+				if dropPaths[pi] {
+					continue
+				}
+				pb := ep.paths[pi].bounds
+				if pb.Width() <= maxW && pb.Height() <= maxH && ooxRectContainsRect(expBox, pb, 1.5) {
+					dropPaths[pi] = true
+					hasDrop = true
+				}
+			}
+		}
+		if hasDrop {
+			kept := ep.paths[:0]
+			for pi, p := range ep.paths {
+				if !dropPaths[pi] {
+					kept = append(kept, p)
+				}
+			}
+			ep.paths = kept
+		}
+	}
 	return ep, nil
 }
 
-// ooxAbsorbTextDecorations 识别紧贴文本底部或中部的水平细线并将其合并为文本的下划线或删除线属性
+// ooxAbsorbTextDecorations 识别紧贴非表格正文文本底部或中部的水平细线并将其合并为文本的下划线或删除线属性
 // 入参: ep 单页提取结果
 func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 	if ep == nil || len(ep.texts) == 0 || len(ep.paths) == 0 {
@@ -4021,7 +5238,7 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 			continue
 		}
 		segW := x1 - x0
-		if segW < 6.0 || thick > 2.5 {
+		if segW < 6.0 || thick > 2.5 || (ep.width > 0 && segW >= ep.width*0.42) {
 			continue
 		}
 		matched := false
@@ -4307,12 +5524,41 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 			}
 			for li, ln := range vLines {
 				if li > 0 {
-					runs = append(runs, RichTextRun{Text: "\n", Format: TextFormat{Size: ln.fontSize * ooxMMPerPt}})
+					prevLn := vLines[li-1]
+					prevTrim := strings.TrimSpace(prevLn.text)
+					curTrim := strings.TrimSpace(ln.text)
+					prevFilled := cb.Max.X-prevLn.bounds.Max.X <= max(prevLn.fontSize*2.4, 18.0)
+					_, _, curIsList := ooxDetectListPrefix(curTrim)
+					curSpecialStart := curIsList || strings.HasPrefix(curTrim, "[") || strings.HasPrefix(curTrim, "【") || strings.HasPrefix(curTrim, "注") || strings.HasPrefix(curTrim, "——") || strings.Contains(curTrim, "———")
+					prevExplicitBreak := strings.HasSuffix(prevTrim, ":") || strings.HasSuffix(prevTrim, "：") || strings.HasSuffix(prevTrim, ";") || strings.HasSuffix(prevTrim, "；") || strings.Contains(prevTrim, "———")
+					curIndented := ln.bounds.Min.X-prevLn.bounds.Min.X > max(prevLn.fontSize*0.8, 6.0)
+					naturalWrap := prevFilled && !curSpecialStart && !prevExplicitBreak && !curIndented
+					if !naturalWrap {
+						runs = append(runs, RichTextRun{Text: "\n", Format: TextFormat{Size: ln.fontSize * ooxMMPerPt}})
+					} else if len(runs) > 0 && len(ln.items) > 0 {
+						lastRunText := runs[len(runs)-1].Text
+						nextFirstText := ln.items[0].text
+						if lastRunText != "" && nextFirstText != "" {
+							lr, _ := utf8.DecodeLastRuneInString(lastRunText)
+							fr, _ := utf8.DecodeRuneInString(nextFirstText)
+							if lr < 128 && fr < 128 && !unicode.IsSpace(lr) && !unicode.IsSpace(fr) && lr != '-' && lr != '/' && lr != '_' {
+								runs = append(runs, RichTextRun{Text: " ", Format: TextFormat{Size: ln.fontSize * ooxMMPerPt}})
+							}
+						}
+					}
 				}
 				for k, it := range ln.items {
 					txt := it.text
-					if k > 0 && it.bounds.Min.X-ln.items[k-1].bounds.Max.X > max(it.fontSize*0.28, 2.0) && !strings.HasPrefix(txt, " ") {
-						txt = " " + txt
+					if k > 0 {
+						gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
+						minFS := max(min(it.fontSize, ln.items[k-1].fontSize), 4.0)
+						if gap > max(minFS*0.20, 1.4) && !strings.HasPrefix(txt, " ") {
+							lr, _ := utf8.DecodeLastRuneInString(ln.items[k-1].text)
+							fr, _ := utf8.DecodeRuneInString(txt)
+							if !ooxShouldSuppressAutoSpace(lr, fr, gap/minFS) {
+								txt = " " + txt
+							}
+						}
 					}
 					nRunes := utf8.RuneCountInString(strings.TrimSpace(txt))
 					if nRunes > 0 {
@@ -4536,7 +5782,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 				vIndices = append(vIndices, i)
 			}
 		}
-		if len(hIndices) >= 2 && len(vIndices) >= 2 {
+		if len(hIndices) >= 2 && len(vIndices) >= 1 {
 			sort.Slice(hIndices, func(i, j int) bool {
 				a, b := segs[hIndices[i]], segs[hIndices[j]]
 				if a.pos != b.pos {
@@ -4635,6 +5881,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 				var hSegs, vSegs []ooxGridSeg
 				var yRaw, xRaw []float64
 				var sampleStroke *ooxgo.SceneStroke
+				hMinX, hMaxX := math.Inf(1), math.Inf(-1)
 				for _, idx := range idxs {
 					sg := segs[idx]
 					if sampleStroke == nil && sg.stroke != nil {
@@ -4643,16 +5890,24 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					if sg.horiz {
 						hSegs = append(hSegs, sg)
 						yRaw = append(yRaw, sg.pos)
+						hMinX = min(hMinX, sg.start)
+						hMaxX = max(hMaxX, sg.end)
 					} else {
 						vSegs = append(vSegs, sg)
 						xRaw = append(xRaw, sg.pos)
 					}
 				}
-				if len(hSegs) < 2 || len(vSegs) < 2 {
+				if len(hSegs) < 2 || len(vSegs) < 1 {
 					continue
 				}
 				ys := clusterCoords(yRaw, 2.5)
 				xs := clusterCoords(xRaw, 2.5)
+				if len(xs) > 0 && finite(hMinX) && hMinX < xs[0]-8.0 {
+					xs = append([]float64{hMinX}, xs...)
+				}
+				if len(xs) > 0 && finite(hMaxX) && hMaxX > xs[len(xs)-1]+8.0 {
+					xs = append(xs, hMaxX)
+				}
 				nRows := len(ys) - 1
 				nCols := len(xs) - 1
 				if nRows < 1 || nCols < 1 || (nRows == 1 && nCols == 1) {
@@ -4728,13 +5983,19 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					_, ok := findVWallStroke(r, r+1, cEdge)
 					return ok
 				}
-				topHits, botHits, leftHits, rightHits := 0, 0, 0, 0
+				topHits, botHits, leftHits, rightHits, innerVHits := 0, 0, 0, 0, 0
+				hasBrokenColGap := false
 				for c := 0; c < nCols; c++ {
-					if hasHWall(0, c) {
+					tHit := hasHWall(0, c)
+					bHit := hasHWall(nRows, c)
+					if tHit {
 						topHits++
 					}
-					if hasHWall(nRows, c) {
+					if bHit {
 						botHits++
+					}
+					if !tHit && !bHit {
+						hasBrokenColGap = true
 					}
 				}
 				for r := 0; r < nRows; r++ {
@@ -4744,8 +6005,14 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					if hasVWall(r, nCols) {
 						rightHits++
 					}
+					for c := 1; c < nCols; c++ {
+						if hasVWall(r, c) {
+							innerVHits++
+						}
+					}
 				}
-				if (topHits == 0 && botHits == 0) || (leftHits == 0 && rightHits == 0) {
+				isOpenSideTable := topHits >= max(1, nCols/2) && botHits >= max(1, nCols/2) && innerVHits >= max(1, nRows/2) && nCols >= 2
+				if hasBrokenColGap || (topHits == 0 && botHits == 0) || (leftHits == 0 && rightHits == 0 && !isOpenSideTable) {
 					continue
 				}
 				var inTexts []int
@@ -4868,17 +6135,40 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					}
 					return rHit, cHit
 				}
+				var assignTextPiece func(piece ooxExtractedText, depth int) bool
+				assignTextPiece = func(piece ooxExtractedText, depth int) bool {
+					center := piece.bounds.Center()
+					rHit, cHit := locateCell(center.X, center.Y, 2.0)
+					if rHit < 0 || cHit < 0 {
+						return false
+					}
+					if depth < 4 && math.Abs(piece.rotation) <= 2.0 {
+						for cEdge := 1; cEdge < nCols; cEdge++ {
+							if !hasVWall(rHit, cEdge) {
+								continue
+							}
+							xWall := xs[cEdge]
+							if piece.bounds.Min.X < xWall-1.5 && piece.bounds.Max.X > xWall+1.5 {
+								if ownerCol[rHit][cEdge-1] != ownerCol[rHit][cEdge] {
+									if leftP, rightP, okS := ooxSplitTextAtX(piece, xWall); okS {
+										okL := assignTextPiece(leftP, depth+1)
+										okR := assignTextPiece(rightP, depth+1)
+										return okL || okR
+									}
+								}
+							}
+						}
+					}
+					mr, mc := ownerRow[rHit][cHit], ownerCol[rHit][cHit]
+					cellTexts[mr][mc] = append(cellTexts[mr][mc], piece)
+					return true
+				}
 				compUsedTexts := make(map[int]bool)
 				compUsedPaths := make(map[int]bool)
 				for _, ti := range inTexts {
-					center := ep.texts[ti].bounds.Center()
-					rHit, cHit := locateCell(center.X, center.Y, 2.0)
-					if rHit < 0 || cHit < 0 {
-						continue
+					if assignTextPiece(ep.texts[ti], 0) {
+						compUsedTexts[ti] = true
 					}
-					mr, mc := ownerRow[rHit][cHit], ownerCol[rHit][cHit]
-					cellTexts[mr][mc] = append(cellTexts[mr][mc], ep.texts[ti])
-					compUsedTexts[ti] = true
 				}
 				for fi, fr := range fillRects {
 					pid := fillPathIDs[fi]
@@ -4917,6 +6207,32 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 						}
 					}
 					if bodyCnt > 0 && headerSepW >= (bodySepW/float64(bodyCnt))*1.35 && headerSepW >= 1.0 {
+						isHeader = true
+					}
+				}
+				if !isHeader && nRows >= 2 && nCols >= 2 {
+					allShortHdr := true
+					nonEmptyHdr := 0
+					hdrKeywordHit := false
+					for c := 0; c < nCols; c++ {
+						if cells[0][c].Covered {
+							continue
+						}
+						txt := strings.TrimSpace(ooxTableCellPlainText(cells[0][c]))
+						if txt == "" {
+							continue
+						}
+						nonEmptyHdr++
+						rc := utf8.RuneCountInString(txt)
+						if rc > 10 || strings.ContainsAny(txt, "。；！？;!?") {
+							allShortHdr = false
+							break
+						}
+						if ooxIsTextOnlyTableHeader(txt) {
+							hdrKeywordHit = true
+						}
+					}
+					if allShortHdr && nonEmptyHdr >= 2 && hdrKeywordHit {
 						isHeader = true
 					}
 				}
@@ -4987,7 +6303,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 				grp = append(grp, j)
 			}
 		}
-		if len(grp) < 2 || len(grp) > 4 {
+		if len(grp) < 2 {
 			continue
 		}
 		topSeg := segs[remH[grp[0]]]
@@ -5020,21 +6336,48 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		xs[0] = min(xs[0], xMin)
 		xs[len(xs)-1] = max(xs[len(xs)-1], xMax)
 		nCols := len(xs) - 1
-		nRows := len(vLines)
-		ys := make([]float64, nRows+1)
-		ys[0] = topSeg.pos
-		for r := 0; r < nRows-1; r++ {
-			mid := 0.5 * (vLines[r].bounds.Max.Y + vLines[r+1].bounds.Min.Y)
-			for _, gi := range grp[1 : len(grp)-1] {
-				gy := segs[remH[gi]].pos
-				if gy >= vLines[r].bounds.Min.Y && gy <= vLines[r+1].bounds.Max.Y {
-					mid = gy
-					break
+		useBandRows := len(grp) >= 4
+		if useBandRows {
+			nonEmptyBands := 0
+			for bi := 0; bi < len(grp)-1; bi++ {
+				y0, y1 := segs[remH[grp[bi]]].pos, segs[remH[grp[bi+1]]].pos
+				for _, ln := range vLines {
+					cy := ln.bounds.Center().Y
+					if cy >= y0-1.0 && cy <= y1+1.0 {
+						nonEmptyBands++
+						break
+					}
 				}
 			}
-			ys[r+1] = mid
+			if nonEmptyBands < len(grp)-2 {
+				useBandRows = false
+			}
 		}
-		ys[nRows] = botSeg.pos
+		var ys []float64
+		var nRows int
+		if useBandRows {
+			nRows = len(grp) - 1
+			ys = make([]float64, len(grp))
+			for bi, gi := range grp {
+				ys[bi] = segs[remH[gi]].pos
+			}
+		} else {
+			nRows = len(vLines)
+			ys = make([]float64, nRows+1)
+			ys[0] = topSeg.pos
+			for r := 0; r < nRows-1; r++ {
+				mid := 0.5 * (vLines[r].bounds.Max.Y + vLines[r+1].bounds.Min.Y)
+				for _, gi := range grp[1 : len(grp)-1] {
+					gy := segs[remH[gi]].pos
+					if gy >= vLines[r].bounds.Min.Y && gy <= vLines[r+1].bounds.Max.Y {
+						mid = gy
+						break
+					}
+				}
+				ys[r+1] = mid
+			}
+			ys[nRows] = botSeg.pos
+		}
 		cells := make([][]TableCell, nRows)
 		cellTexts := make([][][]ooxExtractedText, nRows)
 		for r := 0; r < nRows; r++ {
@@ -5060,31 +6403,58 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			cells[nRows-1][c].Borders.Bottom = botBdr
 		}
 		headerRowIdx := -1
-		for _, gi := range grp[1 : len(grp)-1] {
-			midSeg := segs[remH[gi]]
-			midBdr := ooxStrokeToTableBorder(midSeg.stroke)
-			bestEdge := -1
-			bestDist := 12.0
-			for r := 1; r < nRows; r++ {
-				if d := math.Abs(ys[r] - midSeg.pos); d < bestDist {
-					bestDist = d
-					bestEdge = r
-				}
-			}
-			if bestEdge > 0 {
+		if useBandRows {
+			for bi := 1; bi < len(grp)-1; bi++ {
+				midBdr := ooxStrokeToTableBorder(segs[remH[grp[bi]]].stroke)
 				for c := 0; c < nCols; c++ {
-					cells[bestEdge-1][c].Borders.Bottom = midBdr
-					cells[bestEdge][c].Borders.Top = midBdr
+					cells[bi-1][c].Borders.Bottom = midBdr
+					cells[bi][c].Borders.Top = midBdr
 				}
-				if bestEdge == 1 {
+				if bi == 1 {
 					headerRowIdx = 0
 				}
 			}
-		}
-		for r := 0; r < nRows; r++ {
-			for si, sp := range rowSpans[r] {
-				c := colAssign[r][si]
-				cellTexts[r][c] = append(cellTexts[r][c], sp.items...)
+			for li, ln := range vLines {
+				cy := ln.bounds.Center().Y
+				rBand := 0
+				for r := 0; r < nRows; r++ {
+					if cy >= ys[r]-1.5 && cy <= ys[r+1]+1.5 {
+						rBand = r
+						break
+					}
+				}
+				for si, sp := range rowSpans[li] {
+					c := colAssign[li][si]
+					cellTexts[rBand][c] = append(cellTexts[rBand][c], sp.items...)
+				}
+			}
+		} else {
+			for _, gi := range grp[1 : len(grp)-1] {
+				midSeg := segs[remH[gi]]
+				midBdr := ooxStrokeToTableBorder(midSeg.stroke)
+				bestEdge := -1
+				bestDist := 12.0
+				for r := 1; r < nRows; r++ {
+					if d := math.Abs(ys[r] - midSeg.pos); d < bestDist {
+						bestDist = d
+						bestEdge = r
+					}
+				}
+				if bestEdge > 0 {
+					for c := 0; c < nCols; c++ {
+						cells[bestEdge-1][c].Borders.Bottom = midBdr
+						cells[bestEdge][c].Borders.Top = midBdr
+					}
+					if bestEdge == 1 {
+						headerRowIdx = 0
+					}
+				}
+			}
+			for r := 0; r < nRows; r++ {
+				for si, sp := range rowSpans[r] {
+					c := colAssign[r][si]
+					cellTexts[r][c] = append(cellTexts[r][c], sp.items...)
+				}
 			}
 		}
 		fnames := make(map[string]string)
@@ -5279,9 +6649,24 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		}
 		return ep.tables[i].order < ep.tables[j].order
 	})
+	ooxAbsorbTextDecorations(ep)
 }
 
-// ooxDetectContinuedTables 识别相邻页面之间同列数且列边界高度吻合的跨页连续表格并标记续表与重复表头属性
+// ooxPageVisualLines 返回并缓存单页已聚类的视觉文本行，避免多阶段重复执行行聚类
+// 入参: ep 页面提取结果
+// 返回: []ooxVisualLine 页面视觉行切片
+func ooxPageVisualLines(ep *ooxExtractedPage) []ooxVisualLine {
+	if ep == nil {
+		return nil
+	}
+	if !ep.linesReady {
+		ep.visualLines = ooxClusterTextLines(ep.texts)
+		ep.linesReady = true
+	}
+	return ep.visualLines
+}
+
+// ooxDetectContinuedTables 识别相邻及跨3页以上连续同构表格，剥离续表标题行并完成多行重复表头比对去重
 // 入参: pages 已完成单页表格提取的全部页面切片
 func ooxDetectContinuedTables(pages []*ooxExtractedPage) {
 	if len(pages) < 2 {
@@ -5301,6 +6686,12 @@ func ooxDetectContinuedTables(pages []*ooxExtractedPage) {
 		}
 		return sb.String()
 	}
+	rootTable := make([]*ooxExportTable, len(pages))
+	for pi := 0; pi < len(pages); pi++ {
+		if pages[pi] != nil && len(pages[pi].tables) > 0 {
+			rootTable[pi] = &pages[pi].tables[len(pages[pi].tables)-1]
+		}
+	}
 	for pi := 1; pi < len(pages); pi++ {
 		prev := pages[pi-1]
 		cur := pages[pi]
@@ -5313,32 +6704,41 @@ func ooxDetectContinuedTables(pages []*ooxExtractedPage) {
 		if nCols < 2 || nCols != len(curT.table.Columns) {
 			continue
 		}
-		if prevT.framePt.Max.Y < prev.height*0.45 || curT.framePt.Min.Y > cur.height*0.40 {
+		if prevT.framePt.Max.Y < prev.height*0.42 || curT.framePt.Min.Y > cur.height*0.42 {
 			continue
 		}
-		blockedPrev := 0
-		for _, tx := range prev.texts {
-			if tx.bounds.Min.Y > prevT.framePt.Max.Y+4.0 && tx.bounds.Max.Y < prev.height*0.90 {
-				blockedPrev++
+		prevLines := ooxPageVisualLines(prev)
+		blockedPrevLines := 0
+		for _, ln := range prevLines {
+			if ln.bounds.Min.Y > prevT.framePt.Max.Y+4.0 && ln.bounds.Max.Y < prev.height*0.88 {
+				blockedPrevLines++
 			}
 		}
-		blockedCur := 0
-		for _, tx := range cur.texts {
-			if tx.bounds.Max.Y < curT.framePt.Min.Y-4.0 && tx.bounds.Min.Y > cur.height*0.10 {
-				blockedCur++
+		curLines := ooxPageVisualLines(cur)
+		blockedCurLines := 0
+		var contCapLineIdx []int
+		for li, ln := range curLines {
+			if ln.bounds.Max.Y < curT.framePt.Min.Y-2.0 {
+				if ooxIsContinuedTableCaption(ln.text) {
+					contCapLineIdx = append(contCapLineIdx, li)
+					continue
+				}
+				if ln.bounds.Min.Y > cur.height*0.085 {
+					blockedCurLines++
+				}
 			}
 		}
-		if blockedPrev > 2 || blockedCur > 2 {
+		if blockedPrevLines > 1 || blockedCurLines > 1 || (blockedCurLines > 0 && len(contCapLineIdx) == 0) {
 			continue
 		}
-		if math.Abs(prevT.framePt.Min.X-curT.framePt.Min.X) > 16.0 || math.Abs(prevT.framePt.Width()-curT.framePt.Width()) > 20.0 {
+		if math.Abs(prevT.framePt.Min.X-curT.framePt.Min.X) > 18.0 || math.Abs(prevT.framePt.Width()-curT.framePt.Width()) > 22.0 {
 			continue
 		}
 		colsMatch := true
 		for c := 0; c < nCols; c++ {
 			w1 := prevT.table.Columns[c].Width * ooxPtPerMM
 			w2 := curT.table.Columns[c].Width * ooxPtPerMM
-			if math.Abs(w1-w2) > max(max(w1, w2)*0.15, 10.0) {
+			if math.Abs(w1-w2) > max(max(w1, w2)*0.18, 12.0) {
 				colsMatch = false
 				break
 			}
@@ -5347,10 +6747,53 @@ func ooxDetectContinuedTables(pages []*ooxExtractedPage) {
 			continue
 		}
 		curT.continuedFromPrev = true
-		kPrev := tableRowTextKey(prevT.table, 0)
-		kCur := tableRowTextKey(curT.table, 0)
-		if kPrev != "" && kPrev == kCur {
-			curT.repeatedHeader = true
+		srcRoot := prevT
+		if len(prev.tables) == 1 && prevT.continuedFromPrev && rootTable[pi-1] != nil {
+			srcRoot = rootTable[pi-1]
+		}
+		if len(cur.tables) == 1 {
+			rootTable[pi] = srcRoot
+		}
+		if len(contCapLineIdx) > 0 {
+			dropOrd := make(map[int]bool)
+			dropLine := make([]bool, len(curLines))
+			for _, li := range contCapLineIdx {
+				dropLine[li] = true
+				for _, it := range curLines[li].items {
+					dropOrd[it.order] = true
+				}
+			}
+			kept := cur.texts[:0]
+			for _, tx := range cur.texts {
+				if !dropOrd[tx.order] {
+					kept = append(kept, tx)
+				}
+			}
+			cur.texts = kept
+			keptLines := curLines[:0]
+			for li, ln := range curLines {
+				if !dropLine[li] {
+					keptLines = append(keptLines, ln)
+				}
+			}
+			cur.visualLines = keptLines
+		}
+		maxCheck := min(4, min(len(srcRoot.table.Rows), len(curT.table.Rows)-1))
+		repRows := 0
+		for r := 0; r < maxCheck; r++ {
+			kPrev := tableRowTextKey(srcRoot.table, r)
+			kCur := tableRowTextKey(curT.table, r)
+			if kPrev != "" && kPrev == kCur {
+				repRows++
+			} else {
+				break
+			}
+		}
+		curT.repeatedHeaderRows = repRows
+		if repRows > 0 {
+			for hr := 0; hr < repRows && hr < len(srcRoot.table.Rows); hr++ {
+				srcRoot.table.Rows[hr].Header = true
+			}
 		} else if len(curT.table.Rows) > 0 {
 			curT.table.Rows[0].Header = false
 		}
@@ -5375,7 +6818,7 @@ func ooxRectContainsRect(outer, inner gfxgo.Rect, tol float64) bool {
 	return inner.Min.X >= outer.Min.X-tol && inner.Min.Y >= outer.Min.Y-tol && inner.Max.X <= outer.Max.X+tol && inner.Max.Y <= outer.Max.Y+tol
 }
 
-// ooxSplitTextColumns 检测页面是否存在双栏或多栏正文布局，返回跨栏顶部/底部文本与按栏拆分后的文本列表及栏数与栏间距
+// ooxSplitTextColumns 严格检测真实双栏或多栏正文布局，排除封面、目次、短居中标题与跨缝长行穿插
 // 入参: items 页面文本对象切片, pageW 页面宽pt
 // 返回: [][]ooxExtractedText 按阅读顺序排好的分组（跨栏顶部、各栏由左到右、跨栏底部）, int 栏数, float64 栏间距pt
 func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtractedText, int, float64) {
@@ -5400,7 +6843,7 @@ func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtrac
 	}
 	narrowItems := make([]ooxExtractedText, 0, len(items))
 	for _, it := range items {
-		if strings.TrimSpace(it.text) != "" && it.bounds.Width() < spanW*0.58 {
+		if strings.TrimSpace(it.text) != "" && it.bounds.Width() < spanW*0.56 {
 			narrowItems = append(narrowItems, it)
 		}
 	}
@@ -5432,14 +6875,14 @@ func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtrac
 		} else if start >= 0 {
 			gx0 := minX + float64(start)*2.0
 			gx1 := minX + float64(b)*2.0
-			minSide := min(spanW*0.12, 36.0)
-			if gx1-gx0 >= 12.0 && gx0 > minX+minSide && gx1 < maxX-minSide {
+			minSide := max(spanW*0.20, 48.0)
+			if gx1-gx0 >= 14.0 && gx0 > minX+minSide && gx1 < maxX-minSide {
 				gaps = append(gaps, gapSpan{x0: gx0, x1: gx1})
 			}
 			start = -1
 		}
 	}
-	if len(gaps) == 0 || len(gaps) > 3 {
+	if len(gaps) == 0 || len(gaps) > 2 {
 		return [][]ooxExtractedText{items}, 1, 0
 	}
 	cuts := make([]float64, len(gaps))
@@ -5482,21 +6925,55 @@ func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtrac
 			colMaxY = it.bounds.Max.Y
 		}
 	}
+	colYRange := make([][2]float64, nCols)
 	validCols := 0
-	for _, col := range cols {
-		if len(col) >= 2 {
+	for ci, col := range cols {
+		lines := ooxClusterTextLines(col)
+		if len(lines) < 3 {
+			continue
+		}
+		longLines := 0
+		cMinY, cMaxY := math.Inf(1), math.Inf(-1)
+		for _, ln := range lines {
+			cMinY = min(cMinY, ln.bounds.Min.Y)
+			cMaxY = max(cMaxY, ln.bounds.Max.Y)
+			if utf8.RuneCountInString(strings.TrimSpace(ln.text)) >= 4 {
+				longLines++
+			}
+		}
+		if longLines*2 >= len(lines) && cMaxY-cMinY >= 24.0 {
+			colYRange[ci] = [2]float64{cMinY, cMaxY}
 			validCols++
 		}
 	}
 	if validCols < 2 {
 		return [][]ooxExtractedText{items}, 1, 0
 	}
+	ovMinY := math.Inf(-1)
+	ovMaxY := math.Inf(1)
+	unionMinY := math.Inf(1)
+	unionMaxY := math.Inf(-1)
+	for ci := 0; ci < nCols; ci++ {
+		if colYRange[ci][1] <= colYRange[ci][0] {
+			continue
+		}
+		ovMinY = max(ovMinY, colYRange[ci][0])
+		ovMaxY = min(ovMaxY, colYRange[ci][1])
+		unionMinY = min(unionMinY, colYRange[ci][0])
+		unionMaxY = max(unionMaxY, colYRange[ci][1])
+	}
+	if ovMaxY <= ovMinY || unionMaxY <= unionMinY || (ovMaxY-ovMinY)/(unionMaxY-unionMinY) < 0.45 {
+		return [][]ooxExtractedText{items}, 1, 0
+	}
 	var topSpan, botSpan []ooxExtractedText
 	for _, it := range spanning {
-		if it.bounds.Center().Y <= colMinY+12.0 {
+		cy := it.bounds.Center().Y
+		if cy <= colMinY+12.0 {
 			topSpan = append(topSpan, it)
-		} else {
+		} else if cy >= colMaxY-12.0 {
 			botSpan = append(botSpan, it)
+		} else {
+			return [][]ooxExtractedText{items}, 1, 0
 		}
 	}
 	var groups [][]ooxExtractedText
@@ -5514,7 +6991,7 @@ func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtrac
 	return groups, nCols, avgGutter
 }
 
-// ooxClusterTextLines 将页面文本对象按视觉行纵坐标聚类并按横坐标升序排列
+// ooxClusterTextLines 将页面文本对象按视觉行纵坐标聚类并按横坐标升序排列同时汇总主基线与自动补空格
 // 入参: items 页面文本对象切片
 // 返回: []ooxVisualLine 有序视觉行列表
 func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
@@ -5568,6 +7045,7 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 		var sb strings.Builder
 		totalChars := 0
 		weightedSize := 0.0
+		weightedBaseY := 0.0
 		boldChars := 0
 		minOrd := ln.items[0].order
 		maxOrd := ln.items[0].order
@@ -5580,8 +7058,13 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 			}
 			if k > 0 {
 				gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
-				if gap > max(it.fontSize*0.28, 2.0) && !strings.HasSuffix(sb.String(), " ") && !strings.HasPrefix(it.text, " ") {
-					sb.WriteByte(' ')
+				minFS := max(min(it.fontSize, ln.items[k-1].fontSize), 4.0)
+				if gap > max(minFS*0.20, 1.4) && !strings.HasSuffix(sb.String(), " ") && !strings.HasPrefix(it.text, " ") {
+					lr, _ := utf8.DecodeLastRuneInString(sb.String())
+					fr, _ := utf8.DecodeRuneInString(it.text)
+					if !ooxShouldSuppressAutoSpace(lr, fr, gap/minFS) {
+						sb.WriteByte(' ')
+					}
 				}
 			}
 			sb.WriteString(it.text)
@@ -5591,6 +7074,11 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 			}
 			totalChars += n
 			weightedSize += it.fontSize * float64(n)
+			by := it.baselineY
+			if by == 0 {
+				by = it.bounds.Min.Y + it.bounds.Height()*0.80
+			}
+			weightedBaseY += by * float64(n)
 			if it.bold {
 				boldChars += n
 			}
@@ -5600,19 +7088,23 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 		ln.maxOrder = maxOrd
 		if totalChars > 0 {
 			ln.fontSize = weightedSize / float64(totalChars)
+			ln.baselineY = weightedBaseY / float64(totalChars)
 			ln.boldRatio = float64(boldChars) / float64(totalChars)
 		}
 	}
 	return lines
 }
 
-// ooxNormalizeHFPattern 将页眉页脚文本中的数字折叠为页码占位符用于多页重复识别
+// ooxNormalizeHFPattern 将页眉页脚文本中的阿拉伯数字或独立罗马数字折叠为占位符用于多页重复识别
 // 入参: s 原始视觉行文本
-// 返回: string 规范化模式串, bool 是否包含页码数字
+// 返回: string 规范化模式串, bool 是否包含页码候选数字
 func ooxNormalizeHFPattern(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return "", false
+	}
+	if _, _, okR := ooxParseRomanNumeral(trimmed); okR {
+		return "{R}", true
 	}
 	var sb strings.Builder
 	hasNum := false
@@ -5634,13 +7126,16 @@ func ooxNormalizeHFPattern(s string) (string, bool) {
 	return sb.String(), hasNum
 }
 
-// ooxIsPageNumberText 判断文本是否属于典型独立页码格式（供单页或低频页脚识别）
+// ooxIsPageNumberText 判断文本是否属于典型独立页码格式（含阿拉伯及罗马数字，供单页或页脚识别）
 // 入参: s 原始文本
 // 返回: bool 是否为独立页码文本
 func ooxIsPageNumberText(s string) bool {
 	tr := strings.TrimSpace(s)
 	if tr == "" || utf8.RuneCountInString(tr) > 24 {
 		return false
+	}
+	if _, _, okR := ooxParseRomanNumeral(tr); okR {
+		return true
 	}
 	pat, hasN := ooxNormalizeHFPattern(tr)
 	if !hasN {
@@ -5653,7 +7148,7 @@ func ooxIsPageNumberText(s string) bool {
 	return (strings.Contains(pat, "第{N}页") || strings.Contains(pat, "Page{N}")) && utf8.RuneCountInString(pat) <= 16
 }
 
-// ooxBuildHFLineFromVisual 从视觉行提取页眉页脚模板行（保留原稿字体、字号、颜色、对齐与左中右制表位）
+// ooxBuildHFLineFromVisual 从视觉行提取页眉页脚模板行（保留原稿字体、字号、颜色、对齐及含{PAGE}的左中右制表位）
 // 入参: ln 视觉行, displayText 格式化后文本, pageW 页面宽pt, mLeft 左边距pt, mRight 右边距pt
 // 返回: ooxDocxHFLine 模板行结构
 func ooxBuildHFLineFromVisual(ln ooxVisualLine, displayText string, pageW, mLeft, mRight float64) ooxDocxHFLine {
@@ -5681,7 +7176,7 @@ func ooxBuildHFLineFromVisual(ln ooxVisualLine, displayText string, pageW, mLeft
 	rGap := rightEdge - ln.bounds.Max.X
 	if ln.bounds.Width() < avail*0.75 && lGap > 12 && rGap > 12 && math.Abs(lGap-rGap) <= max(avail*0.09, 14.0) {
 		align = "center"
-	} else if ln.bounds.Width() < avail*0.65 && lGap > avail*0.25 && rGap <= 20 {
+	} else if ln.bounds.Width() < avail*0.65 && lGap > avail*0.25 && rGap <= 30 {
 		align = "right"
 	}
 	res := ooxDocxHFLine{
@@ -5693,7 +7188,7 @@ func ooxBuildHFLineFromVisual(ln ooxVisualLine, displayText string, pageW, mLeft
 		italic:     italic,
 		color:      clr,
 	}
-	if len(ln.items) >= 2 && !strings.Contains(displayText, "{PAGE}") {
+	if len(ln.items) >= 2 {
 		type fld struct {
 			minX, maxX float64
 			text       string
@@ -5709,39 +7204,66 @@ func ooxBuildHFLineFromVisual(ln ooxVisualLine, displayText string, pageW, mLeft
 			buf.Reset()
 		}
 		for k, it := range ln.items {
-			if k > 0 && it.bounds.Min.X-ln.items[k-1].bounds.Max.X >= max(it.fontSize*3.0, 36.0) {
+			if k > 0 && it.bounds.Min.X-ln.items[k-1].bounds.Max.X >= max(it.fontSize*2.6, 28.0) {
 				flush()
 				cur = fld{minX: it.bounds.Min.X, maxX: it.bounds.Max.X}
 			} else if k == 0 {
 				cur = fld{minX: it.bounds.Min.X, maxX: it.bounds.Max.X}
 			} else {
 				cur.maxX = max(cur.maxX, it.bounds.Max.X)
-				if it.bounds.Min.X-ln.items[k-1].bounds.Max.X > max(it.fontSize*0.28, 2.0) {
-					buf.WriteByte(' ')
+				gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
+				minFS := max(min(it.fontSize, ln.items[k-1].fontSize), 4.0)
+				if gap > max(minFS*0.20, 1.4) && !strings.HasSuffix(buf.String(), " ") && !strings.HasPrefix(it.text, " ") {
+					lr, _ := utf8.DecodeLastRuneInString(buf.String())
+					fr, _ := utf8.DecodeRuneInString(it.text)
+					if !ooxShouldSuppressAutoSpace(lr, fr, gap/minFS) {
+						buf.WriteByte(' ')
+					}
 				}
 			}
 			buf.WriteString(it.text)
 		}
 		flush()
-		if len(fields) == 2 {
-			res.leftText = fields[0].text
-			res.rightText = fields[1].text
-		} else if len(fields) == 3 {
-			res.leftText = fields[0].text
-			res.midText = fields[1].text
-			res.rightText = fields[2].text
+		if len(fields) == 2 || len(fields) == 3 {
+			mapField := func(rawFld string) string {
+				if !strings.Contains(displayText, "{PAGE}") {
+					return rawFld
+				}
+				if ooxIsPageNumberText(rawFld) {
+					pat, _ := ooxNormalizeHFPattern(rawFld)
+					if pat == "{R}" || pat == "{N}" {
+						return "{PAGE}"
+					}
+					if strings.Count(pat, "{N}") == 2 {
+						out := strings.Replace(pat, "{N}", "{PAGE}", 1)
+						return strings.Replace(out, "{N}", "{NUMPAGES}", 1)
+					}
+					return strings.ReplaceAll(pat, "{N}", "{PAGE}")
+				}
+				return rawFld
+			}
+			if len(fields) == 2 {
+				res.leftText = mapField(fields[0].text)
+				res.rightText = mapField(fields[1].text)
+			} else {
+				res.leftText = mapField(fields[0].text)
+				res.midText = mapField(fields[1].text)
+				res.rightText = mapField(fields[2].text)
+			}
 		}
 	}
 	return res
 }
 
-// ooxDetectDocxHeadersFooters 识别单页与多页文档的多行页眉页脚、原稿样式与页眉横线，并输出需从正文剔除的行与路径索引
+// ooxDetectDocxHeadersFooters 识别单页与多页文档的奇偶页镜像页眉页脚、罗马/阿拉伯页码序列、首页无页眉与分隔线
 // 入参: pages 已提取页面列表, pageLines 各页视觉行列表
-// 返回: ooxDocxHFResult 检测出的多行页眉页脚与剔除索引表
+// 返回: ooxDocxHFResult 检测出的奇偶页眉页脚模板、页码节信息与剔除索引表
 func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVisualLine) ooxDocxHFResult {
 	res := ooxDocxHFResult{
-		skipByPage:      make(map[int]map[int]bool),
-		skipPathsByPage: make(map[int]map[int]bool),
+		romanFooterPages: make(map[int]string),
+		decimalStartPage: -1,
+		skipByPage:       make(map[int]map[int]bool),
+		skipPathsByPage:  make(map[int]map[int]bool),
 	}
 	if len(pages) == 0 {
 		return res
@@ -5792,18 +7314,129 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 		}
 		return bestID, bestStroke
 	}
-	formatHF := func(pat, raw string, hasN bool) string {
-		if !hasN {
-			return raw
+	type numTok struct {
+		start int
+		end   int
+		val   int
+	}
+	extractNumTokens := func(s string) []numTok {
+		var toks []numTok
+		i := 0
+		for i < len(s) {
+			if s[i] >= '0' && s[i] <= '9' {
+				j := i
+				v := 0
+				for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+					v = v*10 + int(s[j]-'0')
+					j++
+				}
+				toks = append(toks, numTok{start: i, end: j, val: v})
+				i = j
+				continue
+			}
+			i++
 		}
-		if strings.Count(pat, "{N}") == 2 {
-			out := strings.Replace(pat, "{N}", "{PAGE}", 1)
-			return strings.Replace(out, "{N}", "{NUMPAGES}", 1)
+		return toks
+	}
+	formatHFBySamples := func(pat string, samples map[int]ooxVisualLine) string {
+		if len(samples) == 0 {
+			return ""
 		}
-		if pat == "{N}" || strings.Contains(pat, "页") || strings.Contains(pat, "-") || strings.Contains(pat, "—") || strings.Contains(pat, "Page") {
-			return strings.ReplaceAll(pat, "{N}", "{PAGE}")
+		pIdxs := make([]int, 0, len(samples))
+		for pi := range samples {
+			pIdxs = append(pIdxs, pi)
 		}
-		return raw
+		sort.Ints(pIdxs)
+		rep := samples[pIdxs[0]].text
+		if pat == "{R}" {
+			return "{PAGE}"
+		}
+		repToks := extractNumTokens(rep)
+		if len(repToks) == 0 {
+			return rep
+		}
+		if len(pIdxs) == 1 {
+			if ooxIsPageNumberText(rep) {
+				if len(repToks) == 2 {
+					return rep[:repToks[0].start] + "{PAGE}" + rep[repToks[0].end:repToks[1].start] + "{NUMPAGES}" + rep[repToks[1].end:]
+				}
+				if len(repToks) == 1 {
+					return rep[:repToks[0].start] + "{PAGE}" + rep[repToks[0].end:]
+				}
+			}
+			return rep
+		}
+		tokMatrix := make([][]numTok, 0, len(pIdxs))
+		validPages := make([]int, 0, len(pIdxs))
+		for _, pi := range pIdxs {
+			tk := extractNumTokens(samples[pi].text)
+			if len(tk) == len(repToks) {
+				tokMatrix = append(tokMatrix, tk)
+				validPages = append(validPages, pi)
+			}
+		}
+		if len(tokMatrix) < 2 {
+			return rep
+		}
+		slotRole := make([]string, len(repToks))
+		hasPageSlot := false
+		for sIdx := range repToks {
+			allSame := true
+			incCnt := 0
+			decCnt := 0
+			for r := 1; r < len(tokMatrix); r++ {
+				v0 := tokMatrix[r-1][sIdx].val
+				v1 := tokMatrix[r][sIdx].val
+				dp := validPages[r] - validPages[r-1]
+				if v1 != v0 {
+					allSame = false
+				}
+				if v1 > v0 && v1-v0 <= max(dp*3, 3) {
+					incCnt++
+				} else if v1 < v0 {
+					decCnt++
+				}
+			}
+			if !allSame && incCnt >= len(tokMatrix)-1 && decCnt == 0 {
+				slotRole[sIdx] = "{PAGE}"
+				hasPageSlot = true
+			}
+		}
+		if hasPageSlot {
+			for sIdx := range repToks {
+				if slotRole[sIdx] != "" {
+					continue
+				}
+				v0 := tokMatrix[0][sIdx].val
+				allSame := true
+				for r := 1; r < len(tokMatrix); r++ {
+					if tokMatrix[r][sIdx].val != v0 {
+						allSame = false
+						break
+					}
+				}
+				prefix := ""
+				if repToks[sIdx].start > 0 {
+					prefix = strings.ToLower(strings.TrimSpace(rep[:repToks[sIdx].start]))
+				}
+				if allSame && (v0 == len(pages) || strings.HasSuffix(prefix, "/") || strings.HasSuffix(prefix, "共") || strings.HasSuffix(prefix, "of")) {
+					slotRole[sIdx] = "{NUMPAGES}"
+				}
+			}
+		}
+		var out strings.Builder
+		cursor := 0
+		for sIdx, tk := range repToks {
+			out.WriteString(rep[cursor:tk.start])
+			if slotRole[sIdx] != "" {
+				out.WriteString(slotRole[sIdx])
+			} else {
+				out.WriteString(rep[tk.start:tk.end])
+			}
+			cursor = tk.end
+		}
+		out.WriteString(rep[cursor:])
+		return out.String()
 	}
 	if len(pages) == 1 {
 		ep := pages[0]
@@ -5819,6 +7452,7 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 		if len(topLines) > 0 && len(topLines) <= 2 {
 			lastTop := lines[topLines[len(topLines)-1]]
 			if pid, st := findRuleNearY(ep, lastTop.bounds.Max.Y, 2.0, 12.0); pid >= 0 {
+				res.headerDist = max(lines[topLines[0]].bounds.Min.Y*0.8, 18.0)
 				for idx, li := range topLines {
 					ln := lines[li]
 					hfl := ooxBuildHFLineFromVisual(ln, ln.text, ep.width, 54.0, 54.0)
@@ -5833,8 +7467,10 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 		}
 		for li, ln := range lines {
 			if ln.bounds.Min.Y >= botLim && ooxIsPageNumberText(ln.text) {
-				pat, hasN := ooxNormalizeHFPattern(ln.text)
-				hfl := ooxBuildHFLineFromVisual(ln, formatHF(pat, ln.text, hasN), ep.width, 54.0, 54.0)
+				pat, _ := ooxNormalizeHFPattern(ln.text)
+				disp := formatHFBySamples(pat, map[int]ooxVisualLine{0: ln})
+				hfl := ooxBuildHFLineFromVisual(ln, disp, ep.width, 54.0, 54.0)
+				res.footerDist = max((ep.height-ln.bounds.Max.Y)*0.8, 18.0)
 				if pid, st := findRuleNearY(ep, ln.bounds.Min.Y, 12.0, 2.0); pid >= 0 {
 					hfl.rule = st
 					hfl.ruleOnTop = true
@@ -5848,14 +7484,14 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 	}
 	type cand struct {
 		pages   map[int]int
-		raw     string
-		sample  ooxVisualLine
+		samples map[int]ooxVisualLine
 		sampleW float64
-		hasN    bool
 		avgY    float64
+		avgMaxY float64
 	}
 	hdrCands := make(map[string]*cand)
 	ftrCands := make(map[string]*cand)
+	pageNumVal := make(map[int]int)
 	for pi, ep := range pages {
 		lines := pageLines[pi]
 		topLim := ep.height * 0.13
@@ -5864,30 +7500,54 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 			if ln.text == "" || utf8.RuneCountInString(ln.text) > 80 {
 				continue
 			}
-			pat, hasN := ooxNormalizeHFPattern(ln.text)
+			pat, _ := ooxNormalizeHFPattern(ln.text)
 			if pat == "" {
 				continue
 			}
 			if ln.bounds.Max.Y <= topLim {
 				c := hdrCands[pat]
 				if c == nil {
-					c = &cand{pages: make(map[int]int), raw: ln.text, sample: ln, sampleW: ep.width, hasN: hasN}
+					c = &cand{pages: make(map[int]int), samples: make(map[int]ooxVisualLine), sampleW: ep.width}
 					hdrCands[pat] = c
 				}
 				if _, exists := c.pages[pi]; !exists {
 					c.pages[pi] = li
+					c.samples[pi] = ln
 					c.avgY += ln.bounds.Min.Y
+					c.avgMaxY += ln.bounds.Max.Y
 				}
 			} else if ln.bounds.Min.Y >= botLim {
 				c := ftrCands[pat]
 				if c == nil {
-					c = &cand{pages: make(map[int]int), raw: ln.text, sample: ln, sampleW: ep.width, hasN: hasN}
+					c = &cand{pages: make(map[int]int), samples: make(map[int]ooxVisualLine), sampleW: ep.width}
 					ftrCands[pat] = c
 				}
 				if _, exists := c.pages[pi]; !exists {
 					c.pages[pi] = li
+					c.samples[pi] = ln
 					c.avgY += ln.bounds.Min.Y
+					c.avgMaxY += ln.bounds.Max.Y
+					if rv, isLower, okR := ooxParseRomanNumeral(ln.text); okR {
+						if isLower {
+							res.romanFooterPages[pi] = "lowerRoman"
+						} else {
+							res.romanFooterPages[pi] = "upperRoman"
+						}
+						pageNumVal[pi] = rv
+					} else if ooxIsPageNumberText(ln.text) {
+						if tks := extractNumTokens(ln.text); len(tks) > 0 {
+							pageNumVal[pi] = tks[0].val
+						}
+					}
 				}
+			}
+		}
+	}
+	for pi := 0; pi < len(pages); pi++ {
+		if _, isRoman := res.romanFooterPages[pi]; !isRoman {
+			if v, ok := pageNumVal[pi]; ok && v == 1 && len(res.romanFooterPages) > 0 {
+				res.decimalStartPage = pi
+				break
 			}
 		}
 	}
@@ -5896,11 +7556,18 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 		pat string
 		c   *cand
 	}
-	collectMatched := func(m map[string]*cand) []matchedCand {
+	collectMatched := func(m map[string]*cand, allowRoman bool) []matchedCand {
 		var list []matchedCand
 		for pat, c := range m {
-			if len(c.pages) >= minHits {
+			need := minHits
+			if allowRoman && pat == "{R}" {
+				need = 2
+			} else if allowRoman && pat == "{N}" && len(pages) >= 4 {
+				need = max(2, len(pages)/4)
+			}
+			if len(c.pages) >= need {
 				c.avgY /= float64(len(c.pages))
+				c.avgMaxY /= float64(len(c.pages))
 				list = append(list, matchedCand{pat: pat, c: c})
 			}
 		}
@@ -5915,10 +7582,96 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 		}
 		return list
 	}
-	hdrList := collectMatched(hdrCands)
+	pageIsOdd := func(pi, firstPage int) bool {
+		if v, ok := pageNumVal[pi]; ok && v > 0 {
+			return v%2 == 1
+		}
+		return (pi-firstPage)%2 == 0
+	}
+	firstHFPage := len(pages)
+	hdrList := collectMatched(hdrCands, false)
+	ftrList := collectMatched(ftrCands, true)
+	for _, mc := range hdrList {
+		for pi := range mc.c.pages {
+			if pi < firstHFPage {
+				firstHFPage = pi
+			}
+		}
+	}
+	for _, mc := range ftrList {
+		for pi := range mc.c.pages {
+			if pi < firstHFPage {
+				firstHFPage = pi
+			}
+		}
+	}
+	if firstHFPage > 0 && firstHFPage < len(pages) {
+		res.differentFirst = true
+	}
+	if firstHFPage >= len(pages) {
+		firstHFPage = 0
+	}
+	splitOddEvenVisual := func(mc matchedCand) (oddLine, evenLine ooxDocxHFLine, hasMirror bool) {
+		disp := formatHFBySamples(mc.pat, mc.c.samples)
+		var oddSample, evenSample ooxVisualLine
+		hasOdd, hasEven := false, false
+		oddAligns, evenAligns := make(map[string]int), make(map[string]int)
+		pIdxs := make([]int, 0, len(mc.c.samples))
+		for pi := range mc.c.samples {
+			pIdxs = append(pIdxs, pi)
+		}
+		sort.Ints(pIdxs)
+		for _, pi := range pIdxs {
+			ln := mc.c.samples[pi]
+			hfl := ooxBuildHFLineFromVisual(ln, disp, pages[pi].width, 54.0, 54.0)
+			if pageIsOdd(pi, firstHFPage) {
+				if !hasOdd {
+					oddSample = ln
+					hasOdd = true
+				}
+				oddAligns[hfl.align]++
+			} else {
+				if !hasEven {
+					evenSample = ln
+					hasEven = true
+				}
+				evenAligns[hfl.align]++
+			}
+		}
+		bestAlign := func(m map[string]int) string {
+			best, cnt := "", 0
+			for k, v := range m {
+				if v > cnt {
+					best, cnt = k, v
+				}
+			}
+			return best
+		}
+		oA := bestAlign(oddAligns)
+		eA := bestAlign(evenAligns)
+		if !hasOdd && hasEven {
+			oddSample = evenSample
+		}
+		if !hasEven && hasOdd {
+			evenSample = oddSample
+		}
+		oddLine = ooxBuildHFLineFromVisual(oddSample, disp, mc.c.sampleW, 54.0, 54.0)
+		evenLine = ooxBuildHFLineFromVisual(evenSample, disp, mc.c.sampleW, 54.0, 54.0)
+		if hasOdd && hasEven && oA != "" && eA != "" && oA != eA {
+			oddLine.align = oA
+			evenLine.align = eA
+			hasMirror = true
+		}
+		return oddLine, evenLine, hasMirror
+	}
+	if len(hdrList) > 0 {
+		res.headerDist = max(hdrList[0].c.avgY*0.80, 18.0)
+	}
 	for idx, mc := range hdrList {
-		disp := formatHF(mc.pat, mc.c.raw, mc.c.hasN)
-		hfl := ooxBuildHFLineFromVisual(mc.c.sample, disp, mc.c.sampleW, 54.0, 54.0)
+		oddHFL, evenHFL, mirrored := splitOddEvenVisual(mc)
+		if mirrored {
+			res.differentOddEven = true
+		}
 		for pi, li := range mc.c.pages {
 			markSkipLine(pi, li)
 		}
@@ -5933,14 +7686,26 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 					}
 				}
 			}
-			hfl.rule = ruleStroke
+			oddHFL.rule = ruleStroke
+			evenHFL.rule = ruleStroke
 		}
-		res.headerLines = append(res.headerLines, hfl)
+		res.headerLines = append(res.headerLines, oddHFL)
+		res.evenHeaderLines = append(res.evenHeaderLines, evenHFL)
 	}
-	ftrList := collectMatched(ftrCands)
+	if len(ftrList) > 0 {
+		lastF := ftrList[len(ftrList)-1]
+		sampleH := pages[0].height
+		if sampleH <= 0 {
+			sampleH = ooxDefaultHeightPt
+		}
+		res.footerDist = max((sampleH-lastF.c.avgMaxY)*0.75, 18.0)
+	}
+	hasMergedFooter := false
 	for idx, mc := range ftrList {
-		disp := formatHF(mc.pat, mc.c.raw, mc.c.hasN)
-		hfl := ooxBuildHFLineFromVisual(mc.c.sample, disp, mc.c.sampleW, 54.0, 54.0)
+		oddHFL, evenHFL, mirrored := splitOddEvenVisual(mc)
+		if mirrored {
+			res.differentOddEven = true
+		}
 		for pi, li := range mc.c.pages {
 			markSkipLine(pi, li)
 		}
@@ -5956,16 +7721,29 @@ func ooxDetectDocxHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVis
 				}
 			}
 			if ruleStroke != nil {
-				hfl.rule = ruleStroke
-				hfl.ruleOnTop = true
+				oddHFL.rule = ruleStroke
+				oddHFL.ruleOnTop = true
+				evenHFL.rule = ruleStroke
+				evenHFL.ruleOnTop = true
 			}
 		}
-		res.footerLines = append(res.footerLines, hfl)
+		if (mc.pat == "{R}" || mc.pat == "{N}") && hasMergedFooter {
+			continue
+		}
+		if mc.pat == "{R}" || mc.pat == "{N}" {
+			hasMergedFooter = true
+		}
+		res.footerLines = append(res.footerLines, oddHFL)
+		res.evenFooterLines = append(res.evenFooterLines, evenHFL)
+	}
+	if !res.differentOddEven {
+		res.evenHeaderLines = nil
+		res.evenFooterLines = nil
 	}
 	return res
 }
 
-// ooxDetectListPrefix 识别视觉行首的项目符号或有序列表编号前缀并返回拆分结果
+// ooxDetectListPrefix 识别视觉行首的项目符号、国标字母项（a)/b)）、破折号项、注记及有序列表编号前缀并返回拆分结果
 // 入参: text 视觉行文本
 // 返回: string 列表标签, string 剥离前缀后的正文, bool 是否命中列表
 func ooxDetectListPrefix(text string) (string, string, bool) {
@@ -5983,6 +7761,30 @@ func ooxDetectListPrefix(text string) (string, string, bool) {
 			}
 		}
 	}
+	if strings.HasPrefix(trimmed, "——") {
+		rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "——"))
+		if rest != "" {
+			return "—— ", rest, true
+		}
+	}
+	if len(runes) >= 3 && runes[0] >= 'a' && runes[0] <= 'z' && (runes[1] == ')' || runes[1] == '）') {
+		rest := strings.TrimSpace(string(runes[2:]))
+		if rest != "" && (runes[1] == '）' || runes[2] == ' ' || runes[2] == '\t') {
+			return string(runes[:2]) + " ", rest, true
+		}
+	}
+	if runes[0] == '注' && len(runes) >= 3 {
+		j := 1
+		for j < len(runes) && (runes[j] == ' ' || (runes[j] >= '0' && runes[j] <= '9')) {
+			j++
+		}
+		if j < len(runes) && (runes[j] == '：' || runes[j] == ':') {
+			rest := strings.TrimSpace(string(runes[j+1:]))
+			if rest != "" {
+				return string(runes[:j+1]) + " ", rest, true
+			}
+		}
+	}
 	i := 0
 	for i < len(runes) && i < 4 && runes[i] >= '0' && runes[i] <= '9' {
 		i++
@@ -5990,6 +7792,9 @@ func ooxDetectListPrefix(text string) (string, string, bool) {
 	if i > 0 && i+1 < len(runes) && (runes[i] == '.' || runes[i] == '、' || runes[i] == ')') {
 		rest := strings.TrimSpace(string(runes[i+1:]))
 		if rest != "" && (runes[i] == '、' || runes[i+1] == ' ' || runes[i+1] == '\t') {
+			if runes[i] == '.' && rest[0] >= '0' && rest[0] <= '9' {
+				return "", trimmed, false
+			}
 			return string(runes[:i+1]) + " ", rest, true
 		}
 	}
@@ -6091,7 +7896,7 @@ func ooxTableBorderToExcel(b *TableBorder, fallback TableBorder) *ooxgo.CellBord
 	return &ooxgo.CellBorder{Style: style, Color: &clr}
 }
 
-// ooxBuildPPTXSlide 将单页提取结果按异形页居中缩放、同步描边缩放、原生表格、精准旋转文本与对称留白文本框映射为高保真PPTX幻灯片
+// ooxBuildPPTXSlide 将单页提取结果按异形页居中缩放、大间隙分框、分散字距、原生无样式表格、矢量流程图成组与防重叠策略映射为高保真PPTX幻灯片
 // 入参: slide 目标幻灯片, ep 单页提取结果, slideW 幻灯片宽pt, slideH 幻灯片高pt
 func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH float64) {
 	if slide == nil || ep == nil {
@@ -6110,9 +7915,206 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 			Max: gfxgo.Pt(offX+r.Max.X*scale, offY+r.Max.Y*scale),
 		}
 	}
-	lines := ooxClusterTextLines(ep.texts)
+	isSpacedTitleLine := func(ln ooxVisualLine) (bool, float64, string) {
+		if len(ln.items) == 0 || ln.fontSize < 13.0 {
+			return false, 0, ""
+		}
+		if len(ln.items) >= 3 {
+			minG, maxG, sumG := math.Inf(1), 0.0, 0.0
+			allShort := true
+			var buf strings.Builder
+			for k, it := range ln.items {
+				tr := strings.TrimSpace(it.text)
+				rc := utf8.RuneCountInString(tr)
+				if rc == 0 || rc > 2 {
+					allShort = false
+					break
+				}
+				buf.WriteString(tr)
+				if k > 0 {
+					g := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
+					if g < ln.fontSize*0.35 {
+						allShort = false
+						break
+					}
+					minG = min(minG, g)
+					maxG = max(maxG, g)
+					sumG += g
+				}
+			}
+			full := buf.String()
+			totalRunes := utf8.RuneCountInString(full)
+			if allShort && totalRunes >= 4 && maxG <= minG*1.85+4.0 && ln.bounds.Width() >= ep.width*0.42 {
+				return true, min(sumG/float64(len(ln.items)-1), ln.fontSize*2.5), full
+			}
+		}
+		if len(ln.items) == 1 {
+			tr := strings.TrimSpace(ln.items[0].text)
+			rc := utf8.RuneCountInString(tr)
+			if rc >= 4 && !strings.Contains(tr, " ") {
+				natW := 0.0
+				for _, r := range tr {
+					if r > 0x7F {
+						natW += ln.fontSize
+					} else {
+						natW += ln.fontSize * ooxEstimateLatinWidthRatio(r)
+					}
+				}
+				if natW > 0 && ln.bounds.Width() > natW*1.38 && ln.bounds.Width() >= ep.width*0.42 {
+					extra := (ln.bounds.Width() - natW) / float64(rc-1)
+					if extra >= ln.fontSize*0.30 {
+						return true, min(extra, ln.fontSize*2.5), tr
+					}
+				}
+			}
+		}
+		return false, 0, ""
+	}
+	rawLines := ooxClusterTextLines(ep.texts)
+	type pptxLineEntry struct {
+		ln          ooxVisualLine
+		spacedTitle bool
+		charSpacing float64
+		spacedText  string
+	}
+	lines := make([]pptxLineEntry, 0, len(rawLines))
+	for _, ln := range rawLines {
+		if ln.text == "" || len(ln.items) == 0 {
+			continue
+		}
+		if okSp, spGap, spTxt := isSpacedTitleLine(ln); okSp {
+			lines = append(lines, pptxLineEntry{ln: ln, spacedTitle: true, charSpacing: spGap, spacedText: spTxt})
+			continue
+		}
+		segStart := 0
+		flushSeg := func(end int) {
+			if end <= segStart {
+				return
+			}
+			sub := ln.items[segStart:end]
+			subLines := ooxClusterTextLines(sub)
+			for _, sl := range subLines {
+				if sl.text != "" {
+					lines = append(lines, pptxLineEntry{ln: sl})
+				}
+			}
+		}
+		for k := 1; k < len(ln.items); k++ {
+			prevIt := ln.items[k-1]
+			curIt := ln.items[k]
+			gap := curIt.bounds.Min.X - prevIt.bounds.Max.X
+			splitThresh := max(max(prevIt.fontSize, curIt.fontSize)*2.0, 20.0)
+			if gap > splitThresh {
+				flushSeg(k)
+				segStart = k
+			}
+		}
+		flushSeg(len(ln.items))
+	}
+	pathInGroup := make([]bool, len(ep.paths))
+	lineInGroup := make([]bool, len(lines))
+	type pptxDiagramGroup struct {
+		bounds   gfxgo.Rect
+		minOrder int
+		pathIdxs []int
+		lineIdxs []int
+	}
+	var diagGroups []pptxDiagramGroup
+	var candPaths []int
+	for i, p := range ep.paths {
+		if !p.custom && !p.isLine && p.fill != nil && p.stroke == nil && p.bounds.Width() >= ep.width*0.92 && p.bounds.Height() >= ep.height*0.92 {
+			continue
+		}
+		if ooxIsHorizontalRule(p, ep.width*0.48) {
+			continue
+		}
+		if p.bounds.Width() < 0.25 && p.bounds.Height() < 0.25 {
+			continue
+		}
+		candPaths = append(candPaths, i)
+	}
+	if len(candPaths) >= 4 {
+		pad := max(12.0, ep.width*0.022)
+		sort.SliceStable(candPaths, func(i, j int) bool {
+			return ep.paths[candPaths[i]].bounds.Min.X < ep.paths[candPaths[j]].bounds.Min.X
+		})
+		parent := make([]int, len(candPaths))
+		for i := range parent {
+			parent[i] = i
+		}
+		find := func(x int) int {
+			for parent[x] != x {
+				parent[x] = parent[parent[x]]
+				x = parent[x]
+			}
+			return x
+		}
+		for a := 0; a < len(candPaths); a++ {
+			ba := ep.paths[candPaths[a]].bounds
+			expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-pad, ba.Min.Y-pad), Max: gfxgo.Pt(ba.Max.X+pad, ba.Max.Y+pad)}
+			for b := a + 1; b < len(candPaths); b++ {
+				bb := ep.paths[candPaths[b]].bounds
+				if bb.Min.X > expA.Max.X {
+					break
+				}
+				if !expA.Intersect(bb).Empty() {
+					ra, rb := find(a), find(b)
+					if ra != rb {
+						parent[ra] = rb
+					}
+				}
+			}
+		}
+		groups := make(map[int][]int)
+		var groupOrder []int
+		for i := range candPaths {
+			r := find(i)
+			if _, ok := groups[r]; !ok {
+				groupOrder = append(groupOrder, r)
+			}
+			groups[r] = append(groups[r], candPaths[i])
+		}
+		for _, root := range groupOrder {
+			comp := groups[root]
+			ub := ep.paths[comp[0]].bounds
+			minOrd := ep.paths[comp[0]].order
+			for _, pi := range comp[1:] {
+				ub = ub.Union(ep.paths[pi].bounds)
+				if ep.paths[pi].order < minOrd {
+					minOrd = ep.paths[pi].order
+				}
+			}
+			if len(comp) < 4 || ub.Width() < 40.0 || ub.Height() < 30.0 || (ub.Width() >= ep.width*0.95 && ub.Height() >= ep.height*0.88) {
+				continue
+			}
+			var innerLines []int
+			expUb := gfxgo.Rect{Min: gfxgo.Pt(ub.Min.X-4.0, ub.Min.Y-4.0), Max: gfxgo.Pt(ub.Max.X+4.0, ub.Max.Y+4.0)}
+			for li, le := range lines {
+				if lineInGroup[li] || le.spacedTitle {
+					continue
+				}
+				if ooxBoxCenterInRect(le.ln.bounds, expUb) && le.ln.bounds.Width() <= ub.Width()+16.0 && le.ln.bounds.Min.X >= ub.Min.X-12.0 && le.ln.bounds.Max.X <= ub.Max.X+12.0 {
+					innerLines = append(innerLines, li)
+					if le.ln.minOrder < minOrd {
+						minOrd = le.ln.minOrder
+					}
+				}
+			}
+			if len(innerLines) == 0 && len(comp) < 6 {
+				continue
+			}
+			for _, pi := range comp {
+				pathInGroup[pi] = true
+			}
+			for _, li := range innerLines {
+				lineInGroup[li] = true
+				ub = ub.Union(lines[li].ln.bounds)
+			}
+			diagGroups = append(diagGroups, pptxDiagramGroup{bounds: ub, minOrder: minOrd, pathIdxs: comp, lineIdxs: innerLines})
+		}
+	}
 	type textGroup struct {
-		lines    []ooxVisualLine
+		lines    []pptxLineEntry
 		bounds   gfxgo.Rect
 		minOrder int
 		maxOrder int
@@ -6120,10 +8122,11 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 		align    string
 	}
 	var tGroups []textGroup
-	for _, ln := range lines {
-		if ln.text == "" {
+	for li, le := range lines {
+		if lineInGroup[li] {
 			continue
 		}
+		ln := le.ln
 		rot := 0.0
 		if len(ln.items) > 0 {
 			rot = ln.items[0].rotation
@@ -6132,22 +8135,31 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 		if ep.width > 0 && math.Abs(rot) <= 1.0 {
 			lGap := ln.bounds.Min.X
 			rGap := ep.width - ln.bounds.Max.X
-			if ln.bounds.Width() < ep.width*0.72 && lGap > 24 && rGap > 24 && math.Abs(lGap-rGap) <= max(ep.width*0.06, 10.0) {
+			if le.spacedTitle {
+				align = "center"
+			} else if ln.bounds.Width() < ep.width*0.72 && lGap > 24 && rGap > 24 && math.Abs(lGap-rGap) <= max(ep.width*0.06, 10.0) {
 				align = "center"
 			} else if ln.bounds.Width() < ep.width*0.60 && lGap > ep.width*0.30 && rGap <= 36 {
 				align = "right"
 			}
 		}
 		merged := false
-		if len(tGroups) > 0 && math.Abs(rot) <= 1.0 {
+		if len(tGroups) > 0 && math.Abs(rot) <= 1.0 && !le.spacedTitle {
 			prev := &tGroups[len(tGroups)-1]
-			lastLn := prev.lines[len(prev.lines)-1]
+			lastEnt := prev.lines[len(prev.lines)-1]
+			lastLn := lastEnt.ln
 			vGap := ln.bounds.Min.Y - lastLn.bounds.Max.Y
 			lineH := max(lastLn.bounds.Height(), lastLn.fontSize)
 			sameLeft := math.Abs(ln.bounds.Min.X-lastLn.bounds.Min.X) <= max(lastLn.fontSize*0.65, 6.0)
 			sameCenter := align == "center" && prev.align == "center" && math.Abs(ln.bounds.Center().X-lastLn.bounds.Center().X) <= max(lastLn.fontSize*0.8, 10.0)
 			sameRight := align == "right" && prev.align == "right" && math.Abs(ln.bounds.Max.X-lastLn.bounds.Max.X) <= max(lastLn.fontSize*0.65, 8.0)
-			if math.Abs(prev.rotation) <= 1.0 && prev.align == align && (sameLeft || sameCenter || sameRight) && vGap >= -2.0 && vGap <= lineH*1.15 && math.Abs(ln.fontSize-lastLn.fontSize) <= 2.5 && ln.minOrder >= prev.maxOrder {
+			sameStyle := true
+			if len(ln.items) > 0 && len(lastLn.items) > 0 {
+				if ooxFontCategory(ln.items[0].fontFamily) != ooxFontCategory(lastLn.items[0].fontFamily) && vGap > lineH*0.45 {
+					sameStyle = false
+				}
+			}
+			if !lastEnt.spacedTitle && sameStyle && math.Abs(prev.rotation) <= 1.0 && prev.align == align && (sameLeft || sameCenter || sameRight) && vGap >= -2.0 && vGap <= lineH*1.05 && math.Abs(ln.fontSize-lastLn.fontSize) <= 2.0 && ln.minOrder >= prev.maxOrder {
 				blocked := false
 				uBox := prev.bounds.Union(ln.bounds)
 				for _, p := range ep.paths {
@@ -6165,7 +8177,15 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 					}
 				}
 				if !blocked {
-					prev.lines = append(prev.lines, ln)
+					for _, et := range ep.tables {
+						if !et.framePt.Intersect(uBox).Empty() {
+							blocked = true
+							break
+						}
+					}
+				}
+				if !blocked {
+					prev.lines = append(prev.lines, le)
 					prev.bounds = uBox
 					if ln.maxOrder > prev.maxOrder {
 						prev.maxOrder = ln.maxOrder
@@ -6176,7 +8196,7 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 		}
 		if !merged {
 			tGroups = append(tGroups, textGroup{
-				lines:    []ooxVisualLine{ln},
+				lines:    []pptxLineEntry{le},
 				bounds:   ln.bounds,
 				minOrder: ln.minOrder,
 				maxOrder: ln.maxOrder,
@@ -6185,8 +8205,234 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 			})
 		}
 	}
-	zItems := make([]ooxPPTXZItem, 0, len(ep.paths)+len(ep.images)+len(ep.tables)+len(tGroups))
+	usedLinks := make(map[string]bool)
+	eaBreakTrue := true
+	buildPathElement := func(p ooxExtractedPath, name string) (ooxgo.SlideElement, bool) {
+		sb := scaleRect(p.bounds)
+		scaledStroke := ooxScaleSceneStroke(p.stroke, scale)
+		if p.custom && !p.path.Empty() {
+			if sb.Width() < 0.25 && sb.Height() < 0.25 {
+				return ooxgo.SlideElement{}, false
+			}
+			localMat := gfxgo.Translate(-sb.Min.X, -sb.Min.Y).Mul(gfxgo.Translate(offX, offY)).Mul(gfxgo.Scale(scale, scale))
+			localPath := p.path.Transform(localMat)
+			return ooxgo.SlideElement{
+				Kind:       "shape",
+				Name:       name,
+				Bounds:     sb,
+				CustomPath: &localPath,
+				Fill:       p.fill,
+				Stroke:     scaledStroke,
+			}, true
+		}
+		if p.isLine {
+			if scaledStroke == nil {
+				return ooxgo.SlideElement{}, false
+			}
+			x0, y0 := offX+p.p0.X*scale, offY+p.p0.Y*scale
+			x1, y1 := offX+p.p1.X*scale, offY+p.p1.Y*scale
+			lb := gfxgo.Rect{
+				Min: gfxgo.Pt(min(x0, x1), min(y0, y1)),
+				Max: gfxgo.Pt(max(x0, x1), max(y0, y1)),
+			}
+			return ooxgo.SlideElement{
+				Kind:        "shape",
+				Name:        name,
+				Bounds:      lb,
+				PresetGeom:  "line",
+				Stroke:      scaledStroke,
+				IsConnector: true,
+				FlipH:       x1 < x0,
+				FlipV:       y1 < y0,
+			}, true
+		}
+		if sb.Width() < 0.25 && sb.Height() < 0.25 {
+			return ooxgo.SlideElement{}, false
+		}
+		el := ooxgo.SlideElement{
+			Kind:       "shape",
+			Name:       name,
+			Bounds:     sb,
+			PresetGeom: p.preset,
+			Fill:       p.fill,
+			Stroke:     scaledStroke,
+		}
+		if math.Abs(p.rotation) > 0.05 {
+			el.Rotation = p.rotation
+		}
+		if p.preset == "roundRect" && p.cornerRatio > 0 {
+			el.AdjustValues = map[string]float64{"adj": p.cornerRatio}
+		}
+		return el, true
+	}
+	buildTextBoxElement := func(tg textGroup, name string) ooxgo.SlideElement {
+		rawBox := tg.bounds
+		if math.Abs(tg.rotation) > 0.5 && len(tg.lines) == 1 && len(tg.lines[0].ln.items) > 0 {
+			var ub gfxgo.Rect
+			hasUnrot := false
+			for _, it := range tg.lines[0].ln.items {
+				if !it.unrotBounds.Empty() {
+					if !hasUnrot {
+						ub = it.unrotBounds
+						hasUnrot = true
+					} else {
+						ub = ub.Union(it.unrotBounds)
+					}
+				}
+			}
+			if hasUnrot {
+				rawBox = ub
+			}
+		}
+		tb := scaleRect(rawBox)
+		maxFS := 10.0
+		for _, le := range tg.lines {
+			if le.ln.fontSize > maxFS {
+				maxFS = le.ln.fontSize
+			}
+		}
+		padW := max(maxFS*0.95*scale, 8.0)
+		padH := max(maxFS*0.28*scale, 3.0)
+		var xMin, xMax float64
+		switch tg.align {
+		case "center":
+			xMin = max(0, tb.Min.X-padW*0.5)
+			xMax = min(slideW, tb.Max.X+padW*0.5)
+		case "right":
+			xMin = max(0, tb.Min.X-padW)
+			xMax = min(slideW, tb.Max.X+1.5)
+		default:
+			xMin = max(0, tb.Min.X-1.5)
+			xMax = min(slideW, tb.Max.X+padW)
+		}
+		yMin := max(0, tb.Min.Y-padH*0.30)
+		yMax := min(slideH, tb.Max.Y+padH*0.55)
+		tb = gfxgo.Rect{Min: gfxgo.Pt(xMin, yMin), Max: gfxgo.Pt(max(xMax, xMin+8.0), max(yMax, yMin+8.0))}
+		paras := make([]ooxgo.SlideParagraph, 0, len(tg.lines))
+		for li, le := range tg.lines {
+			ln := le.ln
+			runs := make([]ooxgo.SlideRun, 0, len(ln.items))
+			endFS := max(ln.fontSize*scale, 6.0)
+			endFam := "Microsoft YaHei"
+			if le.spacedTitle && len(ln.items) > 0 {
+				first := ln.items[0]
+				fam := first.fontFamily
+				if fam == "" {
+					fam = "Microsoft YaHei"
+				}
+				endFam = fam
+				sz := max(first.fontSize*scale, 6.0)
+				endFS = sz
+				if first.linkURI != "" {
+					usedLinks[first.linkURI] = true
+				}
+				runs = append(runs, ooxgo.SlideRun{
+					Text:           le.spacedText,
+					FontFamily:     fam,
+					FontEastAsia:   fam,
+					FontSize:       sz,
+					Bold:           first.bold,
+					ExplicitBold:   true,
+					Italic:         first.italic,
+					ExplicitItalic: true,
+					Underline:      first.underline,
+					Strikeout:      first.strikeout,
+					CharSpacing:    le.charSpacing * scale,
+					Color:          first.color,
+					LinkURI:        first.linkURI,
+				})
+			} else {
+				for k, it := range ln.items {
+					txt := it.text
+					if k > 0 {
+						gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
+						if gap > max(it.fontSize*0.22, 1.4) && !strings.HasPrefix(txt, " ") {
+							prevR, _ := utf8.DecodeLastRuneInString(ln.items[k-1].text)
+							nextR, _ := utf8.DecodeRuneInString(txt)
+							if !ooxShouldSuppressAutoSpace(prevR, nextR, gap/max(it.fontSize, 1.0)) {
+								txt = " " + txt
+							}
+						}
+					}
+					fam := it.fontFamily
+					if fam == "" {
+						fam = "Microsoft YaHei"
+					}
+					endFam = fam
+					sz := max(it.fontSize*scale, 6.0)
+					endFS = sz
+					if it.linkURI != "" {
+						usedLinks[it.linkURI] = true
+					}
+					runs = append(runs, ooxgo.SlideRun{
+						Text:           txt,
+						FontFamily:     fam,
+						FontEastAsia:   fam,
+						FontSize:       sz,
+						Bold:           it.bold,
+						ExplicitBold:   true,
+						Italic:         it.italic,
+						ExplicitItalic: true,
+						Underline:      it.underline,
+						Strikeout:      it.strikeout,
+						Color:          it.color,
+						LinkURI:        it.linkURI,
+					})
+				}
+			}
+			sp := ooxgo.SlideParagraph{
+				Align:              tg.align,
+				EastAsianLineBreak: &eaBreakTrue,
+				HangingPunct:       true,
+				EndParaFontSize:    endFS,
+				EndParaFontFamily:  endFam,
+				Runs:               runs,
+			}
+			if li > 0 {
+				prevLn := tg.lines[li-1].ln
+				pitch := (ln.baselineY - prevLn.baselineY) * scale
+				if pitch <= 0 {
+					pitch = (ln.bounds.Center().Y - prevLn.bounds.Center().Y) * scale
+				}
+				minPitch := max(ln.fontSize*scale*0.95, 6.0)
+				if pitch >= minPitch && pitch <= max(ln.fontSize*scale*2.8, 60.0) {
+					sp.LineSpacingPts = pitch
+				}
+				if gap := (ln.bounds.Min.Y - prevLn.bounds.Max.Y) * scale; gap > prevLn.fontSize*scale*0.50 {
+					extra := min(gap-prevLn.fontSize*scale*0.25, 16.0)
+					sp.SpaceBefore = extra * 0.5
+					paras[len(paras)-1].SpaceAfter = extra * 0.5
+				}
+			} else if len(tg.lines) > 1 {
+				nextLn := tg.lines[1].ln
+				pitch := (nextLn.baselineY - ln.baselineY) * scale
+				if pitch <= 0 {
+					pitch = (nextLn.bounds.Center().Y - ln.bounds.Center().Y) * scale
+				}
+				minPitch := max(ln.fontSize*scale*0.95, 6.0)
+				if pitch >= minPitch && pitch <= max(ln.fontSize*scale*2.8, 60.0) {
+					sp.LineSpacingPts = pitch
+				}
+			}
+			paras = append(paras, sp)
+		}
+		return ooxgo.SlideElement{
+			Kind:        "textbox",
+			Name:        name,
+			Bounds:      tb,
+			Rotation:    tg.rotation,
+			PresetGeom:  "rect",
+			Paragraphs:  paras,
+			TextPadding: [4]float64{0, 0, 0, 0},
+			TextVAlign:  "top",
+			TextWrap:    true,
+		}
+	}
+	zItems := make([]ooxPPTXZItem, 0, len(ep.paths)+len(ep.images)+len(ep.tables)+len(tGroups)+len(diagGroups))
 	for i, p := range ep.paths {
+		if pathInGroup[i] {
+			continue
+		}
 		zItems = append(zItems, ooxPPTXZItem{kind: 0, order: p.order, index: i})
 	}
 	for i, im := range ep.images {
@@ -6202,63 +8448,28 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 	for i, tg := range tGroups {
 		zItems = append(zItems, ooxPPTXZItem{kind: 3, order: tg.minOrder, index: i})
 	}
+	for i, dg := range diagGroups {
+		zItems = append(zItems, ooxPPTXZItem{kind: 4, order: dg.minOrder, index: i})
+	}
 	sort.SliceStable(zItems, func(i, j int) bool {
 		if zItems[i].order != zItems[j].order {
 			return zItems[i].order < zItems[j].order
 		}
 		return zItems[i].kind < zItems[j].kind
 	})
-	usedLinks := make(map[string]bool)
-	eaBreakTrue := true
 	for _, zi := range zItems {
 		switch zi.kind {
 		case 0:
 			p := ep.paths[zi.index]
 			sb := scaleRect(p.bounds)
-			scaledStroke := ooxScaleSceneStroke(p.stroke, scale)
 			if !p.custom && !p.isLine && p.fill != nil && p.stroke == nil && sb.Width() >= slideW*0.95 && sb.Height() >= slideH*0.95 && slide.Background == nil && len(slide.Elements) == 0 {
 				cp := *p.fill
 				slide.Background = &cp
 				continue
 			}
-			if p.custom && !p.path.Empty() {
-				if sb.Width() < 0.25 && sb.Height() < 0.25 {
-					continue
-				}
-				localMat := gfxgo.Translate(-sb.Min.X, -sb.Min.Y).Mul(gfxgo.Translate(offX, offY)).Mul(gfxgo.Scale(scale, scale))
-				localPath := p.path.Transform(localMat)
-				slide.AddCustomShape(localPath, sb, p.fill, scaledStroke)
-				continue
-			}
-			if p.isLine {
-				if scaledStroke == nil {
-					continue
-				}
-				x0, y0 := offX+p.p0.X*scale, offY+p.p0.Y*scale
-				x1, y1 := offX+p.p1.X*scale, offY+p.p1.Y*scale
-				lb := gfxgo.Rect{
-					Min: gfxgo.Pt(min(x0, x1), min(y0, y1)),
-					Max: gfxgo.Pt(max(x0, x1), max(y0, y1)),
-				}
-				el := slide.AddShape("line", lb, nil, scaledStroke)
-				el.IsConnector = true
-				if x1 < x0 {
-					el.FlipH = true
-				}
-				if y1 < y0 {
-					el.FlipV = true
-				}
-				continue
-			}
-			if sb.Width() < 0.25 && sb.Height() < 0.25 {
-				continue
-			}
-			el := slide.AddShape(p.preset, sb, p.fill, scaledStroke)
-			if math.Abs(p.rotation) > 0.05 {
-				el.Rotation = p.rotation
-			}
-			if p.preset == "roundRect" && p.cornerRatio > 0 {
-				el.AdjustValues = map[string]float64{"adj": p.cornerRatio}
+			if el, ok := buildPathElement(p, fmt.Sprintf("Shape %d", len(slide.Elements)+1)); ok {
+				cp := el
+				slide.Elements = append(slide.Elements, &cp)
 			}
 		case 1:
 			img := ep.images[zi.index]
@@ -6303,9 +8514,12 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 				tb = gfxgo.RectXYWH(offX+36*scale, offY+36*scale, totalW, totalH)
 			}
 			el := slide.AddTable(tb, colW, rowH)
+			el.Table.StyleID = "{2D5ABB26-0587-4C30-8999-92F81FD0307C}"
+			el.Table.BandRow = false
 			if et.table.Rows[0].Header {
 				el.Table.FirstRow = true
 			}
+			cellPad := [4]float64{max(2.0*scale, 1.5), max(4.0*scale, 3.0), max(2.0*scale, 1.5), max(4.0*scale, 3.0)}
 			defBorder := et.table.Style.Border
 			for rIdx := 0; rIdx < nRows && rIdx < len(et.table.Cells); rIdx++ {
 				for cIdx := 0; cIdx < nCols && cIdx < len(et.table.Cells[rIdx]); cIdx++ {
@@ -6317,6 +8531,7 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 					}
 					dst.RowSpan = max(src.RowSpan, 1)
 					dst.ColSpan = max(src.ColSpan, 1)
+					dst.Padding = cellPad
 					dst.Text = ooxTableCellPlainText(src)
 					if bg, ok := ooxParseRGBString(src.Background); ok {
 						dst.Fill = &bg
@@ -6343,6 +8558,7 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 					}
 					var paras []ooxgo.SlideParagraph
 					var curRuns []ooxgo.SlideRun
+					maxRunFS := 9.0
 					for _, run := range src.Content.Runs {
 						if run.Text == "" {
 							continue
@@ -6353,13 +8569,16 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 						}
 						sz := run.Format.Size * ooxPtPerMM * scale
 						if sz <= 0 {
-							sz = 11
+							sz = max(9.5*scale, 6.0)
+						}
+						if sz > maxRunFS {
+							maxRunFS = sz
 						}
 						fam := ooxResolveTableFontFamily(et.fontNames, run.Format.Font)
 						parts := strings.Split(run.Text, "\n")
 						for pi, part := range parts {
 							if pi > 0 {
-								paras = append(paras, ooxgo.SlideParagraph{Align: align, EastAsianLineBreak: &eaBreakTrue, HangingPunct: true, Runs: curRuns})
+								paras = append(paras, ooxgo.SlideParagraph{Align: align, EastAsianLineBreak: &eaBreakTrue, HangingPunct: true, LineSpacing: 1.08, Runs: curRuns})
 								curRuns = nil
 							}
 							if part == "" {
@@ -6381,136 +8600,99 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 						}
 					}
 					if len(curRuns) > 0 {
-						paras = append(paras, ooxgo.SlideParagraph{Align: align, EastAsianLineBreak: &eaBreakTrue, HangingPunct: true, Runs: curRuns})
+						paras = append(paras, ooxgo.SlideParagraph{Align: align, EastAsianLineBreak: &eaBreakTrue, HangingPunct: true, LineSpacing: 1.08, Runs: curRuns})
 					}
 					if len(paras) > 0 {
 						dst.Paragraphs = paras
 					}
+					if dst.RowSpan == 1 {
+						spanW := 0.0
+						for dc := 0; dc < dst.ColSpan && cIdx+dc < nCols; dc++ {
+							spanW += colW[cIdx+dc]
+						}
+						minCellH := ooxEstimateExcelWrappedHeightPt(dst.Text, maxRunFS, max(spanW-cellPad[1]-cellPad[3], 12.0)) * 0.85
+						if minCellH > el.Table.RowHeights[rIdx] {
+							el.Table.RowHeights[rIdx] = minCellH
+						}
+					}
 				}
+			}
+			newTotalH := 0.0
+			for _, rh := range el.Table.RowHeights {
+				newTotalH += rh
+			}
+			if newTotalH > el.Bounds.Height() {
+				el.Bounds.Max.Y = min(slideH, el.Bounds.Min.Y+newTotalH)
 			}
 		case 3:
 			tg := tGroups[zi.index]
-			rawBox := tg.bounds
-			if math.Abs(tg.rotation) > 0.5 && len(tg.lines) == 1 && len(tg.lines[0].items) > 0 {
-				var ub gfxgo.Rect
-				hasUnrot := false
-				for _, it := range tg.lines[0].items {
-					if !it.unrotBounds.Empty() {
-						if !hasUnrot {
-							ub = it.unrotBounds
-							hasUnrot = true
-						} else {
-							ub = ub.Union(it.unrotBounds)
-						}
-					}
-				}
-				if hasUnrot {
-					rawBox = ub
-				}
-			}
-			tb := scaleRect(rawBox)
-			maxFS := 10.0
-			for _, ln := range tg.lines {
-				if ln.fontSize > maxFS {
-					maxFS = ln.fontSize
-				}
-			}
-			padW := max(maxFS*1.15*scale, 12.0)
-			padH := max(maxFS*0.35*scale, 4.0)
-			var xMin, xMax float64
-			switch tg.align {
-			case "center":
-				xMin = max(0, tb.Min.X-padW*0.5)
-				xMax = min(slideW, tb.Max.X+padW*0.5)
-			case "right":
-				xMin = max(0, tb.Min.X-padW)
-				xMax = min(slideW, tb.Max.X+1.5)
-			default:
-				xMin = max(0, tb.Min.X-1.5)
-				xMax = min(slideW, tb.Max.X+padW)
-			}
-			yMin := max(0, tb.Min.Y-padH*0.35)
-			yMax := min(slideH, tb.Max.Y+padH*0.65)
-			tb = gfxgo.Rect{Min: gfxgo.Pt(xMin, yMin), Max: gfxgo.Pt(max(xMax, xMin+8.0), max(yMax, yMin+8.0))}
-			paras := make([]ooxgo.SlideParagraph, 0, len(tg.lines))
-			for li, ln := range tg.lines {
-				runs := make([]ooxgo.SlideRun, 0, len(ln.items))
-				endFS := max(ln.fontSize*scale, 6.0)
-				endFam := "Microsoft YaHei"
-				for k, it := range ln.items {
-					txt := it.text
-					if k > 0 {
-						gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
-						if gap > max(it.fontSize*0.28, 2.0) && !strings.HasPrefix(txt, " ") {
-							txt = " " + txt
-						}
-					}
-					fam := it.fontFamily
-					if fam == "" {
-						fam = "Microsoft YaHei"
-					}
-					endFam = fam
-					sz := max(it.fontSize*scale, 6.0)
-					endFS = sz
-					if it.linkURI != "" {
-						usedLinks[it.linkURI] = true
-					}
-					runs = append(runs, ooxgo.SlideRun{
-						Text:           txt,
-						FontFamily:     fam,
-						FontEastAsia:   fam,
-						FontSize:       sz,
-						Bold:           it.bold,
-						ExplicitBold:   true,
-						Italic:         it.italic,
-						ExplicitItalic: true,
-						Underline:      it.underline,
-						Strikeout:      it.strikeout,
-						Color:          it.color,
-						LinkURI:        it.linkURI,
-					})
-				}
-				sp := ooxgo.SlideParagraph{
-					Align:              tg.align,
-					EastAsianLineBreak: &eaBreakTrue,
-					HangingPunct:       true,
-					EndParaFontSize:    endFS,
-					EndParaFontFamily:  endFam,
-					Runs:               runs,
-				}
-				if li > 0 {
-					prevLn := tg.lines[li-1]
-					pitch := (ln.bounds.Center().Y - prevLn.bounds.Center().Y) * scale
-					baseH := max(prevLn.fontSize*scale*1.22, 1.0)
-					if ratio := pitch / baseH; ratio >= 0.95 && ratio <= 2.4 {
-						sp.LineSpacing = ratio
-					}
-					if gap := (ln.bounds.Min.Y - prevLn.bounds.Max.Y) * scale; gap > prevLn.fontSize*scale*0.45 {
-						extra := min(gap-prevLn.fontSize*scale*0.25, 18.0)
-						sp.SpaceBefore = extra * 0.5
-						paras[len(paras)-1].SpaceAfter = extra * 0.5
-					}
-				} else if len(tg.lines) > 1 {
-					nextLn := tg.lines[1]
-					pitch := (nextLn.bounds.Center().Y - ln.bounds.Center().Y) * scale
-					baseH := max(ln.fontSize*scale*1.22, 1.0)
-					if ratio := pitch / baseH; ratio >= 0.95 && ratio <= 2.4 {
-						sp.LineSpacing = ratio
-					}
-				}
-				paras = append(paras, sp)
-			}
-			slide.Elements = append(slide.Elements, &ooxgo.SlideElement{
-				Kind:        "textbox",
-				Name:        fmt.Sprintf("TextBox %d", len(slide.Elements)+1),
-				Bounds:      tb,
-				Rotation:    tg.rotation,
-				PresetGeom:  "rect",
-				Paragraphs:  paras,
-				TextPadding: [4]float64{0, 0, 0, 0},
-				TextVAlign:  "top",
-				TextWrap:    true,
+			el := buildTextBoxElement(tg, fmt.Sprintf("TextBox %d", len(slide.Elements)+1))
+			slide.Elements = append(slide.Elements, &el)
+		case 4:
+			dg := diagGroups[zi.index]
+			children := make([]ooxgo.SlideElement, 0, len(dg.pathIdxs)+len(dg.lineIdxs))
+			sort.Slice(dg.pathIdxs, func(a, b int) bool {
+				return ep.paths[dg.pathIdxs[a]].order < ep.paths[dg.pathIdxs[b]].order
 			})
+			for idx, pi := range dg.pathIdxs {
+				if ch, ok := buildPathElement(ep.paths[pi], fmt.Sprintf("DiagramShape %d", idx+1)); ok {
+					children = append(children, ch)
+				}
+			}
+			for idx, li := range dg.lineIdxs {
+				le := lines[li]
+				rot := 0.0
+				if len(le.ln.items) > 0 {
+					rot = le.ln.items[0].rotation
+				}
+				tg := textGroup{
+					lines:    []pptxLineEntry{le},
+					bounds:   le.ln.bounds,
+					minOrder: le.ln.minOrder,
+					maxOrder: le.ln.maxOrder,
+					rotation: rot,
+					align:    "center",
+				}
+				children = append(children, buildTextBoxElement(tg, fmt.Sprintf("DiagramLabel %d", idx+1)))
+			}
+			if len(children) > 0 {
+				slide.AddGroup(scaleRect(dg.bounds), children)
+			}
+		}
+	}
+	var layoutIdxs []int
+	for i, el := range slide.Elements {
+		if (el.Kind == "textbox" || el.Kind == "table") && math.Abs(el.Rotation) <= 0.5 && !el.Bounds.Empty() {
+			layoutIdxs = append(layoutIdxs, i)
+		}
+	}
+	sort.SliceStable(layoutIdxs, func(a, b int) bool {
+		return slide.Elements[layoutIdxs[a]].Bounds.Min.Y < slide.Elements[layoutIdxs[b]].Bounds.Min.Y
+	})
+	shifted := make([]bool, len(slide.Elements))
+	for i := 0; i+1 < len(layoutIdxs); i++ {
+		elA := slide.Elements[layoutIdxs[i]]
+		for j := i + 1; j < len(layoutIdxs); j++ {
+			elB := slide.Elements[layoutIdxs[j]]
+			if elB.Bounds.Min.Y >= elA.Bounds.Max.Y {
+				break
+			}
+			hOv := min(elA.Bounds.Max.X, elB.Bounds.Max.X) - max(elA.Bounds.Min.X, elB.Bounds.Min.X)
+			if hOv <= min(elA.Bounds.Width(), elB.Bounds.Width())*0.30 {
+				continue
+			}
+			vOv := elA.Bounds.Max.Y - elB.Bounds.Min.Y
+			if vOv <= 0.5 {
+				continue
+			}
+			if elA.Kind == "textbox" && !shifted[layoutIdxs[i]] && vOv <= 8.0 && elA.Bounds.Height()-vOv >= 8.0 {
+				elA.Bounds.Max.Y = elB.Bounds.Min.Y - 0.5
+			} else if (elA.Kind == "table" || shifted[layoutIdxs[i]]) && elB.Kind == "textbox" && elB.Bounds.Max.Y+vOv+2.0 <= slideH {
+				shift := vOv + 2.0
+				elB.Bounds.Min.Y += shift
+				elB.Bounds.Max.Y += shift
+				shifted[layoutIdxs[j]] = true
+			}
 		}
 	}
 	for _, lk := range ep.links {
@@ -6699,10 +8881,10 @@ func ooxWriteInvoiceSheet(wb *ooxgo.Workbook, invoices []Invoice) {
 	}
 }
 
-// ooxWriteTableToSheet 将结构化表格精确写入XLSX工作表，保留合并格完整边框、富文本、真实字族、日期/会计数值与同列小数统一
-// 入参: sh 目标工作表, et 提取表格结构, startRow 起始零基行号, skipFirstRow 是否跳过续表重复首行, anchors 累计行坐标锚点切片指针
+// ooxWriteTableToSheet 将结构化表格精确写入XLSX工作表，保留合并格完整边框、显式换行行高、编号列保护、富文本、真实字族与日期会计格式
+// 入参: sh 目标工作表, et 提取表格结构, startRow 起始零基行号, skipHeaderRows 需跳过的续表重复表头行数, anchors 累计行坐标锚点切片指针
 // 返回: int 写入后的下一行号
-func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skipFirstRow bool, anchors *[]ooxXLSXRowAnchor) int {
+func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skipHeaderRows int, anchors *[]ooxXLSXRowAnchor) int {
 	tbl := et.table
 	nCols := len(tbl.Columns)
 	colWidths := make([]float64, nCols)
@@ -6713,10 +8895,32 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 			sh.SetColWidth(c, wPt)
 		}
 	}
+	textOnlyCols := make([]bool, nCols)
+	hdrCheckRows := min(2, len(tbl.Cells))
+	for rIdx := 0; rIdx < hdrCheckRows; rIdx++ {
+		if rIdx > 0 && rIdx < len(tbl.Rows) && !tbl.Rows[rIdx].Header {
+			break
+		}
+		for cIdx, cell := range tbl.Cells[rIdx] {
+			if cIdx >= nCols || cell.Covered {
+				continue
+			}
+			if ooxIsTextOnlyTableHeader(ooxTableCellPlainText(cell)) {
+				cs := max(cell.ColSpan, 1)
+				for k := 0; k < cs && cIdx+k < nCols; k++ {
+					textOnlyCols[cIdx+k] = true
+				}
+			}
+		}
+	}
 	defBorder := tbl.Style.Border
 	rowStart := 0
-	if skipFirstRow && len(tbl.Rows) > 1 {
-		rowStart = 1
+	if skipHeaderRows > 0 && skipHeaderRows < len(tbl.Rows) {
+		rowStart = skipHeaderRows
+	}
+	minRowH := make([]float64, len(tbl.Rows))
+	for rIdx := rowStart; rIdx < len(tbl.Rows); rIdx++ {
+		minRowH[rIdx] = max(tbl.Rows[rIdx].Height*ooxPtPerMM, 16.0)
 	}
 	outR := startRow
 	curY := et.framePt.Min.Y
@@ -6724,9 +8928,7 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 		curY += tbl.Rows[rIdx].Height * ooxPtPerMM
 	}
 	for rIdx := rowStart; rIdx < len(tbl.Rows); rIdx++ {
-		row := tbl.Rows[rIdx]
-		rowH := max(row.Height*ooxPtPerMM, 16.0)
-		rowWraps := false
+		rowH := minRowH[rIdx]
 		if rIdx < len(tbl.Cells) {
 			for cIdx, cell := range tbl.Cells[rIdx] {
 				if cell.Covered {
@@ -6838,18 +9040,26 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 				if !multiStyle && text == "" && st.FillColor == nil && rs == 1 && cs == 1 && borders[0] == nil && borders[1] == nil && borders[2] == nil && borders[3] == nil {
 					continue
 				}
+				skipNum := cIdx < nCols && textOnlyCols[cIdx] && !strings.ContainsAny(text, "¥￥$€£%‰")
+				if !skipNum && ooxIsClauseToken(text) {
+					skipNum = true
+				}
 				if multiStyle {
 					sh.SetCellRichText(outR, cIdx, richRuns)
 				} else if tm, dateFmt, ok := ooxParseDateString(text); ok {
 					sh.SetCellValue(outR, cIdx, tm)
 					st.NumFmt = dateFmt
-				} else if fv, numFmt, ok := ooxParseNumericString(text); ok {
-					sh.SetCellValue(outR, cIdx, fv)
-					if numFmt != "" {
-						st.NumFmt = numFmt
-					}
-					if st.HAlign == "" {
-						st.HAlign = "right"
+				} else if !skipNum {
+					if fv, numFmt, ok := ooxParseNumericString(text); ok {
+						sh.SetCellValue(outR, cIdx, fv)
+						if numFmt != "" {
+							st.NumFmt = numFmt
+						}
+						if st.HAlign == "" {
+							st.HAlign = "right"
+						}
+					} else {
+						sh.SetCellValue(outR, cIdx, text)
 					}
 				} else {
 					sh.SetCellValue(outR, cIdx, text)
@@ -6868,16 +9078,29 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 				}
 				spanW := 0.0
 				for k := 0; k < cs && cIdx+k < nCols; k++ {
-					spanW += colWidths[cIdx+k]
+					spanW += max(colWidths[cIdx+k], sh.ColWidths[cIdx+k])
 				}
-				if strings.Contains(text, "\n") || (spanW > 0 && estW > spanW*1.05) {
-					rowWraps = true
+				needH := ooxEstimateExcelWrappedHeightPt(text, st.FontSize, spanW)
+				if rs == 1 {
+					if needH > rowH {
+						rowH = needH
+					}
+				} else {
+					curSpanH := rowH
+					for dr := 1; dr < rs && rIdx+dr < len(minRowH); dr++ {
+						curSpanH += minRowH[rIdx+dr]
+					}
+					if needH > curSpanH {
+						extra := (needH - curSpanH) / float64(rs)
+						rowH += extra
+						for dr := 1; dr < rs && rIdx+dr < len(minRowH); dr++ {
+							minRowH[rIdx+dr] += extra
+						}
+					}
 				}
 			}
 		}
-		if !rowWraps {
-			sh.SetRowHeight(outR, rowH)
-		}
+		sh.SetRowHeight(outR, rowH)
 		if anchors != nil {
 			*anchors = append(*anchors, ooxXLSXRowAnchor{row: outR, minY: curY, maxY: curY + rowH})
 		}
@@ -7037,6 +9260,15 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 	nCols := max(len(clusters), max(hintCols, 1))
 	row := startRow
 	colMaxW := make(map[int]float64)
+	type writtenRowText struct {
+		rowIdx   int
+		colIdx   int
+		colSpan  int
+		text     string
+		fontSize float64
+		baseH    float64
+	}
+	var writtenRows []writtenRowText
 	for li, spans := range rowSpans {
 		if len(spans) == 0 {
 			continue
@@ -7064,7 +9296,9 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 			sh.SetCellValue(row, 0, sp.text)
 			sh.SetCellStyle(row, 0, st)
 			_ = sh.MergeCells(row, 0, row, nCols-1)
-			sh.SetRowHeight(row, max(lines[li].fontSize*1.55, 20.0))
+			baseH := max(lines[li].fontSize*1.55, 20.0)
+			sh.SetRowHeight(row, baseH)
+			writtenRows = append(writtenRows, writtenRowText{rowIdx: row, colIdx: 0, colSpan: nCols, text: sp.text, fontSize: st.FontSize, baseH: baseH})
 			if anchors != nil {
 				*anchors = append(*anchors, ooxXLSXRowAnchor{row: row, minY: lines[li].bounds.Min.Y, maxY: lines[li].bounds.Max.Y})
 			}
@@ -7072,7 +9306,7 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 			continue
 		}
 		lastCol := -1
-		rowWraps := false
+		baseRowH := max(lines[li].fontSize*1.5, 18.0)
 		for _, sp := range spans {
 			bestCol := 0
 			if len(clusters) > 0 {
@@ -7139,8 +9373,12 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 					richRuns = make([]ooxgo.CellRichRun, 0, len(sp.items))
 					for k, it := range sp.items {
 						txt := it.text
-						if k > 0 && it.bounds.Min.X-sp.items[k-1].bounds.Max.X > max(it.fontSize*0.28, 2.0) && !strings.HasPrefix(txt, " ") {
-							txt = " " + txt
+						if k > 0 && it.bounds.Min.X-sp.items[k-1].bounds.Max.X > max(it.fontSize*0.22, 1.4) && !strings.HasPrefix(txt, " ") {
+							prevR, _ := utf8.DecodeLastRuneInString(sp.items[k-1].text)
+							nextR, _ := utf8.DecodeRuneInString(txt)
+							if !ooxShouldSuppressAutoSpace(prevR, nextR, (it.bounds.Min.X-sp.items[k-1].bounds.Max.X)/max(it.fontSize, 1.0)) {
+								txt = " " + txt
+							}
 						}
 						ic := it.color
 						ifam := it.fontFamily
@@ -7160,19 +9398,46 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 					}
 				}
 			}
+			skipClause := ooxIsClauseToken(sp.text)
+			isNumericCell := false
 			if multiStyle {
 				sh.SetCellRichText(row, bestCol, richRuns)
 			} else if tm, dateFmt, ok := ooxParseDateString(sp.text); ok {
 				sh.SetCellValue(row, bestCol, tm)
 				st.NumFmt = dateFmt
-			} else if fv, numFmt, ok := ooxParseNumericString(sp.text); ok {
-				sh.SetCellValue(row, bestCol, fv)
-				if numFmt != "" {
-					st.NumFmt = numFmt
+			} else if !skipClause {
+				if fv, numFmt, ok := ooxParseNumericString(sp.text); ok {
+					sh.SetCellValue(row, bestCol, fv)
+					if numFmt != "" {
+						st.NumFmt = numFmt
+					}
+					st.HAlign = "right"
+					isNumericCell = true
+				} else {
+					sh.SetCellValue(row, bestCol, sp.text)
 				}
-				st.HAlign = "right"
 			} else {
 				sh.SetCellValue(row, bestCol, sp.text)
+			}
+			if !isNumericCell && st.HAlign == "" {
+				spW := sp.maxX - sp.minX
+				if len(spans) == 1 && pageW > 0 {
+					if spW < pageW*0.75 && math.Abs(sp.centerX-pageW*0.5) <= max(pageW*0.06, 12.0) && sp.minX > pageW*0.10 {
+						st.HAlign = "center"
+					} else if spW < pageW*0.55 && sp.minX > pageW*0.42 && pageW-sp.maxX <= max(pageW*0.14, 48.0) {
+						st.HAlign = "right"
+					}
+				} else if bestCol < len(clusters) {
+					cl := clusters[bestCol]
+					clW := cl.maxX - cl.minX
+					if clW > 18.0 && spW < clW*0.80 {
+						if math.Abs(sp.centerX-0.5*(cl.minX+cl.maxX)) <= 4.0 && sp.minX-cl.minX >= 6.0 && cl.maxX-sp.maxX >= 6.0 {
+							st.HAlign = "center"
+						} else if cl.maxX-sp.maxX <= 4.0 && sp.minX-cl.minX >= max(firstSize*1.2, 8.0) {
+							st.HAlign = "right"
+						}
+					}
+				}
 			}
 			sh.SetCellStyle(row, bestCol, st)
 			if linkURI != "" {
@@ -7182,13 +9447,9 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 			if estW > colMaxW[bestCol] {
 				colMaxW[bestCol] = estW
 			}
-			if strings.Contains(sp.text, "\n") || estW >= 360.0 {
-				rowWraps = true
-			}
+			writtenRows = append(writtenRows, writtenRowText{rowIdx: row, colIdx: bestCol, colSpan: 1, text: sp.text, fontSize: st.FontSize, baseH: baseRowH})
 		}
-		if !rowWraps {
-			sh.SetRowHeight(row, max(lines[li].fontSize*1.5, 18.0))
-		}
+		sh.SetRowHeight(row, baseRowH)
 		if anchors != nil {
 			*anchors = append(*anchors, ooxXLSXRowAnchor{row: row, minY: lines[li].bounds.Min.Y, maxY: lines[li].bounds.Max.Y})
 		}
@@ -7198,6 +9459,24 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 		if prev, ok := sh.ColWidths[c]; !ok || w > prev {
 			sh.SetColWidth(c, w)
 		}
+	}
+	rowFinalH := make(map[int]float64)
+	for _, wr := range writtenRows {
+		spanW := 0.0
+		for k := 0; k < wr.colSpan; k++ {
+			cw := sh.ColWidths[wr.colIdx+k]
+			if cw <= 0 {
+				cw = 64.0
+			}
+			spanW += cw
+		}
+		needH := max(wr.baseH, ooxEstimateExcelWrappedHeightPt(wr.text, wr.fontSize, spanW))
+		if needH > rowFinalH[wr.rowIdx] {
+			rowFinalH[wr.rowIdx] = needH
+		}
+	}
+	for rIdx, h := range rowFinalH {
+		sh.SetRowHeight(rIdx, h)
 	}
 	ooxUniformColumnDecimalFormats(sh, startRow, row, nCols)
 	return row
@@ -7300,10 +9579,10 @@ func ooxWriteImagesToSheet(sh *ooxgo.Sheet, ep *ooxExtractedPage, usedRows int, 
 	}
 }
 
-// ooxBuildWordTable 将结构化表格转换为原生可编辑ooxgo.WordTable（精确处理双跨合并格VMergeContinue、真实字族、多段内容与四边独立边框）
-// 入参: et 提取表格结构, maxW 页面版心最大可用宽度pt
+// ooxBuildWordTable 将结构化表格转换为固定列宽原生可编辑ooxgo.WordTable（含对齐缩进、防跨页截断、禁用网格与独立边框）
+// 入参: et 提取表格结构, maxW 页面版心最大可用宽度pt, colLeftEdge 当前栏左缘pt, colRightEdge 当前栏右缘pt
 // 返回: ooxgo.WordTable Word表格模型
-func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
+func ooxBuildWordTable(et ooxExportTable, maxW, colLeftEdge, colRightEdge float64) ooxgo.WordTable {
 	tbl := et.table
 	nRows := len(tbl.Rows)
 	nCols := len(tbl.Columns)
@@ -7315,16 +9594,36 @@ func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
 	}
 	if maxW > 0 && totalW > maxW {
 		scale := maxW / totalW
+		totalW = 0
 		for c := range colWidths {
 			colWidths[c] *= scale
+			totalW += colWidths[c]
 		}
 	}
 	defBorder := tbl.Style.Border
 	defaultStroke := ooxTableBorderToSceneStroke(&defBorder, defBorder)
+	wtAlign := "left"
+	wtIndent := 0.0
+	if !et.framePt.Empty() && colRightEdge > colLeftEdge {
+		lGap := et.framePt.Min.X - colLeftEdge
+		rGap := colRightEdge - et.framePt.Max.X
+		avail := colRightEdge - colLeftEdge
+		if totalW < avail*0.92 && lGap > 8.0 && rGap > 8.0 && math.Abs(lGap-rGap) <= max(avail*0.08, 12.0) {
+			wtAlign = "center"
+		} else if lGap > 4.0 && lGap < avail*0.45 {
+			wtIndent = lGap
+		}
+	}
 	wt := ooxgo.WordTable{
-		ColWidths: colWidths,
-		Borders:   [6]*ooxgo.SceneStroke{defaultStroke, defaultStroke, defaultStroke, defaultStroke, defaultStroke, defaultStroke},
-		Rows:      make([]ooxgo.WordTableRow, 0, nRows),
+		ColWidths:   colWidths,
+		Align:       wtAlign,
+		Indent:      wtIndent,
+		Width:       totalW,
+		WidthType:   "dxa",
+		HasLayout:   true,
+		LayoutFixed: true,
+		Borders:     [6]*ooxgo.SceneStroke{defaultStroke, defaultStroke, defaultStroke, defaultStroke, defaultStroke, defaultStroke},
+		Rows:        make([]ooxgo.WordTableRow, 0, nRows),
 	}
 	if nRows > 0 && tbl.Rows[0].Header {
 		wt.Look = &ooxgo.WordTableLook{FirstRow: true, NoVBand: true}
@@ -7359,10 +9658,12 @@ func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
 		}
 		return cw
 	}
+	falseVal := false
 	for rIdx, row := range tbl.Rows {
 		wRow := ooxgo.WordTableRow{
-			Height:   row.Height * ooxPtPerMM,
-			IsHeader: row.Header,
+			Height:    row.Height * ooxPtPerMM,
+			CantSplit: true,
+			IsHeader:  row.Header,
 		}
 		if rIdx < len(tbl.Cells) {
 			for cIdx := 0; cIdx < nCols; {
@@ -7396,7 +9697,7 @@ func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
 					ColSpan:    cs,
 					RowSpan:    rs,
 					VAlign:     "center",
-					Padding:    [4]float64{3, 5, 3, 5},
+					Padding:    [4]float64{2.5, 4.5, 2.5, 4.5},
 					HasPadding: [4]bool{true, true, true, true},
 				}
 				switch src.VAlign {
@@ -7419,6 +9720,23 @@ func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
 				if align == "" {
 					align = "left"
 				}
+				makeCellPara := func(runs []ooxgo.WordRun) ooxgo.WordBlock {
+					return ooxgo.WordBlock{
+						Kind: "paragraph",
+						Paragraph: &ooxgo.WordParagraph{
+							Align:               align,
+							ExplicitAlign:       true,
+							SpaceBefore:         0,
+							SpaceAfter:          0,
+							ExplicitSpaceBefore: true,
+							ExplicitSpaceAfter:  true,
+							LineSpacing:         1.05,
+							SnapToGrid:          &falseVal,
+							WidowControl:        &falseVal,
+							Runs:                runs,
+						},
+					}
+				}
 				var blocks []ooxgo.WordBlock
 				var curRuns []ooxgo.WordRun
 				for _, run := range src.Content.Runs {
@@ -7437,10 +9755,7 @@ func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
 					parts := strings.Split(run.Text, "\n")
 					for pi, part := range parts {
 						if pi > 0 {
-							blocks = append(blocks, ooxgo.WordBlock{
-								Kind:      "paragraph",
-								Paragraph: &ooxgo.WordParagraph{Align: align, ExplicitAlign: true, Runs: curRuns},
-							})
+							blocks = append(blocks, makeCellPara(curRuns))
 							curRuns = nil
 						}
 						if part == "" {
@@ -7463,10 +9778,7 @@ func ooxBuildWordTable(et ooxExportTable, maxW float64) ooxgo.WordTable {
 					}
 				}
 				if len(curRuns) > 0 || len(blocks) == 0 {
-					blocks = append(blocks, ooxgo.WordBlock{
-						Kind:      "paragraph",
-						Paragraph: &ooxgo.WordParagraph{Align: align, ExplicitAlign: true, Runs: curRuns},
-					})
+					blocks = append(blocks, makeCellPara(curRuns))
 				}
 				wCell.Blocks = blocks
 				wRow.Cells = append(wRow.Cells, wCell)
@@ -7507,10 +9819,10 @@ func ooxInferBodyFontSize(pages []*ooxExtractedPage) float64 {
 	return float64(bestBucket) / 2.0
 }
 
-// ooxRasterizePathCluster 将无法单路径表达的多色重叠自定义矢量图形集群以高分辨率离屏合成为透明PNG字节
-// 入参: ctx 取消Context, paths 集群矢量路径切片, boundsPt 集群联合包围盒pt
+// ooxRasterizePathCluster 将复杂矢量图形或复合流程图连同框内真实文字以300DPI高分辨率离屏合成为透明PNG字节
+// 入参: ctx 取消Context, ep 所属页面提取结果（用于还原框内文字真实字形轮廓）, paths 集群矢量路径切片, innerTexts 集群包覆的框内文本切片, boundsPt 集群联合包围盒pt
 // 返回: []byte PNG图像字节, bool 是否成功合成
-func ooxRasterizePathCluster(ctx context.Context, paths []ooxExtractedPath, boundsPt gfxgo.Rect) ([]byte, bool) {
+func ooxRasterizePathCluster(ctx context.Context, ep *ooxExtractedPage, paths []ooxExtractedPath, innerTexts []ooxExtractedText, boundsPt gfxgo.Rect) ([]byte, bool) {
 	if len(paths) == 0 || boundsPt.Empty() || boundsPt.Width() < 2 || boundsPt.Height() < 2 {
 		return nil, false
 	}
@@ -7553,6 +9865,160 @@ func ooxRasterizePathCluster(ctx context.Context, paths []ooxExtractedPath, boun
 			}
 		}
 	}
+	if len(innerTexts) > 0 && ep != nil && ep.renderer != nil && ep.page != nil {
+		cache := ep.clusterCache
+		if cache == nil {
+			cache = &ooxPageClusterCache{
+				fonts:  make(map[string]ooxPageClusterFontCache),
+				glyphs: make(map[ooxPageClusterGlyphKey]gfxgo.Path),
+			}
+			ep.clusterCache = cache
+		}
+		if !cache.scanned {
+			toPtMat := Matrix{a: ooxPtPerMM, d: ooxPtPerMM, e: -ep.pageBox.X * ooxPtPerMM, f: -ep.pageBox.Y * ooxPtPerMM}
+			collectText := func(to TextObject, state RenderState) {
+				if to.Visible != nil && !*to.Visible || to.Alpha != nil && *to.Alpha == 0 {
+					return
+				}
+				box, bErr := ParseBox(to.Boundary)
+				if bErr != nil || box.W <= 0 || box.H <= 0 {
+					return
+				}
+				local := NewMatrix(to.CTM)
+				matrix, _ := renderObjectMatrix(to.Boundary, local, state)
+				pagePtMat := toPtMat.Multiply(matrix)
+				p0x, p0y := pagePtMat.Transform(0, 0)
+				p1x, p1y := pagePtMat.Transform(box.W, box.H)
+				tRect := gfxgo.Rect{Min: gfxgo.Pt(min(p0x, p1x), min(p0y, p1y)), Max: gfxgo.Pt(max(p0x, p1x), max(p0y, p1y))}
+				cache.entries = append(cache.entries, ooxPageClusterTextEntry{to: to, pagePtMat: pagePtMat, rectPt: tRect})
+			}
+			var walkObjs func(objs []GraphicObject, texts []TextObject, blocks []PageBlock, st RenderState)
+			walkObjs = func(objs []GraphicObject, texts []TextObject, blocks []PageBlock, st RenderState) {
+				if len(objs) > 0 {
+					for _, o := range objs {
+						if o.Type == "TextObject" && o.TextObject != nil {
+							collectText(*o.TextObject, st)
+						}
+					}
+				} else {
+					for _, t := range texts {
+						collectText(t, st)
+					}
+				}
+				for _, pb := range blocks {
+					walkObjs(pb.Objects, pb.TextObject, pb.PageBlock, st)
+				}
+			}
+			for _, layer := range ep.page.Content.Layer {
+				walkObjs(layer.Objects, layer.TextObject, layer.PageBlock, RenderState{})
+			}
+			cache.scanned = true
+		}
+		for _, entry := range cache.entries {
+			if entry.rectPt.Intersect(rBounds).Empty() {
+				continue
+			}
+			matched := false
+			for _, it := range innerTexts {
+				if !it.bounds.Intersect(entry.rectPt).Empty() {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			to := entry.to
+			fc, okFont := cache.fonts[to.Font]
+			if !okFont {
+				if prepared, pErr := ep.renderer.prepareFontNative(to.Font); pErr == nil && prepared != nil {
+					if metrics, _ := ep.renderer.preparedMetricsLazy(prepared); metrics != nil {
+						if outliner, okOut := metrics.(FontOutlines); okOut && outliner != nil {
+							fc = ooxPageClusterFontCache{metrics: metrics, outliner: outliner}
+						}
+					}
+				}
+				cache.fonts[to.Font] = fc
+			}
+			if fc.outliner == nil {
+				continue
+			}
+			metrics := fc.metrics
+			outliner := fc.outliner
+			sizeMM := to.Size
+			if !finite(sizeMM) || sizeMM <= 0 {
+				sizeMM = 3.5
+			}
+			hScale := to.HScale
+			if !finite(hScale) || hScale <= 0 {
+				hScale = 1.0
+			}
+			clr := gfxgo.Black
+			if to.FillColor != nil {
+				if parsed, okC := ooxParseRGBString(to.FillColor.Value); okC {
+					clr = parsed
+				}
+			}
+			var cgGID map[int]uint16
+			if len(to.CGTransform) > 0 {
+				cgGID = make(map[int]uint16)
+				for _, cg := range to.CGTransform {
+					var gids []uint16
+					for idx := 0; idx < len(cg.Glyphs); {
+						f, nx := nextField(cg.Glyphs, idx, false)
+						idx = nx
+						if f == "" {
+							break
+						}
+						if id, e := strconv.Atoi(f); e == nil && id >= 0 && id <= 65535 {
+							gids = append(gids, uint16(id))
+						}
+					}
+					cc := max(cg.CodeCount, 1)
+					for ci := 0; ci < cc && len(gids) > 0; ci++ {
+						cgGID[cg.CodePosition+ci] = gids[min(ci, len(gids)-1)]
+					}
+				}
+			}
+			pagePtMat := entry.pagePtMat
+			gMat := gfxgo.Affine(pagePtMat.a, pagePtMat.b, pagePtMat.c, pagePtMat.d, pagePtMat.e, pagePtMat.f)
+			sizeBits := math.Float64bits(sizeMM)
+			codePos := 0
+			codes := textCodeOrigins(to.TextCode, sizeMM*0.85)
+			for _, code := range codes {
+				runes := textCodeRunes(code.Value)
+				pos := NewTextPositioner(code, to.ReadDirection)
+				for _, r := range runes {
+					pt := pos.Next()
+					gid := cgGID[codePos]
+					codePos++
+					if gid == 0 {
+						gid = metrics.GlyphIndex(r)
+					}
+					if gid == 0 || unicode.IsSpace(r) {
+						continue
+					}
+					gKey := ooxPageClusterGlyphKey{fontID: to.Font, gid: gid, size: sizeBits}
+					gPath, cached := cache.glyphs[gKey]
+					if !cached {
+						if gp, gErr := outliner.GlyphOutline(gid, sizeMM); gErr == nil && len(gp) > 0 {
+							if built, _, okP := ooxGeometryPathToGFX(gp); okP && !built.Empty() {
+								gPath = built
+							}
+						}
+						cache.glyphs[gKey] = gPath
+					}
+					if !gPath.Empty() {
+						gm := gMat.Mul(gfxgo.Translate(pt.X, pt.Y))
+						if math.Abs(hScale-1.0) > 1e-4 {
+							gm = gm.Mul(gfxgo.Scale(hScale, 1.0))
+						}
+						rec.Fill(gPath.Transform(gm), gfxgo.FillNonZero, gfxgo.Solid(clr))
+					}
+				}
+			}
+		}
+	}
 	scene := rec.Finish()
 	if ctx == nil {
 		ctx = context.Background()
@@ -7570,13 +10036,14 @@ func ooxRasterizePathCluster(ctx context.Context, paths []ooxExtractedPath, boun
 	return buf.Bytes(), true
 }
 
-// ooxBuildDOCXSection 结合真实边距行距、智能分页、两端对齐、制表位并排、CustomPath矢量、红头双线、双栏跨栏连续分节、浮动旋转文本框与跨页续表合并将页面重组为高保真DOCX文档
+// ooxBuildDOCXSection 结合全文档分位数版心、封面独立分节、奇偶页镜像页眉页脚、罗马/阿拉伯页码节、目次点线制表位、禁用文档网格、流程图与框内文字联合栅格化与跨页续表去重将页面重组为高保真DOCX文档
 // 入参: ctx 取消Context, doc 目标Word文档, pages 已提取页面列表, bodySize 正文众数字号pt, outlineLevels 大纲标题到层级映射
 func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*ooxExtractedPage, bodySize float64, outlineLevels map[string]int) {
 	if len(pages) == 0 {
 		return
 	}
-	calcMargins := func(ep *ooxExtractedPage, skipLines map[int]bool, lines []ooxVisualLine) (pageW, pageH, mLeft, mRight, mTop, mBot float64) {
+	falseVal := false
+	calcPageRawMargins := func(ep *ooxExtractedPage, skipLines map[int]bool, lines []ooxVisualLine) (pageW, pageH, mLeft, mRight, mTop, mBot float64, hasBox bool) {
 		pageW, pageH = ep.width, ep.height
 		if pageW <= 0 {
 			pageW = ooxDefaultWidthPt
@@ -7610,18 +10077,93 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		if minX < maxX {
 			mLeft = min(max(minX*0.95, 18.0), pageW*0.28)
 			mRight = min(max((pageW-maxX)*0.95, 18.0), pageW*0.28)
+			hasBox = true
 		}
 		if minY < maxY {
 			mTop = min(max(minY*0.95, 18.0), pageH*0.25)
 			mBot = min(max((pageH-maxY)*0.95, 18.0), pageH*0.25)
 		}
-		return pageW, pageH, mLeft, mRight, mTop, mBot
+		return pageW, pageH, mLeft, mRight, mTop, mBot, hasBox
 	}
 	rawPageLines := make([][]ooxVisualLine, len(pages))
 	for i, ep := range pages {
-		rawPageLines[i] = ooxClusterTextLines(ep.texts)
+		rawPageLines[i] = ooxPageVisualLines(ep)
 	}
 	hf := ooxDetectDocxHeadersFooters(pages, rawPageLines)
+	hasCoverPage := false
+	if len(pages) >= 3 && hf.differentFirst && len(pages[0].tables) == 0 && len(rawPageLines[0]) > 0 && len(rawPageLines[0]) <= 22 {
+		maxFS0 := 0.0
+		maxGap0 := 0.0
+		for li, ln := range rawPageLines[0] {
+			if ln.fontSize > maxFS0 {
+				maxFS0 = ln.fontSize
+			}
+			if li > 0 {
+				maxGap0 = max(maxGap0, ln.bounds.Min.Y-rawPageLines[0][li-1].bounds.Max.Y)
+			}
+		}
+		if maxFS0 >= bodySize*1.45 || maxGap0 >= 40.0 {
+			hasCoverPage = true
+		}
+	}
+	type sizeKey struct {
+		w, h int
+	}
+	type marginPool struct {
+		ls, rs, ts, bs []float64
+	}
+	poolsBySize := make(map[sizeKey]*marginPool)
+	for pi, ep := range pages {
+		if hasCoverPage && pi == 0 {
+			continue
+		}
+		pw, ph, ml, mr, mt, mb, ok := calcPageRawMargins(ep, hf.skipByPage[pi], rawPageLines[pi])
+		if !ok {
+			continue
+		}
+		sk := sizeKey{w: int(math.Round(pw)), h: int(math.Round(ph))}
+		pool := poolsBySize[sk]
+		if pool == nil {
+			pool = &marginPool{}
+			poolsBySize[sk] = pool
+		}
+		pool.ls = append(pool.ls, ml)
+		pool.rs = append(pool.rs, mr)
+		pool.ts = append(pool.ts, mt)
+		pool.bs = append(pool.bs, mb)
+	}
+	quantileInPlace := func(vals []float64, q float64) float64 {
+		sort.Float64s(vals)
+		idx := int(math.Floor(float64(len(vals)-1) * q))
+		idx = min(max(idx, 0), len(vals)-1)
+		return vals[idx]
+	}
+	marginsBySize := make(map[sizeKey][4]float64, len(poolsBySize))
+	for sk, pool := range poolsBySize {
+		marginsBySize[sk] = [4]float64{
+			quantileInPlace(pool.ls, 0.20),
+			quantileInPlace(pool.rs, 0.20),
+			quantileInPlace(pool.ts, 0.20),
+			quantileInPlace(pool.bs, 0.20),
+		}
+	}
+	resolveDocMargins := func(pi int, ep *ooxExtractedPage) (pw, ph, ml, mr, mt, mb float64) {
+		pw, ph, ml, mr, mt, mb, _ = calcPageRawMargins(ep, hf.skipByPage[pi], rawPageLines[pi])
+		if hasCoverPage && pi == 0 {
+			return pw, ph, ml, mr, min(mt, 54.0), min(mb, 54.0)
+		}
+		sk := sizeKey{w: int(math.Round(pw)), h: int(math.Round(ph))}
+		if qm, ok := marginsBySize[sk]; ok {
+			ml, mr, mt, mb = qm[0], qm[1], qm[2], qm[3]
+		}
+		if hf.headerDist > 0 && mt < hf.headerDist+14.0 {
+			mt = hf.headerDist + 14.0
+		}
+		if hf.footerDist > 0 && mb < hf.footerDist+14.0 {
+			mb = hf.footerDist + 14.0
+		}
+		return pw, ph, ml, mr, mt, mb
+	}
 	makeHFBlock := func(hfLines []ooxDocxHFLine, cWidth float64) *ooxgo.WordHeaderFooter {
 		if len(hfLines) == 0 {
 			return nil
@@ -7635,6 +10177,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				SpaceAfter:          0,
 				ExplicitSpaceBefore: true,
 				ExplicitSpaceAfter:  true,
+				SnapToGrid:          &falseVal,
 			}
 			mkRun := func(txt string) ooxgo.WordRun {
 				return ooxgo.WordRun{
@@ -7644,7 +10187,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					FontEastAsia:   hl.fontFamily,
 					FontSize:       hl.fontSize,
 					Bold:           hl.bold,
-					ExplicitBold:   hl.bold,
+					ExplicitBold:   true,
 					Italic:         hl.italic,
 					ExplicitItalic: hl.italic,
 					Color:          hl.color,
@@ -7680,22 +10223,33 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		return &ooxgo.WordHeaderFooter{Blocks: blocks}
 	}
-	lineToRuns := func(ln *ooxVisualLine, stripPrefix string) []ooxgo.WordRun {
+	lineToRuns := func(ln *ooxVisualLine, stripPrefix string, forceExplicitBold bool) []ooxgo.WordRun {
 		runs := make([]ooxgo.WordRun, 0, len(ln.items))
 		remStrip := stripPrefix
+		mainFS := ln.fontSize
+		mainBaseY := ln.baselineY
 		for k, it := range ln.items {
 			txt := it.text
 			if k > 0 {
 				gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
-				if gap > max(it.fontSize*0.28, 2.0) && !strings.HasPrefix(txt, " ") {
-					txt = " " + txt
+				minFS := max(min(it.fontSize, ln.items[k-1].fontSize), 4.0)
+				if gap > max(minFS*0.20, 1.4) && !strings.HasPrefix(txt, " ") {
+					lr, _ := utf8.DecodeLastRuneInString(ln.items[k-1].text)
+					fr, _ := utf8.DecodeRuneInString(txt)
+					if !ooxShouldSuppressAutoSpace(lr, fr, gap/minFS) {
+						txt = " " + txt
+					}
 				}
 			}
 			if remStrip != "" {
 				tr := strings.TrimLeft(txt, " \t")
-				if strings.HasPrefix(tr, strings.TrimSpace(remStrip)) {
-					txt = strings.TrimLeft(strings.TrimPrefix(tr, strings.TrimSpace(remStrip)), " \t")
+				want := strings.TrimSpace(remStrip)
+				if strings.HasPrefix(tr, want) {
+					txt = strings.TrimLeft(strings.TrimPrefix(tr, want), " \t")
 					remStrip = ""
+				} else if want != "" && strings.HasPrefix(want, tr) {
+					remStrip = strings.TrimSpace(strings.TrimPrefix(want, tr))
+					continue
 				} else {
 					remStrip = ""
 				}
@@ -7707,6 +10261,14 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			if fam == "" {
 				fam = "Microsoft YaHei"
 			}
+			isSup, isSub := false, false
+			if mainFS > 0 && mainBaseY > 0 && it.baselineY > 0 && it.fontSize <= mainFS*0.85 && utf8.RuneCountInString(strings.TrimSpace(txt)) <= 12 {
+				if it.baselineY < mainBaseY-mainFS*0.18 {
+					isSup = true
+				} else if it.baselineY > mainBaseY+mainFS*0.12 {
+					isSub = true
+				}
+			}
 			run := ooxgo.WordRun{
 				Text:           txt,
 				FontFamily:     fam,
@@ -7714,17 +10276,19 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				FontEastAsia:   fam,
 				FontSize:       it.fontSize,
 				Bold:           it.bold,
-				ExplicitBold:   it.bold,
+				ExplicitBold:   it.bold || forceExplicitBold,
 				Italic:         it.italic,
 				ExplicitItalic: it.italic,
 				Underline:      it.underline,
 				Strikeout:      it.strikeout,
+				Superscript:    isSup,
+				Subscript:      isSub,
 				Color:          it.color,
 				LinkURI:        it.linkURI,
 			}
 			if len(runs) > 0 {
 				prev := &runs[len(runs)-1]
-				if prev.FontFamily == run.FontFamily && math.Abs(prev.FontSize-run.FontSize) < 0.2 && prev.Bold == run.Bold && prev.Italic == run.Italic && prev.Underline == run.Underline && prev.Strikeout == run.Strikeout && prev.Color == run.Color && prev.LinkURI == run.LinkURI {
+				if prev.FontFamily == run.FontFamily && math.Abs(prev.FontSize-run.FontSize) < 0.2 && prev.Bold == run.Bold && prev.ExplicitBold == run.ExplicitBold && prev.Italic == run.Italic && prev.Underline == run.Underline && prev.Strikeout == run.Strikeout && prev.Superscript == run.Superscript && prev.Subscript == run.Subscript && prev.Color == run.Color && prev.LinkURI == run.LinkURI {
 					prev.Text += run.Text
 					continue
 				}
@@ -7733,7 +10297,34 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		return runs
 	}
-	buildTabbedLine := func(ln *ooxVisualLine, leftEdge, rightEdge float64) ([]ooxgo.WordRun, []ooxgo.WordTabStop, bool) {
+	lineMainCategory := func(ln *ooxVisualLine) string {
+		var serifC, sansC, kaiC, monoC int
+		for _, it := range ln.items {
+			n := max(utf8.RuneCountInString(strings.TrimSpace(it.text)), 1)
+			switch ooxFontCategory(it.fontFamily) {
+			case "sans":
+				sansC += n
+			case "kai":
+				kaiC += n
+			case "mono":
+				monoC += n
+			default:
+				serifC += n
+			}
+		}
+		best, maxC := "serif", serifC
+		if sansC > maxC {
+			best, maxC = "sans", sansC
+		}
+		if kaiC > maxC {
+			best, maxC = "kai", kaiC
+		}
+		if monoC > maxC {
+			best = "mono"
+		}
+		return best
+	}
+	buildTabbedLine := func(ln *ooxVisualLine, leftEdge, rightEdge float64, isCover bool) ([]ooxgo.WordRun, []ooxgo.WordTabStop, bool) {
 		if len(ln.items) < 2 {
 			return nil, nil, false
 		}
@@ -7744,6 +10335,9 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		var fields []fieldGroup
 		cur := fieldGroup{minX: ln.items[0].bounds.Min.X, maxX: ln.items[0].bounds.Max.X, items: []ooxExtractedText{ln.items[0]}}
 		bigGap := max(ln.fontSize*2.6, 28.0)
+		if isCover {
+			bigGap = max(ln.fontSize*2.0, 22.0)
+		}
 		for k := 1; k < len(ln.items); k++ {
 			it := ln.items[k]
 			if it.bounds.Min.X-cur.maxX >= bigGap {
@@ -7773,34 +10367,41 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		var runs []ooxgo.WordRun
 		var tabs []ooxgo.WordTabStop
+		availW := max(rightEdge-leftEdge, 100.0)
 		for fi, f := range fields {
 			if fi > 0 {
 				runs = append(runs, ooxgo.WordRun{Tab: true})
 				align := "left"
-				pos := max(f.minX-leftEdge, 12.0)
-				if fi == len(fields)-1 && rightEdge-f.maxX <= max(ln.fontSize*2.0, 24.0) {
+				pos := min(max(f.minX-leftEdge, 12.0), availW)
+				if fi == len(fields)-1 && rightEdge-f.maxX <= max(ln.fontSize*3.0, 36.0) {
 					align = "right"
-					pos = max(f.maxX-leftEdge, pos)
+					pos = min(max(f.maxX-leftEdge, pos), availW)
 				}
 				tabs = append(tabs, ooxgo.WordTabStop{Pos: pos, Align: align})
 			}
-			subLn := ooxVisualLine{items: f.items, fontSize: ln.fontSize}
-			runs = append(runs, lineToRuns(&subLn, "")...)
+			subLn := ooxVisualLine{items: f.items, fontSize: ln.fontSize, baselineY: ln.baselineY}
+			runs = append(runs, lineToRuns(&subLn, "", false)...)
 		}
 		return runs, tabs, len(tabs) > 0
 	}
-	detectHeading := func(ln *ooxVisualLine) int {
+	detectHeading := func(ln *ooxVisualLine, isCover bool) int {
+		if isCover {
+			return 0
+		}
 		if len(outlineLevels) > 0 {
 			if lvl, ok := outlineLevels[ooxNormalizeHeadingKey(ln.text)]; ok {
 				return lvl
 			}
+		}
+		if ooxIsFigureOrTableCaption(ln.text) != "" || ooxIsCodeLine(ln.text) {
+			return 0
 		}
 		runes := []rune(ln.text)
 		if len(runes) == 0 || len(runes) > 60 {
 			return 0
 		}
 		last := runes[len(runes)-1]
-		if last == '，' || last == ',' || last == ';' || last == '；' {
+		if last == '，' || last == ',' || last == ';' || last == '；' || last == '。' {
 			return 0
 		}
 		if ln.fontSize >= bodySize*1.45 {
@@ -7808,6 +10409,12 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		if ln.fontSize >= bodySize*1.22 {
 			return 2
+		}
+		if cLvl := ooxIsStandardClauseLine(ln.text); cLvl > 0 {
+			cat := lineMainCategory(ln)
+			if cat == "sans" || ln.boldRatio >= 0.5 || ln.fontSize >= bodySize*1.05 {
+				return cLvl
+			}
 		}
 		if ln.fontSize >= bodySize*1.08 && ln.boldRatio >= 0.7 {
 			return 3
@@ -7844,18 +10451,12 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		return false
 	}
-	isCJKLine := func(s string) bool {
-		cjk, tot := 0, 0
-		for _, r := range s {
-			if unicode.IsSpace(r) {
-				continue
-			}
-			tot++
-			if ooxIsCJKRune(r) {
-				cjk++
-			}
+	estimateLabelWidth := func(lbl string, fs float64) float64 {
+		w := 0.0
+		for _, r := range lbl {
+			w += ooxEstimateLatinWidthRatio(r) * fs
 		}
-		return tot > 0 && cjk*2 >= tot
+		return max(w+fs*0.35, fs*1.1)
 	}
 	doc.Sections = nil
 	var curSecW, curSecH float64
@@ -7863,15 +10464,42 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 	var prevPageBottomY, prevPageContentBot float64
 	var lastTablePtr *ooxgo.WordTable
 	var lastBlockWasTable bool
-	emitFlowBlocks := func(blocks []ooxDocxBlockItem, colLeftEdge, colRightEdge, pageW, secMLeft, secMRight float64, allBodyLines []ooxVisualLine, needPageBreak bool) (float64, bool) {
+	attachSecHF := func(sec *ooxgo.WordSection, cw float64, isCover bool) {
+		if isCover {
+			return
+		}
+		if hf.headerDist > 0 {
+			sec.HeaderDist = min(hf.headerDist, max(sec.MarginTop-8.0, 14.0))
+		}
+		if hf.footerDist > 0 {
+			sec.FooterDist = min(hf.footerDist, max(sec.MarginBottom-8.0, 14.0))
+		}
+		sec.Header = makeHFBlock(hf.headerLines, cw)
+		sec.Footer = makeHFBlock(hf.footerLines, cw)
+		if hf.differentOddEven {
+			sec.DifferentOddEven = true
+			sec.EvenHeader = makeHFBlock(hf.evenHeaderLines, cw)
+			sec.EvenFooter = makeHFBlock(hf.evenFooterLines, cw)
+		}
+	}
+	emitFlowBlocks := func(blocks []ooxDocxBlockItem, colLeftEdge, colRightEdge, pageW, secMLeft, secMRight, secMTop float64, allBodyLines []ooxVisualLine, needPageBreak, isCover, isTOCPage bool, footnoteLineY float64) (float64, bool) {
 		colW := max(colRightEdge-colLeftEdge, 100.0)
 		var activePara *ooxgo.WordParagraph
 		var prevLine *ooxVisualLine
 		var activeHeadLevel int
+		var activePitches []float64
 		var lastBlockBottom float64
 		maxContentY := 0.0
 		flushPara := func() {
 			if activePara != nil {
+				if len(activePitches) > 0 {
+					sort.Float64s(activePitches)
+					medPitch := activePitches[len(activePitches)/2]
+					if medPitch >= max(bodySize*0.95, 8.0) && medPitch <= max(bodySize*2.6, 36.0) {
+						activePara.LineSpacing = medPitch
+						activePara.LineRule = "atLeast"
+					}
+				}
 				doc.AddParagraph(*activePara)
 				lastBlockWasTable = false
 				if prevLine != nil {
@@ -7883,6 +10511,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				activePara = nil
 				prevLine = nil
 				activeHeadLevel = 0
+				activePitches = activePitches[:0]
 			}
 		}
 		for bi := 0; bi < len(blocks); bi++ {
@@ -7891,11 +10520,8 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			case ooxDocxBlockTable:
 				flushPara()
 				if blk.table.continuedFromPrev && lastBlockWasTable && lastTablePtr != nil && len(lastTablePtr.ColWidths) == len(blk.table.table.Columns) {
-					contWT := ooxBuildWordTable(*blk.table, colW)
-					startRow := 0
-					if blk.table.repeatedHeader && len(contWT.Rows) > 1 {
-						startRow = 1
-					}
+					contWT := ooxBuildWordTable(*blk.table, colW, colLeftEdge, colRightEdge)
+					startRow := min(blk.table.repeatedHeaderRows, max(len(contWT.Rows)-1, 0))
 					lastTablePtr.Rows = append(lastTablePtr.Rows, contWT.Rows[startRow:]...)
 					lastBlockBottom = blk.table.framePt.Max.Y
 					if lastBlockBottom > maxContentY {
@@ -7913,11 +10539,12 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						ExplicitSpaceAfter:  true,
 						LineSpacing:         1,
 						LineRule:            "exact",
+						SnapToGrid:          &falseVal,
 						Runs:                []ooxgo.WordRun{{FontSize: 1}},
 					})
 					needPageBreak = false
 				}
-				wt := ooxBuildWordTable(*blk.table, colW)
+				wt := ooxBuildWordTable(*blk.table, colW, colLeftEdge, colRightEdge)
 				doc.AddTable(wt)
 				curSec := doc.Sections[len(doc.Sections)-1]
 				if curSec != nil && len(curSec.Blocks) > 0 {
@@ -7969,6 +10596,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						ExplicitSpaceAfter:  true,
 						LineSpacing:         1,
 						LineRule:            "exact",
+						SnapToGrid:          &falseVal,
 						Runs:                []ooxgo.WordRun{{Image: &wImg, LinkURI: blk.image.linkURI, FontSize: 1}},
 					})
 					lastBlockWasTable = false
@@ -8024,13 +10652,27 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						pAlign = "right"
 					}
 				}
+				keepNextFig := false
+				if !sideTextOverlap && bi+1 < len(blocks) && blocks[bi+1].kind == ooxDocxBlockLine && ooxIsFigureOrTableCaption(blocks[bi+1].line.text) == "figure" {
+					keepNextFig = true
+				}
+				imgSB := 0.0
+				if !sideTextOverlap && lastBlockBottom > 0 && blk.image.bounds.Min.Y > lastBlockBottom+2.0 {
+					capLim := 36.0
+					if isCover {
+						capLim = 200.0
+					}
+					imgSB = min(blk.image.bounds.Min.Y-lastBlockBottom, capLim)
+				}
 				doc.AddParagraph(ooxgo.WordParagraph{
 					Align:               pAlign,
 					ExplicitAlign:       pAlign != "left",
-					SpaceBefore:         0,
+					SpaceBefore:         imgSB,
 					SpaceAfter:          0,
 					ExplicitSpaceBefore: true,
 					ExplicitSpaceAfter:  true,
+					KeepNext:            keepNextFig,
+					SnapToGrid:          &falseVal,
 					PageBreakBefore:     needPageBreak,
 					Runs:                []ooxgo.WordRun{{Image: &wImg, LinkURI: blk.image.linkURI}},
 				})
@@ -8044,7 +10686,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				needPageBreak = false
 			case ooxDocxBlockShape:
 				sp := blk.shape
-				if ooxIsHorizontalRule(*sp, colW*0.30) {
+				if ooxIsHorizontalRule(*sp, colW*0.20) {
 					flushPara()
 					extractRuleStroke := func(s *ooxExtractedPath) *ooxgo.SceneStroke {
 						if s.stroke != nil {
@@ -8065,7 +10707,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						var stroke2 *ooxgo.SceneStroke
 						if bi+1 < len(blocks) && blocks[bi+1].kind == ooxDocxBlockShape {
 							sp2 := blocks[bi+1].shape
-							if ooxIsHorizontalRule(*sp2, colW*0.30) && math.Abs(sp2.bounds.Min.X-sp.bounds.Min.X) <= 10.0 && math.Abs(sp2.bounds.Max.X-sp.bounds.Max.X) <= 10.0 {
+							if ooxIsHorizontalRule(*sp2, colW*0.20) && math.Abs(sp2.bounds.Min.X-sp.bounds.Min.X) <= 10.0 && math.Abs(sp2.bounds.Max.X-sp.bounds.Max.X) <= 10.0 {
 								dy := sp2.bounds.Center().Y - sp.bounds.Center().Y
 								if dy > 0.3 && dy <= 7.5 {
 									if s2 := extractRuleStroke(sp2); s2 != nil {
@@ -8079,7 +10721,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						}
 						sb := 0.0
 						if lastBlockBottom > 0 && sp.bounds.Min.Y > lastBlockBottom {
-							sb = min(max(sp.bounds.Min.Y-lastBlockBottom, 0.0), 18.0)
+							capLim := 36.0
+							if isCover {
+								capLim = 200.0
+							}
+							sb = min(max(sp.bounds.Min.Y-lastBlockBottom, 0.0), capLim)
 						}
 						if isDouble && math.Abs(stroke.Width-stroke2.Width) <= 0.6 && gapPt <= 2.5 && stroke.Paint.Color == stroke2.Paint.Color {
 							doc.AddParagraph(ooxgo.WordParagraph{
@@ -8090,6 +10736,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 								ExplicitSpaceAfter:  true,
 								LineSpacing:         2,
 								LineRule:            "exact",
+								SnapToGrid:          &falseVal,
 								IndentLeft:          indL,
 								IndentRight:         indR,
 								ExplicitIndentLeft:  indL > 0.5,
@@ -8109,6 +10756,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 								ExplicitSpaceAfter:  true,
 								LineSpacing:         2,
 								LineRule:            "exact",
+								SnapToGrid:          &falseVal,
 								IndentLeft:          indL,
 								IndentRight:         indR,
 								ExplicitIndentLeft:  indL > 0.5,
@@ -8125,6 +10773,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 									ExplicitSpaceAfter:  true,
 									LineSpacing:         max(gapPt, 1.5),
 									LineRule:            "exact",
+									SnapToGrid:          &falseVal,
 									IndentLeft:          indL,
 									IndentRight:         indR,
 									ExplicitIndentLeft:  indL > 0.5,
@@ -8200,6 +10849,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					ExplicitSpaceAfter:  true,
 					LineSpacing:         1,
 					LineRule:            "exact",
+					SnapToGrid:          &falseVal,
 					Runs:                []ooxgo.WordRun{{Shape: &ws, FontSize: 1}},
 				})
 				lastBlockWasTable = false
@@ -8240,7 +10890,8 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 							SpaceAfter:          0,
 							ExplicitSpaceBefore: true,
 							ExplicitSpaceAfter:  true,
-							Runs:                lineToRuns(ln, ""),
+							SnapToGrid:          &falseVal,
+							Runs:                lineToRuns(ln, "", false),
 						}},
 						Anchor: &ooxgo.WordAnchor{
 							RelFromH:     "page",
@@ -8260,30 +10911,101 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						ExplicitSpaceAfter:  true,
 						LineSpacing:         1,
 						LineRule:            "exact",
+						SnapToGrid:          &falseVal,
 						Runs:                []ooxgo.WordRun{{Shape: &ws, FontSize: 1}},
 					})
 					lastBlockWasTable = false
 					needPageBreak = false
 					continue
 				}
-				if lvl := detectHeading(ln); lvl > 0 {
+				var tocLeft, tocPage string
+				var isPureDots, isTOCEntry bool
+				if blk.toc.parsed {
+					tocLeft, tocPage, isPureDots, isTOCEntry = blk.toc.left, blk.toc.page, blk.toc.isPureDots, blk.toc.isEntry
+				} else {
+					tocLeft, tocPage, isPureDots, isTOCEntry = ooxParseTOCLine(ln.text)
+				}
+				if isPureDots {
+					continue
+				}
+				if isTOCEntry {
+					flushPara()
+					sb := 0.0
+					if lastBlockBottom > 0 && ln.bounds.Min.Y > lastBlockBottom+2.0 {
+						sb = min(ln.bounds.Min.Y-lastBlockBottom, 24.0)
+					}
+					indL := min(max(ln.bounds.Min.X-colLeftEdge, 0.0), colW*0.35)
+					fam := "宋体"
+					clr := gfxgo.Black
+					bold := false
+					if len(ln.items) > 0 {
+						if ln.items[0].fontFamily != "" {
+							fam = ln.items[0].fontFamily
+						}
+						clr = ln.items[0].color
+						bold = ln.items[0].bold
+					}
+					p := ooxgo.WordParagraph{
+						Align:               "left",
+						ExplicitAlign:       true,
+						SpaceBefore:         sb,
+						SpaceAfter:          0,
+						ExplicitSpaceBefore: true,
+						ExplicitSpaceAfter:  true,
+						LineSpacing:         max(ln.fontSize*1.35, 13.0),
+						LineRule:            "atLeast",
+						SnapToGrid:          &falseVal,
+						IndentLeft:          indL,
+						ExplicitIndentLeft:  indL > 1.5,
+						TabStops:            []ooxgo.WordTabStop{{Pos: colW, Align: "right", Leader: "dot"}},
+						PageBreakBefore:     needPageBreak,
+						Runs: []ooxgo.WordRun{
+							{Text: tocLeft, FontFamily: fam, FontHAnsi: fam, FontEastAsia: fam, FontSize: ln.fontSize, Bold: bold, ExplicitBold: true, Color: clr},
+							{Tab: true},
+							{Text: tocPage, FontFamily: "Times New Roman", FontHAnsi: "Times New Roman", FontEastAsia: fam, FontSize: ln.fontSize, Bold: bold, ExplicitBold: true, Color: clr},
+						},
+					}
+					doc.AddParagraph(p)
+					lastBlockWasTable = false
+					lastBlockBottom = ln.bounds.Max.Y
+					if lastBlockBottom > maxContentY {
+						maxContentY = lastBlockBottom
+					}
+					needPageBreak = false
+					continue
+				}
+				calcSpaceBefore := func() float64 {
+					if lastBlockBottom > 0 {
+						gap := ln.bounds.Min.Y - lastBlockBottom
+						if gap > 2.0 {
+							if isCover {
+								return min(gap, 220.0)
+							}
+							return min(gap*0.75, 64.0)
+						}
+						return 0
+					}
+					if isCover && ln.bounds.Min.Y > secMTop+12.0 {
+						return min(ln.bounds.Min.Y-secMTop, 180.0)
+					}
+					return 0
+				}
+				if lvl := detectHeading(ln, isCover); lvl > 0 {
 					align := detectAlign(ln, colLeftEdge, colRightEdge)
 					if activePara != nil && activeHeadLevel == lvl && align == "center" && activePara.Align == "center" && prevLine != nil {
 						vGap := ln.bounds.Min.Y - prevLine.bounds.Max.Y
 						lineH := max(prevLine.bounds.Height(), prevLine.fontSize)
-						if vGap >= -2.0 && vGap <= lineH*1.25 && math.Abs(ln.fontSize-prevLine.fontSize) <= 2.5 {
+						if vGap >= -2.0 && vGap <= lineH*1.25 && math.Abs(ln.fontSize-prevLine.fontSize) <= 2.0 {
 							activePara.Runs = append(activePara.Runs, ooxgo.WordRun{Break: true})
-							activePara.Runs = append(activePara.Runs, lineToRuns(ln, "")...)
+							activePara.Runs = append(activePara.Runs, lineToRuns(ln, "", true)...)
 							prevLine = ln
 							continue
 						}
 					}
 					flushPara()
-					sb := 0.0
-					if lastBlockBottom > 0 && ln.bounds.Min.Y > lastBlockBottom {
-						sb = min(max(ln.bounds.Min.Y-lastBlockBottom, 2.0), 24.0)
-					} else if lastBlockBottom > 0 {
-						sb = 6.0
+					sb := calcSpaceBefore()
+					if sb == 0 && lastBlockBottom > 0 {
+						sb = 4.0
 					}
 					p := ooxgo.WordParagraph{
 						StyleID:             "Heading" + strconv.Itoa(lvl),
@@ -8295,10 +11017,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						ExplicitSpaceBefore: true,
 						ExplicitSpaceAfter:  true,
 						LineSpacing:         1.1,
+						SnapToGrid:          &falseVal,
 						KeepNext:            true,
 						KeepLines:           true,
 						PageBreakBefore:     needPageBreak,
-						Runs:                lineToRuns(ln, ""),
+						Runs:                lineToRuns(ln, "", true),
 					}
 					activePara = &p
 					prevLine = ln
@@ -8309,15 +11032,13 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				if activeHeadLevel > 0 {
 					flushPara()
 				}
-				if tabRuns, tabStops, isTabbed := buildTabbedLine(ln, colLeftEdge, colRightEdge); isTabbed {
+				if ooxIsCodeLine(ln.text) {
 					flushPara()
 					sb := 0.0
-					if lastBlockBottom > 0 && ln.bounds.Min.Y > lastBlockBottom {
-						if gap := ln.bounds.Min.Y - lastBlockBottom; gap > 2.0 && gap < 36.0 {
-							sb = gap * 0.7
-						}
+					if lastBlockBottom > 0 && ln.bounds.Min.Y > lastBlockBottom+max(ln.fontSize*0.8, 8.0) {
+						sb = min((ln.bounds.Min.Y-lastBlockBottom)*0.65, 24.0)
 					}
-					indL := max(ln.bounds.Min.X-colLeftEdge, 0.0)
+					indL := min(max(ln.bounds.Min.X-colLeftEdge, 0.0), colW*0.65)
 					p := ooxgo.WordParagraph{
 						Align:               "left",
 						ExplicitAlign:       true,
@@ -8325,12 +11046,13 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						SpaceAfter:          0,
 						ExplicitSpaceBefore: true,
 						ExplicitSpaceAfter:  true,
-						LineSpacing:         1.08,
+						LineSpacing:         max(ln.fontSize*1.22, 10.0),
+						LineRule:            "atLeast",
+						SnapToGrid:          &falseVal,
 						IndentLeft:          indL,
-						ExplicitIndentLeft:  indL > 2.0,
-						TabStops:            tabStops,
+						ExplicitIndentLeft:  indL > 1.0,
 						PageBreakBefore:     needPageBreak,
-						Runs:                tabRuns,
+						Runs:                lineToRuns(ln, "", false),
 					}
 					doc.AddParagraph(p)
 					lastBlockWasTable = false
@@ -8341,23 +11063,70 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					needPageBreak = false
 					continue
 				}
+				if tabRuns, tabStops, isTabbed := buildTabbedLine(ln, colLeftEdge, colRightEdge, isCover); isTabbed {
+					flushPara()
+					sb := calcSpaceBefore()
+					indL := max(ln.bounds.Min.X-colLeftEdge, 0.0)
+					p := ooxgo.WordParagraph{
+						Align:                "left",
+						ExplicitAlign:        true,
+						ExplicitOutlineLevel: isCover,
+						SpaceBefore:          sb,
+						SpaceAfter:           0,
+						ExplicitSpaceBefore:  true,
+						ExplicitSpaceAfter:   true,
+						LineSpacing:          1.08,
+						SnapToGrid:           &falseVal,
+						IndentLeft:           indL,
+						ExplicitIndentLeft:   indL > 2.0,
+						TabStops:             tabStops,
+						PageBreakBefore:      needPageBreak,
+						Runs:                 tabRuns,
+					}
+					doc.AddParagraph(p)
+					lastBlockWasTable = false
+					lastBlockBottom = ln.bounds.Max.Y
+					if lastBlockBottom > maxContentY {
+						maxContentY = lastBlockBottom
+					}
+					needPageBreak = false
+					continue
+				}
+				capKind := ooxIsFigureOrTableCaption(ln.text)
+				isInFootnote := footnoteLineY > 0 && ln.bounds.Min.Y > footnoteLineY
 				listLbl, _, isList := ooxDetectListPrefix(ln.text)
+				if capKind != "" || isCover || isTOCPage {
+					isList = false
+					listLbl = ""
+				}
 				align := detectAlign(ln, colLeftEdge, colRightEdge)
-				runs := lineToRuns(ln, listLbl)
+				if isCover && ln.fontSize >= 18.0 && ln.bounds.Width() >= colW*0.75 {
+					charCnt := utf8.RuneCountInString(strings.ReplaceAll(ln.text, " ", ""))
+					if charCnt >= 4 && ln.bounds.Width()/float64(charCnt) >= ln.fontSize*1.45 {
+						align = "distribute"
+					}
+				}
+				runs := lineToRuns(ln, listLbl, false)
 				canMerge := false
-				if !isList && activePara != nil && prevLine != nil {
+				if !isCover && !isTOCPage && !isList && !isInFootnote && capKind == "" && activePara != nil && prevLine != nil {
+					prevCapKind := ooxIsFigureOrTableCaption(prevLine.text)
 					vGap := ln.bounds.Min.Y - prevLine.bounds.Max.Y
 					lineH := max(prevLine.bounds.Height(), prevLine.fontSize)
-					prevFilled := colRightEdge-prevLine.bounds.Max.X <= max(bodySize*3.2, 36.0)
-					sameSize := math.Abs(ln.fontSize-prevLine.fontSize) <= 2.5
-					if vGap >= -2.0 && vGap <= lineH*1.25 && sameSize {
+					sameSize := math.Abs(ln.fontSize-prevLine.fontSize) <= 1.2
+					sameCat := lineMainCategory(ln) == lineMainCategory(prevLine)
+					sameBold := (ln.boldRatio >= 0.6) == (prevLine.boldRatio >= 0.6)
+					prevFilled := colRightEdge-prevLine.bounds.Max.X <= max(bodySize*2.4, 24.0)
+					prevShortLine := prevLine.bounds.Width() < colW*0.65
+					curIsNewClause := ooxIsStandardClauseLine(ln.text) > 0
+					if prevCapKind == "" && !curIsNewClause && vGap >= -2.0 && vGap <= max(lineH*0.95, bodySize*1.15) && sameSize && sameCat && sameBold {
 						if activePara.ListLabel != "" {
-							if (align == "left" || align == "justify") && ln.bounds.Min.X >= colLeftEdge+bodySize*0.5 && (!endsSentence(prevLine.text) || prevFilled) {
+							if (align == "left" || align == "justify") && ln.bounds.Min.X >= colLeftEdge+bodySize*0.5 && (prevFilled || (!prevShortLine && !endsSentence(prevLine.text))) {
 								canMerge = true
 							}
 						} else if (align == "left" || align == "justify") && (activePara.Align == "left" || activePara.Align == "justify") {
 							newFirstIndent := ln.bounds.Min.X-colLeftEdge > max(bodySize*1.3, 14.0) && math.Abs(ln.bounds.Min.X-prevLine.bounds.Min.X) > max(bodySize*0.8, 8.0)
-							if !newFirstIndent && (prevFilled || !endsSentence(prevLine.text)) {
+							curFlushLeft := ln.bounds.Min.X-colLeftEdge <= max(bodySize*0.9, 10.0)
+							if !newFirstIndent && (prevFilled || (!prevShortLine && curFlushLeft && !endsSentence(prevLine.text))) {
 								canMerge = true
 							}
 						}
@@ -8379,47 +11148,54 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						if prevTxt != "" && nextTxt != "" {
 							lastR, _ := utf8.DecodeLastRuneInString(prevTxt)
 							firstR, _ := utf8.DecodeRuneInString(nextTxt)
-							if lastR < 128 && firstR < 128 && !unicode.IsSpace(lastR) && !unicode.IsSpace(firstR) {
+							if lastR < 128 && firstR < 128 && !unicode.IsSpace(lastR) && !unicode.IsSpace(firstR) && lastR != '-' && lastR != '/' {
 								runs[0].Text = " " + runs[0].Text
 							}
 						}
 					}
-					if prevLine.fontSize > 0 {
-						pitch := ln.bounds.Center().Y - prevLine.bounds.Center().Y
-						baseFactor := 1.18
-						if isCJKLine(prevLine.text) {
-							baseFactor = 1.30
-						}
-						if ratio := pitch / max(prevLine.fontSize*baseFactor, 1.0); ratio >= 0.95 && ratio <= 2.3 {
-							activePara.LineSpacing = max(ratio, 1.0)
-						}
+					pitch := 0.0
+					if ln.baselineY > 0 && prevLine.baselineY > 0 && ln.baselineY > prevLine.baselineY {
+						pitch = ln.baselineY - prevLine.baselineY
+					} else {
+						pitch = ln.bounds.Center().Y - prevLine.bounds.Center().Y
+					}
+					if pitch >= max(prevLine.fontSize*0.95, 8.0) && pitch <= max(prevLine.fontSize*2.6, 36.0) {
+						activePitches = append(activePitches, pitch)
 					}
 					activePara.Runs = append(activePara.Runs, runs...)
 					prevLine = ln
 				} else {
 					flushPara()
-					sb := 0.0
-					if lastBlockBottom > 0 && ln.bounds.Min.Y > lastBlockBottom {
-						if gap := ln.bounds.Min.Y - lastBlockBottom; gap > 2.5 && gap < 36.0 {
-							sb = gap * 0.65
-						}
+					sb := calcSpaceBefore()
+					keepNext := false
+					keepLines := false
+					if capKind == "table" && bi+1 < len(blocks) && blocks[bi+1].kind == ooxDocxBlockTable {
+						keepNext = true
+						keepLines = true
+					} else if capKind == "figure" {
+						keepLines = true
 					}
 					p := ooxgo.WordParagraph{
-						Align:               align,
-						ExplicitAlign:       true,
-						SpaceBefore:         sb,
-						SpaceAfter:          0,
-						ExplicitSpaceBefore: true,
-						ExplicitSpaceAfter:  true,
-						LineSpacing:         1.08,
-						PageBreakBefore:     needPageBreak,
-						Runs:                runs,
+						Align:                align,
+						ExplicitAlign:        true,
+						ExplicitOutlineLevel: isCover,
+						SpaceBefore:          sb,
+						SpaceAfter:           0,
+						ExplicitSpaceBefore:  true,
+						ExplicitSpaceAfter:   true,
+						LineSpacing:          1.08,
+						SnapToGrid:           &falseVal,
+						KeepNext:             keepNext,
+						KeepLines:            keepLines,
+						PageBreakBefore:      needPageBreak,
+						Runs:                 runs,
 					}
 					if isList {
 						p.ListLabel = listLbl
 						ind := max(ln.bounds.Min.X-colLeftEdge, 0.0)
-						p.IndentLeft = ind + max(bodySize*1.6, 16.0)
-						p.FirstLine = -max(bodySize*1.2, 12.0)
+						lblW := estimateLabelWidth(listLbl, ln.fontSize)
+						p.IndentLeft = ind + lblW
+						p.FirstLine = -lblW
 						p.ExplicitIndentLeft = true
 						p.ExplicitFirstLine = true
 					} else if align == "left" || align == "justify" {
@@ -8449,8 +11225,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 	for pageIdx, ep := range pages {
 		skipLines := hf.skipByPage[pageIdx]
 		skipPaths := hf.skipPathsByPage[pageIdx]
-		pw, ph, ml, mr, mt, mb := calcMargins(ep, skipLines, rawPageLines[pageIdx])
-		newSection := pageIdx == 0 || math.Abs(pw-curSecW) > 2.0 || math.Abs(ph-curSecH) > 2.0 || (pw > ph) != (curSecW > curSecH)
+		isCover := hasCoverPage && pageIdx == 0
+		pw, ph, ml, mr, mt, mb := resolveDocMargins(pageIdx, ep)
+		isAfterCover := hasCoverPage && pageIdx == 1
+		isDecimalSwitch := hf.decimalStartPage > 0 && pageIdx == hf.decimalStartPage
+		newSection := pageIdx == 0 || isAfterCover || isDecimalSwitch || math.Abs(pw-curSecW) > 2.0 || math.Abs(ph-curSecH) > 2.0 || (pw > ph) != (curSecW > curSecH)
 		if newSection {
 			cw := max(pw-ml-mr, 120.0)
 			sec := ooxgo.WordSection{
@@ -8461,8 +11240,21 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				MarginBottom: mb,
 				MarginLeft:   ml,
 				MarginRight:  mr,
-				Header:       makeHFBlock(hf.headerLines, cw),
-				Footer:       makeHFBlock(hf.footerLines, cw),
+			}
+			attachSecHF(&sec, cw, isCover)
+			if !isCover && !hasCoverPage && pageIdx == 0 && hf.differentFirst {
+				sec.DifferentFirst = true
+			}
+			if !isCover {
+				if romanFmt, okR := hf.romanFooterPages[pageIdx]; okR {
+					sec.PageNumFormat = romanFmt
+					sec.HasPageNumStart = true
+					sec.PageNumStart = 1
+				} else if isDecimalSwitch {
+					sec.PageNumFormat = "decimal"
+					sec.HasPageNumStart = true
+					sec.PageNumStart = 1
+				}
 			}
 			if pageIdx > 0 {
 				sec.SectionType = "nextPage"
@@ -8474,10 +11266,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			lastTablePtr = nil
 			lastBlockWasTable = false
 		}
-		var bodyTexts []ooxExtractedText
-		if len(skipLines) == 0 {
-			bodyTexts = ep.texts
-		} else {
+		bodyTexts := ep.texts
+		bodyTextsModified := false
+		if len(skipLines) > 0 {
+			bodyTexts = nil
+			bodyTextsModified = true
 			skipIDs := make(map[int]bool)
 			for li := range skipLines {
 				if li >= 0 && li < len(rawPageLines[pageIdx]) {
@@ -8502,13 +11295,13 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				continue
 			}
 			if p.isLine {
-				if p.stroke == nil || math.Hypot(p.p1.X-p.p0.X, p.p1.Y-p.p0.Y) < 8.0 {
+				if p.stroke == nil || math.Hypot(p.p1.X-p.p0.X, p.p1.Y-p.p0.Y) < 4.0 {
 					continue
 				}
 				shapes = append(shapes, p)
 				continue
 			}
-			if bw < 3.0 && bh < 3.0 {
+			if bw < 2.5 && bh < 2.5 {
 				continue
 			}
 			if p.fill == nil && p.stroke == nil {
@@ -8516,19 +11309,27 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			}
 			shapes = append(shapes, p)
 		}
+		footnoteLineY := 0.0
+		for _, sp := range shapes {
+			if ooxIsHorizontalRule(sp, contentW*0.15) && sp.bounds.Width() <= contentW*0.48 && sp.bounds.Min.X <= mLeft+24.0 && sp.bounds.Min.Y >= ph*0.70 && sp.bounds.Max.Y <= ph-mBot {
+				footnoteLineY = sp.bounds.Max.Y
+				break
+			}
+		}
 		var extraImages []ooxExtractedImage
+		hasDiagramCluster := false
 		if len(shapes) >= 3 {
-			var customIdx []int
+			var candIdx []int
 			for si, sp := range shapes {
-				if !ooxIsHorizontalRule(sp, contentW*0.30) && (sp.custom || (sp.bounds.Width() < contentW*0.45 && sp.bounds.Height() < ph*0.35)) {
-					customIdx = append(customIdx, si)
+				if !ooxIsHorizontalRule(sp, contentW*0.45) && sp.bounds.Width() < pw*0.92 && sp.bounds.Height() < ph*0.75 {
+					candIdx = append(candIdx, si)
 				}
 			}
-			if len(customIdx) >= 3 {
-				sort.SliceStable(customIdx, func(i, j int) bool {
-					return shapes[customIdx[i]].bounds.Min.X < shapes[customIdx[j]].bounds.Min.X
+			if len(candIdx) >= 3 {
+				sort.SliceStable(candIdx, func(i, j int) bool {
+					return shapes[candIdx[i]].bounds.Min.X < shapes[candIdx[j]].bounds.Min.X
 				})
-				parent := make([]int, len(customIdx))
+				parent := make([]int, len(candIdx))
 				for i := range parent {
 					parent[i] = i
 				}
@@ -8540,11 +11341,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					}
 					return x
 				}
-				for a := 0; a < len(customIdx); a++ {
-					ba := shapes[customIdx[a]].bounds
-					expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-2, ba.Min.Y-2), Max: gfxgo.Pt(ba.Max.X+2, ba.Max.Y+2)}
-					for b := a + 1; b < len(customIdx); b++ {
-						bb := shapes[customIdx[b]].bounds
+				for a := 0; a < len(candIdx); a++ {
+					ba := shapes[candIdx[a]].bounds
+					expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-6, ba.Min.Y-6), Max: gfxgo.Pt(ba.Max.X+6, ba.Max.Y+6)}
+					for b := a + 1; b < len(candIdx); b++ {
+						bb := shapes[candIdx[b]].bounds
 						if bb.Min.X > expA.Max.X {
 							break
 						}
@@ -8557,15 +11358,17 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					}
 				}
 				groups := make(map[int][]int)
-				for i := range customIdx {
-					groups[find(i)] = append(groups[find(i)], customIdx[i])
+				for i := range candIdx {
+					groups[find(i)] = append(groups[find(i)], candIdx[i])
 				}
 				rasterized := make(map[int]bool)
+				consumedTextOrd := make(map[int]bool)
 				for _, gIdxs := range groups {
 					if len(gIdxs) < 3 {
 						continue
 					}
 					hasCustom := false
+					lineCnt, boxCnt := 0, 0
 					colors := make(map[uint32]bool)
 					var ub gfxgo.Rect
 					sub := make([]ooxExtractedPath, 0, len(gIdxs))
@@ -8578,6 +11381,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						if sp.custom {
 							hasCustom = true
 						}
+						if sp.isLine {
+							lineCnt++
+						} else {
+							boxCnt++
+						}
 						if sp.fill != nil && sp.fill.Kind == ooxgo.ScenePaintSolid {
 							c := sp.fill.Color
 							colors[uint32(xpsClampByte(float64(c.R)))|uint32(xpsClampByte(float64(c.G)))<<8|uint32(xpsClampByte(float64(c.B)))<<16] = true
@@ -8589,18 +11397,36 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 						ub = ub.Union(sp.bounds)
 						sub = append(sub, sp)
 					}
-					if hasCustom && len(colors) >= 2 && ub.Width() <= contentW*0.85 && ub.Height() <= ph*0.6 {
-						if pngData, ok := ooxRasterizePathCluster(ctx, sub, ub); ok {
-							extraImages = append(extraImages, ooxExtractedImage{
-								bounds:  ub,
-								data:    pngData,
-								format:  "png",
-								isStamp: true,
-								order:   minOrd,
-							})
-							for _, si := range gIdxs {
-								rasterized[si] = true
+					isMultiColorLogo := hasCustom && len(colors) >= 2 && ub.Width() <= contentW*0.85 && ub.Height() <= ph*0.60
+					isDiagram := len(gIdxs) >= 5 && (lineCnt >= 2 || hasCustom) && (boxCnt >= 2 || hasCustom) && ub.Width() >= 40.0 && ub.Height() >= 30.0 && ub.Width() <= pw*0.92 && ub.Height() <= ph*0.72
+					if !isMultiColorLogo && !isDiagram {
+						continue
+					}
+					var innerTexts []ooxExtractedText
+					if isDiagram {
+						expUB := gfxgo.Rect{Min: gfxgo.Pt(ub.Min.X-2, ub.Min.Y-2), Max: gfxgo.Pt(ub.Max.X+2, ub.Max.Y+2)}
+						for _, tx := range bodyTexts {
+							if ooxBoxCenterInRect(tx.bounds, expUB) && ooxIsFigureOrTableCaption(tx.text) == "" {
+								innerTexts = append(innerTexts, tx)
 							}
+						}
+					}
+					if pngData, ok := ooxRasterizePathCluster(ctx, ep, sub, innerTexts, ub); ok {
+						extraImages = append(extraImages, ooxExtractedImage{
+							bounds:  ub,
+							data:    pngData,
+							format:  "png",
+							isStamp: isMultiColorLogo && !isDiagram,
+							order:   minOrd,
+						})
+						for _, si := range gIdxs {
+							rasterized[si] = true
+						}
+						for _, tx := range innerTexts {
+							consumedTextOrd[tx.order] = true
+						}
+						if isDiagram {
+							hasDiagramCluster = true
 						}
 					}
 				}
@@ -8613,30 +11439,56 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					}
 					shapes = kept
 				}
+				if len(consumedTextOrd) > 0 {
+					var kept []ooxExtractedText
+					if bodyTextsModified {
+						kept = bodyTexts[:0]
+					} else {
+						kept = make([]ooxExtractedText, 0, len(bodyTexts))
+					}
+					for _, tx := range bodyTexts {
+						if !consumedTextOrd[tx.order] {
+							kept = append(kept, tx)
+						}
+					}
+					bodyTexts = kept
+					bodyTextsModified = true
+				}
 			}
 		}
-		var allBodyLines []ooxVisualLine
-		if len(skipLines) == 0 {
-			allBodyLines = rawPageLines[pageIdx]
-		} else {
+		allBodyLines := rawPageLines[pageIdx]
+		if bodyTextsModified {
 			allBodyLines = ooxClusterTextLines(bodyTexts)
 		}
-		colGroups, colCount, colGutter := ooxSplitTextColumns(bodyTexts, pw)
+		tocResults := make([]ooxTOCLineResult, len(allBodyLines))
+		tocCount := 0
+		for i, ln := range allBodyLines {
+			left, page, isPureDots, okT := ooxParseTOCLine(ln.text)
+			tocResults[i] = ooxTOCLineResult{parsed: true, left: left, page: page, isPureDots: isPureDots, isEntry: okT}
+			if okT {
+				tocCount++
+			}
+		}
+		isTOCPage := tocCount >= 4
+		tableAreaH := 0.0
+		for _, et := range ep.tables {
+			tableAreaH += et.framePt.Height()
+		}
+		forbidMultiCol := isCover || isTOCPage || hasDiagramCluster || tableAreaH >= (ph-mTop-mBot)*0.40
+		colGroups := [][]ooxExtractedText{bodyTexts}
+		colCount := 1
+		colGutter := 0.0
+		if !forbidMultiCol {
+			colGroups, colCount, colGutter = ooxSplitTextColumns(bodyTexts, pw)
+		}
 		leftEdge := mLeft
 		rightEdge := pw - mRight
-		for _, ln := range allBodyLines {
-			if len(ln.items) > 0 && math.Abs(ln.items[0].rotation) > 3.0 {
-				continue
-			}
-			leftEdge = min(leftEdge, ln.bounds.Min.X)
-			rightEdge = max(rightEdge, ln.bounds.Max.X)
-		}
 		needPageBreak := false
 		if pageIdx > 0 && !newSection {
 			hasContFirst := len(ep.tables) > 0 && ep.tables[0].continuedFromPrev && lastBlockWasTable
 			if !hasContFirst {
 				bigBottomGap := prevPageContentBot > 0 && prevPageContentBot-prevPageBottomY > max(bodySize*4.5, 56.0)
-				firstIsH1 := len(allBodyLines) > 0 && detectHeading(&allBodyLines[0]) == 1 && (len(ep.tables) == 0 || allBodyLines[0].bounds.Min.Y <= ep.tables[0].framePt.Min.Y)
+				firstIsH1 := len(allBodyLines) > 0 && detectHeading(&allBodyLines[0], isCover) == 1 && (len(ep.tables) == 0 || allBodyLines[0].bounds.Min.Y <= ep.tables[0].framePt.Min.Y)
 				if bigBottomGap || firstIsH1 {
 					needPageBreak = true
 				}
@@ -8649,7 +11501,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		if colCount < 2 {
 			blocks := make([]ooxDocxBlockItem, 0, len(allBodyLines)+len(ep.tables)+len(allImages)+len(shapes))
 			for i := range allBodyLines {
-				blocks = append(blocks, ooxDocxBlockItem{kind: ooxDocxBlockLine, y: allBodyLines[i].bounds.Min.Y, line: &allBodyLines[i]})
+				blocks = append(blocks, ooxDocxBlockItem{kind: ooxDocxBlockLine, y: allBodyLines[i].bounds.Min.Y, line: &allBodyLines[i], toc: tocResults[i]})
 			}
 			for i := range ep.tables {
 				blocks = append(blocks, ooxDocxBlockItem{kind: ooxDocxBlockTable, y: ep.tables[i].framePt.Min.Y, table: &ep.tables[i]})
@@ -8665,7 +11517,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				blocks = append(blocks, ooxDocxBlockItem{kind: ooxDocxBlockShape, y: shapes[i].bounds.Min.Y, shape: &shapes[i]})
 			}
 			sort.SliceStable(blocks, func(i, j int) bool { return blocks[i].y < blocks[j].y })
-			pageMaxY, _ = emitFlowBlocks(blocks, leftEdge, rightEdge, pw, mLeft, mRight, allBodyLines, needPageBreak)
+			pageMaxY, _ = emitFlowBlocks(blocks, leftEdge, rightEdge, pw, mLeft, mRight, mTop, allBodyLines, needPageBreak, isCover, isTOCPage, footnoteLineY)
 		} else {
 			colMinY, colMaxY := math.Inf(1), math.Inf(-1)
 			var colOnlyGroups [][]ooxExtractedText
@@ -8761,7 +11613,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				assignBox(shapes[i].bounds, ooxDocxBlockItem{kind: ooxDocxBlockShape, y: shapes[i].bounds.Min.Y, shape: &shapes[i]})
 			}
 			addContinuousSec := func(cols *ooxgo.WordColumns) {
-				doc.AddSection(ooxgo.WordSection{
+				cSec := ooxgo.WordSection{
 					PageWidth:    pw,
 					PageHeight:   ph,
 					Landscape:    pw > ph,
@@ -8771,15 +11623,15 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					MarginRight:  mRight,
 					SectionType:  "continuous",
 					Columns:      cols,
-					Header:       makeHFBlock(hf.headerLines, contentW),
-					Footer:       makeHFBlock(hf.footerLines, contentW),
-				})
+				}
+				attachSecHF(&cSec, contentW, false)
+				doc.AddSection(cSec)
 				lastTablePtr = nil
 				lastBlockWasTable = false
 			}
 			if len(topBlocks) > 0 {
 				sort.SliceStable(topBlocks, func(i, j int) bool { return topBlocks[i].y < topBlocks[j].y })
-				yTop, remPB := emitFlowBlocks(topBlocks, leftEdge, rightEdge, pw, mLeft, mRight, allBodyLines, needPageBreak)
+				yTop, remPB := emitFlowBlocks(topBlocks, leftEdge, rightEdge, pw, mLeft, mRight, mTop, allBodyLines, needPageBreak, false, false, footnoteLineY)
 				pageMaxY = max(pageMaxY, yTop)
 				needPageBreak = remPB
 				addContinuousSec(&ooxgo.WordColumns{Count: colCount, Space: max(colGutter, 18.0), EqualWidth: true})
@@ -8793,14 +11645,14 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			}
 			for ci := range colBlocks {
 				sort.SliceStable(colBlocks[ci], func(i, j int) bool { return colBlocks[ci][i].y < colBlocks[ci][j].y })
-				yC, remPB := emitFlowBlocks(colBlocks[ci], colBoundsX[ci][0], colBoundsX[ci][1], pw, mLeft, mRight, colLinesStore[ci], needPageBreak)
+				yC, remPB := emitFlowBlocks(colBlocks[ci], colBoundsX[ci][0], colBoundsX[ci][1], pw, mLeft, mRight, mTop, colLinesStore[ci], needPageBreak, false, false, footnoteLineY)
 				pageMaxY = max(pageMaxY, yC)
 				needPageBreak = remPB
 			}
 			if len(botBlocks) > 0 {
 				addContinuousSec(nil)
 				sort.SliceStable(botBlocks, func(i, j int) bool { return botBlocks[i].y < botBlocks[j].y })
-				yBot, _ := emitFlowBlocks(botBlocks, leftEdge, rightEdge, pw, mLeft, mRight, allBodyLines, false)
+				yBot, _ := emitFlowBlocks(botBlocks, leftEdge, rightEdge, pw, mLeft, mRight, mTop, allBodyLines, false, false, false, footnoteLineY)
 				pageMaxY = max(pageMaxY, yBot)
 			} else if pageIdx+1 < len(pages) {
 				addContinuousSec(nil)
@@ -8830,147 +11682,6 @@ func (r *ooxImportInput) ReadAt(p []byte, off int64) (int, error) {
 	ctx := r.ctx
 	r.mu.RUnlock()
 	return convertReader{ctx: ctx, input: r.input}.ReadAt(p, off)
-}
-
-// FilterMargin 返回视觉效果滤镜所需邻域扩展像素边距
-// 返回: int 像素边距
-func (f *ooxEffectFilter) FilterMargin() int {
-	return f.margin
-}
-
-// Apply 对离屏预乘RGBA8表面执行高斯模糊、外阴影、内阴影、外发光或柔边滤镜处理
-// 入参: ctx 取消Context, src 输入离屏预乘RGBA8表面
-// 返回: *gfxgo.Surface 处理后的输出表面, error 取消或分配错误
-func (f *ooxEffectFilter) Apply(ctx context.Context, src *gfxgo.Surface) (*gfxgo.Surface, error) {
-	if src == nil || src.Width <= 0 || src.Height <= 0 {
-		return src, nil
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	w, h := src.Width, src.Height
-	n := w * h
-	if f.mode == ooxEffectFilterBlur {
-		if f.radiusPx <= 0 {
-			return src, nil
-		}
-		return ooxBoxBlurRGBA3Pass(src, f.radiusPx)
-	}
-	alpha := make([]uint8, n)
-	for y := 0; y < h; y++ {
-		row := src.Data[y*src.Stride:]
-		base := y * w
-		for x := 0; x < w; x++ {
-			alpha[base+x] = row[x*4+3]
-		}
-	}
-	dst, err := gfxgo.NewSurface(w, h, gfxgo.PixelRGBA8Premul, src.Space)
-	if err != nil {
-		return nil, err
-	}
-	switch f.mode {
-	case ooxEffectFilterShadow, ooxEffectFilterGlow:
-		blurred := ooxBoxBlurAlpha3Pass(alpha, w, h, f.radiusPx)
-		cr := min(max(float64(f.color.R), 0.0), 1.0)
-		cg := min(max(float64(f.color.G), 0.0), 1.0)
-		cb := min(max(float64(f.color.B), 0.0), 1.0)
-		ca := min(max(float64(f.color.A), 0.0), 1.0)
-		boost := 1.0
-		if f.mode == ooxEffectFilterGlow {
-			boost = 1.45
-		}
-		for y := 0; y < h; y++ {
-			dRow := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				bv := min(float64(blurred[base+x])/255.0*boost, 1.0)
-				oa := bv * ca
-				if oa <= 1e-5 {
-					continue
-				}
-				do := x * 4
-				dRow[do] = uint8(math.Round(cr * oa * 255.0))
-				dRow[do+1] = uint8(math.Round(cg * oa * 255.0))
-				dRow[do+2] = uint8(math.Round(cb * oa * 255.0))
-				dRow[do+3] = uint8(math.Round(oa * 255.0))
-			}
-		}
-		return dst, nil
-	case ooxEffectFilterSoftEdge:
-		blurred := ooxBoxBlurAlpha3Pass(alpha, w, h, f.radiusPx)
-		for y := 0; y < h; y++ {
-			sRow := src.Data[y*src.Stride:]
-			dRow := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				sa := int(alpha[base+x])
-				if sa == 0 {
-					continue
-				}
-				soft := int(blurred[base+x])*2 - 255
-				if soft <= 0 {
-					continue
-				}
-				if soft > 255 {
-					soft = 255
-				}
-				oa := (sa*soft + 127) / 255
-				if oa <= 0 {
-					continue
-				}
-				do := x * 4
-				dRow[do] = uint8((int(sRow[do])*oa + sa/2) / sa)
-				dRow[do+1] = uint8((int(sRow[do+1])*oa + sa/2) / sa)
-				dRow[do+2] = uint8((int(sRow[do+2])*oa + sa/2) / sa)
-				dRow[do+3] = uint8(oa)
-			}
-		}
-		return dst, nil
-	case ooxEffectFilterInnerSh:
-		invShift := make([]uint8, n)
-		for y := 0; y < h; y++ {
-			sy := y - f.offsetY
-			base := y * w
-			for x := 0; x < w; x++ {
-				sx := x - f.offsetX
-				if sx >= 0 && sx < w && sy >= 0 && sy < h {
-					invShift[base+x] = 255 - alpha[sy*w+sx]
-				} else {
-					invShift[base+x] = 255
-				}
-			}
-		}
-		blurredInv := ooxBoxBlurAlpha3Pass(invShift, w, h, f.radiusPx)
-		cr := min(max(float64(f.color.R), 0.0), 1.0)
-		cg := min(max(float64(f.color.G), 0.0), 1.0)
-		cb := min(max(float64(f.color.B), 0.0), 1.0)
-		ca := min(max(float64(f.color.A), 0.0), 1.0)
-		for y := 0; y < h; y++ {
-			sRow := src.Data[y*src.Stride:]
-			dRow := dst.Data[y*dst.Stride:]
-			base := y * w
-			for x := 0; x < w; x++ {
-				so := x * 4
-				sa := float64(alpha[base+x]) / 255.0
-				if sa <= 1e-5 {
-					continue
-				}
-				shA := (float64(blurredInv[base+x]) / 255.0) * ca
-				invSh := 1.0 - shA
-				or := cr*shA*sa + (float64(sRow[so])/255.0)*invSh
-				og := cg*shA*sa + (float64(sRow[so+1])/255.0)*invSh
-				ob := cb*shA*sa + (float64(sRow[so+2])/255.0)*invSh
-				dRow[so] = uint8(math.Round(min(max(or, 0.0), 1.0) * 255.0))
-				dRow[so+1] = uint8(math.Round(min(max(og, 0.0), 1.0) * 255.0))
-				dRow[so+2] = uint8(math.Round(min(max(ob, 0.0), 1.0) * 255.0))
-				dRow[so+3] = sRow[so+3]
-			}
-		}
-		return dst, nil
-	}
-	return src, nil
 }
 
 // currentMatrix 返回当前SVG矢量转换栈顶的页面毫米变换矩阵
@@ -9953,14 +12664,14 @@ func (s *ooxImportSession) convertScenePage(ctx context.Context, localPage, targ
 		}
 	}
 	if len(scene.Tables) > 0 && len(objects) > 0 {
-		if err := s.commitPageTables(ctx, targetIdx, scene.Tables, prevCount, objTableIdx); err != nil {
+		if err := s.commitPageTables(ctx, targetIdx, scene.Tables, scene.Elements, prevCount, objTableIdx); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// resolveFontTag 为字体字节切片与字面索引分配轻量摘要键并缓存SHA-256摘要与原生斜体标记
+// resolveFontTag 为字体字节切片与字面索引分配轻量摘要键并缓存SHA-256摘要、原生斜体标记与OpenType排版元数据
 // 入参: data SFNT或TTC原始字节, index 集合字面索引
 // 返回: uint64 轻量字体标识键, [32]byte 内容摘要, bool 字体本身是否为斜体
 func (s *ooxImportSession) resolveFontTag(data []byte, index int) (uint64, [32]byte, bool) {
@@ -9981,13 +12692,18 @@ func (s *ooxImportSession) resolveFontTag(data []byte, index int) (uint64, [32]b
 	s.nextFontTag++
 	tag := s.nextFontTag
 	isItalic := false
+	var otMeta *ooxFontOTMeta
 	if tables, err := basefont.FileTables(data, index); err == nil {
-		isItalic = sfntTablesItalic(tables)
+		_, isItalic = sfntTableStyleFlags(tables)
+		otMeta = ooxParseFontOTMeta(tables)
 	}
 	s.fontTagByHash[hashKey] = tag
 	s.fontTagByPtr[ptrKey] = tag
 	s.fontHashByTag[tag] = sum
 	s.fontItalicByTag[tag] = isItalic
+	if otMeta != nil {
+		s.fontOTByTag[tag] = otMeta
+	}
 	s.fontDataKeep = append(s.fontDataKeep, data)
 	return tag, sum, isItalic
 }
@@ -10241,6 +12957,9 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 	if !finite(sizePt) || sizePt <= 0 {
 		sizePt = 11.0
 	}
+	plan.emboss = t.Emboss
+	plan.imprint = t.Imprint
+	plan.fontSize = sizePt
 	scaleX := t.CharScaleX
 	if !finite(scaleX) || scaleX <= 0 {
 		scaleX = 1.0
@@ -10258,7 +12977,11 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 		if pg.glyph.FontFamily != "" {
 			family = pg.glyph.FontFamily
 		}
-		if font, err := s.registerFont(pg.glyph.FontData, pg.glyph.FontIndex, family, t.Bold || pg.glyph.Bold, t.Italic || pg.glyph.Italic); err == nil && font != nil && font.metrics != nil {
+		wVal := pg.glyph.Weight
+		if wVal == 0 {
+			wVal = t.Weight
+		}
+		if font, err := s.registerFont(pg.glyph.FontData, pg.glyph.FontIndex, family, wVal, t.Bold || pg.glyph.Bold, t.Italic || pg.glyph.Italic); err == nil && font != nil && font.metrics != nil {
 			if outliner, ok := font.metrics.(FontOutlines); ok {
 				gid := pg.glyph.GID
 				if gid == 0 && pg.glyph.Rune != 0 {
@@ -11121,7 +13844,42 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 			}
 		}
 	}
-	resolveVertStep := func(g ooxgo.SceneGlyph, adv float64, idx int, isRotLatin bool) float64 {
+	type vertFontKey struct {
+		tag    uint64
+		family string
+		weight int
+		bold   bool
+		italic bool
+	}
+	var lastVertFontKey vertFontKey
+	var lastVertFont *ooxImportedFont
+	hasLastVertFont := false
+	resolveVertFont := func(g ooxgo.SceneGlyph, fontTag uint64) *ooxImportedFont {
+		if len(g.FontData) == 0 {
+			return nil
+		}
+		family := t.FontFamily
+		if g.FontFamily != "" {
+			family = g.FontFamily
+		}
+		wVal := g.Weight
+		if wVal == 0 {
+			wVal = t.Weight
+		}
+		key := vertFontKey{tag: fontTag, family: family, weight: wVal, bold: t.Bold || g.Bold, italic: t.Italic || g.Italic}
+		if hasLastVertFont && key == lastVertFontKey {
+			return lastVertFont
+		}
+		font, err := s.registerFont(g.FontData, g.FontIndex, family, wVal, key.bold, key.italic)
+		if err != nil {
+			font = nil
+		}
+		lastVertFontKey = key
+		lastVertFont = font
+		hasLastVertFont = true
+		return font
+	}
+	resolveVertStep := func(g ooxgo.SceneGlyph, fontTag uint64, adv float64, idx int, isRotLatin bool) float64 {
 		if hasExplicitVertX && idx+1 < len(srcGlyphs) {
 			if dx := (srcGlyphs[idx+1].X - g.X) * scaleX; dx > sizePt*0.2 {
 				return dx
@@ -11130,30 +13888,24 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 		if isRotLatin {
 			return max(adv, sizePt*0.6)
 		}
-		if len(g.FontData) > 0 {
-			family := t.FontFamily
-			if g.FontFamily != "" {
-				family = g.FontFamily
-			}
-			if font, err := s.registerFont(g.FontData, g.FontIndex, family, t.Bold || g.Bold, t.Italic || g.Italic); err == nil && font != nil && font.metrics != nil {
-				if sf, ok := asSFNTFontMetrics(font.metrics); ok && sf.SFNT != nil && sf.SFNT.Tables["vmtx"] != nil {
-					gid := g.GID
-					if gid == 0 && g.Rune != 0 {
-						gid = font.metrics.GlyphIndex(g.Rune)
-					}
-					if gid != 0 {
-						if vAdv := sf.SFNT.GlyphVerticalAdvance(gid); vAdv > 0 {
-							if upem := font.metrics.UnitsPerEm(); upem > 0 {
-								return float64(vAdv) * sizePt / float64(upem)
-							}
+		if font := resolveVertFont(g, fontTag); font != nil && font.metrics != nil {
+			if sf, ok := asSFNTFontMetrics(font.metrics); ok && sf.SFNT != nil && sf.SFNT.Tables["vmtx"] != nil {
+				gid := g.GID
+				if gid == 0 && g.Rune != 0 {
+					gid = font.metrics.GlyphIndex(g.Rune)
+				}
+				if gid != 0 {
+					if vAdv := sf.SFNT.GlyphVerticalAdvance(gid); vAdv > 0 {
+						if upem := font.metrics.UnitsPerEm(); upem > 0 {
+							return float64(vAdv) * sizePt / float64(upem)
 						}
 					}
 				}
-				if upem := float64(font.metrics.UnitsPerEm()); upem > 0 {
-					mAsc, mDesc, mGap := font.metrics.VerticalMetrics()
-					if lh := float64(mAsc+mDesc+mGap) / upem * sizePt; lh >= sizePt*1.02 && lh <= sizePt*1.45 {
-						return lh
-					}
+			}
+			if upem := float64(font.metrics.UnitsPerEm()); upem > 0 {
+				mAsc, mDesc, mGap := font.metrics.VerticalMetrics()
+				if lh := float64(mAsc+mDesc+mGap) / upem * sizePt; lh >= sizePt*1.02 && lh <= sizePt*1.45 {
+					return lh
 				}
 			}
 		}
@@ -11174,7 +13926,9 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 	lastVertSlotTop := colTop
 	lastVertStep := defaultVertStep
 	for origIdx, g := range srcGlyphs {
-		isMark := unicode.Is(unicode.Mn, g.Rune) || unicode.Is(unicode.Me, g.Rune)
+		fontTag, _, fontIsItalic := s.resolveFontTag(g.FontData, g.FontIndex)
+		otMeta := s.fontOTByTag[fontTag]
+		isMark := ooxFontIsMarkGlyph(otMeta, g.GID, g.Rune)
 		if !isMark {
 			if seenBase {
 				spacingAcc += t.CharSpacing
@@ -11189,7 +13943,6 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 				measuredEnd = endX
 			}
 		}
-		fontTag, _, fontIsItalic := s.resolveFontTag(g.FontData, g.FontIndex)
 		hasColor := len(g.ColorLayers) > 0
 		hasBitmap := !hasColor && len(g.BitmapData) > 0
 		wantItalic := t.Italic || g.Italic
@@ -11214,12 +13967,39 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 				}
 				vertBaseY = curY
 				slotTop := curY - ascPt
+				hasVertSubst := false
+				if !hasColor && !hasBitmap && otMeta != nil {
+					gid := g.GID
+					if gid == 0 && g.Rune != 0 {
+						if font := resolveVertFont(g, fontTag); font != nil && font.metrics != nil {
+							gid = font.metrics.GlyphIndex(g.Rune)
+						}
+					}
+					if vertGID, okV := ooxFontVertGlyphForLang(otMeta, gid, t.Lang); okV && vertGID != 0 {
+						g.GID = vertGID
+						hasVertSubst = true
+					}
+				}
 				vpStyle := ooxVerticalPunctStyle(g.Rune)
-				isRotLatin := vpStyle == ooxVertPunctNormal && !g.RotatedVertical && vMode == "eavert" && !hasColor && !hasBitmap && !ooxIsCJKRune(g.Rune)
-				step := resolveVertStep(g, adv, origIdx, isRotLatin)
+				if hasVertSubst {
+					vpStyle = ooxVertPunctNormal
+				}
+				isRotLatin := !hasVertSubst && vpStyle == ooxVertPunctNormal && !g.RotatedVertical && vMode == "eavert" && !hasColor && !hasBitmap && !ooxIsCJKRune(g.Rune)
+				step := resolveVertStep(g, fontTag, adv, origIdx, isRotLatin)
+				vertDeltaY := 0.0
+				if !isRotLatin && otMeta != nil && otMeta.upem > 0 && g.GID != 0 {
+					if vorgY, okV := ooxFontVerticalOriginY(otMeta, g.GID); okV {
+						dy := (otMeta.upem*0.88 - vorgY) / otMeta.upem * sizePt
+						vertDeltaY = min(max(dy, -sizePt*0.35), sizePt*0.35)
+					} else if tsb, okT := ooxFontVerticalTSB(otMeta, g.GID); okT && hasVertSubst {
+						tsbPt := tsb / otMeta.upem * sizePt
+						dy := min(max(tsbPt-sizePt*0.12, -sizePt*0.25), sizePt*0.25)
+						vertDeltaY = dy
+					}
+				}
 				var slotBot, slotCenter float64
 				switch {
-				case vpStyle == ooxVertPunctRotate90 || g.RotatedVertical:
+				case !hasVertSubst && (vpStyle == ooxVertPunctRotate90 || g.RotatedVertical):
 					ocx, ocy := 0.5, 0.38
 					if !g.Outline.Empty() {
 						oc := g.Outline.Bounds().Center()
@@ -11233,7 +14013,7 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 					bmpRect = gfxgo.RectXYWH(t.X+effXOff, slotTop-g.YOffset, sizePt*scaleX, sizePt)
 					slotBot = slotTop + step
 					slotCenter = dstY
-				case vpStyle == ooxVertPunctTopRight:
+				case !hasVertSubst && vpStyle == ooxVertPunctTopRight:
 					shiftX, shiftY := 0.52, 0.52
 					if !g.Outline.Empty() {
 						oc := g.Outline.Bounds().Center()
@@ -11252,8 +14032,8 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 					slotBot = slotTop + step
 					slotCenter = 0.5 * (slotTop + slotBot)
 				default:
-					pos = gfxgo.Pt(t.X+effXOff, curY-g.YOffset)
-					colorMat = gfxgo.Affine(sizePt*scaleX, 0, skew, -sizePt, t.X+effXOff, curY-g.YOffset)
+					pos = gfxgo.Pt(t.X+effXOff, curY+vertDeltaY-g.YOffset)
+					colorMat = gfxgo.Affine(sizePt*scaleX, 0, skew, -sizePt, t.X+effXOff, curY+vertDeltaY-g.YOffset)
 					bmpRect = gfxgo.RectXYWH(t.X+effXOff, slotTop-g.YOffset, sizePt*scaleX, sizePt)
 					slotBot = slotTop + step
 					slotCenter = slotTop + step*0.5
@@ -11344,7 +14124,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 	if !finite(scaleX) || scaleX <= 0 {
 		scaleX = 1.0
 	}
-	planned, vertSlots, textLocalMat, lineW, colTop, colBot, baseY, _, vertStep, isStackVert, hasExplicitGlyphs := s.planSceneTextGlyphs(t)
+	planned, vertSlots, textLocalMat, lineW, colTop, colBot, baseY, ascPt, vertStep, isStackVert, hasExplicitGlyphs := s.planSceneTextGlyphs(t)
 	matPt := ooxCombineMatrix(state.matrix, textLocalMat)
 	matMM := gfxgo.Scale(ooxMMPerPt, ooxMMPerPt).Mul(matPt)
 	var objs []GraphicObject
@@ -11513,7 +14293,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		objs = append(objs, imgObjs...)
 		return nil
 	}
-	emitRun := func(items []ooxPlannedGlyph) error {
+	emitRun := func(items []ooxPlannedGlyph, isFullRun bool) error {
 		if len(items) == 0 {
 			return nil
 		}
@@ -11522,9 +14302,13 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		if first.FontFamily != "" {
 			family = first.FontFamily
 		}
-		bold := t.Bold || first.Bold || first.Weight >= 600 || t.Weight >= 600
+		wVal := first.Weight
+		if wVal == 0 {
+			wVal = t.Weight
+		}
+		bold := t.Bold || first.Bold || wVal >= 600
 		italic := t.Italic || first.Italic
-		font, err := s.registerFont(first.FontData, first.FontIndex, family, bold, italic)
+		font, err := s.registerFont(first.FontData, first.FontIndex, family, wVal, bold, italic)
 		if err != nil {
 			return err
 		}
@@ -11574,18 +14358,107 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			rightOverMM += sizeMM * 0.06
 		}
 		glyphBoundsProvider, _ := font.metrics.(FontGlyphBounds)
-		runes := make([]rune, len(items))
-		gids := make([]uint16, len(items))
-		minX, minY := math.Inf(1), math.Inf(1)
-		maxX, maxY := math.Inf(-1), math.Inf(-1)
 		charDir := items[0].charDir
-		for i, pg := range items {
+		type cgCluster struct {
+			codes []rune
+			gids  []uint16
+		}
+		var clusters []cgCluster
+		textRunes := []rune(t.Text)
+		canAlignFull := isFullRun && hasExplicitGlyphs && len(textRunes) > 0
+		ti := 0
+		for gi := 0; gi < len(items); {
+			r := items[gi].glyph.Rune
+			gEnd := gi + 1
+			for gEnd < len(items) && items[gEnd].glyph.Rune == 0 {
+				gEnd++
+			}
+			clGids := make([]uint16, 0, gEnd-gi)
+			for k := gi; k < gEnd; k++ {
+				clGids = append(clGids, items[k].glyph.GID)
+			}
+			var clCodes []rune
+			if canAlignFull && r != 0 && ti < len(textRunes) && textRunes[ti] == r {
+				if gEnd == len(items) {
+					clCodes = append(clCodes, textRunes[ti:]...)
+					ti = len(textRunes)
+				} else {
+					nextR := items[gEnd].glyph.Rune
+					nextTi := ti + 1
+					if nextR != 0 {
+						found := -1
+						for k := ti + 1; k < len(textRunes) && k <= ti+6; k++ {
+							if textRunes[k] == nextR {
+								found = k
+								break
+							}
+						}
+						if found > ti {
+							nextTi = found
+						}
+					}
+					clCodes = append(clCodes, textRunes[ti:nextTi]...)
+					ti = nextTi
+				}
+			} else if r != 0 {
+				clCodes = []rune{r}
+			} else {
+				clCodes = []rune{' '}
+			}
+			clusters = append(clusters, cgCluster{codes: clCodes, gids: clGids})
+			gi = gEnd
+		}
+		runes := make([]rune, 0, len(items))
+		var cgs []CGTransform
+		numGlyphs := uint32(0)
+		if font.metrics != nil {
+			numGlyphs = uint32(font.metrics.NumGlyphs())
+		}
+		for _, cl := range clusters {
+			codePos := len(runes)
+			runes = append(runes, cl.codes...)
+			m := len(cl.codes)
+			n := len(cl.gids)
+			if !hasExplicitGlyphs || font.metrics == nil {
+				continue
+			}
+			needCG := m != 1 || n != 1
+			if !needCG {
+				gid := cl.gids[0]
+				if gid != 0 && uint32(gid) < numGlyphs && font.metrics.GlyphIndex(cl.codes[0]) != gid {
+					needCG = true
+				}
+			}
+			if needCG {
+				parts := make([]string, 0, n)
+				allValid := true
+				for idx, gid := range cl.gids {
+					if gid == 0 && idx < len(cl.codes) {
+						gid = font.metrics.GlyphIndex(cl.codes[idx])
+					}
+					if gid == 0 || (numGlyphs > 0 && uint32(gid) >= numGlyphs) {
+						allValid = false
+						break
+					}
+					parts = append(parts, strconv.FormatUint(uint64(gid), 10))
+				}
+				if allValid && len(parts) == n {
+					cgs = append(cgs, CGTransform{
+						CodePosition: codePos,
+						CodeCount:    m,
+						GlyphCount:   n,
+						Glyphs:       strings.Join(parts, " "),
+					})
+				}
+			}
+		}
+		baseMinX, baseMinY := math.Inf(1), math.Inf(1)
+		baseMaxX, baseMaxY := math.Inf(-1), math.Inf(-1)
+		for _, pg := range items {
 			r := pg.glyph.Rune
 			if r == 0 {
 				r = ' '
 			}
-			runes[i] = r
-			gids[i] = pg.glyph.GID
 			advMM := max(pg.advPt*ooxMMPerPt, sizeMM*0.35)
 			gLeft, gRight, gAsc, gDesc := -leftOverMM, advMM+rightOverMM, ascMM, descMM
 			if glyphBoundsProvider != nil {
@@ -11616,46 +14489,23 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			for _, corner := range corners {
 				cx, cy := linMat.Transform(corner.X, corner.Y)
 				px, py := gp.X+cx, gp.Y+cy
-				minX, maxX = min(minX, px), max(maxX, px)
-				minY, maxY = min(minY, py), max(maxY, py)
+				baseMinX, baseMaxX = min(baseMinX, px), max(baseMaxX, px)
+				baseMinY, baseMaxY = min(baseMinY, py), max(baseMaxY, py)
 			}
 		}
-		if !finite(minX) || !finite(minY) || !finite(maxX) || !finite(maxY) {
+		if !finite(baseMinX) || !finite(baseMinY) || !finite(baseMaxX) || !finite(baseMaxY) {
 			return nil
 		}
-		origWorldPt := gfxgo.Rect{
-			Min: gfxgo.Pt(minX*ooxPtPerMM, minY*ooxPtPerMM),
-			Max: gfxgo.Pt(maxX*ooxPtPerMM, maxY*ooxPtPerMM),
-		}
-		margin := max(0.12, sizeMM*0.06)
-		if t.Stroke != nil && t.Stroke.Width > 0 {
-			margin += t.Stroke.Width * strokeScale
-		}
-		if eff != nil && eff.Glow != nil && eff.Glow.Radius > 0 {
-			margin += eff.Glow.Radius * 2.0 * strokeScale
-		}
-		box := ooxRectToBox(gfxgo.Rect{Min: gfxgo.Pt(minX-margin, minY-margin), Max: gfxgo.Pt(maxX+margin, maxY+margin)})
-		if !xpsBoxFinite(box) {
-			return nil
-		}
-		clipNode, emptyClip := ooxBuildClips(clips, nil, box)
-		if emptyClip {
-			return nil
-		}
-		p0MM := matMM.TransformPoint(items[0].posPt)
-		startX, startY := p0MM.X-box.X, p0MM.Y-box.Y
-		if useCTM {
-			startX, startY = invLin.Transform(startX, startY)
-		}
+		baseP0MM := matMM.TransformPoint(items[0].posPt)
 		dxStr, dyStr := "", ""
 		if len(items) > 1 {
 			dxVals := make([]float64, len(items)-1)
 			dyVals := make([]float64, len(items)-1)
 			hasDX, hasDY := false, false
-			prevX, prevY := startX, startY
+			prevX, prevY := 0.0, 0.0
 			for i := 1; i < len(items); i++ {
 				pm := matMM.TransformPoint(items[i].posPt)
-				rx, ry := pm.X-box.X, pm.Y-box.Y
+				rx, ry := pm.X-baseP0MM.X, pm.Y-baseP0MM.Y
 				if useCTM {
 					rx, ry = invLin.Transform(rx, ry)
 				}
@@ -11680,123 +14530,156 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 				dxStr = formatRepeatedZeroDelta(len(items) - 1)
 			}
 		}
-		var cgs []CGTransform
-		if hasExplicitGlyphs && font.metrics != nil {
-			numGlyphs := uint32(font.metrics.NumGlyphs())
-			for i, r := range runes {
-				gid := gids[i]
-				if gid == 0 || uint32(gid) >= numGlyphs {
-					continue
+		encodedText := ooxEncodeTextValue(runes)
+		matOriginMM := matMM.TransformPoint(gfxgo.Point{})
+		emitLayer := func(offXPt, offYPt float64, overrideClr *gfxgo.Color) error {
+			shiftX, shiftY := 0.0, 0.0
+			if offXPt != 0 || offYPt != 0 {
+				shift := matMM.TransformPoint(gfxgo.Pt(offXPt, offYPt)).Sub(matOriginMM)
+				shiftX, shiftY = shift.X, shift.Y
+			}
+			minX, maxX := baseMinX+shiftX, baseMaxX+shiftX
+			minY, maxY := baseMinY+shiftY, baseMaxY+shiftY
+			origWorldPt := gfxgo.Rect{
+				Min: gfxgo.Pt(minX*ooxPtPerMM, minY*ooxPtPerMM),
+				Max: gfxgo.Pt(maxX*ooxPtPerMM, maxY*ooxPtPerMM),
+			}
+			margin := max(0.12, sizeMM*0.06)
+			if overrideClr == nil && t.Stroke != nil && t.Stroke.Width > 0 {
+				margin += t.Stroke.Width * strokeScale
+			}
+			if eff != nil && eff.Glow != nil && eff.Glow.Radius > 0 {
+				margin += eff.Glow.Radius * 2.0 * strokeScale
+			}
+			box := ooxRectToBox(gfxgo.Rect{Min: gfxgo.Pt(minX-margin, minY-margin), Max: gfxgo.Pt(maxX+margin, maxY+margin)})
+			if !xpsBoxFinite(box) {
+				return nil
+			}
+			clipNode, emptyClip := ooxBuildClips(clips, nil, box)
+			if emptyClip {
+				return nil
+			}
+			startX, startY := baseP0MM.X+shiftX-box.X, baseP0MM.Y+shiftY-box.Y
+			if useCTM {
+				startX, startY = invLin.Transform(startX, startY)
+			}
+			var fillColor *FillColor
+			var strokeColor *StrokeColor
+			if overrideClr != nil {
+				fillColor = ooxColorToFill(*overrideClr, state.opacity)
+			} else {
+				if t.Fill != nil && t.Fill.Kind != ooxgo.ScenePaintNone {
+					fc, fErr := s.scenePaintToFillColor(ctx, *t.Fill, matMM, box, origWorldPt, state.opacity)
+					if fErr != nil {
+						return fErr
+					}
+					fillColor = fc
+				} else {
+					fillColor = ooxColorToFill(t.Color, state.opacity)
 				}
-				if font.metrics.GlyphIndex(r) != gid {
-					cgs = append(cgs, CGTransform{
-						CodePosition: i,
-						CodeCount:    1,
-						GlyphCount:   1,
-						Glyphs:       strconv.FormatUint(uint64(gid), 10),
-					})
+				if t.Stroke != nil && t.Stroke.Paint.Kind != ooxgo.ScenePaintNone && t.Stroke.Width > 0 {
+					sc, sErr := s.scenePaintToFillColor(ctx, t.Stroke.Paint, matMM, box, origWorldPt, state.opacity)
+					if sErr != nil {
+						return sErr
+					}
+					if sc != nil {
+						strokeColor = (*StrokeColor)(sc)
+					}
 				}
 			}
-		}
-		var fillColor *FillColor
-		if t.Fill != nil && t.Fill.Kind != ooxgo.ScenePaintNone {
-			fc, fErr := s.scenePaintToFillColor(ctx, *t.Fill, matMM, box, origWorldPt, state.opacity)
-			if fErr != nil {
-				return fErr
+			if fillColor == nil && strokeColor == nil {
+				return nil
 			}
-			fillColor = fc
-		} else {
-			fillColor = ooxColorToFill(t.Color, state.opacity)
-		}
-		var strokeColor *StrokeColor
-		if t.Stroke != nil && t.Stroke.Paint.Kind != ooxgo.ScenePaintNone && t.Stroke.Width > 0 {
-			sc, sErr := s.scenePaintToFillColor(ctx, t.Stroke.Paint, matMM, box, origWorldPt, state.opacity)
-			if sErr != nil {
-				return sErr
+			readDir := 0
+			if isStackVert {
+				readDir = 90
 			}
-			if sc != nil {
-				strokeColor = (*StrokeColor)(sc)
+			doFill := fillColor != nil
+			doStroke := strokeColor != nil
+			swMM := 0.0
+			if doStroke {
+				swMM = t.Stroke.Width * strokeScale
 			}
-		}
-		if fillColor == nil && strokeColor == nil {
+			to := &TextObject{
+				Boundary:      formatCompactBox(box),
+				Font:          font.id,
+				Size:          sizeMM,
+				ReadDirection: readDir,
+				CharDirection: charDir,
+				Fill:          &doFill,
+				Stroke:        &doStroke,
+				FillColor:     fillColor,
+				StrokeColor:   strokeColor,
+				TextCode: []TextCode{{
+					X:      ofdCompactNumber(startX),
+					Y:      ofdCompactNumber(startY),
+					DeltaX: dxStr,
+					DeltaY: dyStr,
+					Value:  encodedText,
+				}},
+				CGTransform: cgs,
+				Clips:       clipNode,
+			}
+			if t.CharScaleX > 0 && math.Abs(t.CharScaleX-1.0) > 1e-4 {
+				to.HScale = t.CharScaleX
+			}
+			if useCTM {
+				to.CTM = ooxFormatMatrix(linMat.a, linMat.b, linMat.c, linMat.d, 0, 0)
+			}
+			if bold {
+				effW := 700
+				if wVal >= 600 {
+					effW = wVal
+				}
+				to.Weight = effW
+				to.WeightSet = true
+			}
+			if italic {
+				to.Italic = true
+				to.ItalicSet = true
+			}
+			if doStroke && swMM > 0 {
+				to.LineWidth = swMM
+				to.LineWidthSet = true
+				to.Cap = ooxMapLineCap(t.Stroke.Cap)
+				to.Join = ooxMapLineJoin(t.Stroke.Join)
+				if t.Stroke.MiterLimit > 0 {
+					to.MiterLimit = t.Stroke.MiterLimit
+					to.MiterLimitSet = true
+				}
+			}
+			objs = append(objs, GraphicObject{Type: "TextObject", TextObject: to})
+			s.report.TextObjects++
 			return nil
 		}
-		readDir := 0
-		if isStackVert {
-			readDir = 90
-		}
-		doFill := fillColor != nil
-		doStroke := strokeColor != nil
-		swMM := 0.0
-		if doStroke {
-			swMM = t.Stroke.Width * strokeScale
-		}
-		to := &TextObject{
-			Boundary:      formatCompactBox(box),
-			Font:          font.id,
-			Size:          sizeMM,
-			ReadDirection: readDir,
-			CharDirection: charDir,
-			Fill:          &doFill,
-			Stroke:        &doStroke,
-			FillColor:     fillColor,
-			StrokeColor:   strokeColor,
-			TextCode: []TextCode{{
-				X:      ofdCompactNumber(startX),
-				Y:      ofdCompactNumber(startY),
-				DeltaX: dxStr,
-				DeltaY: dyStr,
-				Value:  ooxEncodeTextValue(runes),
-			}},
-			CGTransform: cgs,
-			Clips:       clipNode,
-		}
-		if t.CharScaleX > 0 && math.Abs(t.CharScaleX-1.0) > 1e-4 {
-			to.HScale = t.CharScaleX
-		}
-		if useCTM {
-			to.CTM = ooxFormatMatrix(linMat.a, linMat.b, linMat.c, linMat.d, 0, 0)
-		}
-		if bold {
-			wVal := 700
-			if first.Weight >= 600 {
-				wVal = first.Weight
-			} else if t.Weight >= 600 {
-				wVal = t.Weight
+		if t.Emboss || t.Imprint {
+			offPt := max(sizePt*0.045, 0.45)
+			tlClr := gfxgo.Color{R: 1, G: 1, B: 1, A: 0.78}
+			brClr := gfxgo.Color{R: 0.25, G: 0.25, B: 0.25, A: 0.65}
+			if t.Imprint && !t.Emboss {
+				tlClr, brClr = brClr, tlClr
 			}
-			to.Weight = wVal
-			to.WeightSet = true
-		}
-		if italic {
-			to.Italic = true
-			to.ItalicSet = true
-		}
-		if doStroke && swMM > 0 {
-			to.LineWidth = swMM
-			to.LineWidthSet = true
-			to.Cap = ooxMapLineCap(t.Stroke.Cap)
-			to.Join = ooxMapLineJoin(t.Stroke.Join)
-			if t.Stroke.MiterLimit > 0 {
-				to.MiterLimit = t.Stroke.MiterLimit
-				to.MiterLimitSet = true
+			if err := emitLayer(-offPt, -offPt, &tlClr); err != nil {
+				return err
+			}
+			if err := emitLayer(offPt, offPt, &brClr); err != nil {
+				return err
 			}
 		}
-		objs = append(objs, GraphicObject{Type: "TextObject", TextObject: to})
-		s.report.TextObjects++
-		return nil
+		return emitLayer(0, 0, nil)
 	}
 	var runBuf []ooxPlannedGlyph
-	flushRun := func() error {
+	flushRun := func(isFull bool) error {
 		if len(runBuf) == 0 {
 			return nil
 		}
-		err := emitRun(runBuf)
+		err := emitRun(runBuf, isFull)
 		runBuf = runBuf[:0]
 		return err
 	}
 	for _, pg := range planned {
 		if pg.hasColor {
-			if err := flushRun(); err != nil {
+			if err := flushRun(false); err != nil {
 				return nil, nil, err
 			}
 			if err := emitColorGlyph(pg); err != nil {
@@ -11805,7 +14688,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			continue
 		}
 		if pg.hasBitmap {
-			if err := flushRun(); err != nil {
+			if err := flushRun(false); err != nil {
 				return nil, nil, err
 			}
 			if err := emitBitmapGlyph(pg); err != nil {
@@ -11817,14 +14700,14 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			prev := runBuf[0]
 			same := pg.charDir == prev.charDir && pg.fontTag == prev.fontTag && pg.glyph.FontFamily == prev.glyph.FontFamily && pg.glyph.Bold == prev.glyph.Bold && pg.glyph.Italic == prev.glyph.Italic && pg.glyph.Weight == prev.glyph.Weight
 			if !same {
-				if err := flushRun(); err != nil {
+				if err := flushRun(false); err != nil {
 					return nil, nil, err
 				}
 			}
 		}
 		runBuf = append(runBuf, pg)
 	}
-	if err := flushRun(); err != nil {
+	if err := flushRun(len(runBuf) == len(planned)); err != nil {
 		return nil, nil, err
 	}
 	hasUnderline := t.Underline || (t.UnderlineStyle != "" && t.UnderlineStyle != "none")
@@ -11875,7 +14758,9 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		}
 		if em != "" && em != "none" {
 			ex := t.X + colW + max(sizePt*0.20, 1.6)
-			if hasUnderline {
+			if em == "underdot" {
+				ex = t.X - max(sizePt*0.20, 1.6)
+			} else if hasUnderline {
 				ex = max(ex, t.X+colW+max(sizePt*0.10, 0.8)+thick+max(sizePt*0.075, 0.7)+0.6)
 			}
 			centers := make([]gfxgo.Point, 0, len(vertSlots))
@@ -11895,7 +14780,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 					inWord := false
 					wStart, wEnd := 0.0, 0.0
 					for _, pg := range planned {
-						if unicode.Is(unicode.Mn, pg.glyph.Rune) || unicode.Is(unicode.Me, pg.glyph.Rune) {
+						if ooxFontIsMarkGlyph(s.fontOTByTag[pg.fontTag], pg.glyph.GID, pg.glyph.Rune) {
 							continue
 						}
 						gx := pg.posPt.X - pg.glyph.XOffset*scaleX
@@ -11935,10 +14820,13 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			}
 		}
 		if em != "" && em != "none" {
-			ey := baseY + max(sizePt*0.24, 1.8)
+			ey := baseY - ascPt - max(sizePt*0.14, 1.2)
+			if em == "underdot" {
+				ey = baseY + max(sizePt*0.24, 1.8)
+			}
 			centers := make([]gfxgo.Point, 0, len(planned))
 			for _, pg := range planned {
-				if !unicode.IsSpace(pg.glyph.Rune) && pg.glyph.Rune != 0 && !unicode.Is(unicode.Mn, pg.glyph.Rune) && !unicode.Is(unicode.Me, pg.glyph.Rune) {
+				if !unicode.IsSpace(pg.glyph.Rune) && pg.glyph.Rune != 0 && !ooxFontIsMarkGlyph(s.fontOTByTag[pg.fontTag], pg.glyph.GID, pg.glyph.Rune) {
 					cx := pg.posPt.X - pg.glyph.XOffset*scaleX + max(pg.advPt, sizePt*0.5)*0.5
 					centers = append(centers, gfxgo.Pt(cx, ey))
 				}
@@ -11970,44 +14858,39 @@ func (s *ooxImportSession) emitTextUnderline(ctx context.Context, vertical bool,
 			objs = append(objs, uObjs...)
 		}
 	}
+	heavy := thick * 2.0
 	switch uStyle {
 	case "dbl", "double":
 		emitLine(fixed, thick*0.85, nil)
 		emitLine(fixed+thick*2.2, thick*0.85, nil)
 	case "heavy", "thick":
-		emitLine(fixed+thick, thick*2.0, nil)
-	case "dotted", "dottedheavy":
-		w := thick
-		if uStyle == "dottedheavy" {
-			w *= 1.6
-		}
-		emitLine(fixed+w*0.5, w, []float64{w, w * 1.5})
-	case "dash", "dashed", "dashheavy", "dashlong", "dashlongheavy":
-		w := thick
-		dLen := w * 4.0
-		if strings.Contains(uStyle, "heavy") {
-			w *= 1.6
-		}
-		if strings.Contains(uStyle, "long") {
-			dLen = w * 7.0
-		}
-		emitLine(fixed+w*0.5, w, []float64{dLen, w * 2.5})
-	case "dotdash", "dotdashheavy":
-		w := thick
-		if strings.Contains(uStyle, "heavy") {
-			w *= 1.6
-		}
-		emitLine(fixed+w*0.5, w, []float64{w * 4.0, w * 2.0, w, w * 2.0})
-	case "dotdotdash", "dotdotdashheavy":
-		w := thick
-		if strings.Contains(uStyle, "heavy") {
-			w *= 1.6
-		}
-		emitLine(fixed+w*0.5, w, []float64{w * 4.0, w * 2.0, w, w * 2.0, w, w * 2.0})
-	case "wave", "wavy", "wavyheavy", "wavydbl":
+		emitLine(fixed+thick, heavy, nil)
+	case "dotted":
+		emitLine(fixed+thick*0.5, thick, []float64{thick, thick * 1.5})
+	case "dottedheavy":
+		emitLine(fixed+thick, heavy, []float64{heavy, heavy * 1.2})
+	case "dash", "dashed":
+		emitLine(fixed+thick*0.5, thick, []float64{thick * 4.0, thick * 2.5})
+	case "dashheavy", "dashedheavy":
+		emitLine(fixed+thick, heavy, []float64{heavy * 3.5, heavy * 2.0})
+	case "dashlong":
+		emitLine(fixed+thick*0.5, thick, []float64{thick * 8.0, thick * 3.0})
+	case "dashlongheavy":
+		emitLine(fixed+thick, heavy, []float64{heavy * 6.0, heavy * 2.5})
+	case "dotdash", "dashdot":
+		emitLine(fixed+thick*0.5, thick, []float64{thick * 4.0, thick * 2.0, thick, thick * 2.0})
+	case "dotdashheavy", "dashdotheavy":
+		emitLine(fixed+thick, heavy, []float64{heavy * 3.5, heavy * 1.8, heavy, heavy * 1.8})
+	case "dotdotdash", "dashdotdot":
+		emitLine(fixed+thick*0.5, thick, []float64{thick * 4.0, thick * 2.0, thick, thick * 2.0, thick, thick * 2.0})
+	case "dotdotdashheavy", "dashdotdotheavy":
+		emitLine(fixed+thick, heavy, []float64{heavy * 3.5, heavy * 1.6, heavy, heavy * 1.6, heavy, heavy * 1.6})
+	case "wave", "wavy", "wavyheavy", "wavydbl", "wavydouble":
 		w := max(thick*0.9, 0.5)
 		if uStyle == "wavyheavy" {
-			w *= 1.6
+			w = max(thick*1.8, 1.0)
+		} else if uStyle == "wavydbl" || uStyle == "wavydouble" {
+			w = max(thick*0.8, 0.45)
 		}
 		amp := max(sizePt*0.09, 0.9)
 		step := max(sizePt*0.24, 2.5)
@@ -12027,8 +14910,8 @@ func (s *ooxImportSession) emitTextUnderline(ctx context.Context, vertical bool,
 			}
 		}
 		emitWave(fixed + amp)
-		if uStyle == "wavydbl" {
-			emitWave(fixed + amp + max(sizePt*0.14, 1.8))
+		if uStyle == "wavydbl" || uStyle == "wavydouble" {
+			emitWave(fixed + amp + max(sizePt*0.18, thick*2.2))
 		}
 	case "words":
 		var pb gfxgo.PathBuilder
@@ -12146,11 +15029,14 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 			fs = 12.0
 		}
 		bold := strings.Contains(strings.ToLower(span.FontWeight), "bold")
-		if !bold {
-			if w, err := strconv.Atoi(strings.TrimSpace(span.FontWeight)); err == nil && w >= 600 {
+		weightVal := 0
+		if w, err := strconv.Atoi(strings.TrimSpace(span.FontWeight)); err == nil && w > 0 {
+			weightVal = w
+			if w >= 600 {
 				bold = true
 			}
 		}
+		wBucket, effBold := ooxNormalizeFontWeightBucket(weightVal, bold)
 		lowStyle := strings.ToLower(span.FontStyle)
 		italic := strings.Contains(lowStyle, "italic") || strings.Contains(lowStyle, "oblique")
 		fam := strings.TrimSpace(span.FontFamily)
@@ -12160,12 +15046,12 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 		if fam == "" {
 			fam = "SimSun"
 		}
-		cacheKey := ooxExtFontKey{family: fam, bold: bold, italic: italic}
+		cacheKey := ooxExtFontKey{family: fam, weight: wBucket, bold: effBold, italic: italic}
 		s.svgFontMu.Lock()
 		outliner, cached := s.svgFontOutlines[cacheKey]
 		s.svgFontMu.Unlock()
 		if !cached {
-			def := &Font{FontName: fam, FamilyName: fam, Bold: bold, Italic: italic}
+			def := &Font{FontName: fam, FamilyName: fam, Bold: effBold, Italic: italic}
 			for _, src := range s.renderer.fontSources("", def) {
 				key, ok := fontSourceCacheKey(src, def)
 				if !ok {
@@ -12536,10 +15422,10 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 	return out, nil, nil
 }
 
-// registerFont 按轻量字体键去重注册内嵌SFNT字体，无字节或解析失败时回退为命名外部字体并记录诊断警告
-// 入参: data SFNT或TTC字体原始字节, index 集合内字体字面索引, family 字体族名, bold 是否粗体, italic 是否斜体
+// registerFont 按轻量字体键去重注册内嵌SFNT字体，无字节或解析失败时按字重档位回退为命名外部字体并记录诊断警告
+// 入参: data SFNT或TTC字体原始字节, index 集合内字体字面索引, family 字体族名, weight 数值字重, bold 是否粗体, italic 是否斜体
 // 返回: *ooxImportedFont 已注册字体记录, error 注册错误
-func (s *ooxImportSession) registerFont(data []byte, index int, family string, bold, italic bool) (*ooxImportedFont, error) {
+func (s *ooxImportSession) registerFont(data []byte, index int, family string, weight int, bold, italic bool) (*ooxImportedFont, error) {
 	var embedErr error
 	if len(data) > 0 && s.editor.backends.FontResources != nil && s.editor.backends.Fonts != nil {
 		tag, sum, _ := s.resolveFontTag(data, index)
@@ -12601,11 +15487,12 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, b
 	if embedErr != nil {
 		s.report.Warnings = append(s.report.Warnings, Diagnostic{Element: "Font", Message: fmt.Sprintf("embed font %q failed, falling back to external font: %v", fam, embedErr)})
 	}
-	extKey := ooxExtFontKey{family: fam, bold: bold, italic: italic}
+	wBucket, effBold := ooxNormalizeFontWeightBucket(weight, bold)
+	extKey := ooxExtFontKey{family: fam, weight: wBucket, bold: effBold, italic: italic}
 	if cached, ok := s.fontsByExt[extKey]; ok {
 		return cached, nil
 	}
-	id, err := s.editor.addExternalFont(fam, fam, "", bold, italic)
+	id, err := s.editor.addExternalFont(fam, fam, "", effBold, italic)
 	if err != nil {
 		return nil, err
 	}
@@ -12763,10 +15650,10 @@ func (s *ooxImportSession) commitPageLinks(ctx context.Context, targetIdx int, r
 	return nil
 }
 
-// commitPageTables 将ooxgo.PageScene.Tables批量写入标准OFDGo.Table语义标引，支持增量同步与无损往返
-// 入参: ctx 取消Context, targetIdx 编辑器目标页下标, tables 场景表格列表, prevCount 本页原有对象数, objTableIdx 新增对象对应的表格索引
+// commitPageTables 将ooxgo.PageScene.Tables批量写入标准OFDGo.Table语义标引，并保留每个单元格多段富文本与四边独立边框
+// 入参: ctx 取消Context, targetIdx 编辑器目标页下标, tables 场景表格列表, elems 场景图元列表, prevCount 本页原有对象数, objTableIdx 新增对象对应的表格索引
 // 返回: error 标引编码或提交错误
-func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, tables []ooxgo.SceneTable, prevCount int, objTableIdx []int) error {
+func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, tables []ooxgo.SceneTable, elems []ooxgo.SceneElement, prevCount int, objTableIdx []int) error {
 	if len(tables) == 0 || targetIdx < 0 || targetIdx >= len(s.editor.pages) {
 		return nil
 	}
@@ -12792,12 +15679,23 @@ func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, 
 		seenObj[oid] = true
 		idsByTable[tidx] = append(idsByTable[tidx], oid)
 	}
+	hasActiveTables := false
+	for ti := range tables {
+		if len(idsByTable[ti]) > 0 {
+			hasActiveTables = true
+			break
+		}
+	}
+	if !hasActiveTables {
+		return nil
+	}
+	pageData := ooxPrepareSceneTablePageData(tables, elems)
 	var items []tableMetadataItem
 	for ti, st := range tables {
 		if len(idsByTable[ti]) == 0 {
 			continue
 		}
-		tbl, frame, ok := ooxBuildTableFromScene(st)
+		tbl, frame, ok := ooxBuildTableFromPreparedScene(st, pageData)
 		if !ok {
 			continue
 		}
@@ -13286,7 +16184,7 @@ func (c *ooxPageCollector) inTableBounds(objID string, boundsPt gfxgo.Rect) bool
 	return false
 }
 
-// collectTextObject 逐TextCode并按真实DeltaX/DeltaY与字形宽高拆分OFD TextObject为独立视觉片段与紧凑包围盒
+// collectTextObject 逐TextCode并按真实CGTransform字形宽、词间间隙补空格、字族映射与粗斜体识别拆分OFD TextObject
 // 入参: obj 文本对象, state 继承状态
 func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) {
 	if obj.Visible != nil && !*obj.Visible || obj.Alpha != nil && *obj.Alpha == 0 {
@@ -13296,6 +16194,9 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 	if err != nil || box.W <= 0 || box.H <= 0 {
 		return
 	}
+	shouldFill := obj.Fill == nil || *obj.Fill
+	shouldStroke := obj.Stroke != nil && *obj.Stroke
+	isInvisible := !shouldFill && !shouldStroke
 	local := NewMatrix(obj.CTM)
 	matrix, linear := renderObjectMatrix(obj.Boundary, local, state)
 	clipPt, hasClip, emptyClip := c.effectiveClipRectPt(state, obj.Clips, obj.Boundary, local)
@@ -13323,35 +16224,45 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 	if math.Abs(rotDeg) < 0.05 {
 		rotDeg = 0
 	}
-	family := "Microsoft YaHei"
+	rawFam := "Microsoft YaHei"
 	bold := obj.Weight >= 600
 	italic := obj.Italic
 	if fd := c.renderer.fontDefinition(obj.Font); fd != nil {
 		if fd.FamilyName != "" {
-			family = fd.FamilyName
+			rawFam = fd.FamilyName
 		} else if fd.FontName != "" {
-			family = fd.FontName
+			rawFam = fd.FontName
 		}
 		bold = bold || fd.Bold
 		italic = italic || fd.Italic
 	}
-	lowFam := strings.ToLower(family)
-	if !bold && (strings.Contains(lowFam, "bold") || strings.Contains(lowFam, "heavy") || strings.Contains(family, "粗")) {
-		bold = true
-	}
-	if !italic && (strings.Contains(lowFam, "italic") || strings.Contains(lowFam, "oblique")) {
-		italic = true
-	}
+	family, famBold, famItalic := ooxNormalizeFontFamily(rawFam)
+	bold = bold || famBold
+	italic = italic || famItalic
 	style := c.resolveStyle(obj.pathStyle(), state.Defaults, linear)
 	clr := gfxgo.Black
+	hasFillClr := false
 	if style.fill != nil {
 		if paint, pErr := c.renderer.ResolvePaint(style.fill); pErr == nil && paint.Kind == PaintSolid && paint.Color.A > 0 {
 			clr = ooxRGBAtoGFX(paint.Color)
+			hasFillClr = true
+		}
+	}
+	if shouldFill && shouldStroke && style.stroke != nil {
+		if sp, sErr := c.renderer.ResolvePaint(style.stroke); sErr == nil && sp.Kind == PaintSolid && sp.Color.A > 0 {
+			sClr := ooxRGBAtoGFX(sp.Color)
+			if !hasFillClr {
+				clr = sClr
+			} else if math.Abs(float64(clr.R-sClr.R)) <= 0.10 && math.Abs(float64(clr.G-sClr.G)) <= 0.10 && math.Abs(float64(clr.B-sClr.B)) <= 0.10 {
+				bold = true
+			}
 		}
 	}
 	var metrics FontMetrics
+	var glyphBoundsProvider FontGlyphBounds
 	if prepared, pErr := c.renderer.prepareFontNative(obj.Font); pErr == nil && prepared != nil {
 		metrics, _ = c.renderer.preparedMetricsLazy(prepared)
+		glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
 	}
 	ascMM := sizeMM * 0.85
 	descMM := sizeMM * 0.22
@@ -13368,23 +16279,62 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			}
 		}
 	}
-	glyphAdvanceMM := func(r rune) float64 {
-		if metrics != nil && upem > 0 {
-			if gid := metrics.GlyphIndex(r); gid != 0 {
-				if adv := metrics.GlyphAdvance(gid); adv > 0 {
-					return float64(adv) / upem * sizeMM * hScale
+	var cgGIDByPos map[int]uint16
+	if len(obj.CGTransform) > 0 {
+		cgGIDByPos = make(map[int]uint16, len(obj.CGTransform)*2)
+		for _, cg := range obj.CGTransform {
+			var gids []uint16
+			for i := 0; i < len(cg.Glyphs); {
+				field, next := nextField(cg.Glyphs, i, false)
+				i = next
+				if field == "" {
+					break
+				}
+				if id, pErr := strconv.Atoi(field); pErr == nil && id >= 0 && id <= 65535 {
+					gids = append(gids, uint16(id))
 				}
 			}
+			if len(gids) == 0 {
+				continue
+			}
+			cc := max(cg.CodeCount, 1)
+			for ci := 0; ci < cc; ci++ {
+				gi := min(ci, len(gids)-1)
+				cgGIDByPos[cg.CodePosition+ci] = gids[gi]
+			}
 		}
-		if ooxIsCJKRune(r) {
-			return sizeMM * hScale
-		}
-		if r == ' ' || r == '\t' {
-			return sizeMM * 0.30 * hScale
-		}
-		return sizeMM * 0.55 * hScale
 	}
-	toPtRect := func(lMinX, lMinY, lMaxX, lMaxY float64) (gfxgo.Rect, gfxgo.Rect) {
+	glyphMetricsMM := func(codePos int, r rune) (float64, float64, float64, bool) {
+		gid := cgGIDByPos[codePos]
+		if gid == 0 && metrics != nil {
+			gid = metrics.GlyphIndex(r)
+		}
+		isCJK := ooxIsCJKRune(r)
+		if metrics != nil && upem > 0 && gid != 0 {
+			if adv := metrics.GlyphAdvance(gid); adv > 0 {
+				hmtxAdv := float64(adv) / upem * sizeMM * hScale
+				if !isCJK && r != ' ' && r != '\t' && hmtxAdv >= sizeMM*hScale*0.80 {
+					if glyphBoundsProvider != nil {
+						if gb, gbErr := glyphBoundsProvider.GlyphBounds(gid, sizeMM); gbErr == nil && gb.W > 0 && gb.W < sizeMM*0.82 {
+							inkL := gb.X * hScale
+							inkR := (gb.X + gb.W) * hScale
+							return inkL, inkR, gb.W*hScale + sizeMM*0.06*hScale, true
+						}
+					}
+					est := ooxEstimateLatinWidthRatio(r) * sizeMM * hScale
+					return 0, est, est, true
+				}
+				return 0, hmtxAdv, hmtxAdv, false
+			}
+		}
+		if isCJK {
+			w := sizeMM * hScale
+			return 0, w, w, false
+		}
+		est := ooxEstimateLatinWidthRatio(r) * sizeMM * hScale
+		return 0, est, est, true
+	}
+	toPtRect := func(lMinX, lMinY, lMaxX, lMaxY, baseYMM float64) (gfxgo.Rect, gfxgo.Rect, float64) {
 		corners := [4]Point{
 			{X: lMinX, Y: lMinY},
 			{X: lMaxX, Y: lMinY},
@@ -13403,18 +16353,20 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 		aabb := gfxgo.Rect{Min: gfxgo.Pt(minX, minY), Max: gfxgo.Pt(maxX, maxY)}
 		cxMM, cyMM := 0.5*(lMinX+lMaxX), 0.5*(lMinY+lMaxY)
 		cX, cY := matrix.Transform(cxMM, cyMM)
+		_, bY := matrix.Transform(cxMM, baseYMM)
+		baseYPt := (bY - c.pageBox.Y) * ooxPtPerMM
 		uw := max((lMaxX-lMinX)*scaleX*ooxPtPerMM, 1.0)
 		uh := max((lMaxY-lMinY)*scaleY*ooxPtPerMM, 1.0)
 		unrot := gfxgo.RectXYWH((cX-c.pageBox.X)*ooxPtPerMM-uw*0.5, (cY-c.pageBox.Y)*ooxPtPerMM-uh*0.5, uw, uh)
-		return aabb, unrot
+		return aabb, unrot, baseYPt
 	}
-	emitSegment := func(segText string, lMinX, lMinY, lMaxX, lMaxY float64) {
+	emitSegment := func(segText string, lMinX, lMinY, lMaxX, lMaxY, baseYMM float64) {
 		segText = strings.ReplaceAll(segText, "\uFFFC", "")
 		segText = strings.ReplaceAll(segText, "\x00", "")
 		if strings.TrimSpace(segText) == "" {
 			return
 		}
-		boundsPt, unrotPt := toPtRect(lMinX, lMinY, lMaxX, lMaxY)
+		boundsPt, unrotPt, baseYPt := toPtRect(lMinX, lMinY, lMaxX, lMaxY, baseYMM)
 		if boundsPt.Empty() || !finite(boundsPt.Min.X) || !finite(boundsPt.Max.X) {
 			return
 		}
@@ -13429,10 +16381,11 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			return
 		}
 		c.order++
-		c.texts = append(c.texts, ooxExtractedText{
+		rec := ooxExtractedText{
 			text:        segText,
 			bounds:      boundsPt,
 			unrotBounds: unrotPt,
+			baselineY:   baseYPt,
 			fontFamily:  family,
 			fontSize:    fontSizePt,
 			bold:        bold,
@@ -13441,11 +16394,17 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			color:       clr,
 			linkURI:     c.matchLinkURI(obj.Actions, boundsPt),
 			order:       c.order,
-		})
+		}
+		if isInvisible {
+			c.invisTexts = append(c.invisTexts, rec)
+		} else {
+			c.texts = append(c.texts, rec)
+		}
 	}
 	codes := textCodeOrigins(obj.TextCode, ascMM)
 	isVert := obj.ReadDirection == 90 || obj.ReadDirection == 270
 	emittedAny := false
+	globalCodePos := 0
 	for _, code := range codes {
 		runes := textCodeRunes(code.Value)
 		if len(runes) == 0 {
@@ -13476,20 +16435,31 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 		var segBuf strings.Builder
 		segMinX, segMinY := math.Inf(1), math.Inf(1)
 		segMaxX, segMaxY := math.Inf(-1), math.Inf(-1)
+		segBaseY := 0.0
 		hasPrev := false
 		var prevPt Point
+		var prevRune rune
 		prevEnd := 0.0
+		prevInkRight := 0.0
+		prevFullEmLatin := false
 		flushSeg := func() {
 			if segBuf.Len() > 0 && finite(segMinX) {
-				emitSegment(segBuf.String(), segMinX, segMinY, segMaxX, segMaxY)
+				emitSegment(segBuf.String(), segMinX, segMinY, segMaxX, segMaxY, segBaseY)
 				emittedAny = true
 			}
 			segBuf.Reset()
 			segMinX, segMinY = math.Inf(1), math.Inf(1)
 			segMaxX, segMaxY = math.Inf(-1), math.Inf(-1)
+			segBaseY = 0
 			hasPrev = false
+			prevRune = 0
+			prevInkRight = 0
+			prevFullEmLatin = false
 		}
+		splitThreshold := max(sizeMM*1.4*hScale, 3.0)
+		spaceThreshold := sizeMM * 0.20 * hScale
 		for ri, r := range runes {
+			curCodePos := globalCodePos + ri
 			pt := pts[ri]
 			if r == '\uFFFC' || r == 0 {
 				continue
@@ -13501,16 +16471,21 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 					pt.Y = prevEnd
 				}
 			}
-			adv := glyphAdvanceMM(r)
+			inkL, inkR, adv, fullEmLatin := glyphMetricsMM(curCodePos, r)
 			if unicode.Is(unicode.Mn, r) {
 				adv = 0
+				inkR = inkL
 			}
 			var cMinX, cMinY, cMaxX, cMaxY float64
 			if isVert {
 				cMinX, cMaxX = pt.X, pt.X+sizeMM*hScale
 				cMinY, cMaxY = pt.Y-ascMM, pt.Y+descMM
 			} else {
-				cMinX, cMaxX = pt.X, pt.X+adv
+				if fullEmLatin {
+					cMinX, cMaxX = pt.X+inkL, pt.X+max(inkR, adv)
+				} else {
+					cMinX, cMaxX = pt.X, pt.X+adv
+				}
 				cMinY, cMaxY = pt.Y-ascMM, pt.Y+descMM
 			}
 			if hasPrev {
@@ -13522,18 +16497,32 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 				} else {
 					if math.Abs(pt.Y-prevPt.Y) > max(sizeMM*0.45, 0.8) {
 						split = true
-					} else if hasExplicitDX && obj.ReadDirection == 0 && (pt.X-prevEnd > max(sizeMM*1.4*hScale, 3.0) || pt.X < prevPt.X-sizeMM*0.5) {
-						split = true
+					} else if hasExplicitDX && obj.ReadDirection == 0 {
+						gap := pt.X - prevEnd
+						if prevFullEmLatin && fullEmLatin {
+							gap = (pt.X + inkL) - (prevPt.X + prevInkRight) - sizeMM*0.10*hScale
+						}
+						if gap > splitThreshold || pt.X < prevPt.X-sizeMM*0.5 {
+							split = true
+						} else if gap >= spaceThreshold && !ooxShouldSuppressAutoSpace(prevRune, r, gap/max(sizeMM*hScale, 1e-4)) && !strings.HasSuffix(segBuf.String(), " ") {
+							segBuf.WriteByte(' ')
+						}
 					}
 				}
 				if split {
 					flushSeg()
 				}
 			}
+			if !hasPrev {
+				segBaseY = pt.Y
+			}
 			segBuf.WriteRune(r)
 			segMinX, segMaxX = min(segMinX, cMinX), max(segMaxX, cMaxX)
 			segMinY, segMaxY = min(segMinY, cMinY), max(segMaxY, cMaxY)
 			prevPt = pt
+			prevRune = r
+			prevInkRight = inkR
+			prevFullEmLatin = fullEmLatin
 			if isVert {
 				if obj.ReadDirection == 270 {
 					prevEnd = pt.Y - sizeMM
@@ -13550,11 +16539,12 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			hasPrev = true
 		}
 		flushSeg()
+		globalCodePos += len(runes)
 	}
 	if !emittedAny {
 		raw := strings.ReplaceAll(obj.Text(), "\uFFFC", "")
 		if strings.TrimSpace(raw) != "" {
-			emitSegment(raw, 0, 0, box.W, box.H)
+			emitSegment(raw, 0, 0, box.W, box.H, ascMM)
 		}
 	}
 }
@@ -13925,12 +16915,21 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 		}
 	}
 	ooxDetectContinuedTables(extracted)
+	rawPageLines := make([][]ooxVisualLine, len(extracted))
+	for i, ep := range extracted {
+		rawPageLines[i] = ooxPageVisualLines(ep)
+	}
+	var hf ooxDocxHFResult
+	if len(extracted) >= 2 {
+		hf = ooxDetectDocxHeadersFooters(extracted, rawPageLines)
+	}
 	var activeSheet *ooxgo.Sheet
 	activeRow := 0
 	var activeAnchors []ooxXLSXRowAnchor
 	activeMinX := 0.0
 	activeHeaderRow := -1
-	finalizeSheetSetup := func(sh *ooxgo.Sheet, ep *ooxExtractedPage, headerRow int) {
+	activeHeaderCount := 1
+	finalizeSheetSetup := func(sh *ooxgo.Sheet, ep *ooxExtractedPage, headerRow, headerCount int) {
 		if sh == nil || ep == nil {
 			return
 		}
@@ -13959,11 +16958,21 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 			sh.PageSetup.FitToHeight = 0
 		}
 		if headerRow >= 0 && sh.PageSetup.RepeatRows == "" {
-			sh.PageSetup.RepeatRows = fmt.Sprintf("%d:%d", headerRow+1, headerRow+1)
+			endHdr := headerRow + max(headerCount, 1)
+			sh.PageSetup.RepeatRows = fmt.Sprintf("%d:%d", headerRow+1, endHdr)
 		}
 	}
 	for i, ep := range extracted {
-		lines := ooxClusterTextLines(ep.texts)
+		var lines []ooxVisualLine
+		for li, ln := range rawPageLines[i] {
+			if hf.skipByPage[i][li] {
+				continue
+			}
+			if ooxIsContinuedTableCaption(ln.text) {
+				continue
+			}
+			lines = append(lines, ln)
+		}
 		if len(ep.tables) == 0 && len(lines) == 0 && len(ep.images) == 0 && len(wb.Sheets) > 0 {
 			continue
 		}
@@ -14004,7 +17013,10 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 					if bi > 0 {
 						activeRow++
 					}
-					skipHdr := bi == 0 && blk.table.repeatedHeader
+					skipHdr := 0
+					if bi == 0 {
+						skipHdr = blk.table.repeatedHeaderRows
+					}
 					activeRow = ooxWriteTableToSheet(activeSheet, blk.table, activeRow, skipHdr, &activeAnchors)
 				} else {
 					if activeRow > 0 {
@@ -14014,13 +17026,14 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 				}
 			}
 			ooxWriteImagesToSheet(activeSheet, ep, activeRow, activeMinX, activeAnchors[prevAnchorLen:])
-			finalizeSheetSetup(activeSheet, ep, activeHeaderRow)
+			finalizeSheetSetup(activeSheet, ep, activeHeaderRow, activeHeaderCount)
 			continue
 		}
 		sh := wb.AddSheet(fmt.Sprintf("第%d页", i+1))
 		row := 0
 		var anchors []ooxXLSXRowAnchor
 		headerRow := -1
+		headerCount := 1
 		hintCols := 0
 		minX := math.Inf(1)
 		for _, et := range ep.tables {
@@ -14044,19 +17057,31 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 			if blk.isTable {
 				if headerRow < 0 && len(blk.table.table.Rows) > 0 && blk.table.table.Rows[0].Header {
 					headerRow = row
+					headerCount = 0
+					for _, tr := range blk.table.table.Rows {
+						if tr.Header {
+							headerCount++
+						} else {
+							break
+						}
+					}
+					if headerCount < 1 {
+						headerCount = 1
+					}
 				}
-				row = ooxWriteTableToSheet(sh, blk.table, row, false, &anchors)
+				row = ooxWriteTableToSheet(sh, blk.table, row, 0, &anchors)
 			} else {
 				row = ooxWriteLinesToSheet(sh, blk.lines, row, ep.width, hintCols, &anchors)
 			}
 		}
 		ooxWriteImagesToSheet(sh, ep, row, minX, anchors)
-		finalizeSheetSetup(sh, ep, headerRow)
+		finalizeSheetSetup(sh, ep, headerRow, headerCount)
 		activeSheet = sh
 		activeRow = row
 		activeAnchors = anchors
 		activeMinX = minX
 		activeHeaderRow = headerRow
+		activeHeaderCount = headerCount
 	}
 	writeOpts := append(r.ooxWriteOptions(wb.Properties), options...)
 	_, err := wb.WriteTo(writer, writeOpts...)
