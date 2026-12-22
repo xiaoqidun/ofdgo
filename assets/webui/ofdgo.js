@@ -78,7 +78,7 @@ const CREDENTIAL_ERROR_CODES = new Set(["credentialsRequired", "invalidCredentia
 const SINGLE_FILE_EXPORT_FORMATS = new Set(["pdf", "txt", "xps", "oxps", "docx", "xlsx", "pptx"]);
 const OOX_EXPORT_FORMATS = new Set(["docx", "xlsx", "pptx"]);
 const STATUS = {
-	ready: "选择 OFD、PDF、XPS、DOCX、XLSX、PPTX 文件",
+	ready: "选择 OFD、PDF、XPS 文件",
 	opening: "正在打开文档",
 	engine: "正在准备引擎",
 	recovering: "正在恢复引擎",
