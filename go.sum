@@ -20,8 +20,8 @@ github.com/xiaoqidun/jxlgo v1.0.6 h1:HwZuEeCVuy8Jsw6fFEKPlrHuAvTblGF30tiidauX3xI
 github.com/xiaoqidun/jxlgo v1.0.6/go.mod h1:ZMkpI+LA/3W0mzpCMjiyqfXvM+IViSDLh9jsQYoMaGc=
 github.com/xiaoqidun/jxrgo v1.0.9 h1:GR1qu8pqWQkYXeNq3grXl3xSWZ80Js/SnnGEHsnSpmY=
 github.com/xiaoqidun/jxrgo v1.0.9/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
-github.com/xiaoqidun/ooxgo v0.0.0-20261223121011-6a9af31dbc2c h1:jolftGn8qxpz5vgjHnpIfAnnvdLKHYr/IC+tUofgn/Y=
-github.com/xiaoqidun/ooxgo v0.0.0-20261223121011-6a9af31dbc2c/go.mod h1:cVNtRyVylRkiwWCzzL+xOah85lyi/KxVJpJbbu/NAYg=
+github.com/xiaoqidun/ooxgo v0.0.0-20261223122728-43c0ef200fde h1:KsT/sYM220gmn9dhrPBFQlqIcYmwg4X9GTuxNMmFzUQ=
+github.com/xiaoqidun/ooxgo v0.0.0-20261223122728-43c0ef200fde/go.mod h1:cVNtRyVylRkiwWCzzL+xOah85lyi/KxVJpJbbu/NAYg=
 github.com/xiaoqidun/pdfgo v1.1.15 h1:BTFu/7T23eTiG8VnVkl57rhJcu+CZveT306BwmGHymk=
 github.com/xiaoqidun/pdfgo v1.1.15/go.mod h1:PXSOsluPi4a07z4LN2L/MX/NU2J/D47t3cZjYx46FiA=
 github.com/xiaoqidun/xpsgo v1.0.12 h1:834GaVMJSGxMmq6g3KWcipf1qnuU1tlb92n2QW2/hm4=
