@@ -1167,8 +1167,10 @@ function patchSVGContainer(oldParent, newParent) {
 				} else if (svgNodesFastEqual(match, next)) {
 					if (match !== cursor) oldParent.insertBefore(match, cursor);
 					else cursor = cursor.nextSibling;
+				} else if (match === cursor) {
+					cursor = cursor.nextSibling;
+					match.replaceWith(next);
 				} else {
-					if (match === cursor) cursor = cursor.nextSibling;
 					match.remove();
 					oldParent.insertBefore(next, cursor);
 				}
@@ -2496,8 +2498,8 @@ export function createPageView(context) {
 			pageView.resetPageLoading();
 			if (!keepCache) {
 				pageView.clearPageCaches(context.state);
-			} else {
-				if (!options?.keepDetached) context.state.detachedPages.clear();
+			} else if (!options?.keepDetached) {
+				context.state.detachedPages.clear();
 				clearDetachedThumbs(context.state);
 			}
 		},
@@ -4305,6 +4307,10 @@ export function createPageView(context) {
 			const state = context.state;
 			cancelChunkedSVGMount(state, index);
 			const surface = shellSurface(shell);
+			if (surface._rasterFrame) {
+				cancelAnimationFrame(surface._rasterFrame);
+				surface._rasterFrame = 0;
+			}
 			surface._rasterSeq = (surface._rasterSeq || 0) + 1;
 			const detached = !state.editing ? state.detachedPages.get(index) : null;
 			if (!options.upgrade && detached && detached.openSeq === openSeq && detached.page === page) {
@@ -4369,17 +4375,18 @@ export function createPageView(context) {
 			}
 			if (syncImages) svg._syncImages = true;
 			svg.classList.add("ofd-svg");
-			if ((options.patch || options.upgrade) && shell.classList.contains("rendered") && pageView.displayMode() === "raster") {
+			if ((options.patch || options.upgrade || page.raster) && shell.classList.contains("rendered") && pageView.displayMode() === "raster") {
 				const existingRaster = surface.querySelector(":scope > .ofd-svg");
 				if (existingRaster) {
 					const applyRaster = () => {
+						surface._rasterFrame = 0;
 						if (openSeq !== context.state.openSeq || !shell.isConnected) return;
 						const cur = surface.querySelector(":scope > .ofd-svg");
 						if (cur) cur.replaceWith(svg);
 						else surface.prepend(svg);
 						surface._page = page;
 						clearFlowPageError(shell, index);
-						if (options.patch) {
+						if (options.patch || !options.upgrade) {
 							const existingText = surface.querySelector(":scope > .text-layer");
 							if (existingText && (!page.textHash || surface.dataset.textHash !== page.textHash)) {
 								existingText.remove();
@@ -4415,7 +4422,11 @@ export function createPageView(context) {
 						const pre = new Image();
 						pre.src = href;
 						pre.decode().catch(() => {}).then(() => {
-							if (surface._rasterSeq === seq) applyRaster();
+							if (surface._rasterSeq !== seq || openSeq !== context.state.openSeq || !shell.isConnected) return;
+							if (surface._rasterFrame) cancelAnimationFrame(surface._rasterFrame);
+							surface._rasterFrame = requestAnimationFrame(() => {
+								if (surface._rasterSeq === seq) applyRaster();
+							});
 						});
 					} else {
 						applyRaster();
@@ -4600,7 +4611,7 @@ export function createPageView(context) {
 			for (const idx of changedSet) {
 				const shell = pageView.pageShell(idx);
 				const shellBounds = shell?.classList.contains("rendered") ? shell.getBoundingClientRect() : null;
-				const intersectsViewport = Boolean(shellBounds && shellBounds.bottom > viewerRect.top && shellBounds.top < viewerRect.bottom);
+				const intersectsViewport = Boolean(shellBounds && shellBounds.bottom > viewerRect.top - 80 && shellBounds.top < viewerRect.bottom + 80);
 				const inView = Boolean(shell && (idx === targetPageIndex || idx === pairIdx || state.visiblePages.has(idx) || pageView.isPageInViewport(idx) || intersectsViewport));
 				if (inView) visible.push(idx);
 				else offscreen.push({ idx, shell });
@@ -4633,8 +4644,20 @@ export function createPageView(context) {
 				if (visible.length) {
 					const loaded = await Promise.all(visible.map(idx => pageView.loadPageData(idx, { openSeq, priority: 0, refresh: true }).then(page => [idx, page])));
 					if (openSeq !== state.openSeq) return;
-					for (const [idx, page] of loaded) {
-						if (page) pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+					if (loaded.length > 1) {
+						await new Promise(resolve => requestAnimationFrame(() => {
+							if (openSeq === state.openSeq) {
+								for (const [idx, page] of loaded) {
+									if (page) pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+								}
+							}
+							resolve();
+						}));
+						if (openSeq !== state.openSeq) return;
+					} else {
+						for (const [idx, page] of loaded) {
+							if (page) pageView.mountPageSVG(idx, page, openSeq, null, { patch: true });
+						}
 					}
 				}
 				if (!skipScroll && targetPageIndex >= 0 && !visible.includes(targetPageIndex)) {
@@ -6121,9 +6144,10 @@ export function createPageView(context) {
 			return true;
 		},
 
-		detachThumbnailSVG(container, index) {
+		detachThumbnailSVG(container, index, targetState = context.state) {
 			if (!container) return;
-			const state = context.state;
+			const state = targetState;
+			if (!state) return;
 			const renderKey = container.dataset.renderKey;
 			const svg = thumbSVGNode(container);
 			if (renderKey && svg && pageView.thumbnailsVisible() && (state.pageCache.has(index) || state.thumbCache.has(index))) {
@@ -7773,7 +7797,16 @@ export function createPageView(context) {
 		},
 
 		stashVisiblePagesForTabSwitch(targetState = context.state) {
-			if (!targetState || targetState.editing || !targetState.pageWindow?.nodes.size) return;
+			if (!targetState) return;
+			if (targetState.thumbnailWindow?.nodes.size) {
+				for (const [index, button] of targetState.thumbnailWindow.nodes) {
+					const thumb = thumbPaper(button);
+					if (thumb?.dataset.renderKey || thumbSVGNode(thumb)) {
+						pageView.detachThumbnailSVG(thumb, index, targetState);
+					}
+				}
+			}
+			if (targetState.editing || !targetState.pageWindow?.nodes.size) return;
 			const rt = getRuntimeState(targetState);
 			const keepIndices = new Set();
 			const start = pageView.pageGroupStart(targetState.pageIndex);
@@ -7815,9 +7848,18 @@ export function createPageView(context) {
 		},
 
 		syncDetachedPagesOpenSeq(targetState, openSeq) {
-			if (!targetState?.detachedPages?.size) return;
-			for (const entry of targetState.detachedPages.values()) {
-				if (entry) entry.openSeq = openSeq;
+			if (!targetState) return;
+			if (targetState.detachedPages?.size) {
+				for (const entry of targetState.detachedPages.values()) {
+					if (entry) entry.openSeq = openSeq;
+				}
+			}
+			const detachedThumbs = stateDetachedThumbs.get(targetState);
+			if (detachedThumbs?.size) {
+				const revision = targetState.editorInfo?.revision ?? 0;
+				for (const [index, entry] of detachedThumbs) {
+					if (entry) entry.renderKey = `${openSeq}:${revision}:${index}`;
+				}
 			}
 		},
 

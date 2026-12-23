@@ -618,11 +618,14 @@ type pageTextRun struct {
 
 // exportOptions 保存单次导出解析出的扩展编码参数与输出口令配置
 type exportOptions struct {
-	jpegQuality    int
-	maxSide        int
-	outputPassword []byte
-	sourcePassword []byte
-	keepPassword   bool
+	jpegQuality       int
+	maxSide           int
+	fallbackRasterDPI float64
+	ooxExport         ofdgo.OOXExportOptions
+	hasOOXExport      bool
+	outputPassword    []byte
+	sourcePassword    []byte
+	keepPassword      bool
 }
 
 // pageBoxInfo 按页索引缓存真实区域，valid区分未读取与零值区域
@@ -2057,6 +2060,105 @@ func svgPathMergeFromJS(value platformValue) (ofdgo.SVGPathMergeOptions, error) 
 		opts.MaxBytes = v.Int()
 	}
 	return opts, nil
+}
+
+// ooxLayoutModeFromJS 解析Office导出版式模式字符串或枚举值
+// 入参: value 平台参数值
+// 返回: ofdgo.OOXLayoutMode 版式模式, error 参数错误
+func ooxLayoutModeFromJS(value platformValue) (ofdgo.OOXLayoutMode, error) {
+	switch value.Type() {
+	case platformTypeString:
+		switch strings.ToLower(strings.TrimSpace(value.String())) {
+		case "", "auto":
+			return ofdgo.OOXLayoutAuto, nil
+		case "flow":
+			return ofdgo.OOXLayoutFlow, nil
+		case "exact":
+			return ofdgo.OOXLayoutExact, nil
+		default:
+			return ofdgo.OOXLayoutAuto, fmt.Errorf("invalid ooxLayout %q", value.String())
+		}
+	case platformTypeNumber:
+		f := value.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < float64(ofdgo.OOXLayoutAuto) || f > float64(ofdgo.OOXLayoutExact) {
+			return ofdgo.OOXLayoutAuto, fmt.Errorf("invalid ooxLayout %v", f)
+		}
+		return ofdgo.OOXLayoutMode(int(f)), nil
+	default:
+		return ofdgo.OOXLayoutAuto, fmt.Errorf("invalid ooxLayout option")
+	}
+}
+
+// ooxExportFromJS 从扁平选项或ooxExport对象中解析Office导出选项
+// 入参: value 平台参数对象
+// 返回: ofdgo.OOXExportOptions Office导出选项, bool 是否包含显式配置, error 参数错误
+func ooxExportFromJS(value platformValue) (ofdgo.OOXExportOptions, bool, error) {
+	var opts ofdgo.OOXExportOptions
+	if isNilValue(value) || value.Type() != platformTypeObject {
+		return opts, false, nil
+	}
+	has := false
+	parseObj := func(obj platformValue) error {
+		if v := obj.Get("layoutMode"); !isNilValue(v) {
+			mode, err := ooxLayoutModeFromJS(v)
+			if err != nil {
+				return err
+			}
+			opts.LayoutMode = mode
+			has = true
+		}
+		if v := obj.Get("ooxLayout"); !isNilValue(v) {
+			mode, err := ooxLayoutModeFromJS(v)
+			if err != nil {
+				return err
+			}
+			opts.LayoutMode = mode
+			has = true
+		}
+		if v := obj.Get("embedFonts"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxEmbedFonts option")
+			}
+			opts.EmbedFonts = v.Bool()
+			has = true
+		}
+		if v := obj.Get("preserveVectors"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxPreserveVectors option")
+			}
+			b := v.Bool()
+			opts.PreserveVectors = &b
+			has = true
+		}
+		return nil
+	}
+	if nested := value.Get("ooxExport"); !isNilValue(nested) {
+		if nested.Type() != platformTypeObject {
+			return opts, false, fmt.Errorf("invalid ooxExport option")
+		}
+		if err := parseObj(nested); err != nil {
+			return opts, false, err
+		}
+	}
+	if err := parseObj(value); err != nil {
+		return opts, false, err
+	}
+	if v := value.Get("ooxEmbedFonts"); !isNilValue(v) {
+		if v.Type() != platformTypeBoolean {
+			return opts, false, fmt.Errorf("invalid ooxEmbedFonts option")
+		}
+		opts.EmbedFonts = v.Bool()
+		has = true
+	}
+	if v := value.Get("ooxPreserveVectors"); !isNilValue(v) {
+		if v.Type() != platformTypeBoolean {
+			return opts, false, fmt.Errorf("invalid ooxPreserveVectors option")
+		}
+		b := v.Bool()
+		opts.PreserveVectors = &b
+		has = true
+	}
+	return opts, has, nil
 }
 
 // graphicObjectID 提取图形对象标识，载荷为空时返回false
@@ -4031,15 +4133,15 @@ func (s *session) svgFontLookup(name string) []byte {
 }
 
 // exportPage 导出单页，复用渲染器指针并在结束后恢复临时DPI
-// 入参: index 页面索引, value 导出格式, dpi 图片DPI, opts 扩展导出选项, writer 输出流
+// 入参: index 页面索引, value 导出格式, dpi 图片DPI, opts 扩展导出选项, runtime 共享运行时, writer 输出流
 // 返回: ofdgo.OutputFormat 导出格式, error 错误信息
-func (s *session) exportPage(index int, value string, dpi float64, opts exportOptions, writer io.Writer) (ofdgo.OutputFormat, error) {
+func (s *session) exportPage(index int, value string, dpi float64, opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer) (ofdgo.OutputFormat, error) {
 	format, ok := exportFormat(value)
 	if !ok {
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
 	if isOOXFormat(format.Value) {
-		return format, s.exportOOX(format.Value, opts, writer, index)
+		return format, s.exportOOX(format.Value, opts, runtime, writer, index)
 	}
 	page, err := s.pageContent(index)
 	if err != nil {
@@ -4110,7 +4212,7 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 		return format, s.exportXPS(format.Value, runtime, writer, indices...)
 	}
 	if isOOXFormat(format.Value) {
-		return format, s.exportOOX(format.Value, opts, writer, indices...)
+		return format, s.exportOOX(format.Value, opts, runtime, writer, indices...)
 	}
 	renderer := s.Renderer
 	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") && dpi != renderer.DPI() {
@@ -4135,7 +4237,7 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	return ofdgo.OutputFormat{Value: "zip", Label: "ZIP", Extension: "zip", MIME: "application/zip"}, err
 }
 
-// exportPDF 导出文档为PDF，支持输出加密口令与源口令透传
+// exportPDF 导出文档或选定页面为PDF，未编辑PDF源直通原生重写通道并支持输出加密口令与源口令透传
 // 入参: opts 扩展导出选项, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
 func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
@@ -4143,12 +4245,16 @@ func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer i
 		return fmt.Errorf("ofd document is not opened")
 	}
 	ctx := s.outputContext()
-	if s.sourceInput != nil && s.sourceFormat == "pdf" && s.editor == nil && len(indices) == 0 && s.Renderer.RenderAnnotations() {
+	if s.sourceInput != nil && s.sourceFormat == "pdf" && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		totalPages := len(s.doc.Pages.Page)
+		if len(indices) > 0 {
+			totalPages = len(indices)
+		}
 		if s.Renderer.OnExportProgress != nil {
-			if err := s.Renderer.OnExportProgress(0, len(s.doc.Pages.Page)); err != nil {
+			if err := s.Renderer.OnExportProgress(0, totalPages); err != nil {
 				return err
 			}
 		}
@@ -4161,6 +4267,9 @@ func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer i
 			OutputPassword: opts.outputPassword,
 			KeepPassword:   opts.keepPassword,
 		}
+		if len(indices) > 0 {
+			convertOpts.Pages = slices.Clone(indices)
+		}
 		if len(opts.sourcePassword) > 0 {
 			srcPwd := slices.Clone(opts.sourcePassword)
 			defer clear(srcPwd)
@@ -4169,7 +4278,7 @@ func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer i
 		}
 		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, convertOpts)
 		if err == nil && s.Renderer.OnExportProgress != nil {
-			err = s.Renderer.OnExportProgress(len(s.doc.Pages.Page), len(s.doc.Pages.Page))
+			err = s.Renderer.OnExportProgress(totalPages, totalPages)
 		}
 		if err == nil {
 			err = ctx.Err()
@@ -4226,18 +4335,103 @@ func (s *session) exportXPS(formatValue string, runtime *ofdgo.Runtime, writer i
 	return s.Renderer.RenderToMultiPageXPSContext(ctx, writer, indices...)
 }
 
-// exportOOX 导出文档或指定页面为DOCX、XLSX或PPTX，支持输出加密口令
-// 入参: formatValue 目标格式（docx、xlsx或pptx）, opts 扩展导出选项, writer 输出流, indices 零基页面索引，省略则全部
+// exportOOX 导出文档或指定页面为DOCX、XLSX或PPTX，未编辑外部源直连转换通道以启用全链路压缩与Office导出选项
+// 入参: formatValue 目标格式（docx、xlsx或pptx）, opts 扩展导出选项, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportOOX(formatValue string, opts exportOptions, writer io.Writer, indices ...int) error {
+func (s *session) exportOOX(formatValue string, opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
+	}
+	ctx := s.outputContext()
+	prevCompression := s.Renderer.Compression()
+	prevOOX := s.Renderer.OOXExport()
+	defer func() {
+		s.Renderer.SetCompression(prevCompression)
+		s.Renderer.SetOOXExport(prevOOX)
+	}()
+	ooxExport := prevOOX
+	if opts.hasOOXExport {
+		ooxExport = opts.ooxExport
+	}
+	compression := prevCompression
+	if s.sourceInput != nil && s.sourceFormat != "" && s.sourceFormat != ofdgo.FormatOFD && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		totalPages := len(s.doc.Pages.Page)
+		if len(indices) > 0 {
+			totalPages = len(indices)
+		}
+		if s.Renderer.OnExportProgress != nil {
+			if err := s.Renderer.OnExportProgress(0, totalPages); err != nil {
+				return err
+			}
+		}
+		dirs, sources := s.Renderer.FontSources()
+		rendererOpts := make([]ofdgo.RendererOption, 0, 5)
+		if len(dirs) > 0 {
+			rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
+		}
+		if len(sources) > 0 {
+			rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
+		}
+		rendererOpts = append(rendererOpts, ofdgo.WithOOXExport(ooxExport))
+		if s.Renderer.TransparentBackground() {
+			rendererOpts = append(rendererOpts, ofdgo.WithTransparentBackground(true))
+		}
+		backends := s.Renderer.Backends()
+		convertOpts := ofdgo.ConvertOptions{
+			Runtime:           runtime,
+			InputFormat:       s.sourceFormat,
+			OutputFormat:      formatValue,
+			Compression:       compression,
+			OOXExport:         ooxExport,
+			Compatibility:     s.Renderer.Compatibility(),
+			FallbackRasterDPI: opts.fallbackRasterDPI,
+			OutputPassword:    opts.outputPassword,
+			KeepPassword:      opts.keepPassword,
+			Backends:          &backends,
+			RendererOptions:   rendererOpts,
+		}
+		if len(indices) > 0 {
+			convertOpts.Pages = slices.Clone(indices)
+		}
+		if (s.sourceFormat == ofdgo.FormatXPS || s.sourceFormat == ofdgo.FormatOXPS) && s.Reader.DocumentCount() > 1 {
+			convertOpts.DocumentIndex = s.Reader.DocumentIndex()
+			convertOpts.ExtractDocument = true
+		}
+		if len(opts.sourcePassword) > 0 {
+			srcPwd := slices.Clone(opts.sourcePassword)
+			defer clear(srcPwd)
+			convertOpts.Credentials = &ofdgo.Credentials{Password: srcPwd}
+			convertOpts.PasswordUTF8 = true
+		}
+		if s.Renderer.OnExportProgress != nil {
+			onProgress := s.Renderer.OnExportProgress
+			convertOpts.OnProgress = func(progress ofdgo.ConvertProgress) error {
+				if progress.Stage == "export" && progress.Total > 0 {
+					return onProgress(progress.Completed, progress.Total)
+				}
+				return ctx.Err()
+			}
+		}
+		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, convertOpts)
+		if err == nil && s.Renderer.OnExportProgress != nil {
+			err = s.Renderer.OnExportProgress(totalPages, totalPages)
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		return err
+	}
+	s.Renderer.SetCompression(compression)
+	if opts.hasOOXExport {
+		s.Renderer.SetOOXExport(ooxExport)
 	}
 	if len(opts.outputPassword) > 0 {
 		s.Renderer.SetOutputPassword(opts.outputPassword)
 		defer s.Renderer.SetOutputPassword(nil)
 	}
-	ctx := s.outputContext()
 	switch formatValue {
 	case ofdgo.FormatDOCX:
 		return s.Renderer.RenderToMultiPageDOCXContext(ctx, writer, indices...)
@@ -7968,6 +8162,12 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	if value := settings.Get("fallbackRasterDPI"); value.Type() == platformTypeNumber {
 		options.FallbackRasterDPI = value.Float()
 	}
+	if ooxExport, hasOOX, err := ooxExportFromJS(settings); err != nil {
+		return nil, err
+	} else if hasOOX {
+		options.OOXExport = ooxExport
+		options.RendererOptions = append(options.RendererOptions, ofdgo.WithOOXExport(ooxExport))
+	}
 	if value := settings.Get("skipUnchanged"); value.Type() == platformTypeBoolean {
 		options.SkipUnchanged = value.Bool()
 	}
@@ -10877,7 +11077,7 @@ func (e *businessEngine) exportPage(args []platformValue) (any, error) {
 	}
 	defer cleanup()
 	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex], ctx: exportSess.outputContext()}, 1<<20)
-	format, err := exportSess.exportPage(args[0].Int(), args[1].String(), args[2].Float(), opts, writer)
+	format, err := exportSess.exportPage(args[0].Int(), args[1].String(), args[2].Float(), opts, e.runtime, writer)
 	if err != nil {
 		return nil, err
 	}
@@ -10992,8 +11192,32 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 	var hasMerge bool
 	if hasOptions {
 		compression = current.Renderer.Compression()
-		if err := e.compressionFromJS(optionsArg, &compression); err != nil {
+		compArg := optionsArg
+		hasExplicitComp := false
+		if nested := optionsArg.Get("compression"); !isNilValue(nested) {
+			compArg = nested
+			hasExplicitComp = true
+		} else if !isNilValue(optionsArg.Get("mode")) {
+			hasExplicitComp = true
+		}
+		if hasExplicitComp {
+			compression = ofdgo.CompressionOptions{}
+		}
+		if err := e.compressionFromJS(compArg, &compression); err != nil {
 			return nil, 0, -1, exportOptions{}, nil, err
+		}
+		ooxExport, hasOOX, ooxErr := ooxExportFromJS(optionsArg)
+		if ooxErr != nil {
+			return nil, 0, -1, exportOptions{}, nil, ooxErr
+		}
+		opts.ooxExport = ooxExport
+		opts.hasOOXExport = hasOOX
+		if v := optionsArg.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
+			f := v.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+				return nil, 0, -1, exportOptions{}, nil, fmt.Errorf("invalid fallbackRasterDPI %v", f)
+			}
+			opts.fallbackRasterDPI = f
 		}
 		if v := optionsArg.Get("transparentBackground"); v.Type() == platformTypeBoolean {
 			transparent = v.Bool()
@@ -11043,10 +11267,14 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		return nil, 0, -1, exportOptions{}, nil, err
 	}
 	prevCompression := renderer.Compression()
+	prevOOXExport := renderer.OOXExport()
 	prevTransparent := renderer.TransparentBackground()
 	prevPathMerge := renderer.SVGPathMerge()
 	if hasOptions {
 		renderer.SetCompression(compression)
+		if opts.hasOOXExport {
+			renderer.SetOOXExport(opts.ooxExport)
+		}
 		if hasTransparent {
 			renderer.SetTransparentBackground(transparent)
 		}
@@ -11056,6 +11284,7 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 	}
 	restore := func() {
 		renderer.SetCompression(prevCompression)
+		renderer.SetOOXExport(prevOOXExport)
 		renderer.SetTransparentBackground(prevTransparent)
 		renderer.SetSVGPathMerge(prevPathMerge)
 	}
@@ -11067,17 +11296,20 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		cancelOp = operation.cancel
 	}
 	copied := &session{
-		Reader:       current.Reader,
-		Renderer:     renderer,
-		ctx:          ctx,
-		sourceInput:  current.sourceInput,
-		sourceFormat: current.sourceFormat,
-		fontFS:       current.fontFS,
-		doc:          current.doc,
-		pageCache:    current.pageCache,
-		pageMetaMu:   current.pageMetaMu,
-		boxCache:     current.boxCache,
-		editor:       current.editor,
+		Reader:          current.Reader,
+		Renderer:        renderer,
+		ctx:             ctx,
+		sourceInput:     current.sourceInput,
+		sourceFormat:    current.sourceFormat,
+		sourceFontNames: current.sourceFontNames,
+		fontFS:          current.fontFS,
+		sourceFontFS:    current.sourceFontFS,
+		doc:             current.doc,
+		pageCache:       current.pageCache,
+		pageMetaMu:      current.pageMetaMu,
+		boxCache:        current.boxCache,
+		editing:         current.editing,
+		editor:          current.editor,
 	}
 	outPwd := opts.outputPassword
 	srcPwd := opts.sourcePassword
@@ -12422,6 +12654,12 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 	if v := settings.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 		opts.FallbackRasterDPI = v.Float()
 	}
+	if ooxExport, hasOOX, err := ooxExportFromJS(settings); err != nil {
+		return opts, cleanup, err
+	} else if hasOOX {
+		opts.OOXExport = ooxExport
+		opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithOOXExport(ooxExport))
+	}
 	if v := settings.Get("credentials"); !isNilValue(v) {
 		credentials, err := e.credentialsFromJS(v)
 		if err != nil {
@@ -13246,10 +13484,27 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 	return successResult(map[string]any{"mime": "application/ofd", "label": "OFD"}), nil
 }
 
-// compressionFromJS 读取压缩配置并交给库层校验
+// compressionFromJS 读取压缩配置（支持对象或预设名称字符串）并交给库层校验
 // 入参: value 浏览器配置, options 目标配置
 // 返回: error 配置错误
 func (e *businessEngine) compressionFromJS(value platformValue, options *ofdgo.CompressionOptions) error {
+	if value.Type() == platformTypeString {
+		switch strings.ToLower(strings.TrimSpace(value.String())) {
+		case "", "unchanged":
+			*options = ofdgo.CompressionOptions{Mode: ofdgo.CompressionUnchanged}
+		case "lossless":
+			*options = ofdgo.CompressionOptions{Mode: ofdgo.CompressionLossless}
+		case "light":
+			*options = ofdgo.CompressionOptions{Mode: ofdgo.CompressionLossy, Level: ofdgo.CompressionLight}
+		case "medium":
+			*options = ofdgo.CompressionOptions{Mode: ofdgo.CompressionLossy, Level: ofdgo.CompressionMedium}
+		case "strong":
+			*options = ofdgo.CompressionOptions{Mode: ofdgo.CompressionLossy, Level: ofdgo.CompressionStrong}
+		default:
+			return fmt.Errorf("invalid compression preset %q", value.String())
+		}
+		return options.Validate()
+	}
 	if err := json.Unmarshal([]byte(platformJSON(value)), options); err != nil {
 		return err
 	}

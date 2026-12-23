@@ -32,6 +32,7 @@ import (
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -40,6 +41,7 @@ import (
 const (
 	pdfPhotoJPEGQuality     = 92
 	pdfPhotoMinPixels       = 65536
+	pdfJPEGMinPixels        = 1024
 	pdfMaxSafeImagePixels   = 32 << 20
 	pdfGuardTargetPixels    = 16 << 20
 	pdfExtremeDPIPixels     = 16 << 20
@@ -98,20 +100,22 @@ type pdfImageResource struct {
 	id    string
 }
 
-// pdfImageContentKey 区分128位编码指纹、字节长度、渲染意图、原生输出空间、模板填充色及有损采样尺寸
+// pdfImageContentKey 区分资源指纹、128位编码指纹、字节长度、渲染意图、原生输出空间、模板填充色及有损采样尺寸
 type pdfImageContentKey struct {
-	data    [16]byte
-	dataLen int
-	intent  pdfgo.Name
-	process pdfgo.Name
-	tint    color.NRGBA64
-	size    image.Point
+	resourceKey string
+	data        [16]byte
+	dataLen     int
+	intent      pdfgo.Name
+	process     pdfgo.Name
+	tint        color.NRGBA64
+	size        image.Point
 }
 
-// pdfImageContent 保存不依赖间接资源的图像描述及已注册编号
+// pdfImageContent 保存图像资源指纹或无间接依赖源图像及已注册编号
 type pdfImageContent struct {
-	source *pdfgo.Image
-	id     string
+	resourceKey string
+	source      *pdfgo.Image
+	id          string
 }
 
 // pdfSharedImageEntry 保存跨工作协程去重编码的单张图像结果及有界LRU状态
@@ -189,6 +193,176 @@ func newPDFSharedImageCacheWithRuntime(rt *Runtime) *pdfSharedImageCache {
 		}
 	}
 	return &pdfSharedImageCache{runtime: rt, limit: limit, entries: make(map[pdfImageKey][]*pdfSharedImageEntry)}
+}
+
+// pdfSoftMaskAllOpaque 快速检测8位及以下灰度软遮罩是否所有像素均为完全不透明，遇任意非不透明像素立即早停
+// 入参: ctx 取消Context, smask 分离提取的软遮罩图像
+// 返回: bool 是否全不透明, error 取消错误
+func pdfSoftMaskAllOpaque(ctx context.Context, smask *pdfgo.Image) (bool, error) {
+	if smask == nil || smask.ImageMask || smask.BitsPerComponent > 8 || smask.Width <= 0 || smask.Height <= 0 {
+		return false, ctx.Err()
+	}
+	if uint64(smask.Width)*uint64(smask.Height) > pdfMaxSafeImagePixels {
+		return false, ctx.Err()
+	}
+	decoded, err := smask.DecodeImageContext(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	b := decoded.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false, ctx.Err()
+	}
+	switch src := decoded.(type) {
+	case *image.Gray:
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := src.PixOffset(b.Min.X, b.Min.Y+y)
+			for _, v := range src.Pix[off : off+w] {
+				if v != 255 {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	case *image.NRGBA:
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := src.PixOffset(b.Min.X, b.Min.Y+y)
+			row := src.Pix[off : off+w*4]
+			for x := 0; x < len(row); x += 4 {
+				if row[x] != 255 {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	case *image.RGBA:
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := src.PixOffset(b.Min.X, b.Min.Y+y)
+			row := src.Pix[off : off+w*4]
+			for x := 0; x < len(row); x += 4 {
+				if row[x] != 255 {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	default:
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if (y-b.Min.Y)&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, _, _, _ := decoded.At(x, y).RGBA()
+				if r != 0xffff {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
+}
+
+// pdfDowncastNRGBA8 将16位非预乘图像精确四舍五入降为8位NRGBA，避免8位源图经色彩转换后膨胀为64bpp PNG或拖慢JPEG编码
+// 入参: ctx 取消Context, img 已解码图像
+// 返回: image.Image 8位图像或原图像, error 取消错误
+func pdfDowncastNRGBA8(ctx context.Context, img image.Image) (image.Image, error) {
+	src, ok := img.(*image.NRGBA64)
+	if !ok {
+		return img, ctx.Err()
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return img, ctx.Err()
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		sRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y):]
+		dRow := dst.Pix[y*dst.Stride:]
+		for x := range w {
+			si, di := x*8, x*4
+			r := uint32(sRow[si])<<8 | uint32(sRow[si+1])
+			g := uint32(sRow[si+2])<<8 | uint32(sRow[si+3])
+			bl := uint32(sRow[si+4])<<8 | uint32(sRow[si+5])
+			a := uint32(sRow[si+6])<<8 | uint32(sRow[si+7])
+			dRow[di] = uint8((r*255 + 32767) / 65535)
+			dRow[di+1] = uint8((g*255 + 32767) / 65535)
+			dRow[di+2] = uint8((bl*255 + 32767) / 65535)
+			dRow[di+3] = uint8((a*255 + 32767) / 65535)
+		}
+	}
+	return dst, nil
+}
+
+// pdfJPEGICCSpaceMatches 校验直通ICCBased JPEG的ICC配置头与源通道数匹配，防止畸形ICC触发OFD渲染失败
+// 入参: rawInfo 源图像原始编码信息
+// 返回: bool ICC配置是否可安全嵌入APP2并由OFD渲染器解析
+func pdfJPEGICCSpaceMatches(rawInfo pdfgo.ImageRawEncodingInfo) bool {
+	if rawInfo.ColorSpaceName != "ICCBased" {
+		return true
+	}
+	if len(rawInfo.ICCProfile) < 132 {
+		return false
+	}
+	tag := string(rawInfo.ICCProfile[16:20])
+	switch rawInfo.Colors {
+	case 1:
+		return tag == "GRAY"
+	case 3:
+		return tag == "RGB "
+	case 4:
+		return tag == "CMYK"
+	}
+	return false
+}
+
+// pdfJPXLosslessInfo 优先通过JPXFileContext无解码提取原生码流解析无损标记与最大位深，失败时回退pdfgo接口
+// 入参: ctx 取消Context, source 源图像
+// 返回: bool 是否无损, int 最大位深, error 取消或解析错误
+func pdfJPXLosslessInfo(ctx context.Context, source *pdfgo.Image) (bool, int, error) {
+	if rawJPX, err := source.JPXFileContext(ctx); err == nil && len(rawJPX) > 0 {
+		if info, ierr := baseimage.DecodeJ2KInfoContext(ctx, rawJPX, nil); ierr == nil && len(info.Components) > 0 {
+			maxDepth := 0
+			for _, comp := range info.Components {
+				if int(comp.Precision) > maxDepth {
+					maxDepth = int(comp.Precision)
+				}
+			}
+			return info.Reversible, maxDepth, ctx.Err()
+		}
+		if ctx.Err() != nil {
+			return false, 0, ctx.Err()
+		}
+	} else if ctx.Err() != nil {
+		return false, 0, ctx.Err()
+	}
+	return source.JPXLosslessContext(ctx)
 }
 
 // pdfImageLossyFilter 检查图像底层流末级滤镜是否为JPXDecode、JXLDecode或DCTDecode
@@ -722,8 +896,8 @@ func pdfWriteCMYKTIFFHeader(dst []byte, layout pdfCMYKTIFFLayout, samples, depth
 	copy(dst[int(layout.profileOffset):], profile)
 }
 
-// pdfEncodeCMYKTIFFFastPixels 使用gfxgo高速Deflate(level 3/1)与Tag 317=2水平差分无损压缩CMYK TIFF像素
-// 入参: ctx 取消Context, components 已解码四色分量, width 宽, height 高, profile ICC配置, eightBit 是否尝试8位不透明编码, flateLevel Deflate压缩等级
+// pdfEncodeCMYKTIFFFastPixels 使用gfxgo高速Deflate与Tag 317=2水平差分无损压缩8位CMYK/CMYKA或16位CMYKA TIFF像素
+// 入参: ctx 取消Context, components 已解码四色分量, width 宽, height 高, profile ICC配置, eightBit 是否尝试8位编码, flateLevel Deflate压缩等级
 // 返回: []byte 无损TIFF字节, bool 是否完成编码, error 错误信息
 func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, eightBit bool, flateLevel int) ([]byte, bool, error) {
 	samples, depth, pixelBytes := 5, 16, 10
@@ -738,8 +912,10 @@ func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageCom
 		}
 	}
 	hasPix16 := !hasCMYK8 && len(components.Pix) >= width*height*5
+	bounds := components.Rect
 	if eightBit && hasPix16 {
 		total := width * height
+		hasAlpha := false
 		for i := range total {
 			if i&4095 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -747,9 +923,49 @@ func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageCom
 				}
 			}
 			off := i * 5
-			if components.Pix[off+4] != 65535 || components.Pix[off]%257 != 0 || components.Pix[off+1]%257 != 0 || components.Pix[off+2]%257 != 0 || components.Pix[off+3]%257 != 0 {
+			if components.Pix[off]%257 != 0 || components.Pix[off+1]%257 != 0 || components.Pix[off+2]%257 != 0 || components.Pix[off+3]%257 != 0 || components.Pix[off+4]%257 != 0 {
 				return nil, false, nil
 			}
+			if components.Pix[off+4] != 65535 {
+				hasAlpha = true
+			}
+		}
+		if hasAlpha {
+			samples, depth, pixelBytes = 5, 8, 5
+		}
+	} else if eightBit && !hasCMYK8 {
+		hasAlpha := false
+		for y := range height {
+			for x := range width {
+				if x&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+				}
+				values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
+				if !finite(alpha) || alpha < 0 || alpha > 1 {
+					return nil, false, fmt.Errorf("invalid CMYK TIFF component")
+				}
+				aw := uint16(alpha*65535 + 0.5)
+				if aw%257 != 0 {
+					return nil, false, nil
+				}
+				if aw != 65535 {
+					hasAlpha = true
+				}
+				for ch := range 4 {
+					v := values[ch]
+					if !finite(v) || v < 0 || v > 1 {
+						return nil, false, fmt.Errorf("invalid CMYK TIFF component")
+					}
+					if uint16(v*65535+0.5)%257 != 0 {
+						return nil, false, nil
+					}
+				}
+			}
+		}
+		if hasAlpha {
+			samples, depth, pixelBytes = 5, 8, 5
 		}
 	}
 	rowBytes := width * pixelBytes
@@ -788,7 +1004,7 @@ func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageCom
 	var rowRaw8 []byte
 	var rowRaw16 []uint16
 	if !hasCMYK8 && eightBit {
-		rowRaw8 = make([]byte, width*4)
+		rowRaw8 = make([]byte, width*samples)
 	}
 	if !eightBit && !hasPix16 {
 		rowRaw16 = make([]uint16, width*5)
@@ -796,7 +1012,6 @@ func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageCom
 	fw := gfxgo.AcquireFlateWriter(buf, flateLevel)
 	defer gfxgo.ReleaseFlateWriter(fw)
 	adler := adler32.New()
-	bounds := components.Rect
 	zlibHdr := [2]byte{0x78, 0x01}
 	if flateLevel >= 5 {
 		zlibHdr[1] = 0x9c
@@ -827,16 +1042,27 @@ func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageCom
 				}
 			} else if eightBit && hasPix16 {
 				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
-				for x := range width {
-					srcOff, dstOff := x*5, x*4
-					rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
-					rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
-					rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
-					rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
+				if samples == 5 {
+					for x := range width {
+						srcOff, dstOff := x*5, x*5
+						rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
+						rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
+						rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
+						rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
+						rowRaw8[dstOff+4] = byte(pixRow[srcOff+4] >> 8)
+					}
+				} else {
+					for x := range width {
+						srcOff, dstOff := x*5, x*4
+						rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
+						rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
+						rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
+						rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
+					}
 				}
-				copy(row[:4], rowRaw8[:4])
-				for i := 4; i < rowBytes; i++ {
-					row[i] = rowRaw8[i] - rowRaw8[i-4]
+				copy(row[:samples], rowRaw8[:samples])
+				for i := samples; i < rowBytes; i++ {
+					row[i] = rowRaw8[i] - rowRaw8[i-samples]
 				}
 			} else if !eightBit && hasPix16 {
 				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
@@ -855,32 +1081,17 @@ func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageCom
 						}
 					}
 					values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
-					if !finite(alpha) || alpha < 0 || alpha > 1 {
-						_ = fw.Close()
-						return nil, false, fmt.Errorf("invalid CMYK TIFF component")
-					}
-					if uint16(alpha*65535+0.5) != 65535 {
-						_ = fw.Close()
-						return nil, false, nil
-					}
-					dstOff := x * 4
+					dstOff := x * samples
 					for ch := range 4 {
-						v := values[ch]
-						if !finite(v) || v < 0 || v > 1 {
-							_ = fw.Close()
-							return nil, false, fmt.Errorf("invalid CMYK TIFF component")
-						}
-						word := uint16(v*65535 + 0.5)
-						if word%257 != 0 {
-							_ = fw.Close()
-							return nil, false, nil
-						}
-						rowRaw8[dstOff+ch] = byte(word >> 8)
+						rowRaw8[dstOff+ch] = byte(uint16(values[ch]*65535+0.5) >> 8)
+					}
+					if samples == 5 {
+						rowRaw8[dstOff+4] = byte(uint16(alpha*65535+0.5) >> 8)
 					}
 				}
-				copy(row[:4], rowRaw8[:4])
-				for i := 4; i < rowBytes; i++ {
-					row[i] = rowRaw8[i] - rowRaw8[i-4]
+				copy(row[:samples], rowRaw8[:samples])
+				for i := samples; i < rowBytes; i++ {
+					row[i] = rowRaw8[i] - rowRaw8[i-samples]
 				}
 			} else {
 				for x := range width {
@@ -975,8 +1186,8 @@ func pdfEncodeCMYKTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.
 	}
 	profile := components.Space.ICCProfile(source.Intent)
 	flateLevel := 1
-	if !fastPreview && reader == nil {
-		flateLevel = 3
+	if !fastPreview {
+		flateLevel = 5
 	}
 	if source.BitsPerComponent <= 8 && pdfIsDefaultCMYKDecode(reader, source.Decode) {
 		data, ok, err := pdfEncodeCMYKTIFFFastPixels(ctx, components, width, height, profile, true, flateLevel)
@@ -1545,11 +1756,14 @@ func (e *Editor) markOptimizedImageHash(checksum [32]byte, options CompressionOp
 	e.optimizedImages[checksum] = options
 }
 
-// matches 核对完整编码与有效图像属性，不以摘要相同代替内容相同
-// 入参: source 待复用图像
+// matches 优先比对完整资源指纹，否则核对完整编码与有效图像属性，确保去重零误撞
+// 入参: source 待复用图像, resourceKey 当前源图像资源指纹
 // 返回: bool 是否可使用同一图像资源
-func (c pdfImageContent) matches(source *pdfgo.Image) bool {
-	return pdfSameImage(c.source, source)
+func (c pdfImageContent) matches(source *pdfgo.Image, resourceKey string) bool {
+	if c.resourceKey != "" && resourceKey != "" {
+		return c.resourceKey == resourceKey
+	}
+	return c.source != nil && pdfSameImage(c.source, source)
 }
 
 // pngCompressionLevel 返回当前PDF导入档位使用的无损PNG压缩等级
@@ -1665,7 +1879,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			if p.imageContents == nil {
 				p.imageContents = newRenderCache[pdfImageContentKey, pdfImageContent](p.runtime, 8<<20)
 			}
-			if cached, found := p.imageContents.get(contentKey); found && cached.matches(source) {
+			if cached, found := p.imageContents.get(contentKey); found && cached.matches(source, contentKey.resourceKey) {
 				id = cached.id
 			}
 		}
@@ -1699,49 +1913,95 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			preferJPEG := false
 			workers := max(1, p.imageWorkers)
 			pngLevel := p.pngCompressionLevel()
-			if key.process != "" {
-				decoded, encodeErr = p.imageProcess(source, key.process)
-				if encodeErr == nil && key.size != (image.Point{}) {
-					decoded, encodeErr = pdfgo.ResizeImage(p.ctx, decoded, key.size)
+			effectiveSource := source
+			effectiveSize := key.size
+			rawInfo, rawErr := source.RawEncodingInfo(p.ctx)
+			if rawErr != nil {
+				if p.ctx.Err() != nil {
+					encodeErr = p.ctx.Err()
 				}
-			} else {
-				if !guarded {
-					data, encodeErr = source.JBIG2FileContext(p.ctx)
-					if encodeErr == nil && len(data) == 0 {
-						data, encodeErr = source.JPEGFileContext(p.ctx)
+				rawInfo = pdfgo.ImageRawEncodingInfo{}
+			}
+			hasRealSMask := false
+			smaskMaxBits := 0
+			if encodeErr == nil && !source.ImageMask && source.SoftMask != nil && source.Mask == nil {
+				smask, _, smErr := source.SoftMaskImageContext(p.ctx)
+				if smErr != nil {
+					if p.ctx.Err() != nil {
+						encodeErr = p.ctx.Err()
 					}
-					if encodeErr == nil && len(data) == 0 && !source.ImageMask && p.compression.Mode != CompressionLossy {
+				} else if smask != nil {
+					opaqueSM, opErr := pdfSoftMaskAllOpaque(p.ctx, smask)
+					if opErr != nil {
+						encodeErr = opErr
+					} else if opaqueSM {
+						stripped := *source
+						stripped.SoftMask = nil
+						effectiveSource = &stripped
+						if effectiveSize != (image.Point{}) && effectiveSize.X >= effectiveSource.Width && effectiveSize.Y >= effectiveSource.Height {
+							effectiveSize = image.Point{}
+						}
+					} else {
+						hasRealSMask = true
+						smaskMaxBits = smask.BitsPerComponent
+					}
+				}
+			}
+			isCMYKOrICC4 := rawInfo.ColorSpaceName == "DeviceCMYK" || rawInfo.ColorSpaceName == "ICCBased" && rawInfo.Colors == 4
+			pdfOpts := p.compression.pdfOptions()
+			pdfOpts.SourceJPEG = rawInfo.IsJPEG
+			if encodeErr == nil && key.process != "" {
+				decoded, encodeErr = p.imageProcess(effectiveSource, key.process)
+				if encodeErr == nil && effectiveSize != (image.Point{}) {
+					decoded, encodeErr = pdfgo.ResizeImage(p.ctx, decoded, effectiveSize)
+				}
+			} else if encodeErr == nil {
+				if !guarded {
+					data, encodeErr = effectiveSource.JBIG2FileContext(p.ctx)
+					if encodeErr == nil && len(data) == 0 {
+						allowICCJPEG := rawErr == nil && pdfJPEGICCSpaceMatches(rawInfo)
+						data, encodeErr = effectiveSource.JPEGFileWithOptions(p.ctx, pdfgo.JPEGFileOptions{
+							AllowICCBased: allowICCJPEG,
+							EmbedICC:      true,
+						})
+					}
+					if encodeErr == nil && len(data) == 0 && !effectiveSource.ImageMask && p.compression.Mode != CompressionLossy {
 						var hit bool
-						data, format, size, decoded, hit, encodeErr = tryDirectBinaryJBIG2(p.ctx, source, workers, pngLevel)
+						data, format, size, decoded, hit, encodeErr = tryDirectBinaryJBIG2(p.ctx, effectiveSource, workers, pngLevel)
 						if encodeErr == nil && hit {
 							prepared = true
 						}
 					}
-					if encodeErr == nil && len(data) == 0 && !source.ImageMask && p.compression.Mode != CompressionLossy {
-						data, encodeErr = pdfEncodeCMYKTIFF(p.ctx, p.reader, source, p.sharedImages, allowRefKey, p.fastPreview)
+					allowCMYKTIFF := !rawInfo.IsJPEG
+					if encodeErr == nil && len(data) == 0 && !effectiveSource.ImageMask && p.compression.Mode != CompressionLossy && allowCMYKTIFF {
+						data, encodeErr = pdfEncodeCMYKTIFF(p.ctx, p.reader, effectiveSource, p.sharedImages, allowRefKey, p.fastPreview)
 						if encodeErr == nil && len(data) != 0 {
-							format, size, prepared, decoded = "tiff", image.Pt(source.Width, source.Height), true, nil
+							format, size, prepared, decoded = "tiff", image.Pt(effectiveSource.Width, effectiveSource.Height), true, nil
 						}
 					}
 				}
 				if encodeErr == nil && len(data) == 0 {
-					preferJPEG, encodeErr = p.preferLossyPhotoJPEG(source, key.process)
+					preferJPEG, encodeErr = p.preferLossyPhotoJPEG(effectiveSource, rawInfo, key.process, hasRealSMask)
 				}
-				if encodeErr == nil && len(data) == 0 && (source.ImageMask || key.size != (image.Point{}) || p.compression.Mode == CompressionLossy || preferJPEG) {
+				need8BitCMYKSMask := hasRealSMask && rawInfo.IsJPEG && isCMYKOrICC4 && effectiveSource.BitsPerComponent <= 8 && smaskMaxBits <= 8
+				if encodeErr == nil && len(data) == 0 && (effectiveSource.ImageMask || effectiveSize != (image.Point{}) || p.compression.Mode == CompressionLossy || preferJPEG || need8BitCMYKSMask) {
 					if decoded != nil {
-						if key.size != (image.Point{}) && decoded.Bounds().Size() != key.size {
-							decoded, encodeErr = pdfgo.ResizeImage(p.ctx, decoded, key.size)
+						if effectiveSize != (image.Point{}) && decoded.Bounds().Size() != effectiveSize {
+							decoded, encodeErr = pdfgo.ResizeImage(p.ctx, decoded, effectiveSize)
 						}
 					} else {
-						decoded, encodeErr = source.DecodeImageSizeContext(p.ctx, key.size)
+						decoded, encodeErr = effectiveSource.DecodeImageSizeContext(p.ctx, effectiveSize)
+					}
+					if encodeErr == nil && decoded != nil && !effectiveSource.ImageMask && effectiveSource.BitsPerComponent <= 8 && (!hasRealSMask || smaskMaxBits <= 8) && (preferJPEG || need8BitCMYKSMask || p.compression.Mode == CompressionLossy) {
+						decoded, encodeErr = pdfDowncastNRGBA8(p.ctx, decoded)
 					}
 				}
 			}
-			if encodeErr == nil && source.ImageMask {
+			if encodeErr == nil && effectiveSource.ImageMask {
 				decoded = &codecpdf.StencilImage{Source: decoded, Fill: key.tint}
 			}
-			if encodeErr == nil && len(data) == 0 && decoded != nil && !source.ImageMask && p.compression.Mode == CompressionLossy {
-				data, encodeErr = pdfgo.EncodeImageResource(p.ctx, decoded, p.compression.pdfOptions())
+			if encodeErr == nil && len(data) == 0 && decoded != nil && !effectiveSource.ImageMask && p.compression.Mode == CompressionLossy {
+				data, encodeErr = pdfgo.EncodeImageResource(p.ctx, decoded, pdfOpts)
 				if encodeErr == nil {
 					optimized = true
 				} else if errors.Is(encodeErr, io.ErrShortBuffer) {
@@ -1778,7 +2038,12 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 						prepared = !stats.binary
 					}
 				} else {
-					encodeErr = source.EncodePNG(p.ctx, &encoded)
+					preserveICC := p.warning != nil || effectiveSource.Intent == "" || effectiveSource.Intent == "RelativeColorimetric"
+					encodeErr = effectiveSource.EncodePNGWithOptions(p.ctx, &encoded, pdfgo.PNGEncodeOptions{
+						CompressionLevel: pngLevel,
+						AllowTRNS:        true,
+						PreserveICC:      preserveICC,
+					})
 					if encodeErr == nil {
 						data = encoded.Bytes()
 						if pngSize, bitDepth, colorType, ok := pdfInspectPNGHeader(data); ok {
@@ -1790,9 +2055,9 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					}
 				}
 			}
-			if encodeErr == nil && !source.ImageMask && p.compression.Mode == CompressionLossy {
+			if encodeErr == nil && !effectiveSource.ImageMask && p.compression.Mode == CompressionLossy {
 				if !optimized {
-					data, encodeErr = pdfgo.OptimizeImageResource(p.ctx, data, p.compression.pdfOptions(), key.size)
+					data, encodeErr = pdfgo.OptimizeImageResource(p.ctx, data, pdfOpts, effectiveSize)
 					if encodeErr == nil {
 						optimized, prepared, format = true, false, ""
 					}
@@ -1841,7 +2106,11 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			p.editor.markOptimizedImage(id, p.compression)
 		}
 		if cacheable && !p.ephemeral {
-			p.imageContents.put(contentKey, pdfImageContent{source: source, id: id}, len(source.Stream.Data)+65536)
+			if contentKey.resourceKey != "" {
+				p.imageContents.put(contentKey, pdfImageContent{resourceKey: contentKey.resourceKey, id: id}, 512)
+			} else {
+				p.imageContents.put(contentKey, pdfImageContent{source: source, id: id}, len(source.Stream.Data)+65536)
+			}
 		}
 	}
 	if !streamCached {
@@ -1951,17 +2220,25 @@ func (p *pdfImporter) guardImageSize(effW, effH int, markMatrix pdfgo.Matrix) im
 }
 
 // preferLossyPhotoJPEG 判断默认导入模式下是否将原生不透明8位有损照片编码为高质量JPEG
-// 入参: source 源图像, process 原生过程色输出空间
+// 入参: source 源图像, rawInfo 原始编码信息, process 原生过程色输出空间, hasRealSMask 是否携带真实半透明软遮罩
 // 返回: bool 是否优先编码为高质量JPEG, error 取消错误
-func (p *pdfImporter) preferLossyPhotoJPEG(source *pdfgo.Image, process pdfgo.Name) (bool, error) {
-	if p.compression.Mode != CompressionUnchanged || process != "" || source == nil || source.ImageMask || source.Mask != nil || source.SoftMask != nil || source.BitsPerComponent != 8 {
+func (p *pdfImporter) preferLossyPhotoJPEG(source *pdfgo.Image, rawInfo pdfgo.ImageRawEncodingInfo, process pdfgo.Name, hasRealSMask bool) (bool, error) {
+	if p.compression.Mode != CompressionUnchanged || process != "" || source == nil || source.ImageMask || source.Mask != nil || hasRealSMask || source.SoftMask != nil || source.BitsPerComponent != 8 {
 		return false, nil
 	}
-	if int64(source.Width)*int64(source.Height) < pdfPhotoMinPixels {
-		return false, nil
+	jpx, jxl, dct := rawInfo.IsJPX, false, rawInfo.IsJPEG
+	if !jpx && !dct {
+		jpx, jxl, dct = pdfImageLossyFilter(p.reader, source)
 	}
-	jpx, jxl, dct := pdfImageLossyFilter(p.reader, source)
 	if !jpx && !jxl && !dct {
+		return false, nil
+	}
+	pixels := int64(source.Width) * int64(source.Height)
+	minPixels := int64(pdfPhotoMinPixels)
+	if dct {
+		minPixels = pdfJPEGMinPixels
+	}
+	if pixels < minPixels {
 		return false, nil
 	}
 	if family, err := source.ColorSpaceFamily(); err != nil || family == "Indexed" {
@@ -1971,7 +2248,7 @@ func (p *pdfImporter) preferLossyPhotoJPEG(source *pdfgo.Image, process pdfgo.Na
 		return false, nil
 	}
 	if jpx {
-		lossless, maxBitDepth, err := source.JPXLosslessContext(p.ctx)
+		lossless, maxBitDepth, err := pdfJPXLosslessInfo(p.ctx, source)
 		if err != nil {
 			if p.ctx.Err() != nil {
 				return false, p.ctx.Err()
@@ -1997,11 +2274,26 @@ func (p *pdfImporter) preferLossyPhotoJPEG(source *pdfgo.Image, process pdfgo.Na
 	return true, nil
 }
 
-// imageContentKey 对无间接依赖的小图像使用128位高速指纹生成内容键，超大图像仍沿用流缓存
+// imageContentKey 优先复用pdfgo稳定资源指纹，缺失时对无间接依赖小图像回退128位内容指纹
 // 入参: source 图像描述, key 流缓存键
 // 返回: pdfImageContentKey 内容键, bool 是否可复用, error 取消错误
 func (p *pdfImporter) imageContentKey(source *pdfgo.Image, key pdfImageKey) (pdfImageContentKey, bool, error) {
-	if source == nil || source.Stream == nil || len(source.Stream.Data) > 1<<20 {
+	if source == nil || source.Stream == nil {
+		return pdfImageContentKey{}, false, nil
+	}
+	if err := p.ctx.Err(); err != nil {
+		return pdfImageContentKey{}, false, err
+	}
+	if rk := source.ResourceKey(); rk != "" {
+		return pdfImageContentKey{
+			resourceKey: rk,
+			intent:      key.intent,
+			process:     key.process,
+			tint:        key.tint,
+			size:        key.size,
+		}, true, nil
+	}
+	if len(source.Stream.Data) > 1<<20 {
 		return pdfImageContentKey{}, false, nil
 	}
 	budget := pdfImageValueBudget{nodes: 256, bytes: 65536}

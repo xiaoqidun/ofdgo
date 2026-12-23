@@ -38,8 +38,13 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// pdfRecentTextWindowLimit 限制用于识别极微偏移模拟粗体或阴影叠加文本的滑动窗口容量
-const pdfRecentTextWindowLimit = 8
+// pdfRecentTextWindowLimit与文本解析保护阈值定义滑动窗口、OCR语义标签及字宽分组容差
+const (
+	pdfRecentTextWindowLimit         = 8
+	pdfOCRTextObjectName             = "PDF.OCR"
+	pdfSimpleFontScaleThreshold      = 0.08
+	pdfSimpleFontScaleGroupTolerance = 0.05
+)
 
 // pdfGSUBVertCache 按字体字节摘要有界缓存只读的OpenType竖排替换映射表
 var pdfGSUBVertCache = pdfBoundedTableCache[map[uint16]uint16]{limit: 512}
@@ -645,7 +650,7 @@ func pdfCompactTextRuns(object *TextObject, items []pdfTextGlyphItem) {
 		}
 		end := start + 1
 		if pdfItemFlat(first) {
-			for end < len(items) && math.Abs(items[end].y-first.y) <= 1e-9 && pdfItemFlat(items[end]) {
+			for end < len(items) && math.Abs(items[end].y-first.y) <= 1e-5 && pdfItemFlat(items[end]) {
 				end++
 			}
 		}
@@ -1771,7 +1776,7 @@ func pdfSimpleFontWidthScales(font *pdfgo.Font, glyphs []pdfgo.Glyph, metrics Fo
 			continue
 		}
 		ratio := glyph.Width / adv
-		if math.Abs(ratio-1) > 0.005 && ratio >= 0.05 && ratio <= 20 {
+		if math.Abs(ratio-1) > pdfSimpleFontScaleThreshold && ratio >= 0.05 && ratio <= 20 {
 			scales[i] = ratio
 			changed = true
 		}
@@ -2059,11 +2064,11 @@ func pdfRebaseTextClips(clips *Clips, newBox Box) *Clips {
 	return out
 }
 
-// pdfTextStylesMatch 校验两个TextObject在字体、字号、颜色、描边、不透明度及阅读方向上是否完全一致
+// pdfTextStylesMatch 校验两个TextObject在字体、字号、语义名称、颜色、描边、不透明度及阅读方向上是否完全一致
 // 入参: a 首文字对象, b 次文字对象
 // 返回: bool 是否满足同样式合并前提
 func pdfTextStylesMatch(a, b *TextObject) bool {
-	if a.Font == "" || a.Font != b.Font || a.Size <= 0 || math.Abs(a.Size-b.Size) > 1e-6 || a.Weight != b.Weight || a.Italic != b.Italic || math.Abs(a.HScale-b.HScale) > 1e-6 {
+	if a.Font == "" || a.Font != b.Font || a.Name != b.Name || a.Size <= 0 || math.Abs(a.Size-b.Size) > 1e-6 || a.Weight != b.Weight || a.Italic != b.Italic || math.Abs(a.HScale-b.HScale) > 1e-6 {
 		return false
 	}
 	if a.ReadDirection != 0 || b.ReadDirection != 0 || a.CharDirection != 0 || b.CharDirection != 0 || a.DrawParam != b.DrawParam {
@@ -2161,6 +2166,29 @@ func pdfInitMergedTextState(to *TextObject) (pdfMergedTextState, bool) {
 	}, true
 }
 
+// pdfIsKerningLeadRune 判断字符是否为西文常见宽字头或斜边悬垂字偶距引导字符
+// 入参: r Unicode码点
+// 返回: bool 是否为字偶距引导字符
+func pdfIsKerningLeadRune(r rune) bool {
+	switch r {
+	case 'W', 'T', 'V', 'Y', 'F', 'P', 'K', 'A', 'L', 'r', 'f':
+		return true
+	}
+	return false
+}
+
+// pdfIsKerningPair 判断相邻文字段首尾是否构成西文字偶距紧排对，避免词内被误拆断
+// 入参: prevText 前段文本, nextText 后段文本
+// 返回: bool 是否构成西文字偶距紧排对
+func pdfIsKerningPair(prevText, nextText string) bool {
+	prevLast, _ := utf8.DecodeLastRuneInString(prevText)
+	nextFirst, _ := utf8.DecodeRuneInString(nextText)
+	if !pdfIsKerningLeadRune(prevLast) {
+		return false
+	}
+	return unicode.IsLetter(nextFirst) || nextFirst == '.' || nextFirst == ',' || nextFirst == '-' || nextFirst == '\''
+}
+
 // pdfTryAppendTextObject 尝试将紧邻的同行同样式TextObject无损并入当前合并状态
 // 入参: state 当前合并状态, src 待并入文字对象
 // 返回: bool 是否成功并入
@@ -2205,7 +2233,17 @@ func pdfTryAppendTextObject(state *pdfMergedTextState, src *TextObject) bool {
 	effSizeMM := state.base.Size * state.ctm.a * hscale
 	stepMM := pageFirstXB - pageLastXA
 	gapMM := boxB.X - (state.box.X + state.box.W)
-	if stepMM < -0.05*effSizeMM || pageFirstXB < state.box.X-0.05*effSizeMM || stepMM > 4.0*effSizeMM || gapMM > 2.5*effSizeMM {
+	minStep := -0.05 * effSizeMM
+	minBoxX := state.box.X - 0.05*effSizeMM
+	prevText := state.base.TextCode[len(state.base.TextCode)-1].Value
+	if state.dirty {
+		prevText = state.lastVal.String()
+	}
+	if pdfIsKerningPair(prevText, tcB.Value) {
+		minStep = -0.25 * effSizeMM
+		minBoxX = state.box.X - 0.15*effSizeMM
+	}
+	if stepMM < minStep || pageFirstXB < minBoxX || stepMM > 4.0*effSizeMM || gapMM > 2.5*effSizeMM {
 		return false
 	}
 	xBInA := (pageFirstXB - state.pageOriginX) / state.ctm.a
@@ -2491,6 +2529,11 @@ func (r *pdfTextReplacements) markedContent(mark pdfgo.MarkedContentMark) error 
 	}
 	if mark.Replacement != nil && len(mark.Properties) == 1 {
 		return nil
+	}
+	if mark.Tag == "Artifact" && r.importer.warning != nil {
+		if _, ok := pdfgo.ParseArtifact(mark.Sequence); ok {
+			return nil
+		}
 	}
 	if r.importer.warning == nil {
 		return &pdfgo.UnsupportedError{Feature: "marked content requiring semantic preservation"}
@@ -3345,6 +3388,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			}
 		}
 	}
+	ocrHidden := mark.RawMode == 3
 	fill, stroke, visible := paintMode == 0 || paintMode == 2, paintMode == 1 || paintMode == 2, true
 	if !embedded && !skipSplit && !font.Vertical && font.MissingWidths && len(mark.Glyphs) > 0 && len(mark.Positions) == len(mark.Glyphs) {
 		fbMetrics := p.fallbackExternalFontMetrics(id)
@@ -3613,13 +3657,13 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 					return nil
 				}
 			}
-		} else if !font.Vertical && mark.Clip == nil {
+		} else if !font.Vertical && mark.Clip == nil && !ocrHidden {
 			fbMetrics := p.fallbackExternalFontMetrics(id)
 			if scales, changed := pdfSimpleFontWidthScales(font, mark.Glyphs, fbMetrics); changed {
 				same := true
 				firstScale := scales[0]
 				for i := 1; i < len(scales); i++ {
-					if math.Abs(scales[i]-firstScale) > 0.005 {
+					if math.Abs(scales[i]-firstScale) > pdfSimpleFontScaleGroupTolerance {
 						same = false
 						break
 					}
@@ -3629,7 +3673,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 				} else {
 					for s := 0; s < len(mark.Glyphs); {
 						e := s + 1
-						for e < len(mark.Glyphs) && math.Abs(scales[e]-scales[s]) <= 0.005 {
+						for e < len(mark.Glyphs) && math.Abs(scales[e]-scales[s]) <= pdfSimpleFontScaleGroupTolerance {
 							e++
 						}
 						sub := mark
@@ -3726,6 +3770,10 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			}
 		}
 	}
+	if ocrHidden && mark.Clip == nil {
+		forceOutlineFill = false
+		microDup = false
+	}
 	skipTextObject := false
 	nativeStroke := pdfCanNativeStrokeText(mark, p.matrix, m, widthScale, embedded, fill, stroke, forceOutlineFill, verticalRotateText, verticalFallbackOutline, hasExternalCIDGlyph, hasNotdef)
 	if microDup && outline != nil {
@@ -3750,10 +3798,13 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			skipTextObject = true
 		}
 	}
-	strokeFauxBold := fill && stroke && pdfStrokeSimulatedBold(mark, p.matrix, m)
+	strokeFauxBold := !ocrHidden && fill && stroke && pdfStrokeSimulatedBold(mark, p.matrix, m)
 	var glyphPaths []pdfgo.Path
 	var extent pdfPointBounds
 	object := TextObject{Font: id, Size: pdfRoundMM(mark.Size * unit), HScale: mark.HorizontalScale * widthScale}
+	if ocrHidden {
+		object.Name = pdfOCRTextObjectName
+	}
 	if strokeFauxBold {
 		if outlineDraw {
 			object.Weight = 700
@@ -4875,9 +4926,18 @@ func (p *pdfImporter) sharedFontRefKey(source *pdfgo.Font) (pdfSharedFontRefKey,
 			}
 		}
 	}
-	descRef, ok := dict["FontDescriptor"].(pdfgo.Reference)
-	if !ok || descRef == (pdfgo.Reference{}) {
-		return pdfSharedFontRefKey{}, false
+	descRef := source.DescriptorRef()
+	progRef := source.ProgramRef()
+	if descRef != (pdfgo.Reference{}) && progRef != (pdfgo.Reference{}) {
+		key.descRef, key.progRef = descRef, progRef
+		return key, true
+	}
+	if descRef == (pdfgo.Reference{}) {
+		ref, ok := dict["FontDescriptor"].(pdfgo.Reference)
+		if !ok || ref == (pdfgo.Reference{}) {
+			return pdfSharedFontRefKey{}, false
+		}
+		descRef = ref
 	}
 	key.descRef = descRef
 	resolvedDesc, err := p.reader.Resolve(descRef)
@@ -4888,24 +4948,27 @@ func (p *pdfImporter) sharedFontRefKey(source *pdfgo.Font) (pdfSharedFontRefKey,
 	if !ok {
 		return pdfSharedFontRefKey{}, false
 	}
-	var progObj pdfgo.Object
-	switch source.ProgramType {
-	case "FontFile":
-		progObj = descDict["FontFile"]
-	case "FontFile2":
-		progObj = descDict["FontFile2"]
-	default:
-		if descDict["FontFile3"] != nil {
-			progObj = descDict["FontFile3"]
-		} else if descDict["FontFile2"] != nil {
-			progObj = descDict["FontFile2"]
-		} else {
+	if progRef == (pdfgo.Reference{}) {
+		var progObj pdfgo.Object
+		switch source.ProgramType {
+		case "FontFile":
 			progObj = descDict["FontFile"]
+		case "FontFile2":
+			progObj = descDict["FontFile2"]
+		default:
+			if descDict["FontFile3"] != nil {
+				progObj = descDict["FontFile3"]
+			} else if descDict["FontFile2"] != nil {
+				progObj = descDict["FontFile2"]
+			} else {
+				progObj = descDict["FontFile"]
+			}
 		}
-	}
-	progRef, ok := progObj.(pdfgo.Reference)
-	if !ok || progRef == (pdfgo.Reference{}) {
-		return pdfSharedFontRefKey{}, false
+		ref, ok := progObj.(pdfgo.Reference)
+		if !ok || ref == (pdfgo.Reference{}) {
+			return pdfSharedFontRefKey{}, false
+		}
+		progRef = ref
 	}
 	key.progRef = progRef
 	return key, true
@@ -5373,6 +5436,37 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 	family, bold, italic := basefont.SplitNameStyle(cleanName)
 	bold, italic = fontNameExtraStyleFlags(cleanName, bold, italic)
 	embBold, embItalic := bold, italic
+	if desc := font.Descriptor; desc != nil {
+		if descName := strings.TrimSpace(desc.FontName); descName != "" {
+			descClean := codecpdf.EmbeddedFontName(descName)
+			descFamily, descBold, descItalic := basefont.SplitNameStyle(descClean)
+			descBold, descItalic = fontNameExtraStyleFlags(descClean, descBold, descItalic)
+			if family == "" && descFamily != "" {
+				family = descFamily
+			}
+			bold, italic = bold || descBold, italic || descItalic
+			embBold, embItalic = embBold || descBold, embItalic || descItalic
+		}
+		if descFamily := strings.TrimSpace(desc.FontFamily); descFamily != "" {
+			family = descFamily
+		}
+		var weight uint16
+		if finite(desc.FontWeight) {
+			if desc.FontWeight >= 100 && desc.FontWeight <= 1000 {
+				weight = uint16(math.Round(desc.FontWeight))
+			}
+			if desc.FontWeight >= 600 {
+				bold, embBold = true, true
+			}
+		}
+		if desc.Italic || desc.Flags&(1<<6) != 0 || finite(desc.ItalicAngle) && desc.ItalicAngle != 0 {
+			italic, embItalic = true, true
+		}
+		if desc.ForceBold || desc.Flags&(1<<18) != 0 {
+			bold = true
+		}
+		return family, weight, bold, italic, embBold, embItalic, nil
+	}
 	if p.reader == nil || font.Dictionary == nil {
 		return family, 0, bold, italic, embBold, embItalic, nil
 	}
@@ -5389,7 +5483,11 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 		}
 	}
 	descObj := dict["FontDescriptor"]
-	descRef, hasDescRef := descObj.(pdfgo.Reference)
+	descRef := font.DescriptorRef()
+	hasDescRef := descRef != (pdfgo.Reference{})
+	if !hasDescRef {
+		descRef, hasDescRef = descObj.(pdfgo.Reference)
+	}
 	if hasDescRef && descRef != (pdfgo.Reference{}) && !p.hasReferenceDocuments() && p.sharedFonts != nil {
 		p.sharedFonts.descMu.RLock()
 		meta, ok := p.sharedFonts.descByRef[descRef]

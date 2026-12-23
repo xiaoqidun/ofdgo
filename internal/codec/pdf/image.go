@@ -24,6 +24,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -68,6 +69,14 @@ type cmykTIFFHeaderLayout struct {
 	offsetsIdx      int
 	countsIdx       int
 	profileIdx      int
+}
+
+// cmykTIFFTag 保存CMYK TIFF无损重压期间原样保留的目录项及其外置载荷字节
+type cmykTIFFTag struct {
+	tag   uint16
+	kind  uint16
+	count uint32
+	raw   []byte
 }
 
 // EncodeCMYKTIFF 将直接四色图像保存为无损TIFF，八位不透明图采用四通道八位压缩，不经过显示颜色转换
@@ -119,7 +128,14 @@ func EncodeCMYKTIFFWithReader(ctx context.Context, reader *pdfgo.Reader, source 
 	}
 	profile := components.Space.ICCProfile(source.Intent)
 	if source.BitsPerComponent <= 8 && isDefaultCMYKDecode(reader, source.Decode) {
-		data, ok, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, true)
+		data, ok, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, 4, 8)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return data, nil
+		}
+		data, ok, err = encodeCMYKTIFFPixels(ctx, components, width, height, profile, 5, 8)
 		if err != nil {
 			return nil, err
 		}
@@ -127,7 +143,7 @@ func EncodeCMYKTIFFWithReader(ctx context.Context, reader *pdfgo.Reader, source 
 			return data, nil
 		}
 	}
-	data, _, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, false)
+	data, _, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, 5, 16)
 	return data, err
 }
 
@@ -561,10 +577,10 @@ func cmykHorizontalDiff16LE(dst []byte, src []uint16, samples int) {
 	}
 }
 
-// cmykPixEightBitCheck 在纯整数下检查16位交错分量是否可无损表达为8位不透明CMYK
-// 入参: ctx 取消上下文, pix 16位交错分量切片, width 宽度, height 高度
-// 返回: bool 是否完全不透明且可无损降为8位, error 取消错误
-func cmykPixEightBitCheck(ctx context.Context, pix []uint16, width, height int) (bool, error) {
+// cmykPixEightBitCheck 在纯整数下检查16位交错分量是否可无损表达为8位不透明或带8位透明的CMYK
+// 入参: ctx 取消Context, pix 16位交错分量切片, width 宽度, height 高度, requireOpaque 是否要求全不透明
+// 返回: bool 是否可无损降为8位, error 取消错误
+func cmykPixEightBitCheck(ctx context.Context, pix []uint16, width, height int, requireOpaque bool) (bool, error) {
 	total := width * height
 	for i := 0; i < total; i++ {
 		if i&4095 == 0 {
@@ -573,7 +589,14 @@ func cmykPixEightBitCheck(ctx context.Context, pix []uint16, width, height int) 
 			}
 		}
 		off := i * 5
-		if pix[off+4] != 65535 || pix[off]%257 != 0 || pix[off+1]%257 != 0 || pix[off+2]%257 != 0 || pix[off+3]%257 != 0 {
+		if requireOpaque {
+			if pix[off+4] != 65535 {
+				return false, nil
+			}
+		} else if pix[off+4]%257 != 0 {
+			return false, nil
+		}
+		if pix[off]%257 != 0 || pix[off+1]%257 != 0 || pix[off+2]%257 != 0 || pix[off+3]%257 != 0 {
 			return false, nil
 		}
 	}
@@ -654,15 +677,13 @@ func updateAdler32(s uint32, p []byte) uint32 {
 }
 
 // encodeCMYKTIFFPixels 默认启用Tag 317=2水平差分与多Strip压缩编码CMYK无损TIFF，预留头部避免二次拷贝
-// 入参: ctx 取消上下文, components 四色分量视图, width 图像宽度, height 图像高度, profile 可选ICC配置, eightBit 是否尝试八位编码
+// 入参: ctx 取消Context, components 四色分量视图, width 图像宽度, height 图像高度, profile 可选ICC配置, samples 通道数(4或5), depth 位深(8或16)
 // 返回: []byte TIFF字节, bool 是否完成编码, error 编码或取消错误
-func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, eightBit bool) ([]byte, bool, error) {
-	samples, depth, pixelBytes := 5, 16, 10
-	if eightBit {
-		samples, depth, pixelBytes = 4, 8, 4
-	}
+func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, samples, depth int) ([]byte, bool, error) {
+	eightBit := depth == 8
+	pixelBytes := samples * (depth / 8)
 	cmyk8Pix, cmyk8Stride, hasCMYK8 := []byte(nil), 0, false
-	if eightBit {
+	if eightBit && samples == 4 {
 		cmyk8Pix, cmyk8Stride, hasCMYK8 = components.CMYK8Bytes()
 		if hasCMYK8 && (cmyk8Stride < width*4 || len(cmyk8Pix) < (height-1)*cmyk8Stride+width*4) {
 			hasCMYK8 = false
@@ -670,7 +691,7 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 	}
 	hasPix16 := !hasCMYK8 && len(components.Pix) >= width*height*5
 	if eightBit && hasPix16 {
-		ok, err := cmykPixEightBitCheck(ctx, components.Pix, width, height)
+		ok, err := cmykPixEightBitCheck(ctx, components.Pix, width, height, samples == 4)
 		if err != nil || !ok {
 			return nil, false, err
 		}
@@ -708,7 +729,7 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 	var rowRaw8 []byte
 	var rowRaw16 []uint16
 	if !hasCMYK8 && eightBit {
-		rowRaw8 = make([]byte, width*4)
+		rowRaw8 = make([]byte, width*samples)
 	}
 	if !eightBit && !hasPix16 {
 		rowRaw16 = make([]uint16, width*5)
@@ -736,13 +757,16 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
 				for x := range width {
 					srcOff := x * 5
-					dstOff := x * 4
+					dstOff := x * samples
 					rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
 					rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
 					rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
 					rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
+					if samples == 5 {
+						rowRaw8[dstOff+4] = byte(pixRow[srcOff+4] >> 8)
+					}
 				}
-				cmykHorizontalDiff8(row, rowRaw8, 4)
+				cmykHorizontalDiff8(row, rowRaw8, samples)
 			} else if !eightBit && hasPix16 {
 				cmykHorizontalDiff16LE(row, components.Pix[y*width*5:(y+1)*width*5], 5)
 			} else if eightBit {
@@ -758,11 +782,17 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 						_ = writer.Close()
 						return nil, false, fmt.Errorf("invalid CMYK TIFF component")
 					}
-					if uint16(alpha*65535+0.5) != 65535 {
+					alphaWord := uint16(alpha*65535 + 0.5)
+					if samples == 4 {
+						if alphaWord != 65535 {
+							_ = writer.Close()
+							return nil, false, nil
+						}
+					} else if alphaWord%257 != 0 {
 						_ = writer.Close()
 						return nil, false, nil
 					}
-					dstOff := x * 4
+					dstOff := x * samples
 					for channel := range 4 {
 						value := values[channel]
 						if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1 {
@@ -776,8 +806,11 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 						}
 						rowRaw8[dstOff+channel] = byte(word >> 8)
 					}
+					if samples == 5 {
+						rowRaw8[dstOff+4] = byte(alphaWord >> 8)
+					}
 				}
-				cmykHorizontalDiff8(row, rowRaw8, 4)
+				cmykHorizontalDiff8(row, rowRaw8, samples)
 			} else {
 				for x := range width {
 					if x&1023 == 0 {
@@ -818,6 +851,590 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 	out := buf.Bytes()
 	writeCMYKTIFFHeader(out, layout, samples, depth, profile, stripOffsets, stripCounts)
 	return out, true, nil
+}
+
+// RecompressCMYKTIFF 在100%保持CMYK色彩空间、像素与全部元数据的前提下以指定Deflate等级无损重压单页CMYK TIFF
+// 入参: ctx 取消Context, data 原始TIFF字节, flateLevel 目标Deflate等级(1至9)
+// 返回: []byte 更小的无损CMYK TIFF，未缩小时为nil, bool 是否生成了更小结果, error 取消错误
+func RecompressCMYKTIFF(ctx context.Context, data []byte, flateLevel int) ([]byte, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(data) < 16 {
+		return nil, false, nil
+	}
+	var order binary.ByteOrder
+	switch {
+	case data[0] == 'I' && data[1] == 'I':
+		order = binary.LittleEndian
+	case data[0] == 'M' && data[1] == 'M':
+		order = binary.BigEndian
+	default:
+		return nil, false, nil
+	}
+	if order.Uint16(data[2:4]) != 42 {
+		return nil, false, nil
+	}
+	ifdOff := uint64(order.Uint32(data[4:8]))
+	if ifdOff < 8 || ifdOff+2 > uint64(len(data)) {
+		return nil, false, nil
+	}
+	tagCount := int(order.Uint16(data[ifdOff : ifdOff+2]))
+	ifdEnd := ifdOff + 2 + uint64(tagCount)*12
+	if tagCount <= 0 || ifdEnd+4 > uint64(len(data)) {
+		return nil, false, nil
+	}
+	if order.Uint32(data[ifdEnd:ifdEnd+4]) != 0 {
+		return nil, false, nil
+	}
+	if flateLevel < 1 || flateLevel > 9 {
+		flateLevel = 9
+	}
+	var width, height, samples, compression, photometric, planar, predictor, rowsPerStrip, fillOrder uint32
+	samples, compression, planar, predictor, fillOrder = 1, 1, 1, 1, 1
+	var bitsPerSample []uint32
+	var stripOffsets, stripCounts []uint32
+	preserved := make([]cmykTIFFTag, 0, tagCount)
+	seenPreserved := make(map[uint16]bool, tagCount)
+	for i := range tagCount {
+		pos := ifdOff + 2 + uint64(i)*12
+		tag := order.Uint16(data[pos : pos+2])
+		kind := order.Uint16(data[pos+2 : pos+4])
+		count := order.Uint32(data[pos+4 : pos+8])
+		switch tag {
+		case 256:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			width = v
+		case 257:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			height = v
+		case 258:
+			vals, ok := cmykTIFFUintSlice(data, order, pos, kind, count)
+			if !ok {
+				return nil, false, nil
+			}
+			bitsPerSample = vals
+		case 259:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			compression = v
+		case 262:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			photometric = v
+		case 266:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			fillOrder = v
+		case 273:
+			vals, ok := cmykTIFFUintSlice(data, order, pos, kind, count)
+			if !ok {
+				return nil, false, nil
+			}
+			stripOffsets = vals
+		case 277:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			samples = v
+		case 278:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			rowsPerStrip = v
+		case 279:
+			vals, ok := cmykTIFFUintSlice(data, order, pos, kind, count)
+			if !ok {
+				return nil, false, nil
+			}
+			stripCounts = vals
+		case 284:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			planar = v
+		case 317:
+			v, ok := cmykTIFFSingleUint(data, order, pos)
+			if !ok {
+				return nil, false, nil
+			}
+			predictor = v
+		case 288, 289, 322, 323, 324, 325, 330, 400, 513, 514, 34665, 34853, 40965:
+			return nil, false, nil
+		case 339:
+			vals, ok := cmykTIFFUintSlice(data, order, pos, kind, count)
+			if !ok {
+				return nil, false, nil
+			}
+			for _, v := range vals {
+				if v != 1 {
+					return nil, false, nil
+				}
+			}
+			if !seenPreserved[tag] {
+				rawVal, ok := cmykTIFFTagRawBytes(data, order, pos, kind, count)
+				if !ok {
+					return nil, false, nil
+				}
+				seenPreserved[tag] = true
+				preserved = append(preserved, cmykTIFFTag{tag: tag, kind: kind, count: count, raw: rawVal})
+			}
+		default:
+			if seenPreserved[tag] {
+				continue
+			}
+			rawVal, ok := cmykTIFFTagRawBytes(data, order, pos, kind, count)
+			if !ok {
+				return nil, false, nil
+			}
+			seenPreserved[tag] = true
+			preserved = append(preserved, cmykTIFFTag{tag: tag, kind: kind, count: count, raw: rawVal})
+		}
+	}
+	if photometric != 5 || planar != 1 || fillOrder != 1 || (samples != 4 && samples != 5) || width == 0 || height == 0 {
+		return nil, false, nil
+	}
+	if compression != 1 && compression != 8 && compression != 32946 {
+		return nil, false, nil
+	}
+	if predictor != 1 && predictor != 2 {
+		return nil, false, nil
+	}
+	if len(bitsPerSample) != int(samples) || len(stripOffsets) == 0 || len(stripOffsets) != len(stripCounts) {
+		return nil, false, nil
+	}
+	depth := bitsPerSample[0]
+	if depth != 8 && depth != 16 {
+		return nil, false, nil
+	}
+	for _, b := range bitsPerSample {
+		if b != depth {
+			return nil, false, nil
+		}
+	}
+	if rowsPerStrip == 0 || rowsPerStrip > height {
+		rowsPerStrip = height
+	}
+	pixelBytes := uint64(samples) * uint64(depth/8)
+	const maxRawBytes uint64 = 64 << 20
+	if uint64(width) > maxRawBytes/pixelBytes || uint64(height) > maxRawBytes/(uint64(width)*pixelBytes) {
+		return nil, false, nil
+	}
+	rowBytes := int(uint64(width) * pixelBytes)
+	totalRaw := int(uint64(height) * uint64(rowBytes))
+	rawPixels := make([]byte, 0, totalRaw)
+	for s := range stripOffsets {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		off := uint64(stripOffsets[s])
+		cnt := uint64(stripCounts[s])
+		if off+cnt > uint64(len(data)) {
+			return nil, false, nil
+		}
+		stripData := data[off : off+cnt]
+		stripRows := min(int(rowsPerStrip), int(height)-s*int(rowsPerStrip))
+		if stripRows <= 0 {
+			break
+		}
+		wantBytes := stripRows * rowBytes
+		startLen := len(rawPixels)
+		if compression == 1 {
+			if len(stripData) < wantBytes {
+				return nil, false, nil
+			}
+			rawPixels = append(rawPixels, stripData[:wantBytes]...)
+		} else {
+			zr, zerr := gfxgo.AcquireZlibReader(bytes.NewReader(stripData))
+			if zerr != nil {
+				return nil, false, nil
+			}
+			rawPixels = rawPixels[:startLen+wantBytes]
+			_, rerr := io.ReadFull(zr, rawPixels[startLen:startLen+wantBytes])
+			cerr := zr.Close()
+			gfxgo.ReleaseZlibReader(zr)
+			if rerr != nil || cerr != nil {
+				return nil, false, nil
+			}
+		}
+		chunk := rawPixels[startLen : startLen+wantBytes]
+		if predictor == 2 {
+			cmykUnpredictRows(chunk, stripRows, rowBytes, int(samples), int(depth), order)
+		} else if depth == 16 && order == binary.BigEndian {
+			for i := 0; i+1 < len(chunk); i += 2 {
+				chunk[i], chunk[i+1] = chunk[i+1], chunk[i]
+			}
+		}
+	}
+	if len(rawPixels) != totalRaw {
+		return nil, false, nil
+	}
+	best, err := cmykPackRecompressedTIFF(ctx, rawPixels, int(width), int(height), int(samples), int(depth), 2, flateLevel, preserved)
+	if err != nil {
+		return nil, false, err
+	}
+	if predictor == 1 {
+		plain, perr := cmykPackRecompressedTIFF(ctx, rawPixels, int(width), int(height), int(samples), int(depth), 1, flateLevel, preserved)
+		if perr != nil {
+			return nil, false, perr
+		}
+		if len(plain) < len(best) {
+			best = plain
+		}
+	}
+	if len(best) < len(data) {
+		return best, true, nil
+	}
+	return nil, false, nil
+}
+
+// cmykTIFFTypeUnitBytes 返回TIFF标量字段类型对应的单元素字节数
+// 入参: kind TIFF字段类型编号
+// 返回: int 单元素字节数，未知类型返回0
+func cmykTIFFTypeUnitBytes(kind uint16) int {
+	switch kind {
+	case 1, 2, 6, 7:
+		return 1
+	case 3, 8:
+		return 2
+	case 4, 9, 11:
+		return 4
+	case 5, 10, 12:
+		return 8
+	}
+	return 0
+}
+
+// cmykTIFFSingleUint 读取单值SHORT或LONG型TIFF标签值
+// 入参: data TIFF完整字节, order 字节序, pos 目录项起始偏移
+// 返回: uint32 标签值, bool 是否读取成功
+func cmykTIFFSingleUint(data []byte, order binary.ByteOrder, pos uint64) (uint32, bool) {
+	kind := order.Uint16(data[pos+2 : pos+4])
+	count := order.Uint32(data[pos+4 : pos+8])
+	if count != 1 {
+		return 0, false
+	}
+	if kind == 3 {
+		return uint32(order.Uint16(data[pos+8 : pos+10])), true
+	}
+	if kind == 4 {
+		return order.Uint32(data[pos+8 : pos+12]), true
+	}
+	return 0, false
+}
+
+// cmykTIFFUintSlice 读取数组型SHORT或LONG TIFF标签值列表
+// 入参: data TIFF完整字节, order 字节序, pos 目录项起始偏移, kind 字段类型, count 元素数
+// 返回: []uint32 值列表, bool 是否读取成功
+func cmykTIFFUintSlice(data []byte, order binary.ByteOrder, pos uint64, kind uint16, count uint32) ([]uint32, bool) {
+	if count == 0 || count > 1<<20 || (kind != 3 && kind != 4) {
+		return nil, false
+	}
+	unit := uint64(2)
+	if kind == 4 {
+		unit = 4
+	}
+	total := uint64(count) * unit
+	var src []byte
+	if total <= 4 {
+		src = data[pos+8 : pos+8+total]
+	} else {
+		off := uint64(order.Uint32(data[pos+8 : pos+12]))
+		if off+total > uint64(len(data)) {
+			return nil, false
+		}
+		src = data[off : off+total]
+	}
+	vals := make([]uint32, count)
+	for i := range count {
+		if kind == 3 {
+			vals[i] = uint32(order.Uint16(src[i*2 : i*2+2]))
+		} else {
+			vals[i] = order.Uint32(src[i*4 : i*4+4])
+		}
+	}
+	return vals, true
+}
+
+// cmykTIFFTagRawBytes 将保留标签的值按小端序规范提取为原始字节，保证跨字节序无损保留
+// 入参: data TIFF完整字节, order 源字节序, pos 目录项起始偏移, kind 字段类型, count 元素数
+// 返回: []byte 小端序值字节, bool 是否有效
+func cmykTIFFTagRawBytes(data []byte, order binary.ByteOrder, pos uint64, kind uint16, count uint32) ([]byte, bool) {
+	unit := cmykTIFFTypeUnitBytes(kind)
+	if unit == 0 || count == 0 || uint64(count) > (16<<20)/uint64(unit) {
+		return nil, false
+	}
+	total := uint64(count) * uint64(unit)
+	var src []byte
+	if total <= 4 {
+		src = data[pos+8 : pos+8+total]
+	} else {
+		off := uint64(order.Uint32(data[pos+8 : pos+12]))
+		if off+total > uint64(len(data)) {
+			return nil, false
+		}
+		src = data[off : off+total]
+	}
+	out := make([]byte, total)
+	if order == binary.LittleEndian || unit == 1 {
+		copy(out, src)
+		return out, true
+	}
+	switch kind {
+	case 3, 8:
+		for i := uint64(0); i < total; i += 2 {
+			binary.LittleEndian.PutUint16(out[i:], order.Uint16(src[i:]))
+		}
+	case 4, 9, 11:
+		for i := uint64(0); i < total; i += 4 {
+			binary.LittleEndian.PutUint32(out[i:], order.Uint32(src[i:]))
+		}
+	case 5, 10:
+		for i := uint64(0); i < total; i += 4 {
+			binary.LittleEndian.PutUint32(out[i:], order.Uint32(src[i:]))
+		}
+	case 12:
+		for i := uint64(0); i < total; i += 8 {
+			binary.LittleEndian.PutUint64(out[i:], order.Uint64(src[i:]))
+		}
+	default:
+		copy(out, src)
+	}
+	return out, true
+}
+
+// cmykUnpredictRows 就地还原Tag 317=2水平差分编码的8位或16位多通道扫描行并规范16位为小端序
+// 入参: pix 原始条带像素字节, rows 行数, rowBytes 单行字节数, samples 通道数, depth 位深, order 源字节序
+func cmykUnpredictRows(pix []byte, rows, rowBytes, samples, depth int, order binary.ByteOrder) {
+	if depth == 8 {
+		for y := range rows {
+			row := pix[y*rowBytes : (y+1)*rowBytes]
+			for i := samples; i < rowBytes; i++ {
+				row[i] += row[i-samples]
+			}
+		}
+		return
+	}
+	for y := range rows {
+		row := pix[y*rowBytes : (y+1)*rowBytes]
+		nSamples := rowBytes / 2
+		for i := range samples {
+			v := order.Uint16(row[i*2 : i*2+2])
+			binary.LittleEndian.PutUint16(row[i*2:], v)
+		}
+		for i := samples; i < nSamples; i++ {
+			prev := binary.LittleEndian.Uint16(row[(i-samples)*2:])
+			cur := order.Uint16(row[i*2 : i*2+2])
+			binary.LittleEndian.PutUint16(row[i*2:], prev+cur)
+		}
+	}
+}
+
+// cmykPackRecompressedTIFF 将无损原始CMYK像素按指定预测器与Deflate等级重新分条带压缩并保留全部原始标签
+// 入参: ctx 取消Context, raw 规范小端序原始像素, width 宽, height 高, samples 通道数, depth 位深, predictor 预测器(1或2), flateLevel Deflate等级, preserved 保留标签列表
+// 返回: []byte 完整小端序CMYK TIFF字节, error 错误信息
+func cmykPackRecompressedTIFF(ctx context.Context, raw []byte, width, height, samples, depth, predictor, flateLevel int, preserved []cmykTIFFTag) ([]byte, error) {
+	pixelBytes := samples * (depth / 8)
+	rowBytes := width * pixelBytes
+	rowsPerStrip := cmykRowsPerStrip(width, height, pixelBytes)
+	stripCount := (height + rowsPerStrip - 1) / rowsPerStrip
+	bitsRaw := make([]byte, samples*2)
+	for i := range samples {
+		binary.LittleEndian.PutUint16(bitsRaw[i*2:], uint16(depth))
+	}
+	tags := make([]cmykTIFFTag, 0, len(preserved)+12)
+	putU16 := func(v uint16) []byte {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], v)
+		return b[:]
+	}
+	putU32 := func(v uint32) []byte {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], v)
+		return b[:]
+	}
+	tags = append(tags,
+		cmykTIFFTag{tag: 256, kind: 4, count: 1, raw: putU32(uint32(width))},
+		cmykTIFFTag{tag: 257, kind: 4, count: 1, raw: putU32(uint32(height))},
+		cmykTIFFTag{tag: 258, kind: 3, count: uint32(samples), raw: bitsRaw},
+		cmykTIFFTag{tag: 259, kind: 3, count: 1, raw: putU16(8)},
+		cmykTIFFTag{tag: 262, kind: 3, count: 1, raw: putU16(5)},
+		cmykTIFFTag{tag: 273, kind: 4, count: uint32(stripCount)},
+		cmykTIFFTag{tag: 277, kind: 3, count: 1, raw: putU16(uint16(samples))},
+		cmykTIFFTag{tag: 278, kind: 4, count: 1, raw: putU32(uint32(rowsPerStrip))},
+		cmykTIFFTag{tag: 279, kind: 4, count: uint32(stripCount)},
+		cmykTIFFTag{tag: 284, kind: 3, count: 1, raw: putU16(1)},
+	)
+	if predictor == 2 {
+		tags = append(tags, cmykTIFFTag{tag: 317, kind: 3, count: 1, raw: putU16(2)})
+	}
+	tags = append(tags, preserved...)
+	slices.SortFunc(tags, func(a, b cmykTIFFTag) int {
+		if a.tag < b.tag {
+			return -1
+		}
+		if a.tag > b.tag {
+			return 1
+		}
+		return 0
+	})
+	cursor := uint64(8 + 2 + len(tags)*12 + 4)
+	extOffsets := make([]uint64, len(tags))
+	stripOffsetsIdx, stripCountsIdx := -1, -1
+	for i := range tags {
+		if tags[i].tag == 273 {
+			stripOffsetsIdx = i
+			if stripCount > 1 {
+				cursor = (cursor + 3) &^ uint64(3)
+				extOffsets[i] = cursor
+				cursor += uint64(stripCount) * 4
+			}
+			continue
+		}
+		if tags[i].tag == 279 {
+			stripCountsIdx = i
+			if stripCount > 1 {
+				cursor = (cursor + 3) &^ uint64(3)
+				extOffsets[i] = cursor
+				cursor += uint64(stripCount) * 4
+			}
+			continue
+		}
+		if len(tags[i].raw) > 4 {
+			cursor = (cursor + 1) &^ uint64(1)
+			extOffsets[i] = cursor
+			cursor += uint64(len(tags[i].raw))
+		}
+	}
+	dataOffset := (cursor + 1) &^ uint64(1)
+	if dataOffset > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("CMYK TIFF header exceeds size limit")
+	}
+	buf := bytes.NewBuffer(make([]byte, int(dataOffset), int(dataOffset)+min(len(raw)/2+stripCount*64, 32<<20)))
+	stripOffsets := make([]uint32, stripCount)
+	stripCounts := make([]uint32, stripCount)
+	var diffRow []byte
+	if predictor == 2 {
+		diffRow = make([]byte, rowBytes)
+	}
+	fw := gfxgo.AcquireFlateWriter(buf, flateLevel)
+	defer gfxgo.ReleaseFlateWriter(fw)
+	zlibHdr := [2]byte{0x78, 0xda}
+	if flateLevel <= 1 {
+		zlibHdr[1] = 0x01
+	} else if flateLevel < 6 {
+		zlibHdr[1] = 0x5e
+	} else if flateLevel < 9 {
+		zlibHdr[1] = 0x9c
+	}
+	for s := range stripCount {
+		yStart := s * rowsPerStrip
+		yEnd := min(height, yStart+rowsPerStrip)
+		stripStart := uint64(buf.Len())
+		if stripStart > uint64(^uint32(0)) {
+			return nil, fmt.Errorf("CMYK TIFF exceeds size limit")
+		}
+		stripOffsets[s] = uint32(stripStart)
+		_, _ = buf.Write(zlibHdr[:])
+		fw.Reset(buf)
+		adler := uint32(1)
+		for y := yStart; y < yEnd; y++ {
+			if y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					_ = fw.Close()
+					return nil, err
+				}
+			}
+			srcRow := raw[y*rowBytes : (y+1)*rowBytes]
+			writeRow := srcRow
+			if predictor == 2 {
+				if depth == 8 {
+					cmykHorizontalDiff8(diffRow, srcRow, samples)
+				} else {
+					nSamples := rowBytes / 2
+					for i := range samples {
+						copy(diffRow[i*2:i*2+2], srcRow[i*2:i*2+2])
+					}
+					for i := samples; i < nSamples; i++ {
+						cur := binary.LittleEndian.Uint16(srcRow[i*2:])
+						prev := binary.LittleEndian.Uint16(srcRow[(i-samples)*2:])
+						binary.LittleEndian.PutUint16(diffRow[i*2:], cur-prev)
+					}
+				}
+				writeRow = diffRow
+			}
+			adler = updateAdler32(adler, writeRow)
+			if _, err := fw.Write(writeRow); err != nil {
+				_ = fw.Close()
+				return nil, err
+			}
+		}
+		if err := fw.Close(); err != nil {
+			return nil, err
+		}
+		var tail [4]byte
+		binary.BigEndian.PutUint32(tail[:], adler)
+		_, _ = buf.Write(tail[:])
+		endPos := uint64(buf.Len())
+		if endPos > uint64(^uint32(0)) || endPos > uint64(int(^uint(0)>>1)) {
+			return nil, fmt.Errorf("CMYK TIFF exceeds size limit")
+		}
+		stripCounts[s] = uint32(endPos - stripStart)
+	}
+	out := buf.Bytes()
+	copy(out, "II")
+	binary.LittleEndian.PutUint16(out[2:], 42)
+	binary.LittleEndian.PutUint32(out[4:], 8)
+	binary.LittleEndian.PutUint16(out[8:], uint16(len(tags)))
+	for i, tag := range tags {
+		entry := out[10+i*12:]
+		binary.LittleEndian.PutUint16(entry, tag.tag)
+		binary.LittleEndian.PutUint16(entry[2:], tag.kind)
+		binary.LittleEndian.PutUint32(entry[4:], tag.count)
+		if i == stripOffsetsIdx {
+			if stripCount == 1 {
+				binary.LittleEndian.PutUint32(entry[8:], stripOffsets[0])
+			} else {
+				binary.LittleEndian.PutUint32(entry[8:], uint32(extOffsets[i]))
+				for k, v := range stripOffsets {
+					binary.LittleEndian.PutUint32(out[int(extOffsets[i])+k*4:], v)
+				}
+			}
+		} else if i == stripCountsIdx {
+			if stripCount == 1 {
+				binary.LittleEndian.PutUint32(entry[8:], stripCounts[0])
+			} else {
+				binary.LittleEndian.PutUint32(entry[8:], uint32(extOffsets[i]))
+				for k, v := range stripCounts {
+					binary.LittleEndian.PutUint32(out[int(extOffsets[i])+k*4:], v)
+				}
+			}
+		} else if len(tag.raw) <= 4 {
+			copy(entry[8:12], tag.raw)
+		} else {
+			binary.LittleEndian.PutUint32(entry[8:], uint32(extOffsets[i]))
+			copy(out[int(extOffsets[i]):], tag.raw)
+		}
+	}
+	return out, nil
 }
 
 // cmykTIFFEntries 构建CMYK无损TIFF目录项骨架，严格按Tag升序排列

@@ -357,6 +357,16 @@ func WithCompression(options CompressionOptions) RendererOption {
 	}
 }
 
+// WithOOXExport 设置Office三格式导出的版面模式与资源策略
+// 入参: options Office导出选项
+// 返回: RendererOption 渲染选项
+func WithOOXExport(options OOXExportOptions) RendererOption {
+	cloned := cloneOOXExportOptions(options)
+	return func(r *Renderer) {
+		r.ooxExport = cloneOOXExportOptions(cloned)
+	}
+}
+
 // WithTransparentBackground 设置是否关闭页面白色背景
 // 入参: enabled 是否透明背景
 // 返回: RendererOption 渲染选项
@@ -430,6 +440,115 @@ func sameOutputFile(source os.FileInfo, writer io.Writer) error {
 		return ErrSameFile
 	}
 	return nil
+}
+
+// mergeCompatibility 合并两组非标准兼容选项，布尔开关按逻辑或合并，非零印章不透明度以primary优先
+// 入参: primary 主兼容选项, secondary 补充兼容选项
+// 返回: CompatibilityOptions 合并后的兼容选项
+func mergeCompatibility(primary, secondary CompatibilityOptions) CompatibilityOptions {
+	merged := CompatibilityOptions{
+		IgnorePathCase:             primary.IgnorePathCase || secondary.IgnorePathCase,
+		RelaxImageMask:             primary.RelaxImageMask || secondary.RelaxImageMask,
+		TransparentStampBackground: primary.TransparentStampBackground || secondary.TransparentStampBackground,
+		StampOpacity:               primary.StampOpacity,
+	}
+	if merged.StampOpacity == 0 {
+		merged.StampOpacity = secondary.StampOpacity
+	}
+	return merged
+}
+
+// WithCompatibility 设置阅读器及派生编辑器、渲染器与验签默认继承的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: ReaderOption 阅读选项
+func WithCompatibility(options CompatibilityOptions) ReaderOption {
+	return func(settings *readerOptions) { settings.compatibility = options }
+}
+
+// WithRenderCompatibility 覆盖渲染器使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: RendererOption 渲染选项
+func WithRenderCompatibility(options CompatibilityOptions) RendererOption {
+	return func(r *Renderer) { r.compatibility = options }
+}
+
+// WithSignatureCompatibility 覆盖单次签名验证使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: SignatureVerifyOption 签名验证选项
+func WithSignatureCompatibility(options CompatibilityOptions) SignatureVerifyOption {
+	return func(o *signatureVerifyOptions) {
+		o.compatibility = options
+		o.hasCompatibility = true
+	}
+}
+
+// ParsePageRange 解析一基页码及闭区间，返回升序去重的零基页面索引
+// 入参: value 页码表达式，如1-6,7,8-10, count 文档总页数
+// 返回: []int 页面索引, error 错误信息
+func ParsePageRange(value string, count int) ([]int, error) {
+	var intervals [][2]int
+	for _, part := range strings.Split(strings.ReplaceAll(value, "，", ","), ",") {
+		first, last, interval := strings.Cut(strings.TrimSpace(part), "-")
+		start, err := strconv.Atoi(strings.TrimSpace(first))
+		if err != nil {
+			return nil, fmt.Errorf("invalid page range %q", part)
+		}
+		end := start
+		if interval {
+			end, err = strconv.Atoi(strings.TrimSpace(last))
+			if err != nil {
+				return nil, fmt.Errorf("invalid page range %q", part)
+			}
+		}
+		if start < 1 || end < start || end > count {
+			return nil, fmt.Errorf("page range %q outside 1-%d", part, count)
+		}
+		intervals = append(intervals, [2]int{start - 1, end})
+	}
+	slices.SortFunc(intervals, func(a, b [2]int) int { return cmp.Compare(a[0], b[0]) })
+	merged := intervals[:0]
+	for _, interval := range intervals {
+		if len(merged) != 0 && interval[0] <= merged[len(merged)-1][1] {
+			merged[len(merged)-1][1] = max(merged[len(merged)-1][1], interval[1])
+		} else {
+			merged = append(merged, interval)
+		}
+	}
+	length := 0
+	for _, interval := range merged {
+		length += interval[1] - interval[0]
+	}
+	indices := make([]int, 0, length)
+	for _, interval := range merged {
+		for index := interval[0]; index < interval[1]; index++ {
+			indices = append(indices, index)
+		}
+	}
+	return indices, nil
+}
+
+// exportPageIndices 校验导出索引并按原页序去重，省略索引时选取全部页面
+// 入参: count 文档总页数, indices 零基页面索引
+// 返回: []int 页面索引, error 错误信息
+func exportPageIndices(count int, indices []int) ([]int, error) {
+	if count == 0 {
+		return nil, fmt.Errorf("no pages found")
+	}
+	if len(indices) == 0 {
+		indices = make([]int, count)
+		for index := range indices {
+			indices[index] = index
+		}
+		return indices, nil
+	}
+	for _, index := range indices {
+		if index < 0 || index >= count {
+			return nil, fmt.Errorf("page index %d out of range", index)
+		}
+	}
+	indices = slices.Clone(indices)
+	slices.Sort(indices)
+	return slices.Compact(indices), nil
 }
 
 // Size 返回输入字节数，关闭后仍可查询
@@ -512,29 +631,6 @@ func (o CompatibilityOptions) stampAlphaByte() uint8 {
 	return uint8((o.StampOpacity*255 + 50) / 100)
 }
 
-// mergeCompatibility 合并两组非标准兼容选项，布尔开关按逻辑或合并，非零印章不透明度以primary优先
-// 入参: primary 主兼容选项, secondary 补充兼容选项
-// 返回: CompatibilityOptions 合并后的兼容选项
-func mergeCompatibility(primary, secondary CompatibilityOptions) CompatibilityOptions {
-	merged := CompatibilityOptions{
-		IgnorePathCase:             primary.IgnorePathCase || secondary.IgnorePathCase,
-		RelaxImageMask:             primary.RelaxImageMask || secondary.RelaxImageMask,
-		TransparentStampBackground: primary.TransparentStampBackground || secondary.TransparentStampBackground,
-		StampOpacity:               primary.StampOpacity,
-	}
-	if merged.StampOpacity == 0 {
-		merged.StampOpacity = secondary.StampOpacity
-	}
-	return merged
-}
-
-// WithCompatibility 设置阅读器及派生编辑器、渲染器与验签默认继承的非标准兼容选项
-// 入参: options 非标准兼容选项
-// 返回: ReaderOption 阅读选项
-func WithCompatibility(options CompatibilityOptions) ReaderOption {
-	return func(settings *readerOptions) { settings.compatibility = options }
-}
-
 // Compatibility 返回阅读器当前的非标准兼容选项
 // 返回: CompatibilityOptions 非标准兼容选项
 func (r *Reader) Compatibility() CompatibilityOptions {
@@ -590,13 +686,6 @@ func (r *Reader) SetCompatibility(options CompatibilityOptions) {
 			}
 		}
 	}
-}
-
-// WithRenderCompatibility 覆盖渲染器使用的非标准兼容选项
-// 入参: options 非标准兼容选项
-// 返回: RendererOption 渲染选项
-func WithRenderCompatibility(options CompatibilityOptions) RendererOption {
-	return func(r *Renderer) { r.compatibility = options }
 }
 
 // Compatibility 返回渲染器当前的非标准兼容选项
@@ -687,83 +776,4 @@ func (e *Editor) SetCompatibility(options CompatibilityOptions) {
 	if e.ownedReader != nil {
 		e.ownedReader.SetCompatibility(options)
 	}
-}
-
-// WithSignatureCompatibility 覆盖单次签名验证使用的非标准兼容选项
-// 入参: options 非标准兼容选项
-// 返回: SignatureVerifyOption 签名验证选项
-func WithSignatureCompatibility(options CompatibilityOptions) SignatureVerifyOption {
-	return func(o *signatureVerifyOptions) {
-		o.compatibility = options
-		o.hasCompatibility = true
-	}
-}
-
-// ParsePageRange 解析一基页码及闭区间，返回升序去重的零基页面索引
-// 入参: value 页码表达式，如1-6,7,8-10, count 文档总页数
-// 返回: []int 页面索引, error 错误信息
-func ParsePageRange(value string, count int) ([]int, error) {
-	var intervals [][2]int
-	for _, part := range strings.Split(strings.ReplaceAll(value, "，", ","), ",") {
-		first, last, interval := strings.Cut(strings.TrimSpace(part), "-")
-		start, err := strconv.Atoi(strings.TrimSpace(first))
-		if err != nil {
-			return nil, fmt.Errorf("invalid page range %q", part)
-		}
-		end := start
-		if interval {
-			end, err = strconv.Atoi(strings.TrimSpace(last))
-			if err != nil {
-				return nil, fmt.Errorf("invalid page range %q", part)
-			}
-		}
-		if start < 1 || end < start || end > count {
-			return nil, fmt.Errorf("page range %q outside 1-%d", part, count)
-		}
-		intervals = append(intervals, [2]int{start - 1, end})
-	}
-	slices.SortFunc(intervals, func(a, b [2]int) int { return cmp.Compare(a[0], b[0]) })
-	merged := intervals[:0]
-	for _, interval := range intervals {
-		if len(merged) != 0 && interval[0] <= merged[len(merged)-1][1] {
-			merged[len(merged)-1][1] = max(merged[len(merged)-1][1], interval[1])
-		} else {
-			merged = append(merged, interval)
-		}
-	}
-	length := 0
-	for _, interval := range merged {
-		length += interval[1] - interval[0]
-	}
-	indices := make([]int, 0, length)
-	for _, interval := range merged {
-		for index := interval[0]; index < interval[1]; index++ {
-			indices = append(indices, index)
-		}
-	}
-	return indices, nil
-}
-
-// exportPageIndices 校验导出索引并按原页序去重，省略索引时选取全部页面
-// 入参: count 文档总页数, indices 零基页面索引
-// 返回: []int 页面索引, error 错误信息
-func exportPageIndices(count int, indices []int) ([]int, error) {
-	if count == 0 {
-		return nil, fmt.Errorf("no pages found")
-	}
-	if len(indices) == 0 {
-		indices = make([]int, count)
-		for index := range indices {
-			indices[index] = index
-		}
-		return indices, nil
-	}
-	for _, index := range indices {
-		if index < 0 || index >= count {
-			return nil, fmt.Errorf("page index %d out of range", index)
-		}
-	}
-	indices = slices.Clone(indices)
-	slices.Sort(indices)
-	return slices.Compact(indices), nil
 }

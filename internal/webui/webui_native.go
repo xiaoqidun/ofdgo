@@ -4707,9 +4707,12 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		if worker == nil {
 			return
 		}
+		worker.editing = false
 		worker.editor = nil
 		worker.sourceInput = nil
 		worker.sourceFormat = ""
+		worker.sourceFontFS = nil
+		worker.sourceFontNames = nil
 		worker.detailsUnchanged = false
 		worker.baseRevision = 0
 		worker.pageCapCache = nil
@@ -4733,9 +4736,12 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 			return nativeFailure(err)
 		}
 		baseBackends = worker.Renderer.Backends()
+		worker.editing = current.editing
 		worker.editor = current.editor
 		worker.sourceInput = current.sourceInput
 		worker.sourceFormat = current.sourceFormat
+		worker.sourceFontFS = current.sourceFontFS
+		worker.sourceFontNames = current.sourceFontNames
 		worker.detailsUnchanged = current.detailsUnchanged
 		worker.baseRevision = current.baseRevision
 	}
@@ -5666,6 +5672,9 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		if worker != nil {
 			worker.sourceInput = nil
 			worker.sourceFormat = ""
+			worker.sourceFontFS = nil
+			worker.sourceFontNames = nil
+			worker.editing = false
 			worker.editor = nil
 		}
 		e.endBgTask(taskID, current, worker, retain && canRetain, true)
@@ -5682,6 +5691,9 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		e.forkMu.Lock()
 		worker.sourceInput = current.sourceInput
 		worker.sourceFormat = current.sourceFormat
+		worker.sourceFontFS = current.sourceFontFS
+		worker.sourceFontNames = current.sourceFontNames
+		worker.editing = current.editing
 		worker.editor = current.editor
 		e.forkMu.Unlock()
 	}
@@ -5691,8 +5703,10 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		sourcePassword: sourcePassword,
 		ctx:            workerCtx,
 		resolveInput:   e.resolveInput,
+		loadFont:       e.loadFont,
 		conversionPool: e.conversionPool,
 		compatibility:  compat,
+		fontDirs:       e.fontDirs,
 	}
 	var result map[string]any
 	result, retain = e.execConcurrentOp(workerCtx, operation, name, nil, args, emit, true, direct)

@@ -36,6 +36,7 @@ const (
 	maxExportImagePixels       uint64 = 128 << 20
 	maxExportImageResizePixels uint64 = 16 << 20
 	maxExportImageBuffer       uint64 = 256 << 20
+	maxLossyAlphaBleedBytes    uint64 = 64 << 20
 )
 
 // pngStreamStageBytes与上限常量控制流式PNG分块写入粒度与池化缓冲回收上限
@@ -95,9 +96,11 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 	colorSpace := raw.ColorSpace
 	filter := raw.Filter
 	if filter == "PNGRGBA" {
-		level := zlib.DefaultCompression
-		if compression.Mode != pdfgo.CompressionUnchanged {
-			level = zlib.BestCompression
+		level := streamFlateLevel(compression, zlib.DefaultCompression)
+		if compression.Mode == pdfgo.CompressionLossy {
+			if img, dErr := decodeRawRGBAPNGToNRGBA(ctx, data, width, height); dErr == nil {
+				return EncodePDFImageStreamInterpolate(ctx, img, compression, target, level, raw.Interpolate)
+			}
 		}
 		return encodeRawRGBAPNGStreaming(ctx, data, width, height, level, raw.Interpolate)
 	}
@@ -221,10 +224,11 @@ func EncodePDFImageStreamInterpolate(ctx context.Context, src image.Image, compr
 		b = pixels.Bounds()
 		w, h = b.Dx(), b.Dy()
 	}
+	level = streamFlateLevel(compression, level)
 	tryBoth := compression.Mode == pdfgo.CompressionLossless
 	switch img := pixels.(type) {
 	case *image.CMYK:
-		return encodeCMYKPDFImage(ctx, img, level, tryBoth, interpolate)
+		return encodeCMYKPDFImage(ctx, img, compression, level, interpolate)
 	case *image.Gray16:
 		if !lossy && gray16Needs16Bit(img) {
 			return encodeGray16PDFImage(ctx, img, level, tryBoth, interpolate)
@@ -318,10 +322,504 @@ func checkedSampleBytes(w, h, bytesPerPixel int) (int, error) {
 	return int(uw * uh * ub), nil
 }
 
-// encodeCMYKPDFImage 将CMYK图像按原始四通道无损编码为PDF图像流，连续步幅零拷贝复用像素
-// 入参: ctx 取消Context, img CMYK图像, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
+// streamFlateLevel 按压缩模式与CompressionLevel梯度映射PDF图像流Flate压缩等级
+// 入参: compression 压缩配置, fallback 原始模式回退级别
+// 返回: int zlib压缩级别
+func streamFlateLevel(compression pdfgo.CompressionOptions, fallback int) int {
+	switch compression.Mode {
+	case pdfgo.CompressionLossless:
+		return zlib.BestCompression
+	case pdfgo.CompressionLossy:
+		switch compression.Level {
+		case pdfgo.CompressionStrong:
+			return zlib.BestCompression
+		case pdfgo.CompressionMedium:
+			return 6
+		default:
+			return 4
+		}
+	default:
+		if fallback != 0 {
+			return fallback
+		}
+		return zlib.DefaultCompression
+	}
+}
+
+// cmykImageToNRGBA 使用标准DeviceCMYK到DeviceRGB转换将CMYK图像转为8位不透明NRGBA
+// 入参: ctx 取消Context, img CMYK源图像
+// 返回: *image.NRGBA sRGB像素图像, error 转换或取消错误
+func cmykImageToNRGBA(ctx context.Context, img *image.CMYK) (*image.NRGBA, error) {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if _, err := checkedSampleBytes(w, h, 4); err != nil {
+		return nil, err
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	srcSpace := &pdfgo.ColorSpace{Model: "DeviceCMYK"}
+	dstSpace := &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	conv, convErr := dstSpace.PrepareConversion(srcSpace, "", pdfgo.ColorConversion{})
+	var rgbRow []byte
+	if convErr == nil {
+		rgbRow = make([]byte, w*3)
+	}
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		srcOff := img.PixOffset(b.Min.X, b.Min.Y+y)
+		srcRow := img.Pix[srcOff : srcOff+w*4]
+		dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+		if convErr == nil && conv.ConvertRow(rgbRow, srcRow) == nil {
+			for x := range w {
+				so, do := x*3, x*4
+				dstRow[do], dstRow[do+1], dstRow[do+2], dstRow[do+3] = rgbRow[so], rgbRow[so+1], rgbRow[so+2], 255
+			}
+			continue
+		}
+		for x := range w {
+			si := x * 4
+			r, g, bl := color.CMYKToRGB(srcRow[si], srcRow[si+1], srcRow[si+2], srcRow[si+3])
+			dstRow[si], dstRow[si+1], dstRow[si+2], dstRow[si+3] = r, g, bl, 255
+		}
+	}
+	return dst, ctx.Err()
+}
+
+// bleedTransparentRGB 将透明像素RGB双向延展为左右及上下最近不透明像素色，消除JPEG块编码边缘黑边与异色振铃
+// 入参: rgb 紧凑RGB样本, alpha 紧凑8位透明度, w 宽, h 高
+func bleedTransparentRGB(rgb, alpha []byte, w, h int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	rowValid := make([]bool, h)
+	for y := range h {
+		rowOff := y * w
+		x := 0
+		for x < w {
+			if alpha[rowOff+x] != 0 {
+				rowValid[y] = true
+				x++
+				continue
+			}
+			start := x
+			for x < w && alpha[rowOff+x] == 0 {
+				x++
+			}
+			end := x
+			if start == 0 && end == w {
+				break
+			}
+			rowValid[y] = true
+			if start == 0 {
+				si := (rowOff + end) * 3
+				r, g, b := rgb[si], rgb[si+1], rgb[si+2]
+				for i := start; i < end; i++ {
+					di := (rowOff + i) * 3
+					rgb[di], rgb[di+1], rgb[di+2] = r, g, b
+				}
+			} else if end == w {
+				si := (rowOff + start - 1) * 3
+				r, g, b := rgb[si], rgb[si+1], rgb[si+2]
+				for i := start; i < end; i++ {
+					di := (rowOff + i) * 3
+					rgb[di], rgb[di+1], rgb[di+2] = r, g, b
+				}
+			} else {
+				mid := start + (end-start)/2
+				lsi := (rowOff + start - 1) * 3
+				lr, lg, lb := rgb[lsi], rgb[lsi+1], rgb[lsi+2]
+				for i := start; i < mid; i++ {
+					di := (rowOff + i) * 3
+					rgb[di], rgb[di+1], rgb[di+2] = lr, lg, lb
+				}
+				rsi := (rowOff + end) * 3
+				rr, rg, rb := rgb[rsi], rgb[rsi+1], rgb[rsi+2]
+				for i := mid; i < end; i++ {
+					di := (rowOff + i) * 3
+					rgb[di], rgb[di+1], rgb[di+2] = rr, rg, rb
+				}
+			}
+		}
+	}
+	rowBytes := w * 3
+	y := 0
+	for y < h {
+		if rowValid[y] {
+			y++
+			continue
+		}
+		start := y
+		for y < h && !rowValid[y] {
+			y++
+		}
+		end := y
+		if start == 0 && end == h {
+			for i := range rgb {
+				rgb[i] = 255
+			}
+			return
+		}
+		if start == 0 {
+			src := rgb[end*rowBytes : (end+1)*rowBytes]
+			for r := start; r < end; r++ {
+				copy(rgb[r*rowBytes:(r+1)*rowBytes], src)
+			}
+		} else if end == h {
+			src := rgb[(start-1)*rowBytes : start*rowBytes]
+			for r := start; r < end; r++ {
+				copy(rgb[r*rowBytes:(r+1)*rowBytes], src)
+			}
+		} else {
+			mid := start + (end-start)/2
+			top := rgb[(start-1)*rowBytes : start*rowBytes]
+			for r := start; r < mid; r++ {
+				copy(rgb[r*rowBytes:(r+1)*rowBytes], top)
+			}
+			bot := rgb[end*rowBytes : (end+1)*rowBytes]
+			for r := mid; r < end; r++ {
+				copy(rgb[r*rowBytes:(r+1)*rowBytes], bot)
+			}
+		}
+	}
+}
+
+// bleedTransparentRGBA 在RGBA像素缓冲上原地将透明像素RGB双向延展为最近不透明像素色并置不透明，减少整幅临时拷贝
+// 入参: pix RGBA像素切片, stride 行步长字节数, alpha 紧凑8位透明度, w 宽, h 高
+func bleedTransparentRGBA(pix []byte, stride int, alpha []byte, w, h int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	rowValid := make([]bool, h)
+	for y := range h {
+		rowOff := y * w
+		pixRow := pix[y*stride : y*stride+w*4]
+		x := 0
+		for x < w {
+			if alpha[rowOff+x] != 0 {
+				rowValid[y] = true
+				x++
+				continue
+			}
+			start := x
+			for x < w && alpha[rowOff+x] == 0 {
+				x++
+			}
+			end := x
+			if start == 0 && end == w {
+				break
+			}
+			rowValid[y] = true
+			if start == 0 {
+				si := end * 4
+				r, g, b := pixRow[si], pixRow[si+1], pixRow[si+2]
+				for i := start; i < end; i++ {
+					di := i * 4
+					pixRow[di], pixRow[di+1], pixRow[di+2], pixRow[di+3] = r, g, b, 255
+				}
+			} else if end == w {
+				si := (start - 1) * 4
+				r, g, b := pixRow[si], pixRow[si+1], pixRow[si+2]
+				for i := start; i < end; i++ {
+					di := i * 4
+					pixRow[di], pixRow[di+1], pixRow[di+2], pixRow[di+3] = r, g, b, 255
+				}
+			} else {
+				mid := start + (end-start)/2
+				lsi := (start - 1) * 4
+				lr, lg, lb := pixRow[lsi], pixRow[lsi+1], pixRow[lsi+2]
+				for i := start; i < mid; i++ {
+					di := i * 4
+					pixRow[di], pixRow[di+1], pixRow[di+2], pixRow[di+3] = lr, lg, lb, 255
+				}
+				rsi := end * 4
+				rr, rg, rb := pixRow[rsi], pixRow[rsi+1], pixRow[rsi+2]
+				for i := mid; i < end; i++ {
+					di := i * 4
+					pixRow[di], pixRow[di+1], pixRow[di+2], pixRow[di+3] = rr, rg, rb, 255
+				}
+			}
+		}
+	}
+	rowBytes := w * 4
+	y := 0
+	for y < h {
+		if rowValid[y] {
+			y++
+			continue
+		}
+		start := y
+		for y < h && !rowValid[y] {
+			y++
+		}
+		end := y
+		if start == 0 && end == h {
+			for r := range h {
+				dst := pix[r*stride : r*stride+rowBytes]
+				for i := range dst {
+					dst[i] = 255
+				}
+			}
+			return
+		}
+		if start == 0 {
+			src := pix[end*stride : end*stride+rowBytes]
+			for r := start; r < end; r++ {
+				copy(pix[r*stride:r*stride+rowBytes], src)
+			}
+		} else if end == h {
+			src := pix[(start-1)*stride : (start-1)*stride+rowBytes]
+			for r := start; r < end; r++ {
+				copy(pix[r*stride:r*stride+rowBytes], src)
+			}
+		} else {
+			mid := start + (end-start)/2
+			top := pix[(start-1)*stride : (start-1)*stride+rowBytes]
+			for r := start; r < mid; r++ {
+				copy(pix[r*stride:r*stride+rowBytes], top)
+			}
+			bot := pix[end*stride : end*stride+rowBytes]
+			for r := mid; r < end; r++ {
+				copy(pix[r*stride:r*stride+rowBytes], bot)
+			}
+		}
+	}
+}
+
+// bleedTransparentGray 将透明像素灰度双向延展为左右及上下最近不透明像素灰度，消除JPEG块编码边缘振铃
+// 入参: gray 紧凑灰度样本, alpha 紧凑8位透明度, w 宽, h 高
+func bleedTransparentGray(gray, alpha []byte, w, h int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	rowValid := make([]bool, h)
+	for y := range h {
+		rowOff := y * w
+		x := 0
+		for x < w {
+			if alpha[rowOff+x] != 0 {
+				rowValid[y] = true
+				x++
+				continue
+			}
+			start := x
+			for x < w && alpha[rowOff+x] == 0 {
+				x++
+			}
+			end := x
+			if start == 0 && end == w {
+				break
+			}
+			rowValid[y] = true
+			if start == 0 {
+				v := gray[rowOff+end]
+				for i := start; i < end; i++ {
+					gray[rowOff+i] = v
+				}
+			} else if end == w {
+				v := gray[rowOff+start-1]
+				for i := start; i < end; i++ {
+					gray[rowOff+i] = v
+				}
+			} else {
+				mid := start + (end-start)/2
+				lv := gray[rowOff+start-1]
+				for i := start; i < mid; i++ {
+					gray[rowOff+i] = lv
+				}
+				rv := gray[rowOff+end]
+				for i := mid; i < end; i++ {
+					gray[rowOff+i] = rv
+				}
+			}
+		}
+	}
+	y := 0
+	for y < h {
+		if rowValid[y] {
+			y++
+			continue
+		}
+		start := y
+		for y < h && !rowValid[y] {
+			y++
+		}
+		end := y
+		if start == 0 && end == h {
+			for i := range gray {
+				gray[i] = 255
+			}
+			return
+		}
+		if start == 0 {
+			src := gray[end*w : (end+1)*w]
+			for r := start; r < end; r++ {
+				copy(gray[r*w:(r+1)*w], src)
+			}
+		} else if end == h {
+			src := gray[(start-1)*w : start*w]
+			for r := start; r < end; r++ {
+				copy(gray[r*w:(r+1)*w], src)
+			}
+		} else {
+			mid := start + (end-start)/2
+			top := gray[(start-1)*w : start*w]
+			for r := start; r < mid; r++ {
+				copy(gray[r*w:(r+1)*w], top)
+			}
+			bot := gray[end*w : (end+1)*w]
+			for r := mid; r < end; r++ {
+				copy(gray[r*w:(r+1)*w], bot)
+			}
+		}
+	}
+}
+
+// lossyAlphaBleedAllowed 检查图像尺寸是否在有损透明边缘延展内存预算范围内
+// 入参: w 宽, h 高, isGray 是否灰度
+// 返回: bool 是否允许分配延展缓冲
+func lossyAlphaBleedAllowed(w, h int, isGray bool) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	perPixel := uint64(4)
+	if isGray {
+		perPixel = 2
+	}
+	if _, err := checkedSampleBytes(w, h, int(perPixel)); err != nil {
+		return false
+	}
+	return uint64(w)*uint64(h)*perPixel <= maxLossyAlphaBleedBytes
+}
+
+// tryLossyAlphaJPEGFromSamples 从紧凑样本与透明通道原地延展构造无黑边不透明图并尝试编码更小JPEG主流
+// 入参: ctx 取消Context, samples 紧凑RGB或Gray样本（调用后可原地修改）, alpha 8位透明通道, w 宽, h 高, isGray 是否灰度, quality 画质, maxBytes 现有无损流字节数
+// 返回: []byte JPEG字节, bool 是否更小可采纳
+func tryLossyAlphaJPEGFromSamples(ctx context.Context, samples, alpha []byte, w, h int, isGray bool, quality, maxBytes int) ([]byte, bool) {
+	if !lossyAlphaBleedAllowed(w, h, isGray) || ctx.Err() != nil {
+		return nil, false
+	}
+	if isGray {
+		gray := samples[:w*h]
+		bleedTransparentGray(gray, alpha, w, h)
+		grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
+		return tryLossyJPEG(ctx, grayImg, quality, maxBytes)
+	}
+	rgb := samples[:w*h*3]
+	bleedTransparentRGB(rgb, alpha, w, h)
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		if y&63 == 0 && ctx.Err() != nil {
+			return nil, false
+		}
+		srcRow := rgb[y*w*3:]
+		dstRow := rgba.Pix[y*rgba.Stride:]
+		for x := range w {
+			si, di := x*3, x*4
+			dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = srcRow[si], srcRow[si+1], srcRow[si+2], 255
+		}
+	}
+	return tryLossyJPEG(ctx, rgba, quality, maxBytes)
+}
+
+// tryLossyAlphaJPEGFromRGBA 从8位RGBA/NRGBA图像直接构造无黑边不透明主图并尝试编码更小JPEG主流
+// 入参: ctx 取消Context, pixels 源8位图像, isNRGBA 是否NRGBA, isGray 是否灰度, quality 画质, maxBytes 现有无损流字节数
+// 返回: []byte JPEG字节, bool 是否更小可采纳
+func tryLossyAlphaJPEGFromRGBA(ctx context.Context, pixels image.Image, isNRGBA, isGray bool, quality, maxBytes int) ([]byte, bool) {
+	b := pixels.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if !lossyAlphaBleedAllowed(w, h, isGray) || ctx.Err() != nil {
+		return nil, false
+	}
+	n := w * h
+	alpha := make([]byte, n)
+	rgbRow := make([]byte, w*3)
+	if isGray {
+		gray := make([]byte, n)
+		for y := range h {
+			if y&63 == 0 && ctx.Err() != nil {
+				return nil, false
+			}
+			aRow := alpha[y*w : (y+1)*w]
+			extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, aRow)
+			dstRow := gray[y*w : (y+1)*w]
+			for x := range w {
+				dstRow[x] = rgbRow[x*3]
+			}
+		}
+		bleedTransparentGray(gray, alpha, w, h)
+		grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
+		return tryLossyJPEG(ctx, grayImg, quality, maxBytes)
+	}
+	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		if y&63 == 0 && ctx.Err() != nil {
+			return nil, false
+		}
+		aRow := alpha[y*w : (y+1)*w]
+		extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, aRow)
+		dstRow := rgba.Pix[y*rgba.Stride:]
+		for x := range w {
+			si, di := x*3, x*4
+			dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = rgbRow[si], rgbRow[si+1], rgbRow[si+2], 255
+		}
+	}
+	bleedTransparentRGBA(rgba.Pix, rgba.Stride, alpha, w, h)
+	return tryLossyJPEG(ctx, rgba, quality, maxBytes)
+}
+
+// decodeRawRGBAPNGToNRGBA 将8位RGBA PNG的合并IDAT载荷解压反滤波还原为NRGBA图像供有损重编与降采样使用
+// 入参: ctx 取消Context, idat 合并IDAT载荷, w 宽, h 高
+// 返回: *image.NRGBA 解码像素, error 解码或取消错误
+func decodeRawRGBAPNGToNRGBA(ctx context.Context, idat []byte, w, h int) (*image.NRGBA, error) {
+	if _, err := checkedSampleBytes(w, h, 4); err != nil {
+		return nil, err
+	}
+	zr, err := gfxgo.AcquireZlibReader(bytes.NewReader(idat))
+	if err != nil {
+		return nil, err
+	}
+	defer gfxgo.ReleaseZlibReader(zr)
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	rowBytes := w * 4
+	rawRow := make([]byte, 1+rowBytes)
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := io.ReadFull(zr, rawRow); err != nil {
+			return nil, err
+		}
+		filter := rawRow[0]
+		if filter > 4 {
+			return nil, fmt.Errorf("unsupported PNG filter type %d", filter)
+		}
+		cur := dst.Pix[y*dst.Stride : y*dst.Stride+rowBytes]
+		copy(cur, rawRow[1:])
+		var prev []byte
+		if y > 0 {
+			prev = dst.Pix[(y-1)*dst.Stride : (y-1)*dst.Stride+rowBytes]
+		}
+		gfxgo.UnfilterPNGRow(filter, cur, prev, 4)
+	}
+	var extra [1]byte
+	if nr, err := zr.Read(extra[:]); nr != 0 || err != io.EOF {
+		return nil, fmt.Errorf("trailing PNG IDAT data")
+	}
+	if err := zr.Close(); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// encodeCMYKPDFImage 编码CMYK图像为PDF图像流，有损模式转换sRGB并尝试DCTDecode与无损FlateDecode择小
+// 入参: ctx 取消Context, img CMYK图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
-func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
+func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	rawSize, err := checkedSampleBytes(w, h, 4)
@@ -342,9 +840,23 @@ func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, level int, tryBoth
 			copy(raw[y*w*4:(y+1)*w*4], srcRow[:w*4])
 		}
 	}
+	tryBoth := compression.Mode == pdfgo.CompressionLossless
 	data, parms, err := compressImageSamples(raw, w, h, 4, 8, level, tryBoth)
 	if err != nil {
 		return EncodedImageStream{}, err
+	}
+	if compression.Mode == pdfgo.CompressionLossy {
+		rgbImg, cErr := cmykImageToNRGBA(ctx, img)
+		if cErr == nil {
+			if jpg, ok := tryLossyJPEG(ctx, rgbImg, compression.ImageQuality(), len(data)); ok {
+				return EncodedImageStream{Dict: makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate), Data: jpg}, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
+			}
+		} else if err := ctx.Err(); err != nil {
+			return EncodedImageStream{}, err
+		}
 	}
 	dict := makeImageDict(w, h, "DeviceCMYK", 8, "FlateDecode", parms, interpolate)
 	return EncodedImageStream{Dict: dict, Data: data}, nil
@@ -553,6 +1065,8 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
 				mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+			} else if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
 			}
 		}
 		return EncodedImageStream{Dict: mainDict, Data: mainData}, nil
@@ -638,11 +1152,20 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			}
 			mainData = comp
 			mainDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
-			if compression.Mode == pdfgo.CompressionLossy && !hasAlpha {
-				grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
-				if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+			if compression.Mode == pdfgo.CompressionLossy {
+				if !hasAlpha {
+					grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
+					if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+						mainData = jpg
+						mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+					} else if err := ctx.Err(); err != nil {
+						return EncodedImageStream{}, err
+					}
+				} else if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, gray, alpha, w, h, true, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
 					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+				} else if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
 				}
 			}
 		}
@@ -653,10 +1176,19 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 		}
 		mainData = comp
 		mainDict = makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
-		if compression.Mode == pdfgo.CompressionLossy && !hasAlpha {
-			if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+		if compression.Mode == pdfgo.CompressionLossy {
+			if !hasAlpha {
+				if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+					mainData = jpg
+					mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+				} else if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
+				}
+			} else if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, rgb, alpha, w, h, false, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
 				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+			} else if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
 			}
 		}
 	}
@@ -820,6 +1352,8 @@ func encodePalettedPDFImage(ctx context.Context, src *image.Paletted, compressio
 			if jpg, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
 				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+			} else if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
 			}
 		}
 		return EncodedImageStream{Dict: mainDict, Data: mainData}, nil
@@ -995,6 +1529,9 @@ func encodePalettedPDFImage(ctx context.Context, src *image.Paletted, compressio
 				cs = "DeviceGray"
 			}
 			return EncodedImageStream{Dict: makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate), Data: jpg}, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return EncodedImageStream{}, err
 		}
 	}
 	res := EncodedImageStream{Dict: mainDict, Data: mainData}
@@ -1257,6 +1794,29 @@ func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, 
 				parms = makeUpDecodeParms(w, 1, 8)
 			}
 			mainDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
+			if compression.Mode == pdfgo.CompressionLossy && lossyAlphaBleedAllowed(w, h, true) {
+				gray := make([]byte, w*h)
+				alpha := make([]byte, w*h)
+				for y := range h {
+					if y&63 == 0 {
+						if err := ctx.Err(); err != nil {
+							return EncodedImageStream{}, err
+						}
+					}
+					sRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y) : src.PixOffset(b.Min.X, b.Min.Y+y)+w]
+					for x := range w {
+						c := fastLUT[sRow[x]]
+						gray[y*w+x] = c.R
+						alpha[y*w+x] = c.A
+					}
+				}
+				if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, gray, alpha, w, h, true, compression.ImageQuality(), len(mainData)); ok {
+					mainData = jpg
+					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+				} else if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
+				}
+			}
 		}
 	} else {
 		var parms pdfgo.Dictionary
@@ -1264,6 +1824,30 @@ func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, 
 			parms = makeUpDecodeParms(w, 3, 8)
 		}
 		mainDict = makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
+		if compression.Mode == pdfgo.CompressionLossy && lossyAlphaBleedAllowed(w, h, false) {
+			rgb := make([]byte, w*h*3)
+			alpha := make([]byte, w*h)
+			for y := range h {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return EncodedImageStream{}, err
+					}
+				}
+				sRow := src.Pix[src.PixOffset(b.Min.X, b.Min.Y+y) : src.PixOffset(b.Min.X, b.Min.Y+y)+w]
+				for x := range w {
+					c := fastLUT[sRow[x]]
+					ri := (y*w + x) * 3
+					rgb[ri], rgb[ri+1], rgb[ri+2] = c.R, c.G, c.B
+					alpha[y*w+x] = c.A
+				}
+			}
+			if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, rgb, alpha, w, h, false, compression.ImageQuality(), len(mainData)); ok {
+				mainData = jpg
+				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+			} else if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
+			}
+		}
 	}
 	var aParms pdfgo.Dictionary
 	if alphaUp {
@@ -1425,6 +2009,8 @@ func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfg
 			if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
 				mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+			} else if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
 			}
 		}
 		return EncodedImageStream{Dict: mainDict, Data: mainData}, nil
@@ -1526,6 +2112,8 @@ func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfg
 		if jpg, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
 			mainData = jpg
 			mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+		} else if err := ctx.Err(); err != nil {
+			return EncodedImageStream{}, err
 		}
 	}
 	return EncodedImageStream{Dict: mainDict, Data: mainData}, nil
@@ -2261,19 +2849,33 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 				parms = makeUpDecodeParms(w, 1, 8)
 			}
 			mainDict = makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
-			if compression.Mode == pdfgo.CompressionLossy && !probe.hasAlpha {
-				grayImg := image.NewGray(image.Rect(0, 0, w, h))
-				rgbRow := make([]byte, w*3)
-				for y := range h {
-					extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, nil)
-					dstRow := grayImg.Pix[y*grayImg.Stride:]
-					for x := range w {
-						dstRow[x] = rgbRow[x*3]
+			if compression.Mode == pdfgo.CompressionLossy {
+				if !probe.hasAlpha {
+					grayImg := image.NewGray(image.Rect(0, 0, w, h))
+					rgbRow := make([]byte, w*3)
+					for y := range h {
+						if y&63 == 0 {
+							if err := ctx.Err(); err != nil {
+								return EncodedImageStream{}, err
+							}
+						}
+						extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, nil)
+						dstRow := grayImg.Pix[y*grayImg.Stride:]
+						for x := range w {
+							dstRow[x] = rgbRow[x*3]
+						}
 					}
-				}
-				if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+					if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+						mainData = jpg
+						mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+					} else if err := ctx.Err(); err != nil {
+						return EncodedImageStream{}, err
+					}
+				} else if jpg, ok := tryLossyAlphaJPEGFromRGBA(ctx, pixels, isNRGBA, true, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
 					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+				} else if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
 				}
 			}
 		}
@@ -2283,10 +2885,19 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 			parms = makeUpDecodeParms(w, 3, 8)
 		}
 		mainDict = makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
-		if compression.Mode == pdfgo.CompressionLossy && !probe.hasAlpha {
-			if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+		if compression.Mode == pdfgo.CompressionLossy {
+			if !probe.hasAlpha {
+				if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+					mainData = jpg
+					mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+				} else if err := ctx.Err(); err != nil {
+					return EncodedImageStream{}, err
+				}
+			} else if jpg, ok := tryLossyAlphaJPEGFromRGBA(ctx, pixels, isNRGBA, false, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
 				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+			} else if err := ctx.Err(); err != nil {
+				return EncodedImageStream{}, err
 			}
 		}
 	}

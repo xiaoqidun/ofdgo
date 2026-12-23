@@ -127,6 +127,7 @@ type ConvertOptions struct {
 	KeepPassword      bool
 	Pool              *ConversionPool
 	Compression       CompressionOptions
+	OOXExport         OOXExportOptions
 	Compatibility     CompatibilityOptions
 	FontMode          FontMode
 	Backends          *RenderBackends
@@ -453,7 +454,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			return report, fmt.Errorf("missing output writer")
 		}
 	}
-	if report.InputFormat == FormatPDF && format == FormatPDF && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" {
+	if report.InputFormat == FormatPDF && format == FormatPDF {
 		var warnMu sync.Mutex
 		var warnList []Diagnostic
 		warnSeen := make(map[Diagnostic]bool)
@@ -485,9 +486,32 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			return report, wrapPDFOpenError(openErr, len(password) > 0)
 		}
 		defer pdfReader.Close()
-		if pageErr := pdfReader.WalkPages(ctx, func(_ int, _ *pdfgo.Page) error { report.Pages++; return nil }); pageErr != nil {
+		totalPages := 0
+		if pageErr := pdfReader.WalkPages(ctx, func(_ int, _ *pdfgo.Page) error { totalPages++; return nil }); pageErr != nil {
 			flushWarnings()
 			return report, pageErr
+		}
+		hasPageSelect := options.Pages != nil || strings.TrimSpace(options.PageRange) != ""
+		var selectedPages []int
+		if hasPageSelect {
+			selected := options.Pages
+			if strings.TrimSpace(options.PageRange) != "" {
+				var rErr error
+				selected, rErr = ParsePageRange(options.PageRange, totalPages)
+				if rErr != nil {
+					flushWarnings()
+					return report, rErr
+				}
+			}
+			var idxErr error
+			selectedPages, idxErr = exportPageIndices(totalPages, selected)
+			if idxErr != nil {
+				flushWarnings()
+				return report, idxErr
+			}
+			report.Pages = len(selectedPages)
+		} else {
+			report.Pages = totalPages
 		}
 		if skipUnchanged {
 			flushWarnings()
@@ -506,16 +530,22 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				outFlush = bw.Flush
 			}
 		}
-		optOpts := pdfgo.OptimizeOptions{Compression: options.Compression.pdfOptions(), Creator: ofdCreator, OnProgress: writeProgress}
+		optOpts := pdfgo.OptimizeOptions{
+			Compression:         options.Compression.pdfOptions(),
+			Creator:             ofdCreator,
+			OnProgress:          writeProgress,
+			AllowVersionUpgrade: options.Compression.Mode != CompressionUnchanged,
+		}
 		var result pdfgo.OptimizeReport
 		var optimizeErr error
-		if len(outPassword) > 0 {
-			encPwd := slices.Clone(outPassword)
-			defer clear(encPwd)
-			result, optimizeErr = pdfReader.RewriteTo(ctx, outWriter, pdfgo.RewriteOptions{
-				Optimization: optOpts,
-				Encryption:   &pdfgo.EncryptionOptions{UserPassword: encPwd, OwnerPassword: encPwd},
-			})
+		if hasPageSelect || len(outPassword) > 0 {
+			rewriteOpts := pdfgo.RewriteOptions{Pages: selectedPages, Optimization: optOpts}
+			if len(outPassword) > 0 {
+				encPwd := slices.Clone(outPassword)
+				defer clear(encPwd)
+				rewriteOpts.Encryption = &pdfgo.EncryptionOptions{UserPassword: encPwd, OwnerPassword: encPwd}
+			}
+			result, optimizeErr = pdfReader.RewriteTo(ctx, outWriter, rewriteOpts)
 		} else {
 			result, optimizeErr = pdfReader.OptimizeTo(ctx, outWriter, optOpts)
 		}
@@ -525,6 +555,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		flushWarnings()
 		report.Bytes, report.Unchanged = result.Bytes, result.Preserved
 		return report, optimizeErr
+	}
+	if report.InputFormat == FormatPDF && (format == FormatDOCX || format == FormatXLSX || format == FormatPPTX) && (options.Backends == nil || rendererUsesDefaultBackends(*options.Backends)) {
+		return convertPDFDirectToOOX(ctx, operationInput, size, writer, format, options, password, outPassword, report, progress)
 	}
 	if isXPSInput && isXPSOutput {
 		return convertXPSNative(ctx, operationInput, size, writer, format, options, report, progress)
@@ -753,6 +786,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, err
 	}
 	renderer.SetCompression(options.Compression)
+	if options.OOXExport != (OOXExportOptions{}) {
+		renderer.SetOOXExport(options.OOXExport)
+	}
 	if len(outPassword) > 0 {
 		renderer.SetOutputPassword(outPassword)
 		defer renderer.SetOutputPassword(nil)
@@ -1969,6 +2005,10 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 	opts.OutputPassword = slices.Clone(base.OutputPassword)
 	opts.ReaderOptions = slices.Clone(base.ReaderOptions)
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
+	if base.OOXExport.PreserveVectors != nil {
+		pv := *base.OOXExport.PreserveVectors
+		opts.OOXExport.PreserveVectors = &pv
+	}
 	if base.Credentials != nil {
 		cred := *base.Credentials
 		cred.Password = slices.Clone(cred.Password)
@@ -2049,6 +2089,13 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		}
 		if item.Compression != (CompressionOptions{}) {
 			opts.Compression = item.Compression
+		}
+		if item.OOXExport != (OOXExportOptions{}) {
+			opts.OOXExport = item.OOXExport
+			if item.OOXExport.PreserveVectors != nil {
+				pv := *item.OOXExport.PreserveVectors
+				opts.OOXExport.PreserveVectors = &pv
+			}
 		}
 		if item.Compatibility != (CompatibilityOptions{}) {
 			opts.Compatibility = item.Compatibility

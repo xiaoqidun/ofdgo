@@ -46,6 +46,7 @@ type Renderer struct {
 	ownsReader            bool
 	dpi                   float64
 	compression           CompressionOptions
+	ooxExport             OOXExportOptions
 	renderAnnotations     bool
 	OnPageText            func(*PageContent, *PageText)
 	OnExportProgress      func(completed, total int) error
@@ -277,6 +278,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		reader:                reader,
 		dpi:                   src.dpi,
 		compression:           src.compression,
+		ooxExport:             cloneOOXExportOptions(src.ooxExport),
 		renderAnnotations:     src.renderAnnotations,
 		drawParams:            drawParams,
 		compositeGraphicUnits: composites,
@@ -640,6 +642,23 @@ func (r *Renderer) Compression() CompressionOptions {
 func (r *Renderer) SetCompression(options CompressionOptions) {
 	if r != nil {
 		r.compression = options
+	}
+}
+
+// OOXExport 返回当前Office三格式导出选项
+// 返回: OOXExportOptions Office导出选项
+func (r *Renderer) OOXExport() OOXExportOptions {
+	if r == nil {
+		return OOXExportOptions{}
+	}
+	return cloneOOXExportOptions(r.ooxExport)
+}
+
+// SetOOXExport 设置Office三格式导出选项
+// 入参: options Office导出选项
+func (r *Renderer) SetOOXExport(options OOXExportOptions) {
+	if r != nil {
+		r.ooxExport = cloneOOXExportOptions(options)
 	}
 }
 

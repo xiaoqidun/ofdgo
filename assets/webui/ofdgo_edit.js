@@ -3442,6 +3442,10 @@ export class CanvasEditor {
 		const activeSurface = !force && this.drag?.ink ? this.drag.surface : null;
 		for (const [surface, layer] of [...this.inkLayers]) {
 			if (surface === activeSurface) continue;
+			if (layer.removeFrame) {
+				cancelAnimationFrame(layer.removeFrame);
+				layer.removeFrame = 0;
+			}
 			layer.canvas.remove();
 			this.inkLayers.delete(surface);
 		}
@@ -3462,13 +3466,21 @@ export class CanvasEditor {
 			Object.assign(canvas.style, { position: "absolute", inset: "0", width: "100%", height: "100%", pointerEvents: "none" });
 			const ctx = canvas.getContext("2d");
 			surface.append(canvas);
-			layer = { canvas, ctx, width, height, pageWidth: page.width, pageHeight: page.height };
+			layer = { canvas, ctx, buffer: null, bufferCtx: null, removeFrame: 0, width, height, pageWidth: page.width, pageHeight: page.height };
 			this.inkLayers.set(surface, layer);
 		} else {
+			if (layer.removeFrame) {
+				cancelAnimationFrame(layer.removeFrame);
+				layer.removeFrame = 0;
+			}
 			if (layer.canvas.parentNode !== surface) surface.append(layer.canvas);
 			if (Math.abs(layer.width - width) > 2 || Math.abs(layer.height - height) > 2 || layer.pageWidth !== page.width || layer.pageHeight !== page.height) {
 				layer.canvas.width = width;
 				layer.canvas.height = height;
+				if (layer.buffer) {
+					layer.buffer.width = width;
+					layer.buffer.height = height;
+				}
 				layer.width = width;
 				layer.height = height;
 				layer.pageWidth = page.width;
@@ -3481,20 +3493,71 @@ export class CanvasEditor {
 		return layer;
 	}
 
-	redrawInkSurface(surface) {
+	redrawInkSurface(surface, deferRemove = false) {
 		const layer = this.inkLayers.get(surface);
 		const pending = this.inkQueue.filter(stroke => stroke.surface === surface);
 		const active = this.drag?.ink && this.drag.surface === surface ? this.drag : null;
 		if (!pending.length && !active) {
 			if (layer) {
-				layer.canvas.remove();
-				this.inkLayers.delete(surface);
+				if (deferRemove && surface?.isConnected) {
+					if (!layer.removeFrame) {
+						layer.removeFrame = requestAnimationFrame(() => {
+							layer.removeFrame = 0;
+							const stillPending = this.inkQueue.some(stroke => stroke.surface === surface);
+							const stillActive = this.drag?.ink && this.drag.surface === surface;
+							if (!stillPending && !stillActive && this.inkLayers.get(surface) === layer) {
+								layer.canvas.remove();
+								this.inkLayers.delete(surface);
+							}
+						});
+					}
+				} else {
+					if (layer.removeFrame) {
+						cancelAnimationFrame(layer.removeFrame);
+						layer.removeFrame = 0;
+					}
+					layer.canvas.remove();
+					this.inkLayers.delete(surface);
+				}
 			}
 			return;
 		}
 		if (!layer) return;
+		if (layer.removeFrame) {
+			cancelAnimationFrame(layer.removeFrame);
+			layer.removeFrame = 0;
+		}
 		const { canvas, ctx } = layer;
 		if (canvas.parentNode !== surface && surface.isConnected) surface.append(canvas);
+		const strokeCount = pending.length + (active ? 1 : 0);
+		if (strokeCount > 1) {
+			if (!layer.buffer) {
+				layer.buffer = document.createElement("canvas");
+				layer.buffer.width = canvas.width;
+				layer.buffer.height = canvas.height;
+				layer.bufferCtx = layer.buffer.getContext("2d");
+			} else if (layer.buffer.width !== canvas.width || layer.buffer.height !== canvas.height) {
+				layer.buffer.width = canvas.width;
+				layer.buffer.height = canvas.height;
+			}
+			const bctx = layer.bufferCtx;
+			if (bctx) {
+				bctx.save();
+				bctx.setTransform(1, 0, 0, 1, 0, 0);
+				bctx.clearRect(0, 0, layer.buffer.width, layer.buffer.height);
+				bctx.restore();
+				bctx.setTransform(layer.width / layer.pageWidth, 0, 0, layer.height / layer.pageHeight, 0, 0);
+				for (const stroke of pending) drawInkStroke(bctx, stroke.points, stroke.style, stroke.pressure);
+				if (active) drawInkStroke(bctx, active.points, active.style, active.pressure);
+				ctx.save();
+				ctx.setTransform(1, 0, 0, 1, 0, 0);
+				ctx.clearRect(0, 0, canvas.width, canvas.height);
+				ctx.drawImage(layer.buffer, 0, 0);
+				ctx.restore();
+				ctx.setTransform(layer.width / layer.pageWidth, 0, 0, layer.height / layer.pageHeight, 0, 0);
+				return;
+			}
+		}
 		ctx.save();
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
 		ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -3667,10 +3730,14 @@ export class CanvasEditor {
 					const idx = this.inkQueue.indexOf(stroke);
 					if (idx >= 0) this.inkQueue.splice(idx, 1);
 					if (stroke.surface?.isConnected) {
-						this.redrawInkSurface(stroke.surface);
+						this.redrawInkSurface(stroke.surface, saved);
 					} else if (stroke.surface && this.inkLayers.has(stroke.surface)) {
 						const layer = this.inkLayers.get(stroke.surface);
 						if (!this.inkQueue.some(entry => entry.surface === stroke.surface) && !(this.drag?.ink && this.drag.surface === stroke.surface)) {
+							if (layer.removeFrame) {
+								cancelAnimationFrame(layer.removeFrame);
+								layer.removeFrame = 0;
+							}
 							layer.canvas.remove();
 							this.inkLayers.delete(stroke.surface);
 						}

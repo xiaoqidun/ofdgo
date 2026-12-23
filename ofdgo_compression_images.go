@@ -34,6 +34,7 @@ import (
 	"github.com/xiaoqidun/jxlgo"
 	"github.com/xiaoqidun/jxrgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
+	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -195,6 +196,23 @@ func imageIsOpaque(img image.Image) bool {
 func gfxCompressionLevel(options CompressionOptions) int {
 	if options.Mode == CompressionLossless {
 		return 7
+	}
+	switch options.Level {
+	case CompressionStrong:
+		return 9
+	case CompressionMedium:
+		return 7
+	default:
+		return 6
+	}
+}
+
+// losslessTIFFFlateLevel 返回无损CMYK TIFF重压使用的Deflate压缩等级
+// 入参: options 压缩选项
+// 返回: int Deflate压缩等级(1..9)
+func losslessTIFFFlateLevel(options CompressionOptions) int {
+	if options.Mode == CompressionLossless {
+		return 9
 	}
 	switch options.Level {
 	case CompressionStrong:
@@ -757,6 +775,15 @@ func optimizeTIFFResource(ctx context.Context, data []byte, options CompressionO
 	}
 	density, ok := baseimage.TIFFConversionDensity(data, layout, options.Mode == CompressionLossy)
 	if !ok {
+		if options.Mode != CompressionUnchanged {
+			recompressed, changed, rErr := codecpdf.RecompressCMYKTIFF(ctx, data, losslessTIFFFlateLevel(options))
+			if rErr != nil {
+				return data, ctx.Err()
+			}
+			if changed && len(recompressed) < len(data) {
+				return recompressed, nil
+			}
+		}
 		return data, ctx.Err()
 	}
 	pixels, err := baseimage.DecodeTIFF(ctx, data, layout)
@@ -764,6 +791,100 @@ func optimizeTIFFResource(ctx context.Context, data []byte, options CompressionO
 		return data, ctx.Err()
 	}
 	return optimizeRasterResource(ctx, data, pixels, options, size, density)
+}
+
+// isJP2Container 判断字节流是否为JP2或JPX容器格式
+// 入参: data 原始图像字节
+// 返回: bool 是否以JPEG2000容器签名开头
+func isJP2Container(data []byte) bool {
+	return len(data) >= 12 && bytes.Equal(data[:12], []byte{0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A})
+}
+
+// isJ2KCodestream 判断字节流是否为原始JPEG2000码流
+// 入参: data 原始图像字节
+// 返回: bool 是否以SOC与SIZ标记开头
+func isJ2KCodestream(data []byte) bool {
+	return len(data) >= 4 && data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51
+}
+
+// isJBIG2File 判断字节流是否为独立JBIG2文件
+// 入参: data 原始图像字节
+// 返回: bool 是否以JBIG2文件魔数开头
+func isJBIG2File(data []byte) bool {
+	return len(data) >= 8 && bytes.Equal(data[:8], []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A})
+}
+
+// imageWorkingSet 按当前预算估算图像解码工作量
+// 入参: ctx 取消上下文, data 图像编码, limit 估算上限
+// 返回: int 工作量字节数
+func imageWorkingSet(ctx context.Context, data []byte, limit int) int {
+	if len(data) >= limit {
+		return limit
+	}
+	input := bytes.NewReader(data)
+	available := limit - len(data)
+	if baseimage.IsTIFF(data) {
+		layout, err := baseimage.ReadTIFFLayoutContext(ctx, input)
+		if err != nil {
+			return limit
+		}
+		return len(data) + tiffImageWorkingSet(layout, available)
+	}
+	config, _, err := baseimage.DecodeConfigDataContext(ctx, data)
+	if err != nil || config.Width <= 0 || config.Height <= 0 {
+		return limit
+	}
+	if config.Width > available/16/config.Height {
+		return limit
+	}
+	return len(data) + config.Width*config.Height*16
+}
+
+// tiffImageWorkingSet 分别估算显示缓冲及主图、蒙版的完整瓦片存储，超预算时返回上限
+// 入参: layout 已校验的主图布局, limit 可用字节数
+// 返回: int 不超过limit的估算值
+func tiffImageWorkingSet(layout baseimage.TIFFLayout, limit int) int {
+	size := layout.DisplaySize()
+	if size.X <= 0 || size.Y <= 0 || size.X > limit/16/size.Y {
+		return limit
+	}
+	cost := size.X * size.Y * 16
+	for source := &layout; source != nil; source = source.Transparency {
+		width, height := uint64(source.Width), uint64(source.Height)
+		if source.TileWidth != 0 {
+			x, y := uint64(source.TileWidth), uint64(source.TileHeight)
+			width, height = ((width-1)/x+1)*x, ((height-1)/y+1)*y
+		}
+		pixelSize := max(uint64(16), source.DecodedPixelBytes())
+		if !source.Planar {
+			pixelSize = max(pixelSize, uint64(source.Samples)*4)
+		}
+		if width > uint64(limit-cost)/pixelSize/height {
+			return limit
+		}
+		cost += int(width * height * pixelSize)
+	}
+	return cost
+}
+
+// optimizeOutputImage 在共享预算内优化独立图像
+// 入参: ctx 转换上下文, job 图像任务
+// 返回: []byte 候选编码, error 转换错误
+func optimizeOutputImage(ctx context.Context, job outputImageJob) ([]byte, error) {
+	if pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool); pool != nil {
+		if job.workingSet == 0 {
+			limit := outputImageWorkingSetLimit
+			if available := pool.memoryLimit(); available > 0 {
+				limit = int(min(available, int64(int(^uint(0)>>1))))
+			}
+			job.workingSet = imageWorkingSet(ctx, job.data, limit)
+		}
+		if err := pool.acquire(ctx, true, int64(job.workingSet)); err != nil {
+			return nil, err
+		}
+		defer pool.release(true, int64(job.workingSet))
+	}
+	return optimizeImageResource(ctx, job.data, job.key.options, job.key.size)
 }
 
 // DrawObject 汇总图片、替换图及文字、路径和图像边框底纹的尺寸，不使用裁剪后的局部面积
@@ -1164,100 +1285,6 @@ func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, 
 		result[name] = image.Pt(max(old.X, size.X), max(old.Y, size.Y))
 	}
 	return result, ctx.Err()
-}
-
-// isJP2Container 判断字节流是否为JP2或JPX容器格式
-// 入参: data 原始图像字节
-// 返回: bool 是否以JPEG2000容器签名开头
-func isJP2Container(data []byte) bool {
-	return len(data) >= 12 && bytes.Equal(data[:12], []byte{0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A})
-}
-
-// isJ2KCodestream 判断字节流是否为原始JPEG2000码流
-// 入参: data 原始图像字节
-// 返回: bool 是否以SOC与SIZ标记开头
-func isJ2KCodestream(data []byte) bool {
-	return len(data) >= 4 && data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51
-}
-
-// isJBIG2File 判断字节流是否为独立JBIG2文件
-// 入参: data 原始图像字节
-// 返回: bool 是否以JBIG2文件魔数开头
-func isJBIG2File(data []byte) bool {
-	return len(data) >= 8 && bytes.Equal(data[:8], []byte{0x97, 0x4A, 0x42, 0x32, 0x0D, 0x0A, 0x1A, 0x0A})
-}
-
-// imageWorkingSet 按当前预算估算图像解码工作量
-// 入参: ctx 取消上下文, data 图像编码, limit 估算上限
-// 返回: int 工作量字节数
-func imageWorkingSet(ctx context.Context, data []byte, limit int) int {
-	if len(data) >= limit {
-		return limit
-	}
-	input := bytes.NewReader(data)
-	available := limit - len(data)
-	if baseimage.IsTIFF(data) {
-		layout, err := baseimage.ReadTIFFLayoutContext(ctx, input)
-		if err != nil {
-			return limit
-		}
-		return len(data) + tiffImageWorkingSet(layout, available)
-	}
-	config, _, err := baseimage.DecodeConfigDataContext(ctx, data)
-	if err != nil || config.Width <= 0 || config.Height <= 0 {
-		return limit
-	}
-	if config.Width > available/16/config.Height {
-		return limit
-	}
-	return len(data) + config.Width*config.Height*16
-}
-
-// tiffImageWorkingSet 分别估算显示缓冲及主图、蒙版的完整瓦片存储，超预算时返回上限
-// 入参: layout 已校验的主图布局, limit 可用字节数
-// 返回: int 不超过limit的估算值
-func tiffImageWorkingSet(layout baseimage.TIFFLayout, limit int) int {
-	size := layout.DisplaySize()
-	if size.X <= 0 || size.Y <= 0 || size.X > limit/16/size.Y {
-		return limit
-	}
-	cost := size.X * size.Y * 16
-	for source := &layout; source != nil; source = source.Transparency {
-		width, height := uint64(source.Width), uint64(source.Height)
-		if source.TileWidth != 0 {
-			x, y := uint64(source.TileWidth), uint64(source.TileHeight)
-			width, height = ((width-1)/x+1)*x, ((height-1)/y+1)*y
-		}
-		pixelSize := max(uint64(16), source.DecodedPixelBytes())
-		if !source.Planar {
-			pixelSize = max(pixelSize, uint64(source.Samples)*4)
-		}
-		if width > uint64(limit-cost)/pixelSize/height {
-			return limit
-		}
-		cost += int(width * height * pixelSize)
-	}
-	return cost
-}
-
-// optimizeOutputImage 在共享预算内优化独立图像
-// 入参: ctx 转换上下文, job 图像任务
-// 返回: []byte 候选编码, error 转换错误
-func optimizeOutputImage(ctx context.Context, job outputImageJob) ([]byte, error) {
-	if pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool); pool != nil {
-		if job.workingSet == 0 {
-			limit := outputImageWorkingSetLimit
-			if available := pool.memoryLimit(); available > 0 {
-				limit = int(min(available, int64(int(^uint(0)>>1))))
-			}
-			job.workingSet = imageWorkingSet(ctx, job.data, limit)
-		}
-		if err := pool.acquire(ctx, true, int64(job.workingSet)); err != nil {
-			return nil, err
-		}
-		defer pool.release(true, int64(job.workingSet))
-	}
-	return optimizeImageResource(ctx, job.data, job.key.options, job.key.size)
 }
 
 // Err 检查调用方及本次任务的取消状态

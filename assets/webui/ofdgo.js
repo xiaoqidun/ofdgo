@@ -77,6 +77,8 @@ const PASSWORD_ONLY_ERROR_CODES = new Set(["pdfPassword"]);
 const CREDENTIAL_ERROR_CODES = new Set(["credentialsRequired", "invalidCredentials", "pdfPassword"]);
 const SINGLE_FILE_EXPORT_FORMATS = new Set(["pdf", "txt", "xps", "oxps", "docx", "xlsx", "pptx"]);
 const PASSWORD_EXPORT_FORMATS = new Set(["pdf", "docx", "xlsx", "pptx"]);
+const OOX_EXPORT_FORMATS = new Set(["docx", "xlsx", "pptx"]);
+const COMPACT_CONVERT_LAYOUT = window.matchMedia("(max-width: 700px)");
 const STATUS = {
 	ready: "选择 OFD、PDF、XPS 文件",
 	opening: "正在打开文档",
@@ -100,11 +102,17 @@ let objectControlsFrame = 0;
 let lastObjectControlsFingerprint = "";
 let progressFrame = 0;
 let pendingProgress = null;
+let lastProgressTransform = "";
+let progressPanelPainted = false;
+let lastBatchProgressTransform = "";
 const metaContents = new WeakMap();
 const pageIndexes = new WeakMap();
 const sparsePagesMeta = new WeakMap();
 const batch = { items: [], formats: [], running: false, canceled: false, workers: new Set(), requests: new Map(), sequence: 0, progress: null, jobs: [], activeJobs: new Set(), counts: { completed: 0, done: 0, failed: 0 }, progressFrame: 0, renderFrame: 0, range: [-1, -1], rowHeight: 56, credentialType: "password", credentials: Promise.resolve() };
-const batchElements = Object.fromEntries(["Button", "Panel", "Form", "Input", "Add", "Clear", "Count", "Format", "Compression", "FontRow", "FontMode", "Destination", "DPIRow", "DPI", "DPIValue", "List", "Empty", "Progress", "ProgressBar", "Status", "Close", "Cancel", "Start"].map(name => [name, document.querySelector(`#convert${name}`)]));
+const batchElements = Object.assign(
+	Object.fromEntries(["Button", "Panel", "Form", "Input", "Add", "Clear", "Count", "Format", "Compression", "FontRow", "FontMode", "OOXLayoutRow", "OOXLayout", "Destination", "DPIRow", "DPI", "DPIValue", "List", "Empty", "Progress", "ProgressBar", "Status", "Close", "Cancel", "Start"].map(name => [name, document.querySelector(`#convert${name}`)])),
+	{ Options: document.querySelector("#convertPanel .convert-options") }
+);
 const fontBinding = { font: null, choices: [], sequence: 0 };
 const fontBindingElements = Object.fromEntries(["Panel", "Form", "Title", "Name", "SourceRow", "Source", "File", "Hint", "Status", "Cancel", "Submit"].map(name => [name, document.querySelector(`#fontBinding${name}`)]));
 const resourceElements = Object.fromEntries(["ManageButton", "Panel", "Form", "Tabs", "List", "Empty", "Reference", "ReferenceGroup", "Actions", "Add", "Preview", "Export", "Rename", "Replace", "Delete", "Locate", "Close", "Binding", "BindingActions", "Page", "Object", "Pick", "Bind", "Unbind", "Viewer", "Status", "File"].map(name => [name, document.querySelector(`#resource${name}`)]));
@@ -119,7 +127,7 @@ let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportOOXLayoutRow exportOOXLayout exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -1673,7 +1681,7 @@ el.batchPagesForm.addEventListener("submit", async event => {
 		const seq = owner.state.openSeq;
 		try {
 			const indices = await callTabWASM(owner, "ofdgoParsePageRange", args[1]);
-			if (isForegroundDocument(owner) && seq === owner.state.openSeq && el.batchPagesPanel.open && await exportFile(true, indices, "ofd")) documentDialogs.closeFor(owner, el.batchPagesPanel);
+			if (isForegroundDocument(owner) && seq === owner.state.openSeq && el.batchPagesPanel.open && (await exportFile(true, indices, "ofd"))?.ok) documentDialogs.closeFor(owner, el.batchPagesPanel);
 		} catch (err) {
 			if (isForegroundDocument(owner) && seq === owner.state.openSeq) el.batchPagesStatus.textContent = err.message;
 		}
@@ -2233,8 +2241,10 @@ batchElements.Clear.addEventListener("click", () => {
 	setBatchProgress(0, 1);
 });
 batchElements.Format.addEventListener("change", updateBatchControls);
+batchElements.OOXLayout?.addEventListener("change", updateBatchControls);
 batchElements.Destination.addEventListener("change", updateBatchControls);
 batchElements.DPI.addEventListener("change", updateBatchControls);
+COMPACT_CONVERT_LAYOUT.addEventListener("change", syncBatchOptionsGrid);
 batchElements.Close.addEventListener("click", () => batchElements.Panel.close());
 batchElements.Cancel.addEventListener("click", cancelBatch);
 batchElements.Form.addEventListener("submit", event => { event.preventDefault(); runBatch(); });
@@ -4230,7 +4240,7 @@ async function closeWorkspace() {
 			for (const tab of workspace.tabs) {
 				if (!tab.state.dirty) continue;
 				if (!await activateDocumentTab(tab, true)) return;
-				if (!await exportFile(true, null, "ofd", false) || tab.state.dirty) return;
+				if (!(await exportFile(true, null, "ofd", false))?.ok || tab.state.dirty) return;
 			}
 		}
 		await closeApplicationWindow();
@@ -4913,7 +4923,7 @@ async function confirmDocumentClose(tab = documentTab()) {
 		if (action === "save") {
 			if (!isForegroundDocument(tab) && !await activateDocumentTab(tab)) return false;
 			if (!isForegroundDocument(tab)) return false;
-			if (!await exportFile(true, null, "ofd", false)) return false;
+			if (!(await exportFile(true, null, "ofd", false))?.ok) return false;
 			if (state.dirty) return false;
 		}
 	}
@@ -8703,7 +8713,7 @@ function updateDrawingControls() {
 	const isTable = Boolean(selected && !selected.items && selected.type === "TableObject" && selected.table);
 	const isHF = headerFooterController.isActive();
 	const path = isTable || isHF ? null : selectedPath(selected);
-	el.insertTextButton.setAttribute("data-pressed", String(tool === "text"));
+	setAttr(el.insertTextButton, "data-pressed", tool === "text");
 	const open = openShape(tool) || tool.startsWith("pen-") || !tool && openShape(pathShapeKind(path));
 	if (!isTable && !isHF) {
 		if (open) {
@@ -8715,30 +8725,38 @@ function updateDrawingControls() {
 	}
 	const disabled = !state.editing || !state.ready || state.exporting;
 	const insertDisabled = disabled || !pageCan("insert");
-	el.lineButton.disabled = el.lineTool.disabled = insertDisabled;
-	el.lineButton.setAttribute("data-pressed", String(lineShape(tool)));
-	el.lineTool.dataset.activeValue = !tool && lineShape(path?.shape) ? path.shape : lineToolMode;
-	el.barcodeButton.disabled = el.barcodeTool.disabled = insertDisabled;
-	el.barcodeTool.dataset.activeValue = barcodeToolMode;
-	el.shapeButton.disabled = el.shapeTool.disabled = insertDisabled;
-	el.shapeButton.setAttribute("data-pressed", String(framedShape(tool)));
-	el.shapeTool.dataset.activeValue = shapeToolMode;
-	el.insertTableButton.disabled = insertDisabled;
+	setDisabled(el.lineButton, insertDisabled);
+	setDisabled(el.lineTool, insertDisabled);
+	setAttr(el.lineButton, "data-pressed", lineShape(tool));
+	const nextLineValue = !tool && lineShape(path?.shape) ? path.shape : lineToolMode;
+	if (el.lineTool.dataset.activeValue !== nextLineValue) el.lineTool.dataset.activeValue = nextLineValue;
+	setDisabled(el.barcodeButton, insertDisabled);
+	setDisabled(el.barcodeTool, insertDisabled);
+	if (el.barcodeTool.dataset.activeValue !== barcodeToolMode) el.barcodeTool.dataset.activeValue = barcodeToolMode;
+	setDisabled(el.shapeButton, insertDisabled);
+	setDisabled(el.shapeTool, insertDisabled);
+	setAttr(el.shapeButton, "data-pressed", framedShape(tool));
+	if (el.shapeTool.dataset.activeValue !== shapeToolMode) el.shapeTool.dataset.activeValue = shapeToolMode;
+	setDisabled(el.insertTableButton, insertDisabled);
 	if (el.insertTableButton.disabled) tableController.closeGridPopover();
-	el.penButton.disabled = el.penTool.disabled = insertDisabled;
-	el.penButton.setAttribute("data-pressed", String(tool.startsWith("pen-")));
-	el.penTool.dataset.activeValue = penToolMode;
-	el.annotationTool.disabled = disabled;
-	el.annotationTool.dataset.activeValue = tool.startsWith("annotation:") ? tool.slice("annotation:".length) : "";
-	el.eraseButton.disabled = el.eraseMode.disabled = disabled;
-	el.eraseButton.setAttribute("data-pressed", String(tool.startsWith("erase-")));
-	el.selectObjectButton.setAttribute("data-pressed", String(canvasEditor.enabled && !tool));
+	setDisabled(el.penButton, insertDisabled);
+	setDisabled(el.penTool, insertDisabled);
+	setAttr(el.penButton, "data-pressed", tool.startsWith("pen-"));
+	if (el.penTool.dataset.activeValue !== penToolMode) el.penTool.dataset.activeValue = penToolMode;
+	setDisabled(el.annotationTool, disabled);
+	const nextAnnValue = tool.startsWith("annotation:") ? tool.slice("annotation:".length) : "";
+	if (el.annotationTool.dataset.activeValue !== nextAnnValue) el.annotationTool.dataset.activeValue = nextAnnValue;
+	setDisabled(el.eraseButton, disabled);
+	setDisabled(el.eraseMode, disabled);
+	setAttr(el.eraseButton, "data-pressed", tool.startsWith("erase-"));
+	setAttr(el.selectObjectButton, "data-pressed", canvasEditor.enabled && !tool);
 	if (isTable || isHF) return;
 	const styleDisabled = disabled || (selected ? !path || !canEditObject(path, "paint") : !pageCan("insert"));
-	el.shapeFill.disabled = el.shapeStroke.disabled = styleDisabled || open;
-	el.shapeFillColor.disabled = styleDisabled || open;
-	el.shapeStrokeColor.disabled = styleDisabled;
-	el.shapeWidth.disabled = styleDisabled || !open && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke);
+	setDisabled(el.shapeFill, styleDisabled || open);
+	setDisabled(el.shapeStroke, styleDisabled || open);
+	setDisabled(el.shapeFillColor, styleDisabled || open);
+	setDisabled(el.shapeStrokeColor, styleDisabled);
+	setDisabled(el.shapeWidth, styleDisabled || !open && !shapePaintPressed(el.shapeStroke) && !shapePaintMixed(el.shapeStroke));
 }
 
 async function runLightTask(tab, openSeq, task) {
@@ -11931,9 +11949,11 @@ async function toggleAnnotations() {
 
 function updateDisplayControls() {
 	const disabled = !state.ready || !state.doc || state.exporting || document.body.hasAttribute("data-busy");
-	el.renderVectorButton.disabled = el.renderRasterButton.disabled = disabled || state.editing;
-	el.renderVectorButton.setAttribute("data-pressed", String(pageView.displayMode() === "svg"));
-	el.renderRasterButton.setAttribute("data-pressed", String(pageView.displayMode() === "raster"));
+	setDisabled(el.renderVectorButton, disabled || state.editing);
+	setDisabled(el.renderRasterButton, disabled || state.editing);
+	const mode = pageView.displayMode();
+	setAttr(el.renderVectorButton, "data-pressed", mode === "svg");
+	setAttr(el.renderRasterButton, "data-pressed", mode === "raster");
 	updateDPIControl();
 }
 
@@ -12269,6 +12289,7 @@ async function requestCredentials(code, openSeq, passwordOnly = false, tab = doc
 	const setup = () => {
 		prepareCredentialsDialog(request, code, passwordOnly, fileName, tab.credentialType);
 		el.progressPanel.hidden = true;
+		cancelPendingProgressPaint();
 	};
 	documentDialogs.openFor(tab, el.credentialsPanel, setup);
 	if (isForegroundDocument(tab)) (el.credentialsType.value === "certificate" ? el.credentialsCertificate : el.credentialsPassword).focus();
@@ -12336,8 +12357,8 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 					canceled.name = "AbortError";
 					throw canceled;
 				}
-				setProgress(external ? "正在读取文档" : "正在解析文档", null, "", tab);
 				if (isForegroundDocument(tab)) el.progressPanel.hidden = false;
+				setProgress(external ? "正在读取文档" : "正在解析文档", null, "", tab);
 			}
 		}
 		const canceled = new Error("打开已取消");
@@ -12672,17 +12693,13 @@ async function openDocument(options = {}) {
 				showError(previewErrors.values().next().value, false);
 			}
 		} else if (fastRestore && state.pageWindow) {
-			const primaryPromises = [];
 			for (const index of state.pageWindow.nodes.keys()) {
 				const cachedPage = state.pageCache.get(index);
 				if (cachedPage && !cachedPage.previewOnly && (!state.editing || !state.editorInfo || cachedPage.hasEditorObjects && (state.renderMode !== "svg" || cachedPage.hasObjectIDs)) && (state.detachedPages.has(index) || index === pageIndex || index === pairIdx)) {
-					const isPrimary = index === pageIndex || index === pairIdx;
-					if (isPrimary && pageView.mountDetachedPage(index, cachedPage, openSeq)) continue;
-					const queued = pageView.queuePagePresentation(index, cachedPage, openSeq, true);
-					if (isPrimary) primaryPromises.push(queued);
+					if (pageView.mountDetachedPage(index, cachedPage, openSeq)) continue;
+					pageView.mountPageSVG(index, cachedPage, openSeq, false);
 				}
 			}
-			if (primaryPromises.length) await Promise.all(primaryPromises);
 			if (openSeq !== state.openSeq) return;
 		}
 		const fastMounted = fastRestore && pageView.pageShell(pageIndex)?.classList.contains("rendered")
@@ -15963,29 +15980,31 @@ function clearEncryptionForm() {
 
 function renderSecurity() {
 	const encryption = state.doc?.encryption;
-	el.securityPanel.hidden = !state.doc;
-	el.securityEncryption.textContent = state.encryptionDirty ? "待保存" : encryption?.encrypted ? "已加密" : "未加密";
+	setHidden(el.securityPanel, !state.doc);
+	setText(el.securityEncryption, state.encryptionDirty ? "待保存" : encryption?.encrypted ? "已加密" : "未加密");
 	const methodNames = { "1.1.1": "口令", "1.1.2": "证书" };
 	const rawMethods = Array.isArray(encryption?.methods) && encryption.methods.length ? encryption.methods : encryption?.method ? [encryption.method] : [];
 	const schemeLabels = rawMethods.map(code => methodNames[code] || code);
 	const knownSM4 = rawMethods.length > 0 && rawMethods.every(code => code in methodNames);
-	el.securityScheme.textContent = schemeLabels.length > 1 ? `多重（${schemeLabels.join(" + ")}）` : encryption?.layers > 1 && schemeLabels.length <= 1 ? "多重" : schemeLabels[0] || "";
-	el.securitySchemeRow.hidden = !encryption?.encrypted;
-	el.securityMethod.textContent = knownSM4 ? "SM4-CBC" : "";
-	el.securityMethodRow.hidden = !encryption?.encrypted || !knownSM4;
-	el.encryptSaveButton.disabled = !state.doc || !state.ready || state.exporting || state.saving || document.body.hasAttribute("data-busy");
-	el.verifyButton.disabled = el.encryptSaveButton.disabled;
-	el.signButton.disabled = el.encryptSaveButton.disabled;
-	el.signatureClear.hidden = !state.editing;
-	el.signatureClear.disabled = el.encryptSaveButton.disabled || !state.editing || !!state.doc?.detailsPending || !state.doc?.signatures?.length;
+	setText(el.securityScheme, schemeLabels.length > 1 ? `多重（${schemeLabels.join(" + ")}）` : encryption?.layers > 1 && schemeLabels.length <= 1 ? "多重" : schemeLabels[0] || "");
+	setHidden(el.securitySchemeRow, !encryption?.encrypted);
+	setText(el.securityMethod, knownSM4 ? "SM4-CBC" : "");
+	setHidden(el.securityMethodRow, !encryption?.encrypted || !knownSM4);
+	const secDisabled = !state.doc || !state.ready || state.exporting || state.saving || document.body.hasAttribute("data-busy");
+	setDisabled(el.encryptSaveButton, secDisabled);
+	setDisabled(el.verifyButton, secDisabled);
+	setDisabled(el.signButton, secDisabled);
+	setHidden(el.signatureClear, !state.editing);
+	const clearDisabled = secDisabled || !state.editing || !!state.doc?.detailsPending || !state.doc?.signatures?.length;
+	setDisabled(el.signatureClear, clearDisabled);
 	const scope = `${documentTab().id}:${documentContentKey(state)}`;
 	if (!state.doc?.detailsPending || metaContents.get(el.signaturePanel) !== scope) {
 		renderMetaContent(el.signatureList, [scope, state.openSeq, state.editorInfo?.revision ?? null, state.doc?.signatures || null, state.doc?.signatureError || "", state.editing], renderSignatures);
 		metaContents.set(el.signaturePanel, scope);
 	}
 	for (const button of el.signatureList.querySelectorAll(".signature-remove")) {
-		button.hidden = !state.editing;
-		button.disabled = el.signatureClear.disabled;
+		setHidden(button, !state.editing);
+		setDisabled(button, clearDisabled);
 	}
 }
 
@@ -16544,21 +16563,42 @@ function batchItemFontMode(formatValue) {
 	return formatValue === "ofd" ? Number(batchElements.FontMode.value) : 0;
 }
 
+function syncBatchOptionsGrid() {
+	const options = batchElements.Options;
+	if (!options) return;
+	const ooxVisible = Boolean(batchElements.OOXLayoutRow && !batchElements.OOXLayoutRow.hidden);
+	if (!ooxVisible || COMPACT_CONVERT_LAYOUT.matches) {
+		if (options.style.gridTemplateColumns) options.style.gridTemplateColumns = "";
+		return;
+	}
+	let visibleCount = 0;
+	for (const child of options.children) {
+		if (!child.hidden) visibleCount++;
+	}
+	const cols = `repeat(${Math.max(3, visibleCount)}, minmax(0, 1fr))`;
+	if (options.style.gridTemplateColumns !== cols) options.style.gridTemplateColumns = cols;
+}
+
 function updateBatchControls() {
-	for (const name of ["Add", "Clear", "Format", "Compression", "FontMode", "Destination", "DPI"]) batchElements[name].disabled = batch.running;
+	for (const name of ["Add", "Clear", "Format", "Compression", "FontMode", "OOXLayout", "Destination", "DPI"]) setDisabled(batchElements[name], batch.running);
 	const targets = batch.items.length ? batch.items : [null];
-	batchElements.FontRow.hidden = !targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
-	batchElements.Compression.disabled ||= batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt");
-	batchElements.Clear.disabled ||= !batch.items.length;
-	batchElements.Start.disabled = batch.running || !batch.items.length || !batch.formats.length;
-	batchElements.Start.hidden = batch.running;
-	batchElements.Cancel.hidden = !batch.running;
-	batchElements.Cancel.disabled = batch.canceled;
-	batchElements.Close.textContent = batch.running ? "收起" : "关闭";
-	batchElements.Count.textContent = batch.items.length ? `${batch.items.length}个文件` : "";
-	batchElements.DPIRow.hidden = !targets.some(batchUsesDPI);
-	batchElements.DPIValue.textContent = batchElements.DPI.value;
-	batchElements.Button.toggleAttribute("data-running", batch.running);
+	const hasOFD = targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
+	const hasOOX = targets.some(item => isOOXExportFormat(item?.format || batchElements.Format.value));
+	setHidden(batchElements.FontRow, !hasOFD);
+	setHidden(batchElements.OOXLayoutRow, !hasOOX);
+	setDisabled(batchElements.OOXLayout, batch.running || !hasOOX);
+	setDisabled(batchElements.Compression, batch.running || batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt"));
+	setDisabled(batchElements.Clear, batch.running || !batch.items.length);
+	setDisabled(batchElements.Start, batch.running || !batch.items.length || !batch.formats.length);
+	setHidden(batchElements.Start, batch.running);
+	setHidden(batchElements.Cancel, !batch.running);
+	setDisabled(batchElements.Cancel, batch.canceled);
+	setText(batchElements.Close, batch.running ? "收起" : "关闭");
+	setText(batchElements.Count, batch.items.length ? `${batch.items.length}个文件` : "");
+	setHidden(batchElements.DPIRow, !targets.some(batchUsesDPI));
+	setText(batchElements.DPIValue, batchElements.DPI.value);
+	setToggleAttr(batchElements.Button, "data-running", batch.running);
+	syncBatchOptionsGrid();
 }
 
 function batchUsesDPI(item) {
@@ -16586,8 +16626,8 @@ function batchStatus(item, status, text) {
 	item.status = status;
 	item.text = text;
 	if (item.cell) {
-		item.cell.textContent = text;
-		item.cell.dataset.status = status;
+		setText(item.cell, text);
+		if (item.cell.dataset.status !== status) item.cell.dataset.status = status;
 	}
 }
 
@@ -16613,14 +16653,21 @@ function batchProgress(item, position, count, progress) {
 
 function setBatchProgress(value, max = 1, indeterminate = false) {
 	if (indeterminate) {
-		batchElements.Progress.setAttribute("data-indeterminate", "");
-		batchElements.ProgressBar.style.transform = "";
+		setToggleAttr(batchElements.Progress, "data-indeterminate", true);
+		if (lastBatchProgressTransform !== "") {
+			lastBatchProgressTransform = "";
+			batchElements.ProgressBar.style.transform = "";
+		}
 		return;
 	}
 	const limit = Math.max(1, max || 1);
 	const current = Math.max(0, Math.min(value || 0, limit));
-	batchElements.Progress.removeAttribute("data-indeterminate");
-	batchElements.ProgressBar.style.transform = `scaleX(${current / limit})`;
+	setToggleAttr(batchElements.Progress, "data-indeterminate", false);
+	const nextTransform = `scaleX(${current / limit})`;
+	if (lastBatchProgressTransform !== nextTransform) {
+		lastBatchProgressTransform = nextTransform;
+		batchElements.ProgressBar.style.transform = nextTransform;
+	}
 }
 
 function batchStageLabel(phase, format) {
@@ -16639,7 +16686,7 @@ function updateBatchProgress() {
 		batchStatus(item, "running", `${stage}${progress.total > 0 ? `\n${progress.completed}/${progress.total}` : ""}`);
 	}
 	if (!batch.progress) {
-		batchElements.Status.textContent = `完成 ${batch.counts.completed}/${batch.jobs.length} · 运行 ${batch.activeJobs.size}`;
+		setText(batchElements.Status, `完成 ${batch.counts.completed}/${batch.jobs.length} · 运行 ${batch.activeJobs.size}`);
 		setBatchProgress(batch.counts.completed, batch.jobs.length || 1);
 		return;
 	}
@@ -16647,7 +16694,7 @@ function updateBatchProgress() {
 	const stage = batchStageLabel(progress.phase);
 	const detail = progress.total > 0 ? `${progress.completed}/${progress.total}` : "";
 	const seconds = Math.floor((performance.now() - started) / 1000);
-	batchElements.Status.textContent = `正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`;
+	setText(batchElements.Status, `正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`);
 	setBatchProgress(progress.completed, progress.total || 1, !(progress.total > 0));
 }
 
@@ -16760,12 +16807,14 @@ async function runBatch() {
 	const dpi = Number(batchElements.DPI.value);
 	const archive = batchElements.Destination.value === "archive";
 	const compression = !archive && batch.items.every(item => (item.format || defaultFormat.value) === "txt") ? { mode: 0 } : compressionOptions(batchElements.Compression.value);
+	const ooxLayout = batchElements.OOXLayout?.value || "auto";
 	const backend = state.renderBackend;
 	const fontKey = [fontManager.permission, fontManager.records().map(font => [font.id, font.name, font.enabled, font.checksum])];
 	for (const item of batch.items) {
 		item.inBatch = false;
 		const format = batch.formats.find(format => format.value === (item.format || defaultFormat.value));
-		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, compatibilityPayload(), batchItemFontMode(format.value)]);
+		const itemOOXLayout = isOOXExportFormat(format.value) ? ooxLayout : "";
+		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, itemOOXLayout, compatibilityPayload(), batchItemFontMode(format.value)]);
 		if (item.settingsKey !== key) {
 			item.status = "pending";
 			item.text = "待转";
@@ -16852,7 +16901,7 @@ async function runBatch() {
 			for (let suffix = 2; names.has(outputName()); suffix++) unique = `${base} (${suffix})`;
 			names.add(outputName());
 			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
-				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value) };
+				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value), ...(isOOXExportFormat(format.value) ? { ooxLayout } : {}) };
 			return { item, format, options };
 		});
 		const limits = nativeHost ? await nativeHost.call("batch", {}) : engineLimits();
@@ -16997,6 +17046,22 @@ async function runBatch() {
 }
 
 function compressionOptions(value) {
+	if (value && typeof value === "object") {
+		const mode = Number(value.mode) || 0;
+		const out = { mode };
+		if (value.level !== undefined) out.level = Number(value.level) || 0;
+		if (value.quality !== undefined) out.quality = Number(value.quality) || 0;
+		if (value.maxDPI !== undefined) out.maxDPI = Number(value.maxDPI) || 0;
+		return out;
+	}
+	if (typeof value === "string") {
+		const named = value.trim().toLowerCase();
+		if (named === "unchanged") return { mode: 0 };
+		if (named === "lossless") return { mode: 1 };
+		if (named === "light") return { mode: 2, level: 0 };
+		if (named === "medium") return { mode: 2, level: 1 };
+		if (named === "strong") return { mode: 2, level: 2 };
+	}
 	const preset = Number(value) || 0;
 	return preset > 2 ? { mode: 2, level: preset - 2 } : { mode: preset };
 }
@@ -17036,22 +17101,24 @@ function canKeepPasswordExport(doc, formatValue) {
 	return Array.isArray(info.methods) && info.methods.length === 1 && info.methods[0] === "1.1.1";
 }
 
-async function exportFile(whole, indices = null, value = el.exportFormat.value, saveAs = true) {
+async function exportFile(whole, indices = null, value = el.exportFormat.value, saveAs = true, overrideOptions = null) {
+	const exportResult = (ok, canceled = false, error = "") => ({ ok: Boolean(ok), canceled: Boolean(canceled), error: String(error || "") });
+	const copyOnly = Boolean(overrideOptions?.copyOnly);
 	const tab = documentTab();
 	const state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	const active = () => isForegroundDocument(tab);
-	if (!active()) return;
+	if (!active()) return exportResult(false, false, "当前文档未处于前台标签");
 	if (!state.doc || state.saving || state.exporting || tab.exportPreparing || document.body.hasAttribute("data-busy")) {
-		return;
+		return exportResult(false, false, "当前文档正在处理其他操作，无法导出");
 	}
 	const initialSaving = value === "ofd";
 	if (initialSaving && !state.editorInfo && !state.ofdBytes) {
-		return;
+		return exportResult(false, false, "当前文档没有可导出的OFD内容");
 	}
 	let format = initialSaving ? SAVE_DOCUMENT_FORMATS[0] : exportFormatInfo(value);
 	if (!format) {
-		return;
+		return exportResult(false, false, "不支持的目标导出格式");
 	}
 	const wasmSeq = state.wasmSeq;
 	const sessionSeq = state.sessionSeq;
@@ -17061,19 +17128,20 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	tab.exportPreparing = true;
 	try {
 		const flushed = flushEditorInputs();
-		if (flushed && (await flushed === false || !valid() || document.body.hasAttribute("data-busy"))) return;
-		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
-		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return;
-		if (!initialSaving && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value) && !await requestConfirmation("此格式将输出明文，是否继续？")) return;
-		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return;
+		if (flushed && (await flushed === false || !valid() || document.body.hasAttribute("data-busy"))) return exportResult(false, false, "文档状态已变更，无法导出");
+		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return exportResult(false, false, "提交未保存编辑失败");
+		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return exportResult(false, false, "文档状态已变更，无法导出");
+		if (!initialSaving && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value) && !await requestConfirmation("此格式将输出明文，是否继续？")) return exportResult(false, true);
+		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return exportResult(false, false, "文档状态已变更，无法导出");
 	} finally {
 		tab.exportPreparing = false;
 	}
 	if (initialSaving && !state.editorInfo && !state.ofdBytes) {
-		return;
+		return exportResult(false, false, "当前文档没有可导出的OFD内容");
 	}
 	let saving = initialSaving;
-	const compression = compressionOptions(el.outputCompression.value);
+	const mutatesSaveTarget = () => saving && indices === null && !copyOnly;
+	const compression = overrideOptions?.compression !== undefined ? compressionOptions(overrideOptions.compression) : compressionOptions(el.outputCompression.value);
 	const outputOptions = compression.mode ? [compression] : [];
 	const archive = whole && !saving && (Boolean(format.paged) || !SINGLE_FILE_EXPORT_FORMATS.has(format.value));
 	const label = archive ? "ZIP" : format.label;
@@ -17081,10 +17149,12 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const mime = archive ? "application/zip" : format.mime;
 	const fileName = saving && indices !== null ? `${baseFileName()}_选页.ofd` : whole ? `${baseFileName()}.${extension}` : pageFileName(extension);
 	const pageIndex = state.pageIndex;
-	let dpi = exportFormatUsesDPI(format.value) ? currentExportDPI() : 0;
-	let action = saving ? saveAs || !state.saveHandle || indices !== null ? "另存" : "保存" : "导出";
-	const status = saving ? `正在${action}文档` : whole ? STATUS.exporting : STATUS.pageExporting;
+	const overrideDPI = Number.isFinite(Number(overrideOptions?.dpi)) && Number(overrideOptions.dpi) > 0 ? Number(overrideOptions.dpi) : 0;
+	let dpi = exportFormatUsesDPI(format.value) ? (overrideDPI || currentExportDPI()) : 0;
+	let action = saving ? copyOnly ? "导出" : saveAs || !state.saveHandle || indices !== null ? "另存" : "保存" : "导出";
+	const status = saving && !copyOnly ? `正在${action}文档` : whole ? STATUS.exporting : STATUS.pageExporting;
 	let retrySaveAs = false;
+	let outcome = exportResult(false, false, "导出失败");
 	let background = false;
 	let savedRevision = null;
 	let encryptionDirty = false;
@@ -17092,16 +17162,16 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	let snapshotPrepared = false;
 	let snapshotPending = false;
 	let finishSave;
-	const saveCompletion = saving && indices === null ? new Promise(resolve => { finishSave = resolve; }) : null;
+	const saveCompletion = mutatesSaveTarget() ? new Promise(resolve => { finishSave = resolve; }) : null;
 	if (saveCompletion) tab.saveCompletion = saveCompletion;
 	state.exporting = true;
-	state.saving = saving && indices === null;
+	state.saving = mutatesSaveTarget();
 	updateControls();
 	setBusy(true, "正在生成文件", null, status, tab);
 	let file = null;
 	let previousHandle = null;
 	try {
-		file = saving && indices === null && !saveAs ? state.saveHandle : null;
+		file = mutatesSaveTarget() && !saveAs ? state.saveHandle : null;
 		if (file && !nativeHost) {
 			try {
 				const permission = await file.queryPermission({mode: "readwrite"});
@@ -17115,8 +17185,8 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				if (current.size !== state.saveStamp.size || current.lastModified !== state.saveStamp.modified) throw new Error("文件已被修改，请另存");
 			}
 		}
-		if (saving && !file) action = "另存";
-		const saveFormats = saving && !file ? SAVE_DOCUMENT_FORMATS : null;
+		if (saving && !copyOnly && !file) action = "另存";
+		const saveFormats = saving && !copyOnly && !file ? SAVE_DOCUMENT_FORMATS : null;
 		const pickerTypes = saveFormats
 			? saveFormats.map((item) => ({ description: item.label, accept: { [item.mime]: [`.${item.extension}`] } }))
 			: [{ description: label, accept: { [mime]: [`.${extension}`] } }];
@@ -17125,7 +17195,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			types: pickerTypes,
 		}) : null;
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
-			return;
+			return exportResult(false, true);
 		}
 		if (saveFormats && file) {
 			const targetFormat = resolveSaveDocumentFormat(file, saveFormats);
@@ -17137,37 +17207,48 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				if (state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value)) {
 					setBusy(false, "", 0, "", tab);
 					const confirmed = await requestConfirmation("此格式将输出明文，是否继续？", tab);
-					if (tab.closed || wasmSeq !== state.wasmSeq) return;
+					if (tab.closed || wasmSeq !== state.wasmSeq) return exportResult(false, true);
 					if (!confirmed) throw new DOMException(`${action}已取消`, "AbortError");
-					if (!valid() || !state.doc) return;
+					if (!valid() || !state.doc) return exportResult(false, true);
 					setBusy(true, "正在生成文件", null, `正在${action}文档`, tab);
 				}
 			}
 		}
 		const readingSave = saving && !state.sourceFormat && !state.editorInfo && indices === null && compression.mode === 0;
 		const sourceLossySave = saving && Boolean(state.sourceFormat) && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
-		await detachOverwrittenSources(file, readingSave ? tab : null);
+		await detachOverwrittenSources(file, readingSave && !copyOnly ? tab : null);
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
-			return;
+			return exportResult(false, true);
 		}
-		const destination = !nativeHost && file && file === state.saveHandle && state.saveStamp ? {fileHandle: file, saveStamp: state.saveStamp} : file;
-		if (saving && indices === null && !readingSave && !sourceLossySave) {
+		const destination = !nativeHost && mutatesSaveTarget() && file && file === state.saveHandle && state.saveStamp ? {fileHandle: file, saveStamp: state.saveStamp} : file;
+		if (mutatesSaveTarget() && !readingSave && !sourceLossySave) {
 			snapshotPrepared = true;
 			savedRevision = state.editorInfo?.revision;
 			encryptionDirty = state.encryptionDirty;
 			fontDirty = state.fontDirty;
 			await callWASM("ofdgoPrepareSave");
 			snapshotPending = true;
-			if (tab.closed || wasmSeq !== state.wasmSeq) return;
+			if (tab.closed || wasmSeq !== state.wasmSeq) return exportResult(false, true);
 		}
-		if (saving && indices === null && !readingSave && !sourceLossySave) {
+		if (mutatesSaveTarget() && !readingSave && !sourceLossySave) {
 			background = true;
 			state.exporting = false;
 			setBusy(false, "", 0, "", tab);
 			if (active()) updateControls();
 		}
 		const keepPassword = !saving && canKeepPasswordExport(state.doc, format.value);
-		const exportOptions = keepPassword ? [{ ...compression, keepPassword: true }] : outputOptions;
+		const extraExport = {};
+		if (keepPassword) extraExport.keepPassword = true;
+		if (!saving && isOOXExportFormat(format.value)) {
+			const ooxLayout = overrideOptions?.ooxLayout || el.exportOOXLayout?.value || "auto";
+			extraExport.ooxLayout = ooxLayout;
+			if (typeof overrideOptions?.ooxEmbedFonts === "boolean") extraExport.ooxEmbedFonts = overrideOptions.ooxEmbedFonts;
+			if (typeof overrideOptions?.ooxPreserveVectors === "boolean") extraExport.ooxPreserveVectors = overrideOptions.ooxPreserveVectors;
+		}
+		if (!saving && Number.isFinite(Number(overrideOptions?.fallbackRasterDPI)) && Number(overrideOptions.fallbackRasterDPI) > 0) {
+			extraExport.fallbackRasterDPI = Number(overrideOptions.fallbackRasterDPI);
+		}
+		const exportOptions = Object.keys(extraExport).length ? [{ ...compression, ...extraExport }] : outputOptions;
 		const result = readingSave
 			? { label: "OFD", size: state.ofdBytes.size ?? state.ofdBytes.byteLength, mime, blob: state.ofdBytes }
 			: saving ? await callWASM(snapshotPrepared ? "ofdgoSaveSnapshot" : "ofdgoSaveDocument", indices, ...outputOptions, destination) : whole
@@ -17175,7 +17256,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			: await callWASM("ofdgoExportPage", pageIndex, format.value, dpi, state.renderBackend, ...exportOptions, file);
 		if (snapshotPrepared) snapshotPending = false;
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
-			return;
+			return exportResult(false, true);
 		}
 		if (readingSave && file) {
 			const controller = new AbortController();
@@ -17231,7 +17312,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		if (result.blob) {
 			downloadBytes(result.blob, result.mime, fileName);
 		}
-		if (saving && indices === null && state.editorInfo && (file || result.blob) && savedRevision != null) {
+		if (mutatesSaveTarget() && state.editorInfo && (file || result.blob) && savedRevision != null) {
 			state.savedRevision = snapshotPrepared ? savedRevision : state.editorInfo.revision;
 			if ((!snapshotPrepared || state.editorInfo.revision === savedRevision) && (!snapshotPrepared || state.encryptionDirty === encryptionDirty) && (!snapshotPrepared || state.fontDirty === fontDirty)) {
 				state.encryptionDirty = false;
@@ -17242,7 +17323,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			if (active()) updatePendingChanges();
 			updateWorkspaceDirty();
 		}
-		if (saving && indices === null && file) {
+		if (mutatesSaveTarget() && file) {
 			if (state.saveHandle && state.saveHandle !== file) previousHandle = state.saveHandle;
 			state.saveHandle = file;
 			state.fileName = file.name;
@@ -17266,16 +17347,19 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		}
 		tab.status = `${result.label}已${action}（${formatBytes(result.size)}）`;
 		if (active()) setStatus(tab.status);
-		return true;
+		return exportResult(true);
 	} catch (err) {
-		const permissionDenied = saving && !saveAs && !!state.saveHandle && ["NotAllowedError", "SecurityError"].includes(err.name);
+		const permissionDenied = mutatesSaveTarget() && !saveAs && !!state.saveHandle && ["NotAllowedError", "SecurityError"].includes(err.name);
 		retrySaveAs = active() && permissionDenied;
+		const isAbort = err?.name === "AbortError";
+		const message = permissionDenied ? "保存权限不足，请切回文档后另存" : isAbort ? "" : (err?.message || String(err) || "导出失败");
+		outcome = exportResult(false, isAbort, message);
 		if (!tab.closed && wasmSeq === state.wasmSeq) {
 			const canceled = `${action}已取消`;
-			tab.status = permissionDenied ? "保存权限不足，请切回文档后另存" : err.name === "AbortError" ? canceled : err.message;
+			tab.status = permissionDenied ? message : isAbort ? canceled : message;
 			if (active() && !retrySaveAs) {
 				if (el.batchPagesPanel.open) el.batchPagesStatus.textContent = tab.status;
-				if (err.name === "AbortError") setStatus(tab.status);
+				if (isAbort) setStatus(tab.status);
 				else showError(err, false);
 			}
 		}
@@ -17294,7 +17378,10 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			}
 			if (active()) {
 				el.cancelExportButton.hidden = !state.exportRequestID && !state.exportCancel;
-				if (!document.body.hasAttribute("data-busy")) el.progressPanel.hidden = true;
+				if (!document.body.hasAttribute("data-busy")) {
+					el.progressPanel.hidden = true;
+					cancelPendingProgressPaint();
+				}
 				if (wasmSeq === state.wasmSeq) updateControls();
 			} else if (workspace.active === tab) tab.controlsPending = true;
 			updateWorkspaceDirty();
@@ -17304,7 +17391,8 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			if (!retrySaveAs && !tab.closed && tab.compatibilityPending && !state.wasmExited && active()) syncActiveCompatibility();
 		}
 	}
-	if (retrySaveAs && active() && wasmSeq === state.wasmSeq) return exportFile(whole, indices, value, true);
+	if (retrySaveAs && active() && wasmSeq === state.wasmSeq) return exportFile(whole, indices, value, true, overrideOptions);
+	return outcome;
 }
 
 function cancelExport() {
@@ -20680,7 +20768,7 @@ function renderStructures() {
 
 function updateStructureControls() {
 	renderMetaContent(el.structureList, [documentTab().id, state.openSeq, state.editorInfo?.revision ?? null, state.doc?.documentIndex ?? null, state.doc?.documentVersion || "", state.doc?.structures || null, state.doc?.structureError || "", state.editing], renderStructures);
-	el.structureManage.disabled = !state.ready || state.exporting || document.body.hasAttribute("data-busy") || Boolean(state.doc?.detailsPending);
+	setDisabled(el.structureManage, !state.ready || state.exporting || document.body.hasAttribute("data-busy") || Boolean(state.doc?.detailsPending));
 }
 
 function structureNode(node, index, path) {
@@ -21384,10 +21472,10 @@ function updateDocumentFontControls() {
 	const visible = Boolean(state.doc && state.editing);
 	const busy = !state.ready || state.exporting || document.body.hasAttribute("data-busy") || Boolean(state.doc?.detailsPending);
 	const multi = (state.doc?.documents?.length || 1) > 1;
-	el.embedAllFontsButton.hidden = !visible;
-	el.externalizeAllFontsButton.hidden = !visible;
-	el.embedAllFontsButton.disabled = !visible || busy || (!multi && !fonts.some(font => !font.embedded));
-	el.externalizeAllFontsButton.disabled = !visible || busy || (!multi && !fonts.some(font => font.embedded));
+	setHidden(el.embedAllFontsButton, !visible);
+	setHidden(el.externalizeAllFontsButton, !visible);
+	setDisabled(el.embedAllFontsButton, !visible || busy || (!multi && !fonts.some(font => !font.embedded)));
+	setDisabled(el.externalizeAllFontsButton, !visible || busy || (!multi && !fonts.some(font => font.embedded)));
 }
 
 async function processAllFonts(mode) {
@@ -21632,11 +21720,17 @@ function fontMeta(font) {
 
 function updateInvoiceControl(disabled) {
 	const doc = state.doc, openSeq = state.openSeq;
-	el.invoiceButton.disabled = disabled;
-	el.invoiceButton.hidden = !doc || !state.editing;
-	if (!doc || state.editing) return;
+	setDisabled(el.invoiceButton, disabled);
+	if (!doc) {
+		setHidden(el.invoiceButton, true);
+		return;
+	}
+	if (state.editing) {
+		setHidden(el.invoiceButton, false);
+		return;
+	}
 	if (doc.hasInvoiceCandidates === false) {
-		el.invoiceButton.hidden = true;
+		setHidden(el.invoiceButton, true);
 		return;
 	}
 	let cached = invoiceDocuments.get(doc);
@@ -21651,76 +21745,78 @@ function updateInvoiceControl(disabled) {
 			if (state.doc === doc && state.openSeq === openSeq) updateDocumentControls();
 		});
 	}
-	el.invoiceButton.hidden = !cached?.available;
+	setHidden(el.invoiceButton, !cached?.available);
 }
 
 function updateDocumentControls() {
 	const count = state.doc?.documents?.length || 0, index = managedDocumentIndex(), manager = state.documentManagement;
 	const busy = document.body.hasAttribute("data-busy");
 	const disabled = !state.doc || !state.ready || state.exporting || busy;
-	el.printButton.disabled = disabled;
-	el.documentManageButton.hidden = !state.editing;
-	el.documentManageButton.disabled = disabled || state.saving;
-	resourceElements.ManageButton.disabled = disabled;
-	settingsElements.Button.disabled = disabled;
+	setDisabled(el.printButton, disabled);
+	setHidden(el.documentManageButton, !state.editing);
+	setDisabled(el.documentManageButton, disabled || state.saving);
+	setDisabled(resourceElements.ManageButton, disabled);
+	setDisabled(settingsElements.Button, disabled);
 	updateInvoiceControl(disabled);
 	updateResourceControls();
-	el.documentRow.hidden = !count || !state.editing && count < 2;
-	el.documentSelect.disabled = disabled || state.saving;
+	setHidden(el.documentRow, !count || !state.editing && count < 2);
+	setDisabled(el.documentSelect, disabled || state.saving);
 	const actionsDisabled = disabled || state.saving || !state.editing || Boolean(manager?.loading || manager?.failed);
-	el.documentList.inert = busy || Boolean(manager?.loading);
-	el.documentAddButton.disabled = actionsDisabled;
-	el.documentImportButton.disabled = actionsDisabled;
-	el.infoButton.disabled = disabled || !state.editing || Boolean(manager && !manager.entries);
-	el.documentDeleteButton.disabled = actionsDisabled || count <= 1;
-	el.documentUpButton.disabled = actionsDisabled || index === 0;
-	el.documentDownButton.disabled = actionsDisabled || index >= count - 1;
+	setInert(el.documentList, busy || Boolean(manager?.loading));
+	setDisabled(el.documentAddButton, actionsDisabled);
+	setDisabled(el.documentImportButton, actionsDisabled);
+	setDisabled(el.infoButton, disabled || !state.editing || Boolean(manager && !manager.entries));
+	setDisabled(el.documentDeleteButton, actionsDisabled || count <= 1);
+	setDisabled(el.documentUpButton, actionsDisabled || index === 0);
+	setDisabled(el.documentDownButton, actionsDisabled || index >= count - 1);
 	updateVersionControls();
 }
 
 function updateEditorPageButtons() {
 	const pagesDisabled = !state.editing || !state.ready || state.exporting;
-	el.insertTextButton.disabled = el.insertImageButton.disabled = pagesDisabled || !pageCan("insert");
-	el.addPageButton.disabled = pagesDisabled;
+	const insertPageDisabled = pagesDisabled || !pageCan("insert");
+	setDisabled(el.insertTextButton, insertPageDisabled);
+	setDisabled(el.insertImageButton, insertPageDisabled);
+	setDisabled(el.addPageButton, pagesDisabled);
 	const pageCount = state.doc?.pageCount || 0;
 	if (state.editing && isAllPagesSelected(state.doc)) {
 		const selectionDisabled = pagesDisabled || !pageCount;
-		el.batchPagesButton.disabled = selectionDisabled;
-		el.copyPageButton.disabled = selectionDisabled || !pageCan("copy");
-		el.pageSettingsButton.disabled = selectionDisabled;
-		if (pageSettingsSizeOption) pageSettingsSizeOption.disabled = selectionDisabled || !pageCan("resize");
-		if (pageSettingsHFOption) pageSettingsHFOption.disabled = pagesDisabled || !pageCan("insert");
-		el.deletePageButton.disabled = true;
-		el.movePagePrevButton.disabled = true;
-		el.movePageNextButton.disabled = true;
+		setDisabled(el.batchPagesButton, selectionDisabled);
+		setDisabled(el.copyPageButton, selectionDisabled || !pageCan("copy"));
+		setDisabled(el.pageSettingsButton, selectionDisabled);
+		setDisabled(pageSettingsSizeOption, selectionDisabled || !pageCan("resize"));
+		setDisabled(pageSettingsHFOption, insertPageDisabled);
+		setDisabled(el.deletePageButton, true);
+		setDisabled(el.movePagePrevButton, true);
+		setDisabled(el.movePageNextButton, true);
 		return;
 	}
 	const selectedPages = state.editing ? selectedPageIndexes() : [state.pageIndex];
 	const selectionDisabled = pagesDisabled || !selectedPages.length;
-	el.batchPagesButton.disabled = selectionDisabled;
-	el.copyPageButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("copy", index));
-	el.pageSettingsButton.disabled = selectionDisabled;
-	if (pageSettingsSizeOption) pageSettingsSizeOption.disabled = selectionDisabled || selectedPages.some(index => !pageCan("resize", index));
-	if (pageSettingsHFOption) pageSettingsHFOption.disabled = pagesDisabled || !pageCan("insert");
-	el.deletePageButton.disabled = selectionDisabled || selectedPages.some(index => !pageCan("delete", index)) || selectedPages.length >= pageCount;
+	setDisabled(el.batchPagesButton, selectionDisabled);
+	setDisabled(el.copyPageButton, selectionDisabled || selectedPages.some(index => !pageCan("copy", index)));
+	setDisabled(el.pageSettingsButton, selectionDisabled);
+	setDisabled(pageSettingsSizeOption, selectionDisabled || selectedPages.some(index => !pageCan("resize", index)));
+	setDisabled(pageSettingsHFOption, insertPageDisabled);
+	setDisabled(el.deletePageButton, selectionDisabled || selectedPages.some(index => !pageCan("delete", index)) || selectedPages.length >= pageCount);
 	const moveDisabled = selectionDisabled || selectedPages.some(index => !pageCan("move", index));
-	el.movePagePrevButton.disabled = moveDisabled || selectedPages[0] === 0;
-	el.movePageNextButton.disabled = moveDisabled || selectedPages.at(-1) === pageCount - 1;
+	setDisabled(el.movePagePrevButton, moveDisabled || selectedPages[0] === 0);
+	setDisabled(el.movePageNextButton, moveDisabled || selectedPages.at(-1) === pageCount - 1);
 }
 
 function updatePageNavigationControls(skipEditorPages = false) {
 	const hasDoc = Boolean(state.doc);
 	const pageCount = hasDoc ? state.doc.pageCount : 0;
 	const groupStart = hasDoc ? pageView.pageGroupStart() : 0;
-	el.prevButton.disabled = !hasDoc || groupStart === 0;
-	el.nextButton.disabled = !hasDoc || groupStart + state.pageLayout >= pageCount;
-	el.pageInput.disabled = !hasDoc;
+	setDisabled(el.prevButton, !hasDoc || groupStart === 0);
+	setDisabled(el.nextButton, !hasDoc || groupStart + state.pageLayout >= pageCount);
+	setDisabled(el.pageInput, !hasDoc);
 	const maxText = String(pageCount || 1);
 	if (el.pageInput.max !== maxText) el.pageInput.max = maxText;
 	const pageText = String(hasDoc ? state.pageIndex + 1 : 0);
 	if (el.pageInput.value !== pageText) el.pageInput.value = pageText;
 	const totalText = String(pageCount);
-	if (el.pageTotal.textContent !== totalText) el.pageTotal.textContent = totalText;
+	setText(el.pageTotal, totalText);
 	const digits = maxText.length;
 	if (digits !== lastPageDigits) {
 		lastPageDigits = digits;
@@ -21737,11 +21833,11 @@ function updatePageNavigationControls(skipEditorPages = false) {
 function updateZoomControls() {
 	const hasDoc = Boolean(state.doc);
 	const activeScale = hasDoc ? pageView.pageScale(pageView.currentPageInfo()) : state.scale;
-	el.zoomLabel.textContent = `${Math.round(activeScale * 100)}%`;
-	el.zoomOutButton.disabled = !hasDoc || activeScale <= 0.2 + 1e-6;
-	el.zoomInButton.disabled = !hasDoc || activeScale >= 4 - 1e-6;
-	el.fitButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "width"));
-	el.fitHeightButton.setAttribute("data-pressed", String(hasDoc && state.fitMode === "height"));
+	setText(el.zoomLabel, `${Math.round(activeScale * 100)}%`);
+	setDisabled(el.zoomOutButton, !hasDoc || activeScale <= 0.2 + 1e-6);
+	setDisabled(el.zoomInButton, !hasDoc || activeScale >= 4 - 1e-6);
+	setAttr(el.fitButton, "data-pressed", hasDoc && state.fitMode === "width");
+	setAttr(el.fitHeightButton, "data-pressed", hasDoc && state.fitMode === "height");
 }
 
 function applyControlsNow(options = {}) {
@@ -21752,34 +21848,30 @@ function applyControlsNow(options = {}) {
 	updateDocumentFontControls();
 	const hasDoc = Boolean(state.doc);
 	const busy = document.body.hasAttribute("data-busy");
-	el.newButton.disabled = workspace.closing;
-	el.closeButton.disabled = !(hasDoc || documentTab().opening || documentTab().error) || workspace.closing;
+	setDisabled(el.newButton, workspace.closing);
+	setDisabled(el.closeButton, !(hasDoc || documentTab().opening || documentTab().error) || workspace.closing);
 	updateDocumentControls();
 	updateDisplayControls();
 	updateEditorTools();
 	updatePageNavigationControls(true);
 	const pageCount = state.doc ? state.doc.pageCount : 0;
 	const activeScale = hasDoc ? pageView.pageScale(pageView.currentPageInfo()) : state.scale;
-	el.zoomOutButton.disabled = !hasDoc || activeScale <= 0.2 + 1e-6;
-	el.zoomInButton.disabled = !hasDoc || activeScale >= 4 - 1e-6;
-	el.fitButton.disabled = !hasDoc;
-	el.fitHeightButton.disabled = !hasDoc;
-	el.rotateButton.disabled = !hasDoc;
-	el.panButton.disabled = !hasDoc;
-	el.continuousButton.disabled = !hasDoc;
-	el.pageLayoutButton.disabled = pageCount < 2 || busy;
-	const pageLayoutText = state.pageLayoutPreference === 1 ? "单页" : "双页";
-	if (el.pageLayoutButton.textContent !== pageLayoutText) el.pageLayoutButton.textContent = pageLayoutText;
+	setDisabled(el.zoomOutButton, !hasDoc || activeScale <= 0.2 + 1e-6);
+	setDisabled(el.zoomInButton, !hasDoc || activeScale >= 4 - 1e-6);
+	setDisabled(el.fitButton, !hasDoc);
+	setDisabled(el.fitHeightButton, !hasDoc);
+	setDisabled(el.rotateButton, !hasDoc);
+	setDisabled(el.panButton, !hasDoc);
+	setDisabled(el.continuousButton, !hasDoc);
+	setDisabled(el.pageLayoutButton, pageCount < 2 || busy);
+	setText(el.pageLayoutButton, state.pageLayoutPreference === 1 ? "单页" : "双页");
 	const pageLayoutShort = state.pageLayoutPreference === 1 ? "单" : "双";
 	if (el.pageLayoutButton.dataset.short !== pageLayoutShort) el.pageLayoutButton.dataset.short = pageLayoutShort;
-	const fitW = String(hasDoc && state.fitMode === "width");
-	if (el.fitButton.getAttribute("data-pressed") !== fitW) el.fitButton.setAttribute("data-pressed", fitW);
-	const fitH = String(hasDoc && state.fitMode === "height");
-	if (el.fitHeightButton.getAttribute("data-pressed") !== fitH) el.fitHeightButton.setAttribute("data-pressed", fitH);
+	setAttr(el.fitButton, "data-pressed", hasDoc && state.fitMode === "width");
+	setAttr(el.fitHeightButton, "data-pressed", hasDoc && state.fitMode === "height");
 	updateAnnotationButton();
-	el.outputCompression.disabled = !hasDoc || state.exporting;
-	el.exportButton.disabled = !hasDoc || state.exporting || !workspace.exportFormats.length;
-	el.printButton.disabled = !hasDoc || !state.ready || state.exporting || busy;
+	setDisabled(el.outputCompression, !hasDoc || state.exporting);
+	setDisabled(el.exportButton, !hasDoc || state.exporting || !workspace.exportFormats.length);
 }
 
 function updateControls(options = {}) {
@@ -21817,34 +21909,37 @@ function updateControls(options = {}) {
 }
 
 function updateEditorTools() {
-	el.viewerPanel.classList.toggle("editing", state.editing);
-	el.app?.classList.toggle("is-editing", state.editing);
-	el.editButton.disabled = !state.doc || !state.ready || state.exporting || document.body.hasAttribute("data-busy") || Boolean(sealPreview || resourceManager.pick);
-	el.editButton.setAttribute("data-pressed", String(state.editing));
-	el.editButton.title = state.editing ? "阅读" : "编辑";
-	el.saveButton.disabled = !state.doc || !state.ready || state.exporting || state.saving || (!state.editorInfo && !state.ofdBytes);
-	el.saveAsButton.disabled = el.saveButton.disabled;
-	el.editorTools.hidden = !state.editing;
+	if (el.viewerPanel.classList.contains("editing") !== state.editing) el.viewerPanel.classList.toggle("editing", state.editing);
+	if (el.app && el.app.classList.contains("is-editing") !== state.editing) el.app.classList.toggle("is-editing", state.editing);
+	setDisabled(el.editButton, !state.doc || !state.ready || state.exporting || document.body.hasAttribute("data-busy") || Boolean(sealPreview || resourceManager.pick));
+	setAttr(el.editButton, "data-pressed", state.editing);
+	const editTitle = state.editing ? "阅读" : "编辑";
+	if (el.editButton.title !== editTitle) el.editButton.title = editTitle;
+	const saveDisabled = !state.doc || !state.ready || state.exporting || state.saving || (!state.editorInfo && !state.ofdBytes);
+	setDisabled(el.saveButton, saveDisabled);
+	setDisabled(el.saveAsButton, saveDisabled);
+	setHidden(el.editorTools, !state.editing);
 	if (!state.editing) {
 		cancelScheduledObjectControlsUpdate();
 		headerFooterController.close();
 		tableController.cancelDrag();
 		tableController.closeGridPopover();
-		el.editNotice.hidden = true;
-		el.searchReplacePanel.hidden = true;
+		setHidden(el.editNotice, true);
+		setHidden(el.searchReplacePanel, true);
 		fontPicker.setDisabled(true);
 		sizePicker.setDisabled(true);
 		if (canvasEditor.enabled) canvasEditor.setEnabled(false);
 		return;
 	}
-	el.editNotice.textContent = state.editorInfo?.editWarnings?.join(" · ") || "";
-	el.editNotice.hidden = !el.editNotice.textContent;
+	const noticeText = state.editorInfo?.editWarnings?.join(" · ") || "";
+	setText(el.editNotice, noticeText);
+	setHidden(el.editNotice, !noticeText);
 	updateSearchReplaceControls();
 	updateEditorPageButtons();
 	const enabled = state.selectObjects && !state.panMode && !sealPreview && !resourceManager.pick;
 	canvasEditor.setEnabled(enabled);
-	el.undoButton.disabled = (!state.editorInfo?.canUndo && !canvasEditor.nudgeChanged?.()) || !state.ready || state.exporting;
-	el.redoButton.disabled = !state.editorInfo?.canRedo || !state.ready || state.exporting;
+	setDisabled(el.undoButton, (!state.editorInfo?.canUndo && !canvasEditor.nudgeChanged?.()) || !state.ready || state.exporting);
+	setDisabled(el.redoButton, !state.editorInfo?.canRedo || !state.ready || state.exporting);
 	updateObjectControls(canvasEditor.selected, false, objectControlsFingerprint(canvasEditor.selected));
 }
 
@@ -21994,33 +22089,32 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	lastObjectControlsFingerprint = fp;
 	const members = item?.items || (item ? [item] : []);
 	const disabled = !item || Boolean(item.draft) || !state.ready || state.exporting;
-	el.deleteObjectButton.disabled = disabled || !canEditObject(item, "delete");
-	el.copyObjectButton.disabled = disabled || !canEditObject(item, "copy");
-	el.objectStyleButton.disabled = disabled || !canEditObject(item, "transform");
+	setDisabled(el.deleteObjectButton, disabled || !canEditObject(item, "delete"));
+	setDisabled(el.copyObjectButton, disabled || !canEditObject(item, "copy"));
+	setDisabled(el.objectStyleButton, disabled || !canEditObject(item, "transform"));
 	const cropping = Boolean(canvasEditor.crop);
-	el.objectBoundsButton.disabled = disabled || cropping || !canEditObject(item, "transform");
-	el.objectAlign.disabled = disabled || cropping || !canEditObject(item, "arrange");
-	el.objectRotate.disabled = el.objectFlip.disabled = disabled || cropping || members.some(member => member.type === "Signature") || !canEditObject(item, members.some(member => member.scoped) ? "transform" : "arrange");
+	setDisabled(el.objectBoundsButton, disabled || cropping || !canEditObject(item, "transform"));
+	setDisabled(el.objectAlign, disabled || cropping || !canEditObject(item, "arrange"));
+	const rotateDisabled = disabled || cropping || members.some(member => member.type === "Signature") || !canEditObject(item, members.some(member => member.scoped) ? "transform" : "arrange");
+	setDisabled(el.objectRotate, rotateDisabled);
+	setDisabled(el.objectFlip, rotateDisabled);
 	const imageLike = Boolean(item && !item.items && (item.type === "ImageObject" || item.type === "Signature"));
-	el.cropImageButton.disabled = disabled || !imageLike || !canEditObject(item, "cropImage");
-	el.saveImageButton.disabled = disabled || Boolean(item.items) || !item.imageResource && !item.canSaveImage;
-	el.imageFit.disabled = el.cropImageButton.disabled || cropping || item.type !== "ImageObject" || Boolean(item.scoped && !canEditObject(item, "fitImage"));
-	const cropText = cropping ? "完成" : "裁剪";
-	if (el.cropImageButton.textContent !== cropText) el.cropImageButton.textContent = cropText;
-	el.cropImageButton.setAttribute("data-pressed", String(cropping));
-	const resetCropText = cropping ? "取消" : "还原";
-	if (el.resetCropButton.textContent !== resetCropText) el.resetCropButton.textContent = resetCropText;
+	setDisabled(el.cropImageButton, disabled || !imageLike || !canEditObject(item, "cropImage"));
+	setDisabled(el.saveImageButton, disabled || Boolean(item.items) || !item.imageResource && !item.canSaveImage);
+	setDisabled(el.imageFit, el.cropImageButton.disabled || cropping || item.type !== "ImageObject" || Boolean(item.scoped && !canEditObject(item, "fitImage")));
+	setText(el.cropImageButton, cropping ? "完成" : "裁剪");
+	setAttr(el.cropImageButton, "data-pressed", cropping);
+	setText(el.resetCropButton, cropping ? "取消" : "还原");
 	const hasCropBounds = Boolean(item?.imageBounds && ["x", "y", "width", "height"].some(key => Math.abs(item[key] - item.imageBounds[key]) >= 1e-9));
-	el.resetCropButton.disabled = !item?.items && canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && !(item.cropped || hasCropBounds);
+	setDisabled(el.resetCropButton, !item?.items && canEditObject(item, "resetCrop") ? disabled : el.cropImageButton.disabled || !cropping && !(item.cropped || hasCropBounds));
 	updateObjectDistribution(item, el.objectAlign.disabled);
-	el.editObjectButton.disabled = disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText) || objectParent(item) === null
+	setDisabled(el.editObjectButton, disabled || (item.items ? !item.items.every(member => member.type === "TextObject" && !member.richText) || objectParent(item) === null
 		: item.barcode ? !canEditObject(item, "update")
 		: item.type === "TableObject" ? !canEditObject(item, "table")
 		: !canEditObject(item, "children") && (item.type === "PathObject"
-		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : imageLike ? "replaceImage" : "update")));
-	const editObjectText = imageLike ? "替换" : "修改";
-	if (el.editObjectButton.textContent !== editObjectText) el.editObjectButton.textContent = editObjectText;
-	el.multiSelectButton.disabled = !state.editing || !canvasEditor.enabled || !state.ready || state.exporting;
+		|| !(item.type === "TextObject" && canEditObject(item, "rewriteText")) && !canEditObject(item, item.type === "TextObject" ? "textContent" : imageLike ? "replaceImage" : "update"))));
+	setText(el.editObjectButton, imageLike ? "替换" : "修改");
+	setDisabled(el.multiSelectButton, !state.editing || !canvasEditor.enabled || !state.ready || state.exporting);
 	const isTable = Boolean(item && !item.items && item.type === "TableObject" && item.table);
 	const selection = isTable ? currentTextStyle() : selectedText(item);
 	const text = isTable ? selection : selection ? currentTextStyle() : state.textDefaults;
@@ -22029,54 +22123,64 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	const textDisabled = !state.editing || !state.ready || state.exporting || Boolean(item?.items && !selection) || Boolean(canvasEditor.input?.composing);
 	fontPicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && !canEditObject(item, "replaceFont"));
 	sizePicker.setDisabled(textDisabled || text !== state.textDefaults && !item.draft && !isTable && !canEditObject(item, "reflow"));
-	el.textColorButton.disabled = el.textColor.disabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !isTable && !canEditObject(item, "paint");
+	const textColorDisabled = textDisabled || text !== state.textDefaults && !item.draft && !item.richText && !isTable && !canEditObject(item, "paint");
+	setDisabled(el.textColorButton, textColorDisabled);
+	setDisabled(el.textColor, textColorDisabled);
 	const formatsDisabled = textDisabled || selectionEditing || Boolean(item && !item.draft && !isTable && (!selection || !canEditObject(item, "textContent")));
 	const mixedFormat = !formatsDisabled && Boolean(canvasEditor.input?.rich || item?.richText || selection?.items || isTable);
 	for (const button of textFormatButtons) {
-		button.disabled = formatsDisabled;
+		setDisabled(button, formatsDisabled);
 		const key = button.dataset.textFormat;
-		button.setAttribute("data-pressed", !formatsDisabled && mixedFormat && text[key] === undefined ? "mixed" : String(!formatsDisabled && Boolean(text[key])));
+		setAttr(button, "data-pressed", !formatsDisabled && mixedFormat && text[key] === undefined ? "mixed" : String(!formatsDisabled && Boolean(text[key])));
 	}
-	textBackground.disabled = formatsDisabled;
+	setDisabled(textBackground, formatsDisabled);
 	const bgMixed = Boolean(mixedFormat && text.background === undefined);
-	textBackground.classList.toggle("mixed-color", bgMixed);
-	textBackground.dataset.mixed = bgMixed ? "1" : "";
+	if (textBackground.classList.contains("mixed-color") !== bgMixed) textBackground.classList.toggle("mixed-color", bgMixed);
+	const bgMixedVal = bgMixed ? "1" : "";
+	if (textBackground.dataset.mixed !== bgMixedVal) textBackground.dataset.mixed = bgMixedVal;
 	if (reset || textBackground.disabled || document.activeElement !== textBackground) {
-		textBackground.value = bgMixed ? "#010101" : text.background || textBackgroundChoice;
+		const nextBg = bgMixed ? "#010101" : text.background || textBackgroundChoice;
+		if (textBackground.value !== nextBg) textBackground.value = nextBg;
 	}
 	syncColorIndicator(textBackground);
 	const richHistory = canvasEditor.input?.rich || canvasEditor.input?.history;
 	if (richHistory) {
-		el.undoButton.disabled = textDisabled || richHistory.index === 0;
-		el.redoButton.disabled = textDisabled || richHistory.index === richHistory.entries.length - 1;
+		setDisabled(el.undoButton, textDisabled || richHistory.index === 0);
+		setDisabled(el.redoButton, textDisabled || richHistory.index === richHistory.entries.length - 1);
 	} else {
-		el.undoButton.disabled = (!state.editorInfo?.canUndo && !canvasEditor.nudgeChanged?.()) || !state.ready || state.exporting;
-		el.redoButton.disabled = !state.editorInfo?.canRedo || !state.ready || state.exporting;
+		setDisabled(el.undoButton, (!state.editorInfo?.canUndo && !canvasEditor.nudgeChanged?.()) || !state.ready || state.exporting);
+		setDisabled(el.redoButton, !state.editorInfo?.canRedo || !state.ready || state.exporting);
 	}
 	const tableCellEditing = Boolean(canvasEditor.input?.item?.tableCell);
-	el.textLineHeight.disabled = el.textSpacing.disabled = el.textSize.disabled || selectionEditing;
-	el.textWrap.disabled = el.textLineHeight.disabled || text === state.textDefaults || isTable || tableCellEditing;
+	const lineHeightDisabled = el.textSize.disabled || selectionEditing;
+	setDisabled(el.textLineHeight, lineHeightDisabled);
+	setDisabled(el.textSpacing, lineHeightDisabled);
+	setDisabled(el.textWrap, lineHeightDisabled || text === state.textDefaults || isTable || tableCellEditing);
 	const reflow = el.textReflow, positioned = canvasEditor.input?.source && (item?.selectionIDs || !canEditObject(item, "layoutKnown"));
-	reflow.hidden = !positioned;
-	el.textWrap.hidden = !!positioned;
-	reflow.disabled = textDisabled || !canEditObject(item, "reflow") || !!canvasEditor.input?.reflow;
-	el.paragraphButton.disabled = el.textLineHeight.disabled || isTable || tableCellEditing;
+	setHidden(reflow, !positioned);
+	setHidden(el.textWrap, !!positioned);
+	setDisabled(reflow, textDisabled || !canEditObject(item, "reflow") || !!canvasEditor.input?.reflow);
+	setDisabled(el.paragraphButton, lineHeightDisabled || isTable || tableCellEditing);
 	const alignDisabled = el.textSize.disabled || selectionEditing || Boolean(item?.selectionIDs);
 	const layoutKnown = text === state.textDefaults || Boolean(item?.draft) || isTable || canEditObject(item, "layoutKnown");
 	const rich = canvasEditor.input?.rich;
 	const alignment = isTable ? text.align ?? "" : item?.items && !item.paragraphIDs ? text.align ?? "" : rich ? richTextAlignment(rich.model, ...rich.selection()) : item?.richText ? richTextAlignment(item.richText) : layoutKnown ? text.align || "left" : "";
 	for (const button of textAlignButtons) {
-		button.disabled = alignDisabled;
-		button.setAttribute("data-pressed", String(!alignDisabled && alignment === button.dataset.textAlign));
+		setDisabled(button, alignDisabled);
+		setAttr(button, "data-pressed", !alignDisabled && alignment === button.dataset.textAlign);
 	}
-	el.textLineHeight.placeholder = (rich || item?.richText || item?.items || isTable) && text.paragraphHeight === undefined ? "混合" : layoutKnown ? "自动" : "原文";
-	el.textSpacing.placeholder = (rich || item?.richText || item?.items || isTable) && text.letterSpacing === undefined ? "混合" : layoutKnown ? "0" : "原文";
-	el.textWrap.setAttribute("data-pressed", !el.textWrap.disabled && selection?.items && text.wrap === undefined ? "mixed" : String(!el.textWrap.disabled && Boolean(text.wrap)));
+	const lineHeightPlaceholder = (rich || item?.richText || item?.items || isTable) && text.paragraphHeight === undefined ? "混合" : layoutKnown ? "自动" : "原文";
+	if (el.textLineHeight.placeholder !== lineHeightPlaceholder) el.textLineHeight.placeholder = lineHeightPlaceholder;
+	const spacingPlaceholder = (rich || item?.richText || item?.items || isTable) && text.letterSpacing === undefined ? "混合" : layoutKnown ? "0" : "原文";
+	if (el.textSpacing.placeholder !== spacingPlaceholder) el.textSpacing.placeholder = spacingPlaceholder;
+	setAttr(el.textWrap, "data-pressed", !el.textWrap.disabled && selection?.items && text.wrap === undefined ? "mixed" : String(!el.textWrap.disabled && Boolean(text.wrap)));
 	if (reset || document.activeElement !== el.textLineHeight) {
-		el.textLineHeight.value = text.paragraphHeight ? String(displayPoints(text.paragraphHeight)) : "";
+		const nextLH = text.paragraphHeight ? String(displayPoints(text.paragraphHeight)) : "";
+		if (el.textLineHeight.value !== nextLH) el.textLineHeight.value = nextLH;
 	}
 	if (reset || document.activeElement !== el.textSpacing) {
-		el.textSpacing.value = text.letterSpacing ? String(displayPoints(text.letterSpacing)) : "";
+		const nextSP = text.letterSpacing ? String(displayPoints(text.letterSpacing)) : "";
+		if (el.textSpacing.value !== nextSP) el.textSpacing.value = nextSP;
 	}
 	const hfActive = headerFooterController.isActive();
 	if (hfActive) {
@@ -22123,15 +22227,16 @@ function updateObjectControls(item, reset = false, fingerprint = null) {
 	const count = members[0]?.count || 0;
 	const canRaise = orders.some((order, i) => order !== count - orders.length + i);
 	const canLower = orders.some((order, i) => order !== i);
-	el.objectOrder.disabled = disabled || cropping || count <= orders.length || !canEditObject(item, "order")
+	const orderDisabled = disabled || cropping || count <= orders.length || !canEditObject(item, "order")
 		|| members.some(member => member.container !== members[0].container);
+	setDisabled(el.objectOrder, orderDisabled);
 	for (const option of el.objectOrder.options) {
-		option.disabled = el.objectOrder.disabled || (["up", "top"].includes(option.value) ? !canRaise : !canLower);
+		setDisabled(option, orderDisabled || (["up", "top"].includes(option.value) ? !canRaise : !canLower));
 	}
 }
 
 function updateAnnotationButton() {
-	el.annotationButton.setAttribute("data-pressed", String(state.renderAnnotations));
+	setAttr(el.annotationButton, "data-pressed", state.renderAnnotations);
 }
 
 function wasmCallOptions(options) {
@@ -22387,65 +22492,65 @@ function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab())
 	if (text) tab.progress = {text, percent};
 	if (status) tab.status = status;
 	if (!isForegroundDocument(tab)) return;
-	document.body.toggleAttribute("data-busy", busy);
-	el.newButton.disabled = false;
-	el.documentNewTab.disabled = workspace.closing;
-	el.pageLayoutButton.disabled = busy || !(state.doc?.pageCount > 1);
-	el.closeButton.disabled = !(state.doc || tab.opening || tab.error) || workspace.closing;
-	el.refreshAppButton.disabled = busy;
+	setToggleAttr(document.body, "data-busy", busy);
+	setDisabled(el.newButton, false);
+	setDisabled(el.documentNewTab, workspace.closing);
+	setDisabled(el.pageLayoutButton, busy || !(state.doc?.pageCount > 1));
+	setDisabled(el.closeButton, !(state.doc || tab.opening || tab.error) || workspace.closing);
+	setDisabled(el.refreshAppButton, busy);
 	updateStructureControls();
 	updateDocumentFontControls();
 	updateDocumentControls();
 	renderSecurity();
 	updateDisplayControls();
-	el.editButton.disabled = busy || Boolean(sealPreview || resourceManager.pick) || !state.doc || !state.ready || state.exporting;
-	el.closePanel.firstElementChild.inert = busy && !el.closePanel.open;
-	el.createForm.inert = busy && !state.imageImporting;
+	setDisabled(el.editButton, busy || Boolean(sealPreview || resourceManager.pick) || !state.doc || !state.ready || state.exporting);
+	setInert(el.closePanel.firstElementChild, busy && !el.closePanel.open);
+	setInert(el.createForm, busy && !state.imageImporting);
 	updateCreateOptions();
-	el.insertForm.inert = busy;
-	el.pageForm.inert = busy;
-	el.headerFooterForm.inert = busy;
-	el.paragraphForm.inert = busy;
-	el.infoForm.inert = busy;
-	el.documentForm.inert = busy;
-	el.versionForm.inert = busy;
-	el.attachmentForm.inert = busy;
-	el.annotationForm.inert = busy;
-	annotationFields.CreateForm.inert = busy;
-	el.importForm.inert = busy && !state.importing;
-	for (const input of [el.importFile, el.importRange, el.importPosition, el.importOutlines]) input.disabled = busy;
+	setInert(el.insertForm, busy);
+	setInert(el.pageForm, busy);
+	setInert(el.headerFooterForm, busy);
+	setInert(el.paragraphForm, busy);
+	setInert(el.infoForm, busy);
+	setInert(el.documentForm, busy);
+	setInert(el.versionForm, busy);
+	setInert(el.attachmentForm, busy);
+	setInert(el.annotationForm, busy);
+	setInert(annotationFields.CreateForm, busy);
+	setInert(el.importForm, busy && !state.importing);
+	for (const input of [el.importFile, el.importRange, el.importPosition, el.importOutlines]) setDisabled(input, busy);
 	updateImportControls(busy);
-	el.batchPagesForm.inert = busy;
-	el.objectStyleForm.inert = busy || Boolean(tab.exportingSelection);
-	el.objectBoundsForm.inert = busy;
-	el.outlineForm.inert = busy;
-	el.structureForm.inert = busy;
-	el.redactForm.inert = busy;
-	el.stampLibraryForm.inert = busy;
-	el.outlineList.inert = busy;
-	el.navigationTabs.inert = busy && !(tab.preparationBusy && operation?.preparing && operation.name === "ofdgoAnnotationInfos");
-	el.pageSelectionTools.inert = busy;
-	el.pageList.inert = busy;
-	el.annotationsPanel.inert = busy;
-	el.searchPanel.inert = busy;
-	el.editorTools.inert = busy || Boolean(sealPreview || resourceManager.pick);
-	el.structureList.inert = busy;
-	el.signatureList.inert = busy;
-	el.fontList.inert = busy;
-	el.docFontList.inert = busy;
+	setInert(el.batchPagesForm, busy);
+	setInert(el.objectStyleForm, busy || Boolean(tab.exportingSelection));
+	setInert(el.objectBoundsForm, busy);
+	setInert(el.outlineForm, busy);
+	setInert(el.structureForm, busy);
+	setInert(el.redactForm, busy);
+	setInert(el.stampLibraryForm, busy);
+	setInert(el.outlineList, busy);
+	setInert(el.navigationTabs, busy && !(tab.preparationBusy && operation?.preparing && operation.name === "ofdgoAnnotationInfos"));
+	setInert(el.pageSelectionTools, busy);
+	setInert(el.pageList, busy);
+	setInert(el.annotationsPanel, busy);
+	setInert(el.searchPanel, busy);
+	setInert(el.editorTools, busy || Boolean(sealPreview || resourceManager.pick));
+	setInert(el.structureList, busy);
+	setInert(el.signatureList, busy);
+	setInert(el.fontList, busy);
+	setInert(el.docFontList, busy);
 	if (!busy) {
 		if (resumeSearch) queueMicrotask(() => {
 			if (isForegroundDocument(tab) && !tab.busy && !tab.refreshPending && tab.state.searchPaused) searchDocument();
 		});
-		el.progressPanel.hidden = !state.saving;
+		setHidden(el.progressPanel, !state.saving);
 		if (state.saving) {
-			el.cancelExportButton.hidden = false;
+			setHidden(el.cancelExportButton, false);
 			setProgress("正在保存文档", null);
 		} else {
 			cancelPendingProgressPaint();
 		}
 		flushPendingFontTasks(tab);
-		if (wasBusy || bodyWasBusy || controlsPending) updateControls({ immediate: true });
+		if (!tab.aiBatch?.active && (wasBusy || bodyWasBusy || controlsPending)) updateControls({ immediate: true });
 		if (!state.editing && !state.exporting && state.openActionEnabled && !state.openActionTask
 			&& (state.openActionPending?.sequence === state.openSeq || state.openActionDocument
 				|| state.doc?.pages[state.pageIndex]?.id && state.doc.pages[state.pageIndex].id !== state.openActionPage && pageView.pageHasOpenAction(state.pageIndex))) scheduleOpenActions();
@@ -22455,11 +22560,14 @@ function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab())
 	sizePicker.close();
 	selectPicker.close();
 	tableController.closeGridPopover();
-	el.exportPanel.close();
+	if (el.exportPanel.open) el.exportPanel.close();
 	pageView.endPan();
-	el.progressPanel.hidden = !text;
+	setHidden(el.progressPanel, !text);
 	setProgress(text, percent, status);
-	if (operationRequest(tab)) { el.cancelExportButton.hidden = false; el.cancelExportButton.disabled = false; }
+	if (operationRequest(tab)) {
+		setHidden(el.cancelExportButton, false);
+		setDisabled(el.cancelExportButton, false);
+	}
 }
 
 function cancelPendingProgressPaint() {
@@ -22468,23 +22576,29 @@ function cancelPendingProgressPaint() {
 		progressFrame = 0;
 	}
 	pendingProgress = null;
+	if (el.progressPanel.hidden) progressPanelPainted = false;
 }
 
 function paintProgress(entry) {
 	if (!entry || !isForegroundDocument(entry.tab)) return;
-	if (entry.text && el.progressLabel.textContent !== entry.text) {
-		el.progressLabel.textContent = entry.text;
-	}
-	if (entry.status) {
-		setStatus(entry.status);
-	}
+	if (entry.text) setText(el.progressLabel, entry.text);
+	if (entry.status) setStatus(entry.status);
 	const hideTrack = entry.percent === null;
-	if (el.progressBar.parentElement.hidden !== hideTrack) {
-		el.progressBar.parentElement.hidden = hideTrack;
+	setHidden(el.progressBar.parentElement, hideTrack);
+	progressPanelPainted = !el.progressPanel.hidden;
+	if (hideTrack) {
+		if (lastProgressTransform !== "scaleX(0)") {
+			lastProgressTransform = "scaleX(0)";
+			el.progressBar.style.transform = "scaleX(0)";
+		}
+		return;
 	}
-	if (hideTrack) return;
 	const value = Math.max(0, Math.min(100, entry.percent));
-	el.progressBar.style.transform = `scaleX(${value / 100})`;
+	const nextTransform = `scaleX(${value / 100})`;
+	if (lastProgressTransform !== nextTransform) {
+		lastProgressTransform = nextTransform;
+		el.progressBar.style.transform = nextTransform;
+	}
 }
 
 function setProgress(text = "", percent = 0, status = "", tab = documentTab()) {
@@ -22492,7 +22606,8 @@ function setProgress(text = "", percent = 0, status = "", tab = documentTab()) {
 	if (status) tab.status = status;
 	if (!isForegroundDocument(tab)) return;
 	pendingProgress = { tab, text, percent, status };
-	if (percent === null || percent <= 0 || percent >= 100) {
+	const panelJustShown = !el.progressPanel.hidden && !progressPanelPainted;
+	if (panelJustShown || percent === null || percent <= 0 || percent >= 100) {
 		const immediate = pendingProgress;
 		cancelPendingProgressPaint();
 		paintProgress(immediate);
@@ -22509,7 +22624,7 @@ function setProgress(text = "", percent = 0, status = "", tab = documentTab()) {
 
 function setStatus(text) {
 	documentTab().status = text;
-	el.statusText.textContent = text;
+	setText(el.statusText, text);
 }
 
 function setEmpty(text) {
@@ -22561,6 +22676,42 @@ function resolveSaveDocumentFormat(file, formats) {
 	return formats[0];
 }
 
+function setDisabled(node, value) {
+	const next = Boolean(value);
+	if (node && node.disabled !== next) node.disabled = next;
+}
+
+function setHidden(node, value) {
+	const next = Boolean(value);
+	if (node && node.hidden !== next) node.hidden = next;
+}
+
+function setInert(node, value) {
+	const next = Boolean(value);
+	if (node && node.inert !== next) node.inert = next;
+}
+
+function setText(node, value) {
+	const next = String(value ?? "");
+	if (node && node.textContent !== next) node.textContent = next;
+}
+
+function setAttr(node, name, value) {
+	if (!node) return;
+	const next = String(value);
+	if (node.getAttribute(name) !== next) node.setAttribute(name, next);
+}
+
+function setToggleAttr(node, name, enabled) {
+	if (!node) return;
+	const next = Boolean(enabled);
+	if (node.hasAttribute(name) !== next) node.toggleAttribute(name, next);
+}
+
+function isOOXExportFormat(value) {
+	return OOX_EXPORT_FORMATS.has(value);
+}
+
 function exportFormatUsesDPI(value) {
 	return value === "png" || value === "jpg";
 }
@@ -22577,16 +22728,19 @@ function updateCompressionControl() {
 
 function updateExportControls() {
 	const format = exportFormatInfo(el.exportFormat.value);
-	el.exportDPI.disabled = !format || !exportFormatUsesDPI(format.value);
-	if (!el.exportSpecified.checked) el.exportSubmit.disabled = !format;
+	const isOOX = Boolean(format && isOOXExportFormat(format.value));
+	setDisabled(el.exportDPI, !format || !exportFormatUsesDPI(format.value));
+	setHidden(el.exportOOXLayoutRow, !isOOX);
+	setDisabled(el.exportOOXLayout, !isOOX);
+	if (!el.exportSpecified.checked) setDisabled(el.exportSubmit, !format);
 }
 
 function updateDPIControl() {
-	el.imageDPI.disabled = !state.ready || !state.doc || state.editing || state.exporting || document.body.hasAttribute("data-busy") || pageView.displayMode() !== "raster";
+	setDisabled(el.imageDPI, !state.ready || !state.doc || state.editing || state.exporting || document.body.hasAttribute("data-busy") || pageView.displayMode() !== "raster");
 	const dpiText = String(currentImageDPI());
 	const dpiTitle = `位图精度：${dpiText} DPI`;
 	if (el.imageDPI.title !== dpiTitle) el.imageDPI.title = dpiTitle;
-	if (el.dpiValue.textContent !== dpiText) el.dpiValue.textContent = dpiText;
+	setText(el.dpiValue, dpiText);
 	updateExportControls();
 	updateCompressionControl();
 }
@@ -23371,6 +23525,14 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 			updateWorkspaceDirty();
 		},
 		syncControls: updateControls,
+		exportDocument: async (t, format, indices = null, options = null) => {
+			const target = t || documentTab();
+			if (!target || target.closed || !target.state.doc) throw new Error("未开文档");
+			if (!isForegroundDocument(target)) throw new Error("请先切换到目标文档标签后再导出");
+			if (target.aiBatch?.active) await flushAIBatch(target, false);
+			if (!workspace.exportFormats.length) await loadExportFormats(target).catch(() => {});
+			return exportFile(true, indices, format, true, { ...options, copyOnly: true });
+		},
 		onInfoVisible: () => {
 			if (fontListDirty && isFontListVisible()) renderFontList(true);
 			const tab = documentTab();

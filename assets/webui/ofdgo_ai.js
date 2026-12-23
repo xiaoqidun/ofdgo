@@ -189,7 +189,7 @@ const AI_PROMPTS = {
 			"用简洁中文回复最终结果，不使用表情符号。",
 		];
 		const lines = [
-			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏与编辑当前OFD/PDF/XPS/DOCX/XLSX/PPTX文档，每次编辑实时生效且可撤销。",
+			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏、导出与编辑当前OFD/PDF/XPS/DOCX/XLSX/PPTX文档，每次编辑实时生效且可撤销。",
 			"原则：",
 			...rules.map((r, i) => `${i + 1}.${r}`),
 		];
@@ -5490,6 +5490,98 @@ const AI_TOOLS = [
 			return { detail: `共${count}处`, result: report };
 		},
 	},
+	{
+		name: "export_document",
+		label: a => {
+			const fmt = String(a?.format || "").trim().toUpperCase();
+			return fmt ? `导出${fmt}` : "导出文档";
+		},
+		description: "将当前文档或指定页范围导出/转换为OFD、PDF、DOCX、XLSX、PPTX、XPS、OXPS、PNG、JPG、SVG或TXT，支持压缩等级与Office版式模式。",
+		parameters: {
+			type: "object",
+			properties: {
+				format: {
+					type: "string",
+					enum: ["ofd", "pdf", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"],
+					description: "目标格式，如docx、xlsx、pptx、pdf、ofd",
+				},
+				compression: {
+					type: "string",
+					enum: ["unchanged", "lossless", "light", "medium", "strong"],
+					description: "压缩等级：unchanged原始、lossless无损、light轻压、medium均衡、strong强压，默认unchanged",
+				},
+				ooxLayout: {
+					type: "string",
+					enum: ["auto", "flow", "exact"],
+					description: "Office导出(docx/xlsx/pptx)版式模式：auto自动、flow流式、exact保真，默认auto",
+				},
+				ooxEmbedFonts: { type: "boolean", description: "Office导出是否尝试嵌入字体" },
+				ooxPreserveVectors: { type: "boolean", description: "Office导出是否保留矢量路径" },
+				pages: { type: "string", description: "可选页码范围如1-3,5，留空为全部页" },
+				dpi: { type: "number", description: "可选图片导出DPI，如150或300" },
+				fallbackRasterDPI: { type: "number", description: "可选复杂图元回退光栅DPI" },
+			},
+			required: ["format"],
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			const format = String(args.format || "").trim().toLowerCase();
+			const allowedFormats = new Set(["ofd", "pdf", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"]);
+			if (!allowedFormats.has(format)) throw new Error(`不支持的目标格式：${format || "空"}`);
+			const compressionPreset = String(args.compression || "unchanged").trim().toLowerCase() || "unchanged";
+			const compressionMap = {
+				unchanged: { mode: 0 },
+				lossless: { mode: 1 },
+				light: { mode: 2, level: 0 },
+				medium: { mode: 2, level: 1 },
+				strong: { mode: 2, level: 2 },
+			};
+			const compression = compressionMap[compressionPreset];
+			if (!compression) throw new Error(`无效的压缩等级：${compressionPreset}`);
+			const isOOX = format === "docx" || format === "xlsx" || format === "pptx";
+			const ooxLayout = isOOX ? (String(args.ooxLayout || "auto").trim().toLowerCase() || "auto") : "";
+			if (isOOX && !["auto", "flow", "exact"].includes(ooxLayout)) {
+				throw new Error(`无效的Office版式模式：${ooxLayout}`);
+			}
+			const rawPages = String(args.pages || "").trim();
+			let indices = null;
+			if (rawPages) {
+				indices = await ctx.callWASM("ofdgoParsePageRange", rawPages);
+				if (!Array.isArray(indices) || !indices.length) throw new Error("页码范围无效");
+			}
+			const options = { compression };
+			if (isOOX) {
+				options.ooxLayout = ooxLayout;
+				if (typeof args.ooxEmbedFonts === "boolean") options.ooxEmbedFonts = args.ooxEmbedFonts;
+				if (typeof args.ooxPreserveVectors === "boolean") options.ooxPreserveVectors = args.ooxPreserveVectors;
+			}
+			if (Number.isFinite(Number(args.dpi)) && Number(args.dpi) > 0) options.dpi = Number(args.dpi);
+			if (Number.isFinite(Number(args.fallbackRasterDPI)) && Number(args.fallbackRasterDPI) > 0) options.fallbackRasterDPI = Number(args.fallbackRasterDPI);
+			const exported = await ctx.exportDocument(format, indices, options);
+			if (!exported?.ok) {
+				if (exported?.canceled) {
+					return { detail: "已取消", result: { ok: false, canceled: true, format, compression: compressionPreset, ...(isOOX ? { ooxLayout } : {}) } };
+				}
+				throw new Error(exported?.error || "导出失败");
+			}
+			const layoutLabels = { auto: "自动", flow: "流式", exact: "保真" };
+			const compLabels = { unchanged: "原始", lossless: "无损", light: "轻压", medium: "均衡", strong: "强压" };
+			const parts = [format.toUpperCase()];
+			if (compressionPreset !== "unchanged") parts.push(compLabels[compressionPreset]);
+			if (isOOX && ooxLayout !== "auto") parts.push(layoutLabels[ooxLayout]);
+			if (indices) parts.push(`${indices.length}页`);
+			return {
+				detail: parts.join(" · "),
+				result: {
+					ok: true,
+					format,
+					compression: compressionPreset,
+					...(isOOX ? { ooxLayout } : {}),
+					...(indices ? { pages: indices.map(i => i + 1) } : {}),
+				},
+			};
+		},
+	},
 ];
 
 const TOOL_MAP = new Map(AI_TOOLS.map(t => [t.name, t]));
@@ -8462,7 +8554,7 @@ class AssistantController {
 				let tabClosed = false;
 				const rawToolOutputs = [];
 				const batchRefreshTools = result.toolCalls.length > 1;
-				const visualReadTools = new Set(["inspect_page_image", "navigate_page"]);
+				const visualReadTools = new Set(["inspect_page_image", "navigate_page", "export_document"]);
 				const concurrentReadTools = new Set(["read_content", "read_pages_text", "search_text", "inspect_page_image", "get_document_info"]);
 				const isConcurrentReadTool = name => concurrentReadTools.has(name) || (name === "list_page_objects" && Boolean(ownerTab?.state?.editing));
 				const maxReadConcurrency = nativeHost ? Math.min(4, Math.max(2, nativeHost.parallelism || 2)) : 2;
@@ -9459,6 +9551,11 @@ export function createAssistantFeature(api) {
 					if (onTabChange) onTabChange(target);
 				}), signal);
 				return info;
+			},
+			exportDocument: (format, indices = null, options = null) => {
+				assertOwnerAlive();
+				if (typeof api.exportDocument !== "function") throw new Error("当前环境暂不支持自动导出");
+				return raceAbort(api.exportDocument(ownerTab, format, indices, options), signal);
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};
