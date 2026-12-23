@@ -288,7 +288,7 @@ func SubsetSFNTCompactWithRemap(sfnt *SFNT, glyphs []uint16) ([]byte, map[uint16
 }
 
 // SubsetSFNTForPDFParsed 按PDF子集CID顺序裁剪静态TrueType或CFF字体，保持前len(glyphs)项字形编号恒等映射
-// 对CIDFontType2依据ISO 32000-1 §9.9 Table 126剥离冗余多语言name与cmap表，免除全量reverseCmap反建并按需懒读字形
+// 对CIDFontType2依据ISO 32000-1第9.9节表126剥离冗余多语言name与cmap表，免除全量reverseCmap反建并按需懒读字形
 // 入参: sfnt 已解析字体, glyphs 按子集CID排列的源字形编号，首项为0
 // 返回: []byte 紧凑字体子集, error 格式或裁剪错误
 func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
@@ -852,7 +852,7 @@ func subsetCompactSFNTFont(sfnt *SFNT, glyphs []uint16, sourceMapping map[rune]u
 	return data, err
 }
 
-// subsetCompactSFNTForPDF 依据ISO 32000-1 §9.9 Table 126生成CIDFontType2嵌入子集，剥离name与cmap并按需懒读字形
+// subsetCompactSFNTForPDF 依据ISO 32000-1第9.9节表126生成CIDFontType2嵌入子集，剥离name与cmap并按需懒读字形
 // 入参: sfnt 已解析静态TrueType字体, glyphs 按子集CID顺序排列的源字形编号
 // 返回: []byte 紧凑TrueType子集, error 格式或读取错误
 func subsetCompactSFNTForPDF(sfnt *SFNT, glyphs []uint16) ([]byte, error) {

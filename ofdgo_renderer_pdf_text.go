@@ -685,7 +685,7 @@ func probePDFRawJPEG(ctx context.Context, data []byte, checkColor bool) (int, in
 	return 0, 0, "", false
 }
 
-// probePDFRawPNG 按ISO 32000-1 §7.4.4.3严格白名单校验非交错8位PNG并返回IDAT直通流描述
+// probePDFRawPNG 按ISO 32000-1第7.4.4.3节严格白名单校验非交错8位PNG并返回IDAT直通流描述
 // 入参: ctx 取消Context, data PNG原始字节, checkColor 是否对色彩辅助块校验非sRGB变换
 // 返回: *codecpdf.RawImage 直通图像流，不满足白名单时返回nil
 func probePDFRawPNG(ctx context.Context, data []byte, checkColor bool) *codecpdf.RawImage {
