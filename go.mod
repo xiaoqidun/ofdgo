@@ -12,7 +12,7 @@ require (
 	github.com/xiaoqidun/jbig2 v1.2.5
 	github.com/xiaoqidun/jxlgo v1.0.6
 	github.com/xiaoqidun/jxrgo v1.0.9
-	github.com/xiaoqidun/ooxgo v0.0.0-20261223012917-7f9f904cb714
+	github.com/xiaoqidun/ooxgo v0.0.0-20261223065529-8e4378bb4263
 	github.com/xiaoqidun/pdfgo v1.1.14
 	github.com/xiaoqidun/xpsgo v1.0.12
 	golang.org/x/image v0.49.0

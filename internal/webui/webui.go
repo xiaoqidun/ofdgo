@@ -7183,6 +7183,9 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		if v := optionsArg.Get("fastPreview"); v.Type() == platformTypeBoolean {
 			importOpts.FastPreview = v.Bool()
 		}
+		if v := optionsArg.Get("skipHiddenSlides"); v.Type() == platformTypeBoolean {
+			importOpts.SkipHiddenSlides = v.Bool()
+		}
 		if v := optionsArg.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 			importOpts.FallbackRasterDPI = v.Float()
 		}
@@ -7958,6 +7961,9 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	}
 	if value := settings.Get("strict"); value.Type() == platformTypeBoolean {
 		options.Strict = value.Bool()
+	}
+	if value := settings.Get("skipHiddenSlides"); value.Type() == platformTypeBoolean {
+		options.SkipHiddenSlides = value.Bool()
 	}
 	if value := settings.Get("fallbackRasterDPI"); value.Type() == platformTypeNumber {
 		options.FallbackRasterDPI = value.Float()
@@ -12184,6 +12190,9 @@ func (e *businessEngine) externalImportOptionsFromJS(value platformValue) (ofdgo
 	if v := value.Get("strict"); v.Type() == platformTypeBoolean {
 		opts.Strict = v.Bool()
 	}
+	if v := value.Get("skipHiddenSlides"); v.Type() == platformTypeBoolean {
+		opts.SkipHiddenSlides = v.Bool()
+	}
 	if v := value.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 		opts.FallbackRasterDPI = v.Float()
 	}
@@ -12406,6 +12415,9 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 	}
 	if v := settings.Get("strict"); v.Type() == platformTypeBoolean {
 		opts.Strict = v.Bool()
+	}
+	if v := settings.Get("skipHiddenSlides"); v.Type() == platformTypeBoolean {
+		opts.SkipHiddenSlides = v.Bool()
 	}
 	if v := settings.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 		opts.FallbackRasterDPI = v.Float()

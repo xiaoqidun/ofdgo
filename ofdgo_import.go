@@ -40,6 +40,7 @@ type Diagnostic struct {
 // FallbackRasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // LazyNavigation为true时PDF打开阶段跳过大纲、附件与文档打开动作解析，于EnsureNavigation、Step或Finish时补齐
 // FastPreview为true时PDF渐进转换启用无损PNG快速压缩档、跳过JPEG二次Huffman与照片双遍PNG对比，普通导入与另存保持默认最优编码
+// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片
 type ImportOptions struct {
 	Runtime           *Runtime
 	InputFormat       string
@@ -52,6 +53,7 @@ type ImportOptions struct {
 	Strict            bool
 	LazyNavigation    bool
 	FastPreview       bool
+	SkipHiddenSlides  bool
 	FallbackRasterDPI float64
 	Compression       CompressionOptions
 	ResolveFile       PDFFileResolver

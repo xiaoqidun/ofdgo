@@ -3837,6 +3837,22 @@ function sameOutlinePath(a, b) {
 	return true;
 }
 
+function outlinesEqual(a, b) {
+	if (a === b) return true;
+	const la = Array.isArray(a) ? a.length : 0;
+	const lb = Array.isArray(b) ? b.length : 0;
+	if (la !== lb) return false;
+	if (la === 0) return true;
+	for (let i = 0; i < la; i++) {
+		const x = a[i], y = b[i];
+		if (x === y) continue;
+		if (!x || !y) return false;
+		if ((x.title || "") !== (y.title || "") || (x.page || 0) !== (y.page || 0) || Boolean(x.expanded) !== Boolean(y.expanded) || (x.actionCount || 0) !== (y.actionCount || 0) || x.left !== y.left || x.top !== y.top || x.right !== y.right || x.bottom !== y.bottom || x.zoom !== y.zoom || x.x !== y.x || x.y !== y.y) return false;
+		if (!outlinesEqual(x.children, y.children)) return false;
+	}
+	return true;
+}
+
 function updateOutlinePosition() {
 	if (state.outlineAction !== "move") return;
 	const parent = JSON.parse(el.outlineParent.value);
@@ -8984,7 +9000,15 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				if (name === "ofdgoUpdateInfo") {
 					for (const key of [...INFO_FIELDS, "keywords", "customData", "documents", "documentIndex"]) tab.state.doc[key] = doc[key];
 					updateWorkspaceDirty();
-					if (isForegroundDocument(tab)) { renderMeta(); updateControls(); }
+					if (isForegroundDocument(tab)) {
+						if (ai && tab.aiBatch?.active) {
+							tab.aiBatch.infoDirty = true;
+							updateControls();
+						} else {
+							renderMeta();
+							updateControls();
+						}
+					}
 					return true;
 				}
 				if (name === "ofdgoChangeOutline" || name === "ofdgoMoveOutline") {
@@ -8992,7 +9016,15 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 					tab.state.doc.outlines = doc.outlines;
 					tab.state.outlineSelection = doc.outlinePath;
 					updateWorkspaceDirty();
-					if (isForegroundDocument(tab)) { renderOutlines(false); updateControls(); }
+					if (isForegroundDocument(tab)) {
+						if (ai && tab.aiBatch?.active) {
+							tab.aiBatch.outlinesDirty = true;
+							updateControls();
+						} else {
+							renderOutlines(false);
+							updateControls();
+						}
+					}
 					return true;
 				}
 				tab.state.doc = doc;
@@ -9086,14 +9118,18 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 		const view = restoredView;
 		const location = name === "ofdgoUndo" ? view?.before : view?.after;
 		const restoredIndex = location ? pageIndexByID(doc.pages, location.page) : -1;
-		if (restoring && JSON.stringify(doc.outlines) !== JSON.stringify(state.doc.outlines)) {
+		if (restoring && !outlinesEqual(doc.outlines, state.doc.outlines)) {
 			state.outlineSelection = null;
 			state.outlineExpanded.clear();
 		}
 		setEditorInfo(doc);
 		if (name === "ofdgoUpdateInfo") {
 			for (const key of [...INFO_FIELDS, "keywords", "customData", "documents", "documentIndex"]) state.doc[key] = doc[key];
-			renderMeta();
+			if (ai && tab.aiBatch?.active) {
+				tab.aiBatch.infoDirty = true;
+			} else {
+				renderMeta();
+			}
 			updateControls();
 			rememberEditorView(before, revision);
 			return true;
@@ -9102,8 +9138,12 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			remapOutlineExpansion(name, args, doc.outlinePath);
 			state.doc.outlines = doc.outlines;
 			state.outlineSelection = doc.outlinePath;
-			renderOutlines(false);
-			if (!ai) showNavigation(el.outlinesTab);
+			if (ai && tab.aiBatch?.active) {
+				tab.aiBatch.outlinesDirty = true;
+			} else {
+				renderOutlines(false);
+				if (!ai) showNavigation(el.outlinesTab);
+			}
 			updateControls();
 			rememberEditorView(before, revision);
 			return true;
@@ -9482,7 +9522,7 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 	}
 	preserveDocumentDetails(doc, previousDoc);
 	state.doc = doc;
-	if (JSON.stringify(doc.outlines) !== JSON.stringify(previousDoc?.outlines)) renderOutlines(false);
+	if (!outlinesEqual(doc.outlines, previousDoc?.outlines)) renderOutlines(false);
 	const search = state.searchQuery ? refreshSearchPages([index], openSeq) : null;
 	if (search) {
 		state.searchRefreshPromise = search;
@@ -9647,7 +9687,7 @@ async function refreshAppendedPages(doc, prevCount, changedPages, targetPageInde
 	const tab = documentTab();
 	const previousDoc = previousDocOverride || state.doc;
 	const prevLayout = previousDoc?.pageCount > 1 ? state.pageLayoutPreference : 1;
-	const outlinesChanged = JSON.stringify(doc.outlines) !== JSON.stringify(previousDoc?.outlines);
+	const outlinesChanged = !outlinesEqual(doc.outlines, previousDoc?.outlines);
 	const deferDetails = Boolean(tab?.aiBatch?.active);
 	const retained = (doc.detailsUnchanged && !doc.detailsPending && !doc.detailsError) || deferDetails;
 	if (deferDetails && (!doc.detailsUnchanged || doc.detailsPending || doc.detailsError)) {
@@ -9713,7 +9753,7 @@ async function refreshAppendedPages(doc, prevCount, changedPages, targetPageInde
 async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, clearSelection = false, selection = null, skipScroll = false, previousDocOverride = null) {
 	const tab = documentTab();
 	const previousDoc = previousDocOverride || state.doc;
-	const outlinesChanged = JSON.stringify(doc.outlines) !== JSON.stringify(previousDoc?.outlines);
+	const outlinesChanged = !outlinesEqual(doc.outlines, previousDoc?.outlines);
 	const deferDetails = Boolean(tab?.aiBatch?.active);
 	const retained = (doc.detailsUnchanged && !doc.detailsPending && !doc.detailsError) || deferDetails;
 	if (deferDetails && (!doc.detailsUnchanged || doc.detailsPending || doc.detailsError)) {
@@ -9784,7 +9824,7 @@ function collectVisibleRefreshIndices(targetPageIndex, pageCount) {
 async function refreshAllPagesInPlace(doc, targetPageIndex, openSeq, clearSelection = false, selection = null, options = {}) {
 	const tab = documentTab();
 	const previousDoc = options.previousDoc || state.doc;
-	const outlinesChanged = JSON.stringify(doc.outlines) !== JSON.stringify(previousDoc?.outlines);
+	const outlinesChanged = !outlinesEqual(doc.outlines, previousDoc?.outlines);
 	const deferDetails = Boolean(options.deferDetails ?? tab?.aiBatch?.active);
 	const retained = Boolean(options.reuseDetails) || (doc.detailsUnchanged && !doc.detailsPending && !doc.detailsError) || deferDetails;
 	if (deferDetails && (!doc.detailsUnchanged || doc.detailsPending || doc.detailsError)) {
@@ -12844,14 +12884,21 @@ function completeSource(tab, force = false) {
 				releaseNative(pendingRelease).catch(() => {});
 			}
 			state.conversionWarnings = JSON.parse(result.warnings || "null") || [];
+			const prevOutlines = state.doc?.outlines;
+			let outlinesChanged = false;
 			if (!state.editorInfo && result.doc) {
 				if (result.doc.format && result.doc.format !== "ofd") state.sourceFormat = String(result.doc.format).toLowerCase();
 				const normalized = normalizeDocument(result.doc);
 				if (normalized && !normalized.pages && state.doc?.pages) delete normalized.pages;
 				Object.assign(state.doc, normalized);
 				invoiceDocuments.delete(state.doc);
+				outlinesChanged = !outlinesEqual(state.doc.outlines, prevOutlines);
+			} else if (state.editorInfo && state.doc && result.doc?.outlines?.length && !state.doc.outlines?.length) {
+				state.doc.outlines = result.doc.outlines;
+				outlinesChanged = true;
 			}
 			if (isForegroundDocument(tab)) {
+				if (outlinesChanged) renderOutlines(false);
 				updateControls();
 				loadDocumentDetails(state.openSeq);
 				if (el.annotationsTab.getAttribute("data-selected") === "true" && !el.annotationsTab.hidden) {
@@ -21756,11 +21803,11 @@ function updateControls(options = {}) {
 		controlsAppliedInFrame = true;
 		applyControlsNow({ light });
 	}
-	if (!controlsFrame) {
+	if (!inAIBatch && !controlsFrame) {
 		controlsFrame = requestAnimationFrame(() => {
 			controlsFrame = 0;
 			controlsAppliedInFrame = false;
-			if (!controlsPending) return;
+			if (!controlsPending || documentTab()?.aiBatch?.active) return;
 			const nextLight = controlsPendingLight;
 			controlsPending = false;
 			controlsPendingLight = true;
@@ -23175,7 +23222,7 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 
 function beginAIBatch(tab) {
 	if (!tab || tab.closed) return;
-	tab.aiBatch = { active: true, dirtyPages: new Set(), allDirty: false, initialDoc: null, lastDoc: null, clearSelection: false, detailsChanged: false, appended: false, prevCount: 0, targetPage: -1 };
+	tab.aiBatch = { active: true, dirtyPages: new Set(), allDirty: false, initialDoc: null, lastDoc: null, clearSelection: false, detailsChanged: false, appended: false, prevCount: 0, targetPage: -1, outlinesDirty: false, infoDirty: false };
 }
 
 async function flushAIBatch(tab, end = false) {
@@ -23190,6 +23237,8 @@ async function flushAIBatch(tab, end = false) {
 	const appended = batch.appended;
 	const prevCount = batch.prevCount;
 	const targetPage = batch.targetPage;
+	const outlinesDirty = batch.outlinesDirty;
+	const infoDirty = batch.infoDirty;
 	batch.dirtyPages.clear();
 	batch.allDirty = false;
 	batch.initialDoc = null;
@@ -23198,80 +23247,96 @@ async function flushAIBatch(tab, end = false) {
 	batch.appended = false;
 	batch.prevCount = 0;
 	batch.targetPage = -1;
-	if (end) {
+	batch.outlinesDirty = false;
+	batch.infoDirty = false;
+	if (end) batch.detailsChanged = false;
+	try {
+		if (!tab || tab.closed) return;
+		const scrollToBatchTarget = async (openSeq) => {
+			if (targetPage < 0 || !isForegroundDocument(tab) || !tab.state.doc?.pageCount || openSeq !== tab.state.openSeq) return;
+			const dest = Math.max(0, Math.min(targetPage, tab.state.doc.pageCount - 1));
+			const st = tab.state;
+			const pairIdx = st.pageLayout > 1 ? pageView.pairPageIndex(st.pageIndex) : -1;
+			const rendered = Boolean(pageView.pageShell(dest)?.classList.contains("rendered"));
+			const alreadyVisible = rendered && (st.pageIndex === dest || pairIdx === dest || pageView.isPageInViewport(dest));
+			if (!alreadyVisible) {
+				await runViewAction(() => pageView.renderPage(dest, { fit: false }));
+			}
+		};
+		if (!doc || (!pages.length && !allDirty)) {
+			if (isForegroundDocument(tab)) {
+				if (outlinesDirty || (doc && initialDoc && !outlinesEqual(doc.outlines, initialDoc.outlines))) {
+					renderOutlines(false);
+				}
+				if (infoDirty) renderMeta();
+			}
+			await scrollToBatchTarget(tab.state.openSeq);
+			if (end && detailsChanged && isForegroundDocument(tab) && tab.state.doc) {
+				loadDocumentDetails(tab.state.openSeq);
+			}
+			return;
+		}
 		batch.detailsChanged = false;
-		tab.aiBatch = null;
-	}
-	if (!tab || tab.closed) return;
-	const scrollToBatchTarget = async (openSeq) => {
-		if (targetPage < 0 || !isForegroundDocument(tab) || !tab.state.doc?.pageCount || openSeq !== tab.state.openSeq) return;
-		const dest = Math.max(0, Math.min(targetPage, tab.state.doc.pageCount - 1));
-		const st = tab.state;
-		const pairIdx = st.pageLayout > 1 ? pageView.pairPageIndex(st.pageIndex) : -1;
-		const rendered = Boolean(pageView.pageShell(dest)?.classList.contains("rendered"));
-		const alreadyVisible = rendered && (st.pageIndex === dest || pairIdx === dest || pageView.isPageInViewport(dest));
-		if (!alreadyVisible) {
-			await runViewAction(() => pageView.renderPage(dest, { fit: false }));
-		}
-	};
-	if (!doc || (!pages.length && !allDirty)) {
-		if (doc && initialDoc && isForegroundDocument(tab) && JSON.stringify(doc.outlines) !== JSON.stringify(initialDoc.outlines)) {
-			renderOutlines(false);
-		}
-		await scrollToBatchTarget(tab.state.openSeq);
-		if (end && detailsChanged && isForegroundDocument(tab) && tab.state.doc) {
-			loadDocumentDetails(tab.state.openSeq);
-		}
-		if (end && isForegroundDocument(tab) && controlsPending) updateControls({ immediate: true });
-		return;
-	}
-	batch.detailsChanged = false;
-	if (isForegroundDocument(tab) && tab.state.doc === doc) {
-		let currentOpenSeq = tab.state.openSeq;
-		const pageIdx = targetPage >= 0 ? Math.min(targetPage, Math.max(0, doc.pageCount - 1)) : Math.min(tab.state.pageIndex, Math.max(0, doc.pageCount - 1));
-		if (appended) {
-			const appendedPages = allDirty ? Array.from({ length: doc.pageCount }, (_, i) => i) : pages;
-			if (tab.state.pageWindow) {
-				await refreshAppendedPages(doc, prevCount, appendedPages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc);
+		if (isForegroundDocument(tab) && tab.state.doc === doc) {
+			let currentOpenSeq = tab.state.openSeq;
+			let fullReopen = false;
+			const pageIdx = targetPage >= 0 ? Math.min(targetPage, Math.max(0, doc.pageCount - 1)) : Math.min(tab.state.pageIndex, Math.max(0, doc.pageCount - 1));
+			if (appended) {
+				const appendedPages = allDirty ? Array.from({ length: doc.pageCount }, (_, i) => i) : pages;
+				if (tab.state.pageWindow) {
+					await refreshAppendedPages(doc, prevCount, appendedPages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc);
+				} else {
+					fullReopen = true;
+					currentOpenSeq = advanceDocumentSequence(true);
+					await openDocument({
+						doc, openSeq: currentOpenSeq, skipAutoFonts: true, pageIndex: pageIdx, fitMode: tab.state.fitMode, scale: tab.state.scale,
+						keepPreview: true, preserveThumbnails: true, silentBusy: true, clearSelection: clearSel, selection: null,
+					});
+				}
+			} else if (allDirty && tab.state.pageWindow?.nodes?.size > 0) {
+				await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc, deferDetails: !end });
+			} else if (!allDirty && pages.length === 1 && pageView.pageShell(pages[0])) {
+				await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc });
+			} else if (!allDirty) {
+				await refreshChangedPages(doc, pages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc);
 			} else {
+				fullReopen = true;
 				currentOpenSeq = advanceDocumentSequence(true);
 				await openDocument({
 					doc, openSeq: currentOpenSeq, skipAutoFonts: true, pageIndex: pageIdx, fitMode: tab.state.fitMode, scale: tab.state.scale,
 					keepPreview: true, preserveThumbnails: true, silentBusy: true, clearSelection: clearSel, selection: null,
 				});
 			}
-		} else if (allDirty && tab.state.pageWindow?.nodes?.size > 0) {
-			await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc, deferDetails: !end });
-		} else if (!allDirty && pages.length === 1 && pageView.pageShell(pages[0])) {
-			await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc });
-		} else if (!allDirty) {
-			await refreshChangedPages(doc, pages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc);
-		} else {
-			currentOpenSeq = advanceDocumentSequence(true);
-			await openDocument({
-				doc, openSeq: currentOpenSeq, skipAutoFonts: true, pageIndex: pageIdx, fitMode: tab.state.fitMode, scale: tab.state.scale,
-				keepPreview: true, preserveThumbnails: true, silentBusy: true, clearSelection: clearSel, selection: null,
-			});
+			if (!fullReopen && isForegroundDocument(tab) && currentOpenSeq === tab.state.openSeq) {
+				if (outlinesDirty && outlinesEqual(doc.outlines, initialDoc?.outlines)) renderOutlines(false);
+				if (infoDirty) renderMeta();
+			}
+			await scrollToBatchTarget(currentOpenSeq);
+			if (isForegroundDocument(tab) && currentOpenSeq === tab.state.openSeq && el.annotationsTab.getAttribute("data-selected") === "true") {
+				await loadAnnotationSummary();
+			}
+		} else if (!tab.closed) {
+			if (targetPage >= 0 && tab.state.doc?.pageCount > 0) {
+				tab.state.pageIndex = Math.max(0, Math.min(targetPage, tab.state.doc.pageCount - 1));
+			}
+			if (allDirty) {
+				clearTabPageCaches(tab.state);
+			} else {
+				for (const idx of pages) {
+					tab.state.pageCache.delete(idx);
+					tab.state.thumbCache.delete(idx);
+					tab.state.detachedPages.delete(idx);
+				}
+			}
+			await refreshDocumentTab(tab);
 		}
-		await scrollToBatchTarget(currentOpenSeq);
-		if (isForegroundDocument(tab) && currentOpenSeq === tab.state.openSeq && el.annotationsTab.getAttribute("data-selected") === "true") {
-			await loadAnnotationSummary();
-		}
-		if (end && isForegroundDocument(tab) && controlsPending) updateControls({ immediate: true });
-	} else if (!tab.closed) {
-		if (targetPage >= 0 && tab.state.doc?.pageCount > 0) {
-			tab.state.pageIndex = Math.max(0, Math.min(targetPage, tab.state.doc.pageCount - 1));
-		}
-		if (allDirty) {
-			clearTabPageCaches(tab.state);
-		} else {
-			for (const idx of pages) {
-				tab.state.pageCache.delete(idx);
-				tab.state.thumbCache.delete(idx);
-				tab.state.detachedPages.delete(idx);
+	} finally {
+		if (end) {
+			if (tab && tab.aiBatch === batch) tab.aiBatch = null;
+			if (tab && !tab.closed && isForegroundDocument(tab) && controlsPending) {
+				updateControls({ immediate: true, light: controlsPendingLight });
 			}
 		}
-		await refreshDocumentTab(tab);
 	}
 }
 

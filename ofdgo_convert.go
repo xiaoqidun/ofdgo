@@ -88,6 +88,7 @@ type ConvertProgress struct {
 // PageRange使用一基页码表达式，与Pages互斥，空字符串表示全部页面
 // SkipUnchanged仅在未压缩、源格式与目标相同、未选页且字体无变更时不写出数据
 // Strict禁止日期兼容、恢复缺失资源或非无损语义回退，默认在报告中记录诊断警告
+// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片
 // FallbackRasterDPI指定导入局部合成与复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // Credentials用于受保护OFD、PDF及Office解密；PasswordUTF8启用PDF UTF-8口令标准准备
 // OutputPassword非空时对支持加密的输出格式(OFD/PDF/DOCX/XLSX/PPTX)启用加密写出(OFD使用GM/T0099 SM4，PDF使用AES-256，Office使用Agile AES-256)
@@ -118,6 +119,7 @@ type ConvertOptions struct {
 	PageRange         string
 	SkipUnchanged     bool
 	Strict            bool
+	SkipHiddenSlides  bool
 	FallbackRasterDPI float64
 	Credentials       *Credentials
 	PasswordUTF8      bool
@@ -419,7 +421,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	defer clear(outPassword)
 	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
-	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && !options.KeepPassword && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
+	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && !options.KeepPassword && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && options.SkipHiddenSlides)
 	if !skipUnchanged && writer == nil && options.PageOutput == nil {
 		return report, fmt.Errorf("missing output writer")
 	}
@@ -428,7 +430,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		if detErr != nil && ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		ooxDoc, openErr := ooxgo.Open(operationInput, size, ooxgo.WithPassword(password), ooxgo.WithStrict(options.Strict))
+		ooxDoc, openErr := ooxgo.OpenContext(ctx, operationInput, size, ooxgo.WithPassword(password), ooxgo.WithStrict(options.Strict))
 		if openErr != nil {
 			return report, wrapOOXOpenError(openErr, len(password) > 0)
 		}
@@ -564,6 +566,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			RendererOptions:   slices.Clone(options.RendererOptions),
 			OnProgress:        progress,
 			Strict:            options.Strict,
+			SkipHiddenSlides:  options.SkipHiddenSlides,
 			FallbackRasterDPI: options.FallbackRasterDPI,
 			Compression:       options.Compression,
 			ResolveFile:       options.ResolveFile,
@@ -2015,6 +2018,9 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		}
 		if item.Strict {
 			opts.Strict = true
+		}
+		if item.SkipHiddenSlides {
+			opts.SkipHiddenSlides = true
 		}
 		if item.FallbackRasterDPI != 0 {
 			opts.FallbackRasterDPI = item.FallbackRasterDPI

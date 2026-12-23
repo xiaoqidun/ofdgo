@@ -47,9 +47,10 @@ type ObjectImportOptions struct {
 	OnProgress     func(stage string, completed, total int) error
 }
 
-// ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS或OpenXPS）的识别、解密与导入选项
+// ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS、OpenXPS或Office）的识别、解密与导入选项
 // InputFormat为空时自动识别输入格式；DocumentIndex用于按页导入时指定目标文档，按文档导入时自动保留全包全部文档
-// Credentials同时用于受保护OFD与PDF解密，PasswordUTF8控制PDF口令的UTF-8标准编码
+// Credentials同时用于受保护OFD、PDF与Office解密，PasswordUTF8控制PDF口令的UTF-8标准编码
+// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片
 // Compatibility同时作用于格式识别、OFD阅读与渲染兼容控制，零值严格遵循标准
 type ExternalImportOptions struct {
 	InputFormat       string
@@ -57,6 +58,7 @@ type ExternalImportOptions struct {
 	PasswordUTF8      bool
 	DocumentIndex     int
 	Strict            bool
+	SkipHiddenSlides  bool
 	FallbackRasterDPI float64
 	Compatibility     CompatibilityOptions
 	Compression       CompressionOptions
@@ -388,10 +390,15 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		effectiveRuntime = parsedReaderOpts.runtime
 	}
 	format := strings.ToLower(strings.TrimSpace(options.InputFormat))
+	encryptedOOX := false
 	if format == "" {
 		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
 		var err error
 		format, err = detectFormatContext(ctx, probeInput, effectiveCompat)
+		if errors.Is(err, ErrOOXPassword) {
+			encryptedOOX = true
+			err = nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -399,8 +406,9 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 	if format == "openxps" {
 		format = FormatOXPS
 	}
-	switch format {
-	case FormatOFD:
+	isOOX := format == FormatDOCX || format == FormatXLSX || format == FormatPPTX || encryptedOOX
+	switch {
+	case format == FormatOFD:
 		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+5)
 		if options.Credentials != nil {
 			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
@@ -416,12 +424,15 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			readerOpts = append(readerOpts, WithDocumentIndex(options.DocumentIndex))
 		}
 		return NewReaderContext(ctx, input, readerOpts...)
-	case FormatPDF, FormatXPS, FormatOXPS:
+	case format == FormatPDF || format == FormatXPS || format == FormatOXPS || isOOX:
 		if parsedReaderOpts.versionID != nil {
 			return nil, fmt.Errorf("version selection is only supported for OFD input")
 		}
 		if format == FormatPDF && docIndex != 0 {
 			return nil, fmt.Errorf("PDF input does not support document index")
+		}
+		if isOOX && docIndex != 0 {
+			return nil, fmt.Errorf("Office input does not support document index")
 		}
 		rendererOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
 		if effectiveCompat != (CompatibilityOptions{}) {
@@ -455,6 +466,7 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			PasswordUTF8:      options.PasswordUTF8,
 			RendererOptions:   rendererOpts,
 			Strict:            options.Strict,
+			SkipHiddenSlides:  options.SkipHiddenSlides,
 			FallbackRasterDPI: options.FallbackRasterDPI,
 			Compression:       options.Compression,
 			ResolveFile:       options.ResolveFile,
@@ -467,6 +479,8 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		defer pending.Close()
 		sourceEncrypted := false
 		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
+			sourceEncrypted = true
+		} else if encryptedOOX {
 			sourceEncrypted = true
 		}
 		importEditor, _, err := pending.Finish(ctx)

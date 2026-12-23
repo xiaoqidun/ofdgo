@@ -146,6 +146,20 @@ type ooxImportInput struct {
 	input *Input
 }
 
+// ooxWarningKey 按部件路径、元素分类与消息文本去重ooxgo非致命诊断条目
+type ooxWarningKey struct {
+	part    string
+	element string
+	message string
+}
+
+// ooxWarningCollector 线程安全收集并去重ooxgo打开、解析与渲染阶段的非致命诊断信息
+type ooxWarningCollector struct {
+	mu      sync.Mutex
+	seen    map[ooxWarningKey]struct{}
+	pending []Diagnostic
+}
+
 // ooxFontKey 按字体内容摘要与集合字面索引去重内嵌SFNT字体
 type ooxFontKey struct {
 	hash  [32]byte
@@ -316,6 +330,7 @@ type ooxImportSession struct {
 	svgTextResolver   func(context.Context, svg.TextSpan) (gfxgo.Path, error)
 	shared            *ooxSharedImportCache
 	stage             *ooxPageStage
+	ooxWarnings       *ooxWarningCollector
 	report            ImportReport
 	syncMu            *sync.RWMutex
 	live              *pdfLiveReader
@@ -729,6 +744,38 @@ func ooxFormatString(format string) string {
 	}
 }
 
+// newOOXWarningCollector 创建线程安全的ooxgo非致命诊断收集器
+// 返回: *ooxWarningCollector 诊断收集器实例
+func newOOXWarningCollector() *ooxWarningCollector {
+	return &ooxWarningCollector{
+		seen: make(map[ooxWarningKey]struct{}),
+	}
+}
+
+// ooxDiagnosticToOFD 将ooxgo.Diagnostic转换为标准OFD导入Diagnostic条目
+// 入参: diag ooxgo非致命诊断信息
+// 返回: Diagnostic 标准OFD诊断条目
+func ooxDiagnosticToOFD(diag ooxgo.Diagnostic) Diagnostic {
+	stage := strings.TrimSpace(diag.Stage)
+	code := strings.TrimSpace(diag.Code)
+	element := stage
+	if stage != "" && code != "" {
+		element = stage + ":" + code
+	} else if code != "" {
+		element = code
+	}
+	msg := strings.TrimSpace(diag.Message)
+	if msg == "" {
+		msg = element
+	}
+	return Diagnostic{
+		Document: 1,
+		Part:     strings.TrimSpace(diag.Part),
+		Element:  element,
+		Message:  msg,
+	}
+}
+
 // newOOXSharedImportCache 创建跨工作Goroutine复用的只读字体与图像预处理共享缓存
 // 返回: *ooxSharedImportCache 共享缓存实例
 func newOOXSharedImportCache() *ooxSharedImportCache {
@@ -907,7 +954,9 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		return nil, err
 	}
 	inputReader := &ooxImportInput{ctx: ctx, input: input}
-	openOpts := make([]ooxgo.ReaderOption, 0, 3)
+	warnings := newOOXWarningCollector()
+	openOpts := make([]ooxgo.ReaderOption, 0, 5)
+	openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
 	if len(options.Password) > 0 {
 		pwCopy := slices.Clone(options.Password)
 		openOpts = append(openOpts, ooxgo.WithPassword(pwCopy))
@@ -916,10 +965,13 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	if options.Strict {
 		openOpts = append(openOpts, ooxgo.WithStrict(true))
 	}
+	if options.SkipHiddenSlides {
+		openOpts = append(openOpts, ooxgo.WithSkipHiddenSlides(true))
+	}
 	if len(renderer.fontDirs) > 0 || len(renderer.fontFS) > 0 {
 		openOpts = append(openOpts, ooxgo.WithFonts(ooxgo.FontOptions{Lookup: ooxBuildFontLookup(renderer)}))
 	}
-	ooxReader, err := ooxgo.Open(inputReader, input.Size(), openOpts...)
+	ooxReader, err := ooxgo.OpenContext(ctx, inputReader, input.Size(), openOpts...)
 	if err != nil {
 		return nil, wrapOOXOpenError(err, len(options.Password) > 0)
 	}
@@ -1024,12 +1076,14 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		svgFontMu:       &sync.Mutex{},
 		svgFontOutlines: make(map[ooxExtFontKey]FontOutlines),
 		shared:          newOOXSharedImportCache(),
+		ooxWarnings:     warnings,
 		report:          ImportReport{InputFormat: actualFormat, Documents: 1},
 		syncMu:          &sync.RWMutex{},
 	}
 	if err := session.importOutlines(ctx); err != nil {
 		return nil, err
 	}
+	session.drainOOXWarnings()
 	if err := progress.report("convert", 0, len(indices)); err != nil {
 		return nil, err
 	}
@@ -1200,6 +1254,38 @@ func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 	}
 }
 
+// ooxCustomPropValueString 将OOXML自定义属性值格式化为OFD CustomData字符串文本
+// 入参: v 自定义属性原始值
+// 返回: string 格式化后的文本值
+func ooxCustomPropValueString(v any) string {
+	switch val := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return val
+	case bool:
+		return strconv.FormatBool(val)
+	case int:
+		return strconv.Itoa(val)
+	case int32:
+		return strconv.FormatInt(int64(val), 10)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case uint32:
+		return strconv.FormatUint(uint64(val), 10)
+	case uint64:
+		return strconv.FormatUint(val, 10)
+	case float32:
+		return strconv.FormatFloat(float64(val), 'g', -1, 32)
+	case float64:
+		return strconv.FormatFloat(val, 'g', -1, 64)
+	case time.Time:
+		return val.Format(time.RFC3339)
+	default:
+		return fmt.Sprint(val)
+	}
+}
+
 // applyOOXProperties 将ooxgo.DocProperties元数据映射写入OFD DocInfo
 // 入参: info 目标OFD文档信息, props 源OOXML属性
 func applyOOXProperties(info *DocInfo, props ooxgo.DocProperties) {
@@ -1218,6 +1304,13 @@ func applyOOXProperties(info *DocInfo, props ooxgo.DocProperties) {
 	if v := strings.TrimSpace(props.Description); v != "" {
 		info.Abstract = v
 	}
+	if v := strings.TrimSpace(props.Application); v != "" {
+		info.Creator = v
+		info.CreatorVersion = strings.TrimSpace(props.AppVersion)
+	}
+	if v := strings.TrimSpace(props.Category); v != "" {
+		info.DocUsage = v
+	}
 	if v := xpsCoreDate(props.Created); v != "" {
 		info.CreationDate = v
 	}
@@ -1233,6 +1326,40 @@ func applyOOXProperties(info *DocInfo, props ooxgo.DocProperties) {
 		}
 		if len(keywords) > 0 {
 			info.Keywords = keywords
+		}
+	}
+	if len(props.Custom) > 0 {
+		var custom []CustomData
+		indexByName := make(map[string]int, len(props.Custom))
+		if info.CustomDatas != nil && len(info.CustomDatas.CustomData) > 0 {
+			for _, existing := range info.CustomDatas.CustomData {
+				name := strings.TrimSpace(existing.Name)
+				if name == "" {
+					continue
+				}
+				if idx, ok := indexByName[name]; ok {
+					custom[idx].Value = existing.Value
+				} else {
+					indexByName[name] = len(custom)
+					custom = append(custom, CustomData{Name: name, Value: existing.Value})
+				}
+			}
+		}
+		for _, cp := range props.Custom {
+			name := strings.TrimSpace(cp.Name)
+			if name == "" {
+				continue
+			}
+			val := ooxCustomPropValueString(cp.Value)
+			if idx, ok := indexByName[name]; ok {
+				custom[idx].Value = val
+			} else {
+				indexByName[name] = len(custom)
+				custom = append(custom, CustomData{Name: name, Value: val})
+			}
+		}
+		if len(custom) > 0 {
+			info.CustomDatas = &CustomDatas{CustomData: custom}
 		}
 	}
 }
@@ -4265,20 +4392,53 @@ func ooxDocProperties(r *Renderer) ooxgo.DocProperties {
 	if err != nil || info == nil {
 		return props
 	}
-	props.Title = strings.TrimSpace(info.Title)
-	props.Subject = strings.TrimSpace(info.Subject)
-	props.Creator = strings.TrimSpace(info.Author)
-	props.Description = strings.TrimSpace(info.Abstract)
-	props.Created = strings.TrimSpace(info.CreationDate)
-	props.Modified = strings.TrimSpace(info.ModDate)
+	props.Title = strings.TrimSpace(sanitizeXMLString(info.Title))
+	props.Subject = strings.TrimSpace(sanitizeXMLString(info.Subject))
+	props.Creator = strings.TrimSpace(sanitizeXMLString(info.Author))
+	props.Description = strings.TrimSpace(sanitizeXMLString(info.Abstract))
+	props.Created = strings.TrimSpace(sanitizeXMLString(info.CreationDate))
+	props.Modified = strings.TrimSpace(sanitizeXMLString(info.ModDate))
+	if creator := strings.TrimSpace(sanitizeXMLString(info.Creator)); creator != "" {
+		props.Application = creator
+		if v := strings.TrimSpace(sanitizeXMLString(info.CreatorVersion)); v != "" {
+			props.AppVersion = v
+		}
+	}
+	if v := strings.TrimSpace(sanitizeXMLString(info.DocUsage)); v != "" {
+		props.Category = v
+	}
+	if v := strings.TrimSpace(sanitizeXMLString(info.DocID)); v != "" {
+		props.Identifier = v
+	}
 	if len(info.Keywords) > 0 {
 		var parts []string
 		for _, kw := range info.Keywords {
-			if s := strings.TrimSpace(kw); s != "" {
+			if s := strings.TrimSpace(sanitizeXMLString(kw)); s != "" {
 				parts = append(parts, s)
 			}
 		}
 		props.Keywords = strings.Join(parts, ", ")
+	}
+	if info.CustomDatas != nil && len(info.CustomDatas.CustomData) > 0 {
+		custom := make([]ooxgo.DocCustomProperty, 0, len(info.CustomDatas.CustomData))
+		indexByLower := make(map[string]int, len(info.CustomDatas.CustomData))
+		for _, cd := range info.CustomDatas.CustomData {
+			name := strings.TrimSpace(sanitizeXMLString(cd.Name))
+			if name == "" {
+				continue
+			}
+			val := sanitizeXMLString(cd.Value)
+			lower := strings.ToLower(name)
+			if idx, ok := indexByLower[lower]; ok {
+				custom[idx] = ooxgo.DocCustomProperty{Name: name, Type: "lpwstr", Value: val}
+			} else {
+				indexByLower[lower] = len(custom)
+				custom = append(custom, ooxgo.DocCustomProperty{Name: name, Type: "lpwstr", Value: val})
+			}
+		}
+		if len(custom) > 0 {
+			props.Custom = custom
+		}
 	}
 	return props
 }
@@ -12005,6 +12165,42 @@ func (r *ooxImportInput) ReadAt(p []byte, off int64) (int, error) {
 	return convertReader{ctx: ctx, input: r.input}.ReadAt(p, off)
 }
 
+// add 线程安全登记一条ooxgo非致命诊断并按部件、分类与消息自动去重
+// 入参: diag ooxgo诊断信息
+func (c *ooxWarningCollector) add(diag ooxgo.Diagnostic) {
+	if c == nil {
+		return
+	}
+	entry := ooxDiagnosticToOFD(diag)
+	if entry.Message == "" {
+		return
+	}
+	key := ooxWarningKey{part: entry.Part, element: entry.Element, message: entry.Message}
+	c.mu.Lock()
+	if _, dup := c.seen[key]; !dup {
+		c.seen[key] = struct{}{}
+		c.pending = append(c.pending, entry)
+	}
+	c.mu.Unlock()
+}
+
+// drain 线程安全取出自上次排空以来新增的非致命诊断条目并保留去重记录
+// 返回: []Diagnostic 新增诊断切片
+func (c *ooxWarningCollector) drain() []Diagnostic {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if len(c.pending) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	out := c.pending
+	c.pending = nil
+	c.mu.Unlock()
+	return out
+}
+
 // currentMatrix 返回当前SVG矢量转换栈顶的页面毫米变换矩阵
 // 返回: gfxgo.Matrix 当前累计矩阵
 func (t *ooxSVGTarget) currentMatrix() gfxgo.Matrix {
@@ -12713,6 +12909,7 @@ func (s *ooxImportSession) ConvertPage(ctx context.Context, index int) (err erro
 			s.ready[index] = false
 			return
 		}
+		s.drainOOXWarnings()
 		s.err = err
 	}()
 	ctx = s.runtime.context(ctx)
@@ -12724,6 +12921,7 @@ func (s *ooxImportSession) ConvertPage(ctx context.Context, index int) (err erro
 	if err := editorProgress(s.options.OnProgress).withContext(ctx).report("convert", s.report.Pages, len(s.ready)); err != nil {
 		return err
 	}
+	s.drainOOXWarnings()
 	s.ready[index] = true
 	return nil
 }
@@ -12975,6 +13173,7 @@ func (s *ooxImportSession) Finish(ctx context.Context) (*Editor, ImportReport, e
 			return nil, ImportReport{}, err
 		}
 	}
+	s.drainOOXWarnings()
 	editor := s.editor
 	s.docID = editor.Info.DocID
 	s.finished = true
@@ -13028,6 +13227,7 @@ func (s *ooxImportSession) Close() error {
 	s.svgTextResolver = nil
 	s.shared = nil
 	s.stage = nil
+	s.ooxWarnings = nil
 	if s.encryptionOptions != nil {
 		clear(s.encryptionOptions.Password)
 		s.encryptionOptions = nil
@@ -13042,6 +13242,16 @@ func (s *ooxImportSession) Close() error {
 // 返回: bool 是否需要重置
 func (s *ooxImportSession) needsReset() bool {
 	return s != nil && s.err != nil
+}
+
+// drainOOXWarnings 将底层ooxgo诊断收集器中新增的去重警告汇总写入导入报告
+func (s *ooxImportSession) drainOOXWarnings() {
+	if s == nil || s.ooxWarnings == nil {
+		return
+	}
+	if list := s.ooxWarnings.drain(); len(list) > 0 {
+		s.report.Warnings = append(s.report.Warnings, list...)
+	}
 }
 
 // fallbackRasterDPI 返回有效的离屏与SVG光栅化分辨率，优先采用ImportOptions.FallbackRasterDPI
@@ -13381,6 +13591,7 @@ func (s *ooxImportSession) convertPagesBatch(ctx context.Context, pages []int) e
 	cancel()
 	close(jobs)
 	wg.Wait()
+	s.drainOOXWarnings()
 	return retErr
 }
 

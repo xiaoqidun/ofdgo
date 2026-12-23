@@ -2584,7 +2584,7 @@ func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSo
 		return nil, ctx.Err()
 	}
 	if e.closedFlag.Load() || e.source != pending || e.currentSession == nil {
-		if !e.closedFlag.Load() && pending.finished.Load() {
+		if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
 			return nil, nil
 		}
 		return nil, context.Canceled
@@ -2692,7 +2692,7 @@ func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending
 	}
 	defer func() { <-e.gate }()
 	if e.closedFlag.Load() || e.source != pending || e.currentSession == nil {
-		if !e.closedFlag.Load() && pending.finished.Load() {
+		if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
 			return nil, true, nil
 		}
 		return nil, false, context.Canceled
@@ -2795,6 +2795,9 @@ func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pendin
 		}
 		if !foreground && pending.foregroundWaiters.Load() > 0 {
 			if err := pending.waitForeground(ctx); err != nil {
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return nil
+				}
 				return err
 			}
 			continue
@@ -2854,14 +2857,17 @@ func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pendin
 				flight.fgWaiters.Add(-1)
 			}
 			flight.waiters.Add(-1)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !e.closedFlag.Load() && pending.finished.Load() {
+				return nil
+			}
 			if flight.err != nil {
-				if !started && ctx.Err() == nil && errors.Is(flight.err, context.Canceled) && !pending.closed.Load() {
+				if !started && errors.Is(flight.err, context.Canceled) && !pending.closed.Load() {
 					continue
 				}
 				return flight.err
-			}
-			if pending.finished.Load() {
-				return nil
 			}
 			if err := e.acquireStateRLock(ctx); err != nil {
 				return err
@@ -2894,22 +2900,32 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 		return foreground || (flight != nil && flight.fgWaiters.Load() > 0)
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if pending.finished.Load() {
 			return nil
 		}
 		if pending.closed.Load() {
 			return context.Canceled
 		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if !isHighPriority() && pending.foregroundWaiters.Load() > 0 {
 			if err := pending.waitForegroundWake(ctx, flight); err != nil {
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return nil
+				}
 				return err
 			}
 			continue
 		}
 		if err := pending.lock(ctx); err != nil {
+			if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+				return nil
+			}
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			pending.unlock()
 			return err
 		}
 		if pending.finished.Load() {
@@ -2920,13 +2936,12 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 			pending.unlock()
 			return context.Canceled
 		}
-		if err := ctx.Err(); err != nil {
-			pending.unlock()
-			return err
-		}
 		if !isHighPriority() && pending.foregroundWaiters.Load() > 0 {
 			pending.unlock()
 			if err := pending.waitForegroundWake(ctx, flight); err != nil {
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return nil
+				}
 				return err
 			}
 			continue
@@ -2968,11 +2983,17 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 			if err != nil {
 				wasPreempted := preemptible && ctx.Err() == nil && pending.bgPreempted(bgSeq) && !pending.closed.Load() && (runCtx.Err() != nil || errors.Is(err, context.Canceled))
 				releaseAttempt()
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return nil
+				}
 				if wasPreempted {
 					if isHighPriority() {
 						continue
 					}
 					if err := pending.waitForegroundWake(ctx, flight); err != nil {
+						if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+							return nil
+						}
 						return err
 					}
 					continue
@@ -3018,11 +3039,17 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 				}
 				wasPreempted := preemptible && ctx.Err() == nil && pending.bgPreempted(bgSeq) && !pending.closed.Load() && (runCtx.Err() != nil || errors.Is(err, context.Canceled))
 				releaseAttempt()
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return nil
+				}
 				if wasPreempted {
 					if isHighPriority() {
 						continue
 					}
 					if err := pending.waitForegroundWake(ctx, flight); err != nil {
+						if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+							return nil
+						}
 						return err
 					}
 					continue
@@ -3050,11 +3077,17 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 			err := runCtx.Err()
 			wasPreempted := preemptible && ctx.Err() == nil && pending.bgPreempted(bgSeq) && !pending.closed.Load()
 			releaseAttempt()
+			if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+				return nil
+			}
 			if wasPreempted {
 				if isHighPriority() {
 					continue
 				}
 				if err := pending.waitForegroundWake(ctx, flight); err != nil {
+					if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+						return nil
+					}
 					return err
 				}
 				continue
@@ -3063,10 +3096,13 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 		}
 		if e.closedFlag.Load() || e.source != pending || e.currentSession == nil {
 			<-e.gate
-			finished := !e.closedFlag.Load() && pending.finished.Load()
+			finished := ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load()
 			releaseAttempt()
 			if finished {
 				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			return context.Canceled
 		}
@@ -3098,6 +3134,9 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 			e.forkMu.Unlock()
 			<-e.gate
 			releaseAttempt()
+			if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+				return nil
+			}
 			return err
 		}
 		for _, p := range needSync {
@@ -3860,6 +3899,9 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		if e.closedFlag.Load() || e.currentSession == nil {
 			return nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
+		if e.source != nil {
+			return nativeFailure(context.Canceled)
+		}
 		if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
 			deadline := time.Now().Add(24 * time.Millisecond)
 			hasPending := true
@@ -3936,6 +3978,12 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		if e.closedFlag.Load() || e.currentSession == nil {
 			return nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
+		if e.source != nil {
+			return nativeFailure(context.Canceled)
+		}
+		if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
+			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+		}
 		summary, warnings, sumErr := e.summaryWithContext(ctx)
 		if sumErr != nil {
 			return nativeFailure(sumErr)
@@ -3944,8 +3992,32 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 	}
 	if pending.foregroundWaiters.Load() > 0 {
 		if err := pending.waitForeground(ctx); err != nil {
-			return nativeFailure(err)
+			if ctx.Err() != nil || e.closedFlag.Load() || !pending.finished.Load() {
+				return nativeFailure(err)
+			}
 		}
+	}
+	if pending.finished.Load() {
+		select {
+		case e.gate <- struct{}{}:
+		case <-ctx.Done():
+			return nativeFailure(ctx.Err())
+		}
+		defer func() { <-e.gate }()
+		if e.closedFlag.Load() || e.currentSession == nil {
+			return nativeFailure(context.Canceled)
+		}
+		if e.source != nil {
+			return nativeFailure(context.Canceled)
+		}
+		if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
+			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+		}
+		summary, doneWarnings, sumErr := e.summaryWithContext(ctx)
+		if sumErr != nil {
+			return nativeFailure(sumErr)
+		}
+		return map[string]any{"ok": true, "data": map[string]any{"done": true, "doc": nativeEncodeValue(summary, direct), "warnings": doneWarnings}}
 	}
 	if err := pending.lock(ctx); err != nil {
 		return nativeFailure(err)
@@ -3965,6 +4037,12 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 		defer func() { <-e.gate }()
 		if e.closedFlag.Load() || e.currentSession == nil {
 			return nativeFailure(context.Canceled)
+		}
+		if e.source != nil {
+			return nativeFailure(context.Canceled)
+		}
+		if e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
+			return map[string]any{"ok": true, "data": map[string]any{"done": false}}
 		}
 		summary, doneWarnings, sumErr := e.summaryWithContext(ctx)
 		if sumErr != nil {
@@ -4042,6 +4120,9 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 			pending.unlock()
 			sourceLocked = false
 			if err := pending.waitForeground(ctx); err != nil {
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return map[string]any{"ok": true, "data": map[string]any{"done": false}}
+				}
 				return nativeFailure(err)
 			}
 			if err := pending.lock(ctx); err != nil {
@@ -5046,11 +5127,17 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 			}
 			if pending.foregroundWaiters.Load() > 0 {
 				if err := pending.waitForeground(ctx); err != nil {
+					if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+						return nil, true, nil
+					}
 					return nil, false, err
 				}
 				continue
 			}
 			if err := pending.lock(ctx); err != nil {
+				if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+					return nil, true, nil
+				}
 				return nil, false, err
 			}
 			if pending.finished.Load() {
@@ -5068,6 +5155,9 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 			if pending.foregroundWaiters.Load() > 0 {
 				pending.unlock()
 				if err := pending.waitForeground(ctx); err != nil {
+					if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+						return nil, true, nil
+					}
 					return nil, false, err
 				}
 				continue
@@ -5099,8 +5189,14 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 				if resetErr != nil {
 					wasPreempted := ctx.Err() == nil && pending.bgPreempted(bgSeq) && !pending.closed.Load() && (bgCtx.Err() != nil || errors.Is(resetErr, context.Canceled))
 					releaseAttempt()
+					if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+						return nil, true, nil
+					}
 					if wasPreempted {
 						if waitErr := pending.waitForeground(ctx); waitErr != nil {
+							if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+								return nil, true, nil
+							}
 							return nil, false, waitErr
 						}
 						continue
@@ -5153,8 +5249,14 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 			}
 			wasPreempted := preemptYield || (stepErr != nil && ctx.Err() == nil && pending.bgPreempted(bgSeq) && !pending.closed.Load() && (bgCtx.Err() != nil || errors.Is(stepErr, context.Canceled)))
 			releaseAttempt()
+			if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+				return nil, true, nil
+			}
 			if wasPreempted {
 				if waitErr := pending.waitForeground(ctx); waitErr != nil {
+					if ctx.Err() == nil && !e.closedFlag.Load() && pending.finished.Load() {
+						return nil, true, nil
+					}
 					return nil, false, waitErr
 				}
 				continue
