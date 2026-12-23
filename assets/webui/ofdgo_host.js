@@ -5,6 +5,10 @@ const CANCEL_SLOT_COUNT = 256;
 const CANCELED_ID_TTL_MS = 60000;
 const SLOT_IDLE_TTL_MS = 45000;
 const SLOT_RECYCLE_POOL_LIMIT = 2;
+const SLOT_WARMUP_MIN_PAGES = 16;
+const SLOT_WARMUP_TWO_PAGE_MIN_PAGES = 8;
+const SLOT_LARGE_FILE_BYTES = 48 * 1024 * 1024;
+const SLOT_MAX_OPEN_TIME_MS = 1200;
 const SLOT_LINEAR_HARD_LIMIT = 1536 * 1024 * 1024;
 const TOTAL_LINEAR_HARD_LIMIT = 3072 * 1024 * 1024;
 const HEAP_EXCEED_STREAK_LIMIT = 3;
@@ -26,6 +30,7 @@ const LOW_READ_OPERATIONS = new Set([
 ]);
 const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoSearchPages"]);
 const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]);
+const SLOT_SUSPEND_OPERATIONS = new Set(["ofdgoEditDocument", "ofdgoSetEditing"]);
 const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoRenderPage", "ofdgoPageText", "ofdgoPagesText", "ofdgoPageInteractions",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
@@ -236,12 +241,6 @@ function unpackWASMMessage(message) {
 			unpackRenderFrame(message);
 			return;
 		}
-		if (ArrayBuffer.isView(message.__rawResultBytes)) {
-			const rawBytes = message.__rawResultBytes;
-			delete message.__rawResultBytes;
-			const parsed = JSON.parse(utf8Decoder.decode(rawBytes));
-			if (parsed && typeof parsed === "object") Object.assign(message, parsed);
-		}
 		if (!message.ok) return;
 		const data = message.data;
 		if (!data || typeof data !== "object") return;
@@ -274,7 +273,6 @@ function unpackWASMMessage(message) {
 		delete message.__frameMeta;
 		delete message.__frameSvg;
 		delete message.__frameSvgSafe;
-		delete message.__rawResultBytes;
 		delete message.data;
 		message.ok = false;
 		message.error = err?.message || "解析返回数据失败";
@@ -1045,6 +1043,8 @@ class BrowserEngine {
 		this.closed = false;
 		this.source = null;
 		this.pageSource = null;
+		this.pagesSuspended = false;
+		this.slotBlockedForSource = false;
 		this.foreground = true;
 		this.pagesPaused = false;
 	}
@@ -1108,17 +1108,26 @@ class BrowserEngine {
 		if (this.source) this.scheduleWarmupSlot();
 	}
 
+	isLargeDocumentSource(source = this.source) {
+		const size = source?.file?.size ?? source?.file?.byteLength ?? 0;
+		if (size >= SLOT_LARGE_FILE_BYTES) return true;
+		if ((this.primary?.openTime || 0) >= SLOT_MAX_OPEN_TIME_MS) return true;
+		return this.memory > 0 && this.memory >= this.budget * 0.55;
+	}
+
 	scheduleWarmupSlot() {
-		if (this.closed || !this.source || !this.foreground || this.pagesPaused) return;
-		const eligible = this.docPageCount >= 4 || this.pageLayout > 1 && this.docPageCount >= 2;
+		if (this.closed || !this.source || !this.foreground || this.pagesPaused || this.pagesSuspended || this.slotBlockedForSource) return;
+		if (this.isLargeDocumentSource(this.source)) return;
+		const eligible = this.docPageCount >= SLOT_WARMUP_MIN_PAGES || this.pageLayout > 1 && this.docPageCount >= SLOT_WARMUP_TWO_PAGE_MIN_PAGES;
 		if (!eligible || this.slots.size > 0 || this.parallelism <= 1 || this.warmupScheduled) return;
-		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
+		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget * 0.8 || engineScheduler.nearLinearHardLimit(192 << 20)) return;
 		this.warmupScheduled = true;
 		queueMicrotask(() => {
 			if (!this.warmupScheduled) return;
 			this.warmupScheduled = false;
-			if (this.closed || !this.source || !this.foreground || this.pagesPaused || this.slots.size > 0 || this.parallelism <= 1) return;
-			if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return;
+			if (this.closed || !this.source || !this.foreground || this.pagesPaused || this.pagesSuspended || this.slotBlockedForSource || this.slots.size > 0 || this.parallelism <= 1) return;
+			if (this.isLargeDocumentSource(this.source)) return;
+			if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget * 0.8 || engineScheduler.nearLinearHardLimit(192 << 20)) return;
 			this.createSlot(this.source);
 		});
 	}
@@ -1191,6 +1200,30 @@ class BrowserEngine {
 		}
 	}
 
+	suspendPages() {
+		if (this.closed) return;
+		this.cancelWarmupSlot();
+		this.pagesSuspended = true;
+		this.rejectPrimaryPending(new DOMException("页面加载已取消", "AbortError"), true);
+		for (const slot of this.slots) {
+			if (slot.active) this.cancelSlot(slot, slot.active.requestID);
+			slot.worker.pausePages(true);
+		}
+	}
+
+	resumePages() {
+		if (this.closed || !this.pagesSuspended) return;
+		this.pagesSuspended = false;
+		for (const slot of this.slots) {
+			slot.worker.pausePages(this.pagesPaused);
+			if (!slot.busy && slot.readyDone) this.scheduleSlotIdle(slot);
+		}
+		if (this.source) {
+			this.dispatchPages();
+			this.scheduleWarmupSlot();
+		}
+	}
+
 	configurePages(source) {
 		if (typeof source?.pageLayout === "number" && source.pageLayout > 0) this.pageLayout = source.pageLayout > 1 ? 2 : 1;
 		const current = this.pageSource;
@@ -1201,7 +1234,8 @@ class BrowserEngine {
 		const sameBase = Boolean(source && current && source.file === current.file && !!source.external === !!current.external && (source.document || 0) === current.document && (source.version || "") === current.version && source.revision === current.revision && sameNames);
 		if (sameBase && source.annotations === current.annotations && sameFonts && sameCompatibility) {
 			if (typeof source.pageCount === "number" && source.pageCount > 0) this.docPageCount = source.pageCount;
-			this.scheduleWarmupSlot();
+			if (this.pagesSuspended) this.resumePages();
+			else this.scheduleWarmupSlot();
 			return;
 		}
 		if (sameBase && this.slots.size > 0 && !this.closed) {
@@ -1211,6 +1245,7 @@ class BrowserEngine {
 			this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || "", compatibility:source.compatibility ? {...source.compatibility} : null};
 			this.source = {...this.pageSource, file: source.file instanceof Blob ? source.file : new Blob([source.file])};
 			this.parallelism = engineScheduler.limit;
+			if (this.pagesSuspended) this.resumePages();
 			return;
 		}
 		this.invalidatePages();
@@ -1241,7 +1276,8 @@ class BrowserEngine {
 	pausePages(paused = true) {
 		this.pagesPaused = !!paused;
 		this.primary.pausePages(this.pagesPaused);
-		for (const slot of this.slots) slot.worker.pausePages(this.pagesPaused);
+		const slotPaused = this.pagesPaused || this.pagesSuspended;
+		for (const slot of this.slots) slot.worker.pausePages(slotPaused);
 	}
 
 	rejectPrimaryPending(error = new DOMException("页面加载已取消", "AbortError"), cancel = false) {
@@ -1264,6 +1300,8 @@ class BrowserEngine {
 		this.sessionKnownImages.clear();
 		this.source = null;
 		this.pageSource = null;
+		this.pagesSuspended = false;
+		this.slotBlockedForSource = false;
 		this.parallelism = engineScheduler.limit;
 		this.startupTime = 0;
 		this.primary.pageTime = 0;
@@ -1329,10 +1367,15 @@ class BrowserEngine {
 		const started = performance.now();
 		const worker = createEngineWorker({page:true, url:this.workerURL});
 		worker.setForeground(this.foreground);
-		worker.pausePages(this.pagesPaused);
+		worker.pausePages(this.pagesPaused || this.pagesSuspended);
 		const slot = {worker, pending: new Map(), busy: false, readyDone: false, idleTimer: 0, active: null, memory: Math.max(64 << 20, this.memory), pages:new Set(), lastPage:0};
 		worker.reservation = slot.memory;
-		worker.reclaim = () => { if (!slot.busy) this.closeSlot(slot); };
+		worker.reclaim = () => {
+			if (!slot.busy) {
+				if (this.isLargeDocumentSource(this.source)) this.slotBlockedForSource = true;
+				this.closeSlot(slot);
+			}
+		};
 		const ready = new Promise((resolve, reject) => {
 			slot.rejectReady = reject;
 			worker.onmessage = ({data}) => {
@@ -1443,23 +1486,29 @@ class BrowserEngine {
 	}
 
 	shouldSpawnSlot(data, busyCount) {
-		if (!this.source || !this.foreground || this.pagesPaused) return false;
+		if (!this.source || !this.foreground || this.pagesPaused || this.pagesSuspended || this.slotBlockedForSource) return false;
 		if (this.slots.size >= Math.max(0, this.parallelism - 1)) return false;
 		for (const slot of this.slots) {
 			if (!slot.readyDone) return false;
 		}
-		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget || engineScheduler.nearLinearHardLimit(128 << 20)) return false;
+		if (engineScheduler.memory + Math.max(64 << 20, this.memory) > this.budget * 0.85 || engineScheduler.nearLinearHardLimit(192 << 20)) return false;
+		const largeDoc = this.isLargeDocumentSource(this.source);
+		if (largeDoc && this.slots.size > 0) return false;
 		const avgPageTime = this.primary.pageTime || 0;
-		const threshold = this.startupTime ? Math.min(350, Math.max(60, this.startupTime * 0.5)) : Math.min(240, Math.max(40, (this.primary.openTime || 120) * 0.25));
+		const threshold = this.startupTime ? Math.min(480, Math.max(120, this.startupTime * 0.65)) : Math.min(360, Math.max(90, (this.primary.openTime || 160) * 0.4));
 		const prio = operationPriority(data);
-		return busyCount >= 1 && (
-			avgPageTime * Math.max(busyCount, 1) >= threshold
-			|| prio <= 3 && (avgPageTime >= 20 || (this.primary.pageCount || 0) >= 2 && avgPageTime >= 12 || busyCount >= 2)
-			|| busyCount >= 2 && (avgPageTime >= 12 || this.docPageCount >= 4)
+		if (largeDoc) {
+			return busyCount >= 3 && prio <= 2 && avgPageTime >= 120 && (this.primary.pageCount || 0) >= 3 && avgPageTime * busyCount >= threshold * 1.5;
+		}
+		return busyCount >= 2 && (
+			avgPageTime * busyCount >= threshold
+			|| prio <= 2 && (avgPageTime >= 45 || (this.primary.pageCount || 0) >= 3 && avgPageTime >= 30 || busyCount >= 4)
+			|| busyCount >= 3 && avgPageTime >= 28 && this.docPageCount >= SLOT_WARMUP_TWO_PAGE_MIN_PAGES
 		);
 	}
 
 	pageSlot(data) {
+		if (this.pagesSuspended) return null;
 		if (this.primaryPages.has(data.args[0])) return null;
 		const busyCount = this.primaryBusyCount(data.id);
 		const preferred = [...this.slots].find(slot => slot.readyDone && !slot.busy && slot.pages.has(data.args[0]));
@@ -1472,7 +1521,7 @@ class BrowserEngine {
 	}
 
 	dispatchPages() {
-		if (this.closed || !this.source || !this.foreground || this.pagesPaused) return;
+		if (this.closed || !this.source || !this.foreground || this.pagesPaused || this.pagesSuspended) return;
 		const draining = engineScheduler.draining;
 		engineScheduler.draining = true;
 		try {
@@ -1542,12 +1591,14 @@ class BrowserEngine {
 			}
 			if (SLOT_SYNC_OPERATIONS.has(data.name) && this.slots.size > 0) {
 				this.broadcastSlotConfig(data.name, data.args);
+			} else if (SLOT_SUSPEND_OPERATIONS.has(data.name)) {
+				if (!(data.name === "ofdgoSetEditing" && data.args?.[0] === false)) this.suspendPages();
 			} else if (data.name !== "ofdgoSaveSnapshot") {
 				this.invalidatePages();
 			}
 		}
 		const outbound = data.name === "ofdgoRenderPage" ? this.packRenderData(data) : data;
-		if (outbound.name === "ofdgoRenderPage" && this.source) {
+		if (outbound.name === "ofdgoRenderPage" && this.source && !this.pagesSuspended) {
 			const slot = this.pageSlot(outbound);
 			if (slot) {
 				this.renderSlot(slot, outbound, transfer);
@@ -1563,7 +1614,7 @@ class BrowserEngine {
 		if (outbound.name === "ofdgoRenderPage" && operationPriority(outbound) <= 2) {
 			engineScheduler.cancelActiveSource(this.primary.runtime, this.engineID);
 		}
-		if (SLOT_AUX_READ_OPERATIONS.has(outbound.name) && this.source) {
+		if (SLOT_AUX_READ_OPERATIONS.has(outbound.name) && this.source && !this.pagesSuspended) {
 			const hasPendingRender = engineScheduler.queue.some(task => task.worker === this.primary.runtime && task.data.engineID === this.engineID && task.data.name === "ofdgoRenderPage");
 			if (!hasPendingRender && this.primaryBusyCount(outbound.id) > 0) {
 				const slot = this.findReadySlot(outbound.name === "ofdgoPageText" ? outbound.args?.[0] : null);
@@ -1671,6 +1722,7 @@ class BrowserEngine {
 			if (!fallback) this.requests.delete(data.id);
 			slot.worker.reservation = 0;
 			if (engineScheduler.nearLinearHardLimit() || engineScheduler.heapOverCount >= HEAP_EXCEED_STREAK_LIMIT && engineScheduler.memory > this.budget) {
+				if (this.isLargeDocumentSource(this.source)) this.slotBlockedForSource = true;
 				this.closeSlot(slot);
 				this.parallelism = Math.max(1, this.slots.size + 1);
 			} else if (this.slots.has(slot) && !slot.busy) {

@@ -19,8 +19,10 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/adler32"
 	"image"
 	"image/color"
 	"io"
@@ -49,6 +51,37 @@ const (
 // pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
 var pdfSharedPNGEncoder = gfxgo.NewPNGEncoder()
 
+// pdfCMYKRowPool 复用CMYK快速无损TIFF的行差分缓冲，降低大图峰值分配
+var pdfCMYKRowPool sync.Pool
+
+// pdfImageStats 保存单遍像素扫描提取的不透明度、二值性、灰度与色彩数特性
+type pdfImageStats struct {
+	opaque     bool
+	binary     bool
+	gray       bool
+	manyColors bool
+}
+
+// pdfImageValueBudget 限制无间接依赖小图像元数据检查的节点与字节预算
+type pdfImageValueBudget struct {
+	nodes int
+	bytes int
+}
+
+// pdfCMYKTIFFLayout 保存快速CMYK无损TIFF的IFD骨架与数据段偏移
+type pdfCMYKTIFFLayout struct {
+	entries         [][4]uint32
+	bitsOffset      uint64
+	stripOffsetsPos uint64
+	stripCountsPos  uint64
+	profileOffset   uint64
+	dataOffset      uint64
+	bitsIdx         int
+	offsetsIdx      int
+	countsIdx       int
+	profileIdx      int
+}
+
 // pdfImageKey 区分图像引用或流、渲染意图、原生输出空间、模板填充色及采样尺寸
 type pdfImageKey struct {
 	ref     pdfgo.Reference
@@ -65,9 +98,10 @@ type pdfImageResource struct {
 	id    string
 }
 
-// pdfImageContentKey 区分编码内容、渲染意图、原生输出空间、模板填充色及有损采样尺寸
+// pdfImageContentKey 区分128位编码指纹、字节长度、渲染意图、原生输出空间、模板填充色及有损采样尺寸
 type pdfImageContentKey struct {
-	data    [32]byte
+	data    [16]byte
+	dataLen int
 	intent  pdfgo.Name
 	process pdfgo.Name
 	tint    color.NRGBA64
@@ -157,213 +191,6 @@ func newPDFSharedImageCacheWithRuntime(rt *Runtime) *pdfSharedImageCache {
 	return &pdfSharedImageCache{runtime: rt, limit: limit, entries: make(map[pdfImageKey][]*pdfSharedImageEntry)}
 }
 
-// setRefCounts 注入预扫描得到的PDF图像间接引用频次，仅对多处引用图像启用跨协程缓存
-// 入参: counts 图像引用频次映射
-func (c *pdfSharedImageCache) setRefCounts(counts map[pdfgo.Reference]int) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.refCounts = counts
-	c.mu.Unlock()
-}
-
-// shouldCache 判断指定图像引用是否值得进入跨协程共享缓存
-// 入参: ref PDF图像间接引用
-// 返回: bool 是否允许缓存
-func (c *pdfSharedImageCache) shouldCache(ref pdfgo.Reference) bool {
-	if c == nil || ref == (pdfgo.Reference{}) {
-		return false
-	}
-	c.mu.Lock()
-	limit := c.effectiveLimitLocked()
-	counts := c.refCounts
-	c.mu.Unlock()
-	if limit <= 0 {
-		return false
-	}
-	if counts == nil {
-		return true
-	}
-	return counts[ref] >= 2
-}
-
-// effectiveLimitLocked 返回受Runtime动态上限约束的当前有效缓存预算
-// 返回: int 有效预算字节数
-func (c *pdfSharedImageCache) effectiveLimitLocked() int {
-	limit := c.limit
-	if limit <= 0 {
-		return 0
-	}
-	if c.runtime != nil {
-		if dyn := c.runtime.limit.Load(); dyn <= 0 {
-			return 0
-		} else if dyn < int64(limit) {
-			limit = int(dyn)
-		}
-	}
-	return limit
-}
-
-// removeEntryLocked 从哈希桶和LRU链表中移除指定缓存条目并回收配额记账
-// 入参: entry 待移除条目
-func (c *pdfSharedImageCache) removeEntryLocked(entry *pdfSharedImageEntry) {
-	if entry.elem != nil {
-		c.order.Remove(entry.elem)
-		entry.elem = nil
-		c.used -= entry.cost
-		entry.cost = 0
-	}
-	list := c.entries[entry.key]
-	for i, item := range list {
-		if item == entry {
-			list = append(list[:i], list[i+1:]...)
-			if len(list) == 0 {
-				delete(c.entries, entry.key)
-			} else {
-				c.entries[entry.key] = list
-			}
-			return
-		}
-	}
-}
-
-// evictLocked 按LRU顺序淘汰超出当前预算的已完成图像条目
-// 入参: limit 目标预算上限
-func (c *pdfSharedImageCache) evictLocked(limit int) {
-	for c.used > limit {
-		back := c.order.Back()
-		if back == nil {
-			c.used = 0
-			return
-		}
-		c.removeEntryLocked(back.Value.(*pdfSharedImageEntry))
-	}
-}
-
-// clear 释放缓存内全部已完成条目引用，在导入会话关闭时回收内存
-func (c *pdfSharedImageCache) clear() {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	clear(c.entries)
-	c.order.Init()
-	c.used = 0
-	clear(c.compEntries)
-	c.compOrder.Init()
-	c.compUsed = 0
-	c.mu.Unlock()
-}
-
-// removeCompEntryLocked 从分量哈希桶与LRU链表移除指定条目并回收配额
-// 入参: entry 待移除分量条目
-func (c *pdfSharedImageCache) removeCompEntryLocked(entry *pdfSharedCompEntry) {
-	if entry.elem != nil {
-		c.compOrder.Remove(entry.elem)
-		entry.elem = nil
-		c.compUsed -= entry.cost
-		entry.cost = 0
-	}
-	items := c.compEntries[entry.key]
-	for i, item := range items {
-		if item == entry {
-			items = append(items[:i], items[i+1:]...)
-			if len(items) == 0 {
-				delete(c.compEntries, entry.key)
-			} else {
-				c.compEntries[entry.key] = items
-			}
-			return
-		}
-	}
-}
-
-// evictCompLocked 按LRU顺序淘汰超出当前预算的已解码图像分量条目
-// 入参: limit 目标预算上限
-func (c *pdfSharedImageCache) evictCompLocked(limit int) {
-	for c.compUsed > limit {
-		back := c.compOrder.Back()
-		if back == nil {
-			c.compUsed = 0
-			return
-		}
-		c.removeCompEntryLocked(back.Value.(*pdfSharedCompEntry))
-	}
-}
-
-// decodeComponents 跨工作协程单飞去重解码并返回只读PDF图像分量，避免多页共享背景图重复解码
-// 入参: ctx 取消Context, img PDF源图像, allowRefKey 是否允许按主文档对象引用去重
-// 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
-func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.Image, allowRefKey bool) (*pdfgo.ImageComponents, error) {
-	if c == nil || !allowRefKey || img == nil || img.Stream == nil || img.Stream.Reference == (pdfgo.Reference{}) || !c.shouldCache(img.Stream.Reference) {
-		return img.DecodeComponentsViewContext(ctx)
-	}
-	key := pdfSharedCompKey{
-		ref:     img.Stream.Reference,
-		w:       img.Width,
-		h:       img.Height,
-		bpc:     img.BitsPerComponent,
-		imgMask: img.ImageMask,
-		intent:  img.Intent,
-		strict:  img.Warning == nil,
-	}
-	c.mu.Lock()
-	for _, item := range c.compEntries[key] {
-		if pdfgo.EqualObject(item.colorSpace, img.ColorSpace) && pdfgo.EqualObject(item.decode, img.Decode) && pdfgo.EqualObject(item.mask, img.Mask) && pdfgo.EqualObject(item.softMask, img.SoftMask) {
-			if item.elem != nil {
-				c.compOrder.MoveToFront(item.elem)
-			}
-			c.mu.Unlock()
-			select {
-			case <-item.done:
-				if item.err != nil && (errors.Is(item.err, context.Canceled) || errors.Is(item.err, context.DeadlineExceeded)) && ctx.Err() == nil {
-					return img.DecodeComponentsViewContext(ctx)
-				}
-				return item.comp, item.err
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-	}
-	entry := &pdfSharedCompEntry{
-		key:        key,
-		colorSpace: img.ColorSpace,
-		decode:     img.Decode,
-		mask:       img.Mask,
-		softMask:   img.SoftMask,
-		done:       make(chan struct{}),
-	}
-	if c.compEntries == nil {
-		c.compEntries = make(map[pdfSharedCompKey][]*pdfSharedCompEntry)
-	}
-	c.compEntries[key] = append(c.compEntries[key], entry)
-	c.mu.Unlock()
-	comp, err := img.DecodeComponentsViewContext(ctx)
-	c.mu.Lock()
-	entry.comp, entry.err = comp, err
-	limit := c.effectiveLimitLocked()
-	if err != nil || comp == nil || limit <= 0 {
-		c.removeCompEntryLocked(entry)
-	} else {
-		cost := max(4096, img.Width*img.Height*4)
-		if len(comp.Pix) > 0 {
-			cost = max(cost, len(comp.Pix)*2)
-		}
-		if cost > limit {
-			c.removeCompEntryLocked(entry)
-		} else {
-			entry.cost = cost
-			entry.elem = c.compOrder.PushFront(entry)
-			c.compUsed += cost
-			c.evictCompLocked(limit)
-		}
-	}
-	close(entry.done)
-	c.mu.Unlock()
-	return comp, err
-}
-
 // pdfImageLossyFilter 检查图像底层流末级滤镜是否为JPXDecode、JXLDecode或DCTDecode
 // 入参: reader 来源阅读器, source 源图像
 // 返回: bool 是否为JPXDecode, bool 是否为JXLDecode, bool 是否为DCTDecode
@@ -418,6 +245,750 @@ func pdfImageOpaque(img image.Image) bool {
 		}
 	}
 	return true
+}
+
+// pdfInspectImage 单遍统计图像的不透明度、纯黑白二值性、灰度特性及是否超过256种颜色，全判定确定后早停
+// 入参: img 已解码图像
+// 返回: pdfImageStats 图像像素特性统计
+func pdfInspectImage(img image.Image) pdfImageStats {
+	if img == nil {
+		return pdfImageStats{}
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return pdfImageStats{}
+	}
+	switch src := img.(type) {
+	case *image.YCbCr:
+		return pdfImageStats{opaque: true, binary: false, gray: false, manyColors: true}
+	case *codecpdf.NativeImage:
+		return pdfImageStats{opaque: src.Opaque(), binary: false, gray: false, manyColors: true}
+	case *codecpdf.StencilImage:
+		gray := src.Fill.R == src.Fill.G && src.Fill.G == src.Fill.B
+		binaryFill := gray && (src.Fill.R == 0 || src.Fill.R == 0xffff)
+		opaque := true
+		binary := binaryFill
+		switch maskSrc := src.Source.(type) {
+		case *image.Gray:
+			mb := maskSrc.Bounds()
+			for y := range mb.Dy() {
+				off := maskSrc.PixOffset(mb.Min.X, mb.Min.Y+y)
+				row := maskSrc.Pix[off : off+mb.Dx()]
+				for _, v := range row {
+					if v != 0 {
+						return pdfImageStats{opaque: false, binary: false, gray: gray, manyColors: false}
+					}
+				}
+			}
+		case *image.NRGBA:
+			mb := maskSrc.Bounds()
+			for y := range mb.Dy() {
+				off := maskSrc.PixOffset(mb.Min.X, mb.Min.Y+y)
+				row := maskSrc.Pix[off : off+mb.Dx()*4]
+				for x := 0; x < len(row); x += 4 {
+					if row[x] != 0 {
+						return pdfImageStats{opaque: false, binary: false, gray: gray, manyColors: false}
+					}
+				}
+			}
+		case *image.RGBA:
+			mb := maskSrc.Bounds()
+			for y := range mb.Dy() {
+				off := maskSrc.PixOffset(mb.Min.X, mb.Min.Y+y)
+				row := maskSrc.Pix[off : off+mb.Dx()*4]
+				for x := 0; x < len(row); x += 4 {
+					if row[x] != 0 {
+						return pdfImageStats{opaque: false, binary: false, gray: gray, manyColors: false}
+					}
+				}
+			}
+		default:
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					if src.NRGBA64At(x, y).A != 0xffff {
+						return pdfImageStats{opaque: false, binary: false, gray: gray, manyColors: false}
+					}
+				}
+			}
+		}
+		return pdfImageStats{opaque: opaque, binary: binary, gray: gray, manyColors: false}
+	case *image.Gray:
+		stats := pdfImageStats{opaque: true, binary: true, gray: true}
+		for y := range h {
+			off := src.PixOffset(b.Min.X, b.Min.Y+y)
+			row := src.Pix[off : off+w]
+			for _, v := range row {
+				if v != 0 && v != 255 {
+					stats.binary = false
+					return stats
+				}
+			}
+		}
+		return stats
+	case *image.Paletted:
+		if len(src.Palette) == 0 {
+			return pdfImageStats{}
+		}
+		stats := pdfImageStats{opaque: true, binary: true, gray: true}
+		for _, c := range src.Palette {
+			r, g, bl, a := c.RGBA()
+			if a != 0xffff {
+				stats.opaque = false
+				stats.binary = false
+			}
+			if r != g || g != bl {
+				stats.gray = false
+				stats.binary = false
+			} else if r != 0 && r != 0xffff {
+				stats.binary = false
+			}
+		}
+		return stats
+	case *image.NRGBA:
+		return pdfInspectRGBA32(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w, h)
+	case *image.RGBA:
+		return pdfInspectRGBA32(src.Pix, src.PixOffset(b.Min.X, b.Min.Y), src.Stride, w, h)
+	case *image.NRGBA64:
+		stats := pdfImageStats{opaque: true, binary: true, gray: true, manyColors: true}
+		for y := range h {
+			off := src.PixOffset(b.Min.X, b.Min.Y+y)
+			row := src.Pix[off : off+w*8]
+			for x := 0; x < len(row); x += 8 {
+				r := uint16(row[x])<<8 | uint16(row[x+1])
+				g := uint16(row[x+2])<<8 | uint16(row[x+3])
+				bl := uint16(row[x+4])<<8 | uint16(row[x+5])
+				a := uint16(row[x+6])<<8 | uint16(row[x+7])
+				if a != 0xffff {
+					stats.opaque = false
+					stats.binary = false
+				}
+				if r != g || g != bl {
+					stats.gray = false
+					stats.binary = false
+				} else if stats.binary && r != 0 && r != 0xffff {
+					stats.binary = false
+				}
+				if !stats.opaque && !stats.gray {
+					return stats
+				}
+			}
+		}
+		return stats
+	default:
+		stats := pdfImageStats{opaque: true, binary: true, gray: true, manyColors: true}
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				r, g, bl, a := img.At(x, y).RGBA()
+				if a != 0xffff {
+					stats.opaque = false
+					stats.binary = false
+				}
+				if r != g || g != bl {
+					stats.gray = false
+					stats.binary = false
+				} else if stats.binary && r != 0 && r != 0xffff {
+					stats.binary = false
+				}
+				if !stats.opaque && !stats.gray {
+					return stats
+				}
+			}
+		}
+		return stats
+	}
+}
+
+// pdfInspectRGBA32 单遍扫描32位RGBA/NRGBA像素缓冲，同步完成不透明、二值、灰度及256色上限探测并在全定型时早停
+// 入参: pix 像素切片, base 起始偏移, stride 行步长, w 宽, h 高
+// 返回: pdfImageStats 图像像素特性统计
+func pdfInspectRGBA32(pix []byte, base, stride, w, h int) pdfImageStats {
+	stats := pdfImageStats{opaque: true, binary: true, gray: true}
+	var seen [512]uint32
+	var used [512]bool
+	unique := 0
+	lastKey := uint32(0)
+	hasLast := false
+	for y := range h {
+		off := base + y*stride
+		row := pix[off : off+w*4]
+		if !stats.gray && stats.manyColors && !stats.binary {
+			for x := 3; x < len(row); x += 4 {
+				if row[x] != 255 {
+					stats.opaque = false
+					return stats
+				}
+			}
+			continue
+		}
+		for x := 0; x < len(row); x += 4 {
+			r, g, bl, a := row[x], row[x+1], row[x+2], row[x+3]
+			if a != 255 {
+				stats.opaque = false
+				stats.binary = false
+			}
+			if r != g || g != bl {
+				stats.gray = false
+				stats.binary = false
+			} else if stats.binary && r != 0 && r != 255 {
+				stats.binary = false
+			}
+			if !stats.manyColors {
+				key := uint32(r) | uint32(g)<<8 | uint32(bl)<<16 | uint32(a)<<24
+				if !hasLast || key != lastKey {
+					lastKey = key
+					hasLast = true
+					slot := ((key * 2654435761) >> 23) & 511
+					for {
+						if !used[slot] {
+							used[slot] = true
+							seen[slot] = key
+							unique++
+							if unique > 256 {
+								stats.manyColors = true
+							}
+							break
+						}
+						if seen[slot] == key {
+							break
+						}
+						slot = (slot + 1) & 511
+					}
+				}
+			}
+			if !stats.opaque && !stats.gray && stats.manyColors {
+				return stats
+			}
+		}
+	}
+	return stats
+}
+
+// pdfInspectPNGHeader 从PNG流头O(1)读取尺寸、位深与色彩类型，避免二次图像解码配置探测
+// 入参: data PNG编码字节
+// 返回: image.Point 像素尺寸, byte 位深, byte 色彩类型, bool 是否为合法PNG头
+func pdfInspectPNGHeader(data []byte) (image.Point, byte, byte, bool) {
+	if len(data) < 26 || string(data[:8]) != "\x89PNG\r\n\x1a\n" || binary.BigEndian.Uint32(data[8:12]) != 13 || string(data[12:16]) != "IHDR" {
+		return image.Point{}, 0, 0, false
+	}
+	w := int(binary.BigEndian.Uint32(data[16:20]))
+	h := int(binary.BigEndian.Uint32(data[20:24]))
+	if w <= 0 || h <= 0 {
+		return image.Point{}, 0, 0, false
+	}
+	return image.Pt(w, h), data[24], data[25], true
+}
+
+// encodePDFPNGInspectContext 利用单遍像素特性统计驱动gfxgo高速无损PNG编码，真彩图直接跳过冗余调色板探测
+// 入参: ctx 取消Context, dst 输出流, img 源图像, stats 单遍像素特性, workers 并发工作数, level 无损压缩等级, fastPreview 是否快速预览档
+// 返回: error 编码或取消错误
+func encodePDFPNGInspectContext(ctx context.Context, dst io.Writer, img image.Image, stats pdfImageStats, workers, level int, fastPreview bool) error {
+	if workers <= 0 {
+		workers = 1
+	}
+	if level < 1 || level > 9 {
+		level = 5
+	}
+	maxProbe := int64(0)
+	if fastPreview || level <= 1 || !stats.gray && stats.manyColors {
+		maxProbe = -1
+	}
+	return gfxgo.EncodePNGContext(ctx, dst, img, gfxgo.PNGEncodeOptions{
+		CompressionLevel: level,
+		Workers:          workers,
+		Encoder:          pdfSharedPNGEncoder,
+		KnownOpaque:      stats.opaque,
+		MaxProbeBytes:    maxProbe,
+	})
+}
+
+// pdfImageDirectValue 零分配检查小图像元数据字典是否完全独立，拒绝间接引用和嵌套流
+// 入参: value PDF对象, budget 检查预算
+// 返回: bool 是否完全无间接依赖
+func pdfImageDirectValue(value pdfgo.Object, budget *pdfImageValueBudget) bool {
+	if budget.nodes <= 0 || budget.bytes < 64 {
+		return false
+	}
+	budget.nodes--
+	budget.bytes -= 64
+	switch v := value.(type) {
+	case nil, pdfgo.Boolean, pdfgo.Integer, pdfgo.Real:
+		return true
+	case pdfgo.Name:
+		budget.bytes -= len(v)
+		return budget.bytes >= 0
+	case pdfgo.String:
+		budget.bytes -= len(v)
+		return budget.bytes >= 0
+	case pdfgo.Array:
+		for _, child := range v {
+			if !pdfImageDirectValue(child, budget) {
+				return false
+			}
+		}
+		return true
+	case pdfgo.Dictionary:
+		for key, child := range v {
+			budget.bytes -= len(key)
+			if !pdfImageDirectValue(child, budget) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// pdfSameImage 零反射精确比对两个PDF源图像流及全部有效属性，确保128位指纹命中零误撞
+// 入参: left 已缓存源图像, right 待复用源图像
+// 返回: bool 是否完全一致
+func pdfSameImage(left, right *pdfgo.Image) bool {
+	return left.Width == right.Width && left.Height == right.Height && left.BitsPerComponent == right.BitsPerComponent &&
+		left.ImageMask == right.ImageMask && left.Interpolate == right.Interpolate &&
+		bytes.Equal(left.Stream.Data, right.Stream.Data) &&
+		pdfgo.EqualObject(left.Stream.Dictionary, right.Stream.Dictionary) &&
+		pdfgo.EqualObject(left.ColorSpace, right.ColorSpace) &&
+		pdfgo.EqualObject(left.Decode, right.Decode) &&
+		pdfgo.EqualObject(left.Mask, right.Mask) &&
+		pdfgo.EqualObject(left.SoftMask, right.SoftMask)
+}
+
+// pdfIsDirectCMYKFlateCandidate 快速判断CMYK源图像是否满足单级Flate零重压缩封壳前提
+// 入参: reader PDF阅读器, source PDF源图像
+// 返回: bool 是否应交由单级Flate直通封壳处理
+func pdfIsDirectCMYKFlateCandidate(reader *pdfgo.Reader, source *pdfgo.Image) bool {
+	if source == nil || source.BitsPerComponent != 8 || source.ImageMask || source.Mask != nil || source.SoftMask != nil || source.Stream == nil || source.Stream.Dictionary == nil {
+		return false
+	}
+	dict := source.Stream.Dictionary
+	if dict["Mask"] != nil || dict["SMask"] != nil || dict["Matte"] != nil || dict["F"] != nil || dict["FFilter"] != nil {
+		return false
+	}
+	filterObj := dict["Filter"]
+	if filterObj == nil {
+		return false
+	}
+	if reader != nil {
+		if resolved, err := reader.Resolve(filterObj); err == nil {
+			filterObj = resolved
+		}
+	}
+	var name pdfgo.Name
+	switch v := filterObj.(type) {
+	case pdfgo.Name:
+		name = v
+	case pdfgo.Array:
+		if len(v) != 1 {
+			return false
+		}
+		item := v[0]
+		if reader != nil {
+			if resolved, err := reader.Resolve(item); err == nil {
+				item = resolved
+			}
+		}
+		name, _ = item.(pdfgo.Name)
+	}
+	return name == "FlateDecode" || name == "Fl"
+}
+
+// pdfIsDefaultCMYKDecode 判断Decode数组是否为空或严格等于CMYK默认区间[0 1 0 1 0 1 0 1]
+// 入参: reader 可选PDF阅读器, decode PDF Decode数组
+// 返回: bool 是否为默认四色区间
+func pdfIsDefaultCMYKDecode(reader *pdfgo.Reader, decode pdfgo.Array) bool {
+	if len(decode) == 0 {
+		return true
+	}
+	if len(decode) != 8 {
+		return false
+	}
+	for i := range 8 {
+		obj := decode[i]
+		if reader != nil {
+			resolved, err := reader.Resolve(obj)
+			if err != nil {
+				return false
+			}
+			obj = resolved
+		}
+		var val float64
+		switch v := obj.(type) {
+		case pdfgo.Integer:
+			val = float64(v)
+		case pdfgo.Real:
+			val = float64(v)
+			if !finite(val) {
+				return false
+			}
+		default:
+			return false
+		}
+		want := 0.0
+		if i&1 == 1 {
+			want = 1.0
+		}
+		if val != want {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfBuildCMYKTIFFLayout 计算多Strip CMYK无损TIFF的IFD骨架与数据偏移
+// 入参: width 宽, height 高, samples 通道数, rowsPerStrip 每Strip行数, stripCount Strip数, profileLen ICC字节长度
+// 返回: pdfCMYKTIFFLayout 头部布局, error 超限错误
+func pdfBuildCMYKTIFFLayout(width, height, samples, rowsPerStrip, stripCount, profileLen int) (pdfCMYKTIFFLayout, error) {
+	entries := make([][4]uint32, 0, 14)
+	entries = append(entries,
+		[4]uint32{256, 4, 1, uint32(width)},
+		[4]uint32{257, 4, 1, uint32(height)},
+		[4]uint32{258, 3, uint32(samples), 0},
+		[4]uint32{259, 3, 1, 8},
+		[4]uint32{262, 3, 1, 5},
+		[4]uint32{273, 4, uint32(stripCount), 0},
+		[4]uint32{277, 3, 1, uint32(samples)},
+		[4]uint32{278, 4, 1, uint32(rowsPerStrip)},
+		[4]uint32{279, 4, uint32(stripCount), 0},
+		[4]uint32{284, 3, 1, 1},
+		[4]uint32{317, 3, 1, 2},
+		[4]uint32{332, 3, 1, 1},
+	)
+	if samples == 5 {
+		entries = append(entries, [4]uint32{338, 3, 1, 2})
+	}
+	if profileLen != 0 {
+		entries = append(entries, [4]uint32{34675, 7, uint32(profileLen), 0})
+	}
+	layout := pdfCMYKTIFFLayout{entries: entries, bitsIdx: 2, offsetsIdx: 5, countsIdx: 8, profileIdx: -1}
+	if profileLen != 0 {
+		layout.profileIdx = len(entries) - 1
+	}
+	cursor := uint64(8 + 2 + len(entries)*12 + 4)
+	layout.bitsOffset = cursor
+	cursor += uint64(samples * 2)
+	if stripCount > 1 {
+		cursor = (cursor + 3) &^ uint64(3)
+		layout.stripOffsetsPos = cursor
+		cursor += uint64(stripCount) * 4
+		layout.stripCountsPos = cursor
+		cursor += uint64(stripCount) * 4
+	}
+	layout.profileOffset = cursor
+	cursor += uint64(profileLen)
+	layout.dataOffset = (cursor + 1) &^ uint64(1)
+	if layout.dataOffset > uint64(^uint32(0)) {
+		return layout, fmt.Errorf("CMYK TIFF profile exceeds size limit")
+	}
+	return layout, nil
+}
+
+// pdfWriteCMYKTIFFHeader 将CMYK TIFF头部、IFD、Strip索引表与ICC配置原地写入缓冲前缀
+// 入参: dst 完整TIFF缓冲, layout 头部布局, samples 通道数, depth 位深, profile ICC配置, stripOffsets Strip偏移表, stripCounts Strip长度表
+func pdfWriteCMYKTIFFHeader(dst []byte, layout pdfCMYKTIFFLayout, samples, depth int, profile []byte, stripOffsets, stripCounts []uint32) {
+	entries := layout.entries
+	entries[layout.bitsIdx][3] = uint32(layout.bitsOffset)
+	if len(stripOffsets) == 1 {
+		entries[layout.offsetsIdx][3] = stripOffsets[0]
+		entries[layout.countsIdx][3] = stripCounts[0]
+	} else {
+		entries[layout.offsetsIdx][3] = uint32(layout.stripOffsetsPos)
+		entries[layout.countsIdx][3] = uint32(layout.stripCountsPos)
+	}
+	if layout.profileIdx >= 0 {
+		entries[layout.profileIdx][3] = uint32(layout.profileOffset)
+	}
+	copy(dst, "II")
+	binary.LittleEndian.PutUint16(dst[2:], 42)
+	binary.LittleEndian.PutUint32(dst[4:], 8)
+	binary.LittleEndian.PutUint16(dst[8:], uint16(len(entries)))
+	for i, entry := range entries {
+		off := dst[10+i*12:]
+		binary.LittleEndian.PutUint16(off, uint16(entry[0]))
+		binary.LittleEndian.PutUint16(off[2:], uint16(entry[1]))
+		binary.LittleEndian.PutUint32(off[4:], entry[2])
+		binary.LittleEndian.PutUint32(off[8:], entry[3])
+	}
+	for i := range samples {
+		binary.LittleEndian.PutUint16(dst[int(layout.bitsOffset)+2*i:], uint16(depth))
+	}
+	if len(stripOffsets) > 1 {
+		for i, off := range stripOffsets {
+			binary.LittleEndian.PutUint32(dst[int(layout.stripOffsetsPos)+i*4:], off)
+		}
+		for i, cnt := range stripCounts {
+			binary.LittleEndian.PutUint32(dst[int(layout.stripCountsPos)+i*4:], cnt)
+		}
+	}
+	copy(dst[int(layout.profileOffset):], profile)
+}
+
+// pdfEncodeCMYKTIFFFastPixels 使用gfxgo高速Deflate(level 3/1)与Tag 317=2水平差分无损压缩CMYK TIFF像素
+// 入参: ctx 取消Context, components 已解码四色分量, width 宽, height 高, profile ICC配置, eightBit 是否尝试8位不透明编码, flateLevel Deflate压缩等级
+// 返回: []byte 无损TIFF字节, bool 是否完成编码, error 错误信息
+func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, eightBit bool, flateLevel int) ([]byte, bool, error) {
+	samples, depth, pixelBytes := 5, 16, 10
+	if eightBit {
+		samples, depth, pixelBytes = 4, 8, 4
+	}
+	cmyk8Pix, cmyk8Stride, hasCMYK8 := []byte(nil), 0, false
+	if eightBit {
+		cmyk8Pix, cmyk8Stride, hasCMYK8 = components.CMYK8Bytes()
+		if hasCMYK8 && (cmyk8Stride < width*4 || len(cmyk8Pix) < (height-1)*cmyk8Stride+width*4) {
+			hasCMYK8 = false
+		}
+	}
+	hasPix16 := !hasCMYK8 && len(components.Pix) >= width*height*5
+	if eightBit && hasPix16 {
+		total := width * height
+		for i := range total {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
+			off := i * 5
+			if components.Pix[off+4] != 65535 || components.Pix[off]%257 != 0 || components.Pix[off+1]%257 != 0 || components.Pix[off+2]%257 != 0 || components.Pix[off+3]%257 != 0 {
+				return nil, false, nil
+			}
+		}
+	}
+	rowBytes := width * pixelBytes
+	rowsPerStrip := max(1, (128<<10)/max(1, rowBytes))
+	if rowsPerStrip > height {
+		rowsPerStrip = height
+	}
+	stripCount := (height + rowsPerStrip - 1) / rowsPerStrip
+	layout, err := pdfBuildCMYKTIFFLayout(width, height, samples, rowsPerStrip, stripCount, len(profile))
+	if err != nil {
+		return nil, false, err
+	}
+	headerLen := int(layout.dataOffset)
+	estSize := headerLen + min(width*height*pixelBytes/2+stripCount*64, 32<<20)
+	buf := bytes.NewBuffer(make([]byte, headerLen, estSize))
+	stripOffsets := make([]uint32, stripCount)
+	stripCounts := make([]uint32, stripCount)
+	var row []byte
+	var rowPtr *[]byte
+	if rowBytes <= 1<<20 {
+		if pooled, ok := pdfCMYKRowPool.Get().(*[]byte); ok && cap(*pooled) >= rowBytes {
+			rowPtr = pooled
+			row = (*pooled)[:rowBytes]
+		}
+	}
+	if row == nil {
+		row = make([]byte, rowBytes)
+		if rowBytes <= 1<<20 {
+			tmp := row
+			rowPtr = &tmp
+		}
+	}
+	if rowPtr != nil {
+		defer pdfCMYKRowPool.Put(rowPtr)
+	}
+	var rowRaw8 []byte
+	var rowRaw16 []uint16
+	if !hasCMYK8 && eightBit {
+		rowRaw8 = make([]byte, width*4)
+	}
+	if !eightBit && !hasPix16 {
+		rowRaw16 = make([]uint16, width*5)
+	}
+	fw := gfxgo.AcquireFlateWriter(buf, flateLevel)
+	defer gfxgo.ReleaseFlateWriter(fw)
+	adler := adler32.New()
+	bounds := components.Rect
+	zlibHdr := [2]byte{0x78, 0x01}
+	if flateLevel >= 5 {
+		zlibHdr[1] = 0x9c
+	} else if flateLevel >= 2 {
+		zlibHdr[1] = 0x5e
+	}
+	for s := range stripCount {
+		yStart := s * rowsPerStrip
+		yEnd := min(height, yStart+rowsPerStrip)
+		stripStart := uint64(buf.Len())
+		if stripStart > uint64(^uint32(0)) {
+			return nil, false, fmt.Errorf("CMYK TIFF exceeds size limit")
+		}
+		stripOffsets[s] = uint32(stripStart)
+		_, _ = buf.Write(zlibHdr[:])
+		fw.Reset(buf)
+		adler.Reset()
+		for y := yStart; y < yEnd; y++ {
+			if err := ctx.Err(); err != nil {
+				_ = fw.Close()
+				return nil, false, err
+			}
+			if hasCMYK8 {
+				srcRow := cmyk8Pix[y*cmyk8Stride : y*cmyk8Stride+rowBytes]
+				copy(row[:4], srcRow[:4])
+				for i := 4; i < rowBytes; i++ {
+					row[i] = srcRow[i] - srcRow[i-4]
+				}
+			} else if eightBit && hasPix16 {
+				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
+				for x := range width {
+					srcOff, dstOff := x*5, x*4
+					rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
+					rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
+					rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
+					rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
+				}
+				copy(row[:4], rowRaw8[:4])
+				for i := 4; i < rowBytes; i++ {
+					row[i] = rowRaw8[i] - rowRaw8[i-4]
+				}
+			} else if !eightBit && hasPix16 {
+				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
+				for i := range 5 {
+					binary.LittleEndian.PutUint16(row[i*2:], pixRow[i])
+				}
+				for i := 5; i < len(pixRow); i++ {
+					binary.LittleEndian.PutUint16(row[i*2:], pixRow[i]-pixRow[i-5])
+				}
+			} else if eightBit {
+				for x := range width {
+					if x&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							_ = fw.Close()
+							return nil, false, err
+						}
+					}
+					values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
+					if !finite(alpha) || alpha < 0 || alpha > 1 {
+						_ = fw.Close()
+						return nil, false, fmt.Errorf("invalid CMYK TIFF component")
+					}
+					if uint16(alpha*65535+0.5) != 65535 {
+						_ = fw.Close()
+						return nil, false, nil
+					}
+					dstOff := x * 4
+					for ch := range 4 {
+						v := values[ch]
+						if !finite(v) || v < 0 || v > 1 {
+							_ = fw.Close()
+							return nil, false, fmt.Errorf("invalid CMYK TIFF component")
+						}
+						word := uint16(v*65535 + 0.5)
+						if word%257 != 0 {
+							_ = fw.Close()
+							return nil, false, nil
+						}
+						rowRaw8[dstOff+ch] = byte(word >> 8)
+					}
+				}
+				copy(row[:4], rowRaw8[:4])
+				for i := 4; i < rowBytes; i++ {
+					row[i] = rowRaw8[i] - rowRaw8[i-4]
+				}
+			} else {
+				for x := range width {
+					if x&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							_ = fw.Close()
+							return nil, false, err
+						}
+					}
+					values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
+					dstOff := x * 5
+					for ch, v := range [5]float64{values[0], values[1], values[2], values[3], alpha} {
+						if !finite(v) || v < 0 || v > 1 {
+							_ = fw.Close()
+							return nil, false, fmt.Errorf("invalid CMYK TIFF component")
+						}
+						rowRaw16[dstOff+ch] = uint16(v*65535 + 0.5)
+					}
+				}
+				for i := range 5 {
+					binary.LittleEndian.PutUint16(row[i*2:], rowRaw16[i])
+				}
+				for i := 5; i < len(rowRaw16); i++ {
+					binary.LittleEndian.PutUint16(row[i*2:], rowRaw16[i]-rowRaw16[i-5])
+				}
+			}
+			_, _ = adler.Write(row)
+			if _, err := fw.Write(row); err != nil {
+				_ = fw.Close()
+				return nil, false, err
+			}
+		}
+		if err := fw.Close(); err != nil {
+			return nil, false, err
+		}
+		var tail [4]byte
+		binary.BigEndian.PutUint32(tail[:], adler.Sum32())
+		_, _ = buf.Write(tail[:])
+		endPos := uint64(buf.Len())
+		if endPos > uint64(^uint32(0)) || endPos > uint64(int(^uint(0)>>1)) {
+			return nil, false, fmt.Errorf("CMYK TIFF exceeds size limit")
+		}
+		stripCounts[s] = uint32(endPos - stripStart)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	out := buf.Bytes()
+	pdfWriteCMYKTIFFHeader(out, layout, samples, depth, profile, stripOffsets, stripCounts)
+	return out, true, nil
+}
+
+// pdfEncodeCMYKTIFF 对直接四色图像编码无损TIFF，单级Flate走零重压缩封壳，其余路径走跨页共享分量与高速Deflate压缩
+// 入参: ctx 取消Context, reader PDF阅读器, source PDF源图像, sharedImages 跨Goroutine共享图像缓存, allowRefKey 是否允许主文档引用去重, fastPreview 是否快速预览档
+// 返回: []byte 无损CMYK TIFF字节，非四色图像返回nil, error 错误信息
+func pdfEncodeCMYKTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.Image, sharedImages *pdfSharedImageCache, allowRefKey, fastPreview bool) ([]byte, error) {
+	if ctx == nil || source == nil || source.ImageMask {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	family, err := source.ColorSpaceFamily()
+	if err != nil || family != "DeviceCMYK" && family != "ICCBased" {
+		return nil, err
+	}
+	if family == "ICCBased" {
+		count, err := source.ColorSpaceComponents()
+		if err != nil || count != 4 {
+			return nil, err
+		}
+	}
+	if pdfIsDirectCMYKFlateCandidate(reader, source) {
+		return codecpdf.EncodeCMYKTIFFWithReader(ctx, reader, source)
+	}
+	var components *pdfgo.ImageComponents
+	if sharedImages != nil {
+		components, err = sharedImages.decodeComponents(ctx, source, allowRefKey)
+	} else {
+		components, err = source.DecodeComponentsViewContext(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if components.Space == nil || components.Space.Model != "DeviceCMYK" || components.Space.Components() != 4 || components.ColorantSpace != nil {
+		return nil, nil
+	}
+	bounds := components.Rect
+	width, height := bounds.Dx(), bounds.Dy()
+	if width <= 0 || height <= 0 || width > int(^uint(0)>>1)/10 || uint64(width) > uint64(^uint32(0))/10 || uint64(height) > uint64(^uint32(0)) {
+		return nil, fmt.Errorf("invalid CMYK TIFF dimensions")
+	}
+	profile := components.Space.ICCProfile(source.Intent)
+	flateLevel := 1
+	if !fastPreview && reader == nil {
+		flateLevel = 3
+	}
+	if source.BitsPerComponent <= 8 && pdfIsDefaultCMYKDecode(reader, source.Decode) {
+		data, ok, err := pdfEncodeCMYKTIFFFastPixels(ctx, components, width, height, profile, true, flateLevel)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return data, nil
+		}
+	}
+	data, _, err := pdfEncodeCMYKTIFFFastPixels(ctx, components, width, height, profile, false, flateLevel)
+	return data, err
 }
 
 // pdfImageMostlyFlat 均匀抽样判断图像是否大面积平涂，用于决定大图是否对比PNG体积
@@ -679,6 +1250,251 @@ func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers, png
 	return jb2Buf.Bytes(), "jbig2", size, nil, true, nil
 }
 
+// setRefCounts 注入预扫描得到的PDF图像间接引用频次，仅对多处引用图像启用跨Goroutine缓存
+// 入参: counts 图像引用频次映射
+func (c *pdfSharedImageCache) setRefCounts(counts map[pdfgo.Reference]int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.refCounts = counts
+	c.mu.Unlock()
+}
+
+// shouldCache 判断指定图像引用是否值得进入跨Goroutine共享缓存
+// 入参: ref PDF图像间接引用
+// 返回: bool 是否允许缓存
+func (c *pdfSharedImageCache) shouldCache(ref pdfgo.Reference) bool {
+	if c == nil || ref == (pdfgo.Reference{}) {
+		return false
+	}
+	c.mu.Lock()
+	limit := c.effectiveLimitLocked()
+	counts := c.refCounts
+	c.mu.Unlock()
+	if limit <= 0 {
+		return false
+	}
+	if counts == nil {
+		return true
+	}
+	return counts[ref] >= 2
+}
+
+// effectiveLimitLocked 返回受Runtime动态上限约束的当前有效缓存预算
+// 返回: int 有效预算字节数
+func (c *pdfSharedImageCache) effectiveLimitLocked() int {
+	limit := c.limit
+	if limit <= 0 {
+		return 0
+	}
+	if c.runtime != nil {
+		if dyn := c.runtime.limit.Load(); dyn <= 0 {
+			return 0
+		} else if dyn < int64(limit) {
+			limit = int(dyn)
+		}
+	}
+	return limit
+}
+
+// removeEntryLocked 从哈希桶和LRU链表中移除指定缓存条目并回收配额记账
+// 入参: entry 待移除条目
+func (c *pdfSharedImageCache) removeEntryLocked(entry *pdfSharedImageEntry) {
+	if entry.elem != nil {
+		c.order.Remove(entry.elem)
+		entry.elem = nil
+		c.used -= entry.cost
+		entry.cost = 0
+	}
+	list := c.entries[entry.key]
+	for i, item := range list {
+		if item == entry {
+			list = append(list[:i], list[i+1:]...)
+			if len(list) == 0 {
+				delete(c.entries, entry.key)
+			} else {
+				c.entries[entry.key] = list
+			}
+			return
+		}
+	}
+}
+
+// evictLocked 按LRU顺序淘汰超出当前预算的已完成图像条目
+// 入参: limit 目标预算上限
+func (c *pdfSharedImageCache) evictLocked(limit int) {
+	for c.used > limit {
+		back := c.order.Back()
+		if back == nil {
+			c.used = 0
+			return
+		}
+		c.removeEntryLocked(back.Value.(*pdfSharedImageEntry))
+	}
+}
+
+// clear 释放缓存内全部已完成条目引用，在导入会话关闭时回收内存
+func (c *pdfSharedImageCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.order.Init()
+	c.used = 0
+	clear(c.compEntries)
+	c.compOrder.Init()
+	c.compUsed = 0
+	c.mu.Unlock()
+}
+
+// removeCompEntryLocked 从分量哈希桶与LRU链表移除指定条目并回收配额
+// 入参: entry 待移除分量条目
+func (c *pdfSharedImageCache) removeCompEntryLocked(entry *pdfSharedCompEntry) {
+	if entry.elem != nil {
+		c.compOrder.Remove(entry.elem)
+		entry.elem = nil
+		c.compUsed -= entry.cost
+		entry.cost = 0
+	}
+	items := c.compEntries[entry.key]
+	for i, item := range items {
+		if item == entry {
+			items = append(items[:i], items[i+1:]...)
+			if len(items) == 0 {
+				delete(c.compEntries, entry.key)
+			} else {
+				c.compEntries[entry.key] = items
+			}
+			return
+		}
+	}
+}
+
+// evictCompLocked 按LRU顺序淘汰超出当前预算的已解码图像分量条目
+// 入参: limit 目标预算上限
+func (c *pdfSharedImageCache) evictCompLocked(limit int) {
+	for c.compUsed > limit {
+		back := c.compOrder.Back()
+		if back == nil {
+			c.compUsed = 0
+			return
+		}
+		c.removeCompEntryLocked(back.Value.(*pdfSharedCompEntry))
+	}
+}
+
+// decodeComponents 跨工作Goroutine单飞去重解码并返回只读PDF图像分量，避免多页共享背景图重复解码
+// 入参: ctx 取消Context, img PDF源图像, allowRefKey 是否允许按主文档对象引用去重
+// 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
+func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.Image, allowRefKey bool) (*pdfgo.ImageComponents, error) {
+	if c == nil || !allowRefKey || img == nil || img.Stream == nil || img.Stream.Reference == (pdfgo.Reference{}) || !c.shouldCache(img.Stream.Reference) {
+		return img.DecodeComponentsViewContext(ctx)
+	}
+	key := pdfSharedCompKey{
+		ref:     img.Stream.Reference,
+		w:       img.Width,
+		h:       img.Height,
+		bpc:     img.BitsPerComponent,
+		imgMask: img.ImageMask,
+		intent:  img.Intent,
+		strict:  img.Warning == nil,
+	}
+	c.mu.Lock()
+	for _, item := range c.compEntries[key] {
+		if pdfgo.EqualObject(item.colorSpace, img.ColorSpace) && pdfgo.EqualObject(item.decode, img.Decode) && pdfgo.EqualObject(item.mask, img.Mask) && pdfgo.EqualObject(item.softMask, img.SoftMask) {
+			if item.elem != nil {
+				c.compOrder.MoveToFront(item.elem)
+			}
+			c.mu.Unlock()
+			select {
+			case <-item.done:
+				if item.err != nil && (errors.Is(item.err, context.Canceled) || errors.Is(item.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					return img.DecodeComponentsViewContext(ctx)
+				}
+				return item.comp, item.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	entry := &pdfSharedCompEntry{
+		key:        key,
+		colorSpace: img.ColorSpace,
+		decode:     img.Decode,
+		mask:       img.Mask,
+		softMask:   img.SoftMask,
+		done:       make(chan struct{}),
+	}
+	if c.compEntries == nil {
+		c.compEntries = make(map[pdfSharedCompKey][]*pdfSharedCompEntry)
+	}
+	c.compEntries[key] = append(c.compEntries[key], entry)
+	c.mu.Unlock()
+	comp, err := img.DecodeComponentsViewContext(ctx)
+	c.mu.Lock()
+	entry.comp, entry.err = comp, err
+	limit := c.effectiveLimitLocked()
+	if err != nil || comp == nil || limit <= 0 {
+		c.removeCompEntryLocked(entry)
+	} else {
+		cost := max(4096, img.Width*img.Height*4)
+		if len(comp.Pix) > 0 {
+			cost = max(cost, len(comp.Pix)*2)
+		}
+		if cost > limit {
+			c.removeCompEntryLocked(entry)
+		} else {
+			entry.cost = cost
+			entry.elem = c.compOrder.PushFront(entry)
+			c.compUsed += cost
+			c.evictCompLocked(limit)
+		}
+	}
+	close(entry.done)
+	c.mu.Unlock()
+	return comp, err
+}
+
+// acquire 获取或占位指定图像编码任务，由首位调用方执行实际编解码
+// 入参: key 图像流及采样键, space 有效颜色空间
+// 返回: *pdfSharedImageEntry 任务条目, bool 是否由当前Goroutine执行编码
+func (c *pdfSharedImageCache) acquire(key pdfImageKey, space pdfgo.Object) (*pdfSharedImageEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries[key] {
+		if pdfgo.EqualObject(entry.space, space) {
+			if entry.elem != nil {
+				c.order.MoveToFront(entry.elem)
+			}
+			return entry, false
+		}
+	}
+	entry := &pdfSharedImageEntry{key: key, space: space, done: make(chan struct{})}
+	c.entries[key] = append(c.entries[key], entry)
+	return entry, true
+}
+
+// finish 写入图像编码结果并唤醒等待者，按有界LRU预算淘汰超限条目，失败时移除占位以便后续重试
+// 入参: key 图像流及采样键, entry 占位条目, data 编码数据, size 像素尺寸, format 格式, checksum 摘要, prepared 是否已完成校验与二值化, optimized 是否已执行有损优化, err 编码错误
+func (c *pdfSharedImageCache) finish(key pdfImageKey, entry *pdfSharedImageEntry, data []byte, size image.Point, format string, checksum [32]byte, prepared, optimized bool, err error) {
+	entry.data, entry.size, entry.format, entry.checksum, entry.prepared, entry.optimized, entry.err = data, size, format, checksum, prepared, optimized, err
+	c.mu.Lock()
+	limit := c.effectiveLimitLocked()
+	cost := len(data) + 256
+	if err != nil || limit <= 0 || cost > limit {
+		c.removeEntryLocked(entry)
+	} else {
+		entry.cost = cost
+		entry.elem = c.order.PushFront(entry)
+		c.used += cost
+		c.evictLocked(limit)
+	}
+	c.mu.Unlock()
+	close(entry.done)
+}
+
 // addOwnedPreparedImageContext 注册已完成校验与编码的图像并转移切片所有权，零克隆零二次哈希
 // 入参: ctx 取消Context, data 归调用方所有的新编码字节, size 像素尺寸, format 图片格式, checksum 预计算摘要
 // 返回: string 资源标识, error 格式或资源错误
@@ -733,45 +1549,7 @@ func (e *Editor) markOptimizedImageHash(checksum [32]byte, options CompressionOp
 // 入参: source 待复用图像
 // 返回: bool 是否可使用同一图像资源
 func (c pdfImageContent) matches(source *pdfgo.Image) bool {
-	return codecpdf.SameImage(c.source, source)
-}
-
-// acquire 获取或占位指定图像编码任务，由首位调用方执行实际编解码
-// 入参: key 图像流及采样键, space 有效颜色空间
-// 返回: *pdfSharedImageEntry 任务条目, bool 是否由当前协程执行编码
-func (c *pdfSharedImageCache) acquire(key pdfImageKey, space pdfgo.Object) (*pdfSharedImageEntry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, entry := range c.entries[key] {
-		if pdfgo.EqualObject(entry.space, space) {
-			if entry.elem != nil {
-				c.order.MoveToFront(entry.elem)
-			}
-			return entry, false
-		}
-	}
-	entry := &pdfSharedImageEntry{key: key, space: space, done: make(chan struct{})}
-	c.entries[key] = append(c.entries[key], entry)
-	return entry, true
-}
-
-// finish 写入图像编码结果并唤醒等待者，按有界LRU预算淘汰超限条目，失败时移除占位以便后续重试
-// 入参: key 图像流及采样键, entry 占位条目, data 编码数据, size 像素尺寸, format 格式, checksum 摘要, prepared 是否已完成校验与二值化, optimized 是否已执行有损优化, err 编码错误
-func (c *pdfSharedImageCache) finish(key pdfImageKey, entry *pdfSharedImageEntry, data []byte, size image.Point, format string, checksum [32]byte, prepared, optimized bool, err error) {
-	entry.data, entry.size, entry.format, entry.checksum, entry.prepared, entry.optimized, entry.err = data, size, format, checksum, prepared, optimized, err
-	c.mu.Lock()
-	limit := c.effectiveLimitLocked()
-	cost := len(data) + 256
-	if err != nil || limit <= 0 || cost > limit {
-		c.removeEntryLocked(entry)
-	} else {
-		entry.cost = cost
-		entry.elem = c.order.PushFront(entry)
-		c.used += cost
-		c.evictLocked(limit)
-	}
-	c.mu.Unlock()
-	close(entry.done)
+	return pdfSameImage(c.source, source)
 }
 
 // pngCompressionLevel 返回当前PDF导入档位使用的无损PNG压缩等级
@@ -940,7 +1718,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 						}
 					}
 					if encodeErr == nil && len(data) == 0 && !source.ImageMask && p.compression.Mode != CompressionLossy {
-						data, encodeErr = codecpdf.EncodeCMYKTIFFWithReader(p.ctx, p.reader, source)
+						data, encodeErr = pdfEncodeCMYKTIFF(p.ctx, p.reader, source, p.sharedImages, allowRefKey, p.fastPreview)
 						if encodeErr == nil && len(data) != 0 {
 							format, size, prepared, decoded = "tiff", image.Pt(source.Width, source.Height), true, nil
 						}
@@ -970,7 +1748,13 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					encodeErr = nil
 				}
 			}
-			if encodeErr == nil && len(data) == 0 && decoded != nil && preferJPEG && pdfImageOpaque(decoded) {
+			var stats pdfImageStats
+			hasStats := false
+			if encodeErr == nil && len(data) == 0 && decoded != nil {
+				stats = pdfInspectImage(decoded)
+				hasStats = true
+			}
+			if encodeErr == nil && len(data) == 0 && decoded != nil && preferJPEG && stats.opaque {
 				var isJPEG bool
 				data, isJPEG, encodeErr = encodeLossyPhotoCandidate(p.ctx, decoded, workers, p.fastPreview)
 				if encodeErr == nil {
@@ -978,23 +1762,31 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					if isJPEG {
 						format, prepared, decoded = "jpeg", true, nil
 					} else {
-						format, prepared = "png", !pdfImageIsBinary(decoded)
+						format, prepared = "png", !stats.binary
 					}
 				}
 			}
 			if encodeErr == nil && len(data) == 0 {
 				var encoded bytes.Buffer
 				if decoded != nil {
-					knownOpaque := pdfImageOpaque(decoded)
-					encodeErr = encodePDFPNGLevelContext(p.ctx, &encoded, decoded, knownOpaque, workers, pngLevel)
+					if !hasStats {
+						stats = pdfInspectImage(decoded)
+					}
+					encodeErr = encodePDFPNGInspectContext(p.ctx, &encoded, decoded, stats, workers, pngLevel, p.fastPreview)
 					if encodeErr == nil {
 						data, format, size = encoded.Bytes(), "png", decoded.Bounds().Size()
-						prepared = !pdfImageIsBinary(decoded)
+						prepared = !stats.binary
 					}
 				} else {
 					encodeErr = source.EncodePNG(p.ctx, &encoded)
 					if encodeErr == nil {
 						data = encoded.Bytes()
+						if pngSize, bitDepth, colorType, ok := pdfInspectPNGHeader(data); ok {
+							size, format = pngSize, "png"
+							if colorType == 2 || colorType == 4 || colorType == 6 || bitDepth == 16 {
+								prepared = true
+							}
+						}
 					}
 				}
 			}
@@ -1205,15 +1997,32 @@ func (p *pdfImporter) preferLossyPhotoJPEG(source *pdfgo.Image, process pdfgo.Na
 	return true, nil
 }
 
-// imageContentKey 对无间接依赖的小图像生成内容键，超大图像仍沿用流缓存
+// imageContentKey 对无间接依赖的小图像使用128位高速指纹生成内容键，超大图像仍沿用流缓存
 // 入参: source 图像描述, key 流缓存键
 // 返回: pdfImageContentKey 内容键, bool 是否可复用, error 取消错误
 func (p *pdfImporter) imageContentKey(source *pdfgo.Image, key pdfImageKey) (pdfImageContentKey, bool, error) {
-	digest, reusable, err := codecpdf.ImageDigest(p.ctx, source)
-	if !reusable {
-		return pdfImageContentKey{}, reusable, err
+	if source == nil || source.Stream == nil || len(source.Stream.Data) > 1<<20 {
+		return pdfImageContentKey{}, false, nil
 	}
-	return pdfImageContentKey{data: digest, intent: key.intent, process: key.process, tint: key.tint, size: key.size}, true, err
+	budget := pdfImageValueBudget{nodes: 256, bytes: 65536}
+	if !pdfImageDirectValue(source.Stream.Dictionary, &budget) ||
+		!pdfImageDirectValue(source.ColorSpace, &budget) ||
+		!pdfImageDirectValue(source.Decode, &budget) ||
+		!pdfImageDirectValue(source.Mask, &budget) ||
+		!pdfImageDirectValue(source.SoftMask, &budget) {
+		return pdfImageContentKey{}, false, p.ctx.Err()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return pdfImageContentKey{}, false, err
+	}
+	return pdfImageContentKey{
+		data:    pdfFastHash128(source.Stream.Data),
+		dataLen: len(source.Stream.Data),
+		intent:  key.intent,
+		process: key.process,
+		tint:    key.tint,
+		size:    key.size,
+	}, true, nil
 }
 
 // imageProcessModel 选择与页面原生过程色一致的图像输出，已等价的备用色沿用现有编码路径

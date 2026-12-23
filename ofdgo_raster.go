@@ -439,7 +439,7 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 	var surf *gfxgo.Surface
 	var err error
 	if useSharedCache {
-		surf, err = state.surfaceCache.cache.load(ctx, rawKey, func() (*gfxgo.Surface, int, error) {
+		surf, err = state.surfaceCache.loadShared(ctx, resPath, rawKey, func() (*gfxgo.Surface, int, error) {
 			source, decErr := baseimage.PixelDataTransientContext(ctx, rawKey)
 			if decErr != nil {
 				return nil, 0, decErr
@@ -458,9 +458,6 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 		})
 		if err != nil {
 			return nil, image.Rectangle{}, err
-		}
-		if resPath != "" {
-			state.surfaceCache.putByPath(resPath, surf)
 		}
 		if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {
 			bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+surf.Width, bounds.Min.Y+surf.Height)
@@ -498,6 +495,63 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 		state.pageSurfaces[rawKey] = surf
 	}
 	return surf, bounds, nil
+}
+
+// downsampleGfxSurfaceForDisplay 当超大图相对目标渲染像素显著缩小时按2倍安全超采样降采样，降低内存带宽且保证目标分辨率画质零损失
+// 入参: ctx 取消Context, surf 源像素表面, bounds 像素边界, m 录制器变换矩阵, pm 像素到目标画布实际变换矩阵, filter 重采样模式, state 录制状态
+// 返回: *gfxgo.Surface 输出表面, image.Rectangle 有效边界, gfxgo.Matrix 调整后变换矩阵, error 缩放或取消错误
+func downsampleGfxSurfaceForDisplay(ctx context.Context, surf *gfxgo.Surface, bounds image.Rectangle, m gfxgo.Matrix, pm RasterMatrix, filter gfxgo.FilterMode, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, gfxgo.Matrix, error) {
+	if surf == nil || filter == gfxgo.FilterNearest {
+		return surf, bounds, m, nil
+	}
+	srcW, srcH := surf.Width, surf.Height
+	if srcW <= 0 || srcH <= 0 || (int64(srcW)*int64(srcH) < 2<<20 && srcW <= 2048 && srcH <= 2048) {
+		return surf, bounds, m, nil
+	}
+	dstW := math.Hypot(pm[0], pm[1]) * float64(srcW)
+	dstH := math.Hypot(pm[2], pm[3]) * float64(srcH)
+	if !finite(dstW) || !finite(dstH) || dstW <= 0 || dstH <= 0 {
+		return surf, bounds, m, nil
+	}
+	if float64(srcW) < dstW*2.5 && float64(srcH) < dstH*2.5 {
+		return surf, bounds, m, nil
+	}
+	downW := min(srcW, max(1, int(math.Ceil(dstW*2))))
+	downH := min(srcH, max(1, int(math.Ceil(dstH*2))))
+	if downW >= srcW && downH >= srcH {
+		return surf, bounds, m, nil
+	}
+	var scaled *gfxgo.Surface
+	var err error
+	pooled := state != nil && state.transient
+	if pooled {
+		scaled, err = gfxgo.ScaleSurfacePooledContext(ctx, surf, downW, downH, gfxgo.FilterAuto)
+	} else {
+		scaled, err = gfxgo.ScaleSurfaceContext(ctx, surf, downW, downH, gfxgo.FilterAuto)
+	}
+	if err != nil {
+		return nil, image.Rectangle{}, gfxgo.Matrix{}, err
+	}
+	if pooled {
+		replaced := false
+		if n := len(state.pooledSurfaces); n > 0 && state.pooledSurfaces[n-1] == surf {
+			if state.pageSurfaces != nil {
+				for k, v := range state.pageSurfaces {
+					if v == surf {
+						delete(state.pageSurfaces, k)
+					}
+				}
+			}
+			surf.Release()
+			state.pooledSurfaces[n-1] = scaled
+			replaced = true
+		}
+		if !replaced {
+			state.pooledSurfaces = append(state.pooledSurfaces, scaled)
+		}
+	}
+	adj := m.Mul(gfxgo.Scale(float64(srcW)/float64(downW), float64(srcH)/float64(downH)))
+	return scaled, image.Rect(0, 0, downW, downH), adj, nil
 }
 
 // defaultRenderBackends 创建默认后端组合，调用方可按职责替换任意后端
@@ -1768,6 +1822,10 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 			m := pxScale.Mul(rasterMatrixToGfx(cmd.Transform))
 			if bounds.Min.X != 0 || bounds.Min.Y != 0 {
 				m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
+			}
+			surf, bounds, m, err = downsampleGfxSurfaceForDisplay(ctx, surf, bounds, m, pm, filter, state)
+			if err != nil {
+				return fmt.Errorf("raster image %d: %w", i, err)
 			}
 			rec.SetMatrix(m)
 			rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)

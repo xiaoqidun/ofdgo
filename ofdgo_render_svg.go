@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -89,11 +90,8 @@ var (
 	svgFracLen3   [1000]uint8
 )
 
-// svgNonReusableTemplate 标记含渐变或底纹定义、不可按片段复用的模板页哨兵
-var svgNonReusableTemplate = &svgTemplateFragment{}
-
-// svgNonReusableStamp 标记含局部SVG定义、不可按片段复用的签章哨兵
-var svgNonReusableStamp = &svgStampFragment{}
+// svgFragPrefixSeq 为模板与签章共享片段分配进程内唯一的极短局部定义命名空间前缀
+var svgFragPrefixSeq atomic.Uint64
 
 // svgBufioWriterPool、svgBase64BufPool、svgBytesBufPool与svgVisitorPool复用SVG输出与遍历对象
 var (
@@ -136,7 +134,7 @@ type svgCompactGlyphKey struct {
 	a, b, c, d uint64
 }
 
-// svgCompactGlyphEntry 保存预序列化毫米级字形路径与包围盒，绕过GeometrySegment膨胀且无需极小scale分组
+// svgCompactGlyphEntry 保存局部单位坐标系下的预序列化相对字形路径与包围盒
 type svgCompactGlyphEntry struct {
 	d     string
 	fbox  Box
@@ -223,15 +221,24 @@ type svgEMGlyphKey struct {
 	flags   uint8
 }
 
-// svgDirectGlyphDef 记录已定义进defs的毫米级直出字形标识与包围盒
+// svgDirectGlyphDef 记录已定义进defs的毫米级直出字形标识、基准变换与包围盒
 type svgDirectGlyphDef struct {
-	defID string
-	fbox  Box
-	valid bool
+	defID      string
+	baseLinear Matrix
+	baseInv    Matrix
+	fbox       Box
+	valid      bool
 }
 
-// svgGlyphDefKey 按页内字体序号、字形编号、字号、伪粗斜标志及线性矩阵(a,b,c,d)去重高频长轮廓字形
-type svgGlyphDefKey struct {
+// svgEMGlyphDef 记录已定义进defs的单位EM字形标识与页面基准变换
+type svgEMGlyphDef struct {
+	defID      string
+	baseLinear Matrix
+	baseInv    Matrix
+}
+
+// svgGlyphBodyKey 按页内字体序号、字形编号、字号、伪粗斜标志及线性矩阵(a,b,c,d)索引内联合并与回退毫米字形
+type svgGlyphBodyKey struct {
 	fontID     uint32
 	glyphID    uint16
 	flags      uint8
@@ -329,10 +336,10 @@ type svgImageIndexKey struct {
 	maskPath         string
 	resMem           bool
 	resLen           int
-	resDigest        [32]byte
+	resDigest        [2]uint64
 	maskMem          bool
 	maskLen          int
-	maskDigest       [32]byte
+	maskDigest       [2]uint64
 	alpha            uint8
 	ignorePathCase   bool
 	relaxMask        bool
@@ -352,9 +359,10 @@ type svgImageIndexEntry struct {
 	pad    int
 }
 
-// svgStampKey 按印章内容、类型、物理尺寸、裁剪、分辨率、精度、合并模式、压缩、兼容选项、资源模式与打印过滤区分共享SVG片段
+// svgStampKey 按印章128位内容哈希、长度、类型、物理尺寸、裁剪、分辨率、精度、合并模式、压缩、兼容选项、资源模式与打印过滤区分共享SVG片段
 type svgStampKey struct {
-	data            [32]byte
+	dataHash        [2]uint64
+	dataLen         int
 	kind            string
 	width, height   float64
 	clip            Box
@@ -373,12 +381,15 @@ type svgStampKey struct {
 	compat          CompatibilityOptions
 }
 
-// svgStampFragment 保存局部原点渲染的可复用签章SVG片段及关联外部图片、裁剪定义与字形定义
+// svgStampFragment 保存局部原点渲染的可复用签章SVG片段及关联外部图片、裁剪定义、字形定义与命名空间化局部定义
 type svgStampFragment struct {
-	markup    []byte
-	images    []SVGImage
-	clipDefs  []svgClipDef
-	glyphDefs []svgGlyphFragmentDef
+	markup      []byte
+	rawDefs     []byte
+	idPrefix    string
+	defPrefixes []string
+	images      []SVGImage
+	clipDefs    []svgClipDef
+	glyphDefs   []svgGlyphFragmentDef
 }
 
 // svgBytesDefEntry 保存页内maphash桶中的原始字节内容与去重定义标识，保证零哈希碰撞风险
@@ -425,13 +436,16 @@ type svgTemplateKey struct {
 	renderingStamp  bool
 }
 
-// svgTemplateFragment 保存可复用的模板页SVG片段、关联外部资源、裁剪定义、字形定义与本地文本运行
+// svgTemplateFragment 保存可复用的模板页SVG片段、关联外部资源、裁剪定义、字形定义、命名空间化局部定义与本地文本运行
 type svgTemplateFragment struct {
-	markup    []byte
-	images    []SVGImage
-	clipDefs  []svgClipDef
-	glyphDefs []svgGlyphFragmentDef
-	textRuns  []TextRun
+	markup      []byte
+	rawDefs     []byte
+	idPrefix    string
+	defPrefixes []string
+	images      []SVGImage
+	clipDefs    []svgClipDef
+	glyphDefs   []svgGlyphFragmentDef
+	textRuns    []TextRun
 }
 
 // svgObjectGroup 记录编辑分组的稳定路径，不把底纹内部绘制当作成员
@@ -482,10 +496,12 @@ type svgPageVisitor struct {
 	prescanText           map[svgPrescanTextKey]svgPrescanTextEntry
 	prescanGlyphIDs       []uint16
 	prescanCodeLens       []int
-	directGlyphDefs       map[svgGlyphDefKey]svgDirectGlyphDef
-	glyphSeen             map[svgGlyphDefKey]uint8
-	glyphDefs             map[svgGlyphDefKey]string
-	glyphBodies           map[svgGlyphDefKey]svgCachedGlyphBody
+	directGlyphDefs       map[svgEMGlyphKey]svgDirectGlyphDef
+	glyphSeen             map[svgEMGlyphKey]uint8
+	glyphDefs             map[svgEMGlyphKey]svgEMGlyphDef
+	fallbackGlyphSeen     map[svgGlyphBodyKey]uint8
+	fallbackGlyphDefs     map[svgGlyphBodyKey]string
+	glyphBodies           map[svgGlyphBodyKey]svgCachedGlyphBody
 	glyphBodyArena        []byte
 	shapeSeen             map[[2]uint64]struct{}
 	shapeDefs             map[[2]uint64]string
@@ -497,6 +513,7 @@ type svgPageVisitor struct {
 	suppressObjects       int
 	clipDefs              []svgClipDef
 	glyphFragDefs         []svgGlyphFragmentDef
+	nestedDefPrefixes     []string
 	collectClips          bool
 	collectText           bool
 	ignoreKnownResources  bool
@@ -537,6 +554,10 @@ type svgPageVisitor struct {
 	pendingHasUnion       bool
 	pendingHasPath        bool
 	pendingMicroGrid      bool
+	pendingUses           []byte
+	pendingUseMat         Matrix
+	pendingUseHasMat      bool
+	pendingUseIsIdentity  bool
 	pendingStrokePath     []byte
 	pendingStrokeKey      svgStrokeMergeKey
 	pendingStrokeCursor   svgPathCursor
@@ -546,6 +567,8 @@ type svgPageVisitor struct {
 	styleGroupClip        string
 	styleGroupFill        color.RGBA
 	styleGroupHasFill     bool
+	glyphMatGroupOpen     bool
+	glyphMatGroup         Matrix
 	pattern               bool
 	patternReferences     map[*Pattern]bool
 	patternPage           *Matrix
@@ -649,135 +672,15 @@ func init() {
 	}
 }
 
-// reset 重置直出字形路径收集器并配置线性缩放矩阵与定点倍率
-// 入参: m 字体EM至页面毫米的线性矩阵, fscale 毫米坐标定点缩放倍率
-func (b *svgDirectGlyphBuilder) reset(m Matrix, fscale float64) {
-	b.ops = b.ops[:0]
-	b.m = m
-	b.fscale = fscale
-	b.minX, b.minY, b.maxX, b.maxY = 0, 0, 0, 0
-	b.hasPoint = false
-	b.open = false
-	b.invalid = false
-}
-
-// transform 将字体坐标系点翻转Y轴后线性映射为页面毫米定点坐标并更新包围盒
-// 入参: x 字体横坐标, y 字体纵坐标
-// 返回: int64 量化横坐标, int64 量化纵坐标, bool 是否有效
-func (b *svgDirectGlyphBuilder) transform(x, y float64) (int64, int64, bool) {
-	px := b.m.a*x - b.m.c*y
-	py := b.m.b*x - b.m.d*y
-	sx, sy := px*b.fscale, py*b.fscale
-	if !finite(sx) || !finite(sy) || math.Abs(sx) > 1e14 || math.Abs(sy) > 1e14 {
-		b.invalid = true
-		return 0, 0, false
-	}
-	if !b.hasPoint {
-		b.minX, b.maxX = px, px
-		b.minY, b.maxY = py, py
-		b.hasPoint = true
-	} else {
-		if px < b.minX {
-			b.minX = px
-		}
-		if px > b.maxX {
-			b.maxX = px
-		}
-		if py < b.minY {
-			b.minY = py
-		}
-		if py > b.maxY {
-			b.maxY = py
-		}
-	}
-	return int64(math.Round(sx)), int64(math.Round(sy)), true
-}
-
-// MoveTo 记录毫米级字形移动命令
-// 入参: x 字体横坐标, y 字体纵坐标
-func (b *svgDirectGlyphBuilder) MoveTo(x, y float64) {
-	if b.invalid {
-		return
-	}
-	if b.open {
-		b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
-	}
-	qx, qy, ok := b.transform(x, y)
-	if !ok {
-		return
-	}
-	b.ops = append(b.ops, svgQuantOp{verb: GeometryMove, x: qx, y: qy})
-	b.open = true
-}
-
-// LineTo 记录毫米级字形直线命令
-// 入参: x 字体横坐标, y 字体纵坐标
-func (b *svgDirectGlyphBuilder) LineTo(x, y float64) {
-	if b.invalid {
-		return
-	}
-	qx, qy, ok := b.transform(x, y)
-	if !ok {
-		return
-	}
-	b.ops = append(b.ops, svgQuantOp{verb: GeometryLine, x: qx, y: qy})
-	b.open = true
-}
-
-// QuadTo 记录毫米级字形二次贝塞尔曲线命令
-// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
-func (b *svgDirectGlyphBuilder) QuadTo(cx, cy, x, y float64) {
-	if b.invalid {
-		return
-	}
-	c1x, c1y, ok1 := b.transform(cx, cy)
-	qx, qy, ok2 := b.transform(x, y)
-	if !ok1 || !ok2 {
-		return
-	}
-	b.ops = append(b.ops, svgQuantOp{verb: GeometryQuad, c1x: c1x, c1y: c1y, x: qx, y: qy})
-	b.open = true
-}
-
-// CubeTo 记录毫米级字形三次贝塞尔曲线命令
-// 入参: ax 第一控制点X, ay 第一控制点Y, bx 第二控制点X, by 第二控制点Y, x 终点X, y 终点Y
-func (b *svgDirectGlyphBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
-	if b.invalid {
-		return
-	}
-	c1x, c1y, ok1 := b.transform(ax, ay)
-	c2x, c2y, ok2 := b.transform(bx, by)
-	qx, qy, ok3 := b.transform(x, y)
-	if !ok1 || !ok2 || !ok3 {
-		return
-	}
-	b.ops = append(b.ops, svgQuantOp{verb: GeometryCubic, c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: qx, y: qy})
-	b.open = true
-}
-
-// Close 闭合当前毫米级字形子路径
-func (b *svgDirectGlyphBuilder) Close() {
-	if b.invalid {
-		return
-	}
-	b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
-	b.open = false
-}
-
-// svgCompactGlyphs 获取派生渲染器共享的紧凑预序列化毫米级SVG字形缓存
-// 返回: *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] 共享字形缓存
-func (r *Renderer) svgCompactGlyphs() *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] {
-	return sharedBackendCache[svgCompactGlyphKey, svgCompactGlyphEntry](r, svgCompactGlyphCacheKey{}, 8<<20)
-}
-
-// memSliceFingerprint 计算只读内存切片长度与SHA-256内容摘要，避免复用缓冲碰撞串图
+// memSliceFingerprint 计算只读内存切片长度与128位双种子高速内容哈希，避免复用缓冲碰撞串图
 // 入参: data 只读字节切片
-// 返回: int 字节长度, [32]byte 内容摘要
-func memSliceFingerprint(data []byte) (int, [32]byte) {
+// 返回: int 字节长度, [2]uint64 128位内容哈希
+func memSliceFingerprint(data []byte) (int, [2]uint64) {
 	if len(data) == 0 {
-		return 0, [32]byte{}
+		return 0, [2]uint64{}
 	}
-	return len(data), sha256.Sum256(data)
+	h1, h2 := svgHash128Bytes(data)
+	return len(data), [2]uint64{h1, h2}
 }
 
 // acquireSVGBytesBuf 从对象池借用字节缓冲区
@@ -947,6 +850,20 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 			v.glyphDefs = nil
 		}
 	}
+	if v.fallbackGlyphSeen != nil {
+		if clearSVGMap(len(v.fallbackGlyphSeen)) {
+			clear(v.fallbackGlyphSeen)
+		} else {
+			v.fallbackGlyphSeen = nil
+		}
+	}
+	if v.fallbackGlyphDefs != nil {
+		if clearSVGMap(len(v.fallbackGlyphDefs)) {
+			clear(v.fallbackGlyphDefs)
+		} else {
+			v.fallbackGlyphDefs = nil
+		}
+	}
 	if v.glyphBodies != nil {
 		if clearSVGMap(len(v.glyphBodies)) {
 			clear(v.glyphBodies)
@@ -996,6 +913,7 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.defBuf = resetBytes(v.defBuf)
 	v.pathData = resetBytes(v.pathData)
 	v.pendingPath = resetBytes(v.pendingPath)
+	v.pendingUses = resetBytes(v.pendingUses)
 	v.glyphBodyArena = resetBytes(v.glyphBodyArena)
 	if cap(v.qOps) > 4096 {
 		v.qOps = nil
@@ -1045,6 +963,8 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.clipDefs = nil
 	clear(v.glyphFragDefs)
 	v.glyphFragDefs = nil
+	clear(v.nestedDefPrefixes)
+	v.nestedDefPrefixes = nil
 	v.text = PageText{}
 	v.ctx = nil
 	v.renderer = nil
@@ -1077,6 +997,11 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.styleGroupClip = ""
 	v.styleGroupFill = color.RGBA{}
 	v.styleGroupHasFill = false
+	v.glyphMatGroupOpen = false
+	v.glyphMatGroup = Matrix{}
+	v.pendingUseMat = Matrix{}
+	v.pendingUseHasMat = false
+	v.pendingUseIsIdentity = false
 	v.patternPageRelative = false
 	v.externalImages = false
 	v.hasObjects = false
@@ -2212,6 +2137,182 @@ func svgScopeGlyphURLs(raw []byte, prefix string) []byte {
 	return out
 }
 
+// svgScopePrefixIDs 仅在SVG标签属性内为带指定命名空间前缀的id、url(#与href="#引用追加外层作用域前缀
+// 入参: raw 原始SVG或defs字节, fragPrefix 片段内部命名空间前缀, outerEscapedPrefix 已HTML转义的外层作用域前缀
+// 返回: []byte 作用域化后的字节
+func svgScopePrefixIDs(raw []byte, fragPrefix, outerEscapedPrefix string) []byte {
+	if outerEscapedPrefix == "" || fragPrefix == "" || len(raw) == 0 {
+		return raw
+	}
+	fp := []byte(fragPrefix)
+	if !bytes.Contains(raw, fp) {
+		return raw
+	}
+	outer := []byte(outerEscapedPrefix)
+	out := make([]byte, 0, len(raw)+64)
+	pos := 0
+	for pos < len(raw) {
+		relOpen := bytes.IndexByte(raw[pos:], '<')
+		if relOpen < 0 {
+			out = append(out, raw[pos:]...)
+			break
+		}
+		tagStart := pos + relOpen
+		out = append(out, raw[pos:tagStart]...)
+		relClose := bytes.IndexByte(raw[tagStart:], '>')
+		if relClose < 0 {
+			out = append(out, raw[tagStart:]...)
+			break
+		}
+		tagEnd := tagStart + relClose + 1
+		tag := raw[tagStart:tagEnd]
+		if !bytes.Contains(tag, fp) {
+			out = append(out, tag...)
+			pos = tagEnd
+			continue
+		}
+		tpos := 0
+		for tpos < len(tag) {
+			idx := bytes.Index(tag[tpos:], fp)
+			if idx < 0 {
+				out = append(out, tag[tpos:]...)
+				break
+			}
+			abs := tpos + idx
+			matched := false
+			if abs >= 4 && bytes.Equal(tag[abs-4:abs], []byte(`id="`)) && (abs == 4 || tag[abs-5] == ' ' || tag[abs-5] == '\t' || tag[abs-5] == '\n') {
+				matched = true
+			} else if abs >= 5 && bytes.Equal(tag[abs-5:abs], []byte(`url(#`)) && (abs == 5 || tag[abs-6] == '"' || tag[abs-6] == '\'' || tag[abs-6] == ' ') {
+				matched = true
+			} else if abs >= 7 && bytes.Equal(tag[abs-7:abs], []byte(`href="#`)) && (abs == 7 || tag[abs-8] == ' ' || tag[abs-8] == ':' || tag[abs-8] == '\t' || tag[abs-8] == '\n') {
+				matched = true
+			}
+			if matched {
+				out = append(out, tag[tpos:abs]...)
+				out = append(out, outer...)
+				out = append(out, fp...)
+			} else {
+				out = append(out, tag[tpos:abs+len(fp)]...)
+			}
+			tpos = abs + len(fp)
+		}
+		pos = tagEnd
+	}
+	return out
+}
+
+// svgRoundLinear6 将线性变换矩阵按6位小数规整并计算其逆矩阵，排除奇异或极端尺度矩阵
+// 入参: m 原始2x2线性变换矩阵
+// 返回: Matrix 规整后的基准线性矩阵, Matrix 基准逆矩阵, bool 是否有效可逆
+func svgRoundLinear6(m Matrix) (Matrix, Matrix, bool) {
+	round6 := func(v float64) float64 {
+		if !finite(v) {
+			return v
+		}
+		r := math.Round(v*1e6) / 1e6
+		if r == 0 {
+			return 0
+		}
+		return r
+	}
+	base := Matrix{
+		a: round6(m.a),
+		b: round6(m.b),
+		c: round6(m.c),
+		d: round6(m.d),
+	}
+	if !finite(base.a) || !finite(base.b) || !finite(base.c) || !finite(base.d) {
+		return Matrix{}, Matrix{}, false
+	}
+	det := math.Abs(base.a*base.d - base.b*base.c)
+	if !finite(det) || det < 1e-6 || det > 1e6 {
+		return Matrix{}, Matrix{}, false
+	}
+	inv, ok := base.Invert()
+	if !ok {
+		return Matrix{}, Matrix{}, false
+	}
+	return base, inv, true
+}
+
+// svgPrepareRelativeGlyphTransform 计算当前字形相对基准定义的规范变换矩阵与量化局部原点坐标
+// 入参: emLinear 当前字形线性矩阵, baseLinear 定义基准线性矩阵, baseInv 基准逆矩阵, x/y 基线页面坐标, fscale 坐标定点倍率
+// 返回: Matrix 规范相对变换矩阵, int64 局部量化X, int64 局部量化Y, bool 是否单位矩阵, bool 是否有效可复用
+func svgPrepareRelativeGlyphTransform(emLinear, baseLinear, baseInv Matrix, x, y, fscale float64) (Matrix, int64, int64, bool, bool) {
+	round6 := func(v float64) float64 {
+		if !finite(v) {
+			return v
+		}
+		r := math.Round(v*1e6) / 1e6
+		if r == 0 {
+			return 0
+		}
+		return r
+	}
+	if emLinear.a == baseLinear.a && emLinear.b == baseLinear.b && emLinear.c == baseLinear.c && emLinear.d == baseLinear.d {
+		qux, quy, okXY := svgQuantizeXY(x, y, fscale)
+		if !okXY {
+			return Matrix{}, 0, 0, false, false
+		}
+		return IdentityMatrix(), qux, quy, true, true
+	}
+	rel := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d}.Multiply(baseInv)
+	useMat := Matrix{
+		a: round6(rel.a),
+		b: round6(rel.b),
+		c: round6(rel.c),
+		d: round6(rel.d),
+	}
+	if !finite(useMat.a) || !finite(useMat.b) || !finite(useMat.c) || !finite(useMat.d) {
+		return Matrix{}, 0, 0, false, false
+	}
+	det := math.Abs(useMat.a*useMat.d - useMat.b*useMat.c)
+	if !finite(det) || det < 1e-4 || det > 256 || math.Hypot(useMat.a, useMat.b) > 16 || math.Hypot(useMat.c, useMat.d) > 16 {
+		return Matrix{}, 0, 0, false, false
+	}
+	isIdentity := math.Abs(useMat.a-1) < 1e-6 && math.Abs(useMat.d-1) < 1e-6 && math.Abs(useMat.b) < 1e-6 && math.Abs(useMat.c) < 1e-6
+	var ux, uy float64
+	if isIdentity {
+		useMat = IdentityMatrix()
+		ux, uy = x, y
+	} else {
+		inv, ok := useMat.Invert()
+		if !ok {
+			return Matrix{}, 0, 0, false, false
+		}
+		ux, uy = inv.Transform(x, y)
+	}
+	if !finite(ux) || !finite(uy) || math.Abs(ux) > 1e6 || math.Abs(uy) > 1e6 {
+		return Matrix{}, 0, 0, false, false
+	}
+	qux, quy, okXY := svgQuantizeXY(ux, uy, fscale)
+	if !okXY {
+		return Matrix{}, 0, 0, false, false
+	}
+	return useMat, qux, quy, isIdentity, true
+}
+
+// svgBoxTransformedInsideRect 判断局部包围盒经仿射变换和平移后是否完全位于目标矩形内
+// 入参: local 局部包围盒, m 线性变换矩阵, tx/ty 页面平移偏移, rect 裁剪矩形
+// 返回: bool 是否完全位于裁剪矩形内
+func svgBoxTransformedInsideRect(local Box, m Matrix, tx, ty float64, rect Box) bool {
+	minX, minY, maxX, maxY := rect.X-1e-6, rect.Y-1e-6, rect.X+rect.W+1e-6, rect.Y+rect.H+1e-6
+	corners := [4][2]float64{
+		{local.X, local.Y},
+		{local.X + local.W, local.Y},
+		{local.X + local.W, local.Y + local.H},
+		{local.X, local.Y + local.H},
+	}
+	for _, pt := range corners {
+		px := m.a*pt[0] + m.c*pt[1] + tx
+		py := m.b*pt[0] + m.d*pt[1] + ty
+		if px < minX || py < minY || px > maxX || py > maxY {
+			return false
+		}
+	}
+	return true
+}
+
 // svgHash128Bytes 使用进程内双种子maphash计算字节切片的128位高速非加密哈希
 // 入参: data 输入字节切片
 // 返回: uint64 哈希低64位, uint64 哈希高64位
@@ -2440,68 +2541,185 @@ func svgPixelDigest(ctx context.Context, img image.Image, limit int) ([32]byte, 
 	return finishMaphashDigest(&h1, &h2, uint64(kind), uint64(len(pixels))), true
 }
 
-// MoveTo 开始子路径
-// 入参: x 横坐标, y 纵坐标
-func (p *svgGlyphOutlineBuilder) MoveTo(x, y float64) {
-	p.path = append(p.path, GeometrySegment{Verb: GeometryMove, End: Point{X: x, Y: -y}})
-}
-
-// LineTo 添加直线
-// 入参: x 横坐标, y 纵坐标
-func (p *svgGlyphOutlineBuilder) LineTo(x, y float64) {
-	p.path = append(p.path, GeometrySegment{Verb: GeometryLine, End: Point{X: x, Y: -y}})
-}
-
-// QuadTo 添加二次贝塞尔曲线
-// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
-func (p *svgGlyphOutlineBuilder) QuadTo(cx, cy, x, y float64) {
-	p.path = append(p.path, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: cx, Y: -cy}, End: Point{X: x, Y: -y}})
-}
-
-// CubeTo 添加三次贝塞尔曲线
-// 入参: ax 第一控制点横坐标, ay 第一控制点纵坐标, bx 第二控制点横坐标, by 第二控制点纵坐标, x 终点横坐标, y 终点纵坐标
-func (p *svgGlyphOutlineBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
-	p.path = append(p.path, GeometrySegment{Verb: GeometryCubic, Control1: Point{X: ax, Y: -ay}, Control2: Point{X: bx, Y: -by}, End: Point{X: x, Y: -y}})
-}
-
-// Close 闭合当前子路径
-func (p *svgGlyphOutlineBuilder) Close() {
-	p.path = append(p.path, GeometrySegment{Verb: GeometryClose})
-}
-
-// clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
-func (svgTemplateCacheKey) clearOnPathCaseChange() {}
-
-// clearOnPathCaseChange 标记SVG图像资源名轻量索引受包路径大小写兼容模式影响
-func (svgImageIndexCacheKey) clearOnPathCaseChange() {}
-
-// clearOnPathCaseChange 标记签章SVG片段缓存受包路径大小写兼容模式影响
-func (svgStampCacheKey) clearOnPathCaseChange() {}
-
-// normalize 规范化路径合并参数并保证同模式缓存键唯一
-// 返回: SVGPathMergeOptions 归一化后的合并选项
-func (o SVGPathMergeOptions) normalize() SVGPathMergeOptions {
-	switch o.Mode {
-	case SVGPathMergeOff, SVGPathMergeFull:
-		return SVGPathMergeOptions{Mode: o.Mode}
-	default:
-		out := SVGPathMergeOptions{
-			Mode:      SVGPathMergeAuto,
-			MaxExtent: o.MaxExtent,
-			MaxOps:    o.MaxOps,
-			MaxBytes:  o.MaxBytes,
-		}
-		if !finite(out.MaxExtent) || out.MaxExtent <= 0 {
-			out.MaxExtent = 16
-		}
-		if out.MaxOps <= 0 {
-			out.MaxOps = 160
-		}
-		if out.MaxBytes <= 0 {
-			out.MaxBytes = 2048
-		}
-		return out
+// svgImageNeedsTransparentEdge 仅当图像边缘存在非零与透明混合像素或需色域规范化时才启用透明补边，避免全不透明或纯白底图像重复解码重编
+// 入参: img 图像对象, m 像素到页面毫米变换矩阵, axisAligned 变换是否轴对齐
+// 返回: bool 是否需要执行透明补边
+func svgImageNeedsTransparentEdge(img image.Image, m Matrix, axisAligned bool) bool {
+	if img == nil {
+		return false
 	}
+	if _, is1Bit := img.(packed1BitImage); is1Bit {
+		return false
+	}
+	if isOpaqueEncodedImage(img) || (axisAligned && isDirectSVGEncodedImage(img)) {
+		return false
+	}
+	switch src := img.(type) {
+	case *image.Gray, *image.Gray16, *image.YCbCr, *image.CMYK:
+		return false
+	case *image.RGBA:
+		return svgBorderHasMixedAlpha(src.Pix, src.Stride, src.Rect.Dx(), src.Rect.Dy())
+	case *image.NRGBA:
+		return svgBorderHasMixedAlpha(src.Pix, src.Stride, src.Rect.Dx(), src.Rect.Dy())
+	}
+	return true
+}
+
+// svgBorderHasMixedAlpha 在O(W+H)时间内检查图像最外圈四条边是否存在非零Alpha与透明混合像素
+// 入参: pix RGBA/NRGBA像素字节, stride 行字节步长, w 宽, h 高
+// 返回: bool 外圈是否存在非零Alpha与透明混合像素
+func svgBorderHasMixedAlpha(pix []byte, stride, w, h int) bool {
+	if w <= 0 || h <= 0 || stride < w*4 || len(pix) < (h-1)*stride+w*4 {
+		return false
+	}
+	hasOpaque := false
+	hasZero := false
+	check := func(a byte) bool {
+		if a == 0 {
+			hasZero = true
+		} else {
+			hasOpaque = true
+			if a < 255 {
+				return true
+			}
+		}
+		return hasOpaque && hasZero
+	}
+	topOff := 0
+	botOff := (h - 1) * stride
+	for x := range w {
+		if check(pix[topOff+x*4+3]) || check(pix[botOff+x*4+3]) {
+			return true
+		}
+	}
+	for y := 1; y < h-1; y++ {
+		off := y * stride
+		if check(pix[off+3]) || check(pix[off+(w-1)*4+3]) {
+			return true
+		}
+	}
+	return false
+}
+
+// reset 重置直出字形路径收集器并配置线性缩放矩阵与定点倍率
+// 入参: m 字体EM至页面毫米的线性矩阵, fscale 毫米坐标定点缩放倍率
+func (b *svgDirectGlyphBuilder) reset(m Matrix, fscale float64) {
+	b.ops = b.ops[:0]
+	b.m = m
+	b.fscale = fscale
+	b.minX, b.minY, b.maxX, b.maxY = 0, 0, 0, 0
+	b.hasPoint = false
+	b.open = false
+	b.invalid = false
+}
+
+// transform 将字体坐标系点翻转Y轴后线性映射为页面毫米定点坐标并更新包围盒
+// 入参: x 字体横坐标, y 字体纵坐标
+// 返回: int64 量化横坐标, int64 量化纵坐标, bool 是否有效
+func (b *svgDirectGlyphBuilder) transform(x, y float64) (int64, int64, bool) {
+	px := b.m.a*x - b.m.c*y
+	py := b.m.b*x - b.m.d*y
+	sx, sy := px*b.fscale, py*b.fscale
+	if !finite(sx) || !finite(sy) || math.Abs(sx) > 1e14 || math.Abs(sy) > 1e14 {
+		b.invalid = true
+		return 0, 0, false
+	}
+	if !b.hasPoint {
+		b.minX, b.maxX = px, px
+		b.minY, b.maxY = py, py
+		b.hasPoint = true
+	} else {
+		if px < b.minX {
+			b.minX = px
+		}
+		if px > b.maxX {
+			b.maxX = px
+		}
+		if py < b.minY {
+			b.minY = py
+		}
+		if py > b.maxY {
+			b.maxY = py
+		}
+	}
+	return int64(math.Round(sx)), int64(math.Round(sy)), true
+}
+
+// MoveTo 记录毫米级字形移动命令
+// 入参: x 字体横坐标, y 字体纵坐标
+func (b *svgDirectGlyphBuilder) MoveTo(x, y float64) {
+	if b.invalid {
+		return
+	}
+	if b.open {
+		b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
+	}
+	qx, qy, ok := b.transform(x, y)
+	if !ok {
+		return
+	}
+	b.ops = append(b.ops, svgQuantOp{verb: GeometryMove, x: qx, y: qy})
+	b.open = true
+}
+
+// LineTo 记录毫米级字形直线命令
+// 入参: x 字体横坐标, y 字体纵坐标
+func (b *svgDirectGlyphBuilder) LineTo(x, y float64) {
+	if b.invalid {
+		return
+	}
+	qx, qy, ok := b.transform(x, y)
+	if !ok {
+		return
+	}
+	b.ops = append(b.ops, svgQuantOp{verb: GeometryLine, x: qx, y: qy})
+	b.open = true
+}
+
+// QuadTo 记录毫米级字形二次贝塞尔曲线命令
+// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
+func (b *svgDirectGlyphBuilder) QuadTo(cx, cy, x, y float64) {
+	if b.invalid {
+		return
+	}
+	c1x, c1y, ok1 := b.transform(cx, cy)
+	qx, qy, ok2 := b.transform(x, y)
+	if !ok1 || !ok2 {
+		return
+	}
+	b.ops = append(b.ops, svgQuantOp{verb: GeometryQuad, c1x: c1x, c1y: c1y, x: qx, y: qy})
+	b.open = true
+}
+
+// CubeTo 记录毫米级字形三次贝塞尔曲线命令
+// 入参: ax 第一控制点X, ay 第一控制点Y, bx 第二控制点X, by 第二控制点Y, x 终点X, y 终点Y
+func (b *svgDirectGlyphBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
+	if b.invalid {
+		return
+	}
+	c1x, c1y, ok1 := b.transform(ax, ay)
+	c2x, c2y, ok2 := b.transform(bx, by)
+	qx, qy, ok3 := b.transform(x, y)
+	if !ok1 || !ok2 || !ok3 {
+		return
+	}
+	b.ops = append(b.ops, svgQuantOp{verb: GeometryCubic, c1x: c1x, c1y: c1y, c2x: c2x, c2y: c2y, x: qx, y: qy})
+	b.open = true
+}
+
+// Close 闭合当前毫米级字形子路径
+func (b *svgDirectGlyphBuilder) Close() {
+	if b.invalid {
+		return
+	}
+	b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
+	b.open = false
+}
+
+// svgCompactGlyphs 获取派生渲染器共享的紧凑预序列化毫米级SVG字形缓存
+// 返回: *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] 共享字形缓存
+func (r *Renderer) svgCompactGlyphs() *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] {
+	return sharedBackendCache[svgCompactGlyphKey, svgCompactGlyphEntry](r, svgCompactGlyphCacheKey{}, 8<<20)
 }
 
 // RenderPageToSVGContext 按零起始页索引以零拷贝只读路径渲染单页为SVG，避免可编辑页面深拷贝
@@ -3142,6 +3360,70 @@ func (r *Renderer) svgStampFragments() *renderCache[svgStampKey, *svgStampFragme
 	return sharedBackendCache[svgStampKey, *svgStampFragment](r, svgStampCacheKey{}, 16<<20)
 }
 
+// MoveTo 开始子路径
+// 入参: x 横坐标, y 纵坐标
+func (p *svgGlyphOutlineBuilder) MoveTo(x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryMove, End: Point{X: x, Y: -y}})
+}
+
+// LineTo 添加直线
+// 入参: x 横坐标, y 纵坐标
+func (p *svgGlyphOutlineBuilder) LineTo(x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryLine, End: Point{X: x, Y: -y}})
+}
+
+// QuadTo 添加二次贝塞尔曲线
+// 入参: cx 控制点横坐标, cy 控制点纵坐标, x 终点横坐标, y 终点纵坐标
+func (p *svgGlyphOutlineBuilder) QuadTo(cx, cy, x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: cx, Y: -cy}, End: Point{X: x, Y: -y}})
+}
+
+// CubeTo 添加三次贝塞尔曲线
+// 入参: ax 第一控制点横坐标, ay 第一控制点纵坐标, bx 第二控制点横坐标, by 第二控制点纵坐标, x 终点横坐标, y 终点纵坐标
+func (p *svgGlyphOutlineBuilder) CubeTo(ax, ay, bx, by, x, y float64) {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryCubic, Control1: Point{X: ax, Y: -ay}, Control2: Point{X: bx, Y: -by}, End: Point{X: x, Y: -y}})
+}
+
+// Close 闭合当前子路径
+func (p *svgGlyphOutlineBuilder) Close() {
+	p.path = append(p.path, GeometrySegment{Verb: GeometryClose})
+}
+
+// clearOnPathCaseChange 标记模板SVG片段缓存受包路径大小写兼容模式影响
+func (svgTemplateCacheKey) clearOnPathCaseChange() {}
+
+// clearOnPathCaseChange 标记SVG图像资源名轻量索引受包路径大小写兼容模式影响
+func (svgImageIndexCacheKey) clearOnPathCaseChange() {}
+
+// clearOnPathCaseChange 标记签章SVG片段缓存受包路径大小写兼容模式影响
+func (svgStampCacheKey) clearOnPathCaseChange() {}
+
+// normalize 规范化路径合并参数并保证同模式缓存键唯一
+// 返回: SVGPathMergeOptions 归一化后的合并选项
+func (o SVGPathMergeOptions) normalize() SVGPathMergeOptions {
+	switch o.Mode {
+	case SVGPathMergeOff, SVGPathMergeFull:
+		return SVGPathMergeOptions{Mode: o.Mode}
+	default:
+		out := SVGPathMergeOptions{
+			Mode:      SVGPathMergeAuto,
+			MaxExtent: o.MaxExtent,
+			MaxOps:    o.MaxOps,
+			MaxBytes:  o.MaxBytes,
+		}
+		if !finite(out.MaxExtent) || out.MaxExtent <= 0 {
+			out.MaxExtent = 16
+		}
+		if out.MaxOps <= 0 {
+			out.MaxOps = 160
+		}
+		if out.MaxBytes <= 0 {
+			out.MaxBytes = 2048
+		}
+		return out
+	}
+}
+
 // RenderSVG 使用默认后端输出SVG，按模式保留资源、路径合并与对象分组
 // 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
 // 返回: SVGResources 外部资源, error 错误信息
@@ -3491,6 +3773,9 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 	frag, err := v.renderer.svgTemplateFragments().load(v.ctx, key, func() (*svgTemplateFragment, int, error) {
 		buf := acquireSVGBytesBuf()
 		defer releaseSVGBytesBuf(buf)
+		defsBuf := acquireSVGBytesBuf()
+		defer releaseSVGBytesBuf(defsBuf)
+		fragPrefix := "t" + strconv.FormatUint(svgFragPrefixSeq.Add(1), 36) + "_"
 		tplSeq := 0
 		sub := acquireSVGVisitor()
 		defer releaseSVGVisitor(sub)
@@ -3498,7 +3783,8 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		sub.renderer = v.renderer
 		sub.geometry = v.geometry
 		sub.writer = buf
-		sub.defsWriter = buf
+		sub.defsWriter = defsBuf
+		sub.defsAgg = defsBuf
 		sub.width = v.width
 		sub.height = v.height
 		if sub.seen == nil {
@@ -3511,6 +3797,8 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		sub.collectText = !v.renderer.renderingStamp
 		sub.ignoreKnownResources = true
 		sub.defSeq = &tplSeq
+		sub.idPrefix = fragPrefix
+		sub.escapedIDPrefix = fragPrefix
 		sub.pathMerge = v.pathMerge
 		sub.mergeGlyphPaths = v.mergeGlyphPaths
 		sub.imageURLPrefix = v.imageURLPrefix
@@ -3537,17 +3825,23 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 		if sub.err != nil {
 			return nil, 0, sub.err
 		}
-		if sub.hasSVGDefs {
-			return svgNonReusableTemplate, 64, nil
+		var prefixes []string
+		if defsBuf.Len() > 0 {
+			prefixes = make([]string, 0, 1+len(sub.nestedDefPrefixes))
+			prefixes = append(prefixes, fragPrefix)
+			prefixes = append(prefixes, sub.nestedDefPrefixes...)
 		}
 		built := &svgTemplateFragment{
-			markup:    bytes.Clone(buf.Bytes()),
-			images:    slices.Clone(sub.images),
-			clipDefs:  slices.Clone(sub.clipDefs),
-			glyphDefs: slices.Clone(sub.glyphFragDefs),
-			textRuns:  cloneTextRuns(sub.text.Runs),
+			markup:      bytes.Clone(buf.Bytes()),
+			rawDefs:     bytes.Clone(defsBuf.Bytes()),
+			idPrefix:    fragPrefix,
+			defPrefixes: prefixes,
+			images:      slices.Clone(sub.images),
+			clipDefs:    slices.Clone(sub.clipDefs),
+			glyphDefs:   slices.Clone(sub.glyphFragDefs),
+			textRuns:    cloneTextRuns(sub.text.Runs),
 		}
-		cost := len(built.markup) + len(built.clipDefs)*128 + len(built.glyphDefs)*160 + 256
+		cost := len(built.markup) + len(built.rawDefs) + len(built.clipDefs)*128 + len(built.glyphDefs)*160 + 256
 		for _, gd := range built.glyphDefs {
 			cost += len(gd.d)
 		}
@@ -3562,13 +3856,13 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 	if err != nil {
 		return true, err
 	}
-	if frag == nil || frag == svgNonReusableTemplate {
+	if frag == nil {
 		return false, nil
 	}
 	return true, v.appendTemplateFragment(frag)
 }
 
-// appendTemplateFragment 将缓存的模板SVG片段及图片、裁剪定义与本地文本运行合并到当前输出流
+// appendTemplateFragment 将缓存的模板SVG片段及图片、裁剪定义、命名空间化局部定义与本地文本运行合并到当前输出流
 // 入参: frag 模板片段
 // 返回: error 写入错误
 func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error {
@@ -3633,6 +3927,24 @@ func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error
 			}
 		}
 	}
+	if len(frag.rawDefs) > 0 {
+		rawKey := "rawdef:" + frag.idPrefix
+		if !v.seen[rawKey] {
+			v.seen[rawKey] = true
+			v.hasSVGDefs = true
+			rawDefs := frag.rawDefs
+			if !v.collectClips && v.escapedIDPrefix != "" {
+				for _, fp := range frag.defPrefixes {
+					rawDefs = svgScopePrefixIDs(rawDefs, fp, v.escapedIDPrefix)
+				}
+			} else if v.collectClips {
+				v.nestedDefPrefixes = append(v.nestedDefPrefixes, frag.defPrefixes...)
+			}
+			if err := v.writeDefElement(rawDefs); err != nil {
+				return err
+			}
+		}
+	}
 	if v.externalImages {
 		for _, img := range frag.images {
 			if v.seen[img.Name] {
@@ -3657,6 +3969,11 @@ func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error
 		}
 		if !v.collectClips && v.idPrefix != "" && len(frag.glyphDefs) > 0 {
 			markup = svgScopeGlyphURLs(markup, v.idPrefix)
+		}
+		if !v.collectClips && v.escapedIDPrefix != "" && len(frag.defPrefixes) > 0 {
+			for _, fp := range frag.defPrefixes {
+				markup = svgScopePrefixIDs(markup, fp, v.escapedIDPrefix)
+			}
 		}
 		if _, err := v.writer.Write(markup); err != nil {
 			v.err = err
@@ -3725,8 +4042,10 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 		return nil
 	}
 	if v.renderer != nil && isDefaultStampBackends(v.renderer.backends) {
+		dh1, dh2 := svgHash128Bytes(stamp.Data)
 		key := svgStampKey{
-			data:            sha256.Sum256(stamp.Data),
+			dataHash:        [2]uint64{dh1, dh2},
+			dataLen:         len(stamp.Data),
 			kind:            stamp.Type,
 			width:           stamp.Box.W,
 			height:          stamp.Box.H,
@@ -3751,6 +4070,9 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			frag, err := v.renderer.svgStampFragments().load(v.ctx, key, func() (*svgStampFragment, int, error) {
 				buf := acquireSVGBytesBuf()
 				defer releaseSVGBytesBuf(buf)
+				defsBuf := acquireSVGBytesBuf()
+				defer releaseSVGBytesBuf(defsBuf)
+				fragPrefix := "k" + strconv.FormatUint(svgFragPrefixSeq.Add(1), 36) + "_"
 				subSeq := 0
 				sub := acquireSVGVisitor()
 				defer releaseSVGVisitor(sub)
@@ -3758,7 +4080,8 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				sub.renderer = v.renderer
 				sub.geometry = v.geometry
 				sub.writer = buf
-				sub.defsWriter = buf
+				sub.defsWriter = defsBuf
+				sub.defsAgg = defsBuf
 				sub.width = stamp.Box.W
 				sub.height = stamp.Box.H
 				if sub.seen == nil {
@@ -3770,6 +4093,8 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				sub.collectClips = true
 				sub.ignoreKnownResources = true
 				sub.defSeq = &subSeq
+				sub.idPrefix = fragPrefix
+				sub.escapedIDPrefix = fragPrefix
 				sub.pathMerge = v.pathMerge
 				sub.mergeGlyphPaths = v.mergeGlyphPaths
 				sub.imageURLPrefix = v.imageURLPrefix
@@ -3796,16 +4121,22 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 				if sub.err != nil {
 					return nil, 0, sub.err
 				}
-				if sub.hasSVGDefs {
-					return svgNonReusableStamp, 64, nil
+				var prefixes []string
+				if defsBuf.Len() > 0 {
+					prefixes = make([]string, 0, 1+len(sub.nestedDefPrefixes))
+					prefixes = append(prefixes, fragPrefix)
+					prefixes = append(prefixes, sub.nestedDefPrefixes...)
 				}
 				built := &svgStampFragment{
-					markup:    bytes.Clone(buf.Bytes()),
-					images:    slices.Clone(sub.images),
-					clipDefs:  slices.Clone(sub.clipDefs),
-					glyphDefs: slices.Clone(sub.glyphFragDefs),
+					markup:      bytes.Clone(buf.Bytes()),
+					rawDefs:     bytes.Clone(defsBuf.Bytes()),
+					idPrefix:    fragPrefix,
+					defPrefixes: prefixes,
+					images:      slices.Clone(sub.images),
+					clipDefs:    slices.Clone(sub.clipDefs),
+					glyphDefs:   slices.Clone(sub.glyphFragDefs),
 				}
-				cost := len(built.markup) + len(built.clipDefs)*128 + len(built.glyphDefs)*160 + 256
+				cost := len(built.markup) + len(built.rawDefs) + len(built.clipDefs)*128 + len(built.glyphDefs)*160 + 256
 				for _, gd := range built.glyphDefs {
 					cost += len(gd.d)
 				}
@@ -3817,7 +4148,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 			if err != nil {
 				return err
 			}
-			if frag != nil && frag != svgNonReusableStamp {
+			if frag != nil {
 				return v.appendStampFragment(frag, stamp.Box.X, stamp.Box.Y)
 			}
 		}
@@ -3825,7 +4156,7 @@ func (v *svgPageVisitor) DrawStamp(stamp Stamp) error {
 	return v.renderStampDirect(stamp, grouped)
 }
 
-// appendStampFragment 将缓存的签章SVG片段及关联图片和裁剪定义按放置偏移写入当前输出流
+// appendStampFragment 将缓存的签章SVG片段及关联图片、裁剪定义与命名空间化局部定义按放置偏移写入当前输出流
 // 入参: frag 签章片段, x 横向放置偏移, y 纵向放置偏移
 // 返回: error 写入错误
 func (v *svgPageVisitor) appendStampFragment(frag *svgStampFragment, x, y float64) error {
@@ -3890,6 +4221,24 @@ func (v *svgPageVisitor) appendStampFragment(frag *svgStampFragment, x, y float6
 			}
 		}
 	}
+	if len(frag.rawDefs) > 0 {
+		rawKey := "rawdef:" + frag.idPrefix
+		if !v.seen[rawKey] {
+			v.seen[rawKey] = true
+			v.hasSVGDefs = true
+			rawDefs := frag.rawDefs
+			if !v.collectClips && v.escapedIDPrefix != "" {
+				for _, fp := range frag.defPrefixes {
+					rawDefs = svgScopePrefixIDs(rawDefs, fp, v.escapedIDPrefix)
+				}
+			} else if v.collectClips {
+				v.nestedDefPrefixes = append(v.nestedDefPrefixes, frag.defPrefixes...)
+			}
+			if err := v.writeDefElement(rawDefs); err != nil {
+				return err
+			}
+		}
+	}
 	if v.externalImages {
 		for _, img := range frag.images {
 			if v.seen[img.Name] {
@@ -3913,6 +4262,11 @@ func (v *svgPageVisitor) appendStampFragment(frag *svgStampFragment, x, y float6
 	}
 	if !v.collectClips && v.idPrefix != "" && len(frag.glyphDefs) > 0 {
 		markup = svgScopeGlyphURLs(markup, v.idPrefix)
+	}
+	if !v.collectClips && v.escapedIDPrefix != "" && len(frag.defPrefixes) > 0 {
+		for _, fp := range frag.defPrefixes {
+			markup = svgScopePrefixIDs(markup, fp, v.escapedIDPrefix)
+		}
 	}
 	translated := x != 0 || y != 0
 	if translated {
@@ -4038,16 +4392,25 @@ func (v *svgPageVisitor) renderStampDirect(stamp Stamp, grouped bool) error {
 		}
 		return nil
 	}
-	img, _, err := baseimage.DecodeContext(v.ctx, stamp.Data)
-	if err != nil {
-		return err
-	}
 	transparentWhite := v.renderer.compatibility.TransparentStampBackground
 	alpha := v.renderer.compatibility.stampAlphaByte()
-	if transparentWhite || alpha < 255 {
-		img, err = baseimage.ApplyStampCompatibility(v.ctx, img, transparentWhite, alpha)
+	var img image.Image
+	var err error
+	if !transparentWhite && alpha == 255 {
+		if enc, encErr := baseimage.NewEncodedImage(stamp.Data); encErr == nil && !enc.NeedsColorTransform() {
+			img = enc
+		}
+	}
+	if img == nil {
+		img, _, err = baseimage.DecodeContext(v.ctx, stamp.Data)
 		if err != nil {
 			return err
+		}
+		if transparentWhite || alpha < 255 {
+			img, err = baseimage.ApplyStampCompatibility(v.ctx, img, transparentWhite, alpha)
+			if err != nil {
+				return err
+			}
 		}
 	}
 	img = wrapEncodedImage(img)
@@ -4298,10 +4661,10 @@ func (v *svgPageVisitor) drawTextObject(object TextObject, state RenderState) er
 		}
 	}
 	useGlyphReuse := !v.mergeGlyphPaths && !v.collectClips && shouldFill && !shouldStroke && paintVisible(fill) && fill.Kind == PaintSolid
-	var baseGlyphKey svgGlyphDefKey
+	var baseGlyphKey svgGlyphBodyKey
 	if useGlyphReuse && len(positioned.Glyphs) > 0 {
 		first := positioned.Glyphs[0]
-		baseGlyphKey = svgGlyphDefKey{
+		baseGlyphKey = svgGlyphBodyKey{
 			fontID: v.glyphFontKeyID(first.fontDigest, first.fontPtr),
 			flags:  first.flags,
 			size:   normFloatBits(first.size),
@@ -4682,7 +5045,7 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 	reentrant := v.textDepth > 0 || (shouldFill && fill.Kind == PaintPattern) || (shouldStroke && stroke.Kind == PaintPattern)
 	canDirectGlyph := useGlyphReuse && !bold && !reentrant && hasSFNTDirect && prepared.digest != ([32]byte{}) && upem >= 64 && upem <= 16384
 	skipBatchEM := canDirectGlyph && !needText
-	var baseGlyphKey svgGlyphDefKey
+	var baseGlyphKey svgGlyphBodyKey
 	var emGlyphFontID uint32
 	var emGlyphFlags uint8
 	if useGlyphReuse || useGlyphBodyCache || (len(v.prescanText) > 0 && len(object.CGTransform) == 0 && len(origTextCodes) > 0) {
@@ -4694,8 +5057,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 			emGlyphFlags |= 1
 		}
 		emGlyphFontID = v.glyphFontKeyID(prepared.digest, fontPtr)
-		if useGlyphReuse || useGlyphBodyCache {
-			baseGlyphKey = svgGlyphDefKey{
+		if useGlyphBodyCache {
+			baseGlyphKey = svgGlyphBodyKey{
 				fontID: emGlyphFontID,
 				flags:  emGlyphFlags,
 				size:   normFloatBits(size),
@@ -4808,10 +5171,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 			x, y := matrix.Transform(origin.X, origin.Y)
 			if skipBatchEM {
 				if gid != 0 {
-					key := baseGlyphKey
-					key.glyphID = gid
 					emKey := svgEMGlyphKey{fontID: emGlyphFontID, glyphID: gid, flags: emGlyphFlags}
-					handled, directErr := v.writeReusableGlyphDirect(key, emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, fill.Color, &rc)
+					handled, directErr := v.writeReusableGlyphDirect(emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, fill.Color, &rc)
 					if directErr != nil {
 						return true, directErr
 					}
@@ -4958,7 +5319,7 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 								}
 							}
 							if v.glyphBodies == nil {
-								v.glyphBodies = make(map[svgGlyphDefKey]svgCachedGlyphBody)
+								v.glyphBodies = make(map[svgGlyphBodyKey]svgCachedGlyphBody)
 							}
 							v.glyphBodies[key] = entry
 						}
@@ -4979,10 +5340,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 					}
 				}
 				if canDirectGlyph && gid != 0 {
-					key := baseGlyphKey
-					key.glyphID = gid
 					emKey := svgEMGlyphKey{fontID: emGlyphFontID, glyphID: gid, flags: emGlyphFlags}
-					handled, err := v.writeReusableGlyphDirect(key, emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, fill.Color, &rc)
+					handled, err := v.writeReusableGlyphDirect(emKey, prepared.digest, sfntDirect, gid, emLinear, x, y, fill.Color, &rc)
 					if err != nil {
 						return true, err
 					}
@@ -4990,9 +5349,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 						continue
 					}
 				} else if useGlyphReuse && gid != 0 && len(emPath) >= 4 {
-					key := baseGlyphKey
-					key.glyphID = gid
-					handled, err := v.writeReusableGlyphEMResolved(key, emPath, emLinear, x, y, fill.Color, &rc)
+					emKey := svgEMGlyphKey{fontID: emGlyphFontID, glyphID: gid, flags: emGlyphFlags}
+					handled, err := v.writeReusableGlyphEMResolved(emKey, emPath, emLinear, x, y, fill.Color, &rc)
 					if err != nil {
 						return true, err
 					}
@@ -5391,7 +5749,7 @@ func (v *svgPageVisitor) prescanPageGlyphCounts(page *PageContent) {
 		}
 	}
 	scanLayers(page.Content.Layer)
-	if v.renderer.reader != nil && v.renderer.reader.doc != nil && len(page.Template) > 0 {
+	if (v.hasObjects || v.renderer.stampBgPending) && v.renderer.reader != nil && v.renderer.reader.doc != nil && len(page.Template) > 0 {
 		for _, ref := range page.Template {
 			tpl := v.renderer.loadTemplate(ref.TemplateID)
 			if tpl == nil {
@@ -5409,6 +5767,9 @@ func (v *svgPageVisitor) prescanPageGlyphCounts(page *PageContent) {
 // 入参: clipID 裁剪定义标识, fill 预乘填充颜色, hasFill 是否输出填充色
 func (v *svgPageVisitor) ensureStyleGroup(clipID string, fill color.RGBA, hasFill bool) {
 	isDefaultBlack := !hasFill || (fill.A == 255 && fill.R == 0 && fill.G == 0 && fill.B == 0)
+	if clipID == "" && isDefaultBlack && v.styleGroupDepth == 0 {
+		return
+	}
 	if v.styleGroupDepth > 0 && v.styleGroupClip == clipID && v.styleGroupHasFill == hasFill && (!hasFill || v.styleGroupFill == fill) {
 		return
 	}
@@ -5437,8 +5798,62 @@ func (v *svgPageVisitor) ensureStyleGroup(clipID string, fill color.RGBA, hasFil
 	v.styleGroupHasFill = hasFill
 }
 
-// closeStyleGroup 闭合当前打开的外层样式分组
+// ensureGlyphMatGroup 在外层样式分组内复用或切换局部单位坐标系字形变换组，绝不与clip-path合并在同一标签
+// 入参: mat 局部单位坐标系到页面毫米的规范变换矩阵, isIdentity 是否为单位矩阵
+func (v *svgPageVisitor) ensureGlyphMatGroup(mat Matrix, isIdentity bool) {
+	if isIdentity {
+		v.closeGlyphMatGroup()
+		return
+	}
+	if v.glyphMatGroupOpen && v.glyphMatGroup == mat {
+		return
+	}
+	v.closeGlyphMatGroup()
+	buf := append(v.scratch[:0], `<g transform="`...)
+	if math.Abs(mat.b) < 1e-9 && math.Abs(mat.c) < 1e-9 {
+		buf = append(buf, `scale(`...)
+		buf = appendOFDNumber(buf, mat.a)
+		if math.Abs(mat.a-mat.d) >= 1e-9 {
+			buf = append(buf, ' ')
+			buf = appendOFDNumber(buf, mat.d)
+		}
+		buf = append(buf, `)">`...)
+	} else {
+		buf = append(buf, `matrix(`...)
+		buf = appendOFDNumber(buf, mat.a)
+		buf = append(buf, ' ')
+		buf = appendOFDNumber(buf, mat.b)
+		buf = append(buf, ' ')
+		buf = appendOFDNumber(buf, mat.c)
+		buf = append(buf, ' ')
+		buf = appendOFDNumber(buf, mat.d)
+		buf = append(buf, ` 0 0)">`...)
+	}
+	v.scratch = buf
+	if v.err == nil {
+		_, v.err = v.writer.Write(buf)
+		v.checkSpill()
+	}
+	v.glyphMatGroupOpen = true
+	v.glyphMatGroup = mat
+}
+
+// closeGlyphMatGroup 闭合当前打开的内层字形变换分组
+func (v *svgPageVisitor) closeGlyphMatGroup() {
+	if !v.glyphMatGroupOpen {
+		return
+	}
+	if v.err == nil {
+		_, v.err = io.WriteString(v.writer, `</g>`)
+		v.checkSpill()
+	}
+	v.glyphMatGroupOpen = false
+	v.glyphMatGroup = Matrix{}
+}
+
+// closeStyleGroup 闭合当前打开的内层变换分组与外层样式分组
 func (v *svgPageVisitor) closeStyleGroup() {
+	v.closeGlyphMatGroup()
 	if v.styleGroupDepth == 0 {
 		return
 	}
@@ -5530,31 +5945,26 @@ func (v *svgPageVisitor) preparedOutlineEMSingle(prepared *PreparedFont, sfnt sf
 	return v.glyphOutlineBuf.path, nil
 }
 
-// writeReusableGlyphDirect 绕过GeometrySegment膨胀，直接基于毫米级共享缓存输出字形定义与无极小scale变换的use引用
-// 入参: key 页内字形去重键, emKey 预扫频次键, fontDigest 字体摘要, sfnt SFNT度量, gid 字形编号, emLinear 含字号线性矩阵, x/y 页面坐标, c 填充色, rc 已解析裁剪
+// writeReusableGlyphDirect 绕过GeometrySegment膨胀，按首次出现基准坐标系输出同字号零变换且跨字号复用的相对字形定义与use引用
+// 入参: emKey 页内字形去重键, fontDigest 字体摘要, sfnt SFNT度量, gid 字形编号, emLinear 含字号线性矩阵, x/y 页面坐标, c 填充色, rc 已解析裁剪
 // 返回: bool 是否已处理(含空字形跳过), error 写入或字形错误
-func (v *svgPageVisitor) writeReusableGlyphDirect(key svgGlyphDefKey, emKey svgEMGlyphKey, fontDigest [32]byte, sfnt sfntFontMetrics, gid uint16, emLinear Matrix, x, y float64, c color.RGBA, rc *resolvedClip) (bool, error) {
+func (v *svgPageVisitor) writeReusableGlyphDirect(emKey svgEMGlyphKey, fontDigest [32]byte, sfnt sfntFontMetrics, gid uint16, emLinear Matrix, x, y float64, c color.RGBA, rc *resolvedClip) (bool, error) {
 	prec, scale := svgPrecisionScale(v.precision)
 	fscale := float64(scale)
 	emitUse := func(def svgDirectGlyphDef) (bool, error) {
-		qx, qy, okXY := svgQuantizeXY(x, y, fscale)
-		if !okXY {
+		useMat, qux, quy, isIdentity, okMat := svgPrepareRelativeGlyphTransform(emLinear, def.baseLinear, def.baseInv, x, y, fscale)
+		if !okMat {
 			return false, nil
 		}
 		var effClip *GeometryPath
 		if rc != nil && !rc.none() {
-			skipClip := rc.hasRect &&
-				x+def.fbox.X >= rc.rect.X-1e-6 &&
-				y+def.fbox.Y >= rc.rect.Y-1e-6 &&
-				x+def.fbox.X+def.fbox.W <= rc.rect.X+rc.rect.W+1e-6 &&
-				y+def.fbox.Y+def.fbox.H <= rc.rect.Y+rc.rect.H+1e-6
-			if !skipClip {
+			if !rc.hasRect || !svgBoxTransformedInsideRect(def.fbox, useMat, x, y, rc.rect) {
 				effClip = rc.materialize()
 			}
 		}
-		return true, v.writeGlyphUse(def.defID, qx, qy, prec, scale, c, effClip)
+		return true, v.writeGlyphUseMatrix(def.defID, qux, quy, prec, scale, useMat, isIdentity, c, effClip)
 	}
-	if def, cached := v.directGlyphDefs[key]; cached {
+	if def, cached := v.directGlyphDefs[emKey]; cached {
 		if !def.valid {
 			return false, nil
 		}
@@ -5565,18 +5975,22 @@ func (v *svgPageVisitor) writeReusableGlyphDirect(key svgGlyphDefKey, emKey svgE
 	}
 	freq := int(v.glyphPrescan[emKey])
 	if freq < 2 {
-		seen := v.glyphSeen[key]
+		seen := v.glyphSeen[emKey]
 		if seen < 1 {
 			if v.glyphSeen == nil {
-				v.glyphSeen = make(map[svgGlyphDefKey]uint8)
+				v.glyphSeen = make(map[svgEMGlyphKey]uint8)
 			}
-			v.glyphSeen[key] = seen + 1
+			v.glyphSeen[emKey] = seen + 1
 			return false, nil
 		}
 		freq = 2
 	}
+	baseLinear, baseInv, okBase := svgRoundLinear6(emLinear)
+	if !okBase {
+		return false, nil
+	}
 	invUpem := 1 / float64(sfnt.UnitsPerEm())
-	scaleMat := Matrix{a: emLinear.a * invUpem, b: emLinear.b * invUpem, c: emLinear.c * invUpem, d: emLinear.d * invUpem}
+	scaleMat := Matrix{a: baseLinear.a * invUpem, b: baseLinear.b * invUpem, c: baseLinear.c * invUpem, d: baseLinear.d * invUpem}
 	cKey := svgCompactGlyphKey{
 		digest: fontDigest,
 		glyph:  gid,
@@ -5620,41 +6034,41 @@ func (v *svgPageVisitor) writeReusableGlyphDirect(key svgGlyphDefKey, emKey svgE
 	}
 	if !entry.valid {
 		if v.directGlyphDefs == nil {
-			v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
+			v.directGlyphDefs = make(map[svgEMGlyphKey]svgDirectGlyphDef)
 		}
-		v.directGlyphDefs[key] = svgDirectGlyphDef{valid: false}
+		v.directGlyphDefs[emKey] = svgDirectGlyphDef{valid: false}
 		return false, nil
 	}
 	if entry.d == "" {
 		if v.directGlyphDefs == nil {
-			v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
+			v.directGlyphDefs = make(map[svgEMGlyphKey]svgDirectGlyphDef)
 		}
-		v.directGlyphDefs[key] = svgDirectGlyphDef{valid: true}
+		v.directGlyphDefs[emKey] = svgDirectGlyphDef{valid: true}
 		return true, nil
 	}
 	if (freq-1)*len(entry.d) < freq*24+16 {
 		if v.directGlyphDefs == nil {
-			v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
+			v.directGlyphDefs = make(map[svgEMGlyphKey]svgDirectGlyphDef)
 		}
-		v.directGlyphDefs[key] = svgDirectGlyphDef{valid: false}
+		v.directGlyphDefs[emKey] = svgDirectGlyphDef{valid: false}
 		return false, nil
 	}
 	defID, err := v.registerReusableGlyphDef(nil, entry.d)
 	if err != nil {
 		return true, err
 	}
-	def := svgDirectGlyphDef{defID: defID, fbox: entry.fbox, valid: true}
+	def := svgDirectGlyphDef{defID: defID, baseLinear: baseLinear, baseInv: baseInv, fbox: entry.fbox, valid: true}
 	if v.directGlyphDefs == nil {
-		v.directGlyphDefs = make(map[svgGlyphDefKey]svgDirectGlyphDef)
+		v.directGlyphDefs = make(map[svgEMGlyphKey]svgDirectGlyphDef)
 	}
-	v.directGlyphDefs[key] = def
+	v.directGlyphDefs[emKey] = def
 	return emitUse(def)
 }
 
-// writeReusableGlyphEMResolved 基于单位EM空间轮廓免segArena输出页内高频复现字形的<defs><path>与<use>，完全在矩形裁剪内时零裁剪物化
-// 入参: key 预构字形去重键, emPath 单位EM字形轮廓, emLinear 含字号线性变换矩阵, x/y 基线页面坐标, c 填充颜色, rc 已解析裁剪
+// writeReusableGlyphEMResolved 基于单位EM空间轮廓免segArena输出同字号零变换且跨字号复用的<defs><path>与<use>，完全在矩形裁剪内时零裁剪物化
+// 入参: emKey 页内字形去重键, emPath 单位EM字形轮廓, emLinear 含字号线性变换矩阵, x/y 基线页面坐标, c 填充颜色, rc 已解析裁剪
 // 返回: bool 是否已由去重路径输出, error 渲染或写入错误
-func (v *svgPageVisitor) writeReusableGlyphEMResolved(key svgGlyphDefKey, emPath GeometryPath, emLinear Matrix, x, y float64, c color.RGBA, rc *resolvedClip) (bool, error) {
+func (v *svgPageVisitor) writeReusableGlyphEMResolved(emKey svgEMGlyphKey, emPath GeometryPath, emLinear Matrix, x, y float64, c color.RGBA, rc *resolvedClip) (bool, error) {
 	prec, scale := svgPrecisionScale(v.precision)
 	fscale := float64(scale)
 	simplifyEMClip := func() *GeometryPath {
@@ -5669,29 +6083,32 @@ func (v *svgPageVisitor) writeReusableGlyphEMResolved(key svgGlyphDefKey, emPath
 		}
 		return rc.materialize()
 	}
-	if defID, ok := v.glyphDefs[key]; ok {
-		qx, qy, okXY := svgQuantizeXY(x, y, fscale)
-		if !okXY {
+	if def, ok := v.glyphDefs[emKey]; ok {
+		useMat, qux, quy, isIdentity, okMat := svgPrepareRelativeGlyphTransform(emLinear, def.baseLinear, def.baseInv, x, y, fscale)
+		if !okMat {
 			return false, nil
 		}
-		return true, v.writeGlyphUse(defID, qx, qy, prec, scale, c, simplifyEMClip())
+		return true, v.writeGlyphUseMatrix(def.defID, qux, quy, prec, scale, useMat, isIdentity, c, simplifyEMClip())
 	}
-	emKey := svgEMGlyphKey{fontID: key.fontID, glyphID: key.glyphID, flags: key.flags}
 	if v.glyphPrescan[emKey] < 2 {
-		count := v.glyphSeen[key]
+		count := v.glyphSeen[emKey]
 		if count < 1 {
 			if v.glyphSeen == nil {
-				v.glyphSeen = make(map[svgGlyphDefKey]uint8)
+				v.glyphSeen = make(map[svgEMGlyphKey]uint8)
 			}
-			v.glyphSeen[key] = count + 1
+			v.glyphSeen[emKey] = count + 1
 			return false, nil
 		}
 	}
-	qx, qy, okXY := svgQuantizeXY(x, y, fscale)
-	if !okXY {
+	baseLinear, baseInv, okBase := svgRoundLinear6(emLinear)
+	if !okBase {
 		return false, nil
 	}
-	qOps, _, _, _, compactOK := svgInspectTransformedGeomPath(emPath, Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d}, fscale, v.qOps)
+	useMat, qux, quy, isIdentity, okMat := svgPrepareRelativeGlyphTransform(emLinear, baseLinear, baseInv, x, y, fscale)
+	if !okMat {
+		return false, nil
+	}
+	qOps, _, _, _, compactOK := svgInspectTransformedGeomPath(emPath, baseLinear, fscale, v.qOps)
 	v.qOps = qOps
 	if !compactOK {
 		return false, nil
@@ -5707,10 +6124,10 @@ func (v *svgPageVisitor) writeReusableGlyphEMResolved(key svgGlyphDefKey, emPath
 		return true, err
 	}
 	if v.glyphDefs == nil {
-		v.glyphDefs = make(map[svgGlyphDefKey]string)
+		v.glyphDefs = make(map[svgEMGlyphKey]svgEMGlyphDef)
 	}
-	v.glyphDefs[key] = defID
-	return true, v.writeGlyphUse(defID, qx, qy, prec, scale, c, simplifyEMClip())
+	v.glyphDefs[emKey] = svgEMGlyphDef{defID: defID, baseLinear: baseLinear, baseInv: baseInv}
+	return true, v.writeGlyphUseMatrix(defID, qux, quy, prec, scale, useMat, isIdentity, c, simplifyEMClip())
 }
 
 // glyphFontKeyID 将字体摘要或指针映射为紧凑页内字体序号以缩小字形去重键体积
@@ -5739,13 +6156,13 @@ func (v *svgPageVisitor) glyphFontKeyID(digest [32]byte, ptr *PreparedFont) uint
 	return v.glyphFontSeq
 }
 
-// writeReusableGlyph 对同线性矩阵且页内复现三次及以上的长轮廓字形复用<defs><path>与<use>
+// writeReusableGlyph 对回退路径中同线性矩阵且页内复现的高频长轮廓字形复用<defs><path>与<use>
 // 入参: key 预构字形去重键, g 定位字形, c 填充颜色, clip 可选裁剪路径
 // 返回: bool 是否已由去重路径输出, error 渲染或写入错误
-func (v *svgPageVisitor) writeReusableGlyph(key svgGlyphDefKey, g PositionedGlyph, c color.RGBA, clip *GeometryPath) (bool, error) {
+func (v *svgPageVisitor) writeReusableGlyph(key svgGlyphBodyKey, g PositionedGlyph, c color.RGBA, clip *GeometryPath) (bool, error) {
 	prec, scale := svgPrecisionScale(v.precision)
 	fscale := float64(scale)
-	if defID, ok := v.glyphDefs[key]; ok {
+	if defID, ok := v.fallbackGlyphDefs[key]; ok {
 		qx, qy, okXY := svgQuantizeXY(g.x, g.y, fscale)
 		if !okXY {
 			return false, nil
@@ -5755,12 +6172,12 @@ func (v *svgPageVisitor) writeReusableGlyph(key svgGlyphDefKey, g PositionedGlyp
 	}
 	emKey := svgEMGlyphKey{fontID: key.fontID, glyphID: key.glyphID, flags: key.flags}
 	if v.glyphPrescan[emKey] < 2 {
-		count := v.glyphSeen[key]
+		count := v.fallbackGlyphSeen[key]
 		if count < 1 {
-			if v.glyphSeen == nil {
-				v.glyphSeen = make(map[svgGlyphDefKey]uint8)
+			if v.fallbackGlyphSeen == nil {
+				v.fallbackGlyphSeen = make(map[svgGlyphBodyKey]uint8)
 			}
-			v.glyphSeen[key] = count + 1
+			v.fallbackGlyphSeen[key] = count + 1
 			return false, nil
 		}
 	}
@@ -5780,29 +6197,29 @@ func (v *svgPageVisitor) writeReusableGlyph(key svgGlyphDefKey, g PositionedGlyp
 	if len(dBuf) < 56 {
 		return false, nil
 	}
-	v.hasSVGDefs = true
-	defID := v.nextDefID('g')
-	dbuf := append(v.defBuf[:0], `<path id="`...)
-	dbuf = append(dbuf, defID...)
-	dbuf = append(dbuf, `" d="`...)
-	dbuf = append(dbuf, dBuf...)
-	dbuf = append(dbuf, `"/>`...)
-	v.defBuf = dbuf
-	if err := v.writeDefElement(dbuf); err != nil {
+	defID, err := v.registerReusableGlyphDef(dBuf, "")
+	if err != nil {
 		return true, err
 	}
-	if v.glyphDefs == nil {
-		v.glyphDefs = make(map[svgGlyphDefKey]string)
+	if v.fallbackGlyphDefs == nil {
+		v.fallbackGlyphDefs = make(map[svgGlyphBodyKey]string)
 	}
-	v.glyphDefs[key] = defID
+	v.fallbackGlyphDefs[key] = defID
 	effClip := v.simplifyClip(g.Path, clip)
 	return true, v.writeGlyphUse(defID, qx, qy, prec, scale, c, effClip)
 }
 
-// writeGlyphUse 零分配写出复用字形的<use>元素及可选裁剪与填充属性
+// writeGlyphUse 零分配写出页面单位矩阵复用字形的<use>元素及可选裁剪与填充属性
 // 入参: defID 字形定义标识, qx 量化横坐标, qy 量化纵坐标, prec 小数位数, scale 定点缩放倍率, c 填充颜色, clip 可选裁剪
 // 返回: error 写入错误
 func (v *svgPageVisitor) writeGlyphUse(defID string, qx, qy int64, prec int, scale int64, c color.RGBA, clip *GeometryPath) error {
+	return v.writeGlyphUseMatrix(defID, qx, qy, prec, scale, IdentityMatrix(), true, c, clip)
+}
+
+// writeGlyphUseMatrix 零分配写出复用字形的<use>元素，同色同裁剪不透明场景与pendingPath合流而不打断合并流
+// 入参: defID 字形定义标识, qx 量化横坐标, qy 量化纵坐标, prec 小数位数, scale 定点缩放倍率, useMat 局部单位变换矩阵, isIdentity 是否单位矩阵, c 填充颜色, clip 可选裁剪
+// 返回: error 写入错误
+func (v *svgPageVisitor) writeGlyphUseMatrix(defID string, qx, qy int64, prec int, scale int64, useMat Matrix, isIdentity bool, c color.RGBA, clip *GeometryPath) error {
 	v.pathCount++
 	if v.pathCount&127 == 0 && v.ctx != nil {
 		if err := v.ctx.Err(); err != nil {
@@ -5810,7 +6227,6 @@ func (v *svgPageVisitor) writeGlyphUse(defID string, qx, qy int64, prec int, sca
 			return err
 		}
 	}
-	v.flushPendingPathOnly()
 	if v.err != nil {
 		return v.err
 	}
@@ -5822,25 +6238,43 @@ func (v *svgPageVisitor) writeGlyphUse(defID string, qx, qy int64, prec int, sca
 			return err
 		}
 	}
+	appendUseTag := func(buf []byte) []byte {
+		buf = append(buf, `<use`...)
+		if qx != 0 {
+			buf = append(buf, ` x="`...)
+			buf = appendSVGCoord(buf, qx, prec, scale, false)
+			buf = append(buf, '"')
+		}
+		if qy != 0 {
+			buf = append(buf, ` y="`...)
+			buf = appendSVGCoord(buf, qy, prec, scale, false)
+			buf = append(buf, '"')
+		}
+		buf = append(buf, v.hrefAttr()...)
+		buf = append(buf, '#')
+		buf = append(buf, defID...)
+		return append(buf, `"/>`...)
+	}
+	if v.pendingHasPath && v.pendingFill == c && v.pendingClipID == clipID && c.A == 255 && len(v.pendingUses) < 8192 && (!v.pendingUseHasMat || (v.pendingUseIsIdentity == isIdentity && (isIdentity || v.pendingUseMat == useMat))) {
+		v.pendingUses = appendUseTag(v.pendingUses)
+		v.pendingUseHasMat = true
+		v.pendingUseIsIdentity = isIdentity
+		v.pendingUseMat = useMat
+		return v.err
+	}
+	v.flushPendingPathOnly()
+	if v.err != nil {
+		return v.err
+	}
 	v.ensureStyleGroup(clipID, c, true)
 	if v.err != nil {
 		return v.err
 	}
-	buf := append(v.scratch[:0], `<use`...)
-	if qx != 0 {
-		buf = append(buf, ` x="`...)
-		buf = appendSVGCoord(buf, qx, prec, scale, false)
-		buf = append(buf, '"')
+	v.ensureGlyphMatGroup(useMat, isIdentity)
+	if v.err != nil {
+		return v.err
 	}
-	if qy != 0 {
-		buf = append(buf, ` y="`...)
-		buf = appendSVGCoord(buf, qy, prec, scale, false)
-		buf = append(buf, '"')
-	}
-	buf = append(buf, v.hrefAttr()...)
-	buf = append(buf, '#')
-	buf = append(buf, defID...)
-	buf = append(buf, `"/>`...)
+	buf := appendUseTag(v.scratch[:0])
 	v.scratch = buf
 	_, v.err = v.writer.Write(buf)
 	v.checkSpill()
@@ -6201,8 +6635,8 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 			disjointOK := v.pendingRowBox.disjoint(box) && (!v.pendingHasUnion || v.pendingUnionBox.disjoint(box))
 			canMerge := v.pendingFill == c && v.pendingClipID == clipID && (sameRow || nearMicroGrid) && disjointOK && joined.maxX-joined.minX <= maxExtentQ && joined.maxY-joined.minY <= maxExtentQ && v.pendingOps+ops <= opt.MaxOps && len(v.pendingPath) < opt.MaxBytes
 			if !canMerge {
-				if v.pendingFill == c && clipID == "" && v.pendingClipID == "" && !(c.A == 255 && c.R == 0 && c.G == 0 && c.B == 0) {
-					v.ensureStyleGroup("", c, true)
+				if v.pendingFill == c && v.pendingClipID == clipID && (clipID != "" || !(c.A == 255 && c.R == 0 && c.G == 0 && c.B == 0)) {
+					v.ensureStyleGroup(clipID, c, true)
 					v.flushPendingPathOnly()
 				} else {
 					v.flushPendingPath()
@@ -6228,13 +6662,7 @@ func (v *svgPageVisitor) preparePendingSolidPath(box svgIntBox, ops int, scale i
 	if v.styleGroupDepth > 0 && (v.styleGroupClip != clipID || !v.styleGroupHasFill || v.styleGroupFill != c) {
 		v.closeStyleGroup()
 	}
-	v.pendingPath = v.pendingPath[:0]
-	if clipID != "" {
-		v.pendingPath = append(v.pendingPath, `<g clip-path="url(#`...)
-		v.pendingPath = append(v.pendingPath, clipID...)
-		v.pendingPath = append(v.pendingPath, `)">`...)
-	}
-	v.pendingPath = append(v.pendingPath, `<path d="`...)
+	v.pendingPath = append(v.pendingPath[:0], `<path d="`...)
 	v.pendingFill = c
 	v.pendingClipID = clipID
 	v.pendingRowBox = box
@@ -6550,7 +6978,7 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 	prec, scale := svgPrecisionScale(v.precision)
 	qOps, _, _, compactOK := svgInspectGeomPath(path, float64(scale), v.qOps)
 	v.qOps = qOps
-	canMergeStroke := (!v.hasObjects || v.suppressObjects > 0) && v.pathMerge.Mode == SVGPathMergeFull && c.A == 255 && len(options.Dashes) == 0 && compactOK && len(qOps) > 0 && len(qOps) <= 12 && qOps[0].verb == GeometryMove
+	canMergeStroke := (!v.hasObjects || v.suppressObjects > 0) && v.pathMerge.Mode != SVGPathMergeOff && c.A == 255 && len(options.Dashes) == 0 && compactOK && len(qOps) > 0 && len(qOps) <= 16 && qOps[0].verb == GeometryMove
 	if canMergeStroke {
 		ml := options.MiterLimit
 		if ml <= 0 && !options.MiterLimitSet {
@@ -6566,7 +6994,17 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 		if v.err != nil {
 			return v.err
 		}
-		if v.pendingHasStroke && (v.pendingStrokeKey != key || v.pendingStrokeOps+len(qOps) > 128 || len(v.pendingStrokePath) >= 4096) {
+		strokeMaxOps := 128
+		strokeMaxBytes := 4096
+		if v.pathMerge.Mode == SVGPathMergeAuto {
+			if v.pathMerge.MaxOps > 0 {
+				strokeMaxOps = v.pathMerge.MaxOps
+			}
+			if v.pathMerge.MaxBytes > 0 {
+				strokeMaxBytes = v.pathMerge.MaxBytes
+			}
+		}
+		if v.pendingHasStroke && (v.pendingStrokeKey != key || v.pendingStrokeOps+len(qOps) > strokeMaxOps || len(v.pendingStrokePath) >= strokeMaxBytes) {
 			v.flushPendingStrokePath()
 			if v.err != nil {
 				return v.err
@@ -7136,65 +7574,108 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 		if matScale > 1 {
 			cellPrec = min(6, cellPrec+int(math.Ceil(math.Log10(matScale))))
 		}
-		var subDirectDefs map[svgGlyphDefKey]svgDirectGlyphDef
-		var subGlyphDefs map[svgGlyphDefKey]string
+		var subDirectDefs map[svgEMGlyphKey]svgDirectGlyphDef
+		var subGlyphDefs map[svgEMGlyphKey]svgEMGlyphDef
 		if cellPrec == vPrec {
 			subDirectDefs = v.directGlyphDefs
 			subGlyphDefs = v.glyphDefs
 		}
 		cellBuf := acquireSVGBytesBuf()
 		defer releaseSVGBytesBuf(cellBuf)
-		sub := &svgPageVisitor{
-			ctx:                   v.ctx,
-			renderer:              v.renderer,
-			geometry:              v.geometry,
-			writer:                cellBuf,
-			defsWriter:            v.defsOut(),
-			defsAgg:               v.defsAgg,
-			width:                 pattern.Width,
-			height:                pattern.Height,
-			images:                v.images,
-			imageNames:            v.imageNames,
-			externalImages:        v.externalImages,
-			useShortHref:          v.useShortHref,
-			transparentEdges:      v.transparentEdges,
-			seen:                  v.seen,
-			glyphFragSeen:         v.glyphFragSeen,
-			clipRects:             v.clipRects,
-			hashSeed:              v.hashSeed,
-			gradDefs:              v.gradDefs,
-			embeddedImgDefs:       v.embeddedImgDefs,
-			embeddedImgPtrs:       v.embeddedImgPtrs,
-			glyphFontIDs:          v.glyphFontIDs,
-			glyphFontPtrIDs:       v.glyphFontPtrIDs,
-			glyphFontSeq:          v.glyphFontSeq,
-			glyphPrescan:          v.glyphPrescan,
-			directGlyphDefs:       subDirectDefs,
-			glyphSeen:             v.glyphSeen,
-			glyphDefs:             subGlyphDefs,
-			shapeSeen:             v.shapeSeen,
-			shapeDefs:             v.shapeDefs,
-			suppressObjects:       1,
-			buildingPatternDef:    true,
-			defSeq:                v.defSeq,
-			pathMerge:             v.pathMerge,
-			knownResource:         v.knownResource,
-			readOnlyResources:     v.readOnlyResources,
-			imageURLPrefix:        v.imageURLPrefix,
-			escapedImageURLPrefix: v.escapedImageURLPrefix,
-			mergeGlyphPaths:       v.mergeGlyphPaths,
-			idPrefix:              v.idPrefix,
-			escapedIDPrefix:       v.escapedIDPrefix,
-			precision:             cellPrec,
-			pattern:               true,
-			patternReferences:     v.patternReferences,
-			patternPage:           v.patternPage,
-		}
+		sub := acquireSVGVisitor()
+		sub.ctx = v.ctx
+		sub.renderer = v.renderer
+		sub.geometry = v.geometry
+		sub.writer = cellBuf
+		sub.defsWriter = v.defsOut()
+		sub.defsAgg = v.defsAgg
+		sub.width = pattern.Width
+		sub.height = pattern.Height
+		sub.images = v.images
+		sub.imageNames = v.imageNames
+		sub.externalImages = v.externalImages
+		sub.useShortHref = v.useShortHref
+		sub.transparentEdges = v.transparentEdges
+		sub.seen = v.seen
+		sub.glyphFragSeen = v.glyphFragSeen
+		sub.clipRects = v.clipRects
+		sub.clipDefsByKey = v.clipDefsByKey
+		sub.hashSeed = v.hashSeed
+		sub.gradDefs = v.gradDefs
+		sub.embeddedImgDefs = v.embeddedImgDefs
+		sub.embeddedImgPtrs = v.embeddedImgPtrs
+		sub.largeImgSeen = v.largeImgSeen
+		sub.glyphFontIDs = v.glyphFontIDs
+		sub.glyphFontPtrIDs = v.glyphFontPtrIDs
+		sub.glyphFontSeq = v.glyphFontSeq
+		sub.glyphPrescan = v.glyphPrescan
+		sub.directGlyphDefs = subDirectDefs
+		sub.glyphSeen = v.glyphSeen
+		sub.glyphDefs = subGlyphDefs
+		sub.shapeSeen = v.shapeSeen
+		sub.shapeDefs = v.shapeDefs
+		sub.suppressObjects = 1
+		sub.buildingPatternDef = true
+		sub.defSeq = v.defSeq
+		sub.pathMerge = v.pathMerge
+		sub.knownResource = v.knownResource
+		sub.readOnlyResources = v.readOnlyResources
+		sub.imageURLPrefix = v.imageURLPrefix
+		sub.escapedImageURLPrefix = v.escapedImageURLPrefix
+		sub.mergeGlyphPaths = v.mergeGlyphPaths
+		sub.idPrefix = v.idPrefix
+		sub.escapedIDPrefix = v.escapedIDPrefix
+		sub.precision = cellPrec
+		sub.pattern = true
+		sub.patternReferences = v.patternReferences
+		sub.patternPage = v.patternPage
 		defer func() {
-			if sub.b64Buf != nil {
-				svgBase64BufPool.Put(sub.b64Buf)
-				sub.b64Buf = nil
+			v.images = sub.images
+			v.imageNames = sub.imageNames
+			v.transparentEdges = sub.transparentEdges
+			v.seen = sub.seen
+			v.glyphFragSeen = sub.glyphFragSeen
+			v.clipRects = sub.clipRects
+			v.clipDefsByKey = sub.clipDefsByKey
+			v.hashSeed = sub.hashSeed
+			v.gradDefs = sub.gradDefs
+			v.embeddedImgDefs = sub.embeddedImgDefs
+			v.embeddedImgPtrs = sub.embeddedImgPtrs
+			v.largeImgSeen = sub.largeImgSeen
+			v.glyphFontIDs = sub.glyphFontIDs
+			v.glyphFontPtrIDs = sub.glyphFontPtrIDs
+			v.glyphFontSeq = sub.glyphFontSeq
+			if cellPrec == vPrec {
+				v.directGlyphDefs = sub.directGlyphDefs
+				v.glyphDefs = sub.glyphDefs
 			}
+			v.glyphSeen = sub.glyphSeen
+			v.shapeSeen = sub.shapeSeen
+			v.shapeDefs = sub.shapeDefs
+			v.hasSVGDefs = v.hasSVGDefs || sub.hasSVGDefs
+			sub.images = nil
+			sub.imageNames = nil
+			sub.transparentEdges = nil
+			sub.seen = nil
+			sub.glyphFragSeen = nil
+			sub.clipRects = nil
+			sub.clipDefsByKey = nil
+			sub.gradDefs = nil
+			sub.embeddedImgDefs = nil
+			sub.embeddedImgPtrs = nil
+			sub.largeImgSeen = nil
+			sub.glyphFontIDs = nil
+			sub.glyphFontPtrIDs = nil
+			sub.glyphPrescan = nil
+			if cellPrec == vPrec {
+				sub.directGlyphDefs = nil
+				sub.glyphDefs = nil
+			}
+			sub.glyphSeen = nil
+			sub.shapeSeen = nil
+			sub.shapeDefs = nil
+			sub.patternReferences = nil
+			releaseSVGVisitor(sub)
 		}()
 		identity := IdentityMatrix()
 		var subErr error
@@ -7212,23 +7693,6 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 			sub.flushPendingPath()
 			subErr = sub.err
 		}
-		v.images = sub.images
-		v.clipRects = sub.clipRects
-		v.hashSeed = sub.hashSeed
-		v.gradDefs = sub.gradDefs
-		v.embeddedImgDefs = sub.embeddedImgDefs
-		v.embeddedImgPtrs = sub.embeddedImgPtrs
-		v.glyphFontIDs = sub.glyphFontIDs
-		v.glyphFontPtrIDs = sub.glyphFontPtrIDs
-		v.glyphFontSeq = sub.glyphFontSeq
-		if cellPrec == vPrec {
-			v.directGlyphDefs = sub.directGlyphDefs
-			v.glyphDefs = sub.glyphDefs
-		}
-		v.glyphSeen = sub.glyphSeen
-		v.shapeSeen = sub.shapeSeen
-		v.shapeDefs = sub.shapeDefs
-		v.hasSVGDefs = v.hasSVGDefs || sub.hasSVGDefs
 		if subErr != nil {
 			return subErr
 		}
@@ -7239,16 +7703,14 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 			v.hasSVGDefs = true
 			patID := v.nextDefID('p')
 			v.flushPendingPath()
-			dbuf := append(v.defBuf[:0], `<defs><g id="`...)
+			dbuf := append(v.defBuf[:0], `<g id="`...)
 			dbuf = append(dbuf, patID...)
 			dbuf = append(dbuf, `">`...)
 			dbuf = append(dbuf, cellBuf.Bytes()...)
-			dbuf = append(dbuf, `</g></defs>`...)
+			dbuf = append(dbuf, `</g>`...)
 			v.defBuf = dbuf
-			_, v.err = v.writer.Write(dbuf)
-			v.checkSpill()
-			if v.err != nil {
-				return v.err
+			if err := v.writeDefElement(dbuf); err != nil {
+				return err
 			}
 			buf := append(v.scratch[:0], `<g clip-path="url(#`...)
 			buf = append(buf, clipID...)
@@ -7880,11 +8342,21 @@ func (v *svgPageVisitor) imageResource(img image.Image, target image.Point) (SVG
 	}
 	if v.renderer != nil {
 		if encoded, ok := img.(*EncodedImage); ok && !encoded.inner.NeedsColorTransform() && v.renderer.compression.Mode == CompressionUnchanged {
+			if !v.externalImages {
+				raw := encoded.Bytes()
+				h1, h2 := svgHash128Bytes(raw)
+				var nameBuf [48]byte
+				nb := append(nameBuf[:0], "i-"...)
+				nb = strconv.AppendUint(nb, h1, 16)
+				nb = append(nb, '-')
+				nb = strconv.AppendUint(nb, h2, 16)
+				nb = append(nb, '-')
+				nb = strconv.AppendInt(nb, int64(len(raw)), 10)
+				return SVGImage{Name: string(nb), MIME: encoded.MIME(), Data: raw}, nil
+			}
 			sum, mime := encoded.ContentMeta()
 			result := SVGImage{Name: fmt.Sprintf("ofdgo-image-%x", sum), MIME: mime}
-			if !v.externalImages {
-				result.Data = encoded.Bytes()
-			} else if !v.isKnownResource(result.Name) {
+			if !v.isKnownResource(result.Name) {
 				if v.readOnlyResources {
 					result.Data = encoded.Bytes()
 				} else {
@@ -8022,66 +8494,6 @@ func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point
 	return resource, nil
 }
 
-// svgImageNeedsTransparentEdge 仅当图像边缘存在非零与透明混合像素或需色域规范化时才启用透明补边，避免全不透明或纯白底图像重复解码重编
-// 入参: img 图像对象, m 像素到页面毫米变换矩阵, axisAligned 变换是否轴对齐
-// 返回: bool 是否需要执行透明补边
-func svgImageNeedsTransparentEdge(img image.Image, m Matrix, axisAligned bool) bool {
-	if img == nil {
-		return false
-	}
-	if _, is1Bit := img.(packed1BitImage); is1Bit {
-		return false
-	}
-	if isOpaqueEncodedImage(img) || (axisAligned && isDirectSVGEncodedImage(img)) {
-		return false
-	}
-	switch src := img.(type) {
-	case *image.Gray, *image.Gray16, *image.YCbCr, *image.CMYK:
-		return false
-	case *image.RGBA:
-		return svgBorderHasMixedAlpha(src.Pix, src.Stride, src.Rect.Dx(), src.Rect.Dy())
-	case *image.NRGBA:
-		return svgBorderHasMixedAlpha(src.Pix, src.Stride, src.Rect.Dx(), src.Rect.Dy())
-	}
-	return true
-}
-
-// svgBorderHasMixedAlpha 在O(W+H)时间内检查图像最外圈四条边是否存在非零Alpha与透明混合像素
-// 入参: pix RGBA/NRGBA像素字节, stride 行字节步长, w 宽, h 高
-// 返回: bool 外圈是否存在非零Alpha与透明混合像素
-func svgBorderHasMixedAlpha(pix []byte, stride, w, h int) bool {
-	if w <= 0 || h <= 0 || stride < w*4 || len(pix) < (h-1)*stride+w*4 {
-		return false
-	}
-	hasOpaque := false
-	hasZero := false
-	check := func(a byte) bool {
-		if a == 0 {
-			hasZero = true
-		} else {
-			hasOpaque = true
-			if a < 255 {
-				return true
-			}
-		}
-		return hasOpaque && hasZero
-	}
-	topOff := 0
-	botOff := (h - 1) * stride
-	for x := range w {
-		if check(pix[topOff+x*4+3]) || check(pix[botOff+x*4+3]) {
-			return true
-		}
-	}
-	for y := 1; y < h-1; y++ {
-		off := y * stride
-		if check(pix[off+3]) || check(pix[off+(w-1)*4+3]) {
-			return true
-		}
-	}
-	return false
-}
-
 // flushPendingStrokePath 输出并清空已合并缓冲的纯色实线描边路径
 func (v *svgPageVisitor) flushPendingStrokePath() {
 	if !v.pendingHasStroke {
@@ -8126,7 +8538,7 @@ func (v *svgPageVisitor) flushPendingStrokePath() {
 	v.pendingHasStroke = false
 }
 
-// flushPendingPathOnly 输出并清空已合并缓冲的纯色矢量路径，不主动关闭兼容的外层样式分组
+// flushPendingPathOnly 输出并清空已合并缓冲的纯色矢量路径及合流字形use，不主动关闭兼容的外层样式分组
 func (v *svgPageVisitor) flushPendingPathOnly() {
 	if v.pendingHasStroke {
 		v.flushPendingStrokePath()
@@ -8134,20 +8546,38 @@ func (v *svgPageVisitor) flushPendingPathOnly() {
 	if !v.pendingHasPath {
 		return
 	}
-	inheritFill := v.styleGroupDepth > 0 && v.styleGroupClip == v.pendingClipID && v.styleGroupHasFill && v.styleGroupFill == v.pendingFill
+	hasUses := len(v.pendingUses) > 0
+	clipID := v.pendingClipID
+	fill := v.pendingFill
+	if hasUses && (clipID != "" || !(fill.A == 255 && fill.R == 0 && fill.G == 0 && fill.B == 0)) {
+		v.ensureStyleGroup(clipID, fill, true)
+	}
+	if v.glyphMatGroupOpen {
+		v.closeGlyphMatGroup()
+	}
+	inheritFill := v.styleGroupDepth > 0 && v.styleGroupClip == clipID && v.styleGroupHasFill && v.styleGroupFill == fill
 	if v.styleGroupDepth > 0 && !inheritFill {
 		v.closeStyleGroup()
 	}
 	output := append(v.pendingPath, '"')
 	if !inheritFill {
-		output = appendSVGFillAttr(output, v.pendingFill)
+		output = appendSVGFillAttr(output, fill)
 	}
 	output = append(output, '/', '>')
-	if v.pendingClipID != "" {
-		output = append(output, `</g>`...)
-	}
 	if v.err == nil {
-		_, v.err = v.writer.Write(output)
+		if !inheritFill && clipID != "" {
+			head := append(v.scratch[:0], `<g clip-path="url(#`...)
+			head = append(head, clipID...)
+			head = append(head, `)">`...)
+			v.scratch = head
+			_, v.err = v.writer.Write(head)
+		}
+		if v.err == nil {
+			_, v.err = v.writer.Write(output)
+		}
+		if v.err == nil && !inheritFill && clipID != "" {
+			_, v.err = io.WriteString(v.writer, `</g>`)
+		}
 		v.checkSpill()
 	}
 	v.pendingPath = output[:0]
@@ -8157,6 +8587,21 @@ func (v *svgPageVisitor) flushPendingPathOnly() {
 	v.pendingMicroGrid = false
 	v.pendingOps = 0
 	v.pendingCursor = svgPathCursor{}
+	if hasUses {
+		useMat := v.pendingUseMat
+		useIdentity := v.pendingUseIsIdentity
+		v.pendingUseHasMat = false
+		v.pendingUseMat = Matrix{}
+		v.pendingUseIsIdentity = false
+		if v.err == nil {
+			v.ensureGlyphMatGroup(useMat, useIdentity)
+			if v.err == nil {
+				_, v.err = v.writer.Write(v.pendingUses)
+				v.checkSpill()
+			}
+		}
+		v.pendingUses = v.pendingUses[:0]
+	}
 }
 
 // flushPendingPath 输出并清空已合并缓冲的纯色矢量路径并闭合当前外层样式分组

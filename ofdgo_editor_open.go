@@ -26,8 +26,8 @@ import (
 	"image"
 	"io"
 	"maps"
+	"os"
 	"path"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -96,6 +96,7 @@ type editorSource struct {
 	directory           string
 	fromNew             bool
 	pages               map[string]*editorSourcePage
+	loadedPages         map[string]int
 	origins             map[string]*editorObjectOrigin
 	objectPage          map[string]string
 	idsReady            bool
@@ -192,8 +193,9 @@ func cloneEditorReader(reader *Reader) *Reader {
 	doc.Pages.Page = slices.Clone(pages)
 	next.doc = &doc
 	next.files = maps.Clone(reader.files)
+	next.deleted = maps.Clone(reader.deleted)
 	next.pageReady = maps.Clone(reader.pageReady)
-	next.fileNames = maps.Clone(reader.ensureFileNames())
+	next.fileNames = nil
 	return &next
 }
 
@@ -788,52 +790,7 @@ func sourcePageUntouched(page PageContent, source *editorSourcePage) bool {
 // 入参: before 原始快照, after 新快照
 // 返回: bool 是否保留原内容
 func editorPreservedObject(before, after GraphicObject) bool {
-	if before.Type != after.Type {
-		return false
-	}
-	before = cloneEditorData(before)
-	before.setCompositeState(after.compositeState())
-	before.richText = after.richText
-	switch before.Type {
-	case "TextObject":
-		a, b := before.TextObject, after.TextObject
-		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
-		a.Fill, a.Stroke, a.FillColor, a.StrokeColor, a.LineWidth = b.Fill, b.Stroke, b.FillColor, b.StrokeColor, b.LineWidth
-		a.LineWidthSet = b.LineWidthSet
-		a.MiterLimit, a.MiterLimitSet = b.MiterLimit, b.MiterLimitSet
-		a.DashOffset, a.DashPattern, a.Cap, a.Join = b.DashOffset, b.DashPattern, b.Cap, b.Join
-		a.DashPatternSet = b.DashPatternSet
-	case "PathObject":
-		a, b := before.PathObject, after.PathObject
-		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
-		a.Fill, a.Stroke, a.FillColor, a.StrokeColor, a.LineWidth = b.Fill, b.Stroke, b.FillColor, b.StrokeColor, b.LineWidth
-		a.LineWidthSet = b.LineWidthSet
-		a.MiterLimit, a.MiterLimitSet = b.MiterLimit, b.MiterLimitSet
-		a.DashOffset, a.DashPattern, a.Cap, a.Join = b.DashOffset, b.DashPattern, b.Cap, b.Join
-		a.DashPatternSet = b.DashPatternSet
-	case "ImageObject":
-		a, b := before.ImageObject, after.ImageObject
-		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
-	case "CompositeObject":
-		a, b := before.CompositeObject, after.CompositeObject
-		a.ID, a.Boundary, a.CTM, a.Alpha = b.ID, b.Boundary, b.CTM, b.Alpha
-	default:
-		return false
-	}
-	a, b := *editorObjectClips(&before), *editorObjectClips(&after)
-	if a == nil {
-		*editorObjectClips(&before) = b
-	} else if b != nil && len(a.Clip) <= len(b.Clip) {
-		a.Clip = append(a.Clip, b.Clip[len(a.Clip):]...)
-		for i := range a.Clip {
-			if len(a.Clip[i].Area) == len(b.Clip[i].Area) {
-				for j := range a.Clip[i].Area {
-					a.Clip[i].Area[j].CTM = b.Clip[i].Area[j].CTM
-				}
-			}
-		}
-	}
-	return reflect.DeepEqual(before, after)
+	return editorPreservedObjectEqual(before, after)
 }
 
 // editorContainerOrderable 判断容器的直接对象能否在保留页块的前提下排序
@@ -977,6 +934,48 @@ func parsedHasResource(parsed *parsedRes, id, kind string) bool {
 	}
 }
 
+// sameUnresolvedEditorObject 忽略临时排版与复合状态，判断当前对象是否仍与延迟解析前的原始对象一致
+// 入参: a 当前对象, b 延迟解析前的原始对象
+// 返回: bool 是否保持未改动
+func sameUnresolvedEditorObject(a, b GraphicObject) bool {
+	if a.Type != b.Type {
+		return false
+	}
+	switch a.Type {
+	case "TextObject":
+		return textObjectEqualCore(a.TextObject, b.TextObject, true, false)
+	case "PathObject":
+		return pathObjectPtrEqual(a.PathObject, b.PathObject)
+	case "ImageObject":
+		return imageObjectPtrEqual(a.ImageObject, b.ImageObject)
+	case "CompositeObject":
+		return compositeObjectEqualCore(a.CompositeObject, b.CompositeObject, true, false)
+	default:
+		return graphicObjectEqual(a, b)
+	}
+}
+
+// sameLayerSlice 快速判断两个图层结构体切片头与元数据是否保持未修改一致
+// 入参: a 当前图层, b 初始图层
+// 返回: bool 是否一致
+func sameLayerSlice(a, b Layer) bool {
+	if a.ID != b.ID || a.Type != b.Type || a.DrawParam != b.DrawParam || len(a.Objects) != len(b.Objects) {
+		return false
+	}
+	if len(a.Objects) == 0 {
+		return true
+	}
+	return &a.Objects[0] == &b.Objects[0]
+}
+
+// isImageMediaType 判断多媒体声明是否为图片类型，空类型按图片兼容处理
+// 入参: typ 多媒体类型字段
+// 返回: bool 是否为图片类型
+func isImageMediaType(typ string) bool {
+	trimmed := strings.TrimSpace(typ)
+	return trimmed == "" || strings.EqualFold(trimmed, "Image")
+}
+
 // Editor 打开当前文档进行保真编辑，不修改输入包，不以权限声明或签名限制编辑
 // 原权限和签名数据保留，修改受保护内容会使原签名失效，不重新签名
 // 页面按需解析，未修改条目直接保留；编辑器及其Reader快照使用期间不得关闭输入Reader
@@ -1025,7 +1024,7 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 	e.sourceFile = r.sourceFile
 	e.pdfDestinations = r.pdfDestinations.clone()
 	directory := cleanPackagePath(reader.rootDir)
-	e.source = &editorSource{reader: reader, document: doc, info: cloneEditorData(*info), fallbackDocID: e.Info.DocID, directory: directory, pages: make(map[string]*editorSourcePage, len(doc.Pages.Page)), origins: make(map[string]*editorObjectOrigin), initialFiles: maps.Clone(reader.files)}
+	e.source = &editorSource{reader: reader, document: doc, info: cloneEditorData(*info), fallbackDocID: e.Info.DocID, directory: directory, pages: make(map[string]*editorSourcePage, len(doc.Pages.Page)), loadedPages: make(map[string]int), origins: make(map[string]*editorObjectOrigin), objectPage: make(map[string]string), initialFiles: maps.Clone(reader.files)}
 	e.Info, e.maxID = cloneEditorData(*info), maximum
 	e.ownedReader, e.ownedOwner = reader, e
 	e.pages = make([]PageContent, len(doc.Pages.Page))
@@ -1200,248 +1199,6 @@ func (e *Editor) FontData(id string) ([]byte, error) {
 	return sfnt.Write(), nil
 }
 
-// close 归还复用的高速解压器至全局池
-func (s *editorMaxIDScanner) close() {
-	if s.flate != nil {
-		gfxgo.ReleaseFlateReader(s.flate)
-		s.flate = nil
-	}
-}
-
-// scan 扫描单个包内条目的最大标识，标准UTF-8 XML走字节快扫并自动回退标准解码器
-// 入参: reader 来源阅读器, name 包内路径, progress 进度回调，并行工作协程传nil
-// 返回: uint64 最大标识, error 读取或解析错误
-func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorProgress) (uint64, error) {
-	clean := cleanPackagePath(name)
-	if data, ok := reader.files[clean]; ok {
-		if id, fast := scanFastOFDXMLMaxID(data); fast {
-			return id, nil
-		}
-		return editorXMLMaxID(bytes.NewReader(data))
-	}
-	limit := reader.entryLimit()
-	var raw io.Reader
-	var rawMethod uint16
-	var openErr error
-	hasFastRaw := false
-	if reader.fastZip != nil && reader.zip == nil {
-		if idx, ok := reader.fastZip.lookup(clean); ok {
-			ent := reader.fastZip.entry(idx)
-			m := ent.method
-			sz := ent.uncompSize
-			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
-				raw, openErr = reader.fastZip.openRaw(idx)
-				rawMethod = m
-				hasFastRaw = openErr == nil
-			}
-		}
-	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
-		raw, openErr = zf.OpenRaw()
-		rawMethod = zf.Method
-		hasFastRaw = openErr == nil
-	}
-	if hasFastRaw {
-		var src io.Reader = raw
-		if rawMethod == zip.Deflate {
-			if s.flate == nil {
-				s.flate = gfxgo.AcquireFlateReader(raw)
-			} else {
-				_ = s.flate.Reset(raw, nil)
-			}
-			src = s.flate
-		}
-		if s.buf.Cap() > 1<<20 {
-			s.buf = bytes.Buffer{}
-		} else {
-			s.buf.Reset()
-		}
-		maxRead := int64(editorMaxIDFastLimit)
-		if limit > 0 && limit < maxRead {
-			maxRead = limit
-		}
-		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
-		if copyErr == nil && n <= maxRead {
-			data := s.buf.Bytes()
-			if id, fast := scanFastOFDXMLMaxID(data); fast {
-				return id, nil
-			}
-			return editorXMLMaxID(bytes.NewReader(data))
-		}
-		if limit > 0 && n > limit {
-			return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-		}
-	}
-	input, err := reader.openFile(clean)
-	if err != nil {
-		return 0, err
-	}
-	defer input.Close()
-	var stream io.Reader = input
-	if src := reader.encryptedSource(); src != nil && src.has(clean) {
-		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
-			if s.buf.Cap() > 1<<20 {
-				s.buf = bytes.Buffer{}
-			} else {
-				s.buf.Reset()
-			}
-			maxRead := int64(editorMaxIDFastLimit)
-			if limit > 0 && limit < maxRead {
-				maxRead = limit
-			}
-			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
-			if copyErr != nil {
-				return 0, copyErr
-			}
-			if n <= maxRead {
-				data := s.buf.Bytes()
-				if id, fast := scanFastOFDXMLMaxID(data); fast {
-					return id, nil
-				}
-				return editorXMLMaxID(bytes.NewReader(data))
-			}
-			if limit > 0 && n > limit {
-				return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-			}
-			stream = io.MultiReader(bytes.NewReader(s.buf.Bytes()), input)
-		}
-	}
-	return editorXMLMaxID(&editorProgressReader{Reader: stream, progress: progress, stage: "ids"})
-}
-
-// scanDuplicateRefs 检查单个XML条目是否引用了重复对象标识，优先零分配字节快扫并自动回退xml.Decoder
-// 入参: ctx 取消上下文, reader 来源阅读器, name 包内路径, duplicates 归一化重复标识集合
-// 返回: string 命中的引用值, bool 是否存在歧义引用, error 读取或取消错误
-func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Reader, name string, duplicates map[string]bool) (string, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return "", false, err
-	}
-	fallbackScan := func(src io.Reader) (string, bool, error) {
-		decoder := xml.NewDecoder(src)
-		for {
-			if err := ctx.Err(); err != nil {
-				return "", false, err
-			}
-			token, readErr := decoder.Token()
-			if readErr != nil {
-				if readErr == io.EOF {
-					return "", false, nil
-				}
-				return "", false, readErr
-			}
-			if node, ok := token.(xml.StartElement); ok {
-				for _, attr := range node.Attr {
-					if editorObjectReference(attr.Name.Local) && duplicates[editorResourceID(attr.Value)] {
-						return attr.Value, true, nil
-					}
-				}
-			}
-		}
-	}
-	clean := cleanPackagePath(name)
-	if data, ok := reader.currentFiles()[clean]; ok {
-		if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
-			return val, found, nil
-		}
-		return fallbackScan(bytes.NewReader(data))
-	}
-	limit := reader.entryLimit()
-	var raw io.Reader
-	var rawMethod uint16
-	var openErr error
-	hasFastRaw := false
-	if reader.fastZip != nil && reader.zip == nil {
-		if idx, ok := reader.fastZip.lookup(clean); ok {
-			ent := reader.fastZip.entry(idx)
-			m := ent.method
-			sz := ent.uncompSize
-			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
-				raw, openErr = reader.fastZip.openRaw(idx)
-				rawMethod = m
-				hasFastRaw = openErr == nil
-			}
-		}
-	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
-		raw, openErr = zf.OpenRaw()
-		rawMethod = zf.Method
-		hasFastRaw = openErr == nil
-	}
-	if hasFastRaw {
-		var src io.Reader = raw
-		if rawMethod == zip.Deflate {
-			if s.flate == nil {
-				s.flate = gfxgo.AcquireFlateReader(raw)
-			} else {
-				_ = s.flate.Reset(raw, nil)
-			}
-			src = s.flate
-		}
-		if s.buf.Cap() > 1<<20 {
-			s.buf = bytes.Buffer{}
-		} else {
-			s.buf.Reset()
-		}
-		maxRead := int64(editorMaxIDFastLimit)
-		if limit > 0 && limit < maxRead {
-			maxRead = limit
-		}
-		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
-		if copyErr == nil && n <= maxRead {
-			data := s.buf.Bytes()
-			if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
-				return val, found, nil
-			}
-			return fallbackScan(bytes.NewReader(data))
-		}
-		if limit > 0 && n > limit {
-			return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-		}
-	}
-	input, err := reader.openFile(clean)
-	if err != nil {
-		return "", false, err
-	}
-	defer input.Close()
-	if src := reader.encryptedSource(); src != nil && src.has(clean) {
-		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
-			if s.buf.Cap() > 1<<20 {
-				s.buf = bytes.Buffer{}
-			} else {
-				s.buf.Reset()
-			}
-			maxRead := int64(editorMaxIDFastLimit)
-			if limit > 0 && limit < maxRead {
-				maxRead = limit
-			}
-			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
-			if copyErr != nil {
-				return "", false, copyErr
-			}
-			if n <= maxRead {
-				data := s.buf.Bytes()
-				if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
-					return val, found, nil
-				}
-				return fallbackScan(bytes.NewReader(data))
-			}
-			if limit > 0 && n > limit {
-				return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
-			}
-			return fallbackScan(io.MultiReader(bytes.NewReader(s.buf.Bytes()), input))
-		}
-	}
-	return fallbackScan(input)
-}
-
-// editError 将操作受限原因转为错误，保留可供调用方识别的缺字诊断
-// 返回: error 受限原因
-func (c ObjectCapabilities) editError() error {
-	var err error = errors.New(c.Reason)
-	if c.MissingGlyphs != nil {
-		err = c.MissingGlyphs
-	}
-	return &EditError{Code: c.ReasonCode, Err: err}
-}
-
 // prepareSourceIDs 首次新增内容前流式核对原包标识，不依赖可能缺失或过期的MaxUnitID
 // 返回: error 错误信息
 func (e *Editor) prepareSourceIDs() error {
@@ -1449,7 +1206,7 @@ func (e *Editor) prepareSourceIDs() error {
 }
 
 // prepareSourceIDsContext 在可取消的扫描成功后更新最大标识，不保留未完成结果
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: error 扫描或取消错误
 func (e *Editor) prepareSourceIDsContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -1657,13 +1414,20 @@ func (e *Editor) originalPage(index int) bool {
 // 入参: index 页面索引
 // 返回: bool 是否确定不存在页面级资源
 func (e *Editor) pageNoLocalRes(index int) bool {
-	if len(e.pages[index].pageResources) > 0 || len(e.pages[index].PageRes) > 0 {
+	return e.pageContentNoLocalRes(e.pages[index])
+}
+
+// pageContentNoLocalRes 基于页面内容或缓存页头判断指定页面是否确定无页面级PageRes声明，兼容COW快照视图
+// 入参: page 页面内容
+// 返回: bool 是否确定不存在页面级资源
+func (e *Editor) pageContentNoLocalRes(page PageContent) bool {
+	if len(page.pageResources) > 0 || len(page.PageRes) > 0 {
 		return false
 	}
 	if e.source == nil {
 		return true
 	}
-	source := e.source.pages[e.pages[index].ID]
+	source := e.source.pages[page.ID]
 	if source == nil {
 		return true
 	}
@@ -1834,13 +1598,13 @@ func (e *Editor) checkDuplicateObjectReferences(ctx context.Context, duplicates 
 	if len(normDups) == 0 {
 		return nil
 	}
-	fileNames := reader.ensureFileNames()
-	pending := make([]string, 0, len(fileNames))
-	for name := range fileNames {
+	pending := make([]string, 0, min(reader.archiveEntryCount()+len(reader.files), 1024))
+	reader.forEachPackagePath(func(name string) bool {
 		if strings.EqualFold(path.Ext(name), ".xml") {
 			pending = append(pending, name)
 		}
-	}
+		return true
+	})
 	if len(pending) == 0 {
 		return nil
 	}
@@ -1970,6 +1734,11 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 		}
 	}
 	e.source.pages[source.ref.ID] = source
+	if e.source.loadedPages == nil {
+		e.source.loadedPages = make(map[string]int)
+	}
+	e.source.loadedPages[source.ref.ID] = index
+	e.cowPreparePage(index)
 	e.pages[index] = copied
 	return nil
 }
@@ -2058,6 +1827,11 @@ func (e *Editor) loadSourcePageWithXMLContext(ctx context.Context, index int, so
 	source.initialPageRes = copied.PageRes
 	source.original = page
 	e.source.pages[source.ref.ID] = source
+	if e.source.loadedPages == nil {
+		e.source.loadedPages = make(map[string]int)
+	}
+	e.source.loadedPages[source.ref.ID] = index
+	e.cowPreparePage(index)
 	e.pages[index] = copied
 	return nil
 }
@@ -2176,6 +1950,7 @@ func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID stri
 					preserveMeta(&resolvedLayers[li].Objects[oi], prevLayers[li].Objects[oi])
 				}
 			}
+			e.cowPreparePage(pageIndex)
 			e.pages[pageIndex].Content.Layer = resolvedLayers
 			e.objectIndices = nil
 		} else {
@@ -2216,6 +1991,7 @@ func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID stri
 				}
 			}
 			if updatedLayers != nil {
+				e.cowPreparePage(pageIndex)
 				e.pages[pageIndex].Content.Layer = updatedLayers
 				e.objectIndices = nil
 			}
@@ -2223,62 +1999,6 @@ func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID stri
 	}
 	e.source.pages[pageID] = &loaded
 	return nil
-}
-
-// sameUnresolvedEditorObject 忽略临时排版与复合状态，判断当前对象是否仍与延迟解析前的原始对象一致
-// 入参: a 当前对象, b 延迟解析前的原始对象
-// 返回: bool 是否保持未改动
-func sameUnresolvedEditorObject(a, b GraphicObject) bool {
-	if a.Type != b.Type {
-		return false
-	}
-	switch a.Type {
-	case "TextObject":
-		if a.TextObject == b.TextObject {
-			return true
-		}
-		if a.TextObject == nil || b.TextObject == nil {
-			return false
-		}
-		left, right := *a.TextObject, *b.TextObject
-		left.layout, right.layout = nil, nil
-		return reflect.DeepEqual(left, right)
-	case "PathObject":
-		if a.PathObject == b.PathObject {
-			return true
-		}
-		return reflect.DeepEqual(a.PathObject, b.PathObject)
-	case "ImageObject":
-		if a.ImageObject == b.ImageObject {
-			return true
-		}
-		return reflect.DeepEqual(a.ImageObject, b.ImageObject)
-	case "CompositeObject":
-		if a.CompositeObject == b.CompositeObject {
-			return true
-		}
-		if a.CompositeObject == nil || b.CompositeObject == nil {
-			return false
-		}
-		left, right := *a.CompositeObject, *b.CompositeObject
-		left.states, right.states = nil, nil
-		return reflect.DeepEqual(left, right)
-	default:
-		return reflect.DeepEqual(a, b)
-	}
-}
-
-// sameLayerSlice 快速判断两个图层结构体切片头与元数据是否保持未修改一致
-// 入参: a 当前图层, b 初始图层
-// 返回: bool 是否一致
-func sameLayerSlice(a, b Layer) bool {
-	if a.ID != b.ID || a.Type != b.Type || a.DrawParam != b.DrawParam || len(a.Objects) != len(b.Objects) {
-		return false
-	}
-	if len(a.Objects) == 0 {
-		return true
-	}
-	return &a.Objects[0] == &b.Objects[0]
 }
 
 // objectCapabilities 检查对象能力，在同次遍历中复用原容器排序检查
@@ -2395,64 +2115,6 @@ func (e *Editor) setObjectOrigin(id string, origin *editorObjectOrigin) {
 	e.origins[id] = origin
 }
 
-// prepareCopiedObject 保真复制原对象，不重新生成字形或丢弃未修改字段
-// 入参: id 新标识, object 对象快照
-// 返回: GraphicObject 独立副本, error 错误信息
-func (v *editorValidation) prepareCopiedObject(id string, object GraphicObject) (GraphicObject, error) {
-	e := v.Editor
-	origin := e.snapshotOrigin(object)
-	if origin == nil && object.origin != nil && (object.origin.node != nil || object.origin.editor != nil || object.origin.page != nil) {
-		references := make(map[string]bool)
-		collectObjectReferences(object, references)
-		delete(references, "")
-		if len(references) != 0 {
-			return GraphicObject{}, fmt.Errorf("copying a foreign snapshot requires importing its resources")
-		}
-	}
-	object.origin = nil
-	if origin == nil {
-		return v.prepareObjectCopy(id, object)
-	}
-	if !editorXMLTransformable(origin.node) || !editorXMLContainersSupported(origin.node) || !editorXMLCopyable(origin.node) || origin.reason != nil && ((object.Type != "PathObject" && object.Type != "TextObject") || editReason(origin.reason) != EditUnsupportedColor) {
-		return GraphicObject{}, fmt.Errorf("object cannot be copied without changing its original structure")
-	}
-	var drawParam string
-	for parent := origin.node.parent; parent != nil; parent = parent.parent {
-		if parent.name.Local == "Layer" {
-			drawParam = parent.attr("DrawParam")
-			break
-		}
-	}
-	before, err := e.copiedObjectStyle(origin.object, drawParam)
-	if err != nil {
-		return GraphicObject{}, err
-	}
-	if !editorPreservedObject(before, object) {
-		if !editorXMLSupported(origin.node) {
-			return GraphicObject{}, fmt.Errorf("copy would replace unsupported object content")
-		}
-		return v.prepareObjectCopy(id, object)
-	}
-	if err := validateEditorGeometry(object); err != nil {
-		return GraphicObject{}, err
-	}
-	if err := e.validatePreservedAppearance(before, object); err != nil {
-		return GraphicObject{}, err
-	}
-	result := cloneEditorData(object)
-	switch result.Type {
-	case "TextObject":
-		result.TextObject.ID = id
-	case "PathObject":
-		result.PathObject.ID = id
-	case "ImageObject":
-		result.ImageObject.ID = id
-	case "CompositeObject":
-		result.CompositeObject.ID = id
-	}
-	return result, nil
-}
-
 // validatePreservedAppearance 校验保真对象实际修改的颜色、描边和裁剪，不重新解释未修改字段
 // 入参: before 原对象, after 新对象
 // 返回: error 错误信息
@@ -2472,7 +2134,7 @@ func (e *Editor) validatePreservedAppearance(before, after GraphicObject) error 
 		next[2], next[3] = after.PathObject.FillColor, (*FillColor)(after.PathObject.StrokeColor)
 	}
 	for i, value := range next {
-		if !reflect.DeepEqual(old[i], value) {
+		if !fillColorPtrEqual(old[i], value) {
 			if err := e.editorColor(value); err != nil {
 				return err
 			}
@@ -2757,14 +2419,6 @@ func (e *Editor) editorImageData(ctx context.Context, id string) ([]byte, string
 		format = strings.TrimPrefix(strings.ToLower(path.Ext(fullPath)), ".")
 	}
 	return bytes.Clone(data), format, nil
-}
-
-// isImageMediaType 判断多媒体声明是否为图片类型，空类型按图片兼容处理
-// 入参: typ 多媒体类型字段
-// 返回: bool 是否为图片类型
-func isImageMediaType(typ string) bool {
-	trimmed := strings.TrimSpace(typ)
-	return trimmed == "" || strings.EqualFold(trimmed, "Image")
 }
 
 // sourceImageMediaPath 按页面作用域、文档级缓存及全文档页级资源顺序定位图片多媒体声明及包内路径
@@ -3214,4 +2868,310 @@ func (e *Editor) sourceResourceFile(id, kind string) (string, bool) {
 	}
 	name, ok, _ := e.sourceResourceFileContext(ctx, id, kind)
 	return name, ok
+}
+
+// close 归还复用的高速解压器至全局池
+func (s *editorMaxIDScanner) close() {
+	if s.flate != nil {
+		gfxgo.ReleaseFlateReader(s.flate)
+		s.flate = nil
+	}
+}
+
+// scan 扫描单个包内条目的最大标识，标准UTF-8 XML走字节快扫并自动回退标准解码器
+// 入参: reader 来源阅读器, name 包内路径, progress 进度回调，并行工作Goroutine传nil
+// 返回: uint64 最大标识, error 读取或解析错误
+func (s *editorMaxIDScanner) scan(reader *Reader, name string, progress editorProgress) (uint64, error) {
+	clean := cleanPackagePath(name)
+	if data, ok := reader.files[clean]; ok {
+		if id, fast := scanFastOFDXMLMaxID(data); fast {
+			return id, nil
+		}
+		return editorXMLMaxID(bytes.NewReader(data))
+	}
+	if reader.currentDeleted()[clean] {
+		return 0, fmt.Errorf("file not found: %s: %w", clean, os.ErrNotExist)
+	}
+	limit := reader.entryLimit()
+	var raw io.Reader
+	var rawMethod uint16
+	var openErr error
+	hasFastRaw := false
+	if reader.fastZip != nil && reader.zip == nil {
+		if idx, ok := reader.fastZip.lookup(clean); ok {
+			ent := reader.fastZip.entry(idx)
+			m := ent.method
+			sz := ent.uncompSize
+			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+				raw, openErr = reader.fastZip.openRaw(idx)
+				rawMethod = m
+				hasFastRaw = openErr == nil
+			}
+		}
+	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		raw, openErr = zf.OpenRaw()
+		rawMethod = zf.Method
+		hasFastRaw = openErr == nil
+	}
+	if hasFastRaw {
+		var src io.Reader = raw
+		if rawMethod == zip.Deflate {
+			if s.flate == nil {
+				s.flate = gfxgo.AcquireFlateReader(raw)
+			} else {
+				_ = s.flate.Reset(raw, nil)
+			}
+			src = s.flate
+		}
+		if s.buf.Cap() > 1<<20 {
+			s.buf = bytes.Buffer{}
+		} else {
+			s.buf.Reset()
+		}
+		maxRead := int64(editorMaxIDFastLimit)
+		if limit > 0 && limit < maxRead {
+			maxRead = limit
+		}
+		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
+		if copyErr == nil && n <= maxRead {
+			data := s.buf.Bytes()
+			if id, fast := scanFastOFDXMLMaxID(data); fast {
+				return id, nil
+			}
+			return editorXMLMaxID(bytes.NewReader(data))
+		}
+		if limit > 0 && n > limit {
+			return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
+		}
+	}
+	input, err := reader.openFile(clean)
+	if err != nil {
+		return 0, err
+	}
+	defer input.Close()
+	var stream io.Reader = input
+	if src := reader.encryptedSource(); src != nil && src.has(clean) {
+		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+			if s.buf.Cap() > 1<<20 {
+				s.buf = bytes.Buffer{}
+			} else {
+				s.buf.Reset()
+			}
+			maxRead := int64(editorMaxIDFastLimit)
+			if limit > 0 && limit < maxRead {
+				maxRead = limit
+			}
+			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
+			if copyErr != nil {
+				return 0, copyErr
+			}
+			if n <= maxRead {
+				data := s.buf.Bytes()
+				if id, fast := scanFastOFDXMLMaxID(data); fast {
+					return id, nil
+				}
+				return editorXMLMaxID(bytes.NewReader(data))
+			}
+			if limit > 0 && n > limit {
+				return 0, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
+			}
+			stream = io.MultiReader(bytes.NewReader(s.buf.Bytes()), input)
+		}
+	}
+	return editorXMLMaxID(&editorProgressReader{Reader: stream, progress: progress, stage: "ids"})
+}
+
+// scanDuplicateRefs 检查单个XML条目是否引用了重复对象标识，优先零分配字节快扫并自动回退xml.Decoder
+// 入参: ctx 取消Context, reader 来源阅读器, name 包内路径, duplicates 归一化重复标识集合
+// 返回: string 命中的引用值, bool 是否存在歧义引用, error 读取或取消错误
+func (s *editorMaxIDScanner) scanDuplicateRefs(ctx context.Context, reader *Reader, name string, duplicates map[string]bool) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	fallbackScan := func(src io.Reader) (string, bool, error) {
+		decoder := xml.NewDecoder(src)
+		for {
+			if err := ctx.Err(); err != nil {
+				return "", false, err
+			}
+			token, readErr := decoder.Token()
+			if readErr != nil {
+				if readErr == io.EOF {
+					return "", false, nil
+				}
+				return "", false, readErr
+			}
+			if node, ok := token.(xml.StartElement); ok {
+				for _, attr := range node.Attr {
+					if editorObjectReference(attr.Name.Local) && duplicates[editorResourceID(attr.Value)] {
+						return attr.Value, true, nil
+					}
+				}
+			}
+		}
+	}
+	clean := cleanPackagePath(name)
+	if data, ok := reader.currentFiles()[clean]; ok {
+		if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+			return val, found, nil
+		}
+		return fallbackScan(bytes.NewReader(data))
+	}
+	if reader.currentDeleted()[clean] {
+		return "", false, fmt.Errorf("file not found: %s: %w", clean, os.ErrNotExist)
+	}
+	limit := reader.entryLimit()
+	var raw io.Reader
+	var rawMethod uint16
+	var openErr error
+	hasFastRaw := false
+	if reader.fastZip != nil && reader.zip == nil {
+		if idx, ok := reader.fastZip.lookup(clean); ok {
+			ent := reader.fastZip.entry(idx)
+			m := ent.method
+			sz := ent.uncompSize
+			if (m == zip.Deflate || m == zip.Store) && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+				raw, openErr = reader.fastZip.openRaw(idx)
+				rawMethod = m
+				hasFastRaw = openErr == nil
+			}
+		}
+	} else if zf, ok := reader.packageFile(clean); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) && zf.UncompressedSize64 <= editorMaxIDFastLimit && (limit <= 0 || zf.UncompressedSize64 <= uint64(limit)) {
+		raw, openErr = zf.OpenRaw()
+		rawMethod = zf.Method
+		hasFastRaw = openErr == nil
+	}
+	if hasFastRaw {
+		var src io.Reader = raw
+		if rawMethod == zip.Deflate {
+			if s.flate == nil {
+				s.flate = gfxgo.AcquireFlateReader(raw)
+			} else {
+				_ = s.flate.Reset(raw, nil)
+			}
+			src = s.flate
+		}
+		if s.buf.Cap() > 1<<20 {
+			s.buf = bytes.Buffer{}
+		} else {
+			s.buf.Reset()
+		}
+		maxRead := int64(editorMaxIDFastLimit)
+		if limit > 0 && limit < maxRead {
+			maxRead = limit
+		}
+		n, copyErr := io.Copy(&s.buf, io.LimitReader(src, maxRead+1))
+		if copyErr == nil && n <= maxRead {
+			data := s.buf.Bytes()
+			if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+				return val, found, nil
+			}
+			return fallbackScan(bytes.NewReader(data))
+		}
+		if limit > 0 && n > limit {
+			return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
+		}
+	}
+	input, err := reader.openFile(clean)
+	if err != nil {
+		return "", false, err
+	}
+	defer input.Close()
+	if src := reader.encryptedSource(); src != nil && src.has(clean) {
+		if sz, ok := src.size(clean); ok && sz <= editorMaxIDFastLimit && (limit <= 0 || sz <= uint64(limit)) {
+			if s.buf.Cap() > 1<<20 {
+				s.buf = bytes.Buffer{}
+			} else {
+				s.buf.Reset()
+			}
+			maxRead := int64(editorMaxIDFastLimit)
+			if limit > 0 && limit < maxRead {
+				maxRead = limit
+			}
+			n, copyErr := io.Copy(&s.buf, io.LimitReader(input, maxRead+1))
+			if copyErr != nil {
+				return "", false, copyErr
+			}
+			if n <= maxRead {
+				data := s.buf.Bytes()
+				if val, found, fast := scanFastOFDXMLDuplicateRefs(data, duplicates); fast {
+					return val, found, nil
+				}
+				return fallbackScan(bytes.NewReader(data))
+			}
+			if limit > 0 && n > limit {
+				return "", false, fmt.Errorf("package entry %s (%d bytes): %w", clean, limit, ErrEntryTooLarge)
+			}
+			return fallbackScan(io.MultiReader(bytes.NewReader(s.buf.Bytes()), input))
+		}
+	}
+	return fallbackScan(input)
+}
+
+// editError 将操作受限原因转为错误，保留可供调用方识别的缺字诊断
+// 返回: error 受限原因
+func (c ObjectCapabilities) editError() error {
+	var err error = errors.New(c.Reason)
+	if c.MissingGlyphs != nil {
+		err = c.MissingGlyphs
+	}
+	return &EditError{Code: c.ReasonCode, Err: err}
+}
+
+// prepareCopiedObject 保真复制原对象，不重新生成字形或丢弃未修改字段
+// 入参: id 新标识, object 对象快照
+// 返回: GraphicObject 独立副本, error 错误信息
+func (v *editorValidation) prepareCopiedObject(id string, object GraphicObject) (GraphicObject, error) {
+	e := v.Editor
+	origin := e.snapshotOrigin(object)
+	if origin == nil && object.origin != nil && (object.origin.node != nil || object.origin.editor != nil || object.origin.page != nil) {
+		references := make(map[string]bool)
+		collectObjectReferences(object, references)
+		delete(references, "")
+		if len(references) != 0 {
+			return GraphicObject{}, fmt.Errorf("copying a foreign snapshot requires importing its resources")
+		}
+	}
+	object.origin = nil
+	if origin == nil {
+		return v.prepareObjectCopy(id, object)
+	}
+	if !editorXMLTransformable(origin.node) || !editorXMLContainersSupported(origin.node) || !editorXMLCopyable(origin.node) || origin.reason != nil && ((object.Type != "PathObject" && object.Type != "TextObject") || editReason(origin.reason) != EditUnsupportedColor) {
+		return GraphicObject{}, fmt.Errorf("object cannot be copied without changing its original structure")
+	}
+	var drawParam string
+	for parent := origin.node.parent; parent != nil; parent = parent.parent {
+		if parent.name.Local == "Layer" {
+			drawParam = parent.attr("DrawParam")
+			break
+		}
+	}
+	before, err := e.copiedObjectStyle(origin.object, drawParam)
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	if !editorPreservedObject(before, object) {
+		if !editorXMLSupported(origin.node) {
+			return GraphicObject{}, fmt.Errorf("copy would replace unsupported object content")
+		}
+		return v.prepareObjectCopy(id, object)
+	}
+	if err := validateEditorGeometry(object); err != nil {
+		return GraphicObject{}, err
+	}
+	if err := e.validatePreservedAppearance(before, object); err != nil {
+		return GraphicObject{}, err
+	}
+	result := cloneEditorData(object)
+	switch result.Type {
+	case "TextObject":
+		result.TextObject.ID = id
+	case "PathObject":
+		result.PathObject.ID = id
+	case "ImageObject":
+		result.ImageObject.ID = id
+	case "CompositeObject":
+		result.CompositeObject.ID = id
+	}
+	return result, nil
 }

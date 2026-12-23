@@ -3048,14 +3048,14 @@ export class CanvasEditor {
 		if (drag.tipText !== text) {
 			tip.textContent = text;
 			drag.tipText = text;
-			drag.tipWidth = tip.offsetWidth || 48;
-			drag.tipHeight = tip.offsetHeight || 22;
+			drag.tipWidth = Math.max(44, text.length * 8 + 16);
+			drag.tipHeight = 24;
 		}
 		const width = drag.tipWidth, height = drag.tipHeight;
-		const left = Math.min(Math.max(8, clientX + 14), Math.max(8, window.innerWidth - width - 8));
-		const top = clientY - height - 14 >= 8 ? clientY - height - 14 : Math.min(window.innerHeight - height - 8, clientY + 18);
-		tip.style.left = `${left}px`;
-		tip.style.top = `${top}px`;
+		const left = Math.round(Math.min(Math.max(8, clientX + 14), Math.max(8, window.innerWidth - width - 8)));
+		const top = Math.round(clientY - height - 14 >= 8 ? clientY - height - 14 : Math.min(window.innerHeight - height - 8, clientY + 18));
+		tip.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+		if (!tip.classList.contains("visible")) tip.classList.add("visible");
 	}
 
 	ensureAlignment(drag, target = drag.item) {

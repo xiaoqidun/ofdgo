@@ -18,18 +18,16 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/xml"
-	"errors"
 	"fmt"
+	"hash/maphash"
 	"image"
 	"image/color"
 	"io"
 	"path"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jbig2"
@@ -38,19 +36,6 @@ import (
 
 // imageCacheLimit 限制图片缓存的编码数据及预计解码内存
 const imageCacheLimit = 64 << 20
-
-// errPNGFastPathUnsupported 标记当前PNG含非8位、交错或色彩配置等需走标准解码回退的特性
-var errPNGFastPathUnsupported = errors.New("png fast surface decode unsupported")
-
-// pngRowBufPool 池化PNG解码期间复用的双扫描行缓冲，超限大行直接由GC回收
-var pngRowBufPool sync.Pool
-
-// pngIDATReader 零拷贝串联PNG多个IDAT块供zlib流式读取
-type pngIDATReader struct {
-	chunks [][]byte
-	idx    int
-	off    int
-}
 
 // EncodedImage 保留PNG或JPEG原始编码，首次读取像素时解码
 // Bytes返回只读数据，Image返回共享只读像素，解码错误由Image返回
@@ -692,6 +677,16 @@ func imageResourceKey(id string) string {
 	return id
 }
 
+// decodePNGSurfaceContext 调用gfxgo原生解码器将PNG直接解码为预乘Surface
+// 入参: ctx 取消Context, raw 原始PNG字节, pooled 是否从对象池分配Surface
+// 返回: *gfxgo.Surface 预乘表面, error 解码或取消错误
+func decodePNGSurfaceContext(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Surface, error) {
+	if pooled {
+		return gfxgo.DecodePNGToSurfacePooledContext(ctx, raw)
+	}
+	return gfxgo.DecodePNGToSurfaceContext(ctx, raw)
+}
+
 // Bytes 返回共享只读的原始编码字节，不得修改返回值
 // 返回: []byte 原始编码字节
 func (img *EncodedImage) Bytes() []byte {
@@ -974,31 +969,34 @@ func (r *Renderer) buildImageEffectKey(img image.Image, resPath, maskPath string
 	key.hasOverride = true
 	if resOver && !maskOver {
 		if enc, ok := img.(*EncodedImage); ok && enc != nil && enc.inner != nil {
-			key.overrideDigest, _ = enc.ContentMeta()
+			key.overrideDigest = pdfFastDigest32(enc.Bytes())
 			return key, true
 		}
-		key.overrideDigest = sha256.Sum256(resData)
+		key.overrideDigest = pdfFastDigest32(resData)
 		return key, true
 	}
-	h := sha256.New()
-	var lenBuf [8]byte
-	if resOver {
-		h.Write([]byte{1})
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(resData)))
-		h.Write(lenBuf[:])
-		h.Write(resData)
-	} else {
-		h.Write([]byte{0})
+	var h1, h2 maphash.Hash
+	h1.SetSeed(pdfFastHashSeed1)
+	h2.SetSeed(pdfFastHashSeed2)
+	writePart := func(present bool, data []byte) {
+		var hdr [9]byte
+		if present {
+			hdr[0] = 1
+			binary.LittleEndian.PutUint64(hdr[1:], uint64(len(data)))
+		}
+		_, _ = h1.Write(hdr[:])
+		_, _ = h2.Write(hdr[:])
+		if present {
+			_, _ = h1.Write(data)
+			_, _ = h2.Write(data)
+		}
 	}
-	if maskOver {
-		h.Write([]byte{1})
-		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(maskData)))
-		h.Write(lenBuf[:])
-		h.Write(maskData)
-	} else {
-		h.Write([]byte{0})
-	}
-	h.Sum(key.overrideDigest[:0])
+	writePart(resOver, resData)
+	writePart(maskOver, maskData)
+	binary.LittleEndian.PutUint64(key.overrideDigest[0:8], h1.Sum64())
+	binary.LittleEndian.PutUint64(key.overrideDigest[8:16], h2.Sum64())
+	binary.LittleEndian.PutUint64(key.overrideDigest[16:24], uint64(len(resData)))
+	binary.LittleEndian.PutUint64(key.overrideDigest[24:32], uint64(len(maskData)))
 	return key, true
 }
 
@@ -1058,416 +1056,7 @@ func (r *Renderer) imageObjectMask(object ImageObject, target image.Image) (imag
 	return &resampledImageMask{source: mask, original: mask.Bounds(), bounds: image.Rectangle{Max: size}}, ctx.Err()
 }
 
-// Read 从串联的PNG IDAT块序列流式读取字节
-// 入参: p 目标缓冲区
-// 返回: int 已读取字节数, error 结束或读取错误
-func (r *pngIDATReader) Read(p []byte) (int, error) {
-	for r.idx < len(r.chunks) {
-		chunk := r.chunks[r.idx]
-		if r.off >= len(chunk) {
-			r.idx++
-			r.off = 0
-			continue
-		}
-		n := copy(p, chunk[r.off:])
-		r.off += n
-		return n, nil
-	}
-	return 0, io.EOF
-}
-
-// pngDiv255 执行与gfxgo一致的精确除255四舍五入预乘运算
-// 入参: v 通道值与不透明度的乘积[0..65025]
-// 返回: byte 预乘后的8位通道值
-func pngDiv255(v uint32) byte {
-	t := v + 128
-	return byte((t + (t >> 8)) >> 8)
-}
-
-// acquirePNGRowBuf 借用可容纳两个PNG扫描行(共2*(1+rowBytes)字节)的池化缓冲
-// 入参: need 所需字节数
-// 返回: *[]byte 池化切片指针，大尺寸直接分配
-func acquirePNGRowBuf(need int) *[]byte {
-	if need <= 256<<10 {
-		if v := pngRowBufPool.Get(); v != nil {
-			p := v.(*[]byte)
-			if cap(*p) >= need {
-				*p = (*p)[:need]
-				return p
-			}
-			pngRowBufPool.Put(p)
-		}
-	}
-	b := make([]byte, need)
-	return &b
-}
-
-// releasePNGRowBuf 归还常规尺寸PNG扫描行缓冲至对象池
-// 入参: p 扫描行切片指针
-func releasePNGRowBuf(p *[]byte) {
-	if p == nil || cap(*p) > 256<<10 {
-		return
-	}
-	pngRowBufPool.Put(p)
-}
-
-// decodePNGToSurfacePooledContext 将标准8位非交错PNG直接流式解码至池化gfxgo.Surface，免除中间NRGBA拷贝
-// 调用方用毕须调用返回Surface的Release方法归还像素缓冲
-// 入参: ctx 取消Context, raw 原始PNG字节
-// 返回: *gfxgo.Surface 池化预乘像素表面, error 解码、不支持快路或取消错误
-func decodePNGToSurfacePooledContext(ctx context.Context, raw []byte) (*gfxgo.Surface, error) {
-	return decodePNGToSurface(ctx, raw, true)
-}
-
-// decodePNGToSurfaceContext 将标准8位非交错PNG直接流式解码至独立gfxgo.Surface，免除中间NRGBA拷贝
-// 入参: ctx 取消Context, raw 原始PNG字节
-// 返回: *gfxgo.Surface 预乘像素表面, error 解码、不支持快路或取消错误
-func decodePNGToSurfaceContext(ctx context.Context, raw []byte) (*gfxgo.Surface, error) {
-	return decodePNGToSurface(ctx, raw, false)
-}
-
-// decodePNGToSurface 按RFC2083逐行解压、逆滤波并原地预乘写入gfxgo.Surface
-// 入参: ctx 取消Context, raw 原始PNG字节, pooled 是否借用池化Surface
-// 返回: *gfxgo.Surface 像素表面, error 解码或取消错误
-func decodePNGToSurface(ctx context.Context, raw []byte, pooled bool) (*gfxgo.Surface, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(raw) < 33 || string(raw[:8]) != "\x89PNG\r\n\x1a\n" {
-		return nil, errPNGFastPathUnsupported
-	}
-	pos := 8
-	var w, h int
-	var bitDepth, colorType byte
-	var hasIHDR, hasPLTE, hasTRNS, hasIEND bool
-	var plte []byte
-	var trns []byte
-	var idatStack [8][]byte
-	idats := idatStack[:0]
-	seenIDAT := false
-	endedIDAT := false
-	for pos+12 <= len(raw) {
-		chunkLen := int(binary.BigEndian.Uint32(raw[pos : pos+4]))
-		if chunkLen < 0 || pos+12+chunkLen > len(raw) {
-			return nil, fmt.Errorf("invalid png chunk length")
-		}
-		tag := string(raw[pos+4 : pos+8])
-		data := raw[pos+8 : pos+8+chunkLen]
-		pos += 12 + chunkLen
-		if !hasIHDR {
-			if tag != "IHDR" || chunkLen != 13 {
-				return nil, fmt.Errorf("missing png IHDR")
-			}
-			w = int(binary.BigEndian.Uint32(data[0:4]))
-			h = int(binary.BigEndian.Uint32(data[4:8]))
-			bitDepth = data[8]
-			colorType = data[9]
-			if w <= 0 || h <= 0 || bitDepth != 8 || data[10] != 0 || data[11] != 0 || data[12] != 0 {
-				return nil, errPNGFastPathUnsupported
-			}
-			switch colorType {
-			case 0, 2, 3, 4, 6:
-			default:
-				return nil, errPNGFastPathUnsupported
-			}
-			hasIHDR = true
-			continue
-		}
-		if seenIDAT && tag != "IDAT" {
-			endedIDAT = true
-		}
-		switch tag {
-		case "PLTE":
-			if chunkLen == 0 || chunkLen%3 != 0 || chunkLen > 768 {
-				return nil, fmt.Errorf("invalid png PLTE")
-			}
-			plte = data
-			hasPLTE = true
-		case "tRNS":
-			trns = data
-			hasTRNS = true
-		case "iCCP", "acTL":
-			return nil, errPNGFastPathUnsupported
-		case "IDAT":
-			if endedIDAT {
-				return nil, fmt.Errorf("non-contiguous png IDAT")
-			}
-			seenIDAT = true
-			if chunkLen > 0 {
-				idats = append(idats, data)
-			}
-		case "IEND":
-			hasIEND = true
-			pos = len(raw)
-		default:
-			if tag[0]&0x20 == 0 {
-				return nil, errPNGFastPathUnsupported
-			}
-		}
-	}
-	if !hasIHDR || !hasIEND || len(idats) == 0 {
-		return nil, errPNGFastPathUnsupported
-	}
-	if colorType == 3 && !hasPLTE {
-		return nil, fmt.Errorf("missing png PLTE")
-	}
-	var palPremul [256][4]byte
-	palCount := 0
-	palAllOpaque := true
-	if colorType == 3 {
-		palCount = len(plte) / 3
-		if hasTRNS && len(trns) > palCount {
-			return nil, fmt.Errorf("invalid png tRNS")
-		}
-		for i := range palCount {
-			r, g, b := plte[i*3], plte[i*3+1], plte[i*3+2]
-			a := byte(255)
-			if hasTRNS && i < len(trns) {
-				a = trns[i]
-			}
-			if a == 255 {
-				palPremul[i] = [4]byte{r, g, b, 255}
-			} else if a == 0 {
-				palAllOpaque = false
-				palPremul[i] = [4]byte{0, 0, 0, 0}
-			} else {
-				palAllOpaque = false
-				ua := uint32(a)
-				palPremul[i] = [4]byte{pngDiv255(uint32(r) * ua), pngDiv255(uint32(g) * ua), pngDiv255(uint32(b) * ua), a}
-			}
-		}
-	}
-	var trnsGray byte
-	var trnsR, trnsG, trnsB byte
-	if hasTRNS {
-		switch colorType {
-		case 0:
-			if len(trns) != 2 {
-				return nil, fmt.Errorf("invalid png gray tRNS")
-			}
-			v := binary.BigEndian.Uint16(trns)
-			if v > 255 {
-				hasTRNS = false
-			} else {
-				trnsGray = byte(v)
-			}
-		case 2:
-			if len(trns) != 6 {
-				return nil, fmt.Errorf("invalid png rgb tRNS")
-			}
-			r16 := binary.BigEndian.Uint16(trns[0:2])
-			g16 := binary.BigEndian.Uint16(trns[2:4])
-			b16 := binary.BigEndian.Uint16(trns[4:6])
-			if r16 > 255 || g16 > 255 || b16 > 255 {
-				hasTRNS = false
-			} else {
-				trnsR, trnsG, trnsB = byte(r16), byte(g16), byte(b16)
-			}
-		case 4, 6:
-			return nil, errPNGFastPathUnsupported
-		}
-	}
-	bpp := 1
-	switch colorType {
-	case 2:
-		bpp = 3
-	case 4:
-		bpp = 2
-	case 6:
-		bpp = 4
-	}
-	rowBytes := w * bpp
-	if rowBytes/bpp != w || uint64(w) > (1<<30)/4/uint64(h) {
-		return nil, errPNGFastPathUnsupported
-	}
-	idatReader := pngIDATReader{chunks: idats}
-	zr, zErr := gfxgo.AcquireZlibReader(&idatReader)
-	if zErr != nil {
-		return nil, zErr
-	}
-	putZlib := func() {
-		if zr != nil {
-			gfxgo.ReleaseZlibReader(zr)
-			zr = nil
-		}
-	}
-	format := gfxgo.PixelRGBA8Premul
-	if colorType == 0 && !hasTRNS {
-		format = gfxgo.PixelGray8
-	}
-	var surf *gfxgo.Surface
-	var sErr error
-	if pooled {
-		surf, sErr = gfxgo.AcquireSurface(w, h, format, gfxgo.SRGB())
-	} else {
-		surf, sErr = gfxgo.NewSurface(w, h, format, gfxgo.SRGB())
-	}
-	if sErr != nil {
-		_ = zr.Close()
-		putZlib()
-		return nil, sErr
-	}
-	strideRow := 1 + rowBytes
-	rowBufPtr := acquirePNGRowBuf(strideRow * 2)
-	defer releasePNGRowBuf(rowBufPtr)
-	rowPair := *rowBufPtr
-	cur := rowPair[:strideRow]
-	prev := rowPair[strideRow : strideRow*2]
-	allOpaque := true
-	for y := range h {
-		if y&31 == 0 {
-			if err := ctx.Err(); err != nil {
-				surf.Release()
-				_ = zr.Close()
-				putZlib()
-				return nil, err
-			}
-		}
-		if _, err := io.ReadFull(zr, cur); err != nil {
-			surf.Release()
-			putZlib()
-			return nil, err
-		}
-		ft := cur[0]
-		if ft > 4 {
-			surf.Release()
-			_ = zr.Close()
-			putZlib()
-			return nil, fmt.Errorf("invalid png filter %d", ft)
-		}
-		row := cur[1:]
-		var pRow []byte
-		if y > 0 {
-			pRow = prev[1:]
-		}
-		gfxgo.UnfilterPNGRow(ft, row, pRow, bpp)
-		if format == gfxgo.PixelGray8 {
-			copy(surf.Data[y*surf.Stride:y*surf.Stride+w], row)
-			cur, prev = prev, cur
-			continue
-		}
-		dst := surf.Data[y*surf.Stride : y*surf.Stride+w*4]
-		switch colorType {
-		case 6:
-			rowOpaque := true
-			for i := 3; i < rowBytes; i += 4 {
-				if row[i] != 255 {
-					rowOpaque = false
-					break
-				}
-			}
-			if rowOpaque {
-				copy(dst, row)
-			} else {
-				allOpaque = false
-				for i := 0; i < rowBytes; i += 4 {
-					a := row[i+3]
-					if a == 255 {
-						dst[i], dst[i+1], dst[i+2], dst[i+3] = row[i], row[i+1], row[i+2], 255
-					} else if a == 0 {
-						dst[i], dst[i+1], dst[i+2], dst[i+3] = 0, 0, 0, 0
-					} else {
-						ua := uint32(a)
-						dst[i] = pngDiv255(uint32(row[i]) * ua)
-						dst[i+1] = pngDiv255(uint32(row[i+1]) * ua)
-						dst[i+2] = pngDiv255(uint32(row[i+2]) * ua)
-						dst[i+3] = a
-					}
-				}
-			}
-		case 2:
-			if !hasTRNS {
-				for x := range w {
-					si, di := x*3, x*4
-					dst[di], dst[di+1], dst[di+2], dst[di+3] = row[si], row[si+1], row[si+2], 255
-				}
-			} else {
-				for x := range w {
-					si, di := x*3, x*4
-					r, g, b := row[si], row[si+1], row[si+2]
-					if r == trnsR && g == trnsG && b == trnsB {
-						allOpaque = false
-						dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
-					} else {
-						dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, 255
-					}
-				}
-			}
-		case 0:
-			if !hasTRNS {
-				for x := range w {
-					v := row[x]
-					di := x * 4
-					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-				}
-			} else {
-				for x := range w {
-					v := row[x]
-					di := x * 4
-					if v == trnsGray {
-						allOpaque = false
-						dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
-					} else {
-						dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-					}
-				}
-			}
-		case 4:
-			for x := range w {
-				si, di := x*2, x*4
-				v, a := row[si], row[si+1]
-				if a == 255 {
-					dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
-				} else if a == 0 {
-					allOpaque = false
-					dst[di], dst[di+1], dst[di+2], dst[di+3] = 0, 0, 0, 0
-				} else {
-					allOpaque = false
-					p := pngDiv255(uint32(v) * uint32(a))
-					dst[di], dst[di+1], dst[di+2], dst[di+3] = p, p, p, a
-				}
-			}
-		case 3:
-			if !palAllOpaque {
-				allOpaque = false
-			}
-			for x := range w {
-				idx := int(row[x])
-				if idx >= palCount {
-					surf.Release()
-					putZlib()
-					return nil, fmt.Errorf("png palette index %d out of range", idx)
-				}
-				c := palPremul[idx]
-				di := x * 4
-				dst[di], dst[di+1], dst[di+2], dst[di+3] = c[0], c[1], c[2], c[3]
-			}
-		}
-		cur, prev = prev, cur
-	}
-	var trailing [1]byte
-	if n, err := zr.Read(trailing[:]); err != io.EOF || n != 0 {
-		surf.Release()
-		putZlib()
-		if err == nil {
-			return nil, fmt.Errorf("unexpected trailing png data")
-		}
-		return nil, err
-	}
-	if err := zr.Close(); err != nil {
-		surf.Release()
-		putZlib()
-		return nil, err
-	}
-	putZlib()
-	surf.Opaque = allOpaque
-	return surf, nil
-}
-
-// cachedImageResource 复用原始图片资源，批导出单页独享图避免污染共享图像缓存
+// cachedImageResource 复用原始图片资源，批导出单页独享图避免污染共享图像缓存，纳入联合水位管理
 // 入参: resPath 图片资源路径
 // 返回: image.Image 图片对象, error 读取错误
 func (r *Renderer) cachedImageResource(resPath string) (image.Image, error) {
@@ -1485,6 +1074,7 @@ func (r *Renderer) cachedImageResource(resPath string) (image.Image, error) {
 			return r.readImageResource(resPath)
 		}
 	}
+	_ = r.imageBudget()
 	return r.imageCache.load(r.pageContext, resPath, func() (image.Image, int, error) {
 		img, err := r.readImageResource(resPath)
 		if err != nil {

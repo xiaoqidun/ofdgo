@@ -61,89 +61,6 @@ type pdfPaintRegion struct {
 	origin pdfObjectOrigin
 }
 
-// add 将新的覆盖形状列表加入索引
-// 入参: shapes 新增的覆盖形状
-func (idx *pdfShapeIndex) add(shapes []pdfGroupShape) {
-	for _, shape := range shapes {
-		if len(shape.path) == 0 {
-			continue
-		}
-		idx.bounds = geometryBoxUnion(idx.bounds, shape.box, len(idx.shapes) != 0)
-		idx.shapes = append(idx.shapes, shape)
-		idx.dirty = true
-	}
-}
-
-// query 遍历与指定包围盒在容差内重叠的所有覆盖形状
-// 入参: box 查询包围盒, visit 命中回调，返回false时提前终止
-// 返回: error 回调错误
-func (idx *pdfShapeIndex) query(box Box, visit func(pdfGroupShape) (bool, error)) error {
-	if len(idx.shapes) == 0 || !geometryBoxesOverlap(box, idx.bounds, geometryOverlapEpsilon) {
-		return nil
-	}
-	if idx.dirty {
-		slices.SortFunc(idx.shapes, func(a, b pdfGroupShape) int {
-			if c := cmp.Compare(a.box.X, b.box.X); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.box.Y, b.box.Y)
-		})
-		if cap(idx.prefixMaxX) < len(idx.shapes) {
-			idx.prefixMaxX = make([]float64, len(idx.shapes))
-		} else {
-			idx.prefixMaxX = idx.prefixMaxX[:len(idx.shapes)]
-		}
-		maxX := math.Inf(-1)
-		for i, shape := range idx.shapes {
-			right := shape.box.X + shape.box.W
-			if right > maxX {
-				maxX = right
-			}
-			idx.prefixMaxX[i] = maxX
-		}
-		idx.dirty = false
-	}
-	limitX := box.X + box.W + geometryOverlapEpsilon
-	end := sort.Search(len(idx.shapes), func(i int) bool {
-		return idx.shapes[i].box.X > limitX
-	})
-	minX := box.X - geometryOverlapEpsilon
-	for i := end - 1; i >= 0; i-- {
-		if idx.prefixMaxX[i] < minX {
-			break
-		}
-		shape := idx.shapes[i]
-		if !geometryBoxesOverlap(box, shape.box, geometryOverlapEpsilon) {
-			continue
-		}
-		cont, err := visit(shape)
-		if err != nil || !cont {
-			return err
-		}
-	}
-	return nil
-}
-
-// flatPath 将区域内所有形状拼接为单个非零填充路径
-// 返回: GeometryPath 合并路径
-func (r pdfPaintRegion) flatPath() GeometryPath {
-	if len(r.shapes) == 0 {
-		return nil
-	}
-	if len(r.shapes) == 1 {
-		return r.shapes[0].path
-	}
-	total := 0
-	for _, shape := range r.shapes {
-		total += len(shape.path)
-	}
-	out := make(GeometryPath, 0, total)
-	for _, shape := range r.shapes {
-		out = append(out, shape.path...)
-	}
-	return out
-}
-
 // pdfNewGroupShapes 将已规范化路径封装为带包围盒的独立形状单元，必要时按连通分量拆分
 // 入参: outline 已规范化的非零路径
 // 返回: []pdfGroupShape 形状列表, error 路径边界错误
@@ -438,109 +355,6 @@ func pdfClippedVisitor(visitor pdfgo.Visitor, clip pdfgo.Path) pdfgo.Visitor {
 // 返回: string 紧缩路径
 func pdfNumbersPathBox(box pdfgo.Rectangle) string {
 	return "M " + pdfNumbers(box.XMin, box.YMin) + " L " + pdfNumbers(box.XMax, box.YMin) + " L " + pdfNumbers(box.XMax, box.YMax) + " L " + pdfNumbers(box.XMin, box.YMax) + " C"
-}
-
-// group 将单色图元的透明组转换为互不重叠的填充区域，保留矢量与组不透明度
-// 入参: mark 组边界状态, walk 组内容访问函数, visitor 页面访问器
-// 返回: error 不支持的组内容或转换错误
-func (p *pdfImporter) group(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error, visitor pdfgo.Visitor) error {
-	if mark.Knockout {
-		return &pdfgo.UnsupportedError{Feature: "knockout group outside page compositing"}
-	}
-	if mark.BlendMode != "" && mark.BlendMode != "Normal" && mark.BlendMode != "Compatible" {
-		return &pdfgo.UnsupportedError{Feature: "group blend mode " + string(mark.BlendMode)}
-	}
-	if mark.ColorSpace != nil && !mark.ColorSpace.SRGBEquivalent() {
-		if mark.Alpha != 1 || mark.SoftMask != nil {
-			return &pdfgo.UnsupportedError{Feature: "non-sRGB group color space"}
-		}
-		if err := walk(pdfOpaqueVisitor(visitor)); err != nil {
-			return err
-		}
-	}
-	if mark.SoftMask != nil {
-		clip, err := p.maskClip(mark.SoftMask)
-		if err != nil {
-			if p.rasterMaskAllowed(err) {
-				return p.rasterGroup(mark, walk)
-			}
-			return err
-		}
-		original := walk
-		walk = func(v pdfgo.Visitor) error {
-			return original(pdfClippedVisitor(v, clip))
-		}
-	}
-	if mark.Alpha == 1 {
-		return walk(visitor)
-	}
-	err := p.groupPaths(mark, walk, visitor)
-	if errors.Is(err, errPDFGroupRaster) {
-		if mark.Isolated && !mark.Knockout && !mark.AlphaIsShape && codecpdf.NormalBlend(mark.BlendMode) && (mark.ColorSpace == nil || mark.ColorSpace.SRGBEquivalent()) {
-			handled, dErr := p.tryDirectDisjointGroupWalk(mark, walk, visitor)
-			if dErr != nil {
-				return dErr
-			}
-			if handled {
-				return nil
-			}
-		}
-		if p.warning != nil {
-			return p.rasterGroup(mark, walk)
-		}
-	}
-	return err
-}
-
-// tryDirectDisjointGroupWalk 对已解除软蒙版的隔离半透明组检测子节点不相交并直接乘入不透明度输出原生对象
-// 入参: mark 组状态, walk 组内容访问函数, visitor 目标访问器
-// 返回: bool 是否已完成矢量直通输出, error 转换或几何错误
-func (p *pdfImporter) tryDirectDisjointGroupWalk(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error, visitor pdfgo.Visitor) (bool, error) {
-	nodes, err := p.collectNodes(walk, false, false)
-	if err != nil {
-		return false, err
-	}
-	if len(nodes) == 0 {
-		return true, nil
-	}
-	space := p.compositeSpace
-	if space == nil {
-		space = &pdfgo.ColorSpace{Model: "DeviceRGB"}
-	}
-	if !space.SRGBEquivalent() {
-		return false, nil
-	}
-	for i := range nodes {
-		ok, err := p.canPushAlphaIntoNode(&nodes[i], space)
-		if err != nil || !ok {
-			return false, err
-		}
-	}
-	if len(nodes) > 1 {
-		boundsCalc := pdfCompositor{importer: p, cache: p.compositingCache()}
-		boxes := make([]Box, len(nodes))
-		for i := range nodes {
-			if nodes[i].group != nil {
-				boxes[i], err = boundsCalc.groupBounds(nodes[i])
-			} else {
-				boxes[i], err = boundsCalc.markBounds(nodes[i])
-			}
-			if err != nil {
-				return false, err
-			}
-		}
-		if !pdfBoxesDisjoint(boxes, 2*(25.4/p.rasterDPI)) {
-			return false, nil
-		}
-	}
-	scaled := make([]pdfCompositeNode, len(nodes))
-	for i := range nodes {
-		scaled[i] = scaleCompositeNodeAlpha(nodes[i], mark.Alpha)
-	}
-	if err := p.emitDirectNodes(scaled, visitor); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // pdfSameGroupPaint 零分配比较两个纯色画刷是否等价，仅在双侧均含独立专色结构时回退深度比较
@@ -873,6 +687,206 @@ func pdfEncodeGeometryPathsOFD(paths []GeometryPath, offsetX, offsetY float64) (
 		}
 	}
 	return string(buf), nil
+}
+
+// clonePDFImageIDs 复制图像资源索引映射及其值切片，防止局部导入器污染父级切片
+// 入参: source 源图像索引表
+// 返回: map[pdfImageKey][]pdfImageResource 独立浅拷贝映射
+func clonePDFImageIDs(source map[pdfImageKey][]pdfImageResource) map[pdfImageKey][]pdfImageResource {
+	if len(source) == 0 {
+		return nil
+	}
+	cloned := make(map[pdfImageKey][]pdfImageResource, len(source))
+	for k, v := range source {
+		cloned[k] = slices.Clone(v)
+	}
+	return cloned
+}
+
+// add 将新的覆盖形状列表加入索引
+// 入参: shapes 新增的覆盖形状
+func (idx *pdfShapeIndex) add(shapes []pdfGroupShape) {
+	for _, shape := range shapes {
+		if len(shape.path) == 0 {
+			continue
+		}
+		idx.bounds = geometryBoxUnion(idx.bounds, shape.box, len(idx.shapes) != 0)
+		idx.shapes = append(idx.shapes, shape)
+		idx.dirty = true
+	}
+}
+
+// query 遍历与指定包围盒在容差内重叠的所有覆盖形状
+// 入参: box 查询包围盒, visit 命中回调，返回false时提前终止
+// 返回: error 回调错误
+func (idx *pdfShapeIndex) query(box Box, visit func(pdfGroupShape) (bool, error)) error {
+	if len(idx.shapes) == 0 || !geometryBoxesOverlap(box, idx.bounds, geometryOverlapEpsilon) {
+		return nil
+	}
+	if idx.dirty {
+		slices.SortFunc(idx.shapes, func(a, b pdfGroupShape) int {
+			if c := cmp.Compare(a.box.X, b.box.X); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.box.Y, b.box.Y)
+		})
+		if cap(idx.prefixMaxX) < len(idx.shapes) {
+			idx.prefixMaxX = make([]float64, len(idx.shapes))
+		} else {
+			idx.prefixMaxX = idx.prefixMaxX[:len(idx.shapes)]
+		}
+		maxX := math.Inf(-1)
+		for i, shape := range idx.shapes {
+			right := shape.box.X + shape.box.W
+			if right > maxX {
+				maxX = right
+			}
+			idx.prefixMaxX[i] = maxX
+		}
+		idx.dirty = false
+	}
+	limitX := box.X + box.W + geometryOverlapEpsilon
+	end := sort.Search(len(idx.shapes), func(i int) bool {
+		return idx.shapes[i].box.X > limitX
+	})
+	minX := box.X - geometryOverlapEpsilon
+	for i := end - 1; i >= 0; i-- {
+		if idx.prefixMaxX[i] < minX {
+			break
+		}
+		shape := idx.shapes[i]
+		if !geometryBoxesOverlap(box, shape.box, geometryOverlapEpsilon) {
+			continue
+		}
+		cont, err := visit(shape)
+		if err != nil || !cont {
+			return err
+		}
+	}
+	return nil
+}
+
+// flatPath 将区域内所有形状拼接为单个非零填充路径
+// 返回: GeometryPath 合并路径
+func (r pdfPaintRegion) flatPath() GeometryPath {
+	if len(r.shapes) == 0 {
+		return nil
+	}
+	if len(r.shapes) == 1 {
+		return r.shapes[0].path
+	}
+	total := 0
+	for _, shape := range r.shapes {
+		total += len(shape.path)
+	}
+	out := make(GeometryPath, 0, total)
+	for _, shape := range r.shapes {
+		out = append(out, shape.path...)
+	}
+	return out
+}
+
+// group 将单色图元的透明组转换为互不重叠的填充区域，保留矢量与组不透明度
+// 入参: mark 组边界状态, walk 组内容访问函数, visitor 页面访问器
+// 返回: error 不支持的组内容或转换错误
+func (p *pdfImporter) group(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error, visitor pdfgo.Visitor) error {
+	if mark.Knockout {
+		return &pdfgo.UnsupportedError{Feature: "knockout group outside page compositing"}
+	}
+	if mark.BlendMode != "" && mark.BlendMode != "Normal" && mark.BlendMode != "Compatible" {
+		return &pdfgo.UnsupportedError{Feature: "group blend mode " + string(mark.BlendMode)}
+	}
+	if mark.ColorSpace != nil && !mark.ColorSpace.SRGBEquivalent() {
+		if mark.Alpha != 1 || mark.SoftMask != nil {
+			return &pdfgo.UnsupportedError{Feature: "non-sRGB group color space"}
+		}
+		if err := walk(pdfOpaqueVisitor(visitor)); err != nil {
+			return err
+		}
+	}
+	if mark.SoftMask != nil {
+		clip, err := p.maskClip(mark.SoftMask)
+		if err != nil {
+			if p.rasterMaskAllowed(err) {
+				return p.rasterGroup(mark, walk)
+			}
+			return err
+		}
+		original := walk
+		walk = func(v pdfgo.Visitor) error {
+			return original(pdfClippedVisitor(v, clip))
+		}
+	}
+	if mark.Alpha == 1 {
+		return walk(visitor)
+	}
+	err := p.groupPaths(mark, walk, visitor)
+	if errors.Is(err, errPDFGroupRaster) {
+		if mark.Isolated && !mark.Knockout && !mark.AlphaIsShape && codecpdf.NormalBlend(mark.BlendMode) && (mark.ColorSpace == nil || mark.ColorSpace.SRGBEquivalent()) {
+			handled, dErr := p.tryDirectDisjointGroupWalk(mark, walk, visitor)
+			if dErr != nil {
+				return dErr
+			}
+			if handled {
+				return nil
+			}
+		}
+		if p.warning != nil {
+			return p.rasterGroup(mark, walk)
+		}
+	}
+	return err
+}
+
+// tryDirectDisjointGroupWalk 对已解除软蒙版的隔离半透明组检测子节点不相交并直接乘入不透明度输出原生对象
+// 入参: mark 组状态, walk 组内容访问函数, visitor 目标访问器
+// 返回: bool 是否已完成矢量直通输出, error 转换或几何错误
+func (p *pdfImporter) tryDirectDisjointGroupWalk(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error, visitor pdfgo.Visitor) (bool, error) {
+	nodes, err := p.collectNodes(walk, false, false)
+	if err != nil {
+		return false, err
+	}
+	if len(nodes) == 0 {
+		return true, nil
+	}
+	space := p.compositeSpace
+	if space == nil {
+		space = &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	}
+	if !space.SRGBEquivalent() {
+		return false, nil
+	}
+	for i := range nodes {
+		ok, err := p.canPushAlphaIntoNode(&nodes[i], space)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	if len(nodes) > 1 {
+		boundsCalc := pdfCompositor{importer: p, cache: p.compositingCache()}
+		boxes := make([]Box, len(nodes))
+		for i := range nodes {
+			if nodes[i].group != nil {
+				boxes[i], err = boundsCalc.groupBounds(nodes[i])
+			} else {
+				boxes[i], err = boundsCalc.markBounds(nodes[i])
+			}
+			if err != nil {
+				return false, err
+			}
+		}
+		if !pdfBoxesDisjoint(boxes, 2*(25.4/p.rasterDPI)) {
+			return false, nil
+		}
+	}
+	scaled := make([]pdfCompositeNode, len(nodes))
+	for i := range nodes {
+		scaled[i] = scaleCompositeNodeAlpha(nodes[i], mark.Alpha)
+	}
+	if err := p.emitDirectNodes(scaled, visitor); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // groupPaths 将正常混合的透明路径组分解为标准矢量区域
@@ -1221,20 +1235,6 @@ func (p *pdfImporter) renderGroup(build func(*pdfImporter) error, viewport *Box)
 	}
 	img, err := p.renderGroupScene(scene, box)
 	return img, box, err
-}
-
-// clonePDFImageIDs 复制图像资源索引映射及其值切片，防止局部导入器污染父级切片
-// 入参: source 源图像索引表
-// 返回: map[pdfImageKey][]pdfImageResource 独立浅拷贝映射
-func clonePDFImageIDs(source map[pdfImageKey][]pdfImageResource) map[pdfImageKey][]pdfImageResource {
-	if len(source) == 0 {
-		return nil
-	}
-	cloned := make(map[pdfImageKey][]pdfImageResource, len(source))
-	for k, v := range source {
-		cloned[k] = slices.Clone(v)
-	}
-	return cloned
 }
 
 // syncReferencedResources 按需从父级编辑器零拷贝同步局部对象实际引用的外部资源及其传递依赖
@@ -1753,12 +1753,13 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 		}
 	}
 	if len(encoded) == 0 {
+		stats := pdfInspectImage(img)
 		var data bytes.Buffer
-		if err := encodePDFPNGLevelContext(p.ctx, &data, img, pdfImageOpaque(img), max(1, p.imageWorkers), p.pngCompressionLevel()); err != nil {
+		if err := encodePDFPNGInspectContext(p.ctx, &data, img, stats, max(1, p.imageWorkers), p.pngCompressionLevel(), p.fastPreview); err != nil {
 			return err
 		}
 		encoded = data.Bytes()
-		prepared = !pdfImageIsBinary(img)
+		prepared = !stats.binary
 	}
 	if err := p.ctx.Err(); err != nil {
 		return err

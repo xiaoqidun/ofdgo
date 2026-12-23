@@ -660,7 +660,7 @@ func (r *Renderer) SetSVGPathMerge(options SVGPathMergeOptions) {
 	}
 }
 
-// SetOutputPassword 设置支持加密导出格式的输出口令，传空切片清除口令
+// SetOutputPassword 设置PDF/DOCX/XLSX/PPTX加密导出格式的输出口令，传空切片清除口令
 // 入参: password 导出加密口令字节切片
 func (r *Renderer) SetOutputPassword(password []byte) {
 	if r == nil {

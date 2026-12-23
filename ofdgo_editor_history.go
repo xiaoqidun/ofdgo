@@ -20,13 +20,23 @@ import (
 	"image"
 	"maps"
 	"path"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"weak"
+)
+
+// 分块Copy-On-Write页面持久化数组位宽与块大小常量，二级目录覆盖2048页/分支
+const (
+	editorPageLeafBits    = 5
+	editorPageLeafSize    = 1 << editorPageLeafBits
+	editorPageLeafMask    = editorPageLeafSize - 1
+	editorPageBranchBits  = 6
+	editorPageBranchSize  = 1 << editorPageBranchBits
+	editorPageBranchMask  = editorPageBranchSize - 1
+	editorPageSubtreeBits = editorPageLeafBits + editorPageBranchBits
 )
 
 // editorPageRefMu与editorPageRefTable维护各编辑器实例弱引用键到按页资源引用增量缓存的全局映射
@@ -57,6 +67,7 @@ type editorChange struct {
 	consumedFonts  []string
 	afterRefs      []string
 	pruneResources func(map[string]bool)
+	release        func()
 }
 
 // editorOriginChange 记录单次按页增量事务中发生变动的单个对象原文映射
@@ -76,6 +87,24 @@ type editorTailResources struct {
 	fontRegistration editorFontRegistration
 	fontBackend      FontResourceBackend
 	maxID            uint64
+}
+
+// editorPageLeaf 保存32页分块写时复制叶节点，data为nil表示与活跃pages共享尚未冻结
+type editorPageLeaf struct {
+	data []PageContent
+	refs int32
+}
+
+// editorPageBranch 保存64个叶块指针的二级目录节点，单分支覆盖2048页
+type editorPageBranch struct {
+	leaves [editorPageBranchSize]*editorPageLeaf
+	refs   int32
+}
+
+// editorPageCOW 是两级分块Copy-On-Write持久化页面数组，10万页快照仅拷贝49个分支指针
+type editorPageCOW struct {
+	branches []*editorPageBranch
+	count    int
 }
 
 // editorPageRefTracker 维护单个编辑器的按页资源引用增量缓存与总计数表
@@ -169,7 +198,7 @@ func sameEditorSourceMeta(a, b *editorSource) bool {
 	if (a.pages == nil) != (b.pages == nil) || len(a.pages) != len(b.pages) {
 		return false
 	}
-	if !reflect.DeepEqual(a.info, b.info) || !maps.Equal(a.annotationPages, b.annotationPages) || !maps.Equal(a.retiredAttachments, b.retiredAttachments) || !maps.Equal(a.removedAttachments, b.removedAttachments) {
+	if !docInfoEqual(a.info, b.info) || !maps.Equal(a.annotationPages, b.annotationPages) || !maps.Equal(a.retiredAttachments, b.retiredAttachments) || !maps.Equal(a.removedAttachments, b.removedAttachments) {
 		return false
 	}
 	if len(a.annotationStates) != len(b.annotationStates) || len(a.templateStates) != len(b.templateStates) || len(a.structureObjects) != len(b.structureObjects) || len(a.structureStarts) != len(b.structureStarts) {
@@ -277,6 +306,7 @@ func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	source.appendOnlyFiles = maps.Clone(src.appendOnlyFiles)
 	if clonePages {
 		source.pages = maps.Clone(src.pages)
+		source.loadedPages = maps.Clone(src.loadedPages)
 		source.origins = maps.Clone(src.origins)
 		source.objectPage = maps.Clone(src.objectPage)
 	}
@@ -433,6 +463,88 @@ func sameEditorSourceFonts(a, b *editorSource) bool {
 	return true
 }
 
+// collectExistingResources 收集资源切片中已有的规范化标识及带数据资源的规范化包路径
+// 入参: resources 资源切片
+// 返回: map[string]bool 已有资源标识集合, map[string]bool 已有未落盘资源路径集合
+func collectExistingResources(resources []editorResource) (map[string]bool, map[string]bool) {
+	existing := make(map[string]bool, len(resources))
+	existingFiles := make(map[string]bool)
+	for _, resource := range resources {
+		if key := editorResourceID(resource.id()); key != "" {
+			existing[key] = true
+		}
+		recordExistingResourceFile(existingFiles, resource)
+	}
+	return existing, existingFiles
+}
+
+// recordExistingResourceFile 记录带实际数据的未落盘资源对应的规范化包内路径
+// 入参: existingFiles 已有文件路径集合, resource 会话资源
+func recordExistingResourceFile(existingFiles map[string]bool, resource editorResource) {
+	if len(resource.data) == 0 || resource.name == "" {
+		return
+	}
+	if name := cleanPackagePath(resource.name); name != "" && name != "." {
+		existingFiles[name] = true
+	}
+}
+
+// removeEditorPageRefTracker 在编辑器实例被垃圾回收时移除其按页资源引用增量缓存
+// 入参: wp 目标编辑器弱引用键
+func removeEditorPageRefTracker(wp weak.Pointer[Editor]) {
+	editorPageRefMu.Lock()
+	delete(editorPageRefTable, wp)
+	editorPageRefMu.Unlock()
+}
+
+// pruneEditorStateResources 从文档或历史状态中彻底摘除已确认死亡的内部大二进制资源及关联缓存
+// 入参: state 目标编辑状态指针, dead 规范化死亡资源标识集合
+func pruneEditorStateResources(state *Editor, dead map[string]bool) {
+	if len(dead) == 0 || len(state.resources) == 0 {
+		return
+	}
+	kept := make([]editorResource, 0, len(state.resources))
+	removedAny := false
+	removedFont := false
+	for _, res := range state.resources {
+		key := editorResourceID(res.id())
+		if key != "" && dead[key] {
+			removedAny = true
+			if res.font != nil {
+				removedFont = true
+			}
+			rawID := res.id()
+			delete(state.images, rawID)
+			delete(state.fonts, rawID)
+			delete(state.pendingFonts, rawID)
+			delete(state.fontMetrics, rawID)
+			if rawID != key {
+				delete(state.images, key)
+				delete(state.fonts, key)
+				delete(state.pendingFonts, key)
+				delete(state.fontMetrics, key)
+			}
+			continue
+		}
+		kept = append(kept, res)
+	}
+	if !removedAny {
+		return
+	}
+	state.resources = kept
+	if removedFont {
+		state.fontRenderer = nil
+	}
+	for k, id := range state.resourceID {
+		if dead[editorResourceID(id)] {
+			delete(state.resourceID, k)
+		}
+	}
+	if state.fontRegistration.id != "" && dead[editorResourceID(state.fontRegistration.id)] {
+		state.fontRegistration = editorFontRegistration{}
+	}
+}
+
 // Changes 获取最近一次有效修改的独立刷新范围
 // 返回: EditorChanges 变化范围；未发生修改时为空
 func (e *Editor) Changes() EditorChanges {
@@ -450,10 +562,15 @@ func (e *Editor) Changes() EditorChanges {
 // 入参: edit 批量修改回调
 // 返回: error 修改错误
 func (e *Editor) Transaction(edit func(*Editor) error) error {
+	e.ensurePageCOW()
 	before := *e
 	before.Info = cloneEditorData(e.Info)
+	before.pages = nil
+	before.pageCOW = e.pageCOW.clone()
 	beforeHold := before.encHold
-	next := e.transactionSnapshotSharedSource()
+	next := e.transactionStateSharedSource()
+	next.pages = e.pages
+	next.pageCOW = e.pageCOW
 	next.encHold = beforeHold.clone()
 	next.history, next.historyIndex, next.historyLimit = nil, 0, 0
 	pending := &EditorChanges{}
@@ -465,7 +582,13 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	defer func() {
 		if !committed {
 			txHold := e.encHold
+			e.restorePagesFromCOW(before.pageCOW)
+			livePages, liveCOW := e.pages, e.pageCOW
+			before.pageCOW.release()
+			before.pageCOW = editorPageCOW{}
 			*e = before
+			e.pages = livePages
+			e.pageCOW = liveCOW
 			e.rollbackLoadedSourcePages()
 			if txHold != beforeHold {
 				txHold.release()
@@ -522,16 +645,19 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	if changed {
 		e.serial, e.revision = before.serial, before.revision
 		e.recordTransactionConsumed(before, changes, pendingConsumed)
-	} else if changes.FontsChanged || changes.FontsOverwritten {
-		if before.transactionChanges != nil {
-			before.transactionChanges.FontsChanged = true
-			if changes.FontsOverwritten {
-				before.transactionChanges.FontsOverwritten = true
+	} else {
+		before.pageCOW.release()
+		if changes.FontsChanged || changes.FontsOverwritten {
+			if before.transactionChanges != nil {
+				before.transactionChanges.FontsChanged = true
+				if changes.FontsOverwritten {
+					before.transactionChanges.FontsOverwritten = true
+				}
 			}
-		}
-		e.changes.FontsChanged = true
-		if changes.FontsOverwritten {
-			e.changes.FontsOverwritten = true
+			e.changes.FontsChanged = true
+			if changes.FontsOverwritten {
+				e.changes.FontsOverwritten = true
+			}
 		}
 	}
 	committed = true
@@ -549,6 +675,9 @@ func (e *Editor) SetHistoryLimit(limit int) {
 		dropped = append(dropped, e.historyBaseRefs...)
 		for i := range e.history {
 			dropped = append(dropped, e.history[i].afterRefs...)
+			if e.history[i].release != nil {
+				e.history[i].release()
+			}
 		}
 		e.history = nil
 		e.historyIndex = 0
@@ -570,9 +699,17 @@ func (e *Editor) SetHistoryLimit(limit int) {
 				dropped = append(dropped, e.history[i].afterRefs...)
 			}
 			e.historyBaseRefs = e.history[start-1].afterRefs
+			for i := 0; i < start; i++ {
+				if e.history[i].release != nil {
+					e.history[i].release()
+				}
+			}
 		}
 		for i := end; i < len(e.history); i++ {
 			dropped = append(dropped, e.history[i].afterRefs...)
+			if e.history[i].release != nil {
+				e.history[i].release()
+			}
 		}
 		e.history = slices.Clone(e.history[start:end])
 		e.historyIndex -= start
@@ -642,31 +779,6 @@ func (e *Editor) Revision() uint64 {
 	return e.revision
 }
 
-// merge 合并同一事务中的变化范围
-// 入参: change 待合并的变化
-func (c *EditorChanges) merge(change EditorChanges) {
-	if change.FontsChanged {
-		c.FontsChanged = true
-	}
-	if change.FontsOverwritten {
-		c.FontsChanged = true
-		c.FontsOverwritten = true
-	}
-	if c.All {
-		return
-	}
-	if change.All {
-		c.All = true
-		c.Pages = nil
-		return
-	}
-	for _, page := range change.Pages {
-		if !slices.Contains(c.Pages, page) {
-			c.Pages = append(c.Pages, page)
-		}
-	}
-}
-
 // transactionSnapshot 复制顶层容器，共享按替换方式更新的页面图层、图元和二进制资源
 // 返回: Editor 独立事务状态
 func (e *Editor) transactionSnapshot() Editor {
@@ -679,6 +791,7 @@ func (e *Editor) transactionSnapshot() Editor {
 // 返回: Editor 独立文档状态
 func (e *Editor) transactionState() Editor {
 	next := *e
+	next.pageCOW = editorPageCOW{}
 	next.Info = cloneEditorData(e.Info)
 	next.resources = slices.Clone(e.resources)
 	next.fonts, next.images, next.resourceID, next.promoted = maps.Clone(e.fonts), maps.Clone(e.images), maps.Clone(e.resourceID), maps.Clone(e.promoted)
@@ -713,6 +826,7 @@ func (e *Editor) transactionSnapshotSharedSource() Editor {
 // 返回: Editor 共享原始页面缓存的事务状态
 func (e *Editor) transactionStateSharedSource() Editor {
 	next := *e
+	next.pageCOW = editorPageCOW{}
 	next.Info = cloneEditorData(e.Info)
 	next.resources = slices.Clone(e.resources)
 	next.fonts, next.images, next.resourceID, next.promoted = maps.Clone(e.fonts), maps.Clone(e.images), maps.Clone(e.resourceID), maps.Clone(e.promoted)
@@ -737,6 +851,16 @@ func (e *Editor) transactionStateSharedSource() Editor {
 // restoreTransaction 恢复文档状态，保留历史和配置，仅在同一资源视图内共享缓存
 // 入参: state 文档状态
 func (e *Editor) restoreTransaction(state Editor) {
+	if state.pages == nil && (state.pageCOW.count > 0 || len(state.pageCOW.branches) > 0) {
+		e.restorePagesFromCOW(state.pageCOW)
+		livePages, liveCOW := e.pages, e.pageCOW
+		next := state.transactionStateSharedSource()
+		next.pages = livePages
+		next.pageCOW = liveCOW
+		e.restoreTransactionState(next)
+		return
+	}
+	e.cowFreezeAll()
 	state = state.transactionSnapshotSharedSource()
 	e.restoreTransactionState(state)
 }
@@ -772,6 +896,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 			id := state.pages[i].ID
 			if ps.readySeq[id] > state.pendingMatSeq {
 				if initPage, ok := ps.initialPages[id]; ok {
+					state.cowPreparePage(i)
 					state.pages[i] = copyEditorPage(initPage)
 				}
 			}
@@ -874,32 +999,6 @@ func (e *Editor) editorResourceFilePath(loc string) string {
 		return ""
 	}
 	return clean
-}
-
-// collectExistingResources 收集资源切片中已有的规范化标识及带数据资源的规范化包路径
-// 入参: resources 资源切片
-// 返回: map[string]bool 已有资源标识集合, map[string]bool 已有未落盘资源路径集合
-func collectExistingResources(resources []editorResource) (map[string]bool, map[string]bool) {
-	existing := make(map[string]bool, len(resources))
-	existingFiles := make(map[string]bool)
-	for _, resource := range resources {
-		if key := editorResourceID(resource.id()); key != "" {
-			existing[key] = true
-		}
-		recordExistingResourceFile(existingFiles, resource)
-	}
-	return existing, existingFiles
-}
-
-// recordExistingResourceFile 记录带实际数据的未落盘资源对应的规范化包内路径
-// 入参: existingFiles 已有文件路径集合, resource 会话资源
-func recordExistingResourceFile(existingFiles map[string]bool, resource editorResource) {
-	if len(resource.data) == 0 || resource.name == "" {
-		return
-	}
-	if name := cleanPackagePath(resource.name); name != "" && name != "." {
-		existingFiles[name] = true
-	}
 }
 
 // hasRetainedResourceFile 判断资源路径是否指向目标快照中已保留的未落盘文件或源包文件
@@ -1378,7 +1477,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			indexes := slices.Clone(scope.Pages)
 			beforePages, afterPages := make([]PageContent, len(indexes)), make([]PageContent, len(indexes))
 			for i, index := range indexes {
-				page := before.pages[index]
+				page := before.cowPageAt(index, e.pages)
 				if isUnloadedSourcePage(page) && e.source != nil {
 					if src := e.source.pages[page.ID]; src != nil && src.original != nil {
 						page = editorSourceInitialPage(src)
@@ -1386,6 +1485,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 				}
 				beforePages[i], afterPages[i] = page, e.pages[index]
 			}
+			before.pageCOW.release()
 			beforeOrigins, afterOrigins := diffEditorOrigins(before.origins, e.origins)
 			beforeMatSeq, afterMatSeq := before.pendingMatSeq, e.pendingMatSeq
 			change.undo = func(e *Editor) {
@@ -1396,11 +1496,11 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			}
 			return
 		}
-		if !scope.All && len(scope.Pages) != 0 && len(before.pages) == len(e.pages) && e.sameDocument(&before) {
+		if !scope.All && len(scope.Pages) != 0 && before.cowLen() == len(e.pages) && e.sameDocument(&before) {
 			indexes := slices.Clone(scope.Pages)
 			beforePages, afterPages := make([]PageContent, len(indexes)), make([]PageContent, len(indexes))
 			for i, index := range indexes {
-				page := before.pages[index]
+				page := before.cowPageAt(index, e.pages)
 				if isUnloadedSourcePage(page) && e.source != nil {
 					if src := e.source.pages[page.ID]; src != nil && src.original != nil {
 						page = editorSourceInitialPage(src)
@@ -1408,6 +1508,8 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 				}
 				beforePages[i], afterPages[i] = page, e.pages[index]
 			}
+			before.pageCOW.release()
+			before.pageCOW = editorPageCOW{}
 			after := e.transactionStateSharedSource()
 			before.pages, after.pages, before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil, nil, nil
 			before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
@@ -1426,7 +1528,10 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			}
 			return
 		}
-		after := e.transactionSnapshotSharedSource()
+		e.ensurePageCOW()
+		after := e.transactionStateSharedSource()
+		after.pages = nil
+		after.pageCOW = e.pageCOW.clone()
 		before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil
 		before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
 		beforeState, afterState := &before, &after
@@ -1442,17 +1547,28 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			pruneEditorStateResources(beforeState, dead)
 			pruneEditorStateResources(afterState, dead)
 		}
+		change.release = func() {
+			beforeState.pageCOW.release()
+			beforeState.pageCOW = editorPageCOW{}
+			afterState.pageCOW.release()
+			afterState.pageCOW = editorPageCOW{}
+		}
+		return
 	}
+	before.pageCOW.release()
 }
 
 // restorePageTransaction 仅替换事务涉及的页面，复用当前独占页面表与共享原始页面缓存
 // 入参: state 文档状态, indexes 受影响页码, pages 对应页面快照
 func (e *Editor) restorePageTransaction(state Editor, indexes []int, pages []PageContent) {
-	state = state.transactionStateSharedSource()
-	state.pages = e.pages
 	for i, index := range indexes {
-		state.pages[index] = pages[i]
+		e.cowPreparePage(index)
+		e.pages[index] = pages[i]
 	}
+	livePages, liveCOW := e.pages, e.pageCOW
+	state = state.transactionStateSharedSource()
+	state.pages = livePages
+	state.pageCOW = liveCOW
 	e.restoreTransactionState(state)
 }
 
@@ -1460,15 +1576,15 @@ func (e *Editor) restorePageTransaction(state Editor, indexes []int, pages []Pag
 // 入参: before 修改前的文档状态, scope 事务影响范围
 // 返回: bool 是否允许记录按页增量快照
 func (e *Editor) canRecordPageDelta(before *Editor, scope EditorChanges) bool {
-	if scope.All || len(scope.Pages) == 0 || len(before.pages) != len(e.pages) || !e.sameFontCacheView(before) {
+	if scope.All || len(scope.Pages) == 0 || before.cowLen() != len(e.pages) || !e.sameFontCacheView(before) {
 		return false
 	}
 	for _, index := range scope.Pages {
-		if index < 0 || index >= len(e.pages) || before.pages[index].ID != e.pages[index].ID {
+		if index < 0 || index >= len(e.pages) || before.cowPageAt(index, e.pages).ID != e.pages[index].ID {
 			return false
 		}
 	}
-	if !sameEditorSourceMeta(before.source, e.source) || !reflect.DeepEqual(before.Info, e.Info) {
+	if !sameEditorSourceMeta(before.source, e.source) || !docInfoEqual(before.Info, e.Info) {
 		return false
 	}
 	if !maps.Equal(before.removedPages, e.removedPages) || !sameStructureRemaps(before.structureRemaps, e.structureRemaps) {
@@ -1498,6 +1614,7 @@ func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []ed
 				page = editorSourceInitialPage(src)
 			}
 		}
+		e.cowPreparePage(index)
 		e.pages[index] = page
 	}
 	if ps != nil {
@@ -1519,26 +1636,38 @@ func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []ed
 
 // rollbackLoadedSourcePages 回滚失败事务期间惰性加载进共享缓存的原始页面与对象映射
 func (e *Editor) rollbackLoadedSourcePages() {
-	if e.source == nil || len(e.source.pages) == 0 {
+	if e.source == nil || len(e.source.loadedPages) == 0 {
 		return
 	}
-	for i := range e.pages {
-		page := e.pages[i]
-		if !isUnloadedSourcePage(page) {
+	for pageID, hintIdx := range e.source.loadedPages {
+		idx := -1
+		if hintIdx >= 0 && hintIdx < len(e.pages) && e.pages[hintIdx].ID == pageID {
+			idx = hintIdx
+		} else {
+			for i := range e.pages {
+				if e.pages[i].ID == pageID {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 || !isUnloadedSourcePage(e.pages[idx]) {
 			continue
 		}
-		src := e.source.pages[page.ID]
+		src := e.source.pages[pageID]
 		if src == nil || src.original == nil {
+			delete(e.source.loadedPages, pageID)
 			continue
 		}
-		e.source.pages[page.ID] = &editorSourcePage{ref: src.ref}
+		e.source.pages[pageID] = &editorSourcePage{ref: src.ref}
+		delete(e.source.loadedPages, pageID)
 		for id := range src.nodes {
 			if cur := e.source.origins[id]; cur != nil && cur.page == src {
 				delete(e.source.origins, id)
 			}
 		}
 		for id, mappedPageID := range e.source.objectPage {
-			if mappedPageID == page.ID {
+			if mappedPageID == pageID {
 				delete(e.source.objectPage, id)
 			}
 		}
@@ -1547,16 +1676,28 @@ func (e *Editor) rollbackLoadedSourcePages() {
 
 // syncLoadedSourcePages 将恢复快照中的未加载空壳页与已加载的共享原始页面缓存对齐
 func (e *Editor) syncLoadedSourcePages() {
-	if e.source == nil || len(e.source.pages) == 0 {
+	if e.source == nil || len(e.source.loadedPages) == 0 {
 		return
 	}
-	for i := range e.pages {
-		page := e.pages[i]
-		if !isUnloadedSourcePage(page) {
+	for pageID, hintIdx := range e.source.loadedPages {
+		src := e.source.pages[pageID]
+		if src == nil || src.original == nil {
 			continue
 		}
-		if src := e.source.pages[page.ID]; src != nil && src.original != nil {
-			e.pages[i] = editorSourceInitialPage(src)
+		idx := -1
+		if hintIdx >= 0 && hintIdx < len(e.pages) && e.pages[hintIdx].ID == pageID {
+			idx = hintIdx
+		} else {
+			for i := range e.pages {
+				if e.pages[i].ID == pageID {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx >= 0 && isUnloadedSourcePage(e.pages[idx]) {
+			e.cowPreparePage(idx)
+			e.pages[idx] = editorSourceInitialPage(src)
 		}
 	}
 }
@@ -1596,25 +1737,27 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 		}
 		return !slices.Equal(bp.PageRes, ep.PageRes) || !slices.Equal(bp.pageResources, ep.pageResources)
 	}
+	beforeLen := before.cowLen()
 	if !scope.All {
-		if len(before.pages) != len(e.pages) {
+		if beforeLen != len(e.pages) {
 			return true, true
 		}
 		for _, index := range scope.Pages {
-			if index < 0 || index >= len(e.pages) || checkPageRes(before.pages[index], e.pages[index]) {
+			if index < 0 || index >= len(e.pages) || checkPageRes(before.cowPageAt(index, e.pages), e.pages[index]) {
 				return true, true
 			}
 		}
 		return changed, false
 	}
-	if len(before.pages) == len(e.pages) {
+	if beforeLen == len(e.pages) {
 		sameOrder := true
 		for i := range e.pages {
-			if before.pages[i].ID != e.pages[i].ID {
+			bp := before.cowPageAt(i, e.pages)
+			if bp.ID != e.pages[i].ID {
 				sameOrder = false
 				break
 			}
-			if checkPageRes(before.pages[i], e.pages[i]) {
+			if checkPageRes(bp, e.pages[i]) {
 				return true, true
 			}
 		}
@@ -1626,11 +1769,12 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 	for _, p := range e.pages {
 		afterByID[p.ID] = p
 	}
-	beforeByID := make(map[string]PageContent, len(before.pages))
-	for i, p := range before.pages {
+	beforeByID := make(map[string]PageContent, beforeLen)
+	for i := range beforeLen {
+		p := before.cowPageAt(i, e.pages)
 		beforeByID[p.ID] = p
 		if np, ok := afterByID[p.ID]; !ok {
-			if !before.pageNoLocalRes(i) {
+			if !before.pageContentNoLocalRes(p) {
 				return true, true
 			}
 		} else if checkPageRes(p, np) {
@@ -1867,6 +2011,9 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 	if e.historyIndex < len(e.history) {
 		for i := e.historyIndex; i < len(e.history); i++ {
 			dropped = append(dropped, e.history[i].afterRefs...)
+			if e.history[i].release != nil {
+				e.history[i].release()
+			}
 		}
 	}
 	clear(e.history[e.historyIndex:])
@@ -1874,6 +2021,9 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 	if len(e.history) == e.historyLimit {
 		dropped = append(dropped, e.historyBaseRefs...)
 		e.historyBaseRefs = e.history[0].afterRefs
+		if e.history[0].release != nil {
+			e.history[0].release()
+		}
 		copy(e.history, e.history[1:])
 		e.history[len(e.history)-1] = editorChange{}
 		e.history = e.history[:len(e.history)-1]
@@ -1885,14 +2035,6 @@ func (e *Editor) recordChangeScope(scope EditorChanges) *editorChange {
 		e.gcDroppedHistoryResources(dropped, change.afterRefs, true)
 	}
 	return &e.history[e.historyIndex-1]
-}
-
-// removeEditorPageRefTracker 在编辑器实例被垃圾回收时移除其按页资源引用增量缓存
-// 入参: wp 目标编辑器弱引用键
-func removeEditorPageRefTracker(wp weak.Pointer[Editor]) {
-	editorPageRefMu.Lock()
-	delete(editorPageRefTable, wp)
-	editorPageRefMu.Unlock()
 }
 
 // pageRefTracker 获取或按需创建当前编辑器的按页资源引用增量缓存
@@ -2297,60 +2439,409 @@ func (e *Editor) gcDroppedHistoryResources(dropped, currentRefs []string, hasCur
 	}
 }
 
-// pruneEditorStateResources 从文档或历史状态中彻底摘除已确认死亡的内部大二进制资源及关联缓存
-// 入参: state 目标编辑状态指针, dead 规范化死亡资源标识集合
-func pruneEditorStateResources(state *Editor, dead map[string]bool) {
-	if len(dead) == 0 || len(state.resources) == 0 {
-		return
-	}
-	kept := make([]editorResource, 0, len(state.resources))
-	removedAny := false
-	removedFont := false
-	for _, res := range state.resources {
-		key := editorResourceID(res.id())
-		if key != "" && dead[key] {
-			removedAny = true
-			if res.font != nil {
-				removedFont = true
-			}
-			rawID := res.id()
-			delete(state.images, rawID)
-			delete(state.fonts, rawID)
-			delete(state.pendingFonts, rawID)
-			delete(state.fontMetrics, rawID)
-			if rawID != key {
-				delete(state.images, key)
-				delete(state.fonts, key)
-				delete(state.pendingFonts, key)
-				delete(state.fontMetrics, key)
-			}
-			continue
-		}
-		kept = append(kept, res)
-	}
-	if !removedAny {
-		return
-	}
-	state.resources = kept
-	if removedFont {
-		state.fontRenderer = nil
-	}
-	for k, id := range state.resourceID {
-		if dead[editorResourceID(id)] {
-			delete(state.resourceID, k)
-		}
-	}
-	if state.fontRegistration.id != "" && dead[editorResourceID(state.fontRegistration.id)] {
-		state.fontRegistration = editorFontRegistration{}
-	}
-}
-
 // recordPageAddition 记录新增或复制的页面
 // 入参: index 页面索引
 func (e *Editor) recordPageAddition(index int) {
 	if change := e.recordChange(); change != nil {
 		page := copyEditorPage(e.pages[index])
-		change.undo = func(e *Editor) { e.pages = slices.Delete(e.pages, index, index+1) }
-		change.redo = func(e *Editor) { e.pages = slices.Insert(e.pages, index, copyEditorPage(page)) }
+		change.undo = func(e *Editor) {
+			e.cowFreezeFrom(index)
+			e.pages = slices.Delete(e.pages, index, index+1)
+			e.cowSyncFrom(index)
+		}
+		change.redo = func(e *Editor) {
+			e.cowFreezeFrom(index)
+			e.pages = slices.Insert(e.pages, index, copyEditorPage(page))
+			e.cowSyncFrom(index)
+		}
+	}
+}
+
+// ensurePageCOW 按当前pages长度惰性初始化两级分块COW目录，所有叶块初始为未冻结独占态
+func (e *Editor) ensurePageCOW() {
+	n := len(e.pages)
+	if n == 0 {
+		if len(e.pageCOW.branches) != 0 {
+			e.pageCOW.release()
+			e.pageCOW = editorPageCOW{}
+		}
+		return
+	}
+	if e.pageCOW.count == n && len(e.pageCOW.branches) > 0 {
+		return
+	}
+	if len(e.pageCOW.branches) > 0 {
+		e.pageCOW.release()
+	}
+	numLeaves := (n + editorPageLeafMask) >> editorPageLeafBits
+	numBranches := (numLeaves + editorPageBranchMask) >> editorPageBranchBits
+	leafSlab := make([]editorPageLeaf, numLeaves)
+	branchSlab := make([]editorPageBranch, numBranches)
+	branches := make([]*editorPageBranch, numBranches)
+	for bi := range numBranches {
+		b := &branchSlab[bi]
+		b.refs = 1
+		base := bi << editorPageBranchBits
+		limit := min(editorPageBranchSize, numLeaves-base)
+		for li := range limit {
+			l := &leafSlab[base+li]
+			l.refs = 1
+			b.leaves[li] = l
+		}
+		branches[bi] = b
+	}
+	e.pageCOW = editorPageCOW{branches: branches, count: n}
+}
+
+// cowLen 返回编辑器或COW快照记录的逻辑页面数量
+// 返回: int 页面数量
+func (e *Editor) cowLen() int {
+	if e.pages != nil {
+		return len(e.pages)
+	}
+	return e.pageCOW.count
+}
+
+// cowPageAt 按下标从快照或活跃页面数组中零拷贝读取指定页面
+// 入参: idx 零基页码, live 活跃编辑器页面数组
+// 返回: PageContent 页面内容
+func (e *Editor) cowPageAt(idx int, live []PageContent) PageContent {
+	if e.pages != nil {
+		return e.pages[idx]
+	}
+	bi := idx >> editorPageSubtreeBits
+	li := (idx >> editorPageLeafBits) & editorPageBranchMask
+	leaf := e.pageCOW.branches[bi].leaves[li]
+	if leaf.data != nil {
+		return leaf.data[idx&editorPageLeafMask]
+	}
+	return live[idx]
+}
+
+// cowPreparePage 在原地修改单页前隔离共享分块并按需冻结旧32页叶块，未共享时O(1)零分配返回
+// 入参: idx 待修改零基页码
+func (e *Editor) cowPreparePage(idx int) {
+	if idx < 0 || idx >= len(e.pages) || len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) {
+		return
+	}
+	bi := idx >> editorPageSubtreeBits
+	li := (idx >> editorPageLeafBits) & editorPageBranchMask
+	b := e.pageCOW.branches[bi]
+	if b.refs > 1 {
+		nb := &editorPageBranch{leaves: b.leaves, refs: 1}
+		for i := range editorPageBranchSize {
+			if leaf := nb.leaves[i]; leaf != nil {
+				leaf.refs++
+			}
+		}
+		b.refs--
+		e.pageCOW.branches[bi] = nb
+		b = nb
+	}
+	leaf := b.leaves[li]
+	if leaf.refs > 1 {
+		if leaf.data == nil {
+			start := (idx >> editorPageLeafBits) << editorPageLeafBits
+			end := min(start+editorPageLeafSize, len(e.pages))
+			leaf.data = slices.Clone(e.pages[start:end])
+		}
+		leaf.refs--
+		b.leaves[li] = &editorPageLeaf{refs: 1}
+	} else if leaf.data != nil {
+		leaf.data = nil
+	}
+}
+
+// cowPrepareAppend 在向pages末尾追加单页前按需冻结最后一个非满共享叶块
+func (e *Editor) cowPrepareAppend() {
+	n := len(e.pages)
+	if n == 0 || len(e.pageCOW.branches) == 0 || e.pageCOW.count != n {
+		return
+	}
+	if n&editorPageLeafMask != 0 {
+		e.cowPreparePage(n - 1)
+	}
+}
+
+// cowFinishAppend 在向pages末尾追加单页后增量扩展叶块与分支目录
+func (e *Editor) cowFinishAppend() {
+	if len(e.pageCOW.branches) == 0 {
+		return
+	}
+	newIdx := len(e.pages) - 1
+	if newIdx != e.pageCOW.count {
+		e.pageCOW.release()
+		e.pageCOW = editorPageCOW{}
+		return
+	}
+	e.pageCOW.count = len(e.pages)
+	if newIdx&editorPageLeafMask != 0 {
+		return
+	}
+	bi := newIdx >> editorPageSubtreeBits
+	li := (newIdx >> editorPageLeafBits) & editorPageBranchMask
+	if bi >= len(e.pageCOW.branches) {
+		nb := &editorPageBranch{refs: 1}
+		nb.leaves[0] = &editorPageLeaf{refs: 1}
+		e.pageCOW.branches = append(e.pageCOW.branches, nb)
+		return
+	}
+	b := e.pageCOW.branches[bi]
+	if b.refs > 1 {
+		nb := &editorPageBranch{leaves: b.leaves, refs: 1}
+		for i := range editorPageBranchSize {
+			if leaf := nb.leaves[i]; leaf != nil {
+				leaf.refs++
+			}
+		}
+		b.refs--
+		e.pageCOW.branches[bi] = nb
+		b = nb
+	}
+	b.leaves[li] = &editorPageLeaf{refs: 1}
+}
+
+// cowFreezeRange 在[lo, hi]区间页面原地重排前隔离并冻结区间内所有共享叶块
+// 入参: lo 起始页码, hi 结束页码(含)
+func (e *Editor) cowFreezeRange(lo, hi int) {
+	if len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) || lo > hi {
+		return
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi >= len(e.pages) {
+		hi = len(e.pages) - 1
+	}
+	firstLeaf := lo >> editorPageLeafBits
+	lastLeaf := hi >> editorPageLeafBits
+	for leafIdx := firstLeaf; leafIdx <= lastLeaf; leafIdx++ {
+		e.cowPreparePage(leafIdx << editorPageLeafBits)
+	}
+}
+
+// cowFreezeFrom 在从start起发生结构增删位移前冻结受影响后缀内所有共享叶块
+// 入参: start 受影响起始页码
+func (e *Editor) cowFreezeFrom(start int) {
+	if len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) {
+		return
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(e.pages) {
+		if len(e.pages) > 0 && len(e.pages)&editorPageLeafMask != 0 {
+			e.cowPreparePage(len(e.pages) - 1)
+		}
+		return
+	}
+	firstLeaf := start >> editorPageLeafBits
+	lastLeaf := (len(e.pages) - 1) >> editorPageLeafBits
+	for leafIdx := firstLeaf; leafIdx <= lastLeaf; leafIdx++ {
+		e.cowPreparePage(leafIdx << editorPageLeafBits)
+	}
+}
+
+// cowFreezeAll 在整表替换pages前冻结所有仍被外部快照引用的未冻结叶块
+func (e *Editor) cowFreezeAll() {
+	if len(e.pageCOW.branches) == 0 || e.pageCOW.count != len(e.pages) {
+		return
+	}
+	for bi, b := range e.pageCOW.branches {
+		bShared := b.refs > 1
+		base := bi << editorPageSubtreeBits
+		for li, leaf := range b.leaves {
+			if leaf == nil {
+				break
+			}
+			if leaf.data == nil && (bShared || leaf.refs > 1) {
+				start := base + (li << editorPageLeafBits)
+				end := min(start+editorPageLeafSize, len(e.pages))
+				if start < end {
+					leaf.data = slices.Clone(e.pages[start:end])
+				}
+			}
+		}
+	}
+}
+
+// cowSyncFrom 在结构增删完成后将[start, len(e.pages))对应叶块重建为新独占状态，保留前缀共享块
+// 入参: start 发生结构变化的起始页码
+func (e *Editor) cowSyncFrom(start int) {
+	if len(e.pageCOW.branches) == 0 {
+		return
+	}
+	n := len(e.pages)
+	if n == 0 {
+		e.pageCOW.release()
+		e.pageCOW = editorPageCOW{}
+		return
+	}
+	if start < 0 {
+		start = 0
+	}
+	firstLeaf := start >> editorPageLeafBits
+	numLeaves := (n + editorPageLeafMask) >> editorPageLeafBits
+	numBranches := (numLeaves + editorPageBranchMask) >> editorPageBranchBits
+	for bi := numBranches; bi < len(e.pageCOW.branches); bi++ {
+		b := e.pageCOW.branches[bi]
+		b.refs--
+		if b.refs == 0 {
+			for i := range editorPageBranchSize {
+				if leaf := b.leaves[i]; leaf != nil {
+					leaf.refs--
+				}
+			}
+		}
+	}
+	if numBranches < len(e.pageCOW.branches) {
+		e.pageCOW.branches = e.pageCOW.branches[:numBranches]
+	} else if numBranches > len(e.pageCOW.branches) {
+		oldLen := len(e.pageCOW.branches)
+		e.pageCOW.branches = slices.Grow(e.pageCOW.branches, numBranches-oldLen)[:numBranches]
+		for bi := oldLen; bi < numBranches; bi++ {
+			e.pageCOW.branches[bi] = &editorPageBranch{refs: 1}
+		}
+	}
+	firstBranch := firstLeaf >> editorPageBranchBits
+	for bi := firstBranch; bi < numBranches; bi++ {
+		b := e.pageCOW.branches[bi]
+		if b.refs > 1 {
+			nb := &editorPageBranch{leaves: b.leaves, refs: 1}
+			for i := range editorPageBranchSize {
+				if leaf := nb.leaves[i]; leaf != nil {
+					leaf.refs++
+				}
+			}
+			b.refs--
+			e.pageCOW.branches[bi] = nb
+			b = nb
+		}
+		liStart := 0
+		if bi == firstBranch {
+			liStart = firstLeaf & editorPageBranchMask
+		}
+		liEnd := min(editorPageBranchSize, numLeaves-(bi<<editorPageBranchBits))
+		for li := liStart; li < liEnd; li++ {
+			if old := b.leaves[li]; old != nil {
+				old.refs--
+			}
+			b.leaves[li] = &editorPageLeaf{refs: 1}
+		}
+		for li := liEnd; li < editorPageBranchSize; li++ {
+			if old := b.leaves[li]; old != nil {
+				old.refs--
+				b.leaves[li] = nil
+			}
+		}
+	}
+	e.pageCOW.count = n
+}
+
+// restorePagesFromCOW 按目标分块COW快照最小化差异回写活跃pages数组，相同指针分支与叶块直接跳过
+// 入参: target 目标分块COW快照
+func (e *Editor) restorePagesFromCOW(target editorPageCOW) {
+	if target.count == len(e.pages) && e.pageCOW.count == len(e.pages) && len(e.pageCOW.branches) == len(target.branches) {
+		for bi, dstB := range target.branches {
+			curB := e.pageCOW.branches[bi]
+			if curB == dstB {
+				continue
+			}
+			curShared := curB.refs > 1
+			base := bi << editorPageSubtreeBits
+			for li, dstLeaf := range dstB.leaves {
+				if dstLeaf == nil {
+					break
+				}
+				curLeaf := curB.leaves[li]
+				if curLeaf == dstLeaf {
+					continue
+				}
+				start := base + (li << editorPageLeafBits)
+				end := min(start+editorPageLeafSize, len(e.pages))
+				if curLeaf != nil && curLeaf.data == nil && (curShared || curLeaf.refs > 1) {
+					curLeaf.data = slices.Clone(e.pages[start:end])
+				}
+				if dstLeaf.data != nil {
+					copy(e.pages[start:end], dstLeaf.data)
+				}
+			}
+		}
+		e.pageCOW.release()
+		e.pageCOW = target.clone()
+		return
+	}
+	e.cowFreezeAll()
+	oldPages := e.pages
+	rebuilt := make([]PageContent, target.count)
+	for bi, dstB := range target.branches {
+		base := bi << editorPageSubtreeBits
+		for li, dstLeaf := range dstB.leaves {
+			if dstLeaf == nil {
+				break
+			}
+			start := base + (li << editorPageLeafBits)
+			end := min(start+editorPageLeafSize, target.count)
+			if dstLeaf.data != nil {
+				copy(rebuilt[start:end], dstLeaf.data)
+			} else if end <= len(oldPages) {
+				copy(rebuilt[start:end], oldPages[start:end])
+			}
+		}
+	}
+	e.pageCOW.release()
+	e.pages = rebuilt
+	e.pageCOW = target.clone()
+}
+
+// merge 合并同一事务中的变化范围
+// 入参: change 待合并的变化
+func (c *EditorChanges) merge(change EditorChanges) {
+	if change.FontsChanged {
+		c.FontsChanged = true
+	}
+	if change.FontsOverwritten {
+		c.FontsChanged = true
+		c.FontsOverwritten = true
+	}
+	if c.All {
+		return
+	}
+	if change.All {
+		c.All = true
+		c.Pages = nil
+		return
+	}
+	for _, page := range change.Pages {
+		if !slices.Contains(c.Pages, page) {
+			c.Pages = append(c.Pages, page)
+		}
+	}
+}
+
+// clone 浅拷贝分块COW一级分支指针目录并递增引用计数，10万页单次快照仅复制约392字节
+// 返回: editorPageCOW 共享分块快照
+func (c editorPageCOW) clone() editorPageCOW {
+	if len(c.branches) == 0 {
+		return editorPageCOW{count: c.count}
+	}
+	branches := slices.Clone(c.branches)
+	for _, b := range branches {
+		b.refs++
+	}
+	return editorPageCOW{branches: branches, count: c.count}
+}
+
+// release 递减分块COW快照持有的分支及归零分支下叶块的引用计数，促使未改块即时恢复独占态
+func (c editorPageCOW) release() {
+	for _, b := range c.branches {
+		b.refs--
+		if b.refs == 0 {
+			for i := range editorPageBranchSize {
+				if leaf := b.leaves[i]; leaf != nil {
+					leaf.refs--
+				}
+			}
+		}
 	}
 }

@@ -31,7 +31,6 @@ import (
 	"math"
 	"math/bits"
 	"os"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +77,7 @@ type Editor struct {
 	OnWriteProgress          func(stage string, completed, total int) error
 	Info                     DocInfo
 	pages                    []PageContent
+	pageCOW                  editorPageCOW
 	resources                []editorResource
 	runtime                  *Runtime
 	pdfDestinations          *pdfDestinations
@@ -681,6 +681,55 @@ func sameRenderBackends(left, right RenderBackends) bool {
 		sameBackend(left.XPS, right.XPS)
 }
 
+// cgTransformsSorted 判断字形映射列表是否已按CodePosition非递减排列
+// 入参: transforms 字形映射切片
+// 返回: bool 是否已有序
+func cgTransformsSorted(transforms []CGTransform) bool {
+	for i := 1; i < len(transforms); i++ {
+		if transforms[i].CodePosition < transforms[i-1].CodePosition {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlainEscapedOFDText 判断文本编码是否不含反斜线转义、换行及控制字符，可零分配直读与原样保留
+// 入参: value 文本编码内容
+// 返回: bool 是否可直接按UTF-8扫描且无需重新转义
+func isPlainEscapedOFDText(value string) bool {
+	for i := 0; i < len(value); {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			if b < ' ' || b == '\\' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(value[i:])
+		if r == '\ufffe' || r == '\uffff' {
+			return false
+		}
+		i += sz
+	}
+	return true
+}
+
+// editReason 提取编辑错误分类，未分类的校验错误作为对象数据异常
+// 入参: err 校验错误
+// 返回: EditReason 原因
+func editReason(err error) EditReason {
+	var missing *MissingGlyphError
+	if errors.As(err, &missing) {
+		return EditMissingGlyphs
+	}
+	var failure *EditError
+	if errors.As(err, &failure) {
+		return failure.Code
+	}
+	return EditInvalidObject
+}
+
 // Close 释放编辑器持有的临时快照缓存并清理敏感凭据状态，重复调用安全
 // 返回: error 关闭错误
 func (e *Editor) Close() error {
@@ -972,7 +1021,7 @@ func (e *Editor) PageCount() int {
 // SetInfo 更新文档元数据，独立保存输入并计入修订和撤销记录
 // 入参: info 完整元数据，未修改字段由调用方保留
 func (e *Editor) SetInfo(info DocInfo) {
-	if reflect.DeepEqual(e.Info, info) {
+	if docInfoEqual(e.Info, info) {
 		return
 	}
 	before, after := cloneEditorData(e.Info), cloneEditorData(info)
@@ -1043,11 +1092,13 @@ func (e *Editor) AddPage(width, height float64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	e.cowPrepareAppend()
 	e.pages = append(e.pages, PageContent{
 		ID:      pageID,
 		Area:    PageArea{PhysicalBox: fmt.Sprintf("0 0 %s %s", ofdNumber(width), ofdNumber(height))},
 		Content: Content{Layer: []Layer{{ID: layerID, Type: "Body"}}},
 	})
+	e.cowFinishAppend()
 	index := len(e.pages) - 1
 	e.recordPageAddition(index)
 	return index, nil
@@ -1156,6 +1207,7 @@ func (e *Editor) DeletePages(indexes []int) error {
 		if hasBarcode {
 			e.pruneComposites = true
 		}
+		e.cowFreezeFrom(indexes[0])
 		kept, next := e.pages[:0], 0
 		for index, page := range e.pages {
 			if next < len(indexes) && index == indexes[next] {
@@ -1166,6 +1218,7 @@ func (e *Editor) DeletePages(indexes []int) error {
 		}
 		clear(e.pages[len(kept):])
 		e.pages = kept
+		e.cowSyncFrom(indexes[0])
 	}
 	fontsChanged := false
 	for _, index := range indexes {
@@ -1181,6 +1234,7 @@ func (e *Editor) DeletePages(indexes []int) error {
 		change.undo = func(e *Editor) {
 			e.removedPages = previousRemoved
 			e.pruneComposites = previousPrune
+			e.cowFreezeFrom(indexes[0])
 			pages := make([]PageContent, len(e.pages)+len(saved))
 			kept, removed := 0, 0
 			for index := range pages {
@@ -1193,6 +1247,7 @@ func (e *Editor) DeletePages(indexes []int) error {
 				}
 			}
 			e.pages = pages
+			e.cowSyncFrom(indexes[0])
 		}
 		change.redo = remove
 	}
@@ -1212,10 +1267,18 @@ func (e *Editor) MovePage(from, to int) error {
 	if from == to {
 		return nil
 	}
+	lo, hi := min(from, to), max(from, to)
+	e.cowFreezeRange(lo, hi)
 	moveEditorItem(e.pages, from, to)
 	if change := e.recordChange(); change != nil {
-		change.undo = func(e *Editor) { moveEditorItem(e.pages, to, from) }
-		change.redo = func(e *Editor) { moveEditorItem(e.pages, from, to) }
+		change.undo = func(e *Editor) {
+			e.cowFreezeRange(lo, hi)
+			moveEditorItem(e.pages, to, from)
+		}
+		change.redo = func(e *Editor) {
+			e.cowFreezeRange(lo, hi)
+			moveEditorItem(e.pages, from, to)
+		}
 	}
 	return nil
 }
@@ -1319,12 +1382,14 @@ func (e *Editor) ResizePages(indexes []int, width, height float64) error {
 	indexes = slices.Clone(indexes)
 	resize := func(e *Editor) {
 		for i, index := range indexes {
+			e.cowPreparePage(index)
 			e.pages[index].Area = after[i]
 		}
 	}
 	if change := e.recordChange(); change != nil {
 		change.undo = func(e *Editor) {
 			for i, index := range indexes {
+				e.cowPreparePage(index)
 				e.pages[index].Area = before[i]
 			}
 		}
@@ -1645,30 +1710,6 @@ func (e *Editor) LayoutText(obj *TextObject, value string, options TextLayout) e
 	return LayoutText(obj, value, options, metrics)
 }
 
-// definition 获取独立定义资源的标识
-// 返回: string 复合资源或绘制参数标识
-func (r editorResource) definition() string {
-	if r.draw != nil {
-		return r.draw.ID
-	}
-	return r.composite
-}
-
-// id 获取编辑器注册资源的标识
-// 返回: string 资源标识
-func (r editorResource) id() string {
-	switch {
-	case r.font != nil:
-		return r.font.ID
-	case r.image != nil:
-		return r.image.ID
-	case r.space != nil:
-		return r.space.ID
-	default:
-		return r.definition()
-	}
-}
-
 // addDecodedImage 注册图片并复用与编码数据一致的像素
 // 入参: data 图片数据, decoded 已解码像素，为nil时按需解码
 // 返回: string 资源标识, error 注册错误
@@ -1837,18 +1878,6 @@ func (e *Editor) newRenderer(reader *Reader) *Renderer {
 		renderer.fontPreparations = e.sharedFontPreparations
 	}
 	return renderer
-}
-
-// close 释放懒加载导入源持有的底层会话资源
-// 返回: error 关闭错误
-func (p *editorPendingImport) close() error {
-	if p == nil || p.session == nil {
-		return nil
-	}
-	session := p.session
-	p.session = nil
-	p.lazy = nil
-	return session.Close()
 }
 
 // attachPendingImport 挂接懒加载导入会话并原子标记待物化状态
@@ -2032,6 +2061,7 @@ func (e *Editor) pageContext(ctx context.Context, index int) (*PageContent, erro
 			return nil, err
 		}
 	}
+	e.cowPreparePage(index)
 	return &e.pages[index], nil
 }
 
@@ -2055,9 +2085,20 @@ func (e *Editor) validatePageIndexes(indexes []int) error {
 // reorderPages 按原页面索引序列调整页面顺序
 // 入参: order 页面索引序列
 func (e *Editor) reorderPages(order []int) {
-	pages := slices.Clone(e.pages)
+	lo, hi := len(e.pages), -1
 	for index, previous := range order {
-		e.pages[index] = pages[previous]
+		if index != previous {
+			lo = min(lo, index)
+			hi = max(hi, index)
+		}
+	}
+	if hi < lo {
+		return
+	}
+	e.cowFreezeRange(lo, hi)
+	pages := slices.Clone(e.pages[lo : hi+1])
+	for index := lo; index <= hi; index++ {
+		e.pages[index] = pages[order[index]-lo]
 	}
 }
 
@@ -2103,6 +2144,314 @@ func (e *Editor) findObjectContext(ctx context.Context, page int, id string) (*L
 // 返回: GraphicObject 对象内容, error 错误信息
 func (e *Editor) prepareObject(id string, object GraphicObject) (GraphicObject, error) {
 	return (&editorValidation{Editor: e}).prepareObjectCopy(id, object)
+}
+
+// validateObjectClips 校验对象的路径与文字裁剪，拒绝嵌套裁剪和无效资源
+// 入参: clips 裁剪集合，nil表示无裁剪
+// 返回: error 错误信息
+func (e *Editor) validateObjectClips(clips *Clips) error {
+	return (&editorValidation{Editor: e}).validateObjectClips(clips)
+}
+
+// recordFontResource 在新增字体追加至e.resources后同步维护O(1)字体索引
+// 入参: font 新注册的字体声明
+func (e *Editor) recordFontResource(font *Font) {
+	if font == nil || len(e.resources) == 0 {
+		return
+	}
+	n := len(e.resources)
+	base := &e.resources[0]
+	firstID := e.resources[0].id()
+	lastID := e.resources[n-1].id()
+	if e.fontByID != nil && e.fontByIDBase == base && e.fontByIDLen == n-1 && (n == 1 || (e.fontByIDFirstID == firstID && e.resources[n-2].id() == e.fontByIDLastID)) {
+		if _, exists := e.fontByID[font.ID]; !exists {
+			e.fontByID[font.ID] = font
+		}
+		e.fontByIDLen = n
+		e.fontByIDFirstID = firstID
+		e.fontByIDLastID = lastID
+		return
+	}
+	e.fontByIDBase = nil
+	e.fontByIDLen = 0
+}
+
+// lookupFontResource 按资源标识O(1)查询当前编辑器已注册的字体定义，底层切片变更时自动增量或全量同步
+// 入参: id 字体资源标识
+// 返回: *Font 字体定义，不存在时返回nil
+func (e *Editor) lookupFontResource(id string) *Font {
+	n := len(e.resources)
+	if n == 0 {
+		if len(e.fontByID) != 0 {
+			clear(e.fontByID)
+		}
+		e.fontByIDBase = nil
+		e.fontByIDLen = 0
+		e.fontByIDFirstID = ""
+		e.fontByIDLastID = ""
+		return nil
+	}
+	base := &e.resources[0]
+	firstID := e.resources[0].id()
+	lastID := e.resources[n-1].id()
+	if e.fontByID != nil && e.fontByIDBase == base && e.fontByIDLen == n && e.fontByIDFirstID == firstID && e.fontByIDLastID == lastID {
+		return e.fontByID[id]
+	}
+	if e.fontByID != nil && e.fontByIDBase == base && e.fontByIDLen < n && e.fontByIDFirstID == firstID && (e.fontByIDLen == 0 || e.resources[e.fontByIDLen-1].id() == e.fontByIDLastID) {
+		for i := e.fontByIDLen; i < n; i++ {
+			if f := e.resources[i].font; f != nil {
+				if _, exists := e.fontByID[f.ID]; !exists {
+					e.fontByID[f.ID] = f
+				}
+			}
+		}
+		e.fontByIDLen = n
+		e.fontByIDLastID = lastID
+		return e.fontByID[id]
+	}
+	if e.fontByID == nil {
+		e.fontByID = make(map[string]*Font, 16)
+	} else {
+		clear(e.fontByID)
+	}
+	for i := range e.resources {
+		if f := e.resources[i].font; f != nil {
+			if _, exists := e.fontByID[f.ID]; !exists {
+				e.fontByID[f.ID] = f
+			}
+		}
+	}
+	e.fontByIDBase = base
+	e.fontByIDLen = n
+	e.fontByIDFirstID = firstID
+	e.fontByIDLastID = lastID
+	return e.fontByID[id]
+}
+
+// enablePrecollectedFontUsage 在空白新建文档导入开始前启用受信任字体用字预收集，写出时跳过全页二次扫描
+func (e *Editor) enablePrecollectedFontUsage() {
+	if e == nil || e.source != nil || len(e.origins) != 0 {
+		return
+	}
+	e.precollectedFontValid = true
+	e.precollectedFontRevision = e.revision
+}
+
+// mergePrecollectedFontUsage 将单页收集的字体字符与显式字形并入文档级预收集表
+// 入参: pageUsage 单页按真实字体标识分组的用字记录
+func (e *Editor) mergePrecollectedFontUsage(pageUsage map[string]*editorPageFontUsage) {
+	if len(pageUsage) == 0 {
+		return
+	}
+	if e.precollectedFontUsage == nil {
+		e.precollectedFontUsage = make(map[string]*editorFontUsage, len(pageUsage))
+	}
+	for fontID, rec := range pageUsage {
+		if rec == nil {
+			continue
+		}
+		dst := e.precollectedFontUsage[fontID]
+		if dst == nil {
+			dst = newEditorFontUsage()
+			e.precollectedFontUsage[fontID] = dst
+		}
+		for wordIdx := range 2 {
+			mask := rec.ascii[wordIdx]
+			base := rune(wordIdx * 64)
+			for mask != 0 {
+				tz := bits.TrailingZeros64(mask)
+				dst.chars[base+rune(tz)] = true
+				mask &= mask - 1
+			}
+		}
+		for r := range rec.chars {
+			dst.chars[r] = true
+		}
+		for gid := range rec.glyphs {
+			dst.glyphs[gid] = true
+		}
+		if rec.mapped {
+			if e.precollectedFontMapped == nil {
+				e.precollectedFontMapped = make(map[string]bool)
+			}
+			e.precollectedFontMapped[fontID] = true
+		}
+	}
+}
+
+// prepareText 校验并补全标准文字定位，避免依赖阅读器的缺省字距补偿
+// 入参: obj 文字对象
+// 返回: error 错误信息
+func (e *Editor) prepareText(obj *TextObject) error {
+	if err := validateEditorStroke(obj.pathStyle()); err != nil {
+		return err
+	}
+	if id := editorResourceID(obj.Font); id != "" {
+		obj.Font = id
+	}
+	var sfnt FontMetrics
+	external := false
+	if fontRes := e.lookupFontResource(obj.Font); fontRes != nil {
+		if fontRes.FontFile == "" {
+			external = true
+		} else {
+			sfnt = e.fontMetrics[obj.Font]
+		}
+	}
+	if !external && sfnt == nil {
+		var err error
+		sfnt, err = e.editorFont(obj.Font)
+		if err != nil {
+			return err
+		}
+	}
+	if !finite(obj.Size) || obj.Size <= 0 {
+		return fmt.Errorf("text requires a positive finite size")
+	}
+	if len(obj.TextCode) == 0 {
+		return fmt.Errorf("text codes are empty")
+	}
+	glyphCount := 1 << 16
+	if !external {
+		glyphCount = int(sfnt.NumGlyphs())
+	}
+	if err := validateTextGlyphs(*obj, glyphCount); err != nil {
+		return err
+	}
+	if !finite(obj.HScale) || obj.HScale < 0 {
+		return fmt.Errorf("invalid text dimensions")
+	}
+	if obj.Weight < 0 || obj.Weight > 1000 || obj.Weight%100 != 0 {
+		return fmt.Errorf("invalid text weight")
+	}
+	for _, direction := range []int{obj.ReadDirection, obj.CharDirection} {
+		if direction != 0 && direction != 90 && direction != 180 && direction != 270 {
+			return fmt.Errorf("invalid text direction %d", direction)
+		}
+	}
+	obj.TextCode = append([]TextCode(nil), obj.TextCode...)
+	var transforms []CGTransform
+	if len(obj.CGTransform) != 0 {
+		if cgTransformsSorted(obj.CGTransform) {
+			transforms = obj.CGTransform
+		} else {
+			transforms = slices.Clone(obj.CGTransform)
+			slices.SortStableFunc(transforms, func(a, b CGTransform) int { return cmp.Compare(a.CodePosition, b.CodePosition) })
+		}
+	}
+	var missing []rune
+	position, transform := 0, 0
+	x, y := "", ""
+	for i := range obj.TextCode {
+		code := &obj.TextCode[i]
+		if code.Index != "" || !utf8.ValidString(code.Value) {
+			return fmt.Errorf("text requires Unicode character data")
+		}
+		if code.X != "" {
+			x = code.X
+		}
+		if code.Y != "" {
+			y = code.Y
+		}
+		if err := validateCreationSingleNumber(x); err != nil {
+			return fmt.Errorf("invalid text origin: %w", err)
+		}
+		if err := validateCreationSingleNumber(y); err != nil {
+			return fmt.Errorf("invalid text origin: %w", err)
+		}
+		code.X, code.Y = x, y
+		plain := isPlainEscapedOFDText(code.Value)
+		runeCount := 0
+		if plain {
+			for _, char := range code.Value {
+				for transform < len(transforms) && position >= transforms[transform].CodePosition+transforms[transform].CodeCount {
+					transform++
+				}
+				mapped := transform < len(transforms) && position >= transforms[transform].CodePosition
+				if !external && !mapped && sfnt.GlyphIndex(char) == 0 {
+					missing = append(missing, char)
+				}
+				position++
+				runeCount++
+			}
+		} else {
+			runes := textCodeRunes(code.Value)
+			runeCount = len(runes)
+			for _, char := range runes {
+				for transform < len(transforms) && position >= transforms[transform].CodePosition+transforms[transform].CodeCount {
+					transform++
+				}
+				mapped := transform < len(transforms) && position >= transforms[transform].CodePosition
+				if !external && !mapped && sfnt.GlyphIndex(char) == 0 {
+					missing = append(missing, char)
+				}
+				position++
+			}
+			code.Value = escapeOFDText(string(runes))
+		}
+		if code.DeltaX != "" {
+			if err := creationDeltas(code.DeltaX); err != nil {
+				return fmt.Errorf("invalid text delta: %w", err)
+			}
+		}
+		if code.DeltaY != "" {
+			if err := creationDeltas(code.DeltaY); err != nil {
+				return fmt.Errorf("invalid text delta: %w", err)
+			}
+		}
+		if runeCount > 1 && code.DeltaX == "" && code.DeltaY == "" {
+			code.DeltaX = strings.TrimSpace(strings.Repeat("0 ", runeCount-1))
+		}
+	}
+	if position == 0 {
+		return fmt.Errorf("text codes are empty")
+	}
+	return missingGlyphError(obj.Font, missing)
+}
+
+// pathValidationCache 获取不依赖可变资源的路径语法缓存，按字节预算淘汰
+// 返回: *renderCache[string, bool] 校验缓存
+func (e *Editor) pathValidationCache() *renderCache[string, bool] {
+	if e.validatedPaths == nil {
+		e.validatedPaths = newRenderCache[string, bool](e.runtime, 8<<20)
+	}
+	return e.validatedPaths
+}
+
+// definition 获取独立定义资源的标识
+// 返回: string 复合资源或绘制参数标识
+func (r editorResource) definition() string {
+	if r.draw != nil {
+		return r.draw.ID
+	}
+	return r.composite
+}
+
+// id 获取编辑器注册资源的标识
+// 返回: string 资源标识
+func (r editorResource) id() string {
+	switch {
+	case r.font != nil:
+		return r.font.ID
+	case r.image != nil:
+		return r.image.ID
+	case r.space != nil:
+		return r.space.ID
+	default:
+		return r.definition()
+	}
+}
+
+// close 释放懒加载导入源持有的底层会话资源
+// 返回: error 关闭错误
+func (p *editorPendingImport) close() error {
+	if p == nil || p.session == nil {
+		return nil
+	}
+	session := p.session
+	p.session = nil
+	p.lazy = nil
+	return session.Close()
 }
 
 // prepareObjectCopy 校验对象并隔离输入数据，同次校验共用几何缓存
@@ -2255,13 +2604,6 @@ func (v *editorValidation) prepareObject(id string, object GraphicObject) (Graph
 	return object, nil
 }
 
-// validateObjectClips 校验对象的路径与文字裁剪，拒绝嵌套裁剪和无效资源
-// 入参: clips 裁剪集合，nil表示无裁剪
-// 返回: error 错误信息
-func (e *Editor) validateObjectClips(clips *Clips) error {
-	return (&editorValidation{Editor: e}).validateObjectClips(clips)
-}
-
 // validateObjectClips 沿当前颜色引用路径校验裁剪对象
 // 入参: clips 裁剪集合
 // 返回: error 错误信息
@@ -2315,296 +2657,6 @@ func (v *editorValidation) validateObjectClips(clips *Clips) error {
 		}
 	}
 	return nil
-}
-
-// recordFontResource 在新增字体追加至e.resources后同步维护O(1)字体索引
-// 入参: font 新注册的字体声明
-func (e *Editor) recordFontResource(font *Font) {
-	if font == nil || len(e.resources) == 0 {
-		return
-	}
-	n := len(e.resources)
-	base := &e.resources[0]
-	firstID := e.resources[0].id()
-	lastID := e.resources[n-1].id()
-	if e.fontByID != nil && e.fontByIDBase == base && e.fontByIDLen == n-1 && (n == 1 || (e.fontByIDFirstID == firstID && e.resources[n-2].id() == e.fontByIDLastID)) {
-		if _, exists := e.fontByID[font.ID]; !exists {
-			e.fontByID[font.ID] = font
-		}
-		e.fontByIDLen = n
-		e.fontByIDFirstID = firstID
-		e.fontByIDLastID = lastID
-		return
-	}
-	e.fontByIDBase = nil
-	e.fontByIDLen = 0
-}
-
-// lookupFontResource 按资源标识O(1)查询当前编辑器已注册的字体定义，底层切片变更时自动增量或全量同步
-// 入参: id 字体资源标识
-// 返回: *Font 字体定义，不存在时返回nil
-func (e *Editor) lookupFontResource(id string) *Font {
-	n := len(e.resources)
-	if n == 0 {
-		if len(e.fontByID) != 0 {
-			clear(e.fontByID)
-		}
-		e.fontByIDBase = nil
-		e.fontByIDLen = 0
-		e.fontByIDFirstID = ""
-		e.fontByIDLastID = ""
-		return nil
-	}
-	base := &e.resources[0]
-	firstID := e.resources[0].id()
-	lastID := e.resources[n-1].id()
-	if e.fontByID != nil && e.fontByIDBase == base && e.fontByIDLen == n && e.fontByIDFirstID == firstID && e.fontByIDLastID == lastID {
-		return e.fontByID[id]
-	}
-	if e.fontByID != nil && e.fontByIDBase == base && e.fontByIDLen < n && e.fontByIDFirstID == firstID && (e.fontByIDLen == 0 || e.resources[e.fontByIDLen-1].id() == e.fontByIDLastID) {
-		for i := e.fontByIDLen; i < n; i++ {
-			if f := e.resources[i].font; f != nil {
-				if _, exists := e.fontByID[f.ID]; !exists {
-					e.fontByID[f.ID] = f
-				}
-			}
-		}
-		e.fontByIDLen = n
-		e.fontByIDLastID = lastID
-		return e.fontByID[id]
-	}
-	if e.fontByID == nil {
-		e.fontByID = make(map[string]*Font, 16)
-	} else {
-		clear(e.fontByID)
-	}
-	for i := range e.resources {
-		if f := e.resources[i].font; f != nil {
-			if _, exists := e.fontByID[f.ID]; !exists {
-				e.fontByID[f.ID] = f
-			}
-		}
-	}
-	e.fontByIDBase = base
-	e.fontByIDLen = n
-	e.fontByIDFirstID = firstID
-	e.fontByIDLastID = lastID
-	return e.fontByID[id]
-}
-
-// enablePrecollectedFontUsage 在空白新建文档导入开始前启用受信任字体用字预收集，写出时跳过全页二次扫描
-func (e *Editor) enablePrecollectedFontUsage() {
-	if e == nil || e.source != nil || len(e.origins) != 0 {
-		return
-	}
-	e.precollectedFontValid = true
-	e.precollectedFontRevision = e.revision
-}
-
-// mergePrecollectedFontUsage 将单页收集的字体字符与显式字形并入文档级预收集表
-// 入参: pageUsage 单页按真实字体标识分组的用字记录
-func (e *Editor) mergePrecollectedFontUsage(pageUsage map[string]*editorPageFontUsage) {
-	if len(pageUsage) == 0 {
-		return
-	}
-	if e.precollectedFontUsage == nil {
-		e.precollectedFontUsage = make(map[string]*editorFontUsage, len(pageUsage))
-	}
-	for fontID, rec := range pageUsage {
-		if rec == nil {
-			continue
-		}
-		dst := e.precollectedFontUsage[fontID]
-		if dst == nil {
-			dst = newEditorFontUsage()
-			e.precollectedFontUsage[fontID] = dst
-		}
-		for wordIdx := range 2 {
-			mask := rec.ascii[wordIdx]
-			base := rune(wordIdx * 64)
-			for mask != 0 {
-				tz := bits.TrailingZeros64(mask)
-				dst.chars[base+rune(tz)] = true
-				mask &= mask - 1
-			}
-		}
-		for r := range rec.chars {
-			dst.chars[r] = true
-		}
-		for gid := range rec.glyphs {
-			dst.glyphs[gid] = true
-		}
-		if rec.mapped {
-			if e.precollectedFontMapped == nil {
-				e.precollectedFontMapped = make(map[string]bool)
-			}
-			e.precollectedFontMapped[fontID] = true
-		}
-	}
-}
-
-// cgTransformsSorted 判断字形映射列表是否已按CodePosition非递减排列
-// 入参: transforms 字形映射切片
-// 返回: bool 是否已有序
-func cgTransformsSorted(transforms []CGTransform) bool {
-	for i := 1; i < len(transforms); i++ {
-		if transforms[i].CodePosition < transforms[i-1].CodePosition {
-			return false
-		}
-	}
-	return true
-}
-
-// isPlainEscapedOFDText 判断文本编码是否不含反斜线转义、换行及控制字符，可零分配直读与原样保留
-// 入参: value 文本编码内容
-// 返回: bool 是否可直接按UTF-8扫描且无需重新转义
-func isPlainEscapedOFDText(value string) bool {
-	for i := 0; i < len(value); {
-		b := value[i]
-		if b < utf8.RuneSelf {
-			if b < ' ' || b == '\\' {
-				return false
-			}
-			i++
-			continue
-		}
-		r, sz := utf8.DecodeRuneInString(value[i:])
-		if r == '\ufffe' || r == '\uffff' {
-			return false
-		}
-		i += sz
-	}
-	return true
-}
-
-// prepareText 校验并补全标准文字定位，避免依赖阅读器的缺省字距补偿
-// 入参: obj 文字对象
-// 返回: error 错误信息
-func (e *Editor) prepareText(obj *TextObject) error {
-	if err := validateEditorStroke(obj.pathStyle()); err != nil {
-		return err
-	}
-	if id := editorResourceID(obj.Font); id != "" {
-		obj.Font = id
-	}
-	var sfnt FontMetrics
-	external := false
-	if fontRes := e.lookupFontResource(obj.Font); fontRes != nil {
-		if fontRes.FontFile == "" {
-			external = true
-		} else {
-			sfnt = e.fontMetrics[obj.Font]
-		}
-	}
-	if !external && sfnt == nil {
-		var err error
-		sfnt, err = e.editorFont(obj.Font)
-		if err != nil {
-			return err
-		}
-	}
-	if !finite(obj.Size) || obj.Size <= 0 {
-		return fmt.Errorf("text requires a positive finite size")
-	}
-	if len(obj.TextCode) == 0 {
-		return fmt.Errorf("text codes are empty")
-	}
-	glyphCount := 1 << 16
-	if !external {
-		glyphCount = int(sfnt.NumGlyphs())
-	}
-	if err := validateTextGlyphs(*obj, glyphCount); err != nil {
-		return err
-	}
-	if !finite(obj.HScale) || obj.HScale < 0 {
-		return fmt.Errorf("invalid text dimensions")
-	}
-	if obj.Weight < 0 || obj.Weight > 1000 || obj.Weight%100 != 0 {
-		return fmt.Errorf("invalid text weight")
-	}
-	for _, direction := range []int{obj.ReadDirection, obj.CharDirection} {
-		if direction != 0 && direction != 90 && direction != 180 && direction != 270 {
-			return fmt.Errorf("invalid text direction %d", direction)
-		}
-	}
-	obj.TextCode = append([]TextCode(nil), obj.TextCode...)
-	var transforms []CGTransform
-	if len(obj.CGTransform) != 0 {
-		if cgTransformsSorted(obj.CGTransform) {
-			transforms = obj.CGTransform
-		} else {
-			transforms = slices.Clone(obj.CGTransform)
-			slices.SortStableFunc(transforms, func(a, b CGTransform) int { return cmp.Compare(a.CodePosition, b.CodePosition) })
-		}
-	}
-	var missing []rune
-	position, transform := 0, 0
-	x, y := "", ""
-	for i := range obj.TextCode {
-		code := &obj.TextCode[i]
-		if code.Index != "" || !utf8.ValidString(code.Value) {
-			return fmt.Errorf("text requires Unicode character data")
-		}
-		if code.X != "" {
-			x = code.X
-		}
-		if code.Y != "" {
-			y = code.Y
-		}
-		if err := validateCreationSingleNumber(x); err != nil {
-			return fmt.Errorf("invalid text origin: %w", err)
-		}
-		if err := validateCreationSingleNumber(y); err != nil {
-			return fmt.Errorf("invalid text origin: %w", err)
-		}
-		code.X, code.Y = x, y
-		plain := isPlainEscapedOFDText(code.Value)
-		runeCount := 0
-		if plain {
-			for _, char := range code.Value {
-				for transform < len(transforms) && position >= transforms[transform].CodePosition+transforms[transform].CodeCount {
-					transform++
-				}
-				mapped := transform < len(transforms) && position >= transforms[transform].CodePosition
-				if !external && !mapped && sfnt.GlyphIndex(char) == 0 {
-					missing = append(missing, char)
-				}
-				position++
-				runeCount++
-			}
-		} else {
-			runes := textCodeRunes(code.Value)
-			runeCount = len(runes)
-			for _, char := range runes {
-				for transform < len(transforms) && position >= transforms[transform].CodePosition+transforms[transform].CodeCount {
-					transform++
-				}
-				mapped := transform < len(transforms) && position >= transforms[transform].CodePosition
-				if !external && !mapped && sfnt.GlyphIndex(char) == 0 {
-					missing = append(missing, char)
-				}
-				position++
-			}
-			code.Value = escapeOFDText(string(runes))
-		}
-		if code.DeltaX != "" {
-			if err := creationDeltas(code.DeltaX); err != nil {
-				return fmt.Errorf("invalid text delta: %w", err)
-			}
-		}
-		if code.DeltaY != "" {
-			if err := creationDeltas(code.DeltaY); err != nil {
-				return fmt.Errorf("invalid text delta: %w", err)
-			}
-		}
-		if runeCount > 1 && code.DeltaX == "" && code.DeltaY == "" {
-			code.DeltaX = strings.TrimSpace(strings.Repeat("0 ", runeCount-1))
-		}
-	}
-	if position == 0 {
-		return fmt.Errorf("text codes are empty")
-	}
-	return missingGlyphError(obj.Font, missing)
 }
 
 // validateTrustedColor 校验受信任内部导入器生成的填充或描边色，默认sRGB纯色跳过字符串重解析
@@ -2880,6 +2932,7 @@ func (v *editorValidation) appendValidatedObjects(ctx context.Context, page int,
 	prevRev := e.revision
 	canKeepPrecollect := e.precollectedFontValid && e.precollectedFontRevision == prevRev && !e.materializingPending && e.source == nil && len(e.origins) == 0
 	if e.historyLimit == 0 && !e.originalPage(page) {
+		e.cowPreparePage(page)
 		layers := e.pages[page].Content.Layer
 		e.maxID += uint64(len(objects))
 		if len(layers) == 0 || layers[len(layers)-1].DrawParam != "" {
@@ -2961,30 +3014,6 @@ func (v *editorValidation) creationPath(value string) error {
 	}
 	v.paths[value] = true
 	return nil
-}
-
-// pathValidationCache 获取不依赖可变资源的路径语法缓存，按字节预算淘汰
-// 返回: *renderCache[string, bool] 校验缓存
-func (e *Editor) pathValidationCache() *renderCache[string, bool] {
-	if e.validatedPaths == nil {
-		e.validatedPaths = newRenderCache[string, bool](e.runtime, 8<<20)
-	}
-	return e.validatedPaths
-}
-
-// editReason 提取编辑错误分类，未分类的校验错误作为对象数据异常
-// 入参: err 校验错误
-// 返回: EditReason 原因
-func editReason(err error) EditReason {
-	var missing *MissingGlyphError
-	if errors.As(err, &missing) {
-		return EditMissingGlyphs
-	}
-	var failure *EditError
-	if errors.As(err, &failure) {
-		return failure.Code
-	}
-	return EditInvalidObject
 }
 
 // Error 保留原始错误描述

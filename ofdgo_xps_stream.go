@@ -231,24 +231,27 @@ func newXPSStreamImporter(ctx context.Context, options ImportOptions, renderer *
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	return &xpsImporter{
-		runtime:       options.Runtime,
-		ctx:           ctx,
-		editor:        editor,
-		renderer:      renderer,
-		fontResources: editor.backends.FontResources,
-		fontBackend:   editor.backends.Fonts,
-		pagePartIndex: make(map[string]int),
-		streamAnchors: make(map[string][]xpsStreamAnchor),
-		rasterDPI:     rasterDPI,
-		strict:        options.Strict,
-		compression:   options.Compression,
-		fonts:         make(map[string]*xpsImportedFont),
-		fontByHash:    make(map[[32]byte]*xpsImportedFont),
-		images:        make(map[string]string),
-		imageByHash:   make(map[[32]byte]string),
-		colorSpaces:   make(map[[32]byte]string),
-		warningSeen:   make(map[Diagnostic]bool),
-		report:        ImportReport{Documents: 1},
+		runtime:           options.Runtime,
+		ctx:               ctx,
+		editor:            editor,
+		renderer:          renderer,
+		fontResources:     editor.backends.FontResources,
+		fontBackend:       editor.backends.Fonts,
+		pagePartIndex:     make(map[string]int),
+		streamAnchors:     make(map[string][]xpsStreamAnchor),
+		rasterDPI:         rasterDPI,
+		strict:            options.Strict,
+		compression:       options.Compression,
+		fonts:             make(map[string]*xpsImportedFont),
+		fontByHash:        make(map[[32]byte]*xpsImportedFont),
+		images:            make(map[xpsImageCacheKey]string),
+		imageByHash:       make(map[[32]byte]string),
+		colorSpaces:       make(map[[32]byte]string),
+		iccProfileCS:      make(map[xpsProfileCacheKey]string),
+		warningSeen:       make(map[Diagnostic]bool),
+		serialClipCache:   make(map[xpsClipCacheKey]xpsClipCacheEntry, 16),
+		serialGlyphBounds: make(map[xpsImportGlyphBoundsKey]xpsUnitBox, 64),
+		report:            ImportReport{Documents: 1},
 	}
 }
 
@@ -317,27 +320,28 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		}
 		imp.ctx = pageCtx
 		imp.source = sp.SceneSource()
+		imp.colorResolver = nil
 		w, h := sp.Reference.Width, sp.Reference.Height
 		var contentBox, bleedBox xpsgo.Rect
 		hasContent, hasBleed := false, false
-		page, pErr := sp.Page(pageCtx)
-		if pErr != nil {
+		header, hErr := sp.PageHeader(pageCtx)
+		if hErr != nil {
 			if pageCtx.Err() != nil {
 				return pageCtx.Err()
 			}
 			if options.Import.Strict {
-				return fmt.Errorf("read XPS stream page header: %w", pErr)
+				return fmt.Errorf("read XPS stream page header: %w", hErr)
 			}
-			imp.addWarning(Diagnostic{Document: docIdx + 1, Page: len(imp.editor.pages) + 1, Part: sp.Part(), Element: "FixedPage", Message: pErr.Error()})
-		} else if page != nil {
-			if page.Width > 0 {
-				w = page.Width
+			imp.addWarning(Diagnostic{Document: docIdx + 1, Page: len(imp.editor.pages) + 1, Part: sp.Part(), Element: "FixedPage", Message: hErr.Error()})
+		} else if header != nil {
+			if header.Width > 0 {
+				w = header.Width
 			}
-			if page.Height > 0 {
-				h = page.Height
+			if header.Height > 0 {
+				h = header.Height
 			}
-			contentBox, hasContent = page.ContentBox, page.HasContentBox
-			bleedBox, hasBleed = page.BleedBox, page.HasBleedBox
+			contentBox, hasContent = header.ContentBox, header.HasContentBox
+			bleedBox, hasBleed = header.BleedBox, header.HasBleedBox
 		}
 		if w <= 0 {
 			w = 816
@@ -357,8 +361,19 @@ func importXPSStreamDirect(ctx context.Context, stream io.Reader, options XPSStr
 		}
 		imp.pageIDs = append(imp.pageIDs, imp.editor.pages[localIdx].ID)
 		imp.pagePartIndex[sp.Part()] = localIdx
-		imp.recordStreamPageAnchors(page, localIdx)
-		conv := &xpsSceneConverter{importer: imp, ctx: pageCtx, pageIndex: localIdx, objects: make([]GraphicObject, 0, 128), scratch: &xpsTextScratch{}}
+		if header != nil && header.Name != "" {
+			imp.streamAnchors[header.Name] = append(imp.streamAnchors[header.Name], xpsStreamAnchor{pageIdx: localIdx})
+		}
+		clear(imp.serialClipCache)
+		conv := &xpsSceneConverter{
+			importer:    imp,
+			ctx:         pageCtx,
+			pageIndex:   localIdx,
+			objects:     make([]GraphicObject, 0, 128),
+			scratch:     &imp.serialScratch,
+			clipCache:   imp.serialClipCache,
+			glyphBounds: imp.serialGlyphBounds,
+		}
 		walkOpts := &xpsgo.WalkOptions{
 			ExpandVisualBrush:      true,
 			ExpandTiledVisualBrush: false,
@@ -643,62 +658,52 @@ func importXPSStreamPrintPlan(ctx context.Context, stream io.Reader, options XPS
 	return imp.editor, imp.report, nil
 }
 
-// recordStreamPageAnchors 采集流式页面及其命名元素的页序与坐标，供目录与跳转动作解析
-// 入参: page 已解析的当前流式页面, localIdx 本地页索引
-func (p *xpsImporter) recordStreamPageAnchors(page *xpsgo.Page, localIdx int) {
-	if page == nil {
-		return
-	}
-	if page.Name != "" {
-		p.streamAnchors[page.Name] = append(p.streamAnchors[page.Name], xpsStreamAnchor{pageIdx: localIdx})
-	}
-	var walk func(elems []xpsgo.Element, parentMat xpsgo.Matrix)
-	walk = func(elems []xpsgo.Element, parentMat xpsgo.Matrix) {
-		for _, elem := range elems {
-			switch v := elem.(type) {
-			case *xpsgo.Canvas:
-				mat := parentMat
-				if v.RenderTransform != nil {
-					mat = codecxps.Multiply(mat, *v.RenderTransform)
-				}
-				if v.Name != "" {
-					p.streamAnchors[v.Name] = append(p.streamAnchors[v.Name], xpsStreamAnchor{pageIdx: localIdx})
-				}
-				walk(v.Elements, mat)
-			case *xpsgo.Path:
-				if v.Name == "" {
-					continue
-				}
-				mat := parentMat
-				if v.RenderTransform != nil {
-					mat = codecxps.Multiply(mat, *v.RenderTransform)
-				}
-				anchor := xpsStreamAnchor{pageIdx: localIdx}
-				if bounds, ok := codecxps.GeometryBounds(v.Data, mat); ok {
-					anchor.hasPos = true
-					anchor.x = bounds.X * codecxps.MMPerUnit
-					anchor.y = bounds.Y * codecxps.MMPerUnit
-				}
-				p.streamAnchors[v.Name] = append(p.streamAnchors[v.Name], anchor)
-			case *xpsgo.Glyphs:
-				if v.Name == "" {
-					continue
-				}
-				mat := parentMat
-				if v.RenderTransform != nil {
-					mat = codecxps.Multiply(mat, *v.RenderTransform)
-				}
-				pt := codecxps.ApplyPoint(mat, v.Origin)
-				p.streamAnchors[v.Name] = append(p.streamAnchors[v.Name], xpsStreamAnchor{
-					pageIdx: localIdx,
-					hasPos:  true,
-					x:       pt.X * codecxps.MMPerUnit,
-					y:       pt.Y * codecxps.MMPerUnit,
-				})
+// recordStreamCanvasChildrenAnchors 为局部光栅化跳过的Canvas子树补录内部命名元素锚点
+// 入参: elems 子元素列表, parentMat 父矩阵, localIdx 本地页索引
+func (p *xpsImporter) recordStreamCanvasChildrenAnchors(elems []xpsgo.Element, parentMat xpsgo.Matrix, localIdx int) {
+	for _, elem := range elems {
+		switch v := elem.(type) {
+		case *xpsgo.Canvas:
+			mat := parentMat
+			if v.RenderTransform != nil {
+				mat = codecxps.Multiply(mat, *v.RenderTransform)
 			}
+			if v.Name != "" {
+				p.streamAnchors[v.Name] = append(p.streamAnchors[v.Name], xpsStreamAnchor{pageIdx: localIdx})
+			}
+			p.recordStreamCanvasChildrenAnchors(v.Elements, mat, localIdx)
+		case *xpsgo.Path:
+			if v.Name == "" {
+				continue
+			}
+			mat := parentMat
+			if v.RenderTransform != nil {
+				mat = codecxps.Multiply(mat, *v.RenderTransform)
+			}
+			anchor := xpsStreamAnchor{pageIdx: localIdx}
+			if bounds, ok := codecxps.GeometryBounds(v.Data, mat); ok {
+				anchor.hasPos = true
+				anchor.x = bounds.X * codecxps.MMPerUnit
+				anchor.y = bounds.Y * codecxps.MMPerUnit
+			}
+			p.streamAnchors[v.Name] = append(p.streamAnchors[v.Name], anchor)
+		case *xpsgo.Glyphs:
+			if v.Name == "" {
+				continue
+			}
+			mat := parentMat
+			if v.RenderTransform != nil {
+				mat = codecxps.Multiply(mat, *v.RenderTransform)
+			}
+			pt := codecxps.ApplyPoint(mat, v.Origin)
+			p.streamAnchors[v.Name] = append(p.streamAnchors[v.Name], xpsStreamAnchor{
+				pageIdx: localIdx,
+				hasPos:  true,
+				x:       pt.X * codecxps.MMPerUnit,
+				y:       pt.Y * codecxps.MMPerUnit,
+			})
 		}
 	}
-	walk(page.Elements, codecxps.Identity())
 }
 
 // resolveDeferredStreamLinks 在全流消费结束后回填前向内部跳转热区并追加至对应OFD页面

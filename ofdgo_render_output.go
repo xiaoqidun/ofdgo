@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -107,9 +106,15 @@ type pdfSharedPageRef struct {
 	usesTransparency bool
 }
 
+// pdfContentHashKey 使用128位高速非加密哈希与字节长度去重压缩后的PDF页面内容流
+type pdfContentHashKey struct {
+	hash   [16]byte
+	length int
+}
+
 // pdfCompiledPage 保存单页并发渲染与预压缩后的轻量输出结果
 type pdfCompiledPage struct {
-	digest           [32]byte
+	digest           pdfContentHashKey
 	compressed       []byte
 	resRef           pdfgo.Reference
 	resKey           []byte
@@ -251,9 +256,6 @@ func planRasterParallelWorkersMode(ctx context.Context, r *Renderer, doc *Docume
 		pageEst = max(canvasBytes, int64(16<<20))
 	}
 	pageWorkers := max(1, min(int(memBudget/pageEst), maxPages))
-	if totalWorkers >= 8 && pageWorkers > totalWorkers/4 {
-		pageWorkers = max(2, totalWorkers/4)
-	}
 	innerWorkers := max(1, totalWorkers/pageWorkers)
 	return pageWorkers, innerWorkers
 }
@@ -359,7 +361,7 @@ func newPDFExportWorker(session *pdfStreamSession) *pdfExportWorker {
 }
 
 // compilePDFPage 在独立Goroutine或主Goroutine中复用pdfExportWorker完成单页内容读取、渲染、压缩、压缩后SHA-256摘要与零分配资源键查询
-// 入参: ctx 取消Context, r 当前工作渲染器, w 工作器独占复用状态, page 页面描述, checkNav 是否检查页面导航
+// 入参: ctx 取消Context, r 当前工作渲染器, w 工作Goroutine独占复用状态, page 页面描述, checkNav 是否检查页面导航
 // 返回: pdfCompiledPage 编译结果, int 原始未压缩字节数
 func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page RenderDocumentPage, checkNav bool) (pdfCompiledPage, int) {
 	content, err := page.ReadContent(ctx, r.reader)
@@ -369,8 +371,10 @@ func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page R
 	if w.pdfOut == nil {
 		w.pdfOut = newPDFPageRenderer(w.session, ctx, r, page.Box.W, page.Box.H)
 		w.pdfOut.localFontSources = make(map[pdfFontSourceKey]*codecpdf.FontSource, 8)
+		w.pdfOut.zw = w.zw
 	} else {
 		w.pdfOut.resetForPage(ctx, r, page.Box.W, page.Box.H)
+		w.pdfOut.zw = w.zw
 	}
 	renderErr := w.pdfOut.renderPage(content, false)
 	if renderErr != nil {
@@ -382,7 +386,7 @@ func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page R
 	raw := w.pdfOut.content.Bytes()
 	scratch := w.zw.CompressAppend(w.zbuf[:0], raw)
 	w.zbuf = scratch
-	digest := sha256.Sum256(scratch)
+	digest := pdfContentHashKey{hash: pdfFastHash128(scratch), length: len(scratch)}
 	compressed := make([]byte, len(scratch))
 	copy(compressed, scratch)
 	if cap(scratch) > 1<<20 {
@@ -424,10 +428,16 @@ func compilePDFPage(ctx context.Context, r *Renderer, w *pdfExportWorker, page R
 // 入参: sw 流式PDF写出器, session 共享PDF会话, res 已编译页面数据
 // 返回: pdfgo.Reference 内容流引用, pdfgo.Reference 资源字典引用, error 写入错误
 func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, res pdfCompiledPage) (pdfgo.Reference, pdfgo.Reference, error) {
+	session.writeMu.Lock()
+	defer session.writeMu.Unlock()
+	if session.writeErr != nil {
+		return pdfgo.Reference{}, pdfgo.Reference{}, session.writeErr
+	}
 	contentRef, exists := session.contentRefs[res.digest]
 	if !exists {
 		contentRef = sw.AllocRef()
 		if err := sw.WritePreencodedStream(contentRef, pdfgo.Dictionary{"Filter": pdfgo.Name("FlateDecode")}, res.compressed); err != nil {
+			session.writeErr = err
 			return pdfgo.Reference{}, pdfgo.Reference{}, err
 		}
 		session.contentRefs[res.digest] = contentRef
@@ -443,6 +453,7 @@ func commitCompiledPDFPage(sw *pdfgo.StreamWriter, session *pdfStreamSession, re
 		resRef, err = session.graphics.ResourceDictRef(sw, res.resources)
 	}
 	if err != nil {
+		session.writeErr = err
 		return pdfgo.Reference{}, pdfgo.Reference{}, err
 	}
 	return contentRef, resRef, nil
@@ -1994,8 +2005,12 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 		}
 	}
 	tileWorkers := innerWorkers
-	pngWorkers := min(innerWorkers, 8)
-	jpegWorkers := min(innerWorkers, 8)
+	encodeWorkers := innerWorkers
+	if pageWorkers >= 2 && workers > pageWorkers {
+		encodeWorkers = max(1, workers/pageWorkers)
+	}
+	pngWorkers := min(encodeWorkers, 8)
+	jpegWorkers := min(encodeWorkers, 8)
 	renderCtx := withRenderWorkerQuota(runCtx, renderWorkerQuota{
 		tileWorkers: tileWorkers,
 		pngWorkers:  pngWorkers,
@@ -2725,7 +2740,13 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 			commonMediaBox = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(w0 * codecpdf.PtPerMM), pdfgo.Real(h0 * codecpdf.PtPerMM)}
 		}
 	}
-	sw, err := pdfgo.NewStreamWriter(ctx, writer, pdfgo.StreamWriterOptions{PageCount: len(pages), PagesMediaBox: commonMediaBox, CompressionLevel: compressLevel})
+	var enc *pdfgo.EncryptionOptions
+	if len(r.outputPassword) > 0 {
+		pw := bytes.Clone(r.outputPassword)
+		defer clear(pw)
+		enc = &pdfgo.EncryptionOptions{UserPassword: pw, OwnerPassword: pw}
+	}
+	sw, err := pdfgo.NewStreamWriter(ctx, writer, pdfgo.StreamWriterOptions{PageCount: len(pages), PagesMediaBox: commonMediaBox, CompressionLevel: compressLevel, Encryption: enc})
 	if err != nil {
 		return err
 	}
@@ -2742,12 +2763,18 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 			return pageGroupRef, nil
 		}
 		pageGroupRef = sw.AllocRef()
-		if err := sw.WriteObject(pageGroupRef, pdfgo.Dictionary{
+		session.writeMu.Lock()
+		err := sw.WriteObject(pageGroupRef, pdfgo.Dictionary{
 			"Type": pdfgo.Name("Group"),
 			"S":    pdfgo.Name("Transparency"),
 			"I":    pdfgo.Boolean(true),
 			"CS":   pdfgo.Name("DeviceRGB"),
-		}); err != nil {
+		})
+		if err != nil && session.writeErr == nil {
+			session.writeErr = err
+		}
+		session.writeMu.Unlock()
+		if err != nil {
 			return pdfgo.Reference{}, err
 		}
 		return pageGroupRef, nil
@@ -2793,8 +2820,14 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 				sw.SetPagesResources(commonResRef)
 			}
 			if firstPagePending {
-				if err := sw.WriteObject(pageRefs[0], firstPageDict); err != nil {
-					return err
+				session.writeMu.Lock()
+				wErr := sw.WriteObject(pageRefs[0], firstPageDict)
+				if wErr != nil && session.writeErr == nil {
+					session.writeErr = wErr
+				}
+				session.writeMu.Unlock()
+				if wErr != nil {
+					return wErr
 				}
 				firstPagePending = false
 				firstPageDict = nil
@@ -2830,7 +2863,12 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		} else {
 			if !r.printing {
 				if links := navigation.pageNavLinks(i, pageRefs); len(links) > 0 {
+					session.writeMu.Lock()
 					annots, err := navWriter.WritePageLinks(ctx, links)
+					if err != nil && session.writeErr == nil {
+						session.writeErr = err
+					}
+					session.writeMu.Unlock()
 					if err != nil {
 						return err
 					}
@@ -2840,7 +2878,12 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 					delete(navigation.Link, i)
 				}
 				if actions := navigation.PageOpen[i]; len(actions) > 0 {
+					session.writeMu.Lock()
 					act, err := navWriter.BuildActionChain(ctx, pdfNavigationValues(actions, pageRefs))
+					if err != nil && session.writeErr == nil {
+						session.writeErr = err
+					}
+					session.writeMu.Unlock()
 					if err != nil {
 						return err
 					}
@@ -2850,8 +2893,14 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 					delete(navigation.PageOpen, i)
 				}
 			}
-			if err := sw.WriteObject(pageRefs[i], pageDict); err != nil {
-				return err
+			session.writeMu.Lock()
+			wErr := sw.WriteObject(pageRefs[i], pageDict)
+			if wErr != nil && session.writeErr == nil {
+				session.writeErr = wErr
+			}
+			session.writeMu.Unlock()
+			if wErr != nil {
+				return wErr
 			}
 		}
 		pages[i].Content = nil
@@ -3208,7 +3257,7 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 	return sw.Finish(catalog, info)
 }
 
-// close 归还工作器独占复用的zlib压缩器至gfxgo池
+// close 归还工作Goroutine独占复用的zlib压缩器至gfxgo池
 func (w *pdfExportWorker) close() {
 	if w != nil && w.zw != nil {
 		gfxgo.ReleaseZlibWriter(w.zw)

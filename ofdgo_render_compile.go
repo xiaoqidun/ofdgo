@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -369,6 +368,281 @@ func fillAlphaByte(alpha *int) uint8 {
 		return 255
 	}
 	return uint8(clampColor(*alpha))
+}
+
+// normalizeDashOffset 零分配校验并按完整周期归约虚线偏移至非负半开区间
+// 入参: offset 虚线偏移, dashes 虚线间隔序列
+// 返回: float64 归约后的偏移, bool 虚线序列是否有效
+func normalizeDashOffset(offset float64, dashes []float64) (float64, bool) {
+	if len(dashes) == 0 {
+		return 0, false
+	}
+	total := 0.0
+	for _, d := range dashes {
+		if !finite(d) || d < 0 {
+			return 0, false
+		}
+		total += d
+	}
+	if len(dashes)%2 == 1 {
+		total *= 2
+	}
+	if !finite(total) || total <= 0 {
+		return 0, false
+	}
+	if !finite(offset) {
+		offset = 0
+	} else {
+		offset = math.Mod(offset, total)
+		if offset < 0 {
+			offset += total
+		}
+		if offset >= total || offset == 0 {
+			offset = 0
+		}
+	}
+	return offset, true
+}
+
+// normalizeDashPattern 按完整周期常数时间归约虚线偏移至非负半开区间
+// 入参: offset 虚线偏移, dashes 虚线间隔序列
+// 返回: float64 归约后的偏移, []float64 有效虚线间隔副本
+func normalizeDashPattern(offset float64, dashes []float64) (float64, []float64) {
+	normalized, ok := normalizeDashOffset(offset, dashes)
+	if !ok {
+		return 0, nil
+	}
+	return normalized, slices.Clone(dashes)
+}
+
+// scaleDashPattern 单次拷贝并在缩放前后按完整周期归约虚线偏移，消除重复slices.Clone分配
+// 入参: offset 虚线偏移, dashes 虚线间隔序列, scale 缩放因子
+// 返回: float64 缩放归约后的偏移, []float64 缩放后的虚线间隔副本
+func scaleDashPattern(offset float64, dashes []float64, scale float64) (float64, []float64) {
+	if len(dashes) == 0 {
+		if finite(offset) {
+			return 0, nil
+		}
+		return offset, nil
+	}
+	if !finite(offset) {
+		scaled := make([]float64, len(dashes))
+		for i, d := range dashes {
+			scaled[i] = d * scale
+		}
+		return offset, scaled
+	}
+	if normalizedOffset, ok := normalizeDashOffset(offset, dashes); ok {
+		scaled := make([]float64, len(dashes))
+		for i, d := range dashes {
+			scaled[i] = d * scale
+		}
+		if finalOffset, finalOK := normalizeDashOffset(normalizedOffset*scale, scaled); finalOK {
+			return finalOffset, scaled
+		}
+		return 0, nil
+	}
+	allZero := true
+	for _, d := range dashes {
+		if !finite(d) || d != 0 {
+			allZero = false
+			break
+		}
+	}
+	if allZero {
+		return 0, nil
+	}
+	scaled := make([]float64, len(dashes))
+	for i, d := range dashes {
+		scaled[i] = d * scale
+	}
+	return offset * scale, scaled
+}
+
+// imageBorderObject 共用图像圆角边框的标准路径与样式
+// 入参: object 图像对象, box 物理范围
+// 返回: PathObject 边框
+func imageBorderObject(object ImageObject, box Box) PathObject {
+	border := object.Border
+	width := defaultPathLineWidth
+	if border.LineWidth != nil {
+		width = *border.LineWidth
+	}
+	w, h := box.W, box.H
+	data := fmt.Sprintf("M 0 0 L %g 0 L %g %g L 0 %g C", w, w, h, h)
+	rx, ry := min(border.HorizonalCornerRadius, w/2), min(border.VerticalCornerRadius, h/2)
+	if rx > 0 && ry > 0 {
+		data = fmt.Sprintf("M 0 %g A %g %g 0 0 1 %g 0 L %g 0 A %g %g 0 0 1 %g %g L %g %g A %g %g 0 0 1 %g %g L %g %g A %g %g 0 0 1 0 %g C",
+			ry, rx, ry, rx, w-rx, rx, ry, w, ry, w, h-ry, rx, ry, w-rx, h, rx, h, rx, ry, h-ry)
+	}
+	return PathObject{Boundary: object.Boundary, LineWidth: width, DashOffset: &border.DashOffset, DashPattern: border.DashPattern, Alpha: object.Alpha, StrokeColor: border.BorderColor, AbbreviatedData: data}
+}
+
+// estimateGfxPatternSceneCost 估算跨页共享底纹子场景的实际内存成本，计入操作指令、路径、文字与图像像素
+// 入参: r 渲染器, pattern 底纹画刷, built 已录制子场景, tileScale 平铺单元等效像素比例
+// 返回: int 估算字节数
+func estimateGfxPatternSceneCost(r *Renderer, pattern *PatternPaint, built *gfxgo.Scene, tileScale float64) int {
+	if built == nil {
+		return 512
+	}
+	cost := 1024 + built.OpCount()*512
+	if pattern == nil || pattern.Pattern == nil {
+		return cost
+	}
+	copies := 1
+	switch pattern.ReflectMethod {
+	case "Column", "Row":
+		copies = 2
+	case "RowAndColumn":
+		copies = 4
+	}
+	var seenImages map[string]struct{}
+	for obj := range pattern.CellContent.objects() {
+		switch obj.Type {
+		case "PathObject":
+			if obj.PathObject != nil {
+				cost += copies * len(obj.PathObject.AbbreviatedData) * 16
+			}
+		case "TextObject":
+			if obj.TextObject != nil {
+				for _, tc := range obj.TextObject.TextCode {
+					cost += copies * len(tc.Value) * 256
+				}
+			}
+		case "ImageObject":
+			if obj.ImageObject != nil {
+				imgPath := ""
+				if r != nil {
+					imgPath = r.resolveImageObjectPath(*obj.ImageObject)
+				}
+				if imgPath != "" {
+					if _, dup := seenImages[imgPath]; dup {
+						continue
+					}
+					if seenImages == nil {
+						seenImages = make(map[string]struct{})
+					}
+					seenImages[imgPath] = struct{}{}
+				}
+				imgBytes := 64 << 10
+				matched := false
+				if r != nil && imgPath != "" && r.imageCache != nil {
+					if img, ok := r.imageCache.get(imgPath); ok && img != nil {
+						b := img.Bounds()
+						if px := int64(b.Dx()) * int64(b.Dy()) * 4; px > 0 {
+							imgBytes = int(min(px, int64(16<<20)))
+							matched = true
+						}
+					}
+				}
+				if !matched {
+					if box, err := ParseBox(obj.ImageObject.Boundary); err == nil && box.W > 0 && box.H > 0 {
+						px := int64(math.Ceil(box.W*tileScale)) * int64(math.Ceil(box.H*tileScale)) * 4
+						if px > int64(imgBytes) {
+							imgBytes = int(min(px, int64(16<<20)))
+						}
+					}
+				}
+				cost += imgBytes
+			}
+		case "CompositeObject":
+			cost += copies * 4096
+		}
+	}
+	return max(512, cost)
+}
+
+// semanticPaintToGfx 将非底纹OFD语义画刷直接映射为gfxgo.Paint，供直录文字与描边复用
+// 入参: paint 语义画刷, shadingMatrix 渐变与网格变换矩阵
+// 返回: gfxgo.Paint 引擎画刷, error 渐变矩阵错误
+func semanticPaintToGfx(paint Paint, shadingMatrix Matrix) (gfxgo.Paint, error) {
+	switch paint.Kind {
+	case PaintSolid:
+		return gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color)), nil
+	case PaintLinear, PaintRadial:
+		grad, view := semanticGradient(paint, shadingMatrix)
+		if _, ok := view.Invert(); !ok {
+			return gfxgo.Paint{}, fmt.Errorf("invalid shading transform")
+		}
+		return rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: grad}, gfxgo.Affine(view.a, view.b, view.c, view.d, view.e, view.f))
+	case PaintMesh:
+		if _, ok := shadingMatrix.Invert(); !ok {
+			return gfxgo.Paint{}, fmt.Errorf("invalid mesh shading transform")
+		}
+		return rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: &RasterGradient{Kind: RasterMesh, Mesh: paint.Mesh}}, gfxgo.Affine(shadingMatrix.a, shadingMatrix.b, shadingMatrix.c, shadingMatrix.d, shadingMatrix.e, shadingMatrix.f))
+	default:
+		return gfxgo.Paint{}, fmt.Errorf("unsupported direct glyph paint kind")
+	}
+}
+
+// acquireCompiledImageSurface 为直录gfxgo场景获取图像表面，对无色彩空间转换的原始JPEG与PNG直接解码为Surface并在单页与批导出中池化回收
+// 入参: ctx 取消Context, img 图像, resPath 可选图像资源路径, shared 是否明确跨页共享, pagePrivate 是否页面私有资源, state 录制状态
+// 返回: *gfxgo.Surface 预乘表面, image.Rectangle 像素边界, error 解码或取消错误
+func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
+	rawKey := unwrapEncodedImage(img)
+	encoded, ok := rawKey.(*baseimage.EncodedImage)
+	isJPEG := ok && encoded.MIME() == "image/jpeg" && !encoded.NeedsColorTransform()
+	isPNG := ok && encoded.MIME() == "image/png" && !encoded.NeedsColorTransform()
+	if !isJPEG && !isPNG {
+		return acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
+	}
+	if state.pageSurfaces != nil {
+		if cached, hit := state.pageSurfaces[rawKey]; hit {
+			bounds := img.Bounds()
+			if bounds.Dx() != cached.Width || bounds.Dy() != cached.Height {
+				bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+cached.Width, bounds.Min.Y+cached.Height)
+			}
+			return cached, bounds, nil
+		}
+	}
+	bounds := img.Bounds()
+	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
+	canCache := state.surfaceCache != nil && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
+	var useSharedCache bool
+	if state.batchExport {
+		useSharedCache = canCache && (shared || state.surfaceCache.markAndCheckShared(resPath))
+	} else {
+		useSharedCache = canCache && (shared || (!pagePrivate && pxBytes < sharedSmallImageThreshold) || state.surfaceCache.markAndCheckShared(resPath))
+	}
+	opts := gfxgo.JPEGDecodeOptions{Workers: renderJPEGWorkers(ctx)}
+	decodeDirect := func(pooled bool) (*gfxgo.Surface, error) {
+		if isJPEG {
+			if pooled {
+				return gfxgo.DecodeJPEGToSurfacePooledContext(ctx, encoded.Bytes(), opts)
+			}
+			return gfxgo.DecodeJPEGToSurfaceContext(ctx, encoded.Bytes(), opts)
+		}
+		return decodePNGSurfaceContext(ctx, encoded.Bytes(), pooled)
+	}
+	var surf *gfxgo.Surface
+	var err error
+	if useSharedCache {
+		surf, err = state.surfaceCache.loadShared(ctx, resPath, rawKey, func() (*gfxgo.Surface, int, error) {
+			s, decErr := decodeDirect(false)
+			if decErr != nil {
+				return nil, 0, decErr
+			}
+			return s, s.Stride * s.Height, nil
+		})
+	} else if state.transient {
+		surf, err = decodeDirect(true)
+		if err == nil {
+			state.pooledSurfaces = append(state.pooledSurfaces, surf)
+		}
+	} else {
+		surf, err = decodeDirect(false)
+	}
+	if err != nil {
+		return nil, image.Rectangle{}, err
+	}
+	if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {
+		bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+surf.Width, bounds.Min.Y+surf.Height)
+	}
+	if state.pageSurfaces == nil {
+		state.pageSurfaces = make(map[image.Image]*gfxgo.Surface)
+	}
+	state.pageSurfaces[rawKey] = surf
+	return surf, bounds, nil
 }
 
 // Name 返回页面编译器标识
@@ -931,95 +1205,6 @@ func (c *semanticCompiler) objectStyle(object PathObject, defaults *DrawParam, l
 	}
 	style.options.Width = c.renderer.deviceLineWidth(style.options.Width)
 	return style
-}
-
-// normalizeDashOffset 零分配校验并按完整周期归约虚线偏移至非负半开区间
-// 入参: offset 虚线偏移, dashes 虚线间隔序列
-// 返回: float64 归约后的偏移, bool 虚线序列是否有效
-func normalizeDashOffset(offset float64, dashes []float64) (float64, bool) {
-	if len(dashes) == 0 {
-		return 0, false
-	}
-	total := 0.0
-	for _, d := range dashes {
-		if !finite(d) || d < 0 {
-			return 0, false
-		}
-		total += d
-	}
-	if len(dashes)%2 == 1 {
-		total *= 2
-	}
-	if !finite(total) || total <= 0 {
-		return 0, false
-	}
-	if !finite(offset) {
-		offset = 0
-	} else {
-		offset = math.Mod(offset, total)
-		if offset < 0 {
-			offset += total
-		}
-		if offset >= total || offset == 0 {
-			offset = 0
-		}
-	}
-	return offset, true
-}
-
-// normalizeDashPattern 按完整周期常数时间归约虚线偏移至非负半开区间
-// 入参: offset 虚线偏移, dashes 虚线间隔序列
-// 返回: float64 归约后的偏移, []float64 有效虚线间隔副本
-func normalizeDashPattern(offset float64, dashes []float64) (float64, []float64) {
-	normalized, ok := normalizeDashOffset(offset, dashes)
-	if !ok {
-		return 0, nil
-	}
-	return normalized, slices.Clone(dashes)
-}
-
-// scaleDashPattern 单次拷贝并在缩放前后按完整周期归约虚线偏移，消除重复slices.Clone分配
-// 入参: offset 虚线偏移, dashes 虚线间隔序列, scale 缩放因子
-// 返回: float64 缩放归约后的偏移, []float64 缩放后的虚线间隔副本
-func scaleDashPattern(offset float64, dashes []float64, scale float64) (float64, []float64) {
-	if len(dashes) == 0 {
-		if finite(offset) {
-			return 0, nil
-		}
-		return offset, nil
-	}
-	if !finite(offset) {
-		scaled := make([]float64, len(dashes))
-		for i, d := range dashes {
-			scaled[i] = d * scale
-		}
-		return offset, scaled
-	}
-	if normalizedOffset, ok := normalizeDashOffset(offset, dashes); ok {
-		scaled := make([]float64, len(dashes))
-		for i, d := range dashes {
-			scaled[i] = d * scale
-		}
-		if finalOffset, finalOK := normalizeDashOffset(normalizedOffset*scale, scaled); finalOK {
-			return finalOffset, scaled
-		}
-		return 0, nil
-	}
-	allZero := true
-	for _, d := range dashes {
-		if !finite(d) || d != 0 {
-			allZero = false
-			break
-		}
-	}
-	if allZero {
-		return 0, nil
-	}
-	scaled := make([]float64, len(dashes))
-	for i, d := range dashes {
-		scaled[i] = d * scale
-	}
-	return offset * scale, scaled
 }
 
 // pathObject 编译填充、描边和虚线路径
@@ -2037,45 +2222,6 @@ func (c *semanticCompiler) popGfxClipStack(count int) {
 	}
 }
 
-// localStrokeWidth 按页面设备最小线宽约束折算对象局部描边线宽
-// 入参: width 对象局部线宽, linear 线性变换矩阵
-// 返回: float64 修正后的局部线宽
-func (r *Renderer) localStrokeWidth(width float64, linear Matrix) float64 {
-	scale := math.Sqrt(math.Abs(linear.a*linear.d - linear.b*linear.c))
-	if scale <= 0 {
-		return r.deviceLineWidth(width)
-	}
-	if width == 0 {
-		return r.deviceLineWidth(0) / scale
-	}
-	if width > 0 {
-		minWidth := r.deviceLineWidth(width*scale) / scale
-		if width < minWidth {
-			return minWidth
-		}
-	}
-	return width
-}
-
-// imageBorderObject 共用图像圆角边框的标准路径与样式
-// 入参: object 图像对象, box 物理范围
-// 返回: PathObject 边框
-func imageBorderObject(object ImageObject, box Box) PathObject {
-	border := object.Border
-	width := defaultPathLineWidth
-	if border.LineWidth != nil {
-		width = *border.LineWidth
-	}
-	w, h := box.W, box.H
-	data := fmt.Sprintf("M 0 0 L %g 0 L %g %g L 0 %g C", w, w, h, h)
-	rx, ry := min(border.HorizonalCornerRadius, w/2), min(border.VerticalCornerRadius, h/2)
-	if rx > 0 && ry > 0 {
-		data = fmt.Sprintf("M 0 %g A %g %g 0 0 1 %g 0 L %g 0 A %g %g 0 0 1 %g %g L %g %g A %g %g 0 0 1 %g %g L %g %g A %g %g 0 0 1 0 %g C",
-			ry, rx, ry, rx, w-rx, rx, ry, w, ry, w, h-ry, rx, ry, w-rx, h, rx, h, rx, ry, h-ry)
-	}
-	return PathObject{Boundary: object.Boundary, LineWidth: width, DashOffset: &border.DashOffset, DashPattern: border.DashPattern, Alpha: object.Alpha, StrokeColor: border.BorderColor, AbbreviatedData: data}
-}
-
 // DrawStamp 保留签章图片和嵌套OFD的绘制顺序，不混入正文搜索
 // 入参: stamp 印章
 // 返回: error 印章解析或编译错误
@@ -2211,6 +2357,15 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 			if err := c.addGfxImageWithClips(img, resPath, placed, gfxClips, object.interpolate, shared, pagePrivate); err != nil {
 				return err
 			}
+			if c.gfxState != nil && c.gfxState.surfaceCache != nil && resPath != "" {
+				if _, cached := c.gfxState.surfaceCache.getByPath(resPath); cached {
+					if hasEffectKey {
+						c.renderer.imageEffectCache().delete(effectKey)
+					} else if _, isEnc := img.(*EncodedImage); !isEnc && c.renderer.imageCache != nil {
+						c.renderer.imageCache.delete(resPath)
+					}
+				}
+			}
 		} else if err := c.addImageWithLocality(img, resPath, placed, clip, object.interpolate, shared, pagePrivate); err != nil {
 			return err
 		}
@@ -2226,130 +2381,6 @@ imageBorder:
 		return c.pathObject(border, RenderState{Parent: &origin, BoundaryInCTM: true, Clip: borderClip})
 	}
 	return nil
-}
-
-// clearOnPathCaseChange 标记跨页底纹子场景缓存受包路径大小写兼容模式影响
-func (gfxSharedPatternCacheKey) clearOnPathCaseChange() {}
-
-// resolveImageObjectPath 解析图像对象实际引用的规范化包内路径，未绑定归档时返回空串
-// 入参: object 图像对象
-// 返回: string 规范化包内资源路径
-func (r *Renderer) resolveImageObjectPath(object ImageObject) string {
-	if r == nil || r.reader == nil {
-		return ""
-	}
-	primary, fallback := object.ResourceID, object.Substitution
-	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
-		primary, fallback = object.Substitution, object.ResourceID
-	}
-	if resolved, ok := r.reader.resolveResPathScoped(r.pageResources, primary); ok {
-		return cleanPackagePath(r.reader.ResPath(resolved))
-	}
-	if fallback != "" && !sameResourceID(fallback, primary) {
-		if resolved, ok := r.reader.resolveResPathScoped(r.pageResources, fallback); ok {
-			return cleanPackagePath(r.reader.ResPath(resolved))
-		}
-	}
-	return ""
-}
-
-// gfxSharedPatterns 获取挂在Renderer.sharedBackendStates上的线程安全跨页只读底纹子场景缓存
-// 返回: *renderCache[gfxSharedPatternKey, *gfxgo.Scene] 共享底纹子场景缓存
-func (r *Renderer) gfxSharedPatterns() *renderCache[gfxSharedPatternKey, *gfxgo.Scene] {
-	return sharedBackendCache[gfxSharedPatternKey, *gfxgo.Scene](r, gfxSharedPatternCacheKey{}, 16<<20)
-}
-
-// isPageLocalImageObject 判断图像对象是否由当前页面局部资源声明且非模板页资源
-// 入参: object 图像对象
-// 返回: bool 是否为页面私有图像资源
-func (r *Renderer) isPageLocalImageObject(object ImageObject) bool {
-	if r == nil || r.renderingTemplate || len(r.pageResources) == 0 {
-		return false
-	}
-	id := object.ResourceID
-	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
-		id = object.Substitution
-	}
-	for i := len(r.pageResources) - 1; i >= 0; i-- {
-		if p, ok := r.pageResources[i].resPaths.get(id); ok && p != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// estimateGfxPatternSceneCost 估算跨页共享底纹子场景的实际内存成本，计入操作指令、路径、文字与图像像素
-// 入参: r 渲染器, pattern 底纹画刷, built 已录制子场景, tileScale 瓷砖等效像素比例
-// 返回: int 估算字节数
-func estimateGfxPatternSceneCost(r *Renderer, pattern *PatternPaint, built *gfxgo.Scene, tileScale float64) int {
-	if built == nil {
-		return 512
-	}
-	cost := 1024 + built.OpCount()*512
-	if pattern == nil || pattern.Pattern == nil {
-		return cost
-	}
-	copies := 1
-	switch pattern.ReflectMethod {
-	case "Column", "Row":
-		copies = 2
-	case "RowAndColumn":
-		copies = 4
-	}
-	var seenImages map[string]struct{}
-	for obj := range pattern.CellContent.objects() {
-		switch obj.Type {
-		case "PathObject":
-			if obj.PathObject != nil {
-				cost += copies * len(obj.PathObject.AbbreviatedData) * 16
-			}
-		case "TextObject":
-			if obj.TextObject != nil {
-				for _, tc := range obj.TextObject.TextCode {
-					cost += copies * len(tc.Value) * 256
-				}
-			}
-		case "ImageObject":
-			if obj.ImageObject != nil {
-				imgPath := ""
-				if r != nil {
-					imgPath = r.resolveImageObjectPath(*obj.ImageObject)
-				}
-				if imgPath != "" {
-					if _, dup := seenImages[imgPath]; dup {
-						continue
-					}
-					if seenImages == nil {
-						seenImages = make(map[string]struct{})
-					}
-					seenImages[imgPath] = struct{}{}
-				}
-				imgBytes := 64 << 10
-				matched := false
-				if r != nil && imgPath != "" && r.imageCache != nil {
-					if img, ok := r.imageCache.get(imgPath); ok && img != nil {
-						b := img.Bounds()
-						if px := int64(b.Dx()) * int64(b.Dy()) * 4; px > 0 {
-							imgBytes = int(min(px, int64(16<<20)))
-							matched = true
-						}
-					}
-				}
-				if !matched {
-					if box, err := ParseBox(obj.ImageObject.Boundary); err == nil && box.W > 0 && box.H > 0 {
-						px := int64(math.Ceil(box.W*tileScale)) * int64(math.Ceil(box.H*tileScale)) * 4
-						if px > int64(imgBytes) {
-							imgBytes = int(min(px, int64(16<<20)))
-						}
-					}
-				}
-				cost += imgBytes
-			}
-		case "CompositeObject":
-			cost += copies * 4096
-		}
-	}
-	return max(512, cost)
 }
 
 // fillPatternGfxShared 在直录底纹前后对接跨页共享底纹子场景缓存，仅缓存不含页面局部资源依赖的只读子场景
@@ -2472,6 +2503,10 @@ func (c *semanticCompiler) addImageWithLocality(img image.Image, resPath string,
 		if bounds.Min.X != 0 || bounds.Min.Y != 0 {
 			m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
 		}
+		surf, bounds, m, err = downsampleGfxSurfaceForDisplay(ctx, surf, bounds, m, pm, filter, c.gfxState)
+		if err != nil {
+			return err
+		}
 		if !clipPath.Empty() {
 			c.gfxRec.SetMatrix(c.gfxPxScale)
 			c.gfxRec.PushClip(clipPath, gfxgo.FillNonZero)
@@ -2580,6 +2615,60 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 			if err != nil {
 				return err
 			}
+			if c.gfxRec != nil {
+				sbox, err := renderer.PageBoxContext(ctx, content)
+				if err != nil {
+					return err
+				}
+				if len(clip) == 0 || !rasterPositive(sbox.W) || !rasterPositive(sbox.H) {
+					continue
+				}
+				matrix := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / sbox.W, d: stamp.Box.H / sbox.H})
+				detScale := math.Sqrt(math.Abs(matrix.a*matrix.d - matrix.b*matrix.c))
+				if !rasterPositive(detScale) {
+					detScale = 1
+				}
+				stampScale := c.gfxScale * detScale
+				subPixelH := max(1, int(math.Floor(sbox.H*stampScale+0.5)))
+				subRec := gfxRecorderPool.Get().(*gfxgo.Recorder)
+				subRec.Reset()
+				stampCompiler := &semanticCompiler{
+					renderer:      renderer,
+					geometry:      c.geometry,
+					patterns:      c.patterns,
+					gfxRec:        subRec,
+					gfxScale:      stampScale,
+					gfxPxScale:    gfxgo.Identity(),
+					gfxPageW:      sbox.W,
+					gfxPageH:      sbox.H,
+					gfxPixelH:     subPixelH,
+					gfxState:      c.gfxState,
+					gfxNonSRGB:    c.gfxNonSRGB,
+					gfxStampStack: c.gfxStampStack,
+				}
+				if sbox.X != 0 || sbox.Y != 0 {
+					shift := TranslationMatrix(-sbox.X, -sbox.Y)
+					stampCompiler.patternPage = &shift
+				}
+				prevChildCtx := renderer.pageContext
+				renderer.pageContext = ctx
+				unbindRes := renderer.bindPageResources(content)
+				walkErr := renderer.WalkPageContext(ctx, content, stampCompiler)
+				unbindRes()
+				renderer.pageContext = prevChildCtx
+				if walkErr != nil {
+					subRec.Reset()
+					gfxRecorderPool.Put(subRec)
+					return walkErr
+				}
+				subScene := subRec.Finish()
+				gfxRecorderPool.Put(subRec)
+				if !subScene.Empty() {
+					c.gfxRec.SetMatrix(c.gfxPxScale)
+					c.gfxRec.DrawScene(subScene, gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f), 1)
+				}
+				continue
+			}
 			page, err := renderer.CompilePageContext(ctx, content)
 			if err != nil {
 				return err
@@ -2588,43 +2677,6 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 				continue
 			}
 			matrix := TranslationMatrix(stamp.Box.X, stamp.Box.Y).Multiply(Matrix{a: stamp.Box.W / page.Width, d: stamp.Box.H / page.Height})
-			if c.gfxRec != nil {
-				transformed := make([]RasterCommand, len(page.Commands))
-				rasterMat := RasterMatrix(matrix.Values())
-				strokeScale := math.Sqrt(math.Abs(matrix.a*matrix.d - matrix.b*matrix.c))
-				for idx, command := range page.Commands {
-					if idx&31 == 0 {
-						if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					if command.Group == RasterGroupNone {
-						command.Transform = RasterMatrix(matrix.Multiply(MatrixFromValues([6]float64(command.Transform))).Values())
-						if command.Stroke != nil {
-							stroke := *command.Stroke
-							stroke.Width *= strokeScale
-							stroke.DashOffset, stroke.Dashes = scaleDashPattern(stroke.DashOffset, stroke.Dashes, strokeScale)
-							command.Stroke = &stroke
-						}
-					}
-					if command.Clip != nil {
-						command.Clip = slices.Clone(command.Clip)
-						for i := range command.Clip {
-							segment := command.Clip[i]
-							segment.End = rasterMat.Apply(segment.End)
-							segment.Control1 = rasterMat.Apply(segment.Control1)
-							segment.Control2 = rasterMat.Apply(segment.Control2)
-							command.Clip[i] = segment
-						}
-					}
-					transformed[idx] = command
-				}
-				targetPage := &RasterPage{Width: c.gfxPageW, Height: c.gfxPageH, DPI: c.renderer.dpi}
-				if err := (DefaultBackend{}).recordRasterCommands(ctx, c.gfxRec, targetPage, transformed, c.gfxScale, c.gfxPxScale, c.gfxPixelH, c.gfxState); err != nil {
-					return err
-				}
-				continue
-			}
 			for _, command := range page.Commands {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -2676,8 +2728,10 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 // 入参: img 印章图像, stamp 印章
 // 返回: error 编译错误
 func (c *semanticCompiler) stampImage(img image.Image, stamp Stamp) error {
-	if _, err := baseimage.PixelDataContext(c.renderer.pageContext, unwrapEncodedImage(img)); err != nil {
-		return err
+	if c.gfxRec == nil {
+		if _, err := baseimage.PixelDataTransientContext(c.renderer.pageContext, unwrapEncodedImage(img)); err != nil {
+			return err
+		}
 	}
 	box := stamp.Box
 	var clip *GeometryPath
@@ -2688,29 +2742,6 @@ func (c *semanticCompiler) stampImage(img image.Image, stamp Stamp) error {
 	bounds := img.Bounds()
 	matrix := TranslationMatrix(box.X, box.Y).Multiply(Matrix{a: box.W / float64(bounds.Dx()), d: box.H / float64(bounds.Dy())}).Multiply(TranslationMatrix(-float64(bounds.Min.X), -float64(bounds.Min.Y)))
 	return c.addImageWithLocality(img, "", matrix, clip, nil, true, false)
-}
-
-// semanticPaintToGfx 将非底纹OFD语义画刷直接映射为gfxgo.Paint，供直录文字与描边复用
-// 入参: paint 语义画刷, shadingMatrix 渐变与网格变换矩阵
-// 返回: gfxgo.Paint 引擎画刷, error 渐变矩阵错误
-func semanticPaintToGfx(paint Paint, shadingMatrix Matrix) (gfxgo.Paint, error) {
-	switch paint.Kind {
-	case PaintSolid:
-		return gfxgo.Solid(gfxgo.FromPremulRGBA(paint.Color)), nil
-	case PaintLinear, PaintRadial:
-		grad, view := semanticGradient(paint, shadingMatrix)
-		if _, ok := view.Invert(); !ok {
-			return gfxgo.Paint{}, fmt.Errorf("invalid shading transform")
-		}
-		return rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: grad}, gfxgo.Affine(view.a, view.b, view.c, view.d, view.e, view.f))
-	case PaintMesh:
-		if _, ok := shadingMatrix.Invert(); !ok {
-			return gfxgo.Paint{}, fmt.Errorf("invalid mesh shading transform")
-		}
-		return rasterPaintToGfx(RasterPaint{Color: paint.Color, Gradient: &RasterGradient{Kind: RasterMesh, Mesh: paint.Mesh}}, gfxgo.Affine(shadingMatrix.a, shadingMatrix.b, shadingMatrix.c, shadingMatrix.d, shadingMatrix.e, shadingMatrix.f))
-	default:
-		return gfxgo.Paint{}, fmt.Errorf("unsupported direct glyph paint kind")
-	}
 }
 
 // drawGfxSurfaceWithClips 将已缓存gfxgo.Surface连同原生裁剪栈直接写入录制器
@@ -2734,6 +2765,13 @@ func (c *semanticCompiler) drawGfxSurfaceWithClips(surf *gfxgo.Surface, bounds i
 	m := c.gfxPxScale.Mul(gfxgo.Affine(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f))
 	if bounds.Min.X != 0 || bounds.Min.Y != 0 {
 		m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
+	}
+	ctx := c.renderer.pageContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if scaled, sb, sm, err := downsampleGfxSurfaceForDisplay(ctx, surf, bounds, m, pm, filter, c.gfxState); err == nil {
+		surf, bounds, m = scaled, sb, sm
 	}
 	pushed := c.pushGfxClipStack(layers, &visible)
 	c.gfxRec.SetMatrix(m)
@@ -2764,81 +2802,72 @@ func (c *semanticCompiler) addGfxImageWithClips(img image.Image, resPath string,
 	return nil
 }
 
-// acquireCompiledImageSurface 为直录gfxgo场景获取图像表面，对无色彩空间转换的原始JPEG与PNG直接解码为Surface并在单页与批导出中池化回收
-// 入参: ctx 取消Context, img 图像, resPath 可选图像资源路径, shared 是否明确跨页共享, pagePrivate 是否页面私有资源, state 录制状态
-// 返回: *gfxgo.Surface 预乘表面, image.Rectangle 像素边界, error 解码或取消错误
-func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
-	rawKey := unwrapEncodedImage(img)
-	encoded, ok := rawKey.(*baseimage.EncodedImage)
-	isJPEG := ok && encoded.MIME() == "image/jpeg" && !encoded.NeedsColorTransform()
-	isPNG := ok && encoded.MIME() == "image/png" && !encoded.NeedsColorTransform()
-	if !isJPEG && !isPNG {
-		return acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
+// localStrokeWidth 按页面设备最小线宽约束折算对象局部描边线宽
+// 入参: width 对象局部线宽, linear 线性变换矩阵
+// 返回: float64 修正后的局部线宽
+func (r *Renderer) localStrokeWidth(width float64, linear Matrix) float64 {
+	scale := math.Sqrt(math.Abs(linear.a*linear.d - linear.b*linear.c))
+	if scale <= 0 {
+		return r.deviceLineWidth(width)
 	}
-	if state.pageSurfaces != nil {
-		if cached, hit := state.pageSurfaces[rawKey]; hit {
-			bounds := img.Bounds()
-			if bounds.Dx() != cached.Width || bounds.Dy() != cached.Height {
-				bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+cached.Width, bounds.Min.Y+cached.Height)
-			}
-			return cached, bounds, nil
+	if width == 0 {
+		return r.deviceLineWidth(0) / scale
+	}
+	if width > 0 {
+		minWidth := r.deviceLineWidth(width*scale) / scale
+		if width < minWidth {
+			return minWidth
 		}
 	}
-	bounds := img.Bounds()
-	pxBytes := int64(bounds.Dx()) * int64(bounds.Dy()) * 4
-	canCache := state.surfaceCache != nil && pxBytes > 0 && pxBytes <= int64(state.surfaceCache.maxItemBytes())
-	var useSharedCache bool
-	if state.batchExport {
-		useSharedCache = canCache && (shared || state.surfaceCache.markAndCheckShared(resPath))
-	} else {
-		useSharedCache = canCache && (shared || (!pagePrivate && pxBytes < sharedSmallImageThreshold) || state.surfaceCache.markAndCheckShared(resPath))
-	}
-	opts := gfxgo.JPEGDecodeOptions{Workers: renderJPEGWorkers(ctx)}
-	decodeDirect := func(pooled bool) (*gfxgo.Surface, error) {
-		if isJPEG {
-			if pooled {
-				return gfxgo.DecodeJPEGToSurfacePooledContext(ctx, encoded.Bytes(), opts)
-			}
-			return gfxgo.DecodeJPEGToSurfaceContext(ctx, encoded.Bytes(), opts)
-		}
-		if pooled {
-			return decodePNGToSurfacePooledContext(ctx, encoded.Bytes())
-		}
-		return decodePNGToSurfaceContext(ctx, encoded.Bytes())
-	}
-	var surf *gfxgo.Surface
-	var err error
-	if useSharedCache {
-		surf, err = state.surfaceCache.cache.load(ctx, rawKey, func() (*gfxgo.Surface, int, error) {
-			s, decErr := decodeDirect(false)
-			if decErr != nil {
-				return nil, 0, decErr
-			}
-			return s, s.Stride * s.Height, nil
-		})
-		if err == nil && resPath != "" {
-			state.surfaceCache.putByPath(resPath, surf)
-		}
-	} else if state.transient {
-		surf, err = decodeDirect(true)
-		if err == nil {
-			state.pooledSurfaces = append(state.pooledSurfaces, surf)
-		}
-	} else {
-		surf, err = decodeDirect(false)
-	}
-	if err != nil {
-		if isPNG && errors.Is(err, errPNGFastPathUnsupported) {
-			return acquireImageSurface(ctx, img, resPath, shared, pagePrivate, state)
-		}
-		return nil, image.Rectangle{}, err
-	}
-	if bounds.Dx() != surf.Width || bounds.Dy() != surf.Height {
-		bounds = image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Min.X+surf.Width, bounds.Min.Y+surf.Height)
-	}
-	if state.pageSurfaces == nil {
-		state.pageSurfaces = make(map[image.Image]*gfxgo.Surface)
-	}
-	state.pageSurfaces[rawKey] = surf
-	return surf, bounds, nil
+	return width
 }
+
+// resolveImageObjectPath 解析图像对象实际引用的规范化包内路径，未绑定归档时返回空串
+// 入参: object 图像对象
+// 返回: string 规范化包内资源路径
+func (r *Renderer) resolveImageObjectPath(object ImageObject) string {
+	if r == nil || r.reader == nil {
+		return ""
+	}
+	primary, fallback := object.ResourceID, object.Substitution
+	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
+		primary, fallback = object.Substitution, object.ResourceID
+	}
+	if resolved, ok := r.reader.resolveResPathScoped(r.pageResources, primary); ok {
+		return cleanPackagePath(r.reader.ResPath(resolved))
+	}
+	if fallback != "" && !sameResourceID(fallback, primary) {
+		if resolved, ok := r.reader.resolveResPathScoped(r.pageResources, fallback); ok {
+			return cleanPackagePath(r.reader.ResPath(resolved))
+		}
+	}
+	return ""
+}
+
+// gfxSharedPatterns 获取挂在Renderer.sharedBackendStates上的线程安全跨页只读底纹子场景缓存
+// 返回: *renderCache[gfxSharedPatternKey, *gfxgo.Scene] 共享底纹子场景缓存
+func (r *Renderer) gfxSharedPatterns() *renderCache[gfxSharedPatternKey, *gfxgo.Scene] {
+	return sharedBackendCache[gfxSharedPatternKey, *gfxgo.Scene](r, gfxSharedPatternCacheKey{}, 16<<20)
+}
+
+// isPageLocalImageObject 判断图像对象是否由当前页面局部资源声明且非模板页资源
+// 入参: object 图像对象
+// 返回: bool 是否为页面私有图像资源
+func (r *Renderer) isPageLocalImageObject(object ImageObject) bool {
+	if r == nil || r.renderingTemplate || len(r.pageResources) == 0 {
+		return false
+	}
+	id := object.ResourceID
+	if object.Substitution != "" && !sameResourceID(object.Substitution, object.ResourceID) && (r.printing || r.dpi >= 300) {
+		id = object.Substitution
+	}
+	for i := len(r.pageResources) - 1; i >= 0; i-- {
+		if p, ok := r.pageResources[i].resPaths.get(id); ok && p != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// clearOnPathCaseChange 标记跨页底纹子场景缓存受包路径大小写兼容模式影响
+func (gfxSharedPatternCacheKey) clearOnPathCaseChange() {}

@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"image/color"
 	"math"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -177,6 +176,150 @@ func sameObjectPath(a, b ObjectPath) bool {
 	return a.ID == b.ID && a.Template == b.Template && a.Annotation == b.Annotation && a.Signature == b.Signature && slices.Equal(a.Children, b.Children)
 }
 
+// scaleTextCodeDeltas 在非重排字号缩放时按行分组缩放同行X/DeltaX并按比例同步缩放行间Y偏移
+// 入参: t 文字对象指针, scale 字号缩放因子
+func scaleTextCodeDeltas(t *TextObject, scale float64) {
+	if len(t.TextCode) == 0 || !finite(scale) || scale <= 0 {
+		return
+	}
+	scaleDelta := func(raw string) string {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return raw
+		}
+		out := make([]string, 0, len(fields))
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == "g" && i+2 < len(fields) {
+				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil && finite(v*scale) {
+					out = append(out, "g", fields[i+1], ofdNumber(v*scale))
+					i += 2
+					continue
+				}
+			}
+			if v, err := strconv.ParseFloat(fields[i], 64); err == nil && finite(v*scale) {
+				out = append(out, ofdNumber(v*scale))
+			} else {
+				out = append(out, fields[i])
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	scaleCoords := func(raw string, origin float64) (string, bool) {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return raw, false
+		}
+		out := make([]string, 0, len(fields))
+		changed := false
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == "g" && i+2 < len(fields) {
+				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil {
+					nv := origin + (v-origin)*scale
+					if finite(nv) {
+						if math.Abs(nv-v) > 1e-6 {
+							changed = true
+						}
+						out = append(out, "g", fields[i+1], ofdNumber(nv))
+						i += 2
+						continue
+					}
+				}
+			}
+			if v, err := strconv.ParseFloat(fields[i], 64); err == nil {
+				nv := origin + (v-origin)*scale
+				if finite(nv) {
+					if math.Abs(nv-v) > 1e-6 {
+						changed = true
+					}
+					out = append(out, ofdNumber(nv))
+					continue
+				}
+			}
+			out = append(out, fields[i])
+		}
+		if !changed {
+			return raw, false
+		}
+		return strings.Join(out, " "), true
+	}
+	type textLineGroup struct {
+		origY   float64
+		scaledY float64
+		baseX   float64
+	}
+	resolved := textCodeOrigins(t.TextCode, 0)
+	firstY, firstYOK := firstPositionValue(resolved[0].Y)
+	var lines []textLineGroup
+	var prevWrittenX, prevWrittenY float64
+	hasPrevX, hasPrevY := false, false
+	for i := range t.TextCode {
+		if t.TextCode[i].DeltaX != "" {
+			t.TextCode[i].DeltaX = scaleDelta(t.TextCode[i].DeltaX)
+		}
+		if t.TextCode[i].DeltaY != "" {
+			t.TextCode[i].DeltaY = scaleDelta(t.TextCode[i].DeltaY)
+		}
+		cx, cxOK := firstPositionValue(resolved[i].X)
+		cy, cyOK := firstPositionValue(resolved[i].Y)
+		if !cxOK || !cyOK || !firstYOK {
+			continue
+		}
+		lineIdx := -1
+		for li := range lines {
+			if math.Abs(cy-lines[li].origY) <= 1e-3 {
+				lineIdx = li
+				break
+			}
+		}
+		var group textLineGroup
+		var targetX, targetY float64
+		if lineIdx < 0 {
+			scaledY := firstY + (cy-firstY)*scale
+			if !finite(scaledY) {
+				scaledY = cy
+			}
+			group = textLineGroup{origY: cy, scaledY: scaledY, baseX: cx}
+			lines = append(lines, group)
+			targetX, targetY = cx, scaledY
+		} else {
+			group = lines[lineIdx]
+			targetX = group.baseX + (cx-group.baseX)*scale
+			if !finite(targetX) {
+				targetX = cx
+			}
+			targetY = group.scaledY
+		}
+		if t.TextCode[i].X != "" {
+			if nextX, changed := scaleCoords(t.TextCode[i].X, group.baseX); changed {
+				t.TextCode[i].X = nextX
+			}
+		} else if hasPrevX && math.Abs(prevWrittenX-targetX) > 1e-6 {
+			t.TextCode[i].X = ofdNumber(targetX)
+		}
+		if t.TextCode[i].Y != "" {
+			if nextY, changed := scaleCoords(t.TextCode[i].Y, firstY); changed {
+				t.TextCode[i].Y = nextY
+			}
+		} else if hasPrevY && math.Abs(prevWrittenY-targetY) > 1e-6 {
+			t.TextCode[i].Y = ofdNumber(targetY)
+		}
+		if t.TextCode[i].X != "" {
+			if vx, ok := firstPositionValue(t.TextCode[i].X); ok {
+				prevWrittenX, hasPrevX = vx, true
+			}
+		} else if !hasPrevX {
+			prevWrittenX, hasPrevX = targetX, true
+		}
+		if t.TextCode[i].Y != "" {
+			if vy, ok := firstPositionValue(t.TextCode[i].Y); ok {
+				prevWrittenY, hasPrevY = vy, true
+			}
+		} else if !hasPrevY {
+			prevWrittenY, hasPrevY = targetY, true
+		}
+	}
+}
+
 // AnalyzeTextSelection 分析同一容器内的横排文字，拒绝重叠及无法可靠映射的布局
 // 入参: page 页面索引, selection 文字选区
 // 返回: TextSelectionAnalysis 阅读顺序与能力, error 选择或布局错误
@@ -291,7 +434,7 @@ func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection
 					if edit.Color != "" {
 						object.TextObject.FillColor = part.TextObject.FillColor
 					}
-					if reflect.DeepEqual(object, node.object) {
+					if graphicObjectEqual(object, node.object) {
 						continue
 					}
 					if err := node.update(object); err != nil {
@@ -310,7 +453,7 @@ func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection
 				continue
 			}
 			next := selectionUpdatedText(part, edit)
-			if !reflect.DeepEqual(next, part.raw) {
+			if !textObjectEqual(next, part.raw) {
 				updates = append(updates, GraphicObject{Type: "TextObject", TextObject: &next})
 			}
 		}
@@ -1112,148 +1255,4 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 		return e.shiftFollowingParagraphs(page, selection.Root, "", index, oldBox, newBox, value.Layout.LineHeight)
 	}
 	return nil
-}
-
-// scaleTextCodeDeltas 在非重排字号缩放时按行分组缩放同行X/DeltaX并按比例同步缩放行间Y偏移
-// 入参: t 文字对象指针, scale 字号缩放因子
-func scaleTextCodeDeltas(t *TextObject, scale float64) {
-	if len(t.TextCode) == 0 || !finite(scale) || scale <= 0 {
-		return
-	}
-	scaleDelta := func(raw string) string {
-		fields := strings.Fields(raw)
-		if len(fields) == 0 {
-			return raw
-		}
-		out := make([]string, 0, len(fields))
-		for i := 0; i < len(fields); i++ {
-			if fields[i] == "g" && i+2 < len(fields) {
-				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil && finite(v*scale) {
-					out = append(out, "g", fields[i+1], ofdNumber(v*scale))
-					i += 2
-					continue
-				}
-			}
-			if v, err := strconv.ParseFloat(fields[i], 64); err == nil && finite(v*scale) {
-				out = append(out, ofdNumber(v*scale))
-			} else {
-				out = append(out, fields[i])
-			}
-		}
-		return strings.Join(out, " ")
-	}
-	scaleCoords := func(raw string, origin float64) (string, bool) {
-		fields := strings.Fields(raw)
-		if len(fields) == 0 {
-			return raw, false
-		}
-		out := make([]string, 0, len(fields))
-		changed := false
-		for i := 0; i < len(fields); i++ {
-			if fields[i] == "g" && i+2 < len(fields) {
-				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil {
-					nv := origin + (v-origin)*scale
-					if finite(nv) {
-						if math.Abs(nv-v) > 1e-6 {
-							changed = true
-						}
-						out = append(out, "g", fields[i+1], ofdNumber(nv))
-						i += 2
-						continue
-					}
-				}
-			}
-			if v, err := strconv.ParseFloat(fields[i], 64); err == nil {
-				nv := origin + (v-origin)*scale
-				if finite(nv) {
-					if math.Abs(nv-v) > 1e-6 {
-						changed = true
-					}
-					out = append(out, ofdNumber(nv))
-					continue
-				}
-			}
-			out = append(out, fields[i])
-		}
-		if !changed {
-			return raw, false
-		}
-		return strings.Join(out, " "), true
-	}
-	type textLineGroup struct {
-		origY   float64
-		scaledY float64
-		baseX   float64
-	}
-	resolved := textCodeOrigins(t.TextCode, 0)
-	firstY, firstYOK := firstPositionValue(resolved[0].Y)
-	var lines []textLineGroup
-	var prevWrittenX, prevWrittenY float64
-	hasPrevX, hasPrevY := false, false
-	for i := range t.TextCode {
-		if t.TextCode[i].DeltaX != "" {
-			t.TextCode[i].DeltaX = scaleDelta(t.TextCode[i].DeltaX)
-		}
-		if t.TextCode[i].DeltaY != "" {
-			t.TextCode[i].DeltaY = scaleDelta(t.TextCode[i].DeltaY)
-		}
-		cx, cxOK := firstPositionValue(resolved[i].X)
-		cy, cyOK := firstPositionValue(resolved[i].Y)
-		if !cxOK || !cyOK || !firstYOK {
-			continue
-		}
-		lineIdx := -1
-		for li := range lines {
-			if math.Abs(cy-lines[li].origY) <= 1e-3 {
-				lineIdx = li
-				break
-			}
-		}
-		var group textLineGroup
-		var targetX, targetY float64
-		if lineIdx < 0 {
-			scaledY := firstY + (cy-firstY)*scale
-			if !finite(scaledY) {
-				scaledY = cy
-			}
-			group = textLineGroup{origY: cy, scaledY: scaledY, baseX: cx}
-			lines = append(lines, group)
-			targetX, targetY = cx, scaledY
-		} else {
-			group = lines[lineIdx]
-			targetX = group.baseX + (cx-group.baseX)*scale
-			if !finite(targetX) {
-				targetX = cx
-			}
-			targetY = group.scaledY
-		}
-		if t.TextCode[i].X != "" {
-			if nextX, changed := scaleCoords(t.TextCode[i].X, group.baseX); changed {
-				t.TextCode[i].X = nextX
-			}
-		} else if hasPrevX && math.Abs(prevWrittenX-targetX) > 1e-6 {
-			t.TextCode[i].X = ofdNumber(targetX)
-		}
-		if t.TextCode[i].Y != "" {
-			if nextY, changed := scaleCoords(t.TextCode[i].Y, firstY); changed {
-				t.TextCode[i].Y = nextY
-			}
-		} else if hasPrevY && math.Abs(prevWrittenY-targetY) > 1e-6 {
-			t.TextCode[i].Y = ofdNumber(targetY)
-		}
-		if t.TextCode[i].X != "" {
-			if vx, ok := firstPositionValue(t.TextCode[i].X); ok {
-				prevWrittenX, hasPrevX = vx, true
-			}
-		} else if !hasPrevX {
-			prevWrittenX, hasPrevX = targetX, true
-		}
-		if t.TextCode[i].Y != "" {
-			if vy, ok := firstPositionValue(t.TextCode[i].Y); ok {
-				prevWrittenY, hasPrevY = vy, true
-			}
-		} else if !hasPrevY {
-			prevWrittenY, hasPrevY = targetY, true
-		}
-	}
 }

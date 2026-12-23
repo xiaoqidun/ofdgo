@@ -15,7 +15,6 @@
 package ofdgo
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -81,6 +80,454 @@ type xpsPositionedCluster struct {
 	text  string
 	start int
 	end   int
+}
+
+// xpsRunHasText 判断单段字形簇是否包含清洗后非空的可搜索原文
+// 入参: run 字形簇列表
+// 返回: bool 是否含有效文本
+func xpsRunHasText(run []xpsPositionedCluster) bool {
+	for _, cl := range run {
+		if cleanGlyphText(cl.text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// xpsRunCanBuildGlyphs 前置校验单段同行字形推进是否有限且单调非负，避免合批延迟阶段才发现不可构建
+// 入参: emSizeXPS DIP字号, hasLin 是否有线性变换, invLin 逆线性矩阵, allGlyphs 字形切片, run 字形簇切片
+// 返回: bool 是否满足单元素Glyphs前置构建约束
+func xpsRunCanBuildGlyphs(emSizeXPS float64, hasLin bool, invLin xpsgo.Matrix, allGlyphs []xpsPositionedGlyph, run []xpsPositionedCluster) bool {
+	if len(run) == 0 || !finite(emSizeXPS) || emSizeXPS <= 0 {
+		return false
+	}
+	var origin xpsgo.Point
+	var prevX float64
+	started := false
+	for _, cl := range run {
+		for _, g := range allGlyphs[cl.start:cl.end] {
+			if !started {
+				origin = xpsgo.Point{X: g.xpsX, Y: g.xpsY}
+				prevX = 0
+				started = true
+				continue
+			}
+			dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
+			if hasLin {
+				dx = invLin.A*dx + invLin.C*dy
+			}
+			adv := (dx - prevX) * 100.0 / emSizeXPS
+			if !finite(adv) || adv < -1e-4 {
+				return false
+			}
+			prevX = dx
+		}
+	}
+	return true
+}
+
+// canMergePendingGlyphRun 判断新文本行是否与当前暂存行样式、文本态一致且位于同一单调递增基线上
+// 入参: pending 当前暂存行, font 字体, emSizeXPS 字号, fill 非预乘色, fauxBold 伪粗体, hasLin 线性标志, runHasText 新行是否含原文, xpsLin 线性矩阵, first 新行首字形, lastNew 新行尾字形, addClusters 新增簇数, addGlyphs 新增字形数
+// 返回: bool 是否可安全合批
+func canMergePendingGlyphRun(
+	pending *xpsPendingGlyphRun,
+	font *xpsExportFont,
+	emSizeXPS float64,
+	fill color.NRGBA,
+	fauxBold bool,
+	hasLin bool,
+	runHasText bool,
+	xpsLin xpsgo.Matrix,
+	first, lastNew xpsPositionedGlyph,
+	addClusters, addGlyphs int,
+) bool {
+	if pending == nil || len(pending.glyphs) == 0 || len(pending.clusters) == 0 {
+		return false
+	}
+	if pending.font != font || pending.fill != fill || pending.fauxBold != fauxBold || pending.hasLin != hasLin || pending.hasText != runHasText {
+		return false
+	}
+	if math.Abs(pending.emSizeXPS-emSizeXPS) > 1e-6 {
+		return false
+	}
+	if hasLin && (math.Abs(pending.xpsLin.A-xpsLin.A) > 1e-6 || math.Abs(pending.xpsLin.B-xpsLin.B) > 1e-6 || math.Abs(pending.xpsLin.C-xpsLin.C) > 1e-6 || math.Abs(pending.xpsLin.D-xpsLin.D) > 1e-6) {
+		return false
+	}
+	if len(pending.clusters)+addClusters > 4096 || len(pending.glyphs)+addGlyphs > 4096 {
+		return false
+	}
+	last := pending.glyphs[len(pending.glyphs)-1]
+	dx, dy := first.xpsX-last.xpsX, first.xpsY-last.xpsY
+	if hasLin {
+		dx, dy = pending.invLin.A*dx+pending.invLin.C*dy, pending.invLin.B*dx+pending.invLin.D*dy
+	}
+	if math.Abs(dy) > 1e-2 || dx < 0 || dx > emSizeXPS*12 {
+		return false
+	}
+	origin := pending.glyphs[0]
+	dx0, dy0 := first.xpsX-origin.xpsX, first.xpsY-origin.xpsY
+	dx1, dy1 := lastNew.xpsX-origin.xpsX, lastNew.xpsY-origin.xpsY
+	if hasLin {
+		dx0, dy0 = pending.invLin.A*dx0+pending.invLin.C*dy0, pending.invLin.B*dx0+pending.invLin.D*dy0
+		dx1, dy1 = pending.invLin.A*dx1+pending.invLin.C*dy1, pending.invLin.B*dx1+pending.invLin.D*dy1
+	}
+	return math.Abs(dy0) <= 1e-2 && dx0 >= 0 && math.Abs(dy1) <= 1e-2 && dx1 >= dx0
+}
+
+// buildNativeXPSDirectGradientBrush 按OFD渐变几何与矩阵构造值类型XPS原生流式渐变画刷，避免*xpsgo.Brush堆分配
+// 入参: kind 渐变类型, start 起点或起始圆心, end 终点或结束圆心, r0 起始半径, r1 结束半径, stops XPS色标, spread 延展模式, m 局部到页面毫米变换矩阵, matStorage 调用方栈上矩阵存储指针
+// 返回: xpsgo.DirectBrush XPS流式画刷值, bool 是否可原生表示
+func buildNativeXPSDirectGradientBrush(kind PaintKind, start, end Point, r0, r1 float64, stops []xpsgo.GradientStop, spread xpsgo.SpreadMethod, m Matrix, matStorage *xpsgo.Matrix) (xpsgo.DirectBrush, bool) {
+	if len(stops) == 0 {
+		return xpsgo.DirectBrush{}, false
+	}
+	if len(stops) == 1 {
+		return xpsgo.ColorDirectBrush(stops[0].Color), true
+	}
+	u := codecxps.UnitPerMM
+	toXPS := func(pt Point) xpsgo.Point {
+		tx, ty := m.Transform(pt.X, pt.Y)
+		return xpsgo.Point{X: tx * u, Y: ty * u}
+	}
+	*matStorage = xpsgo.Matrix{A: m.a * u, B: m.b * u, C: m.c * u, D: m.d * u, E: m.e * u, F: m.f * u}
+	if kind == PaintLinear {
+		var b xpsgo.DirectBrush
+		if matrixIsSimilarity(m) {
+			b = xpsgo.LinearGradientDirectBrush(toXPS(start), toXPS(end), stops)
+		} else {
+			b = xpsgo.LinearGradientDirectBrush(xpsgo.Point{X: start.X, Y: start.Y}, xpsgo.Point{X: end.X, Y: end.Y}, stops)
+			b.Transform = matStorage
+		}
+		b.SpreadMethod = spread
+		return b, true
+	}
+	c0, c1 := start, end
+	if r0 > r1 {
+		c0, c1 = c1, c0
+		r0, r1 = r1, r0
+		rev := make([]xpsgo.GradientStop, len(stops))
+		for i, st := range stops {
+			rev[len(stops)-1-i] = xpsgo.GradientStop{Offset: clampUnit(1.0 - st.Offset), Color: st.Color}
+		}
+		stops = rev
+	}
+	if r1 <= 1e-6 {
+		return xpsgo.ColorDirectBrush(stops[len(stops)-1].Color), true
+	}
+	if r0 > 1e-6 {
+		if math.Hypot(c1.X-c0.X, c1.Y-c0.Y) > 1e-6 {
+			return xpsgo.DirectBrush{}, false
+		}
+		r0Ratio := clampUnit(r0 / r1)
+		remapped := make([]xpsgo.GradientStop, 0, len(stops)+1)
+		remapped = append(remapped, xpsgo.GradientStop{Offset: 0, Color: stops[0].Color})
+		for _, st := range stops {
+			remapped = append(remapped, xpsgo.GradientStop{
+				Offset: clampUnit(r0Ratio + st.Offset*(1.0-r0Ratio)),
+				Color:  st.Color,
+			})
+		}
+		stops = remapped
+	}
+	axisAligned := math.Abs(m.b) <= 1e-9 && math.Abs(m.c) <= 1e-9 && m.a > 0 && m.d > 0
+	var b xpsgo.DirectBrush
+	if axisAligned {
+		sx := math.Hypot(m.a, m.b) * u
+		sy := math.Hypot(m.c, m.d) * u
+		b = xpsgo.RadialGradientDirectBrush(toXPS(c1), toXPS(c0), max(1e-6, r1*sx), max(1e-6, r1*sy), stops)
+	} else {
+		rad := max(1e-6, r1)
+		b = xpsgo.RadialGradientDirectBrush(xpsgo.Point{X: c1.X, Y: c1.Y}, xpsgo.Point{X: c0.X, Y: c0.Y}, rad, rad, stops)
+		b.Transform = matStorage
+	}
+	b.SpreadMethod = spread
+	return b, true
+}
+
+// isPackedGlyphRune 判断码点是否落入内部打包字形私用区范围
+// 入参: ch Unicode码点
+// 返回: bool 是否为内部打包私用区码点
+func isPackedGlyphRune(ch rune) bool {
+	return ch >= 0xF0000 && ch <= 0xFFFFF
+}
+
+// cleanGlyphText 过滤内部打包私用区码点、非法UTF-8与XML 1.0禁止字符，并将换行规范为空格以符合XPS UnicodeString约束
+// 入参: s 候选文本
+// 返回: string 清洗后文本
+func cleanGlyphText(s string) string {
+	if s == "" {
+		return ""
+	}
+	clean := true
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' {
+				clean = false
+				break
+			}
+			i++
+			continue
+		}
+		ch, size := utf8.DecodeRuneInString(s[i:])
+		if (ch == utf8.RuneError && size == 1) || isPackedGlyphRune(ch) || !((ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD) || (ch >= 0x10000 && ch <= 0x10FFFF)) {
+			if isPackedGlyphRune(ch) {
+				return ""
+			}
+			clean = false
+			break
+		}
+		i += size
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		ch, size := utf8.DecodeRuneInString(s[i:])
+		if ch == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if isPackedGlyphRune(ch) {
+			return ""
+		}
+		if ch == '\r' || ch == '\n' {
+			b.WriteByte(' ')
+		} else if ch == '\t' || (ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD) || (ch >= 0x10000 && ch <= 0x10FFFF) {
+			b.WriteRune(ch)
+		}
+		i += size
+	}
+	return b.String()
+}
+
+// xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
+// 入参: boundsCache 单工作Goroutine归一化EM字形包围盒缓存, scratch 可选页级复用缓冲, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, rc 已解析页面裁剪
+// 返回: bool 是否需要输出裁剪容器
+func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScratch, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, rc *resolvedClip) bool {
+	if rc == nil || rc.none() {
+		return false
+	}
+	if !rc.hasRect {
+		return true
+	}
+	rect := rc.rect
+	if prepared == nil || metrics == nil || len(glyphs) == 0 {
+		return true
+	}
+	boldPad := 0.0
+	if fauxBold > 0 {
+		boldPad = sizeMM * fauxBold * 2
+	}
+	const tol = 1e-4
+	minX, minY := rect.X-tol, rect.Y-tol
+	maxX, maxY := rect.X+rect.W+tol, rect.Y+rect.H+tol
+	var isDefaultGeom bool
+	switch geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		isDefaultGeom = true
+	}
+	if boundsCache != nil && isDefaultGeom {
+		key := xpsGlyphBoundsKey{digest: prepared.digest}
+		if key.digest == ([32]byte{}) {
+			key.font = prepared
+		}
+		sfnt, hasSFNT := asSFNTFontMetrics(metrics)
+		invUPEM := 0.0
+		if hasSFNT && sfnt.UnitsPerEm() > 0 {
+			invUPEM = 1.0 / float64(sfnt.UnitsPerEm())
+		}
+		glyphExceeds := func(emBox Box, g xpsPositionedGlyph) bool {
+			if emBox == (Box{}) {
+				return false
+			}
+			lb := Box{X: emBox.X * sizeMM, Y: emBox.Y * sizeMM, W: emBox.W * sizeMM, H: emBox.H * sizeMM}
+			if boldPad > 0 {
+				lb.X -= boldPad
+				lb.Y -= boldPad
+				lb.W += boldPad * 2
+				lb.H += boldPad * 2
+			}
+			box := gm.TransformBox(lb)
+			box.X += g.mmX
+			box.Y += g.mmY
+			return box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY
+		}
+		var missing []uint16
+		var pending []int
+		var seen map[uint16]struct{}
+		for i, g := range glyphs {
+			key.gid = g.gid
+			if emBox, hit := boundsCache[key]; hit {
+				if glyphExceeds(emBox, g) {
+					return true
+				}
+				continue
+			}
+			if invUPEM > 0 {
+				if xMin, yMin, xMax, yMax, empty, ok := sfnt.outlines.FastGlyphBounds(g.gid); ok {
+					if empty {
+						boundsCache[key] = Box{}
+						continue
+					}
+					fastBox := Box{
+						X: float64(xMin) * invUPEM,
+						Y: -float64(yMax) * invUPEM,
+						W: float64(xMax-xMin) * invUPEM,
+						H: float64(yMax-yMin) * invUPEM,
+					}
+					if !glyphExceeds(fastBox, g) {
+						continue
+					}
+				}
+			}
+			pending = append(pending, i)
+			if seen == nil {
+				seen = make(map[uint16]struct{})
+			}
+			if _, dup := seen[g.gid]; !dup {
+				seen[g.gid] = struct{}{}
+				missing = append(missing, g.gid)
+			}
+		}
+		if len(pending) == 0 {
+			return false
+		}
+		var dst []GeometryPath
+		if scratch != nil {
+			dst = scratch.scratchOutlines[:0]
+		}
+		outlines, err := r.preparedOutlinesEM(prepared, metrics, missing, dst)
+		if scratch != nil {
+			scratch.scratchOutlines = outlines
+		}
+		if err != nil {
+			return true
+		}
+		for i, gid := range missing {
+			var lb Box
+			if len(outlines[i]) > 0 {
+				lb, err = geometry.Bounds(outlines[i])
+				if err != nil {
+					return true
+				}
+			}
+			key.gid = gid
+			boundsCache[key] = lb
+		}
+		for _, idx := range pending {
+			g := glyphs[idx]
+			key.gid = g.gid
+			if glyphExceeds(boundsCache[key], g) {
+				return true
+			}
+		}
+		return false
+	}
+	gids := make([]uint16, len(glyphs))
+	for i, g := range glyphs {
+		gids[i] = g.gid
+	}
+	outlines, err := r.preparedOutlines(prepared, metrics, gids, sizeMM)
+	if err != nil {
+		return true
+	}
+	for i, g := range glyphs {
+		if len(outlines[i]) == 0 {
+			continue
+		}
+		lb, err := geometry.Bounds(outlines[i])
+		if err != nil {
+			return true
+		}
+		if boldPad > 0 {
+			lb.X -= boldPad
+			lb.Y -= boldPad
+			lb.W += boldPad * 2
+			lb.H += boldPad * 2
+		}
+		box := gm.TransformBox(lb)
+		box.X += g.mmX
+		box.Y += g.mmY
+		if box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY {
+			return true
+		}
+	}
+	return false
+}
+
+// xpsResolveRuneGID 零分配解析单个Unicode码点对应的字体GID，空白字符缺失时回退空格字形
+// 入参: metrics 字体度量, numGlyphs 字体总字形数, ch Unicode码点
+// 返回: uint16 字形编号, bool 是否成功解析
+func xpsResolveRuneGID(metrics FontMetrics, numGlyphs int, ch rune) (uint16, bool) {
+	if gid := metrics.GlyphIndex(ch); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
+		return gid, true
+	}
+	if unicode.IsSpace(ch) {
+		if spaceID := metrics.GlyphIndex(' '); spaceID != 0 && (numGlyphs <= 0 || int(spaceID) < numGlyphs) {
+			return spaceID, true
+		}
+	}
+	return 0, false
+}
+
+// xpsResolveGlyphID 解析OFD字形对应的唯一字体GID，空白字符缺失时回退空格字形
+// 入参: metrics 字体度量, numGlyphs 字体总字形数, glyph OFD字形描述
+// 返回: uint16 字形编号, bool 是否成功解析
+func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uint16, bool) {
+	if glyph.GlyphID > 0 && glyph.GlyphID <= 0xFFFF && (numGlyphs <= 0 || glyph.GlyphID < numGlyphs) {
+		return uint16(glyph.GlyphID), true
+	}
+	if glyph.GlyphID < 0 {
+		runes := []rune(glyph.Text)
+		if len(runes) == 1 {
+			if gid := metrics.GlyphIndex(runes[0]); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
+				return gid, true
+			}
+		}
+	}
+	if strings.TrimSpace(glyph.Text) == "" {
+		if spaceID := metrics.GlyphIndex(' '); spaceID != 0 && (numGlyphs <= 0 || int(spaceID) < numGlyphs) {
+			return spaceID, true
+		}
+	}
+	return 0, false
+}
+
+// xpsCapFromString 将OFD线帽字符串映射为XPS LineCap
+// 入参: cap 线帽名
+// 返回: xpsgo.LineCap XPS线帽
+func xpsCapFromString(cap string) xpsgo.LineCap {
+	switch cap {
+	case "Round":
+		return xpsgo.LineCapRound
+	case "Square":
+		return xpsgo.LineCapSquare
+	default:
+		return xpsgo.LineCapFlat
+	}
+}
+
+// xpsJoinFromOptions 将OFD线段连接与斜接上限映射为XPS LineJoin与有效MiterLimit
+// 入参: join 连接样式名, limit 斜接上限
+// 返回: xpsgo.LineJoin XPS连接样式, float64 斜接上限
+func xpsJoinFromOptions(join string, limit float64) (xpsgo.LineJoin, float64) {
+	switch join {
+	case "Round":
+		return xpsgo.LineJoinRound, 0
+	case "Bevel":
+		return xpsgo.LineJoinBevel, 0
+	default:
+		if limit > 0 && limit < 1 {
+			return xpsgo.LineJoinBevel, 0
+		}
+		if limit <= 0 {
+			limit = 10
+		}
+		return xpsgo.LineJoinMiter, limit
+	}
 }
 
 // ensureScratch 返回当前渲染器可复用的临时缓冲集合，缺省时按需惰性创建
@@ -306,98 +753,6 @@ func (r *xpsPageRenderer) flushPendingGlyphs() {
 	}
 }
 
-// xpsRunHasText 判断单段字形簇是否包含清洗后非空的可搜索原文
-// 入参: run 字形簇列表
-// 返回: bool 是否含有效文本
-func xpsRunHasText(run []xpsPositionedCluster) bool {
-	for _, cl := range run {
-		if cleanGlyphText(cl.text) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// xpsRunCanBuildGlyphs 前置校验单段同行字形推进是否有限且单调非负，避免合批延迟阶段才发现不可构建
-// 入参: emSizeXPS DIP字号, hasLin 是否有线性变换, invLin 逆线性矩阵, allGlyphs 字形切片, run 字形簇切片
-// 返回: bool 是否满足单元素Glyphs前置构建约束
-func xpsRunCanBuildGlyphs(emSizeXPS float64, hasLin bool, invLin xpsgo.Matrix, allGlyphs []xpsPositionedGlyph, run []xpsPositionedCluster) bool {
-	if len(run) == 0 || !finite(emSizeXPS) || emSizeXPS <= 0 {
-		return false
-	}
-	var origin xpsgo.Point
-	var prevX float64
-	started := false
-	for _, cl := range run {
-		for _, g := range allGlyphs[cl.start:cl.end] {
-			if !started {
-				origin = xpsgo.Point{X: g.xpsX, Y: g.xpsY}
-				prevX = 0
-				started = true
-				continue
-			}
-			dx, dy := g.xpsX-origin.X, g.xpsY-origin.Y
-			if hasLin {
-				dx = invLin.A*dx + invLin.C*dy
-			}
-			adv := (dx - prevX) * 100.0 / emSizeXPS
-			if !finite(adv) || adv < -1e-4 {
-				return false
-			}
-			prevX = dx
-		}
-	}
-	return true
-}
-
-// canMergePendingGlyphRun 判断新文本行是否与当前暂存行样式、文本态一致且位于同一单调递增基线上
-// 入参: pending 当前暂存行, font 字体, emSizeXPS 字号, fill 非预乘色, fauxBold 伪粗体, hasLin 线性标志, runHasText 新行是否含原文, xpsLin 线性矩阵, first 新行首字形, lastNew 新行尾字形, addClusters 新增簇数, addGlyphs 新增字形数
-// 返回: bool 是否可安全合批
-func canMergePendingGlyphRun(
-	pending *xpsPendingGlyphRun,
-	font *xpsExportFont,
-	emSizeXPS float64,
-	fill color.NRGBA,
-	fauxBold bool,
-	hasLin bool,
-	runHasText bool,
-	xpsLin xpsgo.Matrix,
-	first, lastNew xpsPositionedGlyph,
-	addClusters, addGlyphs int,
-) bool {
-	if pending == nil || len(pending.glyphs) == 0 || len(pending.clusters) == 0 {
-		return false
-	}
-	if pending.font != font || pending.fill != fill || pending.fauxBold != fauxBold || pending.hasLin != hasLin || pending.hasText != runHasText {
-		return false
-	}
-	if math.Abs(pending.emSizeXPS-emSizeXPS) > 1e-6 {
-		return false
-	}
-	if hasLin && (math.Abs(pending.xpsLin.A-xpsLin.A) > 1e-6 || math.Abs(pending.xpsLin.B-xpsLin.B) > 1e-6 || math.Abs(pending.xpsLin.C-xpsLin.C) > 1e-6 || math.Abs(pending.xpsLin.D-xpsLin.D) > 1e-6) {
-		return false
-	}
-	if len(pending.clusters)+addClusters > 4096 || len(pending.glyphs)+addGlyphs > 4096 {
-		return false
-	}
-	last := pending.glyphs[len(pending.glyphs)-1]
-	dx, dy := first.xpsX-last.xpsX, first.xpsY-last.xpsY
-	if hasLin {
-		dx, dy = pending.invLin.A*dx+pending.invLin.C*dy, pending.invLin.B*dx+pending.invLin.D*dy
-	}
-	if math.Abs(dy) > 1e-2 || dx < 0 || dx > emSizeXPS*12 {
-		return false
-	}
-	origin := pending.glyphs[0]
-	dx0, dy0 := first.xpsX-origin.xpsX, first.xpsY-origin.xpsY
-	dx1, dy1 := lastNew.xpsX-origin.xpsX, lastNew.xpsY-origin.xpsY
-	if hasLin {
-		dx0, dy0 = pending.invLin.A*dx0+pending.invLin.C*dy0, pending.invLin.B*dx0+pending.invLin.D*dy0
-		dx1, dy1 = pending.invLin.A*dx1+pending.invLin.C*dy1, pending.invLin.B*dx1+pending.invLin.D*dy1
-	}
-	return math.Abs(dy0) <= 1e-2 && dx0 >= 0 && math.Abs(dy1) <= 1e-2 && dx1 >= dx0
-}
-
 // DrawObject 将单个OFD图形对象按类型分发写入XPS页面，实现PageVisitor
 // 入参: object 图形对象, state 继承状态
 // 返回: error 渲染或编码错误
@@ -469,26 +824,10 @@ func (r *xpsPageRenderer) DrawStamp(stamp Stamp) error {
 	return r.emitImage(img, placed, clip)
 }
 
-// drawOFDStamp 将OFD矢量印章渲染为带缩放定位、骑缝裁剪与透明度隔离的XPS Canvas子树
+// drawOFDStamp 将OFD矢量印章渲染为带缩放定位、骑缝裁剪与透明度隔离的XPS Canvas子树，并跨页复用已解析印章
 // 入参: s 印章定义
 // 返回: error 渲染或解析错误
 func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
-	var readerOpts []ReaderOption
-	if rt := r.renderer.runtime(); rt != nil {
-		readerOpts = append(readerOpts, WithRuntime(rt))
-	}
-	if r.renderer.compatibility.IgnorePathCase {
-		readerOpts = append(readerOpts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
-	}
-	reader, err := NewReader(&Input{reader: bytes.NewReader(s.Data), size: int64(len(s.Data))}, readerOpts...)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	doc, err := reader.docContext(r.ctx)
-	if err != nil {
-		return err
-	}
 	clipBox := s.Box
 	if s.Clip != nil {
 		x0 := max(clipBox.X, s.Box.X+s.Clip.X)
@@ -500,36 +839,31 @@ func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
 		}
 		clipBox = Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 	}
-	u := codecxps.UnitPerMM
-	child := r.renderer.syncChildRenderer(reader)
-	child.transparentBackground = true
-	child.compatibility = CompatibilityOptions{
-		IgnorePathCase:             r.renderer.compatibility.IgnorePathCase,
-		RelaxImageMask:             r.renderer.compatibility.RelaxImageMask,
-		TransparentStampBackground: r.renderer.compatibility.TransparentStampBackground,
+	cached, err := r.session.getOrLoadOFDStamp(r.ctx, r.renderer, s.Data)
+	if err != nil {
+		return err
 	}
-	child.renderingStamp = true
+	if len(cached.pages) == 0 {
+		return nil
+	}
+	child := cached.template
+	if r.session.pageWorkers > 1 {
+		forked, fErr := cached.template.Fork(r.ctx)
+		if fErr != nil {
+			return fErr
+		}
+		forked.transparentBackground = true
+		forked.compatibility = cached.template.compatibility
+		forked.renderingStamp = true
+		defer forked.Close()
+		child = forked
+	}
+	u := codecxps.UnitPerMM
 	alpha := r.renderer.compatibility.stampAlphaByte()
 	r.flushPendingGlyphs()
 	pushedOuter := false
-	for _, ref := range doc.Pages.Page {
-		content, err := reader.readPageContentUncached(r.ctx, ref, false)
-		if err != nil {
-			if pushedOuter {
-				_ = r.builder.PopCanvas()
-			}
-			return err
-		}
-		sealBox, err := child.PageBoxContext(r.ctx, content)
-		if err != nil {
-			if pushedOuter {
-				_ = r.builder.PopCanvas()
-			}
-			return err
-		}
-		if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
-			continue
-		}
+	for _, pg := range cached.pages {
+		sealBox := pg.box
 		if !pushedOuter {
 			clipGeo, err := r.ensureScratch().clipGB.Reset(xpsgo.GeometryNonZero).
 				Rect(xpsgo.Rect{X: clipBox.X * u, Y: clipBox.Y * u, Width: clipBox.W * u, Height: clipBox.H * u}).
@@ -568,7 +902,7 @@ func (r *xpsPageRenderer) drawOFDStamp(s Stamp) error {
 			heightMM:    sealBox.H,
 			glyphBounds: r.glyphBounds,
 		}
-		renderErr := subPR.renderPage(content, false)
+		renderErr := subPR.renderPage(pg.content, false)
 		popErr := r.builder.PopCanvas()
 		if renderErr != nil {
 			_ = r.builder.PopCanvas()
@@ -1309,76 +1643,6 @@ func (r *xpsPageRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd b
 	})
 }
 
-// buildNativeXPSDirectGradientBrush 按OFD渐变几何与矩阵构造值类型XPS原生流式渐变画刷，避免*xpsgo.Brush堆分配
-// 入参: kind 渐变类型, start 起点或起始圆心, end 终点或结束圆心, r0 起始半径, r1 结束半径, stops XPS色标, spread 延展模式, m 局部到页面毫米变换矩阵, matStorage 调用方栈上矩阵存储指针
-// 返回: xpsgo.DirectBrush XPS流式画刷值, bool 是否可原生表示
-func buildNativeXPSDirectGradientBrush(kind PaintKind, start, end Point, r0, r1 float64, stops []xpsgo.GradientStop, spread xpsgo.SpreadMethod, m Matrix, matStorage *xpsgo.Matrix) (xpsgo.DirectBrush, bool) {
-	if len(stops) == 0 {
-		return xpsgo.DirectBrush{}, false
-	}
-	if len(stops) == 1 {
-		return xpsgo.ColorDirectBrush(stops[0].Color), true
-	}
-	u := codecxps.UnitPerMM
-	toXPS := func(pt Point) xpsgo.Point {
-		tx, ty := m.Transform(pt.X, pt.Y)
-		return xpsgo.Point{X: tx * u, Y: ty * u}
-	}
-	*matStorage = xpsgo.Matrix{A: m.a * u, B: m.b * u, C: m.c * u, D: m.d * u, E: m.e * u, F: m.f * u}
-	if kind == PaintLinear {
-		var b xpsgo.DirectBrush
-		if matrixIsSimilarity(m) {
-			b = xpsgo.LinearGradientDirectBrush(toXPS(start), toXPS(end), stops)
-		} else {
-			b = xpsgo.LinearGradientDirectBrush(xpsgo.Point{X: start.X, Y: start.Y}, xpsgo.Point{X: end.X, Y: end.Y}, stops)
-			b.Transform = matStorage
-		}
-		b.SpreadMethod = spread
-		return b, true
-	}
-	c0, c1 := start, end
-	if r0 > r1 {
-		c0, c1 = c1, c0
-		r0, r1 = r1, r0
-		rev := make([]xpsgo.GradientStop, len(stops))
-		for i, st := range stops {
-			rev[len(stops)-1-i] = xpsgo.GradientStop{Offset: clampUnit(1.0 - st.Offset), Color: st.Color}
-		}
-		stops = rev
-	}
-	if r1 <= 1e-6 {
-		return xpsgo.ColorDirectBrush(stops[len(stops)-1].Color), true
-	}
-	if r0 > 1e-6 {
-		if math.Hypot(c1.X-c0.X, c1.Y-c0.Y) > 1e-6 {
-			return xpsgo.DirectBrush{}, false
-		}
-		r0Ratio := clampUnit(r0 / r1)
-		remapped := make([]xpsgo.GradientStop, 0, len(stops)+1)
-		remapped = append(remapped, xpsgo.GradientStop{Offset: 0, Color: stops[0].Color})
-		for _, st := range stops {
-			remapped = append(remapped, xpsgo.GradientStop{
-				Offset: clampUnit(r0Ratio + st.Offset*(1.0-r0Ratio)),
-				Color:  st.Color,
-			})
-		}
-		stops = remapped
-	}
-	axisAligned := math.Abs(m.b) <= 1e-9 && math.Abs(m.c) <= 1e-9 && m.a > 0 && m.d > 0
-	var b xpsgo.DirectBrush
-	if axisAligned {
-		sx := math.Hypot(m.a, m.b) * u
-		sy := math.Hypot(m.c, m.d) * u
-		b = xpsgo.RadialGradientDirectBrush(toXPS(c1), toXPS(c0), max(1e-6, r1*sx), max(1e-6, r1*sy), stops)
-	} else {
-		rad := max(1e-6, r1)
-		b = xpsgo.RadialGradientDirectBrush(xpsgo.Point{X: c1.X, Y: c1.Y}, xpsgo.Point{X: c0.X, Y: c0.Y}, rad, rad, stops)
-		b.Transform = matStorage
-	}
-	b.SpreadMethod = spread
-	return b, true
-}
-
 // fillRasterizedShading 使用光栅后端局部采样复杂渐变或网格为XPS图像画刷
 // 入参: path 填充路径, paint 渐变或网格画刷, evenOdd 是否奇偶填充, clip 可选裁剪, shdMatrix 渐变矩阵
 // 返回: error 渲染或编码错误
@@ -1801,274 +2065,6 @@ func (r *xpsPageRenderer) drawTextObject(object TextObject, state RenderState) e
 	return nil
 }
 
-// isPackedGlyphRune 判断码点是否落入内部打包字形私用区范围
-// 入参: ch Unicode码点
-// 返回: bool 是否为内部打包私用区码点
-func isPackedGlyphRune(ch rune) bool {
-	return ch >= 0xF0000 && ch <= 0xFFFFF
-}
-
-// cleanGlyphText 过滤内部打包私用区码点、非法UTF-8与XML 1.0禁止字符，并将换行规范为空格以符合XPS UnicodeString约束
-// 入参: s 候选文本
-// 返回: string 清洗后文本
-func cleanGlyphText(s string) string {
-	if s == "" {
-		return ""
-	}
-	clean := true
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b < 0x20 && b != '\t' {
-				clean = false
-				break
-			}
-			i++
-			continue
-		}
-		ch, size := utf8.DecodeRuneInString(s[i:])
-		if (ch == utf8.RuneError && size == 1) || isPackedGlyphRune(ch) || !((ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD) || (ch >= 0x10000 && ch <= 0x10FFFF)) {
-			if isPackedGlyphRune(ch) {
-				return ""
-			}
-			clean = false
-			break
-		}
-		i += size
-	}
-	if clean {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		ch, size := utf8.DecodeRuneInString(s[i:])
-		if ch == utf8.RuneError && size == 1 {
-			i++
-			continue
-		}
-		if isPackedGlyphRune(ch) {
-			return ""
-		}
-		if ch == '\r' || ch == '\n' {
-			b.WriteByte(' ')
-		} else if ch == '\t' || (ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD) || (ch >= 0x10000 && ch <= 0x10FFFF) {
-			b.WriteRune(ch)
-		}
-		i += size
-	}
-	return b.String()
-}
-
-// reverseCmapTable 惰性解析并并发安全缓存字体GID到Unicode的反向映射表
-// 入参: metrics 字体度量, data 原始SFNT字体字节
-// 返回: map[uint16]rune 反向映射表
-func (f *xpsExportFont) reverseCmapTable(metrics FontMetrics, data []byte) map[uint16]rune {
-	f.reverseOnce.Do(func() {
-		if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
-			f.reverseCmap = basefont.ReverseCmap(sfnt.Tables["cmap"])
-			return
-		}
-		if tables, err := basefont.FileTables(data, 0); err == nil {
-			f.reverseCmap = basefont.ReverseCmap(tables["cmap"])
-		}
-	})
-	return f.reverseCmap
-}
-
-// xpsTextNeedsClip 判断文本对象是否需要外层XPS裁剪，已完整覆盖全部字形的矩形裁剪可直接省略
-// 入参: boundsCache 单工作Goroutine归一化EM字形包围盒缓存, scratch 可选页级复用缓冲, r 渲染器, geometry 几何后端, prepared 已准备字体, metrics 字体度量, sizeMM 字号(毫米), glyphs 已定位字形列表, gm 字形线性矩阵, fauxBold 伪粗体, rc 已解析页面裁剪
-// 返回: bool 是否需要输出裁剪容器
-func xpsTextNeedsClip(boundsCache map[xpsGlyphBoundsKey]Box, scratch *xpsPageScratch, r *Renderer, geometry GeometryBackend, prepared *PreparedFont, metrics FontMetrics, sizeMM float64, glyphs []xpsPositionedGlyph, gm Matrix, fauxBold float64, rc *resolvedClip) bool {
-	if rc == nil || rc.none() {
-		return false
-	}
-	if !rc.hasRect {
-		return true
-	}
-	rect := rc.rect
-	if prepared == nil || metrics == nil || len(glyphs) == 0 {
-		return true
-	}
-	boldPad := 0.0
-	if fauxBold > 0 {
-		boldPad = sizeMM * fauxBold * 2
-	}
-	const tol = 1e-4
-	minX, minY := rect.X-tol, rect.Y-tol
-	maxX, maxY := rect.X+rect.W+tol, rect.Y+rect.H+tol
-	var isDefaultGeom bool
-	switch geometry.(type) {
-	case DefaultBackend, *DefaultBackend:
-		isDefaultGeom = true
-	}
-	if boundsCache != nil && isDefaultGeom {
-		key := xpsGlyphBoundsKey{digest: prepared.digest}
-		if key.digest == ([32]byte{}) {
-			key.font = prepared
-		}
-		sfnt, hasSFNT := asSFNTFontMetrics(metrics)
-		invUPEM := 0.0
-		if hasSFNT && sfnt.UnitsPerEm() > 0 {
-			invUPEM = 1.0 / float64(sfnt.UnitsPerEm())
-		}
-		glyphExceeds := func(emBox Box, g xpsPositionedGlyph) bool {
-			if emBox == (Box{}) {
-				return false
-			}
-			lb := Box{X: emBox.X * sizeMM, Y: emBox.Y * sizeMM, W: emBox.W * sizeMM, H: emBox.H * sizeMM}
-			if boldPad > 0 {
-				lb.X -= boldPad
-				lb.Y -= boldPad
-				lb.W += boldPad * 2
-				lb.H += boldPad * 2
-			}
-			box := gm.TransformBox(lb)
-			box.X += g.mmX
-			box.Y += g.mmY
-			return box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY
-		}
-		var missing []uint16
-		var pending []int
-		var seen map[uint16]struct{}
-		for i, g := range glyphs {
-			key.gid = g.gid
-			if emBox, hit := boundsCache[key]; hit {
-				if glyphExceeds(emBox, g) {
-					return true
-				}
-				continue
-			}
-			if invUPEM > 0 {
-				if xMin, yMin, xMax, yMax, empty, ok := sfnt.outlines.FastGlyphBounds(g.gid); ok {
-					if empty {
-						boundsCache[key] = Box{}
-						continue
-					}
-					fastBox := Box{
-						X: float64(xMin) * invUPEM,
-						Y: -float64(yMax) * invUPEM,
-						W: float64(xMax-xMin) * invUPEM,
-						H: float64(yMax-yMin) * invUPEM,
-					}
-					if !glyphExceeds(fastBox, g) {
-						continue
-					}
-				}
-			}
-			pending = append(pending, i)
-			if seen == nil {
-				seen = make(map[uint16]struct{})
-			}
-			if _, dup := seen[g.gid]; !dup {
-				seen[g.gid] = struct{}{}
-				missing = append(missing, g.gid)
-			}
-		}
-		if len(pending) == 0 {
-			return false
-		}
-		var dst []GeometryPath
-		if scratch != nil {
-			dst = scratch.scratchOutlines[:0]
-		}
-		outlines, err := r.preparedOutlinesEM(prepared, metrics, missing, dst)
-		if scratch != nil {
-			scratch.scratchOutlines = outlines
-		}
-		if err != nil {
-			return true
-		}
-		for i, gid := range missing {
-			var lb Box
-			if len(outlines[i]) > 0 {
-				lb, err = geometry.Bounds(outlines[i])
-				if err != nil {
-					return true
-				}
-			}
-			key.gid = gid
-			boundsCache[key] = lb
-		}
-		for _, idx := range pending {
-			g := glyphs[idx]
-			key.gid = g.gid
-			if glyphExceeds(boundsCache[key], g) {
-				return true
-			}
-		}
-		return false
-	}
-	gids := make([]uint16, len(glyphs))
-	for i, g := range glyphs {
-		gids[i] = g.gid
-	}
-	outlines, err := r.preparedOutlines(prepared, metrics, gids, sizeMM)
-	if err != nil {
-		return true
-	}
-	for i, g := range glyphs {
-		if len(outlines[i]) == 0 {
-			continue
-		}
-		lb, err := geometry.Bounds(outlines[i])
-		if err != nil {
-			return true
-		}
-		if boldPad > 0 {
-			lb.X -= boldPad
-			lb.Y -= boldPad
-			lb.W += boldPad * 2
-			lb.H += boldPad * 2
-		}
-		box := gm.TransformBox(lb)
-		box.X += g.mmX
-		box.Y += g.mmY
-		if box.X < minX || box.Y < minY || box.X+box.W > maxX || box.Y+box.H > maxY {
-			return true
-		}
-	}
-	return false
-}
-
-// xpsResolveRuneGID 零分配解析单个Unicode码点对应的字体GID，空白字符缺失时回退空格字形
-// 入参: metrics 字体度量, numGlyphs 字体总字形数, ch Unicode码点
-// 返回: uint16 字形编号, bool 是否成功解析
-func xpsResolveRuneGID(metrics FontMetrics, numGlyphs int, ch rune) (uint16, bool) {
-	if gid := metrics.GlyphIndex(ch); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
-		return gid, true
-	}
-	if unicode.IsSpace(ch) {
-		if spaceID := metrics.GlyphIndex(' '); spaceID != 0 && (numGlyphs <= 0 || int(spaceID) < numGlyphs) {
-			return spaceID, true
-		}
-	}
-	return 0, false
-}
-
-// xpsResolveGlyphID 解析OFD字形对应的唯一字体GID，空白字符缺失时回退空格字形
-// 入参: metrics 字体度量, numGlyphs 字体总字形数, glyph OFD字形描述
-// 返回: uint16 字形编号, bool 是否成功解析
-func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uint16, bool) {
-	if glyph.GlyphID > 0 && glyph.GlyphID <= 0xFFFF && (numGlyphs <= 0 || glyph.GlyphID < numGlyphs) {
-		return uint16(glyph.GlyphID), true
-	}
-	if glyph.GlyphID < 0 {
-		runes := []rune(glyph.Text)
-		if len(runes) == 1 {
-			if gid := metrics.GlyphIndex(runes[0]); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
-				return gid, true
-			}
-		}
-	}
-	if strings.TrimSpace(glyph.Text) == "" {
-		if spaceID := metrics.GlyphIndex(' '); spaceID != 0 && (numGlyphs <= 0 || int(spaceID) < numGlyphs) {
-			return spaceID, true
-		}
-	}
-	return 0, false
-}
-
 // emitNativeXPSText 将OFD横排纯色文本直接编码为原生可搜索可复制的XPS Glyphs元素，不支持时返回false回退矢量路径
 // 入参: obj 文字对象, fontID 字体标识, prepared 已准备字体, metrics 字体度量, trCursor 有序字形映射游标, sizeMM 毫米字号, hScale 水平缩放, matrix 页面矩阵, linear 线性矩阵, fauxBold 伪粗体, fauxItalic 伪斜体, fillRGBA 填充色, rc 已解析页面裁剪
 // 返回: bool 是否已以原生Glyphs完成输出
@@ -2444,6 +2440,22 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 	return true
 }
 
+// reverseCmapTable 惰性解析并并发安全缓存字体GID到Unicode的反向映射表
+// 入参: metrics 字体度量, data 原始SFNT字体字节
+// 返回: map[uint16]rune 反向映射表
+func (f *xpsExportFont) reverseCmapTable(metrics FontMetrics, data []byte) map[uint16]rune {
+	f.reverseOnce.Do(func() {
+		if sfnt, ok := metrics.(*sfntFontMetrics); ok && sfnt != nil && sfnt.SFNT != nil {
+			f.reverseCmap = basefont.ReverseCmap(sfnt.Tables["cmap"])
+			return
+		}
+		if tables, err := basefont.FileTables(data, 0); err == nil {
+			f.reverseCmap = basefont.ReverseCmap(tables["cmap"])
+		}
+	})
+	return f.reverseCmap
+}
+
 // registerPreparedFont 优先按已备字体摘要零物化命中已注册字体，未命中时按需物化整字体并注册
 // 入参: ctx 取消Context, r 渲染器, prepared 已准备字体
 // 返回: *xpsExportFont 已注册字体, bool 是否成功
@@ -2557,39 +2569,5 @@ func (s *xpsStreamSession) registerSFNTData(ctx context.Context, data []byte, ke
 			entry = &xpsExportFont{uri: uri, resource: parsed}
 		}()
 		return entry, entry != nil
-	}
-}
-
-// xpsCapFromString 将OFD线帽字符串映射为XPS LineCap
-// 入参: cap 线帽名
-// 返回: xpsgo.LineCap XPS线帽
-func xpsCapFromString(cap string) xpsgo.LineCap {
-	switch cap {
-	case "Round":
-		return xpsgo.LineCapRound
-	case "Square":
-		return xpsgo.LineCapSquare
-	default:
-		return xpsgo.LineCapFlat
-	}
-}
-
-// xpsJoinFromOptions 将OFD线段连接与斜接上限映射为XPS LineJoin与有效MiterLimit
-// 入参: join 连接样式名, limit 斜接上限
-// 返回: xpsgo.LineJoin XPS连接样式, float64 斜接上限
-func xpsJoinFromOptions(join string, limit float64) (xpsgo.LineJoin, float64) {
-	switch join {
-	case "Round":
-		return xpsgo.LineJoinRound, 0
-	case "Bevel":
-		return xpsgo.LineJoinBevel, 0
-	default:
-		if limit > 0 && limit < 1 {
-			return xpsgo.LineJoinBevel, 0
-		}
-		if limit <= 0 {
-			limit = 10
-		}
-		return xpsgo.LineJoinMiter, limit
 	}
 }

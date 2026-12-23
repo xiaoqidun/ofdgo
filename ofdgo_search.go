@@ -61,11 +61,12 @@ type searchTemplateEntry struct {
 	ok   bool
 }
 
-// pageTextSearchCache 绑定只读切片快照与惰性构建的搜索索引以支持同PageText零重建复用
+// pageTextSearchCache 绑定只读切片快照、元素头指纹与惰性构建的搜索索引以支持同PageText零重建复用
 type pageTextSearchCache struct {
-	runsPtr *TextRun
-	runsLen int
-	index   *TextSearchIndex
+	runsPtr     *TextRun
+	runsLen     int
+	fingerprint uint64
+	index       *TextSearchIndex
 }
 
 // PageTextCache 按内存预算保留最近访问的页面文字索引
@@ -83,6 +84,7 @@ type TextSearchIndex struct {
 }
 
 // PageText 页面文字，按绘制顺序保留文本对象，不包含图像和签名外观
+// 搜索缓存假定Runs内容为只读快照，原地修改内部切片元素坐标时应新建PageText
 type PageText struct {
 	Runs  []TextRun `json:"runs"`
 	cache unsafe.Pointer
@@ -214,15 +216,6 @@ type textRunGeometry struct {
 	startBoxBot float64
 	endBoxTop   float64
 	endBoxBot   float64
-}
-
-// clearOnPathCaseChange 标记模板预筛缓存受包路径大小写兼容模式影响
-func (searchTemplateCacheKey) clearOnPathCaseChange() {}
-
-// searchTemplatePrechecks 获取派生渲染器共享的模板页预筛文本单飞缓存
-// 返回: *renderCache[searchTemplateKey, searchTemplateEntry] 共享预筛缓存
-func (r *Renderer) searchTemplatePrechecks() *renderCache[searchTemplateKey, searchTemplateEntry] {
-	return sharedBackendCache[searchTemplateKey, searchTemplateEntry](r, searchTemplateCacheKey{}, 4<<20)
 }
 
 // NewPageTextCache 创建文字索引缓存，预算包含字符区域和条目开销
@@ -793,6 +786,1283 @@ func regexHasStartAnchor(pattern string) bool {
 	return false
 }
 
+// searchDecodePageFromRawPooled 使用池化页块分配器将已解压页面XML解码为只读纯文本PageContent并返回释放回调
+// 入参: ctx 取消Context, rd 阅读器, page 页面引用, raw 已解压页面XML原文
+// 返回: *PageContent 只读页面内容, func() 归还池回调, error 读取或解码错误
+func searchDecodePageFromRawPooled(ctx context.Context, rd *Reader, page Page, raw []byte) (*PageContent, func(), error) {
+	snap := rd.activeLiveSnapshot()
+	pageReady := rd.pageReady
+	if snap != nil {
+		pageReady = snap.pageReady
+	}
+	if pageReady != nil && !pageReady[page.ID] {
+		return nil, nil, ErrIncompleteDocument
+	}
+	if rd.doc == nil && rd.ofd != nil {
+		if _, err := rd.docStructureContext(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+	fullPath := rd.ResPath(page.BaseLoc)
+	content, release, err := decodePageContentPooled(ctx, raw, true)
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("failed to unmarshal page content: %w", err)
+	}
+	cleanup := func() {
+		if release != nil {
+			release()
+		}
+	}
+	content.ID = page.ID
+	content.pageResources, err = rd.collectPageResourcesContext(ctx, fullPath, &content)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	content.Area, err = rd.resolvePageAreaContext(ctx, content.Area, content.Template)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return &content, release, nil
+}
+
+// scanRawPageTextBuckets 单趟XML状态机将页面Layer的TextCode归一化文本按Background/Body/Foreground三桶收集并记录Template引用
+// 入参: data 页面或模板XML原文, fold 是否执行大小写折叠, allowTemplates 是否允许收集Template引用, singleBodyOnly 是否仅接受单Body图层, buckets 复用三桶缓冲
+// 返回: [3][]byte 三桶归一化文本, []Template 引用的模板列表, bool 是否可信(遇复杂结构或畸形XML返回false)
+func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bool, buckets [3][]byte) ([3][]byte, []Template, bool) {
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	var stackBuf [64][]byte
+	stack := stackBuf[:0]
+	var tplStack [4]Template
+	tpls := tplStack[:0]
+	rootDone := false
+	inTextCode := false
+	skipDepth := 0
+	layerCount := 0
+	layerDepth := 0
+	curBucket := 1
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			for j := i; j < n; j++ {
+				if !isXMLByteSpace(data[j]) {
+					return buckets, nil, false
+				}
+			}
+			break
+		}
+		seg := data[i : i+rel]
+		if len(seg) > 0 {
+			if len(stack) == 0 {
+				for _, b := range seg {
+					if !isXMLByteSpace(b) {
+						return buckets, nil, false
+					}
+				}
+			} else if skipDepth == 0 {
+				if inTextCode {
+					if bytes.IndexByte(seg, '\\') >= 0 {
+						return buckets, nil, false
+					}
+					if bytes.IndexByte(seg, '&') >= 0 {
+						var ok bool
+						buckets[curBucket], ok = appendSimpleXMLUnescapedNormalized(buckets[curBucket], seg, fold)
+						if !ok {
+							return buckets, nil, false
+						}
+					} else {
+						buckets[curBucket] = appendNormalizedSearchBytes(buckets[curBucket], seg, fold)
+					}
+				} else if bytes.IndexByte(seg, '&') >= 0 {
+					return buckets, nil, false
+				}
+			}
+		}
+		i += rel
+		if i+1 >= n {
+			return buckets, nil, false
+		}
+		next := data[i+1]
+		if next == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return buckets, nil, false
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if next == '!' {
+			return buckets, nil, false
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return buckets, nil, false
+			}
+			pos := i + 2
+			nameStart := pos
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' {
+				if data[pos] == '<' || data[pos] == '/' || data[pos] == '"' || data[pos] == '\'' {
+					return buckets, nil, false
+				}
+				pos++
+			}
+			if pos == nameStart {
+				return buckets, nil, false
+			}
+			closeName := data[nameStart:pos]
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '>' {
+				return buckets, nil, false
+			}
+			top := stack[len(stack)-1]
+			if !bytes.Equal(top, closeName) {
+				return buckets, nil, false
+			}
+			if len(stack) == skipDepth {
+				skipDepth = 0
+			}
+			if len(stack) == layerDepth {
+				layerDepth = 0
+				curBucket = 1
+			}
+			stack = stack[:len(stack)-1]
+			inTextCode = false
+			if len(stack) == 0 {
+				rootDone = true
+			}
+			i = pos + 1
+			continue
+		}
+		if rootDone {
+			return buckets, nil, false
+		}
+		pos := i + 1
+		nameStart := pos
+		colon := -1
+		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+			b := data[pos]
+			if b == '<' || b == '"' || b == '\'' || b == '=' {
+				return buckets, nil, false
+			}
+			if b == ':' {
+				if colon >= 0 {
+					return buckets, nil, false
+				}
+				colon = pos
+			}
+			pos++
+		}
+		if pos == nameStart || colon == nameStart || colon == pos-1 {
+			return buckets, nil, false
+		}
+		fullName := data[nameStart:pos]
+		local := fullName
+		if colon >= 0 {
+			local = data[colon+1 : pos]
+		}
+		isLayer := false
+		isTextCode := false
+		isTemplate := false
+		enterSkip := false
+		if skipDepth == 0 {
+			switch len(local) {
+			case 5:
+				if string(local) == "Layer" {
+					if layerDepth > 0 || (singleBodyOnly && layerCount > 0) {
+						return buckets, nil, false
+					}
+					layerCount++
+					isLayer = true
+				} else if len(stack) > 0 && string(local) == "Clips" {
+					enterSkip = true
+				}
+			case 6:
+				if len(stack) > 0 && string(local) == "Border" {
+					enterSkip = true
+				}
+			case 7:
+				if len(stack) > 0 && (string(local) == "Pattern" || string(local) == "Actions") {
+					enterSkip = true
+				}
+			case 8:
+				if string(local) == "TextCode" {
+					isTextCode = true
+				} else if string(local) == "Template" {
+					if !allowTemplates || len(stack) != 1 {
+						return buckets, nil, false
+					}
+					isTemplate = true
+				}
+			case 9:
+				if len(stack) > 0 && string(local) == "FillColor" {
+					enterSkip = true
+				}
+			case 10:
+				if len(stack) > 0 && string(local) == "PathObject" {
+					enterSkip = true
+				}
+			case 11:
+				if len(stack) > 0 && (string(local) == "CellContent" || string(local) == "StrokeColor" || string(local) == "ImageObject") {
+					enterSkip = true
+				}
+			case 15:
+				if string(local) == "CompositeObject" {
+					return buckets, nil, false
+				}
+			}
+		}
+		nextBucket := 1
+		var tplID, tplZOrder []byte
+		selfClose := false
+		for {
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return buckets, nil, false
+			}
+			if data[pos] == '>' {
+				pos++
+				break
+			}
+			if data[pos] == '/' {
+				if pos+1 >= n || data[pos+1] != '>' {
+					return buckets, nil, false
+				}
+				selfClose = true
+				pos += 2
+				break
+			}
+			aStart := pos
+			aColon := -1
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' {
+				b := data[pos]
+				if b == '<' || b == '>' || b == '/' || b == '"' || b == '\'' {
+					return buckets, nil, false
+				}
+				if b == ':' {
+					aColon = pos
+				}
+				pos++
+			}
+			if pos == aStart {
+				return buckets, nil, false
+			}
+			aLocal := data[aStart:pos]
+			if aColon >= 0 {
+				aLocal = data[aColon+1 : pos]
+			}
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '=' {
+				return buckets, nil, false
+			}
+			pos++
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
+				return buckets, nil, false
+			}
+			quote := data[pos]
+			pos++
+			valStart := pos
+			endQ := bytes.IndexByte(data[pos:], quote)
+			if endQ < 0 || bytes.IndexByte(data[valStart:valStart+endQ], '<') >= 0 {
+				return buckets, nil, false
+			}
+			aVal := data[valStart : valStart+endQ]
+			pos += endQ + 1
+			if pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+				return buckets, nil, false
+			}
+			if skipDepth > 0 || enterSkip {
+				continue
+			}
+			switch len(aLocal) {
+			case 4:
+				if isLayer && string(aLocal) == "Type" && len(aVal) > 0 {
+					switch string(aVal) {
+					case "Body":
+						nextBucket = 1
+					case "Background":
+						if singleBodyOnly {
+							return buckets, nil, false
+						}
+						nextBucket = 0
+					case "Foreground":
+						if singleBodyOnly {
+							return buckets, nil, false
+						}
+						nextBucket = 2
+					default:
+						return buckets, nil, false
+					}
+				}
+			case 5:
+				if isTextCode && string(aLocal) == "Index" {
+					return buckets, nil, false
+				}
+			case 6:
+				if isTemplate && string(aLocal) == "ZOrder" {
+					if len(aVal) > 0 && string(aVal) != "Background" && string(aVal) != "Body" && string(aVal) != "Foreground" {
+						return buckets, nil, false
+					}
+					tplZOrder = aVal
+				}
+			case 7:
+				if string(aLocal) == "Visible" && string(aVal) != "true" {
+					return buckets, nil, false
+				}
+			case 10:
+				if isTemplate && string(aLocal) == "TemplateID" {
+					if bytes.IndexByte(aVal, '&') >= 0 {
+						return buckets, nil, false
+					}
+					tplID = aVal
+				}
+			}
+		}
+		if isTemplate {
+			if len(tplID) == 0 {
+				return buckets, nil, false
+			}
+			tpls = append(tpls, Template{TemplateID: string(tplID), ZOrder: string(tplZOrder)})
+		}
+		if !selfClose {
+			if inTextCode || len(stack) >= len(stackBuf) {
+				return buckets, nil, false
+			}
+			stack = append(stack, fullName)
+			if enterSkip {
+				skipDepth = len(stack)
+			}
+			if isTextCode {
+				inTextCode = true
+			}
+			if isLayer {
+				layerDepth = len(stack)
+				curBucket = nextBucket
+			}
+		} else if len(stack) == 0 {
+			rootDone = true
+		}
+		i = pos
+	}
+	if !rootDone || len(stack) != 0 || skipDepth != 0 {
+		return buckets, nil, false
+	}
+	return buckets, tpls, true
+}
+
+// appendNormalizedSearchRune 一步完成Unicode去空白与可选大小写折叠并追加至字节缓冲
+// 入参: dst 目标缓冲, ch 待处理字符, fold 是否折叠大小写
+// 返回: []byte 追加后的缓冲
+func appendNormalizedSearchRune(dst []byte, ch rune, fold bool) []byte {
+	if ch < utf8.RuneSelf {
+		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
+			return dst
+		}
+		if fold && ch >= 'a' && ch <= 'z' {
+			ch -= 'a' - 'A'
+		}
+		return append(dst, byte(ch))
+	}
+	if unicode.IsSpace(ch) {
+		return dst
+	}
+	if fold && !(ch >= 0x4E00 && ch <= 0x9FFF) {
+		ch = foldRune(ch)
+	}
+	return utf8.AppendRune(dst, ch)
+}
+
+// appendNormalizedSearchBytes 单趟扫描UTF-8字节切片，一步执行去空白与可选大小写折叠
+// 入参: dst 目标缓冲, seg 原始UTF-8字节, fold 是否折叠大小写
+// 返回: []byte 追加后的缓冲
+func appendNormalizedSearchBytes(dst []byte, seg []byte, fold bool) []byte {
+	n := len(seg)
+	for i := 0; i < n; {
+		b := seg[i]
+		if b < utf8.RuneSelf {
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f' {
+				if fold && b >= 'a' && b <= 'z' {
+					b -= 'a' - 'A'
+				}
+				dst = append(dst, b)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(seg[i:])
+		if !unicode.IsSpace(r) {
+			if !fold || (r >= 0x4E00 && r <= 0x9FFF) {
+				if r != utf8.RuneError || size == 3 {
+					dst = append(dst, seg[i:i+size]...)
+				} else {
+					dst = utf8.AppendRune(dst, r)
+				}
+			} else {
+				fr := foldRune(r)
+				if fr == r && (r != utf8.RuneError || size == 3) {
+					dst = append(dst, seg[i:i+size]...)
+				} else {
+					dst = utf8.AppendRune(dst, fr)
+				}
+			}
+		}
+		i += size
+	}
+	return dst
+}
+
+// appendSimpleXMLUnescapedNormalized 解码XML内置实体与数字字符引用并一步归一化追加至字节缓冲，遇未知实体返回false
+// 入参: dst 目标缓冲, seg 原始XML文本字节, fold 是否折叠大小写
+// 返回: []byte 追加后的缓冲, bool 是否全部解码成功
+func appendSimpleXMLUnescapedNormalized(dst []byte, seg []byte, fold bool) ([]byte, bool) {
+	i := 0
+	n := len(seg)
+	for i < n {
+		amp := bytes.IndexByte(seg[i:], '&')
+		if amp < 0 {
+			return appendNormalizedSearchBytes(dst, seg[i:], fold), true
+		}
+		if amp > 0 {
+			dst = appendNormalizedSearchBytes(dst, seg[i:i+amp], fold)
+		}
+		i += amp + 1
+		semi := bytes.IndexByte(seg[i:], ';')
+		if semi <= 0 {
+			return dst, false
+		}
+		entity := seg[i : i+semi]
+		i += semi + 1
+		switch string(entity) {
+		case "amp":
+			dst = append(dst, '&')
+		case "lt":
+			dst = append(dst, '<')
+		case "gt":
+			dst = append(dst, '>')
+		case "quot":
+			dst = append(dst, '"')
+		case "apos":
+			dst = append(dst, '\'')
+		default:
+			if entity[0] != '#' || len(entity) < 2 {
+				return dst, false
+			}
+			var code rune
+			if entity[1] == 'x' || entity[1] == 'X' {
+				if len(entity) < 3 {
+					return dst, false
+				}
+				for _, c := range entity[2:] {
+					code <<= 4
+					switch {
+					case c >= '0' && c <= '9':
+						code |= rune(c - '0')
+					case c >= 'a' && c <= 'f':
+						code |= rune(c - 'a' + 10)
+					case c >= 'A' && c <= 'F':
+						code |= rune(c - 'A' + 10)
+					default:
+						return dst, false
+					}
+					if code > utf8.MaxRune {
+						return dst, false
+					}
+				}
+			} else {
+				for _, c := range entity[1:] {
+					if c < '0' || c > '9' {
+						return dst, false
+					}
+					code = code*10 + rune(c-'0')
+					if code > utf8.MaxRune {
+						return dst, false
+					}
+				}
+			}
+			if !utf8.ValidRune(code) {
+				return dst, false
+			}
+			dst = appendNormalizedSearchRune(dst, code, fold)
+		}
+	}
+	return dst, true
+}
+
+// pageTextFingerprint 计算TextRun切片各元素字符串与切片头指针及长度的零分配轻量指纹
+// 入参: runs 文本对象切片
+// 返回: uint64 元素头组合指纹
+func pageTextFingerprint(runs []TextRun) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range runs {
+		r := &runs[i]
+		h = (h ^ uint64(uintptr(unsafe.Pointer(unsafe.StringData(r.ID))))) * prime64
+		h = (h ^ uint64(len(r.ID))) * prime64
+		h = (h ^ uint64(uintptr(unsafe.Pointer(unsafe.StringData(r.Text))))) * prime64
+		h = (h ^ uint64(len(r.Text))) * prime64
+		h = (h ^ uint64(uintptr(unsafe.Pointer(unsafe.SliceData(r.Boxes))))) * prime64
+		h = (h ^ uint64(len(r.Boxes))) * prime64
+		h = (h ^ uint64(uintptr(unsafe.Pointer(unsafe.SliceData(r.Spans))))) * prime64
+		h = (h ^ uint64(len(r.Spans))) * prime64
+	}
+	return h
+}
+
+// clearOnPathCaseChange 标记模板预筛缓存受包路径大小写兼容模式影响
+func (searchTemplateCacheKey) clearOnPathCaseChange() {}
+
+// searchTemplatePrechecks 获取派生渲染器共享的模板页预筛文本单飞缓存
+// 返回: *renderCache[searchTemplateKey, searchTemplateEntry] 共享预筛缓存
+func (r *Renderer) searchTemplatePrechecks() *renderCache[searchTemplateKey, searchTemplateEntry] {
+	return sharedBackendCache[searchTemplateKey, searchTemplateEntry](r, searchTemplateCacheKey{}, 4<<20)
+}
+
+// PageText 提取页面及启用注释的原文，复用当前编译器的字体和几何语义
+// 入参: page 页面内容
+// 返回: *PageText 页面文字, error 错误信息
+func (r *Renderer) PageText(page *PageContent) (*PageText, error) {
+	return r.PageTextContext(context.Background(), page)
+}
+
+// PageTextContext 提取页面原文及字形位置，取消时不返回部分结果
+// 入参: ctx 取消Context，nil使用后台Context, page 页面内容
+// 返回: *PageText 页面文字, error 提取或取消错误
+func (r *Renderer) PageTextContext(ctx context.Context, page *PageContent) (*PageText, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.backends.Compiler == nil {
+		return nil, fmt.Errorf("%w: page text", ErrBackendUnavailable)
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	text, err := r.backends.Compiler.PageText(ctx, r, page)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return text, err
+}
+
+// PageTextByIndex 按页面索引提取文字，避免解析独立路径和图片图元
+// 入参: index 页面索引，从0开始
+// 返回: *PageText 页面文字, error 错误信息
+func (r *Renderer) PageTextByIndex(index int) (*PageText, error) {
+	return r.PageTextByIndexContext(context.Background(), index)
+}
+
+// PageTextByIndexContext 按索引读取页面并提取文字，读取和页内计算均响应取消
+// 入参: ctx 取消Context，nil使用后台Context, index 页面索引，从0开始
+// 返回: *PageText 页面文字, error 读取、提取或取消错误
+func (r *Renderer) PageTextByIndexContext(ctx context.Context, index int) (*PageText, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(doc.Pages.Page) {
+		return nil, fmt.Errorf("page index %d out of range", index)
+	}
+	page, err := r.reader.readPageContent(ctx, doc.Pages.Page[index], true, false)
+	if err != nil {
+		return nil, err
+	}
+	return r.PageTextContext(ctx, page)
+}
+
+// SearchText 逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
+// 入参: ctx 取消Context，页面读取、文字提取及匹配时检查, query 搜索文字, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
+// 返回: error 页面提取、取消或访问错误
+func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int, TextMatch) error, indices ...int) error {
+	return r.SearchTextWithOptions(ctx, query, SearchOptions{}, visit, indices...)
+}
+
+// SearchTextWithOptions 按指定选项逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
+// 入参: ctx 取消Context, query 搜索文字, options 搜索选项, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
+// 返回: error 正则、页面提取、取消或访问错误
+func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	compiled, err := compileSearchQuery(query, options)
+	if err != nil || compiled == nil {
+		return err
+	}
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return err
+	}
+	if r.renderAnnotations && r.reader.HasAnnotations() {
+		if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
+	if err != nil {
+		return err
+	}
+	if len(indices) >= 4 {
+		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
+		if workers < 2 && len(indices) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
+			workers = 2
+		}
+		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
+			workers = shared.options.Parallelism
+		}
+		if workers > 1 {
+			return r.searchTextParallel(ctx, doc.Pages.Page, indices, compiled, workers, visit)
+		}
+	}
+	for _, index := range indices {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		text, matched, err := r.searchPageTextByIndexContext(ctx, doc.Pages.Page[index], compiled)
+		if err != nil {
+			return fmt.Errorf("failed to search page %d: %w", index+1, err)
+		}
+		if !matched || text == nil {
+			continue
+		}
+		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体、字形轮廓与模板缓存并跳过无关渲染后端状态拷贝
+// 入参: ctx 取消Context
+// 返回: *Renderer 轻量只读文本渲染器, error 准备或取消错误
+func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reader, err := r.reader.Fork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	next := newForkedRenderer(r, reader, true)
+	composites := r.compositeGraphicUnits
+	if r.hasBaseScope {
+		composites = r.scopedComposites
+	}
+	if len(composites) > 0 && !sameMapPointer(next.compositeGraphicUnits, composites) {
+		merged := make(map[string]*CompositeGraphicUnit, len(next.compositeGraphicUnits)+len(composites))
+		maps.Copy(merged, next.compositeGraphicUnits)
+		maps.Copy(merged, composites)
+		next.compositeGraphicUnits = merged
+		reader.compositeGraphicUnitCache = merged
+	}
+	next.ownsReader = true
+	next.rasterDisabled = true
+	next.textContentOnly = r.textContentOnly
+	next.glyphOutlines = r.glyphOutlines
+	return next, nil
+}
+
+// searchTextParallel 使用有限工作Goroutine并发预筛和提取多页文字，严格按页序回调并响应取消
+// 入参: ctx 取消Context, pages 页面列表, indices 待搜页码, compiled 预编译查询条件, workers 工作Goroutine数, visit 匹配访问函数
+// 返回: error 提取、取消或访问错误
+func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices []int, compiled *compiledSearchQuery, workers int, visit func(int, TextMatch) error) error {
+	searchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	clones := make([]*Renderer, 0, workers)
+	defer func() {
+		for _, clone := range clones {
+			if clone != nil && clone.reader != nil {
+				_ = clone.reader.Close()
+			}
+		}
+	}()
+	for range workers {
+		forked, err := r.forkTextReadOnly(searchCtx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			for _, index := range indices {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				text, matched, err := r.searchPageTextByIndexContext(ctx, pages[index], compiled)
+				if err != nil {
+					return fmt.Errorf("failed to search page %d: %w", index+1, err)
+				}
+				if !matched || text == nil {
+					continue
+				}
+				if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
+					return err
+				}
+			}
+			return ctx.Err()
+		}
+		clones = append(clones, forked)
+	}
+	window := min(len(indices), workers*2)
+	jobs := make(chan searchPageJob, window)
+	ordered := make(chan (<-chan searchPageResult), window)
+	var wg sync.WaitGroup
+	for _, worker := range clones {
+		wg.Add(1)
+		go func(renderer *Renderer) {
+			defer wg.Done()
+			for job := range jobs {
+				if err := searchCtx.Err(); err != nil {
+					job.done <- searchPageResult{index: job.index, err: err}
+					continue
+				}
+				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
+				job.done <- searchPageResult{index: job.index, text: text, matched: matched, err: err}
+			}
+		}(worker)
+	}
+	var dispatchWG sync.WaitGroup
+	dispatchWG.Add(1)
+	go func() {
+		defer dispatchWG.Done()
+		defer close(jobs)
+		defer close(ordered)
+		for _, index := range indices {
+			done := make(chan searchPageResult, 1)
+			select {
+			case <-searchCtx.Done():
+				return
+			case ordered <- done:
+			}
+			select {
+			case <-searchCtx.Done():
+				return
+			case jobs <- searchPageJob{index: index, done: done}:
+			}
+		}
+	}()
+	var firstErr error
+	for slot := range ordered {
+		if firstErr != nil {
+			break
+		}
+		if err := searchCtx.Err(); err != nil {
+			firstErr = err
+			break
+		}
+		var res searchPageResult
+		select {
+		case <-searchCtx.Done():
+			firstErr = searchCtx.Err()
+		case res = <-slot:
+			if res.err != nil {
+				if ctx.Err() != nil {
+					firstErr = ctx.Err()
+				} else {
+					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
+				}
+			} else if res.matched && res.text != nil {
+				if err := res.text.searchCompiled(searchCtx, compiled, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
+					firstErr = err
+				}
+			}
+		}
+		if firstErr != nil {
+			cancel()
+			break
+		}
+	}
+	cancel()
+	dispatchWG.Wait()
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+// searchPageTextByIndexContext 先通过原始字节及零字体纯文本预筛未命中页且不污染渲染缓存，仅对候选页计算几何包围盒
+// 入参: ctx 取消Context, pageRef 页面引用, compiled 预编译查询条件
+// 返回: *PageText 页面文本, bool 是否可能命中, error 读取或计算错误
+func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Page, compiled *compiledSearchQuery) (*PageText, bool, error) {
+	var rawData []byte
+	var rawRelease func()
+	defer func() {
+		if rawRelease != nil {
+			rawRelease()
+		}
+	}()
+	needle := ""
+	fold := false
+	if compiled != nil {
+		if !compiled.options.Regex && compiled.compact != "" {
+			needle = compiled.compact
+			fold = !compiled.options.CaseSensitive
+		} else if compiled.options.Regex && compiled.prefix != "" {
+			needle = compiled.prefix
+			fold = compiled.prefixFolded
+		}
+		if needle != "" {
+			mayMatch, data, release, err := r.precheckRawPageTextContext(ctx, pageRef, needle, fold)
+			if err != nil {
+				return nil, false, err
+			}
+			if !mayMatch {
+				return nil, false, ctx.Err()
+			}
+			rawData = data
+			rawRelease = release
+		}
+	}
+	var page *PageContent
+	var pageRelease func()
+	var err error
+	if rawData != nil {
+		page, pageRelease, err = searchDecodePageFromRawPooled(ctx, r.reader, pageRef, rawData)
+		if rawRelease != nil {
+			rawRelease()
+			rawRelease = nil
+		}
+	} else {
+		page, pageRelease, err = r.reader.readPageContentUncachedPooled(ctx, pageRef, true)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if pageRelease != nil {
+		defer pageRelease()
+	}
+	if needle != "" {
+		if matched, complete := r.matchFastPlainPageText(ctx, page, needle, fold); complete && !matched {
+			return nil, false, ctx.Err()
+		}
+	}
+	text, err := r.PageTextContext(ctx, page)
+	if err != nil {
+		return nil, false, err
+	}
+	return text, true, nil
+}
+
+// precheckRawPageTextContext 零反射提取常规页面TextCode原始字节进行快速预筛，命中或保守放行时移交已解压字节免二次解压
+// 入参: ctx 取消Context, pageRef 页面引用, needle 已规范化的紧凑查询锚点, fold 是否忽略大小写折叠
+// 返回: bool 是否可能命中, []byte 移交的已解压字节, func() 释放回调, error 读取或取消错误
+func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page, needle string, fold bool) (bool, []byte, func(), error) {
+	if r == nil || r.reader == nil {
+		return true, nil, nil, nil
+	}
+	if r.renderAnnotations && r.reader.HasAnnotations() {
+		if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+			if ctx.Err() != nil {
+				return false, nil, nil, ctx.Err()
+			}
+			return true, nil, nil, nil
+		}
+		if readerMayHavePageAnnotations(r.reader, pageRef.ID) && readerPageAnnotationsMayHaveText(ctx, r.reader, pageRef.ID) {
+			return true, nil, nil, nil
+		}
+	}
+	pagePath := r.reader.ResPath(pageRef.BaseLoc)
+	cleanPath := r.reader.resolvePackagePath(pagePath)
+	if r.reader.currentMemPages()[cleanPath] != nil {
+		return true, nil, nil, nil
+	}
+	data, release, err := r.reader.readFileViewPooledContext(ctx, pagePath)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	mayMatch := r.precheckRawPageTextWithTemplates(ctx, data, needle, fold)
+	if !mayMatch || ctx.Err() != nil {
+		release()
+		return mayMatch, nil, nil, ctx.Err()
+	}
+	return true, data, release, nil
+}
+
+// loadTemplatePrecheckText 单飞读取并缓存模板页按Background/Body/Foreground顺序归一化后的预筛文本
+// 入参: ctx 取消Context, templateID 模板标识, fold 是否大小写折叠
+// 返回: searchTemplateEntry 预筛文本与可信标志, error 取消或缓存错误
+func (r *Renderer) loadTemplatePrecheckText(ctx context.Context, templateID string, fold bool) (searchTemplateEntry, error) {
+	if r == nil || r.reader == nil {
+		return searchTemplateEntry{ok: false}, nil
+	}
+	if r.reader.doc == nil && r.reader.ofd != nil {
+		if _, err := r.reader.docStructureContext(ctx); err != nil {
+			return searchTemplateEntry{ok: false}, err
+		}
+	}
+	var loc string
+	found := false
+	for _, tpl := range r.reader.currentTemplates() {
+		if sameResourceID(tpl.ID, templateID) {
+			loc = tpl.BaseLoc
+			found = true
+			break
+		}
+	}
+	if !found || loc == "" {
+		return searchTemplateEntry{ok: true}, nil
+	}
+	fullPath := r.reader.ResPath(loc)
+	cleanPath := r.reader.resolvePackagePath(fullPath)
+	if r.reader.currentMemPages()[cleanPath] != nil {
+		return searchTemplateEntry{ok: false}, nil
+	}
+	canonicalID := editorResourceID(templateID)
+	if canonicalID == "" {
+		canonicalID = templateID
+	}
+	pathKey := cleanPath
+	if pathKey == "" {
+		pathKey = fullPath
+	}
+	key := searchTemplateKey{templateID: canonicalID, path: pathKey, overwriteRev: r.reader.liveOverwriteRev(), fold: fold}
+	return r.searchTemplatePrechecks().load(ctx, key, func() (searchTemplateEntry, int, error) {
+		raw, release, err := r.reader.readFileViewPooledContext(ctx, fullPath)
+		if err != nil {
+			if ctx.Err() != nil {
+				return searchTemplateEntry{}, 0, ctx.Err()
+			}
+			return searchTemplateEntry{ok: false}, 64, nil
+		}
+		var b0Stack [512]byte
+		var b2Stack [512]byte
+		bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
+		buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
+		var subTpls []Template
+		var ok bool
+		buckets, subTpls, ok = scanRawPageTextBuckets(raw, fold, true, false, buckets)
+		release()
+		defer func() {
+			if cap(buckets[1]) <= 256<<10 {
+				*bodyPtr = buckets[1][:0]
+				searchPrecheckBufPool.Put(bodyPtr)
+			}
+		}()
+		if !ok || len(subTpls) > 0 {
+			return searchTemplateEntry{ok: false}, 64, nil
+		}
+		total := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
+		if total == 0 {
+			return searchTemplateEntry{ok: true}, 64, nil
+		}
+		out := make([]byte, 0, total)
+		out = append(out, buckets[0]...)
+		out = append(out, buckets[1]...)
+		out = append(out, buckets[2]...)
+		return searchTemplateEntry{text: out, ok: true}, len(out) + 64, nil
+	})
+}
+
+// precheckRawPageTextWithTemplates 支持多Layer按Type三桶收集与单飞模板文本按ZOrder安全归并的页面快速预筛
+// 入参: ctx 取消Context, data 页面XML原文, needle 已规范化查询锚点, fold 是否折叠大小写
+// 返回: bool 是否可能命中或需保守放行
+func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []byte, needle string, fold bool) bool {
+	if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
+		return true
+	}
+	var b0Stack [512]byte
+	var b2Stack [512]byte
+	bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
+	buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
+	var tpls []Template
+	var ok bool
+	buckets, tpls, ok = scanRawPageTextBuckets(data, fold, true, false, buckets)
+	defer func() {
+		if cap(buckets[1]) <= 256<<10 {
+			*bodyPtr = buckets[1][:0]
+			searchPrecheckBufPool.Put(bodyPtr)
+		}
+	}()
+	if !ok {
+		return true
+	}
+	needleBytes := unsafe.Slice(unsafe.StringData(needle), len(needle))
+	if len(tpls) == 0 && len(buckets[0]) == 0 && len(buckets[2]) == 0 {
+		if len(buckets[1]) == 0 {
+			return false
+		}
+		return bytes.Contains(buckets[1], needleBytes)
+	}
+	var tplEntriesStack [4]searchTemplateEntry
+	var tplOrdersStack [4]int
+	tplEntries := tplEntriesStack[:0]
+	tplOrders := tplOrdersStack[:0]
+	totalLen := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
+	for _, ref := range tpls {
+		entry, err := r.loadTemplatePrecheckText(ctx, ref.TemplateID, fold)
+		if err != nil || !entry.ok {
+			return true
+		}
+		tplEntries = append(tplEntries, entry)
+		tplOrders = append(tplOrders, r.templateOrder(ref))
+		totalLen += len(entry.text)
+	}
+	if totalLen == 0 {
+		return false
+	}
+	mergedPtr := searchPrecheckBufPool.Get().(*[]byte)
+	merged := (*mergedPtr)[:0]
+	if cap(merged) < totalLen {
+		merged = make([]byte, 0, totalLen)
+	}
+	for order := range 3 {
+		for ti, ord := range tplOrders {
+			if ord == order && len(tplEntries[ti].text) > 0 {
+				merged = append(merged, tplEntries[ti].text...)
+			}
+		}
+		if len(buckets[order]) > 0 {
+			merged = append(merged, buckets[order]...)
+		}
+	}
+	matched := bytes.Contains(merged, needleBytes)
+	if cap(merged) <= 256<<10 {
+		*mergedPtr = merged[:0]
+		searchPrecheckBufPool.Put(mergedPtr)
+	}
+	return matched
+}
+
+// walkFastPlainPageText 按实际绘制顺序遍历页面可读TextCode原文字串，仅对索引字形等复杂情形返回false
+// 入参: ctx 取消Context, page 页面内容, emit 逐TextCode文本回调
+// 返回: bool 是否可安全预筛
+func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent, emit func(string)) bool {
+	if page == nil || r == nil || r.reader == nil {
+		return false
+	}
+	if r.reader.doc == nil && r.reader.ofd != nil {
+		if _, err := r.reader.docStructureContext(ctx); err != nil {
+			return false
+		}
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	defer r.bindPageResources(page)()
+	var visitedUnits map[*CompositeGraphicUnit]bool
+	var collectObj func(GraphicObject) bool
+	collectObj = func(obj GraphicObject) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		switch obj.Type {
+		case "TextObject", "Text":
+			t := obj.TextObject
+			if t.Visible != nil && !*t.Visible {
+				return true
+			}
+			for _, tc := range t.TextCode {
+				if tc.Index != "" {
+					return false
+				}
+				if tc.Value == "" {
+					continue
+				}
+				emit(tc.Value)
+			}
+		case "CompositeObject":
+			c := obj.CompositeObject
+			if c.Visible != nil && !*c.Visible {
+				return true
+			}
+			if c.ResourceID != "" {
+				unit := r.compositeDefinition(c.ResourceID)
+				if unit != nil {
+					if visitedUnits != nil && visitedUnits[unit] {
+						return false
+					}
+					if visitedUnits == nil {
+						visitedUnits = make(map[*CompositeGraphicUnit]bool, 4)
+					}
+					visitedUnits[unit] = true
+					for child := range unit.objects() {
+						if !collectObj(child) {
+							delete(visitedUnits, unit)
+							return false
+						}
+					}
+					delete(visitedUnits, unit)
+				}
+			}
+		}
+		return true
+	}
+	collectLayers := func(layers []Layer, order int) bool {
+		for _, layer := range layers {
+			if layerOrder(layer.Type) != order {
+				continue
+			}
+			for obj := range (PatternContent{Objects: layer.Objects, TextObject: layer.TextObject, PathObject: layer.PathObject, ImageObject: layer.ImageObject, CompositeObject: layer.CompositeObject, PageBlock: layer.PageBlock}).objects() {
+				if !collectObj(obj) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	var collectTemplate func(tplID string, tplPage *PageContent, seen map[string]bool) bool
+	collectTemplate = func(tplID string, tplPage *PageContent, seen map[string]bool) bool {
+		restoreTpl := r.bindParsedResources(tplPage.pageResources)
+		for tplOrder := range 3 {
+			if len(tplPage.Template) > 0 {
+				if seen == nil {
+					seen = map[string]bool{templateStateKey(tplID): true}
+				}
+				for _, subRef := range tplPage.Template {
+					if r.templateOrder(subRef) != tplOrder {
+						continue
+					}
+					subKey := templateStateKey(subRef.TemplateID)
+					if subKey == "" || seen[subKey] {
+						continue
+					}
+					subPage := r.loadTemplate(subRef.TemplateID)
+					if subPage == nil {
+						if ctx.Err() != nil {
+							restoreTpl()
+							return false
+						}
+						continue
+					}
+					seen[subKey] = true
+					ok := collectTemplate(subRef.TemplateID, subPage, seen)
+					delete(seen, subKey)
+					if !ok {
+						restoreTpl()
+						return false
+					}
+				}
+			}
+			if !collectLayers(tplPage.Content.Layer, tplOrder) {
+				restoreTpl()
+				return false
+			}
+		}
+		restoreTpl()
+		return true
+	}
+	for order := range 3 {
+		if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
+			break
+		}
+		if r.reader.doc != nil {
+			for _, ref := range page.Template {
+				if r.templateOrder(ref) != order {
+					continue
+				}
+				tplPage := r.loadTemplate(ref.TemplateID)
+				if tplPage == nil {
+					if ctx.Err() != nil {
+						return false
+					}
+					continue
+				}
+				if !collectTemplate(ref.TemplateID, tplPage, nil) {
+					return false
+				}
+			}
+		}
+		if !collectLayers(page.Content.Layer, order) {
+			return false
+		}
+	}
+	if r.renderAnnotations {
+		annots, err := r.reader.pageAnnotationsContext(ctx, page.ID)
+		if err != nil {
+			return false
+		}
+		for i := range annots {
+			annot := annots[i]
+			if r.printing && annot.Print != nil && !*annot.Print {
+				continue
+			}
+			if r.printing && (r.printContents == "document" && annot.Subtype != "Widget" || r.printContents == "forms" && annot.Subtype != "Widget" || r.printContents == "annotations" && annot.Subtype == "Widget") {
+				continue
+			}
+			if r.printing && annot.Print == nil && annot.Parameters != nil {
+				for _, parameter := range annot.Parameters.Parameter {
+					if parameter.Name == "PDF.Printable" && (parameter.Value == "true" || parameter.Value == "false") {
+						visible := parameter.Value == "true"
+						annot.Visible = &visible
+						break
+					}
+				}
+			}
+			if annot.Visible != nil && !*annot.Visible {
+				continue
+			}
+			for obj := range annot.Appearance.objects() {
+				if !collectObj(*obj) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// matchFastPlainPageText 零rune分配流式归一化页面文本并检查是否包含紧凑查询锚点
+// 入参: ctx 取消Context, page 页面内容, needle 紧凑查询锚点, fold 是否折叠大小写
+// 返回: bool 是否命中锚点, bool 是否可安全预筛
+func (r *Renderer) matchFastPlainPageText(ctx context.Context, page *PageContent, needle string, fold bool) (bool, bool) {
+	bufPtr := searchPrecheckBufPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	defer func() {
+		if cap(buf) <= 256<<10 {
+			*bufPtr = buf[:0]
+			searchPrecheckBufPool.Put(bufPtr)
+		}
+	}()
+	complete := r.walkFastPlainPageText(ctx, page, func(val string) {
+		if strings.ContainsAny(val, "\r\n") {
+			val = strings.TrimSpace(val)
+		}
+		if !strings.Contains(val, "\\") {
+			buf = appendNormalizedSearchBytes(buf, unsafe.Slice(unsafe.StringData(val), len(val)), fold)
+			return
+		}
+		forEachTextCodeRune(val, func(ch rune) {
+			buf = appendNormalizedSearchRune(buf, ch, fold)
+		})
+	})
+	if !complete {
+		return false, false
+	}
+	return bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))), true
+}
+
 // Get 获取文字索引并更新最近访问顺序
 // 入参: index 页面索引
 // 返回: *PageText 文字索引，未命中时为nil
@@ -855,14 +2125,14 @@ func (c *PageTextCache) Range(visit func(int, *PageText) bool) {
 }
 
 // SearchEach 在已缓存页面上搜索，派生索引与原文共用预算及失效范围
-// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, visit 匹配访问函数
+// 入参: ctx 取消Context, index 页面索引, query 搜索文字, visit 匹配访问函数
 // 返回: bool 是否命中页面缓存, error 取消或访问错误
 func (c *PageTextCache) SearchEach(ctx context.Context, index int, query string, visit func(TextMatch) error) (bool, error) {
 	return c.SearchEachWithOptions(ctx, index, query, SearchOptions{}, visit)
 }
 
 // SearchEachWithOptions 在已缓存页面上按指定选项搜索，派生索引与原文共用预算及失效范围
-// 入参: ctx 取消上下文, index 页面索引, query 搜索文字, options 搜索选项, visit 匹配访问函数
+// 入参: ctx 取消Context, index 页面索引, query 搜索文字, options 搜索选项, visit 匹配访问函数
 // 返回: bool 是否命中页面缓存, error 取消、正则或访问错误
 func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, query string, options SearchOptions, visit func(TextMatch) error) (bool, error) {
 	if ctx == nil {
@@ -890,14 +2160,14 @@ func (c *PageTextCache) SearchEachWithOptions(ctx context.Context, index int, qu
 }
 
 // SearchEach 在不可变索引中逐项搜索，回调返回错误时立即停止
-// 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数
+// 入参: ctx 取消Context, query 搜索文字, visit 匹配访问函数
 // 返回: error 取消或访问错误
 func (p *TextSearchIndex) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
 	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
 }
 
 // SearchEachWithOptions 在不可变索引中按指定选项逐项搜索，回调返回错误时立即停止
-// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数
+// 入参: ctx 取消Context, query 搜索文字, options 搜索选项, visit 匹配访问函数
 // 返回: error 取消、正则或访问错误
 func (p *TextSearchIndex) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
 	if ctx == nil {
@@ -1024,7 +2294,7 @@ func (p *TextSearchIndex) buildCrossLineStream(preserveNewlines, queryHasSpace b
 }
 
 // searchCompiled 使用预编译查询在索引中执行单行或跨行匹配
-// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
+// 入参: ctx 取消Context, compiled 预编译查询条件, visit 匹配访问函数
 // 返回: error 取消或访问错误
 func (p *TextSearchIndex) searchCompiled(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
 	if compiled == nil {
@@ -1072,7 +2342,7 @@ func (p *TextSearchIndex) crossLineStreamCached(preserveNewlines, queryHasSpace 
 }
 
 // searchCrossLine 在整页跨行拼接流中搜索并将命中还原为精确的多对象区间与高亮框
-// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
+// 入参: ctx 取消Context, compiled 预编译查询条件, visit 匹配访问函数
 // 返回: error 取消或访问错误
 func (p *TextSearchIndex) searchCrossLine(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
 	preserveNewlines := compiled.options.Regex || strings.Contains(compiled.raw, "\n")
@@ -1095,7 +2365,7 @@ func (p *TextSearchIndex) searchCrossLine(ctx context.Context, compiled *compile
 }
 
 // searchBuffer 在单段文本中执行字面或正则匹配并校验全词边界
-// 入参: ctx 取消上下文, text 搜索文本, runes 原文字符切片, compiled 预编译查询, emit 命中字符区间回调
+// 入参: ctx 取消Context, text 搜索文本, runes 原文字符切片, compiled 预编译查询, emit 命中字符区间回调
 // 返回: error 取消或回调错误
 func (p *TextSearchIndex) searchBuffer(ctx context.Context, text string, runes []rune, compiled *compiledSearchQuery, emit func(start, end int) error) error {
 	if compiled.options.Regex {
@@ -1314,14 +2584,14 @@ func (p *PageText) SearchWithOptions(query string, options SearchOptions) []Text
 }
 
 // SearchEach 逐项返回忽略大小写的字面匹配，拼接同一行紧邻对象，在索引构建及匹配之间检查取消
-// 入参: ctx 取消上下文, query 搜索文字, visit 匹配访问函数，可返回错误停止
+// 入参: ctx 取消Context, query 搜索文字, visit 匹配访问函数，可返回错误停止
 // 返回: error 取消或访问错误
 func (p *PageText) SearchEach(ctx context.Context, query string, visit func(TextMatch) error) error {
 	return p.SearchEachWithOptions(ctx, query, SearchOptions{}, visit)
 }
 
 // SearchEachWithOptions 按指定选项逐项返回匹配，在索引构建及匹配之间检查取消
-// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 匹配访问函数，可返回错误停止
+// 入参: ctx 取消Context, query 搜索文字, options 搜索选项, visit 匹配访问函数，可返回错误停止
 // 返回: error 取消、正则或访问错误
 func (p *PageText) SearchEachWithOptions(ctx context.Context, query string, options SearchOptions, visit func(TextMatch) error) error {
 	if ctx == nil {
@@ -1384,7 +2654,7 @@ func (p *PageText) writeTo(writer io.Writer, separator bool) (int64, error) {
 }
 
 // searchCompiled 使用预编译查询条件执行页面搜索，惰性复用索引与跨行匹配流
-// 入参: ctx 取消上下文, compiled 预编译查询条件, visit 匹配访问函数
+// 入参: ctx 取消Context, compiled 预编译查询条件, visit 匹配访问函数
 // 返回: error 取消或访问错误
 func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQuery, visit func(TextMatch) error) error {
 	if compiled == nil {
@@ -1396,7 +2666,8 @@ func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQ
 	if runsLen > 0 {
 		runsPtr = unsafe.SliceData(p.Runs)
 	}
-	if cached := (*pageTextSearchCache)(atomic.LoadPointer(&p.cache)); cached != nil && cached.runsLen == runsLen && cached.runsPtr == runsPtr {
+	fingerprint := pageTextFingerprint(p.Runs)
+	if cached := (*pageTextSearchCache)(atomic.LoadPointer(&p.cache)); cached != nil && cached.runsLen == runsLen && cached.runsPtr == runsPtr && cached.fingerprint == fingerprint {
 		index = cached.index
 	} else {
 		var err error
@@ -1404,10 +2675,10 @@ func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQ
 		if err != nil {
 			return err
 		}
-		entry := &pageTextSearchCache{runsPtr: runsPtr, runsLen: runsLen, index: index}
+		entry := &pageTextSearchCache{runsPtr: runsPtr, runsLen: runsLen, fingerprint: fingerprint, index: index}
 		if cached == nil {
 			if !atomic.CompareAndSwapPointer(&p.cache, nil, unsafe.Pointer(entry)) {
-				if latest := (*pageTextSearchCache)(atomic.LoadPointer(&p.cache)); latest != nil && latest.runsLen == runsLen && latest.runsPtr == runsPtr {
+				if latest := (*pageTextSearchCache)(atomic.LoadPointer(&p.cache)); latest != nil && latest.runsLen == runsLen && latest.runsPtr == runsPtr && latest.fingerprint == fingerprint {
 					index = latest.index
 				}
 			}
@@ -1419,7 +2690,7 @@ func (p *PageText) searchCompiled(ctx context.Context, compiled *compiledSearchQ
 }
 
 // searchIndex 为只读文字构建同行分组、字符偏移和大小写折叠
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: *TextSearchIndex 搜索索引, error 取消错误
 func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 	result := &TextSearchIndex{runs: p.Runs}
@@ -1522,1224 +2793,6 @@ func (p *PageText) searchIndex(ctx context.Context) (*TextSearchIndex, error) {
 		})
 	}
 	return result, ctx.Err()
-}
-
-// PageText 提取页面及启用注释的原文，复用当前编译器的字体和几何语义
-// 入参: page 页面内容
-// 返回: *PageText 页面文字, error 错误信息
-func (r *Renderer) PageText(page *PageContent) (*PageText, error) {
-	return r.PageTextContext(context.Background(), page)
-}
-
-// PageTextContext 提取页面原文及字形位置，取消时不返回部分结果
-// 入参: ctx 取消上下文，nil使用后台上下文, page 页面内容
-// 返回: *PageText 页面文字, error 提取或取消错误
-func (r *Renderer) PageTextContext(ctx context.Context, page *PageContent) (*PageText, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r.backends.Compiler == nil {
-		return nil, fmt.Errorf("%w: page text", ErrBackendUnavailable)
-	}
-	prevCtx := r.pageContext
-	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
-	text, err := r.backends.Compiler.PageText(ctx, r, page)
-	if canceled := ctx.Err(); canceled != nil {
-		return nil, canceled
-	}
-	return text, err
-}
-
-// PageTextByIndex 按页面索引提取文字，避免解析独立路径和图片图元
-// 入参: index 页面索引，从0开始
-// 返回: *PageText 页面文字, error 错误信息
-func (r *Renderer) PageTextByIndex(index int) (*PageText, error) {
-	return r.PageTextByIndexContext(context.Background(), index)
-}
-
-// PageTextByIndexContext 按索引读取页面并提取文字，读取和页内计算均响应取消
-// 入参: ctx 取消上下文，nil使用后台上下文, index 页面索引，从0开始
-// 返回: *PageText 页面文字, error 读取、提取或取消错误
-func (r *Renderer) PageTextByIndexContext(ctx context.Context, index int) (*PageText, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	doc, err := r.reader.docStructureContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if index < 0 || index >= len(doc.Pages.Page) {
-		return nil, fmt.Errorf("page index %d out of range", index)
-	}
-	page, err := r.reader.readPageContent(ctx, doc.Pages.Page[index], true, false)
-	if err != nil {
-		return nil, err
-	}
-	return r.PageTextContext(ctx, page)
-}
-
-// SearchText 逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
-// 入参: ctx 取消上下文，页面读取、文字提取及匹配时检查, query 搜索文字, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
-// 返回: error 页面提取、取消或访问错误
-func (r *Renderer) SearchText(ctx context.Context, query string, visit func(int, TextMatch) error, indices ...int) error {
-	return r.SearchTextWithOptions(ctx, query, SearchOptions{}, visit, indices...)
-}
-
-// SearchTextWithOptions 按指定选项逐页搜索原文并立即返回匹配，不保留整本文字或识别图像
-// 入参: ctx 取消上下文, query 搜索文字, options 搜索选项, visit 零基页码和匹配访问函数, indices 页码，省略则全部，按原页序去重
-// 返回: error 正则、页面提取、取消或访问错误
-func (r *Renderer) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	compiled, err := compileSearchQuery(query, options)
-	if err != nil || compiled == nil {
-		return err
-	}
-	doc, err := r.reader.docStructureContext(ctx)
-	if err != nil {
-		return err
-	}
-	if r.renderAnnotations && r.reader.HasAnnotations() {
-		if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil && ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-	indices, err = exportPageIndices(len(doc.Pages.Page), indices)
-	if err != nil {
-		return err
-	}
-	if len(indices) >= 4 {
-		workers := min(runtime.GOMAXPROCS(0), 8, len(indices)/2)
-		if workers < 2 && len(indices) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
-			workers = 2
-		}
-		if shared := r.runtime(); shared != nil && shared.options.Parallelism > 0 && shared.options.Parallelism < workers {
-			workers = shared.options.Parallelism
-		}
-		if workers > 1 {
-			return r.searchTextParallel(ctx, doc.Pages.Page, indices, compiled, workers, visit)
-		}
-	}
-	for _, index := range indices {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		text, matched, err := r.searchPageTextByIndexContext(ctx, doc.Pages.Page[index], compiled)
-		if err != nil {
-			return fmt.Errorf("failed to search page %d: %w", index+1, err)
-		}
-		if !matched || text == nil {
-			continue
-		}
-		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// forkTextReadOnly 创建轻量只读文本渲染器副本，共享底层字体、字形轮廓与模板缓存并跳过无关渲染后端状态拷贝
-// 入参: ctx 取消上下文
-// 返回: *Renderer 轻量只读文本渲染器, error 准备或取消错误
-func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
-	if r == nil || r.reader == nil {
-		return nil, fmt.Errorf("renderer is nil")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	reader, err := r.reader.Fork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	next := newForkedRenderer(r, reader, true)
-	composites := r.compositeGraphicUnits
-	if r.hasBaseScope {
-		composites = r.scopedComposites
-	}
-	if len(composites) > 0 && !sameMapPointer(next.compositeGraphicUnits, composites) {
-		merged := make(map[string]*CompositeGraphicUnit, len(next.compositeGraphicUnits)+len(composites))
-		maps.Copy(merged, next.compositeGraphicUnits)
-		maps.Copy(merged, composites)
-		next.compositeGraphicUnits = merged
-		reader.compositeGraphicUnitCache = merged
-	}
-	next.ownsReader = true
-	next.rasterDisabled = true
-	next.textContentOnly = r.textContentOnly
-	next.glyphOutlines = r.glyphOutlines
-	return next, nil
-}
-
-// searchTextParallel 使用有限工作协程并发预筛和提取多页文字，严格按页序回调并响应取消
-// 入参: ctx 取消上下文, pages 页面列表, indices 待搜页码, compiled 预编译查询条件, workers 工作协程数, visit 匹配访问函数
-// 返回: error 提取、取消或访问错误
-func (r *Renderer) searchTextParallel(ctx context.Context, pages []Page, indices []int, compiled *compiledSearchQuery, workers int, visit func(int, TextMatch) error) error {
-	searchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	clones := make([]*Renderer, 0, workers)
-	defer func() {
-		for _, clone := range clones {
-			if clone != nil && clone.reader != nil {
-				_ = clone.reader.Close()
-			}
-		}
-	}()
-	for range workers {
-		forked, err := r.forkTextReadOnly(searchCtx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			for _, index := range indices {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				text, matched, err := r.searchPageTextByIndexContext(ctx, pages[index], compiled)
-				if err != nil {
-					return fmt.Errorf("failed to search page %d: %w", index+1, err)
-				}
-				if !matched || text == nil {
-					continue
-				}
-				if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error { return visit(index, match) }); err != nil {
-					return err
-				}
-			}
-			return ctx.Err()
-		}
-		clones = append(clones, forked)
-	}
-	window := min(len(indices), workers*2)
-	jobs := make(chan searchPageJob, window)
-	ordered := make(chan (<-chan searchPageResult), window)
-	var wg sync.WaitGroup
-	for _, worker := range clones {
-		wg.Add(1)
-		go func(renderer *Renderer) {
-			defer wg.Done()
-			for job := range jobs {
-				if err := searchCtx.Err(); err != nil {
-					job.done <- searchPageResult{index: job.index, err: err}
-					continue
-				}
-				text, matched, err := renderer.searchPageTextByIndexContext(searchCtx, pages[job.index], compiled)
-				job.done <- searchPageResult{index: job.index, text: text, matched: matched, err: err}
-			}
-		}(worker)
-	}
-	var dispatchWG sync.WaitGroup
-	dispatchWG.Add(1)
-	go func() {
-		defer dispatchWG.Done()
-		defer close(jobs)
-		defer close(ordered)
-		for _, index := range indices {
-			done := make(chan searchPageResult, 1)
-			select {
-			case <-searchCtx.Done():
-				return
-			case ordered <- done:
-			}
-			select {
-			case <-searchCtx.Done():
-				return
-			case jobs <- searchPageJob{index: index, done: done}:
-			}
-		}
-	}()
-	var firstErr error
-	for slot := range ordered {
-		if firstErr != nil {
-			break
-		}
-		if err := searchCtx.Err(); err != nil {
-			firstErr = err
-			break
-		}
-		var res searchPageResult
-		select {
-		case <-searchCtx.Done():
-			firstErr = searchCtx.Err()
-		case res = <-slot:
-			if res.err != nil {
-				if ctx.Err() != nil {
-					firstErr = ctx.Err()
-				} else {
-					firstErr = fmt.Errorf("failed to search page %d: %w", res.index+1, res.err)
-				}
-			} else if res.matched && res.text != nil {
-				if err := res.text.searchCompiled(searchCtx, compiled, func(match TextMatch) error { return visit(res.index, match) }); err != nil {
-					firstErr = err
-				}
-			}
-		}
-		if firstErr != nil {
-			cancel()
-			break
-		}
-	}
-	cancel()
-	dispatchWG.Wait()
-	wg.Wait()
-	if firstErr != nil {
-		return firstErr
-	}
-	return ctx.Err()
-}
-
-// searchPageTextByIndexContext 先通过原始字节及零字体纯文本预筛未命中页且不污染渲染缓存，仅对候选页计算几何包围盒
-// 入参: ctx 取消上下文, pageRef 页面引用, compiled 预编译查询条件
-// 返回: *PageText 页面文本, bool 是否可能命中, error 读取或计算错误
-func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Page, compiled *compiledSearchQuery) (*PageText, bool, error) {
-	var rawData []byte
-	var rawRelease func()
-	defer func() {
-		if rawRelease != nil {
-			rawRelease()
-		}
-	}()
-	needle := ""
-	fold := false
-	if compiled != nil {
-		if !compiled.options.Regex && compiled.compact != "" {
-			needle = compiled.compact
-			fold = !compiled.options.CaseSensitive
-		} else if compiled.options.Regex && compiled.prefix != "" {
-			needle = compiled.prefix
-			fold = compiled.prefixFolded
-		}
-		if needle != "" {
-			mayMatch, data, release, err := r.precheckRawPageTextContext(ctx, pageRef, needle, fold)
-			if err != nil {
-				return nil, false, err
-			}
-			if !mayMatch {
-				return nil, false, ctx.Err()
-			}
-			rawData = data
-			rawRelease = release
-		}
-	}
-	var page *PageContent
-	var pageRelease func()
-	var err error
-	if rawData != nil {
-		page, pageRelease, err = searchDecodePageFromRawPooled(ctx, r.reader, pageRef, rawData)
-		if rawRelease != nil {
-			rawRelease()
-			rawRelease = nil
-		}
-	} else {
-		page, pageRelease, err = r.reader.readPageContentUncachedPooled(ctx, pageRef, true)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	if pageRelease != nil {
-		defer pageRelease()
-	}
-	if needle != "" {
-		if matched, complete := r.matchFastPlainPageText(ctx, page, needle, fold); complete && !matched {
-			return nil, false, ctx.Err()
-		}
-	}
-	text, err := r.PageTextContext(ctx, page)
-	if err != nil {
-		return nil, false, err
-	}
-	return text, true, nil
-}
-
-// searchDecodePageFromRawPooled 使用池化页内存竞技场将已解压页面XML解码为只读纯文本PageContent并返回释放回调
-// 入参: ctx 取消上下文, rd 阅读器, page 页面引用, raw 已解压页面XML原文
-// 返回: *PageContent 只读页面内容, func() 归还池回调, error 读取或解码错误
-func searchDecodePageFromRawPooled(ctx context.Context, rd *Reader, page Page, raw []byte) (*PageContent, func(), error) {
-	snap := rd.activeLiveSnapshot()
-	pageReady := rd.pageReady
-	if snap != nil {
-		pageReady = snap.pageReady
-	}
-	if pageReady != nil && !pageReady[page.ID] {
-		return nil, nil, ErrIncompleteDocument
-	}
-	if rd.doc == nil && rd.ofd != nil {
-		if _, err := rd.docStructureContext(ctx); err != nil {
-			return nil, nil, err
-		}
-	}
-	fullPath := rd.ResPath(page.BaseLoc)
-	content, release, err := decodePageContentPooled(ctx, raw, true)
-	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, nil, err
-		}
-		return nil, nil, fmt.Errorf("failed to unmarshal page content: %w", err)
-	}
-	cleanup := func() {
-		if release != nil {
-			release()
-		}
-	}
-	content.ID = page.ID
-	content.pageResources, err = rd.collectPageResourcesContext(ctx, fullPath, &content)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	content.Area, err = rd.resolvePageAreaContext(ctx, content.Area, content.Template)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		cleanup()
-		return nil, nil, err
-	}
-	return &content, release, nil
-}
-
-// precheckRawPageTextContext 零反射提取常规页面TextCode原始字节进行快速预筛，命中或保守放行时移交已解压字节免二次解压
-// 入参: ctx 取消上下文, pageRef 页面引用, needle 已规范化的紧凑查询锚点, fold 是否忽略大小写折叠
-// 返回: bool 是否可能命中, []byte 移交的已解压字节, func() 释放回调, error 读取或取消错误
-func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page, needle string, fold bool) (bool, []byte, func(), error) {
-	if r == nil || r.reader == nil {
-		return true, nil, nil, nil
-	}
-	if r.renderAnnotations && r.reader.HasAnnotations() {
-		if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
-			if ctx.Err() != nil {
-				return false, nil, nil, ctx.Err()
-			}
-			return true, nil, nil, nil
-		}
-		if readerMayHavePageAnnotations(r.reader, pageRef.ID) && readerPageAnnotationsMayHaveText(ctx, r.reader, pageRef.ID) {
-			return true, nil, nil, nil
-		}
-	}
-	pagePath := r.reader.ResPath(pageRef.BaseLoc)
-	cleanPath := r.reader.resolvePackagePath(pagePath)
-	if r.reader.currentMemPages()[cleanPath] != nil {
-		return true, nil, nil, nil
-	}
-	data, release, err := r.reader.readFileViewPooledContext(ctx, pagePath)
-	if err != nil {
-		return false, nil, nil, err
-	}
-	mayMatch := r.precheckRawPageTextWithTemplates(ctx, data, needle, fold)
-	if !mayMatch || ctx.Err() != nil {
-		release()
-		return mayMatch, nil, nil, ctx.Err()
-	}
-	return true, data, release, nil
-}
-
-// loadTemplatePrecheckText 单飞读取并缓存模板页按Background/Body/Foreground顺序归一化后的预筛文本
-// 入参: ctx 取消上下文, templateID 模板标识, fold 是否大小写折叠
-// 返回: searchTemplateEntry 预筛文本与可信标志, error 取消或缓存错误
-func (r *Renderer) loadTemplatePrecheckText(ctx context.Context, templateID string, fold bool) (searchTemplateEntry, error) {
-	if r == nil || r.reader == nil {
-		return searchTemplateEntry{ok: false}, nil
-	}
-	if r.reader.doc == nil && r.reader.ofd != nil {
-		if _, err := r.reader.docStructureContext(ctx); err != nil {
-			return searchTemplateEntry{ok: false}, err
-		}
-	}
-	var loc string
-	found := false
-	for _, tpl := range r.reader.currentTemplates() {
-		if sameResourceID(tpl.ID, templateID) {
-			loc = tpl.BaseLoc
-			found = true
-			break
-		}
-	}
-	if !found || loc == "" {
-		return searchTemplateEntry{ok: true}, nil
-	}
-	fullPath := r.reader.ResPath(loc)
-	cleanPath := r.reader.resolvePackagePath(fullPath)
-	if r.reader.currentMemPages()[cleanPath] != nil {
-		return searchTemplateEntry{ok: false}, nil
-	}
-	canonicalID := editorResourceID(templateID)
-	if canonicalID == "" {
-		canonicalID = templateID
-	}
-	pathKey := cleanPath
-	if pathKey == "" {
-		pathKey = fullPath
-	}
-	key := searchTemplateKey{templateID: canonicalID, path: pathKey, overwriteRev: r.reader.liveOverwriteRev(), fold: fold}
-	return r.searchTemplatePrechecks().load(ctx, key, func() (searchTemplateEntry, int, error) {
-		raw, release, err := r.reader.readFileViewPooledContext(ctx, fullPath)
-		if err != nil {
-			if ctx.Err() != nil {
-				return searchTemplateEntry{}, 0, ctx.Err()
-			}
-			return searchTemplateEntry{ok: false}, 64, nil
-		}
-		var b0Stack [512]byte
-		var b2Stack [512]byte
-		bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
-		buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
-		var subTpls []Template
-		var ok bool
-		buckets, subTpls, ok = scanRawPageTextBuckets(raw, fold, true, false, buckets)
-		release()
-		defer func() {
-			if cap(buckets[1]) <= 256<<10 {
-				*bodyPtr = buckets[1][:0]
-				searchPrecheckBufPool.Put(bodyPtr)
-			}
-		}()
-		if !ok || len(subTpls) > 0 {
-			return searchTemplateEntry{ok: false}, 64, nil
-		}
-		total := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
-		if total == 0 {
-			return searchTemplateEntry{ok: true}, 64, nil
-		}
-		out := make([]byte, 0, total)
-		out = append(out, buckets[0]...)
-		out = append(out, buckets[1]...)
-		out = append(out, buckets[2]...)
-		return searchTemplateEntry{text: out, ok: true}, len(out) + 64, nil
-	})
-}
-
-// precheckRawPageTextWithTemplates 支持多Layer按Type三桶收集与单飞模板文本按ZOrder安全归并的页面快速预筛
-// 入参: ctx 取消上下文, data 页面XML原文, needle 已规范化查询锚点, fold 是否折叠大小写
-// 返回: bool 是否可能命中或需保守放行
-func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []byte, needle string, fold bool) bool {
-	if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
-		return true
-	}
-	var b0Stack [512]byte
-	var b2Stack [512]byte
-	bodyPtr := searchPrecheckBufPool.Get().(*[]byte)
-	buckets := [3][]byte{b0Stack[:0], (*bodyPtr)[:0], b2Stack[:0]}
-	var tpls []Template
-	var ok bool
-	buckets, tpls, ok = scanRawPageTextBuckets(data, fold, true, false, buckets)
-	defer func() {
-		if cap(buckets[1]) <= 256<<10 {
-			*bodyPtr = buckets[1][:0]
-			searchPrecheckBufPool.Put(bodyPtr)
-		}
-	}()
-	if !ok {
-		return true
-	}
-	needleBytes := unsafe.Slice(unsafe.StringData(needle), len(needle))
-	if len(tpls) == 0 && len(buckets[0]) == 0 && len(buckets[2]) == 0 {
-		if len(buckets[1]) == 0 {
-			return false
-		}
-		return bytes.Contains(buckets[1], needleBytes)
-	}
-	var tplEntriesStack [4]searchTemplateEntry
-	var tplOrdersStack [4]int
-	tplEntries := tplEntriesStack[:0]
-	tplOrders := tplOrdersStack[:0]
-	totalLen := len(buckets[0]) + len(buckets[1]) + len(buckets[2])
-	for _, ref := range tpls {
-		entry, err := r.loadTemplatePrecheckText(ctx, ref.TemplateID, fold)
-		if err != nil || !entry.ok {
-			return true
-		}
-		tplEntries = append(tplEntries, entry)
-		tplOrders = append(tplOrders, r.templateOrder(ref))
-		totalLen += len(entry.text)
-	}
-	if totalLen == 0 {
-		return false
-	}
-	mergedPtr := searchPrecheckBufPool.Get().(*[]byte)
-	merged := (*mergedPtr)[:0]
-	if cap(merged) < totalLen {
-		merged = make([]byte, 0, totalLen)
-	}
-	for order := range 3 {
-		for ti, ord := range tplOrders {
-			if ord == order && len(tplEntries[ti].text) > 0 {
-				merged = append(merged, tplEntries[ti].text...)
-			}
-		}
-		if len(buckets[order]) > 0 {
-			merged = append(merged, buckets[order]...)
-		}
-	}
-	matched := bytes.Contains(merged, needleBytes)
-	if cap(merged) <= 256<<10 {
-		*mergedPtr = merged[:0]
-		searchPrecheckBufPool.Put(mergedPtr)
-	}
-	return matched
-}
-
-// scanRawPageTextBuckets 单趟XML状态机将页面Layer的TextCode归一化文本按Background/Body/Foreground三桶收集并记录Template引用
-// 入参: data 页面或模板XML原文, fold 是否执行大小写折叠, allowTemplates 是否允许收集Template引用, singleBodyOnly 是否仅接受单Body图层, buckets 复用三桶缓冲
-// 返回: [3][]byte 三桶归一化文本, []Template 引用的模板列表, bool 是否可信(遇复杂结构或畸形XML返回false)
-func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bool, buckets [3][]byte) ([3][]byte, []Template, bool) {
-	n := len(data)
-	i := 0
-	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
-		i = 3
-	}
-	var stackBuf [32][]byte
-	stack := stackBuf[:0]
-	var tplStack [4]Template
-	tpls := tplStack[:0]
-	rootDone := false
-	inTextCode := false
-	layerCount := 0
-	layerDepth := 0
-	curBucket := 1
-	for i < n {
-		rel := bytes.IndexByte(data[i:], '<')
-		if rel < 0 {
-			for j := i; j < n; j++ {
-				if !isXMLByteSpace(data[j]) {
-					return buckets, nil, false
-				}
-			}
-			break
-		}
-		seg := data[i : i+rel]
-		if len(seg) > 0 {
-			if len(stack) == 0 {
-				for _, b := range seg {
-					if !isXMLByteSpace(b) {
-						return buckets, nil, false
-					}
-				}
-			} else if inTextCode {
-				if bytes.IndexByte(seg, '\\') >= 0 {
-					return buckets, nil, false
-				}
-				if bytes.IndexByte(seg, '&') >= 0 {
-					var ok bool
-					buckets[curBucket], ok = appendSimpleXMLUnescapedNormalized(buckets[curBucket], seg, fold)
-					if !ok {
-						return buckets, nil, false
-					}
-				} else {
-					buckets[curBucket] = appendNormalizedSearchBytes(buckets[curBucket], seg, fold)
-				}
-			} else if bytes.IndexByte(seg, '&') >= 0 {
-				return buckets, nil, false
-			}
-		}
-		i += rel
-		if i+1 >= n {
-			return buckets, nil, false
-		}
-		next := data[i+1]
-		if next == '?' {
-			end := bytes.Index(data[i+2:], []byte("?>"))
-			if end < 0 {
-				return buckets, nil, false
-			}
-			i += 2 + end + 2
-			continue
-		}
-		if next == '!' {
-			return buckets, nil, false
-		}
-		if next == '/' {
-			if len(stack) == 0 {
-				return buckets, nil, false
-			}
-			pos := i + 2
-			nameStart := pos
-			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' {
-				if data[pos] == '<' || data[pos] == '/' || data[pos] == '"' || data[pos] == '\'' {
-					return buckets, nil, false
-				}
-				pos++
-			}
-			if pos == nameStart {
-				return buckets, nil, false
-			}
-			closeName := data[nameStart:pos]
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n || data[pos] != '>' {
-				return buckets, nil, false
-			}
-			top := stack[len(stack)-1]
-			if !bytes.Equal(top, closeName) {
-				return buckets, nil, false
-			}
-			if len(stack) == layerDepth {
-				layerDepth = 0
-				curBucket = 1
-			}
-			stack = stack[:len(stack)-1]
-			inTextCode = false
-			if len(stack) == 0 {
-				rootDone = true
-			}
-			i = pos + 1
-			continue
-		}
-		if rootDone {
-			return buckets, nil, false
-		}
-		pos := i + 1
-		nameStart := pos
-		colon := -1
-		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
-			b := data[pos]
-			if b == '<' || b == '"' || b == '\'' || b == '=' {
-				return buckets, nil, false
-			}
-			if b == ':' {
-				if colon >= 0 {
-					return buckets, nil, false
-				}
-				colon = pos
-			}
-			pos++
-		}
-		if pos == nameStart || colon == nameStart || colon == pos-1 {
-			return buckets, nil, false
-		}
-		fullName := data[nameStart:pos]
-		local := fullName
-		if colon >= 0 {
-			local = data[colon+1 : pos]
-		}
-		isLayer := false
-		isTextCode := false
-		isTemplate := false
-		switch len(local) {
-		case 5:
-			if string(local) == "Layer" {
-				if layerDepth > 0 || (singleBodyOnly && layerCount > 0) {
-					return buckets, nil, false
-				}
-				layerCount++
-				isLayer = true
-			} else if string(local) == "Clips" {
-				return buckets, nil, false
-			}
-		case 7:
-			if string(local) == "Pattern" {
-				return buckets, nil, false
-			}
-		case 8:
-			if string(local) == "TextCode" {
-				isTextCode = true
-			} else if string(local) == "Template" {
-				if !allowTemplates || len(stack) != 1 {
-					return buckets, nil, false
-				}
-				isTemplate = true
-			}
-		case 11:
-			if string(local) == "CellContent" {
-				return buckets, nil, false
-			}
-		case 15:
-			if string(local) == "CompositeObject" {
-				return buckets, nil, false
-			}
-		}
-		nextBucket := 1
-		var tplID, tplZOrder []byte
-		selfClose := false
-		for {
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n {
-				return buckets, nil, false
-			}
-			if data[pos] == '>' {
-				pos++
-				break
-			}
-			if data[pos] == '/' {
-				if pos+1 >= n || data[pos+1] != '>' {
-					return buckets, nil, false
-				}
-				selfClose = true
-				pos += 2
-				break
-			}
-			aStart := pos
-			aColon := -1
-			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' {
-				b := data[pos]
-				if b == '<' || b == '>' || b == '/' || b == '"' || b == '\'' {
-					return buckets, nil, false
-				}
-				if b == ':' {
-					aColon = pos
-				}
-				pos++
-			}
-			if pos == aStart {
-				return buckets, nil, false
-			}
-			aLocal := data[aStart:pos]
-			if aColon >= 0 {
-				aLocal = data[aColon+1 : pos]
-			}
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n || data[pos] != '=' {
-				return buckets, nil, false
-			}
-			pos++
-			for pos < n && isXMLByteSpace(data[pos]) {
-				pos++
-			}
-			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
-				return buckets, nil, false
-			}
-			quote := data[pos]
-			pos++
-			valStart := pos
-			endQ := bytes.IndexByte(data[pos:], quote)
-			if endQ < 0 || bytes.IndexByte(data[valStart:valStart+endQ], '<') >= 0 {
-				return buckets, nil, false
-			}
-			aVal := data[valStart : valStart+endQ]
-			pos += endQ + 1
-			if pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
-				return buckets, nil, false
-			}
-			switch len(aLocal) {
-			case 4:
-				if isLayer && string(aLocal) == "Type" && len(aVal) > 0 {
-					switch string(aVal) {
-					case "Body":
-						nextBucket = 1
-					case "Background":
-						if singleBodyOnly {
-							return buckets, nil, false
-						}
-						nextBucket = 0
-					case "Foreground":
-						if singleBodyOnly {
-							return buckets, nil, false
-						}
-						nextBucket = 2
-					default:
-						return buckets, nil, false
-					}
-				}
-			case 5:
-				if isTextCode && string(aLocal) == "Index" {
-					return buckets, nil, false
-				}
-			case 6:
-				if isTemplate && string(aLocal) == "ZOrder" {
-					if len(aVal) > 0 && string(aVal) != "Background" && string(aVal) != "Body" && string(aVal) != "Foreground" {
-						return buckets, nil, false
-					}
-					tplZOrder = aVal
-				}
-			case 7:
-				if string(aLocal) == "Visible" && string(aVal) != "true" {
-					return buckets, nil, false
-				}
-			case 10:
-				if isTemplate && string(aLocal) == "TemplateID" {
-					if bytes.IndexByte(aVal, '&') >= 0 {
-						return buckets, nil, false
-					}
-					tplID = aVal
-				}
-			}
-		}
-		if isTemplate {
-			if len(tplID) == 0 {
-				return buckets, nil, false
-			}
-			tpls = append(tpls, Template{TemplateID: string(tplID), ZOrder: string(tplZOrder)})
-		}
-		if !selfClose {
-			if inTextCode || len(stack) >= len(stackBuf) {
-				return buckets, nil, false
-			}
-			stack = append(stack, fullName)
-			if isTextCode {
-				inTextCode = true
-			}
-			if isLayer {
-				layerDepth = len(stack)
-				curBucket = nextBucket
-			}
-		} else if len(stack) == 0 {
-			rootDone = true
-		}
-		i = pos
-	}
-	if !rootDone || len(stack) != 0 {
-		return buckets, nil, false
-	}
-	return buckets, tpls, true
-}
-
-// appendNormalizedSearchRune 一步完成Unicode去空白与可选大小写折叠并追加至字节缓冲
-// 入参: dst 目标缓冲, ch 待处理字符, fold 是否折叠大小写
-// 返回: []byte 追加后的缓冲
-func appendNormalizedSearchRune(dst []byte, ch rune, fold bool) []byte {
-	if ch < utf8.RuneSelf {
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
-			return dst
-		}
-		if fold && ch >= 'a' && ch <= 'z' {
-			ch -= 'a' - 'A'
-		}
-		return append(dst, byte(ch))
-	}
-	if unicode.IsSpace(ch) {
-		return dst
-	}
-	if fold && !(ch >= 0x4E00 && ch <= 0x9FFF) {
-		ch = foldRune(ch)
-	}
-	return utf8.AppendRune(dst, ch)
-}
-
-// appendNormalizedSearchBytes 单趟扫描UTF-8字节切片，一步执行去空白与可选大小写折叠
-// 入参: dst 目标缓冲, seg 原始UTF-8字节, fold 是否折叠大小写
-// 返回: []byte 追加后的缓冲
-func appendNormalizedSearchBytes(dst []byte, seg []byte, fold bool) []byte {
-	n := len(seg)
-	for i := 0; i < n; {
-		b := seg[i]
-		if b < utf8.RuneSelf {
-			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f' {
-				if fold && b >= 'a' && b <= 'z' {
-					b -= 'a' - 'A'
-				}
-				dst = append(dst, b)
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRune(seg[i:])
-		if !unicode.IsSpace(r) {
-			if !fold || (r >= 0x4E00 && r <= 0x9FFF) {
-				if r != utf8.RuneError || size == 3 {
-					dst = append(dst, seg[i:i+size]...)
-				} else {
-					dst = utf8.AppendRune(dst, r)
-				}
-			} else {
-				fr := foldRune(r)
-				if fr == r && (r != utf8.RuneError || size == 3) {
-					dst = append(dst, seg[i:i+size]...)
-				} else {
-					dst = utf8.AppendRune(dst, fr)
-				}
-			}
-		}
-		i += size
-	}
-	return dst
-}
-
-// appendSimpleXMLUnescapedNormalized 解码XML内置实体与数字字符引用并一步归一化追加至字节缓冲，遇未知实体返回false
-// 入参: dst 目标缓冲, seg 原始XML文本字节, fold 是否折叠大小写
-// 返回: []byte 追加后的缓冲, bool 是否全部解码成功
-func appendSimpleXMLUnescapedNormalized(dst []byte, seg []byte, fold bool) ([]byte, bool) {
-	i := 0
-	n := len(seg)
-	for i < n {
-		amp := bytes.IndexByte(seg[i:], '&')
-		if amp < 0 {
-			return appendNormalizedSearchBytes(dst, seg[i:], fold), true
-		}
-		if amp > 0 {
-			dst = appendNormalizedSearchBytes(dst, seg[i:i+amp], fold)
-		}
-		i += amp + 1
-		semi := bytes.IndexByte(seg[i:], ';')
-		if semi <= 0 {
-			return dst, false
-		}
-		entity := seg[i : i+semi]
-		i += semi + 1
-		switch string(entity) {
-		case "amp":
-			dst = append(dst, '&')
-		case "lt":
-			dst = append(dst, '<')
-		case "gt":
-			dst = append(dst, '>')
-		case "quot":
-			dst = append(dst, '"')
-		case "apos":
-			dst = append(dst, '\'')
-		default:
-			if entity[0] != '#' || len(entity) < 2 {
-				return dst, false
-			}
-			var code rune
-			if entity[1] == 'x' || entity[1] == 'X' {
-				if len(entity) < 3 {
-					return dst, false
-				}
-				for _, c := range entity[2:] {
-					code <<= 4
-					switch {
-					case c >= '0' && c <= '9':
-						code |= rune(c - '0')
-					case c >= 'a' && c <= 'f':
-						code |= rune(c - 'a' + 10)
-					case c >= 'A' && c <= 'F':
-						code |= rune(c - 'A' + 10)
-					default:
-						return dst, false
-					}
-					if code > utf8.MaxRune {
-						return dst, false
-					}
-				}
-			} else {
-				for _, c := range entity[1:] {
-					if c < '0' || c > '9' {
-						return dst, false
-					}
-					code = code*10 + rune(c-'0')
-					if code > utf8.MaxRune {
-						return dst, false
-					}
-				}
-			}
-			if !utf8.ValidRune(code) {
-				return dst, false
-			}
-			dst = appendNormalizedSearchRune(dst, code, fold)
-		}
-	}
-	return dst, true
-}
-
-// walkFastPlainPageText 按实际绘制顺序遍历页面可读TextCode原文字串，仅对索引字形等复杂情形返回false
-// 入参: ctx 取消上下文, page 页面内容, emit 逐TextCode文本回调
-// 返回: bool 是否可安全预筛
-func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent, emit func(string)) bool {
-	if page == nil || r == nil || r.reader == nil {
-		return false
-	}
-	if r.reader.doc == nil && r.reader.ofd != nil {
-		if _, err := r.reader.docStructureContext(ctx); err != nil {
-			return false
-		}
-	}
-	prevCtx := r.pageContext
-	r.pageContext = ctx
-	defer func() { r.pageContext = prevCtx }()
-	defer r.bindPageResources(page)()
-	var visitedUnits map[*CompositeGraphicUnit]bool
-	var collectObj func(GraphicObject) bool
-	collectObj = func(obj GraphicObject) bool {
-		if ctx.Err() != nil {
-			return false
-		}
-		switch obj.Type {
-		case "TextObject", "Text":
-			t := obj.TextObject
-			if t.Visible != nil && !*t.Visible {
-				return true
-			}
-			for _, tc := range t.TextCode {
-				if tc.Index != "" {
-					return false
-				}
-				if tc.Value == "" {
-					continue
-				}
-				emit(tc.Value)
-			}
-		case "CompositeObject":
-			c := obj.CompositeObject
-			if c.Visible != nil && !*c.Visible {
-				return true
-			}
-			if c.ResourceID != "" {
-				unit := r.compositeDefinition(c.ResourceID)
-				if unit != nil {
-					if visitedUnits != nil && visitedUnits[unit] {
-						return false
-					}
-					if visitedUnits == nil {
-						visitedUnits = make(map[*CompositeGraphicUnit]bool, 4)
-					}
-					visitedUnits[unit] = true
-					for child := range unit.objects() {
-						if !collectObj(child) {
-							delete(visitedUnits, unit)
-							return false
-						}
-					}
-					delete(visitedUnits, unit)
-				}
-			}
-		}
-		return true
-	}
-	collectLayers := func(layers []Layer, order int) bool {
-		for _, layer := range layers {
-			if layerOrder(layer.Type) != order {
-				continue
-			}
-			for obj := range (PatternContent{Objects: layer.Objects, TextObject: layer.TextObject, PathObject: layer.PathObject, ImageObject: layer.ImageObject, CompositeObject: layer.CompositeObject, PageBlock: layer.PageBlock}).objects() {
-				if !collectObj(obj) {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	var collectTemplate func(tplID string, tplPage *PageContent, seen map[string]bool) bool
-	collectTemplate = func(tplID string, tplPage *PageContent, seen map[string]bool) bool {
-		restoreTpl := r.bindParsedResources(tplPage.pageResources)
-		for tplOrder := range 3 {
-			if len(tplPage.Template) > 0 {
-				if seen == nil {
-					seen = map[string]bool{templateStateKey(tplID): true}
-				}
-				for _, subRef := range tplPage.Template {
-					if r.templateOrder(subRef) != tplOrder {
-						continue
-					}
-					subKey := templateStateKey(subRef.TemplateID)
-					if subKey == "" || seen[subKey] {
-						continue
-					}
-					subPage := r.loadTemplate(subRef.TemplateID)
-					if subPage == nil {
-						if ctx.Err() != nil {
-							restoreTpl()
-							return false
-						}
-						continue
-					}
-					seen[subKey] = true
-					ok := collectTemplate(subRef.TemplateID, subPage, seen)
-					delete(seen, subKey)
-					if !ok {
-						restoreTpl()
-						return false
-					}
-				}
-			}
-			if !collectLayers(tplPage.Content.Layer, tplOrder) {
-				restoreTpl()
-				return false
-			}
-		}
-		restoreTpl()
-		return true
-	}
-	for order := range 3 {
-		if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
-			break
-		}
-		if r.reader.doc != nil {
-			for _, ref := range page.Template {
-				if r.templateOrder(ref) != order {
-					continue
-				}
-				tplPage := r.loadTemplate(ref.TemplateID)
-				if tplPage == nil {
-					if ctx.Err() != nil {
-						return false
-					}
-					continue
-				}
-				if !collectTemplate(ref.TemplateID, tplPage, nil) {
-					return false
-				}
-			}
-		}
-		if !collectLayers(page.Content.Layer, order) {
-			return false
-		}
-	}
-	if r.renderAnnotations {
-		annots, err := r.reader.pageAnnotationsContext(ctx, page.ID)
-		if err != nil {
-			return false
-		}
-		for i := range annots {
-			annot := annots[i]
-			if r.printing && annot.Print != nil && !*annot.Print {
-				continue
-			}
-			if r.printing && (r.printContents == "document" && annot.Subtype != "Widget" || r.printContents == "forms" && annot.Subtype != "Widget" || r.printContents == "annotations" && annot.Subtype == "Widget") {
-				continue
-			}
-			if r.printing && annot.Print == nil && annot.Parameters != nil {
-				for _, parameter := range annot.Parameters.Parameter {
-					if parameter.Name == "PDF.Printable" && (parameter.Value == "true" || parameter.Value == "false") {
-						visible := parameter.Value == "true"
-						annot.Visible = &visible
-						break
-					}
-				}
-			}
-			if annot.Visible != nil && !*annot.Visible {
-				continue
-			}
-			for obj := range annot.Appearance.objects() {
-				if !collectObj(*obj) {
-					return false
-				}
-			}
-		}
-	}
-	return true
-}
-
-// matchFastPlainPageText 零rune分配流式归一化页面文本并检查是否包含紧凑查询锚点
-// 入参: ctx 取消上下文, page 页面内容, needle 紧凑查询锚点, fold 是否折叠大小写
-// 返回: bool 是否命中锚点, bool 是否可安全预筛
-func (r *Renderer) matchFastPlainPageText(ctx context.Context, page *PageContent, needle string, fold bool) (bool, bool) {
-	bufPtr := searchPrecheckBufPool.Get().(*[]byte)
-	buf := (*bufPtr)[:0]
-	defer func() {
-		if cap(buf) <= 256<<10 {
-			*bufPtr = buf[:0]
-			searchPrecheckBufPool.Put(bufPtr)
-		}
-	}()
-	complete := r.walkFastPlainPageText(ctx, page, func(val string) {
-		if strings.ContainsAny(val, "\r\n") {
-			val = strings.TrimSpace(val)
-		}
-		if !strings.Contains(val, "\\") {
-			buf = appendNormalizedSearchBytes(buf, unsafe.Slice(unsafe.StringData(val), len(val)), fold)
-			return
-		}
-		forEachTextCodeRune(val, func(ch rune) {
-			buf = appendNormalizedSearchRune(buf, ch, fold)
-		})
-	})
-	if !complete {
-		return false, false
-	}
-	return bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))), true
 }
 
 // Token 读取文字页面所需的XML节点，跳过独立路径、图片、裁剪与纯绘制属性

@@ -16,7 +16,6 @@ package ofdgo
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"math"
 	"slices"
@@ -26,7 +25,8 @@ import (
 
 // stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度、打印状态、色彩空间分支与非标准兼容选项，不含放置位置
 type stampContentKey struct {
-	data          [32]byte
+	data          [16]byte
+	dataLen       int
 	kind          string
 	width, height float64
 	dpi           float64
@@ -75,9 +75,6 @@ type patternCellKey struct {
 	hasPatternPage bool
 	patternPage    [6]float64
 }
-
-// clearOnPathCaseChange 标记签章缓存随路径大小写兼容选项变更而失效
-func (stampContentStateKey) clearOnPathCaseChange() {}
 
 // patternCellTranslatable 检查无需按页面位置重新解释的叶子单元
 // 入参: pattern 底纹画刷
@@ -156,24 +153,6 @@ func geometryFromRaster(path []RasterSegment) GeometryPath {
 	return result
 }
 
-// clear 清空全部已缓存的签章指令与直录矢量场景
-func (s *stampContentState) clear() {
-	if s == nil {
-		return
-	}
-	if s.cache != nil {
-		s.cache.clear()
-	}
-	if s.sceneCache != nil {
-		s.sceneCache.clear()
-	}
-}
-
-// resetFonts 使包含文字的签章编译结果随字体配置失效
-func (s *stampContentState) resetFonts() {
-	s.clear()
-}
-
 // isDefaultStampBackends 判断签章编译依赖的字体、几何、编译与光栅后端是否均为线程安全的内置实现
 // 入参: b 后端组合
 // 返回: bool 是否可安全跨Fork共享签章缓存
@@ -205,6 +184,96 @@ func isDefaultStampBackends(b RenderBackends) bool {
 		}
 	}
 	return true
+}
+
+// patternCellNativeSafe 检查底纹单元内容是否可无损交由原生gfxgo.PatternPaint光栅化
+// 入参: r 渲染器, pattern 底纹画刷, matrix 底纹到页面变换矩阵
+// 返回: bool 是否安全走原生PatternPaint
+func patternCellNativeSafe(r *Renderer, pattern *PatternPaint, matrix Matrix) bool {
+	det := math.Abs(matrix.a*matrix.d - matrix.b*matrix.c)
+	nonUnitScale := math.Abs(det-1) > 1e-6
+	nonSimilarity := !matrixIsSimilarity(matrix)
+	checkColor := func(fc *FillColor) bool {
+		return fc == nil || fc.Pattern == nil
+	}
+	for object := range pattern.CellContent.objects() {
+		switch object.Type {
+		case "PathObject":
+			p := object.PathObject
+			if !checkColor(p.FillColor) || !checkColor((*FillColor)(p.StrokeColor)) {
+				return false
+			}
+			hasStroke := p.Stroke == nil || *p.Stroke
+			if nonSimilarity && hasStroke {
+				return false
+			}
+			if p.DrawParam != "" {
+				if dp := r.drawParamDefaults(p.DrawParam, nil); dp != nil {
+					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
+						return false
+					}
+					if nonUnitScale && p.LineWidth == 0 && (!dp.LineWidthSet || dp.LineWidth == 0) && hasStroke {
+						return false
+					}
+				}
+			} else if nonUnitScale && p.LineWidth == 0 && hasStroke {
+				return false
+			}
+		case "TextObject":
+			t := object.TextObject
+			if !checkColor(t.FillColor) || !checkColor((*FillColor)(t.StrokeColor)) {
+				return false
+			}
+			if nonSimilarity && t.Stroke != nil && *t.Stroke {
+				return false
+			}
+			if t.DrawParam != "" {
+				if dp := r.drawParamDefaults(t.DrawParam, nil); dp != nil {
+					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
+						return false
+					}
+				}
+			}
+		case "ImageObject":
+			img := object.ImageObject
+			if img.Border != nil {
+				if !checkColor((*FillColor)(img.Border.BorderColor)) || nonSimilarity {
+					return false
+				}
+			}
+			if img.DrawParam != "" {
+				if dp := r.drawParamDefaults(img.DrawParam, nil); dp != nil {
+					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
+						return false
+					}
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// clearOnPathCaseChange 标记签章缓存随路径大小写兼容选项变更而失效
+func (stampContentStateKey) clearOnPathCaseChange() {}
+
+// clear 清空全部已缓存的签章指令与直录矢量场景
+func (s *stampContentState) clear() {
+	if s == nil {
+		return
+	}
+	if s.cache != nil {
+		s.cache.clear()
+	}
+	if s.sceneCache != nil {
+		s.sceneCache.clear()
+	}
+}
+
+// resetFonts 使包含文字的签章编译结果随字体配置失效
+func (s *stampContentState) resetFonts() {
+	s.clear()
 }
 
 // stampContentState 获取或初始化跨页与跨Fork共享的签章编译缓存状态
@@ -281,7 +350,7 @@ func (c *semanticCompiler) sharedStamp(stamp Stamp, compile func(*semanticCompil
 	if c.page != nil && c.page.DPI > 0 {
 		dpi = c.page.DPI
 	}
-	key := stampContentKey{data: sha256.Sum256(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, printing: r.printing, printContents: r.printContents, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.normalized()}
+	key := stampContentKey{data: pdfFastHash128(stamp.Data), dataLen: len(stamp.Data), kind: stamp.Type, width: stamp.Box.W, height: stamp.Box.H, dpi: dpi, clipped: stamp.Clip != nil, annotations: r.renderAnnotations, printing: r.printing, printContents: r.printContents, nonSRGB: c.gfxNonSRGB, compat: r.compatibility.normalized()}
 	if stamp.Clip != nil {
 		key.clip = *stamp.Clip
 	}
@@ -380,75 +449,6 @@ func (c *semanticCompiler) sharedStampGfx(ctx context.Context, state *stampConte
 	c.gfxRec.SetMatrix(c.gfxPxScale)
 	c.gfxRec.DrawScene(subScene, gfxgo.Translate(stamp.Box.X, stamp.Box.Y), 1)
 	return nil
-}
-
-// patternCellNativeSafe 检查底纹单元内容是否可无损交由原生gfxgo.PatternPaint光栅化
-// 入参: r 渲染器, pattern 底纹画刷, matrix 底纹到页面变换矩阵
-// 返回: bool 是否安全走原生PatternPaint
-func patternCellNativeSafe(r *Renderer, pattern *PatternPaint, matrix Matrix) bool {
-	det := math.Abs(matrix.a*matrix.d - matrix.b*matrix.c)
-	nonUnitScale := math.Abs(det-1) > 1e-6
-	nonSimilarity := !matrixIsSimilarity(matrix)
-	checkColor := func(fc *FillColor) bool {
-		return fc == nil || fc.Pattern == nil
-	}
-	for object := range pattern.CellContent.objects() {
-		switch object.Type {
-		case "PathObject":
-			p := object.PathObject
-			if !checkColor(p.FillColor) || !checkColor((*FillColor)(p.StrokeColor)) {
-				return false
-			}
-			hasStroke := p.Stroke == nil || *p.Stroke
-			if nonSimilarity && hasStroke {
-				return false
-			}
-			if p.DrawParam != "" {
-				if dp := r.drawParamDefaults(p.DrawParam, nil); dp != nil {
-					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
-						return false
-					}
-					if nonUnitScale && p.LineWidth == 0 && (!dp.LineWidthSet || dp.LineWidth == 0) && hasStroke {
-						return false
-					}
-				}
-			} else if nonUnitScale && p.LineWidth == 0 && hasStroke {
-				return false
-			}
-		case "TextObject":
-			t := object.TextObject
-			if !checkColor(t.FillColor) || !checkColor((*FillColor)(t.StrokeColor)) {
-				return false
-			}
-			if nonSimilarity && t.Stroke != nil && *t.Stroke {
-				return false
-			}
-			if t.DrawParam != "" {
-				if dp := r.drawParamDefaults(t.DrawParam, nil); dp != nil {
-					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
-						return false
-					}
-				}
-			}
-		case "ImageObject":
-			img := object.ImageObject
-			if img.Border != nil {
-				if !checkColor((*FillColor)(img.Border.BorderColor)) || nonSimilarity {
-					return false
-				}
-			}
-			if img.DrawParam != "" {
-				if dp := r.drawParamDefaults(img.DrawParam, nil); dp != nil {
-					if !checkColor(dp.FillColor) || !checkColor((*FillColor)(dp.StrokeColor)) {
-						return false
-					}
-				}
-			}
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // buildNativePatternScene 将底纹单周期或无重叠反射超级周期录制为不可变gfxgo.Scene

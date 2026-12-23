@@ -1,13 +1,10 @@
 importScripts("./wasm_exec.js");
 
-const RAW_TRANSFER_MIN_BYTES = 32 * 1024;
+const LARGE_JSON_WORKER_PARSE_BYTES = 16 * 1024;
 const MEMORY_METRICS_TTL_MS = 1000;
 const MEMORY_FLUSH_OPERATIONS = new Set([
 	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages",
 	"ofdgoSaveDocument", "ofdgoSaveSnapshot", "ofdgoSaveSigned", "ofdgoExportDocument",
-]);
-const WORKER_INSPECTED_OPERATIONS = new Set([
-	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLoadSource", "ofdgoRenderPage",
 ]);
 const SVG_DANGEROUS_STYLE = /\\|javascript\s*:|vbscript\s*:|expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(\s*['"]?\s*(?!#)/i;
 const SVG_FAST_BLOCK_RE = /<(?:[a-z0-9_-]+:)?(?:script|style|foreignobject|iframe|object|embed|applet|frame|frameset|meta|link|base|animate|set|animatemotion|animatetransform|handler|listener|title|desc)(?=[\s\/>]|$)|(?:^|[^a-z0-9_-])on[a-z0-9_-]*\s*=|(?:^|[^a-z0-9_-])(?:[a-z0-9_-]+:)?(?:src|action|formaction|poster|data|codebase)\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html|expression\s*\(|behavior\s*:|-moz-binding|@import|<!|<\?/i;
@@ -20,7 +17,6 @@ const SVG_STYLE_ATTR_RE = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 const SVG_URL_TEST_RE = /url\s*\(/i;
 const SVG_URL_FUNC_RE = /url\s*\(/gi;
 const SVG_SAFE_LOCAL_URL_FUNC_RE = /url\s*\(\s*(?:"#[a-zA-Z0-9_.:-]+"|'#[a-zA-Z0-9_.:-]+'|#[a-zA-Z0-9_.:-]+)\s*\)/iy;
-const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 const engines = new Map();
 const runtime = {};
@@ -211,8 +207,24 @@ function prepareRenderFramePayload(rawFrame) {
 			if (isSVGMarkupSafeFast(svgText)) svgSafe = true;
 		}
 	}
+	if (data && typeof data === "object") {
+		for (const [offsetKey, lenKey, field] of [
+			["objectsOffset", "objectsLength", "objects"],
+			["linksOffset", "linksLength", "links"],
+		]) {
+			if (typeof data[offsetKey] === "number" && typeof data[lenKey] === "number" && data[lenKey] >= LARGE_JSON_WORKER_PARSE_BYTES) {
+				const off = dataBase + data[offsetKey], len = data[lenKey];
+				if (off >= dataBase && off + len <= frame.byteLength) {
+					const text = utf8Decoder.decode(frame.subarray(off, off + len));
+					data[field] = text ? JSON.parse(text) : [];
+					delete data[offsetKey];
+					delete data[lenKey];
+				}
+			}
+		}
+	}
 	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer ? [frame.buffer] : [];
-	return { frame, svgSafe, svgText, transfer };
+	return { frame, meta, svgSafe, svgText, transfer };
 }
 
 function zeroBuffer(value) {
@@ -663,27 +675,13 @@ async function handleMessage(engine, { id, name, args }) {
 					return;
 				}
 				if (packed) {
-					const message = { id, ok: true, __frame: packed.frame, ...memoryMetrics() };
+					const message = { id, ok: true, __frame: packed.frame, __frameMeta: packed.meta, ...memoryMetrics() };
 					if (packed.svgSafe) message.__frameSvgSafe = true;
 					if (packed.svgText !== null) message.__frameSvg = packed.svgText;
 					if (started !== null) message.elapsed = performance.now() - started;
 					postMessage(message, packed.transfer);
 					return;
 				}
-			}
-		}
-		if (!cancellable && !WORKER_INSPECTED_OPERATIONS.has(name)) {
-			if (payload && typeof payload === "object" && ArrayBuffer.isView(payload.__rawResultBytes)) {
-				const rawBytes = payload.__rawResultBytes;
-				const wasmBuffer = engineMemory?.buffer || null;
-				const transfer = rawBytes.byteLength && rawBytes.buffer instanceof ArrayBuffer && rawBytes.buffer !== wasmBuffer ? [rawBytes.buffer] : [];
-				postMessage({ id, __rawResultBytes: rawBytes, ...memoryMetrics() }, transfer);
-				return;
-			}
-			if (typeof payload === "string" && payload.length > RAW_TRANSFER_MIN_BYTES) {
-				const rawBytes = utf8Encoder.encode(payload);
-				postMessage({ id, __rawResultBytes: rawBytes, ...memoryMetrics() }, [rawBytes.buffer]);
-				return;
 			}
 		}
 		const result = decodeWASMPayload(payload);

@@ -26,7 +26,6 @@ import (
 	"image/color"
 	"io"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -824,7 +823,7 @@ func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset
 		if width > 0 {
 			value.AutoWidth = false
 		}
-		if old.Type == "CompositeObject" && offset == 0 && (width == 0 || width == frame.W) && reflect.DeepEqual(normalizeRichText(current), normalizeRichText(value)) {
+		if old.Type == "CompositeObject" && offset == 0 && (width == 0 || width == frame.W) && richTextEqual(normalizeRichText(current), normalizeRichText(value)) {
 			return nil
 		}
 		if width > 0 {
@@ -962,7 +961,7 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 			if err := value.Validate(); err != nil {
 				return err
 			}
-			if offset == 0 && (width == 0 || width == frame.W) && reflect.DeepEqual(normalizeRichText(current), normalizeRichText(value)) {
+			if offset == 0 && (width == 0 || width == frame.W) && richTextEqual(normalizeRichText(current), normalizeRichText(value)) {
 				return nil
 			}
 			if node.object.CompositeObject.Clips != nil {
@@ -2928,7 +2927,7 @@ func (e *Editor) promoteTextValue(t TextObject) (RichText, error) {
 		if actual.Index != "" || len(textCodeRunes(actual.Value)) != len(textCodeRunes(expected.Value)) {
 			return unsupported()
 		}
-		if !reflect.DeepEqual(parseFloatsWithG(actual.DeltaX), parseFloatsWithG(expected.DeltaX)) {
+		if !equalSliceStrict(parseFloatsWithG(actual.DeltaX), parseFloatsWithG(expected.DeltaX)) {
 			return unsupported()
 		}
 		for _, dy := range parseFloatsWithG(actual.DeltaY) {
@@ -3682,6 +3681,7 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 		if !ok {
 			continue
 		}
+		e.cowPreparePage(page)
 		target := &e.pages[page].Content.Layer[pos.layer].Objects[pos.index]
 		if target.Type == "TextObject" && len(captured) == 1 && captured[0].layout != nil && target.TextObject.textDigest() == captured[0].digest {
 			target.TextObject.layout = captured[0].layout

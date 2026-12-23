@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"maps"
@@ -27,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 
@@ -110,6 +112,61 @@ type pdfGlyphOutlineKey struct {
 	size uint64
 }
 
+// pdfGlyphBoundsKey 按只读SFNT实例或外部度量提供者与字形编号索引单位字号包围盒缓存
+type pdfGlyphBoundsKey struct {
+	sfnt     *basefont.SFNT
+	provider FontGlyphBounds
+	gid      uint16
+}
+
+// pdfCachedGlyphBounds 保存单位字号下已计算的字形设计包围盒及错误状态
+type pdfCachedGlyphBounds struct {
+	unitBox Box
+	upem    float64
+	err     error
+}
+
+// pdfGlyphWarnKey 按只读SFNT实例或外部诊断Interface与字形编号索引无锁提示告警缓存
+type pdfGlyphWarnKey struct {
+	sfnt *basefont.SFNT
+	diag FontGlyphDiagnostics
+	gid  uint16
+}
+
+// pdfFontDescriptorMeta 保存可按FontDescriptor间接引用跨页跨Goroutine复用的描述符样式元数据
+type pdfFontDescriptorMeta struct {
+	fontName  string
+	family    string
+	weight    uint16
+	bold      bool
+	italic    bool
+	embBold   bool
+	embItalic bool
+}
+
+// pdfSharedFontRefKey 按主文档不可变PDF间接引用组合键实现跨工作Goroutine的O(1)字体去重
+type pdfSharedFontRefKey struct {
+	descRef      pdfgo.Reference
+	progRef      pdfgo.Reference
+	toUnicodeRef pdfgo.Reference
+	encodingRef  pdfgo.Reference
+	encodingName pdfgo.Name
+	cidToGIDRef  pdfgo.Reference
+	cidToGIDName pdfgo.Name
+	name         string
+	subtype      pdfgo.Name
+	programType  pdfgo.Name
+	progLen      int
+	strict       bool
+}
+
+// pdfWorkerRefFont 保存工作Goroutine私有按间接引用缓存的导入字体及恢复提示状态
+type pdfWorkerRefFont struct {
+	font             *pdfImportedFont
+	programRecovered bool
+	repairLocations  bool
+}
+
 // pdfSharedSourceKey 区分跨工作Goroutine按只读PDF源字体指针索引的解析条目
 type pdfSharedSourceKey struct {
 	source *pdfgo.Font
@@ -164,13 +221,16 @@ type pdfSharedExternalFontEntry struct {
 	glyphOutlines map[pdfGlyphOutlineKey]GeometryPath
 }
 
-// pdfSharedFontCache 跨并行工作Goroutine共享内嵌字体与外部字体解析结果
+// pdfSharedFontCache 跨并行工作Goroutine共享内嵌字体、描述符元数据与外部字体解析结果
 type pdfSharedFontCache struct {
-	mu       sync.Mutex
-	bySource map[pdfSharedSourceKey]*pdfSharedFontEntry
-	entries  map[pdfSharedFontKey]*pdfSharedFontEntry
-	extMu    sync.Mutex
-	external map[pdfExternalFontKey]*pdfSharedExternalFontEntry
+	mu        sync.Mutex
+	byRef     map[pdfSharedFontRefKey]*pdfSharedFontEntry
+	bySource  map[pdfSharedSourceKey]*pdfSharedFontEntry
+	entries   map[pdfSharedFontKey]*pdfSharedFontEntry
+	descMu    sync.RWMutex
+	descByRef map[pdfgo.Reference]pdfFontDescriptorMeta
+	extMu     sync.Mutex
+	external  map[pdfExternalFontKey]*pdfSharedExternalFontEntry
 }
 
 // pdfFontProgramKey 区分字体封装内容、描述符样式及交给资源后端的来源名称
@@ -260,9 +320,11 @@ type pdfMergedTextState struct {
 // 返回: *pdfSharedFontCache 并发安全的字体缓存
 func newPDFSharedFontCache() *pdfSharedFontCache {
 	return &pdfSharedFontCache{
-		bySource: make(map[pdfSharedSourceKey]*pdfSharedFontEntry),
-		entries:  make(map[pdfSharedFontKey]*pdfSharedFontEntry),
-		external: make(map[pdfExternalFontKey]*pdfSharedExternalFontEntry),
+		byRef:     make(map[pdfSharedFontRefKey]*pdfSharedFontEntry),
+		bySource:  make(map[pdfSharedSourceKey]*pdfSharedFontEntry),
+		entries:   make(map[pdfSharedFontKey]*pdfSharedFontEntry),
+		descByRef: make(map[pdfgo.Reference]pdfFontDescriptorMeta),
+		external:  make(map[pdfExternalFontKey]*pdfSharedExternalFontEntry),
 	}
 }
 
@@ -716,55 +778,347 @@ func pdfIsMicroOffsetFauxBold(prev *pdfRecentTextRecord, cur pdfRecentTextRecord
 	return math.Abs(prev.fillRGB[0]-cur.fillRGB[0]) <= 1e-3 && math.Abs(prev.fillRGB[1]-cur.fillRGB[1]) <= 1e-3 && math.Abs(prev.fillRGB[2]-cur.fillRGB[2]) <= 1e-3
 }
 
-// pdfApplyEmbeddedFontStyle 在内嵌SFNT缺失粗斜体二进制元数据时按PDF描述符补齐head与OS/2标志
-// 入参: program 封装后的SFNT字体数据, descWeight PDF描述符FontWeight, descBold 是否粗体, descItalic 是否斜体
-// 返回: []byte 补齐后的SFNT数据, error 解析或封装错误
-func pdfApplyEmbeddedFontStyle(program []byte, descWeight uint16, descBold, descItalic bool) ([]byte, error) {
-	if !descBold && !descItalic {
-		return program, nil
+// pdfIsBareCFF 判断字节序列是否为未封装SFNT头部的裸CFF字体程序
+// 入参: data 字体原始字节
+// 返回: bool 是否为裸CFF数据
+func pdfIsBareCFF(data []byte) bool {
+	return len(data) >= 4 && data[0] == 1 && data[1] == 0 && data[2] >= 4 && data[3] >= 1 && data[3] <= 4
+}
+
+// pdfFontIdentity 返回去除PDF子集前缀后的字体名称或由原始程序生成的稳定封装标识
+// 入参: source PDF字体
+// 返回: string 字体标识
+func pdfFontIdentity(source *pdfgo.Font) string {
+	if name := codecpdf.EmbeddedFontName(strings.TrimSpace(source.Name)); name != "" {
+		return name
 	}
-	tables, err := basefont.FileTables(program, 0)
+	checksum := sha256.Sum256(source.Program)
+	return fmt.Sprintf("PDF-%x", checksum[:28])
+}
+
+// pdfCmapNeedsRebuild 检查字体封装cmap表是否缺失可用Unicode/Windows映射或存在结构错误
+// 入参: data cmap表数据
+// 返回: bool 是否需要按PDF显式字形编号重建
+func pdfCmapNeedsRebuild(data []byte) bool {
+	if len(data) < 4 || binary.BigEndian.Uint16(data) != 0 {
+		return true
+	}
+	count := int(binary.BigEndian.Uint16(data[2:]))
+	if count == 0 || count > (len(data)-4)/8 {
+		return true
+	}
+	hasUsable := false
+	for index := range count {
+		record := data[4+8*index:]
+		platform := binary.BigEndian.Uint16(record)
+		encoding := binary.BigEndian.Uint16(record[2:])
+		offset := uint64(binary.BigEndian.Uint32(record[4:]))
+		if offset < uint64(4+8*count) || offset > uint64(len(data)) || uint64(len(data))-offset < 2 {
+			return true
+		}
+		sub := data[int(offset):]
+		format := binary.BigEndian.Uint16(sub)
+		switch format {
+		case 0:
+			if len(sub) < 262 {
+				return true
+			}
+		case 4:
+			if len(sub) < 16 {
+				return true
+			}
+			length := int(binary.BigEndian.Uint16(sub[2:]))
+			segmentBytes := int(binary.BigEndian.Uint16(sub[6:]))
+			segments := segmentBytes / 2
+			if segmentBytes == 0 || segmentBytes%2 != 0 || length%2 != 0 || length > len(sub) || 16+8*segments > length {
+				return true
+			}
+			glyphStart := 16 + 8*segments
+			previous := -1
+			for i := 0; i < segments; i++ {
+				end := int(binary.BigEndian.Uint16(sub[14+2*i:]))
+				start := int(binary.BigEndian.Uint16(sub[16+2*segments+2*i:]))
+				if end < start || start <= previous || i == segments-1 && (start != 65535 || end != 65535) {
+					return true
+				}
+				previous = end
+				position := 16 + 6*segments + 2*i
+				rangeOffset := int(binary.BigEndian.Uint16(sub[position:]))
+				if rangeOffset != 0 && (rangeOffset%2 != 0 || position+rangeOffset < glyphStart || position+rangeOffset+2*(end-start+1) > length) {
+					return true
+				}
+			}
+		case 6:
+			if len(sub) < 10 {
+				return true
+			}
+			length := int(binary.BigEndian.Uint16(sub[2:]))
+			first, glyphs := int(binary.BigEndian.Uint16(sub[6:])), int(binary.BigEndian.Uint16(sub[8:]))
+			if length%2 != 0 || length > len(sub) || 10+2*glyphs > length || first+glyphs > 65536 {
+				return true
+			}
+		case 12:
+			if len(sub) < 16 {
+				return true
+			}
+			length := uint64(binary.BigEndian.Uint32(sub[4:]))
+			groups := uint64(binary.BigEndian.Uint32(sub[12:]))
+			if length < 16 || length > uint64(len(sub)) || groups > (length-16)/12 {
+				return true
+			}
+		case 14:
+			if platform != 0 || encoding != 5 {
+				return true
+			}
+		case 2, 8, 10, 13:
+		default:
+			return true
+		}
+		if (platform == 0 || platform == 3) && format != 14 {
+			hasUsable = true
+		}
+	}
+	return !hasUsable
+}
+
+// pdfSFNTMissingPadding 判断字体表目录是否引用了未写入的末尾4字节对齐填充
+// 入参: program OpenType字体数据
+// 返回: bool 是否需要重新序列化
+func pdfSFNTMissingPadding(program []byte) bool {
+	if len(program) < 12 {
+		return true
+	}
+	size := uint64(len(program))
+	count := uint64(binary.BigEndian.Uint16(program[4:6]))
+	if count > (size-12)/16 {
+		return true
+	}
+	for index := uint64(0); index < count; index++ {
+		record := program[12+16*index:]
+		offset := uint64(binary.BigEndian.Uint32(record[8:12]))
+		length := uint64(binary.BigEndian.Uint32(record[12:16]))
+		pad := (4 - length%4) % 4
+		if offset > size || length > size-offset || pad > size-offset-length {
+			return true
+		}
+	}
+	return false
+}
+
+// pdfMissingLeftBearings 从TrueType轮廓边界恢复缺失的尾部左侧边距
+// 入参: tbls 字体表映射, start 首个缺失字形, count 字形总数
+// 返回: []byte 补齐的hmtx尾部数据, error 无法读取轮廓
+func pdfMissingLeftBearings(tbls map[string][]byte, start, count int) ([]byte, error) {
+	head, loca, glyf := tbls["head"], tbls["loca"], tbls["glyf"]
+	if len(head) < 54 || len(glyf) == 0 {
+		return nil, fmt.Errorf("embedded PDF font lacks glyph outlines for missing metrics")
+	}
+	format := int(int16(binary.BigEndian.Uint16(head[50:52])))
+	entrySize := 2
+	if format == 1 {
+		entrySize = 4
+	} else if format != 0 {
+		return nil, fmt.Errorf("invalid embedded PDF font location format")
+	}
+	if len(loca) < (count+1)*entrySize {
+		return nil, fmt.Errorf("incomplete embedded PDF font glyph locations")
+	}
+	location := func(index int) uint64 {
+		if format == 0 {
+			return uint64(binary.BigEndian.Uint16(loca[index*2:])) * 2
+		}
+		return uint64(binary.BigEndian.Uint32(loca[index*4:]))
+	}
+	missing := make([]byte, 2*(count-start))
+	for glyph := start; glyph < count; glyph++ {
+		begin, end := location(glyph), location(glyph+1)
+		if end < begin || end > uint64(len(glyf)) {
+			return nil, fmt.Errorf("invalid embedded PDF font glyph location")
+		}
+		var lsb uint16
+		if end-begin >= 4 {
+			lsb = binary.BigEndian.Uint16(glyf[begin+2:])
+		}
+		binary.BigEndian.PutUint16(missing[(glyph-start)*2:], lsb)
+	}
+	return missing, nil
+}
+
+// pdfTablesNeedGlyphMap 基于已单次拆出的SFNT表判断是否需要PDF源字体GlyphMap重建cmap
+// 入参: tbls 已拆解的SFNT表映射, subtype PDF字体子类型, recovered 是否发生了容器恢复
+// 返回: bool 是否需要计算GlyphMap
+func pdfTablesNeedGlyphMap(tbls map[string][]byte, subtype pdfgo.Name, recovered bool) bool {
+	if len(tbls) == 0 || len(tbls["maxp"]) < 6 {
+		return true
+	}
+	if recovered {
+		return true
+	}
+	cmapData := tbls["cmap"]
+	if len(cmapData) == 0 {
+		return true
+	}
+	if (subtype == "Type0" || subtype == "TrueType") && pdfCmapNeedsRebuild(cmapData) {
+		return true
+	}
+	if subtype == "Type0" {
+		count := binary.BigEndian.Uint16(tbls["maxp"][4:6])
+		if basefont.CmapHasOutOfRangeGlyph(cmapData, count) {
+			for _, glyph := range basefont.ParseCmapMappings(cmapData) {
+				if glyph >= count {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// pdfExtractEmbeddedTables 对非Type1非裸CFF的SFNT内嵌字体执行单次拆表与可选容器规范化
+// 入参: data 原始内嵌字体字节, recoverProgram 是否允许容器恢复
+// 返回: map[string][]byte 拆解后的表映射, []byte 基础SFNT字节, bool 是否发生容器恢复, bool 是否已由WrapCFF封装, error 容器错误
+func pdfExtractEmbeddedTables(data []byte, recoverProgram bool) (map[string][]byte, []byte, bool, bool, error) {
+	if len(data) < 12 || string(data[:4]) != "OTTO" && string(data[:4]) != "\x00\x01\x00\x00" && string(data[:4]) != "true" {
+		tbls, err := basefont.FileTables(data, 0)
+		return tbls, data, false, false, err
+	}
+	baseData := data
+	recovered := false
+	if recoverProgram {
+		count := int(binary.BigEndian.Uint16(data[4:6]))
+		if count == 0 || count > (len(data)-12)/16 {
+			return nil, nil, false, false, fmt.Errorf("unrecoverable PDF font directory size")
+		}
+		first := len(data)
+		for n := 0; n < count; n++ {
+			record := data[12+n*16:]
+			start, size := uint64(binary.BigEndian.Uint32(record[8:])), uint64(binary.BigEndian.Uint32(record[12:]))
+			if size != 0 && start >= 12 && start+size <= uint64(len(data)) {
+				first = min(first, int(start))
+			}
+		}
+		if first < 12+count*16 {
+			if (first-12)%16 != 0 {
+				return nil, nil, false, false, fmt.Errorf("ambiguous PDF font directory overlap")
+			}
+			actual := (first - 12) / 16
+			for n := 0; n < count; n++ {
+				record := data[12+n*16:]
+				printable := true
+				for _, b := range record[:4] {
+					printable = printable && b >= 32 && b <= 126
+				}
+				if printable != (n < actual) {
+					return nil, nil, false, false, fmt.Errorf("ambiguous PDF font table count")
+				}
+				if n < actual {
+					start, size := uint64(binary.BigEndian.Uint32(record[8:])), uint64(binary.BigEndian.Uint32(record[12:]))
+					if size != 0 && (start < uint64(first) || start+size > uint64(len(data))) {
+						return nil, nil, false, false, fmt.Errorf("incomplete PDF font table")
+					}
+				}
+			}
+			baseData = bytes.Clone(data)
+			binary.BigEndian.PutUint16(baseData[4:6], uint16(actual))
+			recovered = true
+		}
+	}
+	tbls, err := basefont.FileTables(baseData, 0)
 	if err != nil {
-		return program, nil
+		return nil, nil, false, false, err
 	}
-	curBold, curItalic := sfntBinaryStyleFlags(tables)
+	if !recoverProgram {
+		return tbls, baseData, false, false, nil
+	}
+	if head := tbls["head"]; len(head) > 54 && len(head) <= 57 {
+		tbls["head"] = head[:54]
+		recovered = true
+	}
+	if hhea := tbls["hhea"]; len(hhea) > 36 && len(hhea) <= 39 && binary.BigEndian.Uint32(hhea) == 0x00010000 {
+		tbls["hhea"] = hhea[:36]
+		recovered = true
+	}
+	if maxp := tbls["maxp"]; tbls["glyf"] != nil && len(maxp) > 32 && len(maxp) <= 35 && binary.BigEndian.Uint32(maxp) == 0x00010000 {
+		tbls["maxp"] = maxp[:32]
+		recovered = true
+	}
+	if post := tbls["post"]; len(post) > 32 && binary.BigEndian.Uint32(post) == 0x00030000 {
+		tbls["post"] = post[:32]
+		recovered = true
+	}
+	if cvt := tbls["cvt "]; len(cvt)%2 != 0 && cvt[len(cvt)-1] == 0 {
+		tbls["cvt "] = cvt[:len(cvt)-1]
+		recovered = true
+	}
+	if len(tbls["CFF "]) != 0 && len(tbls["head"]) == 0 && len(tbls["maxp"]) == 0 && len(tbls["hhea"]) == 0 && len(tbls["hmtx"]) == 0 {
+		wrapped, _, wErr := basefont.WrapCFFToOTF(tbls["CFF "])
+		if wErr != nil {
+			return nil, nil, false, false, wErr
+		}
+		rebuilt, rErr := basefont.FileTables(wrapped, 0)
+		if rErr != nil {
+			return nil, nil, false, false, rErr
+		}
+		return rebuilt, wrapped, true, true, nil
+	}
+	if maxp := tbls["maxp"]; len(tbls["CFF "]) != 0 && tbls["glyf"] == nil && len(maxp) >= 6 && (binary.BigEndian.Uint32(maxp) == 0x00010000 || binary.BigEndian.Uint32(maxp) == 0x00005000 && len(maxp) != 6) {
+		normData, normRec, normErr := basefont.NormalizePDFProgram(data)
+		if normErr != nil {
+			return nil, nil, false, false, normErr
+		}
+		rebuilt, rErr := basefont.FileTables(normData, 0)
+		if rErr != nil {
+			return nil, nil, false, false, rErr
+		}
+		return rebuilt, normData, normRec, false, nil
+	}
+	return tbls, baseData, recovered, false, nil
+}
+
+// pdfApplyStyleToTables 在单遍拆表流水线中原地补齐缺失的head与OS/2粗斜体二进制标志
+// 入参: tbls 字体表映射, descWeight PDF描述符FontWeight, descBold 是否粗体, descItalic 是否斜体
+// 返回: bool 是否修改了任意表数据
+func pdfApplyStyleToTables(tbls map[string][]byte, descWeight uint16, descBold, descItalic bool) bool {
+	if !descBold && !descItalic {
+		return false
+	}
+	curBold, curItalic := sfntBinaryStyleFlags(tbls)
 	needBold := descBold && !curBold
 	needItalic := descItalic && !curItalic
 	if !needBold && !needItalic {
-		return program, nil
+		return false
 	}
 	changed := false
-	if head := tables["head"]; len(head) >= 54 {
-		cloned := bytes.Clone(head)
-		style := binary.BigEndian.Uint16(cloned[44:46])
+	if head := tbls["head"]; len(head) >= 54 {
+		style := binary.BigEndian.Uint16(head[44:46])
+		nextStyle := style
 		if needBold {
-			style |= 1
+			nextStyle |= 1
 		}
 		if needItalic {
-			style |= 2
+			nextStyle |= 2
 		}
-		if style != binary.BigEndian.Uint16(cloned[44:46]) {
-			binary.BigEndian.PutUint16(cloned[44:46], style)
-			tables["head"] = cloned
+		if nextStyle != style {
+			cloned := bytes.Clone(head)
+			binary.BigEndian.PutUint16(cloned[44:46], nextStyle)
+			tbls["head"] = cloned
 			changed = true
 		}
 	}
-	if os2 := tables["OS/2"]; len(os2) >= 6 {
-		cloned := bytes.Clone(os2)
-		os2Changed := false
+	if os2 := tbls["OS/2"]; len(os2) >= 6 {
+		targetWeight := binary.BigEndian.Uint16(os2[4:6])
 		if needBold {
-			targetWeight := descWeight
+			targetWeight = descWeight
 			if targetWeight < 600 || targetWeight > 1000 {
 				targetWeight = 700
 			}
-			if binary.BigEndian.Uint16(cloned[4:6]) != targetWeight {
-				binary.BigEndian.PutUint16(cloned[4:6], targetWeight)
-				os2Changed = true
-			}
 		}
-		if len(cloned) >= 64 {
-			sel := binary.BigEndian.Uint16(cloned[62:64])
-			nextSel := sel
+		weightChanged := needBold && binary.BigEndian.Uint16(os2[4:6]) != targetWeight
+		selChanged := false
+		var nextSel uint16
+		if len(os2) >= 64 {
+			sel := binary.BigEndian.Uint16(os2[62:64])
+			nextSel = sel
 			if needBold {
 				nextSel |= 32
 				nextSel &^= 64
@@ -773,20 +1127,230 @@ func pdfApplyEmbeddedFontStyle(program []byte, descWeight uint16, descBold, desc
 				nextSel |= 1
 				nextSel &^= 64
 			}
-			if nextSel != sel {
-				binary.BigEndian.PutUint16(cloned[62:64], nextSel)
-				os2Changed = true
-			}
+			selChanged = nextSel != sel
 		}
-		if os2Changed {
-			tables["OS/2"] = cloned
+		if weightChanged || selChanged {
+			cloned := bytes.Clone(os2)
+			if weightChanged {
+				binary.BigEndian.PutUint16(cloned[4:6], targetWeight)
+			}
+			if selChanged {
+				binary.BigEndian.PutUint16(cloned[62:64], nextSel)
+			}
+			tbls["OS/2"] = cloned
 			changed = true
 		}
 	}
-	if !changed {
-		return program, nil
+	return changed
+}
+
+// pdfBuildEmbeddedFontProgram 将容器恢复、SFNT表修复、cmap重建与粗斜体写回合并为单遍拆表与至多一次SerializeOTF流水线
+// 入参: ctx 取消Context, source 源PDF字体, descWeight 描述符字重, descBold 是否粗体, descItalic 是否斜体, recoverProgram 是否允许容器恢复, strict 是否严格模式, preTables 可选预拆表, preBaseData 预拆表对应字节, preRecovered 预拆阶段是否容器恢复, preWrapped 预拆阶段是否已封装CFF, precomputedGlyphMap 可选预计算字形映射
+// 返回: []byte 封装后SFNT字节, codecpdf.FontRepair 修复范围, map[string]uint16 Type1字形映射, bool 是否容器恢复, error 封装错误
+func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWeight uint16, descBold, descItalic, recoverProgram, strict bool, preTables map[string][]byte, preBaseData []byte, preRecovered, preWrapped bool, precomputedGlyphMap map[rune]uint16) ([]byte, codecpdf.FontRepair, map[string]uint16, bool, error) {
+	var repair codecpdf.FontRepair
+	var type1Glyphs map[string]uint16
+	program := source.Program
+	programRecovered := preRecovered
+	wrappedCFF := preWrapped
+	tbls := preTables
+	baseData := preBaseData
+	if source.ProgramType == "FontFile" {
+		if recoverProgram {
+			var err error
+			program, programRecovered, err = basefont.NormalizePDFType1(program)
+			if err != nil {
+				return nil, repair, nil, false, fmt.Errorf("PDF font %s container: %w", source.Name, err)
+			}
+		}
+		parsed, err := basefont.ParseType1Program(program)
+		if err != nil {
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		type1Glyphs = parsed.GlyphIDs()
+		if programRecovered {
+			precomputedGlyphMap = nil
+		}
+		cffData, err := parsed.ToCFF(pdfFontIdentity(source))
+		if err != nil {
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		wrapped, _, err := basefont.WrapCFFToOTF(cffData)
+		if err != nil {
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		tbls, err = basefont.FileTables(wrapped, 0)
+		if err != nil {
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		baseData = wrapped
+		wrappedCFF = true
+	} else if source.ProgramType == "Type1C" || source.ProgramType == "CIDFontType0C" || pdfIsBareCFF(program) {
+		wrapped, _, err := basefont.WrapCFFToOTF(program)
+		if err != nil {
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		tbls, err = basefont.FileTables(wrapped, 0)
+		if err != nil {
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		baseData = wrapped
+		wrappedCFF = true
+	} else if tbls == nil {
+		var err error
+		tbls, baseData, programRecovered, wrappedCFF, err = pdfExtractEmbeddedTables(program, recoverProgram)
+		if err != nil {
+			if recoverProgram {
+				return nil, repair, nil, false, fmt.Errorf("PDF font %s container: %w", source.Name, err)
+			}
+			return nil, repair, nil, false, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+		}
+		if programRecovered {
+			precomputedGlyphMap = nil
+		}
 	}
-	return basefont.SerializeOTF(tables)
+	if len(tbls["head"]) < 54 || len(tbls["maxp"]) < 6 || len(tbls["hhea"]) < 36 || len(tbls["hmtx"]) == 0 {
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: embedded PDF font lacks required metrics", source.Name)
+	}
+	count := binary.BigEndian.Uint16(tbls["maxp"][4:6])
+	if count == 0 {
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: embedded PDF font has no glyphs", source.Name)
+	}
+	var err error
+	repair.Locations, err = basefont.NormalizeTrueTypeLocations(tbls)
+	if err != nil {
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+	}
+	if repair.Locations && strict {
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, basefont.ErrTTInvalidLocations)
+	}
+	changed := programRecovered || repair.Locations
+	if os2 := basefont.NormalizeOS2(tbls["OS/2"]); len(os2) != len(tbls["OS/2"]) {
+		tbls["OS/2"] = os2
+		changed = true
+	}
+	if head := tbls["head"]; len(head) == 56 && binary.BigEndian.Uint32(head[:4]) == 0x00010000 && head[54] == 0 && head[55] == 0 {
+		tbls["head"] = head[:54]
+		changed = true
+	}
+	if cff := tbls["CFF "]; len(cff) != 0 && !wrappedCFF {
+		sanitized, sErr := basefont.SanitizeCFF(cff)
+		if sErr != nil {
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, sErr)
+		}
+		normalized, nErr := basefont.NormalizeCFFCharstringsAt(sanitized, binary.BigEndian.Uint16(tbls["head"][18:20]))
+		if nErr != nil {
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, nErr)
+		}
+		if !bytes.Equal(normalized, cff) {
+			tbls["CFF "] = normalized
+			changed = true
+		}
+	}
+	metrics := int(binary.BigEndian.Uint16(tbls["hhea"][34:36]))
+	if metrics == 0 || metrics > int(count) {
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: invalid embedded PDF font metric count", source.Name)
+	}
+	metricLength := 4*metrics + 2*(int(count)-metrics)
+	if len(tbls["hmtx"]) < metricLength {
+		if len(tbls["hmtx"]) < 4*metrics || len(tbls["hmtx"])%2 != 0 {
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: incomplete embedded PDF font metrics: have %d, need %d", source.Name, len(tbls["hmtx"]), metricLength)
+		}
+		limit := metrics + (len(tbls["hmtx"])-4*metrics)/2
+		missing, mErr := pdfMissingLeftBearings(tbls, limit, int(count))
+		if mErr != nil {
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, mErr)
+		}
+		tbls["hmtx"] = append(bytes.Clone(tbls["hmtx"]), missing...)
+		repair.MetricsLimit = uint16(limit)
+		changed = true
+	}
+	if len(tbls["hmtx"]) > metricLength {
+		tbls["hmtx"] = tbls["hmtx"][:metricLength]
+		changed = true
+	}
+	invalidCmap := false
+	if (source.Subtype == "TrueType" || source.Subtype == "Type0") && basefont.CmapHasOutOfRangeGlyph(tbls["cmap"], count) {
+		mapping := basefont.ParseCmapMappings(tbls["cmap"])
+		for char, glyph := range mapping {
+			if glyph >= count {
+				delete(mapping, char)
+				invalidCmap = true
+			}
+		}
+		if invalidCmap && source.Subtype == "TrueType" {
+			tbls["cmap"] = basefont.BuildCmapTable(count, mapping)
+			changed = true
+		}
+	}
+	if len(tbls["cmap"]) == 0 || source.Subtype == "Type0" && invalidCmap || (source.Subtype == "Type0" || source.Subtype == "TrueType") && pdfCmapNeedsRebuild(tbls["cmap"]) {
+		var mapping map[rune]uint16
+		if precomputedGlyphMap != nil {
+			mapping = maps.Clone(precomputedGlyphMap)
+		} else {
+			mapping, err = source.GlyphMapContext(ctx)
+			if err != nil {
+				return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+			}
+		}
+		for _, glyph := range mapping {
+			if glyph >= count {
+				return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: PDF font glyph %d exceeds glyph count %d", source.Name, glyph, count)
+			}
+		}
+		basefont.AddPackedGlyphMapping(mapping, count)
+		tbls["cmap"] = basefont.BuildCmapTable(count, mapping)
+		changed = true
+	}
+	if len(basefont.NamesFromTable(tbls["name"])) == 0 || wrappedCFF && strings.TrimSpace(source.Name) != "" {
+		fontName := pdfFontIdentity(source)
+		name := utf16.Encode([]rune(fontName))
+		if len(name) > 32767 {
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: PDF font name exceeds name table capacity", source.Name)
+		}
+		data := make([]byte, 42+len(name)*2)
+		binary.BigEndian.PutUint16(data[2:], 3)
+		binary.BigEndian.PutUint16(data[4:], 42)
+		for n, id := range []uint16{1, 4, 6} {
+			record := data[6+n*12:]
+			binary.BigEndian.PutUint16(record, 3)
+			binary.BigEndian.PutUint16(record[2:], 1)
+			binary.BigEndian.PutUint16(record[4:], 0x409)
+			binary.BigEndian.PutUint16(record[6:], id)
+			binary.BigEndian.PutUint16(record[8:], uint16(len(name)*2))
+		}
+		for n, v := range name {
+			binary.BigEndian.PutUint16(data[42+n*2:], v)
+		}
+		tbls["name"] = data
+		changed = true
+	}
+	if len(tbls["post"]) == 0 {
+		tbls["post"] = basefont.BuildPostTable()
+		changed = true
+	}
+	if len(tbls["OS/2"]) == 0 {
+		hhea := tbls["hhea"]
+		tbls["OS/2"] = basefont.BuildOS2TableWithMetrics(int16(binary.BigEndian.Uint16(hhea[4:6])), int16(binary.BigEndian.Uint16(hhea[6:8])))
+		changed = true
+	}
+	for _, tag := range []string{"cvt ", "fpgm", "prep"} {
+		if data, ok := tbls[tag]; ok && len(data) == 0 {
+			delete(tbls, tag)
+			changed = true
+		}
+	}
+	if pdfApplyStyleToTables(tbls, descWeight, descBold, descItalic) {
+		changed = true
+	}
+	if !changed && !pdfSFNTMissingPadding(baseData) {
+		return baseData, repair, type1Glyphs, programRecovered, nil
+	}
+	out, err := basefont.SerializeOTF(tbls)
+	if err != nil {
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: %w", source.Name, err)
+	}
+	return out, repair, type1Glyphs, programRecovered, nil
 }
 
 // pdfMatrixSimilarity 判断矩阵是否为非退化正交等比相似矩阵
@@ -2315,7 +2879,7 @@ func (p *pdfImporter) resolveExternalFontEntry(external *Font, exact bool) *pdfS
 	}
 	digest := resolved.digest
 	if digest == ([32]byte{}) {
-		digest = pdfFastDigest32(resolved.Data)
+		digest = sha256.Sum256(resolved.Data)
 	}
 	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resolved.Data, digest, true)
 	if err != nil {
@@ -3373,7 +3937,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			var bounds Box
 			var err error
 			if provider, ok := outline.(FontGlyphBounds); ok && !outlineDraw {
-				bounds, err = provider.GlyphBounds(gid, object.Size)
+				bounds, err = p.cachedGlyphBounds(provider, metrics, gid, object.Size)
 			} else {
 				if embedded && imported != nil {
 					path, err = imported.cachedGlyphOutline(outline, gid, object.Size)
@@ -3390,8 +3954,8 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 			if err != nil {
 				return fmt.Errorf("PDF font %s outline: %w", font.Name, err)
 			}
-			if diagnostics, ok := outline.(FontGlyphDiagnostics); ok {
-				if err := diagnostics.GlyphWarning(gid); err != nil {
+			if diagnostics, ok := outline.(FontGlyphDiagnostics); ok && (p.warning == nil || !p.fontWarnings[id]) {
+				if err := p.cachedGlyphWarning(diagnostics, metrics, gid); err != nil {
 					if p.warning == nil {
 						return fmt.Errorf("PDF font %s glyph %d hinting: %w", font.Name, gid, err)
 					}
@@ -3444,7 +4008,7 @@ func (p *pdfImporter) textRender(mark pdfgo.TextMark, widthScale float64, skipSp
 						bounds.W = fbWidth
 					}
 					if provider, ok := extMetrics.(FontGlyphBounds); ok {
-						if gb, gbErr := provider.GlyphBounds(fbGID, object.Size); gbErr == nil && gb.W > 0 && gb.H > 0 {
+						if gb, gbErr := p.cachedGlyphBounds(provider, extMetrics, fbGID, object.Size); gbErr == nil && gb.W > 0 && gb.H > 0 {
 							x0 := math.Min(bounds.X, gb.X*scaleX)
 							y0 := math.Min(bounds.Y, gb.Y)
 							x1 := math.Max(bounds.X+bounds.W, (gb.X+gb.W)*scaleX)
@@ -3905,7 +4469,7 @@ func (p *pdfImporter) resolveDirectTextOutlines(mark pdfgo.TextMark, stroke bool
 				return nil, nil, false, nil
 			}
 		}
-		if hasDiag && diagnostics.GlyphWarning(gid) != nil {
+		if hasDiag && p.cachedGlyphWarning(diagnostics, metrics, gid) != nil {
 			return nil, nil, false, nil
 		}
 		var gPath GeometryPath
@@ -4178,7 +4742,7 @@ func (p *pdfImporter) embeddedTextFont(source *pdfgo.Font, glyphs []pdfgo.Glyph)
 		}
 		if !unicode.IsSpace(char) {
 			if hasBounds {
-				gb, err := boundsProvider.GlyphBounds(id, 1000)
+				gb, err := p.cachedGlyphBounds(boundsProvider, matched.metrics, id, 1000)
 				if err != nil || gb.W <= 0 && gb.H <= 0 {
 					return nil
 				}
@@ -4193,12 +4757,187 @@ func (p *pdfImporter) embeddedTextFont(source *pdfgo.Font, glyphs []pdfgo.Glyph)
 	return matched
 }
 
-// importedFont 按原PDF字体复用包装和解析结果，失败结果不进入缓存
+// cachedGlyphBounds 缓存工作Goroutine私有的单位字号字形设计包围盒，内置SFNT直接使用指针键免Interface装箱
+// 入参: provider 字形边界Interface, metrics 字体度量, gid 字形编号, size 毫米字号
+// 返回: Box 缩放后字形包围盒, error 轮廓错误
+func (p *pdfImporter) cachedGlyphBounds(provider FontGlyphBounds, metrics FontMetrics, gid uint16, size float64) (Box, error) {
+	sfnt, ok := asSFNTFontMetrics(metrics)
+	if !ok || sfnt.SFNT == nil || metrics == nil || metrics.UnitsPerEm() <= 0 || size <= 0 {
+		return provider.GlyphBounds(gid, size)
+	}
+	if cached, hit := sfnt.cachedGlyphBounds(gid, size); hit {
+		return cached, nil
+	}
+	key := pdfGlyphBoundsKey{sfnt: sfnt.SFNT, gid: gid}
+	if cached, ok := p.glyphUnitBounds[key]; ok {
+		if cached.err != nil {
+			return Box{}, cached.err
+		}
+		if cached.unitBox == (Box{}) {
+			return Box{}, nil
+		}
+		scale := size / cached.upem
+		return Box{X: cached.unitBox.X * scale, Y: cached.unitBox.Y * scale, W: cached.unitBox.W * scale, H: cached.unitBox.H * scale}, nil
+	}
+	upem := float64(metrics.UnitsPerEm())
+	unitBox, err := provider.GlyphBounds(gid, upem)
+	if p.glyphUnitBounds == nil {
+		p.glyphUnitBounds = make(map[pdfGlyphBoundsKey]pdfCachedGlyphBounds, 64)
+	}
+	p.glyphUnitBounds[key] = pdfCachedGlyphBounds{unitBox: unitBox, upem: upem, err: err}
+	if err != nil || unitBox == (Box{}) {
+		return Box{}, err
+	}
+	scale := size / upem
+	return Box{X: unitBox.X * scale, Y: unitBox.Y * scale, W: unitBox.W * scale, H: unitBox.H * scale}, nil
+}
+
+// cachedGlyphWarning 在工作Goroutine私有无锁映射中缓存字形hinting诊断结果，内置SFNT采用指针键消除锁争用与Interface装箱
+// 入参: diag 字形诊断Interface, metrics 字体度量, gid 字形编号
+// 返回: error 诊断错误，无告警时为nil
+func (p *pdfImporter) cachedGlyphWarning(diag FontGlyphDiagnostics, metrics FontMetrics, gid uint16) error {
+	var key pdfGlyphWarnKey
+	if sfnt, ok := asSFNTFontMetrics(metrics); ok && sfnt.SFNT != nil {
+		key = pdfGlyphWarnKey{sfnt: sfnt.SFNT, gid: gid}
+	} else {
+		key = pdfGlyphWarnKey{diag: diag, gid: gid}
+	}
+	if err, ok := p.glyphWarnings[key]; ok {
+		return err
+	}
+	err := diag.GlyphWarning(gid)
+	if p.glyphWarnings == nil {
+		p.glyphWarnings = make(map[pdfGlyphWarnKey]error, 64)
+	}
+	p.glyphWarnings[key] = err
+	return err
+}
+
+// sharedFontRefKey 提取主文档不可变PDF间接引用组合键，使跨工作Goroutine字体去重O(1)命中并跳过表拆解
+// 入参: source PDF源字体
+// 返回: pdfSharedFontRefKey 引用组合键, bool 是否满足安全引用去重条件
+func (p *pdfImporter) sharedFontRefKey(source *pdfgo.Font) (pdfSharedFontRefKey, bool) {
+	if p.hasReferenceDocuments() || p.reader == nil || source == nil || source.Recovered || source.Dictionary == nil {
+		return pdfSharedFontRefKey{}, false
+	}
+	dict := source.Dictionary
+	key := pdfSharedFontRefKey{
+		name:        source.Name,
+		subtype:     source.Subtype,
+		programType: source.ProgramType,
+		progLen:     len(source.Program),
+		strict:      p.warning == nil,
+	}
+	if obj := dict["ToUnicode"]; obj != nil {
+		ref, ok := obj.(pdfgo.Reference)
+		if !ok {
+			return pdfSharedFontRefKey{}, false
+		}
+		key.toUnicodeRef = ref
+	}
+	if obj := dict["Encoding"]; obj != nil {
+		switch v := obj.(type) {
+		case pdfgo.Name:
+			key.encodingName = v
+		case pdfgo.Reference:
+			key.encodingRef = v
+		default:
+			return pdfSharedFontRefKey{}, false
+		}
+	}
+	if source.Subtype == "Type0" {
+		dfObj := dict["DescendantFonts"]
+		resolved, err := p.reader.Resolve(dfObj)
+		if err != nil {
+			return pdfSharedFontRefKey{}, false
+		}
+		list, ok := resolved.(pdfgo.Array)
+		if !ok || len(list) == 0 {
+			return pdfSharedFontRefKey{}, false
+		}
+		descendant, err := p.reader.Resolve(list[0])
+		if err != nil {
+			return pdfSharedFontRefKey{}, false
+		}
+		descDict, ok := descendant.(pdfgo.Dictionary)
+		if !ok {
+			return pdfSharedFontRefKey{}, false
+		}
+		dict = descDict
+		if obj := dict["CIDToGIDMap"]; obj != nil {
+			switch v := obj.(type) {
+			case pdfgo.Name:
+				key.cidToGIDName = v
+			case pdfgo.Reference:
+				key.cidToGIDRef = v
+			default:
+				return pdfSharedFontRefKey{}, false
+			}
+		}
+	}
+	descRef, ok := dict["FontDescriptor"].(pdfgo.Reference)
+	if !ok || descRef == (pdfgo.Reference{}) {
+		return pdfSharedFontRefKey{}, false
+	}
+	key.descRef = descRef
+	resolvedDesc, err := p.reader.Resolve(descRef)
+	if err != nil {
+		return pdfSharedFontRefKey{}, false
+	}
+	descDict, ok := resolvedDesc.(pdfgo.Dictionary)
+	if !ok {
+		return pdfSharedFontRefKey{}, false
+	}
+	var progObj pdfgo.Object
+	switch source.ProgramType {
+	case "FontFile":
+		progObj = descDict["FontFile"]
+	case "FontFile2":
+		progObj = descDict["FontFile2"]
+	default:
+		if descDict["FontFile3"] != nil {
+			progObj = descDict["FontFile3"]
+		} else if descDict["FontFile2"] != nil {
+			progObj = descDict["FontFile2"]
+		} else {
+			progObj = descDict["FontFile"]
+		}
+	}
+	progRef, ok := progObj.(pdfgo.Reference)
+	if !ok || progRef == (pdfgo.Reference{}) {
+		return pdfSharedFontRefKey{}, false
+	}
+	key.progRef = progRef
+	return key, true
+}
+
+// importedFont 按PDF间接引用和内容摘要复用内嵌字体单遍封装解析结果，失败结果不进入缓存
 // 入参: source 源字体
 // 返回: *pdfImportedFont 只读导入字体, error 字体程序或后端错误
 func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 	if cached := p.fonts[source]; cached != nil {
 		return cached, nil
+	}
+	refKey, hasRefKey := p.sharedFontRefKey(source)
+	if hasRefKey {
+		if cached, ok := p.fontsByRef[refKey]; ok && cached.font != nil {
+			if cached.programRecovered {
+				if err := p.preservePDFObject(p.ctx, "Font", source.Dictionary); err != nil {
+					return nil, err
+				}
+				if p.warning != nil {
+					p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF font %s container and metrics normalized from embedded program; original glyph IDs retained", source.Name)})
+				}
+			}
+			if cached.repairLocations && p.warning != nil {
+				p.warning(pdfgo.Diagnostic{Message: fmt.Sprintf("PDF font %s has invalid glyph locations; index rebuilt with original glyph IDs", source.Name)})
+			}
+			if p.fonts == nil {
+				p.fonts = make(map[*pdfgo.Font]*pdfImportedFont)
+			}
+			p.fonts[source] = cached.font
+			return cached.font, nil
+		}
 	}
 	reuseShared := func(existing *pdfSharedFontEntry) (*pdfImportedFont, error) {
 		if source.Recovered || existing.programRecovered {
@@ -4216,11 +4955,18 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			p.fonts = make(map[*pdfgo.Font]*pdfImportedFont)
 		}
 		p.fonts[source] = existing.font
+		if hasRefKey {
+			if p.fontsByRef == nil {
+				p.fontsByRef = make(map[pdfSharedFontRefKey]pdfWorkerRefFont)
+			}
+			p.fontsByRef[refKey] = pdfWorkerRefFont{font: existing.font, programRecovered: existing.programRecovered, repairLocations: existing.repairLocations}
+		}
 		return existing.font, nil
 	}
 	var sharedEntry *pdfSharedFontEntry
 	var sourceKey pdfSharedSourceKey
 	var sharedKey pdfSharedFontKey
+	registeredRef := false
 	registeredEntry := false
 	var precomputedGlyphMap map[rune]uint16
 	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
@@ -4230,10 +4976,24 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		if p.sharedFonts.bySource == nil {
 			p.sharedFonts.bySource = make(map[pdfSharedSourceKey]*pdfSharedFontEntry)
 		}
-		existing, ok := p.sharedFonts.bySource[sourceKey]
+		var existing *pdfSharedFontEntry
+		var ok bool
+		if hasRefKey {
+			if p.sharedFonts.byRef == nil {
+				p.sharedFonts.byRef = make(map[pdfSharedFontRefKey]*pdfSharedFontEntry)
+			}
+			existing, ok = p.sharedFonts.byRef[refKey]
+		}
+		if !ok {
+			existing, ok = p.sharedFonts.bySource[sourceKey]
+		}
 		if !ok {
 			sharedEntry = &pdfSharedFontEntry{done: make(chan struct{})}
 			p.sharedFonts.bySource[sourceKey] = sharedEntry
+			if hasRefKey {
+				p.sharedFonts.byRef[refKey] = sharedEntry
+				registeredRef = true
+			}
 		}
 		p.sharedFonts.mu.Unlock()
 		if ok {
@@ -4259,6 +5019,9 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			if p.sharedFonts.bySource[sourceKey] == sharedEntry {
 				delete(p.sharedFonts.bySource, sourceKey)
 			}
+			if registeredRef && p.sharedFonts.byRef[refKey] == sharedEntry {
+				delete(p.sharedFonts.byRef, refKey)
+			}
 			if registeredEntry && p.sharedFonts.entries[sharedKey] == sharedEntry {
 				delete(p.sharedFonts.entries, sharedKey)
 			}
@@ -4281,13 +5044,28 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		finishShared(nil, false, false, descErr)
 		return nil, descErr
 	}
+	var preTables map[string][]byte
+	var preBaseData []byte
+	preRecovered := false
+	preWrapped := false
 	var srcProgramSum [16]byte
 	hasSrcProgramSum := false
 	if sharedEntry != nil {
 		var glyphMapSum [16]byte
 		hasGlyphMap := false
 		keyValid := true
-		if codecpdf.FontProgramNeedsGlyphMap(source.Program, source.ProgramType, source.Subtype, p.warning != nil) {
+		needsGlyphMap := source.ProgramType == "FontFile" || source.ProgramType == "Type1C" || source.ProgramType == "CIDFontType0C" || pdfIsBareCFF(source.Program)
+		if !needsGlyphMap {
+			var extractErr error
+			preTables, preBaseData, preRecovered, preWrapped, extractErr = pdfExtractEmbeddedTables(source.Program, p.warning != nil)
+			if extractErr != nil {
+				needsGlyphMap = true
+				preTables, preBaseData, preRecovered, preWrapped = nil, nil, false, false
+			} else {
+				needsGlyphMap = pdfTablesNeedGlyphMap(preTables, source.Subtype, preRecovered)
+			}
+		}
+		if needsGlyphMap {
 			var ok bool
 			precomputedGlyphMap, glyphMapSum, hasGlyphMap, ok = pdfSharedFontGlyphMap(p.ctx, source)
 			if !ok {
@@ -4328,47 +5106,13 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			}
 		}
 	}
-	var type1 *basefont.Type1Program
 	result := &pdfImportedFont{}
-	programSource := *source
-	programRecovered := false
-	if p.warning != nil {
-		var err error
-		if source.ProgramType == "FontFile" {
-			programSource.Program, programRecovered, err = basefont.NormalizePDFType1(source.Program)
-		} else {
-			programSource.Program, programRecovered, err = basefont.NormalizePDFProgram(source.Program)
-		}
-		if err != nil {
-			err = fmt.Errorf("PDF font %s container: %w", source.Name, err)
-			finishShared(nil, false, false, err)
-			return nil, err
-		}
-	}
-	if source.ProgramType == "FontFile" {
-		parsed, err := basefont.ParseType1Program(programSource.Program)
-		if err != nil {
-			err = fmt.Errorf("PDF font %s program: %w", source.Name, err)
-			finishShared(nil, false, false, err)
-			return nil, err
-		}
-		type1 = &parsed
-		result.type1Glyphs = parsed.GlyphIDs()
-	}
-	if programRecovered {
-		precomputedGlyphMap = nil
-	}
-	program, repair, err := codecpdf.FontProgram(&programSource, type1, precomputedGlyphMap)
+	program, repair, type1Glyphs, programRecovered, err := pdfBuildEmbeddedFontProgram(p.ctx, source, descWeight, descBold, descItalic, p.warning != nil, p.warning == nil, preTables, preBaseData, preRecovered, preWrapped, precomputedGlyphMap)
 	if err != nil {
-		err = fmt.Errorf("PDF font %s program: %w", source.Name, err)
 		finishShared(nil, false, false, err)
 		return nil, err
 	}
-	if repair.Locations && p.warning == nil {
-		err = fmt.Errorf("PDF font %s program: %w", source.Name, basefont.ErrTTInvalidLocations)
-		finishShared(nil, false, false, err)
-		return nil, err
-	}
+	result.type1Glyphs = type1Glyphs
 	if p.editor.backends.FontResources == nil {
 		err = fmt.Errorf("PDF font %s resource: font resources: %w", source.Name, ErrBackendUnavailable)
 		finishShared(nil, false, false, err)
@@ -4376,12 +5120,6 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	}
 	if p.editor.backends.Fonts == nil {
 		err = fmt.Errorf("PDF font backend unavailable")
-		finishShared(nil, false, false, err)
-		return nil, err
-	}
-	program, err = pdfApplyEmbeddedFontStyle(program, descWeight, descBold, descItalic)
-	if err != nil {
-		err = fmt.Errorf("PDF font %s style: %w", source.Name, err)
 		finishShared(nil, false, false, err)
 		return nil, err
 	}
@@ -4416,7 +5154,8 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		} else {
 			result.checksum = pdfFastDigest32(result.resource.Data)
 		}
-		result.metrics, err = openFontWithDigest(p.editor.backends.Fonts, result.resource.Data, result.checksum, true)
+		sfntDigest := sha256.Sum256(result.resource.Data)
+		result.metrics, err = openFontWithDigest(p.editor.backends.Fonts, result.resource.Data, sfntDigest, true)
 		if err != nil {
 			err = fmt.Errorf("PDF font %s metrics: %w", source.Name, err)
 			finishShared(nil, false, false, err)
@@ -4452,6 +5191,12 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	}
 	p.fontPrograms[key] = result
 	p.fonts[source] = result
+	if hasRefKey {
+		if p.fontsByRef == nil {
+			p.fontsByRef = make(map[pdfSharedFontRefKey]pdfWorkerRefFont)
+		}
+		p.fontsByRef[refKey] = pdfWorkerRefFont{font: result, programRecovered: programRecovered, repairLocations: repair.Locations}
+	}
 	return result, nil
 }
 
@@ -4492,7 +5237,7 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 		return nil, err
 	}
 	checksum := pdfFastDigest32(resource.Data)
-	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resource.Data, checksum, true)
+	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resource.Data, sha256.Sum256(resource.Data), true)
 	if err != nil {
 		return nil, err
 	}
@@ -4643,7 +5388,23 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 			}
 		}
 	}
-	resolved, err := p.reader.Resolve(dict["FontDescriptor"])
+	descObj := dict["FontDescriptor"]
+	descRef, hasDescRef := descObj.(pdfgo.Reference)
+	if hasDescRef && descRef != (pdfgo.Reference{}) && !p.hasReferenceDocuments() && p.sharedFonts != nil {
+		p.sharedFonts.descMu.RLock()
+		meta, ok := p.sharedFonts.descByRef[descRef]
+		p.sharedFonts.descMu.RUnlock()
+		if ok {
+			if family == "" && meta.fontName != "" {
+				family = meta.fontName
+			}
+			if meta.family != "" {
+				family = meta.family
+			}
+			return family, meta.weight, bold || meta.bold, italic || meta.italic, embBold || meta.embBold, embItalic || meta.embItalic, nil
+		}
+	}
+	resolved, err := p.reader.Resolve(descObj)
 	if err != nil {
 		if err := p.ctx.Err(); err != nil {
 			return "", 0, false, false, false, false, err
@@ -4654,19 +5415,18 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 	if !ok {
 		return family, 0, bold, italic, embBold, embItalic, nil
 	}
+	var meta pdfFontDescriptorMeta
 	if descriptor["FontName"] != nil {
 		if value, err := p.reader.Resolve(descriptor["FontName"]); err == nil {
 			if name, ok := value.(pdfgo.Name); ok {
 				descClean := codecpdf.EmbeddedFontName(strings.TrimSpace(string(name)))
 				descFamily, descBold, descItalic := basefont.SplitNameStyle(descClean)
 				descBold, descItalic = fontNameExtraStyleFlags(descClean, descBold, descItalic)
-				bold = bold || descBold
-				italic = italic || descItalic
-				embBold = embBold || descBold
-				embItalic = embItalic || descItalic
-				if family == "" {
-					family = descFamily
-				}
+				meta.fontName = descFamily
+				meta.bold = meta.bold || descBold
+				meta.italic = meta.italic || descItalic
+				meta.embBold = meta.embBold || descBold
+				meta.embItalic = meta.embItalic || descItalic
 			}
 		}
 	}
@@ -4675,7 +5435,7 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 			if raw, ok := value.(pdfgo.String); ok {
 				if text, err := pdfgo.DecodeTextString(raw); err == nil {
 					if trimmed := strings.TrimSpace(text); trimmed != "" {
-						family = trimmed
+						meta.family = trimmed
 					}
 				}
 			}
@@ -4683,26 +5443,25 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 			return "", 0, false, false, false, false, err
 		}
 	}
-	var descWeight uint16
 	if descriptor["FontWeight"] != nil {
 		if value, err := p.reader.Resolve(descriptor["FontWeight"]); err == nil {
 			switch weight := value.(type) {
 			case pdfgo.Integer:
 				if weight >= 100 && weight <= 1000 {
-					descWeight = uint16(weight)
+					meta.weight = uint16(weight)
 				}
 				if weight >= 600 {
-					bold = true
-					embBold = true
+					meta.bold = true
+					meta.embBold = true
 				}
 			case pdfgo.Real:
 				if finite(float64(weight)) {
 					if weight >= 100 && weight <= 1000 {
-						descWeight = uint16(math.Round(float64(weight)))
+						meta.weight = uint16(math.Round(float64(weight)))
 					}
 					if float64(weight) >= 600 {
-						bold = true
-						embBold = true
+						meta.bold = true
+						meta.embBold = true
 					}
 				}
 			}
@@ -4712,11 +5471,11 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 		if value, err := p.reader.Resolve(descriptor["Flags"]); err == nil {
 			if flags, ok := value.(pdfgo.Integer); ok {
 				if flags&(1<<6) != 0 {
-					italic = true
-					embItalic = true
+					meta.italic = true
+					meta.embItalic = true
 				}
 				if flags&(1<<18) != 0 {
-					bold = true
+					meta.bold = true
 				}
 			}
 		}
@@ -4726,13 +5485,13 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 			switch angle := value.(type) {
 			case pdfgo.Integer:
 				if angle != 0 {
-					italic = true
-					embItalic = true
+					meta.italic = true
+					meta.embItalic = true
 				}
 			case pdfgo.Real:
 				if finite(float64(angle)) && float64(angle) != 0 {
-					italic = true
-					embItalic = true
+					meta.italic = true
+					meta.embItalic = true
 				}
 			}
 		}
@@ -4740,7 +5499,21 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 	if err := p.ctx.Err(); err != nil {
 		return "", 0, false, false, false, false, err
 	}
-	return family, descWeight, bold, italic, embBold, embItalic, nil
+	if hasDescRef && descRef != (pdfgo.Reference{}) && !p.hasReferenceDocuments() && p.sharedFonts != nil {
+		p.sharedFonts.descMu.Lock()
+		if p.sharedFonts.descByRef == nil {
+			p.sharedFonts.descByRef = make(map[pdfgo.Reference]pdfFontDescriptorMeta)
+		}
+		p.sharedFonts.descByRef[descRef] = meta
+		p.sharedFonts.descMu.Unlock()
+	}
+	if family == "" && meta.fontName != "" {
+		family = meta.fontName
+	}
+	if meta.family != "" {
+		family = meta.family
+	}
+	return family, meta.weight, bold || meta.bold, italic || meta.italic, embBold || meta.embBold, embItalic || meta.embItalic, nil
 }
 
 // finish 将累计合并状态写回独立TextObject，精确更新Boundary、CTM、TextCode、CGTransform及Clips

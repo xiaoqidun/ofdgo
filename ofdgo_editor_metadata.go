@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
-	"reflect"
 	"slices"
 )
 
@@ -56,7 +55,7 @@ func editorUpdateInfoXML(data []byte, docID string, index int, before, after Doc
 			return nil, err
 		}
 	}
-	if !reflect.DeepEqual(before.CustomDatas, after.CustomDatas) {
+	if !customDatasPtrEqual(before.CustomDatas, after.CustomDatas) {
 		root, err := parseEditorXML(data)
 		if err != nil {
 			return nil, err

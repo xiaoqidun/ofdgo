@@ -25,7 +25,6 @@ import (
 	"math"
 	"os"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -136,6 +135,311 @@ func editorPageResourceLocation(reader *Reader, parts map[string][]byte, name, b
 		return actual, nil
 	}
 	return "", fmt.Errorf("page reference %q in %s not found: %w", value, name, os.ErrNotExist)
+}
+
+// clipObjectToBox 为基本对象追加页面坐标矩形交集裁剪，避免裁除区域内容越界显示
+// 入参: object 待裁剪对象指针, box 页面坐标矩形区域
+// 返回: error 变换或路径构造错误
+func clipObjectToBox(object *GraphicObject, box Box) error {
+	clips := editorObjectClips(object)
+	if clips == nil {
+		return nil
+	}
+	boundary, ctm := editorGeometry(*object)
+	frame, err := ParseBox(boundary)
+	if err != nil {
+		return err
+	}
+	if *clips == nil {
+		*clips = &Clips{}
+	}
+	matrix := IdentityMatrix()
+	if (*clips).usesObjectMatrix() {
+		if object.Type == "ImageObject" && ctm == "" {
+			ctm = Matrix{a: frame.W, d: frame.H}.String()
+		}
+		var ok bool
+		matrix, ok = NewMatrix(ctm).Invert()
+		if !ok {
+			return fmt.Errorf("object %q transform is not invertible", editorObjectID(*object))
+		}
+	}
+	area := Box{X: box.X - frame.X, Y: box.Y - frame.Y, W: box.W, H: box.H}
+	shape, err := NewShape(ShapeRectangle, area)
+	if err != nil {
+		return err
+	}
+	fill, stroke := true, false
+	shape.Fill, shape.Stroke = &fill, &stroke
+	clip := Clip{Area: []ClipArea{{CTM: matrix.String(), Path: []PathObject{shape}}}}
+	if slices.ContainsFunc((*clips).Clip, func(previous Clip) bool { return clipEqual(previous, clip) }) {
+		return nil
+	}
+	(*clips).Clip = append((*clips).Clip, clip)
+	return nil
+}
+
+// transformPageArea 计算页面旋转或裁剪后的四框区域定义
+// 入参: area 原页面区域, matrix 页面仿射矩阵, newPhys 新物理边界, clamp 是否裁交至新物理边界内
+// 返回: PageArea 新页面区域
+func transformPageArea(area PageArea, matrix Matrix, newPhys Box, clamp bool) PageArea {
+	next := PageArea{PhysicalBox: editorBoxString(newPhys)}
+	mapBox := func(raw string) string {
+		if strings.TrimSpace(raw) == "" {
+			return ""
+		}
+		b, err := ParseBox(raw)
+		if err != nil || b.W <= 0 || b.H <= 0 {
+			return ""
+		}
+		tb := matrix.TransformBox(b)
+		if clamp {
+			x1 := math.Max(newPhys.X, tb.X)
+			y1 := math.Max(newPhys.Y, tb.Y)
+			x2 := math.Min(newPhys.X+newPhys.W, tb.X+tb.W)
+			y2 := math.Min(newPhys.Y+newPhys.H, tb.Y+tb.H)
+			if x2 <= x1 || y2 <= y1 {
+				return ""
+			}
+			tb = Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+		}
+		return editorBoxString(tb)
+	}
+	next.ApplicationBox = mapBox(area.ApplicationBox)
+	next.ContentBox = mapBox(area.ContentBox)
+	next.BleedBox = mapBox(area.BleedBox)
+	return next
+}
+
+// xmlMayContainDestTargets 轻量检测原始XML字节是否可能包含指向目标页的Goto或Dest节点
+// 入参: data 原始XML字节, targets 目标页归一化标识集合
+// 返回: bool 是否需要解析并改写
+func xmlMayContainDestTargets(data []byte, targets map[string]Matrix) bool {
+	if len(data) == 0 || len(targets) == 0 {
+		return false
+	}
+	if !bytes.Contains(data, []byte("Dest")) && !bytes.Contains(data, []byte("Goto")) {
+		return false
+	}
+	if !bytes.Contains(data, []byte("PageID")) {
+		return false
+	}
+	if bytes.Contains(data, []byte("&#")) {
+		return true
+	}
+	for targetID := range targets {
+		if targetID != "" && bytes.Contains(data, []byte(targetID)) {
+			return true
+		}
+	}
+	return false
+}
+
+// transformDestCoords 按页面变换矩阵转换指向目标页的Dest跳转坐标
+// 入参: dest 跳转目标指针, targetID 归一化目标页面标识, matrix 页面仿射矩阵
+// 返回: bool 是否修改了目标属性
+func transformDestCoords(dest *Dest, targetID string, matrix Matrix) bool {
+	if editorResourceID(dest.PageID) != targetID {
+		return false
+	}
+	swapped := math.Abs(matrix.a) < 1e-9 && math.Abs(matrix.d) < 1e-9 && math.Abs(matrix.b) > 1e-9 && math.Abs(matrix.c) > 1e-9
+	switch dest.Type {
+	case "XYZ":
+		if dest.Left == nil && dest.Top == nil {
+			return false
+		}
+		var x, y float64
+		if dest.Left != nil {
+			x = *dest.Left
+		}
+		if dest.Top != nil {
+			y = *dest.Top
+		}
+		nx, ny := matrix.Transform(x, y)
+		if !finite(nx) || !finite(ny) {
+			return false
+		}
+		dest.Left, dest.Top = float64Ptr(nx), float64Ptr(ny)
+		return true
+	case "FitR":
+		if dest.Left == nil && dest.Right == nil && dest.Top == nil && dest.Bottom == nil {
+			return false
+		}
+		var x0, y0, x1, y1 float64
+		if dest.Left != nil {
+			x0 = *dest.Left
+		}
+		if dest.Right != nil {
+			x1 = *dest.Right
+		}
+		if dest.Top != nil {
+			y0 = *dest.Top
+		}
+		if dest.Bottom != nil {
+			y1 = *dest.Bottom
+		}
+		tb := matrix.TransformBox(Box{X: math.Min(x0, x1), Y: math.Min(y0, y1), W: math.Abs(x1 - x0), H: math.Abs(y1 - y0)})
+		if !finite(tb.X) || !finite(tb.Y) || !finite(tb.W) || !finite(tb.H) {
+			return false
+		}
+		dest.Left, dest.Top = float64Ptr(tb.X), float64Ptr(tb.Y)
+		dest.Right, dest.Bottom = float64Ptr(tb.X+tb.W), float64Ptr(tb.Y+tb.H)
+		return true
+	case "FitH":
+		if dest.Top == nil {
+			return false
+		}
+		nx, ny := matrix.Transform(0, *dest.Top)
+		if swapped {
+			if !finite(nx) {
+				return false
+			}
+			dest.Type, dest.Left, dest.Top = "FitV", float64Ptr(nx), nil
+			return true
+		}
+		if !finite(ny) {
+			return false
+		}
+		dest.Top = float64Ptr(ny)
+		return true
+	case "FitV":
+		if dest.Left == nil {
+			return false
+		}
+		nx, ny := matrix.Transform(*dest.Left, 0)
+		if swapped {
+			if !finite(ny) {
+				return false
+			}
+			dest.Type, dest.Top, dest.Left = "FitH", float64Ptr(ny), nil
+			return true
+		}
+		if !finite(nx) {
+			return false
+		}
+		dest.Left = float64Ptr(nx)
+		return true
+	}
+	return false
+}
+
+// patchDestinationXMLMulti 修补XML文档内全部指向批量目标页的Dest节点坐标属性
+// 入参: data XML字节, targets 归一化目标页面标识到仿射矩阵的映射
+// 返回: []byte 修补后的XML, bool 是否有变更, error 解析或编码错误
+func patchDestinationXMLMulti(data []byte, targets map[string]Matrix) ([]byte, bool, error) {
+	root, err := parseEditorXML(data)
+	if err != nil {
+		return nil, false, err
+	}
+	return patchDestinationXMLInNodeMulti(data, root, targets)
+}
+
+// patchDestinationXMLInNodeMulti 修补指定XML子树内所有指向批量目标页的Dest节点坐标属性
+// 入参: data XML完整字节, root 子树根节点, targets 归一化目标页面标识到仿射矩阵的映射
+// 返回: []byte 修补后的XML, bool 是否有变更, error 解析或编码错误
+func patchDestinationXMLInNodeMulti(data []byte, root *editorXML, targets map[string]Matrix) ([]byte, bool, error) {
+	var patches []editorXMLPatch
+	var walk func(*editorXML) error
+	walk = func(node *editorXML) error {
+		if node.matchesOFD("Dest") {
+			targetID := editorResourceID(node.attr("PageID"))
+			if matrix, ok := targets[targetID]; ok {
+				var dest Dest
+				if err := xml.Unmarshal(data[node.start:node.end], &dest); err == nil && transformDestCoords(&dest, targetID, matrix) {
+					fmtOpt := func(v *float64) string {
+						if v == nil {
+							return ""
+						}
+						return ofdNumber(*v)
+					}
+					attrs := [5]struct {
+						name  string
+						value string
+					}{
+						{"Type", dest.Type},
+						{"Left", fmtOpt(dest.Left)},
+						{"Top", fmtOpt(dest.Top)},
+						{"Right", fmtOpt(dest.Right)},
+						{"Bottom", fmtOpt(dest.Bottom)},
+					}
+					updated := data[node.start:node.end]
+					for _, item := range attrs {
+						curRoot, err := parseEditorXML(updated)
+						if err != nil {
+							return err
+						}
+						if item.value == "" && curRoot.attr(item.name) == "" {
+							continue
+						}
+						updated, err = editorStructureAttribute(updated, curRoot, item.name, item.value)
+						if err != nil {
+							return err
+						}
+					}
+					patches = append(patches, editorXMLPatch{start: node.start, end: node.end, data: updated})
+				}
+			}
+			return nil
+		}
+		for _, child := range node.children {
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(root); err != nil {
+		return nil, false, err
+	}
+	if len(patches) == 0 {
+		return data, false, nil
+	}
+	return editorPatchXML(data, patches), true, nil
+}
+
+// resolveTemplatePageRes 将克隆模板页的PageRes相对路径标准化为包内绝对路径
+// 入参: r 文档阅读器, tplDir 原模板所在目录, pageRes 原PageRes路径列表
+// 返回: []string 标准化后的PageRes路径列表
+func resolveTemplatePageRes(r *Reader, tplDir string, pageRes []string) []string {
+	if len(pageRes) == 0 {
+		return pageRes
+	}
+	resolved := make([]string, len(pageRes))
+	for i, loc := range pageRes {
+		trimmed := strings.TrimSpace(loc)
+		if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+			resolved[i] = trimmed
+			continue
+		}
+		candidate := cleanPackagePath(path.Join(tplDir, trimmed))
+		if r.hasPackageFile(candidate) {
+			resolved[i] = "/" + candidate
+		} else {
+			resolved[i] = "/" + cleanPackagePath(r.ResPath(trimmed))
+		}
+	}
+	return resolved
+}
+
+// marshalTransformedTemplateXML 将变换后的模板PageContent编码为标准OFD页面XML字节
+// 入参: page 模板页面内容
+// 返回: []byte XML字节, error 编码错误
+func marshalTransformedTemplateXML(page *PageContent) ([]byte, error) {
+	copyPage := cloneEditorData(*page)
+	copyPage.XMLName = xml.Name{Space: ofdNamespace2016, Local: "Page"}
+	for i := range copyPage.Content.Layer {
+		layer := &copyPage.Content.Layer[i]
+		layer.TextObject, layer.PathObject, layer.ImageObject, layer.CompositeObject, layer.PageBlock = nil, nil, nil, nil, nil
+		layer.Objects = slices.Clone(layer.Objects)
+	}
+	var buf bytes.Buffer
+	out := acquireOFDXML(&buf, false)
+	defer releaseOFDXML(out)
+	out.page(copyPage)
+	if err := out.finish(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // pruneDocumentReferences 在输出快照中清理已删除页面和附件的引用，不修改历史快照或其他文档
@@ -930,48 +1234,6 @@ func (e *Editor) pruneCroppedPageContent(page int, newPhys Box) error {
 	return nil
 }
 
-// clipObjectToBox 为基本对象追加页面坐标矩形交集裁剪，避免裁除区域内容越界显示
-// 入参: object 待裁剪对象指针, box 页面坐标矩形区域
-// 返回: error 变换或路径构造错误
-func clipObjectToBox(object *GraphicObject, box Box) error {
-	clips := editorObjectClips(object)
-	if clips == nil {
-		return nil
-	}
-	boundary, ctm := editorGeometry(*object)
-	frame, err := ParseBox(boundary)
-	if err != nil {
-		return err
-	}
-	if *clips == nil {
-		*clips = &Clips{}
-	}
-	matrix := IdentityMatrix()
-	if (*clips).usesObjectMatrix() {
-		if object.Type == "ImageObject" && ctm == "" {
-			ctm = Matrix{a: frame.W, d: frame.H}.String()
-		}
-		var ok bool
-		matrix, ok = NewMatrix(ctm).Invert()
-		if !ok {
-			return fmt.Errorf("object %q transform is not invertible", editorObjectID(*object))
-		}
-	}
-	area := Box{X: box.X - frame.X, Y: box.Y - frame.Y, W: box.W, H: box.H}
-	shape, err := NewShape(ShapeRectangle, area)
-	if err != nil {
-		return err
-	}
-	fill, stroke := true, false
-	shape.Fill, shape.Stroke = &fill, &stroke
-	clip := Clip{Area: []ClipArea{{CTM: matrix.String(), Path: []PathObject{shape}}}}
-	if slices.ContainsFunc((*clips).Clip, func(previous Clip) bool { return reflect.DeepEqual(previous, clip) }) {
-		return nil
-	}
-	(*clips).Clip = append((*clips).Clip, clip)
-	return nil
-}
-
 // setPageArea 记录并更新页面级PageArea，支持撤销和重做
 // 入参: page 零基页码, next 新页面区域
 func (e *Editor) setPageArea(page int, next PageArea) {
@@ -980,47 +1242,17 @@ func (e *Editor) setPageArea(page int, next PageArea) {
 		return
 	}
 	apply := func(ed *Editor) {
+		ed.cowPreparePage(page)
 		ed.pages[page].Area = next
 	}
 	if change := e.recordChange(page); change != nil {
 		change.undo = func(ed *Editor) {
+			ed.cowPreparePage(page)
 			ed.pages[page].Area = before
 		}
 		change.redo = apply
 	}
 	apply(e)
-}
-
-// transformPageArea 计算页面旋转或裁剪后的四框区域定义
-// 入参: area 原页面区域, matrix 页面仿射矩阵, newPhys 新物理边界, clamp 是否裁交至新物理边界内
-// 返回: PageArea 新页面区域
-func transformPageArea(area PageArea, matrix Matrix, newPhys Box, clamp bool) PageArea {
-	next := PageArea{PhysicalBox: editorBoxString(newPhys)}
-	mapBox := func(raw string) string {
-		if strings.TrimSpace(raw) == "" {
-			return ""
-		}
-		b, err := ParseBox(raw)
-		if err != nil || b.W <= 0 || b.H <= 0 {
-			return ""
-		}
-		tb := matrix.TransformBox(b)
-		if clamp {
-			x1 := math.Max(newPhys.X, tb.X)
-			y1 := math.Max(newPhys.Y, tb.Y)
-			x2 := math.Min(newPhys.X+newPhys.W, tb.X+tb.W)
-			y2 := math.Min(newPhys.Y+newPhys.H, tb.Y+tb.H)
-			if x2 <= x1 || y2 <= y1 {
-				return ""
-			}
-			tb = Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
-		}
-		return editorBoxString(tb)
-	}
-	next.ApplicationBox = mapBox(area.ApplicationBox)
-	next.ContentBox = mapBox(area.ContentBox)
-	next.BleedBox = mapBox(area.BleedBox)
-	return next
 }
 
 // transformPageTemplates 为当前页绑定的模板页克隆独立副本并应用相同页面变换，避免污染其他页面共享模板
@@ -1469,8 +1701,14 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 				afterActions := cloneEditorData(pageActions)
 				p.Actions = cloneEditorData(afterActions)
 				if change := e.recordChange(pi); change != nil {
-					change.undo = func(ed *Editor) { ed.pages[pi].Actions = cloneEditorData(beforeActions) }
-					change.redo = func(ed *Editor) { ed.pages[pi].Actions = cloneEditorData(afterActions) }
+					change.undo = func(ed *Editor) {
+						ed.cowPreparePage(pi)
+						ed.pages[pi].Actions = cloneEditorData(beforeActions)
+					}
+					change.redo = func(ed *Editor) {
+						ed.cowPreparePage(pi)
+						ed.pages[pi].Actions = cloneEditorData(afterActions)
+					}
 				}
 			}
 		}
@@ -1575,235 +1813,4 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 		}
 	}
 	return nil
-}
-
-// xmlMayContainDestTargets 轻量检测原始XML字节是否可能包含指向目标页的Goto或Dest节点
-// 入参: data 原始XML字节, targets 目标页归一化标识集合
-// 返回: bool 是否需要解析并改写
-func xmlMayContainDestTargets(data []byte, targets map[string]Matrix) bool {
-	if len(data) == 0 || len(targets) == 0 {
-		return false
-	}
-	if !bytes.Contains(data, []byte("Dest")) && !bytes.Contains(data, []byte("Goto")) {
-		return false
-	}
-	if !bytes.Contains(data, []byte("PageID")) {
-		return false
-	}
-	if bytes.Contains(data, []byte("&#")) {
-		return true
-	}
-	for targetID := range targets {
-		if targetID != "" && bytes.Contains(data, []byte(targetID)) {
-			return true
-		}
-	}
-	return false
-}
-
-// transformDestCoords 按页面变换矩阵转换指向目标页的Dest跳转坐标
-// 入参: dest 跳转目标指针, targetID 归一化目标页面标识, matrix 页面仿射矩阵
-// 返回: bool 是否修改了目标属性
-func transformDestCoords(dest *Dest, targetID string, matrix Matrix) bool {
-	if editorResourceID(dest.PageID) != targetID {
-		return false
-	}
-	swapped := math.Abs(matrix.a) < 1e-9 && math.Abs(matrix.d) < 1e-9 && math.Abs(matrix.b) > 1e-9 && math.Abs(matrix.c) > 1e-9
-	switch dest.Type {
-	case "XYZ":
-		if dest.Left == nil && dest.Top == nil {
-			return false
-		}
-		var x, y float64
-		if dest.Left != nil {
-			x = *dest.Left
-		}
-		if dest.Top != nil {
-			y = *dest.Top
-		}
-		nx, ny := matrix.Transform(x, y)
-		if !finite(nx) || !finite(ny) {
-			return false
-		}
-		dest.Left, dest.Top = float64Ptr(nx), float64Ptr(ny)
-		return true
-	case "FitR":
-		if dest.Left == nil && dest.Right == nil && dest.Top == nil && dest.Bottom == nil {
-			return false
-		}
-		var x0, y0, x1, y1 float64
-		if dest.Left != nil {
-			x0 = *dest.Left
-		}
-		if dest.Right != nil {
-			x1 = *dest.Right
-		}
-		if dest.Top != nil {
-			y0 = *dest.Top
-		}
-		if dest.Bottom != nil {
-			y1 = *dest.Bottom
-		}
-		tb := matrix.TransformBox(Box{X: math.Min(x0, x1), Y: math.Min(y0, y1), W: math.Abs(x1 - x0), H: math.Abs(y1 - y0)})
-		if !finite(tb.X) || !finite(tb.Y) || !finite(tb.W) || !finite(tb.H) {
-			return false
-		}
-		dest.Left, dest.Top = float64Ptr(tb.X), float64Ptr(tb.Y)
-		dest.Right, dest.Bottom = float64Ptr(tb.X+tb.W), float64Ptr(tb.Y+tb.H)
-		return true
-	case "FitH":
-		if dest.Top == nil {
-			return false
-		}
-		nx, ny := matrix.Transform(0, *dest.Top)
-		if swapped {
-			if !finite(nx) {
-				return false
-			}
-			dest.Type, dest.Left, dest.Top = "FitV", float64Ptr(nx), nil
-			return true
-		}
-		if !finite(ny) {
-			return false
-		}
-		dest.Top = float64Ptr(ny)
-		return true
-	case "FitV":
-		if dest.Left == nil {
-			return false
-		}
-		nx, ny := matrix.Transform(*dest.Left, 0)
-		if swapped {
-			if !finite(ny) {
-				return false
-			}
-			dest.Type, dest.Top, dest.Left = "FitH", float64Ptr(ny), nil
-			return true
-		}
-		if !finite(nx) {
-			return false
-		}
-		dest.Left = float64Ptr(nx)
-		return true
-	}
-	return false
-}
-
-// patchDestinationXMLMulti 修补XML文档内全部指向批量目标页的Dest节点坐标属性
-// 入参: data XML字节, targets 归一化目标页面标识到仿射矩阵的映射
-// 返回: []byte 修补后的XML, bool 是否有变更, error 解析或编码错误
-func patchDestinationXMLMulti(data []byte, targets map[string]Matrix) ([]byte, bool, error) {
-	root, err := parseEditorXML(data)
-	if err != nil {
-		return nil, false, err
-	}
-	return patchDestinationXMLInNodeMulti(data, root, targets)
-}
-
-// patchDestinationXMLInNodeMulti 修补指定XML子树内所有指向批量目标页的Dest节点坐标属性
-// 入参: data XML完整字节, root 子树根节点, targets 归一化目标页面标识到仿射矩阵的映射
-// 返回: []byte 修补后的XML, bool 是否有变更, error 解析或编码错误
-func patchDestinationXMLInNodeMulti(data []byte, root *editorXML, targets map[string]Matrix) ([]byte, bool, error) {
-	var patches []editorXMLPatch
-	var walk func(*editorXML) error
-	walk = func(node *editorXML) error {
-		if node.matchesOFD("Dest") {
-			targetID := editorResourceID(node.attr("PageID"))
-			if matrix, ok := targets[targetID]; ok {
-				var dest Dest
-				if err := xml.Unmarshal(data[node.start:node.end], &dest); err == nil && transformDestCoords(&dest, targetID, matrix) {
-					fmtOpt := func(v *float64) string {
-						if v == nil {
-							return ""
-						}
-						return ofdNumber(*v)
-					}
-					attrs := [5]struct {
-						name  string
-						value string
-					}{
-						{"Type", dest.Type},
-						{"Left", fmtOpt(dest.Left)},
-						{"Top", fmtOpt(dest.Top)},
-						{"Right", fmtOpt(dest.Right)},
-						{"Bottom", fmtOpt(dest.Bottom)},
-					}
-					updated := data[node.start:node.end]
-					for _, item := range attrs {
-						curRoot, err := parseEditorXML(updated)
-						if err != nil {
-							return err
-						}
-						if item.value == "" && curRoot.attr(item.name) == "" {
-							continue
-						}
-						updated, err = editorStructureAttribute(updated, curRoot, item.name, item.value)
-						if err != nil {
-							return err
-						}
-					}
-					patches = append(patches, editorXMLPatch{start: node.start, end: node.end, data: updated})
-				}
-			}
-			return nil
-		}
-		for _, child := range node.children {
-			if err := walk(child); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := walk(root); err != nil {
-		return nil, false, err
-	}
-	if len(patches) == 0 {
-		return data, false, nil
-	}
-	return editorPatchXML(data, patches), true, nil
-}
-
-// resolveTemplatePageRes 将克隆模板页的PageRes相对路径标准化为包内绝对路径
-// 入参: r 文档阅读器, tplDir 原模板所在目录, pageRes 原PageRes路径列表
-// 返回: []string 标准化后的PageRes路径列表
-func resolveTemplatePageRes(r *Reader, tplDir string, pageRes []string) []string {
-	if len(pageRes) == 0 {
-		return pageRes
-	}
-	resolved := make([]string, len(pageRes))
-	for i, loc := range pageRes {
-		trimmed := strings.TrimSpace(loc)
-		if trimmed == "" || strings.HasPrefix(trimmed, "/") {
-			resolved[i] = trimmed
-			continue
-		}
-		candidate := cleanPackagePath(path.Join(tplDir, trimmed))
-		if r.hasPackageFile(candidate) {
-			resolved[i] = "/" + candidate
-		} else {
-			resolved[i] = "/" + cleanPackagePath(r.ResPath(trimmed))
-		}
-	}
-	return resolved
-}
-
-// marshalTransformedTemplateXML 将变换后的模板PageContent编码为标准OFD页面XML字节
-// 入参: page 模板页面内容
-// 返回: []byte XML字节, error 编码错误
-func marshalTransformedTemplateXML(page *PageContent) ([]byte, error) {
-	copyPage := cloneEditorData(*page)
-	copyPage.XMLName = xml.Name{Space: ofdNamespace2016, Local: "Page"}
-	for i := range copyPage.Content.Layer {
-		layer := &copyPage.Content.Layer[i]
-		layer.TextObject, layer.PathObject, layer.ImageObject, layer.CompositeObject, layer.PageBlock = nil, nil, nil, nil, nil
-		layer.Objects = slices.Clone(layer.Objects)
-	}
-	var buf bytes.Buffer
-	out := acquireOFDXML(&buf, false)
-	defer releaseOFDXML(out)
-	out.page(copyPage)
-	if err := out.finish(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }

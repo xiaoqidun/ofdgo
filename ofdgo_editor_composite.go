@@ -23,7 +23,6 @@ import (
 	"image"
 	"maps"
 	"math"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -624,56 +623,6 @@ func (e *Editor) DistributeCompositeObjects(page int, path ObjectPath, indexes [
 		}
 		return editorDistribution(boxes, positions, axis)
 	})
-}
-
-// setStates 独立保存当前XML子树的会话信息，共享不可变记录
-// 入参: states 来源记录
-func (n *editorCompositeNode) setStates(states map[string]editorCompositeState) {
-	n.inheritedStates = states
-	n.states = make(map[string]editorCompositeState)
-	var visit func(*editorXML)
-	visit = func(node *editorXML) {
-		if state, ok := states[node.attr("ID")]; ok {
-			n.states[node.attr("ID")] = state
-		}
-		for _, child := range node.children {
-			visit(child)
-		}
-	}
-	visit(n.node)
-	if n.object.Type == "TextObject" {
-		if state, ok := n.states[editorObjectID(n.object)]; ok {
-			n.object.TextObject.layout = state.layout
-		}
-	}
-}
-
-// setState 替换当前对象的会话记录并计入本次事务
-// 入参: state 新记录
-func (n *editorCompositeNode) setState(state editorCompositeState) {
-	id := editorObjectID(n.object)
-	if reflect.DeepEqual(n.states[id], state) {
-		return
-	}
-	if n.states == nil {
-		n.states = make(map[string]editorCompositeState)
-	}
-	if state == (editorCompositeState{}) {
-		delete(n.states, id)
-	} else {
-		n.states[id] = state
-	}
-	if n.object.Type == "TextObject" {
-		n.object.TextObject.layout = state.layout
-	}
-	n.changed = true
-}
-
-// transformable 校验内部对象能否保留原文进行几何操作，不执行绘制测量
-// 返回: bool 是否支持
-func (n *editorCompositeNode) transformable() bool {
-	_, invertible := n.parent.Invert()
-	return invertible && editorXMLTransformable(n.node) && validateEditorGeometry(n.object) == nil
 }
 
 // measureCompositeSelection 复用已解析范围，按输入索引度量成员并保留容器位置
@@ -1775,6 +1724,56 @@ func (e *Editor) prepromoteSelfRelativeDrawParams(scope []*parsedRes) error {
 		}
 	}
 	return nil
+}
+
+// setStates 独立保存当前XML子树的会话信息，共享不可变记录
+// 入参: states 来源记录
+func (n *editorCompositeNode) setStates(states map[string]editorCompositeState) {
+	n.inheritedStates = states
+	n.states = make(map[string]editorCompositeState)
+	var visit func(*editorXML)
+	visit = func(node *editorXML) {
+		if state, ok := states[node.attr("ID")]; ok {
+			n.states[node.attr("ID")] = state
+		}
+		for _, child := range node.children {
+			visit(child)
+		}
+	}
+	visit(n.node)
+	if n.object.Type == "TextObject" {
+		if state, ok := n.states[editorObjectID(n.object)]; ok {
+			n.object.TextObject.layout = state.layout
+		}
+	}
+}
+
+// setState 替换当前对象的会话记录并计入本次事务
+// 入参: state 新记录
+func (n *editorCompositeNode) setState(state editorCompositeState) {
+	id := editorObjectID(n.object)
+	if compositeStateEqual(n.states[id], state) {
+		return
+	}
+	if n.states == nil {
+		n.states = make(map[string]editorCompositeState)
+	}
+	if state == (editorCompositeState{}) {
+		delete(n.states, id)
+	} else {
+		n.states[id] = state
+	}
+	if n.object.Type == "TextObject" {
+		n.object.TextObject.layout = state.layout
+	}
+	n.changed = true
+}
+
+// transformable 校验内部对象能否保留原文进行几何操作，不执行绘制测量
+// 返回: bool 是否支持
+func (n *editorCompositeNode) transformable() bool {
+	_, invertible := n.parent.Invert()
+	return invertible && editorXMLTransformable(n.node) && validateEditorGeometry(n.object) == nil
 }
 
 // validateVector 校验共享矢量资源及嵌套绘制引用，不修改资源内容

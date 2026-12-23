@@ -488,11 +488,8 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	}
 	if len(removed) != 0 {
 		if view.fastZip != nil && view.zip == nil {
-			if err := view.materializeStdZip(ctx, true); err != nil {
-				return err
-			}
-		}
-		if view.zip != nil {
+			view.markPackageFilesDeleted(removed)
+		} else if view.zip != nil {
 			pruneReaderZip(&view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
 		}
 	}
@@ -969,75 +966,6 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 	return extra, changed, nil
 }
 
-// apply 合并同一文档的XML修改，再统一隔离其他文档及版本使用的文件
-// 入参: ctx 取消Context, scan 修改前的文档引用
-// 返回: error 取消、引用或结构错误
-func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(c.patches) == 0 && len(c.files) == 0 {
-		return nil
-	}
-	changes := maps.Clone(c.files)
-	for name, patches := range c.patches {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		changes[name] = editorPatchXML(scan.files[name].data, patches)
-	}
-	if err := invalidateResourcePreviews(ctx, scan, changes, c.fonts...); err != nil {
-		return err
-	}
-	return scan.apply(ctx, changes)
-}
-
-// read 复用当前文档最近读取的字体，避免共享引用重复解压，不缓存错误或取消结果
-// 入参: ctx 取消Context, reader 包快照, name 字体路径
-// 返回: []byte 只读字体数据, error 读取或取消错误
-func (c *editorBindingFontCache) read(ctx context.Context, reader *Reader, name string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	name = cleanPackagePath(name)
-	if c.source == name && c.data != nil {
-		return c.data, nil
-	}
-	c.source, c.data = "", nil
-	data, err := reader.readFileViewContext(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	c.source, c.data = name, data
-	return data, nil
-}
-
-// open 按字体内容、名称及集合索引复用最近的解析结果，不缓存错误或取消结果
-// 入参: ctx 取消Context, backend 字体资源后端, file 字体文件, index 集合索引
-// 返回: *FontResource 只读字体资源, error 解析或取消错误
-func (c *editorBindingFontCache) open(ctx context.Context, backend FontResourceBackend, file FontFile, index int) (*FontResource, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	checksum := sha256.Sum256(file.Data)
-	if c.font != nil && c.checksum == checksum && c.name == file.Name && c.index == index {
-		return c.font, ctx.Err()
-	}
-	c.font = nil
-	font, err := backend.OpenFontResource(file, index)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	c.checksum, c.name, c.index, c.font = checksum, file.Name, index, font
-	return font, nil
-}
-
 // changeFont 在独立包快照中修改单个字体，成功后一次提交
 // 入参: ctx 取消Context, id 字体标识, mode 保存方式, file 字体数据, index 集合索引
 // 返回: error 检查或提交错误
@@ -1260,7 +1188,7 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 		if resources == nil {
 			resources = scan.reader.runtime
 		}
-		reader = &Reader{zip: scan.reader.zip, fastZip: scan.reader.fastZip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
+		reader = &Reader{zip: scan.reader.zip, fastZip: scan.reader.fastZip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), deleted: maps.Clone(scan.reader.currentDeleted()), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
 		if scan.index == scan.reader.documentIndex {
 			reader.selectedVersion = scan.reader.selectedVersion
 		}
@@ -1334,7 +1262,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 			return err
 		}
 	}
-	clean := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	clean := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, deleted: maps.Clone(reader.currentDeleted()), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1720,6 +1648,77 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
 	state.fontRenderer, state.fontSourcesCache = nil, nil
 	state.fontMetrics = make(map[string]FontMetrics)
+	e.cowFreezeAll()
+	e.pageCOW.release()
 	*e = state
 	e.syncEncryptionHold()
+}
+
+// apply 合并同一文档的XML修改，再统一隔离其他文档及版本使用的文件
+// 入参: ctx 取消Context, scan 修改前的文档引用
+// 返回: error 取消、引用或结构错误
+func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(c.patches) == 0 && len(c.files) == 0 {
+		return nil
+	}
+	changes := maps.Clone(c.files)
+	for name, patches := range c.patches {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		changes[name] = editorPatchXML(scan.files[name].data, patches)
+	}
+	if err := invalidateResourcePreviews(ctx, scan, changes, c.fonts...); err != nil {
+		return err
+	}
+	return scan.apply(ctx, changes)
+}
+
+// read 复用当前文档最近读取的字体，避免共享引用重复解压，不缓存错误或取消结果
+// 入参: ctx 取消Context, reader 包快照, name 字体路径
+// 返回: []byte 只读字体数据, error 读取或取消错误
+func (c *editorBindingFontCache) read(ctx context.Context, reader *Reader, name string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	name = cleanPackagePath(name)
+	if c.source == name && c.data != nil {
+		return c.data, nil
+	}
+	c.source, c.data = "", nil
+	data, err := reader.readFileViewContext(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.source, c.data = name, data
+	return data, nil
+}
+
+// open 按字体内容、名称及集合索引复用最近的解析结果，不缓存错误或取消结果
+// 入参: ctx 取消Context, backend 字体资源后端, file 字体文件, index 集合索引
+// 返回: *FontResource 只读字体资源, error 解析或取消错误
+func (c *editorBindingFontCache) open(ctx context.Context, backend FontResourceBackend, file FontFile, index int) (*FontResource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	checksum := sha256.Sum256(file.Data)
+	if c.font != nil && c.checksum == checksum && c.name == file.Name && c.index == index {
+		return c.font, ctx.Err()
+	}
+	c.font = nil
+	font, err := backend.OpenFontResource(file, index)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.checksum, c.name, c.index, c.font = checksum, file.Name, index, font
+	return font, nil
 }

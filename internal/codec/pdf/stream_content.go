@@ -457,6 +457,192 @@ func simplePathAxisRect(segs []SimplePathSeg, requireClosed bool) (gfxgo.Rect, b
 	return gfxgo.Rect{Min: gfxgo.Pt(x0, y0), Max: gfxgo.Pt(x1, y1)}, true
 }
 
+// matrixIsSimilarity 判断仿射矩阵线性部分是否为等比正交相似变换
+// 入参: m 变换矩阵
+// 返回: float64 缩放倍率, bool 是否为相似变换
+func matrixIsSimilarity(m gfxgo.Matrix) (float64, bool) {
+	if !m.IsAffine() {
+		return 0, false
+	}
+	p := m.AffineParams()
+	s1 := p[0]*p[0] + p[1]*p[1]
+	s2 := p[2]*p[2] + p[3]*p[3]
+	if s1 <= 0 || s2 <= 0 {
+		return 0, false
+	}
+	dot := p[0]*p[2] + p[1]*p[3]
+	if math.Abs(s1-s2) > max(s1, s2)*1e-6 || math.Abs(dot) > math.Sqrt(s1*s2)*1e-6 {
+		return 0, false
+	}
+	scale := math.Sqrt(math.Abs(m.Determinant()))
+	return scale, finite(scale) && scale > 0
+}
+
+// appendTextStrokeStylePrefix 追加文本描边线宽、线端、线接、虚线与描边色PDF指令
+// 入参: dst 目标字节切片, style 文本描边样式
+// 返回: []byte 追加后的字节切片
+func appendTextStrokeStylePrefix(dst []byte, style TextStrokeStyle) []byte {
+	dst = append(dst, ' ')
+	dst = appendCoord(dst, style.LineWidth)
+	dst = append(dst, " w"...)
+	lineCap := 0
+	switch style.LineCap {
+	case gfxgo.CapRound:
+		lineCap = 1
+	case gfxgo.CapSquare:
+		lineCap = 2
+	}
+	dst = append(dst, ' ', byte('0'+lineCap), ' ', 'J')
+	lineJoin := 0
+	miterLimit := 10.0
+	switch style.LineJoin {
+	case gfxgo.JoinRound:
+		lineJoin = 1
+	case gfxgo.JoinBevel:
+		lineJoin = 2
+	default:
+		if style.MiterLimit > 0 && finite(style.MiterLimit) {
+			miterLimit = style.MiterLimit
+		}
+	}
+	dst = append(dst, ' ', byte('0'+lineJoin), ' ', 'j')
+	if lineJoin == 0 {
+		dst = append(dst, ' ')
+		dst = appendCoord(dst, miterLimit)
+		dst = append(dst, " M"...)
+	}
+	var dashBuf [16]float64
+	dashPhase, arr := normalizePDFDashInto(dashBuf[:0], style.DashOffset, style.Dashes)
+	dst = appendPDFDash(dst, dashPhase, arr)
+	c := style.StrokeColor
+	if c.A == 0 {
+		dst = append(dst, " 0 G"...)
+	} else if c.R == c.G && c.G == c.B {
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.R, c.A))
+		dst = append(dst, " G"...)
+	} else {
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.R, c.A))
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.G, c.A))
+		dst = append(dst, ' ')
+		dst = appendColorChannel(dst, unpremultiplyChannel(c.B, c.A))
+		dst = append(dst, " RG"...)
+	}
+	return dst
+}
+
+// isPrintableASCII 检查字符串是否全部由可由WinAnsiEncoding直接表达的ASCII可打印字符组成
+// 入参: s 输入字符串
+// 返回: bool 是否全为可打印ASCII
+func isPrintableASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
+// unpremultiplyChannel 将预乘颜色通道还原并限幅至[0,1]范围
+// 入参: v 预乘通道值, a 透明度通道值
+// 返回: float64 归一化非预乘通道值
+func unpremultiplyChannel(v, a uint8) float64 {
+	if a == 0 {
+		return 0
+	}
+	if v >= a {
+		return 1
+	}
+	return float64(v) / float64(a)
+}
+
+// normalizeDashPhaseInto 复用调用方缓冲按完整周期归约PDF虚线数组与相位至非负半开区间
+// 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
+// 返回: float64 归约后的相位, []float64 偶数周期有效虚线数组
+func normalizeDashPhaseInto(dst []float64, dashPhase float64, dashArray []float64) (float64, []float64) {
+	if len(dashArray) == 0 {
+		return 0, nil
+	}
+	half := 0.0
+	for _, d := range dashArray {
+		if !finite(d) || d < 0 {
+			return 0, nil
+		}
+		half += d
+	}
+	total := half
+	odd := len(dashArray)%2 == 1
+	if odd {
+		total = half * 2
+	}
+	if !finite(total) || total <= 0 {
+		return 0, nil
+	}
+	arr := dashArray
+	if odd {
+		need := len(dashArray) * 2
+		if cap(dst) >= need {
+			dst = dst[:need]
+		} else {
+			dst = make([]float64, need)
+		}
+		copy(dst, dashArray)
+		copy(dst[len(dashArray):], dashArray)
+		arr = dst
+	}
+	if !finite(dashPhase) {
+		return 0, arr
+	}
+	dashPhase = math.Mod(dashPhase, total)
+	if dashPhase < 0 {
+		dashPhase += total
+	}
+	if dashPhase >= total || dashPhase == 0 {
+		dashPhase = 0
+	}
+	return dashPhase, arr
+}
+
+// normalizePDFDashInto 复用调用方缓冲归约PDF虚线数组与相位，全零时退化为实线
+// 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
+// 返回: float64 归约后的相位, []float64 有效非全零虚线数组
+func normalizePDFDashInto(dst []float64, dashPhase float64, dashArray []float64) (float64, []float64) {
+	dashPhase, arr := normalizeDashPhaseInto(dst, dashPhase, dashArray)
+	if len(arr) == 0 {
+		return 0, nil
+	}
+	for _, d := range arr {
+		if d >= 5e-5 {
+			return dashPhase, arr
+		}
+	}
+	return 0, nil
+}
+
+// appendPDFDash 向PDF内容流追加虚线数组与相位操作符
+// 入参: dst 目标字节切片, dashPhase 归约后的相位, arr 有效非全零虚线数组
+// 返回: []byte 追加后的字节切片
+func appendPDFDash(dst []byte, dashPhase float64, arr []float64) []byte {
+	if len(arr) == 0 {
+		return append(dst, " [] 0 d"...)
+	}
+	dst = append(dst, " ["...)
+	for i, d := range arr {
+		if i > 0 {
+			dst = append(dst, ' ')
+		}
+		dst = pdfgo.AppendNumber(dst, d, 4)
+	}
+	dst = append(dst, "] "...)
+	dst = pdfgo.AppendNumber(dst, dashPhase, 4)
+	return append(dst, " d"...)
+}
+
 // Dictionary 将资源集合转换为标准PDF Resources字典
 // 返回: pdfgo.Dictionary 资源字典
 func (r *ContentResources) Dictionary() pdfgo.Dictionary {
@@ -629,27 +815,6 @@ func (b *ContentBuilder) EndText() {
 	}
 	b.buf = append(b.buf, " ET"...)
 	b.inText = false
-}
-
-// matrixIsSimilarity 判断仿射矩阵线性部分是否为等比正交相似变换
-// 入参: m 变换矩阵
-// 返回: float64 缩放倍率, bool 是否为相似变换
-func matrixIsSimilarity(m gfxgo.Matrix) (float64, bool) {
-	if !m.IsAffine() {
-		return 0, false
-	}
-	p := m.AffineParams()
-	s1 := p[0]*p[0] + p[1]*p[1]
-	s2 := p[2]*p[2] + p[3]*p[3]
-	if s1 <= 0 || s2 <= 0 {
-		return 0, false
-	}
-	dot := p[0]*p[2] + p[1]*p[3]
-	if math.Abs(s1-s2) > max(s1, s2)*1e-6 || math.Abs(dot) > math.Sqrt(s1*s2)*1e-6 {
-		return 0, false
-	}
-	scale := math.Sqrt(math.Abs(m.Determinant()))
-	return scale, finite(scale) && scale > 0
 }
 
 // appendSimplePathOps 将已变换的PDF毫米坐标路径段流式追加到内容流，自动优化矩形re、二次转三次曲线与尾部h剥离
@@ -1074,76 +1239,6 @@ func (b *ContentBuilder) EndNativeTextScope(mark TextScopeMark, hasGlyphs bool) 
 	}
 }
 
-// appendTextStrokeStylePrefix 追加文本描边线宽、线端、线接、虚线与描边色PDF指令
-// 入参: dst 目标字节切片, style 文本描边样式
-// 返回: []byte 追加后的字节切片
-func appendTextStrokeStylePrefix(dst []byte, style TextStrokeStyle) []byte {
-	dst = append(dst, ' ')
-	dst = appendCoord(dst, style.LineWidth)
-	dst = append(dst, " w"...)
-	lineCap := 0
-	switch style.LineCap {
-	case gfxgo.CapRound:
-		lineCap = 1
-	case gfxgo.CapSquare:
-		lineCap = 2
-	}
-	dst = append(dst, ' ', byte('0'+lineCap), ' ', 'J')
-	lineJoin := 0
-	miterLimit := 10.0
-	switch style.LineJoin {
-	case gfxgo.JoinRound:
-		lineJoin = 1
-	case gfxgo.JoinBevel:
-		lineJoin = 2
-	default:
-		if style.MiterLimit > 0 && finite(style.MiterLimit) {
-			miterLimit = style.MiterLimit
-		}
-	}
-	dst = append(dst, ' ', byte('0'+lineJoin), ' ', 'j')
-	if lineJoin == 0 {
-		dst = append(dst, ' ')
-		dst = appendCoord(dst, miterLimit)
-		dst = append(dst, " M"...)
-	}
-	var dashBuf [16]float64
-	dashPhase, arr := normalizePDFDashInto(dashBuf[:0], style.DashOffset, style.Dashes)
-	dst = appendPDFDash(dst, dashPhase, arr)
-	c := style.StrokeColor
-	if c.A == 0 {
-		dst = append(dst, " 0 G"...)
-	} else if c.R == c.G && c.G == c.B {
-		dst = append(dst, ' ')
-		dst = appendColorChannel(dst, unpremultiplyChannel(c.R, c.A))
-		dst = append(dst, " G"...)
-	} else {
-		dst = append(dst, ' ')
-		dst = appendColorChannel(dst, unpremultiplyChannel(c.R, c.A))
-		dst = append(dst, ' ')
-		dst = appendColorChannel(dst, unpremultiplyChannel(c.G, c.A))
-		dst = append(dst, ' ')
-		dst = appendColorChannel(dst, unpremultiplyChannel(c.B, c.A))
-		dst = append(dst, " RG"...)
-	}
-	return dst
-}
-
-// isPrintableASCII 检查字符串是否全部由可由WinAnsiEncoding直接表达的ASCII可打印字符组成
-// 入参: s 输入字符串
-// 返回: bool 是否全为可打印ASCII
-func isPrintableASCII(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] > 0x7E {
-			return false
-		}
-	}
-	return true
-}
-
 // WriteInvisibleActualText 使用内置标准Type1字体在指定位置写出3 Tr不可见ActualText层，优先保留真实ASCII编码并消除硬编码占位字母
 // 入参: m 文本矩阵, fontSize 字号(毫米), text 原文内容, clip 可选页面坐标系裁剪路径
 func (b *ContentBuilder) WriteInvisibleActualText(m gfxgo.Matrix, fontSize float64, text string, clip gfxgo.Path) {
@@ -1260,6 +1355,33 @@ func (b *ContentBuilder) DrawForm(name pdfgo.Name, ref pdfgo.Reference, m gfxgo.
 	b.buf = append(b.buf, " Do Q"...)
 }
 
+// FillTilingPattern 使用原生PDF彩色Tiling Pattern填充路径，自动管理裁剪栈与不透明度状态
+// 入参: name Pattern资源名, ref Pattern流对象引用, path 页面毫米坐标路径, evenOdd 是否奇偶填充规则, clip 可选PDF坐标裁剪路径, alpha 八位透明度
+func (b *ContentBuilder) FillTilingPattern(name pdfgo.Name, ref pdfgo.Reference, path gfxgo.Path, evenOdd bool, clip gfxgo.Path, alpha uint8) {
+	if path.Empty() || alpha == 0 {
+		return
+	}
+	b.EndText()
+	b.addPattern(name, ref)
+	hasClip := !clip.Empty()
+	var saved contentGState
+	if hasClip {
+		saved = b.cloneState()
+		b.buf = append(b.buf, " q"...)
+		b.buf = appendClipPathOps(b.buf, clip)
+	}
+	b.setAlpha(alpha)
+	b.buf = append(b.buf, " /Pattern cs /"...)
+	b.buf = append(b.buf, name...)
+	b.buf = append(b.buf, " scn"...)
+	b.state.fillValid = false
+	b.appendPathAndFill(path, gfxgo.Identity(), evenOdd)
+	if hasClip {
+		b.buf = append(b.buf, " Q"...)
+		b.state = saved
+	}
+}
+
 // cloneState 返回当前只读图形状态快照，dashes保持不可变语义零拷贝共享
 // 返回: contentGState 状态副本
 func (b *ContentBuilder) cloneState() contentGState {
@@ -1318,19 +1440,6 @@ func (b *ContentBuilder) setAlpha(alpha uint8) {
 	b.buf = append(b.buf, " gs"...)
 	b.state.alpha = alpha
 	b.state.alphaValid = true
-}
-
-// unpremultiplyChannel 将预乘颜色通道还原并限幅至[0,1]范围
-// 入参: v 预乘通道值, a 透明度通道值
-// 返回: float64 归一化非预乘通道值
-func unpremultiplyChannel(v, a uint8) float64 {
-	if a == 0 {
-		return 0
-	}
-	if v >= a {
-		return 1
-	}
-	return float64(v) / float64(a)
 }
 
 // setFill 设置当前填充颜色或渐变，渐变前强制重置不透明状态
@@ -1480,88 +1589,6 @@ func (b *ContentBuilder) setLineJoin(joinStyle gfxgo.LineJoin, limit float64) {
 		b.buf = append(b.buf, " M"...)
 		b.state.miterLimit = miterLimit
 	}
-}
-
-// normalizeDashPhaseInto 复用调用方缓冲按完整周期归约PDF虚线数组与相位至非负半开区间
-// 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
-// 返回: float64 归约后的相位, []float64 偶数周期有效虚线数组
-func normalizeDashPhaseInto(dst []float64, dashPhase float64, dashArray []float64) (float64, []float64) {
-	if len(dashArray) == 0 {
-		return 0, nil
-	}
-	half := 0.0
-	for _, d := range dashArray {
-		if !finite(d) || d < 0 {
-			return 0, nil
-		}
-		half += d
-	}
-	total := half
-	odd := len(dashArray)%2 == 1
-	if odd {
-		total = half * 2
-	}
-	if !finite(total) || total <= 0 {
-		return 0, nil
-	}
-	arr := dashArray
-	if odd {
-		need := len(dashArray) * 2
-		if cap(dst) >= need {
-			dst = dst[:need]
-		} else {
-			dst = make([]float64, need)
-		}
-		copy(dst, dashArray)
-		copy(dst[len(dashArray):], dashArray)
-		arr = dst
-	}
-	if !finite(dashPhase) {
-		return 0, arr
-	}
-	dashPhase = math.Mod(dashPhase, total)
-	if dashPhase < 0 {
-		dashPhase += total
-	}
-	if dashPhase >= total || dashPhase == 0 {
-		dashPhase = 0
-	}
-	return dashPhase, arr
-}
-
-// normalizePDFDashInto 复用调用方缓冲归约PDF虚线数组与相位，全零时退化为实线
-// 入参: dst 复用目标切片, dashPhase 虚线相位, dashArray 虚线数组
-// 返回: float64 归约后的相位, []float64 有效非全零虚线数组
-func normalizePDFDashInto(dst []float64, dashPhase float64, dashArray []float64) (float64, []float64) {
-	dashPhase, arr := normalizeDashPhaseInto(dst, dashPhase, dashArray)
-	if len(arr) == 0 {
-		return 0, nil
-	}
-	for _, d := range arr {
-		if d >= 5e-5 {
-			return dashPhase, arr
-		}
-	}
-	return 0, nil
-}
-
-// appendPDFDash 向PDF内容流追加虚线数组与相位操作符
-// 入参: dst 目标字节切片, dashPhase 归约后的相位, arr 有效非全零虚线数组
-// 返回: []byte 追加后的字节切片
-func appendPDFDash(dst []byte, dashPhase float64, arr []float64) []byte {
-	if len(arr) == 0 {
-		return append(dst, " [] 0 d"...)
-	}
-	dst = append(dst, " ["...)
-	for i, d := range arr {
-		if i > 0 {
-			dst = append(dst, ' ')
-		}
-		dst = pdfgo.AppendNumber(dst, d, 4)
-	}
-	dst = append(dst, "] "...)
-	dst = pdfgo.AppendNumber(dst, dashPhase, 4)
-	return append(dst, " d"...)
 }
 
 // setDashes 更新PDF虚线模式及相位

@@ -15,7 +15,6 @@
 package ofdgo
 
 import (
-	"archive/zip"
 	"bytes"
 	"cmp"
 	"context"
@@ -31,6 +30,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -49,21 +49,22 @@ import (
 	"github.com/xiaoqidun/ooxgo"
 )
 
-// OOXML与OFD物理度量换算基准、光栅分辨率、DOCX块类型及竖排标点模式常量
+// OOXML与OFD物理度量换算基准、光栅分辨率、DOCX块类型、竖排标点模式与共享图像缓存预算常量
 const (
-	ooxMMPerPt           = 25.4 / 72.0
-	ooxPtPerMM           = 72.0 / 25.4
-	ooxDefaultWidthPt    = 595.28
-	ooxDefaultHeightPt   = 841.89
-	ooxSVGFallbackDPI    = 300.0
-	ooxStampRasterDPI    = 300.0
-	ooxDocxBlockLine     = uint8(0)
-	ooxDocxBlockTable    = uint8(1)
-	ooxDocxBlockImage    = uint8(2)
-	ooxDocxBlockShape    = uint8(3)
-	ooxVertPunctNormal   = uint8(0)
-	ooxVertPunctRotate90 = uint8(1)
-	ooxVertPunctTopRight = uint8(2)
+	ooxMMPerPt                  = 25.4 / 72.0
+	ooxPtPerMM                  = 72.0 / 25.4
+	ooxDefaultWidthPt           = 595.28
+	ooxDefaultHeightPt          = 841.89
+	ooxSVGFallbackDPI           = 300.0
+	ooxStampRasterDPI           = 300.0
+	ooxDocxBlockLine            = uint8(0)
+	ooxDocxBlockTable           = uint8(1)
+	ooxDocxBlockImage           = uint8(2)
+	ooxDocxBlockShape           = uint8(3)
+	ooxVertPunctNormal          = uint8(0)
+	ooxVertPunctRotate90        = uint8(1)
+	ooxVertPunctTopRight        = uint8(2)
+	ooxSharedImageCacheMaxBytes = 64 << 20
 )
 
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
@@ -313,6 +314,8 @@ type ooxImportSession struct {
 	svgFontMu         *sync.Mutex
 	svgFontOutlines   map[ooxExtFontKey]FontOutlines
 	svgTextResolver   func(context.Context, svg.TextSpan) (gfxgo.Path, error)
+	shared            *ooxSharedImportCache
+	stage             *ooxPageStage
 	report            ImportReport
 	syncMu            *sync.RWMutex
 	live              *pdfLiveReader
@@ -409,16 +412,17 @@ type ooxLinkPt struct {
 
 // ooxPageCollector 实现PageVisitor以单遍遍历OFD页面并提取可编辑结构化图元
 type ooxPageCollector struct {
-	ctx        context.Context
-	renderer   *Renderer
-	pageBox    Box
-	linksPt    []ooxLinkPt
-	tables     []ooxExportTable
-	texts      []ooxExtractedText
-	invisTexts []ooxExtractedText
-	paths      []ooxExtractedPath
-	images     []ooxExtractedImage
-	order      int
+	ctx         context.Context
+	renderer    *Renderer
+	pageBox     Box
+	linksPt     []ooxLinkPt
+	tables      []ooxExportTable
+	texts       []ooxExtractedText
+	invisTexts  []ooxExtractedText
+	paths       []ooxExtractedPath
+	images      []ooxExtractedImage
+	exportCache *ooxExportSessionCache
+	order       int
 }
 
 // ooxVisualLine 表示按阅读顺序聚合完成的单行视觉文本片段集合
@@ -562,6 +566,136 @@ type ooxXLSXRowAnchor struct {
 	maxY float64
 }
 
+// ooxSharedFontMetaCall 跨工作Goroutine单飞缓存单套SFNT字体的斜体标志与OpenType元数据
+type ooxSharedFontMetaCall struct {
+	done     chan struct{}
+	isItalic bool
+	otMeta   *ooxFontOTMeta
+}
+
+// ooxSharedFontParseCall 跨工作Goroutine单飞缓存内嵌SFNT字体的修复、解析与度量结果
+type ooxSharedFontParseCall struct {
+	done      chan struct{}
+	parsed    *FontResource
+	parsedSum [32]byte
+	metrics   FontMetrics
+	err       error
+}
+
+// ooxSharedImageCall 跨工作Goroutine单飞缓存无特效非SVG图像的直嵌或紧凑编码结果
+type ooxSharedImageCall struct {
+	done      chan struct{}
+	rawDirect bool
+	data      []byte
+	format    string
+	pngSum    [32]byte
+	w         int
+	h         int
+	err       error
+}
+
+// ooxSharedImportCache 跨页面与跨工作Goroutine复用只读字体解析、OpenType元数据与有界图像预处理结果
+type ooxSharedImportCache struct {
+	mu           sync.Mutex
+	fontsMeta    map[ooxFontKey]*ooxSharedFontMetaCall
+	fontsParsed  map[ooxFontKey]*ooxSharedFontParseCall
+	imagesDirect map[[32]byte]*ooxSharedImageCall
+	imageOrder   [][32]byte
+	imagesBytes  int64
+}
+
+// ooxStagedFont 保存并行导入工作Goroutine暂存的待提交字体资源记录
+type ooxStagedFont struct {
+	placeholderID string
+	embedded      bool
+	fontKey       ooxFontKey
+	parsed        *FontResource
+	parsedSum     [32]byte
+	metrics       FontMetrics
+	extKey        ooxExtFontKey
+}
+
+// ooxStagedImage 保存并行导入工作Goroutine暂存的待提交图像资源记录
+type ooxStagedImage struct {
+	placeholderID string
+	origSum       [32]byte
+	pngSum        [32]byte
+	data          []byte
+	decoded       image.Image
+	outFormat     string
+	rawDirect     bool
+	hasEffects    bool
+	w             int
+	h             int
+}
+
+// ooxPageStage 保存单个并行导入页面的临时字体与图像占位映射表
+type ooxPageStage struct {
+	fonts  []ooxStagedFont
+	images []ooxStagedImage
+}
+
+// ooxPageTask 保存并行导入单页生成的OFD图元、表格、外链、资源暂存与诊断增量
+type ooxPageTask struct {
+	localPage    int
+	sceneWidth   float64
+	sceneHeight  float64
+	objects      []GraphicObject
+	objTableIdx  []int
+	pendingLinks []ooxPendingLink
+	tables       []ooxgo.SceneTable
+	elements     []ooxgo.SceneElement
+	stage        *ooxPageStage
+	report       ImportReport
+	err          error
+}
+
+// ooxCollectorFontInfo 缓存OFD导出Office期间单套OFD字体的规范化族名、样式与度量信息
+type ooxCollectorFontInfo struct {
+	family      string
+	bold        bool
+	italic      bool
+	metrics     FontMetrics
+	glyphBounds FontGlyphBounds
+	upem        float64
+	ascRatio    float64
+	descRatio   float64
+}
+
+// ooxExportImageKey 区分OFD导出Office时的图像资源路径、蒙版、透明度与白底透明配置
+type ooxExportImageKey struct {
+	resPath          string
+	maskPath         string
+	alpha            uint8
+	transparentStamp bool
+}
+
+// ooxExportImageEntry 缓存OFD导出Office时提取或编码完成的图像字节与格式
+type ooxExportImageEntry struct {
+	data   []byte
+	format string
+	ok     bool
+}
+
+// ooxExportStampKey 区分OFD导出Office时需光栅化的矢量或裁剪签章
+type ooxExportStampKey struct {
+	digest  [32]byte
+	wBits   uint64
+	hBits   uint64
+	hasClip bool
+	cxBits  uint64
+	cyBits  uint64
+	cwBits  uint64
+	chBits  uint64
+}
+
+// ooxExportSessionCache 在单次OFD导出Office会话内跨页缓存字体度量、无改写图像与光栅化印章
+type ooxExportSessionCache struct {
+	fonts  map[string]ooxCollectorFontInfo
+	images map[ooxExportImageKey]ooxExportImageEntry
+	stamps map[ooxExportStampKey][]byte
+}
+
 // wrapOOXOpenError 将底层OOXML加密或口令错误联合包装为ErrOOXPassword与通用凭据错误
 // 入参: err 打开Office文档返回的错误, hasPassword 是否提供了非空口令
 // 返回: error 包装后的错误
@@ -595,34 +729,119 @@ func ooxFormatString(format string) string {
 	}
 }
 
-// ooxArchiveHasMainPart 校验OPC压缩包是否实际包含对应Office格式的主文档目录部件，防止残缺假包误判
-// 入参: archive 已打开的ZIP阅读器, format ofdgo标准Office格式常量
-// 返回: bool 是否存在真实主文档目录文件
-func ooxArchiveHasMainPart(archive *zip.Reader, format string) bool {
-	if archive == nil {
-		return false
+// newOOXSharedImportCache 创建跨工作Goroutine复用的只读字体与图像预处理共享缓存
+// 返回: *ooxSharedImportCache 共享缓存实例
+func newOOXSharedImportCache() *ooxSharedImportCache {
+	return &ooxSharedImportCache{
+		fontsMeta:    make(map[ooxFontKey]*ooxSharedFontMetaCall),
+		fontsParsed:  make(map[ooxFontKey]*ooxSharedFontParseCall),
+		imagesDirect: make(map[[32]byte]*ooxSharedImageCall),
 	}
-	var prefix string
-	switch format {
-	case FormatDOCX:
-		prefix = "word/"
-	case FormatXLSX:
-		prefix = "xl/"
-	case FormatPPTX:
-		prefix = "ppt/"
-	default:
-		return false
+}
+
+// newOOXExportSessionCache 创建单次OFD导出Office的跨页字体、图像与签章缓存
+// 返回: *ooxExportSessionCache 导出缓存实例
+func newOOXExportSessionCache() *ooxExportSessionCache {
+	return &ooxExportSessionCache{
+		fonts:  make(map[string]ooxCollectorFontInfo),
+		images: make(map[ooxExportImageKey]ooxExportImageEntry),
+		stamps: make(map[ooxExportStampKey][]byte),
 	}
-	for _, f := range archive.File {
-		if f.FileInfo().IsDir() {
-			continue
+}
+
+// ooxUsesDefaultBackends 判断OOXML导入依赖的字体后端是否均为默认线程安全实现
+// 入参: b 渲染器后端组合
+// 返回: bool 是否允许启用多核并行导入
+func ooxUsesDefaultBackends(b RenderBackends) bool {
+	def := defaultRenderBackends()
+	return sameBackend(b.FontResources, def.FontResources) && sameBackend(b.Fonts, def.Fonts)
+}
+
+// ooxFontTablesCached 提取SFNT或TTC指定字面的表映射，单字面优先命中全局SFNT解析缓存
+// 入参: data 字体原始字节, index 集合字面索引, sum 预计算的SHA-256摘要
+// 返回: map[string][]byte 字体表映射, error 解析错误
+func ooxFontTablesCached(data []byte, index int, sum [32]byte) (map[string][]byte, error) {
+	isTTC := len(data) >= 4 && string(data[:4]) == "ttcf"
+	if !isTTC && index == 0 {
+		if sfnt, err := basefont.ParseSFNTCachedByDigest(sum, data); err == nil && sfnt != nil && len(sfnt.Tables) > 0 {
+			return sfnt.Tables, nil
 		}
-		name := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
-		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".xml") {
-			return true
+	}
+	return basefont.FileTables(data, index)
+}
+
+// ooxRemapObjectsResources 原地将并行工作Goroutine生成的占位字体与图像资源ID重映射为编辑器真实资源ID
+// 入参: objects 待重映射图元列表, fontMap 字体占位到真实ID映射, imgMap 图像占位到真实ID映射
+func ooxRemapObjectsResources(objects []GraphicObject, fontMap, imgMap map[string]string) {
+	if len(objects) == 0 || (len(fontMap) == 0 && len(imgMap) == 0) {
+		return
+	}
+	var remapPattern func(pat *Pattern)
+	remapPattern = func(pat *Pattern) {
+		if pat == nil || len(pat.CellContent.Objects) == 0 {
+			return
+		}
+		ooxRemapObjectsResources(pat.CellContent.Objects, fontMap, imgMap)
+	}
+	remapFill := func(fc *FillColor) {
+		if fc != nil && fc.Pattern != nil {
+			remapPattern(fc.Pattern)
 		}
 	}
-	return false
+	remapStroke := func(sc *StrokeColor) {
+		if sc != nil && sc.Pattern != nil {
+			remapPattern(sc.Pattern)
+		}
+	}
+	var remapClips func(clips *Clips)
+	remapClips = func(clips *Clips) {
+		if clips == nil {
+			return
+		}
+		for ci := range clips.Clip {
+			for ai := range clips.Clip[ci].Area {
+				area := &clips.Clip[ci].Area[ai]
+				for pi := range area.Path {
+					remapFill(area.Path[pi].FillColor)
+					remapStroke(area.Path[pi].StrokeColor)
+					remapClips(area.Path[pi].Clips)
+				}
+				for ti := range area.Text {
+					if mapped, ok := fontMap[area.Text[ti].Font]; ok {
+						area.Text[ti].Font = mapped
+					}
+					remapFill(area.Text[ti].FillColor)
+					remapStroke(area.Text[ti].StrokeColor)
+					remapClips(area.Text[ti].Clips)
+				}
+			}
+		}
+	}
+	for i := range objects {
+		obj := &objects[i]
+		if obj.TextObject != nil {
+			if mapped, ok := fontMap[obj.TextObject.Font]; ok {
+				obj.TextObject.Font = mapped
+			}
+			remapFill(obj.TextObject.FillColor)
+			remapStroke(obj.TextObject.StrokeColor)
+			remapClips(obj.TextObject.Clips)
+		}
+		if obj.ImageObject != nil {
+			if mapped, ok := imgMap[obj.ImageObject.ResourceID]; ok {
+				obj.ImageObject.ResourceID = mapped
+			}
+			remapClips(obj.ImageObject.Clips)
+		}
+		if obj.PathObject != nil {
+			remapFill(obj.PathObject.FillColor)
+			remapStroke(obj.PathObject.StrokeColor)
+			remapClips(obj.PathObject.Clips)
+		}
+		if obj.CompositeObject != nil {
+			remapClips(obj.CompositeObject.Clips)
+		}
+	}
 }
 
 // newOOXImport 建立Office文档页面索引、元数据与书签大纲，不提前转换页面图元
@@ -804,6 +1023,7 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		imagesByHash:    make(map[[32]byte]ooxCachedImage),
 		svgFontMu:       &sync.Mutex{},
 		svgFontOutlines: make(map[ooxExtFontKey]FontOutlines),
+		shared:          newOOXSharedImportCache(),
 		report:          ImportReport{InputFormat: actualFormat, Documents: 1},
 		syncMu:          &sync.RWMutex{},
 	}
@@ -855,13 +1075,17 @@ func ooxBuildFontLookup(r *Renderer) ooxgo.FontLookupFunc {
 		data, err := r.readFontSourceKey(key)
 		var entry *loadedFont
 		if err == nil && len(data) > 0 {
-			faceIdx := 0
-			if len(data) >= 4 && string(data[:4]) == "ttcf" {
-				faceIdx = key.face
-			}
+			isTTC := len(data) >= 4 && string(data[:4]) == "ttcf"
 			var sfnt *basefont.SFNT
 			w, it := 400, false
-			if tables, tErr := basefont.FileTables(data, faceIdx); tErr == nil {
+			if !isTTC {
+				if parsed, pErr := basefont.ParseSFNTCached(data); pErr == nil && parsed != nil {
+					sfnt = parsed
+					if len(parsed.Tables) > 0 {
+						w, it = ooxSFNTWeightAndItalicFromTables(parsed.Tables)
+					}
+				}
+			} else if tables, tErr := basefont.FileTables(data, key.face); tErr == nil {
 				sfnt, _ = basefont.ParseSFNTTables(tables)
 				w, it = ooxSFNTWeightAndItalicFromTables(tables)
 			}
@@ -5082,12 +5306,15 @@ func ooxHydrateTableFrames(r *Renderer, page *PageContent, pageBox Box, tables [
 	return out
 }
 
-// ooxExtractPage 单遍遍历OFD页面并提取文字、矢量路径、图片、链接与结构化表格
-// 入参: ctx 取消Context, r 渲染器, page 页面内容, pageBox 页面物理毫米框, tables 本页OFDGo.Table列表
+// ooxExtractPageWithCache 单遍遍历OFD页面并复用导出会话级字体、图像与签章缓存
+// 入参: ctx 取消Context, r 渲染器, page 页面内容, pageBox 页面物理毫米框, tables 本页OFDGo.Table列表, cache 可选跨页导出缓存
 // 返回: *ooxExtractedPage 提取结果, error 遍历错误
-func ooxExtractPage(ctx context.Context, r *Renderer, page *PageContent, pageBox Box, tables []ooxExportTable) (*ooxExtractedPage, error) {
+func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent, pageBox Box, tables []ooxExportTable, cache *ooxExportSessionCache) (*ooxExtractedPage, error) {
 	if page == nil {
 		return nil, fmt.Errorf("page is nil")
+	}
+	if cache == nil {
+		cache = newOOXExportSessionCache()
 	}
 	hydrated := ooxHydrateTableFrames(r, page, pageBox, tables)
 	links, _ := r.PageLinksContext(ctx, page)
@@ -5106,11 +5333,12 @@ func ooxExtractPage(ctx context.Context, r *Renderer, page *PageContent, pageBox
 		}
 	}
 	collector := &ooxPageCollector{
-		ctx:      ctx,
-		renderer: r,
-		pageBox:  pageBox,
-		linksPt:  linksPt,
-		tables:   hydrated,
+		ctx:         ctx,
+		renderer:    r,
+		pageBox:     pageBox,
+		linksPt:     linksPt,
+		tables:      hydrated,
+		exportCache: cache,
 	}
 	if err := r.WalkPageContext(ctx, page, collector); err != nil {
 		return nil, err
@@ -5131,6 +5359,34 @@ func ooxExtractPage(ctx context.Context, r *Renderer, page *PageContent, pageBox
 	}
 	if len(collector.invisTexts) > 0 {
 		origVisible := len(ep.texts)
+		type visYEntry struct {
+			idx        int
+			minY       float64
+			maxY       float64
+			prefixMaxY float64
+			area       float64
+		}
+		var visY []visYEntry
+		if origVisible > 0 {
+			visY = make([]visYEntry, origVisible)
+			for i := 0; i < origVisible; i++ {
+				vb := ep.texts[i].bounds
+				visY[i] = visYEntry{
+					idx:  i,
+					minY: vb.Min.Y,
+					maxY: vb.Max.Y,
+					area: max(vb.Width()*vb.Height(), 1.0),
+				}
+			}
+			slices.SortFunc(visY, func(a, b visYEntry) int { return cmp.Compare(a.minY, b.minY) })
+			curMax := math.Inf(-1)
+			for i := range visY {
+				if visY[i].maxY > curMax {
+					curMax = visY[i].maxY
+				}
+				visY[i].prefixMaxY = curMax
+			}
+		}
 		type pathYEntry struct {
 			idx  int
 			minY float64
@@ -5153,15 +5409,27 @@ func ooxExtractPage(ctx context.Context, r *Renderer, page *PageContent, pageBox
 				continue
 			}
 			dupVisible := false
-			invArea := max(inv.bounds.Width()*inv.bounds.Height(), 1.0)
-			for _, vis := range ep.texts[:origVisible] {
-				inter := inv.bounds.Intersect(vis.bounds)
-				if !inter.Empty() {
-					ovArea := inter.Width() * inter.Height()
-					minArea := min(invArea, max(vis.bounds.Width()*vis.bounds.Height(), 1.0))
-					if ovArea >= minArea*0.45 || ooxBoxCenterInRect(inv.bounds, vis.bounds) {
-						dupVisible = true
+			if len(visY) > 0 {
+				invArea := max(inv.bounds.Width()*inv.bounds.Height(), 1.0)
+				invMinY := inv.bounds.Min.Y
+				invMaxY := inv.bounds.Max.Y
+				lo := sort.Search(len(visY), func(i int) bool { return visY[i].prefixMaxY > invMinY })
+				for i := lo; i < len(visY); i++ {
+					if visY[i].minY >= invMaxY {
 						break
+					}
+					if visY[i].maxY <= invMinY {
+						continue
+					}
+					vis := ep.texts[visY[i].idx]
+					inter := inv.bounds.Intersect(vis.bounds)
+					if !inter.Empty() {
+						ovArea := inter.Width() * inter.Height()
+						minArea := min(invArea, visY[i].area)
+						if ovArea >= minArea*0.45 || ooxBoxCenterInRect(inv.bounds, vis.bounds) {
+							dupVisible = true
+							break
+						}
 					}
 				}
 			}
@@ -5215,6 +5483,35 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 	if ep == nil || len(ep.texts) == 0 || len(ep.paths) == 0 {
 		return
 	}
+	type textYEntry struct {
+		idx        int
+		yLo        float64
+		yHi        float64
+		prefixMaxY float64
+		fs         float64
+	}
+	textY := make([]textYEntry, 0, len(ep.texts))
+	for ti := range ep.texts {
+		tb := ep.texts[ti].bounds
+		if tb.Width() < 2.0 || math.Abs(ep.texts[ti].rotation) > 2.0 {
+			continue
+		}
+		fs := max(ep.texts[ti].fontSize, 6.0)
+		yLo := min(tb.Min.Y+tb.Height()*0.30, tb.Max.Y-fs*0.25)
+		yHi := max(tb.Min.Y+tb.Height()*0.70, tb.Max.Y+fs*0.35)
+		textY = append(textY, textYEntry{idx: ti, yLo: yLo, yHi: yHi, fs: fs})
+	}
+	if len(textY) == 0 {
+		return
+	}
+	slices.SortFunc(textY, func(a, b textYEntry) int { return cmp.Compare(a.yLo, b.yLo) })
+	curMax := math.Inf(-1)
+	for i := range textY {
+		if textY[i].yHi > curMax {
+			curMax = textY[i].yHi
+		}
+		textY[i].prefixMaxY = curMax
+	}
 	consumed := make([]bool, len(ep.paths))
 	for pi, p := range ep.paths {
 		if p.custom {
@@ -5242,17 +5539,22 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 			continue
 		}
 		matched := false
-		for ti := range ep.texts {
-			tb := ep.texts[ti].bounds
-			if tb.Width() < 2.0 || math.Abs(ep.texts[ti].rotation) > 2.0 {
+		lo := sort.Search(len(textY), func(i int) bool { return textY[i].prefixMaxY >= yMid })
+		for i := lo; i < len(textY); i++ {
+			if textY[i].yLo > yMid {
+				break
+			}
+			if textY[i].yHi < yMid {
 				continue
 			}
+			ti := textY[i].idx
+			tb := ep.texts[ti].bounds
 			ovL := max(x0, tb.Min.X)
 			ovR := min(x1, tb.Max.X)
 			if ovR-ovL < min(segW, tb.Width())*0.65 || segW > tb.Width()*1.35 {
 				continue
 			}
-			fs := max(ep.texts[ti].fontSize, 6.0)
+			fs := textY[i].fs
 			if yMid >= tb.Max.Y-fs*0.25 && yMid <= tb.Max.Y+fs*0.35 {
 				ep.texts[ti].underline = true
 				matched = true
@@ -8738,7 +9040,8 @@ func ooxApplyMergeBorders(sh *ooxgo.Sheet, r0, c0, r1, c1 int, base *ooxgo.CellS
 
 // ooxWriteInvoiceSheet 将OFD电子发票结构化字段与货物明细写入“发票明细”工作表（带边框补全、货币百分比格式、SUM汇总公式与横向适应页宽打印）
 // 入参: wb 目标工作簿, invoices 发票列表
-func ooxWriteInvoiceSheet(wb *ooxgo.Workbook, invoices []Invoice) {
+// 返回: error 列宽设置错误
+func ooxWriteInvoiceSheet(wb *ooxgo.Workbook, invoices []Invoice) error {
 	sh := wb.AddSheet("发票明细")
 	sh.PageSetup.Landscape = true
 	sh.PageSetup.FitToPage = true
@@ -8877,14 +9180,17 @@ func ooxWriteInvoiceSheet(wb *ooxgo.Workbook, invoices []Invoice) {
 	}
 	colWidths := []float64{130, 90, 50, 65, 95, 95, 60, 95}
 	for c, w := range colWidths {
-		sh.SetColWidth(c, w)
+		if err := sh.SetColWidthPt(c, w); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // ooxWriteTableToSheet 将结构化表格精确写入XLSX工作表，保留合并格完整边框、显式换行行高、编号列保护、富文本、真实字族与日期会计格式
 // 入参: sh 目标工作表, et 提取表格结构, startRow 起始零基行号, skipHeaderRows 需跳过的续表重复表头行数, anchors 累计行坐标锚点切片指针
-// 返回: int 写入后的下一行号
-func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skipHeaderRows int, anchors *[]ooxXLSXRowAnchor) int {
+// 返回: int 写入后的下一行号, error 列宽设置错误
+func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skipHeaderRows int, anchors *[]ooxXLSXRowAnchor) (int, error) {
 	tbl := et.table
 	nCols := len(tbl.Columns)
 	colWidths := make([]float64, nCols)
@@ -8892,7 +9198,9 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 		wPt := min(max(col.Width*ooxPtPerMM, 42.0), 380.0)
 		colWidths[c] = wPt
 		if prev, ok := sh.ColWidths[c]; !ok || wPt > prev {
-			sh.SetColWidth(c, wPt)
+			if err := sh.SetColWidthPt(c, wPt); err != nil {
+				return 0, err
+			}
 		}
 	}
 	textOnlyCols := make([]bool, nCols)
@@ -9073,7 +9381,9 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 				if cs == 1 && cIdx < len(colWidths) && estW > colWidths[cIdx] && estW <= 260.0 {
 					colWidths[cIdx] = estW
 					if prev, ok := sh.ColWidths[cIdx]; !ok || estW > prev {
-						sh.SetColWidth(cIdx, estW)
+						if err := sh.SetColWidthPt(cIdx, estW); err != nil {
+							return 0, err
+						}
 					}
 				}
 				spanW := 0.0
@@ -9108,15 +9418,15 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 		outR++
 	}
 	ooxUniformColumnDecimalFormats(sh, startRow, outR, nCols)
-	return outR
+	return outR, nil
 }
 
 // ooxWriteLinesToSheet 采用区间投影与左中右多锚点列聚类将非表格视觉行高保真写入XLSX工作表，自动合并跨列大标题并统一列格式
 // 入参: sh 目标工作表, lines 页面视觉行切片, startRow 起始零基行号, pageW 页面宽pt, hintCols 已知参考列数, anchors 累计行坐标锚点切片指针
-// 返回: int 写入后的下一行号
-func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, pageW float64, hintCols int, anchors *[]ooxXLSXRowAnchor) int {
+// 返回: int 写入后的下一行号, error 列宽设置错误
+func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, pageW float64, hintCols int, anchors *[]ooxXLSXRowAnchor) (int, error) {
 	if len(lines) == 0 {
-		return startRow
+		return startRow, nil
 	}
 	rowSpans := make([][]ooxSheetSpan, len(lines))
 	avgFS := 0.0
@@ -9457,7 +9767,9 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 	}
 	for c, w := range colMaxW {
 		if prev, ok := sh.ColWidths[c]; !ok || w > prev {
-			sh.SetColWidth(c, w)
+			if err := sh.SetColWidthPt(c, w); err != nil {
+				return 0, err
+			}
 		}
 	}
 	rowFinalH := make(map[int]float64)
@@ -9479,7 +9791,7 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 		sh.SetRowHeight(rIdx, h)
 	}
 	ooxUniformColumnDecimalFormats(sh, startRow, row, nCols)
-	return row
+	return row, nil
 }
 
 // ooxWriteImagesToSheet 按工作表真实累加ColWidths与RowHeights及行Y映射精算图像锚点与偏移量，避免图片印章漂移
@@ -10030,7 +10342,7 @@ func ooxRasterizePathCluster(ctx context.Context, ep *ooxExtractedPage, paths []
 		return nil, false
 	}
 	var buf bytes.Buffer
-	if err := encodePDFPNGContext(ctx, &buf, rgba, pdfImageOpaque(rgba), 1); err != nil {
+	if err := encodePDFPNGInspectContext(ctx, &buf, rgba, pdfInspectImage(rgba), 1, 3, false); err != nil {
 		return nil, false
 	}
 	return buf.Bytes(), true
@@ -11660,6 +11972,15 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		prevPageBottomY = pageMaxY
 		prevPageContentBot = ph - mBot
+		ep.page = nil
+		ep.clusterCache = nil
+		ep.paths = nil
+		ep.images = nil
+		ep.texts = nil
+		ep.tables = nil
+		ep.visualLines = nil
+		rawPageLines[pageIdx] = nil
+		pages[pageIdx] = nil
 	}
 }
 
@@ -11924,7 +12245,7 @@ func (t *ooxSVGTarget) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix 
 		return nil
 	}
 	var pngBuf bytes.Buffer
-	if err := encodePDFPNGContext(t.ctx, &pngBuf, img, pdfImageOpaque(img), 1); err != nil {
+	if err := encodePDFPNGInspectContext(t.ctx, &pngBuf, img, pdfInspectImage(img), 1, 3, false); err != nil {
 		return err
 	}
 	resID, err := t.session.registerEncodedPNG(t.ctx, pngBuf.Bytes(), img)
@@ -12044,6 +12365,249 @@ func (t *ooxSVGTarget) PopTag() error {
 	return nil
 }
 
+// resolveFontMeta 单飞缓存SFNT或TTC字面的斜体标志与OpenType竖排附标元数据
+// 入参: data 字体原始字节, index 集合字面索引, sum 预计算的SHA-256摘要
+// 返回: bool 是否为原生斜体, *ooxFontOTMeta OpenType排版元数据
+func (c *ooxSharedImportCache) resolveFontMeta(data []byte, index int, sum [32]byte) (bool, *ooxFontOTMeta) {
+	key := ooxFontKey{hash: sum, index: index}
+	c.mu.Lock()
+	if call, ok := c.fontsMeta[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.isItalic, call.otMeta
+	}
+	call := &ooxSharedFontMetaCall{done: make(chan struct{})}
+	c.fontsMeta[key] = call
+	c.mu.Unlock()
+	completed := false
+	defer func() {
+		if !completed {
+			call.isItalic = false
+			call.otMeta = nil
+			c.mu.Lock()
+			if c.fontsMeta[key] == call {
+				delete(c.fontsMeta, key)
+			}
+			c.mu.Unlock()
+		}
+		close(call.done)
+	}()
+	if tables, err := ooxFontTablesCached(data, index, sum); err == nil {
+		_, call.isItalic = sfntTableStyleFlags(tables)
+		call.otMeta = ooxParseFontOTMeta(tables)
+	}
+	completed = true
+	return call.isItalic, call.otMeta
+}
+
+// loadEmbeddedFont 单飞修复、解析并打开内嵌SFNT或TTC字体资源供多个并行页共享
+// 入参: data 字体原始字节, index 集合字面索引, sum 原字节SHA-256摘要, family 字体族名, backends 渲染后端组合
+// 返回: *FontResource 解析后的字体资源, [32]byte 规范化后摘要, FontMetrics 字体度量Interface, error 解析错误
+func (c *ooxSharedImportCache) loadEmbeddedFont(data []byte, index int, sum [32]byte, family string, backends RenderBackends) (*FontResource, [32]byte, FontMetrics, error) {
+	key := ooxFontKey{hash: sum, index: index}
+	c.mu.Lock()
+	if call, ok := c.fontsParsed[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.parsed, call.parsedSum, call.metrics, call.err
+	}
+	call := &ooxSharedFontParseCall{done: make(chan struct{})}
+	c.fontsParsed[key] = call
+	c.mu.Unlock()
+	completed := false
+	defer func() {
+		if !completed {
+			call.parsed = nil
+			call.parsedSum = [32]byte{}
+			call.metrics = nil
+			call.err = fmt.Errorf("shared font load aborted")
+			c.mu.Lock()
+			if c.fontsParsed[key] == call {
+				delete(c.fontsParsed, key)
+			}
+			c.mu.Unlock()
+		}
+		close(call.done)
+	}()
+	ext := ".ttf"
+	if len(data) >= 4 {
+		switch string(data[:4]) {
+		case "ttcf":
+			ext = ".ttc"
+		case "OTTO":
+			ext = ".otf"
+		}
+	}
+	name := strings.TrimSpace(family)
+	if name == "" {
+		name = "Font"
+	}
+	sfnt := data
+	if fixed, repaired, _, fixErr := basefont.FixDataForNative(sfnt, false); fixErr == nil && fixed && len(repaired) > 0 {
+		sfnt = repaired
+	}
+	parsed, err := backends.FontResources.OpenFontResource(FontFile{Name: name + ext, Data: sfnt}, index)
+	if err != nil || parsed == nil {
+		if err != nil {
+			call.err = err
+		} else {
+			call.err = fmt.Errorf("empty font resource")
+		}
+	} else {
+		parsedSum := sum
+		if len(parsed.Data) != len(data) || unsafe.SliceData(parsed.Data) != unsafe.SliceData(data) {
+			parsedSum = sha256.Sum256(parsed.Data)
+		}
+		metrics, mErr := openFontWithDigest(backends.Fonts, parsed.Data, parsedSum, true)
+		if mErr != nil {
+			call.err = mErr
+		} else if metrics == nil {
+			call.err = fmt.Errorf("empty font metrics")
+		} else {
+			call.parsed = parsed
+			call.parsedSum = parsedSum
+			call.metrics = metrics
+		}
+	}
+	completed = true
+	return call.parsed, call.parsedSum, call.metrics, call.err
+}
+
+// trackDirectImage 按共享图像缓存字节预算登记已完成条目并淘汰超限最旧条目
+// 入参: key 原始图像摘要, call 已完成图像预处理条目
+func (c *ooxSharedImportCache) trackDirectImage(key [32]byte, call *ooxSharedImageCall) {
+	entryBytes := int64(len(call.data))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.imagesDirect[key] != call {
+		return
+	}
+	if entryBytes > ooxSharedImageCacheMaxBytes {
+		delete(c.imagesDirect, key)
+		return
+	}
+	c.imageOrder = append(c.imageOrder, key)
+	c.imagesBytes += entryBytes
+	for c.imagesBytes > ooxSharedImageCacheMaxBytes && len(c.imageOrder) > 0 {
+		oldest := c.imageOrder[0]
+		c.imageOrder = c.imageOrder[1:]
+		if oldest == key {
+			break
+		}
+		if prev, ok := c.imagesDirect[oldest]; ok && prev != call {
+			delete(c.imagesDirect, oldest)
+			c.imagesBytes -= int64(len(prev.data))
+		}
+	}
+	if len(c.imageOrder) == 0 {
+		c.imageOrder = nil
+	} else if cap(c.imageOrder) > 64 && len(c.imageOrder)*2 < cap(c.imageOrder) {
+		c.imageOrder = slices.Clone(c.imageOrder)
+	}
+}
+
+// prepareDirectImage 单飞校验无特效非SVG图像，支持PNG与JPEG零损直嵌，其余格式解码并紧凑编码为PNG或JBIG2且不驻留未压缩像素
+// 入参: ctx 取消Context, data 原始图像字节, sum 原始字节SHA-256摘要
+// 返回: bool 是否零损直嵌, []byte 输出字节, string 输出格式（直嵌时为空）, [32]byte 输出摘要, int 像素宽, int 像素高, error 解码或取消错误
+func (c *ooxSharedImportCache) prepareDirectImage(ctx context.Context, data []byte, sum [32]byte) (bool, []byte, string, [32]byte, int, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, nil, "", [32]byte{}, 0, 0, err
+		}
+		c.mu.Lock()
+		if call, ok := c.imagesDirect[sum]; ok {
+			c.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil && (errors.Is(call.err, context.Canceled) || errors.Is(call.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+					continue
+				}
+				return call.rawDirect, call.data, call.format, call.pngSum, call.w, call.h, call.err
+			case <-ctx.Done():
+				return false, nil, "", [32]byte{}, 0, 0, ctx.Err()
+			}
+		}
+		call := &ooxSharedImageCall{done: make(chan struct{})}
+		c.imagesDirect[sum] = call
+		c.mu.Unlock()
+		completed := false
+		defer func() {
+			if !completed {
+				call.rawDirect = false
+				call.data = nil
+				call.format = ""
+				call.pngSum = [32]byte{}
+				call.w = 0
+				call.h = 0
+				call.err = fmt.Errorf("shared image prepare aborted")
+				c.mu.Lock()
+				if c.imagesDirect[sum] == call {
+					delete(c.imagesDirect, sum)
+				}
+				c.mu.Unlock()
+			}
+			close(call.done)
+		}()
+		if (baseimage.IsPNG(data) && !pngHasCICP(data)) || baseimage.IsJPEG(data) {
+			if cfg, imgFmt, err := baseimage.DecodeConfigDataContext(ctx, data); err == nil && (imgFmt == "png" || imgFmt == "jpeg") && cfg.Width > 0 && cfg.Height > 0 && validateImageStructure(ctx, data, imgFmt) == nil {
+				call.rawDirect = true
+				call.data = data
+				call.pngSum = sum
+				call.w = cfg.Width
+				call.h = cfg.Height
+				c.trackDirectImage(sum, call)
+				completed = true
+				return call.rawDirect, call.data, call.format, call.pngSum, call.w, call.h, nil
+			}
+		}
+		img, _, err := baseimage.DecodePixelsContext(ctx, data)
+		if err == nil {
+			var pngBuf bytes.Buffer
+			if encErr := encodePDFPNGInspectContext(ctx, &pngBuf, img, pdfInspectImage(img), 1, 3, false); encErr != nil {
+				err = encErr
+			} else {
+				outBytes := pngBuf.Bytes()
+				outFormat := "png"
+				b := img.Bounds()
+				w, h := b.Dx(), b.Dy()
+				if w > 0 && h > 0 && uint64(w)*uint64(h) <= 64<<20 {
+					compact, binErr := editorBinaryImage(ctx, outBytes, img)
+					if binErr != nil {
+						err = binErr
+					} else if compact != nil {
+						outBytes = compact
+						outFormat = "jbig2"
+					}
+				}
+				if err == nil {
+					call.data = outBytes
+					call.format = outFormat
+					call.pngSum = sha256.Sum256(outBytes)
+					call.w = w
+					call.h = h
+				}
+			}
+		}
+		if err != nil {
+			call.err = err
+			if xpsContextError(ctx, err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				c.mu.Lock()
+				if c.imagesDirect[sum] == call {
+					delete(c.imagesDirect, sum)
+				}
+				c.mu.Unlock()
+			}
+		} else {
+			c.trackDirectImage(sum, call)
+		}
+		completed = true
+		return call.rawDirect, call.data, call.format, call.pngSum, call.w, call.h, call.err
+	}
+}
+
 // Format 返回解密后的真实Office格式标识（docx、xlsx或pptx）
 // 返回: string 格式标识
 func (s *ooxImportSession) Format() string {
@@ -12129,7 +12693,7 @@ func (s *ooxImportSession) ConvertPage(ctx context.Context, index int) (err erro
 	}
 	savedPage := cloneEditorData(s.editor.pages[targetIdx])
 	savedReport := s.report
-	savedReport.Warnings = slices.Clone(s.report.Warnings)
+	savedWarnLen := len(s.report.Warnings)
 	defer func() {
 		if err == nil {
 			return
@@ -12139,6 +12703,12 @@ func (s *ooxImportSession) ConvertPage(ctx context.Context, index int) (err erro
 				s.editor.pages[curIdx] = savedPage
 			}
 			s.editor.previewPages = nil
+			if savedWarnLen < len(s.report.Warnings) {
+				clear(s.report.Warnings[savedWarnLen:])
+				savedReport.Warnings = s.report.Warnings[:savedWarnLen]
+			} else {
+				savedReport.Warnings = s.report.Warnings
+			}
 			s.report = savedReport
 			s.ready[index] = false
 			return
@@ -12394,11 +12964,15 @@ func (s *ooxImportSession) Finish(ctx context.Context) (*Editor, ImportReport, e
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	pending := make([]int, 0, len(s.ready))
 	for i := range s.ready {
 		if !s.ready[i] {
-			if err := s.ConvertPage(ctx, i); err != nil {
-				return nil, ImportReport{}, err
-			}
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) > 0 {
+		if err := s.convertPagesBatch(ctx, pending); err != nil {
+			return nil, ImportReport{}, err
 		}
 	}
 	editor := s.editor
@@ -12452,6 +13026,8 @@ func (s *ooxImportSession) Close() error {
 	s.imagesByHash = nil
 	s.svgFontOutlines = nil
 	s.svgTextResolver = nil
+	s.shared = nil
+	s.stage = nil
 	if s.encryptionOptions != nil {
 		clear(s.encryptionOptions.Password)
 		s.encryptionOptions = nil
@@ -12576,31 +13152,256 @@ func (s *ooxImportSession) convertPages(ctx context.Context, pages []int) error 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for _, index := range pages {
-		if err := s.ConvertPage(ctx, index); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.convertPagesBatch(ctx, pages)
 }
 
-// convertScenePage 消费ooxgo.Renderer.PageScene并输出OFD路径、文字、图像、链接注解与OFDGo.Table语义标引
-// 入参: ctx 取消Context, localPage 局部页码, targetIdx 编辑器目标页下标
-// 返回: error 转换或提交错误
-func (s *ooxImportSession) convertScenePage(ctx context.Context, localPage, targetIdx int) error {
+// forkWorkerSession 基于独立ooxgo.Renderer分支构造无锁隔离的工作Goroutine导入视图，仅写私有暂存区不修改主编辑器
+// 入参: forked 分支后的ooxgo渲染器
+// 返回: *ooxImportSession 工作Goroutine隔离会话
+func (s *ooxImportSession) forkWorkerSession(forked *ooxgo.Renderer) *ooxImportSession {
+	return &ooxImportSession{
+		ooxReader:       s.ooxReader,
+		ooxRenderer:     forked,
+		editor:          s.editor,
+		renderer:        s.renderer,
+		runtime:         s.runtime,
+		options:         s.options,
+		format:          s.format,
+		sourcePages:     s.sourcePages,
+		globalToLocal:   s.globalToLocal,
+		selectedOnly:    s.selectedOnly,
+		pageIDs:         s.pageIDs,
+		fontsByTag:      make(map[uint64]*ooxImportedFont),
+		fontTagByPtr:    make(map[ooxFontPtrKey]uint64),
+		fontTagByHash:   make(map[ooxFontKey]uint64),
+		fontHashByTag:   make(map[uint64][32]byte),
+		fontItalicByTag: make(map[uint64]bool),
+		fontOTByTag:     make(map[uint64]*ooxFontOTMeta),
+		fontsByExt:      make(map[ooxExtFontKey]*ooxImportedFont),
+		imagesByHash:    make(map[[32]byte]ooxCachedImage),
+		svgFontMu:       s.svgFontMu,
+		svgFontOutlines: s.svgFontOutlines,
+		shared:          s.shared,
+		stage:           &ooxPageStage{},
+	}
+}
+
+// convertPagesBatch 在多核环境使用ooxgo.Renderer.Fork有界滑窗并行生成页面场景并按源序确定性提交资源与图元
+// 入参: ctx 取消Context, pages 待转换零基页索引列表
+// 返回: error 转换或取消错误
+func (s *ooxImportSession) convertPagesBatch(ctx context.Context, pages []int) error {
+	if len(pages) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pending := make([]int, 0, len(pages))
+	seen := make(map[int]bool, len(pages))
+	for _, index := range pages {
+		if index < 0 || index >= len(s.ready) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if s.ready[index] || seen[index] {
+			continue
+		}
+		seen[index] = true
+		if s.transferred && s.editorPageIndex(index) < 0 {
+			s.ready[index] = true
+			continue
+		}
+		pending = append(pending, index)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	workers := 1
+	if len(pending) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" && s.ooxRenderer != nil && s.editor != nil && ooxUsesDefaultBackends(s.editor.backends) {
+		workers = min(len(pending), conversionWorkers(ctx))
+	}
+	if workers <= 1 {
+		for _, index := range pending {
+			if err := s.ConvertPage(ctx, index); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	ctx = s.runtime.context(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.inputReader.setContext(runCtx)
+	defer s.inputReader.setContext(ctx)
+	if s.shared == nil {
+		s.shared = newOOXSharedImportCache()
+	}
+	forkedRenderers := make([]*ooxgo.Renderer, 0, workers)
+	for i := 0; i < workers; i++ {
+		fr, err := s.ooxRenderer.Fork(runCtx)
+		if err != nil {
+			for _, opened := range forkedRenderers {
+				_ = opened.Close()
+			}
+			if xpsContextError(ctx, err) {
+				return err
+			}
+			s.inputReader.setContext(ctx)
+			for _, index := range pending {
+				if err := s.ConvertPage(ctx, index); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		forkedRenderers = append(forkedRenderers, fr)
+	}
+	defer func() {
+		for _, opened := range forkedRenderers {
+			_ = opened.Close()
+		}
+	}()
+	type jobItem struct {
+		slot      int
+		localPage int
+	}
+	type taskResult struct {
+		slot int
+		task ooxPageTask
+	}
+	window := min(len(pending), workers*2)
+	jobs := make(chan jobItem, window)
+	results := make(chan taskResult, window)
+	panicCh := make(chan error, 1)
+	var wg sync.WaitGroup
+	for _, fr := range forkedRenderers {
+		wg.Add(1)
+		go func(renderer *ooxgo.Renderer) {
+			defer wg.Done()
+			var curJob jobItem
+			hasJob := false
+			defer func() {
+				if r := recover(); r != nil {
+					var panicErr error
+					if hasJob {
+						panicErr = fmt.Errorf("import Office page %d: panic: %v", curJob.localPage+1, r)
+					} else {
+						panicErr = fmt.Errorf("import Office worker panic: %v", r)
+					}
+					select {
+					case panicCh <- panicErr:
+					default:
+					}
+					cancel()
+				}
+			}()
+			ws := s.forkWorkerSession(renderer)
+			for job := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				curJob = job
+				hasJob = true
+				ws.stage = &ooxPageStage{}
+				ws.report = ImportReport{}
+				ws.fontsByTag = make(map[uint64]*ooxImportedFont)
+				ws.fontsByExt = make(map[ooxExtFontKey]*ooxImportedFont)
+				ws.imagesByHash = make(map[[32]byte]ooxCachedImage)
+				task := ws.buildScenePageTask(runCtx, job.localPage)
+				hasJob = false
+				select {
+				case results <- taskResult{slot: job.slot, task: task}:
+				case <-runCtx.Done():
+					return
+				}
+			}
+		}(fr)
+	}
+	nextSend := 0
+	sendNext := func() {
+		if nextSend < len(pending) {
+			jobs <- jobItem{slot: nextSend, localPage: pending[nextSend]}
+			nextSend++
+		}
+	}
+	for i := 0; i < window; i++ {
+		sendNext()
+	}
+	readyBuf := make(map[int]ooxPageTask, window)
+	var retErr error
+	for nextCommit := 0; nextCommit < len(pending); nextCommit++ {
+		select {
+		case err := <-panicCh:
+			retErr = err
+			s.err = retErr
+		default:
+		}
+		if retErr != nil {
+			break
+		}
+		for {
+			if _, ok := readyBuf[nextCommit]; ok {
+				break
+			}
+			select {
+			case err := <-panicCh:
+				retErr = err
+				s.err = retErr
+			case res := <-results:
+				readyBuf[res.slot] = res.task
+			case <-ctx.Done():
+				retErr = ctx.Err()
+			}
+			if retErr != nil {
+				break
+			}
+		}
+		if retErr != nil {
+			break
+		}
+		task := readyBuf[nextCommit]
+		delete(readyBuf, nextCommit)
+		sendNext()
+		if task.err != nil {
+			if xpsContextError(ctx, task.err) {
+				retErr = task.err
+			} else {
+				retErr = fmt.Errorf("import Office page %d: %w", task.localPage+1, task.err)
+				s.err = retErr
+			}
+			break
+		}
+		if err := s.commitConvertedPage(ctx, task); err != nil {
+			retErr = err
+			break
+		}
+	}
+	cancel()
+	close(jobs)
+	wg.Wait()
+	return retErr
+}
+
+// buildScenePageTask 生成单页OFD图元、背景路径、外链与表格元数据，供串行与多核并行路径共用
+// 入参: ctx 取消Context, localPage 零基局部页码
+// 返回: ooxPageTask 单页转换产物
+func (s *ooxImportSession) buildScenePageTask(ctx context.Context, localPage int) ooxPageTask {
+	task := ooxPageTask{localPage: localPage, stage: s.stage}
 	srcIdx := s.sourcePages[localPage]
 	scene, err := s.ooxRenderer.PageScene(ctx, srcIdx)
 	if err != nil {
-		return err
+		task.err = err
+		return task
 	}
 	if scene == nil {
-		return nil
+		return task
 	}
-	if scene.Width > 0 && scene.Height > 0 {
-		wMM := scene.Width * ooxMMPerPt
-		hMM := scene.Height * ooxMMPerPt
-		s.editor.pages[targetIdx].Area.PhysicalBox = fmt.Sprintf("0 0 %s %s", ofdNumber(wMM), ofdNumber(hMM))
-	}
+	task.sceneWidth = scene.Width
+	task.sceneHeight = scene.Height
+	task.tables = scene.Tables
+	task.elements = scene.Elements
 	objects := make([]GraphicObject, 0, len(scene.Elements)+4)
 	var objTableIdx []int
 	var pendingLinks []ooxPendingLink
@@ -12626,7 +13427,8 @@ func (s *ooxImportSession) convertScenePage(ctx context.Context, localPage, targ
 	}
 	elObjs, elTableIdx, elLinks, err := s.emitSceneElements(ctx, scene.Elements, ooxGroupFrame{matrix: gfxgo.Identity(), opacity: 1.0}, nil, scene.Tables)
 	if err != nil {
-		return err
+		task.err = err
+		return task
 	}
 	objects = append(objects, elObjs...)
 	objTableIdx = append(objTableIdx, elTableIdx...)
@@ -12648,27 +13450,188 @@ func (s *ooxImportSession) convertScenePage(ctx context.Context, localPage, targ
 			pendingLinks = append(pendingLinks, ooxPendingLink{box: box, uri: uri, targetPage: -1})
 		}
 	}
+	task.objects = objects
+	task.objTableIdx = objTableIdx
+	task.pendingLinks = pendingLinks
+	if s.stage != nil {
+		task.report = s.report
+	}
+	return task
+}
+
+// commitPageTask 将单页转换产物中的暂存资源提交至主编辑器并重映射图元、写入页面内容、外链与表格标引
+// 入参: ctx 取消Context, targetIdx 编辑器目标页下标, task 单页转换产物
+// 返回: error 资源注册或提交错误
+func (s *ooxImportSession) commitPageTask(ctx context.Context, targetIdx int, task ooxPageTask) error {
+	if task.stage != nil {
+		var fontMap map[string]string
+		if len(task.stage.fonts) > 0 {
+			fontMap = make(map[string]string, len(task.stage.fonts))
+			for _, sf := range task.stage.fonts {
+				if sf.embedded {
+					tag, ok := s.fontTagByHash[sf.fontKey]
+					if !ok {
+						s.nextFontTag++
+						tag = s.nextFontTag
+						s.fontTagByHash[sf.fontKey] = tag
+						s.fontHashByTag[tag] = sf.fontKey.hash
+					}
+					if cached, exists := s.fontsByTag[tag]; exists {
+						fontMap[sf.placeholderID] = cached.id
+						continue
+					}
+					id, addErr := s.editor.addFontResource(sf.parsed, sf.parsedSum)
+					if addErr != nil {
+						return addErr
+					}
+					s.editor.fontMetrics[id] = sf.metrics
+					s.fontsByTag[tag] = &ooxImportedFont{id: id, metrics: sf.metrics}
+					fontMap[sf.placeholderID] = id
+				} else {
+					if cached, exists := s.fontsByExt[sf.extKey]; exists {
+						fontMap[sf.placeholderID] = cached.id
+						continue
+					}
+					id, addErr := s.editor.addExternalFont(sf.extKey.family, sf.extKey.family, "", sf.extKey.bold, sf.extKey.italic)
+					if addErr != nil {
+						return addErr
+					}
+					s.fontsByExt[sf.extKey] = &ooxImportedFont{id: id}
+					fontMap[sf.placeholderID] = id
+				}
+			}
+		}
+		var imgMap map[string]string
+		if len(task.stage.images) > 0 {
+			imgMap = make(map[string]string, len(task.stage.images))
+			for _, si := range task.stage.images {
+				if !si.hasEffects && si.origSum != ([32]byte{}) {
+					if cached, exists := s.imagesByHash[si.origSum]; exists {
+						imgMap[si.placeholderID] = cached.id
+						continue
+					}
+				}
+				if si.pngSum != ([32]byte{}) {
+					if cached, exists := s.imagesByHash[si.pngSum]; exists {
+						if !si.hasEffects && si.origSum != ([32]byte{}) {
+							s.imagesByHash[si.origSum] = cached
+						}
+						imgMap[si.placeholderID] = cached.id
+						continue
+					}
+				}
+				var id string
+				var addErr error
+				if si.rawDirect {
+					id, addErr = s.editor.AddImageContext(ctx, si.data)
+				} else if si.outFormat != "" {
+					id, addErr = s.editor.addImage(ctx, si.data, image.Pt(si.w, si.h), si.outFormat, nil, si.pngSum, true)
+				} else {
+					id, addErr = s.editor.addDecodedImageContext(ctx, si.data, si.decoded)
+				}
+				if addErr != nil {
+					return addErr
+				}
+				rec := ooxCachedImage{id: id, w: si.w, h: si.h}
+				if si.pngSum != ([32]byte{}) {
+					s.imagesByHash[si.pngSum] = rec
+				}
+				if !si.hasEffects && si.origSum != ([32]byte{}) {
+					s.imagesByHash[si.origSum] = rec
+				}
+				imgMap[si.placeholderID] = id
+			}
+		}
+		ooxRemapObjectsResources(task.objects, fontMap, imgMap)
+		s.report.PathObjects += task.report.PathObjects
+		s.report.TextObjects += task.report.TextObjects
+		s.report.ImageObjects += task.report.ImageObjects
+		if len(task.report.Warnings) > 0 {
+			s.report.Warnings = append(s.report.Warnings, task.report.Warnings...)
+		}
+	}
+	if task.sceneWidth > 0 && task.sceneHeight > 0 {
+		wMM := task.sceneWidth * ooxMMPerPt
+		hMM := task.sceneHeight * ooxMMPerPt
+		s.editor.pages[targetIdx].Area.PhysicalBox = fmt.Sprintf("0 0 %s %s", ofdNumber(wMM), ofdNumber(hMM))
+	}
 	prevCount := 0
 	if len(s.editor.pages[targetIdx].Content.Layer) > 0 {
 		prevCount = len(s.editor.pages[targetIdx].Content.Layer[0].Objects)
 	}
-	if len(objects) > 0 {
+	if len(task.objects) > 0 {
 		val := &editorValidation{Editor: s.editor}
-		if err := val.appendValidatedObjects(ctx, targetIdx, objects, false, nil); err != nil {
+		if err := val.appendValidatedObjects(ctx, targetIdx, task.objects, false, nil); err != nil {
 			return err
 		}
 	}
-	if len(pendingLinks) > 0 {
-		if err := s.commitPageLinks(ctx, targetIdx, pendingLinks); err != nil {
+	if len(task.pendingLinks) > 0 {
+		if err := s.commitPageLinks(ctx, targetIdx, task.pendingLinks); err != nil {
 			return err
 		}
 	}
-	if len(scene.Tables) > 0 && len(objects) > 0 {
-		if err := s.commitPageTables(ctx, targetIdx, scene.Tables, scene.Elements, prevCount, objTableIdx); err != nil {
+	if len(task.tables) > 0 && len(task.objects) > 0 {
+		if err := s.commitPageTables(ctx, targetIdx, task.tables, task.elements, prevCount, task.objTableIdx); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// commitConvertedPage 按与ConvertPage一致的事务回滚与进度语义提交并行生成的单页产物
+// 入参: ctx 取消Context, task 单页转换产物
+// 返回: error 提交或取消错误
+func (s *ooxImportSession) commitConvertedPage(ctx context.Context, task ooxPageTask) (err error) {
+	index := task.localPage
+	targetIdx := s.editorPageIndex(index)
+	if s.transferred && targetIdx < 0 {
+		s.ready[index] = true
+		return nil
+	}
+	savedPage := cloneEditorData(s.editor.pages[targetIdx])
+	savedReport := s.report
+	savedWarnLen := len(s.report.Warnings)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if xpsContextError(ctx, err) {
+			if curIdx := s.editorPageIndex(index); curIdx >= 0 {
+				s.editor.pages[curIdx] = savedPage
+			}
+			s.editor.previewPages = nil
+			if savedWarnLen < len(s.report.Warnings) {
+				clear(s.report.Warnings[savedWarnLen:])
+				savedReport.Warnings = s.report.Warnings[:savedWarnLen]
+			} else {
+				savedReport.Warnings = s.report.Warnings
+			}
+			s.report = savedReport
+			s.ready[index] = false
+			return
+		}
+		s.err = err
+	}()
+	if err := s.commitPageTask(ctx, targetIdx, task); err != nil {
+		return fmt.Errorf("import Office page %d: %w", index+1, err)
+	}
+	s.report.Pages++
+	if err := editorProgress(s.options.OnProgress).withContext(ctx).report("convert", s.report.Pages, len(s.ready)); err != nil {
+		return err
+	}
+	s.ready[index] = true
+	return nil
+}
+
+// convertScenePage 消费ooxgo.Renderer.PageScene并输出OFD路径、文字、图像、链接注解与OFDGo.Table语义标引
+// 入参: ctx 取消Context, localPage 局部页码, targetIdx 编辑器目标页下标
+// 返回: error 转换或提交错误
+func (s *ooxImportSession) convertScenePage(ctx context.Context, localPage, targetIdx int) error {
+	task := s.buildScenePageTask(ctx, localPage)
+	if task.err != nil {
+		return task.err
+	}
+	return s.commitPageTask(ctx, targetIdx, task)
 }
 
 // resolveFontTag 为字体字节切片与字面索引分配轻量摘要键并缓存SHA-256摘要、原生斜体标记与OpenType排版元数据
@@ -12686,14 +13649,18 @@ func (s *ooxImportSession) resolveFontTag(data []byte, index int) (uint64, [32]b
 	hashKey := ooxFontKey{hash: sum, index: index}
 	if tag, ok := s.fontTagByHash[hashKey]; ok {
 		s.fontTagByPtr[ptrKey] = tag
-		s.fontDataKeep = append(s.fontDataKeep, data)
+		if s.stage == nil {
+			s.fontDataKeep = append(s.fontDataKeep, data)
+		}
 		return tag, sum, s.fontItalicByTag[tag]
 	}
 	s.nextFontTag++
 	tag := s.nextFontTag
 	isItalic := false
 	var otMeta *ooxFontOTMeta
-	if tables, err := basefont.FileTables(data, index); err == nil {
+	if s.shared != nil {
+		isItalic, otMeta = s.shared.resolveFontMeta(data, index, sum)
+	} else if tables, err := ooxFontTablesCached(data, index, sum); err == nil {
 		_, isItalic = sfntTableStyleFlags(tables)
 		otMeta = ooxParseFontOTMeta(tables)
 	}
@@ -12704,7 +13671,9 @@ func (s *ooxImportSession) resolveFontTag(data []byte, index int) (uint64, [32]b
 	if otMeta != nil {
 		s.fontOTByTag[tag] = otMeta
 	}
-	s.fontDataKeep = append(s.fontDataKeep, data)
+	if s.stage == nil {
+		s.fontDataKeep = append(s.fontDataKeep, data)
+	}
 	return tag, sum, isItalic
 }
 
@@ -12733,7 +13702,7 @@ func (s *ooxImportSession) renderOffscreenToImageObject(ctx context.Context, bou
 		return nil, nil
 	}
 	var pngBuf bytes.Buffer
-	if err := encodePDFPNGContext(ctx, &pngBuf, rgba, pdfImageOpaque(rgba), 1); err != nil {
+	if err := encodePDFPNGInspectContext(ctx, &pngBuf, rgba, pdfInspectImage(rgba), 1, 3, false); err != nil {
 		return nil, err
 	}
 	resID, err := s.registerEncodedPNG(ctx, pngBuf.Bytes(), rgba)
@@ -15049,7 +16018,6 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 		cacheKey := ooxExtFontKey{family: fam, weight: wBucket, bold: effBold, italic: italic}
 		s.svgFontMu.Lock()
 		outliner, cached := s.svgFontOutlines[cacheKey]
-		s.svgFontMu.Unlock()
 		if !cached {
 			def := &Font{FontName: fam, FamilyName: fam, Bold: effBold, Italic: italic}
 			for _, src := range s.renderer.fontSources("", def) {
@@ -15061,7 +16029,7 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 				if err != nil || len(data) == 0 {
 					continue
 				}
-				m, mErr := s.editor.backends.Fonts.OpenFont(data)
+				m, mErr := openFontWithDigest(s.editor.backends.Fonts, data, sha256.Sum256(data), true)
 				if mErr != nil {
 					continue
 				}
@@ -15070,10 +16038,9 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 					break
 				}
 			}
-			s.svgFontMu.Lock()
 			s.svgFontOutlines[cacheKey] = outliner
-			s.svgFontMu.Unlock()
 		}
+		s.svgFontMu.Unlock()
 		if outliner == nil {
 			return gfxgo.Path{}, nil
 		}
@@ -15222,7 +16189,7 @@ func (s *ooxImportSession) emitSVGImage(ctx context.Context, img *ooxgo.SceneIma
 		decoded = ooxApplyImageColorEffects(decoded, img.ImageEffects)
 	}
 	var pngBuf bytes.Buffer
-	if err := encodePDFPNGContext(ctx, &pngBuf, decoded, pdfImageOpaque(decoded), 1); err != nil {
+	if err := encodePDFPNGInspectContext(ctx, &pngBuf, decoded, pdfInspectImage(decoded), 1, 3, false); err != nil {
 		return nil, err
 	}
 	resID, err := s.registerEncodedPNG(ctx, pngBuf.Bytes(), decoded)
@@ -15432,51 +16399,68 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 		if cached, ok := s.fontsByTag[tag]; ok {
 			return cached, nil
 		}
-		ext := ".ttf"
-		if len(data) >= 4 {
-			switch string(data[:4]) {
-			case "ttcf":
-				ext = ".ttc"
-			case "OTTO":
-				ext = ".otf"
-			}
-		}
-		name := strings.TrimSpace(family)
-		if name == "" {
-			name = "Font"
-		}
-		sfnt := data
-		if fixed, repaired, _, fixErr := basefont.FixDataForNative(sfnt, false); fixErr == nil && fixed && len(repaired) > 0 {
-			sfnt = repaired
-		}
-		parsed, err := s.editor.backends.FontResources.OpenFontResource(FontFile{Name: name + ext, Data: sfnt}, index)
-		if err != nil || parsed == nil {
-			if err != nil {
-				embedErr = err
-			} else {
-				embedErr = fmt.Errorf("empty font resource")
-			}
+		var parsed *FontResource
+		var parsedSum [32]byte
+		var metrics FontMetrics
+		if s.shared != nil {
+			parsed, parsedSum, metrics, embedErr = s.shared.loadEmbeddedFont(data, index, sum, family, s.editor.backends)
 		} else {
-			metrics, mErr := s.editor.backends.Fonts.OpenFont(parsed.Data)
-			if mErr != nil {
-				embedErr = mErr
+			ext := ".ttf"
+			if len(data) >= 4 {
+				switch string(data[:4]) {
+				case "ttcf":
+					ext = ".ttc"
+				case "OTTO":
+					ext = ".otf"
+				}
+			}
+			name := strings.TrimSpace(family)
+			if name == "" {
+				name = "Font"
+			}
+			sfnt := data
+			if fixed, repaired, _, fixErr := basefont.FixDataForNative(sfnt, false); fixErr == nil && fixed && len(repaired) > 0 {
+				sfnt = repaired
+			}
+			var err error
+			parsed, err = s.editor.backends.FontResources.OpenFontResource(FontFile{Name: name + ext, Data: sfnt}, index)
+			if err != nil || parsed == nil {
+				if err != nil {
+					embedErr = err
+				} else {
+					embedErr = fmt.Errorf("empty font resource")
+				}
 			} else {
-				parsedSum := sum
+				parsedSum = sum
 				if len(parsed.Data) != len(data) || unsafe.SliceData(parsed.Data) != unsafe.SliceData(data) {
 					parsedSum = sha256.Sum256(parsed.Data)
 				}
-				id, addErr := s.editor.addFontResource(parsed, parsedSum)
-				if addErr != nil {
-					embedErr = addErr
-				} else {
-					s.editor.fontMetrics[id] = metrics
-					imported := &ooxImportedFont{
-						id:      id,
-						metrics: metrics,
-					}
-					s.fontsByTag[tag] = imported
-					return imported, nil
-				}
+				metrics, embedErr = openFontWithDigest(s.editor.backends.Fonts, parsed.Data, parsedSum, true)
+			}
+		}
+		if embedErr == nil && parsed != nil && metrics != nil {
+			if s.stage != nil {
+				placeholder := fmt.Sprintf("__oox_font_%d", len(s.stage.fonts)+1)
+				s.stage.fonts = append(s.stage.fonts, ooxStagedFont{
+					placeholderID: placeholder,
+					embedded:      true,
+					fontKey:       ooxFontKey{hash: sum, index: index},
+					parsed:        parsed,
+					parsedSum:     parsedSum,
+					metrics:       metrics,
+				})
+				imported := &ooxImportedFont{id: placeholder, metrics: metrics}
+				s.fontsByTag[tag] = imported
+				return imported, nil
+			}
+			id, addErr := s.editor.addFontResource(parsed, parsedSum)
+			if addErr != nil {
+				embedErr = addErr
+			} else {
+				s.editor.fontMetrics[id] = metrics
+				imported := &ooxImportedFont{id: id, metrics: metrics}
+				s.fontsByTag[tag] = imported
+				return imported, nil
 			}
 		}
 	}
@@ -15491,6 +16475,17 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 	extKey := ooxExtFontKey{family: fam, weight: wBucket, bold: effBold, italic: italic}
 	if cached, ok := s.fontsByExt[extKey]; ok {
 		return cached, nil
+	}
+	if s.stage != nil {
+		placeholder := fmt.Sprintf("__oox_font_%d", len(s.stage.fonts)+1)
+		s.stage.fonts = append(s.stage.fonts, ooxStagedFont{
+			placeholderID: placeholder,
+			embedded:      false,
+			extKey:        extKey,
+		})
+		imported := &ooxImportedFont{id: placeholder}
+		s.fontsByExt[extKey] = imported
+		return imported, nil
 	}
 	id, err := s.editor.addExternalFont(fam, fam, "", effBold, italic)
 	if err != nil {
@@ -15509,14 +16504,28 @@ func (s *ooxImportSession) registerEncodedPNG(ctx context.Context, pngBytes []by
 	if cached, ok := s.imagesByHash[pngSum]; ok {
 		return cached.id, nil
 	}
-	id, err := s.editor.addDecodedImageContext(ctx, pngBytes, decoded)
-	if err != nil {
-		return "", err
-	}
 	w, h := 0, 0
 	if decoded != nil {
 		b := decoded.Bounds()
 		w, h = b.Dx(), b.Dy()
+	}
+	if s.stage != nil {
+		placeholder := fmt.Sprintf("__oox_img_%d", len(s.stage.images)+1)
+		s.stage.images = append(s.stage.images, ooxStagedImage{
+			placeholderID: placeholder,
+			pngSum:        pngSum,
+			data:          pngBytes,
+			decoded:       decoded,
+			hasEffects:    true,
+			w:             w,
+			h:             h,
+		})
+		s.imagesByHash[pngSum] = ooxCachedImage{id: placeholder, w: w, h: h}
+		return placeholder, nil
+	}
+	id, err := s.editor.addDecodedImageContext(ctx, pngBytes, decoded)
+	if err != nil {
+		return "", err
 	}
 	s.imagesByHash[pngSum] = ooxCachedImage{id: id, w: w, h: h}
 	return id, nil
@@ -15528,6 +16537,8 @@ func (s *ooxImportSession) registerEncodedPNG(ctx context.Context, pngBytes []by
 func (s *ooxImportSession) registerImageWithSize(ctx context.Context, data []byte, format string, bounds gfxgo.Rect, eff *ooxgo.SceneImageEffects) (string, int, int, error) {
 	hasEffects := ooxHasImageColorEffects(eff)
 	sum := sha256.Sum256(data)
+	lowFmt := strings.ToLower(strings.TrimSpace(format))
+	isSVG := lowFmt == "svg" || (lowFmt == "" && ooxIsSVGData(data))
 	if !hasEffects {
 		if cached, ok := s.imagesByHash[sum]; ok {
 			if cached.w > 0 && cached.h > 0 {
@@ -15535,7 +16546,46 @@ func (s *ooxImportSession) registerImageWithSize(ctx context.Context, data []byt
 			}
 			return cached.id, 64, 64, nil
 		}
-		if (baseimage.IsPNG(data) && !pngHasCICP(data)) || baseimage.IsJPEG(data) {
+		if !isSVG && s.shared != nil {
+			rawDirect, outBytes, outFormat, pngSum, w, h, err := s.shared.prepareDirectImage(ctx, data, sum)
+			if err != nil {
+				return "", 0, 0, err
+			}
+			if s.stage != nil {
+				placeholder := fmt.Sprintf("__oox_img_%d", len(s.stage.images)+1)
+				s.stage.images = append(s.stage.images, ooxStagedImage{
+					placeholderID: placeholder,
+					origSum:       sum,
+					pngSum:        pngSum,
+					data:          outBytes,
+					outFormat:     outFormat,
+					rawDirect:     rawDirect,
+					w:             w,
+					h:             h,
+				})
+				s.imagesByHash[sum] = ooxCachedImage{id: placeholder, w: w, h: h}
+				if pngSum != ([32]byte{}) {
+					s.imagesByHash[pngSum] = ooxCachedImage{id: placeholder, w: w, h: h}
+				}
+				return placeholder, w, h, nil
+			}
+			var id string
+			if rawDirect {
+				id, err = s.editor.AddImageContext(ctx, outBytes)
+			} else {
+				id, err = s.editor.addImage(ctx, outBytes, image.Pt(w, h), outFormat, nil, pngSum, true)
+			}
+			if err != nil {
+				return "", 0, 0, err
+			}
+			rec := ooxCachedImage{id: id, w: w, h: h}
+			s.imagesByHash[sum] = rec
+			if pngSum != ([32]byte{}) {
+				s.imagesByHash[pngSum] = rec
+			}
+			return id, w, h, nil
+		}
+		if !isSVG && ((baseimage.IsPNG(data) && !pngHasCICP(data)) || baseimage.IsJPEG(data)) {
 			if cfg, imgFmt, err := baseimage.DecodeConfigDataContext(ctx, data); err == nil && (imgFmt == "png" || imgFmt == "jpeg") && cfg.Width > 0 && cfg.Height > 0 && validateImageStructure(ctx, data, imgFmt) == nil {
 				id, addErr := s.editor.AddImageContext(ctx, data)
 				if addErr == nil {
@@ -15546,8 +16596,7 @@ func (s *ooxImportSession) registerImageWithSize(ctx context.Context, data []byt
 		}
 	}
 	var decoded image.Image
-	lowFmt := strings.ToLower(strings.TrimSpace(format))
-	if lowFmt == "svg" || (lowFmt == "" && ooxIsSVGData(data)) {
+	if isSVG {
 		scene, vb, ok, err := s.parseSVGScene(ctx, data)
 		if err != nil || !ok {
 			return "", 0, 0, err
@@ -15572,7 +16621,7 @@ func (s *ooxImportSession) registerImageWithSize(ctx context.Context, data []byt
 		decoded = ooxApplyImageColorEffects(decoded, eff)
 	}
 	var pngBuf bytes.Buffer
-	if err := encodePDFPNGContext(ctx, &pngBuf, decoded, pdfImageOpaque(decoded), 1); err != nil {
+	if err := encodePDFPNGInspectContext(ctx, &pngBuf, decoded, pdfInspectImage(decoded), 1, 3, false); err != nil {
 		return "", 0, 0, err
 	}
 	pngBytes := pngBuf.Bytes()
@@ -15808,18 +16857,20 @@ func (s *ooxImportSession) materializePages(ctx context.Context, sourceIndices [
 	if s == nil || s.ooxReader == nil || s.finished {
 		return nil
 	}
+	pending := make([]int, 0, len(sourceIndices))
 	for _, idx := range sourceIndices {
 		if idx >= 0 && idx < len(s.ready) && !s.ready[idx] {
 			if s.editorPageIndex(idx) < 0 {
 				s.ready[idx] = true
 				continue
 			}
-			if err := s.ConvertPage(ctx, idx); err != nil {
-				return err
-			}
+			pending = append(pending, idx)
 		}
 	}
-	return nil
+	if len(pending) == 0 {
+		return nil
+	}
+	return s.convertPagesBatch(ctx, pending)
 }
 
 // ensurePendingNavigation OOXML大纲与元数据在打开阶段已完成解析，直接检查取消状态
@@ -15861,15 +16912,19 @@ func (s *ooxImportSession) completePending(ctx context.Context, _ bool) error {
 	if s.err != nil {
 		return s.err
 	}
+	pending := make([]int, 0, len(s.ready))
 	for i := range s.ready {
 		if !s.ready[i] {
 			if s.editorPageIndex(i) < 0 {
 				s.ready[i] = true
 				continue
 			}
-			if err := s.ConvertPage(ctx, i); err != nil {
-				return err
-			}
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) > 0 {
+		if err := s.convertPagesBatch(ctx, pending); err != nil {
+			return err
 		}
 	}
 	s.finished = true
@@ -15920,12 +16975,36 @@ func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 			format = "jpeg"
 		}
 	} else {
-		pngBytes, err := c.rasterizeStamp(stamp, visible)
-		if err != nil || len(pngBytes) == 0 {
-			return nil
+		var stampKey ooxExportStampKey
+		if c.exportCache != nil {
+			stampKey = ooxExportStampKey{
+				digest: pdfFastDigest32(stamp.Data),
+				wBits:  math.Float64bits(visible.W),
+				hBits:  math.Float64bits(visible.H),
+			}
+			if stamp.Clip != nil {
+				stampKey.hasClip = true
+				stampKey.cxBits = math.Float64bits(stamp.Clip.X)
+				stampKey.cyBits = math.Float64bits(stamp.Clip.Y)
+				stampKey.cwBits = math.Float64bits(stamp.Clip.W)
+				stampKey.chBits = math.Float64bits(stamp.Clip.H)
+			}
+			if cached, ok := c.exportCache.stamps[stampKey]; ok && len(cached) > 0 {
+				data = cached
+				format = "png"
+			}
 		}
-		data = pngBytes
-		format = "png"
+		if len(data) == 0 {
+			pngBytes, err := c.rasterizeStamp(stamp, visible)
+			if err != nil || len(pngBytes) == 0 {
+				return nil
+			}
+			data = pngBytes
+			format = "png"
+			if c.exportCache != nil {
+				c.exportCache.stamps[stampKey] = pngBytes
+			}
+		}
 	}
 	bounds := gfxgo.RectXYWH((visible.X-c.pageBox.X)*ooxPtPerMM, (visible.Y-c.pageBox.Y)*ooxPtPerMM, visible.W*ooxPtPerMM, visible.H*ooxPtPerMM)
 	c.order++
@@ -16224,21 +17303,10 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 	if math.Abs(rotDeg) < 0.05 {
 		rotDeg = 0
 	}
-	rawFam := "Microsoft YaHei"
-	bold := obj.Weight >= 600
-	italic := obj.Italic
-	if fd := c.renderer.fontDefinition(obj.Font); fd != nil {
-		if fd.FamilyName != "" {
-			rawFam = fd.FamilyName
-		} else if fd.FontName != "" {
-			rawFam = fd.FontName
-		}
-		bold = bold || fd.Bold
-		italic = italic || fd.Italic
-	}
-	family, famBold, famItalic := ooxNormalizeFontFamily(rawFam)
-	bold = bold || famBold
-	italic = italic || famItalic
+	fontInfo := c.resolveCollectorFont(obj.Font)
+	family := fontInfo.family
+	bold := obj.Weight >= 600 || fontInfo.bold
+	italic := obj.Italic || fontInfo.italic
 	style := c.resolveStyle(obj.pathStyle(), state.Defaults, linear)
 	clr := gfxgo.Black
 	hasFillClr := false
@@ -16258,27 +17326,11 @@ func (c *ooxPageCollector) collectTextObject(obj TextObject, state RenderState) 
 			}
 		}
 	}
-	var metrics FontMetrics
-	var glyphBoundsProvider FontGlyphBounds
-	if prepared, pErr := c.renderer.prepareFontNative(obj.Font); pErr == nil && prepared != nil {
-		metrics, _ = c.renderer.preparedMetricsLazy(prepared)
-		glyphBoundsProvider, _ = metrics.(FontGlyphBounds)
-	}
-	ascMM := sizeMM * 0.85
-	descMM := sizeMM * 0.22
-	upem := 0.0
-	if metrics != nil {
-		upem = float64(metrics.UnitsPerEm())
-		if upem > 0 {
-			mAsc, mDesc, _ := metrics.VerticalMetrics()
-			if mAsc > 0 {
-				ascMM = sizeMM * min(max(float64(mAsc)/upem, 0.70), 1.25)
-			}
-			if mDesc > 0 {
-				descMM = sizeMM * min(max(float64(mDesc)/upem, 0.15), 0.45)
-			}
-		}
-	}
+	metrics := fontInfo.metrics
+	glyphBoundsProvider := fontInfo.glyphBounds
+	upem := fontInfo.upem
+	ascMM := sizeMM * fontInfo.ascRatio
+	descMM := sizeMM * fontInfo.descRatio
 	var cgGIDByPos map[int]uint16
 	if len(obj.CGTransform) > 0 {
 		cgGIDByPos = make(map[int]uint16, len(obj.CGTransform)*2)
@@ -16706,32 +17758,185 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 	})
 }
 
-// extractImageBytes 从OFD图像对象零损直取PNG/JPEG字节或编码为无损PNG
+// resolveCollectorFont 解析并跨页缓存OFD字体的规范化族名、粗斜体样式、度量Interface与垂直度量比例
+// 入参: fontID OFD字体资源标识
+// 返回: ooxCollectorFontInfo 缓存的字体元信息
+func (c *ooxPageCollector) resolveCollectorFont(fontID string) ooxCollectorFontInfo {
+	if c.exportCache != nil {
+		if cached, ok := c.exportCache.fonts[fontID]; ok {
+			return cached
+		}
+	}
+	rawFam := "Microsoft YaHei"
+	bold := false
+	italic := false
+	if c.renderer != nil {
+		if fd := c.renderer.fontDefinition(fontID); fd != nil {
+			if fd.FamilyName != "" {
+				rawFam = fd.FamilyName
+			} else if fd.FontName != "" {
+				rawFam = fd.FontName
+			}
+			bold = fd.Bold
+			italic = fd.Italic
+		}
+	}
+	family, famBold, famItalic := ooxNormalizeFontFamily(rawFam)
+	info := ooxCollectorFontInfo{
+		family:    family,
+		bold:      bold || famBold,
+		italic:    italic || famItalic,
+		ascRatio:  0.85,
+		descRatio: 0.22,
+	}
+	if c.renderer != nil {
+		if prepared, pErr := c.renderer.prepareFontNative(fontID); pErr == nil && prepared != nil {
+			metrics, _ := c.renderer.preparedMetricsLazy(prepared)
+			info.metrics = metrics
+			info.glyphBounds, _ = metrics.(FontGlyphBounds)
+			if metrics != nil {
+				upem := float64(metrics.UnitsPerEm())
+				info.upem = upem
+				if upem > 0 {
+					mAsc, mDesc, _ := metrics.VerticalMetrics()
+					if mAsc > 0 {
+						info.ascRatio = min(max(float64(mAsc)/upem, 0.70), 1.25)
+					}
+					if mDesc > 0 {
+						info.descRatio = min(max(float64(mDesc)/upem, 0.15), 0.45)
+					}
+				}
+			}
+		}
+	}
+	if c.exportCache != nil {
+		c.exportCache.fonts[fontID] = info
+	}
+	return info
+}
+
+// resolveDirectImagePath 按主资源与高分辨率替换图优先级解析规范化包路径
+// 入参: obj 图像对象
+// 返回: string 主图像包路径, string 备选图像包路径
+func (c *ooxPageCollector) resolveDirectImagePath(obj ImageObject) (string, string) {
+	if c.renderer == nil || c.renderer.reader == nil {
+		return "", ""
+	}
+	primary, fallback := obj.ResourceID, obj.Substitution
+	if obj.Substitution != "" && !sameResourceID(obj.Substitution, obj.ResourceID) && (c.renderer.printing || c.renderer.dpi >= 300) {
+		primary, fallback = obj.Substitution, obj.ResourceID
+	}
+	var primaryPath, fallbackPath string
+	if resolved, ok := c.renderer.reader.resolveResPathScoped(c.renderer.pageResources, primary); ok {
+		primaryPath = cleanPackagePath(c.renderer.reader.ResPath(resolved))
+	}
+	if fallback != "" && !sameResourceID(fallback, primary) {
+		if resolved, ok := c.renderer.reader.resolveResPathScoped(c.renderer.pageResources, fallback); ok {
+			fallbackPath = cleanPackagePath(c.renderer.reader.ResPath(resolved))
+		}
+	}
+	return primaryPath, fallbackPath
+}
+
+// extractImageBytes 从OFD图像对象零解码直透无改写PNG/JPEG字节或按会话缓存编码为无损PNG
 // 入参: obj 图像对象
 // 返回: []byte 图像字节, string 格式名, bool 是否成功
 func (c *ooxPageCollector) extractImageBytes(obj ImageObject) ([]byte, string, bool) {
-	img, _, _, err := c.renderer.imageObjectWithEffects(obj, obj.Alpha)
-	if err != nil || img == nil {
-		return nil, "", false
-	}
-	if encoded, ok := img.(*EncodedImage); ok && encoded.inner != nil && !encoded.inner.NeedsColorTransform() && (obj.Alpha == nil || *obj.Alpha >= 255) && obj.ImageMask == "" {
-		raw := encoded.Bytes()
-		if baseimage.IsPNG(raw) {
-			return raw, "png", true
-		}
-		if baseimage.IsJPEG(raw) {
-			return raw, "jpeg", true
-		}
-	}
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var buf bytes.Buffer
-	if err := encodePDFPNGContext(ctx, &buf, img, pdfImageOpaque(img), 1); err != nil {
+	effAlpha := uint8(255)
+	if obj.Alpha != nil {
+		effAlpha = uint8(clampColor(*obj.Alpha))
+	}
+	transparentStamp := c.renderer != nil && c.renderer.renderingStamp && c.renderer.compatibility.TransparentStampBackground
+	primaryPath, fallbackPath := c.resolveDirectImagePath(obj)
+	var maskPath string
+	if obj.ImageMask != "" && c.renderer != nil && c.renderer.reader != nil {
+		if resolved, ok := c.renderer.reader.resolveResPathScoped(c.renderer.pageResources, obj.ImageMask); ok {
+			maskPath = cleanPackagePath(c.renderer.reader.ResPath(resolved))
+		}
+	}
+	cacheKey := ooxExportImageKey{
+		resPath:          primaryPath,
+		maskPath:         maskPath,
+		alpha:            effAlpha,
+		transparentStamp: transparentStamp,
+	}
+	if c.exportCache != nil && primaryPath != "" {
+		if cached, ok := c.exportCache.images[cacheKey]; ok {
+			return cached.data, cached.format, cached.ok
+		}
+	}
+	if effAlpha == 255 && obj.ImageMask == "" && !transparentStamp && c.renderer != nil && c.renderer.reader != nil {
+		tryDirect := func(resPath string) ([]byte, string, bool) {
+			if resPath == "" {
+				return nil, "", false
+			}
+			raw, rErr := c.renderer.reader.readFileViewContext(ctx, resPath)
+			if rErr != nil || len(raw) == 0 {
+				return nil, "", false
+			}
+			if !baseimage.IsPNG(raw) && !baseimage.IsJPEG(raw) {
+				return nil, "", false
+			}
+			img, imgFmt, dErr := baseimage.DecodeContext(ctx, raw)
+			if dErr != nil || img == nil {
+				return nil, "", false
+			}
+			enc, ok := img.(*baseimage.EncodedImage)
+			if !ok || enc == nil || enc.NeedsColorTransform() {
+				return nil, "", false
+			}
+			if imgFmt != "png" && imgFmt != "jpeg" {
+				return nil, "", false
+			}
+			return enc.Bytes(), imgFmt, true
+		}
+		if raw, format, ok := tryDirect(primaryPath); ok {
+			if c.exportCache != nil && primaryPath != "" {
+				c.exportCache.images[cacheKey] = ooxExportImageEntry{data: raw, format: format, ok: true}
+			}
+			return raw, format, true
+		}
+		if fallbackPath != "" {
+			if raw, format, ok := tryDirect(fallbackPath); ok {
+				if c.exportCache != nil && primaryPath != "" {
+					c.exportCache.images[cacheKey] = ooxExportImageEntry{data: raw, format: format, ok: true}
+				}
+				return raw, format, true
+			}
+		}
+	}
+	img, _, _, err := c.renderer.imageObjectWithEffects(obj, obj.Alpha)
+	if err != nil || img == nil {
 		return nil, "", false
 	}
-	return buf.Bytes(), "png", true
+	if encoded, ok := img.(*EncodedImage); ok && encoded.inner != nil && !encoded.inner.NeedsColorTransform() && effAlpha == 255 && obj.ImageMask == "" && !transparentStamp {
+		raw := encoded.Bytes()
+		if baseimage.IsPNG(raw) {
+			if c.exportCache != nil && primaryPath != "" {
+				c.exportCache.images[cacheKey] = ooxExportImageEntry{data: raw, format: "png", ok: true}
+			}
+			return raw, "png", true
+		}
+		if baseimage.IsJPEG(raw) {
+			if c.exportCache != nil && primaryPath != "" {
+				c.exportCache.images[cacheKey] = ooxExportImageEntry{data: raw, format: "jpeg", ok: true}
+			}
+			return raw, "jpeg", true
+		}
+	}
+	var buf bytes.Buffer
+	if err := encodePDFPNGInspectContext(ctx, &buf, img, pdfInspectImage(img), 1, 3, false); err != nil {
+		return nil, "", false
+	}
+	out := buf.Bytes()
+	if c.exportCache != nil && primaryPath != "" {
+		c.exportCache.images[cacheKey] = ooxExportImageEntry{data: out, format: "png", ok: true}
+	}
+	return out, "png", true
 }
 
 // ooxWriteOptions 组装OOXML写出选项，自动附带文档属性与可选Agile AES-256加密配置
@@ -16812,6 +18017,7 @@ func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocu
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	tablesByPage := ooxCollectPageTables(ctx, r.reader)
+	exportCache := newOOXExportSessionCache()
 	pres := ooxgo.NewPresentation()
 	pres.Properties = ooxDocProperties(r)
 	slideW := max(pages[0].Box.W*ooxPtPerMM, 72.0)
@@ -16825,10 +18031,11 @@ func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocu
 		if rErr != nil {
 			return fmt.Errorf("failed to read page %d: %w", i+1, rErr)
 		}
-		ep, eErr := ooxExtractPage(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)])
+		ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
 		if eErr != nil {
 			return fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
 		}
+		ep.page = nil
 		ooxDetectGridTables(ep)
 		slide := pres.AddSlide()
 		slide.Name = fmt.Sprintf("Slide %d", i+1)
@@ -16837,8 +18044,9 @@ func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocu
 			return err
 		}
 	}
+	exportCache = nil
 	writeOpts := append(r.ooxWriteOptions(pres.Properties), options...)
-	_, err := pres.WriteTo(writer, writeOpts...)
+	_, err := pres.WriteToContext(ctx, writer, writeOpts...)
 	return err
 }
 
@@ -16879,7 +18087,9 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 	invoiceGenerated := false
 	if r.reader != nil && r.reader.HasInvoiceCandidates() {
 		if invReport, invErr := r.reader.InvoicesContext(ctx); invErr == nil && len(invReport.Invoices) > 0 {
-			ooxWriteInvoiceSheet(wb, invReport.Invoices)
+			if err := ooxWriteInvoiceSheet(wb, invReport.Invoices); err != nil {
+				return err
+			}
 			invoiceGenerated = true
 		} else if xpsContextError(ctx, invErr) {
 			return invErr
@@ -16890,10 +18100,11 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 			return err
 		}
 		writeOpts := append(r.ooxWriteOptions(wb.Properties), options...)
-		_, err := wb.WriteTo(writer, writeOpts...)
+		_, err := wb.WriteToContext(ctx, writer, writeOpts...)
 		return err
 	}
 	tablesByPage := ooxCollectPageTables(ctx, r.reader)
+	exportCache := newOOXExportSessionCache()
 	extracted := make([]*ooxExtractedPage, 0, len(pages))
 	for i, page := range pages {
 		if err := ctx.Err(); err != nil {
@@ -16904,16 +18115,18 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 			return fmt.Errorf("failed to read page %d: %w", i+1, rErr)
 		}
 		pageTables := tablesByPage[editorResourceID(content.ID)]
-		ep, eErr := ooxExtractPage(ctx, r, content, page.Box, pageTables)
+		ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, pageTables, exportCache)
 		if eErr != nil {
 			return fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
 		}
+		ep.page = nil
 		ooxDetectGridTables(ep)
 		extracted = append(extracted, ep)
 		if err := r.exportProgress(i+1, len(pages)); err != nil {
 			return err
 		}
 	}
+	exportCache = nil
 	ooxDetectContinuedTables(extracted)
 	rawPageLines := make([][]ooxVisualLine, len(extracted))
 	for i, ep := range extracted {
@@ -16974,6 +18187,8 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 			lines = append(lines, ln)
 		}
 		if len(ep.tables) == 0 && len(lines) == 0 && len(ep.images) == 0 && len(wb.Sheets) > 0 {
+			extracted[i] = nil
+			rawPageLines[i] = nil
 			continue
 		}
 		var blocks []ooxXLSXBlock
@@ -17017,16 +18232,26 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 					if bi == 0 {
 						skipHdr = blk.table.repeatedHeaderRows
 					}
-					activeRow = ooxWriteTableToSheet(activeSheet, blk.table, activeRow, skipHdr, &activeAnchors)
+					var writeErr error
+					activeRow, writeErr = ooxWriteTableToSheet(activeSheet, blk.table, activeRow, skipHdr, &activeAnchors)
+					if writeErr != nil {
+						return writeErr
+					}
 				} else {
 					if activeRow > 0 {
 						activeRow++
 					}
-					activeRow = ooxWriteLinesToSheet(activeSheet, blk.lines, activeRow, ep.width, len(activeSheet.ColWidths), &activeAnchors)
+					var writeErr error
+					activeRow, writeErr = ooxWriteLinesToSheet(activeSheet, blk.lines, activeRow, ep.width, len(activeSheet.ColWidths), &activeAnchors)
+					if writeErr != nil {
+						return writeErr
+					}
 				}
 			}
 			ooxWriteImagesToSheet(activeSheet, ep, activeRow, activeMinX, activeAnchors[prevAnchorLen:])
 			finalizeSheetSetup(activeSheet, ep, activeHeaderRow, activeHeaderCount)
+			extracted[i] = nil
+			rawPageLines[i] = nil
 			continue
 		}
 		sh := wb.AddSheet(fmt.Sprintf("第%d页", i+1))
@@ -17069,9 +18294,17 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 						headerCount = 1
 					}
 				}
-				row = ooxWriteTableToSheet(sh, blk.table, row, 0, &anchors)
+				var writeErr error
+				row, writeErr = ooxWriteTableToSheet(sh, blk.table, row, 0, &anchors)
+				if writeErr != nil {
+					return writeErr
+				}
 			} else {
-				row = ooxWriteLinesToSheet(sh, blk.lines, row, ep.width, hintCols, &anchors)
+				var writeErr error
+				row, writeErr = ooxWriteLinesToSheet(sh, blk.lines, row, ep.width, hintCols, &anchors)
+				if writeErr != nil {
+					return writeErr
+				}
 			}
 		}
 		ooxWriteImagesToSheet(sh, ep, row, minX, anchors)
@@ -17082,9 +18315,13 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 		activeMinX = minX
 		activeHeaderRow = headerRow
 		activeHeaderCount = headerCount
+		extracted[i] = nil
+		rawPageLines[i] = nil
 	}
+	extracted = nil
+	rawPageLines = nil
 	writeOpts := append(r.ooxWriteOptions(wb.Properties), options...)
-	_, err := wb.WriteTo(writer, writeOpts...)
+	_, err := wb.WriteToContext(ctx, writer, writeOpts...)
 	return err
 }
 
@@ -17121,6 +18358,7 @@ func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocu
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	tablesByPage := ooxCollectPageTables(ctx, r.reader)
+	exportCache := newOOXExportSessionCache()
 	extracted := make([]*ooxExtractedPage, 0, len(pages))
 	for i, page := range pages {
 		if err := ctx.Err(); err != nil {
@@ -17130,16 +18368,20 @@ func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocu
 		if rErr != nil {
 			return fmt.Errorf("failed to read page %d: %w", i+1, rErr)
 		}
-		ep, eErr := ooxExtractPage(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)])
+		ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
 		if eErr != nil {
 			return fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
 		}
 		ooxDetectGridTables(ep)
+		if len(ep.paths) < 3 || len(ep.texts) == 0 {
+			ep.page = nil
+		}
 		extracted = append(extracted, ep)
 		if err := r.exportProgress(i+1, len(pages)); err != nil {
 			return err
 		}
 	}
+	exportCache = nil
 	ooxDetectContinuedTables(extracted)
 	outlineLevels := make(map[string]int)
 	if r.reader != nil {
@@ -17151,7 +18393,8 @@ func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocu
 	doc := ooxgo.NewWordDocument()
 	doc.Properties = ooxDocProperties(r)
 	ooxBuildDOCXSection(ctx, doc, extracted, bodySize, outlineLevels)
+	extracted = nil
 	writeOpts := append(r.ooxWriteOptions(doc.Properties), options...)
-	_, err := doc.WriteTo(writer, writeOpts...)
+	_, err := doc.WriteToContext(ctx, writer, writeOpts...)
 	return err
 }

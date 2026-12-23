@@ -586,38 +586,6 @@ func customTagsResourceSafeTracked(ctx context.Context, reader *Reader, index in
 	return true, tagFiles, ctx.Err()
 }
 
-// apply 隔离其他文档及版本的共享文件，提交字体修改和路径引用
-// 入参: ctx 取消上下文, changes 按原文件路径保存的修改
-// 返回: error 引用扫描或XML修改错误
-func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byte) error {
-	view := *s.reader
-	if s.index != view.documentIndex {
-		view.selectedVersion = nil
-	}
-	view.documentIndex = s.index
-	view.documentRoot, view.versionInfo = "", nil
-	parts, err := view.versionChanges(ctx, changes)
-	if err != nil {
-		return err
-	}
-	next := *s.reader
-	next.files = maps.Clone(next.files)
-	if next.files == nil {
-		next.files = make(map[string][]byte)
-	}
-	for name, data := range parts {
-		next.files[next.resolvePackagePath(name)] = data
-	}
-	if err := next.initRootContext(ctx); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	*s.reader = next
-	return nil
-}
-
 // fontCleanupDirectory 检查SFNT表目录或字体集合索引，不读取字形数据
 // 入参: input 文件流, size 文件长度
 // 返回: bool 是否具有有效目录, error 读取错误
@@ -678,6 +646,49 @@ func fontCleanupDirectory(input io.Reader, size uint64) (bool, error) {
 	return true, nil
 }
 
+// isNonFontCleanupExt 判断扩展名是否属于明显的XML或媒体非字体文件，免去无效开流探头
+// 入参: name 包内路径
+// 返回: bool 是否可跳过字体头探测
+func isNonFontCleanupExt(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".xml", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".jp2", ".j2k", ".jb2", ".jbig2", ".jxr", ".wdp", ".hdp", ".jxl", ".webp", ".icc", ".icm", ".esl", ".pdf", ".svg", ".txt", ".json":
+		return true
+	}
+	return false
+}
+
+// apply 隔离其他文档及版本的共享文件，提交字体修改和路径引用
+// 入参: ctx 取消Context, changes 按原文件路径保存的修改
+// 返回: error 引用扫描或XML修改错误
+func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byte) error {
+	view := *s.reader
+	if s.index != view.documentIndex {
+		view.selectedVersion = nil
+	}
+	view.documentIndex = s.index
+	view.documentRoot, view.versionInfo = "", nil
+	parts, err := view.versionChanges(ctx, changes)
+	if err != nil {
+		return err
+	}
+	next := *s.reader
+	next.files = maps.Clone(next.files)
+	if next.files == nil {
+		next.files = make(map[string][]byte)
+	}
+	for name, data := range parts {
+		next.files[next.resolvePackagePath(name)] = data
+	}
+	if err := next.initRootContext(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	*s.reader = next
+	return nil
+}
+
 // compactPackageFonts 清理无引用字体，补齐多文档及历史版本的字体裁剪，不修改编辑器快照
 // 入参: ctx 取消上下文, parts 输出修改, removed 待删除条目, generated 本次编码的页面引用
 // 返回: error 读取、结构或取消错误
@@ -720,7 +731,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 	if resources == nil {
 		resources = reader.runtime
 	}
-	view := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
+	view := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), deleted: maps.Clone(reader.currentDeleted()), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
 	if view.files == nil {
 		view.files = make(map[string][]byte)
 	}
@@ -731,11 +742,8 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 			}
 		}
 		if view.fastZip != nil && view.zip == nil {
-			if err := view.materializeStdZip(ctx, true); err != nil {
-				return err
-			}
-		}
-		if view.zip != nil {
+			view.markPackageFilesDeleted(removed)
+		} else if view.zip != nil {
 			pruneReaderZip(view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
 		}
 		if src := view.encryptedSource(); src != nil {
@@ -866,50 +874,6 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 	return nil
 }
 
-// isNonFontCleanupExt 判断扩展名是否属于明显的XML或媒体非字体文件，免去无效开流探头
-// 入参: name 包内路径
-// 返回: bool 是否可跳过字体头探测
-func isNonFontCleanupExt(name string) bool {
-	switch strings.ToLower(path.Ext(name)) {
-	case ".xml", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".jp2", ".j2k", ".jb2", ".jbig2", ".jxr", ".wdp", ".hdp", ".jxl", ".webp", ".icc", ".icm", ".esl", ".pdf", ".svg", ".txt", ".json":
-		return true
-	}
-	return false
-}
-
-// fontCleanupCandidate 检查字体目录与文件范围，按扩展名跳过明显非字体后仅将可识别字体交给引用清理流程
-// 入参: ctx 取消上下文, name 包内文件路径
-// 返回: bool 是否为候选字体, error 读取或取消错误
-func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, error) {
-	if isNonFontCleanupExt(name) {
-		return false, ctx.Err()
-	}
-	input, err := r.openFile(name)
-	if err != nil {
-		return false, err
-	}
-	defer input.Close()
-	var size uint64
-	actual := r.resolvePackagePath(name)
-	if data, ok := r.files[actual]; ok {
-		size = uint64(len(data))
-	} else if entrySize, ok := r.archiveUncompressedSize(actual); ok {
-		size = entrySize
-	} else if src := r.encryptedSource(); src != nil {
-		if entrySize, ok := src.size(actual); ok {
-			size = entrySize
-		}
-	}
-	candidate, err := fontCleanupDirectory(imageInput{ReadCloser: input, ctx: ctx}, size)
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		err = nil
-	}
-	if canceled := ctx.Err(); canceled != nil {
-		return false, canceled
-	}
-	return candidate, err
-}
-
 // subsetPackageFonts 按文档作用域收集用字，复用引用缓存并跳过已裁剪收敛及受签章保护字体
 // 入参: ctx 取消上下文, view 独立输出快照, parts 前序输出改动, removed 待删除条目, generated 本次编码的页面引用, protectedFiles 受签章保护的文件路径, compressedFonts 压缩阶段已裁剪收敛的字体哈希
 // 返回: error 读取、裁剪或取消错误
@@ -1026,4 +990,37 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 		return err
 	}
 	return ctx.Err()
+}
+
+// fontCleanupCandidate 检查字体目录与文件范围，按扩展名跳过明显非字体后仅将可识别字体交给引用清理流程
+// 入参: ctx 取消Context, name 包内文件路径
+// 返回: bool 是否为候选字体, error 读取或取消错误
+func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, error) {
+	if isNonFontCleanupExt(name) {
+		return false, ctx.Err()
+	}
+	input, err := r.openFile(name)
+	if err != nil {
+		return false, err
+	}
+	defer input.Close()
+	var size uint64
+	actual := r.resolvePackagePath(name)
+	if data, ok := r.files[actual]; ok {
+		size = uint64(len(data))
+	} else if entrySize, ok := r.archiveUncompressedSize(actual); ok {
+		size = entrySize
+	} else if src := r.encryptedSource(); src != nil {
+		if entrySize, ok := src.size(actual); ok {
+			size = entrySize
+		}
+	}
+	candidate, err := fontCleanupDirectory(imageInput{ReadCloser: input, ctx: ctx}, size)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		err = nil
+	}
+	if canceled := ctx.Err(); canceled != nil {
+		return false, canceled
+	}
+	return candidate, err
 }

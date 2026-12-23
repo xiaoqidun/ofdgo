@@ -21,7 +21,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -148,7 +147,7 @@ func invoiceRemapBindings(before, after Invoice, bindings []InvoiceBinding) ([]I
 			if binding.Item < 0 || binding.Item >= len(before.Items) || binding.Item >= len(after.Items) {
 				return nil, fmt.Errorf("bound invoice item no longer exists")
 			}
-			if len(before.Items) != len(after.Items) && !reflect.DeepEqual(before.Items[binding.Item], after.Items[binding.Item]) {
+			if len(before.Items) != len(after.Items) && !invoiceItemEqual(before.Items[binding.Item], after.Items[binding.Item]) {
 				return nil, fmt.Errorf("bound invoice item identity changed")
 			}
 			oldFacts, newFacts, prefix = before.Items[binding.Item].Fields, after.Items[binding.Item].Fields, "items.fields."
@@ -177,7 +176,7 @@ func invoiceRemapBindings(before, after Invoice, bindings []InvoiceBinding) ([]I
 			}
 		}
 		if oldCount != 1 || count != 1 || fact.Source.NodePath == "" || newFacts[match].Source.NodePath != fact.Source.NodePath {
-			if reflect.DeepEqual(oldFacts, newFacts) {
+			if invoiceFactsEqual(oldFacts, newFacts) {
 				continue
 			}
 			return nil, fmt.Errorf("bound invoice fact identity is missing or ambiguous")
@@ -676,6 +675,91 @@ func (r *Reader) CheckInvoiceAppearance(ctx context.Context, source InvoiceSourc
 		}
 	}
 	return issues, nil
+}
+
+// invoiceBindings 读取入口和摘要匹配的关联，拒绝重复记录及损坏引用
+// 入参: ctx 取消Context, source 来源, digest 来源摘要, targets 是否解析图元引用
+// 返回: []invoiceBindingEntry 关联记录, error 读取或结构错误
+func (r *Reader) invoiceBindings(ctx context.Context, source InvoiceSource, digest string, targets bool) ([]invoiceBindingEntry, error) {
+	structures, err := r.StructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := r.docContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	pages := signaturePageNumbers(doc)
+	var entries []invoiceBindingEntry
+	seen := make(map[int]bool)
+	for i, structure := range structures {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if structure.TypeID != invoiceTagType || structure.Namespace != invoiceNamespace {
+			continue
+		}
+		if structure.Error != "" || structure.Root == nil {
+			return nil, fmt.Errorf("invalid invoice appearance metadata")
+		}
+		root := structure.Root
+		if root.Name != "Invoice" || root.Namespace != invoiceNamespace {
+			return nil, fmt.Errorf("invalid invoice appearance root")
+		}
+		var record invoiceBindingRecord
+		if err := json.Unmarshal([]byte(root.Text), &record); err != nil {
+			return nil, fmt.Errorf("invalid invoice appearance selector: %w", err)
+		}
+		if record.Kind != source.Kind || record.ID != source.ID || record.NodePath != source.NodePath {
+			continue
+		}
+		if record.Digest != digest {
+			continue
+		}
+		if record.Invoice < 0 || seen[record.Invoice] {
+			return nil, fmt.Errorf("duplicate or invalid invoice appearance record")
+		}
+		seen[record.Invoice] = true
+		entry := invoiceBindingEntry{index: i, record: record}
+		if !targets {
+			entries = append(entries, entry)
+			continue
+		}
+		for _, field := range root.Children {
+			if field.Namespace != invoiceNamespace || field.Name != "Field" || len(field.Children) != 1 {
+				return nil, fmt.Errorf("invalid invoice appearance field")
+			}
+			binding := InvoiceBinding{Item: -1}
+			for _, attr := range field.Attributes {
+				if attr.Namespace != "" {
+					return nil, fmt.Errorf("invalid invoice appearance attribute")
+				}
+				switch attr.Name {
+				case "Name":
+					binding.Field = attr.Value
+				case "Item":
+					binding.Item, err = strconv.Atoi(attr.Value)
+					if err != nil {
+						return nil, err
+					}
+				default:
+					return nil, fmt.Errorf("unknown invoice appearance attribute")
+				}
+			}
+			ref := field.Children[0]
+			if ref.Name != "ObjectRef" || ref.Namespace != invoiceNamespace || len(ref.References) != 1 || len(ref.References[0].ObjectIDs) != 1 {
+				return nil, fmt.Errorf("invalid invoice appearance reference")
+			}
+			page, _ := resourceValue(pages, ref.References[0].PageID)
+			if page == 0 {
+				return nil, fmt.Errorf("invoice appearance page not found")
+			}
+			binding.PageIndex, binding.ObjectID = page-1, ref.References[0].ObjectIDs[0]
+			entry.bindings = append(entry.bindings, binding)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
 }
 
 // GenerateInvoicePages 为已有发票生成信息页并保存字段关联，失败时整体回滚
@@ -1489,91 +1573,6 @@ func (e *Editor) reindexInvoiceBindings(ctx context.Context, structures []Struct
 		}
 	}
 	return ctx.Err()
-}
-
-// invoiceBindings 读取入口和摘要匹配的关联，拒绝重复记录及损坏引用
-// 入参: ctx 取消上下文, source 来源, digest 来源摘要, targets 是否解析图元引用
-// 返回: []invoiceBindingEntry 关联记录, error 读取或结构错误
-func (r *Reader) invoiceBindings(ctx context.Context, source InvoiceSource, digest string, targets bool) ([]invoiceBindingEntry, error) {
-	structures, err := r.StructureContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	doc, err := r.docContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	pages := signaturePageNumbers(doc)
-	var entries []invoiceBindingEntry
-	seen := make(map[int]bool)
-	for i, structure := range structures {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if structure.TypeID != invoiceTagType || structure.Namespace != invoiceNamespace {
-			continue
-		}
-		if structure.Error != "" || structure.Root == nil {
-			return nil, fmt.Errorf("invalid invoice appearance metadata")
-		}
-		root := structure.Root
-		if root.Name != "Invoice" || root.Namespace != invoiceNamespace {
-			return nil, fmt.Errorf("invalid invoice appearance root")
-		}
-		var record invoiceBindingRecord
-		if err := json.Unmarshal([]byte(root.Text), &record); err != nil {
-			return nil, fmt.Errorf("invalid invoice appearance selector: %w", err)
-		}
-		if record.Kind != source.Kind || record.ID != source.ID || record.NodePath != source.NodePath {
-			continue
-		}
-		if record.Digest != digest {
-			continue
-		}
-		if record.Invoice < 0 || seen[record.Invoice] {
-			return nil, fmt.Errorf("duplicate or invalid invoice appearance record")
-		}
-		seen[record.Invoice] = true
-		entry := invoiceBindingEntry{index: i, record: record}
-		if !targets {
-			entries = append(entries, entry)
-			continue
-		}
-		for _, field := range root.Children {
-			if field.Namespace != invoiceNamespace || field.Name != "Field" || len(field.Children) != 1 {
-				return nil, fmt.Errorf("invalid invoice appearance field")
-			}
-			binding := InvoiceBinding{Item: -1}
-			for _, attr := range field.Attributes {
-				if attr.Namespace != "" {
-					return nil, fmt.Errorf("invalid invoice appearance attribute")
-				}
-				switch attr.Name {
-				case "Name":
-					binding.Field = attr.Value
-				case "Item":
-					binding.Item, err = strconv.Atoi(attr.Value)
-					if err != nil {
-						return nil, err
-					}
-				default:
-					return nil, fmt.Errorf("unknown invoice appearance attribute")
-				}
-			}
-			ref := field.Children[0]
-			if ref.Name != "ObjectRef" || ref.Namespace != invoiceNamespace || len(ref.References) != 1 || len(ref.References[0].ObjectIDs) != 1 {
-				return nil, fmt.Errorf("invalid invoice appearance reference")
-			}
-			page, _ := resourceValue(pages, ref.References[0].PageID)
-			if page == 0 {
-				return nil, fmt.Errorf("invoice appearance page not found")
-			}
-			binding.PageIndex, binding.ObjectID = page-1, ref.References[0].ObjectIDs[0]
-			entry.bindings = append(entry.bindings, binding)
-		}
-		entries = append(entries, entry)
-	}
-	return entries, nil
 }
 
 // invoiceOwnedPages 计算编辑快照中指定页面的语义摘要，忽略XML序列化差异

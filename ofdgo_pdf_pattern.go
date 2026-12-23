@@ -194,6 +194,60 @@ func pdfPatternRectanglePath(box pdfgo.Rectangle) pdfgo.Path {
 	}
 }
 
+// translatePatternTileObject 克隆并平移重叠平铺单元中的对象，同步平移直接页面相对底纹变换
+// 入参: object 单元图形对象, dx 横向位移, dy 纵向位移
+// 返回: GraphicObject 独立平移后的对象, error 几何或底纹变换解析错误
+func translatePatternTileObject(object GraphicObject, dx, dy float64) (GraphicObject, error) {
+	copied := cloneEditorData(object)
+	translated, err := transformEditorObject(copied, dx, dy, 1)
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	if dx == 0 && dy == 0 {
+		return translated, nil
+	}
+	translateColor := func(color *FillColor) error {
+		if color == nil || color.Pattern == nil || color.Pattern.RelativeTo != "Page" {
+			return nil
+		}
+		if color.Pattern.CTM == "" {
+			color.Pattern.CTM = pdfNumbers(1, 0, 0, 1, dx, dy)
+			return nil
+		}
+		values := parseFloats(color.Pattern.CTM)
+		if len(values) != 6 {
+			return fmt.Errorf("invalid pattern CTM %q", color.Pattern.CTM)
+		}
+		values[4] += dx
+		values[5] += dy
+		color.Pattern.CTM = pdfMatrixNumbers(values...)
+		return nil
+	}
+	switch translated.Type {
+	case "PathObject", "Path":
+		if err := translateColor(translated.PathObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := translateColor((*FillColor)(translated.PathObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "TextObject", "Text":
+		if err := translateColor(translated.TextObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := translateColor((*FillColor)(translated.TextObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "ImageObject":
+		if translated.ImageObject.Border != nil {
+			if err := translateColor((*FillColor)(translated.ImageObject.Border.BorderColor)); err != nil {
+				return GraphicObject{}, err
+			}
+		}
+	}
+	return translated, nil
+}
+
 // tilingPattern 有界复用矢量图案，返回可独立编辑的对象副本
 // 入参: source 平铺图案, base 无色图案基色
 // 返回: *Pattern OFD图案, error 转换或取消错误
@@ -421,12 +475,13 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 		}
 		folded = cropped
 	}
+	stats := pdfInspectImage(folded)
 	var encoded bytes.Buffer
-	if err := encodePDFPNGLevelContext(p.ctx, &encoded, folded, pdfImageOpaque(folded), max(1, p.imageWorkers), p.pngCompressionLevel()); err != nil {
+	if err := encodePDFPNGInspectContext(p.ctx, &encoded, folded, stats, max(1, p.imageWorkers), p.pngCompressionLevel(), p.fastPreview); err != nil {
 		return false, err
 	}
 	var id string
-	if !pdfImageIsBinary(folded) {
+	if !stats.binary {
 		raw := encoded.Bytes()
 		checksum := sha256.Sum256(raw)
 		id, err = p.editor.addOwnedPreparedImageContext(p.ctx, raw, folded.Bounds().Size(), "png", checksum)
@@ -492,60 +547,6 @@ func (p *pdfImporter) densePatternPageBounds(source *pdfgo.TilingPattern, box pd
 		}
 	}
 	return box, nil
-}
-
-// translatePatternTileObject 克隆并平移重叠平铺单元中的对象，同步平移直接页面相对底纹变换
-// 入参: object 单元图形对象, dx 横向位移, dy 纵向位移
-// 返回: GraphicObject 独立平移后的对象, error 几何或底纹变换解析错误
-func translatePatternTileObject(object GraphicObject, dx, dy float64) (GraphicObject, error) {
-	copied := cloneEditorData(object)
-	translated, err := transformEditorObject(copied, dx, dy, 1)
-	if err != nil {
-		return GraphicObject{}, err
-	}
-	if dx == 0 && dy == 0 {
-		return translated, nil
-	}
-	translateColor := func(color *FillColor) error {
-		if color == nil || color.Pattern == nil || color.Pattern.RelativeTo != "Page" {
-			return nil
-		}
-		if color.Pattern.CTM == "" {
-			color.Pattern.CTM = pdfNumbers(1, 0, 0, 1, dx, dy)
-			return nil
-		}
-		values := parseFloats(color.Pattern.CTM)
-		if len(values) != 6 {
-			return fmt.Errorf("invalid pattern CTM %q", color.Pattern.CTM)
-		}
-		values[4] += dx
-		values[5] += dy
-		color.Pattern.CTM = pdfMatrixNumbers(values...)
-		return nil
-	}
-	switch translated.Type {
-	case "PathObject", "Path":
-		if err := translateColor(translated.PathObject.FillColor); err != nil {
-			return GraphicObject{}, err
-		}
-		if err := translateColor((*FillColor)(translated.PathObject.StrokeColor)); err != nil {
-			return GraphicObject{}, err
-		}
-	case "TextObject", "Text":
-		if err := translateColor(translated.TextObject.FillColor); err != nil {
-			return GraphicObject{}, err
-		}
-		if err := translateColor((*FillColor)(translated.TextObject.StrokeColor)); err != nil {
-			return GraphicObject{}, err
-		}
-	case "ImageObject":
-		if translated.ImageObject.Border != nil {
-			if err := translateColor((*FillColor)(translated.ImageObject.Border.BorderColor)); err != nil {
-				return GraphicObject{}, err
-			}
-		}
-	}
-	return translated, nil
 }
 
 // buildTilingPattern 保留PDF图案单元与页面坐标之间的仿射关系

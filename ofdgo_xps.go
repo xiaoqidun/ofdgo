@@ -18,10 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/url"
 	"path"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +82,19 @@ type xpsDeferredStreamLink struct {
 	clips    *Clips
 }
 
+// xpsImageCacheKey 以值类型复合键索引XPS图像部件与可选ICC配置部件，消除字符串拼接堆分配
+type xpsImageCacheKey struct {
+	imagePart   string
+	profilePart string
+}
+
+// xpsProfileCacheKey 按基准部件、ICC配置URI与色彩空间模型缓存已注册的颜色空间ID
+type xpsProfileCacheKey struct {
+	basePart   string
+	profileURI string
+	model      string
+}
+
 // xpsImporter 保存单次XPS或OpenXPS导入会话的源、编辑器、缓存与统计状态
 type xpsImporter struct {
 	runtime            *Runtime
@@ -91,6 +102,7 @@ type xpsImporter struct {
 	inputReader        *xpsImportInput
 	reader             *xpsgo.Reader
 	source             xpsgo.SceneSource
+	colorResolver      *xpsgo.ColorResolver
 	editor             *Editor
 	renderer           *Renderer
 	fontResources      FontResourceBackend
@@ -118,9 +130,10 @@ type xpsImporter struct {
 	compression        CompressionOptions
 	fonts              map[string]*xpsImportedFont
 	fontByHash         map[[32]byte]*xpsImportedFont
-	images             map[string]string
+	images             map[xpsImageCacheKey]string
 	imageByHash        map[[32]byte]string
 	colorSpaces        map[[32]byte]string
+	iccProfileCS       map[xpsProfileCacheKey]string
 	report             ImportReport
 	warningMu          sync.Mutex
 	warningSeen        map[Diagnostic]bool
@@ -415,9 +428,10 @@ func newXPSSelectedImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		compression:     options.Compression,
 		fonts:           make(map[string]*xpsImportedFont),
 		fontByHash:      make(map[[32]byte]*xpsImportedFont),
-		images:          make(map[string]string),
+		images:          make(map[xpsImageCacheKey]string),
 		imageByHash:     make(map[[32]byte]string),
 		colorSpaces:     make(map[[32]byte]string),
+		iccProfileCS:    make(map[xpsProfileCacheKey]string),
 		warningSeen:     make(map[Diagnostic]bool),
 		report:          ImportReport{InputFormat: xpsFormatString(source.Format()), Documents: 1},
 	}
@@ -595,9 +609,10 @@ func newXPSDocumentImporter(ctx context.Context, reader *xpsgo.Reader, source xp
 		compression:     options.Compression,
 		fonts:           make(map[string]*xpsImportedFont),
 		fontByHash:      make(map[[32]byte]*xpsImportedFont),
-		images:          make(map[string]string),
+		images:          make(map[xpsImageCacheKey]string),
 		imageByHash:     make(map[[32]byte]string),
 		colorSpaces:     make(map[[32]byte]string),
+		iccProfileCS:    make(map[xpsProfileCacheKey]string),
 		warningSeen:     make(map[Diagnostic]bool),
 		report:          ImportReport{InputFormat: xpsFormatString(source.Format()), Documents: 1},
 	}
@@ -733,19 +748,16 @@ func xpsContextError(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil)
 }
 
-// rollbackActiveSubPage 在取消或超时时恢复子文档单页转换前的页面、报告与告警状态
-// 入参: subImp 子文档导入器, pageIdx 零基页码, savedPage 原页面快照, savedHeaderDone 原页头完成标志, savedReport 原报告快照, savedWarnings 原告警去重集合
-func rollbackActiveSubPage(subImp *xpsImporter, pageIdx int, savedPage PageContent, savedHeaderDone bool, savedReport ImportReport, savedWarnings map[Diagnostic]bool) {
+// rollbackActiveSubPage 在取消或超时时恢复子文档单页转换前的页面、报告与告警状态，截断尾部告警免全量拷贝
+// 入参: subImp 子文档导入器, pageIdx 零基页码, savedPage 原页面快照, savedHeaderDone 原页头完成标志, savedReport 原报告统计快照, savedWarnLen 原告警条数
+func rollbackActiveSubPage(subImp *xpsImporter, pageIdx int, savedPage PageContent, savedHeaderDone bool, savedReport ImportReport, savedWarnLen int) {
 	subImp.editor.pages[pageIdx] = savedPage
 	subImp.editor.previewPages = nil
 	subImp.editor.precollectedFontValid = false
 	if pageIdx < len(subImp.pageHeadersDone) {
 		subImp.pageHeadersDone[pageIdx] = savedHeaderDone
 	}
-	subImp.warningMu.Lock()
-	subImp.report = savedReport
-	subImp.warningSeen = savedWarnings
-	subImp.warningMu.Unlock()
+	subImp.rollbackReportWarnings(savedReport, savedWarnLen)
 }
 
 // xpsRectToBox 根据对象边界生成标准化Box，过滤非法或退化值
@@ -850,6 +862,39 @@ func pruneXPSOutlineNodes(nodes []*xpsOutlineNode) []*xpsOutlineNode {
 	return kept
 }
 
+// cleanXPSPartPath 将XPS包内部件路径规范化为以斜杠开头的清理路径
+// 入参: part 原始部件路径
+// 返回: string 规范化路径
+func cleanXPSPartPath(part string) string {
+	cleaned := path.Clean(part)
+	if cleaned == "." || cleaned == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(cleaned, "/") {
+		return "/" + cleaned
+	}
+	return cleaned
+}
+
+// resolveXPSPartURI 将相对或绝对XPS包内路径按基准部件规范化为绝对部件路径
+// 入参: basePart 基准部件路径, rawPath 目标部件路径
+// 返回: string 规范化包内绝对路径, bool 是否可确定解析
+func resolveXPSPartURI(basePart, rawPath string) (string, bool) {
+	if rawPath == "" {
+		if basePart == "" {
+			return "", false
+		}
+		return cleanXPSPartPath(basePart), true
+	}
+	if strings.HasPrefix(rawPath, "/") {
+		return cleanXPSPartPath(rawPath), true
+	}
+	if basePart == "" {
+		return "", false
+	}
+	return cleanXPSPartPath(path.Join(path.Dir(cleanXPSPartPath(basePart)), rawPath)), true
+}
+
 // setContext 更新底层随机读取所使用的取消Context
 // 入参: ctx 新取消Context
 func (r *xpsImportInput) setContext(ctx context.Context) {
@@ -898,6 +943,23 @@ func (p *xpsImporter) pageDocIndex(localPage int) int {
 		return p.sourceDocs[localPage]
 	}
 	return p.docIndex
+}
+
+// rollbackReportWarnings 按已提交告警长度O(新增告警数)原地回滚报告计数与告警去重表，消除逐页O(P×W)克隆
+// 入参: savedReport 已提交的统计字段快照, savedWarnLen 已提交的告警条数
+func (p *xpsImporter) rollbackReportWarnings(savedReport ImportReport, savedWarnLen int) {
+	p.warningMu.Lock()
+	if savedWarnLen < len(p.report.Warnings) {
+		for _, w := range p.report.Warnings[savedWarnLen:] {
+			delete(p.warningSeen, w)
+		}
+		clear(p.report.Warnings[savedWarnLen:])
+		savedReport.Warnings = p.report.Warnings[:savedWarnLen]
+	} else {
+		savedReport.Warnings = p.report.Warnings
+	}
+	p.report = savedReport
+	p.warningMu.Unlock()
 }
 
 // addWarning 去重记录XPS导入诊断告警
@@ -1224,39 +1286,6 @@ func (p *xpsImporter) applyDocumentOutline(ctx context.Context, docIdx int, base
 	return nil
 }
 
-// cleanXPSPartPath 将XPS包内部件路径规范化为以斜杠开头的清理路径
-// 入参: part 原始部件路径
-// 返回: string 规范化路径
-func cleanXPSPartPath(part string) string {
-	cleaned := path.Clean(part)
-	if cleaned == "." || cleaned == "" {
-		return "/"
-	}
-	if !strings.HasPrefix(cleaned, "/") {
-		return "/" + cleaned
-	}
-	return cleaned
-}
-
-// resolveXPSPartURI 将相对或绝对XPS包内路径按基准部件规范化为绝对部件路径
-// 入参: basePart 基准部件路径, rawPath 目标部件路径
-// 返回: string 规范化包内绝对路径, bool 是否可确定解析
-func resolveXPSPartURI(basePart, rawPath string) (string, bool) {
-	if rawPath == "" {
-		if basePart == "" {
-			return "", false
-		}
-		return cleanXPSPartPath(basePart), true
-	}
-	if strings.HasPrefix(rawPath, "/") {
-		return cleanXPSPartPath(rawPath), true
-	}
-	if basePart == "" {
-		return "", false
-	}
-	return cleanXPSPartPath(path.Join(path.Dir(cleanXPSPartPath(basePart)), rawPath)), true
-}
-
 // resolveLinkAction 将XPS内部或外部NavigateURI解析为OFD动作列表，对常见外部URI与无锚点包内路径走O(1)直查快路
 // 入参: ctx 取消Context, basePart 源部件URI, uri 目标URI
 // 返回: []Action OFD动作列表
@@ -1503,8 +1532,7 @@ func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) erro
 	}
 	imp.warningMu.Lock()
 	committedReport := imp.report
-	committedReport.Warnings = slices.Clone(imp.report.Warnings)
-	committedWarnings := maps.Clone(imp.warningSeen)
+	committedWarnLen := len(imp.report.Warnings)
 	imp.warningMu.Unlock()
 	progress := editorProgress(x.options.OnProgress).withContext(runCtx)
 	total := x.progressTotal()
@@ -1513,8 +1541,7 @@ func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) erro
 		x.ready[localPage] = true
 		imp.warningMu.Lock()
 		committedReport = imp.report
-		committedReport.Warnings = slices.Clone(imp.report.Warnings)
-		committedWarnings = maps.Clone(imp.warningSeen)
+		committedWarnLen = len(imp.report.Warnings)
 		imp.warningMu.Unlock()
 		return progress.report("convert", imp.report.Pages, total)
 	})
@@ -1532,10 +1559,7 @@ func (x *xpsImport) convertPendingPages(ctx context.Context, pending []int) erro
 			}
 			imp.editor.previewPages = nil
 			imp.editor.precollectedFontValid = false
-			imp.warningMu.Lock()
-			imp.report = committedReport
-			imp.warningSeen = committedWarnings
-			imp.warningMu.Unlock()
+			imp.rollbackReportWarnings(committedReport, committedWarnLen)
 		} else {
 			x.err = err
 		}
@@ -1609,8 +1633,7 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 	savedHeaderDone := index < len(imp.pageHeadersDone) && imp.pageHeadersDone[index]
 	imp.warningMu.Lock()
 	savedReport := imp.report
-	savedReport.Warnings = slices.Clone(imp.report.Warnings)
-	savedWarnings := maps.Clone(imp.warningSeen)
+	savedWarnLen := len(imp.report.Warnings)
 	imp.warningMu.Unlock()
 	defer func() {
 		if err == nil {
@@ -1625,10 +1648,7 @@ func (x *xpsImport) ConvertPage(ctx context.Context, index int) (err error) {
 			if index < len(imp.pageHeadersDone) {
 				imp.pageHeadersDone[index] = savedHeaderDone
 			}
-			imp.warningMu.Lock()
-			imp.report = savedReport
-			imp.warningSeen = savedWarnings
-			imp.warningMu.Unlock()
+			imp.rollbackReportWarnings(savedReport, savedWarnLen)
 			x.ready[index] = false
 			return
 		}
@@ -2042,12 +2062,11 @@ func (x *xpsImport) stepRemainingDocuments(ctx context.Context) (bool, error) {
 		savedHeaderDone := pageIdx < len(subImp.pageHeadersDone) && subImp.pageHeadersDone[pageIdx]
 		subImp.warningMu.Lock()
 		savedReport := subImp.report
-		savedReport.Warnings = slices.Clone(subImp.report.Warnings)
-		savedWarnings := maps.Clone(subImp.warningSeen)
+		savedWarnLen := len(subImp.report.Warnings)
 		subImp.warningMu.Unlock()
 		if err := subImp.convertReaderPage(runCtx, pageIdx); err != nil {
 			if xpsContextError(ctx, err) {
-				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedHeaderDone, savedReport, savedWarnings)
+				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedHeaderDone, savedReport, savedWarnLen)
 				return false, err
 			}
 			docNum := x.activeSubDocIdx + 1
@@ -2059,7 +2078,7 @@ func (x *xpsImport) stepRemainingDocuments(ctx context.Context) (bool, error) {
 		subImp.report.Pages++
 		if err := progress.report("convert", imp.report.Pages+subImp.report.Pages, totalPages); err != nil {
 			if xpsContextError(ctx, err) {
-				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedHeaderDone, savedReport, savedWarnings)
+				rollbackActiveSubPage(subImp, pageIdx, savedPage, savedHeaderDone, savedReport, savedWarnLen)
 				return false, err
 			}
 			x.closeActiveSubDocument()

@@ -35,31 +35,36 @@ import (
 
 // ZIP容器签名、标志位与结构常量
 const (
-	zipSigLFH         uint32 = 0x04034b50
-	zipSigCD          uint32 = 0x02014b50
-	zipSigZIP64EOCD   uint32 = 0x06064b50
-	zipSigZIP64Loc    uint32 = 0x07064b50
-	zipEOCDMinLen            = 22
-	zipEOCDMaxComment        = 65535
-	zip64LocLen              = 20
-	zip64EOCDMin             = 56
-	zipCDHeaderLen           = 46
-	zipLFHHeaderLen          = 30
-	zipCreatorFAT     uint16 = 0
-	zipCreatorUnix    uint16 = 3
-	zipCreatorNTFS    uint16 = 11
-	zipCreatorVFAT    uint16 = 14
-	zipCreatorMacOS   uint16 = 19
-	zipExtraIDZIP64   uint16 = 0x0001
-	zipUint16Max             = (1 << 16) - 1
-	zipUint32Max             = (1 << 32) - 1
-	zipMaxCDReadSize         = 256 << 20
+	zipSigLFH                  uint32 = 0x04034b50
+	zipSigCD                   uint32 = 0x02014b50
+	zipSigZIP64EOCD            uint32 = 0x06064b50
+	zipSigZIP64Loc             uint32 = 0x07064b50
+	zipEOCDMinLen                     = 22
+	zipEOCDMaxComment                 = 65535
+	zip64LocLen                       = 20
+	zip64EOCDMin                      = 56
+	zipCDHeaderLen                    = 46
+	zipLFHHeaderLen                   = 30
+	zipCreatorFAT              uint16 = 0
+	zipCreatorUnix             uint16 = 3
+	zipCreatorNTFS             uint16 = 11
+	zipCreatorVFAT             uint16 = 14
+	zipCreatorMacOS            uint16 = 19
+	zipExtraIDZIP64            uint16 = 0x0001
+	zipUint16Max                      = (1 << 16) - 1
+	zipUint32Max                      = (1 << 32) - 1
+	zipMaxCDReadSize                  = 256 << 20
+	fastZipDataOffsetChunkBits        = 10
+	fastZipDataOffsetChunkSize        = 1 << fastZipDataOffsetChunkBits
+	fastZipDataOffsetChunkMask        = fastZipDataOffsetChunkSize - 1
+	fastZipProbeChunkSize             = 64 << 10
 )
 
 // fastZipEntry 描述单个无GC指针的只读ZIP文件索引项
 type fastZipEntry struct {
 	nameOff    uint32
 	nameLen    uint32
+	cdOff      uint32
 	method     uint16
 	flags      uint16
 	crc32      uint32
@@ -69,27 +74,32 @@ type fastZipEntry struct {
 	hash       uint64
 }
 
+// fastZipDataOffsetChunk 保存固定大小分块的惰性LFH数据体起始偏移缓存
+type fastZipDataOffsetChunk [fastZipDataOffsetChunkSize]atomic.Int64
+
 // fastZipReader 是遵循PKWARE APPNOTE 6.3.x的零GC指针只读惰性ZIP索引器
 type fastZipReader struct {
-	r           io.ReaderAt
-	size        int64
-	baseOffset  int64
-	comment     string
-	seed        maphash.Seed
-	nameArena   string
-	entries     []fastZipEntry
-	dataOffsets []atomic.Int64
-	slots       []uint32
-	slotMask    uint32
-	lowerOnce   sync.Once
-	lowerArena  string
-	lowerSlots  []uint32
-	lowerMask   uint32
-	lowerOffs   []uint32
-	lowerLens   []uint32
-	stdOnce     sync.Once
-	stdZip      *zip.Reader
-	stdErr      error
+	r                io.ReaderAt
+	size             int64
+	baseOffset       int64
+	cdStart          int64
+	cdSize           int64
+	comment          string
+	seed             maphash.Seed
+	nameArena        string
+	entries          []fastZipEntry
+	dataOffsetChunks []atomic.Pointer[fastZipDataOffsetChunk]
+	slots            []uint32
+	slotMask         uint32
+	lowerOnce        sync.Once
+	lowerArena       string
+	lowerSlots       []uint32
+	lowerMask        uint32
+	lowerOffs        []uint32
+	lowerLens        []uint32
+	stdOnce          sync.Once
+	stdZip           *zip.Reader
+	stdErr           error
 }
 
 // fastZipChecksumReader 包装条目流并在读到EOF时严格验证长度与CRC32，关闭时归还池化Flate解压器
@@ -112,7 +122,119 @@ type fastZipDirectoryEnd struct {
 	zip64      bool
 }
 
+// fastZipFormatProbe 记录轻量Central Directory尾扫探测出的文档容器特征
+type fastZipFormatProbe struct {
+	hasOFD     bool
+	hasWordXML bool
+	hasXLXML   bool
+	hasPPTXML  bool
+}
+
+// probeZipFormatContext 通过流式分块扫描ZIP Central Directory探测OFD与Office格式，不物化标准zip.Reader
+// 入参: ctx 取消Context, r 随机读取源, size 归档字节数, ignorePathCase 是否忽略路径大小写
+// 返回: fastZipFormatProbe 容器格式特征, error 读取、取消或非ZIP格式错误
+func probeZipFormatContext(ctx context.Context, r io.ReaderAt, size int64, ignorePathCase bool) (fastZipFormatProbe, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return fastZipFormatProbe{}, err
+		}
+	}
+	if r == nil || size < zipEOCDMinLen {
+		return fastZipFormatProbe{}, zip.ErrFormat
+	}
+	dirEnd, dirEndOff, err := readFastZipDirectoryEnd(r, size)
+	if err != nil {
+		return fastZipFormatProbe{}, err
+	}
+	_, cdStart, ok := resolveFastZipCDStart(size, dirEnd, dirEndOff)
+	if !ok || dirEnd.dirSize > zipMaxCDReadSize {
+		return fastZipFormatProbe{}, zip.ErrFormat
+	}
+	var probe fastZipFormatProbe
+	if dirEnd.dirSize == 0 {
+		return probe, nil
+	}
+	chunkLen := int(min(dirEnd.dirSize, int64(fastZipProbeChunkSize)))
+	buf := make([]byte, chunkLen)
+	var cleanScratch []byte
+	cdEnd := cdStart + dirEnd.dirSize
+	fileOff := cdStart
+	bufOff := int64(-1)
+	bufValid := 0
+	recordCount := uint64(0)
+	ensureBytes := func(need int) ([]byte, error) {
+		if bufOff >= 0 && fileOff >= bufOff && fileOff+int64(need) <= bufOff+int64(bufValid) {
+			rel := int(fileOff - bufOff)
+			return buf[rel : rel+need], nil
+		}
+		rem := cdEnd - fileOff
+		if int64(need) > rem {
+			return nil, zip.ErrFormat
+		}
+		readLen := int(min(rem, int64(max(chunkLen, need))))
+		if readLen > len(buf) {
+			buf = make([]byte, readLen)
+		}
+		if _, rErr := readFullAt(r, buf[:readLen], fileOff); rErr != nil {
+			return nil, rErr
+		}
+		bufOff = fileOff
+		bufValid = readLen
+		return buf[:need], nil
+	}
+	for fileOff < cdEnd {
+		if recordCount&4095 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return fastZipFormatProbe{}, err
+			}
+		}
+		hdr, err := ensureBytes(zipCDHeaderLen)
+		if err != nil {
+			return fastZipFormatProbe{}, err
+		}
+		if binary.LittleEndian.Uint32(hdr[0:4]) != zipSigCD {
+			return fastZipFormatProbe{}, zip.ErrFormat
+		}
+		creatorVer := binary.LittleEndian.Uint16(hdr[4:6])
+		nameLen := int(binary.LittleEndian.Uint16(hdr[28:30]))
+		extraLen := int(binary.LittleEndian.Uint16(hdr[30:32]))
+		commentLen := int(binary.LittleEndian.Uint16(hdr[32:34]))
+		extAttrs := binary.LittleEndian.Uint32(hdr[38:42])
+		entryTotal := int64(zipCDHeaderLen + nameLen + extraLen + commentLen)
+		if entryTotal > cdEnd-fileOff {
+			return fastZipFormatProbe{}, zip.ErrFormat
+		}
+		rec, err := ensureBytes(zipCDHeaderLen + nameLen)
+		if err != nil {
+			return fastZipFormatProbe{}, err
+		}
+		rawName := rec[zipCDHeaderLen : zipCDHeaderLen+nameLen]
+		fileOff += entryTotal
+		recordCount++
+		if isFastZipDirRecord(rawName, creatorVer, extAttrs) {
+			continue
+		}
+		var cleanName []byte
+		if isCleanValidPackagePathBytes(rawName) {
+			cleanName = rawName
+		} else {
+			cleanScratch = cleanPackagePathBytes(cleanScratch[:0], rawName)
+			if !validPackagePathBytes(cleanScratch) {
+				continue
+			}
+			cleanName = cleanScratch
+		}
+		if matchFastZipOFDEntry(cleanName, ignorePathCase) {
+			probe.hasOFD = true
+			return probe, nil
+		}
+		markFastZipOOXPart(&probe, rawName)
+	}
+	return probe, nil
+}
+
 // newFastZipReaderContext 按取消Context打开只读ZIP索引器并构建零指针索引表
+// 跳过目录条目并按实际文件数与路径总字节精准预分配，dataOffsets采用分块惰性分配
 // 入参: ctx 取消Context, r 随机读取源, size 归档字节数
 // 返回: *fastZipReader 只读ZIP索引器, error 解析、校验或取消错误
 func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*fastZipReader, error) {
@@ -128,24 +250,8 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 	if err != nil {
 		return nil, err
 	}
-	if dirEnd.dirOffset < 0 || dirEnd.dirSize < 0 || dirEnd.dirOffset > size || dirEnd.dirSize > size {
-		return nil, zip.ErrFormat
-	}
-	var baseOffset int64
-	if dirEnd.dirSize <= dirEndOff && dirEnd.dirOffset <= dirEndOff-dirEnd.dirSize {
-		baseOffset = dirEndOff - dirEnd.dirSize - dirEnd.dirOffset
-	}
-	var cdStart int64
-	if baseOffset <= size-dirEnd.dirOffset && dirEnd.dirOffset+baseOffset <= size-dirEnd.dirSize {
-		cdStart = dirEnd.dirOffset + baseOffset
-	} else {
-		baseOffset = 0
-		cdStart = dirEnd.dirOffset
-		if cdStart > size-dirEnd.dirSize {
-			return nil, zip.ErrFormat
-		}
-	}
-	if dirEnd.dirSize > zipMaxCDReadSize {
+	baseOffset, cdStart, ok := resolveFastZipCDStart(size, dirEnd, dirEndOff)
+	if !ok || dirEnd.dirSize > zipMaxCDReadSize {
 		return nil, zip.ErrFormat
 	}
 	cdBuf := make([]byte, int(dirEnd.dirSize))
@@ -159,18 +265,14 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 			return nil, err
 		}
 	}
-	maxPossible := len(cdBuf) / zipCDHeaderLen
-	estEntries := maxPossible
-	if dirEnd.dirRecords > 0 && dirEnd.dirRecords < uint64(estEntries) {
-		estEntries = int(dirEnd.dirRecords)
+	fileCount, nameBytes, ok := countFastZipFileEntries(cdBuf)
+	if !ok {
+		return nil, zip.ErrFormat
 	}
-	initCap := estEntries
 	seed := maphash.MakeSeed()
-	entries := make([]fastZipEntry, 0, initCap)
-	cdOffsets := make([]uint32, 0, initCap)
-	arenaEst := min(max(len(cdBuf)-estEntries*zipCDHeaderLen, 256), 16<<20)
-	arenaBuf := make([]byte, 0, arenaEst)
-	slotCap := fastZipNextPow2(max(initCap*2, 16))
+	entries := make([]fastZipEntry, 0, fileCount)
+	arenaBuf := make([]byte, 0, nameBytes)
+	slotCap := fastZipNextPow2(max(fileCount*2, 16))
 	slots := make([]uint32, slotCap)
 	slotMask := uint32(slotCap - 1)
 	var cleanScratch []byte
@@ -209,9 +311,9 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 		pos += entryTotal
 		recordCount++
 		if uncompSize == zipUint32Max || compSize == zipUint32Max || lfhOffset == int64(zipUint32Max) {
-			var ok bool
-			uncompSize, compSize, lfhOffset, ok = parseFastZip64Extra(extra, uncompSize, compSize, lfhOffset)
-			if !ok {
+			var z64OK bool
+			uncompSize, compSize, lfhOffset, z64OK = parseFastZip64Extra(extra, uncompSize, compSize, lfhOffset)
+			if !z64OK {
 				return nil, zip.ErrFormat
 			}
 		}
@@ -228,7 +330,7 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 			}
 			cleanName = cleanScratch
 		}
-		if len(cleanName) > math.MaxUint32-len(arenaBuf) {
+		if uint64(len(cleanName)) > uint64(math.MaxUint32)-uint64(len(arenaBuf)) {
 			return nil, zip.ErrFormat
 		}
 		h := maphash.Bytes(seed, cleanName)
@@ -243,7 +345,7 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 			}
 			prev := entries[cur-1]
 			if prev.hash == h && int(prev.nameLen) == len(cleanName) && bytes.Equal(arenaBuf[prev.nameOff:prev.nameOff+prev.nameLen], cleanName) {
-				prevPos := int(cdOffsets[cur-1])
+				prevPos := int(prev.cdOff)
 				prevNameLen := int(binary.LittleEndian.Uint16(cdBuf[prevPos+28 : prevPos+30]))
 				prevRaw := string(cdBuf[prevPos+zipCDHeaderLen : prevPos+zipCDHeaderLen+prevNameLen])
 				return nil, fmt.Errorf("ambiguous package paths: %q and %q", prevRaw, string(rawName))
@@ -256,6 +358,7 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 		entries = append(entries, fastZipEntry{
 			nameOff:    nameOff,
 			nameLen:    uint32(len(cleanName)),
+			cdOff:      cdPos,
 			method:     method,
 			flags:      flags,
 			crc32:      crc,
@@ -264,7 +367,6 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 			lfhOffset:  lfhOffset,
 			hash:       h,
 		})
-		cdOffsets = append(cdOffsets, cdPos)
 		slots[idx] = entryIdx + 1
 	}
 	if dirEnd.dirRecords != 0 && uint64(zipUint16Max) != dirEnd.dirRecords && !dirEnd.zip64 && recordCount&0xFFFF != dirEnd.dirRecords&0xFFFF {
@@ -277,296 +379,127 @@ func newFastZipReaderContext(ctx context.Context, r io.ReaderAt, size int64) (*f
 	if len(arenaBuf) > 0 {
 		nameArena = unsafe.String(unsafe.SliceData(arenaBuf), len(arenaBuf))
 	}
+	chunkCount := (len(entries) + fastZipDataOffsetChunkSize - 1) >> fastZipDataOffsetChunkBits
 	return &fastZipReader{
-		r:           r,
-		size:        size,
-		baseOffset:  baseOffset,
-		comment:     dirEnd.comment,
-		seed:        seed,
-		nameArena:   nameArena,
-		entries:     entries,
-		dataOffsets: make([]atomic.Int64, len(entries)),
-		slots:       slots,
-		slotMask:    slotMask,
+		r:                r,
+		size:             size,
+		baseOffset:       baseOffset,
+		cdStart:          cdStart,
+		cdSize:           dirEnd.dirSize,
+		comment:          dirEnd.comment,
+		seed:             seed,
+		nameArena:        nameArena,
+		entries:          entries,
+		dataOffsetChunks: make([]atomic.Pointer[fastZipDataOffsetChunk], chunkCount),
+		slots:            slots,
+		slotMask:         slotMask,
 	}, nil
 }
 
-// fileCount 返回归档内非目录文件条目总数
-// 返回: int 文件总数
-func (r *fastZipReader) fileCount() int {
-	if r == nil {
-		return 0
+// resolveFastZipCDStart 计算含可选前置自解压偏移的Central Directory真实起始偏移
+// 入参: size 归档总大小, dirEnd 目录尾元数据, dirEndOff 目录尾偏移
+// 返回: int64 前置基础偏移, int64 Central Directory起始偏移, bool 范围是否合法
+func resolveFastZipCDStart(size int64, dirEnd fastZipDirectoryEnd, dirEndOff int64) (int64, int64, bool) {
+	if dirEnd.dirOffset < 0 || dirEnd.dirSize < 0 || dirEnd.dirOffset > size || dirEnd.dirSize > size {
+		return 0, 0, false
 	}
-	return len(r.entries)
-}
-
-// entry 返回指定下标处的值类型条目元数据
-// 入参: idx 条目下标
-// 返回: fastZipEntry 条目元数据
-func (r *fastZipReader) entry(idx int) fastZipEntry {
-	return r.entries[idx]
-}
-
-// name 返回指定下标条目的规范化路径，直接切片只读nameArena零堆分配
-// 入参: idx 条目下标
-// 返回: string 规范化包内路径
-func (r *fastZipReader) name(idx int) string {
-	e := r.entries[idx]
-	return r.nameArena[e.nameOff : e.nameOff+e.nameLen]
-}
-
-// lookup 按精确规范化路径在开放地址哈希表中常数时间查找条目下标
-// 入参: clean 规范化包内路径
-// 返回: int 条目下标, bool 是否命中
-func (r *fastZipReader) lookup(clean string) (int, bool) {
-	if r == nil || len(r.entries) == 0 || len(clean) == 0 {
-		return -1, false
+	var baseOffset int64
+	if dirEnd.dirSize <= dirEndOff && dirEnd.dirOffset <= dirEndOff-dirEnd.dirSize {
+		baseOffset = dirEndOff - dirEnd.dirSize - dirEnd.dirOffset
 	}
-	h := maphash.String(r.seed, clean)
-	idx := uint32(h) & r.slotMask
-	for {
-		cur := r.slots[idx]
-		if cur == 0 {
-			return -1, false
+	if baseOffset <= size-dirEnd.dirOffset && dirEnd.dirOffset+baseOffset <= size-dirEnd.dirSize {
+		return baseOffset, dirEnd.dirOffset + baseOffset, true
+	}
+	if dirEnd.dirOffset > size-dirEnd.dirSize {
+		return 0, 0, false
+	}
+	return 0, dirEnd.dirOffset, true
+}
+
+// countFastZipFileEntries 预扫描Central Directory统计非目录条目数与名称字节总长，用于精准预分配
+// 入参: cdBuf 中央目录字节缓冲
+// 返回: int 非目录条目数, int 路径名称总字节数, bool 格式是否合法
+func countFastZipFileEntries(cdBuf []byte) (int, int, bool) {
+	pos := 0
+	fileCount := 0
+	nameBytes := 0
+	for pos < len(cdBuf) {
+		if len(cdBuf)-pos < zipCDHeaderLen {
+			return 0, 0, false
 		}
-		e := r.entries[cur-1]
-		if e.hash == h && int(e.nameLen) == len(clean) && r.nameArena[e.nameOff:e.nameOff+e.nameLen] == clean {
-			return int(cur - 1), true
+		if binary.LittleEndian.Uint32(cdBuf[pos:pos+4]) != zipSigCD {
+			return 0, 0, false
 		}
-		idx = (idx + 1) & r.slotMask
+		creatorVer := binary.LittleEndian.Uint16(cdBuf[pos+4 : pos+6])
+		nameLen := int(binary.LittleEndian.Uint16(cdBuf[pos+28 : pos+30]))
+		extraLen := int(binary.LittleEndian.Uint16(cdBuf[pos+30 : pos+32]))
+		commentLen := int(binary.LittleEndian.Uint16(cdBuf[pos+32 : pos+34]))
+		extAttrs := binary.LittleEndian.Uint32(cdBuf[pos+38 : pos+42])
+		entryTotal := zipCDHeaderLen + nameLen + extraLen + commentLen
+		if entryTotal > len(cdBuf)-pos {
+			return 0, 0, false
+		}
+		rawName := cdBuf[pos+zipCDHeaderLen : pos+zipCDHeaderLen+nameLen]
+		pos += entryTotal
+		if isFastZipDirRecord(rawName, creatorVer, extAttrs) {
+			continue
+		}
+		fileCount++
+		nameBytes += nameLen
 	}
+	return fileCount, nameBytes, true
 }
 
-// lookupLower 按小写路径惰性构建并查询忽略大小写索引，多条目冲突时返回ambiguous为真
-// 入参: lower 已转小写的规范化路径
-// 返回: int 唯一命中条目下标, bool 是否存在多个同名歧义, bool 是否命中
-func (r *fastZipReader) lookupLower(lower string) (int, bool, bool) {
-	if r == nil || len(r.entries) == 0 || len(lower) == 0 {
-		return -1, false, false
-	}
-	r.ensureLowerIndex()
-	h := maphash.String(r.seed, lower)
-	idx := uint32(h) & r.lowerMask
-	for {
-		cur := r.lowerSlots[idx]
-		if cur == 0 {
-			return -1, false, false
+// matchFastZipOFDEntry 零分配检查规范化条目路径是否为OFD根入口或加密入口
+// 入参: name 规范化路径字节, ignorePathCase 是否忽略大小写
+// 返回: bool 是否命中OFD入口
+func matchFastZipOFDEntry(name []byte, ignorePathCase bool) bool {
+	switch len(name) {
+	case 7:
+		if ignorePathCase {
+			return bytes.EqualFold(name, []byte("OFD.xml"))
 		}
-		entIdx := cur & 0x7FFFFFFF
-		isAmb := cur&0x80000000 != 0
-		off := r.lowerOffs[entIdx-1]
-		ln := r.lowerLens[entIdx-1]
-		if int(ln) == len(lower) && r.lowerArena[off:off+ln] == lower {
-			if isAmb {
-				return -1, true, true
-			}
-			return int(entIdx - 1), false, true
+		return string(name) == "OFD.xml"
+	case 15:
+		if ignorePathCase {
+			return bytes.EqualFold(name, []byte("Encryptions.xml"))
 		}
-		idx = (idx + 1) & r.lowerMask
-	}
-}
-
-// ensureLowerIndex 线程安全按需构建全包小写路径开放地址索引
-func (r *fastZipReader) ensureLowerIndex() {
-	r.lowerOnce.Do(func() {
-		n := len(r.entries)
-		if n == 0 {
-			return
-		}
-		slotCap := fastZipNextPow2(max(n*2, 16))
-		slots := make([]uint32, slotCap)
-		mask := uint32(slotCap - 1)
-		offs := make([]uint32, n)
-		lens := make([]uint32, n)
-		arena := make([]byte, 0, len(r.nameArena))
-		var lowerScratch []byte
-		for i := range n {
-			name := r.name(i)
-			lowerScratch = appendFastZipLowerString(lowerScratch[:0], name)
-			h := maphash.Bytes(r.seed, lowerScratch)
-			slotIdx := uint32(h) & mask
-			placed := false
-			for {
-				cur := slots[slotIdx]
-				if cur == 0 {
-					break
-				}
-				entIdx := cur & 0x7FFFFFFF
-				po := offs[entIdx-1]
-				pl := lens[entIdx-1]
-				if int(pl) == len(lowerScratch) && bytes.Equal(arena[po:po+pl], lowerScratch) {
-					slots[slotIdx] = cur | 0x80000000
-					placed = true
-					break
-				}
-				slotIdx = (slotIdx + 1) & mask
-			}
-			if !placed {
-				offs[i] = uint32(len(arena))
-				lens[i] = uint32(len(lowerScratch))
-				arena = append(arena, lowerScratch...)
-				slots[slotIdx] = uint32(i + 1)
-			}
-		}
-		if len(arena) > 0 {
-			r.lowerArena = unsafe.String(unsafe.SliceData(arena), len(arena))
-		}
-		r.lowerOffs = offs
-		r.lowerLens = lens
-		r.lowerSlots = slots
-		r.lowerMask = mask
-	})
-}
-
-// dataOffset 惰性读取30字节LFH本地文件头并并发安全缓存真实数据体起始偏移
-// 入参: idx 条目下标
-// 返回: int64 真实数据起始偏移, error 读取或格式错误
-func (r *fastZipReader) dataOffset(idx int) (int64, error) {
-	if r == nil || idx < 0 || idx >= len(r.entries) {
-		return 0, zip.ErrFormat
-	}
-	if cached := r.dataOffsets[idx].Load(); cached > 0 {
-		return cached - 1, nil
-	}
-	e := r.entries[idx]
-	if e.lfhOffset < 0 || r.baseOffset < 0 || e.lfhOffset > r.size-r.baseOffset {
-		return 0, zip.ErrFormat
-	}
-	lfhPos := e.lfhOffset + r.baseOffset
-	if lfhPos > r.size-zipLFHHeaderLen {
-		return 0, zip.ErrFormat
-	}
-	var hdr [zipLFHHeaderLen]byte
-	if _, err := readFullAt(r.r, hdr[:], lfhPos); err != nil {
-		return 0, err
-	}
-	if binary.LittleEndian.Uint32(hdr[0:4]) != zipSigLFH {
-		return 0, zip.ErrFormat
-	}
-	nameLen := int64(binary.LittleEndian.Uint16(hdr[26:28]))
-	extraLen := int64(binary.LittleEndian.Uint16(hdr[28:30]))
-	headerTail := nameLen + extraLen
-	if headerTail > r.size-lfhPos-zipLFHHeaderLen {
-		return 0, zip.ErrFormat
-	}
-	dataOff := lfhPos + zipLFHHeaderLen + headerTail
-	if uint64(r.size-dataOff) < e.compSize {
-		return 0, zip.ErrFormat
-	}
-	if dataOff < math.MaxInt64 {
-		r.dataOffsets[idx].Store(dataOff + 1)
-	}
-	return dataOff, nil
-}
-
-// openRaw 返回条目压缩数据体的零拷贝区间读取器
-// 入参: idx 条目下标
-// 返回: io.Reader 压缩数据流, error 读取或格式错误
-func (r *fastZipReader) openRaw(idx int) (io.Reader, error) {
-	off, err := r.dataOffset(idx)
-	if err != nil {
-		return nil, err
-	}
-	e := r.entries[idx]
-	return io.NewSectionReader(r.r, off, int64(e.compSize)), nil
-}
-
-// readCompressedAt 将指定条目指定偏移处的原始压缩数据读入目标缓冲，绕过SectionReader分配
-// 入参: idx 条目下标, dst 目标缓冲, relOff 条目内压缩数据偏移
-// 返回: int 读取字节数, error 读取错误
-func (r *fastZipReader) readCompressedAt(idx int, dst []byte, relOff int64) (int, error) {
-	off, err := r.dataOffset(idx)
-	if err != nil {
-		return 0, err
-	}
-	e := r.entries[idx]
-	compLen := int64(e.compSize)
-	if relOff < 0 || relOff >= compLen {
-		return 0, io.EOF
-	}
-	rem := compLen - relOff
-	if int64(len(dst)) > rem {
-		n, rerr := r.r.ReadAt(dst[:rem], off+relOff)
-		if rerr == nil {
-			rerr = io.EOF
-		}
-		return n, rerr
-	}
-	return r.r.ReadAt(dst, off+relOff)
-}
-
-// open 打开条目解压流并严格校验CRC32与长度，Store直通读取，Deflate复用gfxgo池化解压器
-// 入参: idx 条目下标
-// 返回: io.ReadCloser 解压流, error 打开或方法不支持错误
-func (r *fastZipReader) open(idx int) (io.ReadCloser, error) {
-	off, err := r.dataOffset(idx)
-	if err != nil {
-		return nil, err
-	}
-	e := r.entries[idx]
-	raw := io.NewSectionReader(r.r, off, int64(e.compSize))
-	switch e.method {
-	case zip.Store:
-		return &fastZipChecksumReader{src: raw, wantCRC: e.crc32, wantSize: e.uncompSize}, nil
-	case zip.Deflate:
-		fr := gfxgo.AcquireFlateReader(raw)
-		return &fastZipChecksumReader{src: fr, flate: fr, wantCRC: e.crc32, wantSize: e.uncompSize}, nil
+		return string(name) == "Encryptions.xml"
 	default:
-		return nil, zip.ErrAlgorithm
+		return false
 	}
 }
 
-// stdZipReader 并发安全按需惰性物化标准archive/zip.Reader，仅供编辑、签章与加密冷路径使用
-// 返回: *zip.Reader 标准ZIP阅读器, error 打开错误
-func (r *fastZipReader) stdZipReader() (*zip.Reader, error) {
-	if r == nil {
-		return nil, zip.ErrFormat
+// markFastZipOOXPart 零分配识别Office压缩包主部件目录前缀与.xml后缀
+// 入参: probe 格式特征接收器, rawName 原始条目路径字节
+func markFastZipOOXPart(probe *fastZipFormatProbe, rawName []byte) {
+	if probe.hasWordXML && probe.hasXLXML && probe.hasPPTXML {
+		return
 	}
-	r.stdOnce.Do(func() {
-		zr, err := zip.NewReader(r.r, r.size)
-		if err != nil {
-			r.stdErr = err
-			return
-		}
-		registerFastZipDecompressor(zr)
-		r.stdZip = zr
-	})
-	return r.stdZip, r.stdErr
-}
-
-// Read 读取解压数据并累加CRC32校验，EOF时核对解压长度与校验值
-// 入参: p 目标缓冲
-// 返回: int 读取字节数, error 读取或校验错误
-func (c *fastZipChecksumReader) Read(p []byte) (int, error) {
-	if c.closed {
-		return 0, io.EOF
+	start := 0
+	for start < len(rawName) && (rawName[start] == '/' || rawName[start] == '\\') {
+		start++
 	}
-	n, err := c.src.Read(p)
-	if n > 0 {
-		c.gotCRC = crc32.Update(c.gotCRC, crc32.IEEETable, p[:n])
-		c.gotSize += uint64(n)
+	name := rawName[start:]
+	n := len(name)
+	if n < 7 {
+		return
 	}
-	if err == io.EOF {
-		if c.gotSize != c.wantSize || c.gotCRC != c.wantCRC {
-			return n, zip.ErrChecksum
-		}
+	if name[n-4] != '.' || (name[n-3]|0x20) != 'x' || (name[n-2]|0x20) != 'm' || (name[n-1]|0x20) != 'l' {
+		return
 	}
-	return n, err
-}
-
-// Close 关闭解压流并将池化Flate解压器归还全局池
-// 返回: error 关闭错误
-func (c *fastZipChecksumReader) Close() error {
-	if c.closed {
-		return nil
+	c0 := name[0] | 0x20
+	if !probe.hasXLXML && c0 == 'x' && (name[1]|0x20) == 'l' && (name[2] == '/' || name[2] == '\\') {
+		probe.hasXLXML = true
+		return
 	}
-	c.closed = true
-	if c.flate != nil {
-		gfxgo.ReleaseFlateReader(c.flate)
-		c.flate = nil
+	if !probe.hasPPTXML && n >= 8 && c0 == 'p' && (name[1]|0x20) == 'p' && (name[2]|0x20) == 't' && (name[3] == '/' || name[3] == '\\') {
+		probe.hasPPTXML = true
+		return
 	}
-	c.src = nil
-	return nil
+	if !probe.hasWordXML && n >= 9 && c0 == 'w' && (name[1]|0x20) == 'o' && (name[2]|0x20) == 'r' && (name[3]|0x20) == 'd' && (name[4] == '/' || name[4] == '\\') {
+		probe.hasWordXML = true
+	}
 }
 
 // readFastZipDirectoryEnd 反向扫描EOCD并按需解析ZIP64 Locator与ZIP64 EOCD Record
@@ -922,4 +855,376 @@ func appendFastZipLowerString(dst []byte, s string) []byte {
 		dst = append(dst, c)
 	}
 	return dst
+}
+
+// hasOOXMainPart 判断轻量扫描结果是否包含指定Office格式的主XML部件
+// 入参: format Office格式标识
+// 返回: bool 是否包含对应主部件
+func (p fastZipFormatProbe) hasOOXMainPart(format string) bool {
+	switch format {
+	case FormatDOCX:
+		return p.hasWordXML
+	case FormatXLSX:
+		return p.hasXLXML
+	case FormatPPTX:
+		return p.hasPPTXML
+	default:
+		return false
+	}
+}
+
+// fileCount 返回归档内非目录文件条目总数
+// 返回: int 文件总数
+func (r *fastZipReader) fileCount() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.entries)
+}
+
+// entry 返回指定下标处的值类型条目元数据
+// 入参: idx 条目下标
+// 返回: fastZipEntry 条目元数据
+func (r *fastZipReader) entry(idx int) fastZipEntry {
+	return r.entries[idx]
+}
+
+// name 返回指定下标条目的规范化路径，直接切片只读nameArena零堆分配
+// 入参: idx 条目下标
+// 返回: string 规范化包内路径
+func (r *fastZipReader) name(idx int) string {
+	e := r.entries[idx]
+	return r.nameArena[e.nameOff : e.nameOff+e.nameLen]
+}
+
+// lookup 按精确规范化路径在开放地址哈希表中常数时间查找条目下标
+// 入参: clean 规范化包内路径
+// 返回: int 条目下标, bool 是否命中
+func (r *fastZipReader) lookup(clean string) (int, bool) {
+	if r == nil || len(r.entries) == 0 || len(clean) == 0 {
+		return -1, false
+	}
+	h := maphash.String(r.seed, clean)
+	idx := uint32(h) & r.slotMask
+	for {
+		cur := r.slots[idx]
+		if cur == 0 {
+			return -1, false
+		}
+		e := r.entries[cur-1]
+		if e.hash == h && int(e.nameLen) == len(clean) && r.nameArena[e.nameOff:e.nameOff+e.nameLen] == clean {
+			return int(cur - 1), true
+		}
+		idx = (idx + 1) & r.slotMask
+	}
+}
+
+// lookupLower 按小写路径惰性构建并查询忽略大小写索引，多条目冲突时返回ambiguous为真
+// 入参: lower 已转小写的规范化路径
+// 返回: int 唯一命中条目下标, bool 是否存在多个同名歧义, bool 是否命中
+func (r *fastZipReader) lookupLower(lower string) (int, bool, bool) {
+	if r == nil || len(r.entries) == 0 || len(lower) == 0 {
+		return -1, false, false
+	}
+	r.ensureLowerIndex()
+	h := maphash.String(r.seed, lower)
+	idx := uint32(h) & r.lowerMask
+	for {
+		cur := r.lowerSlots[idx]
+		if cur == 0 {
+			return -1, false, false
+		}
+		entIdx := cur & 0x7FFFFFFF
+		isAmb := cur&0x80000000 != 0
+		off := r.lowerOffs[entIdx-1]
+		ln := r.lowerLens[entIdx-1]
+		if int(ln) == len(lower) && r.lowerArena[off:off+ln] == lower {
+			if isAmb {
+				return -1, true, true
+			}
+			return int(entIdx - 1), false, true
+		}
+		idx = (idx + 1) & r.lowerMask
+	}
+}
+
+// ensureLowerIndex 线程安全按需构建全包小写路径开放地址索引
+func (r *fastZipReader) ensureLowerIndex() {
+	r.lowerOnce.Do(func() {
+		n := len(r.entries)
+		if n == 0 {
+			return
+		}
+		slotCap := fastZipNextPow2(max(n*2, 16))
+		slots := make([]uint32, slotCap)
+		mask := uint32(slotCap - 1)
+		offs := make([]uint32, n)
+		lens := make([]uint32, n)
+		arena := make([]byte, 0, len(r.nameArena))
+		var lowerScratch []byte
+		for i := range n {
+			name := r.name(i)
+			lowerScratch = appendFastZipLowerString(lowerScratch[:0], name)
+			h := maphash.Bytes(r.seed, lowerScratch)
+			slotIdx := uint32(h) & mask
+			placed := false
+			for {
+				cur := slots[slotIdx]
+				if cur == 0 {
+					break
+				}
+				entIdx := cur & 0x7FFFFFFF
+				po := offs[entIdx-1]
+				pl := lens[entIdx-1]
+				if int(pl) == len(lowerScratch) && bytes.Equal(arena[po:po+pl], lowerScratch) {
+					slots[slotIdx] = cur | 0x80000000
+					placed = true
+					break
+				}
+				slotIdx = (slotIdx + 1) & mask
+			}
+			if !placed {
+				offs[i] = uint32(len(arena))
+				lens[i] = uint32(len(lowerScratch))
+				arena = append(arena, lowerScratch...)
+				slots[slotIdx] = uint32(i + 1)
+			}
+		}
+		if len(arena) > 0 {
+			r.lowerArena = unsafe.String(unsafe.SliceData(arena), len(arena))
+		}
+		r.lowerOffs = offs
+		r.lowerLens = lens
+		r.lowerSlots = slots
+		r.lowerMask = mask
+	})
+}
+
+// dataOffset 惰性读取30字节LFH本地文件头并在分块惰性缓存中并发安全保存真实数据体起始偏移
+// 入参: idx 条目下标
+// 返回: int64 真实数据起始偏移, error 读取或格式错误
+func (r *fastZipReader) dataOffset(idx int) (int64, error) {
+	if r == nil || idx < 0 || idx >= len(r.entries) {
+		return 0, zip.ErrFormat
+	}
+	ci := idx >> fastZipDataOffsetChunkBits
+	co := idx & fastZipDataOffsetChunkMask
+	chunk := r.dataOffsetChunks[ci].Load()
+	if chunk != nil {
+		if cached := chunk[co].Load(); cached > 0 {
+			return cached - 1, nil
+		}
+	}
+	e := r.entries[idx]
+	if e.lfhOffset < 0 || r.baseOffset < 0 || e.lfhOffset > r.size-r.baseOffset {
+		return 0, zip.ErrFormat
+	}
+	lfhPos := e.lfhOffset + r.baseOffset
+	if lfhPos > r.size-zipLFHHeaderLen {
+		return 0, zip.ErrFormat
+	}
+	var hdr [zipLFHHeaderLen]byte
+	if _, err := readFullAt(r.r, hdr[:], lfhPos); err != nil {
+		return 0, err
+	}
+	if binary.LittleEndian.Uint32(hdr[0:4]) != zipSigLFH {
+		return 0, zip.ErrFormat
+	}
+	nameLen := int64(binary.LittleEndian.Uint16(hdr[26:28]))
+	extraLen := int64(binary.LittleEndian.Uint16(hdr[28:30]))
+	headerTail := nameLen + extraLen
+	if headerTail > r.size-lfhPos-zipLFHHeaderLen {
+		return 0, zip.ErrFormat
+	}
+	dataOff := lfhPos + zipLFHHeaderLen + headerTail
+	if uint64(r.size-dataOff) < e.compSize {
+		return 0, zip.ErrFormat
+	}
+	if dataOff < math.MaxInt64 {
+		if chunk == nil {
+			next := new(fastZipDataOffsetChunk)
+			if r.dataOffsetChunks[ci].CompareAndSwap(nil, next) {
+				chunk = next
+			} else {
+				chunk = r.dataOffsetChunks[ci].Load()
+			}
+		}
+		chunk[co].Store(dataOff + 1)
+	}
+	return dataOff, nil
+}
+
+// readFileHeader 按中央目录偏移惰性还原单个条目的标准zip.FileHeader，免去全量物化zip.Reader
+// 入参: idx 条目下标
+// 返回: zip.FileHeader 条目头元数据, error 读取或格式错误
+func (r *fastZipReader) readFileHeader(idx int) (zip.FileHeader, error) {
+	if r == nil || idx < 0 || idx >= len(r.entries) {
+		return zip.FileHeader{}, zip.ErrFormat
+	}
+	e := r.entries[idx]
+	pos := r.cdStart + int64(e.cdOff)
+	if pos < 0 || pos > r.size-zipCDHeaderLen {
+		return zip.FileHeader{}, zip.ErrFormat
+	}
+	var hdr [zipCDHeaderLen]byte
+	if _, err := readFullAt(r.r, hdr[:], pos); err != nil {
+		return zip.FileHeader{}, err
+	}
+	if binary.LittleEndian.Uint32(hdr[0:4]) != zipSigCD {
+		return zip.FileHeader{}, zip.ErrFormat
+	}
+	nameLen := int(binary.LittleEndian.Uint16(hdr[28:30]))
+	extraLen := int(binary.LittleEndian.Uint16(hdr[30:32]))
+	commentLen := int(binary.LittleEndian.Uint16(hdr[32:34]))
+	tailLen := nameLen + extraLen + commentLen
+	if int64(tailLen) > r.size-pos-zipCDHeaderLen {
+		return zip.FileHeader{}, zip.ErrFormat
+	}
+	var tail []byte
+	var stackBuf [256]byte
+	if tailLen <= len(stackBuf) {
+		tail = stackBuf[:tailLen]
+	} else {
+		tail = make([]byte, tailLen)
+	}
+	if tailLen > 0 {
+		if _, err := readFullAt(r.r, tail, pos+zipCDHeaderLen); err != nil {
+			return zip.FileHeader{}, err
+		}
+	}
+	var extraCopy []byte
+	if extraLen > 0 {
+		extraCopy = append([]byte(nil), tail[nameLen:nameLen+extraLen]...)
+	}
+	var comment string
+	if commentLen > 0 {
+		comment = string(tail[nameLen+extraLen : tailLen])
+	}
+	return zip.FileHeader{
+		Name:               string(tail[:nameLen]),
+		Comment:            comment,
+		CreatorVersion:     binary.LittleEndian.Uint16(hdr[4:6]),
+		ReaderVersion:      binary.LittleEndian.Uint16(hdr[6:8]),
+		Flags:              e.flags,
+		Method:             e.method,
+		ModifiedTime:       binary.LittleEndian.Uint16(hdr[12:14]),
+		ModifiedDate:       binary.LittleEndian.Uint16(hdr[14:16]),
+		CRC32:              e.crc32,
+		CompressedSize:     binary.LittleEndian.Uint32(hdr[20:24]),
+		UncompressedSize:   binary.LittleEndian.Uint32(hdr[24:28]),
+		CompressedSize64:   e.compSize,
+		UncompressedSize64: e.uncompSize,
+		Extra:              extraCopy,
+		ExternalAttrs:      binary.LittleEndian.Uint32(hdr[38:42]),
+	}, nil
+}
+
+// openRaw 返回条目压缩数据体的零拷贝区间读取器
+// 入参: idx 条目下标
+// 返回: io.Reader 压缩数据流, error 读取或格式错误
+func (r *fastZipReader) openRaw(idx int) (io.Reader, error) {
+	off, err := r.dataOffset(idx)
+	if err != nil {
+		return nil, err
+	}
+	e := r.entries[idx]
+	return io.NewSectionReader(r.r, off, int64(e.compSize)), nil
+}
+
+// readCompressedAt 将指定条目指定偏移处的原始压缩数据读入目标缓冲，绕过SectionReader分配
+// 入参: idx 条目下标, dst 目标缓冲, relOff 条目内压缩数据偏移
+// 返回: int 读取字节数, error 读取错误
+func (r *fastZipReader) readCompressedAt(idx int, dst []byte, relOff int64) (int, error) {
+	off, err := r.dataOffset(idx)
+	if err != nil {
+		return 0, err
+	}
+	e := r.entries[idx]
+	compLen := int64(e.compSize)
+	if relOff < 0 || relOff >= compLen {
+		return 0, io.EOF
+	}
+	rem := compLen - relOff
+	if int64(len(dst)) > rem {
+		n, rerr := r.r.ReadAt(dst[:rem], off+relOff)
+		if rerr == nil {
+			rerr = io.EOF
+		}
+		return n, rerr
+	}
+	return r.r.ReadAt(dst, off+relOff)
+}
+
+// open 打开条目解压流并严格校验CRC32与长度，Store直通读取，Deflate复用gfxgo池化解压器
+// 入参: idx 条目下标
+// 返回: io.ReadCloser 解压流, error 打开或方法不支持错误
+func (r *fastZipReader) open(idx int) (io.ReadCloser, error) {
+	off, err := r.dataOffset(idx)
+	if err != nil {
+		return nil, err
+	}
+	e := r.entries[idx]
+	raw := io.NewSectionReader(r.r, off, int64(e.compSize))
+	switch e.method {
+	case zip.Store:
+		return &fastZipChecksumReader{src: raw, wantCRC: e.crc32, wantSize: e.uncompSize}, nil
+	case zip.Deflate:
+		fr := gfxgo.AcquireFlateReader(raw)
+		return &fastZipChecksumReader{src: fr, flate: fr, wantCRC: e.crc32, wantSize: e.uncompSize}, nil
+	default:
+		return nil, zip.ErrAlgorithm
+	}
+}
+
+// stdZipReader 并发安全按需惰性物化标准archive/zip.Reader，仅供编辑、签章与加密冷路径使用
+// 返回: *zip.Reader 标准ZIP阅读器, error 打开错误
+func (r *fastZipReader) stdZipReader() (*zip.Reader, error) {
+	if r == nil {
+		return nil, zip.ErrFormat
+	}
+	r.stdOnce.Do(func() {
+		zr, err := zip.NewReader(r.r, r.size)
+		if err != nil {
+			r.stdErr = err
+			return
+		}
+		registerFastZipDecompressor(zr)
+		r.stdZip = zr
+	})
+	return r.stdZip, r.stdErr
+}
+
+// Read 读取解压数据并累加CRC32校验，EOF时核对解压长度与校验值
+// 入参: p 目标缓冲
+// 返回: int 读取字节数, error 读取或校验错误
+func (c *fastZipChecksumReader) Read(p []byte) (int, error) {
+	if c.closed {
+		return 0, io.EOF
+	}
+	n, err := c.src.Read(p)
+	if n > 0 {
+		c.gotCRC = crc32.Update(c.gotCRC, crc32.IEEETable, p[:n])
+		c.gotSize += uint64(n)
+	}
+	if err == io.EOF {
+		if c.gotSize != c.wantSize || c.gotCRC != c.wantCRC {
+			return n, zip.ErrChecksum
+		}
+	}
+	return n, err
+}
+
+// Close 关闭解压流并将池化Flate解压器归还全局池
+// 返回: error 关闭错误
+func (c *fastZipChecksumReader) Close() error {
+	if c.closed {
+		return nil
+	}
+	c.closed = true
+	if c.flate != nil {
+		gfxgo.ReleaseFlateReader(c.flate)
+		c.flate = nil
+	}
+	c.src = nil
+	return nil
 }

@@ -24,7 +24,6 @@ import (
 	"image/color"
 	"maps"
 	"math"
-	"reflect"
 	"slices"
 	"strconv"
 
@@ -50,7 +49,7 @@ func appendCompositeClip(node *editorCompositeNode, shape PathObject, matrix Mat
 		}
 	}
 	clip := Clip{Area: []ClipArea{{CTM: matrix.String(), Path: []PathObject{shape}}}}
-	if clips := *editorObjectClips(&node.object); clips != nil && slices.ContainsFunc(clips.Clip, func(previous Clip) bool { return reflect.DeepEqual(previous, clip) }) {
+	if clips := *editorObjectClips(&node.object); clips != nil && slices.ContainsFunc(clips.Clip, func(previous Clip) bool { return clipEqual(previous, clip) }) {
 		return nil
 	}
 	state := node.states[editorObjectID(node.object)]
@@ -777,73 +776,6 @@ func (e *Editor) CopyCompositeStyle(page int, path ObjectPath, indexes []int, so
 	})
 }
 
-// Shape 获取内部基本路径的页面几何，框体图形要求轴对齐，其他成员返回空类型
-// 返回: ShapeKind 图形类型, Box 几何范围，直线使用起点及有符号端点位移
-func (m CompositeMember) Shape() (ShapeKind, Box) {
-	if m.Object.Type != "PathObject" || !m.Capabilities.Transform {
-		return "", Box{}
-	}
-	kind, box := m.Object.PathObject.Shape()
-	if kind == "" {
-		return "", Box{}
-	}
-	parent, ok := m.shapeParent()
-	if !ok {
-		return "", Box{}
-	}
-	if kind.IsLine() {
-		return kind, transformLineBox(box, parent)
-	}
-	if !matrixAxisAligned(parent) {
-		return "", Box{}
-	}
-	return kind, parent.TransformBox(box)
-}
-
-// ShapeFrame 获取内部框体图形的局部范围及页面变换
-// 返回: ShapeKind 图形类型, Box 局部范围, Matrix 页面变换
-func (m CompositeMember) ShapeFrame() (ShapeKind, Box, Matrix) {
-	if m.Object.Type != "PathObject" || !m.Capabilities.Transform {
-		return "", Box{}, Matrix{}
-	}
-	kind, box, _ := m.Object.PathObject.ShapeFrame()
-	if !kind.IsFramed() {
-		return "", Box{}, Matrix{}
-	}
-	if _, ok := m.Matrix.Invert(); !ok {
-		return "", Box{}, Matrix{}
-	}
-	return kind, box, m.Matrix
-}
-
-// Style 获取内部成员的独立样式快照，文字和路径CTM只表达页面描边倍率
-// 可传入CopyStyle或CopyCompositeStyle，不作为几何复制快照
-// 返回: GraphicObject 有效样式来源
-func (m CompositeMember) Style() GraphicObject {
-	object := cloneEditorData(m.Object)
-	if len(m.pageScope) > 0 {
-		object.origin = &editorObjectOrigin{pageScope: m.pageScope}
-	}
-	if object.Type == "PathObject" {
-		object.PathObject.CTM = Matrix{a: m.StrokeScale, d: m.StrokeScale}.String()
-	} else if object.Type == "TextObject" {
-		object.TextObject.CTM = Matrix{a: m.StrokeScale, d: m.StrokeScale}.String()
-	}
-	return object
-}
-
-// siblings 获取同一原始容器内的直接绘制成员，不跨越资源和页块
-// 返回: []*editorCompositeNode 按绘制顺序排列的成员
-func (n *editorCompositeNode) siblings() []*editorCompositeNode {
-	var result []*editorCompositeNode
-	for _, member := range n.owner.children {
-		if member.span.parent == n.span.parent {
-			result = append(result, member)
-		}
-	}
-	return result
-}
-
 // copyCompositeNodes 复制成员原文并统一重映射标识，保持副本之间的引用
 // 入参: renderer 渲染器, nodes 快照, dx 页面横向位移, dy 页面纵向位移
 // 返回: []byte 副本XML, map[string]editorCompositeState 会话信息, error 错误信息
@@ -869,34 +801,6 @@ func (e *Editor) copyCompositeNodes(renderer *Renderer, nodes []*editorComposite
 		data = append(data, fragment...)
 	}
 	return data, states, nil
-}
-
-// update 合并成员属性变化，不重写原文中未修改的字段
-// 入参: object 修改后的对象
-// 返回: error 错误信息
-func (n *editorCompositeNode) update(object GraphicObject) error {
-	if err := validateEditorGeometry(object); err != nil {
-		return err
-	}
-	data, err := editorXMLObject(n.data, n.node, n.object, object)
-	if err != nil || bytes.Equal(data, n.data) {
-		return err
-	}
-	next, err := newEditorCompositeNode(data)
-	if err != nil {
-		return err
-	}
-	n.data, n.node, n.object, n.changed = data, next.node, next.object, true
-	return nil
-}
-
-// shapeParent 获取路径所在坐标到页面的变换，兼容旧式内联边界
-// 返回: Matrix 路径父坐标变换, bool 是否可逆
-func (m CompositeMember) shapeParent() (Matrix, bool) {
-	p := m.Object.PathObject
-	box, _ := ParseBox(p.Boundary)
-	inverse, ok := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(p.CTM)).Invert()
-	return m.Matrix.Multiply(inverse), ok
 }
 
 // reshapeCompositeObject 按页面几何修改单个内部路径，可选修改箭头类型
@@ -1151,7 +1055,7 @@ func (e *Editor) copyObjectsToComposite(page int, path ObjectPath, objects []Gra
 				}
 			}
 			state := object.compositeState()
-			if object.Type == "TextObject" && object.TextObject.layout != nil && !reflect.DeepEqual(state.layout, object.TextObject.layout) {
+			if object.Type == "TextObject" && object.TextObject.layout != nil && !textLayoutPtrEqual(state.layout, object.TextObject.layout) {
 				y, _ := strconv.ParseFloat(object.TextObject.TextCode[0].Y, 64)
 				state.layout, state.origin = object.TextObject.layout, [2]float64{0, y}
 			}
@@ -1498,7 +1402,7 @@ func (e *Editor) addEditorDrawParamContext(ctx context.Context, draw DrawParam) 
 		if resource.draw != nil {
 			previous := *resource.draw
 			previous.ID = ""
-			if reflect.DeepEqual(previous, draw) {
+			if drawParamEqual(previous, draw) {
 				return resource.draw.ID, nil
 			}
 		}
@@ -1667,7 +1571,7 @@ func (e *Editor) applyCompositeImageFit(node *editorCompositeNode, mode string) 
 	id := editorObjectID(node.object)
 	state := node.states[id]
 	defer func() {
-		if bytes.Equal(before, node.data) && reflect.DeepEqual(state, node.states[id]) {
+		if bytes.Equal(before, node.data) && compositeStateEqual(state, node.states[id]) {
 			node.changed = changed
 		}
 	}()
@@ -1702,28 +1606,6 @@ func (e *Editor) applyCompositeImageFit(node *editorCompositeNode, mode string) 
 		return fmt.Errorf("fitted image transform is not invertible")
 	}
 	return appendCompositeClip(node, shape, inverse.Multiply(frame), true)
-}
-
-// matrix 获取对象局部坐标到页面的变换，兼容旧式内联边界
-// 入参: transform 是否包含对象CTM
-// 返回: Matrix 坐标变换
-func (n *editorCompositeNode) matrix(transform bool) Matrix {
-	boundary, ctm := editorGeometry(n.object)
-	box, _ := ParseBox(boundary)
-	m := IdentityMatrix()
-	if transform {
-		m = NewMatrix(ctm)
-		if n.object.Type == "ImageObject" && ctm == "" {
-			m = Matrix{a: box.W, d: box.H}
-		}
-	}
-	if n.boundaryInCTM || n.object.Type == "CompositeObject" || n.object.Type == "CompositeGraphicUnit" {
-		return n.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(m)
-	}
-	if !transform {
-		return TranslationMatrix(box.X, box.Y)
-	}
-	return TranslationMatrix(box.X, box.Y).Multiply(n.parent).Multiply(m)
 }
 
 // UpdateCompositeText 修改内部文字，原文保留定位，已知段落按排版选项重排
@@ -1933,4 +1815,121 @@ func (e *Editor) layoutCompositeText(text *TextObject, value string, options Tex
 		code.X, code.Y = ofdNumber(cx+origin[0]), ofdNumber(cy+origin[1]-baseline)
 	}
 	return e.prepareText(text)
+}
+
+// Shape 获取内部基本路径的页面几何，框体图形要求轴对齐，其他成员返回空类型
+// 返回: ShapeKind 图形类型, Box 几何范围，直线使用起点及有符号端点位移
+func (m CompositeMember) Shape() (ShapeKind, Box) {
+	if m.Object.Type != "PathObject" || !m.Capabilities.Transform {
+		return "", Box{}
+	}
+	kind, box := m.Object.PathObject.Shape()
+	if kind == "" {
+		return "", Box{}
+	}
+	parent, ok := m.shapeParent()
+	if !ok {
+		return "", Box{}
+	}
+	if kind.IsLine() {
+		return kind, transformLineBox(box, parent)
+	}
+	if !matrixAxisAligned(parent) {
+		return "", Box{}
+	}
+	return kind, parent.TransformBox(box)
+}
+
+// ShapeFrame 获取内部框体图形的局部范围及页面变换
+// 返回: ShapeKind 图形类型, Box 局部范围, Matrix 页面变换
+func (m CompositeMember) ShapeFrame() (ShapeKind, Box, Matrix) {
+	if m.Object.Type != "PathObject" || !m.Capabilities.Transform {
+		return "", Box{}, Matrix{}
+	}
+	kind, box, _ := m.Object.PathObject.ShapeFrame()
+	if !kind.IsFramed() {
+		return "", Box{}, Matrix{}
+	}
+	if _, ok := m.Matrix.Invert(); !ok {
+		return "", Box{}, Matrix{}
+	}
+	return kind, box, m.Matrix
+}
+
+// Style 获取内部成员的独立样式快照，文字和路径CTM只表达页面描边倍率
+// 可传入CopyStyle或CopyCompositeStyle，不作为几何复制快照
+// 返回: GraphicObject 有效样式来源
+func (m CompositeMember) Style() GraphicObject {
+	object := cloneEditorData(m.Object)
+	if len(m.pageScope) > 0 {
+		object.origin = &editorObjectOrigin{pageScope: m.pageScope}
+	}
+	if object.Type == "PathObject" {
+		object.PathObject.CTM = Matrix{a: m.StrokeScale, d: m.StrokeScale}.String()
+	} else if object.Type == "TextObject" {
+		object.TextObject.CTM = Matrix{a: m.StrokeScale, d: m.StrokeScale}.String()
+	}
+	return object
+}
+
+// shapeParent 获取路径所在坐标到页面的变换，兼容旧式内联边界
+// 返回: Matrix 路径父坐标变换, bool 是否可逆
+func (m CompositeMember) shapeParent() (Matrix, bool) {
+	p := m.Object.PathObject
+	box, _ := ParseBox(p.Boundary)
+	inverse, ok := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(p.CTM)).Invert()
+	return m.Matrix.Multiply(inverse), ok
+}
+
+// siblings 获取同一原始容器内的直接绘制成员，不跨越资源和页块
+// 返回: []*editorCompositeNode 按绘制顺序排列的成员
+func (n *editorCompositeNode) siblings() []*editorCompositeNode {
+	var result []*editorCompositeNode
+	for _, member := range n.owner.children {
+		if member.span.parent == n.span.parent {
+			result = append(result, member)
+		}
+	}
+	return result
+}
+
+// update 合并成员属性变化，不重写原文中未修改的字段
+// 入参: object 修改后的对象
+// 返回: error 错误信息
+func (n *editorCompositeNode) update(object GraphicObject) error {
+	if err := validateEditorGeometry(object); err != nil {
+		return err
+	}
+	data, err := editorXMLObject(n.data, n.node, n.object, object)
+	if err != nil || bytes.Equal(data, n.data) {
+		return err
+	}
+	next, err := newEditorCompositeNode(data)
+	if err != nil {
+		return err
+	}
+	n.data, n.node, n.object, n.changed = data, next.node, next.object, true
+	return nil
+}
+
+// matrix 获取对象局部坐标到页面的变换，兼容旧式内联边界
+// 入参: transform 是否包含对象CTM
+// 返回: Matrix 坐标变换
+func (n *editorCompositeNode) matrix(transform bool) Matrix {
+	boundary, ctm := editorGeometry(n.object)
+	box, _ := ParseBox(boundary)
+	m := IdentityMatrix()
+	if transform {
+		m = NewMatrix(ctm)
+		if n.object.Type == "ImageObject" && ctm == "" {
+			m = Matrix{a: box.W, d: box.H}
+		}
+	}
+	if n.boundaryInCTM || n.object.Type == "CompositeObject" || n.object.Type == "CompositeGraphicUnit" {
+		return n.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(m)
+	}
+	if !transform {
+		return TranslationMatrix(box.X, box.Y)
+	}
+	return TranslationMatrix(box.X, box.Y).Multiply(n.parent).Multiply(m)
 }

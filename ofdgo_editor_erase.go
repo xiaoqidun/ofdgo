@@ -26,7 +26,6 @@ import (
 	"maps"
 	"math"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,6 +87,180 @@ func editorObjectClips(object *GraphicObject) **Clips {
 		return &object.CompositeObject.Clips
 	}
 	return nil
+}
+
+// estimateRedactionTextWidth 估算排版后单行覆盖文字的视觉宽度毫米值
+// 入参: txt 已排版的文字对象, metrics 字体度量
+// 返回: float64 估算宽度毫米
+func estimateRedactionTextWidth(txt TextObject, metrics FontMetrics) float64 {
+	upem := float64(max(uint16(1), metrics.UnitsPerEm()))
+	total := 0.0
+	for _, tc := range txt.TextCode {
+		for _, ch := range tc.Value {
+			if ch == '\n' {
+				continue
+			}
+			gid := metrics.GlyphIndex(ch)
+			if gid == 0 {
+				total += txt.Size * 0.6
+			} else {
+				total += float64(metrics.GlyphAdvance(gid)) / upem * txt.Size
+			}
+		}
+	}
+	return total
+}
+
+// stripCompositeObjectsForText 复制页面图层结构并剥离顶层CompositeObject，避免复合体子文字ID与顶层TextObject冲突
+// 入参: page 页面内容
+// 返回: PageContent 仅保留顶层非复合图元的浅拷贝页面
+func stripCompositeObjectsForText(page PageContent) PageContent {
+	if len(page.Content.Layer) == 0 {
+		return page
+	}
+	layers := make([]Layer, len(page.Content.Layer))
+	for i, src := range page.Content.Layer {
+		layer := src
+		layer.CompositeObject = nil
+		layer.PageBlock = nil
+		if len(src.Objects) > 0 {
+			filtered := make([]GraphicObject, 0, len(src.Objects))
+			for _, obj := range src.Objects {
+				if obj.Type != "CompositeObject" {
+					filtered = append(filtered, obj)
+				}
+			}
+			layer.Objects = filtered
+		}
+		layers[i] = layer
+	}
+	page.Content.Layer = layers
+	return page
+}
+
+// mergeLineBoxes 将同行相邻字符框合并为紧凑行矩形以减少冗余遮罩数量，避开竖排、反序或大倾角误合并
+// 入参: boxes 原始字符框列表
+// 返回: []Box 合并后的行矩形列表
+func mergeLineBoxes(boxes []Box) []Box {
+	var merged []Box
+	for _, b := range boxes {
+		if b.W <= 0 || b.H <= 0 {
+			continue
+		}
+		if len(merged) > 0 {
+			last := &merged[len(merged)-1]
+			lastMidY := last.Y + last.H/2
+			curMidY := b.Y + b.H/2
+			minH := math.Min(last.H, b.H)
+			maxH := math.Max(last.H, b.H)
+			heightClose := maxH <= minH*1.8+0.5
+			yAligned := math.Abs(lastMidY-curMidY) <= math.Max(0.6, minH*0.35)
+			xGap := b.X - (last.X + last.W)
+			xAdjacent := xGap >= -math.Min(last.W, b.W)*0.5 && xGap <= math.Max(1.5, minH*1.2)
+			if heightClose && yAligned && xAdjacent {
+				x1 := math.Min(last.X, b.X)
+				y1 := math.Min(last.Y, b.Y)
+				x2 := math.Max(last.X+last.W, b.X+b.W)
+				y2 := math.Max(last.Y+last.H, b.Y+b.H)
+				cand := Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+				if cand.H <= maxH*1.4+0.5 {
+					*last = cand
+					continue
+				}
+			}
+		}
+		merged = append(merged, b)
+	}
+	return merged
+}
+
+// boxIntersectsAny 判断矩形是否与任一候选区域相交
+// 入参: box 目标矩形, list 候选区域列表
+// 返回: bool 是否存在相交
+func boxIntersectsAny(box Box, list []Box) bool {
+	for _, item := range list {
+		if boxesIntersect(box, item) {
+			return true
+		}
+	}
+	return false
+}
+
+// boxContainedInAny 判断矩形是否完全落入任一候选区域内
+// 入参: box 目标矩形, list 候选区域列表
+// 返回: bool 是否完全包含
+func boxContainedInAny(box Box, list []Box) bool {
+	const eps = 1e-4
+	for _, item := range list {
+		if box.X >= item.X-eps && box.Y >= item.Y-eps && box.X+box.W <= item.X+item.W+eps && box.Y+box.H <= item.Y+item.H+eps {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRGBString 解析空格分隔的RGB颜色字符串为不透明NRGBA像素值
+// 入参: raw RGB字符串, fallback 默认颜色
+// 返回: color.NRGBA 解析结果
+func parseRGBString(raw string, fallback color.NRGBA) color.NRGBA {
+	var r, g, b int
+	if n, err := fmt.Sscan(raw, &r, &g, &b); err == nil && n == 3 {
+		return color.NRGBA{R: uint8(max(0, min(255, r))), G: uint8(max(0, min(255, g))), B: uint8(max(0, min(255, b))), A: 255}
+	}
+	return fallback
+}
+
+// checkValidRedactText 校验脱敏覆盖文字编码合法性
+// 入参: text 待校验文字
+// 返回: bool 是否有效
+func checkValidRedactText(text string) bool {
+	return utf8.ValidString(text) && !strings.ContainsAny(text, "\r\t")
+}
+
+// pointInAnyBox 判断坐标点是否落入任一矩形区域内
+// 入参: x 横坐标, y 纵坐标, list 候选区域列表
+// 返回: bool 是否落入
+func pointInAnyBox(x, y float64, list []Box) bool {
+	const eps = 1e-4
+	for _, rb := range list {
+		if x >= rb.X-eps && x <= rb.X+rb.W+eps && y >= rb.Y-eps && y <= rb.Y+rb.H+eps {
+			return true
+		}
+	}
+	return false
+}
+
+// boxOrPointHitsBoxes 判断包含零宽高线段或点的矩形边界是否与任一脱敏框相交
+// 入参: ab 目标边界, boxes 脱敏框列表
+// 返回: bool 是否命中
+func boxOrPointHitsBoxes(ab Box, boxes []Box) bool {
+	if ab.W > 0 && ab.H > 0 {
+		return boxIntersectsAny(ab, boxes)
+	}
+	if ab.W <= 0 && ab.H <= 0 {
+		return pointInAnyBox(ab.X, ab.Y, boxes)
+	}
+	const eps = 1e-4
+	x1, y1, x2, y2 := ab.X, ab.Y, ab.X+max(0, ab.W), ab.Y+max(0, ab.H)
+	for _, rb := range boxes {
+		if x1 <= rb.X+rb.W+eps && x2 >= rb.X-eps && y1 <= rb.Y+rb.H+eps && y2 >= rb.Y-eps {
+			return true
+		}
+	}
+	return false
+}
+
+// annotationHitsRedaction 判断批注是否需要随脱敏清除，落入脱敏区的图形及定位备注批注均强制清除
+// 入参: annot 完整批注, boxes 页面脱敏框列表, cleanRemarks 是否清理无位置纯页级备注
+// 返回: bool 是否需要清除
+func annotationHitsRedaction(annot Annotation, boxes []Box, cleanRemarks bool) bool {
+	if annot.Appearance != nil {
+		if ab, err := ParseBox(annot.Appearance.Boundary); err == nil {
+			return boxOrPointHitsBoxes(ab, boxes)
+		}
+		return cleanRemarks
+	}
+	return cleanRemarks && strings.TrimSpace(annot.Remark) != ""
 }
 
 // EraseObjects 擦除同页对象与矩形区域重叠的可见部分，一次撤销恢复全部
@@ -399,7 +572,7 @@ func (e *Editor) eraseObjects(page int, ids []string, box Box, points []Point, r
 			}
 			clip.Area = append(clip.Area, ClipArea{CTM: matrix.String(), Path: []PathObject{path}})
 		}
-		if slices.ContainsFunc((*clips).Clip, func(previous Clip) bool { return reflect.DeepEqual(previous, clip) }) {
+		if slices.ContainsFunc((*clips).Clip, func(previous Clip) bool { return clipEqual(previous, clip) }) {
 			continue
 		}
 		(*clips).Clip = append((*clips).Clip, clip)
@@ -958,28 +1131,6 @@ func (e *Editor) buildRedactionOverlayText(rb Box, overlayText, overlayColor, ov
 		}
 	}
 	return txt, nil
-}
-
-// estimateRedactionTextWidth 估算排版后单行覆盖文字的视觉宽度毫米值
-// 入参: txt 已排版的文字对象, metrics 字体度量
-// 返回: float64 估算宽度毫米
-func estimateRedactionTextWidth(txt TextObject, metrics FontMetrics) float64 {
-	upem := float64(max(uint16(1), metrics.UnitsPerEm()))
-	total := 0.0
-	for _, tc := range txt.TextCode {
-		for _, ch := range tc.Value {
-			if ch == '\n' {
-				continue
-			}
-			gid := metrics.GlyphIndex(ch)
-			if gid == 0 {
-				total += txt.Size * 0.6
-			} else {
-				total += float64(metrics.GlyphAdvance(gid)) / upem * txt.Size
-			}
-		}
-	}
-	return total
 }
 
 // pathIntersectsBoxes 完整合并图层与绘制参数并判断路径真实填充或描边几何是否与脱敏框相交
@@ -2068,33 +2219,6 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, fillRGBA color.NRGBA
 	return e.retireUnreferencedTemplates(retiredCandidates)
 }
 
-// stripCompositeObjectsForText 复制页面图层结构并剥离顶层CompositeObject，避免复合体子文字ID与顶层TextObject冲突
-// 入参: page 页面内容
-// 返回: PageContent 仅保留顶层非复合图元的浅拷贝页面
-func stripCompositeObjectsForText(page PageContent) PageContent {
-	if len(page.Content.Layer) == 0 {
-		return page
-	}
-	layers := make([]Layer, len(page.Content.Layer))
-	for i, src := range page.Content.Layer {
-		layer := src
-		layer.CompositeObject = nil
-		layer.PageBlock = nil
-		if len(src.Objects) > 0 {
-			filtered := make([]GraphicObject, 0, len(src.Objects))
-			for _, obj := range src.Objects {
-				if obj.Type != "CompositeObject" {
-					filtered = append(filtered, obj)
-				}
-			}
-			layer.Objects = filtered
-		}
-		layers[i] = layer
-	}
-	page.Content.Layer = layers
-	return page
-}
-
 // countCompositeRedactionStats 按复合对象实际成员类型累计脱敏删除计数
 // 入参: page 零基页码, path 复合对象路径, report 统计累计
 func (e *Editor) countCompositeRedactionStats(page int, path ObjectPath, report *RedactionReport) {
@@ -2144,131 +2268,6 @@ func (e *Editor) countCompositeObjectStats(resourceID string, report *RedactionR
 			e.countCompositeObjectStats(obj.CompositeObject.ResourceID, report, visiting)
 		}
 	}
-}
-
-// mergeLineBoxes 将同行相邻字符框合并为紧凑行矩形以减少冗余遮罩数量，避开竖排、反序或大倾角误合并
-// 入参: boxes 原始字符框列表
-// 返回: []Box 合并后的行矩形列表
-func mergeLineBoxes(boxes []Box) []Box {
-	var merged []Box
-	for _, b := range boxes {
-		if b.W <= 0 || b.H <= 0 {
-			continue
-		}
-		if len(merged) > 0 {
-			last := &merged[len(merged)-1]
-			lastMidY := last.Y + last.H/2
-			curMidY := b.Y + b.H/2
-			minH := math.Min(last.H, b.H)
-			maxH := math.Max(last.H, b.H)
-			heightClose := maxH <= minH*1.8+0.5
-			yAligned := math.Abs(lastMidY-curMidY) <= math.Max(0.6, minH*0.35)
-			xGap := b.X - (last.X + last.W)
-			xAdjacent := xGap >= -math.Min(last.W, b.W)*0.5 && xGap <= math.Max(1.5, minH*1.2)
-			if heightClose && yAligned && xAdjacent {
-				x1 := math.Min(last.X, b.X)
-				y1 := math.Min(last.Y, b.Y)
-				x2 := math.Max(last.X+last.W, b.X+b.W)
-				y2 := math.Max(last.Y+last.H, b.Y+b.H)
-				cand := Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
-				if cand.H <= maxH*1.4+0.5 {
-					*last = cand
-					continue
-				}
-			}
-		}
-		merged = append(merged, b)
-	}
-	return merged
-}
-
-// boxIntersectsAny 判断矩形是否与任一候选区域相交
-// 入参: box 目标矩形, list 候选区域列表
-// 返回: bool 是否存在相交
-func boxIntersectsAny(box Box, list []Box) bool {
-	for _, item := range list {
-		if boxesIntersect(box, item) {
-			return true
-		}
-	}
-	return false
-}
-
-// boxContainedInAny 判断矩形是否完全落入任一候选区域内
-// 入参: box 目标矩形, list 候选区域列表
-// 返回: bool 是否完全包含
-func boxContainedInAny(box Box, list []Box) bool {
-	const eps = 1e-4
-	for _, item := range list {
-		if box.X >= item.X-eps && box.Y >= item.Y-eps && box.X+box.W <= item.X+item.W+eps && box.Y+box.H <= item.Y+item.H+eps {
-			return true
-		}
-	}
-	return false
-}
-
-// parseRGBString 解析空格分隔的RGB颜色字符串为不透明NRGBA像素值
-// 入参: raw RGB字符串, fallback 默认颜色
-// 返回: color.NRGBA 解析结果
-func parseRGBString(raw string, fallback color.NRGBA) color.NRGBA {
-	var r, g, b int
-	if n, err := fmt.Sscan(raw, &r, &g, &b); err == nil && n == 3 {
-		return color.NRGBA{R: uint8(max(0, min(255, r))), G: uint8(max(0, min(255, g))), B: uint8(max(0, min(255, b))), A: 255}
-	}
-	return fallback
-}
-
-// checkValidRedactText 校验脱敏覆盖文字编码合法性
-// 入参: text 待校验文字
-// 返回: bool 是否有效
-func checkValidRedactText(text string) bool {
-	return utf8.ValidString(text) && !strings.ContainsAny(text, "\r\t")
-}
-
-// pointInAnyBox 判断坐标点是否落入任一矩形区域内
-// 入参: x 横坐标, y 纵坐标, list 候选区域列表
-// 返回: bool 是否落入
-func pointInAnyBox(x, y float64, list []Box) bool {
-	const eps = 1e-4
-	for _, rb := range list {
-		if x >= rb.X-eps && x <= rb.X+rb.W+eps && y >= rb.Y-eps && y <= rb.Y+rb.H+eps {
-			return true
-		}
-	}
-	return false
-}
-
-// boxOrPointHitsBoxes 判断包含零宽高线段或点的矩形边界是否与任一脱敏框相交
-// 入参: ab 目标边界, boxes 脱敏框列表
-// 返回: bool 是否命中
-func boxOrPointHitsBoxes(ab Box, boxes []Box) bool {
-	if ab.W > 0 && ab.H > 0 {
-		return boxIntersectsAny(ab, boxes)
-	}
-	if ab.W <= 0 && ab.H <= 0 {
-		return pointInAnyBox(ab.X, ab.Y, boxes)
-	}
-	const eps = 1e-4
-	x1, y1, x2, y2 := ab.X, ab.Y, ab.X+max(0, ab.W), ab.Y+max(0, ab.H)
-	for _, rb := range boxes {
-		if x1 <= rb.X+rb.W+eps && x2 >= rb.X-eps && y1 <= rb.Y+rb.H+eps && y2 >= rb.Y-eps {
-			return true
-		}
-	}
-	return false
-}
-
-// annotationHitsRedaction 判断批注是否需要随脱敏清除，落入脱敏区的图形及定位备注批注均强制清除
-// 入参: annot 完整批注, boxes 页面脱敏框列表, cleanRemarks 是否清理无位置纯页级备注
-// 返回: bool 是否需要清除
-func annotationHitsRedaction(annot Annotation, boxes []Box, cleanRemarks bool) bool {
-	if annot.Appearance != nil {
-		if ab, err := ParseBox(annot.Appearance.Boundary); err == nil {
-			return boxOrPointHitsBoxes(ab, boxes)
-		}
-		return cleanRemarks
-	}
-	return cleanRemarks && strings.TrimSpace(annot.Remark) != ""
 }
 
 // redactTextPoints 计算脱敏文字对象的字符定位点与字体上升高度，兼容仅含Index的TextCode

@@ -318,7 +318,8 @@ func nativeReadOnly(name string) bool {
 func nativeDetachedCall(name string) bool {
 	switch name {
 	case "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoDetectFormat", "ofdgoMemoryStats", "ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal",
-		"ofdgoFontFaces", "ofdgoFontFace", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoRemoveImageBackground", "ofdgoGenerateVisualSeal", "ofdgoPreviewBarcode":
+		"ofdgoFontFaces", "ofdgoFontFace", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoRemoveImageBackground", "ofdgoGenerateVisualSeal", "ofdgoPreviewBarcode",
+		"ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoRenderBackends":
 		return true
 	}
 	return false
@@ -355,12 +356,64 @@ func nativeConcurrentRead(name string, editing bool) bool {
 		"ofdgoOutlineLinks", "ofdgoDestinationView",
 		"ofdgoAnnotationInfos", "ofdgoDocumentNavigation",
 		"ofdgoStructureTargets", "ofdgoStructureXML", "ofdgoDeclaredResources", "ofdgoResources", "ofdgoResourceReferences",
-		"ofdgoResourceLocations", "ofdgoStyleResource", "ofdgoOFDEntrySignatureProtected":
+		"ofdgoResourceLocations", "ofdgoStyleResource", "ofdgoOFDEntrySignatureProtected",
+		"ofdgoFontPreview", "ofdgoSignaturePlacement":
 		return true
-	case "ofdgoOpenLinks", "ofdgoDocumentVersions", "ofdgoInvoices", "ofdgoInvoice", "ofdgoMatchInvoiceBindings", "ofdgoPageSettings":
+	case "ofdgoOpenLinks", "ofdgoDocumentVersions", "ofdgoInvoices", "ofdgoInvoice", "ofdgoMatchInvoiceBindings", "ofdgoPageSettings",
+		"ofdgoInspectImage", "ofdgoImages", "ofdgoExportInvoice", "ofdgoValidateInvoice":
 		return !editing
 	}
 	return false
+}
+
+// nativeConcurrentEditorQuery 判断可在不排空并行渲染池下走并发只读通道的编辑或双态只读查询
+// 入参: name 操作名称
+// 返回: bool 是否支持无排空并发查询
+func nativeConcurrentEditorQuery(name string) bool {
+	switch name {
+	case "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoImages",
+		"ofdgoCompositeObjects", "ofdgoActionList", "ofdgoListHeaderFooter", "ofdgoStructureObjects",
+		"ofdgoResourceTargets", "ofdgoEditorInfo", "ofdgoPackageDocuments", "ofdgoGetRichText",
+		"ofdgoRichTextFonts", "ofdgoReadAnnotation", "ofdgoDetectParagraph", "ofdgoDetectParagraphs",
+		"ofdgoTextSelection", "ofdgoEditorFont", "ofdgoDistributionAxes", "ofdgoValidateActionTargets":
+		return true
+	}
+	return false
+}
+
+// nativeEditorQueryUsesFineLock 判断并发只读查询内部是否已按细粒度withEditor加锁保护编辑器访问
+// 入参: name 操作名称
+// 返回: bool 是否使用细粒度编辑器锁
+func nativeEditorQueryUsesFineLock(name string) bool {
+	switch name {
+	case "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoImages", "ofdgoEditorFont", "ofdgoPackageDocuments":
+		return true
+	}
+	return false
+}
+
+// nativeEditorQueryPageIndex 解析并发只读查询关联的零基页码，不涉及单页同步时返回false
+// 入参: name 操作名称, values 平台参数列表
+// 返回: int 零基页码, bool 是否存在需同步页码
+func nativeEditorQueryPageIndex(name string, values []platformValue) (int, bool) {
+	switch name {
+	case "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoCompositeObjects",
+		"ofdgoStructureObjects", "ofdgoResourceTargets", "ofdgoReadAnnotation",
+		"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoTextSelection",
+		"ofdgoGetRichText", "ofdgoRichTextFonts", "ofdgoDistributionAxes":
+		if len(values) > 0 && values[0].Type() == platformTypeNumber {
+			if idx := values[0].Int(); idx >= 0 {
+				return idx, true
+			}
+		}
+	case "ofdgoActionList", "ofdgoImages":
+		if len(values) > 1 && values[1].Type() == platformTypeNumber {
+			if idx := values[1].Int(); idx >= 0 {
+				return idx, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // nativeSourceConcurrentRead 判断在渐进打开外部文档阶段仍可不经过导入器并发执行的只读查询
@@ -1358,7 +1411,7 @@ func scrubNativeCallSecrets(name string, args []any) {
 				}
 			}
 		}
-	case "ofdgoExportDocument", "ofdgoExportPage":
+	case "ofdgoExportDocument", "ofdgoExportPage", "ofdgoSaveDocument", "ofdgoSaveSnapshot":
 		for _, arg := range args {
 			if m, ok := arg.(map[string]any); ok {
 				scrubNativeSecretBytes(m)
@@ -1664,6 +1717,30 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 		}
 		return map[string]any{"ok": true, "data": map[string]any{"bytes": data}}
 	}
+	if name == "ofdgoCheckDocument" {
+		if err := ctx.Err(); err != nil {
+			return nativeFailure(err)
+		}
+		if e.closedFlag.Load() {
+			return nativeFailure(fmt.Errorf("native engine is closed"))
+		}
+		if len(args) != 1 {
+			return nativeFailure(fmt.Errorf("missing operation name"))
+		}
+		if err := e.acquireStateRLock(ctx); err != nil {
+			return nativeFailure(err)
+		}
+		hasSource := e.source != nil
+		e.stateMu.RUnlock()
+		if !hasSource {
+			return map[string]any{"ok": true, "data": nil}
+		}
+		probe := &businessEngine{source: &pendingSource{}}
+		if err := probe.checkDocument(platformValueOf(args[0]).String()); err != nil {
+			return nativeFailure(err)
+		}
+		return map[string]any{"ok": true, "data": nil}
+	}
 	if nativeDetachedCall(name) {
 		return e.runDetachedCall(ctx, name, args, emit, direct)
 	}
@@ -1675,9 +1752,6 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 	}
 	if name == "ofdgoPageText" {
 		return e.runConcurrentPageText(ctx, args, emit, direct)
-	}
-	if name == "ofdgoPageObjects" || name == "ofdgoObjectDetail" {
-		return e.runConcurrentEditorQuery(ctx, name, args, direct)
 	}
 	if name == "ofdgoDocumentInfo" {
 		return e.runDocumentInfo(ctx, args, direct)
@@ -1700,6 +1774,11 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 	}
 	if handled, out := e.tryDispatchConcurrentRead(ctx, name, args, emit, direct); handled {
 		return out
+	}
+	if nativeConcurrentEditorQuery(name) {
+		if handled, out := e.tryDispatchConcurrentEditorQuery(ctx, name, args, direct); handled {
+			return out
+		}
 	}
 	if nativeSourceProgressiveText(name) {
 		if handled, out := e.tryDispatchProgressiveSourceText(ctx, name, args, emit, direct); handled {
@@ -3607,55 +3686,61 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 	return unwrapRenderPageResult(data, direct)
 }
 
-// runConcurrentEditorQuery 在不排空并行渲染池下并发只读执行ofdgoPageObjects与ofdgoObjectDetail查询
+// tryDispatchConcurrentEditorQuery 在不排空并行渲染池下并发只读执行页对象、图像检视及编辑态只读查询
 // 入参: ctx 取消Context, name 操作名, args 调用参数, direct 是否启用零反射直通
-// 返回: map[string]any 查询结果
-func (e *NativeEngine) runConcurrentEditorQuery(ctx context.Context, name string, args []any, direct bool) (result map[string]any) {
+// 返回: bool 是否已处理, map[string]any 查询结果
+func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, name string, args []any, direct bool) (handled bool, result map[string]any) {
 	defer func() {
 		if failure := recover(); failure != nil {
+			handled = true
 			result = nativeFailure(fmt.Errorf("%v", failure))
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return nativeFailure(err)
+		return true, nativeFailure(err)
 	}
 	values := make([]platformValue, len(args))
 	for i, arg := range args {
 		values[i] = platformValueOf(arg)
 	}
-	hasPageIndex := len(values) > 0 && values[0].Type() == platformTypeNumber
-	pageIndex := 0
+	pageIndex, hasPageIndex := nativeEditorQueryPageIndex(name, values)
 	if hasPageIndex {
-		pageIndex = values[0].Int()
 		if err := e.ensurePageSyncedBeforeSlotWithPriority(ctx, pageIndex, nil, true); err != nil {
-			return nativeFailure(err)
+			return true, nativeFailure(err)
 		}
 	}
+	allowReadOnly := name == "ofdgoPageObjects" || name == "ofdgoInspectImage" || name == "ofdgoImages"
 	var current, reused *session
 	var editor *ofdgo.Editor
 	var syncGen uint64
 	var taskID uint64
 	for {
 		if err := e.acquireStateRLock(ctx); err != nil {
-			return nativeFailure(err)
+			return true, nativeFailure(err)
 		}
 		if err := ctx.Err(); err != nil {
 			e.stateMu.RUnlock()
-			return nativeFailure(err)
+			return true, nativeFailure(err)
 		}
 		if e.closedFlag.Load() {
 			e.stateMu.RUnlock()
-			return nativeFailure(fmt.Errorf("native engine is closed"))
+			return true, nativeFailure(fmt.Errorf("native engine is closed"))
 		}
 		if e.currentSession == nil {
 			e.stateMu.RUnlock()
-			return nativeFailure(fmt.Errorf("ofd document is not opened"))
+			return true, nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
-		if e.currentEditor == nil {
+		if e.source != nil {
+			if name != "ofdgoPageObjects" && !(name == "ofdgoInspectImage" && hasPageIndex) {
+				e.stateMu.RUnlock()
+				return false, nil
+			}
+		}
+		if e.currentEditor == nil && !allowReadOnly {
 			e.stateMu.RUnlock()
-			return nativeFailure(fmt.Errorf("no document is being edited"))
+			return true, nativeFailure(fmt.Errorf("no document is being edited"))
 		}
-		if hasPageIndex && e.editorHasPending(e.currentEditor) {
+		if hasPageIndex && e.currentEditor != nil && e.editorHasPending(e.currentEditor) {
 			sess := e.currentSession
 			ed := e.currentEditor
 			sess.editorSyncedMu.Lock()
@@ -3665,7 +3750,7 @@ func (e *NativeEngine) runConcurrentEditorQuery(ctx context.Context, name string
 				syncTaskID := e.beginReadTask(ctx)
 				e.stateMu.RUnlock()
 				if err := e.syncEditorPreviewPage(ctx, sess, ed, pageIndex, syncTaskID); err != nil {
-					return nativeFailure(err)
+					return true, nativeFailure(err)
 				}
 				continue
 			}
@@ -3683,33 +3768,56 @@ func (e *NativeEngine) runConcurrentEditorQuery(ctx context.Context, name string
 	workerCtx, workerCancel := context.WithCancel(ctx)
 	defer func() {
 		workerCancel()
+		if worker != nil {
+			worker.editor = nil
+			worker.detailsUnchanged = false
+			worker.baseRevision = 0
+			worker.pageCapCache = nil
+		}
 		e.endReadTask(taskID, current, worker, retain)
 	}()
 	var err error
 	worker, err = e.prepareWorker(workerCtx, current, reused, syncGen)
 	if err != nil {
-		return nativeFailure(err)
+		return true, nativeFailure(err)
 	}
+	if editor != nil {
+		worker.editor = editor
+		worker.detailsUnchanged = current.detailsUnchanged
+		worker.baseRevision = current.baseRevision
+	}
+	fineLock := nativeEditorQueryUsesFineLock(name)
 	operation := &businessEngine{
+		runtime:        e.runtime,
 		currentSession: worker,
 		currentEditor:  editor,
 		ctx:            workerCtx,
-		editorLock:     &e.editorReadMu,
+		resolveInput:   e.resolveInput,
+		conversionPool: e.conversionPool,
+	}
+	if fineLock {
+		operation.editorLock = &e.editorReadMu
+	}
+	fn := operation.businessCommands()[name]
+	if fn == nil {
+		return true, nativeFailure(fmt.Errorf("unknown operation: %s", name))
 	}
 	var data any
-	if name == "ofdgoPageObjects" {
-		data, err = operation.safeCall(operation.pageObjects, values)
+	if editor != nil && !fineLock {
+		e.editorReadMu.Lock()
+		data, err = operation.safeCall(fn, values)
+		e.editorReadMu.Unlock()
 	} else {
-		data, err = operation.safeCall(operation.objectDetail, values)
+		data, err = operation.safeCall(fn, values)
 	}
 	if err != nil {
-		return nativeFailure(err)
+		return true, nativeFailure(err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nativeFailure(err)
+		return true, nativeFailure(err)
 	}
 	retain = true
-	return nativeWrapResult(data, direct)
+	return true, nativeWrapResult(data, direct)
 }
 
 // runLoadSource 在不阻塞并行渲染池的前提下可抢占推进渐进导入或编辑态懒加载并在完成后平滑切换完整会话
@@ -6324,7 +6432,7 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		saving := name == "ofdgoSaveDocument" || name == "ofdgoSaveSigned"
 		var indices, compression any
 		if (name == "ofdgoSaveDocument" && len(args) > 0) || (name == "ofdgoExportVersion" && len(args) > 1) {
-			if m, ok := args[len(args)-1].(map[string]any); ok && m["mode"] != nil {
+			if m, ok := args[len(args)-1].(map[string]any); ok && (m["mode"] != nil || m["keepPassword"] != nil || m["outputPassword"] != nil) {
 				compression = m
 				args = args[:len(args)-1]
 			}

@@ -50,6 +50,19 @@ const (
 	pdfCompositeLocalNRGBAMax  = 2 << 20
 )
 
+// 页面收集阶段统计的合成特性位标记，无相关特性时单遍直通跳过离屏合成扫描
+const (
+	pdfCompositeFlagOverprint uint32 = 1 << iota
+	pdfCompositeFlagTransfer
+	pdfCompositeFlagBlend
+	pdfCompositeFlagSoftMask
+	pdfCompositeFlagComplexPaint
+	pdfCompositeFlagGroup
+	pdfCompositeFlagForm
+	pdfCompositeFlagDualAlpha
+	pdfCompositeFlagColorConv
+)
+
 // pdfCompositeScratchPool 全局复用局部合成临时缓冲，消除反复分配与大块清零开销
 var pdfCompositeScratchPool = sync.Pool{
 	New: func() any { return &pdfCompositeScratch{} },
@@ -397,20 +410,6 @@ type pdfCompositeScratch struct {
 	imgSampler     pdfCompositeImageSampler
 }
 
-// release 释放工作协程私有合成缓冲并将可复用NRGBA切片归还全局分档池供后续文档复用
-func (lb *pdfCompositeLocalBuf) release() {
-	if lb == nil {
-		return
-	}
-	if cap(lb.nrgbaPix) > 0 && cap(lb.nrgbaPix) <= pdfCompositeNRGBAMaxBytes {
-		if idx, _ := pdfNRGBABucketIndex(cap(lb.nrgbaPix)); idx >= 0 {
-			pix := lb.nrgbaPix[:0]
-			pdfCompositeNRGBABucketPools[idx].Put(&pix)
-		}
-	}
-	*lb = pdfCompositeLocalBuf{}
-}
-
 // acquirePDFNodeArena 从全局池获取已清零的图元节点块分配器
 // 返回: *pdfNodeArena 页级块分配器
 func acquirePDFNodeArena() *pdfNodeArena {
@@ -425,6 +424,928 @@ func releasePDFNodeArena(a *pdfNodeArena) {
 	}
 	a.reset()
 	pdfNodeArenaPool.Put(a)
+}
+
+// pdfNRGBABucketIndex 计算指定字节数对应的2的幂次分档索引与档位容量
+// 入参: need 所需字节数
+// 返回: int 分档索引，越界返回-1, int 档位容量
+func pdfNRGBABucketIndex(need int) (int, int) {
+	if need <= 0 || need > pdfCompositeNRGBAMaxBytes {
+		return -1, 0
+	}
+	capSize := 1 << pdfCompositeNRGBAMinBucket
+	idx := 0
+	for capSize < need {
+		capSize <<= 1
+		idx++
+	}
+	return idx, capSize
+}
+
+// clearDirtyRGBA32F 仅清零16字节预乘瓦片中被本次绘制触及的脏矩形，消除全块清零开销
+// 入参: pixels 瓦片像素切片, stride 瓦片行跨度, dirty 脏矩形
+func clearDirtyRGBA32F(pixels []codecpdf.RGBA32F, stride int, dirty image.Rectangle) {
+	if dirty.Empty() {
+		return
+	}
+	if dirty.Min.X == 0 && dirty.Max.X == stride {
+		clear(pixels[dirty.Min.Y*stride : dirty.Max.Y*stride])
+		return
+	}
+	for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+		clear(pixels[y*stride+dirty.Min.X : y*stride+dirty.Max.X])
+	}
+}
+
+// clearDirty32P 仅清零24字节预乘瓦片中被本次绘制触及的脏矩形，消除全块清零开销
+// 入参: pixels 瓦片像素切片, stride 瓦片行跨度, dirty 脏矩形
+func clearDirty32P(pixels []codecpdf.CompositePixel32P, stride int, dirty image.Rectangle) {
+	if dirty.Empty() {
+		return
+	}
+	if dirty.Min.X == 0 && dirty.Max.X == stride {
+		clear(pixels[dirty.Min.Y*stride : dirty.Max.Y*stride])
+		return
+	}
+	for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+		clear(pixels[y*stride+dirty.Min.X : y*stride+dirty.Max.X])
+	}
+}
+
+// clearTileNRGBA 清零目标NRGBA图像中单个空瓦片的矩形区域
+// 入参: output 目标NRGBA图像, x 块左偏移, y 块上偏移, w 块宽, h 块高
+func clearTileNRGBA(output *image.NRGBA, x, y, w, h int) {
+	for ry := range h {
+		off := (y+ry)*output.Stride + x*4
+		clear(output.Pix[off : off+w*4])
+	}
+}
+
+// clearSkippedTilesNRGBA 按已排序活动瓦片列表线性清零复用的脏输出图像中全部未覆盖空瓦片
+// 入参: output 目标NRGBA图像, w 图像总宽, h 图像总高, jobs 已按行主序排列的活动瓦片列表
+func clearSkippedTilesNRGBA(output *image.NRGBA, w, h int, jobs []pdfCompositeTileJob) {
+	jobIdx := 0
+	for y := 0; y < h; y += pdfCompositeTileSize {
+		tileH := min(pdfCompositeTileSize, h-y)
+		for x := 0; x < w; x += pdfCompositeTileSize {
+			tileW := min(pdfCompositeTileSize, w-x)
+			if jobIdx < len(jobs) && jobs[jobIdx].x == x && jobs[jobIdx].y == y {
+				jobIdx++
+				continue
+			}
+			clearTileNRGBA(output, x, y, tileW, tileH)
+		}
+	}
+}
+
+// acquireCompositeScratch 从全局池借用局部合成暂存器
+// 返回: *pdfCompositeScratch 可独占复用的暂存器
+func acquireCompositeScratch() *pdfCompositeScratch {
+	return pdfCompositeScratchPool.Get().(*pdfCompositeScratch)
+}
+
+// releaseCompositeScratch 将局部合成暂存器归还全局池
+// 入参: s 待归还暂存器
+func releaseCompositeScratch(s *pdfCompositeScratch) {
+	if s != nil {
+		pdfCompositeScratchPool.Put(s)
+	}
+}
+
+// acquireCompositeTile 从全局池借用双精度瓦片主像素切片
+// 入参: count 所需像素数
+// 返回: []pdfCompositePixel 瓦片缓冲
+func acquireCompositeTile(count int) []pdfCompositePixel {
+	if v := pdfCompositeTilePool.Get(); v != nil {
+		buf := *v.(*[]pdfCompositePixel)
+		if cap(buf) >= count {
+			return buf[:count]
+		}
+	}
+	return make([]pdfCompositePixel, count)
+}
+
+// releaseCompositeTile 归还双精度瓦片主像素切片至全局池
+// 入参: buf 待归还切片
+func releaseCompositeTile(buf []pdfCompositePixel) {
+	if cap(buf) == 0 || cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
+		return
+	}
+	b := buf[:0]
+	pdfCompositeTilePool.Put(&b)
+}
+
+// compositeNodeSupportsRGBA32F 递归判断节点树能否走16字节紧致预乘单精度路径
+// 入参: node 合成节点, space 页面混合空间
+// 返回: bool 是否允许走16字节预乘快路
+func compositeNodeSupportsRGBA32F(node *pdfCompositeNode, space *pdfgo.ColorSpace) bool {
+	if g := node.group; g != nil {
+		if g.Knockout || g.AlphaIsShape {
+			return false
+		}
+		if g.ColorSpace != nil && !g.ColorSpace.Equal(space) {
+			if !(space.SRGBEquivalent() && g.ColorSpace.SRGBEquivalent()) {
+				return false
+			}
+		}
+		if !g.Isolated && !(g.Alpha == 1 && g.SoftMask == nil && codecpdf.NormalBlend(g.BlendMode)) {
+			return false
+		}
+		for i := range node.children {
+			if !compositeNodeSupportsRGBA32F(&node.children[i], space) {
+				return false
+			}
+		}
+		return true
+	}
+	s, fill, stroke := node.stylePtr()
+	if s.AlphaIsShape || s.Transfer != nil || s.Halftone != nil || fill && stroke {
+		return false
+	}
+	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
+		return false
+	}
+	if stroke && (s.Stroke.Tiling != nil || s.Stroke.Shading != nil) {
+		return false
+	}
+	return true
+}
+
+// compositeNodesSupportRGBA32F 检查节点切片是否全部满足16字节预乘快路条件
+// 入参: nodes 节点切片, space 混合空间
+// 返回: bool 是否允许走16字节预乘快路
+func compositeNodesSupportRGBA32F(nodes []pdfCompositeNode, space *pdfgo.ColorSpace) bool {
+	if space == nil || !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
+		return false
+	}
+	for i := range nodes {
+		if !compositeNodeSupportsRGBA32F(&nodes[i], space) {
+			return false
+		}
+	}
+	return true
+}
+
+// compositeCanUseRGBA32F 判断局部合成区域是否满足无背景16字节紧致预乘单精度快路
+// 入参: space 页面混合空间, hasTransfer 是否含设备传递函数, backdrop 背景节点列表, node 目标节点
+// 返回: bool 是否启用16字节预乘快路
+func compositeCanUseRGBA32F(space *pdfgo.ColorSpace, hasTransfer bool, backdrop []pdfCompositeNode, node pdfCompositeNode) bool {
+	if len(backdrop) != 0 || hasTransfer || space == nil {
+		return false
+	}
+	if !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
+		return false
+	}
+	return compositeNodeSupportsRGBA32F(&node, space)
+}
+
+// compositeNodeSupportsFast32 递归检查节点树是否满足常规sRGB或Gray单精度快路条件
+// 入参: node 合成节点, space 页面混合空间
+// 返回: bool 是否允许走单精度快路
+func compositeNodeSupportsFast32(node *pdfCompositeNode, space *pdfgo.ColorSpace) bool {
+	if g := node.group; g != nil {
+		if g.ColorSpace != nil && !g.ColorSpace.Equal(space) {
+			if !(space.SRGBEquivalent() && g.ColorSpace.SRGBEquivalent()) {
+				return false
+			}
+		}
+		for i := range node.children {
+			if !compositeNodeSupportsFast32(&node.children[i], space) {
+				return false
+			}
+		}
+		return true
+	}
+	s, fill, stroke := node.stylePtr()
+	if s.Transfer != nil || s.Halftone != nil || (fill && stroke && (s.FillOverprint || s.StrokeOverprint) && s.Fill.Alpha == s.Stroke.Alpha) {
+		return false
+	}
+	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
+		return false
+	}
+	if stroke && (s.Stroke.Tiling != nil || s.Stroke.Shading != nil) {
+		return false
+	}
+	return true
+}
+
+// compositeNodesSupportFast32 检查节点切片是否全部满足单精度快路条件
+// 入参: nodes 节点切片, space 混合空间
+// 返回: bool 是否允许走单精度快路
+func compositeNodesSupportFast32(nodes []pdfCompositeNode, space *pdfgo.ColorSpace) bool {
+	if space == nil || !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
+		return false
+	}
+	for i := range nodes {
+		if !compositeNodeSupportsFast32(&nodes[i], space) {
+			return false
+		}
+	}
+	return true
+}
+
+// compositeCanUseFast32 判断局部合成区域是否启用24字节单精度快路
+// 入参: space 页面混合空间, hasTransfer 是否含设备传递函数, backdrop 背景节点列表, node 目标节点
+// 返回: bool 是否启用单精度快路
+func compositeCanUseFast32(space *pdfgo.ColorSpace, hasTransfer bool, backdrop []pdfCompositeNode, node pdfCompositeNode) bool {
+	if hasTransfer || space == nil {
+		return false
+	}
+	if !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
+		return false
+	}
+	if !compositeNodeSupportsFast32(&node, space) {
+		return false
+	}
+	for i := range backdrop {
+		if !compositeNodeSupportsFast32(&backdrop[i], space) {
+			return false
+		}
+	}
+	return true
+}
+
+// applyClipMask 将局部覆盖图像与当前块裁剪蒙版逐像素相乘并返回是否存在非零覆盖
+// 入参: coverage 局部覆盖图像, mask 块裁剪蒙版, offset 局部区域在块内左上偏移
+// 返回: image.Image 相乘后的覆盖图像, bool 是否存在非零覆盖
+func applyClipMask(coverage, mask image.Image, offset image.Point) (image.Image, bool) {
+	if dst, ok := coverage.(*image.RGBA); ok {
+		if src, ok2 := mask.(*image.RGBA); ok2 {
+			any := false
+			tw, th := dst.Rect.Dx(), dst.Rect.Dy()
+			sw, sh := src.Rect.Dx(), src.Rect.Dy()
+			for y := range th {
+				sy := offset.Y + y
+				dRow := dst.Pix[y*dst.Stride : y*dst.Stride+tw*4]
+				if sy < 0 || sy >= sh {
+					clear(dRow)
+					continue
+				}
+				sRow := src.Pix[sy*src.Stride:]
+				for x := range tw {
+					dOff := x * 4
+					a := dRow[dOff+3]
+					if a == 0 {
+						continue
+					}
+					sx := offset.X + x
+					if sx < 0 || sx >= sw {
+						dRow[dOff], dRow[dOff+1], dRow[dOff+2], dRow[dOff+3] = 0, 0, 0, 0
+						continue
+					}
+					m := sRow[sx*4+3]
+					if m == 255 {
+						any = true
+						continue
+					}
+					if m == 0 {
+						dRow[dOff], dRow[dOff+1], dRow[dOff+2], dRow[dOff+3] = 0, 0, 0, 0
+						continue
+					}
+					v := uint8((uint32(a)*uint32(m) + 127) / 255)
+					dRow[dOff], dRow[dOff+1], dRow[dOff+2], dRow[dOff+3] = v, v, v, v
+					if v != 0 {
+						any = true
+					}
+				}
+			}
+			return dst, any
+		}
+	}
+	bounds := coverage.Bounds()
+	out := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
+	any := false
+	for y := range bounds.Dy() {
+		for x := range bounds.Dx() {
+			a := baseimage.AlphaAt(coverage, x, y)
+			if a == 0 {
+				continue
+			}
+			m := baseimage.AlphaAt(mask, offset.X+x, offset.Y+y)
+			if m == 0 {
+				continue
+			}
+			v := uint8((uint64(a)*uint64(m)/65535 + 128) >> 8)
+			if v != 0 {
+				any = true
+				off := y*out.Stride + x*4
+				out.Pix[off], out.Pix[off+1], out.Pix[off+2], out.Pix[off+3] = v, v, v, v
+			}
+		}
+	}
+	return out, any
+}
+
+// directTextMark 提取可参与同行合并的直通文本图元，兼容逐字文本对象隐式组
+// 入参: node 合成节点
+// 返回: *pdfgo.TextMark 文本图元, bool 是否可提取
+func directTextMark(node pdfCompositeNode) (*pdfgo.TextMark, bool) {
+	if len(node.forms) != 0 {
+		return nil, false
+	}
+	if node.text != nil && node.group == nil {
+		return node.text, true
+	}
+	if node.textObject != nil && node.group != nil && node.group.Alpha == 1 && node.group.SoftMask == nil && node.group.ColorSpace == nil && codecpdf.NormalBlend(node.group.BlendMode) && len(node.children) == 1 {
+		child := node.children[0]
+		if child.text != nil && child.group == nil && len(child.forms) == 0 && (!node.group.Knockout || len(child.text.Glyphs) == 1 || canMergeDirectTextMark(child.text)) {
+			return child.text, true
+		}
+	}
+	return nil, false
+}
+
+// pdfSameColorSpace 判断两个颜色空间指针是否等价
+// 入参: a 首空间, b 次空间
+// 返回: bool 是否等价
+func pdfSameColorSpace(a, b *pdfgo.ColorSpace) bool {
+	return a == b || a != nil && b != nil && a.Equal(b)
+}
+
+// pdfSequenceHasStructure 判断内容区段或其祖先链是否包含MCID或间接结构对象标记
+// 入参: seq 内容区段
+// 返回: bool 是否包含结构绑定语义
+func pdfSequenceHasStructure(seq *pdfgo.ContentSequence) bool {
+	for cur := seq; cur != nil; cur = cur.Parent {
+		if cur.Properties["MCID"] != nil || cur.Object != (pdfgo.Reference{}) {
+			return true
+		}
+	}
+	return false
+}
+
+// pdfSameTextStyle 判断两个直通纯色文本图元的绘制样式是否完全等价
+// 入参: a 首样式, b 后续样式, mode 文本渲染模式
+// 返回: bool 是否完全等价
+func pdfSameTextStyle(a, b pdfgo.Style, mode int) bool {
+	if a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.RenderingIntent != b.RenderingIntent || a.ColorConversion != b.ColorConversion || a.SoftMask != b.SoftMask || a.Transfer != b.Transfer || a.Halftone != b.Halftone || !sameClipChain(a.Clips, b.Clips) {
+		return false
+	}
+	if mode != 1 {
+		if a.Fill.Tiling != nil || b.Fill.Tiling != nil || a.Fill.Axial != nil || b.Fill.Axial != nil || a.Fill.Radial != nil || b.Fill.Radial != nil || a.Fill.Mesh != nil || b.Fill.Mesh != nil || a.Fill.Function != nil || b.Fill.Function != nil || a.Fill.Shading != nil || b.Fill.Shading != nil || !pdfSameGroupPaint(a.Fill, b.Fill) {
+			return false
+		}
+	}
+	if mode == 1 || mode == 2 {
+		if a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPhase != b.DashPhase || a.StrokeAdjust != b.StrokeAdjust || !slices.Equal(a.Dash, b.Dash) || a.Stroke.Tiling != nil || b.Stroke.Tiling != nil || a.Stroke.Axial != nil || b.Stroke.Axial != nil || a.Stroke.Radial != nil || b.Stroke.Radial != nil || a.Stroke.Mesh != nil || b.Stroke.Mesh != nil || a.Stroke.Function != nil || b.Stroke.Function != nil || a.Stroke.Shading != nil || b.Stroke.Shading != nil || !pdfSameGroupPaint(a.Stroke, b.Stroke) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfGlyphAdvance 估算字形在文本坐标系中的水平前进宽
+// 入参: glyph 字形, size 字号, hscale 水平缩放
+// 返回: float64 文本坐标系前进宽
+func pdfGlyphAdvance(glyph pdfgo.Glyph, size, hscale float64) float64 {
+	if finite(glyph.Width) && glyph.Width > 0 {
+		return glyph.Width / 1000 * size * hscale
+	}
+	return 0.5 * size * hscale
+}
+
+// canMergeDirectTextMark 检查单个直通文本图元是否具备同行合并前提
+// 入参: mark 文本图元
+// 返回: bool 是否允许参与同行合并
+func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
+	if mark == nil || mark.Font == nil || mark.Font.Subtype == "Type3" || mark.Font.Vertical || mark.Size <= 0 || mark.HorizontalScale <= 0 || mark.Clip != nil || mark.Replacement != nil || (mark.Mode != 0 && mark.Mode != 1 && mark.Mode != 2 && mark.Mode != 3) || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
+		return false
+	}
+	s := mark.Style
+	if s.SoftMask != nil || s.Transfer != nil || s.Halftone != nil || s.AlphaIsShape || s.FillOverprint || !codecpdf.NormalBlend(s.BlendMode) {
+		return false
+	}
+	if mark.Mode != 1 {
+		f := s.Fill
+		if mark.Mode != 3 && f.Alpha != 1 {
+			return false
+		}
+		if f.Tiling != nil || f.Axial != nil || f.Radial != nil || f.Mesh != nil || f.Function != nil || f.Shading != nil {
+			return false
+		}
+	}
+	if mark.Mode == 1 || mark.Mode == 2 {
+		st := s.Stroke
+		if s.StrokeOverprint || st.Alpha != 1 || st.Tiling != nil || st.Axial != nil || st.Radial != nil || st.Mesh != nil || st.Function != nil || st.Shading != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeDirectTextNodesWithMatrix 按页面变换矩阵以1e-4毫米基线精度严格无损合并同层相邻同行同样式文本图元
+// 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, pageMatrix 页面变换矩阵, hasDocStructure 文档是否存在逻辑结构树, allow 可选后续节点直通校验
+// 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
+func mergeDirectTextNodesWithMatrix(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, pageMatrix pdfgo.Matrix, hasDocStructure bool, allow func(pdfCompositeNode) bool) (pdfgo.TextMark, int, bool) {
+	if !canMergeDirectTextMark(first) || start+1 >= len(nodes) {
+		return pdfgo.TextMark{}, start + 1, false
+	}
+	inv0, ok := first.Matrix.Inverse()
+	if !ok {
+		return pdfgo.TextMark{}, start + 1, false
+	}
+	pageTextM := pageMatrix.Mul(first.Matrix)
+	yScale := math.Hypot(pageTextM[2], pageTextM[3])
+	if yScale <= 0 || !finite(yScale) {
+		return pdfgo.TextMark{}, start + 1, false
+	}
+	yTol := 1e-4 / yScale
+	em := first.Size * first.HorizontalScale
+	minStep, maxStep, maxGap := -0.05*em, 4.0*em, 2.5*em
+	lastPos := first.Positions[len(first.Positions)-1]
+	prevX, prevY := lastPos.X, lastPos.Y
+	baseY := first.Positions[0].Y
+	prevGlyph := first.Glyphs[len(first.Glyphs)-1]
+	firstHasStruct := hasDocStructure || pdfSequenceHasStructure(first.Sequence)
+	end := start + 1
+	totalGlyphs := len(first.Glyphs)
+	for end < len(nodes) {
+		if allow != nil && !allow(nodes[end]) {
+			break
+		}
+		m, ok := directTextMark(nodes[end])
+		if !ok {
+			break
+		}
+		if m.Font != first.Font || m.Size != first.Size || m.HorizontalScale != first.HorizontalScale || m.Mode != first.Mode || m.Clip != nil || m.Replacement != nil || len(m.Glyphs) == 0 || len(m.Glyphs) != len(m.Positions) {
+			break
+		}
+		if (m.Mode == 1 || m.Mode == 2) && m.StrokeMatrix != first.StrokeMatrix {
+			break
+		}
+		if m.Sequence != first.Sequence && (firstHasStruct || pdfSequenceHasStructure(m.Sequence)) {
+			break
+		}
+		if m.Matrix[0] != first.Matrix[0] || m.Matrix[1] != first.Matrix[1] || m.Matrix[2] != first.Matrix[2] || m.Matrix[3] != first.Matrix[3] {
+			break
+		}
+		if !pdfSameTextStyle(first.Style, m.Style, first.Mode) {
+			break
+		}
+		dx, dy := m.Matrix[4]-first.Matrix[4], m.Matrix[5]-first.Matrix[5]
+		ox, oy := inv0[0]*dx+inv0[2]*dy, inv0[1]*dx+inv0[3]*dy
+		if !finite(ox) || !finite(oy) {
+			break
+		}
+		firstPt := pdfgo.Point{X: m.Positions[0].X + ox, Y: m.Positions[0].Y + oy}
+		if !finite(firstPt.X) || !finite(firstPt.Y) || math.Abs(firstPt.Y-prevY) > yTol || math.Abs(firstPt.Y-baseY) > yTol {
+			break
+		}
+		stepX := firstPt.X - prevX
+		refAdv := math.Min(pdfGlyphAdvance(prevGlyph, first.Size, first.HorizontalScale), em)
+		if stepX < minStep || stepX > maxStep || stepX-refAdv > maxGap {
+			break
+		}
+		valid := true
+		for _, pt := range m.Positions {
+			if !finite(pt.X+ox) || !finite(pt.Y+oy) {
+				valid = false
+				break
+			}
+		}
+		if !valid {
+			break
+		}
+		tail := m.Positions[len(m.Positions)-1]
+		prevX, prevY = tail.X+ox, tail.Y+oy
+		prevGlyph = m.Glyphs[len(m.Glyphs)-1]
+		totalGlyphs += len(m.Glyphs)
+		end++
+	}
+	if end == start+1 {
+		return pdfgo.TextMark{}, end, false
+	}
+	merged := *first
+	merged.Glyphs = make([]pdfgo.Glyph, 0, totalGlyphs)
+	merged.Positions = make([]pdfgo.Point, 0, totalGlyphs)
+	merged.Glyphs = append(merged.Glyphs, first.Glyphs...)
+	merged.Positions = append(merged.Positions, first.Positions...)
+	for k := start + 1; k < end; k++ {
+		m, _ := directTextMark(nodes[k])
+		dx, dy := m.Matrix[4]-first.Matrix[4], m.Matrix[5]-first.Matrix[5]
+		ox, oy := inv0[0]*dx+inv0[2]*dy, inv0[1]*dx+inv0[3]*dy
+		for _, pt := range m.Positions {
+			mapped := pdfgo.Point{X: pt.X + ox, Y: pt.Y + oy}
+			if math.Abs(mapped.Y-baseY) <= yTol {
+				mapped.Y = baseY
+			}
+			merged.Positions = append(merged.Positions, mapped)
+		}
+		merged.Glyphs = append(merged.Glyphs, m.Glyphs...)
+	}
+	return merged, end, true
+}
+
+// pdfNodeHasHalftone 递归检查图元或透明组是否包含网屏设置
+// 入参: node 待检查图元或透明组指针
+// 返回: bool 是否含网屏设置
+func pdfNodeHasHalftone(node *pdfCompositeNode) bool {
+	if node.group != nil {
+		for i := range node.children {
+			if pdfNodeHasHalftone(&node.children[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	s, _, _ := node.stylePtr()
+	return s.Halftone != nil
+}
+
+// pdfBoxesDisjoint 用O(N log N)扫描线检测一组页面包围盒在给定安全余量下是否两两互不相交
+// 入参: boxes 页面包围盒切片, pad 抗锯齿安全余量
+// 返回: bool 是否全部两两互不相交
+func pdfBoxesDisjoint(boxes []Box, pad float64) bool {
+	if len(boxes) <= 1 {
+		return true
+	}
+	type indexedBox struct {
+		x0, y0, x1, y1 float64
+	}
+	valid := make([]indexedBox, 0, len(boxes))
+	for _, b := range boxes {
+		if !finite(b.X) || !finite(b.Y) || !finite(b.W) || !finite(b.H) {
+			return false
+		}
+		if b.W <= 0 || b.H <= 0 {
+			continue
+		}
+		valid = append(valid, indexedBox{x0: b.X - pad, y0: b.Y - pad, x1: b.X + b.W + pad, y1: b.Y + b.H + pad})
+	}
+	if len(valid) <= 1 {
+		return true
+	}
+	slices.SortFunc(valid, func(a, b indexedBox) int {
+		if a.x0 < b.x0 {
+			return -1
+		}
+		if a.x0 > b.x0 {
+			return 1
+		}
+		if a.y0 < b.y0 {
+			return -1
+		}
+		if a.y0 > b.y0 {
+			return 1
+		}
+		return 0
+	})
+	for i := range valid {
+		ai := valid[i]
+		for j := i + 1; j < len(valid); j++ {
+			bj := valid[j]
+			if bj.x0 >= ai.x1 {
+				break
+			}
+			if bj.y0 < ai.y1 && bj.y1 > ai.y0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// scaleCompositeNodeAlpha 返回不透明度已乘以alpha的新节点副本，绝不修改原始节点内存
+// 入参: node 原始合成节点, alpha 待乘入的不透明度因子
+// 返回: pdfCompositeNode 更新不透明度后的节点副本
+func scaleCompositeNodeAlpha(node pdfCompositeNode, alpha float64) pdfCompositeNode {
+	node.forms = nil
+	if node.group != nil {
+		g := *node.group
+		combined := g.Alpha * alpha
+		g.Alpha = 1
+		g.Reference = pdfgo.Reference{}
+		g.Stream = nil
+		children := make([]pdfCompositeNode, len(node.children))
+		for i := range node.children {
+			children[i] = scaleCompositeNodeAlpha(node.children[i], combined)
+		}
+		node.group = &g
+		node.children = children
+		return node
+	}
+	if node.path != nil {
+		m := *node.path
+		m.Style.Fill.Alpha *= alpha
+		m.Style.Stroke.Alpha *= alpha
+		node.path = &m
+		return node
+	}
+	if node.text != nil {
+		m := *node.text
+		m.Style.Fill.Alpha *= alpha
+		m.Style.Stroke.Alpha *= alpha
+		node.text = &m
+		return node
+	}
+	if node.image != nil {
+		m := *node.image
+		m.Style.Fill.Alpha *= alpha
+		node.image = &m
+		return node
+	}
+	return node
+}
+
+// attachClipToNode 递归为节点树附加矢量裁剪路径并生成新副本，不修改原始节点
+// 入参: node 原始节点, clip 矢量裁剪路径
+// 返回: pdfCompositeNode 附加裁剪后的节点副本
+func attachClipToNode(node pdfCompositeNode, clip pdfgo.Path) pdfCompositeNode {
+	node.forms = nil
+	if node.group != nil {
+		g := *node.group
+		g.Reference = pdfgo.Reference{}
+		g.Stream = nil
+		children := make([]pdfCompositeNode, len(node.children))
+		for i := range node.children {
+			children[i] = attachClipToNode(node.children[i], clip)
+		}
+		node.group = &g
+		node.children = children
+		return node
+	}
+	if node.path != nil {
+		m := *node.path
+		m.Style.Clips = m.Style.Clips.Append(clip)
+		node.path = &m
+		return node
+	}
+	if node.text != nil {
+		m := *node.text
+		m.Style.Clips = m.Style.Clips.Append(clip)
+		node.text = &m
+		return node
+	}
+	if node.image != nil {
+		m := *node.image
+		m.Style.Clips = m.Style.Clips.Append(clip)
+		node.image = &m
+		return node
+	}
+	return node
+}
+
+// compositeNodeHasText 递归检测可见合成节点子树中是否包含非零不透明度文字图元
+// 入参: node 合成节点
+// 返回: bool 是否包含有效文字图元
+func compositeNodeHasText(node pdfCompositeNode) bool {
+	if node.group != nil && node.group.Alpha <= 0 {
+		return false
+	}
+	if node.text != nil {
+		_, fill, stroke := node.style()
+		if (fill || stroke) && (!fill || node.text.Style.Fill.Alpha <= 0) && (!stroke || node.text.Style.Stroke.Alpha <= 0) {
+			return false
+		}
+		return true
+	}
+	for i := range node.children {
+		if compositeNodeHasText(node.children[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// compositeClipContainsPath 判断目标裁剪链中是否已存在等价裁剪路径
+// 入参: chain 裁剪链表, target 待查路径
+// 返回: bool 是否已包含
+func compositeClipContainsPath(chain *pdfgo.ClipNode, target pdfgo.Path) bool {
+	for cur := chain; cur != nil; cur = cur.Parent {
+		if sameClipPath(cur.Path, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeCompositeClips 将父节点继承的裁剪链无重复合并到子节点裁剪链
+// 入参: outer 父级裁剪链, inner 子级裁剪链
+// 返回: *pdfgo.ClipNode 合并后的裁剪链
+func mergeCompositeClips(outer, inner *pdfgo.ClipNode) *pdfgo.ClipNode {
+	if outer == nil {
+		return inner
+	}
+	if inner == nil {
+		return outer
+	}
+	merged := inner
+	for _, clipPath := range outer.Slice() {
+		if !compositeClipContainsPath(merged, clipPath) {
+			merged = merged.Append(clipPath)
+		}
+	}
+	return merged
+}
+
+// compositeWriteTileOutput 将合成块像素转换到sRGB并写入输出图像，优先使用批量ColorConverter转换与暂存缓冲复用
+// 入参: ctx 取消Context, pixels 合成像素, output 输出图像, x 块左偏移, y 块上偏移, width 块宽, height 块高, space 混合空间, flatten 是否平铺白底, transfers 传递函数表, previousTransfers 背景传递函数表, device 设备空间名, scratch 可选复用暂存器
+// 返回: error 转换或取消错误
+func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, output *image.NRGBA, x, y, width, height int, space *pdfgo.ColorSpace, flatten bool, transfers, previousTransfers []*pdfgo.TransferFunction, device pdfgo.Name, scratch *pdfCompositeScratch) error {
+	srgbSpace := &pdfgo.ColorSpace{Model: "DeviceRGB"}
+	fastSRGB := transfers == nil && space.SRGBEquivalent()
+	fastGray := transfers == nil && space != nil && space.Model == "DeviceGray" && !space.Calibrated()
+	fastCMYK := transfers == nil && space != nil && space.Model == "DeviceCMYK" && !space.Calibrated()
+	var converter pdfgo.ColorConverter
+	useBatch := false
+	srcComp := 0
+	if transfers == nil && !fastSRGB && !fastGray && !fastCMYK && space != nil {
+		var err error
+		converter, err = srgbSpace.PrepareConversion(space, "RelativeColorimetric", pdfgo.ColorConversion{})
+		if err != nil {
+			return err
+		}
+		if space.Model != "Lab" && converter.SourceComponents() > 0 && converter.DestinationComponents() == 3 {
+			srcComp = converter.SourceComponents()
+			useBatch = true
+		}
+	}
+	writeRows := func(y0, y1 int, reuse *pdfCompositeScratch) error {
+		var batchSrc []float64
+		var batchDst []float64
+		var batchCols []int
+		if useBatch {
+			needSrc := width * srcComp
+			needDst := width * 3
+			if reuse != nil {
+				if cap(reuse.batchSrc) < needSrc {
+					reuse.batchSrc = make([]float64, 0, needSrc)
+				}
+				if cap(reuse.batchDst) < needDst {
+					reuse.batchDst = make([]float64, 0, needDst)
+				}
+				if cap(reuse.batchIdx) < width {
+					reuse.batchIdx = make([]int, 0, width)
+				}
+				batchSrc = reuse.batchSrc[:0]
+				batchDst = reuse.batchDst[:0]
+				batchCols = reuse.batchIdx[:0]
+			} else {
+				batchSrc = make([]float64, 0, needSrc)
+				batchDst = make([]float64, 0, needDst)
+				batchCols = make([]int, 0, width)
+			}
+		}
+		var colorValues [4]float64
+		var colorRGB [3]float64
+		var convIn [4]float64
+		var trIn [4]float64
+		colorReady := false
+		for ry := y0; ry < y1; ry++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rowStart := ry * width
+			pixRow := output.Pix[(y+ry)*output.Stride+x*4:]
+			if useBatch {
+				batchSrc = batchSrc[:0]
+				batchCols = batchCols[:0]
+				for rx := range width {
+					pixel := &pixels[rowStart+rx]
+					if pixel.Effect == 0 {
+						continue
+					}
+					batchSrc = append(batchSrc, pixel.Values[:srcComp]...)
+					batchCols = append(batchCols, rx)
+				}
+				if len(batchCols) == 0 {
+					continue
+				}
+				batchDst = batchDst[:len(batchCols)*3]
+				if err := converter.ConvertSlice(batchDst, batchSrc); err != nil {
+					return err
+				}
+				for idx, rx := range batchCols {
+					pixel := &pixels[rowStart+rx]
+					r, g, b := batchDst[idx*3], batchDst[idx*3+1], batchDst[idx*3+2]
+					alpha := pixel.Alpha
+					if flatten {
+						invA := 1 - alpha
+						r = alpha*r + invA
+						g = alpha*g + invA
+						b = alpha*b + invA
+						alpha = 1
+					}
+					off := rx * 4
+					pixRow[off] = uint8(math.Round(r * 255))
+					pixRow[off+1] = uint8(math.Round(g * 255))
+					pixRow[off+2] = uint8(math.Round(b * 255))
+					pixRow[off+3] = uint8(math.Round(alpha * 255))
+				}
+				continue
+			}
+			for rx := range width {
+				i := rowStart + rx
+				pixel := &pixels[i]
+				if pixel.Effect == 0 && (transfers == nil || transfers[i] == previousTransfers[i]) {
+					continue
+				}
+				var rgb [3]float64
+				var err error
+				if fastSRGB {
+					rgb = [3]float64{pixel.Values[0], pixel.Values[1], pixel.Values[2]}
+				} else if fastGray {
+					g := pixel.Values[0]
+					rgb = [3]float64{g, g, g}
+				} else if fastCMYK {
+					k := 1 - pixel.Values[3]
+					rgb = [3]float64{(1 - pixel.Values[0]) * k, (1 - pixel.Values[1]) * k, (1 - pixel.Values[2]) * k}
+				} else if transfers != nil && device == "DeviceCMYK" {
+					trIn = pixel.Values
+					if flatten {
+						for j := range trIn {
+							trIn[j] *= pixel.Alpha
+						}
+					}
+					trIn, err = transfers[i].Apply(trIn[:], device, "")
+					if err == nil {
+						rgb, err = codecpdf.OutputColor(space, trIn)
+					}
+				} else if transfers != nil {
+					convIn = pixel.Values
+					rgb, err = space.SRGB(convIn[:space.Components()], "RelativeColorimetric")
+				} else {
+					if colorReady && pixel.Values == colorValues {
+						rgb = colorRGB
+					} else {
+						convIn = pixel.Values
+						converted, convErr := converter.Convert(convIn[:space.Components()])
+						if convErr != nil {
+							err = convErr
+						} else {
+							rgb = [3]float64{converted[0], converted[1], converted[2]}
+							colorValues, colorRGB, colorReady = pixel.Values, rgb, true
+						}
+					}
+				}
+				if err != nil {
+					return err
+				}
+				alpha := pixel.Alpha
+				if flatten {
+					if transfers == nil || device != "DeviceCMYK" {
+						for j := range rgb {
+							rgb[j] = pixel.Alpha*rgb[j] + 1 - pixel.Alpha
+						}
+					}
+					alpha = 1
+				}
+				if transfers != nil && device != "DeviceCMYK" && transfers[i] != nil {
+					trIn[0], trIn[1], trIn[2] = rgb[0], rgb[1], rgb[2]
+					applied, tErr := transfers[i].Apply(trIn[:3], "DeviceRGB", "")
+					if tErr != nil {
+						return tErr
+					}
+					copy(rgb[:], applied[:3])
+				}
+				off := rx * 4
+				pixRow[off] = uint8(math.Round(rgb[0] * 255))
+				pixRow[off+1] = uint8(math.Round(rgb[1] * 255))
+				pixRow[off+2] = uint8(math.Round(rgb[2] * 255))
+				pixRow[off+3] = uint8(math.Round(alpha * 255))
+			}
+		}
+		return nil
+	}
+	workers := conversionWorkers(ctx)
+	if workers > 1 && transfers == nil && !fastSRGB && !fastGray && !fastCMYK && height >= 32 && width*height >= 4096 {
+		if workers > height/8 {
+			workers = max(1, height/8)
+		}
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		for w := range workers {
+			y0 := w * height / workers
+			y1 := (w + 1) * height / workers
+			wg.Add(1)
+			go func(idx, startY, endY int) {
+				defer wg.Done()
+				errs[idx] = writeRows(startY, endY, nil)
+			}(w, y0, y1)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return writeRows(0, height, scratch)
+}
+
+// release 释放工作Goroutine私有合成缓冲并将可复用NRGBA切片归还全局分档池供后续文档复用
+func (lb *pdfCompositeLocalBuf) release() {
+	if lb == nil {
+		return
+	}
+	if cap(lb.nrgbaPix) > 0 && cap(lb.nrgbaPix) <= pdfCompositeNRGBAMaxBytes {
+		if idx, _ := pdfNRGBABucketIndex(cap(lb.nrgbaPix)); idx >= 0 {
+			pix := lb.nrgbaPix[:0]
+			pdfCompositeNRGBABucketPools[idx].Put(&pix)
+		}
+	}
+	*lb = pdfCompositeLocalBuf{}
 }
 
 // reset 清空当前页使用的全部块内指针引用并复位索引，保留最多8个块供后续页面零分配复用
@@ -696,641 +1617,6 @@ func (n pdfCompositeNode) groupCacheKey() pdfGroupCacheKey {
 	return key
 }
 
-// expandDirty 将绘制影响区域并入当前合成器的有效脏矩形
-// 入参: r 局部像素区域
-func (c *pdfCompositor) expandDirty(r image.Rectangle) {
-	if r.Empty() {
-		return
-	}
-	if c.dirty.Empty() {
-		c.dirty = r
-		return
-	}
-	c.dirty = c.dirty.Union(r)
-}
-
-// ensureCompositePool 按需为当前导入器初始化长生命周期合成缓冲池
-// 返回: *pdfCompositePool 合成缓冲池
-func (p *pdfImporter) ensureCompositePool() *pdfCompositePool {
-	if p.compositePool == nil {
-		p.compositePool = &pdfCompositePool{}
-	}
-	return p.compositePool
-}
-
-// pdfNRGBABucketIndex 计算指定字节数对应的2的幂次分档索引与档位容量
-// 入参: need 所需字节数
-// 返回: int 分档索引，越界返回-1, int 档位容量
-func pdfNRGBABucketIndex(need int) (int, int) {
-	if need <= 0 || need > pdfCompositeNRGBAMaxBytes {
-		return -1, 0
-	}
-	capSize := 1 << pdfCompositeNRGBAMinBucket
-	idx := 0
-	for capSize < need {
-		capSize <<= 1
-		idx++
-	}
-	return idx, capSize
-}
-
-// serialLocalBuf 仅在无并行瓦片协程活跃时返回工作协程私有无锁缓冲
-// 返回: *pdfCompositeLocalBuf 私有缓冲或nil
-func (p *pdfImporter) serialLocalBuf() *pdfCompositeLocalBuf {
-	if p.localBuf != nil && (p.inParallelTiles == nil || p.inParallelTiles.Load() == 0) {
-		return p.localBuf
-	}
-	return nil
-}
-
-// acquireCompositeScratch 优先无锁借用工作协程私有暂存器，重入时回退文档级分锁池
-// 返回: *pdfCompositeScratch 暂存器, bool 是否来自文档主池
-func (p *pdfImporter) acquireCompositeScratch() (*pdfCompositeScratch, bool) {
-	if lb := p.serialLocalBuf(); lb != nil && !lb.scratchBusy {
-		lb.scratchBusy = true
-		if lb.scratch == nil {
-			lb.scratch = &pdfCompositeScratch{}
-		}
-		return lb.scratch, true
-	}
-	if p.compositePool != nil {
-		pool := p.compositePool
-		pool.scratchMu.Lock()
-		if n := len(pool.scratches); n > 0 {
-			s := pool.scratches[n-1]
-			pool.scratches[n-1] = nil
-			pool.scratches = pool.scratches[:n-1]
-			pool.scratchMu.Unlock()
-			return s, true
-		}
-		pool.scratchMu.Unlock()
-		return &pdfCompositeScratch{}, true
-	}
-	return acquireCompositeScratch(), false
-}
-
-// releaseCompositeScratch 归还暂存器至私有无锁槽、文档级分锁池或全局池
-// 入参: s 待归还暂存器, fromMain 是否来自文档主池
-func (p *pdfImporter) releaseCompositeScratch(s *pdfCompositeScratch, fromMain bool) {
-	if s == nil {
-		return
-	}
-	if lb := p.serialLocalBuf(); lb != nil && lb.scratchBusy && lb.scratch == s {
-		lb.scratchBusy = false
-		return
-	}
-	if fromMain && p.compositePool != nil {
-		pool := p.compositePool
-		pool.scratchMu.Lock()
-		if len(pool.scratches) < 24 {
-			pool.scratches = append(pool.scratches, s)
-			pool.scratchMu.Unlock()
-			return
-		}
-		pool.scratchMu.Unlock()
-	}
-	releaseCompositeScratch(s)
-}
-
-// acquireTileRGBA32F 优先无锁借用私有16字节预乘瓦片缓冲，重入时回退文档级分锁池
-// 入参: count 所需像素数
-// 返回: []codecpdf.RGBA32F 已清零像素切片, bool 是否来自文档主池
-func (p *pdfImporter) acquireTileRGBA32F(count int) ([]codecpdf.RGBA32F, bool) {
-	if lb := p.serialLocalBuf(); lb != nil && !lb.rgba32fBusy {
-		lb.rgba32fBusy = true
-		if cap(lb.tileRGBA32F) < count {
-			allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
-			lb.tileRGBA32F = make([]codecpdf.RGBA32F, count, allocCap)
-		}
-		return lb.tileRGBA32F[:count], true
-	}
-	if p.compositePool != nil {
-		pool := p.compositePool
-		pool.tileMu.Lock()
-		for i := len(pool.tileRGBA32Fs) - 1; i >= 0; i-- {
-			if cap(pool.tileRGBA32Fs[i]) >= count {
-				buf := pool.tileRGBA32Fs[i]
-				pool.tileRGBA32Fs[i] = pool.tileRGBA32Fs[len(pool.tileRGBA32Fs)-1]
-				pool.tileRGBA32Fs[len(pool.tileRGBA32Fs)-1] = nil
-				pool.tileRGBA32Fs = pool.tileRGBA32Fs[:len(pool.tileRGBA32Fs)-1]
-				pool.tileMu.Unlock()
-				return buf[:count], true
-			}
-		}
-		pool.tileMu.Unlock()
-		allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
-		return make([]codecpdf.RGBA32F, count, allocCap), true
-	}
-	if v := pdfCompositeTileRGBA32FPool.Get(); v != nil {
-		buf := *v.(*[]codecpdf.RGBA32F)
-		if cap(buf) >= count {
-			return buf[:count], false
-		}
-	}
-	allocCap := count
-	if allocCap > 0 && allocCap < pdfCompositeTileSize*pdfCompositeTileSize {
-		allocCap = pdfCompositeTileSize * pdfCompositeTileSize
-	}
-	return make([]codecpdf.RGBA32F, count, allocCap), false
-}
-
-// releaseTileRGBA32F 归还已清零的16字节预乘瓦片主缓冲
-// 入参: buf 已清零缓冲, fromMain 是否来自文档主池
-func (p *pdfImporter) releaseTileRGBA32F(buf []codecpdf.RGBA32F, fromMain bool) {
-	if cap(buf) == 0 {
-		return
-	}
-	if lb := p.serialLocalBuf(); lb != nil && lb.rgba32fBusy && cap(lb.tileRGBA32F) > 0 && &buf[:1][0] == &lb.tileRGBA32F[:1][0] {
-		lb.rgba32fBusy = false
-		return
-	}
-	if cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
-		return
-	}
-	if fromMain && p.compositePool != nil {
-		pool := p.compositePool
-		pool.tileMu.Lock()
-		if len(pool.tileRGBA32Fs) < 24 {
-			pool.tileRGBA32Fs = append(pool.tileRGBA32Fs, buf[:0])
-			pool.tileMu.Unlock()
-			return
-		}
-		pool.tileMu.Unlock()
-	}
-	b := buf[:0]
-	pdfCompositeTileRGBA32FPool.Put(&b)
-}
-
-// acquireTile32P 优先无锁借用私有24字节预乘瓦片缓冲，重入时回退文档级分锁池
-// 入参: count 所需像素数
-// 返回: []codecpdf.CompositePixel32P 已清零像素切片, bool 是否来自文档主池
-func (p *pdfImporter) acquireTile32P(count int) ([]codecpdf.CompositePixel32P, bool) {
-	if lb := p.serialLocalBuf(); lb != nil && !lb.tile32PBusy {
-		lb.tile32PBusy = true
-		if cap(lb.tile32P) < count {
-			allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
-			lb.tile32P = make([]codecpdf.CompositePixel32P, count, allocCap)
-		}
-		return lb.tile32P[:count], true
-	}
-	if p.compositePool != nil {
-		pool := p.compositePool
-		pool.tileMu.Lock()
-		for i := len(pool.tile32Ps) - 1; i >= 0; i-- {
-			if cap(pool.tile32Ps[i]) >= count {
-				buf := pool.tile32Ps[i]
-				pool.tile32Ps[i] = pool.tile32Ps[len(pool.tile32Ps)-1]
-				pool.tile32Ps[len(pool.tile32Ps)-1] = nil
-				pool.tile32Ps = pool.tile32Ps[:len(pool.tile32Ps)-1]
-				pool.tileMu.Unlock()
-				return buf[:count], true
-			}
-		}
-		pool.tileMu.Unlock()
-		allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
-		return make([]codecpdf.CompositePixel32P, count, allocCap), true
-	}
-	if v := pdfCompositeTile32PPool.Get(); v != nil {
-		buf := *v.(*[]codecpdf.CompositePixel32P)
-		if cap(buf) >= count {
-			return buf[:count], false
-		}
-	}
-	allocCap := count
-	if allocCap > 0 && allocCap < pdfCompositeTileSize*pdfCompositeTileSize {
-		allocCap = pdfCompositeTileSize * pdfCompositeTileSize
-	}
-	return make([]codecpdf.CompositePixel32P, count, allocCap), false
-}
-
-// releaseTile32P 归还已清零的24字节预乘瓦片主缓冲
-// 入参: buf 已清零缓冲, fromMain 是否来自文档主池
-func (p *pdfImporter) releaseTile32P(buf []codecpdf.CompositePixel32P, fromMain bool) {
-	if cap(buf) == 0 {
-		return
-	}
-	if lb := p.serialLocalBuf(); lb != nil && lb.tile32PBusy && cap(lb.tile32P) > 0 && &buf[:1][0] == &lb.tile32P[:1][0] {
-		lb.tile32PBusy = false
-		return
-	}
-	if cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
-		return
-	}
-	if fromMain && p.compositePool != nil {
-		pool := p.compositePool
-		pool.tileMu.Lock()
-		if len(pool.tile32Ps) < 24 {
-			pool.tile32Ps = append(pool.tile32Ps, buf[:0])
-			pool.tileMu.Unlock()
-			return
-		}
-		pool.tileMu.Unlock()
-	}
-	b := buf[:0]
-	pdfCompositeTile32PPool.Put(&b)
-}
-
-// acquireTile64 优先无锁借用私有双精度瓦片缓冲，重入时回退文档级分锁池
-// 入参: count 所需像素数
-// 返回: []pdfCompositePixel 瓦片缓冲, bool 是否来自文档主池
-func (p *pdfImporter) acquireTile64(count int) ([]pdfCompositePixel, bool) {
-	if lb := p.serialLocalBuf(); lb != nil && !lb.tile64Busy {
-		lb.tile64Busy = true
-		if cap(lb.tile64) < count {
-			allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
-			lb.tile64 = make([]pdfCompositePixel, count, allocCap)
-		}
-		return lb.tile64[:count], true
-	}
-	if p.compositePool != nil {
-		pool := p.compositePool
-		pool.tileMu.Lock()
-		for i := len(pool.tile64s) - 1; i >= 0; i-- {
-			if cap(pool.tile64s[i]) >= count {
-				buf := pool.tile64s[i]
-				pool.tile64s[i] = pool.tile64s[len(pool.tile64s)-1]
-				pool.tile64s[len(pool.tile64s)-1] = nil
-				pool.tile64s = pool.tile64s[:len(pool.tile64s)-1]
-				pool.tileMu.Unlock()
-				return buf[:count], true
-			}
-		}
-		pool.tileMu.Unlock()
-		allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
-		return make([]pdfCompositePixel, count, allocCap), true
-	}
-	return acquireCompositeTile(count), false
-}
-
-// releaseTile64 归还双精度瓦片主缓冲至私有无锁槽、文档级分锁池或全局池
-// 入参: buf 瓦片缓冲, fromMain 是否来自文档主池
-func (p *pdfImporter) releaseTile64(buf []pdfCompositePixel, fromMain bool) {
-	if cap(buf) == 0 {
-		return
-	}
-	if lb := p.serialLocalBuf(); lb != nil && lb.tile64Busy && cap(lb.tile64) > 0 && &buf[:1][0] == &lb.tile64[:1][0] {
-		lb.tile64Busy = false
-		return
-	}
-	if cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
-		return
-	}
-	if fromMain && p.compositePool != nil {
-		pool := p.compositePool
-		pool.tileMu.Lock()
-		if len(pool.tile64s) < 24 {
-			pool.tile64s = append(pool.tile64s, buf[:0])
-			pool.tileMu.Unlock()
-			return
-		}
-		pool.tileMu.Unlock()
-	}
-	releaseCompositeTile(buf)
-}
-
-// putNRGBAPixToPool 将NRGBA切片按容量归还至分桶独立锁文档池或全局分档池
-// 入参: pix 待归还底层像素切片
-func (p *pdfImporter) putNRGBAPixToPool(pix []byte) {
-	c := cap(pix)
-	if c == 0 || c > pdfCompositeNRGBAMaxBytes {
-		return
-	}
-	idx, _ := pdfNRGBABucketIndex(c)
-	if idx < 0 {
-		return
-	}
-	pix = pix[:0]
-	if p.compositePool != nil {
-		pool := p.compositePool
-		if pool.nrgbaBytes.Load()+int64(c) <= pdfCompositeNRGBAPoolCap {
-			pool.nrgbaMu[idx].Lock()
-			if len(pool.nrgbaBuckets[idx]) < 8 {
-				pool.nrgbaBuckets[idx] = append(pool.nrgbaBuckets[idx], pix)
-				pool.nrgbaMu[idx].Unlock()
-				pool.nrgbaBytes.Add(int64(c))
-				return
-			}
-			pool.nrgbaMu[idx].Unlock()
-		}
-	}
-	pdfCompositeNRGBABucketPools[idx].Put(&pix)
-}
-
-// takeNRGBAPixFromPool 从分桶独立锁文档池或全局分档池借用不小于need字节的NRGBA切片，支持向上1档借用消除大块碎片分配
-// 入参: idx 起始分档索引, need 所需字节数
-// 返回: []byte 借用切片，未命中返回nil
-func (p *pdfImporter) takeNRGBAPixFromPool(idx, need int) []byte {
-	maxProbe := idx
-	if need > pdfCompositeLocalNRGBAMax {
-		maxProbe = min(idx+2, pdfCompositeNRGBABuckets-1)
-	}
-	if p.compositePool != nil {
-		pool := p.compositePool
-		for b := idx; b <= maxProbe; b++ {
-			pool.nrgbaMu[b].Lock()
-			if list := pool.nrgbaBuckets[b]; len(list) > 0 {
-				pix := list[len(list)-1]
-				list[len(list)-1] = nil
-				pool.nrgbaBuckets[b] = list[:len(list)-1]
-				pool.nrgbaMu[b].Unlock()
-				pool.nrgbaBytes.Add(-int64(cap(pix)))
-				return pix[:need]
-			}
-			pool.nrgbaMu[b].Unlock()
-		}
-	}
-	for b := idx; b <= maxProbe; b++ {
-		if v := pdfCompositeNRGBABucketPools[b].Get(); v != nil {
-			pix := *v.(*[]byte)
-			if cap(pix) >= need {
-				return pix[:need]
-			}
-		}
-	}
-	return nil
-}
-
-// acquireCompositeNRGBA 优先无锁复用工作协程私有中小缓冲，大图或重入走分桶独立锁共享池实现跨页跨核复用
-// 入参: w 图像宽度, h 图像高度, needClear 是否要求返回全零像素
-// 返回: *image.NRGBA 输出图像, bool 是否来自池化缓冲, bool 像素是否包含旧数据
-func (p *pdfImporter) acquireCompositeNRGBA(w, h int, needClear bool) (*image.NRGBA, bool, bool) {
-	need := w * h * 4
-	idx, bucketCap := pdfNRGBABucketIndex(need)
-	if idx < 0 {
-		return image.NewNRGBA(image.Rect(0, 0, w, h)), false, false
-	}
-	if lb := p.serialLocalBuf(); lb != nil && !lb.nrgbaBusy && need <= pdfCompositeLocalNRGBAMax {
-		lb.nrgbaBusy = true
-		if cap(lb.nrgbaPix) >= need {
-			pix := lb.nrgbaPix[:need]
-			if needClear {
-				clear(pix)
-				return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
-			}
-			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, true
-		}
-		if cap(lb.nrgbaPix) > 0 {
-			p.putNRGBAPixToPool(lb.nrgbaPix)
-			lb.nrgbaPix = nil
-		}
-		if pix := p.takeNRGBAPixFromPool(idx, need); pix != nil {
-			lb.nrgbaPix = pix
-			if needClear {
-				clear(pix)
-				return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
-			}
-			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, true
-		}
-		lb.nrgbaPix = make([]byte, need, bucketCap)
-		return &image.NRGBA{Pix: lb.nrgbaPix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
-	}
-	if pix := p.takeNRGBAPixFromPool(idx, need); pix != nil {
-		if needClear {
-			clear(pix)
-			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
-		}
-		return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, true
-	}
-	pix := make([]byte, need, bucketCap)
-	return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
-}
-
-// releaseCompositeNRGBA 将NRGBA底层切片无锁归还至私有槽或分桶独立锁文档池
-// 入参: img 输出图像, pooled 是否来自池化分配
-func (p *pdfImporter) releaseCompositeNRGBA(img *image.NRGBA, pooled bool) {
-	if !pooled || img == nil || cap(img.Pix) == 0 {
-		return
-	}
-	if lb := p.serialLocalBuf(); lb != nil && lb.nrgbaBusy && cap(lb.nrgbaPix) > 0 && &img.Pix[:1][0] == &lb.nrgbaPix[:1][0] {
-		lb.nrgbaBusy = false
-		return
-	}
-	p.putNRGBAPixToPool(img.Pix)
-}
-
-// clearDirtyRGBA32F 仅清零16字节预乘瓦片中被本次绘制触及的Dirty矩形，消除全块清零开销
-// 入参: pixels 瓦片像素切片, stride 瓦片行跨度, dirty 脏矩形
-func clearDirtyRGBA32F(pixels []codecpdf.RGBA32F, stride int, dirty image.Rectangle) {
-	if dirty.Empty() {
-		return
-	}
-	if dirty.Min.X == 0 && dirty.Max.X == stride {
-		clear(pixels[dirty.Min.Y*stride : dirty.Max.Y*stride])
-		return
-	}
-	for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
-		clear(pixels[y*stride+dirty.Min.X : y*stride+dirty.Max.X])
-	}
-}
-
-// clearDirty32P 仅清零24字节预乘瓦片中被本次绘制触及的Dirty矩形，消除全块清零开销
-// 入参: pixels 瓦片像素切片, stride 瓦片行跨度, dirty 脏矩形
-func clearDirty32P(pixels []codecpdf.CompositePixel32P, stride int, dirty image.Rectangle) {
-	if dirty.Empty() {
-		return
-	}
-	if dirty.Min.X == 0 && dirty.Max.X == stride {
-		clear(pixels[dirty.Min.Y*stride : dirty.Max.Y*stride])
-		return
-	}
-	for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
-		clear(pixels[y*stride+dirty.Min.X : y*stride+dirty.Max.X])
-	}
-}
-
-// clearTileNRGBA 清零目标NRGBA图像中单个空瓦片的矩形区域
-// 入参: output 目标NRGBA图像, x 块左偏移, y 块上偏移, w 块宽, h 块高
-func clearTileNRGBA(output *image.NRGBA, x, y, w, h int) {
-	for ry := range h {
-		off := (y+ry)*output.Stride + x*4
-		clear(output.Pix[off : off+w*4])
-	}
-}
-
-// clearSkippedTilesNRGBA 按已排序活动瓦片列表线性清零复用的脏输出图像中全部未覆盖空瓦片
-// 入参: output 目标NRGBA图像, w 图像总宽, h 图像总高, jobs 已按行主序排列的活动瓦片列表
-func clearSkippedTilesNRGBA(output *image.NRGBA, w, h int, jobs []pdfCompositeTileJob) {
-	jobIdx := 0
-	for y := 0; y < h; y += pdfCompositeTileSize {
-		tileH := min(pdfCompositeTileSize, h-y)
-		for x := 0; x < w; x += pdfCompositeTileSize {
-			tileW := min(pdfCompositeTileSize, w-x)
-			if jobIdx < len(jobs) && jobs[jobIdx].x == x && jobs[jobIdx].y == y {
-				jobIdx++
-				continue
-			}
-			clearTileNRGBA(output, x, y, tileW, tileH)
-		}
-	}
-}
-
-// acquireCompositeScratch 从全局池借用局部合成暂存器
-// 返回: *pdfCompositeScratch 可独占复用的暂存器
-func acquireCompositeScratch() *pdfCompositeScratch {
-	return pdfCompositeScratchPool.Get().(*pdfCompositeScratch)
-}
-
-// releaseCompositeScratch 将局部合成暂存器归还全局池
-// 入参: s 待归还暂存器
-func releaseCompositeScratch(s *pdfCompositeScratch) {
-	if s != nil {
-		pdfCompositeScratchPool.Put(s)
-	}
-}
-
-// acquireCompositeTile 从全局池借用双精度瓦片主像素切片
-// 入参: count 所需像素数
-// 返回: []pdfCompositePixel 瓦片缓冲
-func acquireCompositeTile(count int) []pdfCompositePixel {
-	if v := pdfCompositeTilePool.Get(); v != nil {
-		buf := *v.(*[]pdfCompositePixel)
-		if cap(buf) >= count {
-			return buf[:count]
-		}
-	}
-	return make([]pdfCompositePixel, count)
-}
-
-// releaseCompositeTile 归还双精度瓦片主像素切片至全局池
-// 入参: buf 待归还切片
-func releaseCompositeTile(buf []pdfCompositePixel) {
-	if cap(buf) == 0 || cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
-		return
-	}
-	b := buf[:0]
-	pdfCompositeTilePool.Put(&b)
-}
-
-// compositeNodeSupportsRGBA32F 递归判断节点树能否走16字节紧致预乘单精度路径
-// 入参: node 合成节点, space 页面混合空间
-// 返回: bool 是否允许走16字节预乘快路
-func compositeNodeSupportsRGBA32F(node *pdfCompositeNode, space *pdfgo.ColorSpace) bool {
-	if g := node.group; g != nil {
-		if g.Knockout || g.AlphaIsShape {
-			return false
-		}
-		if g.ColorSpace != nil && !g.ColorSpace.Equal(space) {
-			if !(space.SRGBEquivalent() && g.ColorSpace.SRGBEquivalent()) {
-				return false
-			}
-		}
-		if !g.Isolated && !(g.Alpha == 1 && g.SoftMask == nil && codecpdf.NormalBlend(g.BlendMode)) {
-			return false
-		}
-		for i := range node.children {
-			if !compositeNodeSupportsRGBA32F(&node.children[i], space) {
-				return false
-			}
-		}
-		return true
-	}
-	s, fill, stroke := node.stylePtr()
-	if s.AlphaIsShape || s.Transfer != nil || s.Halftone != nil || fill && stroke {
-		return false
-	}
-	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
-		return false
-	}
-	if stroke && (s.Stroke.Tiling != nil || s.Stroke.Shading != nil) {
-		return false
-	}
-	return true
-}
-
-// compositeNodesSupportRGBA32F 检查节点切片是否全部满足16字节预乘快路条件
-// 入参: nodes 节点切片, space 混合空间
-// 返回: bool 是否允许走16字节预乘快路
-func compositeNodesSupportRGBA32F(nodes []pdfCompositeNode, space *pdfgo.ColorSpace) bool {
-	if space == nil || !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
-		return false
-	}
-	for i := range nodes {
-		if !compositeNodeSupportsRGBA32F(&nodes[i], space) {
-			return false
-		}
-	}
-	return true
-}
-
-// compositeCanUseRGBA32F 判断局部合成区域是否满足无背景16字节紧致预乘单精度快路
-// 入参: space 页面混合空间, hasTransfer 是否含设备传递函数, backdrop 背景节点列表, node 目标节点
-// 返回: bool 是否启用16字节预乘快路
-func compositeCanUseRGBA32F(space *pdfgo.ColorSpace, hasTransfer bool, backdrop []pdfCompositeNode, node pdfCompositeNode) bool {
-	if len(backdrop) != 0 || hasTransfer || space == nil {
-		return false
-	}
-	if !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
-		return false
-	}
-	return compositeNodeSupportsRGBA32F(&node, space)
-}
-
-// compositeNodeSupportsFast32 递归检查节点树是否满足常规sRGB或Gray单精度快路条件
-// 入参: node 合成节点, space 页面混合空间
-// 返回: bool 是否允许走单精度快路
-func compositeNodeSupportsFast32(node *pdfCompositeNode, space *pdfgo.ColorSpace) bool {
-	if g := node.group; g != nil {
-		if g.ColorSpace != nil && !g.ColorSpace.Equal(space) {
-			if !(space.SRGBEquivalent() && g.ColorSpace.SRGBEquivalent()) {
-				return false
-			}
-		}
-		for i := range node.children {
-			if !compositeNodeSupportsFast32(&node.children[i], space) {
-				return false
-			}
-		}
-		return true
-	}
-	s, fill, stroke := node.stylePtr()
-	if s.Transfer != nil || s.Halftone != nil || (fill && stroke && (s.FillOverprint || s.StrokeOverprint) && s.Fill.Alpha == s.Stroke.Alpha) {
-		return false
-	}
-	if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil) {
-		return false
-	}
-	if stroke && (s.Stroke.Tiling != nil || s.Stroke.Shading != nil) {
-		return false
-	}
-	return true
-}
-
-// compositeNodesSupportFast32 检查节点切片是否全部满足单精度快路条件
-// 入参: nodes 节点切片, space 混合空间
-// 返回: bool 是否允许走单精度快路
-func compositeNodesSupportFast32(nodes []pdfCompositeNode, space *pdfgo.ColorSpace) bool {
-	if space == nil || !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
-		return false
-	}
-	for i := range nodes {
-		if !compositeNodeSupportsFast32(&nodes[i], space) {
-			return false
-		}
-	}
-	return true
-}
-
-// compositeCanUseFast32 判断局部合成区域是否启用24字节单精度快路
-// 入参: space 页面混合空间, hasTransfer 是否含设备传递函数, backdrop 背景节点列表, node 目标节点
-// 返回: bool 是否启用单精度快路
-func compositeCanUseFast32(space *pdfgo.ColorSpace, hasTransfer bool, backdrop []pdfCompositeNode, node pdfCompositeNode) bool {
-	if hasTransfer || space == nil {
-		return false
-	}
-	if !space.SRGBEquivalent() && !(space.Model == "DeviceGray" && !space.Calibrated()) {
-		return false
-	}
-	if !compositeNodeSupportsFast32(&node, space) {
-		return false
-	}
-	for i := range backdrop {
-		if !compositeNodeSupportsFast32(&backdrop[i], space) {
-			return false
-		}
-	}
-	return true
-}
-
 // direct 检查sRGB图元能否使用标准OFD透明度而无需背景合成
 // 返回: bool 是否可直接转换
 func (n *pdfCompositeNode) direct() bool {
@@ -1486,6 +1772,19 @@ func (n pdfCompositeNode) coverage(p *pdfImporter, stroke bool) error {
 		},
 	}
 	return p.path(pdfgo.PathMark{Path: path, Style: style, Fill: true})
+}
+
+// expandDirty 将绘制影响区域并入当前合成器的有效脏矩形
+// 入参: r 局部像素区域
+func (c *pdfCompositor) expandDirty(r image.Rectangle) {
+	if r.Empty() {
+		return
+	}
+	if c.dirty.Empty() {
+		c.dirty = r
+		return
+	}
+	c.dirty = c.dirty.Union(r)
 }
 
 // coverage 复用已编译的覆盖场景，跳过与当前区域无交集的图元
@@ -1654,77 +1953,6 @@ func (c *pdfCompositor) clipMask(clip *pdfCompositeClip) (image.Image, error) {
 	}
 	c.clipMasks[key] = rendered
 	return rendered, nil
-}
-
-// applyClipMask 将局部覆盖图像与当前块裁剪蒙版逐像素相乘并返回是否存在非零覆盖
-// 入参: coverage 局部覆盖图像, mask 块裁剪蒙版, offset 局部区域在块内左上偏移
-// 返回: image.Image 相乘后的覆盖图像, bool 是否存在非零覆盖
-func applyClipMask(coverage, mask image.Image, offset image.Point) (image.Image, bool) {
-	if dst, ok := coverage.(*image.RGBA); ok {
-		if src, ok2 := mask.(*image.RGBA); ok2 {
-			any := false
-			tw, th := dst.Rect.Dx(), dst.Rect.Dy()
-			sw, sh := src.Rect.Dx(), src.Rect.Dy()
-			for y := range th {
-				sy := offset.Y + y
-				dRow := dst.Pix[y*dst.Stride : y*dst.Stride+tw*4]
-				if sy < 0 || sy >= sh {
-					clear(dRow)
-					continue
-				}
-				sRow := src.Pix[sy*src.Stride:]
-				for x := range tw {
-					dOff := x * 4
-					a := dRow[dOff+3]
-					if a == 0 {
-						continue
-					}
-					sx := offset.X + x
-					if sx < 0 || sx >= sw {
-						dRow[dOff], dRow[dOff+1], dRow[dOff+2], dRow[dOff+3] = 0, 0, 0, 0
-						continue
-					}
-					m := sRow[sx*4+3]
-					if m == 255 {
-						any = true
-						continue
-					}
-					if m == 0 {
-						dRow[dOff], dRow[dOff+1], dRow[dOff+2], dRow[dOff+3] = 0, 0, 0, 0
-						continue
-					}
-					v := uint8((uint32(a)*uint32(m) + 127) / 255)
-					dRow[dOff], dRow[dOff+1], dRow[dOff+2], dRow[dOff+3] = v, v, v, v
-					if v != 0 {
-						any = true
-					}
-				}
-			}
-			return dst, any
-		}
-	}
-	bounds := coverage.Bounds()
-	out := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
-	any := false
-	for y := range bounds.Dy() {
-		for x := range bounds.Dx() {
-			a := baseimage.AlphaAt(coverage, x, y)
-			if a == 0 {
-				continue
-			}
-			m := baseimage.AlphaAt(mask, offset.X+x, offset.Y+y)
-			if m == 0 {
-				continue
-			}
-			v := uint8((uint64(a)*uint64(m)/65535 + 128) >> 8)
-			if v != 0 {
-				any = true
-				off := y*out.Stride + x*4
-				out.Pix[off], out.Pix[off+1], out.Pix[off+2], out.Pix[off+3] = v, v, v, v
-			}
-		}
-	}
-	return out, any
 }
 
 // axisAlignedFullCoverage 判断无复杂裁剪的轴对齐矩形是否与当前块像素网格精确对齐，对齐时跳过覆盖光栅化
@@ -2249,279 +2477,387 @@ func (c *pdfCompositor) releaseMasks() {
 	clear(c.clipMasks)
 }
 
-// geometryCache 限制完整覆盖场景的保留量，边界独立保存以便排除无交集图元
-// 返回: *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] 单页场景缓存
-func (c *pdfCompositeCache) geometryCache() *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] {
-	if c.geometry == nil {
-		c.geometry = newRenderCache[pdfCompositeSceneKey, pdfCompositeGeometry](c.runtime, 128<<20)
+// ensureCompositePool 按需为当前导入器初始化长生命周期合成缓冲池
+// 返回: *pdfCompositePool 合成缓冲池
+func (p *pdfImporter) ensureCompositePool() *pdfCompositePool {
+	if p.compositePool == nil {
+		p.compositePool = &pdfCompositePool{}
 	}
-	return c.geometry
+	return p.compositePool
 }
 
-// clipCache 限制页面及嵌套图案共享的只读裁剪轮廓
-// 返回: *renderCache[[32]byte, *pdfCompositeClip] 裁剪缓存
-func (c *pdfCompositeCache) clipCache() *renderCache[[32]byte, *pdfCompositeClip] {
-	if c.clips == nil {
-		c.clips = newRenderCache[[32]byte, *pdfCompositeClip](c.runtime, 32<<20)
+// serialLocalBuf 仅在无并行瓦片Goroutine活跃时返回工作Goroutine私有无锁缓冲
+// 返回: *pdfCompositeLocalBuf 私有缓冲或nil
+func (p *pdfImporter) serialLocalBuf() *pdfCompositeLocalBuf {
+	if p.localBuf != nil && (p.inParallelTiles == nil || p.inParallelTiles.Load() == 0) {
+		return p.localBuf
 	}
-	return c.clips
+	return nil
 }
 
-// forAnnotation 派生批注坐标独立视图，共享所有坐标平移无关缓存并隔离受平移影响的页面几何缓存
-// 返回: *pdfCompositeCache 批注合成缓存
-func (c *pdfCompositeCache) forAnnotation() *pdfCompositeCache {
-	if c == nil {
-		return nil
+// acquireCompositeScratch 优先无锁借用工作Goroutine私有暂存器，重入时回退文档级分锁池
+// 返回: *pdfCompositeScratch 暂存器, bool 是否来自文档主池
+func (p *pdfImporter) acquireCompositeScratch() (*pdfCompositeScratch, bool) {
+	if lb := p.serialLocalBuf(); lb != nil && !lb.scratchBusy {
+		lb.scratchBusy = true
+		if lb.scratch == nil {
+			lb.scratch = &pdfCompositeScratch{}
+		}
+		return lb.scratch, true
 	}
-	if c.clipPathKeys == nil {
-		c.clipPathKeys = make(map[pdfClipPathRefKey][32]byte)
+	if p.compositePool != nil {
+		pool := p.compositePool
+		pool.scratchMu.Lock()
+		if n := len(pool.scratches); n > 0 {
+			s := pool.scratches[n-1]
+			pool.scratches[n-1] = nil
+			pool.scratches = pool.scratches[:n-1]
+			pool.scratchMu.Unlock()
+			return s, true
+		}
+		pool.scratchMu.Unlock()
+		return &pdfCompositeScratch{}, true
 	}
-	if c.pdfNodeBounds == nil {
-		c.pdfNodeBounds = make(map[pdfCompositeKey]pdfConservativeBounds)
-	}
-	if c.pdfGroupBounds == nil {
-		c.pdfGroupBounds = make(map[pdfGroupCacheKey]pdfConservativeBounds)
-	}
-	if c.images == nil {
-		c.images = make(map[*pdfgo.Image]*pdfgo.ImageComponents)
-	}
-	if c.imageProcesses == nil {
-		c.imageProcesses = make(map[pdfImageProcessKey]*pdfgo.ImageProcess)
-	}
-	if c.imageGrayLUTs == nil {
-		c.imageGrayLUTs = make(map[pdfImageGrayLUTKey]*pdfImageGrayLUTEntry)
-	}
-	if c.masks == nil {
-		c.masks = make(map[*pdfgo.SoftMask][]pdfCompositeNode)
-	}
-	if c.meshes == nil {
-		c.meshes = make(map[*pdfgo.MeshGradient]*codecpdf.MeshPrepared)
-	}
-	if c.shadingPatterns == nil {
-		c.shadingPatterns = make(map[*pdfgo.ShadingPattern][]pdfCompositeNode)
-	}
-	if c.shadingSources == nil {
-		c.shadingSources = make(map[pdfShadingSourceKey][]pdfCompositeNode)
-	}
-	if c.textDisjoint == nil {
-		c.textDisjoint = make(map[pdfGroupCacheKey]bool)
-	}
-	return &pdfCompositeCache{
-		runtime:         c.runtime,
-		clipPathKeys:    c.clipPathKeys,
-		pdfNodeBounds:   c.pdfNodeBounds,
-		pdfGroupBounds:  c.pdfGroupBounds,
-		images:          c.images,
-		imageProcesses:  c.imageProcesses,
-		imageGrayLUTs:   c.imageGrayLUTs,
-		masks:           c.masks,
-		meshes:          c.meshes,
-		linearMeshes:    c.linearMeshes,
-		shadingPatterns: c.shadingPatterns,
-		shadingSources:  c.shadingSources,
-		transfers:       c.transfers,
-		textDisjoint:    c.textDisjoint,
-	}
+	return acquireCompositeScratch(), false
 }
 
-// conservativePDFBounds 计算并缓存节点在PDF原始坐标系中的保守轴对齐外接矩形
-// 入参: node 目标节点, inverse 页面毫米坐标到PDF坐标的逆矩阵, step 单像素毫米步长
-// 返回: pdfConservativeBounds 保守边界
-func (c *pdfCompositeCache) conservativePDFBounds(node pdfCompositeNode, inverse pdfgo.Matrix, step float64) pdfConservativeBounds {
-	if node.group != nil {
-		key := node.groupCacheKey()
-		if cached, ok := c.pdfGroupBounds[key]; ok {
-			return cached
-		}
-		res := pdfConservativeBounds{empty: true}
-		for _, child := range node.children {
-			cb := c.conservativePDFBounds(child, inverse, step)
-			if cb.unbounded {
-				res = pdfConservativeBounds{unbounded: true}
-				break
-			}
-			if cb.empty {
-				continue
-			}
-			if res.empty {
-				res = cb
-			} else {
-				res.rect.XMin = math.Min(res.rect.XMin, cb.rect.XMin)
-				res.rect.YMin = math.Min(res.rect.YMin, cb.rect.YMin)
-				res.rect.XMax = math.Max(res.rect.XMax, cb.rect.XMax)
-				res.rect.YMax = math.Max(res.rect.YMax, cb.rect.YMax)
-			}
-		}
-		if c.pdfGroupBounds == nil {
-			c.pdfGroupBounds = make(map[pdfGroupCacheKey]pdfConservativeBounds)
-		}
-		c.pdfGroupBounds[key] = res
-		return res
+// releaseCompositeScratch 归还暂存器至私有无锁槽、文档级分锁池或全局池
+// 入参: s 待归还暂存器, fromMain 是否来自文档主池
+func (p *pdfImporter) releaseCompositeScratch(s *pdfCompositeScratch, fromMain bool) {
+	if s == nil {
+		return
 	}
-	key := pdfCompositeKey{path: node.path, text: node.text, image: node.image}
-	if cached, ok := c.pdfNodeBounds[key]; ok {
-		return cached
+	if lb := p.serialLocalBuf(); lb != nil && lb.scratchBusy && lb.scratch == s {
+		lb.scratchBusy = false
+		return
 	}
-	store := func(v pdfConservativeBounds) pdfConservativeBounds {
-		if c.pdfNodeBounds == nil {
-			c.pdfNodeBounds = make(map[pdfCompositeKey]pdfConservativeBounds)
+	if fromMain && p.compositePool != nil {
+		pool := p.compositePool
+		pool.scratchMu.Lock()
+		if len(pool.scratches) < 24 {
+			pool.scratches = append(pool.scratches, s)
+			pool.scratchMu.Unlock()
+			return
 		}
-		c.pdfNodeBounds[key] = v
-		return v
+		pool.scratchMu.Unlock()
 	}
-	hairlineX := 2 * step * (math.Abs(inverse[0]) + math.Abs(inverse[2]))
-	hairlineY := 2 * step * (math.Abs(inverse[1]) + math.Abs(inverse[3]))
-	if !finite(hairlineX) || !finite(hairlineY) {
-		return store(pdfConservativeBounds{unbounded: true})
-	}
-	if node.path != nil {
-		mark := node.path
-		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-		found := false
-		for _, pt := range mark.Path.Points {
-			if !finite(pt.X) || !finite(pt.Y) {
-				return store(pdfConservativeBounds{unbounded: true})
-			}
-			minX, minY = math.Min(minX, pt.X), math.Min(minY, pt.Y)
-			maxX, maxY = math.Max(maxX, pt.X), math.Max(maxY, pt.Y)
-			found = true
-		}
-		if !found {
-			return store(pdfConservativeBounds{empty: true})
-		}
-		dx, dy := hairlineX, hairlineY
-		if mark.Stroke {
-			m := mark.StrokeMatrix
-			if m == (pdfgo.Matrix{}) {
-				m = pdfgo.Identity()
-			}
-			half := math.Max(mark.Style.LineWidth/2*math.Max(1, mark.Style.MiterLimit), 0)
-			dx += half * (math.Abs(m[0]) + math.Abs(m[2]))
-			dy += half * (math.Abs(m[1]) + math.Abs(m[3]))
-			if !finite(dx) || !finite(dy) {
-				return store(pdfConservativeBounds{unbounded: true})
-			}
-		}
-		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
-	}
-	if node.image != nil {
-		m := node.image.Matrix
-		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-		for _, pt := range [4]pdfgo.Point{{}, {X: 1}, {X: 1, Y: 1}, {Y: 1}} {
-			p := m.Apply(pt)
-			if !finite(p.X) || !finite(p.Y) {
-				return store(pdfConservativeBounds{unbounded: true})
-			}
-			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
-			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
-		}
-		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - hairlineX, YMin: minY - hairlineY, XMax: maxX + hairlineX, YMax: maxY + hairlineY}})
-	}
-	if node.text != nil {
-		mark := node.text
-		if len(mark.Positions) == 0 {
-			return store(pdfConservativeBounds{empty: true})
-		}
-		font := mark.Font
-		if font == nil || font.Subtype == "Type3" || !finite(mark.Size) || !finite(mark.HorizontalScale) {
-			return store(pdfConservativeBounds{unbounded: true})
-		}
-		b := font.BoundingBox
-		if b == nil {
-			b = font.FallbackBoundingBox
-		}
-		if b == nil || !finite(b.XMin) || !finite(b.YMin) || !finite(b.XMax) || !finite(b.YMax) {
-			return store(pdfConservativeBounds{unbounded: true})
-		}
-		minOX, minOY, maxOX, maxOY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-		for _, pos := range mark.Positions {
-			if !finite(pos.X) || !finite(pos.Y) {
-				return store(pdfConservativeBounds{unbounded: true})
-			}
-			minOX, minOY = math.Min(minOX, pos.X), math.Min(minOY, pos.Y)
-			maxOX, maxOY = math.Max(maxOX, pos.X), math.Max(maxOY, pos.Y)
-		}
-		size := math.Abs(mark.Size)
-		hscale := math.Abs(mark.HorizontalScale)
-		x0 := (math.Min(b.XMin, -500) - 500) * size * hscale / 1000
-		x1 := (math.Max(b.XMax, 1000) + 500) * size * hscale / 1000
-		y0 := (math.Min(b.YMin, -500) - 500) * size / 1000
-		y1 := (math.Max(b.YMax, 1000) + 500) * size / 1000
-		lx0, lx1 := minOX+x0, maxOX+x1
-		ly0, ly1 := minOY+y0, maxOY+y1
-		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-		for _, pt := range [4]pdfgo.Point{{X: lx0, Y: ly0}, {X: lx1, Y: ly0}, {X: lx1, Y: ly1}, {X: lx0, Y: ly1}} {
-			p := mark.Matrix.Apply(pt)
-			if !finite(p.X) || !finite(p.Y) {
-				return store(pdfConservativeBounds{unbounded: true})
-			}
-			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
-			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
-		}
-		dx, dy := hairlineX, hairlineY
-		mode := mark.Mode % 4
-		if mode == 1 || mode == 2 {
-			m := mark.StrokeMatrix
-			if m == (pdfgo.Matrix{}) {
-				m = pdfgo.Identity()
-			}
-			half := math.Max(mark.Style.LineWidth/2*math.Max(1, mark.Style.MiterLimit), 0)
-			dx += half * (math.Abs(m[0]) + math.Abs(m[2]))
-			dy += half * (math.Abs(m[1]) + math.Abs(m[3]))
-			if !finite(dx) || !finite(dy) {
-				return store(pdfConservativeBounds{unbounded: true})
-			}
-		}
-		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
-	}
-	return store(pdfConservativeBounds{unbounded: true})
+	releaseCompositeScratch(s)
 }
 
-// decodeImageComponents 依次复用单页指针缓存、同页流引用缓存与跨页共享单飞缓存解码只读图像分量
-// 入参: p PDF导入器, img 源图像
-// 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
-func (c *pdfCompositeCache) decodeImageComponents(p *pdfImporter, img *pdfgo.Image) (*pdfgo.ImageComponents, error) {
-	if source := c.images[img]; source != nil {
-		return source, nil
-	}
-	allowRef := !p.hasReferenceDocuments()
-	var refKey pdfSharedCompKey
-	hasRef := allowRef && img != nil && img.Stream != nil && img.Stream.Reference != (pdfgo.Reference{})
-	if hasRef {
-		refKey = pdfSharedCompKey{
-			ref:     img.Stream.Reference,
-			w:       img.Width,
-			h:       img.Height,
-			bpc:     img.BitsPerComponent,
-			imgMask: img.ImageMask,
-			intent:  img.Intent,
-			strict:  img.Warning == nil,
+// acquireTileRGBA32F 优先无锁借用私有16字节预乘瓦片缓冲，重入时回退文档级分锁池
+// 入参: count 所需像素数
+// 返回: []codecpdf.RGBA32F 已清零像素切片, bool 是否来自文档主池
+func (p *pdfImporter) acquireTileRGBA32F(count int) ([]codecpdf.RGBA32F, bool) {
+	if lb := p.serialLocalBuf(); lb != nil && !lb.rgba32fBusy {
+		lb.rgba32fBusy = true
+		if cap(lb.tileRGBA32F) < count {
+			allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
+			lb.tileRGBA32F = make([]codecpdf.RGBA32F, count, allocCap)
 		}
-		for _, item := range c.imagesByRef[refKey] {
-			if pdfgo.EqualObject(item.img.ColorSpace, img.ColorSpace) && pdfgo.EqualObject(item.img.Decode, img.Decode) && pdfgo.EqualObject(item.img.Mask, img.Mask) && pdfgo.EqualObject(item.img.SoftMask, img.SoftMask) {
-				c.images[img] = item.comp
-				return item.comp, nil
+		return lb.tileRGBA32F[:count], true
+	}
+	if p.compositePool != nil {
+		pool := p.compositePool
+		pool.tileMu.Lock()
+		for i := len(pool.tileRGBA32Fs) - 1; i >= 0; i-- {
+			if cap(pool.tileRGBA32Fs[i]) >= count {
+				buf := pool.tileRGBA32Fs[i]
+				pool.tileRGBA32Fs[i] = pool.tileRGBA32Fs[len(pool.tileRGBA32Fs)-1]
+				pool.tileRGBA32Fs[len(pool.tileRGBA32Fs)-1] = nil
+				pool.tileRGBA32Fs = pool.tileRGBA32Fs[:len(pool.tileRGBA32Fs)-1]
+				pool.tileMu.Unlock()
+				return buf[:count], true
+			}
+		}
+		pool.tileMu.Unlock()
+		allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
+		return make([]codecpdf.RGBA32F, count, allocCap), true
+	}
+	if v := pdfCompositeTileRGBA32FPool.Get(); v != nil {
+		buf := *v.(*[]codecpdf.RGBA32F)
+		if cap(buf) >= count {
+			return buf[:count], false
+		}
+	}
+	allocCap := count
+	if allocCap > 0 && allocCap < pdfCompositeTileSize*pdfCompositeTileSize {
+		allocCap = pdfCompositeTileSize * pdfCompositeTileSize
+	}
+	return make([]codecpdf.RGBA32F, count, allocCap), false
+}
+
+// releaseTileRGBA32F 归还已清零的16字节预乘瓦片主缓冲
+// 入参: buf 已清零缓冲, fromMain 是否来自文档主池
+func (p *pdfImporter) releaseTileRGBA32F(buf []codecpdf.RGBA32F, fromMain bool) {
+	if cap(buf) == 0 {
+		return
+	}
+	if lb := p.serialLocalBuf(); lb != nil && lb.rgba32fBusy && cap(lb.tileRGBA32F) > 0 && &buf[:1][0] == &lb.tileRGBA32F[:1][0] {
+		lb.rgba32fBusy = false
+		return
+	}
+	if cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
+		return
+	}
+	if fromMain && p.compositePool != nil {
+		pool := p.compositePool
+		pool.tileMu.Lock()
+		if len(pool.tileRGBA32Fs) < 24 {
+			pool.tileRGBA32Fs = append(pool.tileRGBA32Fs, buf[:0])
+			pool.tileMu.Unlock()
+			return
+		}
+		pool.tileMu.Unlock()
+	}
+	b := buf[:0]
+	pdfCompositeTileRGBA32FPool.Put(&b)
+}
+
+// acquireTile32P 优先无锁借用私有24字节预乘瓦片缓冲，重入时回退文档级分锁池
+// 入参: count 所需像素数
+// 返回: []codecpdf.CompositePixel32P 已清零像素切片, bool 是否来自文档主池
+func (p *pdfImporter) acquireTile32P(count int) ([]codecpdf.CompositePixel32P, bool) {
+	if lb := p.serialLocalBuf(); lb != nil && !lb.tile32PBusy {
+		lb.tile32PBusy = true
+		if cap(lb.tile32P) < count {
+			allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
+			lb.tile32P = make([]codecpdf.CompositePixel32P, count, allocCap)
+		}
+		return lb.tile32P[:count], true
+	}
+	if p.compositePool != nil {
+		pool := p.compositePool
+		pool.tileMu.Lock()
+		for i := len(pool.tile32Ps) - 1; i >= 0; i-- {
+			if cap(pool.tile32Ps[i]) >= count {
+				buf := pool.tile32Ps[i]
+				pool.tile32Ps[i] = pool.tile32Ps[len(pool.tile32Ps)-1]
+				pool.tile32Ps[len(pool.tile32Ps)-1] = nil
+				pool.tile32Ps = pool.tile32Ps[:len(pool.tile32Ps)-1]
+				pool.tileMu.Unlock()
+				return buf[:count], true
+			}
+		}
+		pool.tileMu.Unlock()
+		allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
+		return make([]codecpdf.CompositePixel32P, count, allocCap), true
+	}
+	if v := pdfCompositeTile32PPool.Get(); v != nil {
+		buf := *v.(*[]codecpdf.CompositePixel32P)
+		if cap(buf) >= count {
+			return buf[:count], false
+		}
+	}
+	allocCap := count
+	if allocCap > 0 && allocCap < pdfCompositeTileSize*pdfCompositeTileSize {
+		allocCap = pdfCompositeTileSize * pdfCompositeTileSize
+	}
+	return make([]codecpdf.CompositePixel32P, count, allocCap), false
+}
+
+// releaseTile32P 归还已清零的24字节预乘瓦片主缓冲
+// 入参: buf 已清零缓冲, fromMain 是否来自文档主池
+func (p *pdfImporter) releaseTile32P(buf []codecpdf.CompositePixel32P, fromMain bool) {
+	if cap(buf) == 0 {
+		return
+	}
+	if lb := p.serialLocalBuf(); lb != nil && lb.tile32PBusy && cap(lb.tile32P) > 0 && &buf[:1][0] == &lb.tile32P[:1][0] {
+		lb.tile32PBusy = false
+		return
+	}
+	if cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
+		return
+	}
+	if fromMain && p.compositePool != nil {
+		pool := p.compositePool
+		pool.tileMu.Lock()
+		if len(pool.tile32Ps) < 24 {
+			pool.tile32Ps = append(pool.tile32Ps, buf[:0])
+			pool.tileMu.Unlock()
+			return
+		}
+		pool.tileMu.Unlock()
+	}
+	b := buf[:0]
+	pdfCompositeTile32PPool.Put(&b)
+}
+
+// acquireTile64 优先无锁借用私有双精度瓦片缓冲，重入时回退文档级分锁池
+// 入参: count 所需像素数
+// 返回: []pdfCompositePixel 瓦片缓冲, bool 是否来自文档主池
+func (p *pdfImporter) acquireTile64(count int) ([]pdfCompositePixel, bool) {
+	if lb := p.serialLocalBuf(); lb != nil && !lb.tile64Busy {
+		lb.tile64Busy = true
+		if cap(lb.tile64) < count {
+			allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
+			lb.tile64 = make([]pdfCompositePixel, count, allocCap)
+		}
+		return lb.tile64[:count], true
+	}
+	if p.compositePool != nil {
+		pool := p.compositePool
+		pool.tileMu.Lock()
+		for i := len(pool.tile64s) - 1; i >= 0; i-- {
+			if cap(pool.tile64s[i]) >= count {
+				buf := pool.tile64s[i]
+				pool.tile64s[i] = pool.tile64s[len(pool.tile64s)-1]
+				pool.tile64s[len(pool.tile64s)-1] = nil
+				pool.tile64s = pool.tile64s[:len(pool.tile64s)-1]
+				pool.tileMu.Unlock()
+				return buf[:count], true
+			}
+		}
+		pool.tileMu.Unlock()
+		allocCap := max(count, pdfCompositeTileSize*pdfCompositeTileSize)
+		return make([]pdfCompositePixel, count, allocCap), true
+	}
+	return acquireCompositeTile(count), false
+}
+
+// releaseTile64 归还双精度瓦片主缓冲至私有无锁槽、文档级分锁池或全局池
+// 入参: buf 瓦片缓冲, fromMain 是否来自文档主池
+func (p *pdfImporter) releaseTile64(buf []pdfCompositePixel, fromMain bool) {
+	if cap(buf) == 0 {
+		return
+	}
+	if lb := p.serialLocalBuf(); lb != nil && lb.tile64Busy && cap(lb.tile64) > 0 && &buf[:1][0] == &lb.tile64[:1][0] {
+		lb.tile64Busy = false
+		return
+	}
+	if cap(buf) > pdfCompositeTileSize*pdfCompositeTileSize {
+		return
+	}
+	if fromMain && p.compositePool != nil {
+		pool := p.compositePool
+		pool.tileMu.Lock()
+		if len(pool.tile64s) < 24 {
+			pool.tile64s = append(pool.tile64s, buf[:0])
+			pool.tileMu.Unlock()
+			return
+		}
+		pool.tileMu.Unlock()
+	}
+	releaseCompositeTile(buf)
+}
+
+// putNRGBAPixToPool 将NRGBA切片按容量归还至分桶独立锁文档池或全局分档池
+// 入参: pix 待归还底层像素切片
+func (p *pdfImporter) putNRGBAPixToPool(pix []byte) {
+	c := cap(pix)
+	if c == 0 || c > pdfCompositeNRGBAMaxBytes {
+		return
+	}
+	idx, _ := pdfNRGBABucketIndex(c)
+	if idx < 0 {
+		return
+	}
+	pix = pix[:0]
+	if p.compositePool != nil {
+		pool := p.compositePool
+		if pool.nrgbaBytes.Load()+int64(c) <= pdfCompositeNRGBAPoolCap {
+			pool.nrgbaMu[idx].Lock()
+			if len(pool.nrgbaBuckets[idx]) < 8 {
+				pool.nrgbaBuckets[idx] = append(pool.nrgbaBuckets[idx], pix)
+				pool.nrgbaMu[idx].Unlock()
+				pool.nrgbaBytes.Add(int64(c))
+				return
+			}
+			pool.nrgbaMu[idx].Unlock()
+		}
+	}
+	pdfCompositeNRGBABucketPools[idx].Put(&pix)
+}
+
+// takeNRGBAPixFromPool 从分桶独立锁文档池或全局分档池借用不小于need字节的NRGBA切片，支持向上1档借用消除大块碎片分配
+// 入参: idx 起始分档索引, need 所需字节数
+// 返回: []byte 借用切片，未命中返回nil
+func (p *pdfImporter) takeNRGBAPixFromPool(idx, need int) []byte {
+	maxProbe := idx
+	if need > pdfCompositeLocalNRGBAMax {
+		maxProbe = min(idx+2, pdfCompositeNRGBABuckets-1)
+	}
+	if p.compositePool != nil {
+		pool := p.compositePool
+		for b := idx; b <= maxProbe; b++ {
+			pool.nrgbaMu[b].Lock()
+			if list := pool.nrgbaBuckets[b]; len(list) > 0 {
+				pix := list[len(list)-1]
+				list[len(list)-1] = nil
+				pool.nrgbaBuckets[b] = list[:len(list)-1]
+				pool.nrgbaMu[b].Unlock()
+				pool.nrgbaBytes.Add(-int64(cap(pix)))
+				return pix[:need]
+			}
+			pool.nrgbaMu[b].Unlock()
+		}
+	}
+	for b := idx; b <= maxProbe; b++ {
+		if v := pdfCompositeNRGBABucketPools[b].Get(); v != nil {
+			pix := *v.(*[]byte)
+			if cap(pix) >= need {
+				return pix[:need]
 			}
 		}
 	}
-	var source *pdfgo.ImageComponents
-	var err error
-	if p.sharedImages != nil && hasRef {
-		source, err = p.sharedImages.decodeComponents(p.ctx, img, true)
-	} else {
-		source, err = img.DecodeComponentsViewContext(p.ctx)
+	return nil
+}
+
+// acquireCompositeNRGBA 优先无锁复用工作Goroutine私有中小缓冲，大图或重入走分桶独立锁共享池实现跨页跨核复用
+// 入参: w 图像宽度, h 图像高度, needClear 是否要求返回全零像素
+// 返回: *image.NRGBA 输出图像, bool 是否来自池化缓冲, bool 像素是否包含旧数据
+func (p *pdfImporter) acquireCompositeNRGBA(w, h int, needClear bool) (*image.NRGBA, bool, bool) {
+	need := w * h * 4
+	idx, bucketCap := pdfNRGBABucketIndex(need)
+	if idx < 0 {
+		return image.NewNRGBA(image.Rect(0, 0, w, h)), false, false
 	}
-	if err != nil {
-		return nil, err
-	}
-	c.images[img] = source
-	if hasRef {
-		if c.imagesByRef == nil {
-			c.imagesByRef = make(map[pdfSharedCompKey][]pdfCompositeRefImage)
+	if lb := p.serialLocalBuf(); lb != nil && !lb.nrgbaBusy && need <= pdfCompositeLocalNRGBAMax {
+		lb.nrgbaBusy = true
+		if cap(lb.nrgbaPix) >= need {
+			pix := lb.nrgbaPix[:need]
+			if needClear {
+				clear(pix)
+				return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
+			}
+			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, true
 		}
-		c.imagesByRef[refKey] = append(c.imagesByRef[refKey], pdfCompositeRefImage{img: img, comp: source})
+		if cap(lb.nrgbaPix) > 0 {
+			p.putNRGBAPixToPool(lb.nrgbaPix)
+			lb.nrgbaPix = nil
+		}
+		if pix := p.takeNRGBAPixFromPool(idx, need); pix != nil {
+			lb.nrgbaPix = pix
+			if needClear {
+				clear(pix)
+				return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
+			}
+			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, true
+		}
+		lb.nrgbaPix = make([]byte, need, bucketCap)
+		return &image.NRGBA{Pix: lb.nrgbaPix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
 	}
-	return source, nil
+	if pix := p.takeNRGBAPixFromPool(idx, need); pix != nil {
+		if needClear {
+			clear(pix)
+			return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
+		}
+		return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, true
+	}
+	pix := make([]byte, need, bucketCap)
+	return &image.NRGBA{Pix: pix, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, true, false
+}
+
+// releaseCompositeNRGBA 将NRGBA底层切片无锁归还至私有槽或分桶独立锁文档池
+// 入参: img 输出图像, pooled 是否来自池化分配
+func (p *pdfImporter) releaseCompositeNRGBA(img *image.NRGBA, pooled bool) {
+	if !pooled || img == nil || cap(img.Pix) == 0 {
+		return
+	}
+	if lb := p.serialLocalBuf(); lb != nil && lb.nrgbaBusy && cap(lb.nrgbaPix) > 0 && &img.Pix[:1][0] == &lb.nrgbaPix[:1][0] {
+		lb.nrgbaBusy = false
+		return
+	}
+	p.putNRGBAPixToPool(img.Pix)
 }
 
 // compositingCache 按需创建单页合成缓存，页面切换时由导入器释放
@@ -2576,6 +2912,14 @@ func (p *pdfImporter) collectCompositeNodes(walk func(pdfgo.Visitor) error, widg
 // 入参: walk 内容访问函数, widget 是否为表单外观, backdrop 是否仅用于背景合成
 // 返回: []pdfCompositeNode 原始图元, error 解析错误
 func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backdrop bool) ([]pdfCompositeNode, error) {
+	nodes, _, err := p.collectNodesWithFlags(walk, widget, backdrop)
+	return nodes, err
+}
+
+// collectNodesWithFlags 在遍历页面流的同时收集合成特性位标记，供普通页面单遍直通跳过离屏探测
+// 入参: walk 内容访问函数, widget 是否为表单外观, backdrop 是否仅用于背景合成
+// 返回: []pdfCompositeNode 原始图元, uint32 合成特性位标记, error 解析错误
+func (p *pdfImporter) collectNodesWithFlags(walk func(pdfgo.Visitor) error, widget, backdrop bool) ([]pdfCompositeNode, uint32, error) {
 	var active map[*pdfgo.Font]map[string]bool
 	var seenFonts map[*pdfgo.Font]bool
 	var externalNames map[string]bool
@@ -2586,6 +2930,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 	var groupMarks []pdfgo.GroupMark
 	var pathOps []pdfgo.PathOp
 	var pathPts []pdfgo.Point
+	var pageFlags uint32
 	replacements := pdfTextReplacements{importer: p, widget: widget}
 	warning := p.warning
 	if backdrop {
@@ -2594,6 +2939,34 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 	var arena *pdfNodeArena
 	if p.nodeArena != nil && (p.inParallelTiles == nil || p.inParallelTiles.Load() == 0) {
 		arena = p.nodeArena
+	}
+	recordStyleFlags := func(s *pdfgo.Style, fill, stroke, isImage, isImageMask bool) {
+		if s.FillOverprint || s.StrokeOverprint {
+			pageFlags |= pdfCompositeFlagOverprint
+		}
+		if s.Transfer != nil || s.Halftone != nil {
+			pageFlags |= pdfCompositeFlagTransfer
+		}
+		if !codecpdf.NormalBlend(s.BlendMode) {
+			pageFlags |= pdfCompositeFlagBlend
+		}
+		if s.SoftMask != nil {
+			pageFlags |= pdfCompositeFlagSoftMask
+		}
+		if s.ColorConversion != (pdfgo.ColorConversion{}) {
+			pageFlags |= pdfCompositeFlagColorConv
+		}
+		if s.AlphaIsShape || fill && stroke && (s.Fill.Alpha != 1 || s.Stroke.Alpha != 1) {
+			pageFlags |= pdfCompositeFlagDualAlpha
+		}
+		if !isImage || isImageMask {
+			if fill && (s.Fill.Tiling != nil || s.Fill.Shading != nil || s.Fill.Axial != nil || s.Fill.Radial != nil || s.Fill.Mesh != nil || s.Fill.Function != nil) {
+				pageFlags |= pdfCompositeFlagComplexPaint
+			}
+			if stroke && (s.Stroke.Tiling != nil || s.Stroke.Shading != nil || s.Stroke.Axial != nil || s.Stroke.Radial != nil || s.Stroke.Mesh != nil || s.Stroke.Function != nil) {
+				pageFlags |= pdfCompositeFlagComplexPaint
+			}
+		}
 	}
 	storeText := func(mark pdfgo.TextMark) *pdfgo.TextMark {
 		if backdrop {
@@ -2698,6 +3071,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 					return err
 				}
 			}
+			recordStyleFlags(&mark.Style, mark.Fill, mark.Stroke, false, false)
 			nodes = append(nodes, pdfCompositeNode{path: storePath(mark)})
 			return nil
 		}
@@ -2729,6 +3103,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 			}
 			text := &nodes
 			if mark.Object != nil && mark.Object.Knockout {
+				pageFlags |= pdfCompositeFlagGroup
 				if len(nodes) == 0 || nodes[len(nodes)-1].textObject != mark.Object {
 					nodes = append(nodes, pdfCompositeNode{group: &pdfTextKnockoutGroup, textObject: mark.Object})
 				}
@@ -2743,6 +3118,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 				paintMode := mark.Mode % 4
 				needsFill := paintMode == 0 || paintMode == 2
 				needsStroke := paintMode == 1 || paintMode == 2
+				recordStyleFlags(&mark.Style, needsFill, needsStroke, false, false)
 				if len(mark.Glyphs) > 1 && (mark.Style.AlphaIsShape || mark.Style.SoftMask != nil || !codecpdf.NormalBlend(mark.Style.BlendMode) || needsFill && mark.Style.Fill.Alpha != 1 || needsStroke && mark.Style.Stroke.Alpha != 1) {
 					for i := range mark.Glyphs {
 						glyph := mark
@@ -2753,6 +3129,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 					*text = append(*text, pdfCompositeNode{text: storeText(mark)})
 				}
 			} else {
+				pageFlags |= pdfCompositeFlagGroup
 				if active == nil {
 					active = make(map[*pdfgo.Font]map[string]bool)
 				}
@@ -2789,10 +3166,20 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 					return err
 				}
 			}
+			recordStyleFlags(&mark.Style, true, false, true, mark.Image != nil && mark.Image.ImageMask)
 			nodes = append(nodes, pdfCompositeNode{image: storeImage(mark)})
 			return nil
 		}
 		v.Group = func(mark pdfgo.GroupMark, walk func(pdfgo.Visitor) error) error {
+			if !mark.Page || mark.Knockout || mark.Alpha != 1 || mark.SoftMask != nil || mark.AlphaIsShape || !codecpdf.NormalBlend(mark.BlendMode) {
+				pageFlags |= pdfCompositeFlagGroup
+			}
+			if !codecpdf.NormalBlend(mark.BlendMode) {
+				pageFlags |= pdfCompositeFlagBlend
+			}
+			if mark.SoftMask != nil {
+				pageFlags |= pdfCompositeFlagSoftMask
+			}
 			children, err := collect(walk, replacement)
 			if err != nil {
 				return err
@@ -2801,6 +3188,7 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 			return nil
 		}
 		v.Form = func(mark pdfgo.FormMark, walk func(pdfgo.Visitor) error) error {
+			pageFlags |= pdfCompositeFlagForm
 			children, err := collect(walk, replacement)
 			if err != nil {
 				return err
@@ -2817,27 +3205,27 @@ func (p *pdfImporter) collectNodes(walk func(pdfgo.Visitor) error, widget, backd
 	}
 	nodes, err := collect(walk, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if backdrop {
-		return nodes, nil
+		return nodes, pageFlags, nil
 	}
 	nodes, err = replacements.apply(nodes)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for font := range embeddedFonts {
 		if !externalNames[basefont.NormalizeName(codecpdf.EmbeddedFontName(font.Name))] {
 			continue
 		}
 		if err := p.ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if _, err := p.importedFont(font); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return nodes, nil
+	return nodes, pageFlags, nil
 }
 
 // ensureCompositeBackdrop 在并行或重复页注解需要与正文背景混合时按需收集当前页正文图元
@@ -2882,11 +3270,11 @@ func (p *pdfImporter) ensureCompositeBackdrop() error {
 	return nil
 }
 
-// compositePage 保留独立不透明对象，仅将需要背景参与的效果在局部区域合成
+// compositePage 保留独立不透明对象，基于收集阶段位标记让普通页面单遍直通并仅对需要背景参与的效果局部合成
 // 入参: space 页面混合空间, walk 页面内容
 // 返回: error 转换错误
 func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Visitor) error) error {
-	nodes, err := p.collectCompositeNodes(walk, false)
+	nodes, flags, err := p.collectNodesWithFlags(walk, false, false)
 	if err != nil {
 		return err
 	}
@@ -2897,15 +3285,18 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 		}
 	}
 	implicitOverprint := false
+	hasOverprintCandidate := flags&(pdfCompositeFlagOverprint|pdfCompositeFlagComplexPaint) != 0
 	if space == nil {
 		space = &pdfgo.ColorSpace{Model: "DeviceRGB"}
-		found, err := p.processOverprint(nodes)
-		if err != nil {
-			return err
-		}
-		if found {
-			space = &pdfgo.ColorSpace{Model: "DeviceCMYK"}
-			implicitOverprint = true
+		if hasOverprintCandidate {
+			found, err := p.processOverprint(nodes)
+			if err != nil {
+				return err
+			}
+			if found {
+				space = &pdfgo.ColorSpace{Model: "DeviceCMYK"}
+				implicitOverprint = true
+			}
 		}
 	}
 	p.compositeNodes = nil
@@ -2916,14 +3307,24 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 	defer func() {
 		p.implicitOverprint = prevImplicitOverprint
 	}()
-	device, err := p.transferDevice(space, nodes)
-	if err != nil {
-		return err
+	var device pdfgo.Name
+	if implicitOverprint && space.Model == "DeviceCMYK" && !space.Calibrated() {
+		device = "DeviceCMYK"
+	} else if !hasOverprintCandidate {
+		device = "DeviceRGB"
+	} else {
+		device, err = p.transferDevice(space, nodes)
+		if err != nil {
+			return err
+		}
 	}
 	p.transferModel = device
-	hasTransfer, err := p.compositeHasTransfer(nodes, device)
-	if err != nil {
-		return err
+	hasTransfer := false
+	if flags&pdfCompositeFlagTransfer != 0 {
+		hasTransfer, err = p.compositeHasTransfer(nodes, device)
+		if err != nil {
+			return err
+		}
 	}
 	if hasTransfer {
 		if p.warning == nil {
@@ -2936,207 +3337,51 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 		p.transferBackdrop = true
 		return nil
 	}
-	return p.compositeObjectsWithTransfer(nodes, false)
+	const directNoFormFlags = pdfCompositeFlagOverprint | pdfCompositeFlagTransfer | pdfCompositeFlagBlend | pdfCompositeFlagSoftMask | pdfCompositeFlagComplexPaint | pdfCompositeFlagGroup | pdfCompositeFlagDualAlpha
+	allDirect := space.SRGBEquivalent() && flags&directNoFormFlags == 0
+	if allDirect && flags&pdfCompositeFlagForm == 0 {
+		return p.emitPlainPageNodes(nodes)
+	}
+	return p.compositeObjectsWithFlags(nodes, false, flags&(pdfCompositeFlagForm|pdfCompositeFlagGroup) != 0, allDirect)
 }
 
-// directTextMark 提取可参与同行合并的直通文本图元，兼容逐字文本对象隐式组
-// 入参: node 合成节点
-// 返回: *pdfgo.TextMark 文本图元, bool 是否可提取
-func directTextMark(node pdfCompositeNode) (*pdfgo.TextMark, bool) {
-	if len(node.forms) != 0 {
-		return nil, false
+// emitPlainPageNodes 对经收集位标记确认无混合模式、软蒙版、套印、透明组与表单的普通页执行单遍直通输出
+// 入参: nodes 同层普通图元切片
+// 返回: error 转换错误
+func (p *pdfImporter) emitPlainPageNodes(nodes []pdfCompositeNode) error {
+	if len(nodes) == 0 {
+		return p.ctx.Err()
 	}
-	if node.text != nil && node.group == nil {
-		return node.text, true
+	if p.objects == nil {
+		p.objects = &pdfObjectBuffer{}
 	}
-	if node.textObject != nil && node.group != nil && node.group.Alpha == 1 && node.group.SoftMask == nil && node.group.ColorSpace == nil && codecpdf.NormalBlend(node.group.BlendMode) && len(node.children) == 1 {
-		child := node.children[0]
-		if child.text != nil && child.group == nil && len(child.forms) == 0 && (!node.group.Knockout || len(child.text.Glyphs) == 1 || canMergeDirectTextMark(child.text)) {
-			return child.text, true
-		}
+	p.objects.reserve(len(nodes))
+	if need := len(p.compositeNodes) + len(nodes); cap(p.compositeNodes) < need {
+		grown := make([]pdfCompositeNode, len(p.compositeNodes), need)
+		copy(grown, p.compositeNodes)
+		p.compositeNodes = grown
 	}
-	return nil, false
-}
-
-// pdfSameColorSpace 判断两个颜色空间指针是否等价
-// 入参: a 首空间, b 次空间
-// 返回: bool 是否等价
-func pdfSameColorSpace(a, b *pdfgo.ColorSpace) bool {
-	return a == b || a != nil && b != nil && a.Equal(b)
-}
-
-// pdfSequenceHasStructure 判断内容区段或其祖先链是否包含MCID或间接结构对象标记
-// 入参: seq 内容区段
-// 返回: bool 是否包含结构绑定语义
-func pdfSequenceHasStructure(seq *pdfgo.ContentSequence) bool {
-	for cur := seq; cur != nil; cur = cur.Parent {
-		if cur.Properties["MCID"] != nil || cur.Object != (pdfgo.Reference{}) {
-			return true
-		}
-	}
-	return false
-}
-
-// pdfSameTextStyle 判断两个直通纯色文本图元的绘制样式是否完全等价
-// 入参: a 首样式, b 后续样式, mode 文本渲染模式
-// 返回: bool 是否完全等价
-func pdfSameTextStyle(a, b pdfgo.Style, mode int) bool {
-	if a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.RenderingIntent != b.RenderingIntent || a.ColorConversion != b.ColorConversion || a.SoftMask != b.SoftMask || a.Transfer != b.Transfer || a.Halftone != b.Halftone || !sameClipChain(a.Clips, b.Clips) {
-		return false
-	}
-	if mode != 1 {
-		if a.Fill.Tiling != nil || b.Fill.Tiling != nil || a.Fill.Axial != nil || b.Fill.Axial != nil || a.Fill.Radial != nil || b.Fill.Radial != nil || a.Fill.Mesh != nil || b.Fill.Mesh != nil || a.Fill.Function != nil || b.Fill.Function != nil || a.Fill.Shading != nil || b.Fill.Shading != nil || !pdfSameGroupPaint(a.Fill, b.Fill) {
-			return false
-		}
-	}
-	if mode == 1 || mode == 2 {
-		if a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPhase != b.DashPhase || a.StrokeAdjust != b.StrokeAdjust || !slices.Equal(a.Dash, b.Dash) || a.Stroke.Tiling != nil || b.Stroke.Tiling != nil || a.Stroke.Axial != nil || b.Stroke.Axial != nil || a.Stroke.Radial != nil || b.Stroke.Radial != nil || a.Stroke.Mesh != nil || b.Stroke.Mesh != nil || a.Stroke.Function != nil || b.Stroke.Function != nil || a.Stroke.Shading != nil || b.Stroke.Shading != nil || !pdfSameGroupPaint(a.Stroke, b.Stroke) {
-			return false
-		}
-	}
-	return true
-}
-
-// pdfGlyphAdvance 估算字形在文本坐标系中的水平前进宽
-// 入参: glyph 字形, size 字号, hscale 水平缩放
-// 返回: float64 文本坐标系前进宽
-func pdfGlyphAdvance(glyph pdfgo.Glyph, size, hscale float64) float64 {
-	if finite(glyph.Width) && glyph.Width > 0 {
-		return glyph.Width / 1000 * size * hscale
-	}
-	return 0.5 * size * hscale
-}
-
-// canMergeDirectTextMark 检查单个直通文本图元是否具备同行合并前提
-// 入参: mark 文本图元
-// 返回: bool 是否允许参与同行合并
-func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
-	if mark == nil || mark.Font == nil || mark.Font.Subtype == "Type3" || mark.Font.Vertical || mark.Size <= 0 || mark.HorizontalScale <= 0 || mark.Clip != nil || mark.Replacement != nil || (mark.Mode != 0 && mark.Mode != 1 && mark.Mode != 2 && mark.Mode != 3) || len(mark.Glyphs) == 0 || len(mark.Glyphs) != len(mark.Positions) {
-		return false
-	}
-	s := mark.Style
-	if s.SoftMask != nil || s.Transfer != nil || s.Halftone != nil || s.AlphaIsShape || s.FillOverprint || !codecpdf.NormalBlend(s.BlendMode) {
-		return false
-	}
-	if mark.Mode != 1 {
-		f := s.Fill
-		if mark.Mode != 3 && f.Alpha != 1 {
-			return false
-		}
-		if f.Tiling != nil || f.Axial != nil || f.Radial != nil || f.Mesh != nil || f.Function != nil || f.Shading != nil {
-			return false
-		}
-	}
-	if mark.Mode == 1 || mark.Mode == 2 {
-		st := s.Stroke
-		if s.StrokeOverprint || st.Alpha != 1 || st.Tiling != nil || st.Axial != nil || st.Radial != nil || st.Mesh != nil || st.Function != nil || st.Shading != nil {
-			return false
-		}
-	}
-	return true
-}
-
-// mergeDirectTextNodesWithMatrix 按页面变换矩阵以1e-4毫米基线精度严格无损合并同层相邻同行同样式文本图元
-// 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, pageMatrix 页面变换矩阵, hasDocStructure 文档是否存在逻辑结构树, allow 可选后续节点直通校验
-// 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
-func mergeDirectTextNodesWithMatrix(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, pageMatrix pdfgo.Matrix, hasDocStructure bool, allow func(pdfCompositeNode) bool) (pdfgo.TextMark, int, bool) {
-	if !canMergeDirectTextMark(first) || start+1 >= len(nodes) {
-		return pdfgo.TextMark{}, start + 1, false
-	}
-	inv0, ok := first.Matrix.Inverse()
-	if !ok {
-		return pdfgo.TextMark{}, start + 1, false
-	}
-	pageTextM := pageMatrix.Mul(first.Matrix)
-	yScale := math.Hypot(pageTextM[2], pageTextM[3])
-	if yScale <= 0 || !finite(yScale) {
-		return pdfgo.TextMark{}, start + 1, false
-	}
-	yTol := 1e-4 / yScale
-	em := first.Size * first.HorizontalScale
-	minStep, maxStep, maxGap := -0.05*em, 4.0*em, 2.5*em
-	lastPos := first.Positions[len(first.Positions)-1]
-	prevX, prevY := lastPos.X, lastPos.Y
-	baseY := first.Positions[0].Y
-	prevGlyph := first.Glyphs[len(first.Glyphs)-1]
-	firstHasStruct := hasDocStructure || pdfSequenceHasStructure(first.Sequence)
-	end := start + 1
-	totalGlyphs := len(first.Glyphs)
-	for end < len(nodes) {
-		if allow != nil && !allow(nodes[end]) {
-			break
-		}
-		m, ok := directTextMark(nodes[end])
-		if !ok {
-			break
-		}
-		if m.Font != first.Font || m.Size != first.Size || m.HorizontalScale != first.HorizontalScale || m.Mode != first.Mode || m.Clip != nil || m.Replacement != nil || len(m.Glyphs) == 0 || len(m.Glyphs) != len(m.Positions) {
-			break
-		}
-		if (m.Mode == 1 || m.Mode == 2) && m.StrokeMatrix != first.StrokeMatrix {
-			break
-		}
-		if m.Sequence != first.Sequence && (firstHasStruct || pdfSequenceHasStructure(m.Sequence)) {
-			break
-		}
-		if m.Matrix[0] != first.Matrix[0] || m.Matrix[1] != first.Matrix[1] || m.Matrix[2] != first.Matrix[2] || m.Matrix[3] != first.Matrix[3] {
-			break
-		}
-		if !pdfSameTextStyle(first.Style, m.Style, first.Mode) {
-			break
-		}
-		dx, dy := m.Matrix[4]-first.Matrix[4], m.Matrix[5]-first.Matrix[5]
-		ox, oy := inv0[0]*dx+inv0[2]*dy, inv0[1]*dx+inv0[3]*dy
-		if !finite(ox) || !finite(oy) {
-			break
-		}
-		firstPt := pdfgo.Point{X: m.Positions[0].X + ox, Y: m.Positions[0].Y + oy}
-		if !finite(firstPt.X) || !finite(firstPt.Y) || math.Abs(firstPt.Y-prevY) > yTol || math.Abs(firstPt.Y-baseY) > yTol {
-			break
-		}
-		stepX := firstPt.X - prevX
-		refAdv := math.Min(pdfGlyphAdvance(prevGlyph, first.Size, first.HorizontalScale), em)
-		if stepX < minStep || stepX > maxStep || stepX-refAdv > maxGap {
-			break
-		}
-		valid := true
-		for _, pt := range m.Positions {
-			if !finite(pt.X+ox) || !finite(pt.Y+oy) {
-				valid = false
-				break
+	directVisitor := p.visitor()
+	hasDocStructure := p.structureBindings != nil && p.hasDocumentStructure()
+	for i := 0; i < len(nodes); i++ {
+		node := &nodes[i]
+		if first, ok := directTextMark(*node); ok {
+			if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, nil); ok {
+				if err := directVisitor.Text(merged); err != nil {
+					return fmt.Errorf("convert graphic %d: %w", i+1, err)
+				}
+				stored := merged
+				p.compositeNodes = append(p.compositeNodes, pdfCompositeNode{text: &stored})
+				i = end - 1
+				continue
 			}
 		}
-		if !valid {
-			break
+		if err := node.emit(directVisitor); err != nil {
+			return fmt.Errorf("convert graphic %d: %w", i+1, err)
 		}
-		tail := m.Positions[len(m.Positions)-1]
-		prevX, prevY = tail.X+ox, tail.Y+oy
-		prevGlyph = m.Glyphs[len(m.Glyphs)-1]
-		totalGlyphs += len(m.Glyphs)
-		end++
+		p.compositeNodes = append(p.compositeNodes, *node)
 	}
-	if end == start+1 {
-		return pdfgo.TextMark{}, end, false
-	}
-	merged := *first
-	merged.Glyphs = make([]pdfgo.Glyph, 0, totalGlyphs)
-	merged.Positions = make([]pdfgo.Point, 0, totalGlyphs)
-	merged.Glyphs = append(merged.Glyphs, first.Glyphs...)
-	merged.Positions = append(merged.Positions, first.Positions...)
-	for k := start + 1; k < end; k++ {
-		m, _ := directTextMark(nodes[k])
-		dx, dy := m.Matrix[4]-first.Matrix[4], m.Matrix[5]-first.Matrix[5]
-		ox, oy := inv0[0]*dx+inv0[2]*dy, inv0[1]*dx+inv0[3]*dy
-		for _, pt := range m.Positions {
-			mapped := pdfgo.Point{X: pt.X + ox, Y: pt.Y + oy}
-			if math.Abs(mapped.Y-baseY) <= yTol {
-				mapped.Y = baseY
-			}
-			merged.Positions = append(merged.Positions, mapped)
-		}
-		merged.Glyphs = append(merged.Glyphs, m.Glyphs...)
-	}
-	return merged, end, true
+	return p.ctx.Err()
 }
 
 // emitDirectNode 输出单个已确认直通的节点，避免为单节点分配临时切片
@@ -3182,22 +3427,6 @@ func (p *pdfImporter) emitDirectNodes(nodes []pdfCompositeNode, visitor pdfgo.Vi
 	return nil
 }
 
-// pdfNodeHasHalftone 递归检查图元或透明组是否包含网屏设置
-// 入参: node 待检查图元或透明组指针
-// 返回: bool 是否含网屏设置
-func pdfNodeHasHalftone(node *pdfCompositeNode) bool {
-	if node.group != nil {
-		for i := range node.children {
-			if pdfNodeHasHalftone(&node.children[i]) {
-				return true
-			}
-		}
-		return false
-	}
-	s, _, _ := node.stylePtr()
-	return s.Halftone != nil
-}
-
 // independentFromBackdrop 按ISO 32000-1第11章透明合成公式判断节点能否在透明底独立合成而无需前序背景
 // 入参: node 当前图元或透明组, space 页面混合空间
 // 返回: bool 是否与前序背景数学无关
@@ -3228,59 +3457,6 @@ func (p *pdfImporter) independentFromBackdrop(node pdfCompositeNode, space *pdfg
 	}
 	if fill && s.Fill.Tiling != nil || stroke && s.Stroke.Tiling != nil {
 		return false
-	}
-	return true
-}
-
-// pdfBoxesDisjoint 用O(N log N)扫描线检测一组页面包围盒在给定安全余量下是否两两互不相交
-// 入参: boxes 页面包围盒切片, pad 抗锯齿安全余量
-// 返回: bool 是否全部两两互不相交
-func pdfBoxesDisjoint(boxes []Box, pad float64) bool {
-	if len(boxes) <= 1 {
-		return true
-	}
-	type indexedBox struct {
-		x0, y0, x1, y1 float64
-	}
-	valid := make([]indexedBox, 0, len(boxes))
-	for _, b := range boxes {
-		if !finite(b.X) || !finite(b.Y) || !finite(b.W) || !finite(b.H) {
-			return false
-		}
-		if b.W <= 0 || b.H <= 0 {
-			continue
-		}
-		valid = append(valid, indexedBox{x0: b.X - pad, y0: b.Y - pad, x1: b.X + b.W + pad, y1: b.Y + b.H + pad})
-	}
-	if len(valid) <= 1 {
-		return true
-	}
-	slices.SortFunc(valid, func(a, b indexedBox) int {
-		if a.x0 < b.x0 {
-			return -1
-		}
-		if a.x0 > b.x0 {
-			return 1
-		}
-		if a.y0 < b.y0 {
-			return -1
-		}
-		if a.y0 > b.y0 {
-			return 1
-		}
-		return 0
-	})
-	for i := range valid {
-		ai := valid[i]
-		for j := i + 1; j < len(valid); j++ {
-			bj := valid[j]
-			if bj.x0 >= ai.x1 {
-				break
-			}
-			if bj.y0 < ai.y1 && bj.y1 > ai.y0 {
-				return false
-			}
-		}
 	}
 	return true
 }
@@ -3405,86 +3581,6 @@ func (p *pdfImporter) canPushAlphaIntoNode(node *pdfCompositeNode, space *pdfgo.
 	return true, nil
 }
 
-// scaleCompositeNodeAlpha 返回不透明度已乘以alpha的新节点副本，绝不修改原始节点内存
-// 入参: node 原始合成节点, alpha 待乘入的不透明度因子
-// 返回: pdfCompositeNode 更新不透明度后的节点副本
-func scaleCompositeNodeAlpha(node pdfCompositeNode, alpha float64) pdfCompositeNode {
-	node.forms = nil
-	if node.group != nil {
-		g := *node.group
-		combined := g.Alpha * alpha
-		g.Alpha = 1
-		g.Reference = pdfgo.Reference{}
-		g.Stream = nil
-		children := make([]pdfCompositeNode, len(node.children))
-		for i := range node.children {
-			children[i] = scaleCompositeNodeAlpha(node.children[i], combined)
-		}
-		node.group = &g
-		node.children = children
-		return node
-	}
-	if node.path != nil {
-		m := *node.path
-		m.Style.Fill.Alpha *= alpha
-		m.Style.Stroke.Alpha *= alpha
-		node.path = &m
-		return node
-	}
-	if node.text != nil {
-		m := *node.text
-		m.Style.Fill.Alpha *= alpha
-		m.Style.Stroke.Alpha *= alpha
-		node.text = &m
-		return node
-	}
-	if node.image != nil {
-		m := *node.image
-		m.Style.Fill.Alpha *= alpha
-		node.image = &m
-		return node
-	}
-	return node
-}
-
-// attachClipToNode 递归为节点树附加矢量裁剪路径并生成新副本，不修改原始节点
-// 入参: node 原始节点, clip 矢量裁剪路径
-// 返回: pdfCompositeNode 附加裁剪后的节点副本
-func attachClipToNode(node pdfCompositeNode, clip pdfgo.Path) pdfCompositeNode {
-	node.forms = nil
-	if node.group != nil {
-		g := *node.group
-		g.Reference = pdfgo.Reference{}
-		g.Stream = nil
-		children := make([]pdfCompositeNode, len(node.children))
-		for i := range node.children {
-			children[i] = attachClipToNode(node.children[i], clip)
-		}
-		node.group = &g
-		node.children = children
-		return node
-	}
-	if node.path != nil {
-		m := *node.path
-		m.Style.Clips = m.Style.Clips.Append(clip)
-		node.path = &m
-		return node
-	}
-	if node.text != nil {
-		m := *node.text
-		m.Style.Clips = m.Style.Clips.Append(clip)
-		node.text = &m
-		return node
-	}
-	if node.image != nil {
-		m := *node.image
-		m.Style.Clips = m.Style.Clips.Append(clip)
-		node.image = &m
-		return node
-	}
-	return node
-}
-
 // tryStripNodeSoftMask 尝试将节点上的二值软蒙版无损转为矢量裁剪路径，免去光栅蒙版合成
 // 入参: node 待处理节点
 // 返回: pdfCompositeNode 剥离软蒙版后的节点, bool 是否成功转换为矢量裁剪
@@ -3586,16 +3682,27 @@ func (p *pdfImporter) compositeObjects(nodes []pdfCompositeNode) error {
 // 入参: nodes 待转换图元, hasTransfer 当前节点集合是否可能包含有效设备传递函数
 // 返回: error 转换或合成错误
 func (p *pdfImporter) compositeObjectsWithTransfer(nodes []pdfCompositeNode, hasTransfer bool) error {
+	return p.compositeObjectsWithFlags(nodes, hasTransfer, true, false)
+}
+
+// compositeObjectsWithFlags 按表单、直通与传递函数标记执行图元转换，普通页跳过逐节点直通探测
+// 入参: nodes 待转换图元, hasTransfer 是否可能包含有效设备传递函数, scanForms 是否需要扫描局部表单频次, allDirect 是否已确认全部节点可直通输出
+// 返回: error 转换或合成错误
+func (p *pdfImporter) compositeObjectsWithFlags(nodes []pdfCompositeNode, hasTransfer, scanForms, allDirect bool) error {
 	space := p.compositeSpace
 	if space == nil {
 		space = &pdfgo.ColorSpace{Model: "DeviceRGB"}
 	}
 	previousLocalForms := p.localFormCounts
 	previousNeighborForms := p.neighborFormRefs
-	p.localFormCounts = p.countLocalForms(nodes)
-	p.recordPageForms(p.localFormCounts)
-	if previousNeighborForms == nil && p.formRefCounts == nil && !p.hasReferenceDocuments() && len(p.pageOrder) >= 2 && len(p.localFormCounts) != 0 {
-		p.neighborFormRefs = p.probeNeighborFormRefs(p.localFormCounts)
+	if scanForms {
+		p.localFormCounts = p.countLocalForms(nodes)
+		p.recordPageForms(p.localFormCounts)
+		if previousNeighborForms == nil && p.formRefCounts == nil && !p.hasReferenceDocuments() && len(p.pageOrder) >= 2 && len(p.localFormCounts) != 0 {
+			p.neighborFormRefs = p.probeNeighborFormRefs(p.localFormCounts)
+		}
+	} else {
+		p.localFormCounts = nil
 	}
 	defer func() {
 		p.localFormCounts = previousLocalForms
@@ -3653,28 +3760,32 @@ func (p *pdfImporter) compositeObjectsWithTransfer(nodes []pdfCompositeNode, has
 			}
 		}
 		curNode := *node
-		direct, err := p.directCompositeNode(curNode, space)
-		if err != nil {
-			return fmt.Errorf("inspect graphic %d: %w", i+1, err)
-		}
+		direct := allDirect && !p.transferBackdrop && !hasTransfer
 		transfer := false
-		if hasTransfer {
-			transfer, err = p.compositeHasTransferNode(&curNode, device)
+		if !direct {
+			var err error
+			direct, err = p.directCompositeNode(curNode, space)
 			if err != nil {
-				return err
+				return fmt.Errorf("inspect graphic %d: %w", i+1, err)
 			}
-		}
-		if !direct && !p.transferBackdrop && !transfer && space.SRGBEquivalent() {
-			if stripped, ok := p.tryStripNodeSoftMask(curNode); ok {
-				curNode = stripped
-				direct, err = p.directCompositeNode(curNode, space)
+			if hasTransfer {
+				transfer, err = p.compositeHasTransferNode(&curNode, device)
 				if err != nil {
-					return fmt.Errorf("inspect graphic %d: %w", i+1, err)
+					return err
 				}
 			}
-		}
-		if p.transferBackdrop || transfer {
-			direct = false
+			if !direct && !p.transferBackdrop && !transfer && space.SRGBEquivalent() {
+				if stripped, ok := p.tryStripNodeSoftMask(curNode); ok {
+					curNode = stripped
+					direct, err = p.directCompositeNode(curNode, space)
+					if err != nil {
+						return fmt.Errorf("inspect graphic %d: %w", i+1, err)
+					}
+				}
+			}
+			if p.transferBackdrop || transfer {
+				direct = false
+			}
 		}
 		if direct {
 			if !hasDirectVisitor {
@@ -3682,16 +3793,19 @@ func (p *pdfImporter) compositeObjectsWithTransfer(nodes []pdfCompositeNode, has
 				hasDirectVisitor = true
 			}
 			if first, ok := directTextMark(curNode); ok {
-				allowNext := func(next pdfCompositeNode) bool {
-					nextDirect, err := p.directCompositeNode(next, space)
-					if err != nil || !nextDirect {
-						return false
+				var allowNext func(pdfCompositeNode) bool
+				if !allDirect || p.transferBackdrop || hasTransfer {
+					allowNext = func(next pdfCompositeNode) bool {
+						nextDirect, err := p.directCompositeNode(next, space)
+						if err != nil || !nextDirect {
+							return false
+						}
+						if !hasTransfer {
+							return true
+						}
+						nextTransfer, err := p.compositeHasTransferNode(&next, device)
+						return err == nil && !nextTransfer
 					}
-					if !hasTransfer {
-						return true
-					}
-					nextTransfer, err := p.compositeHasTransferNode(&next, device)
-					return err == nil && !nextTransfer
 				}
 				if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, allowNext); ok {
 					if err := directVisitor.Text(merged); err != nil {
@@ -3989,59 +4103,6 @@ func (p *pdfImporter) compositeRegionBounds(node pdfCompositeNode) (Box, error) 
 		return Box{}, err
 	}
 	return box, nil
-}
-
-// compositeNodeHasText 递归检测可见合成节点子树中是否包含非零不透明度文字图元
-// 入参: node 合成节点
-// 返回: bool 是否包含有效文字图元
-func compositeNodeHasText(node pdfCompositeNode) bool {
-	if node.group != nil && node.group.Alpha <= 0 {
-		return false
-	}
-	if node.text != nil {
-		_, fill, stroke := node.style()
-		if (fill || stroke) && (!fill || node.text.Style.Fill.Alpha <= 0) && (!stroke || node.text.Style.Stroke.Alpha <= 0) {
-			return false
-		}
-		return true
-	}
-	for i := range node.children {
-		if compositeNodeHasText(node.children[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-// compositeClipContainsPath 判断目标裁剪链中是否已存在等价裁剪路径
-// 入参: chain 裁剪链表, target 待查路径
-// 返回: bool 是否已包含
-func compositeClipContainsPath(chain *pdfgo.ClipNode, target pdfgo.Path) bool {
-	for cur := chain; cur != nil; cur = cur.Parent {
-		if sameClipPath(cur.Path, target) {
-			return true
-		}
-	}
-	return false
-}
-
-// mergeCompositeClips 将父节点继承的裁剪链无重复合并到子节点裁剪链
-// 入参: outer 父级裁剪链, inner 子级裁剪链
-// 返回: *pdfgo.ClipNode 合并后的裁剪链
-func mergeCompositeClips(outer, inner *pdfgo.ClipNode) *pdfgo.ClipNode {
-	if outer == nil {
-		return inner
-	}
-	if inner == nil {
-		return outer
-	}
-	merged := inner
-	for _, clipPath := range outer.Slice() {
-		if !compositeClipContainsPath(merged, clipPath) {
-			merged = merged.Append(clipPath)
-		}
-	}
-	return merged
 }
 
 // emitCompositeTextLayer 为局部栅格化的透明组或混合模式节点中的文字补充3 Tr不可见可提取文本层，跳过零透明及裁空节点并继承父裁剪
@@ -4888,198 +4949,277 @@ func (p *pdfImporter) runCompositeTiles32PParallel(jobs []pdfCompositeTileJob, n
 	return nil
 }
 
-// compositeWriteTileOutput 将合成块像素转换到sRGB并写入输出图像，优先使用批量ColorConverter转换与暂存缓冲复用
-// 入参: ctx 上下文, pixels 合成像素, output 输出图像, x 块左偏移, y 块上偏移, width 块宽, height 块高, space 混合空间, flatten 是否平铺白底, transfers 传递函数表, previousTransfers 背景传递函数表, device 设备空间名, scratch 可选复用暂存器
-// 返回: error 转换或取消错误
-func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, output *image.NRGBA, x, y, width, height int, space *pdfgo.ColorSpace, flatten bool, transfers, previousTransfers []*pdfgo.TransferFunction, device pdfgo.Name, scratch *pdfCompositeScratch) error {
-	srgbSpace := &pdfgo.ColorSpace{Model: "DeviceRGB"}
-	fastSRGB := transfers == nil && space.SRGBEquivalent()
-	fastGray := transfers == nil && space != nil && space.Model == "DeviceGray" && !space.Calibrated()
-	fastCMYK := transfers == nil && space != nil && space.Model == "DeviceCMYK" && !space.Calibrated()
-	var converter pdfgo.ColorConverter
-	useBatch := false
-	srcComp := 0
-	if transfers == nil && !fastSRGB && !fastGray && !fastCMYK && space != nil {
-		var err error
-		converter, err = srgbSpace.PrepareConversion(space, "RelativeColorimetric", pdfgo.ColorConversion{})
-		if err != nil {
-			return err
-		}
-		if space.Model != "Lab" && converter.SourceComponents() > 0 && converter.DestinationComponents() == 3 {
-			srcComp = converter.SourceComponents()
-			useBatch = true
-		}
+// geometryCache 限制完整覆盖场景的保留量，边界独立保存以便排除无交集图元
+// 返回: *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] 单页场景缓存
+func (c *pdfCompositeCache) geometryCache() *renderCache[pdfCompositeSceneKey, pdfCompositeGeometry] {
+	if c.geometry == nil {
+		c.geometry = newRenderCache[pdfCompositeSceneKey, pdfCompositeGeometry](c.runtime, 128<<20)
 	}
-	writeRows := func(y0, y1 int, reuse *pdfCompositeScratch) error {
-		var batchSrc []float64
-		var batchDst []float64
-		var batchCols []int
-		if useBatch {
-			needSrc := width * srcComp
-			needDst := width * 3
-			if reuse != nil {
-				if cap(reuse.batchSrc) < needSrc {
-					reuse.batchSrc = make([]float64, 0, needSrc)
-				}
-				if cap(reuse.batchDst) < needDst {
-					reuse.batchDst = make([]float64, 0, needDst)
-				}
-				if cap(reuse.batchIdx) < width {
-					reuse.batchIdx = make([]int, 0, width)
-				}
-				batchSrc = reuse.batchSrc[:0]
-				batchDst = reuse.batchDst[:0]
-				batchCols = reuse.batchIdx[:0]
-			} else {
-				batchSrc = make([]float64, 0, needSrc)
-				batchDst = make([]float64, 0, needDst)
-				batchCols = make([]int, 0, width)
-			}
+	return c.geometry
+}
+
+// clipCache 限制页面及嵌套图案共享的只读裁剪轮廓
+// 返回: *renderCache[[32]byte, *pdfCompositeClip] 裁剪缓存
+func (c *pdfCompositeCache) clipCache() *renderCache[[32]byte, *pdfCompositeClip] {
+	if c.clips == nil {
+		c.clips = newRenderCache[[32]byte, *pdfCompositeClip](c.runtime, 32<<20)
+	}
+	return c.clips
+}
+
+// forAnnotation 派生批注坐标独立视图，共享所有坐标平移无关缓存并隔离受平移影响的页面几何缓存
+// 返回: *pdfCompositeCache 批注合成缓存
+func (c *pdfCompositeCache) forAnnotation() *pdfCompositeCache {
+	if c == nil {
+		return nil
+	}
+	if c.clipPathKeys == nil {
+		c.clipPathKeys = make(map[pdfClipPathRefKey][32]byte)
+	}
+	if c.pdfNodeBounds == nil {
+		c.pdfNodeBounds = make(map[pdfCompositeKey]pdfConservativeBounds)
+	}
+	if c.pdfGroupBounds == nil {
+		c.pdfGroupBounds = make(map[pdfGroupCacheKey]pdfConservativeBounds)
+	}
+	if c.images == nil {
+		c.images = make(map[*pdfgo.Image]*pdfgo.ImageComponents)
+	}
+	if c.imageProcesses == nil {
+		c.imageProcesses = make(map[pdfImageProcessKey]*pdfgo.ImageProcess)
+	}
+	if c.imageGrayLUTs == nil {
+		c.imageGrayLUTs = make(map[pdfImageGrayLUTKey]*pdfImageGrayLUTEntry)
+	}
+	if c.masks == nil {
+		c.masks = make(map[*pdfgo.SoftMask][]pdfCompositeNode)
+	}
+	if c.meshes == nil {
+		c.meshes = make(map[*pdfgo.MeshGradient]*codecpdf.MeshPrepared)
+	}
+	if c.shadingPatterns == nil {
+		c.shadingPatterns = make(map[*pdfgo.ShadingPattern][]pdfCompositeNode)
+	}
+	if c.shadingSources == nil {
+		c.shadingSources = make(map[pdfShadingSourceKey][]pdfCompositeNode)
+	}
+	if c.textDisjoint == nil {
+		c.textDisjoint = make(map[pdfGroupCacheKey]bool)
+	}
+	return &pdfCompositeCache{
+		runtime:         c.runtime,
+		clipPathKeys:    c.clipPathKeys,
+		pdfNodeBounds:   c.pdfNodeBounds,
+		pdfGroupBounds:  c.pdfGroupBounds,
+		images:          c.images,
+		imageProcesses:  c.imageProcesses,
+		imageGrayLUTs:   c.imageGrayLUTs,
+		masks:           c.masks,
+		meshes:          c.meshes,
+		linearMeshes:    c.linearMeshes,
+		shadingPatterns: c.shadingPatterns,
+		shadingSources:  c.shadingSources,
+		transfers:       c.transfers,
+		textDisjoint:    c.textDisjoint,
+	}
+}
+
+// conservativePDFBounds 计算并缓存节点在PDF原始坐标系中的保守轴对齐外接矩形
+// 入参: node 目标节点, inverse 页面毫米坐标到PDF坐标的逆矩阵, step 单像素毫米步长
+// 返回: pdfConservativeBounds 保守边界
+func (c *pdfCompositeCache) conservativePDFBounds(node pdfCompositeNode, inverse pdfgo.Matrix, step float64) pdfConservativeBounds {
+	if node.group != nil {
+		key := node.groupCacheKey()
+		if cached, ok := c.pdfGroupBounds[key]; ok {
+			return cached
 		}
-		var colorValues [4]float64
-		var colorRGB [3]float64
-		var convIn [4]float64
-		var trIn [4]float64
-		colorReady := false
-		for ry := y0; ry < y1; ry++ {
-			if err := ctx.Err(); err != nil {
-				return err
+		res := pdfConservativeBounds{empty: true}
+		for _, child := range node.children {
+			cb := c.conservativePDFBounds(child, inverse, step)
+			if cb.unbounded {
+				res = pdfConservativeBounds{unbounded: true}
+				break
 			}
-			rowStart := ry * width
-			pixRow := output.Pix[(y+ry)*output.Stride+x*4:]
-			if useBatch {
-				batchSrc = batchSrc[:0]
-				batchCols = batchCols[:0]
-				for rx := range width {
-					pixel := &pixels[rowStart+rx]
-					if pixel.Effect == 0 {
-						continue
-					}
-					batchSrc = append(batchSrc, pixel.Values[:srcComp]...)
-					batchCols = append(batchCols, rx)
-				}
-				if len(batchCols) == 0 {
-					continue
-				}
-				batchDst = batchDst[:len(batchCols)*3]
-				if err := converter.ConvertSlice(batchDst, batchSrc); err != nil {
-					return err
-				}
-				for idx, rx := range batchCols {
-					pixel := &pixels[rowStart+rx]
-					r, g, b := batchDst[idx*3], batchDst[idx*3+1], batchDst[idx*3+2]
-					alpha := pixel.Alpha
-					if flatten {
-						invA := 1 - alpha
-						r = alpha*r + invA
-						g = alpha*g + invA
-						b = alpha*b + invA
-						alpha = 1
-					}
-					off := rx * 4
-					pixRow[off] = uint8(math.Round(r * 255))
-					pixRow[off+1] = uint8(math.Round(g * 255))
-					pixRow[off+2] = uint8(math.Round(b * 255))
-					pixRow[off+3] = uint8(math.Round(alpha * 255))
-				}
+			if cb.empty {
 				continue
 			}
-			for rx := range width {
-				i := rowStart + rx
-				pixel := &pixels[i]
-				if pixel.Effect == 0 && (transfers == nil || transfers[i] == previousTransfers[i]) {
-					continue
-				}
-				var rgb [3]float64
-				var err error
-				if fastSRGB {
-					rgb = [3]float64{pixel.Values[0], pixel.Values[1], pixel.Values[2]}
-				} else if fastGray {
-					g := pixel.Values[0]
-					rgb = [3]float64{g, g, g}
-				} else if fastCMYK {
-					k := 1 - pixel.Values[3]
-					rgb = [3]float64{(1 - pixel.Values[0]) * k, (1 - pixel.Values[1]) * k, (1 - pixel.Values[2]) * k}
-				} else if transfers != nil && device == "DeviceCMYK" {
-					trIn = pixel.Values
-					if flatten {
-						for j := range trIn {
-							trIn[j] *= pixel.Alpha
-						}
-					}
-					trIn, err = transfers[i].Apply(trIn[:], device, "")
-					if err == nil {
-						rgb, err = codecpdf.OutputColor(space, trIn)
-					}
-				} else if transfers != nil {
-					convIn = pixel.Values
-					rgb, err = space.SRGB(convIn[:space.Components()], "RelativeColorimetric")
-				} else {
-					if colorReady && pixel.Values == colorValues {
-						rgb = colorRGB
-					} else {
-						convIn = pixel.Values
-						converted, convErr := converter.Convert(convIn[:space.Components()])
-						if convErr != nil {
-							err = convErr
-						} else {
-							rgb = [3]float64{converted[0], converted[1], converted[2]}
-							colorValues, colorRGB, colorReady = pixel.Values, rgb, true
-						}
-					}
-				}
-				if err != nil {
-					return err
-				}
-				alpha := pixel.Alpha
-				if flatten {
-					if transfers == nil || device != "DeviceCMYK" {
-						for j := range rgb {
-							rgb[j] = pixel.Alpha*rgb[j] + 1 - pixel.Alpha
-						}
-					}
-					alpha = 1
-				}
-				if transfers != nil && device != "DeviceCMYK" && transfers[i] != nil {
-					trIn[0], trIn[1], trIn[2] = rgb[0], rgb[1], rgb[2]
-					applied, tErr := transfers[i].Apply(trIn[:3], "DeviceRGB", "")
-					if tErr != nil {
-						return tErr
-					}
-					copy(rgb[:], applied[:3])
-				}
-				off := rx * 4
-				pixRow[off] = uint8(math.Round(rgb[0] * 255))
-				pixRow[off+1] = uint8(math.Round(rgb[1] * 255))
-				pixRow[off+2] = uint8(math.Round(rgb[2] * 255))
-				pixRow[off+3] = uint8(math.Round(alpha * 255))
+			if res.empty {
+				res = cb
+			} else {
+				res.rect.XMin = math.Min(res.rect.XMin, cb.rect.XMin)
+				res.rect.YMin = math.Min(res.rect.YMin, cb.rect.YMin)
+				res.rect.XMax = math.Max(res.rect.XMax, cb.rect.XMax)
+				res.rect.YMax = math.Max(res.rect.YMax, cb.rect.YMax)
 			}
 		}
-		return nil
+		if c.pdfGroupBounds == nil {
+			c.pdfGroupBounds = make(map[pdfGroupCacheKey]pdfConservativeBounds)
+		}
+		c.pdfGroupBounds[key] = res
+		return res
 	}
-	workers := conversionWorkers(ctx)
-	if workers > 1 && transfers == nil && !fastSRGB && !fastGray && !fastCMYK && height >= 32 && width*height >= 4096 {
-		if workers > height/8 {
-			workers = max(1, height/8)
+	key := pdfCompositeKey{path: node.path, text: node.text, image: node.image}
+	if cached, ok := c.pdfNodeBounds[key]; ok {
+		return cached
+	}
+	store := func(v pdfConservativeBounds) pdfConservativeBounds {
+		if c.pdfNodeBounds == nil {
+			c.pdfNodeBounds = make(map[pdfCompositeKey]pdfConservativeBounds)
 		}
-		errs := make([]error, workers)
-		var wg sync.WaitGroup
-		for w := range workers {
-			y0 := w * height / workers
-			y1 := (w + 1) * height / workers
-			wg.Add(1)
-			go func(idx, startY, endY int) {
-				defer wg.Done()
-				errs[idx] = writeRows(startY, endY, nil)
-			}(w, y0, y1)
+		c.pdfNodeBounds[key] = v
+		return v
+	}
+	hairlineX := 2 * step * (math.Abs(inverse[0]) + math.Abs(inverse[2]))
+	hairlineY := 2 * step * (math.Abs(inverse[1]) + math.Abs(inverse[3]))
+	if !finite(hairlineX) || !finite(hairlineY) {
+		return store(pdfConservativeBounds{unbounded: true})
+	}
+	if node.path != nil {
+		mark := node.path
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		found := false
+		for _, pt := range mark.Path.Points {
+			if !finite(pt.X) || !finite(pt.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minX, minY = math.Min(minX, pt.X), math.Min(minY, pt.Y)
+			maxX, maxY = math.Max(maxX, pt.X), math.Max(maxY, pt.Y)
+			found = true
 		}
-		wg.Wait()
-		for _, err := range errs {
-			if err != nil {
-				return err
+		if !found {
+			return store(pdfConservativeBounds{empty: true})
+		}
+		dx, dy := hairlineX, hairlineY
+		if mark.Stroke {
+			m := mark.StrokeMatrix
+			if m == (pdfgo.Matrix{}) {
+				m = pdfgo.Identity()
+			}
+			half := math.Max(mark.Style.LineWidth/2*math.Max(1, mark.Style.MiterLimit), 0)
+			dx += half * (math.Abs(m[0]) + math.Abs(m[2]))
+			dy += half * (math.Abs(m[1]) + math.Abs(m[3]))
+			if !finite(dx) || !finite(dy) {
+				return store(pdfConservativeBounds{unbounded: true})
 			}
 		}
-		return nil
+		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
 	}
-	return writeRows(0, height, scratch)
+	if node.image != nil {
+		m := node.image.Matrix
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pt := range [4]pdfgo.Point{{}, {X: 1}, {X: 1, Y: 1}, {Y: 1}} {
+			p := m.Apply(pt)
+			if !finite(p.X) || !finite(p.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
+			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
+		}
+		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - hairlineX, YMin: minY - hairlineY, XMax: maxX + hairlineX, YMax: maxY + hairlineY}})
+	}
+	if node.text != nil {
+		mark := node.text
+		if len(mark.Positions) == 0 {
+			return store(pdfConservativeBounds{empty: true})
+		}
+		font := mark.Font
+		if font == nil || font.Subtype == "Type3" || !finite(mark.Size) || !finite(mark.HorizontalScale) {
+			return store(pdfConservativeBounds{unbounded: true})
+		}
+		b := font.BoundingBox
+		if b == nil {
+			b = font.FallbackBoundingBox
+		}
+		if b == nil || !finite(b.XMin) || !finite(b.YMin) || !finite(b.XMax) || !finite(b.YMax) {
+			return store(pdfConservativeBounds{unbounded: true})
+		}
+		minOX, minOY, maxOX, maxOY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pos := range mark.Positions {
+			if !finite(pos.X) || !finite(pos.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minOX, minOY = math.Min(minOX, pos.X), math.Min(minOY, pos.Y)
+			maxOX, maxOY = math.Max(maxOX, pos.X), math.Max(maxOY, pos.Y)
+		}
+		size := math.Abs(mark.Size)
+		hscale := math.Abs(mark.HorizontalScale)
+		x0 := (math.Min(b.XMin, -500) - 500) * size * hscale / 1000
+		x1 := (math.Max(b.XMax, 1000) + 500) * size * hscale / 1000
+		y0 := (math.Min(b.YMin, -500) - 500) * size / 1000
+		y1 := (math.Max(b.YMax, 1000) + 500) * size / 1000
+		lx0, lx1 := minOX+x0, maxOX+x1
+		ly0, ly1 := minOY+y0, maxOY+y1
+		minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+		for _, pt := range [4]pdfgo.Point{{X: lx0, Y: ly0}, {X: lx1, Y: ly0}, {X: lx1, Y: ly1}, {X: lx0, Y: ly1}} {
+			p := mark.Matrix.Apply(pt)
+			if !finite(p.X) || !finite(p.Y) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
+			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
+		}
+		dx, dy := hairlineX, hairlineY
+		mode := mark.Mode % 4
+		if mode == 1 || mode == 2 {
+			m := mark.StrokeMatrix
+			if m == (pdfgo.Matrix{}) {
+				m = pdfgo.Identity()
+			}
+			half := math.Max(mark.Style.LineWidth/2*math.Max(1, mark.Style.MiterLimit), 0)
+			dx += half * (math.Abs(m[0]) + math.Abs(m[2]))
+			dy += half * (math.Abs(m[1]) + math.Abs(m[3]))
+			if !finite(dx) || !finite(dy) {
+				return store(pdfConservativeBounds{unbounded: true})
+			}
+		}
+		return store(pdfConservativeBounds{rect: pdfgo.Rectangle{XMin: minX - dx, YMin: minY - dy, XMax: maxX + dx, YMax: maxY + dy}})
+	}
+	return store(pdfConservativeBounds{unbounded: true})
+}
+
+// decodeImageComponents 依次复用单页指针缓存、同页流引用缓存与跨页共享单飞缓存解码只读图像分量
+// 入参: p PDF导入器, img 源图像
+// 返回: *pdfgo.ImageComponents 只读颜色分量视图, error 解码或取消错误
+func (c *pdfCompositeCache) decodeImageComponents(p *pdfImporter, img *pdfgo.Image) (*pdfgo.ImageComponents, error) {
+	if source := c.images[img]; source != nil {
+		return source, nil
+	}
+	allowRef := !p.hasReferenceDocuments()
+	var refKey pdfSharedCompKey
+	hasRef := allowRef && img != nil && img.Stream != nil && img.Stream.Reference != (pdfgo.Reference{})
+	if hasRef {
+		refKey = pdfSharedCompKey{
+			ref:     img.Stream.Reference,
+			w:       img.Width,
+			h:       img.Height,
+			bpc:     img.BitsPerComponent,
+			imgMask: img.ImageMask,
+			intent:  img.Intent,
+			strict:  img.Warning == nil,
+		}
+		for _, item := range c.imagesByRef[refKey] {
+			if pdfgo.EqualObject(item.img.ColorSpace, img.ColorSpace) && pdfgo.EqualObject(item.img.Decode, img.Decode) && pdfgo.EqualObject(item.img.Mask, img.Mask) && pdfgo.EqualObject(item.img.SoftMask, img.SoftMask) {
+				c.images[img] = item.comp
+				return item.comp, nil
+			}
+		}
+	}
+	var source *pdfgo.ImageComponents
+	var err error
+	if p.sharedImages != nil && hasRef {
+		source, err = p.sharedImages.decodeComponents(p.ctx, img, true)
+	} else {
+		source, err = img.DecodeComponentsViewContext(p.ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.images[img] = source
+	if hasRef {
+		if c.imagesByRef == nil {
+			c.imagesByRef = make(map[pdfSharedCompKey][]pdfCompositeRefImage)
+		}
+		c.imagesByRef[refKey] = append(c.imagesByRef[refKey], pdfCompositeRefImage{img: img, comp: source})
+	}
+	return source, nil
 }

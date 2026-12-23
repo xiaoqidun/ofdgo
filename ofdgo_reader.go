@@ -61,6 +61,9 @@ const defaultPageRawCacheBytes = 16 << 20
 // maxPageRawCacheEntryBytes 限制单次解压页流缓存允许收纳的单页最大字节数
 const maxPageRawCacheEntryBytes = 64 << 10
 
+// defaultPageHeaderCacheLimit 限制页面头部共享LRU缓存的最大常驻条目数
+const defaultPageHeaderCacheLimit = 4096
+
 // errResFileNotExist 标记共享资源文件缓存加载时遇到包内缺失文件
 var errResFileNotExist = errors.New("resource file not exist")
 
@@ -150,6 +153,7 @@ type Reader struct {
 	pageStampsLoaded          map[string]bool
 	fileIndex                 map[string]uint32
 	files                     map[string][]byte
+	deleted                   map[string]bool
 	fileNames                 map[string]bool
 	encryption                *encryptionState
 	encrypted                 *encryptedPackageSource
@@ -215,16 +219,25 @@ type limitedEntryReader struct {
 	limit     int64
 }
 
-// pageHeaderEntry 保存页面头部缓存及其对应的内存源切片标识
+// pageHeaderEntry 保存页面头部LRU缓存节点及其对应的内存源切片标识
 type pageHeaderEntry struct {
+	name    string
 	content PageContent
 	source  []byte
+	prev    int
+	next    int
 }
 
-// pageHeaderStore 在只读阅读器及派生视图间并发共享页面头部缓存
+// pageHeaderStore 在只读阅读器及派生视图间并发共享有界LRU页面头部缓存
 type pageHeaderStore struct {
-	mu    sync.RWMutex
+	mu    sync.Mutex
+	limit int
 	items map[string]pageHeaderEntry
+	index map[string]int
+	nodes []pageHeaderEntry
+	free  []int
+	head  int
+	tail  int
 }
 
 // pageRawEntry 保存池化页面原始XML缓冲句柄及实际有效字节数
@@ -254,6 +267,7 @@ type exportTemplateCountCache struct {
 type readerLiveSnapshot struct {
 	memPages            map[string]*PageContent
 	files               map[string][]byte
+	deleted             map[string]bool
 	fileNames           map[string]bool
 	pageReady           map[string]bool
 	docFonts            *resourceIndex[*Font]
@@ -581,6 +595,16 @@ func decodePageContent(ctx context.Context, data []byte, textOnly, fillTyped boo
 		err = decoder.Decode(&content)
 	}
 	return content, err
+}
+
+// newPageHeaderStore 创建具有指定容量上限的有界LRU页面头部缓存
+// 入参: limit 最大条目数，非正数采用默认值
+// 返回: *pageHeaderStore 页面头部缓存
+func newPageHeaderStore(limit int) *pageHeaderStore {
+	if limit <= 0 {
+		limit = defaultPageHeaderCacheLimit
+	}
+	return &pageHeaderStore{limit: limit, head: -1, tail: -1}
 }
 
 // parsePageHeaderFast 使用池化无反射fastXMLScanner解析页面头部直至Content或Page闭合
@@ -2306,25 +2330,17 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
 	}
 	if r.pageHeaders == nil {
-		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	}
 	files := r.currentFiles()
 	if len(r.pageHeaderCache) > 0 {
-		r.pageHeaders.mu.Lock()
-		if r.pageHeaders.items == nil {
-			r.pageHeaders.items = make(map[string]pageHeaderEntry, len(r.pageHeaderCache))
-		}
-		for name, content := range r.pageHeaderCache {
-			if _, exists := r.pageHeaders.items[name]; !exists {
-				var source []byte
-				resolved := r.resolvePackagePath(name)
-				if data, ok := files[resolved]; ok {
-					source = data
-				}
-				r.pageHeaders.items[name] = pageHeaderEntry{content: content, source: source}
+		r.pageHeaders.mergeFromMap(r.pageHeaderCache, func(name string) []byte {
+			resolved := r.resolvePackagePath(name)
+			if data, ok := files[resolved]; ok {
+				return data
 			}
-		}
-		r.pageHeaders.mu.Unlock()
+			return nil
+		})
 	}
 	if r.resFiles == nil {
 		r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
@@ -2716,32 +2732,19 @@ func (r *Reader) PageAreasContext(ctx context.Context, pages []Page) ([]PageArea
 	hasTemplates := len(r.currentTemplates()) > 0
 	areas := make([]PageArea, len(pages))
 	store := r.pageHeaders
-	if store != nil {
-		store.mu.RLock()
-	}
 	files := r.currentFiles()
 	for i, name := range names {
 		var content PageContent
 		var ok bool
 		if content, ok = r.pageHeaderCache[name]; !ok && store != nil {
-			if entry, exists := store.items[name]; exists {
-				fileData, inFiles := files[name]
-				if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
-					content, ok = entry.content, true
-				}
-			}
+			fileData, inFiles := files[name]
+			content, ok = store.get(name, fileData, inFiles)
 		}
 		if !ok {
-			if store != nil {
-				store.mu.RUnlock()
-			}
 			var readErr error
 			content, readErr = r.readPageHeaderContext(ctx, pages[i])
 			if readErr != nil {
 				return nil, readErr
-			}
-			if store != nil {
-				store.mu.RLock()
 			}
 		}
 		if strings.TrimSpace(content.Area.PhysicalBox) != "" {
@@ -2752,20 +2755,11 @@ func (r *Reader) PageAreasContext(ctx context.Context, pages []Page) ([]PageArea
 			areas[i] = mergePageArea(content.Area, defaultArea)
 			continue
 		}
-		if store != nil {
-			store.mu.RUnlock()
-		}
 		area, resErr := r.resolvePageAreaContext(ctx, content.Area, content.Template)
 		if resErr != nil {
 			return nil, resErr
 		}
 		areas[i] = area
-		if store != nil {
-			store.mu.RLock()
-		}
-	}
-	if store != nil {
-		store.mu.RUnlock()
 	}
 	return areas, ctx.Err()
 }
@@ -3193,6 +3187,7 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		encArchiveID:       r.encArchiveID,
 		encArchiveSrc:      r.encArchiveSrc,
 		files:              viewFiles,
+		deleted:            r.currentDeleted(),
 		encryption:         r.encryption,
 		documentIndex:      docIndex,
 		selectedVersion:    ver,
@@ -3807,7 +3802,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.docDrawParams = &resourceIndex[*DrawParam]{}
 	r.docComposites = &resourceIndex[*CompositeGraphicUnit]{}
 	r.pageHeaderCache = make(map[string]PageContent)
-	r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+	r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	if r.pageRawCache != nil {
 		r.pageRawCache.clear()
 	}
@@ -3822,12 +3817,6 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	return nil
 }
 
-// indexPackage 按大小写敏感路径建立包索引，拒绝规范化后重复的ZIP条目
-// 返回: error 错误信息
-func (r *Reader) indexPackage() error {
-	return r.indexPackageContext(context.Background())
-}
-
 // indexPackageContext 建立大小写敏感的包索引，纯只读ZIP跳过冗余fileNames映射并以无指针下标表存zip.File索引
 // 入参: ctx 取消上下文
 // 返回: error 路径或取消错误
@@ -3836,43 +3825,21 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 		return err
 	}
 	if r.fastZip != nil && r.zip == nil {
-		src := r.encryptedSource()
-		var names map[string]bool
-		if len(r.files) > 0 || src != nil {
-			names = make(map[string]bool, r.fastZip.fileCount()+len(r.files))
-			for i := range r.fastZip.fileCount() {
-				if i&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
+		fileStep := 0
+		for name := range r.files {
+			if fileStep&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				names[r.fastZip.name(i)] = true
 			}
-			fileStep := 0
-			for name := range r.files {
-				if fileStep&4095 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				fileStep++
-				if !isCleanValidPackagePath(name) {
-					if name != cleanPackagePath(name) || !validPackagePath(name) {
-						return fmt.Errorf("invalid package path: %q", name)
-					}
-				}
-				names[name] = true
-			}
-			if src != nil {
-				for _, name := range src.names() {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					names[name] = true
+			fileStep++
+			if !isCleanValidPackagePath(name) {
+				if name != cleanPackagePath(name) || !validPackagePath(name) {
+					return fmt.Errorf("invalid package path: %q", name)
 				}
 			}
 		}
-		r.fileIndex, r.fileNames, r.archiveLower = nil, names, nil
+		r.fileIndex, r.fileNames, r.archiveLower = nil, nil, nil
 		return ctx.Err()
 	}
 	count := 0
@@ -3990,17 +3957,23 @@ func (r *Reader) ensureFileNames() map[string]bool {
 		return r.fileNames
 	}
 	files := r.currentFiles()
+	deleted := r.currentDeleted()
 	memPages := r.currentMemPages()
 	src := r.encryptedSource()
 	n := r.archiveEntryCount() + len(files) + len(memPages)
 	names := make(map[string]bool, n)
 	if r.fastZip != nil && r.zip == nil {
 		for i := range r.fastZip.fileCount() {
-			names[r.fastZip.name(i)] = true
+			name := r.fastZip.name(i)
+			if !deleted[name] {
+				names[name] = true
+			}
 		}
 	} else {
 		for name := range r.fileIndex {
-			names[name] = true
+			if !deleted[name] {
+				names[name] = true
+			}
 		}
 	}
 	for name := range files {
@@ -4011,11 +3984,133 @@ func (r *Reader) ensureFileNames() map[string]bool {
 	}
 	if src != nil {
 		for _, name := range src.names() {
-			names[name] = true
+			if !deleted[name] {
+				names[name] = true
+			}
 		}
 	}
 	r.fileNames = names
 	return names
+}
+
+// forEachPackagePath 遍历当前可见的全部包内规范化路径(底层只读视图加内存覆盖并跳过已删墓碑)，零全量map物化
+// 入参: fn 路径访问回调，返回false提前停止
+func (r *Reader) forEachPackagePath(fn func(name string) bool) {
+	if r == nil || fn == nil {
+		return
+	}
+	files := r.currentFiles()
+	deleted := r.currentDeleted()
+	memPages := r.currentMemPages()
+	src := r.encryptedSource()
+	for name := range files {
+		if !fn(name) {
+			return
+		}
+	}
+	for name, page := range memPages {
+		if page == nil {
+			continue
+		}
+		if _, inFiles := files[name]; inFiles {
+			continue
+		}
+		if !fn(name) {
+			return
+		}
+	}
+	if r.fastZip != nil && r.zip == nil {
+		for i := range r.fastZip.fileCount() {
+			name := r.fastZip.name(i)
+			if deleted[name] {
+				continue
+			}
+			if _, inFiles := files[name]; inFiles {
+				continue
+			}
+			if memPages[name] != nil {
+				continue
+			}
+			if !fn(name) {
+				return
+			}
+		}
+	} else {
+		for name := range r.fileIndex {
+			if deleted[name] {
+				continue
+			}
+			if _, inFiles := files[name]; inFiles {
+				continue
+			}
+			if memPages[name] != nil {
+				continue
+			}
+			if !fn(name) {
+				return
+			}
+		}
+	}
+	if src != nil {
+		for _, name := range src.names() {
+			if deleted[name] {
+				continue
+			}
+			if _, inFiles := files[name]; inFiles {
+				continue
+			}
+			if memPages[name] != nil {
+				continue
+			}
+			if r.hasArchivePath(name) {
+				continue
+			}
+			if !fn(name) {
+				return
+			}
+		}
+	}
+}
+
+// markPackageFilesDeleted 在增量墓碑表记录逻辑删除条目并同步刷新缓存标识，避免物化底层fastZip
+// 入参: removed 待删除规范化路径集合
+func (r *Reader) markPackageFilesDeleted(removed map[string]bool) {
+	if r == nil || len(removed) == 0 {
+		return
+	}
+	if r.deleted == nil {
+		r.deleted = make(map[string]bool, len(removed))
+	}
+	for name := range removed {
+		clean := cleanPackagePath(name)
+		if clean == "" {
+			continue
+		}
+		delete(r.files, clean)
+		r.deleted[clean] = true
+		if r.fileNames != nil {
+			delete(r.fileNames, clean)
+		}
+	}
+	r.archiveID = nextReaderArchiveID.Add(1)
+	r.maxIDCache = &archiveMaxIDCache{}
+	r.archiveLower = nil
+}
+
+// clearPackageFileDeleted 解除指定路径的逻辑删除墓碑并在已物化文件名缓存中同步恢复条目可见性
+// 入参: name 规范化包内路径
+func (r *Reader) clearPackageFileDeleted(name string) {
+	if r == nil || (len(r.deleted) == 0 && r.fileNames == nil) {
+		return
+	}
+	clean := cleanPackagePath(name)
+	if clean == "" {
+		return
+	}
+	delete(r.deleted, clean)
+	if r.fileNames != nil {
+		r.fileNames[clean] = true
+	}
 }
 
 // hasArchive 判断阅读器是否挂载了底层只读ZIP或标准ZIP归档
@@ -4051,21 +4146,29 @@ func (r *Reader) hasArchivePath(clean string) bool {
 	return ok
 }
 
-// forEachArchivePath 遍历底层归档全部非目录规范化路径，回调返回false提前终止
+// forEachArchivePath 遍历底层归档全部未被逻辑删除的非目录规范化路径，回调返回false提前终止
 // 入参: fn 路径访问回调
 func (r *Reader) forEachArchivePath(fn func(name string) bool) {
 	if r == nil || fn == nil {
 		return
 	}
+	deleted := r.currentDeleted()
 	if r.fastZip != nil && r.zip == nil {
 		for i := range r.fastZip.fileCount() {
-			if !fn(r.fastZip.name(i)) {
+			name := r.fastZip.name(i)
+			if deleted[name] {
+				continue
+			}
+			if !fn(name) {
 				return
 			}
 		}
 		return
 	}
 	for name := range r.fileIndex {
+		if deleted[name] {
+			continue
+		}
 		if !fn(name) {
 			return
 		}
@@ -4182,25 +4285,29 @@ func (r *Reader) resolvePackagePath(name string) string {
 		return clean
 	}
 	files, memPages, fileNames := r.currentOverlayMaps()
+	deleted := r.currentDeleted()
 	if _, ok := files[clean]; ok {
 		return clean
 	}
 	if memPages[clean] != nil {
 		return clean
 	}
-	if r.hasArchivePath(clean) {
-		return clean
-	}
-	src := r.encryptedSource()
-	if src != nil && src.has(clean) {
-		return clean
-	}
-	if fileNames[clean] {
-		return clean
+	if !deleted[clean] {
+		if r.hasArchivePath(clean) {
+			return clean
+		}
+		src := r.encryptedSource()
+		if src != nil && src.has(clean) {
+			return clean
+		}
+		if fileNames[clean] {
+			return clean
+		}
 	}
 	if !r.compatibility.IgnorePathCase {
 		return clean
 	}
+	src := r.encryptedSource()
 	lower := strings.ToLower(clean)
 	match := ""
 	count := 0
@@ -4220,23 +4327,35 @@ func (r *Reader) resolvePackagePath(name string) string {
 		}
 	}
 	if r.fastZip != nil && r.zip == nil {
-		if idx, amb, ok := r.fastZip.lookupLower(lower); ok {
-			if amb {
-				count = 2
-			} else {
-				record(r.fastZip.name(idx))
+		if len(deleted) == 0 {
+			if idx, amb, ok := r.fastZip.lookupLower(lower); ok {
+				if amb {
+					count = 2
+				} else {
+					record(r.fastZip.name(idx))
+				}
+			}
+		} else {
+			for i := range r.fastZip.fileCount() {
+				candidate := r.fastZip.name(i)
+				if !deleted[candidate] && strings.ToLower(candidate) == lower {
+					record(candidate)
+					if count > 1 {
+						return clean
+					}
+				}
 			}
 		}
 		if src != nil {
-			if actual, ok := src.resolve(clean, true); ok {
+			if actual, ok := src.resolve(clean, true); ok && !deleted[actual] {
 				record(actual)
 			}
 		}
-	} else if r.archiveLower != nil {
+	} else if r.archiveLower != nil && len(deleted) == 0 {
 		record(r.archiveLower[lower])
 	} else {
 		for candidate := range r.fileIndex {
-			if strings.ToLower(candidate) == lower {
+			if !deleted[candidate] && strings.ToLower(candidate) == lower {
 				record(candidate)
 				if count > 1 {
 					return clean
@@ -4244,7 +4363,7 @@ func (r *Reader) resolvePackagePath(name string) string {
 			}
 		}
 		if src != nil {
-			if actual, ok := src.resolve(clean, true); ok {
+			if actual, ok := src.resolve(clean, true); ok && !deleted[actual] {
 				record(actual)
 			}
 		}
@@ -4323,6 +4442,9 @@ func (r *Reader) readFileViewPooled(ctx context.Context, name string, useScratch
 		data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
 		return data, nopZipRelease, err
 	}
+	if r.currentDeleted()[clean] {
+		return nil, nopZipRelease, fmt.Errorf("file not found: %s: %w", clean, os.ErrNotExist)
+	}
 	if r.fastZip != nil && r.zip == nil {
 		if idx, ok := r.fastZip.lookup(clean); ok {
 			m := r.fastZip.entry(idx).method
@@ -4368,6 +4490,9 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 	}
 	if page := memPages[clean]; page != nil {
 		return encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
+	}
+	if r.currentDeleted()[clean] {
+		return nil, fmt.Errorf("file not found: %s: %w", clean, os.ErrNotExist)
 	}
 	if r.fastZip != nil && r.zip == nil {
 		if idx, ok := r.fastZip.lookup(clean); ok {
@@ -4415,6 +4540,9 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 	if page := memPages[name]; page != nil {
 		data, err := encodeOFDXMLContext(context.Background(), func(x *ofdXML) { x.page(*page) })
 		return data, false, err
+	}
+	if r.currentDeleted()[name] {
+		return nil, false, fmt.Errorf("file not found: %s: %w", name, os.ErrNotExist)
 	}
 	if r.fastZip != nil && r.zip == nil {
 		if idx, ok := r.fastZip.lookup(name); ok {
@@ -4472,6 +4600,9 @@ func (r *Reader) openFile(name string) (io.ReadCloser, error) {
 		}
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
+	if r.currentDeleted()[name] {
+		return nil, fmt.Errorf("file not found: %s: %w", name, os.ErrNotExist)
+	}
 	if r.fastZip != nil && r.zip == nil {
 		if idx, ok := r.fastZip.lookup(name); ok {
 			rc, err := r.fastZip.open(idx)
@@ -4527,6 +4658,9 @@ func (r *Reader) hasPackageFile(name string) bool {
 	}
 	if memPages[clean] != nil {
 		return true
+	}
+	if r.currentDeleted()[clean] {
+		return false
 	}
 	if r.hasArchivePath(clean) {
 		return true
@@ -5124,6 +5258,7 @@ func (r *Reader) captureLiveSnapshot() readerLiveSnapshot {
 	return readerLiveSnapshot{
 		memPages:            r.memPages,
 		files:               r.files,
+		deleted:             r.deleted,
 		fileNames:           r.fileNames,
 		pageReady:           r.pageReady,
 		docFonts:            r.docFonts,
@@ -5195,6 +5330,7 @@ func (r *Reader) publishLiveSnapshotMode(snap *readerLiveSnapshot, appendOnly, f
 	store.curr.Store(snap)
 	r.memPages = snap.memPages
 	r.files = snap.files
+	r.deleted = snap.deleted
 	r.fileNames = snap.fileNames
 	r.pageReady = snap.pageReady
 	r.docFonts = snap.docFonts
@@ -5234,6 +5370,15 @@ func (r *Reader) currentFiles() map[string][]byte {
 		return snap.files
 	}
 	return r.files
+}
+
+// currentDeleted 无锁获取最新逻辑删除墓碑表
+// 返回: map[string]bool 逻辑删除表
+func (r *Reader) currentDeleted() map[string]bool {
+	if snap := r.activeLiveSnapshot(); snap != nil {
+		return snap.deleted
+	}
+	return r.deleted
 }
 
 // currentMemPages 无锁获取最新内存直挂页面表
@@ -5620,7 +5765,7 @@ func (r *Reader) readPageHeaderContext(ctx context.Context, page Page) (PageCont
 		return PageContent{}, err
 	}
 	if r.pageHeaders == nil {
-		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	}
 	var source []byte
 	if inFiles {
@@ -5684,7 +5829,7 @@ func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageName
 	names := make([]string, 0, len(pageNames))
 	store := r.pageHeaders
 	if store != nil {
-		store.mu.RLock()
+		store.mu.Lock()
 	}
 	files := r.currentFiles()
 	for _, name := range pageNames {
@@ -5695,25 +5840,20 @@ func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageName
 		if _, cached := r.pageHeaderCache[name]; cached {
 			continue
 		}
-		if store != nil {
-			if entry, cached := store.items[name]; cached {
-				fileData, inFiles := files[name]
-				if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
-					continue
-				}
-			}
+		if store != nil && store.hasLocked(name, files) {
+			continue
 		}
 		seen[name] = true
 		names = append(names, name)
 	}
 	if store != nil {
-		store.mu.RUnlock()
+		store.mu.Unlock()
 	}
 	if len(names) < 32 {
 		return nil
 	}
 	if r.pageHeaders == nil {
-		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry, len(names))}
+		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	}
 	if cacheRaw && r.hasArchive() && r.pageRawCache == nil {
 		r.pageRawCache = &pageRawStore{limit: defaultPageRawCacheBytes}
@@ -5878,56 +6018,173 @@ func (l *limitedEntryReader) Read(data []byte) (int, error) {
 	return n, err
 }
 
-// get 按路径与内存覆盖状态查询页面头部缓存
+// initLocked 在持锁状态下初始化有界LRU底层表并校验上限
+// 入参: hint 初始容量提示
+func (s *pageHeaderStore) initLocked(hint int) {
+	if s.limit <= 0 {
+		s.limit = defaultPageHeaderCacheLimit
+	}
+	if s.index == nil {
+		initCap := min(max(hint, 16), s.limit)
+		s.index = make(map[string]int, initCap)
+		s.nodes = make([]pageHeaderEntry, 0, initCap)
+		s.head = -1
+		s.tail = -1
+		s.items = nil
+	}
+}
+
+// hasLocked 在持锁状态下检查指定路径页面头部是否已有效命中缓存
+// 入参: name 规范化包内路径, files 内存覆盖文件映射
+// 返回: bool 是否命中有效缓存
+func (s *pageHeaderStore) hasLocked(name string, files map[string][]byte) bool {
+	if s.index == nil {
+		return false
+	}
+	idx, ok := s.index[name]
+	if !ok {
+		return false
+	}
+	entry := &s.nodes[idx]
+	fileData, inFiles := files[name]
+	return !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData)
+}
+
+// moveToFrontLocked 在持锁状态下将节点移动到双向链表头部
+// 入参: idx 节点下标
+func (s *pageHeaderStore) moveToFrontLocked(idx int) {
+	if idx == s.head {
+		return
+	}
+	node := &s.nodes[idx]
+	if node.prev >= 0 {
+		s.nodes[node.prev].next = node.next
+	}
+	if node.next >= 0 {
+		s.nodes[node.next].prev = node.prev
+	} else {
+		s.tail = node.prev
+	}
+	node.prev = -1
+	node.next = s.head
+	if s.head >= 0 {
+		s.nodes[s.head].prev = idx
+	} else {
+		s.tail = idx
+	}
+	s.head = idx
+}
+
+// putLocked 在持锁状态下写入或刷新条目并在超出容量上限时淘汰最久未使用节点
+// 入参: name 规范化包内路径, content 页面头部, source 内存覆盖字节切片
+func (s *pageHeaderStore) putLocked(name string, content PageContent, source []byte) {
+	if idx, ok := s.index[name]; ok {
+		s.nodes[idx].content = content
+		s.nodes[idx].source = source
+		s.moveToFrontLocked(idx)
+		return
+	}
+	var idx int
+	if len(s.index) >= s.limit && s.tail >= 0 {
+		idx = s.tail
+		old := &s.nodes[idx]
+		delete(s.index, old.name)
+		s.tail = old.prev
+		if s.tail >= 0 {
+			s.nodes[s.tail].next = -1
+		} else {
+			s.head = -1
+		}
+		*old = pageHeaderEntry{name: name, content: content, source: source, prev: -1, next: s.head}
+	} else if n := len(s.free); n > 0 {
+		idx = s.free[n-1]
+		s.free = s.free[:n-1]
+		s.nodes[idx] = pageHeaderEntry{name: name, content: content, source: source, prev: -1, next: s.head}
+	} else {
+		idx = len(s.nodes)
+		s.nodes = append(s.nodes, pageHeaderEntry{name: name, content: content, source: source, prev: -1, next: s.head})
+	}
+	if s.head >= 0 {
+		s.nodes[s.head].prev = idx
+	} else {
+		s.tail = idx
+	}
+	s.head = idx
+	s.index[name] = idx
+}
+
+// mergeFromMap 将旧局部页面头部缓存并入共享LRU，保留已有条目并遵守上限
+// 入参: cache 局部页面头部缓存, resolveSource 来源字节解析回调
+func (s *pageHeaderStore) mergeFromMap(cache map[string]PageContent, resolveSource func(string) []byte) {
+	if s == nil || len(cache) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.initLocked(len(cache))
+	for name, content := range cache {
+		if _, exists := s.index[name]; !exists {
+			s.putLocked(name, content, resolveSource(name))
+		}
+	}
+	s.mu.Unlock()
+}
+
+// get 按路径与内存覆盖状态查询页面头部缓存，命中时刷新LRU顺序
 // 入参: name 规范化包内路径, fileData 内存文件字节, inFiles 是否存在内存覆盖
 // 返回: PageContent 页面头部, bool 是否命中
 func (s *pageHeaderStore) get(name string, fileData []byte, inFiles bool) (PageContent, bool) {
 	if s == nil {
 		return PageContent{}, false
 	}
-	s.mu.RLock()
-	entry, ok := s.items[name]
-	s.mu.RUnlock()
+	s.mu.Lock()
+	idx, ok := s.index[name]
 	if !ok {
+		s.mu.Unlock()
 		return PageContent{}, false
 	}
+	entry := &s.nodes[idx]
 	if !inFiles && entry.source == nil || inFiles && sameByteSlice(entry.source, fileData) {
-		return entry.content, true
+		content := entry.content
+		s.moveToFrontLocked(idx)
+		s.mu.Unlock()
+		return content, true
 	}
+	s.mu.Unlock()
 	return PageContent{}, false
 }
 
-// put 写入单个页面头部缓存条目
+// put 写入单个页面头部缓存条目并在超限时按LRU淘汰
 // 入参: name 规范化包内路径, content 页面头部, source 内存覆盖字节切片
 func (s *pageHeaderStore) put(name string, content PageContent, source []byte) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if s.items == nil {
-		s.items = make(map[string]pageHeaderEntry)
-	}
-	s.items[name] = pageHeaderEntry{content: content, source: source}
+	s.initLocked(16)
+	s.putLocked(name, content, source)
 	s.mu.Unlock()
 }
 
-// putBatch 批量写入预读完成的页面头部缓存条目
+// putBatch 批量写入预读完成的页面头部缓存条目并严格限制常驻条目上限
 // 入参: names 路径列表, contents 页面头部列表, valid 有效标记列表, files 内存覆盖映射
 func (s *pageHeaderStore) putBatch(names []string, contents []PageContent, valid []bool, files map[string][]byte) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
-	if len(s.items) == 0 {
-		s.items = make(map[string]pageHeaderEntry, len(names))
+	s.initLocked(len(names))
+	start := 0
+	if len(names) > s.limit {
+		start = len(names) - s.limit
 	}
-	for i, name := range names {
+	for i := start; i < len(names); i++ {
 		if valid[i] {
+			name := names[i]
 			var source []byte
 			if data, ok := files[name]; ok {
 				source = data
 			}
-			s.items[name] = pageHeaderEntry{content: contents[i], source: source}
+			s.putLocked(name, contents[i], source)
 		}
 	}
 	s.mu.Unlock()

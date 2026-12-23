@@ -21,7 +21,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 )
@@ -957,83 +956,6 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 	return result, nil
 }
 
-// appendOwnedObjects 在资源不变的构建会话内复用校验结果，接收对象所有权
-// 入参: ctx 取消上下文, page 目标页, objects 无原文和标识的独立对象
-// 返回: error 校验或取消错误
-func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, objects []GraphicObject) error {
-	e := v.Editor
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, err := e.page(page); err != nil {
-		return err
-	}
-	if len(objects) == 0 {
-		return nil
-	}
-	if err := e.prepareSourceIDs(); err != nil {
-		return err
-	}
-	defer e.bindPageIndex(page)()
-	for i, object := range objects {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if object.origin != nil || editorObjectID(object) != "" {
-			return fmt.Errorf("owned objects must not have identifiers or original content")
-		}
-		prepared, err := v.prepareObject("", object)
-		if err != nil {
-			return err
-		}
-		objects[i] = prepared
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if e.maxID+uint64(len(objects))+1 > maxUnitID {
-		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID+uint64(len(objects)))
-	}
-	for i := range objects {
-		id := formatUnitID(e.maxID + uint64(i) + 1)
-		switch objects[i].Type {
-		case "TextObject":
-			objects[i].TextObject.ID = id
-		case "PathObject":
-			objects[i].PathObject.ID = id
-		case "ImageObject":
-			objects[i].ImageObject.ID = id
-		case "CompositeObject":
-			objects[i].CompositeObject.ID = id
-		}
-	}
-	layers := copyEditorPage(e.pages[page]).Content.Layer
-	target := 0
-	if e.originalPage(page) {
-		target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
-	}
-	if target < len(layers) {
-		target = len(layers) - 1
-	}
-	e.maxID += uint64(len(objects))
-	if target == len(layers) || layers[target].DrawParam != "" {
-		layerID, err := e.nextID()
-		if err != nil {
-			e.maxID -= uint64(len(objects))
-			return err
-		}
-		layers = append(layers, Layer{ID: layerID, Type: "Body"})
-		target = len(layers) - 1
-	}
-	if len(layers[target].Objects) == 0 {
-		layers[target].Objects = objects[:len(objects):len(objects)]
-	} else {
-		layers[target].Objects = append(layers[target].Objects, objects...)
-	}
-	e.replacePreparedLayers(page, layers)
-	return nil
-}
-
 // deleteObjects 删除已选择图元，由上层同步必要的富文本标引
 // 入参: page 页面索引, ids 对象标识
 // 返回: error 校验或删除错误
@@ -1110,7 +1032,7 @@ func (e *Editor) objectOrderParent(nodes map[string]*editorXML, id string) *edit
 // 入参: page 页面索引, layers 新图层列表
 func (e *Editor) replaceLayers(page int, layers []Layer) {
 	before := e.pages[page].Content.Layer
-	if reflect.DeepEqual(before, layers) {
+	if layersEqual(before, layers) {
 		return
 	}
 	after := copyEditorPage(PageContent{Content: Content{Layer: layers}}).Content.Layer
@@ -1122,6 +1044,7 @@ func (e *Editor) replaceLayers(page int, layers []Layer) {
 // 入参: page 页面索引, after 已准备且不再由调用方修改的图层列表
 func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 	if e.historyLimit == 0 {
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = after
 		e.recordChange(page)
 		return
@@ -1150,9 +1073,11 @@ func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 				for id, origin := range origins {
 					e.source.origins[id] = origin
 				}
+				e.cowPreparePage(page)
 				e.pages[page] = copyEditorPage(before)
 			}
 		}
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = copyEditorPage(PageContent{Content: Content{Layer: layers}}).Content.Layer
 	}
 	apply(e, after)
@@ -1242,7 +1167,7 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 				}
 			}
 		}
-		if !preserveContent && after[i].Type == "ImageObject" && after[i].state != nil && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !reflect.DeepEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
+		if !preserveContent && after[i].Type == "ImageObject" && after[i].state != nil && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !clipsPtrEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
 			after[i].state.crop = nil
 			if *after[i].state == (editorCompositeState{}) {
 				after[i].state = nil
@@ -1256,7 +1181,7 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 			beforeOrigins[ids[i]], afterOrigins[ids[i]] = origin, next
 		}
 	}
-	if reflect.DeepEqual(before, after) && len(afterOrigins) == 0 {
+	if graphicObjectsEqual(before, after) && len(afterOrigins) == 0 {
 		return nil
 	}
 	apply := func(e *Editor, objects []GraphicObject, origins map[string]*editorObjectOrigin) {
@@ -1271,6 +1196,7 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 				cloned[index.layer] = true
 			}
 		}
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = layers
 		for i, index := range indexes {
 			e.pages[page].Content.Layer[index.layer].Objects[index.index] = objects[i]
@@ -1762,5 +1688,82 @@ func (e *Editor) cleanupRichTextMetadataMode(page int, ids []string, preserveNes
 			e.enableBarcodeCompositePrune()
 		}
 	}
+	return nil
+}
+
+// appendOwnedObjects 在资源不变的构建会话内复用校验结果，接收对象所有权
+// 入参: ctx 取消Context, page 目标页, objects 无原文和标识的独立对象
+// 返回: error 校验或取消错误
+func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, objects []GraphicObject) error {
+	e := v.Editor
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := e.page(page); err != nil {
+		return err
+	}
+	if len(objects) == 0 {
+		return nil
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return err
+	}
+	defer e.bindPageIndex(page)()
+	for i, object := range objects {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if object.origin != nil || editorObjectID(object) != "" {
+			return fmt.Errorf("owned objects must not have identifiers or original content")
+		}
+		prepared, err := v.prepareObject("", object)
+		if err != nil {
+			return err
+		}
+		objects[i] = prepared
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.maxID+uint64(len(objects))+1 > maxUnitID {
+		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID+uint64(len(objects)))
+	}
+	for i := range objects {
+		id := formatUnitID(e.maxID + uint64(i) + 1)
+		switch objects[i].Type {
+		case "TextObject":
+			objects[i].TextObject.ID = id
+		case "PathObject":
+			objects[i].PathObject.ID = id
+		case "ImageObject":
+			objects[i].ImageObject.ID = id
+		case "CompositeObject":
+			objects[i].CompositeObject.ID = id
+		}
+	}
+	layers := copyEditorPage(e.pages[page]).Content.Layer
+	target := 0
+	if e.originalPage(page) {
+		target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
+	}
+	if target < len(layers) {
+		target = len(layers) - 1
+	}
+	e.maxID += uint64(len(objects))
+	if target == len(layers) || layers[target].DrawParam != "" {
+		layerID, err := e.nextID()
+		if err != nil {
+			e.maxID -= uint64(len(objects))
+			return err
+		}
+		layers = append(layers, Layer{ID: layerID, Type: "Body"})
+		target = len(layers) - 1
+	}
+	if len(layers[target].Objects) == 0 {
+		layers[target].Objects = objects[:len(objects):len(objects)]
+	} else {
+		layers[target].Objects = append(layers[target].Objects, objects...)
+	}
+	e.replacePreparedLayers(page, layers)
 	return nil
 }

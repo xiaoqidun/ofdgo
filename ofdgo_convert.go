@@ -90,7 +90,7 @@ type ConvertProgress struct {
 // Strict禁止日期兼容、恢复缺失资源或非无损语义回退，默认在报告中记录诊断警告
 // FallbackRasterDPI指定导入局部合成与复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // Credentials用于受保护OFD、PDF及Office解密；PasswordUTF8启用PDF UTF-8口令标准准备
-// OutputPassword非空时对支持加密的输出格式(DOCX/XLSX/PPTX)启用Agile AES-256加密写出
+// OutputPassword非空时对支持加密的输出格式(OFD/PDF/DOCX/XLSX/PPTX)启用加密写出(OFD使用GM/T0099 SM4，PDF使用AES-256，Office使用Agile AES-256)
 // KeepPassword为true且未显式指定OutputPassword时，若输入凭据含口令则自动沿用源口令加密输出
 // Pool可由多个独立转换共享，nil时不限制文件间并发
 // Runtime提供共享计算与缓存策略，显式Pool优先控制计算调度
@@ -504,7 +504,19 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				outFlush = bw.Flush
 			}
 		}
-		result, optimizeErr := pdfReader.OptimizeTo(ctx, outWriter, pdfgo.OptimizeOptions{Compression: options.Compression.pdfOptions(), Creator: ofdCreator, OnProgress: writeProgress})
+		optOpts := pdfgo.OptimizeOptions{Compression: options.Compression.pdfOptions(), Creator: ofdCreator, OnProgress: writeProgress}
+		var result pdfgo.OptimizeReport
+		var optimizeErr error
+		if len(outPassword) > 0 {
+			encPwd := slices.Clone(outPassword)
+			defer clear(encPwd)
+			result, optimizeErr = pdfReader.RewriteTo(ctx, outWriter, pdfgo.RewriteOptions{
+				Optimization: optOpts,
+				Encryption:   &pdfgo.EncryptionOptions{UserPassword: encPwd, OwnerPassword: encPwd},
+			})
+		} else {
+			result, optimizeErr = pdfReader.OptimizeTo(ctx, outWriter, optOpts)
+		}
 		if optimizeErr == nil && outFlush != nil {
 			optimizeErr = outFlush()
 		}
@@ -622,7 +634,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	countingWriter := convertWriter{ctx: ctx, writer: writer, count: &report.Bytes}
 	if format == FormatOFD {
-		if !extractDoc && options.Pages == nil && editor == nil && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged {
+		if !extractDoc && options.Pages == nil && editor == nil && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 {
 			if options.SkipUnchanged {
 				report.Unchanged = true
 				return report, nil
@@ -675,7 +687,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			if err != nil {
 				return report, err
 			}
-			if !extractDoc && report.InputFormat == FormatOFD && options.Pages == nil && options.Compression.Mode == CompressionUnchanged && !slices.ContainsFunc(report.FontChanges, func(change FontChange) bool { return change.Changed }) {
+			if !extractDoc && report.InputFormat == FormatOFD && options.Pages == nil && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 && !slices.ContainsFunc(report.FontChanges, func(change FontChange) bool { return change.Changed }) {
 				if options.SkipUnchanged {
 					report.Unchanged = true
 					return report, nil
@@ -685,6 +697,11 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				}
 				_, err = io.Copy(countingWriter, io.NewSectionReader(operationInput, 0, size))
 				report.Unchanged = err == nil
+				return report, err
+			}
+		}
+		if len(outPassword) > 0 {
+			if err = editor.SetEncryption(&EncryptionOptions{Password: outPassword}); err != nil {
 				return report, err
 			}
 		}
@@ -1389,14 +1406,9 @@ func detectFormatContext(ctx context.Context, input *Input, compatibility Compat
 	if bytes.HasPrefix(data, []byte("%PDF-")) {
 		return FormatPDF, nil
 	}
-	archive, err := zip.NewReader(input, size)
+	probe, err := probeZipFormatContext(ctx, input, size, compatibility.IgnorePathCase)
 	if err == nil {
-		registerFastZipDecompressor(archive)
-		reader := &Reader{zip: archive, compatibility: compatibility}
-		if err := reader.indexPackage(); err != nil {
-			return "", err
-		}
-		if reader.hasPackageFile("OFD.xml") || reader.hasPackageFile("Encryptions.xml") {
+		if probe.hasOFD {
 			return FormatOFD, nil
 		}
 		if xpsFormat, xpsErr := xpsgo.DetectFormat(ctx, input, size); xpsErr == nil {
@@ -1407,7 +1419,7 @@ func detectFormatContext(ctx context.Context, input *Input, compatibility Compat
 			return "", ctx.Err()
 		}
 		if ooxFormat, encrypted, ooxErr := ooxgo.DetectFormat(input, size); ooxErr == nil && !encrypted {
-			if name := ooxFormatString(ooxFormat); name != "" && ooxArchiveHasMainPart(archive, name) {
+			if name := ooxFormatString(ooxFormat); name != "" && probe.hasOOXMainPart(name) {
 				return name, nil
 			}
 		} else if ctx.Err() != nil {
@@ -2008,6 +2020,9 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 			opts.FallbackRasterDPI = item.FallbackRasterDPI
 		}
 		if item.Credentials != nil {
+			if opts.Credentials != nil {
+				clear(opts.Credentials.Password)
+			}
 			cred := *item.Credentials
 			cred.Password = slices.Clone(cred.Password)
 			cred.Certificate = slices.Clone(cred.Certificate)
@@ -2017,6 +2032,7 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 			opts.PasswordUTF8 = true
 		}
 		if item.OutputPassword != nil {
+			clear(opts.OutputPassword)
 			opts.OutputPassword = slices.Clone(item.OutputPassword)
 		}
 		if item.KeepPassword {
@@ -2086,56 +2102,6 @@ func (p *ConversionPool) parallelism() int {
 // Parallelism 返回同时运行的转换数量上限
 // 返回: int 并行上限
 func (p *ConversionPool) Parallelism() int { return p.parallelism() }
-
-// ReadAt 读取前后响应取消，保留读取字节数和源错误
-// 入参: data 目标缓冲, offset 源偏移
-// 返回: int 读取字节数, error 读取错误
-func (r convertReader) ReadAt(data []byte, offset int64) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	n, err := r.input.ReadAt(data, offset)
-	if err == nil {
-		err = r.ctx.Err()
-	}
-	return n, err
-}
-
-// Write 写入前后响应取消，保留写入及短写错误
-// 入参: data 待写数据
-// 返回: int 写入字节数, error 写入错误
-func (w convertWriter) Write(data []byte) (int, error) {
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
-	}
-	n, err := w.writer.Write(data)
-	*w.count += int64(n)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
-	}
-	if err == nil {
-		err = w.ctx.Err()
-	}
-	return n, err
-}
-
-// WriteString 写入字符串并保留底层原生写入能力，前后响应取消
-// 入参: data 待写文本
-// 返回: int 写入字节数, error 写入、短写或取消错误
-func (w convertWriter) WriteString(data string) (int, error) {
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
-	}
-	n, err := io.WriteString(w.writer, data)
-	*w.count += int64(n)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
-	}
-	if err == nil {
-		err = w.ctx.Err()
-	}
-	return n, err
-}
 
 // memoryLimit 读取当前可分配的图像工作量预算
 // 返回: int64 可用字节数，负值表示未设置预算
@@ -2224,4 +2190,54 @@ func (p *ConversionPool) release(image bool, size int64) {
 		close(p.changed)
 	}
 	p.changed = make(chan struct{})
+}
+
+// ReadAt 读取前后响应取消，保留读取字节数和源错误
+// 入参: data 目标缓冲, offset 源偏移
+// 返回: int 读取字节数, error 读取错误
+func (r convertReader) ReadAt(data []byte, offset int64) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.input.ReadAt(data, offset)
+	if err == nil {
+		err = r.ctx.Err()
+	}
+	return n, err
+}
+
+// Write 写入前后响应取消，保留写入及短写错误
+// 入参: data 待写数据
+// 返回: int 写入字节数, error 写入错误
+func (w convertWriter) Write(data []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := w.writer.Write(data)
+	*w.count += int64(n)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = w.ctx.Err()
+	}
+	return n, err
+}
+
+// WriteString 写入字符串并保留底层原生写入能力，前后响应取消
+// 入参: data 待写文本
+// 返回: int 写入字节数, error 写入、短写或取消错误
+func (w convertWriter) WriteString(data string) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := io.WriteString(w.writer, data)
+	*w.count += int64(n)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = w.ctx.Err()
+	}
+	return n, err
 }

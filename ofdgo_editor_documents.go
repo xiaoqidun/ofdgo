@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,6 +54,179 @@ type editorDocumentImport struct {
 	kinds        map[string]int
 	queue        []string
 	progress     editorProgress
+}
+
+// editorVersionTokenKey 构造逻辑文档目录与版本标识的代次键
+// 入参: directory 规范化文档目录, version 版本标识
+// 返回: string 复合代次键
+func editorVersionTokenKey(directory, version string) string {
+	return directory + "\x00" + version
+}
+
+// editorDocBodyDirectory 解析文档入口对应的逻辑包内目录，兼容仅含版本入口的文档
+// 入参: ctx 取消Context, reader 包阅读器, body 文档入口
+// 返回: string 规范化文档目录
+func editorDocBodyDirectory(ctx context.Context, reader *Reader, body DocBody) string {
+	if root := cleanPackagePath(body.DocRoot); root != "" && root != "." {
+		return cleanPackagePath(path.Dir(root))
+	}
+	if body.Versions != nil {
+		for _, ver := range body.Versions.Version {
+			loc := cleanPackagePath(resolveResourcePath("OFD.xml", "", ver.BaseLoc))
+			if loc == "" {
+				continue
+			}
+			data, err := reader.readFileViewContext(ctx, loc)
+			if err != nil {
+				continue
+			}
+			var desc struct {
+				DocRoot string `xml:"DocRoot"`
+			}
+			if err := xml.Unmarshal(data, &desc); err == nil {
+				if root := cleanPackagePath(resolveResourcePath(loc, "", desc.DocRoot)); root != "" && root != "." {
+					return cleanPackagePath(path.Dir(root))
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// documentImportVersion 合并OFD格式版本
+// 入参: target 目标版本, source 来源版本
+// 返回: string 合并版本, error 版本错误
+func documentImportVersion(target, source string) (string, error) {
+	if source == "" || source == target {
+		return target, nil
+	}
+	if target == "" {
+		return source, nil
+	}
+	if (source == "1.0" || source == "1.1") && (target == "1.0" || target == "1.1") {
+		return "1.1", nil
+	}
+	return "", fmt.Errorf("cannot merge OFD versions %q and %q", target, source)
+}
+
+// documentImportOccupied 保留目标全部文档及版本的已声明路径
+// 入参: ctx 取消Context, reader 目标阅读器, data 根索引原文, root 根索引节点
+// 返回: map[string][]byte 占用路径, error 扫描错误
+func documentImportOccupied(ctx context.Context, reader *Reader, data []byte, root *editorXML) (map[string][]byte, error) {
+	migration := &editorDocumentImport{ctx: ctx, source: reader, files: make(map[string]*versionEditFile),
+		kinds: make(map[string]int), progress: editorProgress(nil).withContext(ctx)}
+	file := &versionEditFile{reader: reader, name: "OFD.xml", data: data}
+	for _, body := range root.children {
+		if body.matchesOFD("DocBody") {
+			if err := migration.collect(file, root, body, ""); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := migration.load(true); err != nil {
+		return nil, err
+	}
+	occupied := make(map[string][]byte, len(migration.kinds))
+	for name := range migration.kinds {
+		occupied[name] = nil
+	}
+	return occupied, nil
+}
+
+// documentImportTopDirs 收集目标包已占用的顶层目录与根级条目名称（小写规范化）
+// 入参: reader 目标阅读器, occupied 目标文档已声明路径
+// 返回: map[string]bool 已占用的顶层名称集合
+func documentImportTopDirs(reader *Reader, occupied map[string][]byte) map[string]bool {
+	used := make(map[string]bool)
+	record := func(raw string) {
+		clean := cleanPackagePath(raw)
+		if clean == "" || clean == "." || clean == "OFD.xml" {
+			return
+		}
+		top, _, _ := strings.Cut(clean, "/")
+		if top != "" {
+			used[strings.ToLower(top)] = true
+		}
+	}
+	for name := range occupied {
+		record(name)
+	}
+	for name := range reader.ensureFileNames() {
+		record(name)
+	}
+	for name := range reader.files {
+		record(name)
+	}
+	return used
+}
+
+// documentImportSourceTopDirs 提取待导入文档集合使用的独立顶层目录列表及是否存在根级文档入口
+// 入参: ofdData 来源OFD.xml原文, root 来源OFD根节点, indexes 待导入文档索引, migration 已收集的依赖迁移状态
+// 返回: []string 有序去重的顶层目录名, bool 是否存在包根目录文档
+func documentImportSourceTopDirs(ofdData []byte, root *editorXML, indexes []int, migration *editorDocumentImport) ([]string, bool) {
+	var tops []string
+	seen := make(map[string]bool)
+	hasRootDoc := false
+	addPath := func(loc string) {
+		clean := cleanPackagePath(loc)
+		if !validPackagePath(clean) {
+			return
+		}
+		if top, _, ok := strings.Cut(clean, "/"); ok {
+			if !seen[top] {
+				seen[top] = true
+				tops = append(tops, top)
+			}
+		} else {
+			hasRootDoc = true
+		}
+	}
+	for _, index := range indexes {
+		body := root.childAt("DocBody", index)
+		if body == nil {
+			continue
+		}
+		if docRoot := body.child("DocRoot"); docRoot != nil {
+			addPath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, docRoot)))
+		}
+		if sig := body.child("Signatures"); sig != nil {
+			addPath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, sig)))
+		}
+		if info := body.child("DocInfo"); info != nil {
+			if cover := info.child("Cover"); cover != nil {
+				addPath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, cover)))
+			}
+		}
+		if versions := body.child("Versions"); versions != nil {
+			for _, ver := range versions.children {
+				if !ver.matchesOFD("Version") {
+					continue
+				}
+				verLoc := resolveResourcePath("OFD.xml", "", ver.attr("BaseLoc"))
+				addPath(verLoc)
+				if vf := migration.files[verLoc]; vf != nil {
+					for _, link := range vf.links {
+						if link.attribute == "" && link.node != nil && link.node.matchesOFD("DocRoot") {
+							addPath(link.target)
+						}
+					}
+				}
+			}
+		}
+	}
+	return tops, hasRootDoc
+}
+
+// nextDocumentImportTopDir 按Doc_N命名序列分配尚未被占用的顶层目录名
+// 入参: used 已占用的顶层名称集合（小写键）
+// 返回: string 新的独立顶层目录名
+func nextDocumentImportTopDir(used map[string]bool) string {
+	for n := 0; ; n++ {
+		candidate := "Doc_" + strconv.Itoa(n)
+		if !used[strings.ToLower(candidate)] {
+			return candidate
+		}
+	}
 }
 
 // DocumentCount 获取编辑包内的文档数量，新建编辑器包含一个当前文档
@@ -165,7 +337,7 @@ func (e *Editor) SetDocumentInfoContext(ctx context.Context, index int, info Doc
 	if err != nil {
 		return err
 	}
-	if reflect.DeepEqual(before, info) {
+	if docInfoEqual(before, info) {
 		return ctx.Err()
 	}
 	if index == e.DocumentIndex() {
@@ -674,11 +846,8 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 		}
 		if len(removed) != 0 {
 			if reader.fastZip != nil && reader.zip == nil {
-				if err := reader.materializeStdZip(ctx, true); err != nil {
-					return 0, err
-				}
-			}
-			if reader.zip != nil {
+				reader.markPackageFilesDeleted(removed)
+			} else if reader.zip != nil {
 				pruneReaderZip(reader, func(file *zip.File) bool {
 					return !removed[cleanPackagePath(file.Name)]
 				})
@@ -692,6 +861,9 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 				reader.files = make(map[string][]byte, len(updatedLists)+1)
 			}
 			maps.Copy(reader.files, updatedLists)
+			for name := range updatedLists {
+				reader.clearPackageFileDeleted(name)
+			}
 		}
 		body := root.childAt("DocBody", index)
 		ofdPatches := []editorXMLPatch{{start: body.start, end: body.end}}
@@ -724,13 +896,6 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 			next.deleteDocumentToken(removedDir)
 		}
 	})
-}
-
-// matches 判断两个编辑状态是否属于同一逻辑文档与版本实例
-// 入参: other 另一编辑状态的文档身份
-// 返回: bool 是否为同一文档版本
-func (identity editorDocumentIdentity) matches(other editorDocumentIdentity) bool {
-	return identity == other
 }
 
 // editDocumentsWithIdentity 在独立快照中修改文档入口并同步更新逻辑文档与版本代次
@@ -896,16 +1061,11 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 	if e.hasPendingSource != nil {
 		next.hasPendingSource = e.hasPendingSource
 	}
+	e.cowFreezeAll()
+	e.pageCOW.release()
 	*e = *next
 	e.syncEncryptionHold()
 	return nil
-}
-
-// editorVersionTokenKey 构造逻辑文档目录与版本标识的代次键
-// 入参: directory 规范化文档目录, version 版本标识
-// 返回: string 复合代次键
-func editorVersionTokenKey(directory, version string) string {
-	return directory + "\x00" + version
 }
 
 // nextIdentityToken 分配当前编辑会话内单调递增的文档或版本代次标识
@@ -1000,36 +1160,6 @@ func (e *Editor) deleteVersionToken(directory, version string) {
 	}
 }
 
-// editorDocBodyDirectory 解析文档入口对应的逻辑包内目录，兼容仅含版本入口的文档
-// 入参: ctx 取消上下文, reader 包阅读器, body 文档入口
-// 返回: string 规范化文档目录
-func editorDocBodyDirectory(ctx context.Context, reader *Reader, body DocBody) string {
-	if root := cleanPackagePath(body.DocRoot); root != "" && root != "." {
-		return cleanPackagePath(path.Dir(root))
-	}
-	if body.Versions != nil {
-		for _, ver := range body.Versions.Version {
-			loc := cleanPackagePath(resolveResourcePath("OFD.xml", "", ver.BaseLoc))
-			if loc == "" {
-				continue
-			}
-			data, err := reader.readFileViewContext(ctx, loc)
-			if err != nil {
-				continue
-			}
-			var desc struct {
-				DocRoot string `xml:"DocRoot"`
-			}
-			if err := xml.Unmarshal(data, &desc); err == nil {
-				if root := cleanPackagePath(resolveResourcePath(loc, "", desc.DocRoot)); root != "" && root != "." {
-					return cleanPackagePath(path.Dir(root))
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // documentRoot 获取当前文档的包内入口，区分不同文档的资源和标识域
 // 返回: string 文档入口，新建单文档编辑器为空
 func (e *Editor) documentRoot() string {
@@ -1067,142 +1197,6 @@ func (e *Editor) documentIdentity() editorDocumentIdentity {
 	dir := e.documentDirectory()
 	version, _ := e.DocumentVersionID()
 	return editorDocumentIdentity{directory: dir, docToken: e.docTokens[dir], version: version, verToken: e.verTokens[editorVersionTokenKey(dir, version)]}
-}
-
-// documentImportVersion 合并OFD格式版本
-// 入参: target 目标版本, source 来源版本
-// 返回: string 合并版本, error 版本错误
-func documentImportVersion(target, source string) (string, error) {
-	if source == "" || source == target {
-		return target, nil
-	}
-	if target == "" {
-		return source, nil
-	}
-	if (source == "1.0" || source == "1.1") && (target == "1.0" || target == "1.1") {
-		return "1.1", nil
-	}
-	return "", fmt.Errorf("cannot merge OFD versions %q and %q", target, source)
-}
-
-// documentImportOccupied 保留目标全部文档及版本的已声明路径
-// 入参: ctx 取消Context, reader 目标阅读器, data 根索引原文, root 根索引节点
-// 返回: map[string][]byte 占用路径, error 扫描错误
-func documentImportOccupied(ctx context.Context, reader *Reader, data []byte, root *editorXML) (map[string][]byte, error) {
-	migration := &editorDocumentImport{ctx: ctx, source: reader, files: make(map[string]*versionEditFile),
-		kinds: make(map[string]int), progress: editorProgress(nil).withContext(ctx)}
-	file := &versionEditFile{reader: reader, name: "OFD.xml", data: data}
-	for _, body := range root.children {
-		if body.matchesOFD("DocBody") {
-			if err := migration.collect(file, root, body, ""); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if err := migration.load(true); err != nil {
-		return nil, err
-	}
-	occupied := make(map[string][]byte, len(migration.kinds))
-	for name := range migration.kinds {
-		occupied[name] = nil
-	}
-	return occupied, nil
-}
-
-// documentImportTopDirs 收集目标包已占用的顶层目录与根级条目名称（小写规范化）
-// 入参: reader 目标阅读器, occupied 目标文档已声明路径
-// 返回: map[string]bool 已占用的顶层名称集合
-func documentImportTopDirs(reader *Reader, occupied map[string][]byte) map[string]bool {
-	used := make(map[string]bool)
-	record := func(raw string) {
-		clean := cleanPackagePath(raw)
-		if clean == "" || clean == "." || clean == "OFD.xml" {
-			return
-		}
-		top, _, _ := strings.Cut(clean, "/")
-		if top != "" {
-			used[strings.ToLower(top)] = true
-		}
-	}
-	for name := range occupied {
-		record(name)
-	}
-	for name := range reader.ensureFileNames() {
-		record(name)
-	}
-	for name := range reader.files {
-		record(name)
-	}
-	return used
-}
-
-// documentImportSourceTopDirs 提取待导入文档集合使用的独立顶层目录列表及是否存在根级文档入口
-// 入参: ofdData 来源OFD.xml原文, root 来源OFD根节点, indexes 待导入文档索引, migration 已收集的依赖迁移状态
-// 返回: []string 有序去重的顶层目录名, bool 是否存在包根目录文档
-func documentImportSourceTopDirs(ofdData []byte, root *editorXML, indexes []int, migration *editorDocumentImport) ([]string, bool) {
-	var tops []string
-	seen := make(map[string]bool)
-	hasRootDoc := false
-	addPath := func(loc string) {
-		clean := cleanPackagePath(loc)
-		if !validPackagePath(clean) {
-			return
-		}
-		if top, _, ok := strings.Cut(clean, "/"); ok {
-			if !seen[top] {
-				seen[top] = true
-				tops = append(tops, top)
-			}
-		} else {
-			hasRootDoc = true
-		}
-	}
-	for _, index := range indexes {
-		body := root.childAt("DocBody", index)
-		if body == nil {
-			continue
-		}
-		if docRoot := body.child("DocRoot"); docRoot != nil {
-			addPath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, docRoot)))
-		}
-		if sig := body.child("Signatures"); sig != nil {
-			addPath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, sig)))
-		}
-		if info := body.child("DocInfo"); info != nil {
-			if cover := info.child("Cover"); cover != nil {
-				addPath(resolveResourcePath("OFD.xml", "", editorImportText(ofdData, cover)))
-			}
-		}
-		if versions := body.child("Versions"); versions != nil {
-			for _, ver := range versions.children {
-				if !ver.matchesOFD("Version") {
-					continue
-				}
-				verLoc := resolveResourcePath("OFD.xml", "", ver.attr("BaseLoc"))
-				addPath(verLoc)
-				if vf := migration.files[verLoc]; vf != nil {
-					for _, link := range vf.links {
-						if link.attribute == "" && link.node != nil && link.node.matchesOFD("DocRoot") {
-							addPath(link.target)
-						}
-					}
-				}
-			}
-		}
-	}
-	return tops, hasRootDoc
-}
-
-// nextDocumentImportTopDir 按Doc_N命名序列分配尚未被占用的顶层目录名
-// 入参: used 已占用的顶层名称集合（小写键）
-// 返回: string 新的独立顶层目录名
-func nextDocumentImportTopDir(used map[string]bool) string {
-	for n := 0; ; n++ {
-		candidate := "Doc_" + strconv.Itoa(n)
-		if !used[strings.ToLower(candidate)] {
-			return candidate
-		}
-	}
 }
 
 // ImportDocuments 导入整文档及历史版本并选中首项
@@ -1550,6 +1544,13 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 		result[index] = at + index
 	}
 	return result, nil
+}
+
+// matches 判断两个编辑状态是否属于同一逻辑文档与版本实例
+// 入参: other 另一编辑状态的文档身份
+// 返回: bool 是否为同一文档版本
+func (identity editorDocumentIdentity) matches(other editorDocumentIdentity) bool {
+	return identity == other
 }
 
 // reference 记录已解析的包内引用并调度结构文件

@@ -80,54 +80,6 @@ type pdfFormCache struct {
 	buffer  bytes.Buffer
 }
 
-// formIdentity 生成表单唯一标识，存在引用文档时保留流指针避免对象编号碰撞
-// 入参: ref 表单间接引用, stream 表单流指针
-// 返回: pdfFormIdentity 表单标识
-func (p *pdfImporter) formIdentity(ref pdfgo.Reference, stream *pdfgo.Stream) pdfFormIdentity {
-	if !p.hasReferenceDocuments() && ref != (pdfgo.Reference{}) {
-		return pdfFormIdentity{ref: ref}
-	}
-	if stream != nil {
-		return pdfFormIdentity{ref: ref, stream: stream}
-	}
-	return pdfFormIdentity{ref: ref}
-}
-
-// countLocalForms 统计当前页所有普通表单及透明组表单的引用次数
-// 入参: nodes 页面原始图元切片
-// 返回: map[pdfFormIdentity]int 页内表单出现频次
-func (p *pdfImporter) countLocalForms(nodes []pdfCompositeNode) map[pdfFormIdentity]int {
-	var counts map[pdfFormIdentity]int
-	add := func(ref pdfgo.Reference, stream *pdfgo.Stream) {
-		if ref == (pdfgo.Reference{}) && stream == nil {
-			return
-		}
-		if counts == nil {
-			counts = make(map[pdfFormIdentity]int)
-		}
-		counts[p.formIdentity(ref, stream)]++
-	}
-	var visit func([]pdfCompositeNode)
-	visit = func(list []pdfCompositeNode) {
-		for i := 0; i < len(list); i++ {
-			node := list[i]
-			for _, span := range node.forms {
-				if span.count > 0 && span.mark != nil {
-					add(span.mark.Reference, span.mark.Stream)
-				}
-			}
-			if node.group != nil && !node.group.Page {
-				add(node.group.Reference, node.group.Stream)
-			}
-			if len(node.children) != 0 {
-				visit(node.children)
-			}
-		}
-	}
-	visit(nodes)
-	return counts
-}
-
 // pdfClipPrefix 返回裁剪链表中深度为depth的外层前缀节点
 // 入参: c 裁剪链表尾节点, depth 目标深度
 // 返回: *pdfgo.ClipNode 前缀节点
@@ -791,59 +743,84 @@ func isolatedGroupContentDigest(nodes []pdfCompositeNode, toLocal pdfgo.Matrix, 
 	return sum, true
 }
 
-// encode 按原顺序编码对象分块并规范化浮点舍入噪声，不为缓存检查整理连续对象数组
-// 入参: ctx 取消上下文, objects 表单对象, width 资源宽度, height 资源高度
-// 返回: []byte 下次编码或重置前有效的内容, error 编码或取消错误
-func (c *pdfFormCache) encode(ctx context.Context, objects *pdfObjectBuffer, width, height float64) ([]byte, error) {
-	c.buffer.Reset()
-	x := newOFDXML(&c.buffer)
-	x.ctx = ctx
-	x.root("Content", ofdAttrs{{Name: xml.Name{Local: "Width"}, Value: canonicalFormFloat(width)},
-		{Name: xml.Name{Local: "Height"}, Value: canonicalFormFloat(height)}})
-	for _, part := range objects.parts {
-		for _, object := range part {
-			x.object(canonicalFormObject(object), false)
-			if x.err != nil {
-				return nil, x.err
+// compositeHasPagePattern 检查表单图元及嵌套子节点是否包含会生成页面相对底纹的画刷
+// 入参: nodes 待检查图元切片
+// 返回: bool 是否包含页面相对底纹
+func compositeHasPagePattern(nodes []pdfCompositeNode) bool {
+	for _, node := range nodes {
+		if node.path != nil {
+			if node.path.Fill && (node.path.Style.Fill.Tiling != nil || pdfGradientPattern(node.path.Style.Fill)) {
+				return true
+			}
+			if node.path.Stroke && (node.path.Style.Stroke.Tiling != nil || pdfGradientPattern(node.path.Style.Stroke)) {
+				return true
+			}
+		} else if node.text != nil {
+			mode := node.text.Mode % 4
+			if (mode == 0 || mode == 2) && (node.text.Style.Fill.Tiling != nil || pdfGradientPattern(node.text.Style.Fill)) {
+				return true
+			}
+			if (mode == 1 || mode == 2) && (node.text.Style.Stroke.Tiling != nil || pdfGradientPattern(node.text.Style.Stroke)) {
+				return true
+			}
+		} else if node.image != nil && node.image.Image.ImageMask {
+			if node.image.Style.Fill.Tiling != nil || pdfGradientPattern(node.image.Style.Fill) {
+				return true
+			}
+		}
+		if len(node.children) != 0 && compositeHasPagePattern(node.children) {
+			return true
+		}
+	}
+	return false
+}
+
+// formIdentity 生成表单唯一标识，存在引用文档时保留流指针避免对象编号碰撞
+// 入参: ref 表单间接引用, stream 表单流指针
+// 返回: pdfFormIdentity 表单标识
+func (p *pdfImporter) formIdentity(ref pdfgo.Reference, stream *pdfgo.Stream) pdfFormIdentity {
+	if !p.hasReferenceDocuments() && ref != (pdfgo.Reference{}) {
+		return pdfFormIdentity{ref: ref}
+	}
+	if stream != nil {
+		return pdfFormIdentity{ref: ref, stream: stream}
+	}
+	return pdfFormIdentity{ref: ref}
+}
+
+// countLocalForms 统计当前页所有普通表单及透明组表单的引用次数
+// 入参: nodes 页面原始图元切片
+// 返回: map[pdfFormIdentity]int 页内表单出现频次
+func (p *pdfImporter) countLocalForms(nodes []pdfCompositeNode) map[pdfFormIdentity]int {
+	var counts map[pdfFormIdentity]int
+	add := func(ref pdfgo.Reference, stream *pdfgo.Stream) {
+		if ref == (pdfgo.Reference{}) && stream == nil {
+			return
+		}
+		if counts == nil {
+			counts = make(map[pdfFormIdentity]int)
+		}
+		counts[p.formIdentity(ref, stream)]++
+	}
+	var visit func([]pdfCompositeNode)
+	visit = func(list []pdfCompositeNode) {
+		for i := 0; i < len(list); i++ {
+			node := list[i]
+			for _, span := range node.forms {
+				if span.count > 0 && span.mark != nil {
+					add(span.mark.Reference, span.mark.Stream)
+				}
+			}
+			if node.group != nil && !node.group.Page {
+				add(node.group.Reference, node.group.Stream)
+			}
+			if len(node.children) != 0 {
+				visit(node.children)
 			}
 		}
 	}
-	x.end("Content")
-	if err := x.finish(); err != nil {
-		return nil, err
-	}
-	return c.buffer.Bytes(), nil
-}
-
-// encodeSlice 编码连续对象切片并规范化浮点舍入噪声，用于跨工作协程合并后的表单去重校验
-// 入参: ctx 取消上下文, objects 对象切片, width 资源宽度, height 资源高度
-// 返回: []byte 下次编码或重置前有效的内容, error 编码或取消错误
-func (c *pdfFormCache) encodeSlice(ctx context.Context, objects []GraphicObject, width, height float64) ([]byte, error) {
-	c.buffer.Reset()
-	x := newOFDXML(&c.buffer)
-	x.ctx = ctx
-	x.root("Content", ofdAttrs{{Name: xml.Name{Local: "Width"}, Value: canonicalFormFloat(width)},
-		{Name: xml.Name{Local: "Height"}, Value: canonicalFormFloat(height)}})
-	for _, object := range objects {
-		x.object(canonicalFormObject(object), false)
-		if x.err != nil {
-			return nil, x.err
-		}
-	}
-	x.end("Content")
-	if err := x.finish(); err != nil {
-		return nil, err
-	}
-	return c.buffer.Bytes(), nil
-}
-
-// reset 清空临时内容，释放超限缓冲，不修改已登记资源
-func (c *pdfFormCache) reset() {
-	if c.buffer.Cap() > pdfFormBufferLimit {
-		c.buffer = bytes.Buffer{}
-	} else {
-		c.buffer.Reset()
-	}
+	visit(nodes)
+	return counts
 }
 
 // formUseCount 汇总表单的跨页与当前页引用总频次
@@ -1009,127 +986,197 @@ func (p *pdfImporter) probeNeighborFormRefs(local map[pdfFormIdentity]int) map[p
 	return found
 }
 
-// scanResourceRefCounts 轻量扫描各页资源字典、图案、软蒙版与批注外观，同步统计跨页共享表单与图像的间接引用频次
-// 入参: ctx 取消上下文
-// 返回: map[pdfgo.Reference]int 表单引用频次, map[pdfgo.Reference]int 图像引用频次
-func (p *pdfImporter) scanResourceRefCounts(ctx context.Context) (map[pdfgo.Reference]int, map[pdfgo.Reference]int) {
+// prescanPages 单遍扫描全书页面资源字典、图案、软蒙版与批注外观，同步统计引用频次与记忆化结构标记检测
+// 入参: ctx 取消Context, checkStruct 是否同步记录每页资源子树是否存在结构绑定字段
+// 返回: map[pdfgo.Reference]int 表单引用频次, map[pdfgo.Reference]int 图像引用频次, []bool 各页资源是否含结构绑定
+func (p *pdfImporter) prescanPages(ctx context.Context, checkStruct bool) (map[pdfgo.Reference]int, map[pdfgo.Reference]int, []bool) {
 	if p.reader == nil || len(p.pageOrder) == 0 || ctx.Err() != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	formCounts := make(map[pdfgo.Reference]int)
 	imageCounts := make(map[pdfgo.Reference]int)
 	formImages := make(map[pdfgo.Reference][]pdfgo.Reference)
-	var scanDict func(dict pdfgo.Dictionary, pageSeenForm map[pdfgo.Reference]bool, depth int) []pdfgo.Reference
-	scanStreamRef := func(ref pdfgo.Reference, pageSeenForm map[pdfgo.Reference]bool, depth int) []pdfgo.Reference {
+	var formHasStruct map[pdfgo.Reference]bool
+	var pageHasStruct []bool
+	if checkStruct {
+		formHasStruct = make(map[pdfgo.Reference]bool)
+		pageHasStruct = make([]bool, len(p.pageOrder))
+	}
+	var scanDict func(dict pdfgo.Dictionary, pageSeenForm map[pdfgo.Reference]bool, depth int, trackStruct bool) ([]pdfgo.Reference, bool)
+	scanStreamObj := func(obj pdfgo.Object, requireForm bool, pageSeenForm map[pdfgo.Reference]bool, depth int, trackStruct bool) ([]pdfgo.Reference, bool) {
 		if depth > 8 || ctx.Err() != nil {
-			return nil
+			return nil, trackStruct
 		}
-		resolved, err := p.reader.Resolve(ref)
+		ref, isRef := obj.(pdfgo.Reference)
+		resolved, err := p.reader.Resolve(obj)
 		if err != nil {
-			return nil
+			return nil, trackStruct
 		}
 		stream, ok := resolved.(*pdfgo.Stream)
 		if !ok || stream == nil {
-			return nil
+			return nil, false
 		}
-		subtype, _ := p.reader.Resolve(stream.Dictionary["Subtype"])
+		hasStruct := trackStruct && (stream.Dictionary["StructParents"] != nil || stream.Dictionary["StructParent"] != nil)
+		subtype, sErr := p.reader.Resolve(stream.Dictionary["Subtype"])
+		if sErr != nil {
+			return nil, trackStruct
+		}
 		if subtype == pdfgo.Name("Image") {
-			imageCounts[ref]++
-			return []pdfgo.Reference{ref}
+			if isRef {
+				imageCounts[ref]++
+				return []pdfgo.Reference{ref}, hasStruct
+			}
+			return nil, hasStruct
 		}
 		if subtype == pdfgo.Name("Form") {
-			if pageSeenForm[ref] {
-				return nil
-			}
-			pageSeenForm[ref] = true
-			formCounts[ref]++
-			if cached, exists := formImages[ref]; exists {
-				for _, imgRef := range cached {
-					imageCounts[imgRef]++
+			if isRef {
+				if pageSeenForm[ref] {
+					if trackStruct && !hasStruct {
+						hasStruct = formHasStruct[ref]
+					}
+					return nil, hasStruct
 				}
-				return cached
+				pageSeenForm[ref] = true
+				formCounts[ref]++
+				if cached, exists := formImages[ref]; exists {
+					for _, imgRef := range cached {
+						imageCounts[imgRef]++
+					}
+					if trackStruct {
+						if cachedStruct, ok := formHasStruct[ref]; ok {
+							return cached, hasStruct || cachedStruct
+						}
+					} else {
+						return cached, false
+					}
+				}
 			}
 			var nested []pdfgo.Reference
-			if resVal, err := p.reader.Resolve(stream.Dictionary["Resources"]); err == nil {
-				if resDict, ok := resVal.(pdfgo.Dictionary); ok {
-					nested = scanDict(resDict, pageSeenForm, depth+1)
+			resVal, rErr := p.reader.Resolve(stream.Dictionary["Resources"])
+			if rErr != nil {
+				hasStruct = hasStruct || trackStruct
+			} else if resDict, ok := resVal.(pdfgo.Dictionary); ok {
+				var subStruct bool
+				nested, subStruct = scanDict(resDict, pageSeenForm, depth+1, trackStruct)
+				hasStruct = hasStruct || subStruct
+			}
+			if isRef {
+				if _, exists := formImages[ref]; !exists {
+					formImages[ref] = nested
+				}
+				if trackStruct {
+					formHasStruct[ref] = hasStruct
 				}
 			}
-			formImages[ref] = nested
-			return nested
+			return nested, hasStruct
 		}
-		if pageSeenForm[ref] {
-			return nil
+		if requireForm {
+			return nil, hasStruct
 		}
-		pageSeenForm[ref] = true
-		if resVal, err := p.reader.Resolve(stream.Dictionary["Resources"]); err == nil {
-			if resDict, ok := resVal.(pdfgo.Dictionary); ok {
-				return scanDict(resDict, pageSeenForm, depth+1)
+		if isRef {
+			if pageSeenForm[ref] {
+				if trackStruct && !hasStruct {
+					hasStruct = formHasStruct[ref]
+				}
+				return nil, hasStruct
 			}
+			pageSeenForm[ref] = true
 		}
-		return nil
+		resVal, rErr := p.reader.Resolve(stream.Dictionary["Resources"])
+		if rErr != nil {
+			hasStruct = hasStruct || trackStruct
+			return nil, hasStruct
+		}
+		var nested []pdfgo.Reference
+		if resDict, ok := resVal.(pdfgo.Dictionary); ok {
+			var subStruct bool
+			nested, subStruct = scanDict(resDict, pageSeenForm, depth+1, trackStruct)
+			hasStruct = hasStruct || subStruct
+		}
+		if isRef && trackStruct {
+			formHasStruct[ref] = hasStruct
+		}
+		return nested, hasStruct
 	}
-	scanDict = func(dict pdfgo.Dictionary, pageSeenForm map[pdfgo.Reference]bool, depth int) []pdfgo.Reference {
-		if dict == nil || depth > 8 || ctx.Err() != nil {
-			return nil
+	scanDict = func(dict pdfgo.Dictionary, pageSeenForm map[pdfgo.Reference]bool, depth int, trackStruct bool) ([]pdfgo.Reference, bool) {
+		if dict == nil {
+			return nil, false
+		}
+		if depth > 8 || ctx.Err() != nil {
+			return nil, trackStruct
 		}
 		var collected []pdfgo.Reference
-		if xobjVal, err := p.reader.Resolve(dict["XObject"]); err == nil {
-			if xobjs, ok := xobjVal.(pdfgo.Dictionary); ok {
-				for _, entry := range xobjs {
-					if ref, ok := entry.(pdfgo.Reference); ok {
-						collected = append(collected, scanStreamRef(ref, pageSeenForm, depth)...)
-					}
+		hasStruct := false
+		if xobjVal, err := p.reader.Resolve(dict["XObject"]); err != nil {
+			hasStruct = hasStruct || trackStruct
+		} else if xobjs, ok := xobjVal.(pdfgo.Dictionary); ok {
+			for _, entry := range xobjs {
+				if _, isRef := entry.(pdfgo.Reference); isRef || trackStruct {
+					imgs, st := scanStreamObj(entry, true, pageSeenForm, depth, trackStruct)
+					collected = append(collected, imgs...)
+					hasStruct = hasStruct || st
 				}
 			}
 		}
-		if patVal, err := p.reader.Resolve(dict["Pattern"]); err == nil {
-			if pats, ok := patVal.(pdfgo.Dictionary); ok {
-				for _, entry := range pats {
-					if ref, ok := entry.(pdfgo.Reference); ok {
-						collected = append(collected, scanStreamRef(ref, pageSeenForm, depth)...)
-					} else if stream, ok := entry.(*pdfgo.Stream); ok && stream != nil {
-						if resVal, rErr := p.reader.Resolve(stream.Dictionary["Resources"]); rErr == nil {
-							if resDict, ok := resVal.(pdfgo.Dictionary); ok {
-								collected = append(collected, scanDict(resDict, pageSeenForm, depth+1)...)
-							}
+		if patVal, err := p.reader.Resolve(dict["Pattern"]); err != nil {
+			hasStruct = hasStruct || trackStruct
+		} else if pats, ok := patVal.(pdfgo.Dictionary); ok {
+			for _, entry := range pats {
+				if _, isRef := entry.(pdfgo.Reference); isRef || trackStruct {
+					imgs, st := scanStreamObj(entry, false, pageSeenForm, depth, trackStruct)
+					collected = append(collected, imgs...)
+					hasStruct = hasStruct || st
+				} else if stream, ok := entry.(*pdfgo.Stream); ok && stream != nil {
+					if resVal, rErr := p.reader.Resolve(stream.Dictionary["Resources"]); rErr == nil {
+						if resDict, ok := resVal.(pdfgo.Dictionary); ok {
+							imgs, _ := scanDict(resDict, pageSeenForm, depth+1, false)
+							collected = append(collected, imgs...)
 						}
 					}
 				}
 			}
 		}
-		if gsVal, err := p.reader.Resolve(dict["ExtGState"]); err == nil {
-			if gsMap, ok := gsVal.(pdfgo.Dictionary); ok {
-				for _, entry := range gsMap {
-					resolvedGS, gErr := p.reader.Resolve(entry)
-					if gErr != nil {
-						continue
-					}
-					gsDict, ok := resolvedGS.(pdfgo.Dictionary)
-					if !ok {
-						continue
-					}
-					smVal, sErr := p.reader.Resolve(gsDict["SMask"])
-					if sErr != nil {
-						continue
-					}
-					smDict, ok := smVal.(pdfgo.Dictionary)
-					if !ok {
-						continue
-					}
-					if gRef, ok := smDict["G"].(pdfgo.Reference); ok {
-						collected = append(collected, scanStreamRef(gRef, pageSeenForm, depth+1)...)
-					} else if gStream, ok := smDict["G"].(*pdfgo.Stream); ok && gStream != nil {
-						if resVal, rErr := p.reader.Resolve(gStream.Dictionary["Resources"]); rErr == nil {
-							if resDict, ok := resVal.(pdfgo.Dictionary); ok {
-								collected = append(collected, scanDict(resDict, pageSeenForm, depth+1)...)
-							}
+		if gsVal, err := p.reader.Resolve(dict["ExtGState"]); err != nil {
+			hasStruct = hasStruct || trackStruct
+		} else if gsMap, ok := gsVal.(pdfgo.Dictionary); ok {
+			for _, entry := range gsMap {
+				resolvedGS, gErr := p.reader.Resolve(entry)
+				if gErr != nil {
+					hasStruct = hasStruct || trackStruct
+					continue
+				}
+				gsDict, ok := resolvedGS.(pdfgo.Dictionary)
+				if !ok || gsDict == nil {
+					continue
+				}
+				smObj := gsDict["SMask"]
+				if smObj == nil {
+					continue
+				}
+				smVal, sErr := p.reader.Resolve(smObj)
+				if sErr != nil {
+					hasStruct = hasStruct || trackStruct
+					continue
+				}
+				smDict, ok := smVal.(pdfgo.Dictionary)
+				if !ok || smDict["G"] == nil {
+					continue
+				}
+				if _, isRef := smDict["G"].(pdfgo.Reference); isRef || trackStruct {
+					imgs, st := scanStreamObj(smDict["G"], false, pageSeenForm, depth+1, trackStruct)
+					collected = append(collected, imgs...)
+					hasStruct = hasStruct || st
+				} else if gStream, ok := smDict["G"].(*pdfgo.Stream); ok && gStream != nil {
+					if resVal, rErr := p.reader.Resolve(gStream.Dictionary["Resources"]); rErr == nil {
+						if resDict, ok := resVal.(pdfgo.Dictionary); ok {
+							imgs, _ := scanDict(resDict, pageSeenForm, depth+1, false)
+							collected = append(collected, imgs...)
 						}
 					}
 				}
 			}
 		}
-		return collected
+		return collected, hasStruct
 	}
 	scanAnnotAppearance := func(apObj pdfgo.Object, pageSeenForm map[pdfgo.Reference]bool) {
 		apVal, err := p.reader.Resolve(apObj)
@@ -1140,7 +1187,7 @@ func (p *pdfImporter) scanResourceRefCounts(ctx context.Context) (map[pdfgo.Refe
 		if !ok {
 			return
 		}
-		for _, key := range []pdfgo.Name{"N", "R", "D"} {
+		for _, key := range [3]pdfgo.Name{"N", "R", "D"} {
 			entry, exists := apDict[key]
 			if !exists {
 				continue
@@ -1151,13 +1198,13 @@ func (p *pdfImporter) scanResourceRefCounts(ctx context.Context) (map[pdfgo.Refe
 					continue
 				}
 				if _, isStream := resolved.(*pdfgo.Stream); isStream {
-					scanStreamRef(ref, pageSeenForm, 0)
+					scanStreamObj(ref, false, pageSeenForm, 0, false)
 					continue
 				}
 				if subDict, ok := resolved.(pdfgo.Dictionary); ok {
 					for _, sub := range subDict {
 						if subRef, ok := sub.(pdfgo.Reference); ok {
-							scanStreamRef(subRef, pageSeenForm, 0)
+							scanStreamObj(subRef, false, pageSeenForm, 0, false)
 						}
 					}
 				}
@@ -1166,18 +1213,22 @@ func (p *pdfImporter) scanResourceRefCounts(ctx context.Context) (map[pdfgo.Refe
 			if subDict, ok := entry.(pdfgo.Dictionary); ok {
 				for _, sub := range subDict {
 					if subRef, ok := sub.(pdfgo.Reference); ok {
-						scanStreamRef(subRef, pageSeenForm, 0)
+						scanStreamObj(subRef, false, pageSeenForm, 0, false)
 					}
 				}
 			}
 		}
 	}
-	for _, page := range p.pageOrder {
+	pageSeenForm := make(map[pdfgo.Reference]bool)
+	for index, page := range p.pageOrder {
 		if ctx.Err() != nil {
-			return nil, nil
+			return nil, nil, nil
 		}
-		pageSeenForm := make(map[pdfgo.Reference]bool)
-		scanDict(page.Resources, pageSeenForm, 0)
+		clear(pageSeenForm)
+		_, st := scanDict(page.Resources, pageSeenForm, 0, checkStruct)
+		if checkStruct {
+			pageHasStruct[index] = st
+		}
 		if page.Dictionary != nil {
 			if annotsVal, err := p.reader.Resolve(page.Dictionary["Annots"]); err == nil {
 				if annots, ok := annotsVal.(pdfgo.Array); ok {
@@ -1193,9 +1244,9 @@ func (p *pdfImporter) scanResourceRefCounts(ctx context.Context) (map[pdfgo.Refe
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return formCounts, imageCounts
+	return formCounts, imageCounts, pageHasStruct
 }
 
 // compositeForm 优先按表单局部坐标构建共享矢量资源，异常矩阵时回退页面坐标复用
@@ -1212,38 +1263,6 @@ func (p *pdfImporter) compositeForm(mark *pdfgo.FormMark, nodes []pdfCompositeNo
 		return false, nil
 	}
 	return p.compositeFormPage(nodes)
-}
-
-// compositeHasPagePattern 检查表单图元及嵌套子节点是否包含会生成页面相对底纹的画刷
-// 入参: nodes 待检查图元切片
-// 返回: bool 是否包含页面相对底纹
-func compositeHasPagePattern(nodes []pdfCompositeNode) bool {
-	for _, node := range nodes {
-		if node.path != nil {
-			if node.path.Fill && (node.path.Style.Fill.Tiling != nil || pdfGradientPattern(node.path.Style.Fill)) {
-				return true
-			}
-			if node.path.Stroke && (node.path.Style.Stroke.Tiling != nil || pdfGradientPattern(node.path.Style.Stroke)) {
-				return true
-			}
-		} else if node.text != nil {
-			mode := node.text.Mode % 4
-			if (mode == 0 || mode == 2) && (node.text.Style.Fill.Tiling != nil || pdfGradientPattern(node.text.Style.Fill)) {
-				return true
-			}
-			if (mode == 1 || mode == 2) && (node.text.Style.Stroke.Tiling != nil || pdfGradientPattern(node.text.Style.Stroke)) {
-				return true
-			}
-		} else if node.image != nil && node.image.Image.ImageMask {
-			if node.image.Style.Fill.Tiling != nil || pdfGradientPattern(node.image.Style.Fill) {
-				return true
-			}
-		}
-		if len(node.children) != 0 && compositeHasPagePattern(node.children) {
-			return true
-		}
-	}
-	return false
 }
 
 // compositeGroupForm 复用独立透明组表单，支持矢量复合图元共享与孤立透明组光栅复用
@@ -1761,4 +1780,59 @@ func (p *pdfImporter) structureBoundObjectIDs() map[string]bool {
 		}
 	}
 	return bound
+}
+
+// encode 按原顺序编码对象分块并规范化浮点舍入噪声，不为缓存检查整理连续对象数组
+// 入参: ctx 取消Context, objects 表单对象, width 资源宽度, height 资源高度
+// 返回: []byte 下次编码或重置前有效的内容, error 编码或取消错误
+func (c *pdfFormCache) encode(ctx context.Context, objects *pdfObjectBuffer, width, height float64) ([]byte, error) {
+	c.buffer.Reset()
+	x := newOFDXML(&c.buffer)
+	x.ctx = ctx
+	x.root("Content", ofdAttrs{{Name: xml.Name{Local: "Width"}, Value: canonicalFormFloat(width)},
+		{Name: xml.Name{Local: "Height"}, Value: canonicalFormFloat(height)}})
+	for _, part := range objects.parts {
+		for _, object := range part {
+			x.object(canonicalFormObject(object), false)
+			if x.err != nil {
+				return nil, x.err
+			}
+		}
+	}
+	x.end("Content")
+	if err := x.finish(); err != nil {
+		return nil, err
+	}
+	return c.buffer.Bytes(), nil
+}
+
+// encodeSlice 编码连续对象切片并规范化浮点舍入噪声，用于跨工作Goroutine合并后的表单去重校验
+// 入参: ctx 取消Context, objects 对象切片, width 资源宽度, height 资源高度
+// 返回: []byte 下次编码或重置前有效的内容, error 编码或取消错误
+func (c *pdfFormCache) encodeSlice(ctx context.Context, objects []GraphicObject, width, height float64) ([]byte, error) {
+	c.buffer.Reset()
+	x := newOFDXML(&c.buffer)
+	x.ctx = ctx
+	x.root("Content", ofdAttrs{{Name: xml.Name{Local: "Width"}, Value: canonicalFormFloat(width)},
+		{Name: xml.Name{Local: "Height"}, Value: canonicalFormFloat(height)}})
+	for _, object := range objects {
+		x.object(canonicalFormObject(object), false)
+		if x.err != nil {
+			return nil, x.err
+		}
+	}
+	x.end("Content")
+	if err := x.finish(); err != nil {
+		return nil, err
+	}
+	return c.buffer.Bytes(), nil
+}
+
+// reset 清空临时内容，释放超限缓冲，不修改已登记资源
+func (c *pdfFormCache) reset() {
+	if c.buffer.Cap() > pdfFormBufferLimit {
+		c.buffer = bytes.Buffer{}
+	} else {
+		c.buffer.Reset()
+	}
 }

@@ -40,6 +40,9 @@ const SVG_ALLOWED_TAGS = new Set([
 	"stop", "clippath", "mask", "marker", "pattern", "symbol", "use", "style",
 ]);
 const ORDER_ALIASES = { front: "top", top: "top", back: "bottom", bottom: "bottom", forward: "up", up: "up", backward: "down", down: "down" };
+let itemMetricsVersion = 1;
+let lastSystemPromptText = "";
+let lastSystemPromptTokens = 0;
 const LINE_SHAPES = new Set(["line", "arrow", "double-arrow"]);
 const FRAMED_SHAPES = new Set([
 	"rectangle", "rounded-rectangle", "ellipse", "triangle", "diamond", "hexagon",
@@ -5970,6 +5973,8 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 	let lastDeltaAt = 0;
 	let text = "";
 	let thinking = "";
+	let textEstTokens = 0;
+	let thinkEstTokens = 0;
 	let inputTokens = 0;
 	let outputTokens = 0;
 	let thoughtTokens = 0;
@@ -6039,9 +6044,11 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			if (d.type === "text" && typeof d.text === "string") {
 				if (step?.type === "thought") {
 					thinking += d.text;
+					thinkEstTokens += estimateTokens(d.text);
 					emitDelta({ type: "thinking", text: d.text });
 				} else {
 					text += d.text;
+					textEstTokens += estimateTokens(d.text);
 					emitDelta({ type: "text", text: d.text });
 				}
 			} else if (d.type === "arguments_delta" && step) {
@@ -6089,6 +6096,7 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 						: (Array.isArray(out.content) ? out.content.filter(c => c && c.type !== "thought" && typeof c.text === "string").map(c => c.text).join("") : "");
 					if (outText) {
 						text = outText;
+						textEstTokens = estimateTokens(outText);
 						emitDelta({ type: "text", text: outText });
 					}
 				}
@@ -6103,8 +6111,8 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 	const reqEnd = performance.now();
 	const hadInteraction = Boolean(session.geminiInteractionId);
 	if (interactionId) session.geminiInteractionId = interactionId;
-	const addedInTok = estimatePayloadTokens(inputPayload) + (hadInteraction ? 0 : estimateTokens(systemPrompt) + toolSchemas.tokens);
-	const stepOutEst = estimateTokens(text) + estimateTokens(thinking) + estimatePayloadTokens(toolCalls);
+	const addedInTok = estimatePayloadTokens(inputPayload) + (hadInteraction ? 0 : estimateSystemPromptTokens(systemPrompt) + toolSchemas.tokens);
+	const stepOutEst = textEstTokens + thinkEstTokens + estimatePayloadTokens(toolCalls);
 	const estInTok = Math.round((session.geminiEstTokens || 0) + addedInTok);
 	const serverInputTokens = inputTokens;
 	const realInTok = serverInputTokens > 0 ? serverInputTokens : estInTok;
@@ -6228,7 +6236,7 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 	const reqEnd = performance.now();
 	const serverInputTokens = inputTokens;
 	if (!inputTokens) {
-		inputTokens = Math.round(estimateTokens(systemPrompt) + toolSchemas.tokens + estimatePayloadTokens(session.openaiInput));
+		inputTokens = Math.round(estimateSystemPromptTokens(systemPrompt) + toolSchemas.tokens + estimatePayloadTokens(session.openaiInput));
 	}
 	for (const item of completedItems) session.openaiInput.push(item);
 	return { text, thinking, toolCalls, inputTokens, serverInputTokens, outputTokens, thoughtTokens, truncated, reqStart, reqEnd, firstDeltaAt, lastDeltaAt };
@@ -6338,7 +6346,7 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, budget
 	const serverInputTokens = baseIn + cacheReadIn + cacheCreateIn;
 	let inputTokens = serverInputTokens;
 	if (!inputTokens) {
-		inputTokens = Math.round(estimateTokens(systemPrompt) + toolSchemas.tokens + estimatePayloadTokens(session.anthropicMessages));
+		inputTokens = Math.round(estimateSystemPromptTokens(systemPrompt) + toolSchemas.tokens + estimatePayloadTokens(session.anthropicMessages));
 	}
 	const assistantContent = [];
 	for (const idx of [...blocks.keys()].sort((a, b) => a - b)) {
@@ -6478,7 +6486,14 @@ function sanitizeOpenAIInput(list) {
 		}
 		i++;
 	}
-	list.splice(0, list.length, ...out);
+	let changed = out.length !== list.length;
+	for (let k = 0; !changed && k < out.length; k++) {
+		if (out[k] !== list[k]) changed = true;
+	}
+	if (changed) {
+		list.splice(0, list.length, ...out);
+		itemMetricsVersion++;
+	}
 }
 
 function normalizeAnthropicBlocks(content) {
@@ -6556,10 +6571,13 @@ function sanitizeAnthropicMessages(list) {
 	const merged = [];
 	for (const msg of out) {
 		const prev = merged[merged.length - 1];
-		if (prev && prev.role === msg.role) prev.content = [...prev.content, ...msg.content];
-		else merged.push(msg);
+		if (prev && prev.role === msg.role) {
+			prev.content = [...prev.content, ...msg.content];
+			invalidateItemMetrics(prev);
+		} else merged.push(msg);
 	}
 	list.splice(0, list.length, ...merged);
+	itemMetricsVersion++;
 }
 
 function downgradeOpenAIToolOutputImages(session) {
@@ -6595,12 +6613,24 @@ function downgradeOpenAIToolOutputImages(session) {
 		}
 		next.push(oa[i++]);
 	}
-	if (changed) oa.splice(0, oa.length, ...next);
+	if (changed) {
+		oa.splice(0, oa.length, ...next);
+		itemMetricsVersion++;
+	}
 	return changed;
+}
+
+function estimateSystemPromptTokens(text) {
+	const str = String(text || "");
+	if (str === lastSystemPromptText) return lastSystemPromptTokens;
+	lastSystemPromptText = str;
+	lastSystemPromptTokens = estimateTokens(str);
+	return lastSystemPromptTokens;
 }
 
 function invalidateItemMetrics(item) {
 	if (!item || typeof item !== "object") return;
+	itemMetricsVersion++;
 	if (Object.prototype.hasOwnProperty.call(item, "_tokens")) item._tokens = -1;
 }
 
@@ -6759,10 +6789,34 @@ function estimatePayloadTokens(payload) {
 	if (!payload) return 0;
 	if (typeof payload === "string") return estimateTokens(payload);
 	if (Array.isArray(payload)) {
+		const len = payload.length;
+		if (len === 0) {
+			if (payload._tokLen) {
+				setHiddenMetric(payload, "_tokSum", 0);
+				setHiddenMetric(payload, "_tokLen", 0);
+				setHiddenMetric(payload, "_tokVer", itemMetricsVersion);
+				setHiddenMetric(payload, "_tokLast", null);
+			}
+			return 0;
+		}
+		const prevLen = payload._tokLen || 0;
+		if (payload._tokVer === itemMetricsVersion && prevLen <= len && (prevLen === 0 || payload[prevLen - 1] === payload._tokLast)) {
+			if (prevLen === len) return payload._tokSum;
+			let total = payload._tokSum || 0;
+			for (let i = prevLen; i < len; i++) total += measurePayloadItemTokens(payload[i]);
+			setHiddenMetric(payload, "_tokSum", total);
+			setHiddenMetric(payload, "_tokLen", len);
+			setHiddenMetric(payload, "_tokLast", payload[len - 1]);
+			return total;
+		}
 		let total = 0;
-		for (let i = 0; i < payload.length; i++) {
+		for (let i = 0; i < len; i++) {
 			total += measurePayloadItemTokens(payload[i]);
 		}
+		setHiddenMetric(payload, "_tokSum", total);
+		setHiddenMetric(payload, "_tokLen", len);
+		setHiddenMetric(payload, "_tokVer", itemMetricsVersion);
+		setHiddenMetric(payload, "_tokLast", payload[len - 1]);
 		return total;
 	}
 	if (typeof payload === "object") {
@@ -6773,7 +6827,7 @@ function estimatePayloadTokens(payload) {
 
 function estimateSessionTokens(session, protocol, systemPrompt, tools, pendingInput = null, applyScale = true) {
 	const scale = applyScale && Number.isFinite(session?.tokenScale) && session.tokenScale > 0 ? session.tokenScale : 1;
-	const baseSys = estimateTokens(systemPrompt) + getCachedToolSchemas(tools).tokens;
+	const baseSys = estimateSystemPromptTokens(systemPrompt) + getCachedToolSchemas(tools).tokens;
 	const pending = pendingInput ? estimatePayloadTokens(pendingInput) : 0;
 	if (protocol === "openai") return (baseSys + estimatePayloadTokens(session.openaiInput) + pending) * scale;
 	if (protocol === "anthropic") return (baseSys + estimatePayloadTokens(session.anthropicMessages) + pending) * scale;
@@ -6957,6 +7011,30 @@ function splitMarkdownBlocks(raw) {
 	return blocks;
 }
 
+function buildMarkdownListItem(item) {
+	const li = document.createElement("li");
+	appendInlineMarkdown(li, item);
+	return li;
+}
+
+function buildMarkdownTableRow(row, colCount) {
+	const tr = document.createElement("tr");
+	for (let c = 0; c < colCount; c++) {
+		const td = document.createElement("td");
+		appendInlineMarkdown(td, row[c] || "");
+		tr.append(td);
+	}
+	return tr;
+}
+
+function sameStringArray(a, b) {
+	if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
 function buildMarkdownBlockNode(blk) {
 	if (blk.type === "pre") {
 		const pre = document.createElement("pre");
@@ -6973,11 +7051,9 @@ function buildMarkdownBlockNode(blk) {
 	}
 	if (blk.type === "ul" || blk.type === "ol") {
 		const list = document.createElement(blk.type);
-		for (const item of blk.items) {
-			const li = document.createElement("li");
-			appendInlineMarkdown(li, item);
-			list.append(li);
-		}
+		const frag = document.createDocumentFragment();
+		for (const item of blk.items) frag.append(buildMarkdownListItem(item));
+		list.append(frag);
 		return list;
 	}
 	if (blk.type === "table") {
@@ -6992,15 +7068,9 @@ function buildMarkdownBlockNode(blk) {
 		thead.append(headRow);
 		table.append(thead);
 		const tbody = document.createElement("tbody");
-		for (const row of blk.rows) {
-			const tr = document.createElement("tr");
-			for (let c = 0; c < blk.headers.length; c++) {
-				const td = document.createElement("td");
-				appendInlineMarkdown(td, row[c] || "");
-				tr.append(td);
-			}
-			tbody.append(tr);
-		}
+		const frag = document.createDocumentFragment();
+		for (const row of blk.rows) frag.append(buildMarkdownTableRow(row, blk.headers.length));
+		tbody.append(frag);
 		table.append(tbody);
 		return table;
 	}
@@ -7010,6 +7080,86 @@ function buildMarkdownBlockNode(blk) {
 		appendInlineMarkdown(p, line);
 	});
 	return p;
+}
+
+function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
+	if (!node || !prevBlk || !nextBlk || prevBlk.type !== nextBlk.type) return false;
+	if (nextBlk.type === "pre") {
+		if (!nextBlk.content.startsWith(prevBlk.content)) return false;
+		const codeEl = node.tagName === "PRE" ? node.firstElementChild : null;
+		if (codeEl?.tagName !== "CODE") return false;
+		const suffix = nextBlk.content.slice(prevBlk.content.length);
+		if (suffix) {
+			if (codeEl.firstChild?.nodeType === 3) codeEl.firstChild.appendData(suffix);
+			else codeEl.append(document.createTextNode(suffix));
+		}
+		return true;
+	}
+	if (nextBlk.type === "table") {
+		if (node.tagName !== "TABLE" || !sameStringArray(prevBlk.headers, nextBlk.headers)) return false;
+		const tbody = node.tBodies?.[0];
+		const prevRows = prevBlk.rows;
+		const nextRows = nextBlk.rows;
+		if (!tbody || tbody.rows.length !== prevRows.length || nextRows.length < prevRows.length) return false;
+		const fixedCount = Math.max(0, prevRows.length - 1);
+		for (let r = 0; r < fixedCount; r++) {
+			if (!sameStringArray(prevRows[r], nextRows[r])) return false;
+		}
+		const colCount = nextBlk.headers.length;
+		if (prevRows.length > 0) {
+			const lastIdx = prevRows.length - 1;
+			if (!sameStringArray(prevRows[lastIdx], nextRows[lastIdx])) {
+				const tr = tbody.rows[lastIdx];
+				if (!tr || tr.cells.length !== colCount) return false;
+				const prevRow = prevRows[lastIdx];
+				const nextRow = nextRows[lastIdx];
+				for (let c = 0; c < colCount; c++) {
+					const nextCell = nextRow[c] || "";
+					if ((prevRow[c] || "") !== nextCell) {
+						const td = tr.cells[c];
+						td.replaceChildren();
+						appendInlineMarkdown(td, nextCell);
+					}
+				}
+			}
+		}
+		if (nextRows.length > prevRows.length) {
+			const frag = document.createDocumentFragment();
+			for (let r = prevRows.length; r < nextRows.length; r++) {
+				frag.append(buildMarkdownTableRow(nextRows[r], colCount));
+			}
+			tbody.append(frag);
+		}
+		return true;
+	}
+	if (nextBlk.type === "ul" || nextBlk.type === "ol") {
+		if (node.tagName !== nextBlk.type.toUpperCase()) return false;
+		const prevItems = prevBlk.items;
+		const nextItems = nextBlk.items;
+		if (node.children.length !== prevItems.length || nextItems.length < prevItems.length) return false;
+		const fixedCount = Math.max(0, prevItems.length - 1);
+		for (let idx = 0; idx < fixedCount; idx++) {
+			if (prevItems[idx] !== nextItems[idx]) return false;
+		}
+		if (prevItems.length > 0) {
+			const lastIdx = prevItems.length - 1;
+			if (prevItems[lastIdx] !== nextItems[lastIdx]) {
+				const li = node.children[lastIdx];
+				if (!li) return false;
+				li.replaceChildren();
+				appendInlineMarkdown(li, nextItems[lastIdx]);
+			}
+		}
+		if (nextItems.length > prevItems.length) {
+			const frag = document.createDocumentFragment();
+			for (let idx = prevItems.length; idx < nextItems.length; idx++) {
+				frag.append(buildMarkdownListItem(nextItems[idx]));
+			}
+			node.append(frag);
+		}
+		return true;
+	}
+	return false;
 }
 
 function createMarkdownStreamRenderer(container) {
@@ -7081,36 +7231,21 @@ function createMarkdownStreamRenderer(container) {
 				tailPrefix++;
 			}
 			const keepTotal = committedCount + tailPrefix;
-			const canAppendCodeInPlace = tailBlocks.length > 0
+			const canPatchTailInPlace = tailBlocks.length > 0
 				&& tailPrefix === tailBlocks.length - 1
 				&& existingTailLen === tailBlocks.length
 				&& container.childNodes.length === committedCount + existingTailLen
-				&& prevTailBlocks[tailPrefix]?.type === "pre"
-				&& tailBlocks[tailPrefix].type === "pre"
-				&& tailBlocks[tailPrefix].content.startsWith(prevTailBlocks[tailPrefix].content);
-			if (canAppendCodeInPlace) {
-				const lastEl = container.lastChild;
-				const codeEl = lastEl?.tagName === "PRE" ? lastEl.firstElementChild : null;
-				if (codeEl?.tagName === "CODE") {
-					const suffix = tailBlocks[tailPrefix].content.slice(prevTailBlocks[tailPrefix].content.length);
-					if (suffix) {
-						if (codeEl.firstChild?.nodeType === 3) codeEl.firstChild.appendData(suffix);
-						else codeEl.append(document.createTextNode(suffix));
-					}
-					prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
-					prevTailBlocks = tailBlocks;
-				} else {
-					while (container.childNodes.length > keepTotal) container.lastChild.remove();
-					container.append(buildMarkdownBlockNode(tailBlocks[tailPrefix]));
-					prevKeys.length = committedCount;
-					for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
-					prevTailBlocks = tailBlocks;
-				}
+				&& patchMarkdownBlockInPlace(container.lastChild, prevTailBlocks[tailPrefix], tailBlocks[tailPrefix]);
+			if (canPatchTailInPlace) {
+				prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
+				prevTailBlocks = tailBlocks;
 			} else {
 				while (container.childNodes.length > keepTotal) container.lastChild.remove();
+				const frag = document.createDocumentFragment();
 				for (let i = tailPrefix; i < tailBlocks.length; i++) {
-					container.append(buildMarkdownBlockNode(tailBlocks[i]));
+					frag.append(buildMarkdownBlockNode(tailBlocks[i]));
 				}
+				container.append(frag);
 				prevKeys.length = committedCount;
 				for (let i = 0; i < tailBlocks.length; i++) prevKeys.push(tailBlocks[i].key);
 				prevTailBlocks = tailBlocks;
@@ -7944,6 +8079,7 @@ class AssistantController {
 		let totalInputTokens = 0;
 		let completedTokens = 0;
 		let stepEstTokens = 0;
+		let stepThinkEstTokens = 0;
 		let lastMetricPaint = 0;
 
 		const formatMetricsTitle = (inTok, outTok, sec, ttftMs) => {
@@ -8143,6 +8279,7 @@ class AssistantController {
 				stepGenStart = 0;
 				stepLastDelta = 0;
 				stepEstTokens = 0;
+				stepThinkEstTokens = 0;
 				const onDelta = delta => {
 					if (!delta?.text) return;
 					receivedAnyDelta = true;
@@ -8152,8 +8289,10 @@ class AssistantController {
 						if (!firstTokenMs) firstTokenMs = Math.max(1, now - stepReqStart);
 					}
 					stepLastDelta = now;
-					stepEstTokens += estimateTokens(delta.text);
+					const deltaTok = estimateTokens(delta.text);
+					stepEstTokens += deltaTok;
 					if (delta.type === "thinking") {
+						stepThinkEstTokens += deltaTok;
 						if (thinkDetails.hidden || !thinkDetails.classList.contains("running")) {
 							thinkDetails.hidden = false;
 							thinkDetails.className = "ai-think running";
@@ -8278,7 +8417,7 @@ class AssistantController {
 					const reqElapsedMs = Math.max(50, result.reqEnd - result.reqStart);
 					const streamSpanMs = result.firstDeltaAt > 0 && result.lastDeltaAt >= result.firstDeltaAt ? result.lastDeltaAt - result.firstDeltaAt : 0;
 					const waitBeforeFirstMs = result.firstDeltaAt > 0 ? Math.max(0, result.firstDeltaAt - result.reqStart) : reqElapsedMs;
-					const visibleThinkTok = estimateTokens(result.thinking);
+					const visibleThinkTok = stepThinkEstTokens || estimateTokens(result.thinking);
 					const hiddenThought = (result.thoughtTokens > 0 && visibleThinkTok < result.thoughtTokens * 0.5)
 						|| (result.outputTokens > 0 && stepEstTokens > 0 && result.outputTokens > stepEstTokens * 1.8 && streamSpanMs < waitBeforeFirstMs);
 					const stepDurMs = result.firstDeltaAt > 0
@@ -8290,6 +8429,7 @@ class AssistantController {
 				stepGenStart = 0;
 				stepLastDelta = 0;
 				stepEstTokens = 0;
+				stepThinkEstTokens = 0;
 				finishThink();
 				paintSpeed(true);
 				sentImageInStep = false;
@@ -8922,6 +9062,11 @@ export function createAssistantFeature(api) {
 			return;
 		}
 		const st = tab.state;
+		if (!explicit && tab.aiBatch?.active) {
+			const count = st?.doc?.pageCount || 0;
+			if (count > 0) tab.aiBatch.targetPage = Math.max(0, Math.min(pageIndex, count - 1));
+			return;
+		}
 		const pairIdx = st.pageLayout > 1 ? api.pageView.pairPageIndex(st.pageIndex) : -1;
 		const rendered = Boolean(api.pageView.pageShell(pageIndex)?.classList.contains("rendered"));
 		const alreadyVisible = rendered && (st.pageIndex === pageIndex || pairIdx === pageIndex || api.pageView.isPageInViewport(pageIndex));

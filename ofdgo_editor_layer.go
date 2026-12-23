@@ -20,7 +20,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -432,17 +431,6 @@ func (e *Editor) MoveObjectsToLayer(page int, ids []string, layerID string) erro
 	})
 }
 
-// Layers 直接读取普通页面图层，不创建编辑器或分配新标识，返回值不持有页面可变数据
-// 入参: page 零基页面索引
-// 返回: []LayerInfo 按文件顺序排列的图层, error 页面读取错误
-func (r *Reader) Layers(page int) ([]LayerInfo, error) {
-	p, err := r.PageContentByIndex(page)
-	if err != nil {
-		return nil, err
-	}
-	return editorLayerInfos(p), nil
-}
-
 // validateLayerDrawParam 在目标页面资源环境中核验完整绘制参数继承链
 // 入参: page 页面索引, id 绘制参数标识
 // 返回: error 页面或资源错误
@@ -475,7 +463,7 @@ func (e *Editor) editLayerPageMode(page int, appendOnly bool, edit func(*Reader,
 		}
 		var r *Reader
 		direct := false
-		if e.pendingImport == nil && e.source != nil && e.source.document != nil && len(e.resources) == 0 && e.outlines == nil && reflect.DeepEqual(e.Info, e.source.info) && len(e.pages) == len(e.source.document.Pages.Page) {
+		if e.pendingImport == nil && e.source != nil && e.source.document != nil && len(e.resources) == 0 && e.outlines == nil && docInfoEqual(e.Info, e.source.info) && len(e.pages) == len(e.source.document.Pages.Page) {
 			allUntouched := true
 			for i, p := range e.pages {
 				if p.ID != e.source.document.Pages.Page[i].ID {
@@ -671,7 +659,7 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 // 入参: reader 当前快照阅读器, parts 待提交文件修改集
 // 返回: bool 是否允许走增量提交路径
 func (e *Editor) canCommitLayerPartsIncremental(reader *Reader, parts map[string][]byte) bool {
-	if e.source == nil || reader != e.source.reader || len(e.resources) != 0 || e.outlines != nil || !reflect.DeepEqual(e.Info, e.source.info) {
+	if e.source == nil || reader != e.source.reader || len(e.resources) != 0 || e.outlines != nil || !docInfoEqual(e.Info, e.source.info) {
 		return false
 	}
 	doc := e.source.document
@@ -833,7 +821,10 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 		nextSource.objectPage = maps.Clone(e.source.objectPage)
 	}
 	e.source = &nextSource
+	e.cowFreezeAll()
 	e.pages = slices.Clone(e.pages)
+	e.pageCOW.release()
+	e.pageCOW = editorPageCOW{}
 	originsCloned := false
 	for _, idx := range dirtyPages {
 		pageID := e.pages[idx].ID
@@ -896,4 +887,15 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 		}
 	}
 	return nil
+}
+
+// Layers 直接读取普通页面图层，不创建编辑器或分配新标识，返回值不持有页面可变数据
+// 入参: page 零基页面索引
+// 返回: []LayerInfo 按文件顺序排列的图层, error 页面读取错误
+func (r *Reader) Layers(page int) ([]LayerInfo, error) {
+	p, err := r.PageContentByIndex(page)
+	if err != nil {
+		return nil, err
+	}
+	return editorLayerInfos(p), nil
 }

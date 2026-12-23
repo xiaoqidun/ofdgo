@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -392,7 +391,7 @@ func (e *Editor) SetPermissions(p *Permissions) error {
 		normalized := normalizePermissions(*p)
 		next = &normalized
 	}
-	if reflect.DeepEqual(current, next) {
+	if permissionsPtrEqual(current, next) {
 		return nil
 	}
 	return e.patchDocumentSection(func(data []byte) ([]byte, error) {
@@ -425,7 +424,7 @@ func (e *Editor) SetVPreferences(v *VPreferences) error {
 		normalized := normalizeVPreferences(*v)
 		next = &normalized
 	}
-	if reflect.DeepEqual(current, next) {
+	if vPreferencesPtrEqual(current, next) {
 		return nil
 	}
 	return e.patchDocumentSection(func(data []byte) ([]byte, error) {

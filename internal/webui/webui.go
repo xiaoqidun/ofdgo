@@ -621,6 +621,7 @@ type exportOptions struct {
 	jpegQuality    int
 	maxSide        int
 	outputPassword []byte
+	sourcePassword []byte
 	keepPassword   bool
 }
 
@@ -3826,19 +3827,41 @@ func (s *session) pageText(index int) (*ofdgo.PageText, error) {
 	return text, nil
 }
 
-// pageTextStringContext 在指定Context中获取页面原文
+// streamPageTextInto 优先复用已缓存页文本，否则调用核心零DOM流式纯文本提取写入目标缓冲
+// 入参: ctx 取消Context, index 页面索引, buf 目标文本缓冲
+// 返回: error 提取或取消错误
+func (s *session) streamPageTextInto(ctx context.Context, index int, buf *bytes.Buffer) error {
+	buf.Reset()
+	if cached := s.cachedPageText(index); cached != nil {
+		_, err := cached.WriteTo(buf)
+		return err
+	}
+	if s.Renderer == nil {
+		return fmt.Errorf("ofd document is not opened")
+	}
+	prevOnPageText := s.Renderer.OnPageText
+	prevOnProgress := s.Renderer.OnExportProgress
+	s.Renderer.OnPageText = nil
+	s.Renderer.OnExportProgress = nil
+	defer func() {
+		s.Renderer.OnPageText = prevOnPageText
+		s.Renderer.OnExportProgress = prevOnProgress
+	}()
+	return s.Renderer.RenderToMultiPageTextContext(ctx, buf, index)
+}
+
+// pageTextStringContext 在指定Context中零DOM流式获取页面原文
 // 入参: ctx 取消Context, index 页面索引
 // 返回: string 页面原文, error 错误信息
 func (s *session) pageTextStringContext(ctx context.Context, index int) (string, error) {
-	text := s.cachedPageText(index)
-	if text == nil {
-		var err error
-		text, err = s.readPageText(ctx, index)
-		if err != nil {
-			return "", err
-		}
+	if cached := s.cachedPageText(index); cached != nil {
+		return cached.String(), nil
 	}
-	return text.String(), nil
+	var buf bytes.Buffer
+	if err := s.streamPageTextInto(ctx, index, &buf); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 
 // searchPageContext 搜索页面文字并限制累计结果，零上限返回全部，取消时不返回部分结果
@@ -4056,6 +4079,10 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 		}
 		defer func() { _ = renderer.SetDPI(prevDPI) }()
 	}
+	if format.Value == "pdf" && len(opts.outputPassword) > 0 {
+		renderer.SetOutputPassword(opts.outputPassword)
+		defer renderer.SetOutputPassword(nil)
+	}
 	if format.Value == "jpg" && opts.jpegQuality > 0 {
 		return format, renderer.RenderToJPEGContext(s.outputContext(), page, writer, &jpeg.Options{Quality: opts.jpegQuality})
 	}
@@ -4071,7 +4098,7 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
 	if format.Value == "pdf" {
-		return format, s.exportPDF(runtime, writer, indices...)
+		return format, s.exportPDF(opts, runtime, writer, indices...)
 	}
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return ofdgo.OutputFormat{}, fmt.Errorf("ofd document is not opened")
@@ -4108,10 +4135,10 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	return ofdgo.OutputFormat{Value: "zip", Label: "ZIP", Extension: "zip", MIME: "application/zip"}, err
 }
 
-// exportPDF 导出文档为PDF
-// 入参: runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
+// exportPDF 导出文档为PDF，支持输出加密口令与源口令透传
+// 入参: opts 扩展导出选项, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportPDF(runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
+func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
@@ -4125,13 +4152,22 @@ func (s *session) exportPDF(runtime *ofdgo.Runtime, writer io.Writer, indices ..
 				return err
 			}
 		}
-		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, ofdgo.ConvertOptions{
-			Runtime:       runtime,
-			InputFormat:   "pdf",
-			OutputFormat:  "pdf",
-			Compression:   s.Renderer.Compression(),
-			Compatibility: s.Renderer.Compatibility(),
-		})
+		convertOpts := ofdgo.ConvertOptions{
+			Runtime:        runtime,
+			InputFormat:    "pdf",
+			OutputFormat:   "pdf",
+			Compression:    s.Renderer.Compression(),
+			Compatibility:  s.Renderer.Compatibility(),
+			OutputPassword: opts.outputPassword,
+			KeepPassword:   opts.keepPassword,
+		}
+		if len(opts.sourcePassword) > 0 {
+			srcPwd := slices.Clone(opts.sourcePassword)
+			defer clear(srcPwd)
+			convertOpts.Credentials = &ofdgo.Credentials{Password: srcPwd}
+			convertOpts.PasswordUTF8 = true
+		}
+		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, convertOpts)
 		if err == nil && s.Renderer.OnExportProgress != nil {
 			err = s.Renderer.OnExportProgress(len(s.doc.Pages.Page), len(s.doc.Pages.Page))
 		}
@@ -4139,6 +4175,10 @@ func (s *session) exportPDF(runtime *ofdgo.Runtime, writer io.Writer, indices ..
 			err = ctx.Err()
 		}
 		return err
+	}
+	if len(opts.outputPassword) > 0 {
+		s.Renderer.SetOutputPassword(opts.outputPassword)
+		defer s.Renderer.SetOutputPassword(nil)
 	}
 	return s.Renderer.RenderToMultiPagePDFContext(ctx, writer, indices...)
 }
@@ -4700,11 +4740,7 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		normFmt := strings.ToLower(strings.TrimSpace(rasterFormat))
 		if normFmt == "" || normFmt == "png" {
 			normFmt = "png"
-			if hooks.imageURLPrefix != "" {
-				pngLevel = ofdgo.PNGNoCompression
-			} else {
-				pngLevel = 1
-			}
+			pngLevel = 1
 		}
 		var flags uint32
 		if preview {
@@ -6504,33 +6540,6 @@ func (p *pendingSource) unlock() {
 	<-p.ensureLock()
 }
 
-// wakeChan 返回等待单飞任务升级为前台高优的通知Channel，已为高优时直接返回true
-// 入参: mu 保护单飞表与通知Channel的互斥锁
-// 返回: <-chan struct{} 升级唤醒Channel, bool 当前是否已升级为前台高优
-func (f *sourcePairFlight) wakeChan(mu *sync.Mutex) (<-chan struct{}, bool) {
-	if f == nil {
-		return nil, false
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if f.fgWaiters.Load() > 0 {
-		return nil, true
-	}
-	if f.promoteCh == nil {
-		f.promoteCh = make(chan struct{})
-	}
-	return f.promoteCh, false
-}
-
-// addForegroundLocked 在持有pairMu时登记前台等待者并立即唤醒正在礼让等待的后台单飞任务
-func (f *sourcePairFlight) addForegroundLocked() {
-	f.fgWaiters.Add(1)
-	if f.promoteCh != nil {
-		close(f.promoteCh)
-		f.promoteCh = nil
-	}
-}
-
 // registerBgCancel 登记当前正在执行的后台转换取消句柄并分配独立抢占标记，若已有前台等待者或已关闭则立即中断
 // 入参: cancel 后台转换取消回调
 // 返回: uint64 取消句柄序号
@@ -6679,6 +6688,33 @@ func (p *pendingSource) waitForegroundWake(ctx context.Context, flight *sourcePa
 		return context.Canceled
 	}
 	return ctx.Err()
+}
+
+// wakeChan 返回等待单飞任务升级为前台高优的通知Channel，已为高优时直接返回true
+// 入参: mu 保护单飞表与通知Channel的互斥锁
+// 返回: <-chan struct{} 升级唤醒Channel, bool 当前是否已升级为前台高优
+func (f *sourcePairFlight) wakeChan(mu *sync.Mutex) (<-chan struct{}, bool) {
+	if f == nil {
+		return nil, false
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if f.fgWaiters.Load() > 0 {
+		return nil, true
+	}
+	if f.promoteCh == nil {
+		f.promoteCh = make(chan struct{})
+	}
+	return f.promoteCh, false
+}
+
+// addForegroundLocked 在持有pairMu时登记前台等待者并立即唤醒正在礼让等待的后台单飞任务
+func (f *sourcePairFlight) addForegroundLocked() {
+	f.fgWaiters.Add(1)
+	if f.promoteCh != nil {
+		close(f.promoteCh)
+		f.promoteCh = nil
+	}
 }
 
 // getFor 按批次键查询已缓存的只读字体文件系统并登记调用方引擎引用
@@ -8490,9 +8526,14 @@ func (e *businessEngine) documentImages(args []platformValue) (any, error) {
 			}
 		}
 		if e.currentEditor != nil {
-			data, format, err := e.currentEditor.ImageDataAt(ctx, pageIndex, targetPath, id)
-			if err != nil {
-				return nil, err
+			var data []byte
+			var format string
+			var imgErr error
+			e.withEditor(func() {
+				data, format, imgErr = e.currentEditor.ImageDataAt(ctx, pageIndex, targetPath, id)
+			})
+			if imgErr != nil {
+				return nil, imgErr
 			}
 			name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
 			if info, infoErr := e.currentSession.Reader.ImageAt(ctx, pageIndex, targetPath, id); infoErr == nil && info.Name != "" {
@@ -8504,9 +8545,14 @@ func (e *businessEngine) documentImages(args []platformValue) (any, error) {
 	}
 	if pageIndex >= 0 && id != "" {
 		if e.currentEditor != nil {
-			data, format, err := e.currentEditor.PageImageData(ctx, pageIndex, id)
-			if err != nil {
-				return nil, err
+			var data []byte
+			var format string
+			var imgErr error
+			e.withEditor(func() {
+				data, format, imgErr = e.currentEditor.PageImageData(ctx, pageIndex, id)
+			})
+			if imgErr != nil {
+				return nil, imgErr
 			}
 			name := fmt.Sprintf("image_%s.%s", id, imageFormatExt(format))
 			if info, infoErr := e.currentSession.Reader.ImageAt(ctx, pageIndex, ofdgo.ObjectPath{}, id); infoErr == nil && info.Name != "" {
@@ -8528,7 +8574,14 @@ func (e *businessEngine) exportSignatureImageData(ctx context.Context, pageIndex
 		return nil, "", "", err
 	}
 	if e.currentEditor != nil {
-		return e.currentEditor.ExportSignatureStampImage(ctx, pageIndex, stampPath, dpi)
+		var data []byte
+		var format string
+		var fileName string
+		var expErr error
+		e.withEditor(func() {
+			data, format, fileName, expErr = e.currentEditor.ExportSignatureStampImage(ctx, pageIndex, stampPath, dpi)
+		})
+		return data, format, fileName, expErr
 	}
 	if e.currentSession == nil || e.currentSession.Reader == nil {
 		return nil, "", "", fmt.Errorf("ofd document is not opened")
@@ -10311,8 +10364,38 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	total := end - start + 1
-	texts := make([]string, total)
 	if e.source == nil {
+		if !perPage {
+			allUncached := true
+			for page := start; page <= end; page++ {
+				if e.currentSession.cachedPageText(page) != nil {
+					allUncached = false
+					break
+				}
+			}
+			if allUncached {
+				indices := make([]int, total)
+				for i := range total {
+					indices[i] = start + i
+				}
+				var buf bytes.Buffer
+				prevOnPageText := e.currentSession.Renderer.OnPageText
+				prevOnProgress := e.currentSession.Renderer.OnExportProgress
+				e.currentSession.Renderer.OnPageText = nil
+				e.currentSession.Renderer.OnExportProgress = nil
+				err := e.currentSession.Renderer.RenderToMultiPageTextContext(ctx, &buf, indices...)
+				e.currentSession.Renderer.OnPageText = prevOnPageText
+				e.currentSession.Renderer.OnExportProgress = prevOnProgress
+				if err != nil {
+					return nil, err
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return buf.String(), nil
+			}
+		}
+		texts := make([]string, total)
 		var uncached []int
 		for page := start; page <= end; page++ {
 			if err := ctx.Err(); err != nil {
@@ -10329,53 +10412,66 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 				return nil, err
 			}
 		} else {
+			var pageBuf bytes.Buffer
 			for _, page := range uncached {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				text, err := e.currentSession.pageTextStringContext(ctx, page)
-				if err != nil {
+				if err := e.currentSession.streamPageTextInto(ctx, page, &pageBuf); err != nil {
 					return nil, err
 				}
-				texts[page-start] = text
+				texts[page-start] = pageBuf.String()
 			}
 		}
-	} else {
-		batchSize := max(4, min(16, runtime.GOMAXPROCS(0)*2))
-		for offset := 0; offset < total; offset += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if perPage {
+			return texts, nil
+		}
+		parts := make([]string, 0, total)
+		for _, text := range texts {
+			if text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n"), nil
+	}
+	texts := make([]string, total)
+	batchSize := max(4, min(16, runtime.GOMAXPROCS(0)*2))
+	var pageBuf bytes.Buffer
+	for offset := 0; offset < total; offset += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batchEnd := min(total, offset+batchSize)
+		var needConvert []int
+		for i := offset; i < batchEnd; i++ {
+			page := start + i
+			if e.currentSession.cachedPageText(page) == nil && !e.source.importer.Ready(page) {
+				needConvert = append(needConvert, page)
+			}
+		}
+		if len(needConvert) > 1 {
+			if err := e.source.importer.ConvertPages(ctx, needConvert); err != nil {
+				return nil, e.sourceError(err)
+			}
+		}
+		for i := offset; i < batchEnd; i++ {
+			page := start + i
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			batchEnd := min(total, offset+batchSize)
-			var needConvert []int
-			for i := offset; i < batchEnd; i++ {
-				page := start + i
-				if e.currentSession.cachedPageText(page) == nil && !e.source.importer.Ready(page) {
-					needConvert = append(needConvert, page)
-				}
+			if err := e.prepareSourceText(ctx, page); err != nil {
+				return nil, err
 			}
-			if len(needConvert) > 1 {
-				if err := e.source.importer.ConvertPages(ctx, needConvert); err != nil {
-					return nil, e.sourceError(err)
-				}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			for i := offset; i < batchEnd; i++ {
-				page := start + i
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				if err := e.prepareSourceText(ctx, page); err != nil {
-					return nil, err
-				}
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				text, err := e.currentSession.pageTextStringContext(ctx, page)
-				if err != nil {
-					return nil, err
-				}
-				texts[i] = text
+			if err := e.currentSession.streamPageTextInto(ctx, page, &pageBuf); err != nil {
+				return nil, err
 			}
+			texts[i] = pageBuf.String()
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -10393,7 +10489,7 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 	return strings.Join(parts, "\n"), nil
 }
 
-// extractPagesTextParallel 使用有界工作池派生独立只读渲染器并发提取多页原文并按原页序写入
+// extractPagesTextParallel 使用有界工作池派生独立只读渲染器以零DOM流式提取多页原文并按原页序写入
 // 入参: ctx 取消Context, start 区间起始页码, pages 未缓存页码列表, texts 目标结果切片
 // 返回: error 提取或取消错误
 func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int, pages []int, texts []string) error {
@@ -10427,6 +10523,8 @@ func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int
 			}
 			return err
 		}
+		renderer.OnPageText = nil
+		renderer.OnExportProgress = nil
 		forked = append(forked, renderer)
 	}
 	if e.forkLock != nil {
@@ -10440,6 +10538,7 @@ func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int
 	for _, renderer := range forked {
 		go func(r *ofdgo.Renderer) {
 			defer wg.Done()
+			var pageBuf bytes.Buffer
 			for {
 				if workCtx.Err() != nil {
 					return
@@ -10449,21 +10548,15 @@ func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int
 					return
 				}
 				pageIdx := pages[idx]
-				var pageText *ofdgo.PageText
-				var err error
-				if cached, ok := e.currentSession.cachedPage(pageIdx); ok {
-					pageText, err = r.PageTextContext(workCtx, cached)
-				} else {
-					pageText, err = r.PageTextByIndexContext(workCtx, pageIdx)
-				}
-				if err != nil {
+				pageBuf.Reset()
+				if err := r.RenderToMultiPageTextContext(workCtx, &pageBuf, pageIdx); err != nil {
 					errOnce.Do(func() {
 						firstErr = err
 						cancel()
 					})
 					return
 				}
-				texts[pageIdx-start] = pageText.String()
+				texts[pageIdx-start] = pageBuf.String()
 			}
 		}(renderer)
 	}
@@ -10883,6 +10976,7 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 	defer func() {
 		if !keepOutPassword {
 			clear(opts.outputPassword)
+			clear(opts.sourcePassword)
 		}
 	}()
 	var compression ofdgo.CompressionOptions
@@ -10908,7 +11002,7 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		}
 		if v := optionsArg.Get("maxSide"); v.Type() == platformTypeNumber {
 			f := v.Float()
-			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > 16384 {
+			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > float64(math.MaxInt32) {
 				return nil, 0, -1, exportOptions{}, nil, fmt.Errorf("invalid maxSide %v", f)
 			}
 			opts.maxSide = int(f)
@@ -10932,8 +11026,11 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 			opts.outputPassword = outPwd
 		}
 	}
-	if len(opts.outputPassword) == 0 && opts.keepPassword && current.encryptionInfo().Encrypted && len(e.sourcePassword) > 0 {
-		opts.outputPassword = slices.Clone(e.sourcePassword)
+	if len(e.sourcePassword) > 0 {
+		opts.sourcePassword = slices.Clone(e.sourcePassword)
+		if len(opts.outputPassword) == 0 && opts.keepPassword {
+			opts.outputPassword = slices.Clone(e.sourcePassword)
+		}
 	}
 	renderer, _, err := current.rendererForBackend(backend)
 	if err != nil {
@@ -10977,9 +11074,11 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		editor:       current.editor,
 	}
 	outPwd := opts.outputPassword
+	srcPwd := opts.sourcePassword
 	keepOutPassword = true
 	cleanup := func() {
 		clear(outPwd)
+		clear(srcPwd)
 		restore()
 		if cancelOp != nil {
 			cancelOp()
@@ -11117,25 +11216,33 @@ func (e *businessEngine) packageDocuments(args []platformValue) (any, error) {
 		return nil, err
 	}
 	docBodies := e.currentSession.Reader.OFD().DocBody
-	docCount := e.currentEditor.DocumentCount()
-	curIdx := e.currentEditor.DocumentIndex()
-	entries := make([]documentEntry, docCount)
+	var entries []documentEntry
 	var other []int
-	for i := range entries {
-		info, err := e.currentEditor.DocumentInfo(i)
-		if err != nil {
-			return nil, err
+	var readErr error
+	e.withEditor(func() {
+		docCount := e.currentEditor.DocumentCount()
+		curIdx := e.currentEditor.DocumentIndex()
+		entries = make([]documentEntry, docCount)
+		for i := range entries {
+			info, err := e.currentEditor.DocumentInfo(i)
+			if err != nil {
+				readErr = err
+				return
+			}
+			entry := &entries[i]
+			body := docBodies[i]
+			entry.Index, entry.Root, entry.ID = i, body.DocRoot, info.DocID
+			entry.documentMeta = documentMetadata(info)
+			if i == curIdx {
+				count := e.currentEditor.PageCount()
+				entry.PageCount = &count
+			} else {
+				other = append(other, i)
+			}
 		}
-		entry := &entries[i]
-		body := docBodies[i]
-		entry.Index, entry.Root, entry.ID = i, body.DocRoot, info.DocID
-		entry.documentMeta = documentMetadata(info)
-		if i == curIdx {
-			count := e.currentEditor.PageCount()
-			entry.PageCount = &count
-		} else {
-			other = append(other, i)
-		}
+	})
+	if readErr != nil {
+		return nil, readErr
 	}
 	ctx := e.operationContext()
 	if len(other) >= 2 && runtime.GOMAXPROCS(0) > 1 {
@@ -12228,6 +12335,12 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 		clear(password)
 		clear(outputPassword)
 	}
+	keepSecrets := false
+	defer func() {
+		if !keepSecrets {
+			cleanup()
+		}
+	}()
 	opts := base
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
 	if len(base.OutputPassword) > 0 {
@@ -12235,6 +12348,7 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 		opts.OutputPassword = outputPassword
 	}
 	if isNilValue(settings) || settings.Type() != platformTypeObject {
+		keepSecrets = true
 		return opts, cleanup, nil
 	}
 	if v := optionalString(settings.Get("format")); v != "" {
@@ -12317,6 +12431,7 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 		outputPassword = outPwd
 		opts.OutputPassword = outputPassword
 	}
+	keepSecrets = true
 	return opts, cleanup, nil
 }
 
@@ -12911,8 +13026,30 @@ func (e *businessEngine) discardSave(args []platformValue) (any, error) {
 	return successResult(nil), nil
 }
 
-// saveDocument 分块写出当前编辑文档或指定页面，未编辑的明文外部源文档在有损模式下直接流式转换输出
-// 入参: args 数据写出回调、可选准备进度回调和可选页面索引
+// savePasswordFromJS 从保存选项对象解析可选输出加密口令与沿用原密码开关
+// 入参: value 保存选项对象
+// 返回: []byte 显式输出口令, bool 是否沿用原密码, error 参数错误
+func (e *businessEngine) savePasswordFromJS(value platformValue) ([]byte, bool, error) {
+	if isNilValue(value) || value.Type() != platformTypeObject {
+		return nil, false, nil
+	}
+	keepPassword := false
+	if v := value.Get("keepPassword"); v.Type() == platformTypeBoolean {
+		keepPassword = v.Bool()
+	}
+	var outPwd []byte
+	if v := value.Get("outputPassword"); !isNilValue(v) {
+		parsed, err := e.passwordBytesFromJS(v)
+		if err != nil {
+			return nil, false, err
+		}
+		outPwd = parsed
+	}
+	return outPwd, keepPassword, nil
+}
+
+// saveDocument 分块写出当前编辑文档或指定页面，未编辑的外部源文档在有损模式下支持流式转换与加密输出
+// 入参: args 数据写出回调、可选准备进度回调、可选页面索引、可选保存选项及取消检查
 // 返回: any 保存结果, error 错误信息
 func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 	if e.currentEditor == nil {
@@ -12920,13 +13057,21 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 			return nil, fmt.Errorf("ofd document is not opened")
 		}
 		var options ofdgo.WriteOptions
+		var outPwd []byte
+		var keepPassword bool
 		if len(args) > 3 {
 			if err := e.compressionFromJS(args[3], &options.Compression); err != nil {
 				return nil, err
 			}
+			var pwdErr error
+			outPwd, keepPassword, pwdErr = e.savePasswordFromJS(args[3])
+			if pwdErr != nil {
+				return nil, pwdErr
+			}
+			defer clear(outPwd)
 		}
 		hasIndices := len(args) > 2 && !isNilValue(args[2])
-		if !hasIndices && options.Compression.Mode == ofdgo.CompressionLossy && !e.currentSession.Reader.Encryption().Encrypted {
+		if !hasIndices && options.Compression.Mode == ofdgo.CompressionLossy && !e.currentSession.Reader.Encryption().Encrypted && len(e.sourcePassword) == 0 {
 			sourceInput := e.currentSession.sourceInput
 			sourceFormat := e.currentSession.sourceFormat
 			if e.source != nil {
@@ -12934,7 +13079,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 				sourceFormat = e.source.format
 			}
 			if sourceInput != nil && sourceFormat != "" {
-				return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression)
+				return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression, outPwd, keepPassword)
 			}
 		}
 		if e.source != nil {
@@ -12973,10 +13118,10 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 	return e.saveEditor(editor, args)
 }
 
-// saveSourceCompressed 将未编辑的明文外部源文档直接按有损压缩流式转为OFD，避免生成中间无损图像快照
-// 入参: input 源文档输入, format 源文档格式, args 写出回调、进度回调、页码、压缩选项与取消检查, compression 压缩配置
+// saveSourceCompressed 将未编辑的明文外部源文档直接按有损压缩流式转为OFD，支持显式加密口令
+// 入参: input 源文档输入, format 源文档格式, args 写出回调、进度回调、页码、压缩选项与取消检查, compression 压缩配置, outPassword 可选输出加密口令, keepPassword 是否沿用原密码
 // 返回: any 保存结果, error 转换或写出错误
-func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string, args []platformValue, compression ofdgo.CompressionOptions) (any, error) {
+func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string, args []platformValue, compression ofdgo.CompressionOptions, outPassword []byte, keepPassword bool) (any, error) {
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
 		return nil, fmt.Errorf("missing output callback")
 	}
@@ -13011,6 +13156,8 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 		OutputFormat:    "ofd",
 		Compression:     compression,
 		Compatibility:   e.compatibility,
+		OutputPassword:  outPassword,
+		KeepPassword:    keepPassword,
 		RendererOptions: rendererOpts,
 		OnProgress:      onProgress,
 	})
@@ -13023,35 +13170,60 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 	return successResult(map[string]any{"mime": "application/ofd", "label": "OFD"}), nil
 }
 
-// saveEditor 统一分块写出及进度取消，加密策略由库层执行
-// 入参: editor 待写出文档, args 写出回调、进度回调及可选页面索引、压缩配置、取消检查
+// saveEditor 统一分块写出及进度取消，支持按保存选项临时沿用原密码或指定输出密码且不污染常驻编辑器策略
+// 入参: editor 待写出文档, args 写出回调、进度回调及可选页面索引、保存选项、取消检查
 // 返回: any 保存结果, error 错误信息
 func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) (any, error) {
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
 		return nil, fmt.Errorf("missing output callback")
 	}
-	if len(args) > 1 {
-		editor.OnWriteProgress = e.editorOperationProgress(args[1])
-		defer func() { editor.OnWriteProgress = nil }()
-	}
 	var err error
 	var options ofdgo.WriteOptions
+	var outPwd []byte
+	var keepPassword bool
 	ctx := e.operationContext()
 	if len(args) > 3 {
 		if err := e.compressionFromJS(args[3], &options.Compression); err != nil {
 			return nil, err
 		}
+		outPwd, keepPassword, err = e.savePasswordFromJS(args[3])
+		if err != nil {
+			return nil, err
+		}
+		defer clear(outPwd)
 	}
 	if len(args) > 4 {
 		operation := e.newOutputContext(args[4])
 		defer operation.cancel()
 		ctx = operation
 	}
+	if len(outPwd) == 0 && keepPassword && !editor.Encryption().Encrypted && len(e.sourcePassword) > 0 {
+		outPwd = slices.Clone(e.sourcePassword)
+		defer clear(outPwd)
+	}
+	target := editor
+	if len(outPwd) > 0 {
+		if target == e.currentEditor {
+			snapshot, snapErr := target.Snapshot(ctx)
+			if snapErr != nil {
+				return nil, snapErr
+			}
+			defer func() { _ = snapshot.Close() }()
+			target = snapshot
+		}
+		if encErr := target.SetEncryption(&ofdgo.EncryptionOptions{Password: outPwd}); encErr != nil {
+			return nil, encErr
+		}
+	}
+	if len(args) > 1 {
+		target.OnWriteProgress = e.editorOperationProgress(args[1])
+		defer func() { target.OnWriteProgress = nil }()
+	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[0], ctx: ctx}, 1<<20)
 	if len(args) > 2 && !isNilValue(args[2]) {
-		_, err = editor.WritePagesTo(ctx, writer, e.indexesFromJS(args[2]), options)
+		_, err = target.WritePagesTo(ctx, writer, e.indexesFromJS(args[2]), options)
 	} else {
-		_, err = editor.WriteToWithOptions(ctx, writer, options)
+		_, err = target.WriteToWithOptions(ctx, writer, options)
 	}
 	if err != nil {
 		return nil, err

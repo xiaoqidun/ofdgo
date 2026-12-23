@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"maps"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,9 +29,11 @@ import (
 
 // editorFileBackup 保存单次增量提交覆盖前的文件快照，用于失败回滚与撤销重做
 type editorFileBackup struct {
-	data    []byte
-	existed bool
-	inIndex bool
+	data        []byte
+	existed     bool
+	inBase      bool
+	wasDeleted  bool
+	inFileNames bool
 }
 
 // editorPageHeaderBackup 保存单次增量提交失效前的页头缓存快照
@@ -159,11 +160,12 @@ func annotationPartsAffectFonts(ctx context.Context, base *editorSource, prevDoc
 			if backup.existed {
 				return backup.data, true, true
 			}
-			if !backup.inIndex && base.reader.memPages[name] == nil {
+			if !backup.inBase {
 				return nil, false, true
 			}
 			backing := *base.reader
 			backing.files = nil
+			backing.deleted = nil
 			oldData, err := backing.readFileViewContext(ctx, name)
 			if err != nil {
 				return nil, true, false
@@ -356,6 +358,460 @@ func annotationPartsAffectFonts(ctx context.Context, base *editorSource, prevDoc
 		oldData, existed, oldOK := readOldFileBytes(name)
 		if !oldOK || (existed && isOFDResXML(oldData)) {
 			return true
+		}
+	}
+	return false
+}
+
+// docOnlyAnnotationPathChanged 判断两份文档结构是否仅在Annotations索引路径字段上存在差异
+// 入参: prev 原文档结构, next 新文档结构
+// 返回: bool 是否仅Annotations字段变化
+func docOnlyAnnotationPathChanged(prev, next *Document) bool {
+	if prev == nil || next == nil {
+		return false
+	}
+	a, b := *prev, *next
+	a.Annotations, b.Annotations = "", ""
+	a.Attachments.Attachment, b.Attachments.Attachment = nil, nil
+	a.CustomTags.CustomTag, b.CustomTags.CustomTag = nil, nil
+	a.Extensions.Extension, b.Extensions.Extension = nil, nil
+	return documentStructureEqual(a, b)
+}
+
+// normalizeScopedPages 校验、去重并升序排列脏页索引列表
+// 入参: pages 候选零基页码列表, pageCount 当前文档总页数
+// 返回: []int 有效有序页码列表, bool 是否全部合法且非空
+func normalizeScopedPages(pages []int, pageCount int) ([]int, bool) {
+	if len(pages) == 0 || pageCount <= 0 {
+		return nil, false
+	}
+	out := make([]int, 0, len(pages))
+	for _, idx := range pages {
+		if idx < 0 || idx >= pageCount {
+			return nil, false
+		}
+		out = append(out, idx)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	return out, len(out) > 0
+}
+
+// inferAnnotationScopedPages 当提交文件全部属于注解索引与单页注解文件时推断受影响的精准页码列表
+// 入参: pages 当前编辑页面列表, updates 本次提交的包文件映射, docPath 文档根路径, docOnlyAnnot 文档根是否仅注解路径变化, prevAnnPath 原注解索引路径, nextAnnPath 新注解索引路径, prevAnnFiles 原注解文件到页映射, nextAnnFiles 新注解文件到页映射, prevPageAnnFiles 原页到注解文件映射, nextPageAnnFiles 新页到注解文件映射
+// 返回: []int 受影响零基页码列表, bool 是否为纯注解局部页变更
+func inferAnnotationScopedPages(pages []PageContent, updates map[string][]byte, docPath string, docOnlyAnnot bool, prevAnnPath, nextAnnPath string, prevAnnFiles, nextAnnFiles, prevPageAnnFiles, nextPageAnnFiles map[string][]string) ([]int, bool) {
+	if len(pages) == 0 || len(updates) == 0 {
+		return nil, false
+	}
+	affectedIDs := make(map[string]bool)
+	for name := range updates {
+		if name == docPath {
+			if !docOnlyAnnot {
+				return nil, false
+			}
+			continue
+		}
+		if (prevAnnPath != "" && name == prevAnnPath) || (nextAnnPath != "" && name == nextAnnPath) {
+			continue
+		}
+		matched := false
+		if list := prevAnnFiles[name]; len(list) > 0 {
+			matched = true
+			for _, pid := range list {
+				affectedIDs[pid] = true
+			}
+		}
+		if list := nextAnnFiles[name]; len(list) > 0 {
+			matched = true
+			for _, pid := range list {
+				affectedIDs[pid] = true
+			}
+		}
+		if !matched {
+			return nil, false
+		}
+	}
+	for pid, prevList := range prevPageAnnFiles {
+		if !slices.Equal(prevList, nextPageAnnFiles[pid]) {
+			affectedIDs[pid] = true
+		}
+	}
+	for pid, nextList := range nextPageAnnFiles {
+		if !slices.Equal(prevPageAnnFiles[pid], nextList) {
+			affectedIDs[pid] = true
+		}
+	}
+	if len(affectedIDs) == 0 {
+		return nil, false
+	}
+	byID := make(map[string]int, len(pages)*2)
+	for i, page := range pages {
+		byID[page.ID] = i
+		if norm := editorResourceID(page.ID); norm != "" {
+			if _, exists := byID[norm]; !exists {
+				byID[norm] = i
+			}
+		}
+	}
+	result := make([]int, 0, len(affectedIDs))
+	for pid := range affectedIDs {
+		idx, ok := byID[pid]
+		if !ok {
+			if norm := editorResourceID(pid); norm != "" {
+				idx, ok = byID[norm]
+			}
+		}
+		if !ok {
+			return nil, false
+		}
+		result = append(result, idx)
+	}
+	slices.Sort(result)
+	result = slices.Compact(result)
+	return result, len(result) > 0
+}
+
+// restoreBaseResources 恢复前段资源状态并保留后续新注册的尾部资源
+// 入参: current 当前资源切片, target 目标基础资源快照
+// 返回: []editorResource 合并后的独立资源切片
+func restoreBaseResources(current, target []editorResource) []editorResource {
+	if len(current) <= len(target) {
+		return slices.Clone(target)
+	}
+	merged := make([]editorResource, len(current))
+	copy(merged, target)
+	copy(merged[len(target):], current[len(target):])
+	return merged
+}
+
+// fastXMLMaySkipPendingFonts 判断UTF-8 XML字节流是否必然不含任何资源引用属性名或元素名
+// 入参: data 原始XML字节
+// 返回: bool 是否可零开销安全跳过
+func fastXMLMaySkipPendingFonts(data []byte) bool {
+	n := len(data)
+	if n == 0 {
+		return true
+	}
+	if n >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
+		return false
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return false
+	}
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	for i < n && isFastXMLSpace(data[i]) {
+		i++
+	}
+	if i+5 < n && data[i] == '<' && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
+		end := bytes.Index(data[i+5:], []byte("?>"))
+		if end < 0 || !parseFastXMLDeclEncoding(data[i+5:i+5+end]) {
+			return false
+		}
+	}
+	return bytes.Index(data, []byte("Font")) < 0 &&
+		bytes.Index(data, []byte("ResourceID")) < 0 &&
+		bytes.Index(data, []byte("Substitution")) < 0 &&
+		bytes.Index(data, []byte("ImageMask")) < 0 &&
+		bytes.Index(data, []byte("Relative")) < 0 &&
+		bytes.Index(data, []byte("DrawParam")) < 0 &&
+		bytes.Index(data, []byte("ColorSpace")) < 0 &&
+		bytes.Index(data, []byte("Thumbnail")) < 0 &&
+		bytes.Index(data, []byte("TemplateID")) < 0 &&
+		bytes.Index(data, []byte("PageID")) < 0 &&
+		bytes.Index(data, []byte("PageRef")) < 0 &&
+		bytes.Index(data, []byte("RefId")) < 0
+}
+
+// isFastOFDNamespaceBytes 零分配判断命名空间URI字节是否属于标准或无限定OFD命名空间
+// 入参: uri 命名空间URI字节
+// 返回: bool 是否为OFD命名空间
+func isFastOFDNamespaceBytes(uri []byte) bool {
+	return len(uri) == 0 || string(uri) == ofdNamespace2016 || string(uri) == ofdNamespaceLegacy
+}
+
+// resolveFastOFDElementNS 解析当前元素前缀在命名空间栈中是否指向OFD命名空间
+// 入参: fullName 元素完整名, bindings 活动命名空间绑定切片
+// 返回: bool 是否属于OFD命名空间, bool 前缀是否成功解析
+func resolveFastOFDElementNS(fullName []byte, bindings []fastAnnotXMLNSBinding) (bool, bool) {
+	colon := bytes.IndexByte(fullName, ':')
+	if colon < 0 {
+		for k := len(bindings) - 1; k >= 0; k-- {
+			if len(bindings[k].prefix) == 0 {
+				return bindings[k].isOFD, true
+			}
+		}
+		return true, true
+	}
+	prefix := fullName[:colon]
+	for k := len(bindings) - 1; k >= 0; k-- {
+		if bytes.Equal(bindings[k].prefix, prefix) {
+			return bindings[k].isOFD, true
+		}
+	}
+	return false, false
+}
+
+// scanFastOFDPendingFontRefs 对UTF-8标准XML执行零分配扫描并原子消费命中的待处理字体键，遇复杂语法返回false回退
+// 入参: data XML字节, pending 待消费字体规范键集合, consumed 已消费键输出切片
+// 返回: bool 是否完成快速扫描
+func scanFastOFDPendingFontRefs(data []byte, pending map[string]bool, consumed *[]string) bool {
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	for i < n && isFastXMLSpace(data[i]) {
+		i++
+	}
+	if i >= n || data[i] != '<' {
+		return false
+	}
+	if i+5 < n && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
+		end := bytes.Index(data[i+5:], []byte("?>"))
+		if end < 0 || !parseFastXMLDeclEncoding(data[i+5:i+5+end]) {
+			return false
+		}
+		i += 5 + end + 2
+		for i < n && isFastXMLSpace(data[i]) {
+			i++
+		}
+		if i >= n || data[i] != '<' {
+			return false
+		}
+	}
+	var nameStack [64][]byte
+	var nsMarks [64]int
+	var nsBuf [16]fastAnnotXMLNSBinding
+	var textRefStack [64]bool
+	var refAttrVals [16][]byte
+	var hits [][]byte
+	depth, nsLen := 0, 0
+	textStart := -1
+	checkHit := func(val []byte, textOnly bool) bool {
+		if bytes.IndexByte(val, '&') >= 0 {
+			return false
+		}
+		if norm, ok := normalizeFastResourceIDBytes(val); ok {
+			if pending[string(norm)] {
+				hits = append(hits, norm)
+			}
+			return true
+		}
+		if !textOnly {
+			if pending[string(val)] {
+				hits = append(hits, val)
+			}
+		}
+		return true
+	}
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			return false
+		}
+		if textStart >= 0 {
+			if !checkHit(data[textStart:i+rel], true) {
+				return false
+			}
+			textStart = -1
+		}
+		i += rel
+		if i+1 >= n {
+			return false
+		}
+		next := data[i+1]
+		if next == '!' || next == '?' {
+			return false
+		}
+		if next == '/' {
+			i += 2
+			nameStart := i
+			for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' {
+				if data[i] == '<' || data[i] == '/' {
+					return false
+				}
+				i++
+			}
+			closeName := data[nameStart:i]
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || data[i] != '>' || depth == 0 || !bytes.Equal(nameStack[depth-1], closeName) {
+				return false
+			}
+			depth--
+			nsLen = nsMarks[depth]
+			i++
+			if depth == 0 {
+				for i < n && isFastXMLSpace(data[i]) {
+					i++
+				}
+				if i != n {
+					return false
+				}
+				for _, hit := range hits {
+					if pending[string(hit)] {
+						key := string(hit)
+						delete(pending, key)
+						*consumed = append(*consumed, key)
+					}
+				}
+				return true
+			}
+			continue
+		}
+		if depth >= len(nameStack) {
+			return false
+		}
+		if depth > 0 && textRefStack[depth-1] {
+			return false
+		}
+		i++
+		nameStart := i
+		for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' && data[i] != '/' {
+			ch := data[i]
+			if ch == '<' || ch == '=' || ch == '"' || ch == '\'' {
+				return false
+			}
+			i++
+		}
+		fullName := data[nameStart:i]
+		if len(fullName) == 0 {
+			return false
+		}
+		savedNS := nsLen
+		refCount := 0
+		selfClosing := false
+		for {
+			hadSpace := false
+			for i < n && isFastXMLSpace(data[i]) {
+				hadSpace = true
+				i++
+			}
+			if i >= n {
+				return false
+			}
+			if data[i] == '>' {
+				i++
+				break
+			}
+			if data[i] == '/' {
+				if i+1 >= n || data[i+1] != '>' {
+					return false
+				}
+				selfClosing = true
+				i += 2
+				break
+			}
+			if !hadSpace {
+				return false
+			}
+			attrStart := i
+			for i < n && !isFastXMLSpace(data[i]) && data[i] != '=' {
+				ch := data[i]
+				if ch == '<' || ch == '>' || ch == '/' || ch == '"' || ch == '\'' {
+					return false
+				}
+				i++
+			}
+			attrName := data[attrStart:i]
+			if len(attrName) == 0 {
+				return false
+			}
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || data[i] != '=' {
+				return false
+			}
+			i++
+			for i < n && isFastXMLSpace(data[i]) {
+				i++
+			}
+			if i >= n || (data[i] != '"' && data[i] != '\'') {
+				return false
+			}
+			quote := data[i]
+			i++
+			valEnd := bytes.IndexByte(data[i:], quote)
+			if valEnd < 0 {
+				return false
+			}
+			val := data[i : i+valEnd]
+			if bytes.IndexByte(val, '<') >= 0 {
+				return false
+			}
+			i += valEnd + 1
+			if string(attrName) == "xmlns" {
+				if bytes.IndexByte(val, '&') >= 0 || nsLen >= len(nsBuf) {
+					return false
+				}
+				nsBuf[nsLen] = fastAnnotXMLNSBinding{prefix: nil, isOFD: isFastOFDNamespaceBytes(val)}
+				nsLen++
+				continue
+			}
+			if len(attrName) > 6 && string(attrName[:6]) == "xmlns:" {
+				if bytes.IndexByte(val, '&') >= 0 || nsLen >= len(nsBuf) {
+					return false
+				}
+				nsBuf[nsLen] = fastAnnotXMLNSBinding{prefix: attrName[6:], isOFD: isFastOFDNamespaceBytes(val)}
+				nsLen++
+				continue
+			}
+			if bytes.IndexByte(attrName, ':') < 0 && editorObjectReferenceBytes(attrName) {
+				if refCount >= len(refAttrVals) {
+					return false
+				}
+				refAttrVals[refCount] = val
+				refCount++
+			}
+		}
+		isOFD, ok := resolveFastOFDElementNS(fullName, nsBuf[:nsLen])
+		if !ok {
+			return false
+		}
+		if isOFD {
+			for r := range refCount {
+				if !checkHit(refAttrVals[r], false) {
+					return false
+				}
+			}
+		}
+		if !selfClosing {
+			local := fullName
+			if colon := bytes.IndexByte(fullName, ':'); colon >= 0 {
+				local = fullName[colon+1:]
+			}
+			wantText := isOFD && (string(local) == "Thumbnail" || string(local) == "Substitution")
+			nameStack[depth] = fullName
+			nsMarks[depth] = savedNS
+			textRefStack[depth] = wantText
+			depth++
+			if wantText {
+				textStart = i
+			}
+		} else {
+			nsLen = savedNS
+			if depth == 0 {
+				for i < n && isFastXMLSpace(data[i]) {
+					i++
+				}
+				if i != n {
+					return false
+				}
+				for _, hit := range hits {
+					if pending[string(hit)] {
+						key := string(hit)
+						delete(pending, key)
+						*consumed = append(*consumed, key)
+					}
+				}
+				return true
+			}
 		}
 	}
 	return false
@@ -1018,115 +1474,6 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 	return e.commitAnnotationPartsModeScopedPagesContext(ctx, base, parts, appendOnly, nil)
 }
 
-// docOnlyAnnotationPathChanged 判断两份文档结构是否仅在Annotations索引路径字段上存在差异
-// 入参: prev 原文档结构, next 新文档结构
-// 返回: bool 是否仅Annotations字段变化
-func docOnlyAnnotationPathChanged(prev, next *Document) bool {
-	if prev == nil || next == nil {
-		return false
-	}
-	a, b := *prev, *next
-	a.Annotations, b.Annotations = "", ""
-	a.Attachments.Attachment, b.Attachments.Attachment = nil, nil
-	a.CustomTags.CustomTag, b.CustomTags.CustomTag = nil, nil
-	a.Extensions.Extension, b.Extensions.Extension = nil, nil
-	return reflect.DeepEqual(a, b)
-}
-
-// normalizeScopedPages 校验、去重并升序排列脏页索引列表
-// 入参: pages 候选零基页码列表, pageCount 当前文档总页数
-// 返回: []int 有效有序页码列表, bool 是否全部合法且非空
-func normalizeScopedPages(pages []int, pageCount int) ([]int, bool) {
-	if len(pages) == 0 || pageCount <= 0 {
-		return nil, false
-	}
-	out := make([]int, 0, len(pages))
-	for _, idx := range pages {
-		if idx < 0 || idx >= pageCount {
-			return nil, false
-		}
-		out = append(out, idx)
-	}
-	slices.Sort(out)
-	out = slices.Compact(out)
-	return out, len(out) > 0
-}
-
-// inferAnnotationScopedPages 当提交文件全部属于注解索引与单页注解文件时推断受影响的精准页码列表
-// 入参: pages 当前编辑页面列表, updates 本次提交的包文件映射, docPath 文档根路径, docOnlyAnnot 文档根是否仅注解路径变化, prevAnnPath 原注解索引路径, nextAnnPath 新注解索引路径, prevAnnFiles 原注解文件到页映射, nextAnnFiles 新注解文件到页映射, prevPageAnnFiles 原页到注解文件映射, nextPageAnnFiles 新页到注解文件映射
-// 返回: []int 受影响零基页码列表, bool 是否为纯注解局部页变更
-func inferAnnotationScopedPages(pages []PageContent, updates map[string][]byte, docPath string, docOnlyAnnot bool, prevAnnPath, nextAnnPath string, prevAnnFiles, nextAnnFiles, prevPageAnnFiles, nextPageAnnFiles map[string][]string) ([]int, bool) {
-	if len(pages) == 0 || len(updates) == 0 {
-		return nil, false
-	}
-	affectedIDs := make(map[string]bool)
-	for name := range updates {
-		if name == docPath {
-			if !docOnlyAnnot {
-				return nil, false
-			}
-			continue
-		}
-		if (prevAnnPath != "" && name == prevAnnPath) || (nextAnnPath != "" && name == nextAnnPath) {
-			continue
-		}
-		matched := false
-		if list := prevAnnFiles[name]; len(list) > 0 {
-			matched = true
-			for _, pid := range list {
-				affectedIDs[pid] = true
-			}
-		}
-		if list := nextAnnFiles[name]; len(list) > 0 {
-			matched = true
-			for _, pid := range list {
-				affectedIDs[pid] = true
-			}
-		}
-		if !matched {
-			return nil, false
-		}
-	}
-	for pid, prevList := range prevPageAnnFiles {
-		if !slices.Equal(prevList, nextPageAnnFiles[pid]) {
-			affectedIDs[pid] = true
-		}
-	}
-	for pid, nextList := range nextPageAnnFiles {
-		if !slices.Equal(prevPageAnnFiles[pid], nextList) {
-			affectedIDs[pid] = true
-		}
-	}
-	if len(affectedIDs) == 0 {
-		return nil, false
-	}
-	byID := make(map[string]int, len(pages)*2)
-	for i, page := range pages {
-		byID[page.ID] = i
-		if norm := editorResourceID(page.ID); norm != "" {
-			if _, exists := byID[norm]; !exists {
-				byID[norm] = i
-			}
-		}
-	}
-	result := make([]int, 0, len(affectedIDs))
-	for pid := range affectedIDs {
-		idx, ok := byID[pid]
-		if !ok {
-			if norm := editorResourceID(pid); norm != "" {
-				idx, ok = byID[norm]
-			}
-		}
-		if !ok {
-			return nil, false
-		}
-		result = append(result, idx)
-	}
-	slices.Sort(result)
-	result = slices.Compact(result)
-	return result, len(result) > 0
-}
-
 // commitAnnotationPartsModeScopedPagesContext 执行增量包快照提交并在满足局部页条件时收敛脏页范围
 // 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPages 受影响页码列表
 // 返回: error 结构、读取或取消错误
@@ -1224,18 +1571,16 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 		if files == nil {
 			files = make(map[string][]byte, len(updates))
 		}
-		fileNames := maps.Clone(base.reader.ensureFileNames())
-		if fileNames == nil {
-			fileNames = make(map[string]bool, len(updates))
-		}
+		deleted := maps.Clone(base.reader.deleted)
 		for name, data := range updates {
 			files[name] = data
-			fileNames[name] = true
+			delete(deleted, name)
 		}
 		copied := *base.reader
 		copied.encHold = nil
 		copied.files = files
-		copied.fileNames = fileNames
+		copied.deleted = deleted
+		copied.fileNames = nil
 		copied.runtime = e.runtime
 		copied.pageHeaderCache = maps.Clone(base.reader.pageHeaderCache)
 		for _, name := range dirtyPageHeaders {
@@ -1253,12 +1598,17 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 		if reader.files == nil {
 			reader.files = make(map[string][]byte, len(updates))
 		}
-		fileNames := reader.ensureFileNames()
 		for name, data := range updates {
 			oldData, existed := reader.files[name]
-			backups[name] = editorFileBackup{data: oldData, existed: existed, inIndex: reader.hasArchivePath(name) || reader.encryptedSource().has(name) || reader.memPages[name] != nil}
+			wasDeleted := reader.deleted[name]
+			inFileNames := reader.fileNames != nil && reader.fileNames[name]
+			inBase := !existed && !wasDeleted && reader.hasPackageFile(name)
+			backups[name] = editorFileBackup{data: oldData, existed: existed, inBase: inBase, wasDeleted: wasDeleted, inFileNames: inFileNames}
 			reader.files[name] = data
-			fileNames[name] = true
+			delete(reader.deleted, name)
+			if reader.fileNames != nil {
+				reader.fileNames[name] = true
+			}
 		}
 		if len(dirtyPageHeaders) != 0 {
 			pageHeaderBackups = make(map[string]editorPageHeaderBackup, len(dirtyPageHeaders))
@@ -1288,8 +1638,14 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 				reader.files[name] = backup.data
 			} else {
 				delete(reader.files, name)
-				if !backup.inIndex {
-					delete(reader.ensureFileNames(), name)
+				if backup.wasDeleted {
+					if reader.deleted == nil {
+						reader.deleted = make(map[string]bool)
+					}
+					reader.deleted[name] = true
+				}
+				if reader.fileNames != nil && !backup.inFileNames {
+					delete(reader.fileNames, name)
 				}
 			}
 		}
@@ -1538,7 +1894,13 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 						reader.files[name] = backup.data
 					} else {
 						delete(reader.files, name)
-						if !backup.inIndex {
+						if backup.wasDeleted {
+							if reader.deleted == nil {
+								reader.deleted = make(map[string]bool)
+							}
+							reader.deleted[name] = true
+						}
+						if reader.fileNames != nil && !backup.inFileNames {
 							delete(reader.fileNames, name)
 						}
 					}
@@ -1650,19 +2012,6 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 	return nil
 }
 
-// restoreBaseResources 恢复前段资源状态并保留后续新注册的尾部资源
-// 入参: current 当前资源切片, target 目标基础资源快照
-// 返回: []editorResource 合并后的独立资源切片
-func restoreBaseResources(current, target []editorResource) []editorResource {
-	if len(current) <= len(target) {
-		return slices.Clone(target)
-	}
-	merged := make([]editorResource, len(current))
-	copy(merged, target)
-	copy(merged[len(target):], current[len(target):])
-	return merged
-}
-
 // alignSourceRuntime 在撤销或重做恢复源快照后对齐共享运行时策略
 func (e *Editor) alignSourceRuntime() {
 	if e.source == nil || e.source.reader == nil || e.source.reader.runtime == e.runtime {
@@ -1702,7 +2051,11 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		files[name] = data
 		updates[name] = data
 	}
-	reader := &Reader{zip: base.reader.zip, fastZip: base.reader.fastZip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
+	deleted := maps.Clone(base.reader.currentDeleted())
+	for name := range updates {
+		delete(deleted, name)
+	}
+	reader := &Reader{zip: base.reader.zip, fastZip: base.reader.fastZip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, deleted: deleted, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -2036,7 +2389,7 @@ func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states m
 		existing = e.source.annotationStates[stateKey]
 	}
 	if len(parts) == 0 {
-		if len(existing) == 0 && len(states) == 0 || reflect.DeepEqual(existing, states) {
+		if len(existing) == 0 && len(states) == 0 || compositeStatesMapEqual(existing, states) {
 			return nil
 		}
 		before := e.source
@@ -2124,338 +2477,6 @@ func (e *Editor) consumePendingFontsInPartsFast(parts map[string][]byte) []strin
 		}
 	}
 	return consumed
-}
-
-// fastXMLMaySkipPendingFonts 判断UTF-8 XML字节流是否必然不含任何资源引用属性名或元素名
-// 入参: data 原始XML字节
-// 返回: bool 是否可零开销安全跳过
-func fastXMLMaySkipPendingFonts(data []byte) bool {
-	n := len(data)
-	if n == 0 {
-		return true
-	}
-	if n >= 2 && (data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0) {
-		return false
-	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return false
-	}
-	i := 0
-	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
-		i = 3
-	}
-	for i < n && isFastXMLSpace(data[i]) {
-		i++
-	}
-	if i+5 < n && data[i] == '<' && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
-		end := bytes.Index(data[i+5:], []byte("?>"))
-		if end < 0 || !parseFastXMLDeclEncoding(data[i+5:i+5+end]) {
-			return false
-		}
-	}
-	return bytes.Index(data, []byte("Font")) < 0 &&
-		bytes.Index(data, []byte("ResourceID")) < 0 &&
-		bytes.Index(data, []byte("Substitution")) < 0 &&
-		bytes.Index(data, []byte("ImageMask")) < 0 &&
-		bytes.Index(data, []byte("Relative")) < 0 &&
-		bytes.Index(data, []byte("DrawParam")) < 0 &&
-		bytes.Index(data, []byte("ColorSpace")) < 0 &&
-		bytes.Index(data, []byte("Thumbnail")) < 0 &&
-		bytes.Index(data, []byte("TemplateID")) < 0 &&
-		bytes.Index(data, []byte("PageID")) < 0 &&
-		bytes.Index(data, []byte("PageRef")) < 0 &&
-		bytes.Index(data, []byte("RefId")) < 0
-}
-
-// isFastOFDNamespaceBytes 零分配判断命名空间URI字节是否属于标准或无限定OFD命名空间
-// 入参: uri 命名空间URI字节
-// 返回: bool 是否为OFD命名空间
-func isFastOFDNamespaceBytes(uri []byte) bool {
-	return len(uri) == 0 || string(uri) == ofdNamespace2016 || string(uri) == ofdNamespaceLegacy
-}
-
-// resolveFastOFDElementNS 解析当前元素前缀在命名空间栈中是否指向OFD命名空间
-// 入参: fullName 元素完整名, bindings 活动命名空间绑定切片
-// 返回: bool 是否属于OFD命名空间, bool 前缀是否成功解析
-func resolveFastOFDElementNS(fullName []byte, bindings []fastAnnotXMLNSBinding) (bool, bool) {
-	colon := bytes.IndexByte(fullName, ':')
-	if colon < 0 {
-		for k := len(bindings) - 1; k >= 0; k-- {
-			if len(bindings[k].prefix) == 0 {
-				return bindings[k].isOFD, true
-			}
-		}
-		return true, true
-	}
-	prefix := fullName[:colon]
-	for k := len(bindings) - 1; k >= 0; k-- {
-		if bytes.Equal(bindings[k].prefix, prefix) {
-			return bindings[k].isOFD, true
-		}
-	}
-	return false, false
-}
-
-// scanFastOFDPendingFontRefs 对UTF-8标准XML执行零分配扫描并原子消费命中的待处理字体键，遇复杂语法返回false回退
-// 入参: data XML字节, pending 待消费字体规范键集合, consumed 已消费键输出切片
-// 返回: bool 是否完成快速扫描
-func scanFastOFDPendingFontRefs(data []byte, pending map[string]bool, consumed *[]string) bool {
-	n := len(data)
-	i := 0
-	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
-		i = 3
-	}
-	for i < n && isFastXMLSpace(data[i]) {
-		i++
-	}
-	if i >= n || data[i] != '<' {
-		return false
-	}
-	if i+5 < n && data[i+1] == '?' && data[i+2] == 'x' && data[i+3] == 'm' && data[i+4] == 'l' && (isFastXMLSpace(data[i+5]) || data[i+5] == '?') {
-		end := bytes.Index(data[i+5:], []byte("?>"))
-		if end < 0 || !parseFastXMLDeclEncoding(data[i+5:i+5+end]) {
-			return false
-		}
-		i += 5 + end + 2
-		for i < n && isFastXMLSpace(data[i]) {
-			i++
-		}
-		if i >= n || data[i] != '<' {
-			return false
-		}
-	}
-	var nameStack [64][]byte
-	var nsMarks [64]int
-	var nsBuf [16]fastAnnotXMLNSBinding
-	var textRefStack [64]bool
-	var refAttrVals [16][]byte
-	var hits [][]byte
-	depth, nsLen := 0, 0
-	textStart := -1
-	checkHit := func(val []byte, textOnly bool) bool {
-		if bytes.IndexByte(val, '&') >= 0 {
-			return false
-		}
-		if norm, ok := normalizeFastResourceIDBytes(val); ok {
-			if pending[string(norm)] {
-				hits = append(hits, norm)
-			}
-			return true
-		}
-		if !textOnly {
-			if pending[string(val)] {
-				hits = append(hits, val)
-			}
-		}
-		return true
-	}
-	for i < n {
-		rel := bytes.IndexByte(data[i:], '<')
-		if rel < 0 {
-			return false
-		}
-		if textStart >= 0 {
-			if !checkHit(data[textStart:i+rel], true) {
-				return false
-			}
-			textStart = -1
-		}
-		i += rel
-		if i+1 >= n {
-			return false
-		}
-		next := data[i+1]
-		if next == '!' || next == '?' {
-			return false
-		}
-		if next == '/' {
-			i += 2
-			nameStart := i
-			for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' {
-				if data[i] == '<' || data[i] == '/' {
-					return false
-				}
-				i++
-			}
-			closeName := data[nameStart:i]
-			for i < n && isFastXMLSpace(data[i]) {
-				i++
-			}
-			if i >= n || data[i] != '>' || depth == 0 || !bytes.Equal(nameStack[depth-1], closeName) {
-				return false
-			}
-			depth--
-			nsLen = nsMarks[depth]
-			i++
-			if depth == 0 {
-				for i < n && isFastXMLSpace(data[i]) {
-					i++
-				}
-				if i != n {
-					return false
-				}
-				for _, hit := range hits {
-					if pending[string(hit)] {
-						key := string(hit)
-						delete(pending, key)
-						*consumed = append(*consumed, key)
-					}
-				}
-				return true
-			}
-			continue
-		}
-		if depth >= len(nameStack) {
-			return false
-		}
-		if depth > 0 && textRefStack[depth-1] {
-			return false
-		}
-		i++
-		nameStart := i
-		for i < n && !isFastXMLSpace(data[i]) && data[i] != '>' && data[i] != '/' {
-			ch := data[i]
-			if ch == '<' || ch == '=' || ch == '"' || ch == '\'' {
-				return false
-			}
-			i++
-		}
-		fullName := data[nameStart:i]
-		if len(fullName) == 0 {
-			return false
-		}
-		savedNS := nsLen
-		refCount := 0
-		selfClosing := false
-		for {
-			hadSpace := false
-			for i < n && isFastXMLSpace(data[i]) {
-				hadSpace = true
-				i++
-			}
-			if i >= n {
-				return false
-			}
-			if data[i] == '>' {
-				i++
-				break
-			}
-			if data[i] == '/' {
-				if i+1 >= n || data[i+1] != '>' {
-					return false
-				}
-				selfClosing = true
-				i += 2
-				break
-			}
-			if !hadSpace {
-				return false
-			}
-			attrStart := i
-			for i < n && !isFastXMLSpace(data[i]) && data[i] != '=' {
-				ch := data[i]
-				if ch == '<' || ch == '>' || ch == '/' || ch == '"' || ch == '\'' {
-					return false
-				}
-				i++
-			}
-			attrName := data[attrStart:i]
-			if len(attrName) == 0 {
-				return false
-			}
-			for i < n && isFastXMLSpace(data[i]) {
-				i++
-			}
-			if i >= n || data[i] != '=' {
-				return false
-			}
-			i++
-			for i < n && isFastXMLSpace(data[i]) {
-				i++
-			}
-			if i >= n || (data[i] != '"' && data[i] != '\'') {
-				return false
-			}
-			quote := data[i]
-			i++
-			valEnd := bytes.IndexByte(data[i:], quote)
-			if valEnd < 0 {
-				return false
-			}
-			val := data[i : i+valEnd]
-			if bytes.IndexByte(val, '<') >= 0 {
-				return false
-			}
-			i += valEnd + 1
-			if string(attrName) == "xmlns" {
-				if bytes.IndexByte(val, '&') >= 0 || nsLen >= len(nsBuf) {
-					return false
-				}
-				nsBuf[nsLen] = fastAnnotXMLNSBinding{prefix: nil, isOFD: isFastOFDNamespaceBytes(val)}
-				nsLen++
-				continue
-			}
-			if len(attrName) > 6 && string(attrName[:6]) == "xmlns:" {
-				if bytes.IndexByte(val, '&') >= 0 || nsLen >= len(nsBuf) {
-					return false
-				}
-				nsBuf[nsLen] = fastAnnotXMLNSBinding{prefix: attrName[6:], isOFD: isFastOFDNamespaceBytes(val)}
-				nsLen++
-				continue
-			}
-			if bytes.IndexByte(attrName, ':') < 0 && editorObjectReferenceBytes(attrName) {
-				if refCount >= len(refAttrVals) {
-					return false
-				}
-				refAttrVals[refCount] = val
-				refCount++
-			}
-		}
-		isOFD, ok := resolveFastOFDElementNS(fullName, nsBuf[:nsLen])
-		if !ok {
-			return false
-		}
-		if isOFD {
-			for r := range refCount {
-				if !checkHit(refAttrVals[r], false) {
-					return false
-				}
-			}
-		}
-		if !selfClosing {
-			local := fullName
-			if colon := bytes.IndexByte(fullName, ':'); colon >= 0 {
-				local = fullName[colon+1:]
-			}
-			wantText := isOFD && (string(local) == "Thumbnail" || string(local) == "Substitution")
-			nameStack[depth] = fullName
-			nsMarks[depth] = savedNS
-			textRefStack[depth] = wantText
-			depth++
-			if wantText {
-				textStart = i
-			}
-		} else {
-			nsLen = savedNS
-			if depth == 0 {
-				for i < n && isFastXMLSpace(data[i]) {
-					i++
-				}
-				if i != n {
-					return false
-				}
-				for _, hit := range hits {
-					if pending[string(hit)] {
-						key := string(hit)
-						delete(pending, key)
-						*consumed = append(*consumed, key)
-					}
-				}
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // addAuxiliaryStructureXMLBatch 批量提交无图元引用的自产PDF辅助标引XML，消除逐条O(N^2)索引重写与文件命名扫描

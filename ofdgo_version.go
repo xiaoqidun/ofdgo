@@ -104,58 +104,223 @@ type versionEditGraph struct {
 	used  map[string]bool
 }
 
-// lookupScope 查询已缓存的只读版本签章归属作用域
-// 入参: key 作用域缓存键
-// 返回: *versionSignatureScope 命中作用域, bool 是否命中
-func (s *versionScopeStore) lookupScope(key versionScopeCacheKey) (*versionSignatureScope, bool) {
-	if s == nil {
-		return nil, false
+// parseDocumentVersionFast 使用池化无反射fastXMLScanner解析版本描述XML，遇到冷门语法时返回false回退标准解码器
+// 入参: ctx 取消Context, id 期望版本标识, location 版本描述包内路径, data 原始XML字节
+// 返回: DocumentVersionInfo 版本信息, bool 是否由快速扫描器处理完毕, error 结构、校验或取消错误
+func parseDocumentVersionFast(ctx context.Context, id, location string, data []byte) (DocumentVersionInfo, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return DocumentVersionInfo{}, false, err
 	}
-	s.mu.RLock()
-	v, ok := s.scopes[key]
-	s.mu.RUnlock()
-	return v, ok
+	if len(data) < 12 {
+		return DocumentVersionInfo{}, false, nil
+	}
+	pos := 0
+	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return DocumentVersionInfo{}, false, nil
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	defer func() {
+		resetHeaderFastScanner(s)
+		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+			fastXMLScannerPool.Put(s)
+		}
+	}()
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
+	s.steps = 0
+	s.failed = false
+	s.err = nil
+	fail := func() (DocumentVersionInfo, bool, error) {
+		if s.err != nil {
+			return DocumentVersionInfo{}, false, s.err
+		}
+		if err := ctx.Err(); err != nil {
+			return DocumentVersionInfo{}, false, err
+		}
+		return DocumentVersionInfo{}, false, nil
+	}
+	rootTag, ok := s.nextStartTag()
+	if !ok {
+		return fail()
+	}
+	if string(rootTag.local) != "DocVersion" {
+		return DocumentVersionInfo{}, true, fmt.Errorf("invalid version descriptor %s", location)
+	}
+	var rootID, ver, name, creationDate string
+	for _, a := range rootTag.attrs {
+		val, decOK := s.decodeAttr(a.val)
+		if !decOK {
+			return fail()
+		}
+		switch string(a.local) {
+		case "ID":
+			rootID = val
+		case "Version":
+			ver = val
+		case "Name":
+			name = val
+		case "CreationDate":
+			creationDate = val
+		}
+	}
+	if strings.TrimSpace(rootID) != id {
+		return DocumentVersionInfo{}, true, fmt.Errorf("invalid version descriptor %s", location)
+	}
+	info := DocumentVersionInfo{ID: id, Location: location, Version: ver, Name: name, CreationDate: creationDate}
+	var files, entry bool
+	ids := map[string]bool{id: true}
+	if !rootTag.selfEnd {
+		for {
+			child, hasChild := s.nextChildOrEnd(rootTag.fullName)
+			if s.failed {
+				return fail()
+			}
+			if !hasChild {
+				break
+			}
+			isOFD := child.space == "" || classifyOFDNamespace(child.space) != ofdXMLUnknown
+			switch {
+			case isOFD && string(child.local) == "FileList":
+				if files {
+					return DocumentVersionInfo{}, true, fmt.Errorf("duplicate version FileList in %s", location)
+				}
+				files = true
+				if !child.selfEnd {
+					for {
+						fc, hasFC := s.nextChildOrEnd(child.fullName)
+						if s.failed {
+							return fail()
+						}
+						if !hasFC {
+							break
+						}
+						if (fc.space == "" || classifyOFDNamespace(fc.space) != ofdXMLUnknown) && string(fc.local) == "File" {
+							var fileID string
+							for _, a := range fc.attrs {
+								if string(a.local) == "ID" {
+									val, decOK := s.decodeAttr(a.val)
+									if !decOK {
+										return fail()
+									}
+									fileID = strings.TrimSpace(val)
+									break
+								}
+							}
+							if !ofdXMLIDValid(fileID) || ids[fileID] {
+								return DocumentVersionInfo{}, true, fmt.Errorf("invalid or duplicate version file ID %q", fileID)
+							}
+							ids[fileID] = true
+							var val string
+							if !fc.selfEnd {
+								var txtOK bool
+								val, txtOK = s.readCharData(fc)
+								if !txtOK {
+									return fail()
+								}
+							}
+							locName, locErr := versionFileLocation(location, val)
+							if locErr != nil {
+								return DocumentVersionInfo{}, true, locErr
+							}
+							info.Files = append(info.Files, VersionFile{ID: fileID, Location: locName})
+						} else if !fc.selfEnd && !s.skipElement(fc) {
+							return fail()
+						}
+						s.popNS(fc.nsMark)
+					}
+				}
+			case isOFD && string(child.local) == "DocRoot":
+				if entry {
+					return DocumentVersionInfo{}, true, fmt.Errorf("duplicate version DocRoot in %s", location)
+				}
+				var val string
+				if !child.selfEnd {
+					var txtOK bool
+					val, txtOK = s.readCharData(child)
+					if !txtOK {
+						return fail()
+					}
+				}
+				docRoot, locErr := versionFileLocation(location, val)
+				if locErr != nil {
+					return DocumentVersionInfo{}, true, locErr
+				}
+				info.DocRoot = docRoot
+				entry = true
+			default:
+				if !child.selfEnd && !s.skipElement(child) {
+					return fail()
+				}
+			}
+			s.popNS(child.nsMark)
+		}
+	}
+	s.popNS(rootTag.nsMark)
+	if !s.skipTrailingMisc() || s.pos != len(s.data) {
+		return fail()
+	}
+	if !files || !entry {
+		return DocumentVersionInfo{}, true, fmt.Errorf("missing version FileList or DocRoot in %s", location)
+	}
+	for _, file := range info.Files {
+		if err := ctx.Err(); err != nil {
+			return DocumentVersionInfo{}, true, err
+		}
+		if file.Location == info.DocRoot {
+			return info, true, nil
+		}
+	}
+	return DocumentVersionInfo{}, true, fmt.Errorf("version DocRoot absent from FileList: %s", info.DocRoot)
 }
 
-// storeScope 写入只读版本签章归属作用域缓存
-// 入参: key 作用域缓存键, scope 已构造的只读作用域
-func (s *versionScopeStore) storeScope(key versionScopeCacheKey, scope *versionSignatureScope) {
-	if s == nil || scope == nil {
-		return
+// probeRootElementFast 使用池化无反射fastXMLScanner从前导字节快速探测XML根元素名称
+// 入参: ctx 取消Context, data 前导UTF-8字节
+// 返回: xml.Name 根元素名, bool 是否完成快速探测, error 取消错误
+func probeRootElementFast(ctx context.Context, data []byte) (xml.Name, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return xml.Name{}, false, err
 	}
-	s.mu.Lock()
-	if s.scopes == nil {
-		s.scopes = make(map[versionScopeCacheKey]*versionSignatureScope, 8)
+	if len(data) < 3 {
+		return xml.Name{}, false, nil
 	}
-	s.scopes[key] = scope
-	s.mu.Unlock()
-}
-
-// lookupPages 查询指定版本文档根路径已解析的页面ID集合
-// 入参: docRoot 规范化文档根路径
-// 返回: map[string]bool 页面ID集合, bool 是否命中
-func (s *versionScopeStore) lookupPages(docRoot string) (map[string]bool, bool) {
-	if s == nil || docRoot == "" {
-		return nil, false
+	pos := 0
+	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return xml.Name{}, false, nil
 	}
-	s.mu.RLock()
-	v, ok := s.pagesByDocRoot[docRoot]
-	s.mu.RUnlock()
-	return v, ok
-}
-
-// storePages 写入指定版本文档根路径的只读页面ID集合缓存
-// 入参: docRoot 规范化文档根路径, pages 页面ID集合
-func (s *versionScopeStore) storePages(docRoot string, pages map[string]bool) {
-	if s == nil || docRoot == "" || pages == nil {
-		return
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	defer func() {
+		resetHeaderFastScanner(s)
+		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+			fastXMLScannerPool.Put(s)
+		}
+	}()
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
+	s.steps = 0
+	s.failed = false
+	s.err = nil
+	tag, ok := s.nextStartTag()
+	if !ok {
+		if s.err != nil {
+			return xml.Name{}, false, s.err
+		}
+		return xml.Name{}, false, ctx.Err()
 	}
-	s.mu.Lock()
-	if s.pagesByDocRoot == nil {
-		s.pagesByDocRoot = make(map[string]map[string]bool, 4)
-	}
-	s.pagesByDocRoot[docRoot] = pages
-	s.mu.Unlock()
+	return xml.Name{Space: tag.space, Local: string(tag.local)}, true, nil
 }
 
 // parseVersionEntries 校验一个文档的版本列表，复用已解析的主入口节点
@@ -223,6 +388,127 @@ func versionFileLocation(owner, value string) (string, error) {
 	return name, nil
 }
 
+// versionScopeSigLocsKey 将签名列表全部BaseLoc无碰撞编码为缓存键字段
+// 入参: list 签名列表条目
+// 返回: string 唯一编码键
+func versionScopeSigLocsKey(list []Signature) string {
+	switch len(list) {
+	case 0:
+		return ""
+	case 1:
+		return list[0].BaseLoc
+	}
+	total := 0
+	for _, item := range list {
+		total += len(item.BaseLoc) + 6
+	}
+	var b strings.Builder
+	b.Grow(total)
+	var numBuf [20]byte
+	for _, item := range list {
+		b.Write(strconv.AppendInt(numBuf[:0], int64(len(item.BaseLoc)), 10))
+		b.WriteByte(':')
+		b.WriteString(item.BaseLoc)
+		b.WriteByte('|')
+	}
+	return b.String()
+}
+
+// pruneExtractedSignatureList 移除提取版本签名列表中指向缺失文件的悬空签名条目
+// 入参: ctx 取消Context, loc 签名列表包内路径, raw 原签名列表XML, files 提取版本包含的文件集合
+// 返回: []byte 清理后的XML, error 解析或取消错误
+func pruneExtractedSignatureList(ctx context.Context, loc string, raw []byte, files map[string]bool) ([]byte, error) {
+	root, err := parseEditorXMLContext(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	var patches []editorXMLPatch
+	for _, node := range root.children {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !node.matchesOFD("Signature") {
+			continue
+		}
+		sigPath := cleanPackagePath(signatureRefPath(loc, node.attr("BaseLoc")))
+		if !validPackagePath(sigPath) || !files[sigPath] {
+			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+		}
+	}
+	if len(patches) == 0 {
+		return raw, nil
+	}
+	return editorPatchXML(raw, patches), nil
+}
+
+// versionEditLinkRelative 判断结构文件内的引用原文是否为相对路径
+// 入参: source 结构文件原文, link 引用项
+// 返回: bool 是否为相对路径
+func versionEditLinkRelative(source []byte, link versionEditLink) bool {
+	var value string
+	if link.attribute == "" {
+		value = editorImportText(source, link.node)
+	} else {
+		value = link.node.attr(link.attribute)
+	}
+	trimmed := strings.ReplaceAll(strings.TrimSpace(value), "\\", "/")
+	return trimmed != "" && !strings.HasPrefix(trimmed, "/")
+}
+
+// lookupScope 查询已缓存的只读版本签章归属作用域
+// 入参: key 作用域缓存键
+// 返回: *versionSignatureScope 命中作用域, bool 是否命中
+func (s *versionScopeStore) lookupScope(key versionScopeCacheKey) (*versionSignatureScope, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	v, ok := s.scopes[key]
+	s.mu.RUnlock()
+	return v, ok
+}
+
+// storeScope 写入只读版本签章归属作用域缓存
+// 入参: key 作用域缓存键, scope 已构造的只读作用域
+func (s *versionScopeStore) storeScope(key versionScopeCacheKey, scope *versionSignatureScope) {
+	if s == nil || scope == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.scopes == nil {
+		s.scopes = make(map[versionScopeCacheKey]*versionSignatureScope, 8)
+	}
+	s.scopes[key] = scope
+	s.mu.Unlock()
+}
+
+// lookupPages 查询指定版本文档根路径已解析的页面ID集合
+// 入参: docRoot 规范化文档根路径
+// 返回: map[string]bool 页面ID集合, bool 是否命中
+func (s *versionScopeStore) lookupPages(docRoot string) (map[string]bool, bool) {
+	if s == nil || docRoot == "" {
+		return nil, false
+	}
+	s.mu.RLock()
+	v, ok := s.pagesByDocRoot[docRoot]
+	s.mu.RUnlock()
+	return v, ok
+}
+
+// storePages 写入指定版本文档根路径的只读页面ID集合缓存
+// 入参: docRoot 规范化文档根路径, pages 页面ID集合
+func (s *versionScopeStore) storePages(docRoot string, pages map[string]bool) {
+	if s == nil || docRoot == "" || pages == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.pagesByDocRoot == nil {
+		s.pagesByDocRoot = make(map[string]map[string]bool, 4)
+	}
+	s.pagesByDocRoot[docRoot] = pages
+	s.mu.Unlock()
+}
+
 // DocumentVersionCount 获取当前文档的版本数量，不读取版本描述文件
 // 返回: int 版本数量, error 入口读取或结构错误
 func (r *Reader) DocumentVersionCount() (int, error) {
@@ -269,7 +555,7 @@ func (r *Reader) documentVersionEntries() ([]DocumentVersionInfo, error) {
 	return r.documentVersionEntriesContext(context.Background())
 }
 
-// documentVersionEntriesContext 读取版本入口，在读取和解析过程中检查取消状态
+// documentVersionEntriesContext 读取版本入口，优先直读已解析OFD.DocBody.Versions并在需要时响应取消
 // 入参: ctx 取消上下文
 // 返回: []DocumentVersionInfo 入口属性, error 读取、描述或取消错误
 func (r *Reader) documentVersionEntriesContext(ctx context.Context) ([]DocumentVersionInfo, error) {
@@ -279,6 +565,30 @@ func (r *Reader) documentVersionEntriesContext(ctx context.Context) ([]DocumentV
 	if r.documentIndex < 0 || r.documentIndex >= r.DocumentCount() {
 		return nil, fmt.Errorf("no docbody found")
 	}
+	body := r.ofd.DocBody[r.documentIndex]
+	if !body.versioned {
+		return nil, nil
+	}
+	if body.Versions != nil && len(body.Versions.Version) > 0 {
+		result := make([]DocumentVersionInfo, 0, len(body.Versions.Version))
+		ids := make(map[string]bool, len(body.Versions.Version))
+		for _, v := range body.Versions.Version {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			id := strings.TrimSpace(v.ID)
+			if !ofdXMLIDValid(id) || ids[id] {
+				return nil, fmt.Errorf("invalid or duplicate version ID %q", id)
+			}
+			ids[id] = true
+			location, err := versionFileLocation("OFD.xml", v.BaseLoc)
+			if err != nil {
+				return nil, fmt.Errorf("version %s: %w", id, err)
+			}
+			result = append(result, DocumentVersionInfo{ID: id, Index: v.Index, Current: v.Current, Location: location})
+		}
+		return result, nil
+	}
 	data, err := r.readFileViewContext(ctx, "OFD.xml")
 	if err != nil {
 		return nil, err
@@ -287,26 +597,30 @@ func (r *Reader) documentVersionEntriesContext(ctx context.Context) ([]DocumentV
 	if err != nil {
 		return nil, err
 	}
-	body := root.childAt("DocBody", r.documentIndex)
-	if body == nil {
+	bodyNode := root.childAt("DocBody", r.documentIndex)
+	if bodyNode == nil {
 		return nil, fmt.Errorf("document body not found: %d", r.documentIndex)
 	}
-	return parseVersionEntries(ctx, body)
+	return parseVersionEntries(ctx, bodyNode)
 }
 
-// readDocumentVersionContext 流式读取版本描述，按描述文件位置解析清单和文档入口
+// readDocumentVersionContext 读取版本描述，优先通过池化缓冲与fastXMLScanner零反射解析，异常语法回退标准解码器
 // 入参: ctx 取消上下文, id 入口中的版本标识, location 描述文件路径
 // 返回: DocumentVersionInfo 版本信息, error 读取、描述或取消错误
 func (r *Reader) readDocumentVersionContext(ctx context.Context, id, location string) (DocumentVersionInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return DocumentVersionInfo{}, err
 	}
-	input, err := r.openFile(location)
+	raw, release, err := r.readFileViewPooledContext(ctx, location)
 	if err != nil {
 		return DocumentVersionInfo{}, err
 	}
-	defer input.Close()
-	decoder := xml.NewDecoder(imageInput{ReadCloser: input, ctx: ctx})
+	if info, ok, fastErr := parseDocumentVersionFast(ctx, id, location, raw); ok || fastErr != nil {
+		release()
+		return info, fastErr
+	}
+	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(raw)), ctx: ctx})
+	defer release()
 	var info DocumentVersionInfo
 	var root, parent *editorXML
 	var files, entry bool
@@ -699,6 +1013,11 @@ func (r *Reader) probeRootElementContext(ctx context.Context, name string) (xml.
 	var src io.Reader
 	var closer io.Closer
 	if data, ok := r.files[clean]; ok {
+		if name, fastOK, fastErr := probeRootElementFast(ctx, data[:min(len(data), 4096)]); fastErr != nil {
+			return xml.Name{}, false, fastErr
+		} else if fastOK {
+			return name, true, nil
+		}
 		src = bytes.NewReader(data)
 	} else {
 		rc, err := r.openFile(clean)
@@ -708,7 +1027,23 @@ func (r *Reader) probeRootElementContext(ctx context.Context, name string) (xml.
 			}
 			return xml.Name{}, false, nil
 		}
-		src, closer = imageInput{ReadCloser: rc, ctx: ctx}, rc
+		var prefix [4096]byte
+		n, rErr := io.ReadFull(imageInput{ReadCloser: rc, ctx: ctx}, prefix[:])
+		if rErr != nil && rErr != io.EOF && rErr != io.ErrUnexpectedEOF {
+			_ = rc.Close()
+			if ctx.Err() != nil {
+				return xml.Name{}, false, ctx.Err()
+			}
+			return xml.Name{}, false, nil
+		}
+		if name, fastOK, fastErr := probeRootElementFast(ctx, prefix[:n]); fastErr != nil {
+			_ = rc.Close()
+			return xml.Name{}, false, fastErr
+		} else if fastOK {
+			_ = rc.Close()
+			return name, true, nil
+		}
+		src, closer = io.MultiReader(bytes.NewReader(prefix[:n]), imageInput{ReadCloser: rc, ctx: ctx}), rc
 	}
 	if closer != nil {
 		defer closer.Close()
@@ -798,32 +1133,6 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 		}
 	}
 	return best.path
-}
-
-// versionScopeSigLocsKey 将签名列表全部BaseLoc无碰撞编码为缓存键字段
-// 入参: list 签名列表条目
-// 返回: string 唯一编码键
-func versionScopeSigLocsKey(list []Signature) string {
-	switch len(list) {
-	case 0:
-		return ""
-	case 1:
-		return list[0].BaseLoc
-	}
-	total := 0
-	for _, item := range list {
-		total += len(item.BaseLoc) + 6
-	}
-	var b strings.Builder
-	b.Grow(total)
-	var numBuf [20]byte
-	for _, item := range list {
-		b.Write(strconv.AppendInt(numBuf[:0], int64(len(item.BaseLoc)), 10))
-		b.WriteByte(':')
-		b.WriteString(item.BaseLoc)
-		b.WriteByte('|')
-	}
-	return b.String()
 }
 
 // buildVersionSignatureScope 构建当前版本的签章归属判定上下文
@@ -1327,33 +1636,6 @@ func (r *Reader) inspectExtractedSignatureList(ctx context.Context, loc string, 
 	return matchRefs, danglingRefs, raw, true, ctx.Err()
 }
 
-// pruneExtractedSignatureList 移除提取版本签名列表中指向缺失文件的悬空签名条目
-// 入参: ctx 取消上下文, loc 签名列表包内路径, raw 原签名列表XML, files 提取版本包含的文件集合
-// 返回: []byte 清理后的XML, error 解析或取消错误
-func pruneExtractedSignatureList(ctx context.Context, loc string, raw []byte, files map[string]bool) ([]byte, error) {
-	root, err := parseEditorXMLContext(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	var patches []editorXMLPatch
-	for _, node := range root.children {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if !node.matchesOFD("Signature") {
-			continue
-		}
-		sigPath := cleanPackagePath(signatureRefPath(loc, node.attr("BaseLoc")))
-		if !validPackagePath(sigPath) || !files[sigPath] {
-			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
-		}
-	}
-	if len(patches) == 0 {
-		return raw, nil
-	}
-	return editorPatchXML(raw, patches), nil
-}
-
 // extractedVersionSignaturesPath 从版本文件清单中查找合法且引用本版本签名的签名列表路径
 // 入参: ctx 取消上下文, version 版本描述, files 版本包含的文件, preferredDir 优先匹配的目录路径
 // 返回: string 命中的签名列表包内路径, error 取消错误
@@ -1399,98 +1681,6 @@ func (r *Reader) extractedVersionSignaturesPath(ctx context.Context, version Doc
 		}
 	}
 	return best.path, ctx.Err()
-}
-
-// versionEditLinkRelative 判断结构文件内的引用原文是否为相对路径
-// 入参: source 结构文件原文, link 引用项
-// 返回: bool 是否为相对路径
-func versionEditLinkRelative(source []byte, link versionEditLink) bool {
-	var value string
-	if link.attribute == "" {
-		value = editorImportText(source, link.node)
-	} else {
-		value = link.node.attr(link.attribute)
-	}
-	trimmed := strings.ReplaceAll(strings.TrimSpace(value), "\\", "/")
-	return trimmed != "" && !strings.HasPrefix(trimmed, "/")
-}
-
-// rewrite 按需读取并更新已隔离或跨目录迁移文件的引用，保留其余XML结构
-// 入参: ctx 取消上下文, paths 路径映射表
-// 返回: []byte 重写后的数据, error 读取、解析或取消错误
-func (file *versionEditFile) rewrite(ctx context.Context, paths map[string]string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	dirChanged := paths[file.name] != "" && path.Dir(paths[file.name]) != path.Dir(file.name)
-	needed := dirChanged && len(file.links) != 0
-	if !needed {
-		for _, link := range file.links {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if paths[link.target] != "" {
-				needed = true
-				break
-			}
-		}
-	}
-	if !needed {
-		return file.data, nil
-	}
-	source := file.data
-	if source == nil {
-		var err error
-		source, err = file.reader.readFileViewContext(ctx, file.name)
-		if err != nil {
-			return nil, err
-		}
-	}
-	var patches []editorXMLPatch
-	headers := make(map[*editorXML][]versionEditLink)
-	for _, link := range file.links {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		mapped := paths[link.target]
-		if mapped == "" {
-			if !dirChanged || !versionEditLinkRelative(source, link) {
-				continue
-			}
-			mapped = link.target
-		}
-		if link.attribute == "" {
-			patches = append(patches, editorXMLContent(source, link.node, editorFontXMLText("/"+mapped)))
-		} else {
-			headers[link.node] = append(headers[link.node], versionEditLink{node: link.node, attribute: link.attribute, target: mapped})
-		}
-	}
-	for node, links := range headers {
-		data := source[node.start:node.end]
-		for _, link := range links {
-			root, err := parseEditorXMLContext(ctx, data)
-			if err != nil {
-				return nil, err
-			}
-			data, err = editorXMLAttribute(data, root, link.attribute, "/"+link.target)
-			if err != nil {
-				return nil, err
-			}
-		}
-		root, err := parseEditorXMLContext(ctx, data)
-		if err != nil {
-			return nil, err
-		}
-		if node.open == node.end {
-			patches = append(patches, editorXMLPatch{node.start, node.end, data})
-		} else {
-			patches = append(patches, editorXMLPatch{node.start, node.open, data[:root.open]})
-		}
-	}
-	if len(patches) == 0 {
-		return file.data, nil
-	}
-	return editorPatchXML(source, patches), ctx.Err()
 }
 
 // versionFileDependencies 流式汇总版本入口的标准文件引用，不保留页面节点或读取二进制资源
@@ -2299,4 +2489,82 @@ func (r *Reader) versionManifest(ctx context.Context, parts map[string][]byte, p
 	}
 	parts[name] = updated
 	return nil
+}
+
+// rewrite 按需读取并更新已隔离或跨目录迁移文件的引用，保留其余XML结构
+// 入参: ctx 取消Context, paths 路径映射表
+// 返回: []byte 重写后的数据, error 读取、解析或取消错误
+func (file *versionEditFile) rewrite(ctx context.Context, paths map[string]string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dirChanged := paths[file.name] != "" && path.Dir(paths[file.name]) != path.Dir(file.name)
+	needed := dirChanged && len(file.links) != 0
+	if !needed {
+		for _, link := range file.links {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if paths[link.target] != "" {
+				needed = true
+				break
+			}
+		}
+	}
+	if !needed {
+		return file.data, nil
+	}
+	source := file.data
+	if source == nil {
+		var err error
+		source, err = file.reader.readFileViewContext(ctx, file.name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var patches []editorXMLPatch
+	headers := make(map[*editorXML][]versionEditLink)
+	for _, link := range file.links {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		mapped := paths[link.target]
+		if mapped == "" {
+			if !dirChanged || !versionEditLinkRelative(source, link) {
+				continue
+			}
+			mapped = link.target
+		}
+		if link.attribute == "" {
+			patches = append(patches, editorXMLContent(source, link.node, editorFontXMLText("/"+mapped)))
+		} else {
+			headers[link.node] = append(headers[link.node], versionEditLink{node: link.node, attribute: link.attribute, target: mapped})
+		}
+	}
+	for node, links := range headers {
+		data := source[node.start:node.end]
+		for _, link := range links {
+			root, err := parseEditorXMLContext(ctx, data)
+			if err != nil {
+				return nil, err
+			}
+			data, err = editorXMLAttribute(data, root, link.attribute, "/"+link.target)
+			if err != nil {
+				return nil, err
+			}
+		}
+		root, err := parseEditorXMLContext(ctx, data)
+		if err != nil {
+			return nil, err
+		}
+		if node.open == node.end {
+			patches = append(patches, editorXMLPatch{node.start, node.end, data})
+		} else {
+			patches = append(patches, editorXMLPatch{node.start, node.open, data[:root.open]})
+		}
+	}
+	if len(patches) == 0 {
+		return file.data, nil
+	}
+	return editorPatchXML(source, patches), ctx.Err()
 }

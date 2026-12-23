@@ -1483,11 +1483,8 @@ func (r *Reader) retireVersionFiles(ctx context.Context, candidates map[string]b
 			delete(r.files, name)
 		}
 		if r.fastZip != nil && r.zip == nil {
-			if err := r.materializeStdZip(ctx, true); err != nil {
-				return err
-			}
-		}
-		if r.zip != nil {
+			r.markPackageFilesDeleted(candidates)
+		} else if r.zip != nil {
 			pruneReaderZip(r, func(file *zip.File) bool {
 				return !candidates[cleanPackagePath(file.Name)]
 			})

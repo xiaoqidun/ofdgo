@@ -575,6 +575,102 @@ function createIsolatedThumbNode(svg) {
 	return host;
 }
 
+function reuseFloat64(existing, length, exclude = null) {
+	if (existing instanceof Float64Array && existing.length === length && existing !== exclude) return existing;
+	return new Float64Array(length);
+}
+
+function extractSVGDirectChildren(markup, start, end) {
+	const defs = [];
+	const body = [];
+	let i = start;
+	let depth = 0;
+	let chunkStart = -1;
+	let chunkOpenEnd = -1;
+	let chunkTag = "";
+	while (i < end) {
+		const lt = markup.indexOf("<", i);
+		if (lt < 0 || lt >= end) break;
+		const next = markup.charCodeAt(lt + 1);
+		if (next === 33) {
+			if (markup.startsWith("<!--", lt)) {
+				const commentEnd = markup.indexOf("-->", lt + 4);
+				if (commentEnd < 0 || commentEnd >= end) return null;
+				i = commentEnd + 3;
+				continue;
+			}
+			if (markup.startsWith("<![CDATA[", lt)) {
+				const cdataEnd = markup.indexOf("]]>", lt + 9);
+				if (cdataEnd < 0 || cdataEnd >= end) return null;
+				i = cdataEnd + 3;
+				continue;
+			}
+			return null;
+		}
+		if (next === 63) {
+			const piEnd = markup.indexOf("?>", lt + 2);
+			if (piEnd < 0 || piEnd >= end) return null;
+			i = piEnd + 2;
+			continue;
+		}
+		let gt = lt + 1;
+		let quote = 0;
+		while (gt < end) {
+			const c = markup.charCodeAt(gt);
+			if (quote) {
+				if (c === quote) quote = 0;
+			} else if (c === 34 || c === 39) {
+				quote = c;
+			} else if (c === 62) {
+				break;
+			}
+			gt++;
+		}
+		if (gt >= end) return null;
+		if (next === 47) {
+			depth--;
+			if (depth < 0) return null;
+			if (depth === 0 && chunkStart >= 0) {
+				const rawChunk = markup.slice(chunkStart, gt + 1);
+				if (SVG_DEF_TAGS.has(chunkTag)) defs.push(rawChunk);
+				else body.push({ tag: chunkTag, raw: rawChunk, start: chunkStart, openEnd: chunkOpenEnd, closeStart: lt, selfClosing: false });
+				chunkStart = -1;
+				chunkOpenEnd = -1;
+				chunkTag = "";
+			}
+		} else {
+			let selfClosing = false;
+			let back = gt - 1;
+			while (back > lt && markup.charCodeAt(back) <= 32) back--;
+			if (markup.charCodeAt(back) === 47) selfClosing = true;
+			if (depth === 0) {
+				let nameEnd = lt + 1;
+				while (nameEnd < gt) {
+					const c = markup.charCodeAt(nameEnd);
+					if (c <= 32 || c === 47) break;
+					nameEnd++;
+				}
+				const tag = markup.slice(lt + 1, nameEnd).toLowerCase();
+				if (selfClosing) {
+					const rawChunk = markup.slice(lt, gt + 1);
+					if (SVG_DEF_TAGS.has(tag)) defs.push(rawChunk);
+					else body.push({ tag, raw: rawChunk, start: lt, openEnd: gt, closeStart: lt, selfClosing: true });
+				} else {
+					chunkStart = lt;
+					chunkOpenEnd = gt;
+					chunkTag = tag;
+					depth = 1;
+				}
+			} else if (!selfClosing) {
+				depth++;
+			}
+		}
+		i = gt + 1;
+	}
+	if (depth !== 0) return null;
+	return { defs, body };
+}
+
 function splitComplexSVGMarkup(markup) {
 	if (!markup || typeof markup !== "string") return null;
 	const openStart = markup.search(/<svg(?=[\s>])/i);
@@ -610,94 +706,28 @@ function splitComplexSVGMarkup(markup) {
 	}
 	if (closeStart <= openEnd) return null;
 	const openTag = markup.slice(openStart, openEnd + 1);
-	const defs = [];
-	const body = [];
-	let i = openEnd + 1;
-	let depth = 0;
-	let chunkStart = -1;
-	let chunkTag = "";
-	while (i < closeStart) {
-		const lt = markup.indexOf("<", i);
-		if (lt < 0 || lt >= closeStart) break;
-		const next = markup.charCodeAt(lt + 1);
-		if (next === 33) {
-			if (markup.startsWith("<!--", lt)) {
-				const end = markup.indexOf("-->", lt + 4);
-				if (end < 0 || end >= closeStart) return null;
-				i = end + 3;
-				continue;
-			}
-			if (markup.startsWith("<![CDATA[", lt)) {
-				const end = markup.indexOf("]]>", lt + 9);
-				if (end < 0 || end >= closeStart) return null;
-				i = end + 3;
-				continue;
-			}
-			return null;
+	const top = extractSVGDirectChildren(markup, openEnd + 1, closeStart);
+	if (!top) return null;
+	const defs = top.defs;
+	let currentBody = top.body;
+	const wrapperOpenTags = [];
+	for (let unwrap = 0; unwrap < 3 && currentBody.length === 1; unwrap++) {
+		const only = currentBody[0];
+		if (only.tag !== "g" || only.selfClosing || only.closeStart <= only.openEnd) break;
+		const inner = extractSVGDirectChildren(markup, only.openEnd + 1, only.closeStart);
+		if (!inner || !inner.body.length) break;
+		wrapperOpenTags.push(markup.slice(only.start, only.openEnd + 1));
+		if (inner.defs.length) {
+			for (let d = 0; d < inner.defs.length; d++) defs.push(inner.defs[d]);
 		}
-		if (next === 63) {
-			const end = markup.indexOf("?>", lt + 2);
-			if (end < 0 || end >= closeStart) return null;
-			i = end + 2;
-			continue;
-		}
-		let gt = lt + 1;
-		quote = 0;
-		while (gt < closeStart) {
-			const c = markup.charCodeAt(gt);
-			if (quote) {
-				if (c === quote) quote = 0;
-			} else if (c === 34 || c === 39) {
-				quote = c;
-			} else if (c === 62) {
-				break;
-			}
-			gt++;
-		}
-		if (gt >= closeStart) return null;
-		if (next === 47) {
-			depth--;
-			if (depth < 0) return null;
-			if (depth === 0 && chunkStart >= 0) {
-				const rawChunk = markup.slice(chunkStart, gt + 1);
-				if (SVG_DEF_TAGS.has(chunkTag)) defs.push(rawChunk);
-				else body.push(rawChunk);
-				chunkStart = -1;
-				chunkTag = "";
-			}
-		} else {
-			let selfClosing = false;
-			let back = gt - 1;
-			while (back > lt && markup.charCodeAt(back) <= 32) back--;
-			if (markup.charCodeAt(back) === 47) selfClosing = true;
-			if (depth === 0) {
-				let nameEnd = lt + 1;
-				while (nameEnd < gt) {
-					const c = markup.charCodeAt(nameEnd);
-					if (c <= 32 || c === 47) break;
-					nameEnd++;
-				}
-				const tag = markup.slice(lt + 1, nameEnd).toLowerCase();
-				if (selfClosing) {
-					const rawChunk = markup.slice(lt, gt + 1);
-					if (SVG_DEF_TAGS.has(tag)) defs.push(rawChunk);
-					else body.push(rawChunk);
-				} else {
-					chunkStart = lt;
-					chunkTag = tag;
-					depth = 1;
-				}
-			} else if (!selfClosing) {
-				depth++;
-			}
-		}
-		i = gt + 1;
+		currentBody = inner.body;
 	}
-	if (depth !== 0 || body.length < 2) return null;
+	if (currentBody.length < 2) return null;
+	const rawBody = currentBody.map(item => item.raw);
 	let firstNodes = 0;
 	let splitIdx = 0;
-	for (let idx = 0; idx < body.length; idx++) {
-		const est = estimateSVGNodes(body[idx]);
+	for (let idx = 0; idx < rawBody.length; idx++) {
+		const est = estimateSVGNodes(rawBody[idx]);
 		if (splitIdx === 0 || firstNodes + est <= CHUNKED_SVG_BATCH_NODES) {
 			firstNodes += est;
 			splitIdx = idx + 1;
@@ -705,9 +735,10 @@ function splitComplexSVGMarkup(markup) {
 			break;
 		}
 	}
-	if (splitIdx >= body.length) return null;
-	const firstMarkup = `${openTag}${defs.join("")}${body.slice(0, splitIdx).join("")}</svg>`;
-	return { firstMarkup, restChunks: body.slice(splitIdx) };
+	if (splitIdx >= rawBody.length) return null;
+	const wrapperClose = wrapperOpenTags.length ? "</g>".repeat(wrapperOpenTags.length) : "";
+	const firstMarkup = `${openTag}${defs.join("")}${wrapperOpenTags.join("")}${rawBody.slice(0, splitIdx).join("")}${wrapperClose}</svg>`;
+	return { firstMarkup, restChunks: rawBody.slice(splitIdx), wrapperDepth: wrapperOpenTags.length };
 }
 
 function getDocOverrideMap(doc) {
@@ -1216,6 +1247,10 @@ export function resolveDefaultView({ viewportWidth = window.innerWidth, pageCoun
 
 export function createPageView(context) {
 	let scrollbarMeasurement = null;
+	let scrollbarDirty = true;
+	const markScrollbarDirty = () => { scrollbarDirty = true; };
+	window.addEventListener("resize", markScrollbarDirty, { passive: true });
+	window.visualViewport?.addEventListener("resize", markScrollbarDirty, { passive: true });
 	let heightFitWidthLimit = 0;
 	let appliedHeightFitWidthLimit = 0;
 	let widthFitTarget = 0;
@@ -1577,6 +1612,15 @@ export function createPageView(context) {
 		template.content.replaceChildren();
 		svg.append(frag);
 	};
+	const resolveChunkTarget = (svg, wrapperDepth = 0) => {
+		let target = svg;
+		for (let d = 0; d < wrapperDepth; d++) {
+			const last = target?.lastElementChild;
+			if (!last || (last.localName || last.tagName || "").toLowerCase() !== "g") return svg;
+			target = last;
+		}
+		return target;
+	};
 	const flushChunkedSVGMount = (state, index = null) => {
 		const rt = state ? stateRuntime.get(state) : null;
 		if (!rt?.svgMountTasks?.size) return;
@@ -1587,18 +1631,19 @@ export function createPageView(context) {
 			}
 			rt.svgMountTasks.delete(idx);
 			if (task.openSeq !== state.openSeq || task.loadSeq !== state.pageLoadSeq || !task.svg.isConnected || task.surface._page !== task.page) return;
+			const target = task.target?.isConnected ? task.target : task.svg;
 			if (task.isMarkup) {
 				if (task.cursor < task.queue.length) {
 					const rest = task.queue.slice(task.cursor).join("");
 					task.cursor = task.queue.length;
-					if (rest) appendSVGMarkupBatch(task.svg, rest);
+					if (rest) appendSVGMarkupBatch(target, rest);
 				}
 				return;
 			}
 			if (task.cursor < task.queue.length) {
 				const frag = document.createDocumentFragment();
 				while (task.cursor < task.queue.length) frag.append(task.queue[task.cursor++]);
-				task.svg.append(frag);
+				target.append(frag);
 			}
 		};
 		if (index !== null) {
@@ -1608,11 +1653,12 @@ export function createPageView(context) {
 		}
 		for (const [idx, task] of [...rt.svgMountTasks]) finish(idx, task);
 	};
-	const scheduleChunkedSVGMount = (state, index, svg, shell, surface, page, queue, isMarkup = false) => {
+	const scheduleChunkedSVGMount = (state, index, svg, shell, surface, page, queue, isMarkup = false, wrapperDepth = 0) => {
 		const rt = getRuntimeState(state);
 		cancelChunkedSVGMount(state, index);
 		const openSeq = state.openSeq, loadSeq = state.pageLoadSeq, editing = Boolean(state.editing);
-		const task = { openSeq, loadSeq, editing, svg, shell, surface, page, queue, cursor: 0, frame: 0, isMarkup, step: null };
+		const target = resolveChunkTarget(svg, wrapperDepth);
+		const task = { openSeq, loadSeq, editing, svg, target, shell, surface, page, queue, cursor: 0, frame: 0, isMarkup, step: null };
 		rt.svgMountTasks.set(index, task);
 		const step = () => {
 			task.frame = 0;
@@ -1623,6 +1669,7 @@ export function createPageView(context) {
 			}
 			if (rt.interactionYieldFrames > 0) return;
 			const started = performance.now();
+			const mountTarget = task.target?.isConnected ? task.target : svg;
 			if (task.isMarkup) {
 				let batchNodes = 0;
 				const parts = [];
@@ -1632,7 +1679,7 @@ export function createPageView(context) {
 					batchNodes += estimateSVGNodes(chunk);
 					if (batchNodes >= CHUNKED_SVG_BATCH_NODES || performance.now() - started >= CHUNKED_SVG_FRAME_BUDGET_MS) break;
 				}
-				if (parts.length) appendSVGMarkupBatch(svg, parts.join(""));
+				if (parts.length) appendSVGMarkupBatch(mountTarget, parts.join(""));
 			} else {
 				const frag = document.createDocumentFragment();
 				let batchNodes = 0;
@@ -1642,7 +1689,7 @@ export function createPageView(context) {
 					batchNodes += node.childElementCount + 1;
 					if (batchNodes >= CHUNKED_SVG_BATCH_NODES || performance.now() - started >= CHUNKED_SVG_FRAME_BUDGET_MS) break;
 				}
-				svg.append(frag);
+				mountTarget.append(frag);
 			}
 			if (task.cursor < task.queue.length) {
 				task.frame = requestAnimationFrame(step);
@@ -3372,18 +3419,8 @@ export function createPageView(context) {
 						delete page.images;
 						imagesAdopted = true;
 						const fontTask = pageView.loadSVGFonts(page.fonts || [], task.openSeq, tab, state, task.controller.signal);
-						const highPriorityVisible = !task.preview && !state.editing && (priority <= 2 || task.index === state.pageIndex || rt.inViewportPages.has(task.index) || state.visiblePages.has(task.index));
-						const preParseTask = highPriorityVisible && page.svg && (page.domNodes || (page.domNodes = estimateSVGNodes(page.svg))) <= CHUNKED_SVG_NODE_THRESHOLD
-							? Promise.resolve().then(() => {
-								if (staleTask() || !page.svg) return;
-								try {
-									page._preParsed = { openSeq: task.openSeq, svg: pageView.parseSVG(page.svg, `p${task.openSeq}-${task.index}`, state.svgImages, page) };
-								} catch {}
-							})
-							: null;
 						try {
-							if (preParseTask) await Promise.all([fontTask, preParseTask]);
-							else await fontTask;
+							await fontTask;
 						} finally {
 							for (const font of page.fonts || []) {
 								delete font.data;
@@ -4309,6 +4346,7 @@ export function createPageView(context) {
 			const estNodes = page.domNodes || (page.domNodes = estimateSVGNodes(page.svg));
 			let svg = null;
 			let deferredMarkup = null;
+			let deferredWrapperDepth = 0;
 			if (page._preParsed) {
 				if (!state.editing && !options.upgrade && !options.patch && !syncImages && page._preParsed.openSeq === openSeq && page._preParsed.svg) {
 					svg = page._preParsed.svg;
@@ -4322,6 +4360,7 @@ export function createPageView(context) {
 					if (split) {
 						svg = pageView.parseSVG(split.firstMarkup, `p${openSeq}-${index}`, state.svgImages, page, { prepared: true });
 						deferredMarkup = split.restChunks;
+						deferredWrapperDepth = split.wrapperDepth || 0;
 					}
 				}
 			}
@@ -4489,7 +4528,7 @@ export function createPageView(context) {
 			}
 			surface.replaceChildren(svg);
 			surface._page = page;
-			if (deferredMarkup) scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredMarkup, true);
+			if (deferredMarkup) scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredMarkup, true, deferredWrapperDepth);
 			else if (deferredGroups) scheduleChunkedSVGMount(state, index, svg, shell, surface, page, deferredGroups, false);
 			if (preservedInk) surface.append(preservedInk);
 			if (textLayer instanceof Node && !state.editing && !page.textDeferred) {
@@ -4530,6 +4569,17 @@ export function createPageView(context) {
 			if (page.imageNames?.length) enqueueImageDecode(state, openSeq, page.imageNames);
 		},
 
+		mountDetachedPage(index, page, openSeq = context.state.openSeq) {
+			const state = context.state;
+			if (openSeq !== state.openSeq || state.editing || !page || page.previewOnly) return false;
+			const detached = state.detachedPages.get(index);
+			if (!detached || detached.openSeq !== openSeq || detached.page !== page) return false;
+			const shell = pageView.pageShell(index);
+			if (!shell || shell.classList.contains("rendered")) return false;
+			pageView.mountPageSVG(index, page, openSeq, false);
+			return shell.classList.contains("rendered");
+		},
+
 		mountCachedPages(openSeq, primaryIndex, pairIdx = -1, options = null) {
 			const state = context.state;
 			if (openSeq !== state.openSeq) return;
@@ -4546,33 +4596,37 @@ export function createPageView(context) {
 			const pairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(targetPageIndex) : -1;
 			const viewerRect = context.el.viewerPanel.getBoundingClientRect();
 			const visible = [];
+			const offscreen = [];
 			for (const idx of changedSet) {
-				pageView.cancelPageTasks(idx);
-				state.thumbCache.delete(idx);
 				const shell = pageView.pageShell(idx);
 				const shellBounds = shell?.classList.contains("rendered") ? shell.getBoundingClientRect() : null;
 				const intersectsViewport = Boolean(shellBounds && shellBounds.bottom > viewerRect.top && shellBounds.top < viewerRect.bottom);
 				const inView = Boolean(shell && (idx === targetPageIndex || idx === pairIdx || state.visiblePages.has(idx) || pageView.isPageInViewport(idx) || intersectsViewport));
-				if (inView) {
-					visible.push(idx);
-				} else {
-					state.pageCache.delete(idx);
-					state.detachedPages.delete(idx);
-					context.canvasEditor.detachPage(idx);
-					if (shell) {
-						const surface = shellSurface(shell);
-						if (surface) {
-							context.releaseMediaPlayers(surface);
-							context.clearSurfaceOverlays(surface, false);
-							surface.replaceChildren();
-							surface._page = null;
-							delete surface.dataset.textHash;
-							delete surface.dataset.annotationsHash;
-							delete surface.dataset.linksHash;
-						}
-						delete shell.dataset.textPending;
-						shell.classList.remove("rendered");
+				if (inView) visible.push(idx);
+				else offscreen.push({ idx, shell });
+			}
+			for (const idx of changedSet) {
+				pageView.cancelPageTasks(idx);
+				state.thumbCache.delete(idx);
+			}
+			for (let i = 0; i < offscreen.length; i++) {
+				const { idx, shell } = offscreen[i];
+				state.pageCache.delete(idx);
+				state.detachedPages.delete(idx);
+				context.canvasEditor.detachPage(idx);
+				if (shell) {
+					const surface = shellSurface(shell);
+					if (surface) {
+						context.releaseMediaPlayers(surface);
+						context.clearSurfaceOverlays(surface, false);
+						surface.replaceChildren();
+						surface._page = null;
+						delete surface.dataset.textHash;
+						delete surface.dataset.annotationsHash;
+						delete surface.dataset.linksHash;
 					}
+					delete shell.dataset.textPending;
+					shell.classList.remove("rendered");
 				}
 			}
 			try {
@@ -5621,13 +5675,13 @@ export function createPageView(context) {
 					view.total = Math.max(0, top - gap);
 					view.hostWidth = maxWidth;
 				} else {
-					const offsets = new Float64Array(count + 1);
-					const heights = new Float64Array(count);
-					const widths = new Float64Array(count);
-					const lefts = new Float64Array(count);
-					const rowOffsets = new Float64Array(rowCount + 1);
-					const rowHeights = new Float64Array(rowCount);
-					const rowWidths = new Float64Array(rowCount);
+					const offsets = reuseFloat64(view.offsets, count + 1);
+					const heights = reuseFloat64(view.heights, count);
+					const widths = reuseFloat64(view.widths, count);
+					const lefts = reuseFloat64(view.lefts, count);
+					const rowOffsets = reuseFloat64(view.rowOffsets, rowCount + 1, offsets);
+					const rowHeights = reuseFloat64(view.rowHeights, rowCount, heights);
+					const rowWidths = reuseFloat64(view.rowWidths, rowCount, widths);
 					let top = 0, maxWidth = 1;
 					for (let rowIdx = 0; rowIdx < rowCount; rowIdx++) {
 						const start = rowIdx * 2;
@@ -5761,9 +5815,9 @@ export function createPageView(context) {
 					view.total = Math.max(0, top - gap);
 					view.hostWidth = width;
 				} else {
-					const offsets = new Float64Array(count + 1);
-					const heights = new Float64Array(count);
-					const widths = new Float64Array(count);
+					const offsets = reuseFloat64(view.offsets, count + 1);
+					const heights = reuseFloat64(view.heights, count);
+					const widths = reuseFloat64(view.widths, count);
 					let width = 1, top = 0;
 					for (let index = 0; index < count; index++) {
 						const page = pageView.pageInfo(index);
@@ -5975,11 +6029,12 @@ export function createPageView(context) {
 				context.state.thumbnailObserver.disconnect();
 				context.state.thumbnailObserver = null;
 			}
-			if (context.state.pageSelection.size) {
-				if (!context.state.editing) context.state.pageSelection.clear();
-				else {
-					for (const id of context.state.pageSelection) if (context.pageIndexByID(context.state.doc.pages, id) < 0) context.state.pageSelection.delete(id);
-				}
+			if (!context.state.editing) {
+				context.state.pageSelectionAll = false;
+				context.state.pageSelection.clear();
+				context.state.pageSelectionAnchor = null;
+			} else if (context.state.pageSelection.size) {
+				for (const id of context.state.pageSelection) if (context.pageIndexByID(context.state.doc.pages, id) < 0) context.state.pageSelection.delete(id);
 			}
 			const rt = getRuntimeState(context.state);
 			rt.rebuildThumbNodes = transitionThumbs?.size ? transitionThumbs : null;
@@ -6000,7 +6055,12 @@ export function createPageView(context) {
 			button.type = "button";
 			button.className = "page-list-item";
 			button.dataset.pageIndex = String(page.index);
-			if (context.state.editing) button.setAttribute("data-pressed", String(context.state.pageSelection.has(page.id)));
+			if (context.state.editing) {
+				const selected = typeof context.isPageSelected === "function"
+					? context.isPageSelected(page.id)
+					: (context.state.pageSelectionAll ? !context.state.pageSelection.has(page.id) : context.state.pageSelection.has(page.id));
+				button.setAttribute("data-pressed", String(selected));
+			}
 			button.title = `${context.formatSize(page.width)} x ${context.formatSize(page.height)} mm`;
 			pageView.setPageItemCurrent(button, page.index === context.state.pageIndex);
 			pageView.setPageItemPairCurrent(button, page.index === pageView.pairPageIndex(context.state.pageIndex));
@@ -6108,16 +6168,20 @@ export function createPageView(context) {
 			const doc = context.state.doc;
 			if (!view || !doc) return;
 			const visible = pageView.thumbnailsVisible();
-			pageView.invalidateWindowMetrics(view);
 			const viewportStyle = getComputedStyle(view.viewport);
-			const inset = visible ? pageView.windowInset(view) : Number.parseFloat(viewportStyle.paddingTop) || 0;
+			const hostStyle = getComputedStyle(view.host);
+			const padTop = Number.parseFloat(viewportStyle.paddingTop) || 0;
 			const padBottom = Number.parseFloat(viewportStyle.paddingBottom) || 0;
-			const anchor = visible && view.rowCount > 0 ? pageView.pageWindowAnchor(view) : view.anchor || { index: context.state.pageIndex, offset: -inset };
-			const gap = Number.parseFloat(getComputedStyle(view.host).columnGap) || 0;
+			const gap = Number.parseFloat(hostStyle.columnGap) || 0;
+			const viewportWidth = visible ? view.viewport.clientWidth : 0;
 			const viewportHeight = visible ? view.viewport.clientHeight : 0;
-			const hadScrollbar = visible ? view.viewport.scrollHeight > viewportHeight + 0.5 : false;
+			const scrollHeight = visible ? view.viewport.scrollHeight : 0;
+			const hadScrollbar = visible ? scrollHeight > viewportHeight + 0.5 : false;
+			const inset = visible ? (view.host.offsetTop || padTop) : padTop;
+			const anchor = visible && view.rowCount > 0 ? pageView.pageWindowAnchor(view) : view.anchor || { index: context.state.pageIndex, offset: -inset };
 			const scrollbarW = visible ? pageView.scrollbarWidth() : 0;
 			const initialWidth = pageView.thumbnailHostWidth() || view.width || 180;
+			pageView.invalidateWindowMetrics(view);
 			view.rotation = context.state.rotation;
 			view.layout = context.state.pageLayout;
 			view.nodeStyles.clear();
@@ -6247,12 +6311,12 @@ export function createPageView(context) {
 					view.total = Math.ceil(Math.max(0, top - gap));
 					return;
 				}
-				const offsets = new Float64Array(count + 1);
-				const heights = new Float64Array(count);
-				const rowOffsets = layout > 1 ? new Float64Array(rowCount + 1) : offsets;
-				const rowHeights = layout > 1 ? new Float64Array(rowCount) : heights;
-				const lefts = layout > 1 ? new Float64Array(count) : null;
-				const scales = layout > 1 ? new Float64Array(count) : null;
+				const offsets = reuseFloat64(view.offsets, count + 1);
+				const heights = reuseFloat64(view.heights, count);
+				const rowOffsets = layout > 1 ? reuseFloat64(view.rowOffsets, rowCount + 1, offsets) : offsets;
+				const rowHeights = layout > 1 ? reuseFloat64(view.rowHeights, rowCount, heights) : heights;
+				const lefts = layout > 1 ? reuseFloat64(view.lefts, count) : null;
+				const scales = layout > 1 ? reuseFloat64(view.scales, count) : null;
 				let top = 0;
 				for (let rowIdx = 0; rowIdx < rowCount; rowIdx++) {
 					const start = rowIdx * layout;
@@ -6301,9 +6365,10 @@ export function createPageView(context) {
 				view.total = Math.ceil(Math.max(0, top - gap));
 			};
 			let width = initialWidth;
+			let willHaveScrollbar = hadScrollbar;
 			measure(width);
 			if (visible && scrollbarW > 0 && viewportHeight > 0) {
-				const willHaveScrollbar = view.total + inset + padBottom > viewportHeight + 0.5;
+				willHaveScrollbar = view.total + inset + padBottom > viewportHeight + 0.5;
 				if (willHaveScrollbar !== hadScrollbar) {
 					const predictedWidth = Math.max(1, width + (willHaveScrollbar ? -scrollbarW : scrollbarW));
 					if (Math.abs(predictedWidth - width) >= 1) {
@@ -6313,8 +6378,9 @@ export function createPageView(context) {
 				}
 			}
 			if (width > 0) getRuntimeState(context.state).cachedThumbHostWidth = width;
-			view.host.classList.toggle("grouped-pages", context.state.pageLayout > 1);
 			const extent = Math.min(SCROLL_SEGMENT_SIZE, view.total);
+			const nextViewportWidth = viewportWidth > 0 ? Math.max(1, viewportWidth + (willHaveScrollbar === hadScrollbar ? 0 : (willHaveScrollbar ? -scrollbarW : scrollbarW))) : 0;
+			view.host.classList.toggle("grouped-pages", context.state.pageLayout > 1);
 			view.host.style.height = `${extent}px`;
 			view.hostHeight = extent;
 			pageView.syncVirtualWheel(view);
@@ -6325,8 +6391,19 @@ export function createPageView(context) {
 			const targetRow = rowMetrics(view, pageView.pageRowIndex(view, targetIndex));
 			view.pendingTop = (targetRow ? targetRow.top : 0) + anchor.offset;
 			if (visible) {
-				captureViewportMetrics(view);
-				pageView.syncPageWindow(view, view.pendingTop);
+				if (nextViewportWidth > 0 && viewportHeight > 0) {
+					view.viewportWidth = nextViewportWidth;
+					view.viewportHeight = viewportHeight;
+					view.scrollWidth = nextViewportWidth;
+					view.scrollHeight = Math.max(viewportHeight, extent + inset + padBottom);
+					view.inset = inset;
+					view.padBottom = padBottom;
+					view.metricsValid = true;
+					pageView.syncPageWindow(view, view.pendingTop, { metricsReady: true });
+				} else {
+					captureViewportMetrics(view);
+					pageView.syncPageWindow(view, view.pendingTop);
+				}
 				view.pendingTop = null;
 				pageView.resetScrollTracker(view);
 			}
@@ -6924,11 +7001,30 @@ export function createPageView(context) {
 			}
 			event.preventDefault();
 			pageView.resetRelativeScroll();
-			context.state.pan = { id: event.pointerId, x: event.clientX + context.el.viewerPanel.scrollLeft,
-				y: event.clientY + (context.state.pageWindow ? pageView.pageWindowTop(context.state.pageWindow) : context.el.viewerPanel.scrollTop) };
+			context.state.pan = {
+				id: event.pointerId,
+				x: event.clientX + context.el.viewerPanel.scrollLeft,
+				y: event.clientY + (context.state.pageWindow ? pageView.pageWindowTop(context.state.pageWindow) : context.el.viewerPanel.scrollTop),
+				clientX: event.clientX,
+				clientY: event.clientY,
+				dirty: false,
+				frame: 0,
+			};
 			context.el.viewerPanel.setPointerCapture(event.pointerId);
 			context.el.viewerPanel.classList.add("panning");
 			context.canvasEditor.focus();
+		},
+
+		applyPan(pan) {
+			if (!pan || !pan.dirty) return;
+			pan.dirty = false;
+			context.el.viewerPanel.scrollLeft = pan.x - pan.clientX;
+			if (context.state.pageWindow) {
+				pageView.syncPageWindow(context.state.pageWindow, pan.y - pan.clientY);
+				pageView.schedulePageSync();
+			} else {
+				context.el.viewerPanel.scrollTop = pan.y - pan.clientY;
+			}
 		},
 
 		movePan(event) {
@@ -6936,13 +7032,15 @@ export function createPageView(context) {
 			if (!pan || event.pointerId !== pan.id) {
 				return;
 			}
-			context.el.viewerPanel.scrollLeft = pan.x - event.clientX;
-			if (context.state.pageWindow) {
-				pageView.syncPageWindow(context.state.pageWindow, pan.y - event.clientY);
-				pageView.schedulePageSync();
-			} else {
-				context.el.viewerPanel.scrollTop = pan.y - event.clientY;
-			}
+			pan.clientX = event.clientX;
+			pan.clientY = event.clientY;
+			pan.dirty = true;
+			if (pan.frame) return;
+			pan.frame = requestAnimationFrame(() => {
+				pan.frame = 0;
+				if (context.state.pan !== pan) return;
+				pageView.applyPan(pan);
+			});
 		},
 
 		endPan(event) {
@@ -6950,6 +7048,11 @@ export function createPageView(context) {
 			if (!pan || (event && event.pointerId !== pan.id)) {
 				return;
 			}
+			if (pan.frame) {
+				cancelAnimationFrame(pan.frame);
+				pan.frame = 0;
+			}
+			if (pan.dirty) pageView.applyPan(pan);
 			context.state.pan = null;
 			pageView.resetRelativeScroll();
 			context.el.viewerPanel.classList.remove("panning");
@@ -7515,27 +7618,29 @@ export function createPageView(context) {
 			return block;
 		},
 
-		scrollbarWidth() {
+		refreshScrollbarWidth() {
 			const style = getComputedStyle(context.el.viewerPanel).scrollbarWidth;
 			const key = `${style}:${window.devicePixelRatio || 1}:${window.visualViewport?.scale || 1}`;
+			scrollbarDirty = false;
 			if (scrollbarMeasurement?.key === key) return scrollbarMeasurement.width;
 			const probe = document.createElement("div");
 			const content = document.createElement("div");
 			probe.className = "scrollbar-probe";
-			probe.style.position = "absolute";
-			probe.style.width = "100px";
-			probe.style.height = "100px";
-			probe.style.overflow = "scroll";
-			probe.style.left = "-9999px";
+			probe.style.cssText = "position:absolute;width:100px;height:100px;overflow:scroll;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none;";
 			probe.append(content);
 			document.body.append(probe);
-			const width = Math.max(0, 100 - Number.parseFloat(getComputedStyle(content).width));
+			const width = Math.max(0, 100 - content.offsetWidth);
 			probe.remove();
 			if (!scrollbarMeasurement || scrollbarMeasurement.width !== width) {
 				document.documentElement.style.setProperty("--scrollbar-width", `${width}px`);
 			}
 			scrollbarMeasurement = { key, width };
 			return width;
+		},
+
+		scrollbarWidth() {
+			if (scrollbarMeasurement && !scrollbarDirty) return scrollbarMeasurement.width;
+			return pageView.refreshScrollbarWidth();
 		},
 
 		updateFitSpace() {
@@ -7912,6 +8017,7 @@ export function createPageView(context) {
 		*createTextLayerParts(text) {
 			const layer = document.createElement("div");
 			layer.className = "text-layer";
+			const layerFrag = document.createDocumentFragment();
 			const measure = textMeasure ||= document.createElement("canvas").getContext("2d");
 			measure.font = "100px sans-serif";
 			const countNewlines = (str, from, to) => {
@@ -7927,6 +8033,7 @@ export function createPageView(context) {
 			for (const run of text.runs || []) {
 				const line = document.createElement("span");
 				line.className = "text-run";
+				const lineFrag = document.createDocumentFragment();
 				const str = run.text || "";
 				let hasSurrogate = false;
 				for (let i = 0; i < str.length; i++) {
@@ -7955,7 +8062,7 @@ export function createPageView(context) {
 					const uStart = advanceToRune(item.start);
 					const breakCount = uStart > uEnd ? countNewlines(str, uEnd, uStart) : 0;
 					if (breakCount) {
-						line.append(document.createTextNode("\n".repeat(breakCount)));
+						lineFrag.append(document.createTextNode("\n".repeat(breakCount)));
 					}
 					const uItemEnd = advanceToRune(item.end);
 					const span = document.createElement("span");
@@ -7980,8 +8087,8 @@ export function createPageView(context) {
 					const [a, b, c, d, e, f] = item.matrix;
 					const { w, h } = metrics;
 					const offsetRatio = (h - 100) / (2 * h);
-					span.style.transform = `matrix(${a * MM_TO_PX / w}, ${b * MM_TO_PX / w}, ${c * MM_TO_PX / h}, ${d * MM_TO_PX / h}, ${(e + c * offsetRatio) * MM_TO_PX}, ${(f + d * offsetRatio) * MM_TO_PX})`;
-					line.append(span);
+					span.style.cssText = `transform:matrix(${a * MM_TO_PX / w},${b * MM_TO_PX / w},${c * MM_TO_PX / h},${d * MM_TO_PX / h},${(e + c * offsetRatio) * MM_TO_PX},${(f + d * offsetRatio) * MM_TO_PX})`;
+					lineFrag.append(span);
 					end = item.end;
 					if (++count % 16 === 0 && performance.now() - started >= 4) {
 						yield;
@@ -7991,10 +8098,12 @@ export function createPageView(context) {
 				const tailStart = advanceToRune(end);
 				const tailBreaks = tailStart < str.length ? countNewlines(str, tailStart, str.length) : 0;
 				if (tailBreaks) {
-					line.append(document.createTextNode("\n".repeat(tailBreaks)));
+					lineFrag.append(document.createTextNode("\n".repeat(tailBreaks)));
 				}
-				layer.append(line);
+				line.append(lineFrag);
+				layerFrag.append(line);
 			}
+			layer.append(layerFrag);
 			return layer;
 		},
 

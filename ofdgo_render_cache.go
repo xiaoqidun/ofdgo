@@ -142,6 +142,7 @@ type renderCacheNode[K comparable, V any] struct {
 type renderCache[K comparable, V any] struct {
 	mu          sync.RWMutex
 	runtime     *Runtime
+	budget      *imageCacheBudget
 	limit, used int
 	entries     map[K]*renderCacheEntry[K, V]
 	head        *renderCacheEntry[K, V]
@@ -168,11 +169,35 @@ type renderCacheEntry[K comparable, V any] struct {
 	next       *renderCacheEntry[K, V]
 }
 
+// imageBudgetCacheKey 区分跨渲染器共享的图像缓存联合水位控制器
+type imageBudgetCacheKey struct{}
+
 // imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
 type imageEffectCacheKey struct{}
 
 // gfxSurfaceCacheKey 区分跨渲染器共享的只读光栅图像Surface缓存
 type gfxSurfaceCacheKey struct{}
+
+// imageBudgetMember 为共享图像水位控制器提供单步最冷条目淘汰能力
+type imageBudgetMember interface {
+	evictOneForGroup() bool
+}
+
+// imageCacheBudget 统一协调imageCache、imageEffectCache与gfxSurfaceCache的联合内存水位上限
+type imageCacheBudget struct {
+	limit   int64
+	used    atomic.Int64
+	mu      sync.Mutex
+	members []imageBudgetMember
+	cursor  atomic.Uint32
+}
+
+// gfxSurfaceCall 表示按资源路径去重中的共享Surface并发解码任务
+type gfxSurfaceCall struct {
+	done chan struct{}
+	surf *gfxgo.Surface
+	err  error
+}
 
 // gfxSurfaceCache 管理跨页复用的文档公共与模板图像Surface预算缓存及跨页复现探测
 type gfxSurfaceCache struct {
@@ -180,6 +205,7 @@ type gfxSurfaceCache struct {
 	mu       sync.Mutex
 	seenPath map[string]struct{}
 	byPath   map[string]weak.Pointer[gfxgo.Surface]
+	inflight map[string]*gfxSurfaceCall
 }
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
@@ -314,6 +340,67 @@ func rasterCommandsCost(commands []RasterCommand, limit int) int {
 		cost += part
 	}
 	return cost
+}
+
+// newShardedGlyphOutlineCache 按共享运行时预算创建64分片单位EM空间字形轮廓缓存
+// 入参: runtime 共享运行时策略, baseline 类别基准预算
+// 返回: *shardedGlyphOutlineCache 分片字形轮廓缓存
+func newShardedGlyphOutlineCache(runtime *Runtime, baseline int) *shardedGlyphOutlineCache {
+	limit := baseline
+	if runtime != nil {
+		lim := min(runtime.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+		if baseline > 0 && lim > int64(baseline) {
+			share := int64(baseline)
+			if lim > defaultCacheBytes {
+				scaled := float64(baseline) * (float64(lim) / defaultCacheBytes)
+				share = lim
+				if scaled < float64(lim) {
+					share = int64(scaled)
+				}
+			}
+			lim = min(lim, share)
+		}
+		limit = int(lim)
+	}
+	shardLimit := 0
+	if limit > 0 {
+		shardLimit = max(1, (limit+glyphOutlineShardCount-1)/glyphOutlineShardCount)
+	}
+	cache := &shardedGlyphOutlineCache{
+		runtime:    runtime,
+		limit:      limit,
+		shardLimit: shardLimit,
+	}
+	if runtime != nil {
+		ref := weak.Make(cache)
+		runtime.registerShardedCache(shardedCacheHook{
+			alive: func() bool { return ref.Value() != nil },
+			evict: func(force bool) bool {
+				c := ref.Value()
+				if c == nil {
+					return false
+				}
+				return c.evictOne(force)
+			},
+			clear: func() {
+				if c := ref.Value(); c != nil {
+					c.clear()
+				}
+			},
+		})
+	}
+	return cache
+}
+
+// glyphOutlineShardIndex 将字形轮廓键散列到64个独立分片之一
+// 入参: key 字形轮廓缓存键
+// 返回: uint32 分片下标
+func glyphOutlineShardIndex(key glyphOutlineKey) uint32 {
+	h := uint32(key.glyph)*2654435761 ^ uint32(key.digest[0])<<3 ^ uint32(key.digest[1])<<7
+	if key.bold {
+		h ^= 0x9e3779b9
+	}
+	return (h ^ (h >> 16)) & (glyphOutlineShardCount - 1)
 }
 
 // ConversionPool 返回运行时策略共享的转换调度器
@@ -679,6 +766,9 @@ func (n *renderCacheNode[K, V]) nodeEvict() {
 		return
 	}
 	cache.used -= current.cost
+	if cache.budget != nil {
+		cache.budget.used.Add(-int64(current.cost))
+	}
 	cache.unlinkLocal(current)
 	delete(cache.entries, current.key)
 }
@@ -776,6 +866,9 @@ func (c *renderCache[K, V]) putLocked(key K, value V, cost int) {
 // 返回: *cacheNode 待从全局队列摘除的节点
 func (c *renderCache[K, V]) removeLocal(entry *renderCacheEntry[K, V]) *cacheNode {
 	c.used -= entry.cost
+	if c.budget != nil {
+		c.budget.used.Add(-int64(entry.cost))
+	}
 	c.unlinkLocal(entry)
 	delete(c.entries, entry.key)
 	if entry.node != nil && entry.node.removed.CompareAndSwap(false, true) {
@@ -783,6 +876,66 @@ func (c *renderCache[K, V]) removeLocal(entry *renderCacheEntry[K, V]) *cacheNod
 		return entry.node
 	}
 	return nil
+}
+
+// attachBudget 将缓存幂等绑定到联合图像内存水位控制器
+// 入参: b 联合水位控制器
+func (c *renderCache[K, V]) attachBudget(b *imageCacheBudget) {
+	if c == nil || b == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.budget == b {
+		c.mu.Unlock()
+		return
+	}
+	prev := c.budget
+	used := int64(c.used)
+	c.budget = b
+	if prev != nil && used > 0 {
+		prev.used.Add(-used)
+	}
+	if used > 0 {
+		b.used.Add(used)
+	}
+	c.mu.Unlock()
+	b.register(c)
+}
+
+// delete 精准移除指定键对应的缓存条目并归还本地、联合水位与全局预算计数
+// 入参: key 缓存键
+func (c *renderCache[K, V]) delete(key K) {
+	if c == nil {
+		return
+	}
+	var node *cacheNode
+	c.mu.Lock()
+	if existing := c.entries[key]; existing != nil {
+		node = c.removeLocal(existing)
+	}
+	c.mu.Unlock()
+	if c.runtime != nil && node != nil {
+		c.runtime.detachNodes([]*cacheNode{node})
+	}
+}
+
+// evictOneForGroup 供联合图像水位控制器按Clock顺序淘汰一条最冷本地条目
+// 返回: bool 是否成功淘汰一条条目
+func (c *renderCache[K, V]) evictOneForGroup() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	if c.count == 0 {
+		c.mu.Unlock()
+		return false
+	}
+	node := c.evictLocalVictim()
+	c.mu.Unlock()
+	if c.runtime != nil && node != nil {
+		c.runtime.detachNodes([]*cacheNode{node})
+	}
+	return true
 }
 
 // clear 释放已有缓存条目并归还共享预算，不取消正在加载的任务
@@ -867,6 +1020,10 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	c.pushLocalFront(entry)
 	c.entries[key] = entry
 	c.used += cost
+	budget := c.budget
+	if budget != nil {
+		budget.used.Add(int64(cost))
+	}
 	if r != nil {
 		rcNode := &renderCacheNode[K, V]{
 			cacheNode: cacheNode{cost: int64(cost)},
@@ -879,6 +1036,9 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 		added = &rcNode.cacheNode
 	}
 	c.mu.Unlock()
+	if budget != nil && budget.used.Load() > budget.limit {
+		budget.trim()
+	}
 	if r != nil {
 		if len(detached) != 0 || added != nil {
 			r.mu.Lock()
@@ -1012,21 +1172,77 @@ func (c *gfxSurfaceCache) getByPath(resPath string) (*gfxgo.Surface, bool) {
 	return surf, true
 }
 
-// putByPath 将已进入共享Surface缓存的表面按资源路径建立弱引用索引，不阻止预算淘汰且免除imageCache双份驻留
-// 入参: resPath 规范化图像资源路径, surf 共享只读表面
-func (c *gfxSurfaceCache) putByPath(resPath string, surf *gfxgo.Surface) {
-	if c == nil || resPath == "" || surf == nil {
-		return
+// loadShared 按规范资源路径并发合并同一图像的Surface解码与缓存写入，防止并发不同指针重复占位
+// 入参: ctx 取消Context, resPath 规范化图像资源路径, rawKey 源图像指针键, loader 表面构建回调
+// 返回: *gfxgo.Surface 共享只读表面, error 解码或取消错误
+func (c *gfxSurfaceCache) loadShared(ctx context.Context, resPath string, rawKey image.Image, loader func() (*gfxgo.Surface, int, error)) (*gfxgo.Surface, error) {
+	if c == nil || c.cache == nil {
+		surf, _, err := loader()
+		return surf, err
 	}
-	c.mu.Lock()
-	if c.byPath == nil {
-		c.byPath = make(map[string]weak.Pointer[gfxgo.Surface], 16)
+	if resPath == "" {
+		return c.cache.load(ctx, rawKey, loader)
 	}
-	if len(c.byPath) >= 1024 {
-		clear(c.byPath)
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		c.mu.Lock()
+		if ptr, ok := c.byPath[resPath]; ok {
+			if surf := ptr.Value(); surf != nil {
+				c.mu.Unlock()
+				return surf, nil
+			}
+			delete(c.byPath, resPath)
+		}
+		if call, waiting := c.inflight[resPath]; waiting {
+			c.mu.Unlock()
+			if ctx == nil {
+				<-call.done
+			} else {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if call.err == nil && call.surf != nil {
+				return call.surf, nil
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if call.err != nil && !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
+		}
+		call := &gfxSurfaceCall{done: make(chan struct{})}
+		if c.inflight == nil {
+			c.inflight = make(map[string]*gfxSurfaceCall, 8)
+		}
+		c.inflight[resPath] = call
+		c.mu.Unlock()
+		surf, err := c.cache.load(ctx, rawKey, loader)
+		c.mu.Lock()
+		if err == nil && surf != nil {
+			if c.byPath == nil {
+				c.byPath = make(map[string]weak.Pointer[gfxgo.Surface], 16)
+			}
+			if len(c.byPath) >= 1024 {
+				clear(c.byPath)
+			}
+			c.byPath[resPath] = weak.Make(surf)
+		}
+		call.surf = surf
+		call.err = err
+		delete(c.inflight, resPath)
+		close(call.done)
+		c.mu.Unlock()
+		return surf, err
 	}
-	c.byPath[resPath] = weak.Make(surf)
-	c.mu.Unlock()
 }
 
 // maxItemBytes 返回允许长期驻留跨页Surface缓存的单张图像字节上限
@@ -1077,67 +1293,6 @@ func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
 		}
 	}
 	return false
-}
-
-// newShardedGlyphOutlineCache 按共享运行时预算创建64分片单位EM空间字形轮廓缓存
-// 入参: runtime 共享运行时策略, baseline 类别基准预算
-// 返回: *shardedGlyphOutlineCache 分片字形轮廓缓存
-func newShardedGlyphOutlineCache(runtime *Runtime, baseline int) *shardedGlyphOutlineCache {
-	limit := baseline
-	if runtime != nil {
-		lim := min(runtime.options.CacheBytes, int64(int(^uint(0)>>1)-1))
-		if baseline > 0 && lim > int64(baseline) {
-			share := int64(baseline)
-			if lim > defaultCacheBytes {
-				scaled := float64(baseline) * (float64(lim) / defaultCacheBytes)
-				share = lim
-				if scaled < float64(lim) {
-					share = int64(scaled)
-				}
-			}
-			lim = min(lim, share)
-		}
-		limit = int(lim)
-	}
-	shardLimit := 0
-	if limit > 0 {
-		shardLimit = max(1, (limit+glyphOutlineShardCount-1)/glyphOutlineShardCount)
-	}
-	cache := &shardedGlyphOutlineCache{
-		runtime:    runtime,
-		limit:      limit,
-		shardLimit: shardLimit,
-	}
-	if runtime != nil {
-		ref := weak.Make(cache)
-		runtime.registerShardedCache(shardedCacheHook{
-			alive: func() bool { return ref.Value() != nil },
-			evict: func(force bool) bool {
-				c := ref.Value()
-				if c == nil {
-					return false
-				}
-				return c.evictOne(force)
-			},
-			clear: func() {
-				if c := ref.Value(); c != nil {
-					c.clear()
-				}
-			},
-		})
-	}
-	return cache
-}
-
-// glyphOutlineShardIndex 将字形轮廓键散列到64个独立分片之一
-// 入参: key 字形轮廓缓存键
-// 返回: uint32 分片下标
-func glyphOutlineShardIndex(key glyphOutlineKey) uint32 {
-	h := uint32(key.glyph)*2654435761 ^ uint32(key.digest[0])<<3 ^ uint32(key.digest[1])<<7
-	if key.bold {
-		h ^= 0x9e3779b9
-	}
-	return (h ^ (h >> 16)) & (glyphOutlineShardCount - 1)
 }
 
 // pushFront 将条目插入侵入式双向链表头部
@@ -1428,13 +1583,105 @@ func (c *shardedGlyphOutlineCache) clear() {
 	}
 }
 
-// imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存
-// 返回: *renderCache[imageEffectKey, image.Image] 效果图像缓存
-func (r *Renderer) imageEffectCache() *renderCache[imageEffectKey, image.Image] {
-	return sharedBackendCache[imageEffectKey, image.Image](r, imageEffectCacheKey{}, 32<<20)
+// register 将缓存成员幂等注册到联合图像水位控制器
+// 入参: member 缓存成员
+func (b *imageCacheBudget) register(member imageBudgetMember) {
+	if b == nil || member == nil {
+		return
+	}
+	b.mu.Lock()
+	for _, existing := range b.members {
+		if existing == member {
+			b.mu.Unlock()
+			return
+		}
+	}
+	b.members = append(b.members, member)
+	b.mu.Unlock()
 }
 
-// gfxSurfaceCache 获取跨渲染器共享的只读光栅图像Surface缓存
+// trim 轮询淘汰联合水位控制器下各缓存最冷条目直至总占用回到水位以内
+func (b *imageCacheBudget) trim() {
+	if b == nil || b.limit <= 0 {
+		return
+	}
+	for b.used.Load() > b.limit {
+		b.mu.Lock()
+		n := len(b.members)
+		if n == 0 {
+			b.mu.Unlock()
+			return
+		}
+		var snap [4]imageBudgetMember
+		members := snap[:0]
+		if n > len(snap) {
+			members = make([]imageBudgetMember, 0, n)
+		}
+		members = append(members, b.members...)
+		b.mu.Unlock()
+		start := int(b.cursor.Add(1)-1) % len(members)
+		evicted := false
+		for i := range members {
+			if members[(start+i)%len(members)].evictOneForGroup() {
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			return
+		}
+	}
+}
+
+// imageBudget 获取跨渲染器共享的图像缓存联合水位控制器并同步绑定imageCache
+// 返回: *imageCacheBudget 联合水位控制器
+func (r *Renderer) imageBudget() *imageCacheBudget {
+	if r == nil {
+		return nil
+	}
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[imageBudgetCacheKey{}]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		b := state.(*imageCacheBudget)
+		if r.imageCache != nil {
+			r.imageCache.attachBudget(b)
+		}
+		return b
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[imageBudgetCacheKey{}]; ok {
+		r.sharedBackendMu.Unlock()
+		b := state.(*imageCacheBudget)
+		if r.imageCache != nil {
+			r.imageCache.attachBudget(b)
+		}
+		return b
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	probe := newRenderCache[struct{}, struct{}](r.runtime(), imageCacheLimit)
+	b := &imageCacheBudget{limit: int64(probe.limit)}
+	r.sharedBackendStates[imageBudgetCacheKey{}] = b
+	r.sharedBackendMu.Unlock()
+	if r.imageCache != nil {
+		r.imageCache.attachBudget(b)
+	}
+	return b
+}
+
+// imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存，纳入统一图像内存水位
+// 返回: *renderCache[imageEffectKey, image.Image] 效果图像缓存
+func (r *Renderer) imageEffectCache() *renderCache[imageEffectKey, image.Image] {
+	cache := sharedBackendCache[imageEffectKey, image.Image](r, imageEffectCacheKey{}, 32<<20)
+	if budget := r.imageBudget(); budget != nil {
+		cache.attachBudget(budget)
+	}
+	return cache
+}
+
+// gfxSurfaceCache 获取跨渲染器共享的只读光栅图像Surface缓存，纳入统一图像内存水位
 // 返回: *gfxSurfaceCache 图像Surface预算缓存
 func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 	if r == nil {
@@ -1446,6 +1693,7 @@ func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 	if ok {
 		return state.(*gfxSurfaceCache)
 	}
+	budget := r.imageBudget()
 	r.sharedBackendMu.Lock()
 	if state, ok = r.sharedBackendStates[gfxSurfaceCacheKey{}]; ok {
 		r.sharedBackendMu.Unlock()
@@ -1454,7 +1702,11 @@ func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
 	}
-	cache := &gfxSurfaceCache{cache: newRenderCache[image.Image, *gfxgo.Surface](r.runtime(), 64<<20)}
+	surfCache := newRenderCache[image.Image, *gfxgo.Surface](r.runtime(), 64<<20)
+	if budget != nil {
+		surfCache.attachBudget(budget)
+	}
+	cache := &gfxSurfaceCache{cache: surfCache}
 	r.sharedBackendStates[gfxSurfaceCacheKey{}] = cache
 	r.sharedBackendMu.Unlock()
 	return cache
@@ -1466,6 +1718,7 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	svgRes := src.svgImageResources()
 	svgIdx := src.svgImageIndex()
 	svgTpl := src.svgTemplateFragments()
+	imgBudget := src.imageBudget()
 	imgEff := src.imageEffectCache()
 	gfxSurf := src.gfxSurfaceCache()
 	gfxPat := src.gfxSharedPatterns()
@@ -1482,6 +1735,7 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendStates[svgResourceCacheKey{}] = svgRes
 	dst.sharedBackendStates[svgImageIndexCacheKey{}] = svgIdx
 	dst.sharedBackendStates[svgTemplateCacheKey{}] = svgTpl
+	dst.sharedBackendStates[imageBudgetCacheKey{}] = imgBudget
 	dst.sharedBackendStates[imageEffectCacheKey{}] = imgEff
 	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = gfxSurf
 	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = gfxPat
@@ -1490,4 +1744,7 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 		dst.sharedBackendStates[svgStampCacheKey{}] = svgStamp
 	}
 	dst.sharedBackendMu.Unlock()
+	if dst.imageCache != nil && imgBudget != nil {
+		dst.imageCache.attachBudget(imgBudget)
+	}
 }

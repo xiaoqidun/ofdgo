@@ -41,6 +41,10 @@ const (
 	wasmInlineSVGMaxBytes = 16 << 10
 	// wasmMaxPooledJSONBuf 定义WASM帧JSON编码缓冲池允许归还的最大字节容量
 	wasmMaxPooledJSONBuf = 512 << 10
+	// wasmMaxPooledFrameBuf 定义WASM页面帧输出缓冲池允许归还的最大字节容量
+	wasmMaxPooledFrameBuf = 2 << 20
+	// wasmMaxPooledCheckpointCallbacks 定义WASM可复用取消检查点回调池的最大槽位数
+	wasmMaxPooledCheckpointCallbacks = 4
 	// wasmCallbackReleaseGrace 定义取消后等待浏览器异步兜底回调的最大宽限时间
 	wasmCallbackReleaseGrace = 5 * time.Second
 	// 浏览器JS参数类型常量
@@ -51,13 +55,60 @@ const (
 	platformTypeFunction = js.TypeFunction
 )
 
-// wasmJSONBufPool 复用WASM页面帧JSON编码缓冲，减少中间切片分配与字节拷贝
-var wasmJSONBufPool = sync.Pool{
-	New: func() any { return new(bytes.Buffer) },
-}
+// WASM端帧编码缓冲池、浏览器全局构造器缓存与取消检查点回调复用池状态
+var (
+	// wasmJSONBufPool 复用WASM页面帧JSON编码缓冲，减少中间切片分配与字节拷贝
+	wasmJSONBufPool = sync.Pool{
+		New: func() any { return new(bytes.Buffer) },
+	}
+	// wasmFrameBufPool 复用WASM连续二进制页面帧输出切片，避免连续翻页反复分配大块帧内存
+	wasmFrameBufPool sync.Pool
+	// wasmJSGlobalsOnce 保证不可变浏览器全局构造器引用仅跨界查询一次
+	wasmJSGlobalsOnce sync.Once
+	// wasmJSGlobals 缓存高频使用的不可变浏览器全局构造器与命名空间引用
+	wasmJSGlobals wasmJSGlobalCache
+	// wasmCheckpointPoolMu 保护可复用取消检查点回调池的并发借还
+	wasmCheckpointPoolMu sync.Mutex
+	// wasmCheckpointPool 保存空闲可复用的取消检查点js.Func槽位
+	wasmCheckpointPool []*wasmCheckpointCallback
+)
 
 // platformValue 浏览器参数值
 type platformValue = js.Value
+
+// wasmJSGlobalCache 缓存不可变浏览器全局构造器与命名空间引用，避免高频跨界属性查找
+type wasmJSGlobalCache struct {
+	object        js.Value
+	uint8Array    js.Value
+	int32Array    js.Value
+	arrayBuffer   js.Value
+	sabCtor       js.Value
+	atomics       js.Value
+	promise       js.Value
+	errCtor       js.Value
+	array         js.Value
+	json          js.Value
+	hasInt32Array bool
+	hasSAB        bool
+	hasAtomics    bool
+}
+
+// wasmCheckpointCallback 封装可跨请求复用的浏览器取消检查点回调与完成Channel
+type wasmCheckpointCallback struct {
+	done       chan error
+	mu         sync.Mutex
+	active     bool
+	inFlight   bool
+	retired    bool
+	graceTimer *time.Timer
+	callback   js.Func
+}
+
+// wasmFrameSegment 保存可直接零拷贝写入连续帧尾部的字节或字符串片段
+type wasmFrameSegment struct {
+	data []byte
+	str  string
+}
 
 // wasmEngines 管理共享运行时的独立浏览器业务会话
 type wasmEngines struct {
@@ -211,6 +262,181 @@ func awaitExport(ctx context.Context, fn js.Value, args ...any) error {
 	}
 }
 
+// jsGlobals 惰性初始化并返回缓存的不可变浏览器全局构造器与命名空间引用
+// 返回: *wasmJSGlobalCache 缓存引用
+func jsGlobals() *wasmJSGlobalCache {
+	wasmJSGlobalsOnce.Do(func() {
+		g := js.Global()
+		wasmJSGlobals = wasmJSGlobalCache{
+			object:      g.Get("Object"),
+			uint8Array:  g.Get("Uint8Array"),
+			int32Array:  g.Get("Int32Array"),
+			arrayBuffer: g.Get("ArrayBuffer"),
+			sabCtor:     g.Get("SharedArrayBuffer"),
+			atomics:     g.Get("Atomics"),
+			promise:     g.Get("Promise"),
+			errCtor:     g.Get("Error"),
+			array:       g.Get("Array"),
+			json:        g.Get("JSON"),
+		}
+		wasmJSGlobals.hasInt32Array = !isNilValue(wasmJSGlobals.int32Array)
+		wasmJSGlobals.hasSAB = !isNilValue(wasmJSGlobals.sabCtor) && wasmJSGlobals.sabCtor.Type() == js.TypeFunction
+		wasmJSGlobals.hasAtomics = !isNilValue(wasmJSGlobals.atomics) && wasmJSGlobals.atomics.Type() == js.TypeObject
+	})
+	return &wasmJSGlobals
+}
+
+// acquireWASMFrameBuf 借用或按需分配至少可容纳size字节的页面帧输出切片
+// 入参: size 所需帧字节数
+// 返回: *[]byte 切片指针
+func acquireWASMFrameBuf(size int) *[]byte {
+	if raw := wasmFrameBufPool.Get(); raw != nil {
+		buf := raw.(*[]byte)
+		if cap(*buf) >= size {
+			*buf = (*buf)[:size]
+			return buf
+		}
+	}
+	b := make([]byte, size)
+	return &b
+}
+
+// releaseWASMFrameBuf 将容量在预算内的页面帧输出切片归还对象池
+// 入参: buf 切片指针
+func releaseWASMFrameBuf(buf *[]byte) {
+	if buf == nil || cap(*buf) > wasmMaxPooledFrameBuf {
+		return
+	}
+	*buf = (*buf)[:0]
+	wasmFrameBufPool.Put(buf)
+}
+
+// acquireWASMCheckpointCallback 从复用池借用或创建单个取消检查点回调槽位
+// 返回: *wasmCheckpointCallback 已激活的回调槽位
+func acquireWASMCheckpointCallback() *wasmCheckpointCallback {
+	for {
+		wasmCheckpointPoolMu.Lock()
+		n := len(wasmCheckpointPool)
+		if n == 0 {
+			wasmCheckpointPoolMu.Unlock()
+			break
+		}
+		slot := wasmCheckpointPool[n-1]
+		wasmCheckpointPool[n-1] = nil
+		wasmCheckpointPool = wasmCheckpointPool[:n-1]
+		wasmCheckpointPoolMu.Unlock()
+		slot.mu.Lock()
+		if slot.retired {
+			slot.mu.Unlock()
+			continue
+		}
+		slot.active = true
+		slot.inFlight = false
+		slot.mu.Unlock()
+		select {
+		case <-slot.done:
+		default:
+		}
+		return slot
+	}
+	slot := &wasmCheckpointCallback{done: make(chan error, 1), active: true}
+	slot.callback = js.FuncOf(func(this js.Value, args []js.Value) any {
+		slot.mu.Lock()
+		if slot.retired || !slot.active {
+			slot.inFlight = false
+			if !slot.retired {
+				slot.retired = true
+				if slot.graceTimer != nil {
+					slot.graceTimer.Stop()
+					slot.graceTimer = nil
+				}
+				slot.callback.Release()
+			}
+			slot.mu.Unlock()
+			return nil
+		}
+		slot.mu.Unlock()
+		var err error
+		defer func() {
+			if failure := recover(); failure != nil {
+				err = fmt.Errorf("%v", failure)
+			}
+			slot.mu.Lock()
+			slot.inFlight = false
+			active := slot.active
+			if !slot.retired && !active {
+				slot.retired = true
+				if slot.graceTimer != nil {
+					slot.graceTimer.Stop()
+					slot.graceTimer = nil
+				}
+				slot.callback.Release()
+			}
+			slot.mu.Unlock()
+			if active {
+				select {
+				case slot.done <- err:
+				default:
+				}
+			}
+		}()
+		if len(args) > 1 && args[1].Type() == js.TypeBoolean && args[1].Bool() {
+			err = context.Canceled
+		} else if len(args) > 0 && args[0].Type() == js.TypeString {
+			if message := args[0].String(); message != "" {
+				err = fmt.Errorf("%s", message)
+			}
+		}
+		return nil
+	})
+	return slot
+}
+
+// releaseWASMCheckpointCallback 归还空闲取消检查点回调槽位复用，存在在途异步回调时延迟释放防跨请求串扰
+// 入参: slot 待释放或归还的回调槽位
+func releaseWASMCheckpointCallback(slot *wasmCheckpointCallback) {
+	if slot == nil {
+		return
+	}
+	slot.mu.Lock()
+	slot.active = false
+	if slot.retired {
+		slot.mu.Unlock()
+		return
+	}
+	if !slot.inFlight {
+		slot.mu.Unlock()
+		select {
+		case <-slot.done:
+		default:
+		}
+		wasmCheckpointPoolMu.Lock()
+		if len(wasmCheckpointPool) < wasmMaxPooledCheckpointCallbacks {
+			wasmCheckpointPool = append(wasmCheckpointPool, slot)
+			wasmCheckpointPoolMu.Unlock()
+			return
+		}
+		wasmCheckpointPoolMu.Unlock()
+		slot.mu.Lock()
+		if !slot.retired && !slot.active && !slot.inFlight {
+			slot.retired = true
+			slot.callback.Release()
+		}
+		slot.mu.Unlock()
+		return
+	}
+	slot.graceTimer = time.AfterFunc(wasmCallbackReleaseGrace, func() {
+		slot.mu.Lock()
+		if !slot.retired && !slot.active {
+			slot.retired = true
+			slot.graceTimer = nil
+			slot.callback.Release()
+		}
+		slot.mu.Unlock()
+	})
+	slot.mu.Unlock()
+}
+
 // rejectedPromise 构造携带异常信息的已拒绝Promise对象
 // 入参: failure 捕获的异常值
 // 返回: js.Value 已拒绝的Promise对象
@@ -219,7 +445,8 @@ func rejectedPromise(failure any) js.Value {
 	if err, ok := failure.(error); ok {
 		message = err.Error()
 	}
-	return js.Global().Get("Promise").Call("reject", js.Global().Get("Error").New(message))
+	g := jsGlobals()
+	return g.promise.Call("reject", g.errCtor.New(message))
 }
 
 // encodeWASMResult 编码WASM接口返回结果，超过32KiB时直接返回Uint8Array包装对象避免字符串与UTF-8二次拷贝
@@ -228,7 +455,7 @@ func rejectedPromise(failure any) js.Value {
 func encodeWASMResult(result apiResult) any {
 	data := encodeResultBytes(result)
 	if len(data) > wasmRawResultMinBytes {
-		out := js.Global().Get("Object").New()
+		out := jsGlobals().object.New()
 		out.Set("__rawResultBytes", bytesToJS(data))
 		return out
 	}
@@ -245,7 +472,7 @@ func registerMemoryCallback(name string) {
 			}
 		}()
 		stats := readMemoryStats()
-		out := js.Global().Get("Object").New()
+		out := jsGlobals().object.New()
 		out.Set("heapInuse", float64(stats.HeapInuse))
 		out.Set("heapAlloc", float64(stats.HeapAlloc))
 		out.Set("heapSys", float64(stats.HeapSys))
@@ -272,6 +499,7 @@ func registerCallback(name string, fn func([]js.Value) (any, error)) {
 // registerAsyncCallback 注册异步回调，先同步完成原子状态交接再让出事件循环执行业务
 // 入参: name 回调名称, prepare 同步准备回调，返回异步执行函数或立即错误
 func registerAsyncCallback(name string, prepare func([]js.Value) (func() (any, error), error)) {
+	g := jsGlobals()
 	cb := js.FuncOf(func(this js.Value, args []js.Value) (result any) {
 		defer func() {
 			if failure := recover(); failure != nil {
@@ -283,7 +511,7 @@ func registerAsyncCallback(name string, prepare func([]js.Value) (func() (any, e
 			resolve, reject := callbacks[0], callbacks[1]
 			defer func() {
 				if failure := recover(); failure != nil {
-					reject.Invoke(js.Global().Get("Error").New(fmt.Sprint(failure)))
+					reject.Invoke(g.errCtor.New(fmt.Sprint(failure)))
 				}
 			}()
 			if err != nil {
@@ -293,7 +521,7 @@ func registerAsyncCallback(name string, prepare func([]js.Value) (func() (any, e
 			go func() {
 				defer func() {
 					if failure := recover(); failure != nil {
-						reject.Invoke(js.Global().Get("Error").New(fmt.Sprint(failure)))
+						reject.Invoke(g.errCtor.New(fmt.Sprint(failure)))
 					}
 				}()
 				resolve.Invoke(callbackResult(func([]js.Value) (any, error) { return run() }, nil))
@@ -301,7 +529,7 @@ func registerAsyncCallback(name string, prepare func([]js.Value) (func() (any, e
 			return nil
 		})
 		defer executor.Release()
-		return js.Global().Get("Promise").New(executor)
+		return g.promise.New(executor)
 	})
 	js.Global().Set(name, cb)
 }
@@ -325,7 +553,7 @@ func callbackResult(fn func([]js.Value) (any, error), args []js.Value) any {
 // 入参: data 返回数据
 // 返回: js.Value 接口结果
 func successResult(data any) js.Value {
-	result := js.Global().Get("Object").New()
+	result := jsGlobals().object.New()
 	result.Set("ok", true)
 	result.Set("data", data)
 	return result
@@ -342,19 +570,21 @@ func marshalWASMJSON(item any) ([]byte, error) {
 	return json.Marshal(sanitizeJSONFloats(item))
 }
 
-// successPageResult 对页面渲染封装单块连续二进制__frame整页仅1次CopyBytesToJS，页面文本沿用批量JSON打包
+// successPageResult 对页面渲染使用池化帧缓冲封装单块连续二进制__frame整页仅1次CopyBytesToJS，页面文本沿用批量JSON打包
 // 入参: data 页面结果映射
 // 返回: js.Value 打包后的浏览器响应对象
 func successPageResult(data map[string]any) js.Value {
+	g := jsGlobals()
 	if _, isRenderPage := data["svg"]; isRenderPage {
-		if frame, err := encodeWASMPageFrame(data); err == nil {
-			outData := js.Global().Get("Object").New()
-			outData.Set("__frame", bytesToJS(frame))
+		if frameBuf, err := encodeWASMPageFramePooled(data); err == nil {
+			outData := g.object.New()
+			outData.Set("__frame", bytesToJS(*frameBuf))
+			releaseWASMFrameBuf(frameBuf)
 			return successResult(outData)
 		}
 	}
-	outData := js.Global().Get("Object").New()
-	jsonBag := js.Global().Get("Object").New()
+	outData := g.object.New()
+	jsonBag := g.object.New()
 	hasJSON := false
 	for key, item := range data {
 		switch key {
@@ -456,19 +686,14 @@ func wasmCheckpointKey(checkpoint js.Value) string {
 	return ""
 }
 
-// newPlatformCheckpoint 为WASM构造Uint8Array/Int32Array/SharedArrayBuffer零分配取消检查或单次复用的js.FuncOf检查器
+// newPlatformCheckpoint 为WASM构造Uint8Array/Int32Array/SharedArrayBuffer零分配取消检查或池化复用的js.FuncOf检查器
 // 入参: checkpoint 浏览器取消检查回调、取消标记视图或含flag的对象
-// 返回: func() error 检查函数, func() 释放回调资源的清理函数
+// 返回: func() error 检查函数, func() 释放或归还回调资源的清理函数
 func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	if isNilValue(checkpoint) {
 		return nil, nil
 	}
-	uint8Array := js.Global().Get("Uint8Array")
-	int32Array := js.Global().Get("Int32Array")
-	sabCtor := js.Global().Get("SharedArrayBuffer")
-	atomics := js.Global().Get("Atomics")
-	hasSAB := !isNilValue(sabCtor) && sabCtor.Type() == js.TypeFunction
-	hasAtomics := !isNilValue(atomics) && atomics.Type() == js.TypeObject
+	g := jsGlobals()
 	var flagVal js.Value
 	var flagIsInt32 bool
 	var flagUseAtomics bool
@@ -478,30 +703,30 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 		if isNilValue(candidate) || candidate.Type() != js.TypeObject {
 			return false
 		}
-		if hasSAB && candidate.InstanceOf(sabCtor) {
+		if g.hasSAB && candidate.InstanceOf(g.sabCtor) {
 			if candidate.Get("byteLength").Int() >= 4 {
-				flagVal = int32Array.New(candidate)
+				flagVal = g.int32Array.New(candidate)
 				flagIsInt32 = true
 			} else {
-				flagVal = uint8Array.New(candidate)
+				flagVal = g.uint8Array.New(candidate)
 			}
-			flagUseAtomics = hasAtomics
+			flagUseAtomics = g.hasAtomics
 			return true
 		}
-		if !isNilValue(int32Array) && candidate.InstanceOf(int32Array) {
+		if g.hasInt32Array && candidate.InstanceOf(g.int32Array) {
 			flagVal = candidate
 			flagIsInt32 = true
-			if hasSAB && hasAtomics {
-				if buf := candidate.Get("buffer"); !isNilValue(buf) && buf.InstanceOf(sabCtor) {
+			if g.hasSAB && g.hasAtomics {
+				if buf := candidate.Get("buffer"); !isNilValue(buf) && buf.InstanceOf(g.sabCtor) {
 					flagUseAtomics = true
 				}
 			}
 			return true
 		}
-		if candidate.InstanceOf(uint8Array) {
+		if candidate.InstanceOf(g.uint8Array) {
 			flagVal = candidate
-			if hasSAB && hasAtomics {
-				if buf := candidate.Get("buffer"); !isNilValue(buf) && buf.InstanceOf(sabCtor) {
+			if g.hasSAB && g.hasAtomics {
+				if buf := candidate.Get("buffer"); !isNilValue(buf) && buf.InstanceOf(g.sabCtor) {
 					flagUseAtomics = true
 				}
 			}
@@ -529,12 +754,13 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	if !hasFlag && !hasFn {
 		return nil, nil
 	}
+	var flagBuf [1]byte
 	checkFlag := func() error {
 		if !hasFlag {
 			return nil
 		}
 		if flagUseAtomics {
-			if flagVal.Length() > 0 && atomics.Call("load", flagVal, 0).Int() != 0 {
+			if flagVal.Length() > 0 && g.atomics.Call("load", flagVal, 0).Int() != 0 {
 				return context.Canceled
 			}
 			return nil
@@ -545,7 +771,6 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 			}
 			return nil
 		}
-		var flagBuf [1]byte
 		if js.CopyBytesToGo(flagBuf[:], flagVal) > 0 && flagBuf[0] != 0 {
 			return context.Canceled
 		}
@@ -554,74 +779,14 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 	if (flagUseAtomics && !forceYield) || !hasFn {
 		return checkFlag, nil
 	}
-	done := make(chan error, 1)
+	slot := acquireWASMCheckpointCallback()
 	stopCh := make(chan struct{})
 	var callMu sync.Mutex
-	var stateMu sync.Mutex
-	var released bool
-	var inFlight bool
-	var cbReleased bool
-	var graceTimer *time.Timer
-	var callback js.Func
-	releaseCallbackLocked := func() {
-		if !cbReleased && released && !inFlight {
-			cbReleased = true
-			if graceTimer != nil {
-				graceTimer.Stop()
-				graceTimer = nil
-			}
-			callback.Release()
-		}
-	}
-	callback = js.FuncOf(func(this js.Value, args []js.Value) any {
-		stateMu.Lock()
-		if cbReleased {
-			stateMu.Unlock()
-			return nil
-		}
-		stateMu.Unlock()
-		var err error
-		defer func() {
-			if failure := recover(); failure != nil {
-				err = fmt.Errorf("%v", failure)
-			}
-			stateMu.Lock()
-			inFlight = false
-			releaseCallbackLocked()
-			stateMu.Unlock()
-			select {
-			case done <- err:
-			default:
-			}
-		}()
-		if len(args) > 1 && args[1].Type() == js.TypeBoolean && args[1].Bool() {
-			err = context.Canceled
-		} else if len(args) > 0 && args[0].Type() == js.TypeString {
-			if message := args[0].String(); message != "" {
-				err = fmt.Errorf("%s", message)
-			}
-		}
-		return nil
-	})
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
-			stateMu.Lock()
-			released = true
 			close(stopCh)
-			releaseCallbackLocked()
-			if !cbReleased {
-				graceTimer = time.AfterFunc(wasmCallbackReleaseGrace, func() {
-					stateMu.Lock()
-					if !cbReleased {
-						cbReleased = true
-						graceTimer = nil
-						callback.Release()
-					}
-					stateMu.Unlock()
-				})
-			}
-			stateMu.Unlock()
+			releaseWASMCheckpointCallback(slot)
 		})
 	}
 	check := func() error {
@@ -633,27 +798,26 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 		if err := checkFlag(); err != nil {
 			return err
 		}
-		stateMu.Lock()
-		if released {
-			stateMu.Unlock()
+		slot.mu.Lock()
+		if !slot.active || slot.retired {
+			slot.mu.Unlock()
 			return context.Canceled
 		}
 		select {
-		case <-done:
+		case <-slot.done:
 		default:
 		}
-		inFlight = true
-		stateMu.Unlock()
-		_, invokeErr := invokePlatform(fnVal, callback)
+		slot.inFlight = true
+		slot.mu.Unlock()
+		_, invokeErr := invokePlatform(fnVal, slot.callback)
 		if invokeErr != nil {
-			stateMu.Lock()
-			inFlight = false
-			releaseCallbackLocked()
-			stateMu.Unlock()
+			slot.mu.Lock()
+			slot.inFlight = false
+			slot.mu.Unlock()
 			return invokeErr
 		}
 		select {
-		case err := <-done:
+		case err := <-slot.done:
 			return err
 		case <-stopCh:
 			return context.Canceled
@@ -666,7 +830,7 @@ func newPlatformCheckpoint(checkpoint js.Value) (func() error, func()) {
 // 入参: data 字节数据
 // 返回: js.Value Uint8Array对象
 func bytesToJS(data []byte) js.Value {
-	value := js.Global().Get("Uint8Array").New(len(data))
+	value := jsGlobals().uint8Array.New(len(data))
 	js.CopyBytesToJS(value, data)
 	return value
 }
@@ -682,7 +846,7 @@ func isArrayValue(v platformValue) bool {
 	if isNilValue(v) {
 		return false
 	}
-	return js.Global().Get("Array").Call("isArray", v).Bool()
+	return jsGlobals().array.Call("isArray", v).Bool()
 }
 
 // platformCopyBytes 复制浏览器字节
@@ -711,7 +875,7 @@ func invokePlatform(fn platformValue, args ...any) (result platformValue, err er
 // 入参: v 浏览器参数值
 // 返回: string JSON字符串
 func platformJSON(v platformValue) string {
-	return js.Global().Get("JSON").Call("stringify", v).String()
+	return jsGlobals().json.Call("stringify", v).String()
 }
 
 // platformParseJSON 解析结构参数
@@ -772,58 +936,87 @@ func encodeNoEscapeWASMJSONTo(buf *bytes.Buffer, value any) ([]byte, error) {
 	return raw, nil
 }
 
-// wasmJSONSegmentBytes 将页面文本、注解、对象或链接字段转换为可直接写入帧尾部的原始UTF-8 JSON字节
-// 入参: value 字段原始值, fallback 空值回退JSON字节, ownedBuf 用于暂存新编码缓冲的归还列表指针
-// 返回: []byte 尾部段JSON字节, error 编码错误
-func wasmJSONSegmentBytes(value any, fallback []byte, ownedBuf *[]*bytes.Buffer) ([]byte, error) {
+// wasmSegmentLen 返回连续帧尾部片段的字节长度
+// 入参: seg 片段对象
+// 返回: int 字节长度
+func wasmSegmentLen(seg wasmFrameSegment) int {
+	if len(seg.data) > 0 {
+		return len(seg.data)
+	}
+	return len(seg.str)
+}
+
+// copyWASMSegment 将字节或字符串片段零中间分配直拷至目标帧切片
+// 入参: dst 目标帧位置切片, seg 待写入片段
+// 返回: int 写入字节数
+func copyWASMSegment(dst []byte, seg wasmFrameSegment) int {
+	if len(seg.data) > 0 {
+		return copy(dst, seg.data)
+	}
+	return copy(dst, seg.str)
+}
+
+// wasmJSONSegmentValue 将页面文本、注解、对象或链接字段转换为零中间拷贝的帧尾部段
+// 入参: value 字段原始值, fallback 空值回退JSON字符串, ownedBufs 栈上池化缓冲归还数组指针, ownedCount 已借用缓冲数量指针
+// 返回: wasmFrameSegment 尾部段引用, error 编码错误
+func wasmJSONSegmentValue(value any, fallback string, ownedBufs *[4]*bytes.Buffer, ownedCount *int) (wasmFrameSegment, error) {
 	switch raw := value.(type) {
 	case nil:
-		return fallback, nil
+		return wasmFrameSegment{str: fallback}, nil
 	case json.RawMessage:
 		if len(raw) == 0 {
-			return fallback, nil
+			return wasmFrameSegment{str: fallback}, nil
 		}
-		return raw, nil
+		return wasmFrameSegment{data: raw}, nil
 	case []byte:
 		if len(raw) == 0 {
-			return fallback, nil
+			return wasmFrameSegment{str: fallback}, nil
 		}
-		return raw, nil
+		return wasmFrameSegment{data: raw}, nil
 	case string:
 		if len(raw) == 0 {
-			return fallback, nil
+			return wasmFrameSegment{str: fallback}, nil
 		}
-		return []byte(raw), nil
+		return wasmFrameSegment{str: raw}, nil
 	case []any:
 		if len(raw) == 0 {
-			return fallback, nil
+			return wasmFrameSegment{str: fallback}, nil
 		}
 	}
 	buf := acquireWASMJSONBuf()
 	raw, err := encodeNoEscapeWASMJSONTo(buf, value)
 	if err != nil {
 		releaseWASMJSONBuf(buf)
-		return nil, err
+		return wasmFrameSegment{}, err
 	}
-	*ownedBuf = append(*ownedBuf, buf)
-	return raw, nil
+	ownedBufs[*ownedCount] = buf
+	*ownedCount++
+	return wasmFrameSegment{data: raw}, nil
 }
 
-// encodeWASMPageFrame 将ofdgoRenderPage结果打包为单块连续二进制帧[4B uint32BE metaLen][metaJSON][svg][text][annotations][objects?][links][fonts][images]
+// encodeWASMPageFramePooled 使用池化输出切片将ofdgoRenderPage结果打包为单块连续二进制帧，供bytesToJS后立即归还
 // 入参: data 页面渲染原始映射
-// 返回: []byte 连续二进制帧字节切片, error 编码错误
-func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
-	var pooledBufs []*bytes.Buffer
+// 返回: *[]byte 池化连续二进制帧切片指针, error 编码错误
+func encodeWASMPageFramePooled(data map[string]any) (*[]byte, error) {
+	return encodeWASMPageFrameCore(data, true)
+}
+
+// encodeWASMPageFrameCore 执行WASM页面帧零中间拷贝打包，按pooled决定从对象池借用或独立分配输出切片
+// 入参: data 页面渲染原始映射, pooled 是否借用池化输出切片
+// 返回: *[]byte 帧切片指针, error 编码错误
+func encodeWASMPageFrameCore(data map[string]any, pooled bool) (*[]byte, error) {
+	var pooledBufs [4]*bytes.Buffer
+	pooledCount := 0
 	defer func() {
-		for _, buf := range pooledBufs {
-			releaseWASMJSONBuf(buf)
+		for i := range pooledCount {
+			releaseWASMJSONBuf(pooledBufs[i])
 		}
 	}()
-	var svgBytes []byte
-	var textBytes []byte
-	var annotationsBytes []byte
-	var objectsBytes []byte
-	var linksBytes []byte
+	var svgSeg wasmFrameSegment
+	var textSeg wasmFrameSegment
+	var annotationsSeg wasmFrameSegment
+	var objectsSeg wasmFrameSegment
+	var linksSeg wasmFrameSegment
 	hasText := false
 	hasAnnotations := false
 	hasObjects := false
@@ -831,29 +1024,25 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 	meta := make(map[string]any, len(data)+12)
 	var fontBlobs []wasmFrameBlob
 	var imageBlobs []wasmFrameBlob
-	var fontEntries []map[string]any
-	var imageEntries []map[string]any
-	emptyObjectJSON := []byte("{}")
-	emptyArrayJSON := []byte("[]")
 	for key, item := range data {
 		switch key {
 		case "svg":
 			switch v := item.(type) {
 			case []byte:
-				svgBytes = v
+				svgSeg = wasmFrameSegment{data: v}
 			case string:
-				svgBytes = []byte(v)
+				svgSeg = wasmFrameSegment{str: v}
 			}
 		case "text":
 			var err error
-			textBytes, err = wasmJSONSegmentBytes(item, emptyObjectJSON, &pooledBufs)
+			textSeg, err = wasmJSONSegmentValue(item, "{}", &pooledBufs, &pooledCount)
 			if err != nil {
 				return nil, err
 			}
 			hasText = true
 		case "annotations":
 			var err error
-			annotationsBytes, err = wasmJSONSegmentBytes(item, emptyArrayJSON, &pooledBufs)
+			annotationsSeg, err = wasmJSONSegmentValue(item, "[]", &pooledBufs, &pooledCount)
 			if err != nil {
 				return nil, err
 			}
@@ -863,21 +1052,21 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 				continue
 			}
 			var err error
-			objectsBytes, err = wasmJSONSegmentBytes(item, emptyArrayJSON, &pooledBufs)
+			objectsSeg, err = wasmJSONSegmentValue(item, "[]", &pooledBufs, &pooledCount)
 			if err != nil {
 				return nil, err
 			}
 			hasObjects = true
 		case "links":
 			var err error
-			linksBytes, err = wasmJSONSegmentBytes(item, emptyArrayJSON, &pooledBufs)
+			linksSeg, err = wasmJSONSegmentValue(item, "[]", &pooledBufs, &pooledCount)
 			if err != nil {
 				return nil, err
 			}
 			hasLinks = true
 		case "fonts":
 			if list, ok := item.([]any); ok {
-				fontEntries = make([]map[string]any, 0, len(list))
+				fontEntries := make([]map[string]any, 0, len(list))
 				for _, entry := range list {
 					src, ok := entry.(map[string]any)
 					if !ok {
@@ -903,7 +1092,7 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 			}
 		case "images":
 			if list, ok := item.([]any); ok {
-				imageEntries = make([]map[string]any, 0, len(list))
+				imageEntries := make([]map[string]any, 0, len(list))
 				for _, entry := range list {
 					src, ok := entry.(map[string]any)
 					if !ok {
@@ -934,29 +1123,34 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 	if trusted, _ := meta["trustedSvg"].(bool); trusted {
 		meta["svgSafe"] = true
 	}
-	cursor := len(svgBytes)
+	svgLen := wasmSegmentLen(svgSeg)
+	cursor := svgLen
 	meta["relativeOffsets"] = true
 	meta["svgOffset"] = 0
-	meta["svgLength"] = len(svgBytes)
+	meta["svgLength"] = svgLen
 	if hasText {
+		textLen := wasmSegmentLen(textSeg)
 		meta["textOffset"] = cursor
-		meta["textLength"] = len(textBytes)
-		cursor += len(textBytes)
+		meta["textLength"] = textLen
+		cursor += textLen
 	}
 	if hasAnnotations {
+		annLen := wasmSegmentLen(annotationsSeg)
 		meta["annotationsOffset"] = cursor
-		meta["annotationsLength"] = len(annotationsBytes)
-		cursor += len(annotationsBytes)
+		meta["annotationsLength"] = annLen
+		cursor += annLen
 	}
 	if hasObjects {
+		objLen := wasmSegmentLen(objectsSeg)
 		meta["objectsOffset"] = cursor
-		meta["objectsLength"] = len(objectsBytes)
-		cursor += len(objectsBytes)
+		meta["objectsLength"] = objLen
+		cursor += objLen
 	}
 	if hasLinks {
+		linkLen := wasmSegmentLen(linksSeg)
 		meta["linksOffset"] = cursor
-		meta["linksLength"] = len(linksBytes)
-		cursor += len(linksBytes)
+		meta["linksLength"] = linkLen
+		cursor += linkLen
 	}
 	for i := range fontBlobs {
 		fontBlobs[i].relOff = cursor
@@ -984,27 +1178,30 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 	if len(metaJSON) > math.MaxUint32 {
 		return nil, fmt.Errorf("wasm frame metadata exceeds uint32 limit")
 	}
-	frame := make([]byte, 4+len(metaJSON)+tailTotal)
+	totalLen := 4 + len(metaJSON) + tailTotal
+	var frameBuf *[]byte
+	if pooled {
+		frameBuf = acquireWASMFrameBuf(totalLen)
+	} else {
+		raw := make([]byte, totalLen)
+		frameBuf = &raw
+	}
+	frame := *frameBuf
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(metaJSON)))
 	copy(frame[4:], metaJSON)
 	pos := 4 + len(metaJSON)
-	copy(frame[pos:], svgBytes)
-	pos += len(svgBytes)
+	pos += copyWASMSegment(frame[pos:], svgSeg)
 	if hasText {
-		copy(frame[pos:], textBytes)
-		pos += len(textBytes)
+		pos += copyWASMSegment(frame[pos:], textSeg)
 	}
 	if hasAnnotations {
-		copy(frame[pos:], annotationsBytes)
-		pos += len(annotationsBytes)
+		pos += copyWASMSegment(frame[pos:], annotationsSeg)
 	}
 	if hasObjects {
-		copy(frame[pos:], objectsBytes)
-		pos += len(objectsBytes)
+		pos += copyWASMSegment(frame[pos:], objectsSeg)
 	}
 	if hasLinks {
-		copy(frame[pos:], linksBytes)
-		pos += len(linksBytes)
+		pos += copyWASMSegment(frame[pos:], linksSeg)
 	}
 	for i := range fontBlobs {
 		copy(frame[pos:], fontBlobs[i].data)
@@ -1014,7 +1211,7 @@ func encodeWASMPageFrame(data map[string]any) ([]byte, error) {
 		copy(frame[pos:], imageBlobs[i].data)
 		pos += len(imageBlobs[i].data)
 	}
-	return frame, nil
+	return frameBuf, nil
 }
 
 // open 创建具有稳定标识的独立业务会话
@@ -1261,12 +1458,11 @@ func (e *businessEngine) bytesFromJS(value js.Value) ([]byte, error) {
 	if isNilValue(value) {
 		return nil, fmt.Errorf("missing binary data")
 	}
-	uint8Array := js.Global().Get("Uint8Array")
-	arrayBuffer := js.Global().Get("ArrayBuffer")
-	if value.InstanceOf(arrayBuffer) {
-		value = uint8Array.New(value)
+	g := jsGlobals()
+	if value.InstanceOf(g.arrayBuffer) {
+		value = g.uint8Array.New(value)
 	}
-	if !value.InstanceOf(uint8Array) {
+	if !value.InstanceOf(g.uint8Array) {
 		return nil, fmt.Errorf("binary data must be Uint8Array or ArrayBuffer")
 	}
 	data := make([]byte, value.Get("byteLength").Int())

@@ -89,6 +89,27 @@ func FormXObjectDict(widthMM, heightMM float64, resourcesRef pdfgo.Reference, tr
 	return dict
 }
 
+// TilingPatternDict 构造标准ISO 32000-1彩色平铺底纹(PatternType 1, PaintType 1)流字典
+// 入参: widthMM 平铺单元宽(毫米), heightMM 平铺单元高(毫米), xStepMM 水平步距(毫米), yStepMM 垂直步距(毫米), matrix Pattern空间到默认用户空间(点)变换矩阵, resourcesRef 资源字典引用
+// 返回: pdfgo.Dictionary Tiling Pattern流字典
+func TilingPatternDict(widthMM, heightMM, xStepMM, yStepMM float64, matrix [6]float64, resourcesRef pdfgo.Reference) pdfgo.Dictionary {
+	return pdfgo.Dictionary{
+		"Type":        pdfgo.Name("Pattern"),
+		"PatternType": pdfgo.Integer(1),
+		"PaintType":   pdfgo.Integer(1),
+		"TilingType":  pdfgo.Integer(1),
+		"BBox":        pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(widthMM * PtPerMM), pdfgo.Real(heightMM * PtPerMM)},
+		"XStep":       pdfgo.Real(xStepMM * PtPerMM),
+		"YStep":       pdfgo.Real(yStepMM * PtPerMM),
+		"Matrix": pdfgo.Array{
+			pdfgo.Real(matrix[0]), pdfgo.Real(matrix[1]),
+			pdfgo.Real(matrix[2]), pdfgo.Real(matrix[3]),
+			pdfgo.Real(matrix[4]), pdfgo.Real(matrix[5]),
+		},
+		"Resources": resourcesRef,
+	}
+}
+
 // collectGradientSegs 将色标限幅、稳定排序并拼接覆盖[0,1]的连续分段，复用调用方栈切片实现零堆分配
 // 入参: grad 原始色标, stopBuf 复用色标缓冲, segBuf 复用分段缓冲
 // 返回: []gradSeg 规范化渐变分段

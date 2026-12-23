@@ -638,7 +638,8 @@ export class PrintDialog {
 		this.el.Status.textContent = total ? `${text} · ${completed} / ${total}` : text;
 		this.el.Spinner.hidden = !busy;
 		this.el.ProgressTrack.hidden = !busy || !total;
-		this.el.ProgressBar.style.width = `${total ? completed / total * 100 : 0}%`;
+		const ratio = total ? Math.max(0, Math.min(1, completed / total)) : 0;
+		this.el.ProgressBar.style.transform = `scaleX(${ratio})`;
 	}
 
 	controls() {

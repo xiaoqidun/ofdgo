@@ -191,7 +191,7 @@ func signatureDocumentDirectory(ctx context.Context, r *Reader, index int, body 
 		}
 	}
 	if body.versioned {
-		view := &Reader{zip: r.zip, fastZip: r.fastZip, encrypted: r.encryptedSource(), files: r.files, documentIndex: index, runtime: r.runtime, compatibility: r.compatibility}
+		view := &Reader{zip: r.zip, fastZip: r.fastZip, encrypted: r.encryptedSource(), files: r.files, deleted: r.currentDeleted(), documentIndex: index, runtime: r.runtime, compatibility: r.compatibility}
 		if view.initRootContext(ctx) == nil {
 			if root, err := view.DocumentRootContext(ctx); err == nil {
 				dir := path.Dir(cleanPackagePath(root))
@@ -1636,40 +1636,6 @@ func signatureReportUnaffectedByOverlay(r *Reader, sigPath string, prev Signatur
 	return true
 }
 
-// isSignatureListFile 流式探测首标签判断包内路径是否指向标准OFD签名列表XML文件
-// 入参: ctx 取消上下文, name 包内路径
-// 返回: bool 是否签名列表文件, error 取消错误
-func (r *Reader) isSignatureListFile(ctx context.Context, name string) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	clean := cleanPackagePath(name)
-	if !validPackagePath(clean) || clean == "OFD.xml" || !strings.EqualFold(path.Ext(clean), ".xml") {
-		return false, nil
-	}
-	rootName, ok, err := r.probeRootElementContext(ctx, clean)
-	if err != nil {
-		return false, err
-	}
-	if !ok || rootName.Local != "Signatures" || classifyOFDNamespace(rootName.Space) == ofdXMLUnknown {
-		return false, ctx.Err()
-	}
-	raw, err := r.readFileViewContext(ctx, clean)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		return false, nil
-	}
-	var sigList struct {
-		XMLName xml.Name `xml:"Signatures"`
-	}
-	if err := xml.Unmarshal(raw, &sigList); err != nil || sigList.XMLName.Local != "Signatures" || classifyOFDNamespace(sigList.XMLName.Space) == ofdXMLUnknown {
-		return false, ctx.Err()
-	}
-	return true, ctx.Err()
-}
-
 // signatureUpdateVersionManifest 更新当前版本描述文件FileList以登记或替换签章文件
 // 入参: ctx 取消上下文, r 阅读器, verLoc 版本描述文件路径, replaceFrom 需替换的旧路径，可为空, replaceTo 替换目标路径, addFiles 新增文件路径, removeFiles 需移除文件路径
 // 返回: []byte 原始字节, []byte 更新后字节，未改动时为nil, error 读取或编码错误
@@ -2128,6 +2094,257 @@ func observeDocumentSignatureIDs(ctx context.Context, r *Reader, docIndex int, e
 		}
 	}
 	return ctx.Err()
+}
+
+// pathInAnyDir 判断包内路径是否位于目录集合中的任一目录之下
+// 入参: name 规范化包内路径, dirs 目录集合
+// 返回: bool 是否命中目录集合
+func pathInAnyDir(name string, dirs map[string]bool) bool {
+	for dir := range dirs {
+		if dir != "" && dir != "." && strings.HasPrefix(name, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// signatureEvidencePath 判断包内路径是否位于ImportPages生成的原始签名凭据目录
+// 入参: name 包内路径
+// 返回: bool 是否原始签名凭据路径
+func signatureEvidencePath(name string) bool {
+	clean := cleanPackagePath(name)
+	return validPackagePath(clean) && (strings.HasPrefix(clean, "Signs/Signed/") || strings.Contains(clean, "/Signs/Signed/"))
+}
+
+// signatureImportedEvidenceValid 判断签名报告是否为原始凭据与密码学校验均有效的导入迁移签章
+// 入参: report 签名验证报告
+// 返回: bool 是否有效的导入迁移签章
+func signatureImportedEvidenceValid(report SignatureVerifyReport) bool {
+	if report.Error != "" || report.StampPositionError != "" || !report.DigestOK || len(report.References) == 0 || !referencesOK(report.References) ||
+		report.CoverageChecked && !report.CoverageOK ||
+		!report.DataHashChecked || report.DataHashOK ||
+		!report.SignedValueChecked || !report.SignedValueOK ||
+		!report.SealChecked || !report.SealOK || report.SealMatchChecked && !report.SealMatchOK ||
+		!report.CertChecked || !report.CertOK || !report.certificatePolicyOK() {
+		return false
+	}
+	for _, ref := range report.References {
+		if !signatureEvidencePath(ref.Path) {
+			return false
+		}
+	}
+	return true
+}
+
+// signatureWriteXML 编码带OFD命名空间的签名文件
+// 入参: name 根节点名称, value 内容
+// 返回: []byte XML, error 错误信息
+func signatureWriteXML(name string, value any) ([]byte, error) {
+	var out bytes.Buffer
+	out.WriteString(xml.Header)
+	err := xml.NewEncoder(&out).EncodeElement(value, xml.StartElement{Name: xml.Name{Space: ofdNamespace2016, Local: name}})
+	return out.Bytes(), err
+}
+
+// signatureWriteAvailableInView 在底包与覆盖层中分配不冲突的可用路径
+// 入参: view 底包读取器, overlay 覆盖层, name 候选路径
+// 返回: string 可用路径
+func signatureWriteAvailableInView(view *Reader, overlay map[string][]byte, name string) string {
+	original := name
+	ignoreCase := view != nil && view.compatibility.IgnorePathCase
+	for i := 1; ; i++ {
+		clean := cleanPackagePath(name)
+		_, inOverlay := overlay[clean]
+		if !inOverlay && ignoreCase {
+			for existing := range overlay {
+				if strings.EqualFold(cleanPackagePath(existing), clean) {
+					inOverlay = true
+					break
+				}
+			}
+		}
+		occupied := inOverlay
+		if !occupied && view != nil {
+			occupied = view.hasPackageFile(clean)
+		}
+		if !occupied {
+			return clean
+		}
+		name = path.Join(path.Dir(original), strconv.Itoa(i)+"_"+path.Base(original))
+	}
+}
+
+// signatureWriteZIPOverlayTo 写出已回验包内容，对未修改ZIP源条目采用OpenRaw与CreateRaw原样直通
+// 入参: ctx 取消上下文, writer 目标写入器, baseZip 只读底包, encSource 加密只读源, overlay 增量覆盖层, removed 已删除条目集合, compression 压缩选项, entryLimit 单条目解压字节上限
+// 返回: error 写出或取消错误
+func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *zip.Reader, encSource *encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, compression CompressionOptions, entryLimit int64) error {
+	all := make(map[string]*zip.File)
+	namesSet := make(map[string]bool, len(overlay))
+	if baseZip != nil {
+		for _, zf := range baseZip.File {
+			if zf.FileInfo().IsDir() {
+				continue
+			}
+			clean := cleanPackagePath(zf.Name)
+			if removed[clean] {
+				continue
+			}
+			all[clean] = zf
+			namesSet[clean] = true
+		}
+	} else if encSource != nil {
+		for _, name := range encSource.names() {
+			if !removed[name] {
+				namesSet[name] = true
+			}
+		}
+	}
+	for name := range overlay {
+		clean := cleanPackagePath(name)
+		if !removed[clean] {
+			namesSet[clean] = true
+		}
+	}
+	names := slices.Sorted(maps.Keys(namesSet))
+	buffered, bw := wrapBufferedOutput(writer)
+	w := zip.NewWriter(buffered)
+	configureArchive(w, compression)
+	var copyBuf []byte
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if data, changed := overlay[name]; changed {
+			method := uint16(zip.Deflate)
+			if isPrecompressedOutputData(name, data) {
+				method = zip.Store
+			}
+			f, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(f, imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}); err != nil {
+				return err
+			}
+			continue
+		}
+		if zf, ok := all[name]; ok {
+			if compression.Mode == CompressionUnchanged {
+				rawReader, err := zf.OpenRaw()
+				if err != nil {
+					return err
+				}
+				fh := zf.FileHeader
+				fh.Name = name
+				fh.Comment = ""
+				fh.Flags &^= 0x800
+				fh.NonUTF8 = false
+				prepareOutputHeader(&fh, zf.Method, zf.UncompressedSize64, zf.CompressedSize64, zf.CRC32)
+				rawWriter, err := w.CreateRaw(&fh)
+				if err != nil {
+					return err
+				}
+				if copyBuf == nil {
+					copyBuf = make([]byte, 64<<10)
+				}
+				if _, err := io.CopyBuffer(rawWriter, imageInput{ReadCloser: io.NopCloser(rawReader), ctx: ctx}, copyBuf); err != nil {
+					return err
+				}
+				continue
+			}
+			rc, err := zf.Open()
+			if err != nil {
+				return err
+			}
+			if entryLimit > 0 {
+				rc = &limitedEntryReader{ReadCloser: rc, name: name, remaining: entryLimit, limit: entryLimit}
+			}
+			f, err := w.Create(name)
+			if err != nil {
+				_ = rc.Close()
+				return err
+			}
+			if copyBuf == nil {
+				copyBuf = make([]byte, 64<<10)
+			}
+			_, copyErr := io.CopyBuffer(f, imageInput{ReadCloser: rc, ctx: ctx}, copyBuf)
+			closeErr := rc.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			continue
+		}
+		if encSource != nil && encSource.has(name) {
+			rc, err := encSource.open(name)
+			if err != nil {
+				return err
+			}
+			f, err := w.Create(name)
+			if err != nil {
+				_ = rc.Close()
+				return err
+			}
+			if copyBuf == nil {
+				copyBuf = make([]byte, 64<<10)
+			}
+			_, copyErr := io.CopyBuffer(f, imageInput{ReadCloser: rc, ctx: ctx}, copyBuf)
+			closeErr := rc.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			continue
+		}
+		return fmt.Errorf("missing package file: %s", name)
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// isSignatureListFile 流式探测首标签判断包内路径是否指向标准OFD签名列表XML文件
+// 入参: ctx 取消上下文, name 包内路径
+// 返回: bool 是否签名列表文件, error 取消错误
+func (r *Reader) isSignatureListFile(ctx context.Context, name string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	clean := cleanPackagePath(name)
+	if !validPackagePath(clean) || clean == "OFD.xml" || !strings.EqualFold(path.Ext(clean), ".xml") {
+		return false, nil
+	}
+	rootName, ok, err := r.probeRootElementContext(ctx, clean)
+	if err != nil {
+		return false, err
+	}
+	if !ok || rootName.Local != "Signatures" || classifyOFDNamespace(rootName.Space) == ofdXMLUnknown {
+		return false, ctx.Err()
+	}
+	raw, err := r.readFileViewContext(ctx, clean)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+	var sigList struct {
+		XMLName xml.Name `xml:"Signatures"`
+	}
+	if err := xml.Unmarshal(raw, &sigList); err != nil || sigList.XMLName.Local != "Signatures" || classifyOFDNamespace(sigList.XMLName.Space) == ofdXMLUnknown {
+		return false, ctx.Err()
+	}
+	return true, ctx.Err()
 }
 
 // mergeActiveListUnscopedSignatures 在覆写OFD活动入口前并入原活动列表中仍由同文档其他版本或主入口依赖的保留签名
@@ -2791,18 +3008,6 @@ func (r *Reader) filterSignatureListXMLForCurrentDocument(ctx context.Context, l
 	return editorPatchXML(data, patches), ctx.Err()
 }
 
-// pathInAnyDir 判断包内路径是否位于目录集合中的任一目录之下
-// 入参: name 规范化包内路径, dirs 目录集合
-// 返回: bool 是否命中目录集合
-func pathInAnyDir(name string, dirs map[string]bool) bool {
-	for dir := range dirs {
-		if dir != "" && dir != "." && strings.HasPrefix(name, dir+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // primaryActiveListSignatureKeys 筛选原活动列表中归属当前文档主入口且非其他文档的签名键
 // 入参: ctx 取消上下文, activeListPath 原活动签名列表路径, activeList 原活动签名列表
 // 返回: map[[2]string]bool 主入口签名键集合, error 读取或取消错误
@@ -2980,34 +3185,6 @@ func (r *Reader) activeEntryBelongsToScope(ctx context.Context, cleanList, sigPa
 	return fallbackClaim()
 }
 
-// signatureEvidencePath 判断包内路径是否位于ImportPages生成的原始签名凭据目录
-// 入参: name 包内路径
-// 返回: bool 是否原始签名凭据路径
-func signatureEvidencePath(name string) bool {
-	clean := cleanPackagePath(name)
-	return validPackagePath(clean) && (strings.HasPrefix(clean, "Signs/Signed/") || strings.Contains(clean, "/Signs/Signed/"))
-}
-
-// signatureImportedEvidenceValid 判断签名报告是否为原始凭据与密码学校验均有效的导入迁移签章
-// 入参: report 签名验证报告
-// 返回: bool 是否有效的导入迁移签章
-func signatureImportedEvidenceValid(report SignatureVerifyReport) bool {
-	if report.Error != "" || report.StampPositionError != "" || !report.DigestOK || len(report.References) == 0 || !referencesOK(report.References) ||
-		report.CoverageChecked && !report.CoverageOK ||
-		!report.DataHashChecked || report.DataHashOK ||
-		!report.SignedValueChecked || !report.SignedValueOK ||
-		!report.SealChecked || !report.SealOK || report.SealMatchChecked && !report.SealMatchOK ||
-		!report.CertChecked || !report.CertOK || !report.certificatePolicyOK() {
-		return false
-	}
-	for _, ref := range report.References {
-		if !signatureEvidencePath(ref.Path) {
-			return false
-		}
-	}
-	return true
-}
-
 // appendSignatureListProtectedFiles 收集独立签名列表中当前视图归属签名的自有文件与摘要保护路径
 // 入参: ctx 取消上下文, listPath 规范化签名列表路径, dst 目标保护路径集合
 // 返回: error 读取、解析或取消错误
@@ -3166,279 +3343,6 @@ func (r *Reader) hasVersionSignatureID(ctx context.Context, id, excludeList stri
 	return false, ctx.Err()
 }
 
-// signatureWriteXML 编码带OFD命名空间的签名文件
-// 入参: name 根节点名称, value 内容
-// 返回: []byte XML, error 错误信息
-func signatureWriteXML(name string, value any) ([]byte, error) {
-	var out bytes.Buffer
-	out.WriteString(xml.Header)
-	err := xml.NewEncoder(&out).EncodeElement(value, xml.StartElement{Name: xml.Name{Space: ofdNamespace2016, Local: name}})
-	return out.Bytes(), err
-}
-
-// signatureWriteAvailableInView 在底包与覆盖层中分配不冲突的可用路径
-// 入参: view 底包读取器, overlay 覆盖层, name 候选路径
-// 返回: string 可用路径
-func signatureWriteAvailableInView(view *Reader, overlay map[string][]byte, name string) string {
-	original := name
-	ignoreCase := view != nil && view.compatibility.IgnorePathCase
-	for i := 1; ; i++ {
-		clean := cleanPackagePath(name)
-		_, inOverlay := overlay[clean]
-		if !inOverlay && ignoreCase {
-			for existing := range overlay {
-				if strings.EqualFold(cleanPackagePath(existing), clean) {
-					inOverlay = true
-					break
-				}
-			}
-		}
-		occupied := inOverlay
-		if !occupied && view != nil {
-			occupied = view.hasPackageFile(clean)
-		}
-		if !occupied {
-			return clean
-		}
-		name = path.Join(path.Dir(original), strconv.Itoa(i)+"_"+path.Base(original))
-	}
-}
-
-// signatureWriteZIPOverlayTo 写出已回验包内容，对未修改ZIP源条目采用OpenRaw与CreateRaw原样直通
-// 入参: ctx 取消上下文, writer 目标写入器, baseZip 只读底包, encSource 加密只读源, overlay 增量覆盖层, removed 已删除条目集合, compression 压缩选项, entryLimit 单条目解压字节上限
-// 返回: error 写出或取消错误
-func signatureWriteZIPOverlayTo(ctx context.Context, writer io.Writer, baseZip *zip.Reader, encSource *encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, compression CompressionOptions, entryLimit int64) error {
-	all := make(map[string]*zip.File)
-	namesSet := make(map[string]bool, len(overlay))
-	if baseZip != nil {
-		for _, zf := range baseZip.File {
-			if zf.FileInfo().IsDir() {
-				continue
-			}
-			clean := cleanPackagePath(zf.Name)
-			if removed[clean] {
-				continue
-			}
-			all[clean] = zf
-			namesSet[clean] = true
-		}
-	} else if encSource != nil {
-		for _, name := range encSource.names() {
-			if !removed[name] {
-				namesSet[name] = true
-			}
-		}
-	}
-	for name := range overlay {
-		clean := cleanPackagePath(name)
-		if !removed[clean] {
-			namesSet[clean] = true
-		}
-	}
-	names := slices.Sorted(maps.Keys(namesSet))
-	buffered, bw := wrapBufferedOutput(writer)
-	w := zip.NewWriter(buffered)
-	configureArchive(w, compression)
-	var copyBuf []byte
-	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if data, changed := overlay[name]; changed {
-			method := uint16(zip.Deflate)
-			if isPrecompressedOutputData(name, data) {
-				method = zip.Store
-			}
-			f, err := w.CreateHeader(&zip.FileHeader{Name: name, Method: method})
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(f, imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}); err != nil {
-				return err
-			}
-			continue
-		}
-		if zf, ok := all[name]; ok {
-			if compression.Mode == CompressionUnchanged {
-				rawReader, err := zf.OpenRaw()
-				if err != nil {
-					return err
-				}
-				fh := zf.FileHeader
-				fh.Name = name
-				fh.Comment = ""
-				fh.Flags &^= 0x800
-				fh.NonUTF8 = false
-				prepareOutputHeader(&fh, zf.Method, zf.UncompressedSize64, zf.CompressedSize64, zf.CRC32)
-				rawWriter, err := w.CreateRaw(&fh)
-				if err != nil {
-					return err
-				}
-				if copyBuf == nil {
-					copyBuf = make([]byte, 64<<10)
-				}
-				if _, err := io.CopyBuffer(rawWriter, imageInput{ReadCloser: io.NopCloser(rawReader), ctx: ctx}, copyBuf); err != nil {
-					return err
-				}
-				continue
-			}
-			rc, err := zf.Open()
-			if err != nil {
-				return err
-			}
-			if entryLimit > 0 {
-				rc = &limitedEntryReader{ReadCloser: rc, name: name, remaining: entryLimit, limit: entryLimit}
-			}
-			f, err := w.Create(name)
-			if err != nil {
-				_ = rc.Close()
-				return err
-			}
-			if copyBuf == nil {
-				copyBuf = make([]byte, 64<<10)
-			}
-			_, copyErr := io.CopyBuffer(f, imageInput{ReadCloser: rc, ctx: ctx}, copyBuf)
-			closeErr := rc.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			continue
-		}
-		if encSource != nil && encSource.has(name) {
-			rc, err := encSource.open(name)
-			if err != nil {
-				return err
-			}
-			f, err := w.Create(name)
-			if err != nil {
-				_ = rc.Close()
-				return err
-			}
-			if copyBuf == nil {
-				copyBuf = make([]byte, 64<<10)
-			}
-			_, copyErr := io.CopyBuffer(f, imageInput{ReadCloser: rc, ctx: ctx}, copyBuf)
-			closeErr := rc.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-			continue
-		}
-		return fmt.Errorf("missing package file: %s", name)
-	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	if bw != nil {
-		if err := bw.Flush(); err != nil {
-			return err
-		}
-	}
-	return ctx.Err()
-}
-
-// PrepareDocumentSignatures 为包内尚无Signatures声明的各文档预先声明签名入口，便于多文档依次签署，支持撤销重做
-// 返回: error 依赖冲突、读取或结构错误
-func (e *Editor) PrepareDocumentSignatures() error {
-	return e.PrepareDocumentSignaturesContext(context.Background())
-}
-
-// PrepareDocumentSignaturesContext 为包内各文档预先声明签名入口并响应取消，失败时不改变文档和历史
-// 入参: ctx 取消上下文
-// 返回: error 依赖冲突、读取、结构或取消错误
-func (e *Editor) PrepareDocumentSignaturesContext(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	reader, err := e.readerContext(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	if reader.ofd == nil || len(reader.ofd.DocBody) == 0 {
-		return fmt.Errorf("no docbody found")
-	}
-	pending := false
-	for _, body := range reader.ofd.DocBody {
-		if body.Signatures == "" {
-			pending = true
-			break
-		}
-	}
-	if !pending {
-		return nil
-	}
-	protected, _, err := reader.signatureRemovalProtected(ctx, "", nil, false)
-	if err != nil {
-		return err
-	}
-	ofdPath := reader.resolvePackagePath("OFD.xml")
-	if protected["OFD.xml"] || protected[ofdPath] {
-		return fmt.Errorf("%w: protected file OFD.xml", ErrOFDEntryProtected)
-	}
-	ofdData, err := reader.readFileViewContext(ctx, ofdPath)
-	if err != nil {
-		return err
-	}
-	parts := make(map[string][]byte)
-	updatedOFD, err := prepareDocumentSignatureEntries(ctx, reader, ofdData, parts, nil)
-	if err != nil {
-		return err
-	}
-	if updatedOFD == nil {
-		return nil
-	}
-	parts[ofdPath] = updatedOFD
-	for file, data := range reader.files {
-		if _, changed := parts[file]; !changed {
-			parts[file] = data
-		}
-	}
-	reader.files = parts
-	return e.commitResourceSnapshot(ctx, reader)
-}
-
-// RemoveSignature 移除当前文档版本的指定签名及外观，支持撤销重做
-// 仅清理无其他引用的签名文件，依赖冲突时不修改文档
-// 入参: id 签名标识
-// 返回: error 标识、依赖或读取错误
-func (e *Editor) RemoveSignature(id string) error {
-	return e.RemoveSignatureContext(context.Background(), id)
-}
-
-// RemoveSignatureContext 移除指定签名，取消或失败时不改变文档和历史
-// 入参: ctx 取消上下文, id 签名标识
-// 返回: error 标识、依赖、读取或取消错误
-func (e *Editor) RemoveSignatureContext(ctx context.Context, id string) error {
-	if id == "" {
-		return fmt.Errorf("empty signature ID")
-	}
-	return e.removeSignatures(ctx, id)
-}
-
-// ClearSignatures 清空当前文档版本的签名及外观，保留其他文档和版本的引用
-// 无签名时不产生历史记录，依赖冲突时不修改文档
-// 返回: error 依赖或读取错误
-func (e *Editor) ClearSignatures() error {
-	return e.ClearSignaturesContext(context.Background())
-}
-
-// ClearSignaturesContext 清空当前签名，取消或失败时不改变文档和历史
-// 入参: ctx 取消上下文
-// 返回: error 依赖、读取或取消错误
-func (e *Editor) ClearSignaturesContext(ctx context.Context) error {
-	return e.removeSignatures(ctx, "")
-}
-
 // OFDEntrySignatureProtected 判断包内是否存在签名保护OFD.xml入口，不要求证书、私钥或重算摘要
 // 入参: ctx 取消上下文，nil使用后台上下文
 // 返回: bool 是否受签名保护, error 读取、结构或取消错误
@@ -3532,473 +3436,6 @@ func (r *Reader) SignToOutput(ctx context.Context, output Output, options Signat
 		return n, err
 	}
 	return n, tx.Commit()
-}
-
-// SignTo 将编辑器序列化为最终文件后签署，保留或显式覆盖加密策略
-// 不修改编辑器状态；OnWriteProgress可在准备、签署和加密阶段取消，准备失败不写入目标
-// 输出目标不得覆盖源文件；目标自身写入失败时调用方应丢弃部分输出
-// 入参: writer 输出目标, options 签署选项
-// 返回: int64 写出字节数, error 错误信息
-func (e *Editor) SignTo(writer io.Writer, options SignatureWriteOptions) (int64, error) {
-	return e.SignToContext(context.Background(), writer, options)
-}
-
-// SignToContext 序列化独立输出后签署，取消时保留编辑状态和历史
-// 入参: ctx 取消上下文，nil使用后台上下文, writer 输出目标, options 签署选项
-// 返回: int64 写出字节数, error 签署或取消错误
-func (e *Editor) SignToContext(ctx context.Context, writer io.Writer, options SignatureWriteOptions) (int64, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if writer == nil || e == nil {
-		return 0, fmt.Errorf("nil signature editor or writer")
-	}
-	if err := sameOutputFile(e.sourceFile, writer); err != nil {
-		return 0, err
-	}
-	if options.Encryption == nil && e.encryption != nil && e.encryption.options == nil {
-		return 0, ErrEncryptionPolicyRequired
-	}
-	snapshot, err := e.outputSnapshot(ctx, WriteOptions{})
-	if err != nil {
-		return 0, err
-	}
-	defer snapshot.output.release()
-	encryptSpill := e.encryption != nil || options.Encryption != nil
-	snapshot.output.noPlaintextSpill = encryptSpill
-	plain := editorSnapshotBuffer{spillLimit: e.runtime.snapshotSpillLimit(), encryptSpill: encryptSpill}
-	defer func() { _ = plain.Close() }()
-	if _, err := snapshot.writePlaintext(&plain); err != nil {
-		return 0, err
-	}
-	r, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, WithRuntime(e.runtime), WithCompatibility(e.compatibility))
-	if err != nil {
-		return 0, err
-	}
-	defer r.Close()
-	if e.source != nil {
-		docReader, docErr := r.DocumentContext(ctx, e.source.reader.DocumentIndex())
-		if docErr != nil {
-			return 0, docErr
-		}
-		defer docReader.Close()
-		r = docReader
-		if e.source.reader.selectedVersion != nil {
-			verReader, verErr := r.DocumentVersionContext(ctx, *e.source.reader.selectedVersion)
-			if verErr != nil {
-				return 0, verErr
-			}
-			defer verReader.Close()
-			r = verReader
-		}
-	}
-	r.encryption = e.encryption
-	r.bindEncryptionHold()
-	if options.OnProgress == nil {
-		options.progress = editorProgress(e.OnWriteProgress)
-	}
-	return r.SignToContext(ctx, writer, options)
-}
-
-// observe 记录已有签章标识的编号上限，其他命名形式保持不变
-// 入参: id 已有标识
-func (s *signatureIDSequence) observe(id string) {
-	n, err := strconv.ParseUint(strings.TrimPrefix(id, "s"), 10, 64)
-	if err == nil && n > uint64(*s) {
-		*s = signatureIDSequence(n)
-	}
-}
-
-// next 分配采用sNNN格式的签章标识
-// 返回: string 新标识, error 编号耗尽错误
-func (s *signatureIDSequence) next() (string, error) {
-	if uint64(*s) == ^uint64(0) {
-		return "", fmt.Errorf("signature ID exhausted")
-	}
-	*s++
-	return "s" + strconv.FormatUint(uint64(*s), 10), nil
-}
-
-// removeSignatures 在独立快照中移除签名入口，校验保留依赖后提交历史
-// 入参: ctx 取消上下文, id 签名标识，空值清空
-// 返回: error 标识、依赖、结构或取消错误
-func (e *Editor) removeSignatures(ctx context.Context, id string) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	reader, err := e.readerContext(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	doc, err := reader.docContext(ctx)
-	if err != nil {
-		return err
-	}
-	if doc.Signatures == "" {
-		if id != "" {
-			return fmt.Errorf("signature not found: %s", id)
-		}
-		return nil
-	}
-	name := reader.resolvePackagePath(reader.ResPath(doc.Signatures))
-	data, err := reader.readFileViewContext(ctx, name)
-	if err != nil {
-		return err
-	}
-	root, err := parseEditorXMLContext(ctx, data)
-	if err != nil {
-		return err
-	}
-	var sigList Signatures
-	if err := xml.Unmarshal(data, &sigList); err != nil {
-		return err
-	}
-	currentEntries, err := reader.viewSignatureEntries(ctx, name, sigList)
-	if err != nil {
-		return err
-	}
-	docKeepKeys, docScoped, err := reader.currentDocumentSignatureKeys(ctx, name, sigList)
-	if err != nil {
-		return err
-	}
-	allowed := make(map[[2]string]bool, len(currentEntries))
-	for _, entry := range currentEntries {
-		allowed[[2]string{entry.ID, entry.BaseLoc}] = true
-	}
-	removed := make(map[string]bool)
-	candidates := make(map[string]bool)
-	retainedOther := make(map[[2]string]bool)
-	var patches []editorXMLPatch
-	remainingCurrent := 0
-	remainingOtherVersion := 0
-	cleanName := name
-	ofdPath := reader.resolvePackagePath("OFD.xml")
-	for _, node := range root.children {
-		if !node.matchesOFD("Signature") {
-			continue
-		}
-		key := [2]string{node.attr("ID"), node.attr("BaseLoc")}
-		sigPath := cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
-		if !allowed[key] {
-			inCurrentDoc := !docScoped || (validPackagePath(sigPath) && docKeepKeys[[2]string{node.attr("ID"), sigPath}])
-			if inCurrentDoc {
-				if reader.versionInfo == nil && id != "" && node.attr("ID") == id {
-					return fmt.Errorf("%w: signature %s belongs to a document version", ErrSignatureDependency, id)
-				}
-				remainingOtherVersion++
-				retainedOther[[2]string{node.attr("ID"), sigPath}] = true
-			}
-			continue
-		}
-		if id != "" && node.attr("ID") != id {
-			remainingCurrent++
-			continue
-		}
-		location := signatureRefPath(name, node.attr("BaseLoc"))
-		if !validPackagePath(location) {
-			return fmt.Errorf("invalid signature path: %s", node.attr("BaseLoc"))
-		}
-		files, _, err := reader.signatureRemovalFiles(ctx, location)
-		if err != nil {
-			return err
-		}
-		maps.Copy(candidates, files)
-		removed[node.attr("ID")] = true
-		patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
-	}
-	if id != "" && !removed[id] {
-		if reader.versionInfo == nil && reader.currentVersioned() {
-			inVersion, verErr := reader.hasVersionSignatureID(ctx, id, name)
-			if verErr != nil {
-				return verErr
-			}
-			if inVersion {
-				return fmt.Errorf("%w: signature %s belongs to a document version", ErrSignatureDependency, id)
-			}
-		}
-		return fmt.Errorf("signature not found: %s", id)
-	}
-	if len(removed) == 0 {
-		return nil
-	}
-	remainingSameDoc := remainingCurrent + remainingOtherVersion
-	listShared := false
-	if reader.versionInfo != nil {
-		listShared, err = reader.versionSignatureListShared(ctx, name)
-		if err != nil {
-			return err
-		}
-	}
-	protected, dependencies, err := reader.signatureRemovalProtected(ctx, name, removed, reader.versionInfo != nil && !listShared)
-	if err != nil {
-		return err
-	}
-	parts := make(map[string][]byte)
-	detachedPrunedList := ""
-	if reader.versionInfo != nil {
-		if listShared {
-			return fmt.Errorf("%w: version shares signature list %s", ErrSignatureDependency, name)
-		}
-		if dependencies[cleanName] {
-			return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, name)
-		}
-		for file := range candidates {
-			if dependencies[file] {
-				return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, file)
-			}
-		}
-		removeListFromManifest := false
-		bodySigPath := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", reader.ofd.DocBody[reader.documentIndex].Signatures))
-		isActiveList := cleanName == bodySigPath
-		if remainingCurrent != 0 {
-			parts[name] = editorPatchXML(data, patches)
-		} else if !isActiveList {
-			candidates[name] = true
-			removeListFromManifest = true
-		} else if remainingOtherVersion == 0 {
-			fallbackList, err := reader.findAnyRetainedVersionSignatureList(ctx, name)
-			if err != nil {
-				return err
-			}
-			entry, err := reader.readFileViewContext(ctx, ofdPath)
-			if err != nil {
-				return err
-			}
-			ofd, err := parseEditorXMLContext(ctx, entry)
-			if err != nil {
-				return err
-			}
-			body := ofd.childAt("DocBody", reader.documentIndex)
-			if body == nil {
-				return fmt.Errorf("missing document body")
-			}
-			node := body.child("Signatures")
-			if node == nil {
-				return fmt.Errorf("missing document signatures entry")
-			}
-			if fallbackList != "" {
-				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
-			} else {
-				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
-			}
-			candidates[name] = true
-		} else {
-			fallbackList := ""
-			if !protected["OFD.xml"] && !protected[ofdPath] {
-				fallbackList, err = reader.findRetainedVersionSignatureList(ctx, name, retainedOther)
-				if err != nil {
-					return err
-				}
-			}
-			if fallbackList != "" {
-				entry, err := reader.readFileViewContext(ctx, ofdPath)
-				if err != nil {
-					return err
-				}
-				ofd, err := parseEditorXMLContext(ctx, entry)
-				if err != nil {
-					return err
-				}
-				body := ofd.childAt("DocBody", reader.documentIndex)
-				if body == nil {
-					return fmt.Errorf("missing document body")
-				}
-				node := body.child("Signatures")
-				if node == nil {
-					return fmt.Errorf("missing document signatures entry")
-				}
-				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
-				candidates[name] = true
-			} else {
-				parts[name] = editorPatchXML(data, patches)
-				removeListFromManifest = true
-			}
-		}
-		used, err := reader.versionFileDependencies(ctx, reader.documentRoot, nil, nil)
-		if err != nil {
-			return err
-		}
-		removedFiles := maps.Clone(candidates)
-		for file := range used {
-			delete(removedFiles, file)
-		}
-		if removeListFromManifest {
-			removedFiles[cleanName] = true
-		}
-		shared, err := reader.versionSharedFiles(ctx)
-		if err != nil {
-			return err
-		}
-		verLoc := reader.resolvePackagePath(reader.versionInfo.Location)
-		if shared[verLoc] && !protected[verLoc] {
-			otherRef := false
-			for docIdx := range reader.DocumentCount() {
-				if !reader.ofd.DocBody[docIdx].versioned {
-					continue
-				}
-				otherFiles, otherErr := reader.documentNonCurrentVersionFiles(ctx, docIdx)
-				if otherErr != nil {
-					return otherErr
-				}
-				if otherFiles[verLoc] {
-					otherRef = true
-					break
-				}
-			}
-			if !otherRef {
-				var otherDocs []int
-				for docIdx := range reader.DocumentCount() {
-					if docIdx != reader.documentIndex {
-						otherDocs = append(otherDocs, docIdx)
-					}
-				}
-				if len(otherDocs) != 0 {
-					otherFiles, otherErr := reader.documentFiles(ctx, otherDocs...)
-					if otherErr != nil {
-						return otherErr
-					}
-					otherRef = otherFiles[verLoc]
-				}
-			}
-			if !otherRef {
-				delete(shared, verLoc)
-			}
-		}
-		if err := reader.versionManifest(ctx, parts, nil, used, shared, removedFiles); err != nil {
-			return err
-		}
-	} else {
-		for file := range candidates {
-			if dependencies[file] {
-				return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, file)
-			}
-		}
-		versions, err := reader.DocumentVersionsContext(ctx)
-		if err != nil {
-			return err
-		}
-		for _, version := range versions {
-			for _, file := range version.Files {
-				if cleanPackagePath(file.Location) == cleanName {
-					return fmt.Errorf("%w: version %s uses %s", ErrSignatureDependency, version.ID, name)
-				}
-			}
-		}
-		sharedWithOtherDoc, shareErr := reader.signatureListSharedWithOtherDoc(ctx, cleanName)
-		if shareErr != nil {
-			return shareErr
-		}
-		entry, err := reader.readFileViewContext(ctx, ofdPath)
-		if err != nil {
-			return err
-		}
-		ofd, err := parseEditorXMLContext(ctx, entry)
-		if err != nil {
-			return err
-		}
-		body := ofd.childAt("DocBody", reader.documentIndex)
-		if body == nil {
-			return fmt.Errorf("missing document body")
-		}
-		node := body.child("Signatures")
-		if node == nil {
-			return fmt.Errorf("missing document signatures entry")
-		}
-		if remainingSameDoc == 0 {
-			if !sharedWithOtherDoc && dependencies[cleanName] {
-				return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, name)
-			}
-			fallbackList := ""
-			if reader.currentVersioned() {
-				fallbackList, err = reader.findAnyRetainedVersionSignatureList(ctx, name)
-				if err != nil {
-					return err
-				}
-			}
-			if fallbackList != "" {
-				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
-			} else {
-				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
-			}
-			if !sharedWithOtherDoc {
-				candidates[name] = true
-			} else if !dependencies[cleanName] {
-				prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanName, data, reader.documentIndex, nil)
-				if pruneErr != nil {
-					return pruneErr
-				}
-				if prunedOrig != nil {
-					parts[cleanName] = prunedOrig
-					detachedPrunedList = cleanName
-				}
-			}
-		} else {
-			patched := editorPatchXML(data, patches)
-			if sharedWithOtherDoc {
-				filtered, filterErr := reader.filterSignatureListXMLForCurrentDocument(ctx, cleanName, patched)
-				if filterErr != nil {
-					return filterErr
-				}
-				target := packageAvailableName(reader, parts, cleanName)
-				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+target))})
-				parts[target] = filtered
-				if !dependencies[cleanName] {
-					prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanName, data, reader.documentIndex, nil)
-					if pruneErr != nil {
-						return pruneErr
-					}
-					if prunedOrig != nil {
-						parts[cleanName] = prunedOrig
-						detachedPrunedList = cleanName
-					}
-				}
-			} else {
-				if dependencies[cleanName] {
-					return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, name)
-				}
-				parts[cleanName] = patched
-			}
-		}
-	}
-	for file, updated := range parts {
-		clean := cleanPackagePath(file)
-		if detachedPrunedList != "" && clean == detachedPrunedList && !dependencies[clean] {
-			continue
-		}
-		if !protected[file] {
-			continue
-		}
-		same, err := packageDataEqual(ctx, reader, file, updated)
-		if err != nil {
-			return err
-		}
-		if !same {
-			if strings.EqualFold(file, "OFD.xml") {
-				return fmt.Errorf("%w: protected file %s", ErrOFDEntryProtected, file)
-			}
-			return fmt.Errorf("%w: protected file %s", ErrSignatureDependency, file)
-		}
-	}
-	for file, data := range reader.files {
-		if _, changed := parts[file]; !changed {
-			parts[file] = data
-		}
-	}
-	reader.files = parts
-	for file := range protected {
-		delete(candidates, file)
-	}
-	if err := reader.retireVersionFiles(ctx, candidates); err != nil {
-		return err
-	}
-	return e.commitResourceSnapshot(ctx, reader)
 }
 
 // signatureRemovalFiles 区分签名自有文件和摘要保护内容，正文不作为删除候选
@@ -4716,4 +4153,567 @@ func (r *Reader) signatureRemovalProtected(ctx context.Context, selected string,
 		delete(dependencies, name)
 	}
 	return protected, dependencies, ctx.Err()
+}
+
+// PrepareDocumentSignatures 为包内尚无Signatures声明的各文档预先声明签名入口，便于多文档依次签署，支持撤销重做
+// 返回: error 依赖冲突、读取或结构错误
+func (e *Editor) PrepareDocumentSignatures() error {
+	return e.PrepareDocumentSignaturesContext(context.Background())
+}
+
+// PrepareDocumentSignaturesContext 为包内各文档预先声明签名入口并响应取消，失败时不改变文档和历史
+// 入参: ctx 取消上下文
+// 返回: error 依赖冲突、读取、结构或取消错误
+func (e *Editor) PrepareDocumentSignaturesContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reader, err := e.readerContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	if reader.ofd == nil || len(reader.ofd.DocBody) == 0 {
+		return fmt.Errorf("no docbody found")
+	}
+	pending := false
+	for _, body := range reader.ofd.DocBody {
+		if body.Signatures == "" {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		return nil
+	}
+	protected, _, err := reader.signatureRemovalProtected(ctx, "", nil, false)
+	if err != nil {
+		return err
+	}
+	ofdPath := reader.resolvePackagePath("OFD.xml")
+	if protected["OFD.xml"] || protected[ofdPath] {
+		return fmt.Errorf("%w: protected file OFD.xml", ErrOFDEntryProtected)
+	}
+	ofdData, err := reader.readFileViewContext(ctx, ofdPath)
+	if err != nil {
+		return err
+	}
+	parts := make(map[string][]byte)
+	updatedOFD, err := prepareDocumentSignatureEntries(ctx, reader, ofdData, parts, nil)
+	if err != nil {
+		return err
+	}
+	if updatedOFD == nil {
+		return nil
+	}
+	parts[ofdPath] = updatedOFD
+	for file, data := range reader.files {
+		if _, changed := parts[file]; !changed {
+			parts[file] = data
+		}
+	}
+	reader.files = parts
+	return e.commitResourceSnapshot(ctx, reader)
+}
+
+// RemoveSignature 移除当前文档版本的指定签名及外观，支持撤销重做
+// 仅清理无其他引用的签名文件，依赖冲突时不修改文档
+// 入参: id 签名标识
+// 返回: error 标识、依赖或读取错误
+func (e *Editor) RemoveSignature(id string) error {
+	return e.RemoveSignatureContext(context.Background(), id)
+}
+
+// RemoveSignatureContext 移除指定签名，取消或失败时不改变文档和历史
+// 入参: ctx 取消上下文, id 签名标识
+// 返回: error 标识、依赖、读取或取消错误
+func (e *Editor) RemoveSignatureContext(ctx context.Context, id string) error {
+	if id == "" {
+		return fmt.Errorf("empty signature ID")
+	}
+	return e.removeSignatures(ctx, id)
+}
+
+// ClearSignatures 清空当前文档版本的签名及外观，保留其他文档和版本的引用
+// 无签名时不产生历史记录，依赖冲突时不修改文档
+// 返回: error 依赖或读取错误
+func (e *Editor) ClearSignatures() error {
+	return e.ClearSignaturesContext(context.Background())
+}
+
+// ClearSignaturesContext 清空当前签名，取消或失败时不改变文档和历史
+// 入参: ctx 取消上下文
+// 返回: error 依赖、读取或取消错误
+func (e *Editor) ClearSignaturesContext(ctx context.Context) error {
+	return e.removeSignatures(ctx, "")
+}
+
+// SignTo 将编辑器序列化为最终文件后签署，保留或显式覆盖加密策略
+// 不修改编辑器状态；OnWriteProgress可在准备、签署和加密阶段取消，准备失败不写入目标
+// 输出目标不得覆盖源文件；目标自身写入失败时调用方应丢弃部分输出
+// 入参: writer 输出目标, options 签署选项
+// 返回: int64 写出字节数, error 错误信息
+func (e *Editor) SignTo(writer io.Writer, options SignatureWriteOptions) (int64, error) {
+	return e.SignToContext(context.Background(), writer, options)
+}
+
+// SignToContext 序列化独立输出后签署，取消时保留编辑状态和历史
+// 入参: ctx 取消上下文，nil使用后台上下文, writer 输出目标, options 签署选项
+// 返回: int64 写出字节数, error 签署或取消错误
+func (e *Editor) SignToContext(ctx context.Context, writer io.Writer, options SignatureWriteOptions) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if writer == nil || e == nil {
+		return 0, fmt.Errorf("nil signature editor or writer")
+	}
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	if options.Encryption == nil && e.encryption != nil && e.encryption.options == nil {
+		return 0, ErrEncryptionPolicyRequired
+	}
+	snapshot, err := e.outputSnapshot(ctx, WriteOptions{})
+	if err != nil {
+		return 0, err
+	}
+	defer snapshot.output.release()
+	encryptSpill := e.encryption != nil || options.Encryption != nil
+	snapshot.output.noPlaintextSpill = encryptSpill
+	plain := editorSnapshotBuffer{spillLimit: e.runtime.snapshotSpillLimit(), encryptSpill: encryptSpill}
+	defer func() { _ = plain.Close() }()
+	if _, err := snapshot.writePlaintext(&plain); err != nil {
+		return 0, err
+	}
+	r, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, WithRuntime(e.runtime), WithCompatibility(e.compatibility))
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	if e.source != nil {
+		docReader, docErr := r.DocumentContext(ctx, e.source.reader.DocumentIndex())
+		if docErr != nil {
+			return 0, docErr
+		}
+		defer docReader.Close()
+		r = docReader
+		if e.source.reader.selectedVersion != nil {
+			verReader, verErr := r.DocumentVersionContext(ctx, *e.source.reader.selectedVersion)
+			if verErr != nil {
+				return 0, verErr
+			}
+			defer verReader.Close()
+			r = verReader
+		}
+	}
+	r.encryption = e.encryption
+	r.bindEncryptionHold()
+	if options.OnProgress == nil {
+		options.progress = editorProgress(e.OnWriteProgress)
+	}
+	return r.SignToContext(ctx, writer, options)
+}
+
+// removeSignatures 在独立快照中移除签名入口，校验保留依赖后提交历史
+// 入参: ctx 取消上下文, id 签名标识，空值清空
+// 返回: error 标识、依赖、结构或取消错误
+func (e *Editor) removeSignatures(ctx context.Context, id string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reader, err := e.readerContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	doc, err := reader.docContext(ctx)
+	if err != nil {
+		return err
+	}
+	if doc.Signatures == "" {
+		if id != "" {
+			return fmt.Errorf("signature not found: %s", id)
+		}
+		return nil
+	}
+	name := reader.resolvePackagePath(reader.ResPath(doc.Signatures))
+	data, err := reader.readFileViewContext(ctx, name)
+	if err != nil {
+		return err
+	}
+	root, err := parseEditorXMLContext(ctx, data)
+	if err != nil {
+		return err
+	}
+	var sigList Signatures
+	if err := xml.Unmarshal(data, &sigList); err != nil {
+		return err
+	}
+	currentEntries, err := reader.viewSignatureEntries(ctx, name, sigList)
+	if err != nil {
+		return err
+	}
+	docKeepKeys, docScoped, err := reader.currentDocumentSignatureKeys(ctx, name, sigList)
+	if err != nil {
+		return err
+	}
+	allowed := make(map[[2]string]bool, len(currentEntries))
+	for _, entry := range currentEntries {
+		allowed[[2]string{entry.ID, entry.BaseLoc}] = true
+	}
+	removed := make(map[string]bool)
+	candidates := make(map[string]bool)
+	retainedOther := make(map[[2]string]bool)
+	var patches []editorXMLPatch
+	remainingCurrent := 0
+	remainingOtherVersion := 0
+	cleanName := name
+	ofdPath := reader.resolvePackagePath("OFD.xml")
+	for _, node := range root.children {
+		if !node.matchesOFD("Signature") {
+			continue
+		}
+		key := [2]string{node.attr("ID"), node.attr("BaseLoc")}
+		sigPath := cleanPackagePath(signatureRefPath(cleanName, node.attr("BaseLoc")))
+		if !allowed[key] {
+			inCurrentDoc := !docScoped || (validPackagePath(sigPath) && docKeepKeys[[2]string{node.attr("ID"), sigPath}])
+			if inCurrentDoc {
+				if reader.versionInfo == nil && id != "" && node.attr("ID") == id {
+					return fmt.Errorf("%w: signature %s belongs to a document version", ErrSignatureDependency, id)
+				}
+				remainingOtherVersion++
+				retainedOther[[2]string{node.attr("ID"), sigPath}] = true
+			}
+			continue
+		}
+		if id != "" && node.attr("ID") != id {
+			remainingCurrent++
+			continue
+		}
+		location := signatureRefPath(name, node.attr("BaseLoc"))
+		if !validPackagePath(location) {
+			return fmt.Errorf("invalid signature path: %s", node.attr("BaseLoc"))
+		}
+		files, _, err := reader.signatureRemovalFiles(ctx, location)
+		if err != nil {
+			return err
+		}
+		maps.Copy(candidates, files)
+		removed[node.attr("ID")] = true
+		patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
+	}
+	if id != "" && !removed[id] {
+		if reader.versionInfo == nil && reader.currentVersioned() {
+			inVersion, verErr := reader.hasVersionSignatureID(ctx, id, name)
+			if verErr != nil {
+				return verErr
+			}
+			if inVersion {
+				return fmt.Errorf("%w: signature %s belongs to a document version", ErrSignatureDependency, id)
+			}
+		}
+		return fmt.Errorf("signature not found: %s", id)
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	remainingSameDoc := remainingCurrent + remainingOtherVersion
+	listShared := false
+	if reader.versionInfo != nil {
+		listShared, err = reader.versionSignatureListShared(ctx, name)
+		if err != nil {
+			return err
+		}
+	}
+	protected, dependencies, err := reader.signatureRemovalProtected(ctx, name, removed, reader.versionInfo != nil && !listShared)
+	if err != nil {
+		return err
+	}
+	parts := make(map[string][]byte)
+	detachedPrunedList := ""
+	if reader.versionInfo != nil {
+		if listShared {
+			return fmt.Errorf("%w: version shares signature list %s", ErrSignatureDependency, name)
+		}
+		if dependencies[cleanName] {
+			return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, name)
+		}
+		for file := range candidates {
+			if dependencies[file] {
+				return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, file)
+			}
+		}
+		removeListFromManifest := false
+		bodySigPath := reader.resolvePackagePath(resolveResourcePath("OFD.xml", "", reader.ofd.DocBody[reader.documentIndex].Signatures))
+		isActiveList := cleanName == bodySigPath
+		if remainingCurrent != 0 {
+			parts[name] = editorPatchXML(data, patches)
+		} else if !isActiveList {
+			candidates[name] = true
+			removeListFromManifest = true
+		} else if remainingOtherVersion == 0 {
+			fallbackList, err := reader.findAnyRetainedVersionSignatureList(ctx, name)
+			if err != nil {
+				return err
+			}
+			entry, err := reader.readFileViewContext(ctx, ofdPath)
+			if err != nil {
+				return err
+			}
+			ofd, err := parseEditorXMLContext(ctx, entry)
+			if err != nil {
+				return err
+			}
+			body := ofd.childAt("DocBody", reader.documentIndex)
+			if body == nil {
+				return fmt.Errorf("missing document body")
+			}
+			node := body.child("Signatures")
+			if node == nil {
+				return fmt.Errorf("missing document signatures entry")
+			}
+			if fallbackList != "" {
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
+			} else {
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
+			}
+			candidates[name] = true
+		} else {
+			fallbackList := ""
+			if !protected["OFD.xml"] && !protected[ofdPath] {
+				fallbackList, err = reader.findRetainedVersionSignatureList(ctx, name, retainedOther)
+				if err != nil {
+					return err
+				}
+			}
+			if fallbackList != "" {
+				entry, err := reader.readFileViewContext(ctx, ofdPath)
+				if err != nil {
+					return err
+				}
+				ofd, err := parseEditorXMLContext(ctx, entry)
+				if err != nil {
+					return err
+				}
+				body := ofd.childAt("DocBody", reader.documentIndex)
+				if body == nil {
+					return fmt.Errorf("missing document body")
+				}
+				node := body.child("Signatures")
+				if node == nil {
+					return fmt.Errorf("missing document signatures entry")
+				}
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
+				candidates[name] = true
+			} else {
+				parts[name] = editorPatchXML(data, patches)
+				removeListFromManifest = true
+			}
+		}
+		used, err := reader.versionFileDependencies(ctx, reader.documentRoot, nil, nil)
+		if err != nil {
+			return err
+		}
+		removedFiles := maps.Clone(candidates)
+		for file := range used {
+			delete(removedFiles, file)
+		}
+		if removeListFromManifest {
+			removedFiles[cleanName] = true
+		}
+		shared, err := reader.versionSharedFiles(ctx)
+		if err != nil {
+			return err
+		}
+		verLoc := reader.resolvePackagePath(reader.versionInfo.Location)
+		if shared[verLoc] && !protected[verLoc] {
+			otherRef := false
+			for docIdx := range reader.DocumentCount() {
+				if !reader.ofd.DocBody[docIdx].versioned {
+					continue
+				}
+				otherFiles, otherErr := reader.documentNonCurrentVersionFiles(ctx, docIdx)
+				if otherErr != nil {
+					return otherErr
+				}
+				if otherFiles[verLoc] {
+					otherRef = true
+					break
+				}
+			}
+			if !otherRef {
+				var otherDocs []int
+				for docIdx := range reader.DocumentCount() {
+					if docIdx != reader.documentIndex {
+						otherDocs = append(otherDocs, docIdx)
+					}
+				}
+				if len(otherDocs) != 0 {
+					otherFiles, otherErr := reader.documentFiles(ctx, otherDocs...)
+					if otherErr != nil {
+						return otherErr
+					}
+					otherRef = otherFiles[verLoc]
+				}
+			}
+			if !otherRef {
+				delete(shared, verLoc)
+			}
+		}
+		if err := reader.versionManifest(ctx, parts, nil, used, shared, removedFiles); err != nil {
+			return err
+		}
+	} else {
+		for file := range candidates {
+			if dependencies[file] {
+				return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, file)
+			}
+		}
+		versions, err := reader.DocumentVersionsContext(ctx)
+		if err != nil {
+			return err
+		}
+		for _, version := range versions {
+			for _, file := range version.Files {
+				if cleanPackagePath(file.Location) == cleanName {
+					return fmt.Errorf("%w: version %s uses %s", ErrSignatureDependency, version.ID, name)
+				}
+			}
+		}
+		sharedWithOtherDoc, shareErr := reader.signatureListSharedWithOtherDoc(ctx, cleanName)
+		if shareErr != nil {
+			return shareErr
+		}
+		entry, err := reader.readFileViewContext(ctx, ofdPath)
+		if err != nil {
+			return err
+		}
+		ofd, err := parseEditorXMLContext(ctx, entry)
+		if err != nil {
+			return err
+		}
+		body := ofd.childAt("DocBody", reader.documentIndex)
+		if body == nil {
+			return fmt.Errorf("missing document body")
+		}
+		node := body.child("Signatures")
+		if node == nil {
+			return fmt.Errorf("missing document signatures entry")
+		}
+		if remainingSameDoc == 0 {
+			if !sharedWithOtherDoc && dependencies[cleanName] {
+				return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, name)
+			}
+			fallbackList := ""
+			if reader.currentVersioned() {
+				fallbackList, err = reader.findAnyRetainedVersionSignatureList(ctx, name)
+				if err != nil {
+					return err
+				}
+			}
+			if fallbackList != "" {
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+fallbackList))})
+			} else {
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{start: node.start, end: node.end}})
+			}
+			if !sharedWithOtherDoc {
+				candidates[name] = true
+			} else if !dependencies[cleanName] {
+				prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanName, data, reader.documentIndex, nil)
+				if pruneErr != nil {
+					return pruneErr
+				}
+				if prunedOrig != nil {
+					parts[cleanName] = prunedOrig
+					detachedPrunedList = cleanName
+				}
+			}
+		} else {
+			patched := editorPatchXML(data, patches)
+			if sharedWithOtherDoc {
+				filtered, filterErr := reader.filterSignatureListXMLForCurrentDocument(ctx, cleanName, patched)
+				if filterErr != nil {
+					return filterErr
+				}
+				target := packageAvailableName(reader, parts, cleanName)
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{editorXMLContent(entry, node, editorFontXMLText("/"+target))})
+				parts[target] = filtered
+				if !dependencies[cleanName] {
+					prunedOrig, pruneErr := reader.pruneDetachedSharedSignatureList(ctx, cleanName, data, reader.documentIndex, nil)
+					if pruneErr != nil {
+						return pruneErr
+					}
+					if prunedOrig != nil {
+						parts[cleanName] = prunedOrig
+						detachedPrunedList = cleanName
+					}
+				}
+			} else {
+				if dependencies[cleanName] {
+					return fmt.Errorf("%w: retained signature protects %s", ErrSignatureDependency, name)
+				}
+				parts[cleanName] = patched
+			}
+		}
+	}
+	for file, updated := range parts {
+		clean := cleanPackagePath(file)
+		if detachedPrunedList != "" && clean == detachedPrunedList && !dependencies[clean] {
+			continue
+		}
+		if !protected[file] {
+			continue
+		}
+		same, err := packageDataEqual(ctx, reader, file, updated)
+		if err != nil {
+			return err
+		}
+		if !same {
+			if strings.EqualFold(file, "OFD.xml") {
+				return fmt.Errorf("%w: protected file %s", ErrOFDEntryProtected, file)
+			}
+			return fmt.Errorf("%w: protected file %s", ErrSignatureDependency, file)
+		}
+	}
+	for file, data := range reader.files {
+		if _, changed := parts[file]; !changed {
+			parts[file] = data
+		}
+	}
+	reader.files = parts
+	for file := range protected {
+		delete(candidates, file)
+	}
+	if err := reader.retireVersionFiles(ctx, candidates); err != nil {
+		return err
+	}
+	return e.commitResourceSnapshot(ctx, reader)
+}
+
+// observe 记录已有签章标识的编号上限，其他命名形式保持不变
+// 入参: id 已有标识
+func (s *signatureIDSequence) observe(id string) {
+	n, err := strconv.ParseUint(strings.TrimPrefix(id, "s"), 10, 64)
+	if err == nil && n > uint64(*s) {
+		*s = signatureIDSequence(n)
+	}
+}
+
+// next 分配采用sNNN格式的签章标识
+// 返回: string 新标识, error 编号耗尽错误
+func (s *signatureIDSequence) next() (string, error) {
+	if uint64(*s) == ^uint64(0) {
+		return "", fmt.Errorf("signature ID exhausted")
+	}
+	*s++
+	return "s" + strconv.FormatUint(uint64(*s), 10), nil
 }

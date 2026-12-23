@@ -19,7 +19,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"math"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,36 +31,6 @@ type editorTransformSession struct {
 	reader   *Reader
 	renderer *Renderer
 	restore  func()
-}
-
-// get 惰性创建并复用绑定当前页面资源作用域的渲染器
-// 返回: *Renderer 页面渲染器, error 打开错误
-func (s *editorTransformSession) get() (*Renderer, error) {
-	if s.renderer != nil {
-		return s.renderer, nil
-	}
-	reader, err := s.editor.reader(nil)
-	if err != nil {
-		return nil, err
-	}
-	renderer := s.editor.newRenderer(reader)
-	s.reader = reader
-	s.renderer = renderer
-	s.restore = renderer.bindParsedResources(s.editor.pageScope)
-	return renderer, nil
-}
-
-// close 释放会话持有的页面资源绑定与临时读取器
-func (s *editorTransformSession) close() {
-	if s.restore != nil {
-		s.restore()
-		s.restore = nil
-	}
-	if s.reader != nil {
-		_ = s.reader.Close()
-		s.reader = nil
-	}
-	s.renderer = nil
 }
 
 // editorRotationAngle 返回顺时针任意角度的旋转矩阵，90度整数倍使用精确直角矩阵
@@ -1010,6 +979,67 @@ func editorBoxString(box Box) string {
 	return fmt.Sprintf("%s %s %s %s", ofdNumber(box.X), ofdNumber(box.Y), ofdNumber(box.W), ofdNumber(box.H))
 }
 
+// transformPagePatternShading 在整页旋转或裁剪时同步变换对象携带的页面坐标系底纹
+// 入参: object 图形对象指针, matrix 页面级变换矩阵
+// 返回: bool 是否修改了底纹变换
+func transformPagePatternShading(object *GraphicObject, matrix Matrix) bool {
+	applyColor := func(color *FillColor) bool {
+		if color == nil || color.Pattern == nil || !strings.EqualFold(color.Pattern.RelativeTo, "Page") {
+			return false
+		}
+		color.Pattern.CTM = matrix.Multiply(NewMatrix(color.Pattern.CTM)).String()
+		return true
+	}
+	changed := false
+	switch object.Type {
+	case "PathObject":
+		if applyColor(object.PathObject.FillColor) {
+			changed = true
+		}
+		if object.PathObject.StrokeColor != nil && applyColor((*FillColor)(object.PathObject.StrokeColor)) {
+			changed = true
+		}
+	case "TextObject":
+		if applyColor(object.TextObject.FillColor) {
+			changed = true
+		}
+		if object.TextObject.StrokeColor != nil && applyColor((*FillColor)(object.TextObject.StrokeColor)) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// get 惰性创建并复用绑定当前页面资源作用域的渲染器
+// 返回: *Renderer 页面渲染器, error 打开错误
+func (s *editorTransformSession) get() (*Renderer, error) {
+	if s.renderer != nil {
+		return s.renderer, nil
+	}
+	reader, err := s.editor.reader(nil)
+	if err != nil {
+		return nil, err
+	}
+	renderer := s.editor.newRenderer(reader)
+	s.reader = reader
+	s.renderer = renderer
+	s.restore = renderer.bindParsedResources(s.editor.pageScope)
+	return renderer, nil
+}
+
+// close 释放会话持有的页面资源绑定与临时读取器
+func (s *editorTransformSession) close() {
+	if s.restore != nil {
+		s.restore()
+		s.restore = nil
+	}
+	if s.reader != nil {
+		_ = s.reader.Close()
+		s.reader = nil
+	}
+	s.renderer = nil
+}
+
 // TransformObjectsMatrix 对同页对象施加可逆页面变换，保留原文、资源与裁剪
 // 入参: page 页面索引, ids 对象标识, matrix 页面变换
 // 返回: error 错误信息
@@ -1161,82 +1191,6 @@ func (e *Editor) FitImage(page int, id, mode string) error {
 		object.state.crop = nil
 	}
 	return e.UpdateObject(page, id, object)
-}
-
-// ImageBounds 返回完整图片经Boundary位移及CTM变换后的轴对齐边界，不应用裁剪或父级变换
-// 返回: Box 所在坐标系中的完整图片边界, error 错误信息
-func (obj ImageObject) ImageBounds() (Box, error) {
-	box, err := creationBox(obj.Boundary)
-	if err != nil {
-		return Box{}, err
-	}
-	if obj.CTM == "" {
-		return box, nil
-	}
-	values, err := creationNumbers(obj.CTM, 6)
-	if err != nil {
-		return Box{}, err
-	}
-	box = TranslationMatrix(box.X, box.Y).Multiply(MatrixFromValues([6]float64(values))).TransformBox(Box{W: 1, H: 1})
-	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || !finite(box.X+box.W) || !finite(box.Y+box.H) {
-		return Box{}, fmt.Errorf("image bounds exceed finite range")
-	}
-	return box, nil
-}
-
-// TextFrame 将对象Boundary逆变换到本地坐标并返回轴对齐边界
-// 直角旋转与翻转不改变本地段落宽度
-// 返回: Box 对象本地坐标中的边界, error 错误信息
-func (obj TextObject) TextFrame() (Box, error) {
-	box, err := creationBox(obj.Boundary)
-	if err != nil {
-		return Box{}, err
-	}
-	if obj.CTM != "" {
-		if _, err := creationNumbers(obj.CTM, 6); err != nil {
-			return Box{}, err
-		}
-	}
-	m, ok := NewMatrix(obj.CTM).Invert()
-	if !ok {
-		return Box{}, fmt.Errorf("text transform is not invertible")
-	}
-	frame := m.TransformBox(Box{W: box.W, H: box.H})
-	if !finite(frame.X) || !finite(frame.Y) || !finite(frame.W) || !finite(frame.H) || frame.W <= 0 || frame.H <= 0 {
-		return Box{}, fmt.Errorf("text frame exceeds finite range")
-	}
-	return frame, nil
-}
-
-// ResizeTextFrame 调整文字本地坐标的左侧偏移及宽度，保留页面方向；重新排版后通过UpdateObject提交
-// 支持轴向缩放、直角旋转与镜像，不支持斜切或其他角度旋转
-// 入参: offset 本地左侧位移, width 新的本地排版宽度，单位为毫米
-// 返回: TextObject 调整后的文字对象, error 错误信息
-func (obj TextObject) ResizeTextFrame(offset, width float64) (TextObject, error) {
-	frame, err := obj.TextFrame()
-	if err != nil {
-		return TextObject{}, err
-	}
-	if !matrixAxisAligned(NewMatrix(obj.CTM)) {
-		return TextObject{}, fmt.Errorf("text frame resizing requires an axis-aligned transform")
-	}
-	if !finite(offset) || !finite(width) || width <= 0 {
-		return TextObject{}, fmt.Errorf("text frame requires a finite offset and a positive width")
-	}
-	boundary, _ := ParseBox(obj.Boundary)
-	m := TranslationMatrix(boundary.X, boundary.Y).Multiply(NewMatrix(obj.CTM))
-	frame.X += offset
-	frame.W = width
-	box := m.TransformBox(frame)
-	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
-		return TextObject{}, fmt.Errorf("resized text frame exceeds finite range")
-	}
-	obj.CTM = TranslationMatrix(-box.X, -box.Y).Multiply(m).Multiply(TranslationMatrix(offset, 0)).String()
-	if _, err := creationNumbers(obj.CTM, 6); err != nil {
-		return TextObject{}, err
-	}
-	obj.Boundary = editorBoxString(box)
-	return obj, nil
 }
 
 // transformObject 对原有复杂对象仅更新变换，不重建其文字、画刷或其他局部属性
@@ -1420,37 +1374,6 @@ func (e *Editor) objectLayerDrawParam(id string, origin *editorObjectOrigin) str
 	return ""
 }
 
-// transformPagePatternShading 在整页旋转或裁剪时同步变换对象携带的页面坐标系底纹
-// 入参: object 图形对象指针, matrix 页面级变换矩阵
-// 返回: bool 是否修改了底纹变换
-func transformPagePatternShading(object *GraphicObject, matrix Matrix) bool {
-	applyColor := func(color *FillColor) bool {
-		if color == nil || color.Pattern == nil || !strings.EqualFold(color.Pattern.RelativeTo, "Page") {
-			return false
-		}
-		color.Pattern.CTM = matrix.Multiply(NewMatrix(color.Pattern.CTM)).String()
-		return true
-	}
-	changed := false
-	switch object.Type {
-	case "PathObject":
-		if applyColor(object.PathObject.FillColor) {
-			changed = true
-		}
-		if object.PathObject.StrokeColor != nil && applyColor((*FillColor)(object.PathObject.StrokeColor)) {
-			changed = true
-		}
-	case "TextObject":
-		if applyColor(object.TextObject.FillColor) {
-			changed = true
-		}
-		if object.TextObject.StrokeColor != nil && applyColor((*FillColor)(object.TextObject.StrokeColor)) {
-			changed = true
-		}
-	}
-	return changed
-}
-
 // objectStretchable 允许图片及纯图片资源独立调整宽高
 // 入参: object 对象, visiting 当前资源链
 // 返回: bool 是否支持独立宽高
@@ -1564,7 +1487,7 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 		return GraphicObject{}, err
 	}
 	state := object.compositeState()
-	if object.Type == "TextObject" && object.TextObject.layout != nil && !reflect.DeepEqual(state.layout, object.TextObject.layout) {
+	if object.Type == "TextObject" && object.TextObject.layout != nil && !textLayoutPtrEqual(state.layout, object.TextObject.layout) {
 		state.layout = cloneEditorData(object.TextObject.layout)
 		if originPt, originErr := e.textLayoutOrigin(*object.TextObject); originErr == nil {
 			state.origin = originPt
@@ -1647,4 +1570,80 @@ func (e *Editor) fitImage(obj *ImageObject, mode string) error {
 		return cropImageObject(obj, box)
 	}
 	return nil
+}
+
+// ImageBounds 返回完整图片经Boundary位移及CTM变换后的轴对齐边界，不应用裁剪或父级变换
+// 返回: Box 所在坐标系中的完整图片边界, error 错误信息
+func (obj ImageObject) ImageBounds() (Box, error) {
+	box, err := creationBox(obj.Boundary)
+	if err != nil {
+		return Box{}, err
+	}
+	if obj.CTM == "" {
+		return box, nil
+	}
+	values, err := creationNumbers(obj.CTM, 6)
+	if err != nil {
+		return Box{}, err
+	}
+	box = TranslationMatrix(box.X, box.Y).Multiply(MatrixFromValues([6]float64(values))).TransformBox(Box{W: 1, H: 1})
+	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || !finite(box.X+box.W) || !finite(box.Y+box.H) {
+		return Box{}, fmt.Errorf("image bounds exceed finite range")
+	}
+	return box, nil
+}
+
+// TextFrame 将对象Boundary逆变换到本地坐标并返回轴对齐边界
+// 直角旋转与翻转不改变本地段落宽度
+// 返回: Box 对象本地坐标中的边界, error 错误信息
+func (obj TextObject) TextFrame() (Box, error) {
+	box, err := creationBox(obj.Boundary)
+	if err != nil {
+		return Box{}, err
+	}
+	if obj.CTM != "" {
+		if _, err := creationNumbers(obj.CTM, 6); err != nil {
+			return Box{}, err
+		}
+	}
+	m, ok := NewMatrix(obj.CTM).Invert()
+	if !ok {
+		return Box{}, fmt.Errorf("text transform is not invertible")
+	}
+	frame := m.TransformBox(Box{W: box.W, H: box.H})
+	if !finite(frame.X) || !finite(frame.Y) || !finite(frame.W) || !finite(frame.H) || frame.W <= 0 || frame.H <= 0 {
+		return Box{}, fmt.Errorf("text frame exceeds finite range")
+	}
+	return frame, nil
+}
+
+// ResizeTextFrame 调整文字本地坐标的左侧偏移及宽度，保留页面方向；重新排版后通过UpdateObject提交
+// 支持轴向缩放、直角旋转与镜像，不支持斜切或其他角度旋转
+// 入参: offset 本地左侧位移, width 新的本地排版宽度，单位为毫米
+// 返回: TextObject 调整后的文字对象, error 错误信息
+func (obj TextObject) ResizeTextFrame(offset, width float64) (TextObject, error) {
+	frame, err := obj.TextFrame()
+	if err != nil {
+		return TextObject{}, err
+	}
+	if !matrixAxisAligned(NewMatrix(obj.CTM)) {
+		return TextObject{}, fmt.Errorf("text frame resizing requires an axis-aligned transform")
+	}
+	if !finite(offset) || !finite(width) || width <= 0 {
+		return TextObject{}, fmt.Errorf("text frame requires a finite offset and a positive width")
+	}
+	boundary, _ := ParseBox(obj.Boundary)
+	m := TranslationMatrix(boundary.X, boundary.Y).Multiply(NewMatrix(obj.CTM))
+	frame.X += offset
+	frame.W = width
+	box := m.TransformBox(frame)
+	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+		return TextObject{}, fmt.Errorf("resized text frame exceeds finite range")
+	}
+	obj.CTM = TranslationMatrix(-box.X, -box.Y).Multiply(m).Multiply(TranslationMatrix(offset, 0)).String()
+	if _, err := creationNumbers(obj.CTM, 6); err != nil {
+		return TextObject{}, err
+	}
+	obj.Boundary = editorBoxString(box)
+	return obj, nil
 }

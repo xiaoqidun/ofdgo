@@ -129,6 +129,9 @@ func packageDataEqual(ctx context.Context, reader *Reader, name string, data []b
 	if current, ok := reader.files[name]; ok {
 		return bytes.Equal(current, data), ctx.Err()
 	}
+	if reader.currentDeleted()[name] {
+		return false, nil
+	}
 	if !reader.hasArchivePath(name) && !reader.encryptedSource().has(name) {
 		return false, nil
 	}

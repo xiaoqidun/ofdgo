@@ -20,10 +20,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+)
+
+// 系统字体探针查询缓存容量、小目录直扫上限与大目录文件名过滤上限
+const (
+	systemFontQueryCacheLimit     = 4096
+	systemFontSmallDirLimit       = 32
+	systemFontFilenameFilterLimit = 16
 )
 
 // defaultSystemFontProbe 保存进程级共享的系统字体多阶段探测实例
@@ -40,23 +48,36 @@ type wellKnownFontEntry struct {
 	boldItalic []string
 }
 
-// systemFontProbe 维护系统字体注册表索引、目录文件名索引、按需单文件探测缓存与全量回退索引
+// systemFontQueryKey 按原始请求字体名序列与样式缓存查询命中与负命中结果
+type systemFontQueryKey struct {
+	names  string
+	bold   bool
+	italic bool
+}
+
+// systemFontProbe 维护系统字体注册表索引、目录文件名索引、孤立文件索引、按需探测与负命中缓存
 type systemFontProbe struct {
-	regOnce       sync.Once
-	regFiles      []string
-	regIndex      map[string][]registryFontCandidate
-	listOnce      sync.Once
-	files         []string
-	nameIndex     *FileIndex
-	probedMu      sync.RWMutex
-	probed        map[string][][]string
-	fullOnce      sync.Once
-	fullIndex     *FileIndex
-	fullReady     atomic.Bool
-	wellKnownDirs func() []string
-	listFiles     func() []string
-	readNames     func(string) [][]string
-	readReg       func() ([]string, map[string][]registryFontCandidate)
+	regOnce        sync.Once
+	regFiles       []string
+	regIndex       map[string][]registryFontCandidate
+	listOnce       sync.Once
+	files          []string
+	nameIndex      *FileIndex
+	unregOnce      sync.Once
+	unregFiles     []string
+	unregIndexOnce sync.Once
+	unregIndex     *FileIndex
+	probedMu       sync.RWMutex
+	probed         map[string][][]string
+	queryMu        sync.RWMutex
+	queryCache     map[systemFontQueryKey][]FileMatch
+	fullOnce       sync.Once
+	fullIndex      *FileIndex
+	fullReady      atomic.Bool
+	wellKnownDirs  func() []string
+	listFiles      func() []string
+	readNames      func(string) [][]string
+	readReg        func() ([]string, map[string][]registryFontCandidate)
 }
 
 // buildWellKnownSystemFontFiles 构造规范化名称到静态知名系统字体文件名的O(1)直探表
@@ -230,6 +251,224 @@ func buildWellKnownSystemFontFiles() map[string]wellKnownFontEntry {
 	return table
 }
 
+// CanLoadSystemFonts 判断当前运行环境是否允许读取系统字体
+// 返回: bool 是否允许读取
+func CanLoadSystemFonts() bool { return true }
+
+// MatchSystemFonts 执行多阶段按需系统字体探针，结合注册表、文件名预索引与负命中缓存避免全盘扫描
+// 入参: names 请求字体名称列表, bold 是否粗体, italic 是否斜体
+// 返回: []FileMatch 按优先级排列的匹配结果
+func MatchSystemFonts(names []string, bold, italic bool) []FileMatch {
+	return defaultSystemFontProbe.match(names, bold, italic)
+}
+
+// SystemFontIndex 获取全量系统字体倒排索引，复用已探测单文件的内部名称缓存
+// 返回: *FileIndex 系统字体倒排索引
+func SystemFontIndex() *FileIndex {
+	return defaultSystemFontProbe.full()
+}
+
+// makeSystemFontQueryKey 构造系统字体查询结果与负命中缓存键
+// 入参: names 请求字体名称列表, bold 是否粗体, italic 是否斜体
+// 返回: systemFontQueryKey 查询缓存键
+func makeSystemFontQueryKey(names []string, bold, italic bool) systemFontQueryKey {
+	if len(names) == 0 {
+		return systemFontQueryKey{bold: bold, italic: italic}
+	}
+	if len(names) == 1 {
+		return systemFontQueryKey{names: names[0], bold: bold, italic: italic}
+	}
+	return systemFontQueryKey{names: strings.Join(names, "\x00"), bold: bold, italic: italic}
+}
+
+// primaryMatchPriorityBounds 计算首个非空查询名对应的精确原名优先级与主名精确优先级上限
+// 入参: queryNames 查询字体名称列表
+// 返回: int 原名精确优先级, int 主名精确优先级上限
+func primaryMatchPriorityBounds(queryNames []string) (int, int) {
+	for i, name := range queryNames {
+		if name != "" {
+			base := (i - len(queryNames)) * 4
+			return base, base + 2
+		}
+	}
+	return 0, 0
+}
+
+// isIdealPrimaryProbeMatch 判断探针结果首位是否命中理想样式与最优主名或规范中英文同义别名精确匹配
+// 入参: matches 探针匹配列表, queryNames 查询字体名称, primaryCeiling 主名精确优先级上限
+// 返回: bool 是否允许在Tier-00或Tier-0直接短路返回
+func isIdealPrimaryProbeMatch(matches []FileMatch, queryNames []string, primaryCeiling int) bool {
+	if len(matches) == 0 || matches[0].Rank != MatchExact || matches[0].styleRank != 0 {
+		return false
+	}
+	pri := matches[0].Priority
+	if pri <= primaryCeiling {
+		return true
+	}
+	primary := ""
+	for _, name := range queryNames {
+		if strings.TrimSpace(name) != "" {
+			primary = name
+			break
+		}
+	}
+	if primary == "" {
+		return false
+	}
+	if pri < 0 {
+		idx := len(queryNames) + (pri-3)/4
+		if idx >= 0 && idx < len(queryNames) && isCanonicalExactAlias(primary, queryNames[idx]) {
+			return true
+		}
+		return false
+	}
+	specLimit := primaryExactSpecLimit(queryNames)
+	return specLimit > 0 && pri < specLimit
+}
+
+// mergeProbeMatches 合并并按匹配层级、优先级、样式与排序名去重排序两组探针匹配结果
+// 入参: primary 首选匹配列表, extra 补充匹配列表
+// 返回: []FileMatch 合并后的匹配列表
+func mergeProbeMatches(primary, extra []FileMatch) []FileMatch {
+	if len(extra) == 0 {
+		return primary
+	}
+	if len(primary) == 0 {
+		return extra
+	}
+	merged := make([]FileMatch, 0, len(primary)+len(extra))
+	seen := make(map[fileKey]int, len(primary)+len(extra))
+	add := func(m FileMatch) {
+		key := fileKey{strings.ToLower(m.Name), m.Face}
+		if idx, ok := seen[key]; ok {
+			if fileMatchLess(m, merged[idx]) {
+				merged[idx] = m
+			}
+			return
+		}
+		seen[key] = len(merged)
+		merged = append(merged, m)
+	}
+	for _, m := range primary {
+		add(m)
+	}
+	for _, m := range extra {
+		add(m)
+	}
+	sortFileMatches(merged)
+	return merged
+}
+
+// collectProbeFilterTokens 从请求字体名与规范别名提取用于内存前缀和子串过滤的词元集合
+// 入参: queryNames 查询字体名称列表, bold 是否粗体, italic 是否斜体
+// 返回: []string 规范化词元列表, bool 是否期望粗体, bool 是否期望斜体
+func collectProbeFilterTokens(queryNames []string, bold, italic bool) ([]string, bool, bool) {
+	wantBold, wantItalic := bold, italic
+	tokens := make([]string, 0, len(queryNames)*2)
+	seenTok := make(map[string]bool, len(queryNames)*2)
+	addTok := func(s string) {
+		norm := NormalizeName(s)
+		if len(norm) < 2 || seenTok[norm] {
+			return
+		}
+		seenTok[norm] = true
+		tokens = append(tokens, norm)
+	}
+	for _, name := range queryNames {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		base, nb, ni := SplitNameStyle(name)
+		wantBold = wantBold || nb
+		wantItalic = wantItalic || ni
+		addTok(base)
+		addTok(name)
+		for _, alias := range qualifiedNames(name) {
+			addTok(alias)
+		}
+	}
+	for _, alias := range ExactCandidateNames(queryNames...) {
+		base, _, _ := SplitNameStyle(alias)
+		addTok(base)
+	}
+	return tokens, wantBold, wantItalic
+}
+
+// probeFilenameFilteredPaths 在候选文件路径基名集合中按规范化词元零IO筛选高相关候选路径
+// 入参: files 候选字体文件路径列表, queryNames 查询字体名称, bold 是否粗体, italic 是否斜体, limit 最大候选路径数
+// 返回: []string 过滤排序后的候选路径列表
+func probeFilenameFilteredPaths(files, queryNames []string, bold, italic bool, limit int) []string {
+	if len(files) == 0 || len(queryNames) == 0 {
+		return nil
+	}
+	tokens, wantBold, wantItalic := collectProbeFilterTokens(queryNames, bold, italic)
+	if len(tokens) == 0 {
+		return nil
+	}
+	type scoredFile struct {
+		path      string
+		styleRank int
+		stemLen   int
+	}
+	var scored []scoredFile
+	seenPath := make(map[string]int, 8)
+	for _, f := range files {
+		base := filepath.Base(f)
+		stem := NormalizeName(base)
+		if len(stem) < 2 {
+			continue
+		}
+		matched := false
+		for _, tok := range tokens {
+			if strings.Contains(stem, tok) || (len(stem) >= 3 && strings.Contains(tok, stem)) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		_, fb, fi := SplitNameStyle(strings.TrimSuffix(base, filepath.Ext(base)))
+		sr := 0
+		if fb != wantBold {
+			sr += 2
+		}
+		if fi != wantItalic {
+			sr += 2
+		}
+		lowerPath := strings.ToLower(f)
+		if idx, ok := seenPath[lowerPath]; ok {
+			if sr < scored[idx].styleRank || (sr == scored[idx].styleRank && len(stem) < scored[idx].stemLen) {
+				scored[idx].styleRank = sr
+				scored[idx].stemLen = len(stem)
+			}
+			continue
+		}
+		seenPath[lowerPath] = len(scored)
+		scored = append(scored, scoredFile{path: f, styleRank: sr, stemLen: len(stem)})
+	}
+	if len(scored) == 0 {
+		return nil
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].styleRank != scored[j].styleRank {
+			return scored[i].styleRank < scored[j].styleRank
+		}
+		if scored[i].stemLen != scored[j].stemLen {
+			return scored[i].stemLen < scored[j].stemLen
+		}
+		return scored[i].path < scored[j].path
+	})
+	if limit > 0 && len(scored) > limit {
+		scored = scored[:limit]
+	}
+	paths := make([]string, len(scored))
+	for i, item := range scored {
+		paths[i] = item.path
+	}
+	return paths
+}
+
 // filesForStyle 按请求的粗体与斜体标志返回优先顺序的静态知名文件名列表
 // 入参: bold 是否粗体, italic 是否斜体
 // 返回: []string 候选文件名列表
@@ -319,23 +558,6 @@ func (p *systemFontProbe) probeWellKnownPaths(queryNames []string, bold, italic 
 	return paths
 }
 
-// CanLoadSystemFonts 判断当前运行环境是否允许读取系统字体
-// 返回: bool 是否允许读取
-func CanLoadSystemFonts() bool { return true }
-
-// MatchSystemFonts 执行两阶段按需系统字体探针，先按文件名映射精确打开1至3个候选，未命中再回退全量扫描
-// 入参: names 请求字体名称列表, bold 是否粗体, italic 是否斜体
-// 返回: []FileMatch 按优先级排列的匹配结果
-func MatchSystemFonts(names []string, bold, italic bool) []FileMatch {
-	return defaultSystemFontProbe.match(names, bold, italic)
-}
-
-// SystemFontIndex 获取全量系统字体倒排索引，复用已探测单文件的内部名称缓存
-// 返回: *FileIndex 系统字体倒排索引
-func SystemFontIndex() *FileIndex {
-	return defaultSystemFontProbe.full()
-}
-
 // initRegistry 按需读取平台字体注册表并建立Tier-0规范化名称索引
 func (p *systemFontProbe) initRegistry() {
 	p.regOnce.Do(func() {
@@ -399,6 +621,41 @@ func (p *systemFontProbe) probeFile(name string) [][]string {
 	p.probed[name] = faces
 	p.probedMu.Unlock()
 	return faces
+}
+
+// lookupQueryCache 查询已缓存的系统字体匹配或负命中结果
+// 入参: key 查询缓存键
+// 返回: []FileMatch 匹配结果副本, bool 是否命中缓存
+func (p *systemFontProbe) lookupQueryCache(key systemFontQueryKey) ([]FileMatch, bool) {
+	p.queryMu.RLock()
+	cached, ok := p.queryCache[key]
+	p.queryMu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if len(cached) == 0 {
+		return nil, true
+	}
+	return slices.Clone(cached), true
+}
+
+// storeQueryCache 写入系统字体查询结果与负命中缓存并在超上限时重置防内存无限增长
+// 入参: key 查询缓存键, matches 匹配结果
+// 返回: []FileMatch 返回给调用方的匹配结果
+func (p *systemFontProbe) storeQueryCache(key systemFontQueryKey, matches []FileMatch) []FileMatch {
+	var stored []FileMatch
+	if len(matches) > 0 {
+		stored = slices.Clone(matches)
+	}
+	p.queryMu.Lock()
+	if p.queryCache == nil {
+		p.queryCache = make(map[systemFontQueryKey][]FileMatch, 64)
+	} else if len(p.queryCache) >= systemFontQueryCacheLimit {
+		clear(p.queryCache)
+	}
+	p.queryCache[key] = stored
+	p.queryMu.Unlock()
+	return matches
 }
 
 // probeRegistryPaths 按Tier-0注册表名称索引O(1)定位候选字体路径并按样式与层级排序
@@ -505,84 +762,6 @@ func (p *systemFontProbe) probeRegistryPaths(queryNames []string, bold, italic b
 	return paths
 }
 
-// primaryMatchPriorityBounds 计算首个非空查询名对应的精确原名优先级与主名精确优先级上限
-// 入参: queryNames 查询字体名称列表
-// 返回: int 原名精确优先级, int 主名精确优先级上限
-func primaryMatchPriorityBounds(queryNames []string) (int, int) {
-	for i, name := range queryNames {
-		if name != "" {
-			base := (i - len(queryNames)) * 4
-			return base, base + 2
-		}
-	}
-	return 0, 0
-}
-
-// isIdealPrimaryProbeMatch 判断探针结果首位是否命中理想样式与最优主名或规范中英文同义别名精确匹配
-// 入参: matches 探针匹配列表, queryNames 查询字体名称, primaryCeiling 主名精确优先级上限
-// 返回: bool 是否允许在Tier-00或Tier-0直接短路返回
-func isIdealPrimaryProbeMatch(matches []FileMatch, queryNames []string, primaryCeiling int) bool {
-	if len(matches) == 0 || matches[0].Rank != MatchExact || matches[0].styleRank != 0 {
-		return false
-	}
-	pri := matches[0].Priority
-	if pri <= primaryCeiling {
-		return true
-	}
-	primary := ""
-	for _, name := range queryNames {
-		if strings.TrimSpace(name) != "" {
-			primary = name
-			break
-		}
-	}
-	if primary == "" {
-		return false
-	}
-	if pri < 0 {
-		idx := len(queryNames) + (pri-3)/4
-		if idx >= 0 && idx < len(queryNames) && isCanonicalExactAlias(primary, queryNames[idx]) {
-			return true
-		}
-		return false
-	}
-	specLimit := primaryExactSpecLimit(queryNames)
-	return specLimit > 0 && pri < specLimit
-}
-
-// mergeProbeMatches 合并并按匹配层级、优先级、样式与排序名去重排序两组探针匹配结果
-// 入参: primary 首选匹配列表, extra 补充匹配列表
-// 返回: []FileMatch 合并后的匹配列表
-func mergeProbeMatches(primary, extra []FileMatch) []FileMatch {
-	if len(extra) == 0 {
-		return primary
-	}
-	if len(primary) == 0 {
-		return extra
-	}
-	merged := make([]FileMatch, 0, len(primary)+len(extra))
-	seen := make(map[fileKey]int, len(primary)+len(extra))
-	add := func(m FileMatch) {
-		key := fileKey{strings.ToLower(m.Name), m.Face}
-		if idx, ok := seen[key]; ok {
-			if fileMatchLess(m, merged[idx]) {
-				merged[idx] = m
-			}
-			return
-		}
-		seen[key] = len(merged)
-		merged = append(merged, m)
-	}
-	for _, m := range primary {
-		add(m)
-	}
-	for _, m := range extra {
-		add(m)
-	}
-	sortFileMatches(merged)
-	return merged
-}
-
 // verifyProbePaths 打开少量候选字体文件验证内部名称表并返回高置信匹配结果
 // 入参: paths 候选路径列表, queryNames 查询字体名称, bold 是否粗体, italic 是否斜体, requireFaces 是否要求成功读取内部名称表
 // 返回: []FileMatch 验证后的匹配列表
@@ -629,34 +808,7 @@ func (p *systemFontProbe) probeRegistryFilteredPaths(queryNames []string, bold, 
 	if len(p.regIndex) == 0 || len(queryNames) == 0 {
 		return nil
 	}
-	wantBold, wantItalic := bold, italic
-	tokens := make([]string, 0, len(queryNames)*2)
-	seenTok := make(map[string]bool, len(queryNames)*2)
-	addTok := func(s string) {
-		norm := NormalizeName(s)
-		if len(norm) < 2 || seenTok[norm] {
-			return
-		}
-		seenTok[norm] = true
-		tokens = append(tokens, norm)
-	}
-	for _, name := range queryNames {
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		base, nb, ni := SplitNameStyle(name)
-		wantBold = wantBold || nb
-		wantItalic = wantItalic || ni
-		addTok(base)
-		addTok(name)
-		for _, alias := range qualifiedNames(name) {
-			addTok(alias)
-		}
-	}
-	for _, alias := range ExactCandidateNames(queryNames...) {
-		base, _, _ := SplitNameStyle(alias)
-		addTok(base)
-	}
+	tokens, wantBold, wantItalic := collectProbeFilterTokens(queryNames, bold, italic)
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -723,34 +875,56 @@ func (p *systemFontProbe) probeRegistryFilteredPaths(queryNames []string, bold, 
 	return paths
 }
 
-// unregisteredSystemFiles 返回系统目录中未登记在平台注册表中的孤立字体文件路径
+// unregisteredSystemFiles 懒计算并缓存系统目录中未登记在平台注册表中的孤立字体文件路径
 // 返回: []string 未在注册表中登记的字体文件路径列表
 func (p *systemFontProbe) unregisteredSystemFiles() []string {
-	if len(p.files) == 0 {
-		return nil
-	}
-	if len(p.regFiles) == 0 {
-		return p.files
-	}
-	regSet := make(map[string]struct{}, len(p.regFiles))
-	for _, rf := range p.regFiles {
-		regSet[strings.ToLower(rf)] = struct{}{}
-	}
-	var extra []string
-	for _, f := range p.files {
-		if _, ok := regSet[strings.ToLower(f)]; !ok {
-			extra = append(extra, f)
+	p.unregOnce.Do(func() {
+		if len(p.files) == 0 {
+			return
 		}
-	}
-	return extra
+		if len(p.regFiles) == 0 {
+			p.unregFiles = p.files
+			return
+		}
+		regSet := make(map[string]struct{}, len(p.regFiles))
+		for _, rf := range p.regFiles {
+			regSet[strings.ToLower(rf)] = struct{}{}
+		}
+		var extra []string
+		for _, f := range p.files {
+			if _, ok := regSet[strings.ToLower(f)]; !ok {
+				extra = append(extra, f)
+			}
+		}
+		p.unregFiles = extra
+	})
+	return p.unregFiles
 }
 
-// match 执行四阶段按需探针，优先Tier-00静态知名路径直探，再查Tier-0注册表精确与内存过滤索引及文件名索引，未命中按需避开全目录扫描
+// unregisteredSystemIndex 为少量未登记在注册表中的孤立系统字体建立复用倒排索引，不扫描已登记字体
+// 返回: *FileIndex 孤立字体倒排索引
+func (p *systemFontProbe) unregisteredSystemIndex() *FileIndex {
+	p.unregIndexOnce.Do(func() {
+		extra := p.unregisteredSystemFiles()
+		candidates := FileCandidates(extra, filepath.Base)
+		for i := range candidates {
+			candidates = AppendFileNames(candidates, i, p.probeFile(candidates[i].Name))
+		}
+		p.unregIndex = BuildFileIndex(candidates)
+	})
+	return p.unregIndex
+}
+
+// match 执行多阶段按需探针并缓存命中与负命中结果，按注册表与文件名预索引快速排除未命中，避免触发全盘扫描
 // 入参: names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []FileMatch 字体匹配结果
 func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
+	queryKey := makeSystemFontQueryKey(names, bold, italic)
+	if cached, hit := p.lookupQueryCache(queryKey); hit {
+		return cached
+	}
 	if p.fullReady.Load() {
-		return p.fullIndex.Matches(names, bold, italic)
+		return p.storeQueryCache(queryKey, p.fullIndex.Matches(names, bold, italic))
 	}
 	queryNames := names
 	if len(queryNames) == 0 {
@@ -761,7 +935,7 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 	if wkPaths := p.probeWellKnownPaths(queryNames, bold, italic, 6); len(wkPaths) > 0 {
 		wkMatches = p.verifyProbePaths(wkPaths, queryNames, bold, italic, true)
 		if isIdealPrimaryProbeMatch(wkMatches, queryNames, primaryCeiling) {
-			return wkMatches
+			return p.storeQueryCache(queryKey, wkMatches)
 		}
 	}
 	var regMatches []FileMatch
@@ -769,7 +943,7 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 		regMatches = p.verifyProbePaths(regPaths, queryNames, bold, italic, true)
 		regMatches = mergeProbeMatches(regMatches, wkMatches)
 		if isIdealPrimaryProbeMatch(regMatches, queryNames, primaryCeiling) {
-			return regMatches
+			return p.storeQueryCache(queryKey, regMatches)
 		}
 	} else {
 		regMatches = wkMatches
@@ -778,35 +952,50 @@ func (p *systemFontProbe) match(names []string, bold, italic bool) []FileMatch {
 		if filteredMatches := p.verifyProbePaths(filteredRegPaths, queryNames, bold, italic, true); len(filteredMatches) > 0 {
 			regMatches = mergeProbeMatches(filteredMatches, regMatches)
 			if isIdealPrimaryProbeMatch(regMatches, queryNames, primaryCeiling) {
-				return regMatches
+				return p.storeQueryCache(queryKey, regMatches)
 			}
 		}
 	}
 	p.initList()
 	if len(p.files) == 0 {
-		return regMatches
+		return p.storeQueryCache(queryKey, regMatches)
 	}
-	if paths := p.nameIndex.ProbePaths(queryNames, bold, italic, 6); len(paths) > 0 {
+	if paths := p.nameIndex.ProbePaths(queryNames, bold, italic, 8); len(paths) > 0 {
 		if matches := p.verifyProbePaths(paths, queryNames, bold, italic, false); len(matches) > 0 {
 			merged := mergeProbeMatches(matches, regMatches)
 			if len(regMatches) == 0 || isIdealPrimaryProbeMatch(merged, queryNames, primaryCeiling) {
-				return merged
+				return p.storeQueryCache(queryKey, merged)
 			}
 			regMatches = merged
 		}
 	}
-	if len(p.regIndex) > 0 && len(regMatches) > 0 && regMatches[0].Rank == MatchExact {
+	if len(p.regIndex) > 0 {
 		extraFiles := p.unregisteredSystemFiles()
-		if len(extraFiles) <= 16 {
-			if len(extraFiles) > 0 {
-				if extraMatches := p.verifyProbePaths(extraFiles, queryNames, bold, italic, false); len(extraMatches) > 0 {
-					regMatches = mergeProbeMatches(extraMatches, regMatches)
-				}
+		if len(extraFiles) == 0 {
+			return p.storeQueryCache(queryKey, regMatches)
+		}
+		if len(extraFiles) <= systemFontSmallDirLimit {
+			if extraMatches := p.unregisteredSystemIndex().Matches(names, bold, italic); len(extraMatches) > 0 {
+				regMatches = mergeProbeMatches(extraMatches, regMatches)
 			}
-			return regMatches
+			return p.storeQueryCache(queryKey, regMatches)
+		}
+		if filteredExtra := probeFilenameFilteredPaths(extraFiles, queryNames, bold, italic, systemFontFilenameFilterLimit); len(filteredExtra) > 0 {
+			if extraMatches := p.verifyProbePaths(filteredExtra, queryNames, bold, italic, false); len(extraMatches) > 0 {
+				regMatches = mergeProbeMatches(extraMatches, regMatches)
+			}
+		}
+		return p.storeQueryCache(queryKey, regMatches)
+	}
+	if len(p.files) <= systemFontSmallDirLimit {
+		return p.storeQueryCache(queryKey, mergeProbeMatches(p.full().Matches(names, bold, italic), regMatches))
+	}
+	if filteredPaths := probeFilenameFilteredPaths(p.files, queryNames, bold, italic, systemFontFilenameFilterLimit); len(filteredPaths) > 0 {
+		if filteredMatches := p.verifyProbePaths(filteredPaths, queryNames, bold, italic, false); len(filteredMatches) > 0 {
+			regMatches = mergeProbeMatches(filteredMatches, regMatches)
 		}
 	}
-	return mergeProbeMatches(p.full().Matches(names, bold, italic), regMatches)
+	return p.storeQueryCache(queryKey, regMatches)
 }
 
 // full 构建并缓存全量系统字体倒排索引，复用第一阶段已读取的字体名称

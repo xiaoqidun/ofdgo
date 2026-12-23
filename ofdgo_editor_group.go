@@ -279,6 +279,7 @@ func (e *Editor) replaceGroup(page int, indexes []editorObjectPosition, objects 
 		previous[id] = e.objectOrigin(id)
 	}
 	apply := func(e *Editor, layers []Layer, origins map[string]*editorObjectOrigin) {
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = copyEditorPage(PageContent{Content: Content{Layer: layers}}).Content.Layer
 		for id, origin := range origins {
 			e.setObjectOrigin(id, origin)

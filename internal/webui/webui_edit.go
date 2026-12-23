@@ -25,9 +25,6 @@ import (
 	"html"
 	"image"
 	"image/color"
-	"image/draw"
-	"image/jpeg"
-	"image/png"
 	"io"
 	"io/fs"
 	"math"
@@ -39,8 +36,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/ofdgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
+	"github.com/xiaoqidun/pdfgo"
 )
 
 const (
@@ -52,7 +52,12 @@ const (
 	defaultTableBorderHex = "#8b9aa2"
 	// webuiMaxInspectImageBytes 阅读态按图提取时的单图最大允许字节数
 	webuiMaxInspectImageBytes = 64 << 20
+	// inspectImagePixelBudget 预览图像解码允许的最大像素内存预算（字节）
+	inspectImagePixelBudget = 64 << 20
 )
+
+// inspectPNGEncoder 并发复用的无损PNG编码器，仅保留小容量条带缓冲热槽
+var inspectPNGEncoder = gfxgo.NewPNGEncoder()
 
 // rawTableBorderSide 表示浏览器传入的单边边框配置
 type rawTableBorderSide struct {
@@ -93,6 +98,14 @@ type liteTemplateObject struct {
 	position  int
 	count     int
 	container string
+}
+
+// pageObjectsFilter 描述ofdgoPageObjects的可选类别过滤与分页裁剪参数
+type pageObjectsFilter struct {
+	active bool
+	kinds  map[string]bool
+	offset int
+	limit  int
 }
 
 // webuiBoxString 将矩形格式化为无科学计数法的OFD边界字符串
@@ -813,6 +826,342 @@ func applyEditorBarcode(item map[string]any, info ofdgo.BarcodeInfo, hasTransfor
 		caps["children"] = false
 		caps["ungroup"] = false
 	}
+}
+
+// inspectTIFFLayoutWithinBudget 检查TIFF布局解码像素体积是否在安全内存预算内
+// 入参: layout TIFF布局信息, limit 允许的最大字节数
+// 返回: bool 是否满足内存预算
+func inspectTIFFLayoutWithinBudget(layout baseimage.TIFFLayout, limit int64) bool {
+	if layout.Width <= 0 || layout.Height <= 0 {
+		return false
+	}
+	pixelSize := int64(layout.DecodedPixelBytes())
+	if pixelSize <= 0 || int64(layout.Width) > limit/pixelSize/int64(layout.Height) {
+		return false
+	}
+	if layout.TileWidth != 0 && (layout.TileHeight <= 0 || int64(layout.TileWidth) > limit/pixelSize/int64(layout.TileHeight)) {
+		return false
+	}
+	display := layout.DisplaySize()
+	if display.X <= 0 || display.Y <= 0 || int64(display.X) > limit/8/int64(display.Y) {
+		return false
+	}
+	if mask := layout.Transparency; mask != nil {
+		if mask.Width <= 0 || mask.Height <= 0 {
+			return false
+		}
+		maskPixel := int64(mask.DecodedPixelBytes())
+		if maskPixel <= 0 || int64(mask.Width) > limit/maskPixel/int64(mask.Height) {
+			return false
+		}
+		if mask.TileWidth != 0 && (mask.TileHeight <= 0 || int64(mask.TileWidth) > limit/maskPixel/int64(mask.TileHeight)) {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeInspectImage 仅解码一次原始图像像素并按需缩放与旋转后一步编码为目标PNG或JPEG，彻底消除PNG中间编解码开销
+// 入参: ctx 取消Context, rawData 原始图片字节, maxDim 最长边像素上限, outFormat 目标格式(png或jpg), jpegQuality JPEG画质
+// 返回: ofdgo.ImagePreviewInfo 物理与像素尺寸, []byte 编码结果字节, string 输出MIME类型, error 解码、编码或取消错误
+func encodeInspectImage(ctx context.Context, rawData []byte, maxDim int, outFormat string, jpegQuality int) (ofdgo.ImagePreviewInfo, []byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxDim <= 0 {
+		return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("invalid preview size")
+	}
+	config, detectedFormat, err := baseimage.DecodeConfigDataContext(ctx, rawData)
+	if err != nil {
+		return ofdgo.ImagePreviewInfo{}, nil, "", err
+	}
+	if config.Width <= 0 || config.Height <= 0 {
+		return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("invalid image dimensions")
+	}
+	if int64(config.Width) > inspectImagePixelBudget/4/int64(config.Height) {
+		return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("image dimensions exceed preview memory limit")
+	}
+	if detectedFormat == "tiff" {
+		layout, layoutErr := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(rawData))
+		if layoutErr != nil {
+			return ofdgo.ImagePreviewInfo{}, nil, "", layoutErr
+		}
+		if !inspectTIFFLayoutWithinBudget(layout, inspectImagePixelBudget) {
+			return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("TIFF image exceeds preview memory limit")
+		}
+	}
+	metadata, err := baseimage.PageMetadataContext(ctx, rawData, detectedFormat, 96)
+	if err != nil {
+		return ofdgo.ImagePreviewInfo{}, nil, "", err
+	}
+	info := ofdgo.ImagePreviewInfo{
+		Width:       float64(config.Width) * 25.4 / metadata.XDPI,
+		Height:      float64(config.Height) * 25.4 / metadata.YDPI,
+		PixelWidth:  config.Width,
+		PixelHeight: config.Height,
+	}
+	pixels, _, err := baseimage.DecodePixelsContext(ctx, rawData)
+	if err != nil {
+		return ofdgo.ImagePreviewInfo{}, nil, "", err
+	}
+	if max(config.Width, config.Height) > maxDim {
+		scale := float64(maxDim) / float64(max(config.Width, config.Height))
+		pixels, err = pdfgo.ResizeImage(ctx, pixels, image.Pt(max(1, int(float64(config.Width)*scale)), max(1, int(float64(config.Height)*scale))))
+		if err != nil {
+			return ofdgo.ImagePreviewInfo{}, nil, "", err
+		}
+	}
+	target := pixels
+	if metadata.Orientation >= 2 && metadata.Orientation <= 8 {
+		bounds := pixels.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+		width, height := w, h
+		if metadata.Orientation >= 5 {
+			width, height = h, w
+			info.Width, info.Height = info.Height, info.Width
+			info.PixelWidth, info.PixelHeight = info.PixelHeight, info.PixelWidth
+		}
+		rotated := image.NewNRGBA(image.Rect(0, 0, width, height))
+		for y := range h {
+			if err := ctx.Err(); err != nil {
+				return ofdgo.ImagePreviewInfo{}, nil, "", err
+			}
+			for x := range w {
+				dx, dy := x, y
+				switch metadata.Orientation {
+				case 2:
+					dx = w - 1 - x
+				case 3:
+					dx, dy = w-1-x, h-1-y
+				case 4:
+					dy = h - 1 - y
+				case 5:
+					dx, dy = y, x
+				case 6:
+					dx, dy = h-1-y, x
+				case 7:
+					dx, dy = h-1-y, w-1-x
+				case 8:
+					dx, dy = y, w-1-x
+				}
+				rotated.Set(dx, dy, pixels.At(bounds.Min.X+x, bounds.Min.Y+y))
+			}
+		}
+		target = rotated
+	}
+	var output bytes.Buffer
+	if outFormat == "jpg" {
+		white := gfxgo.Color{R: 1, G: 1, B: 1, A: 1}
+		if err := gfxgo.EncodeJPEGContext(ctx, &output, target, gfxgo.JPEGEncodeOptions{Quality: jpegQuality, Background: &white}); err != nil {
+			return ofdgo.ImagePreviewInfo{}, nil, "", err
+		}
+		return info, output.Bytes(), "image/jpeg", nil
+	}
+	if err := inspectPNGEncoder.EncodeContext(ctx, &output, target, gfxgo.PNGEncodeOptions{CompressionLevel: 1}); err != nil {
+		return ofdgo.ImagePreviewInfo{}, nil, "", err
+	}
+	return info, output.Bytes(), "image/png", nil
+}
+
+// normalizePageObjectKind 将对象类别或OFD原生图元名映射为标准过滤集合，返回nil表示不限类别
+// 入参: raw 原始类别标识
+// 返回: []string 规范化类别列表
+func normalizePageObjectKind(raw string) []string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "all", "*":
+		return nil
+	case "text", "textobject":
+		return []string{"text", "richText"}
+	case "richtext":
+		return []string{"richText"}
+	case "table":
+		return []string{"table"}
+	case "shape", "path", "pathobject":
+		return []string{"path"}
+	case "image", "imageobject":
+		return []string{"image"}
+	case "barcode":
+		return []string{"barcode"}
+	case "composite", "compositeobject":
+		return []string{"composite"}
+	case "annotation":
+		return []string{"annotation"}
+	case "signature":
+		return []string{"signature"}
+	case "video", "videoobject":
+		return []string{"video"}
+	default:
+		return []string{strings.ToLower(strings.TrimSpace(raw))}
+	}
+}
+
+// parsePageObjectsFilter 解析ofdgoPageObjects的可选过滤与分页选项对象
+// 入参: opt 平台选项对象
+// 返回: pageObjectsFilter 规范化后的过滤与分页参数
+func parsePageObjectsFilter(opt platformValue) pageObjectsFilter {
+	if isNilValue(opt) || opt.Type() != platformTypeObject {
+		return pageObjectsFilter{}
+	}
+	filter := pageObjectsFilter{active: true}
+	var rawKinds []string
+	appendFromValue := func(v platformValue) {
+		if isNilValue(v) {
+			return
+		}
+		if v.Type() == platformTypeString {
+			if s := strings.TrimSpace(v.String()); s != "" {
+				rawKinds = append(rawKinds, s)
+			}
+			return
+		}
+		if isArrayValue(v) {
+			for i := range v.Length() {
+				elem := v.Index(i)
+				if elem.Type() == platformTypeString {
+					if s := strings.TrimSpace(elem.String()); s != "" {
+						rawKinds = append(rawKinds, s)
+					}
+				}
+			}
+		}
+	}
+	appendFromValue(opt.Get("kind"))
+	appendFromValue(opt.Get("type"))
+	appendFromValue(opt.Get("kinds"))
+	appendFromValue(opt.Get("types"))
+	if len(rawKinds) > 0 {
+		kinds := make(map[string]bool, len(rawKinds)*2)
+		allSelected := false
+		for _, raw := range rawKinds {
+			mapped := normalizePageObjectKind(raw)
+			if mapped == nil {
+				allSelected = true
+				break
+			}
+			for _, k := range mapped {
+				kinds[k] = true
+			}
+		}
+		if !allSelected && len(kinds) > 0 {
+			filter.kinds = kinds
+		}
+	}
+	if v := opt.Get("offset"); v.Type() == platformTypeNumber {
+		if offset := v.Int(); offset > 0 {
+			filter.offset = offset
+		}
+	}
+	if v := opt.Get("limit"); v.Type() == platformTypeNumber {
+		if limit := v.Int(); limit > 0 {
+			filter.limit = limit
+		}
+	}
+	return filter
+}
+
+// classifyWebUIPageObject 按前端统一语义归类页面对象映射
+// 入参: item 页面对象属性映射
+// 返回: string 归类后的对象类别
+func classifyWebUIPageObject(item map[string]any) string {
+	if item["table"] != nil {
+		return "table"
+	}
+	if item["richText"] != nil {
+		return "richText"
+	}
+	if item["barcode"] != nil {
+		return "barcode"
+	}
+	switch t, _ := item["type"].(string); t {
+	case "Annotation":
+		return "annotation"
+	case "Signature":
+		return "signature"
+	case "TextObject":
+		return "text"
+	case "PathObject":
+		return "path"
+	case "ImageObject":
+		return "image"
+	case "CompositeObject":
+		return "composite"
+	case "VideoObject":
+		return "video"
+	default:
+		return strings.ToLower(t)
+	}
+}
+
+// pageObjectMatchesFilter 判断已构造的页面对象是否命中类别过滤集合
+// 入参: item 页面对象映射, kinds 目标类别集合
+// 返回: bool 是否命中
+func pageObjectMatchesFilter(item map[string]any, kinds map[string]bool) bool {
+	if len(kinds) == 0 {
+		return true
+	}
+	return kinds[classifyWebUIPageObject(item)]
+}
+
+// rawOFDTypeMatchesFilter 在构造对象映射前基于OFD原始图元类型提前剪枝不相关对象
+// 入参: objType OFD图元类型名, kinds 目标类别集合
+// 返回: bool 是否可能命中目标类别
+func rawOFDTypeMatchesFilter(objType string, kinds map[string]bool) bool {
+	if len(kinds) == 0 {
+		return true
+	}
+	switch objType {
+	case "TextObject":
+		return kinds["text"] || kinds["richText"] || kinds["table"]
+	case "PathObject":
+		return kinds["path"]
+	case "ImageObject":
+		return kinds["image"]
+	case "CompositeObject":
+		return kinds["composite"] || kinds["barcode"] || kinds["table"] || kinds["richText"]
+	case "VideoObject":
+		return kinds["video"]
+	case "Annotation":
+		return kinds["annotation"]
+	case "Signature":
+		return kinds["signature"]
+	default:
+		return kinds[strings.ToLower(objType)]
+	}
+}
+
+// filterAndPageObjects 对页面对象列表就地应用类别过滤与分页切片
+// 入参: objects 原始页面对象切片, filter 过滤与分页参数
+// 返回: []any 分页后的对象切片, int 过滤后总条数
+func filterAndPageObjects(objects []any, filter pageObjectsFilter) ([]any, int) {
+	if len(filter.kinds) == 0 {
+		total := len(objects)
+		if filter.offset >= total {
+			return []any{}, total
+		}
+		end := total
+		if filter.limit > 0 && filter.offset+filter.limit < end {
+			end = filter.offset + filter.limit
+		}
+		return objects[filter.offset:end], total
+	}
+	total := 0
+	var out []any
+	if filter.limit > 0 {
+		out = make([]any, 0, min(filter.limit, len(objects)))
+	} else {
+		out = make([]any, 0, len(objects))
+	}
+	for _, raw := range objects {
+		item, ok := raw.(map[string]any)
+		if !ok || !pageObjectMatchesFilter(item, filter.kinds) {
+			continue
+		}
+		if total >= filter.offset && (filter.limit <= 0 || len(out) < filter.limit) {
+			out = append(out, raw)
+		}
+		total++
+	}
+	return out, total
 }
 
 // editorSummary 获取当前编辑文档状态
@@ -1706,14 +2055,25 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 // 入参: index 零基页面索引
 // 返回: []any 轻量对象列表, error 提取或取消错误
 func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
+	objects, _, err := e.editorObjectsLiteFiltered(index, pageObjectsFilter{})
+	return objects, err
+}
+
+// editorObjectsLiteFiltered 按可选类别过滤与分页参数就地构建编辑画布轻量拾取热区并跳过无关数据源
+// 入参: index 零基页面索引, filter 过滤与分页参数
+// 返回: []any 分页后的轻量对象列表, int 过滤后总条数, error 提取或取消错误
+func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjectsFilter) ([]any, int, error) {
 	objects := []any{}
 	if e.currentEditor == nil || e.currentSession == nil || !e.currentSession.editing {
-		return objects, nil
+		return objects, 0, nil
 	}
 	ctx := e.operationContext()
 	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	needContent := len(filter.kinds) == 0 || filter.kinds["text"] || filter.kinds["richText"] || filter.kinds["table"] || filter.kinds["path"] || filter.kinds["image"] || filter.kinds["composite"] || filter.kinds["barcode"] || filter.kinds["video"]
+	needAnnot := len(filter.kinds) == 0 || filter.kinds["annotation"]
+	needSig := len(filter.kinds) == 0 || filter.kinds["signature"]
 	var hits []ofdgo.PageHitObject
 	var stamps []ofdgo.SignatureStampCapability
 	var rawStampDetails []ofdgo.SignatureStampDetail
@@ -1721,22 +2081,26 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 	var revision uint64
 	var err error
 	var detailErr error
-	hasSig := e.currentSession.hasSignatureCandidates()
+	hasSig := needSig && e.currentSession.hasSignatureCandidates()
 	e.withEditor(func() {
 		revision = e.currentEditor.Revision()
-		hits, err = e.currentEditor.PageHitObjectsContext(ctx, index)
-		if err != nil {
-			return
-		}
-		hasComposite := false
-		for i := range hits {
-			if hits[i].Type == "CompositeObject" {
-				hasComposite = true
-				break
+		if needContent {
+			hits, err = e.currentEditor.PageHitObjectsContext(ctx, index)
+			if err != nil {
+				return
 			}
-		}
-		if hasComposite {
-			barcodes, _ = e.currentEditor.PageBarcodes(index)
+			if len(filter.kinds) == 0 || filter.kinds["composite"] || filter.kinds["barcode"] {
+				hasComposite := false
+				for i := range hits {
+					if hits[i].Type == "CompositeObject" {
+						hasComposite = true
+						break
+					}
+				}
+				if hasComposite {
+					barcodes, _ = e.currentEditor.PageBarcodes(index)
+				}
+			}
 		}
 		if hasSig {
 			stamps, err = e.currentEditor.PageSignatureStampCapabilities(index)
@@ -1746,11 +2110,11 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 		}
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	barcodesByID := indexBarcodes(barcodes)
 	if detailErr != nil && (ctx.Err() != nil || errors.Is(detailErr, context.Canceled) || errors.Is(detailErr, context.DeadlineExceeded)) {
-		return nil, detailErr
+		return nil, 0, detailErr
 	}
 	var stampDetails map[string]ofdgo.SignatureStampDetail
 	if detailErr == nil && len(rawStampDetails) > 0 {
@@ -1763,14 +2127,14 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 	}
 	sessionPage, pageErr := e.currentSession.pageContent(index)
 	if pageErr != nil {
-		return nil, pageErr
+		return nil, 0, pageErr
 	}
 	pageBox, err := e.currentSession.pageBox(index, sessionPage)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var pageImageCropped map[string]bool
-	if sessionPage != nil {
+	if sessionPage != nil && rawOFDTypeMatchesFilter("ImageObject", filter.kinds) {
 		for _, layer := range sessionPage.Content.Layer {
 			for _, obj := range layer.Objects {
 				if obj.Type == "ImageObject" && obj.ImageObject != nil && obj.ImageObject.ID != "" && imageObjectCropped(obj.ImageObject) {
@@ -1783,57 +2147,79 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 		}
 	}
 	offsetX, offsetY := -pageBox.X, -pageBox.Y
-	objects = make([]any, 0, len(hits)+len(stamps))
+	total := 0
+	inWindow := func() bool {
+		return total >= filter.offset && (filter.limit <= 0 || len(objects) < filter.limit)
+	}
+	if filter.limit > 0 {
+		objects = make([]any, 0, min(filter.limit, len(hits)+len(stamps)))
+	} else {
+		objects = make([]any, 0, len(hits)+len(stamps))
+	}
 	for i, hit := range hits {
 		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 		}
 		if !hit.Visible || hit.ID == "" || hit.Boundary.W <= 0 || hit.Boundary.H <= 0 {
 			continue
 		}
-		x := hit.Boundary.X + offsetX
-		y := hit.Boundary.Y + offsetY
-		w := hit.Boundary.W
-		h := hit.Boundary.H
-		item := map[string]any{
-			"id":           hit.ID,
-			"type":         hit.Type,
-			"x":            x,
-			"y":            y,
-			"width":        w,
-			"height":       h,
-			"box":          map[string]any{"x": x, "y": y, "width": w, "height": h},
-			"layer":        hit.Layer,
-			"order":        hit.Order,
-			"angle":        hitObjectAngle(hit),
-			"alpha":        hit.Alpha,
-			"canEdit":      true,
-			"canResize":    true,
-			"canRotate":    true,
-			"canDelete":    true,
-			"capabilities": liteObjectCapabilities(hit.Type),
-			"lite":         true,
+		if !rawOFDTypeMatchesFilter(hit.Type, filter.kinds) {
+			continue
 		}
-		if hit.Type == "TextObject" {
-			item["text"] = hit.Text
-			item["font"] = hit.Font
-			item["size"] = hit.Size
-		} else if hit.Type == "ImageObject" {
-			item["cropped"] = pageImageCropped[hit.ID]
-			item["canSaveImage"] = hit.ResourceID != ""
-			if hit.ResourceID != "" {
-				item["imageResource"] = hit.ResourceID
+		bc, isBarcode := barcodesByID[hit.ID]
+		if len(filter.kinds) > 0 {
+			if isBarcode {
+				if !filter.kinds["barcode"] {
+					continue
+				}
+			} else if hit.Type == "CompositeObject" && !filter.kinds["composite"] {
+				continue
 			}
-		} else if hit.Type == "CompositeObject" {
-			if bc, ok := barcodesByID[hit.ID]; ok {
+		}
+		if inWindow() {
+			x := hit.Boundary.X + offsetX
+			y := hit.Boundary.Y + offsetY
+			w := hit.Boundary.W
+			h := hit.Boundary.H
+			item := map[string]any{
+				"id":           hit.ID,
+				"type":         hit.Type,
+				"x":            x,
+				"y":            y,
+				"width":        w,
+				"height":       h,
+				"box":          map[string]any{"x": x, "y": y, "width": w, "height": h},
+				"layer":        hit.Layer,
+				"order":        hit.Order,
+				"angle":        hitObjectAngle(hit),
+				"alpha":        hit.Alpha,
+				"canEdit":      true,
+				"canResize":    true,
+				"canRotate":    true,
+				"canDelete":    true,
+				"capabilities": liteObjectCapabilities(hit.Type),
+				"lite":         true,
+			}
+			if hit.Type == "TextObject" {
+				item["text"] = hit.Text
+				item["font"] = hit.Font
+				item["size"] = hit.Size
+			} else if hit.Type == "ImageObject" {
+				item["cropped"] = pageImageCropped[hit.ID]
+				item["canSaveImage"] = hit.ResourceID != ""
+				if hit.ResourceID != "" {
+					item["imageResource"] = hit.ResourceID
+				}
+			} else if hit.Type == "CompositeObject" && isBarcode {
 				applyEditorBarcode(item, bc, hit.HasCTM && barcodeMatrixHasTransform(hit.CTM))
 			}
+			objects = append(objects, item)
 		}
-		objects = append(objects, item)
+		total++
 	}
-	if sessionPage != nil && len(sessionPage.Template) > 0 && e.currentSession.doc != nil && len(e.currentSession.doc.CommonData.TemplatePage) > 0 {
+	if needContent && sessionPage != nil && len(sessionPage.Template) > 0 && e.currentSession.doc != nil && len(e.currentSession.doc.CommonData.TemplatePage) > 0 {
 		tplDefs := make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
 		for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
 			if normID := normalizeTemplateID(tpl.ID); normID != "" {
@@ -1858,63 +2244,69 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 				if cached, hitCache := e.currentSession.editorObjCache.getTemplateMembers(revision, normID); hitCache {
 					for memberIdx, member := range cached {
 						box := member.Bounds
-						if box.W <= 0 || box.H <= 0 {
+						if box.W <= 0 || box.H <= 0 || !rawOFDTypeMatchesFilter(member.Object.Type, filter.kinds) {
 							continue
 						}
-						x := box.X + offsetX
-						y := box.Y + offsetY
-						item := map[string]any{
-							"id":           fmt.Sprintf("%s/%d", key, memberIdx),
-							"type":         member.Object.Type,
-							"x":            x,
-							"y":            y,
-							"width":        box.W,
-							"height":       box.H,
-							"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
-							"order":        memberIdx,
-							"position":     member.Position.Index,
-							"count":        member.Position.Count,
-							"container":    key + ":" + member.Position.Container,
-							"scoped":       true,
-							"template":     ref.TemplateID,
-							"angle":        matrixAngle(member.Matrix),
-							"canEdit":      member.Capabilities.Update,
-							"canResize":    member.Capabilities.Transform,
-							"canRotate":    member.Capabilities.Transform,
-							"canDelete":    member.Capabilities.Delete,
-							"fitImage":     member.Capabilities.FitImage,
-							"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type),
-							"lite":         true,
-						}
-						if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
-							item["text"] = member.Object.TextObject.Text()
-							item["font"] = member.Object.TextObject.Font
-							item["size"] = member.Object.TextObject.Size
-						} else if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil {
-							item["cropped"] = member.Cropped || imageObjectCropped(member.Object.ImageObject)
-							item["canSaveImage"] = member.Object.ImageObject.ResourceID != ""
-							if member.Object.ImageObject.ResourceID != "" {
-								item["imageResource"] = member.Object.ImageObject.ResourceID
+						if inWindow() {
+							x := box.X + offsetX
+							y := box.Y + offsetY
+							item := map[string]any{
+								"id":           fmt.Sprintf("%s/%d", key, memberIdx),
+								"type":         member.Object.Type,
+								"x":            x,
+								"y":            y,
+								"width":        box.W,
+								"height":       box.H,
+								"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+								"order":        memberIdx,
+								"position":     member.Position.Index,
+								"count":        member.Position.Count,
+								"container":    key + ":" + member.Position.Container,
+								"scoped":       true,
+								"template":     ref.TemplateID,
+								"angle":        matrixAngle(member.Matrix),
+								"canEdit":      member.Capabilities.Update,
+								"canResize":    member.Capabilities.Transform,
+								"canRotate":    member.Capabilities.Transform,
+								"canDelete":    member.Capabilities.Delete,
+								"fitImage":     member.Capabilities.FitImage,
+								"capabilities": e.editorCapabilities(member.Capabilities, member.Object.Type),
+								"lite":         true,
 							}
+							if member.Object.Type == "TextObject" && member.Object.TextObject != nil {
+								item["text"] = member.Object.TextObject.Text()
+								item["font"] = member.Object.TextObject.Font
+								item["size"] = member.Object.TextObject.Size
+							} else if member.Object.Type == "ImageObject" && member.Object.ImageObject != nil {
+								item["cropped"] = member.Cropped || imageObjectCropped(member.Object.ImageObject)
+								item["canSaveImage"] = member.Object.ImageObject.ResourceID != ""
+								if member.Object.ImageObject.ResourceID != "" {
+									item["imageResource"] = member.Object.ImageObject.ResourceID
+								}
+							}
+							objects = append(objects, item)
 						}
-						objects = append(objects, item)
+						total++
 					}
 					continue
 				}
 				flatObjs, tplErr := e.collectTemplateFlatObjects(ctx, tplDefs, ref.TemplateID, map[string]bool{})
 				if tplErr != nil {
 					if ctx.Err() != nil || errors.Is(tplErr, context.Canceled) || errors.Is(tplErr, context.DeadlineExceeded) {
-						return nil, tplErr
+						return nil, 0, tplErr
 					}
 					continue
 				}
 				for curIdx, entry := range flatObjs {
 					if curIdx&255 == 0 {
 						if err := ctx.Err(); err != nil {
-							return nil, err
+							return nil, 0, err
 						}
 					}
 					obj := entry.object
+					if !rawOFDTypeMatchesFilter(obj.Type, filter.kinds) {
+						continue
+					}
 					var boundary string
 					var visible *bool
 					var alphaVal *int
@@ -1948,6 +2340,237 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 					if boxErr != nil || box.W <= 0 || box.H <= 0 {
 						continue
 					}
+					if inWindow() {
+						alpha := 255
+						if alphaVal != nil {
+							alpha = *alphaVal
+						}
+						x := box.X + offsetX
+						y := box.Y + offsetY
+						item := map[string]any{
+							"id":           fmt.Sprintf("%s/%d", key, curIdx),
+							"type":         obj.Type,
+							"x":            x,
+							"y":            y,
+							"width":        box.W,
+							"height":       box.H,
+							"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+							"order":        curIdx,
+							"position":     entry.position,
+							"count":        entry.count,
+							"container":    key + ":" + entry.container,
+							"scoped":       true,
+							"template":     ref.TemplateID,
+							"angle":        objectAngle(obj),
+							"alpha":        alpha,
+							"canEdit":      true,
+							"canResize":    true,
+							"canRotate":    true,
+							"canDelete":    true,
+							"fitImage":     obj.Type == "ImageObject",
+							"capabilities": liteObjectCapabilities(obj.Type),
+							"lite":         true,
+						}
+						if obj.Type == "TextObject" {
+							item["text"] = textStr
+							item["font"] = fontID
+							item["size"] = fontSize
+						} else if obj.Type == "ImageObject" {
+							item["cropped"] = imageObjectCropped(obj.ImageObject)
+							item["canSaveImage"] = resID != ""
+							if resID != "" {
+								item["imageResource"] = resID
+							}
+						}
+						objects = append(objects, item)
+					}
+					total++
+				}
+			}
+		}
+	}
+	if needAnnot && sessionPage != nil && sessionPage.ID != "" {
+		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, sessionPage.ID)
+		if annotErr != nil {
+			return nil, 0, annotErr
+		}
+		for _, annotation := range annotations {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			if annotation.Visible != nil && !*annotation.Visible {
+				continue
+			}
+			if inWindow() {
+				var box ofdgo.Box
+				hasAppearance := false
+				if annotation.Appearance != nil {
+					box, _ = ofdgo.ParseBox(annotation.Appearance.Boundary)
+					hasAppearance = len(annotation.Appearance.Objects) > 0
+				}
+				x, y := box.X, box.Y
+				if box.W > 0 && box.H > 0 {
+					x += offsetX
+					y += offsetY
+				}
+				annotCaps := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasAppearance}
+				item := map[string]any{
+					"id":             "annotation:" + annotation.ID,
+					"type":           "Annotation",
+					"annotationType": annotation.Type,
+					"x":              x,
+					"y":              y,
+					"width":          box.W,
+					"height":         box.H,
+					"box":            map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+					"angle":          0.0,
+					"remark":         annotation.Remark,
+					"creator":        annotation.Creator,
+					"canEdit":        true,
+					"canResize":      true,
+					"canRotate":      true,
+					"canDelete":      true,
+					"capabilities":   annotCaps,
+					"lite":           true,
+				}
+				if !hasAppearance && strings.TrimSpace(annotation.Remark) != "" {
+					item["note"] = true
+				}
+				objects = append(objects, item)
+			}
+			total++
+		}
+	}
+	if needSig {
+		for _, stamp := range stamps {
+			box := stamp.Stamp.Bounds()
+			if stamp.Stamp.ID == "" || stamp.Stamp.SignatureID == "" || box.W <= 0 || box.H <= 0 {
+				continue
+			}
+			if inWindow() {
+				x := box.X + offsetX
+				y := box.Y + offsetY
+				stampID := stamp.Stamp.ObjectID()
+				cropped := stamp.Stamp.Clip != nil
+				if detail, ok := stampDetails[stampID]; ok {
+					cropped = detail.HasClip
+				}
+				objects = append(objects, map[string]any{
+					"id":           stampID,
+					"type":         "Signature",
+					"x":            x,
+					"y":            y,
+					"width":        box.W,
+					"height":       box.H,
+					"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+					"canEdit":      stamp.Capabilities.Update,
+					"canResize":    stamp.Capabilities.Transform,
+					"canRotate":    false,
+					"canDelete":    stamp.Capabilities.Delete,
+					"canSaveImage": true,
+					"cropped":      cropped,
+					"capabilities": e.editorCapabilities(stamp.Capabilities, "Signature"),
+					"lite":         true,
+				})
+			}
+			total++
+		}
+	}
+	return objects, total, nil
+}
+
+// readOnlyPageObjects 在只读阅读态下免初始化Editor直接提取单页对象列表，并按过滤与分页参数就地裁剪
+// 入参: ctx 取消Context, index 零基页面索引, filter 过滤与分页参数
+// 返回: []any 分页后的只读对象列表, int 过滤后总条数, error 读取或取消错误
+func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, filter pageObjectsFilter) ([]any, int, error) {
+	if e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.doc == nil {
+		return nil, 0, fmt.Errorf("ofd document is not opened")
+	}
+	if index < 0 || index >= len(e.currentSession.doc.Pages.Page) {
+		return nil, 0, fmt.Errorf("page index %d out of range", index)
+	}
+	page, ok := e.currentSession.cachedPage(index)
+	if !ok {
+		var err error
+		page, err = e.currentSession.Reader.ReadPageContentReadOnlyContext(ctx, index)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	pageBox, err := e.currentSession.pageBox(index, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	offsetX, offsetY := -pageBox.X, -pageBox.Y
+	needContent := len(filter.kinds) == 0 || filter.kinds["text"] || filter.kinds["richText"] || filter.kinds["table"] || filter.kinds["path"] || filter.kinds["image"] || filter.kinds["composite"] || filter.kinds["barcode"] || filter.kinds["video"]
+	needAnnot := len(filter.kinds) == 0 || filter.kinds["annotation"]
+	needSig := len(filter.kinds) == 0 || filter.kinds["signature"]
+	total := 0
+	capHint := 32
+	if filter.limit > 0 {
+		capHint = min(filter.limit, 128)
+	}
+	objects := make([]any, 0, capHint)
+	inWindow := func() bool {
+		return total >= filter.offset && (filter.limit <= 0 || len(objects) < filter.limit)
+	}
+	readOnlyCaps := func(objType string) map[string]any {
+		return map[string]any{
+			"update":    false,
+			"transform": false,
+			"arrange":   false,
+			"copy":      false,
+			"delete":    false,
+			"paint":     false,
+			"stretch":   false,
+			"children":  objType == "CompositeObject",
+			"ungroup":   false,
+		}
+	}
+	if needContent && page != nil {
+		for _, layer := range page.Content.Layer {
+			for order, obj := range layer.Objects {
+				if order&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+				}
+				if !rawOFDTypeMatchesFilter(obj.Type, filter.kinds) {
+					continue
+				}
+				var id, boundary, textStr, fontID, resID string
+				var visible *bool
+				var alphaVal *int
+				var fontSize float64
+				switch obj.Type {
+				case "TextObject":
+					if t := obj.TextObject; t != nil {
+						id, boundary, visible, alphaVal = t.ID, t.Boundary, t.Visible, t.Alpha
+						textStr, fontID, fontSize = t.Text(), t.Font, t.Size
+					}
+				case "PathObject":
+					if p := obj.PathObject; p != nil {
+						id, boundary, visible, alphaVal = p.ID, p.Boundary, p.Visible, p.Alpha
+					}
+				case "ImageObject":
+					if im := obj.ImageObject; im != nil {
+						id, boundary, visible, alphaVal, resID = im.ID, im.Boundary, im.Visible, im.Alpha, im.ResourceID
+					}
+				case "CompositeObject":
+					if c := obj.CompositeObject; c != nil {
+						id, boundary, visible, alphaVal, resID = c.ID, c.Boundary, c.Visible, c.Alpha, c.ResourceID
+					}
+				default:
+					continue
+				}
+				if id == "" || (visible != nil && !*visible) {
+					continue
+				}
+				box, boxErr := ofdgo.ParseBox(boundary)
+				if boxErr != nil || box.W <= 0 || box.H <= 0 {
+					continue
+				}
+				if inWindow() {
 					alpha := 255
 					if alphaVal != nil {
 						alpha = *alphaVal
@@ -1955,27 +2578,23 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 					x := box.X + offsetX
 					y := box.Y + offsetY
 					item := map[string]any{
-						"id":           fmt.Sprintf("%s/%d", key, curIdx),
+						"id":           id,
 						"type":         obj.Type,
 						"x":            x,
 						"y":            y,
 						"width":        box.W,
 						"height":       box.H,
 						"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
-						"order":        curIdx,
-						"position":     entry.position,
-						"count":        entry.count,
-						"container":    key + ":" + entry.container,
-						"scoped":       true,
-						"template":     ref.TemplateID,
+						"layer":        layer.ID,
+						"order":        order,
 						"angle":        objectAngle(obj),
 						"alpha":        alpha,
-						"canEdit":      true,
-						"canResize":    true,
-						"canRotate":    true,
-						"canDelete":    true,
-						"fitImage":     obj.Type == "ImageObject",
-						"capabilities": liteObjectCapabilities(obj.Type),
+						"canEdit":      false,
+						"canResize":    false,
+						"canRotate":    false,
+						"canDelete":    false,
+						"readOnly":     true,
+						"capabilities": readOnlyCaps(obj.Type),
 						"lite":         true,
 					}
 					if obj.Type == "TextObject" {
@@ -1991,116 +2610,285 @@ func (e *businessEngine) editorObjectsLite(index int) ([]any, error) {
 					}
 					objects = append(objects, item)
 				}
+				total++
+			}
+		}
+		if len(page.Template) > 0 && len(e.currentSession.doc.CommonData.TemplatePage) > 0 {
+			tplDefs := make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
+			for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+				if normID := normalizeTemplateID(tpl.ID); normID != "" {
+					if _, exists := tplDefs[normID]; !exists {
+						tplDefs[normID] = tpl
+					}
+				}
+			}
+			seenTemplates := make(map[string]bool, len(page.Template))
+			for order := range 3 {
+				for _, ref := range page.Template {
+					normID := normalizeTemplateID(ref.TemplateID)
+					if normID == "" || seenTemplates[normID] {
+						continue
+					}
+					tpl, ok := tplDefs[normID]
+					if !ok || templateLayerOrder(ref, tpl) != order {
+						continue
+					}
+					seenTemplates[normID] = true
+					key := "template:" + url.QueryEscape(ref.TemplateID)
+					flatObjs, tplErr := e.collectTemplateFlatObjects(ctx, tplDefs, ref.TemplateID, map[string]bool{})
+					if tplErr != nil {
+						if ctx.Err() != nil || errors.Is(tplErr, context.Canceled) || errors.Is(tplErr, context.DeadlineExceeded) {
+							return nil, 0, tplErr
+						}
+						continue
+					}
+					for curIdx, entry := range flatObjs {
+						if curIdx&255 == 0 {
+							if err := ctx.Err(); err != nil {
+								return nil, 0, err
+							}
+						}
+						obj := entry.object
+						if !rawOFDTypeMatchesFilter(obj.Type, filter.kinds) {
+							continue
+						}
+						var boundary, textStr, fontID, resID string
+						var visible *bool
+						var alphaVal *int
+						var fontSize float64
+						switch obj.Type {
+						case "TextObject":
+							if t := obj.TextObject; t != nil {
+								boundary, visible, alphaVal = t.Boundary, t.Visible, t.Alpha
+								textStr, fontID, fontSize = t.Text(), t.Font, t.Size
+							}
+						case "PathObject":
+							if p := obj.PathObject; p != nil {
+								boundary, visible, alphaVal = p.Boundary, p.Visible, p.Alpha
+							}
+						case "ImageObject":
+							if im := obj.ImageObject; im != nil {
+								boundary, visible, alphaVal, resID = im.Boundary, im.Visible, im.Alpha, im.ResourceID
+							}
+						case "CompositeObject":
+							if c := obj.CompositeObject; c != nil {
+								boundary, visible, alphaVal, resID = c.Boundary, c.Visible, c.Alpha, c.ResourceID
+							}
+						default:
+							continue
+						}
+						if visible != nil && !*visible {
+							continue
+						}
+						box, boxErr := ofdgo.ParseBox(boundary)
+						if boxErr != nil || box.W <= 0 || box.H <= 0 {
+							continue
+						}
+						if inWindow() {
+							alpha := 255
+							if alphaVal != nil {
+								alpha = *alphaVal
+							}
+							x := box.X + offsetX
+							y := box.Y + offsetY
+							item := map[string]any{
+								"id":           fmt.Sprintf("%s/%d", key, curIdx),
+								"type":         obj.Type,
+								"x":            x,
+								"y":            y,
+								"width":        box.W,
+								"height":       box.H,
+								"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+								"order":        curIdx,
+								"position":     entry.position,
+								"count":        entry.count,
+								"container":    key + ":" + entry.container,
+								"scoped":       true,
+								"template":     ref.TemplateID,
+								"angle":        objectAngle(obj),
+								"alpha":        alpha,
+								"canEdit":      false,
+								"canResize":    false,
+								"canRotate":    false,
+								"canDelete":    false,
+								"readOnly":     true,
+								"capabilities": readOnlyCaps(obj.Type),
+								"lite":         true,
+							}
+							if obj.Type == "TextObject" {
+								item["text"] = textStr
+								item["font"] = fontID
+								item["size"] = fontSize
+							} else if obj.Type == "ImageObject" {
+								item["cropped"] = imageObjectCropped(obj.ImageObject)
+								item["canSaveImage"] = resID != ""
+								if resID != "" {
+									item["imageResource"] = resID
+								}
+							}
+							objects = append(objects, item)
+						}
+						total++
+					}
+				}
 			}
 		}
 	}
-	if sessionPage != nil && sessionPage.ID != "" {
-		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, sessionPage.ID)
+	pageID := ""
+	if page != nil && page.ID != "" {
+		pageID = page.ID
+	} else {
+		pageID = e.currentSession.doc.Pages.Page[index].ID
+	}
+	if needAnnot && pageID != "" {
+		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, pageID)
 		if annotErr != nil {
-			return nil, annotErr
+			return nil, 0, annotErr
 		}
 		for _, annotation := range annotations {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if annotation.Visible != nil && !*annotation.Visible {
 				continue
 			}
-			var box ofdgo.Box
-			hasAppearance := false
-			if annotation.Appearance != nil {
-				box, _ = ofdgo.ParseBox(annotation.Appearance.Boundary)
-				hasAppearance = len(annotation.Appearance.Objects) > 0
+			if inWindow() {
+				var box ofdgo.Box
+				hasAppearance := false
+				if annotation.Appearance != nil {
+					box, _ = ofdgo.ParseBox(annotation.Appearance.Boundary)
+					hasAppearance = len(annotation.Appearance.Objects) > 0
+				}
+				x, y := box.X, box.Y
+				if box.W > 0 && box.H > 0 {
+					x += offsetX
+					y += offsetY
+				}
+				item := map[string]any{
+					"id":             "annotation:" + annotation.ID,
+					"type":           "Annotation",
+					"annotationType": annotation.Type,
+					"x":              x,
+					"y":              y,
+					"width":          box.W,
+					"height":         box.H,
+					"box":            map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+					"angle":          0.0,
+					"remark":         annotation.Remark,
+					"creator":        annotation.Creator,
+					"canEdit":        false,
+					"canResize":      false,
+					"canRotate":      false,
+					"canDelete":      false,
+					"readOnly":       true,
+					"capabilities":   readOnlyCaps("Annotation"),
+					"lite":           true,
+				}
+				if !hasAppearance && strings.TrimSpace(annotation.Remark) != "" {
+					item["note"] = true
+				}
+				objects = append(objects, item)
 			}
-			x, y := box.X, box.Y
-			if box.W > 0 && box.H > 0 {
-				x += offsetX
-				y += offsetY
-			}
-			annotCaps := map[string]any{"update": true, "transform": true, "arrange": true, "copy": true, "delete": true, "children": hasAppearance}
-			item := map[string]any{
-				"id":             "annotation:" + annotation.ID,
-				"type":           "Annotation",
-				"annotationType": annotation.Type,
-				"x":              x,
-				"y":              y,
-				"width":          box.W,
-				"height":         box.H,
-				"box":            map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
-				"angle":          0.0,
-				"remark":         annotation.Remark,
-				"creator":        annotation.Creator,
-				"canEdit":        true,
-				"canResize":      true,
-				"canRotate":      true,
-				"canDelete":      true,
-				"capabilities":   annotCaps,
-				"lite":           true,
-			}
-			if !hasAppearance && strings.TrimSpace(annotation.Remark) != "" {
-				item["note"] = true
-			}
-			objects = append(objects, item)
+			total++
 		}
 	}
-	for _, stamp := range stamps {
-		box := stamp.Stamp.Bounds()
-		if stamp.Stamp.ID == "" || stamp.Stamp.SignatureID == "" || box.W <= 0 || box.H <= 0 {
-			continue
+	if needSig && pageID != "" && e.currentSession.hasSignatureCandidates() {
+		stamps, stampErr := e.currentSession.Reader.PageStampsContext(ctx, pageID)
+		if stampErr != nil {
+			return nil, 0, stampErr
 		}
-		x := box.X + offsetX
-		y := box.Y + offsetY
-		stampID := stamp.Stamp.ObjectID()
-		cropped := stamp.Stamp.Clip != nil
-		if detail, ok := stampDetails[stampID]; ok {
-			cropped = detail.HasClip
+		for _, stamp := range stamps {
+			box := stamp.Bounds()
+			if stamp.ID == "" || stamp.SignatureID == "" || box.W <= 0 || box.H <= 0 {
+				continue
+			}
+			if inWindow() {
+				x := box.X + offsetX
+				y := box.Y + offsetY
+				objects = append(objects, map[string]any{
+					"id":           stamp.ObjectID(),
+					"type":         "Signature",
+					"x":            x,
+					"y":            y,
+					"width":        box.W,
+					"height":       box.H,
+					"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+					"canEdit":      false,
+					"canResize":    false,
+					"canRotate":    false,
+					"canDelete":    false,
+					"canSaveImage": true,
+					"cropped":      stamp.Clip != nil,
+					"readOnly":     true,
+					"capabilities": readOnlyCaps("Signature"),
+					"lite":         true,
+				})
+			}
+			total++
 		}
-		objects = append(objects, map[string]any{
-			"id":           stampID,
-			"type":         "Signature",
-			"x":            x,
-			"y":            y,
-			"width":        box.W,
-			"height":       box.H,
-			"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
-			"canEdit":      stamp.Capabilities.Update,
-			"canResize":    stamp.Capabilities.Transform,
-			"canRotate":    false,
-			"canDelete":    stamp.Capabilities.Delete,
-			"canSaveImage": true,
-			"cropped":      cropped,
-			"capabilities": e.editorCapabilities(stamp.Capabilities, "Signature"),
-			"lite":         true,
-		})
 	}
-	return objects, nil
+	return objects, total, nil
 }
 
-// pageObjects 按需提取单页编辑对象列表，默认返回轻量拾取热区，lite=false时回退完整精算
-// 入参: args 页面索引与可选lite布尔开关
+// pageObjects 按需提取单页对象列表，支持只读态免初始化编辑器直出、按类别就地过滤及分页裁剪
+// 入参: args 页面索引、可选lite布尔开关与可选过滤分页选项对象
 // 返回: any 页面对象集合, error 提取或取消错误
 func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
-	if err := e.requireActiveEditor(); err != nil {
-		return nil, err
+	if e.currentSession == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
 	}
 	if len(args) == 0 || args[0].Type() != platformTypeNumber {
 		return nil, fmt.Errorf("missing page index")
 	}
 	index := args[0].Int()
 	lite := true
-	if len(args) > 1 && args[1].Type() == platformTypeBoolean {
-		lite = args[1].Bool()
+	var filter pageObjectsFilter
+	if len(args) > 1 {
+		if args[1].Type() == platformTypeBoolean {
+			lite = args[1].Bool()
+		} else if args[1].Type() == platformTypeObject && !isNilValue(args[1]) {
+			filter = parsePageObjectsFilter(args[1])
+			if v := args[1].Get("lite"); v.Type() == platformTypeBoolean {
+				lite = v.Bool()
+			}
+		}
+	}
+	if len(args) > 2 && args[2].Type() == platformTypeObject && !isNilValue(args[2]) {
+		filter = parsePageObjectsFilter(args[2])
+		if v := args[2].Get("lite"); v.Type() == platformTypeBoolean {
+			lite = v.Bool()
+		}
 	}
 	ctx := e.operationContext()
+	formatResult := func(objects []any, total int, isLite bool) map[string]any {
+		res := map[string]any{"index": index, "lite": isLite, "objects": objects}
+		if filter.active {
+			res["total"] = total
+			res["offset"] = filter.offset
+			res["count"] = len(objects)
+			res["hasMore"] = filter.offset+len(objects) < total
+		}
+		return res
+	}
+	if e.currentEditor == nil || !e.currentSession.editing {
+		objects, total, err := e.readOnlyPageObjects(ctx, index, filter)
+		if err != nil {
+			return nil, err
+		}
+		return formatResult(objects, total, true), nil
+	}
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
 	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
 		return nil, err
 	}
 	if lite {
-		objects, err := e.editorObjectsLite(index)
+		objects, total, err := e.editorObjectsLiteFiltered(index, filter)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"index": index, "lite": true, "objects": objects}, nil
+		return formatResult(objects, total, true), nil
 	}
 	text, err := e.currentSession.pageText(index)
 	if err != nil {
@@ -2109,6 +2897,10 @@ func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
 	objects, err := e.editorObjects(index, text)
 	if err != nil {
 		return nil, err
+	}
+	total := len(objects)
+	if filter.active {
+		objects, total = filterAndPageObjects(objects, filter)
 	}
 	out := make([]any, len(objects))
 	for i, raw := range objects {
@@ -2123,7 +2915,7 @@ func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
 			out[i] = raw
 		}
 	}
-	return map[string]any{"index": index, "lite": false, "objects": out}, nil
+	return formatResult(out, total, false), nil
 }
 
 // parseTargetObjectIDs 从单字符串或字符串数组参数中提取去重保序的目标对象标识列表
@@ -4140,9 +4932,13 @@ func (e *businessEngine) editorFont(args []platformValue) (any, error) {
 				}
 			}
 		}
-		data, err = e.currentEditor.FontDataAt(pageIndex, targetPath, fontID)
+		e.withEditor(func() {
+			data, err = e.currentEditor.FontDataAt(pageIndex, targetPath, fontID)
+		})
 	} else {
-		data, err = e.currentEditor.FontData(fontID)
+		e.withEditor(func() {
+			data, err = e.currentEditor.FontData(fontID)
+		})
 	}
 	if err != nil {
 		return nil, err
@@ -4171,13 +4967,21 @@ func (e *businessEngine) editorObjectAt(page int, key string) (ofdgo.GraphicObje
 		if err != nil {
 			return ofdgo.GraphicObject{}, err
 		}
-		members, err := e.currentEditor.CompositeObjectsAt(page, path, []int{member})
+		var members []ofdgo.CompositeMember
+		e.withEditor(func() {
+			members, err = e.currentEditor.CompositeObjectsAt(page, path, []int{member})
+		})
 		if err != nil {
 			return ofdgo.GraphicObject{}, err
 		}
 		return members[0].Object, nil
 	}
-	return e.currentEditor.Object(page, key)
+	var obj ofdgo.GraphicObject
+	var err error
+	e.withEditor(func() {
+		obj, err = e.currentEditor.Object(page, key)
+	})
+	return obj, err
 }
 
 // previewText 生成保留原定位的输入预览，不修改文档或历史
@@ -7227,20 +8031,19 @@ func (e *businessEngine) imagePreview(args []platformValue) (any, error) {
 	size := 64
 	if len(args) > 1 && args[1].Type() == platformTypeNumber {
 		if v := args[1].Int(); v > 0 {
-			size = min(v, 4096)
+			size = min(v, math.MaxInt32)
 		}
 	}
-	var output bytes.Buffer
-	info, err := ofdgo.RenderImagePreview(e.operationContext(), data, &output, size)
+	info, outBytes, _, err := encodeInspectImage(e.operationContext(), data, size, "png", 0)
 	if err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{"width": info.Width, "height": info.Height, "pixelWidth": info.PixelWidth, "pixelHeight": info.PixelHeight, "bytes": bytesToJS(output.Bytes())}), nil
+	return successResult(map[string]any{"width": info.Width, "height": info.Height, "pixelWidth": info.PixelWidth, "pixelHeight": info.PixelHeight, "bytes": bytesToJS(outBytes)}), nil
 }
 
-// inspectImage 按页面图片对象标识或文档图片资源标识提取高清PNG预览及原始像素尺寸，支持阅读态与编辑态
-// 入参: args 页码、对象标识、资源标识及可选最长边像素上限
-// 返回: any 图片元数据与高清PNG字节, error 查找、解码或取消错误
+// inspectImage 按页面图片对象标识或文档图片资源标识一步编码目标PNG或JPEG预览及原始像素尺寸，支持阅读态与编辑态
+// 入参: args 页码、对象标识、资源标识、可选最长边像素上限及可选目标格式配置
+// 返回: any 图片元数据与目标格式字节, error 查找、解码、编码或取消错误
 func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
@@ -7261,7 +8064,7 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	maxDim := 1600
 	if len(args) > 3 && args[3].Type() == platformTypeNumber {
 		if v := args[3].Int(); v > 0 {
-			maxDim = min(max(v, 64), 4096)
+			maxDim = min(v, math.MaxInt32)
 		}
 	}
 	outFormat := "png"
@@ -7330,13 +8133,15 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 		}
 		if e.currentEditor != nil {
 			var err error
-			if hasTargetPath && page >= 0 && (targetPath.Template != "" || len(targetPath.Children) > 0 || targetPath.Annotation != "") {
-				rawData, format, err = e.currentEditor.ImageDataAt(ctx, page, targetPath, resourceID)
-			} else if page >= 0 {
-				rawData, format, err = e.currentEditor.PageImageData(ctx, page, resourceID)
-			} else {
-				rawData, format, err = e.currentEditor.ImageData(ctx, resourceID)
-			}
+			e.withEditor(func() {
+				if hasTargetPath && page >= 0 && (targetPath.Template != "" || len(targetPath.Children) > 0 || targetPath.Annotation != "") {
+					rawData, format, err = e.currentEditor.ImageDataAt(ctx, page, targetPath, resourceID)
+				} else if page >= 0 {
+					rawData, format, err = e.currentEditor.PageImageData(ctx, page, resourceID)
+				} else {
+					rawData, format, err = e.currentEditor.ImageData(ctx, resourceID)
+				}
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -7380,28 +8185,9 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 			}
 		}
 	}
-	var output bytes.Buffer
-	info, err := ofdgo.RenderImagePreview(ctx, rawData, &output, maxDim)
+	info, outBytes, outMIME, err := encodeInspectImage(ctx, rawData, maxDim, outFormat, jpegQuality)
 	if err != nil {
 		return nil, err
-	}
-	outBytes := output.Bytes()
-	outMIME := "image/png"
-	if outFormat == "jpg" {
-		decoded, err := png.Decode(bytes.NewReader(outBytes))
-		if err != nil {
-			return nil, err
-		}
-		bounds := decoded.Bounds()
-		canvas := image.NewRGBA(image.Rect(0, 0, bounds.Dx(), bounds.Dy()))
-		draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
-		draw.Draw(canvas, canvas.Bounds(), decoded, bounds.Min, draw.Over)
-		var jpgBuf bytes.Buffer
-		if err := jpeg.Encode(&jpgBuf, canvas, &jpeg.Options{Quality: jpegQuality}); err != nil {
-			return nil, err
-		}
-		outBytes = jpgBuf.Bytes()
-		outMIME = "image/jpeg"
 	}
 	return successResult(map[string]any{
 		"resourceID":  resourceID,

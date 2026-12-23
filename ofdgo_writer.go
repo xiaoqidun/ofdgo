@@ -35,7 +35,6 @@ import (
 	"math/bits"
 	"os"
 	"path"
-	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -870,852 +869,8 @@ func readerHasUncompactedFonts(reader *Reader) bool {
 	return reader.uncompactedFonts || !reader.hasArchive() && reader.encryptedSource() == nil && len(reader.files) != 0
 }
 
-// hasEmbeddedSessionFonts 判断当前会话资源列表是否包含内嵌字体文件
-// 返回: bool 是否存在内嵌字体
-func (e *Editor) hasEmbeddedSessionFonts() bool {
-	for _, resource := range e.resources {
-		if resource.font != nil && resource.font.FontFile != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// Snapshot 创建独立编辑快照，完成后可与原编辑器并行使用
-// 创建过程需与原实例串行，保留修订、附件清理状态及保存目标，不复制撤销记录和进度回调
-// 保存目标与原实例共享，由输出实现协调并发事务及提交版本
-// 原包压缩数据独立复制并在快照间复用，超预算数据随最后一个快照释放
-// 自定义后端及字体文件系统仍由调用方提供，需支持并行读取
-// 入参: ctx 取消Context
-// 返回: *Editor 独立快照, error 准备或取消错误
-func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
-	if err := e.EnsureComplete(ctx); err != nil {
-		return nil, err
-	}
-	mayShrink := e.source == nil || !e.canSkipResourceCompaction(e.source.reader)
-	reader, retiredTags, err := e.snapshotReader(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	next := &Reader{files: make(map[string][]byte, len(reader.files)), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: e.runtime, pdfDestinations: reader.pdfDestinations.clone(), uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
-	if reader.encryption != nil {
-		next.encryption = newEncryptionState(cloneEditorData(reader.encryption.info), cloneEncryptionOptions(reader.encryption.options), nil)
-		next.adoptEncryptionHold()
-	}
-	defer next.Close()
-	srcZip := reader.zip
-	if srcZip == nil && reader.fastZip != nil {
-		srcZip, err = reader.fastZip.stdZipReader()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if srcZip != nil {
-		next.zip, err = e.copySnapshotArchive(ctx, srcZip)
-		if err != nil {
-			return nil, err
-		}
-	}
-	for name, data := range reader.files {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		next.files[name] = bytes.Clone(data)
-	}
-	if err := next.initRootContext(ctx); err != nil {
-		return nil, err
-	}
-	snapshot, err := next.EditorContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	snapshot.revision, snapshot.serial, snapshot.saveTarget = e.revision, e.serial, e.saveTarget
-	snapshot.backends, snapshot.fontDirs, snapshot.fontFS = e.backends, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
-	hasMaterialized, err := snapshot.retainMaterializedFonts(ctx, e)
-	if err != nil {
-		return nil, err
-	}
-	snapshot.source.mayShrinkResources = mayShrink || hasMaterialized
-	if e.source != nil {
-		snapshot.source.retiredAttachments = maps.Clone(e.source.retiredAttachments)
-		if len(retiredTags) != 0 {
-			if snapshot.source.retiredAttachments == nil {
-				snapshot.source.retiredAttachments = make(map[string]bool, len(retiredTags))
-			}
-			maps.Copy(snapshot.source.retiredAttachments, retiredTags)
-		}
-		snapshot.source.removedAttachments = maps.Clone(e.source.removedAttachments)
-	}
-	return snapshot, nil
-}
-
-// SetOutput 绑定保存目标，不读取或修改编辑内容，nil解除绑定
-// 调用需与编辑操作串行，目标生命周期由调用方管理
-// 入参: output 保存目标
-func (e *Editor) SetOutput(output Output) {
-	e.saveTarget = output
-}
-
-// Output 返回当前保存目标，未绑定时返回nil
-// 返回: Output 保存目标
-func (e *Editor) Output() Output {
-	return e.saveTarget
-}
-
-// Save 将当前完整OFD文档写回已绑定目标，不改变编辑状态及撤销记录
-// 调用需与编辑操作串行；后台保存应先创建Snapshot，成功后可继续编辑和保存
-// 入参: ctx 取消Context, options 输出配置
-// 返回: int64 输出字节数, error 保存错误
-func (e *Editor) Save(ctx context.Context, options WriteOptions) (int64, error) {
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
-		return 0, err
-	}
-	if format != FormatOFD {
-		return 0, fmt.Errorf("Save only supports OFD format; use SaveAs for %s", format)
-	}
-	return e.saveOutput(ctx, e.saveTarget, options)
-}
-
-// SaveAs 将完整文档另存为指定固定版式格式（OFD、PDF、XPS或OpenXPS），仅OFD格式成功后切换保存目标，不改变撤销记录
-// 调用需与编辑操作串行，取消或失败时保持原目标
-// 入参: ctx 取消Context, output 保存目标, options 输出配置
-// 返回: int64 输出字节数, error 保存错误
-func (e *Editor) SaveAs(ctx context.Context, output Output, options WriteOptions) (int64, error) {
-	format, err := normalizeDocumentFormat(options.Format)
-	if err != nil {
-		return 0, err
-	}
-	n, err := e.saveOutput(ctx, output, options)
-	if err == nil && format == FormatOFD {
-		e.saveTarget = output
-	}
-	return n, err
-}
-
-// WriteTo 逐个条目写出OFD，不关闭调用方输出流，出错时应丢弃本次输出
-// 新增资源仅写入实际引用的部分，静态轮廓字体按实际文字生成子集
-// 原有字体在全包引用可确定时保留字形编号裁剪；编辑资源、复杂字体及无法确定的引用保持原样
-// 制作软件统一为xiaoqidun/ofdgo，未修改的文档保留原制作软件及版本
-// 重开子集文档后通过AddFont注册同源完整字体时，在安全兼容条件下自动合并升级，其余情况分配新字体引用
-// 入参: writer 输出流
-// 返回: int64 已写入字节数, error 错误信息
-func (e *Editor) WriteTo(writer io.Writer) (int64, error) {
-	if err := e.EnsureComplete(context.Background()); err != nil {
-		return 0, err
-	}
-	if err := sameOutputFile(e.sourceFile, writer); err != nil {
-		return 0, err
-	}
-	if e.encryption != nil {
-		return e.writeEncrypted(writer)
-	}
-	return e.writePlaintext(writer)
-}
-
-// Reader 获取当前文档的独立内存快照，不进行ZIP压缩，后续修改不影响已有快照
-// 优先以内存页面直挂避免全书XML预编码，返回的Reader可用于渲染、搜索和导出，二进制数据内部共享只读
-// 失败时不返回部分结果，不改变当前编辑状态或撤销记录
-// 入参: ctx 取消Context
-// 返回: *Reader 阅读器, error 准备或取消错误
-func (e *Editor) Reader(ctx context.Context) (*Reader, error) {
-	return e.readerContext(ctx, nil)
-}
-
-// SyncPreviewReader 增量覆写指定脏页与新增资源至已有预览阅读器，仅重编脏页而不扫描全书usedResources
-// 页面总数或页面标识顺序发生结构变化时返回错误，调用方应通过Reader重新创建快照
-// 入参: ctx 取消Context, target 目标预览阅读器, dirtyPages 发生修改的零基页码列表
-// 返回: error 同步、结构失配或取消错误
-func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPages []int) error {
-	if e == nil {
-		return fmt.Errorf("editor is nil")
-	}
-	if target == nil || target.doc == nil {
-		return fmt.Errorf("target reader is not initialized")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(e.pages) != len(target.doc.Pages.Page) {
-		return fmt.Errorf("preview reader page structure changed")
-	}
-	for i := range e.pages {
-		if e.pages[i].ID != target.doc.Pages.Page[i].ID {
-			return fmt.Errorf("preview reader page structure changed")
-		}
-	}
-	seen := make(map[int]bool, len(dirtyPages))
-	validDirty := make([]int, 0, len(dirtyPages))
-	for _, idx := range dirtyPages {
-		if idx < 0 || idx >= len(e.pages) {
-			return fmt.Errorf("page index %d out of range", idx)
-		}
-		if seen[idx] {
-			continue
-		}
-		seen[idx] = true
-		validDirty = append(validDirty, idx)
-	}
-	if len(validDirty) > 0 && e.pendingImport != nil {
-		if err := e.ensurePendingPagesContext(ctx, validDirty); err != nil {
-			return err
-		}
-	}
-	var baseSnap readerLiveSnapshot
-	if prev := target.activeLiveSnapshot(); prev != nil {
-		baseSnap = *prev
-	} else {
-		baseSnap = target.captureLiveSnapshot()
-	}
-	docResPath := target.ResPath("DocumentRes.xml")
-	var nextFiles map[string][]byte
-	var nextNames map[string]bool
-	var nextReady map[string]bool
-	var nextMemPages map[string]*PageContent
-	ensureFiles := func() {
-		if nextFiles == nil {
-			nextFiles = maps.Clone(baseSnap.files)
-			if nextFiles == nil {
-				nextFiles = make(map[string][]byte)
-			}
-		}
-		if nextNames == nil {
-			nextNames = maps.Clone(target.ensureFileNames())
-			if nextNames == nil {
-				nextNames = make(map[string]bool)
-			}
-		}
-	}
-	ensureReady := func() {
-		if nextReady == nil && baseSnap.pageReady != nil {
-			nextReady = maps.Clone(baseSnap.pageReady)
-		}
-	}
-	ensureMemPages := func() {
-		if nextMemPages == nil {
-			nextMemPages = maps.Clone(baseSnap.memPages)
-			if nextMemPages == nil {
-				nextMemPages = make(map[string]*PageContent)
-			}
-		}
-	}
-	type dirtyHeaderItem struct {
-		path   string
-		header PageContent
-		source []byte
-	}
-	var dirtyHeaders []dirtyHeaderItem
-	overwroteMemPage := false
-	directMemoryOK := e.source == nil && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0
-	for _, idx := range validDirty {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		pageRef := target.doc.Pages.Page[idx]
-		pagePath := cleanPackagePath(target.ResPath(pageRef.BaseLoc))
-		page := e.pages[idx]
-		useMemory := directMemoryOK
-		if !useMemory && e.source != nil && e.source.pages[page.ID] == nil && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0 {
-			useMemory = true
-		}
-		if useMemory {
-			memPage, err := cloneMemoryPageContent(ctx, page)
-			if err != nil {
-				return err
-			}
-			ensureFiles()
-			ensureMemPages()
-			ensureReady()
-			if baseSnap.memPages[pagePath] != nil {
-				overwroteMemPage = true
-			}
-			delete(nextFiles, pagePath)
-			nextNames[pagePath] = true
-			nextMemPages[pagePath] = memPage
-			if nextReady != nil {
-				nextReady[pageRef.ID] = true
-			}
-			dirtyHeaders = append(dirtyHeaders, dirtyHeaderItem{
-				path:   pagePath,
-				header: PageContent{Area: memPage.Area, Template: slices.Clone(memPage.Template), PageRes: slices.Clone(memPage.PageRes)},
-			})
-			continue
-		}
-		var pageXML []byte
-		var err error
-		if e.source != nil {
-			if srcPage := e.source.pages[page.ID]; srcPage != nil {
-				if srcPage.original == nil {
-					if err := e.loadSourcePageContext(ctx, idx); err != nil {
-						return err
-					}
-					srcPage = e.source.pages[page.ID]
-				}
-				if err := e.ensureSourcePageXMLContext(ctx, idx); err != nil {
-					return err
-				}
-				srcPage = e.source.pages[page.ID]
-				pageXML, err = e.sourcePageXML(idx, srcPage)
-			} else {
-				pageXML, err = e.sourceNewPageXML(page)
-			}
-		} else {
-			pageXML, err = e.sourceNewPageXML(page)
-		}
-		if err != nil {
-			return err
-		}
-		if len(e.removedPages) != 0 && bytes.Contains(pageXML, []byte("PageID")) {
-			pageXML, err = pruneCreatedPageReferences(ctx, pageXML, e.removedPages)
-			if err != nil {
-				return err
-			}
-		}
-		ensureFiles()
-		ensureReady()
-		if baseSnap.memPages[pagePath] != nil {
-			ensureMemPages()
-			delete(nextMemPages, pagePath)
-			overwroteMemPage = true
-		}
-		nextFiles[pagePath] = pageXML
-		nextNames[pagePath] = true
-		if nextReady != nil {
-			nextReady[pageRef.ID] = true
-		}
-		dirtyHeaders = append(dirtyHeaders, dirtyHeaderItem{
-			path:   pagePath,
-			header: PageContent{Area: page.Area, Template: slices.Clone(page.Template), PageRes: slices.Clone(page.PageRes)},
-			source: pageXML,
-		})
-	}
-	var pendingFonts []*Font
-	var pendingMedias []MultiMedia
-	var pendingSpaces []*ColorSpace
-	var pendingTemplates []TemplatePage
-	var defPaths []string
-	var writtenFiles []string
-	defSeen := make(map[string]bool)
-	addDefPath := func(loc string) {
-		full := cleanPackagePath(target.ResPath(loc))
-		if full == "" || full == "." || defSeen[full] {
-			return
-		}
-		defSeen[full] = true
-		defPaths = append(defPaths, loc)
-	}
-	overwroteRes := false
-	for _, res := range e.resources {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		clean := ""
-		resFileChanged := false
-		if res.name != "" {
-			clean = cleanPackagePath(res.name)
-			if res.data != nil {
-				if prev, ok := baseSnap.files[clean]; !ok || (!sameByteSlice(prev, res.data) && !bytes.Equal(prev, res.data)) {
-					ensureFiles()
-					nextFiles[clean] = res.data
-					nextNames[clean] = true
-					writtenFiles = append(writtenFiles, clean)
-					resFileChanged = true
-					if ok {
-						overwroteRes = true
-					}
-				}
-			}
-		}
-		if tpl, ok := parseOwnedTemplateResource(res); ok {
-			pendingTemplates = append(pendingTemplates, tpl)
-		}
-		if res.font != nil {
-			f := *res.font
-			if f.FontFile != "" {
-				f.FontFile = target.resourceLocation(docResPath, "Res", f.FontFile)
-			}
-			if existing := baseSnap.fontCache[f.ID]; existing == nil || *existing != f {
-				pendingFonts = append(pendingFonts, &f)
-				if existing != nil {
-					overwroteRes = true
-				}
-			}
-		}
-		if res.image != nil {
-			mm := *res.image
-			if mm.MediaFile != "" {
-				if finalPath := target.resourceLocation(docResPath, "Res", mm.MediaFile); finalPath != "" {
-					mm.MediaFile = finalPath
-					if existing, ok := baseSnap.mediaCache[mm.ID]; !ok || existing != mm {
-						pendingMedias = append(pendingMedias, mm)
-						if ok {
-							overwroteRes = true
-						}
-					}
-				}
-			}
-		}
-		if res.space != nil {
-			cs := *res.space
-			if cs.Profile != "" {
-				cs.Profile = target.resourceLocation(docResPath, "Res", cs.Profile)
-			}
-			if existing := baseSnap.colorSpaceCache[cs.ID]; existing == nil || existing.Profile != cs.Profile || existing.Type != cs.Type {
-				pendingSpaces = append(pendingSpaces, &cs)
-				if existing != nil {
-					overwroteRes = true
-				}
-			}
-		}
-		if res.definition() != "" && clean != "" {
-			fullPath := target.ResPath("/" + clean)
-			if !baseSnap.resourcesRead[fullPath] || resFileChanged {
-				addDefPath("/" + clean)
-			}
-		}
-	}
-	updateAnnotations := false
-	annotIndexChanged := false
-	var dirtyAnnotPages []string
-	var pendingAnnotations string
-	prevDoc := target.doc
-	var nextDoc *Document
-	docResCloned := false
-	pubResCloned := false
-	ensureNextDoc := func() *Document {
-		if nextDoc == nil {
-			copied := *prevDoc
-			nextDoc = &copied
-		}
-		return nextDoc
-	}
-	oldAnnPath := ""
-	if prevDoc.Annotations != "" {
-		oldAnnPath = cleanPackagePath(target.ResPath(prevDoc.Annotations))
-	}
-	if e.source != nil && e.source.reader != nil {
-		pageLocs := make(map[string]bool, len(prevDoc.Pages.Page))
-		for _, p := range prevDoc.Pages.Page {
-			pageLocs[cleanPackagePath(target.ResPath(p.BaseLoc))] = true
-		}
-		srcFiles := e.source.reader.currentFiles()
-		srcChanged := false
-		var srcChangedFiles map[string]bool
-		for name, data := range srcFiles {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if pageLocs[name] || name == "OFD.xml" || name == "Doc_0/Document.xml" || name == target.documentRoot {
-				continue
-			}
-			if prev, ok := baseSnap.files[name]; ok && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
-				continue
-			}
-			ensureFiles()
-			if _, existed := baseSnap.files[name]; existed {
-				overwroteRes = true
-			}
-			nextFiles[name] = data
-			nextNames[name] = true
-			writtenFiles = append(writtenFiles, name)
-			if srcChangedFiles == nil {
-				srcChangedFiles = make(map[string]bool)
-			}
-			srcChangedFiles[name] = true
-			srcChanged = true
-		}
-		for name := range baseSnap.files {
-			if _, exists := srcFiles[name]; exists {
-				continue
-			}
-			if (oldAnnPath != "" && name == oldAnnPath) || len(target.annotationFiles[name]) > 0 {
-				ensureFiles()
-				delete(nextFiles, name)
-				if !target.hasArchivePath(name) && !target.encryptedSource().has(name) {
-					delete(nextNames, name)
-				}
-				if srcChangedFiles == nil {
-					srcChangedFiles = make(map[string]bool)
-				}
-				srcChangedFiles[name] = true
-				srcChanged = true
-				overwroteRes = true
-			}
-		}
-		if srcDoc := e.source.document; srcDoc != nil {
-			for _, loc := range srcDoc.CommonData.DocumentRes {
-				curDocRes := prevDoc.CommonData.DocumentRes
-				if nextDoc != nil {
-					curDocRes = nextDoc.CommonData.DocumentRes
-				}
-				if !slices.Contains(curDocRes, loc) {
-					doc := ensureNextDoc()
-					if !docResCloned {
-						doc.CommonData.DocumentRes = slices.Clone(doc.CommonData.DocumentRes)
-						docResCloned = true
-					}
-					doc.CommonData.DocumentRes = append(doc.CommonData.DocumentRes, loc)
-					addDefPath(loc)
-				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
-					addDefPath(loc)
-					overwroteRes = true
-				}
-			}
-			for _, loc := range srcDoc.CommonData.PublicRes {
-				curPubRes := prevDoc.CommonData.PublicRes
-				if nextDoc != nil {
-					curPubRes = nextDoc.CommonData.PublicRes
-				}
-				if !slices.Contains(curPubRes, loc) {
-					doc := ensureNextDoc()
-					if !pubResCloned {
-						doc.CommonData.PublicRes = slices.Clone(doc.CommonData.PublicRes)
-						pubResCloned = true
-					}
-					doc.CommonData.PublicRes = append(doc.CommonData.PublicRes, loc)
-					addDefPath(loc)
-				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
-					addDefPath(loc)
-					overwroteRes = true
-				}
-			}
-			if prevDoc.Annotations != srcDoc.Annotations {
-				updateAnnotations = true
-				annotIndexChanged = true
-				pendingAnnotations = srcDoc.Annotations
-			} else if srcDoc.Annotations != "" && srcChanged {
-				annPath := cleanPackagePath(target.ResPath(srcDoc.Annotations))
-				if srcChangedFiles[annPath] || !target.annotIndexLoaded {
-					updateAnnotations = true
-					annotIndexChanged = true
-					pendingAnnotations = srcDoc.Annotations
-				} else {
-					for name := range srcChangedFiles {
-						if pages := target.annotationFiles[name]; len(pages) > 0 {
-							updateAnnotations = true
-							pendingAnnotations = srcDoc.Annotations
-							dirtyAnnotPages = append(dirtyAnnotPages, pages...)
-						}
-					}
-					if !updateAnnotations {
-						for _, idx := range validDirty {
-							pid := prevDoc.Pages.Page[idx].ID
-							for _, af := range target.pageAnnotFiles[pid] {
-								if srcChangedFiles[af] {
-									updateAnnotations = true
-									pendingAnnotations = srcDoc.Annotations
-									dirtyAnnotPages = append(dirtyAnnotPages, pid)
-									break
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	} else if prevDoc.Annotations != "" || len(target.annotationFiles) > 0 {
-		for name := range baseSnap.files {
-			if (oldAnnPath != "" && name == oldAnnPath) || len(target.annotationFiles[name]) > 0 {
-				ensureFiles()
-				delete(nextFiles, name)
-				if !target.hasArchivePath(name) && !target.encryptedSource().has(name) {
-					delete(nextNames, name)
-				}
-				overwroteRes = true
-			}
-		}
-		updateAnnotations = true
-		annotIndexChanged = true
-		pendingAnnotations = ""
-	}
-	var pendingParsed []*parsedRes
-	if len(defPaths) > 0 {
-		parseFiles := baseSnap.files
-		if nextFiles != nil {
-			parseFiles = nextFiles
-		}
-		parseView := Reader{
-			ofd:           target.ofd,
-			zip:           target.zip,
-			fastZip:       target.fastZip,
-			rootDir:       target.rootDir,
-			documentIndex: target.documentIndex,
-			documentRoot:  target.documentRoot,
-			files:         parseFiles,
-			fileIndex:     target.fileIndex,
-			encrypted:     target.encryptedSource(),
-			runtime:       target.runtime,
-			compatibility: target.compatibility,
-			archiveLower:  target.archiveLower,
-			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
-		}
-		defer parseView.releaseZipScratch()
-		for _, defPath := range defPaths {
-			fullPath := target.ResPath(defPath)
-			parsed, err := parseView.parseResFileContext(ctx, fullPath)
-			if err != nil {
-				return err
-			}
-			if parsed != nil {
-				pendingParsed = append(pendingParsed, parsed)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	nextSnap := baseSnap
-	snapChanged := false
-	if len(pendingFonts) != 0 || len(pendingMedias) != 0 || len(pendingSpaces) != 0 || len(pendingParsed) != 0 {
-		snapChanged = true
-		nextByKind := cloneResourceFilesByKind(baseSnap.resourceFilesByKind)
-		recordKind := func(kind, id string) {
-			bucket := nextByKind[kind]
-			if bucket == nil {
-				bucket = make(map[string]string)
-				nextByKind[kind] = bucket
-			}
-			bucket[id] = docResPath
-		}
-		if len(pendingFonts) != 0 || len(pendingParsed) != 0 {
-			nextDocFonts := baseSnap.docFonts.clone()
-			if nextDocFonts == nil {
-				nextDocFonts = &resourceIndex[*Font]{}
-			}
-			nextFontCache := maps.Clone(baseSnap.fontCache)
-			if nextFontCache == nil {
-				nextFontCache = make(map[string]*Font, len(pendingFonts))
-			}
-			for _, f := range pendingFonts {
-				nextDocFonts.put(f.ID, f)
-				nextFontCache[f.ID] = f
-				recordKind("Font", f.ID)
-			}
-			nextSnap.docFonts = nextDocFonts
-			nextSnap.fontCache = nextFontCache
-		}
-		if len(pendingMedias) != 0 || len(pendingParsed) != 0 {
-			nextDocMedias := baseSnap.docMedias.clone()
-			if nextDocMedias == nil {
-				nextDocMedias = &resourceIndex[MultiMedia]{}
-			}
-			nextMediaCache := maps.Clone(baseSnap.mediaCache)
-			if nextMediaCache == nil {
-				nextMediaCache = make(map[string]MultiMedia, len(pendingMedias))
-			}
-			nextDocResPaths := baseSnap.docResPaths.clone()
-			if nextDocResPaths == nil {
-				nextDocResPaths = &resourceIndex[string]{}
-			}
-			nextResMap := maps.Clone(baseSnap.resMap)
-			if nextResMap == nil {
-				nextResMap = make(map[string]string, len(pendingMedias))
-			}
-			for _, mm := range pendingMedias {
-				nextDocMedias.put(mm.ID, mm)
-				nextMediaCache[mm.ID] = mm
-				nextDocResPaths.put(mm.ID, mm.MediaFile)
-				nextResMap[mm.ID] = mm.MediaFile
-				recordKind("MultiMedia", mm.ID)
-			}
-			nextSnap.docMedias = nextDocMedias
-			nextSnap.mediaCache = nextMediaCache
-			nextSnap.docResPaths = nextDocResPaths
-			nextSnap.resMap = nextResMap
-		}
-		if len(pendingSpaces) != 0 || len(pendingParsed) != 0 {
-			nextDocSpaces := baseSnap.docColorSpaces.clone()
-			if nextDocSpaces == nil {
-				nextDocSpaces = &resourceIndex[*ColorSpace]{}
-			}
-			nextSpaceCache := maps.Clone(baseSnap.colorSpaceCache)
-			if nextSpaceCache == nil {
-				nextSpaceCache = make(map[string]*ColorSpace, len(pendingSpaces))
-			}
-			for _, cs := range pendingSpaces {
-				nextDocSpaces.put(cs.ID, cs)
-				nextSpaceCache[cs.ID] = cs
-				recordKind("ColorSpace", cs.ID)
-			}
-			nextSnap.docColorSpaces = nextDocSpaces
-			nextSnap.colorSpaceCache = nextSpaceCache
-		}
-		nextSnap.resourceFilesByKind = nextByKind
-		if len(pendingParsed) != 0 {
-			nextDocDrawParams := baseSnap.docDrawParams.clone()
-			if nextDocDrawParams == nil {
-				nextDocDrawParams = &resourceIndex[*DrawParam]{}
-			}
-			nextDrawParamCache := maps.Clone(baseSnap.drawParamCache)
-			nextDocComposites := baseSnap.docComposites.clone()
-			if nextDocComposites == nil {
-				nextDocComposites = &resourceIndex[*CompositeGraphicUnit]{}
-			}
-			nextCompositeCache := maps.Clone(baseSnap.compositeUnitCache)
-			nextResourcesRead := maps.Clone(baseSnap.resourcesRead)
-			nextResFileCache := maps.Clone(target.resFileCache)
-			resView := Reader{
-				resFileCache:              nextResFileCache,
-				resourcesRead:             nextResourcesRead,
-				resourceFilesByKind:       nextByKind,
-				docColorSpaces:            nextSnap.docColorSpaces,
-				colorSpaceCache:           nextSnap.colorSpaceCache,
-				docMedias:                 nextSnap.docMedias,
-				mediaCache:                nextSnap.mediaCache,
-				docResPaths:               nextSnap.docResPaths,
-				resMap:                    nextSnap.resMap,
-				docFonts:                  nextSnap.docFonts,
-				fontCache:                 nextSnap.fontCache,
-				docDrawParams:             nextDocDrawParams,
-				drawParamCache:            nextDrawParamCache,
-				docComposites:             nextDocComposites,
-				compositeGraphicUnitCache: nextCompositeCache,
-			}
-			loadState := &resLoadState{}
-			for _, parsed := range pendingParsed {
-				resView.applyParsedRes(parsed, loadState)
-			}
-			target.resFileCache = resView.resFileCache
-			nextSnap.resourcesRead = resView.resourcesRead
-			nextSnap.resourceFilesByKind = resView.resourceFilesByKind
-			nextSnap.docColorSpaces = resView.docColorSpaces
-			nextSnap.colorSpaceCache = resView.colorSpaceCache
-			nextSnap.docMedias = resView.docMedias
-			nextSnap.mediaCache = resView.mediaCache
-			nextSnap.docResPaths = resView.docResPaths
-			nextSnap.resMap = resView.resMap
-			nextSnap.docFonts = resView.docFonts
-			nextSnap.fontCache = resView.fontCache
-			nextSnap.docDrawParams = resView.docDrawParams
-			nextSnap.drawParamCache = resView.drawParamCache
-			nextSnap.docComposites = resView.docComposites
-			nextSnap.compositeUnitCache = resView.compositeGraphicUnitCache
-		}
-	}
-	overwroteTemplates := false
-	var desiredTemplates []TemplatePage
-	if e.source != nil && e.source.document != nil {
-		desiredTemplates = slices.Clone(e.source.document.CommonData.TemplatePage)
-	} else {
-		desiredTemplates = slices.Clone(baseSnap.templates)
-	}
-	if len(pendingTemplates) != 0 {
-		existingTpl := make(map[string]bool, len(desiredTemplates))
-		for _, tpl := range desiredTemplates {
-			existingTpl[tpl.ID] = true
-		}
-		for _, tpl := range pendingTemplates {
-			if !existingTpl[tpl.ID] {
-				desiredTemplates = append(desiredTemplates, tpl)
-				existingTpl[tpl.ID] = true
-			}
-		}
-	}
-	if !slices.Equal(desiredTemplates, baseSnap.templates) {
-		if len(desiredTemplates) < len(baseSnap.templates) || !slices.Equal(desiredTemplates[:len(baseSnap.templates)], baseSnap.templates) {
-			overwroteTemplates = true
-		}
-		ensureNextDoc().CommonData.TemplatePage = desiredTemplates
-		nextSnap.templates = desiredTemplates
-		snapChanged = true
-	}
-	if updateAnnotations {
-		if annotIndexChanged {
-			ensureNextDoc().Annotations = pendingAnnotations
-			target.relatedPending = true
-			target.annotIndexLoaded = false
-			target.annots = nil
-			target.pageAnnotsLoaded = nil
-			target.annotationFiles = nil
-			target.pageAnnotFiles = nil
-			target.pageAnnotCanon = nil
-			target.annotCanon = nil
-			target.annotCanonLen = 0
-		} else {
-			for _, pageID := range dirtyAnnotPages {
-				delete(target.annots, pageID)
-				delete(target.pageAnnotsLoaded, pageID)
-			}
-			for _, idx := range validDirty {
-				pageID := prevDoc.Pages.Page[idx].ID
-				delete(target.annots, pageID)
-				delete(target.pageAnnotsLoaded, pageID)
-			}
-			target.annotCanon = nil
-			target.annotCanonLen = 0
-		}
-	}
-	if nextDoc != nil {
-		target.doc = nextDoc
-		if target.docPageIDs != nil && target.docPageIDsDoc == prevDoc {
-			target.docPageIDsDoc = nextDoc
-		}
-	}
-	if !samePDFDestinations(baseSnap.pdfDestinations, e.pdfDestinations) {
-		nextSnap.pdfDestinations = e.pdfDestinations.clone()
-		snapChanged = true
-	}
-	target.encryption = e.encryption
-	target.bindEncryptionHold()
-	if nextMemPages != nil {
-		nextSnap.memPages = nextMemPages
-		snapChanged = true
-	}
-	if nextFiles != nil {
-		nextSnap.files = nextFiles
-		nextSnap.fileNames = nextNames
-		if nextReady != nil {
-			nextSnap.pageReady = nextReady
-		}
-		snapChanged = true
-		target.imageCatalog = nil
-		target.resourceInfoCache = nil
-		target.sharedResourceList = nil
-		target.declaredFonts = nil
-		target.resFiles = nil
-		target.fontResourcesRead = false
-		parsedPaths := make(map[string]bool, len(pendingParsed))
-		for _, parsed := range pendingParsed {
-			if parsed != nil {
-				parsedPaths[cleanPackagePath(parsed.path)] = true
-			}
-		}
-		for _, name := range writtenFiles {
-			target.deleteCachedFontFaces(name)
-			if target.resFileCache != nil && !parsedPaths[name] {
-				delete(target.resFileCache, name)
-			}
-		}
-	} else if len(pendingFonts) != 0 || len(pendingParsed) != 0 || updateAnnotations || overwroteTemplates {
-		target.declaredFonts = nil
-		target.resFiles = nil
-		target.fontResourcesRead = false
-	}
-	for _, item := range dirtyHeaders {
-		delete(target.pageHeaderCache, item.path)
-		if target.pageHeaders != nil {
-			target.pageHeaders.put(item.path, item.header, item.source)
-		}
-	}
-	if snapChanged || updateAnnotations {
-		target.publishLiveSnapshotOverwrite(&nextSnap, overwroteMemPage || overwroteTemplates || overwroteRes || updateAnnotations)
-	}
-	return nil
-}
-
-// Begin 创建本地文件写入事务
-// 入参: ctx 取消Context
-// 返回: WriteTransaction 写入事务, error 文件状态错误
-func (o *fileOutput) Begin(ctx context.Context) (WriteTransaction, error) {
-	return o.target.Begin(ctx)
-}
-
 // xorSnapshotCTR 使用SM4-CTR一次性密流在任意字节偏移执行无状态并发安全异或加解密
-// 入参: block 分组密码, nonce 随机现时, offset 字节偏移, dst 输出缓冲, src 输入数据
+// 入参: block 分组密码, nonce 一次性随机数, offset 字节偏移, dst 输出缓冲, src 输入数据
 func xorSnapshotCTR(block cipher.Block, nonce [8]byte, offset int64, dst, src []byte) {
 	var counter [sm4.BlockSize]byte
 	copy(counter[:8], nonce[:])
@@ -1739,7 +894,7 @@ func xorSnapshotCTR(block cipher.Block, nonce [8]byte, offset int64, dst, src []
 }
 
 // writeSnapshotFile 将切片直接或经SM4-CTR加密写入临时文件，不修改调用方输入缓冲
-// 入参: file 临时文件, block 分组密码, nonce 随机现时, offset 字节偏移, data 待写数据
+// 入参: file 临时文件, block 分组密码, nonce 一次性随机数, offset 字节偏移, data 待写数据
 // 返回: int 写入字节数, error 写入错误
 func writeSnapshotFile(file *os.File, block cipher.Block, nonce [8]byte, offset int64, data []byte) (int, error) {
 	if block == nil {
@@ -1761,494 +916,6 @@ func writeSnapshotFile(file *os.File, block cipher.Block, nonce [8]byte, offset 
 		}
 	}
 	return written, nil
-}
-
-// ReadAt 在读锁保护下从临时文件随机读取指定字节区间
-// 入参: data 目标缓冲, offset 数据偏移, limit 读取长度上限
-// 返回: int 读取字节数, error 读取或关闭错误
-func (h *snapshotTempHandle) ReadAt(data []byte, offset, limit int64) (int, error) {
-	if h == nil || h.closed.Load() {
-		return 0, os.ErrClosed
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.file == nil {
-		return 0, os.ErrClosed
-	}
-	n, err := h.file.ReadAt(data[:limit], offset)
-	if n > 0 && h.block != nil {
-		xorSnapshotCTR(h.block, h.nonce, offset, data[:n], data[:n])
-	}
-	if err == nil && n < len(data) {
-		err = io.EOF
-	}
-	return n, err
-}
-
-// Close 原子关闭并删除底层快照临时文件同时清零临时密钥，重复调用安全
-// 返回: error 关闭或删除错误
-func (h *snapshotTempHandle) Close() error {
-	if h == nil || !h.closed.CompareAndSwap(false, true) {
-		return nil
-	}
-	h.mu.Lock()
-	file, name := h.file, h.name
-	h.file, h.name = nil, ""
-	clear(h.key)
-	h.key = nil
-	clear(h.nonce[:])
-	h.block = nil
-	h.mu.Unlock()
-	if file == nil {
-		return nil
-	}
-	err := file.Close()
-	if name != "" {
-		if rmErr := os.Remove(name); err == nil && !errors.Is(rmErr, os.ErrNotExist) {
-			err = rmErr
-		}
-	}
-	return err
-}
-
-// ReadAt 从底层快照缓冲随机读取字节
-// 入参: data 目标缓冲, offset 数据偏移
-// 返回: int 读取字节数, error 偏移或结束错误
-func (r *snapshotReaderAt) ReadAt(data []byte, offset int64) (int, error) {
-	return r.buf.ReadAt(data, offset)
-}
-
-// Write 追加快照数据，超出内存阈值时自动迁移至临时文件并在敏感模式下以一次性密钥加密落盘
-// 入参: data 待写数据
-// 返回: int 写入字节数, error 写入错误
-func (b *editorSnapshotBuffer) Write(data []byte) (int, error) {
-	if len(data) == 0 {
-		return 0, nil
-	}
-	limit := b.spillLimit
-	if limit < 0 {
-		limit = 0
-	} else if limit == 0 {
-		limit = editorSnapshotArchiveLimit
-	}
-	if b.temp == nil && b.err == nil && b.size+int64(len(data)) > limit {
-		var key []byte
-		var nonce [8]byte
-		var block cipher.Block
-		var initErr error
-		if b.encryptSpill {
-			key = make([]byte, sm4.BlockSize)
-			if _, err := rand.Read(key); err != nil {
-				initErr = err
-			} else if _, err := rand.Read(nonce[:]); err != nil {
-				initErr = err
-			} else if block, err = sm4.NewCipher(key); err != nil {
-				initErr = err
-			}
-		}
-		if initErr != nil {
-			clear(key)
-			clear(nonce[:])
-			b.err = initErr
-		} else {
-			temp, err := os.CreateTemp("", "ofdgo-snapshot-*.tmp")
-			if err != nil {
-				clear(key)
-				clear(nonce[:])
-				b.err = err
-			} else {
-				written := int64(0)
-				var spillErr error
-				for i, chunk := range b.chunks {
-					valid := len(chunk)
-					if i == len(b.chunks)-1 {
-						if rem := int(b.size % editorSnapshotChunkSize); rem != 0 {
-							valid = rem
-						}
-					}
-					if _, wErr := writeSnapshotFile(temp, block, nonce, written, chunk[:valid]); wErr != nil {
-						spillErr = wErr
-						break
-					}
-					written += int64(valid)
-				}
-				if spillErr == nil && written == b.size {
-					for _, chunk := range b.chunks {
-						clear(chunk)
-					}
-					b.temp = &snapshotTempHandle{file: temp, name: temp.Name(), key: key, nonce: nonce, block: block}
-					b.chunks = nil
-				} else {
-					if spillErr == nil {
-						spillErr = io.ErrShortWrite
-					}
-					clear(key)
-					clear(nonce[:])
-					b.err = spillErr
-					name := temp.Name()
-					_ = temp.Close()
-					_ = os.Remove(name)
-				}
-			}
-		}
-	}
-	if b.temp != nil {
-		b.temp.mu.RLock()
-		file, block, nonce := b.temp.file, b.temp.block, b.temp.nonce
-		if file == nil {
-			b.temp.mu.RUnlock()
-			return 0, os.ErrClosed
-		}
-		n, err := writeSnapshotFile(file, block, nonce, b.size, data)
-		b.temp.mu.RUnlock()
-		b.size += int64(n)
-		return n, err
-	}
-	size := len(data)
-	for len(data) > 0 {
-		offset := int(b.size % editorSnapshotChunkSize)
-		if offset == 0 {
-			b.chunks = append(b.chunks, make([]byte, editorSnapshotChunkSize))
-		}
-		n := copy(b.chunks[len(b.chunks)-1][offset:], data)
-		b.size += int64(n)
-		data = data[n:]
-	}
-	return size, nil
-}
-
-// ReadAt 跨块或从溢出临时文件读取快照，支持并发随机读取
-// 入参: data 目标缓冲, offset 数据偏移
-// 返回: int 读取字节数, error 偏移或结束错误
-func (b *editorSnapshotBuffer) ReadAt(data []byte, offset int64) (int, error) {
-	if offset < 0 {
-		return 0, fmt.Errorf("negative snapshot offset")
-	}
-	if b.temp != nil {
-		if offset >= b.size {
-			return 0, io.EOF
-		}
-		limit := min(int64(len(data)), b.size-offset)
-		return b.temp.ReadAt(data, offset, limit)
-	}
-	read := 0
-	for len(data) > 0 {
-		if offset >= b.size {
-			return read, io.EOF
-		}
-		block := b.chunks[offset/editorSnapshotChunkSize]
-		start := int(offset % editorSnapshotChunkSize)
-		size := min(int64(len(block)-start), b.size-offset, int64(len(data)))
-		n := copy(data, block[start:start+int(size)])
-		read += n
-		offset += int64(n)
-		data = data[n:]
-	}
-	return read, nil
-}
-
-// Close 释放内存分块并原子关闭删除溢出的临时文件
-// 返回: error 关闭或删除错误
-func (b *editorSnapshotBuffer) Close() error {
-	for _, chunk := range b.chunks {
-		clear(chunk)
-	}
-	b.chunks = nil
-	if b.temp == nil {
-		return nil
-	}
-	return b.temp.Close()
-}
-
-// report 回报进度并原样传递调用方停止原因
-// 入参: stage 阶段, completed 已处理项, total 总项数
-// 返回: error 调用方停止原因
-func (progress editorProgress) report(stage string, completed, total int) error {
-	if progress != nil {
-		return progress(stage, completed, total)
-	}
-	return nil
-}
-
-// withContext 在进度回调前后检查取消，保留回调的原始错误
-// 入参: ctx 取消Context
-// 返回: editorProgress 可取消的进度回调
-func (progress editorProgress) withContext(ctx context.Context) editorProgress {
-	return func(stage string, completed, total int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := progress.report(stage, completed, total); err != nil {
-			return err
-		}
-		return ctx.Err()
-	}
-}
-
-// Write 写入并累计字节数
-// 入参: data 数据
-// 返回: int 字节数, error 错误信息
-func (w *ofdCountingWriter) Write(data []byte) (int, error) {
-	n, err := w.writer.Write(data)
-	w.count += int64(n)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
-	}
-	return n, err
-}
-
-// page 按标准顺序写出页面定义、图层、对象及动作
-// 入参: page 页面内容
-func (x *ofdXML) page(page PageContent) {
-	x.root("Page", nil)
-	x.pageHeader(page)
-	if len(page.Content.Layer) > 0 {
-		x.start("Content", nil)
-		for _, layer := range page.Content.Layer {
-			if x.err != nil {
-				return
-			}
-			x.layer(layer)
-		}
-		x.end("Content")
-	}
-	x.actions(page.Actions)
-	x.end("Page")
-}
-
-// pageHeader 写出模板、页资源及页面区域
-// 入参: page 页面内容
-func (x *ofdXML) pageHeader(page PageContent) {
-	for _, template := range page.Template {
-		attrs := ofdAttrs{{Name: xml.Name{Local: "TemplateID"}, Value: template.TemplateID}}
-		attrs.add("ZOrder", template.ZOrder)
-		x.start("Template", attrs)
-		x.end("Template")
-	}
-	for _, resource := range page.PageRes {
-		x.text("PageRes", resource)
-	}
-	if page.Area != (PageArea{}) && page.Area.PhysicalBox != "" {
-		x.pageArea("Area", page.Area)
-	}
-}
-
-// pageArea 写出物理、显示、版心及出血区域，省略未定义的可选区域
-// 入参: name 区域容器名称, area 页面区域
-func (x *ofdXML) pageArea(name string, area PageArea) {
-	x.start(name, nil)
-	x.text("PhysicalBox", area.PhysicalBox)
-	for _, field := range [][2]string{{"ApplicationBox", area.ApplicationBox}, {"ContentBox", area.ContentBox}, {"BleedBox", area.BleedBox}} {
-		if field[1] != "" {
-			x.text(field[0], field[1])
-		}
-	}
-	x.end(name)
-}
-
-// layer 写出新建图层及其对象，恢复嵌套PageBlock结构与ID
-// 入参: layer 图层对象
-func (x *ofdXML) layer(layer Layer) {
-	var attrs ofdAttrs
-	attrs.add("ID", layer.ID)
-	attrs.add("Type", layer.Type)
-	attrs.add("DrawParam", layer.DrawParam)
-	x.start("Layer", attrs)
-	x.graphicObjects(layer.Objects, layer.PageBlock)
-	x.end("Layer")
-}
-
-// graphicObjects 按嵌套PageBlock路径栈写出图形对象序列并保留空页块
-// 入参: objects 图形对象序列, blocks 页块列表
-func (x *ofdXML) graphicObjects(objects []GraphicObject, blocks []PageBlock) {
-	if len(objects) == 0 {
-		for _, block := range blocks {
-			if x.err != nil {
-				return
-			}
-			x.pageBlock(block)
-		}
-		return
-	}
-	var open []string
-	var emitted map[string]bool
-	trackEmitted := len(blocks) > 0
-	for _, object := range objects {
-		if x.err != nil {
-			return
-		}
-		target := object.pageBlocks
-		common := 0
-		for common < len(open) && common < len(target) && open[common] == target[common] {
-			common++
-		}
-		for i := len(open) - 1; i >= common; i-- {
-			x.end("PageBlock")
-		}
-		for i := common; i < len(target); i++ {
-			var attrs ofdAttrs
-			attrs.add("ID", target[i])
-			x.start("PageBlock", attrs)
-			if trackEmitted {
-				if emitted == nil {
-					emitted = make(map[string]bool, len(blocks))
-				}
-				emitted[target[i]] = true
-			}
-		}
-		open = target
-		x.object(object, false)
-	}
-	for range open {
-		x.end("PageBlock")
-	}
-	if trackEmitted {
-		x.emitEmptyPageBlocks(blocks, emitted)
-	}
-}
-
-// pageBlock 递归写出结构化PageBlock节点及其内部对象
-// 入参: block 页块对象
-func (x *ofdXML) pageBlock(block PageBlock) {
-	var attrs ofdAttrs
-	attrs.add("ID", block.ID)
-	x.start("PageBlock", attrs)
-	if len(block.Objects) != 0 {
-		trimmed := make([]GraphicObject, len(block.Objects))
-		for i, object := range block.Objects {
-			if len(object.pageBlocks) > 0 && object.pageBlocks[0] == block.ID {
-				object.pageBlocks = object.pageBlocks[1:]
-			}
-			trimmed[i] = object
-		}
-		x.graphicObjects(trimmed, block.PageBlock)
-	} else {
-		for i := range block.TextObject {
-			x.object(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i]}, false)
-		}
-		for i := range block.PathObject {
-			x.object(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i]}, false)
-		}
-		for i := range block.ImageObject {
-			x.object(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i]}, false)
-		}
-		for i := range block.CompositeObject {
-			x.object(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i]}, false)
-		}
-		for _, child := range block.PageBlock {
-			x.pageBlock(child)
-		}
-	}
-	x.end("PageBlock")
-}
-
-// emitEmptyPageBlocks 补写未在扁平对象序列中出现的空PageBlock节点
-// 入参: blocks 页块列表, emitted 已输出页块集合
-func (x *ofdXML) emitEmptyPageBlocks(blocks []PageBlock, emitted map[string]bool) {
-	for _, block := range blocks {
-		if x.err != nil {
-			return
-		}
-		if len(block.Objects) == 0 && len(block.TextObject) == 0 && len(block.PathObject) == 0 && len(block.ImageObject) == 0 && len(block.CompositeObject) == 0 {
-			if !emitted[block.ID] {
-				var attrs ofdAttrs
-				attrs.add("ID", block.ID)
-				x.start("PageBlock", attrs)
-				x.emitEmptyPageBlocks(block.PageBlock, emitted)
-				x.end("PageBlock")
-			}
-			continue
-		}
-		x.emitEmptyPageBlocks(block.PageBlock, emitted)
-	}
-}
-
-// resources 写出文档资源索引
-// 入参: fonts 字体资源, images 图片资源, spaces 颜色空间
-func (x *ofdXML) resources(fonts, images []editorResource, spaces []ColorSpace) {
-	x.root("Res", ofdAttrs{{Name: xml.Name{Local: "BaseLoc"}, Value: "Res"}})
-	if len(spaces) != 0 {
-		x.start("ColorSpaces", nil)
-		for _, space := range spaces {
-			if x.err != nil {
-				return
-			}
-			bits := space.BitsPerComponent
-			if bits <= 0 {
-				bits = 8
-			}
-			attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: space.ID}, {Name: xml.Name{Local: "Type"}, Value: space.Type}, {Name: xml.Name{Local: "BitsPerComponent"}, Value: strconv.Itoa(bits)}}
-			attrs.add("Profile", space.Profile)
-			x.start("ColorSpace", attrs)
-			if len(space.Palette) != 0 {
-				x.start("Palette", nil)
-				for _, entry := range space.Palette {
-					x.text("CV", entry)
-				}
-				x.end("Palette")
-			}
-			x.end("ColorSpace")
-		}
-		x.end("ColorSpaces")
-	}
-	if len(fonts) != 0 {
-		x.start("Fonts", nil)
-		for _, resource := range fonts {
-			if x.err != nil {
-				return
-			}
-			font := resource.font
-			var attrs ofdAttrs
-			attrs.add("ID", font.ID)
-			attrs.add("FontName", font.FontName)
-			attrs.add("FamilyName", font.FamilyName)
-			attrs.add("Charset", font.Charset)
-			if font.Bold {
-				attrs.add("Bold", "true")
-			}
-			if font.Italic {
-				attrs.add("Italic", "true")
-			}
-			if font.Serif {
-				attrs.add("Serif", "true")
-			}
-			if font.FixedWidth {
-				attrs.add("FixedWidth", "true")
-			}
-			x.start("Font", attrs)
-			if font.FontFile != "" {
-				x.text("FontFile", font.FontFile)
-			}
-			x.end("Font")
-		}
-		x.end("Fonts")
-	}
-	if len(images) != 0 {
-		x.start("MultiMedias", nil)
-		for _, resource := range images {
-			if x.err != nil {
-				return
-			}
-			image := resource.image
-			var attrs ofdAttrs
-			attrs.add("ID", image.ID)
-			attrs.add("Type", image.Type)
-			attrs.add("Format", image.Format)
-			x.start("MultiMedia", attrs)
-			x.text("MediaFile", image.MediaFile)
-			x.end("MultiMedia")
-		}
-		x.end("MultiMedias")
-	}
-	x.end("Res")
-}
-
-// flushIfNeeded 当内部缓冲达到阈值时刷写到底层输出流
-func (x *ofdXML) flushIfNeeded() {
-	if !x.direct && x.err == nil && x.buf.Len() >= 16384 {
-		_, x.err = x.w.Write(x.buf.Bytes())
-		x.buf.Reset()
-	}
 }
 
 // eiselLemireScale 使用Clinger快轨与Eisel-Lemire 128位乘法精确缩放mant*10^exp10，平局边界回退标准库
@@ -2863,6 +1530,3906 @@ func isCompactDeltaFast(value string) bool {
 	return true
 }
 
+// spillStagedBytes 将单页编码结果流式落盘至临时文件并释放堆内存，敏感模式下以一次性SM4-CTR密流落盘
+// 入参: raw 待落盘字节, method ZIP存储方式, size 未压缩字节数, checksum IEEE CRC32校验值, encrypt 是否加密落盘
+// 返回: *editorStagedPage 落盘句柄, error 创建或写入错误
+func spillStagedBytes(raw []byte, method uint16, size uint64, checksum uint32, encrypt bool) (*editorStagedPage, error) {
+	var key []byte
+	var nonce [8]byte
+	var block cipher.Block
+	if encrypt {
+		key = make([]byte, sm4.BlockSize)
+		if _, err := rand.Read(key); err != nil {
+			clear(key)
+			return nil, err
+		}
+		if _, err := rand.Read(nonce[:]); err != nil {
+			clear(key)
+			clear(nonce[:])
+			return nil, err
+		}
+		var err error
+		if block, err = sm4.NewCipher(key); err != nil {
+			clear(key)
+			clear(nonce[:])
+			return nil, err
+		}
+	}
+	f, err := os.CreateTemp("", "ofdgo-stage-*.tmp")
+	if err != nil {
+		clear(key)
+		clear(nonce[:])
+		return nil, err
+	}
+	filePath := f.Name()
+	var writeErr error
+	if block != nil {
+		_, writeErr = writeSnapshotFile(f, block, nonce, 0, raw)
+	} else {
+		_, writeErr = f.Write(raw)
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		clear(key)
+		clear(nonce[:])
+		_ = os.Remove(filePath)
+		return nil, writeErr
+	}
+	if closeErr != nil {
+		clear(key)
+		clear(nonce[:])
+		_ = os.Remove(filePath)
+		return nil, closeErr
+	}
+	return &editorStagedPage{
+		filePath: filePath,
+		key:      key,
+		nonce:    nonce,
+		block:    block,
+		method:   method,
+		size:     size,
+		compSize: uint64(len(raw)),
+		checksum: checksum,
+	}, nil
+}
+
+// encodeParallelPage 在工作Goroutine内完成单页XML编码、可选引用扫描、CRC32校验及Deflate压缩，超预算自动落盘
+// 入参: ctx 取消Context, e 编辑器只读快照, page 页面内容, name 包内路径, withHeader 是否写XML头, needScan 是否同步引用扫描, boundGraphicIDs 是否采集图元编号, storeOnly 是否仅存储不压缩, deflater 复用压缩器, xmlBuf 复用XML缓冲, compBuf 复用压缩缓冲, inFlight 累计堆内存计数
+// 返回: *editorStagedPage 预压缩页句柄, *editorReferenceScan 引用扫描结果, error 编码或取消错误
+func encodeParallelPage(ctx context.Context, e *Editor, page PageContent, name string, withHeader, needScan, boundGraphicIDs, storeOnly bool, deflater resetFlateWriter, xmlBuf, compBuf *bytes.Buffer, inFlight *atomic.Int64) (*editorStagedPage, *editorReferenceScan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	var scan *editorReferenceScan
+	if needScan {
+		scan = &editorReferenceScan{
+			refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)},
+			name: name,
+			safe: true,
+		}
+		if boundGraphicIDs {
+			scan.graphicIDs = make(map[string]bool)
+		}
+	}
+	checkRemoved := len(e.removedPages) != 0
+	var rawComp []byte
+	var size uint64
+	var checksum uint32
+	method := uint16(zip.Deflate)
+	if storeOnly || checkRemoved {
+		if xmlBuf.Cap() > editorStreamPageBufferLimit {
+			*xmlBuf = bytes.Buffer{}
+		} else {
+			xmlBuf.Reset()
+		}
+		x := acquireOFDXML(xmlBuf, withHeader)
+		x.ctx = ctx
+		x.references = scan
+		x.glyphRemaps = e.writeGlyphRemaps
+		x.page(page)
+		err := x.finish()
+		releaseOFDXML(x)
+		if err != nil {
+			return nil, nil, err
+		}
+		raw := xmlBuf.Bytes()
+		if checkRemoved && bytes.Contains(raw, []byte("PageID")) {
+			pruned, pruneErr := pruneCreatedPageReferences(ctx, raw, e.removedPages)
+			if pruneErr != nil {
+				return nil, nil, pruneErr
+			}
+			if !bytes.Equal(pruned, raw) {
+				raw = pruned
+				if scan != nil {
+					rescan := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+					_, safe := rescan.scanContext(ctx, bytes.NewReader(raw), name)
+					scan.refs, scan.safe, scan.seen, scan.stack = rescan, safe, safe, nil
+				}
+			}
+		}
+		size = uint64(len(raw))
+		checksum = crc32.ChecksumIEEE(raw)
+		if storeOnly {
+			method = zip.Store
+			rawComp = raw
+		} else {
+			if compBuf.Cap() > editorStreamPageBufferLimit {
+				*compBuf = bytes.Buffer{}
+			} else {
+				compBuf.Reset()
+			}
+			deflater.Reset(compBuf)
+			if _, err := deflater.Write(raw); err != nil {
+				return nil, nil, err
+			}
+			if err := deflater.Close(); err != nil {
+				return nil, nil, err
+			}
+			rawComp = compBuf.Bytes()
+		}
+	} else {
+		if compBuf.Cap() > editorStreamPageBufferLimit {
+			*compBuf = bytes.Buffer{}
+		} else {
+			compBuf.Reset()
+		}
+		deflater.Reset(compBuf)
+		output := editorPageEncoding{writer: deflater}
+		x := acquireOFDXML(&output, withHeader)
+		x.ctx = ctx
+		x.references = scan
+		x.glyphRemaps = e.writeGlyphRemaps
+		x.page(page)
+		err := x.finish()
+		releaseOFDXML(x)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := deflater.Close(); err != nil {
+			return nil, nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		size = output.size
+		checksum = output.checksum
+		rawComp = compBuf.Bytes()
+	}
+	outLen := int64(len(rawComp))
+	if outLen >= editorStagedFileThreshold || inFlight.Load()+outLen > ofdParallelPageMemBudget {
+		staged, err := spillStagedBytes(rawComp, method, size, checksum, e.disallowPlaintextSpill())
+		if err != nil {
+			return nil, nil, err
+		}
+		return staged, scan, nil
+	}
+	copied := bytes.Clone(rawComp)
+	inFlight.Add(outLen)
+	return &editorStagedPage{
+		data:     copied,
+		method:   method,
+		size:     size,
+		compSize: uint64(outLen),
+		checksum: checksum,
+	}, scan, nil
+}
+
+// acquireWriteNewPageBuf 从池中获取可复用的单页XML编码缓冲
+// 返回: *bytes.Buffer 清零后的缓冲
+func acquireWriteNewPageBuf() *bytes.Buffer {
+	buf := writeNewPageBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+// releaseWriteNewPageBuf 归还单页XML编码缓冲，超限大缓冲直接丢弃以控制常驻堆内存
+// 入参: buf 待归还缓冲
+func releaseWriteNewPageBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > editorStreamPageBufferLimit {
+		return
+	}
+	buf.Reset()
+	writeNewPageBufPool.Put(buf)
+}
+
+// scanImageMasksFast 单遍零反射扫描UTF-8 XML中ImageObject的蒙版与关联资源标识，遇特殊编码或异常语法返回false回退标准库
+// 入参: data XML原始字节
+// 返回: []string 需禁止有损处理的规范资源ID列表, bool 是否完成快速扫描
+func scanImageMasksFast(data []byte) ([]string, bool) {
+	if len(data) < 12 {
+		return nil, false
+	}
+	pos := 0
+	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return nil, false
+	}
+	s := fastDocScanner{ctx: context.Background(), data: data, pos: pos}
+	var masked []string
+	n := len(data)
+	for s.pos < n {
+		lt := bytes.IndexByte(data[s.pos:], '<')
+		if lt < 0 {
+			break
+		}
+		s.pos += lt
+		if s.pos+1 >= n {
+			return nil, false
+		}
+		next := data[s.pos+1]
+		if next == '!' {
+			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return nil, false
+				}
+				continue
+			}
+			if s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return nil, false
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			return nil, false
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return nil, false
+			}
+			continue
+		}
+		if next == '/' {
+			gt := bytes.IndexByte(data[s.pos+2:], '>')
+			if gt < 0 {
+				return nil, false
+			}
+			s.pos += 2 + gt + 1
+			continue
+		}
+		p := s.pos + 1
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := data[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return nil, false
+				}
+				colon = p
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return nil, false
+		}
+		local := data[nameStart:p]
+		if colon >= 0 {
+			local = data[colon+1 : p]
+		}
+		if len(local) != 11 || string(local) != "ImageObject" {
+			endPos, _, ok := scanXMLTagEnd(data, p)
+			if !ok {
+				return nil, false
+			}
+			s.pos = endPos
+			continue
+		}
+		var resourceID, substitution string
+		hasMask := false
+		for {
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= n {
+				return nil, false
+			}
+			if data[p] == '>' {
+				p++
+				break
+			}
+			if data[p] == '/' {
+				if p+1 >= n || data[p+1] != '>' {
+					return nil, false
+				}
+				p += 2
+				break
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := data[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					aColon = p
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if aEnd == aStart || p >= n || data[p] != '=' {
+				return nil, false
+			}
+			p++
+			for p < n && isXMLSpace(data[p]) {
+				p++
+			}
+			if p >= n || (data[p] != '"' && data[p] != '\'') {
+				return nil, false
+			}
+			quote := data[p]
+			p++
+			vStart := p
+			for p < n && data[p] != quote {
+				if data[p] == '<' {
+					return nil, false
+				}
+				p++
+			}
+			if p >= n {
+				return nil, false
+			}
+			val := data[vStart:p]
+			p++
+			aLocal := data[aStart:aEnd]
+			if aColon >= 0 {
+				aLocal = data[aColon+1 : aEnd]
+			}
+			switch string(aLocal) {
+			case "ResourceID":
+				v, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false
+				}
+				resourceID = editorResourceID(v)
+			case "Substitution":
+				v, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false
+				}
+				substitution = editorResourceID(v)
+			case "ImageMask":
+				v, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false
+				}
+				if id := editorResourceID(v); id != "" {
+					masked = append(masked, id)
+					hasMask = true
+				}
+			}
+		}
+		if hasMask {
+			if resourceID != "" {
+				masked = append(masked, resourceID)
+			}
+			if substitution != "" {
+				masked = append(masked, substitution)
+			}
+		}
+		s.pos = p
+	}
+	return masked, true
+}
+
+// hasEmbeddedSessionFonts 判断当前会话资源列表是否包含内嵌字体文件
+// 返回: bool 是否存在内嵌字体
+func (e *Editor) hasEmbeddedSessionFonts() bool {
+	for _, resource := range e.resources {
+		if resource.font != nil && resource.font.FontFile != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Snapshot 创建独立编辑快照，完成后可与原编辑器并行使用
+// 创建过程需与原实例串行，保留修订、附件清理状态及保存目标，不复制撤销记录和进度回调
+// 保存目标与原实例共享，由输出实现协调并发事务及提交版本
+// 原包压缩数据独立复制并在快照间复用，超预算数据随最后一个快照释放
+// 自定义后端及字体文件系统仍由调用方提供，需支持并行读取
+// 入参: ctx 取消Context
+// 返回: *Editor 独立快照, error 准备或取消错误
+func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
+	if err := e.EnsureComplete(ctx); err != nil {
+		return nil, err
+	}
+	mayShrink := e.source == nil || !e.canSkipResourceCompaction(e.source.reader)
+	reader, retiredTags, err := e.snapshotReader(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	next := &Reader{files: make(map[string][]byte, len(reader.files)), deleted: maps.Clone(reader.deleted), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: e.runtime, pdfDestinations: reader.pdfDestinations.clone(), uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	if reader.encryption != nil {
+		next.encryption = newEncryptionState(cloneEditorData(reader.encryption.info), cloneEncryptionOptions(reader.encryption.options), nil)
+		next.adoptEncryptionHold()
+	}
+	defer next.Close()
+	srcZip := reader.zip
+	if srcZip == nil && reader.fastZip != nil {
+		srcZip, err = reader.fastZip.stdZipReader()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if srcZip != nil {
+		next.zip, err = e.copySnapshotArchive(ctx, srcZip)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for name, data := range reader.files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		next.files[name] = bytes.Clone(data)
+	}
+	if err := next.initRootContext(ctx); err != nil {
+		return nil, err
+	}
+	snapshot, err := next.EditorContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.revision, snapshot.serial, snapshot.saveTarget = e.revision, e.serial, e.saveTarget
+	snapshot.backends, snapshot.fontDirs, snapshot.fontFS = e.backends, slices.Clone(e.fontDirs), slices.Clone(e.fontFS)
+	hasMaterialized, err := snapshot.retainMaterializedFonts(ctx, e)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.source.mayShrinkResources = mayShrink || hasMaterialized
+	if e.source != nil {
+		snapshot.source.retiredAttachments = maps.Clone(e.source.retiredAttachments)
+		if len(retiredTags) != 0 {
+			if snapshot.source.retiredAttachments == nil {
+				snapshot.source.retiredAttachments = make(map[string]bool, len(retiredTags))
+			}
+			maps.Copy(snapshot.source.retiredAttachments, retiredTags)
+		}
+		snapshot.source.removedAttachments = maps.Clone(e.source.removedAttachments)
+	}
+	return snapshot, nil
+}
+
+// SetOutput 绑定保存目标，不读取或修改编辑内容，nil解除绑定
+// 调用需与编辑操作串行，目标生命周期由调用方管理
+// 入参: output 保存目标
+func (e *Editor) SetOutput(output Output) {
+	e.saveTarget = output
+}
+
+// Output 返回当前保存目标，未绑定时返回nil
+// 返回: Output 保存目标
+func (e *Editor) Output() Output {
+	return e.saveTarget
+}
+
+// Save 将当前完整OFD文档写回已绑定目标，不改变编辑状态及撤销记录
+// 调用需与编辑操作串行；后台保存应先创建Snapshot，成功后可继续编辑和保存
+// 入参: ctx 取消Context, options 输出配置
+// 返回: int64 输出字节数, error 保存错误
+func (e *Editor) Save(ctx context.Context, options WriteOptions) (int64, error) {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	if format != FormatOFD {
+		return 0, fmt.Errorf("Save only supports OFD format; use SaveAs for %s", format)
+	}
+	return e.saveOutput(ctx, e.saveTarget, options)
+}
+
+// SaveAs 将完整文档另存为指定固定版式格式（OFD、PDF、XPS或OpenXPS），仅OFD格式成功后切换保存目标，不改变撤销记录
+// 调用需与编辑操作串行，取消或失败时保持原目标
+// 入参: ctx 取消Context, output 保存目标, options 输出配置
+// 返回: int64 输出字节数, error 保存错误
+func (e *Editor) SaveAs(ctx context.Context, output Output, options WriteOptions) (int64, error) {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
+		return 0, err
+	}
+	n, err := e.saveOutput(ctx, output, options)
+	if err == nil && format == FormatOFD {
+		e.saveTarget = output
+	}
+	return n, err
+}
+
+// WriteTo 逐个条目写出OFD，不关闭调用方输出流，出错时应丢弃本次输出
+// 新增资源仅写入实际引用的部分，静态轮廓字体按实际文字生成子集
+// 原有字体在全包引用可确定时保留字形编号裁剪；编辑资源、复杂字体及无法确定的引用保持原样
+// 制作软件统一为xiaoqidun/ofdgo，未修改的文档保留原制作软件及版本
+// 重开子集文档后通过AddFont注册同源完整字体时，在安全兼容条件下自动合并升级，其余情况分配新字体引用
+// 入参: writer 输出流
+// 返回: int64 已写入字节数, error 错误信息
+func (e *Editor) WriteTo(writer io.Writer) (int64, error) {
+	if err := e.EnsureComplete(context.Background()); err != nil {
+		return 0, err
+	}
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	if e.encryption != nil {
+		return e.writeEncrypted(writer)
+	}
+	return e.writePlaintext(writer)
+}
+
+// Reader 获取当前文档的独立内存快照，不进行ZIP压缩，后续修改不影响已有快照
+// 优先以内存页面直挂避免全书XML预编码，返回的Reader可用于渲染、搜索和导出，二进制数据内部共享只读
+// 失败时不返回部分结果，不改变当前编辑状态或撤销记录
+// 入参: ctx 取消Context
+// 返回: *Reader 阅读器, error 准备或取消错误
+func (e *Editor) Reader(ctx context.Context) (*Reader, error) {
+	return e.readerContext(ctx, nil)
+}
+
+// SyncPreviewReader 增量覆写指定脏页与新增资源至已有预览阅读器，仅重编脏页而不扫描全书usedResources
+// 页面总数或页面标识顺序发生结构变化时返回错误，调用方应通过Reader重新创建快照
+// 入参: ctx 取消Context, target 目标预览阅读器, dirtyPages 发生修改的零基页码列表
+// 返回: error 同步、结构失配或取消错误
+func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPages []int) error {
+	if e == nil {
+		return fmt.Errorf("editor is nil")
+	}
+	if target == nil || target.doc == nil {
+		return fmt.Errorf("target reader is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(e.pages) != len(target.doc.Pages.Page) {
+		return fmt.Errorf("preview reader page structure changed")
+	}
+	for i := range e.pages {
+		if e.pages[i].ID != target.doc.Pages.Page[i].ID {
+			return fmt.Errorf("preview reader page structure changed")
+		}
+	}
+	seen := make(map[int]bool, len(dirtyPages))
+	validDirty := make([]int, 0, len(dirtyPages))
+	for _, idx := range dirtyPages {
+		if idx < 0 || idx >= len(e.pages) {
+			return fmt.Errorf("page index %d out of range", idx)
+		}
+		if seen[idx] {
+			continue
+		}
+		seen[idx] = true
+		validDirty = append(validDirty, idx)
+	}
+	if len(validDirty) > 0 && e.pendingImport != nil {
+		if err := e.ensurePendingPagesContext(ctx, validDirty); err != nil {
+			return err
+		}
+	}
+	var baseSnap readerLiveSnapshot
+	if prev := target.activeLiveSnapshot(); prev != nil {
+		baseSnap = *prev
+	} else {
+		baseSnap = target.captureLiveSnapshot()
+	}
+	docResPath := target.ResPath("DocumentRes.xml")
+	var nextFiles map[string][]byte
+	var nextDeleted map[string]bool
+	var nextReady map[string]bool
+	var nextMemPages map[string]*PageContent
+	ensureFiles := func() {
+		if nextFiles == nil {
+			nextFiles = maps.Clone(baseSnap.files)
+			if nextFiles == nil {
+				nextFiles = make(map[string][]byte)
+			}
+			nextDeleted = maps.Clone(baseSnap.deleted)
+		}
+	}
+	ensureReady := func() {
+		if nextReady == nil && baseSnap.pageReady != nil {
+			nextReady = maps.Clone(baseSnap.pageReady)
+		}
+	}
+	ensureMemPages := func() {
+		if nextMemPages == nil {
+			nextMemPages = maps.Clone(baseSnap.memPages)
+			if nextMemPages == nil {
+				nextMemPages = make(map[string]*PageContent)
+			}
+		}
+	}
+	type dirtyHeaderItem struct {
+		path   string
+		header PageContent
+		source []byte
+	}
+	var dirtyHeaders []dirtyHeaderItem
+	overwroteMemPage := false
+	directMemoryOK := e.source == nil && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0
+	for _, idx := range validDirty {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pageRef := target.doc.Pages.Page[idx]
+		pagePath := cleanPackagePath(target.ResPath(pageRef.BaseLoc))
+		page := e.pages[idx]
+		useMemory := directMemoryOK
+		if !useMemory && e.source != nil && e.source.pages[page.ID] == nil && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0 {
+			useMemory = true
+		}
+		if useMemory {
+			memPage, err := cloneMemoryPageContent(ctx, page)
+			if err != nil {
+				return err
+			}
+			ensureFiles()
+			ensureMemPages()
+			ensureReady()
+			if baseSnap.memPages[pagePath] != nil {
+				overwroteMemPage = true
+			}
+			delete(nextFiles, pagePath)
+			delete(nextDeleted, pagePath)
+			nextMemPages[pagePath] = memPage
+			if nextReady != nil {
+				nextReady[pageRef.ID] = true
+			}
+			dirtyHeaders = append(dirtyHeaders, dirtyHeaderItem{
+				path:   pagePath,
+				header: PageContent{Area: memPage.Area, Template: slices.Clone(memPage.Template), PageRes: slices.Clone(memPage.PageRes)},
+			})
+			continue
+		}
+		var pageXML []byte
+		var err error
+		if e.source != nil {
+			if srcPage := e.source.pages[page.ID]; srcPage != nil {
+				if srcPage.original == nil {
+					if err := e.loadSourcePageContext(ctx, idx); err != nil {
+						return err
+					}
+					srcPage = e.source.pages[page.ID]
+				}
+				if err := e.ensureSourcePageXMLContext(ctx, idx); err != nil {
+					return err
+				}
+				srcPage = e.source.pages[page.ID]
+				pageXML, err = e.sourcePageXML(idx, srcPage)
+			} else {
+				pageXML, err = e.sourceNewPageXML(page)
+			}
+		} else {
+			pageXML, err = e.sourceNewPageXML(page)
+		}
+		if err != nil {
+			return err
+		}
+		if len(e.removedPages) != 0 && bytes.Contains(pageXML, []byte("PageID")) {
+			pageXML, err = pruneCreatedPageReferences(ctx, pageXML, e.removedPages)
+			if err != nil {
+				return err
+			}
+		}
+		ensureFiles()
+		ensureReady()
+		if baseSnap.memPages[pagePath] != nil {
+			ensureMemPages()
+			delete(nextMemPages, pagePath)
+			overwroteMemPage = true
+		}
+		nextFiles[pagePath] = pageXML
+		delete(nextDeleted, pagePath)
+		if nextReady != nil {
+			nextReady[pageRef.ID] = true
+		}
+		dirtyHeaders = append(dirtyHeaders, dirtyHeaderItem{
+			path:   pagePath,
+			header: PageContent{Area: page.Area, Template: slices.Clone(page.Template), PageRes: slices.Clone(page.PageRes)},
+			source: pageXML,
+		})
+	}
+	var pendingFonts []*Font
+	var pendingMedias []MultiMedia
+	var pendingSpaces []*ColorSpace
+	var pendingTemplates []TemplatePage
+	var defPaths []string
+	var writtenFiles []string
+	defSeen := make(map[string]bool)
+	addDefPath := func(loc string) {
+		full := cleanPackagePath(target.ResPath(loc))
+		if full == "" || full == "." || defSeen[full] {
+			return
+		}
+		defSeen[full] = true
+		defPaths = append(defPaths, loc)
+	}
+	overwroteRes := false
+	for _, res := range e.resources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		clean := ""
+		resFileChanged := false
+		if res.name != "" {
+			clean = cleanPackagePath(res.name)
+			if res.data != nil {
+				if prev, ok := baseSnap.files[clean]; !ok || (!sameByteSlice(prev, res.data) && !bytes.Equal(prev, res.data)) {
+					ensureFiles()
+					nextFiles[clean] = res.data
+					delete(nextDeleted, clean)
+					writtenFiles = append(writtenFiles, clean)
+					resFileChanged = true
+					if ok {
+						overwroteRes = true
+					}
+				}
+			}
+		}
+		if tpl, ok := parseOwnedTemplateResource(res); ok {
+			pendingTemplates = append(pendingTemplates, tpl)
+		}
+		if res.font != nil {
+			f := *res.font
+			if f.FontFile != "" {
+				f.FontFile = target.resourceLocation(docResPath, "Res", f.FontFile)
+			}
+			if existing := baseSnap.fontCache[f.ID]; existing == nil || *existing != f {
+				pendingFonts = append(pendingFonts, &f)
+				if existing != nil {
+					overwroteRes = true
+				}
+			}
+		}
+		if res.image != nil {
+			mm := *res.image
+			if mm.MediaFile != "" {
+				if finalPath := target.resourceLocation(docResPath, "Res", mm.MediaFile); finalPath != "" {
+					mm.MediaFile = finalPath
+					if existing, ok := baseSnap.mediaCache[mm.ID]; !ok || existing != mm {
+						pendingMedias = append(pendingMedias, mm)
+						if ok {
+							overwroteRes = true
+						}
+					}
+				}
+			}
+		}
+		if res.space != nil {
+			cs := *res.space
+			if cs.Profile != "" {
+				cs.Profile = target.resourceLocation(docResPath, "Res", cs.Profile)
+			}
+			if existing := baseSnap.colorSpaceCache[cs.ID]; existing == nil || existing.Profile != cs.Profile || existing.Type != cs.Type {
+				pendingSpaces = append(pendingSpaces, &cs)
+				if existing != nil {
+					overwroteRes = true
+				}
+			}
+		}
+		if res.definition() != "" && clean != "" {
+			fullPath := target.ResPath("/" + clean)
+			if !baseSnap.resourcesRead[fullPath] || resFileChanged {
+				addDefPath("/" + clean)
+			}
+		}
+	}
+	updateAnnotations := false
+	annotIndexChanged := false
+	var dirtyAnnotPages []string
+	var pendingAnnotations string
+	prevDoc := target.doc
+	var nextDoc *Document
+	docResCloned := false
+	pubResCloned := false
+	ensureNextDoc := func() *Document {
+		if nextDoc == nil {
+			copied := *prevDoc
+			nextDoc = &copied
+		}
+		return nextDoc
+	}
+	oldAnnPath := ""
+	if prevDoc.Annotations != "" {
+		oldAnnPath = cleanPackagePath(target.ResPath(prevDoc.Annotations))
+	}
+	if e.source != nil && e.source.reader != nil {
+		pageLocs := make(map[string]bool, len(prevDoc.Pages.Page))
+		for _, p := range prevDoc.Pages.Page {
+			pageLocs[cleanPackagePath(target.ResPath(p.BaseLoc))] = true
+		}
+		srcFiles := e.source.reader.currentFiles()
+		srcChanged := false
+		var srcChangedFiles map[string]bool
+		for name, data := range srcFiles {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if pageLocs[name] || name == "OFD.xml" || name == "Doc_0/Document.xml" || name == target.documentRoot {
+				continue
+			}
+			if prev, ok := baseSnap.files[name]; ok && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
+				continue
+			}
+			ensureFiles()
+			if _, existed := baseSnap.files[name]; existed {
+				overwroteRes = true
+			}
+			nextFiles[name] = data
+			delete(nextDeleted, name)
+			writtenFiles = append(writtenFiles, name)
+			if srcChangedFiles == nil {
+				srcChangedFiles = make(map[string]bool)
+			}
+			srcChangedFiles[name] = true
+			srcChanged = true
+		}
+		for name := range baseSnap.files {
+			if _, exists := srcFiles[name]; exists {
+				continue
+			}
+			if (oldAnnPath != "" && name == oldAnnPath) || len(target.annotationFiles[name]) > 0 {
+				ensureFiles()
+				delete(nextFiles, name)
+				if target.hasArchivePath(name) || target.encryptedSource().has(name) {
+					if nextDeleted == nil {
+						nextDeleted = make(map[string]bool)
+					}
+					nextDeleted[name] = true
+				}
+				if srcChangedFiles == nil {
+					srcChangedFiles = make(map[string]bool)
+				}
+				srcChangedFiles[name] = true
+				srcChanged = true
+				overwroteRes = true
+			}
+		}
+		if srcDoc := e.source.document; srcDoc != nil {
+			for _, loc := range srcDoc.CommonData.DocumentRes {
+				curDocRes := prevDoc.CommonData.DocumentRes
+				if nextDoc != nil {
+					curDocRes = nextDoc.CommonData.DocumentRes
+				}
+				if !slices.Contains(curDocRes, loc) {
+					doc := ensureNextDoc()
+					if !docResCloned {
+						doc.CommonData.DocumentRes = slices.Clone(doc.CommonData.DocumentRes)
+						docResCloned = true
+					}
+					doc.CommonData.DocumentRes = append(doc.CommonData.DocumentRes, loc)
+					addDefPath(loc)
+				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
+					addDefPath(loc)
+					overwroteRes = true
+				}
+			}
+			for _, loc := range srcDoc.CommonData.PublicRes {
+				curPubRes := prevDoc.CommonData.PublicRes
+				if nextDoc != nil {
+					curPubRes = nextDoc.CommonData.PublicRes
+				}
+				if !slices.Contains(curPubRes, loc) {
+					doc := ensureNextDoc()
+					if !pubResCloned {
+						doc.CommonData.PublicRes = slices.Clone(doc.CommonData.PublicRes)
+						pubResCloned = true
+					}
+					doc.CommonData.PublicRes = append(doc.CommonData.PublicRes, loc)
+					addDefPath(loc)
+				} else if srcChangedFiles[cleanPackagePath(target.ResPath(loc))] {
+					addDefPath(loc)
+					overwroteRes = true
+				}
+			}
+			if prevDoc.Annotations != srcDoc.Annotations {
+				updateAnnotations = true
+				annotIndexChanged = true
+				pendingAnnotations = srcDoc.Annotations
+			} else if srcDoc.Annotations != "" && srcChanged {
+				annPath := cleanPackagePath(target.ResPath(srcDoc.Annotations))
+				if srcChangedFiles[annPath] || !target.annotIndexLoaded {
+					updateAnnotations = true
+					annotIndexChanged = true
+					pendingAnnotations = srcDoc.Annotations
+				} else {
+					for name := range srcChangedFiles {
+						if pages := target.annotationFiles[name]; len(pages) > 0 {
+							updateAnnotations = true
+							pendingAnnotations = srcDoc.Annotations
+							dirtyAnnotPages = append(dirtyAnnotPages, pages...)
+						}
+					}
+					if !updateAnnotations {
+						for _, idx := range validDirty {
+							pid := prevDoc.Pages.Page[idx].ID
+							for _, af := range target.pageAnnotFiles[pid] {
+								if srcChangedFiles[af] {
+									updateAnnotations = true
+									pendingAnnotations = srcDoc.Annotations
+									dirtyAnnotPages = append(dirtyAnnotPages, pid)
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	} else if prevDoc.Annotations != "" || len(target.annotationFiles) > 0 {
+		for name := range baseSnap.files {
+			if (oldAnnPath != "" && name == oldAnnPath) || len(target.annotationFiles[name]) > 0 {
+				ensureFiles()
+				delete(nextFiles, name)
+				if target.hasArchivePath(name) || target.encryptedSource().has(name) {
+					if nextDeleted == nil {
+						nextDeleted = make(map[string]bool)
+					}
+					nextDeleted[name] = true
+				}
+				overwroteRes = true
+			}
+		}
+		updateAnnotations = true
+		annotIndexChanged = true
+		pendingAnnotations = ""
+	}
+	var pendingParsed []*parsedRes
+	if len(defPaths) > 0 {
+		parseFiles := baseSnap.files
+		if nextFiles != nil {
+			parseFiles = nextFiles
+		}
+		parseView := Reader{
+			ofd:           target.ofd,
+			zip:           target.zip,
+			fastZip:       target.fastZip,
+			rootDir:       target.rootDir,
+			documentIndex: target.documentIndex,
+			documentRoot:  target.documentRoot,
+			files:         parseFiles,
+			fileIndex:     target.fileIndex,
+			encrypted:     target.encryptedSource(),
+			runtime:       target.runtime,
+			compatibility: target.compatibility,
+			archiveLower:  target.archiveLower,
+			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
+		}
+		defer parseView.releaseZipScratch()
+		for _, defPath := range defPaths {
+			fullPath := target.ResPath(defPath)
+			parsed, err := parseView.parseResFileContext(ctx, fullPath)
+			if err != nil {
+				return err
+			}
+			if parsed != nil {
+				pendingParsed = append(pendingParsed, parsed)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	nextSnap := baseSnap
+	snapChanged := false
+	if len(pendingFonts) != 0 || len(pendingMedias) != 0 || len(pendingSpaces) != 0 || len(pendingParsed) != 0 {
+		snapChanged = true
+		nextByKind := cloneResourceFilesByKind(baseSnap.resourceFilesByKind)
+		recordKind := func(kind, id string) {
+			bucket := nextByKind[kind]
+			if bucket == nil {
+				bucket = make(map[string]string)
+				nextByKind[kind] = bucket
+			}
+			bucket[id] = docResPath
+		}
+		if len(pendingFonts) != 0 || len(pendingParsed) != 0 {
+			nextDocFonts := baseSnap.docFonts.clone()
+			if nextDocFonts == nil {
+				nextDocFonts = &resourceIndex[*Font]{}
+			}
+			nextFontCache := maps.Clone(baseSnap.fontCache)
+			if nextFontCache == nil {
+				nextFontCache = make(map[string]*Font, len(pendingFonts))
+			}
+			for _, f := range pendingFonts {
+				nextDocFonts.put(f.ID, f)
+				nextFontCache[f.ID] = f
+				recordKind("Font", f.ID)
+			}
+			nextSnap.docFonts = nextDocFonts
+			nextSnap.fontCache = nextFontCache
+		}
+		if len(pendingMedias) != 0 || len(pendingParsed) != 0 {
+			nextDocMedias := baseSnap.docMedias.clone()
+			if nextDocMedias == nil {
+				nextDocMedias = &resourceIndex[MultiMedia]{}
+			}
+			nextMediaCache := maps.Clone(baseSnap.mediaCache)
+			if nextMediaCache == nil {
+				nextMediaCache = make(map[string]MultiMedia, len(pendingMedias))
+			}
+			nextDocResPaths := baseSnap.docResPaths.clone()
+			if nextDocResPaths == nil {
+				nextDocResPaths = &resourceIndex[string]{}
+			}
+			nextResMap := maps.Clone(baseSnap.resMap)
+			if nextResMap == nil {
+				nextResMap = make(map[string]string, len(pendingMedias))
+			}
+			for _, mm := range pendingMedias {
+				nextDocMedias.put(mm.ID, mm)
+				nextMediaCache[mm.ID] = mm
+				nextDocResPaths.put(mm.ID, mm.MediaFile)
+				nextResMap[mm.ID] = mm.MediaFile
+				recordKind("MultiMedia", mm.ID)
+			}
+			nextSnap.docMedias = nextDocMedias
+			nextSnap.mediaCache = nextMediaCache
+			nextSnap.docResPaths = nextDocResPaths
+			nextSnap.resMap = nextResMap
+		}
+		if len(pendingSpaces) != 0 || len(pendingParsed) != 0 {
+			nextDocSpaces := baseSnap.docColorSpaces.clone()
+			if nextDocSpaces == nil {
+				nextDocSpaces = &resourceIndex[*ColorSpace]{}
+			}
+			nextSpaceCache := maps.Clone(baseSnap.colorSpaceCache)
+			if nextSpaceCache == nil {
+				nextSpaceCache = make(map[string]*ColorSpace, len(pendingSpaces))
+			}
+			for _, cs := range pendingSpaces {
+				nextDocSpaces.put(cs.ID, cs)
+				nextSpaceCache[cs.ID] = cs
+				recordKind("ColorSpace", cs.ID)
+			}
+			nextSnap.docColorSpaces = nextDocSpaces
+			nextSnap.colorSpaceCache = nextSpaceCache
+		}
+		nextSnap.resourceFilesByKind = nextByKind
+		if len(pendingParsed) != 0 {
+			nextDocDrawParams := baseSnap.docDrawParams.clone()
+			if nextDocDrawParams == nil {
+				nextDocDrawParams = &resourceIndex[*DrawParam]{}
+			}
+			nextDrawParamCache := maps.Clone(baseSnap.drawParamCache)
+			nextDocComposites := baseSnap.docComposites.clone()
+			if nextDocComposites == nil {
+				nextDocComposites = &resourceIndex[*CompositeGraphicUnit]{}
+			}
+			nextCompositeCache := maps.Clone(baseSnap.compositeUnitCache)
+			nextResourcesRead := maps.Clone(baseSnap.resourcesRead)
+			nextResFileCache := maps.Clone(target.resFileCache)
+			resView := Reader{
+				resFileCache:              nextResFileCache,
+				resourcesRead:             nextResourcesRead,
+				resourceFilesByKind:       nextByKind,
+				docColorSpaces:            nextSnap.docColorSpaces,
+				colorSpaceCache:           nextSnap.colorSpaceCache,
+				docMedias:                 nextSnap.docMedias,
+				mediaCache:                nextSnap.mediaCache,
+				docResPaths:               nextSnap.docResPaths,
+				resMap:                    nextSnap.resMap,
+				docFonts:                  nextSnap.docFonts,
+				fontCache:                 nextSnap.fontCache,
+				docDrawParams:             nextDocDrawParams,
+				drawParamCache:            nextDrawParamCache,
+				docComposites:             nextDocComposites,
+				compositeGraphicUnitCache: nextCompositeCache,
+			}
+			loadState := &resLoadState{}
+			for _, parsed := range pendingParsed {
+				resView.applyParsedRes(parsed, loadState)
+			}
+			target.resFileCache = resView.resFileCache
+			nextSnap.resourcesRead = resView.resourcesRead
+			nextSnap.resourceFilesByKind = resView.resourceFilesByKind
+			nextSnap.docColorSpaces = resView.docColorSpaces
+			nextSnap.colorSpaceCache = resView.colorSpaceCache
+			nextSnap.docMedias = resView.docMedias
+			nextSnap.mediaCache = resView.mediaCache
+			nextSnap.docResPaths = resView.docResPaths
+			nextSnap.resMap = resView.resMap
+			nextSnap.docFonts = resView.docFonts
+			nextSnap.fontCache = resView.fontCache
+			nextSnap.docDrawParams = resView.docDrawParams
+			nextSnap.drawParamCache = resView.drawParamCache
+			nextSnap.docComposites = resView.docComposites
+			nextSnap.compositeUnitCache = resView.compositeGraphicUnitCache
+		}
+	}
+	overwroteTemplates := false
+	var desiredTemplates []TemplatePage
+	if e.source != nil && e.source.document != nil {
+		desiredTemplates = slices.Clone(e.source.document.CommonData.TemplatePage)
+	} else {
+		desiredTemplates = slices.Clone(baseSnap.templates)
+	}
+	if len(pendingTemplates) != 0 {
+		existingTpl := make(map[string]bool, len(desiredTemplates))
+		for _, tpl := range desiredTemplates {
+			existingTpl[tpl.ID] = true
+		}
+		for _, tpl := range pendingTemplates {
+			if !existingTpl[tpl.ID] {
+				desiredTemplates = append(desiredTemplates, tpl)
+				existingTpl[tpl.ID] = true
+			}
+		}
+	}
+	if !slices.Equal(desiredTemplates, baseSnap.templates) {
+		if len(desiredTemplates) < len(baseSnap.templates) || !slices.Equal(desiredTemplates[:len(baseSnap.templates)], baseSnap.templates) {
+			overwroteTemplates = true
+		}
+		ensureNextDoc().CommonData.TemplatePage = desiredTemplates
+		nextSnap.templates = desiredTemplates
+		snapChanged = true
+	}
+	if updateAnnotations {
+		if annotIndexChanged {
+			ensureNextDoc().Annotations = pendingAnnotations
+			target.relatedPending = true
+			target.annotIndexLoaded = false
+			target.annots = nil
+			target.pageAnnotsLoaded = nil
+			target.annotationFiles = nil
+			target.pageAnnotFiles = nil
+			target.pageAnnotCanon = nil
+			target.annotCanon = nil
+			target.annotCanonLen = 0
+		} else {
+			for _, pageID := range dirtyAnnotPages {
+				delete(target.annots, pageID)
+				delete(target.pageAnnotsLoaded, pageID)
+			}
+			for _, idx := range validDirty {
+				pageID := prevDoc.Pages.Page[idx].ID
+				delete(target.annots, pageID)
+				delete(target.pageAnnotsLoaded, pageID)
+			}
+			target.annotCanon = nil
+			target.annotCanonLen = 0
+		}
+	}
+	if nextDoc != nil {
+		target.doc = nextDoc
+		if target.docPageIDs != nil && target.docPageIDsDoc == prevDoc {
+			target.docPageIDsDoc = nextDoc
+		}
+	}
+	if !samePDFDestinations(baseSnap.pdfDestinations, e.pdfDestinations) {
+		nextSnap.pdfDestinations = e.pdfDestinations.clone()
+		snapChanged = true
+	}
+	target.encryption = e.encryption
+	target.bindEncryptionHold()
+	if nextMemPages != nil {
+		nextSnap.memPages = nextMemPages
+		snapChanged = true
+	}
+	if nextFiles != nil {
+		nextSnap.files = nextFiles
+		nextSnap.deleted = nextDeleted
+		nextSnap.fileNames = nil
+		if nextReady != nil {
+			nextSnap.pageReady = nextReady
+		}
+		snapChanged = true
+		target.imageCatalog = nil
+		target.resourceInfoCache = nil
+		target.sharedResourceList = nil
+		target.declaredFonts = nil
+		target.resFiles = nil
+		target.fontResourcesRead = false
+		parsedPaths := make(map[string]bool, len(pendingParsed))
+		for _, parsed := range pendingParsed {
+			if parsed != nil {
+				parsedPaths[cleanPackagePath(parsed.path)] = true
+			}
+		}
+		for _, name := range writtenFiles {
+			target.deleteCachedFontFaces(name)
+			if target.resFileCache != nil && !parsedPaths[name] {
+				delete(target.resFileCache, name)
+			}
+		}
+	} else if len(pendingFonts) != 0 || len(pendingParsed) != 0 || updateAnnotations || overwroteTemplates {
+		target.declaredFonts = nil
+		target.resFiles = nil
+		target.fontResourcesRead = false
+	}
+	for _, item := range dirtyHeaders {
+		delete(target.pageHeaderCache, item.path)
+		if target.pageHeaders != nil {
+			target.pageHeaders.put(item.path, item.header, item.source)
+		}
+	}
+	if snapChanged || updateAnnotations {
+		target.publishLiveSnapshotOverwrite(&nextSnap, overwroteMemPage || overwroteTemplates || overwroteRes || updateAnnotations)
+	}
+	return nil
+}
+
+// copySnapshotArchive 复用条目未变的独立压缩包，取消或失败不发布缓存
+// 入参: ctx 取消Context, source 原压缩包
+// 返回: *zip.Reader 独立压缩包, error 复制错误
+func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*zip.Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached := e.snapshotArchive; cached != nil && slices.Equal(cached.files, source.File) {
+		if cached.retained != nil {
+			if archive, ok := cached.retained.get(0); ok {
+				return archive, nil
+			}
+		}
+		if archive := cached.archive.Value(); archive != nil {
+			return archive, nil
+		}
+	}
+	limit := e.runtime.snapshotSpillLimit()
+	data := &editorSnapshotBuffer{spillLimit: limit, encryptSpill: e.encryption != nil}
+	cleanupData := true
+	defer func() {
+		if cleanupData {
+			_ = data.Close()
+		}
+	}()
+	var count int64
+	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: data, count: &count})
+	configureArchive(archive, CompressionOptions{})
+	for _, file := range source.File {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if strings.HasSuffix(file.Name, "/") {
+			continue
+		}
+		if err := archive.Copy(file); err != nil {
+			return nil, err
+		}
+	}
+	if err := archive.Close(); err != nil {
+		return nil, err
+	}
+	reader, err := newSnapshotZipReader(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanupData = false
+	cached := &editorSnapshotArchive{files: slices.Clone(source.File), archive: weak.Make(reader)}
+	if limit > 0 && data.temp == nil && int64(len(data.chunks)) <= limit/editorSnapshotChunkSize {
+		cached.retained = newRenderCache[int, *zip.Reader](e.runtime, editorSnapshotArchiveLimit)
+		cached.retained.limit = int(min(limit, int64(int(^uint(0)>>1)-1)))
+		cached.retained.put(0, reader, len(data.chunks)*editorSnapshotChunkSize)
+	}
+	e.snapshotArchive = cached
+	return reader, nil
+}
+
+// saveOutput 使用输出事务提交文档并释放失败事务
+// 入参: ctx 取消Context, target 保存目标, options 输出配置
+// 返回: int64 输出字节数, error 保存错误
+func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOptions) (n int64, err error) {
+	if target == nil {
+		return 0, ErrSaveTarget
+	}
+	if _, err := normalizeDocumentFormat(options.Format); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	writer, err := target.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, writer.Abort())
+		}
+	}()
+	n, err = e.WriteToWithOptions(ctx, writer, options)
+	if err != nil {
+		return n, err
+	}
+	if err = ctx.Err(); err != nil {
+		return n, err
+	}
+	return n, writer.Commit()
+}
+
+// writePagesTo 按指定顺序将页面另存为独立OFD，不修改当前文档或撤销记录
+// 保留描述信息并生成新文档标识，迁移相关资源、目录、注释和签章外观，移除指向未选页面的跳转
+// 快照只准备所选页面，关联引用由页面导入流程统一筛选，沿用当前后端及字体来源
+// 签名凭据不代表另存文件验签有效；进度与取消复用OnWriteProgress，另含snapshot、ids和commit阶段
+// 入参: writer 输出流, indexes 从0开始的页面索引，不可重复或为空
+// 返回: int64 已写入字节数, error 错误信息
+func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
+	ctx := context.Background()
+	if e.output != nil {
+		ctx = e.output.ctx
+	}
+	if len(indexes) == 0 {
+		return 0, fmt.Errorf("no pages selected")
+	}
+	if err := e.validatePageIndexes(indexes); err != nil {
+		return 0, err
+	}
+	progress := editorProgress(e.OnWriteProgress).withContext(ctx)
+	if err := progress.report("snapshot", 0, 0); err != nil {
+		return 0, err
+	}
+	snapshot := *e
+	snapshot.pages = make([]PageContent, len(indexes))
+	if e.source != nil {
+		source := *e.source
+		source.pages = make(map[string]*editorSourcePage, len(indexes))
+		source.annotationPages = nil
+		for _, index := range indexes {
+			id := e.pages[index].ID
+			if page := e.source.pages[id]; page != nil {
+				source.pages[id] = page
+			}
+		}
+		snapshot.source = &source
+	}
+	positions := make([]int, len(indexes))
+	for i, index := range indexes {
+		snapshot.pages[i] = e.pages[index]
+		positions[i] = i
+	}
+	if err := snapshot.compressPatternPaints(); err != nil {
+		return 0, err
+	}
+	reader, _, err := snapshot.snapshotReader(ctx, progress)
+	if err != nil {
+		return 0, err
+	}
+	defer reader.Close()
+	selected := NewEditor()
+	selected.SetCompatibility(e.compatibility)
+	selected.SetRenderBackends(e.backends)
+	selected.SetFontDirs(e.fontDirs...)
+	selected.SetFontFS(e.fontFS...)
+	selected.encryption = e.encryption
+	selected.syncEncryptionHold()
+	defer selected.Close()
+	selected.optimizedImages = maps.Clone(e.optimizedImages)
+	id := selected.Info.DocID
+	selected.Info = cloneEditorData(e.Info)
+	selected.Info.DocID = id
+	selected.Info.Cover = ""
+	selected.OnWriteProgress = e.OnWriteProgress
+	if _, err := selected.ImportPagesContext(ctx, reader, positions, 0, PageImportOptions{Outlines: true, OnProgress: e.OnWriteProgress}); err != nil {
+		return 0, err
+	}
+	if e.Info.Cover != "" {
+		coverPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", e.Info.Cover))
+		if validPackagePath(coverPath) {
+			if coverData, coverErr := reader.readFileViewContext(ctx, coverPath); coverErr == nil {
+				targetCover := packageAvailableName(selected.source.reader, selected.source.reader.files, selected.packageName(path.Join("Res", path.Base(coverPath))))
+				selected.source.reader.files[targetCover] = bytes.Clone(coverData)
+				selected.source.reader.clearPackageFileDeleted(targetCover)
+				selected.Info.Cover = "/" + targetCover
+			}
+		}
+	}
+	if e.output != nil {
+		return selected.WriteToWithOptions(e.output.ctx, writer, WriteOptions{Compression: e.output.options})
+	}
+	return selected.WriteTo(writer)
+}
+
+// encodePagesParallel 在有界并发滑动窗口内并行执行页XML编码与Deflate压缩，并严格按确定页序交付主Goroutine拼装
+// 入参: ctx 取消Context, pages 待编码页面切片, names 对应包内路径切片, withHeader 是否写XML头, needScan 是否执行引用扫描, boundMask 可选页级图元编号采集掩码, progress 进度回调, onPage 确定页序消费回调
+// 返回: error 首个编码、写入或取消错误
+func (e *Editor) encodePagesParallel(ctx context.Context, pages []PageContent, names []string, withHeader, needScan bool, boundMask []bool, progress editorProgress, onPage func(index int, name string, staged *editorStagedPage, scan *editorReferenceScan) error) error {
+	total := len(pages)
+	if total == 0 {
+		return nil
+	}
+	workers := min(conversionWorkers(ctx), ofdParallelPageMaxWorkers)
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > total {
+		workers = total
+	}
+	window := min(total, workers*2)
+	storeOnly := e.output != nil && e.output.storeOnly
+	optimize := e.output != nil && e.output.options.Mode != CompressionUnchanged
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan int, window)
+	slots := make([]chan ofdParallelPageResult, window)
+	for i := range slots {
+		slots[i] = make(chan ofdParallelPageResult, 1)
+	}
+	var inFlight atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var deflater *gfxgo.FlateWriter
+			if !storeOnly {
+				level := 6
+				if optimize {
+					level = 9
+				}
+				deflater = gfxgo.AcquireFlateWriter(io.Discard, level)
+				defer gfxgo.ReleaseFlateWriter(deflater)
+			}
+			var xmlBuf, compBuf bytes.Buffer
+			for idx := range jobs {
+				bound := boundMask != nil && boundMask[idx]
+				staged, scan, err := encodeParallelPage(runCtx, e, pages[idx], names[idx], withHeader, needScan, bound, storeOnly, deflater, &xmlBuf, &compBuf, &inFlight)
+				slots[idx%window] <- ofdParallelPageResult{name: names[idx], staged: staged, scan: scan, err: err}
+			}
+		}()
+	}
+	submitted := 0
+	for submitted < window {
+		jobs <- submitted
+		submitted++
+	}
+	var firstErr error
+	for i := 0; i < submitted; i++ {
+		res := <-slots[i%window]
+		if firstErr == nil {
+			if progress != nil {
+				if err := progress.report("pages", i, total); err != nil {
+					firstErr = err
+					cancel()
+				}
+			}
+			if firstErr == nil {
+				if res.err != nil {
+					firstErr = res.err
+					cancel()
+				} else if err := onPage(i, res.name, res.staged, res.scan); err != nil {
+					firstErr = err
+					cancel()
+				}
+			}
+		}
+		if res.staged != nil {
+			if len(res.staged.data) > 0 {
+				inFlight.Add(-int64(len(res.staged.data)))
+			}
+			if firstErr != nil {
+				res.staged.cleanup()
+			}
+		}
+		if firstErr == nil && submitted < total {
+			jobs <- submitted
+			submitted++
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return firstErr
+}
+
+// writePlaintext 写出未加密包，供显式明文输出与加密封装共用
+// 入参: writer 输出流
+// 返回: int64 写入字节数, error 错误信息
+func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
+	ctx := context.Background()
+	if e.output != nil {
+		ctx = e.output.ctx
+	}
+	if err := e.validate(); err != nil {
+		return 0, err
+	}
+	progress := editorProgress(e.OnWriteProgress)
+	defer func() { e.writeGlyphRemaps = nil }()
+	fonts, err := e.subsetFontsWithTemplates(progress)
+	if err != nil {
+		return 0, err
+	}
+	if e.source != nil {
+		return e.writeSource(writer, fonts, progress)
+	}
+	if err := progress.report("write", 0, 0); err != nil {
+		return 0, err
+	}
+	output := &ofdCountingWriter{writer: writer}
+	buffered, bw := acquireBufferedOutput(output)
+	defer releaseBufferedOutput(bw)
+	archive := zip.NewWriter(buffered)
+	var compOpts CompressionOptions
+	if e.output != nil {
+		compOpts = e.output.options
+	}
+	configureArchive(archive, compOpts)
+	flushOutput := func(err error) (int64, error) {
+		if err == nil && bw != nil {
+			err = bw.Flush()
+		}
+		return output.count, err
+	}
+	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
+		if len(e.origins) == 0 {
+			_, err := e.writeStreamingCompressed(ctx, archive, output, fonts, progress)
+			return flushOutput(err)
+		}
+		parts := make(map[string][]byte)
+		err := e.writeParts(ctx, func(name string, data []byte, _ bool) error {
+			if subset, ok := fonts[name]; ok {
+				data = subset
+			}
+			parts[name] = bytes.Clone(data)
+			return nil
+		}, progress)
+		if err != nil {
+			return 0, err
+		}
+		removed := make(map[string]bool)
+		if err := e.compressResourceParts(parts, nil, removed); err != nil {
+			return 0, err
+		}
+		partCount := 0
+		var partBytes uint64
+		for name, data := range parts {
+			if removed[cleanPackagePath(name)] {
+				continue
+			}
+			partCount++
+			partBytes += uint64(len(data))
+		}
+		pipeline := newZipParallelWriterWithHint(e, archive, ctx, true, partCount, partBytes, true)
+		defer pipeline.close()
+		for _, name := range slices.Sorted(maps.Keys(parts)) {
+			if removed[cleanPackagePath(name)] {
+				continue
+			}
+			header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}
+			if pipeline != nil {
+				if err := pipeline.submitEntry(header, parts[name]); err != nil {
+					return output.count, err
+				}
+			} else if err := e.writeOutputEntry(archive, header, parts[name]); err != nil {
+				return output.count, err
+			}
+		}
+		if pipeline != nil {
+			if err := pipeline.flush(); err != nil {
+				return output.count, err
+			}
+			pipeline.close()
+		}
+		err = archive.Close()
+		return flushOutput(err)
+	}
+	pipeline := newZipParallelWriterAll(e, archive, ctx)
+	defer pipeline.close()
+	var parallelPages func(context.Context, editorProgress) error
+	if len(e.origins) == 0 && len(e.pages) >= ofdParallelPageMinCount && conversionWorkers(ctx) > 1 {
+		parallelPages = func(pageCtx context.Context, pageProgress editorProgress) error {
+			if pipeline != nil {
+				if err := pipeline.flush(); err != nil {
+					return err
+				}
+			}
+			dir := e.packageDirectory()
+			names := make([]string, len(e.pages))
+			for i, page := range e.pages {
+				names[i] = packagePagePath(dir, page.ID)
+			}
+			if err := e.encodePagesParallel(pageCtx, e.pages, names, true, false, nil, pageProgress, func(_ int, name string, staged *editorStagedPage, _ *editorReferenceScan) error {
+				defer staged.cleanup()
+				return e.writeStagedPage(archive, zip.FileHeader{Name: name}, staged)
+			}); err != nil {
+				return err
+			}
+			return pageProgress.report("pages", len(e.pages), len(e.pages))
+		}
+	}
+	err = e.writePartsWithPageWriter(ctx, func(name string, data []byte, compressed bool) error {
+		if subset, ok := fonts[name]; ok {
+			data = subset
+		}
+		method := uint16(zip.Deflate)
+		if e.output != nil && e.output.storeOnly || compressed || isPrecompressedOutputData(name, data) {
+			method = zip.Store
+		}
+		header := zip.FileHeader{Name: name, Method: method}
+		if pipeline != nil {
+			return pipeline.submitEntry(header, data)
+		}
+		return e.writeOutputEntry(archive, header, data)
+	}, progress, true, false, nil, parallelPages)
+	if err == nil && pipeline != nil {
+		err = pipeline.flush()
+		pipeline.close()
+	}
+	if err == nil {
+		err = archive.Close()
+	}
+	return flushOutput(err)
+}
+
+// reader 生成内存快照，保存时复用准备进度，预览时不触发回调
+// 入参: progress 准备进度回调
+// 返回: *Reader 阅读器, error 错误信息
+func (e *Editor) reader(progress editorProgress) (*Reader, error) {
+	ctx := context.Background()
+	if e.output != nil {
+		ctx = e.output.ctx
+	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return e.readerContext(ctx, progress)
+}
+
+// readerContext 准备可取消的内存快照，版本隔离沿用调用方Context
+// 入参: ctx 取消Context, progress 准备进度回调
+// 返回: *Reader 独立快照, error 准备或取消错误
+func (e *Editor) readerContext(ctx context.Context, progress editorProgress) (result *Reader, err error) {
+	result, _, err = e.readerWithOptions(ctx, progress, false)
+	return result, err
+}
+
+// snapshotReader 准备包含普通文字排版标引同步结果的导出快照
+// 入参: ctx 取消Context, progress 准备进度回调
+// 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
+func (e *Editor) snapshotReader(ctx context.Context, progress editorProgress) (*Reader, map[string]bool, error) {
+	return e.readerWithOptions(ctx, progress, true)
+}
+
+// readerWithOptions 按预览或导出要求生成内存快照，预览模式保持原CustomTags下标不变
+// 入参: ctx 取消Context, progress 准备进度回调, syncText 是否同步普通文字标引
+// 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
+func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress, syncText bool) (result *Reader, retired map[string]bool, err error) {
+	uncompacted := e.source == nil || !e.canSkipResourceCompaction(e.source.reader) || e.hasEmbeddedSessionFonts()
+	defer func() {
+		if result != nil {
+			result.pdfDestinations = e.pdfDestinations.clone()
+			result.bindEncryptionHold()
+			result.uncompactedFonts = uncompacted
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	progress = progress.withContext(ctx)
+	if err := e.validate(); err != nil {
+		return nil, nil, err
+	}
+	if e.source != nil {
+		res, ret, srcErr := e.sourceReader(ctx, progress, syncText)
+		if srcErr == nil && res != nil && !syncText && e.pendingImport != nil {
+			hasPending := false
+			for _, page := range e.pages {
+				if !e.isPendingPageReady(page.ID) {
+					hasPending = true
+					break
+				}
+			}
+			if hasPending {
+				ready := make(map[string]bool, len(e.pages))
+				for _, page := range e.pages {
+					if e.isPendingPageReady(page.ID) {
+						ready[page.ID] = true
+					}
+				}
+				res.pageReady = ready
+			}
+		}
+		return res, ret, srcErr
+	}
+	r := &Reader{files: make(map[string][]byte), memoryID: e.ensureMemoryID(), encryption: e.encryption, runtime: e.runtime, compatibility: e.compatibility}
+	if !syncText && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0 {
+		if err := e.writePartsWithOptions(ctx, func(name string, data []byte, _ bool) error {
+			r.files[name] = data
+			return nil
+		}, progress, true, true, nil); err != nil {
+			return nil, nil, err
+		}
+		if err := r.initRootContext(ctx); err != nil {
+			return nil, nil, err
+		}
+		if _, err := r.docContext(ctx); err != nil {
+			return nil, nil, err
+		}
+		r.memPages = make(map[string]*PageContent, len(r.doc.Pages.Page))
+		hasPending := false
+		if e.pendingImport != nil {
+			for _, page := range e.pages {
+				if !e.isPendingPageReady(page.ID) {
+					hasPending = true
+					break
+				}
+			}
+		}
+		if hasPending {
+			r.pageReady = make(map[string]bool, len(r.doc.Pages.Page))
+		}
+		for i, page := range r.doc.Pages.Page {
+			name := cleanPackagePath(r.ResPath(page.BaseLoc))
+			if hasPending && !e.isPendingPageReady(e.pages[i].ID) {
+				r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, nil)
+				continue
+			}
+			memPage, err := cloneMemoryPageContent(ctx, e.pages[i])
+			if err != nil {
+				return nil, nil, err
+			}
+			r.memPages[name] = memPage
+			r.clearPackageFileDeleted(name)
+			if hasPending {
+				r.pageReady[page.ID] = true
+			}
+			r.pageHeaders.put(name, PageContent{Area: memPage.Area, Template: slices.Clone(memPage.Template), PageRes: slices.Clone(memPage.PageRes)}, nil)
+		}
+		return r, nil, nil
+	}
+	pages := maps.Clone(e.previewPages)
+	if pages == nil {
+		pages = make(map[string][]byte)
+	}
+	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
+		r.files[name] = data
+		return nil
+	}, progress, true, pages); err != nil {
+		return nil, nil, err
+	}
+	if err := r.initRootContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	if _, err := r.docContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	for i, page := range r.doc.Pages.Page {
+		name := r.ResPath(page.BaseLoc)
+		r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, r.files[name])
+	}
+	e.previewPages = pages
+	return r, nil, nil
+}
+
+// skeletonReader 为渐进PDF导入创建不含未就绪页面XML的常驻骨架阅读器
+// 入参: ctx 取消Context
+// 返回: *Reader 骨架阅读器, error 构建或取消错误
+func (e *Editor) skeletonReader(ctx context.Context) (*Reader, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := e.validate(); err != nil {
+		return nil, err
+	}
+	if e.source != nil || len(e.origins) != 0 {
+		return e.readerContext(ctx, nil)
+	}
+	r := &Reader{files: make(map[string][]byte), memoryID: e.ensureMemoryID(), encryption: e.encryption, runtime: e.runtime, compatibility: e.compatibility}
+	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
+		r.files[name] = data
+		return nil
+	}, nil, false, nil); err != nil {
+		return nil, err
+	}
+	if err := r.initRootContext(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := r.docStructureContext(ctx); err != nil {
+		return nil, err
+	}
+	r.pdfDestinations = e.pdfDestinations.clone()
+	for i, page := range r.doc.Pages.Page {
+		name := r.ResPath(page.BaseLoc)
+		r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, nil)
+	}
+	r.bindEncryptionHold()
+	return r, nil
+}
+
+// invalidatePreviewPages 失效受影响页面的预览编码，保留事务和历史快照的独立缓存
+// 入参: changes 页面或文档变化范围
+func (e *Editor) invalidatePreviewPages(changes EditorChanges) {
+	if changes.All {
+		e.previewPages = nil
+		return
+	}
+	if len(e.previewPages) == 0 {
+		return
+	}
+	e.previewPages = maps.Clone(e.previewPages)
+	for _, index := range changes.Pages {
+		delete(e.previewPages, e.pages[index].ID)
+	}
+}
+
+// resourceReader 为临时图元编译准备资源索引，不序列化页面或作为公共快照
+// 入参: ctx 取消Context
+// 返回: *Reader 资源阅读器, error 资源错误
+func (e *Editor) resourceReader(ctx context.Context) (*Reader, error) {
+	if e.source != nil || len(e.origins) != 0 {
+		return nil, fmt.Errorf("resource reader requires created objects")
+	}
+	if err := e.validate(); err != nil {
+		return nil, err
+	}
+	r := &Reader{files: make(map[string][]byte), memoryID: e.ensureMemoryID(), runtime: e.runtime, compatibility: e.compatibility}
+	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
+		r.files[name] = data
+		return nil
+	}, nil, false, nil); err != nil {
+		return nil, err
+	}
+	if err := r.initRootContext(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := r.docContext(ctx); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// validate 校验文档保存条件
+// 返回: error 错误信息
+func (e *Editor) validate() error {
+	if len(e.pages) == 0 {
+		return fmt.Errorf("document must contain at least one page")
+	}
+	if e.source == nil || e.Info.DocID != e.source.info.DocID {
+		if data, err := hex.DecodeString(e.Info.DocID); err != nil || len(data) != 16 {
+			return fmt.Errorf("DocID must contain 32 hexadecimal characters")
+		}
+	}
+	for i, date := range []string{e.Info.CreationDate, e.Info.ModDate} {
+		if e.source != nil && date == []string{e.source.info.CreationDate, e.source.info.ModDate}[i] {
+			continue
+		}
+		if date != "" {
+			if _, err := time.Parse("2006-01-02", date); err != nil {
+				return fmt.Errorf("invalid document date: %w", err)
+			}
+		}
+	}
+	if e.maxID > maxUnitID {
+		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID)
+	}
+	return nil
+}
+
+// writeParts 生成根节点、文档、资源索引、页面及二进制资源
+// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调，预览时为nil
+// 返回: error 错误信息
+func (e *Editor) writeParts(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress) error {
+	return e.writePartsWithPages(ctx, write, progress, true, nil)
+}
+
+// writePartsWithPages 统一生成包条目，临时编译可省去页面XML和自定义标引
+// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否写出页面, previews 预览页面编码缓存
+// 返回: error 写入错误
+func (e *Editor) writePartsWithPages(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages bool, previews map[string][]byte) error {
+	return e.writePartsWithOptions(ctx, write, progress, includePages, false, previews)
+}
+
+// writePartsWithOptions 统一生成包条目，支持跳过页面XML落地以便调用方按页流式写出ZIP
+// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否由调用方流式写出页面条目, previews 预览页面编码缓存
+// 返回: error 写入错误
+func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages, skipPageEntries bool, previews map[string][]byte) error {
+	return e.writePartsWithPageWriter(ctx, write, progress, includePages, skipPageEntries, previews, nil)
+}
+
+// writePartsWithPageWriter 统一生成包条目，支持注入并行页编码回调以零重压顺序写出页面
+// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否跳过页面条目, previews 预览页面编码缓存, customPages 可选自定义页面写出回调
+// 返回: error 写入错误
+func (e *Editor) writePartsWithPageWriter(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages, skipPageEntries bool, previews map[string][]byte, customPages func(context.Context, editorProgress) error) error {
+	progress = progress.withContext(ctx)
+	if len(e.removedPages) != 0 {
+		output := write
+		write = func(name string, data []byte, binary bool) error {
+			if !binary && strings.EqualFold(path.Ext(name), ".xml") {
+				var err error
+				data, err = pruneCreatedPageReferences(ctx, data, e.removedPages)
+				if err != nil {
+					return err
+				}
+			}
+			return output(name, data, binary)
+		}
+	}
+	var textGroups []textLayoutGroup
+	if includePages {
+		var err error
+		textGroups, err = e.collectTextLayoutGroups(ctx, e.pages, nil)
+		if err != nil {
+			return err
+		}
+	}
+	fonts, images, spaces, definitions, extraParts, err := e.usedResources(ctx)
+	if err != nil {
+		return err
+	}
+	templates, templateFiles := e.usedOwnedTemplates()
+	writeXML := func(name string, encode func(*ofdXML)) error {
+		data, err := encodeOFDXMLContext(ctx, encode)
+		if err != nil {
+			return err
+		}
+		if name == "Doc_0/Document.xml" {
+			data, err = e.withOutlines(data)
+			if err != nil {
+				return err
+			}
+		}
+		return write(name, data, false)
+	}
+	if err := writeXML("OFD.xml", func(x *ofdXML) {
+		x.root("OFD", ofdAttrs{{Name: xml.Name{Local: "Version"}, Value: "1.0"}, {Name: xml.Name{Local: "DocType"}, Value: "OFD"}})
+		x.start("DocBody", nil)
+		x.start("DocInfo", nil)
+		for _, field := range [][2]string{
+			{"DocID", e.Info.DocID}, {"Title", e.Info.Title}, {"Author", e.Info.Author},
+			{"Subject", e.Info.Subject}, {"Abstract", e.Info.Abstract},
+			{"CreationDate", e.Info.CreationDate}, {"ModDate", e.Info.ModDate},
+			{"DocUsage", e.Info.DocUsage}, {"Cover", e.Info.Cover},
+		} {
+			if field[1] != "" {
+				x.text(field[0], field[1])
+			}
+		}
+		if len(e.Info.Keywords) != 0 {
+			x.start("Keywords", nil)
+			for _, keyword := range e.Info.Keywords {
+				x.text("Keyword", keyword)
+			}
+			x.end("Keywords")
+		}
+		for _, field := range [][2]string{{"Creator", e.Info.Creator}, {"CreatorVersion", e.Info.CreatorVersion}} {
+			if field[1] != "" {
+				x.text(field[0], field[1])
+			}
+		}
+		if e.Info.CustomDatas != nil && len(e.Info.CustomDatas.CustomData) != 0 {
+			x.start("CustomDatas", nil)
+			for _, item := range e.Info.CustomDatas.CustomData {
+				attrs := ofdAttrs{{Name: xml.Name{Local: "Name"}, Value: item.Name}}
+				x.start("CustomData", attrs)
+				x.token(xml.CharData(item.Value))
+				x.end("CustomData")
+			}
+			x.end("CustomDatas")
+		}
+		x.end("DocInfo")
+		x.text("DocRoot", "Doc_0/Document.xml")
+		x.end("DocBody")
+		x.end("OFD")
+	}); err != nil {
+		return err
+	}
+	if err := writeXML("Doc_0/Document.xml", func(x *ofdXML) {
+		x.root("Document", nil)
+		x.start("CommonData", nil)
+		x.text("MaxUnitID", formatUnitID(e.maxID))
+		x.pageArea("PageArea", e.pages[0].Area)
+		if len(fonts)+len(images)+len(spaces) != 0 {
+			x.text("DocumentRes", "DocumentRes.xml")
+		}
+		for _, name := range slices.Sorted(maps.Keys(definitions)) {
+			x.text("DocumentRes", "/"+name)
+		}
+		for _, tpl := range templates {
+			attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: tpl.ID}, {Name: xml.Name{Local: "BaseLoc"}, Value: tpl.BaseLoc}}
+			attrs.add("Name", tpl.Name)
+			attrs.add("ZOrder", tpl.ZOrder)
+			x.start("TemplatePage", attrs)
+			x.end("TemplatePage")
+		}
+		x.end("CommonData")
+		x.start("Pages", nil)
+		for _, page := range e.pages {
+			var attrs ofdAttrs
+			attrs.add("ID", page.ID)
+			attrs.add("BaseLoc", packagePagePath("", page.ID))
+			x.start("Page", attrs)
+			x.end("Page")
+		}
+		x.end("Pages")
+		if len(textGroups) != 0 {
+			x.text("CustomTags", "CustomTags.xml")
+		}
+		x.end("Document")
+	}); err != nil {
+		return err
+	}
+	if len(fonts)+len(images)+len(spaces) != 0 {
+		if err := writeXML("Doc_0/DocumentRes.xml", func(x *ofdXML) { x.resources(fonts, images, spaces) }); err != nil {
+			return err
+		}
+	}
+	if len(textGroups) != 0 {
+		if err := writeXML("Doc_0/CustomTags.xml", func(x *ofdXML) {
+			x.root("CustomTags", nil)
+			for i := range textGroups {
+				x.start("CustomTag", ofdAttrs{{Name: xml.Name{Local: "TypeID"}, Value: textTagType}, {Name: xml.Name{Local: "NameSpace"}, Value: textNamespace}})
+				x.text("FileLoc", fmt.Sprintf("Tags/Tag_%d.xml", i+1))
+				x.end("CustomTag")
+			}
+			x.end("CustomTags")
+		}); err != nil {
+			return err
+		}
+		for i, group := range textGroups {
+			tagData, encErr := encodeStructureNodeContext(ctx, buildTextLayoutNode(group))
+			if encErr != nil {
+				return encErr
+			}
+			if err := write(fmt.Sprintf("Doc_0/Tags/Tag_%d.xml", i+1), tagData, false); err != nil {
+				return err
+			}
+		}
+	}
+	if includePages && !skipPageEntries {
+		if customPages != nil {
+			if err := customPages(ctx, progress); err != nil {
+				return err
+			}
+		} else {
+			var pageBuf bytes.Buffer
+			for i, page := range e.pages {
+				if err := progress.report("pages", i, len(e.pages)); err != nil {
+					return err
+				}
+				name := packagePagePath(e.packageDirectory(), page.ID)
+				if len(e.origins) == 0 {
+					data := previews[page.ID]
+					if data == nil {
+						if previews == nil {
+							if pageBuf.Cap() > editorStreamPageBufferLimit {
+								pageBuf = bytes.Buffer{}
+							} else {
+								pageBuf.Reset()
+							}
+							x := acquireOFDXML(&pageBuf, true)
+							x.ctx = ctx
+							x.glyphRemaps = e.writeGlyphRemaps
+							x.page(page)
+							err = x.finish()
+							releaseOFDXML(x)
+							if err != nil {
+								return err
+							}
+							data = bytes.Clone(pageBuf.Bytes())
+						} else {
+							data, err = encodeOFDXMLContext(ctx, func(x *ofdXML) {
+								x.glyphRemaps = e.writeGlyphRemaps
+								x.page(page)
+							})
+							if err != nil {
+								return err
+							}
+							previews[page.ID] = data
+						}
+					}
+					if err := write(name, data, false); err != nil {
+						return err
+					}
+				} else {
+					data := previews[page.ID]
+					if data == nil {
+						var err error
+						data, err = e.sourceNewPageXML(page)
+						if err != nil {
+							return err
+						}
+						if previews != nil {
+							previews[page.ID] = data
+						}
+					}
+					if err := write(name, data, false); err != nil {
+						return err
+					}
+				}
+			}
+			if err := progress.report("pages", len(e.pages), len(e.pages)); err != nil {
+				return err
+			}
+		}
+	}
+	written := make(map[string]bool)
+	for _, resources := range [][]editorResource{fonts, images} {
+		for _, resource := range resources {
+			if resource.name == "" || written[resource.name] {
+				continue
+			}
+			if err := write(resource.name, resource.data, isPrecompressedOutputData(resource.name, resource.data)); err != nil {
+				return err
+			}
+			written[resource.name] = true
+		}
+	}
+	for _, resource := range e.resources {
+		mediaUsed := resource.mediaFileUsed(images)
+		if resource.definition() != "" && definitions[resource.name] || resource.colorProfileUsed(spaces) || templateFiles[resource.name] || mediaUsed {
+			if written[resource.name] {
+				continue
+			}
+			if err := write(resource.name, resource.data, isPrecompressedOutputData(resource.name, resource.data)); err != nil {
+				return err
+			}
+			written[resource.name] = true
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(extraParts)) {
+		if written[name] {
+			continue
+		}
+		if err := write(name, extraParts[name], isPrecompressedOutputData(name, extraParts[name])); err != nil {
+			return err
+		}
+		written[name] = true
+	}
+	return nil
+}
+
+// usedResources 沿图层、对象及资源依赖筛选新增资源、共享文件及提升生成的附加资源条目，不修改资源池
+// 入参: ctx 取消Context
+// 返回: []editorResource 新增字体, []editorResource 新增图片, []ColorSpace 新增颜色空间, map[string]bool 独立资源文件集合, map[string][]byte 附加资源条目, error 取消错误
+func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResource, spaces []ColorSpace, sourceFiles map[string]bool, extraParts map[string][]byte, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	if e.output != nil && e.output.resources != nil && e.output.resources.owner == e {
+		cached := e.output.resources
+		return slices.Clone(cached.fonts), slices.Clone(cached.images), slices.Clone(cached.spaces), maps.Clone(cached.files), maps.Clone(cached.extra), nil
+	}
+	used := make(map[string]bool)
+	promoted := make(map[string]bool)
+	files := make(map[string]bool)
+	retainAll := false
+	if len(e.outlines) != 0 {
+		refs := editorResourceRefs{ids: used, files: make(map[string]bool)}
+		if _, safe := refs.scanContext(ctx, bytes.NewReader(e.outlines), e.packageName("Document.xml")); !safe {
+			retainAll = true
+		}
+	}
+	normPageID := func(id string) string {
+		if key := editorResourceID(id); key != "" {
+			return key
+		}
+		return id
+	}
+	var editorPageRes map[string][]*parsedRes
+	var sourcePageRefs map[string]Page
+	localResCache := make(map[string][]*parsedRes)
+	localResForPageID := func(pageID string) ([]*parsedRes, error) {
+		key := normPageID(pageID)
+		if cached, ok := localResCache[key]; ok {
+			return cached, nil
+		}
+		if editorPageRes == nil {
+			editorPageRes = make(map[string][]*parsedRes)
+			for _, p := range e.pages {
+				if len(p.pageResources) == 0 {
+					continue
+				}
+				pk := normPageID(p.ID)
+				if _, exists := editorPageRes[pk]; !exists {
+					editorPageRes[pk] = p.pageResources
+				}
+			}
+		}
+		if res, ok := editorPageRes[key]; ok {
+			localResCache[key] = res
+			return res, nil
+		}
+		if e.source == nil {
+			localResCache[key] = nil
+			return nil, nil
+		}
+		if sp := e.source.pages[pageID]; sp != nil {
+			if sp.original != nil && len(sp.original.pageResources) > 0 {
+				localResCache[key] = sp.original.pageResources
+				return sp.original.pageResources, nil
+			}
+			hdr, hdrErr := e.source.reader.readPageHeaderContext(ctx, sp.ref)
+			if hdrErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				localResCache[key] = nil
+				return nil, nil
+			}
+			if len(hdr.PageRes) == 0 {
+				localResCache[key] = nil
+				return nil, nil
+			}
+			res, resErr := e.source.reader.collectPageResourcesContext(ctx, e.source.reader.ResPath(sp.ref.BaseLoc), &hdr)
+			if resErr != nil {
+				return nil, resErr
+			}
+			localResCache[key] = res
+			return res, nil
+		}
+		if sourcePageRefs == nil {
+			sourcePageRefs = make(map[string]Page, len(e.source.document.Pages.Page))
+			for _, p := range e.source.document.Pages.Page {
+				pk := normPageID(p.ID)
+				if _, exists := sourcePageRefs[pk]; !exists {
+					sourcePageRefs[pk] = p
+				}
+			}
+		}
+		if p, ok := sourcePageRefs[key]; ok {
+			hdr, hdrErr := e.source.reader.readPageHeaderContext(ctx, p)
+			if hdrErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				localResCache[key] = nil
+				return nil, nil
+			}
+			if len(hdr.PageRes) == 0 {
+				localResCache[key] = nil
+				return nil, nil
+			}
+			res, resErr := e.source.reader.collectPageResourcesContext(ctx, e.source.reader.ResPath(p.BaseLoc), &hdr)
+			if resErr != nil {
+				return nil, resErr
+			}
+			localResCache[key] = res
+			return res, nil
+		}
+		localResCache[key] = nil
+		return nil, nil
+	}
+	pageOrigins := make(map[string][]*parsedRes)
+	if e.source != nil {
+		collectActionReferences(e.source.document.Actions, used)
+		maps.Copy(promoted, used)
+		for _, name := range e.annotationFiles() {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, nil, nil, err
+			}
+			data, changed := e.source.reader.files[name]
+			if !changed {
+				continue
+			}
+			annotUsed := make(map[string]bool)
+			refs := editorResourceRefs{ids: annotUsed, files: make(map[string]bool)}
+			if _, safe := refs.scanContext(ctx, bytes.NewReader(data), name); !safe {
+				retainAll = true
+			}
+			maps.Copy(used, annotUsed)
+			var ownerPages []string
+			for _, pid := range e.source.reader.annotationFiles[name] {
+				if norm := editorResourceID(pid); norm != "" && !slices.Contains(ownerPages, norm) {
+					ownerPages = append(ownerPages, norm)
+				}
+			}
+			if len(ownerPages) == 1 {
+				annotLocal, locErr := localResForPageID(ownerPages[0])
+				if locErr != nil {
+					return nil, nil, nil, nil, nil, locErr
+				}
+				normalizeResourceReferences(annotUsed)
+				for ref := range annotUsed {
+					if !slices.ContainsFunc(annotLocal, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {
+						promoted[ref] = true
+					}
+				}
+			} else {
+				maps.Copy(promoted, annotUsed)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	if retainAll {
+		for _, resource := range e.resources {
+			if resource.font != nil {
+				used[resource.font.ID] = true
+			}
+			if resource.image != nil {
+				used[resource.image.ID] = true
+			}
+			if resource.space != nil {
+				used[resource.space.ID] = true
+			}
+			used[resource.definition()] = true
+		}
+		if e.source != nil {
+			maps.Copy(promoted, used)
+		}
+	}
+	usedTemplates := make(map[string]bool)
+	for i, page := range e.pages {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, nil, nil, nil, err
+			}
+		}
+		var srcPage *editorSourcePage
+		if e.source != nil {
+			srcPage = e.source.pages[page.ID]
+			if srcPage != nil && srcPage.original == nil {
+				continue
+			}
+		}
+		for _, tpl := range page.Template {
+			if id := editorResourceID(tpl.TemplateID); id != "" {
+				usedTemplates[id] = true
+			}
+		}
+		if e.source != nil && sourcePageUntouched(page, srcPage) {
+			collectActionReferences(page.Actions, used)
+			for _, layer := range page.Content.Layer {
+				if layer.DrawParam != "" {
+					used[layer.DrawParam] = true
+				}
+				for _, object := range layer.Objects {
+					if err := ctx.Err(); err != nil {
+						return nil, nil, nil, nil, nil, err
+					}
+					collectObjectReferences(object, used)
+					e.collectInlineCompositeReferences(object, used)
+				}
+			}
+			continue
+		}
+		var localRes []*parsedRes
+		localResLoaded := false
+		getLocalRes := func() ([]*parsedRes, error) {
+			if !localResLoaded {
+				localResLoaded = true
+				if len(page.pageResources) > 0 {
+					localRes = page.pageResources
+				} else if e.source != nil {
+					var locErr error
+					localRes, locErr = localResForPageID(page.ID)
+					if locErr != nil {
+						return nil, locErr
+					}
+				}
+			}
+			return localRes, nil
+		}
+		actionRefs := make(map[string]bool)
+		collectActionReferences(page.Actions, actionRefs)
+		maps.Copy(used, actionRefs)
+		if e.source != nil && len(actionRefs) > 0 {
+			if srcPage == nil || srcPage.original == nil || !actionsEqual(page.Actions, srcPage.original.Actions) {
+				resList, locErr := getLocalRes()
+				if locErr != nil {
+					return nil, nil, nil, nil, nil, locErr
+				}
+				normalizeResourceReferences(actionRefs)
+				for ref := range actionRefs {
+					if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {
+						promoted[ref] = true
+					}
+				}
+			}
+		}
+		var original map[string]GraphicObject
+		var originalLayers map[string]string
+		if e.source != nil {
+			original = make(map[string]GraphicObject)
+			originalLayers = make(map[string]string)
+			if srcPage != nil && srcPage.original != nil {
+				for _, layer := range srcPage.original.Content.Layer {
+					originalLayers[layer.ID] = layer.DrawParam
+					for _, object := range layer.Objects {
+						original[editorObjectID(object)] = object
+					}
+				}
+			}
+		}
+		for _, layer := range page.Content.Layer {
+			if layer.DrawParam != "" {
+				used[layer.DrawParam] = true
+				if e.source != nil && originalLayers[layer.ID] != layer.DrawParam {
+					resList, locErr := getLocalRes()
+					if locErr != nil {
+						return nil, nil, nil, nil, nil, locErr
+					}
+					key := editorResourceID(layer.DrawParam)
+					if key == "" {
+						key = layer.DrawParam
+					}
+					if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, key, "") }) {
+						promoted[key] = true
+					}
+				}
+			}
+			for _, object := range layer.Objects {
+				if err := ctx.Err(); err != nil {
+					return nil, nil, nil, nil, nil, err
+				}
+				before, exists := original[editorObjectID(object)]
+				collectObjectReferences(object, used)
+				e.collectInlineCompositeReferences(object, used)
+				origin := e.objectOrigin(editorObjectID(object))
+				inlineModified := object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.ResourceID == "" && origin != nil && origin.page == nil
+				if e.source != nil && (!exists || inlineModified || !graphicObjectEqual(before, object)) {
+					resList, locErr := getLocalRes()
+					if locErr != nil {
+						return nil, nil, nil, nil, nil, locErr
+					}
+					refs := make(map[string]bool)
+					collectObjectReferences(object, refs)
+					e.collectInlineCompositeReferences(object, refs)
+					normalizeResourceReferences(refs)
+					for ref := range refs {
+						if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {
+							promoted[ref] = true
+							if origin != nil && origin.page != nil && origin.page.original != nil && len(origin.page.original.pageResources) > 0 {
+								pageOrigins[ref] = origin.page.original.pageResources
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, resource := range e.resources {
+		tpl, ok := parseOwnedTemplateResource(resource)
+		if !ok {
+			continue
+		}
+		if retainAll || usedTemplates[editorResourceID(tpl.ID)] {
+			for _, reference := range resource.references {
+				used[reference] = true
+				if e.source != nil {
+					promoted[reference] = true
+				}
+			}
+		}
+	}
+	normalizeResourceReferences(used)
+	normalizeResourceReferences(promoted)
+	definitions := make(map[string]int)
+	var pending []string
+	for index, resource := range e.resources {
+		if id := resource.definition(); id != "" {
+			definitions[id] = index
+			if used[id] {
+				pending = append(pending, id)
+			}
+		}
+	}
+	for len(pending) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		id := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		index, ok := definitions[id]
+		if !ok {
+			continue
+		}
+		delete(definitions, id)
+		for _, reference := range e.resources[index].references {
+			used[reference] = true
+			if e.source != nil {
+				promoted[reference] = true
+			}
+			if _, ok := definitions[reference]; ok {
+				pending = append(pending, reference)
+			}
+		}
+	}
+	for _, resource := range e.resources {
+		if resource.definition() != "" && used[resource.definition()] {
+			files[resource.name] = true
+			delete(promoted, resource.definition())
+		}
+		if resource.font != nil && used[resource.font.ID] {
+			fonts = append(fonts, resource)
+			delete(promoted, resource.font.ID)
+		}
+		if resource.image != nil && used[resource.image.ID] {
+			images = append(images, resource)
+			delete(promoted, resource.image.ID)
+		}
+		if resource.space != nil && used[resource.space.ID] {
+			spaces = append(spaces, *resource.space)
+			delete(promoted, resource.space.ID)
+		}
+	}
+	extraParts = make(map[string][]byte)
+	promoQueue := slices.Sorted(maps.Keys(promoted))
+	promoVisited := make(map[string]bool)
+	for len(promoQueue) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		id := promoQueue[0]
+		promoQueue = promoQueue[1:]
+		if id == "" || promoVisited[id] {
+			continue
+		}
+		promoVisited[id] = true
+		var found string
+		for _, parsed := range slices.Backward(pageOrigins[id]) {
+			if parsedHasResource(parsed, id, "") {
+				found = parsed.path
+				break
+			}
+		}
+		if found == "" {
+			if name, _ := e.source.reader.resourceFileByKind("", id); name != "" {
+				files[name] = true
+				continue
+			}
+		}
+		if found == "" && e.resolveScopeResourceFile(nil, id) == "" {
+			allPageRes, resErr := e.ensureSourcePageResourcesContext(ctx)
+			if resErr != nil {
+				return nil, nil, nil, nil, nil, resErr
+			}
+			matches := 0
+			for _, candidate := range allPageRes {
+				if parsedHasResource(candidate, id, "") {
+					found = candidate.path
+					matches++
+				}
+			}
+			if matches != 1 {
+				found = ""
+			}
+		}
+		if found == "" || files[found] {
+			continue
+		}
+		parsed, err := e.source.reader.parseResFileContext(ctx, found)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if parsed == nil {
+			continue
+		}
+		safe, err := e.pageResSafeForDocument(ctx, parsed)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if safe {
+			files[found] = true
+			continue
+		}
+		unconflicted, err := e.pageResItemUnconflicted(ctx, parsed, id)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		if !unconflicted {
+			continue
+		}
+		subRefs, err := e.appendUnconflictedPageResItem(ctx, parsed, id, &fonts, &images, &spaces, files, extraParts)
+		if err != nil {
+			return nil, nil, nil, nil, nil, err
+		}
+		for _, subRef := range subRefs {
+			if norm := editorResourceID(subRef); norm != "" {
+				used[norm] = true
+				if !promoVisited[norm] {
+					if len(pageOrigins[norm]) == 0 {
+						pageOrigins[norm] = []*parsedRes{parsed}
+					}
+					promoQueue = append(promoQueue, norm)
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	if e.output != nil {
+		e.output.resources = &editorResourceSelection{owner: e, fonts: slices.Clone(fonts), images: slices.Clone(images), spaces: slices.Clone(spaces), files: maps.Clone(files), extra: maps.Clone(extraParts)}
+	}
+	return fonts, images, spaces, files, extraParts, nil
+}
+
+// pageResItemUnconflicted 检查单个页级资源标识是否不与公共资源或其他页级资源同名冲突
+// 入参: ctx 取消Context, parsed 所属页级资源, id 资源标识
+// 返回: bool 是否无冲突, error 读取或解析错误
+func (e *Editor) pageResItemUnconflicted(ctx context.Context, parsed *parsedRes, id string) (bool, error) {
+	if e.resolveScopeResourceFile(nil, id) != "" {
+		return false, nil
+	}
+	allPageRes, err := e.ensureSourcePageResourcesContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, other := range allPageRes {
+		if other.path != parsed.path && parsedHasResource(other, id, "") {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// pageResSafeForDocument 检查页级资源文件是否不含与公共资源或其他页级资源同名的冲突标识
+// 入参: ctx 取消Context, parsed 已解析页级资源
+// 返回: bool 是否可安全挂入文档级资源, error 读取或解析错误
+func (e *Editor) pageResSafeForDocument(ctx context.Context, parsed *parsedRes) (bool, error) {
+	allPageRes, err := e.ensureSourcePageResourcesContext(ctx)
+	if err != nil {
+		return false, err
+	}
+	ids := make(map[string]bool)
+	for id := range parsed.fonts.exact {
+		ids[id] = true
+	}
+	for id := range parsed.medias.exact {
+		ids[id] = true
+	}
+	for id := range parsed.colorSpaces.exact {
+		ids[id] = true
+	}
+	for id := range parsed.drawParams.exact {
+		ids[id] = true
+	}
+	for id := range parsed.composites.exact {
+		ids[id] = true
+	}
+	for id := range ids {
+		if e.resolveScopeResourceFile(nil, id) != "" {
+			return false, nil
+		}
+		for _, other := range allPageRes {
+			if other.path != parsed.path && parsedHasResource(other, id, "") {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// appendUnconflictedPageResItem 提取不含标识冲突的单个页级资源声明及嵌套引用供输出写入
+// 入参: ctx 取消Context, parsed 已解析页级资源, id 资源标识, fonts 待输出字体切片, images 待输出图片切片, spaces 待输出颜色空间切片, files 独立资源文件集合, extraParts 附加资源文件内容
+// 返回: []string 传递引用的资源标识, error 读取或编码错误
+func (e *Editor) appendUnconflictedPageResItem(ctx context.Context, parsed *parsedRes, id string, fonts, images *[]editorResource, spaces *[]ColorSpace, files map[string]bool, extraParts map[string][]byte) ([]string, error) {
+	reader := e.source.reader
+	if fontDef, ok := parsed.fonts.get(id); ok {
+		f := *fontDef
+		if f.FontFile != "" {
+			f.FontFile = "/" + reader.ResPath(f.FontFile)
+		}
+		*fonts = append(*fonts, editorResource{font: &f})
+		return nil, nil
+	}
+	if mediaDef, ok := parsed.medias.get(id); ok {
+		if mediaDef.MediaFile != "" {
+			mediaDef.MediaFile = "/" + reader.ResPath(mediaDef.MediaFile)
+		}
+		*images = append(*images, editorResource{image: &mediaDef})
+		return nil, nil
+	}
+	if csDef, ok := parsed.colorSpaces.get(id); ok {
+		cs := *csDef
+		if cs.Profile != "" {
+			cs.Profile = "/" + reader.ResPath(cs.Profile)
+		}
+		*spaces = append(*spaces, cs)
+		return nil, nil
+	}
+	groupName, elemName, locAttr := "", "", ""
+	if _, ok := parsed.drawParams.get(id); ok {
+		groupName, elemName, locAttr = "DrawParams", "DrawParam", "Link"
+	} else if _, ok := parsed.composites.get(id); ok {
+		groupName, elemName, locAttr = "CompositeGraphicUnits", "CompositeGraphicUnit", "BaseLoc"
+	}
+	if groupName == "" {
+		return nil, nil
+	}
+	raw, err := reader.readFileViewContext(ctx, parsed.path)
+	if err != nil {
+		return nil, err
+	}
+	resRoot, err := parseEditorXMLContext(ctx, raw)
+	if err != nil {
+		return nil, err
+	}
+	node := editorResourceNode(resRoot, groupName, elemName, id)
+	if node == nil {
+		return nil, nil
+	}
+	fragment, err := editorXMLStandaloneContext(ctx, raw[node.start:node.end], node)
+	if err != nil {
+		return nil, err
+	}
+	if loc := strings.TrimSpace(node.attr(locAttr)); loc != "" {
+		fragRoot, err := parseEditorXMLContext(ctx, fragment)
+		if err != nil {
+			return nil, err
+		}
+		resolved := "/" + cleanPackagePath(resolveResourcePath(parsed.path, resRoot.attr("BaseLoc"), loc))
+		fragment, err = editorXMLAttribute(fragment, fragRoot, locAttr, resolved)
+		if err != nil {
+			return nil, err
+		}
+	}
+	wrapped, err := editorXMLContainer(groupName, nil, fragment)
+	if err != nil {
+		return nil, err
+	}
+	wrapped, err = editorXMLContainer("Res", ofdAttrs{{Name: xml.Name{Local: "BaseLoc"}, Value: "."}}, wrapped)
+	if err != nil {
+		return nil, err
+	}
+	refs, err := editorResourceReferences(wrapped)
+	if err != nil {
+		return nil, err
+	}
+	genName := packageAvailableName(reader, extraParts, e.packageName("Res/Promoted_"+id+".xml"))
+	extraParts[genName] = wrapped
+	files[genName] = true
+	return refs, nil
+}
+
+// encodeXML 按本次保存Context编码，不改变普通快照的输出
+// 入参: encode 节点写入方法
+// 返回: []byte XML数据, error 编码或取消错误
+func (e *Editor) encodeXML(encode func(*ofdXML)) ([]byte, error) {
+	var ctx context.Context
+	if e.output != nil {
+		ctx = e.output.ctx
+	}
+	return encodeOFDXMLContext(ctx, encode)
+}
+
+// writeConvertedPDF 为PDF导入文档提供低内存流式写出，跳过重复全页快照扫描
+// 入参: ctx 取消Context, writer 输出流, options 输出压缩配置
+// 返回: int64 已写入字节数, error 写出或取消错误
+func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, options CompressionOptions) (int64, error) {
+	if err := sameOutputFile(e.sourceFile, writer); err != nil {
+		return 0, err
+	}
+	ctx = e.runtime.context(ctx)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := options.Validate(); err != nil {
+		return 0, err
+	}
+	snapshot := *e
+	snapshot.OnWriteProgress = editorProgress(e.OnWriteProgress).withContext(ctx)
+	snapshot.output = &outputOptimization{ctx: ctx, options: options}
+	defer snapshot.output.release()
+	if options.Mode == CompressionLossy {
+		snapshot.output.images = snapshot.convertedLossyImages()
+		if options.ImageDPI() > 0 && snapshot.hasUnoptimizedLossyImages(snapshot.output.images, options) {
+			reader, err := e.readerContext(ctx, editorProgress(snapshot.OnWriteProgress))
+			if err != nil {
+				return 0, err
+			}
+			defer reader.Close()
+			_, snapshot.output.sizes, err = reader.compressionImagePlanProtected(ctx, options, nil, nil)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	if options.Mode != CompressionUnchanged {
+		if err := snapshot.compressPatternPaints(); err != nil {
+			return 0, err
+		}
+	}
+	var count int64
+	return snapshot.WriteTo(convertWriter{ctx: ctx, writer: writer, count: &count})
+}
+
+// hasUnoptimizedLossyImages 判断新导入文档是否存在尚未按目标有损配置预优化的允许有损图像
+// 入参: allowed 允许有损压缩的图像包路径集合, options 目标压缩配置
+// 返回: bool 是否需要补充计算页面显示尺寸需求
+func (e *Editor) hasUnoptimizedLossyImages(allowed map[string]bool, options CompressionOptions) bool {
+	if len(allowed) == 0 {
+		return false
+	}
+	for i := range e.resources {
+		res := e.resources[i]
+		if res.image == nil || res.name == "" || len(res.data) == 0 {
+			continue
+		}
+		if !allowed[cleanPackagePath(res.name)] {
+			continue
+		}
+		if !e.imageAlreadyOptimized(sha256.Sum256(res.data), options) {
+			return true
+		}
+	}
+	return false
+}
+
+// convertedLossyImages 统计新导入文档中允许有损压缩的非蒙版图像包路径集合
+// 返回: map[string]bool 允许有损压缩的图像包路径映射
+func (e *Editor) convertedLossyImages() map[string]bool {
+	masked := make(map[string]bool)
+	var markColor func(color *FillColor)
+	var markPageBlock func(block *PageBlock)
+	var markObjects func(objects []GraphicObject)
+	markImage := func(img ImageObject) {
+		if img.Border != nil {
+			markColor((*FillColor)(img.Border.BorderColor))
+		}
+		if img.ImageMask == "" {
+			return
+		}
+		masked[editorResourceID(img.ImageMask)] = true
+		if img.ResourceID != "" {
+			masked[editorResourceID(img.ResourceID)] = true
+		}
+		if img.Substitution != "" {
+			masked[editorResourceID(img.Substitution)] = true
+		}
+	}
+	markColor = func(color *FillColor) {
+		if color == nil || color.Pattern == nil {
+			return
+		}
+		cell := &color.Pattern.CellContent
+		markObjects(cell.Objects)
+		for i := range cell.ImageObject {
+			markImage(cell.ImageObject[i])
+		}
+		for i := range cell.TextObject {
+			markColor(cell.TextObject[i].FillColor)
+			markColor((*FillColor)(cell.TextObject[i].StrokeColor))
+		}
+		for i := range cell.PathObject {
+			markColor(cell.PathObject[i].FillColor)
+			markColor((*FillColor)(cell.PathObject[i].StrokeColor))
+		}
+		for i := range cell.PageBlock {
+			markPageBlock(&cell.PageBlock[i])
+		}
+	}
+	markPageBlock = func(block *PageBlock) {
+		markObjects(block.Objects)
+		for i := range block.ImageObject {
+			markImage(block.ImageObject[i])
+		}
+		for i := range block.TextObject {
+			markColor(block.TextObject[i].FillColor)
+			markColor((*FillColor)(block.TextObject[i].StrokeColor))
+		}
+		for i := range block.PathObject {
+			markColor(block.PathObject[i].FillColor)
+			markColor((*FillColor)(block.PathObject[i].StrokeColor))
+		}
+		for i := range block.PageBlock {
+			markPageBlock(&block.PageBlock[i])
+		}
+	}
+	markObjects = func(objects []GraphicObject) {
+		for i := range objects {
+			switch objects[i].Type {
+			case "ImageObject":
+				markImage(*objects[i].ImageObject)
+			case "TextObject", "Text":
+				markColor(objects[i].TextObject.FillColor)
+				markColor((*FillColor)(objects[i].TextObject.StrokeColor))
+			case "PathObject", "Path":
+				markColor(objects[i].PathObject.FillColor)
+				markColor((*FillColor)(objects[i].PathObject.StrokeColor))
+			}
+		}
+	}
+	markXML := func(data []byte) {
+		if !bytes.Contains(data, []byte("ImageMask")) {
+			return
+		}
+		if fastMasks, ok := scanImageMasksFast(data); ok {
+			for _, id := range fastMasks {
+				masked[id] = true
+			}
+			return
+		}
+		decoder := xml.NewDecoder(bytes.NewReader(data))
+		for {
+			tok, err := decoder.Token()
+			if err != nil {
+				return
+			}
+			start, ok := tok.(xml.StartElement)
+			if !ok || start.Name.Local != "ImageObject" {
+				continue
+			}
+			var resourceID, substitution string
+			hasMask := false
+			for _, attr := range start.Attr {
+				switch attr.Name.Local {
+				case "ResourceID":
+					resourceID = editorResourceID(attr.Value)
+				case "Substitution":
+					substitution = editorResourceID(attr.Value)
+				case "ImageMask":
+					if id := editorResourceID(attr.Value); id != "" {
+						masked[id] = true
+						hasMask = true
+					}
+				}
+			}
+			if hasMask {
+				if resourceID != "" {
+					masked[resourceID] = true
+				}
+				if substitution != "" {
+					masked[substitution] = true
+				}
+			}
+		}
+	}
+	for i := range e.pages {
+		for j := range e.pages[i].Content.Layer {
+			layer := &e.pages[i].Content.Layer[j]
+			markObjects(layer.Objects)
+			for k := range layer.ImageObject {
+				markImage(layer.ImageObject[k])
+			}
+			for k := range layer.TextObject {
+				markColor(layer.TextObject[k].FillColor)
+				markColor((*FillColor)(layer.TextObject[k].StrokeColor))
+			}
+			for k := range layer.PathObject {
+				markColor(layer.PathObject[k].FillColor)
+				markColor((*FillColor)(layer.PathObject[k].StrokeColor))
+			}
+			for k := range layer.PageBlock {
+				markPageBlock(&layer.PageBlock[k])
+			}
+		}
+	}
+	for i := range e.resources {
+		if strings.HasSuffix(strings.ToLower(e.resources[i].name), ".xml") && len(e.resources[i].data) > 0 {
+			markXML(e.resources[i].data)
+		}
+	}
+	if e.source != nil && e.source.reader != nil {
+		for name, data := range e.source.reader.files {
+			if strings.HasSuffix(strings.ToLower(name), ".xml") && len(data) > 0 {
+				markXML(data)
+			}
+		}
+	}
+	allowed := make(map[string]bool, len(e.resources))
+	for i := range e.resources {
+		res := e.resources[i]
+		if res.image == nil || res.name == "" {
+			continue
+		}
+		if masked[editorResourceID(res.image.ID)] {
+			continue
+		}
+		allowed[cleanPackagePath(res.name)] = true
+	}
+	return allowed
+}
+
+// writeStreamingCompressed 按页流式编码直写ZIP并仅对非页面资源执行压缩去重，避免万页XML驻留内存
+// 入参: ctx 取消Context, archive 目标ZIP写出器, output 字节计数包装器, fonts 字体子集表, progress 进度回调
+// 返回: int64 已写入字节数, error 编码或写入错误
+func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writer, output *ofdCountingWriter, fonts map[string][]byte, progress editorProgress) (int64, error) {
+	parts := make(map[string][]byte)
+	err := e.writePartsWithOptions(ctx, func(name string, data []byte, _ bool) error {
+		if subset, ok := fonts[name]; ok {
+			data = subset
+		}
+		parts[name] = data
+		return nil
+	}, progress, true, true, nil)
+	if err != nil {
+		return 0, err
+	}
+	generated := make(map[string]editorGeneratedReferences, len(e.pages))
+	defer func() {
+		cleanupStagedFiles(generated)
+		if e.output != nil && e.output.scan != nil {
+			e.output.scan.cleanupStagedFiles()
+		}
+	}()
+	type pooledPageSubmission struct {
+		seq int
+		buf *bytes.Buffer
+	}
+	var inFlight []pooledPageSubmission
+	releaseAllInFlight := func() {
+		for i := range inFlight {
+			releaseWriteNewPageBuf(inFlight[i].buf)
+			inFlight[i].buf = nil
+		}
+		inFlight = inFlight[:0]
+	}
+	defer releaseAllInFlight()
+	progressCtx := progress.withContext(ctx)
+	pipeline := newZipParallelWriter(e, archive, ctx)
+	defer pipeline.close()
+	if len(e.pages) >= ofdParallelPageMinCount && conversionWorkers(ctx) > 1 {
+		dir := e.packageDirectory()
+		names := make([]string, len(e.pages))
+		for i, page := range e.pages {
+			names[i] = packagePagePath(dir, page.ID)
+		}
+		if err := e.encodePagesParallel(ctx, e.pages, names, true, true, nil, progressCtx, func(_ int, name string, staged *editorStagedPage, scan *editorReferenceScan) error {
+			defer staged.cleanup()
+			if scan != nil && scan.safe && scan.seen && len(scan.stack) == 0 {
+				if err := e.writeStagedPage(archive, zip.FileHeader{Name: name}, staged); err != nil {
+					return err
+				}
+				parts[name] = nil
+				generated[name] = editorGeneratedReferences{refs: scan.refs}
+				return nil
+			}
+			input := imageInput{ReadCloser: staged.open(), ctx: ctx}
+			raw, readErr := io.ReadAll(input)
+			_ = input.Close()
+			if readErr != nil {
+				return readErr
+			}
+			parts[name] = raw
+			return nil
+		}); err != nil {
+			return output.count, err
+		}
+	} else {
+		submitted := 0
+		reclaimCompleted := func() {
+			if pipeline == nil || len(inFlight) == 0 {
+				return
+			}
+			completed := submitted - pipeline.count
+			reclaimed := 0
+			for reclaimed < len(inFlight) && inFlight[reclaimed].seq <= completed {
+				releaseWriteNewPageBuf(inFlight[reclaimed].buf)
+				inFlight[reclaimed].buf = nil
+				reclaimed++
+			}
+			if reclaimed > 0 {
+				copy(inFlight, inFlight[reclaimed:])
+				clear(inFlight[len(inFlight)-reclaimed:])
+				inFlight = inFlight[:len(inFlight)-reclaimed]
+			}
+		}
+		for i, page := range e.pages {
+			if err := progressCtx.report("pages", i, len(e.pages)); err != nil {
+				return output.count, err
+			}
+			reclaimCompleted()
+			name := packagePagePath(e.packageDirectory(), page.ID)
+			pageBuf := acquireWriteNewPageBuf()
+			scan := &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, name: name, safe: true}
+			x := acquireOFDXML(pageBuf, true)
+			x.ctx = ctx
+			x.references = scan
+			x.glyphRemaps = e.writeGlyphRemaps
+			x.page(page)
+			err = x.finish()
+			releaseOFDXML(x)
+			if err != nil {
+				releaseWriteNewPageBuf(pageBuf)
+				return output.count, err
+			}
+			data := pageBuf.Bytes()
+			if len(e.removedPages) != 0 && bytes.Contains(data, []byte("PageID")) {
+				pruned, pruneErr := pruneCreatedPageReferences(ctx, data, e.removedPages)
+				if pruneErr != nil {
+					releaseWriteNewPageBuf(pageBuf)
+					return output.count, pruneErr
+				}
+				if !bytes.Equal(pruned, data) {
+					releaseWriteNewPageBuf(pageBuf)
+					pageBuf = nil
+					data = pruned
+					rescan := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
+					_, safe := rescan.scanContext(ctx, bytes.NewReader(data), name)
+					scan.refs, scan.safe, scan.seen, scan.stack = rescan, safe, safe, nil
+				}
+			}
+			if scan.safe && scan.seen && len(scan.stack) == 0 {
+				method := uint16(zip.Deflate)
+				if e.output != nil && e.output.storeOnly {
+					method = zip.Store
+				}
+				header := zip.FileHeader{Name: name, Method: method}
+				if pipeline != nil {
+					if err := pipeline.submitEntry(header, data); err != nil {
+						releaseWriteNewPageBuf(pageBuf)
+						return output.count, err
+					}
+					if pipeline.syncDirect {
+						releaseWriteNewPageBuf(pageBuf)
+					} else {
+						submitted++
+						if pageBuf != nil {
+							inFlight = append(inFlight, pooledPageSubmission{seq: submitted, buf: pageBuf})
+						}
+					}
+					reclaimCompleted()
+				} else {
+					if err := e.writeOutputEntry(archive, header, data); err != nil {
+						releaseWriteNewPageBuf(pageBuf)
+						return output.count, err
+					}
+					releaseWriteNewPageBuf(pageBuf)
+				}
+				parts[name] = nil
+				generated[name] = editorGeneratedReferences{refs: scan.refs}
+			} else {
+				if pageBuf != nil {
+					parts[name] = bytes.Clone(data)
+					releaseWriteNewPageBuf(pageBuf)
+				} else {
+					parts[name] = data
+				}
+			}
+		}
+	}
+	if err := progressCtx.report("pages", len(e.pages), len(e.pages)); err != nil {
+		return output.count, err
+	}
+	removed := make(map[string]bool)
+	if e.output != nil && !e.output.protected {
+		unused, err := e.compactResourceReferences(parts, nil, editorProgress(e.OnWriteProgress), generated, nil)
+		if err != nil {
+			return output.count, err
+		}
+		maps.Copy(removed, unused)
+	}
+	if err := e.compressResourceReferences(parts, nil, removed, generated); err != nil {
+		return output.count, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(parts)) {
+		if removed[cleanPackagePath(name)] {
+			continue
+		}
+		if parts[name] == nil {
+			if staged := generated[name].staged; staged != nil {
+				header := zip.FileHeader{Name: name}
+				if pipeline != nil {
+					if err := pipeline.submitStaged(header, staged); err != nil {
+						return output.count, err
+					}
+				} else if err := e.writeStagedPage(archive, header, staged); err != nil {
+					return output.count, err
+				}
+			}
+			continue
+		}
+		header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}
+		if pipeline != nil {
+			if err := pipeline.submitEntry(header, parts[name]); err != nil {
+				return output.count, err
+			}
+		} else if err := e.writeOutputEntry(archive, header, parts[name]); err != nil {
+			return output.count, err
+		}
+	}
+	if pipeline != nil {
+		if err := pipeline.flush(); err != nil {
+			return output.count, err
+		}
+		pipeline.close()
+	}
+	err = archive.Close()
+	return output.count, err
+}
+
+// subsetFontsWithTemplates 在裁剪新增字体时纳入托管模板页用字，避免模板字符被裁除
+// 入参: progress 写出进度回调
+// 返回: map[string][]byte 字体子集表, error 扫描或裁剪错误
+func (e *Editor) subsetFontsWithTemplates(progress editorProgress) (map[string][]byte, error) {
+	_, templateFiles := e.usedOwnedTemplates()
+	if len(templateFiles) == 0 {
+		return e.subsetFonts(progress)
+	}
+	subsetEditor := *e
+	subsetEditor.pages = slices.Clone(e.pages)
+	for _, resource := range e.resources {
+		if !templateFiles[resource.name] {
+			continue
+		}
+		var tplPage PageContent
+		if err := xml.Unmarshal(resource.data, &tplPage); err != nil {
+			return nil, err
+		}
+		subsetEditor.pages = append(subsetEditor.pages, tplPage)
+	}
+	result, err := subsetEditor.subsetNewFonts(progress)
+	if err != nil {
+		return nil, err
+	}
+	ctx := context.Background()
+	if e.output != nil {
+		ctx = e.output.ctx
+	}
+	source, err := e.subsetSnapshotFonts(ctx, progress.withContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return source, nil
+	}
+	maps.Copy(result, source)
+	return result, nil
+}
+
+// addOwnedTemplatePage 将本库生成的对象注册为标准OFD模板页，同时兼容纯内存与源文档模式
+// 入参: ctx 取消Context, area 模板页面区域, objects 模板图元对象, zOrder 模板层次, title 可选模板名称
+// 返回: string 模板标识, error 校验、编码或取消错误
+func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, objects []GraphicObject, zOrder, title string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := e.prepareSourceIDsContext(ctx); err != nil {
+		return "", err
+	}
+	savedMaxID := e.maxID
+	committed := false
+	defer func() {
+		if !committed {
+			e.maxID = savedMaxID
+		}
+	}()
+	zOrder = editorTemplateOrder(zOrder)
+	validation := &editorValidation{Editor: e}
+	prepared := make([]GraphicObject, len(objects))
+	for i, object := range objects {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		objID, err := e.nextID()
+		if err != nil {
+			return "", err
+		}
+		item, err := validation.prepareObject(objID, object)
+		if err != nil {
+			return "", err
+		}
+		prepared[i] = item
+	}
+	tplID, err := e.nextID()
+	if err != nil {
+		return "", err
+	}
+	layerID, err := e.nextID()
+	if err != nil {
+		return "", err
+	}
+	tplPage := PageContent{
+		Area:    area,
+		Content: Content{Layer: []Layer{{ID: layerID, Type: "Body", Objects: prepared}}},
+	}
+	loc := e.packageName("Templates/Template_" + tplID + "/Content.xml")
+	scan := &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, objects: make(map[string]bool), name: loc, safe: true}
+	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
+		x.references = scan
+		x.page(tplPage)
+	})
+	if err != nil {
+		return "", err
+	}
+	var refs []string
+	var usage *editorVectorUsage
+	if scan.safe && scan.seen && len(scan.stack) == 0 {
+		refs = slices.Sorted(maps.Keys(scan.objects))
+		usage = scan.vectorUsage(data)
+	} else {
+		refs, err = editorResourceReferences(data)
+		if err != nil {
+			return "", err
+		}
+	}
+	tag := editorOwnedTemplatePrefix + tplID + "|" + zOrder + "|" + title
+	resource := editorResource{
+		name:       loc,
+		data:       data,
+		drawSource: tag,
+		references: refs,
+		usage:      usage,
+	}
+	if e.source != nil {
+		baseSource := e.source
+		baseReader := baseSource.reader
+		docData, err := baseReader.readFileViewContext(ctx, baseReader.documentRoot)
+		if err != nil {
+			return "", err
+		}
+		root, err := parseEditorXMLContext(ctx, docData)
+		if err != nil {
+			return "", err
+		}
+		common := root.child("CommonData")
+		if common == nil {
+			return "", fmt.Errorf("document has no CommonData")
+		}
+		attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: tplID}, {Name: xml.Name{Local: "BaseLoc"}, Value: "/" + loc}, {Name: xml.Name{Local: "ZOrder"}, Value: zOrder}}
+		attrs.add("Name", title)
+		fragment, err := common.containerXML("TemplatePage", attrs, nil)
+		if err != nil {
+			return "", err
+		}
+		var patched []byte
+		if common.open == common.end {
+			patched = editorAppendStructure(docData, common, fragment)
+		} else {
+			at := common.close
+			if node := common.child("DefaultCS"); node != nil {
+				at = node.start
+			}
+			patched = editorPatchXML(docData, []editorXMLPatch{{at, at, fragment}})
+		}
+		docPath := baseReader.resolvePackagePath(baseReader.documentRoot)
+		nextReader := *baseReader
+		nextReader.encHold = nil
+		nextReader.files = maps.Clone(baseReader.files)
+		if nextReader.files == nil {
+			nextReader.files = make(map[string][]byte, 2)
+		}
+		nextReader.deleted = maps.Clone(baseReader.deleted)
+		nextReader.fileNames = nil
+		nextReader.files[loc] = data
+		delete(nextReader.deleted, loc)
+		nextReader.files[docPath] = patched
+		delete(nextReader.deleted, docPath)
+		nextDoc := *baseSource.document
+		nextDoc.CommonData.TemplatePage = append(slices.Clone(baseSource.document.CommonData.TemplatePage), TemplatePage{ID: tplID, Name: title, BaseLoc: "/" + loc, ZOrder: zOrder})
+		nextReader.doc = &nextDoc
+		nextSource := *baseSource
+		nextSource.reader = &nextReader
+		nextSource.document = &nextDoc
+		nextSource.appendOnlyFiles = maps.Clone(baseSource.appendOnlyFiles)
+		nextSource.recordAppendOnlyFiles(map[string][]byte{loc: data, docPath: patched})
+		e.resources = append(e.resources, resource)
+		e.source = &nextSource
+		if e.ownedReader == baseReader {
+			e.ownedReader = &nextReader
+			e.ownedOwner = e
+			e.ownedTx = e.transactionChanges
+		}
+		committed = true
+		return tplID, nil
+	}
+	e.resources = append(e.resources, resource)
+	committed = true
+	return tplID, nil
+}
+
+// usedOwnedTemplates 返回当前文档页面实际引用的托管模板页定义与文件路径集合
+// 返回: []TemplatePage 模板定义清单, map[string]bool 模板文件路径集合
+func (e *Editor) usedOwnedTemplates() ([]TemplatePage, map[string]bool) {
+	usedIDs := make(map[string]bool)
+	for _, page := range e.pages {
+		for _, tpl := range page.Template {
+			if id := editorResourceID(tpl.TemplateID); id != "" {
+				usedIDs[id] = true
+			}
+		}
+	}
+	if len(usedIDs) == 0 {
+		return nil, nil
+	}
+	var list []TemplatePage
+	files := make(map[string]bool)
+	for _, resource := range e.resources {
+		tpl, ok := parseOwnedTemplateResource(resource)
+		if !ok || !usedIDs[editorResourceID(tpl.ID)] {
+			continue
+		}
+		list = append(list, tpl)
+		files[resource.name] = true
+	}
+	return list, files
+}
+
+// Begin 创建本地文件写入事务
+// 入参: ctx 取消Context
+// 返回: WriteTransaction 写入事务, error 文件状态错误
+func (o *fileOutput) Begin(ctx context.Context) (WriteTransaction, error) {
+	return o.target.Begin(ctx)
+}
+
+// ReadAt 在读锁保护下从临时文件随机读取指定字节区间
+// 入参: data 目标缓冲, offset 数据偏移, limit 读取长度上限
+// 返回: int 读取字节数, error 读取或关闭错误
+func (h *snapshotTempHandle) ReadAt(data []byte, offset, limit int64) (int, error) {
+	if h == nil || h.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.file == nil {
+		return 0, os.ErrClosed
+	}
+	n, err := h.file.ReadAt(data[:limit], offset)
+	if n > 0 && h.block != nil {
+		xorSnapshotCTR(h.block, h.nonce, offset, data[:n], data[:n])
+	}
+	if err == nil && n < len(data) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+// Close 原子关闭并删除底层快照临时文件同时清零临时密钥，重复调用安全
+// 返回: error 关闭或删除错误
+func (h *snapshotTempHandle) Close() error {
+	if h == nil || !h.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	h.mu.Lock()
+	file, name := h.file, h.name
+	h.file, h.name = nil, ""
+	clear(h.key)
+	h.key = nil
+	clear(h.nonce[:])
+	h.block = nil
+	h.mu.Unlock()
+	if file == nil {
+		return nil
+	}
+	err := file.Close()
+	if name != "" {
+		if rmErr := os.Remove(name); err == nil && !errors.Is(rmErr, os.ErrNotExist) {
+			err = rmErr
+		}
+	}
+	return err
+}
+
+// ReadAt 从底层快照缓冲随机读取字节
+// 入参: data 目标缓冲, offset 数据偏移
+// 返回: int 读取字节数, error 偏移或结束错误
+func (r *snapshotReaderAt) ReadAt(data []byte, offset int64) (int, error) {
+	return r.buf.ReadAt(data, offset)
+}
+
+// Write 追加快照数据，超出内存阈值时自动迁移至临时文件并在敏感模式下以一次性密钥加密落盘
+// 入参: data 待写数据
+// 返回: int 写入字节数, error 写入错误
+func (b *editorSnapshotBuffer) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	limit := b.spillLimit
+	if limit < 0 {
+		limit = 0
+	} else if limit == 0 {
+		limit = editorSnapshotArchiveLimit
+	}
+	if b.temp == nil && b.err == nil && b.size+int64(len(data)) > limit {
+		var key []byte
+		var nonce [8]byte
+		var block cipher.Block
+		var initErr error
+		if b.encryptSpill {
+			key = make([]byte, sm4.BlockSize)
+			if _, err := rand.Read(key); err != nil {
+				initErr = err
+			} else if _, err := rand.Read(nonce[:]); err != nil {
+				initErr = err
+			} else if block, err = sm4.NewCipher(key); err != nil {
+				initErr = err
+			}
+		}
+		if initErr != nil {
+			clear(key)
+			clear(nonce[:])
+			b.err = initErr
+		} else {
+			temp, err := os.CreateTemp("", "ofdgo-snapshot-*.tmp")
+			if err != nil {
+				clear(key)
+				clear(nonce[:])
+				b.err = err
+			} else {
+				written := int64(0)
+				var spillErr error
+				for i, chunk := range b.chunks {
+					valid := len(chunk)
+					if i == len(b.chunks)-1 {
+						if rem := int(b.size % editorSnapshotChunkSize); rem != 0 {
+							valid = rem
+						}
+					}
+					if _, wErr := writeSnapshotFile(temp, block, nonce, written, chunk[:valid]); wErr != nil {
+						spillErr = wErr
+						break
+					}
+					written += int64(valid)
+				}
+				if spillErr == nil && written == b.size {
+					for _, chunk := range b.chunks {
+						clear(chunk)
+					}
+					b.temp = &snapshotTempHandle{file: temp, name: temp.Name(), key: key, nonce: nonce, block: block}
+					b.chunks = nil
+				} else {
+					if spillErr == nil {
+						spillErr = io.ErrShortWrite
+					}
+					clear(key)
+					clear(nonce[:])
+					b.err = spillErr
+					name := temp.Name()
+					_ = temp.Close()
+					_ = os.Remove(name)
+				}
+			}
+		}
+	}
+	if b.temp != nil {
+		b.temp.mu.RLock()
+		file, block, nonce := b.temp.file, b.temp.block, b.temp.nonce
+		if file == nil {
+			b.temp.mu.RUnlock()
+			return 0, os.ErrClosed
+		}
+		n, err := writeSnapshotFile(file, block, nonce, b.size, data)
+		b.temp.mu.RUnlock()
+		b.size += int64(n)
+		return n, err
+	}
+	size := len(data)
+	for len(data) > 0 {
+		offset := int(b.size % editorSnapshotChunkSize)
+		if offset == 0 {
+			b.chunks = append(b.chunks, make([]byte, editorSnapshotChunkSize))
+		}
+		n := copy(b.chunks[len(b.chunks)-1][offset:], data)
+		b.size += int64(n)
+		data = data[n:]
+	}
+	return size, nil
+}
+
+// ReadAt 跨块或从溢出临时文件读取快照，支持并发随机读取
+// 入参: data 目标缓冲, offset 数据偏移
+// 返回: int 读取字节数, error 偏移或结束错误
+func (b *editorSnapshotBuffer) ReadAt(data []byte, offset int64) (int, error) {
+	if offset < 0 {
+		return 0, fmt.Errorf("negative snapshot offset")
+	}
+	if b.temp != nil {
+		if offset >= b.size {
+			return 0, io.EOF
+		}
+		limit := min(int64(len(data)), b.size-offset)
+		return b.temp.ReadAt(data, offset, limit)
+	}
+	read := 0
+	for len(data) > 0 {
+		if offset >= b.size {
+			return read, io.EOF
+		}
+		block := b.chunks[offset/editorSnapshotChunkSize]
+		start := int(offset % editorSnapshotChunkSize)
+		size := min(int64(len(block)-start), b.size-offset, int64(len(data)))
+		n := copy(data, block[start:start+int(size)])
+		read += n
+		offset += int64(n)
+		data = data[n:]
+	}
+	return read, nil
+}
+
+// Close 释放内存分块并原子关闭删除溢出的临时文件
+// 返回: error 关闭或删除错误
+func (b *editorSnapshotBuffer) Close() error {
+	for _, chunk := range b.chunks {
+		clear(chunk)
+	}
+	b.chunks = nil
+	if b.temp == nil {
+		return nil
+	}
+	return b.temp.Close()
+}
+
+// report 回报进度并原样传递调用方停止原因
+// 入参: stage 阶段, completed 已处理项, total 总项数
+// 返回: error 调用方停止原因
+func (progress editorProgress) report(stage string, completed, total int) error {
+	if progress != nil {
+		return progress(stage, completed, total)
+	}
+	return nil
+}
+
+// withContext 在进度回调前后检查取消，保留回调的原始错误
+// 入参: ctx 取消Context
+// 返回: editorProgress 可取消的进度回调
+func (progress editorProgress) withContext(ctx context.Context) editorProgress {
+	return func(stage string, completed, total int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := progress.report(stage, completed, total); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+}
+
+// Write 写入并累计字节数
+// 入参: data 数据
+// 返回: int 字节数, error 错误信息
+func (w *ofdCountingWriter) Write(data []byte) (int, error) {
+	n, err := w.writer.Write(data)
+	w.count += int64(n)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+// page 按标准顺序写出页面定义、图层、对象及动作
+// 入参: page 页面内容
+func (x *ofdXML) page(page PageContent) {
+	x.root("Page", nil)
+	x.pageHeader(page)
+	if len(page.Content.Layer) > 0 {
+		x.start("Content", nil)
+		for _, layer := range page.Content.Layer {
+			if x.err != nil {
+				return
+			}
+			x.layer(layer)
+		}
+		x.end("Content")
+	}
+	x.actions(page.Actions)
+	x.end("Page")
+}
+
+// pageHeader 写出模板、页资源及页面区域
+// 入参: page 页面内容
+func (x *ofdXML) pageHeader(page PageContent) {
+	for _, template := range page.Template {
+		attrs := ofdAttrs{{Name: xml.Name{Local: "TemplateID"}, Value: template.TemplateID}}
+		attrs.add("ZOrder", template.ZOrder)
+		x.start("Template", attrs)
+		x.end("Template")
+	}
+	for _, resource := range page.PageRes {
+		x.text("PageRes", resource)
+	}
+	if page.Area != (PageArea{}) && page.Area.PhysicalBox != "" {
+		x.pageArea("Area", page.Area)
+	}
+}
+
+// pageArea 写出物理、显示、版心及出血区域，省略未定义的可选区域
+// 入参: name 区域容器名称, area 页面区域
+func (x *ofdXML) pageArea(name string, area PageArea) {
+	x.start(name, nil)
+	x.text("PhysicalBox", area.PhysicalBox)
+	for _, field := range [][2]string{{"ApplicationBox", area.ApplicationBox}, {"ContentBox", area.ContentBox}, {"BleedBox", area.BleedBox}} {
+		if field[1] != "" {
+			x.text(field[0], field[1])
+		}
+	}
+	x.end(name)
+}
+
+// layer 写出新建图层及其对象，恢复嵌套PageBlock结构与ID
+// 入参: layer 图层对象
+func (x *ofdXML) layer(layer Layer) {
+	var attrs ofdAttrs
+	attrs.add("ID", layer.ID)
+	attrs.add("Type", layer.Type)
+	attrs.add("DrawParam", layer.DrawParam)
+	x.start("Layer", attrs)
+	x.graphicObjects(layer.Objects, layer.PageBlock)
+	x.end("Layer")
+}
+
+// graphicObjects 按嵌套PageBlock路径栈写出图形对象序列并保留空页块
+// 入参: objects 图形对象序列, blocks 页块列表
+func (x *ofdXML) graphicObjects(objects []GraphicObject, blocks []PageBlock) {
+	if len(objects) == 0 {
+		for _, block := range blocks {
+			if x.err != nil {
+				return
+			}
+			x.pageBlock(block)
+		}
+		return
+	}
+	var open []string
+	var emitted map[string]bool
+	trackEmitted := len(blocks) > 0
+	for _, object := range objects {
+		if x.err != nil {
+			return
+		}
+		target := object.pageBlocks
+		common := 0
+		for common < len(open) && common < len(target) && open[common] == target[common] {
+			common++
+		}
+		for i := len(open) - 1; i >= common; i-- {
+			x.end("PageBlock")
+		}
+		for i := common; i < len(target); i++ {
+			var attrs ofdAttrs
+			attrs.add("ID", target[i])
+			x.start("PageBlock", attrs)
+			if trackEmitted {
+				if emitted == nil {
+					emitted = make(map[string]bool, len(blocks))
+				}
+				emitted[target[i]] = true
+			}
+		}
+		open = target
+		x.object(object, false)
+	}
+	for range open {
+		x.end("PageBlock")
+	}
+	if trackEmitted {
+		x.emitEmptyPageBlocks(blocks, emitted)
+	}
+}
+
+// pageBlock 递归写出结构化PageBlock节点及其内部对象
+// 入参: block 页块对象
+func (x *ofdXML) pageBlock(block PageBlock) {
+	var attrs ofdAttrs
+	attrs.add("ID", block.ID)
+	x.start("PageBlock", attrs)
+	if len(block.Objects) != 0 {
+		trimmed := make([]GraphicObject, len(block.Objects))
+		for i, object := range block.Objects {
+			if len(object.pageBlocks) > 0 && object.pageBlocks[0] == block.ID {
+				object.pageBlocks = object.pageBlocks[1:]
+			}
+			trimmed[i] = object
+		}
+		x.graphicObjects(trimmed, block.PageBlock)
+	} else {
+		for i := range block.TextObject {
+			x.object(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i]}, false)
+		}
+		for i := range block.PathObject {
+			x.object(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i]}, false)
+		}
+		for i := range block.ImageObject {
+			x.object(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i]}, false)
+		}
+		for i := range block.CompositeObject {
+			x.object(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i]}, false)
+		}
+		for _, child := range block.PageBlock {
+			x.pageBlock(child)
+		}
+	}
+	x.end("PageBlock")
+}
+
+// emitEmptyPageBlocks 补写未在扁平对象序列中出现的空PageBlock节点
+// 入参: blocks 页块列表, emitted 已输出页块集合
+func (x *ofdXML) emitEmptyPageBlocks(blocks []PageBlock, emitted map[string]bool) {
+	for _, block := range blocks {
+		if x.err != nil {
+			return
+		}
+		if len(block.Objects) == 0 && len(block.TextObject) == 0 && len(block.PathObject) == 0 && len(block.ImageObject) == 0 && len(block.CompositeObject) == 0 {
+			if !emitted[block.ID] {
+				var attrs ofdAttrs
+				attrs.add("ID", block.ID)
+				x.start("PageBlock", attrs)
+				x.emitEmptyPageBlocks(block.PageBlock, emitted)
+				x.end("PageBlock")
+			}
+			continue
+		}
+		x.emitEmptyPageBlocks(block.PageBlock, emitted)
+	}
+}
+
+// resources 写出文档资源索引
+// 入参: fonts 字体资源, images 图片资源, spaces 颜色空间
+func (x *ofdXML) resources(fonts, images []editorResource, spaces []ColorSpace) {
+	x.root("Res", ofdAttrs{{Name: xml.Name{Local: "BaseLoc"}, Value: "Res"}})
+	if len(spaces) != 0 {
+		x.start("ColorSpaces", nil)
+		for _, space := range spaces {
+			if x.err != nil {
+				return
+			}
+			bits := space.BitsPerComponent
+			if bits <= 0 {
+				bits = 8
+			}
+			attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: space.ID}, {Name: xml.Name{Local: "Type"}, Value: space.Type}, {Name: xml.Name{Local: "BitsPerComponent"}, Value: strconv.Itoa(bits)}}
+			attrs.add("Profile", space.Profile)
+			x.start("ColorSpace", attrs)
+			if len(space.Palette) != 0 {
+				x.start("Palette", nil)
+				for _, entry := range space.Palette {
+					x.text("CV", entry)
+				}
+				x.end("Palette")
+			}
+			x.end("ColorSpace")
+		}
+		x.end("ColorSpaces")
+	}
+	if len(fonts) != 0 {
+		x.start("Fonts", nil)
+		for _, resource := range fonts {
+			if x.err != nil {
+				return
+			}
+			font := resource.font
+			var attrs ofdAttrs
+			attrs.add("ID", font.ID)
+			attrs.add("FontName", font.FontName)
+			attrs.add("FamilyName", font.FamilyName)
+			attrs.add("Charset", font.Charset)
+			if font.Bold {
+				attrs.add("Bold", "true")
+			}
+			if font.Italic {
+				attrs.add("Italic", "true")
+			}
+			if font.Serif {
+				attrs.add("Serif", "true")
+			}
+			if font.FixedWidth {
+				attrs.add("FixedWidth", "true")
+			}
+			x.start("Font", attrs)
+			if font.FontFile != "" {
+				x.text("FontFile", font.FontFile)
+			}
+			x.end("Font")
+		}
+		x.end("Fonts")
+	}
+	if len(images) != 0 {
+		x.start("MultiMedias", nil)
+		for _, resource := range images {
+			if x.err != nil {
+				return
+			}
+			image := resource.image
+			var attrs ofdAttrs
+			attrs.add("ID", image.ID)
+			attrs.add("Type", image.Type)
+			attrs.add("Format", image.Format)
+			x.start("MultiMedia", attrs)
+			x.text("MediaFile", image.MediaFile)
+			x.end("MultiMedia")
+		}
+		x.end("MultiMedias")
+	}
+	x.end("Res")
+}
+
+// flushIfNeeded 当内部缓冲达到阈值时刷写到底层输出流
+func (x *ofdXML) flushIfNeeded() {
+	if !x.direct && x.err == nil && x.buf.Len() >= 16384 {
+		_, x.err = x.w.Write(x.buf.Bytes())
+		x.buf.Reset()
+	}
+}
+
 // writeEscapedTextCode 仅对首尾及连续空格转义为&#x20;，单个中间空格保持原字符
 // 入参: value 文本编码内容
 func (x *ofdXML) writeEscapedTextCode(value string) {
@@ -3233,7 +5800,7 @@ func (x *ofdXML) token(token xml.Token) {
 	}
 }
 
-// checkContext 保留首个编码或取消错误，高频调用每64步检查一次上下文以降低接口调度开销
+// checkContext 保留首个编码或取消错误，高频调用每64步检查一次Context以降低Interface调度开销
 // 返回: bool 是否可以继续编码
 func (x *ofdXML) checkContext() bool {
 	if x.err != nil {
@@ -3248,7 +5815,7 @@ func (x *ofdXML) checkContext() bool {
 	return x.err == nil
 }
 
-// checkContextNow 立即检查上下文是否取消
+// checkContextNow 立即检查Context是否取消
 // 返回: bool 是否可以继续编码
 func (x *ofdXML) checkContextNow() bool {
 	if x.err == nil && x.ctx != nil {
@@ -4409,1114 +6976,6 @@ func (a *ofdAttrs) alphaDefault(value *int) {
 	}
 }
 
-// copySnapshotArchive 复用条目未变的独立压缩包，取消或失败不发布缓存
-// 入参: ctx 取消Context, source 原压缩包
-// 返回: *zip.Reader 独立压缩包, error 复制错误
-func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*zip.Reader, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if cached := e.snapshotArchive; cached != nil && slices.Equal(cached.files, source.File) {
-		if cached.retained != nil {
-			if archive, ok := cached.retained.get(0); ok {
-				return archive, nil
-			}
-		}
-		if archive := cached.archive.Value(); archive != nil {
-			return archive, nil
-		}
-	}
-	limit := e.runtime.snapshotSpillLimit()
-	data := &editorSnapshotBuffer{spillLimit: limit, encryptSpill: e.encryption != nil}
-	cleanupData := true
-	defer func() {
-		if cleanupData {
-			_ = data.Close()
-		}
-	}()
-	var count int64
-	archive := zip.NewWriter(convertWriter{ctx: ctx, writer: data, count: &count})
-	configureArchive(archive, CompressionOptions{})
-	for _, file := range source.File {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if strings.HasSuffix(file.Name, "/") {
-			continue
-		}
-		if err := archive.Copy(file); err != nil {
-			return nil, err
-		}
-	}
-	if err := archive.Close(); err != nil {
-		return nil, err
-	}
-	reader, err := newSnapshotZipReader(data)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cleanupData = false
-	cached := &editorSnapshotArchive{files: slices.Clone(source.File), archive: weak.Make(reader)}
-	if limit > 0 && data.temp == nil && int64(len(data.chunks)) <= limit/editorSnapshotChunkSize {
-		cached.retained = newRenderCache[int, *zip.Reader](e.runtime, editorSnapshotArchiveLimit)
-		cached.retained.limit = int(min(limit, int64(int(^uint(0)>>1)-1)))
-		cached.retained.put(0, reader, len(data.chunks)*editorSnapshotChunkSize)
-	}
-	e.snapshotArchive = cached
-	return reader, nil
-}
-
-// saveOutput 使用输出事务提交文档并释放失败事务
-// 入参: ctx 取消Context, target 保存目标, options 输出配置
-// 返回: int64 输出字节数, error 保存错误
-func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOptions) (n int64, err error) {
-	if target == nil {
-		return 0, ErrSaveTarget
-	}
-	if _, err := normalizeDocumentFormat(options.Format); err != nil {
-		return 0, err
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	writer, err := target.Begin(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, writer.Abort())
-		}
-	}()
-	n, err = e.WriteToWithOptions(ctx, writer, options)
-	if err != nil {
-		return n, err
-	}
-	if err = ctx.Err(); err != nil {
-		return n, err
-	}
-	return n, writer.Commit()
-}
-
-// writePagesTo 按指定顺序将页面另存为独立OFD，不修改当前文档或撤销记录
-// 保留描述信息并生成新文档标识，迁移相关资源、目录、注释和签章外观，移除指向未选页面的跳转
-// 快照只准备所选页面，关联引用由页面导入流程统一筛选，沿用当前后端及字体来源
-// 签名凭据不代表另存文件验签有效；进度与取消复用OnWriteProgress，另含snapshot、ids和commit阶段
-// 入参: writer 输出流, indexes 从0开始的页面索引，不可重复或为空
-// 返回: int64 已写入字节数, error 错误信息
-func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
-	ctx := context.Background()
-	if e.output != nil {
-		ctx = e.output.ctx
-	}
-	if len(indexes) == 0 {
-		return 0, fmt.Errorf("no pages selected")
-	}
-	if err := e.validatePageIndexes(indexes); err != nil {
-		return 0, err
-	}
-	progress := editorProgress(e.OnWriteProgress).withContext(ctx)
-	if err := progress.report("snapshot", 0, 0); err != nil {
-		return 0, err
-	}
-	snapshot := *e
-	snapshot.pages = make([]PageContent, len(indexes))
-	if e.source != nil {
-		source := *e.source
-		source.pages = make(map[string]*editorSourcePage, len(indexes))
-		source.annotationPages = nil
-		for _, index := range indexes {
-			id := e.pages[index].ID
-			if page := e.source.pages[id]; page != nil {
-				source.pages[id] = page
-			}
-		}
-		snapshot.source = &source
-	}
-	positions := make([]int, len(indexes))
-	for i, index := range indexes {
-		snapshot.pages[i] = e.pages[index]
-		positions[i] = i
-	}
-	if err := snapshot.compressPatternPaints(); err != nil {
-		return 0, err
-	}
-	reader, _, err := snapshot.snapshotReader(ctx, progress)
-	if err != nil {
-		return 0, err
-	}
-	defer reader.Close()
-	selected := NewEditor()
-	selected.SetCompatibility(e.compatibility)
-	selected.SetRenderBackends(e.backends)
-	selected.SetFontDirs(e.fontDirs...)
-	selected.SetFontFS(e.fontFS...)
-	selected.encryption = e.encryption
-	selected.syncEncryptionHold()
-	defer selected.Close()
-	selected.optimizedImages = maps.Clone(e.optimizedImages)
-	id := selected.Info.DocID
-	selected.Info = cloneEditorData(e.Info)
-	selected.Info.DocID = id
-	selected.Info.Cover = ""
-	selected.OnWriteProgress = e.OnWriteProgress
-	if _, err := selected.ImportPagesContext(ctx, reader, positions, 0, PageImportOptions{Outlines: true, OnProgress: e.OnWriteProgress}); err != nil {
-		return 0, err
-	}
-	if e.Info.Cover != "" {
-		coverPath := cleanPackagePath(resolveResourcePath("OFD.xml", "", e.Info.Cover))
-		if validPackagePath(coverPath) {
-			if coverData, coverErr := reader.readFileViewContext(ctx, coverPath); coverErr == nil {
-				targetCover := packageAvailableName(selected.source.reader, selected.source.reader.files, selected.packageName(path.Join("Res", path.Base(coverPath))))
-				selected.source.reader.files[targetCover] = bytes.Clone(coverData)
-				selected.source.reader.ensureFileNames()[targetCover] = true
-				selected.Info.Cover = "/" + targetCover
-			}
-		}
-	}
-	if e.output != nil {
-		return selected.WriteToWithOptions(e.output.ctx, writer, WriteOptions{Compression: e.output.options})
-	}
-	return selected.WriteTo(writer)
-}
-
-// spillStagedBytes 将单页编码结果流式落盘至临时文件并释放堆内存，敏感模式下以一次性SM4-CTR密流落盘
-// 入参: raw 待落盘字节, method ZIP存储方式, size 未压缩字节数, checksum IEEE CRC32校验值, encrypt 是否加密落盘
-// 返回: *editorStagedPage 落盘句柄, error 创建或写入错误
-func spillStagedBytes(raw []byte, method uint16, size uint64, checksum uint32, encrypt bool) (*editorStagedPage, error) {
-	var key []byte
-	var nonce [8]byte
-	var block cipher.Block
-	if encrypt {
-		key = make([]byte, sm4.BlockSize)
-		if _, err := rand.Read(key); err != nil {
-			clear(key)
-			return nil, err
-		}
-		if _, err := rand.Read(nonce[:]); err != nil {
-			clear(key)
-			clear(nonce[:])
-			return nil, err
-		}
-		var err error
-		if block, err = sm4.NewCipher(key); err != nil {
-			clear(key)
-			clear(nonce[:])
-			return nil, err
-		}
-	}
-	f, err := os.CreateTemp("", "ofdgo-stage-*.tmp")
-	if err != nil {
-		clear(key)
-		clear(nonce[:])
-		return nil, err
-	}
-	filePath := f.Name()
-	var writeErr error
-	if block != nil {
-		_, writeErr = writeSnapshotFile(f, block, nonce, 0, raw)
-	} else {
-		_, writeErr = f.Write(raw)
-	}
-	closeErr := f.Close()
-	if writeErr != nil {
-		clear(key)
-		clear(nonce[:])
-		_ = os.Remove(filePath)
-		return nil, writeErr
-	}
-	if closeErr != nil {
-		clear(key)
-		clear(nonce[:])
-		_ = os.Remove(filePath)
-		return nil, closeErr
-	}
-	return &editorStagedPage{
-		filePath: filePath,
-		key:      key,
-		nonce:    nonce,
-		block:    block,
-		method:   method,
-		size:     size,
-		compSize: uint64(len(raw)),
-		checksum: checksum,
-	}, nil
-}
-
-// encodeParallelPage 在工作协程内完成单页XML编码、可选引用扫描、CRC32校验及Deflate压缩，超预算自动落盘
-// 入参: ctx 取消上下文, e 编辑器只读快照, page 页面内容, name 包内路径, withHeader 是否写XML头, needScan 是否同步引用扫描, boundGraphicIDs 是否采集图元编号, storeOnly 是否仅存储不压缩, deflater 复用压缩器, xmlBuf 复用XML缓冲, compBuf 复用压缩缓冲, inFlight 累计堆内存计数
-// 返回: *editorStagedPage 预压缩页句柄, *editorReferenceScan 引用扫描结果, error 编码或取消错误
-func encodeParallelPage(ctx context.Context, e *Editor, page PageContent, name string, withHeader, needScan, boundGraphicIDs, storeOnly bool, deflater resetFlateWriter, xmlBuf, compBuf *bytes.Buffer, inFlight *atomic.Int64) (*editorStagedPage, *editorReferenceScan, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	var scan *editorReferenceScan
-	if needScan {
-		scan = &editorReferenceScan{
-			refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)},
-			name: name,
-			safe: true,
-		}
-		if boundGraphicIDs {
-			scan.graphicIDs = make(map[string]bool)
-		}
-	}
-	checkRemoved := len(e.removedPages) != 0
-	var rawComp []byte
-	var size uint64
-	var checksum uint32
-	method := uint16(zip.Deflate)
-	if storeOnly || checkRemoved {
-		if xmlBuf.Cap() > editorStreamPageBufferLimit {
-			*xmlBuf = bytes.Buffer{}
-		} else {
-			xmlBuf.Reset()
-		}
-		x := acquireOFDXML(xmlBuf, withHeader)
-		x.ctx = ctx
-		x.references = scan
-		x.glyphRemaps = e.writeGlyphRemaps
-		x.page(page)
-		err := x.finish()
-		releaseOFDXML(x)
-		if err != nil {
-			return nil, nil, err
-		}
-		raw := xmlBuf.Bytes()
-		if checkRemoved && bytes.Contains(raw, []byte("PageID")) {
-			pruned, pruneErr := pruneCreatedPageReferences(ctx, raw, e.removedPages)
-			if pruneErr != nil {
-				return nil, nil, pruneErr
-			}
-			if !bytes.Equal(pruned, raw) {
-				raw = pruned
-				if scan != nil {
-					rescan := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
-					_, safe := rescan.scanContext(ctx, bytes.NewReader(raw), name)
-					scan.refs, scan.safe, scan.seen, scan.stack = rescan, safe, safe, nil
-				}
-			}
-		}
-		size = uint64(len(raw))
-		checksum = crc32.ChecksumIEEE(raw)
-		if storeOnly {
-			method = zip.Store
-			rawComp = raw
-		} else {
-			if compBuf.Cap() > editorStreamPageBufferLimit {
-				*compBuf = bytes.Buffer{}
-			} else {
-				compBuf.Reset()
-			}
-			deflater.Reset(compBuf)
-			if _, err := deflater.Write(raw); err != nil {
-				return nil, nil, err
-			}
-			if err := deflater.Close(); err != nil {
-				return nil, nil, err
-			}
-			rawComp = compBuf.Bytes()
-		}
-	} else {
-		if compBuf.Cap() > editorStreamPageBufferLimit {
-			*compBuf = bytes.Buffer{}
-		} else {
-			compBuf.Reset()
-		}
-		deflater.Reset(compBuf)
-		output := editorPageEncoding{writer: deflater}
-		x := acquireOFDXML(&output, withHeader)
-		x.ctx = ctx
-		x.references = scan
-		x.glyphRemaps = e.writeGlyphRemaps
-		x.page(page)
-		err := x.finish()
-		releaseOFDXML(x)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := deflater.Close(); err != nil {
-			return nil, nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		size = output.size
-		checksum = output.checksum
-		rawComp = compBuf.Bytes()
-	}
-	outLen := int64(len(rawComp))
-	if outLen >= editorStagedFileThreshold || inFlight.Load()+outLen > ofdParallelPageMemBudget {
-		staged, err := spillStagedBytes(rawComp, method, size, checksum, e.disallowPlaintextSpill())
-		if err != nil {
-			return nil, nil, err
-		}
-		return staged, scan, nil
-	}
-	copied := bytes.Clone(rawComp)
-	inFlight.Add(outLen)
-	return &editorStagedPage{
-		data:     copied,
-		method:   method,
-		size:     size,
-		compSize: uint64(outLen),
-		checksum: checksum,
-	}, scan, nil
-}
-
-// encodePagesParallel 在有界并发滑动窗口内并行执行页XML编码与Deflate压缩，并严格按确定页序交付主协程拼装
-// 入参: ctx 取消上下文, pages 待编码页面切片, names 对应包内路径切片, withHeader 是否写XML头, needScan 是否执行引用扫描, boundMask 可选页级图元编号采集掩码, progress 进度回调, onPage 确定页序消费回调
-// 返回: error 首个编码、写入或取消错误
-func (e *Editor) encodePagesParallel(ctx context.Context, pages []PageContent, names []string, withHeader, needScan bool, boundMask []bool, progress editorProgress, onPage func(index int, name string, staged *editorStagedPage, scan *editorReferenceScan) error) error {
-	total := len(pages)
-	if total == 0 {
-		return nil
-	}
-	workers := min(conversionWorkers(ctx), ofdParallelPageMaxWorkers)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > total {
-		workers = total
-	}
-	window := min(total, workers*2)
-	storeOnly := e.output != nil && e.output.storeOnly
-	optimize := e.output != nil && e.output.options.Mode != CompressionUnchanged
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan int, window)
-	slots := make([]chan ofdParallelPageResult, window)
-	for i := range slots {
-		slots[i] = make(chan ofdParallelPageResult, 1)
-	}
-	var inFlight atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			var deflater *gfxgo.FlateWriter
-			if !storeOnly {
-				level := 6
-				if optimize {
-					level = 9
-				}
-				deflater = gfxgo.AcquireFlateWriter(io.Discard, level)
-				defer gfxgo.ReleaseFlateWriter(deflater)
-			}
-			var xmlBuf, compBuf bytes.Buffer
-			for idx := range jobs {
-				bound := boundMask != nil && boundMask[idx]
-				staged, scan, err := encodeParallelPage(runCtx, e, pages[idx], names[idx], withHeader, needScan, bound, storeOnly, deflater, &xmlBuf, &compBuf, &inFlight)
-				slots[idx%window] <- ofdParallelPageResult{name: names[idx], staged: staged, scan: scan, err: err}
-			}
-		}()
-	}
-	submitted := 0
-	for submitted < window {
-		jobs <- submitted
-		submitted++
-	}
-	var firstErr error
-	for i := 0; i < submitted; i++ {
-		res := <-slots[i%window]
-		if firstErr == nil {
-			if progress != nil {
-				if err := progress.report("pages", i, total); err != nil {
-					firstErr = err
-					cancel()
-				}
-			}
-			if firstErr == nil {
-				if res.err != nil {
-					firstErr = res.err
-					cancel()
-				} else if err := onPage(i, res.name, res.staged, res.scan); err != nil {
-					firstErr = err
-					cancel()
-				}
-			}
-		}
-		if res.staged != nil {
-			if len(res.staged.data) > 0 {
-				inFlight.Add(-int64(len(res.staged.data)))
-			}
-			if firstErr != nil {
-				res.staged.cleanup()
-			}
-		}
-		if firstErr == nil && submitted < total {
-			jobs <- submitted
-			submitted++
-		}
-	}
-	close(jobs)
-	wg.Wait()
-	return firstErr
-}
-
-// writePlaintext 写出未加密包，供显式明文输出与加密封装共用
-// 入参: writer 输出流
-// 返回: int64 写入字节数, error 错误信息
-func (e *Editor) writePlaintext(writer io.Writer) (int64, error) {
-	ctx := context.Background()
-	if e.output != nil {
-		ctx = e.output.ctx
-	}
-	if err := e.validate(); err != nil {
-		return 0, err
-	}
-	progress := editorProgress(e.OnWriteProgress)
-	defer func() { e.writeGlyphRemaps = nil }()
-	fonts, err := e.subsetFontsWithTemplates(progress)
-	if err != nil {
-		return 0, err
-	}
-	if e.source != nil {
-		return e.writeSource(writer, fonts, progress)
-	}
-	if err := progress.report("write", 0, 0); err != nil {
-		return 0, err
-	}
-	output := &ofdCountingWriter{writer: writer}
-	buffered, bw := acquireBufferedOutput(output)
-	defer releaseBufferedOutput(bw)
-	archive := zip.NewWriter(buffered)
-	var compOpts CompressionOptions
-	if e.output != nil {
-		compOpts = e.output.options
-	}
-	configureArchive(archive, compOpts)
-	flushOutput := func(err error) (int64, error) {
-		if err == nil && bw != nil {
-			err = bw.Flush()
-		}
-		return output.count, err
-	}
-	if e.output != nil && e.output.options.Mode != CompressionUnchanged {
-		if len(e.origins) == 0 {
-			_, err := e.writeStreamingCompressed(ctx, archive, output, fonts, progress)
-			return flushOutput(err)
-		}
-		parts := make(map[string][]byte)
-		err := e.writeParts(ctx, func(name string, data []byte, _ bool) error {
-			if subset, ok := fonts[name]; ok {
-				data = subset
-			}
-			parts[name] = bytes.Clone(data)
-			return nil
-		}, progress)
-		if err != nil {
-			return 0, err
-		}
-		removed := make(map[string]bool)
-		if err := e.compressResourceParts(parts, nil, removed); err != nil {
-			return 0, err
-		}
-		partCount := 0
-		var partBytes uint64
-		for name, data := range parts {
-			if removed[cleanPackagePath(name)] {
-				continue
-			}
-			partCount++
-			partBytes += uint64(len(data))
-		}
-		pipeline := newZipParallelWriterWithHint(e, archive, ctx, true, partCount, partBytes, true)
-		defer pipeline.close()
-		for _, name := range slices.Sorted(maps.Keys(parts)) {
-			if removed[cleanPackagePath(name)] {
-				continue
-			}
-			header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}
-			if pipeline != nil {
-				if err := pipeline.submitEntry(header, parts[name]); err != nil {
-					return output.count, err
-				}
-			} else if err := e.writeOutputEntry(archive, header, parts[name]); err != nil {
-				return output.count, err
-			}
-		}
-		if pipeline != nil {
-			if err := pipeline.flush(); err != nil {
-				return output.count, err
-			}
-			pipeline.close()
-		}
-		err = archive.Close()
-		return flushOutput(err)
-	}
-	pipeline := newZipParallelWriterAll(e, archive, ctx)
-	defer pipeline.close()
-	var parallelPages func(context.Context, editorProgress) error
-	if len(e.origins) == 0 && len(e.pages) >= ofdParallelPageMinCount && conversionWorkers(ctx) > 1 {
-		parallelPages = func(pageCtx context.Context, pageProgress editorProgress) error {
-			if pipeline != nil {
-				if err := pipeline.flush(); err != nil {
-					return err
-				}
-			}
-			dir := e.packageDirectory()
-			names := make([]string, len(e.pages))
-			for i, page := range e.pages {
-				names[i] = packagePagePath(dir, page.ID)
-			}
-			if err := e.encodePagesParallel(pageCtx, e.pages, names, true, false, nil, pageProgress, func(_ int, name string, staged *editorStagedPage, _ *editorReferenceScan) error {
-				defer staged.cleanup()
-				return e.writeStagedPage(archive, zip.FileHeader{Name: name}, staged)
-			}); err != nil {
-				return err
-			}
-			return pageProgress.report("pages", len(e.pages), len(e.pages))
-		}
-	}
-	err = e.writePartsWithPageWriter(ctx, func(name string, data []byte, compressed bool) error {
-		if subset, ok := fonts[name]; ok {
-			data = subset
-		}
-		method := uint16(zip.Deflate)
-		if e.output != nil && e.output.storeOnly || compressed || isPrecompressedOutputData(name, data) {
-			method = zip.Store
-		}
-		header := zip.FileHeader{Name: name, Method: method}
-		if pipeline != nil {
-			return pipeline.submitEntry(header, data)
-		}
-		return e.writeOutputEntry(archive, header, data)
-	}, progress, true, false, nil, parallelPages)
-	if err == nil && pipeline != nil {
-		err = pipeline.flush()
-		pipeline.close()
-	}
-	if err == nil {
-		err = archive.Close()
-	}
-	return flushOutput(err)
-}
-
-// reader 生成内存快照，保存时复用准备进度，预览时不触发回调
-// 入参: progress 准备进度回调
-// 返回: *Reader 阅读器, error 错误信息
-func (e *Editor) reader(progress editorProgress) (*Reader, error) {
-	ctx := context.Background()
-	if e.output != nil {
-		ctx = e.output.ctx
-	}
-	if e.pendingImport != nil {
-		if err := e.EnsureComplete(ctx); err != nil {
-			return nil, err
-		}
-	}
-	return e.readerContext(ctx, progress)
-}
-
-// readerContext 准备可取消的内存快照，版本隔离沿用调用方Context
-// 入参: ctx 取消Context, progress 准备进度回调
-// 返回: *Reader 独立快照, error 准备或取消错误
-func (e *Editor) readerContext(ctx context.Context, progress editorProgress) (result *Reader, err error) {
-	result, _, err = e.readerWithOptions(ctx, progress, false)
-	return result, err
-}
-
-// snapshotReader 准备包含普通文字排版标引同步结果的导出快照
-// 入参: ctx 取消Context, progress 准备进度回调
-// 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
-func (e *Editor) snapshotReader(ctx context.Context, progress editorProgress) (*Reader, map[string]bool, error) {
-	return e.readerWithOptions(ctx, progress, true)
-}
-
-// readerWithOptions 按预览或导出要求生成内存快照，预览模式保持原CustomTags下标不变
-// 入参: ctx 取消Context, progress 准备进度回调, syncText 是否同步普通文字标引
-// 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
-func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress, syncText bool) (result *Reader, retired map[string]bool, err error) {
-	uncompacted := e.source == nil || !e.canSkipResourceCompaction(e.source.reader) || e.hasEmbeddedSessionFonts()
-	defer func() {
-		if result != nil {
-			result.pdfDestinations = e.pdfDestinations.clone()
-			result.bindEncryptionHold()
-			result.uncompactedFonts = uncompacted
-		}
-	}()
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	progress = progress.withContext(ctx)
-	if err := e.validate(); err != nil {
-		return nil, nil, err
-	}
-	if e.source != nil {
-		res, ret, srcErr := e.sourceReader(ctx, progress, syncText)
-		if srcErr == nil && res != nil && !syncText && e.pendingImport != nil {
-			hasPending := false
-			for _, page := range e.pages {
-				if !e.isPendingPageReady(page.ID) {
-					hasPending = true
-					break
-				}
-			}
-			if hasPending {
-				ready := make(map[string]bool, len(e.pages))
-				for _, page := range e.pages {
-					if e.isPendingPageReady(page.ID) {
-						ready[page.ID] = true
-					}
-				}
-				res.pageReady = ready
-			}
-		}
-		return res, ret, srcErr
-	}
-	r := &Reader{files: make(map[string][]byte), memoryID: e.ensureMemoryID(), encryption: e.encryption, runtime: e.runtime, compatibility: e.compatibility}
-	if !syncText && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0 {
-		if err := e.writePartsWithOptions(ctx, func(name string, data []byte, _ bool) error {
-			r.files[name] = data
-			return nil
-		}, progress, true, true, nil); err != nil {
-			return nil, nil, err
-		}
-		if err := r.initRootContext(ctx); err != nil {
-			return nil, nil, err
-		}
-		if _, err := r.docContext(ctx); err != nil {
-			return nil, nil, err
-		}
-		fileNames := r.ensureFileNames()
-		r.memPages = make(map[string]*PageContent, len(r.doc.Pages.Page))
-		hasPending := false
-		if e.pendingImport != nil {
-			for _, page := range e.pages {
-				if !e.isPendingPageReady(page.ID) {
-					hasPending = true
-					break
-				}
-			}
-		}
-		if hasPending {
-			r.pageReady = make(map[string]bool, len(r.doc.Pages.Page))
-		}
-		for i, page := range r.doc.Pages.Page {
-			name := cleanPackagePath(r.ResPath(page.BaseLoc))
-			if hasPending && !e.isPendingPageReady(e.pages[i].ID) {
-				r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, nil)
-				continue
-			}
-			memPage, err := cloneMemoryPageContent(ctx, e.pages[i])
-			if err != nil {
-				return nil, nil, err
-			}
-			r.memPages[name] = memPage
-			fileNames[name] = true
-			if hasPending {
-				r.pageReady[page.ID] = true
-			}
-			r.pageHeaders.put(name, PageContent{Area: memPage.Area, Template: slices.Clone(memPage.Template), PageRes: slices.Clone(memPage.PageRes)}, nil)
-		}
-		return r, nil, nil
-	}
-	pages := maps.Clone(e.previewPages)
-	if pages == nil {
-		pages = make(map[string][]byte)
-	}
-	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
-		r.files[name] = data
-		return nil
-	}, progress, true, pages); err != nil {
-		return nil, nil, err
-	}
-	if err := r.initRootContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	if _, err := r.docContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	for i, page := range r.doc.Pages.Page {
-		name := r.ResPath(page.BaseLoc)
-		r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, r.files[name])
-	}
-	e.previewPages = pages
-	return r, nil, nil
-}
-
-// skeletonReader 为渐进PDF导入创建不含未就绪页面XML的常驻骨架阅读器
-// 入参: ctx 取消Context
-// 返回: *Reader 骨架阅读器, error 构建或取消错误
-func (e *Editor) skeletonReader(ctx context.Context) (*Reader, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := e.validate(); err != nil {
-		return nil, err
-	}
-	if e.source != nil || len(e.origins) != 0 {
-		return e.readerContext(ctx, nil)
-	}
-	r := &Reader{files: make(map[string][]byte), memoryID: e.ensureMemoryID(), encryption: e.encryption, runtime: e.runtime, compatibility: e.compatibility}
-	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
-		r.files[name] = data
-		return nil
-	}, nil, false, nil); err != nil {
-		return nil, err
-	}
-	if err := r.initRootContext(ctx); err != nil {
-		return nil, err
-	}
-	if _, err := r.docStructureContext(ctx); err != nil {
-		return nil, err
-	}
-	r.pdfDestinations = e.pdfDestinations.clone()
-	for i, page := range r.doc.Pages.Page {
-		name := r.ResPath(page.BaseLoc)
-		r.pageHeaders.put(name, PageContent{Area: e.pages[i].Area, Template: slices.Clone(e.pages[i].Template), PageRes: slices.Clone(e.pages[i].PageRes)}, nil)
-	}
-	r.bindEncryptionHold()
-	return r, nil
-}
-
-// invalidatePreviewPages 失效受影响页面的预览编码，保留事务和历史快照的独立缓存
-// 入参: changes 页面或文档变化范围
-func (e *Editor) invalidatePreviewPages(changes EditorChanges) {
-	if changes.All {
-		e.previewPages = nil
-		return
-	}
-	if len(e.previewPages) == 0 {
-		return
-	}
-	e.previewPages = maps.Clone(e.previewPages)
-	for _, index := range changes.Pages {
-		delete(e.previewPages, e.pages[index].ID)
-	}
-}
-
-// resourceReader 为临时图元编译准备资源索引，不序列化页面或作为公共快照
-// 入参: ctx 取消Context
-// 返回: *Reader 资源阅读器, error 资源错误
-func (e *Editor) resourceReader(ctx context.Context) (*Reader, error) {
-	if e.source != nil || len(e.origins) != 0 {
-		return nil, fmt.Errorf("resource reader requires created objects")
-	}
-	if err := e.validate(); err != nil {
-		return nil, err
-	}
-	r := &Reader{files: make(map[string][]byte), memoryID: e.ensureMemoryID(), runtime: e.runtime, compatibility: e.compatibility}
-	if err := e.writePartsWithPages(ctx, func(name string, data []byte, _ bool) error {
-		r.files[name] = data
-		return nil
-	}, nil, false, nil); err != nil {
-		return nil, err
-	}
-	if err := r.initRootContext(ctx); err != nil {
-		return nil, err
-	}
-	if _, err := r.docContext(ctx); err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
-// validate 校验文档保存条件
-// 返回: error 错误信息
-func (e *Editor) validate() error {
-	if len(e.pages) == 0 {
-		return fmt.Errorf("document must contain at least one page")
-	}
-	if e.source == nil || e.Info.DocID != e.source.info.DocID {
-		if data, err := hex.DecodeString(e.Info.DocID); err != nil || len(data) != 16 {
-			return fmt.Errorf("DocID must contain 32 hexadecimal characters")
-		}
-	}
-	for i, date := range []string{e.Info.CreationDate, e.Info.ModDate} {
-		if e.source != nil && date == []string{e.source.info.CreationDate, e.source.info.ModDate}[i] {
-			continue
-		}
-		if date != "" {
-			if _, err := time.Parse("2006-01-02", date); err != nil {
-				return fmt.Errorf("invalid document date: %w", err)
-			}
-		}
-	}
-	if e.maxID > maxUnitID {
-		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID)
-	}
-	return nil
-}
-
-// writeParts 生成根节点、文档、资源索引、页面及二进制资源
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调，预览时为nil
-// 返回: error 错误信息
-func (e *Editor) writeParts(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress) error {
-	return e.writePartsWithPages(ctx, write, progress, true, nil)
-}
-
-// writePartsWithPages 统一生成包条目，临时编译可省去页面XML和自定义标引
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否写出页面, previews 预览页面编码缓存
-// 返回: error 写入错误
-func (e *Editor) writePartsWithPages(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages bool, previews map[string][]byte) error {
-	return e.writePartsWithOptions(ctx, write, progress, includePages, false, previews)
-}
-
-// writePartsWithOptions 统一生成包条目，支持跳过页面XML落地以便调用方按页流式写出ZIP
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否由调用方流式写出页面条目, previews 预览页面编码缓存
-// 返回: error 写入错误
-func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages, skipPageEntries bool, previews map[string][]byte) error {
-	return e.writePartsWithPageWriter(ctx, write, progress, includePages, skipPageEntries, previews, nil)
-}
-
-// writePartsWithPageWriter 统一生成包条目，支持注入并行页编码回调以零重压顺序写出页面
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否跳过页面条目, previews 预览页面编码缓存, customPages 可选自定义页面写出回调
-// 返回: error 写入错误
-func (e *Editor) writePartsWithPageWriter(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages, skipPageEntries bool, previews map[string][]byte, customPages func(context.Context, editorProgress) error) error {
-	progress = progress.withContext(ctx)
-	if len(e.removedPages) != 0 {
-		output := write
-		write = func(name string, data []byte, binary bool) error {
-			if !binary && strings.EqualFold(path.Ext(name), ".xml") {
-				var err error
-				data, err = pruneCreatedPageReferences(ctx, data, e.removedPages)
-				if err != nil {
-					return err
-				}
-			}
-			return output(name, data, binary)
-		}
-	}
-	var textGroups []textLayoutGroup
-	if includePages {
-		var err error
-		textGroups, err = e.collectTextLayoutGroups(ctx, e.pages, nil)
-		if err != nil {
-			return err
-		}
-	}
-	fonts, images, spaces, definitions, extraParts, err := e.usedResources(ctx)
-	if err != nil {
-		return err
-	}
-	templates, templateFiles := e.usedOwnedTemplates()
-	writeXML := func(name string, encode func(*ofdXML)) error {
-		data, err := encodeOFDXMLContext(ctx, encode)
-		if err != nil {
-			return err
-		}
-		if name == "Doc_0/Document.xml" {
-			data, err = e.withOutlines(data)
-			if err != nil {
-				return err
-			}
-		}
-		return write(name, data, false)
-	}
-	if err := writeXML("OFD.xml", func(x *ofdXML) {
-		x.root("OFD", ofdAttrs{{Name: xml.Name{Local: "Version"}, Value: "1.0"}, {Name: xml.Name{Local: "DocType"}, Value: "OFD"}})
-		x.start("DocBody", nil)
-		x.start("DocInfo", nil)
-		for _, field := range [][2]string{
-			{"DocID", e.Info.DocID}, {"Title", e.Info.Title}, {"Author", e.Info.Author},
-			{"Subject", e.Info.Subject}, {"Abstract", e.Info.Abstract},
-			{"CreationDate", e.Info.CreationDate}, {"ModDate", e.Info.ModDate},
-			{"DocUsage", e.Info.DocUsage}, {"Cover", e.Info.Cover},
-		} {
-			if field[1] != "" {
-				x.text(field[0], field[1])
-			}
-		}
-		if len(e.Info.Keywords) != 0 {
-			x.start("Keywords", nil)
-			for _, keyword := range e.Info.Keywords {
-				x.text("Keyword", keyword)
-			}
-			x.end("Keywords")
-		}
-		for _, field := range [][2]string{{"Creator", e.Info.Creator}, {"CreatorVersion", e.Info.CreatorVersion}} {
-			if field[1] != "" {
-				x.text(field[0], field[1])
-			}
-		}
-		if e.Info.CustomDatas != nil && len(e.Info.CustomDatas.CustomData) != 0 {
-			x.start("CustomDatas", nil)
-			for _, item := range e.Info.CustomDatas.CustomData {
-				attrs := ofdAttrs{{Name: xml.Name{Local: "Name"}, Value: item.Name}}
-				x.start("CustomData", attrs)
-				x.token(xml.CharData(item.Value))
-				x.end("CustomData")
-			}
-			x.end("CustomDatas")
-		}
-		x.end("DocInfo")
-		x.text("DocRoot", "Doc_0/Document.xml")
-		x.end("DocBody")
-		x.end("OFD")
-	}); err != nil {
-		return err
-	}
-	if err := writeXML("Doc_0/Document.xml", func(x *ofdXML) {
-		x.root("Document", nil)
-		x.start("CommonData", nil)
-		x.text("MaxUnitID", formatUnitID(e.maxID))
-		x.pageArea("PageArea", e.pages[0].Area)
-		if len(fonts)+len(images)+len(spaces) != 0 {
-			x.text("DocumentRes", "DocumentRes.xml")
-		}
-		for _, name := range slices.Sorted(maps.Keys(definitions)) {
-			x.text("DocumentRes", "/"+name)
-		}
-		for _, tpl := range templates {
-			attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: tpl.ID}, {Name: xml.Name{Local: "BaseLoc"}, Value: tpl.BaseLoc}}
-			attrs.add("Name", tpl.Name)
-			attrs.add("ZOrder", tpl.ZOrder)
-			x.start("TemplatePage", attrs)
-			x.end("TemplatePage")
-		}
-		x.end("CommonData")
-		x.start("Pages", nil)
-		for _, page := range e.pages {
-			var attrs ofdAttrs
-			attrs.add("ID", page.ID)
-			attrs.add("BaseLoc", packagePagePath("", page.ID))
-			x.start("Page", attrs)
-			x.end("Page")
-		}
-		x.end("Pages")
-		if len(textGroups) != 0 {
-			x.text("CustomTags", "CustomTags.xml")
-		}
-		x.end("Document")
-	}); err != nil {
-		return err
-	}
-	if len(fonts)+len(images)+len(spaces) != 0 {
-		if err := writeXML("Doc_0/DocumentRes.xml", func(x *ofdXML) { x.resources(fonts, images, spaces) }); err != nil {
-			return err
-		}
-	}
-	if len(textGroups) != 0 {
-		if err := writeXML("Doc_0/CustomTags.xml", func(x *ofdXML) {
-			x.root("CustomTags", nil)
-			for i := range textGroups {
-				x.start("CustomTag", ofdAttrs{{Name: xml.Name{Local: "TypeID"}, Value: textTagType}, {Name: xml.Name{Local: "NameSpace"}, Value: textNamespace}})
-				x.text("FileLoc", fmt.Sprintf("Tags/Tag_%d.xml", i+1))
-				x.end("CustomTag")
-			}
-			x.end("CustomTags")
-		}); err != nil {
-			return err
-		}
-		for i, group := range textGroups {
-			tagData, encErr := encodeStructureNodeContext(ctx, buildTextLayoutNode(group))
-			if encErr != nil {
-				return encErr
-			}
-			if err := write(fmt.Sprintf("Doc_0/Tags/Tag_%d.xml", i+1), tagData, false); err != nil {
-				return err
-			}
-		}
-	}
-	if includePages && !skipPageEntries {
-		if customPages != nil {
-			if err := customPages(ctx, progress); err != nil {
-				return err
-			}
-		} else {
-			var pageBuf bytes.Buffer
-			for i, page := range e.pages {
-				if err := progress.report("pages", i, len(e.pages)); err != nil {
-					return err
-				}
-				name := packagePagePath(e.packageDirectory(), page.ID)
-				if len(e.origins) == 0 {
-					data := previews[page.ID]
-					if data == nil {
-						if previews == nil {
-							if pageBuf.Cap() > editorStreamPageBufferLimit {
-								pageBuf = bytes.Buffer{}
-							} else {
-								pageBuf.Reset()
-							}
-							x := acquireOFDXML(&pageBuf, true)
-							x.ctx = ctx
-							x.glyphRemaps = e.writeGlyphRemaps
-							x.page(page)
-							err = x.finish()
-							releaseOFDXML(x)
-							if err != nil {
-								return err
-							}
-							data = bytes.Clone(pageBuf.Bytes())
-						} else {
-							data, err = encodeOFDXMLContext(ctx, func(x *ofdXML) {
-								x.glyphRemaps = e.writeGlyphRemaps
-								x.page(page)
-							})
-							if err != nil {
-								return err
-							}
-							previews[page.ID] = data
-						}
-					}
-					if err := write(name, data, false); err != nil {
-						return err
-					}
-				} else {
-					data := previews[page.ID]
-					if data == nil {
-						var err error
-						data, err = e.sourceNewPageXML(page)
-						if err != nil {
-							return err
-						}
-						if previews != nil {
-							previews[page.ID] = data
-						}
-					}
-					if err := write(name, data, false); err != nil {
-						return err
-					}
-				}
-			}
-			if err := progress.report("pages", len(e.pages), len(e.pages)); err != nil {
-				return err
-			}
-		}
-	}
-	written := make(map[string]bool)
-	for _, resources := range [][]editorResource{fonts, images} {
-		for _, resource := range resources {
-			if resource.name == "" || written[resource.name] {
-				continue
-			}
-			if err := write(resource.name, resource.data, isPrecompressedOutputData(resource.name, resource.data)); err != nil {
-				return err
-			}
-			written[resource.name] = true
-		}
-	}
-	for _, resource := range e.resources {
-		mediaUsed := resource.mediaFileUsed(images)
-		if resource.definition() != "" && definitions[resource.name] || resource.colorProfileUsed(spaces) || templateFiles[resource.name] || mediaUsed {
-			if written[resource.name] {
-				continue
-			}
-			if err := write(resource.name, resource.data, isPrecompressedOutputData(resource.name, resource.data)); err != nil {
-				return err
-			}
-			written[resource.name] = true
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(extraParts)) {
-		if written[name] {
-			continue
-		}
-		if err := write(name, extraParts[name], isPrecompressedOutputData(name, extraParts[name])); err != nil {
-			return err
-		}
-		written[name] = true
-	}
-	return nil
-}
-
 // mediaFileUsed 判断新增媒体底层文件是否被已引用的共享媒体副本指向
 // 入参: images 当前使用的多媒体资源列表
 // 返回: bool 是否需要写出该底层媒体文件
@@ -5531,1465 +6990,4 @@ func (r editorResource) mediaFileUsed(images []editorResource) bool {
 	return slices.ContainsFunc(images, func(item editorResource) bool {
 		return item.image != nil && item.image.MediaFile != "" && cleanPackagePath(item.image.MediaFile) == target
 	})
-}
-
-// usedResources 沿图层、对象及资源依赖筛选新增资源、共享文件及提升生成的附加资源条目，不修改资源池
-// 入参: ctx 取消Context
-// 返回: []editorResource 新增字体, []editorResource 新增图片, []ColorSpace 新增颜色空间, map[string]bool 独立资源文件集合, map[string][]byte 附加资源条目, error 取消错误
-func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResource, spaces []ColorSpace, sourceFiles map[string]bool, extraParts map[string][]byte, err error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, nil, nil, err
-	}
-	if e.output != nil && e.output.resources != nil && e.output.resources.owner == e {
-		cached := e.output.resources
-		return slices.Clone(cached.fonts), slices.Clone(cached.images), slices.Clone(cached.spaces), maps.Clone(cached.files), maps.Clone(cached.extra), nil
-	}
-	used := make(map[string]bool)
-	promoted := make(map[string]bool)
-	files := make(map[string]bool)
-	retainAll := false
-	if len(e.outlines) != 0 {
-		refs := editorResourceRefs{ids: used, files: make(map[string]bool)}
-		if _, safe := refs.scanContext(ctx, bytes.NewReader(e.outlines), e.packageName("Document.xml")); !safe {
-			retainAll = true
-		}
-	}
-	normPageID := func(id string) string {
-		if key := editorResourceID(id); key != "" {
-			return key
-		}
-		return id
-	}
-	var editorPageRes map[string][]*parsedRes
-	var sourcePageRefs map[string]Page
-	localResCache := make(map[string][]*parsedRes)
-	localResForPageID := func(pageID string) ([]*parsedRes, error) {
-		key := normPageID(pageID)
-		if cached, ok := localResCache[key]; ok {
-			return cached, nil
-		}
-		if editorPageRes == nil {
-			editorPageRes = make(map[string][]*parsedRes)
-			for _, p := range e.pages {
-				if len(p.pageResources) == 0 {
-					continue
-				}
-				pk := normPageID(p.ID)
-				if _, exists := editorPageRes[pk]; !exists {
-					editorPageRes[pk] = p.pageResources
-				}
-			}
-		}
-		if res, ok := editorPageRes[key]; ok {
-			localResCache[key] = res
-			return res, nil
-		}
-		if e.source == nil {
-			localResCache[key] = nil
-			return nil, nil
-		}
-		if sp := e.source.pages[pageID]; sp != nil {
-			if sp.original != nil && len(sp.original.pageResources) > 0 {
-				localResCache[key] = sp.original.pageResources
-				return sp.original.pageResources, nil
-			}
-			hdr, hdrErr := e.source.reader.readPageHeaderContext(ctx, sp.ref)
-			if hdrErr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				localResCache[key] = nil
-				return nil, nil
-			}
-			if len(hdr.PageRes) == 0 {
-				localResCache[key] = nil
-				return nil, nil
-			}
-			res, resErr := e.source.reader.collectPageResourcesContext(ctx, e.source.reader.ResPath(sp.ref.BaseLoc), &hdr)
-			if resErr != nil {
-				return nil, resErr
-			}
-			localResCache[key] = res
-			return res, nil
-		}
-		if sourcePageRefs == nil {
-			sourcePageRefs = make(map[string]Page, len(e.source.document.Pages.Page))
-			for _, p := range e.source.document.Pages.Page {
-				pk := normPageID(p.ID)
-				if _, exists := sourcePageRefs[pk]; !exists {
-					sourcePageRefs[pk] = p
-				}
-			}
-		}
-		if p, ok := sourcePageRefs[key]; ok {
-			hdr, hdrErr := e.source.reader.readPageHeaderContext(ctx, p)
-			if hdrErr != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				localResCache[key] = nil
-				return nil, nil
-			}
-			if len(hdr.PageRes) == 0 {
-				localResCache[key] = nil
-				return nil, nil
-			}
-			res, resErr := e.source.reader.collectPageResourcesContext(ctx, e.source.reader.ResPath(p.BaseLoc), &hdr)
-			if resErr != nil {
-				return nil, resErr
-			}
-			localResCache[key] = res
-			return res, nil
-		}
-		localResCache[key] = nil
-		return nil, nil
-	}
-	pageOrigins := make(map[string][]*parsedRes)
-	if e.source != nil {
-		collectActionReferences(e.source.document.Actions, used)
-		maps.Copy(promoted, used)
-		for _, name := range e.annotationFiles() {
-			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, nil, nil, err
-			}
-			data, changed := e.source.reader.files[name]
-			if !changed {
-				continue
-			}
-			annotUsed := make(map[string]bool)
-			refs := editorResourceRefs{ids: annotUsed, files: make(map[string]bool)}
-			if _, safe := refs.scanContext(ctx, bytes.NewReader(data), name); !safe {
-				retainAll = true
-			}
-			maps.Copy(used, annotUsed)
-			var ownerPages []string
-			for _, pid := range e.source.reader.annotationFiles[name] {
-				if norm := editorResourceID(pid); norm != "" && !slices.Contains(ownerPages, norm) {
-					ownerPages = append(ownerPages, norm)
-				}
-			}
-			if len(ownerPages) == 1 {
-				annotLocal, locErr := localResForPageID(ownerPages[0])
-				if locErr != nil {
-					return nil, nil, nil, nil, nil, locErr
-				}
-				normalizeResourceReferences(annotUsed)
-				for ref := range annotUsed {
-					if !slices.ContainsFunc(annotLocal, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {
-						promoted[ref] = true
-					}
-				}
-			} else {
-				maps.Copy(promoted, annotUsed)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, nil, nil, err
-	}
-	if retainAll {
-		for _, resource := range e.resources {
-			if resource.font != nil {
-				used[resource.font.ID] = true
-			}
-			if resource.image != nil {
-				used[resource.image.ID] = true
-			}
-			if resource.space != nil {
-				used[resource.space.ID] = true
-			}
-			used[resource.definition()] = true
-		}
-		if e.source != nil {
-			maps.Copy(promoted, used)
-		}
-	}
-	usedTemplates := make(map[string]bool)
-	for i, page := range e.pages {
-		if i&4095 == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, nil, nil, nil, nil, err
-			}
-		}
-		var srcPage *editorSourcePage
-		if e.source != nil {
-			srcPage = e.source.pages[page.ID]
-			if srcPage != nil && srcPage.original == nil {
-				continue
-			}
-		}
-		for _, tpl := range page.Template {
-			if id := editorResourceID(tpl.TemplateID); id != "" {
-				usedTemplates[id] = true
-			}
-		}
-		if e.source != nil && sourcePageUntouched(page, srcPage) {
-			collectActionReferences(page.Actions, used)
-			for _, layer := range page.Content.Layer {
-				if layer.DrawParam != "" {
-					used[layer.DrawParam] = true
-				}
-				for _, object := range layer.Objects {
-					if err := ctx.Err(); err != nil {
-						return nil, nil, nil, nil, nil, err
-					}
-					collectObjectReferences(object, used)
-					e.collectInlineCompositeReferences(object, used)
-				}
-			}
-			continue
-		}
-		var localRes []*parsedRes
-		localResLoaded := false
-		getLocalRes := func() ([]*parsedRes, error) {
-			if !localResLoaded {
-				localResLoaded = true
-				if len(page.pageResources) > 0 {
-					localRes = page.pageResources
-				} else if e.source != nil {
-					var locErr error
-					localRes, locErr = localResForPageID(page.ID)
-					if locErr != nil {
-						return nil, locErr
-					}
-				}
-			}
-			return localRes, nil
-		}
-		actionRefs := make(map[string]bool)
-		collectActionReferences(page.Actions, actionRefs)
-		maps.Copy(used, actionRefs)
-		if e.source != nil && len(actionRefs) > 0 {
-			if srcPage == nil || srcPage.original == nil || !reflect.DeepEqual(page.Actions, srcPage.original.Actions) {
-				resList, locErr := getLocalRes()
-				if locErr != nil {
-					return nil, nil, nil, nil, nil, locErr
-				}
-				normalizeResourceReferences(actionRefs)
-				for ref := range actionRefs {
-					if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {
-						promoted[ref] = true
-					}
-				}
-			}
-		}
-		var original map[string]GraphicObject
-		var originalLayers map[string]string
-		if e.source != nil {
-			original = make(map[string]GraphicObject)
-			originalLayers = make(map[string]string)
-			if srcPage != nil && srcPage.original != nil {
-				for _, layer := range srcPage.original.Content.Layer {
-					originalLayers[layer.ID] = layer.DrawParam
-					for _, object := range layer.Objects {
-						original[editorObjectID(object)] = object
-					}
-				}
-			}
-		}
-		for _, layer := range page.Content.Layer {
-			if layer.DrawParam != "" {
-				used[layer.DrawParam] = true
-				if e.source != nil && originalLayers[layer.ID] != layer.DrawParam {
-					resList, locErr := getLocalRes()
-					if locErr != nil {
-						return nil, nil, nil, nil, nil, locErr
-					}
-					key := editorResourceID(layer.DrawParam)
-					if key == "" {
-						key = layer.DrawParam
-					}
-					if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, key, "") }) {
-						promoted[key] = true
-					}
-				}
-			}
-			for _, object := range layer.Objects {
-				if err := ctx.Err(); err != nil {
-					return nil, nil, nil, nil, nil, err
-				}
-				before, exists := original[editorObjectID(object)]
-				collectObjectReferences(object, used)
-				e.collectInlineCompositeReferences(object, used)
-				origin := e.objectOrigin(editorObjectID(object))
-				inlineModified := object.Type == "CompositeObject" && object.CompositeObject != nil && object.CompositeObject.ResourceID == "" && origin != nil && origin.page == nil
-				if e.source != nil && (!exists || inlineModified || !reflect.DeepEqual(before, object)) {
-					resList, locErr := getLocalRes()
-					if locErr != nil {
-						return nil, nil, nil, nil, nil, locErr
-					}
-					refs := make(map[string]bool)
-					collectObjectReferences(object, refs)
-					e.collectInlineCompositeReferences(object, refs)
-					normalizeResourceReferences(refs)
-					for ref := range refs {
-						if !slices.ContainsFunc(resList, func(parsed *parsedRes) bool { return parsedHasResource(parsed, ref, "") }) {
-							promoted[ref] = true
-							if origin != nil && origin.page != nil && origin.page.original != nil && len(origin.page.original.pageResources) > 0 {
-								pageOrigins[ref] = origin.page.original.pageResources
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	for _, resource := range e.resources {
-		tpl, ok := parseOwnedTemplateResource(resource)
-		if !ok {
-			continue
-		}
-		if retainAll || usedTemplates[editorResourceID(tpl.ID)] {
-			for _, reference := range resource.references {
-				used[reference] = true
-				if e.source != nil {
-					promoted[reference] = true
-				}
-			}
-		}
-	}
-	normalizeResourceReferences(used)
-	normalizeResourceReferences(promoted)
-	definitions := make(map[string]int)
-	var pending []string
-	for index, resource := range e.resources {
-		if id := resource.definition(); id != "" {
-			definitions[id] = index
-			if used[id] {
-				pending = append(pending, id)
-			}
-		}
-	}
-	for len(pending) != 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		id := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-		index, ok := definitions[id]
-		if !ok {
-			continue
-		}
-		delete(definitions, id)
-		for _, reference := range e.resources[index].references {
-			used[reference] = true
-			if e.source != nil {
-				promoted[reference] = true
-			}
-			if _, ok := definitions[reference]; ok {
-				pending = append(pending, reference)
-			}
-		}
-	}
-	for _, resource := range e.resources {
-		if resource.definition() != "" && used[resource.definition()] {
-			files[resource.name] = true
-			delete(promoted, resource.definition())
-		}
-		if resource.font != nil && used[resource.font.ID] {
-			fonts = append(fonts, resource)
-			delete(promoted, resource.font.ID)
-		}
-		if resource.image != nil && used[resource.image.ID] {
-			images = append(images, resource)
-			delete(promoted, resource.image.ID)
-		}
-		if resource.space != nil && used[resource.space.ID] {
-			spaces = append(spaces, *resource.space)
-			delete(promoted, resource.space.ID)
-		}
-	}
-	extraParts = make(map[string][]byte)
-	promoQueue := slices.Sorted(maps.Keys(promoted))
-	promoVisited := make(map[string]bool)
-	for len(promoQueue) != 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		id := promoQueue[0]
-		promoQueue = promoQueue[1:]
-		if id == "" || promoVisited[id] {
-			continue
-		}
-		promoVisited[id] = true
-		var found string
-		for _, parsed := range slices.Backward(pageOrigins[id]) {
-			if parsedHasResource(parsed, id, "") {
-				found = parsed.path
-				break
-			}
-		}
-		if found == "" {
-			if name, _ := e.source.reader.resourceFileByKind("", id); name != "" {
-				files[name] = true
-				continue
-			}
-		}
-		if found == "" && e.resolveScopeResourceFile(nil, id) == "" {
-			allPageRes, resErr := e.ensureSourcePageResourcesContext(ctx)
-			if resErr != nil {
-				return nil, nil, nil, nil, nil, resErr
-			}
-			matches := 0
-			for _, candidate := range allPageRes {
-				if parsedHasResource(candidate, id, "") {
-					found = candidate.path
-					matches++
-				}
-			}
-			if matches != 1 {
-				found = ""
-			}
-		}
-		if found == "" || files[found] {
-			continue
-		}
-		parsed, err := e.source.reader.parseResFileContext(ctx, found)
-		if err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		if parsed == nil {
-			continue
-		}
-		safe, err := e.pageResSafeForDocument(ctx, parsed)
-		if err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		if safe {
-			files[found] = true
-			continue
-		}
-		unconflicted, err := e.pageResItemUnconflicted(ctx, parsed, id)
-		if err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		if !unconflicted {
-			continue
-		}
-		subRefs, err := e.appendUnconflictedPageResItem(ctx, parsed, id, &fonts, &images, &spaces, files, extraParts)
-		if err != nil {
-			return nil, nil, nil, nil, nil, err
-		}
-		for _, subRef := range subRefs {
-			if norm := editorResourceID(subRef); norm != "" {
-				used[norm] = true
-				if !promoVisited[norm] {
-					if len(pageOrigins[norm]) == 0 {
-						pageOrigins[norm] = []*parsedRes{parsed}
-					}
-					promoQueue = append(promoQueue, norm)
-				}
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, nil, nil, nil, err
-	}
-	if e.output != nil {
-		e.output.resources = &editorResourceSelection{owner: e, fonts: slices.Clone(fonts), images: slices.Clone(images), spaces: slices.Clone(spaces), files: maps.Clone(files), extra: maps.Clone(extraParts)}
-	}
-	return fonts, images, spaces, files, extraParts, nil
-}
-
-// pageResItemUnconflicted 检查单个页级资源标识是否不与公共资源或其他页级资源同名冲突
-// 入参: ctx 取消Context, parsed 所属页级资源, id 资源标识
-// 返回: bool 是否无冲突, error 读取或解析错误
-func (e *Editor) pageResItemUnconflicted(ctx context.Context, parsed *parsedRes, id string) (bool, error) {
-	if e.resolveScopeResourceFile(nil, id) != "" {
-		return false, nil
-	}
-	allPageRes, err := e.ensureSourcePageResourcesContext(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, other := range allPageRes {
-		if other.path != parsed.path && parsedHasResource(other, id, "") {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// pageResSafeForDocument 检查页级资源文件是否不含与公共资源或其他页级资源同名的冲突标识
-// 入参: ctx 取消Context, parsed 已解析页级资源
-// 返回: bool 是否可安全挂入文档级资源, error 读取或解析错误
-func (e *Editor) pageResSafeForDocument(ctx context.Context, parsed *parsedRes) (bool, error) {
-	allPageRes, err := e.ensureSourcePageResourcesContext(ctx)
-	if err != nil {
-		return false, err
-	}
-	ids := make(map[string]bool)
-	for id := range parsed.fonts.exact {
-		ids[id] = true
-	}
-	for id := range parsed.medias.exact {
-		ids[id] = true
-	}
-	for id := range parsed.colorSpaces.exact {
-		ids[id] = true
-	}
-	for id := range parsed.drawParams.exact {
-		ids[id] = true
-	}
-	for id := range parsed.composites.exact {
-		ids[id] = true
-	}
-	for id := range ids {
-		if e.resolveScopeResourceFile(nil, id) != "" {
-			return false, nil
-		}
-		for _, other := range allPageRes {
-			if other.path != parsed.path && parsedHasResource(other, id, "") {
-				return false, nil
-			}
-		}
-	}
-	return true, nil
-}
-
-// appendUnconflictedPageResItem 提取不含标识冲突的单个页级资源声明及嵌套引用供输出写入
-// 入参: ctx 取消Context, parsed 已解析页级资源, id 资源标识, fonts 待输出字体切片, images 待输出图片切片, spaces 待输出颜色空间切片, files 独立资源文件集合, extraParts 附加资源文件内容
-// 返回: []string 传递引用的资源标识, error 读取或编码错误
-func (e *Editor) appendUnconflictedPageResItem(ctx context.Context, parsed *parsedRes, id string, fonts, images *[]editorResource, spaces *[]ColorSpace, files map[string]bool, extraParts map[string][]byte) ([]string, error) {
-	reader := e.source.reader
-	if fontDef, ok := parsed.fonts.get(id); ok {
-		f := *fontDef
-		if f.FontFile != "" {
-			f.FontFile = "/" + reader.ResPath(f.FontFile)
-		}
-		*fonts = append(*fonts, editorResource{font: &f})
-		return nil, nil
-	}
-	if mediaDef, ok := parsed.medias.get(id); ok {
-		if mediaDef.MediaFile != "" {
-			mediaDef.MediaFile = "/" + reader.ResPath(mediaDef.MediaFile)
-		}
-		*images = append(*images, editorResource{image: &mediaDef})
-		return nil, nil
-	}
-	if csDef, ok := parsed.colorSpaces.get(id); ok {
-		cs := *csDef
-		if cs.Profile != "" {
-			cs.Profile = "/" + reader.ResPath(cs.Profile)
-		}
-		*spaces = append(*spaces, cs)
-		return nil, nil
-	}
-	groupName, elemName, locAttr := "", "", ""
-	if _, ok := parsed.drawParams.get(id); ok {
-		groupName, elemName, locAttr = "DrawParams", "DrawParam", "Link"
-	} else if _, ok := parsed.composites.get(id); ok {
-		groupName, elemName, locAttr = "CompositeGraphicUnits", "CompositeGraphicUnit", "BaseLoc"
-	}
-	if groupName == "" {
-		return nil, nil
-	}
-	raw, err := reader.readFileViewContext(ctx, parsed.path)
-	if err != nil {
-		return nil, err
-	}
-	resRoot, err := parseEditorXMLContext(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	node := editorResourceNode(resRoot, groupName, elemName, id)
-	if node == nil {
-		return nil, nil
-	}
-	fragment, err := editorXMLStandaloneContext(ctx, raw[node.start:node.end], node)
-	if err != nil {
-		return nil, err
-	}
-	if loc := strings.TrimSpace(node.attr(locAttr)); loc != "" {
-		fragRoot, err := parseEditorXMLContext(ctx, fragment)
-		if err != nil {
-			return nil, err
-		}
-		resolved := "/" + cleanPackagePath(resolveResourcePath(parsed.path, resRoot.attr("BaseLoc"), loc))
-		fragment, err = editorXMLAttribute(fragment, fragRoot, locAttr, resolved)
-		if err != nil {
-			return nil, err
-		}
-	}
-	wrapped, err := editorXMLContainer(groupName, nil, fragment)
-	if err != nil {
-		return nil, err
-	}
-	wrapped, err = editorXMLContainer("Res", ofdAttrs{{Name: xml.Name{Local: "BaseLoc"}, Value: "."}}, wrapped)
-	if err != nil {
-		return nil, err
-	}
-	refs, err := editorResourceReferences(wrapped)
-	if err != nil {
-		return nil, err
-	}
-	genName := packageAvailableName(reader, extraParts, e.packageName("Res/Promoted_"+id+".xml"))
-	extraParts[genName] = wrapped
-	files[genName] = true
-	return refs, nil
-}
-
-// encodeXML 按本次保存Context编码，不改变普通快照的输出
-// 入参: encode 节点写入方法
-// 返回: []byte XML数据, error 编码或取消错误
-func (e *Editor) encodeXML(encode func(*ofdXML)) ([]byte, error) {
-	var ctx context.Context
-	if e.output != nil {
-		ctx = e.output.ctx
-	}
-	return encodeOFDXMLContext(ctx, encode)
-}
-
-// writeConvertedPDF 为PDF导入文档提供低内存流式写出，跳过重复全页快照扫描
-// 入参: ctx 取消Context, writer 输出流, options 输出压缩配置
-// 返回: int64 已写入字节数, error 写出或取消错误
-func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, options CompressionOptions) (int64, error) {
-	if err := sameOutputFile(e.sourceFile, writer); err != nil {
-		return 0, err
-	}
-	ctx = e.runtime.context(ctx)
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	if err := options.Validate(); err != nil {
-		return 0, err
-	}
-	snapshot := *e
-	snapshot.OnWriteProgress = editorProgress(e.OnWriteProgress).withContext(ctx)
-	snapshot.output = &outputOptimization{ctx: ctx, options: options}
-	defer snapshot.output.release()
-	if options.Mode == CompressionLossy {
-		snapshot.output.images = snapshot.convertedLossyImages()
-		if options.ImageDPI() > 0 && snapshot.hasUnoptimizedLossyImages(snapshot.output.images, options) {
-			reader, err := e.readerContext(ctx, editorProgress(snapshot.OnWriteProgress))
-			if err != nil {
-				return 0, err
-			}
-			defer reader.Close()
-			_, snapshot.output.sizes, err = reader.compressionImagePlanProtected(ctx, options, nil, nil)
-			if err != nil {
-				return 0, err
-			}
-		}
-	}
-	if options.Mode != CompressionUnchanged {
-		if err := snapshot.compressPatternPaints(); err != nil {
-			return 0, err
-		}
-	}
-	var count int64
-	return snapshot.WriteTo(convertWriter{ctx: ctx, writer: writer, count: &count})
-}
-
-// hasUnoptimizedLossyImages 判断新导入文档是否存在尚未按目标有损配置预优化的允许有损图像
-// 入参: allowed 允许有损压缩的图像包路径集合, options 目标压缩配置
-// 返回: bool 是否需要补充计算页面显示尺寸需求
-func (e *Editor) hasUnoptimizedLossyImages(allowed map[string]bool, options CompressionOptions) bool {
-	if len(allowed) == 0 {
-		return false
-	}
-	for i := range e.resources {
-		res := e.resources[i]
-		if res.image == nil || res.name == "" || len(res.data) == 0 {
-			continue
-		}
-		if !allowed[cleanPackagePath(res.name)] {
-			continue
-		}
-		if !e.imageAlreadyOptimized(sha256.Sum256(res.data), options) {
-			return true
-		}
-	}
-	return false
-}
-
-// convertedLossyImages 统计新导入文档中允许有损压缩的非蒙版图像包路径集合
-// 返回: map[string]bool 允许有损压缩的图像包路径映射
-func (e *Editor) convertedLossyImages() map[string]bool {
-	masked := make(map[string]bool)
-	var markColor func(color *FillColor)
-	var markPageBlock func(block *PageBlock)
-	var markObjects func(objects []GraphicObject)
-	markImage := func(img ImageObject) {
-		if img.Border != nil {
-			markColor((*FillColor)(img.Border.BorderColor))
-		}
-		if img.ImageMask == "" {
-			return
-		}
-		masked[editorResourceID(img.ImageMask)] = true
-		if img.ResourceID != "" {
-			masked[editorResourceID(img.ResourceID)] = true
-		}
-		if img.Substitution != "" {
-			masked[editorResourceID(img.Substitution)] = true
-		}
-	}
-	markColor = func(color *FillColor) {
-		if color == nil || color.Pattern == nil {
-			return
-		}
-		cell := &color.Pattern.CellContent
-		markObjects(cell.Objects)
-		for i := range cell.ImageObject {
-			markImage(cell.ImageObject[i])
-		}
-		for i := range cell.TextObject {
-			markColor(cell.TextObject[i].FillColor)
-			markColor((*FillColor)(cell.TextObject[i].StrokeColor))
-		}
-		for i := range cell.PathObject {
-			markColor(cell.PathObject[i].FillColor)
-			markColor((*FillColor)(cell.PathObject[i].StrokeColor))
-		}
-		for i := range cell.PageBlock {
-			markPageBlock(&cell.PageBlock[i])
-		}
-	}
-	markPageBlock = func(block *PageBlock) {
-		markObjects(block.Objects)
-		for i := range block.ImageObject {
-			markImage(block.ImageObject[i])
-		}
-		for i := range block.TextObject {
-			markColor(block.TextObject[i].FillColor)
-			markColor((*FillColor)(block.TextObject[i].StrokeColor))
-		}
-		for i := range block.PathObject {
-			markColor(block.PathObject[i].FillColor)
-			markColor((*FillColor)(block.PathObject[i].StrokeColor))
-		}
-		for i := range block.PageBlock {
-			markPageBlock(&block.PageBlock[i])
-		}
-	}
-	markObjects = func(objects []GraphicObject) {
-		for i := range objects {
-			switch objects[i].Type {
-			case "ImageObject":
-				markImage(*objects[i].ImageObject)
-			case "TextObject", "Text":
-				markColor(objects[i].TextObject.FillColor)
-				markColor((*FillColor)(objects[i].TextObject.StrokeColor))
-			case "PathObject", "Path":
-				markColor(objects[i].PathObject.FillColor)
-				markColor((*FillColor)(objects[i].PathObject.StrokeColor))
-			}
-		}
-	}
-	markXML := func(data []byte) {
-		if !bytes.Contains(data, []byte("ImageMask")) {
-			return
-		}
-		if fastMasks, ok := scanImageMasksFast(data); ok {
-			for _, id := range fastMasks {
-				masked[id] = true
-			}
-			return
-		}
-		decoder := xml.NewDecoder(bytes.NewReader(data))
-		for {
-			tok, err := decoder.Token()
-			if err != nil {
-				return
-			}
-			start, ok := tok.(xml.StartElement)
-			if !ok || start.Name.Local != "ImageObject" {
-				continue
-			}
-			var resourceID, substitution string
-			hasMask := false
-			for _, attr := range start.Attr {
-				switch attr.Name.Local {
-				case "ResourceID":
-					resourceID = editorResourceID(attr.Value)
-				case "Substitution":
-					substitution = editorResourceID(attr.Value)
-				case "ImageMask":
-					if id := editorResourceID(attr.Value); id != "" {
-						masked[id] = true
-						hasMask = true
-					}
-				}
-			}
-			if hasMask {
-				if resourceID != "" {
-					masked[resourceID] = true
-				}
-				if substitution != "" {
-					masked[substitution] = true
-				}
-			}
-		}
-	}
-	for i := range e.pages {
-		for j := range e.pages[i].Content.Layer {
-			layer := &e.pages[i].Content.Layer[j]
-			markObjects(layer.Objects)
-			for k := range layer.ImageObject {
-				markImage(layer.ImageObject[k])
-			}
-			for k := range layer.TextObject {
-				markColor(layer.TextObject[k].FillColor)
-				markColor((*FillColor)(layer.TextObject[k].StrokeColor))
-			}
-			for k := range layer.PathObject {
-				markColor(layer.PathObject[k].FillColor)
-				markColor((*FillColor)(layer.PathObject[k].StrokeColor))
-			}
-			for k := range layer.PageBlock {
-				markPageBlock(&layer.PageBlock[k])
-			}
-		}
-	}
-	for i := range e.resources {
-		if strings.HasSuffix(strings.ToLower(e.resources[i].name), ".xml") && len(e.resources[i].data) > 0 {
-			markXML(e.resources[i].data)
-		}
-	}
-	if e.source != nil && e.source.reader != nil {
-		for name, data := range e.source.reader.files {
-			if strings.HasSuffix(strings.ToLower(name), ".xml") && len(data) > 0 {
-				markXML(data)
-			}
-		}
-	}
-	allowed := make(map[string]bool, len(e.resources))
-	for i := range e.resources {
-		res := e.resources[i]
-		if res.image == nil || res.name == "" {
-			continue
-		}
-		if masked[editorResourceID(res.image.ID)] {
-			continue
-		}
-		allowed[cleanPackagePath(res.name)] = true
-	}
-	return allowed
-}
-
-// acquireWriteNewPageBuf 从池中获取可复用的单页XML编码缓冲
-// 返回: *bytes.Buffer 清零后的缓冲
-func acquireWriteNewPageBuf() *bytes.Buffer {
-	buf := writeNewPageBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	return buf
-}
-
-// releaseWriteNewPageBuf 归还单页XML编码缓冲，超限大缓冲直接丢弃以控制常驻堆内存
-// 入参: buf 待归还缓冲
-func releaseWriteNewPageBuf(buf *bytes.Buffer) {
-	if buf == nil || buf.Cap() > editorStreamPageBufferLimit {
-		return
-	}
-	buf.Reset()
-	writeNewPageBufPool.Put(buf)
-}
-
-// writeStreamingCompressed 按页流式编码直写ZIP并仅对非页面资源执行压缩去重，避免万页XML驻留内存
-// 入参: ctx 取消Context, archive 目标ZIP写出器, output 字节计数包装器, fonts 字体子集表, progress 进度回调
-// 返回: int64 已写入字节数, error 编码或写入错误
-func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writer, output *ofdCountingWriter, fonts map[string][]byte, progress editorProgress) (int64, error) {
-	parts := make(map[string][]byte)
-	err := e.writePartsWithOptions(ctx, func(name string, data []byte, _ bool) error {
-		if subset, ok := fonts[name]; ok {
-			data = subset
-		}
-		parts[name] = data
-		return nil
-	}, progress, true, true, nil)
-	if err != nil {
-		return 0, err
-	}
-	generated := make(map[string]editorGeneratedReferences, len(e.pages))
-	defer func() {
-		cleanupStagedFiles(generated)
-		if e.output != nil && e.output.scan != nil {
-			e.output.scan.cleanupStagedFiles()
-		}
-	}()
-	type pooledPageSubmission struct {
-		seq int
-		buf *bytes.Buffer
-	}
-	var inFlight []pooledPageSubmission
-	releaseAllInFlight := func() {
-		for i := range inFlight {
-			releaseWriteNewPageBuf(inFlight[i].buf)
-			inFlight[i].buf = nil
-		}
-		inFlight = inFlight[:0]
-	}
-	defer releaseAllInFlight()
-	progressCtx := progress.withContext(ctx)
-	pipeline := newZipParallelWriter(e, archive, ctx)
-	defer pipeline.close()
-	if len(e.pages) >= ofdParallelPageMinCount && conversionWorkers(ctx) > 1 {
-		dir := e.packageDirectory()
-		names := make([]string, len(e.pages))
-		for i, page := range e.pages {
-			names[i] = packagePagePath(dir, page.ID)
-		}
-		if err := e.encodePagesParallel(ctx, e.pages, names, true, true, nil, progressCtx, func(_ int, name string, staged *editorStagedPage, scan *editorReferenceScan) error {
-			defer staged.cleanup()
-			if scan != nil && scan.safe && scan.seen && len(scan.stack) == 0 {
-				if err := e.writeStagedPage(archive, zip.FileHeader{Name: name}, staged); err != nil {
-					return err
-				}
-				parts[name] = nil
-				generated[name] = editorGeneratedReferences{refs: scan.refs}
-				return nil
-			}
-			input := imageInput{ReadCloser: staged.open(), ctx: ctx}
-			raw, readErr := io.ReadAll(input)
-			_ = input.Close()
-			if readErr != nil {
-				return readErr
-			}
-			parts[name] = raw
-			return nil
-		}); err != nil {
-			return output.count, err
-		}
-	} else {
-		submitted := 0
-		reclaimCompleted := func() {
-			if pipeline == nil || len(inFlight) == 0 {
-				return
-			}
-			completed := submitted - pipeline.count
-			reclaimed := 0
-			for reclaimed < len(inFlight) && inFlight[reclaimed].seq <= completed {
-				releaseWriteNewPageBuf(inFlight[reclaimed].buf)
-				inFlight[reclaimed].buf = nil
-				reclaimed++
-			}
-			if reclaimed > 0 {
-				copy(inFlight, inFlight[reclaimed:])
-				clear(inFlight[len(inFlight)-reclaimed:])
-				inFlight = inFlight[:len(inFlight)-reclaimed]
-			}
-		}
-		for i, page := range e.pages {
-			if err := progressCtx.report("pages", i, len(e.pages)); err != nil {
-				return output.count, err
-			}
-			reclaimCompleted()
-			name := packagePagePath(e.packageDirectory(), page.ID)
-			pageBuf := acquireWriteNewPageBuf()
-			scan := &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, name: name, safe: true}
-			x := acquireOFDXML(pageBuf, true)
-			x.ctx = ctx
-			x.references = scan
-			x.glyphRemaps = e.writeGlyphRemaps
-			x.page(page)
-			err = x.finish()
-			releaseOFDXML(x)
-			if err != nil {
-				releaseWriteNewPageBuf(pageBuf)
-				return output.count, err
-			}
-			data := pageBuf.Bytes()
-			if len(e.removedPages) != 0 && bytes.Contains(data, []byte("PageID")) {
-				pruned, pruneErr := pruneCreatedPageReferences(ctx, data, e.removedPages)
-				if pruneErr != nil {
-					releaseWriteNewPageBuf(pageBuf)
-					return output.count, pruneErr
-				}
-				if !bytes.Equal(pruned, data) {
-					releaseWriteNewPageBuf(pageBuf)
-					pageBuf = nil
-					data = pruned
-					rescan := &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
-					_, safe := rescan.scanContext(ctx, bytes.NewReader(data), name)
-					scan.refs, scan.safe, scan.seen, scan.stack = rescan, safe, safe, nil
-				}
-			}
-			if scan.safe && scan.seen && len(scan.stack) == 0 {
-				method := uint16(zip.Deflate)
-				if e.output != nil && e.output.storeOnly {
-					method = zip.Store
-				}
-				header := zip.FileHeader{Name: name, Method: method}
-				if pipeline != nil {
-					if err := pipeline.submitEntry(header, data); err != nil {
-						releaseWriteNewPageBuf(pageBuf)
-						return output.count, err
-					}
-					if pipeline.syncDirect {
-						releaseWriteNewPageBuf(pageBuf)
-					} else {
-						submitted++
-						if pageBuf != nil {
-							inFlight = append(inFlight, pooledPageSubmission{seq: submitted, buf: pageBuf})
-						}
-					}
-					reclaimCompleted()
-				} else {
-					if err := e.writeOutputEntry(archive, header, data); err != nil {
-						releaseWriteNewPageBuf(pageBuf)
-						return output.count, err
-					}
-					releaseWriteNewPageBuf(pageBuf)
-				}
-				parts[name] = nil
-				generated[name] = editorGeneratedReferences{refs: scan.refs}
-			} else {
-				if pageBuf != nil {
-					parts[name] = bytes.Clone(data)
-					releaseWriteNewPageBuf(pageBuf)
-				} else {
-					parts[name] = data
-				}
-			}
-		}
-	}
-	if err := progressCtx.report("pages", len(e.pages), len(e.pages)); err != nil {
-		return output.count, err
-	}
-	removed := make(map[string]bool)
-	if e.output != nil && !e.output.protected {
-		unused, err := e.compactResourceReferences(parts, nil, editorProgress(e.OnWriteProgress), generated, nil)
-		if err != nil {
-			return output.count, err
-		}
-		maps.Copy(removed, unused)
-	}
-	if err := e.compressResourceReferences(parts, nil, removed, generated); err != nil {
-		return output.count, err
-	}
-	for _, name := range slices.Sorted(maps.Keys(parts)) {
-		if removed[cleanPackagePath(name)] {
-			continue
-		}
-		if parts[name] == nil {
-			if staged := generated[name].staged; staged != nil {
-				header := zip.FileHeader{Name: name}
-				if pipeline != nil {
-					if err := pipeline.submitStaged(header, staged); err != nil {
-						return output.count, err
-					}
-				} else if err := e.writeStagedPage(archive, header, staged); err != nil {
-					return output.count, err
-				}
-			}
-			continue
-		}
-		header := zip.FileHeader{Name: name, Method: outputEntryMethod(name, parts[name])}
-		if pipeline != nil {
-			if err := pipeline.submitEntry(header, parts[name]); err != nil {
-				return output.count, err
-			}
-		} else if err := e.writeOutputEntry(archive, header, parts[name]); err != nil {
-			return output.count, err
-		}
-	}
-	if pipeline != nil {
-		if err := pipeline.flush(); err != nil {
-			return output.count, err
-		}
-		pipeline.close()
-	}
-	err = archive.Close()
-	return output.count, err
-}
-
-// subsetFontsWithTemplates 在裁剪新增字体时纳入托管模板页用字，避免模板字符被裁除
-// 入参: progress 写出进度回调
-// 返回: map[string][]byte 字体子集表, error 扫描或裁剪错误
-func (e *Editor) subsetFontsWithTemplates(progress editorProgress) (map[string][]byte, error) {
-	_, templateFiles := e.usedOwnedTemplates()
-	if len(templateFiles) == 0 {
-		return e.subsetFonts(progress)
-	}
-	subsetEditor := *e
-	subsetEditor.pages = slices.Clone(e.pages)
-	for _, resource := range e.resources {
-		if !templateFiles[resource.name] {
-			continue
-		}
-		var tplPage PageContent
-		if err := xml.Unmarshal(resource.data, &tplPage); err != nil {
-			return nil, err
-		}
-		subsetEditor.pages = append(subsetEditor.pages, tplPage)
-	}
-	result, err := subsetEditor.subsetNewFonts(progress)
-	if err != nil {
-		return nil, err
-	}
-	ctx := context.Background()
-	if e.output != nil {
-		ctx = e.output.ctx
-	}
-	source, err := e.subsetSnapshotFonts(ctx, progress.withContext(ctx))
-	if err != nil {
-		return nil, err
-	}
-	if result == nil {
-		return source, nil
-	}
-	maps.Copy(result, source)
-	return result, nil
-}
-
-// addOwnedTemplatePage 将本库生成的对象注册为标准OFD模板页，同时兼容纯内存与源文档模式
-// 入参: ctx 取消Context, area 模板页面区域, objects 模板图元对象, zOrder 模板层次, title 可选模板名称
-// 返回: string 模板标识, error 校验、编码或取消错误
-func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, objects []GraphicObject, zOrder, title string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if err := e.prepareSourceIDsContext(ctx); err != nil {
-		return "", err
-	}
-	savedMaxID := e.maxID
-	committed := false
-	defer func() {
-		if !committed {
-			e.maxID = savedMaxID
-		}
-	}()
-	zOrder = editorTemplateOrder(zOrder)
-	validation := &editorValidation{Editor: e}
-	prepared := make([]GraphicObject, len(objects))
-	for i, object := range objects {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		objID, err := e.nextID()
-		if err != nil {
-			return "", err
-		}
-		item, err := validation.prepareObject(objID, object)
-		if err != nil {
-			return "", err
-		}
-		prepared[i] = item
-	}
-	tplID, err := e.nextID()
-	if err != nil {
-		return "", err
-	}
-	layerID, err := e.nextID()
-	if err != nil {
-		return "", err
-	}
-	tplPage := PageContent{
-		Area:    area,
-		Content: Content{Layer: []Layer{{ID: layerID, Type: "Body", Objects: prepared}}},
-	}
-	loc := e.packageName("Templates/Template_" + tplID + "/Content.xml")
-	scan := &editorReferenceScan{refs: &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}, objects: make(map[string]bool), name: loc, safe: true}
-	data, err := encodeOFDXMLContext(ctx, func(x *ofdXML) {
-		x.references = scan
-		x.page(tplPage)
-	})
-	if err != nil {
-		return "", err
-	}
-	var refs []string
-	var usage *editorVectorUsage
-	if scan.safe && scan.seen && len(scan.stack) == 0 {
-		refs = slices.Sorted(maps.Keys(scan.objects))
-		usage = scan.vectorUsage(data)
-	} else {
-		refs, err = editorResourceReferences(data)
-		if err != nil {
-			return "", err
-		}
-	}
-	tag := editorOwnedTemplatePrefix + tplID + "|" + zOrder + "|" + title
-	resource := editorResource{
-		name:       loc,
-		data:       data,
-		drawSource: tag,
-		references: refs,
-		usage:      usage,
-	}
-	if e.source != nil {
-		baseSource := e.source
-		baseReader := baseSource.reader
-		docData, err := baseReader.readFileViewContext(ctx, baseReader.documentRoot)
-		if err != nil {
-			return "", err
-		}
-		root, err := parseEditorXMLContext(ctx, docData)
-		if err != nil {
-			return "", err
-		}
-		common := root.child("CommonData")
-		if common == nil {
-			return "", fmt.Errorf("document has no CommonData")
-		}
-		attrs := ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: tplID}, {Name: xml.Name{Local: "BaseLoc"}, Value: "/" + loc}, {Name: xml.Name{Local: "ZOrder"}, Value: zOrder}}
-		attrs.add("Name", title)
-		fragment, err := common.containerXML("TemplatePage", attrs, nil)
-		if err != nil {
-			return "", err
-		}
-		var patched []byte
-		if common.open == common.end {
-			patched = editorAppendStructure(docData, common, fragment)
-		} else {
-			at := common.close
-			if node := common.child("DefaultCS"); node != nil {
-				at = node.start
-			}
-			patched = editorPatchXML(docData, []editorXMLPatch{{at, at, fragment}})
-		}
-		docPath := baseReader.resolvePackagePath(baseReader.documentRoot)
-		nextReader := *baseReader
-		nextReader.encHold = nil
-		nextReader.files = maps.Clone(baseReader.files)
-		if nextReader.files == nil {
-			nextReader.files = make(map[string][]byte, 2)
-		}
-		nextReader.fileNames = maps.Clone(baseReader.ensureFileNames())
-		if nextReader.fileNames == nil {
-			nextReader.fileNames = make(map[string]bool, 2)
-		}
-		nextReader.files[loc] = data
-		nextReader.fileNames[loc] = true
-		nextReader.files[docPath] = patched
-		nextReader.fileNames[docPath] = true
-		nextDoc := *baseSource.document
-		nextDoc.CommonData.TemplatePage = append(slices.Clone(baseSource.document.CommonData.TemplatePage), TemplatePage{ID: tplID, Name: title, BaseLoc: "/" + loc, ZOrder: zOrder})
-		nextReader.doc = &nextDoc
-		nextSource := *baseSource
-		nextSource.reader = &nextReader
-		nextSource.document = &nextDoc
-		nextSource.appendOnlyFiles = maps.Clone(baseSource.appendOnlyFiles)
-		nextSource.recordAppendOnlyFiles(map[string][]byte{loc: data, docPath: patched})
-		e.resources = append(e.resources, resource)
-		e.source = &nextSource
-		if e.ownedReader == baseReader {
-			e.ownedReader = &nextReader
-			e.ownedOwner = e
-			e.ownedTx = e.transactionChanges
-		}
-		committed = true
-		return tplID, nil
-	}
-	e.resources = append(e.resources, resource)
-	committed = true
-	return tplID, nil
-}
-
-// usedOwnedTemplates 返回当前文档页面实际引用的托管模板页定义与文件路径集合
-// 返回: []TemplatePage 模板定义清单, map[string]bool 模板文件路径集合
-func (e *Editor) usedOwnedTemplates() ([]TemplatePage, map[string]bool) {
-	usedIDs := make(map[string]bool)
-	for _, page := range e.pages {
-		for _, tpl := range page.Template {
-			if id := editorResourceID(tpl.TemplateID); id != "" {
-				usedIDs[id] = true
-			}
-		}
-	}
-	if len(usedIDs) == 0 {
-		return nil, nil
-	}
-	var list []TemplatePage
-	files := make(map[string]bool)
-	for _, resource := range e.resources {
-		tpl, ok := parseOwnedTemplateResource(resource)
-		if !ok || !usedIDs[editorResourceID(tpl.ID)] {
-			continue
-		}
-		list = append(list, tpl)
-		files[resource.name] = true
-	}
-	return list, files
-}
-
-// scanImageMasksFast 单遍零反射扫描UTF-8 XML中ImageObject的蒙版与关联资源标识，遇特殊编码或异常语法返回false回退标准库
-// 入参: data XML原始字节
-// 返回: []string 需禁止有损处理的规范资源ID列表, bool 是否完成快速扫描
-func scanImageMasksFast(data []byte) ([]string, bool) {
-	if len(data) < 12 {
-		return nil, false
-	}
-	pos := 0
-	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		pos = 3
-	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
-		return nil, false
-	}
-	s := fastDocScanner{ctx: context.Background(), data: data, pos: pos}
-	var masked []string
-	n := len(data)
-	for s.pos < n {
-		lt := bytes.IndexByte(data[s.pos:], '<')
-		if lt < 0 {
-			break
-		}
-		s.pos += lt
-		if s.pos+1 >= n {
-			return nil, false
-		}
-		next := data[s.pos+1]
-		if next == '!' {
-			if s.pos+4 <= n && data[s.pos+2] == '-' && data[s.pos+3] == '-' {
-				s.pos += 4
-				if !s.skipComment() {
-					return nil, false
-				}
-				continue
-			}
-			if s.pos+9 <= n && bytes.Equal(data[s.pos:s.pos+9], []byte("<![CDATA[")) {
-				idx := bytes.Index(data[s.pos+9:], []byte("]]>"))
-				if idx < 0 {
-					return nil, false
-				}
-				s.pos += 9 + idx + 3
-				continue
-			}
-			return nil, false
-		}
-		if next == '?' {
-			s.pos += 2
-			if !s.skipPI() {
-				return nil, false
-			}
-			continue
-		}
-		if next == '/' {
-			gt := bytes.IndexByte(data[s.pos+2:], '>')
-			if gt < 0 {
-				return nil, false
-			}
-			s.pos += 2 + gt + 1
-			continue
-		}
-		p := s.pos + 1
-		nameStart := p
-		colon := -1
-		for p < n {
-			c := data[p]
-			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
-				break
-			}
-			if c == ':' {
-				if colon >= 0 {
-					return nil, false
-				}
-				colon = p
-			}
-			p++
-		}
-		if p == nameStart || p >= n {
-			return nil, false
-		}
-		local := data[nameStart:p]
-		if colon >= 0 {
-			local = data[colon+1 : p]
-		}
-		if len(local) != 11 || string(local) != "ImageObject" {
-			endPos, _, ok := scanXMLTagEnd(data, p)
-			if !ok {
-				return nil, false
-			}
-			s.pos = endPos
-			continue
-		}
-		var resourceID, substitution string
-		hasMask := false
-		for {
-			for p < n && isXMLSpace(data[p]) {
-				p++
-			}
-			if p >= n {
-				return nil, false
-			}
-			if data[p] == '>' {
-				p++
-				break
-			}
-			if data[p] == '/' {
-				if p+1 >= n || data[p+1] != '>' {
-					return nil, false
-				}
-				p += 2
-				break
-			}
-			aStart := p
-			aColon := -1
-			for p < n {
-				c := data[p]
-				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
-					break
-				}
-				if c == ':' {
-					aColon = p
-				}
-				p++
-			}
-			aEnd := p
-			for p < n && isXMLSpace(data[p]) {
-				p++
-			}
-			if aEnd == aStart || p >= n || data[p] != '=' {
-				return nil, false
-			}
-			p++
-			for p < n && isXMLSpace(data[p]) {
-				p++
-			}
-			if p >= n || (data[p] != '"' && data[p] != '\'') {
-				return nil, false
-			}
-			quote := data[p]
-			p++
-			vStart := p
-			for p < n && data[p] != quote {
-				if data[p] == '<' {
-					return nil, false
-				}
-				p++
-			}
-			if p >= n {
-				return nil, false
-			}
-			val := data[vStart:p]
-			p++
-			aLocal := data[aStart:aEnd]
-			if aColon >= 0 {
-				aLocal = data[aColon+1 : aEnd]
-			}
-			switch string(aLocal) {
-			case "ResourceID":
-				v, ok := decodeXMLAttrValue(val)
-				if !ok {
-					return nil, false
-				}
-				resourceID = editorResourceID(v)
-			case "Substitution":
-				v, ok := decodeXMLAttrValue(val)
-				if !ok {
-					return nil, false
-				}
-				substitution = editorResourceID(v)
-			case "ImageMask":
-				v, ok := decodeXMLAttrValue(val)
-				if !ok {
-					return nil, false
-				}
-				if id := editorResourceID(v); id != "" {
-					masked = append(masked, id)
-					hasMask = true
-				}
-			}
-		}
-		if hasMask {
-			if resourceID != "" {
-				masked = append(masked, resourceID)
-			}
-			if substitution != "" {
-				masked = append(masked, substitution)
-			}
-		}
-		s.pos = p
-	}
-	return masked, true
 }
