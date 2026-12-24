@@ -611,6 +611,7 @@ func (p *pdfImporter) compositePattern(paint pdfgo.Paint) (*pdfCompositePattern,
 		return nil, fmt.Errorf("invalid PDF tiling pattern bounds")
 	}
 	local := *p
+	local.compositeNodes = nil
 	local.matrix = matrix
 	local.matrix[4] -= box.X
 	local.matrix[5] -= box.Y

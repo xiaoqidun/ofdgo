@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"sync"
 
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -52,6 +53,22 @@ var Inv255LUT32 = func() [256]float32 {
 	}
 	return lut
 }()
+
+// groupConvertBatchPool 跨透明组空间转换复用256像素批量转换暂存区以消除每像素堆分配
+var groupConvertBatchPool = sync.Pool{
+	New: func() any { return &groupConvertBatch{} },
+}
+
+// groupConvertBatch 保存单批次跨空间透明组颜色转换所需的输入输出与像素元数据缓冲
+type groupConvertBatch struct {
+	src     [compositeCancelInterval * 4]float64
+	dst     [compositeCancelInterval * 4]float64
+	uniqIdx [compositeCancelInterval]int
+	idx     [compositeCancelInterval]int
+	eff     [compositeCancelInterval]float64
+	shape   [compositeCancelInterval]float64
+	bounded [compositeCancelInterval]bool
+}
 
 // BlendMode32 预映射PDF混合模式枚举，避免逐像素内循环重复字符串比较
 type BlendMode32 uint8
@@ -389,6 +406,18 @@ func validateCompositePixel(pixel CompositePixel, components int, checkShapeEffe
 	return nil
 }
 
+// compositeValuesSame 比较前n个颜色分量是否完全一致，用于跨空间转换批内与跨批去重
+// 入参: a 左颜色分量, b 右颜色分量, n 有效通道数
+// 返回: bool 是否完全一致
+func compositeValuesSame(a, b [4]float64, n int) bool {
+	for k := range n {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
+}
+
 // compositePixelSame 按有效通道内联比较两个合成像素，避免通用大结构体逐字节比较
 // 入参: a 左像素指针, b 右像素指针, n 有效通道数
 // 返回: bool 是否一致
@@ -442,6 +471,228 @@ func compositePixelColorValidFast(p *CompositePixel, n int) bool {
 	return true
 }
 
+// blendLuminosity64 计算双精度非分离混合加色亮度
+// 入参: c 加色分量
+// 返回: float64 亮度值
+func blendLuminosity64(c [4]float64) float64 {
+	return .3*c[0] + .59*c[1] + .11*c[2]
+}
+
+// blendSaturation64 计算双精度非分离混合加色饱和度
+// 入参: c 加色分量
+// 返回: float64 饱和度
+func blendSaturation64(c [4]float64) float64 {
+	return math.Max(c[0], math.Max(c[1], c[2])) - math.Min(c[0], math.Min(c[1], c[2]))
+}
+
+// blendSetSaturation64 保持分量顺序调整双精度加色饱和度
+// 入参: c 加色分量, saturation 目标饱和度
+// 返回: [4]float64 调整后分量
+func blendSetSaturation64(c [4]float64, saturation float64) [4]float64 {
+	minimum := math.Min(c[0], math.Min(c[1], c[2]))
+	span := blendSaturation64(c)
+	for i := 0; i < 3; i++ {
+		if span == 0 {
+			c[i] = 0
+		} else {
+			c[i] = (c[i] - minimum) * saturation / span
+		}
+	}
+	return c
+}
+
+// blendSetLuminosity64 按PDF规范调整双精度加色亮度并压缩超界分量
+// 入参: c 加色分量, luminosity 目标亮度
+// 返回: [4]float64 调整后分量
+func blendSetLuminosity64(c [4]float64, luminosity float64) [4]float64 {
+	delta := luminosity - blendLuminosity64(c)
+	for i := 0; i < 3; i++ {
+		c[i] += delta
+	}
+	minimum, maximum := math.Min(c[0], math.Min(c[1], c[2])), math.Max(c[0], math.Max(c[1], c[2]))
+	if minimum < 0 {
+		for i := 0; i < 3; i++ {
+			c[i] = luminosity + (c[i]-luminosity)*luminosity/(luminosity-minimum)
+		}
+	}
+	if maximum > 1 {
+		for i := 0; i < 3; i++ {
+			c[i] = luminosity + (c[i]-luminosity)*(1-luminosity)/(maximum-luminosity)
+		}
+	}
+	return c
+}
+
+// separableBlend64 计算双精度可分离混合单通道结果
+// 入参: backdrop 背景分量, source 源分量, mode 混合模式
+// 返回: float64 混合分量
+func separableBlend64(backdrop, source float64, mode pdfgo.Name) float64 {
+	switch mode {
+	case "Multiply":
+		return backdrop * source
+	case "Screen":
+		return backdrop + source - backdrop*source
+	case "Overlay":
+		if backdrop <= .5 {
+			return 2 * backdrop * source
+		}
+		return 1 - 2*(1-backdrop)*(1-source)
+	case "Darken":
+		return math.Min(backdrop, source)
+	case "Lighten":
+		return math.Max(backdrop, source)
+	case "ColorDodge":
+		if backdrop == 0 {
+			return 0
+		}
+		if source == 1 {
+			return 1
+		}
+		return math.Min(1, backdrop/(1-source))
+	case "ColorBurn":
+		if backdrop == 1 {
+			return 1
+		}
+		if source == 0 {
+			return 0
+		}
+		return 1 - math.Min(1, (1-backdrop)/source)
+	case "HardLight":
+		if source <= .5 {
+			return 2 * backdrop * source
+		}
+		return 1 - 2*(1-backdrop)*(1-source)
+	case "SoftLight":
+		if source <= .5 {
+			return backdrop - (1-2*source)*backdrop*(1-backdrop)
+		}
+		d := math.Sqrt(backdrop)
+		if backdrop <= .25 {
+			d = ((16*backdrop-12)*backdrop + 4) * backdrop
+		}
+		return backdrop + (2*source-1)*(d-backdrop)
+	case "Difference":
+		return math.Abs(backdrop - source)
+	case "Exclusion":
+		return backdrop + source - 2*backdrop*source
+	}
+	return source
+}
+
+// blendColorSpace64 按PDF透明规范计算已校验双精度分量的同空间混合结果
+// 入参: model 颜色空间模型名, comps 通道数, backdrop 背景分量, source 源分量, mode 混合模式
+// 返回: [4]float64 混合分量
+func blendColorSpace64(model pdfgo.Name, comps int, backdrop, source [4]float64, mode pdfgo.Name) [4]float64 {
+	if NormalBlend(mode) {
+		return source
+	}
+	if mode == "Hue" || mode == "Saturation" || mode == "Color" || mode == "Luminosity" {
+		if model == "DeviceGray" {
+			if mode == "Luminosity" {
+				return source
+			}
+			return backdrop
+		}
+		b, c := backdrop, source
+		if model == "DeviceCMYK" {
+			for i := 0; i < 3; i++ {
+				b[i], c[i] = 1-b[i], 1-c[i]
+			}
+		}
+		result := b
+		switch mode {
+		case "Hue":
+			result = blendSetLuminosity64(blendSetSaturation64(c, blendSaturation64(b)), blendLuminosity64(b))
+		case "Saturation":
+			result = blendSetLuminosity64(blendSetSaturation64(b, blendSaturation64(c)), blendLuminosity64(b))
+		case "Color":
+			result = blendSetLuminosity64(c, blendLuminosity64(b))
+		case "Luminosity":
+			result = blendSetLuminosity64(b, blendLuminosity64(c))
+		}
+		if model == "DeviceCMYK" {
+			for i := 0; i < 3; i++ {
+				result[i] = 1 - result[i]
+			}
+			result[3] = backdrop[3]
+			if mode == "Luminosity" {
+				result[3] = source[3]
+			}
+		}
+		return result
+	}
+	var result [4]float64
+	if model == "DeviceCMYK" {
+		for i := range comps {
+			result[i] = 1 - separableBlend64(1-backdrop[i], 1-source[i], mode)
+		}
+		return result
+	}
+	for i := range comps {
+		result[i] = separableBlend64(backdrop[i], source[i], mode)
+	}
+	return result
+}
+
+// applyGroupBlend64 将已转换到父空间的非预乘组色按标准混合模式原地合成至目标像素
+// 入参: cur 父组当前像素指针, src 源组非预乘分量, model 父空间模型名, comps 父空间通道数, effAlpha 有效不透明度, shape 组形状, bounded 是否受形状上界约束, mode 混合模式
+func applyGroupBlend64(cur *CompositePixel, src [4]float64, model pdfgo.Name, comps int, effAlpha, shape float64, bounded bool, mode pdfgo.Name) {
+	var combined float64
+	if cur.Alpha == 0 {
+		combined = effAlpha
+		for k := range comps {
+			cur.Values[k] = src[k]
+		}
+	} else if NormalBlend(mode) {
+		if effAlpha == 1 {
+			combined = 1
+			for k := range comps {
+				cur.Values[k] = src[k]
+			}
+		} else {
+			invA := 1 - effAlpha
+			combined = effAlpha + cur.Alpha*invA
+			wB := invA * cur.Alpha
+			for k := range comps {
+				v := (wB*cur.Values[k] + effAlpha*src[k]) / combined
+				if v < 0 {
+					v = 0
+				} else if v > 1 {
+					v = 1
+				}
+				cur.Values[k] = v
+			}
+		}
+	} else {
+		blended := blendColorSpace64(model, comps, cur.Values, src, mode)
+		ba := cur.Alpha
+		combined = effAlpha + ba*(1-effAlpha)
+		invSrc := 1 - effAlpha
+		invBg := 1 - ba
+		for k := range comps {
+			if effAlpha == 1 && blended[k] == src[k] {
+				cur.Values[k] = src[k]
+				continue
+			}
+			v := (invSrc*ba*cur.Values[k] + effAlpha*(invBg*src[k]+ba*blended[k])) / combined
+			if v < 0 {
+				v = 0
+			} else if v > 1 {
+				v = 1
+			}
+			cur.Values[k] = v
+		}
+	}
+	cur.Alpha = combined
+	eff := effAlpha + cur.Effect*(1-effAlpha)
+	shp := shape + cur.Shape*(1-shape)
+	if bounded && eff > shp {
+		eff = shp
+	}
+	cur.Effect = eff
+	cur.Shape = shp
+}
+
 // CompositeGroupRegion 在组覆盖区域合成像素，保留原栅格及形状贡献
 // 入参: ctx 取消Context, pixels 父组输出, initial 初始背景，nil表示全零隔离初始背景, result 组结果, stride 行跨度, region 覆盖区域, space 组空间, parent 父空间, opacity 组不透明度, mask 蒙版, mode 混合模式, intent 渲染意图, conversion 设备转换函数
 // 返回: error 缓冲、区域、颜色或混合错误
@@ -465,13 +716,139 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 	}
 	components, parentComponents := space.Components(), parent.Components()
 	sameSpace := space.Equal(parent)
-	sameNormal := sameSpace && NormalBlend(mode) && components > 0 && components <= 4
+	sameFast := sameSpace && components > 0 && components <= 4
+	var converter pdfgo.ColorConverter
+	var batch *groupConvertBatch
+	crossFast := false
+	if !sameSpace && components > 0 && components <= 4 && parentComponents > 0 && parentComponents <= 4 {
+		if conv, convErr := parent.PrepareConversion(space, intent, conversion); convErr == nil {
+			converter = conv
+			batch = groupConvertBatchPool.Get().(*groupConvertBatch)
+			defer groupConvertBatchPool.Put(batch)
+			crossFast = true
+		}
+	}
+	parentModel := parent.Model
 	var target pdfgo.ColorantPixel
-	var zero, cg, src [4]float64
+	var zero, cg, src, convCacheSrc, convCacheDst, lastBatchSrc [4]float64
 	var zeroPixel CompositePixel
 	var previous, previousInitial, previousResult, composed CompositePixel
 	var previousAlpha float64
 	ready := false
+	hasConvCache := false
+	fallbackOne := func(i int, alpha float64) error {
+		pixel := &result[i]
+		cur := &pixels[i]
+		init := &zeroPixel
+		if initial != nil {
+			init = &initial[i]
+		}
+		if ready && alpha == previousAlpha && compositePixelSame(pixel, &previousResult, components) && compositePixelSame(cur, &previous, parentComponents) && compositePixelSame(init, &previousInitial, components) {
+			*cur = composed
+			return nil
+		}
+		previous, previousInitial, previousResult, previousAlpha = *cur, *init, *pixel, alpha
+		target.Values = cur.Values[:parentComponents]
+		target.Alpha = cur.Alpha
+		target.Shape = cur.Shape
+		target.Effect = cur.Effect
+		var initPixel pdfgo.ColorantPixel
+		if initial != nil {
+			initPixel = pdfgo.ColorantPixel{Values: init.Values[:components], Alpha: init.Alpha, Shape: init.Shape, Effect: init.Effect}
+		} else {
+			initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
+		}
+		resPixel := pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect}
+		if !sameSpace && init.Alpha != 0 {
+			if err := validateCompositePixel(*init, components, false); err != nil {
+				return err
+			}
+			if err := validateCompositePixel(*pixel, components, true); err != nil {
+				return err
+			}
+			initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
+			if pixel.Effect == 0 {
+				resPixel = pdfgo.ColorantPixel{Values: zero[:components], Shape: pixel.Shape}
+			} else {
+				for k := range components {
+					var rp float64
+					if pixel.Alpha != 0 {
+						rp = pixel.Values[k] * pixel.Alpha
+					}
+					v := (rp - init.Values[k]*init.Alpha*(1-pixel.Effect)) / pixel.Effect
+					if v < 0 {
+						v = 0
+					} else if v > 1 {
+						v = 1
+					}
+					cg[k] = v
+				}
+				resPixel = pdfgo.ColorantPixel{Values: cg[:components], Alpha: pixel.Effect, Shape: pixel.Shape, Effect: pixel.Effect}
+			}
+		}
+		if err := compositor.Composite(&target, initPixel, resPixel, alpha); err != nil {
+			return err
+		}
+		cur.Alpha, cur.Effect, cur.Shape = target.Alpha, target.Effect, target.Shape
+		composed, ready = *cur, true
+		return nil
+	}
+	flushCrossBatch := func(bn, un int) error {
+		if bn == 0 {
+			return nil
+		}
+		if err := converter.ConvertSlice(batch.dst[:un*parentComponents], batch.src[:un*components]); err != nil {
+			for k := range bn {
+				idx := batch.idx[k]
+				a := opacity
+				if mask != nil {
+					a *= mask[idx]
+				}
+				if ferr := fallbackOne(idx, a); ferr != nil {
+					return ferr
+				}
+			}
+			return nil
+		}
+		lastValid := false
+		var lastDst [4]float64
+		for k := range bn {
+			var dstVals [4]float64
+			u := batch.uniqIdx[k]
+			off := u * parentComponents
+			valid := true
+			for c := range parentComponents {
+				v := batch.dst[off+c]
+				if !(v >= 0 && v <= 1) {
+					valid = false
+					break
+				}
+				dstVals[c] = v
+			}
+			idx := batch.idx[k]
+			if !valid {
+				a := opacity
+				if mask != nil {
+					a *= mask[idx]
+				}
+				if ferr := fallbackOne(idx, a); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+			applyGroupBlend64(&pixels[idx], dstVals, parentModel, parentComponents, batch.eff[k], batch.shape[k], batch.bounded[k], mode)
+			if u == un-1 {
+				lastDst = dstVals
+				lastValid = true
+			}
+		}
+		if lastValid {
+			convCacheSrc = lastBatchSrc
+			convCacheDst = lastDst
+			hasConvCache = true
+		}
+		return nil
+	}
 	for y := region.Min.Y; y < region.Max.Y; y++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -484,6 +861,7 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 				}
 			}
 			end := min(chunk+compositeCancelInterval, rowEnd)
+			bn, un := 0, 0
 			for i := chunk; i < end; i++ {
 				alpha := opacity
 				if mask != nil {
@@ -498,7 +876,7 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 				if pixel.Effect == 0 && pixel.Shape == 0 && pixel.Alpha == 0 && init.Alpha == 0 && alpha >= 0 && alpha <= 1 && ((cur.Alpha == 0 && cur.Effect == 0 && cur.Shape == 0) || compositePixelValidFast(cur, parentComponents)) {
 					continue
 				}
-				if sameNormal && alpha >= 0 && alpha <= 1 && compositePixelValidFast(cur, components) && compositePixelValidFast(pixel, components) && (initial == nil || compositePixelColorValidFast(init, components)) {
+				if (sameFast || crossFast) && alpha >= 0 && alpha <= 1 && compositePixelValidFast(cur, parentComponents) && compositePixelValidFast(pixel, components) && (initial == nil || compositePixelColorValidFast(init, components)) {
 					effAlpha := pixel.Effect * alpha
 					if effAlpha == 0 {
 						cur.Shape += pixel.Shape * (1 - cur.Shape)
@@ -525,90 +903,49 @@ func CompositeGroupRegion(ctx context.Context, pixels, initial, result []Composi
 							src[k] = v
 						}
 					}
-					var combined float64
-					if cur.Alpha == 0 {
-						combined = effAlpha
-						for k := range components {
-							cur.Values[k] = src[k]
-						}
-					} else if effAlpha == 1 {
-						combined = 1
-						for k := range components {
-							cur.Values[k] = src[k]
-						}
-					} else {
-						invA := 1 - effAlpha
-						combined = effAlpha + cur.Alpha*invA
-						wB := invA * cur.Alpha
-						for k := range components {
-							v := (wB*cur.Values[k] + effAlpha*src[k]) / combined
-							if v < 0 {
-								v = 0
-							} else if v > 1 {
-								v = 1
-							}
-							cur.Values[k] = v
-						}
-					}
 					bounded := cur.Effect <= cur.Shape && pixel.Effect <= pixel.Shape
-					cur.Alpha = combined
-					eff := effAlpha + cur.Effect*(1-effAlpha)
-					shp := pixel.Shape + cur.Shape*(1-pixel.Shape)
-					if bounded && eff > shp {
-						eff = shp
+					if sameFast {
+						applyGroupBlend64(cur, src, parentModel, components, effAlpha, pixel.Shape, bounded, mode)
+						continue
 					}
-					cur.Effect = eff
-					cur.Shape = shp
-					continue
-				}
-				if ready && alpha == previousAlpha && compositePixelSame(pixel, &previousResult, components) && compositePixelSame(cur, &previous, parentComponents) && compositePixelSame(init, &previousInitial, components) {
-					*cur = composed
-					continue
-				}
-				previous, previousInitial, previousResult, previousAlpha = *cur, *init, *pixel, alpha
-				target.Values = cur.Values[:parentComponents]
-				target.Alpha = cur.Alpha
-				target.Shape = cur.Shape
-				target.Effect = cur.Effect
-				var initPixel pdfgo.ColorantPixel
-				if initial != nil {
-					initPixel = pdfgo.ColorantPixel{Values: init.Values[:components], Alpha: init.Alpha, Shape: init.Shape, Effect: init.Effect}
-				} else {
-					initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
-				}
-				resPixel := pdfgo.ColorantPixel{Values: pixel.Values[:components], Alpha: pixel.Alpha, Shape: pixel.Shape, Effect: pixel.Effect}
-				if !sameSpace && init.Alpha != 0 {
-					if err := validateCompositePixel(*init, components, false); err != nil {
-						return err
+					if bn == 0 && hasConvCache && compositeValuesSame(src, convCacheSrc, components) {
+						applyGroupBlend64(cur, convCacheDst, parentModel, parentComponents, effAlpha, pixel.Shape, bounded, mode)
+						continue
 					}
-					if err := validateCompositePixel(*pixel, components, true); err != nil {
-						return err
-					}
-					initPixel = pdfgo.ColorantPixel{Values: zero[:components]}
-					if pixel.Effect == 0 {
-						resPixel = pdfgo.ColorantPixel{Values: zero[:components], Shape: pixel.Shape}
+					var u int
+					if un > 0 && compositeValuesSame(src, lastBatchSrc, components) {
+						u = un - 1
 					} else {
+						u = un
+						off := un * components
 						for k := range components {
-							var rp float64
-							if pixel.Alpha != 0 {
-								rp = pixel.Values[k] * pixel.Alpha
-							}
-							v := (rp - init.Values[k]*init.Alpha*(1-pixel.Effect)) / pixel.Effect
-							if v < 0 {
-								v = 0
-							} else if v > 1 {
-								v = 1
-							}
-							cg[k] = v
+							batch.src[off+k] = src[k]
 						}
-						resPixel = pdfgo.ColorantPixel{Values: cg[:components], Alpha: pixel.Effect, Shape: pixel.Shape, Effect: pixel.Effect}
+						lastBatchSrc = src
+						un++
 					}
+					batch.uniqIdx[bn] = u
+					batch.idx[bn] = i
+					batch.eff[bn] = effAlpha
+					batch.shape[bn] = pixel.Shape
+					batch.bounded[bn] = bounded
+					bn++
+					continue
 				}
-				if err := compositor.Composite(&target, initPixel, resPixel, alpha); err != nil {
+				if bn > 0 {
+					if err := flushCrossBatch(bn, un); err != nil {
+						return err
+					}
+					bn, un = 0, 0
+				}
+				if err := fallbackOne(i, alpha); err != nil {
 					return err
 				}
-				cur.Alpha, cur.Effect, cur.Shape = target.Alpha, target.Effect, target.Shape
-				composed, ready = *cur, true
+			}
+			if bn > 0 {
+				if err := flushCrossBatch(bn, un); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -15,9 +15,11 @@
 package webui
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"cmp"
+	"compress/flate"
 	"context"
 	"crypto"
 	"crypto/sha256"
@@ -119,6 +121,9 @@ var svgBufferPool = sync.Pool{
 		return buf
 	},
 }
+
+// typeHasFloatCache 缓存反射类型树是否包含浮点字段，供sanitizeJSONFloats零反射跳过纯整型与字符串结构
+var typeHasFloatCache sync.Map
 
 // openOptions 打开OFD文档选项
 type openOptions struct {
@@ -394,6 +399,11 @@ type pageSVG struct {
 	Height        float64             `json:"height"`
 	SVG           string              `json:"svg"`
 	SVGBytes      []byte              `json:"-"`
+	BitmapMode    bool                `json:"bitmapMode,omitempty"`
+	BitmapMIME    string              `json:"bitmapMime,omitempty"`
+	BitmapWidth   int                 `json:"bitmapWidth,omitempty"`
+	BitmapHeight  int                 `json:"bitmapHeight,omitempty"`
+	BitmapBytes   []byte              `json:"-"`
 	TrustedSVG    bool                `json:"trustedSvg,omitempty"`
 	SVGPrefixSafe bool                `json:"svgPrefixSafe,omitempty"`
 	HasOpenAction *bool               `json:"hasOpenAction,omitempty"`
@@ -432,6 +442,12 @@ type DirectRenderPageResult struct {
 	Width           float64
 	Height          float64
 	PreviewOnly     bool
+	BitmapMode      bool
+	BitmapMIME      string
+	BitmapWidth     int
+	BitmapHeight    int
+	BitmapBytes     []byte
+	DetachedBlobs   bool
 	TrustedSVG      bool
 	SVGPrefixSafe   bool
 	TextDeferred    bool
@@ -446,11 +462,12 @@ type DirectRenderPageResult struct {
 	Images          []DirectRenderImage
 }
 
-// renderPreviewHooks 封装原生直通的资源前缀、权威判存与只读零克隆选项
+// renderPreviewHooks 封装原生直通的资源前缀、权威判存、位图直出与只读零克隆选项
 type renderPreviewHooks struct {
 	imageURLPrefix    string
 	knownResource     func(name string) bool
 	readOnlyResources bool
+	rawBitmap         bool
 }
 
 // memoryStats 保存Go运行时堆活跃与系统内存指标
@@ -619,13 +636,27 @@ type pageTextRun struct {
 // exportOptions 保存单次导出解析出的扩展编码参数与输出口令配置
 type exportOptions struct {
 	jpegQuality       int
+	minQuality        int
 	maxSide           int
+	maxBytes          int
+	allowJpegFallback bool
 	fallbackRasterDPI float64
 	ooxExport         ofdgo.OOXExportOptions
 	hasOOXExport      bool
 	outputPassword    []byte
 	sourcePassword    []byte
 	keepPassword      bool
+}
+
+// zipPageTextSplitter 流式拆分RenderToZIPContext产出的多页TXT条目，复用单解压器与单输出缓冲避免整包常驻内存
+type zipPageTextSplitter struct {
+	start       int
+	texts       []string
+	buf         bytes.Buffer
+	outBuf      bytes.Buffer
+	flateReader io.ReadCloser
+	fallback    bool
+	done        bool
 }
 
 // pageBoxInfo 按页索引缓存真实区域，valid区分未读取与零值区域
@@ -948,18 +979,332 @@ func fnv64aString(s string) uint64 {
 	return h
 }
 
-// sanitizeJSONFloats 将值内部非有限浮点规整为零，供JSON编码回退时避免NaN或Inf触发整对象失败
+// sameBackendInstance 零反射优先比较两个渲染后端实例是否一致，仅在极罕见不可比较自定义值类型时回退DeepEqual
+// 入参: a 左后端, b 右后端
+// 返回: bool 是否一致
+func sameBackendInstance(a, b ofdgo.Backend) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if _, okA := a.(ofdgo.DefaultBackend); okA {
+		_, okB := b.(ofdgo.DefaultBackend)
+		return okB
+	}
+	if pA, okA := a.(*ofdgo.DefaultBackend); okA {
+		pB, okB := b.(*ofdgo.DefaultBackend)
+		return okB && (pA == pB || (pA != nil && pB != nil && *pA == *pB))
+	}
+	if a.Name() != b.Name() {
+		return false
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if ta.Comparable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// sameRenderBackends 按显式字段零反射比较两组渲染后端配置是否一致
+// 入参: a 左后端组合, b 右后端组合
+// 返回: bool 是否一致
+func sameRenderBackends(a, b ofdgo.RenderBackends) bool {
+	return sameBackendInstance(a.FontResources, b.FontResources) &&
+		sameBackendInstance(a.Fonts, b.Fonts) &&
+		sameBackendInstance(a.Geometry, b.Geometry) &&
+		sameBackendInstance(a.Compiler, b.Compiler) &&
+		sameBackendInstance(a.Raster, b.Raster) &&
+		sameBackendInstance(a.SVG, b.SVG) &&
+		sameBackendInstance(a.PDF, b.PDF) &&
+		sameBackendInstance(a.XPS, b.XPS)
+}
+
+// equalInvoiceFact 零反射显式字段比对两条发票业务事实是否一致
+// 入参: a 左事实, b 右事实
+// 返回: bool 是否一致
+func equalInvoiceFact(a, b ofdgo.InvoiceFact) bool {
+	if a.Name != b.Name || a.Namespace != b.Namespace || a.Value != b.Value || a.Context != b.Context ||
+		a.Unit != b.Unit || a.Decimals != b.Decimals || a.Precision != b.Precision || a.Nil != b.Nil ||
+		a.Source != b.Source || !slices.Equal(a.Dimensions, b.Dimensions) || len(a.References) != len(b.References) {
+		return false
+	}
+	for i := range a.References {
+		if a.References[i].PageID != b.References[i].PageID || !slices.Equal(a.References[i].ObjectIDs, b.References[i].ObjectIDs) {
+			return false
+		}
+	}
+	return true
+}
+
+// equalInvoiceItems 零反射显式字段比对两组发票明细列表是否一致
+// 入参: a 左明细切片, b 右明细切片
+// 返回: bool 是否一致
+func equalInvoiceItems(a, b []ofdgo.InvoiceItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Specification != b[i].Specification || a[i].Unit != b[i].Unit ||
+			a[i].Quantity != b[i].Quantity || a[i].UnitPrice != b[i].UnitPrice || a[i].Amount != b[i].Amount ||
+			a[i].TaxRate != b[i].TaxRate || a[i].TaxAmount != b[i].TaxAmount || len(a[i].Fields) != len(b[i].Fields) {
+			return false
+		}
+		for j := range a[i].Fields {
+			if !equalInvoiceFact(a[i].Fields[j], b[i].Fields[j]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// probeEncodedImageDimensions 零解码读取PNG IHDR或JPEG SOF头提取位图像素宽高
+// 入参: data 已编码图像字节, mime 图像MIME类型
+// 返回: int 像素宽度, int 像素高度
+func probeEncodedImageDimensions(data []byte, mime string) (int, int) {
+	if mime == "image/png" && len(data) >= 24 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return int(binary.BigEndian.Uint32(data[16:20])), int(binary.BigEndian.Uint32(data[20:24]))
+	}
+	if mime == "image/jpeg" && len(data) >= 4 && data[0] == 0xff && data[1] == 0xd8 {
+		for i := 2; i+1 < len(data); {
+			if data[i] != 0xff {
+				i++
+				continue
+			}
+			for i < len(data) && data[i] == 0xff {
+				i++
+			}
+			if i >= len(data) {
+				break
+			}
+			marker := data[i]
+			i++
+			if marker == 0xd9 || marker == 0xda {
+				break
+			}
+			if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+				continue
+			}
+			if i+2 > len(data) {
+				break
+			}
+			segLen := int(binary.BigEndian.Uint16(data[i : i+2]))
+			if segLen < 2 || i+segLen > len(data) {
+				break
+			}
+			if (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf) {
+				if segLen >= 7 {
+					h := int(binary.BigEndian.Uint16(data[i+3 : i+5]))
+					w := int(binary.BigEndian.Uint16(data[i+5 : i+7]))
+					return w, h
+				}
+				break
+			}
+			i += segLen
+		}
+	}
+	return 0, 0
+}
+
+// typeMayContainFloat 按类型缓存判定强类型树是否可能包含浮点或动态接口字段
+// 入参: t 待检反射类型
+// 返回: bool 是否需要递归检查浮点
+func typeMayContainFloat(t reflect.Type) bool {
+	if cached, ok := typeHasFloatCache.Load(t); ok {
+		return cached.(bool)
+	}
+	res := checkTypeMayContainFloat(t, make(map[reflect.Type]bool))
+	stored, _ := typeHasFloatCache.LoadOrStore(t, res)
+	return stored.(bool)
+}
+
+// checkTypeMayContainFloat 递归核查类型树是否包含Float32、Float64或Interface字段
+// 入参: t 待检反射类型, visiting 递归防重集合
+// 返回: bool 是否可能含浮点
+func checkTypeMayContainFloat(t reflect.Type, visiting map[reflect.Type]bool) bool {
+	if t == nil || visiting[t] {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Float32, reflect.Float64, reflect.Interface:
+		return true
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
+			return false
+		}
+		visiting[t] = true
+		defer delete(visiting, t)
+		return checkTypeMayContainFloat(t.Elem(), visiting)
+	case reflect.Map:
+		visiting[t] = true
+		defer delete(visiting, t)
+		return checkTypeMayContainFloat(t.Key(), visiting) || checkTypeMayContainFloat(t.Elem(), visiting)
+	case reflect.Struct:
+		visiting[t] = true
+		defer delete(visiting, t)
+		for i := range t.NumField() {
+			if checkTypeMayContainFloat(t.Field(i).Type, visiting) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sanitizeJSONFloats 将值内部非有限浮点规整为零，对基础标量、无浮点容器及强类型结构提供零反射快速通道
 // 入参: value 任意Go值
 // 返回: any 规整后的Go值
 func sanitizeJSONFloats(value any) any {
-	if value == nil {
-		return nil
+	switch v := value.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
+		[]byte, json.RawMessage, []string, []int, []bool, map[string]string, map[string]int, map[string]bool:
+		return value
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0.0
+		}
+		return value
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return float32(0)
+		}
+		return value
+	case []float64:
+		var out []float64
+		for i, f := range v {
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = 0
+			}
+		}
+		if out != nil {
+			return out
+		}
+		return value
+	case map[string]any:
+		var out map[string]any
+		for k, item := range v {
+			sanitized, changed := sanitizeJSONFloatFast(item)
+			if changed {
+				if out == nil {
+					out = make(map[string]any, len(v))
+					for ck, cv := range v {
+						out[ck] = cv
+					}
+				}
+				out[k] = sanitized
+			}
+		}
+		if out != nil {
+			return out
+		}
+		return value
+	case []any:
+		var out []any
+		for i, item := range v {
+			sanitized, changed := sanitizeJSONFloatFast(item)
+			if changed {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = sanitized
+			}
+		}
+		if out != nil {
+			return out
+		}
+		return value
 	}
-	v, changed := sanitizeJSONFloatValue(reflect.ValueOf(value), make(map[uintptr]bool))
+	rv := reflect.ValueOf(value)
+	if !typeMayContainFloat(rv.Type()) {
+		return value
+	}
+	v, changed := sanitizeJSONFloatValue(rv, make(map[uintptr]bool))
 	if !changed || !v.IsValid() {
 		return value
 	}
 	return v.Interface()
+}
+
+// sanitizeJSONFloatFast 零反射优先递归规整常见动态容器中的非有限浮点并返回是否变更
+// 入参: value 节点值
+// 返回: any 规整后值, bool 是否发生替换
+func sanitizeJSONFloatFast(value any) (any, bool) {
+	switch v := value.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
+		[]byte, json.RawMessage, []string, []int, []bool, map[string]string, map[string]int, map[string]bool:
+		return value, false
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0.0, true
+		}
+		return value, false
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return float32(0), true
+		}
+		return value, false
+	case []float64:
+		var out []float64
+		for i, f := range v {
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = 0
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return value, false
+	case map[string]any:
+		var out map[string]any
+		for k, item := range v {
+			sanitized, changed := sanitizeJSONFloatFast(item)
+			if changed {
+				if out == nil {
+					out = make(map[string]any, len(v))
+					for ck, cv := range v {
+						out[ck] = cv
+					}
+				}
+				out[k] = sanitized
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return value, false
+	case []any:
+		var out []any
+		for i, item := range v {
+			sanitized, changed := sanitizeJSONFloatFast(item)
+			if changed {
+				if out == nil {
+					out = slices.Clone(v)
+				}
+				out[i] = sanitized
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return value, false
+	}
+	rv := reflect.ValueOf(value)
+	if !typeMayContainFloat(rv.Type()) {
+		return value, false
+	}
+	out, changed := sanitizeJSONFloatValue(rv, make(map[uintptr]bool))
+	if !changed || !out.IsValid() {
+		return value, false
+	}
+	return out.Interface(), true
 }
 
 // sanitizeJSONFloatValue 递归检查并替换反射值中的非有限浮点数
@@ -2060,6 +2405,356 @@ func svgPathMergeFromJS(value platformValue) (ofdgo.SVGPathMergeOptions, error) 
 		opts.MaxBytes = v.Int()
 	}
 	return opts, nil
+}
+
+// isSVGASCIIControlOrSpace 判断字节是否为ASCII空白或控制字符
+// 入参: b 待检测字节
+// 返回: bool 是否为空白或控制字符
+func isSVGASCIIControlOrSpace(b byte) bool {
+	return b <= 0x20 || b == 0x7f
+}
+
+// isSVGIdentChar 判断字节是否为SVG标签或属性标识符字符
+// 入参: b 待检测字节
+// 返回: bool 是否为标识符字符
+func isSVGIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+// isSVGSafeLocalIDChar 判断字节是否为本地片段引用允许的安全字符
+// 入参: b 待检测字节
+// 返回: bool 是否安全
+func isSVGSafeLocalIDChar(b byte) bool {
+	return isSVGIdentChar(b) || b == '.' || b == ':'
+}
+
+// isSVGSafePlaceholderChar 判断字节是否为内部图片占位符允许的安全字符
+// 入参: b 待检测字节
+// 返回: bool 是否安全
+func isSVGSafePlaceholderChar(b byte) bool {
+	return isSVGIdentChar(b) || b == '.'
+}
+
+// matchSVGFoldIgnoreWS 从指定下标起忽略空白与控制符进行不区分大小写的子串匹配
+// 入参: data 字节切片, start 起始下标, pattern 小写模式串
+// 返回: bool 是否命中
+func matchSVGFoldIgnoreWS(data []byte, start int, pattern string) bool {
+	if len(pattern) == 0 || start >= len(data) {
+		return false
+	}
+	c0 := data[start]
+	if c0 >= 'A' && c0 <= 'Z' {
+		c0 += 'a' - 'A'
+	}
+	if c0 != pattern[0] {
+		return false
+	}
+	pos := start + 1
+	for pi := 1; pi < len(pattern); pi++ {
+		for pos < len(data) && isSVGASCIIControlOrSpace(data[pos]) {
+			pos++
+		}
+		if pos >= len(data) {
+			return false
+		}
+		c := data[pos]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != pattern[pi] {
+			return false
+		}
+		pos++
+	}
+	return true
+}
+
+// matchSVGAttrEquals 判断指定下标是否匹配目标属性名后接可选空白控制符与等号
+// 入参: data 字节切片, start 属性起始下标, name 小写属性名
+// 返回: int 等号后的下标，未命中返回-1
+func matchSVGAttrEquals(data []byte, start int, name string) int {
+	if start+len(name) >= len(data) {
+		return -1
+	}
+	if start > 0 && isSVGIdentChar(data[start-1]) {
+		return -1
+	}
+	for k := range len(name) {
+		c := data[start+k]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != name[k] {
+			return -1
+		}
+	}
+	pos := start + len(name)
+	for pos < len(data) && isSVGASCIIControlOrSpace(data[pos]) {
+		pos++
+	}
+	if pos < len(data) && data[pos] == '=' {
+		return pos + 1
+	}
+	return -1
+}
+
+// isSVGSafeHrefValue 严格校验href或xlink:href属性值是否属于绝对安全白名单
+// 入参: val 属性原始字节切片
+// 返回: bool 是否确认安全
+func isSVGSafeHrefValue(val []byte) bool {
+	if len(val) == 0 {
+		return false
+	}
+	for i := range val {
+		b := val[i]
+		if b == '&' || b == '\\' || isSVGASCIIControlOrSpace(b) {
+			return false
+		}
+	}
+	if val[0] == '#' {
+		return len(val) > 1
+	}
+	if bytes.HasPrefix(val, []byte("/__native/")) {
+		return len(val) > len("/__native/") && !bytes.Contains(val, []byte(".."))
+	}
+	if bytes.HasPrefix(val, []byte("ofdgo-image-")) {
+		if len(val) <= len("ofdgo-image-") {
+			return false
+		}
+		for i := len("ofdgo-image-"); i < len(val); i++ {
+			if !isSVGSafePlaceholderChar(val[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(val) > 5 && bytes.EqualFold(val[:5], []byte("blob:")) {
+		return true
+	}
+	if len(val) > 11 && bytes.EqualFold(val[:11], []byte("data:image/")) {
+		rest := val[11:]
+		semi := bytes.IndexByte(rest, ';')
+		if semi <= 0 {
+			return false
+		}
+		subtype := rest[:semi]
+		return bytes.EqualFold(subtype, []byte("png")) ||
+			bytes.EqualFold(subtype, []byte("jpeg")) ||
+			bytes.EqualFold(subtype, []byte("jpg")) ||
+			bytes.EqualFold(subtype, []byte("webp")) ||
+			bytes.EqualFold(subtype, []byte("gif")) ||
+			bytes.EqualFold(subtype, []byte("bmp"))
+	}
+	return false
+}
+
+// isSVGSafeLocalURLFunc 判断url(调用是否严格为本地片段引用且无外部地址或逃逸语法
+// 入参: data 字节切片, openParen 左括号所在下标
+// 返回: bool 是否为严格本地锚点引用
+func isSVGSafeLocalURLFunc(data []byte, openParen int) bool {
+	pos := openParen + 1
+	for pos < len(data) && (data[pos] == ' ' || data[pos] == '\t') {
+		pos++
+	}
+	if pos >= len(data) {
+		return false
+	}
+	var quote byte
+	if data[pos] == '"' || data[pos] == '\'' {
+		quote = data[pos]
+		pos++
+	}
+	if pos >= len(data) || data[pos] != '#' {
+		return false
+	}
+	pos++
+	idStart := pos
+	for pos < len(data) && isSVGSafeLocalIDChar(data[pos]) {
+		pos++
+	}
+	if pos == idStart {
+		return false
+	}
+	if quote != 0 {
+		if pos >= len(data) || data[pos] != quote {
+			return false
+		}
+		pos++
+	}
+	for pos < len(data) && (data[pos] == ' ' || data[pos] == '\t') {
+		pos++
+	}
+	return pos < len(data) && data[pos] == ')'
+}
+
+// isWASMSVGBytesSafe 零分配快速校验SVG字节流是否安全，安全边界不弱于前端sanitizeSVG
+// 入参: data SVG原始字节切片
+// 返回: bool 是否确认绝对安全，存在任何复杂或可疑语法均返回false交由前端完整净化
+func isWASMSVGBytesSafe(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	inTag := false
+	var tagQuote byte
+	for i := range data {
+		b := data[i]
+		if b == 0 {
+			return false
+		}
+		if inTag {
+			if b == '&' {
+				return false
+			}
+			if tagQuote != 0 {
+				if b == tagQuote {
+					tagQuote = 0
+				}
+			} else {
+				if b == '"' || b == '\'' {
+					tagQuote = b
+				} else if b == '>' {
+					inTag = false
+				}
+			}
+		}
+		if b == '<' {
+			if i+1 >= len(data) || data[i+1] == '!' || data[i+1] == '?' {
+				return false
+			}
+			inTag = true
+			tagQuote = 0
+			j := i + 1
+			if j < len(data) && data[j] == '/' {
+				j++
+			}
+			nameStart := j
+			for j < len(data) && !isSVGASCIIControlOrSpace(data[j]) && data[j] != '>' && data[j] != '/' {
+				c := data[j]
+				if !isSVGIdentChar(c) && c != ':' {
+					return false
+				}
+				j++
+			}
+			tag := data[nameStart:j]
+			if len(tag) == 0 || len(tag) > 32 {
+				return false
+			}
+			if colon := bytes.LastIndexByte(tag, ':'); colon >= 0 {
+				tag = tag[colon+1:]
+			}
+			if len(tag) >= 3 && len(tag) <= 16 {
+				var lower [16]byte
+				for k := range tag {
+					c := tag[k]
+					if c >= 'A' && c <= 'Z' {
+						c += 'a' - 'A'
+					}
+					lower[k] = c
+				}
+				switch string(lower[:len(tag)]) {
+				case "script", "style", "foreignobject", "iframe", "object", "embed", "applet", "frame", "frameset", "meta", "link", "base", "animate", "set", "animatemotion", "animatetransform", "handler", "listener", "title", "desc":
+					return false
+				}
+			}
+			continue
+		}
+		switch b {
+		case 'o', 'O':
+			if (i == 0 || !isSVGIdentChar(data[i-1])) && i+2 < len(data) && (data[i+1] == 'n' || data[i+1] == 'N') {
+				k := i + 2
+				for k < len(data) && isSVGIdentChar(data[k]) {
+					k++
+				}
+				for k < len(data) && isSVGASCIIControlOrSpace(data[k]) {
+					k++
+				}
+				if k < len(data) && data[k] == '=' {
+					return false
+				}
+			}
+		case 's', 'S':
+			if matchSVGAttrEquals(data, i, "style") >= 0 || matchSVGAttrEquals(data, i, "src") >= 0 {
+				return false
+			}
+		case 'a', 'A':
+			if matchSVGAttrEquals(data, i, "action") >= 0 {
+				return false
+			}
+		case 'f', 'F':
+			if matchSVGAttrEquals(data, i, "formaction") >= 0 {
+				return false
+			}
+		case 'p', 'P':
+			if matchSVGAttrEquals(data, i, "poster") >= 0 {
+				return false
+			}
+		case 'c', 'C':
+			if matchSVGAttrEquals(data, i, "codebase") >= 0 {
+				return false
+			}
+		case 'd', 'D':
+			if matchSVGAttrEquals(data, i, "data") >= 0 {
+				return false
+			}
+			if matchSVGFoldIgnoreWS(data, i, "data:text/html") || matchSVGFoldIgnoreWS(data, i, "data:image/svg") {
+				return false
+			}
+		case 'j', 'J':
+			if matchSVGFoldIgnoreWS(data, i, "javascript:") {
+				return false
+			}
+		case 'v', 'V':
+			if matchSVGFoldIgnoreWS(data, i, "vbscript:") {
+				return false
+			}
+		case 'e', 'E':
+			if matchSVGFoldIgnoreWS(data, i, "expression(") {
+				return false
+			}
+		case 'b', 'B':
+			if matchSVGFoldIgnoreWS(data, i, "behavior:") {
+				return false
+			}
+		case '-':
+			if matchSVGFoldIgnoreWS(data, i, "-moz-binding") {
+				return false
+			}
+		case '@':
+			if matchSVGFoldIgnoreWS(data, i, "@import") {
+				return false
+			}
+		case 'u', 'U':
+			if (i == 0 || !isSVGIdentChar(data[i-1])) && i+3 < len(data) && (data[i+1] == 'r' || data[i+1] == 'R') && (data[i+2] == 'l' || data[i+2] == 'L') {
+				k := i + 3
+				for k < len(data) && isSVGASCIIControlOrSpace(data[k]) {
+					k++
+				}
+				if k < len(data) && data[k] == '(' && !isSVGSafeLocalURLFunc(data, k) {
+					return false
+				}
+			}
+		case 'h', 'H':
+			if afterEq := matchSVGAttrEquals(data, i, "href"); afterEq >= 0 {
+				k := afterEq
+				for k < len(data) && isSVGASCIIControlOrSpace(data[k]) {
+					k++
+				}
+				if k >= len(data) || (data[k] != '"' && data[k] != '\'') {
+					return false
+				}
+				q := data[k]
+				k++
+				end := bytes.IndexByte(data[k:], q)
+				if end < 0 {
+					return false
+				}
+				if !isSVGSafeHrefValue(data[k : k+end]) {
+					return false
+				}
+			}
+		}
+	}
+	return !inTag && tagQuote == 0
 }
 
 // ooxLayoutModeFromJS 解析Office导出版式模式字符串或枚举值
@@ -3331,28 +4026,78 @@ func parseStrictNonNegInt64(s string) (int64, bool) {
 // 入参: args 渲染参数列表, skipText 是否延迟文本提取
 // 返回: string 对象模式("none"、"lite"或"full")
 func parseRenderObjectsMode(args []platformValue, skipText bool) string {
+	mode, _, _ := parseRenderPageExtras(args, skipText)
+	return mode
+}
+
+// parseRenderPageExtras 解析ofdgoRenderPage可选对象模式、位图直出二进制帧开关及独立Transferable分块开关
+// 入参: args 渲染参数列表, skipText 是否延迟文本提取
+// 返回: string 对象模式("none"、"lite"或"full"), bool 是否启用位图直出帧, bool 是否分离独立Uint8Array块
+func parseRenderPageExtras(args []platformValue, skipText bool) (string, bool, bool) {
+	mode := "full"
+	if skipText {
+		mode = "lite"
+	}
+	rawBitmap := false
+	detachedBlobs := false
+	parseModeStr := func(raw string) {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "none", "skip":
+			mode = "none"
+		case "lite", "light":
+			mode = "lite"
+		case "full":
+			mode = "full"
+		}
+	}
 	if len(args) > 11 && !isNilValue(args[11]) {
 		switch args[11].Type() {
 		case platformTypeBoolean:
 			if args[11].Bool() {
-				return "lite"
+				mode = "lite"
+			} else {
+				mode = "none"
 			}
-			return "none"
 		case platformTypeString:
-			switch strings.ToLower(strings.TrimSpace(args[11].String())) {
-			case "none", "skip":
-				return "none"
-			case "lite", "light":
-				return "lite"
-			case "full":
-				return "full"
+			parseModeStr(args[11].String())
+		case platformTypeObject:
+			if om := args[11].Get("objectsMode"); !isNilValue(om) {
+				if om.Type() == platformTypeBoolean {
+					if om.Bool() {
+						mode = "lite"
+					} else {
+						mode = "none"
+					}
+				} else if om.Type() == platformTypeString {
+					parseModeStr(om.String())
+				}
+			}
+			if rb := args[11].Get("rawBitmap"); rb.Type() == platformTypeBoolean {
+				rawBitmap = rb.Bool()
+			}
+			if db := args[11].Get("detachedBlobs"); db.Type() == platformTypeBoolean {
+				detachedBlobs = db.Bool()
+			} else if sb := args[11].Get("splitBlobs"); sb.Type() == platformTypeBoolean {
+				detachedBlobs = sb.Bool()
 			}
 		}
 	}
-	if skipText {
-		return "lite"
+	if len(args) > 12 && !isNilValue(args[12]) {
+		switch args[12].Type() {
+		case platformTypeBoolean:
+			rawBitmap = args[12].Bool()
+		case platformTypeObject:
+			if rb := args[12].Get("rawBitmap"); rb.Type() == platformTypeBoolean {
+				rawBitmap = rb.Bool()
+			}
+			if db := args[12].Get("detachedBlobs"); db.Type() == platformTypeBoolean {
+				detachedBlobs = db.Bool()
+			} else if sb := args[12].Get("splitBlobs"); sb.Type() == platformTypeBoolean {
+				detachedBlobs = sb.Bool()
+			}
+		}
 	}
-	return "full"
+	return mode, rawBitmap, detachedBlobs
 }
 
 // liteObjectCapabilities 为轻量拾取热区构造乐观基础编辑能力，精算能力在选中后按需加载
@@ -3456,7 +4201,7 @@ func mergeInvoiceModelChanges(before, edited, patched ofdgo.Invoice) ofdgo.Invoi
 	}
 	mergeParty(&before.Buyer, &edited.Buyer, &patched.Buyer)
 	mergeParty(&before.Seller, &edited.Seller, &patched.Seller)
-	if !reflect.DeepEqual(edited.Items, before.Items) {
+	if !equalInvoiceItems(edited.Items, before.Items) {
 		if len(edited.Items) == len(before.Items) && len(patched.Items) == len(before.Items) {
 			items := append([]ofdgo.InvoiceItem(nil), patched.Items...)
 			for i := range items {
@@ -3868,7 +4613,7 @@ func (s *session) setBackend(name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	changed := !reflect.DeepEqual(s.Renderer.Backends(), backends)
+	changed := !sameRenderBackends(s.Renderer.Backends(), backends)
 	if changed {
 		ofdgo.WithRenderBackends(backends)(s.Renderer)
 		s.bumpRenderEpoch()
@@ -4080,7 +4825,7 @@ func (s *session) rendererForBackend(name string) (*ofdgo.Renderer, bool, error)
 	if err != nil {
 		return nil, false, err
 	}
-	if reflect.DeepEqual(s.Renderer.Backends(), backends) {
+	if sameRenderBackends(s.Renderer.Backends(), backends) {
 		return s.Renderer, false, nil
 	}
 	dirs, sources := s.Renderer.FontSources()
@@ -4136,16 +4881,24 @@ func (s *session) svgFontLookup(name string) []byte {
 // 入参: index 页面索引, value 导出格式, dpi 图片DPI, opts 扩展导出选项, runtime 共享运行时, writer 输出流
 // 返回: ofdgo.OutputFormat 导出格式, error 错误信息
 func (s *session) exportPage(index int, value string, dpi float64, opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer) (ofdgo.OutputFormat, error) {
+	format, _, err := s.exportPageWithMeta(index, value, dpi, opts, runtime, writer)
+	return format, err
+}
+
+// exportPageWithMeta 导出单页并在启用maxBytes时一步按预算直出合规PNG/JPEG字节与输出尺寸元数据
+// 入参: index 页面索引, value 导出格式, dpi 图片DPI, opts 扩展导出选项, runtime 共享运行时, writer 输出流
+// 返回: ofdgo.OutputFormat 实际输出格式, *imageBudgetResult 可选字节预算输出元数据, error 错误信息
+func (s *session) exportPageWithMeta(index int, value string, dpi float64, opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer) (ofdgo.OutputFormat, *imageBudgetResult, error) {
 	format, ok := exportFormat(value)
 	if !ok {
-		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
+		return ofdgo.OutputFormat{}, nil, fmt.Errorf("unsupported export format %s", value)
 	}
 	if isOOXFormat(format.Value) {
-		return format, s.exportOOX(format.Value, opts, runtime, writer, index)
+		return format, nil, s.exportOOX(format.Value, opts, runtime, writer, index)
 	}
 	page, err := s.pageContent(index)
 	if err != nil {
-		return ofdgo.OutputFormat{}, err
+		return ofdgo.OutputFormat{}, nil, err
 	}
 	renderer := s.Renderer
 	targetDPI := dpi
@@ -4177,7 +4930,7 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 	if targetDPI > 0 && (format.Value == "png" || format.Value == "jpg") && targetDPI != renderer.DPI() {
 		prevDPI := renderer.DPI()
 		if err := renderer.SetDPI(targetDPI); err != nil {
-			return ofdgo.OutputFormat{}, err
+			return ofdgo.OutputFormat{}, nil, err
 		}
 		defer func() { _ = renderer.SetDPI(prevDPI) }()
 	}
@@ -4185,10 +4938,31 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 		renderer.SetOutputPassword(opts.outputPassword)
 		defer renderer.SetOutputPassword(nil)
 	}
-	if format.Value == "jpg" && opts.jpegQuality > 0 {
-		return format, renderer.RenderToJPEGContext(s.outputContext(), page, writer, &jpeg.Options{Quality: opts.jpegQuality})
+	if opts.maxBytes > 0 && (format.Value == "png" || format.Value == "jpg") {
+		ctx := s.outputContext()
+		img, imgErr := renderer.RenderToImageContext(ctx, page)
+		if imgErr != nil {
+			return ofdgo.OutputFormat{}, nil, imgErr
+		}
+		quality := opts.jpegQuality
+		if quality <= 0 {
+			quality = 85
+		}
+		res, encErr := encodeImageWithinBudget(ctx, img, format.Value, quality, opts.minQuality, opts.maxBytes, opts.allowJpegFallback)
+		if encErr != nil {
+			return ofdgo.OutputFormat{}, nil, encErr
+		}
+		if _, writeErr := writer.Write(res.Data); writeErr != nil {
+			return ofdgo.OutputFormat{}, nil, writeErr
+		}
+		format.MIME = res.MIME
+		format.Label = res.Label
+		return format, &res, nil
 	}
-	return format, renderer.RenderToContext(s.outputContext(), page, writer, format.Value)
+	if format.Value == "jpg" && opts.jpegQuality > 0 {
+		return format, nil, renderer.RenderToJPEGContext(s.outputContext(), page, writer, &jpeg.Options{Quality: opts.jpegQuality})
+	}
+	return format, nil, renderer.RenderToContext(s.outputContext(), page, writer, format.Value)
 }
 
 // exportDocument 导出文档为PDF、TXT、逐页打包ZIP、XPS、OXPS、DOCX、XLSX或PPTX，复用渲染器指针并恢复临时参数
@@ -4921,6 +5695,68 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 			return pageSVG{}, err
 		}
 		defer func() { _ = renderer.SetDPI(prevDPI) }()
+	}
+	if raster && hooks.rawBitmap {
+		mime := "image/png"
+		normFmt := strings.ToLower(strings.TrimSpace(rasterFormat))
+		switch normFmt {
+		case "", "png":
+			mime = "image/png"
+		case "jpeg", "jpg":
+			mime = "image/jpeg"
+		default:
+			return pageSVG{}, fmt.Errorf("unsupported raster preview format: %q", rasterFormat)
+		}
+		if mime == "image/jpeg" {
+			quality := jpegQuality
+			if quality <= 0 {
+				quality = 85
+			}
+			if err := renderer.RenderToJPEGContext(ctx, page, buf, &jpeg.Options{Quality: quality}); err != nil {
+				return pageSVG{}, err
+			}
+		} else {
+			pngCtx := ofdgo.WithPNGCompressionLevel(ctx, 1)
+			if err := renderer.RenderToPNGContext(pngCtx, page, buf); err != nil {
+				return pageSVG{}, err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return pageSVG{}, err
+		}
+		bitmapBytes := make([]byte, buf.Len())
+		copy(bitmapBytes, buf.Bytes())
+		bmpW, bmpH := probeEncodedImageDimensions(bitmapBytes, mime)
+		if bmpW <= 0 || bmpH <= 0 {
+			effDPI := dpi
+			if effDPI <= 0 {
+				effDPI = renderer.DPI()
+			}
+			bmpW = max(1, int(math.Floor(box.W*(effDPI/25.4)+0.5)))
+			bmpH = max(1, int(math.Floor(box.H*(effDPI/25.4)+0.5)))
+		}
+		if preview {
+			return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes}, nil
+		}
+		links, err := renderer.PageLinksContext(ctx, page)
+		if err != nil {
+			return pageSVG{}, err
+		}
+		var annotations []annotationPreview
+		if !skipText {
+			annotations, err = s.pageAnnotationPreviews(ctx, index, page, box)
+			if err != nil {
+				return pageSVG{}, err
+			}
+		}
+		var hasOpenAction *bool
+		if len(s.doc.Pages.Page) > largeDocLazyPageThreshold && index >= 1 {
+			openLinks, openErr := renderer.PageOpenLinksContext(ctx, page)
+			hasOpen := openErr == nil && len(openLinks) > 0
+			hasOpenAction = &hasOpen
+			s.storeOpenActionCache(index, hasOpen)
+		}
+		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes, HasOpenAction: hasOpenAction, Links: links, Annotations: annotations}, nil
 	}
 	idPrefix, precision := fmt.Sprintf("p%d-", index), 3
 	var pathMerge *ofdgo.SVGPathMergeOptions
@@ -7850,7 +8686,7 @@ func (e *businessEngine) checkDocument(name string) error {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground", "ofdgoPreviewBarcode",
 		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats":
 		return nil
-	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected":
+	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected":
 		return nil
 	default:
 		return ofdgo.ErrIncompleteDocument
@@ -9896,7 +10732,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 	}
 	skipText := len(args) > 10 && args[10].Type() == platformTypeBoolean && args[10].Bool()
 	textDeferred := skipText && !preview
-	objectsMode := parseRenderObjectsMode(args, skipText)
+	objectsMode, rawBitmap, detachedBlobs := parseRenderPageExtras(args, skipText)
 	var known map[string]bool
 	for i := 4; i < min(len(args), 6); i++ {
 		known = parseKnownResourceArg(args[i], known)
@@ -9917,6 +10753,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 		}
 	}
 	hooks := e.previewHooks()
+	hooks.rawBitmap = rawBitmap && raster
 	page, err := e.currentSession.renderPageWithHooks(pageIndex, backend, dpi, raster, preview, textDeferred, known, rasterFormat, jpegQuality, hooks)
 	if err != nil {
 		return DirectRenderPageResult{}, err
@@ -10031,6 +10868,12 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 		Width:           page.Width,
 		Height:          page.Height,
 		PreviewOnly:     preview,
+		BitmapMode:      page.BitmapMode,
+		BitmapMIME:      page.BitmapMIME,
+		BitmapWidth:     page.BitmapWidth,
+		BitmapHeight:    page.BitmapHeight,
+		BitmapBytes:     page.BitmapBytes,
+		DetachedBlobs:   detachedBlobs,
 		TrustedSVG:      page.TrustedSVG,
 		SVGPrefixSafe:   page.SVGPrefixSafe,
 		TextDeferred:    textDeferred,
@@ -10047,8 +10890,8 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 }
 
 // renderPage 渲染OFD页面
-// 入参: args 页面索引、后端组合、DPI、光栅开关、已持有字体和图片、仅预览开关、可选调度优先级、可选光栅格式、JPEG质量、延迟文本开关及对象模式
-// 返回: any 页面SVG结果, error 错误信息
+// 入参: args 页面索引、后端组合、DPI、光栅开关、已持有字体和图片、仅预览开关、可选调度优先级、可选光栅格式、JPEG质量、延迟文本开关、对象模式及可选位图直出参数
+// 返回: any 页面SVG或位图直出结果, error 错误信息
 func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 	typed, err := e.renderPageTyped(args)
 	if err != nil {
@@ -10074,11 +10917,23 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		"id":          typed.ID,
 		"width":       typed.Width,
 		"height":      typed.Height,
-		"svg":         typed.SVGBytes,
 		"links":       typed.Links,
 		"fonts":       fonts,
 		"images":      images,
 		"text":        typed.TextJSON,
+	}
+	if typed.BitmapMode {
+		result["bitmapMode"] = true
+		result["bitmapMime"] = typed.BitmapMIME
+		result["bitmapWidth"] = typed.BitmapWidth
+		result["bitmapHeight"] = typed.BitmapHeight
+		result["bitmapLength"] = len(typed.BitmapBytes)
+		result["bitmapBytes"] = typed.BitmapBytes
+	} else {
+		result["svg"] = typed.SVGBytes
+	}
+	if typed.DetachedBlobs {
+		result["__detachedBlobs"] = true
 	}
 	if typed.TrustedSVG {
 		result["trustedSvg"] = true
@@ -10613,7 +11468,7 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 				uncached = append(uncached, page)
 			}
 		}
-		if len(uncached) >= 4 && runtime.GOMAXPROCS(0) >= 2 {
+		if len(uncached) >= 2 && runtime.GOMAXPROCS(0) >= 2 {
 			if err := e.extractPagesTextParallel(ctx, start, uncached, texts); err != nil {
 				return nil, err
 			}
@@ -10695,80 +11550,179 @@ func (e *businessEngine) pagesText(args []platformValue) (any, error) {
 	return strings.Join(parts, "\n"), nil
 }
 
-// extractPagesTextParallel 使用有界工作池派生独立只读渲染器以零DOM流式提取多页原文并按原页序写入
+// Write 接收RenderToZIPContext写入的字节流，按ZIP本地文件头就地流式解码并填入每页文本，遇中央目录即丢弃
+// 入参: p 输入字节切片
+// 返回: int 消费字节数, error 解压或格式错误
+func (s *zipPageTextSplitter) Write(p []byte) (int, error) {
+	if s.done {
+		return len(p), nil
+	}
+	s.buf.Write(p)
+	if s.fallback {
+		return len(p), nil
+	}
+	for !s.done {
+		raw := s.buf.Bytes()
+		if len(raw) < 4 {
+			return len(p), nil
+		}
+		sig := binary.LittleEndian.Uint32(raw[:4])
+		if sig == 0x02014b50 || sig == 0x06054b50 || sig == 0x06064b50 {
+			s.done = true
+			s.buf.Reset()
+			return len(p), nil
+		}
+		if sig != 0x04034b50 {
+			s.fallback = true
+			return len(p), nil
+		}
+		if len(raw) < 30 {
+			return len(p), nil
+		}
+		flags := binary.LittleEndian.Uint16(raw[6:8])
+		method := binary.LittleEndian.Uint16(raw[8:10])
+		compSize := binary.LittleEndian.Uint32(raw[18:22])
+		uncompSize := binary.LittleEndian.Uint32(raw[22:26])
+		nameLen := int(binary.LittleEndian.Uint16(raw[26:28]))
+		extraLen := int(binary.LittleEndian.Uint16(raw[28:30]))
+		if flags&0x08 != 0 || compSize == math.MaxUint32 || uncompSize == math.MaxUint32 {
+			s.fallback = true
+			return len(p), nil
+		}
+		headerLen := 30 + nameLen + extraLen
+		totalLen := headerLen + int(compSize)
+		if len(raw) < totalLen {
+			return len(p), nil
+		}
+		name := string(raw[30 : 30+nameLen])
+		payload := raw[headerLen:totalLen]
+		if err := s.decodeEntry(name, method, payload, int(uncompSize)); err != nil {
+			return 0, err
+		}
+		s.buf.Next(totalLen)
+	}
+	return len(p), nil
+}
+
+// decodeEntry 按条目文件名解析页索引并复用单解压器与单输出缓冲写入对应页文本
+// 入参: name 条目文件名, method ZIP压缩方式, payload 条目压缩载荷, uncompHint 未压缩长度提示
+// 返回: error 解压错误
+func (s *zipPageTextSplitter) decodeEntry(name string, method uint16, payload []byte, uncompHint int) error {
+	trimmed := strings.TrimSuffix(name, ".txt")
+	pageNum, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return nil
+	}
+	pos := pageNum - 1 - s.start
+	if pos < 0 || pos >= len(s.texts) {
+		return nil
+	}
+	if len(payload) == 0 || uncompHint == 0 {
+		s.texts[pos] = ""
+		return nil
+	}
+	if method == zip.Store {
+		s.texts[pos] = string(payload)
+		return nil
+	}
+	if method != zip.Deflate {
+		return fmt.Errorf("unsupported zip method %d", method)
+	}
+	s.outBuf.Reset()
+	if uncompHint > 0 && s.outBuf.Cap() < uncompHint {
+		s.outBuf.Grow(uncompHint)
+	}
+	src := bytes.NewReader(payload)
+	if s.flateReader == nil {
+		s.flateReader = flate.NewReader(src)
+	} else if err := s.flateReader.(flate.Resetter).Reset(src, nil); err != nil {
+		return err
+	}
+	if _, err := io.Copy(&s.outBuf, s.flateReader); err != nil {
+		return err
+	}
+	s.texts[pos] = s.outBuf.String()
+	return nil
+}
+
+// finish 在回退整包缓冲模式时使用标准zip.Reader一次性提取每页文本并关闭复用的解压器
+// 返回: error 解压错误
+func (s *zipPageTextSplitter) finish() error {
+	defer func() {
+		if s.flateReader != nil {
+			_ = s.flateReader.Close()
+			s.flateReader = nil
+		}
+	}()
+	if !s.fallback {
+		return nil
+	}
+	raw := s.buf.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return err
+	}
+	for _, f := range zr.File {
+		trimmed := strings.TrimSuffix(f.Name, ".txt")
+		pageNum, parseErr := strconv.Atoi(trimmed)
+		if parseErr != nil {
+			continue
+		}
+		pos := pageNum - 1 - s.start
+		if pos < 0 || pos >= len(s.texts) {
+			continue
+		}
+		rc, openErr := f.Open()
+		if openErr != nil {
+			return openErr
+		}
+		s.outBuf.Reset()
+		_, copyErr := io.Copy(&s.outBuf, rc)
+		_ = rc.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		s.texts[pos] = s.outBuf.String()
+	}
+	return nil
+}
+
+// extractPagesTextParallel 通过单次派生独立只读渲染器复用底层跨页sharedStreamTemplateCache与单缓冲流式拆分，消除每页64KiB缓冲与模板重复提取
 // 入参: ctx 取消Context, start 区间起始页码, pages 未缓存页码列表, texts 目标结果切片
 // 返回: error 提取或取消错误
 func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int, pages []int, texts []string) error {
-	workers := min(runtime.GOMAXPROCS(0), 8, len(pages)/2)
-	if workers < 2 {
-		workers = 2
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	forked := make([]*ofdgo.Renderer, 0, workers)
-	defer func() {
-		for _, renderer := range forked {
-			if renderer == nil {
-				continue
-			}
-			reader := renderer.Reader()
-			_ = renderer.Close()
-			if reader != nil {
-				_ = reader.Close()
-			}
-		}
-	}()
 	if e.forkLock != nil {
 		e.forkLock.Lock()
 	}
-	for range workers {
-		renderer, err := e.currentSession.Renderer.Fork(workCtx)
-		if err != nil {
-			if e.forkLock != nil {
-				e.forkLock.Unlock()
-			}
-			return err
-		}
-		renderer.OnPageText = nil
-		renderer.OnExportProgress = nil
-		forked = append(forked, renderer)
-	}
+	baseRenderer, err := e.currentSession.Renderer.Fork(ctx)
 	if e.forkLock != nil {
 		e.forkLock.Unlock()
 	}
-	var next atomic.Int64
-	var errOnce sync.Once
-	var firstErr error
-	var wg sync.WaitGroup
-	wg.Add(len(forked))
-	for _, renderer := range forked {
-		go func(r *ofdgo.Renderer) {
-			defer wg.Done()
-			var pageBuf bytes.Buffer
-			for {
-				if workCtx.Err() != nil {
-					return
-				}
-				idx := int(next.Add(1) - 1)
-				if idx >= len(pages) {
-					return
-				}
-				pageIdx := pages[idx]
-				pageBuf.Reset()
-				if err := r.RenderToMultiPageTextContext(workCtx, &pageBuf, pageIdx); err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
-					return
-				}
-				texts[pageIdx-start] = pageBuf.String()
-			}
-		}(renderer)
+	if err != nil {
+		return err
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return firstErr
+	defer func() {
+		reader := baseRenderer.Reader()
+		_ = baseRenderer.Close()
+		if reader != nil {
+			_ = reader.Close()
+		}
+	}()
+	baseRenderer.OnPageText = nil
+	baseRenderer.OnExportProgress = nil
+	baseRenderer.SetCompression(ofdgo.CompressionOptions{Mode: ofdgo.CompressionUnchanged})
+	splitter := zipPageTextSplitter{start: start, texts: texts}
+	if err := baseRenderer.RenderToZIPContext(ctx, &splitter, "txt", pages...); err != nil {
+		if splitter.flateReader != nil {
+			_ = splitter.flateReader.Close()
+		}
+		return err
+	}
+	if err := splitter.finish(); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
@@ -11077,17 +12031,29 @@ func (e *businessEngine) exportPage(args []platformValue) (any, error) {
 	}
 	defer cleanup()
 	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex], ctx: exportSess.outputContext()}, 1<<20)
-	format, err := exportSess.exportPage(args[0].Int(), args[1].String(), args[2].Float(), opts, e.runtime, writer)
+	format, meta, err := exportSess.exportPageWithMeta(args[0].Int(), args[1].String(), args[2].Float(), opts, e.runtime, writer)
 	if err != nil {
 		return nil, err
 	}
 	if err := writer.Flush(); err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{
+	res := map[string]any{
 		"label": format.Label,
 		"mime":  format.MIME,
-	}), nil
+	}
+	if meta != nil {
+		res["outputWidth"] = meta.Width
+		res["outputHeight"] = meta.Height
+		res["byteLength"] = len(meta.Data)
+		if meta.Quality > 0 {
+			res["quality"] = meta.Quality
+		}
+		if meta.Compressed {
+			res["compressed"] = true
+		}
+	}
+	return successResult(res), nil
 }
 
 // exportDocument 导出OFD文档
@@ -11230,12 +12196,29 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 			}
 			opts.jpegQuality = int(f)
 		}
+		if v := optionsArg.Get("minQuality"); v.Type() == platformTypeNumber {
+			f := v.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > 100 {
+				return nil, 0, -1, exportOptions{}, nil, fmt.Errorf("invalid minQuality %v", f)
+			}
+			opts.minQuality = int(f)
+		}
 		if v := optionsArg.Get("maxSide"); v.Type() == platformTypeNumber {
 			f := v.Float()
 			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > float64(math.MaxInt32) {
 				return nil, 0, -1, exportOptions{}, nil, fmt.Errorf("invalid maxSide %v", f)
 			}
 			opts.maxSide = int(f)
+		}
+		if v := optionsArg.Get("maxBytes"); v.Type() == platformTypeNumber {
+			f := v.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > float64(math.MaxInt32) {
+				return nil, 0, -1, exportOptions{}, nil, fmt.Errorf("invalid maxBytes %v", f)
+			}
+			opts.maxBytes = int(f)
+		}
+		if v := optionsArg.Get("allowJpegFallback"); v.Type() == platformTypeBoolean {
+			opts.allowJpegFallback = v.Bool()
 		}
 		if v := optionsArg.Get("svgPathMerge"); !isNilValue(v) {
 			var mergeErr error
@@ -13610,6 +14593,8 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoPageInfos":                  e.pageInfos,
 		"ofdgoPageText":                   e.pageTextResult,
 		"ofdgoPageObjects":                e.pageObjects,
+		"ofdgoListPageObjects":            e.pageObjects,
+		"ofdgoApplyObjectOps":             e.applyObjectOps,
 		"ofdgoObjectDetail":               e.objectDetail,
 		"ofdgoOutlineLinks":               e.outlineLinks,
 		"ofdgoStructureTargets":           e.structureTargets,

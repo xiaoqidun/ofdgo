@@ -118,6 +118,8 @@ type pdfCompositeLocalBuf struct {
 
 // pdfNodeArena 为单个页面工作协程提供跨页复用的图元节点块分配器，每页结束清零指针并复用底层内存
 type pdfNodeArena struct {
+	nodes       []pdfCompositeNode
+	nodesInUse  bool
 	textChunks  [][]pdfgo.TextMark
 	textIdx     int
 	pathChunks  [][]pdfgo.PathMark
@@ -130,6 +132,10 @@ type pdfNodeArena struct {
 	opsIdx      int
 	ptsChunks   [][]pdfgo.Point
 	ptsIdx      int
+	glyphChunks [][]pdfgo.Glyph
+	glyphIdx    int
+	posChunks   [][]pdfgo.Point
+	posIdx      int
 }
 
 // pdfMaskLumEntry 保存软蒙版Luminosity三通道直接映射缓存条目
@@ -837,6 +843,13 @@ func canMergeDirectTextMark(mark *pdfgo.TextMark) bool {
 // 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, pageMatrix 页面变换矩阵, hasDocStructure 文档是否存在逻辑结构树, allow 可选后续节点直通校验
 // 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
 func mergeDirectTextNodesWithMatrix(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, pageMatrix pdfgo.Matrix, hasDocStructure bool, allow func(pdfCompositeNode) bool) (pdfgo.TextMark, int, bool) {
+	return mergeDirectTextNodesWithMatrixArena(nodes, start, first, pageMatrix, hasDocStructure, allow, nil)
+}
+
+// mergeDirectTextNodesWithMatrixArena 按页面变换矩阵严格无损合并相邻同行文本图元，可选复用页级块分配器承载合并切片
+// 入参: nodes 待转换图元列表, start 起始索引, first 起始直通文本图元, pageMatrix 页面变换矩阵, hasDocStructure 文档是否存在逻辑结构树, allow 可选后续节点直通校验, arena 页级块分配器
+// 返回: pdfgo.TextMark 合并结果, int 消费到的结束索引, bool 是否发生合并
+func mergeDirectTextNodesWithMatrixArena(nodes []pdfCompositeNode, start int, first *pdfgo.TextMark, pageMatrix pdfgo.Matrix, hasDocStructure bool, allow func(pdfCompositeNode) bool, arena *pdfNodeArena) (pdfgo.TextMark, int, bool) {
 	if !canMergeDirectTextMark(first) || start+1 >= len(nodes) {
 		return pdfgo.TextMark{}, start + 1, false
 	}
@@ -916,8 +929,13 @@ func mergeDirectTextNodesWithMatrix(nodes []pdfCompositeNode, start int, first *
 		return pdfgo.TextMark{}, end, false
 	}
 	merged := *first
-	merged.Glyphs = make([]pdfgo.Glyph, 0, totalGlyphs)
-	merged.Positions = make([]pdfgo.Point, 0, totalGlyphs)
+	if arena != nil && totalGlyphs <= 256 {
+		merged.Glyphs = arena.allocGlyphSlice(totalGlyphs)
+		merged.Positions = arena.allocPosSlice(totalGlyphs)
+	} else {
+		merged.Glyphs = make([]pdfgo.Glyph, 0, totalGlyphs)
+		merged.Positions = make([]pdfgo.Point, 0, totalGlyphs)
+	}
 	merged.Glyphs = append(merged.Glyphs, first.Glyphs...)
 	merged.Positions = append(merged.Positions, first.Positions...)
 	for k := start + 1; k < end; k++ {
@@ -1093,7 +1111,7 @@ func compositeNodeHasText(node pdfCompositeNode) bool {
 		return false
 	}
 	if node.text != nil {
-		_, fill, stroke := node.style()
+		_, fill, stroke := node.stylePtr()
 		if (fill || stroke) && (!fill || node.text.Style.Fill.Alpha <= 0) && (!stroke || node.text.Style.Stroke.Alpha <= 0) {
 			return false
 		}
@@ -1353,6 +1371,13 @@ func (a *pdfNodeArena) reset() {
 	if a == nil {
 		return
 	}
+	clear(a.nodes)
+	if cap(a.nodes) > 16384 {
+		a.nodes = nil
+	} else {
+		a.nodes = a.nodes[:0]
+	}
+	a.nodesInUse = false
 	for i := 0; i <= a.textIdx && i < len(a.textChunks); i++ {
 		clear(a.textChunks[i])
 		a.textChunks[i] = a.textChunks[i][:0]
@@ -1405,6 +1430,73 @@ func (a *pdfNodeArena) reset() {
 		a.ptsChunks = a.ptsChunks[:8]
 	}
 	a.ptsIdx = 0
+	for i := 0; i <= a.glyphIdx && i < len(a.glyphChunks); i++ {
+		clear(a.glyphChunks[i])
+		a.glyphChunks[i] = a.glyphChunks[i][:0]
+	}
+	if len(a.glyphChunks) > 8 {
+		clear(a.glyphChunks[8:])
+		a.glyphChunks = a.glyphChunks[:8]
+	}
+	a.glyphIdx = 0
+	for i := 0; i <= a.posIdx && i < len(a.posChunks); i++ {
+		a.posChunks[i] = a.posChunks[i][:0]
+	}
+	if len(a.posChunks) > 8 {
+		clear(a.posChunks[8:])
+		a.posChunks = a.posChunks[:8]
+	}
+	a.posIdx = 0
+}
+
+// allocGlyphSlice 从页级块分配器切出定长字形容量供同行合并文本复用，消除小切片零散堆分配
+// 入参: n 所需字形容量
+// 返回: []pdfgo.Glyph 零长度指定容量且不共享尾部的切片
+func (a *pdfNodeArena) allocGlyphSlice(n int) []pdfgo.Glyph {
+	if len(a.glyphChunks) == 0 {
+		a.glyphChunks = append(a.glyphChunks, make([]pdfgo.Glyph, 0, max(512, n)))
+	}
+	cur := a.glyphChunks[a.glyphIdx]
+	if cap(cur)-len(cur) < n {
+		a.glyphIdx++
+		for a.glyphIdx < len(a.glyphChunks) && cap(a.glyphChunks[a.glyphIdx]) < n {
+			a.glyphIdx++
+		}
+		if a.glyphIdx >= len(a.glyphChunks) {
+			nextCap := min(4096, max(512, max(cap(cur)*2, n)))
+			a.glyphChunks = append(a.glyphChunks, make([]pdfgo.Glyph, 0, nextCap))
+			a.glyphIdx = len(a.glyphChunks) - 1
+		}
+		cur = a.glyphChunks[a.glyphIdx]
+	}
+	start := len(cur)
+	a.glyphChunks[a.glyphIdx] = cur[:start+n]
+	return cur[start : start : start+n]
+}
+
+// allocPosSlice 从页级块分配器切出定长字形位置容量供同行合并文本复用，消除小切片零散堆分配
+// 入参: n 所需位置容量
+// 返回: []pdfgo.Point 零长度指定容量且不共享尾部的切片
+func (a *pdfNodeArena) allocPosSlice(n int) []pdfgo.Point {
+	if len(a.posChunks) == 0 {
+		a.posChunks = append(a.posChunks, make([]pdfgo.Point, 0, max(512, n)))
+	}
+	cur := a.posChunks[a.posIdx]
+	if cap(cur)-len(cur) < n {
+		a.posIdx++
+		for a.posIdx < len(a.posChunks) && cap(a.posChunks[a.posIdx]) < n {
+			a.posIdx++
+		}
+		if a.posIdx >= len(a.posChunks) {
+			nextCap := min(4096, max(512, max(cap(cur)*2, n)))
+			a.posChunks = append(a.posChunks, make([]pdfgo.Point, 0, nextCap))
+			a.posIdx = len(a.posChunks) - 1
+		}
+		cur = a.posChunks[a.posIdx]
+	}
+	start := len(cur)
+	a.posChunks[a.posIdx] = cur[:start+n]
+	return cur[start : start : start+n]
 }
 
 // allocText 在页级块分配器中稳定存放文字图元并返回永不移动的指针
@@ -1727,7 +1819,7 @@ func (n pdfCompositeNode) coverage(p *pdfImporter, stroke bool) error {
 				}
 				continue
 			}
-			_, fill, hasStroke := child.style()
+			_, fill, hasStroke := child.stylePtr()
 			if fill {
 				if err := child.coverage(p, false); err != nil {
 					return err
@@ -1741,7 +1833,8 @@ func (n pdfCompositeNode) coverage(p *pdfImporter, stroke bool) error {
 		}
 		return nil
 	}
-	style, _, _ := n.style()
+	stylePtr, _, _ := n.stylePtr()
+	style := *stylePtr
 	style.Fill, style.Stroke = pdfgo.Paint{RGB: [3]float64{1, 1, 1}, Alpha: 1}, pdfgo.Paint{RGB: [3]float64{1, 1, 1}, Alpha: 1}
 	style.SoftMask, style.BlendMode = nil, "Normal"
 	style.Transfer = nil
@@ -2101,7 +2194,7 @@ func (c *pdfCompositor) coverageBounds(node pdfCompositeNode) (Box, error) {
 		}
 		return box, nil
 	}
-	_, fill, stroke := node.style()
+	_, fill, stroke := node.stylePtr()
 	for _, outline := range []bool{false, true} {
 		if outline && !stroke || !outline && !fill {
 			continue
@@ -2153,7 +2246,7 @@ func (c *pdfCompositor) groupBounds(node pdfCompositeNode) (Box, error) {
 // 入参: node 基本图元
 // 返回: Box 图元覆盖范围, error 几何编译错误
 func (c *pdfCompositor) markBounds(node pdfCompositeNode) (Box, error) {
-	_, fill, stroke := node.style()
+	_, fill, stroke := node.stylePtr()
 	var box Box
 	for _, outline := range []bool{false, true} {
 		if outline && !stroke || !outline && !fill {
@@ -3038,8 +3131,15 @@ func (p *pdfImporter) collectNodesWithFlags(walk func(pdfgo.Visitor) error, widg
 		return &groupMarks[len(groupMarks)-1]
 	}
 	var collect func(func(pdfgo.Visitor) error, *pdfgo.ReplacementText) ([]pdfCompositeNode, error)
+	topLevel := true
 	collect = func(walk func(pdfgo.Visitor) error, replacement *pdfgo.ReplacementText) ([]pdfCompositeNode, error) {
 		var nodes []pdfCompositeNode
+		useArenaNodes := topLevel && arena != nil && !arena.nodesInUse
+		if useArenaNodes {
+			topLevel = false
+			arena.nodesInUse = true
+			nodes = arena.nodes[:0]
+		}
 		v := p.newBaseVisitor()
 		v.BorrowPaths = true
 		if backdrop {
@@ -3201,6 +3301,9 @@ func (p *pdfImporter) collectNodesWithFlags(walk func(pdfgo.Visitor) error, widg
 			return nil
 		}
 		err := walk(v)
+		if useArenaNodes && cap(nodes) <= 16384 {
+			arena.nodes = nodes
+		}
 		return nodes, err
 	}
 	nodes, err := collect(walk, nil)
@@ -3299,7 +3402,8 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 			}
 		}
 	}
-	p.compositeNodes = nil
+	clear(p.compositeNodes)
+	p.compositeNodes = p.compositeNodes[:0]
 	p.transferBackdrop = false
 	p.compositeSpace = space
 	prevImplicitOverprint := p.implicitOverprint
@@ -3333,7 +3437,7 @@ func (p *pdfImporter) compositePage(space *pdfgo.ColorSpace, walk func(pdfgo.Vis
 		if err := p.compositeRegion(nil, pdfCompositeNode{group: &pdfgo.GroupMark{Alpha: 1, ColorSpace: space}, children: nodes}, space, true); err != nil {
 			return err
 		}
-		p.compositeNodes = nodes
+		p.compositeNodes = append(p.compositeNodes[:0], nodes...)
 		p.transferBackdrop = true
 		return nil
 	}
@@ -3366,7 +3470,7 @@ func (p *pdfImporter) emitPlainPageNodes(nodes []pdfCompositeNode) error {
 	for i := 0; i < len(nodes); i++ {
 		node := &nodes[i]
 		if first, ok := directTextMark(*node); ok {
-			if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, nil); ok {
+			if merged, end, ok := mergeDirectTextNodesWithMatrixArena(nodes, i, first, p.matrix, hasDocStructure, nil, p.nodeArena); ok {
 				if err := directVisitor.Text(merged); err != nil {
 					return fmt.Errorf("convert graphic %d: %w", i+1, err)
 				}
@@ -3412,7 +3516,7 @@ func (p *pdfImporter) emitDirectNodes(nodes []pdfCompositeNode, visitor pdfgo.Vi
 	for i := 0; i < len(nodes); i++ {
 		node := &nodes[i]
 		if first, ok := directTextMark(*node); ok {
-			if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, nil); ok {
+			if merged, end, ok := mergeDirectTextNodesWithMatrixArena(nodes, i, first, p.matrix, hasDocStructure, nil, p.nodeArena); ok {
 				if err := visitor.Text(merged); err != nil {
 					return err
 				}
@@ -3726,7 +3830,15 @@ func (p *pdfImporter) compositeObjectsWithFlags(nodes []pdfCompositeNode, hasTra
 	if device == "" {
 		device = "DeviceRGB"
 	}
+	cachedIdx := -1
+	cachedDirect := false
+	cachedTransfer := false
 	for i := 0; i < len(nodes); i++ {
+		if i&63 == 0 {
+			if err := p.ctx.Err(); err != nil {
+				return err
+			}
+		}
 		node := &nodes[i]
 		if len(node.forms) > 0 && !p.transferBackdrop {
 			packed := false
@@ -3764,14 +3876,19 @@ func (p *pdfImporter) compositeObjectsWithFlags(nodes []pdfCompositeNode, hasTra
 		transfer := false
 		if !direct {
 			var err error
-			direct, err = p.directCompositeNode(curNode, space)
-			if err != nil {
-				return fmt.Errorf("inspect graphic %d: %w", i+1, err)
-			}
-			if hasTransfer {
-				transfer, err = p.compositeHasTransferNode(&curNode, device)
+			if cachedIdx == i && !p.transferBackdrop {
+				direct = cachedDirect
+				transfer = cachedTransfer
+			} else {
+				direct, err = p.directCompositeNode(curNode, space)
 				if err != nil {
-					return err
+					return fmt.Errorf("inspect graphic %d: %w", i+1, err)
+				}
+				if hasTransfer {
+					transfer, err = p.compositeHasTransferNode(&curNode, device)
+					if err != nil {
+						return err
+					}
 				}
 			}
 			if !direct && !p.transferBackdrop && !transfer && space.SRGBEquivalent() {
@@ -3795,24 +3912,39 @@ func (p *pdfImporter) compositeObjectsWithFlags(nodes []pdfCompositeNode, hasTra
 			if first, ok := directTextMark(curNode); ok {
 				var allowNext func(pdfCompositeNode) bool
 				if !allDirect || p.transferBackdrop || hasTransfer {
+					probeIdx := i + 1
 					allowNext = func(next pdfCompositeNode) bool {
+						idx := probeIdx
+						probeIdx++
 						nextDirect, err := p.directCompositeNode(next, space)
-						if err != nil || !nextDirect {
+						if err != nil {
 							return false
 						}
-						if !hasTransfer {
-							return true
+						nextTransfer := false
+						if hasTransfer {
+							nextTransfer, err = p.compositeHasTransferNode(&next, device)
+							if err != nil {
+								return false
+							}
 						}
-						nextTransfer, err := p.compositeHasTransferNode(&next, device)
-						return err == nil && !nextTransfer
+						cachedIdx = idx
+						cachedDirect = nextDirect
+						cachedTransfer = nextTransfer
+						return nextDirect && !nextTransfer
 					}
 				}
-				if merged, end, ok := mergeDirectTextNodesWithMatrix(nodes, i, first, p.matrix, hasDocStructure, allowNext); ok {
+				if merged, end, ok := mergeDirectTextNodesWithMatrixArena(nodes, i, first, p.matrix, hasDocStructure, allowNext, p.nodeArena); ok {
 					if err := directVisitor.Text(merged); err != nil {
 						return fmt.Errorf("convert graphic %d: %w", i+1, err)
 					}
-					stored := merged
-					p.compositeNodes = append(p.compositeNodes, pdfCompositeNode{text: &stored})
+					var stored *pdfgo.TextMark
+					if p.nodeArena != nil {
+						stored = p.nodeArena.allocText(merged)
+					} else {
+						cp := merged
+						stored = &cp
+					}
+					p.compositeNodes = append(p.compositeNodes, pdfCompositeNode{text: stored})
 					i = end - 1
 					continue
 				}
@@ -4030,22 +4162,22 @@ func (p *pdfImporter) unpackIsolatedContainerGroup(node *pdfCompositeNode, space
 // 入参: n 待检查图元, space 当前混合空间
 // 返回: bool 是否可直接保留, error 遮罩解析或取消错误
 func (p *pdfImporter) opaque(n pdfCompositeNode, space *pdfgo.ColorSpace) (bool, error) {
-	if err := p.ctx.Err(); err != nil {
-		return false, err
-	}
 	if n.group != nil {
+		if err := p.ctx.Err(); err != nil {
+			return false, err
+		}
 		g := n.group
 		if g.Knockout && n.textObject == nil || g.Alpha != 1 || g.SoftMask != nil || !codecpdf.NormalBlend(g.BlendMode) || g.ColorSpace != nil && !g.ColorSpace.Equal(space) {
 			return false, nil
 		}
-		for _, child := range n.children {
-			if opaque, err := p.opaque(child, space); err != nil || !opaque {
+		for i := range n.children {
+			if opaque, err := p.opaque(n.children[i], space); err != nil || !opaque {
 				return false, err
 			}
 		}
 		return true, nil
 	}
-	style, fill, stroke := n.style()
+	style, fill, stroke := n.stylePtr()
 	if n.image != nil && style.FillOverprint {
 		return false, nil
 	}
@@ -4088,7 +4220,7 @@ func (p *pdfImporter) compositeRegionBounds(node pdfCompositeNode) (Box, error) 
 		if node.group != nil {
 			return node.coverage(local, false)
 		}
-		_, fill, stroke := node.style()
+		_, fill, stroke := node.stylePtr()
 		if fill {
 			if err := node.coverage(local, false); err != nil {
 				return err
@@ -4113,7 +4245,7 @@ func (p *pdfImporter) emitCompositeTextLayer(node pdfCompositeNode, parentClips 
 		return nil
 	}
 	if node.text != nil {
-		_, fill, stroke := node.style()
+		_, fill, stroke := node.stylePtr()
 		if (fill || stroke) && (!fill || node.text.Style.Fill.Alpha <= 0) && (!stroke || node.text.Style.Stroke.Alpha <= 0) {
 			return nil
 		}

@@ -570,24 +570,51 @@ func marshalWASMJSON(item any) ([]byte, error) {
 	return json.Marshal(sanitizeJSONFloats(item))
 }
 
-// successPageResult 对页面渲染使用池化帧缓冲封装单块连续二进制__frame整页仅1次CopyBytesToJS，页面文本沿用批量JSON打包
+// isWASMSVGSegmentSafe 判断WASM帧尾部SVG片段是否安全，支持零拷贝字节与字符串片段
+// 入参: seg SVG片段
+// 返回: bool 是否确认安全
+func isWASMSVGSegmentSafe(seg wasmFrameSegment) bool {
+	if len(seg.data) > 0 {
+		return isWASMSVGBytesSafe(seg.data)
+	}
+	if len(seg.str) > 0 {
+		return isWASMSVGBytesSafe([]byte(seg.str))
+	}
+	return false
+}
+
+// successPageResult 对位图直出与分离大资源模式输出独立Uint8Array便于Worker零拷贝Transferable，默认矢量页走池化单块__frame
 // 入参: data 页面结果映射
 // 返回: js.Value 打包后的浏览器响应对象
 func successPageResult(data map[string]any) js.Value {
 	g := jsGlobals()
-	if _, isRenderPage := data["svg"]; isRenderPage {
-		if frameBuf, err := encodeWASMPageFramePooled(data); err == nil {
-			outData := g.object.New()
-			outData.Set("__frame", bytesToJS(*frameBuf))
-			releaseWASMFrameBuf(frameBuf)
-			return successResult(outData)
+	bitmapMode, _ := data["bitmapMode"].(bool)
+	detachedBlobs, _ := data["__detachedBlobs"].(bool)
+	if !bitmapMode && !detachedBlobs {
+		if _, isRenderPage := data["svg"]; isRenderPage {
+			if frameBuf, err := encodeWASMPageFramePooled(data); err == nil {
+				outData := g.object.New()
+				outData.Set("__frame", bytesToJS(*frameBuf))
+				releaseWASMFrameBuf(frameBuf)
+				return successResult(outData)
+			}
 		}
 	}
 	outData := g.object.New()
 	jsonBag := g.object.New()
 	hasJSON := false
+	svgSafe := false
+	if trusted, _ := data["trustedSvg"].(bool); trusted {
+		svgSafe = true
+	}
 	for key, item := range data {
 		switch key {
+		case "__detachedBlobs":
+			continue
+		case "bitmapBytes":
+			if raw, ok := item.([]byte); ok {
+				outData.Set("bitmapBytes", bytesToJS(raw))
+			}
 		case "text", "annotations":
 			switch raw := item.(type) {
 			case string:
@@ -620,13 +647,19 @@ func successPageResult(data map[string]any) js.Value {
 		case "svg":
 			switch raw := item.(type) {
 			case []byte:
-				if len(raw) >= wasmInlineSVGMaxBytes {
+				if !svgSafe && isWASMSVGBytesSafe(raw) {
+					svgSafe = true
+				}
+				if detachedBlobs || len(raw) >= wasmInlineSVGMaxBytes {
 					outData.Set("__svgBytes", bytesToJS(raw))
 				} else {
 					outData.Set(key, string(raw))
 				}
 			case string:
-				if len(raw) >= wasmInlineSVGMaxBytes {
+				if !svgSafe && isWASMSVGBytesSafe([]byte(raw)) {
+					svgSafe = true
+				}
+				if detachedBlobs || len(raw) >= wasmInlineSVGMaxBytes {
 					outData.Set("__svgBytes", bytesToJS([]byte(raw)))
 				} else {
 					outData.Set(key, raw)
@@ -636,29 +669,63 @@ func successPageResult(data map[string]any) js.Value {
 			}
 		case "fonts":
 			if list, ok := item.([]any); ok {
-				for _, entry := range list {
+				jsList := g.array.New(len(list))
+				for i, entry := range list {
 					if font, ok := entry.(map[string]any); ok {
-						if raw, ok := font["data"].([]byte); ok {
-							font["data"] = bytesToJS(raw)
+						obj := g.object.New()
+						for fk, fv := range font {
+							if fk == "data" {
+								if raw, isBytes := fv.([]byte); isBytes {
+									obj.Set("data", bytesToJS(raw))
+									obj.Set("size", len(raw))
+									continue
+								}
+							}
+							obj.Set(fk, fv)
 						}
+						jsList.SetIndex(i, obj)
+					} else {
+						jsList.SetIndex(i, entry)
 					}
 				}
+				outData.Set(key, jsList)
+			} else {
+				outData.Set(key, item)
 			}
-			outData.Set(key, item)
 		case "images":
 			if list, ok := item.([]any); ok {
-				for _, entry := range list {
+				jsList := g.array.New(len(list))
+				for i, entry := range list {
 					if img, ok := entry.(map[string]any); ok {
-						if raw, ok := img["bytes"].([]byte); ok {
-							img["bytes"] = bytesToJS(raw)
+						obj := g.object.New()
+						for ik, iv := range img {
+							if ik == "bytes" {
+								if raw, isBytes := iv.([]byte); isBytes {
+									obj.Set("bytes", bytesToJS(raw))
+									obj.Set("size", len(raw))
+									continue
+								}
+							}
+							obj.Set(ik, iv)
 						}
+						jsList.SetIndex(i, obj)
+					} else {
+						jsList.SetIndex(i, entry)
 					}
 				}
+				outData.Set(key, jsList)
+			} else {
+				outData.Set(key, item)
 			}
-			outData.Set(key, item)
 		default:
 			outData.Set(key, item)
 		}
+	}
+	if svgSafe {
+		outData.Set("svgSafe", true)
+	}
+	if detachedBlobs {
+		outData.Set("detachedBlobs", true)
 	}
 	if hasJSON {
 		outData.Set("__json", jsonBag)
@@ -889,6 +956,13 @@ func platformParseJSON(data []byte) map[string]any {
 	return result
 }
 
+// platformValueFromJSON 将JSON文本解析为浏览器原生platformValue供统一批处理引擎消费
+// 入参: raw JSON文本
+// 返回: platformValue 解析后的JS值, error 解析错误
+func platformValueFromJSON(raw string) (platformValue, error) {
+	return invokePlatform(jsGlobals().json.Get("parse"), raw)
+}
+
 // newWasmEngineRegistry 创建浏览器业务会话注册表
 // 入参: runtime 共享运行时实例
 // 返回: *wasmEngineRegistry 会话注册表
@@ -1116,11 +1190,13 @@ func encodeWASMPageFrameCore(data map[string]any, pooled bool) (*[]byte, error) 
 				}
 				meta[key] = imageEntries
 			}
+		case "__detachedBlobs":
+			continue
 		default:
 			meta[key] = item
 		}
 	}
-	if trusted, _ := meta["trustedSvg"].(bool); trusted {
+	if trusted, _ := meta["trustedSvg"].(bool); trusted || isWASMSVGSegmentSafe(svgSeg) {
 		meta["svgSafe"] = true
 	}
 	svgLen := wasmSegmentLen(svgSeg)
@@ -1238,8 +1314,8 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 	name := args[1].String()
 	checkpoint := args[2]
 	callArgs := append([]js.Value(nil), args[3:]...)
-	if name == "ofdgoRenderPage" && len(callArgs) > 12 {
-		callArgs = callArgs[:12]
+	if name == "ofdgoRenderPage" && len(callArgs) > 13 {
+		callArgs = callArgs[:13]
 	}
 	if name == "ofdgoSaveSnapshot" {
 		snapshot, runtime, _, snapErr := slot.takeSaveSnapshot()

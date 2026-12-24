@@ -22,7 +22,6 @@ import (
 	"io"
 	"maps"
 	"math/big"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -75,8 +74,8 @@ const invoiceXMLSignature = "http://www.w3.org/2000/09/xmldsig#"
 // invoiceStandardEDRM2016 表示2016版电子发票标引命名空间
 const invoiceStandardEDRM2016 = "http://www.edrm.org.cn/schema/e-invoice/2016"
 
-// invoiceDecimalPattern 仅接受XML十进制词法
-var invoiceDecimalPattern = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$`)
+// defaultInvoiceXMLNS 提供只读默认命名空间绑定供无新增命名空间的节点写时复制共享
+var defaultInvoiceXMLNS = map[string]string{"xml": XMLNamespace}
 
 // invoiceXMLNode 保存有界XML节点及原始文本切片
 type invoiceXMLNode struct {
@@ -87,6 +86,8 @@ type invoiceXMLNode struct {
 	parent   *invoiceXMLNode
 	ns       map[string]string
 	path     string
+	index    int
+	pathLen  int
 	counts   map[xml.Name]int
 	start    int64
 	inner    []byte
@@ -115,12 +116,69 @@ func invoiceDecimalEqual(a, b string) bool {
 	return x != nil && y != nil && x.Cmp(y) == 0
 }
 
+// isInvoiceDecimalLexical 零分配校验XML十进制词法，仅接受可选正负号与至少一位数字
+// 入参: s 已裁剪空白的文本
+// 返回: bool 是否合法
+func isInvoiceDecimalLexical(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+		if i == len(s) {
+			return false
+		}
+	}
+	digits := false
+	seenDot := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits = true
+			continue
+		}
+		if c == '.' && !seenDot {
+			seenDot = true
+			continue
+		}
+		return false
+	}
+	return digits
+}
+
+// decimalDigitCount 计算正整数十进制文本长度
+// 入参: n 正整数
+// 返回: int 十进制位数
+func decimalDigitCount(n int) int {
+	if n < 10 {
+		return 1
+	}
+	if n < 100 {
+		return 2
+	}
+	if n < 1000 {
+		return 3
+	}
+	if n < 10000 {
+		return 4
+	}
+	if n < 100000 {
+		return 5
+	}
+	digits := 6
+	for v := n / 1000000; v > 0; v /= 10 {
+		digits++
+	}
+	return digits
+}
+
 // invoiceDecimal 解析有界十进制文本
 // 入参: s 原始文本
 // 返回: *big.Rat 精确数值，非法时为空
 func invoiceDecimal(s string) *big.Rat {
 	s = strings.TrimSpace(s)
-	if len(s) > 256 || !invoiceDecimalPattern.MatchString(s) {
+	if len(s) > 256 || !isInvoiceDecimalLexical(s) {
 		return nil
 	}
 	r, ok := new(big.Rat).SetString(s)
@@ -128,6 +186,32 @@ func invoiceDecimal(s string) *big.Rat {
 		return nil
 	}
 	return r
+}
+
+// nodePath 按需惰性构造并缓存节点的展开命名空间路径
+// 返回: string 节点完整路径
+func (n *invoiceXMLNode) nodePath() string {
+	if n == nil {
+		return ""
+	}
+	if n.path != "" {
+		return n.path
+	}
+	var b strings.Builder
+	b.Grow(n.pathLen)
+	if n.parent != nil {
+		b.WriteString(n.parent.nodePath())
+	}
+	b.WriteString("/{")
+	b.WriteString(n.name.Space)
+	b.WriteByte('}')
+	b.WriteString(n.name.Local)
+	b.WriteByte('[')
+	var numBuf [20]byte
+	b.Write(strconv.AppendInt(numBuf[:0], int64(n.index), 10))
+	b.WriteByte(']')
+	n.path = b.String()
+	return n.path
 }
 
 // invoiceXMLAttr 按命名空间读取属性
@@ -154,10 +238,24 @@ func invoiceXMLHasAttr(n *invoiceXMLNode, space, name string) bool {
 	return false
 }
 
-// invoiceXMLTree 读取受限XML树，不解析外部实体
-// 入参: ctx 取消上下文, data 文档字节
+// invoiceXMLTree 读取受限XML树并预建完整路径与节点段，供发票写回与结构校验使用
+// 入参: ctx 取消Context, data 文档字节
 // 返回: *invoiceXMLNode 根节点, error 解析错误
 func invoiceXMLTree(ctx context.Context, data []byte) (*invoiceXMLNode, error) {
+	return invoiceXMLTreeCore(ctx, data, true)
+}
+
+// invoiceXMLTreeReadOnly 读取只读受限XML树，惰性构造节点路径并跳过叶节点parts分配
+// 入参: ctx 取消Context, data 文档字节
+// 返回: *invoiceXMLNode 根节点, error 解析错误
+func invoiceXMLTreeReadOnly(ctx context.Context, data []byte) (*invoiceXMLNode, error) {
+	return invoiceXMLTreeCore(ctx, data, false)
+}
+
+// invoiceXMLTreeCore 读取受限XML树，不解析外部实体
+// 入参: ctx 取消Context, data 文档字节, eagerPathAndParts 是否在建树期即时填充path与叶节点parts
+// 返回: *invoiceXMLNode 根节点, error 解析错误
+func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool) (*invoiceXMLNode, error) {
 	if len(data) > 16<<20 {
 		return nil, fmt.Errorf("invoice XML exceeds size limit")
 	}
@@ -179,54 +277,100 @@ func invoiceXMLTree(ctx context.Context, data []byte) (*invoiceXMLNode, error) {
 		}
 		switch v := t.(type) {
 		case xml.StartElement:
-			attributes := make(map[xml.Name]bool, len(v.Attr))
-			for _, attr := range v.Attr {
-				if attributes[attr.Name] {
-					return nil, fmt.Errorf("duplicate invoice XML attribute")
+			if len(v.Attr) > 1 {
+				if len(v.Attr) <= 8 {
+					for i := 1; i < len(v.Attr); i++ {
+						name := v.Attr[i].Name
+						for j := range i {
+							if v.Attr[j].Name == name {
+								return nil, fmt.Errorf("duplicate invoice XML attribute")
+							}
+						}
+					}
+				} else {
+					attributes := make(map[xml.Name]bool, len(v.Attr))
+					for _, attr := range v.Attr {
+						if attributes[attr.Name] {
+							return nil, fmt.Errorf("duplicate invoice XML attribute")
+						}
+						attributes[attr.Name] = true
+					}
 				}
-				attributes[attr.Name] = true
 			}
 			nodes++
 			depth++
 			if nodes > 100000 || depth > 128 {
 				return nil, fmt.Errorf("invoice XML exceeds structural limit")
 			}
+			nsAdded := 0
 			for _, a := range v.Attr {
-				if (a.Name.Space == "xmlns" || a.Name.Space == "" && a.Name.Local == "xmlns") && len(a.Value) > 4096 {
-					return nil, fmt.Errorf("invoice XML exceeds namespace URI limit")
+				if a.Name.Space == "xmlns" || a.Name.Space == "" && a.Name.Local == "xmlns" {
+					if len(a.Value) > 4096 {
+						return nil, fmt.Errorf("invoice XML exceeds namespace URI limit")
+					}
+					nsAdded++
 				}
 			}
-			n := &invoiceXMLNode{name: v.Name, attrs: v.Attr, parent: current, ns: map[string]string{"xml": XMLNamespace}, counts: map[xml.Name]int{}, start: d.InputOffset()}
+			parentNS := defaultInvoiceXMLNS
+			parentPathLen := 0
+			if current != nil {
+				parentNS = current.ns
+				parentPathLen = current.pathLen
+			}
+			ns := parentNS
+			if nsAdded > 0 {
+				ns = make(map[string]string, len(parentNS)+nsAdded)
+				maps.Copy(ns, parentNS)
+				for _, a := range v.Attr {
+					if a.Name.Space == "xmlns" {
+						ns[a.Name.Local] = a.Value
+					}
+					if a.Name.Space == "" && a.Name.Local == "xmlns" {
+						ns[""] = a.Value
+					}
+				}
+			}
+			n := &invoiceXMLNode{name: v.Name, attrs: v.Attr, parent: current, ns: ns, start: d.InputOffset()}
 			index := 1
 			if current != nil {
-				for k, v := range current.ns {
-					n.ns[k] = v
+				if current.counts != nil {
+					current.counts[n.name]++
+					index = current.counts[n.name]
+				} else if len(current.children) < 4 {
+					for _, sibling := range current.children {
+						if sibling.name == n.name {
+							index++
+						}
+					}
+				} else {
+					counts := make(map[xml.Name]int, len(current.children)+2)
+					for _, sibling := range current.children {
+						counts[sibling.name]++
+					}
+					counts[n.name]++
+					current.counts = counts
+					index = counts[n.name]
 				}
-				current.counts[n.name]++
-				index = current.counts[n.name]
+				if !eagerPathAndParts && len(current.children) == 0 && current.text.Len() > 0 {
+					current.parts = append(current.parts, invoiceXMLPart{text: current.text.String()})
+				}
 				current.children = append(current.children, n)
 				current.parts = append(current.parts, invoiceXMLPart{child: n})
-				n.path = current.path
 			}
-			for _, a := range v.Attr {
-				if a.Name.Space == "xmlns" {
-					n.ns[a.Name.Local] = a.Value
-				}
-				if a.Name.Space == "" && a.Name.Local == "xmlns" {
-					n.ns[""] = a.Value
-				}
-			}
-			bindings += len(n.ns)
+			bindings += len(ns)
 			if bindings > 1000000 {
 				return nil, fmt.Errorf("invoice XML exceeds namespace limit")
 			}
-			indexText := strconv.Itoa(index)
-			pathLength := len(n.path) + len(n.name.Space) + len(n.name.Local) + len(indexText) + 5
+			pathLength := parentPathLen + len(n.name.Space) + len(n.name.Local) + decimalDigitCount(index) + 5
 			if pathLength > 16<<10 || pathLength > (64<<20)-pathBytes {
 				return nil, fmt.Errorf("invoice XML exceeds path limit")
 			}
 			pathBytes += pathLength
-			n.path += "/{" + n.name.Space + "}" + n.name.Local + "[" + indexText + "]"
+			n.index = index
+			n.pathLen = pathLength
+			if eagerPathAndParts {
+				n.nodePath()
+			}
 			if current == nil {
 				if root != nil {
 					return nil, fmt.Errorf("multiple XML roots")
@@ -243,7 +387,9 @@ func invoiceXMLTree(ctx context.Context, data []byte) (*invoiceXMLNode, error) {
 		case xml.CharData:
 			if current != nil {
 				current.text.Write(v)
-				current.parts = append(current.parts, invoiceXMLPart{text: string(v)})
+				if eagerPathAndParts || len(current.children) > 0 {
+					current.parts = append(current.parts, invoiceXMLPart{text: string(v)})
+				}
 			} else if strings.TrimSpace(string(v)) != "" {
 				return nil, fmt.Errorf("text outside XML root")
 			}
@@ -286,7 +432,7 @@ func parseInvoiceXML(ctx context.Context, data []byte, source InvoiceSource) (In
 		ctx = context.Background()
 	}
 	var report InvoiceReport
-	root, err := invoiceXMLTree(ctx, data)
+	root, err := invoiceXMLTreeReadOnly(ctx, data)
 	if err != nil {
 		return report, err
 	}
@@ -497,7 +643,7 @@ func parseInvoiceXML(ctx context.Context, data []byte, source InvoiceSource) (In
 		kind, version := invoiceTaxonomy(n.name.Space)
 		ref := invoiceXMLAttr(n, "", "contextRef")
 		s := source
-		s.NodePath += n.path
+		s.NodePath += n.nodePath()
 		fact := InvoiceFact{Name: n.name.Local, Namespace: n.name.Space, Value: n.text.String(), Context: ref, Unit: invoiceXMLAttr(n, "", "unitRef"), Decimals: invoiceXMLAttr(n, "", "decimals"), Precision: invoiceXMLAttr(n, "", "precision"), Source: s, Nil: invoiceXMLAttr(n, XMLSchemaInstanceNamespace, "nil") == "true" || invoiceXMLAttr(n, XMLSchemaInstanceNamespace, "nil") == "1", Dimensions: dimensions[ref]}
 		if len(n.children) > 0 {
 			fact.Value = string(n.inner)
@@ -565,7 +711,7 @@ func parseInvoiceXML(ctx context.Context, data []byte, source InvoiceSource) (In
 		}
 		tuple := ""
 		if n.parent != root && n.parent.name.Space == n.name.Space && invoiceItemTuple(kind, n.parent.name.Local) {
-			tuple = n.parent.path
+			tuple = n.parent.nodePath()
 		}
 		if tuple != "" || len(fact.Dimensions) > 0 || isItemCtx {
 			meta := contextMetas[ref]
@@ -624,7 +770,7 @@ func parseInvoiceXML(ctx context.Context, data []byte, source InvoiceSource) (In
 		for _, ref := range orderedRefs {
 			n := contexts[ref]
 			s := source
-			s.NodePath += n.path
+			s.NodePath += n.nodePath()
 			inv.Facts = append(inv.Facts, InvoiceFact{Name: "context", Namespace: invoiceXBRL, Context: ref, Value: string(n.inner), Source: s, Dimensions: dimensions[ref]})
 		}
 		used := map[string]bool{}
@@ -641,7 +787,7 @@ func parseInvoiceXML(ctx context.Context, data []byte, source InvoiceSource) (In
 		for _, id := range ids {
 			if n := units[id]; n != nil {
 				s := source
-				s.NodePath += n.path
+				s.NodePath += n.nodePath()
 				inv.Facts = append(inv.Facts, InvoiceFact{Name: "unit", Namespace: invoiceXBRL, Unit: id, Value: unitValues[id], Source: s})
 			}
 		}
@@ -877,12 +1023,16 @@ func invoiceCanonicalXML(n *invoiceXMLNode) string {
 		})
 		start := xml.StartElement{Name: c.name, Attr: a}
 		_ = e.EncodeToken(start)
-		for _, p := range c.parts {
-			if p.child != nil {
-				walk(p.child)
-			} else {
-				_ = e.EncodeToken(xml.CharData(p.text))
+		if len(c.parts) > 0 {
+			for _, p := range c.parts {
+				if p.child != nil {
+					walk(p.child)
+				} else {
+					_ = e.EncodeToken(xml.CharData(p.text))
+				}
 			}
+		} else if c.text.Len() > 0 {
+			_ = e.EncodeToken(xml.CharData(c.text.String()))
 		}
 		_ = e.EncodeToken(start.End())
 	}
@@ -1325,7 +1475,7 @@ func invoicePlainXML(ctx context.Context, root *invoiceXMLNode, source InvoiceSo
 			return nil
 		}
 		s := source
-		s.NodePath += n.path
+		s.NodePath += n.nodePath()
 		f := InvoiceFact{Name: n.name.Local, Namespace: n.name.Space, Value: n.text.String(), Source: s, Nil: invoiceXMLAttr(n, XMLSchemaInstanceNamespace, "nil") == "true" || invoiceXMLAttr(n, XMLSchemaInstanceNamespace, "nil") == "1"}
 		inv.Facts = append(inv.Facts, f)
 		if item != nil {
@@ -1361,7 +1511,7 @@ func invoicePlainXML(ctx context.Context, root *invoiceXMLNode, source InvoiceSo
 		}
 		key := path
 		if item != nil {
-			key = n.parent.path + "/" + n.name.Local
+			key = n.parent.nodePath() + "/" + n.name.Local
 		}
 		if old, ok := seen[key]; ok {
 			if old.Nil != f.Nil || old.Value != f.Value && !(numeric && invoiceDecimalEqual(old.Value, f.Value)) {

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
@@ -642,7 +643,154 @@ func appendHex8(dst []byte, v uint32) []byte {
 	return append(dst, '<', digits[(v>>28)&0xF], digits[(v>>24)&0xF], digits[(v>>20)&0xF], digits[(v>>16)&0xF], digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF], '>')
 }
 
-// buildToUnicodeCMapForEntry 优先使用渲染阶段传入的(gid->rune)映射并按需单字形反查构建ToUnicode CMap
+// buildLocalGlyphUnicodeMap 单遍扫描SFNT cmap表为目标字形集合构建本地最小Unicode反查表
+// 入参: parsed 已解析标准SFNT字体, need 待反查字形集合
+// 返回: map[uint16]rune 本地反查表, bool 是否完整覆盖全部有效Unicode子表
+func buildLocalGlyphUnicodeMap(parsed *basefont.SFNT, need map[uint16]struct{}) (map[uint16]rune, bool) {
+	if parsed == nil || len(need) == 0 || !parsed.HasUnicodeCmap() {
+		return nil, false
+	}
+	data := parsed.Tables["cmap"]
+	if len(data) < 4 {
+		return nil, false
+	}
+	numTables := int(binary.BigEndian.Uint16(data[2:4]))
+	if numTables <= 0 || numTables > (len(data)-4)/8 {
+		return nil, false
+	}
+	result := make(map[uint16]rune, len(need))
+	accept := func(gid uint16, char rune) {
+		if gid == 0 || !utf8.ValidRune(char) {
+			return
+		}
+		if _, wanted := need[gid]; !wanted {
+			return
+		}
+		if prev, exists := result[gid]; exists && char >= prev {
+			return
+		}
+		if parsed.GlyphIndex(char) == gid {
+			result[gid] = char
+		}
+	}
+	complete := true
+	for i := range numTables {
+		rec := data[4+i*8:]
+		platform := binary.BigEndian.Uint16(rec[0:2])
+		encoding := binary.BigEndian.Uint16(rec[2:4])
+		offset := uint64(binary.BigEndian.Uint32(rec[4:8]))
+		if !(platform == 0 || platform == 3 && (encoding == 1 || encoding == 10)) {
+			continue
+		}
+		if offset+4 > uint64(len(data)) {
+			continue
+		}
+		sub := data[int(offset):]
+		switch binary.BigEndian.Uint16(sub[0:2]) {
+		case 4:
+			if len(sub) < 14 {
+				continue
+			}
+			segCount := int(binary.BigEndian.Uint16(sub[6:8])) / 2
+			endOff := 14
+			startOff := endOff + segCount*2 + 2
+			deltaOff := startOff + segCount*2
+			rangeOff := deltaOff + segCount*2
+			if rangeOff+segCount*2 > len(sub) {
+				continue
+			}
+			for s := range segCount {
+				endCode := uint32(binary.BigEndian.Uint16(sub[endOff+s*2:]))
+				startCode := uint32(binary.BigEndian.Uint16(sub[startOff+s*2:]))
+				if startCode == 0xFFFF && endCode == 0xFFFF {
+					break
+				}
+				if endCode < startCode {
+					continue
+				}
+				delta := binary.BigEndian.Uint16(sub[deltaOff+s*2:])
+				rangeOffsetPos := rangeOff + s*2
+				rangeOffset := binary.BigEndian.Uint16(sub[rangeOffsetPos:])
+				if rangeOffset == 0 {
+					span := int(endCode - startCode + 1)
+					if len(need) < span {
+						for gid := range need {
+							code := uint16(gid - delta)
+							if uint32(code) >= startCode && uint32(code) <= endCode {
+								accept(gid, rune(code))
+							}
+						}
+					} else {
+						for code := startCode; code <= endCode; code++ {
+							accept(uint16(uint16(code)+delta), rune(code))
+						}
+					}
+					continue
+				}
+				for code := startCode; code <= endCode; code++ {
+					gidPos := rangeOffsetPos + int(rangeOffset) + int(code-startCode)*2
+					if gidPos+2 > len(sub) {
+						continue
+					}
+					raw := binary.BigEndian.Uint16(sub[gidPos:])
+					if raw != 0 {
+						accept(uint16(raw+delta), rune(code))
+					}
+				}
+			}
+		case 12:
+			if len(sub) < 16 {
+				continue
+			}
+			nGroups := int(binary.BigEndian.Uint32(sub[12:16]))
+			if 16+uint64(nGroups)*12 > uint64(len(sub)) {
+				continue
+			}
+			for g := range nGroups {
+				off := 16 + g*12
+				first := binary.BigEndian.Uint32(sub[off:])
+				last := binary.BigEndian.Uint32(sub[off+4:])
+				startGlyph := binary.BigEndian.Uint32(sub[off+8:])
+				if first > last || first > utf8.MaxRune || startGlyph > 65535 {
+					continue
+				}
+				span := uint64(last) - uint64(first) + 1
+				if uint64(len(need)) < span {
+					for gid := range need {
+						gid32 := uint32(gid)
+						if gid32 >= startGlyph {
+							d := uint64(gid32 - startGlyph)
+							if d < span {
+								code := uint64(first) + d
+								if code <= utf8.MaxRune {
+									accept(gid, rune(code))
+								}
+							}
+						}
+					}
+				} else {
+					for d := uint64(0); d < span; d++ {
+						gid32 := startGlyph + uint32(d)
+						if gid32 > 65535 {
+							break
+						}
+						code := uint64(first) + d
+						if code > utf8.MaxRune {
+							break
+						}
+						accept(uint16(gid32), rune(code))
+					}
+				}
+			}
+		case 14:
+		default:
+			complete = false
+		}
+	}
+	return result, complete
+}
+
+// buildToUnicodeCMapForEntry 优先使用渲染阶段传入的(gid->rune)映射并按需单遍反查构建ToUnicode CMap
 // 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表, entry 可选字体登记项
 // 返回: []byte ToUnicode CMap流
 func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry *FontEntry) []byte {
@@ -667,6 +815,33 @@ func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry 
 		}
 	}
 	if len(glyphIDs) > 1 {
+		var missing map[uint16]struct{}
+		missingCount := 0
+		for _, gid := range glyphIDs[1:] {
+			if entry != nil {
+				if _, ok := entry.RecordedUnicode(gid); ok {
+					continue
+				}
+			}
+			missingCount++
+			if missingCount == 3 {
+				missing = make(map[uint16]struct{}, len(glyphIDs))
+				for _, prevGID := range glyphIDs[1:] {
+					if entry != nil {
+						if _, ok := entry.RecordedUnicode(prevGID); ok {
+							continue
+						}
+					}
+					missing[prevGID] = struct{}{}
+				}
+				break
+			}
+		}
+		var localRev map[uint16]rune
+		useLocalRev := false
+		if len(missing) >= 3 {
+			localRev, useLocalRev = buildLocalGlyphUnicodeMap(parsed, missing)
+		}
 		for subsetIdx, gid := range glyphIDs[1:] {
 			var r rune
 			ok := false
@@ -674,7 +849,11 @@ func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry 
 				r, ok = entry.RecordedUnicode(gid)
 			}
 			if !ok {
-				r, ok = parsed.LookupGlyphUnicode(gid)
+				if useLocalRev {
+					r, ok = localRev[gid]
+				} else {
+					r, ok = parsed.LookupGlyphUnicode(gid)
+				}
 			}
 			if !ok {
 				continue

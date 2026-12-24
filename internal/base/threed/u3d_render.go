@@ -19,7 +19,23 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"sync"
 )
+
+// u3dFrameBufPool 复用U3D渲染SoA帧缓冲以消除逐帧大内存分配与GC停顿
+var u3dFrameBufPool = sync.Pool{
+	New: func() any {
+		return &u3dFrameBuf{}
+	},
+}
+
+// u3dFrameBuf 封装可池化复用的SoA深度、颜色、绘制序与透明片元头数组
+type u3dFrameBuf struct {
+	depths []float64
+	colors [][3]float64
+	orders []uint64
+	heads  []int32
+}
 
 // U3DCamera 定义沿正Z方向观察的相机，ScaleX和ScaleY为投影到像素的倍率
 // ToWorld按列存储，全零表示单位矩阵；Far为0且ClipFar为假时不设置远裁剪面
@@ -69,7 +85,10 @@ type Renderer struct {
 	model                                  *U3DModel
 	width, height                          int
 	remaining                              uint64
-	frame                                  []u3dPixel
+	depths                                 []float64
+	colors                                 [][3]float64
+	orders                                 []uint64
+	heads                                  []int32
 	output                                 *image.RGBA
 	viewport                               [4]float64
 	camera                                 U3DCamera
@@ -108,14 +127,6 @@ type Renderer struct {
 	fragments                              int
 	scratch                                []int
 	order                                  uint64
-}
-
-// u3dPixel 保存不透明底色、最近深度及透明片元链
-type u3dPixel struct {
-	color [3]float64
-	depth float64
-	order uint64
-	head  int32
 }
 
 // u3dFragment 保存等待按像素深度混合的透明或非覆盖片元
@@ -235,15 +246,40 @@ func (r *Renderer) Render(options U3DRenderOptions, passes []U3DViewPass) (*imag
 			}
 		}
 	}
-	r.frame = make([]u3dPixel, options.Width*options.Height)
+	pixelCount := options.Width * options.Height
+	fb := u3dFrameBufPool.Get().(*u3dFrameBuf)
+	if cap(fb.depths) < pixelCount {
+		fb.depths = make([]float64, pixelCount)
+		fb.colors = make([][3]float64, pixelCount)
+		fb.orders = make([]uint64, pixelCount)
+		fb.heads = make([]int32, pixelCount)
+	} else {
+		fb.depths = fb.depths[:pixelCount]
+		fb.colors = fb.colors[:pixelCount]
+		fb.orders = fb.orders[:pixelCount]
+		fb.heads = fb.heads[:pixelCount]
+	}
+	r.depths = fb.depths
+	r.colors = fb.colors
+	r.orders = fb.orders
+	r.heads = fb.heads
+	defer func() {
+		r.depths = nil
+		r.colors = nil
+		r.orders = nil
+		r.heads = nil
+		if cap(fb.depths) <= 1<<20 {
+			u3dFrameBufPool.Put(fb)
+		}
+	}()
 	r.output = image.NewRGBA(image.Rect(0, 0, options.Width, options.Height))
-	for i := range r.frame {
-		if i%4096 == 0 {
+	for i := range r.colors {
+		if i&4095 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		r.frame[i].color = background
+		r.colors[i] = background
 	}
 	if r.view != nil {
 		if err := r.viewLayers(r.view.Backdrops); err != nil {
@@ -260,17 +296,18 @@ func (r *Renderer) Render(options U3DRenderOptions, passes []U3DViewPass) (*imag
 			return nil, err
 		}
 	}
-	for i, pixel := range r.frame {
+	pix := r.output.Pix
+	for i, col := range r.colors {
 		if i&4095 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
 		off := i * 4
-		r.output.Pix[off] = byte(math.Round(min(1, max(0, pixel.color[0])) * 255))
-		r.output.Pix[off+1] = byte(math.Round(min(1, max(0, pixel.color[1])) * 255))
-		r.output.Pix[off+2] = byte(math.Round(min(1, max(0, pixel.color[2])) * 255))
-		r.output.Pix[off+3] = 255
+		pix[off] = byte(math.Round(min(1, max(0, col[0])) * 255))
+		pix[off+1] = byte(math.Round(min(1, max(0, col[1])) * 255))
+		pix[off+2] = byte(math.Round(min(1, max(0, col[2])) * 255))
+		pix[off+3] = 255
 	}
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
@@ -526,15 +563,16 @@ func (r *Renderer) renderPass(pass U3DViewPass, passIndex int, last bool) error 
 		}
 		r.members[i] = pass.Root == "" || r.model.Nodes[instance.node].Name == pass.Root || instance.parent >= 0 && r.members[instance.parent]
 	}
-	for i := range r.frame {
+	inf := math.Inf(1)
+	clear(r.orders)
+	for i := range r.depths {
 		if i&4095 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
 		}
-		r.frame[i].depth = math.Inf(1)
-		r.frame[i].order = 0
-		r.frame[i].head = -1
+		r.depths[i] = inf
+		r.heads[i] = -1
 	}
 	r.fragments = 0
 	if r.mode.shaded() {

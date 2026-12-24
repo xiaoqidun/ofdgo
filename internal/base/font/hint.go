@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"sync"
 )
 
 // errTTStackUnderflow 表示字形程序缺少必需的栈参数
@@ -30,6 +31,13 @@ var errTTInvalidReference = errors.New("invalid TrueType instruction reference")
 
 // errTTInvalidControlFlow 表示条件分支未闭合或跳转超出字节码范围
 var errTTInvalidControlFlow = errors.New("invalid TrueType control flow")
+
+// ttInterpreterPool 复用字形Hinting执行器及其CoW缓冲区，消除逐字形切片与映射分配
+var ttInterpreterPool = sync.Pool{
+	New: func() any {
+		return &ttInterpreter{}
+	},
+}
 
 // ttPoint 保存TrueType当前坐标、原始坐标及点状态，坐标使用26.6定点数
 type ttPoint struct {
@@ -51,16 +59,28 @@ type ttGraphics struct {
 
 // ttInterpreter 在设计单位精度执行TrueType字形程序，保留由指令构造的轮廓
 type ttInterpreter struct {
-	graphics            ttGraphics
-	stack, storage, cvt []int32
-	zones               [2][]ttPoint
-	ends                []uint16
-	functions           map[int32][]byte
-	instructions        map[byte][]byte
-	units               int32
-	stackLimit          int
-	steps               int
-	err                 error
+	graphics          ttGraphics
+	stack             []int32
+	storage           []int32
+	cvt               []int32
+	zones             [2][]ttPoint
+	ends              []uint16
+	functions         map[int32][]byte
+	instructions      map[byte][]byte
+	units             int32
+	stackLimit        int
+	steps             int
+	err               error
+	storageOwned      bool
+	cvtOwned          bool
+	functionsOwned    bool
+	instructionsOwned bool
+	zone0Owned        bool
+	storageBuf        []int32
+	cvtBuf            []int32
+	zone0Buf          []ttPoint
+	zone1Buf          []ttPoint
+	anchors           []int
 }
 
 // newTTInterpreter 解析字体程序使用的存储容量和控制值
@@ -73,8 +93,14 @@ func newTTInterpreter(tables map[string][]byte, units uint16) (*ttInterpreter, e
 	}
 	v := &ttInterpreter{
 		units: int32(units), stackLimit: int(binary.BigEndian.Uint16(maxp[24:])),
-		storage:   make([]int32, binary.BigEndian.Uint16(maxp[18:])),
-		functions: map[int32][]byte{}, instructions: map[byte][]byte{},
+		storage:           make([]int32, binary.BigEndian.Uint16(maxp[18:])),
+		functions:         map[int32][]byte{},
+		instructions:      map[byte][]byte{},
+		storageOwned:      true,
+		cvtOwned:          true,
+		functionsOwned:    true,
+		instructionsOwned: true,
+		zone0Owned:        true,
 	}
 	v.zones[0] = make([]ttPoint, int(binary.BigEndian.Uint16(maxp[16:]))+4)
 	for i := 0; i < len(tables["cvt "]); i += 2 {
@@ -189,23 +215,200 @@ func ttBool(value bool) int32 {
 	return 0
 }
 
-// clone 为单个字形创建独立存储，避免字形顺序和并发改变输出
-// 返回: *ttInterpreter 独立执行器
-func (v *ttInterpreter) clone() *ttInterpreter {
-	c := *v
-	c.stack = nil
-	c.storage = append([]int32(nil), v.storage...)
-	c.cvt = append([]int32(nil), v.cvt...)
-	c.functions = maps.Clone(v.functions)
-	c.instructions = maps.Clone(v.instructions)
-	c.zones[0] = append([]ttPoint(nil), v.zones[0]...)
-	c.steps = 0
+// acquireTTInterpreter 从对象池借用执行器并以CoW共享只读基准状态，避免逐字形克隆映射与切片
+// 入参: base 字体级只读基准执行器
+// 返回: *ttInterpreter 借用的字形执行器
+func acquireTTInterpreter(base *ttInterpreter) *ttInterpreter {
+	c := ttInterpreterPool.Get().(*ttInterpreter)
+	c.graphics = base.graphics
 	if c.graphics.reset {
 		c.graphics = defaultTTGraphics()
 	}
 	c.graphics.projection, c.graphics.freedom, c.graphics.dual = [2]float64{1, 0}, [2]float64{1, 0}, [2]float64{1, 0}
 	c.graphics.reference, c.graphics.zone, c.graphics.loop = [3]int32{}, [3]int32{1, 1, 1}, 1
-	return &c
+	c.stack = c.stack[:0]
+	c.storage = base.storage
+	c.cvt = base.cvt
+	c.zones[0] = base.zones[0]
+	c.zones[1] = nil
+	c.ends = nil
+	c.functions = base.functions
+	c.instructions = base.instructions
+	c.units = base.units
+	c.stackLimit = base.stackLimit
+	c.steps = 0
+	c.err = nil
+	c.storageOwned = false
+	c.cvtOwned = false
+	c.functionsOwned = false
+	c.instructionsOwned = false
+	c.zone0Owned = false
+	return c
+}
+
+// clone 为单个字形创建独立存储，避免字形顺序和并发改变输出
+// 返回: *ttInterpreter 独立执行器
+func (v *ttInterpreter) clone() *ttInterpreter {
+	return acquireTTInterpreter(v)
+}
+
+// release 清理外部引用并将常规容量执行器归还对象池
+func (v *ttInterpreter) release() {
+	v.storage = nil
+	v.cvt = nil
+	v.zones[0] = nil
+	v.zones[1] = nil
+	v.ends = nil
+	v.functions = nil
+	v.instructions = nil
+	v.err = nil
+	if cap(v.stack) > 4096 {
+		v.stack = nil
+	} else {
+		v.stack = v.stack[:0]
+	}
+	if cap(v.storageBuf) > 4096 {
+		v.storageBuf = nil
+	}
+	if cap(v.cvtBuf) > 4096 {
+		v.cvtBuf = nil
+	}
+	if cap(v.zone0Buf) > 4096 {
+		v.zone0Buf = nil
+	}
+	if cap(v.zone1Buf) > 4096 {
+		v.zone1Buf = nil
+	}
+	if cap(v.anchors) > 4096 {
+		v.anchors = nil
+	} else {
+		v.anchors = v.anchors[:0]
+	}
+	ttInterpreterPool.Put(v)
+}
+
+// setGlyphZone 复用池化缓冲拷贝字形轮廓点区供指令原地执行
+// 入参: points 字形轮廓点与虚拟点切片, ends 轮廓终点索引
+func (v *ttInterpreter) setGlyphZone(points []ttPoint, ends []uint16) {
+	if cap(v.zone1Buf) < len(points) {
+		v.zone1Buf = make([]ttPoint, len(points))
+	} else {
+		v.zone1Buf = v.zone1Buf[:len(points)]
+	}
+	copy(v.zone1Buf, points)
+	v.zones[1] = v.zone1Buf
+	v.ends = ends
+}
+
+// ensureStorage 在首次写入存储区时按写时复制分配独立切片
+func (v *ttInterpreter) ensureStorage() {
+	if v.storageOwned {
+		return
+	}
+	if cap(v.storageBuf) < len(v.storage) {
+		v.storageBuf = make([]int32, len(v.storage))
+	} else {
+		v.storageBuf = v.storageBuf[:len(v.storage)]
+	}
+	copy(v.storageBuf, v.storage)
+	v.storage = v.storageBuf
+	v.storageOwned = true
+}
+
+// ensureCVT 在首次写入控制值表时按写时复制分配独立切片
+func (v *ttInterpreter) ensureCVT() {
+	if v.cvtOwned {
+		return
+	}
+	if cap(v.cvtBuf) < len(v.cvt) {
+		v.cvtBuf = make([]int32, len(v.cvt))
+	} else {
+		v.cvtBuf = v.cvtBuf[:len(v.cvt)]
+	}
+	copy(v.cvtBuf, v.cvt)
+	v.cvt = v.cvtBuf
+	v.cvtOwned = true
+}
+
+// ensureZone0 在首次修改暮光区点位时按写时复制分配独立切片
+func (v *ttInterpreter) ensureZone0() {
+	if v.zone0Owned {
+		return
+	}
+	if cap(v.zone0Buf) < len(v.zones[0]) {
+		v.zone0Buf = make([]ttPoint, len(v.zones[0]))
+	} else {
+		v.zone0Buf = v.zone0Buf[:len(v.zones[0])]
+	}
+	copy(v.zone0Buf, v.zones[0])
+	v.zones[0] = v.zone0Buf
+	v.zone0Owned = true
+}
+
+// ensureFunctions 在首次重定义函数表时按写时复制克隆映射
+func (v *ttInterpreter) ensureFunctions() {
+	if v.functionsOwned {
+		return
+	}
+	if v.functions == nil {
+		v.functions = map[int32][]byte{}
+	} else {
+		v.functions = maps.Clone(v.functions)
+	}
+	v.functionsOwned = true
+}
+
+// ensureInstructions 在首次重定义指令表时按写时复制克隆映射
+func (v *ttInterpreter) ensureInstructions() {
+	if v.instructionsOwned {
+		return
+	}
+	if v.instructions == nil {
+		v.instructions = map[byte][]byte{}
+	} else {
+		v.instructions = maps.Clone(v.instructions)
+	}
+	v.instructionsOwned = true
+}
+
+// mutPoint 获取指定区的可写点并在写入暮光区时按需触发写时复制
+// 入参: zone 区号, index 点号
+// 返回: *ttPoint 可写点指针
+func (v *ttInterpreter) mutPoint(zone, index int32) *ttPoint {
+	if zone < 0 || zone > 1 || index < 0 || int64(index) >= int64(len(v.zones[zone])) {
+		v.err = fmt.Errorf("%w: point %d in zone %d", errTTInvalidReference, index, zone)
+		return &ttPoint{}
+	}
+	if zone == 0 && !v.zone0Owned {
+		v.ensureZone0()
+	}
+	return &v.zones[zone][index]
+}
+
+// writeStorage 按写时复制语义写入存储区
+// 入参: index 存储位置, value 存储值
+func (v *ttInterpreter) writeStorage(index, value int32) {
+	if index < 0 || int64(index) >= int64(len(v.storage)) {
+		v.err = fmt.Errorf("invalid TrueType storage reference")
+		return
+	}
+	if !v.storageOwned {
+		v.ensureStorage()
+	}
+	v.storage[index] = value
+}
+
+// writeCVT 按写时复制语义写入控制值表
+// 入参: index 控制值索引, value 控制值
+func (v *ttInterpreter) writeCVT(index, value int32) {
+	if index < 0 || int64(index) >= int64(len(v.cvt)) {
+		v.err = fmt.Errorf("invalid TrueType storage reference")
+		return
+	}
+	if !v.cvtOwned {
+		v.ensureCVT()
+	}
+	v.cvt[index] = value
 }
 
 // pop 取出栈顶操作数并记录栈下溢
@@ -456,12 +659,16 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				}
 				v.push(a)
 			case op == 0x27:
-				p2, p1 := v.point(g.zone[1], v.pop()), v.point(g.zone[0], v.pop())
+				i2, i1 := v.pop(), v.pop()
+				if (g.zone[0] == 0 || g.zone[1] == 0) && !v.zone0Owned {
+					v.ensureZone0()
+				}
+				p2, p1 := v.mutPoint(g.zone[1], i2), v.mutPoint(g.zone[0], i1)
 				d := ttProject(p2.x-p1.x, p2.y-p1.y, g.projection) / 2
 				v.move(p1, d, true)
 				v.move(p2, -d, true)
 			case op == 0x29:
-				p := v.point(g.zone[0], v.pop())
+				p := v.mutPoint(g.zone[0], v.pop())
 				if g.freedom[0] != 0 {
 					p.tx = false
 				}
@@ -505,8 +712,10 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 					return fmt.Errorf("invalid TrueType function definition")
 				}
 				if op == 0x2c {
+					v.ensureFunctions()
 					v.functions[id] = code[bodyStart:pc]
 				} else {
+					v.ensureInstructions()
 					v.instructions[byte(id)] = code[bodyStart:pc]
 				}
 				pc++
@@ -514,7 +723,7 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				return fmt.Errorf("unexpected TrueType function terminator")
 			case op == 0x2e || op == 0x2f:
 				i := v.pop()
-				p := v.point(g.zone[0], i)
+				p := v.mutPoint(g.zone[0], i)
 				pos := ttProject(p.x, p.y, g.projection)
 				target := pos
 				if op&1 != 0 {
@@ -529,7 +738,7 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 			case op == 0x38:
 				d := v.pop()
 				for n := int32(0); n < g.loop; n++ {
-					p := v.point(g.zone[2], v.pop())
+					p := v.mutPoint(g.zone[2], v.pop())
 					p.x += int32(math.Round(float64(d) * g.freedom[0]))
 					p.y += int32(math.Round(float64(d) * g.freedom[1]))
 					p.tx = p.tx || g.freedom[0] != 0
@@ -540,7 +749,8 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				v.interpolatePoints()
 			case op == 0x3a || op == 0x3b:
 				d, i := v.pop(), v.pop()
-				p, r := v.point(g.zone[1], i), v.point(g.zone[0], g.reference[0])
+				p := v.mutPoint(g.zone[1], i)
+				r := v.point(g.zone[0], g.reference[0])
 				if g.zone[1] == 0 {
 					p.ox = r.ox + int32(math.Round(float64(d)*g.freedom[0]))
 					p.oy = r.oy + int32(math.Round(float64(d)*g.freedom[1]))
@@ -552,9 +762,12 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 					g.reference[0] = i
 				}
 			case op == 0x3c:
+				if g.zone[1] == 0 && !v.zone0Owned {
+					v.ensureZone0()
+				}
 				r := v.point(g.zone[0], g.reference[0])
 				for n := int32(0); n < g.loop; n++ {
-					p := v.point(g.zone[1], v.pop())
+					p := v.mutPoint(g.zone[1], v.pop())
 					v.move(p, ttProject(r.x-p.x, r.y-p.y, g.projection), true)
 				}
 				g.loop = 1
@@ -562,7 +775,7 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				g.period, g.phase, g.threshold = 32, 0, 16
 			case op == 0x3e || op == 0x3f:
 				cv, i := v.pop(), v.pop()
-				p := v.point(g.zone[0], i)
+				p := v.mutPoint(g.zone[0], i)
 				target := v.read(v.cvt, cv)
 				if g.zone[0] == 0 {
 					p.x = int32(math.Round(float64(target) * g.freedom[0]))
@@ -580,14 +793,14 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				g.reference[0], g.reference[1] = i, i
 			case op == 0x42 || op == 0x44 || op == 0x70:
 				value, index := v.pop(), v.pop()
-				target := v.cvt
 				if op == 0x42 {
-					target = v.storage
+					v.writeStorage(index, value)
+				} else {
+					if op == 0x70 {
+						value *= 64
+					}
+					v.writeCVT(index, value)
 				}
-				if op == 0x70 {
-					value *= 64
-				}
-				v.write(target, index, value)
 			case op == 0x43:
 				v.push(v.read(v.storage, v.pop()))
 			case op == 0x45:
@@ -601,7 +814,7 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				}
 			case op == 0x48:
 				value := v.pop()
-				p := v.point(g.zone[2], v.pop())
+				p := v.mutPoint(g.zone[2], v.pop())
 				v.move(p, value-ttProject(p.x, p.y, g.projection), true)
 				if g.zone[2] == 0 {
 					p.ox, p.oy = p.x, p.y
@@ -730,7 +943,7 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 				v.pop()
 			case op == 0x80:
 				for n := int32(0); n < g.loop; n++ {
-					p := v.point(g.zone[0], v.pop())
+					p := v.mutPoint(g.zone[0], v.pop())
 					p.on = !p.on
 				}
 				g.loop = 1
@@ -740,7 +953,7 @@ func (v *ttInterpreter) execute(code []byte, depth int) error {
 					return fmt.Errorf("invalid TrueType point range")
 				}
 				for i := lo; i <= hi; i++ {
-					v.point(g.zone[0], i).on = op == 0x81
+					v.mutPoint(g.zone[0], i).on = op == 0x81
 				}
 			case op == 0x85 || op == 0x8d:
 				v.pop()
@@ -804,7 +1017,8 @@ func (v *ttInterpreter) relativeMove(op byte) {
 		target = v.read(v.cvt, v.pop())
 	}
 	index := v.pop()
-	p, r := v.point(g.zone[1], index), v.point(g.zone[0], g.reference[0])
+	p := v.mutPoint(g.zone[1], index)
+	r := v.point(g.zone[0], g.reference[0])
 	if op >= 0xe0 && g.zone[1] == 0 {
 		p.ox = r.ox + int32(math.Round(float64(target)*g.freedom[0]))
 		p.oy = r.oy + int32(math.Round(float64(target)*g.freedom[1]))
@@ -854,7 +1068,7 @@ func (v *ttInterpreter) shift(op byte) {
 	distance := ttProject(r.x-r.ox, r.y-r.oy, g.projection)
 	if op <= 0x33 {
 		for i := int32(0); i < g.loop; i++ {
-			v.move(v.point(g.zone[2], v.pop()), distance, true)
+			v.move(v.mutPoint(g.zone[2], v.pop()), distance, true)
 		}
 		g.loop = 1
 		return
@@ -886,18 +1100,21 @@ func (v *ttInterpreter) shift(op byte) {
 		if target == zone && i == int(index) {
 			continue
 		}
-		v.move(v.point(target, int32(i)), distance, op <= 0x35)
+		v.move(v.mutPoint(target, int32(i)), distance, op <= 0x35)
 	}
 }
 
 // interpolatePoints 保持点在两个参考点之间的原始相对比例
 func (v *ttInterpreter) interpolatePoints() {
 	g := &v.graphics
+	if g.zone[2] == 0 && !v.zone0Owned {
+		v.ensureZone0()
+	}
 	r1, r2 := v.point(g.zone[0], g.reference[1]), v.point(g.zone[1], g.reference[2])
 	original := ttProject(r2.ox-r1.ox, r2.oy-r1.oy, g.dual)
 	current := ttProject(r2.x-r1.x, r2.y-r1.y, g.projection)
 	for i := int32(0); i < g.loop; i++ {
-		p := v.point(g.zone[2], v.pop())
+		p := v.mutPoint(g.zone[2], v.pop())
 		d := ttProject(p.ox-r1.ox, p.oy-r1.oy, g.dual)
 		if original != 0 {
 			d = int32(math.Round(float64(d) * float64(current) / float64(original)))
@@ -947,12 +1164,13 @@ func (v *ttInterpreter) interpolateUntouched(horizontal bool) {
 			v.err = fmt.Errorf("invalid TrueType contour endpoints")
 			return
 		}
-		anchors := []int{}
+		anchors := v.anchors[:0]
 		for i := first; i <= last; i++ {
 			if touched(points[i]) {
 				anchors = append(anchors, i)
 			}
 		}
+		v.anchors = anchors
 		for n, left := range anchors {
 			right := anchors[(n+1)%len(anchors)]
 			a, b := points[left], points[right]
@@ -1002,9 +1220,9 @@ func (v *ttInterpreter) delta(op byte) {
 		}
 		distance := step * (64 >> v.graphics.deltaShift)
 		if op >= 0x73 {
-			v.write(v.cvt, index, v.read(v.cvt, index)+distance)
+			v.writeCVT(index, v.read(v.cvt, index)+distance)
 		} else {
-			v.move(v.point(v.graphics.zone[0], index), distance, true)
+			v.move(v.mutPoint(v.graphics.zone[0], index), distance, true)
 		}
 	}
 }
@@ -1012,9 +1230,15 @@ func (v *ttInterpreter) delta(op byte) {
 // intersect 将目标点移到两条直线的交点，平行线使用端点平均值
 func (v *ttInterpreter) intersect() {
 	g := &v.graphics
-	b1, b0 := v.point(g.zone[0], v.pop()), v.point(g.zone[0], v.pop())
-	a1, a0 := v.point(g.zone[1], v.pop()), v.point(g.zone[1], v.pop())
-	p := v.point(g.zone[2], v.pop())
+	iB1, iB0 := v.pop(), v.pop()
+	iA1, iA0 := v.pop(), v.pop()
+	iP := v.pop()
+	if g.zone[2] == 0 && !v.zone0Owned {
+		v.ensureZone0()
+	}
+	b1, b0 := v.point(g.zone[0], iB1), v.point(g.zone[0], iB0)
+	a1, a0 := v.point(g.zone[1], iA1), v.point(g.zone[1], iA0)
+	p := v.mutPoint(g.zone[2], iP)
 	ax, ay, bx, by := float64(a1.x-a0.x), float64(a1.y-a0.y), float64(b1.x-b0.x), float64(b1.y-b0.y)
 	det := ax*by - ay*bx
 	if math.Abs(det) < 1 {

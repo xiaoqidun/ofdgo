@@ -2457,7 +2457,7 @@ func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, pr
 	if err := r.exportProgress(0, len(indices)); err != nil {
 		return nil, err
 	}
-	if len(indices) >= 32 {
+	if len(indices) >= 2 && r.reader.hasArchive() {
 		refs := make([]Page, len(indices))
 		for i, index := range indices {
 			refs[i] = doc.Pages.Page[index]

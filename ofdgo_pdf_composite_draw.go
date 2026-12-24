@@ -31,6 +31,7 @@ const (
 	pdfImageSampleCMYK8
 	pdfImageSampleRGBA16
 	pdfImageSampleGray16
+	pdfImageSampleCMYK16
 )
 
 // pdfInv65535F32 预计算16位样本到单精度单位区间倒数
@@ -2484,6 +2485,8 @@ func (c *pdfCompositor) prepareImageSampler(mark *pdfgo.ImageMark, space *pdfgo.
 				s.fastPix16, s.fastKind = source.Pix, pdfImageSampleRGBA16
 			} else if ch == 1 && len(source.Pix) >= s.dx*s.dy*2 {
 				s.fastPix16, s.fastKind = source.Pix, pdfImageSampleGray16
+			} else if ch == 4 && len(source.Pix) >= s.dx*s.dy*5 {
+				s.fastPix16, s.fastKind = source.Pix, pdfImageSampleCMYK16
 			}
 		}
 	}
@@ -2597,6 +2600,10 @@ func (s *pdfCompositeImageSampler) sampleAt(x, y int) ([4]float64, float64) {
 		off := (y*s.dx + x) * 2
 		pix := s.fastPix16[off : off+2 : off+2]
 		return [4]float64{float64(pix[0]) / 65535, 0, 0, 0}, float64(pix[1]) / 65535
+	case pdfImageSampleCMYK16:
+		off := (y*s.dx + x) * 5
+		pix := s.fastPix16[off : off+5 : off+5]
+		return [4]float64{float64(pix[0]) / 65535, float64(pix[1]) / 65535, float64(pix[2]) / 65535, float64(pix[3]) / 65535}, float64(pix[4]) / 65535
 	}
 	sx, sy := s.bounds.Min.X+x, s.bounds.Min.Y+y
 	if s.process != nil {

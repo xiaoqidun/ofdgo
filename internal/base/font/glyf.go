@@ -518,8 +518,9 @@ func (f *Outliner) glyphInto(id uint16, walk *ttCompositeWalk, depth int, scratc
 	if f.program.graphics.inhibit {
 		return result, nil
 	}
-	vm := f.program.clone()
-	vm.zones[1], vm.ends = append([]ttPoint(nil), result.points...), result.ends
+	vm := acquireTTInterpreter(f.program)
+	defer vm.release()
+	vm.setGlyphZone(result.points, result.ends)
 	if err := vm.run(program); err != nil {
 		if ttRecoverableHint(err) {
 			result.warning = err
@@ -528,7 +529,7 @@ func (f *Outliner) glyphInto(id uint16, walk *ttCompositeWalk, depth int, scratc
 		}
 		return result, fmt.Errorf("TrueType glyph %d: %w", id, err)
 	}
-	result.points = vm.zones[1]
+	copy(result.points, vm.zones[1])
 	return result, nil
 }
 

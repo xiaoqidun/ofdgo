@@ -96,8 +96,15 @@ func applyTIFFColorProfile(ctx context.Context, source image.Image, profile *pdf
 	return applyImageColorProfile(ctx, source, profile, false)
 }
 
+// ParallelScanlineStrips 按扫描行块并行执行图像变换并在取消或出错时提前终止
+// 入参: ctx 取消Context, height 图像高度, width 图像宽度, fn 行区间处理回调
+// 返回: error 首个处理或取消错误
+func ParallelScanlineStrips(ctx context.Context, height, width int, fn func(y0, y1 int) error) error {
+	return parallelScanlineStrips(ctx, height, width, fn)
+}
+
 // parallelScanlineStrips 按扫描行块并行执行图像变换并在取消或出错时提前终止
-// 入参: ctx 取消上下文, height 图像高度, width 图像宽度, fn 行区间处理回调
+// 入参: ctx 取消Context, height 图像高度, width 图像宽度, fn 行区间处理回调
 // 返回: error 首个处理或取消错误
 func parallelScanlineStrips(ctx context.Context, height, width int, fn func(y0, y1 int) error) error {
 	workers := runtime.GOMAXPROCS(0)

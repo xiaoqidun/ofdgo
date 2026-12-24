@@ -356,14 +356,16 @@ type FileMatch struct {
 	sortName  string
 }
 
-// FileIndex 保存字体文件候选及按规范化名称与文件名建立的只读倒排索引
+// FileIndex 保存字体文件候选及按规范化名称、文件名与前缀双字节建立的只读倒排索引
 type FileIndex struct {
-	candidates  []FileCandidate
-	byName      map[string][]int
-	byLowerBase map[string][]int
-	byPrefix    map[string][]int
-	faceSlots   []int
-	faceCount   int
+	candidates    []FileCandidate
+	byName        map[string][]int
+	byLowerBase   map[string][]int
+	byPrefix      map[string][]int
+	byLowerPrefix map[string][]int
+	byBigram      map[uint16][]int
+	faceSlots     []int
+	faceCount     int
 }
 
 // matchRule 字体匹配规则
@@ -478,7 +480,7 @@ func normalizeUnicodeFontName(name string) string {
 			i++
 			continue
 		}
-		if b >= 0xE4 && b <= 0xE9 && i+2 < len(s) {
+		if b >= 0xE4 && b <= 0xE9 && i+2 < len(s) && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 {
 			i += 3
 			continue
 		}
@@ -514,7 +516,7 @@ func normalizeUnicodeFontName(name string) string {
 			i++
 			continue
 		}
-		if b >= 0xE4 && b <= 0xE9 && i+2 < len(s) {
+		if b >= 0xE4 && b <= 0xE9 && i+2 < len(s) && s[i+1]&0xC0 == 0x80 && s[i+2]&0xC0 == 0x80 {
 			dst = append(dst, s[i], s[i+1], s[i+2])
 			i += 3
 			continue
@@ -665,16 +667,27 @@ func NameIndex(faces [][]string, names []string, bold, italic bool) int {
 	return 0
 }
 
-// BuildFileIndex 为字体文件候选构建规范化名称、文件名与前缀倒排索引，候选列表后续不得修改
+// BuildFileIndex 为字体文件候选构建规范化名称、文件名、前缀与双字节倒排索引，候选列表后续不得修改
 // 入参: candidates 字体文件候选列表
 // 返回: *FileIndex 字体文件倒排索引
 func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 	byName := make(map[string][]int, len(candidates))
 	byLowerBase := make(map[string][]int, len(candidates))
 	byPrefix := make(map[string][]int, len(candidates))
+	byLowerPrefix := make(map[string][]int, len(candidates))
+	byBigram := make(map[uint16][]int, min(len(candidates)*4, 4096))
 	faceSlots := make([]int, len(candidates))
 	faceIDs := make(map[*candidateFace]int, len(candidates))
 	faceCount := 0
+	addBigrams := func(s string, pos int) {
+		for k := 0; k+1 < len(s); k++ {
+			bg := uint16(s[k])<<8 | uint16(s[k+1])
+			list := byBigram[bg]
+			if len(list) == 0 || list[len(list)-1] != pos {
+				byBigram[bg] = append(list, pos)
+			}
+		}
+	}
 	for i := range candidates {
 		file := &candidates[i]
 		if file.face != nil {
@@ -693,6 +706,7 @@ func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 			if len(file.normalized) >= 2 {
 				prefix := file.normalized[:2]
 				byPrefix[prefix] = append(byPrefix[prefix], i)
+				addBigrams(file.normalized, i)
 			}
 		}
 		if file.filename != "" && file.filename != file.normalized {
@@ -702,19 +716,26 @@ func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 				if len(file.normalized) < 2 || file.normalized[:2] != prefix {
 					byPrefix[prefix] = append(byPrefix[prefix], i)
 				}
+				addBigrams(file.filename, i)
 			}
 		}
 		if file.lowerBase != "" {
 			byLowerBase[file.lowerBase] = append(byLowerBase[file.lowerBase], i)
+			if len(file.lowerBase) >= 2 {
+				lp := file.lowerBase[:2]
+				byLowerPrefix[lp] = append(byLowerPrefix[lp], i)
+			}
 		}
 	}
 	return &FileIndex{
-		candidates:  candidates,
-		byName:      byName,
-		byLowerBase: byLowerBase,
-		byPrefix:    byPrefix,
-		faceSlots:   faceSlots,
-		faceCount:   faceCount,
+		candidates:    candidates,
+		byName:        byName,
+		byLowerBase:   byLowerBase,
+		byPrefix:      byPrefix,
+		byLowerPrefix: byLowerPrefix,
+		byBigram:      byBigram,
+		faceSlots:     faceSlots,
+		faceCount:     faceCount,
 	}
 }
 
@@ -1097,11 +1118,15 @@ func matchFileCandidates(candidates []FileCandidate, index *FileIndex, names []s
 func matchFileCandidatesWithFallback(candidates []FileCandidate, index *FileIndex, names []string, bold, italic, includeFallback bool) []FileMatch {
 	var byName map[string][]int
 	var byLowerBase map[string][]int
+	var byLowerPrefix map[string][]int
+	var byBigram map[uint16][]int
 	var faceSlots []int
 	faceCount := 0
 	if index != nil {
 		byName = index.byName
 		byLowerBase = index.byLowerBase
+		byLowerPrefix = index.byLowerPrefix
+		byBigram = index.byBigram
 		faceSlots = index.faceSlots
 		faceCount = index.faceCount
 	}
@@ -1205,25 +1230,71 @@ func matchFileCandidatesWithFallback(candidates []FileCandidate, index *FileInde
 	}
 	specs := filePatternSpecs(names, includeFallback)
 	scannedStems := make(map[string]bool, len(specs))
+	selectBigramList := func(s string) []int {
+		best := byBigram[uint16(s[0])<<8|uint16(s[1])]
+		if len(best) == 0 || len(s) == 2 {
+			return best
+		}
+		last := len(s) - 2
+		if cand := byBigram[uint16(s[last])<<8|uint16(s[last+1])]; len(cand) < len(best) {
+			best = cand
+			if len(best) == 0 {
+				return nil
+			}
+		}
+		if len(s) >= 4 {
+			mid := len(s) / 2
+			if cand := byBigram[uint16(s[mid-1])<<8|uint16(s[mid])]; len(cand) < len(best) {
+				best = cand
+			}
+		}
+		return best
+	}
+	globIndexedList := func(m *patternMatcher) ([]int, bool) {
+		if m.pattern == "" {
+			return nil, true
+		}
+		if byLowerBase != nil && !strings.ContainsAny(m.lowerPattern, "*?[\\") {
+			return byLowerBase[m.lowerPattern], true
+		}
+		if byLowerPrefix != nil && m.simpleGlob && len(m.lowerPrefix) >= 2 {
+			return byLowerPrefix[m.lowerPrefix[:2]], true
+		}
+		if byLowerPrefix != nil {
+			if idx := strings.IndexAny(m.lowerPattern, "*?[\\"); idx >= 2 {
+				return byLowerPrefix[m.lowerPattern[:2]], true
+			}
+		}
+		return nil, false
+	}
+	var candHitsBuf [64]int
 	for priority, spec := range specs {
 		matcher := cachedPatternMatcher(spec.pattern)
 		matcher.priority = priority
 		matcher.tier = spec.tier
-		if matcher.stem == "" && byLowerBase != nil && !strings.ContainsAny(matcher.lowerPattern, "*?[") {
-			for _, pos := range byLowerBase[matcher.lowerPattern] {
-				file := &candidates[pos]
-				rank, candName := matcher.rankAndName(file, nil, -1)
-				appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
-			}
-			continue
-		}
-		if matcher.stem != "" && scannedStems[matcher.stem] {
-			if byLowerBase != nil && !strings.ContainsAny(matcher.lowerPattern, "*?[") {
-				for _, pos := range byLowerBase[matcher.lowerPattern] {
+		if matcher.stem == "" && index != nil {
+			if list, ok := globIndexedList(&matcher); ok {
+				for _, pos := range list {
 					file := &candidates[pos]
-					appendFileMatch(&matches, seen, &matcher, file, MatchFuzzy, file.filename, wantBold, wantItalic)
+					rank, candName := matcher.rankAndName(file, nil, -1)
+					if rank != MatchNone {
+						appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
+					}
 				}
 				continue
+			}
+		}
+		if matcher.stem != "" && scannedStems[matcher.stem] {
+			if index != nil {
+				if list, ok := globIndexedList(&matcher); ok {
+					for _, pos := range list {
+						file := &candidates[pos]
+						if matcher.matchGlob(file.base, file.lowerBase) {
+							appendFileMatch(&matches, seen, &matcher, file, MatchFuzzy, file.filename, wantBold, wantItalic)
+						}
+					}
+					continue
+				}
 			}
 			for j := range candidates {
 				file := &candidates[j]
@@ -1235,12 +1306,61 @@ func matchFileCandidatesWithFallback(candidates []FileCandidate, index *FileInde
 		}
 		if matcher.stem != "" {
 			scannedStems[matcher.stem] = true
-			for _, alias := range matcher.aliases {
-				scannedStems[alias] = true
-			}
 		}
 		if len(faceCache) > 0 {
 			clear(faceCache)
+		}
+		if index != nil && byBigram != nil && len(matcher.stem) >= 2 {
+			canIndex := true
+			for _, alias := range matcher.aliases {
+				if len(alias) < 2 {
+					canIndex = false
+					break
+				}
+			}
+			var globList []int
+			if canIndex {
+				var globOK bool
+				globList, globOK = globIndexedList(&matcher)
+				canIndex = globOK
+			}
+			if canIndex {
+				hits := candHitsBuf[:0]
+				if list := selectBigramList(matcher.stem); len(list) > 0 {
+					hits = append(hits, list...)
+				}
+				for _, alias := range matcher.aliases {
+					if list := selectBigramList(alias); len(list) > 0 {
+						hits = append(hits, list...)
+					}
+				}
+				if len(globList) > 0 {
+					hits = append(hits, globList...)
+				}
+				if len(hits) == 0 {
+					continue
+				}
+				if len(hits) > 1 {
+					slices.Sort(hits)
+				}
+				prev := -1
+				for _, j := range hits {
+					if j == prev {
+						continue
+					}
+					prev = j
+					file := &candidates[j]
+					slot := -1
+					if faceSlots != nil {
+						slot = faceSlots[j]
+					}
+					rank, candName := matcher.rankAndName(file, faceCache, slot)
+					if rank != MatchNone {
+						appendFileMatch(&matches, seen, &matcher, file, rank, candName, wantBold, wantItalic)
+					}
+				}
+				continue
+			}
 		}
 		for j := range candidates {
 			file := &candidates[j]

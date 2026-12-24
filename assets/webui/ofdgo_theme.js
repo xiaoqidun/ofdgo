@@ -92,6 +92,32 @@
 	let material = root.dataset.windowChoice || "solid";
 	let hostDark = typeof window.__OFDGO_HOST_DARK__ === "boolean" ? window.__OFDGO_HOST_DARK__ : null;
 	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null, unsubscribeTheme = null;
+	function setRootPropIfChanged(name, value) {
+		if (root.style.getPropertyValue(name).trim() !== value) root.style.setProperty(name, value);
+	}
+	function applyInitialTitleBarInfo(info) {
+		if (!info || typeof info !== "object" || !(info.height > 0)) return;
+		const h = `${info.height}px`;
+		const l = `${info.left || 0}px`;
+		const r = `${info.right || 0}px`;
+		setRootPropIfChanged("--titlebar-height", h);
+		setRootPropIfChanged("--titlebar-left", l);
+		setRootPropIfChanged("--titlebar-right", r);
+		setRootPropIfChanged("--ofdgo-titlebar-height", h);
+		setRootPropIfChanged("--ofdgo-titlebar-left-inset", l);
+		setRootPropIfChanged("--ofdgo-titlebar-right-inset", r);
+		const syncBar = () => {
+			const bar = document.getElementById("documentTitleBar");
+			if (!bar) return false;
+			if (typeof info.active === "boolean" && !bar.hasAttribute("data-active")) bar.dataset.active = String(info.active);
+			if (typeof info.maximized === "boolean" && !bar.hasAttribute("data-maximized")) bar.dataset.maximized = String(info.maximized);
+			return true;
+		};
+		if (!syncBar() && document.readyState === "loading") {
+			document.addEventListener("DOMContentLoaded", syncBar, { once: true });
+		}
+	}
+	if (window.__OFDGO_TITLEBAR_INFO__) applyInitialTitleBarInfo(window.__OFDGO_TITLEBAR_INFO__);
 	if (!mode) mode = readConfig().appearance.theme;
 	if (!["system", "light", "dark"].includes(mode)) mode = "system";
 	function apply() {

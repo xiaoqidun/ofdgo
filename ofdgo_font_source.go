@@ -191,12 +191,13 @@ type embeddedFontKey struct {
 	path      string
 }
 
-// embeddedFontData 保存内嵌字体原始字节、内容摘要、字面信息及集合标记
+// embeddedFontData 保存内嵌字体原始字节、内容摘要、惰性字面信息及集合标记
 type embeddedFontData struct {
 	data         []byte
 	digest       [32]byte
-	faces        []*FontFace
 	isCollection bool
+	facesOnce    sync.Once
+	faces        []*FontFace
 }
 
 // fontSourceCache 保存字体候选及独立字体数据，按字节预算淘汰，不包含绘图库对象
@@ -206,7 +207,7 @@ type fontSourceCache struct {
 	collections      *renderCache[fontSourceKey, []byte]
 	resolved         *renderCache[fontSourceKey, fontSourceResolved]
 	lazyResolved     *renderCache[fontSourceKey, fontSourceLazyResolved]
-	embedded         *renderCache[embeddedFontKey, embeddedFontData]
+	embedded         *renderCache[embeddedFontKey, *embeddedFontData]
 	fallback         ResolvedFont
 	fallbackRead     bool
 	lazyFallback     ResolvedFont
@@ -317,7 +318,7 @@ func newFontSourceCache(runtime *Runtime) *fontSourceCache {
 		collections:  newRenderCache[fontSourceKey, []byte](runtime, 64<<20),
 		resolved:     newRenderCache[fontSourceKey, fontSourceResolved](runtime, 64<<20),
 		lazyResolved: newRenderCache[fontSourceKey, fontSourceLazyResolved](runtime, 64<<20),
-		embedded:     newRenderCache[embeddedFontKey, embeddedFontData](runtime, 64<<20),
+		embedded:     newRenderCache[embeddedFontKey, *embeddedFontData](runtime, 64<<20),
 	}
 }
 
@@ -773,37 +774,45 @@ func (r *Renderer) readFontSourceKeyWithDigest(key fontSourceKey) ([]byte, [32]b
 	return loaded.data, loaded.digest, loaded.err
 }
 
-// resolveEmbeddedFontCached 按归档标识与规范化包内路径跨页及跨Fork共享内嵌字体字节、摘要与字面信息
-// 入参: ctx 取消Context, definition 字体定义
+// loadFaces 按需惰性解析并缓存内嵌字体的全部字面元数据，并发安全且仅解析一次
+// 返回: []*FontFace 字面元数据切片
+func (e *embeddedFontData) loadFaces() []*FontFace {
+	e.facesOnce.Do(func() {
+		if decoded, decErr := decodeFontContainer(e.data); decErr == nil {
+			if count, countErr := basefont.FileCount(decoded); countErr == nil {
+				faces := make([]*FontFace, count)
+				for index := range faces {
+					if tables, tblErr := basefont.FileTables(decoded, index); tblErr == nil {
+						info := FontFace(basefont.TableFaceInfo(tables, index, 0xffff, 0xffff))
+						faces[index] = &info
+					}
+				}
+				e.faces = faces
+			}
+		}
+	})
+	return e.faces
+}
+
+// resolveEmbeddedFontCached 按归档标识与规范化包内路径跨页及跨Fork共享内嵌字体字节与摘要，按需惰性解析字面元数据
+// 入参: ctx 取消Context, definition 字体定义, needFace 是否需要解析字面元数据
 // 返回: []byte 只读字体字节, [32]byte 内容摘要, *FontFace 独立字面副本, error 读取或集合错误
-func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Font) ([]byte, [32]byte, *FontFace, error) {
+func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Font, needFace bool) ([]byte, [32]byte, *FontFace, error) {
 	actualPath := r.reader.resolvePackagePath(r.reader.ResPath(definition.FontFile))
 	archiveID := r.reader.effectiveArchiveID()
 	_, inFiles := r.reader.currentFiles()[actualPath]
 	if !inFiles && archiveID != 0 && r.fontSourcesCache != nil && r.fontSourcesCache.embedded != nil {
-		entry, err := r.fontSourcesCache.embedded.load(ctx, embeddedFontKey{archiveID: archiveID, path: actualPath}, func() (embeddedFontData, int, error) {
+		entry, err := r.fontSourcesCache.embedded.load(ctx, embeddedFontKey{archiveID: archiveID, path: actualPath}, func() (*embeddedFontData, int, error) {
 			raw, readErr := r.reader.readFileViewContext(ctx, actualPath)
 			if readErr != nil {
-				return embeddedFontData{}, 0, readErr
+				return nil, 0, readErr
 			}
 			isCollection := bytes.HasPrefix(raw, []byte("ttcf"))
 			var digest [32]byte
 			if !isCollection && len(raw) > 0 {
 				digest = sha256.Sum256(raw)
 			}
-			var faces []*FontFace
-			if decoded, decErr := decodeFontContainer(raw); decErr == nil {
-				if count, countErr := basefont.FileCount(decoded); countErr == nil {
-					faces = make([]*FontFace, count)
-					for index := range faces {
-						if tables, tblErr := basefont.FileTables(decoded, index); tblErr == nil {
-							info := FontFace(basefont.TableFaceInfo(tables, index, 0xffff, 0xffff))
-							faces[index] = &info
-						}
-					}
-				}
-			}
-			return embeddedFontData{data: raw, digest: digest, faces: faces, isCollection: isCollection}, len(raw) + 256, nil
+			return &embeddedFontData{data: raw, digest: digest, isCollection: isCollection}, len(raw) + 256, nil
 		})
 		if err != nil {
 			return nil, [32]byte{}, nil, err
@@ -822,18 +831,20 @@ func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Fo
 			}
 		}
 		var face *FontFace
-		if len(entry.faces) > 0 {
-			names := make([][]string, len(entry.faces))
-			for idx, f := range entry.faces {
-				if f != nil {
-					names[idx] = f.Names
+		if needFace {
+			if faces := entry.loadFaces(); len(faces) > 0 {
+				names := make([][]string, len(faces))
+				for idx, f := range faces {
+					if f != nil {
+						names[idx] = f.Names
+					}
 				}
-			}
-			idx := basefont.NameIndex(names, []string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic)
-			if entry.faces[idx] != nil {
-				copied := *entry.faces[idx]
-				copied.Names = slices.Clone(copied.Names)
-				face = &copied
+				idx := basefont.NameIndex(names, []string{definition.FontName, definition.FamilyName}, definition.Bold, definition.Italic)
+				if faces[idx] != nil {
+					copied := *faces[idx]
+					copied.Names = slices.Clone(copied.Names)
+					face = &copied
+				}
 			}
 		}
 		return data, digest, face, nil
@@ -842,9 +853,12 @@ func (r *Renderer) resolveEmbeddedFontCached(ctx context.Context, definition *Fo
 	if err != nil {
 		return nil, [32]byte{}, nil, err
 	}
-	face, err := r.reader.embeddedFontFace(*definition)
-	if err != nil {
-		return nil, [32]byte{}, nil, err
+	var face *FontFace
+	if needFace {
+		face, err = r.reader.embeddedFontFace(*definition)
+		if err != nil {
+			return nil, [32]byte{}, nil, err
+		}
 	}
 	var digest [32]byte
 	if len(data) > 0 {
@@ -888,6 +902,13 @@ func (r *Renderer) resolveFontSource(backend FontBackend, id string, exact bool)
 // 入参: backend 字体后端, id 字体ID, exact 是否禁止无关回退, lazy 是否启用磁盘系统字体表级懒加载
 // 返回: ResolvedFont 字体及来源, error 解析错误
 func (r *Renderer) resolveFontSourceMode(backend FontBackend, id string, exact, lazy bool) (ResolvedFont, error) {
+	return r.resolveFontSourceOptions(backend, id, exact, lazy, true)
+}
+
+// resolveFontSourceOptions 按指定选项读取字体并按需跳过内嵌字体字面元数据解析
+// 入参: backend 字体后端, id 字体ID, exact 是否禁止无关回退, lazy 是否启用表级懒加载, needFace 是否需要填充Face元数据
+// 返回: ResolvedFont 字体及来源, error 解析错误
+func (r *Renderer) resolveFontSourceOptions(backend FontBackend, id string, exact, lazy, needFace bool) (ResolvedFont, error) {
 	ctx := r.pageContext
 	if ctx == nil {
 		ctx = r.outputContext()
@@ -903,7 +924,7 @@ func (r *Renderer) resolveFontSourceMode(backend FontBackend, id string, exact, 
 		definition = &Font{ID: id}
 	}
 	if definition.FontFile != "" {
-		data, digest, face, err := r.resolveEmbeddedFontCached(ctx, definition)
+		data, digest, face, err := r.resolveEmbeddedFontCached(ctx, definition, needFace && !r.textContentOnly)
 		if err != nil {
 			return ResolvedFont{}, err
 		}

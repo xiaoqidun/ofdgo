@@ -243,7 +243,7 @@ func (r *Renderer) modePoint(vertex u3dVertex, shader U3DShader, textures *u3dTe
 		return nil
 	}
 	pixel := int(y)*r.output.Rect.Dx() + int(x)
-	if vertex.point[2] > r.frame[pixel].depth {
+	if vertex.point[2] > r.depths[pixel] {
 		return nil
 	}
 	if err := r.textureColor(textures, &vertex.color, &vertex.texture, vertex.point, vertex.opacityOverride); err != nil {

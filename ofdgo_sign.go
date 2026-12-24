@@ -22,6 +22,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/url"
 	"os"
@@ -447,16 +448,19 @@ func (r *Reader) PageStampsContext(ctx context.Context, pageID string) ([]Stamp,
 	return cloneEditorData(r.stamps[r.resolveStampPageID(pageID)]), nil
 }
 
-// load 按需读取并解析外置印章或签章值中的嵌入印章媒体
+// load 按需读取并解析外置印章或签章值中的嵌入印章媒体，避免对只读归档切片做冗余拷贝
 // 入参: ctx 取消上下文, r 阅读器
-// 返回: string 媒体类型, []byte 媒体字节副本, error 读取或取消错误
+// 返回: string 媒体类型, []byte 只读媒体字节, error 读取或取消错误
 func (src stampSealSource) load(ctx context.Context, r *Reader) (string, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, err
 	}
 	var sealType string
 	var sealData []byte
+	borrowed := false
 	if src.sealPath != "" {
+		clean := r.resolvePackagePath(src.sealPath)
+		_, inFiles := r.currentFiles()[clean]
 		data, err := r.readFileViewContext(ctx, src.sealPath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -464,9 +468,12 @@ func (src stampSealSource) load(ctx context.Context, r *Reader) (string, []byte,
 			}
 		} else {
 			sealType, sealData = extractSeal(data)
+			borrowed = inFiles
 		}
 	}
 	if len(sealData) == 0 && src.signedValuePath != "" {
+		clean := r.resolvePackagePath(src.signedValuePath)
+		_, inFiles := r.currentFiles()[clean]
 		data, err := r.readFileViewContext(ctx, src.signedValuePath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
@@ -474,8 +481,10 @@ func (src stampSealSource) load(ctx context.Context, r *Reader) (string, []byte,
 			}
 		} else if sig, parseErr := parseSESSignature(data); parseErr == nil {
 			sealType, sealData = sig.Seal.PicType, sig.Seal.PicData
+			borrowed = inFiles
 		} else {
 			sealType, sealData = extractSeal(data)
+			borrowed = inFiles
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -484,7 +493,10 @@ func (src stampSealSource) load(ctx context.Context, r *Reader) (string, []byte,
 	if len(sealData) == 0 {
 		return "", nil, nil
 	}
-	return sealType, bytes.Clone(sealData), nil
+	if borrowed || cap(sealData) > len(sealData)*2+4096 {
+		return sealType, bytes.Clone(sealData), nil
+	}
+	return sealType, sealData, nil
 }
 
 // load 并发去重复用或按需提取同源印章媒体，返回只读媒体数据
@@ -877,13 +889,20 @@ func (r *Reader) parseSignaturesPending(ctx context.Context, doc *Document) (map
 		return nil, nil
 	}
 	sigListPath := r.ResPath(doc.Signatures)
-	f, err := r.openFile(sigListPath)
+	data, release, err := r.readFileViewPooledContext(ctx, sigListPath)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	var signatures Signatures
-	if err := xml.NewDecoder(imageInput{ReadCloser: f, ctx: ctx}).Decode(&signatures); err != nil {
+	signatures, fastOK, fastErr := decodeSignaturesFast(ctx, data)
+	if fastErr != nil {
+		release()
+		return nil, fastErr
+	}
+	if !fastOK {
+		err = xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}).Decode(&signatures)
+	}
+	release()
+	if err != nil {
 		return nil, fmt.Errorf("parse signatures %s: %w", sigListPath, err)
 	}
 	entries, err := r.viewSignatureEntries(ctx, sigListPath, signatures)
@@ -989,16 +1008,23 @@ func (r *Reader) parseSingleSignature(ctx context.Context, sigListPath string, d
 	if !validPackagePath(sigPath) {
 		return nil, nil
 	}
-	sf, err := r.openFile(sigPath)
+	data, release, err := r.readFileViewPooledContext(ctx, sigPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("open signature %s: %w", sigPath, err)
 	}
-	defer sf.Close()
-	var sigFile SignatureFile
-	if err := xml.NewDecoder(imageInput{ReadCloser: sf, ctx: ctx}).Decode(&sigFile); err != nil {
+	sigFile, fastOK, fastErr := decodeSignatureIndexFast(ctx, data)
+	if fastErr != nil {
+		release()
+		return nil, fastErr
+	}
+	if !fastOK {
+		err = xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}).Decode(&sigFile)
+	}
+	release()
+	if err != nil {
 		return nil, fmt.Errorf("parse signature %s: %w", sigPath, err)
 	}
 	if len(sigFile.SignedInfo.StampAnnot) == 0 {

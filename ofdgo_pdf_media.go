@@ -24,9 +24,9 @@ import (
 	"math"
 	"mime"
 	"path"
-	"reflect"
 	"strings"
 	"sync"
+	"unsafe"
 
 	basethreed "github.com/xiaoqidun/ofdgo/internal/base/threed"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
@@ -114,6 +114,16 @@ type pdfThreeDMarkupState struct {
 	sums    map[*pdfgo.Stream][16]byte
 }
 
+// pdfDictPointer 零反射获取PDF字典底层哈希表地址用于同实例身份去重
+// 入参: dict PDF字典
+// 返回: uintptr 字典底层指针，nil返回0
+func pdfDictPointer(dict pdfgo.Dictionary) uintptr {
+	if dict == nil {
+		return 0
+	}
+	return *(*uintptr)(unsafe.Pointer(&dict))
+}
+
 // pdfMoviePlaybackSupported 判断OFD视频动作能否保持播放内容、声音及控制方式
 // 入参: movie 视频信息, parameters 播放参数
 // 返回: bool 是否可直接转换，不含播放窗口差异
@@ -130,7 +140,7 @@ func (p *pdfImporter) mediaInstance(id string, target pdfgo.Annotation, page int
 	}
 	key := pdfMediaInstanceKey{Page: page, Reference: target.Reference, Resource: id}
 	if key.Reference == (pdfgo.Reference{}) {
-		key.Dictionary = reflect.ValueOf(target.Dictionary).Pointer()
+		key.Dictionary = pdfDictPointer(target.Dictionary)
 	}
 	if resource, exists := p.mediaInstances[key]; exists {
 		return resource.ID, nil
@@ -156,7 +166,7 @@ func (p *pdfImporter) mediaResource(ctx context.Context, file pdfgo.FileSpecific
 	}
 	key := pdfMediaFileKey{Stream: file.Embedded, Name: file.Name, System: file.FileSystem, Attachment: attachment, Kind: kind, Format: format}
 	if file.Embedded == nil && file.Dictionary != nil {
-		key.Specification = reflect.ValueOf(file.Dictionary).Pointer()
+		key.Specification = pdfDictPointer(file.Dictionary)
 	}
 	if resource, exists := p.mediaResources[key]; exists {
 		return resource.ID, nil
@@ -1061,7 +1071,7 @@ func (p *pdfImporter) collectRenditions() error {
 			if !ok || r == nil {
 				return nil
 			}
-			key := pdfRenditionAssignment{Screen: screen, Rendition: reflect.ValueOf(r).Pointer()}
+			key := pdfRenditionAssignment{Screen: screen, Rendition: pdfDictPointer(r)}
 			if !seen[key] {
 				seen[key] = true
 				p.renditions.actions[screen] = append(p.renditions.actions[screen], info.Dictionary)

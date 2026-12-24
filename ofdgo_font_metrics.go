@@ -863,7 +863,13 @@ func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 		}
 		return cached, nil
 	}
-	resolved, err := r.ResolveFont(id, false)
+	var resolved ResolvedFont
+	var err error
+	if isBuiltinSFNTBackend(r.backends.Fonts) && definition != nil && definition.FontFile != "" {
+		resolved, err = r.resolveFontSourceOptions(r.backends.Fonts, id, false, false, false)
+	} else {
+		resolved, err = r.ResolveFont(id, false)
+	}
 	if err != nil {
 		return nil, err
 	}

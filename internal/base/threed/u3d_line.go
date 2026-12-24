@@ -426,7 +426,7 @@ func (r *Renderer) rasterLine(a, b u3dVertex, normal, origin u3dVector, shader U
 			depth = sampled
 		}
 		depth -= 8 * math.Abs(depth-math.Nextafter(depth, math.Inf(-1)))
-		if depth <= r.frame[pixel].depth {
+		if depth <= r.depths[pixel] {
 			vertex := u3dInterpolate(a, b, weight)
 			if err := r.textureColor(textures, &vertex.color, &vertex.texture, vertex.point, vertex.opacityOverride); err != nil {
 				return err

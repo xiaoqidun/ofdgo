@@ -25,7 +25,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"reflect"
 	"slices"
 	"sort"
 
@@ -357,22 +356,17 @@ func pdfNumbersPathBox(box pdfgo.Rectangle) string {
 	return "M " + pdfNumbers(box.XMin, box.YMin) + " L " + pdfNumbers(box.XMax, box.YMin) + " L " + pdfNumbers(box.XMax, box.YMax) + " L " + pdfNumbers(box.XMin, box.YMax) + " C"
 }
 
-// pdfSameGroupPaint 零分配比较两个纯色画刷是否等价，仅在双侧均含独立专色结构时回退深度比较
+// pdfSameGroupPaint 零反射零分配比较两个纯色画刷是否等价
 // 入参: a 首画刷, b 次画刷
 // 返回: bool 是否完全等价
 func pdfSameGroupPaint(a, b pdfgo.Paint) bool {
-	if a.RGB != b.RGB || a.Alpha != b.Alpha || a.Values != b.Values || a.None != b.None || a.SourceSpace != b.SourceSpace || a.Process != b.Process || !pdfSameColorSpace(a.Space, b.Space) {
+	if a.RGB != b.RGB || a.Alpha != b.Alpha || a.Values != b.Values || a.None != b.None || a.SourceSpace != b.SourceSpace || !codecpdf.EqualProcessColorants(a.Process, b.Process) || !pdfSameColorSpace(a.Space, b.Space) {
 		return false
 	}
 	if a.HasCMYK != b.HasCMYK || a.HasCMYK && a.CMYK != b.CMYK {
 		return false
 	}
-	if a.Colorant != b.Colorant {
-		if a.Colorant == nil || b.Colorant == nil || !reflect.DeepEqual(a.Colorant, b.Colorant) {
-			return false
-		}
-	}
-	return true
+	return codecpdf.EqualColorantPaint(a.Colorant, b.Colorant)
 }
 
 // pdfSingleSegmentStroke 解析构造单直线段无虚线描边的正绕向严格凸闭合轮廓及精确包围盒，跳过平面布尔归一化

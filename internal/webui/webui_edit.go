@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
@@ -30,7 +31,6 @@ import (
 	"math"
 	"net/url"
 	"path"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,12 +100,39 @@ type liteTemplateObject struct {
 	container string
 }
 
-// pageObjectsFilter 描述ofdgoPageObjects的可选类别过滤与分页裁剪参数
+// pageObjectsFilter 描述ofdgoPageObjects的可选类别过滤、父容器展开与分页裁剪参数
 type pageObjectsFilter struct {
-	active bool
-	kinds  map[string]bool
-	offset int
-	limit  int
+	active   bool
+	kinds    map[string]bool
+	parentID string
+	offset   int
+	limit    int
+}
+
+// imageBudgetResult 保存按目标字节预算编码后的图像字节、实际尺寸、质量与压缩标记
+type imageBudgetResult struct {
+	Data       []byte
+	MIME       string
+	Label      string
+	Width      int
+	Height     int
+	Quality    int
+	Compressed bool
+}
+
+// readOnlyCompositeTag 保存只读态从自定义标引识别出的复合对象语义摘要
+type readOnlyCompositeTag struct {
+	kind    string
+	rows    int
+	cols    int
+	bcKind  string
+	content string
+}
+
+// readOnlyParentMember 保存只读态按父容器路径展开的直接成员及其累积变换矩阵
+type readOnlyParentMember struct {
+	object       ofdgo.GraphicObject
+	parentMatrix ofdgo.Matrix
 }
 
 // webuiBoxString 将矩形格式化为无科学计数法的OFD边界字符串
@@ -861,38 +888,210 @@ func inspectTIFFLayoutWithinBudget(layout baseimage.TIFFLayout, limit int64) boo
 	return true
 }
 
+// encodeImageWithinBudget 按目标格式、质量与可选字节上限编码图像，超限时自动降质或按比例缩边直至达标
+// 入参: ctx 取消Context, target 源像素图像, outFormat 目标格式(png或jpg), jpegQuality 初始JPEG质量, minQuality 最低JPEG质量, maxBytes 目标字节上限(<=0不限制), allowJpegFallback PNG超限时是否允许回退JPEG
+// 返回: imageBudgetResult 编码结果与实际元数据, error 编码或取消错误
+func encodeImageWithinBudget(ctx context.Context, target image.Image, outFormat string, jpegQuality, minQuality, maxBytes int, allowJpegFallback bool) (imageBudgetResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return imageBudgetResult{}, err
+	}
+	if jpegQuality <= 0 {
+		jpegQuality = 85
+	}
+	if jpegQuality > 100 {
+		jpegQuality = 100
+	}
+	if minQuality <= 0 {
+		minQuality = 45
+	}
+	if minQuality > jpegQuality {
+		minQuality = jpegQuality
+	}
+	encodeOne := func(img image.Image, fmtName string, q int, pngLevel int) ([]byte, string, string, error) {
+		var buf bytes.Buffer
+		if fmtName == "jpg" {
+			white := gfxgo.Color{R: 1, G: 1, B: 1, A: 1}
+			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: q, Background: &white}); err != nil {
+				return nil, "", "", err
+			}
+			return buf.Bytes(), "image/jpeg", "JPEG", nil
+		}
+		if err := inspectPNGEncoder.EncodeContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: pngLevel}); err != nil {
+			return nil, "", "", err
+		}
+		return buf.Bytes(), "image/png", "PNG", nil
+	}
+	bounds := target.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	data, mime, label, err := encodeOne(target, outFormat, jpegQuality, 1)
+	if err != nil {
+		return imageBudgetResult{}, err
+	}
+	best := imageBudgetResult{Data: data, MIME: mime, Label: label, Width: w, Height: h}
+	if outFormat == "jpg" {
+		best.Quality = jpegQuality
+	}
+	if maxBytes <= 0 || len(data) <= maxBytes {
+		return best, nil
+	}
+	updateBest := func(cand []byte, cMime, cLabel string, cw, ch, cq int) bool {
+		if len(cand) > 0 && len(cand) < len(best.Data) {
+			best = imageBudgetResult{Data: cand, MIME: cMime, Label: cLabel, Width: cw, Height: ch, Quality: cq, Compressed: true}
+		}
+		if len(cand) > 0 && len(cand) <= maxBytes {
+			best = imageBudgetResult{Data: cand, MIME: cMime, Label: cLabel, Width: cw, Height: ch, Quality: cq, Compressed: true}
+			return true
+		}
+		return false
+	}
+	curFmt := outFormat
+	if curFmt == "png" {
+		for _, level := range []int{6, 9} {
+			if err := ctx.Err(); err != nil {
+				return imageBudgetResult{}, err
+			}
+			cand, cMime, cLabel, encErr := encodeOne(target, "png", 0, level)
+			if encErr != nil {
+				return imageBudgetResult{}, encErr
+			}
+			if updateBest(cand, cMime, cLabel, w, h, 0) {
+				return best, nil
+			}
+		}
+		if allowJpegFallback {
+			curFmt = "jpg"
+			cand, cMime, cLabel, encErr := encodeOne(target, "jpg", jpegQuality, 0)
+			if encErr != nil {
+				return imageBudgetResult{}, encErr
+			}
+			if updateBest(cand, cMime, cLabel, w, h, jpegQuality) {
+				return best, nil
+			}
+		}
+	}
+	if curFmt == "jpg" {
+		qualities := []int{72, 60, 50, minQuality}
+		lastQ := jpegQuality
+		for _, q := range qualities {
+			if q >= lastQ || q < minQuality {
+				continue
+			}
+			lastQ = q
+			if err := ctx.Err(); err != nil {
+				return imageBudgetResult{}, err
+			}
+			cand, cMime, cLabel, encErr := encodeOne(target, "jpg", q, 0)
+			if encErr != nil {
+				return imageBudgetResult{}, encErr
+			}
+			if updateBest(cand, cMime, cLabel, w, h, q) {
+				return best, nil
+			}
+		}
+	}
+	curImg := target
+	curW, curH := w, h
+	for range 4 {
+		if err := ctx.Err(); err != nil {
+			return imageBudgetResult{}, err
+		}
+		if max(curW, curH) <= 64 {
+			break
+		}
+		ratio := math.Sqrt(float64(maxBytes)/float64(max(1, len(best.Data)))) * 0.92
+		scale := max(0.45, min(0.85, ratio))
+		nextW := max(1, int(math.Round(float64(curW)*scale)))
+		nextH := max(1, int(math.Round(float64(curH)*scale)))
+		if nextW == curW && nextH == curH {
+			nextW = max(1, curW*4/5)
+			nextH = max(1, curH*4/5)
+		}
+		resized, resizeErr := pdfgo.ResizeImage(ctx, curImg, image.Pt(nextW, nextH))
+		if resizeErr != nil {
+			return imageBudgetResult{}, resizeErr
+		}
+		curImg = resized
+		curW, curH = nextW, nextH
+		if curFmt == "jpg" {
+			tryQ := min(jpegQuality, 76)
+			if tryQ < minQuality {
+				tryQ = minQuality
+			}
+			cand, cMime, cLabel, encErr := encodeOne(curImg, "jpg", tryQ, 0)
+			if encErr != nil {
+				return imageBudgetResult{}, encErr
+			}
+			if updateBest(cand, cMime, cLabel, curW, curH, tryQ) {
+				return best, nil
+			}
+			if minQuality < tryQ {
+				cand2, cMime2, cLabel2, encErr2 := encodeOne(curImg, "jpg", minQuality, 0)
+				if encErr2 != nil {
+					return imageBudgetResult{}, encErr2
+				}
+				if updateBest(cand2, cMime2, cLabel2, curW, curH, minQuality) {
+					return best, nil
+				}
+			}
+		} else {
+			cand, cMime, cLabel, encErr := encodeOne(curImg, "png", 0, 9)
+			if encErr != nil {
+				return imageBudgetResult{}, encErr
+			}
+			if updateBest(cand, cMime, cLabel, curW, curH, 0) {
+				return best, nil
+			}
+		}
+	}
+	return best, nil
+}
+
 // encodeInspectImage 仅解码一次原始图像像素并按需缩放与旋转后一步编码为目标PNG或JPEG，彻底消除PNG中间编解码开销
 // 入参: ctx 取消Context, rawData 原始图片字节, maxDim 最长边像素上限, outFormat 目标格式(png或jpg), jpegQuality JPEG画质
 // 返回: ofdgo.ImagePreviewInfo 物理与像素尺寸, []byte 编码结果字节, string 输出MIME类型, error 解码、编码或取消错误
 func encodeInspectImage(ctx context.Context, rawData []byte, maxDim int, outFormat string, jpegQuality int) (ofdgo.ImagePreviewInfo, []byte, string, error) {
+	info, res, err := encodeInspectImageWithBudget(ctx, rawData, maxDim, outFormat, jpegQuality, 45, 0, false)
+	if err != nil {
+		return ofdgo.ImagePreviewInfo{}, nil, "", err
+	}
+	return info, res.Data, res.MIME, nil
+}
+
+// encodeInspectImageWithBudget 解码原始图像并按尺寸上限与可选目标字节预算一步编码为合规PNG或JPEG
+// 入参: ctx 取消Context, rawData 原始图片字节, maxDim 最长边像素上限, outFormat 目标格式(png或jpg), jpegQuality JPEG画质, minQuality 最低JPEG画质, maxBytes 目标字节上限, allowJpegFallback 是否允许PNG超限转JPEG
+// 返回: ofdgo.ImagePreviewInfo 物理与原始像素尺寸, imageBudgetResult 输出字节与实际元数据, error 解码、编码或取消错误
+func encodeInspectImageWithBudget(ctx context.Context, rawData []byte, maxDim int, outFormat string, jpegQuality, minQuality, maxBytes int, allowJpegFallback bool) (ofdgo.ImagePreviewInfo, imageBudgetResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if maxDim <= 0 {
-		return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("invalid preview size")
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("invalid preview size")
 	}
 	config, detectedFormat, err := baseimage.DecodeConfigDataContext(ctx, rawData)
 	if err != nil {
-		return ofdgo.ImagePreviewInfo{}, nil, "", err
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, err
 	}
 	if config.Width <= 0 || config.Height <= 0 {
-		return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("invalid image dimensions")
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("invalid image dimensions")
 	}
 	if int64(config.Width) > inspectImagePixelBudget/4/int64(config.Height) {
-		return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("image dimensions exceed preview memory limit")
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("image dimensions exceed preview memory limit")
 	}
 	if detectedFormat == "tiff" {
 		layout, layoutErr := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(rawData))
 		if layoutErr != nil {
-			return ofdgo.ImagePreviewInfo{}, nil, "", layoutErr
+			return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, layoutErr
 		}
 		if !inspectTIFFLayoutWithinBudget(layout, inspectImagePixelBudget) {
-			return ofdgo.ImagePreviewInfo{}, nil, "", fmt.Errorf("TIFF image exceeds preview memory limit")
+			return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("TIFF image exceeds preview memory limit")
 		}
 	}
 	metadata, err := baseimage.PageMetadataContext(ctx, rawData, detectedFormat, 96)
 	if err != nil {
-		return ofdgo.ImagePreviewInfo{}, nil, "", err
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, err
 	}
 	info := ofdgo.ImagePreviewInfo{
 		Width:       float64(config.Width) * 25.4 / metadata.XDPI,
@@ -902,13 +1101,13 @@ func encodeInspectImage(ctx context.Context, rawData []byte, maxDim int, outForm
 	}
 	pixels, _, err := baseimage.DecodePixelsContext(ctx, rawData)
 	if err != nil {
-		return ofdgo.ImagePreviewInfo{}, nil, "", err
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, err
 	}
 	if max(config.Width, config.Height) > maxDim {
 		scale := float64(maxDim) / float64(max(config.Width, config.Height))
 		pixels, err = pdfgo.ResizeImage(ctx, pixels, image.Pt(max(1, int(float64(config.Width)*scale)), max(1, int(float64(config.Height)*scale))))
 		if err != nil {
-			return ofdgo.ImagePreviewInfo{}, nil, "", err
+			return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, err
 		}
 	}
 	target := pixels
@@ -924,7 +1123,7 @@ func encodeInspectImage(ctx context.Context, rawData []byte, maxDim int, outForm
 		rotated := image.NewNRGBA(image.Rect(0, 0, width, height))
 		for y := range h {
 			if err := ctx.Err(); err != nil {
-				return ofdgo.ImagePreviewInfo{}, nil, "", err
+				return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, err
 			}
 			for x := range w {
 				dx, dy := x, y
@@ -949,18 +1148,11 @@ func encodeInspectImage(ctx context.Context, rawData []byte, maxDim int, outForm
 		}
 		target = rotated
 	}
-	var output bytes.Buffer
-	if outFormat == "jpg" {
-		white := gfxgo.Color{R: 1, G: 1, B: 1, A: 1}
-		if err := gfxgo.EncodeJPEGContext(ctx, &output, target, gfxgo.JPEGEncodeOptions{Quality: jpegQuality, Background: &white}); err != nil {
-			return ofdgo.ImagePreviewInfo{}, nil, "", err
-		}
-		return info, output.Bytes(), "image/jpeg", nil
+	res, err := encodeImageWithinBudget(ctx, target, outFormat, jpegQuality, minQuality, maxBytes, allowJpegFallback)
+	if err != nil {
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, err
 	}
-	if err := inspectPNGEncoder.EncodeContext(ctx, &output, target, gfxgo.PNGEncodeOptions{CompressionLevel: 1}); err != nil {
-		return ofdgo.ImagePreviewInfo{}, nil, "", err
-	}
-	return info, output.Bytes(), "image/png", nil
+	return info, res, nil
 }
 
 // normalizePageObjectKind 将对象类别或OFD原生图元名映射为标准过滤集合，返回nil表示不限类别
@@ -1045,6 +1237,11 @@ func parsePageObjectsFilter(opt platformValue) pageObjectsFilter {
 		if !allSelected && len(kinds) > 0 {
 			filter.kinds = kinds
 		}
+	}
+	if v := opt.Get("parentID"); v.Type() == platformTypeString {
+		filter.parentID = strings.TrimSpace(v.String())
+	} else if v := opt.Get("parentId"); v.Type() == platformTypeString {
+		filter.parentID = strings.TrimSpace(v.String())
 	}
 	if v := opt.Get("offset"); v.Type() == platformTypeNumber {
 		if offset := v.Int(); offset > 0 {
@@ -1162,6 +1359,62 @@ func filterAndPageObjects(objects []any, filter pageObjectsFilter) ([]any, int) 
 		total++
 	}
 	return out, total
+}
+
+// collectGraphicObjectsFallback 在Objects切片未填充时按分类字段与PageBlock提取图形对象列表
+// 入参: objects 已保序的对象切片, texts 文字切片, paths 路径切片, images 图片切片, composites 复合切片, blocks 页块切片
+// 返回: []ofdgo.GraphicObject 展平后的图形对象列表
+func collectGraphicObjectsFallback(objects []ofdgo.GraphicObject, texts []ofdgo.TextObject, paths []ofdgo.PathObject, images []ofdgo.ImageObject, composites []ofdgo.CompositeObject, blocks []ofdgo.PageBlock) []ofdgo.GraphicObject {
+	if len(objects) > 0 {
+		return objects
+	}
+	out := make([]ofdgo.GraphicObject, 0, len(texts)+len(paths)+len(images)+len(composites))
+	for i := range texts {
+		t := texts[i]
+		out = append(out, ofdgo.GraphicObject{Type: "TextObject", TextObject: &t})
+	}
+	for i := range paths {
+		p := paths[i]
+		out = append(out, ofdgo.GraphicObject{Type: "PathObject", PathObject: &p})
+	}
+	for i := range images {
+		im := images[i]
+		out = append(out, ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &im})
+	}
+	for i := range composites {
+		c := composites[i]
+		out = append(out, ofdgo.GraphicObject{Type: "CompositeObject", CompositeObject: &c})
+	}
+	for i := range blocks {
+		b := blocks[i]
+		out = append(out, collectGraphicObjectsFallback(b.Objects, b.TextObject, b.PathObject, b.ImageObject, b.CompositeObject, b.PageBlock)...)
+	}
+	return out
+}
+
+// readOnlyObjectID 提取只读图形对象自身标识
+// 入参: obj 图形对象
+// 返回: string 对象标识
+func readOnlyObjectID(obj ofdgo.GraphicObject) string {
+	switch obj.Type {
+	case "TextObject":
+		if obj.TextObject != nil {
+			return obj.TextObject.ID
+		}
+	case "PathObject":
+		if obj.PathObject != nil {
+			return obj.PathObject.ID
+		}
+	case "ImageObject":
+		if obj.ImageObject != nil {
+			return obj.ImageObject.ID
+		}
+	case "CompositeObject":
+		if obj.CompositeObject != nil {
+			return obj.CompositeObject.ID
+		}
+	}
+	return ""
 }
 
 // editorSummary 获取当前编辑文档状态
@@ -1345,7 +1598,7 @@ func (e *businessEngine) editorObjects(index int, text *ofdgo.PageText) ([]any, 
 	var revision uint64
 	var err error
 	e.withEditor(func() {
-		if !reflect.DeepEqual(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
+		if !sameRenderBackends(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
 			e.currentEditor.SetRenderBackends(e.currentSession.Renderer.Backends())
 		}
 		revision = e.currentEditor.Revision()
@@ -2479,6 +2732,537 @@ func (e *businessEngine) editorObjectsLiteFiltered(index int, filter pageObjects
 	return objects, total, nil
 }
 
+// readOnlyCompositeTags 从只读文档标引中提取目标页复合对象的表格、条码与富文本语义摘要，无需初始化编辑器
+// 入参: ctx 取消Context, pageID 目标页ID
+// 返回: map[string]readOnlyCompositeTag 对象ID到语义摘要映射, error 读取错误
+func (e *businessEngine) readOnlyCompositeTags(ctx context.Context, pageID string) (map[string]readOnlyCompositeTag, error) {
+	if e.currentSession == nil || e.currentSession.Reader == nil || pageID == "" {
+		return nil, nil
+	}
+	structures, err := e.currentSession.Reader.StructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]readOnlyCompositeTag
+	var walkNode func(kind string, inherited readOnlyCompositeTag, node *ofdgo.StructureNode)
+	walkNode = func(kind string, inherited readOnlyCompositeTag, node *ofdgo.StructureNode) {
+		if node == nil {
+			return
+		}
+		meta := inherited
+		if meta.kind == "" {
+			meta.kind = kind
+		}
+		if trimmed := strings.TrimSpace(node.Text); strings.HasPrefix(trimmed, "{") {
+			if kind == "table" {
+				var parsed struct {
+					Value struct {
+						Rows    []json.RawMessage `json:"rows"`
+						Columns []json.RawMessage `json:"columns"`
+						Cells   [][]any           `json:"cells"`
+					} `json:"value"`
+				}
+				if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+					rows := len(parsed.Value.Cells)
+					if rows == 0 {
+						rows = len(parsed.Value.Rows)
+					}
+					cols := 0
+					if len(parsed.Value.Cells) > 0 {
+						cols = len(parsed.Value.Cells[0])
+					}
+					if cols == 0 {
+						cols = len(parsed.Value.Columns)
+					}
+					if rows > 0 || cols > 0 {
+						meta.rows = rows
+						meta.cols = cols
+					}
+				}
+			} else if kind == "barcode" {
+				var parsed struct {
+					Kind    string `json:"kind"`
+					Content string `json:"content"`
+					Options struct {
+						Kind    string `json:"kind"`
+						Content string `json:"content"`
+					} `json:"options"`
+				}
+				if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+					if parsed.Kind != "" {
+						meta.bcKind = parsed.Kind
+					} else if parsed.Options.Kind != "" {
+						meta.bcKind = parsed.Options.Kind
+					}
+					if parsed.Content != "" {
+						meta.content = parsed.Content
+					} else if parsed.Options.Content != "" {
+						meta.content = parsed.Options.Content
+					}
+				}
+			}
+		}
+		for _, ref := range node.References {
+			if !sameWebUIObjectID(ref.PageID, pageID) {
+				continue
+			}
+			for _, oid := range ref.ObjectIDs {
+				if oid == "" {
+					continue
+				}
+				if out == nil {
+					out = make(map[string]readOnlyCompositeTag)
+				}
+				out[oid] = meta
+			}
+		}
+		for i := range node.Children {
+			walkNode(kind, meta, &node.Children[i])
+		}
+	}
+	for i := range structures {
+		st := &structures[i]
+		if st.Root == nil {
+			continue
+		}
+		switch {
+		case st.TypeID == webuiTableTagType && st.Namespace == webuiTableNamespace:
+			walkNode("table", readOnlyCompositeTag{kind: "table"}, st.Root)
+		case st.TypeID == webuiBarcodeTagType && st.Namespace == webuiBarcodeNamespace:
+			walkNode("barcode", readOnlyCompositeTag{kind: "barcode"}, st.Root)
+		case st.TypeID == webuiRichTextTagType && st.Namespace == webuiRichTextNamespace:
+			walkNode("richText", readOnlyCompositeTag{kind: "richText"}, st.Root)
+		}
+	}
+	return out, nil
+}
+
+// readOnlyParentObjects 在只读阅读态下按parentID精确展开模板、复合图元或批注外观子对象，路径非法或不存在时返回明确错误
+// 入参: ctx 取消Context, page 页面内容, pageID 页面ID, filter 过滤与分页参数, offsetX 视口横偏移, offsetY 视口纵偏移
+// 返回: []any 分页后的子对象列表, int 过滤后总条数, error 路径或读取错误
+func (e *businessEngine) readOnlyParentObjects(ctx context.Context, page *ofdgo.PageContent, pageID string, filter pageObjectsFilter, offsetX, offsetY float64) ([]any, int, error) {
+	path, err := e.compositePath(filter.parentID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if path.Signature != "" {
+		return nil, 0, fmt.Errorf("signature appearances have no editable children")
+	}
+	readOnlyCaps := func(objType string) map[string]any {
+		return map[string]any{
+			"update":    false,
+			"transform": false,
+			"arrange":   false,
+			"copy":      false,
+			"delete":    false,
+			"paint":     false,
+			"stretch":   false,
+			"children":  objType == "CompositeObject",
+			"ungroup":   false,
+		}
+	}
+	total := 0
+	capHint := 32
+	if filter.limit > 0 {
+		capHint = min(filter.limit, 128)
+	}
+	objects := make([]any, 0, capHint)
+	inWindow := func() bool {
+		return total >= filter.offset && (filter.limit <= 0 || len(objects) < filter.limit)
+	}
+	resCache := make(map[string]*ofdgo.Res)
+	lookupCompositeUnit := func(resID string, extraRes []string) (*ofdgo.CompositeGraphicUnit, error) {
+		var candidates []string
+		candidates = append(candidates, extraRes...)
+		if page != nil {
+			candidates = append(candidates, page.PageRes...)
+		}
+		if e.currentSession != nil && e.currentSession.doc != nil {
+			candidates = append(candidates, e.currentSession.doc.CommonData.DocumentRes...)
+			candidates = append(candidates, e.currentSession.doc.CommonData.PublicRes...)
+		}
+		seenRes := make(map[string]bool, len(candidates))
+		for _, resLink := range candidates {
+			if resLink == "" || seenRes[resLink] {
+				continue
+			}
+			seenRes[resLink] = true
+			parsed, loaded := resCache[resLink]
+			if !loaded {
+				data, readErr := e.currentSession.Reader.ResData(resLink)
+				if readErr != nil {
+					resCache[resLink] = nil
+					continue
+				}
+				var res ofdgo.Res
+				if xml.Unmarshal(data, &res) != nil {
+					resCache[resLink] = nil
+					continue
+				}
+				parsed = &res
+				resCache[resLink] = parsed
+			}
+			if parsed == nil {
+				continue
+			}
+			for i := range parsed.CompositeGraphicUnits.CompositeGraphicUnit {
+				unit := &parsed.CompositeGraphicUnits.CompositeGraphicUnit[i]
+				if sameWebUIObjectID(unit.ID, resID) {
+					return unit, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("composite resource %q not found", resID)
+	}
+	expandComposite := func(obj ofdgo.GraphicObject, parentMat ofdgo.Matrix, extraRes []string, visiting map[string]bool) ([]readOnlyParentMember, error) {
+		if obj.Type != "CompositeObject" || obj.CompositeObject == nil {
+			return nil, fmt.Errorf("object is not composite")
+		}
+		c := obj.CompositeObject
+		box, _ := ofdgo.ParseBox(c.Boundary)
+		boundaryMat := parentMat.Multiply(ofdgo.TranslationMatrix(box.X, box.Y))
+		mat := boundaryMat.Multiply(ofdgo.NewMatrix(c.CTM))
+		if c.ResourceID == "" {
+			return nil, nil
+		}
+		key := normalizeTemplateID(c.ResourceID)
+		if key == "" {
+			key = c.ResourceID
+		}
+		if visiting[key] {
+			return nil, fmt.Errorf("cyclic composite resource %q", c.ResourceID)
+		}
+		visiting[key] = true
+		unit, unitErr := lookupCompositeUnit(c.ResourceID, extraRes)
+		if unitErr != nil {
+			return nil, unitErr
+		}
+		unitObjs := collectGraphicObjectsFallback(unit.Objects, unit.TextObject, unit.PathObject, unit.ImageObject, unit.CompositeObject, unit.PageBlock)
+		out := make([]readOnlyParentMember, 0, len(unitObjs))
+		for _, child := range unitObjs {
+			out = append(out, readOnlyParentMember{object: child, parentMatrix: mat})
+		}
+		return out, nil
+	}
+	var extraRes []string
+	var members []readOnlyParentMember
+	if path.Template != "" {
+		tplDefs := make(map[string]ofdgo.TemplatePage, len(e.currentSession.doc.CommonData.TemplatePage))
+		for _, tpl := range e.currentSession.doc.CommonData.TemplatePage {
+			if normID := normalizeTemplateID(tpl.ID); normID != "" {
+				if _, exists := tplDefs[normID]; !exists {
+					tplDefs[normID] = tpl
+				}
+			}
+		}
+		tplDef, exists := tplDefs[normalizeTemplateID(path.Template)]
+		if !exists {
+			return nil, 0, fmt.Errorf("template %q not found", path.Template)
+		}
+		flatObjs, tplErr := e.collectTemplateFlatObjects(ctx, tplDefs, path.Template, map[string]bool{})
+		if tplErr != nil {
+			return nil, 0, tplErr
+		}
+		if len(path.Children) == 0 {
+			key := "template:" + url.QueryEscape(path.Template)
+			for curIdx, entry := range flatObjs {
+				if curIdx&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, 0, err
+					}
+				}
+				obj := entry.object
+				if !rawOFDTypeMatchesFilter(obj.Type, filter.kinds) {
+					continue
+				}
+				if len(filter.kinds) > 0 {
+					if obj.Type == "TextObject" && !filter.kinds["text"] {
+						continue
+					}
+					if obj.Type == "CompositeObject" && !filter.kinds["composite"] {
+						continue
+					}
+				}
+				var boundary, textStr, fontID, resID string
+				var visible *bool
+				var alphaVal *int
+				var fontSize float64
+				switch obj.Type {
+				case "TextObject":
+					if t := obj.TextObject; t != nil {
+						boundary, visible, alphaVal = t.Boundary, t.Visible, t.Alpha
+						textStr, fontID, fontSize = t.Text(), t.Font, t.Size
+					}
+				case "PathObject":
+					if p := obj.PathObject; p != nil {
+						boundary, visible, alphaVal = p.Boundary, p.Visible, p.Alpha
+					}
+				case "ImageObject":
+					if im := obj.ImageObject; im != nil {
+						boundary, visible, alphaVal, resID = im.Boundary, im.Visible, im.Alpha, im.ResourceID
+					}
+				case "CompositeObject":
+					if c := obj.CompositeObject; c != nil {
+						boundary, visible, alphaVal, resID = c.Boundary, c.Visible, c.Alpha, c.ResourceID
+					}
+				default:
+					continue
+				}
+				if visible != nil && !*visible {
+					continue
+				}
+				box, boxErr := ofdgo.ParseBox(boundary)
+				if boxErr != nil || box.W <= 0 || box.H <= 0 {
+					continue
+				}
+				if inWindow() {
+					alpha := 255
+					if alphaVal != nil {
+						alpha = *alphaVal
+					}
+					x := box.X + offsetX
+					y := box.Y + offsetY
+					item := map[string]any{
+						"id":           fmt.Sprintf("%s/%d", key, curIdx),
+						"type":         obj.Type,
+						"x":            x,
+						"y":            y,
+						"width":        box.W,
+						"height":       box.H,
+						"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+						"order":        curIdx,
+						"position":     entry.position,
+						"count":        entry.count,
+						"container":    key + ":" + entry.container,
+						"scoped":       true,
+						"template":     path.Template,
+						"angle":        objectAngle(obj),
+						"alpha":        alpha,
+						"canEdit":      false,
+						"canResize":    false,
+						"canRotate":    false,
+						"canDelete":    false,
+						"readOnly":     true,
+						"capabilities": readOnlyCaps(obj.Type),
+						"lite":         true,
+					}
+					if obj.Type == "TextObject" {
+						item["text"] = textStr
+						item["font"] = fontID
+						item["size"] = fontSize
+					} else if obj.Type == "ImageObject" {
+						item["cropped"] = imageObjectCropped(obj.ImageObject)
+						item["canSaveImage"] = resID != ""
+						if resID != "" {
+							item["imageResource"] = resID
+						}
+					}
+					objects = append(objects, item)
+				}
+				total++
+			}
+			return objects, total, nil
+		}
+		if tplContent, tcErr := e.currentSession.Reader.PageContentContext(ctx, ofdgo.Page{ID: tplDef.ID, BaseLoc: tplDef.BaseLoc}); tcErr == nil && tplContent != nil {
+			extraRes = append(extraRes, tplContent.PageRes...)
+		}
+		firstIdx := path.Children[0]
+		if firstIdx < 0 || firstIdx >= len(flatObjs) {
+			return nil, 0, fmt.Errorf("composite member index %d out of range", firstIdx)
+		}
+		visiting := make(map[string]bool)
+		curObj := flatObjs[firstIdx].object
+		curMat := ofdgo.IdentityMatrix()
+		members, err = expandComposite(curObj, curMat, extraRes, visiting)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, childIdx := range path.Children[1:] {
+			if childIdx < 0 || childIdx >= len(members) {
+				return nil, 0, fmt.Errorf("composite member index %d out of range", childIdx)
+			}
+			target := members[childIdx]
+			members, err = expandComposite(target.object, target.parentMatrix, extraRes, visiting)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+	} else if path.Annotation != "" {
+		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, pageID)
+		if annotErr != nil {
+			return nil, 0, annotErr
+		}
+		var targetAnnot *ofdgo.Annotation
+		for i := range annotations {
+			if sameWebUIObjectID(annotations[i].ID, path.Annotation) {
+				targetAnnot = &annotations[i]
+				break
+			}
+		}
+		if targetAnnot == nil {
+			return nil, 0, fmt.Errorf("annotation %q not found", path.Annotation)
+		}
+		if targetAnnot.Appearance == nil {
+			return nil, 0, fmt.Errorf("annotation %q has no appearance", path.Annotation)
+		}
+		appBox, _ := ofdgo.ParseBox(targetAnnot.Appearance.Boundary)
+		appMat := ofdgo.TranslationMatrix(appBox.X, appBox.Y)
+		appObjs := collectGraphicObjectsFallback(targetAnnot.Appearance.Objects, targetAnnot.Appearance.TextObject, targetAnnot.Appearance.PathObject, targetAnnot.Appearance.ImageObject, targetAnnot.Appearance.CompositeObject, targetAnnot.Appearance.PageBlock)
+		members = make([]readOnlyParentMember, 0, len(appObjs))
+		for _, child := range appObjs {
+			members = append(members, readOnlyParentMember{object: child, parentMatrix: appMat})
+		}
+		visiting := make(map[string]bool)
+		for _, childIdx := range path.Children {
+			if childIdx < 0 || childIdx >= len(members) {
+				return nil, 0, fmt.Errorf("annotation member index %d out of range", childIdx)
+			}
+			target := members[childIdx]
+			members, err = expandComposite(target.object, target.parentMatrix, extraRes, visiting)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+	} else {
+		var rootObj *ofdgo.GraphicObject
+		if page != nil {
+			for li := range page.Content.Layer {
+				for oi := range page.Content.Layer[li].Objects {
+					candidate := page.Content.Layer[li].Objects[oi]
+					if sameWebUIObjectID(readOnlyObjectID(candidate), path.ID) {
+						rootObj = &candidate
+						break
+					}
+				}
+				if rootObj != nil {
+					break
+				}
+			}
+		}
+		if rootObj == nil {
+			return nil, 0, fmt.Errorf("object %q not found", path.ID)
+		}
+		if rootObj.Type != "CompositeObject" || rootObj.CompositeObject == nil {
+			return nil, 0, fmt.Errorf("object %q is not composite", path.ID)
+		}
+		visiting := make(map[string]bool)
+		members, err = expandComposite(*rootObj, ofdgo.IdentityMatrix(), extraRes, visiting)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, childIdx := range path.Children {
+			if childIdx < 0 || childIdx >= len(members) {
+				return nil, 0, fmt.Errorf("composite member index %d out of range", childIdx)
+			}
+			target := members[childIdx]
+			members, err = expandComposite(target.object, target.parentMatrix, extraRes, visiting)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+	}
+	for memberIdx, member := range members {
+		if memberIdx&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+		}
+		obj := member.object
+		if !rawOFDTypeMatchesFilter(obj.Type, filter.kinds) {
+			continue
+		}
+		if len(filter.kinds) > 0 {
+			if obj.Type == "TextObject" && !filter.kinds["text"] {
+				continue
+			}
+			if obj.Type == "CompositeObject" && !filter.kinds["composite"] {
+				continue
+			}
+		}
+		var boundary, textStr, fontID, resID string
+		var visible *bool
+		var alphaVal *int
+		var fontSize float64
+		switch obj.Type {
+		case "TextObject":
+			if t := obj.TextObject; t != nil {
+				boundary, visible, alphaVal = t.Boundary, t.Visible, t.Alpha
+				textStr, fontID, fontSize = t.Text(), t.Font, t.Size
+			}
+		case "PathObject":
+			if p := obj.PathObject; p != nil {
+				boundary, visible, alphaVal = p.Boundary, p.Visible, p.Alpha
+			}
+		case "ImageObject":
+			if im := obj.ImageObject; im != nil {
+				boundary, visible, alphaVal, resID = im.Boundary, im.Visible, im.Alpha, im.ResourceID
+			}
+		case "CompositeObject":
+			if c := obj.CompositeObject; c != nil {
+				boundary, visible, alphaVal, resID = c.Boundary, c.Visible, c.Alpha, c.ResourceID
+			}
+		default:
+			continue
+		}
+		if visible != nil && !*visible {
+			continue
+		}
+		localBox, boxErr := ofdgo.ParseBox(boundary)
+		if boxErr != nil || localBox.W <= 0 || localBox.H <= 0 {
+			continue
+		}
+		box := member.parentMatrix.TransformBox(localBox)
+		if box.W <= 0 || box.H <= 0 {
+			continue
+		}
+		if inWindow() {
+			alpha := 255
+			if alphaVal != nil {
+				alpha = *alphaVal
+			}
+			x := box.X + offsetX
+			y := box.Y + offsetY
+			item := map[string]any{
+				"id":           fmt.Sprintf("%s/%d", filter.parentID, memberIdx),
+				"type":         obj.Type,
+				"x":            x,
+				"y":            y,
+				"width":        box.W,
+				"height":       box.H,
+				"box":          map[string]any{"x": x, "y": y, "width": box.W, "height": box.H},
+				"order":        memberIdx,
+				"position":     memberIdx,
+				"count":        len(members),
+				"parent":       filter.parentID,
+				"scoped":       true,
+				"angle":        objectAngle(obj),
+				"alpha":        alpha,
+				"canEdit":      false,
+				"canResize":    false,
+				"canRotate":    false,
+				"canDelete":    false,
+				"readOnly":     true,
+				"capabilities": readOnlyCaps(obj.Type),
+				"lite":         true,
+			}
+			if obj.Type == "TextObject" {
+				item["text"] = textStr
+				item["font"] = fontID
+				item["size"] = fontSize
+			} else if obj.Type == "ImageObject" {
+				item["cropped"] = imageObjectCropped(obj.ImageObject)
+				item["canSaveImage"] = resID != ""
+				if resID != "" {
+					item["imageResource"] = resID
+				}
+			}
+			objects = append(objects, item)
+		}
+		total++
+	}
+	return objects, total, nil
+}
+
 // readOnlyPageObjects 在只读阅读态下免初始化Editor直接提取单页对象列表，并按过滤与分页参数就地裁剪
 // 入参: ctx 取消Context, index 零基页面索引, filter 过滤与分页参数
 // 返回: []any 分页后的只读对象列表, int 过滤后总条数, error 读取或取消错误
@@ -2501,7 +3285,16 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 	if err != nil {
 		return nil, 0, err
 	}
+	pageID := ""
+	if page != nil && page.ID != "" {
+		pageID = page.ID
+	} else {
+		pageID = e.currentSession.doc.Pages.Page[index].ID
+	}
 	offsetX, offsetY := -pageBox.X, -pageBox.Y
+	if filter.parentID != "" {
+		return e.readOnlyParentObjects(ctx, page, pageID, filter, offsetX, offsetY)
+	}
 	needContent := len(filter.kinds) == 0 || filter.kinds["text"] || filter.kinds["richText"] || filter.kinds["table"] || filter.kinds["path"] || filter.kinds["image"] || filter.kinds["composite"] || filter.kinds["barcode"] || filter.kinds["video"]
 	needAnnot := len(filter.kinds) == 0 || filter.kinds["annotation"]
 	needSig := len(filter.kinds) == 0 || filter.kinds["signature"]
@@ -2526,6 +3319,28 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 			"children":  objType == "CompositeObject",
 			"ungroup":   false,
 		}
+	}
+	var compositeTags map[string]readOnlyCompositeTag
+	compositeTagsLoaded := false
+	lookupCompositeTag := func(objID string) (readOnlyCompositeTag, bool) {
+		if !compositeTagsLoaded {
+			compositeTagsLoaded = true
+			if tags, tagErr := e.readOnlyCompositeTags(ctx, pageID); tagErr == nil {
+				compositeTags = tags
+			}
+		}
+		if len(compositeTags) == 0 {
+			return readOnlyCompositeTag{}, false
+		}
+		if tag, hit := compositeTags[objID]; hit {
+			return tag, true
+		}
+		for tid, tag := range compositeTags {
+			if sameWebUIObjectID(tid, objID) {
+				return tag, true
+			}
+		}
+		return readOnlyCompositeTag{}, false
 	}
 	if needContent && page != nil {
 		for _, layer := range page.Content.Layer {
@@ -2564,6 +3379,22 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 					continue
 				}
 				if id == "" || (visible != nil && !*visible) {
+					continue
+				}
+				var compTag readOnlyCompositeTag
+				hasCompTag := false
+				if obj.Type == "CompositeObject" {
+					compTag, hasCompTag = lookupCompositeTag(id)
+					if len(filter.kinds) > 0 {
+						effKind := "composite"
+						if hasCompTag && compTag.kind != "" {
+							effKind = compTag.kind
+						}
+						if !filter.kinds[effKind] {
+							continue
+						}
+					}
+				} else if obj.Type == "TextObject" && len(filter.kinds) > 0 && !filter.kinds["text"] {
 					continue
 				}
 				box, boxErr := ofdgo.ParseBox(boundary)
@@ -2606,6 +3437,15 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 						item["canSaveImage"] = resID != ""
 						if resID != "" {
 							item["imageResource"] = resID
+						}
+					} else if obj.Type == "CompositeObject" && hasCompTag {
+						switch compTag.kind {
+						case "table":
+							item["table"] = map[string]any{"rows": compTag.rows, "cols": compTag.cols}
+						case "barcode":
+							item["barcode"] = map[string]any{"kind": compTag.bcKind, "content": compTag.content}
+						case "richText":
+							item["richText"] = true
 						}
 					}
 					objects = append(objects, item)
@@ -2651,6 +3491,14 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 						obj := entry.object
 						if !rawOFDTypeMatchesFilter(obj.Type, filter.kinds) {
 							continue
+						}
+						if len(filter.kinds) > 0 {
+							if obj.Type == "TextObject" && !filter.kinds["text"] {
+								continue
+							}
+							if obj.Type == "CompositeObject" && !filter.kinds["composite"] {
+								continue
+							}
 						}
 						var boundary, textStr, fontID, resID string
 						var visible *bool
@@ -2734,12 +3582,6 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 			}
 		}
 	}
-	pageID := ""
-	if page != nil && page.ID != "" {
-		pageID = page.ID
-	} else {
-		pageID = e.currentSession.doc.Pages.Page[index].ID
-	}
 	if needAnnot && pageID != "" {
 		annotations, annotErr := e.currentSession.Reader.PageAnnotationsContext(ctx, pageID)
 		if annotErr != nil {
@@ -2764,6 +3606,8 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 					x += offsetX
 					y += offsetY
 				}
+				annotCaps := readOnlyCaps("Annotation")
+				annotCaps["children"] = hasAppearance
 				item := map[string]any{
 					"id":             "annotation:" + annotation.ID,
 					"type":           "Annotation",
@@ -2781,7 +3625,7 @@ func (e *businessEngine) readOnlyPageObjects(ctx context.Context, index int, fil
 					"canRotate":      false,
 					"canDelete":      false,
 					"readOnly":       true,
-					"capabilities":   readOnlyCaps("Annotation"),
+					"capabilities":   annotCaps,
 					"lite":           true,
 				}
 				if !hasAppearance && strings.TrimSpace(annotation.Remark) != "" {
@@ -2862,6 +3706,9 @@ func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
 	ctx := e.operationContext()
 	formatResult := func(objects []any, total int, isLite bool) map[string]any {
 		res := map[string]any{"index": index, "lite": isLite, "objects": objects}
+		if filter.parentID != "" {
+			res["parentID"] = filter.parentID
+		}
 		if filter.active {
 			res["total"] = total
 			res["offset"] = filter.offset
@@ -2882,6 +3729,44 @@ func (e *businessEngine) pageObjects(args []platformValue) (any, error) {
 	}
 	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
 		return nil, err
+	}
+	if filter.parentID != "" {
+		path, err := e.compositePath(filter.parentID)
+		if err != nil {
+			return nil, err
+		}
+		pageBox, err := e.editorPageBox(index)
+		if err != nil {
+			return nil, err
+		}
+		offsetX, offsetY := -pageBox.X, -pageBox.Y
+		hasOffset := offsetX != 0 || offsetY != 0
+		shift := ofdgo.TranslationMatrix(offsetX, offsetY)
+		members, err := e.currentEditor.CompositeObjectsContext(ctx, index, path)
+		if err != nil {
+			return nil, err
+		}
+		templateAttr := ""
+		if len(path.Children) == 0 && path.Template != "" {
+			templateAttr = path.Template
+		}
+		revision := e.currentEditor.Revision()
+		fontLookup := e.templateFontLookup(ctx, revision, path.Template, ofdgo.Page{})
+		all := make([]any, 0, len(members))
+		for i, member := range members {
+			item, buildErr := e.buildCompositeMemberItem(index, revision, filter.parentID, i, member, offsetX, offsetY, hasOffset, shift, templateAttr, path.Template, fontLookup)
+			if buildErr != nil {
+				return nil, buildErr
+			}
+			if item != nil {
+				all = append(all, item)
+			}
+		}
+		total := len(all)
+		if filter.active {
+			all, total = filterAndPageObjects(all, filter)
+		}
+		return formatResult(all, total, false), nil
 	}
 	if lite {
 		objects, total, err := e.editorObjectsLiteFiltered(index, filter)
@@ -2958,14 +3843,28 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 	if len(args) < 2 || args[0].Type() != platformTypeNumber {
 		return nil, fmt.Errorf("missing object detail arguments")
 	}
+	index := args[0].Int()
+	ids := e.parseTargetObjectIDs(args[1])
+	details, err := e.objectDetailList(index, ids)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"index": index, "objects": details}, nil
+}
+
+// objectDetailList 对给定页面和对象ID列表按需执行单对象精算并返回完整详情切片
+// 入参: index 零基页面索引, ids 去重保序的对象ID列表
+// 返回: []any 完整对象详情列表, error 提取或取消错误
+func (e *businessEngine) objectDetailList(index int, ids []string) ([]any, error) {
+	if err := e.requireActiveEditor(); err != nil {
+		return nil, err
+	}
 	ctx := e.operationContext()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	index := args[0].Int()
-	ids := e.parseTargetObjectIDs(args[1])
 	if len(ids) == 0 {
-		return map[string]any{"index": index, "objects": []any{}}, nil
+		return []any{}, nil
 	}
 	if err := e.ensureEditorPreviewPage(ctx, index); err != nil {
 		return nil, err
@@ -2975,7 +3874,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 	var revision uint64
 	var pageErr error
 	e.withEditor(func() {
-		if !reflect.DeepEqual(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
+		if !sameRenderBackends(e.currentEditor.Backends(), e.currentSession.Renderer.Backends()) {
 			e.currentEditor.SetRenderBackends(e.currentSession.Renderer.Backends())
 		}
 		revision = e.currentEditor.Revision()
@@ -3552,7 +4451,7 @@ func (e *businessEngine) objectDetail(args []platformValue) (any, error) {
 		})
 		details = append(details, item)
 	}
-	return map[string]any{"index": index, "objects": details}, nil
+	return details, nil
 }
 
 // changeAnnotations 修改注解说明、平移、删除同页注解或跨页原子批量删除注解，复用会话历史与预览
@@ -8069,6 +8968,9 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 	}
 	outFormat := "png"
 	jpegQuality := 85
+	minQuality := 45
+	maxBytes := 0
+	allowJpegFallback := false
 	if len(args) > 4 && !isNilValue(args[4]) {
 		switch args[4].Type() {
 		case platformTypeString:
@@ -8083,6 +8985,32 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 					return nil, fmt.Errorf("invalid jpegQuality %v", f)
 				}
 				jpegQuality = int(f)
+			}
+			if v := args[4].Get("minQuality"); v.Type() == platformTypeNumber {
+				f := v.Float()
+				if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > 100 {
+					return nil, fmt.Errorf("invalid minQuality %v", f)
+				}
+				minQuality = int(f)
+			}
+			if v := args[4].Get("maxSide"); v.Type() == platformTypeNumber {
+				f := v.Float()
+				if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > float64(math.MaxInt32) {
+					return nil, fmt.Errorf("invalid maxSide %v", f)
+				}
+				if side := int(f); side < maxDim {
+					maxDim = side
+				}
+			}
+			if v := args[4].Get("maxBytes"); v.Type() == platformTypeNumber {
+				f := v.Float()
+				if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 1 || f > float64(math.MaxInt32) {
+					return nil, fmt.Errorf("invalid maxBytes %v", f)
+				}
+				maxBytes = int(f)
+			}
+			if v := args[4].Get("allowJpegFallback"); v.Type() == platformTypeBoolean {
+				allowJpegFallback = v.Bool()
 			}
 		}
 	}
@@ -8185,20 +9113,30 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 			}
 		}
 	}
-	info, outBytes, outMIME, err := encodeInspectImage(ctx, rawData, maxDim, outFormat, jpegQuality)
+	info, res, err := encodeInspectImageWithBudget(ctx, rawData, maxDim, outFormat, jpegQuality, minQuality, maxBytes, allowJpegFallback)
 	if err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{
-		"resourceID":  resourceID,
-		"format":      format,
-		"mime":        outMIME,
-		"pixelWidth":  info.PixelWidth,
-		"pixelHeight": info.PixelHeight,
-		"width":       info.Width,
-		"height":      info.Height,
-		"bytes":       bytesToJS(outBytes),
-	}), nil
+	out := map[string]any{
+		"resourceID":   resourceID,
+		"format":       format,
+		"mime":         res.MIME,
+		"pixelWidth":   info.PixelWidth,
+		"pixelHeight":  info.PixelHeight,
+		"outputWidth":  res.Width,
+		"outputHeight": res.Height,
+		"byteLength":   len(res.Data),
+		"width":        info.Width,
+		"height":       info.Height,
+		"bytes":        bytesToJS(res.Data),
+	}
+	if res.Quality > 0 {
+		out["quality"] = res.Quality
+	}
+	if res.Compressed {
+		out["compressed"] = true
+	}
+	return successResult(out), nil
 }
 
 // findReadOnlyTemplateImageResourceID 在只读会话中按画布模板对象路径查找对应图片资源标识
@@ -9899,7 +10837,7 @@ func (e *businessEngine) syncEditorFontFS(editor *ofdgo.Editor, fontFS, sourceFo
 // syncEditorBackends 仅在渲染后端实际变化时更新编辑器配置，避免无谓重建字体渲染器
 // 入参: editor 编辑实例, backends 目标渲染后端
 func (e *businessEngine) syncEditorBackends(editor *ofdgo.Editor, backends ofdgo.RenderBackends) {
-	if editor == nil || reflect.DeepEqual(editor.Backends(), backends) {
+	if editor == nil || sameRenderBackends(editor.Backends(), backends) {
 		return
 	}
 	editor.SetRenderBackends(backends)

@@ -32,6 +32,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 )
@@ -146,6 +147,9 @@ type compiledSearchQuery struct {
 	re           *regexp.Regexp
 	prefix       string
 	prefixFolded bool
+	anyOf        []string
+	anyOfFolded  bool
+	reNoBoundary bool
 }
 
 // crossLineChar 记录跨行文本流中单个字符的原始文本对象与字符偏移
@@ -607,12 +611,11 @@ func textRunSeparator(prevText string, prev textRunGeometry, currText string, cu
 	return ""
 }
 
-// extractRegexLiteralFilter 从正则语法树中提取必选出现的连续字面量用于页面纯文本预筛
-// 入参: pattern 完整正则模式, caseSensitive 是否区分大小写
+// extractRegexLiteralFromAST 从正则子树中提取必选出现的连续字面量
+// 入参: ast 正则语法树节点, caseSensitive 是否区分大小写
 // 返回: string 去空白后的预筛字面量, bool 预筛时是否应对候选文本执行大小写折叠
-func extractRegexLiteralFilter(pattern string, caseSensitive bool) (string, bool) {
-	ast, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil || ast == nil {
+func extractRegexLiteralFromAST(ast *syntax.Regexp, caseSensitive bool) (string, bool) {
+	if ast == nil {
 		return "", false
 	}
 	var best string
@@ -674,6 +677,109 @@ func extractRegexLiteralFilter(pattern string, caseSensitive bool) (string, bool
 	return best, bestFolded
 }
 
+// extractRegexAnyOfFromAST 从顶层或拼接节点内的析取正则子树提取完备必选字面量集合
+// 入参: ast 正则语法树节点, caseSensitive 是否区分大小写
+// 返回: []string 必选字面量候选集, bool 是否折叠大小写
+func extractRegexAnyOfFromAST(ast *syntax.Regexp, caseSensitive bool) ([]string, bool) {
+	for ast != nil && ast.Op == syntax.OpCapture && len(ast.Sub) == 1 {
+		ast = ast.Sub[0]
+	}
+	if ast == nil {
+		return nil, false
+	}
+	extractAlt := func(alt *syntax.Regexp) ([]string, bool) {
+		if alt == nil || alt.Op != syntax.OpAlternate || len(alt.Sub) < 2 || len(alt.Sub) > 16 {
+			return nil, false
+		}
+		items := make([]string, 0, len(alt.Sub))
+		anyFolded := !caseSensitive
+		rawItems := make([]string, 0, len(alt.Sub))
+		for _, sub := range alt.Sub {
+			lit, folded := extractRegexLiteralFromAST(sub, caseSensitive)
+			if lit == "" {
+				return nil, false
+			}
+			if folded {
+				anyFolded = true
+			}
+			rawItems = append(rawItems, lit)
+		}
+		seen := make(map[string]bool, len(rawItems))
+		for _, lit := range rawItems {
+			if anyFolded {
+				lit = foldText(lit)
+			}
+			if !seen[lit] {
+				seen[lit] = true
+				items = append(items, lit)
+			}
+		}
+		return items, anyFolded
+	}
+	if ast.Op == syntax.OpAlternate {
+		return extractAlt(ast)
+	}
+	if ast.Op == syntax.OpConcat {
+		var best []string
+		bestMinLen := 0
+		bestFolded := false
+		for _, sub := range ast.Sub {
+			for sub != nil && sub.Op == syntax.OpCapture && len(sub.Sub) == 1 {
+				sub = sub.Sub[0]
+			}
+			if sub != nil && sub.Op == syntax.OpAlternate {
+				items, folded := extractAlt(sub)
+				if len(items) == 0 {
+					continue
+				}
+				minLen := len(items[0])
+				for _, it := range items[1:] {
+					if len(it) < minLen {
+						minLen = len(it)
+					}
+				}
+				if len(best) == 0 || minLen > bestMinLen {
+					best = items
+					bestMinLen = minLen
+					bestFolded = folded
+				}
+			}
+		}
+		return best, bestFolded
+	}
+	return nil, false
+}
+
+// regexASTHasNoBoundary 判断正则语法树是否完全不含行/文本/词边界断言，满足子串匹配必推出超串匹配
+// 入参: node 正则语法树节点
+// 返回: bool 是否不含任何边界断言
+func regexASTHasNoBoundary(node *syntax.Regexp) bool {
+	if node == nil {
+		return true
+	}
+	switch node.Op {
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return false
+	}
+	for _, sub := range node.Sub {
+		if !regexASTHasNoBoundary(sub) {
+			return false
+		}
+	}
+	return true
+}
+
+// extractRegexLiteralFilter 从正则语法树中提取必选出现的连续字面量用于页面纯文本预筛
+// 入参: pattern 完整正则模式, caseSensitive 是否区分大小写
+// 返回: string 去空白后的预筛字面量, bool 预筛时是否应对候选文本执行大小写折叠
+func extractRegexLiteralFilter(pattern string, caseSensitive bool) (string, bool) {
+	ast, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil || ast == nil {
+		return "", false
+	}
+	return extractRegexLiteralFromAST(ast, caseSensitive)
+}
+
 // compileSearchQuery 预编译搜索条件和正则表达式
 // 入参: query 原始搜索文本, options 搜索选项
 // 返回: *compiledSearchQuery 预编译查询条件, error 正则语法错误
@@ -692,15 +798,25 @@ func compileSearchQuery(query string, options SearchOptions) (*compiledSearchQue
 			return nil, fmt.Errorf("invalid search regex: %w", err)
 		}
 		compiled.re = re
-		if prefix, folded := extractRegexLiteralFilter(pattern, options.CaseSensitive); prefix != "" {
-			compiled.prefix = prefix
-			compiled.prefixFolded = folded
-		} else if prefix, _ := re.LiteralPrefix(); prefix != "" {
-			if options.CaseSensitive {
-				compiled.prefix = compactSearchText(prefix)
-			} else {
-				compiled.prefix = compactSearchText(foldText(prefix))
-				compiled.prefixFolded = true
+		ast, astErr := syntax.Parse(pattern, syntax.Perl)
+		if astErr == nil && ast != nil {
+			compiled.reNoBoundary = regexASTHasNoBoundary(ast)
+			if prefix, folded := extractRegexLiteralFromAST(ast, options.CaseSensitive); prefix != "" {
+				compiled.prefix = prefix
+				compiled.prefixFolded = folded
+			} else if anyOf, folded := extractRegexAnyOfFromAST(ast, options.CaseSensitive); len(anyOf) > 0 {
+				compiled.anyOf = anyOf
+				compiled.anyOfFolded = folded
+			}
+		}
+		if compiled.prefix == "" && len(compiled.anyOf) == 0 {
+			if prefix, _ := re.LiteralPrefix(); prefix != "" {
+				if options.CaseSensitive {
+					compiled.prefix = compactSearchText(prefix)
+				} else {
+					compiled.prefix = compactSearchText(foldText(prefix))
+					compiled.prefixFolded = true
+				}
 			}
 		}
 		return compiled, nil
@@ -834,6 +950,144 @@ func searchDecodePageFromRawPooled(ctx context.Context, rd *Reader, page Page, r
 	return &content, release, nil
 }
 
+// skipRawXMLElement 字节级快速跳过已打开非文本元素的整棵子树直至配对闭合标签
+// 入参: data 原始XML字节, pos 起始标签'>'之后偏移, fullName 起始完整标签名
+// 返回: int 闭合标签'>'之后偏移, bool 是否正常闭合
+func skipRawXMLElement(data []byte, pos int, fullName []byte) (int, bool) {
+	depth := 1
+	n := len(data)
+	for depth > 0 && pos < n {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			return pos, false
+		}
+		pos += lt
+		if pos+1 >= n {
+			return pos, false
+		}
+		c := data[pos+1]
+		if c == '/' {
+			gt := bytes.IndexByte(data[pos+2:], '>')
+			if gt < 0 {
+				return pos, false
+			}
+			depth--
+			if depth == 0 {
+				endName := trimRightASCIIWhitespace(data[pos+2 : pos+2+gt])
+				if !bytes.Equal(endName, fullName) {
+					return pos, false
+				}
+			}
+			pos += 2 + gt + 1
+			continue
+		}
+		if c == '!' {
+			if pos+4 <= n && data[pos+2] == '-' && data[pos+3] == '-' {
+				end := bytes.Index(data[pos+4:], []byte("-->"))
+				if end < 0 || bytes.Contains(data[pos+4:pos+4+end], []byte("--")) {
+					return pos, false
+				}
+				pos += 4 + end + 3
+				continue
+			}
+			if pos+9 <= n && bytes.Equal(data[pos:pos+9], []byte("<![CDATA[")) {
+				end := bytes.Index(data[pos+9:], []byte("]]>"))
+				if end < 0 {
+					return pos, false
+				}
+				pos += 9 + end + 3
+				continue
+			}
+			return pos, false
+		}
+		if c == '?' {
+			end := bytes.Index(data[pos+2:], []byte("?>"))
+			if end < 0 {
+				return pos, false
+			}
+			pos += 2 + end + 2
+			continue
+		}
+		p := pos + 2
+		inQuote := byte(0)
+		for p < n {
+			b := data[p]
+			if inQuote != 0 {
+				if b == inQuote {
+					inQuote = 0
+				}
+				p++
+				continue
+			}
+			if b == '"' || b == '\'' {
+				inQuote = b
+				p++
+				continue
+			}
+			if b == '>' {
+				if data[p-1] != '/' {
+					depth++
+				}
+				p++
+				break
+			}
+			p++
+		}
+		if inQuote != 0 || p > n {
+			return pos, false
+		}
+		pos = p
+	}
+	return pos, depth == 0
+}
+
+// appendNormalizedTextCodeBytes 解码含反斜杠十六进制转义的TextCode字节切片并归一化追加，遇U+00A4返回false保守放行
+// 入参: dst 目标缓冲, seg 原始UTF-8字节切片, fold 是否折叠大小写
+// 返回: []byte 追加后的缓冲, bool 是否可安全预筛
+func appendNormalizedTextCodeBytes(dst []byte, seg []byte, fold bool) ([]byte, bool) {
+	n := len(seg)
+	for i := 0; i < n; {
+		if seg[i] == '\\' && i+5 <= n {
+			if code, ok := parseHex4Code(string(seg[i+1 : i+5])); ok {
+				decoded := rune(code)
+				if !utf16.IsSurrogate(decoded) {
+					if decoded == '\u00a4' {
+						return dst, false
+					}
+					dst = appendNormalizedSearchRune(dst, decoded, fold)
+					i += 5
+					continue
+				}
+				if decoded >= 0xd800 && decoded <= 0xdbff && i+10 <= n && seg[i+5] == '\\' {
+					if low, ok := parseHex4Code(string(seg[i+6 : i+10])); ok && low >= 0xdc00 && low <= 0xdfff {
+						dst = appendNormalizedSearchRune(dst, utf16.DecodeRune(decoded, rune(low)), fold)
+						i += 10
+						continue
+					}
+				}
+			}
+		}
+		b := seg[i]
+		if b < utf8.RuneSelf {
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f' {
+				if fold && b >= 'a' && b <= 'z' {
+					b -= 'a' - 'A'
+				}
+				dst = append(dst, b)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(seg[i:])
+		if r == '\u00a4' {
+			return dst, false
+		}
+		dst = appendNormalizedSearchRune(dst, r, fold)
+		i += size
+	}
+	return dst, true
+}
+
 // scanRawPageTextBuckets 单趟XML状态机将页面Layer的TextCode归一化文本按Background/Body/Foreground三桶收集并记录Template引用
 // 入参: data 页面或模板XML原文, fold 是否执行大小写折叠, allowTemplates 是否允许收集Template引用, singleBodyOnly 是否仅接受单Body图层, buckets 复用三桶缓冲
 // 返回: [3][]byte 三桶归一化文本, []Template 引用的模板列表, bool 是否可信(遇复杂结构或畸形XML返回false)
@@ -849,7 +1103,8 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 	tpls := tplStack[:0]
 	rootDone := false
 	inTextCode := false
-	skipDepth := 0
+	textCodeSegs := 0
+	textCodeHasBackslash := false
 	layerCount := 0
 	layerDepth := 0
 	curBucket := 1
@@ -871,23 +1126,37 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 						return buckets, nil, false
 					}
 				}
-			} else if skipDepth == 0 {
-				if inTextCode {
-					if bytes.IndexByte(seg, '\\') >= 0 {
-						return buckets, nil, false
-					}
-					if bytes.IndexByte(seg, '&') >= 0 {
-						var ok bool
-						buckets[curBucket], ok = appendSimpleXMLUnescapedNormalized(buckets[curBucket], seg, fold)
-						if !ok {
-							return buckets, nil, false
-						}
-					} else {
-						buckets[curBucket] = appendNormalizedSearchBytes(buckets[curBucket], seg, fold)
-					}
-				} else if bytes.IndexByte(seg, '&') >= 0 {
+			} else if inTextCode {
+				textCodeSegs++
+				hasBackslash := bytes.IndexByte(seg, '\\') >= 0
+				if hasBackslash {
+					textCodeHasBackslash = true
+				}
+				hasAmp := bytes.IndexByte(seg, '&') >= 0
+				if textCodeHasBackslash && (hasAmp || textCodeSegs > 1) {
 					return buckets, nil, false
 				}
+				if hasBackslash {
+					var ok bool
+					buckets[curBucket], ok = appendNormalizedTextCodeBytes(buckets[curBucket], seg, fold)
+					if !ok {
+						return buckets, nil, false
+					}
+				} else if hasAmp {
+					var ok bool
+					buckets[curBucket], ok = appendSimpleXMLUnescapedNormalized(buckets[curBucket], seg, fold)
+					if !ok {
+						return buckets, nil, false
+					}
+				} else {
+					var ok bool
+					buckets[curBucket], ok = appendNormalizedSearchBytesChecked(buckets[curBucket], seg, fold)
+					if !ok {
+						return buckets, nil, false
+					}
+				}
+			} else if bytes.IndexByte(seg, '&') >= 0 {
+				return buckets, nil, false
 			}
 		}
 		i += rel
@@ -904,6 +1173,34 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 			continue
 		}
 		if next == '!' {
+			if i+9 <= n && bytes.Equal(data[i:i+9], []byte("<![CDATA[")) {
+				end := bytes.Index(data[i+9:], []byte("]]>"))
+				if end < 0 {
+					return buckets, nil, false
+				}
+				if inTextCode {
+					cdata := data[i+9 : i+9+end]
+					textCodeSegs++
+					hasBackslash := bytes.IndexByte(cdata, '\\') >= 0
+					if hasBackslash {
+						textCodeHasBackslash = true
+					}
+					if textCodeHasBackslash && textCodeSegs > 1 {
+						return buckets, nil, false
+					}
+					var ok bool
+					if hasBackslash {
+						buckets[curBucket], ok = appendNormalizedTextCodeBytes(buckets[curBucket], cdata, fold)
+					} else {
+						buckets[curBucket], ok = appendNormalizedSearchBytesChecked(buckets[curBucket], cdata, fold)
+					}
+					if !ok {
+						return buckets, nil, false
+					}
+				}
+				i += 9 + end + 3
+				continue
+			}
 			return buckets, nil, false
 		}
 		if next == '/' {
@@ -932,15 +1229,14 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 			if !bytes.Equal(top, closeName) {
 				return buckets, nil, false
 			}
-			if len(stack) == skipDepth {
-				skipDepth = 0
-			}
 			if len(stack) == layerDepth {
 				layerDepth = 0
 				curBucket = 1
 			}
 			stack = stack[:len(stack)-1]
 			inTextCode = false
+			textCodeSegs = 0
+			textCodeHasBackslash = false
 			if len(stack) == 0 {
 				rootDone = true
 			}
@@ -975,55 +1271,93 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 			local = data[colon+1 : pos]
 		}
 		isLayer := false
+		isTextObject := false
 		isTextCode := false
 		isTemplate := false
 		enterSkip := false
-		if skipDepth == 0 {
-			switch len(local) {
-			case 5:
-				if string(local) == "Layer" {
-					if layerDepth > 0 || (singleBodyOnly && layerCount > 0) {
-						return buckets, nil, false
+		switch len(local) {
+		case 5:
+			if string(local) == "Layer" {
+				if layerDepth > 0 || (singleBodyOnly && layerCount > 0) {
+					return buckets, nil, false
+				}
+				layerCount++
+				isLayer = true
+			} else if len(stack) > 0 && string(local) == "Clips" {
+				enterSkip = true
+			}
+		case 6:
+			if len(stack) > 0 && string(local) == "Border" {
+				enterSkip = true
+			}
+		case 7:
+			if len(stack) > 0 && (string(local) == "Pattern" || string(local) == "Actions") {
+				enterSkip = true
+			}
+		case 8:
+			if string(local) == "TextCode" {
+				isTextCode = true
+			} else if string(local) == "Template" {
+				if !allowTemplates || len(stack) != 1 {
+					return buckets, nil, false
+				}
+				isTemplate = true
+			}
+		case 9:
+			if len(stack) > 0 && string(local) == "FillColor" {
+				enterSkip = true
+			}
+		case 10:
+			if len(stack) > 0 && string(local) == "PathObject" {
+				enterSkip = true
+			} else if len(stack) > 0 && string(local) == "TextObject" {
+				isTextObject = true
+			}
+		case 11:
+			if len(stack) > 0 && (string(local) == "CellContent" || string(local) == "StrokeColor" || string(local) == "ImageObject" || string(local) == "CGTransform") {
+				enterSkip = true
+			}
+		case 15:
+			if string(local) == "CompositeObject" {
+				return buckets, nil, false
+			}
+		}
+		if enterSkip {
+			inQuote := byte(0)
+			selfClose := false
+			for pos < n {
+				b := data[pos]
+				if inQuote != 0 {
+					if b == inQuote {
+						inQuote = 0
 					}
-					layerCount++
-					isLayer = true
-				} else if len(stack) > 0 && string(local) == "Clips" {
-					enterSkip = true
+					pos++
+					continue
 				}
-			case 6:
-				if len(stack) > 0 && string(local) == "Border" {
-					enterSkip = true
+				if b == '"' || b == '\'' {
+					inQuote = b
+					pos++
+					continue
 				}
-			case 7:
-				if len(stack) > 0 && (string(local) == "Pattern" || string(local) == "Actions") {
-					enterSkip = true
+				if b == '>' {
+					selfClose = data[pos-1] == '/'
+					pos++
+					break
 				}
-			case 8:
-				if string(local) == "TextCode" {
-					isTextCode = true
-				} else if string(local) == "Template" {
-					if !allowTemplates || len(stack) != 1 {
-						return buckets, nil, false
-					}
-					isTemplate = true
-				}
-			case 9:
-				if len(stack) > 0 && string(local) == "FillColor" {
-					enterSkip = true
-				}
-			case 10:
-				if len(stack) > 0 && string(local) == "PathObject" {
-					enterSkip = true
-				}
-			case 11:
-				if len(stack) > 0 && (string(local) == "CellContent" || string(local) == "StrokeColor" || string(local) == "ImageObject") {
-					enterSkip = true
-				}
-			case 15:
-				if string(local) == "CompositeObject" {
+				pos++
+			}
+			if inQuote != 0 || pos > n {
+				return buckets, nil, false
+			}
+			if !selfClose {
+				var ok bool
+				pos, ok = skipRawXMLElement(data, pos, fullName)
+				if !ok {
 					return buckets, nil, false
 				}
 			}
+			i = pos
+			continue
 		}
 		nextBucket := 1
 		var tplID, tplZOrder []byte
@@ -1091,7 +1425,7 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 			if pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
 				return buckets, nil, false
 			}
-			if skipDepth > 0 || enterSkip {
+			if enterSkip || aColon >= 0 {
 				continue
 			}
 			switch len(aLocal) {
@@ -1127,7 +1461,11 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 				}
 			case 7:
 				if string(aLocal) == "Visible" && string(aVal) != "true" {
-					return buckets, nil, false
+					if isTextObject && string(aVal) == "false" {
+						enterSkip = true
+					} else {
+						return buckets, nil, false
+					}
 				}
 			case 10:
 				if isTemplate && string(aLocal) == "TemplateID" {
@@ -1137,6 +1475,17 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 					tplID = aVal
 				}
 			}
+		}
+		if enterSkip {
+			if !selfClose {
+				var ok bool
+				pos, ok = skipRawXMLElement(data, pos, fullName)
+				if !ok {
+					return buckets, nil, false
+				}
+			}
+			i = pos
+			continue
 		}
 		if isTemplate {
 			if len(tplID) == 0 {
@@ -1149,11 +1498,10 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 				return buckets, nil, false
 			}
 			stack = append(stack, fullName)
-			if enterSkip {
-				skipDepth = len(stack)
-			}
 			if isTextCode {
 				inTextCode = true
+				textCodeSegs = 0
+				textCodeHasBackslash = false
 			}
 			if isLayer {
 				layerDepth = len(stack)
@@ -1164,10 +1512,20 @@ func scanRawPageTextBuckets(data []byte, fold, allowTemplates, singleBodyOnly bo
 		}
 		i = pos
 	}
-	if !rootDone || len(stack) != 0 || skipDepth != 0 {
+	if !rootDone || len(stack) != 0 {
 		return buckets, nil, false
 	}
 	return buckets, tpls, true
+}
+
+// appendNormalizedSearchBytesChecked 单趟扫描UTF-8字节切片执行去空白与大小写折叠，遇U+00A4占位符返回false保守放行
+// 入参: dst 目标缓冲, seg 原始UTF-8字节, fold 是否折叠大小写
+// 返回: []byte 追加后的缓冲, bool 是否不含U+00A4
+func appendNormalizedSearchBytesChecked(dst []byte, seg []byte, fold bool) ([]byte, bool) {
+	if containsPlaceholderBytes(seg) {
+		return dst, false
+	}
+	return appendNormalizedSearchBytes(dst, seg, fold), true
 }
 
 // appendNormalizedSearchRune 一步完成Unicode去空白与可选大小写折叠并追加至字节缓冲
@@ -1240,10 +1598,14 @@ func appendSimpleXMLUnescapedNormalized(dst []byte, seg []byte, fold bool) ([]by
 	for i < n {
 		amp := bytes.IndexByte(seg[i:], '&')
 		if amp < 0 {
-			return appendNormalizedSearchBytes(dst, seg[i:], fold), true
+			return appendNormalizedSearchBytesChecked(dst, seg[i:], fold)
 		}
 		if amp > 0 {
-			dst = appendNormalizedSearchBytes(dst, seg[i:i+amp], fold)
+			var ok bool
+			dst, ok = appendNormalizedSearchBytesChecked(dst, seg[i:i+amp], fold)
+			if !ok {
+				return dst, false
+			}
 		}
 		i += amp + 1
 		semi := bytes.IndexByte(seg[i:], ';')
@@ -1268,7 +1630,7 @@ func appendSimpleXMLUnescapedNormalized(dst []byte, seg []byte, fold bool) ([]by
 				return dst, false
 			}
 			var code rune
-			if entity[1] == 'x' || entity[1] == 'X' {
+			if entity[1] == 'x' {
 				if len(entity) < 3 {
 					return dst, false
 				}
@@ -1299,7 +1661,7 @@ func appendSimpleXMLUnescapedNormalized(dst []byte, seg []byte, fold bool) ([]by
 					}
 				}
 			}
-			if !utf8.ValidRune(code) {
+			if !utf8.ValidRune(code) || code == '\u00a4' || code == '\\' {
 				return dst, false
 			}
 			dst = appendNormalizedSearchRune(dst, code, fold)
@@ -1623,18 +1985,24 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 			rawRelease()
 		}
 	}()
-	needle := ""
+	var singleNeedle [1]string
+	var needles []string
 	fold := false
 	if compiled != nil {
 		if !compiled.options.Regex && compiled.compact != "" {
-			needle = compiled.compact
+			singleNeedle[0] = compiled.compact
+			needles = singleNeedle[:]
 			fold = !compiled.options.CaseSensitive
 		} else if compiled.options.Regex && compiled.prefix != "" {
-			needle = compiled.prefix
+			singleNeedle[0] = compiled.prefix
+			needles = singleNeedle[:]
 			fold = compiled.prefixFolded
+		} else if compiled.options.Regex && len(compiled.anyOf) > 0 {
+			needles = compiled.anyOf
+			fold = compiled.anyOfFolded
 		}
-		if needle != "" {
-			mayMatch, data, release, err := r.precheckRawPageTextContext(ctx, pageRef, needle, fold)
+		if len(needles) > 0 {
+			mayMatch, data, release, err := r.precheckRawPageTextNeedlesContext(ctx, pageRef, needles, fold)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1663,8 +2031,8 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 	if pageRelease != nil {
 		defer pageRelease()
 	}
-	if needle != "" {
-		if matched, complete := r.matchFastPlainPageText(ctx, page, needle, fold); complete && !matched {
+	if compiled != nil {
+		if mayMatch := r.precheckPlainPageTextCompiled(ctx, page, compiled, needles, fold); !mayMatch {
 			return nil, false, ctx.Err()
 		}
 	}
@@ -1675,10 +2043,33 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 	return text, true, nil
 }
 
+// containsAnySearchNeedle 检查字节缓冲是否包含任一查询锚点
+// 入参: buf 已归一化字节缓冲, needles 非空查询锚点列表
+// 返回: bool 是否命中任一锚点
+func containsAnySearchNeedle(buf []byte, needles []string) bool {
+	if len(buf) == 0 {
+		return false
+	}
+	for _, needle := range needles {
+		if bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))) {
+			return true
+		}
+	}
+	return false
+}
+
 // precheckRawPageTextContext 零反射提取常规页面TextCode原始字节进行快速预筛，命中或保守放行时移交已解压字节免二次解压
 // 入参: ctx 取消Context, pageRef 页面引用, needle 已规范化的紧凑查询锚点, fold 是否忽略大小写折叠
 // 返回: bool 是否可能命中, []byte 移交的已解压字节, func() 释放回调, error 读取或取消错误
 func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page, needle string, fold bool) (bool, []byte, func(), error) {
+	needles := [1]string{needle}
+	return r.precheckRawPageTextNeedlesContext(ctx, pageRef, needles[:], fold)
+}
+
+// precheckRawPageTextNeedlesContext 零反射提取常规页面TextCode原始字节并匹配单个或析取查询锚点集合
+// 入参: ctx 取消Context, pageRef 页面引用, needles 已规范化的查询锚点列表, fold 是否忽略大小写折叠
+// 返回: bool 是否可能命中, []byte 移交的已解压字节, func() 释放回调, error 读取或取消错误
+func (r *Renderer) precheckRawPageTextNeedlesContext(ctx context.Context, pageRef Page, needles []string, fold bool) (bool, []byte, func(), error) {
 	if r == nil || r.reader == nil {
 		return true, nil, nil, nil
 	}
@@ -1702,7 +2093,7 @@ func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page,
 	if err != nil {
 		return false, nil, nil, err
 	}
-	mayMatch := r.precheckRawPageTextWithTemplates(ctx, data, needle, fold)
+	mayMatch := r.precheckRawPageTextNeedlesWithTemplates(ctx, data, needles, fold)
 	if !mayMatch || ctx.Err() != nil {
 		release()
 		return mayMatch, nil, nil, ctx.Err()
@@ -1789,6 +2180,14 @@ func (r *Renderer) loadTemplatePrecheckText(ctx context.Context, templateID stri
 // 入参: ctx 取消Context, data 页面XML原文, needle 已规范化查询锚点, fold 是否折叠大小写
 // 返回: bool 是否可能命中或需保守放行
 func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []byte, needle string, fold bool) bool {
+	needles := [1]string{needle}
+	return r.precheckRawPageTextNeedlesWithTemplates(ctx, data, needles[:], fold)
+}
+
+// precheckRawPageTextNeedlesWithTemplates 支持多Layer按Type三桶收集与模板归并的单锚点及析取锚点快速预筛
+// 入参: ctx 取消Context, data 页面XML原文, needles 查询锚点列表, fold 是否折叠大小写
+// 返回: bool 是否可能命中或需保守放行
+func (r *Renderer) precheckRawPageTextNeedlesWithTemplates(ctx context.Context, data []byte, needles []string, fold bool) bool {
 	if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
 		return true
 	}
@@ -1808,12 +2207,8 @@ func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []
 	if !ok {
 		return true
 	}
-	needleBytes := unsafe.Slice(unsafe.StringData(needle), len(needle))
 	if len(tpls) == 0 && len(buckets[0]) == 0 && len(buckets[2]) == 0 {
-		if len(buckets[1]) == 0 {
-			return false
-		}
-		return bytes.Contains(buckets[1], needleBytes)
+		return containsAnySearchNeedle(buckets[1], needles)
 	}
 	var tplEntriesStack [4]searchTemplateEntry
 	var tplOrdersStack [4]int
@@ -1847,7 +2242,7 @@ func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []
 			merged = append(merged, buckets[order]...)
 		}
 	}
-	matched := bytes.Contains(merged, needleBytes)
+	matched := containsAnySearchNeedle(merged, needles)
 	if cap(merged) <= 256<<10 {
 		*mergedPtr = merged[:0]
 		searchPrecheckBufPool.Put(mergedPtr)
@@ -1855,10 +2250,10 @@ func (r *Renderer) precheckRawPageTextWithTemplates(ctx context.Context, data []
 	return matched
 }
 
-// walkFastPlainPageText 按实际绘制顺序遍历页面可读TextCode原文字串，仅对索引字形等复杂情形返回false
-// 入参: ctx 取消Context, page 页面内容, emit 逐TextCode文本回调
-// 返回: bool 是否可安全预筛
-func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent, emit func(string)) bool {
+// walkFastPlainPageTextObjects 按绘制顺序遍历页面可见文本对象，供零字体纯文本预筛安全剪枝
+// 入参: ctx 取消Context, page 页面内容, emit 逐TextObject回调(返回false中止并返回不完整)
+// 返回: bool 是否可安全完成零字体预筛
+func (r *Renderer) walkFastPlainPageTextObjects(ctx context.Context, page *PageContent, emit func(*TextObject) bool) bool {
 	if page == nil || r == nil || r.reader == nil {
 		return false
 	}
@@ -1883,15 +2278,7 @@ func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent,
 			if t.Visible != nil && !*t.Visible {
 				return true
 			}
-			for _, tc := range t.TextCode {
-				if tc.Index != "" {
-					return false
-				}
-				if tc.Value == "" {
-					continue
-				}
-				emit(tc.Value)
-			}
+			return emit(t)
 		case "CompositeObject":
 			c := obj.CompositeObject
 			if c.Visible != nil && !*c.Visible {
@@ -2033,6 +2420,319 @@ func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent,
 	return true
 }
 
+// walkFastPlainPageText 按实际绘制顺序遍历页面可读TextCode原文字串，仅对索引字形等复杂情形返回false
+// 入参: ctx 取消Context, page 页面内容, emit 逐TextCode文本回调
+// 返回: bool 是否可安全预筛
+func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent, emit func(string)) bool {
+	return r.walkFastPlainPageTextObjects(ctx, page, func(t *TextObject) bool {
+		for _, tc := range t.TextCode {
+			if tc.Index != "" {
+				return false
+			}
+			if tc.Value == "" {
+				continue
+			}
+			emit(tc.Value)
+		}
+		return true
+	})
+}
+
+// precheckWholeWordBytesInJoined 在多TextObject拼接字节流上执行带对象边界容错的保守全词判定，绝不产生假阴性
+// 入参: joined 拼接字节串, target 查询目标串, boundaries 对象边界字节偏移递增表
+// 返回: bool 是否存在任一满足全词边界的匹配
+func precheckWholeWordBytesInJoined(joined string, target string, boundaries []int) bool {
+	if target == "" {
+		return false
+	}
+	firstRune, _ := utf8.DecodeRuneInString(target)
+	lastRune, _ := utf8.DecodeLastRuneInString(target)
+	needLeft := isSearchWordRune(firstRune)
+	needRight := isSearchWordRune(lastRune)
+	isBoundary := func(pos int) bool {
+		idx := sort.SearchInts(boundaries, pos)
+		return idx < len(boundaries) && boundaries[idx] == pos
+	}
+	for offset := 0; offset <= len(joined)-len(target); {
+		found := strings.Index(joined[offset:], target)
+		if found < 0 {
+			return false
+		}
+		start := offset + found
+		end := start + len(target)
+		leftOK := !needLeft || start == 0 || isBoundary(start)
+		if !leftOK {
+			prev, _ := utf8.DecodeLastRuneInString(joined[:start])
+			leftOK = !isSearchWordRune(prev)
+		}
+		rightOK := !needRight || end == len(joined) || isBoundary(end)
+		if !rightOK {
+			next, _ := utf8.DecodeRuneInString(joined[end:])
+			rightOK = !isSearchWordRune(next)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		_, w := utf8.DecodeRuneInString(joined[start:])
+		if w <= 0 {
+			return false
+		}
+		offset = start + w
+	}
+	return false
+}
+
+// matchWholeWordRegexInSlice 在单个独立文本切片上执行无锚点正则的全词判定
+// 入参: seg 单个文本对象切片, re 预编译无边界断言正则
+// 返回: bool 是否存在满足全词边界的正则匹配
+func matchWholeWordRegexInSlice(seg string, re *regexp.Regexp) bool {
+	for offset := 0; offset < len(seg); {
+		loc := re.FindStringIndex(seg[offset:])
+		if loc == nil {
+			return false
+		}
+		start := offset + loc[0]
+		end := offset + loc[1]
+		if start == end {
+			_, w := utf8.DecodeRuneInString(seg[start:])
+			if w <= 0 {
+				return false
+			}
+			offset = start + w
+			continue
+		}
+		firstRune, _ := utf8.DecodeRuneInString(seg[start:end])
+		lastRune, _ := utf8.DecodeLastRuneInString(seg[start:end])
+		leftOK := !isSearchWordRune(firstRune) || start == 0
+		if !leftOK {
+			prev, _ := utf8.DecodeLastRuneInString(seg[:start])
+			leftOK = !isSearchWordRune(prev)
+		}
+		rightOK := !isSearchWordRune(lastRune) || end == len(seg)
+		if !rightOK {
+			next, _ := utf8.DecodeRuneInString(seg[end:])
+			rightOK = !isSearchWordRune(next)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		_, w := utf8.DecodeRuneInString(seg[start:])
+		if w <= 0 {
+			return false
+		}
+		offset = start + w
+	}
+	return false
+}
+
+// precheckWholeWordRegexInJoined 先按单个TextObject文本切片逐个匹配全词正则，再校验跨对象拼接全词匹配，彻底消灭贪婪吞并假阴性
+// 入参: joined 拼接原文串, re 预编译无边界断言正则, boundaries 对象边界字节偏移递增表
+// 返回: bool 是否存在任一满足全词边界的正则匹配
+func precheckWholeWordRegexInJoined(joined string, re *regexp.Regexp, boundaries []int) bool {
+	prev := 0
+	segCount := 0
+	for _, b := range boundaries {
+		if b <= prev || b > len(joined) {
+			continue
+		}
+		segCount++
+		if matchWholeWordRegexInSlice(joined[prev:b], re) {
+			return true
+		}
+		prev = b
+	}
+	if prev < len(joined) {
+		segCount++
+		if matchWholeWordRegexInSlice(joined[prev:], re) {
+			return true
+		}
+	}
+	if segCount <= 1 {
+		return false
+	}
+	isBoundary := func(pos int) bool {
+		idx := sort.SearchInts(boundaries, pos)
+		return idx < len(boundaries) && boundaries[idx] == pos
+	}
+	for offset := 0; offset < len(joined); {
+		loc := re.FindStringIndex(joined[offset:])
+		if loc == nil {
+			return false
+		}
+		start := offset + loc[0]
+		end := offset + loc[1]
+		if start == end {
+			_, w := utf8.DecodeRuneInString(joined[start:])
+			if w <= 0 {
+				return false
+			}
+			offset = start + w
+			continue
+		}
+		firstRune, _ := utf8.DecodeRuneInString(joined[start:end])
+		lastRune, _ := utf8.DecodeLastRuneInString(joined[start:end])
+		leftOK := !isSearchWordRune(firstRune) || start == 0 || isBoundary(start)
+		if !leftOK {
+			prevR, _ := utf8.DecodeLastRuneInString(joined[:start])
+			leftOK = !isSearchWordRune(prevR)
+		}
+		rightOK := !isSearchWordRune(lastRune) || end == len(joined) || isBoundary(end)
+		if !rightOK {
+			nextR, _ := utf8.DecodeRuneInString(joined[end:])
+			rightOK = !isSearchWordRune(nextR)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		if leftOK && !rightOK {
+			for bi := sort.SearchInts(boundaries, start+1); bi < len(boundaries) && boundaries[bi] < end; bi++ {
+				if matchWholeWordRegexInSlice(joined[start:boundaries[bi]], re) {
+					return true
+				}
+			}
+		}
+		_, w := utf8.DecodeRuneInString(joined[start:])
+		if w <= 0 {
+			return false
+		}
+		offset = start + w
+	}
+	return false
+}
+
+// precheckPlainPageTextCompiled 零字体二阶段精确纯文本剪枝，彻底跳过未命中页的positionText与逐字坐标展开
+// 入参: ctx 取消Context, page 已解码只读页面内容, compiled 预编译查询条件, needles 紧凑锚点列表, fold 紧凑锚点是否折叠
+// 返回: bool 是否可能命中(返回false保证100%无假阴性)
+func (r *Renderer) precheckPlainPageTextCompiled(ctx context.Context, page *PageContent, compiled *compiledSearchQuery, needles []string, fold bool) bool {
+	compactPtr := searchPrecheckBufPool.Get().(*[]byte)
+	compactBuf := (*compactPtr)[:0]
+	defer func() {
+		if cap(compactBuf) <= 256<<10 {
+			*compactPtr = compactBuf[:0]
+			searchPrecheckBufPool.Put(compactPtr)
+		}
+	}()
+	needJoined := !compiled.options.CrossLine && (!compiled.options.Regex || compiled.reNoBoundary) ||
+		(!compiled.options.Regex && compiled.options.CrossLine && !strings.ContainsAny(compiled.target, " \t\r\n"))
+	joinedFold := !compiled.options.Regex && !compiled.options.CaseSensitive
+	var joinedPtr *[]byte
+	var joinedBuf []byte
+	var boundaryStack [128]int
+	boundaries := boundaryStack[:0]
+	if needJoined {
+		joinedPtr = searchPrecheckBufPool.Get().(*[]byte)
+		joinedBuf = (*joinedPtr)[:0]
+		defer func() {
+			if cap(joinedBuf) <= 256<<10 {
+				*joinedPtr = joinedBuf[:0]
+				searchPrecheckBufPool.Put(joinedPtr)
+			}
+		}()
+	}
+	hasText := false
+	hasClipOrZeroBox := false
+	hasMultiTextCodeRisk := false
+	multiTextCodeSensitive := needJoined && (compiled.options.Regex || compiled.options.WholeWord || strings.IndexFunc(compiled.target, unicode.IsSpace) >= 0)
+	complete := r.walkFastPlainPageTextObjects(ctx, page, func(t *TextObject) bool {
+		if len(t.TextCode) == 0 {
+			return true
+		}
+		if multiTextCodeSensitive && len(t.TextCode) > 1 {
+			hasMultiTextCodeRisk = true
+		}
+		objHasText := false
+		for _, tc := range t.TextCode {
+			if tc.Index != "" {
+				return false
+			}
+			val := tc.Value
+			if val == "" {
+				continue
+			}
+			if strings.ContainsAny(val, "\r\n") {
+				val = strings.TrimSpace(val)
+			}
+			if val == "" {
+				continue
+			}
+			objHasText = true
+			if !strings.Contains(val, "\\") {
+				rawBytes := unsafe.Slice(unsafe.StringData(val), len(val))
+				if containsPlaceholderBytes(rawBytes) {
+					return false
+				}
+				if len(needles) > 0 {
+					compactBuf = appendNormalizedSearchBytes(compactBuf, rawBytes, fold)
+				}
+				if needJoined {
+					if joinedFold {
+						for _, ch := range val {
+							joinedBuf = utf8.AppendRune(joinedBuf, foldRune(ch))
+						}
+					} else {
+						joinedBuf = append(joinedBuf, rawBytes...)
+					}
+				}
+				continue
+			}
+			hasPlaceholder := false
+			forEachTextCodeRune(val, func(ch rune) {
+				if ch == '\u00a4' {
+					hasPlaceholder = true
+					return
+				}
+				if len(needles) > 0 {
+					compactBuf = appendNormalizedSearchRune(compactBuf, ch, fold)
+				}
+				if needJoined {
+					if joinedFold {
+						ch = foldRune(ch)
+					}
+					joinedBuf = utf8.AppendRune(joinedBuf, ch)
+				}
+			})
+			if hasPlaceholder {
+				return false
+			}
+		}
+		if objHasText {
+			hasText = true
+			if t.Clips != nil && len(t.Clips.Clip) > 0 {
+				hasClipOrZeroBox = true
+			} else if t.Boundary != "" && boxHasNonPositiveSizeBytes(unsafe.Slice(unsafe.StringData(t.Boundary), len(t.Boundary))) {
+				hasClipOrZeroBox = true
+			}
+			if needJoined && compiled.options.WholeWord {
+				boundaries = append(boundaries, len(joinedBuf))
+			}
+		}
+		return true
+	})
+	if !complete {
+		return true
+	}
+	if !hasText {
+		return false
+	}
+	if len(needles) > 0 && !containsAnySearchNeedle(compactBuf, needles) {
+		return false
+	}
+	if !needJoined || hasClipOrZeroBox || hasMultiTextCodeRisk {
+		return true
+	}
+	joined := unsafe.String(unsafe.SliceData(joinedBuf), len(joinedBuf))
+	if !compiled.options.Regex {
+		if compiled.options.WholeWord {
+			return precheckWholeWordBytesInJoined(joined, compiled.target, boundaries)
+		}
+		return strings.Contains(joined, compiled.target)
+	}
+	if compiled.options.WholeWord {
+		return precheckWholeWordRegexInJoined(joined, compiled.re, boundaries)
+	}
+	return compiled.re.MatchString(joined)
+}
+
 // matchFastPlainPageText 零rune分配流式归一化页面文本并检查是否包含紧凑查询锚点
 // 入参: ctx 取消Context, page 页面内容, needle 紧凑查询锚点, fold 是否折叠大小写
 // 返回: bool 是否命中锚点, bool 是否可安全预筛
@@ -2045,19 +2745,32 @@ func (r *Renderer) matchFastPlainPageText(ctx context.Context, page *PageContent
 			searchPrecheckBufPool.Put(bufPtr)
 		}
 	}()
+	hasPlaceholder := false
 	complete := r.walkFastPlainPageText(ctx, page, func(val string) {
+		if hasPlaceholder {
+			return
+		}
 		if strings.ContainsAny(val, "\r\n") {
 			val = strings.TrimSpace(val)
 		}
 		if !strings.Contains(val, "\\") {
-			buf = appendNormalizedSearchBytes(buf, unsafe.Slice(unsafe.StringData(val), len(val)), fold)
+			rawBytes := unsafe.Slice(unsafe.StringData(val), len(val))
+			if containsPlaceholderBytes(rawBytes) {
+				hasPlaceholder = true
+				return
+			}
+			buf = appendNormalizedSearchBytes(buf, rawBytes, fold)
 			return
 		}
 		forEachTextCodeRune(val, func(ch rune) {
+			if ch == '\u00a4' {
+				hasPlaceholder = true
+				return
+			}
 			buf = appendNormalizedSearchRune(buf, ch, fold)
 		})
 	})
-	if !complete {
+	if !complete || hasPlaceholder {
 		return false, false
 	}
 	return bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))), true

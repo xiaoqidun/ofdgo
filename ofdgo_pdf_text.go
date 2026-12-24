@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1422,88 +1421,25 @@ func pdfBoolPtrEqual(a, b *bool) bool {
 	return a != nil && b != nil && *a == *b
 }
 
-// pdfPaintEqual 零反射比较两个纯色PDF画刷，含复杂渐变或专色结构时回退深度比较
+// pdfPaintEqual 零反射比较两个PDF画刷是否完全等价
 // 入参: a 左画刷, b 右画刷
 // 返回: bool 是否完全等价
 func pdfPaintEqual(a, b pdfgo.Paint) bool {
-	if a.RGB != b.RGB || a.Values != b.Values || a.Alpha != b.Alpha || a.None != b.None || a.SourceSpace != b.SourceSpace || a.HasCMYK != b.HasCMYK || a.HasCMYK && a.CMYK != b.CMYK {
-		return false
-	}
-	if a.Axial != b.Axial || a.Radial != b.Radial || a.Function != b.Function || a.Mesh != b.Mesh || a.Tiling != b.Tiling || a.Shading != b.Shading {
-		return reflect.DeepEqual(a, b)
-	}
-	if a.Space != b.Space {
-		if a.Space == nil || b.Space == nil || !reflect.DeepEqual(a.Space, b.Space) {
-			return false
-		}
-	}
-	if a.Process != b.Process {
-		if a.Process == nil || b.Process == nil || !reflect.DeepEqual(a.Process, b.Process) {
-			return false
-		}
-	}
-	if a.Colorant != b.Colorant {
-		if a.Colorant == nil || b.Colorant == nil || !reflect.DeepEqual(a.Colorant, b.Colorant) {
-			return false
-		}
-	}
-	return true
+	return codecpdf.EqualPaint(a, b)
 }
 
-// pdfClipNodesEqual 比较两条PDF裁剪链表是否逐段一致
+// pdfClipNodesEqual 零反射比较两条PDF裁剪链表是否逐段一致
 // 入参: a 左裁剪链表, b 右裁剪链表
 // 返回: bool 是否一致
 func pdfClipNodesEqual(a, b *pdfgo.ClipNode) bool {
-	if a == b {
-		return true
-	}
-	if a.Len() != b.Len() {
-		return false
-	}
-	for a != nil && b != nil {
-		if a == b {
-			return true
-		}
-		pa, pb := &a.Path, &b.Path
-		if pa.EvenOdd != pb.EvenOdd || len(pa.Ops) != len(pb.Ops) || len(pa.Points) != len(pb.Points) || len(pa.Text) != len(pb.Text) {
-			return false
-		}
-		if !slices.Equal(pa.Ops, pb.Ops) || !slices.Equal(pa.Points, pb.Points) {
-			return false
-		}
-		for j := range pa.Text {
-			if pa.Text[j] != pb.Text[j] && !reflect.DeepEqual(pa.Text[j], pb.Text[j]) {
-				return false
-			}
-		}
-		a, b = a.Parent, b.Parent
-	}
-	return a == b
+	return codecpdf.EqualClipNodes(a, b)
 }
 
-// pdfStyleEqual 零反射快速比较两个文字图形样式是否与reflect.DeepEqual等价
+// pdfStyleEqual 零反射快速比较两个文字图形样式是否完全等价
 // 入参: a 左样式, b 右样式
 // 返回: bool 是否完全等价
 func pdfStyleEqual(a, b pdfgo.Style) bool {
-	if a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPhase != b.DashPhase || a.StrokeAdjust != b.StrokeAdjust || a.FillOverprint != b.FillOverprint || a.StrokeOverprint != b.StrokeOverprint || a.OverprintMode != b.OverprintMode || a.RenderingIntent != b.RenderingIntent || a.BlackPointCompensation != b.BlackPointCompensation || a.BlendMode != b.BlendMode || a.AlphaIsShape != b.AlphaIsShape || a.SoftMask != b.SoftMask || a.Halftone != b.Halftone || a.Transfer != b.Transfer {
-		return false
-	}
-	if (a.Dash == nil) != (b.Dash == nil) || !slices.Equal(a.Dash, b.Dash) {
-		return false
-	}
-	if !pdfFloatPtrEqual(a.Smoothness, b.Smoothness) || !pdfBoolPtrEqual(a.Antialias, b.Antialias) {
-		return false
-	}
-	if a.HalftoneOrigin != b.HalftoneOrigin && (a.HalftoneOrigin == nil || b.HalftoneOrigin == nil || *a.HalftoneOrigin != *b.HalftoneOrigin) {
-		return false
-	}
-	if a.ColorConversion != b.ColorConversion && !reflect.DeepEqual(a.ColorConversion, b.ColorConversion) {
-		return false
-	}
-	if !pdfPaintEqual(a.Fill, b.Fill) || !pdfPaintEqual(a.Stroke, b.Stroke) {
-		return false
-	}
-	return pdfClipNodesEqual(a.Clips, b.Clips)
+	return codecpdf.EqualStyle(a, b)
 }
 
 // pdfCanMergeEmptyLigature 检查两个连续文字图元是否同组同样式且可无损合并连字字形
@@ -1621,7 +1557,24 @@ func pdfIntersectBoxes(a, b Box) (Box, bool) {
 // 入参: glyphs 字形序列
 // 返回: string 去除首尾空白后的纯文本
 func pdfExtractPlainText(glyphs []pdfgo.Glyph) string {
+	nonEmpty := 0
+	totalLen := 0
+	only := ""
+	for _, g := range glyphs {
+		if g.Text != "" {
+			nonEmpty++
+			totalLen += len(g.Text)
+			only = g.Text
+		}
+	}
+	if nonEmpty == 0 {
+		return ""
+	}
+	if nonEmpty == 1 {
+		return strings.TrimSpace(only)
+	}
 	var sb strings.Builder
+	sb.Grow(totalLen)
 	for _, g := range glyphs {
 		if g.Text != "" {
 			sb.WriteString(g.Text)
@@ -2037,7 +1990,7 @@ func pdfTextClipsEquivalent(a, b *Clips, boxA, boxB Box) bool {
 			return false
 		}
 		aa, ba := a.Clip[i].Area[0], b.Clip[i].Area[0]
-		if aa.CTM != transA || ba.CTM != transB || aa.DrawParam != ba.DrawParam || !reflect.DeepEqual(aa.Path, ba.Path) || !reflect.DeepEqual(aa.Text, ba.Text) {
+		if aa.CTM != transA || ba.CTM != transB || aa.DrawParam != ba.DrawParam || !pdfPathObjectsEqual(aa.Path, ba.Path) || !pdfTextObjectsEqual(aa.Text, ba.Text) {
 			return false
 		}
 	}
@@ -3067,7 +3020,10 @@ func (p *pdfImporter) detectMicroOffsetDuplicate(mark pdfgo.TextMark, m pdfgo.Ma
 	}
 	maxOffset := 0.08 * effSize
 	for i := len(p.recentTexts) - 1; i >= 0; i-- {
-		prev := p.recentTexts[i]
+		prev := &p.recentTexts[i]
+		if math.Abs(first.Y-prev.first.Y) >= maxOffset || math.Abs(first.X-prev.first.X) >= maxOffset {
+			continue
+		}
 		if prev.text != plain {
 			continue
 		}

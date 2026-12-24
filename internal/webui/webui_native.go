@@ -300,7 +300,7 @@ func nativeReadOnly(name string) bool {
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 		"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInvoice", "ofdgoInvoices",
 		"ofdgoListHeaderFooter", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoMemoryStats", "ofdgoObjectDetail", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
-		"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageInteractions", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewBarcode", "ofdgoPreviewImage",
+		"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageInteractions", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewBarcode", "ofdgoPreviewImage",
 		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 		"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
@@ -371,7 +371,7 @@ func nativeConcurrentRead(name string, editing bool) bool {
 // 返回: bool 是否支持无排空并发查询
 func nativeConcurrentEditorQuery(name string) bool {
 	switch name {
-	case "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoImages",
+	case "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoImages",
 		"ofdgoCompositeObjects", "ofdgoActionList", "ofdgoListHeaderFooter", "ofdgoStructureObjects",
 		"ofdgoResourceTargets", "ofdgoEditorInfo", "ofdgoPackageDocuments", "ofdgoGetRichText",
 		"ofdgoRichTextFonts", "ofdgoReadAnnotation", "ofdgoDetectParagraph", "ofdgoDetectParagraphs",
@@ -386,7 +386,7 @@ func nativeConcurrentEditorQuery(name string) bool {
 // 返回: bool 是否使用细粒度编辑器锁
 func nativeEditorQueryUsesFineLock(name string) bool {
 	switch name {
-	case "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoImages", "ofdgoEditorFont", "ofdgoPackageDocuments":
+	case "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoImages", "ofdgoEditorFont", "ofdgoPackageDocuments":
 		return true
 	}
 	return false
@@ -397,7 +397,7 @@ func nativeEditorQueryUsesFineLock(name string) bool {
 // 返回: int 零基页码, bool 是否存在需同步页码
 func nativeEditorQueryPageIndex(name string, values []platformValue) (int, bool) {
 	switch name {
-	case "ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoCompositeObjects",
+	case "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoInspectImage", "ofdgoCompositeObjects",
 		"ofdgoStructureObjects", "ofdgoResourceTargets", "ofdgoReadAnnotation",
 		"ofdgoDetectParagraph", "ofdgoDetectParagraphs", "ofdgoTextSelection",
 		"ofdgoGetRichText", "ofdgoRichTextFonts", "ofdgoDistributionAxes":
@@ -495,208 +495,349 @@ func nativeWrapResult(data any, direct bool) map[string]any {
 // 入参: value 待转换值
 // 返回: any 直通或兼容原生值
 func nativeDirect(value any) any {
+	converted, _ := nativeDirectValue(value)
+	return converted
+}
+
+// nativeDirectValue 执行零反射优先的PureJSON直通转换并返回是否发生替换，消除map/slice写时拷贝前的反射比对
+// 入参: value 待转换值
+// 返回: any 转换后值, bool 是否发生替换
+func nativeDirectValue(value any) (any, bool) {
 	switch v := value.(type) {
 	case nil:
-		return nil
+		return nil, false
 	case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
-		return v
+		return value, false
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return 0.0
+			return 0.0, true
 		}
-		return v
+		return value, false
 	case float32:
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return float32(0)
+			return float32(0), true
 		}
-		return v
+		return value, false
 	case []byte, PureJSON, json.RawMessage:
-		return v
+		return value, false
 	case platformValue:
-		return nativeDirect(v.value)
+		out, _ := nativeDirectValue(v.value)
+		return out, true
 	case documentInfo:
-		return PureJSON{Value: normalizeDocumentInfoDirect(v)}
+		return PureJSON{Value: normalizeDocumentInfoDirect(v)}, true
 	case *documentInfo:
 		if v == nil {
-			return nil
+			return nil, true
 		}
-		return PureJSON{Value: normalizeDocumentInfoDirect(*v)}
+		return PureJSON{Value: normalizeDocumentInfoDirect(*v)}, true
 	case editorInfo:
-		return PureJSON{Value: normalizeEditorInfoDirect(v)}
+		return PureJSON{Value: normalizeEditorInfoDirect(v)}, true
 	case *editorInfo:
 		if v == nil {
-			return nil
+			return nil, true
 		}
-		return PureJSON{Value: normalizeEditorInfoDirect(*v)}
+		return PureJSON{Value: normalizeEditorInfoDirect(*v)}, true
+	case editorSelectionInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		if v.SelectedIDs == nil {
+			v.SelectedIDs = []string{}
+		}
+		return PureJSON{Value: v}, true
+	case *editorSelectionInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		if copied.SelectedIDs == nil {
+			copied.SelectedIDs = []string{}
+		}
+		return PureJSON{Value: copied}, true
+	case editorPageInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		return PureJSON{Value: v}, true
+	case *editorPageInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		return PureJSON{Value: copied}, true
+	case editorBatchOpsInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		if v.DirtyObjectIDs == nil {
+			v.DirtyObjectIDs = []string{}
+		}
+		if len(v.Objects) == 0 {
+			return PureJSON{Value: v}, true
+		}
+		objs, _ := nativeDirectValue(v.Objects)
+		if slice, ok := objs.([]any); ok {
+			v.Objects = slice
+		}
+		return PureJSON{Value: v}, true
+	case *editorBatchOpsInfo:
+		if v == nil {
+			return nil, true
+		}
+		out, _ := nativeDirectValue(*v)
+		return out, true
+	case editorReplaceInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		return PureJSON{Value: v}, true
+	case *editorReplaceInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		return PureJSON{Value: copied}, true
+	case editorRedactInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		return PureJSON{Value: v}, true
+	case *editorRedactInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		return PureJSON{Value: copied}, true
+	case editorOutlineInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		if v.OutlinePath == nil {
+			v.OutlinePath = []int{}
+		}
+		return PureJSON{Value: v}, true
+	case *editorOutlineInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		if copied.OutlinePath == nil {
+			copied.OutlinePath = []int{}
+		}
+		return PureJSON{Value: copied}, true
+	case headerFooterActionInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		if v.Rules == nil {
+			v.Rules = []ofdgo.HeaderFooterRule{}
+		}
+		return PureJSON{Value: v}, true
+	case *headerFooterActionInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		if copied.Rules == nil {
+			copied.Rules = []ofdgo.HeaderFooterRule{}
+		}
+		return PureJSON{Value: copied}, true
+	case flowContentActionInfo:
+		v.editorInfo = normalizeEditorInfoDirect(v.editorInfo)
+		if v.Flow.ObjectIDs == nil {
+			v.Flow.ObjectIDs = []string{}
+		}
+		return PureJSON{Value: v}, true
+	case *flowContentActionInfo:
+		if v == nil {
+			return nil, true
+		}
+		copied := *v
+		copied.editorInfo = normalizeEditorInfoDirect(copied.editorInfo)
+		if copied.Flow.ObjectIDs == nil {
+			copied.Flow.ObjectIDs = []string{}
+		}
+		return PureJSON{Value: copied}, true
 	case documentDetails:
-		return PureJSON{Value: normalizeDocumentDetailsDirect(v)}
+		return PureJSON{Value: normalizeDocumentDetailsDirect(v)}, true
 	case *documentDetails:
 		if v == nil {
-			return nil
+			return nil, true
 		}
-		return PureJSON{Value: normalizeDocumentDetailsDirect(*v)}
+		return PureJSON{Value: normalizeDocumentDetailsDirect(*v)}, true
+	case memoryStats:
+		return PureJSON{Value: v}, true
+	case *memoryStats:
+		if v == nil {
+			return nil, true
+		}
+		return PureJSON{Value: *v}, true
+	case pageSearchMatch:
+		return PureJSON{Value: v}, true
+	case []pageSearchMatch:
+		if v == nil {
+			return PureJSON{Value: []pageSearchMatch{}}, true
+		}
+		return PureJSON{Value: v}, true
+	case ofdgo.TextMatch:
+		return PureJSON{Value: v}, true
+	case []ofdgo.TextMatch:
+		if v == nil {
+			return PureJSON{Value: []ofdgo.TextMatch{}}, true
+		}
+		return PureJSON{Value: v}, true
+	case ofdgo.OutputFormat:
+		return PureJSON{Value: v}, true
+	case []ofdgo.OutputFormat:
+		if v == nil {
+			return PureJSON{Value: []ofdgo.OutputFormat{}}, true
+		}
+		return PureJSON{Value: v}, true
+	case ofdgo.BackendInfo:
+		return PureJSON{Value: v}, true
+	case map[string]ofdgo.BackendInfo:
+		if v == nil {
+			return nil, true
+		}
+		return PureJSON{Value: v}, true
+	case ofdgo.FontInfo:
+		return PureJSON{Value: v}, true
 	case []ofdgo.FontInfo:
 		if v == nil {
-			return PureJSON{Value: []ofdgo.FontInfo{}}
+			return PureJSON{Value: []ofdgo.FontInfo{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []ofdgo.OutlineInfo:
 		if v == nil {
-			return PureJSON{Value: []ofdgo.OutlineInfo{}}
+			return PureJSON{Value: []ofdgo.OutlineInfo{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []ofdgo.Structure:
 		if v == nil {
-			return PureJSON{Value: []ofdgo.Structure{}}
+			return PureJSON{Value: []ofdgo.Structure{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []ofdgo.AnnotationInfo:
 		if v == nil {
-			return PureJSON{Value: []ofdgo.AnnotationInfo{}}
+			return PureJSON{Value: []ofdgo.AnnotationInfo{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
+	case pageInfo:
+		return PureJSON{Value: v}, true
 	case []pageInfo:
 		if v == nil {
-			return PureJSON{Value: []pageInfo{}}
+			return PureJSON{Value: []pageInfo{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
+	case annotationPreview:
+		return PureJSON{Value: v}, true
 	case []annotationPreview:
 		if v == nil {
-			return PureJSON{Value: []annotationPreview{}}
+			return PureJSON{Value: []annotationPreview{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
+	case versionEntry:
+		return PureJSON{Value: v}, true
 	case []versionEntry:
 		if v == nil {
-			return PureJSON{Value: []versionEntry{}}
+			return PureJSON{Value: []versionEntry{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
+	case documentEntry:
+		return PureJSON{Value: v}, true
 	case []documentEntry:
 		if v == nil {
-			return PureJSON{Value: []documentEntry{}}
+			return PureJSON{Value: []documentEntry{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
+	case attachmentInfo:
+		return PureJSON{Value: v}, true
 	case []attachmentInfo:
 		if v == nil {
-			return PureJSON{Value: []attachmentInfo{}}
+			return PureJSON{Value: []attachmentInfo{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
+	case signatureInfo:
+		return PureJSON{Value: v}, true
 	case []signatureInfo:
 		if v == nil {
-			return PureJSON{Value: []signatureInfo{}}
+			return PureJSON{Value: []signatureInfo{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []int:
 		if v == nil {
-			return PureJSON{Value: []int{}}
+			return PureJSON{Value: []int{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []string:
 		if v == nil {
-			return PureJSON{Value: []string{}}
+			return PureJSON{Value: []string{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []float64:
 		if v == nil {
-			return PureJSON{Value: []float64{}}
+			return PureJSON{Value: []float64{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case []bool:
 		if v == nil {
-			return PureJSON{Value: []bool{}}
+			return PureJSON{Value: []bool{}}, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case map[string]bool:
 		if v == nil {
-			return nil
+			return nil, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case map[string]string:
 		if v == nil {
-			return nil
+			return nil, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case map[string]int:
 		if v == nil {
-			return nil
+			return nil, true
 		}
-		return PureJSON{Value: v}
+		return PureJSON{Value: v}, true
 	case map[string]any:
 		var out map[string]any
 		for k, item := range v {
-			converted := nativeDirect(item)
-			if out == nil && !sameNativeDirect(item, converted) {
-				out = make(map[string]any, len(v))
-				for ck, cv := range v {
-					out[ck] = cv
+			converted, changed := nativeDirectValue(item)
+			if changed {
+				if out == nil {
+					out = make(map[string]any, len(v))
+					for ck, cv := range v {
+						out[ck] = cv
+					}
 				}
-			}
-			if out != nil {
 				out[k] = converted
 			}
 		}
 		if out != nil {
-			return out
+			return out, true
 		}
-		return v
+		return v, false
 	case []any:
 		var out []any
 		for i, item := range v {
-			converted := nativeDirect(item)
-			if out == nil && !sameNativeDirect(item, converted) {
-				out = make([]any, len(v))
-				copy(out, v)
-			}
-			if out != nil {
+			converted, changed := nativeDirectValue(item)
+			if changed {
+				if out == nil {
+					out = make([]any, len(v))
+					copy(out, v)
+				}
 				out[i] = converted
 			}
 		}
 		if out != nil {
-			return out
+			return out, true
 		}
-		return v
+		return v, false
 	}
 	rv := reflect.ValueOf(value)
 	rt := rv.Type()
 	if isPureJSONType(rt) {
 		if rv.Kind() == reflect.Pointer && rv.IsNil() {
-			return nil
+			return nil, true
 		}
 		if rv.Kind() == reflect.Slice && rv.IsNil() {
-			return PureJSON{Value: []any{}}
+			return PureJSON{Value: []any{}}, true
 		}
-		return PureJSON{Value: value}
+		return PureJSON{Value: value}, true
 	}
-	return nativePlain(value)
-}
-
-// sameNativeDirect 判断direct转换前后是否为同一无需替换的值，避免触发写时拷贝
-// 入参: before 转换前值, after 转换后值
-// 返回: bool 是否无需写回
-func sameNativeDirect(before, after any) bool {
-	if before == nil && after == nil {
-		return true
-	}
-	if before == nil || after == nil {
-		return false
-	}
-	t1, t2 := reflect.TypeOf(before), reflect.TypeOf(after)
-	if t1 != t2 {
-		return false
-	}
-	switch t1.Kind() {
-	case reflect.Map, reflect.Slice:
-		return reflect.ValueOf(before).Pointer() == reflect.ValueOf(after).Pointer()
-	case reflect.Float64:
-		b, a := before.(float64), after.(float64)
-		return !math.IsNaN(b) && b == a
-	case reflect.Float32:
-		b, a := before.(float32), after.(float32)
-		return !math.IsNaN(float64(b)) && b == a
-	}
-	if t1.Comparable() {
-		return before == after
-	}
-	return false
+	return nativePlain(value), true
 }
 
 // isPureJSONType 按类型缓存判定强类型结构是否完全不含[]byte、platformValue与任意接口字段
@@ -893,6 +1034,60 @@ func nativePlain(value any) any {
 			result[i] = item
 		}
 		return result
+	case map[string]string:
+		if v == nil {
+			return nil
+		}
+		result := make(map[string]any, len(v))
+		for k, item := range v {
+			result[k] = item
+		}
+		return result
+	case map[string]int:
+		if v == nil {
+			return nil
+		}
+		result := make(map[string]any, len(v))
+		for k, item := range v {
+			result[k] = item
+		}
+		return result
+	case map[string]bool:
+		if v == nil {
+			return nil
+		}
+		result := make(map[string]any, len(v))
+		for k, item := range v {
+			result[k] = item
+		}
+		return result
+	case memoryStats:
+		return map[string]any{"heapInuse": v.HeapInuse, "heapAlloc": v.HeapAlloc, "heapSys": v.HeapSys, "sys": v.Sys}
+	case pageInfo:
+		item := map[string]any{"index": v.Index, "id": v.ID, "width": sanitizeFloat64(v.Width), "height": sanitizeFloat64(v.Height)}
+		if v.HasOpenAction {
+			item["hasOpenAction"] = true
+		}
+		return item
+	case []pageInfo:
+		result := make([]any, len(v))
+		for i, item := range v {
+			m := map[string]any{"index": item.Index, "id": item.ID, "width": sanitizeFloat64(item.Width), "height": sanitizeFloat64(item.Height)}
+			if item.HasOpenAction {
+				m["hasOpenAction"] = true
+			}
+			result[i] = m
+		}
+		return result
+	case []ofdgo.OutputFormat:
+		result := make([]any, len(v))
+		for i, item := range v {
+			result[i] = map[string]any{
+				"value": item.Value, "label": item.Label, "extension": item.Extension,
+				"mime": item.MIME, "paged": item.Paged, "raster": item.Raster,
+			}
+		}
+		return result
 	}
 	v := reflect.ValueOf(value)
 	if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
@@ -967,6 +1162,16 @@ func nativePlain(value any) any {
 		}
 	}
 	return value
+}
+
+// sanitizeFloat64 将非有限float64规整为零
+// 入参: v 原始浮点值
+// 返回: float64 有限浮点值
+func sanitizeFloat64(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
 
 // fillNativeStructFallback 按先匿名嵌入后外层显式字段的顺序还原结构体字节与规整浮点字段
@@ -1287,6 +1492,17 @@ func platformParseJSON(data []byte) map[string]any {
 		panic(err)
 	}
 	return v
+}
+
+// platformValueFromJSON 将JSON文本反序列化并包装为Native端platformValue供统一批处理引擎消费
+// 入参: raw JSON文本
+// 返回: platformValue 包装后的参数值, error 解析错误
+func platformValueFromJSON(raw string) (platformValue, error) {
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return platformNull(), err
+	}
+	return platformValueOf(v), nil
 }
 
 // bytesToJS 保留原生二进制数据
@@ -3191,7 +3407,7 @@ func (e *NativeEngine) switchRenderBackend(ctx context.Context, backend string) 
 	if e.currentSession == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
-	if !reflect.DeepEqual(e.currentSession.Renderer.Backends(), backends) {
+	if !sameRenderBackends(e.currentSession.Renderer.Backends(), backends) {
 		e.clearRenderIdle()
 		ofdgo.WithRenderBackends(backends)(e.currentSession.Renderer)
 		e.currentSession.bumpRenderEpoch()
@@ -3527,7 +3743,7 @@ func (e *NativeEngine) runConcurrentRenderDirect(ctx context.Context, args []any
 	if err := ctx.Err(); err != nil {
 		return directRenderFailure(err)
 	}
-	retain = reflect.DeepEqual(worker.Renderer.Backends(), baseBackends)
+	retain = sameRenderBackends(worker.Renderer.Backends(), baseBackends)
 	return typed
 }
 
@@ -3575,12 +3791,24 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		"fonts":       fonts,
 		"images":      images,
 	}
+	if typed.BitmapMode {
+		page["bitmapMode"] = true
+		page["bitmapMime"] = typed.BitmapMIME
+		page["bitmapWidth"] = typed.BitmapWidth
+		page["bitmapHeight"] = typed.BitmapHeight
+		page["bitmapLength"] = len(typed.BitmapBytes)
+		page["bitmapBytes"] = typed.BitmapBytes
+	}
 	if direct {
-		page["svg"] = typed.SVGBytes
+		if !typed.BitmapMode {
+			page["svg"] = typed.SVGBytes
+		}
 		page["text"] = typed.TextJSON
 		page["annotations"] = typed.AnnotationsJSON
 	} else {
-		page["svg"] = string(typed.SVGBytes)
+		if !typed.BitmapMode {
+			page["svg"] = string(typed.SVGBytes)
+		}
 		page["text"] = string(typed.TextJSON)
 		page["annotations"] = string(typed.AnnotationsJSON)
 	}
@@ -3748,7 +3976,7 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 			return true, nativeFailure(err)
 		}
 	}
-	allowReadOnly := name == "ofdgoPageObjects" || name == "ofdgoInspectImage" || name == "ofdgoImages"
+	allowReadOnly := name == "ofdgoPageObjects" || name == "ofdgoListPageObjects" || name == "ofdgoInspectImage" || name == "ofdgoImages"
 	var current, reused *session
 	var editor *ofdgo.Editor
 	var syncGen uint64
@@ -3770,7 +3998,7 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 			return true, nativeFailure(fmt.Errorf("ofd document is not opened"))
 		}
 		if e.source != nil {
-			if name != "ofdgoPageObjects" && !(name == "ofdgoInspectImage" && hasPageIndex) {
+			if name != "ofdgoPageObjects" && name != "ofdgoListPageObjects" && !(name == "ofdgoInspectImage" && hasPageIndex) {
 				e.stateMu.RUnlock()
 				return false, nil
 			}
@@ -4719,7 +4947,7 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.ctx = nil
 		worker.ofdProtectedRead = false
 		worker.ofdProtected = false
-		keepWorker := retain && reflect.DeepEqual(worker.Renderer.Backends(), baseBackends)
+		keepWorker := retain && sameRenderBackends(worker.Renderer.Backends(), baseBackends)
 		e.mergeWorkerSVGFonts(current, worker, keepWorker)
 		e.renderMu.Lock()
 		discard := e.returnIdleWorkerLocked(current, worker, keepWorker)

@@ -20,7 +20,7 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"reflect"
+	"unsafe"
 
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -47,6 +47,12 @@ type pdfPatternCellKey struct {
 type pdfPatternCell struct {
 	pattern *Pattern
 	origin  pdfObjectOrigin
+}
+
+// pdfPatternBudgetCost 强类型有界累加单个OFD结构体的估算字节成本
+type pdfPatternBudgetCost struct {
+	budget int
+	cost   int
 }
 
 // pdfPatternOverPixel 使用标准预乘源覆盖混合单个像素
@@ -104,45 +110,461 @@ func pdfPatternInstanceRange(columns, rows float64, bounds []Box, width, height,
 	return int(left), int(right), int(top), int(bottom)
 }
 
-// pdfPatternCellCost 有界估算公开数据的快照成本，不扫描共享的私有排版来源
-// 入参: value 对象值, budget 剩余预算, depth 嵌套深度
-// 返回: int 字节成本，超预算时返回预算加一
-func pdfPatternCellCost(value reflect.Value, budget, depth int) int {
-	if depth > 128 || budget < 0 {
-		return budget + 1
+// addBytes 累加固定字节数并在超出预算时返回false
+// 入参: n 增量字节数
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addBytes(n int) bool {
+	if n > b.budget-b.cost {
+		b.cost = b.budget + 1
+		return false
 	}
-	cost := int(value.Type().Size())
-	if cost > budget {
-		return budget + 1
+	b.cost += n
+	return true
+}
+
+// addString 累加字符串数据长度
+// 入参: s 字符串
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addString(s string) bool {
+	return b.addBytes(len(s))
+}
+
+// addShdColor 累加渐变颜色指针与字符串成本
+// 入参: c 渐变颜色
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addShdColor(c ShdColor) bool {
+	if !b.addString(c.Value) || !b.addString(c.ColorSpace) {
+		return false
 	}
-	switch value.Kind() {
-	case reflect.String:
-		if value.Len() > budget-cost {
-			return budget + 1
+	if c.Index != nil && !b.addBytes(int(unsafe.Sizeof(*c.Index))) {
+		return false
+	}
+	if c.Alpha != nil && !b.addBytes(int(unsafe.Sizeof(*c.Alpha))) {
+		return false
+	}
+	return true
+}
+
+// addFillColor 递归累加填充颜色、渐变及嵌套图案的字节成本
+// 入参: fc 填充颜色指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addFillColor(fc *FillColor, depth int) bool {
+	if fc == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*fc))) || !b.addString(fc.Value) || !b.addString(fc.ColorSpace) {
+		return false
+	}
+	if fc.Index != nil && !b.addBytes(int(unsafe.Sizeof(*fc.Index))) {
+		return false
+	}
+	if fc.Alpha != nil && !b.addBytes(int(unsafe.Sizeof(*fc.Alpha))) {
+		return false
+	}
+	if fc.Pattern != nil && !b.addPattern(fc.Pattern, depth+1) {
+		return false
+	}
+	if shd := fc.AxialShd; shd != nil {
+		if !b.addBytes(int(unsafe.Sizeof(*shd))) || !b.addString(shd.MapType) || !b.addString(shd.Extend) || !b.addString(shd.StartPoint) || !b.addString(shd.EndPoint) {
+			return false
 		}
-		cost += value.Len()
-	case reflect.Pointer:
-		if !value.IsNil() {
-			cost += pdfPatternCellCost(value.Elem(), budget-cost, depth+1)
-		}
-	case reflect.Slice, reflect.Array:
-		for i := range value.Len() {
-			cost += pdfPatternCellCost(value.Index(i), budget-cost, depth+1)
-			if cost > budget {
-				return budget + 1
+		for i := range shd.Segment {
+			if !b.addBytes(int(unsafe.Sizeof(shd.Segment[i]))) || !b.addShdColor(shd.Segment[i].Color) {
+				return false
 			}
 		}
-	case reflect.Struct:
-		for i := range value.NumField() {
-			if value.Type().Field(i).IsExported() {
-				cost += pdfPatternCellCost(value.Field(i), budget-cost, depth+1)
-				if cost > budget {
-					return budget + 1
+	}
+	if shd := fc.RadialShd; shd != nil {
+		if !b.addBytes(int(unsafe.Sizeof(*shd))) || !b.addString(shd.MapType) || !b.addString(shd.Extend) || !b.addString(shd.StartPoint) || !b.addString(shd.EndPoint) {
+			return false
+		}
+		for i := range shd.Segment {
+			if !b.addBytes(int(unsafe.Sizeof(shd.Segment[i]))) || !b.addShdColor(shd.Segment[i].Color) {
+				return false
+			}
+		}
+	}
+	if shd := fc.GouraudShd; shd != nil {
+		if !b.addBytes(int(unsafe.Sizeof(*shd))) {
+			return false
+		}
+		for i := range shd.Point {
+			if !b.addBytes(int(unsafe.Sizeof(shd.Point[i]))) || !b.addShdColor(shd.Point[i].Color) {
+				return false
+			}
+		}
+		if shd.BackColor != nil && (!b.addBytes(int(unsafe.Sizeof(*shd.BackColor))) || !b.addShdColor(*shd.BackColor)) {
+			return false
+		}
+	}
+	if shd := fc.LaGouraudShd; shd != nil {
+		if !b.addBytes(int(unsafe.Sizeof(*shd))) {
+			return false
+		}
+		for i := range shd.Point {
+			if !b.addBytes(int(unsafe.Sizeof(shd.Point[i]))) || !b.addShdColor(shd.Point[i].Color) {
+				return false
+			}
+		}
+		if shd.BackColor != nil && (!b.addBytes(int(unsafe.Sizeof(*shd.BackColor))) || !b.addShdColor(*shd.BackColor)) {
+			return false
+		}
+	}
+	return true
+}
+
+// addActions 累加对象动作切片字节成本
+// 入参: actions 动作切片
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addActions(actions []Action) bool {
+	for i := range actions {
+		a := &actions[i]
+		if !b.addBytes(int(unsafe.Sizeof(*a))) || !b.addString(a.Event) {
+			return false
+		}
+		if a.Region != nil {
+			if !b.addBytes(int(unsafe.Sizeof(*a.Region))) {
+				return false
+			}
+			for j := range a.Region.Area {
+				ar := &a.Region.Area[j]
+				if !b.addBytes(int(unsafe.Sizeof(*ar))) || !b.addString(ar.Start) {
+					return false
+				}
+				for k := range ar.Command {
+					cmd := &ar.Command[k]
+					if !b.addBytes(int(unsafe.Sizeof(*cmd))) || !b.addString(cmd.Type) || !b.addString(cmd.Point1) || !b.addString(cmd.Point2) || !b.addString(cmd.Point3) || !b.addString(cmd.EllipseSize) || !b.addString(cmd.RotationAngle) {
+						return false
+					}
+				}
+			}
+		}
+		if a.Goto != nil {
+			if !b.addBytes(int(unsafe.Sizeof(*a.Goto))) {
+				return false
+			}
+			if a.Goto.Dest != nil {
+				d := a.Goto.Dest
+				if !b.addBytes(int(unsafe.Sizeof(*d))) || !b.addString(d.Type) || !b.addString(d.PageID) {
+					return false
+				}
+				for _, fp := range []*float64{d.Left, d.Right, d.Top, d.Bottom, d.Zoom} {
+					if fp != nil && !b.addBytes(int(unsafe.Sizeof(*fp))) {
+						return false
+					}
+				}
+			}
+			if a.Goto.Bookmark != nil && (!b.addBytes(int(unsafe.Sizeof(*a.Goto.Bookmark))) || !b.addString(a.Goto.Bookmark.Name)) {
+				return false
+			}
+		}
+		if a.URI != nil && (!b.addBytes(int(unsafe.Sizeof(*a.URI))) || !b.addString(a.URI.URI) || !b.addString(a.URI.Base) || !b.addString(a.URI.Target)) {
+			return false
+		}
+		if a.GotoA != nil {
+			if !b.addBytes(int(unsafe.Sizeof(*a.GotoA))) || !b.addString(a.GotoA.AttachID) {
+				return false
+			}
+			if a.GotoA.NewWindow != nil && !b.addBytes(int(unsafe.Sizeof(*a.GotoA.NewWindow))) {
+				return false
+			}
+		}
+		if a.Sound != nil {
+			if !b.addBytes(int(unsafe.Sizeof(*a.Sound))) || !b.addString(a.Sound.ResourceID) {
+				return false
+			}
+			if a.Sound.Volume != nil && !b.addBytes(int(unsafe.Sizeof(*a.Sound.Volume))) {
+				return false
+			}
+		}
+		if a.Movie != nil && (!b.addBytes(int(unsafe.Sizeof(*a.Movie))) || !b.addString(a.Movie.ResourceID) || !b.addString(a.Movie.Operator)) {
+			return false
+		}
+	}
+	return true
+}
+
+// addClips 递归累加对象裁剪区字节成本
+// 入参: clips 裁剪集合, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addClips(clips *Clips, depth int) bool {
+	if clips == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*clips))) {
+		return false
+	}
+	if clips.TransFlag != nil && !b.addBytes(int(unsafe.Sizeof(*clips.TransFlag))) {
+		return false
+	}
+	for i := range clips.Clip {
+		cl := &clips.Clip[i]
+		if !b.addBytes(int(unsafe.Sizeof(*cl))) {
+			return false
+		}
+		for j := range cl.Area {
+			ar := &cl.Area[j]
+			if !b.addBytes(int(unsafe.Sizeof(*ar))) || !b.addString(ar.DrawParam) || !b.addString(ar.CTM) {
+				return false
+			}
+			for k := range ar.Path {
+				if !b.addPathObject(&ar.Path[k], depth+1) {
+					return false
+				}
+			}
+			for k := range ar.Text {
+				if !b.addTextObject(&ar.Text[k], depth+1) {
+					return false
 				}
 			}
 		}
 	}
-	return cost
+	return true
+}
+
+// addPathObject 累加路径对象字节成本
+// 入参: obj 路径对象指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addPathObject(obj *PathObject, depth int) bool {
+	if obj == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*obj))) {
+		return false
+	}
+	if !b.addString(obj.ID) || !b.addString(obj.Name) || !b.addString(obj.Boundary) || !b.addString(obj.DrawParam) || !b.addString(obj.Join) || !b.addString(obj.Cap) || !b.addString(obj.DashPattern) || !b.addString(obj.CTM) || !b.addString(obj.Rule) || !b.addString(obj.AbbreviatedData) {
+		return false
+	}
+	if obj.DashOffset != nil && !b.addBytes(int(unsafe.Sizeof(*obj.DashOffset))) {
+		return false
+	}
+	if obj.Alpha != nil && !b.addBytes(int(unsafe.Sizeof(*obj.Alpha))) {
+		return false
+	}
+	for _, bp := range []*bool{obj.Visible, obj.Stroke, obj.Fill} {
+		if bp != nil && !b.addBytes(int(unsafe.Sizeof(*bp))) {
+			return false
+		}
+	}
+	if !b.addFillColor((*FillColor)(obj.StrokeColor), depth+1) || !b.addFillColor(obj.FillColor, depth+1) || !b.addClips(obj.Clips, depth+1) || !b.addActions(obj.Actions) {
+		return false
+	}
+	return true
+}
+
+// addTextObject 累加文本对象字节成本
+// 入参: obj 文本对象指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addTextObject(obj *TextObject, depth int) bool {
+	if obj == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*obj))) {
+		return false
+	}
+	if !b.addString(obj.ID) || !b.addString(obj.Name) || !b.addString(obj.Boundary) || !b.addString(obj.DrawParam) || !b.addString(obj.Cap) || !b.addString(obj.DashPattern) || !b.addString(obj.Join) || !b.addString(obj.Font) || !b.addString(obj.CTM) {
+		return false
+	}
+	if obj.DashOffset != nil && !b.addBytes(int(unsafe.Sizeof(*obj.DashOffset))) {
+		return false
+	}
+	if obj.Alpha != nil && !b.addBytes(int(unsafe.Sizeof(*obj.Alpha))) {
+		return false
+	}
+	for _, bp := range []*bool{obj.Visible, obj.Fill, obj.Stroke} {
+		if bp != nil && !b.addBytes(int(unsafe.Sizeof(*bp))) {
+			return false
+		}
+	}
+	if !b.addFillColor((*FillColor)(obj.StrokeColor), depth+1) || !b.addFillColor(obj.FillColor, depth+1) {
+		return false
+	}
+	for i := range obj.CGTransform {
+		cg := &obj.CGTransform[i]
+		if !b.addBytes(int(unsafe.Sizeof(*cg))) || !b.addString(cg.Glyphs) {
+			return false
+		}
+	}
+	for i := range obj.TextCode {
+		tc := &obj.TextCode[i]
+		if !b.addBytes(int(unsafe.Sizeof(*tc))) || !b.addString(tc.X) || !b.addString(tc.Y) || !b.addString(tc.DeltaX) || !b.addString(tc.DeltaY) || !b.addString(tc.Index) || !b.addString(tc.Value) {
+			return false
+		}
+	}
+	return b.addClips(obj.Clips, depth+1) && b.addActions(obj.Actions)
+}
+
+// addImageObject 累加图像对象字节成本
+// 入参: obj 图像对象指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addImageObject(obj *ImageObject, depth int) bool {
+	if obj == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*obj))) {
+		return false
+	}
+	if !b.addString(obj.ID) || !b.addString(obj.Name) || !b.addString(obj.Boundary) || !b.addString(obj.DrawParam) || !b.addString(obj.Cap) || !b.addString(obj.Join) || !b.addString(obj.DashPattern) || !b.addString(obj.ResourceID) || !b.addString(obj.Substitution) || !b.addString(obj.ImageMask) || !b.addString(obj.CTM) {
+		return false
+	}
+	if obj.DashOffset != nil && !b.addBytes(int(unsafe.Sizeof(*obj.DashOffset))) {
+		return false
+	}
+	if obj.Alpha != nil && !b.addBytes(int(unsafe.Sizeof(*obj.Alpha))) {
+		return false
+	}
+	if obj.Visible != nil && !b.addBytes(int(unsafe.Sizeof(*obj.Visible))) {
+		return false
+	}
+	if obj.Border != nil {
+		br := obj.Border
+		if !b.addBytes(int(unsafe.Sizeof(*br))) || !b.addString(br.DashPattern) {
+			return false
+		}
+		if br.LineWidth != nil && !b.addBytes(int(unsafe.Sizeof(*br.LineWidth))) {
+			return false
+		}
+		if !b.addFillColor((*FillColor)(br.BorderColor), depth+1) {
+			return false
+		}
+	}
+	return b.addClips(obj.Clips, depth+1) && b.addActions(obj.Actions)
+}
+
+// addCompositeObject 累加复合图元对象字节成本
+// 入参: obj 复合对象指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addCompositeObject(obj *CompositeObject, depth int) bool {
+	if obj == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*obj))) {
+		return false
+	}
+	if !b.addString(obj.ID) || !b.addString(obj.Name) || !b.addString(obj.Boundary) || !b.addString(obj.CTM) || !b.addString(obj.ResourceID) || !b.addString(obj.DrawParam) || !b.addString(obj.Cap) || !b.addString(obj.Join) || !b.addString(obj.DashPattern) {
+		return false
+	}
+	if obj.DashOffset != nil && !b.addBytes(int(unsafe.Sizeof(*obj.DashOffset))) {
+		return false
+	}
+	if obj.Alpha != nil && !b.addBytes(int(unsafe.Sizeof(*obj.Alpha))) {
+		return false
+	}
+	if obj.Visible != nil && !b.addBytes(int(unsafe.Sizeof(*obj.Visible))) {
+		return false
+	}
+	return b.addClips(obj.Clips, depth+1) && b.addActions(obj.Actions)
+}
+
+// addGraphicObject 累加单个图形对象字节成本
+// 入参: obj 图形对象指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addGraphicObject(obj *GraphicObject, depth int) bool {
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*obj))) || !b.addString(obj.Type) {
+		return false
+	}
+	return b.addTextObject(obj.TextObject, depth+1) &&
+		b.addPathObject(obj.PathObject, depth+1) &&
+		b.addImageObject(obj.ImageObject, depth+1) &&
+		b.addCompositeObject(obj.CompositeObject, depth+1)
+}
+
+// addPageBlock 递归累加页块对象字节成本
+// 入参: blk 页块指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addPageBlock(blk *PageBlock, depth int) bool {
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*blk))) || !b.addString(blk.ID) {
+		return false
+	}
+	for i := range blk.Objects {
+		if !b.addGraphicObject(&blk.Objects[i], depth+1) {
+			return false
+		}
+	}
+	for i := range blk.TextObject {
+		if !b.addTextObject(&blk.TextObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range blk.PathObject {
+		if !b.addPathObject(&blk.PathObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range blk.ImageObject {
+		if !b.addImageObject(&blk.ImageObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range blk.CompositeObject {
+		if !b.addCompositeObject(&blk.CompositeObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range blk.PageBlock {
+		if !b.addPageBlock(&blk.PageBlock[i], depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+// addPattern 累加图案及单元内容字节成本
+// 入参: pat 图案指针, depth 嵌套深度
+// 返回: bool 是否仍在预算内
+func (b *pdfPatternBudgetCost) addPattern(pat *Pattern, depth int) bool {
+	if pat == nil {
+		return true
+	}
+	if depth > 128 || !b.addBytes(int(unsafe.Sizeof(*pat))) || !b.addString(pat.ReflectMethod) || !b.addString(pat.RelativeTo) || !b.addString(pat.CTM) || !b.addString(pat.CellContent.Thumbnail) {
+		return false
+	}
+	cc := &pat.CellContent
+	for i := range cc.Objects {
+		if !b.addGraphicObject(&cc.Objects[i], depth+1) {
+			return false
+		}
+	}
+	for i := range cc.TextObject {
+		if !b.addTextObject(&cc.TextObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range cc.PathObject {
+		if !b.addPathObject(&cc.PathObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range cc.ImageObject {
+		if !b.addImageObject(&cc.ImageObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range cc.CompositeObject {
+		if !b.addCompositeObject(&cc.CompositeObject[i], depth+1) {
+			return false
+		}
+	}
+	for i := range cc.PageBlock {
+		if !b.addPageBlock(&cc.PageBlock[i], depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfPatternCost 零反射有界估算图案公开数据的快照字节成本
+// 入参: pattern 图案指针, budget 剩余预算
+// 返回: int 字节成本，超预算时返回预算加一
+func pdfPatternCost(pattern *Pattern, budget int) int {
+	if budget < 0 {
+		return budget + 1
+	}
+	acc := pdfPatternBudgetCost{budget: budget}
+	if !acc.addBytes(int(unsafe.Sizeof(pattern))) || !acc.addPattern(pattern, 0) {
+		return budget + 1
+	}
+	return acc.cost
 }
 
 // pdfPatternRectangleBounds 识别无文字裁剪的单个轴对齐矩形，不把边界框当作路径覆盖范围
@@ -294,8 +716,8 @@ func (p *pdfImporter) tilingPattern(source *pdfgo.TilingPattern, base pdfgo.Pain
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
 	}
-	cost := pdfPatternCellCost(reflect.ValueOf(pattern), p.patternCells.limit, 0)
-	cost += int(reflect.TypeFor[pdfPatternCell]().Size()) + len(p.patternOrigins[pattern].related)*int(reflect.TypeFor[*pdfgo.ContentSequence]().Size())
+	cost := pdfPatternCost(pattern, p.patternCells.limit)
+	cost += int(unsafe.Sizeof(pdfPatternCell{})) + len(p.patternOrigins[pattern].related)*int(unsafe.Sizeof((*pdfgo.ContentSequence)(nil)))
 	if !p.ephemeral && cost <= p.patternCells.limit {
 		p.patternCells.put(key, pdfPatternCell{pattern: cloneEditorData(pattern), origin: p.patternOrigins[pattern]}, cost)
 	}
@@ -476,20 +898,21 @@ func (p *pdfImporter) foldDensePattern(source *pdfgo.TilingPattern, cell pdfImpo
 		folded = cropped
 	}
 	stats := pdfInspectImage(folded)
-	var encoded bytes.Buffer
-	if err := encodePDFPNGInspectContext(p.ctx, &encoded, folded, stats, max(1, p.imageWorkers), p.pngCompressionLevel(), p.fastPreview); err != nil {
+	encoded := acquirePDFEncodeBuf()
+	defer releasePDFEncodeBuf(encoded)
+	if err := encodePDFPNGInspectContext(p.ctx, encoded, folded, stats, max(1, p.imageWorkers), p.pngCompressionLevel(), p.fastPreview); err != nil {
 		return false, err
 	}
+	raw := bytes.Clone(encoded.Bytes())
 	var id string
 	if !stats.binary {
-		raw := encoded.Bytes()
 		checksum := sha256.Sum256(raw)
 		id, err = p.editor.addOwnedPreparedImageContext(p.ctx, raw, folded.Bounds().Size(), "png", checksum)
 		if err == nil && p.workerImageChecksums != nil {
 			p.workerImageChecksums[id] = checksum
 		}
 	} else {
-		id, err = p.editor.addDecodedImageContext(p.ctx, encoded.Bytes(), folded)
+		id, err = p.editor.addDecodedImageContext(p.ctx, raw, folded)
 	}
 	if err != nil {
 		return false, err
@@ -599,6 +1022,7 @@ func (p *pdfImporter) buildTilingPattern(source *pdfgo.TilingPattern, base pdfgo
 		p.patternOrigins = make(map[*Pattern]pdfObjectOrigin)
 	}
 	cell := *p
+	cell.compositeNodes = nil
 	defer p.mergeReferences(&cell)
 	cell.matrix = pdfgo.Matrix{unit, 0, 0, -unit, -box.XMin * unit, box.YMax * unit}
 	cell.patternOffset = pdfgo.Point{}

@@ -48,24 +48,44 @@ func (s *CompositeBuffers[T]) Acquire(count int) []T {
 		}
 	}
 	if selected < 0 {
-		return make([]T, count)
+		allocCap := count
+		maxCap := CompositeTileSize * CompositeTileSize
+		if count > 0 && count <= maxCap {
+			allocCap = 1024
+			for allocCap < count {
+				allocCap <<= 1
+			}
+			if allocCap > maxCap {
+				allocCap = maxCap
+			}
+		}
+		return make([]T, count, allocCap)
 	}
 	buffer := s[selected]
 	s[selected] = nil
 	return buffer[:count]
 }
 
-// Release 归还已不再访问的缓冲，超出块容量或空闲槽数量时直接释放
+// Release 归还已不再访问的缓冲，槽满时淘汰容量更小的旧缓冲以优先保留大容量复用
 // 入参: buffer 当前调用借用的缓冲
 func (s *CompositeBuffers[T]) Release(buffer []T) {
 	if len(buffer) == 0 || cap(buffer) > CompositeTileSize*CompositeTileSize {
 		return
 	}
+	minIdx := -1
+	minCap := cap(buffer)
 	for i, stored := range s {
 		if stored == nil {
 			s[i] = buffer
 			return
 		}
+		if cap(stored) < minCap {
+			minCap = cap(stored)
+			minIdx = i
+		}
+	}
+	if minIdx >= 0 {
+		s[minIdx] = buffer
 	}
 }
 

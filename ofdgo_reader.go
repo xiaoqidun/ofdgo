@@ -85,6 +85,13 @@ var zipReadBufPools [len(zipReadBufTiers)]sync.Pool
 // nopZipRelease 表示无需归还对象池的空释放回调
 var nopZipRelease = func() {}
 
+// pageHeaderScannerPool 复用页面头部零反射快扫临时缓冲
+var pageHeaderScannerPool = sync.Pool{
+	New: func() any {
+		return &pageHeaderScanner{buf: make([]byte, 4096)}
+	},
+}
+
 // Reader OFD文件阅读器
 // Reader及共享它的Renderer需串行调用
 type Reader struct {
@@ -2052,12 +2059,11 @@ func decodeDocumentXMLContext(ctx context.Context, data []byte) (Document, error
 	return doc, nil
 }
 
-// decodeDocumentFast 对标准UTF-8 Document.xml执行Pages零反射快速扫描，其余文档骨架交由标准库解码保证100%语义等价
+// decodeDocumentFast 对标准UTF-8 Document.xml执行全零反射解析，遇复杂扩展数据或畸形语法返回false回退标准库
 // 入参: ctx 取消Context, data Document.xml原始字节
 // 返回: Document 文档结构, bool 是否完成快速解码, error 取消错误
 func decodeDocumentFast(ctx context.Context, data []byte) (Document, bool, error) {
-	doc, _, ok, err := decodeDocumentFastCore(ctx, data, false)
-	return doc, ok, err
+	return decodeDocumentFastFull(ctx, data)
 }
 
 // decodeDocumentPageCountFast 零分配扫描标准UTF-8 Document.xml并统计页数，异常语法回退标准库
@@ -2331,6 +2337,9 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
+	}
+	if r.hasArchive() && r.pageRawCache == nil {
+		r.pageRawCache = &pageRawStore{limit: defaultPageRawCacheBytes}
 	}
 	files := r.currentFiles()
 	if len(r.pageHeaderCache) > 0 {
@@ -3805,6 +3814,8 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.pageHeaders = newPageHeaderStore(defaultPageHeaderCacheLimit)
 	if r.pageRawCache != nil {
 		r.pageRawCache.clear()
+	} else if r.hasArchive() {
+		r.pageRawCache = &pageRawStore{limit: defaultPageRawCacheBytes}
 	}
 	r.exportTemplates = nil
 	r.stampSealCache = newStampSealCache(r.runtime)
@@ -5758,6 +5769,11 @@ func (r *Reader) readPageHeaderContext(ctx context.Context, page Page) (PageCont
 		} else {
 			content, err = parsePageHeaderReaderContext(ctx, bytes.NewReader(fileData))
 		}
+	} else if r.hasArchive() && r.currentMemPages()[name] == nil && !r.currentDeleted()[name] {
+		scanner := pageHeaderScannerPool.Get().(*pageHeaderScanner)
+		content, err = scanner.parse(ctx, r, name, r.pageRawCache != nil)
+		scanner.close()
+		pageHeaderScannerPool.Put(scanner)
 	} else {
 		content, err = r.parsePageHeaderStreamContext(ctx, name)
 	}
@@ -5811,14 +5827,14 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 	return r.preloadPageHeaderNamesModeContext(ctx, pageNames, false)
 }
 
-// preloadPageHeaderNamesModeContext 按规范化路径列表并行预读页面头部并按需填充单次解压滑动窗口
+// preloadPageHeaderNamesModeContext 按规范化路径列表预读页面头部并按需填充单次解压滑动窗口，覆盖小文档与大文档
 // 入参: ctx 取消Context, pageNames 规范化包内路径列表, cacheRaw 是否在有界预算内缓存原始页流
 // 返回: error 取消错误
 func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageNames []string, cacheRaw bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(pageNames) < 32 {
+	if len(pageNames) == 0 {
 		return nil
 	}
 	workers := runtime.GOMAXPROCS(0)
@@ -5849,7 +5865,7 @@ func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageName
 	if store != nil {
 		store.mu.Unlock()
 	}
-	if len(names) < 32 {
+	if len(names) == 0 {
 		return nil
 	}
 	if r.pageHeaders == nil {
@@ -5860,9 +5876,12 @@ func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageName
 	}
 	contents := make([]PageContent, len(names))
 	valid := make([]bool, len(names))
-	if workers <= 1 {
-		var scanner pageHeaderScanner
-		defer scanner.close()
+	if workers <= 1 || len(names) < 8 {
+		scanner := pageHeaderScannerPool.Get().(*pageHeaderScanner)
+		defer func() {
+			scanner.close()
+			pageHeaderScannerPool.Put(scanner)
+		}()
 		for i, name := range names {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -5873,23 +5892,27 @@ func (r *Reader) preloadPageHeaderNamesModeContext(ctx context.Context, pageName
 			}
 		}
 	} else {
-		if workers > len(names)/16 {
-			workers = max(2, len(names)/16)
+		if maxW := max(2, len(names)/4); workers > maxW {
+			workers = maxW
 		}
+		chunk := min(32, max(1, len(names)/(workers*2)))
 		var next atomic.Int64
 		var wg sync.WaitGroup
 		wg.Add(workers)
 		for range workers {
 			go func() {
 				defer wg.Done()
-				var scanner pageHeaderScanner
-				defer scanner.close()
+				scanner := pageHeaderScannerPool.Get().(*pageHeaderScanner)
+				defer func() {
+					scanner.close()
+					pageHeaderScannerPool.Put(scanner)
+				}()
 				for {
-					start := int(next.Add(32) - 32)
+					start := int(next.Add(int64(chunk)) - int64(chunk))
 					if start >= len(names) || ctx.Err() != nil {
 						return
 					}
-					end := min(start+32, len(names))
+					end := min(start+chunk, len(names))
 					for idx := start; idx < end; idx++ {
 						if ctx.Err() != nil {
 							return
@@ -6284,7 +6307,7 @@ func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string, c
 		return PageContent{}, err
 	}
 	actual := r.resolvePackagePath(name)
-	if _, inFiles := r.currentFiles()[actual]; !inFiles {
+	if _, inFiles := r.currentFiles()[actual]; !inFiles && r.currentMemPages()[actual] == nil && !r.currentDeleted()[actual] {
 		var method uint16
 		var compSize, uncompSize uint64
 		var wantCRC uint32

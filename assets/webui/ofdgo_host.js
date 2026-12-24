@@ -27,8 +27,9 @@ const LOW_READ_OPERATIONS = new Set([
 	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
 	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
 	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoPageInteractions", "ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts",
+	"ofdgoListPageObjects",
 ]);
-const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoSearchPages"]);
+const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoPagesText", "ofdgoSearchPages", "ofdgoListPageObjects"]);
 const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]);
 const SLOT_SUSPEND_OPERATIONS = new Set(["ofdgoEditDocument", "ofdgoSetEditing"]);
 const RAW_CALL_OPERATIONS = new Set([
@@ -36,7 +37,7 @@ const RAW_CALL_OPERATIONS = new Set([
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
 	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
 	"ofdgoDocumentNavigation", "ofdgoStructureObjects", "ofdgoStructureXML",
-	"ofdgoPageObjects", "ofdgoObjectDetail", "ofdgoGetRichText", "ofdgoRichTextFonts",
+	"ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoGetRichText", "ofdgoRichTextFonts",
 	"ofdgoFontFaces", "ofdgoFontFace", "ofdgoEditorFont", "ofdgoSVGFontData", "ofdgoPrintSide",
 	"ofdgoInvoices", "ofdgoInvoice", "ofdgoEditorInfo", "ofdgoImages",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets",
@@ -49,7 +50,7 @@ const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckTextFont", "ofdgoDeclaredResources", "ofdgoDestinationView",
 	"ofdgoDocumentInfo", "ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoExportFormats",
 	"ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoGetRichText", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoMatchNativeLocalFonts", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
+	"ofdgoListPageObjects", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoMatchNativeLocalFonts", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks",
 	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings",
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoPageInteractions", "ofdgoParsePageRange", "ofdgoRenderBackends",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
@@ -68,7 +69,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoListHeaderFooter", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+	"ofdgoListHeaderFooter", "ofdgoListPageObjects", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
 	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageInteractions", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewBarcode", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
@@ -253,6 +254,7 @@ function unpackWASMMessage(message) {
 			data.svg = utf8Decoder.decode(data.__svgBytes);
 			delete data.__svgBytes;
 		}
+		if (Array.isArray(data.images)) materializeSlotBlobImages(data);
 		const packed = data.__json;
 		if (packed && typeof packed === "object") {
 			for (const key in packed) {
@@ -280,7 +282,12 @@ function unpackWASMMessage(message) {
 }
 
 function revokeResponseBlobImages(data) {
-	const images = data?.images;
+	if (!data || typeof data !== "object") return;
+	if (data.bitmap && typeof data.bitmap.close === "function") {
+		try { data.bitmap.close(); } catch {}
+		data.bitmap = null;
+	}
+	const images = data.images;
 	if (!Array.isArray(images)) return;
 	for (let i = 0; i < images.length; i++) {
 		const url = images[i]?.url;
@@ -295,10 +302,17 @@ function materializeSlotBlobImages(data) {
 	if (!Array.isArray(images) || typeof URL?.createObjectURL !== "function") return;
 	for (let i = 0; i < images.length; i++) {
 		const img = images[i];
-		if (!img || img.url || !(img.blob instanceof Blob)) continue;
-		img.url = URL.createObjectURL(img.blob);
-		img.size = img.blob.size;
-		delete img.blob;
+		if (!img || img.url) continue;
+		if (img.blob instanceof Blob) {
+			img.url = URL.createObjectURL(img.blob);
+			img.size = img.blob.size;
+			delete img.blob;
+		} else if (ArrayBuffer.isView(img.bytes) && img.bytes.byteLength > 0) {
+			const blob = new Blob([img.bytes], { type: img.mime || "application/octet-stream" });
+			img.url = URL.createObjectURL(blob);
+			img.size = blob.size;
+			delete img.bytes;
+		}
 	}
 }
 
@@ -1553,7 +1567,7 @@ class BrowserEngine {
 				for (const task of auxCandidates) {
 					if (this.requests.get(task.data.id) !== null) continue;
 					if (this.primaryBusyCount(task.data.id) <= 0) break;
-					const slot = this.findReadySlot(task.data.name === "ofdgoPageText" ? task.data.args?.[0] : null);
+					const slot = this.findReadySlot(task.data.name === "ofdgoPageText" || task.data.name === "ofdgoListPageObjects" ? task.data.args?.[0] : null);
 					if (!slot) break;
 					const index = engineScheduler.queue.indexOf(task);
 					if (index >= 0) engineScheduler.queue.splice(index, 1);
@@ -1617,7 +1631,7 @@ class BrowserEngine {
 		if (SLOT_AUX_READ_OPERATIONS.has(outbound.name) && this.source && !this.pagesSuspended) {
 			const hasPendingRender = engineScheduler.queue.some(task => task.worker === this.primary.runtime && task.data.engineID === this.engineID && task.data.name === "ofdgoRenderPage");
 			if (!hasPendingRender && this.primaryBusyCount(outbound.id) > 0) {
-				const slot = this.findReadySlot(outbound.name === "ofdgoPageText" ? outbound.args?.[0] : null);
+				const slot = this.findReadySlot(outbound.name === "ofdgoPageText" || outbound.name === "ofdgoListPageObjects" ? outbound.args?.[0] : null);
 				if (slot) {
 					this.renderSlot(slot, outbound, transfer);
 					return;
@@ -1905,6 +1919,11 @@ class NativeHost {
 			if (meta?.ok && meta.data && typeof meta.data === "object") {
 				if (binKind === "bytes") {
 					meta.data.bytes = new Uint8Array(buf, dataBase);
+				} else if (binKind === "bitmap") {
+					meta.data.bitmapBytes = new Uint8Array(buf, dataBase);
+					meta.data.bitmapLength = meta.data.bitmapBytes.byteLength;
+					meta.data.bitmapMode = true;
+					if (typeof meta.data.svg !== "string") meta.data.svg = "";
 				} else if (binKind === "richTextFonts" && Array.isArray(meta.data)) {
 					for (let i = 0; i < meta.data.length; i++) {
 						const entry = meta.data[i];
@@ -2191,16 +2210,16 @@ class NativeHost {
 			if (data.type === "result") { completions.get(data.id)?.(data.result); return; }
 			if (!closed) worker.onmessage?.({data:{...data, engineID:worker.engineID}});
 		};
-		const abortPreloads = reason => {
+		const abortPreloads = (reason, maxEpoch = Infinity) => {
 			for (let i = readQueue.length - 1; i >= 0; i--) {
 				const entry = readQueue[i];
-				if (entry.preload) {
+				if (entry.preload && entry.epoch <= maxEpoch) {
 					readQueue.splice(i, 1);
 					entry.reject(new DOMException(reason, "AbortError"));
 				}
 			}
 			for (const request of requests.values()) {
-				if (request.preload) request.controller.abort(new DOMException(reason, "AbortError"));
+				if (request.preload && request.epoch <= maxEpoch) request.controller.abort(new DOMException(reason, "AbortError"));
 			}
 		};
 		const drainReads = () => {
@@ -2303,13 +2322,16 @@ class NativeHost {
 				}
 				if (data.type === "font") return;
 				const parallel = isReadOnlyOperation(data.name);
-				if (parallel && data.preload && worker.pagesPaused) {
+				const isSpeculativePreload = parallel && data.preload === true;
+				if (isSpeculativePreload && worker.pagesPaused) {
 					emit({id:data.id, ok:false, canceled:true, error:"预加载已暂停"});
 					return;
 				}
+				let abortBeforeEpoch = -1;
 				if (!parallel && data.name !== "ofdgoSaveSnapshot") {
+					abortBeforeEpoch = writeEpoch;
 					writeEpoch++;
-					abortPreloads("操作已取消");
+					abortPreloads("操作已取消", abortBeforeEpoch);
 				}
 				if (replacesSourceSession(data.name, data.args)) {
 					for (const request of requests.values()) {
@@ -2318,12 +2340,13 @@ class NativeHost {
 				}
 				const controller = new AbortController();
 				const priority = operationPriority(data);
-				const preload = Boolean(data.preload || data.name === "ofdgoRenderPage" && priority >= 6);
+				const preload = isSpeculativePreload;
 				const epoch = writeEpoch;
 				const needsReadSlot = parallel && (HEAVY_READ_OPERATIONS.has(data.name) || preload);
-				requests.set(data.id, {controller, name:data.name, preload, priority});
+				requests.set(data.id, {controller, name:data.name, preload, priority, epoch});
 				const barrier = parallel ? pending : Promise.all([pending, ...readers]);
 				const operation = barrier.then(async () => {
+					if (abortBeforeEpoch >= 0) abortPreloads("操作已取消", abortBeforeEpoch);
 					let slotHeld = false;
 					try {
 						if (needsReadSlot) {
@@ -2383,10 +2406,10 @@ class NativeHost {
 						if (slotHeld) releaseReadSlot();
 					}
 				}).catch(error => emit({id:data.id, ok:false, error:error.message, code:error.code, canceled:error.name === "AbortError"})).finally(() => requests.delete(data.id));
-				if (parallel) {
+				if (parallel && !isSpeculativePreload) {
 					readers.add(operation);
 					operation.finally(() => readers.delete(operation));
-				} else if (data.name !== "ofdgoSaveSnapshot") pending = operation;
+				} else if (!parallel && data.name !== "ofdgoSaveSnapshot") pending = operation;
 			},
 			terminate() {
 				if (closed) return termination;

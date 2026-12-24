@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"reflect"
 
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -63,9 +62,9 @@ func ImageDigest(ctx context.Context, source *pdfgo.Image) ([32]byte, bool, erro
 func SameImage(left, right *pdfgo.Image) bool {
 	return left.Width == right.Width && left.Height == right.Height && left.BitsPerComponent == right.BitsPerComponent &&
 		left.ImageMask == right.ImageMask && left.Interpolate == right.Interpolate &&
-		bytes.Equal(left.Stream.Data, right.Stream.Data) && reflect.DeepEqual(left.Stream.Dictionary, right.Stream.Dictionary) &&
-		reflect.DeepEqual(left.ColorSpace, right.ColorSpace) && reflect.DeepEqual(left.Decode, right.Decode) &&
-		reflect.DeepEqual(left.Mask, right.Mask) && reflect.DeepEqual(left.SoftMask, right.SoftMask)
+		bytes.Equal(left.Stream.Data, right.Stream.Data) && pdfgo.EqualObject(left.Stream.Dictionary, right.Stream.Dictionary) &&
+		pdfgo.EqualObject(left.ColorSpace, right.ColorSpace) && pdfgo.EqualObject(left.Decode, right.Decode) &&
+		pdfgo.EqualObject(left.Mask, right.Mask) && pdfgo.EqualObject(left.SoftMask, right.SoftMask)
 }
 
 // imageDirectValue 检查图像描述是否完全独立，拒绝间接引用和嵌套流

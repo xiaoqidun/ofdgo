@@ -525,6 +525,29 @@ func transformAndMeasureGlyphBox(geometry GeometryBackend, path GeometryPath, tr
 	return placed.Bounds()
 }
 
+// appendTextCodeRunes 将OFD文本编码解码为Unicode字符并追加至目标缓冲，常规短文本零堆分配
+// 入参: dst 目标字符缓冲, value 文本编码内容
+// 返回: []rune 解码后字符切片
+func appendTextCodeRunes(dst []rune, value string) []rune {
+	if !strings.ContainsAny(value, "\r\n\\") {
+		for i := 0; i < len(value); {
+			if b := value[i]; b < utf8.RuneSelf {
+				dst = append(dst, rune(b))
+				i++
+				continue
+			}
+			ch, sz := utf8.DecodeRuneInString(value[i:])
+			dst = append(dst, ch)
+			i += sz
+		}
+		return dst
+	}
+	forEachTextCodeRune(value, func(ch rune) {
+		dst = append(dst, ch)
+	})
+	return dst
+}
+
 // prepareDirectGlyphRun 为直录模式下的实色文字快速构建gfxgo.GlyphRun，按需同步采集文本与选区并跳过冗余Boundary矩形裁剪
 // 入参: object 文字对象, state 继承状态, needText 是否同步采集页面文本与字框
 // 返回: directGlyphRun 定位字形运行, bool 是否命中直录字形缓存通道, error 字体或几何错误
@@ -662,20 +685,34 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 		if needText && lines.next(code) {
 			textOffset++
 		}
-		runes := textCodeRunes(code.Value)
 		var idBuf [64]uint16
 		var ids []uint16
 		var spans [][2]int
+		runeCount := 0
 		if code.Index == "" && len(trCursor.entries) == 0 {
-			if len(runes) <= len(idBuf) {
-				ids = idBuf[:len(runes)]
+			ids = idBuf[:0]
+			val := code.Value
+			if !strings.ContainsAny(val, "\r\n\\") {
+				for byteIdx := 0; byteIdx < len(val); {
+					if b := val[byteIdx]; b < utf8.RuneSelf {
+						ids = append(ids, sfnt.GlyphIndex(rune(b)))
+						byteIdx++
+						continue
+					}
+					ch, sz := utf8.DecodeRuneInString(val[byteIdx:])
+					ids = append(ids, sfnt.GlyphIndex(ch))
+					byteIdx += sz
+				}
 			} else {
-				ids = make([]uint16, len(runes))
+				forEachTextCodeRune(val, func(ch rune) {
+					ids = append(ids, sfnt.GlyphIndex(ch))
+				})
 			}
-			for i, ch := range runes {
-				ids[i] = sfnt.GlyphIndex(ch)
-			}
+			runeCount = len(ids)
 		} else {
+			var runeBuf [64]rune
+			runes := appendTextCodeRunes(runeBuf[:0], code.Value)
+			runeCount = len(runes)
 			var glyphs []textGlyph
 			if code.Index != "" {
 				glyphs = r.parseIndexGlyphs(code.Index, id)
@@ -699,8 +736,8 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 				}
 				gid := uint16(glyph.GlyphID)
 				if glyph.GlyphID < 0 {
-					characters := []rune(glyph.Text)
-					gid = sfnt.GlyphIndex(characters[0])
+					ch, _ := utf8.DecodeRuneInString(glyph.Text)
+					gid = sfnt.GlyphIndex(ch)
 				}
 				ids[i] = gid
 			}
@@ -784,10 +821,10 @@ func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, n
 				}
 			}
 		}
-		codeOffset += len(runes)
+		codeOffset += runeCount
 		if needText {
 			if code.Index == "" {
-				textOffset += len(runes)
+				textOffset += runeCount
 			} else {
 				textOffset++
 			}
@@ -1115,23 +1152,34 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 		if needMetrics && lines.next(code) {
 			textOffset++
 		}
-		runes := textCodeRunes(code.Value)
 		var idBuf [64]uint16
 		var ids []uint16
 		var spans [][2]int
+		runeCount := 0
 		if code.Index == "" && len(trCursor.entries) == 0 {
-			if len(runes) <= len(idBuf) {
-				ids = idBuf[:len(runes)]
+			ids = idBuf[:0]
+			val := code.Value
+			if !strings.ContainsAny(val, "\r\n\\") {
+				for byteIdx := 0; byteIdx < len(val); {
+					if b := val[byteIdx]; b < utf8.RuneSelf {
+						ids = append(ids, metrics.GlyphIndex(rune(b)))
+						byteIdx++
+						continue
+					}
+					ch, sz := utf8.DecodeRuneInString(val[byteIdx:])
+					ids = append(ids, metrics.GlyphIndex(ch))
+					byteIdx += sz
+				}
 			} else {
-				ids = make([]uint16, len(runes))
+				forEachTextCodeRune(val, func(ch rune) {
+					ids = append(ids, metrics.GlyphIndex(ch))
+				})
 			}
-			for i, r := range runes {
-				ids[i] = metrics.GlyphIndex(r)
-			}
-			if needMetrics {
-				spans = trCursor.spans(runes, codeOffset)
-			}
+			runeCount = len(ids)
 		} else {
+			var runeBuf [64]rune
+			runes := appendTextCodeRunes(runeBuf[:0], code.Value)
+			runeCount = len(runes)
 			var glyphs []textGlyph
 			if code.Index != "" {
 				glyphs = r.parseIndexGlyphs(code.Index, id)
@@ -1155,8 +1203,8 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				}
 				gid := uint16(glyph.GlyphID)
 				if glyph.GlyphID < 0 {
-					characters := []rune(glyph.Text)
-					gid = metrics.GlyphIndex(characters[0])
+					ch, _ := utf8.DecodeRuneInString(glyph.Text)
+					gid = metrics.GlyphIndex(ch)
 				}
 				ids[i] = gid
 			}
@@ -1212,8 +1260,11 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 						return nil, pathErr
 					}
 				}
-				span := spans[i]
-				startIdx, endIdx := textOffset+span[0], textOffset+span[1]
+				spanStart, spanEnd := i, i+1
+				if spans != nil {
+					spanStart, spanEnd = spans[i][0], spans[i][1]
+				}
+				startIdx, endIdx := textOffset+spanStart, textOffset+spanEnd
 				if runeRemap != nil {
 					maxPos := len(runeRemap) - 1
 					startIdx = runeRemap[min(startIdx, maxPos)]
@@ -1358,8 +1409,11 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 					return nil, err
 				}
 			}
-			span := spans[i]
-			startIdx, endIdx := textOffset+span[0], textOffset+span[1]
+			spanStart, spanEnd := i, i+1
+			if spans != nil {
+				spanStart, spanEnd = spans[i][0], spans[i][1]
+			}
+			startIdx, endIdx := textOffset+spanStart, textOffset+spanEnd
 			if runeRemap != nil {
 				maxPos := len(runeRemap) - 1
 				startIdx = runeRemap[min(startIdx, maxPos)]
@@ -1400,10 +1454,10 @@ func (r *Renderer) positionText(object TextObject, state RenderState, mode textP
 				})
 			}
 		}
-		codeOffset += len(runes)
+		codeOffset += runeCount
 		if needMetrics {
 			if code.Index == "" {
-				textOffset += len(runes)
+				textOffset += runeCount
 			} else {
 				textOffset++
 			}

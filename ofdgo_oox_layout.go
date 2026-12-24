@@ -16,12 +16,14 @@ package ofdgo
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"image"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -205,8 +207,9 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 	pngLevel := ooxPNGLevelForExport(comp)
 	workers := gfxImageWorkers(ctx)
 	encodePNG := func(pix image.Image, opaque bool) ([]byte, bool) {
-		var buf bytes.Buffer
-		if err := gfxgo.EncodePNGContext(ctx, &buf, pix, gfxgo.PNGEncodeOptions{
+		buf := acquirePDFEncodeBuf()
+		defer releasePDFEncodeBuf(buf)
+		if err := gfxgo.EncodePNGContext(ctx, buf, pix, gfxgo.PNGEncodeOptions{
 			CompressionLevel: pngLevel,
 			Workers:          workers,
 			Encoder:          compressionPNGEncoder,
@@ -214,18 +217,19 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 		}); err != nil {
 			return nil, false
 		}
-		return buf.Bytes(), true
+		return bytes.Clone(buf.Bytes()), true
 	}
 	encodeJPEG := func(pix image.Image, quality int) ([]byte, bool) {
-		var buf bytes.Buffer
-		if err := gfxgo.EncodeJPEGContext(ctx, &buf, pix, gfxgo.JPEGEncodeOptions{
+		buf := acquirePDFEncodeBuf()
+		defer releasePDFEncodeBuf(buf)
+		if err := gfxgo.EncodeJPEGContext(ctx, buf, pix, gfxgo.JPEGEncodeOptions{
 			Quality:        quality,
 			Workers:        workers,
 			OptimizeCoding: true,
 		}); err != nil {
 			return nil, false
 		}
-		return buf.Bytes(), true
+		return bytes.Clone(buf.Bytes()), true
 	}
 	if len(rawBytes) > 0 && (rawFmt == "jpeg" || rawFmt == "png") {
 		if comp.Mode == CompressionUnchanged {
@@ -470,11 +474,11 @@ func ooxDeduplicateShadowTexts(items []ooxExtractedText) []ooxExtractedText {
 		}
 		entries = append(entries, indexedText{idx: i, trim: tr, y: it.bounds.Min.Y})
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].y != entries[j].y {
-			return entries[i].y < entries[j].y
+	slices.SortFunc(entries, func(a, b indexedText) int {
+		if a.y != b.y {
+			return cmp.Compare(a.y, b.y)
 		}
-		return items[entries[i].idx].bounds.Min.X < items[entries[j].idx].bounds.Min.X
+		return cmp.Compare(items[a.idx].bounds.Min.X, items[b.idx].bounds.Min.X)
 	})
 	dropped := make([]bool, len(items))
 	dropCount := 0
@@ -577,6 +581,38 @@ func ooxDetectCardRegions(ep *ooxExtractedPage, bodyTexts []ooxExtractedText, sh
 		return nil, bodyTexts, shapes, images
 	}
 	pw, ph := ep.width, ep.height
+	type tableYEntry struct {
+		idx        int
+		minY       float64
+		maxY       float64
+		prefixMaxY float64
+		area       float64
+	}
+	var tableY []tableYEntry
+	if len(ep.tables) > 0 {
+		tableY = make([]tableYEntry, len(ep.tables))
+		for ti, et := range ep.tables {
+			tableY[ti] = tableYEntry{
+				idx:  ti,
+				minY: et.framePt.Min.Y,
+				maxY: et.framePt.Max.Y,
+				area: et.framePt.Width() * et.framePt.Height(),
+			}
+		}
+		slices.SortFunc(tableY, func(a, b tableYEntry) int {
+			if a.minY != b.minY {
+				return cmp.Compare(a.minY, b.minY)
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+		curMax := math.Inf(-1)
+		for i := range tableY {
+			if tableY[i].maxY > curMax {
+				curMax = tableY[i].maxY
+			}
+			tableY[i].prefixMaxY = curMax
+		}
+	}
 	type cardCand struct {
 		shapeIdx int
 		area     float64
@@ -602,11 +638,22 @@ func ooxDetectCardRegions(ep *ooxExtractedPage, bodyTexts []ooxExtractedText, sh
 			continue
 		}
 		overlapsTable := false
-		for _, et := range ep.tables {
-			inter := sp.bounds.Intersect(et.framePt)
-			if !inter.Empty() && inter.Width()*inter.Height() >= min(bw*bh, et.framePt.Width()*et.framePt.Height())*0.35 {
-				overlapsTable = true
-				break
+		if len(tableY) > 0 {
+			spArea := bw * bh
+			lo := sort.Search(len(tableY), func(i int) bool { return tableY[i].prefixMaxY >= sp.bounds.Min.Y })
+			for i := lo; i < len(tableY); i++ {
+				if tableY[i].minY > sp.bounds.Max.Y {
+					break
+				}
+				if tableY[i].maxY < sp.bounds.Min.Y {
+					continue
+				}
+				et := ep.tables[tableY[i].idx]
+				inter := sp.bounds.Intersect(et.framePt)
+				if !inter.Empty() && inter.Width()*inter.Height() >= min(spArea, tableY[i].area)*0.35 {
+					overlapsTable = true
+					break
+				}
 			}
 		}
 		if overlapsTable {
@@ -617,16 +664,59 @@ func ooxDetectCardRegions(ep *ooxExtractedPage, bodyTexts []ooxExtractedText, sh
 	if len(cands) == 0 {
 		return nil, bodyTexts, shapes, images
 	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].area != cands[j].area {
-			return cands[i].area > cands[j].area
+	slices.SortFunc(cands, func(a, b cardCand) int {
+		if a.area != b.area {
+			return cmp.Compare(b.area, a.area)
 		}
-		return shapes[cands[i].shapeIdx].order < shapes[cands[j].shapeIdx].order
+		return cmp.Compare(shapes[a.shapeIdx].order, shapes[b.shapeIdx].order)
 	})
+	type yIndexEntry struct {
+		idx int
+		y   float64
+	}
+	textCY := make([]yIndexEntry, len(bodyTexts))
+	for ti, tx := range bodyTexts {
+		textCY[ti] = yIndexEntry{idx: ti, y: tx.bounds.Center().Y}
+	}
+	slices.SortFunc(textCY, func(a, b yIndexEntry) int {
+		if a.y != b.y {
+			return cmp.Compare(a.y, b.y)
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	shapeMinY := make([]yIndexEntry, len(shapes))
+	for sj, sp := range shapes {
+		shapeMinY[sj] = yIndexEntry{idx: sj, y: sp.bounds.Min.Y}
+	}
+	slices.SortFunc(shapeMinY, func(a, b yIndexEntry) int {
+		if a.y != b.y {
+			return cmp.Compare(a.y, b.y)
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	var imgMinY []yIndexEntry
+	if len(images) > 0 {
+		imgMinY = make([]yIndexEntry, 0, len(images))
+		for ii, im := range images {
+			if im.isStamp {
+				continue
+			}
+			imgMinY = append(imgMinY, yIndexEntry{idx: ii, y: im.bounds.Min.Y})
+		}
+		slices.SortFunc(imgMinY, func(a, b yIndexEntry) int {
+			if a.y != b.y {
+				return cmp.Compare(a.y, b.y)
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+	}
 	usedShape := make([]bool, len(shapes))
 	usedText := make([]bool, len(bodyTexts))
 	usedImage := make([]bool, len(images))
 	var cards []ooxLayoutCard
+	var inTextIdxs []int
+	var inShapeIdxs []int
+	var inImgIdxs []int
 	for _, cc := range cands {
 		si := cc.shapeIdx
 		if usedShape[si] {
@@ -634,12 +724,18 @@ func ooxDetectCardRegions(ep *ooxExtractedPage, bodyTexts []ooxExtractedText, sh
 		}
 		sp := shapes[si]
 		expB := gfxgo.Rect{Min: gfxgo.Pt(sp.bounds.Min.X-3.0, sp.bounds.Min.Y-3.0), Max: gfxgo.Pt(sp.bounds.Max.X+3.0, sp.bounds.Max.Y+3.0)}
-		var inTextIdxs []int
+		inTextIdxs = inTextIdxs[:0]
 		textChars := 0
-		for ti, tx := range bodyTexts {
+		tLo := sort.Search(len(textCY), func(i int) bool { return textCY[i].y >= expB.Min.Y })
+		for i := tLo; i < len(textCY); i++ {
+			if textCY[i].y > expB.Max.Y {
+				break
+			}
+			ti := textCY[i].idx
 			if usedText[ti] {
 				continue
 			}
+			tx := bodyTexts[ti]
 			if ooxBoxCenterInRect(tx.bounds, expB) && tx.bounds.Min.X >= sp.bounds.Min.X-8.0 && tx.bounds.Max.X <= sp.bounds.Max.X+8.0 {
 				inTextIdxs = append(inTextIdxs, ti)
 				textChars += utf8.RuneCountInString(strings.TrimSpace(tx.text))
@@ -652,34 +748,67 @@ func ooxDetectCardRegions(ep *ooxExtractedPage, bodyTexts []ooxExtractedText, sh
 		if !hasColorFill && sp.bounds.Width() >= pw*0.78 && sp.bounds.Height() >= ph*0.65 {
 			continue
 		}
+		slices.Sort(inTextIdxs)
 		card := ooxLayoutCard{
 			bounds:      sp.bounds,
 			fill:        sp.fill,
 			stroke:      sp.stroke,
 			cornerRatio: sp.cornerRatio,
 			order:       sp.order,
+			texts:       make([]ooxExtractedText, 0, len(inTextIdxs)),
 		}
 		usedShape[si] = true
 		for _, ti := range inTextIdxs {
 			usedText[ti] = true
 			card.texts = append(card.texts, bodyTexts[ti])
 		}
-		for sj, sp2 := range shapes {
+		inShapeIdxs = inShapeIdxs[:0]
+		sMinLimit := expB.Min.Y - 2.0
+		sMaxLimit := expB.Max.Y + 2.0
+		sLo := sort.Search(len(shapeMinY), func(i int) bool { return shapeMinY[i].y >= sMinLimit })
+		for i := sLo; i < len(shapeMinY); i++ {
+			if shapeMinY[i].y > sMaxLimit {
+				break
+			}
+			sj := shapeMinY[i].idx
 			if usedShape[sj] {
 				continue
 			}
-			if ooxRectContainsRect(expB, sp2.bounds, 2.0) {
-				usedShape[sj] = true
-				card.shapes = append(card.shapes, sp2)
+			if ooxRectContainsRect(expB, shapes[sj].bounds, 2.0) {
+				inShapeIdxs = append(inShapeIdxs, sj)
 			}
 		}
-		for ii, im := range images {
-			if usedImage[ii] || im.isStamp {
-				continue
+		if len(inShapeIdxs) > 0 {
+			slices.Sort(inShapeIdxs)
+			card.shapes = make([]ooxExtractedPath, 0, len(inShapeIdxs))
+			for _, sj := range inShapeIdxs {
+				usedShape[sj] = true
+				card.shapes = append(card.shapes, shapes[sj])
 			}
-			if ooxRectContainsRect(expB, im.bounds, 2.0) && im.bounds.Width() <= sp.bounds.Width()+4.0 {
-				usedImage[ii] = true
-				card.images = append(card.images, im)
+		}
+		if len(imgMinY) > 0 {
+			inImgIdxs = inImgIdxs[:0]
+			iLo := sort.Search(len(imgMinY), func(i int) bool { return imgMinY[i].y >= sMinLimit })
+			for i := iLo; i < len(imgMinY); i++ {
+				if imgMinY[i].y > sMaxLimit {
+					break
+				}
+				ii := imgMinY[i].idx
+				if usedImage[ii] {
+					continue
+				}
+				im := images[ii]
+				if ooxRectContainsRect(expB, im.bounds, 2.0) && im.bounds.Width() <= sp.bounds.Width()+4.0 {
+					inImgIdxs = append(inImgIdxs, ii)
+				}
+			}
+			if len(inImgIdxs) > 0 {
+				slices.Sort(inImgIdxs)
+				card.images = make([]ooxExtractedImage, 0, len(inImgIdxs))
+				for _, ii := range inImgIdxs {
+					usedImage[ii] = true
+					card.images = append(card.images, images[ii])
+				}
 			}
 		}
 		cards = append(cards, card)
@@ -815,16 +944,16 @@ func ooxBuildXYCutLayout(atoms []ooxLayoutAtom, regionBox gfxgo.Rect, bodySize f
 			bm := a.kind == ooxAtomCard || a.kind == ooxAtomTable || (a.kind == ooxAtomImage && a.bounds.Width() >= 28.0 && a.bounds.Height() >= 24.0)
 			ivs[i] = iv{minX: a.bounds.Min.X, maxX: a.bounds.Max.X, idx: i, blockMedia: bm}
 		}
-		sort.Slice(ivs, func(i, j int) bool {
-			if ivs[i].minX != ivs[j].minX {
-				return ivs[i].minX < ivs[j].minX
+		slices.SortFunc(ivs, func(a, b iv) int {
+			if a.minX != b.minX {
+				return cmp.Compare(a.minX, b.minX)
 			}
-			return ivs[i].maxX < ivs[j].maxX
+			return cmp.Compare(a.maxX, b.maxX)
 		})
 		textMinGap := max(bodySize*0.95, 10.0)
 		mediaMinGap := 4.5
-		var cols [][]ooxLayoutAtom
-		cur := []ooxLayoutAtom{atoms[ivs[0].idx]}
+		var cutEnds [5]int
+		nCols := 0
 		curMaxX := ivs[0].maxX
 		curHasMedia := ivs[0].blockMedia
 		for i := 1; i < len(ivs); i++ {
@@ -834,12 +963,14 @@ func ooxBuildXYCutLayout(atoms []ooxLayoutAtom, regionBox gfxgo.Rect, bodySize f
 				needGap = mediaMinGap
 			}
 			if gap > needGap {
-				cols = append(cols, cur)
-				cur = []ooxLayoutAtom{atoms[ivs[i].idx]}
+				if nCols >= 4 {
+					return nil
+				}
+				cutEnds[nCols] = i
+				nCols++
 				curMaxX = ivs[i].maxX
 				curHasMedia = ivs[i].blockMedia
 			} else {
-				cur = append(cur, atoms[ivs[i].idx])
 				if ivs[i].maxX > curMaxX {
 					curMaxX = ivs[i].maxX
 				}
@@ -848,9 +979,21 @@ func ooxBuildXYCutLayout(atoms []ooxLayoutAtom, regionBox gfxgo.Rect, bodySize f
 				}
 			}
 		}
-		cols = append(cols, cur)
-		if len(cols) < 2 || len(cols) > 4 {
+		cutEnds[nCols] = len(ivs)
+		nCols++
+		if nCols < 2 || nCols > 4 {
 			return nil
+		}
+		cols := make([][]ooxLayoutAtom, nCols)
+		start := 0
+		for ci := range nCols {
+			end := cutEnds[ci]
+			col := make([]ooxLayoutAtom, end-start)
+			for k := start; k < end; k++ {
+				col[k-start] = atoms[ivs[k].idx]
+			}
+			cols[ci] = col
+			start = end
 		}
 		anyNonText := false
 		maxLines := 0
@@ -911,11 +1054,11 @@ func ooxBuildXYCutLayout(atoms []ooxLayoutAtom, regionBox gfxgo.Rect, bodySize f
 		for i, a := range atoms {
 			ivs[i] = iv{minY: a.bounds.Min.Y, maxY: a.bounds.Max.Y, idx: i}
 		}
-		sort.Slice(ivs, func(i, j int) bool {
-			if ivs[i].minY != ivs[j].minY {
-				return ivs[i].minY < ivs[j].minY
+		slices.SortFunc(ivs, func(a, b iv) int {
+			if a.minY != b.minY {
+				return cmp.Compare(a.minY, b.minY)
 			}
-			return ivs[i].maxY < ivs[j].maxY
+			return cmp.Compare(a.maxY, b.maxY)
 		})
 		minYGap := max(bodySize*0.35, 3.0)
 		bestSplit := -1

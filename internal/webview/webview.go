@@ -101,6 +101,8 @@ type host struct {
 	themeDark           bool
 	systemDark          bool
 	systemDarkReady     bool
+	titleBar            guigo.TitleBarInfo
+	titleBarReady       bool
 	themeIndexKey       string
 	themeIndexData      []byte
 	themeIndexETag      string
@@ -175,6 +177,7 @@ type testHooks struct {
 	setBackgroundColorFn func(string) error
 	setTitleFn           func(string) error
 	setDragRegionsFn     func([]guigo.Rect) error
+	titleBarInfoFn       func() (guigo.TitleBarInfo, error)
 	startPrinterFn       func(context.Context, string) (*printer.Server, error)
 	onProcessFailed      func(error)
 	fontReader           func(string) ([]byte, error)
@@ -436,6 +439,11 @@ type directRawPageData struct {
 	Width           float64          `json:"width"`
 	Height          float64          `json:"height"`
 	PreviewOnly     bool             `json:"previewOnly"`
+	BitmapMode      bool             `json:"bitmapMode,omitempty"`
+	BitmapMIME      string           `json:"bitmapMime,omitempty"`
+	BitmapWidth     int              `json:"bitmapWidth,omitempty"`
+	BitmapHeight    int              `json:"bitmapHeight,omitempty"`
+	BitmapLength    int              `json:"bitmapLength,omitempty"`
 	SVG             string           `json:"svg"`
 	TrustedSVG      bool             `json:"trustedSvg,omitempty"`
 	SVGPrefixSafe   bool             `json:"svgPrefixSafe,omitempty"`
@@ -458,6 +466,7 @@ type directRawPageEnvelope struct {
 	ReasonCode    string             `json:"reasonCode,omitempty"`
 	Canceled      bool               `json:"canceled,omitempty"`
 	HasNativeFile bool               `json:"hasNativeFile"`
+	Bin           string             `json:"__bin,omitempty"`
 	Data          *directRawPageData `json:"data,omitempty"`
 }
 
@@ -537,6 +546,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	winOptions.OnNotify = h.notify
 	winOptions.OnDrop = h.openPaths
 	winOptions.OnTitleBarChanged = func(info guigo.TitleBarInfo) {
+		h.updateTitleBarGeometry(info)
 		h.emit("ofdgo.window", info)
 	}
 	winOptions.OnClosing = func(ctx context.Context) bool {
@@ -586,6 +596,9 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 		signalReady()
 		h.launchMu.Unlock()
 		if !closed {
+			if info, infoErr := window.TitleBarInfo(); infoErr == nil {
+				h.updateTitleBarGeometry(info)
+			}
 			_ = h.flushLaunch()
 			h.startReadFonts()
 			go h.startVirtualPrinterOnBoot(hostCtx)
@@ -1533,7 +1546,7 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		MinHeight:                240,
 		Center:                   true,
 		Maximized:                true,
-		MaxFastMemoryStreamBytes: 8 << 20,
+		MaxFastMemoryStreamBytes: 512 << 10,
 		MaxConcurrentCalls:       max(32, runtime.GOMAXPROCS(0)*2),
 		DirectCalls:              hostDirectCalls(),
 	}
@@ -5557,6 +5570,58 @@ func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docT
 		rawRes, err := marshalCallRawJSON(envelope)
 		return rawRes, false, err
 	}
+	if res.BitmapMode {
+		textRaw := json.RawMessage(res.TextJSON)
+		if len(textRaw) == 0 {
+			textRaw = json.RawMessage("{}")
+		}
+		annRaw := json.RawMessage(res.AnnotationsJSON)
+		if len(annRaw) == 0 {
+			annRaw = json.RawMessage("[]")
+		}
+		links := res.Links
+		if links == nil {
+			links = []any{}
+		}
+		var objectsPtr *[]any
+		if res.Objects != nil {
+			objects := res.Objects
+			objectsPtr = &objects
+		}
+		pageData := &directRawPageData{
+			Index:           res.Index,
+			Number:          res.Number,
+			ID:              res.ID,
+			Width:           res.Width,
+			Height:          res.Height,
+			PreviewOnly:     res.PreviewOnly,
+			BitmapMode:      true,
+			BitmapMIME:      res.BitmapMIME,
+			BitmapWidth:     res.BitmapWidth,
+			BitmapHeight:    res.BitmapHeight,
+			BitmapLength:    len(res.BitmapBytes),
+			TextDeferred:    res.TextDeferred,
+			ObjectsDeferred: res.ObjectsDeferred,
+			HasOpenAction:   res.HasOpenAction,
+			Text:            textRaw,
+			Annotations:     annRaw,
+			Links:           links,
+			Objects:         objectsPtr,
+			Fonts:           []directRawFont{},
+			Images:          []directRawImage{},
+		}
+		envelope := directRawPageEnvelope{
+			OK:            true,
+			HasNativeFile: false,
+			Bin:           "bitmap",
+			Data:          pageData,
+		}
+		parts, discard, err := marshalNoEscapeFrameParts(envelope, res.BitmapBytes)
+		if err != nil {
+			return guigo.Result{}, false, err
+		}
+		return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, false, nil
+	}
 	hasNative := false
 	imagesFallback := false
 	var managedFiles []string
@@ -5733,11 +5798,17 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 		if data, ok := result["data"].(map[string]any); ok {
 			out := make(map[string]any, len(data)+2)
 			var svgBytes []byte
+			var bitmapBytes []byte
+			bitmapMode, _ := data["bitmapMode"].(bool)
 			hasNative := false
 			hasManaged := false
 			imagesFallback := false
 			for key, item := range data {
 				switch key {
+				case "bitmapBytes":
+					if raw, isBytes := item.([]byte); isBytes {
+						bitmapBytes = raw
+					}
 				case "svg":
 					switch svgVal := item.(type) {
 					case []byte:
@@ -5774,7 +5845,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					default:
 						out[key] = item
 					}
-				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg", "svgPrefixSafe":
+				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg", "svgPrefixSafe", "bitmapMode", "bitmapMime", "bitmapWidth", "bitmapHeight", "bitmapLength":
 					out[key] = item
 				default:
 					val, _, itemNative, itemManaged := h.encodeValueTracked(ctx, item)
@@ -5790,7 +5861,7 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 			if imagesFallback {
 				out["trustedSvg"] = false
 			}
-			meta := make(map[string]any, len(result)+1)
+			meta := make(map[string]any, len(result)+2)
 			for key, item := range result {
 				if key == "data" {
 					meta[key] = out
@@ -5811,6 +5882,16 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 					h.discard(meta)
 				}
 				return guigo.Result{}, err
+			}
+			if bitmapMode && !hasManaged {
+				meta["__bin"] = "bitmap"
+				out["svg"] = ""
+				out["bitmapLength"] = len(bitmapBytes)
+				parts, discard, err := marshalNoEscapeFrameParts(meta, bitmapBytes)
+				if err != nil {
+					return guigo.Result{}, err
+				}
+				return guigo.Result{RawParts: parts, ContentType: "application/octet-stream", Discard: discard}, nil
 			}
 			if hasManaged {
 				out["svg"] = string(svgBytes)

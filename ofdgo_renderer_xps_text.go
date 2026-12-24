@@ -481,9 +481,8 @@ func xpsResolveGlyphID(metrics FontMetrics, numGlyphs int, glyph textGlyph) (uin
 		return uint16(glyph.GlyphID), true
 	}
 	if glyph.GlyphID < 0 {
-		runes := []rune(glyph.Text)
-		if len(runes) == 1 {
-			if gid := metrics.GlyphIndex(runes[0]); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
+		if ch, sz := utf8.DecodeRuneInString(glyph.Text); sz > 0 && sz == len(glyph.Text) {
+			if gid := metrics.GlyphIndex(ch); gid != 0 && (numGlyphs <= 0 || int(gid) < numGlyphs) {
 				return gid, true
 			}
 		}
@@ -2240,7 +2239,12 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 		runes := textCodeRunes(tc.Value)
 		if tc.Index != "" {
 			glyphs := pr.renderer.parseIndexGlyphs(tc.Index, fontID)
-			for i, glyph := range glyphs {
+			var idxBuf [64]int
+			resolvedIdxs := idxBuf[:0]
+			if len(glyphs) > len(idxBuf) {
+				resolvedIdxs = make([]int, 0, len(glyphs))
+			}
+			for _, glyph := range glyphs {
 				idx, ok := resolveGlyph(glyph, positioner.Next())
 				if !ok {
 					scratch.scratchAllGlyphs = allGlyphs
@@ -2248,11 +2252,42 @@ func (pr *xpsPageRenderer) emitNativeXPSText(
 					scratch.scratchRunSpans = runSpans
 					return false
 				}
+				resolvedIdxs = append(resolvedIdxs, idx)
+			}
+			var batchGIDsBuf [64]uint16
+			var batchRunesBuf [64]rune
+			var batchRunes []rune
+			if len(runes) != len(glyphs) {
+				if sfnt, ok := asSFNTFontMetrics(metrics); ok && sfnt.SFNT != nil {
+					missingGIDs := batchGIDsBuf[:0]
+					for i, glyph := range glyphs {
+						if cleanGlyphText(glyph.Text) == "" {
+							if g := allGlyphs[resolvedIdxs[i]].gid; g != 0 {
+								missingGIDs = append(missingGIDs, g)
+							}
+						}
+					}
+					if len(missingGIDs) > 0 {
+						batchRunes = sfnt.SFNT.LookupGlyphUnicodes(missingGIDs, batchRunesBuf[:0])
+					}
+				}
+			}
+			missPos := 0
+			for i, glyph := range glyphs {
+				idx := resolvedIdxs[i]
 				txt := ""
 				if len(runes) == len(glyphs) {
 					txt = string(runes[i])
 				} else if cleaned := cleanGlyphText(glyph.Text); cleaned != "" {
 					txt = cleaned
+				} else if batchRunes != nil {
+					if g := allGlyphs[idx].gid; g != 0 {
+						ch := batchRunes[missPos]
+						missPos++
+						if ch >= 0 && !isPackedGlyphRune(ch) {
+							txt = string(ch)
+						}
+					}
 				} else {
 					txt = lookupCmapRune(allGlyphs[idx].gid)
 				}

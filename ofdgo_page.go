@@ -27,10 +27,11 @@ import (
 	"unsafe"
 )
 
-// 页面页块与对象裁剪最大递归嵌套深度限制
+// 页面页块、对象裁剪与底纹最大递归嵌套深度限制
 const (
 	maxPageBlockDepth = 64
 	maxClipDepth      = 32
+	maxPatternDepth   = 16
 )
 
 // XMLNamespace 表示XML预定义命名空间
@@ -62,21 +63,41 @@ const (
 // pageContentArenaPool 池化只读批量渲染与导出链路使用的页面对象分配器
 var pageContentArenaPool = sync.Pool{
 	New: func() any {
+		texts := make([]TextObject, 0, 128)
+		paths := make([]PathObject, 0, 128)
+		images := make([]ImageObject, 0, 16)
+		composites := make([]CompositeObject, 0, 16)
+		textCodes := make([]TextCode, 0, 256)
+		cgTransforms := make([]CGTransform, 0, 64)
+		fillColors := make([]FillColor, 0, 128)
+		bools := make([]bool, 0, 128)
+		ints := make([]int, 0, 64)
+		floats := make([]float64, 0, 64)
 		return &pageContentArena{
 			arena: graphicObjectArena{
-				texts:        make([]TextObject, 0, 128),
-				paths:        make([]PathObject, 0, 128),
-				images:       make([]ImageObject, 0, 16),
-				composites:   make([]CompositeObject, 0, 16),
-				textCodes:    make([]TextCode, 0, 256),
-				cgTransforms: make([]CGTransform, 0, 64),
-				fillColors:   make([]FillColor, 0, 128),
-				bools:        make([]bool, 0, 128),
-				ints:         make([]int, 0, 64),
-				floats:       make([]float64, 0, 64),
-				objects:      make([]GraphicObject, 0, 256),
-				layers:       make([]Layer, 0, 4),
-				pooled:       true,
+				texts:            texts,
+				paths:            paths,
+				images:           images,
+				composites:       composites,
+				textCodes:        textCodes,
+				cgTransforms:     cgTransforms,
+				fillColors:       fillColors,
+				bools:            bools,
+				ints:             ints,
+				floats:           floats,
+				textSlabs:        [][]TextObject{texts},
+				pathSlabs:        [][]PathObject{paths},
+				imageSlabs:       [][]ImageObject{images},
+				compositeSlabs:   [][]CompositeObject{composites},
+				textCodeSlabs:    [][]TextCode{textCodes},
+				cgTransformSlabs: [][]CGTransform{cgTransforms},
+				fillColorSlabs:   [][]FillColor{fillColors},
+				boolSlabs:        [][]bool{bools},
+				intSlabs:         [][]int{ints},
+				floatSlabs:       [][]float64{floats},
+				objects:          make([]GraphicObject, 0, 256),
+				layers:           make([]Layer, 0, 4),
+				pooled:           true,
 			},
 		}
 	},
@@ -145,20 +166,40 @@ type GraphicObject struct {
 
 // graphicObjectArena 按递增固定块批量分配图元、常见标量指针与只读属性字符串，消除逐对象小堆分配与扩容重定位
 type graphicObjectArena struct {
-	texts        []TextObject
-	paths        []PathObject
-	images       []ImageObject
-	composites   []CompositeObject
-	textCodes    []TextCode
-	cgTransforms []CGTransform
-	fillColors   []FillColor
-	bools        []bool
-	ints         []int
-	floats       []float64
-	objects      []GraphicObject
-	layers       []Layer
-	strSlab      []byte
-	pooled       bool
+	texts            []TextObject
+	paths            []PathObject
+	images           []ImageObject
+	composites       []CompositeObject
+	textCodes        []TextCode
+	cgTransforms     []CGTransform
+	fillColors       []FillColor
+	bools            []bool
+	ints             []int
+	floats           []float64
+	textSlabs        [][]TextObject
+	pathSlabs        [][]PathObject
+	imageSlabs       [][]ImageObject
+	compositeSlabs   [][]CompositeObject
+	textCodeSlabs    [][]TextCode
+	cgTransformSlabs [][]CGTransform
+	fillColorSlabs   [][]FillColor
+	boolSlabs        [][]bool
+	intSlabs         [][]int
+	floatSlabs       [][]float64
+	textSlabIdx      int
+	pathSlabIdx      int
+	imageSlabIdx     int
+	compositeSlabIdx int
+	textCodeSlabIdx  int
+	cgSlabIdx        int
+	fillColorSlabIdx int
+	boolSlabIdx      int
+	intSlabIdx       int
+	floatSlabIdx     int
+	objects          []GraphicObject
+	layers           []Layer
+	strSlab          []byte
+	pooled           bool
 }
 
 // pageContentArena 封装可池化复用的只读页面对象分配器，消费结束后通过Release归还对象池
@@ -443,33 +484,233 @@ func acquirePageContentArena() *pageContentArena {
 	return a
 }
 
-// Release 清理所有指针与字符串引用并将常规容量分配器归还对象池，超大页块直接交由GC回收
+// Release 清理所有指针与字符串引用并将多块slab截断至常规上限后归还对象池，压降跨页堆分配
 func (p *pageContentArena) Release() {
 	if p == nil || !p.inUse.CompareAndSwap(true, false) {
 		return
 	}
 	a := &p.arena
 	a.strSlab = nil
-	if len(a.texts) > 0 {
-		clear(a.texts)
+	if a.textSlabIdx < len(a.textSlabs) {
+		a.textSlabs[a.textSlabIdx] = a.texts
 	}
-	if len(a.paths) > 0 {
-		clear(a.paths)
+	for i := 0; i < len(a.textSlabs); i++ {
+		if i <= a.textSlabIdx {
+			clear(a.textSlabs[i])
+		}
+		if cap(a.textSlabs[i]) > 4096 {
+			a.textSlabs[i] = nil
+		} else {
+			a.textSlabs[i] = a.textSlabs[i][:0]
+		}
 	}
-	if len(a.images) > 0 {
-		clear(a.images)
+	if len(a.textSlabs) > 16 {
+		clear(a.textSlabs[16:])
+		a.textSlabs = a.textSlabs[:16]
 	}
-	if len(a.composites) > 0 {
-		clear(a.composites)
+	a.textSlabIdx = 0
+	if len(a.textSlabs) > 0 {
+		a.texts = a.textSlabs[0][:0]
+	} else {
+		a.texts = nil
 	}
-	if len(a.textCodes) > 0 {
-		clear(a.textCodes)
+	if a.pathSlabIdx < len(a.pathSlabs) {
+		a.pathSlabs[a.pathSlabIdx] = a.paths
 	}
-	if len(a.cgTransforms) > 0 {
-		clear(a.cgTransforms)
+	for i := 0; i < len(a.pathSlabs); i++ {
+		if i <= a.pathSlabIdx {
+			clear(a.pathSlabs[i])
+		}
+		if cap(a.pathSlabs[i]) > 4096 {
+			a.pathSlabs[i] = nil
+		} else {
+			a.pathSlabs[i] = a.pathSlabs[i][:0]
+		}
 	}
-	if len(a.fillColors) > 0 {
-		clear(a.fillColors)
+	if len(a.pathSlabs) > 16 {
+		clear(a.pathSlabs[16:])
+		a.pathSlabs = a.pathSlabs[:16]
+	}
+	a.pathSlabIdx = 0
+	if len(a.pathSlabs) > 0 {
+		a.paths = a.pathSlabs[0][:0]
+	} else {
+		a.paths = nil
+	}
+	if a.imageSlabIdx < len(a.imageSlabs) {
+		a.imageSlabs[a.imageSlabIdx] = a.images
+	}
+	for i := 0; i < len(a.imageSlabs); i++ {
+		if i <= a.imageSlabIdx {
+			clear(a.imageSlabs[i])
+		}
+		if cap(a.imageSlabs[i]) > 4096 {
+			a.imageSlabs[i] = nil
+		} else {
+			a.imageSlabs[i] = a.imageSlabs[i][:0]
+		}
+	}
+	if len(a.imageSlabs) > 8 {
+		clear(a.imageSlabs[8:])
+		a.imageSlabs = a.imageSlabs[:8]
+	}
+	a.imageSlabIdx = 0
+	if len(a.imageSlabs) > 0 {
+		a.images = a.imageSlabs[0][:0]
+	} else {
+		a.images = nil
+	}
+	if a.compositeSlabIdx < len(a.compositeSlabs) {
+		a.compositeSlabs[a.compositeSlabIdx] = a.composites
+	}
+	for i := 0; i < len(a.compositeSlabs); i++ {
+		if i <= a.compositeSlabIdx {
+			clear(a.compositeSlabs[i])
+		}
+		if cap(a.compositeSlabs[i]) > 4096 {
+			a.compositeSlabs[i] = nil
+		} else {
+			a.compositeSlabs[i] = a.compositeSlabs[i][:0]
+		}
+	}
+	if len(a.compositeSlabs) > 8 {
+		clear(a.compositeSlabs[8:])
+		a.compositeSlabs = a.compositeSlabs[:8]
+	}
+	a.compositeSlabIdx = 0
+	if len(a.compositeSlabs) > 0 {
+		a.composites = a.compositeSlabs[0][:0]
+	} else {
+		a.composites = nil
+	}
+	if a.textCodeSlabIdx < len(a.textCodeSlabs) {
+		a.textCodeSlabs[a.textCodeSlabIdx] = a.textCodes
+	}
+	for i := 0; i < len(a.textCodeSlabs); i++ {
+		if i <= a.textCodeSlabIdx {
+			clear(a.textCodeSlabs[i])
+		}
+		if cap(a.textCodeSlabs[i]) > 4096 {
+			a.textCodeSlabs[i] = nil
+		} else {
+			a.textCodeSlabs[i] = a.textCodeSlabs[i][:0]
+		}
+	}
+	if len(a.textCodeSlabs) > 16 {
+		clear(a.textCodeSlabs[16:])
+		a.textCodeSlabs = a.textCodeSlabs[:16]
+	}
+	a.textCodeSlabIdx = 0
+	if len(a.textCodeSlabs) > 0 {
+		a.textCodes = a.textCodeSlabs[0][:0]
+	} else {
+		a.textCodes = nil
+	}
+	if a.cgSlabIdx < len(a.cgTransformSlabs) {
+		a.cgTransformSlabs[a.cgSlabIdx] = a.cgTransforms
+	}
+	for i := 0; i < len(a.cgTransformSlabs); i++ {
+		if i <= a.cgSlabIdx {
+			clear(a.cgTransformSlabs[i])
+		}
+		if cap(a.cgTransformSlabs[i]) > 4096 {
+			a.cgTransformSlabs[i] = nil
+		} else {
+			a.cgTransformSlabs[i] = a.cgTransformSlabs[i][:0]
+		}
+	}
+	if len(a.cgTransformSlabs) > 8 {
+		clear(a.cgTransformSlabs[8:])
+		a.cgTransformSlabs = a.cgTransformSlabs[:8]
+	}
+	a.cgSlabIdx = 0
+	if len(a.cgTransformSlabs) > 0 {
+		a.cgTransforms = a.cgTransformSlabs[0][:0]
+	} else {
+		a.cgTransforms = nil
+	}
+	if a.fillColorSlabIdx < len(a.fillColorSlabs) {
+		a.fillColorSlabs[a.fillColorSlabIdx] = a.fillColors
+	}
+	for i := 0; i < len(a.fillColorSlabs); i++ {
+		if i <= a.fillColorSlabIdx {
+			clear(a.fillColorSlabs[i])
+		}
+		if cap(a.fillColorSlabs[i]) > 4096 {
+			a.fillColorSlabs[i] = nil
+		} else {
+			a.fillColorSlabs[i] = a.fillColorSlabs[i][:0]
+		}
+	}
+	if len(a.fillColorSlabs) > 16 {
+		clear(a.fillColorSlabs[16:])
+		a.fillColorSlabs = a.fillColorSlabs[:16]
+	}
+	a.fillColorSlabIdx = 0
+	if len(a.fillColorSlabs) > 0 {
+		a.fillColors = a.fillColorSlabs[0][:0]
+	} else {
+		a.fillColors = nil
+	}
+	if a.boolSlabIdx < len(a.boolSlabs) {
+		a.boolSlabs[a.boolSlabIdx] = a.bools
+	}
+	for i := 0; i < len(a.boolSlabs); i++ {
+		if cap(a.boolSlabs[i]) > 4096 {
+			a.boolSlabs[i] = nil
+		} else {
+			a.boolSlabs[i] = a.boolSlabs[i][:0]
+		}
+	}
+	if len(a.boolSlabs) > 16 {
+		clear(a.boolSlabs[16:])
+		a.boolSlabs = a.boolSlabs[:16]
+	}
+	a.boolSlabIdx = 0
+	if len(a.boolSlabs) > 0 {
+		a.bools = a.boolSlabs[0][:0]
+	} else {
+		a.bools = nil
+	}
+	if a.intSlabIdx < len(a.intSlabs) {
+		a.intSlabs[a.intSlabIdx] = a.ints
+	}
+	for i := 0; i < len(a.intSlabs); i++ {
+		if cap(a.intSlabs[i]) > 4096 {
+			a.intSlabs[i] = nil
+		} else {
+			a.intSlabs[i] = a.intSlabs[i][:0]
+		}
+	}
+	if len(a.intSlabs) > 16 {
+		clear(a.intSlabs[16:])
+		a.intSlabs = a.intSlabs[:16]
+	}
+	a.intSlabIdx = 0
+	if len(a.intSlabs) > 0 {
+		a.ints = a.intSlabs[0][:0]
+	} else {
+		a.ints = nil
+	}
+	if a.floatSlabIdx < len(a.floatSlabs) {
+		a.floatSlabs[a.floatSlabIdx] = a.floats
+	}
+	for i := 0; i < len(a.floatSlabs); i++ {
+		if cap(a.floatSlabs[i]) > 4096 {
+			a.floatSlabs[i] = nil
+		} else {
+			a.floatSlabs[i] = a.floatSlabs[i][:0]
+		}
+	}
+	if len(a.floatSlabs) > 16 {
+		clear(a.floatSlabs[16:])
+		a.floatSlabs = a.floatSlabs[:16]
+	}
+	a.floatSlabIdx = 0
+	if len(a.floatSlabs) > 0 {
+		a.floats = a.floatSlabs[0][:0]
+	} else {
+		a.floats = nil
 	}
 	if cap(a.objects) > 0 {
 		clear(a.objects[:cap(a.objects)])
@@ -477,23 +718,16 @@ func (p *pageContentArena) Release() {
 	if cap(a.layers) > 0 {
 		clear(a.layers[:cap(a.layers)])
 	}
-	if cap(a.texts) > 2048 || cap(a.paths) > 2048 || cap(a.images) > 512 || cap(a.composites) > 512 ||
-		cap(a.textCodes) > 4096 || cap(a.cgTransforms) > 1024 || cap(a.fillColors) > 2048 ||
-		cap(a.objects) > 4096 || cap(a.layers) > 64 || cap(a.bools) > 4096 || cap(a.ints) > 2048 || cap(a.floats) > 2048 {
-		return
+	if cap(a.objects) > 4096 {
+		a.objects = make([]GraphicObject, 0, 256)
+	} else {
+		a.objects = a.objects[:0]
 	}
-	a.texts = a.texts[:0]
-	a.paths = a.paths[:0]
-	a.images = a.images[:0]
-	a.composites = a.composites[:0]
-	a.textCodes = a.textCodes[:0]
-	a.cgTransforms = a.cgTransforms[:0]
-	a.fillColors = a.fillColors[:0]
-	a.objects = a.objects[:0]
-	a.layers = a.layers[:0]
-	a.bools = a.bools[:0]
-	a.ints = a.ints[:0]
-	a.floats = a.floats[:0]
+	if cap(a.layers) > 64 {
+		a.layers = make([]Layer, 0, 4)
+	} else {
+		a.layers = a.layers[:0]
+	}
 	pageContentArenaPool.Put(p)
 }
 
@@ -574,11 +808,27 @@ func (o *GraphicObject) setCompositeState(state editorCompositeState) {
 // 返回: *TextObject 文本对象指针
 func (a *graphicObjectArena) allocText() *TextObject {
 	if len(a.texts) == cap(a.texts) {
-		size := 16
-		if cap(a.texts) > 0 {
-			size = min(cap(a.texts)*2, 256)
+		if a.pooled {
+			if a.textSlabIdx < len(a.textSlabs) {
+				a.textSlabs[a.textSlabIdx] = a.texts
+			}
+			a.textSlabIdx++
+			if a.textSlabIdx < len(a.textSlabs) {
+				a.texts = a.textSlabs[a.textSlabIdx][:0]
+			} else {
+				size := 256
+				a.texts = make([]TextObject, 0, size)
+				if len(a.textSlabs) < 16 {
+					a.textSlabs = append(a.textSlabs, a.texts)
+				}
+			}
+		} else {
+			size := 16
+			if cap(a.texts) > 0 {
+				size = min(cap(a.texts)*2, 256)
+			}
+			a.texts = make([]TextObject, 0, size)
 		}
-		a.texts = make([]TextObject, 0, size)
 	}
 	idx := len(a.texts)
 	a.texts = a.texts[:idx+1]
@@ -589,11 +839,27 @@ func (a *graphicObjectArena) allocText() *TextObject {
 // 返回: *PathObject 路径对象指针
 func (a *graphicObjectArena) allocPath() *PathObject {
 	if len(a.paths) == cap(a.paths) {
-		size := 16
-		if cap(a.paths) > 0 {
-			size = min(cap(a.paths)*2, 256)
+		if a.pooled {
+			if a.pathSlabIdx < len(a.pathSlabs) {
+				a.pathSlabs[a.pathSlabIdx] = a.paths
+			}
+			a.pathSlabIdx++
+			if a.pathSlabIdx < len(a.pathSlabs) {
+				a.paths = a.pathSlabs[a.pathSlabIdx][:0]
+			} else {
+				size := 256
+				a.paths = make([]PathObject, 0, size)
+				if len(a.pathSlabs) < 16 {
+					a.pathSlabs = append(a.pathSlabs, a.paths)
+				}
+			}
+		} else {
+			size := 16
+			if cap(a.paths) > 0 {
+				size = min(cap(a.paths)*2, 256)
+			}
+			a.paths = make([]PathObject, 0, size)
 		}
-		a.paths = make([]PathObject, 0, size)
 	}
 	idx := len(a.paths)
 	a.paths = a.paths[:idx+1]
@@ -604,11 +870,27 @@ func (a *graphicObjectArena) allocPath() *PathObject {
 // 返回: *ImageObject 图像对象指针
 func (a *graphicObjectArena) allocImage() *ImageObject {
 	if len(a.images) == cap(a.images) {
-		size := 4
-		if cap(a.images) > 0 {
-			size = min(cap(a.images)*2, 64)
+		if a.pooled {
+			if a.imageSlabIdx < len(a.imageSlabs) {
+				a.imageSlabs[a.imageSlabIdx] = a.images
+			}
+			a.imageSlabIdx++
+			if a.imageSlabIdx < len(a.imageSlabs) {
+				a.images = a.imageSlabs[a.imageSlabIdx][:0]
+			} else {
+				size := 64
+				a.images = make([]ImageObject, 0, size)
+				if len(a.imageSlabs) < 8 {
+					a.imageSlabs = append(a.imageSlabs, a.images)
+				}
+			}
+		} else {
+			size := 4
+			if cap(a.images) > 0 {
+				size = min(cap(a.images)*2, 64)
+			}
+			a.images = make([]ImageObject, 0, size)
 		}
-		a.images = make([]ImageObject, 0, size)
 	}
 	idx := len(a.images)
 	a.images = a.images[:idx+1]
@@ -619,11 +901,27 @@ func (a *graphicObjectArena) allocImage() *ImageObject {
 // 返回: *CompositeObject 复合对象指针
 func (a *graphicObjectArena) allocComposite() *CompositeObject {
 	if len(a.composites) == cap(a.composites) {
-		size := 4
-		if cap(a.composites) > 0 {
-			size = min(cap(a.composites)*2, 64)
+		if a.pooled {
+			if a.compositeSlabIdx < len(a.compositeSlabs) {
+				a.compositeSlabs[a.compositeSlabIdx] = a.composites
+			}
+			a.compositeSlabIdx++
+			if a.compositeSlabIdx < len(a.compositeSlabs) {
+				a.composites = a.compositeSlabs[a.compositeSlabIdx][:0]
+			} else {
+				size := 64
+				a.composites = make([]CompositeObject, 0, size)
+				if len(a.compositeSlabs) < 8 {
+					a.compositeSlabs = append(a.compositeSlabs, a.composites)
+				}
+			}
+		} else {
+			size := 4
+			if cap(a.composites) > 0 {
+				size = min(cap(a.composites)*2, 64)
+			}
+			a.composites = make([]CompositeObject, 0, size)
 		}
-		a.composites = make([]CompositeObject, 0, size)
 	}
 	idx := len(a.composites)
 	a.composites = a.composites[:idx+1]
@@ -635,11 +933,26 @@ func (a *graphicObjectArena) allocComposite() *CompositeObject {
 // 返回: []TextCode 单元素切片
 func (a *graphicObjectArena) allocTextCode(code TextCode) []TextCode {
 	if len(a.textCodes) == cap(a.textCodes) {
-		size := 16
-		if cap(a.textCodes) > 0 {
-			size = min(cap(a.textCodes)*2, 256)
+		if a.pooled {
+			if a.textCodeSlabIdx < len(a.textCodeSlabs) {
+				a.textCodeSlabs[a.textCodeSlabIdx] = a.textCodes
+			}
+			a.textCodeSlabIdx++
+			if a.textCodeSlabIdx < len(a.textCodeSlabs) {
+				a.textCodes = a.textCodeSlabs[a.textCodeSlabIdx][:0]
+			} else {
+				a.textCodes = make([]TextCode, 0, 512)
+				if len(a.textCodeSlabs) < 16 {
+					a.textCodeSlabs = append(a.textCodeSlabs, a.textCodes)
+				}
+			}
+		} else {
+			size := 16
+			if cap(a.textCodes) > 0 {
+				size = min(cap(a.textCodes)*2, 256)
+			}
+			a.textCodes = make([]TextCode, 0, size)
 		}
-		a.textCodes = make([]TextCode, 0, size)
 	}
 	idx := len(a.textCodes)
 	a.textCodes = a.textCodes[:idx+1]
@@ -655,15 +968,37 @@ func (a *graphicObjectArena) allocTextCodes(src []TextCode) []TextCode {
 	if n == 0 {
 		return nil
 	}
+	if a.pooled && n > 512 {
+		out := make([]TextCode, n)
+		copy(out, src)
+		return out
+	}
 	if cap(a.textCodes)-len(a.textCodes) < n {
-		size := 32
-		if cap(a.textCodes) > 0 {
-			size = min(cap(a.textCodes)*2, 512)
+		if a.pooled {
+			if a.textCodeSlabIdx < len(a.textCodeSlabs) {
+				a.textCodeSlabs[a.textCodeSlabIdx] = a.textCodes
+			}
+			a.textCodeSlabIdx++
+			if a.textCodeSlabIdx < len(a.textCodeSlabs) && cap(a.textCodeSlabs[a.textCodeSlabIdx]) >= n {
+				a.textCodes = a.textCodeSlabs[a.textCodeSlabIdx][:0]
+			} else {
+				a.textCodes = make([]TextCode, 0, 512)
+				if a.textCodeSlabIdx < len(a.textCodeSlabs) {
+					a.textCodeSlabs[a.textCodeSlabIdx] = a.textCodes
+				} else if len(a.textCodeSlabs) < 16 {
+					a.textCodeSlabs = append(a.textCodeSlabs, a.textCodes)
+				}
+			}
+		} else {
+			size := 32
+			if cap(a.textCodes) > 0 {
+				size = min(cap(a.textCodes)*2, 512)
+			}
+			if size < n {
+				size = n
+			}
+			a.textCodes = make([]TextCode, 0, size)
 		}
-		if size < n {
-			size = n
-		}
-		a.textCodes = make([]TextCode, 0, size)
 	}
 	start := len(a.textCodes)
 	a.textCodes = a.textCodes[:start+n]
@@ -679,15 +1014,37 @@ func (a *graphicObjectArena) allocCGTransforms(src []CGTransform) []CGTransform 
 	if n == 0 {
 		return nil
 	}
+	if a.pooled && n > 512 {
+		out := make([]CGTransform, n)
+		copy(out, src)
+		return out
+	}
 	if cap(a.cgTransforms)-len(a.cgTransforms) < n {
-		size := 32
-		if cap(a.cgTransforms) > 0 {
-			size = min(cap(a.cgTransforms)*2, 512)
+		if a.pooled {
+			if a.cgSlabIdx < len(a.cgTransformSlabs) {
+				a.cgTransformSlabs[a.cgSlabIdx] = a.cgTransforms
+			}
+			a.cgSlabIdx++
+			if a.cgSlabIdx < len(a.cgTransformSlabs) && cap(a.cgTransformSlabs[a.cgSlabIdx]) >= n {
+				a.cgTransforms = a.cgTransformSlabs[a.cgSlabIdx][:0]
+			} else {
+				a.cgTransforms = make([]CGTransform, 0, 512)
+				if a.cgSlabIdx < len(a.cgTransformSlabs) {
+					a.cgTransformSlabs[a.cgSlabIdx] = a.cgTransforms
+				} else if len(a.cgTransformSlabs) < 8 {
+					a.cgTransformSlabs = append(a.cgTransformSlabs, a.cgTransforms)
+				}
+			}
+		} else {
+			size := 32
+			if cap(a.cgTransforms) > 0 {
+				size = min(cap(a.cgTransforms)*2, 512)
+			}
+			if size < n {
+				size = n
+			}
+			a.cgTransforms = make([]CGTransform, 0, size)
 		}
-		if size < n {
-			size = n
-		}
-		a.cgTransforms = make([]CGTransform, 0, size)
 	}
 	start := len(a.cgTransforms)
 	a.cgTransforms = a.cgTransforms[:start+n]
@@ -699,11 +1056,26 @@ func (a *graphicObjectArena) allocCGTransforms(src []CGTransform) []CGTransform 
 // 返回: *FillColor 颜色指针
 func (a *graphicObjectArena) allocFillColor() *FillColor {
 	if len(a.fillColors) == cap(a.fillColors) {
-		size := 16
-		if cap(a.fillColors) > 0 {
-			size = min(cap(a.fillColors)*2, 256)
+		if a.pooled {
+			if a.fillColorSlabIdx < len(a.fillColorSlabs) {
+				a.fillColorSlabs[a.fillColorSlabIdx] = a.fillColors
+			}
+			a.fillColorSlabIdx++
+			if a.fillColorSlabIdx < len(a.fillColorSlabs) {
+				a.fillColors = a.fillColorSlabs[a.fillColorSlabIdx][:0]
+			} else {
+				a.fillColors = make([]FillColor, 0, 256)
+				if len(a.fillColorSlabs) < 16 {
+					a.fillColorSlabs = append(a.fillColorSlabs, a.fillColors)
+				}
+			}
+		} else {
+			size := 16
+			if cap(a.fillColors) > 0 {
+				size = min(cap(a.fillColors)*2, 256)
+			}
+			a.fillColors = make([]FillColor, 0, size)
 		}
-		a.fillColors = make([]FillColor, 0, size)
 	}
 	idx := len(a.fillColors)
 	a.fillColors = a.fillColors[:idx+1]
@@ -715,11 +1087,26 @@ func (a *graphicObjectArena) allocFillColor() *FillColor {
 // 返回: *bool 布尔指针
 func (a *graphicObjectArena) allocBool(v bool) *bool {
 	if len(a.bools) == cap(a.bools) {
-		size := 32
-		if cap(a.bools) > 0 {
-			size = min(cap(a.bools)*2, 256)
+		if a.pooled {
+			if a.boolSlabIdx < len(a.boolSlabs) {
+				a.boolSlabs[a.boolSlabIdx] = a.bools
+			}
+			a.boolSlabIdx++
+			if a.boolSlabIdx < len(a.boolSlabs) {
+				a.bools = a.boolSlabs[a.boolSlabIdx][:0]
+			} else {
+				a.bools = make([]bool, 0, 256)
+				if len(a.boolSlabs) < 16 {
+					a.boolSlabs = append(a.boolSlabs, a.bools)
+				}
+			}
+		} else {
+			size := 32
+			if cap(a.bools) > 0 {
+				size = min(cap(a.bools)*2, 256)
+			}
+			a.bools = make([]bool, 0, size)
 		}
-		a.bools = make([]bool, 0, size)
 	}
 	idx := len(a.bools)
 	a.bools = a.bools[:idx+1]
@@ -732,11 +1119,26 @@ func (a *graphicObjectArena) allocBool(v bool) *bool {
 // 返回: *int 整数指针
 func (a *graphicObjectArena) allocInt(v int) *int {
 	if len(a.ints) == cap(a.ints) {
-		size := 16
-		if cap(a.ints) > 0 {
-			size = min(cap(a.ints)*2, 128)
+		if a.pooled {
+			if a.intSlabIdx < len(a.intSlabs) {
+				a.intSlabs[a.intSlabIdx] = a.ints
+			}
+			a.intSlabIdx++
+			if a.intSlabIdx < len(a.intSlabs) {
+				a.ints = a.intSlabs[a.intSlabIdx][:0]
+			} else {
+				a.ints = make([]int, 0, 128)
+				if len(a.intSlabs) < 16 {
+					a.intSlabs = append(a.intSlabs, a.ints)
+				}
+			}
+		} else {
+			size := 16
+			if cap(a.ints) > 0 {
+				size = min(cap(a.ints)*2, 128)
+			}
+			a.ints = make([]int, 0, size)
 		}
-		a.ints = make([]int, 0, size)
 	}
 	idx := len(a.ints)
 	a.ints = a.ints[:idx+1]
@@ -749,11 +1151,26 @@ func (a *graphicObjectArena) allocInt(v int) *int {
 // 返回: *float64 浮点指针
 func (a *graphicObjectArena) allocFloat64(v float64) *float64 {
 	if len(a.floats) == cap(a.floats) {
-		size := 16
-		if cap(a.floats) > 0 {
-			size = min(cap(a.floats)*2, 128)
+		if a.pooled {
+			if a.floatSlabIdx < len(a.floatSlabs) {
+				a.floatSlabs[a.floatSlabIdx] = a.floats
+			}
+			a.floatSlabIdx++
+			if a.floatSlabIdx < len(a.floatSlabs) {
+				a.floats = a.floatSlabs[a.floatSlabIdx][:0]
+			} else {
+				a.floats = make([]float64, 0, 128)
+				if len(a.floatSlabs) < 16 {
+					a.floatSlabs = append(a.floatSlabs, a.floats)
+				}
+			}
+		} else {
+			size := 16
+			if cap(a.floats) > 0 {
+				size = min(cap(a.floats)*2, 128)
+			}
+			a.floats = make([]float64, 0, size)
 		}
-		a.floats = make([]float64, 0, size)
 	}
 	idx := len(a.floats)
 	a.floats = a.floats[:idx+1]

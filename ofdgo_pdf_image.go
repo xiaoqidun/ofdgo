@@ -56,6 +56,11 @@ var pdfSharedPNGEncoder = gfxgo.NewPNGEncoder()
 // pdfCMYKRowPool 复用CMYK快速无损TIFF的行差分缓冲，降低大图峰值分配
 var pdfCMYKRowPool sync.Pool
 
+// pdfEncodeBufPool 跨图像编码复用4MB以内的临时字节缓冲以消除反复扩容分配
+var pdfEncodeBufPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
+}
+
 // pdfImageStats 保存单遍像素扫描提取的不透明度、二值性、灰度与色彩数特性
 type pdfImageStats struct {
 	opaque     bool
@@ -170,6 +175,24 @@ type pdfSharedImageCache struct {
 	compEntries map[pdfSharedCompKey][]*pdfSharedCompEntry
 	compOrder   list.List
 	compUsed    int
+}
+
+// acquirePDFEncodeBuf 从有界缓冲池借用已清空的图像编码字节缓冲
+// 返回: *bytes.Buffer 可复用字节缓冲
+func acquirePDFEncodeBuf() *bytes.Buffer {
+	buf := pdfEncodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+// releasePDFEncodeBuf 归还图像编码字节缓冲至池中，超过4MB上限的缓冲直接丢弃以防滞留峰值内存
+// 入参: buf 待归还字节缓冲
+func releasePDFEncodeBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > 4<<20 {
+		return
+	}
+	buf.Reset()
+	pdfEncodeBufPool.Put(buf)
 }
 
 // newPDFSharedImageCacheWithRuntime 创建接入Runtime内存预算的跨工作协程有界LRU图像编码缓存
@@ -1320,28 +1343,30 @@ func encodeLossyPhotoCandidate(ctx context.Context, decoded image.Image, workers
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	var jpgBuf bytes.Buffer
-	if err := encodePDFJPEGModeContext(ctx, &jpgBuf, decoded, pdfPhotoJPEGQuality, workers, !fastPreview); err != nil {
+	jpgBuf := acquirePDFEncodeBuf()
+	defer releasePDFEncodeBuf(jpgBuf)
+	if err := encodePDFJPEGModeContext(ctx, jpgBuf, decoded, pdfPhotoJPEGQuality, workers, !fastPreview); err != nil {
 		return nil, false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
 	if fastPreview {
-		return jpgBuf.Bytes(), true, nil
+		return bytes.Clone(jpgBuf.Bytes()), true, nil
 	}
 	b := decoded.Bounds()
 	pixels := int64(b.Dx()) * int64(b.Dy())
 	if pixels < pdfPhotoMinPixels || pdfImageMostlyFlat(decoded) || int64(jpgBuf.Len())*4 >= pixels*3 {
-		var pngBuf bytes.Buffer
-		if err := encodePDFPNGContext(ctx, &pngBuf, decoded, true, workers); err == nil && pngBuf.Len() <= jpgBuf.Len() {
-			return pngBuf.Bytes(), false, nil
+		pngBuf := acquirePDFEncodeBuf()
+		defer releasePDFEncodeBuf(pngBuf)
+		if err := encodePDFPNGContext(ctx, pngBuf, decoded, true, workers); err == nil && pngBuf.Len() <= jpgBuf.Len() {
+			return bytes.Clone(pngBuf.Bytes()), false, nil
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
 	}
-	return jpgBuf.Bytes(), true, nil
+	return bytes.Clone(jpgBuf.Bytes()), true, nil
 }
 
 // pdfImageIsBinary 检查已解码图像是否仅包含纯黑纯白不透明像素
@@ -1441,8 +1466,9 @@ func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers, png
 	if !pdfImageIsBinary(decoded) {
 		return nil, "", image.Point{}, decoded, false, nil
 	}
-	var jb2Buf bytes.Buffer
-	if err := jbig2.EncodeContext(ctx, &jb2Buf, decoded, nil); err != nil {
+	jb2Buf := acquirePDFEncodeBuf()
+	defer releasePDFEncodeBuf(jb2Buf)
+	if err := jbig2.EncodeContext(ctx, jb2Buf, decoded, nil); err != nil {
 		if ctx.Err() != nil {
 			return nil, "", image.Point{}, nil, false, ctx.Err()
 		}
@@ -1450,15 +1476,16 @@ func tryDirectBinaryJBIG2(ctx context.Context, source *pdfgo.Image, workers, png
 	}
 	size := decoded.Bounds().Size()
 	if uint64(size.X)*uint64(size.Y) < 4096 {
-		var pngBuf bytes.Buffer
-		if err := encodePDFPNGLevelContext(ctx, &pngBuf, decoded, true, workers, pngLevel); err == nil && pngBuf.Len() <= jb2Buf.Len() {
-			return pngBuf.Bytes(), "png", size, nil, true, nil
+		pngBuf := acquirePDFEncodeBuf()
+		defer releasePDFEncodeBuf(pngBuf)
+		if err := encodePDFPNGLevelContext(ctx, pngBuf, decoded, true, workers, pngLevel); err == nil && pngBuf.Len() <= jb2Buf.Len() {
+			return bytes.Clone(pngBuf.Bytes()), "png", size, nil, true, nil
 		}
 		if ctx.Err() != nil {
 			return nil, "", image.Point{}, nil, false, ctx.Err()
 		}
 	}
-	return jb2Buf.Bytes(), "jbig2", size, nil, true, nil
+	return bytes.Clone(jb2Buf.Bytes()), "jbig2", size, nil, true, nil
 }
 
 // setRefCounts 注入预扫描得到的PDF图像间接引用频次，仅对多处引用图像启用跨Goroutine缓存
@@ -2027,25 +2054,25 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 				}
 			}
 			if encodeErr == nil && len(data) == 0 {
-				var encoded bytes.Buffer
+				encoded := acquirePDFEncodeBuf()
 				if decoded != nil {
 					if !hasStats {
 						stats = pdfInspectImage(decoded)
 					}
-					encodeErr = encodePDFPNGInspectContext(p.ctx, &encoded, decoded, stats, workers, pngLevel, p.fastPreview)
+					encodeErr = encodePDFPNGInspectContext(p.ctx, encoded, decoded, stats, workers, pngLevel, p.fastPreview)
 					if encodeErr == nil {
-						data, format, size = encoded.Bytes(), "png", decoded.Bounds().Size()
+						data, format, size = bytes.Clone(encoded.Bytes()), "png", decoded.Bounds().Size()
 						prepared = !stats.binary
 					}
 				} else {
 					preserveICC := p.warning != nil || effectiveSource.Intent == "" || effectiveSource.Intent == "RelativeColorimetric"
-					encodeErr = effectiveSource.EncodePNGWithOptions(p.ctx, &encoded, pdfgo.PNGEncodeOptions{
+					encodeErr = effectiveSource.EncodePNGWithOptions(p.ctx, encoded, pdfgo.PNGEncodeOptions{
 						CompressionLevel: pngLevel,
 						AllowTRNS:        true,
 						PreserveICC:      preserveICC,
 					})
 					if encodeErr == nil {
-						data = encoded.Bytes()
+						data = bytes.Clone(encoded.Bytes())
 						if pngSize, bitDepth, colorType, ok := pdfInspectPNGHeader(data); ok {
 							size, format = pngSize, "png"
 							if colorType == 2 || colorType == 4 || colorType == 6 || bitDepth == 16 {
@@ -2054,6 +2081,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 						}
 					}
 				}
+				releasePDFEncodeBuf(encoded)
 			}
 			if encodeErr == nil && !effectiveSource.ImageMask && p.compression.Mode == CompressionLossy {
 				if !optimized {

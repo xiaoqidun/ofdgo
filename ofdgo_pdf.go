@@ -1696,7 +1696,12 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.maskClipFailed = nil
 	p.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
 	p.compositeCache = nil
-	p.compositeNodes = nil
+	clear(p.compositeNodes)
+	if cap(p.compositeNodes) > 8192 {
+		p.compositeNodes = nil
+	} else {
+		p.compositeNodes = p.compositeNodes[:0]
+	}
 	p.compositeSpace = nil
 	p.compositeBackdropPage = nil
 	p.compositeBackdropLoaded = false
@@ -1736,7 +1741,12 @@ func (p *pdfImporter) clearPageState() {
 	p.preRenderChainValid = false
 	p.currentAnnotIndex = -1
 	p.compositeCache = nil
-	p.compositeNodes = nil
+	clear(p.compositeNodes)
+	if cap(p.compositeNodes) > 8192 {
+		p.compositeNodes = nil
+	} else {
+		p.compositeNodes = p.compositeNodes[:0]
+	}
 	p.compositeSpace = nil
 	p.compositeBackdropPage = nil
 	p.compositeBackdropLoaded = false

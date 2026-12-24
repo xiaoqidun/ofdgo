@@ -18,8 +18,11 @@ package webview
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -119,7 +122,98 @@ func stripWASMPreload(data []byte) []byte {
 	return out
 }
 
-// themeIndexWithETag 获取并按主题、材质与宿主深浅色状态缓存渲染后的首页字节与强ETag
+// defaultTitleBarGeometry 返回当前桌面平台内容标题栏的冷启动逻辑像素默认几何，消除首屏布局跳动
+// 返回: guigo.TitleBarInfo 平台默认标题栏几何信息
+func defaultTitleBarGeometry() guigo.TitleBarInfo {
+	if runtime.GOOS == "windows" {
+		return guigo.TitleBarInfo{Height: 32, Left: 0, Right: 138, Active: true, Maximized: true}
+	}
+	return guigo.TitleBarInfo{Height: 36, Left: 0, Right: 108, Active: true, Maximized: true}
+}
+
+// sanitizeNonNegFinite 将非有限或非正的浮点像素值归零
+// 入参: value 原始逻辑像素值
+// 返回: float64 规整后的非负有限浮点值
+func sanitizeNonNegFinite(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0
+	}
+	return value
+}
+
+// sanitizeTitleBarInfo 校验标题栏高度并规整左右留白为非负有限值
+// 入参: info 原始原生标题栏几何信息
+// 返回: guigo.TitleBarInfo 规整后的标题栏几何信息, bool 高度是否合法有效
+func sanitizeTitleBarInfo(info guigo.TitleBarInfo) (guigo.TitleBarInfo, bool) {
+	if math.IsNaN(info.Height) || math.IsInf(info.Height, 0) || info.Height <= 0 {
+		return guigo.TitleBarInfo{}, false
+	}
+	info.Left = sanitizeNonNegFinite(info.Left)
+	info.Right = sanitizeNonNegFinite(info.Right)
+	return info, true
+}
+
+// formatCSSPixels 将逻辑像素浮点值规范格式化为紧凑CSS像素文本，非有限或负值归零
+// 入参: value 逻辑像素值
+// 返回: string 带px后缀的紧凑CSS数值文本
+func formatCSSPixels(value float64) string {
+	clean := sanitizeNonNegFinite(value)
+	if clean == 0 {
+		return "0px"
+	}
+	rounded := math.Round(clean*100) / 100
+	return strconv.FormatFloat(rounded, 'f', -1, 64) + "px"
+}
+
+// buildTitleBarStyleVars 构造同时覆盖现有CSS与规范别名的初始标题栏几何内联变量文本
+// 入参: info 初始标题栏几何信息
+// 返回: string 内联CSS变量声明文本
+func buildTitleBarStyleVars(info guigo.TitleBarInfo) string {
+	h := formatCSSPixels(info.Height)
+	l := formatCSSPixels(info.Left)
+	r := formatCSSPixels(info.Right)
+	return "--titlebar-height:" + h + ";--titlebar-left:" + l + ";--titlebar-right:" + r +
+		";--ofdgo-titlebar-height:" + h + ";--ofdgo-titlebar-left-inset:" + l + ";--ofdgo-titlebar-right-inset:" + r + ";"
+}
+
+// updateTitleBarGeometry 缓存最新原生标题栏几何状态供首页HTML注入与重载复用
+// 入参: info 原生标题栏几何信息
+func (h *host) updateTitleBarGeometry(info guigo.TitleBarInfo) {
+	clean, ok := sanitizeTitleBarInfo(info)
+	if !ok {
+		return
+	}
+	h.configMu.Lock()
+	h.titleBar = clean
+	h.titleBarReady = true
+	h.configMu.Unlock()
+}
+
+// initialTitleBarGeometry 无STA阻塞地读取首页注入所需的初始标题栏几何信息
+// 返回: guigo.TitleBarInfo 有效标题栏几何信息
+func (h *host) initialTitleBarGeometry() guigo.TitleBarInfo {
+	h.configMu.Lock()
+	if h.titleBarReady {
+		info := h.titleBar
+		h.configMu.Unlock()
+		if clean, ok := sanitizeTitleBarInfo(info); ok {
+			return clean
+		}
+	} else {
+		h.configMu.Unlock()
+	}
+	if h.titleBarInfoFn != nil {
+		if info, err := h.titleBarInfoFn(); err == nil {
+			if clean, ok := sanitizeTitleBarInfo(info); ok {
+				h.updateTitleBarGeometry(clean)
+				return clean
+			}
+		}
+	}
+	return defaultTitleBarGeometry()
+}
+
+// themeIndexWithETag 获取并按主题、材质、宿主深浅色与初始标题栏几何缓存渲染后的首页字节与强ETag
 // 返回: []byte 页面内容, string 强ETag, error 资源读取错误
 func (h *host) themeIndexWithETag() ([]byte, string, error) {
 	h.configMu.Lock()
@@ -150,7 +244,9 @@ func (h *host) themeIndexWithETag() ([]byte, string, error) {
 	default:
 		material = string(guigo.WindowSolid)
 	}
-	cacheKey := theme + "|" + material + "|" + strconv.FormatBool(hostDark)
+	tb := h.initialTitleBarGeometry()
+	tbStyle := buildTitleBarStyleVars(tb)
+	cacheKey := theme + "|" + material + "|" + strconv.FormatBool(hostDark) + "|" + tbStyle + "|" + strconv.FormatBool(tb.Active) + "|" + strconv.FormatBool(tb.Maximized)
 	h.configMu.Lock()
 	if h.themeIndexKey == cacheKey && len(h.themeIndexData) > 0 {
 		cachedData, cachedETag := h.themeIndexData, h.themeIndexETag
@@ -176,10 +272,27 @@ func (h *host) themeIndexWithETag() ([]byte, string, error) {
 	if windowMaterial(material) != guigo.WindowSolid {
 		background = " data-window-material"
 	}
-	data = bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme="`+effectiveTheme+`" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+`>`), 1)
+	data = bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme="`+effectiveTheme+`" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+` style="`+tbStyle+`">`), 1)
+	data = bytes.Replace(data, []byte(`<div id="documentTitleBar" class="document-titlebar">`), []byte(`<div id="documentTitleBar" class="document-titlebar" data-active="`+strconv.FormatBool(tb.Active)+`" data-maximized="`+strconv.FormatBool(tb.Maximized)+`">`), 1)
 	data = stripWASMPreload(data)
+	tbJSON, marshalErr := json.Marshal(struct {
+		Height    float64 `json:"height"`
+		Left      float64 `json:"left"`
+		Right     float64 `json:"right"`
+		Active    bool    `json:"active"`
+		Maximized bool    `json:"maximized"`
+	}{
+		Height:    math.Round(sanitizeNonNegFinite(tb.Height)*100) / 100,
+		Left:      math.Round(sanitizeNonNegFinite(tb.Left)*100) / 100,
+		Right:     math.Round(sanitizeNonNegFinite(tb.Right)*100) / 100,
+		Active:    tb.Active,
+		Maximized: tb.Maximized,
+	})
+	if marshalErr != nil || len(tbJSON) == 0 {
+		tbJSON = []byte("{}")
+	}
 	themeScript := []byte(`<script src="./ofdgo_theme.js"></script>`)
-	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
+	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;window.__OFDGO_TITLEBAR_INFO__=` + string(tbJSON) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
 	rendered := bytes.Replace(data, themeScript, inject, 1)
 	etag := contentETag(rendered)
 	h.configMu.Lock()

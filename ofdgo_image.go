@@ -25,6 +25,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math/bits"
 	"path"
 	"slices"
 	"strings"
@@ -36,6 +37,14 @@ import (
 
 // imageCacheLimit 限制图片缓存的编码数据及预计解码内存
 const imageCacheLimit = 64 << 20
+
+// 图像蒙版与透明度无除法精确等价定点乘法常量
+const (
+	maskDiv65025Mul8  = 16909061
+	maskDiv65025Mul16 = 283686952306184
+	maskDiv255Mul8    = 0x8081
+	maskDiv255Mul16   = 4311810306
+)
 
 // EncodedImage 保留PNG或JPEG原始编码，首次读取像素时解码
 // Bytes返回只读数据，Image返回共享只读像素，解码错误由Image返回
@@ -466,34 +475,46 @@ func imageWithEffectsCompat(ctx context.Context, img, mask image.Image, alpha *i
 		readMaskRow = buildMaskRowReader(mask, maskBounds, w, relaxMask, alphaOnly)
 	}
 	hasCancel := ctx.Done() != nil
-	var maskRow []uint8
-	if readMaskRow != nil && w > 0 {
-		maskRow = make([]uint8, w)
-	}
 	if inPlaceOut == nil && baseimage.HighPrecision(source) {
 		out := image.NewNRGBA64(bounds)
 		ua := uint64(a)
-		for y := 0; y < h; y++ {
-			if hasCancel {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
+		err := baseimage.ParallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			var maskRow []uint8
+			if readMaskRow != nil && w > 0 {
+				maskRow = make([]uint8, w)
 			}
-			if readMaskRow != nil {
-				if err := readMaskRow(y, maskRow); err != nil {
-					return nil, err
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&15) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 				}
-			}
-			sy := bounds.Min.Y + y
-			for x := 0; x < w; x++ {
-				pixel := baseimage.NRGBA64At(source, bounds.Min.X+x, sy)
 				if readMaskRow != nil {
-					pixel.A = uint16((uint64(pixel.A)*ua*uint64(maskRow[x]) + 32512) / 65025)
-				} else {
-					pixel.A = uint16(uint32(pixel.A) * uint32(a) / 255)
+					if err := readMaskRow(y, maskRow); err != nil {
+						return err
+					}
 				}
-				out.SetNRGBA64(bounds.Min.X+x, sy, pixel)
+				sy := bounds.Min.Y + y
+				for x := 0; x < w; x++ {
+					pixel := baseimage.NRGBA64At(source, bounds.Min.X+x, sy)
+					if readMaskRow != nil {
+						m := uint64(maskRow[x])
+						if m == 0 || pixel.A == 0 {
+							pixel.A = 0
+						} else if !(m == 255 && ua == 255) {
+							q, _ := bits.Mul64(uint64(pixel.A)*ua*m+32512, maskDiv65025Mul16)
+							pixel.A = uint16(q)
+						}
+					} else if pixel.A != 0 {
+						pixel.A = uint16((uint64(pixel.A) * ua * maskDiv255Mul16) >> 40)
+					}
+					out.SetNRGBA64(bounds.Min.X+x, sy, pixel)
+				}
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -512,30 +533,113 @@ func imageWithEffectsCompat(ctx context.Context, img, mask image.Image, alpha *i
 		}
 	}
 	ua := uint32(a)
-	for y := 0; y < h; y++ {
-		if hasCancel {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	var maskFullLUT [256]uint8
+	var alphaOnlyLUT [256]uint8
+	if readMaskRow != nil && a < 255 {
+		for v := range 256 {
+			maskFullLUT[v] = uint8(((uint64(uint32(v)*ua*255) + 32512) * maskDiv65025Mul8) >> 40)
+		}
+	} else if readMaskRow == nil {
+		for v := range 256 {
+			alphaOnlyLUT[v] = uint8((uint32(v) * ua * maskDiv255Mul8) >> 23)
+		}
+	}
+	rowBytes := w * 4
+	const allOnes = ^uint64(0)
+	const alphaMask64 = uint64(0xFF000000FF000000)
+	err = baseimage.ParallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		var maskRow []uint8
+		if readMaskRow != nil && w > 0 {
+			maskRow = make([]uint8, w)
+		}
+		for y := y0; y < y1; y++ {
+			if hasCancel && (y&31) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			row := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+			if inPlaceOut == nil {
+				copySourceRowToNRGBA(source, bounds, row, y, w, &palLUT)
+			}
+			if readMaskRow != nil {
+				if err := readMaskRow(y, maskRow); err != nil {
+					return err
+				}
+				x := 0
+				for ; x+8 <= w; x += 8 {
+					mw := binary.LittleEndian.Uint64(maskRow[x:])
+					base := x * 4
+					if mw == 0 {
+						row[base+3] = 0
+						row[base+7] = 0
+						row[base+11] = 0
+						row[base+15] = 0
+						row[base+19] = 0
+						row[base+23] = 0
+						row[base+27] = 0
+						row[base+31] = 0
+						continue
+					}
+					if mw == allOnes {
+						if a == 255 {
+							continue
+						}
+						row[base+3] = maskFullLUT[row[base+3]]
+						row[base+7] = maskFullLUT[row[base+7]]
+						row[base+11] = maskFullLUT[row[base+11]]
+						row[base+15] = maskFullLUT[row[base+15]]
+						row[base+19] = maskFullLUT[row[base+19]]
+						row[base+23] = maskFullLUT[row[base+23]]
+						row[base+27] = maskFullLUT[row[base+27]]
+						row[base+31] = maskFullLUT[row[base+31]]
+						continue
+					}
+					for k := range 8 {
+						i := base + k*4 + 3
+						ra := row[i]
+						if ra == 0 {
+							continue
+						}
+						m := maskRow[x+k]
+						if m == 0 {
+							row[i] = 0
+						} else if !(m == 255 && a == 255) {
+							row[i] = uint8(((uint64(uint32(ra)*ua*uint32(m)) + 32512) * maskDiv65025Mul8) >> 40)
+						}
+					}
+				}
+				for ; x < w; x++ {
+					i := x*4 + 3
+					ra := row[i]
+					if ra == 0 {
+						continue
+					}
+					m := maskRow[x]
+					if m == 0 {
+						row[i] = 0
+					} else if !(m == 255 && a == 255) {
+						row[i] = uint8(((uint64(uint32(ra)*ua*uint32(m)) + 32512) * maskDiv65025Mul8) >> 40)
+					}
+				}
+			} else {
+				i := 0
+				for ; i+8 <= rowBytes; i += 8 {
+					if (binary.LittleEndian.Uint64(row[i:]) & alphaMask64) == 0 {
+						continue
+					}
+					row[i+3] = alphaOnlyLUT[row[i+3]]
+					row[i+7] = alphaOnlyLUT[row[i+7]]
+				}
+				for ; i < rowBytes; i += 4 {
+					row[i+3] = alphaOnlyLUT[row[i+3]]
+				}
 			}
 		}
-		row := out.Pix[y*out.Stride : y*out.Stride+w*4]
-		if inPlaceOut == nil {
-			copySourceRowToNRGBA(source, bounds, row, y, w, &palLUT)
-		}
-		if readMaskRow != nil {
-			if err := readMaskRow(y, maskRow); err != nil {
-				return nil, err
-			}
-			for x := 0; x < w; x++ {
-				i := x*4 + 3
-				row[i] = uint8((uint32(row[i])*ua*uint32(maskRow[x]) + 32512) / 65025)
-			}
-		} else {
-			for x := 0; x < w; x++ {
-				i := x*4 + 3
-				row[i] = uint8(int(row[i]) * a / 255)
-			}
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -777,13 +777,20 @@ func (r *Reader) annotationIndexContext(ctx context.Context, doc *Document) (Ann
 		return Annotations{}, nil
 	}
 	annPath := r.ResPath(doc.Annotations)
-	f, err := r.openFile(annPath)
+	data, release, err := r.readFileViewPooledContext(ctx, annPath)
 	if err != nil {
 		return Annotations{}, err
 	}
-	defer f.Close()
-	var annotations Annotations
-	if err := xml.NewDecoder(imageInput{ReadCloser: f, ctx: ctx}).Decode(&annotations); err != nil {
+	annotations, fastOK, fastErr := decodeAnnotationsFast(ctx, data)
+	if fastErr != nil {
+		release()
+		return Annotations{}, fastErr
+	}
+	if !fastOK {
+		err = xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}).Decode(&annotations)
+	}
+	release()
+	if err != nil {
 		return Annotations{}, err
 	}
 	pageIDs := make(map[string]string, len(doc.Pages.Page))

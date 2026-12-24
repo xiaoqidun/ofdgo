@@ -242,12 +242,14 @@
 	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
 }
 
-:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu) {
+:root[data-window-material] .form-dialog {
 	backdrop-filter: blur(16px);
+	--line: color-mix(in srgb, var(--text) 12%, transparent);
 }
 
-:root[data-window-material] .form-dialog {
-	--line: color-mix(in srgb, var(--text) 12%, transparent);
+:root[data-window-material] :is(.font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu) {
+	backdrop-filter: none;
+	background: var(--popup);
 }
 
 :root[data-window-material] .form-dialog:not([open]) {
@@ -4673,6 +4675,29 @@ button.outline-toggle:not(:disabled):hover {
 	outline: 1px solid var(--accent);
 }
 
+.search-highlight-layer {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	background: transparent;
+	overflow: visible;
+	pointer-events: none;
+	contain: layout style paint;
+}
+
+.search-highlight-path {
+	fill: rgba(15, 123, 104, 0.16);
+	stroke: none;
+}
+
+.search-highlight-current {
+	fill: rgba(15, 123, 104, 0.34);
+	stroke: var(--accent);
+	stroke-width: 1;
+	vector-effect: non-scaling-stroke;
+}
+
 .outline-link {
 	display: inline-flex;
 	align-items: baseline;
@@ -5865,6 +5890,17 @@ audio.page-media {
 	max-width: none;
 	contain: layout style paint;
 	transform-origin: 0 0;
+}
+
+.ofd-canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+	max-width: none;
+	contain: layout style paint;
+	transform-origin: 0 0;
+	pointer-events: none;
+	user-select: none;
 }
 
 .ofd-svg image,

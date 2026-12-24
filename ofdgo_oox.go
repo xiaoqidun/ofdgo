@@ -443,17 +443,20 @@ type ooxLinkPt struct {
 
 // ooxPageCollector 实现PageVisitor以单遍遍历OFD页面并提取可编辑结构化图元
 type ooxPageCollector struct {
-	ctx         context.Context
-	renderer    *Renderer
-	pageBox     Box
-	linksPt     []ooxLinkPt
-	tables      []ooxExportTable
-	texts       []ooxExtractedText
-	invisTexts  []ooxExtractedText
-	paths       []ooxExtractedPath
-	images      []ooxExtractedImage
-	exportCache *ooxExportSessionCache
-	order       int
+	ctx            context.Context
+	renderer       *Renderer
+	pageBox        Box
+	linksPt        []ooxLinkPt
+	links          []PageLink
+	preloadedLinks bool
+	needExactLinks bool
+	tables         []ooxExportTable
+	texts          []ooxExtractedText
+	invisTexts     []ooxExtractedText
+	paths          []ooxExtractedPath
+	images         []ooxExtractedImage
+	exportCache    *ooxExportSessionCache
+	order          int
 }
 
 // ooxVisualLine 表示按阅读顺序聚合完成的单行视觉文本片段集合
@@ -729,11 +732,28 @@ type ooxExportStampKey struct {
 	compLevel CompressionLevel
 }
 
-// ooxExportSessionCache 在单次OFD导出Office会话内跨页缓存字体度量、无改写图像与光栅化印章
+// ooxExportImageCall 跨工作Goroutine单飞共享单张导出图像的编码结果
+type ooxExportImageCall struct {
+	done  chan struct{}
+	entry ooxExportImageEntry
+	err   error
+}
+
+// ooxExportStampCall 跨工作Goroutine单飞共享单个签章的光栅化PNG结果
+type ooxExportStampCall struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+// ooxExportSessionCache 在单次OFD导出Office会话内并发安全跨页缓存字体度量、无改写图像与光栅化印章
 type ooxExportSessionCache struct {
-	fonts  map[string]ooxCollectorFontInfo
-	images map[ooxExportImageKey]ooxExportImageEntry
-	stamps map[ooxExportStampKey][]byte
+	fontsMu  sync.RWMutex
+	fonts    map[string]ooxCollectorFontInfo
+	imagesMu sync.Mutex
+	images   map[ooxExportImageKey]*ooxExportImageCall
+	stampsMu sync.Mutex
+	stamps   map[ooxExportStampKey]*ooxExportStampCall
 }
 
 // wrapOOXOpenError 将底层OOXML加密或口令错误联合包装为ErrOOXPassword与通用凭据错误
@@ -811,13 +831,13 @@ func newOOXSharedImportCache() *ooxSharedImportCache {
 	}
 }
 
-// newOOXExportSessionCache 创建单次OFD导出Office的跨页字体、图像与签章缓存
+// newOOXExportSessionCache 创建单次OFD导出Office的跨页并发安全字体、图像与签章缓存
 // 返回: *ooxExportSessionCache 导出缓存实例
 func newOOXExportSessionCache() *ooxExportSessionCache {
 	return &ooxExportSessionCache{
 		fonts:  make(map[string]ooxCollectorFontInfo),
-		images: make(map[ooxExportImageKey]ooxExportImageEntry),
-		stamps: make(map[ooxExportStampKey][]byte),
+		images: make(map[ooxExportImageKey]*ooxExportImageCall),
+		stamps: make(map[ooxExportStampKey]*ooxExportStampCall),
 	}
 }
 
@@ -5607,7 +5627,240 @@ func ooxHydrateTableFrames(r *Renderer, page *PageContent, pageBox Box, tables [
 	return out
 }
 
-// ooxExtractPageWithCache 单遍遍历OFD页面并复用导出会话级字体、图像与签章缓存
+// ooxObjectsHaveCompositeActions 递归检查页块、图层、批注外观与复合图元资源内是否存在带动作的复合图元或隐藏带动作对象
+// 入参: r 渲染器, objs 图形对象切片, texts 文字切片, paths 路径切片, images 图像切片, composites 复合图元切片, blocks 页块切片, seen 已访问复合资源防环集合
+// 返回: bool 是否需要走完整精确链接提取
+func ooxObjectsHaveCompositeActions(r *Renderer, objs []GraphicObject, texts []TextObject, paths []PathObject, images []ImageObject, composites []CompositeObject, blocks []PageBlock, seen map[*CompositeGraphicUnit]bool) bool {
+	checkComposite := func(co *CompositeObject) bool {
+		if co == nil {
+			return false
+		}
+		if len(co.Actions) > 0 {
+			return true
+		}
+		if r == nil || co.ResourceID == "" {
+			return false
+		}
+		unit := r.compositeDefinition(co.ResourceID)
+		if unit == nil || seen[unit] {
+			return false
+		}
+		seen[unit] = true
+		found := ooxObjectsHaveCompositeActions(r, unit.Objects, unit.TextObject, unit.PathObject, unit.ImageObject, unit.CompositeObject, unit.PageBlock, seen)
+		delete(seen, unit)
+		return found
+	}
+	for i := range objs {
+		switch objs[i].Type {
+		case "CompositeObject":
+			if checkComposite(objs[i].CompositeObject) {
+				return true
+			}
+		case "TextObject":
+			if objs[i].TextObject != nil && objs[i].TextObject.Visible != nil && !*objs[i].TextObject.Visible && len(objs[i].TextObject.Actions) > 0 {
+				return true
+			}
+		case "PathObject":
+			if objs[i].PathObject != nil && objs[i].PathObject.Visible != nil && !*objs[i].PathObject.Visible && len(objs[i].PathObject.Actions) > 0 {
+				return true
+			}
+		case "ImageObject":
+			if objs[i].ImageObject != nil && objs[i].ImageObject.Visible != nil && !*objs[i].ImageObject.Visible && len(objs[i].ImageObject.Actions) > 0 {
+				return true
+			}
+		}
+	}
+	for i := range texts {
+		if texts[i].Visible != nil && !*texts[i].Visible && len(texts[i].Actions) > 0 {
+			return true
+		}
+	}
+	for i := range paths {
+		if paths[i].Visible != nil && !*paths[i].Visible && len(paths[i].Actions) > 0 {
+			return true
+		}
+	}
+	for i := range images {
+		if images[i].Visible != nil && !*images[i].Visible && len(images[i].Actions) > 0 {
+			return true
+		}
+	}
+	for i := range composites {
+		if checkComposite(&composites[i]) {
+			return true
+		}
+	}
+	for i := range blocks {
+		if ooxObjectsHaveCompositeActions(r, blocks[i].Objects, blocks[i].TextObject, blocks[i].PathObject, blocks[i].ImageObject, blocks[i].CompositeObject, blocks[i].PageBlock, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// ooxPageHasCompositeActions 检测页面自身动作、Link注释、批注外观、模板及嵌套复合图元资源内是否存在需精确提取的超链接来源
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 返回: bool 是否需预先调用PageLinksContext并合并页面级动作
+func ooxPageHasCompositeActions(ctx context.Context, r *Renderer, page *PageContent) bool {
+	if page == nil {
+		return false
+	}
+	if len(page.Actions) > 0 {
+		return true
+	}
+	if r != nil {
+		if r.reader != nil && r.reader.doc == nil && r.reader.ofd != nil {
+			if _, err := r.reader.docStructureContext(ctx); err != nil {
+				return true
+			}
+		}
+		defer r.bindPageResources(page)()
+	}
+	seenUnit := make(map[*CompositeGraphicUnit]bool)
+	checkLayers := func(layers []Layer) bool {
+		for i := range layers {
+			if ooxObjectsHaveCompositeActions(r, layers[i].Objects, layers[i].TextObject, layers[i].PathObject, layers[i].ImageObject, layers[i].CompositeObject, layers[i].PageBlock, seenUnit) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkLayers(page.Content.Layer) {
+		return true
+	}
+	if r != nil && r.reader != nil && r.reader.doc != nil && len(page.Template) > 0 {
+		seenTpl := make(map[string]bool)
+		var checkTemplates func(refs []Template) bool
+		checkTemplates = func(refs []Template) bool {
+			for _, ref := range refs {
+				key := templateStateKey(ref.TemplateID)
+				if key == "" || seenTpl[key] {
+					continue
+				}
+				tpl := r.loadTemplate(ref.TemplateID)
+				if tpl == nil {
+					continue
+				}
+				if len(tpl.Actions) > 0 {
+					return true
+				}
+				seenTpl[key] = true
+				restoreTpl := r.bindParsedResources(tpl.pageResources)
+				found := checkLayers(tpl.Content.Layer) || checkTemplates(tpl.Template)
+				restoreTpl()
+				delete(seenTpl, key)
+				if found {
+					return true
+				}
+			}
+			return false
+		}
+		if checkTemplates(page.Template) {
+			return true
+		}
+	}
+	if r != nil && r.renderAnnotations && r.reader != nil {
+		if r.reader.doc != nil || r.reader.ofd != nil {
+			if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
+				return true
+			}
+		}
+		if readerMayHavePageAnnotations(r.reader, page.ID) {
+			annots, err := r.reader.pageAnnotationsContext(ctx, page.ID)
+			if err != nil {
+				return true
+			}
+			for i := range annots {
+				annot := &annots[i]
+				if r.printing && annot.Print != nil && !*annot.Print {
+					continue
+				}
+				if annot.Visible != nil && !*annot.Visible {
+					continue
+				}
+				if strings.EqualFold(annot.Type, "Link") || strings.EqualFold(annot.Subtype, "Link") {
+					return true
+				}
+				if annot.Appearance != nil && ooxObjectsHaveCompositeActions(r, annot.Appearance.Objects, annot.Appearance.TextObject, annot.Appearance.PathObject, annot.Appearance.ImageObject, annot.Appearance.CompositeObject, annot.Appearance.PageBlock, seenUnit) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ooxPageOwnClickLinks 提取页面及关联模板自身Actions中的CLICK动作链接并转换为页面视口坐标
+// 入参: ctx 取消Context, r 渲染器, page 页面内容, pageBox 页面物理毫米框
+// 返回: []PageLink 页面及模板自身点击链接切片
+func ooxPageOwnClickLinks(ctx context.Context, r *Renderer, page *PageContent, pageBox Box) []PageLink {
+	if r == nil || page == nil {
+		return nil
+	}
+	var sources []actionSource
+	if len(page.Actions) > 0 {
+		sources = append(sources, actionSource{Box: pageBox, Actions: page.Actions, Matrix: IdentityMatrix()})
+	}
+	if r.reader != nil && r.reader.doc != nil && len(page.Template) > 0 {
+		seenTpl := make(map[string]bool)
+		var collectTpl func(refs []Template)
+		collectTpl = func(refs []Template) {
+			for _, ref := range refs {
+				key := templateStateKey(ref.TemplateID)
+				if key == "" || seenTpl[key] {
+					continue
+				}
+				tpl := r.loadTemplate(ref.TemplateID)
+				if tpl == nil {
+					continue
+				}
+				if len(tpl.Actions) > 0 {
+					sources = append(sources, actionSource{Box: pageBox, Actions: tpl.Actions, Matrix: IdentityMatrix()})
+				}
+				seenTpl[key] = true
+				collectTpl(tpl.Template)
+				delete(seenTpl, key)
+			}
+		}
+		collectTpl(page.Template)
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	prevCtx := r.pageContext
+	r.pageContext = ctx
+	defer func() { r.pageContext = prevCtx }()
+	defer r.bindPageResources(page)()
+	sources = r.translateActionSources(page, sources)
+	links, err := r.sourceLinks(sources, "CLICK")
+	if err != nil {
+		return nil
+	}
+	return links
+}
+
+// ooxBuildLinksPt 将页面毫米链接切片转换为页面相对pt热区切片
+// 入参: links 页面链接列表, pageBox 页面物理毫米框
+// 返回: []ooxLinkPt pt坐标链接热区切片
+func ooxBuildLinksPt(links []PageLink, pageBox Box) []ooxLinkPt {
+	if len(links) == 0 {
+		return nil
+	}
+	linksPt := make([]ooxLinkPt, 0, len(links))
+	for _, lk := range links {
+		uri := strings.TrimSpace(lk.URI)
+		if uri == "" || lk.Box.W <= 0 || lk.Box.H <= 0 {
+			continue
+		}
+		linksPt = append(linksPt, ooxLinkPt{
+			uri:  uri,
+			rect: gfxgo.RectXYWH((lk.Box.X-pageBox.X)*ooxPtPerMM, (lk.Box.Y-pageBox.Y)*ooxPtPerMM, lk.Box.W*ooxPtPerMM, lk.Box.H*ooxPtPerMM),
+		})
+	}
+	return linksPt
+}
+
+// ooxExtractPageWithCache 单遍遍历OFD页面同步收集点击超链接并复用导出会话级字体、图像与签章缓存
 // 入参: ctx 取消Context, r 渲染器, page 页面内容, pageBox 页面物理毫米框, tables 本页OFDGo.Table列表, cache 可选跨页导出缓存
 // 返回: *ooxExtractedPage 提取结果, error 遍历错误
 func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent, pageBox Box, tables []ooxExportTable, cache *ooxExportSessionCache) (*ooxExtractedPage, error) {
@@ -5618,31 +5871,63 @@ func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent
 		cache = newOOXExportSessionCache()
 	}
 	hydrated := ooxHydrateTableFrames(r, page, pageBox, tables)
-	links, _ := r.PageLinksContext(ctx, page)
+	var links []PageLink
 	var linksPt []ooxLinkPt
-	if len(links) > 0 {
-		linksPt = make([]ooxLinkPt, 0, len(links))
-		for _, lk := range links {
-			uri := strings.TrimSpace(lk.URI)
-			if uri == "" || lk.Box.W <= 0 || lk.Box.H <= 0 {
-				continue
-			}
-			linksPt = append(linksPt, ooxLinkPt{
-				uri:  uri,
-				rect: gfxgo.RectXYWH((lk.Box.X-pageBox.X)*ooxPtPerMM, (lk.Box.Y-pageBox.Y)*ooxPtPerMM, lk.Box.W*ooxPtPerMM, lk.Box.H*ooxPtPerMM),
-			})
+	preloaded := ooxPageHasCompositeActions(ctx, r, page)
+	if preloaded {
+		links, _ = r.PageLinksContext(ctx, page)
+		if ownLinks := ooxPageOwnClickLinks(ctx, r, page, pageBox); len(ownLinks) > 0 {
+			links = append(links, ownLinks...)
 		}
+		linksPt = ooxBuildLinksPt(links, pageBox)
 	}
 	collector := &ooxPageCollector{
-		ctx:         ctx,
-		renderer:    r,
-		pageBox:     pageBox,
-		linksPt:     linksPt,
-		tables:      hydrated,
-		exportCache: cache,
+		ctx:            ctx,
+		renderer:       r,
+		pageBox:        pageBox,
+		linksPt:        linksPt,
+		links:          links,
+		preloadedLinks: preloaded,
+		tables:         hydrated,
+		exportCache:    cache,
 	}
 	if err := r.WalkPageContext(ctx, page, collector); err != nil {
 		return nil, err
+	}
+	if collector.needExactLinks && !preloaded {
+		links, _ = r.PageLinksContext(ctx, page)
+		if ownLinks := ooxPageOwnClickLinks(ctx, r, page, pageBox); len(ownLinks) > 0 {
+			links = append(links, ownLinks...)
+		}
+		linksPt = ooxBuildLinksPt(links, pageBox)
+	} else if !preloaded {
+		links = collector.links
+		linksPt = collector.linksPt
+	}
+	if !preloaded && len(linksPt) > 0 {
+		matchCollectedLink := func(b gfxgo.Rect) string {
+			for _, lk := range linksPt {
+				if ooxBoxCenterInRect(b, lk.rect) {
+					return lk.uri
+				}
+			}
+			return ""
+		}
+		for i := range collector.texts {
+			if collector.texts[i].linkURI == "" {
+				collector.texts[i].linkURI = matchCollectedLink(collector.texts[i].bounds)
+			}
+		}
+		for i := range collector.invisTexts {
+			if collector.invisTexts[i].linkURI == "" {
+				collector.invisTexts[i].linkURI = matchCollectedLink(collector.invisTexts[i].bounds)
+			}
+		}
+		for i := range collector.images {
+			if collector.images[i].linkURI == "" {
+				collector.images[i].linkURI = matchCollectedLink(collector.images[i].bounds)
+			}
+		}
 	}
 	ep := &ooxExtractedPage{
 		originX:     pageBox.X,
@@ -5783,9 +6068,10 @@ func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent
 
 // ooxAbsorbTextDecorations 识别紧贴非表格正文文本底部或中部的水平细线并将其合并为文本的下划线或删除线属性
 // 入参: ep 单页提取结果
-func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
+// 返回: bool 是否修改了任意文本的装饰属性
+func ooxAbsorbTextDecorations(ep *ooxExtractedPage) bool {
 	if ep == nil || len(ep.texts) == 0 || len(ep.paths) == 0 {
-		return
+		return false
 	}
 	type textYEntry struct {
 		idx        int
@@ -5806,7 +6092,7 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 		textY = append(textY, textYEntry{idx: ti, yLo: yLo, yHi: yHi, fs: fs})
 	}
 	if len(textY) == 0 {
-		return
+		return false
 	}
 	slices.SortFunc(textY, func(a, b textYEntry) int { return cmp.Compare(a.yLo, b.yLo) })
 	curMax := math.Inf(-1)
@@ -5817,6 +6103,7 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 		textY[i].prefixMaxY = curMax
 	}
 	consumed := make([]bool, len(ep.paths))
+	anyChanged := false
 	for pi, p := range ep.paths {
 		if p.custom {
 			continue
@@ -5869,7 +6156,11 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 		}
 		if matched {
 			consumed[pi] = true
+			anyChanged = true
 		}
+	}
+	if !anyChanged {
+		return false
 	}
 	kept := ep.paths[:0]
 	for pi, p := range ep.paths {
@@ -5878,6 +6169,7 @@ func ooxAbsorbTextDecorations(ep *ooxExtractedPage) {
 		}
 	}
 	ep.paths = kept
+	return true
 }
 
 // ooxStrokeToTableBorder 将提取到的场景描边转换为独立OFD TableBorder
@@ -6108,7 +6400,7 @@ func ooxPopulateTableCellsContent(cells [][]TableCell, cellTexts [][][]ooxExtrac
 			rs := max(cells[r][c].RowSpan, 1)
 			cs := max(cells[r][c].ColSpan, 1)
 			cb := gfxgo.Rect{Min: gfxgo.Pt(xs[c], ys[r]), Max: gfxgo.Pt(xs[c+cs], ys[r+rs])}
-			vLines := ooxClusterTextLines(items)
+			vLines := ooxClusterTextLinesSorted(items)
 			var runs []RichTextRun
 			align := "left"
 			if len(vLines) > 0 {
@@ -6226,39 +6518,84 @@ func ooxClusterSpanColumns(lines []ooxVisualLine, minCols int) ([]float64, [][]o
 	if len(lines) < 2 {
 		return nil, nil, nil, false
 	}
+	needMultiLines := max(2, len(lines)/2)
+	estMultiLines := 0
+	estIvs := 0
+	for _, ln := range lines {
+		if len(ln.items) == 0 {
+			continue
+		}
+		lineSpans := 0
+		hasNonSpace := false
+		for k := range ln.items {
+			it := &ln.items[k]
+			if k > 0 {
+				gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
+				if gap >= max(it.fontSize*1.25, 12.0) {
+					if hasNonSpace {
+						lineSpans++
+						hasNonSpace = false
+					}
+				}
+			}
+			if !hasNonSpace && strings.TrimSpace(it.text) != "" {
+				hasNonSpace = true
+			}
+		}
+		if hasNonSpace {
+			lineSpans++
+		}
+		estIvs += lineSpans
+		if lineSpans >= minCols {
+			estMultiLines++
+		}
+	}
+	if estIvs < minCols*2 || estMultiLines < needMultiLines {
+		return nil, nil, nil, false
+	}
 	rowSpans := make([][]ooxSheetSpan, len(lines))
 	type xInterval struct {
 		x0, x1 float64
 	}
-	var ivs []xInterval
+	ivs := make([]xInterval, 0, estIvs)
 	multiLineCount := 0
+	var buf strings.Builder
 	for li, ln := range lines {
 		if len(ln.items) == 0 {
 			continue
 		}
-		var spans []ooxSheetSpan
+		spans := make([]ooxSheetSpan, 0, min(len(ln.items), 8))
 		var cur ooxSheetSpan
-		var buf strings.Builder
-		flush := func() {
-			if txt := strings.TrimSpace(buf.String()); txt != "" {
-				cur.text = txt
-				cur.centerX = 0.5 * (cur.minX + cur.maxX)
-				spans = append(spans, cur)
-				ivs = append(ivs, xInterval{x0: cur.minX, x1: cur.maxX})
+		startIdx := 0
+		hasCur := false
+		buf.Reset()
+		flush := func(endIdx int) {
+			if hasCur {
+				if txt := strings.TrimSpace(buf.String()); txt != "" {
+					cur.text = txt
+					cur.centerX = 0.5 * (cur.minX + cur.maxX)
+					cur.items = ln.items[startIdx:endIdx:endIdx]
+					spans = append(spans, cur)
+					ivs = append(ivs, xInterval{x0: cur.minX, x1: cur.maxX})
+				}
 			}
 			cur = ooxSheetSpan{}
+			hasCur = false
 			buf.Reset()
 		}
-		for k, it := range ln.items {
+		for k := range ln.items {
+			it := &ln.items[k]
 			if k > 0 {
 				gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
 				if gap >= max(it.fontSize*1.25, 12.0) {
-					flush()
+					flush(k)
 				} else if gap > max(it.fontSize*0.28, 2.0) && !strings.HasSuffix(buf.String(), " ") && !strings.HasPrefix(it.text, " ") {
 					buf.WriteByte(' ')
 				}
 			}
-			if len(cur.items) == 0 {
+			if !hasCur {
+				startIdx = k
+				hasCur = true
 				cur.minX = it.bounds.Min.X
 				cur.maxX = it.bounds.Max.X
 				cur.fontSize = it.fontSize
@@ -6266,23 +6603,22 @@ func ooxClusterSpanColumns(lines []ooxVisualLine, minCols int) ([]float64, [][]o
 				cur.minX = min(cur.minX, it.bounds.Min.X)
 				cur.maxX = max(cur.maxX, it.bounds.Max.X)
 			}
-			cur.items = append(cur.items, it)
 			buf.WriteString(it.text)
 		}
-		flush()
+		flush(len(ln.items))
 		rowSpans[li] = spans
 		if len(spans) >= minCols {
 			multiLineCount++
 		}
 	}
-	if len(ivs) < minCols*2 || multiLineCount < max(2, len(lines)/2) {
+	if len(ivs) < minCols*2 || multiLineCount < needMultiLines {
 		return nil, nil, nil, false
 	}
-	sort.Slice(ivs, func(i, j int) bool {
-		if ivs[i].x0 != ivs[j].x0 {
-			return ivs[i].x0 < ivs[j].x0
+	slices.SortFunc(ivs, func(a, b xInterval) int {
+		if a.x0 != b.x0 {
+			return cmp.Compare(a.x0, b.x0)
 		}
-		return ivs[i].x1 < ivs[j].x1
+		return cmp.Compare(a.x1, b.x1)
 	})
 	var cols []xInterval
 	for _, iv := range ivs {
@@ -6344,10 +6680,80 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		return
 	}
 	segs, fillRects, fillColors, fillPathIDs, pathSubTotal := ooxExtractPathGridPrimitives(ep)
-	usedPaths := make(map[int]bool)
-	usedTexts := make(map[int]bool)
-	usedSegIdx := make(map[int]bool)
+	usedPaths := make([]bool, len(ep.paths))
+	usedTexts := make([]bool, len(ep.texts))
+	usedSegIdx := make([]bool, len(segs))
+	usedImages := make([]bool, len(ep.images))
+	hasUsedPaths := false
+	hasUsedTexts := false
+	hasUsedImages := false
 	pathHitCount := make(map[int]int)
+	type gridYIdx struct {
+		idx int
+		cy  float64
+	}
+	textsByCY := make([]gridYIdx, len(ep.texts))
+	for ti, txt := range ep.texts {
+		textsByCY[ti] = gridYIdx{idx: ti, cy: txt.bounds.Center().Y}
+	}
+	slices.SortFunc(textsByCY, func(a, b gridYIdx) int {
+		if a.cy != b.cy {
+			return cmp.Compare(a.cy, b.cy)
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	var fillsByCY []gridYIdx
+	if len(fillRects) > 0 {
+		fillsByCY = make([]gridYIdx, len(fillRects))
+		for fi, fr := range fillRects {
+			fillsByCY[fi] = gridYIdx{idx: fi, cy: fr.Center().Y}
+		}
+		slices.SortFunc(fillsByCY, func(a, b gridYIdx) int {
+			if a.cy != b.cy {
+				return cmp.Compare(a.cy, b.cy)
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+	}
+	var imgsByCY []gridYIdx
+	if len(ep.images) > 0 {
+		imgsByCY = make([]gridYIdx, 0, len(ep.images))
+		for ii, im := range ep.images {
+			if im.isStamp {
+				continue
+			}
+			imgsByCY = append(imgsByCY, gridYIdx{idx: ii, cy: im.bounds.Center().Y})
+		}
+		slices.SortFunc(imgsByCY, func(a, b gridYIdx) int {
+			if a.cy != b.cy {
+				return cmp.Compare(a.cy, b.cy)
+			}
+			return cmp.Compare(a.idx, b.idx)
+		})
+	}
+	collectTextsInRect := func(rect gfxgo.Rect, dst []int) []int {
+		dst = dst[:0]
+		lo := sort.Search(len(textsByCY), func(i int) bool { return textsByCY[i].cy >= rect.Min.Y })
+		for i := lo; i < len(textsByCY); i++ {
+			if textsByCY[i].cy > rect.Max.Y {
+				break
+			}
+			ti := textsByCY[i].idx
+			if usedTexts[ti] {
+				continue
+			}
+			if ooxBoxCenterInRect(ep.texts[ti].bounds, rect) {
+				dst = append(dst, ti)
+			}
+		}
+		if len(dst) > 1 {
+			slices.Sort(dst)
+		}
+		return dst
+	}
+	var queryBuf []int
+	var fillQueryBuf []int
+	var imgQueryBuf []int
 	clusterCoords := func(vals []float64, tol float64) []float64 {
 		if len(vals) == 0 {
 			return nil
@@ -6628,15 +7034,8 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 				if hasBrokenColGap || (topHits == 0 && botHits == 0) || (leftHits == 0 && rightHits == 0 && !isOpenSideTable) {
 					continue
 				}
-				var inTexts []int
-				for ti, txt := range ep.texts {
-					if usedTexts[ti] {
-						continue
-					}
-					if ooxBoxCenterInRect(txt.bounds, gfxgo.Rect{Min: gfxgo.Pt(framePt.Min.X-2, framePt.Min.Y-2), Max: gfxgo.Pt(framePt.Max.X+2, framePt.Max.Y+2)}) {
-						inTexts = append(inTexts, ti)
-					}
-				}
+				inTexts := collectTextsInRect(gfxgo.Rect{Min: gfxgo.Pt(framePt.Min.X-2, framePt.Min.Y-2), Max: gfxgo.Pt(framePt.Max.X+2, framePt.Max.Y+2)}, queryBuf)
+				queryBuf = inTexts
 				if len(inTexts) == 0 && nRows*nCols <= 4 {
 					continue
 				}
@@ -6766,12 +7165,16 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 						return false
 					}
 					if depth < 4 && math.Abs(piece.rotation) <= 2.0 {
-						for cEdge := 1; cEdge < nCols; cEdge++ {
+						cStart := max(1, sort.SearchFloat64s(xs, piece.bounds.Min.X+1.5))
+						for cEdge := cStart; cEdge < nCols; cEdge++ {
+							xWall := xs[cEdge]
+							if piece.bounds.Max.X <= xWall+1.5 {
+								break
+							}
 							if !hasVWall(rHit, cEdge) {
 								continue
 							}
-							xWall := xs[cEdge]
-							if piece.bounds.Min.X < xWall-1.5 && piece.bounds.Max.X > xWall+1.5 {
+							if piece.bounds.Min.X < xWall-1.5 {
 								if ownerCol[rHit][cEdge-1] != ownerCol[rHit][cEdge] {
 									if leftP, rightP, okS := ooxSplitTextAtX(piece, xWall); okS {
 										okL := assignTextPiece(leftP, depth+1)
@@ -6786,33 +7189,57 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					cellTexts[mr][mc] = append(cellTexts[mr][mc], piece)
 					return true
 				}
-				compUsedTexts := make(map[int]bool)
-				compUsedPaths := make(map[int]bool)
+				compUsedTexts := make([]int, 0, len(inTexts))
 				for _, ti := range inTexts {
 					if assignTextPiece(ep.texts[ti], 0) {
-						compUsedTexts[ti] = true
+						compUsedTexts = append(compUsedTexts, ti)
 					}
 				}
-				for fi, fr := range fillRects {
-					pid := fillPathIDs[fi]
-					if usedPaths[pid] || compUsedPaths[pid] || !ooxBoxCenterInRect(fr, framePt) {
-						continue
+				var compUsedPaths []int
+				if len(fillsByCY) > 0 {
+					fillQueryBuf = fillQueryBuf[:0]
+					fLo := sort.Search(len(fillsByCY), func(i int) bool { return fillsByCY[i].cy >= framePt.Min.Y })
+					for i := fLo; i < len(fillsByCY); i++ {
+						if fillsByCY[i].cy > framePt.Max.Y {
+							break
+						}
+						fi := fillsByCY[i].idx
+						pid := fillPathIDs[fi]
+						if usedPaths[pid] || !ooxBoxCenterInRect(fillRects[fi], framePt) {
+							continue
+						}
+						fillQueryBuf = append(fillQueryBuf, fi)
 					}
-					center := fr.Center()
-					rHit, cHit := locateCell(center.X, center.Y, 0)
-					if rHit < 0 || cHit < 0 {
-						continue
+					if len(fillQueryBuf) > 1 {
+						slices.Sort(fillQueryBuf)
 					}
-					mr, mc := ownerRow[rHit][cHit], ownerCol[rHit][cHit]
-					if cells[mr][mc].Background != "" {
-						continue
-					}
-					rs := max(cells[mr][mc].RowSpan, 1)
-					cs := max(cells[mr][mc].ColSpan, 1)
-					cb := gfxgo.Rect{Min: gfxgo.Pt(xs[mc], ys[mr]), Max: gfxgo.Pt(xs[mc+cs], ys[mr+rs])}
-					if ooxBoxCenterInRect(fr, cb) && fr.Width() >= cb.Width()*0.7 && fr.Height() >= cb.Height()*0.7 {
-						cells[mr][mc].Background = ooxFormatRGB(fillColors[fi])
-						compUsedPaths[pid] = true
+					var compUsedPathSeen map[int]bool
+					for _, fi := range fillQueryBuf {
+						pid := fillPathIDs[fi]
+						if compUsedPathSeen[pid] {
+							continue
+						}
+						fr := fillRects[fi]
+						center := fr.Center()
+						rHit, cHit := locateCell(center.X, center.Y, 0)
+						if rHit < 0 || cHit < 0 {
+							continue
+						}
+						mr, mc := ownerRow[rHit][cHit], ownerCol[rHit][cHit]
+						if cells[mr][mc].Background != "" {
+							continue
+						}
+						rs := max(cells[mr][mc].RowSpan, 1)
+						cs := max(cells[mr][mc].ColSpan, 1)
+						cb := gfxgo.Rect{Min: gfxgo.Pt(xs[mc], ys[mr]), Max: gfxgo.Pt(xs[mc+cs], ys[mr+rs])}
+						if ooxBoxCenterInRect(fr, cb) && fr.Width() >= cb.Width()*0.7 && fr.Height() >= cb.Height()*0.7 {
+							cells[mr][mc].Background = ooxFormatRGB(fillColors[fi])
+							if compUsedPathSeen == nil {
+								compUsedPathSeen = make(map[int]bool)
+							}
+							compUsedPathSeen[pid] = true
+							compUsedPaths = append(compUsedPaths, pid)
+						}
 					}
 				}
 				fnames := make(map[string]string)
@@ -6891,46 +7318,57 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 					}
 				}
 				var cellImgs map[[2]int][]ooxExtractedImage
-				usedCompImgs := make(map[int]bool)
-				for ii, im := range ep.images {
-					if im.isStamp || im.bounds.Width() > framePt.Width()*0.95 || im.bounds.Height() > framePt.Height()*0.95 {
-						continue
+				if len(imgsByCY) > 0 {
+					imgQueryBuf = imgQueryBuf[:0]
+					iLo := sort.Search(len(imgsByCY), func(i int) bool { return imgsByCY[i].cy >= framePt.Min.Y })
+					for i := iLo; i < len(imgsByCY); i++ {
+						if imgsByCY[i].cy > framePt.Max.Y {
+							break
+						}
+						ii := imgsByCY[i].idx
+						if usedImages[ii] {
+							continue
+						}
+						im := ep.images[ii]
+						if im.bounds.Width() > framePt.Width()*0.95 || im.bounds.Height() > framePt.Height()*0.95 {
+							continue
+						}
+						if ooxBoxCenterInRect(im.bounds, framePt) {
+							imgQueryBuf = append(imgQueryBuf, ii)
+						}
 					}
-					if !ooxBoxCenterInRect(im.bounds, framePt) {
-						continue
+					if len(imgQueryBuf) > 1 {
+						slices.Sort(imgQueryBuf)
 					}
-					rHit, cHit := locateCell(im.bounds.Center().X, im.bounds.Center().Y, 1.5)
-					if rHit >= 0 && cHit >= 0 {
-						mr, mc := ownerRow[rHit][cHit], ownerCol[rHit][cHit]
-						rs := max(tbl.Cells[mr][mc].RowSpan, 1)
-						cs := max(tbl.Cells[mr][mc].ColSpan, 1)
-						if mr+rs < len(ys) && mc+cs < len(xs) {
-							cellRect := gfxgo.Rect{Min: gfxgo.Pt(xs[mc], ys[mr]), Max: gfxgo.Pt(xs[mc+cs], ys[mr+rs])}
-							if !ooxRectContainsRect(cellRect, im.bounds, 2.5) {
-								continue
+					for _, ii := range imgQueryBuf {
+						im := ep.images[ii]
+						rHit, cHit := locateCell(im.bounds.Center().X, im.bounds.Center().Y, 1.5)
+						if rHit >= 0 && cHit >= 0 {
+							mr, mc := ownerRow[rHit][cHit], ownerCol[rHit][cHit]
+							rs := max(tbl.Cells[mr][mc].RowSpan, 1)
+							cs := max(tbl.Cells[mr][mc].ColSpan, 1)
+							if mr+rs < len(ys) && mc+cs < len(xs) {
+								cellRect := gfxgo.Rect{Min: gfxgo.Pt(xs[mc], ys[mr]), Max: gfxgo.Pt(xs[mc+cs], ys[mr+rs])}
+								if !ooxRectContainsRect(cellRect, im.bounds, 2.5) {
+									continue
+								}
 							}
-						}
-						if cellImgs == nil {
-							cellImgs = make(map[[2]int][]ooxExtractedImage)
-						}
-						cellImgs[[2]int{mr, mc}] = append(cellImgs[[2]int{mr, mc}], im)
-						usedCompImgs[ii] = true
-					}
-				}
-				if len(usedCompImgs) > 0 {
-					keptImgs := ep.images[:0]
-					for ii, im := range ep.images {
-						if !usedCompImgs[ii] {
-							keptImgs = append(keptImgs, im)
+							if cellImgs == nil {
+								cellImgs = make(map[[2]int][]ooxExtractedImage)
+							}
+							cellImgs[[2]int{mr, mc}] = append(cellImgs[[2]int{mr, mc}], im)
+							usedImages[ii] = true
+							hasUsedImages = true
 						}
 					}
-					ep.images = keptImgs
 				}
-				for ti := range compUsedTexts {
+				for _, ti := range compUsedTexts {
 					usedTexts[ti] = true
+					hasUsedTexts = true
 				}
-				for pi := range compUsedPaths {
-					usedPaths[pi] = true
+				for _, pid := range compUsedPaths {
+					usedPaths[pid] = true
+					hasUsedPaths = true
 				}
 				for _, idx := range idxs {
 					usedSegIdx[idx] = true
@@ -6955,7 +7393,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 	sort.Slice(remH, func(i, j int) bool {
 		return segs[remH[i]].pos < segs[remH[j]].pos
 	})
-	hUsed := make(map[int]bool)
+	hUsed := make([]bool, len(remH))
 	for i := 0; i < len(remH); i++ {
 		if hUsed[i] {
 			continue
@@ -6985,18 +7423,13 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		xMin := min(topSeg.start, botSeg.start)
 		xMax := max(topSeg.end, botSeg.end)
 		framePt := gfxgo.Rect{Min: gfxgo.Pt(xMin, topSeg.pos), Max: gfxgo.Pt(xMax, botSeg.pos)}
-		var inTexts []int
-		var inItems []ooxExtractedText
-		for ti, txt := range ep.texts {
-			if usedTexts[ti] {
-				continue
-			}
-			if ooxBoxCenterInRect(txt.bounds, gfxgo.Rect{Min: gfxgo.Pt(xMin-4, topSeg.pos-2), Max: gfxgo.Pt(xMax+4, botSeg.pos+2)}) {
-				inTexts = append(inTexts, ti)
-				inItems = append(inItems, txt)
-			}
+		inTexts := collectTextsInRect(gfxgo.Rect{Min: gfxgo.Pt(xMin-4, topSeg.pos-2), Max: gfxgo.Pt(xMax+4, botSeg.pos+2)}, queryBuf)
+		queryBuf = inTexts
+		inItems := make([]ooxExtractedText, len(inTexts))
+		for k, ti := range inTexts {
+			inItems[k] = ep.texts[ti]
 		}
-		vLines := ooxClusterTextLines(inItems)
+		vLines := ooxClusterTextLinesSorted(inItems)
 		if len(vLines) < 2 {
 			continue
 		}
@@ -7181,6 +7614,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		}
 		for _, ti := range inTexts {
 			usedTexts[ti] = true
+			hasUsedTexts = true
 		}
 		ep.tables = append(ep.tables, ooxExportTable{
 			table:     tbl,
@@ -7231,18 +7665,13 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			for _, gi := range grp[1:] {
 				frameZ = frameZ.Union(bands[gi].rect)
 			}
-			var inIdx []int
-			var inItems []ooxExtractedText
-			for ti, tx := range ep.texts {
-				if usedTexts[ti] {
-					continue
-				}
-				if ooxBoxCenterInRect(tx.bounds, gfxgo.Rect{Min: gfxgo.Pt(frameZ.Min.X-4, frameZ.Min.Y-2), Max: gfxgo.Pt(frameZ.Max.X+4, frameZ.Max.Y+2)}) {
-					inIdx = append(inIdx, ti)
-					inItems = append(inItems, tx)
-				}
+			inIdx := collectTextsInRect(gfxgo.Rect{Min: gfxgo.Pt(frameZ.Min.X-4, frameZ.Min.Y-2), Max: gfxgo.Pt(frameZ.Max.X+4, frameZ.Max.Y+2)}, queryBuf)
+			queryBuf = inIdx
+			inItems := make([]ooxExtractedText, len(inIdx))
+			for k, ti := range inIdx {
+				inItems[k] = ep.texts[ti]
 			}
-			vLines := ooxClusterTextLines(inItems)
+			vLines := ooxClusterTextLinesSorted(inItems)
 			if len(vLines) < 3 {
 				continue
 			}
@@ -7300,22 +7729,37 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			for _, gi := range grp {
 				zUsed[gi] = true
 				usedPaths[bands[gi].pid] = true
+				hasUsedPaths = true
 			}
 			for _, ti := range inIdx {
 				usedTexts[ti] = true
+				hasUsedTexts = true
 			}
 			ep.tables = append(ep.tables, ooxExportTable{table: tbl, framePt: frameZ, fontNames: fnames, order: minOrd})
 		}
 	}
 	var remTexts []ooxExtractedText
-	remTextIdx := make(map[int]int)
-	for ti, txt := range ep.texts {
-		if !usedTexts[ti] {
-			remTextIdx[txt.order] = ti
-			remTexts = append(remTexts, txt)
+	if !hasUsedTexts {
+		remTexts = ep.texts
+	} else {
+		remCount := 0
+		for ti := range ep.texts {
+			if !usedTexts[ti] {
+				remCount++
+			}
+		}
+		if remCount > 0 {
+			remTexts = make([]ooxExtractedText, 0, remCount)
+			for ti, txt := range ep.texts {
+				if !usedTexts[ti] {
+					remTexts = append(remTexts, txt)
+				}
+			}
 		}
 	}
-	remLines := ooxClusterTextLines(remTexts)
+	var remTextIdx map[int]int
+	remLines := ooxClusterTextLinesSorted(remTexts)
+	wirelessConsumed := false
 	for sIdx := 0; sIdx < len(remLines); {
 		eIdx := sIdx + 1
 		for eIdx < len(remLines) {
@@ -7434,6 +7878,14 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		if !tableGridValid(tbl) {
 			continue
 		}
+		if remTextIdx == nil {
+			remTextIdx = make(map[int]int, len(remTexts))
+			for ti, txt := range ep.texts {
+				if !usedTexts[ti] {
+					remTextIdx[txt.order] = ti
+				}
+			}
+		}
 		minOrd := segLines[0].minOrder
 		for _, ln := range segLines {
 			if ln.minOrder < minOrd {
@@ -7442,6 +7894,8 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 			for _, it := range ln.items {
 				if ti, ok := remTextIdx[it.order]; ok {
 					usedTexts[ti] = true
+					hasUsedTexts = true
+					wirelessConsumed = true
 				}
 			}
 		}
@@ -7456,9 +7910,10 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		total := pathSubTotal[pid]
 		if total <= 0 || float64(hits) >= float64(total)*0.8 {
 			usedPaths[pid] = true
+			hasUsedPaths = true
 		}
 	}
-	if len(usedPaths) > 0 {
+	if hasUsedPaths {
 		kept := ep.paths[:0]
 		for i, p := range ep.paths {
 			if !usedPaths[i] {
@@ -7467,7 +7922,7 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		}
 		ep.paths = kept
 	}
-	if len(usedTexts) > 0 {
+	if hasUsedTexts {
 		kept := ep.texts[:0]
 		for i, t := range ep.texts {
 			if !usedTexts[i] {
@@ -7476,13 +7931,29 @@ func ooxDetectGridTables(ep *ooxExtractedPage) {
 		}
 		ep.texts = kept
 	}
+	if hasUsedImages {
+		kept := ep.images[:0]
+		for i, im := range ep.images {
+			if !usedImages[i] {
+				kept = append(kept, im)
+			}
+		}
+		ep.images = kept
+	}
 	sort.SliceStable(ep.tables, func(i, j int) bool {
 		if math.Abs(ep.tables[i].framePt.Min.Y-ep.tables[j].framePt.Min.Y) > 1.0 {
 			return ep.tables[i].framePt.Min.Y < ep.tables[j].framePt.Min.Y
 		}
 		return ep.tables[i].order < ep.tables[j].order
 	})
-	ooxAbsorbTextDecorations(ep)
+	decorChanged := ooxAbsorbTextDecorations(ep)
+	if !wirelessConsumed && !decorChanged {
+		ep.visualLines = remLines
+		ep.linesReady = true
+	} else {
+		ep.visualLines = nil
+		ep.linesReady = false
+	}
 }
 
 // ooxPageVisualLines 返回并缓存单页已聚类的视觉文本行，避免多阶段重复执行行聚类
@@ -7493,7 +7964,7 @@ func ooxPageVisualLines(ep *ooxExtractedPage) []ooxVisualLine {
 		return nil
 	}
 	if !ep.linesReady {
-		ep.visualLines = ooxClusterTextLines(ep.texts)
+		ep.visualLines = ooxClusterTextLinesSorted(ep.texts)
 		ep.linesReady = true
 	}
 	return ep.visualLines
@@ -7761,7 +8232,7 @@ func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtrac
 	colYRange := make([][2]float64, nCols)
 	validCols := 0
 	for ci, col := range cols {
-		lines := ooxClusterTextLines(col)
+		lines := ooxClusterTextLinesSorted(col)
 		if len(lines) < 3 {
 			continue
 		}
@@ -7824,14 +8295,23 @@ func ooxSplitTextColumns(items []ooxExtractedText, pageW float64) ([][]ooxExtrac
 	return groups, nCols, avgGutter
 }
 
-// ooxClusterTextLines 将页面文本对象按视觉行纵坐标聚类并按横坐标升序排列同时汇总主基线与自动补空格
+// ooxClusterTextLines 将页面文本对象去重后按视觉行纵坐标聚类并按横坐标升序排列同时汇总主基线与自动补空格
 // 入参: items 页面文本对象切片
 // 返回: []ooxVisualLine 有序视觉行列表
 func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 	if len(items) == 0 {
 		return nil
 	}
-	items = ooxDeduplicateShadowTexts(items)
+	return ooxClusterTextLinesSorted(ooxDeduplicateShadowTexts(items))
+}
+
+// ooxClusterTextLinesSorted 对已完成阴影去重的文本对象执行单切片视觉行聚类，避免逐行切片扩容与重复去重
+// 入参: items 已去重的页面文本对象切片
+// 返回: []ooxVisualLine 有序视觉行列表
+func ooxClusterTextLinesSorted(items []ooxExtractedText) []ooxVisualLine {
+	if len(items) == 0 {
+		return nil
+	}
 	sorted := make([]ooxExtractedText, 0, len(items))
 	for _, it := range items {
 		if strings.TrimSpace(it.text) == "" {
@@ -7839,51 +8319,70 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 		}
 		sorted = append(sorted, it)
 	}
+	return ooxClusterTextLinesInPlace(sorted)
+}
+
+// ooxClusterTextLinesInPlace 对调用方独占且已过滤空白的文本切片原地排序切分为视觉行，零二次大结构体拷贝
+// 入参: sorted 已过滤空白且调用方独占的文本切片
+// 返回: []ooxVisualLine 有序视觉行列表
+func ooxClusterTextLinesInPlace(sorted []ooxExtractedText) []ooxVisualLine {
 	if len(sorted) == 0 {
 		return nil
 	}
-	sort.SliceStable(sorted, func(i, j int) bool {
-		yi := sorted[i].bounds.Center().Y
-		yj := sorted[j].bounds.Center().Y
+	slices.SortStableFunc(sorted, func(a, b ooxExtractedText) int {
+		yi := a.bounds.Center().Y
+		yj := b.bounds.Center().Y
 		if yi != yj {
-			return yi < yj
+			return cmp.Compare(yi, yj)
 		}
-		return sorted[i].bounds.Min.X < sorted[j].bounds.Min.X
+		return cmp.Compare(a.bounds.Min.X, b.bounds.Min.X)
 	})
-	var lines []ooxVisualLine
-	for _, it := range sorted {
+	type lineSpan struct {
+		start    int
+		end      int
+		bounds   gfxgo.Rect
+		fontSize float64
+		rot      float64
+	}
+	spans := make([]lineSpan, 0, min(len(sorted), 64))
+	for i := range sorted {
+		it := &sorted[i]
 		cy := it.bounds.Center().Y
-		placed := false
-		if len(lines) > 0 {
-			last := &lines[len(lines)-1]
+		if len(spans) > 0 {
+			last := &spans[len(spans)-1]
 			tol := max(min(last.fontSize, it.fontSize)*0.55, 4.0)
-			if math.Abs(cy-last.bounds.Center().Y) <= tol && math.Abs(it.rotation-last.items[0].rotation) <= 2.0 {
-				last.items = append(last.items, it)
+			if math.Abs(cy-last.bounds.Center().Y) <= tol && math.Abs(it.rotation-last.rot) <= 2.0 {
+				last.end = i + 1
 				last.bounds = last.bounds.Union(it.bounds)
-				placed = true
+				continue
 			}
 		}
-		if !placed {
-			lines = append(lines, ooxVisualLine{
-				bounds:   it.bounds,
-				items:    []ooxExtractedText{it},
-				fontSize: it.fontSize,
+		spans = append(spans, lineSpan{
+			start:    i,
+			end:      i + 1,
+			bounds:   it.bounds,
+			fontSize: it.fontSize,
+			rot:      it.rotation,
+		})
+	}
+	lines := make([]ooxVisualLine, len(spans))
+	var sb strings.Builder
+	for i, sp := range spans {
+		row := sorted[sp.start:sp.end:sp.end]
+		if len(row) > 1 {
+			slices.SortStableFunc(row, func(a, b ooxExtractedText) int {
+				return cmp.Compare(a.bounds.Min.X, b.bounds.Min.X)
 			})
 		}
-	}
-	for i := range lines {
-		ln := &lines[i]
-		sort.SliceStable(ln.items, func(a, b int) bool {
-			return ln.items[a].bounds.Min.X < ln.items[b].bounds.Min.X
-		})
-		var sb strings.Builder
+		sb.Reset()
 		totalChars := 0
 		weightedSize := 0.0
 		weightedBaseY := 0.0
 		boldChars := 0
-		minOrd := ln.items[0].order
-		maxOrd := ln.items[0].order
-		for k, it := range ln.items {
+		minOrd := row[0].order
+		maxOrd := row[0].order
+		for k := range row {
+			it := &row[k]
 			if it.order < minOrd {
 				minOrd = it.order
 			}
@@ -7891,12 +8390,12 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 				maxOrd = it.order
 			}
 			if k > 0 {
-				gap := it.bounds.Min.X - ln.items[k-1].bounds.Max.X
-				minFS := max(min(it.fontSize, ln.items[k-1].fontSize), 4.0)
+				gap := it.bounds.Min.X - row[k-1].bounds.Max.X
+				minFS := max(min(it.fontSize, row[k-1].fontSize), 4.0)
 				if gap > max(minFS*0.20, 1.4) && !strings.HasSuffix(sb.String(), " ") && !strings.HasPrefix(it.text, " ") {
 					lr, _ := utf8.DecodeLastRuneInString(sb.String())
 					fr, _ := utf8.DecodeRuneInString(it.text)
-					if !ooxShouldSuppressAutoSpace(lr, fr, gap/minFS, ln.items[k-1].text, it.text) {
+					if !ooxShouldSuppressAutoSpace(lr, fr, gap/minFS, row[k-1].text, it.text) {
 						sb.WriteByte(' ')
 					}
 				}
@@ -7917,9 +8416,13 @@ func ooxClusterTextLines(items []ooxExtractedText) []ooxVisualLine {
 				boldChars += n
 			}
 		}
+		ln := &lines[i]
+		ln.bounds = sp.bounds
+		ln.items = row
 		ln.text = strings.TrimSpace(sb.String())
 		ln.minOrder = minOrd
 		ln.maxOrder = maxOrd
+		ln.fontSize = sp.fontSize
 		if totalChars > 0 {
 			ln.fontSize = weightedSize / float64(totalChars)
 			ln.baselineY = weightedBaseY / float64(totalChars)
@@ -8804,7 +9307,7 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 		}
 		return false, 0, ""
 	}
-	rawLines := ooxClusterTextLines(ep.texts)
+	rawLines := ooxClusterTextLinesSorted(ep.texts)
 	type pptxLineEntry struct {
 		ln          ooxVisualLine
 		spacedTitle bool
@@ -8826,7 +9329,7 @@ func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH 
 				return
 			}
 			sub := ln.items[segStart:end]
-			subLines := ooxClusterTextLines(sub)
+			subLines := ooxClusterTextLinesSorted(sub)
 			for _, sl := range subLines {
 				if sl.text != "" {
 					lines = append(lines, pptxLineEntry{ln: sl})
@@ -12303,9 +12806,14 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		bodyTexts := ep.texts
 		bodyTextsModified := false
 		if len(skipLines) > 0 {
-			bodyTexts = nil
 			bodyTextsModified = true
-			skipIDs := make(map[int]bool)
+			skipCap := 0
+			for li := range skipLines {
+				if li >= 0 && li < len(rawPageLines[pageIdx]) {
+					skipCap += len(rawPageLines[pageIdx][li].items)
+				}
+			}
+			skipIDs := make(map[int]bool, skipCap)
 			for li := range skipLines {
 				if li >= 0 && li < len(rawPageLines[pageIdx]) {
 					for _, it := range rawPageLines[pageIdx][li].items {
@@ -12313,6 +12821,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					}
 				}
 			}
+			bodyTexts = make([]ooxExtractedText, 0, max(len(ep.texts)-len(skipIDs), 0))
 			for _, it := range ep.texts {
 				if !skipIDs[it.order] {
 					bodyTexts = append(bodyTexts, it)
@@ -12531,7 +13040,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		allBodyLines := rawPageLines[pageIdx]
 		if bodyTextsModified {
-			allBodyLines = ooxClusterTextLines(remTexts)
+			allBodyLines = ooxClusterTextLinesSorted(remTexts)
 		}
 		tocByLine := make(map[string]ooxTOCLineResult, len(allBodyLines))
 		tocCount := 0
@@ -12545,7 +13054,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			}
 		}
 		isTOCPage := tocCount >= 4
-		var atoms []ooxLayoutAtom
+		atoms := make([]ooxLayoutAtom, 0, len(remTexts)+len(ep.tables)+len(remImages)+len(cards)+len(remShapes))
 		for i := range remTexts {
 			atoms = append(atoms, ooxLayoutAtom{kind: ooxAtomText, bounds: remTexts[i].bounds, order: remTexts[i].order, text: &remTexts[i]})
 		}
@@ -12609,15 +13118,33 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 		}
 		pageMaxY := 0.0
 		curSec := doc.Sections[len(doc.Sections)-1]
-		emitAtomSlice := func(target *[]ooxgo.WordBlock, list []ooxLayoutAtom, lEdge, rEdge float64, npb bool) (float64, bool) {
-			var subTexts []ooxExtractedText
-			var blocks []ooxDocxBlockItem
+		emitAtomSlice := func(target *[]ooxgo.WordBlock, list []ooxLayoutAtom, lEdge, rEdge float64, npb bool, reuseLines []ooxVisualLine) (float64, bool) {
+			textCount := 0
+			nonTextCount := 0
 			for _, a := range list {
-				switch a.kind {
-				case ooxAtomText:
+				if a.kind == ooxAtomText {
 					if a.text != nil {
+						textCount++
+					}
+				} else {
+					nonTextCount++
+				}
+			}
+			var subLines []ooxVisualLine
+			if reuseLines != nil && textCount == len(remTexts) {
+				subLines = reuseLines
+			} else if textCount > 0 {
+				subTexts := make([]ooxExtractedText, 0, textCount)
+				for _, a := range list {
+					if a.kind == ooxAtomText && a.text != nil && strings.TrimSpace(a.text.text) != "" {
 						subTexts = append(subTexts, *a.text)
 					}
+				}
+				subLines = ooxClusterTextLinesInPlace(subTexts)
+			}
+			blocks := make([]ooxDocxBlockItem, 0, nonTextCount+len(subLines))
+			for _, a := range list {
+				switch a.kind {
 				case ooxAtomTable:
 					if a.table != nil {
 						blocks = append(blocks, ooxDocxBlockItem{kind: ooxDocxBlockTable, y: a.table.framePt.Min.Y, table: a.table})
@@ -12632,7 +13159,6 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 					}
 				}
 			}
-			subLines := ooxClusterTextLines(subTexts)
 			for i := range subLines {
 				blocks = append(blocks, ooxDocxBlockItem{kind: ooxDocxBlockLine, y: subLines[i].bounds.Min.Y, line: &subLines[i], toc: tocByLine[subLines[i].text]})
 			}
@@ -12653,7 +13179,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				card := *node.card
 				var cardBlocks []ooxgo.WordBlock
 				var cardItems []ooxDocxBlockItem
-				cardLines := ooxClusterTextLines(card.texts)
+				cardLines := ooxClusterTextLinesSorted(card.texts)
 				for i := range cardLines {
 					cardItems = append(cardItems, ooxDocxBlockItem{kind: ooxDocxBlockLine, y: cardLines[i].bounds.Min.Y, line: &cardLines[i]})
 				}
@@ -12775,7 +13301,11 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				}
 				return maxY, npb
 			default:
-				return emitAtomSlice(target, node.atoms, lEdge, rEdge, npb)
+				var reuse []ooxVisualLine
+				if node == rootRegion {
+					reuse = allBodyLines
+				}
+				return emitAtomSlice(target, node.atoms, lEdge, rEdge, npb, reuse)
 			}
 		}
 		if colCount >= 2 {
@@ -12814,8 +13344,8 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 				}
 				colBoundsX[ci] = [2]float64{c0, c1}
 			}
-			topLines := ooxClusterTextLines(topSpanItems)
-			botLines := ooxClusterTextLines(botSpanItems)
+			topLines := ooxClusterTextLinesSorted(topSpanItems)
+			botLines := ooxClusterTextLinesSorted(botSpanItems)
 			var topBlocks, botBlocks []ooxDocxBlockItem
 			colBlocks := make([][]ooxDocxBlockItem, len(colOnlyGroups))
 			for i := range topLines {
@@ -12826,7 +13356,7 @@ func ooxBuildDOCXSection(ctx context.Context, doc *ooxgo.WordDocument, pages []*
 			}
 			colLinesStore := make([][]ooxVisualLine, len(colOnlyGroups))
 			for ci, grp := range colOnlyGroups {
-				colLinesStore[ci] = ooxClusterTextLines(grp)
+				colLinesStore[ci] = ooxClusterTextLinesSorted(grp)
 				for i := range colLinesStore[ci] {
 					colBlocks[ci] = append(colBlocks[ci], ooxDocxBlockItem{kind: ooxDocxBlockLine, y: colLinesStore[ci][i].bounds.Min.Y, line: &colLinesStore[ci][i]})
 				}
@@ -14769,9 +15299,9 @@ func (s *ooxImportSession) convertPagesBatch(ctx context.Context, pages []int) e
 				hasJob = true
 				ws.stage = &ooxPageStage{}
 				ws.report = ImportReport{}
-				ws.fontsByTag = make(map[uint64]*ooxImportedFont)
-				ws.fontsByExt = make(map[ooxExtFontKey]*ooxImportedFont)
-				ws.imagesByHash = make(map[[32]byte]ooxCachedImage)
+				clear(ws.fontsByTag)
+				clear(ws.fontsByExt)
+				clear(ws.imagesByHash)
 				task := ws.buildScenePageTask(runCtx, job.localPage)
 				hasJob = false
 				select {
@@ -18395,7 +18925,52 @@ func (s *ooxImportSession) completePending(ctx context.Context, _ bool) error {
 	return nil
 }
 
-// DrawObject 按绘制顺序消费OFD叶图元并提取文字、矢量路径与图像信息
+// collectObjectURILinks 单遍提取叶图元上的CLICK+URI动作热区，遇自定义区域或相对基址时标记回退精确链接提取
+// 入参: actions 对象动作切片, boundary 对象边界串, state 继承渲染状态
+func (c *ooxPageCollector) collectObjectURILinks(actions []Action, boundary string, state RenderState) {
+	if c.preloadedLinks || c.needExactLinks || len(actions) == 0 {
+		return
+	}
+	hasClickURI := false
+	for _, act := range actions {
+		if act.Event == "CLICK" && act.URI != nil {
+			if act.Region != nil || strings.TrimSpace(act.URI.Base) != "" {
+				c.needExactLinks = true
+				return
+			}
+			if strings.TrimSpace(act.URI.URI) != "" {
+				hasClickURI = true
+			}
+		}
+	}
+	if !hasClickURI {
+		return
+	}
+	if c.pageBox.X != 0 || c.pageBox.Y != 0 {
+		c.needExactLinks = true
+		return
+	}
+	box, err := ParseBox(boundary)
+	if err != nil || box.W <= 0 || box.H <= 0 {
+		return
+	}
+	placement, _ := renderObjectMatrix(boundary, IdentityMatrix(), state)
+	linkBox := placement.TransformBox(Box{W: box.W, H: box.H})
+	if linkBox.W <= 0 || linkBox.H <= 0 {
+		return
+	}
+	rectPt := gfxgo.RectXYWH((linkBox.X-c.pageBox.X)*ooxPtPerMM, (linkBox.Y-c.pageBox.Y)*ooxPtPerMM, linkBox.W*ooxPtPerMM, linkBox.H*ooxPtPerMM)
+	for _, act := range actions {
+		if act.Event == "CLICK" && act.URI != nil {
+			if uri := strings.TrimSpace(act.URI.URI); uri != "" {
+				c.links = append(c.links, PageLink{URI: uri, Target: act.URI.Target, Box: linkBox})
+				c.linksPt = append(c.linksPt, ooxLinkPt{uri: uri, rect: rectPt})
+			}
+		}
+	}
+}
+
+// DrawObject 按绘制顺序消费OFD叶图元并提取文字、矢量路径、图像与点击超链接热区
 // 入参: object OFD图形对象, state 继承的渲染状态
 // 返回: error 提取错误
 func (c *ooxPageCollector) DrawObject(object *GraphicObject, state RenderState) error {
@@ -18405,15 +18980,18 @@ func (c *ooxPageCollector) DrawObject(object *GraphicObject, state RenderState) 
 	switch object.Type {
 	case "TextObject":
 		if object.TextObject != nil {
+			c.collectObjectURILinks(object.TextObject.Actions, object.TextObject.Boundary, state)
 			c.collectTextObject(*object.TextObject, state)
 		}
 	case "PathObject":
 		if object.PathObject != nil {
+			c.collectObjectURILinks(object.PathObject.Actions, object.PathObject.Boundary, state)
 			c.collectPathObject(*object.PathObject, state)
 		}
 	case "ImageObject":
 		if object.ImageObject != nil {
-			c.collectImageObject(*object.ImageObject, state)
+			c.collectObjectURILinks(object.ImageObject.Actions, object.ImageObject.Boundary, state)
+			return c.collectImageObject(*object.ImageObject, state)
 		}
 	}
 	return nil
@@ -18421,7 +18999,7 @@ func (c *ooxPageCollector) DrawObject(object *GraphicObject, state RenderState) 
 
 // DrawStamp 提取签章外观图像（PNG/JPEG直嵌，国标OFD矢量签章与带裁剪印章自动按高分辨率透明光栅化为PNG）
 // 入参: stamp 印章描述
-// 返回: error 恒为nil
+// 返回: error 取消或单飞错误
 func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 	if len(stamp.Data) == 0 || stamp.Box.W <= 0 || stamp.Box.H <= 0 {
 		return nil
@@ -18446,6 +19024,8 @@ func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 		}
 	} else {
 		var stampKey ooxExportStampKey
+		var stampCall *ooxExportStampCall
+		stampOwner := false
 		comp := c.renderer.Compression()
 		effDPI := int(math.Round(ooxRasterDPIForCompression(comp, ooxStampRasterDPI)))
 		if c.exportCache != nil {
@@ -18464,22 +19044,84 @@ func (c *ooxPageCollector) DrawStamp(stamp Stamp) error {
 				stampKey.cwBits = math.Float64bits(stamp.Clip.W)
 				stampKey.chBits = math.Float64bits(stamp.Clip.H)
 			}
-			if cached, ok := c.exportCache.stamps[stampKey]; ok && len(cached) > 0 {
-				data = cached
-				format = "png"
+			c.exportCache.stampsMu.Lock()
+			if existing, ok := c.exportCache.stamps[stampKey]; ok {
+				stampCall = existing
+			} else {
+				stampCall = &ooxExportStampCall{done: make(chan struct{})}
+				c.exportCache.stamps[stampKey] = stampCall
+				stampOwner = true
+			}
+			c.exportCache.stampsMu.Unlock()
+			if !stampOwner {
+				ctx := c.ctx
+				if ctx == nil {
+					ctx = context.Background()
+				}
+				select {
+				case <-stampCall.done:
+					if stampCall.err != nil {
+						return stampCall.err
+					}
+					if len(stampCall.data) > 0 {
+						data = stampCall.data
+						format = "png"
+					}
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
-		if len(data) == 0 {
+		stampDone := false
+		if stampOwner {
+			defer func() {
+				if !stampDone {
+					if rv := recover(); rv != nil {
+						stampCall.err = fmt.Errorf("stamp rasterize panic: %v", rv)
+						c.exportCache.stampsMu.Lock()
+						delete(c.exportCache.stamps, stampKey)
+						c.exportCache.stampsMu.Unlock()
+						close(stampCall.done)
+						panic(rv)
+					}
+					c.exportCache.stampsMu.Lock()
+					delete(c.exportCache.stamps, stampKey)
+					c.exportCache.stampsMu.Unlock()
+					close(stampCall.done)
+				}
+			}()
+		}
+		if len(data) == 0 && (c.exportCache == nil || stampOwner) {
 			pngBytes, err := c.rasterizeStamp(stamp, visible)
-			if err != nil || len(pngBytes) == 0 {
+			if stampOwner {
+				if err == nil && len(pngBytes) > 0 {
+					stampCall.data = pngBytes
+				} else {
+					if c.ctx != nil && c.ctx.Err() != nil {
+						stampCall.err = c.ctx.Err()
+					}
+					c.exportCache.stampsMu.Lock()
+					delete(c.exportCache.stamps, stampKey)
+					c.exportCache.stampsMu.Unlock()
+				}
+				stampDone = true
+				close(stampCall.done)
+			}
+			if err != nil {
+				if c.ctx != nil && c.ctx.Err() != nil {
+					return c.ctx.Err()
+				}
+				return nil
+			}
+			if len(pngBytes) == 0 {
 				return nil
 			}
 			data = pngBytes
 			format = "png"
-			if c.exportCache != nil {
-				c.exportCache.stamps[stampKey] = pngBytes
-			}
 		}
+	}
+	if len(data) == 0 {
+		return nil
 	}
 	bounds := gfxgo.RectXYWH((visible.X-c.pageBox.X)*ooxPtPerMM, (visible.Y-c.pageBox.Y)*ooxPtPerMM, visible.W*ooxPtPerMM, visible.H*ooxPtPerMM)
 	c.order++
@@ -19267,13 +19909,14 @@ func (c *ooxPageCollector) rasterizeComplexPathObject(obj PathObject, state Rend
 
 // collectImageObject 提取OFD ImageObject的位图字节、精确分解旋转翻转与裁剪区及外链
 // 入参: obj 图像对象, state 继承状态
-func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState) {
+// 返回: error 取消或单飞错误
+func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState) error {
 	if obj.Visible != nil && !*obj.Visible || obj.Alpha != nil && *obj.Alpha == 0 {
-		return
+		return nil
 	}
 	box, err := ParseBox(obj.Boundary)
 	if err != nil || box.W <= 0 || box.H <= 0 {
-		return
+		return nil
 	}
 	local := NewMatrix(obj.CTM)
 	if obj.CTM == "" {
@@ -19282,7 +19925,7 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 	matrix, _ := renderObjectMatrix(obj.Boundary, local, state)
 	boundsPt, rotDeg, flipH, flipV := ooxDecomposeImageMatrix(matrix, c.pageBox)
 	if boundsPt.Width() < 0.5 || boundsPt.Height() < 0.5 {
-		return
+		return nil
 	}
 	origBounds := boundsPt
 	pageRect := gfxgo.RectXYWH(0, 0, c.pageBox.W*ooxPtPerMM, c.pageBox.H*ooxPtPerMM)
@@ -19292,7 +19935,7 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 	var nonRectClip gfxgo.Path
 	visRect := boundsPt.Intersect(pageRect)
 	if clipPt, hasClip, emptyClip := c.effectiveClipRectPt(state, obj.Clips, obj.Boundary, local); emptyClip {
-		return
+		return nil
 	} else if hasClip {
 		visRect = visRect.Intersect(clipPt)
 		if obj.Clips != nil && len(obj.Clips.Clip) > 0 && c.renderer != nil {
@@ -19336,7 +19979,7 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 		}
 	}
 	if visRect.Empty() || visRect.Width() < 0.5 || visRect.Height() < 0.5 {
-		return
+		return nil
 	}
 	if math.Abs(rotDeg) < 0.05 && !flipH && !flipV && nonRectClip.Empty() && (visRect.Min.X > boundsPt.Min.X+0.25 || visRect.Min.Y > boundsPt.Min.Y+0.25 || visRect.Max.X < boundsPt.Max.X-0.25 || visRect.Max.Y < boundsPt.Max.Y-0.25) {
 		crop = gfxgo.Rect{
@@ -19346,7 +19989,7 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 		boundsPt = visRect
 	}
 	if c.inTableBounds(obj.ID, boundsPt) {
-		return
+		return nil
 	}
 	var data []byte
 	var format string
@@ -19361,10 +20004,14 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 		}
 	}
 	if !ok {
-		data, format, ok = c.extractImageBytes(obj, origBounds)
+		var extErr error
+		data, format, ok, extErr = c.extractImageBytes(obj, origBounds)
+		if extErr != nil {
+			return extErr
+		}
 	}
 	if !ok || len(data) == 0 {
-		return
+		return nil
 	}
 	c.order++
 	c.images = append(c.images, ooxExtractedImage{
@@ -19380,6 +20027,7 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 		linkURI:      c.matchLinkURI(obj.Actions, boundsPt),
 		order:        c.order,
 	})
+	return nil
 }
 
 // resolveCollectorFont 解析并跨页缓存OFD字体的规范化族名、粗斜体样式、度量Interface与垂直度量比例
@@ -19387,7 +20035,10 @@ func (c *ooxPageCollector) collectImageObject(obj ImageObject, state RenderState
 // 返回: ooxCollectorFontInfo 缓存的字体元信息
 func (c *ooxPageCollector) resolveCollectorFont(fontID string) ooxCollectorFontInfo {
 	if c.exportCache != nil {
-		if cached, ok := c.exportCache.fonts[fontID]; ok {
+		c.exportCache.fontsMu.RLock()
+		cached, ok := c.exportCache.fonts[fontID]
+		c.exportCache.fontsMu.RUnlock()
+		if ok {
 			return cached
 		}
 	}
@@ -19434,7 +20085,9 @@ func (c *ooxPageCollector) resolveCollectorFont(fontID string) ooxCollectorFontI
 		}
 	}
 	if c.exportCache != nil {
+		c.exportCache.fontsMu.Lock()
 		c.exportCache.fonts[fontID] = info
+		c.exportCache.fontsMu.Unlock()
 	}
 	return info
 }
@@ -19464,8 +20117,8 @@ func (c *ooxPageCollector) resolveDirectImagePath(obj ImageObject) (string, stri
 
 // extractImageBytes 按渲染器压缩档位与显示尺寸对OFD图像执行零解码直透或降采样及JPEG/PNG择小编码
 // 入参: obj 图像对象, boundsPt 页面显示物理框pt
-// 返回: []byte 图像字节, string 格式名, bool 是否成功
-func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rect) ([]byte, string, bool) {
+// 返回: []byte 图像字节, string 格式名, bool 是否成功, error 取消或单飞错误
+func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rect) ([]byte, string, bool, error) {
 	ctx := c.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -19503,10 +20156,70 @@ func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rec
 		compQuality:      comp.ImageQuality(),
 		compDPI:          maxDPI,
 	}
-	if c.exportCache != nil && primaryPath != "" {
-		if cached, ok := c.exportCache.images[cacheKey]; ok {
-			return cached.data, cached.format, cached.ok
+	useCache := c.exportCache != nil && primaryPath != ""
+	var imgCall *ooxExportImageCall
+	imgOwner := false
+	if useCache {
+		c.exportCache.imagesMu.Lock()
+		if existing, ok := c.exportCache.images[cacheKey]; ok {
+			imgCall = existing
+		} else {
+			imgCall = &ooxExportImageCall{done: make(chan struct{})}
+			c.exportCache.images[cacheKey] = imgCall
+			imgOwner = true
 		}
+		c.exportCache.imagesMu.Unlock()
+		if !imgOwner {
+			select {
+			case <-imgCall.done:
+				if imgCall.err != nil {
+					return nil, "", false, imgCall.err
+				}
+				return imgCall.entry.data, imgCall.entry.format, imgCall.entry.ok, nil
+			case <-ctx.Done():
+				return nil, "", false, ctx.Err()
+			}
+		}
+	}
+	imgDone := false
+	if imgOwner {
+		defer func() {
+			if !imgDone {
+				if rv := recover(); rv != nil {
+					imgCall.err = fmt.Errorf("image extract panic: %v", rv)
+					c.exportCache.imagesMu.Lock()
+					delete(c.exportCache.images, cacheKey)
+					c.exportCache.imagesMu.Unlock()
+					close(imgCall.done)
+					panic(rv)
+				}
+				c.exportCache.imagesMu.Lock()
+				delete(c.exportCache.images, cacheKey)
+				c.exportCache.imagesMu.Unlock()
+				close(imgCall.done)
+			}
+		}()
+	}
+	finishCache := func(data []byte, format string, ok bool) ([]byte, string, bool, error) {
+		ctxErr := ctx.Err()
+		if imgOwner && !imgDone {
+			if ok && len(data) > 0 && ctxErr == nil {
+				imgCall.entry = ooxExportImageEntry{data: data, format: format, ok: true}
+			} else {
+				if ctxErr != nil {
+					imgCall.err = ctxErr
+				}
+				c.exportCache.imagesMu.Lock()
+				delete(c.exportCache.images, cacheKey)
+				c.exportCache.imagesMu.Unlock()
+			}
+			imgDone = true
+			close(imgCall.done)
+		}
+		if ctxErr != nil {
+			return nil, "", false, ctxErr
+		}
+		return data, format, ok, nil
 	}
 	var rawDirect []byte
 	var rawFmt string
@@ -19550,15 +20263,12 @@ func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rec
 	if len(rawDirect) > 0 && comp.Mode != CompressionLossy {
 		out, fmtOut, ok := ooxEncodeExportImage(ctx, nil, rawDirect, rawFmt, boundsPt, comp, rawFmt == "jpeg")
 		if ok && len(out) > 0 {
-			if c.exportCache != nil && primaryPath != "" {
-				c.exportCache.images[cacheKey] = ooxExportImageEntry{data: out, format: fmtOut, ok: true}
-			}
-			return out, fmtOut, true
+			return finishCache(out, fmtOut, true)
 		}
 	}
 	img, _, _, err := c.renderer.imageObjectWithEffects(obj, obj.Alpha)
 	if err != nil || img == nil {
-		return nil, "", false
+		return finishCache(nil, "", false)
 	}
 	if encoded, ok := img.(*EncodedImage); ok && encoded.inner != nil {
 		raw := encoded.Bytes()
@@ -19575,12 +20285,9 @@ func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rec
 	}
 	out, fmtOut, ok := ooxEncodeExportImage(ctx, img, rawDirect, rawFmt, boundsPt, comp, preferJPEG)
 	if !ok || len(out) == 0 {
-		return nil, "", false
+		return finishCache(nil, "", false)
 	}
-	if c.exportCache != nil && primaryPath != "" {
-		c.exportCache.images[cacheKey] = ooxExportImageEntry{data: out, format: fmtOut, ok: true}
-	}
-	return out, fmtOut, true
+	return finishCache(out, fmtOut, true)
 }
 
 // ooxWriteOptions 组装OOXML写出选项，自动附带文档属性、压缩等级与可选Agile AES-256加密配置
@@ -19656,7 +20363,264 @@ func (r *Renderer) renderMultiPagePPTXPagesContext(ctx context.Context, pages []
 	return r.writePPTXPagesContext(ctx, pages, writer, options...)
 }
 
-// writePPTXPagesContext 执行已校验页面切片的PPTX提取与写出
+// extractOOXPagesContext 使用多核有界滑窗并发提取OFD页面图元与几何网格表并按确定性页序归集与汇报进度
+// 入参: ctx 取消Context, pages 有序待导出页面列表, tablesByPage 预收集OFDGo.Table映射, keepPage 是否保留ep.page供矢量光栅回退
+// 返回: []*ooxExtractedPage 按源页序排列的提取结果切片, error 读取、提取或取消错误
+func (r *Renderer) extractOOXPagesContext(ctx context.Context, pages []RenderDocumentPage, tablesByPage map[string][]ooxExportTable, keepPage func(*ooxExtractedPage) bool) ([]*ooxExtractedPage, error) {
+	exportCache := newOOXExportSessionCache()
+	extracted := make([]*ooxExtractedPage, 0, len(pages))
+	workers := 1
+	if len(pages) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
+		workers = min(len(pages), conversionWorkers(ctx))
+	}
+	if workers <= 1 {
+		for i, page := range pages {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			content, rErr := page.ReadContent(ctx, r.reader)
+			if rErr != nil {
+				return nil, fmt.Errorf("failed to read page %d: %w", i+1, rErr)
+			}
+			ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
+			if eErr != nil {
+				return nil, fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
+			}
+			ooxDetectGridTables(ep)
+			if keepPage == nil || !keepPage(ep) {
+				ep.page = nil
+			}
+			extracted = append(extracted, ep)
+			if err := r.exportProgress(i+1, len(pages)); err != nil {
+				return nil, err
+			}
+		}
+		return extracted, nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	forkedWorkers := make([]*Renderer, 0, workers)
+	for range workers {
+		forked, fErr := r.Fork(runCtx)
+		if fErr != nil {
+			for _, fw := range forkedWorkers {
+				_ = fw.Close()
+			}
+			forkedWorkers = nil
+			break
+		}
+		forkedWorkers = append(forkedWorkers, forked)
+	}
+	if len(forkedWorkers) == 0 {
+		cancel()
+		for i, page := range pages {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			content, rErr := page.ReadContent(ctx, r.reader)
+			if rErr != nil {
+				return nil, fmt.Errorf("failed to read page %d: %w", i+1, rErr)
+			}
+			ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
+			if eErr != nil {
+				return nil, fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
+			}
+			ooxDetectGridTables(ep)
+			if keepPage == nil || !keepPage(ep) {
+				ep.page = nil
+			}
+			extracted = append(extracted, ep)
+			if err := r.exportProgress(i+1, len(pages)); err != nil {
+				return nil, err
+			}
+		}
+		return extracted, nil
+	}
+	type ofdOOXRes struct {
+		idx int
+		ep  *ooxExtractedPage
+		err error
+	}
+	window := min(len(pages), len(forkedWorkers)*2)
+	jobs := make(chan int, window)
+	results := make(chan ofdOOXRes, window)
+	var wg sync.WaitGroup
+	for _, child := range forkedWorkers {
+		wg.Add(1)
+		go func(localR *Renderer) {
+			defer wg.Done()
+			defer localR.Close()
+			curIdx := -1
+			defer func() {
+				if rv := recover(); rv != nil {
+					var pErr error
+					if curIdx >= 0 {
+						pErr = fmt.Errorf("failed to extract page %d: panic: %v", curIdx+1, rv)
+					} else {
+						pErr = fmt.Errorf("failed to extract page: panic: %v", rv)
+					}
+					select {
+					case results <- ofdOOXRes{idx: curIdx, err: pErr}:
+					case <-runCtx.Done():
+						select {
+						case results <- ofdOOXRes{idx: curIdx, err: pErr}:
+						default:
+						}
+					}
+					cancel()
+				}
+			}()
+			for i := range jobs {
+				if runCtx.Err() != nil {
+					select {
+					case results <- ofdOOXRes{idx: i, err: runCtx.Err()}:
+					case <-runCtx.Done():
+					}
+					continue
+				}
+				curIdx = i
+				page := pages[i]
+				content, rErr := page.ReadContent(runCtx, localR.reader)
+				if rErr != nil {
+					curIdx = -1
+					select {
+					case results <- ofdOOXRes{idx: i, err: fmt.Errorf("failed to read page %d: %w", i+1, rErr)}:
+					case <-runCtx.Done():
+					}
+					cancel()
+					continue
+				}
+				ep, eErr := ooxExtractPageWithCache(runCtx, localR, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
+				if eErr != nil {
+					curIdx = -1
+					select {
+					case results <- ofdOOXRes{idx: i, err: fmt.Errorf("failed to extract page %d: %w", i+1, eErr)}:
+					case <-runCtx.Done():
+					}
+					cancel()
+					continue
+				}
+				ooxDetectGridTables(ep)
+				ep.renderer = r
+				if keepPage == nil || !keepPage(ep) {
+					ep.page = nil
+				}
+				curIdx = -1
+				select {
+				case results <- ofdOOXRes{idx: i, ep: ep}:
+				case <-runCtx.Done():
+				}
+			}
+		}(child)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	dispatched := 0
+	jobsClosed := false
+	closeJobs := func() {
+		if !jobsClosed {
+			close(jobs)
+			jobsClosed = true
+		}
+	}
+	ready := make(map[int]ofdOOXRes, window)
+	var pipeErr error
+	for nextCommit := 0; nextCommit < len(pages); nextCommit++ {
+		for !jobsClosed && dispatched < len(pages) && dispatched-nextCommit < window {
+			select {
+			case jobs <- dispatched:
+				dispatched++
+			case res, ok := <-results:
+				if !ok {
+					if pipeErr == nil {
+						pipeErr = fmt.Errorf("failed to extract pages: workers exited unexpectedly")
+					}
+					closeJobs()
+					break
+				}
+				if res.err != nil && pipeErr == nil {
+					pipeErr = res.err
+					cancel()
+					closeJobs()
+				}
+				ready[res.idx] = res
+			case <-ctx.Done():
+				pipeErr = ctx.Err()
+				cancel()
+				closeJobs()
+			}
+			if pipeErr != nil {
+				break
+			}
+		}
+		if pipeErr != nil {
+			break
+		}
+		if dispatched == len(pages) {
+			closeJobs()
+		}
+		for {
+			if _, ok := ready[nextCommit]; ok {
+				break
+			}
+			select {
+			case res, ok := <-results:
+				if !ok {
+					if pipeErr == nil {
+						pipeErr = fmt.Errorf("failed to extract pages: workers exited unexpectedly")
+					}
+					closeJobs()
+					break
+				}
+				if res.err != nil && pipeErr == nil {
+					pipeErr = res.err
+					cancel()
+					closeJobs()
+				}
+				ready[res.idx] = res
+			case <-ctx.Done():
+				pipeErr = ctx.Err()
+				cancel()
+				closeJobs()
+			}
+			if pipeErr != nil {
+				break
+			}
+		}
+		if pipeErr != nil {
+			break
+		}
+		res := ready[nextCommit]
+		delete(ready, nextCommit)
+		if res.err != nil {
+			pipeErr = res.err
+			break
+		}
+		extracted = append(extracted, res.ep)
+		if err := r.exportProgress(nextCommit+1, len(pages)); err != nil {
+			pipeErr = err
+			break
+		}
+	}
+	cancel()
+	closeJobs()
+	for res := range results {
+		if res.err != nil && pipeErr == nil {
+			pipeErr = res.err
+		}
+	}
+	if pipeErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, pipeErr
+	}
+	return extracted, nil
+}
+
+// writePPTXPagesContext 执行已校验页面切片的PPTX多核并发提取与写出
 // 入参: ctx 取消Context, pages 非空页面列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
@@ -19664,28 +20628,10 @@ func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocu
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	tablesByPage := ooxCollectPageTables(ctx, r.reader)
-	exportCache := newOOXExportSessionCache()
-	extracted := make([]*ooxExtractedPage, 0, len(pages))
-	for i, page := range pages {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		content, rErr := page.ReadContent(ctx, r.reader)
-		if rErr != nil {
-			return fmt.Errorf("failed to read page %d: %w", i+1, rErr)
-		}
-		ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
-		if eErr != nil {
-			return fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
-		}
-		ep.page = nil
-		ooxDetectGridTables(ep)
-		extracted = append(extracted, ep)
-		if err := r.exportProgress(i+1, len(pages)); err != nil {
-			return err
-		}
+	extracted, err := r.extractOOXPagesContext(ctx, pages, tablesByPage, nil)
+	if err != nil {
+		return err
 	}
-	exportCache = nil
 	var embedFonts []ooxExportEmbeddedFont
 	if r.ooxExport.EmbedFonts {
 		embedFonts = ooxCollectOFDEmbeddedFonts(ctx, r, extracted)
@@ -19720,7 +20666,7 @@ func (r *Renderer) renderMultiPageXLSXPagesContext(ctx context.Context, pages []
 	return r.writeXLSXPagesContext(ctx, pages, writer, options...)
 }
 
-// writeXLSXPagesContext 执行已校验页面切片的XLSX提取、续表合并与写出
+// writeXLSXPagesContext 执行已校验页面切片的XLSX多核并发提取、续表合并与写出
 // 入参: ctx 取消Context, pages 非空页面列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
@@ -19738,29 +20684,10 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 	props := ooxDocProperties(r)
 	writeOpts := append(r.ooxWriteOptions(props), options...)
 	tablesByPage := ooxCollectPageTables(ctx, r.reader)
-	exportCache := newOOXExportSessionCache()
-	extracted := make([]*ooxExtractedPage, 0, len(pages))
-	for i, page := range pages {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		content, rErr := page.ReadContent(ctx, r.reader)
-		if rErr != nil {
-			return fmt.Errorf("failed to read page %d: %w", i+1, rErr)
-		}
-		pageTables := tablesByPage[editorResourceID(content.ID)]
-		ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, pageTables, exportCache)
-		if eErr != nil {
-			return fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
-		}
-		ep.page = nil
-		ooxDetectGridTables(ep)
-		extracted = append(extracted, ep)
-		if err := r.exportProgress(i+1, len(pages)); err != nil {
-			return err
-		}
+	extracted, err := r.extractOOXPagesContext(ctx, pages, tablesByPage, nil)
+	if err != nil {
+		return err
 	}
-	exportCache = nil
 	return ooxWriteExtractedXLSX(ctx, writer, extracted, invoices, props, writeOpts)
 }
 
@@ -19789,7 +20716,7 @@ func (r *Renderer) renderMultiPageDOCXPagesContext(ctx context.Context, pages []
 	return r.writeDOCXPagesContext(ctx, pages, writer, options...)
 }
 
-// writeDOCXPagesContext 执行已校验页面切片的DOCX流式重组与写出
+// writeDOCXPagesContext 执行已校验页面切片的DOCX多核并发提取、流式重组与写出
 // 入参: ctx 取消Context, pages 非空页面列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
@@ -19797,34 +20724,16 @@ func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocu
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	tablesByPage := ooxCollectPageTables(ctx, r.reader)
-	exportCache := newOOXExportSessionCache()
-	extracted := make([]*ooxExtractedPage, 0, len(pages))
-	for i, page := range pages {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		content, rErr := page.ReadContent(ctx, r.reader)
-		if rErr != nil {
-			return fmt.Errorf("failed to read page %d: %w", i+1, rErr)
-		}
-		ep, eErr := ooxExtractPageWithCache(ctx, r, content, page.Box, tablesByPage[editorResourceID(content.ID)], exportCache)
-		if eErr != nil {
-			return fmt.Errorf("failed to extract page %d: %w", i+1, eErr)
-		}
-		ooxDetectGridTables(ep)
-		minKeepPaths := 3
-		if r.ooxExport.PreserveVectors != nil && !*r.ooxExport.PreserveVectors {
-			minKeepPaths = 2
-		}
-		if len(ep.paths) < minKeepPaths || len(ep.texts) == 0 {
-			ep.page = nil
-		}
-		extracted = append(extracted, ep)
-		if err := r.exportProgress(i+1, len(pages)); err != nil {
-			return err
-		}
+	minKeepPaths := 3
+	if r.ooxExport.PreserveVectors != nil && !*r.ooxExport.PreserveVectors {
+		minKeepPaths = 2
 	}
-	exportCache = nil
+	extracted, err := r.extractOOXPagesContext(ctx, pages, tablesByPage, func(ep *ooxExtractedPage) bool {
+		return len(ep.paths) >= minKeepPaths && len(ep.texts) > 0
+	})
+	if err != nil {
+		return err
+	}
 	outlineLevels := make(map[string]int)
 	if r.reader != nil {
 		if outlines, oErr := r.reader.Outlines(); oErr == nil && len(outlines) > 0 {

@@ -132,19 +132,55 @@ function isSVGMarkupSafeFast(markup) {
 	return true;
 }
 
-function prepareRenderPageResult(engine, data) {
+async function prepareRenderPageResult(engine, data, isAborted = null) {
 	if (!data || typeof data !== "object") return;
+	const wasmBuffer = engineMemory?.buffer || null;
+	if (data.bitmapMode && ArrayBuffer.isView(data.bitmapBytes) && data.bitmapBytes.byteLength > 0) {
+		if (data.bitmapBytes.buffer === wasmBuffer) {
+			const copy = new Uint8Array(data.bitmapBytes.byteLength);
+			copy.set(new Uint8Array(data.bitmapBytes.buffer, data.bitmapBytes.byteOffset, data.bitmapBytes.byteLength));
+			data.bitmapBytes = copy;
+		}
+		if (typeof createImageBitmap === "function") {
+			try {
+				const blob = new Blob([data.bitmapBytes], { type: data.bitmapMime || "image/png" });
+				const bmp = await createImageBitmap(blob);
+				if (isAborted?.()) {
+					try { bmp.close(); } catch {}
+					return;
+				}
+				data.bitmap = bmp;
+				if (!(data.bitmapWidth > 0)) data.bitmapWidth = bmp.width;
+				if (!(data.bitmapHeight > 0)) data.bitmapHeight = bmp.height;
+			} catch {}
+		}
+		return;
+	}
+	const packed = data.__json;
+	if (packed && typeof packed === "object") {
+		for (const key of ["objects", "links"]) {
+			const raw = packed[key];
+			if (ArrayBuffer.isView(raw) && raw.byteLength >= LARGE_JSON_WORKER_PARSE_BYTES) {
+				const text = utf8Decoder.decode(raw);
+				data[key] = text ? JSON.parse(text) : [];
+				delete packed[key];
+			}
+		}
+	}
 	const images = data.images;
 	if (Array.isArray(images)) {
 		const canCreateURL = !engine.transient && typeof URL?.createObjectURL === "function";
 		for (let i = 0; i < images.length; i++) {
 			const img = images[i];
 			if (!img || img.url || !ArrayBuffer.isView(img.bytes) || !img.bytes.byteLength) continue;
-			const blob = new Blob([img.bytes], { type: img.mime || "application/octet-stream" });
-			if (canCreateURL) img.url = URL.createObjectURL(blob);
-			else img.blob = blob;
-			img.size = blob.size;
-			delete img.bytes;
+			if (canCreateURL) {
+				const blob = new Blob([img.bytes], { type: img.mime || "application/octet-stream" });
+				img.url = URL.createObjectURL(blob);
+				img.size = blob.size;
+				delete img.bytes;
+			} else {
+				img.size = img.bytes.byteLength;
+			}
 		}
 	}
 	if (data.svgSafe || data.trustedSvg) return;
@@ -199,12 +235,11 @@ function prepareRenderFramePayload(rawFrame) {
 	const data = typeof meta?.ok === "boolean" && meta.data && typeof meta.data === "object" ? meta.data : meta;
 	const dataBase = data?.relativeOffsets ? 4 + metaLen : 0;
 	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg);
-	let svgText = null;
 	if (!svgSafe && data && typeof data.svgOffset === "number" && typeof data.svgLength === "number" && data.svgLength > 0) {
 		const svgStart = dataBase + data.svgOffset;
 		if (svgStart >= dataBase && svgStart + data.svgLength <= frame.byteLength) {
-			svgText = utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength));
-			if (isSVGMarkupSafeFast(svgText)) svgSafe = true;
+			const checkedSvg = utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength));
+			if (isSVGMarkupSafeFast(checkedSvg)) svgSafe = true;
 		}
 	}
 	if (data && typeof data === "object") {
@@ -223,8 +258,8 @@ function prepareRenderFramePayload(rawFrame) {
 			}
 		}
 	}
-	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer ? [frame.buffer] : [];
-	return { frame, meta, svgSafe, svgText, transfer };
+	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer && frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength ? [frame.buffer] : [];
+	return { frame, meta, svgSafe, transfer };
 }
 
 function zeroBuffer(value) {
@@ -233,31 +268,48 @@ function zeroBuffer(value) {
 
 function collectTransferables(data) {
 	if (!data || typeof data !== "object") return [];
-	const buffers = [];
+	const transfer = [];
 	const seen = new Set();
 	const wasmBuffer = engineMemory?.buffer || null;
-	const add = view => {
+	const addView = (owner, key) => {
+		let view = owner?.[key];
 		if (!view || !ArrayBuffer.isView(view) || !view.byteLength) return;
-		const buffer = view.buffer;
-		if (!(buffer instanceof ArrayBuffer) || buffer === wasmBuffer || seen.has(buffer)) return;
-		seen.add(buffer);
-		buffers.push(buffer);
+		const buf = view.buffer;
+		if (!(buf instanceof ArrayBuffer) || buf === wasmBuffer || seen.has(buf) || view.byteOffset !== 0 || view.byteLength !== buf.byteLength) {
+			const detached = new Uint8Array(view.byteLength);
+			detached.set(new Uint8Array(buf, view.byteOffset, view.byteLength));
+			owner[key] = detached;
+			view = detached;
+		}
+		seen.add(view.buffer);
+		transfer.push(view.buffer);
 	};
-	add(data.bytes);
-	add(data.__svgBytes);
+	addView(data, "bytes");
+	addView(data, "bitmapBytes");
+	addView(data, "__svgBytes");
+	if (typeof ImageBitmap === "function" && data.bitmap instanceof ImageBitmap && !seen.has(data.bitmap)) {
+		seen.add(data.bitmap);
+		transfer.push(data.bitmap);
+	}
 	const packed = data.__json;
 	if (packed && typeof packed === "object") {
-		for (const key in packed) add(packed[key]);
+		for (const key in packed) {
+			if (Object.prototype.hasOwnProperty.call(packed, key)) addView(packed, key);
+		}
 	}
 	const images = data.images;
 	if (Array.isArray(images)) {
-		for (let i = 0; i < images.length; i++) add(images[i]?.bytes);
+		for (let i = 0; i < images.length; i++) {
+			if (images[i]) addView(images[i], "bytes");
+		}
 	}
 	const fonts = data.fonts;
 	if (Array.isArray(fonts)) {
-		for (let i = 0; i < fonts.length; i++) add(fonts[i]?.data);
+		for (let i = 0; i < fonts.length; i++) {
+			if (fonts[i]) addView(fonts[i], "data");
+		}
 	}
-	return buffers;
+	return transfer;
 }
 
 function createYielder(signal, cancelFlag = null) {
@@ -677,7 +729,6 @@ async function handleMessage(engine, { id, name, args }) {
 				if (packed) {
 					const message = { id, ok: true, __frame: packed.frame, __frameMeta: packed.meta, ...memoryMetrics() };
 					if (packed.svgSafe) message.__frameSvgSafe = true;
-					if (packed.svgText !== null) message.__frameSvg = packed.svgText;
 					if (started !== null) message.elapsed = performance.now() - started;
 					postMessage(message, packed.transfer);
 					return;
@@ -689,7 +740,16 @@ async function handleMessage(engine, { id, name, args }) {
 		if (result.ok && (name === "ofdgoOpen" || name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) { engine.convertingSource = engine.hasSource = false; engine.sourceContextBound = false; }
 		if (result.ok && (name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.source = null;
 		if (result.ok && name === "ofdgoLoadSource" && result.data.done) { engine.convertingSource = false; engine.sourceContextBound = false; }
-		if (result.ok && name === "ofdgoRenderPage") prepareRenderPageResult(engine, result.data);
+		if (result.ok && name === "ofdgoRenderPage") {
+			await prepareRenderPageResult(engine, result.data, isAborted);
+			if (isAborted()) {
+				if (result.data?.bitmap && typeof result.data.bitmap.close === "function") {
+					try { result.data.bitmap.close(); } catch {}
+					result.data.bitmap = null;
+				}
+				throwIfAborted();
+			}
+		}
 		if (started !== null && result.ok) result.elapsed = performance.now() - started;
 		if (cancellable && !importing && !converting && !processingFonts && !resources && result.ok) {
 			result.data.size = size;

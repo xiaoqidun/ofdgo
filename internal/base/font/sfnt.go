@@ -35,9 +35,10 @@ import (
 
 // 磁盘懒读取页块移位、块大小与LRU槽数量常量
 const (
-	diskLazyPageShift = 16
-	diskLazyPageSize  = 1 << diskLazyPageShift
-	diskLazyPageSlots = 64
+	diskLazyPageShift       = 16
+	diskLazyPageSize        = 1 << diskLazyPageShift
+	diskLazyPageSlots       = 64
+	sfntMinReverseThreshold = 8
 )
 
 // sfntGlyphDataSlot 保存按需读取的单字形原始字节及无锁状态标记
@@ -122,6 +123,10 @@ type SFNT struct {
 	hasSymbolCmap                      bool
 	hasCmapVariations                  bool
 	units, count, horizontal, vertical uint16
+	minReverseCalls                    atomic.Uint32
+	minReverseOnce                     sync.Once
+	minReverseReady                    atomic.Bool
+	minReverse                         []rune
 	reverseOnce                        sync.Once
 	reverseReady                       atomic.Bool
 	reverse                            map[uint16][]rune
@@ -562,12 +567,16 @@ func (f *SFNT) GlyphToUnicode(gid uint16) []rune {
 	return f.glyphCharacters(gid)
 }
 
-// LookupGlyphUnicode 按需反查单个字形对应的最小Unicode码点，不构建整张反向映射表
+// LookupGlyphUnicode 按需反查单个字形对应的最小Unicode码点，高频调用时自适应构建紧凑直查表且不触发完整反向表
 // 入参: gid 字形编号
 // 返回: rune 最小对应Unicode码点, bool 是否存在有效映射
 func (f *SFNT) LookupGlyphUnicode(gid uint16) (rune, bool) {
 	if f == nil || gid == 0 || gid >= f.count {
 		return 0, false
+	}
+	if f.minReverseReady.Load() {
+		r := f.minReverse[gid]
+		return r, r >= 0
 	}
 	if f.reverseReady.Load() {
 		if rs := f.glyphCharacters(gid); len(rs) > 0 {
@@ -575,6 +584,341 @@ func (f *SFNT) LookupGlyphUnicode(gid uint16) (rune, bool) {
 		}
 		return 0, false
 	}
+	if f.minReverseCalls.Add(1) >= sfntMinReverseThreshold {
+		f.buildMinReverse()
+		r := f.minReverse[gid]
+		return r, r >= 0
+	}
+	return f.lookupGlyphUnicodeDirect(gid)
+}
+
+// LookupGlyphUnicodes 单遍扫描cmap批量反查多个字形对应的最小Unicode码点，未映射槽位写入-1
+// 入参: gids 待反查字形编号列表, dst 可选复用结果切片
+// 返回: []rune 与gids等长的最小Unicode码点切片，无映射时为-1
+func (f *SFNT) LookupGlyphUnicodes(gids []uint16, dst []rune) []rune {
+	n := len(gids)
+	if n == 0 {
+		return dst[:0]
+	}
+	if cap(dst) < n {
+		dst = make([]rune, n)
+	} else {
+		dst = dst[:n]
+	}
+	for i := range dst {
+		dst[i] = -1
+	}
+	if f == nil || f.count <= 1 {
+		return dst
+	}
+	if f.minReverseReady.Load() {
+		tbl := f.minReverse
+		for i, gid := range gids {
+			if gid != 0 && gid < f.count {
+				dst[i] = tbl[gid]
+			}
+		}
+		return dst
+	}
+	if f.reverseReady.Load() {
+		for i, gid := range gids {
+			if gid != 0 && gid < f.count {
+				if rs := f.glyphCharacters(gid); len(rs) > 0 {
+					dst[i] = rs[0]
+				}
+			}
+		}
+		return dst
+	}
+	if n >= sfntMinReverseThreshold || f.minReverseCalls.Add(uint32(n)) >= sfntMinReverseThreshold {
+		f.buildMinReverse()
+		tbl := f.minReverse
+		for i, gid := range gids {
+			if gid != 0 && gid < f.count {
+				dst[i] = tbl[gid]
+			}
+		}
+		return dst
+	}
+	var uniqueGIDs [sfntMinReverseThreshold]uint16
+	var uniqueBest [sfntMinReverseThreshold]rune
+	var mapIdx [sfntMinReverseThreshold]int
+	uCount := 0
+	for i, gid := range gids {
+		if gid == 0 || gid >= f.count {
+			mapIdx[i] = -1
+			continue
+		}
+		found := -1
+		for k := range uCount {
+			if uniqueGIDs[k] == gid {
+				found = k
+				break
+			}
+		}
+		if found < 0 {
+			found = uCount
+			uniqueGIDs[uCount] = gid
+			uniqueBest[uCount] = -1
+			uCount++
+		}
+		mapIdx[i] = found
+	}
+	if uCount == 0 {
+		return dst
+	}
+	accept := func(slot int, gid uint16, char rune, isMac bool) {
+		mapped := char
+		if isMac {
+			if char < 0 || char > 0xFF {
+				return
+			}
+			if char >= 0x80 {
+				mapped = charmap.Macintosh.DecodeByte(byte(char))
+				if mapped == utf8.RuneError || !utf8.ValidRune(mapped) {
+					return
+				}
+			}
+		} else if !utf8.ValidRune(char) {
+			return
+		}
+		if uniqueBest[slot] >= 0 && mapped >= uniqueBest[slot] {
+			return
+		}
+		if f.GlyphIndex(char) == gid {
+			uniqueBest[slot] = mapped
+		}
+	}
+	for _, cmap := range f.cmaps {
+		if f.skipReverseCmap(cmap) {
+			continue
+		}
+		isMac := !f.hasUnicodeCmap && !f.hasSymbolCmap && cmap.isMacRoman()
+		if cmap.format4 != nil {
+			f4 := cmap.format4
+			for i := range f4.segCount {
+				end := binary.BigEndian.Uint16(f4.data[f4.endPos+i*2:])
+				start := binary.BigEndian.Uint16(f4.data[f4.startPos+i*2:])
+				if start == 0xFFFF && end == 0xFFFF {
+					continue
+				}
+				delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+i*2:])
+				rangeOffsetPos := f4.rangePos + i*2
+				rangeOffset := binary.BigEndian.Uint16(f4.data[rangeOffsetPos:])
+				if rangeOffset == 0 {
+					for k := range uCount {
+						gid := uniqueGIDs[k]
+						code := uint16(gid - delta)
+						if code >= start && code <= end {
+							accept(k, gid, rune(code), isMac)
+						}
+					}
+					continue
+				}
+				for c := uint32(start); c <= uint32(end); c++ {
+					gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
+					if gidPos+2 > len(f4.data) {
+						continue
+					}
+					raw := binary.BigEndian.Uint16(f4.data[gidPos:])
+					if raw == 0 {
+						continue
+					}
+					g := uint16(raw + delta)
+					for k := range uCount {
+						if uniqueGIDs[k] == g {
+							accept(k, g, rune(c), isMac)
+							break
+						}
+					}
+				}
+			}
+		}
+		if cmap.groups != nil {
+			for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
+				group := cmap.groups[offset:]
+				first, last, startGlyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
+				if first > last || first > utf8.MaxRune || startGlyph > 65535 {
+					continue
+				}
+				span := uint64(last) - uint64(first)
+				for k := range uCount {
+					gid := uniqueGIDs[k]
+					gid32 := uint32(gid)
+					if gid32 < startGlyph {
+						continue
+					}
+					delta := uint64(gid32 - startGlyph)
+					if delta <= span {
+						code := uint64(first) + delta
+						if code <= utf8.MaxRune {
+							accept(k, gid, rune(code), false)
+						}
+					}
+				}
+			}
+		}
+		for char, g := range cmap.mapping {
+			for k := range uCount {
+				if uniqueGIDs[k] == g {
+					accept(k, g, char, isMac)
+					break
+				}
+			}
+		}
+	}
+	for i := range gids {
+		if slot := mapIdx[i]; slot >= 0 {
+			dst[i] = uniqueBest[slot]
+		}
+	}
+	return dst
+}
+
+// buildMinReverse 单遍扫描cmap并发安全构建紧凑的字形到最小Unicode码点直查数组
+func (f *SFNT) buildMinReverse() {
+	f.minReverseOnce.Do(func() {
+		if f.count == 0 {
+			f.minReverse = nil
+			f.minReverseReady.Store(true)
+			return
+		}
+		tbl := make([]rune, f.count)
+		for i := range tbl {
+			tbl[i] = -1
+		}
+		activeCmaps := 0
+		singleDirect := false
+		for _, cmap := range f.cmaps {
+			if !f.skipCmap(cmap) {
+				activeCmaps++
+			}
+		}
+		if activeCmaps == 1 && f.hasUnicodeCmap && !f.hasSymbolCmap {
+			singleDirect = true
+		}
+		record := func(gid uint16, char rune, isMac bool) {
+			if gid == 0 || gid >= f.count {
+				return
+			}
+			mapped := char
+			if isMac {
+				if char < 0 || char > 0xFF {
+					return
+				}
+				if char >= 0x80 {
+					mapped = charmap.Macintosh.DecodeByte(byte(char))
+					if mapped == utf8.RuneError || !utf8.ValidRune(mapped) {
+						return
+					}
+				}
+			} else if !utf8.ValidRune(char) {
+				return
+			}
+			if cur := tbl[gid]; cur >= 0 && mapped >= cur {
+				return
+			}
+			if singleDirect || f.GlyphIndex(char) == gid {
+				tbl[gid] = mapped
+			}
+		}
+		for _, cmap := range f.cmaps {
+			if f.skipReverseCmap(cmap) {
+				continue
+			}
+			isMac := !f.hasUnicodeCmap && !f.hasSymbolCmap && cmap.isMacRoman()
+			if cmap.format4 != nil {
+				f4 := cmap.format4
+				for i := range f4.segCount {
+					end := binary.BigEndian.Uint16(f4.data[f4.endPos+i*2:])
+					start := binary.BigEndian.Uint16(f4.data[f4.startPos+i*2:])
+					if start == 0xFFFF && end == 0xFFFF {
+						continue
+					}
+					delta := binary.BigEndian.Uint16(f4.data[f4.deltaPos+i*2:])
+					rangeOffsetPos := f4.rangePos + i*2
+					rangeOffset := binary.BigEndian.Uint16(f4.data[rangeOffsetPos:])
+					if rangeOffset == 0 {
+						if singleDirect && !isMac {
+							for c := uint32(start); c <= uint32(end); c++ {
+								gid := uint16(uint16(c) + delta)
+								if gid != 0 && gid < f.count && utf8.ValidRune(rune(c)) {
+									if cur := tbl[gid]; cur < 0 || rune(c) < cur {
+										tbl[gid] = rune(c)
+									}
+								}
+							}
+						} else {
+							for c := uint32(start); c <= uint32(end); c++ {
+								gid := uint16(uint16(c) + delta)
+								if gid != 0 {
+									record(gid, rune(c), isMac)
+								}
+							}
+						}
+						continue
+					}
+					for c := uint32(start); c <= uint32(end); c++ {
+						gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
+						if gidPos+2 > len(f4.data) {
+							continue
+						}
+						raw := binary.BigEndian.Uint16(f4.data[gidPos:])
+						if raw != 0 {
+							gid := uint16(raw + delta)
+							if gid != 0 {
+								record(gid, rune(c), isMac)
+							}
+						}
+					}
+				}
+			}
+			if cmap.groups != nil {
+				for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
+					group := cmap.groups[offset:]
+					first, last, startGlyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
+					if first > last || first > utf8.MaxRune || startGlyph >= uint32(f.count) || startGlyph > 65535 {
+						continue
+					}
+					lo := uint64(first)
+					hi := min(uint64(last), uint64(first)+uint64(f.count-1)-uint64(startGlyph), uint64(utf8.MaxRune))
+					if startGlyph == 0 {
+						lo++
+					}
+					if lo > hi {
+						continue
+					}
+					if singleDirect {
+						for c := lo; c <= hi; c++ {
+							gid := uint16(uint64(startGlyph) + c - uint64(first))
+							r := rune(c)
+							if gid != 0 && gid < f.count && utf8.ValidRune(r) {
+								if cur := tbl[gid]; cur < 0 || r < cur {
+									tbl[gid] = r
+								}
+							}
+						}
+					} else {
+						for c := lo; c <= hi; c++ {
+							gid := uint16(uint64(startGlyph) + c - uint64(first))
+							record(gid, rune(c), false)
+						}
+					}
+				}
+			}
+			for char, g := range cmap.mapping {
+				record(g, char, isMac)
+			}
+		}
+		f.minReverse = tbl
+		f.minReverseReady.Store(true)
+	})
+}
+
+// lookupGlyphUnicodeDirect 直接按需扫描cmap反查单个字形对应的最小Unicode码点，零额外内存分配
+// 入参: gid 字形编号
+// 返回: rune 最小对应Unicode码点, bool 是否存在有效映射
+func (f *SFNT) lookupGlyphUnicodeDirect(gid uint16) (rune, bool) {
 	var best rune
 	found := false
 	accept := func(char rune, isMac bool) {

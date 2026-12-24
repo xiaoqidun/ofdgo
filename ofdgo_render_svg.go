@@ -3023,7 +3023,8 @@ func (r *Renderer) RenderFontPreview(ctx context.Context, id string, writer io.W
 			}
 		}()
 	}
-	var paths bytes.Buffer
+	paths := acquireSVGBytesBuf()
+	defer releaseSVGBytesBuf(paths)
 	count := 0
 	for glyph := uint16(1); glyph < metrics.NumGlyphs() && count < 32; glyph++ {
 		if err := ctx.Err(); err != nil {
@@ -3056,7 +3057,7 @@ func (r *Renderer) RenderFontPreview(ctx context.Context, id string, writer io.W
 		scale := min(1.0, 28/box.W, 32/box.H)
 		x := float64(count%8)*36 + (36-box.W*scale)/2 - box.X*scale
 		y := float64(count/8)*40 + (40-box.H*scale)/2 - box.Y*scale
-		fmt.Fprintf(&paths, `<path transform="translate(%g %g) scale(%g)" d="%s"/>`, x, y, scale, path)
+		fmt.Fprintf(paths, `<path transform="translate(%g %g) scale(%g)" d="%s"/>`, x, y, scale, path)
 		count++
 	}
 	if err := ctx.Err(); err != nil {

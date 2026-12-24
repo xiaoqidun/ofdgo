@@ -105,10 +105,10 @@ func (r *Renderer) viewLayers(layers []U3DViewLayer) error {
 					continue
 				}
 				value := u3dTextureSample(texture, u, v)
-				pixel := &r.frame[py*r.output.Rect.Dx()+px]
+				pixelCol := &r.colors[py*r.output.Rect.Dx()+px]
 				alpha := value[3] * blend
-				for i := range pixel.color {
-					pixel.color[i] = value[i]*blend + pixel.color[i]*(1-alpha)
+				for i := range pixelCol {
+					pixelCol[i] = value[i]*blend + pixelCol[i]*(1-alpha)
 				}
 			}
 		}

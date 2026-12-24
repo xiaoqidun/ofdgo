@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
-	"reflect"
+	"slices"
 	"strconv"
 
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
@@ -261,6 +261,401 @@ func pdfPageClip(object GraphicObject) *Clips {
 	return result
 }
 
+// pdfIntPtrEqual 比较两个整数指针是否同空或值相等
+// 入参: a 左指针, b 右指针
+// 返回: bool 是否相等
+func pdfIntPtrEqual(a, b *int) bool {
+	if a == b {
+		return true
+	}
+	return a != nil && b != nil && *a == *b
+}
+
+// pdfShdColorEqual 零反射比较两个渐变颜色值是否相等
+// 入参: a 左颜色, b 右颜色
+// 返回: bool 是否相等
+func pdfShdColorEqual(a, b ShdColor) bool {
+	return a.Value == b.Value && a.ColorSpace == b.ColorSpace && pdfIntPtrEqual(a.Index, b.Index) && pdfIntPtrEqual(a.Alpha, b.Alpha)
+}
+
+// pdfShdSegmentsEqual 零反射比较两个渐变分段切片是否相等
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否相等
+func pdfShdSegmentsEqual(a, b []ShdSegment) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Position != b[i].Position || a[i].positionMissing != b[i].positionMissing || !pdfShdColorEqual(a[i].Color, b[i].Color) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfShdPointsEqual 零反射比较两个网格控制点切片是否相等
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否相等
+func pdfShdPointsEqual(a, b []ShdPoint) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].X != b[i].X || a[i].Y != b[i].Y || a[i].EdgeFlag != b[i].EdgeFlag || !pdfShdColorEqual(a[i].Color, b[i].Color) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfShdColorPtrEqual 零反射比较两个渐变颜色指针是否相等
+// 入参: a 左指针, b 右指针
+// 返回: bool 是否相等
+func pdfShdColorPtrEqual(a, b *ShdColor) bool {
+	if a == b {
+		return true
+	}
+	return a != nil && b != nil && pdfShdColorEqual(*a, *b)
+}
+
+// pdfActionsEqual 零反射比较两个OFD动作切片是否相等
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否相等
+func pdfActionsEqual(a, b []Action) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.Event != y.Event {
+			return false
+		}
+		if x.Region != y.Region {
+			if x.Region == nil || y.Region == nil || (x.Region.Area == nil) != (y.Region.Area == nil) || len(x.Region.Area) != len(y.Region.Area) {
+				return false
+			}
+			for j := range x.Region.Area {
+				xa, ya := &x.Region.Area[j], &y.Region.Area[j]
+				if xa.Start != ya.Start || (xa.Command == nil) != (ya.Command == nil) || !slices.Equal(xa.Command, ya.Command) {
+					return false
+				}
+			}
+		}
+		if x.Goto != y.Goto {
+			if x.Goto == nil || y.Goto == nil {
+				return false
+			}
+			if x.Goto.Dest != y.Goto.Dest {
+				if x.Goto.Dest == nil || y.Goto.Dest == nil {
+					return false
+				}
+				xd, yd := x.Goto.Dest, y.Goto.Dest
+				if xd.Type != yd.Type || xd.PageID != yd.PageID || !pdfFloatPtrEqual(xd.Left, yd.Left) || !pdfFloatPtrEqual(xd.Right, yd.Right) || !pdfFloatPtrEqual(xd.Top, yd.Top) || !pdfFloatPtrEqual(xd.Bottom, yd.Bottom) || !pdfFloatPtrEqual(xd.Zoom, yd.Zoom) {
+					return false
+				}
+			}
+			if x.Goto.Bookmark != y.Goto.Bookmark && (x.Goto.Bookmark == nil || y.Goto.Bookmark == nil || *x.Goto.Bookmark != *y.Goto.Bookmark) {
+				return false
+			}
+		}
+		if x.URI != y.URI && (x.URI == nil || y.URI == nil || *x.URI != *y.URI) {
+			return false
+		}
+		if x.GotoA != y.GotoA && (x.GotoA == nil || y.GotoA == nil || x.GotoA.AttachID != y.GotoA.AttachID || !pdfBoolPtrEqual(x.GotoA.NewWindow, y.GotoA.NewWindow)) {
+			return false
+		}
+		if x.Sound != y.Sound && (x.Sound == nil || y.Sound == nil || x.Sound.ResourceID != y.Sound.ResourceID || !pdfIntPtrEqual(x.Sound.Volume, y.Sound.Volume) || x.Sound.Repeat != y.Sound.Repeat || x.Sound.Synchronous != y.Sound.Synchronous) {
+			return false
+		}
+		if x.Movie != y.Movie && (x.Movie == nil || y.Movie == nil || *x.Movie != *y.Movie) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfFillColorEqual 零反射递归比较两个OFD填充颜色指针是否完全等价
+// 入参: a 左颜色, b 右颜色
+// 返回: bool 是否完全等价
+func pdfFillColorEqual(a, b *FillColor) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Value != b.Value || a.ColorSpace != b.ColorSpace || a.unsupported != b.unsupported || !pdfIntPtrEqual(a.Index, b.Index) || !pdfIntPtrEqual(a.Alpha, b.Alpha) {
+		return false
+	}
+	if a.Pattern != b.Pattern {
+		if a.Pattern == nil || b.Pattern == nil || !pdfPatternEqual(a.Pattern, b.Pattern) {
+			return false
+		}
+	}
+	if a.AxialShd != b.AxialShd {
+		if a.AxialShd == nil || b.AxialShd == nil {
+			return false
+		}
+		ax, bx := a.AxialShd, b.AxialShd
+		if ax.MapType != bx.MapType || ax.MapUnit != bx.MapUnit || ax.Extend != bx.Extend || ax.StartPoint != bx.StartPoint || ax.EndPoint != bx.EndPoint || !pdfShdSegmentsEqual(ax.Segment, bx.Segment) {
+			return false
+		}
+	}
+	if a.RadialShd != b.RadialShd {
+		if a.RadialShd == nil || b.RadialShd == nil {
+			return false
+		}
+		ar, br := a.RadialShd, b.RadialShd
+		if ar.MapType != br.MapType || ar.MapUnit != br.MapUnit || ar.Eccentricity != br.Eccentricity || ar.Angle != br.Angle || ar.Extend != br.Extend || ar.StartPoint != br.StartPoint || ar.StartRadius != br.StartRadius || ar.EndPoint != br.EndPoint || ar.EndRadius != br.EndRadius || !pdfShdSegmentsEqual(ar.Segment, br.Segment) {
+			return false
+		}
+	}
+	if a.GouraudShd != b.GouraudShd {
+		if a.GouraudShd == nil || b.GouraudShd == nil || a.GouraudShd.Extend != b.GouraudShd.Extend || !pdfShdPointsEqual(a.GouraudShd.Point, b.GouraudShd.Point) || !pdfShdColorPtrEqual(a.GouraudShd.BackColor, b.GouraudShd.BackColor) {
+			return false
+		}
+	}
+	if a.LaGouraudShd != b.LaGouraudShd {
+		if a.LaGouraudShd == nil || b.LaGouraudShd == nil || a.LaGouraudShd.VerticesPerRow != b.LaGouraudShd.VerticesPerRow || a.LaGouraudShd.Extend != b.LaGouraudShd.Extend || !pdfShdPointsEqual(a.LaGouraudShd.Point, b.LaGouraudShd.Point) || !pdfShdColorPtrEqual(a.LaGouraudShd.BackColor, b.LaGouraudShd.BackColor) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfPatternEqual 零反射比较两个OFD图案是否等价
+// 入参: a 左图案, b 右图案
+// 返回: bool 是否等价
+func pdfPatternEqual(a, b *Pattern) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Width != b.Width || a.Height != b.Height || a.XStep != b.XStep || a.YStep != b.YStep || a.ReflectMethod != b.ReflectMethod || a.RelativeTo != b.RelativeTo || a.CTM != b.CTM || a.CellContent.Thumbnail != b.CellContent.Thumbnail {
+		return false
+	}
+	return pdfGraphicObjectsEqual(a.CellContent.Objects, b.CellContent.Objects) &&
+		pdfTextObjectsEqual(a.CellContent.TextObject, b.CellContent.TextObject) &&
+		pdfPathObjectsEqual(a.CellContent.PathObject, b.CellContent.PathObject) &&
+		pdfImageObjectsEqual(a.CellContent.ImageObject, b.CellContent.ImageObject) &&
+		pdfCompositeObjectsEqual(a.CellContent.CompositeObject, b.CellContent.CompositeObject) &&
+		pdfPageBlocksEqual(a.CellContent.PageBlock, b.CellContent.PageBlock)
+}
+
+// pdfClipsEqual 零反射比较两个OFD裁剪集合是否完全等价
+// 入参: a 左裁剪集合, b 右裁剪集合
+// 返回: bool 是否完全等价
+func pdfClipsEqual(a, b *Clips) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || !pdfBoolPtrEqual(a.TransFlag, b.TransFlag) || (a.Clip == nil) != (b.Clip == nil) || len(a.Clip) != len(b.Clip) {
+		return false
+	}
+	for i := range a.Clip {
+		ca, cb := &a.Clip[i], &b.Clip[i]
+		if (ca.Area == nil) != (cb.Area == nil) || len(ca.Area) != len(cb.Area) {
+			return false
+		}
+		for j := range ca.Area {
+			aa, ba := &ca.Area[j], &cb.Area[j]
+			if aa.DrawParam != ba.DrawParam || aa.CTM != ba.CTM || !pdfPathObjectsEqual(aa.Path, ba.Path) || !pdfTextObjectsEqual(aa.Text, ba.Text) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// pdfPathObjectEqual 零反射比较两个OFD路径对象是否完全等价
+// 入参: a 左路径对象, b 右路径对象
+// 返回: bool 是否完全等价
+func pdfPathObjectEqual(a, b *PathObject) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.ID != b.ID || a.Name != b.Name || a.Boundary != b.Boundary || a.DrawParam != b.DrawParam || a.LineWidth != b.LineWidth || a.Join != b.Join || a.Cap != b.Cap || a.DashPattern != b.DashPattern || a.MiterLimit != b.MiterLimit || a.CTM != b.CTM || a.Rule != b.Rule || a.AbbreviatedData != b.AbbreviatedData || a.LineWidthSet != b.LineWidthSet || a.MiterLimitSet != b.MiterLimitSet || a.DashPatternSet != b.DashPatternSet {
+		return false
+	}
+	return pdfFloatPtrEqual(a.DashOffset, b.DashOffset) &&
+		pdfIntPtrEqual(a.Alpha, b.Alpha) &&
+		pdfBoolPtrEqual(a.Visible, b.Visible) &&
+		pdfBoolPtrEqual(a.Stroke, b.Stroke) &&
+		pdfBoolPtrEqual(a.Fill, b.Fill) &&
+		pdfFillColorEqual((*FillColor)(a.StrokeColor), (*FillColor)(b.StrokeColor)) &&
+		pdfFillColorEqual(a.FillColor, b.FillColor) &&
+		pdfClipsEqual(a.Clips, b.Clips) &&
+		pdfActionsEqual(a.Actions, b.Actions)
+}
+
+// pdfPathObjectsEqual 零反射比较两个OFD路径对象切片是否完全等价
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否完全等价
+func pdfPathObjectsEqual(a, b []PathObject) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !pdfPathObjectEqual(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfTextObjectEqual 零反射比较两个OFD文本对象是否完全等价
+// 入参: a 左文本对象, b 右文本对象
+// 返回: bool 是否完全等价
+func pdfTextObjectEqual(a, b *TextObject) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.ID != b.ID || a.Name != b.Name || a.Boundary != b.Boundary || a.DrawParam != b.DrawParam || a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.DashPattern != b.DashPattern || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.Font != b.Font || a.Size != b.Size || a.Weight != b.Weight || a.Italic != b.Italic || a.HScale != b.HScale || a.ReadDirection != b.ReadDirection || a.CharDirection != b.CharDirection || a.CTM != b.CTM || a.LineWidthSet != b.LineWidthSet || a.MiterLimitSet != b.MiterLimitSet || a.WeightSet != b.WeightSet || a.ItalicSet != b.ItalicSet || a.DashPatternSet != b.DashPatternSet || a.layout != b.layout {
+		return false
+	}
+	if (a.CGTransform == nil) != (b.CGTransform == nil) || !slices.Equal(a.CGTransform, b.CGTransform) {
+		return false
+	}
+	if (a.TextCode == nil) != (b.TextCode == nil) || !slices.Equal(a.TextCode, b.TextCode) {
+		return false
+	}
+	return pdfFloatPtrEqual(a.DashOffset, b.DashOffset) &&
+		pdfIntPtrEqual(a.Alpha, b.Alpha) &&
+		pdfBoolPtrEqual(a.Visible, b.Visible) &&
+		pdfBoolPtrEqual(a.Fill, b.Fill) &&
+		pdfBoolPtrEqual(a.Stroke, b.Stroke) &&
+		pdfFillColorEqual((*FillColor)(a.StrokeColor), (*FillColor)(b.StrokeColor)) &&
+		pdfFillColorEqual(a.FillColor, b.FillColor) &&
+		pdfClipsEqual(a.Clips, b.Clips) &&
+		pdfActionsEqual(a.Actions, b.Actions)
+}
+
+// pdfTextObjectsEqual 零反射比较两个OFD文本对象切片是否完全等价
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否完全等价
+func pdfTextObjectsEqual(a, b []TextObject) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !pdfTextObjectEqual(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfImageObjectsEqual 零反射比较两个OFD图像对象切片是否完全等价
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否完全等价
+func pdfImageObjectsEqual(a, b []ImageObject) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.ID != y.ID || x.Name != y.Name || x.Boundary != y.Boundary || x.DrawParam != y.DrawParam || x.LineWidth != y.LineWidth || x.Cap != y.Cap || x.Join != y.Join || x.MiterLimit != y.MiterLimit || x.DashPattern != y.DashPattern || x.ResourceID != y.ResourceID || x.Substitution != y.Substitution || x.ImageMask != y.ImageMask || x.CTM != y.CTM || x.LineWidthSet != y.LineWidthSet || x.MiterLimitSet != y.MiterLimitSet || x.DashPatternSet != y.DashPatternSet {
+			return false
+		}
+		if !pdfFloatPtrEqual(x.DashOffset, y.DashOffset) || !pdfIntPtrEqual(x.Alpha, y.Alpha) || !pdfBoolPtrEqual(x.Visible, y.Visible) || !pdfBoolPtrEqual(x.interpolate, y.interpolate) {
+			return false
+		}
+		if x.Border != y.Border {
+			if x.Border == nil || y.Border == nil || !pdfFloatPtrEqual(x.Border.LineWidth, y.Border.LineWidth) || x.Border.HorizonalCornerRadius != y.Border.HorizonalCornerRadius || x.Border.VerticalCornerRadius != y.Border.VerticalCornerRadius || x.Border.DashOffset != y.Border.DashOffset || x.Border.DashPattern != y.Border.DashPattern || !pdfFillColorEqual((*FillColor)(x.Border.BorderColor), (*FillColor)(y.Border.BorderColor)) {
+				return false
+			}
+		}
+		if !pdfClipsEqual(x.Clips, y.Clips) || !pdfActionsEqual(x.Actions, y.Actions) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfCompositeObjectsEqual 零反射比较两个OFD复合图元对象切片是否完全等价
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否完全等价
+func pdfCompositeObjectsEqual(a, b []CompositeObject) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.ID != y.ID || x.Name != y.Name || x.Boundary != y.Boundary || x.CTM != y.CTM || x.ResourceID != y.ResourceID || x.DrawParam != y.DrawParam || x.LineWidth != y.LineWidth || x.Cap != y.Cap || x.Join != y.Join || x.MiterLimit != y.MiterLimit || x.DashPattern != y.DashPattern || x.LineWidthSet != y.LineWidthSet || x.MiterLimitSet != y.MiterLimitSet || x.DashPatternSet != y.DashPatternSet {
+			return false
+		}
+		if !pdfFloatPtrEqual(x.DashOffset, y.DashOffset) || !pdfIntPtrEqual(x.Alpha, y.Alpha) || !pdfBoolPtrEqual(x.Visible, y.Visible) || !pdfClipsEqual(x.Clips, y.Clips) || !pdfActionsEqual(x.Actions, y.Actions) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfCompositeStateEqual 零反射比较两个复合对象会话状态指针是否完全等价
+// 入参: a 左状态, b 右状态
+// 返回: bool 是否完全等价
+func pdfCompositeStateEqual(a, b *editorCompositeState) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a.origin != b.origin || a.layout != b.layout {
+		return false
+	}
+	if a.crop == b.crop {
+		return true
+	}
+	return a.crop != nil && b.crop != nil && a.crop.exists == b.crop.exists && (a.crop.indexes == nil) == (b.crop.indexes == nil) && slices.Equal(a.crop.indexes, b.crop.indexes)
+}
+
+// pdfGraphicObjectsEqual 零反射比较两个OFD图形对象切片是否完全等价
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否完全等价
+func pdfGraphicObjectsEqual(a, b []GraphicObject) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.Type != y.Type || x.origin != y.origin || x.richText != y.richText || !pdfCompositeStateEqual(x.state, y.state) || (x.pageBlocks == nil) != (y.pageBlocks == nil) || !slices.Equal(x.pageBlocks, y.pageBlocks) || !pdfTextObjectEqual(x.TextObject, y.TextObject) || !pdfPathObjectEqual(x.PathObject, y.PathObject) {
+			return false
+		}
+		if x.ImageObject != y.ImageObject && (x.ImageObject == nil || y.ImageObject == nil || !pdfImageObjectsEqual([]ImageObject{*x.ImageObject}, []ImageObject{*y.ImageObject})) {
+			return false
+		}
+		if x.CompositeObject != y.CompositeObject && (x.CompositeObject == nil || y.CompositeObject == nil || !pdfCompositeObjectsEqual([]CompositeObject{*x.CompositeObject}, []CompositeObject{*y.CompositeObject})) {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfPageBlocksEqual 零反射递归比较两个OFD页块切片是否完全等价
+// 入参: a 左切片, b 右切片
+// 返回: bool 是否完全等价
+func pdfPageBlocksEqual(a, b []PageBlock) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := &a[i], &b[i]
+		if x.ID != y.ID || !pdfGraphicObjectsEqual(x.Objects, y.Objects) || !pdfTextObjectsEqual(x.TextObject, y.TextObject) || !pdfPathObjectsEqual(x.PathObject, y.PathObject) || !pdfImageObjectsEqual(x.ImageObject, y.ImageObject) || !pdfCompositeObjectsEqual(x.CompositeObject, y.CompositeObject) || !pdfPageBlocksEqual(x.PageBlock, y.PageBlock) {
+			return false
+		}
+	}
+	return true
+}
+
 // pdfMatchesPageClip 比较页面坐标裁剪，不将相同外接矩形视为相同路径
 // 入参: object 导入对象, pageClip 已还原的裁剪区
 // 返回: bool 是否可共享裁剪区
@@ -286,7 +681,7 @@ func pdfMatchesPageClip(object GraphicObject, pageClip *Clips) bool {
 			return false
 		}
 		area, expected := clip.Area[0], pageClip.Clip[index].Area[0]
-		if area.DrawParam != expected.DrawParam || !reflect.DeepEqual(area.Path, expected.Path) || !reflect.DeepEqual(area.Text, expected.Text) {
+		if area.DrawParam != expected.DrawParam || !pdfPathObjectsEqual(area.Path, expected.Path) || !pdfTextObjectsEqual(area.Text, expected.Text) {
 			return false
 		}
 	}

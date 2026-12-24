@@ -25,6 +25,7 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -51,10 +52,26 @@ type ooxPDFImageCacheKey struct {
 	compDPI     int
 }
 
-// ooxPDFDirectCache 在单次PDF直连Office导出会话中复用图像编码、父节点索引与嵌入式字体集合
+// ooxPDFImageCacheCall 承载PDF直连导出期间跨工作Goroutine单飞共享的图像编码状态
+type ooxPDFImageCacheCall struct {
+	done  chan struct{}
+	entry ooxExportImageEntry
+	err   error
+}
+
+// ooxPDFPageEmbedFont 保存单页提取到的待按页序去重归集的嵌入字体记录
+type ooxPDFPageEmbedFont struct {
+	sum  [32]byte
+	font ooxExportEmbeddedFont
+}
+
+// ooxPDFDirectCache 在单次PDF直连Office导出会话中并发安全复用图像编码、父节点索引与嵌入式字体集合
 type ooxPDFDirectCache struct {
+	imagesMu      sync.Mutex
 	images        map[ooxPDFImageCacheKey]ooxExportImageEntry
+	inflight      map[ooxPDFImageCacheKey]*ooxPDFImageCacheCall
 	semParents    map[*pdfgo.SemanticNode]*pdfgo.SemanticNode
+	embedFontMu   sync.Mutex
 	embedFontSeen map[[32]byte]bool
 	embedFonts    []ooxExportEmbeddedFont
 }
@@ -751,8 +768,32 @@ func ooxBuildSemTables(collectors []*ooxPDFSemTableCollector) ([]ooxExportTable,
 // 入参: ctx 取消Context, pr PDF阅读器, page PDF页面, scene 页面场景树, semTree 文档语义树, cache 跨页直连缓存, options 转换选项
 // 返回: *ooxExtractedPage 页面提取结果, error 提取或取消错误
 func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, scene *pdfgo.PageScene, semTree *pdfgo.SemanticTree, cache *ooxPDFDirectCache, options ConvertOptions) (*ooxExtractedPage, error) {
-	if err := ctx.Err(); err != nil {
+	ep, pageFonts, err := ooxExtractPDFPageSceneCollect(ctx, pr, page, scene, semTree, cache, options)
+	if err != nil {
 		return nil, err
+	}
+	if cache != nil && len(pageFonts) > 0 {
+		cache.embedFontMu.Lock()
+		if cache.embedFontSeen == nil {
+			cache.embedFontSeen = make(map[[32]byte]bool)
+		}
+		for _, pf := range pageFonts {
+			if !cache.embedFontSeen[pf.sum] {
+				cache.embedFontSeen[pf.sum] = true
+				cache.embedFonts = append(cache.embedFonts, pf.font)
+			}
+		}
+		cache.embedFontMu.Unlock()
+	}
+	return ep, nil
+}
+
+// ooxExtractPDFPageSceneCollect 并发安全地消费pdfgo.PageScene构建ooxExtractedPage并返回本页嵌入字体候选供主Goroutine按页序归集
+// 入参: ctx 取消Context, pr PDF阅读器, page PDF页面, scene 页面场景树, semTree 文档语义树, cache 跨页直连缓存, options 转换选项
+// 返回: *ooxExtractedPage 页面提取结果, []ooxPDFPageEmbedFont 本页发现的嵌入字体候选, error 提取或取消错误
+func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, scene *pdfgo.PageScene, semTree *pdfgo.SemanticTree, cache *ooxPDFDirectCache, options ConvertOptions) (*ooxExtractedPage, []ooxPDFPageEmbedFont, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	pageMat, pageW, pageH := ooxPDFPageMatrixPt(page)
 	if pageW <= 0 {
@@ -764,7 +805,7 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 	pageRect := gfxgo.RectXYWH(0, 0, pageW, pageH)
 	linksPt, linkErr := ooxExtractPDFPageLinks(ctx, pr, page, pageMat)
 	if linkErr != nil {
-		return nil, linkErr
+		return nil, nil, linkErr
 	}
 	matchLink := func(b gfxgo.Rect) string {
 		for _, lk := range linksPt {
@@ -774,12 +815,48 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 		}
 		return ""
 	}
-	var texts []ooxExtractedText
+	nodeHint := len(scene.Nodes)
+	texts := make([]ooxExtractedText, 0, min(max(nodeHint, 16), 2048))
 	var invisTexts []ooxExtractedText
-	var paths []ooxExtractedPath
+	paths := make([]ooxExtractedPath, 0, min(max(nodeHint/2, 8), 512))
 	var images []ooxExtractedImage
+	type pdfFontNameCacheEntry struct {
+		fam    string
+		asciiF string
+		eaF    string
+		bold   bool
+		italic bool
+	}
+	var lastRawFont string
+	var lastFontEntry pdfFontNameCacheEntry
+	hasLastFont := false
+	var fontNameCache map[string]pdfFontNameCacheEntry
+	resolveFontName := func(raw string) pdfFontNameCacheEntry {
+		if hasLastFont && raw == lastRawFont {
+			return lastFontEntry
+		}
+		if entry, ok := fontNameCache[raw]; ok {
+			lastRawFont = raw
+			lastFontEntry = entry
+			hasLastFont = true
+			return entry
+		}
+		fam, famBold, famItalic := ooxNormalizeFontFamily(raw)
+		asciiF, eaF := ooxSplitRunFonts(fam)
+		entry := pdfFontNameCacheEntry{fam: fam, asciiF: asciiF, eaF: eaF, bold: famBold, italic: famItalic}
+		if fontNameCache == nil {
+			fontNameCache = make(map[string]pdfFontNameCacheEntry, 8)
+		}
+		fontNameCache[raw] = entry
+		lastRawFont = raw
+		lastFontEntry = entry
+		hasLastFont = true
+		return entry
+	}
 	var semTables []*ooxPDFSemTableCollector
 	semTableByNode := make(map[*pdfgo.SemanticNode]*ooxPDFSemTableCollector)
+	var pageFonts []ooxPDFPageEmbedFont
+	var localFontSeen map[[32]byte]bool
 	order := 0
 	collectEmbeddedFont := func(f *pdfgo.Font, fam string, bold, italic bool) {
 		if !options.OOXExport.EmbedFonts || cache == nil || f == nil || len(f.Program) < 12 {
@@ -790,10 +867,13 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 			return
 		}
 		sum := sha256.Sum256(f.Program)
-		if cache.embedFontSeen[sum] {
+		if localFontSeen == nil {
+			localFontSeen = make(map[[32]byte]bool, 8)
+		}
+		if localFontSeen[sum] {
 			return
 		}
-		cache.embedFontSeen[sum] = true
+		localFontSeen[sum] = true
 		style := "regular"
 		if bold && italic {
 			style = "boldItalic"
@@ -802,7 +882,10 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 		} else if italic {
 			style = "italic"
 		}
-		cache.embedFonts = append(cache.embedFonts, ooxExportEmbeddedFont{family: fam, style: style, data: f.Program})
+		pageFonts = append(pageFonts, ooxPDFPageEmbedFont{
+			sum:  sum,
+			font: ooxExportEmbeddedFont{family: fam, style: style, data: f.Program},
+		})
 	}
 	intersectClips := func(clips []pdfgo.SceneClip) (gfxgo.Rect, bool, bool, string, map[string]float64, gfxgo.Path) {
 		if len(clips) == 0 {
@@ -882,7 +965,8 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 						rawFontName = st.Descriptor.FontName
 					}
 				}
-				fam, famBold, famItalic := ooxNormalizeFontFamily(rawFontName)
+				fnEntry := resolveFontName(rawFontName)
+				fam, famBold, famItalic := fnEntry.fam, fnEntry.bold, fnEntry.italic
 				bold := famBold
 				italic := famItalic
 				if st.Descriptor != nil {
@@ -897,7 +981,7 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 					bold = true
 				}
 				collectEmbeddedFont(mark.Font, fam, bold, italic)
-				asciiF, eaF := ooxSplitRunFonts(fam)
+				asciiF, eaF := fnEntry.asciiF, fnEntry.eaF
 				ptTextMat := pageMat.Mul(mark.Matrix)
 				scaleY := math.Hypot(ptTextMat[2], ptTextMat[3])
 				if !finite(scaleY) || scaleY <= 0 {
@@ -935,7 +1019,11 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 						A: float32(min(max(mark.Style.Stroke.Alpha*groupAlpha, 0), 1)),
 					}
 				}
-				semMeta := ooxLookupSemTextMeta(semTree, cache.semParents, page.Reference, node)
+				var semParents map[*pdfgo.SemanticNode]*pdfgo.SemanticNode
+				if cache != nil {
+					semParents = cache.semParents
+				}
+				semMeta := ooxLookupSemTextMeta(semTree, semParents, page.Reference, node)
 				emitText := func(segText string, segBounds gfxgo.Rect, baseY float64) {
 					segText = strings.ReplaceAll(segText, "\x00", "")
 					segText = strings.ReplaceAll(segText, "\uFFFC", "")
@@ -1324,85 +1412,152 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 				var data []byte
 				var imgFmt string
 				var okImg bool
-				if useCache {
-					if cached, hit := cache.images[cacheKey]; hit {
-						data, imgFmt, okImg = cached.data, cached.format, cached.ok
-					}
-				}
-				if !okImg {
-					hasMask := si.Image.SoftMask != nil || si.Image.Mask != nil || si.Image.ImageMask || alphaByte < 255
-					rawInfo, rawErr := si.Image.RawEncodingInfo(ctx)
-					if rawErr != nil {
-						if err := ctx.Err(); err != nil {
-							return err
+				if err := func() error {
+					var cacheCall *ooxPDFImageCacheCall
+					cacheOwner := false
+					if useCache {
+						cache.imagesMu.Lock()
+						if cached, hit := cache.images[cacheKey]; hit {
+							data, imgFmt, okImg = cached.data, cached.format, cached.ok
+						} else if existing, wait := cache.inflight[cacheKey]; wait {
+							cacheCall = existing
+						} else {
+							if cache.inflight == nil {
+								cache.inflight = make(map[ooxPDFImageCacheKey]*ooxPDFImageCacheCall)
+							}
+							cacheCall = &ooxPDFImageCacheCall{done: make(chan struct{})}
+							cache.inflight[cacheKey] = cacheCall
+							cacheOwner = true
 						}
-						rawInfo = pdfgo.ImageRawEncodingInfo{}
+						cache.imagesMu.Unlock()
+						if cacheCall != nil && !cacheOwner {
+							select {
+							case <-cacheCall.done:
+								if cacheCall.err != nil {
+									return cacheCall.err
+								}
+								data, imgFmt, okImg = cacheCall.entry.data, cacheCall.entry.format, cacheCall.entry.ok
+								return nil
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
 					}
-					var rawBytes []byte
-					rawFmt := ""
-					needsResize := tw > 0 && th > 0 && (si.Image.Width > tw || si.Image.Height > th)
-					if !hasMask && nonRectClip.Empty() && rawInfo.IsJPEG && rawInfo.ColorSpaceName != "DeviceCMYK" && (comp.Mode != CompressionLossy || !needsResize) {
-						jpgRaw, jErr := si.Image.JPEGFileWithOptions(ctx, pdfgo.JPEGFileOptions{})
-						if jErr != nil {
+					cacheDone := false
+					if cacheOwner {
+						defer func() {
+							if !cacheDone {
+								if rv := recover(); rv != nil {
+									cacheCall.err = fmt.Errorf("extract PDF image panic: %v", rv)
+									cache.imagesMu.Lock()
+									delete(cache.inflight, cacheKey)
+									cache.imagesMu.Unlock()
+									close(cacheCall.done)
+									panic(rv)
+								}
+								cache.imagesMu.Lock()
+								delete(cache.inflight, cacheKey)
+								cache.imagesMu.Unlock()
+								close(cacheCall.done)
+							}
+						}()
+					}
+					failCache := func(err error) error {
+						if cacheOwner {
+							cacheCall.err = err
+						}
+						return err
+					}
+					if !okImg && (!useCache || cacheOwner) {
+						hasMask := si.Image.SoftMask != nil || si.Image.Mask != nil || si.Image.ImageMask || alphaByte < 255
+						rawInfo, rawErr := si.Image.RawEncodingInfo(ctx)
+						if rawErr != nil {
 							if err := ctx.Err(); err != nil {
-								return err
+								return failCache(err)
 							}
-						} else if len(jpgRaw) > 0 {
-							rawBytes = jpgRaw
-							rawFmt = "jpeg"
+							rawInfo = pdfgo.ImageRawEncodingInfo{}
 						}
-					}
-					var decoded image.Image
-					if len(rawBytes) == 0 || comp.Mode == CompressionLossy {
-						var dErr error
-						if needsResize && !hasMask {
-							decoded, dErr = si.Image.DecodeImageSizeContext(ctx, image.Pt(tw, th))
-							if dErr != nil {
+						var rawBytes []byte
+						rawFmt := ""
+						needsResize := tw > 0 && th > 0 && (si.Image.Width > tw || si.Image.Height > th)
+						if !hasMask && nonRectClip.Empty() && rawInfo.IsJPEG && rawInfo.ColorSpaceName != "DeviceCMYK" && (comp.Mode != CompressionLossy || !needsResize) {
+							jpgRaw, jErr := si.Image.JPEGFileWithOptions(ctx, pdfgo.JPEGFileOptions{})
+							if jErr != nil {
 								if err := ctx.Err(); err != nil {
-									return err
+									return failCache(err)
+								}
+							} else if len(jpgRaw) > 0 {
+								rawBytes = jpgRaw
+								rawFmt = "jpeg"
+							}
+						}
+						var decoded image.Image
+						if len(rawBytes) == 0 || comp.Mode == CompressionLossy {
+							var dErr error
+							if needsResize && !hasMask {
+								decoded, dErr = si.Image.DecodeImageSizeContext(ctx, image.Pt(tw, th))
+								if dErr != nil {
+									if err := ctx.Err(); err != nil {
+										return failCache(err)
+									}
+								}
+							}
+							if decoded == nil || dErr != nil {
+								decoded, dErr = si.Image.DecodeImageContext(ctx)
+								if dErr != nil {
+									if err := ctx.Err(); err != nil {
+										return failCache(err)
+									}
+								}
+							}
+							if (dErr != nil || decoded == nil) && len(rawBytes) == 0 {
+								return nil
+							}
+							if decoded != nil {
+								if si.Image.ImageMask {
+									decoded = &codecpdf.StencilImage{Source: decoded, Fill: fillTint}
+								} else if alphaByte < 255 {
+									decoded = ooxApplyAlphaToImage(decoded, effAlpha)
 								}
 							}
 						}
-						if decoded == nil || dErr != nil {
-							decoded, dErr = si.Image.DecodeImageContext(ctx)
-							if dErr != nil {
-								if err := ctx.Err(); err != nil {
-									return err
-								}
+						if !nonRectClip.Empty() && decoded != nil {
+							if clippedBytes, clippedFmt, clippedRect, okC := ooxApplyClipMaskToImage(ctx, decoded, origBounds, nonRectClip, visRect, comp); okC {
+								data, imgFmt, okImg = clippedBytes, clippedFmt, true
+								boundsPt = clippedRect
+								crop = gfxgo.Rect{}
+							} else if err := ctx.Err(); err != nil {
+								return failCache(err)
 							}
 						}
-						if (dErr != nil || decoded == nil) && len(rawBytes) == 0 {
-							continue
-						}
-						if decoded != nil {
-							if si.Image.ImageMask {
-								decoded = &codecpdf.StencilImage{Source: decoded, Fill: fillTint}
-							} else if alphaByte < 255 {
-								decoded = ooxApplyAlphaToImage(decoded, effAlpha)
-							}
-						}
-					}
-					if !nonRectClip.Empty() && decoded != nil {
-						if clippedBytes, clippedFmt, clippedRect, okC := ooxApplyClipMaskToImage(ctx, decoded, origBounds, nonRectClip, visRect, comp); okC {
-							data, imgFmt, okImg = clippedBytes, clippedFmt, true
-							boundsPt = clippedRect
-							crop = gfxgo.Rect{}
-						} else if err := ctx.Err(); err != nil {
-							return err
-						}
-					}
-					if !okImg {
-						preferJPEG := rawInfo.IsJPEG || rawInfo.IsJPX
-						data, imgFmt, okImg = ooxEncodeExportImage(ctx, decoded, rawBytes, rawFmt, origBounds, comp, preferJPEG)
 						if !okImg {
-							if err := ctx.Err(); err != nil {
-								return err
+							preferJPEG := rawInfo.IsJPEG || rawInfo.IsJPX
+							data, imgFmt, okImg = ooxEncodeExportImage(ctx, decoded, rawBytes, rawFmt, origBounds, comp, preferJPEG)
+							if !okImg {
+								if err := ctx.Err(); err != nil {
+									return failCache(err)
+								}
 							}
 						}
+						if cacheOwner {
+							cache.imagesMu.Lock()
+							if okImg && len(data) > 0 {
+								entry := ooxExportImageEntry{data: data, format: imgFmt, ok: true}
+								cacheCall.entry = entry
+								if cache.images == nil {
+									cache.images = make(map[ooxPDFImageCacheKey]ooxExportImageEntry)
+								}
+								cache.images[cacheKey] = entry
+							}
+							delete(cache.inflight, cacheKey)
+							cache.imagesMu.Unlock()
+							cacheDone = true
+							close(cacheCall.done)
+						}
 					}
-					if useCache && okImg {
-						cache.images[cacheKey] = ooxExportImageEntry{data: data, format: imgFmt, ok: true}
-					}
+					return nil
+				}(); err != nil {
+					return err
 				}
 				if !okImg || len(data) == 0 {
 					continue
@@ -1426,7 +1581,7 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 		return nil
 	}
 	if err := walkNodes(scene.Nodes, 1.0); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hasScanBgImage := false
 	for _, im := range images {
@@ -1462,7 +1617,7 @@ func ooxExtractPDFPageScene(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.P
 	}
 	ep.darkPageBg = ooxDetectDarkPageBackground(ep)
 	ooxDetectGridTables(ep)
-	return ep, nil
+	return ep, pageFonts, nil
 }
 
 // ooxPDFDocProperties 从PDF文档信息字典构造ooxgo标准文档属性
@@ -1641,6 +1796,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	}
 	cache := &ooxPDFDirectCache{
 		images:        make(map[ooxPDFImageCacheKey]ooxExportImageEntry),
+		inflight:      make(map[ooxPDFImageCacheKey]*ooxPDFImageCacheCall),
 		semParents:    ooxBuildSemParentIndex(semTree),
 		embedFontSeen: make(map[[32]byte]bool),
 	}
@@ -1667,30 +1823,244 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if !options.Strict {
 		sceneOpts.Warning = pdfOpts.Warning
 	}
+	mergePageFonts := func(list []ooxPDFPageEmbedFont) {
+		for _, pf := range list {
+			if !cache.embedFontSeen[pf.sum] {
+				cache.embedFontSeen[pf.sum] = true
+				cache.embedFonts = append(cache.embedFonts, pf.font)
+			}
+		}
+	}
 	extracted := make([]*ooxExtractedPage, 0, len(indices))
-	for pos, pIdx := range indices {
-		if err := ctx.Err(); err != nil {
-			flushWarnings()
-			return report, err
+	workers := 1
+	if len(indices) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
+		workers = min(len(indices), conversionWorkers(ctx))
+	}
+	if workers <= 1 {
+		for pos, pIdx := range indices {
+			if err := ctx.Err(); err != nil {
+				flushWarnings()
+				return report, err
+			}
+			pg := allPages[pIdx]
+			sc, scErr := pr.ExtractPageScene(ctx, pg, sceneOpts)
+			if scErr != nil {
+				flushWarnings()
+				return report, fmt.Errorf("extract PDF page %d scene: %w", pIdx+1, scErr)
+			}
+			ep, pageFonts, eErr := ooxExtractPDFPageSceneCollect(ctx, pr, pg, sc, semTree, cache, options)
+			if eErr != nil {
+				flushWarnings()
+				return report, fmt.Errorf("convert PDF page %d scene: %w", pIdx+1, eErr)
+			}
+			mergePageFonts(pageFonts)
+			extracted = append(extracted, ep)
+			if err := progress("export", pos+1, len(indices)); err != nil {
+				flushWarnings()
+				return report, err
+			}
 		}
-		pg := allPages[pIdx]
-		sc, scErr := pr.ExtractPageScene(ctx, pg, sceneOpts)
-		if scErr != nil {
-			flushWarnings()
-			return report, fmt.Errorf("extract PDF page %d scene: %w", pIdx+1, scErr)
+	} else {
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		inputCache := newPDFInputPageCache(input)
+		workerReaders := make([]*pdfgo.Reader, 0, workers)
+		for range workers {
+			wIn := &pdfWorkerInput{input: input, cache: inputCache, ctx: runCtx}
+			workerReaders = append(workerReaders, pr.Fork(pdfgo.ForkOptions{Source: wIn, Warning: pdfOpts.Warning}))
 		}
-		ep, eErr := ooxExtractPDFPageScene(ctx, pr, pg, sc, semTree, cache, options)
-		if eErr != nil {
-			flushWarnings()
-			return report, fmt.Errorf("convert PDF page %d scene: %w", pIdx+1, eErr)
+		defer func() {
+			for _, opened := range workerReaders {
+				_ = opened.Close()
+			}
+		}()
+		type pdfOOXJob struct {
+			pos  int
+			pIdx int
 		}
-		extracted = append(extracted, ep)
-		if err := progress("export", pos+1, len(indices)); err != nil {
+		type pdfOOXRes struct {
+			pos   int
+			pIdx  int
+			ep    *ooxExtractedPage
+			fonts []ooxPDFPageEmbedFont
+			err   error
+		}
+		window := min(len(indices), workers*2)
+		jobs := make(chan pdfOOXJob, window)
+		results := make(chan pdfOOXRes, window)
+		var wg sync.WaitGroup
+		for _, wr := range workerReaders {
+			wg.Add(1)
+			go func(reader *pdfgo.Reader) {
+				defer wg.Done()
+				var curJob pdfOOXJob
+				hasJob := false
+				defer func() {
+					if rv := recover(); rv != nil {
+						var pErr error
+						if hasJob {
+							pErr = fmt.Errorf("convert PDF page %d scene: panic: %v", curJob.pIdx+1, rv)
+						} else {
+							pErr = fmt.Errorf("convert PDF scene worker panic: %v", rv)
+						}
+						select {
+						case results <- pdfOOXRes{pos: curJob.pos, pIdx: curJob.pIdx, err: pErr}:
+						case <-runCtx.Done():
+							select {
+							case results <- pdfOOXRes{pos: curJob.pos, pIdx: curJob.pIdx, err: pErr}:
+							default:
+							}
+						}
+						cancel()
+					}
+				}()
+				for job := range jobs {
+					if runCtx.Err() != nil {
+						select {
+						case results <- pdfOOXRes{pos: job.pos, pIdx: job.pIdx, err: runCtx.Err()}:
+						case <-runCtx.Done():
+						}
+						continue
+					}
+					curJob = job
+					hasJob = true
+					pg := reader.BindPage(allPages[job.pIdx])
+					sc, scErr := reader.ExtractPageScene(runCtx, pg, sceneOpts)
+					if scErr != nil {
+						hasJob = false
+						select {
+						case results <- pdfOOXRes{pos: job.pos, pIdx: job.pIdx, err: fmt.Errorf("extract PDF page %d scene: %w", job.pIdx+1, scErr)}:
+						case <-runCtx.Done():
+						}
+						cancel()
+						continue
+					}
+					ep, pageFonts, eErr := ooxExtractPDFPageSceneCollect(runCtx, reader, pg, sc, semTree, cache, options)
+					hasJob = false
+					if eErr != nil {
+						select {
+						case results <- pdfOOXRes{pos: job.pos, pIdx: job.pIdx, err: fmt.Errorf("convert PDF page %d scene: %w", job.pIdx+1, eErr)}:
+						case <-runCtx.Done():
+						}
+						cancel()
+						continue
+					}
+					select {
+					case results <- pdfOOXRes{pos: job.pos, pIdx: job.pIdx, ep: ep, fonts: pageFonts}:
+					case <-runCtx.Done():
+					}
+				}
+			}(wr)
+		}
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+		dispatched := 0
+		jobsClosed := false
+		closeJobs := func() {
+			if !jobsClosed {
+				close(jobs)
+				jobsClosed = true
+			}
+		}
+		ready := make(map[int]pdfOOXRes, window)
+		var pipeErr error
+		for nextCommit := 0; nextCommit < len(indices); nextCommit++ {
+			for !jobsClosed && dispatched < len(indices) && dispatched-nextCommit < window {
+				select {
+				case jobs <- pdfOOXJob{pos: dispatched, pIdx: indices[dispatched]}:
+					dispatched++
+				case res, ok := <-results:
+					if !ok {
+						if pipeErr == nil {
+							pipeErr = fmt.Errorf("convert PDF scene workers exited unexpectedly")
+						}
+						closeJobs()
+						break
+					}
+					if res.err != nil && pipeErr == nil {
+						pipeErr = res.err
+						cancel()
+						closeJobs()
+					}
+					ready[res.pos] = res
+				case <-ctx.Done():
+					pipeErr = ctx.Err()
+					cancel()
+					closeJobs()
+				}
+				if pipeErr != nil {
+					break
+				}
+			}
+			if pipeErr != nil {
+				break
+			}
+			if dispatched == len(indices) {
+				closeJobs()
+			}
+			for {
+				if _, ok := ready[nextCommit]; ok {
+					break
+				}
+				select {
+				case res, ok := <-results:
+					if !ok {
+						if pipeErr == nil {
+							pipeErr = fmt.Errorf("convert PDF scene workers exited unexpectedly")
+						}
+						closeJobs()
+						break
+					}
+					if res.err != nil && pipeErr == nil {
+						pipeErr = res.err
+						cancel()
+						closeJobs()
+					}
+					ready[res.pos] = res
+				case <-ctx.Done():
+					pipeErr = ctx.Err()
+					cancel()
+					closeJobs()
+				}
+				if pipeErr != nil {
+					break
+				}
+			}
+			if pipeErr != nil {
+				break
+			}
+			res := ready[nextCommit]
+			delete(ready, nextCommit)
+			if res.err != nil {
+				pipeErr = res.err
+				break
+			}
+			mergePageFonts(res.fonts)
+			extracted = append(extracted, res.ep)
+			if err := progress("export", nextCommit+1, len(indices)); err != nil {
+				pipeErr = err
+				break
+			}
+		}
+		cancel()
+		closeJobs()
+		for res := range results {
+			if res.err != nil && pipeErr == nil {
+				pipeErr = res.err
+			}
+		}
+		if pipeErr != nil {
 			flushWarnings()
-			return report, err
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, pipeErr
 		}
 	}
 	cache.images = nil
+	cache.inflight = nil
 	var writeErr error
 	switch format {
 	case FormatDOCX:

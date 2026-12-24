@@ -565,13 +565,11 @@ func (s *Input) ReadAt(data []byte, offset int64) (int, error) {
 		return readBoundedAt(holder.reader, s.size, data, offset)
 	}
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.reader == nil {
-		s.mu.RUnlock()
 		return 0, os.ErrClosed
 	}
-	n, err := s.readAtLocked(data, offset)
-	s.mu.RUnlock()
-	return n, err
+	return s.readAtLocked(data, offset)
 }
 
 // Close 释放自有文件和缓存，等待正在进行的读取结束，可重复调用
