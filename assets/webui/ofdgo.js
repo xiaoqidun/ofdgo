@@ -111,7 +111,7 @@ const pageIndexes = new WeakMap();
 const sparsePagesMeta = new WeakMap();
 const batch = { items: [], formats: [], running: false, canceled: false, workers: new Set(), requests: new Map(), sequence: 0, progress: null, jobs: [], activeJobs: new Set(), counts: { completed: 0, done: 0, failed: 0 }, progressFrame: 0, renderFrame: 0, range: [-1, -1], rowHeight: 56, credentialType: "password", credentials: Promise.resolve() };
 const batchElements = Object.assign(
-	Object.fromEntries(["Button", "Panel", "Form", "Input", "Add", "Clear", "Count", "Format", "Compression", "FontRow", "FontMode", "OOXLayoutRow", "OOXLayout", "Destination", "DPIRow", "DPI", "DPIValue", "List", "Empty", "Progress", "ProgressBar", "Status", "Close", "Cancel", "Start"].map(name => [name, document.querySelector(`#convert${name}`)])),
+	Object.fromEntries(["Button", "Panel", "Form", "Input", "Add", "Clear", "Count", "Format", "Compression", "FontRow", "FontMode", "OOXLayoutRow", "OOXLayout", "OOXExportRow", "OOXEmbedFonts", "OOXPreserveVectors", "OOXExcelRow", "OOXExcelFitToWidth", "OOXExcelAutoLandscape", "OOXPPTXRow", "SkipHiddenSlides", "OOXIncludeNotesSlides", "Destination", "DPIRow", "DPI", "DPIValue", "List", "Empty", "Progress", "ProgressBar", "Status", "Close", "Cancel", "Start"].map(name => [name, document.querySelector(`#convert${name}`)])),
 	{ Options: document.querySelector("#convertPanel .convert-options") }
 );
 const fontBinding = { font: null, choices: [], sequence: 0 };
@@ -128,7 +128,7 @@ let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportOOXLayoutRow exportOOXLayout exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportOOXLayoutRow exportOOXLayout exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -16791,16 +16791,29 @@ function batchItemFontMode(formatValue) {
 function syncBatchOptionsGrid() {
 	const options = batchElements.Options;
 	if (!options) return;
-	const ooxVisible = Boolean(batchElements.OOXLayoutRow && !batchElements.OOXLayoutRow.hidden);
-	if (!ooxVisible || COMPACT_CONVERT_LAYOUT.matches) {
+	const visible = [];
+	for (const child of options.children) {
+		if (!child.hidden) visible.push(child);
+		else if (child.dataset.span) delete child.dataset.span;
+	}
+	if (COMPACT_CONVERT_LAYOUT.matches) {
 		if (options.style.gridTemplateColumns) options.style.gridTemplateColumns = "";
+		const lastOdd = visible.length % 2 === 1 ? visible[visible.length - 1] : null;
+		for (const child of visible) {
+			if (child === lastOdd) {
+				if (child.dataset.span !== "full") child.dataset.span = "full";
+			} else if (child.dataset.span) {
+				delete child.dataset.span;
+			}
+		}
 		return;
 	}
-	let visibleCount = 0;
-	for (const child of options.children) {
-		if (!child.hidden) visibleCount++;
+	for (const child of visible) {
+		if (child.dataset.span) delete child.dataset.span;
 	}
-	const cols = `repeat(${Math.max(3, visibleCount)}, minmax(0, 1fr))`;
+	const count = visible.length;
+	const colCount = count === 6 ? 3 : count >= 7 ? 4 : Math.max(3, count);
+	const cols = colCount === 4 ? "" : `repeat(${colCount}, minmax(0, 1fr))`;
 	if (options.style.gridTemplateColumns !== cols) options.style.gridTemplateColumns = cols;
 }
 
@@ -16809,9 +16822,20 @@ function updateBatchControls() {
 	const targets = batch.items.length ? batch.items : [null];
 	const hasOFD = targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
 	const hasOOX = targets.some(item => isOOXExportFormat(item?.format || batchElements.Format.value));
+	const hasXLSXSource = batch.items.some(item => /\.xlsx$/i.test(item.file.name || ""));
+	const hasPPTXSource = batch.items.some(item => /\.pptx$/i.test(item.file.name || ""));
 	setHidden(batchElements.FontRow, !hasOFD);
 	setHidden(batchElements.OOXLayoutRow, !hasOOX);
 	setDisabled(batchElements.OOXLayout, batch.running || !hasOOX);
+	setHidden(batchElements.OOXExportRow, !hasOOX);
+	setDisabled(batchElements.OOXEmbedFonts, batch.running || !hasOOX);
+	setDisabled(batchElements.OOXPreserveVectors, batch.running || !hasOOX);
+	setHidden(batchElements.OOXExcelRow, !hasXLSXSource);
+	setDisabled(batchElements.OOXExcelFitToWidth, batch.running || !hasXLSXSource);
+	setDisabled(batchElements.OOXExcelAutoLandscape, batch.running || !hasXLSXSource);
+	setHidden(batchElements.OOXPPTXRow, !hasPPTXSource);
+	setDisabled(batchElements.SkipHiddenSlides, batch.running || !hasPPTXSource);
+	setDisabled(batchElements.OOXIncludeNotesSlides, batch.running || !hasPPTXSource);
 	setDisabled(batchElements.Compression, batch.running || batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt"));
 	setDisabled(batchElements.Clear, batch.running || !batch.items.length);
 	setDisabled(batchElements.Start, batch.running || !batch.items.length || !batch.formats.length);
@@ -17033,13 +17057,23 @@ async function runBatch() {
 	const archive = batchElements.Destination.value === "archive";
 	const compression = !archive && batch.items.every(item => (item.format || defaultFormat.value) === "txt") ? { mode: 0 } : compressionOptions(batchElements.Compression.value);
 	const ooxLayout = batchElements.OOXLayout?.value || "auto";
+	const ooxEmbedFonts = Boolean(batchElements.OOXEmbedFonts?.checked);
+	const ooxPreserveVectors = batchElements.OOXPreserveVectors ? batchElements.OOXPreserveVectors.checked : true;
+	const ooxExcelFitToWidth = batchElements.OOXExcelFitToWidth?.checked ? 1 : 0;
+	const ooxExcelAutoLandscape = Boolean(batchElements.OOXExcelAutoLandscape?.checked);
+	const skipHiddenSlides = Boolean(batchElements.SkipHiddenSlides?.checked);
+	const ooxIncludeNotesSlides = Boolean(batchElements.OOXIncludeNotesSlides?.checked);
 	const backend = state.renderBackend;
 	const fontKey = [fontManager.permission, fontManager.records().map(font => [font.id, font.name, font.enabled, font.checksum])];
 	for (const item of batch.items) {
 		item.inBatch = false;
 		const format = batch.formats.find(format => format.value === (item.format || defaultFormat.value));
-		const itemOOXLayout = isOOXExportFormat(format.value) ? ooxLayout : "";
-		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, itemOOXLayout, compatibilityPayload(), batchItemFontMode(format.value)]);
+		const isOOXTarget = isOOXExportFormat(format.value);
+		const isXLSXSource = /\.xlsx$/i.test(item.file.name || "");
+		const isPPTXSource = /\.pptx$/i.test(item.file.name || "");
+		const itemOOXExport = isOOXTarget ? [ooxLayout, ooxEmbedFonts, ooxPreserveVectors] : null;
+		const itemOOXImport = isXLSXSource ? [ooxExcelFitToWidth, ooxExcelAutoLandscape] : isPPTXSource ? [skipHiddenSlides, ooxIncludeNotesSlides] : null;
+		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, itemOOXExport, itemOOXImport, compatibilityPayload(), batchItemFontMode(format.value)]);
 		if (item.settingsKey !== key) {
 			item.status = "pending";
 			item.text = "待转";
@@ -17125,8 +17159,14 @@ async function runBatch() {
 			const outputName = () => (format.paged ? unique : `${unique}.${format.extension}`).toLowerCase();
 			for (let suffix = 2; names.has(outputName()); suffix++) unique = `${base} (${suffix})`;
 			names.add(outputName());
+			const isOOXTarget = isOOXExportFormat(format.value);
+			const isXLSXSource = /\.xlsx$/i.test(item.file.name || "");
+			const isPPTXSource = /\.pptx$/i.test(item.file.name || "");
 			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
-				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value), ...(isOOXExportFormat(format.value) ? { ooxLayout } : {}) };
+				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value), ...(isOOXExportFormat(format.value) ? { ooxLayout } : {}),
+				...(isOOXTarget ? { ooxEmbedFonts, ooxPreserveVectors } : {}),
+				...(isXLSXSource ? { ooxExcelFitToWidth, ooxExcelAutoLandscape } : {}),
+				...(isPPTXSource ? { skipHiddenSlides, ooxIncludeNotesSlides } : {}) };
 			return { item, format, options };
 		});
 		const limits = nativeHost ? await nativeHost.call("batch", {}) : engineLimits();
@@ -17329,6 +17369,7 @@ function canKeepPasswordExport(doc, formatValue) {
 async function exportFile(whole, indices = null, value = el.exportFormat.value, saveAs = true, overrideOptions = null) {
 	const exportResult = (ok, canceled = false, error = "") => ({ ok: Boolean(ok), canceled: Boolean(canceled), error: String(error || "") });
 	const copyOnly = Boolean(overrideOptions?.copyOnly);
+	const fromExportPanel = value !== "ofd" && !overrideOptions && Boolean(el.exportPanel?.open);
 	const tab = documentTab();
 	const state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
@@ -17380,6 +17421,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const pageIndex = state.pageIndex;
 	const overrideDPI = Number.isFinite(Number(overrideOptions?.dpi)) && Number(overrideOptions.dpi) > 0 ? Number(overrideOptions.dpi) : 0;
 	let dpi = exportFormatUsesDPI(format.value) ? (overrideDPI || currentExportDPI()) : 0;
+	if (!fromExportPanel && !overrideDPI && exportFormatUsesDPI(format.value)) dpi = DEFAULT_IMAGE_DPI;
 	let action = saving ? copyOnly ? "导出" : saveAs || !state.saveHandle || indices !== null ? "另存" : "保存" : "导出";
 	const status = saving && !copyOnly ? `正在${action}文档` : whole ? STATUS.exporting : STATUS.pageExporting;
 	let retrySaveAs = false;
@@ -17469,18 +17511,32 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		const extraExport = {};
 		if (keepPassword) extraExport.keepPassword = true;
 		if (!saving && isOOXExportFormat(format.value)) {
-			const ooxLayout = overrideOptions?.ooxLayout || el.exportOOXLayout?.value || "auto";
+			const ooxLayout = overrideOptions?.ooxLayout || (fromExportPanel ? el.exportOOXLayout?.value : "") || "auto";
 			extraExport.ooxLayout = ooxLayout;
-			if (typeof overrideOptions?.ooxEmbedFonts === "boolean") extraExport.ooxEmbedFonts = overrideOptions.ooxEmbedFonts;
-			if (typeof overrideOptions?.ooxPreserveVectors === "boolean") extraExport.ooxPreserveVectors = overrideOptions.ooxPreserveVectors;
+			extraExport.ooxEmbedFonts = typeof overrideOptions?.ooxEmbedFonts === "boolean" ? overrideOptions.ooxEmbedFonts : (fromExportPanel && Boolean(el.exportOOXEmbedFonts?.checked));
+			extraExport.ooxPreserveVectors = typeof overrideOptions?.ooxPreserveVectors === "boolean" ? overrideOptions.ooxPreserveVectors : (fromExportPanel && el.exportOOXPreserveVectors ? el.exportOOXPreserveVectors.checked : true);
 		}
-		if (!saving && Number.isFinite(Number(overrideOptions?.fallbackRasterDPI)) && Number(overrideOptions.fallbackRasterDPI) > 0) {
+		const sourceFormat = state.sourceFormat || state.doc?.format || "";
+		const isXLSXSource = !state.editing && sourceFormat === "xlsx";
+		const isPPTXSource = !state.editing && sourceFormat === "pptx";
+		if (typeof overrideOptions?.skipHiddenSlides === "boolean") extraExport.skipHiddenSlides = overrideOptions.skipHiddenSlides;
+		else if (!saving && fromExportPanel && isPPTXSource && el.exportSkipHiddenSlides?.checked) extraExport.skipHiddenSlides = true;
+		if (Number.isInteger(overrideOptions?.ooxExcelFitToWidth) && overrideOptions.ooxExcelFitToWidth >= 0) extraExport.ooxExcelFitToWidth = overrideOptions.ooxExcelFitToWidth;
+		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelFitToWidth?.checked) extraExport.ooxExcelFitToWidth = 1;
+		if (typeof overrideOptions?.ooxExcelAutoLandscape === "boolean") extraExport.ooxExcelAutoLandscape = overrideOptions.ooxExcelAutoLandscape;
+		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelAutoLandscape?.checked) extraExport.ooxExcelAutoLandscape = true;
+		if (typeof overrideOptions?.ooxExcelShowGridLines === "boolean") extraExport.ooxExcelShowGridLines = overrideOptions.ooxExcelShowGridLines;
+		if (overrideOptions?.ooxSheetFilter !== undefined && overrideOptions?.ooxSheetFilter !== null) extraExport.ooxSheetFilter = overrideOptions.ooxSheetFilter;
+		if (typeof overrideOptions?.ooxIncludeNotesSlides === "boolean") extraExport.ooxIncludeNotesSlides = overrideOptions.ooxIncludeNotesSlides;
+		else if (!saving && fromExportPanel && isPPTXSource && el.exportOOXIncludeNotesSlides?.checked) extraExport.ooxIncludeNotesSlides = true;
+		if (Number.isFinite(Number(overrideOptions?.fallbackRasterDPI)) && Number(overrideOptions.fallbackRasterDPI) > 0) {
 			extraExport.fallbackRasterDPI = Number(overrideOptions.fallbackRasterDPI);
 		}
-		const exportOptions = Object.keys(extraExport).length ? [{ ...compression, ...extraExport }] : outputOptions;
+		const saveOptions = Object.keys(extraExport).length ? [{ ...compression, ...extraExport }] : outputOptions;
+		const exportOptions = saveOptions;
 		const result = readingSave
 			? { label: "OFD", size: state.ofdBytes.size ?? state.ofdBytes.byteLength, mime, blob: state.ofdBytes }
-			: saving ? await callWASM(snapshotPrepared ? "ofdgoSaveSnapshot" : "ofdgoSaveDocument", indices, ...outputOptions, destination) : whole
+			: saving ? await callWASM(snapshotPrepared ? "ofdgoSaveSnapshot" : "ofdgoSaveDocument", indices, ...saveOptions, destination) : whole
 			? await callWASM("ofdgoExportDocument", format.value, dpi, indices, state.renderBackend, ...exportOptions, file)
 			: await callWASM("ofdgoExportPage", pageIndex, format.value, dpi, state.renderBackend, ...exportOptions, file);
 		if (snapshotPrepared) snapshotPending = false;
@@ -22716,7 +22772,7 @@ async function mergeEditorSummary(tab, value, document, editor) {
 		result = {...value, pages, pageCapabilities:capabilities};
 	}
 	if (value.detailsUnchanged && !document.detailsPending && !document.detailsError) {
-		for (const key of ["structures", "structureError", "fontCount", "signatureCount", "ofdSignatureProtected", "signatureError", "attachmentError", "attachments", "fonts", "signatures", "detailsPending", "detailsError"]) result[key] = document[key];
+		for (const key of ["structures", "structureError", "fontCount", "signatureCount", "ofdSignatureProtected", "signatureError", "attachmentError", "attachments", "fonts", "signatures", "importedSignatures", "detailsPending", "detailsError"]) result[key] = document[key];
 	}
 	return result;
 }
@@ -23029,9 +23085,21 @@ function updateCompressionControl() {
 function updateExportControls() {
 	const format = exportFormatInfo(el.exportFormat.value);
 	const isOOX = Boolean(format && isOOXExportFormat(format.value));
+	const sourceFormat = state.sourceFormat || state.doc?.format || "";
+	const isXLSXSource = Boolean(state.doc && !state.editing && sourceFormat === "xlsx");
+	const isPPTXSource = Boolean(state.doc && !state.editing && sourceFormat === "pptx");
 	setDisabled(el.exportDPI, !format || !exportFormatUsesDPI(format.value));
 	setHidden(el.exportOOXLayoutRow, !isOOX);
 	setDisabled(el.exportOOXLayout, !isOOX);
+	setHidden(el.exportOOXOptionsRow, !isOOX);
+	setDisabled(el.exportOOXEmbedFonts, !isOOX);
+	setDisabled(el.exportOOXPreserveVectors, !isOOX);
+	setHidden(el.exportOOXExcelRow, !isXLSXSource);
+	setDisabled(el.exportOOXExcelFitToWidth, !isXLSXSource);
+	setDisabled(el.exportOOXExcelAutoLandscape, !isXLSXSource);
+	setHidden(el.exportOOXPPTXRow, !isPPTXSource);
+	setDisabled(el.exportSkipHiddenSlides, !isPPTXSource);
+	setDisabled(el.exportOOXIncludeNotesSlides, !isPPTXSource);
 	if (!el.exportSpecified.checked) setDisabled(el.exportSubmit, !format);
 }
 

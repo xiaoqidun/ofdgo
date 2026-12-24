@@ -14,6 +14,11 @@
 
 package ofdgo
 
+import (
+	"crypto/x509"
+	"slices"
+)
+
 // Office导出时的版面重建策略枚举
 const (
 	// OOXLayoutAuto 按每页图文复杂度自动在流式重排与高保真版面之间切换
@@ -27,11 +32,86 @@ const (
 // OOXLayoutMode 选择Office导出时的版面重建策略
 type OOXLayoutMode uint8
 
+// OOXImportOptions 配置DOCX、XLSX、PPTX导入的分页、工作表筛选、备注页与数字签名证书链校验策略
+// SignatureVerifyOptions非nil时导入阶段将执行X.509证书链与TSA时间戳证书链校验（传入空结构体时使用系统信任根）
+type OOXImportOptions struct {
+	ExcelFitToWidth        int                 `json:"excelFitToWidth,omitempty"`
+	ExcelAutoLandscape     bool                `json:"excelAutoLandscape,omitempty"`
+	ExcelShowGridLines     *bool               `json:"excelShowGridLines,omitempty"`
+	SheetFilter            []string            `json:"sheetFilter,omitempty"`
+	IncludeNotesSlides     bool                `json:"includeNotesSlides,omitempty"`
+	SignatureVerifyOptions *x509.VerifyOptions `json:"-"`
+}
+
+// ImportedSignature 描述外部文档导入时校验提取的数字签名摘要与证书链/时间戳状态
+// Valid表示XML-DSig密码学签名与受覆盖部件摘要校验是否通过
+// CertChainVerified表示是否依据OOXImportOptions.SignatureVerifyOptions执行了X.509证书链校验，为false时未执行信任根校验且CertChainValid不代表链无效
+type ImportedSignature struct {
+	PartPath          string `json:"partPath,omitempty"`
+	Valid             bool   `json:"valid"`
+	Signer            string `json:"signer,omitempty"`
+	SignTime          string `json:"signTime,omitempty"`
+	CertChainVerified bool   `json:"certChainVerified,omitempty"`
+	CertChainValid    bool   `json:"certChainValid,omitempty"`
+	CertVerifyError   string `json:"certVerifyError,omitempty"`
+	TimestampValid    bool   `json:"timestampValid,omitempty"`
+	TimestampTime     string `json:"timestampTime,omitempty"`
+	Comments          string `json:"comments,omitempty"`
+	Purpose           string `json:"purpose,omitempty"`
+	Error             string `json:"error,omitempty"`
+}
+
 // OOXExportOptions 配置DOCX、XLSX、PPTX导出的版面模式与资源策略
 type OOXExportOptions struct {
 	LayoutMode      OOXLayoutMode `json:"layoutMode,omitempty"`
 	EmbedFonts      bool          `json:"embedFonts,omitempty"`
 	PreserveVectors *bool         `json:"preserveVectors,omitempty"`
+}
+
+// cloneX509VerifyOptions 深拷贝X.509证书链校验选项以隔离证书池与用途切片引用
+// 入参: opts 源证书链校验选项
+// 返回: *x509.VerifyOptions 独立副本
+func cloneX509VerifyOptions(opts *x509.VerifyOptions) *x509.VerifyOptions {
+	if opts == nil {
+		return nil
+	}
+	cp := *opts
+	if opts.Roots != nil {
+		cp.Roots = opts.Roots.Clone()
+	}
+	if opts.Intermediates != nil {
+		cp.Intermediates = opts.Intermediates.Clone()
+	}
+	if len(opts.KeyUsages) > 0 {
+		cp.KeyUsages = slices.Clone(opts.KeyUsages)
+	}
+	return &cp
+}
+
+// cloneOOXImportOptions 深拷贝Office导入选项以隔离指针与切片引用
+// 入参: options 源Office导入选项
+// 返回: OOXImportOptions 独立副本
+func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
+	if options.ExcelShowGridLines != nil {
+		v := *options.ExcelShowGridLines
+		options.ExcelShowGridLines = &v
+	}
+	if len(options.SheetFilter) > 0 {
+		cp := make([]string, len(options.SheetFilter))
+		copy(cp, options.SheetFilter)
+		options.SheetFilter = cp
+	}
+	if options.SignatureVerifyOptions != nil {
+		options.SignatureVerifyOptions = cloneX509VerifyOptions(options.SignatureVerifyOptions)
+	}
+	return options
+}
+
+// ooxImportOptionsActive 判断Office导入选项是否包含非零干预配置
+// 入参: options Office导入选项
+// 返回: bool 是否配置了非默认选项
+func ooxImportOptionsActive(options OOXImportOptions) bool {
+	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || options.SignatureVerifyOptions != nil
 }
 
 // cloneOOXExportOptions 深拷贝Office导出选项以隔离PreserveVectors指针引用

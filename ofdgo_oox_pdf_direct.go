@@ -76,10 +76,11 @@ type ooxPDFDirectCache struct {
 	embedFonts    []ooxExportEmbeddedFont
 }
 
-// ooxPDFSemTextMeta 保存单条文本节点从PDF语义结构树解析出的标题级别、列表标记与表格单元格归属
+// ooxPDFSemTextMeta 保存单条文本节点从PDF语义结构树解析出的标题级别、列表标记与嵌套深度及表格单元格归属
 type ooxPDFSemTextMeta struct {
 	heading      int
 	isList       bool
+	listLevel    int
 	artifactRole string
 	tableNode    *pdfgo.SemanticNode
 	rowNode      *pdfgo.SemanticNode
@@ -438,6 +439,7 @@ func ooxLookupSemTextMeta(tree *pdfgo.SemanticTree, parents map[*pdfgo.SemanticN
 		return meta
 	}
 	leaf := pageMap[node.MCID]
+	listDepth := 0
 	for cur := leaf; cur != nil; cur = parents[cur] {
 		role := string(cur.Role)
 		if meta.heading == 0 {
@@ -459,6 +461,9 @@ func ooxLookupSemTextMeta(tree *pdfgo.SemanticTree, parents map[*pdfgo.SemanticN
 		if role == "LI" || role == "LBody" || role == "Lbl" {
 			meta.isList = true
 		}
+		if role == "L" {
+			listDepth++
+		}
 		if (role == "TD" || role == "TH") && meta.cellNode == nil {
 			meta.cellNode = cur
 			meta.isHeaderCell = role == "TH"
@@ -477,6 +482,9 @@ func ooxLookupSemTextMeta(tree *pdfgo.SemanticTree, parents map[*pdfgo.SemanticN
 		} else if role == "Table" && meta.tableNode == nil {
 			meta.tableNode = cur
 		}
+	}
+	if meta.isList && listDepth > 0 {
+		meta.listLevel = min(listDepth, 9)
 	}
 	return meta
 }
@@ -532,64 +540,114 @@ func ooxDecomposePDFImageMatrix(m pdfgo.Matrix) (gfxgo.Rect, float64, bool, bool
 	return bounds, rot, flipH, flipV
 }
 
-// ooxExtractPDFPageLinks 提取PDF单页Link注解中的外部URI与页面pt热区矩形
+// ooxPDFDictTextString 解析PDF字典指定键的Unicode或PDFDocEncoding文本字符串值
+// 入参: pr PDF阅读器, dict 源字典, key 键名
+// 返回: string 解码后的纯文本字符串
+func ooxPDFDictTextString(pr *pdfgo.Reader, dict pdfgo.Dictionary, key pdfgo.Name) string {
+	raw, ok := dict[key]
+	if !ok {
+		return ""
+	}
+	resolved, err := pr.Resolve(raw)
+	if err != nil {
+		return ""
+	}
+	sVal, ok := resolved.(pdfgo.String)
+	if !ok {
+		return ""
+	}
+	decoded, dErr := pdfgo.DecodeTextString(sVal)
+	if dErr != nil {
+		return strings.TrimSpace(string(sVal))
+	}
+	return strings.TrimSpace(decoded)
+}
+
+// ooxExtractPDFPageAnnotations 单遍扫描PDF页面注解同步提取Link外部超链接与文本/高亮批注
 // 入参: ctx 取消Context, pr PDF阅读器, page 目标页面, pageMat 页面pt变换矩阵
-// 返回: []ooxLinkPt 页面外部链接热区切片, error 取消错误
-func ooxExtractPDFPageLinks(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, pageMat pdfgo.Matrix) ([]ooxLinkPt, error) {
+// 返回: []ooxLinkPt 外部链接热区切片, []ooxExtractedComment 页面批注切片, error 取消错误
+func ooxExtractPDFPageAnnotations(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, pageMat pdfgo.Matrix) ([]ooxLinkPt, []ooxExtractedComment, error) {
 	annots, err := page.AnnotationsContext(ctx)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, nil, ctxErr
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(annots) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	baseURI, _ := pr.BaseURI()
-	var out []ooxLinkPt
+	var links []ooxLinkPt
+	var comments []ooxExtractedComment
 	for _, an := range annots {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		if an.Subtype != "Link" {
-			continue
-		}
-		actObj, ok := an.Dictionary["A"]
-		if !ok {
-			continue
-		}
-		resolved, rErr := pr.Resolve(actObj)
-		if rErr != nil {
-			continue
-		}
-		dict, ok := resolved.(pdfgo.Dictionary)
-		if !ok {
-			continue
-		}
-		if sVal, _ := pr.Resolve(dict["S"]); sVal != pdfgo.Name("URI") {
-			continue
-		}
-		uVal, uErr := pr.Resolve(dict["URI"])
-		if uErr != nil {
-			continue
-		}
-		uStr, ok := uVal.(pdfgo.String)
-		if !ok || strings.TrimSpace(string(uStr)) == "" {
-			continue
-		}
-		uri := strings.TrimSpace(string(uStr))
-		if baseURI != "" && !strings.Contains(uri, "://") && !strings.HasPrefix(uri, "mailto:") {
-			uri = strings.TrimRight(baseURI, "/") + "/" + strings.TrimLeft(uri, "/")
+			return nil, nil, ctxErr
 		}
 		p0 := pageMat.Apply(pdfgo.Point{X: an.Rect.XMin, Y: an.Rect.YMin})
 		p1 := pageMat.Apply(pdfgo.Point{X: an.Rect.XMax, Y: an.Rect.YMax})
 		rect := gfxgo.Rect{Min: gfxgo.Pt(min(p0.X, p1.X), min(p0.Y, p1.Y)), Max: gfxgo.Pt(max(p0.X, p1.X), max(p0.Y, p1.Y))}
-		if !rect.Empty() {
-			out = append(out, ooxLinkPt{uri: uri, rect: rect})
+		if an.Subtype == "Link" {
+			actObj, ok := an.Dictionary["A"]
+			if !ok {
+				continue
+			}
+			resolved, rErr := pr.Resolve(actObj)
+			if rErr != nil {
+				continue
+			}
+			dict, ok := resolved.(pdfgo.Dictionary)
+			if !ok {
+				continue
+			}
+			if sVal, _ := pr.Resolve(dict["S"]); sVal != pdfgo.Name("URI") {
+				continue
+			}
+			uVal, uErr := pr.Resolve(dict["URI"])
+			if uErr != nil {
+				continue
+			}
+			uStr, ok := uVal.(pdfgo.String)
+			if !ok || strings.TrimSpace(string(uStr)) == "" {
+				continue
+			}
+			uri := strings.TrimSpace(string(uStr))
+			if baseURI != "" && !strings.Contains(uri, "://") && !strings.HasPrefix(uri, "mailto:") {
+				uri = strings.TrimRight(baseURI, "/") + "/" + strings.TrimLeft(uri, "/")
+			}
+			if !rect.Empty() {
+				links = append(links, ooxLinkPt{uri: uri, rect: rect})
+			}
+			continue
+		}
+		switch an.Subtype {
+		case "Text", "FreeText", "Highlight", "Underline", "Squiggly", "StrikeOut", "Caret":
+			content := ooxPDFDictTextString(pr, an.Dictionary, "Contents")
+			if content == "" {
+				continue
+			}
+			author := ooxPDFDictTextString(pr, an.Dictionary, "T")
+			if author == "" {
+				author = "Author"
+			}
+			date := ooxPDFDictTextString(pr, an.Dictionary, "M")
+			if date == "" {
+				date = ooxPDFDictTextString(pr, an.Dictionary, "CreationDate")
+			}
+			date = ooxNormalizeISODateTime(date)
+			if rect.Empty() {
+				rect = gfxgo.RectXYWH(36, 36, 16, 16)
+			}
+			comments = append(comments, ooxExtractedComment{
+				author:  author,
+				date:    date,
+				text:    content,
+				bounds:  rect,
+				subtype: string(an.Subtype),
+			})
 		}
 	}
-	return out, nil
+	return links, comments, nil
 }
 
 // ooxBuildSemTables 将单页Tagged PDF收集到的语义表格构建为结构化ooxExportTable切片并返回已消耗文本顺序集合
@@ -803,7 +861,7 @@ func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *
 		pageH = ooxDefaultHeightPt
 	}
 	pageRect := gfxgo.RectXYWH(0, 0, pageW, pageH)
-	linksPt, linkErr := ooxExtractPDFPageLinks(ctx, pr, page, pageMat)
+	linksPt, pageComments, linkErr := ooxExtractPDFPageAnnotations(ctx, pr, page, pageMat)
 	if linkErr != nil {
 		return nil, nil, linkErr
 	}
@@ -1059,6 +1117,7 @@ func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *
 						linkURI:       matchLink(segBounds),
 						semHeading:    semMeta.heading,
 						semList:       semMeta.isList,
+						semListLevel:  semMeta.listLevel,
 						artifactRole:  semMeta.artifactRole,
 						order:         order,
 					}
@@ -1611,6 +1670,7 @@ func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *
 		texts:       texts,
 		paths:       paths,
 		images:      images,
+		comments:    pageComments,
 		compression: options.Compression,
 		fallbackDPI: options.FallbackRasterDPI,
 		ooxExport:   options.OOXExport,
@@ -1639,30 +1699,116 @@ func ooxPDFDocProperties(pr *pdfgo.Reader) ooxgo.DocProperties {
 	return props
 }
 
-// ooxPDFOutlineLevels 遍历PDF书签大纲构建规范化标题文本到层级（1至6）的映射
-// 入参: ctx 取消Context, pr PDF阅读器
-// 返回: map[string]int 大纲标题层级映射, error 取消错误
-func ooxPDFOutlineLevels(ctx context.Context, pr *pdfgo.Reader) (map[string]int, error) {
+// ooxPDFDestTopPt 从PDF跳转目标参数计算目标页内距顶纵坐标（单位pt）
+// 入参: pr PDF阅读器, page 目标PDF页面, dest 解析后的PDF目标
+// 返回: float64 距页面顶部纵坐标pt, bool 是否解析出有效纵坐标
+func ooxPDFDestTopPt(pr *pdfgo.Reader, page *pdfgo.Page, dest pdfgo.Destination) (float64, bool) {
+	if pr == nil || page == nil || len(dest.Parameters) == 0 {
+		return 0, false
+	}
+	var topObj pdfgo.Object
+	switch dest.Mode {
+	case pdfgo.Name("XYZ"):
+		if len(dest.Parameters) >= 2 {
+			topObj = dest.Parameters[1]
+		}
+	case pdfgo.Name("FitH"), pdfgo.Name("FitBH"):
+		topObj = dest.Parameters[0]
+	default:
+		return 0, false
+	}
+	if topObj == nil {
+		return 0, false
+	}
+	val, err := pr.Resolve(topObj)
+	if err != nil {
+		return 0, false
+	}
+	var topPDF float64
+	switch v := val.(type) {
+	case pdfgo.Real:
+		topPDF = float64(v)
+	case pdfgo.Integer:
+		topPDF = float64(v)
+	default:
+		return 0, false
+	}
+	if !finite(topPDF) {
+		return 0, false
+	}
+	crop := page.CropBox
+	if crop.XMax-crop.XMin <= 0 || crop.YMax-crop.YMin <= 0 {
+		crop = page.MediaBox
+	}
+	pageH := crop.YMax - crop.YMin
+	if pageH <= 0 {
+		return 0, false
+	}
+	return min(max(crop.YMax-topPDF, 0.0), pageH), true
+}
+
+// ooxPDFOutlineData 遍历PDF书签大纲构建规范化标题文本到层级（1至6）的映射及目标页书签列表
+// 入参: ctx 取消Context, pr PDF阅读器, allPages 源页面切片, indices 选中页索引切片
+// 返回: map[string]int 大纲标题层级映射, []ooxDocxBookmarkTarget 书签目标切片, error 取消错误
+func ooxPDFOutlineData(ctx context.Context, pr *pdfgo.Reader, allPages []*pdfgo.Page, indices []int) (map[string]int, []ooxDocxBookmarkTarget, error) {
 	levels := make(map[string]int)
 	if pr == nil {
-		return levels, nil
+		return levels, nil, nil
 	}
+	localByRef := make(map[pdfgo.Reference]int, len(indices))
+	for pos, pIdx := range indices {
+		if pIdx >= 0 && pIdx < len(allPages) && allPages[pIdx] != nil && allPages[pIdx].Reference.Number > 0 {
+			localByRef[allPages[pIdx].Reference] = pos
+		}
+	}
+	var bookmarks []ooxDocxBookmarkTarget
 	err := pr.WalkOutlines(ctx, func(level int, item pdfgo.OutlineItem) error {
-		key := ooxNormalizeHeadingKey(item.Title)
+		title := strings.TrimSpace(item.Title)
+		key := ooxNormalizeHeadingKey(title)
 		if key != "" {
 			lvl := min(max(level+1, 1), 6)
 			if _, exists := levels[key]; !exists {
 				levels[key] = lvl
 			}
 		}
+		targetPage := -1
+		topPt := 0.0
+		destObj := item.Destination
+		if destObj == nil && item.Action != nil {
+			if resolved, rErr := pr.Resolve(item.Action); rErr == nil {
+				if dict, ok := resolved.(pdfgo.Dictionary); ok {
+					if sVal, _ := pr.Resolve(dict["S"]); sVal == pdfgo.Name("GoTo") {
+						destObj = dict["D"]
+					}
+				}
+			}
+		}
+		if destObj != nil {
+			if dest, dErr := pr.ReadDestination(ctx, destObj); dErr == nil {
+				if pos, okPos := localByRef[dest.Page]; okPos {
+					targetPage = pos
+					if top, okTop := ooxPDFDestTopPt(pr, allPages[indices[pos]], dest); okTop {
+						topPt = top
+					}
+				}
+			}
+		}
+		if title != "" && targetPage >= 0 {
+			bookmarks = append(bookmarks, ooxDocxBookmarkTarget{
+				name:       title,
+				pageIdx:    targetPage,
+				topPt:      topPt,
+				headingKey: key,
+			})
+		}
 		return nil
 	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, nil, ctxErr
 		}
 	}
-	return levels, nil
+	return levels, bookmarks, nil
 }
 
 // ooxDirectWriteOptions 根据压缩选项与输出密码组装直连导出的ooxgo写出选项，克隆密码并在清理时清零
@@ -1831,7 +1977,133 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 			}
 		}
 	}
-	extracted := make([]*ooxExtractedPage, 0, len(indices))
+	var outlineLevels map[string]int
+	var bookmarks []ooxDocxBookmarkTarget
+	if format == FormatDOCX {
+		var oErr error
+		outlineLevels, bookmarks, oErr = ooxPDFOutlineData(ctx, pr, allPages, indices)
+		if oErr != nil {
+			flushWarnings()
+			return report, oErr
+		}
+	}
+	streamPPTX := format == FormatPPTX && len(indices) >= ooxStreamPageThreshold
+	streamXLSX := format == FormatXLSX && len(indices) >= ooxStreamPageThreshold
+	streamDOCX := format == FormatDOCX && (options.OOXExport.LayoutMode == OOXLayoutExact || len(indices) >= ooxStreamPageThreshold)
+	var pptxStream *ooxPPTXStreamSession
+	var xlsxStream *ooxXLSXStreamSession
+	var docxStream *ooxgo.WordStreamWriter
+	var docxSink *ooxDocxStreamSink
+	var docxEmitter *ooxDocxEmitter
+	var streamSampleBuf []*ooxExtractedPage
+	streamSampleLimit := min(len(indices), 8)
+	if streamDOCX && options.OOXExport.LayoutMode == OOXLayoutExact {
+		streamSampleLimit = 1
+	}
+	xlsxFlushedSamples := false
+	var extracted []*ooxExtractedPage
+	if !streamPPTX && !streamXLSX && !streamDOCX {
+		extracted = make([]*ooxExtractedPage, 0, len(indices))
+	}
+	if streamPPTX {
+		sizes := make([][2]float64, len(indices))
+		for pos, pIdx := range indices {
+			_, pw, ph := ooxPDFPageMatrixPt(allPages[pIdx])
+			sizes[pos] = [2]float64{pw, ph}
+		}
+		slideW, slideH := ooxSelectMajoritySlideSize(sizes)
+		var sErr error
+		pptxStream, sErr = newOOXPPTXStreamSession(bufferedOut, slideW, slideH, writeOpts)
+		if sErr != nil {
+			flushWarnings()
+			return report, sErr
+		}
+	} else if streamXLSX {
+		var sErr error
+		xlsxStream, sErr = newOOXXLSXStreamSession(bufferedOut, writeOpts)
+		if sErr != nil {
+			flushWarnings()
+			return report, sErr
+		}
+	} else if streamDOCX {
+		var sErr error
+		docxStream, sErr = ooxgo.NewWordStreamWriter(bufferedOut, writeOpts...)
+		if sErr != nil {
+			flushWarnings()
+			return report, sErr
+		}
+		docxSink = newOOXDocxStreamSink(docxStream)
+	}
+	abortStreams := func() {
+		if pptxStream != nil {
+			pptxStream.Abort()
+		}
+		if xlsxStream != nil {
+			xlsxStream.Abort()
+		}
+		if docxStream != nil {
+			docxStream.Abort()
+		}
+	}
+	flushXLSXSamples := func() error {
+		if xlsxFlushedSamples {
+			return nil
+		}
+		xlsxFlushedSamples = true
+		xlsxStream.InitHeaderFooter(streamSampleBuf)
+		for i, sep := range streamSampleBuf {
+			if err := xlsxStream.PushPage(ctx, i+1, sep, nil); err != nil {
+				return err
+			}
+			streamSampleBuf[i] = nil
+		}
+		streamSampleBuf = nil
+		return nil
+	}
+	flushDOCXSamples := func() error {
+		if docxEmitter != nil {
+			return nil
+		}
+		bodySize := ooxInferBodyFontSize(streamSampleBuf)
+		docxEmitter = newOOXDocxEmitter(docxSink, nil, streamSampleBuf, len(indices), bodySize, outlineLevels, bookmarks, options.OOXExport)
+		for i, sep := range streamSampleBuf {
+			if err := docxEmitter.PushPage(ctx, i, sep, true); err != nil {
+				return err
+			}
+			streamSampleBuf[i] = nil
+		}
+		streamSampleBuf = nil
+		return nil
+	}
+	consumePage := func(pos int, ep *ooxExtractedPage, pageFonts []ooxPDFPageEmbedFont) error {
+		mergePageFonts(pageFonts)
+		switch {
+		case streamPPTX:
+			return pptxStream.PushPage(ctx, pos, ep)
+		case streamXLSX:
+			if !xlsxFlushedSamples {
+				streamSampleBuf = append(streamSampleBuf, ep)
+				if len(streamSampleBuf) < streamSampleLimit {
+					return nil
+				}
+				return flushXLSXSamples()
+			}
+			return xlsxStream.PushPage(ctx, pos+1, ep, nil)
+		case streamDOCX:
+			ep.ooxExport = options.OOXExport
+			if docxEmitter == nil {
+				streamSampleBuf = append(streamSampleBuf, ep)
+				if len(streamSampleBuf) < streamSampleLimit {
+					return nil
+				}
+				return flushDOCXSamples()
+			}
+			return docxEmitter.PushPage(ctx, pos, ep, true)
+		default:
+			extracted = append(extracted, ep)
+			return nil
+		}
+	}
 	workers := 1
 	if len(indices) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
 		workers = min(len(indices), conversionWorkers(ctx))
@@ -1839,23 +2111,30 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if workers <= 1 {
 		for pos, pIdx := range indices {
 			if err := ctx.Err(); err != nil {
+				abortStreams()
 				flushWarnings()
 				return report, err
 			}
 			pg := allPages[pIdx]
 			sc, scErr := pr.ExtractPageScene(ctx, pg, sceneOpts)
 			if scErr != nil {
+				abortStreams()
 				flushWarnings()
 				return report, fmt.Errorf("extract PDF page %d scene: %w", pIdx+1, scErr)
 			}
 			ep, pageFonts, eErr := ooxExtractPDFPageSceneCollect(ctx, pr, pg, sc, semTree, cache, options)
 			if eErr != nil {
+				abortStreams()
 				flushWarnings()
 				return report, fmt.Errorf("convert PDF page %d scene: %w", pIdx+1, eErr)
 			}
-			mergePageFonts(pageFonts)
-			extracted = append(extracted, ep)
+			if cErr := consumePage(pos, ep, pageFonts); cErr != nil {
+				abortStreams()
+				flushWarnings()
+				return report, cErr
+			}
 			if err := progress("export", pos+1, len(indices)); err != nil {
+				abortStreams()
 				flushWarnings()
 				return report, err
 			}
@@ -2037,8 +2316,10 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 				pipeErr = res.err
 				break
 			}
-			mergePageFonts(res.fonts)
-			extracted = append(extracted, res.ep)
+			if cErr := consumePage(nextCommit, res.ep, res.fonts); cErr != nil {
+				pipeErr = cErr
+				break
+			}
 			if err := progress("export", nextCommit+1, len(indices)); err != nil {
 				pipeErr = err
 				break
@@ -2052,6 +2333,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 			}
 		}
 		if pipeErr != nil {
+			abortStreams()
 			flushWarnings()
 			if ctx.Err() != nil {
 				return report, ctx.Err()
@@ -2062,17 +2344,56 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	cache.images = nil
 	cache.inflight = nil
 	var writeErr error
-	switch format {
-	case FormatDOCX:
-		outlineLevels, oErr := ooxPDFOutlineLevels(ctx, pr)
-		if oErr != nil {
-			flushWarnings()
-			return report, oErr
+	switch {
+	case streamPPTX:
+		var embedFonts []ooxExportEmbeddedFont
+		if options.OOXExport.EmbedFonts {
+			embedFonts = cache.embedFonts
 		}
-		writeErr = ooxWriteExtractedDOCX(ctx, bufferedOut, extracted, props, outlineLevels, cache.embedFonts, options.OOXExport, writeOpts)
-	case FormatPPTX:
-		writeErr = ooxWriteExtractedPPTX(ctx, bufferedOut, extracted, props, cache.embedFonts, writeOpts)
-	case FormatXLSX:
+		writeErr = pptxStream.Close(ctx, embedFonts)
+	case streamXLSX:
+		if !xlsxFlushedSamples && len(streamSampleBuf) > 0 {
+			writeErr = flushXLSXSamples()
+		}
+		if writeErr == nil {
+			writeErr = xlsxStream.Close(ctx)
+		} else {
+			xlsxStream.Abort()
+		}
+	case streamDOCX:
+		if docxEmitter == nil && len(streamSampleBuf) > 0 {
+			writeErr = flushDOCXSamples()
+		}
+		if writeErr == nil {
+			writeErr = docxSink.Flush()
+		}
+		if writeErr == nil && options.OOXExport.EmbedFonts && len(cache.embedFonts) > 0 {
+			for _, ef := range cache.embedFonts {
+				if err := docxStream.AddEmbeddedFont(ooxgo.WordEmbeddedFont{
+					Family: ef.family,
+					Style:  ef.style,
+					Data:   ef.data,
+					Subset: true,
+				}); err != nil {
+					writeErr = err
+					break
+				}
+			}
+		}
+		if writeErr == nil {
+			writeErr = docxStream.CloseContext(ctx)
+		} else {
+			docxStream.Abort()
+		}
+	case format == FormatDOCX:
+		writeErr = ooxWriteExtractedDOCXWithBookmarks(ctx, bufferedOut, extracted, props, outlineLevels, bookmarks, cache.embedFonts, options.OOXExport, writeOpts)
+	case format == FormatPPTX:
+		var embedFonts []ooxExportEmbeddedFont
+		if options.OOXExport.EmbedFonts {
+			embedFonts = cache.embedFonts
+		}
+		writeErr = ooxWriteExtractedPPTX(ctx, bufferedOut, extracted, props, embedFonts, writeOpts)
+	case format == FormatXLSX:
 		writeErr = ooxWriteExtractedXLSX(ctx, bufferedOut, extracted, nil, props, writeOpts)
 	default:
 		writeErr = fmt.Errorf("unsupported direct Office format %s", format)

@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -127,6 +128,7 @@ type ConvertOptions struct {
 	KeepPassword      bool
 	Pool              *ConversionPool
 	Compression       CompressionOptions
+	OOXImport         OOXImportOptions
 	OOXExport         OOXExportOptions
 	Compatibility     CompatibilityOptions
 	FontMode          FontMode
@@ -404,13 +406,22 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, fmt.Errorf("Office input does not support document index or version selection")
 	}
 	var password []byte
-	if options.Credentials != nil && options.Credentials.Password != nil {
-		password = options.Credentials.Password
-	} else {
+	var decrypter crypto.Decrypter
+	if options.Credentials != nil {
+		if options.Credentials.Password != nil {
+			password = options.Credentials.Password
+		}
+		if options.Credentials.Decrypter != nil {
+			decrypter = options.Credentials.Decrypter
+		}
+	}
+	if password == nil || decrypter == nil {
 		for _, cred := range parsedReaderOpts.credentials {
-			if cred.Password != nil {
+			if password == nil && cred.Password != nil {
 				password = cred.Password
-				break
+			}
+			if decrypter == nil && cred.Decrypter != nil {
+				decrypter = cred.Decrypter
 			}
 		}
 	}
@@ -422,7 +433,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	defer clear(outPassword)
 	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
-	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && !options.KeepPassword && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && options.SkipHiddenSlides)
+	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && !options.KeepPassword && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportOptionsActive(options.OOXImport)))
 	if !skipUnchanged && writer == nil && options.PageOutput == nil {
 		return report, fmt.Errorf("missing output writer")
 	}
@@ -431,9 +442,13 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		if detErr != nil && ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		ooxDoc, openErr := ooxgo.OpenContext(ctx, operationInput, size, ooxgo.WithPassword(password), ooxgo.WithStrict(options.Strict))
+		ooxOpenOpts := []ooxgo.ReaderOption{ooxgo.WithPassword(password), ooxgo.WithStrict(options.Strict)}
+		if decrypter != nil {
+			ooxOpenOpts = append(ooxOpenOpts, ooxgo.WithDecryptionKey(decrypter))
+		}
+		ooxDoc, openErr := ooxgo.OpenContext(ctx, operationInput, size, ooxOpenOpts...)
 		if openErr != nil {
-			return report, wrapOOXOpenError(openErr, len(password) > 0)
+			return report, wrapOOXOpenError(openErr, len(password) > 0 || decrypter != nil)
 		}
 		actual := ooxFormatString(ooxDoc.Format())
 		if actual != "" {
@@ -596,14 +611,19 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			ExtractDocument:   options.ExtractDocument || options.DocumentIndex > 0,
 			Password:          password,
 			PasswordUTF8:      options.PasswordUTF8,
+			Credentials:       options.Credentials,
 			RendererOptions:   slices.Clone(options.RendererOptions),
 			OnProgress:        progress,
 			Strict:            options.Strict,
 			SkipHiddenSlides:  options.SkipHiddenSlides,
 			FallbackRasterDPI: options.FallbackRasterDPI,
 			Compression:       options.Compression,
+			OOXImport:         cloneOOXImportOptions(options.OOXImport),
 			ResolveFile:       options.ResolveFile,
 			ResolveReference:  options.ResolveReference,
+		}
+		if importOpts.Credentials == nil && decrypter != nil {
+			importOpts.Credentials = &Credentials{Password: password, Decrypter: decrypter}
 		}
 		if format == FormatTXT {
 			importOpts.Compression = CompressionOptions{}
@@ -1396,10 +1416,17 @@ func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 	if errors.Is(err, ErrOOXPassword) {
 		var lastErr error
 		for _, cred := range settings.credentials {
-			if len(cred.Password) == 0 {
+			if len(cred.Password) == 0 && cred.Decrypter == nil {
 				continue
 			}
-			ooxReader, openErr := ooxgo.Open(input, input.Size(), ooxgo.WithPassword(cred.Password))
+			var ooxOpts []ooxgo.ReaderOption
+			if len(cred.Password) > 0 {
+				ooxOpts = append(ooxOpts, ooxgo.WithPassword(cred.Password))
+			}
+			if cred.Decrypter != nil {
+				ooxOpts = append(ooxOpts, ooxgo.WithDecryptionKey(cred.Decrypter))
+			}
+			ooxReader, openErr := ooxgo.Open(input, input.Size(), ooxOpts...)
 			if openErr != nil {
 				lastErr = wrapOOXOpenError(openErr, true)
 				continue
@@ -2005,10 +2032,8 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 	opts.OutputPassword = slices.Clone(base.OutputPassword)
 	opts.ReaderOptions = slices.Clone(base.ReaderOptions)
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
-	if base.OOXExport.PreserveVectors != nil {
-		pv := *base.OOXExport.PreserveVectors
-		opts.OOXExport.PreserveVectors = &pv
-	}
+	opts.OOXImport = cloneOOXImportOptions(base.OOXImport)
+	opts.OOXExport = cloneOOXExportOptions(base.OOXExport)
 	if base.Credentials != nil {
 		cred := *base.Credentials
 		cred.Password = slices.Clone(cred.Password)
@@ -2090,12 +2115,34 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		if item.Compression != (CompressionOptions{}) {
 			opts.Compression = item.Compression
 		}
-		if item.OOXExport != (OOXExportOptions{}) {
-			opts.OOXExport = item.OOXExport
-			if item.OOXExport.PreserveVectors != nil {
-				pv := *item.OOXExport.PreserveVectors
-				opts.OOXExport.PreserveVectors = &pv
-			}
+		if item.OOXImport.ExcelFitToWidth != 0 {
+			opts.OOXImport.ExcelFitToWidth = item.OOXImport.ExcelFitToWidth
+		}
+		if item.OOXImport.ExcelAutoLandscape {
+			opts.OOXImport.ExcelAutoLandscape = true
+		}
+		if item.OOXImport.ExcelShowGridLines != nil {
+			v := *item.OOXImport.ExcelShowGridLines
+			opts.OOXImport.ExcelShowGridLines = &v
+		}
+		if len(item.OOXImport.SheetFilter) > 0 {
+			opts.OOXImport.SheetFilter = slices.Clone(item.OOXImport.SheetFilter)
+		}
+		if item.OOXImport.IncludeNotesSlides {
+			opts.OOXImport.IncludeNotesSlides = true
+		}
+		if item.OOXImport.SignatureVerifyOptions != nil {
+			opts.OOXImport.SignatureVerifyOptions = cloneX509VerifyOptions(item.OOXImport.SignatureVerifyOptions)
+		}
+		if item.OOXExport.LayoutMode != OOXLayoutAuto {
+			opts.OOXExport.LayoutMode = item.OOXExport.LayoutMode
+		}
+		if item.OOXExport.EmbedFonts {
+			opts.OOXExport.EmbedFonts = true
+		}
+		if item.OOXExport.PreserveVectors != nil {
+			v := *item.OOXExport.PreserveVectors
+			opts.OOXExport.PreserveVectors = &v
 		}
 		if item.Compatibility != (CompatibilityOptions{}) {
 			opts.Compatibility = item.Compatibility

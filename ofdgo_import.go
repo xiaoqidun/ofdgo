@@ -33,14 +33,14 @@ type Diagnostic struct {
 	Message  string `json:"message"`
 }
 
-// ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩、延后导航与进度回调
+// ImportOptions 配置外部文档导入的源格式、文档范围、解码凭据、运行时预算、渲染后端、严格模式、局部光栅精度、压缩、Office分页、延后导航与进度回调
 // InputFormat为空时自动识别输入格式（pdf、xps、oxps、docx、xlsx或pptx）；DocumentIndex与ExtractDocument用于多文档包的目标文档选择
-// Password与PasswordUTF8用于受保护PDF及Office文档解密；ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
+// Password、PasswordUTF8与Credentials用于受保护PDF及Office文档口令或X.509私钥解密；ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
 // Strict为true时严格遵循标准并禁用非无损回退；为false时执行可恢复兼容并记录诊断警告
 // FallbackRasterDPI指定局部合成或复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // LazyNavigation为true时PDF打开阶段跳过大纲、附件与文档打开动作解析，于EnsureNavigation、Step或Finish时补齐
 // FastPreview为true时PDF渐进转换启用无损PNG快速压缩档、跳过JPEG二次Huffman与照片双遍PNG对比，普通导入与另存保持默认最优编码
-// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片
+// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片；OOXImport配置Excel自适应分页、工作表筛选、PPTX备注页与数字签名证书链校验
 type ImportOptions struct {
 	Runtime           *Runtime
 	InputFormat       string
@@ -48,6 +48,7 @@ type ImportOptions struct {
 	ExtractDocument   bool
 	Password          []byte
 	PasswordUTF8      bool
+	Credentials       *Credentials
 	RendererOptions   []RendererOption
 	OnProgress        func(stage string, completed, total int) error
 	Strict            bool
@@ -56,20 +57,22 @@ type ImportOptions struct {
 	SkipHiddenSlides  bool
 	FallbackRasterDPI float64
 	Compression       CompressionOptions
+	OOXImport         OOXImportOptions
 	ResolveFile       PDFFileResolver
 	ResolveReference  PDFReferenceResolver
 }
 
 // ImportReport 汇总外部文档导入的源格式、文档数、页数、对象数、链接数及诊断警告
 type ImportReport struct {
-	InputFormat  string       `json:"inputFormat,omitempty"`
-	Documents    int          `json:"documents,omitempty"`
-	Pages        int          `json:"pages,omitempty"`
-	TextObjects  int          `json:"textObjects,omitempty"`
-	PathObjects  int          `json:"pathObjects,omitempty"`
-	ImageObjects int          `json:"imageObjects,omitempty"`
-	Links        int          `json:"links,omitempty"`
-	Warnings     []Diagnostic `json:"warnings,omitempty"`
+	InputFormat  string              `json:"inputFormat,omitempty"`
+	Documents    int                 `json:"documents,omitempty"`
+	Pages        int                 `json:"pages,omitempty"`
+	TextObjects  int                 `json:"textObjects,omitempty"`
+	PathObjects  int                 `json:"pathObjects,omitempty"`
+	ImageObjects int                 `json:"imageObjects,omitempty"`
+	Links        int                 `json:"links,omitempty"`
+	Signatures   []ImportedSignature `json:"signatures,omitempty"`
+	Warnings     []Diagnostic        `json:"warnings,omitempty"`
 }
 
 // importSession 定义具体格式渐进导入实现的内部行为

@@ -320,6 +320,29 @@
 						<div id="convertDPIRow" class="form-row" hidden><label for="convertDPI">精度</label><div class="form-select"><select id="convertDPI"><option value="96">96 DPI</option><option value="150">150 DPI</option><option value="300" selected>300 DPI</option><option value="600">600 DPI</option></select><span id="convertDPIValue">300</span></div></div>
 						<div class="form-row"><label for="convertDestination">输出</label><select id="convertDestination"><option value="directory">目录</option><option value="archive">打包</option></select></div>
 					</div>
+					<div class="convert-oox-options">
+						<div id="convertOOXExportRow" class="form-row" hidden>
+							<span>选项</span>
+							<div class="form-options">
+								<label><input id="convertOOXEmbedFonts" type="checkbox"><span>嵌入字体</span></label>
+								<label><input id="convertOOXPreserveVectors" type="checkbox" checked><span>保留矢量</span></label>
+							</div>
+						</div>
+						<div id="convertOOXExcelRow" class="form-row" hidden>
+							<span>表格</span>
+							<div class="form-options">
+								<label><input id="convertOOXExcelFitToWidth" type="checkbox"><span>适应页宽</span></label>
+								<label><input id="convertOOXExcelAutoLandscape" type="checkbox"><span>自动横向</span></label>
+							</div>
+						</div>
+						<div id="convertOOXPPTXRow" class="form-row" hidden>
+							<span>演示</span>
+							<div class="form-options">
+								<label><input id="convertSkipHiddenSlides" type="checkbox"><span>跳过隐藏</span></label>
+								<label><input id="convertOOXIncludeNotesSlides" type="checkbox"><span>包含备注</span></label>
+							</div>
+						</div>
+					</div>
 					<button id="convertClose" class="button" type="button">关闭</button><button id="convertCancel" class="button" type="button" hidden>取消</button><button id="convertStart" class="button" type="submit" disabled>转换</button>
 				</div>
 			</form>
@@ -1275,6 +1298,27 @@
 						<option value="flow">流式</option>
 						<option value="exact">保真</option>
 					</select>
+				</div>
+				<div id="exportOOXOptionsRow" class="form-row" hidden>
+					<span>选项</span>
+					<div class="form-options">
+						<label><input id="exportOOXEmbedFonts" type="checkbox"><span>嵌入字体</span></label>
+						<label><input id="exportOOXPreserveVectors" type="checkbox" checked><span>保留矢量</span></label>
+					</div>
+				</div>
+				<div id="exportOOXExcelRow" class="form-row" hidden>
+					<span>表格</span>
+					<div class="form-options">
+						<label><input id="exportOOXExcelFitToWidth" type="checkbox"><span>适应页宽</span></label>
+						<label><input id="exportOOXExcelAutoLandscape" type="checkbox"><span>自动横向</span></label>
+					</div>
+				</div>
+				<div id="exportOOXPPTXRow" class="form-row" hidden>
+					<span>演示</span>
+					<div class="form-options">
+						<label><input id="exportSkipHiddenSlides" type="checkbox"><span>跳过隐藏</span></label>
+						<label><input id="exportOOXIncludeNotesSlides" type="checkbox"><span>包含备注</span></label>
+					</div>
 				</div>
 				<div class="form-row">
 					<span id="exportScopeLabel">范围</span>

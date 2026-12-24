@@ -242,14 +242,12 @@
 	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
 }
 
-:root[data-window-material] .form-dialog {
+:root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu) {
 	backdrop-filter: blur(16px);
-	--line: color-mix(in srgb, var(--text) 12%, transparent);
 }
 
-:root[data-window-material] :is(.font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu) {
-	backdrop-filter: none;
-	background: var(--popup);
+:root[data-window-material] .form-dialog {
+	--line: color-mix(in srgb, var(--text) 12%, transparent);
 }
 
 :root[data-window-material] .form-dialog:not([open]) {
@@ -257,7 +255,8 @@
 }
 
 :root[data-window-material] :is(.convert-table th, .resource-heading) {
-	background: var(--popup);
+	background: color-mix(in srgb, var(--base) 82%, transparent);
+	backdrop-filter: blur(16px);
 }
 
 :root[data-window-material],
@@ -1703,15 +1702,25 @@ button:not(:disabled):hover {
 	margin: 0 auto;
 }
 
-.convert-options:has(#convertDPIRow[hidden]):has(#convertFontRow[hidden]) {
-	grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.convert-options:has(#convertDPIRow:not([hidden])):has(#convertFontRow:not([hidden])) {
-	grid-template-columns: repeat(5, minmax(0, 1fr));
-}
-
 .convert-options .form-row {
+	gap: 8px;
+	margin-bottom: 0;
+}
+
+.convert-oox-options {
+	grid-column: 1 / -1;
+	grid-row: 2;
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	gap: 12px;
+	width: 100%;
+}
+
+.convert-oox-options:not(:has(.form-row:not([hidden]))) {
+	display: none;
+}
+
+.convert-oox-options .form-row {
 	gap: 8px;
 	margin-bottom: 0;
 }
@@ -1887,6 +1896,10 @@ button:not(:disabled):hover {
 	grid-row: 2;
 }
 
+.convert-dialog .form-actions:has(.convert-oox-options .form-row:not([hidden])) .button {
+	grid-row: 3;
+}
+
 #convertAdd { grid-column: 1; }
 #convertClear { grid-column: 2; }
 #convertClose { grid-column: 4; justify-self: end; }
@@ -1939,6 +1952,7 @@ button:not(:disabled):hover {
 		row-gap: 12px;
 	}
 	.convert-dialog .form-actions > .button { grid-row: 2; width: 100%; }
+	.convert-dialog .form-actions:has(.convert-oox-options .form-row:not([hidden])) > .button { grid-row: 3; }
 	#convertClose { grid-column: 3; }
 	#convertCancel, #convertStart { grid-column: 4; }
 	.convert-options {
@@ -1948,14 +1962,16 @@ button:not(:disabled):hover {
 		width: 100%;
 		margin: 0;
 	}
-	.convert-options:has(#convertDPIRow[hidden]):has(#convertFontRow[hidden]) {
-		grid-template-columns: repeat(2, minmax(0, 1fr));
+	.convert-oox-options {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 8px;
 	}
-	.convert-options:has(#convertDPIRow:not([hidden])):has(#convertFontRow:not([hidden])) {
-		grid-template-columns: repeat(2, minmax(0, 1fr));
+	.convert-oox-options .form-row {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 6px;
+		text-align: left;
 	}
-	.convert-options:has(#convertDPIRow[hidden]):has(#convertFontRow[hidden]) .form-row:last-child,
-	.convert-options:has(#convertDPIRow:not([hidden])):has(#convertFontRow:not([hidden])) .form-row:last-child {
+	.convert-options .form-row[data-span="full"] {
 		grid-column: 1 / -1;
 	}
 	.convert-options .form-row {

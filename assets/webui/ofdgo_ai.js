@@ -2277,6 +2277,7 @@ const AI_TOOLS = [
 				result: {
 					opened: true,
 					name: st.fileName || "",
+					format: st.doc.format || "",
 					title: st.doc.title || "",
 					author: st.doc.author || "",
 					subject: st.doc.subject || "",
@@ -2288,6 +2289,7 @@ const AI_TOOLS = [
 					selectedObjects: ctx.getSelectedObjects(),
 					hasHeaderFooter: Boolean(st.lastHeaderFooterResult?.rules?.length),
 					outlineCount: Array.isArray(st.doc.outlines) ? st.doc.outlines.length : 0,
+					...(Array.isArray(st.doc.importedSignatures) && st.doc.importedSignatures.length ? { importedSignatures: st.doc.importedSignatures } : {}),
 				},
 			};
 		},
@@ -5643,8 +5645,14 @@ const AI_TOOLS = [
 					enum: ["auto", "flow", "exact"],
 					description: "Office导出(docx/xlsx/pptx)版式模式：auto自动、flow流式、exact保真，默认auto",
 				},
-				ooxEmbedFonts: { type: "boolean", description: "Office导出是否尝试嵌入字体" },
-				ooxPreserveVectors: { type: "boolean", description: "Office导出是否保留矢量路径" },
+				ooxEmbedFonts: { type: "boolean", description: "Office导出是否尝试嵌入字体（含子集化）" },
+				ooxPreserveVectors: { type: "boolean", description: "Office导出是否保留矢量路径，默认true" },
+				skipHiddenSlides: { type: "boolean", description: "PPTX源文档导出时是否跳过隐藏幻灯片" },
+				ooxExcelFitToWidth: { type: "integer", description: "XLSX源文档导入适应页宽（0默认，1适应1页宽）" },
+				ooxExcelAutoLandscape: { type: "boolean", description: "XLSX源文档宽表是否自动横向分页" },
+				ooxExcelShowGridLines: { type: "boolean", description: "XLSX源文档是否显式显示或隐藏网格线" },
+				ooxSheetFilter: { type: "array", items: { type: "string" }, description: "XLSX源文档筛选导出的工作表名称列表" },
+				ooxIncludeNotesSlides: { type: "boolean", description: "PPTX源文档是否包含备注页" },
 				pages: { type: "string", description: "可选页码范围如1-3,5，留空为全部页" },
 				dpi: { type: "number", description: "可选图片导出DPI，如150或300" },
 				fallbackRasterDPI: { type: "number", description: "可选复杂图元回退光栅DPI" },
@@ -5680,9 +5688,23 @@ const AI_TOOLS = [
 			const options = { compression };
 			if (isOOX) {
 				options.ooxLayout = ooxLayout;
-				if (typeof args.ooxEmbedFonts === "boolean") options.ooxEmbedFonts = args.ooxEmbedFonts;
-				if (typeof args.ooxPreserveVectors === "boolean") options.ooxPreserveVectors = args.ooxPreserveVectors;
+				options.ooxEmbedFonts = typeof args.ooxEmbedFonts === "boolean" ? args.ooxEmbedFonts : false;
+				options.ooxPreserveVectors = typeof args.ooxPreserveVectors === "boolean" ? args.ooxPreserveVectors : true;
 			}
+			if (typeof args.skipHiddenSlides === "boolean") options.skipHiddenSlides = args.skipHiddenSlides;
+			if (args.ooxExcelFitToWidth !== undefined && args.ooxExcelFitToWidth !== null) {
+				const fit = Number(args.ooxExcelFitToWidth);
+				if (!Number.isInteger(fit) || fit < 0) throw new Error(`无效的Excel适应页宽值：${args.ooxExcelFitToWidth}`);
+				options.ooxExcelFitToWidth = fit;
+			}
+			if (typeof args.ooxExcelAutoLandscape === "boolean") options.ooxExcelAutoLandscape = args.ooxExcelAutoLandscape;
+			if (typeof args.ooxExcelShowGridLines === "boolean") options.ooxExcelShowGridLines = args.ooxExcelShowGridLines;
+			if (Array.isArray(args.ooxSheetFilter)) {
+				options.ooxSheetFilter = args.ooxSheetFilter.map(v => String(v || "").trim()).filter(Boolean);
+			} else if (typeof args.ooxSheetFilter === "string" && args.ooxSheetFilter.trim()) {
+				options.ooxSheetFilter = args.ooxSheetFilter.split(/[,，]/).map(v => v.trim()).filter(Boolean);
+			}
+			if (typeof args.ooxIncludeNotesSlides === "boolean") options.ooxIncludeNotesSlides = args.ooxIncludeNotesSlides;
 			if (Number.isFinite(Number(args.dpi)) && Number(args.dpi) > 0) options.dpi = Number(args.dpi);
 			if (Number.isFinite(Number(args.fallbackRasterDPI)) && Number(args.fallbackRasterDPI) > 0) options.fallbackRasterDPI = Number(args.fallbackRasterDPI);
 			const exported = await ctx.exportDocument(format, indices, options);
@@ -5704,7 +5726,13 @@ const AI_TOOLS = [
 					ok: true,
 					format,
 					compression: compressionPreset,
-					...(isOOX ? { ooxLayout } : {}),
+					...(isOOX ? { ooxLayout, ooxPreserveVectors: options.ooxPreserveVectors, ...(options.ooxEmbedFonts ? { ooxEmbedFonts: true } : {}) } : {}),
+					...(typeof options.skipHiddenSlides === "boolean" ? { skipHiddenSlides: options.skipHiddenSlides } : {}),
+					...(options.ooxExcelFitToWidth !== undefined ? { ooxExcelFitToWidth: options.ooxExcelFitToWidth } : {}),
+					...(typeof options.ooxExcelAutoLandscape === "boolean" ? { ooxExcelAutoLandscape: options.ooxExcelAutoLandscape } : {}),
+					...(typeof options.ooxExcelShowGridLines === "boolean" ? { ooxExcelShowGridLines: options.ooxExcelShowGridLines } : {}),
+					...(Array.isArray(options.ooxSheetFilter) ? { ooxSheetFilter: options.ooxSheetFilter } : {}),
+					...(typeof options.ooxIncludeNotesSlides === "boolean" ? { ooxIncludeNotesSlides: options.ooxIncludeNotesSlides } : {}),
 					...(indices ? { pages: indices.map(i => i + 1) } : {}),
 				},
 			};

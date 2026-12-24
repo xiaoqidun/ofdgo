@@ -49,6 +49,7 @@ import (
 
 	"github.com/xiaoqidun/ofdgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
+	"github.com/xiaoqidun/ooxgo"
 )
 
 // batchFontCacheLimit 限制跨会话共享只读批量字体文件系统的缓存上限
@@ -125,6 +126,12 @@ var svgBufferPool = sync.Pool{
 // typeHasFloatCache 缓存反射类型树是否包含浮点字段，供sanitizeJSONFloats零反射跳过纯整型与字符串结构
 var typeHasFloatCache sync.Map
 
+// pendingImportSigMu与pendingImportSigs暂存已完成导入器的外部数字签名摘要，供会话接管后立即释放
+var (
+	pendingImportSigMu sync.Mutex
+	pendingImportSigs  = make(map[*ofdgo.Importer][]ofdgo.ImportedSignature)
+)
+
 // openOptions 打开OFD文档选项
 type openOptions struct {
 	Fonts             []ofdgo.FontFile
@@ -135,64 +142,67 @@ type openOptions struct {
 
 // session WebUI文档会话
 type session struct {
-	Reader              *ofdgo.Reader
-	Renderer            *ofdgo.Renderer
-	backendRenderers    map[string]*ofdgo.Renderer
-	ctx                 context.Context
-	source              *session
-	input               *ofdgo.Input
-	sourceInput         *ofdgo.Input
-	sourceFormat        string
-	sourceFontNames     []string
-	fontFS              *ofdgo.FontFS
-	sourceFontFS        *ofdgo.FontFS
-	fontGen             uint64
-	backend             string
-	doc                 *ofdgo.Document
-	pageCache           *sharedPageCache
-	pageMetaMu          *sync.RWMutex
-	boxCache            []pageBoxInfo
-	pageCapCache        []uint
-	openActionCache     []int8
-	openTemplatesLoaded bool
-	openTemplates       map[string]bool
-	textCache           *ofdgo.PageTextCache
-	svgFontMu           sync.Mutex
-	svgFonts            map[string][]byte
-	svgFontOrder        []string
-	svgFontBytes        int64
-	fontScan            *ofdgo.FontInfoScanner
-	fontScanMu          *sync.Mutex
-	fontScanStateMu     sync.Mutex
-	fontScanWorker      *session
-	fontScanGen         uint64
-	fontInfos           []ofdgo.FontInfo
-	fontsRead           bool
-	fontAnnotations     bool
-	signatures          []signatureInfo
-	signatureError      error
-	signaturesRead      bool
-	ofdProtected        bool
-	ofdProtectedRead    bool
-	editing             bool
-	editor              *ofdgo.Editor
-	ownedEditor         *ofdgo.Editor
-	editorSyncedMu      sync.Mutex
-	editorSyncedPages   map[int]bool
-	summaryChanges      *ofdgo.EditorChanges
-	detailsUnchanged    bool
-	revision            uint64
-	baseRevision        uint64
-	sourceSyncGen       atomic.Uint64
-	renderEpoch         uint64
-	imageURLPrefix      string
-	knownResource       func(name string) bool
-	readOnlyResources   bool
-	editorObjCache      *editorObjectCache
-	closeMu             sync.Mutex
-	extraRefs           int
-	closePending        bool
-	closed              bool
+	Reader                 *ofdgo.Reader
+	Renderer               *ofdgo.Renderer
+	backendRenderers       map[string]*ofdgo.Renderer
+	ctx                    context.Context
+	source                 *session
+	input                  *ofdgo.Input
+	sourceInput            *ofdgo.Input
+	sourceFormat           string
+	sourceFontNames        []string
+	sourceSkipHiddenSlides bool
+	sourceOOXImport        ofdgo.OOXImportOptions
+	importedSignatures     []ofdgo.ImportedSignature
+	fontFS                 *ofdgo.FontFS
+	sourceFontFS           *ofdgo.FontFS
+	fontGen                uint64
+	backend                string
+	doc                    *ofdgo.Document
+	pageCache              *sharedPageCache
+	pageMetaMu             *sync.RWMutex
+	boxCache               []pageBoxInfo
+	pageCapCache           []uint
+	openActionCache        []int8
+	openTemplatesLoaded    bool
+	openTemplates          map[string]bool
+	textCache              *ofdgo.PageTextCache
+	svgFontMu              sync.Mutex
+	svgFonts               map[string][]byte
+	svgFontOrder           []string
+	svgFontBytes           int64
+	fontScan               *ofdgo.FontInfoScanner
+	fontScanMu             *sync.Mutex
+	fontScanStateMu        sync.Mutex
+	fontScanWorker         *session
+	fontScanGen            uint64
+	fontInfos              []ofdgo.FontInfo
+	fontsRead              bool
+	fontAnnotations        bool
+	signatures             []signatureInfo
+	signatureError         error
+	signaturesRead         bool
+	ofdProtected           bool
+	ofdProtectedRead       bool
+	editing                bool
+	editor                 *ofdgo.Editor
+	ownedEditor            *ofdgo.Editor
+	editorSyncedMu         sync.Mutex
+	editorSyncedPages      map[int]bool
+	summaryChanges         *ofdgo.EditorChanges
+	detailsUnchanged       bool
+	revision               uint64
+	baseRevision           uint64
+	sourceSyncGen          atomic.Uint64
+	renderEpoch            uint64
+	imageURLPrefix         string
+	knownResource          func(name string) bool
+	readOnlyResources      bool
+	editorObjCache         *editorObjectCache
+	closeMu                sync.Mutex
+	extraRefs              int
+	closePending           bool
+	closed                 bool
 }
 
 // editorDrawDigestKey 按图层与对象绘制参数标识定位同一修订版内的参数摘要缓存
@@ -279,37 +289,38 @@ type documentMeta struct {
 // documentInfo 文档信息
 type documentInfo struct {
 	documentMeta
-	DocumentIndex         int                 `json:"documentIndex"`
-	DocumentVersion       string              `json:"documentVersion"`
-	VersionCount          int                 `json:"versionCount"`
-	Documents             []documentEntry     `json:"documents,omitempty"`
-	Encryption            encryptionInfo      `json:"encryption"`
-	Format                string              `json:"format,omitempty"`
-	Version               string              `json:"version"`
-	DocType               string              `json:"docType"`
-	PageCount             int                 `json:"pageCount"`
-	FontCount             int                 `json:"fontCount"`
-	SignatureCount        int                 `json:"signatureCount"`
-	OFDSignatureProtected bool                `json:"ofdSignatureProtected"`
-	SignatureError        string              `json:"signatureError,omitempty"`
-	AttachmentError       string              `json:"attachmentError,omitempty"`
-	Attachments           []attachmentInfo    `json:"attachments,omitempty"`
-	Fonts                 []ofdgo.FontInfo    `json:"fonts"`
-	Signatures            []signatureInfo     `json:"signatures"`
-	Pages                 []pageInfo          `json:"pages"`
-	PageIDs               []string            `json:"pageIds,omitempty"`
-	PageIDRange           *pageIDRange        `json:"pageIdRange,omitempty"`
-	HasOpenAction         bool                `json:"hasOpenAction"`
-	HasInvoiceCandidates  bool                `json:"hasInvoiceCandidates"`
-	HasAnnotations        bool                `json:"hasAnnotations"`
-	DefaultPageSize       *pageSize           `json:"defaultPageSize,omitempty"`
-	PageOverrides         []pageInfo          `json:"pageOverrides,omitempty"`
-	Outlines              []ofdgo.OutlineInfo `json:"outlines,omitempty"`
-	Structures            []ofdgo.Structure   `json:"structures,omitempty"`
-	StructureError        string              `json:"structureError,omitempty"`
-	Permissions           permissionsInfo     `json:"permissions"`
-	VPreferences          *ofdgo.VPreferences `json:"vPreferences,omitempty"`
-	DetailsPending        bool                `json:"detailsPending,omitempty"`
+	DocumentIndex         int                       `json:"documentIndex"`
+	DocumentVersion       string                    `json:"documentVersion"`
+	VersionCount          int                       `json:"versionCount"`
+	Documents             []documentEntry           `json:"documents,omitempty"`
+	Encryption            encryptionInfo            `json:"encryption"`
+	Format                string                    `json:"format,omitempty"`
+	Version               string                    `json:"version"`
+	DocType               string                    `json:"docType"`
+	PageCount             int                       `json:"pageCount"`
+	FontCount             int                       `json:"fontCount"`
+	SignatureCount        int                       `json:"signatureCount"`
+	OFDSignatureProtected bool                      `json:"ofdSignatureProtected"`
+	SignatureError        string                    `json:"signatureError,omitempty"`
+	AttachmentError       string                    `json:"attachmentError,omitempty"`
+	Attachments           []attachmentInfo          `json:"attachments,omitempty"`
+	Fonts                 []ofdgo.FontInfo          `json:"fonts"`
+	Signatures            []signatureInfo           `json:"signatures"`
+	ImportedSignatures    []ofdgo.ImportedSignature `json:"importedSignatures,omitempty"`
+	Pages                 []pageInfo                `json:"pages"`
+	PageIDs               []string                  `json:"pageIds,omitempty"`
+	PageIDRange           *pageIDRange              `json:"pageIdRange,omitempty"`
+	HasOpenAction         bool                      `json:"hasOpenAction"`
+	HasInvoiceCandidates  bool                      `json:"hasInvoiceCandidates"`
+	HasAnnotations        bool                      `json:"hasAnnotations"`
+	DefaultPageSize       *pageSize                 `json:"defaultPageSize,omitempty"`
+	PageOverrides         []pageInfo                `json:"pageOverrides,omitempty"`
+	Outlines              []ofdgo.OutlineInfo       `json:"outlines,omitempty"`
+	Structures            []ofdgo.Structure         `json:"structures,omitempty"`
+	StructureError        string                    `json:"structureError,omitempty"`
+	Permissions           permissionsInfo           `json:"permissions"`
+	VPreferences          *ofdgo.VPreferences       `json:"vPreferences,omitempty"`
+	DetailsPending        bool                      `json:"detailsPending,omitempty"`
 }
 
 // permissionsInfo 文档权限声明及是否显式存在Permissions节点
@@ -345,18 +356,19 @@ type documentEntry struct {
 
 // documentDetails 不含页面数组的文档补充信息
 type documentDetails struct {
-	Structures            []ofdgo.Structure   `json:"structures,omitempty"`
-	StructureError        string              `json:"structureError,omitempty"`
-	Permissions           permissionsInfo     `json:"permissions"`
-	VPreferences          *ofdgo.VPreferences `json:"vPreferences,omitempty"`
-	FontCount             int                 `json:"fontCount"`
-	SignatureCount        int                 `json:"signatureCount"`
-	OFDSignatureProtected bool                `json:"ofdSignatureProtected"`
-	SignatureError        string              `json:"signatureError,omitempty"`
-	AttachmentError       string              `json:"attachmentError,omitempty"`
-	Attachments           []attachmentInfo    `json:"attachments,omitempty"`
-	Fonts                 []ofdgo.FontInfo    `json:"fonts"`
-	Signatures            []signatureInfo     `json:"signatures"`
+	Structures            []ofdgo.Structure         `json:"structures,omitempty"`
+	StructureError        string                    `json:"structureError,omitempty"`
+	Permissions           permissionsInfo           `json:"permissions"`
+	VPreferences          *ofdgo.VPreferences       `json:"vPreferences,omitempty"`
+	FontCount             int                       `json:"fontCount"`
+	SignatureCount        int                       `json:"signatureCount"`
+	OFDSignatureProtected bool                      `json:"ofdSignatureProtected"`
+	SignatureError        string                    `json:"signatureError,omitempty"`
+	AttachmentError       string                    `json:"attachmentError,omitempty"`
+	Attachments           []attachmentInfo          `json:"attachments,omitempty"`
+	Fonts                 []ofdgo.FontInfo          `json:"fonts"`
+	Signatures            []signatureInfo           `json:"signatures"`
+	ImportedSignatures    []ofdgo.ImportedSignature `json:"importedSignatures,omitempty"`
 }
 
 // attachmentInfo 附件信息，Size单位为KB
@@ -635,17 +647,22 @@ type pageTextRun struct {
 
 // exportOptions 保存单次导出解析出的扩展编码参数与输出口令配置
 type exportOptions struct {
-	jpegQuality       int
-	minQuality        int
-	maxSide           int
-	maxBytes          int
-	allowJpegFallback bool
-	fallbackRasterDPI float64
-	ooxExport         ofdgo.OOXExportOptions
-	hasOOXExport      bool
-	outputPassword    []byte
-	sourcePassword    []byte
-	keepPassword      bool
+	jpegQuality         int
+	minQuality          int
+	maxSide             int
+	maxBytes            int
+	allowJpegFallback   bool
+	fallbackRasterDPI   float64
+	skipHiddenSlides    bool
+	hasSkipHiddenSlides bool
+	ooxImport           ofdgo.OOXImportOptions
+	hasOOXImport        bool
+	ooxExport           ofdgo.OOXExportOptions
+	hasOOXExport        bool
+	outputPassword      []byte
+	sourcePassword      []byte
+	sourceDecrypter     crypto.Decrypter
+	keepPassword        bool
 }
 
 // zipPageTextSplitter 流式拆分RenderToZIPContext产出的多页TXT条目，复用单解压器与单输出缓冲避免整包常驻内存
@@ -914,7 +931,9 @@ type businessEngine struct {
 	source            *pendingSource
 	sourceFont        platformValue
 	sourceWarnings    []byte
+	sourceSignatures  []ofdgo.ImportedSignature
 	sourcePassword    []byte
+	sourceDecrypter   crypto.Decrypter
 	saveMu            sync.Mutex
 	saveSnapshot      *ofdgo.Editor
 	printDocument     *ofdgo.PrintDocument
@@ -1450,6 +1469,42 @@ func sanitizeStructInPlace(dst reflect.Value, seen map[uintptr]bool) bool {
 	return changed
 }
 
+// storePendingImportSignatures 暂存外部导入报告中的数字签名摘要
+// 入参: importer 已完成的渐进导入器, sigs 导入签名摘要切片
+func storePendingImportSignatures(importer *ofdgo.Importer, sigs []ofdgo.ImportedSignature) {
+	if importer == nil || len(sigs) == 0 {
+		return
+	}
+	pendingImportSigMu.Lock()
+	pendingImportSigs[importer] = slices.Clone(sigs)
+	pendingImportSigMu.Unlock()
+}
+
+// takePendingImportSignatures 取出并删除外部导入器暂存的数字签名摘要
+// 入参: importer 渐进导入器
+// 返回: []ofdgo.ImportedSignature 导入签名摘要切片
+func takePendingImportSignatures(importer *ofdgo.Importer) []ofdgo.ImportedSignature {
+	if importer == nil {
+		return nil
+	}
+	pendingImportSigMu.Lock()
+	sigs := pendingImportSigs[importer]
+	delete(pendingImportSigs, importer)
+	pendingImportSigMu.Unlock()
+	return sigs
+}
+
+// deletePendingImportSignatures 清理外部导入器未消费的暂存签名摘要
+// 入参: importer 渐进导入器
+func deletePendingImportSignatures(importer *ofdgo.Importer) {
+	if importer == nil {
+		return
+	}
+	pendingImportSigMu.Lock()
+	delete(pendingImportSigs, importer)
+	pendingImportSigMu.Unlock()
+}
+
 // finishPendingImport 完成外部文档全部页面转换并序列化警告信息
 // 入参: ctx 操作Context, importer 渐进导入器
 // 返回: *ofdgo.Editor 完整编辑器, []byte 警告JSON, error 转换错误
@@ -1462,6 +1517,9 @@ func finishPendingImport(ctx context.Context, importer *ofdgo.Importer) (*ofdgo.
 	if err != nil {
 		_ = editor.Close()
 		return nil, nil, err
+	}
+	if len(report.Signatures) > 0 {
+		storePendingImportSignatures(importer, report.Signatures)
 	}
 	return editor, warnings, nil
 }
@@ -2784,13 +2842,12 @@ func ooxLayoutModeFromJS(value platformValue) (ofdgo.OOXLayoutMode, error) {
 	}
 }
 
-// ooxExportFromJS 从扁平选项或ooxExport对象中解析Office导出选项
-// 入参: value 平台参数对象
-// 返回: ofdgo.OOXExportOptions Office导出选项, bool 是否包含显式配置, error 参数错误
-func ooxExportFromJS(value platformValue) (ofdgo.OOXExportOptions, bool, error) {
-	var opts ofdgo.OOXExportOptions
-	if isNilValue(value) || value.Type() != platformTypeObject {
-		return opts, false, nil
+// applyOOXExportFromJS 从扁平选项或ooxExport对象中解析Office导出选项并增量覆写目标配置
+// 入参: dst 目标Office导出选项指针, value 平台参数对象
+// 返回: bool 是否包含显式配置, error 参数错误
+func applyOOXExportFromJS(dst *ofdgo.OOXExportOptions, value platformValue) (bool, error) {
+	if dst == nil || isNilValue(value) || value.Type() != platformTypeObject {
+		return false, nil
 	}
 	has := false
 	parseObj := func(obj platformValue) error {
@@ -2799,7 +2856,7 @@ func ooxExportFromJS(value platformValue) (ofdgo.OOXExportOptions, bool, error) 
 			if err != nil {
 				return err
 			}
-			opts.LayoutMode = mode
+			dst.LayoutMode = mode
 			has = true
 		}
 		if v := obj.Get("ooxLayout"); !isNilValue(v) {
@@ -2807,14 +2864,21 @@ func ooxExportFromJS(value platformValue) (ofdgo.OOXExportOptions, bool, error) 
 			if err != nil {
 				return err
 			}
-			opts.LayoutMode = mode
+			dst.LayoutMode = mode
 			has = true
 		}
 		if v := obj.Get("embedFonts"); !isNilValue(v) {
 			if v.Type() != platformTypeBoolean {
 				return fmt.Errorf("invalid ooxEmbedFonts option")
 			}
-			opts.EmbedFonts = v.Bool()
+			dst.EmbedFonts = v.Bool()
+			has = true
+		}
+		if v := obj.Get("ooxEmbedFonts"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxEmbedFonts option")
+			}
+			dst.EmbedFonts = v.Bool()
 			has = true
 		}
 		if v := obj.Get("preserveVectors"); !isNilValue(v) {
@@ -2822,38 +2886,471 @@ func ooxExportFromJS(value platformValue) (ofdgo.OOXExportOptions, bool, error) 
 				return fmt.Errorf("invalid ooxPreserveVectors option")
 			}
 			b := v.Bool()
-			opts.PreserveVectors = &b
+			dst.PreserveVectors = &b
+			has = true
+		}
+		if v := obj.Get("ooxPreserveVectors"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxPreserveVectors option")
+			}
+			b := v.Bool()
+			dst.PreserveVectors = &b
 			has = true
 		}
 		return nil
 	}
 	if nested := value.Get("ooxExport"); !isNilValue(nested) {
 		if nested.Type() != platformTypeObject {
-			return opts, false, fmt.Errorf("invalid ooxExport option")
+			return false, fmt.Errorf("invalid ooxExport option")
 		}
 		if err := parseObj(nested); err != nil {
-			return opts, false, err
+			return false, err
 		}
 	}
 	if err := parseObj(value); err != nil {
-		return opts, false, err
+		return false, err
 	}
-	if v := value.Get("ooxEmbedFonts"); !isNilValue(v) {
-		if v.Type() != platformTypeBoolean {
-			return opts, false, fmt.Errorf("invalid ooxEmbedFonts option")
-		}
-		opts.EmbedFonts = v.Bool()
-		has = true
+	return has, nil
+}
+
+// ooxExportFromJS 从扁平选项或ooxExport对象中解析Office导出选项
+// 入参: value 平台参数对象
+// 返回: ofdgo.OOXExportOptions Office导出选项, bool 是否包含显式配置, error 参数错误
+func ooxExportFromJS(value platformValue) (ofdgo.OOXExportOptions, bool, error) {
+	var opts ofdgo.OOXExportOptions
+	has, err := applyOOXExportFromJS(&opts, value)
+	if err != nil {
+		return ofdgo.OOXExportOptions{}, false, err
 	}
-	if v := value.Get("ooxPreserveVectors"); !isNilValue(v) {
-		if v.Type() != platformTypeBoolean {
-			return opts, false, fmt.Errorf("invalid ooxPreserveVectors option")
-		}
-		b := v.Bool()
-		opts.PreserveVectors = &b
-		has = true
+	if has && opts.PreserveVectors == nil {
+		v := true
+		opts.PreserveVectors = &v
 	}
 	return opts, has, nil
+}
+
+// cloneWebUIOOXExportOptions 深拷贝Office导出选项以隔离PreserveVectors指针
+// 入参: options 源Office导出选项
+// 返回: ofdgo.OOXExportOptions 独立副本
+func cloneWebUIOOXExportOptions(options ofdgo.OOXExportOptions) ofdgo.OOXExportOptions {
+	if options.PreserveVectors != nil {
+		v := *options.PreserveVectors
+		options.PreserveVectors = &v
+	}
+	return options
+}
+
+// cloneWebUIOOXImportOptions 深拷贝Office导入选项以隔离指针与工作表切片
+// 入参: options 源Office导入选项
+// 返回: ofdgo.OOXImportOptions 独立副本
+func cloneWebUIOOXImportOptions(options ofdgo.OOXImportOptions) ofdgo.OOXImportOptions {
+	if options.ExcelShowGridLines != nil {
+		v := *options.ExcelShowGridLines
+		options.ExcelShowGridLines = &v
+	}
+	if len(options.SheetFilter) > 0 {
+		options.SheetFilter = slices.Clone(options.SheetFilter)
+	}
+	return options
+}
+
+// parseSkipHiddenSlidesFromJS 解析并校验skipHiddenSlides布尔选项
+// 入参: value 平台参数对象
+// 返回: bool 是否跳过隐藏幻灯片, bool 是否显式提供, error 参数错误
+func parseSkipHiddenSlidesFromJS(value platformValue) (bool, bool, error) {
+	if isNilValue(value) || value.Type() != platformTypeObject {
+		return false, false, nil
+	}
+	v := value.Get("skipHiddenSlides")
+	if isNilValue(v) {
+		return false, false, nil
+	}
+	if v.Type() != platformTypeBoolean {
+		return false, false, fmt.Errorf("invalid skipHiddenSlides option")
+	}
+	return v.Bool(), true, nil
+}
+
+// parseSheetFilterFromJS 解析逗号分隔字符串或字符串数组形式的Excel工作表筛选列表
+// 入参: value 平台参数值
+// 返回: []string 规范化的工作表名称切片, error 参数错误
+func parseSheetFilterFromJS(value platformValue) ([]string, error) {
+	if value.Type() == platformTypeString {
+		raw := strings.ReplaceAll(value.String(), "，", ",")
+		parts := strings.Split(raw, ",")
+		var out []string
+		for _, part := range parts {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out, nil
+	}
+	if isArrayValue(value) {
+		n := value.Length()
+		var out []string
+		for i := range n {
+			item := value.Index(i)
+			if item.Type() != platformTypeString {
+				return nil, fmt.Errorf("invalid ooxSheetFilter option")
+			}
+			if trimmed := strings.TrimSpace(item.String()); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("invalid ooxSheetFilter option")
+}
+
+// applyOOXImportFromJS 从扁平选项或ooxImport对象中解析Office导入选项并增量覆写目标配置
+// 入参: dst 目标Office导入选项指针, value 平台参数对象
+// 返回: bool 是否包含显式配置, error 参数错误
+func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (bool, error) {
+	if dst == nil || isNilValue(value) || value.Type() != platformTypeObject {
+		return false, nil
+	}
+	has := false
+	parseFit := func(v platformValue) error {
+		if v.Type() != platformTypeNumber {
+			return fmt.Errorf("invalid ooxExcelFitToWidth option")
+		}
+		f := v.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > float64(math.MaxInt32) {
+			return fmt.Errorf("invalid ooxExcelFitToWidth %v", f)
+		}
+		dst.ExcelFitToWidth = int(f)
+		has = true
+		return nil
+	}
+	parseObj := func(obj platformValue, allowShort bool) error {
+		if allowShort {
+			if v := obj.Get("excelFitToWidth"); !isNilValue(v) {
+				if err := parseFit(v); err != nil {
+					return err
+				}
+			}
+			if v := obj.Get("excelAutoLandscape"); !isNilValue(v) {
+				if v.Type() != platformTypeBoolean {
+					return fmt.Errorf("invalid ooxExcelAutoLandscape option")
+				}
+				dst.ExcelAutoLandscape = v.Bool()
+				has = true
+			}
+			if v := obj.Get("excelShowGridLines"); !isNilValue(v) {
+				if v.Type() != platformTypeBoolean {
+					return fmt.Errorf("invalid ooxExcelShowGridLines option")
+				}
+				b := v.Bool()
+				dst.ExcelShowGridLines = &b
+				has = true
+			}
+			if v := obj.Get("sheetFilter"); !isNilValue(v) {
+				sheets, err := parseSheetFilterFromJS(v)
+				if err != nil {
+					return err
+				}
+				dst.SheetFilter = sheets
+				has = true
+			}
+			if v := obj.Get("includeNotesSlides"); !isNilValue(v) {
+				if v.Type() != platformTypeBoolean {
+					return fmt.Errorf("invalid ooxIncludeNotesSlides option")
+				}
+				dst.IncludeNotesSlides = v.Bool()
+				has = true
+			}
+		}
+		if v := obj.Get("ooxExcelFitToWidth"); !isNilValue(v) {
+			if err := parseFit(v); err != nil {
+				return err
+			}
+		}
+		if v := obj.Get("ooxExcelAutoLandscape"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxExcelAutoLandscape option")
+			}
+			dst.ExcelAutoLandscape = v.Bool()
+			has = true
+		}
+		if v := obj.Get("ooxExcelShowGridLines"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxExcelShowGridLines option")
+			}
+			b := v.Bool()
+			dst.ExcelShowGridLines = &b
+			has = true
+		}
+		if v := obj.Get("ooxSheetFilter"); !isNilValue(v) {
+			sheets, err := parseSheetFilterFromJS(v)
+			if err != nil {
+				return err
+			}
+			dst.SheetFilter = sheets
+			has = true
+		}
+		if v := obj.Get("ooxIncludeNotesSlides"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxIncludeNotesSlides option")
+			}
+			dst.IncludeNotesSlides = v.Bool()
+			has = true
+		}
+		return nil
+	}
+	if nested := value.Get("ooxImport"); !isNilValue(nested) {
+		if nested.Type() != platformTypeObject {
+			return false, fmt.Errorf("invalid ooxImport option")
+		}
+		if err := parseObj(nested, true); err != nil {
+			return false, err
+		}
+	}
+	if err := parseObj(value, false); err != nil {
+		return false, err
+	}
+	return has, nil
+}
+
+// ooxImportFromJS 从扁平选项或ooxImport对象中解析Office导入选项
+// 入参: value 平台参数对象
+// 返回: ofdgo.OOXImportOptions Office导入选项, bool 是否包含显式配置, error 参数错误
+func ooxImportFromJS(value platformValue) (ofdgo.OOXImportOptions, bool, error) {
+	var opts ofdgo.OOXImportOptions
+	has, err := applyOOXImportFromJS(&opts, value)
+	if err != nil {
+		return ofdgo.OOXImportOptions{}, false, err
+	}
+	return opts, has, nil
+}
+
+// hasOOXOpenOption 判断参数对象是否包含Office打开或导入选项键
+// 入参: value 平台参数对象
+// 返回: bool 是否含相关选项键
+func hasOOXOpenOption(value platformValue) bool {
+	if isNilValue(value) || value.Type() != platformTypeObject {
+		return false
+	}
+	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxSheetFilter", "ooxIncludeNotesSlides", "skipHiddenSlides", "fallbackRasterDPI"} {
+		if !isNilValue(value.Get(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasCompatibilityOption 判断参数对象是否显式包含非标准兼容性配置键
+// 入参: value 平台参数对象
+// 返回: bool 是否含兼容性配置键
+func hasCompatibilityOption(value platformValue) bool {
+	if isNilValue(value) || value.Type() != platformTypeObject {
+		return false
+	}
+	for _, key := range []string{"ignorePathCase", "relaxImageMask", "transparentStampBackground", "stampOpacity"} {
+		if !isNilValue(value.Get(key)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ooxMayContainDigitalSignatures 快速探测Office输入是否可能包含XML-DSig数字签名或为加密包
+// 入参: input 文档随机读取输入
+// 返回: bool 是否需要进一步解析数字签名
+func ooxMayContainDigitalSignatures(input *ofdgo.Input) bool {
+	if input == nil || input.Size() <= 0 {
+		return false
+	}
+	zr, err := zip.NewReader(input, input.Size())
+	if err != nil {
+		return true
+	}
+	readLimit := func(f *zip.File, limit int64) string {
+		rc, openErr := f.Open()
+		if openErr != nil {
+			return ""
+		}
+		defer rc.Close()
+		raw, _ := io.ReadAll(io.LimitReader(rc, limit))
+		return strings.ToLower(string(raw))
+	}
+	for _, f := range zr.File {
+		norm := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
+		if strings.HasPrefix(norm, "_xmlsignatures/") {
+			return true
+		}
+		if norm == "_rels/.rels" && strings.Contains(readLimit(f, 1<<20), "digital-signature/origin") {
+			return true
+		}
+		if norm == "[content_types].xml" && strings.Contains(readLimit(f, 4<<20), "digital-signature-xmlsignature") {
+			return true
+		}
+	}
+	return false
+}
+
+// extractOOXImportedSignatures 在外部Office文档首阶段打开时提取并校验XML-DSig数字签名摘要
+// 入参: ctx 取消Context, input 源文档输入, password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式
+// 返回: []ofdgo.ImportedSignature 导入签名摘要切片
+func extractOOXImportedSignatures(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, strict bool) []ofdgo.ImportedSignature {
+	if input == nil || input.Size() <= 0 || !ooxMayContainDigitalSignatures(input) {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openOpts := []ooxgo.ReaderOption{ooxgo.WithStrict(strict)}
+	if len(password) > 0 {
+		openOpts = append(openOpts, ooxgo.WithPassword(password))
+	}
+	if decrypter != nil {
+		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
+	}
+	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), openOpts...)
+	if err != nil {
+		return nil
+	}
+	defer ooxReader.Close()
+	sigs, err := ooxReader.DigitalSignatures()
+	if err != nil || len(sigs) == 0 {
+		return nil
+	}
+	out := make([]ofdgo.ImportedSignature, 0, len(sigs))
+	for _, ds := range sigs {
+		signer := strings.TrimSpace(ds.Signer)
+		if signer == "" {
+			signer = strings.TrimSpace(ds.Subject)
+		}
+		out = append(out, ofdgo.ImportedSignature{
+			PartPath:        ds.PartPath,
+			Valid:           ds.Valid,
+			Signer:          signer,
+			SignTime:        ds.SignedAt,
+			CertChainValid:  ds.CertChainValid,
+			CertVerifyError: ds.CertVerifyError,
+			TimestampValid:  ds.TimestampValid,
+			TimestampTime:   ds.TimestampTime,
+			Comments:        ds.SignatureComments,
+			Purpose:         ds.SignaturePurpose,
+			Error:           ds.Error,
+		})
+	}
+	return out
+}
+
+// isAllPagesSelection 判断零基页码切片是否恰好按序覆盖旧视图全部页面
+// 入参: indices 零基页码切片, total 旧视图总页数
+// 返回: bool 是否为全页选择
+func isAllPagesSelection(indices []int, total int) bool {
+	if total <= 0 || len(indices) != total {
+		return false
+	}
+	for i, idx := range indices {
+		if idx != i {
+			return false
+		}
+	}
+	return true
+}
+
+// pptxSlideHasNotes 判断幻灯片是否包含非空演讲者备注正文或备注页元素
+// 入参: sl 目标幻灯片指针
+// 返回: bool 是否包含有效备注
+func pptxSlideHasNotes(sl *ooxgo.Slide) bool {
+	if sl == nil {
+		return false
+	}
+	if strings.TrimSpace(sl.Notes) != "" {
+		return true
+	}
+	var sb strings.Builder
+	for _, p := range sl.NotesParagraphs {
+		for _, r := range p.Runs {
+			sb.WriteString(r.Text)
+		}
+		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+			sb.WriteByte('\n')
+		}
+	}
+	if strings.TrimSpace(sb.String()) != "" {
+		return true
+	}
+	return len(sl.NotesElements) > 0
+}
+
+// remapPPTXPageIndices 按PPTX原始幻灯片与备注页结构将旧视图零基索引安全重映射到新导入选项对应的页码
+// 入参: ctx 取消Context, input 源文档输入, password 解密口令, decrypter 证书解密器, oldSkipHidden 旧跳过隐藏标记, oldIncludeNotes 旧含备注标记, newSkipHidden 新跳过隐藏标记, newIncludeNotes 新含备注标记, oldTotal 旧总页数, newTotal 新总页数, indices 旧视图零基索引, singlePage 是否单页导出
+// 返回: []int 新视图有效零基页码列表, error 越界或空页错误
+func remapPPTXPageIndices(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, oldSkipHidden, oldIncludeNotes, newSkipHidden, newIncludeNotes bool, oldTotal, newTotal int, indices []int, singlePage bool) ([]int, error) {
+	validateBounds := func(list []int) ([]int, error) {
+		for _, idx := range list {
+			if idx < 0 || idx >= newTotal {
+				return nil, fmt.Errorf("page index %d out of range after applying Office import options (total %d)", idx+1, newTotal)
+			}
+		}
+		return slices.Clone(list), nil
+	}
+	openOpts := []ooxgo.ReaderOption{}
+	if len(password) > 0 {
+		openOpts = append(openOpts, ooxgo.WithPassword(password))
+	}
+	if decrypter != nil {
+		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
+	}
+	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), openOpts...)
+	if err != nil {
+		return validateBounds(indices)
+	}
+	defer ooxReader.Close()
+	pres, err := ooxReader.PresentationContext(ctx)
+	if err != nil || pres == nil {
+		return validateBounds(indices)
+	}
+	type slideEntry struct {
+		slideIdx int
+		isNotes  bool
+	}
+	buildEntries := func(skipHidden, includeNotes bool) []slideEntry {
+		entries := make([]slideEntry, 0, len(pres.Slides))
+		for slIdx, sl := range pres.Slides {
+			if skipHidden && sl != nil && sl.Hidden {
+				continue
+			}
+			entries = append(entries, slideEntry{slideIdx: slIdx, isNotes: false})
+			if includeNotes && pptxSlideHasNotes(sl) {
+				entries = append(entries, slideEntry{slideIdx: slIdx, isNotes: true})
+			}
+		}
+		return entries
+	}
+	oldEntries := buildEntries(oldSkipHidden, oldIncludeNotes)
+	newEntries := buildEntries(newSkipHidden, newIncludeNotes)
+	if len(oldEntries) != oldTotal || len(newEntries) != newTotal {
+		return validateBounds(indices)
+	}
+	newIndexByEntry := make(map[slideEntry]int, len(newEntries))
+	for i, ent := range newEntries {
+		newIndexByEntry[ent] = i
+	}
+	out := make([]int, 0, len(indices))
+	for _, oldIdx := range indices {
+		if oldIdx < 0 || oldIdx >= len(oldEntries) {
+			return nil, fmt.Errorf("page index %d out of range", oldIdx+1)
+		}
+		ent := oldEntries[oldIdx]
+		if newIdx, ok := newIndexByEntry[ent]; ok {
+			out = append(out, newIdx)
+			if !singlePage && !oldIncludeNotes && newIncludeNotes && !ent.isNotes {
+				if notesIdx, hasNotes := newIndexByEntry[slideEntry{slideIdx: ent.slideIdx, isNotes: true}]; hasNotes {
+					out = append(out, notesIdx)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("selected pages are excluded by PPTX import options")
+	}
+	return validateBounds(out)
 }
 
 // graphicObjectID 提取图形对象标识，载荷为空时返回false
@@ -4524,10 +5021,15 @@ func (s *session) document(index int) (*session, error) {
 		next.editing = true
 	}
 	next.editor = s.editor
+	if len(s.importedSignatures) > 0 {
+		next.importedSignatures = slices.Clone(s.importedSignatures)
+	}
 	if s.editor == nil {
 		next.sourceInput = s.sourceInput
 		next.sourceFormat = s.sourceFormat
 		next.sourceFontNames = s.sourceFontNames
+		next.sourceSkipHiddenSlides = s.sourceSkipHiddenSlides
+		next.sourceOOXImport = cloneWebUIOOXImportOptions(s.sourceOOXImport)
 	}
 	return next, nil
 }
@@ -4579,6 +5081,9 @@ func (s *session) documentVersion(id string) (*session, error) {
 	next.sourceFontFS = s.sourceFontFS
 	if sources := next.fontSources(); len(sources) > 0 {
 		next.Renderer.SetFontFS(sources...)
+	}
+	if len(s.importedSignatures) > 0 {
+		next.importedSignatures = slices.Clone(s.importedSignatures)
 	}
 	return next, nil
 }
@@ -4896,6 +5401,12 @@ func (s *session) exportPageWithMeta(index int, value string, dpi float64, opts 
 	if isOOXFormat(format.Value) {
 		return format, nil, s.exportOOX(format.Value, opts, runtime, writer, index)
 	}
+	if err := s.validateOOXImportForExport(opts); err != nil {
+		return ofdgo.OutputFormat{}, nil, err
+	}
+	if s.canConvertOOXSource() && s.ooxImportOptionsChanged(opts) {
+		return s.exportOOXSource(format, dpi, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, true, index)
+	}
 	page, err := s.pageContent(index)
 	if err != nil {
 		return ofdgo.OutputFormat{}, nil, err
@@ -4980,13 +5491,27 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 		return ofdgo.OutputFormat{}, fmt.Errorf("ofd document is not opened")
 	}
 	if format.Value == "txt" {
+		if err := s.validateOOXImportForExport(opts); err != nil {
+			return ofdgo.OutputFormat{}, err
+		}
+		if s.canConvertOOXSource() && s.ooxImportOptionsChanged(opts) {
+			outFmt, _, err := s.exportOOXSource(format, 0, opts, ofdgo.OOXExportOptions{}, ofdgo.CompressionOptions{}, runtime, writer, false, indices...)
+			return outFmt, err
+		}
 		return format, s.Renderer.RenderToMultiPageTextContext(s.outputContext(), writer, indices...)
 	}
 	if format.Value == "xps" || format.Value == "oxps" {
-		return format, s.exportXPS(format.Value, runtime, writer, indices...)
+		return format, s.exportXPS(format.Value, opts, runtime, writer, indices...)
 	}
 	if isOOXFormat(format.Value) {
 		return format, s.exportOOX(format.Value, opts, runtime, writer, indices...)
+	}
+	if err := s.validateOOXImportForExport(opts); err != nil {
+		return ofdgo.OutputFormat{}, err
+	}
+	if s.canConvertOOXSource() && s.ooxImportOptionsChanged(opts) {
+		outFmt, _, err := s.exportOOXSource(format, dpi, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, false, indices...)
+		return outFmt, err
 	}
 	renderer := s.Renderer
 	if dpi > 0 && (format.Value == "png" || format.Value == "jpg") && dpi != renderer.DPI() {
@@ -5011,6 +5536,375 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	return ofdgo.OutputFormat{Value: "zip", Label: "ZIP", Extension: "zip", MIME: "application/zip"}, err
 }
 
+// resolveExportOOXSourceOptions 合并会话打开时与单次导出显式传入的Office源导入选项
+// 入参: opts 扩展导出选项
+// 返回: bool 是否跳过隐藏幻灯片, ofdgo.OOXImportOptions 合并后的Office导入选项
+func (s *session) resolveExportOOXSourceOptions(opts exportOptions) (bool, ofdgo.OOXImportOptions) {
+	skipHidden := s.sourceSkipHiddenSlides
+	if opts.hasSkipHiddenSlides {
+		skipHidden = opts.skipHiddenSlides
+	}
+	if opts.hasOOXImport {
+		return skipHidden, cloneWebUIOOXImportOptions(opts.ooxImport)
+	}
+	return skipHidden, cloneWebUIOOXImportOptions(s.sourceOOXImport)
+}
+
+// canConvertOOXSource 判断当前会话是否持有未编辑的原始Office输入源可用于重导
+// 返回: bool 是否支持Office源直连重导
+func (s *session) canConvertOOXSource() bool {
+	return s != nil && s.sourceInput != nil && isOOXFormat(s.sourceFormat) && s.editor == nil && !s.editing
+}
+
+// ooxImportOptionsChanged 判断单次导出请求的Office导入选项是否与当前已加载会话不一致
+// 入参: opts 扩展导出选项
+// 返回: bool 是否存在需重导生效的导入选项变化
+func (s *session) ooxImportOptionsChanged(opts exportOptions) bool {
+	if s == nil || !isOOXFormat(s.sourceFormat) {
+		return false
+	}
+	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
+	switch s.sourceFormat {
+	case ofdgo.FormatPPTX:
+		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
+	case ofdgo.FormatXLSX:
+		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape {
+			return true
+		}
+		if (ooxImport.ExcelShowGridLines == nil) != (s.sourceOOXImport.ExcelShowGridLines == nil) {
+			return true
+		}
+		if ooxImport.ExcelShowGridLines != nil && *ooxImport.ExcelShowGridLines != *s.sourceOOXImport.ExcelShowGridLines {
+			return true
+		}
+		return !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
+	default:
+		return false
+	}
+}
+
+// ooxImportMayRepaginate 判断单次导出请求的Office导入选项变化是否可能改变重排后的总页数或页序
+// 入参: opts 扩展导出选项
+// 返回: bool 是否可能重排分页
+func (s *session) ooxImportMayRepaginate(opts exportOptions) bool {
+	if s == nil || !isOOXFormat(s.sourceFormat) {
+		return false
+	}
+	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
+	switch s.sourceFormat {
+	case ofdgo.FormatPPTX:
+		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
+	case ofdgo.FormatXLSX:
+		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
+	default:
+		return false
+	}
+}
+
+// validateOOXImportForExport 校验需要重导的Office导入选项在当前会话状态下是否可执行，杜绝静默忽略
+// 入参: opts 扩展导出选项
+// 返回: error 无法应用导入选项时的明确错误
+func (s *session) validateOOXImportForExport(opts exportOptions) error {
+	if s == nil {
+		return fmt.Errorf("ofd document is not opened")
+	}
+	if (s.editing || s.editor != nil) && (opts.hasSkipHiddenSlides || opts.hasOOXImport) {
+		return fmt.Errorf("cannot apply Office import options in edit mode")
+	}
+	if s.sourceFormat != ofdgo.FormatPPTX && ((opts.hasSkipHiddenSlides && opts.skipHiddenSlides) || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)) {
+		return fmt.Errorf("PPTX import options require an unedited PPTX source")
+	}
+	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || len(opts.ooxImport.SheetFilter) > 0) {
+		return fmt.Errorf("XLSX import options require an unedited XLSX source")
+	}
+	if s.ooxImportOptionsChanged(opts) && !s.canConvertOOXSource() {
+		return fmt.Errorf("cannot apply changed Office import options without original unedited source")
+	}
+	return nil
+}
+
+// resolveRepaginatedIndices 根据重排后的真实总页数安全校验或重映射旧视图零基索引
+// 入参: ctx 取消Context, opts 扩展导出选项, newTotal 重排后总页数, singlePage 是否单页导出, indices 旧视图零基页码
+// 返回: []int 目标零基页码列表, bool 是否按全页导出, error 越界或过滤为空错误
+func (s *session) resolveRepaginatedIndices(ctx context.Context, opts exportOptions, newTotal int, singlePage bool, indices []int) ([]int, bool, error) {
+	if len(indices) == 0 {
+		return nil, true, nil
+	}
+	if newTotal <= 0 {
+		return nil, false, fmt.Errorf("Office document contains no pages after applying import options")
+	}
+	oldTotal := 0
+	if s != nil && s.doc != nil {
+		oldTotal = len(s.doc.Pages.Page)
+	}
+	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
+	if !singlePage && s.ooxImportMayRepaginate(opts) && isAllPagesSelection(indices, oldTotal) {
+		return nil, true, nil
+	}
+	if s.sourceFormat == ofdgo.FormatPPTX && (skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides) {
+		mapped, err := remapPPTXPageIndices(ctx, s.sourceInput, opts.sourcePassword, opts.sourceDecrypter, s.sourceSkipHiddenSlides, s.sourceOOXImport.IncludeNotesSlides, skipHidden, ooxImport.IncludeNotesSlides, oldTotal, newTotal, indices, singlePage)
+		if err != nil {
+			return nil, false, err
+		}
+		return mapped, false, nil
+	}
+	for _, idx := range indices {
+		if idx < 0 || idx >= newTotal {
+			return nil, false, fmt.Errorf("page index %d out of range after applying Office import options (total %d)", idx+1, newTotal)
+		}
+	}
+	return slices.Clone(indices), false, nil
+}
+
+// exportOOXSource 按最新Office导入选项重导未编辑外部Office源并安全处理重排后页码与全格式输出
+// 入参: format 目标格式, dpi 图片DPI, opts 扩展导出选项, ooxExport Office导出选项, compression 压缩选项, runtime 共享运行时, writer 输出流, singlePage 是否单页导出, indices 旧视图零基索引
+// 返回: ofdgo.OutputFormat 实际输出格式, *imageBudgetResult 可选单页预算元数据, error 错误信息
+func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts exportOptions, ooxExport ofdgo.OOXExportOptions, compression ofdgo.CompressionOptions, runtime *ofdgo.Runtime, writer io.Writer, singlePage bool, indices ...int) (ofdgo.OutputFormat, *imageBudgetResult, error) {
+	ctx := s.outputContext()
+	if err := ctx.Err(); err != nil {
+		return ofdgo.OutputFormat{}, nil, err
+	}
+	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
+	needImporter := singlePage || format.Value == ofdgo.FormatOFD || (len(indices) > 0 && (s.ooxImportMayRepaginate(opts) || ooxImport.IncludeNotesSlides)) || !s.Renderer.RenderAnnotations()
+	if !needImporter {
+		err := s.exportSourceViaConvert(format.Value, dpi, opts, ooxExport, compression, runtime, writer, indices...)
+		if format.Value == "png" || format.Value == "jpg" || format.Value == "svg" {
+			return ofdgo.OutputFormat{Value: "zip", Label: "ZIP", Extension: "zip", MIME: "application/zip"}, nil, err
+		}
+		return format, nil, err
+	}
+	dirs, sources := s.Renderer.FontSources()
+	rendererOpts := make([]ofdgo.RendererOption, 0, 6)
+	if len(dirs) > 0 {
+		rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
+	}
+	if len(sources) > 0 {
+		rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
+	}
+	rendererOpts = append(rendererOpts, ofdgo.WithRenderCompatibility(s.Renderer.Compatibility()))
+	backends := s.Renderer.Backends()
+	rendererOpts = append(rendererOpts, ofdgo.WithRenderBackends(backends))
+	var srcPwd []byte
+	if len(opts.sourcePassword) > 0 {
+		srcPwd = slices.Clone(opts.sourcePassword)
+		defer clear(srcPwd)
+	}
+	importComp := compression
+	if format.Value == ofdgo.FormatTXT {
+		importComp = ofdgo.CompressionOptions{}
+	}
+	importOpts := ofdgo.ImportOptions{
+		Runtime:           runtime,
+		InputFormat:       s.sourceFormat,
+		Password:          srcPwd,
+		PasswordUTF8:      true,
+		SkipHiddenSlides:  skipHidden,
+		FallbackRasterDPI: opts.fallbackRasterDPI,
+		Compression:       importComp,
+		OOXImport:         ooxImport,
+		RendererOptions:   rendererOpts,
+	}
+	if opts.sourceDecrypter != nil || len(srcPwd) > 0 {
+		importOpts.Credentials = &ofdgo.Credentials{Password: srcPwd, Decrypter: opts.sourceDecrypter}
+	}
+	imp, err := ofdgo.NewImporter(ctx, s.sourceInput, importOpts)
+	if err != nil {
+		return ofdgo.OutputFormat{}, nil, err
+	}
+	defer imp.Close()
+	targetIndices, allPages, err := s.resolveRepaginatedIndices(ctx, opts, imp.PageCount(), singlePage, indices)
+	if err != nil {
+		return ofdgo.OutputFormat{}, nil, err
+	}
+	if singlePage && len(targetIndices) != 1 {
+		return ofdgo.OutputFormat{}, nil, fmt.Errorf("selected page is unavailable after applying Office import options")
+	}
+	if format.Value == ofdgo.FormatOFD {
+		ed, _, finishErr := imp.Finish(ctx)
+		if finishErr != nil {
+			return ofdgo.OutputFormat{}, nil, finishErr
+		}
+		defer ed.Close()
+		var outPwd []byte
+		if len(opts.outputPassword) > 0 {
+			outPwd = slices.Clone(opts.outputPassword)
+		} else if opts.keepPassword && len(srcPwd) > 0 {
+			outPwd = slices.Clone(srcPwd)
+		}
+		defer clear(outPwd)
+		if len(outPwd) > 0 {
+			if encErr := ed.SetEncryption(&ofdgo.EncryptionOptions{Password: outPwd}); encErr != nil {
+				return ofdgo.OutputFormat{}, nil, encErr
+			}
+		}
+		writeOpts := ofdgo.WriteOptions{Compression: compression}
+		if allPages {
+			_, err = ed.WriteToWithOptions(ctx, writer, writeOpts)
+		} else {
+			_, err = ed.WritePagesTo(ctx, writer, targetIndices, writeOpts)
+		}
+		return format, nil, err
+	}
+	var reader *ofdgo.Reader
+	if allPages {
+		ed, _, finishErr := imp.Finish(ctx)
+		if finishErr != nil {
+			return ofdgo.OutputFormat{}, nil, finishErr
+		}
+		defer ed.Close()
+		reader, err = ed.Reader(ctx)
+	} else if len(targetIndices) == 1 {
+		reader, err = imp.Reader(ctx, targetIndices[0])
+	} else {
+		reader, err = imp.Reader(ctx, -1)
+		if err == nil {
+			err = imp.SyncReaderPages(ctx, reader, targetIndices)
+			if err != nil {
+				_ = reader.Close()
+				reader = nil
+			}
+		}
+	}
+	if err != nil {
+		return ofdgo.OutputFormat{}, nil, err
+	}
+	tempSess, err := newSession(reader, openOptions{RenderAnnotations: s.Renderer.RenderAnnotations()})
+	if err != nil {
+		return ofdgo.OutputFormat{}, nil, err
+	}
+	defer tempSess.close()
+	tempSess.ctx = ctx
+	if len(dirs) > 0 {
+		tempSess.Renderer.SetFontDirs(dirs...)
+	}
+	if len(sources) > 0 {
+		tempSess.Renderer.SetFontFS(sources...)
+	}
+	ofdgo.WithRenderBackends(backends)(tempSess.Renderer)
+	tempSess.Renderer.SetCompatibility(s.Renderer.Compatibility())
+	tempSess.Renderer.SetTransparentBackground(s.Renderer.TransparentBackground())
+	tempSess.Renderer.SetSVGPathMerge(s.Renderer.SVGPathMerge())
+	tempSess.Renderer.SetCompression(compression)
+	if opts.hasOOXExport {
+		tempSess.Renderer.SetOOXExport(ooxExport)
+	} else {
+		tempSess.Renderer.SetOOXExport(s.Renderer.OOXExport())
+	}
+	if s.Renderer.DPI() > 0 {
+		_ = tempSess.Renderer.SetDPI(s.Renderer.DPI())
+	}
+	tempSess.Renderer.OnExportProgress = s.Renderer.OnExportProgress
+	tempOpts := opts
+	tempOpts.hasSkipHiddenSlides = false
+	tempOpts.hasOOXImport = false
+	if singlePage {
+		return tempSess.exportPageWithMeta(targetIndices[0], format.Value, dpi, tempOpts, runtime, writer)
+	}
+	if allPages {
+		outFmt, outErr := tempSess.exportDocument(format.Value, dpi, tempOpts, runtime, writer)
+		return outFmt, nil, outErr
+	}
+	outFmt, outErr := tempSess.exportDocument(format.Value, dpi, tempOpts, runtime, writer, targetIndices...)
+	return outFmt, nil, outErr
+}
+
+// exportSourceViaConvert 通过未编辑外部源直连转换通道输出目标格式并透传Office导入导出选项
+// 入参: formatValue 目标格式, dpi 图片DPI, opts 扩展导出选项, ooxExport Office导出选项, compression 压缩选项, runtime 共享运行时, writer 输出流, indices 零基页面索引
+// 返回: error 转换错误
+func (s *session) exportSourceViaConvert(formatValue string, dpi float64, opts exportOptions, ooxExport ofdgo.OOXExportOptions, compression ofdgo.CompressionOptions, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
+	ctx := s.outputContext()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	totalPages := len(s.doc.Pages.Page)
+	if len(indices) > 0 {
+		totalPages = len(indices)
+	}
+	if s.Renderer.OnExportProgress != nil {
+		if err := s.Renderer.OnExportProgress(0, totalPages); err != nil {
+			return err
+		}
+	}
+	dirs, sources := s.Renderer.FontSources()
+	rendererOpts := make([]ofdgo.RendererOption, 0, 7)
+	if len(dirs) > 0 {
+		rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
+	}
+	if len(sources) > 0 {
+		rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
+	}
+	if !s.Renderer.RenderAnnotations() {
+		rendererOpts = append(rendererOpts, ofdgo.WithAnnotations(false))
+	}
+	if isOOXFormat(formatValue) {
+		rendererOpts = append(rendererOpts, ofdgo.WithOOXExport(ooxExport))
+	}
+	if s.Renderer.TransparentBackground() {
+		rendererOpts = append(rendererOpts, ofdgo.WithTransparentBackground(true))
+	}
+	if dpi > 0 && (formatValue == "png" || formatValue == "jpg") {
+		rendererOpts = append(rendererOpts, ofdgo.WithDPI(dpi))
+	}
+	effectiveComp := compression
+	if formatValue == "jpg" && opts.jpegQuality > 0 {
+		if effectiveComp.Mode != ofdgo.CompressionLossy {
+			effectiveComp = ofdgo.CompressionOptions{Mode: ofdgo.CompressionLossy, Quality: opts.jpegQuality}
+		} else {
+			effectiveComp.Quality = opts.jpegQuality
+		}
+	}
+	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
+	backends := s.Renderer.Backends()
+	convertOpts := ofdgo.ConvertOptions{
+		Runtime:           runtime,
+		InputFormat:       s.sourceFormat,
+		OutputFormat:      formatValue,
+		SkipHiddenSlides:  skipHidden,
+		Compression:       effectiveComp,
+		OOXImport:         ooxImport,
+		OOXExport:         ooxExport,
+		Compatibility:     s.Renderer.Compatibility(),
+		FallbackRasterDPI: opts.fallbackRasterDPI,
+		OutputPassword:    opts.outputPassword,
+		KeepPassword:      opts.keepPassword,
+		Backends:          &backends,
+		RendererOptions:   rendererOpts,
+	}
+	if len(indices) > 0 {
+		convertOpts.Pages = slices.Clone(indices)
+	}
+	if (s.sourceFormat == ofdgo.FormatXPS || s.sourceFormat == ofdgo.FormatOXPS) && s.Reader.DocumentCount() > 1 {
+		convertOpts.DocumentIndex = s.Reader.DocumentIndex()
+		convertOpts.ExtractDocument = true
+	}
+	if len(opts.sourcePassword) > 0 || opts.sourceDecrypter != nil {
+		var srcPwd []byte
+		if len(opts.sourcePassword) > 0 {
+			srcPwd = slices.Clone(opts.sourcePassword)
+			defer clear(srcPwd)
+		}
+		convertOpts.Credentials = &ofdgo.Credentials{Password: srcPwd, Decrypter: opts.sourceDecrypter}
+		convertOpts.PasswordUTF8 = true
+	}
+	if s.Renderer.OnExportProgress != nil {
+		onProgress := s.Renderer.OnExportProgress
+		convertOpts.OnProgress = func(progress ofdgo.ConvertProgress) error {
+			if progress.Stage == "export" && progress.Total > 0 {
+				return onProgress(progress.Completed, progress.Total)
+			}
+			return ctx.Err()
+		}
+	}
+	_, err := ofdgo.Convert(ctx, s.sourceInput, writer, convertOpts)
+	if err == nil && s.Renderer.OnExportProgress != nil {
+		err = s.Renderer.OnExportProgress(totalPages, totalPages)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	return err
+}
+
 // exportPDF 导出文档或选定页面为PDF，未编辑PDF源直通原生重写通道并支持输出加密口令与源口令透传
 // 入参: opts 扩展导出选项, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
@@ -5019,6 +5913,13 @@ func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer i
 		return fmt.Errorf("ofd document is not opened")
 	}
 	ctx := s.outputContext()
+	if err := s.validateOOXImportForExport(opts); err != nil {
+		return err
+	}
+	if s.canConvertOOXSource() && s.ooxImportOptionsChanged(opts) {
+		_, _, err := s.exportOOXSource(ofdgo.OutputFormat{Value: ofdgo.FormatPDF, Label: "PDF", Extension: "pdf", MIME: "application/pdf"}, 0, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, false, indices...)
+		return err
+	}
 	if s.sourceInput != nil && s.sourceFormat == "pdf" && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -5067,13 +5968,21 @@ func (s *session) exportPDF(opts exportOptions, runtime *ofdgo.Runtime, writer i
 }
 
 // exportXPS 导出文档为XPS或OpenXPS
-// 入参: formatValue 目标格式（xps或oxps）, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
+// 入参: formatValue 目标格式（xps或oxps）, opts 扩展导出选项, runtime 共享运行时, writer 输出流, indices 零基页面索引，省略则全部
 // 返回: error 错误信息
-func (s *session) exportXPS(formatValue string, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
+func (s *session) exportXPS(formatValue string, opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer, indices ...int) error {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
 	ctx := s.outputContext()
+	if err := s.validateOOXImportForExport(opts); err != nil {
+		return err
+	}
+	if s.canConvertOOXSource() && s.ooxImportOptionsChanged(opts) {
+		fmtInfo, _ := exportFormat(formatValue)
+		_, _, err := s.exportOOXSource(fmtInfo, 0, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, false, indices...)
+		return err
+	}
 	if s.sourceInput != nil && (s.sourceFormat == "xps" || s.sourceFormat == "oxps") && s.editor == nil && len(indices) == 0 && s.Renderer.RenderAnnotations() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -5116,6 +6025,9 @@ func (s *session) exportOOX(formatValue string, opts exportOptions, runtime *ofd
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
+	if err := s.validateOOXImportForExport(opts); err != nil {
+		return err
+	}
 	ctx := s.outputContext()
 	prevCompression := s.Renderer.Compression()
 	prevOOX := s.Renderer.OOXExport()
@@ -5128,75 +6040,13 @@ func (s *session) exportOOX(formatValue string, opts exportOptions, runtime *ofd
 		ooxExport = opts.ooxExport
 	}
 	compression := prevCompression
-	if s.sourceInput != nil && s.sourceFormat != "" && s.sourceFormat != ofdgo.FormatOFD && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		totalPages := len(s.doc.Pages.Page)
-		if len(indices) > 0 {
-			totalPages = len(indices)
-		}
-		if s.Renderer.OnExportProgress != nil {
-			if err := s.Renderer.OnExportProgress(0, totalPages); err != nil {
-				return err
-			}
-		}
-		dirs, sources := s.Renderer.FontSources()
-		rendererOpts := make([]ofdgo.RendererOption, 0, 5)
-		if len(dirs) > 0 {
-			rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
-		}
-		if len(sources) > 0 {
-			rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
-		}
-		rendererOpts = append(rendererOpts, ofdgo.WithOOXExport(ooxExport))
-		if s.Renderer.TransparentBackground() {
-			rendererOpts = append(rendererOpts, ofdgo.WithTransparentBackground(true))
-		}
-		backends := s.Renderer.Backends()
-		convertOpts := ofdgo.ConvertOptions{
-			Runtime:           runtime,
-			InputFormat:       s.sourceFormat,
-			OutputFormat:      formatValue,
-			Compression:       compression,
-			OOXExport:         ooxExport,
-			Compatibility:     s.Renderer.Compatibility(),
-			FallbackRasterDPI: opts.fallbackRasterDPI,
-			OutputPassword:    opts.outputPassword,
-			KeepPassword:      opts.keepPassword,
-			Backends:          &backends,
-			RendererOptions:   rendererOpts,
-		}
-		if len(indices) > 0 {
-			convertOpts.Pages = slices.Clone(indices)
-		}
-		if (s.sourceFormat == ofdgo.FormatXPS || s.sourceFormat == ofdgo.FormatOXPS) && s.Reader.DocumentCount() > 1 {
-			convertOpts.DocumentIndex = s.Reader.DocumentIndex()
-			convertOpts.ExtractDocument = true
-		}
-		if len(opts.sourcePassword) > 0 {
-			srcPwd := slices.Clone(opts.sourcePassword)
-			defer clear(srcPwd)
-			convertOpts.Credentials = &ofdgo.Credentials{Password: srcPwd}
-			convertOpts.PasswordUTF8 = true
-		}
-		if s.Renderer.OnExportProgress != nil {
-			onProgress := s.Renderer.OnExportProgress
-			convertOpts.OnProgress = func(progress ofdgo.ConvertProgress) error {
-				if progress.Stage == "export" && progress.Total > 0 {
-					return onProgress(progress.Completed, progress.Total)
-				}
-				return ctx.Err()
-			}
-		}
-		_, err := ofdgo.Convert(ctx, s.sourceInput, writer, convertOpts)
-		if err == nil && s.Renderer.OnExportProgress != nil {
-			err = s.Renderer.OnExportProgress(totalPages, totalPages)
-		}
-		if err == nil {
-			err = ctx.Err()
-		}
+	if s.canConvertOOXSource() && (s.Renderer.RenderAnnotations() || s.ooxImportOptionsChanged(opts)) {
+		fmtInfo, _ := exportFormat(formatValue)
+		_, _, err := s.exportOOXSource(fmtInfo, 0, opts, ooxExport, compression, runtime, writer, false, indices...)
 		return err
+	}
+	if s.sourceInput != nil && s.sourceFormat != "" && s.sourceFormat != ofdgo.FormatOFD && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
+		return s.exportSourceViaConvert(formatValue, 0, opts, ooxExport, compression, runtime, writer, indices...)
 	}
 	s.Renderer.SetCompression(compression)
 	if opts.hasOOXExport {
@@ -5308,19 +6158,20 @@ func (s *session) summary(indexes []int) documentInfo {
 	pageCount := len(s.doc.Pages.Page)
 	docHasOpen := s.hasDocumentOpenAction()
 	info := documentInfo{
-		DocumentIndex:  s.Reader.DocumentIndex(),
-		Encryption:     s.encryptionInfo(),
-		Format:         cmp.Or(s.sourceFormat, ofdgo.FormatOFD),
-		Version:        s.Reader.Version(),
-		DocType:        s.Reader.DocType(),
-		PageCount:      pageCount,
-		Outlines:       s.doc.OutlineInfos(),
-		Permissions:    s.permissionsInfo(),
-		VPreferences:   cloneWebUIVPreferences(s.doc.VPreferences),
-		Fonts:          []ofdgo.FontInfo{},
-		Signatures:     []signatureInfo{},
-		Pages:          []pageInfo{},
-		DetailsPending: true,
+		DocumentIndex:      s.Reader.DocumentIndex(),
+		Encryption:         s.encryptionInfo(),
+		Format:             cmp.Or(s.sourceFormat, ofdgo.FormatOFD),
+		Version:            s.Reader.Version(),
+		DocType:            s.Reader.DocType(),
+		PageCount:          pageCount,
+		Outlines:           s.doc.OutlineInfos(),
+		Permissions:        s.permissionsInfo(),
+		VPreferences:       cloneWebUIVPreferences(s.doc.VPreferences),
+		Fonts:              []ofdgo.FontInfo{},
+		Signatures:         []signatureInfo{},
+		ImportedSignatures: slices.Clone(s.importedSignatures),
+		Pages:              []pageInfo{},
+		DetailsPending:     true,
 	}
 	firstPageHasOpen := false
 	if indexes == nil && pageCount > largeDocLazyPageSizeThreshold {
@@ -6624,10 +7475,11 @@ func (s *session) detailsContext(ctx context.Context) (documentDetails, error) {
 		return documentDetails{}, err
 	}
 	info := documentDetails{
-		Permissions:  s.permissionsInfo(),
-		VPreferences: cloneWebUIVPreferences(s.doc.VPreferences),
-		Fonts:        []ofdgo.FontInfo{},
-		Signatures:   []signatureInfo{},
+		Permissions:        s.permissionsInfo(),
+		VPreferences:       cloneWebUIVPreferences(s.doc.VPreferences),
+		Fonts:              []ofdgo.FontInfo{},
+		Signatures:         []signatureInfo{},
+		ImportedSignatures: slices.Clone(s.importedSignatures),
 	}
 	if structures, err := s.Reader.StructureContext(ctx); err == nil {
 		info.Structures = structures
@@ -8048,7 +8900,9 @@ func (e *businessEngine) setSourcePassword(password []byte) {
 // clearSource 释放当前标签的未完成外部文档转换和输入
 func (e *businessEngine) clearSource() {
 	e.setSourcePassword(nil)
+	e.sourceDecrypter = nil
 	e.sourceWarnings = nil
+	e.sourceSignatures = nil
 	e.sourceFont = platformValue{}
 	if e.source == nil {
 		return
@@ -8061,6 +8915,7 @@ func (e *businessEngine) clearSource() {
 		pending.operation = nil
 	}
 	if pending.importer != nil {
+		deletePendingImportSignatures(pending.importer)
 		_ = pending.importer.Close()
 		pending.importer = nil
 	}
@@ -8119,16 +8974,27 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	password, err := e.passwordBytesFromJS(args[2])
-	if err != nil {
-		return nil, err
+	var password []byte
+	var decrypter crypto.Decrypter
+	if !isNilValue(args[2]) && args[2].Type() == platformTypeObject && !isNilValue(args[2].Get("key")) {
+		credentials, credErr := e.credentialsFromJS(args[2])
+		if credErr != nil {
+			return nil, credErr
+		}
+		password = credentials.Password
+		decrypter = credentials.Decrypter
+	} else {
+		password, err = e.passwordBytesFromJS(args[2])
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer func() { clear(password) }()
 	format, err := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(e.compatibility))
 	if err != nil && !errors.Is(err, ofdgo.ErrOOXPassword) {
 		return nil, err
 	}
-	summary, err := e.openExternalSource(input, format, fonts, password, args[3].Bool(), e.stringsFromJS(args[4]), optionsArg, progressArg, fontArg)
+	summary, err := e.openExternalSource(input, format, fonts, password, decrypter, args[3].Bool(), e.stringsFromJS(args[4]), optionsArg, progressArg, fontArg)
 	if err != nil {
 		return nil, err
 	}
@@ -8137,13 +9003,14 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 }
 
 // openExternalSource 使用已识别输入建立外部文档渐进导入会话与初始阅读快照，成功时接管input生命周期
-// 入参: input 调用方输入源, format 已识别源格式, fonts 附加字体列表, password 解密口令, renderAnnotations 是否渲染注解, fontNames 按需字体目录, optionsArg 可选导入配置, progressArg 进度回调, fontArg 字体加载回调
+// 入参: input 调用方输入源, format 已识别源格式, fonts 附加字体列表, password 解密口令, decrypter 可选证书私钥解密器, renderAnnotations 是否渲染注解, fontNames 按需字体目录, optionsArg 可选导入配置, progressArg 进度回调, fontArg 字体加载回调
 // 返回: any 文档摘要, error 打开或导入错误
-func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, fonts []ofdgo.FontFile, password []byte, renderAnnotations bool, fontNames []string, optionsArg, progressArg, fontArg platformValue) (any, error) {
+func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, fonts []ofdgo.FontFile, password []byte, decrypter crypto.Decrypter, renderAnnotations bool, fontNames []string, optionsArg, progressArg, fontArg platformValue) (any, error) {
 	pending := &pendingSource{lockCh: make(chan struct{}, 1), input: input, page: -1, progress: progressArg, font: fontArg, loadedFonts: make(map[string][]byte)}
 	keep := false
 	defer func() {
 		if !keep && pending.importer != nil {
+			deletePendingImportSignatures(pending.importer)
 			pending.importer.Close()
 		}
 	}()
@@ -8197,6 +9064,9 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		LazyNavigation:  true,
 		FastPreview:     true,
 	}
+	if decrypter != nil {
+		importOpts.Credentials = &ofdgo.Credentials{Password: password, Decrypter: decrypter}
+	}
 	if !isNilValue(optionsArg) && optionsArg.Type() == platformTypeObject {
 		if v := optionsArg.Get("documentIndex"); v.Type() == platformTypeNumber {
 			importOpts.DocumentIndex = v.Int()
@@ -8213,8 +9083,15 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		if v := optionsArg.Get("fastPreview"); v.Type() == platformTypeBoolean {
 			importOpts.FastPreview = v.Bool()
 		}
-		if v := optionsArg.Get("skipHiddenSlides"); v.Type() == platformTypeBoolean {
-			importOpts.SkipHiddenSlides = v.Bool()
+		if skip, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(optionsArg); skipErr != nil {
+			return nil, skipErr
+		} else if hasSkip {
+			importOpts.SkipHiddenSlides = skip
+		}
+		if ooxImport, hasImport, impErr := ooxImportFromJS(optionsArg); impErr != nil {
+			return nil, impErr
+		} else if hasImport {
+			importOpts.OOXImport = ooxImport
 		}
 		if v := optionsArg.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 			importOpts.FallbackRasterDPI = v.Float()
@@ -8259,6 +9136,10 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		_ = reader.Close()
 		return nil, err
 	}
+	var importedSigs []ofdgo.ImportedSignature
+	if isOOXFormat(actualFormat) {
+		importedSigs = extractOOXImportedSignatures(pending.operation, input, password, decrypter, importOpts.Strict)
+	}
 	e.clearSource()
 	e.clearImport()
 	e.closeSaveSnapshot()
@@ -8268,11 +9149,20 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 	if (actualFormat == ofdgo.FormatPDF || isOOXFormat(actualFormat)) && len(password) != 0 {
 		e.setSourcePassword(password)
 	}
+	if isOOXFormat(actualFormat) && decrypter != nil {
+		e.sourceDecrypter = decrypter
+	}
+	if len(importedSigs) > 0 {
+		e.sourceSignatures = slices.Clone(importedSigs)
+		nextSession.importedSignatures = slices.Clone(importedSigs)
+	}
 	pending.syncGen = 1
 	pending.navLoaded.Store(!importOpts.LazyNavigation)
 	nextSession.sourceSyncGen.Store(1)
 	nextSession.sourceFormat = pending.format
 	nextSession.sourceFontNames = pending.fontNames
+	nextSession.sourceSkipHiddenSlides = importOpts.SkipHiddenSlides
+	nextSession.sourceOOXImport = cloneWebUIOOXImportOptions(importOpts.OOXImport)
 	nextSession.imageURLPrefix = e.imageURLPrefix
 	nextSession.knownResource = e.knownResource
 	nextSession.readOnlyResources = e.readOnlyResources
@@ -8286,7 +9176,16 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 // retainSourceFonts 在渐进外部文档完成转换后剥离临时任务引用并保留已命中及会话级外置字体源
 // 入参: pending 已完成的渐进外部文档任务
 func (e *businessEngine) retainSourceFonts(pending *pendingSource) {
-	if pending == nil || pending.lazyFontFS == nil || e.currentSession == nil {
+	if pending == nil || e.currentSession == nil {
+		return
+	}
+	if sigs := takePendingImportSignatures(pending.importer); len(sigs) > 0 {
+		e.sourceSignatures = slices.Clone(sigs)
+		e.currentSession.importedSignatures = slices.Clone(sigs)
+	} else if len(e.currentSession.importedSignatures) == 0 && len(e.sourceSignatures) > 0 {
+		e.currentSession.importedSignatures = slices.Clone(e.sourceSignatures)
+	}
+	if pending.lazyFontFS == nil {
 		return
 	}
 	pending.loadedMu.Lock()
@@ -8427,6 +9326,9 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	next.sourceFontFS = previous.sourceFontFS
 	next.sourceFormat = previous.sourceFormat
 	next.sourceFontNames = previous.sourceFontNames
+	next.sourceSkipHiddenSlides = previous.sourceSkipHiddenSlides
+	next.sourceOOXImport = cloneWebUIOOXImportOptions(previous.sourceOOXImport)
+	next.importedSignatures = slices.Clone(previous.importedSignatures)
 	next.imageURLPrefix = previous.imageURLPrefix
 	next.knownResource = previous.knownResource
 	next.readOnlyResources = previous.readOnlyResources
@@ -8464,6 +9366,7 @@ func (e *businessEngine) finishSource() ([]byte, error) {
 			_ = editor.Close()
 		}
 		if !completed {
+			deletePendingImportSignatures(pending.importer)
 			pending.retry.Store(true)
 		}
 	}()
@@ -8481,7 +9384,11 @@ func (e *businessEngine) finishSource() ([]byte, error) {
 	if e.currentSession.Reader.Encryption().Encrypted {
 		e.currentSession.ownedEditor = editor
 		keepEditor = true
-		if pending.input != nil {
+		if isOOXFormat(pending.format) && pending.input != nil {
+			e.currentSession.input = pending.input
+			e.currentSession.sourceInput = pending.input
+			e.currentSession.sourceFormat = pending.format
+		} else if pending.input != nil {
 			_ = pending.input.Close()
 		}
 	} else {
@@ -8491,6 +9398,7 @@ func (e *businessEngine) finishSource() ([]byte, error) {
 	}
 	pending.input = nil
 	completed = true
+	deletePendingImportSignatures(pending.importer)
 	pending.importer.Close()
 	e.source = nil
 	e.sourceWarnings = warnings
@@ -8992,8 +9900,15 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	if value := settings.Get("strict"); value.Type() == platformTypeBoolean {
 		options.Strict = value.Bool()
 	}
-	if value := settings.Get("skipHiddenSlides"); value.Type() == platformTypeBoolean {
-		options.SkipHiddenSlides = value.Bool()
+	if skip, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(settings); skipErr != nil {
+		return nil, skipErr
+	} else if hasSkip {
+		options.SkipHiddenSlides = skip
+	}
+	if ooxImport, hasImport, impErr := ooxImportFromJS(settings); impErr != nil {
+		return nil, impErr
+	} else if hasImport {
+		options.OOXImport = ooxImport
 	}
 	if value := settings.Get("fallbackRasterDPI"); value.Type() == platformTypeNumber {
 		options.FallbackRasterDPI = value.Float()
@@ -9169,7 +10084,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	}
 	renderAnnotations := args[2].Bool()
 	compat := e.compatibility
-	if len(args) > 4 && !isNilValue(args[4]) {
+	if len(args) > 4 && !isNilValue(args[4]) && hasCompatibilityOption(args[4]) {
 		compat, err = e.compatibilityFromJS(args[4])
 		if err != nil {
 			return nil, err
@@ -9185,12 +10100,14 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 		options.RendererOptions = append(options.RendererOptions, ofdgo.WithFontDirs(e.fontDirs...))
 	}
 	var credPassword []byte
-	if len(args) > 3 && !isNilValue(args[3]) {
+	var credDecrypter crypto.Decrypter
+	if len(args) > 3 && !isNilValue(args[3]) && (!hasOOXOpenOption(args[3]) || !isNilValue(args[3].Get("key")) || !isNilValue(args[3].Get("password"))) {
 		credentials, err := e.credentialsFromJS(args[3])
 		if err != nil {
 			return nil, err
 		}
 		credPassword = credentials.Password
+		credDecrypter = credentials.Decrypter
 		defer clear(credPassword)
 		options.ReaderOptions = append(options.ReaderOptions, ofdgo.WithCredentials(credentials))
 	}
@@ -9198,7 +10115,15 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	if err != nil {
 		if !errors.Is(err, ofdgo.ErrCredentialsRequired) && !errors.Is(err, ofdgo.ErrInvalidCredentials) {
 			if format, detectErr := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(compat)); (detectErr == nil && isOOXFormat(format)) || errors.Is(detectErr, ofdgo.ErrOOXPassword) {
-				summary, openErr := e.openExternalSource(input, format, fonts, credPassword, renderAnnotations, nil, platformNull(), platformNull(), platformNull())
+				openOptsArg := platformNull()
+				if len(args) > 5 && !isNilValue(args[5]) && args[5].Type() == platformTypeObject {
+					openOptsArg = args[5]
+				} else if len(args) > 4 && hasOOXOpenOption(args[4]) {
+					openOptsArg = args[4]
+				} else if len(args) > 3 && hasOOXOpenOption(args[3]) {
+					openOptsArg = args[3]
+				}
+				summary, openErr := e.openExternalSource(input, format, fonts, credPassword, credDecrypter, renderAnnotations, nil, openOptsArg, platformNull(), platformNull())
 				if openErr != nil {
 					return nil, openErr
 				}
@@ -9424,6 +10349,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 				nextSession.Renderer.SetSVGPathMerge(svgPathMerge)
 				nextSession.fontFS = fontFS
 				nextSession.sourceFontFS = sourceFontFS
+				nextSession.importedSignatures = slices.Clone(s.importedSignatures)
 				if len(fontDirs) > 0 {
 					nextSession.Renderer.SetFontDirs(fontDirs...)
 				}
@@ -9504,6 +10430,9 @@ func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
 		}
 		if attachErr != "" {
 			out["attachmentError"] = attachErr
+		}
+		if len(e.currentSession.importedSignatures) > 0 {
+			out["importedSignatures"] = slices.Clone(e.currentSession.importedSignatures)
 		}
 		return out, nil
 	}
@@ -12178,6 +13107,18 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		}
 		opts.ooxExport = ooxExport
 		opts.hasOOXExport = hasOOX
+		skipHidden, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(optionsArg)
+		if skipErr != nil {
+			return nil, 0, -1, exportOptions{}, nil, skipErr
+		}
+		opts.skipHiddenSlides = skipHidden
+		opts.hasSkipHiddenSlides = hasSkip
+		opts.ooxImport = cloneWebUIOOXImportOptions(current.sourceOOXImport)
+		hasImport, impErr := applyOOXImportFromJS(&opts.ooxImport, optionsArg)
+		if impErr != nil {
+			return nil, 0, -1, exportOptions{}, nil, impErr
+		}
+		opts.hasOOXImport = hasImport
 		if v := optionsArg.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 			f := v.Float()
 			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
@@ -12245,6 +13186,7 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 			opts.outputPassword = slices.Clone(e.sourcePassword)
 		}
 	}
+	opts.sourceDecrypter = e.sourceDecrypter
 	renderer, _, err := current.rendererForBackend(backend)
 	if err != nil {
 		return nil, 0, -1, exportOptions{}, nil, err
@@ -12279,20 +13221,23 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		cancelOp = operation.cancel
 	}
 	copied := &session{
-		Reader:          current.Reader,
-		Renderer:        renderer,
-		ctx:             ctx,
-		sourceInput:     current.sourceInput,
-		sourceFormat:    current.sourceFormat,
-		sourceFontNames: current.sourceFontNames,
-		fontFS:          current.fontFS,
-		sourceFontFS:    current.sourceFontFS,
-		doc:             current.doc,
-		pageCache:       current.pageCache,
-		pageMetaMu:      current.pageMetaMu,
-		boxCache:        current.boxCache,
-		editing:         current.editing,
-		editor:          current.editor,
+		Reader:                 current.Reader,
+		Renderer:               renderer,
+		ctx:                    ctx,
+		sourceInput:            current.sourceInput,
+		sourceFormat:           current.sourceFormat,
+		sourceFontNames:        current.sourceFontNames,
+		sourceSkipHiddenSlides: current.sourceSkipHiddenSlides,
+		sourceOOXImport:        cloneWebUIOOXImportOptions(current.sourceOOXImport),
+		importedSignatures:     slices.Clone(current.importedSignatures),
+		fontFS:                 current.fontFS,
+		sourceFontFS:           current.sourceFontFS,
+		doc:                    current.doc,
+		pageCache:              current.pageCache,
+		pageMetaMu:             current.pageMetaMu,
+		boxCache:               current.boxCache,
+		editing:                current.editing,
+		editor:                 current.editor,
 	}
 	outPwd := opts.outputPassword
 	srcPwd := opts.sourcePassword
@@ -13405,8 +14350,11 @@ func (e *businessEngine) externalImportOptionsFromJS(value platformValue) (ofdgo
 	if v := value.Get("strict"); v.Type() == platformTypeBoolean {
 		opts.Strict = v.Bool()
 	}
-	if v := value.Get("skipHiddenSlides"); v.Type() == platformTypeBoolean {
-		opts.SkipHiddenSlides = v.Bool()
+	if skip, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(value); skipErr != nil {
+		cleanup()
+		return opts, func() {}, skipErr
+	} else if hasSkip {
+		opts.SkipHiddenSlides = skip
 	}
 	if v := value.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 		opts.FallbackRasterDPI = v.Float()
@@ -13567,6 +14515,8 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 	}()
 	opts := base
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
+	opts.OOXImport = cloneWebUIOOXImportOptions(base.OOXImport)
+	opts.OOXExport = cloneWebUIOOXExportOptions(base.OOXExport)
 	if len(base.OutputPassword) > 0 {
 		outputPassword = slices.Clone(base.OutputPassword)
 		opts.OutputPassword = outputPassword
@@ -13631,17 +14581,25 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 	if v := settings.Get("strict"); v.Type() == platformTypeBoolean {
 		opts.Strict = v.Bool()
 	}
-	if v := settings.Get("skipHiddenSlides"); v.Type() == platformTypeBoolean {
-		opts.SkipHiddenSlides = v.Bool()
+	if skip, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(settings); skipErr != nil {
+		return opts, cleanup, skipErr
+	} else if hasSkip {
+		opts.SkipHiddenSlides = skip
+	}
+	if _, impErr := applyOOXImportFromJS(&opts.OOXImport, settings); impErr != nil {
+		return opts, cleanup, impErr
 	}
 	if v := settings.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 		opts.FallbackRasterDPI = v.Float()
 	}
-	if ooxExport, hasOOX, err := ooxExportFromJS(settings); err != nil {
+	if hasOOX, err := applyOOXExportFromJS(&opts.OOXExport, settings); err != nil {
 		return opts, cleanup, err
 	} else if hasOOX {
-		opts.OOXExport = ooxExport
-		opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithOOXExport(ooxExport))
+		if opts.OOXExport.PreserveVectors == nil {
+			v := true
+			opts.OOXExport.PreserveVectors = &v
+		}
+		opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithOOXExport(opts.OOXExport))
 	}
 	if v := settings.Get("credentials"); !isNilValue(v) {
 		credentials, err := e.credentialsFromJS(v)
@@ -13749,6 +14707,8 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		cleanups = append(cleanups, func() { _ = input.Close() })
 		itemOpts := baseOpts
 		itemOpts.RendererOptions = slices.Clone(baseOpts.RendererOptions)
+		itemOpts.OOXImport = cloneWebUIOOXImportOptions(baseOpts.OOXImport)
+		itemOpts.OOXExport = cloneWebUIOOXExportOptions(baseOpts.OOXExport)
 		itemOptsVal := entry.Get("options")
 		if !isNilValue(itemOptsVal) && itemOptsVal.Type() == platformTypeObject {
 			parsed, clean, err := e.convertOptionsFromJS(itemOpts, itemOptsVal)
@@ -14281,38 +15241,84 @@ func (e *businessEngine) savePasswordFromJS(value platformValue) ([]byte, bool, 
 	return outPwd, keepPassword, nil
 }
 
-// saveDocument 分块写出当前编辑文档或指定页面，未编辑的外部源文档在有损模式下支持流式转换与加密输出
+// saveDocument 分块写出当前编辑文档或指定页面，未编辑的外部源文档支持流式有损压缩、Office导入选项重导与加密输出
 // 入参: args 数据写出回调、可选准备进度回调、可选页面索引、可选保存选项及取消检查
 // 返回: any 保存结果, error 错误信息
 func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
+	if e.currentSession == nil && e.currentEditor == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	var options ofdgo.WriteOptions
+	var saveOpts exportOptions
+	if len(args) > 3 && !isNilValue(args[3]) {
+		compArg := args[3]
+		if nested := args[3].Get("compression"); !isNilValue(nested) {
+			compArg = nested
+		}
+		if err := e.compressionFromJS(compArg, &options.Compression); err != nil {
+			return nil, err
+		}
+		outPwd, keepPassword, pwdErr := e.savePasswordFromJS(args[3])
+		if pwdErr != nil {
+			return nil, pwdErr
+		}
+		saveOpts.outputPassword = outPwd
+		saveOpts.keepPassword = keepPassword
+		defer clear(saveOpts.outputPassword)
+		skipHidden, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(args[3])
+		if skipErr != nil {
+			return nil, skipErr
+		}
+		saveOpts.skipHiddenSlides = skipHidden
+		saveOpts.hasSkipHiddenSlides = hasSkip
+		if e.currentSession != nil {
+			saveOpts.ooxImport = cloneWebUIOOXImportOptions(e.currentSession.sourceOOXImport)
+		}
+		hasImport, impErr := applyOOXImportFromJS(&saveOpts.ooxImport, args[3])
+		if impErr != nil {
+			return nil, impErr
+		}
+		saveOpts.hasOOXImport = hasImport
+		if v := args[3].Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
+			f := v.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+				return nil, fmt.Errorf("invalid fallbackRasterDPI %v", f)
+			}
+			saveOpts.fallbackRasterDPI = f
+		}
+	}
+	if len(e.sourcePassword) > 0 {
+		saveOpts.sourcePassword = slices.Clone(e.sourcePassword)
+		defer clear(saveOpts.sourcePassword)
+	}
+	saveOpts.sourceDecrypter = e.sourceDecrypter
 	if e.currentEditor == nil {
 		if e.currentSession == nil {
 			return nil, fmt.Errorf("ofd document is not opened")
 		}
-		var options ofdgo.WriteOptions
-		var outPwd []byte
-		var keepPassword bool
-		if len(args) > 3 {
-			if err := e.compressionFromJS(args[3], &options.Compression); err != nil {
-				return nil, err
+		sourceInput := e.currentSession.sourceInput
+		sourceFormat := e.currentSession.sourceFormat
+		if e.source != nil {
+			sourceInput = e.source.input
+			sourceFormat = e.source.format
+		}
+		if sourceFormat != ofdgo.FormatPPTX && ((saveOpts.hasSkipHiddenSlides && saveOpts.skipHiddenSlides) || (saveOpts.hasOOXImport && saveOpts.ooxImport.IncludeNotesSlides)) {
+			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
+		}
+		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || len(saveOpts.ooxImport.SheetFilter) > 0) {
+			return nil, fmt.Errorf("XLSX import options require an unedited XLSX source")
+		}
+		importChanged := e.currentSession.ooxImportOptionsChanged(saveOpts)
+		if importChanged {
+			if sourceInput == nil || !isOOXFormat(sourceFormat) {
+				return nil, fmt.Errorf("cannot apply changed Office import options without original Office source")
 			}
-			var pwdErr error
-			outPwd, keepPassword, pwdErr = e.savePasswordFromJS(args[3])
-			if pwdErr != nil {
-				return nil, pwdErr
-			}
-			defer clear(outPwd)
+			return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression, saveOpts)
 		}
 		hasIndices := len(args) > 2 && !isNilValue(args[2])
 		if !hasIndices && options.Compression.Mode == ofdgo.CompressionLossy && !e.currentSession.Reader.Encryption().Encrypted && len(e.sourcePassword) == 0 {
-			sourceInput := e.currentSession.sourceInput
-			sourceFormat := e.currentSession.sourceFormat
-			if e.source != nil {
-				sourceInput = e.source.input
-				sourceFormat = e.source.format
-			}
 			if sourceInput != nil && sourceFormat != "" {
-				return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression, outPwd, keepPassword)
+				return e.saveSourceCompressed(sourceInput, sourceFormat, args, options.Compression, saveOpts)
 			}
 		}
 		if e.source != nil {
@@ -14325,6 +15331,9 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		defer func() { _ = editor.Close() }()
 		e.syncEditorBackends(editor, e.currentSession.Renderer.Backends())
 		return e.saveEditor(editor, args)
+	}
+	if saveOpts.hasSkipHiddenSlides || saveOpts.hasOOXImport || (e.currentSession != nil && e.currentSession.ooxImportOptionsChanged(saveOpts)) {
+		return nil, fmt.Errorf("cannot apply Office import options in edit mode")
 	}
 	editor := e.currentEditor
 	mismatch, err := e.editorTargetMismatch()
@@ -14351,10 +15360,10 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 	return e.saveEditor(editor, args)
 }
 
-// saveSourceCompressed 将未编辑的明文外部源文档直接按有损压缩流式转为OFD，支持显式加密口令
-// 入参: input 源文档输入, format 源文档格式, args 写出回调、进度回调、页码、压缩选项与取消检查, compression 压缩配置, outPassword 可选输出加密口令, keepPassword 是否沿用原密码
+// saveSourceCompressed 将未编辑外部源文档按压缩与Office导入选项流式转为OFD，支持选页重算与显式加密口令
+// 入参: input 源文档输入, format 源文档格式, args 写出回调、进度回调、页码、保存选项与取消检查, compression 压缩配置, saveOpts 扩展导入与加密选项
 // 返回: any 保存结果, error 转换或写出错误
-func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string, args []platformValue, compression ofdgo.CompressionOptions, outPassword []byte, keepPassword bool) (any, error) {
+func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string, args []platformValue, compression ofdgo.CompressionOptions, saveOpts exportOptions) (any, error) {
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
 		return nil, fmt.Errorf("missing output callback")
 	}
@@ -14375,6 +15384,28 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 			return e.loadConversionFont(fontCallback, name)
 		}))
 	}
+	hasIndices := len(args) > 2 && !isNilValue(args[2])
+	if hasIndices && isOOXFormat(format) {
+		indices := e.indexesFromJS(args[2])
+		tempSess := &session{
+			Reader:                 e.currentSession.Reader,
+			Renderer:               e.currentSession.Renderer,
+			ctx:                    ctx,
+			sourceInput:            input,
+			sourceFormat:           format,
+			sourceSkipHiddenSlides: e.currentSession.sourceSkipHiddenSlides,
+			sourceOOXImport:        cloneWebUIOOXImportOptions(e.currentSession.sourceOOXImport),
+			doc:                    e.currentSession.doc,
+		}
+		ofdFmt := ofdgo.OutputFormat{Value: ofdgo.FormatOFD, Label: "OFD", Extension: "ofd", MIME: "application/ofd"}
+		if _, _, err := tempSess.exportOOXSource(ofdFmt, 0, saveOpts, ofdgo.OOXExportOptions{}, compression, e.runtime, writer, false, indices...); err != nil {
+			return nil, err
+		}
+		if err := writer.Flush(); err != nil {
+			return nil, err
+		}
+		return successResult(map[string]any{"mime": "application/ofd", "label": "OFD"}), nil
+	}
 	rendererOpts := []ofdgo.RendererOption{ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(sources...), ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends())}
 	var onProgress func(ofdgo.ConvertProgress) error
 	if len(args) > 1 {
@@ -14383,17 +15414,31 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 			return report(progress.Stage, progress.Completed, progress.Total)
 		}
 	}
-	_, err := ofdgo.Convert(ctx, input, writer, ofdgo.ConvertOptions{
-		Runtime:         e.runtime,
-		InputFormat:     format,
-		OutputFormat:    "ofd",
-		Compression:     compression,
-		Compatibility:   e.compatibility,
-		OutputPassword:  outPassword,
-		KeepPassword:    keepPassword,
-		RendererOptions: rendererOpts,
-		OnProgress:      onProgress,
-	})
+	skipHidden, ooxImport := e.currentSession.resolveExportOOXSourceOptions(saveOpts)
+	convertOpts := ofdgo.ConvertOptions{
+		Runtime:           e.runtime,
+		InputFormat:       format,
+		OutputFormat:      "ofd",
+		SkipHiddenSlides:  skipHidden,
+		OOXImport:         ooxImport,
+		FallbackRasterDPI: saveOpts.fallbackRasterDPI,
+		Compression:       compression,
+		Compatibility:     e.compatibility,
+		OutputPassword:    saveOpts.outputPassword,
+		KeepPassword:      saveOpts.keepPassword,
+		RendererOptions:   rendererOpts,
+		OnProgress:        onProgress,
+	}
+	if len(saveOpts.sourcePassword) > 0 || saveOpts.sourceDecrypter != nil {
+		var srcPwd []byte
+		if len(saveOpts.sourcePassword) > 0 {
+			srcPwd = slices.Clone(saveOpts.sourcePassword)
+			defer clear(srcPwd)
+		}
+		convertOpts.Credentials = &ofdgo.Credentials{Password: srcPwd, Decrypter: saveOpts.sourceDecrypter}
+		convertOpts.PasswordUTF8 = true
+	}
+	_, err := ofdgo.Convert(ctx, input, writer, convertOpts)
 	if err != nil {
 		return nil, err
 	}

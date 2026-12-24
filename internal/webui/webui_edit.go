@@ -10175,6 +10175,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		cancelSource := e.bindSourceOperation(pending)
 		defer cancelSource()
 		if pending.retry.Load() {
+			deletePendingImportSignatures(pending.importer)
 			if err := pending.importer.Reset(pending.operation); err != nil {
 				return nil, err
 			}
@@ -10220,6 +10221,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 				}
 				pending.markClosed()
 				if pending.importer != nil {
+					deletePendingImportSignatures(pending.importer)
 					_ = pending.importer.Close()
 					pending.importer = nil
 				}
@@ -10308,6 +10310,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		}
 		pending.input = nil
 		if pending.importer != nil {
+			deletePendingImportSignatures(pending.importer)
 			_ = pending.importer.Close()
 			pending.importer = nil
 		}
@@ -10666,6 +10669,9 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		if !sameDocument {
 			e.copiedObjects, e.copiedStyle = nil, nil
 			e.clearImport()
+		}
+		if sameDocument && len(e.currentSession.importedSignatures) > 0 {
+			nextSession.importedSignatures = slices.Clone(e.currentSession.importedSignatures)
 		}
 		nextSession.backend = e.currentSession.backend
 		if e.currentSession.fontFS != nil {
