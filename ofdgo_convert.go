@@ -93,7 +93,7 @@ type ConvertProgress struct {
 // FallbackRasterDPI指定导入局部合成与复杂画刷回退精度，0沿用渲染器DPI默认300dpi
 // Credentials用于受保护OFD、PDF及Office解密；PasswordUTF8启用PDF UTF-8口令标准准备
 // OutputPassword非空时对支持加密的输出格式(OFD/PDF/DOCX/XLSX/PPTX)启用加密写出(OFD使用GM/T0099 SM4，PDF使用AES-256，Office使用Agile AES-256)
-// KeepPassword为true且未显式指定OutputPassword时，若输入凭据含口令则自动沿用源口令加密输出
+// KeepPassword为true且未显式指定OutputPassword时，跨格式或非OFD同格式输出沿用源口令加密，OFD转OFD保持原样直通与原有加密继承
 // Pool可由多个独立转换共享，nil时不限制文件间并发
 // Runtime提供共享计算与缓存策略，显式Pool优先控制计算调度
 // 整份PDF同格式输出直接重写PDF对象，其余PDF先转换为OFD对象再输出
@@ -141,16 +141,17 @@ type ConvertOptions struct {
 	PageOutput        func(index int, export func(io.Writer) error) error
 }
 
-// ConvertReport 汇总源格式、输出格式、页数、字节数、转换警告及字体变更
+// ConvertReport 汇总源格式、输出格式、页数、字节数、转换警告、字体变更及导入数字签名结果
 // Unchanged表示无需转换或原样交付源文件，Bytes仅统计实际输出，不包含调用方额外封装
 type ConvertReport struct {
-	InputFormat  string       `json:"inputFormat"`
-	OutputFormat OutputFormat `json:"outputFormat"`
-	Pages        int          `json:"pages"`
-	Bytes        int64        `json:"bytes"`
-	Unchanged    bool         `json:"unchanged,omitempty"`
-	Warnings     []Diagnostic `json:"warnings,omitempty"`
-	FontChanges  []FontChange `json:"fontChanges,omitempty"`
+	InputFormat  string              `json:"inputFormat"`
+	OutputFormat OutputFormat        `json:"outputFormat"`
+	Pages        int                 `json:"pages"`
+	Bytes        int64               `json:"bytes"`
+	Unchanged    bool                `json:"unchanged,omitempty"`
+	Warnings     []Diagnostic        `json:"warnings,omitempty"`
+	FontChanges  []FontChange        `json:"fontChanges,omitempty"`
+	Signatures   []ImportedSignature `json:"signatures,omitempty"`
 }
 
 // ConversionPoolOptions 设置共享转换并行度及图像工作集预算
@@ -329,6 +330,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	if report.OutputFormat.Value == "" {
 		return report, fmt.Errorf("unsupported output format %s", options.OutputFormat)
 	}
+	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
+		return report, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
+	}
 	isXPSOutput := format == FormatXPS || format == FormatOXPS
 	if options.FontMode > FontExternal || options.FontMode != FontKeep && format != FormatOFD {
 		return report, fmt.Errorf("font processing requires OFD output with a valid mode")
@@ -415,9 +419,11 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			decrypter = options.Credentials.Decrypter
 		}
 	}
-	if password == nil || decrypter == nil {
+	if len(password) == 0 || decrypter == nil {
 		for _, cred := range parsedReaderOpts.credentials {
-			if password == nil && cred.Password != nil {
+			if len(password) == 0 && len(cred.Password) > 0 {
+				password = cred.Password
+			} else if password == nil && cred.Password != nil {
 				password = cred.Password
 			}
 			if decrypter == nil && cred.Decrypter != nil {
@@ -425,23 +431,51 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			}
 		}
 	}
+	sameOFD := report.InputFormat == FormatOFD && format == FormatOFD
+	var ooxEncInfo *ooxgo.EncryptionInfo
+	if isOOXInput {
+		var detErr error
+		ooxEncInfo, detErr = ooxgo.DetectEncryptionContext(ctx, operationInput, size)
+		if detErr != nil {
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+			return report, wrapOOXOpenError(detErr, len(password) > 0 || decrypter != nil)
+		}
+		encryptedOOX = ooxEncInfo != nil
+	}
 	var outPassword []byte
 	if len(options.OutputPassword) > 0 {
 		outPassword = slices.Clone(options.OutputPassword)
-	} else if options.KeepPassword && len(password) > 0 {
+	} else if options.KeepPassword && isOOXInput && encryptedOOX {
+		if !formatSupportsPasswordEncryption(format) {
+			return report, fmt.Errorf("cannot keep encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+		}
+		if !ooxEncInfo.PasswordProtected {
+			return report, fmt.Errorf("cannot preserve certificate encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+		}
+		if len(password) == 0 {
+			return report, fmt.Errorf("cannot keep password encryption without a password when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+		}
+		if ooxEncInfo.CertificateProtected {
+			unlocked, checkErr := ooxPasswordUnlocked(ctx, operationInput, size, ooxEncInfo, password)
+			if checkErr != nil {
+				return report, checkErr
+			}
+			if !unlocked {
+				return report, fmt.Errorf("cannot preserve certificate encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+			}
+		}
 		outPassword = slices.Clone(password)
 	}
-	defer clear(outPassword)
+	defer func() { clear(outPassword) }()
 	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
-	skipUnchanged := options.SkipUnchanged && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && !options.KeepPassword && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportOptionsActive(options.OOXImport)))
-	if !skipUnchanged && writer == nil && options.PageOutput == nil {
+	skipUnchanged := options.SkipUnchanged && report.InputFormat != FormatPDF && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && (!options.KeepPassword || sameOFD || isXPSInput || isOOXInput) && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportOptionsActive(options.OOXImport)))
+	maySkipPDF := report.InputFormat == FormatPDF && format == FormatPDF && options.SkipUnchanged && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
+	if !skipUnchanged && !maySkipPDF && writer == nil && options.PageOutput == nil {
 		return report, fmt.Errorf("missing output writer")
 	}
 	if isOOXInput && skipUnchanged {
-		_, ooxEnc, detErr := ooxgo.DetectFormat(operationInput, size)
-		if detErr != nil && ctx.Err() != nil {
-			return report, ctx.Err()
-		}
 		ooxOpenOpts := []ooxgo.ReaderOption{ooxgo.WithPassword(password), ooxgo.WithStrict(options.Strict)}
 		if decrypter != nil {
 			ooxOpenOpts = append(ooxOpenOpts, ooxgo.WithDecryptionKey(decrypter))
@@ -454,7 +488,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		if actual != "" {
 			report.InputFormat = actual
 		}
-		if !ooxEnc && actual != "" && actual == format {
+		if !encryptedOOX && actual != "" && actual == format {
 			pageCount, pageErr := ooxDoc.PageCount(ctx)
 			_ = ooxDoc.Close()
 			if pageErr != nil {
@@ -470,108 +504,19 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 	}
 	if report.InputFormat == FormatPDF && format == FormatPDF {
-		var warnMu sync.Mutex
-		var warnList []Diagnostic
-		warnSeen := make(map[Diagnostic]bool)
-		flushWarnings := func() {
-			warnMu.Lock()
-			if len(warnList) > 0 {
-				report.Warnings = slices.Clone(warnList)
-			}
-			warnMu.Unlock()
+		handled, pdfReport, pdfErr := convertPDFNative(ctx, operationInput, size, writer, options, password, outPassword, report, writeProgress)
+		if handled {
+			return pdfReport, pdfErr
 		}
-		pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx)}
-		if !options.Strict {
-			pdfOpts.Warning = func(w pdfgo.Diagnostic) {
-				if w.Message == "" {
-					return
-				}
-				entry := Diagnostic{Page: w.Page, Offset: w.Offset, Message: w.Message}
-				warnMu.Lock()
-				if !warnSeen[entry] {
-					warnSeen[entry] = true
-					warnList = append(warnList, entry)
-				}
-				warnMu.Unlock()
-			}
-		}
-		pdfReader, openErr := pdfgo.NewReaderWithOptions(operationInput, size, pdfOpts)
-		if openErr != nil {
-			flushWarnings()
-			return report, wrapPDFOpenError(openErr, len(password) > 0)
-		}
-		defer pdfReader.Close()
-		totalPages := 0
-		if pageErr := pdfReader.WalkPages(ctx, func(_ int, _ *pdfgo.Page) error { totalPages++; return nil }); pageErr != nil {
-			flushWarnings()
-			return report, pageErr
-		}
-		hasPageSelect := options.Pages != nil || strings.TrimSpace(options.PageRange) != ""
-		var selectedPages []int
-		if hasPageSelect {
-			selected := options.Pages
-			if strings.TrimSpace(options.PageRange) != "" {
-				var rErr error
-				selected, rErr = ParsePageRange(options.PageRange, totalPages)
-				if rErr != nil {
-					flushWarnings()
-					return report, rErr
-				}
-			}
-			var idxErr error
-			selectedPages, idxErr = exportPageIndices(totalPages, selected)
-			if idxErr != nil {
-				flushWarnings()
-				return report, idxErr
-			}
-			report.Pages = len(selectedPages)
-		} else {
-			report.Pages = totalPages
-		}
-		if skipUnchanged {
-			flushWarnings()
-			report.Unchanged = true
-			return report, nil
-		}
-		outWriter := writer
-		var outFlush func() error
-		if writer != nil {
-			switch writer.(type) {
-			case *bufio.Writer, *bytes.Buffer:
-			default:
-				bw := acquireConvertBufioWriter(writer)
-				defer releaseConvertBufioWriter(bw)
-				outWriter = bw
-				outFlush = bw.Flush
-			}
-		}
-		optOpts := pdfgo.OptimizeOptions{
-			Compression:         options.Compression.pdfOptions(),
-			Creator:             ofdCreator,
-			OnProgress:          writeProgress,
-			AllowVersionUpgrade: options.Compression.Mode != CompressionUnchanged,
-		}
-		var result pdfgo.OptimizeReport
-		var optimizeErr error
-		if hasPageSelect || len(outPassword) > 0 {
-			rewriteOpts := pdfgo.RewriteOptions{Pages: selectedPages, Optimization: optOpts}
-			if len(outPassword) > 0 {
-				encPwd := slices.Clone(outPassword)
-				defer clear(encPwd)
-				rewriteOpts.Encryption = &pdfgo.EncryptionOptions{UserPassword: encPwd, OwnerPassword: encPwd}
-			}
-			result, optimizeErr = pdfReader.RewriteTo(ctx, outWriter, rewriteOpts)
-		} else {
-			result, optimizeErr = pdfReader.OptimizeTo(ctx, outWriter, optOpts)
-		}
-		if optimizeErr == nil && outFlush != nil {
-			optimizeErr = outFlush()
-		}
-		flushWarnings()
-		report.Bytes, report.Unchanged = result.Bytes, result.Preserved
-		return report, optimizeErr
 	}
 	if report.InputFormat == FormatPDF && (format == FormatDOCX || format == FormatXLSX || format == FormatPPTX) && (options.Backends == nil || rendererUsesDefaultBackends(*options.Backends)) {
+		if len(outPassword) == 0 && options.KeepPassword {
+			keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, password, options.PasswordUTF8)
+			if encErr != nil {
+				return report, encErr
+			}
+			outPassword = keptPwd
+		}
 		return convertPDFDirectToOOX(ctx, operationInput, size, writer, format, options, password, outPassword, report, progress)
 	}
 	if isXPSInput && isXPSOutput {
@@ -599,6 +544,31 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			return report, err
 		}
 		defer reader.Close()
+		encInfo := reader.Encryption()
+		if len(outPassword) == 0 && options.KeepPassword && !sameOFD && encInfo.Encrypted {
+			if !formatSupportsPasswordEncryption(format) {
+				return report, fmt.Errorf("cannot keep encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+			}
+			if !ofdPasswordEncrypted(encInfo) {
+				return report, fmt.Errorf("cannot preserve certificate encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+			}
+			if reader.encryption != nil && reader.encryption.options != nil && len(reader.encryption.options.Password) > 0 {
+				outPassword = slices.Clone(reader.encryption.options.Password)
+			} else if len(password) > 0 {
+				if decrypter != nil {
+					unlocked, checkErr := ofdPasswordUnlocked(ctx, operationInput, password, options.Compatibility)
+					if checkErr != nil {
+						return report, checkErr
+					}
+					if !unlocked {
+						return report, fmt.Errorf("cannot preserve certificate encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+					}
+				}
+				outPassword = slices.Clone(password)
+			} else {
+				return report, fmt.Errorf("cannot keep password encryption without a password when converting to %s: %w", format, ErrEncryptionPolicyRequired)
+			}
+		}
 		count, err = reader.DocumentPageCountContext(ctx, reader.documentIndex)
 		if err != nil {
 			return report, err
@@ -633,6 +603,13 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		var importReport ImportReport
 		if report.InputFormat == FormatPDF {
+			if len(outPassword) == 0 && options.KeepPassword {
+				keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, password, options.PasswordUTF8)
+				if encErr != nil {
+					return report, encErr
+				}
+				outPassword = keptPwd
+			}
 			editor, importReport, pushedPages, err = importPDFForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
 		} else if isOOXInput {
 			editor, importReport, pushedPages, err = importOOXForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
@@ -643,6 +620,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			editor, importReport, pushedPages, err = importXPSForConvert(ctx, operationInput, importOpts, options.Pages, options.PageRange)
 		}
 		report.Warnings = importReport.Warnings
+		if len(importReport.Signatures) > 0 {
+			report.Signatures = slices.Clone(importReport.Signatures)
+		}
 		importedPages = importReport.Pages
 		if err != nil {
 			return report, err
@@ -1499,7 +1479,7 @@ func detectFormatContext(ctx context.Context, input *Input, compatibility Compat
 			return FormatPDF, nil
 		}
 		if len(data) >= len(ooxCFBMagic) && bytes.Equal(data[:len(ooxCFBMagic)], ooxCFBMagic[:]) {
-			if _, encrypted, ooxErr := ooxgo.DetectFormat(input, size); ooxErr == nil && encrypted {
+			if encInfo, ooxErr := ooxgo.DetectEncryptionContext(ctx, input, size); ooxErr == nil && encInfo != nil {
 				return "", fmt.Errorf("%w: %w", ErrOOXPassword, ErrCredentialsRequired)
 			} else if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -2131,6 +2111,13 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		if item.OOXImport.IncludeNotesSlides {
 			opts.OOXImport.IncludeNotesSlides = true
 		}
+		if strings.TrimSpace(item.OOXImport.RevisionMode) != "" {
+			opts.OOXImport.RevisionMode = item.OOXImport.RevisionMode
+		}
+		if item.OOXImport.ShowComments != nil {
+			v := *item.OOXImport.ShowComments
+			opts.OOXImport.ShowComments = &v
+		}
 		if item.OOXImport.SignatureVerifyOptions != nil {
 			opts.OOXImport.SignatureVerifyOptions = cloneX509VerifyOptions(item.OOXImport.SignatureVerifyOptions)
 		}
@@ -2188,6 +2175,231 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		opts.RendererOptions = append(sharedRenderOpts, opts.RendererOptions...)
 	}
 	return opts
+}
+
+// formatSupportsPasswordEncryption 判断输出格式是否支持口令加密写出
+// 入参: format 规范化输出格式标识
+// 返回: bool 是否支持口令加密
+func formatSupportsPasswordEncryption(format string) bool {
+	switch format {
+	case FormatOFD, FormatPDF, FormatDOCX, FormatXLSX, FormatPPTX:
+		return true
+	default:
+		return false
+	}
+}
+
+// ooxPasswordUnlocked 判断混合加密Office文档能否由给定口令单独解锁
+// 入参: ctx 取消上下文, input 随机输入源, size 输入字节长度, encInfo 已探测加密元数据, password 候选口令
+// 返回: bool 口令是否有效, error 取消或非口令探测错误
+func ooxPasswordUnlocked(ctx context.Context, input *Input, size int64, encInfo *ooxgo.EncryptionInfo, password []byte) (bool, error) {
+	if encInfo == nil || !encInfo.PasswordProtected || len(password) == 0 {
+		return false, nil
+	}
+	rd, err := ooxgo.OpenContext(ctx, input, size, ooxgo.WithPassword(password))
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(err, ooxgo.ErrInvalidPassword) || errors.Is(err, ooxgo.ErrEncrypted) || errors.Is(err, ooxgo.ErrInvalidKey) {
+			return false, nil
+		}
+		return false, wrapOOXOpenError(err, true)
+	}
+	_ = rd.Close()
+	return true, nil
+}
+
+// ofdPasswordUnlocked 判断多用户或混合加密OFD能否由给定口令单独解锁
+// 入参: ctx 取消上下文, input 随机输入源, password 候选口令, compat 非标准兼容选项
+// 返回: bool 口令是否有效, error 取消或非凭据读取错误
+func ofdPasswordUnlocked(ctx context.Context, input *Input, password []byte, compat CompatibilityOptions) (bool, error) {
+	if len(password) == 0 {
+		return false, nil
+	}
+	rd, err := NewReaderContext(ctx, input, WithCredentials(Credentials{Password: password}), WithCompatibility(compat))
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrCredentialsRequired) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = rd.Close()
+	return true, nil
+}
+
+// resolvePDFKeepPassword 在KeepPassword启用时按PDF真实加密态解析输出口令或拦截不可保留的加密转换
+// 入参: input 随机输入源, size 输入长度, targetFormat 目标输出格式, password 源解密口令, passwordUTF8 是否按UTF-8编码
+// 返回: []byte 应沿用的输出口令, error 打开错误或加密策略拒绝错误
+func resolvePDFKeepPassword(input *Input, size int64, targetFormat string, password []byte, passwordUTF8 bool) ([]byte, error) {
+	pdfEnc, encErr := pdfInputEncrypted(input, size, password, passwordUTF8)
+	if encErr != nil {
+		return nil, encErr
+	}
+	if !pdfEnc {
+		return nil, nil
+	}
+	if !formatSupportsPasswordEncryption(targetFormat) {
+		return nil, fmt.Errorf("cannot keep encryption when converting to %s: %w", targetFormat, ErrEncryptionPolicyRequired)
+	}
+	if len(password) == 0 {
+		return nil, fmt.Errorf("cannot preserve owner-only PDF encryption when converting to %s: %w", targetFormat, ErrEncryptionPolicyRequired)
+	}
+	return slices.Clone(password), nil
+}
+
+// convertPDFNative 处理PDF同格式原生重写、选页与保留加密，遇到显式脱密请求时返回handled=false交由通用明文管道写出
+// 入参: ctx 取消上下文, input 随机输入源, size 输入字节长度, writer 输出流, options 转换选项, password 源解密口令, outPassword 显式输出口令, report 转换报告模板, writeProgress 写出进度回调
+// 返回: bool 是否已由原生通道完成处理, ConvertReport 转换报告, error 错误信息
+func convertPDFNative(ctx context.Context, input *Input, size int64, writer io.Writer, options ConvertOptions, password, outPassword []byte, report ConvertReport, writeProgress func(string, int, int) error) (bool, ConvertReport, error) {
+	var warnMu sync.Mutex
+	var warnList []Diagnostic
+	warnSeen := make(map[Diagnostic]bool)
+	flushWarnings := func() {
+		warnMu.Lock()
+		if len(warnList) > 0 {
+			report.Warnings = slices.Clone(warnList)
+		}
+		warnMu.Unlock()
+	}
+	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx)}
+	if !options.Strict {
+		pdfOpts.Warning = func(w pdfgo.Diagnostic) {
+			if w.Message == "" {
+				return
+			}
+			entry := Diagnostic{Page: w.Page, Offset: w.Offset, Message: w.Message}
+			warnMu.Lock()
+			if !warnSeen[entry] {
+				warnSeen[entry] = true
+				warnList = append(warnList, entry)
+			}
+			warnMu.Unlock()
+		}
+	}
+	pdfReader, openErr := pdfgo.NewReaderWithOptions(input, size, pdfOpts)
+	if openErr != nil {
+		flushWarnings()
+		return true, report, wrapPDFOpenError(openErr, len(password) > 0)
+	}
+	defer pdfReader.Close()
+	pdfEncrypted := pdfReader.Encryption() != nil
+	if pdfEncrypted && !options.KeepPassword && len(outPassword) == 0 {
+		if writer == nil {
+			flushWarnings()
+			return true, report, fmt.Errorf("missing output writer")
+		}
+		return false, report, nil
+	}
+	var effectiveOutPwd []byte
+	if len(outPassword) > 0 {
+		effectiveOutPwd = slices.Clone(outPassword)
+	} else if options.KeepPassword && len(password) > 0 && pdfEncrypted {
+		effectiveOutPwd = slices.Clone(password)
+	}
+	defer clear(effectiveOutPwd)
+	totalPages := 0
+	if pageErr := pdfReader.WalkPages(ctx, func(_ int, _ *pdfgo.Page) error { totalPages++; return nil }); pageErr != nil {
+		flushWarnings()
+		return true, report, pageErr
+	}
+	hasPageSelect := options.Pages != nil || strings.TrimSpace(options.PageRange) != ""
+	var selectedPages []int
+	if hasPageSelect {
+		selected := options.Pages
+		if strings.TrimSpace(options.PageRange) != "" {
+			var rErr error
+			selected, rErr = ParsePageRange(options.PageRange, totalPages)
+			if rErr != nil {
+				flushWarnings()
+				return true, report, rErr
+			}
+		}
+		var idxErr error
+		selectedPages, idxErr = exportPageIndices(totalPages, selected)
+		if idxErr != nil {
+			flushWarnings()
+			return true, report, idxErr
+		}
+		report.Pages = len(selectedPages)
+	} else {
+		report.Pages = totalPages
+	}
+	if options.SkipUnchanged && options.Compression.Mode == CompressionUnchanged && !hasPageSelect && len(options.OutputPassword) == 0 && (!pdfEncrypted || options.KeepPassword) {
+		flushWarnings()
+		report.Unchanged = true
+		return true, report, nil
+	}
+	if writer == nil {
+		flushWarnings()
+		return true, report, fmt.Errorf("missing output writer")
+	}
+	outWriter := writer
+	var outFlush func() error
+	if writer != nil {
+		switch writer.(type) {
+		case *bufio.Writer, *bytes.Buffer:
+		default:
+			bw := acquireConvertBufioWriter(writer)
+			defer releaseConvertBufioWriter(bw)
+			outWriter = bw
+			outFlush = bw.Flush
+		}
+	}
+	optOpts := pdfgo.OptimizeOptions{
+		Compression:         options.Compression.pdfOptions(),
+		Creator:             ofdCreator,
+		OnProgress:          writeProgress,
+		AllowVersionUpgrade: options.Compression.Mode != CompressionUnchanged,
+	}
+	var result pdfgo.OptimizeReport
+	var optimizeErr error
+	if hasPageSelect || len(effectiveOutPwd) > 0 {
+		rewriteOpts := pdfgo.RewriteOptions{Pages: selectedPages, Optimization: optOpts}
+		if len(effectiveOutPwd) > 0 {
+			encPwd := slices.Clone(effectiveOutPwd)
+			defer clear(encPwd)
+			rewriteOpts.Encryption = &pdfgo.EncryptionOptions{UserPassword: encPwd, OwnerPassword: encPwd}
+		}
+		result, optimizeErr = pdfReader.RewriteTo(ctx, outWriter, rewriteOpts)
+	} else {
+		result, optimizeErr = pdfReader.OptimizeTo(ctx, outWriter, optOpts)
+	}
+	if optimizeErr == nil && outFlush != nil {
+		optimizeErr = outFlush()
+	}
+	flushWarnings()
+	report.Bytes, report.Unchanged = result.Bytes, result.Preserved
+	return true, report, optimizeErr
+}
+
+// pdfInputEncrypted 检测PDF输入源是否实际处于加密状态，避免KeepPassword误加密明文文档
+// 入参: input 随机输入源, size 输入字节数, password 可选解密口令, passwordUTF8 口令是否按UTF-8编码
+// 返回: bool 源PDF是否实际加密, error 打开或口令错误
+func pdfInputEncrypted(input *Input, size int64, password []byte, passwordUTF8 bool) (bool, error) {
+	pdfReader, err := pdfgo.NewReaderWithOptions(input, size, pdfgo.ReaderOptions{Password: password, PasswordUTF8: passwordUTF8, Workers: 1, CachePolicy: pdfgo.CacheStreaming})
+	if err != nil {
+		return false, wrapPDFOpenError(err, len(password) > 0)
+	}
+	encrypted := pdfReader.Encryption() != nil
+	_ = pdfReader.Close()
+	return encrypted, nil
+}
+
+// ofdPasswordEncrypted 判断OFD加密状态是否包含口令保护，避免无口令或纯证书OFD误沿用备用口令
+// 入参: info OFD加密摘要信息
+// 返回: bool 是否含口令加密保护
+func ofdPasswordEncrypted(info EncryptionInfo) bool {
+	if !info.Encrypted {
+		return false
+	}
+	if len(info.Methods) == 0 && info.Method == "" {
+		return true
+	}
+	return info.Method == "1.1.1" || slices.Contains(info.Methods, "1.1.1")
 }
 
 // parallelism 返回有效的并发上限，零值配置回退到GOMAXPROCS

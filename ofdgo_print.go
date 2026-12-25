@@ -1321,7 +1321,7 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 		return fmt.Errorf("missing print writer")
 	}
 	out := convertWriter{ctx: ctx, writer: writer, count: new(int64)}
-	if _, err := fmt.Fprintf(out, "<!doctype html><html><head><meta charset=\"utf-8\"><title>%s</title><style>html,body{margin:0;padding:0;background:white}*{box-sizing:border-box}section{break-after:page;overflow:hidden;print-color-adjust:exact;-webkit-print-color-adjust:exact}section:last-child{break-after:auto}svg.sheet{display:block;width:100%%;height:100%%}@media screen{section{margin:12px auto;box-shadow:0 0 4px #888}}</style><style>", html.EscapeString(title)); err != nil {
+	if _, err := fmt.Fprintf(out, `<!doctype html><html><head><meta charset="utf-8"><meta name="generator" content="`+ofdCreator+`"><title>%s</title><style>html,body{margin:0;padding:0;background:white}*{box-sizing:border-box}section{break-after:page;overflow:hidden;print-color-adjust:exact;-webkit-print-color-adjust:exact}section:last-child{break-after:auto}svg.sheet{display:block;width:100%%;height:100%%}@media screen{section{margin:12px auto;box-shadow:0 0 4px #888}}</style><style>`, html.EscapeString(title)); err != nil {
 		return err
 	}
 	for i, side := range p.layout.Sides {
@@ -1396,8 +1396,12 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 			sheets[i].Placements = append(sheets[i].Placements, codecpdf.PrintPlacement{Page: placement.PageIndex, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
 		}
 	}
+	info, err := buildPDFInfoDict(worker)
+	if err != nil {
+		return err
+	}
 	if raster {
-		if err := codecpdf.WritePrintImages(ctx, writer, sheets, func(i int) (image.Image, error) { return p.renderPrintImageWith(ctx, worker, i, p.options.DPI) }); err != nil {
+		if err := codecpdf.WritePrintImages(ctx, writer, sheets, info, func(i int) (image.Image, error) { return p.renderPrintImageWith(ctx, worker, i, p.options.DPI) }); err != nil {
 			return err
 		}
 		ok = true
@@ -1412,7 +1416,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
 	if len(indices) == 0 {
-		if err := codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets); err != nil {
+		if err := codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets, info); err != nil {
 			return err
 		}
 		ok = true
@@ -1428,7 +1432,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
 		}
 	}
-	if err := codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets); err != nil {
+	if err := codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets, info); err != nil {
 		return err
 	}
 	ok = true
@@ -1627,7 +1631,7 @@ func (p *PrintDocument) renderPrintSVGWith(ctx context.Context, worker *Renderer
 		return fmt.Errorf("svg: %w", ErrBackendUnavailable)
 	}
 	out := bufio.NewWriter(convertWriter{ctx: ctx, writer: writer, count: new(int64)})
-	if _, err := fmt.Fprintf(out, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g"><rect width="100%%" height="100%%" fill="white"/>`, side.Width, side.Height, side.Width, side.Height); err != nil {
+	if _, err := fmt.Fprintf(out, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g">`+svgCreatorMetadata+`<rect width="100%%" height="100%%" fill="white"/>`, side.Width, side.Height, side.Width, side.Height); err != nil {
 		return err
 	}
 	if p.options.Raster || p.options.Grayscale {

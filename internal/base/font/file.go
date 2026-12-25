@@ -235,7 +235,20 @@ func ReadLocalizedFacesAt(reader io.ReaderAt, size int64, platform, language uin
 // 入参: data OpenType数据, index 零起始字体索引
 // 返回: []byte 独立字体数据, error 格式或索引错误
 func ExtractFace(data []byte, index int) ([]byte, error) {
-	cloneUnchanged := true
+	return extractFace(data, index, true)
+}
+
+// ExtractFaceImmutable 提取调用方保证只读不可变字节中的单字体或集合项，未改写表时免克隆直返
+// 入参: data 只读OpenType数据, index 零起始字体索引
+// 返回: []byte 只读字体数据, error 格式或索引错误
+func ExtractFaceImmutable(data []byte, index int) ([]byte, error) {
+	return extractFace(data, index, false)
+}
+
+// extractFace 按指定隔离策略提取单字体或集合项并规范字符映射
+// 入参: data OpenType数据, index 零起始字体索引, cloneUnchanged 未修改时是否克隆副本
+// 返回: []byte 字体数据, error 格式或索引错误
+func extractFace(data []byte, index int, cloneUnchanged bool) ([]byte, error) {
 	if bytes.HasPrefix(data, []byte("ttcf")) {
 		var err error
 		data, err = ExtractCollectionFont(data, index)

@@ -136,6 +136,55 @@ func annotationInfo(index int, pageID string, annotation Annotation) AnnotationI
 	}
 }
 
+// yieldPageBlockPtrs 递归按绘制顺序遍历页块中的图形对象指针
+// 入参: block 页块, prefix 父级页块标识栈, yield 回调函数
+// 返回: bool 是否继续遍历
+func yieldPageBlockPtrs(block *PageBlock, prefix []string, yield func(*GraphicObject) bool) bool {
+	stack := append(slices.Clone(prefix), block.ID)
+	if len(block.Objects) != 0 {
+		for i := range block.Objects {
+			item := block.Objects[i]
+			if len(item.pageBlocks) == 0 {
+				item.pageBlocks = stack
+			}
+			if !yield(&item) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range block.TextObject {
+		item := GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.PathObject {
+		item := GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.ImageObject {
+		item := GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.CompositeObject {
+		item := GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.PageBlock {
+		if !yieldPageBlockPtrs(&block.PageBlock[i], stack, yield) {
+			return false
+		}
+	}
+	return true
+}
+
 // UnmarshalXML 解析注释入口，按命名空间读取直接页面引用
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解析错误
@@ -443,55 +492,6 @@ func (a *Appearance) objects() iter.Seq[*GraphicObject] {
 	}
 }
 
-// yieldPageBlockPtrs 递归按绘制顺序遍历页块中的图形对象指针
-// 入参: block 页块, prefix 父级页块标识栈, yield 回调函数
-// 返回: bool 是否继续遍历
-func yieldPageBlockPtrs(block *PageBlock, prefix []string, yield func(*GraphicObject) bool) bool {
-	stack := append(slices.Clone(prefix), block.ID)
-	if len(block.Objects) != 0 {
-		for i := range block.Objects {
-			item := block.Objects[i]
-			if len(item.pageBlocks) == 0 {
-				item.pageBlocks = stack
-			}
-			if !yield(&item) {
-				return false
-			}
-		}
-		return true
-	}
-	for i := range block.TextObject {
-		item := GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for i := range block.PathObject {
-		item := GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for i := range block.ImageObject {
-		item := GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for i := range block.CompositeObject {
-		item := GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for i := range block.PageBlock {
-		if !yieldPageBlockPtrs(&block.PageBlock[i], stack, yield) {
-			return false
-		}
-	}
-	return true
-}
-
 // ensureAnnotationIndexContext 按需读取文档注释入口索引，不解析分页外观内容
 // 入参: ctx 取消上下文
 // 返回: error 结构读取或取消错误
@@ -714,41 +714,6 @@ func (r *Reader) pageAnnotationsContext(ctx context.Context, pageID string) ([]A
 	r.pageAnnotsLoaded[resolvedID] = true
 	r.pageAnnotsLoaded[pageID] = true
 	return r.annots[resolvedID], nil
-}
-
-// seedPageAnnotations 在只读渲染工作协程中注入已预解析的页面批注，避免跨工作协程重复解码同一PageAnnot文件
-// 入参: pageID 页面标识, loaded 已解析的只读批注列表
-func (r *Reader) seedPageAnnotations(pageID string, loaded []Annotation) {
-	if r == nil || pageID == "" {
-		return
-	}
-	resolvedID := r.resolveAnnotPageID(pageID)
-	if r.pageAnnotsLoaded != nil && (r.pageAnnotsLoaded[resolvedID] || r.pageAnnotsLoaded[pageID]) {
-		return
-	}
-	if r.annots == nil {
-		r.annots = make(map[string][]Annotation)
-	}
-	if len(loaded) > 0 {
-		if existing := r.annots[resolvedID]; len(existing) == 0 {
-			r.annots[resolvedID] = loaded
-		} else {
-			r.annots[resolvedID] = slices.Concat(existing, loaded)
-		}
-		if r.annotCanon != nil {
-			if canon := editorResourceID(resolvedID); canon != "" {
-				if prev, exists := r.annotCanon[canon]; !exists || resolvedID < prev {
-					r.annotCanon[canon] = resolvedID
-				}
-			}
-			r.annotCanonLen = len(r.annots)
-		}
-	}
-	if r.pageAnnotsLoaded == nil {
-		r.pageAnnotsLoaded = make(map[string]bool)
-	}
-	r.pageAnnotsLoaded[resolvedID] = true
-	r.pageAnnotsLoaded[pageID] = true
 }
 
 // ensureAllAnnotationsContext 补齐当前文档全部尚未加载的分页注释

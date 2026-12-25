@@ -5653,6 +5653,14 @@ const AI_TOOLS = [
 				ooxExcelShowGridLines: { type: "boolean", description: "XLSX源文档是否显式显示或隐藏网格线" },
 				ooxSheetFilter: { type: "array", items: { type: "string" }, description: "XLSX源文档筛选导出的工作表名称列表" },
 				ooxIncludeNotesSlides: { type: "boolean", description: "PPTX源文档是否包含备注页" },
+				revisionMode: {
+					type: "string",
+					enum: ["all", "none", "original", "simple", "final"],
+					description: "DOCX源文档修订痕迹视图模式：all全部、none无痕、original原始、simple简明、final最终",
+				},
+				showComments: { type: "boolean", description: "DOCX源文档是否显示批注气泡" },
+				outputPassword: { type: "string", description: "可选输出加密口令（支持OFD/PDF/DOCX/XLSX/PPTX），留空不设新口令" },
+				keepPassword: { type: "boolean", description: "原文档已加密且未设新口令时是否保留原口令或原证书加密（Office证书加密仅支持在导出Office格式时保留，导出OFD/PDF不可保留）" },
 				pages: { type: "string", description: "可选页码范围如1-3,5，留空为全部页" },
 				dpi: { type: "number", description: "可选图片导出DPI，如150或300" },
 				fallbackRasterDPI: { type: "number", description: "可选复杂图元回退光栅DPI" },
@@ -5660,7 +5668,7 @@ const AI_TOOLS = [
 			required: ["format"],
 		},
 		async run(ctx, args) {
-			ctx.requireDoc();
+			const st = ctx.requireDoc();
 			const format = String(args.format || "").trim().toLowerCase();
 			const allowedFormats = new Set(["ofd", "pdf", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"]);
 			if (!allowedFormats.has(format)) throw new Error(`不支持的目标格式：${format || "空"}`);
@@ -5705,6 +5713,41 @@ const AI_TOOLS = [
 				options.ooxSheetFilter = args.ooxSheetFilter.split(/[,，]/).map(v => v.trim()).filter(Boolean);
 			}
 			if (typeof args.ooxIncludeNotesSlides === "boolean") options.ooxIncludeNotesSlides = args.ooxIncludeNotesSlides;
+			if (typeof args.revisionMode === "string" && args.revisionMode.trim()) {
+				const revisionMode = args.revisionMode.trim().toLowerCase();
+				if (!["all", "none", "original", "simple", "final"].includes(revisionMode)) {
+					throw new Error(`无效的修订视图模式：${args.revisionMode}`);
+				}
+				options.revisionMode = revisionMode;
+			}
+			if (typeof args.showComments === "boolean") options.showComments = args.showComments;
+			const supportsPassword = format === "ofd" || format === "pdf" || isOOX;
+			const hasOutputPassword = typeof args.outputPassword === "string" && args.outputPassword.length > 0;
+			if (hasOutputPassword && !supportsPassword) {
+				throw new Error(`目标格式${format.toUpperCase()}不支持口令加密，请移除outputPassword参数`);
+			}
+			const docEnc = st.doc?.encryption;
+			const docFormat = String(st.sourceFormat || st.doc?.format || "").toLowerCase();
+			const encMethods = Array.isArray(docEnc?.methods) && docEnc.methods.length ? docEnc.methods : docEnc?.method ? [docEnc.method] : [];
+			const canKeepEncryption = Boolean(docEnc?.encrypted && !docEnc?.policyRequired) && (
+				format === "ofd"
+					? !docEnc.sourceCertOnly
+					: supportsPassword && (
+						(encMethods.length === 1 && encMethods[0] === "1.1.1")
+						|| (encMethods.length === 1 && encMethods[0] === "1.1.2" && ["docx", "xlsx", "pptx"].includes(docFormat) && isOOX && Boolean(docEnc.sourceCertOnly && docEnc.sourceCertReencrypt))
+					)
+			);
+			if (args.keepPassword === true && !hasOutputPassword && docEnc?.encrypted && !canKeepEncryption) {
+				if (docEnc.sourceCertOnly && format === "ofd") {
+					throw new Error("当前文档为Office证书加密，导出OFD无法保留原证书加密；请指定outputPassword或将keepPassword设为false以明文导出");
+				}
+				if (docEnc.sourceCertOnly && isOOX && !docEnc.sourceCertReencrypt) {
+					throw new Error(`当前文档缺少可用的RSA证书，导出${format.toUpperCase()}无法保留原证书加密；请指定outputPassword或将keepPassword设为false以明文导出`);
+				}
+				throw new Error(`当前文档加密方式无法在导出${format.toUpperCase()}时保留原加密；请指定outputPassword或将keepPassword设为false以明文导出`);
+			}
+			if (hasOutputPassword) options.outputPassword = args.outputPassword;
+			if (typeof args.keepPassword === "boolean") options.keepPassword = args.keepPassword && canKeepEncryption;
 			if (Number.isFinite(Number(args.dpi)) && Number(args.dpi) > 0) options.dpi = Number(args.dpi);
 			if (Number.isFinite(Number(args.fallbackRasterDPI)) && Number(args.fallbackRasterDPI) > 0) options.fallbackRasterDPI = Number(args.fallbackRasterDPI);
 			const exported = await ctx.exportDocument(format, indices, options);
@@ -5714,11 +5757,15 @@ const AI_TOOLS = [
 				}
 				throw new Error(exported?.error || "导出失败");
 			}
+			const effectiveKeepPassword = !hasOutputPassword && options.keepPassword === true && canKeepEncryption;
+			const preservedOFDEncryption = format === "ofd" && args.keepPassword !== false && Boolean(docEnc?.encrypted && !docEnc?.sourceCertOnly && !docEnc?.policyRequired) && !hasOutputPassword;
+			const encryptedOutput = typeof exported.encrypted === "boolean" ? exported.encrypted : (hasOutputPassword || effectiveKeepPassword || preservedOFDEncryption);
 			const layoutLabels = { auto: "自动", flow: "流式", exact: "保真" };
 			const compLabels = { unchanged: "原始", lossless: "无损", light: "轻压", medium: "均衡", strong: "强压" };
 			const parts = [format.toUpperCase()];
 			if (compressionPreset !== "unchanged") parts.push(compLabels[compressionPreset]);
 			if (isOOX && ooxLayout !== "auto") parts.push(layoutLabels[ooxLayout]);
+			if (encryptedOutput) parts.push("加密");
 			if (indices) parts.push(`${indices.length}页`);
 			return {
 				detail: parts.join(" · "),
@@ -5733,9 +5780,66 @@ const AI_TOOLS = [
 					...(typeof options.ooxExcelShowGridLines === "boolean" ? { ooxExcelShowGridLines: options.ooxExcelShowGridLines } : {}),
 					...(Array.isArray(options.ooxSheetFilter) ? { ooxSheetFilter: options.ooxSheetFilter } : {}),
 					...(typeof options.ooxIncludeNotesSlides === "boolean" ? { ooxIncludeNotesSlides: options.ooxIncludeNotesSlides } : {}),
+					...(options.revisionMode ? { revisionMode: options.revisionMode } : {}),
+					...(typeof options.showComments === "boolean" ? { showComments: options.showComments } : {}),
+					...(hasOutputPassword ? { outputPasswordProtected: true } : {}),
+					...(typeof args.keepPassword === "boolean" ? { keepPassword: effectiveKeepPassword } : {}),
+					encrypted: encryptedOutput,
 					...(indices ? { pages: indices.map(i => i + 1) } : {}),
 				},
 			};
+		},
+	},
+	{
+		name: "inspect_office_source",
+		label: () => "检查Office源",
+		description: "只读检查当前未编辑外部Office文档（DOCX/XLSX/PPTX及其宏/模板变体）的原生结构、变体/模板/宏标记、敏感度标签与导入签名：XLSX返回工作表列表/维度/指定区域单元格公式与原始值；DOCX返回修订与批注回复；PPTX返回幻灯片数/隐藏页/备注与批注。",
+		parameters: {
+			type: "object",
+			properties: {
+				sheet: { type: "string", description: "XLSX指定工作表名称（可选）" },
+				sheetIndex: { type: "integer", description: "XLSX指定工作表序号，从1开始（可选）" },
+				range: { type: "string", description: "XLSX单元格区域如A1:F20或单格B2（可选）" },
+				includeCells: { type: "boolean", description: "XLSX未指定工作表/区域时是否返回首表单元格（可选）" },
+				maxCells: { type: "integer", description: "XLSX最多返回单元格数量，默认200，上限1000（可选）" },
+				slide: { type: "integer", description: "PPTX指定幻灯片页码，从1开始，省略返回全部页（可选）" },
+			},
+		},
+		async run(ctx, args) {
+			const st = ctx.requireDoc();
+			if (st.editing) throw new Error("当前处于编辑状态，仅支持只读检查未编辑的外部Office源文档");
+			const fmt = String(st.sourceFormat || st.doc?.format || "").toLowerCase();
+			if (!["docx", "xlsx", "pptx"].includes(fmt)) {
+				throw new Error("当前文档不是外部Office文档（DOCX/XLSX/PPTX）");
+			}
+			const req = {};
+			if (typeof args.sheet === "string" && args.sheet.trim()) req.sheet = args.sheet.trim();
+			if (args.sheetIndex !== undefined && args.sheetIndex !== null) {
+				const idx = Number(args.sheetIndex);
+				if (!Number.isInteger(idx) || idx < 1) throw new Error(`无效的工作表序号：${args.sheetIndex}`);
+				req.sheetIndex = idx - 1;
+			}
+			if (typeof args.range === "string" && args.range.trim()) req.range = args.range.trim();
+			if (typeof args.includeCells === "boolean") req.includeCells = args.includeCells;
+			if (args.maxCells !== undefined && args.maxCells !== null) {
+				const cap = Number(args.maxCells);
+				if (!Number.isInteger(cap) || cap < 1 || cap > 1000) throw new Error(`无效的单元格上限：${args.maxCells}`);
+				req.maxCells = cap;
+			}
+			if (args.slide !== undefined && args.slide !== null) {
+				const sl = Number(args.slide);
+				if (!Number.isInteger(sl) || sl < 1) throw new Error(`无效的幻灯片页码：${args.slide}`);
+				req.slide = sl;
+			}
+			const res = await ctx.callWASM("ofdgoInspectOfficeSource", req);
+			if (res && Array.isArray(res.sheets)) {
+				res.sheets = res.sheets.map(sh => (sh && typeof sh.index === "number" ? { ...sh, index: sh.index + 1 } : sh));
+			}
+			let detail = String(res?.variant || res?.format || fmt).toUpperCase();
+			if (res?.format === "xlsx") detail = `${res.sheetCount || 0}表`;
+			else if (res?.format === "docx") detail = `修订${res.revisionCount || 0}·批注${res.commentCount || 0}`;
+			else if (res?.format === "pptx") detail = `${res.slideCount || 0}页`;
+			return { detail, result: res };
 		},
 	},
 ];
@@ -8702,7 +8806,7 @@ class AssistantController {
 				const rawToolOutputs = [];
 				const batchRefreshTools = result.toolCalls.length > 1;
 				const visualReadTools = new Set(["inspect_page_image", "navigate_page", "export_document"]);
-				const concurrentReadTools = new Set(["read_content", "read_pages_text", "search_text", "inspect_page_image", "get_document_info", "list_page_objects"]);
+				const concurrentReadTools = new Set(["read_content", "read_pages_text", "search_text", "inspect_page_image", "get_document_info", "list_page_objects", "inspect_office_source"]);
 				const isConcurrentReadTool = tc => concurrentReadTools.has(tc.name) || (tc.name === "manage_table" && tc.args?.action === "read");
 				const maxReadConcurrency = nativeHost ? Math.min(4, Math.max(2, nativeHost.parallelism || 2)) : 2;
 				if (batchRefreshTools && ownerTab) this.options.beginToolBatch?.(ownerTab);

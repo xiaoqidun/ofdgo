@@ -398,8 +398,7 @@ export class RichTextSession {
 		const lineIdx = previous.slice(0, start).split("\n").length - 1;
 		const paraLayout = { ...layout, ...this.model.paragraphs?.[lineIdx] };
 		const align = paraLayout.align || layout.align || "left";
-		if (align === "distributed" && !SUPPORTS_INTER_CHARACTER) return false;
-		if (!this.editing.item.tableCell && this.renderedLines.length === 1 && paraLayout.lineHeight > 0) return false;
+		if ((align === "distributed" || (align === "justify" && paraLayout.wrap)) && !SUPPORTS_INTER_CHARACTER) return false;
 		const entry = this.renderedLines[lineIdx];
 		const paragraph = entry?.node;
 		const input = this.editing.input;
@@ -461,19 +460,28 @@ export class RichTextSession {
 			return false;
 		}
 		let nextKey = `${align}|${paraLayout.lineHeight || 0}|${paraLayout.letterSpacing || 0}|${paraLayout.leftIndent || 0}|${paraLayout.rightIndent || 0}|${paraLayout.firstLineIndent || 0}|${paraLayout.wrap ? 1 : 0}`;
+		let leadPart = parts[0] || null;
 		for (let i = 0; i < parts.length; i++) {
 			const part = parts[i], f = part.format;
 			if (paragraph.children[i].textContent !== part.text) {
 				this.model.runs = runs;
 				return false;
 			}
+			if (part.text && (!leadPart?.text || (f?.size || 0) > (leadPart.format?.size || 0))) leadPart = part;
 			nextKey += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
 		}
 		this.caret = caret;
 		if (nextEnd === start && end > start && this.model.runs.length) this.typing = { ...this.formatAt(Math.min(...caret)) };
+		const leadSize = leadPart?.format?.size || this.typing.size || 0;
+		const leadFace = this.faces.get(leadPart?.format?.font) || this.editing.face;
+		const leadFamily = leadFace ? `"${leadFace.family}"` : "";
+		if (entry.leadSize !== leadSize || entry.leadFamily !== leadFamily) entry.trimmedSingleLine = true;
 		entry.key = nextKey;
+		entry.leadSize = leadSize;
+		entry.leadFamily = leadFamily;
 		this.record(runs, true);
 		if (this.model.autoWidth && !this.model.layout.wrap && !this.initialAutoWidth) this.editor.fitTextInput();
+		if (!this.editing.item.tableCell && paraLayout.lineHeight > 0 && (lineIdx === 0 || lineIdx === this.renderedLines.length - 1)) this.syncEdgeTrim();
 		return true;
 	}
 	readInput() {
@@ -557,6 +565,8 @@ export class RichTextSession {
 		const isCell = Boolean(this.editing.item.tableCell);
 		input.classList.toggle("edit-text-rich", !isCell);
 		Object.assign(input.style, { display: isCell ? "flex" : "flow-root", whiteSpace: layout.wrap ? "pre-wrap" : "pre",
+			fontSize: this.model.runs.length ? "0px" : `${this.typing.size * PX_PER_MM}px`,
+			caretColor: this.typing.color || "#000000",
 			lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal",
 			textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`, letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px` });
 		for (const run of this.model.runs) {
@@ -568,19 +578,25 @@ export class RichTextSession {
 		}
 		if (!lines[0].length) lines[0].push({ text: "", format: this.typing });
 		this.editor.fitTextInput(autoWidth && !this.initialAutoWidth);
-		const needsDistributeWidth = !SUPPORTS_INTER_CHARACTER && (layout.align === "distributed" || Boolean(this.model.paragraphs?.some(p => p?.align === "distributed")));
-		const cachedInputWidth = needsDistributeWidth ? input.offsetWidth : 0;
+		const needsDistributeWidth = !SUPPORTS_INTER_CHARACTER && (layout.align === "distributed"
+			|| (layout.align === "justify" && layout.wrap)
+			|| Boolean(this.model.paragraphs?.some(p => p?.align === "distributed" || (p?.align === "justify" && (p?.wrap ?? layout.wrap)))));
+		const cachedInputWidth = needsDistributeWidth ? (parseFloat(input.style.width) || input.offsetWidth) : 0;
+		const cachedWidthKey = Math.round(cachedInputWidth * 100);
 		const previous = this.renderedLines || [];
 		this.renderedLines = lines.map((parts, index) => {
 			const layout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
 			const align = layout.align || this.model.layout.align || "left";
-			const distribute = align === "distributed" && !SUPPORTS_INTER_CHARACTER;
+			const customAlign = !SUPPORTS_INTER_CHARACTER ? (align === "distributed" ? "distributed" : align === "justify" && layout.wrap ? "justify" : "") : "";
+			const distribute = Boolean(customAlign);
 			let baseKey = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}`;
+			let leadPart = parts[0] || null;
 			for (const part of parts) {
 				const f = part.format;
+				if (part.text && (!leadPart?.text || (f?.size || 0) > (leadPart.format?.size || 0))) leadPart = part;
 				baseKey += `\x01${part.text}\x02${f.font}|${f.size}|${f.color}|${f.bold ? 1 : 0}|${f.italic ? 1 : 0}|${f.underline ? 1 : 0}|${f.strikeout ? 1 : 0}|${f.shadow ? 1 : 0}|${f.background || ""}|${this.faces.get(f.font)?.family || ""}`;
 			}
-			const key = distribute ? `${baseKey}|${cachedInputWidth}` : baseKey;
+			const key = distribute ? `${baseKey}|${cachedWidthKey}` : baseKey;
 			let paragraph = (!autoWidth || !distribute) && previous[index]?.key === key && previous[index].node.parentNode === input ? previous[index].node : null;
 			if (!paragraph) {
 				paragraph = document.createElement("div");
@@ -595,78 +611,264 @@ export class RichTextSession {
 				}
 				if (!paragraph.textContent) {
 					paragraph.style.fontSize = paragraph.firstElementChild.style.fontSize;
+					paragraph.style.fontFamily = paragraph.firstElementChild.style.fontFamily;
 					paragraph.append(document.createElement("br"));
 				}
 				Object.assign(paragraph.style, { minWidth: layout.wrap ? "" : "max-content", textAlign: distribute ? "left" : align === "distributed" ? "justify" : align,
 					marginLeft: `${(layout.leftIndent || 0) * PX_PER_MM}px`, marginRight: `${(layout.rightIndent || 0) * PX_PER_MM}px`,
 					letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
-					textAlignLast: !distribute && align === "distributed" ? "justify" : "auto", textJustify: align === "distributed" ? "inter-character" : "auto" });
+					textAlignLast: !distribute && align === "distributed" ? "justify" : "auto", textJustify: align === "distributed" || align === "justify" ? "inter-character" : "auto" });
 			}
+			const leadSize = leadPart?.format?.size || this.typing.size || 0;
+			const leadFace = this.faces.get(leadPart?.format?.font) || this.editing.face;
+			const leadFamily = leadFace ? `"${leadFace.family}"` : "";
 			paragraph.style.lineHeight = layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal";
-			const maxPartSize = parts.reduce((m, p) => Math.max(m, p.format?.size || 0), 0) || this.typing.size || 0;
-			const trim = !isCell && layout.lineHeight > 0 && maxPartSize > 0
-				? Math.max(0, (layout.lineHeight - maxPartSize * 1.36) * PX_PER_MM / 2)
-				: 0;
-			paragraph.style.marginTop = index === 0 && trim > 0 ? `${-trim}px` : "";
-			paragraph.style.marginBottom = index === lines.length - 1 && trim > 0 ? `${-trim}px` : "";
-			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push({ paragraph, key: baseKey });
+			if (!paragraph.textContent) {
+				paragraph.style.fontSize = paragraph.firstElementChild?.style.fontSize || (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : "");
+				paragraph.style.fontFamily = paragraph.firstElementChild?.style.fontFamily || leadFamily;
+			} else if (layout.lineHeight > 0 && leadSize > 0) {
+				paragraph.style.fontSize = `${leadSize * PX_PER_MM}px`;
+				paragraph.style.fontFamily = leadFamily;
+			} else {
+				paragraph.style.fontSize = "";
+				paragraph.style.fontFamily = "";
+			}
+			paragraph.style.marginTop = "";
+			paragraph.style.marginBottom = "";
+			if (distribute && (autoWidth || previous[index]?.node !== paragraph)) distributed.push({ paragraph, key: baseKey, mode: customAlign });
 			if (input.childNodes[index] !== paragraph) input.insertBefore(paragraph, input.childNodes[index] || null);
-			return { key, node: paragraph };
+			return { key, node: paragraph, leadSize, leadFamily, trimmedSingleLine: false };
 		});
 		while (input.childNodes.length > lines.length) input.lastChild.remove();
 		if (autoWidth && !this.initialAutoWidth) this.editor.fitTextInput();
-		if (!isCell && lines.length === 1 && input.isConnected) {
-			const p0 = this.renderedLines[0]?.node;
-			const p0Layout = { ...this.model.layout, ...this.model.paragraphs?.[0] };
-			if (p0 && p0Layout.lineHeight > 0) {
-				const range = document.createRange();
-				range.selectNodeContents(p0);
-				const rects = [...range.getClientRects()].filter(b => b.width > 0 && b.height > 0);
-				let singleLine = true;
-				if (rects.length > 1) {
-					let lineTop = rects[0].top, lineBottom = rects[0].bottom;
-					for (let i = 1; i < rects.length; i++) {
-						const b = rects[i];
-						if (b.top >= lineBottom - 1 || b.bottom <= lineTop + 1) {
-							singleLine = false;
-							break;
-						}
-						lineTop = Math.min(lineTop, b.top);
-						lineBottom = Math.max(lineBottom, b.bottom);
-					}
-				}
-				if (singleLine) {
-					p0.style.lineHeight = "normal";
-					p0.style.marginTop = "";
-					p0.style.marginBottom = "";
-					input.style.lineHeight = "normal";
+		if (distributed.length) {
+			const width = autoWidth ? (parseFloat(input.style.width) || input.offsetWidth) : cachedInputWidth;
+			const widthKey = Math.round(width * 100);
+			const uncached = [];
+			let uncachedChars = 0;
+			for (const entry of distributed) {
+				const cacheKey = `${entry.key}|${widthKey}`;
+				entry.cacheKey = cacheKey;
+				if (this.distributeCache.has(cacheKey)) {
+					this.pendingDistribute.delete(entry.paragraph);
+					const cached = this.distributeCache.get(cacheKey);
+					if (cached?.length) applyDistributedParagraph(entry.paragraph, cached);
+				} else {
+					uncached.push(entry);
+					uncachedChars += entry.paragraph.textContent.length;
 				}
 			}
-		}
-		if (distributed.length) {
-			const width = autoWidth ? input.offsetWidth : cachedInputWidth;
-			for (const entry of distributed) {
-				const cacheKey = `${entry.key}|${width}`;
-				const cached = this.distributeCache.get(cacheKey);
-				if (cached) {
-					this.pendingDistribute.delete(entry.paragraph);
-					applyDistributedParagraph(entry.paragraph, cached);
+			if (uncached.length) {
+				if (input.isConnected && width > 0 && uncachedChars <= 2000) {
+					const measured = measureDistributedParagraphs(input, uncached, width);
+					for (let i = 0; i < uncached.length; i++) {
+						if (measured[i] === undefined) {
+							this.pendingDistribute.set(uncached[i].paragraph, uncached[i]);
+							continue;
+						}
+						if (this.distributeCache.size >= 128) this.distributeCache.delete(this.distributeCache.keys().next().value);
+						this.distributeCache.set(uncached[i].cacheKey, measured[i]);
+						this.pendingDistribute.delete(uncached[i].paragraph);
+						if (measured[i]?.length) applyDistributedParagraph(uncached[i].paragraph, measured[i]);
+					}
 				} else {
-					this.pendingDistribute.set(entry.paragraph, entry);
+					for (const entry of uncached) this.pendingDistribute.set(entry.paragraph, entry);
 				}
 			}
 		}
 		for (const paragraph of this.pendingDistribute.keys()) {
 			if (paragraph.parentNode !== input) this.pendingDistribute.delete(paragraph);
 		}
-		input.style.fontSize = this.model.runs.length ? "0px" : `${this.typing.size * PX_PER_MM}px`;
-		input.style.caretColor = this.typing.color || "#000000";
+		this.syncEdgeTrim();
 		this.editing.range = null;
 		input.focus({ preventScroll: true });
 		restoreTextSelection(collectTextPositions(input), this.caret);
 		this.rendering = false;
 		if (this.pendingDistribute.size) this.scheduleDistribute();
 		else if (this.distributeFrame) { cancelAnimationFrame(this.distributeFrame); this.distributeFrame = 0; }
+	}
+	syncEdgeTrim() {
+		const isCell = Boolean(this.editing.item.tableCell);
+		const input = this.editing.input;
+		const rendered = this.renderedLines;
+		if (isCell || !rendered?.length) return;
+		for (let i = 0; i < rendered.length; i++) {
+			const node = rendered[i]?.node;
+			if (!node) continue;
+			node.style.marginTop = "";
+			node.style.marginBottom = "";
+		}
+		if (!input.isConnected) return;
+		const rawRot = this.editor.options.rotation?.() || 0;
+		const rot = ((rawRot % 360) + 360) % 360;
+		const cos = rot === 0 ? 1 : rot === 90 ? 0 : rot === 180 ? -1 : rot === 270 ? 0 : Math.cos(rot * Math.PI / 180);
+		const sin = rot === 0 ? 0 : rot === 90 ? 1 : rot === 180 ? 0 : rot === 270 ? -1 : Math.sin(rot * Math.PI / 180);
+		const [a, b, c, d] = this.editing.frame.matrix;
+		const ma = a * cos - b * sin;
+		const mb = a * sin + b * cos;
+		const mc = c * cos - d * sin;
+		const md = c * sin + d * cos;
+		const det = ma * md - mb * mc;
+		const eps = 1e-6 * Math.max(1, Math.abs(ma), Math.abs(mb), Math.abs(mc), Math.abs(md));
+		const verticalAligned = Math.abs(mb) <= eps && Math.abs(mc) <= eps && Math.abs(ma) > eps && Math.abs(md) > eps;
+		const horizontalAligned = Math.abs(ma) <= eps && Math.abs(md) <= eps && Math.abs(mb) > eps && Math.abs(mc) > eps;
+		const axisAligned = verticalAligned || horizontalAligned;
+		const projectLocalYSpans = (para, rects) => {
+			if (!rects.length || !(Math.abs(det) > 1e-12)) return null;
+			const pRect = para.getBoundingClientRect();
+			const pHeight = para.offsetHeight;
+			if (!(pHeight > 0)) return null;
+			if (verticalAligned) {
+				const scaleY = pRect.height / pHeight;
+				if (!(scaleY > 0)) return null;
+				return md > 0
+					? rects.map(r => ({ top: (r.top - pRect.top) / scaleY, bottom: (r.bottom - pRect.top) / scaleY }))
+					: rects.map(r => ({ top: (pRect.bottom - r.bottom) / scaleY, bottom: (pRect.bottom - r.top) / scaleY }));
+			}
+			if (horizontalAligned) {
+				const scaleY = pRect.width / pHeight;
+				if (!(scaleY > 0)) return null;
+				return mc > 0
+					? rects.map(r => ({ top: (r.left - pRect.left) / scaleY, bottom: (r.right - pRect.left) / scaleY }))
+					: rects.map(r => ({ top: (pRect.right - r.right) / scaleY, bottom: (pRect.right - r.left) / scaleY }));
+			}
+			const pWidth = para.offsetWidth;
+			const denom = (Math.abs(ma) + Math.abs(mb)) * pWidth + (Math.abs(mc) + Math.abs(md)) * pHeight;
+			if (!(denom > 1e-9)) return null;
+			const surfaceScale = (pRect.width + pRect.height) / denom;
+			if (!(surfaceScale > 0)) return null;
+			const pcx = (pRect.left + pRect.right) / 2;
+			const pcy = (pRect.top + pRect.bottom) / 2;
+			return rects.map(r => {
+				const cx = (r.left + r.right) / 2;
+				const cy = (r.top + r.bottom) / 2;
+				const centerY = pHeight / 2 + (-mb * (cx - pcx) + ma * (cy - pcy)) / (surfaceScale * det);
+				const halfH = Math.max((r.fontSize || 0) * 0.45, 1);
+				return { top: centerY - halfH, bottom: centerY + halfH };
+			});
+		};
+		const isSingleVisualLine = (spans, lhPx, explicitLH) => {
+			let lineTop = spans[0].top, lineBottom = spans[0].bottom;
+			let lineCenter = (lineTop + lineBottom) / 2;
+			for (let i = 1; i < spans.length; i++) {
+				const cur = spans[i];
+				if (cur.top >= lineBottom - 1 || cur.bottom <= lineTop + 1) return false;
+				if (explicitLH && lhPx > 0) {
+					const curCenter = (cur.top + cur.bottom) / 2;
+					const shiftedDown = cur.top > lineTop + 1 && cur.bottom > lineBottom + 1;
+					const shiftedUp = cur.top < lineTop - 1 && cur.bottom < lineBottom - 1;
+					if ((shiftedDown || shiftedUp) && Math.abs(curCenter - lineCenter) >= Math.max(lhPx * 0.75, 2)) return false;
+				}
+				lineTop = Math.min(lineTop, cur.top);
+				lineBottom = Math.max(lineBottom, cur.bottom);
+				lineCenter = (lineTop + lineBottom) / 2;
+			}
+			return true;
+		};
+		const explicitInputLineHeight = this.model.layout.lineHeight ? `${this.model.layout.lineHeight * PX_PER_MM}px` : "normal";
+		let cachedFirstSpans = null;
+		if (rendered.length === 1) {
+			const p0 = rendered[0]?.node;
+			const p0Layout = { ...this.model.layout, ...this.model.paragraphs?.[0] };
+			if (p0 && p0Layout.lineHeight > 0) {
+				const lineHeightPx = `${p0Layout.lineHeight * PX_PER_MM}px`;
+				let singleLine = true;
+				if (p0.querySelector("br[data-text-wrap]")) {
+					singleLine = false;
+				} else {
+					const rects = collectParagraphInkRects(p0);
+					if (rects.length > 1) {
+						const spans = projectLocalYSpans(p0, rects);
+						if (spans && spans.length > 1) {
+							if (axisAligned) cachedFirstSpans = spans;
+							singleLine = isSingleVisualLine(spans, p0Layout.lineHeight * PX_PER_MM, p0.style.lineHeight !== "normal");
+						} else {
+							singleLine = false;
+						}
+					} else if (axisAligned && rects.length === 1) {
+						cachedFirstSpans = projectLocalYSpans(p0, rects);
+					}
+				}
+				if (singleLine) {
+					p0.style.lineHeight = "normal";
+					if (p0.textContent) {
+						p0.style.fontSize = "";
+						p0.style.fontFamily = "";
+					}
+					input.style.lineHeight = "normal";
+					rendered[0].trimmedSingleLine = true;
+					return;
+				}
+				const leadSize = rendered[0].leadSize || this.typing.size || 0;
+				const leadFamily = rendered[0].leadFamily || (this.editing.face ? `"${this.editing.face.family}"` : "");
+				const expectedFontSize = !p0.textContent
+					? (p0.firstElementChild?.style.fontSize || (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : ""))
+					: (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : "");
+				const expectedFontFamily = !p0.textContent
+					? (p0.firstElementChild?.style.fontFamily || leadFamily)
+					: (leadSize > 0 ? leadFamily : "");
+				const needsRestore = Boolean(rendered[0].trimmedSingleLine) || p0.style.lineHeight === "normal"
+					|| (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal")
+					|| (expectedFontSize && !p0.style.fontSize) || (expectedFontFamily && !p0.style.fontFamily);
+				if (needsRestore) {
+					p0.style.lineHeight = lineHeightPx;
+					p0.style.fontSize = expectedFontSize;
+					p0.style.fontFamily = expectedFontFamily;
+					input.style.lineHeight = explicitInputLineHeight;
+					rendered[0].trimmedSingleLine = false;
+					cachedFirstSpans = null;
+				}
+			}
+		} else if (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal") {
+			input.style.lineHeight = explicitInputLineHeight;
+		}
+		const measureEdge = (index, wantTop, wantBottom, preSpans = null) => {
+			const entry = rendered[index];
+			const para = entry?.node;
+			if (!para) return { para: null, top: 0, bottom: 0 };
+			const paraLayout = { ...this.model.layout, ...this.model.paragraphs?.[index] };
+			if (!(paraLayout.lineHeight > 0)) return { para, top: 0, bottom: 0 };
+			const leadSize = entry.leadSize || this.typing.size || 0;
+			let top = 0, bottom = 0;
+			if (axisAligned) {
+				const pHeight = para.offsetHeight;
+				const spans = pHeight > 0 ? (preSpans || projectLocalYSpans(para, collectParagraphInkRects(para))) : null;
+				if (spans && spans.length) {
+					if (wantTop) {
+						let minTop = Infinity;
+						for (let i = 0; i < spans.length; i++) if (spans[i].top < minTop) minTop = spans[i].top;
+						top = minTop;
+					}
+					if (wantBottom) {
+						let maxBottom = -Infinity;
+						for (let i = 0; i < spans.length; i++) if (spans[i].bottom > maxBottom) maxBottom = spans[i].bottom;
+						bottom = pHeight - maxBottom;
+					}
+				} else if (leadSize > 0) {
+					let est = Math.max(0, (paraLayout.lineHeight - leadSize * 1.18) * PX_PER_MM / 2);
+					if (pHeight > 0) est = Math.min(est, Math.max(0, pHeight - leadSize * PX_PER_MM) / 2);
+					if (wantTop) top = est;
+					if (wantBottom) bottom = est;
+				}
+			} else if (leadSize > 0) {
+				const est = Math.max(0, (paraLayout.lineHeight - leadSize * 1.18) * PX_PER_MM / 2);
+				if (wantTop) top = est;
+				if (wantBottom) bottom = est;
+			}
+			return { para, top: Number.isFinite(top) && top > 0.1 ? top : 0, bottom: Number.isFinite(bottom) && bottom > 0.1 ? bottom : 0 };
+		};
+		if (rendered.length === 1) {
+			const edge = measureEdge(0, true, true, cachedFirstSpans);
+			if (edge.para) {
+				if (edge.top > 0) edge.para.style.marginTop = `${-edge.top}px`;
+				if (edge.bottom > 0) edge.para.style.marginBottom = `${-edge.bottom}px`;
+			}
+			return;
+		}
+		const first = measureEdge(0, true, false);
+		const last = measureEdge(rendered.length - 1, false, true);
+		if (first.para && first.top > 0) first.para.style.marginTop = `${-first.top}px`;
+		if (last.para && last.bottom > 0) last.para.style.marginBottom = `${-last.bottom}px`;
 	}
 	scheduleDistribute() {
 		if (this.destroyed) return;
@@ -678,15 +880,18 @@ export class RichTextSession {
 			const active = [...this.pendingDistribute.values()].filter(entry => entry.paragraph.parentNode === input);
 			this.pendingDistribute.clear();
 			if (!active.length) return;
-			const width = input.offsetWidth;
+			const width = parseFloat(input.style.width) || input.offsetWidth;
+			if (!(width > 0)) return;
+			const widthKey = Math.round(width * 100);
 			const uncached = [];
 			for (const entry of active) {
-				entry.cacheKey = `${entry.key}|${width}`;
+				entry.cacheKey = `${entry.key}|${widthKey}`;
 				if (!this.distributeCache.has(entry.cacheKey)) uncached.push(entry);
 			}
 			if (uncached.length) {
-				const measured = measureDistributedParagraphs(input, uncached.map(entry => entry.paragraph), width);
+				const measured = measureDistributedParagraphs(input, uncached, width);
 				for (let i = 0; i < uncached.length; i++) {
+					if (measured[i] === undefined) continue;
 					if (this.distributeCache.size >= 128) this.distributeCache.delete(this.distributeCache.keys().next().value);
 					this.distributeCache.set(uncached[i].cacheKey, measured[i]);
 				}
@@ -698,6 +903,7 @@ export class RichTextSession {
 					const rows = this.distributeCache.get(entry.cacheKey);
 					if (rows?.length) applyDistributedParagraph(entry.paragraph, rows);
 				}
+				this.syncEdgeTrim();
 				restoreTextSelection(collectTextPositions(input), caret);
 			} finally {
 				this.rendering = false;
@@ -5442,23 +5648,40 @@ function collectTextPositions(input) {
 	return positions;
 }
 
-function measureDistributedParagraphs(input, paragraphs, containerWidth) {
+function isJustifyWordPart(ch) {
+	return /^[0-9A-Za-z._\-%'+]$/.test(ch);
+}
+
+function isJustifyNoBreakBefore(ch) {
+	return /^[，。、；：！？）》】」』”’,.!?;:)\]}]/.test(ch);
+}
+
+function isJustifyNoBreakAfter(ch) {
+	return /^[（《【「『“‘(\[{]/.test(ch);
+}
+
+function measureDistributedParagraphs(input, entries, containerWidth) {
 	const probe = input.cloneNode(false);
-	Object.assign(probe.style, { position: "fixed", transform: "none", visibility: "hidden", pointerEvents: "none", width: `${containerWidth}px` });
+	Object.assign(probe.style, { position: "fixed", left: "-99999px", top: "0px", transform: "none", visibility: "hidden", pointerEvents: "none", width: `${containerWidth}px` });
 	probe.contentEditable = "false";
-	const copies = paragraphs.map(paragraph => {
+	const items = entries.map(entry => {
+		const paragraph = entry?.paragraph || entry;
+		const mode = entry?.mode || "distributed";
 		const copy = paragraph.cloneNode(true);
+		copy.style.textAlign = "left";
 		probe.append(copy);
-		return copy;
+		return { copy, mode };
 	});
 	document.body.append(probe);
 	try {
 		const range = document.createRange();
-		return copies.map(copy => {
-			const lines = [], width = copy.clientWidth;
+		return items.map(({ copy, mode }) => {
+			const lines = [];
+			const copyRect = copy.getBoundingClientRect();
+			if (!(copyRect.width > 0)) return undefined;
 			const style = getComputedStyle(copy);
+			if (style.direction === "rtl") return null;
 			const spacing = parseFloat(style.letterSpacing) || 0;
-			const indent = parseFloat(style.textIndent) || 0;
 			for (const span of copy.children) {
 				const node = span.firstChild;
 				if (node?.nodeType !== 3) continue;
@@ -5470,18 +5693,41 @@ function measureDistributedParagraphs(input, paragraphs, containerWidth) {
 					if (!line || rect.top >= line.bottom - 0.5 || rect.bottom <= line.top + 0.5) {
 						line = { top: rect.top, bottom: rect.bottom, parts: [] };
 						lines.push(line);
+					} else {
+						line.top = Math.min(line.top, rect.top);
+						line.bottom = Math.max(line.bottom, rect.bottom);
 					}
-					line.parts.push({ text: part.segment, width: rect.width, style: span.style.cssText });
+					line.parts.push({ text: part.segment, right: rect.right, style: span.style.cssText });
 				}
 			}
+			if (mode === "justify" && lines.length <= 1) return null;
 			return lines.map((line, index) => {
 				let end = line.parts.length;
 				while (end && line.parts[end - 1].text === " ") end--;
-				const length = line.parts.slice(0, end).reduce((sum, part) => sum + part.width, 0) - (end ? spacing : 0);
-				const extra = end > 1 ? Math.max(0, width - (index ? 0 : indent) - length) / (end - 1) : 0;
+				let lineRight = 0;
+				for (let i = 0; i < end; i++) lineRight = Math.max(lineRight, line.parts[i].right);
+				const remain = end > 1 ? Math.max(0, copyRect.right - lineRight + spacing - 0.15) : 0;
+				let gapSet = null;
+				let extra = 0;
+				if (mode === "distributed") {
+					extra = end > 1 ? remain / (end - 1) : 0;
+				} else if (mode === "justify" && index < lines.length - 1 && end > 1 && remain > 0.1) {
+					const preferred = new Set();
+					const fallback = new Set();
+					for (let i = 0; i < end - 1; i++) {
+						const cur = line.parts[i].text, next = line.parts[i + 1].text;
+						if (isJustifyWordPart(cur) && isJustifyWordPart(next)) continue;
+						fallback.add(i);
+						if (!isJustifyNoBreakAfter(cur) && !isJustifyNoBreakBefore(next)) preferred.add(i);
+					}
+					gapSet = preferred.size ? preferred : fallback;
+					if (gapSet.size) extra = remain / gapSet.size;
+				}
 				const spans = [];
 				for (const [i, part] of line.parts.entries()) {
-					const tracking = i < end - 1 ? spacing + extra : i === end - 1 ? 0 : spacing;
+					let tracking = spacing;
+					if (i === end - 1) tracking = 0;
+					else if (i < end - 1) tracking = gapSet ? (gapSet.has(i) ? spacing + extra : spacing) : spacing + extra;
 					const prev = spans.at(-1);
 					if (prev && prev.style === part.style && prev.tracking === tracking) prev.text += part.text;
 					else spans.push({ style: part.style, tracking, text: part.text });
@@ -5492,6 +5738,28 @@ function measureDistributedParagraphs(input, paragraphs, containerWidth) {
 	} finally {
 		probe.remove();
 	}
+}
+
+function collectParagraphInkRects(paragraph) {
+	const rects = [];
+	const visit = node => {
+		for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+			if (child.tagName !== "SPAN") continue;
+			if (child.firstElementChild) {
+				visit(child);
+				continue;
+			}
+			if (!child.textContent) continue;
+			const fontSize = parseFloat(child.style.fontSize) || 0;
+			for (const rect of child.getClientRects()) {
+				if (rect.width > 0 && rect.height > 0) {
+					rects.push({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height, fontSize });
+				}
+			}
+		}
+	};
+	visit(paragraph);
+	return rects;
 }
 
 function applyDistributedParagraph(paragraph, rows) {

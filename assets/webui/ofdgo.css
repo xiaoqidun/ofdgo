@@ -2279,8 +2279,10 @@ button:not(:disabled):hover {
 	align-items: center;
 	justify-content: center;
 	height: var(--control-height);
+	padding: 0 4px;
 	border: 1px solid var(--line);
 	background: var(--control-fill);
+	white-space: nowrap;
 }
 
 .form-options label + label span {
@@ -5206,6 +5208,7 @@ button.outline-toggle:not(:disabled):hover {
 	transform-origin: 0 0;
 	font-kerning: none;
 	font-variant-ligatures: none;
+	text-rendering: geometricPrecision;
 	letter-spacing: 0;
 	cursor: text;
 	touch-action: auto;
@@ -5227,6 +5230,7 @@ button.outline-toggle:not(:disabled):hover {
 .edit-text p::after {
 	content: "";
 	font-size: 0;
+	line-height: 0;
 }
 
 .edit-text span[data-glyph] {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !wasm || js
+
 package webui
 
 import (
@@ -44,6 +46,22 @@ type objectOpScope struct {
 	scope string
 }
 
+// batchIDStep 描述单条结构变更操作在当前坐标系上施加的原子标识变换
+type batchIDStep struct {
+	remap       map[string]string
+	exactOnly   map[string]string
+	childPrefix map[string]string
+	deleted     map[string]bool
+}
+
+// compositeDeleteGroup 记录混选删除前单个复合父容器的待删成员序号及删除前总成员数
+type compositeDeleteGroup struct {
+	parentKey   string
+	path        ofdgo.ObjectPath
+	indexes     []int
+	beforeTotal int
+}
+
 // batchOpTracker 维护单事务复合批处理过程中的选区追踪、ID映射与按页脏集合
 type batchOpTracker struct {
 	currentIDs     []string
@@ -54,6 +72,8 @@ type batchOpTracker struct {
 	dirtyByPage    map[int][]string
 	dirtyByPageSet map[int]map[string]bool
 	idMap          map[string]string
+	steps          []batchIDStep
+	trackedOrig    map[string]bool
 }
 
 // resolveObjectOpScope 根据目标对象ID集合自动判定顶层、同容器复合或跨容器混选范围
@@ -224,6 +244,117 @@ func setGraphicObjectVisible(object *ofdgo.GraphicObject, visible bool) error {
 	return nil
 }
 
+// applyBatchIDStepDetail 按单步结构变换映射对象标识并指示对象是否仍然存活
+// 入参: step 单步结构变换规则, id 待变换对象标识
+// 返回: string 变换后的对象标识, bool 是否未删除存活
+func applyBatchIDStepDetail(step batchIDStep, id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	if next, ok := step.exactOnly[id]; ok && next != "" {
+		return next, true
+	}
+	if next, ok := step.remap[id]; ok && next != "" {
+		return next, true
+	}
+	if step.deleted[id] {
+		return "", false
+	}
+	for cut := strings.LastIndex(id, "/"); cut > 0; cut = strings.LastIndex(id[:cut], "/") {
+		prefix := id[:cut]
+		if mapped, ok := step.childPrefix[prefix]; ok && mapped != "" {
+			return mapped + id[cut:], true
+		}
+		if mapped, ok := step.remap[prefix]; ok && mapped != "" {
+			return mapped + id[cut:], true
+		}
+		if step.deleted[prefix] {
+			return "", false
+		}
+	}
+	return id, true
+}
+
+// invertBatchIDStep 反推单步结构变换中可映射至目标标识的所有前驱标识
+// 入参: step 单步结构变换规则, cur 变换后坐标系中的标识
+// 返回: []string 满足单步变换等于cur的去重前驱标识列表
+func invertBatchIDStep(step batchIDStep, cur string) []string {
+	if cur == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addIfValid := func(prev string) {
+		if prev == "" || seen[prev] {
+			return
+		}
+		if mapped, alive := applyBatchIDStepDetail(step, prev); alive && mapped == cur {
+			seen[prev] = true
+			out = append(out, prev)
+		}
+	}
+	for k, v := range step.exactOnly {
+		if v == cur {
+			addIfValid(k)
+		}
+	}
+	for k, v := range step.remap {
+		if v == cur {
+			addIfValid(k)
+		}
+	}
+	if strings.Contains(cur, "/") {
+		for k, v := range step.childPrefix {
+			if strings.HasPrefix(cur, v+"/") {
+				addIfValid(k + cur[len(v):])
+			}
+		}
+		for k, v := range step.remap {
+			if strings.HasPrefix(cur, v+"/") {
+				addIfValid(k + cur[len(v):])
+			}
+		}
+	}
+	addIfValid(cur)
+	return out
+}
+
+// buildCompositeDeleteStep 构造复合容器删除指定成员后被删条目及后续兄弟前移的单步变换
+// 入参: scope 父复合容器路径, deletedIndexes 被删除的成员序号列表, beforeTotal 删除前的直接成员总数
+// 返回: batchIDStep 单步删除与兄弟索引前移变换
+func buildCompositeDeleteStep(scope string, deletedIndexes []int, beforeTotal int) batchIDStep {
+	delSet := make(map[int]bool, len(deletedIndexes))
+	deleted := make(map[string]bool, len(deletedIndexes))
+	for _, idx := range deletedIndexes {
+		if idx < 0 || delSet[idx] {
+			continue
+		}
+		delSet[idx] = true
+		deleted[scope+"/"+strconv.Itoa(idx)] = true
+	}
+	var remap map[string]string
+	shift := 0
+	for i := range beforeTotal {
+		if delSet[i] {
+			shift++
+			continue
+		}
+		if shift > 0 {
+			if remap == nil {
+				remap = make(map[string]string)
+			}
+			remap[scope+"/"+strconv.Itoa(i)] = scope + "/" + strconv.Itoa(i-shift)
+		}
+	}
+	return batchIDStep{remap: remap, deleted: deleted}
+}
+
+// empty 判断单步结构变换是否不包含任何映射或删除记录
+// 返回: bool 是否为空变换
+func (s batchIDStep) empty() bool {
+	return len(s.remap) == 0 && len(s.exactOnly) == 0 && len(s.childPrefix) == 0 && len(s.deleted) == 0
+}
+
 // recordDirty 记录被批处理修改到的页码与对象标识，同时维护按页分组的脏对象列表
 // 入参: page 零基页码, ids 脏对象标识列表
 func (t *batchOpTracker) recordDirty(page int, ids []string) {
@@ -258,43 +389,61 @@ func (t *batchOpTracker) recordDirty(page int, ids []string) {
 	}
 }
 
-// resolveID 沿事务内已记录的ID映射表链式解析对象标识至最新有效标识
-// 入参: id 原始或历史对象标识
-// 返回: string 映射后的最新对象标识
-func (t *batchOpTracker) resolveID(id string) string {
-	if id == "" || len(t.idMap) == 0 {
-		return id
+// resolveIDState 按事务内单步变换序列依次解析对象标识并判断其是否仍然存活
+// 入参: id 原始对象标识
+// 返回: string 最新有效对象标识, bool 是否未在先序步骤中被删除
+func (t *batchOpTracker) resolveIDState(id string) (string, bool) {
+	if id == "" {
+		return "", false
 	}
 	cur := id
-	limit := len(t.idMap)
-	for range limit {
-		next, ok := t.idMap[cur]
-		if !ok || next == "" || next == cur {
-			break
+	for _, step := range t.steps {
+		next, alive := applyBatchIDStepDetail(step, cur)
+		if !alive {
+			return "", false
 		}
 		cur = next
 	}
-	if cur != id {
-		return cur
+	return cur, true
+}
+
+// resolveID 按事务内变换链或折叠后的无环ID映射表解析对象标识至最新有效标识
+// 入参: id 原始或历史对象标识
+// 返回: string 映射后的最新对象标识
+func (t *batchOpTracker) resolveID(id string) string {
+	if id == "" {
+		return id
 	}
-	if slash := strings.LastIndex(id, "/"); slash > 0 {
-		prefix := t.resolveID(id[:slash])
-		if prefix != id[:slash] {
-			resolved := prefix + id[slash:]
-			if mapped := t.resolveID(resolved); mapped != resolved {
-				return mapped
+	if len(t.steps) > 0 {
+		resolved, alive := t.resolveIDState(id)
+		if !alive {
+			return ""
+		}
+		return resolved
+	}
+	if len(t.idMap) == 0 {
+		return id
+	}
+	if next, ok := t.idMap[id]; ok && next != "" {
+		return next
+	}
+	for cut := strings.LastIndex(id, "/"); cut > 0; cut = strings.LastIndex(id[:cut], "/") {
+		if mapped, ok := t.idMap[id[:cut]]; ok && mapped != "" {
+			resolved := mapped + id[cut:]
+			if next, ok := t.idMap[resolved]; ok && next != "" {
+				return next
 			}
 			return resolved
 		}
 	}
-	return cur
+	return id
 }
 
 // resolveIDs 按事务内ID映射表批量解析并去重保序对象标识列表
 // 入参: ids 原始对象标识列表
 // 返回: []string 映射去重后的最新对象标识列表
 func (t *batchOpTracker) resolveIDs(ids []string) []string {
-	if len(ids) == 0 || len(t.idMap) == 0 {
+	if len(ids) == 0 || (len(t.steps) == 0 && len(t.idMap) == 0) {
 		return ids
 	}
 	seen := make(map[string]bool, len(ids))
@@ -310,33 +459,131 @@ func (t *batchOpTracker) resolveIDs(ids []string) []string {
 	return out
 }
 
-// remapIDs 在对象替换、排序、合并或组合改变标识后更新当前追踪选区、映射表与脏列表
-// 入参: page 零基页码, oldIDs 原对象标识列表, newIDs 新对象标识列表
-func (t *batchOpTracker) remapIDs(page int, oldIDs, newIDs []string) {
-	if len(newIDs) == 0 {
+// resolveTargetIDs 批量解析原始目标标识并校验所有目标仍存活，目标已删除时返回错误
+// 入参: ids 原始对象标识列表
+// 返回: []string 映射去重后的最新对象标识列表, error 已删除目标错误
+func (t *batchOpTracker) resolveTargetIDs(ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return ids, nil
+	}
+	if len(t.steps) == 0 {
+		return t.resolveIDs(ids), nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		resolved, alive := t.resolveIDState(id)
+		if !alive || resolved == "" {
+			return nil, fmt.Errorf("object %q no longer exists", id)
+		}
+		if seen[resolved] {
+			continue
+		}
+		seen[resolved] = true
+		out = append(out, resolved)
+	}
+	return out, nil
+}
+
+// originIDs 沿已有变换链逆推当前坐标系标识对应的全部原始坐标系标识
+// 入参: cur 当前坐标系对象标识
+// 返回: []string 对应的原始坐标系标识列表
+func (t *batchOpTracker) originIDs(cur string) []string {
+	ids := []string{cur}
+	for i := len(t.steps) - 1; i >= 0; i-- {
+		step := t.steps[i]
+		seen := make(map[string]bool, len(ids))
+		next := make([]string, 0, len(ids))
+		for _, id := range ids {
+			for _, prev := range invertBatchIDStep(step, id) {
+				if !seen[prev] {
+					seen[prev] = true
+					next = append(next, prev)
+				}
+			}
+		}
+		ids = next
+		if len(ids) == 0 {
+			break
+		}
+	}
+	return ids
+}
+
+// remapDirtyStep 按单步结构变换迁移已记录的脏对象标识并过滤已删除条目
+// 入参: page 零基页码, step 单步结构变换规则
+func (t *batchOpTracker) remapDirtyStep(page int, step batchIDStep) {
+	if step.empty() {
 		return
 	}
-	if len(oldIDs) == len(newIDs) {
-		for i := range oldIDs {
-			if oldIDs[i] != "" && newIDs[i] != "" && oldIDs[i] != newIDs[i] {
-				if t.idMap == nil {
-					t.idMap = make(map[string]string)
-				}
-				t.idMap[oldIDs[i]] = newIDs[i]
+	if page >= 0 && len(t.dirtyByPage[page]) > 0 {
+		nextPageDirty := make([]string, 0, len(t.dirtyByPage[page]))
+		pageSeen := make(map[string]bool, len(t.dirtyByPage[page]))
+		for _, id := range t.dirtyByPage[page] {
+			mapped, alive := applyBatchIDStepDetail(step, id)
+			if alive && mapped != "" && !pageSeen[mapped] {
+				pageSeen[mapped] = true
+				nextPageDirty = append(nextPageDirty, mapped)
 			}
 		}
-	} else if len(newIDs) == 1 && newIDs[0] != "" {
-		for _, oldID := range oldIDs {
-			if oldID != "" && oldID != newIDs[0] {
-				if t.idMap == nil {
-					t.idMap = make(map[string]string)
-				}
-				t.idMap[oldID] = newIDs[0]
-			}
-		}
+		t.dirtyByPage[page] = nextPageDirty
+		t.dirtyByPageSet[page] = pageSeen
 	}
-	t.currentIDs = slices.Clone(newIDs)
-	t.recordDirty(page, newIDs)
+	if len(t.dirtyIDs) > 0 {
+		nextDirty := make([]string, 0, len(t.dirtyIDs))
+		seen := make(map[string]bool, len(t.dirtyIDs))
+		for _, id := range t.dirtyIDs {
+			mapped, alive := applyBatchIDStepDetail(step, id)
+			if alive && mapped != "" && !seen[mapped] {
+				seen[mapped] = true
+				nextDirty = append(nextDirty, mapped)
+			}
+		}
+		t.dirtyIDs = nextDirty
+		t.dirtySet = seen
+	}
+}
+
+// applyStep 应用单步完备结构变换并同步更新变换链、原始ID映射表、当前选区与脏集合
+// 入参: page 零基页码, step 单步结构变换规则, nextIDs 新当前选区, dirtyIDs 本步需标记的脏对象列表, updateSelection 是否更新当前追踪选区
+func (t *batchOpTracker) applyStep(page int, step batchIDStep, nextIDs, dirtyIDs []string, updateSelection bool) {
+	if !step.empty() {
+		if t.trackedOrig == nil {
+			t.trackedOrig = make(map[string]bool)
+		}
+		for oldID := range step.remap {
+			for _, orig := range t.originIDs(oldID) {
+				t.trackedOrig[orig] = true
+			}
+		}
+		for oldID := range step.exactOnly {
+			for _, orig := range t.originIDs(oldID) {
+				t.trackedOrig[orig] = true
+			}
+		}
+		for oldID := range step.deleted {
+			for _, orig := range t.originIDs(oldID) {
+				t.trackedOrig[orig] = true
+			}
+		}
+		t.steps = append(t.steps, step)
+		nextMap := make(map[string]string, len(t.trackedOrig))
+		for orig := range t.trackedOrig {
+			if cur, alive := t.resolveIDState(orig); alive && cur != orig {
+				nextMap[orig] = cur
+			}
+		}
+		if len(nextMap) == 0 {
+			t.idMap = nil
+		} else {
+			t.idMap = nextMap
+		}
+		t.remapDirtyStep(page, step)
+	}
+	if updateSelection {
+		t.currentIDs = slices.Clone(nextIDs)
+	}
+	t.recordDirty(page, dirtyIDs)
 }
 
 // readOpBytes 读取操作中的二进制载荷，支持Uint8Array、[]byte及可选base64字符串
@@ -643,7 +890,7 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 			if pageIdx < 0 {
 				continue
 			}
-			pageDirty := tracker.resolveIDs(tracker.dirtyByPage[pageIdx])
+			pageDirty := tracker.dirtyByPage[pageIdx]
 			if len(pageDirty) == 0 {
 				continue
 			}
@@ -700,11 +947,33 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 	if page < 0 {
 		return fmt.Errorf("missing page index")
 	}
-	ids := tracker.resolveIDs(e.parseOpObjectIDs(op, tracker.currentIDs))
+	explicitIDs := e.parseOpObjectIDs(op, nil)
+	var ids []string
+	if len(explicitIDs) > 0 {
+		var err error
+		ids, err = tracker.resolveTargetIDs(explicitIDs)
+		if err != nil {
+			return err
+		}
+	} else {
+		ids = slices.Clone(tracker.currentIDs)
+	}
 	if len(ids) == 0 {
 		return fmt.Errorf("missing target object id")
 	}
-	explicitScope := tracker.resolveID(strings.TrimSpace(optionalString(op.Get("scope"))))
+	rawScope := strings.TrimSpace(optionalString(op.Get("scope")))
+	explicitScope := ""
+	if rawScope != "" {
+		if len(tracker.steps) == 0 {
+			explicitScope = tracker.resolveID(rawScope)
+		} else {
+			var alive bool
+			explicitScope, alive = tracker.resolveIDState(rawScope)
+			if !alive || explicitScope == "" {
+				return fmt.Errorf("scope %q no longer exists", rawScope)
+			}
+		}
+	}
 	scope := resolveObjectOpScope(ids, explicitScope)
 	tracker.currentIDs = slices.Clone(ids)
 	switch strings.ToLower(opName) {
@@ -744,17 +1013,17 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 			return err
 		}
 		if newID != "" && newID != ids[0] {
-			tracker.remapIDs(page, ids[:1], []string{newID})
+			tracker.applyStep(page, batchIDStep{remap: map[string]string{ids[0]: newID}}, []string{newID}, []string{newID}, true)
 		} else {
 			tracker.recordDirty(page, ids[:1])
 		}
 		return nil
 	case "commitparagraph":
-		selected, err := e.applyBatchCommitParagraphOp(page, ids, op)
+		selected, step, err := e.applyBatchCommitParagraphOp(page, ids, op)
 		if err != nil {
 			return err
 		}
-		tracker.remapIDs(page, ids, selected)
+		tracker.applyStep(page, step, selected, selected, true)
 		return nil
 	case "paint", "pathstyle", "updatepathstyle":
 		if err := e.applyBatchPaintOp(page, ids, scope, op); err != nil {
@@ -790,7 +1059,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 			return err
 		}
 		if newID != "" && newID != ids[0] {
-			tracker.remapIDs(page, ids[:1], []string{newID})
+			tracker.applyStep(page, batchIDStep{remap: map[string]string{ids[0]: newID}}, []string{newID}, []string{newID}, true)
 		} else {
 			tracker.recordDirty(page, ids[:1])
 		}
@@ -877,12 +1146,12 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 		if rawOrder == "" {
 			rawOrder = optionalString(op.Get("action"))
 		}
-		nextIDs, err := e.applyBatchOrderOp(page, ids, scope, normalizeObjectOpOrder(rawOrder))
+		nextIDs, step, err := e.applyBatchOrderOp(page, ids, scope, normalizeObjectOpOrder(rawOrder))
 		if err != nil {
 			return err
 		}
 		if len(nextIDs) > 0 {
-			tracker.remapIDs(page, ids, nextIDs)
+			tracker.applyStep(page, step, nextIDs, nextIDs, true)
 		} else {
 			tracker.recordDirty(page, ids)
 		}
@@ -914,17 +1183,21 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 		tracker.recordDirty(page, ids)
 		return nil
 	case "group", "groupobjects":
-		nextIDs, err := e.applyBatchGroupOp(page, ids, scope, optionalBool(op.Get("ungroup")))
+		nextIDs, step, err := e.applyBatchGroupOp(page, ids, scope, optionalBool(op.Get("ungroup")))
 		if err != nil {
 			return err
 		}
-		tracker.remapIDs(page, ids, nextIDs)
+		tracker.applyStep(page, step, nextIDs, nextIDs, true)
 		return nil
 	case "delete", "deleteobjects", "deleteobject":
-		if err := e.applyBatchDeleteOp(page, ids, scope); err != nil {
+		steps, topDeleted, err := e.applyBatchDeleteOp(page, ids, scope)
+		if err != nil {
 			return err
 		}
-		tracker.recordDirty(page, ids)
+		for _, step := range steps {
+			tracker.applyStep(page, step, nil, nil, false)
+		}
+		tracker.recordDirty(page, topDeleted)
 		tracker.currentIDs = nil
 		return nil
 	default:
@@ -1357,13 +1630,13 @@ func (e *businessEngine) applyBatchRichTextOp(page int, id string, op platformVa
 	return id, e.currentEditor.UpdateTargetRichText(page, path, value, offset, width)
 }
 
-// applyBatchCommitParagraphOp 在事务中提交聚合段落流式富文本并返回保留的对象选区
+// applyBatchCommitParagraphOp 在事务中提交聚合段落流式富文本并返回保留的对象选区与索引变换
 // 入参: page 页码, ids 段落成员ID列表, op 操作对象
-// 返回: []string 保留选区ID列表, error 执行错误
-func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op platformValue) ([]string, error) {
+// 返回: []string 保留选区ID列表, batchIDStep 结构变换规则, error 执行错误
+func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op platformValue) ([]string, batchIDStep, error) {
 	selection, err := e.readTextSelection(ids)
 	if err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
 	modelField := op.Get("model")
 	if isNilValue(modelField) {
@@ -1371,18 +1644,18 @@ func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op 
 	}
 	modelText, ok := readJSONFieldText(modelField)
 	if !ok {
-		return nil, fmt.Errorf("missing paragraph richText model")
+		return nil, batchIDStep{}, fmt.Errorf("missing paragraph richText model")
 	}
 	var value ofdgo.RichText
 	if err := json.Unmarshal([]byte(modelText), &value); err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
 	for i := range value.Runs {
 		format := &value.Runs[i].Format
 		for _, field := range []*string{&format.Color, &format.Background} {
 			parsed, err := parseBrowserRGB(*field)
 			if err != nil {
-				return nil, err
+				return nil, batchIDStep{}, err
 			}
 			*field = parsed
 		}
@@ -1393,52 +1666,94 @@ func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op 
 			entry := fonts.Index(i)
 			key := optionalString(entry.Get("key"))
 			if key == "" || data[key] != nil {
-				return nil, fmt.Errorf("invalid rich text font key")
+				return nil, batchIDStep{}, fmt.Errorf("invalid rich text font key")
 			}
 			raw, err := e.readOpBytes(entry.Get("data"))
 			if err != nil {
-				return nil, err
+				return nil, batchIDStep{}, err
 			}
 			data[key] = raw
 		}
 		imported, err := e.currentEditor.ImportRichText(value, data)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
 		value = imported
 	}
 	frameBox, hasFrame, err := readBoxFromOp(op, "frame")
 	if err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
 	if !hasFrame {
-		return nil, fmt.Errorf("missing paragraph frame")
+		return nil, batchIDStep{}, fmt.Errorf("missing paragraph frame")
 	}
 	pageBox, err := e.editorPageBox(page)
 	if err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
 	origin := ofdgo.Point{X: frameBox.X + pageBox.X, Y: frameBox.Y + pageBox.Y}
 	analysis, err := e.currentEditor.AnalyzeTextSelection(page, selection)
 	if err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
 	edit := ofdgo.TextSelectionEdit{Reflow: &value, Width: frameBox.W, Origin: &origin, ShiftFollowing: optionalBool(op.Get("shiftFollowing"))}
 	if err := e.currentEditor.UpdateTextSelection(page, analysis.Selection, edit); err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
 	first := analysis.Parts[0]
 	if analysis.Selection.Root == nil {
-		return []string{first.ID}, nil
+		var exact map[string]string
+		for _, id := range ids {
+			if id != first.ID {
+				if exact == nil {
+					exact = make(map[string]string, len(ids))
+				}
+				exact[id] = first.ID
+			}
+		}
+		return []string{first.ID}, batchIDStep{exactOnly: exact}, nil
 	}
+	key := ids[0][:strings.LastIndex(ids[0], "/")]
 	keptIndex := first.Index
+	removed := make(map[int]bool, len(analysis.Parts)-1)
 	for _, part := range analysis.Parts[1:] {
+		removed[part.Index] = true
 		if part.Index < first.Index {
 			keptIndex--
 		}
 	}
-	key := ids[0][:strings.LastIndex(ids[0], "/")]
-	return []string{fmt.Sprintf("%s/%d", key, keptIndex)}, nil
+	keptID := fmt.Sprintf("%s/%d", key, keptIndex)
+	if len(removed) == 0 {
+		return []string{keptID}, batchIDStep{}, nil
+	}
+	parentPath, err := e.compositePath(key)
+	if err != nil {
+		return nil, batchIDStep{}, err
+	}
+	afterCount, err := e.currentEditor.CompositeObjectCount(page, parentPath)
+	if err != nil {
+		return nil, batchIDStep{}, err
+	}
+	beforeTotal := afterCount + len(removed)
+	exact := make(map[string]string, len(removed))
+	for idx := range removed {
+		exact[key+"/"+strconv.Itoa(idx)] = keptID
+	}
+	var remap map[string]string
+	shift := 0
+	for i := range beforeTotal {
+		if removed[i] {
+			shift++
+			continue
+		}
+		if shift > 0 {
+			if remap == nil {
+				remap = make(map[string]string)
+			}
+			remap[key+"/"+strconv.Itoa(i)] = key + "/" + strconv.Itoa(i-shift)
+		}
+	}
+	return []string{keptID}, batchIDStep{remap: remap, exactOnly: exact}, nil
 }
 
 // objectLocalBoxAt 读取指定对象用于渐变坐标计算的局部边界，失败时回退默认100毫米方框
@@ -2195,33 +2510,40 @@ func (e *businessEngine) applyBatchFlipOp(page int, ids []string, scope objectOp
 	return e.currentEditor.FlipObjects(page, ids, axis)
 }
 
-// applyBatchOrderOp 在事务中调整绘制图层顺序并返回变化后的复合对象ID列表
+// applyBatchOrderOp 在事务中调整绘制图层顺序并返回变化后的复合对象ID列表与同容器兄弟双射置换
 // 入参: page 页码, ids 对象ID列表, scope 作用域, action 层级动作
-// 返回: []string 变化后的对象ID列表, error 执行错误
-func (e *businessEngine) applyBatchOrderOp(page int, ids []string, scope objectOpScope, action string) ([]string, error) {
+// 返回: []string 变化后的对象ID列表, batchIDStep 同容器兄弟置换规则, error 执行错误
+func (e *businessEngine) applyBatchOrderOp(page int, ids []string, scope objectOpScope, action string) ([]string, batchIDStep, error) {
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
 		indexes, err := e.compositeIndexes(scope.scope, ids)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
-		selected, err := e.currentEditor.OrderCompositeObjects(page, path, indexes, action)
+		selected, remapped, err := e.currentEditor.OrderCompositeObjectsMap(page, path, indexes, action)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
 		nextIDs := make([]string, len(selected))
 		for i, idx := range selected {
 			nextIDs[i] = scope.scope + "/" + strconv.Itoa(idx)
 		}
-		return nextIDs, nil
+		var remap map[string]string
+		if len(remapped) > 0 {
+			remap = make(map[string]string, len(remapped))
+			for oldIdx, newIdx := range remapped {
+				remap[scope.scope+"/"+strconv.Itoa(oldIdx)] = scope.scope + "/" + strconv.Itoa(newIdx)
+			}
+		}
+		return nextIDs, batchIDStep{remap: remap}, nil
 	}
 	if scope.mode == "selection" {
-		return nil, fmt.Errorf("mixed selection does not support order")
+		return nil, batchIDStep{}, fmt.Errorf("mixed selection does not support order")
 	}
-	return nil, e.currentEditor.OrderObjects(page, ids, action)
+	return nil, batchIDStep{}, e.currentEditor.OrderObjects(page, ids, action)
 }
 
 // applyBatchAlignOp 在事务中对齐单对象或选区
@@ -2271,76 +2593,230 @@ func (e *businessEngine) applyBatchDistributeOp(page int, ids []string, scope ob
 	return e.currentEditor.ArrangeTargets(page, paths, true, axis)
 }
 
-// applyBatchGroupOp 在事务中执行组合或解组并返回新对象ID列表
+// topObjectDrawOrder 按页面图层绘制顺序返回目标顶层对象标识列表
+// 入参: page 零基页码, ids 目标顶层对象标识列表
+// 返回: []string 按绘制顺序排列的目标标识列表
+func (e *businessEngine) topObjectDrawOrder(page int, ids []string) []string {
+	pageContent, err := e.currentEditor.Page(page)
+	if err != nil {
+		return slices.Clone(ids)
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	ordered := make([]string, 0, len(ids))
+	for _, layer := range pageContent.Content.Layer {
+		for _, obj := range layer.Objects {
+			if id, ok := graphicObjectID(obj); ok && want[id] {
+				ordered = append(ordered, id)
+			}
+		}
+	}
+	if len(ordered) != len(ids) {
+		return slices.Clone(ids)
+	}
+	return ordered
+}
+
+// applyBatchGroupOp 在事务中执行组合或解组并返回新对象ID列表及兄弟索引重映射规则
 // 入参: page 页码, ids 对象ID列表, scope 作用域, ungroup 是否解组
-// 返回: []string 新对象ID列表, error 执行错误
-func (e *businessEngine) applyBatchGroupOp(page int, ids []string, scope objectOpScope, ungroup bool) ([]string, error) {
+// 返回: []string 新对象ID列表, batchIDStep 结构变换规则, error 执行错误
+func (e *businessEngine) applyBatchGroupOp(page int, ids []string, scope objectOpScope, ungroup bool) ([]string, batchIDStep, error) {
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
 		indexes, err := e.compositeIndexes(scope.scope, ids)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
-		var selected []int
 		if ungroup {
 			if len(indexes) != 1 {
-				return nil, fmt.Errorf("ungrouping requires one member")
+				return nil, batchIDStep{}, fmt.Errorf("ungrouping requires one member")
 			}
-			selected, err = e.currentEditor.UngroupCompositeObject(page, path, indexes[0])
-		} else {
-			var idx int
-			idx, err = e.currentEditor.GroupCompositeObjects(page, path, indexes)
-			selected = []int{idx}
+			targetIdx := indexes[0]
+			selected, err := e.currentEditor.UngroupCompositeObject(page, path, targetIdx)
+			if err != nil {
+				return nil, batchIDStep{}, err
+			}
+			afterCount, err := e.currentEditor.CompositeObjectCount(page, path)
+			if err != nil {
+				return nil, batchIDStep{}, err
+			}
+			beforeTotal := afterCount - len(selected) + 1
+			delta := len(selected) - 1
+			targetID := scope.scope + "/" + strconv.Itoa(targetIdx)
+			remap := make(map[string]string, len(selected)+max(0, beforeTotal-targetIdx-1))
+			nextIDs := make([]string, len(selected))
+			for j, newIdx := range selected {
+				newID := scope.scope + "/" + strconv.Itoa(newIdx)
+				nextIDs[j] = newID
+				remap[targetID+"/"+strconv.Itoa(j)] = newID
+			}
+			if delta != 0 {
+				for i := targetIdx + 1; i < beforeTotal; i++ {
+					remap[scope.scope+"/"+strconv.Itoa(i)] = scope.scope + "/" + strconv.Itoa(i+delta)
+				}
+			}
+			return nextIDs, batchIDStep{remap: remap, deleted: map[string]bool{targetID: true}}, nil
 		}
+		groupIdx, err := e.currentEditor.GroupCompositeObjects(page, path, indexes)
 		if err != nil {
-			return nil, err
+			return nil, batchIDStep{}, err
 		}
-		nextIDs := make([]string, len(selected))
-		for i, idx := range selected {
-			nextIDs[i] = scope.scope + "/" + strconv.Itoa(idx)
+		afterCount, err := e.currentEditor.CompositeObjectCount(page, path)
+		if err != nil {
+			return nil, batchIDStep{}, err
 		}
-		return nextIDs, nil
+		beforeTotal := afterCount + len(indexes) - 1
+		sorted := slices.Clone(indexes)
+		slices.Sort(sorted)
+		groupID := scope.scope + "/" + strconv.Itoa(groupIdx)
+		exact := make(map[string]string, len(sorted)-1)
+		childPrefix := make(map[string]string, len(sorted))
+		selectedSet := make(map[int]bool, len(sorted))
+		removedSet := make(map[int]bool, len(sorted)-1)
+		for k, oldIdx := range sorted {
+			oldID := scope.scope + "/" + strconv.Itoa(oldIdx)
+			selectedSet[oldIdx] = true
+			childPrefix[oldID] = groupID + "/" + strconv.Itoa(k)
+			if k > 0 {
+				removedSet[oldIdx] = true
+				exact[oldID] = groupID
+			}
+		}
+		var remap map[string]string
+		shift := 0
+		for i := range beforeTotal {
+			if removedSet[i] {
+				shift++
+				continue
+			}
+			if !selectedSet[i] && shift > 0 {
+				if remap == nil {
+					remap = make(map[string]string)
+				}
+				remap[scope.scope+"/"+strconv.Itoa(i)] = scope.scope + "/" + strconv.Itoa(i-shift)
+			}
+		}
+		return []string{groupID}, batchIDStep{remap: remap, exactOnly: exact, childPrefix: childPrefix}, nil
 	}
 	if scope.mode == "selection" {
-		return nil, fmt.Errorf("mixed selection does not support group")
+		return nil, batchIDStep{}, fmt.Errorf("mixed selection does not support group")
 	}
 	if ungroup {
 		if len(ids) != 1 {
-			return nil, fmt.Errorf("ungrouping requires one object")
+			return nil, batchIDStep{}, fmt.Errorf("ungrouping requires one object")
 		}
-		return e.currentEditor.UngroupObject(page, ids[0])
+		newIDs, err := e.currentEditor.UngroupObject(page, ids[0])
+		if err != nil {
+			return nil, batchIDStep{}, err
+		}
+		remap := make(map[string]string, len(newIDs))
+		for j, childID := range newIDs {
+			remap[ids[0]+"/"+strconv.Itoa(j)] = childID
+		}
+		return newIDs, batchIDStep{remap: remap, deleted: map[string]bool{ids[0]: true}}, nil
 	}
+	orderedIDs := e.topObjectDrawOrder(page, ids)
 	id, err := e.currentEditor.GroupObjects(page, ids)
 	if err != nil {
-		return nil, err
+		return nil, batchIDStep{}, err
 	}
-	return []string{id}, nil
+	exact := make(map[string]string, len(ids))
+	for _, oldID := range ids {
+		if oldID != "" && oldID != id {
+			exact[oldID] = id
+		}
+	}
+	childPrefix := make(map[string]string, len(orderedIDs))
+	for k, oldID := range orderedIDs {
+		childPrefix[oldID] = id + "/" + strconv.Itoa(k)
+	}
+	return []string{id}, batchIDStep{exactOnly: exact, childPrefix: childPrefix}, nil
 }
 
-// applyBatchDeleteOp 在事务中删除对象或选区
+// applyBatchDeleteOp 在事务中删除对象或选区并返回按深度有序的结构变换步骤与顶层已删标识
 // 入参: page 页码, ids 对象ID列表, scope 作用域
-// 返回: error 执行错误
-func (e *businessEngine) applyBatchDeleteOp(page int, ids []string, scope objectOpScope) error {
+// 返回: []batchIDStep 有序单步变换列表, []string 顶层被删对象标识列表, error 执行错误
+func (e *businessEngine) applyBatchDeleteOp(page int, ids []string, scope objectOpScope) ([]batchIDStep, []string, error) {
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		indexes, err := e.compositeIndexes(scope.scope, ids)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		return e.currentEditor.DeleteCompositeObjects(page, path, indexes)
+		if err := e.currentEditor.DeleteCompositeObjects(page, path, indexes); err != nil {
+			return nil, nil, err
+		}
+		afterCount, err := e.currentEditor.CompositeObjectCount(page, path)
+		if err != nil {
+			return nil, nil, err
+		}
+		return []batchIDStep{buildCompositeDeleteStep(scope.scope, indexes, afterCount+len(indexes))}, nil, nil
 	}
 	if scope.mode == "selection" {
 		paths, err := e.editorTargetPaths(ids)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		return e.currentEditor.DeleteTargets(page, paths)
+		var topDeleted []string
+		groupIndex := make(map[string]int)
+		var groups []compositeDeleteGroup
+		for i, id := range ids {
+			if len(paths[i].Children) == 0 {
+				topDeleted = append(topDeleted, id)
+				continue
+			}
+			sep := strings.LastIndex(id, "/")
+			if sep <= 0 {
+				return nil, nil, fmt.Errorf("invalid composite member")
+			}
+			parentKey := id[:sep]
+			idx := paths[i].Children[len(paths[i].Children)-1]
+			pos, exists := groupIndex[parentKey]
+			if !exists {
+				parentPath := ofdgo.ObjectPath{ID: paths[i].ID, Template: paths[i].Template, Annotation: paths[i].Annotation, Children: slices.Clone(paths[i].Children[:len(paths[i].Children)-1])}
+				beforeTotal, countErr := e.currentEditor.CompositeObjectCount(page, parentPath)
+				if countErr != nil {
+					return nil, nil, countErr
+				}
+				pos = len(groups)
+				groupIndex[parentKey] = pos
+				groups = append(groups, compositeDeleteGroup{parentKey: parentKey, path: parentPath, beforeTotal: beforeTotal})
+			}
+			groups[pos].indexes = append(groups[pos].indexes, idx)
+		}
+		if err := e.currentEditor.DeleteTargets(page, paths); err != nil {
+			return nil, nil, err
+		}
+		slices.SortFunc(groups, func(a, b compositeDeleteGroup) int {
+			return len(b.path.Children) - len(a.path.Children)
+		})
+		steps := make([]batchIDStep, 0, len(groups)+1)
+		for _, group := range groups {
+			steps = append(steps, buildCompositeDeleteStep(group.parentKey, group.indexes, group.beforeTotal))
+		}
+		if len(topDeleted) > 0 {
+			deleted := make(map[string]bool, len(topDeleted))
+			for _, id := range topDeleted {
+				deleted[id] = true
+			}
+			steps = append(steps, batchIDStep{deleted: deleted})
+		}
+		return steps, topDeleted, nil
 	}
-	return e.currentEditor.DeleteObjects(page, ids)
+	if err := e.currentEditor.DeleteObjects(page, ids); err != nil {
+		return nil, nil, err
+	}
+	deleted := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		deleted[id] = true
+	}
+	return []batchIDStep{{deleted: deleted}}, ids, nil
 }

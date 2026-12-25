@@ -1,6 +1,6 @@
 import { FontManager, FontPicker, SizePicker, parseTextSizePoints, textFontSource, groupFontRangeLocally, normalizeFontAlias, fontChoiceStyle, fontChoiceAliases, fontAliasesIntersect } from "./ofdgo_font.js";
 import { nativeHost, createEngineWorker, engineLimits, documentBytes, saveFilePicker, directoryPicker } from "./ofdgo_host.js";
-import { DocumentDialogs, SelectPicker, VirtualList, randomID, setInputFiles } from "./ofdgo_util.js";
+import { DocumentDialogs, SelectPicker, VirtualList, randomID, sanitizeFileName, setInputFiles, stripDocumentExtensions } from "./ofdgo_util.js";
 import { MM_TO_PX, SCROLL_SEGMENT_SIZE, createPageView, createCacheMaps, cancelPendingRasterFrame } from "./ofdgo_view.js";
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
@@ -77,8 +77,14 @@ const EXTERNAL_SOURCE_FORMATS = new Set(["pdf", "xps", "oxps", "docx", "xlsx", "
 const PASSWORD_ONLY_ERROR_CODES = new Set(["pdfPassword"]);
 const CREDENTIAL_ERROR_CODES = new Set(["credentialsRequired", "invalidCredentials", "pdfPassword"]);
 const SINGLE_FILE_EXPORT_FORMATS = new Set(["pdf", "txt", "xps", "oxps", "docx", "xlsx", "pptx"]);
-const PASSWORD_EXPORT_FORMATS = new Set(["pdf", "docx", "xlsx", "pptx"]);
+const PASSWORD_EXPORT_FORMATS = new Set(["ofd", "pdf", "docx", "xlsx", "pptx"]);
 const OOX_EXPORT_FORMATS = new Set(["docx", "xlsx", "pptx"]);
+const OFFICE_WORD_EXT_RE = /\.(docx|docm|dotx|dotm)$/i;
+const OFFICE_EXCEL_EXT_RE = /\.(xlsx|xlsm|xltx|xltm)$/i;
+const OFFICE_PPT_EXT_RE = /\.(pptx|pptm|potx|potm|ppsx|ppsm)$/i;
+const OFFICE_ALL_EXT_RE = /\.(docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
+const DOCUMENT_FILE_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
+const EXTERNAL_FONT_EXT_RE = /\.(pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
 const COMPACT_CONVERT_LAYOUT = window.matchMedia("(max-width: 700px)");
 const STATUS = {
 	ready: "选择 OFD、PDF、XPS 文件",
@@ -128,7 +134,7 @@ let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPI exportOOXLayoutRow exportOOXLayout exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -1775,7 +1781,7 @@ el.exportSelectionButton.addEventListener("click", async () => {
 	try {
 		const res = await callTabWASM(owner, "ofdgoExportSelection", resolved.item.index, resolved.items.map(member => member.id), allowDecrypted);
 		if (!res?.bytes) return;
-		const base = (owner.state.fileName || owner.state.doc?.title || "文档").replace(/\.[^.]+$/, "");
+		const base = baseFileName(owner.state.fileName || owner.state.doc?.title || "文档", "文档");
 		downloadBytes(res.bytes, "application/ofd", `${base}-选区.ofd`);
 		if (!isForegroundDocument(owner)) owner.state.styleTarget = null;
 		documentDialogs.closeFor(owner, el.objectStylePanel);
@@ -10173,7 +10179,7 @@ async function openOFDFile() {
 	}
 	if (!nativeHost && window.showOpenFilePicker) {
 		try {
-			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS、DOCX、XLSX、PPTX", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"], "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"]}}]});
+			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS、DOCX、XLSX、PPTX", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"], "application/vnd.ms-word.document.macroenabled.12": [".docm"], "application/vnd.openxmlformats-officedocument.wordprocessingml.template": [".dotx"], "application/vnd.ms-word.template.macroenabled.12": [".dotm"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"], "application/vnd.ms-excel.sheet.macroenabled.12": [".xlsm"], "application/vnd.openxmlformats-officedocument.spreadsheetml.template": [".xltx"], "application/vnd.ms-excel.template.macroenabled.12": [".xltm"], "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"], "application/vnd.ms-powerpoint.presentation.macroenabled.12": [".pptm"], "application/vnd.openxmlformats-officedocument.presentationml.template": [".potx"], "application/vnd.ms-powerpoint.template.macroenabled.12": [".potm"], "application/vnd.openxmlformats-officedocument.presentationml.slideshow": [".ppsx"], "application/vnd.ms-powerpoint.slideshow.macroenabled.12": [".ppsm"]}}]});
 			if (fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
 				fontManager.queryLocal().catch(() => {});
 			}
@@ -11500,7 +11506,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		const external = encryptedOffice || EXTERNAL_SOURCE_FORMATS.has(format);
 		const name = (downloaded ? downloaded.name : file.name) || (format ? `ofdgo.${format}` : "ofdgo.ofd");
 		if (downloaded?.name) tab.state.fileName = name;
-		const sourceFormat = encryptedOffice ? (name.match(/\.(docx|xlsx|pptx)$/i)?.[1]?.toLowerCase() || "") : format;
+		const sourceFormat = encryptedOffice ? officeSourceFormatFromName(name) : format;
 		tab.state.sourceFormat = external ? sourceFormat : "";
 		let convertedDoc;
 		if (!current()) {
@@ -11533,7 +11539,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
 		tab.state.conversionWarnings = [];
 		const openedName = (downloaded ? downloaded.name : file.name) || `ofdgo.${tab.state.sourceFormat || format || "ofd"}`;
-		tab.state.fileName = /\.ofd$/i.test(openedName) ? openedName : `${openedName}.ofd`;
+		tab.state.fileName = openedName;
 		tab.state.doc = doc;
 		tab.state.pageIndex = remote?.pageIndex || 0;
 		tab.initialLoad = true;
@@ -11581,8 +11587,16 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	return accepted;
 }
 
+function officeSourceFormatFromName(name) {
+	const value = String(name || "");
+	if (OFFICE_WORD_EXT_RE.test(value)) return "docx";
+	if (OFFICE_EXCEL_EXT_RE.test(value)) return "xlsx";
+	if (OFFICE_PPT_EXT_RE.test(value)) return "pptx";
+	return "";
+}
+
 function isDocumentFile(file) {
-	return /\.(ofd|pdf|xps|oxps|docx|xlsx|pptx)$/i.test(file.name || "");
+	return DOCUMENT_FILE_EXT_RE.test(file.name || "");
 }
 
 async function openSelectedFonts(event) {
@@ -12550,7 +12564,8 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 					}
 					state.sourceComplete = false;
 					tab.sourceTask = null;
-					const result = await callWASM("ofdgoOpenSource", data, fonts, credentials?.password || null, state.renderAnnotations);
+					const sourceCred = credentials?.key ? credentials : (credentials?.password || null);
+					const result = await callWASM("ofdgoOpenSource", data, fonts, sourceCred, state.renderAnnotations);
 					state.savedEncrypted = Boolean(result.encryption?.encrypted);
 					state.editorSyncPending = false;
 					return result;
@@ -12564,7 +12579,8 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 				if (!current()) break;
 				if (!CREDENTIAL_ERROR_CODES.has(err.code)) throw err;
 				const passwordOnlyCode = PASSWORD_ONLY_ERROR_CODES.has(err.code);
-				const passwordOnly = external || passwordOnlyCode || /\.(pdf|docx|xlsx|pptx)$/i.test(fileName);
+				const isOfficeExternal = OFFICE_ALL_EXT_RE.test(fileName) || OOX_EXPORT_FORMATS.has(state.sourceFormat);
+				const passwordOnly = passwordOnlyCode || /\.pdf$/i.test(fileName) || (external && !isOfficeExternal);
 				const code = passwordOnlyCode ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
 				credentials?.password.fill(0);
 				credentials?.key?.fill(0);
@@ -16220,7 +16236,7 @@ function renderSecurity() {
 	setDisabled(el.signatureClear, clearDisabled);
 	const scope = `${documentTab().id}:${documentContentKey(state)}`;
 	if (!state.doc?.detailsPending || metaContents.get(el.signaturePanel) !== scope) {
-		renderMetaContent(el.signatureList, [scope, state.openSeq, state.editorInfo?.revision ?? null, state.doc?.signatures || null, state.doc?.signatureError || "", state.editing], renderSignatures);
+		renderMetaContent(el.signatureList, [scope, state.openSeq, state.editorInfo?.revision ?? null, state.doc?.signatures || null, state.doc?.importedSignatures || null, state.doc?.signatureError || "", state.editing], renderSignatures);
 		metaContents.set(el.signaturePanel, scope);
 	}
 	for (const button of el.signatureList.querySelectorAll(".signature-remove")) {
@@ -16584,7 +16600,8 @@ async function verifyDocument(event) {
 		const info = await callTabWASM(tab, "ofdgoVerifySignatures", options);
 		if (!valid()) return;
 		Object.assign(state.doc, info);
-		tab.status = info.signatureCount ? "验签完成" : "无签名";
+		const totalVerified = (info.signatureCount || 0) + (Array.isArray(info.importedSignatures) ? info.importedSignatures.length : 0);
+		tab.status = totalVerified ? "验签完成" : "无签名";
 		update(() => { renderMeta(); el.verifyPanel.close(); setStatus(tab.status); });
 	} catch (err) {
 		if (valid()) tab.status = err.message;
@@ -16628,6 +16645,7 @@ async function updateExportRange() {
 	const value = el.exportRange.value.trim();
 	const openSeq = state.openSeq;
 	state.exportPages = null;
+	setHidden(el.exportRangeRow, !specified);
 	el.exportRange.disabled = !specified;
 	el.exportRange.removeAttribute("data-invalid");
 	el.exportSubmit.disabled = specified || !exportFormatInfo(el.exportFormat.value);
@@ -16822,8 +16840,8 @@ function updateBatchControls() {
 	const targets = batch.items.length ? batch.items : [null];
 	const hasOFD = targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
 	const hasOOX = targets.some(item => isOOXExportFormat(item?.format || batchElements.Format.value));
-	const hasXLSXSource = batch.items.some(item => /\.xlsx$/i.test(item.file.name || ""));
-	const hasPPTXSource = batch.items.some(item => /\.pptx$/i.test(item.file.name || ""));
+	const hasXLSXSource = batch.items.some(item => OFFICE_EXCEL_EXT_RE.test(item.file.name || ""));
+	const hasPPTXSource = batch.items.some(item => OFFICE_PPT_EXT_RE.test(item.file.name || ""));
 	setHidden(batchElements.FontRow, !hasOFD);
 	setHidden(batchElements.OOXLayoutRow, !hasOOX);
 	setDisabled(batchElements.OOXLayout, batch.running || !hasOOX);
@@ -17069,8 +17087,8 @@ async function runBatch() {
 		item.inBatch = false;
 		const format = batch.formats.find(format => format.value === (item.format || defaultFormat.value));
 		const isOOXTarget = isOOXExportFormat(format.value);
-		const isXLSXSource = /\.xlsx$/i.test(item.file.name || "");
-		const isPPTXSource = /\.pptx$/i.test(item.file.name || "");
+		const isXLSXSource = OFFICE_EXCEL_EXT_RE.test(item.file.name || "");
+		const isPPTXSource = OFFICE_PPT_EXT_RE.test(item.file.name || "");
 		const itemOOXExport = isOOXTarget ? [ooxLayout, ooxEmbedFonts, ooxPreserveVectors] : null;
 		const itemOOXImport = isXLSXSource ? [ooxExcelFitToWidth, ooxExcelAutoLandscape] : isPPTXSource ? [skipHiddenSlides, ooxIncludeNotesSlides] : null;
 		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, itemOOXExport, itemOOXImport, compatibilityPayload(), batchItemFontMode(format.value)]);
@@ -17110,8 +17128,9 @@ async function runBatch() {
 	let tempDir = null;
 	let packed = false;
 	let batchFontKey = "";
+	let plans = [];
 	const results = new Array(jobs.length);
-	const needsLocalFonts = jobs.some(item => /\.(pdf|xps|oxps|docx|xlsx|pptx)$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
+	const needsLocalFonts = jobs.some(item => EXTERNAL_FONT_EXT_RE.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
 		|| (item.format || defaultFormat.value) === "ofd" && batchElements.FontMode.value === "1");
 	try {
 		if (needsLocalFonts && fontManager.canReadLocal() && !fontManager.catalogLoaded && (nativeHost || fontManager.permission === "granted")) {
@@ -17151,17 +17170,17 @@ async function runBatch() {
 			first.fontsReady = true;
 		}
 		const names = new Set();
-		const plans = jobs.map(item => {
+		plans = jobs.map(item => {
 			item.details = [];
 			const format = batch.formats.find(format => format.value === (item.format || defaultFormat.value));
-			const base = item.file.name.replace(/\.[^.]+$/, "").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/g, "") || "document";
+			const base = sanitizeFileName(stripDocumentExtensions(item.file.name), "document");
 			let unique = base;
 			const outputName = () => (format.paged ? unique : `${unique}.${format.extension}`).toLowerCase();
 			for (let suffix = 2; names.has(outputName()); suffix++) unique = `${base} (${suffix})`;
 			names.add(outputName());
 			const isOOXTarget = isOOXExportFormat(format.value);
-			const isXLSXSource = /\.xlsx$/i.test(item.file.name || "");
-			const isPPTXSource = /\.pptx$/i.test(item.file.name || "");
+			const isXLSXSource = OFFICE_EXCEL_EXT_RE.test(item.file.name || "");
+			const isPPTXSource = OFFICE_PPT_EXT_RE.test(item.file.name || "");
 			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
 				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value), ...(isOOXExportFormat(format.value) ? { ooxLayout } : {}),
 				...(isOOXTarget ? { ooxEmbedFonts, ooxPreserveVectors } : {}),
@@ -17202,7 +17221,7 @@ async function runBatch() {
 						} catch (err) {
 							if (batch.canceled || !CREDENTIAL_ERROR_CODES.has(err.code)) throw err;
 							const passwordOnlyCode = PASSWORD_ONLY_ERROR_CODES.has(err.code);
-							const passwordOnly = passwordOnlyCode || /\.(pdf|docx|xlsx|pptx)$/i.test(item.file.name || "");
+							const passwordOnly = passwordOnlyCode || /\.pdf$/i.test(item.file.name || "");
 							const code = passwordOnlyCode ? options.credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
 							options.credentials?.password?.fill(0);
 							options.credentials?.key?.fill(0);
@@ -17216,8 +17235,12 @@ async function runBatch() {
 									credentials?.keyPassword?.fill(0);
 									return null;
 								}
-								const keepPasswordFormat = PASSWORD_EXPORT_FORMATS.has(format.value) && Boolean(credentials.password?.length);
-								const preservesEncryption = err.code === "pdfPassword" && format.value === "pdf" && compression.mode !== 0 && !options.pages || keepPasswordFormat;
+								const isOfficeSource = OFFICE_ALL_EXT_RE.test(item.file.name || "");
+								const isOFDSource = /\.ofd$/i.test(item.file.name || "");
+								const isSameOFD = isOFDSource && format.value === "ofd";
+								const canKeepCert = (isOfficeSource || (!isOFDSource && err.code !== "pdfPassword")) && isOOXExportFormat(format.value) && Boolean(credentials.key?.length && isRSACertificateBytes(credentials.certificate));
+								const keepPasswordFormat = (PASSWORD_EXPORT_FORMATS.has(format.value) && Boolean(credentials.password?.length)) || canKeepCert;
+								const preservesEncryption = isSameOFD || keepPasswordFormat;
 								if (!preservesEncryption) {
 									batch.confirming = true;
 									try {
@@ -17236,7 +17259,11 @@ async function runBatch() {
 							batch.credentials = unlock.then(() => {}, () => {});
 							options.credentials = await unlock;
 							if (!options.credentials || batch.canceled) throw new DOMException("已取消转换", "AbortError");
-							options.keepPassword = PASSWORD_EXPORT_FORMATS.has(format.value) && Boolean(options.credentials.password?.length);
+							const isOfficeSource = OFFICE_ALL_EXT_RE.test(item.file.name || "");
+							const isOFDSource = /\.ofd$/i.test(item.file.name || "");
+							const isSameOFD = isOFDSource && format.value === "ofd";
+							const canKeepCert = (isOfficeSource || (!isOFDSource && err.code !== "pdfPassword")) && isOOXExportFormat(format.value) && Boolean(options.credentials.key?.length && isRSACertificateBytes(options.credentials.certificate));
+							options.keepPassword = !isSameOFD && ((PASSWORD_EXPORT_FORMATS.has(format.value) && Boolean(options.credentials.password?.length)) || canKeepCert);
 						}
 					}
 				} catch (err) {
@@ -17247,6 +17274,7 @@ async function runBatch() {
 					options.credentials?.password?.fill(0);
 					options.credentials?.key?.fill(0);
 					options.credentials?.keyPassword?.fill(0);
+					options.outputPassword?.fill(0);
 					if (!nativeHost && slot && (next >= plans.length || slot.memory >= workerMemory)) {
 						slot.worker.terminate();
 						batch.workers.delete(slot);
@@ -17303,6 +17331,11 @@ async function runBatch() {
 			try { await storage.removeEntry(stagingName, { recursive: true }); }
 			catch { batchElements.Status.textContent += " · 临时文件清理失败"; }
 		}
+		for (const plan of plans) {
+			plan?.options?.credentials?.password?.fill(0);
+			plan?.options?.credentials?.key?.fill(0);
+			plan?.options?.credentials?.keyPassword?.fill(0);
+		}
 		batch.running = false;
 		batch.canceled = false;
 		window.removeEventListener("beforeunload", warnBatch);
@@ -17358,18 +17391,92 @@ async function detachOverwrittenSources(file, skipTab = null) {
 	}
 }
 
+function decodeCertificateDER(raw) {
+	const bytes = raw instanceof Uint8Array ? raw : ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
+	if (!bytes || !bytes.length) return null;
+	if (bytes[0] === 0x30) return bytes;
+	const text = new TextDecoder().decode(bytes);
+	const match = /-----BEGIN[^-]*CERTIFICATE-----([\s\S]*?)-----END[^-]*CERTIFICATE-----/.exec(text);
+	if (!match) return null;
+	const b64 = match[1].replace(/\s+/g, "");
+	if (!b64) return null;
+	try {
+		const bin = atob(b64);
+		const out = new Uint8Array(bin.length);
+		for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+		return out.length && out[0] === 0x30 ? out : null;
+	} catch {
+		return null;
+	}
+}
+
+function readASN1Element(der, offset, limit) {
+	if (offset >= limit) return null;
+	const tag = der[offset++];
+	if (offset >= limit) return null;
+	let len = der[offset++];
+	if (len & 0x80) {
+		const count = len & 0x7f;
+		if (count === 0 || count > 4 || offset + count > limit) return null;
+		len = 0;
+		for (let i = 0; i < count; i++) len = (len << 8) | der[offset++];
+	}
+	if (len < 0 || offset + len > limit) return null;
+	return { tag, start: offset, end: offset + len, next: offset + len };
+}
+
+function isRSACertificateBytes(raw) {
+	const der = decodeCertificateDER(raw);
+	if (!der) return false;
+	const cert = readASN1Element(der, 0, der.length);
+	if (!cert || cert.tag !== 0x30) return false;
+	const tbs = readASN1Element(der, cert.start, cert.end);
+	if (!tbs || tbs.tag !== 0x30) return false;
+	let pos = tbs.start;
+	let elem = readASN1Element(der, pos, tbs.end);
+	if (!elem) return false;
+	if (elem.tag === 0xa0) {
+		pos = elem.next;
+		elem = readASN1Element(der, pos, tbs.end);
+	}
+	for (let i = 0; i < 5; i++) {
+		if (!elem) return false;
+		pos = elem.next;
+		elem = readASN1Element(der, pos, tbs.end);
+	}
+	if (!elem || elem.tag !== 0x30) return false;
+	const algSeq = readASN1Element(der, elem.start, elem.end);
+	if (!algSeq || algSeq.tag !== 0x30) return false;
+	const oid = readASN1Element(der, algSeq.start, algSeq.end);
+	if (!oid || oid.tag !== 0x06 || oid.end - oid.start !== 9) return false;
+	const rsaOID = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+	for (let i = 0; i < 9; i++) if (der[oid.start + i] !== rsaOID[i]) return false;
+	return true;
+}
+
 function canKeepPasswordExport(doc, formatValue) {
-	if (!PASSWORD_EXPORT_FORMATS.has(formatValue)) return false;
 	const info = doc?.encryption;
 	if (!info?.encrypted || info.policyRequired) return false;
-	if (info.layers === 1 && info.method === "1.1.1") return true;
-	return Array.isArray(info.methods) && info.methods.length === 1 && info.methods[0] === "1.1.1";
+	if (formatValue === "ofd") return !info.sourceCertOnly;
+	if (!PASSWORD_EXPORT_FORMATS.has(formatValue)) return false;
+	const methods = Array.isArray(info.methods) && info.methods.length ? info.methods : info.method ? [info.method] : [];
+	if (methods.length === 1 && methods[0] === "1.1.1") return true;
+	if (methods.length === 1 && methods[0] === "1.1.2" && OOX_EXPORT_FORMATS.has(doc?.format) && OOX_EXPORT_FORMATS.has(formatValue)) return Boolean(info.sourceCertOnly && info.sourceCertReencrypt);
+	return false;
+}
+
+function encodeOptionalPassword(raw) {
+	if (raw instanceof Uint8Array) return raw.length ? raw.slice() : null;
+	if (typeof raw === "string" && raw.length > 0) return new TextEncoder().encode(raw);
+	return null;
 }
 
 async function exportFile(whole, indices = null, value = el.exportFormat.value, saveAs = true, overrideOptions = null) {
-	const exportResult = (ok, canceled = false, error = "") => ({ ok: Boolean(ok), canceled: Boolean(canceled), error: String(error || "") });
+	const exportResult = (ok, canceled = false, error = "", encrypted = undefined) => ({ ok: Boolean(ok), canceled: Boolean(canceled), error: String(error || ""), ...(typeof encrypted === "boolean" ? { encrypted } : {}) });
 	const copyOnly = Boolean(overrideOptions?.copyOnly);
 	const fromExportPanel = value !== "ofd" && !overrideOptions && Boolean(el.exportPanel?.open);
+	let explicitOutputPassword = encodeOptionalPassword(overrideOptions?.outputPassword);
+	try {
 	const tab = documentTab();
 	const state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
@@ -17390,6 +17497,10 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	if (!format) {
 		return exportResult(false, false, "不支持的目标导出格式");
 	}
+	if (explicitOutputPassword && !initialSaving && !PASSWORD_EXPORT_FORMATS.has(format.value)) {
+		explicitOutputPassword.fill(0);
+		explicitOutputPassword = null;
+	}
 	const wasmSeq = state.wasmSeq;
 	const sessionSeq = state.sessionSeq;
 	const content = documentContentKey(state);
@@ -17401,7 +17512,12 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		if (flushed && (await flushed === false || !valid() || document.body.hasAttribute("data-busy"))) return exportResult(false, false, "文档状态已变更，无法导出");
 		if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return exportResult(false, false, "提交未保存编辑失败");
 		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return exportResult(false, false, "文档状态已变更，无法导出");
-		if (!initialSaving && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value) && !await requestConfirmation("此格式将输出明文，是否继续？")) return exportResult(false, true);
+		const lockedOFDSave = initialSaving && (copyOnly || (!saveAs && Boolean(state.saveHandle)) || !(nativeHost || window.showSaveFilePicker));
+		const needsPlainConfirm = (!initialSaving || lockedOFDSave) && !explicitOutputPassword && overrideOptions?.keepPassword !== false && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value) && (!initialSaving || !state.doc.encryption.policyRequired);
+		if (needsPlainConfirm) {
+			if (overrideOptions?.keepPassword === true) return exportResult(false, false, "当前文档加密方式无法在导出此格式时保留原加密，请指定输出口令或关闭保留加密以明文导出");
+			if (!await requestConfirmation("此格式将输出明文，是否继续？")) return exportResult(false, true);
+		}
 		if (!valid() || !state.doc || state.saving || state.exporting || document.body.hasAttribute("data-busy")) return exportResult(false, false, "文档状态已变更，无法导出");
 	} finally {
 		tab.exportPreparing = false;
@@ -17417,7 +17533,12 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	const label = archive ? "ZIP" : format.label;
 	const extension = archive ? "zip" : format.extension;
 	const mime = archive ? "application/zip" : format.mime;
-	const fileName = saving && indices !== null ? `${baseFileName()}_选页.ofd` : whole ? `${baseFileName()}.${extension}` : pageFileName(extension);
+	const keepCurrentOFDName = saving && indices === null && !copyOnly && /\.ofd$/i.test(state.fileName || "");
+	const fileName = saving && indices !== null
+		? `${baseFileName()}_选页.ofd`
+		: whole
+			? (keepCurrentOFDName ? sanitizeFileName(state.fileName, `${baseFileName()}.ofd`) : `${baseFileName()}.${extension}`)
+			: pageFileName(extension);
 	const pageIndex = state.pageIndex;
 	const overrideDPI = Number.isFinite(Number(overrideOptions?.dpi)) && Number(overrideOptions.dpi) > 0 ? Number(overrideOptions.dpi) : 0;
 	let dpi = exportFormatUsesDPI(format.value) ? (overrideDPI || currentExportDPI()) : 0;
@@ -17475,17 +17596,63 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				state.saving = false;
 				format = targetFormat;
 				dpi = 0;
-				if (state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value)) {
-					setBusy(false, "", 0, "", tab);
-					const confirmed = await requestConfirmation("此格式将输出明文，是否继续？", tab);
-					if (tab.closed || wasmSeq !== state.wasmSeq) return exportResult(false, true);
-					if (!confirmed) throw new DOMException(`${action}已取消`, "AbortError");
-					if (!valid() || !state.doc) return exportResult(false, true);
-					setBusy(true, "正在生成文件", null, `正在${action}文档`, tab);
+				if (explicitOutputPassword && !PASSWORD_EXPORT_FORMATS.has(format.value)) {
+					explicitOutputPassword.fill(0);
+					explicitOutputPassword = null;
 				}
 			}
+			if (!explicitOutputPassword && overrideOptions?.keepPassword !== false && state.doc.encryption?.encrypted && !canKeepPasswordExport(state.doc, format.value) && (format.value !== "ofd" || !state.doc.encryption.policyRequired)) {
+				if (overrideOptions?.keepPassword === true) throw new Error("当前文档加密方式无法在导出此格式时保留原加密，请指定输出口令或关闭保留加密以明文导出");
+				setBusy(false, "", 0, "", tab);
+				const confirmed = await requestConfirmation("此格式将输出明文，是否继续？", tab);
+				if (tab.closed || wasmSeq !== state.wasmSeq) return exportResult(false, true);
+				if (!confirmed) throw new DOMException(`${action}已取消`, "AbortError");
+				if (!valid() || !state.doc) return exportResult(false, true);
+				setBusy(true, "正在生成文件", null, `正在${action}文档`, tab);
+			}
 		}
-		const readingSave = saving && !state.sourceFormat && !state.editorInfo && indices === null && compression.mode === 0;
+		const keepPassword = !explicitOutputPassword && (
+			typeof overrideOptions?.keepPassword === "boolean"
+				? (overrideOptions.keepPassword && canKeepPasswordExport(state.doc, format.value))
+				: ((!saving || Boolean(state.sourceFormat)) && canKeepPasswordExport(state.doc, format.value))
+		);
+		const extraExport = {};
+		if (explicitOutputPassword) extraExport.outputPassword = explicitOutputPassword;
+		if (keepPassword) extraExport.keepPassword = true;
+		else if (saving && overrideOptions?.keepPassword === false && !explicitOutputPassword) extraExport.keepPassword = false;
+		if (!saving && isOOXExportFormat(format.value)) {
+			const ooxLayout = overrideOptions?.ooxLayout || (fromExportPanel ? el.exportOOXLayout?.value : "") || "auto";
+			extraExport.ooxLayout = ooxLayout;
+			extraExport.ooxEmbedFonts = typeof overrideOptions?.ooxEmbedFonts === "boolean" ? overrideOptions.ooxEmbedFonts : (fromExportPanel && Boolean(el.exportOOXEmbedFonts?.checked));
+			extraExport.ooxPreserveVectors = typeof overrideOptions?.ooxPreserveVectors === "boolean" ? overrideOptions.ooxPreserveVectors : (fromExportPanel && el.exportOOXPreserveVectors ? el.exportOOXPreserveVectors.checked : true);
+		}
+		const sourceFormat = state.sourceFormat || state.doc?.format || "";
+		const isDOCXSource = !state.editing && sourceFormat === "docx";
+		const isXLSXSource = !state.editing && sourceFormat === "xlsx";
+		const isPPTXSource = !state.editing && sourceFormat === "pptx";
+		if (typeof overrideOptions?.skipHiddenSlides === "boolean") extraExport.skipHiddenSlides = overrideOptions.skipHiddenSlides;
+		else if (!saving && fromExportPanel && isPPTXSource && el.exportSkipHiddenSlides?.checked) extraExport.skipHiddenSlides = true;
+		if (Number.isInteger(overrideOptions?.ooxExcelFitToWidth) && overrideOptions.ooxExcelFitToWidth >= 0) extraExport.ooxExcelFitToWidth = overrideOptions.ooxExcelFitToWidth;
+		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelFitToWidth?.checked) extraExport.ooxExcelFitToWidth = 1;
+		if (typeof overrideOptions?.ooxExcelAutoLandscape === "boolean") extraExport.ooxExcelAutoLandscape = overrideOptions.ooxExcelAutoLandscape;
+		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelAutoLandscape?.checked) extraExport.ooxExcelAutoLandscape = true;
+		if (typeof overrideOptions?.ooxExcelShowGridLines === "boolean") extraExport.ooxExcelShowGridLines = overrideOptions.ooxExcelShowGridLines;
+		if (overrideOptions?.ooxSheetFilter !== undefined && overrideOptions?.ooxSheetFilter !== null) extraExport.ooxSheetFilter = overrideOptions.ooxSheetFilter;
+		if (typeof overrideOptions?.ooxIncludeNotesSlides === "boolean") extraExport.ooxIncludeNotesSlides = overrideOptions.ooxIncludeNotesSlides;
+		else if (!saving && fromExportPanel && isPPTXSource && el.exportOOXIncludeNotesSlides?.checked) extraExport.ooxIncludeNotesSlides = true;
+		if (typeof overrideOptions?.revisionMode === "string" && overrideOptions.revisionMode.trim()) extraExport.revisionMode = overrideOptions.revisionMode.trim();
+		else if (!saving && fromExportPanel && isDOCXSource && el.exportOOXRevisionMode?.value) extraExport.revisionMode = el.exportOOXRevisionMode.value;
+		if (typeof overrideOptions?.showComments === "boolean") extraExport.showComments = overrideOptions.showComments;
+		else if (!saving && fromExportPanel && isDOCXSource) {
+			if (el.exportOOXShowCommentsOn?.checked) extraExport.showComments = true;
+			else if (el.exportOOXShowCommentsOff?.checked) extraExport.showComments = false;
+		}
+		if (Number.isFinite(Number(overrideOptions?.fallbackRasterDPI)) && Number(overrideOptions.fallbackRasterDPI) > 0) {
+			extraExport.fallbackRasterDPI = Number(overrideOptions.fallbackRasterDPI);
+		}
+		const hasExtraExport = Object.keys(extraExport).length > 0;
+		const explicitClearOFDEncryption = saving && overrideOptions?.keepPassword === false && !explicitOutputPassword && Boolean(state.doc.encryption?.encrypted);
+		const readingSave = saving && !state.sourceFormat && !state.editorInfo && indices === null && compression.mode === 0 && !explicitOutputPassword && !overrideOptions?.keepPassword && !explicitClearOFDEncryption && !hasExtraExport;
 		const sourceLossySave = saving && Boolean(state.sourceFormat) && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
 		await detachOverwrittenSources(file, readingSave && !copyOnly ? tab : null);
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
@@ -17507,35 +17674,10 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			setBusy(false, "", 0, "", tab);
 			if (active()) updateControls();
 		}
-		const keepPassword = !saving && canKeepPasswordExport(state.doc, format.value);
-		const extraExport = {};
-		if (keepPassword) extraExport.keepPassword = true;
-		if (!saving && isOOXExportFormat(format.value)) {
-			const ooxLayout = overrideOptions?.ooxLayout || (fromExportPanel ? el.exportOOXLayout?.value : "") || "auto";
-			extraExport.ooxLayout = ooxLayout;
-			extraExport.ooxEmbedFonts = typeof overrideOptions?.ooxEmbedFonts === "boolean" ? overrideOptions.ooxEmbedFonts : (fromExportPanel && Boolean(el.exportOOXEmbedFonts?.checked));
-			extraExport.ooxPreserveVectors = typeof overrideOptions?.ooxPreserveVectors === "boolean" ? overrideOptions.ooxPreserveVectors : (fromExportPanel && el.exportOOXPreserveVectors ? el.exportOOXPreserveVectors.checked : true);
-		}
-		const sourceFormat = state.sourceFormat || state.doc?.format || "";
-		const isXLSXSource = !state.editing && sourceFormat === "xlsx";
-		const isPPTXSource = !state.editing && sourceFormat === "pptx";
-		if (typeof overrideOptions?.skipHiddenSlides === "boolean") extraExport.skipHiddenSlides = overrideOptions.skipHiddenSlides;
-		else if (!saving && fromExportPanel && isPPTXSource && el.exportSkipHiddenSlides?.checked) extraExport.skipHiddenSlides = true;
-		if (Number.isInteger(overrideOptions?.ooxExcelFitToWidth) && overrideOptions.ooxExcelFitToWidth >= 0) extraExport.ooxExcelFitToWidth = overrideOptions.ooxExcelFitToWidth;
-		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelFitToWidth?.checked) extraExport.ooxExcelFitToWidth = 1;
-		if (typeof overrideOptions?.ooxExcelAutoLandscape === "boolean") extraExport.ooxExcelAutoLandscape = overrideOptions.ooxExcelAutoLandscape;
-		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelAutoLandscape?.checked) extraExport.ooxExcelAutoLandscape = true;
-		if (typeof overrideOptions?.ooxExcelShowGridLines === "boolean") extraExport.ooxExcelShowGridLines = overrideOptions.ooxExcelShowGridLines;
-		if (overrideOptions?.ooxSheetFilter !== undefined && overrideOptions?.ooxSheetFilter !== null) extraExport.ooxSheetFilter = overrideOptions.ooxSheetFilter;
-		if (typeof overrideOptions?.ooxIncludeNotesSlides === "boolean") extraExport.ooxIncludeNotesSlides = overrideOptions.ooxIncludeNotesSlides;
-		else if (!saving && fromExportPanel && isPPTXSource && el.exportOOXIncludeNotesSlides?.checked) extraExport.ooxIncludeNotesSlides = true;
-		if (Number.isFinite(Number(overrideOptions?.fallbackRasterDPI)) && Number(overrideOptions.fallbackRasterDPI) > 0) {
-			extraExport.fallbackRasterDPI = Number(overrideOptions.fallbackRasterDPI);
-		}
-		const saveOptions = Object.keys(extraExport).length ? [{ ...compression, ...extraExport }] : outputOptions;
+		const saveOptions = hasExtraExport ? [{ ...compression, ...extraExport }] : outputOptions;
 		const exportOptions = saveOptions;
 		const result = readingSave
-			? { label: "OFD", size: state.ofdBytes.size ?? state.ofdBytes.byteLength, mime, blob: state.ofdBytes }
+			? { label: "OFD", size: state.ofdBytes.size ?? state.ofdBytes.byteLength, mime, blob: state.ofdBytes, encrypted: Boolean(state.doc.encryption?.encrypted) }
 			: saving ? await callWASM(snapshotPrepared ? "ofdgoSaveSnapshot" : "ofdgoSaveDocument", indices, ...saveOptions, destination) : whole
 			? await callWASM("ofdgoExportDocument", format.value, dpi, indices, state.renderBackend, ...exportOptions, file)
 			: await callWASM("ofdgoExportPage", pageIndex, format.value, dpi, state.renderBackend, ...exportOptions, file);
@@ -17602,7 +17744,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			if ((!snapshotPrepared || state.editorInfo.revision === savedRevision) && (!snapshotPrepared || state.encryptionDirty === encryptionDirty) && (!snapshotPrepared || state.fontDirty === fontDirty)) {
 				state.encryptionDirty = false;
 				state.fontDirty = false;
-				state.savedEncrypted = Boolean(state.doc?.encryption?.encrypted);
+				state.savedEncrypted = typeof result.encrypted === "boolean" ? result.encrypted : Boolean(state.doc?.encryption?.encrypted);
 			}
 			state.dirty = state.encryptionDirty || state.fontDirty || state.editorInfo.revision !== state.savedRevision;
 			if (active()) updatePendingChanges();
@@ -17632,7 +17774,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		}
 		tab.status = `${result.label}已${action}（${formatBytes(result.size)}）`;
 		if (active()) setStatus(tab.status);
-		return exportResult(true);
+		return exportResult(true, false, "", typeof result.encrypted === "boolean" ? result.encrypted : undefined);
 	} catch (err) {
 		const permissionDenied = mutatesSaveTarget() && !saveAs && !!state.saveHandle && ["NotAllowedError", "SecurityError"].includes(err.name);
 		retrySaveAs = active() && permissionDenied;
@@ -17649,6 +17791,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			}
 		}
 	} finally {
+		explicitOutputPassword?.fill(0);
 		try {
 			if (snapshotPending) await callWASM("ofdgoDiscardSave").catch(() => {});
 			if (previousHandle) await releaseNative(previousHandle);
@@ -17676,8 +17819,15 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			if (!retrySaveAs && !tab.closed && tab.compatibilityPending && !state.wasmExited && active()) syncActiveCompatibility();
 		}
 	}
-	if (retrySaveAs && active() && wasmSeq === state.wasmSeq) return exportFile(whole, indices, value, true, overrideOptions);
+	if (retrySaveAs && active() && wasmSeq === state.wasmSeq) {
+		explicitOutputPassword?.fill(0);
+		explicitOutputPassword = null;
+		return exportFile(whole, indices, value, true, overrideOptions);
+	}
 	return outcome;
+	} finally {
+		explicitOutputPassword?.fill(0);
+	}
 }
 
 function cancelExport() {
@@ -20838,8 +20988,19 @@ function renderMeta(keepDetails = false) {
 	el.metaFonts.textContent = String(doc.fontCount || 0);
 	const totalText = String(doc.pageCount || 0);
 	if (el.pageTotal.textContent !== totalText) el.pageTotal.textContent = totalText;
-	if (keepDetails && doc.detailsPending) return;
-	el.metaSignatures.textContent = doc.detailsPending && !doc.signaturesChecked ? "正在检查签名" : doc.detailsError ? "读取失败" : String(doc.signatureCount || 0);
+	const importedSigCount = Array.isArray(doc.importedSignatures) ? doc.importedSignatures.length : 0;
+	const ofdSigCount = doc.signatureCount || 0;
+	if (keepDetails && doc.detailsPending) {
+		if (importedSigCount > 0) setText(el.metaSignatures, `来源 ${importedSigCount}`);
+		return;
+	}
+	const sigCountText = doc.detailsPending && !doc.signaturesChecked
+		? (importedSigCount > 0 ? `来源 ${importedSigCount}` : "正在检查签名")
+		: doc.detailsError ? "读取失败"
+		: ofdSigCount > 0 && importedSigCount > 0 ? `${ofdSigCount} + 来源 ${importedSigCount}`
+		: importedSigCount > 0 ? `来源 ${importedSigCount}`
+		: String(ofdSigCount);
+	setText(el.metaSignatures, sigCountText);
 	updateStructureControls();
 	renderMetaContent(el.docFontList, [tabID, state.openSeq, revision, doc.documentIndex ?? null, doc.documentVersion || "", doc.fonts || null, state.editing, state.fontProcessResult || null], renderDocumentFonts);
 	refreshEditorFonts();
@@ -21144,21 +21305,21 @@ function structureNode(node, index, path) {
 
 function renderSignatures() {
 	const signatures = state.doc?.signatures || [];
-	const showPanel = Boolean(state.doc?.signatureError || signatures.length);
-	el.signaturePanel.hidden = !showPanel;
+	const importedSignatures = Array.isArray(state.doc?.importedSignatures) ? state.doc.importedSignatures : [];
+	const showPanel = Boolean(state.doc?.signatureError || signatures.length || importedSignatures.length);
+	setHidden(el.signaturePanel, !showPanel);
 	el.signatureList.replaceChildren();
-	el.signatureSummary.textContent = signatureSummary(signatures);
+	setText(el.signatureSummary, signatureSummary(signatures, importedSignatures));
 	if (!showPanel) {
 		return;
 	}
+	const fragment = document.createDocumentFragment();
 	if (state.doc?.signatureError) {
 		const empty = document.createElement("div");
 		empty.className = "font-empty";
 		empty.textContent = state.doc.signatureError;
-		el.signatureList.append(empty);
-		return;
+		fragment.append(empty);
 	}
-	const fragment = document.createDocumentFragment();
 	const scope = documentPanelScope(state);
 	const detailsState = state.signatureDetails ||= new Set();
 	for (const [sigIndex, signature] of signatures.entries()) {
@@ -21308,23 +21469,79 @@ function renderSignatures() {
 		row.append(details);
 		fragment.append(row);
 	}
+	for (const [impIndex, sig] of importedSignatures.entries()) {
+		const sigKey = `imported:${sig.partPath || impIndex}`;
+		const bindDetails = (node, section) => {
+			const key = `${scope}\0${sigKey}\0${section}`;
+			node.open = detailsState.has(key);
+			node.addEventListener("toggle", () => {
+				if (node.open) detailsState.add(key);
+				else detailsState.delete(key);
+			});
+		};
+		const impInvalid = !sig.valid || (sig.certChainVerified && !sig.certChainValid) || (sig.revocationChecked && Boolean(sig.revocationError)) || Boolean(sig.error);
+		const impTrusted = !impInvalid && Boolean(sig.certChainVerified && sig.certChainValid);
+		const impStatus = impInvalid ? "invalid" : "valid";
+		const row = document.createElement("div");
+		row.className = `signature-row ${impStatus}`;
+		const head = document.createElement("div");
+		head.className = "signature-head";
+		const name = document.createElement("div");
+		name.className = "signature-name";
+		name.textContent = importedSignatures.length > 1 ? `来源签名 ${impIndex + 1}` : "来源签名";
+		const badges = document.createElement("div");
+		badges.className = "signature-badges";
+		badges.append(fontBadge("来源", ""), fontBadge(impTrusted ? "可信" : impInvalid ? "异常" : "完整", impStatus));
+		head.append(badges, name);
+		row.append(head);
+		appendInfoLine(row, "签署人", sig.signer);
+		appendInfoLine(row, "时间", formatDocumentTime(sig.signTime));
+		appendInfoLine(row, "级别", sig.xadesLevel);
+		appendInfoLine(row, "证书链", sig.certChainVerified ? (sig.certChainValid ? "可信" : "异常") : "未验", sig.certChainVerified ? (sig.certChainValid ? "ok" : "fail") : "");
+		appendInfoLine(row, "信任错误", sig.certVerifyError, "fail");
+		if (sig.timestampValid || sig.timestampTime) {
+			const tsText = `${sig.timestampValid ? "有效" : "异常"}${sig.timestampTime ? ` · ${formatDocumentTime(sig.timestampTime)}` : ""}`;
+			appendInfoLine(row, "时间戳", tsText, sig.timestampValid ? "ok" : "fail");
+		}
+		if (sig.revocationChecked) {
+			appendInfoLine(row, "撤销", sig.revocationError ? "异常" : "未撤销", sig.revocationError ? "fail" : "ok");
+			appendInfoLine(row, "撤销错误", sig.revocationError, "fail");
+		}
+		appendInfoLine(row, "用途", sig.purpose);
+		appendInfoLine(row, "签署说明", sig.comments);
+		appendInfoLine(row, "错误", sig.error, "fail");
+		const details = document.createElement("details");
+		bindDetails(details, "importedInfo");
+		const title = document.createElement("summary");
+		title.textContent = "来源详情";
+		details.append(title);
+		appendInfoLine(details, "部件路径", sig.partPath);
+		appendInfoLine(details, "签名校验", sig.valid ? "通过" : "失败", sig.valid ? "ok" : "fail");
+		appendInfoLine(details, "签名标识", sig.setupId);
+		row.append(details);
+		fragment.append(row);
+	}
 	el.signatureList.append(fragment);
 }
 
-function signatureSummary(signatures) {
-	if (!signatures.length) {
-		return "0";
+function signatureSummary(signatures, importedSignatures = []) {
+	const parts = [];
+	if (signatures.length) {
+		const invalid = signatures.filter((signature) => signature.status === "invalid").length;
+		const unchecked = signatures.filter((signature) => signature.status === "unchecked").length;
+		const ofdParts = [String(signatures.length)];
+		if (invalid) ofdParts.push(`异常 ${invalid}`);
+		if (unchecked) ofdParts.push(`未验 ${unchecked}`);
+		parts.push(ofdParts.length > 1 ? ofdParts.join(" · ") : `${signatures.every(signature => signature.trustedValid) ? "可信" : "完整"} ${signatures.length}`);
 	}
-	const invalid = signatures.filter((signature) => signature.status === "invalid").length;
-	const unchecked = signatures.filter((signature) => signature.status === "unchecked").length;
-	const parts = [String(signatures.length)];
-	if (invalid) {
-		parts.push(`异常 ${invalid}`);
+	if (importedSignatures.length) {
+		const impInvalid = importedSignatures.filter(sig => !sig.valid || (sig.certChainVerified && !sig.certChainValid) || (sig.revocationChecked && Boolean(sig.revocationError)) || Boolean(sig.error)).length;
+		const impTrusted = impInvalid === 0 && importedSignatures.every(sig => sig.certChainVerified && sig.certChainValid);
+		if (impInvalid) parts.push(`来源 ${importedSignatures.length} · 异常 ${impInvalid}`);
+		else if (impTrusted) parts.push(`来源可信 ${importedSignatures.length}`);
+		else parts.push(`来源 ${importedSignatures.length}`);
 	}
-	if (unchecked) {
-		parts.push(`未验 ${unchecked}`);
-	}
-	return parts.length > 1 ? parts.join(" · ") : `${signatures.every(signature => signature.trustedValid) ? "可信" : "完整"} ${signatures.length}`;
+	return parts.length ? parts.join(" · ") : "0";
 }
 
 function signatureNameNode(signature) {
@@ -23009,9 +23226,8 @@ function downloadBytes(bytes, mime, name) {
 	window.setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 
-function baseFileName() {
-	const base = (state.fileName || state.doc?.title || "未命名").replace(/\.[^.]+$/, "");
-	return base.replace(/[\\/:*?"<>|]+/g, "_").trim() || "未命名";
+function baseFileName(sourceName = state.fileName || state.doc?.title || "未命名", fallback = "未命名") {
+	return sanitizeFileName(stripDocumentExtensions(sourceName), fallback);
 }
 
 function pageFileName(extension) {
@@ -23085,21 +23301,32 @@ function updateCompressionControl() {
 function updateExportControls() {
 	const format = exportFormatInfo(el.exportFormat.value);
 	const isOOX = Boolean(format && isOOXExportFormat(format.value));
+	const usesDPI = Boolean(format && exportFormatUsesDPI(format.value));
 	const sourceFormat = state.sourceFormat || state.doc?.format || "";
+	const isDOCXSource = Boolean(state.doc && !state.editing && sourceFormat === "docx");
 	const isXLSXSource = Boolean(state.doc && !state.editing && sourceFormat === "xlsx");
 	const isPPTXSource = Boolean(state.doc && !state.editing && sourceFormat === "pptx");
-	setDisabled(el.exportDPI, !format || !exportFormatUsesDPI(format.value));
+	setHidden(el.exportDPIRow, !usesDPI);
+	setDisabled(el.exportDPI, !usesDPI);
 	setHidden(el.exportOOXLayoutRow, !isOOX);
 	setDisabled(el.exportOOXLayout, !isOOX);
 	setHidden(el.exportOOXOptionsRow, !isOOX);
 	setDisabled(el.exportOOXEmbedFonts, !isOOX);
 	setDisabled(el.exportOOXPreserveVectors, !isOOX);
+	setHidden(el.exportOOXDOCXRow, !isDOCXSource);
+	setDisabled(el.exportOOXRevisionMode, !isDOCXSource);
+	setHidden(el.exportOOXCommentsRow, !isDOCXSource);
+	setDisabled(el.exportOOXShowCommentsDefault, !isDOCXSource);
+	setDisabled(el.exportOOXShowCommentsOn, !isDOCXSource);
+	setDisabled(el.exportOOXShowCommentsOff, !isDOCXSource);
 	setHidden(el.exportOOXExcelRow, !isXLSXSource);
 	setDisabled(el.exportOOXExcelFitToWidth, !isXLSXSource);
 	setDisabled(el.exportOOXExcelAutoLandscape, !isXLSXSource);
 	setHidden(el.exportOOXPPTXRow, !isPPTXSource);
 	setDisabled(el.exportSkipHiddenSlides, !isPPTXSource);
 	setDisabled(el.exportOOXIncludeNotesSlides, !isPPTXSource);
+	setHidden(el.exportRangeRow, !el.exportSpecified.checked);
+	setDisabled(el.exportRange, !el.exportSpecified.checked);
 	if (!el.exportSpecified.checked) setDisabled(el.exportSubmit, !format);
 }
 

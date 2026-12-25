@@ -1,3 +1,5 @@
+import { sanitizeFileName, stripDocumentExtensions } from "./ofdgo_util.js";
+
 const BROWSER_PRINT_DESTROYED_TIMEOUT_MS = 60000;
 const BROWSER_PRINT_FALLBACK_DELAY_MS = 800;
 const PRINT_PREVIEW_LRU_LIMIT = 8;
@@ -961,7 +963,7 @@ export class PrintDialog {
 			xps: {ext:".xps", description:"XPS", mime:"application/vnd.ms-xpsdocument"},
 			oxps: {ext:".oxps", description:"OXPS", mime:"application/oxps"}
 		}[format];
-		const name = `${context.name.replace(/\.[^.]+$/, "")}-打印${spec.ext}`;
+		const name = `${sanitizeFileName(stripDocumentExtensions(context.name), "OFDGo")}-打印${spec.ext}`;
 		this.running = "pdf";
 		this.controls();
 		this.status("正在生成文件", true);

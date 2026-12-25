@@ -68,7 +68,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoEditorInfo", "ofdgoExportAttachment", "ofdgoExportDocument", "ofdgoExportFormats", "ofdgoExportImages",
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
-	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInvoice", "ofdgoInvoices",
+	"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInspectOfficeSource", "ofdgoInvoice", "ofdgoInvoices",
 	"ofdgoListHeaderFooter", "ofdgoListPageObjects", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoOFDEntrySignatureProtected", "ofdgoObjectDetail", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
 	"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageInteractions", "ofdgoPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewBarcode", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",

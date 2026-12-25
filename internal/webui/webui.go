@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !wasm || js
+
 package webui
 
 import (
@@ -22,11 +24,15 @@ import (
 	"compress/flate"
 	"context"
 	"crypto"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -50,6 +56,7 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/ooxgo"
+	"github.com/xiaoqidun/pdfgo"
 )
 
 // batchFontCacheLimit 限制跨会话共享只读批量字体文件系统的缓存上限
@@ -102,6 +109,14 @@ const pageCapabilityValidBit uint = 1 << 31
 // maxSafeJSInteger 表示JavaScript安全整数范围上限
 const maxSafeJSInteger = 9007199254740991
 
+// Office离线吊销单条证据评估结论枚举
+const (
+	ooxRevocationNotApplicable ooxRevocationOutcome = iota
+	ooxRevocationGood
+	ooxRevocationRevoked
+	ooxRevocationError
+)
+
 // emptyBatchFontFS 表示无自定义字体时复用的空只读字体文件系统
 var emptyBatchFontFS = ofdgo.NewFontFS(nil)
 
@@ -132,6 +147,9 @@ var (
 	pendingImportSigs  = make(map[*ofdgo.Importer][]ofdgo.ImportedSignature)
 )
 
+// ooxRevocationOutcome 表示单条Office离线吊销证据的评估结果分类
+type ooxRevocationOutcome uint8
+
 // openOptions 打开OFD文档选项
 type openOptions struct {
 	Fonts             []ofdgo.FontFile
@@ -153,6 +171,9 @@ type session struct {
 	sourceFontNames        []string
 	sourceSkipHiddenSlides bool
 	sourceOOXImport        ofdgo.OOXImportOptions
+	sourceEncryptedCert    bool
+	sourceCertReencrypt    bool
+	editorEncryptionSet    bool
 	importedSignatures     []ofdgo.ImportedSignature
 	fontFS                 *ofdgo.FontFS
 	sourceFontFS           *ofdgo.FontFS
@@ -625,12 +646,14 @@ type signatureStampInfo struct {
 
 // encryptionInfo 仅向界面传递非敏感加密状态
 type encryptionInfo struct {
-	Encrypted      bool     `json:"encrypted"`
-	Method         string   `json:"method,omitempty"`
-	Methods        []string `json:"methods,omitempty"`
-	Users          []string `json:"users,omitempty"`
-	Layers         int      `json:"layers,omitempty"`
-	PolicyRequired bool     `json:"policyRequired,omitempty"`
+	Encrypted           bool     `json:"encrypted"`
+	Method              string   `json:"method,omitempty"`
+	Methods             []string `json:"methods,omitempty"`
+	Users               []string `json:"users,omitempty"`
+	Layers              int      `json:"layers,omitempty"`
+	PolicyRequired      bool     `json:"policyRequired,omitempty"`
+	SourceCertOnly      bool     `json:"sourceCertOnly,omitempty"`
+	SourceCertReencrypt bool     `json:"sourceCertReencrypt,omitempty"`
 }
 
 // pageTextPayload 精简后的页面文字传输载荷，省略前端不消费的逐字区域
@@ -662,6 +685,7 @@ type exportOptions struct {
 	outputPassword      []byte
 	sourcePassword      []byte
 	sourceDecrypter     crypto.Decrypter
+	sourceCertificate   []byte
 	keepPassword        bool
 }
 
@@ -896,6 +920,7 @@ type pendingSource struct {
 	importer          *ofdgo.Importer
 	retry             atomic.Bool
 	navLoaded         atomic.Bool
+	inspectWg         sync.WaitGroup
 	input             *ofdgo.Input
 	fontNames         []string
 	lazyFontFS        *ofdgo.FontFS
@@ -925,43 +950,49 @@ type batchFontCache struct {
 
 // businessEngine 独立文档、编辑、剪贴板及操作Context
 type businessEngine struct {
-	runtime           *ofdgo.Runtime
-	currentSession    *session
-	currentEditor     *ofdgo.Editor
-	source            *pendingSource
-	sourceFont        platformValue
-	sourceWarnings    []byte
-	sourceSignatures  []ofdgo.ImportedSignature
-	sourcePassword    []byte
-	sourceDecrypter   crypto.Decrypter
-	saveMu            sync.Mutex
-	saveSnapshot      *ofdgo.Editor
-	printDocument     *ofdgo.PrintDocument
-	pendingImport     *ofdgo.Reader
-	copiedObjects     *editorClipboard
-	portableObjects   *editorClipboard
-	copiedStyle       *ofdgo.GraphicObject
-	ctx               context.Context
-	resolveInput      func(context.Context, any) (io.ReaderAt, int64, error)
-	loadFont          func(string) ([]byte, error)
-	conversionPool    *ofdgo.ConversionPool
-	batchFontKey      string
-	batchFontFS       *ofdgo.FontFS
-	editorFontOwner   *ofdgo.Editor
-	editorFontFS      *ofdgo.FontFS
-	editorSourceFS    *ofdgo.FontFS
-	editorFontDirs    []string
-	editorFontSynced  bool
-	editorLock        *sync.Mutex
-	forkLock          *sync.Mutex
-	compatibility     ofdgo.CompatibilityOptions
-	fontDirs          []string
-	historyLimit      int
-	historyLimitSet   bool
-	imageURLPrefix    string
-	knownResource     func(name string) bool
-	readOnlyResources bool
-	keepRenderIdle    bool
+	runtime                *ofdgo.Runtime
+	currentSession         *session
+	currentEditor          *ofdgo.Editor
+	source                 *pendingSource
+	sourceFont             platformValue
+	sourceWarnings         []byte
+	sourceSignatures       []ofdgo.ImportedSignature
+	sourcePassword         []byte
+	sourceDecrypter        crypto.Decrypter
+	sourceCertificate      []byte
+	editorPassword         []byte
+	editorEncryptionSet    bool
+	saveMu                 sync.Mutex
+	saveSnapshot           *ofdgo.Editor
+	saveSnapshotSourceCert bool
+	saveSnapshotSourcePwd  []byte
+	saveSnapshotKeepPwd    []byte
+	printDocument          *ofdgo.PrintDocument
+	pendingImport          *ofdgo.Reader
+	copiedObjects          *editorClipboard
+	portableObjects        *editorClipboard
+	copiedStyle            *ofdgo.GraphicObject
+	ctx                    context.Context
+	resolveInput           func(context.Context, any) (io.ReaderAt, int64, error)
+	loadFont               func(string) ([]byte, error)
+	conversionPool         *ofdgo.ConversionPool
+	batchFontKey           string
+	batchFontFS            *ofdgo.FontFS
+	editorFontOwner        *ofdgo.Editor
+	editorFontFS           *ofdgo.FontFS
+	editorSourceFS         *ofdgo.FontFS
+	editorFontDirs         []string
+	editorFontSynced       bool
+	editorLock             *sync.Mutex
+	forkLock               *sync.Mutex
+	compatibility          ofdgo.CompatibilityOptions
+	fontDirs               []string
+	historyLimit           int
+	historyLimitSet        bool
+	imageURLPrefix         string
+	knownResource          func(name string) bool
+	readOnlyResources      bool
+	keepRenderIdle         bool
 }
 
 // pageSearchMatch 保存批量搜索匹配及其零基页面索引
@@ -1819,7 +1850,7 @@ func failureResult(err error) apiResult {
 		result.Code, result.Error = "pdfPassword", "PDF密码缺失或错误"
 	case errors.Is(err, ofdgo.ErrOOXPassword):
 		if errors.Is(err, ofdgo.ErrInvalidCredentials) {
-			result.Code, result.Error = "invalidCredentials", "Office密码错误"
+			result.Code, result.Error = "invalidCredentials", "Office凭据错误"
 		} else {
 			result.Code, result.Error = "credentialsRequired", "Office文档已加密"
 		}
@@ -2948,10 +2979,27 @@ func cloneWebUIOOXImportOptions(options ofdgo.OOXImportOptions) ofdgo.OOXImportO
 		v := *options.ExcelShowGridLines
 		options.ExcelShowGridLines = &v
 	}
+	if options.ShowComments != nil {
+		v := *options.ShowComments
+		options.ShowComments = &v
+	}
 	if len(options.SheetFilter) > 0 {
 		options.SheetFilter = slices.Clone(options.SheetFilter)
 	}
 	return options
+}
+
+// normalizeOOXRevisionMode 校验并规范化Word修订视图模式取值
+// 入参: raw 原始修订视图模式字符串
+// 返回: string 规范化小写模式名称, error 非法模式错误
+func normalizeOOXRevisionMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	switch mode {
+	case "", "all", "none", "original", "simple", "final":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("invalid revisionMode %q", raw)
+	}
 }
 
 // parseSkipHiddenSlidesFromJS 解析并校验skipHiddenSlides布尔选项
@@ -3096,6 +3144,29 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 			dst.IncludeNotesSlides = v.Bool()
 			has = true
 		}
+		for _, key := range []string{"revisionMode", "ooxRevisionMode"} {
+			if v := obj.Get(key); !isNilValue(v) {
+				if v.Type() != platformTypeString {
+					return fmt.Errorf("invalid revisionMode option")
+				}
+				mode, err := normalizeOOXRevisionMode(v.String())
+				if err != nil {
+					return err
+				}
+				dst.RevisionMode = mode
+				has = true
+			}
+		}
+		for _, key := range []string{"showComments", "ooxShowComments"} {
+			if v := obj.Get(key); !isNilValue(v) {
+				if v.Type() != platformTypeBoolean {
+					return fmt.Errorf("invalid showComments option")
+				}
+				b := v.Bool()
+				dst.ShowComments = &b
+				has = true
+			}
+		}
 		return nil
 	}
 	if nested := value.Get("ooxImport"); !isNilValue(nested) {
@@ -3106,7 +3177,7 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 			return false, err
 		}
 	}
-	if err := parseObj(value, false); err != nil {
+	if err := parseObj(value, true); err != nil {
 		return false, err
 	}
 	return has, nil
@@ -3131,7 +3202,7 @@ func hasOOXOpenOption(value platformValue) bool {
 	if isNilValue(value) || value.Type() != platformTypeObject {
 		return false
 	}
-	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxSheetFilter", "ooxIncludeNotesSlides", "skipHiddenSlides", "fallbackRasterDPI"} {
+	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
 		if !isNilValue(value.Get(key)) {
 			return true
 		}
@@ -3154,46 +3225,715 @@ func hasCompatibilityOption(value platformValue) bool {
 	return false
 }
 
-// ooxMayContainDigitalSignatures 快速探测Office输入是否可能包含XML-DSig数字签名或为加密包
-// 入参: input 文档随机读取输入
-// 返回: bool 是否需要进一步解析数字签名
-func ooxMayContainDigitalSignatures(input *ofdgo.Input) bool {
-	if input == nil || input.Size() <= 0 {
+// mapOOXDigitalSignature 将ooxgo数字签名验签结构映射为ofdgo统一导入签名摘要
+// 入参: ds 源数字签名信息, certChainVerified 是否已执行X.509证书链信任校验
+// 返回: ofdgo.ImportedSignature 导入签名摘要
+func mapOOXDigitalSignature(ds ooxgo.DigitalSignatureInfo, certChainVerified bool) ofdgo.ImportedSignature {
+	signer := strings.TrimSpace(ds.Signer)
+	if signer == "" {
+		signer = strings.TrimSpace(ds.Subject)
+	}
+	return ofdgo.ImportedSignature{
+		PartPath:          ds.PartPath,
+		Valid:             ds.Valid,
+		Signer:            signer,
+		SignTime:          ds.SignedAt,
+		XAdESLevel:        ds.XAdESLevel,
+		SetupID:           ds.SetupID,
+		CertChainVerified: certChainVerified,
+		CertChainValid:    certChainVerified && ds.CertChainValid,
+		CertVerifyError:   ds.CertVerifyError,
+		RevocationChecked: ds.RevocationChecked,
+		RevocationError:   ds.RevocationError,
+		TimestampValid:    ds.TimestampValid,
+		TimestampTime:     ds.TimestampTime,
+		Comments:          ds.SignatureComments,
+		Purpose:           ds.SignaturePurpose,
+		Error:             ds.Error,
+	}
+}
+
+// parseWebUIX509Certs 从PEM或DER字节列表解析全部X.509证书
+// 入参: blobs 原始证书字节切片列表
+// 返回: []*x509.Certificate 证书列表, error 证书格式错误
+func parseWebUIX509Certs(blobs [][]byte) ([]*x509.Certificate, error) {
+	var out []*x509.Certificate
+	for _, raw := range blobs {
+		if len(raw) == 0 {
+			continue
+		}
+		if bytes.Contains(raw, []byte("-----BEGIN")) {
+			rest := bytes.TrimSpace(raw)
+			found := false
+			for len(rest) > 0 {
+				var block *pem.Block
+				block, rest = pem.Decode(rest)
+				if block == nil {
+					break
+				}
+				if !strings.Contains(block.Type, "CERTIFICATE") {
+					continue
+				}
+				parsed, err := x509.ParseCertificates(block.Bytes)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, parsed...)
+				found = true
+			}
+			if found {
+				continue
+			}
+			if parsed, err := x509.ParseCertificates(raw); err == nil {
+				out = append(out, parsed...)
+				continue
+			}
+			return nil, fmt.Errorf("invalid PEM certificate")
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		parsed, err := x509.ParseCertificates(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, parsed...)
+	}
+	return out, nil
+}
+
+// parseWebUIX509CRLDER 从PEM或DER字节提取单个X.509撤销列表DER载荷
+// 入参: raw 原始CRL字节
+// 返回: []byte DER编码CRL, error 格式错误
+func parseWebUIX509CRLDER(raw []byte) ([]byte, error) {
+	if len(raw) == 0 || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, fmt.Errorf("empty CRL")
+	}
+	if bytes.Contains(raw, []byte("-----BEGIN")) {
+		if block, _ := pem.Decode(bytes.TrimSpace(raw)); block != nil {
+			return block.Bytes, nil
+		}
+		if raw[0] == 0x30 {
+			return raw, nil
+		}
+		return nil, fmt.Errorf("invalid PEM CRL")
+	}
+	return raw, nil
+}
+
+// parseWebUIOCSPDER 从PEM或DER字节提取单个OCSP响应原始DER载荷
+// 入参: raw 原始OCSP响应字节
+// 返回: []byte DER编码OCSP响应, error 格式错误
+func parseWebUIOCSPDER(raw []byte) ([]byte, error) {
+	if len(raw) == 0 || len(bytes.TrimSpace(raw)) == 0 {
+		return nil, fmt.Errorf("empty OCSP response")
+	}
+	if bytes.Contains(raw, []byte("-----BEGIN")) {
+		if block, _ := pem.Decode(bytes.TrimSpace(raw)); block != nil {
+			return block.Bytes, nil
+		}
+		if raw[0] == 0x30 {
+			return raw, nil
+		}
+		return nil, fmt.Errorf("invalid PEM OCSP response")
+	}
+	return raw, nil
+}
+
+// validateOOXCRLIssuer 校验直接CRL颁发者证书的CA身份、密钥用途与验证时刻有效性
+// 入参: issuer 颁发者证书, at 验证时刻
+// 返回: error 颁发者不合格错误
+func validateOOXCRLIssuer(issuer *x509.Certificate, at time.Time) error {
+	if issuer == nil {
+		return fmt.Errorf("missing CRL issuer certificate")
+	}
+	if !issuer.BasicConstraintsValid || !issuer.IsCA {
+		return fmt.Errorf("CRL issuer is not a CA")
+	}
+	if issuer.KeyUsage != 0 && issuer.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("CRL issuer lacks CertSign usage")
+	}
+	if issuer.KeyUsage != 0 && issuer.KeyUsage&x509.KeyUsageCRLSign == 0 {
+		return fmt.Errorf("CRL issuer lacks CRLSign usage")
+	}
+	if at.Before(issuer.NotBefore) || at.After(issuer.NotAfter) {
+		return fmt.Errorf("CRL issuer certificate not valid at verification time")
+	}
+	if len(issuer.UnhandledCriticalExtensions) != 0 {
+		return fmt.Errorf("CRL issuer has unhandled critical extensions")
+	}
+	return nil
+}
+
+// classifyOOXStaleCRLError 将ooxgo离线校验返回的陈旧或未来CRL错误细分为精确的WebUI诊断消息
+// 入参: rl 解析后的撤销列表, at 验证时刻, maxAge 最大证据年龄
+// 返回: error 细分后的时间窗口错误
+func classifyOOXStaleCRLError(rl *x509.RevocationList, at time.Time, maxAge time.Duration) error {
+	if rl.ThisUpdate.IsZero() {
+		return fmt.Errorf("CRL missing thisUpdate")
+	}
+	if at.Before(rl.ThisUpdate) {
+		return fmt.Errorf("CRL not yet valid")
+	}
+	if maxAge > 0 && at.Sub(rl.ThisUpdate) > maxAge {
+		return fmt.Errorf("CRL expired")
+	}
+	if rl.NextUpdate.IsZero() {
+		if maxAge == 0 {
+			return fmt.Errorf("CRL missing nextUpdate")
+		}
+		return fmt.Errorf("CRL expired")
+	}
+	if !rl.NextUpdate.After(rl.ThisUpdate) {
+		return fmt.Errorf("invalid CRL time window")
+	}
+	return fmt.Errorf("CRL expired")
+}
+
+// countOOXOCSPCertMatches 统计语法合法的BasicOCSPResponse中与目标证书序列号匹配的单条响应数
+// 入参: raw DER编码OCSP响应, cert 目标证书
+// 返回: int 匹配序列号条数, bool OCSP响应结构是否有效
+func countOOXOCSPCertMatches(raw []byte, cert *x509.Certificate) (int, bool) {
+	if cert == nil || cert.SerialNumber == nil {
+		return 0, false
+	}
+	var outer struct {
+		Status asn1.Enumerated
+		Bytes  struct {
+			Type     asn1.ObjectIdentifier
+			Response []byte
+		} `asn1:"optional,explicit,tag:0"`
+	}
+	if rest, err := asn1.Unmarshal(raw, &outer); err != nil || len(rest) != 0 || outer.Status != 0 || outer.Bytes.Type.String() != "1.3.6.1.5.5.7.48.1.1" || len(outer.Bytes.Response) == 0 {
+		return 0, false
+	}
+	var basic struct {
+		TBSResponseData    asn1.RawValue
+		SignatureAlgorithm asn1.RawValue
+		Signature          asn1.BitString
+		Certs              []asn1.RawValue `asn1:"optional,explicit,tag:0"`
+	}
+	if rest, err := asn1.Unmarshal(outer.Bytes.Response, &basic); err != nil || len(rest) != 0 {
+		return 0, false
+	}
+	var data struct {
+		Version    int `asn1:"optional,explicit,tag:0"`
+		Responder  asn1.RawValue
+		ProducedAt time.Time `asn1:"generalized"`
+		Responses  []asn1.RawValue
+		Extensions []asn1.RawValue `asn1:"optional,explicit,tag:1"`
+	}
+	if rest, err := asn1.Unmarshal(basic.TBSResponseData.FullBytes, &data); err != nil || len(rest) != 0 || data.Version != 0 || len(data.Responses) == 0 {
+		return 0, false
+	}
+	matches := 0
+	for _, item := range data.Responses {
+		if item.Class != asn1.ClassUniversal || item.Tag != asn1.TagSequence || !item.IsCompound {
+			return 0, false
+		}
+		var certID struct {
+			Alg      asn1.RawValue
+			NameHash []byte
+			KeyHash  []byte
+			Serial   *big.Int
+		}
+		if _, err := asn1.Unmarshal(item.Bytes, &certID); err != nil || certID.Serial == nil {
+			return 0, false
+		}
+		if certID.Serial.Cmp(cert.SerialNumber) == 0 {
+			matches++
+		}
+	}
+	return matches, true
+}
+
+// isOOXStaleRevocationError 判断内嵌吊销错误是否仅由旧证据过期引起
+// 入参: err 评估错误
+// 返回: bool 是否为陈旧过期错误
+func isOOXStaleRevocationError(err error) bool {
+	if err == nil {
 		return false
 	}
-	zr, err := zip.NewReader(input, input.Size())
+	msg := err.Error()
+	return msg == "CRL expired" || msg == "stale or future OCSP response"
+}
+
+// evaluateOOXCRL 复用ooxgo.NewOfflineRevocationVerifier评估单条CRL证据对目标证书的离线吊销结论
+// 入参: ctx 取消上下文, raw 原始CRL字节, cert 目标证书, issuers 候选直接颁发者列表, at 验证时刻, maxAge 最大证据年龄
+// 返回: ooxRevocationOutcome 分类结论, error 具体错误或吊销详情
+func evaluateOOXCRL(ctx context.Context, raw []byte, cert *x509.Certificate, issuers []*x509.Certificate, at time.Time, maxAge time.Duration) (ooxRevocationOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return ooxRevocationError, err
+	}
+	crlDER, err := parseWebUIX509CRLDER(raw)
 	if err != nil {
-		return true
+		return ooxRevocationError, err
 	}
-	readLimit := func(f *zip.File, limit int64) string {
-		rc, openErr := f.Open()
-		if openErr != nil {
-			return ""
-		}
-		defer rc.Close()
-		raw, _ := io.ReadAll(io.LimitReader(rc, limit))
-		return strings.ToLower(string(raw))
+	rl, err := x509.ParseRevocationList(crlDER)
+	if err != nil {
+		return ooxRevocationError, err
 	}
-	for _, f := range zr.File {
-		norm := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(f.Name, "\\", "/"), "/"))
-		if strings.HasPrefix(norm, "_xmlsignatures/") {
+	if len(issuers) == 0 {
+		return ooxRevocationNotApplicable, fmt.Errorf("revocation issuer not found")
+	}
+	var subjectIssuers []*x509.Certificate
+	var issuerErr error
+	for _, issuer := range issuers {
+		if err := ctx.Err(); err != nil {
+			return ooxRevocationError, err
+		}
+		if !bytes.Equal(rl.RawIssuer, issuer.RawSubject) {
+			continue
+		}
+		if vErr := validateOOXCRLIssuer(issuer, at); vErr != nil {
+			if issuerErr == nil {
+				issuerErr = vErr
+			}
+			continue
+		}
+		subjectIssuers = append(subjectIssuers, issuer)
+	}
+	if len(subjectIssuers) == 0 {
+		if issuerErr != nil {
+			return ooxRevocationError, issuerErr
+		}
+		return ooxRevocationNotApplicable, fmt.Errorf("CRL issuer mismatch")
+	}
+	for idx := range rl.RevokedCertificateEntries {
+		for _, ext := range rl.RevokedCertificateEntries[idx].Extensions {
+			if ext.Id.String() == "2.5.29.29" {
+				return ooxRevocationError, fmt.Errorf("indirect CRL entry not supported")
+			}
+		}
+	}
+	verifier := ooxgo.NewOfflineRevocationVerifier(ooxgo.OfflineRevocationOptions{
+		CRLs:       [][]byte{crlDER},
+		ExtraCerts: subjectIssuers,
+		VerifyTime: &at,
+		MaxAge:     maxAge,
+		Required:   false,
+	})
+	err = verifier(ctx, ooxgo.RevocationCheckRequest{Cert: cert, Chain: subjectIssuers})
+	if err == nil {
+		return ooxRevocationGood, nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ooxRevocationError, err
+	}
+	if errors.Is(err, ooxgo.ErrRevocationNotChecked) {
+		return ooxRevocationNotApplicable, err
+	}
+	switch err.Error() {
+	case "certificate revoked by CRL":
+		return ooxRevocationRevoked, err
+	case "stale or future CRL":
+		return ooxRevocationError, classifyOOXStaleCRLError(rl, at, maxAge)
+	default:
+		return ooxRevocationError, err
+	}
+}
+
+// evaluateOOXOCSP 复用ooxgo.NewOfflineRevocationVerifier评估单条OCSP响应证据对目标证书的离线吊销结论并透传上下文取消错误
+// 入参: ctx 取消上下文, raw 原始OCSP响应字节, cert 目标证书, issuers 候选直接颁发者列表, at 验证时刻, maxAge 最大证据年龄
+// 返回: ooxRevocationOutcome 分类结论, error 具体错误或吊销详情
+func evaluateOOXOCSP(ctx context.Context, raw []byte, cert *x509.Certificate, issuers []*x509.Certificate, at time.Time, maxAge time.Duration) (ooxRevocationOutcome, error) {
+	if err := ctx.Err(); err != nil {
+		return ooxRevocationError, err
+	}
+	ocspDER, err := parseWebUIOCSPDER(raw)
+	if err != nil {
+		return ooxRevocationError, err
+	}
+	if len(issuers) == 0 {
+		return ooxRevocationNotApplicable, fmt.Errorf("revocation issuer not found")
+	}
+	verifier := ooxgo.NewOfflineRevocationVerifier(ooxgo.OfflineRevocationOptions{
+		OCSPResponses: [][]byte{ocspDER},
+		ExtraCerts:    issuers,
+		VerifyTime:    &at,
+		MaxAge:        maxAge,
+		Required:      false,
+	})
+	err = verifier(ctx, ooxgo.RevocationCheckRequest{Cert: cert, Chain: issuers})
+	if err == nil {
+		return ooxRevocationGood, nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ooxRevocationError, err
+	}
+	if errors.Is(err, ooxgo.ErrRevocationNotChecked) {
+		return ooxRevocationNotApplicable, err
+	}
+	switch err.Error() {
+	case "certificate revoked by OCSP":
+		return ooxRevocationRevoked, err
+	case "OCSP issuer hash mismatch", "OCSP responder is not issued by certificate issuer", "OCSP responder certificate not found":
+		return ooxRevocationNotApplicable, err
+	case "OCSP certificate status not found or ambiguous":
+		if matches, ok := countOOXOCSPCertMatches(ocspDER, cert); ok && matches == 0 {
+			return ooxRevocationNotApplicable, err
+		}
+		return ooxRevocationError, err
+	default:
+		return ooxRevocationError, err
+	}
+}
+
+// buildOOXRevocationVerifier 构造基于标准X.509撤销列表与OCSP响应的Office数字签名离线吊销检查回调
+// 入参: extraCRLs 用户传入CRL字节列表, extraOCSPs 用户传入OCSP响应字节列表, extraCerts 辅助与根证书列表, verifyTime 可选验证时间, maxAge 可选证据最大年龄, required 是否强制要求有效吊销证据, onChecked 取得有效吊销结论时的记录回调
+// 返回: 吊销验证回调函数
+func buildOOXRevocationVerifier(extraCRLs, extraOCSPs [][]byte, extraCerts []*x509.Certificate, verifyTime *time.Time, maxAge time.Duration, required bool, onChecked func(*x509.Certificate)) ooxgo.RevocationCheckFunc {
+	return func(ctx context.Context, req ooxgo.RevocationCheckRequest) error {
+		cert, chain, embeddedCRLs, embeddedOCSPs := req.Cert, req.Chain, req.EmbeddedCRLs, req.EmbeddedOCSPs
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if cert == nil {
+			return fmt.Errorf("missing certificate for revocation check")
+		}
+		hasExplicit := len(extraCRLs) > 0 || len(extraOCSPs) > 0
+		hasEmbedded := len(embeddedCRLs) > 0 || len(embeddedOCSPs) > 0
+		if !required && !hasExplicit && !hasEmbedded {
+			return nil
+		}
+		if maxAge < 0 {
+			return fmt.Errorf("invalid revocation maxAge")
+		}
+		at := time.Now()
+		if verifyTime != nil {
+			at = *verifyTime
+		}
+		candidates := make([]*x509.Certificate, 0, len(chain)+len(extraCerts)+1)
+		candidates = append(candidates, chain...)
+		candidates = append(candidates, extraCerts...)
+		var issuers []*x509.Certificate
+		var constrainedIssuers []*x509.Certificate
+		seenIssuer := make(map[string]struct{}, len(candidates))
+		for _, cand := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if cand == nil || !bytes.Equal(cert.RawIssuer, cand.RawSubject) {
+				continue
+			}
+			key := string(cand.Raw)
+			if _, exists := seenIssuer[key]; exists {
+				continue
+			}
+			if err := cert.CheckSignatureFrom(cand); err == nil {
+				seenIssuer[key] = struct{}{}
+				issuers = append(issuers, cand)
+				continue
+			} else {
+				var constraintErr x509.ConstraintViolationError
+				if errors.As(err, &constraintErr) && (len(cert.AuthorityKeyId) == 0 || len(cand.SubjectKeyId) == 0 || bytes.Equal(cert.AuthorityKeyId, cand.SubjectKeyId)) && cand.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil {
+					seenIssuer[key] = struct{}{}
+					constrainedIssuers = append(constrainedIssuers, cand)
+				}
+			}
+		}
+		crlIssuers := issuers
+		if len(constrainedIssuers) > 0 {
+			crlIssuers = make([]*x509.Certificate, 0, len(issuers)+len(constrainedIssuers))
+			crlIssuers = append(crlIssuers, issuers...)
+			crlIssuers = append(crlIssuers, constrainedIssuers...)
+		}
+		var explicitGood, embeddedGood bool
+		var explicitErr, explicitNotAppErr error
+		var embeddedHardErr, embeddedStaleErr, embeddedNotAppErr error
+		record := func(explicit bool, outcome ooxRevocationOutcome, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			if outcome == ooxRevocationRevoked {
+				if onChecked != nil {
+					onChecked(cert)
+				}
+				return err
+			}
+			if explicit {
+				switch outcome {
+				case ooxRevocationGood:
+					explicitGood = true
+				case ooxRevocationError:
+					if explicitErr == nil {
+						explicitErr = err
+					}
+				case ooxRevocationNotApplicable:
+					if explicitNotAppErr == nil {
+						explicitNotAppErr = err
+					}
+				}
+				return nil
+			}
+			switch outcome {
+			case ooxRevocationGood:
+				embeddedGood = true
+			case ooxRevocationError:
+				if isOOXStaleRevocationError(err) {
+					if embeddedStaleErr == nil {
+						embeddedStaleErr = err
+					}
+				} else if embeddedHardErr == nil {
+					embeddedHardErr = err
+				}
+			case ooxRevocationNotApplicable:
+				if embeddedNotAppErr == nil {
+					embeddedNotAppErr = err
+				}
+			}
+			return nil
+		}
+		for _, raw := range extraCRLs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			outcome, err := evaluateOOXCRL(ctx, raw, cert, crlIssuers, at, maxAge)
+			if stopErr := record(true, outcome, err); stopErr != nil {
+				return stopErr
+			}
+		}
+		for _, raw := range extraOCSPs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			outcome, err := evaluateOOXOCSP(ctx, raw, cert, issuers, at, maxAge)
+			if stopErr := record(true, outcome, err); stopErr != nil {
+				return stopErr
+			}
+		}
+		for _, raw := range embeddedCRLs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			outcome, err := evaluateOOXCRL(ctx, raw, cert, crlIssuers, at, maxAge)
+			if stopErr := record(false, outcome, err); stopErr != nil {
+				return stopErr
+			}
+		}
+		for _, raw := range embeddedOCSPs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			outcome, err := evaluateOOXOCSP(ctx, raw, cert, issuers, at, maxAge)
+			if stopErr := record(false, outcome, err); stopErr != nil {
+				return stopErr
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if hasExplicit {
+			if explicitErr != nil {
+				return explicitErr
+			}
+			if explicitGood {
+				if onChecked != nil {
+					onChecked(cert)
+				}
+				return nil
+			}
+			if explicitNotAppErr != nil {
+				return explicitNotAppErr
+			}
+			return fmt.Errorf("no valid revocation evidence found")
+		}
+		if embeddedHardErr != nil {
+			return embeddedHardErr
+		}
+		if embeddedGood {
+			if onChecked != nil {
+				onChecked(cert)
+			}
+			return nil
+		}
+		if required || embeddedStaleErr != nil || embeddedNotAppErr != nil {
+			if embeddedStaleErr != nil {
+				return embeddedStaleErr
+			}
+			if embeddedNotAppErr != nil {
+				return embeddedNotAppErr
+			}
+			return fmt.Errorf("no valid revocation evidence found")
+		}
+		return nil
+	}
+}
+
+// exportedFormatEncrypted 判断非OFD格式导出结果是否实际进行了加密输出
+// 入参: formatValue 目标导出格式, sess 导出会话, opts 导出选项
+// 返回: bool 输出文件是否加密
+func exportedFormatEncrypted(formatValue string, sess *session, opts exportOptions) bool {
+	if formatValue == ofdgo.FormatPDF {
+		return len(opts.outputPassword) > 0
+	}
+	if isOOXFormat(formatValue) {
+		if len(opts.outputPassword) > 0 {
 			return true
 		}
-		if norm == "_rels/.rels" && strings.Contains(readLimit(f, 1<<20), "digital-signature/origin") {
-			return true
-		}
-		if norm == "[content_types].xml" && strings.Contains(readLimit(f, 4<<20), "digital-signature-xmlsignature") {
-			return true
-		}
+		return opts.keepPassword && sess != nil && sess.encryptionInfo().SourceCertOnly && isOOXFormat(sess.sourceFormat) && len(opts.sourceCertificate) > 0 && isOOXReencryptRSACert(opts.sourceCertificate)
 	}
 	return false
 }
 
-// extractOOXImportedSignatures 在外部Office文档首阶段打开时提取并校验XML-DSig数字签名摘要
+// isOOXReencryptRSACert 判断DER证书是否为MS-OFFCRYPTO支持的RSA公钥证书
+// 入参: certDER DER编码公钥证书
+// 返回: bool 是否为RSA公钥证书
+func isOOXReencryptRSACert(certDER []byte) bool {
+	if len(certDER) == 0 {
+		return false
+	}
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return false
+	}
+	_, ok := cert.PublicKey.(*rsa.PublicKey)
+	return ok
+}
+
+// formatSupportsPasswordEncryption 判断输出格式是否支持口令加密写出
+// 入参: formatValue 规范化输出格式标识
+// 返回: bool 是否支持口令加密
+func formatSupportsPasswordEncryption(formatValue string) bool {
+	return formatValue == ofdgo.FormatOFD || formatValue == ofdgo.FormatPDF || isOOXFormat(formatValue)
+}
+
+// ofdInfoPasswordEncrypted 判断OFD加密摘要是否包含口令保护
+// 入参: info OFD加密摘要
+// 返回: bool 是否含口令保护
+func ofdInfoPasswordEncrypted(info ofdgo.EncryptionInfo) bool {
+	if !info.Encrypted {
+		return false
+	}
+	if len(info.Methods) == 0 && info.Method == "" {
+		return true
+	}
+	return info.Method == "1.1.1" || slices.Contains(info.Methods, "1.1.1")
+}
+
+// ooxPasswordUnlocks 判断混合加密Office文档能否由给定口令单独解锁
+// 入参: ctx 取消上下文, input 随机输入源, password 候选口令
+// 返回: bool 口令是否有效, error 取消或非口令打开错误
+func ooxPasswordUnlocks(ctx context.Context, input *ofdgo.Input, password []byte) (bool, error) {
+	if input == nil || input.Size() <= 0 || len(password) == 0 {
+		return false, nil
+	}
+	rd, err := ooxgo.OpenContext(ctx, input, input.Size(), ooxgo.WithPassword(password))
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if errors.Is(err, ooxgo.ErrInvalidPassword) || errors.Is(err, ooxgo.ErrEncrypted) || errors.Is(err, ooxgo.ErrInvalidKey) {
+			return false, nil
+		}
+		return false, err
+	}
+	_ = rd.Close()
+	return true, nil
+}
+
+// pdfSourceEncrypted 轻量流式检测PDF输入是否处于加密状态
+// 入参: input 随机输入源, password 可选解密口令
+// 返回: bool 是否实际加密, error 打开错误
+func pdfSourceEncrypted(input *ofdgo.Input, password []byte) (bool, error) {
+	if input == nil || input.Size() <= 0 {
+		return false, nil
+	}
+	pdfReader, err := pdfgo.NewReaderWithOptions(input, input.Size(), pdfgo.ReaderOptions{Password: password, PasswordUTF8: true, Workers: 1, CachePolicy: pdfgo.CacheStreaming})
+	if err != nil {
+		return false, err
+	}
+	encrypted := pdfReader.Encryption() != nil
+	_ = pdfReader.Close()
+	return encrypted, nil
+}
+
+// planOOXCertReencrypt 借助ooxgo.DetectEncryptionContext精准判定Office输入在KeepPassword下是否需要RSA证书重加密
+// 入参: ctx 取消上下文, input 源输入, opts 转换选项, format 目标输出格式描述
+// 返回: bool 是否应执行证书重加密, []byte 重加密用RSA证书DER副本, error 策略拒绝或探测错误
+func planOOXCertReencrypt(ctx context.Context, input *ofdgo.Input, opts ofdgo.ConvertOptions, format ofdgo.OutputFormat) (bool, []byte, error) {
+	if input == nil || input.Size() <= 0 || !opts.KeepPassword || len(opts.OutputPassword) > 0 {
+		return false, nil, nil
+	}
+	isOOXSource := isOOXFormat(opts.InputFormat)
+	if !isOOXSource && opts.InputFormat == "" {
+		detected, detectErr := ofdgo.DetectFormat(input, ofdgo.WithCompatibility(opts.Compatibility))
+		if errors.Is(detectErr, ofdgo.ErrOOXPassword) || (detectErr == nil && isOOXFormat(detected)) {
+			isOOXSource = true
+		}
+	}
+	if !isOOXSource {
+		return false, nil, nil
+	}
+	encInfo, detErr := ooxgo.DetectEncryptionContext(ctx, input, input.Size())
+	if detErr != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, nil, ctx.Err()
+		}
+		return false, nil, nil
+	}
+	if encInfo == nil || !encInfo.CertificateProtected {
+		return false, nil, nil
+	}
+	useCertPath := !encInfo.PasswordProtected
+	if !useCertPath {
+		if opts.Credentials == nil || len(opts.Credentials.Password) == 0 {
+			useCertPath = true
+		} else if opts.Credentials.Decrypter != nil {
+			unlocked, checkErr := ooxPasswordUnlocks(ctx, input, opts.Credentials.Password)
+			if checkErr != nil {
+				return false, nil, checkErr
+			}
+			useCertPath = !unlocked
+		}
+	}
+	if !useCertPath {
+		return false, nil, nil
+	}
+	if format.Paged || !isOOXFormat(opts.OutputFormat) {
+		targetLabel := format.Label
+		if targetLabel == "" {
+			targetLabel = strings.ToUpper(opts.OutputFormat)
+		}
+		return false, nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when converting to %s", targetLabel)
+	}
+	if opts.Credentials == nil || len(opts.Credentials.Certificate) == 0 || !isOOXReencryptRSACert(opts.Credentials.Certificate) {
+		return false, nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption without an RSA X.509 certificate")
+	}
+	return true, slices.Clone(opts.Credentials.Certificate), nil
+}
+
+// reencryptOOXWithCert 使用原X.509 RSA公钥证书对明文OOXML字节流执行无DOM往返Agile流式加密写出
+// 入参: ctx 取消上下文, formatValue 目标格式（docx/xlsx/pptx）, plain 明文OOXML字节, certDER DER编码公钥证书, writer 目标输出流
+// 返回: error 证书校验或流式加密写出错误
+func reencryptOOXWithCert(ctx context.Context, formatValue string, plain, certDER []byte, writer io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !isOOXFormat(formatValue) {
+		return fmt.Errorf("certificate re-encryption unsupported for %s", formatValue)
+	}
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return fmt.Errorf("parse re-encryption certificate: %w", err)
+	}
+	if _, ok := cert.PublicKey.(*rsa.PublicKey); !ok {
+		return fmt.Errorf("certificate re-encryption requires an RSA X.509 certificate")
+	}
+	return ooxgo.EncryptStreamContext(ctx, writer, bytes.NewReader(plain), int64(len(plain)), ooxgo.EncryptionOptions{Certificates: []*x509.Certificate{cert}})
+}
+
+// extractOOXImportedSignatures 在外部Office文档首阶段打开时通过InspectOverview快速判断并提取XML-DSig数字签名摘要
 // 入参: ctx 取消Context, input 源文档输入, password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式
 // 返回: []ofdgo.ImportedSignature 导入签名摘要切片
 func extractOOXImportedSignatures(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, strict bool) []ofdgo.ImportedSignature {
-	if input == nil || input.Size() <= 0 || !ooxMayContainDigitalSignatures(input) {
+	if input == nil || input.Size() <= 0 {
 		return nil
 	}
 	if ctx == nil {
@@ -3211,31 +3951,324 @@ func extractOOXImportedSignatures(ctx context.Context, input *ofdgo.Input, passw
 		return nil
 	}
 	defer ooxReader.Close()
+	if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && !ov.HasSignatures {
+		return nil
+	}
 	sigs, err := ooxReader.DigitalSignatures()
 	if err != nil || len(sigs) == 0 {
 		return nil
 	}
 	out := make([]ofdgo.ImportedSignature, 0, len(sigs))
 	for _, ds := range sigs {
-		signer := strings.TrimSpace(ds.Signer)
-		if signer == "" {
-			signer = strings.TrimSpace(ds.Subject)
-		}
-		out = append(out, ofdgo.ImportedSignature{
-			PartPath:        ds.PartPath,
-			Valid:           ds.Valid,
-			Signer:          signer,
-			SignTime:        ds.SignedAt,
-			CertChainValid:  ds.CertChainValid,
-			CertVerifyError: ds.CertVerifyError,
-			TimestampValid:  ds.TimestampValid,
-			TimestampTime:   ds.TimestampTime,
-			Comments:        ds.SignatureComments,
-			Purpose:         ds.SignaturePurpose,
-			Error:           ds.Error,
-		})
+		out = append(out, mapOOXDigitalSignature(ds, false))
 	}
 	return out
+}
+
+// ooxWordBlocksText 提取Word文档块切片中的纯文本摘要
+// 入参: blocks Word块列表
+// 返回: string 拼接纯文本
+func ooxWordBlocksText(blocks []ooxgo.WordBlock) string {
+	var sb strings.Builder
+	for _, blk := range blocks {
+		if blk.Paragraph != nil {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			for _, run := range blk.Paragraph.Runs {
+				sb.WriteString(run.Text)
+			}
+		} else if blk.Table != nil {
+			for _, row := range blk.Table.Rows {
+				for _, cell := range row.Cells {
+					if txt := strings.TrimSpace(ooxWordBlocksText(cell.Blocks)); txt != "" {
+						if sb.Len() > 0 {
+							sb.WriteByte('\n')
+						}
+						sb.WriteString(txt)
+					}
+				}
+			}
+		} else if blk.SDT != nil {
+			if txt := strings.TrimSpace(ooxWordBlocksText(blk.SDT.Blocks)); txt != "" {
+				if sb.Len() > 0 {
+					sb.WriteByte('\n')
+				}
+				sb.WriteString(txt)
+			}
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// collectWordBlockRevisions 递归提取Word正文与表格块中的修订痕迹列表
+// 入参: blocks Word块列表, location 所在位置标识, limit 最大收集条数, out 修订结果切片指针, truncated 截断标记指针
+func collectWordBlockRevisions(blocks []ooxgo.WordBlock, location string, limit int, out *[]map[string]any, truncated *bool) {
+	addRev := func(rev *ooxgo.WordRevision, text, loc string) {
+		if rev == nil {
+			return
+		}
+		if len(*out) >= limit {
+			*truncated = true
+			return
+		}
+		entry := map[string]any{
+			"id":       rev.ID,
+			"type":     rev.Type,
+			"author":   rev.Author,
+			"date":     rev.Date,
+			"location": loc,
+		}
+		if trimmed := strings.TrimSpace(text); trimmed != "" {
+			entry["text"] = trimmed
+		}
+		*out = append(*out, entry)
+	}
+	for _, blk := range blocks {
+		if *truncated {
+			return
+		}
+		if blk.Paragraph != nil {
+			p := blk.Paragraph
+			if p.Revision != nil {
+				var pText strings.Builder
+				for _, r := range p.Runs {
+					pText.WriteString(r.Text)
+				}
+				addRev(p.Revision, pText.String(), location)
+			}
+			for _, r := range p.Runs {
+				if r.Revision != nil {
+					addRev(r.Revision, r.Text, location)
+				}
+				if r.FormatRevision != nil {
+					addRev(r.FormatRevision, r.Text, location)
+				}
+			}
+		} else if blk.Table != nil {
+			if blk.Table.Revision != nil {
+				addRev(blk.Table.Revision, "", "table")
+			}
+			for _, row := range blk.Table.Rows {
+				if row.Revision != nil {
+					addRev(row.Revision, "", "table")
+				}
+				for _, cell := range row.Cells {
+					if cell.Revision != nil {
+						addRev(cell.Revision, ooxWordBlocksText(cell.Blocks), "table")
+					}
+					if cell.CellRevision != nil {
+						addRev(cell.CellRevision, ooxWordBlocksText(cell.Blocks), "table")
+					}
+					collectWordBlockRevisions(cell.Blocks, "table", limit, out, truncated)
+				}
+			}
+			if blk.Table.GridRevision != nil {
+				addRev(blk.Table.GridRevision, "", "table")
+			}
+		} else if blk.SDT != nil {
+			for _, r := range blk.SDT.Runs {
+				if r.Revision != nil {
+					addRev(r.Revision, r.Text, location)
+				}
+				if r.FormatRevision != nil {
+					addRev(r.FormatRevision, r.Text, location)
+				}
+			}
+			collectWordBlockRevisions(blk.SDT.Blocks, location, limit, out, truncated)
+		}
+	}
+}
+
+// buildWordCommentsTree 将Word扁平批注列表按ParentParaID归类为主批注与嵌套回复树并自动打断任意长度环引用
+// 入参: comments 原始Word批注列表
+// 返回: []map[string]any 层级化批注列表
+func buildWordCommentsTree(comments []ooxgo.WordComment) []map[string]any {
+	if len(comments) == 0 {
+		return []map[string]any{}
+	}
+	byParaID := make(map[string]int, len(comments))
+	nodes := make([]map[string]any, len(comments))
+	for i, c := range comments {
+		node := map[string]any{
+			"id":     c.ID,
+			"author": c.Author,
+			"date":   cmp.Or(c.DateUTC, c.Date),
+			"text":   ooxWordBlocksText(c.Blocks),
+		}
+		if c.Initials != "" {
+			node["initials"] = c.Initials
+		}
+		if c.Done {
+			node["done"] = true
+		}
+		if paraKey := strings.ToUpper(strings.TrimSpace(c.ParaID)); paraKey != "" {
+			byParaID[paraKey] = i
+		}
+		nodes[i] = node
+	}
+	parent := make([]int, len(comments))
+	for i, c := range comments {
+		parent[i] = -1
+		parentKey := strings.ToUpper(strings.TrimSpace(c.ParentParaID))
+		if parentKey == "" {
+			continue
+		}
+		if parentIdx, ok := byParaID[parentKey]; ok && parentIdx != i {
+			parent[i] = parentIdx
+		}
+	}
+	state := make([]uint8, len(comments))
+	path := make([]int, 0, len(comments))
+	for i := range comments {
+		if state[i] != 0 {
+			continue
+		}
+		path = path[:0]
+		cur := i
+		for cur >= 0 && state[cur] == 0 {
+			state[cur] = 1
+			path = append(path, cur)
+			cur = parent[cur]
+		}
+		if cur >= 0 && state[cur] == 1 {
+			parent[cur] = -1
+		}
+		for _, idx := range path {
+			state[idx] = 2
+		}
+	}
+	for i := range comments {
+		if p := parent[i]; p >= 0 {
+			replies, _ := nodes[p]["replies"].([]map[string]any)
+			nodes[p]["replies"] = append(replies, nodes[i])
+		}
+	}
+	roots := make([]map[string]any, 0, len(comments))
+	for i, node := range nodes {
+		if parent[i] < 0 {
+			roots = append(roots, node)
+		}
+	}
+	return roots
+}
+
+// mapSlideComment 递归转换PPTX幻灯片批注及其嵌套回复为轻量只读摘要
+// 入参: c 幻灯片批注
+// 返回: map[string]any 批注摘要映射
+func mapSlideComment(c ooxgo.SlideComment) map[string]any {
+	text := strings.TrimSpace(c.Text)
+	if text == "" && len(c.Paragraphs) > 0 {
+		var sb strings.Builder
+		for _, p := range c.Paragraphs {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			for _, r := range p.Runs {
+				sb.WriteString(r.Text)
+			}
+		}
+		text = strings.TrimSpace(sb.String())
+	}
+	out := map[string]any{
+		"id":     c.ID,
+		"author": c.Author,
+		"date":   c.Date,
+		"text":   text,
+	}
+	if c.Status != "" {
+		out["status"] = c.Status
+	}
+	if c.Threaded {
+		out["threaded"] = true
+	}
+	if len(c.Replies) > 0 {
+		replies := make([]map[string]any, 0, len(c.Replies))
+		for _, rep := range c.Replies {
+			replies = append(replies, mapSlideComment(rep))
+		}
+		out["replies"] = replies
+	}
+	return out
+}
+
+// pptxSlideNotesText 提取幻灯片完整演讲者备注纯文本
+// 入参: sl 幻灯片指针
+// 返回: string 备注纯文本
+func pptxSlideNotesText(sl *ooxgo.Slide) string {
+	if sl == nil {
+		return ""
+	}
+	if trimmed := strings.TrimSpace(sl.Notes); trimmed != "" {
+		return trimmed
+	}
+	var sb strings.Builder
+	for _, p := range sl.NotesParagraphs {
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		for _, r := range p.Runs {
+			sb.WriteString(r.Text)
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// parseXLSXInspectRange 解析A1区域或单格引用为零基起止行列坐标
+// 入参: raw 区域表达式（如A1:F20或B3）
+// 返回: int 起始行, int 起始列, int 结束行, int 结束列, error 区域语法错误
+func parseXLSXInspectRange(raw string) (int, int, int, int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, 0, -1, -1, nil
+	}
+	if bang := strings.LastIndexByte(trimmed, '!'); bang >= 0 {
+		trimmed = strings.TrimSpace(trimmed[bang+1:])
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) > 2 {
+		return 0, 0, 0, 0, fmt.Errorf("invalid range %q", raw)
+	}
+	r1, c1, err := ooxgo.CellNameToCoordinates(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("invalid range %q: %w", raw, err)
+	}
+	r2, c2 := r1, c1
+	if len(parts) == 2 {
+		r2, c2, err = ooxgo.CellNameToCoordinates(strings.TrimSpace(parts[1]))
+		if err != nil {
+			return 0, 0, 0, 0, fmt.Errorf("invalid range %q: %w", raw, err)
+		}
+	}
+	if r1 > r2 {
+		r1, r2 = r2, r1
+	}
+	if c1 > c2 {
+		c1, c2 = c2, c1
+	}
+	return r1, c1, r2, c2, nil
+}
+
+// ooxCellTypeName 返回单元格值类型的可读名称
+// 入参: t 单元格值类型枚举
+// 返回: string 类型名称
+func ooxCellTypeName(t ooxgo.CellValueType) string {
+	switch t {
+	case ooxgo.CellEmpty:
+		return "empty"
+	case ooxgo.CellString:
+		return "string"
+	case ooxgo.CellNumber:
+		return "number"
+	case ooxgo.CellBool:
+		return "bool"
+	case ooxgo.CellError:
+		return "error"
+	case ooxgo.CellDate:
+		return "date"
+	default:
+		return "unknown"
+	}
 }
 
 // isAllPagesSelection 判断零基页码切片是否恰好按序覆盖旧视图全部页面
@@ -5030,7 +6063,10 @@ func (s *session) document(index int) (*session, error) {
 		next.sourceFontNames = s.sourceFontNames
 		next.sourceSkipHiddenSlides = s.sourceSkipHiddenSlides
 		next.sourceOOXImport = cloneWebUIOOXImportOptions(s.sourceOOXImport)
+		next.sourceEncryptedCert = s.sourceEncryptedCert
+		next.sourceCertReencrypt = s.sourceCertReencrypt
 	}
+	next.editorEncryptionSet = s.editorEncryptionSet
 	return next, nil
 }
 
@@ -5085,6 +6121,9 @@ func (s *session) documentVersion(id string) (*session, error) {
 	if len(s.importedSignatures) > 0 {
 		next.importedSignatures = slices.Clone(s.importedSignatures)
 	}
+	next.sourceEncryptedCert = s.sourceEncryptedCert
+	next.sourceCertReencrypt = s.sourceCertReencrypt
+	next.editorEncryptionSet = s.editorEncryptionSet
 	return next, nil
 }
 
@@ -5390,6 +6429,64 @@ func (s *session) exportPage(index int, value string, dpi float64, opts exportOp
 	return format, err
 }
 
+// isCertOnlyEncrypted 判断当前会话文档是否为无法导出为口令加密的纯证书加密状态（含原生SM2、编辑态纯SM2与外部纯证书Office）
+// 返回: bool 是否为纯证书加密
+func (s *session) isCertOnlyEncrypted() bool {
+	if s == nil {
+		return false
+	}
+	info := s.encryptionInfo()
+	if !info.Encrypted {
+		return false
+	}
+	if info.SourceCertOnly {
+		return true
+	}
+	methods := info.Methods
+	if len(methods) == 0 && info.Method != "" {
+		methods = []string{info.Method}
+	}
+	return len(methods) > 0 && !slices.Contains(methods, "1.1.1")
+}
+
+// checkExportEncryption 校验目标导出格式的加密支持与纯证书加密保留策略，拦截静默输出明文
+// 入参: format 目标输出格式, opts 导出选项
+// 返回: error 策略拒绝错误
+func (s *session) checkExportEncryption(format ofdgo.OutputFormat, opts exportOptions) error {
+	if len(opts.outputPassword) > 0 && !formatSupportsPasswordEncryption(format.Value) {
+		return fmt.Errorf("output format %s does not support encryption", format.Label)
+	}
+	if s == nil || !opts.keepPassword || len(opts.outputPassword) > 0 {
+		return nil
+	}
+	info := s.encryptionInfo()
+	if !info.Encrypted {
+		return nil
+	}
+	if !formatSupportsPasswordEncryption(format.Value) {
+		if info.SourceCertOnly {
+			return fmt.Errorf("cannot preserve Office X.509 certificate encryption when exporting to %s", format.Label)
+		}
+		return fmt.Errorf("cannot preserve encryption when exporting to %s", format.Label)
+	}
+	if s.isCertOnlyEncrypted() {
+		if info.SourceCertOnly && isOOXFormat(s.sourceFormat) && isOOXFormat(format.Value) {
+			return nil
+		}
+		if info.SourceCertOnly {
+			return fmt.Errorf("cannot preserve Office X.509 certificate encryption when exporting to %s", format.Label)
+		}
+		return fmt.Errorf("cannot preserve certificate encryption when exporting to %s", format.Label)
+	}
+	if format.Value == ofdgo.FormatOFD {
+		return nil
+	}
+	if format.Value == ofdgo.FormatPDF && s.sourceInput != nil && s.sourceFormat == ofdgo.FormatPDF && s.editor == nil && !s.editing {
+		return nil
+	}
+	return fmt.Errorf("cannot preserve encryption without a password when exporting to %s", format.Label)
+}
+
 // exportPageWithMeta 导出单页并在启用maxBytes时一步按预算直出合规PNG/JPEG字节与输出尺寸元数据
 // 入参: index 页面索引, value 导出格式, dpi 图片DPI, opts 扩展导出选项, runtime 共享运行时, writer 输出流
 // 返回: ofdgo.OutputFormat 实际输出格式, *imageBudgetResult 可选字节预算输出元数据, error 错误信息
@@ -5397,6 +6494,9 @@ func (s *session) exportPageWithMeta(index int, value string, dpi float64, opts 
 	format, ok := exportFormat(value)
 	if !ok {
 		return ofdgo.OutputFormat{}, nil, fmt.Errorf("unsupported export format %s", value)
+	}
+	if err := s.checkExportEncryption(format, opts); err != nil {
+		return ofdgo.OutputFormat{}, nil, err
 	}
 	if isOOXFormat(format.Value) {
 		return format, nil, s.exportOOX(format.Value, opts, runtime, writer, index)
@@ -5484,6 +6584,9 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	if !ok {
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
+	if err := s.checkExportEncryption(format, opts); err != nil {
+		return ofdgo.OutputFormat{}, err
+	}
 	if format.Value == "pdf" {
 		return format, s.exportPDF(opts, runtime, writer, indices...)
 	}
@@ -5565,6 +6668,17 @@ func (s *session) ooxImportOptionsChanged(opts exportOptions) bool {
 	}
 	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
 	switch s.sourceFormat {
+	case ofdgo.FormatDOCX:
+		if strings.ToLower(strings.TrimSpace(ooxImport.RevisionMode)) != strings.ToLower(strings.TrimSpace(s.sourceOOXImport.RevisionMode)) {
+			return true
+		}
+		if (ooxImport.ShowComments == nil) != (s.sourceOOXImport.ShowComments == nil) {
+			return true
+		}
+		if ooxImport.ShowComments != nil && *ooxImport.ShowComments != *s.sourceOOXImport.ShowComments {
+			return true
+		}
+		return false
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
@@ -5592,6 +6706,8 @@ func (s *session) ooxImportMayRepaginate(opts exportOptions) bool {
 	}
 	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
 	switch s.sourceFormat {
+	case ofdgo.FormatDOCX:
+		return s.ooxImportOptionsChanged(opts)
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
@@ -5610,6 +6726,9 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 	}
 	if (s.editing || s.editor != nil) && (opts.hasSkipHiddenSlides || opts.hasOOXImport) {
 		return fmt.Errorf("cannot apply Office import options in edit mode")
+	}
+	if s.sourceFormat != ofdgo.FormatDOCX && opts.hasOOXImport && (strings.TrimSpace(opts.ooxImport.RevisionMode) != "" || opts.ooxImport.ShowComments != nil) {
+		return fmt.Errorf("DOCX import options require an unedited DOCX source")
 	}
 	if s.sourceFormat != ofdgo.FormatPPTX && ((opts.hasSkipHiddenSlides && opts.skipHiddenSlides) || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)) {
 		return fmt.Errorf("PPTX import options require an unedited PPTX source")
@@ -5774,6 +6893,10 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 	}
 	defer tempSess.close()
 	tempSess.ctx = ctx
+	tempSess.sourceFormat = s.sourceFormat
+	tempSess.sourceEncryptedCert = s.sourceEncryptedCert
+	tempSess.sourceCertReencrypt = s.sourceCertReencrypt
+	tempSess.editorEncryptionSet = s.editorEncryptionSet
 	if len(dirs) > 0 {
 		tempSess.Renderer.SetFontDirs(dirs...)
 	}
@@ -6025,10 +7148,37 @@ func (s *session) exportOOX(formatValue string, opts exportOptions, runtime *ofd
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return fmt.Errorf("ofd document is not opened")
 	}
+	fmtInfo, ok := exportFormat(formatValue)
+	if !ok || !isOOXFormat(fmtInfo.Value) {
+		return fmt.Errorf("unsupported export format %s", formatValue)
+	}
+	if err := s.checkExportEncryption(fmtInfo, opts); err != nil {
+		return err
+	}
 	if err := s.validateOOXImportForExport(opts); err != nil {
 		return err
 	}
 	ctx := s.outputContext()
+	if opts.keepPassword && len(opts.outputPassword) == 0 && s.encryptionInfo().SourceCertOnly {
+		if !isOOXFormat(s.sourceFormat) || !isOOXFormat(formatValue) {
+			return fmt.Errorf("cannot preserve Office X.509 certificate encryption when exporting to %s", strings.ToUpper(formatValue))
+		}
+		if len(opts.sourceCertificate) == 0 || !isOOXReencryptRSACert(opts.sourceCertificate) {
+			return fmt.Errorf("cannot preserve Office X.509 certificate encryption without an RSA X.509 certificate")
+		}
+		var plainBuf bytes.Buffer
+		defer func() {
+			clear(plainBuf.Bytes())
+			plainBuf.Reset()
+		}()
+		innerOpts := opts
+		innerOpts.keepPassword = false
+		innerOpts.sourceCertificate = nil
+		if err := s.exportOOX(formatValue, innerOpts, runtime, &plainBuf, indices...); err != nil {
+			return err
+		}
+		return reencryptOOXWithCert(ctx, formatValue, plainBuf.Bytes(), opts.sourceCertificate, writer)
+	}
 	prevCompression := s.Renderer.Compression()
 	prevOOX := s.Renderer.OOXExport()
 	defer func() {
@@ -7428,6 +8578,9 @@ func (s *session) encryptionInfo() encryptionInfo {
 	if s.editor != nil {
 		info = s.editor.Encryption()
 	}
+	if !info.Encrypted && s.sourceEncryptedCert && !s.editorEncryptionSet {
+		return encryptionInfo{Encrypted: true, Method: "1.1.2", Methods: []string{"1.1.2"}, Layers: 1, SourceCertOnly: true, SourceCertReencrypt: s.sourceCertReencrypt}
+	}
 	return encryptionInfo{Encrypted: info.Encrypted, Method: info.Method, Methods: info.Methods, Users: info.Users, Layers: info.Layers, PolicyRequired: info.PolicyRequired}
 }
 
@@ -8782,20 +9935,38 @@ func (e *businessEngine) effectiveHistoryLimit() int {
 // takeSaveSnapshot 原子取出并置空已准备的保存快照，防止并发重复读取
 // 返回: *ofdgo.Editor 保存快照，未准备时为nil
 func (e *businessEngine) takeSaveSnapshot() *ofdgo.Editor {
+	snapshot, _, sourcePwd := e.takeSaveSnapshotWithMeta()
+	clear(sourcePwd)
+	return snapshot
+}
+
+// takeSaveSnapshotWithMeta 原子取出并置空已准备保存快照、源证书加密标记与源口令副本
+// 返回: *ofdgo.Editor 保存快照, bool 是否为仅外部Office证书加密源, []byte 源口令副本
+func (e *businessEngine) takeSaveSnapshotWithMeta() (*ofdgo.Editor, bool, []byte) {
 	e.saveMu.Lock()
 	snapshot := e.saveSnapshot
+	sourceCert := e.saveSnapshotSourceCert
+	sourcePwd := e.saveSnapshotSourcePwd
 	e.saveSnapshot = nil
+	e.saveSnapshotSourceCert = false
+	e.saveSnapshotSourcePwd = nil
 	e.saveMu.Unlock()
-	return snapshot
+	return snapshot, sourceCert, sourcePwd
 }
 
 // setSaveSnapshot 原子替换保存快照并释放此前尚未写出的旧快照
 // 入参: snapshot 新保存快照
 func (e *businessEngine) setSaveSnapshot(snapshot *ofdgo.Editor) {
+	sourceCert := e.currentSession != nil && e.currentSession.sourceEncryptedCert && !e.editorEncryptionSet && !e.currentSession.editorEncryptionSet && len(e.sourcePassword) == 0 && (snapshot == nil || !snapshot.Encryption().Encrypted)
+	sourcePwd := slices.Clone(e.effectiveKeepPassword())
 	e.saveMu.Lock()
 	previous := e.saveSnapshot
+	prevPwd := e.saveSnapshotSourcePwd
 	e.saveSnapshot = snapshot
+	e.saveSnapshotSourceCert = sourceCert
+	e.saveSnapshotSourcePwd = sourcePwd
 	e.saveMu.Unlock()
+	clear(prevPwd)
 	if previous != nil && previous != snapshot {
 		_ = previous.Close()
 	}
@@ -8813,6 +9984,8 @@ func (e *businessEngine) closeSaveSnapshot() {
 func (e *businessEngine) closeCurrentEditor() error {
 	editor := e.currentEditor
 	e.currentEditor = nil
+	e.setEditorPassword(nil)
+	e.editorEncryptionSet = false
 	e.editorFontOwner = nil
 	e.editorFontFS = nil
 	e.editorSourceFS = nil
@@ -8820,6 +9993,7 @@ func (e *businessEngine) closeCurrentEditor() error {
 	e.editorFontSynced = false
 	if e.currentSession != nil && e.currentSession.editor == editor {
 		e.currentSession.editor = nil
+		e.currentSession.editorEncryptionSet = false
 	}
 	if editor != nil {
 		return editor.Close()
@@ -8897,10 +10071,37 @@ func (e *businessEngine) setSourcePassword(password []byte) {
 	}
 }
 
+// setEditorPassword 更新当前编辑器保存策略口令副本并清零旧缓冲
+// 入参: password 新口令切片，空切片清除缓存
+func (e *businessEngine) setEditorPassword(password []byte) {
+	clear(e.editorPassword)
+	if len(password) > 0 {
+		e.editorPassword = slices.Clone(password)
+	} else {
+		e.editorPassword = nil
+	}
+}
+
+// effectiveKeepPassword 返回当前文档用于keepPassword导出的有效口令，编辑态显式策略与外部源打开凭据严格隔离
+// 返回: []byte 有效口令引用，不适用时返回nil
+func (e *businessEngine) effectiveKeepPassword() []byte {
+	if e.editorEncryptionSet {
+		if len(e.editorPassword) > 0 {
+			return e.editorPassword
+		}
+		return nil
+	}
+	if e.currentSession != nil && e.currentSession.isCertOnlyEncrypted() {
+		return nil
+	}
+	return e.sourcePassword
+}
+
 // clearSource 释放当前标签的未完成外部文档转换和输入
 func (e *businessEngine) clearSource() {
 	e.setSourcePassword(nil)
 	e.sourceDecrypter = nil
+	e.sourceCertificate = nil
 	e.sourceWarnings = nil
 	e.sourceSignatures = nil
 	e.sourceFont = platformValue{}
@@ -8920,6 +10121,7 @@ func (e *businessEngine) clearSource() {
 		pending.importer = nil
 	}
 	if pending.input != nil {
+		pending.inspectWg.Wait()
 		_ = pending.input.Close()
 		pending.input = nil
 	}
@@ -8976,6 +10178,7 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	}
 	var password []byte
 	var decrypter crypto.Decrypter
+	var certificate []byte
 	if !isNilValue(args[2]) && args[2].Type() == platformTypeObject && !isNilValue(args[2].Get("key")) {
 		credentials, credErr := e.credentialsFromJS(args[2])
 		if credErr != nil {
@@ -8983,6 +10186,7 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 		}
 		password = credentials.Password
 		decrypter = credentials.Decrypter
+		certificate = credentials.Certificate
 	} else {
 		password, err = e.passwordBytesFromJS(args[2])
 		if err != nil {
@@ -8994,7 +10198,7 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 	if err != nil && !errors.Is(err, ofdgo.ErrOOXPassword) {
 		return nil, err
 	}
-	summary, err := e.openExternalSource(input, format, fonts, password, decrypter, args[3].Bool(), e.stringsFromJS(args[4]), optionsArg, progressArg, fontArg)
+	summary, err := e.openExternalSource(input, format, fonts, password, decrypter, certificate, args[3].Bool(), e.stringsFromJS(args[4]), optionsArg, progressArg, fontArg)
 	if err != nil {
 		return nil, err
 	}
@@ -9003,9 +10207,9 @@ func (e *businessEngine) openSource(args []platformValue) (any, error) {
 }
 
 // openExternalSource 使用已识别输入建立外部文档渐进导入会话与初始阅读快照，成功时接管input生命周期
-// 入参: input 调用方输入源, format 已识别源格式, fonts 附加字体列表, password 解密口令, decrypter 可选证书私钥解密器, renderAnnotations 是否渲染注解, fontNames 按需字体目录, optionsArg 可选导入配置, progressArg 进度回调, fontArg 字体加载回调
+// 入参: input 调用方输入源, format 已识别源格式, fonts 附加字体列表, password 解密口令, decrypter 可选证书私钥解密器, certificate 可选DER公钥证书, renderAnnotations 是否渲染注解, fontNames 按需字体目录, optionsArg 可选导入配置, progressArg 进度回调, fontArg 字体加载回调
 // 返回: any 文档摘要, error 打开或导入错误
-func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, fonts []ofdgo.FontFile, password []byte, decrypter crypto.Decrypter, renderAnnotations bool, fontNames []string, optionsArg, progressArg, fontArg platformValue) (any, error) {
+func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, fonts []ofdgo.FontFile, password []byte, decrypter crypto.Decrypter, certificate []byte, renderAnnotations bool, fontNames []string, optionsArg, progressArg, fontArg platformValue) (any, error) {
 	pending := &pendingSource{lockCh: make(chan struct{}, 1), input: input, page: -1, progress: progressArg, font: fontArg, loadedFonts: make(map[string][]byte)}
 	keep := false
 	defer func() {
@@ -9107,7 +10311,29 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		return nil, importErr
 	}
 	actualFormat := importer.InputFormat()
-	if (actualFormat == ofdgo.FormatPDF || isOOXFormat(actualFormat)) && len(password) != 0 {
+	sourcePwdEncrypted := false
+	sourceCertEncrypted := false
+	sourceOOXEncrypted := false
+	if actualFormat == ofdgo.FormatPDF && len(password) != 0 {
+		if pdfEnc, encErr := pdfSourceEncrypted(input, password); encErr == nil && pdfEnc {
+			sourcePwdEncrypted = true
+		}
+	} else if isOOXFormat(actualFormat) && input != nil && input.Size() > 0 {
+		if encInfo, detErr := ooxgo.DetectEncryptionContext(pending.operation, input, input.Size()); detErr == nil && encInfo != nil {
+			sourceOOXEncrypted = true
+			if encInfo.PasswordProtected && len(password) != 0 {
+				if !encInfo.CertificateProtected || decrypter == nil {
+					sourcePwdEncrypted = true
+				} else if unlocked, checkErr := ooxPasswordUnlocks(pending.operation, input, password); checkErr == nil && unlocked {
+					sourcePwdEncrypted = true
+				}
+			}
+			if !sourcePwdEncrypted && encInfo.CertificateProtected {
+				sourceCertEncrypted = true
+			}
+		}
+	}
+	if sourcePwdEncrypted {
 		if encErr := importer.SetEncryption(&ofdgo.EncryptionOptions{Password: password}); encErr != nil {
 			_ = importer.Close()
 			return nil, encErr
@@ -9138,7 +10364,15 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 	}
 	var importedSigs []ofdgo.ImportedSignature
 	if isOOXFormat(actualFormat) {
-		importedSigs = extractOOXImportedSignatures(pending.operation, input, password, decrypter, importOpts.Strict)
+		var sigPwd []byte
+		var sigDec crypto.Decrypter
+		if sourcePwdEncrypted {
+			sigPwd = password
+		}
+		if sourceOOXEncrypted {
+			sigDec = decrypter
+		}
+		importedSigs = extractOOXImportedSignatures(pending.operation, input, sigPwd, sigDec, importOpts.Strict)
 	}
 	e.clearSource()
 	e.clearImport()
@@ -9146,11 +10380,18 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 	_, _ = e.discardPrint(nil)
 	_ = e.closeCurrentEditor()
 	_ = e.currentSession.close()
-	if (actualFormat == ofdgo.FormatPDF || isOOXFormat(actualFormat)) && len(password) != 0 {
+	if sourcePwdEncrypted {
 		e.setSourcePassword(password)
 	}
-	if isOOXFormat(actualFormat) && decrypter != nil {
+	if sourceOOXEncrypted && decrypter != nil {
 		e.sourceDecrypter = decrypter
+		if len(certificate) > 0 && isOOXReencryptRSACert(certificate) {
+			e.sourceCertificate = slices.Clone(certificate)
+		}
+		if sourceCertEncrypted {
+			nextSession.sourceEncryptedCert = true
+			nextSession.sourceCertReencrypt = len(e.sourceCertificate) > 0
+		}
 	}
 	if len(importedSigs) > 0 {
 		e.sourceSignatures = slices.Clone(importedSigs)
@@ -9328,6 +10569,9 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	next.sourceFontNames = previous.sourceFontNames
 	next.sourceSkipHiddenSlides = previous.sourceSkipHiddenSlides
 	next.sourceOOXImport = cloneWebUIOOXImportOptions(previous.sourceOOXImport)
+	next.sourceEncryptedCert = previous.sourceEncryptedCert
+	next.sourceCertReencrypt = previous.sourceCertReencrypt
+	next.editorEncryptionSet = previous.editorEncryptionSet
 	next.importedSignatures = slices.Clone(previous.importedSignatures)
 	next.imageURLPrefix = previous.imageURLPrefix
 	next.knownResource = previous.knownResource
@@ -9389,6 +10633,7 @@ func (e *businessEngine) finishSource() ([]byte, error) {
 			e.currentSession.sourceInput = pending.input
 			e.currentSession.sourceFormat = pending.format
 		} else if pending.input != nil {
+			pending.inspectWg.Wait()
 			_ = pending.input.Close()
 		}
 	} else {
@@ -9594,7 +10839,7 @@ func (e *businessEngine) checkDocument(name string) error {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground", "ofdgoPreviewBarcode",
 		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats":
 		return nil
-	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected":
+	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected", "ofdgoInspectOfficeSource":
 		return nil
 	default:
 		return ofdgo.ErrIncompleteDocument
@@ -9958,6 +11203,17 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 			format = item
 		}
 	}
+	reader := &browserReaderAt{read: args[0], checkpoint: args[6], size: int64(args[1].Float())}
+	defer reader.Close()
+	input, err := ofdgo.NewInput(reader, reader.size)
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	reencryptCert, reencryptCertDER, planErr := planOOXCertReencrypt(convertCtx, input, options, format)
+	if planErr != nil {
+		return nil, planErr
+	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[3], ctx: convertCtx}, 1<<20)
 	if format.Paged {
 		options.PageOutput = func(index int, export func(io.Writer) error) error {
@@ -9976,19 +11232,37 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	} else if err := awaitExport(convertCtx, args[5], "open", "document."+format.Extension); err != nil {
 		return nil, err
 	}
-	reader := &browserReaderAt{read: args[0], checkpoint: args[6], size: int64(args[1].Float())}
-	defer reader.Close()
-	input, err := ofdgo.NewInput(reader, reader.size)
-	if err != nil {
-		return nil, err
-	}
-	defer input.Close()
-	report, err := ofdgo.Convert(convertCtx, input, writer, options)
-	if err != nil {
-		return nil, err
-	}
-	if report.Unchanged && report.Bytes == 0 {
-		return report, nil
+	var report ofdgo.ConvertReport
+	if reencryptCert {
+		var plainBuf bytes.Buffer
+		defer func() {
+			clear(plainBuf.Bytes())
+			plainBuf.Reset()
+		}()
+		innerOpts := options
+		innerOpts.KeepPassword = false
+		innerOpts.SkipUnchanged = false
+		report, err = ofdgo.Convert(convertCtx, input, &plainBuf, innerOpts)
+		if err != nil {
+			return nil, err
+		}
+		var encBuf bytes.Buffer
+		if err := reencryptOOXWithCert(convertCtx, options.OutputFormat, plainBuf.Bytes(), reencryptCertDER, &encBuf); err != nil {
+			return nil, err
+		}
+		if _, err := writer.Write(encBuf.Bytes()); err != nil {
+			return nil, err
+		}
+		report.Bytes = int64(encBuf.Len())
+		report.Unchanged = false
+	} else {
+		report, err = ofdgo.Convert(convertCtx, input, writer, options)
+		if err != nil {
+			return nil, err
+		}
+		if report.Unchanged && report.Bytes == 0 {
+			return report, nil
+		}
 	}
 	if err := writer.Flush(); err != nil {
 		return nil, err
@@ -10101,6 +11375,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 	}
 	var credPassword []byte
 	var credDecrypter crypto.Decrypter
+	var credCertificate []byte
 	if len(args) > 3 && !isNilValue(args[3]) && (!hasOOXOpenOption(args[3]) || !isNilValue(args[3].Get("key")) || !isNilValue(args[3].Get("password"))) {
 		credentials, err := e.credentialsFromJS(args[3])
 		if err != nil {
@@ -10108,6 +11383,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 		}
 		credPassword = credentials.Password
 		credDecrypter = credentials.Decrypter
+		credCertificate = credentials.Certificate
 		defer clear(credPassword)
 		options.ReaderOptions = append(options.ReaderOptions, ofdgo.WithCredentials(credentials))
 	}
@@ -10123,7 +11399,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 				} else if len(args) > 3 && hasOOXOpenOption(args[3]) {
 					openOptsArg = args[3]
 				}
-				summary, openErr := e.openExternalSource(input, format, fonts, credPassword, credDecrypter, renderAnnotations, nil, openOptsArg, platformNull(), platformNull())
+				summary, openErr := e.openExternalSource(input, format, fonts, credPassword, credDecrypter, credCertificate, renderAnnotations, nil, openOptsArg, platformNull(), platformNull())
 				if openErr != nil {
 					return nil, openErr
 				}
@@ -10149,7 +11425,7 @@ func (e *businessEngine) openDocument(args []platformValue) (any, error) {
 		_ = e.currentSession.close()
 		e.currentSession = nil
 	}
-	if nextSession.Reader.Encryption().Encrypted && len(credPassword) > 0 {
+	if nextSession.Reader.Encryption().Encrypted && ofdInfoPasswordEncrypted(nextSession.Reader.Encryption()) && len(credPassword) > 0 {
 		e.setSourcePassword(credPassword)
 	}
 	e.currentSession = nextSession
@@ -10349,6 +11625,9 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 				nextSession.Renderer.SetSVGPathMerge(svgPathMerge)
 				nextSession.fontFS = fontFS
 				nextSession.sourceFontFS = sourceFontFS
+				nextSession.sourceEncryptedCert = s.sourceEncryptedCert
+				nextSession.sourceCertReencrypt = s.sourceCertReencrypt
+				nextSession.editorEncryptionSet = s.editorEncryptionSet
 				nextSession.importedSignatures = slices.Clone(s.importedSignatures)
 				if len(fontDirs) > 0 {
 					nextSession.Renderer.SetFontDirs(fontDirs...)
@@ -12968,8 +14247,9 @@ func (e *businessEngine) exportPage(args []platformValue) (any, error) {
 		return nil, err
 	}
 	res := map[string]any{
-		"label": format.Label,
-		"mime":  format.MIME,
+		"label":     format.Label,
+		"mime":      format.MIME,
+		"encrypted": exportedFormatEncrypted(format.Value, exportSess, opts),
 	}
 	if meta != nil {
 		res["outputWidth"] = meta.Width
@@ -13027,8 +14307,9 @@ func (e *businessEngine) exportDocument(args []platformValue) (any, error) {
 		return nil, err
 	}
 	return successResult(map[string]any{
-		"label": format.Label,
-		"mime":  format.MIME,
+		"label":     format.Label,
+		"mime":      format.MIME,
+		"encrypted": exportedFormatEncrypted(format.Value, exportSess, opts),
 	}), nil
 }
 
@@ -13182,11 +14463,16 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 	}
 	if len(e.sourcePassword) > 0 {
 		opts.sourcePassword = slices.Clone(e.sourcePassword)
-		if len(opts.outputPassword) == 0 && opts.keepPassword {
-			opts.outputPassword = slices.Clone(e.sourcePassword)
+	}
+	if len(opts.outputPassword) == 0 && opts.keepPassword {
+		if keepPwd := e.effectiveKeepPassword(); len(keepPwd) > 0 {
+			opts.outputPassword = slices.Clone(keepPwd)
 		}
 	}
 	opts.sourceDecrypter = e.sourceDecrypter
+	if len(e.sourceCertificate) > 0 {
+		opts.sourceCertificate = slices.Clone(e.sourceCertificate)
+	}
 	renderer, _, err := current.rendererForBackend(backend)
 	if err != nil {
 		return nil, 0, -1, exportOptions{}, nil, err
@@ -13229,6 +14515,9 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		sourceFontNames:        current.sourceFontNames,
 		sourceSkipHiddenSlides: current.sourceSkipHiddenSlides,
 		sourceOOXImport:        cloneWebUIOOXImportOptions(current.sourceOOXImport),
+		sourceEncryptedCert:    current.sourceEncryptedCert,
+		sourceCertReencrypt:    current.sourceCertReencrypt,
+		editorEncryptionSet:    current.editorEncryptionSet,
 		importedSignatures:     slices.Clone(current.importedSignatures),
 		fontFS:                 current.fontFS,
 		sourceFontFS:           current.sourceFontFS,
@@ -14043,6 +15332,454 @@ func (e *businessEngine) signatureVerifyOptionsFromJS(input platformValue) ([]of
 	return options, customPolicy, nil
 }
 
+// verifyOOXImportedSignatures 按前端验签参数对外部Office源文档执行X.509信任链、时间戳与离线吊销复验
+// 入参: ctx 取消上下文, sourceInput 原始Office随机输入源, input 前端验签参数对象
+// 返回: []ofdgo.ImportedSignature 复验后的导入签名摘要列表, error 参数或读取错误
+func (e *businessEngine) verifyOOXImportedSignatures(ctx context.Context, sourceInput *ofdgo.Input, input platformValue) ([]ofdgo.ImportedSignature, error) {
+	if sourceInput == nil || sourceInput.Size() <= 0 {
+		return nil, nil
+	}
+	rootsRaw, err := e.securityFilesFromJS(input.Get("roots"))
+	if err != nil {
+		return nil, err
+	}
+	certsRaw, err := e.securityFilesFromJS(input.Get("certificates"))
+	if err != nil {
+		return nil, err
+	}
+	verifyTime, err := parseOptionalVerifyTime(input.Get("verifyTime"))
+	if err != nil {
+		return nil, err
+	}
+	revInput := input.Get("revocation")
+	if isNilValue(revInput) || revInput.Type() != platformTypeObject {
+		revInput = input
+	}
+	crlsRaw, err := e.securityFilesFromJS(revInput.Get("crls"))
+	if err != nil {
+		return nil, err
+	}
+	ocspRaw, err := e.securityFilesFromJS(revInput.Get("ocsp"))
+	if err != nil {
+		return nil, err
+	}
+	if len(ocspRaw) == 0 {
+		ocspRaw, err = e.securityFilesFromJS(revInput.Get("ocspResponses"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	requireRevocation := optionalBool(input.Get("requireRevocation")) || optionalBool(revInput.Get("required")) || optionalBool(revInput.Get("requireRevocation"))
+	maxAgeVal := revInput.Get("maxAge")
+	if isNilValue(maxAgeVal) {
+		maxAgeVal = revInput.Get("revocationMaxAge")
+	}
+	maxAge, err := parseOptionalDuration(maxAgeVal)
+	if err != nil {
+		return nil, err
+	}
+	requireTimestamp := optionalBool(input.Get("requireTimestamp"))
+	if tsInput := input.Get("timestamp"); !isNilValue(tsInput) && tsInput.Type() == platformTypeObject {
+		requireTimestamp = requireTimestamp || optionalBool(tsInput.Get("required")) || optionalBool(tsInput.Get("requireTimestamp"))
+	}
+	rootCerts, err := parseWebUIX509Certs(rootsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid trust root certificate: %w", err)
+	}
+	interCerts, err := parseWebUIX509Certs(certsRaw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid intermediate certificate: %w", err)
+	}
+	x509Opts := &x509.VerifyOptions{
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	}
+	if len(rootCerts) > 0 {
+		pool := x509.NewCertPool()
+		for _, c := range rootCerts {
+			pool.AddCert(c)
+		}
+		x509Opts.Roots = pool
+	}
+	if len(interCerts) > 0 {
+		pool := x509.NewCertPool()
+		for _, c := range interCerts {
+			pool.AddCert(c)
+		}
+		x509Opts.Intermediates = pool
+	}
+	if verifyTime != nil {
+		x509Opts.CurrentTime = *verifyTime
+	}
+	var checkedMu sync.Mutex
+	checkedCerts := make(map[string]bool)
+	markChecked := func(c *x509.Certificate) {
+		if c == nil || len(c.Raw) == 0 {
+			return
+		}
+		checkedMu.Lock()
+		checkedCerts[string(c.Raw)] = true
+		checkedMu.Unlock()
+	}
+	extraCerts := slices.Concat(interCerts, rootCerts)
+	ooxVerifyOpts := ooxgo.DigitalSignatureVerifyOptions{
+		X509:             x509Opts,
+		VerifyRevocation: buildOOXRevocationVerifier(crlsRaw, ocspRaw, extraCerts, verifyTime, maxAge, requireRevocation, markChecked),
+	}
+	openOpts := []ooxgo.ReaderOption{}
+	if len(e.sourcePassword) > 0 {
+		openOpts = append(openOpts, ooxgo.WithPassword(e.sourcePassword))
+	}
+	if e.sourceDecrypter != nil {
+		openOpts = append(openOpts, ooxgo.WithDecryptionKey(e.sourceDecrypter))
+	}
+	ooxReader, err := ooxgo.OpenContext(ctx, sourceInput, sourceInput.Size(), openOpts...)
+	if err != nil {
+		return nil, err
+	}
+	defer ooxReader.Close()
+	if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && !ov.HasSignatures {
+		return nil, nil
+	}
+	sigs, err := ooxReader.VerifyDigitalSignaturesWithOptions(ctx, ooxVerifyOpts)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ofdgo.ImportedSignature, 0, len(sigs))
+	for _, ds := range sigs {
+		item := mapOOXDigitalSignature(ds, true)
+		if item.RevocationChecked && item.RevocationError == "" {
+			if ds.Certificate == nil || !checkedCerts[string(ds.Certificate.Raw)] {
+				item.RevocationChecked = false
+			}
+		}
+		if requireTimestamp && !item.TimestampValid && item.Error == "" {
+			item.Error = "missing or invalid timestamp"
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// inspectOfficeSource 只读检查当前未编辑外部Office源文档的变体、敏感度标签、签名与原生结构，零副作用不重建会话
+// 入参: args 可选查询参数对象（工作表/区域/上限或幻灯片序号）
+// 返回: any 结构化只读检查摘要, error 会话或参数错误
+func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) {
+	if e.currentSession == nil {
+		return nil, fmt.Errorf("ofd document is not opened")
+	}
+	if e.currentSession.editing || e.currentEditor != nil || e.currentSession.editor != nil {
+		return nil, fmt.Errorf("cannot inspect Office source in edit mode")
+	}
+	sourceInput := e.currentSession.sourceInput
+	sourceFormat := e.currentSession.sourceFormat
+	if sourceInput == nil && e.source != nil {
+		sourceInput = e.source.input
+		sourceFormat = e.source.format
+	}
+	if sourceInput == nil || !isOOXFormat(sourceFormat) {
+		return nil, fmt.Errorf("current document is not an unedited Office source")
+	}
+	var req platformValue
+	if len(args) > 0 && !isNilValue(args[0]) {
+		if args[0].Type() != platformTypeObject {
+			return nil, fmt.Errorf("invalid inspect options")
+		}
+		req = args[0]
+	}
+	ctx := e.operationContext()
+	openOpts := []ooxgo.ReaderOption{ooxgo.WithRevisionMode("all"), ooxgo.WithShowComments(true)}
+	if len(e.sourcePassword) > 0 {
+		openOpts = append(openOpts, ooxgo.WithPassword(e.sourcePassword))
+	}
+	if e.sourceDecrypter != nil {
+		openOpts = append(openOpts, ooxgo.WithDecryptionKey(e.sourceDecrypter))
+	}
+	ooxReader, err := ooxgo.OpenContext(ctx, sourceInput, sourceInput.Size(), openOpts...)
+	if err != nil {
+		return nil, err
+	}
+	defer ooxReader.Close()
+	result := map[string]any{
+		"format":         ooxReader.Format(),
+		"variant":        ooxReader.Variant(),
+		"isTemplate":     ooxReader.IsTemplate(),
+		"isMacroEnabled": ooxReader.IsMacroEnabled(),
+		"hasMacros":      ooxReader.HasMacros(),
+		"isStrictOOXML":  ooxReader.IsStrictOOXML(),
+		"encrypted":      ooxReader.Encrypted(),
+	}
+	if labels, labelErr := ooxReader.SensitivityLabels(); labelErr == nil && len(labels) > 0 {
+		result["sensitivityLabels"] = labels
+	}
+	if len(e.currentSession.importedSignatures) > 0 {
+		result["importedSignatures"] = slices.Clone(e.currentSession.importedSignatures)
+	} else if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && ov.HasSignatures {
+		if dsList, dsErr := ooxReader.DigitalSignatures(); dsErr == nil && len(dsList) > 0 {
+			mapped := make([]ofdgo.ImportedSignature, 0, len(dsList))
+			for _, ds := range dsList {
+				mapped = append(mapped, mapOOXDigitalSignature(ds, false))
+			}
+			result["importedSignatures"] = mapped
+		}
+	}
+	switch ooxReader.Format() {
+	case ooxgo.FormatXLSX:
+		wb, wbErr := ooxReader.WorkbookContext(ctx)
+		if wbErr != nil {
+			return nil, wbErr
+		}
+		sheets := make([]map[string]any, 0, len(wb.Sheets))
+		for idx, sh := range wb.Sheets {
+			if sh == nil {
+				continue
+			}
+			dim := ""
+			nonEmpty := 0
+			formulaCount := 0
+			minR, minC, maxR, maxC := -1, -1, -1, -1
+			for rIdx, rowMap := range sh.Rows {
+				for cIdx, cell := range rowMap {
+					if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && cell.Formula == "" {
+						continue
+					}
+					nonEmpty++
+					if cell.Formula != "" {
+						formulaCount++
+					}
+					if minR < 0 || rIdx < minR {
+						minR = rIdx
+					}
+					if minC < 0 || cIdx < minC {
+						minC = cIdx
+					}
+					if rIdx > maxR {
+						maxR = rIdx
+					}
+					if cIdx > maxC {
+						maxC = cIdx
+					}
+				}
+			}
+			if minR >= 0 && minC >= 0 {
+				startRef, _ := ooxgo.CoordinatesToCellName(minR, minC)
+				endRef, _ := ooxgo.CoordinatesToCellName(maxR, maxC)
+				if startRef != "" && endRef != "" {
+					dim = startRef + ":" + endRef
+				}
+			}
+			sheets = append(sheets, map[string]any{
+				"index":         idx,
+				"name":          sh.Name,
+				"hidden":        sh.Hidden,
+				"veryHidden":    sh.VeryHidden,
+				"maxRow":        sh.MaxRow,
+				"maxCol":        sh.MaxCol,
+				"dimension":     dim,
+				"nonEmptyCells": nonEmpty,
+				"formulaCount":  formulaCount,
+				"commentCount":  len(sh.Comments),
+				"tableCount":    len(sh.Tables),
+				"chartCount":    len(sh.Charts),
+			})
+		}
+		result["sheetCount"] = len(sheets)
+		result["sheets"] = sheets
+		sheetName := strings.TrimSpace(optionalString(req.Get("sheet")))
+		rangeExpr := strings.TrimSpace(optionalString(req.Get("range")))
+		includeCells := optionalBool(req.Get("includeCells"))
+		hasSheetIndex := !isNilValue(req.Get("sheetIndex")) && req.Get("sheetIndex").Type() == platformTypeNumber
+		sheetIdx := -1
+		if hasSheetIndex {
+			sheetIdx = req.Get("sheetIndex").Int()
+		}
+		maxCells := 200
+		if v := req.Get("maxCells"); !isNilValue(v) && v.Type() == platformTypeNumber {
+			n := v.Int()
+			if n < 1 || n > 1000 {
+				return nil, fmt.Errorf("invalid maxCells %d", n)
+			}
+			maxCells = n
+		}
+		if sheetName != "" || hasSheetIndex || rangeExpr != "" || includeCells {
+			var target *ooxgo.Sheet
+			if sheetName != "" {
+				target = wb.SheetByName(sheetName)
+				if target == nil {
+					return nil, fmt.Errorf("sheet %q not found", sheetName)
+				}
+			} else if hasSheetIndex {
+				if sheetIdx < 0 || sheetIdx >= len(wb.Sheets) || wb.Sheets[sheetIdx] == nil {
+					return nil, fmt.Errorf("sheet index %d out of range", sheetIdx)
+				}
+				target = wb.Sheets[sheetIdx]
+			} else if len(wb.Sheets) > 0 {
+				target = wb.Sheets[0]
+			}
+			if target != nil {
+				r1, c1, r2, c2, rangeErr := parseXLSXInspectRange(rangeExpr)
+				if rangeErr != nil {
+					return nil, rangeErr
+				}
+				rowKeys := make([]int, 0, len(target.Rows))
+				for rIdx := range target.Rows {
+					if r2 >= 0 && (rIdx < r1 || rIdx > r2) {
+						continue
+					}
+					rowKeys = append(rowKeys, rIdx)
+				}
+				slices.Sort(rowKeys)
+				cells := make([]map[string]any, 0, min(maxCells, 64))
+				truncated := false
+				for _, rIdx := range rowKeys {
+					rowMap := target.Rows[rIdx]
+					colKeys := make([]int, 0, len(rowMap))
+					for cIdx := range rowMap {
+						if c2 >= 0 && (cIdx < c1 || cIdx > c2) {
+							continue
+						}
+						colKeys = append(colKeys, cIdx)
+					}
+					slices.Sort(colKeys)
+					for _, cIdx := range colKeys {
+						cell := rowMap[cIdx]
+						if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && cell.Formula == "" {
+							continue
+						}
+						if len(cells) >= maxCells {
+							truncated = true
+							break
+						}
+						ref, _ := ooxgo.CoordinatesToCellName(rIdx, cIdx)
+						item := map[string]any{
+							"ref":  ref,
+							"row":  rIdx + 1,
+							"col":  cIdx + 1,
+							"type": ooxCellTypeName(cell.Type),
+						}
+						if cell.Formula != "" {
+							item["formula"] = cell.Formula
+						}
+						if cell.Raw != "" {
+							item["raw"] = cell.Raw
+						}
+						if cell.Text != "" {
+							item["text"] = cell.Text
+						}
+						cells = append(cells, item)
+					}
+					if truncated {
+						break
+					}
+				}
+				result["selectedSheet"] = target.Name
+				if rangeExpr != "" {
+					result["range"] = rangeExpr
+				}
+				result["cells"] = cells
+				result["truncated"] = truncated
+			}
+		}
+	case ooxgo.FormatDOCX:
+		wdoc, docErr := ooxReader.WordContext(ctx)
+		if docErr != nil {
+			return nil, docErr
+		}
+		revisions := make([]map[string]any, 0)
+		revTruncated := false
+		const maxRevisions = 500
+		for _, sec := range wdoc.Sections {
+			if sec == nil {
+				continue
+			}
+			if sec.Revision != nil && len(revisions) < maxRevisions {
+				revisions = append(revisions, map[string]any{
+					"id":       sec.Revision.ID,
+					"type":     sec.Revision.Type,
+					"author":   sec.Revision.Author,
+					"date":     sec.Revision.Date,
+					"location": "section",
+				})
+			}
+			collectWordBlockRevisions(sec.Blocks, "body", maxRevisions, &revisions, &revTruncated)
+			for _, hf := range []*ooxgo.WordHeaderFooter{sec.Header, sec.FirstHeader, sec.EvenHeader} {
+				if hf != nil {
+					collectWordBlockRevisions(hf.Blocks, "header", maxRevisions, &revisions, &revTruncated)
+				}
+			}
+			for _, hf := range []*ooxgo.WordHeaderFooter{sec.Footer, sec.FirstFooter, sec.EvenFooter} {
+				if hf != nil {
+					collectWordBlockRevisions(hf.Blocks, "footer", maxRevisions, &revisions, &revTruncated)
+				}
+			}
+		}
+		for _, fn := range wdoc.Footnotes {
+			collectWordBlockRevisions(fn.Blocks, "footnote", maxRevisions, &revisions, &revTruncated)
+		}
+		for _, en := range wdoc.Endnotes {
+			collectWordBlockRevisions(en.Blocks, "endnote", maxRevisions, &revisions, &revTruncated)
+		}
+		comments := buildWordCommentsTree(wdoc.Comments)
+		result["trackRevisions"] = wdoc.TrackRevisions
+		result["revisionCount"] = len(revisions)
+		result["revisions"] = revisions
+		if revTruncated {
+			result["revisionsTruncated"] = true
+		}
+		result["commentCount"] = len(wdoc.Comments)
+		result["comments"] = comments
+	case ooxgo.FormatPPTX:
+		pres, presErr := ooxReader.PresentationContext(ctx)
+		if presErr != nil {
+			return nil, presErr
+		}
+		filterSlide := 0
+		if v := req.Get("slide"); !isNilValue(v) && v.Type() == platformTypeNumber {
+			filterSlide = v.Int()
+			if filterSlide < 1 || filterSlide > len(pres.Slides) {
+				return nil, fmt.Errorf("slide %d out of range (1-%d)", filterSlide, len(pres.Slides))
+			}
+		}
+		hiddenSlides := make([]int, 0)
+		slides := make([]map[string]any, 0, len(pres.Slides))
+		for idx, sl := range pres.Slides {
+			num := idx + 1
+			if sl != nil && sl.Hidden {
+				hiddenSlides = append(hiddenSlides, num)
+			}
+			if filterSlide > 0 && num != filterSlide {
+				continue
+			}
+			entry := map[string]any{
+				"slide":  num,
+				"hidden": sl != nil && sl.Hidden,
+			}
+			if sl != nil {
+				if sl.Name != "" {
+					entry["name"] = sl.Name
+				}
+				if sl.LayoutName != "" {
+					entry["layoutName"] = sl.LayoutName
+				}
+				if notes := pptxSlideNotesText(sl); notes != "" {
+					entry["notes"] = notes
+				}
+				if len(sl.Comments) > 0 {
+					cList := make([]map[string]any, 0, len(sl.Comments))
+					for _, c := range sl.Comments {
+						cList = append(cList, mapSlideComment(c))
+					}
+					entry["comments"] = cList
+				}
+			}
+			slides = append(slides, entry)
+		}
+		result["slideCount"] = len(pres.Slides)
+		result["hiddenSlides"] = hiddenSlides
+		result["slides"] = slides
+	}
+	return result, nil
+}
+
 // verifySignatures 按本机信任锚、策略范围和离线证据重新验签，自定义严格策略不覆写常规会话缓存
 // 入参: args 信任根、辅助证书、策略范围、时间戳及撤销证据
 // 返回: any 分项报告, error 错误信息
@@ -14085,7 +15822,29 @@ func (e *businessEngine) verifySignatures(args []platformValue) (any, error) {
 	if cacheCurrent {
 		e.currentSession.signatures, e.currentSession.signatureError, e.currentSession.signaturesRead = infos, nil, true
 	}
-	return map[string]any{"signatures": infos, "signatureCount": len(infos), "signatureError": ""}, nil
+	result := map[string]any{"signatures": infos, "signatureCount": len(infos), "signatureError": ""}
+	sourceInput := e.currentSession.sourceInput
+	sourceFormat := e.currentSession.sourceFormat
+	if sourceInput == nil && e.source != nil {
+		sourceInput = e.source.input
+		sourceFormat = e.source.format
+	}
+	if sourceInput != nil && isOOXFormat(sourceFormat) {
+		importedInfos, ooxErr := e.verifyOOXImportedSignatures(ctx, sourceInput, input)
+		if ooxErr != nil {
+			return nil, ooxErr
+		}
+		if len(importedInfos) > 0 || len(e.currentSession.importedSignatures) > 0 {
+			if cacheCurrent {
+				e.currentSession.importedSignatures = slices.Clone(importedInfos)
+				e.sourceSignatures = slices.Clone(importedInfos)
+			}
+			result["importedSignatures"] = importedInfos
+		}
+	} else if len(e.currentSession.importedSignatures) > 0 {
+		result["importedSignatures"] = slices.Clone(e.currentSession.importedSignatures)
+	}
+	return result, nil
 }
 
 // verifySignatureTimestamp 独立验证RFC3161时间戳令牌与原始字节的绑定及信任链
@@ -14355,6 +16114,12 @@ func (e *businessEngine) externalImportOptionsFromJS(value platformValue) (ofdgo
 		return opts, func() {}, skipErr
 	} else if hasSkip {
 		opts.SkipHiddenSlides = skip
+	}
+	if ooxImport, hasImport, impErr := ooxImportFromJS(value); impErr != nil {
+		cleanup()
+		return opts, func() {}, impErr
+	} else if hasImport {
+		opts.OOXImport = ooxImport
 	}
 	if v := value.Get("fallbackRasterDPI"); v.Type() == platformTypeNumber {
 		opts.FallbackRasterDPI = v.Float()
@@ -14670,17 +16435,33 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			}))
 		}
 	}
+	ctx := e.operationContext()
+	if len(args) > 4 && args[4].Type() == platformTypeFunction {
+		operation := e.newOutputContext(args[4])
+		defer operation.cancel()
+		ctx = operation
+	}
 	type batchItemOutput struct {
-		format ofdgo.OutputFormat
-		buf    bytes.Buffer
-		pages  []any
-		size   int64
+		format        ofdgo.OutputFormat
+		buf           bytes.Buffer
+		plainBuf      bytes.Buffer
+		reencryptCert []byte
+		reencBytes    int64
+		reencErr      error
+		pages         []any
+		size          int64
 	}
 	count := itemsArg.Length()
 	items := make([]ofdgo.BatchConvertItem, count)
 	outputs := make([]*batchItemOutput, count)
 	var cleanups []func()
 	defer func() {
+		for _, out := range outputs {
+			if out != nil {
+				clear(out.plainBuf.Bytes())
+				out.plainBuf.Reset()
+			}
+		}
 		for _, fn := range cleanups {
 			fn()
 		}
@@ -14730,6 +16511,18 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		}
 		out := &batchItemOutput{format: fmtInfo}
 		outputs[i] = out
+		reencryptCert, certDER, planErr := planOOXCertReencrypt(ctx, input, itemOpts, fmtInfo)
+		if planErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			out.reencErr = planErr
+		}
+		if reencryptCert {
+			out.reencryptCert = certDER
+			itemOpts.KeepPassword = false
+			itemOpts.SkipUnchanged = false
+		}
 		item := ofdgo.BatchConvertItem{Name: name, Input: input, Options: &itemOpts}
 		if fmtInfo.Paged {
 			item.Options.PageOutput = func(pageIdx int, export func(io.Writer) error) error {
@@ -14746,6 +16539,8 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 				})
 				return nil
 			}
+		} else if len(out.reencryptCert) > 0 {
+			item.Writer = &out.plainBuf
 		} else {
 			item.Writer = &out.buf
 		}
@@ -14765,22 +16560,42 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			batchOpts.ContinueOnError = v.Bool()
 		}
 	}
-	ctx := e.operationContext()
-	if len(args) > 4 && args[4].Type() == platformTypeFunction {
-		operation := e.newOutputContext(args[4])
-		defer operation.cancel()
-		ctx = operation
-	}
 	completed := 0
-	if len(args) > 3 && args[3].Type() == platformTypeFunction {
-		batchOpts.OnItemDone = func(res ofdgo.BatchConvertResult) error {
-			completed++
-			errText := ""
-			if res.Err != nil {
-				errText = res.Err.Error()
-			}
-			return awaitExport(ctx, args[3], completed, count, res.Index, res.Name, errText)
+	hasDoneCallback := len(args) > 3 && args[3].Type() == platformTypeFunction
+	batchOpts.OnItemDone = func(res ofdgo.BatchConvertResult) error {
+		out := outputs[res.Index]
+		itemErr := res.Err
+		if out != nil && out.reencErr != nil && (itemErr == nil || errors.Is(itemErr, ofdgo.ErrEncryptionPolicyRequired)) {
+			itemErr = out.reencErr
 		}
+		if itemErr == nil && out != nil && len(out.reencryptCert) > 0 {
+			reencErr := reencryptOOXWithCert(ctx, out.format.Value, out.plainBuf.Bytes(), out.reencryptCert, &out.buf)
+			clear(out.plainBuf.Bytes())
+			out.plainBuf.Reset()
+			if reencErr != nil {
+				out.reencErr = reencErr
+				itemErr = reencErr
+			} else {
+				out.reencBytes = int64(out.buf.Len())
+			}
+		} else if out != nil && out.plainBuf.Len() > 0 {
+			clear(out.plainBuf.Bytes())
+			out.plainBuf.Reset()
+		}
+		completed++
+		if hasDoneCallback {
+			errText := ""
+			if itemErr != nil {
+				errText = itemErr.Error()
+			}
+			if cbErr := awaitExport(ctx, args[3], completed, count, res.Index, res.Name, errText); cbErr != nil {
+				return cbErr
+			}
+		}
+		if out != nil && out.reencErr != nil && !batchOpts.ContinueOnError {
+			return out.reencErr
+		}
+		return nil
 	}
 	results, batchErr := ofdgo.ConvertBatch(ctx, items, batchOpts)
 	if batchErr != nil {
@@ -14788,6 +16603,14 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 	}
 	payload := make([]any, len(results))
 	for i, res := range results {
+		out := outputs[i]
+		if out != nil && out.reencErr != nil && (res.Err == nil || errors.Is(res.Err, ofdgo.ErrEncryptionPolicyRequired)) {
+			res.Err = out.reencErr
+		}
+		if res.Err == nil && out != nil && len(out.reencryptCert) > 0 {
+			res.Report.Bytes = out.reencBytes
+			res.Report.Unchanged = false
+		}
 		reportData, err := json.Marshal(res.Report)
 		if err != nil {
 			return nil, err
@@ -14804,7 +16627,6 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 				entry["code"] = failure.Code
 			}
 		} else {
-			out := outputs[i]
 			entry["mime"] = out.format.MIME
 			if out.format.Paged {
 				files := out.pages
@@ -14850,10 +16672,14 @@ func (e *businessEngine) setEncryption(args []platformValue) (any, error) {
 	if err := e.currentEditor.SetEncryption(options); err != nil {
 		return nil, err
 	}
+	e.editorEncryptionSet = true
 	if options != nil && len(options.Password) > 0 {
-		e.setSourcePassword(options.Password)
+		e.setEditorPassword(options.Password)
 	} else {
-		e.setSourcePassword(nil)
+		e.setEditorPassword(nil)
+	}
+	if e.currentSession != nil {
+		e.currentSession.editorEncryptionSet = true
 	}
 	return e.editorSummary(), nil
 }
@@ -15203,11 +17029,21 @@ func (e *businessEngine) prepareSave(args []platformValue) (any, error) {
 // 入参: args 写出回调、进度回调及输出配置
 // 返回: any 保存结果, error 保存错误
 func (e *businessEngine) savePrepared(args []platformValue) (any, error) {
-	snapshot := e.takeSaveSnapshot()
+	snapshot, sourceCert, sourcePwd := e.takeSaveSnapshotWithMeta()
 	if snapshot == nil {
+		clear(sourcePwd)
 		return nil, fmt.Errorf("save snapshot is not prepared")
 	}
+	defer clear(sourcePwd)
 	defer func() { _ = snapshot.Close() }()
+	if sourceCert {
+		e.saveSnapshotSourceCert = true
+		defer func() { e.saveSnapshotSourceCert = false }()
+	}
+	if len(sourcePwd) > 0 {
+		e.saveSnapshotKeepPwd = sourcePwd
+		defer func() { e.saveSnapshotKeepPwd = nil }()
+	}
 	return e.saveEditor(snapshot, args)
 }
 
@@ -15221,24 +17057,26 @@ func (e *businessEngine) discardSave(args []platformValue) (any, error) {
 
 // savePasswordFromJS 从保存选项对象解析可选输出加密口令与沿用原密码开关
 // 入参: value 保存选项对象
-// 返回: []byte 显式输出口令, bool 是否沿用原密码, error 参数错误
-func (e *businessEngine) savePasswordFromJS(value platformValue) ([]byte, bool, error) {
+// 返回: []byte 显式输出口令, bool 是否沿用原密码, bool 是否显式指定keepPassword, error 参数错误
+func (e *businessEngine) savePasswordFromJS(value platformValue) ([]byte, bool, bool, error) {
 	if isNilValue(value) || value.Type() != platformTypeObject {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	keepPassword := false
+	hasKeepPassword := false
 	if v := value.Get("keepPassword"); v.Type() == platformTypeBoolean {
 		keepPassword = v.Bool()
+		hasKeepPassword = true
 	}
 	var outPwd []byte
 	if v := value.Get("outputPassword"); !isNilValue(v) {
 		parsed, err := e.passwordBytesFromJS(v)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		outPwd = parsed
 	}
-	return outPwd, keepPassword, nil
+	return outPwd, keepPassword, hasKeepPassword, nil
 }
 
 // saveDocument 分块写出当前编辑文档或指定页面，未编辑的外部源文档支持流式有损压缩、Office导入选项重导与加密输出
@@ -15258,7 +17096,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		if err := e.compressionFromJS(compArg, &options.Compression); err != nil {
 			return nil, err
 		}
-		outPwd, keepPassword, pwdErr := e.savePasswordFromJS(args[3])
+		outPwd, keepPassword, _, pwdErr := e.savePasswordFromJS(args[3])
 		if pwdErr != nil {
 			return nil, pwdErr
 		}
@@ -15292,6 +17130,18 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		defer clear(saveOpts.sourcePassword)
 	}
 	saveOpts.sourceDecrypter = e.sourceDecrypter
+	ofdEncrypted := e.currentSession != nil && e.currentSession.Reader.Encryption().Encrypted
+	if e.currentEditor != nil {
+		ofdEncrypted = e.currentEditor.Encryption().Encrypted
+	}
+	sourceCertOnly := e.saveSnapshotSourceCert || (e.currentSession != nil && e.currentSession.sourceEncryptedCert && !e.editorEncryptionSet && !e.currentSession.editorEncryptionSet)
+	keepPwd := e.saveSnapshotKeepPwd
+	if len(keepPwd) == 0 {
+		keepPwd = e.effectiveKeepPassword()
+	}
+	if len(saveOpts.outputPassword) == 0 && saveOpts.keepPassword && !ofdEncrypted && len(keepPwd) == 0 && sourceCertOnly {
+		return nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when saving as OFD")
+	}
 	if e.currentEditor == nil {
 		if e.currentSession == nil {
 			return nil, fmt.Errorf("ofd document is not opened")
@@ -15301,6 +17151,9 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		if e.source != nil {
 			sourceInput = e.source.input
 			sourceFormat = e.source.format
+		}
+		if sourceFormat != ofdgo.FormatDOCX && saveOpts.hasOOXImport && (strings.TrimSpace(saveOpts.ooxImport.RevisionMode) != "" || saveOpts.ooxImport.ShowComments != nil) {
+			return nil, fmt.Errorf("DOCX import options require an unedited DOCX source")
 		}
 		if sourceFormat != ofdgo.FormatPPTX && ((saveOpts.hasSkipHiddenSlides && saveOpts.skipHiddenSlides) || (saveOpts.hasOOXImport && saveOpts.ooxImport.IncludeNotesSlides)) {
 			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
@@ -15376,6 +17229,7 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 	writer := bufio.NewWriterSize(exportWriter{write: args[0], ctx: ctx}, 1<<20)
 	dirs, sources := e.currentSession.Renderer.FontSources()
 	fontNames, fontCallback := e.currentSession.sourceFontNames, e.sourceFont
+	hasLazyFontFS := false
 	if e.source == nil && e.currentSession.sourceFontFS == nil && len(fontNames) != 0 && (e.loadFont != nil || fontCallback.Type() == platformTypeFunction) {
 		sources = append(slices.Clone(sources), ofdgo.NewLazyFontFS(fontNames, func(name string) ([]byte, error) {
 			if e.loadFont != nil {
@@ -15383,18 +17237,56 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 			}
 			return e.loadConversionFont(fontCallback, name)
 		}))
+		hasLazyFontFS = true
+	}
+	sourcePwdEncrypted := func() bool {
+		if len(saveOpts.sourcePassword) == 0 {
+			return false
+		}
+		if isOOXFormat(format) {
+			encInfo, detErr := ooxgo.DetectEncryptionContext(ctx, input, input.Size())
+			return detErr == nil && encInfo != nil && encInfo.PasswordProtected
+		}
+		if format == ofdgo.FormatPDF {
+			pdfEnc, detErr := pdfSourceEncrypted(input, saveOpts.sourcePassword)
+			return detErr == nil && pdfEnc
+		}
+		return e.currentSession != nil && e.currentSession.Reader.Encryption().Encrypted
 	}
 	hasIndices := len(args) > 2 && !isNilValue(args[2])
 	if hasIndices && isOOXFormat(format) {
 		indices := e.indexesFromJS(args[2])
+		tempRenderer := e.currentSession.Renderer
+		if hasLazyFontFS {
+			baseRenderer := e.currentSession.Renderer
+			cloned := ofdgo.NewRenderer(e.currentSession.Reader,
+				ofdgo.WithFontDirs(dirs...),
+				ofdgo.WithFontFS(sources...),
+				ofdgo.WithRenderBackends(baseRenderer.Backends()),
+				ofdgo.WithRenderCompatibility(baseRenderer.Compatibility()),
+				ofdgo.WithAnnotations(baseRenderer.RenderAnnotations()),
+				ofdgo.WithTransparentBackground(baseRenderer.TransparentBackground()),
+				ofdgo.WithSVGPathMerge(baseRenderer.SVGPathMerge()),
+			)
+			cloned.SetCompression(baseRenderer.Compression())
+			cloned.SetOOXExport(baseRenderer.OOXExport())
+			if baseRenderer.DPI() > 0 {
+				_ = cloned.SetDPI(baseRenderer.DPI())
+			}
+			cloned.OnExportProgress = baseRenderer.OnExportProgress
+			tempRenderer = cloned
+		}
 		tempSess := &session{
 			Reader:                 e.currentSession.Reader,
-			Renderer:               e.currentSession.Renderer,
+			Renderer:               tempRenderer,
 			ctx:                    ctx,
 			sourceInput:            input,
 			sourceFormat:           format,
 			sourceSkipHiddenSlides: e.currentSession.sourceSkipHiddenSlides,
 			sourceOOXImport:        cloneWebUIOOXImportOptions(e.currentSession.sourceOOXImport),
+			sourceEncryptedCert:    e.currentSession.sourceEncryptedCert,
+			sourceCertReencrypt:    e.currentSession.sourceCertReencrypt,
+			editorEncryptionSet:    e.currentSession.editorEncryptionSet,
 			doc:                    e.currentSession.doc,
 		}
 		ofdFmt := ofdgo.OutputFormat{Value: ofdgo.FormatOFD, Label: "OFD", Extension: "ofd", MIME: "application/ofd"}
@@ -15404,7 +17296,8 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 		if err := writer.Flush(); err != nil {
 			return nil, err
 		}
-		return successResult(map[string]any{"mime": "application/ofd", "label": "OFD"}), nil
+		encryptedOut := len(saveOpts.outputPassword) > 0 || (saveOpts.keepPassword && sourcePwdEncrypted())
+		return successResult(map[string]any{"mime": "application/ofd", "label": "OFD", "encrypted": encryptedOut}), nil
 	}
 	rendererOpts := []ofdgo.RendererOption{ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(sources...), ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends())}
 	var onProgress func(ofdgo.ConvertProgress) error
@@ -15445,10 +17338,11 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 	if err := writer.Flush(); err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{"mime": "application/ofd", "label": "OFD"}), nil
+	encryptedOut := len(saveOpts.outputPassword) > 0 || (saveOpts.keepPassword && sourcePwdEncrypted())
+	return successResult(map[string]any{"mime": "application/ofd", "label": "OFD", "encrypted": encryptedOut}), nil
 }
 
-// saveEditor 统一分块写出及进度取消，支持按保存选项临时沿用原密码或指定输出密码且不污染常驻编辑器策略
+// saveEditor 统一分块写出及进度取消，支持按保存选项临时沿用原密码、指定输出密码或显式清密且不污染常驻编辑器策略
 // 入参: editor 待写出文档, args 写出回调、进度回调及可选页面索引、保存选项、取消检查
 // 返回: any 保存结果, error 错误信息
 func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) (any, error) {
@@ -15459,12 +17353,17 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 	var options ofdgo.WriteOptions
 	var outPwd []byte
 	var keepPassword bool
+	var hasKeepPassword bool
 	ctx := e.operationContext()
-	if len(args) > 3 {
-		if err := e.compressionFromJS(args[3], &options.Compression); err != nil {
+	if len(args) > 3 && !isNilValue(args[3]) {
+		compArg := args[3]
+		if nested := args[3].Get("compression"); !isNilValue(nested) {
+			compArg = nested
+		}
+		if err := e.compressionFromJS(compArg, &options.Compression); err != nil {
 			return nil, err
 		}
-		outPwd, keepPassword, err = e.savePasswordFromJS(args[3])
+		outPwd, keepPassword, hasKeepPassword, err = e.savePasswordFromJS(args[3])
 		if err != nil {
 			return nil, err
 		}
@@ -15475,8 +17374,16 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 		defer operation.cancel()
 		ctx = operation
 	}
-	if len(outPwd) == 0 && keepPassword && !editor.Encryption().Encrypted && len(e.sourcePassword) > 0 {
-		outPwd = slices.Clone(e.sourcePassword)
+	sourceCertOnly := e.saveSnapshotSourceCert || (e.currentSession != nil && e.currentSession.sourceEncryptedCert && !e.editorEncryptionSet && !e.currentSession.editorEncryptionSet)
+	keepPwd := e.saveSnapshotKeepPwd
+	if len(keepPwd) == 0 {
+		keepPwd = e.effectiveKeepPassword()
+	}
+	if len(outPwd) == 0 && keepPassword && !editor.Encryption().Encrypted && len(keepPwd) == 0 && sourceCertOnly {
+		return nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when saving as OFD")
+	}
+	if len(outPwd) == 0 && keepPassword && !editor.Encryption().Encrypted && len(keepPwd) > 0 {
+		outPwd = slices.Clone(keepPwd)
 		defer clear(outPwd)
 	}
 	target := editor
@@ -15490,6 +17397,18 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 			target = snapshot
 		}
 		if encErr := target.SetEncryption(&ofdgo.EncryptionOptions{Password: outPwd}); encErr != nil {
+			return nil, encErr
+		}
+	} else if hasKeepPassword && !keepPassword && target.Encryption().Encrypted {
+		if target == e.currentEditor {
+			snapshot, snapErr := target.Snapshot(ctx)
+			if snapErr != nil {
+				return nil, snapErr
+			}
+			defer func() { _ = snapshot.Close() }()
+			target = snapshot
+		}
+		if encErr := target.SetEncryption(nil); encErr != nil {
 			return nil, encErr
 		}
 	}
@@ -15509,7 +17428,7 @@ func (e *businessEngine) saveEditor(editor *ofdgo.Editor, args []platformValue) 
 	if err := writer.Flush(); err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{"mime": "application/ofd", "label": "OFD"}), nil
+	return successResult(map[string]any{"mime": "application/ofd", "label": "OFD", "encrypted": target.Encryption().Encrypted}), nil
 }
 
 // compressionFromJS 读取压缩配置（支持对象或预设名称字符串）并交给库层校验
@@ -15634,6 +17553,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoVerifySignatureRevocation":  e.verifySignatureRevocation,
 		"ofdgoParseSignatureSeal":         e.parseSignatureSeal,
 		"ofdgoOFDEntrySignatureProtected": e.ofdEntrySignatureProtected,
+		"ofdgoInspectOfficeSource":        e.inspectOfficeSource,
 		"ofdgoRenderPage":                 e.renderPage,
 		"ofdgoPageInfos":                  e.pageInfos,
 		"ofdgoPageText":                   e.pageTextResult,

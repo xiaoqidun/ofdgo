@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/png"
 	"math"
 	"strconv"
 	"strings"
@@ -168,7 +167,7 @@ func GenerateVisualSeal(options VisualSealOptions) ([]byte, error) {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	if err := gfxgo.EncodePNGContext(context.Background(), &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: 5, TextChunks: ofdPNGTextChunks}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -367,7 +366,7 @@ func RemoveWhiteBackground(data []byte, threshold uint8) ([]byte, error) {
 		}
 	}
 	var buf bytes.Buffer
-	if err := gfxgo.EncodePNGContext(context.Background(), &buf, dst, gfxgo.PNGEncodeOptions{CompressionLevel: 5}); err != nil {
+	if err := gfxgo.EncodePNGContext(context.Background(), &buf, dst, gfxgo.PNGEncodeOptions{CompressionLevel: 5, TextChunks: ofdPNGTextChunks}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

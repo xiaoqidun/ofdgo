@@ -2106,7 +2106,7 @@ func (e *Editor) reorderPages(order []int) {
 // 返回: string 对象标识, error 标识耗尽错误
 func (e *Editor) nextID() (string, error) {
 	if e.maxID >= maxUnitID {
-		return "", fmt.Errorf("ofdgo: MaxUnitID exceeds uint32 range")
+		return "", fmt.Errorf("MaxUnitID exceeds uint32 range")
 	}
 	e.maxID++
 	return formatUnitID(e.maxID), nil

@@ -958,6 +958,29 @@ export function bindDropdownPointer(list, choose, onInteractEnd = null) {
 	};
 }
 
+const KNOWN_DOCUMENT_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
+
+export function stripDocumentExtensions(name) {
+	let base = String(name || "").trim();
+	if (!base) return "";
+	let stripped = false;
+	while (KNOWN_DOCUMENT_EXT_RE.test(base)) {
+		const next = base.replace(KNOWN_DOCUMENT_EXT_RE, "");
+		if (!next) break;
+		base = next;
+		stripped = true;
+	}
+	if (!stripped) {
+		const next = base.replace(/\.[a-zA-Z][a-zA-Z0-9_-]{0,9}$/, "");
+		if (next) base = next;
+	}
+	return base;
+}
+
+export function sanitizeFileName(name, fallback = "未命名") {
+	return String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").trim().replace(/[. ]+$/g, "").trim() || fallback;
+}
+
 export function randomID() {
 	if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
 	const bytes = new Uint8Array(16);

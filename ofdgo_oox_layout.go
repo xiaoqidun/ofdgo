@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/gfxgo/svg"
+	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/ooxgo"
 )
@@ -58,8 +60,11 @@ const (
 	ooxAtomCard
 	ooxAtomShape
 	ooxAtomMath
+	ooxAtomChart
 
-	ooxStreamPageThreshold = 24
+	ooxStreamPageThreshold    = 24
+	ooxMaxChartCandidatePaths = 4096
+	ooxMaxChartPairSteps      = 250000
 )
 
 // ooxPageKind 描述单页文档的结构角色以指导智能分页与分节策略
@@ -101,6 +106,22 @@ type ooxLayoutAtom struct {
 	card   *ooxLayoutCard
 	shape  *ooxExtractedPath
 	math   *ooxExtractedMath
+	chart  *ooxExtractedChart
+}
+
+// ooxExtractedChart 保存从页面矢量簇识别出的原生可编辑结构化图表及外接包围盒
+type ooxExtractedChart struct {
+	bounds gfxgo.Rect
+	chart  *ooxgo.Chart
+	order  int
+}
+
+// ooxExtractedFootnote 保存从页底分隔线下方识别出的单条真实脚注编号与正文
+type ooxExtractedFootnote struct {
+	mark   string
+	number int
+	text   string
+	bounds gfxgo.Rect
 }
 
 // ooxExtractedComment 保存从OFD或PDF页面提取的文本或高亮批注元数据与位置
@@ -154,14 +175,36 @@ type ooxDocxListManager struct {
 	hasIndent    bool
 }
 
+// ooxDocxReservedPageTarget 记录流式目录条目预约的书签名与其原始一基印刷页码
+type ooxDocxReservedPageTarget struct {
+	name        string
+	printedPage int
+}
+
 // ooxDocxBookmarkIndex 维护DOCX导出期间大纲标题、书签与可跳转TOC锚点的双向映射
 type ooxDocxBookmarkIndex struct {
-	usedNames   map[string]bool
-	byHeading   map[string]string
-	byPage      map[int]string
-	pageTargets map[int][]ooxDocxBookmarkTarget
-	boundNames  map[string]bool
-	nextSeq     int
+	usedNames           map[string]bool
+	byHeading           map[string]string
+	byHeadingOrder      []string
+	byPage              map[int]string
+	pageTargets         map[int][]ooxDocxBookmarkTarget
+	boundNames          map[string]bool
+	fallbackBound       map[string]bool
+	boundHeadingByKey   map[string]string
+	boundHeadingOrder   []string
+	boundHeadingByPage  map[int]string
+	reservedHeadings    map[string]string
+	reservedOrder       []string
+	reservedPageTargets map[int][]string
+	reservedPending     []ooxDocxReservedPageTarget
+	reservedPrintedPage map[string]int
+	tocPages            map[int]bool
+	minBodyPage         int
+	decimalStartPage    int
+	printedRelative     bool
+	hasCalibratedOffset bool
+	calibratedOffset    int
+	nextSeq             int
 }
 
 // ooxLayoutRegion 表示递归XY-Cut切分出的层次化页面版面区域树节点
@@ -218,7 +261,12 @@ type ooxXLSXStreamSession struct {
 	activeHeaderRow   int
 	activeHeaderCount int
 	activeMaxCols     int
+	activeTableStart  int
+	activeTableEnd    int
+	activeTableCols   int
 	writtenSheets     int
+	usedSheetNames    map[string]bool
+	pageOutlineTitle  map[int]string
 }
 
 // ooxDocxSink 抽象DOCX内存构建与WordStreamWriter流式写出统一接收目标
@@ -226,11 +274,14 @@ type ooxDocxSink interface {
 	SetInitialSection(sec ooxgo.WordSection) error
 	AddSection(sec ooxgo.WordSection) error
 	SetCurrentSectionColumns(cols *ooxgo.WordColumns) error
+	ApplyDocumentStyles(defaults *ooxgo.WordDocDefaults, styles []ooxgo.WordStyleDef) error
+	EnableUpdateFieldsOnOpen()
 	EmitBlock(blk ooxgo.WordBlock) error
 	LastBlock() *ooxgo.WordBlock
 	ReplaceLastBlock(blk ooxgo.WordBlock)
 	RegisterList(def ooxgo.WordListDef) (int, error)
 	AddComment(author, text string, target *ooxgo.WordParagraph) int
+	AddFootnote(text string, target *ooxgo.WordParagraph) (int, error)
 	BindBookmark(name string, target *ooxgo.WordParagraph)
 	Flush() error
 }
@@ -1002,12 +1053,12 @@ func ooxUnionAtomBounds(atoms []ooxLayoutAtom) gfxgo.Rect {
 	return u
 }
 
-// ooxRegionHasNonTextAtom 判断版面原子集合中是否包含图片、卡片或表格
+// ooxRegionHasNonTextAtom 判断版面原子集合中是否包含图片、卡片、表格或图表
 // 入参: atoms 版面原子切片
 // 返回: bool 是否含非文本块
 func ooxRegionHasNonTextAtom(atoms []ooxLayoutAtom) bool {
 	for _, a := range atoms {
-		if a.kind == ooxAtomImage || a.kind == ooxAtomCard || a.kind == ooxAtomTable {
+		if a.kind == ooxAtomImage || a.kind == ooxAtomCard || a.kind == ooxAtomTable || a.kind == ooxAtomChart {
 			return true
 		}
 	}
@@ -1086,7 +1137,7 @@ func ooxBuildXYCutLayout(atoms []ooxLayoutAtom, regionBox gfxgo.Rect, bodySize f
 		}
 		ivs := make([]iv, len(atoms))
 		for i, a := range atoms {
-			bm := a.kind == ooxAtomCard || a.kind == ooxAtomTable || (a.kind == ooxAtomImage && a.bounds.Width() >= 28.0 && a.bounds.Height() >= 24.0)
+			bm := a.kind == ooxAtomCard || a.kind == ooxAtomTable || a.kind == ooxAtomChart || (a.kind == ooxAtomImage && a.bounds.Width() >= 28.0 && a.bounds.Height() >= 24.0)
 			ivs[i] = iv{minX: a.bounds.Min.X, maxX: a.bounds.Max.X, idx: i, blockMedia: bm}
 		}
 		slices.SortFunc(ivs, func(a, b iv) int {
@@ -1569,7 +1620,51 @@ func ooxRecordUsedFontFamilies(ep *ooxExtractedPage, usedFams map[string]bool) {
 	}
 }
 
-// ooxCollectOFDEmbeddedFontsByFamilies 按累计字族名集合从OFD阅读器提取匹配的TTF/OTF字体原始字节
+// ooxExtractSingleFaceSFNT 将原始TTF/OTF或TTC字体合集按家族名与粗斜体匹配提取为独立单字面SFNT字节
+// 入参: fontBytes 原始字体字节, names 候选家族名列表, bold 是否粗体, italic 是否斜体
+// 返回: []byte 完整单字面SFNT字节, bool 是否合法可嵌入
+func ooxExtractSingleFaceSFNT(fontBytes []byte, names []string, bold, italic bool) ([]byte, bool) {
+	if len(fontBytes) < 12 {
+		return nil, false
+	}
+	tag := string(fontBytes[:4])
+	if tag == "\x00\x01\x00\x00" || tag == "OTTO" || tag == "true" {
+		return fontBytes, true
+	}
+	if tag != "ttcf" {
+		return nil, false
+	}
+	candNames := make([]string, 0, len(names)*2)
+	seenName := make(map[string]bool, len(names)*2)
+	addName := func(s string) {
+		tr := strings.TrimSpace(s)
+		if tr == "" || seenName[tr] {
+			return
+		}
+		seenName[tr] = true
+		candNames = append(candNames, tr)
+	}
+	for _, n := range names {
+		addName(n)
+		norm, _, _ := ooxNormalizeFontFamily(n)
+		addName(norm)
+	}
+	faceIdx := basefont.CollectionIndex(fontBytes, candNames, bold, italic)
+	single, err := basefont.ExtractCollectionFont(fontBytes, faceIdx)
+	if (err != nil || len(single) < 12) && faceIdx != 0 {
+		single, err = basefont.ExtractCollectionFont(fontBytes, 0)
+	}
+	if err != nil || len(single) < 12 {
+		return nil, false
+	}
+	sTag := string(single[:4])
+	if sTag != "\x00\x01\x00\x00" && sTag != "OTTO" && sTag != "true" {
+		return nil, false
+	}
+	return single, true
+}
+
+// ooxCollectOFDEmbeddedFontsByFamilies 按累计字族名集合从OFD阅读器提取匹配的TTF/OTF/TTC单字面字体原始字节
 // 入参: ctx 取消Context, r 渲染器, usedFams 累计字族名集合
 // 返回: []ooxExportEmbeddedFont 去重后的嵌入字体列表
 func ooxCollectOFDEmbeddedFontsByFamilies(ctx context.Context, r *Renderer, usedFams map[string]bool) []ooxExportEmbeddedFont {
@@ -1599,11 +1694,11 @@ func ooxCollectOFDEmbeddedFontsByFamilies(ctx context.Context, r *Renderer, used
 		if err != nil || len(fontBytes) < 12 {
 			continue
 		}
-		tag := string(fontBytes[:4])
-		if tag != "\x00\x01\x00\x00" && tag != "OTTO" && tag != "true" {
+		singleBytes, ok := ooxExtractSingleFaceSFNT(fontBytes, []string{rawFam, fd.FontName, fam}, fd.Bold, fd.Italic)
+		if !ok {
 			continue
 		}
-		sum := sha256.Sum256(fontBytes)
+		sum := sha256.Sum256(singleBytes)
 		if seen[sum] {
 			continue
 		}
@@ -1616,7 +1711,7 @@ func ooxCollectOFDEmbeddedFontsByFamilies(ctx context.Context, r *Renderer, used
 		} else if fd.Italic {
 			style = "italic"
 		}
-		out = append(out, ooxExportEmbeddedFont{family: fam, style: style, data: fontBytes})
+		out = append(out, ooxExportEmbeddedFont{family: fam, style: style, data: singleBytes})
 	}
 	return out
 }
@@ -1665,7 +1760,7 @@ func ooxBuildPPTXSharedLayout(pres *ooxgo.Presentation) {
 				_, _ = h.Write([]byte{0})
 				return
 			}
-			_, _ = h.Write([]byte{1, byte(p.Kind), p.Spread})
+			_, _ = h.Write([]byte{1, byte(p.Kind), byte(p.Spread)})
 			writeColor(p.Color)
 			writeColor(p.BgColor)
 			writeF(p.Start.X)
@@ -1938,7 +2033,7 @@ func ooxExcelColName(col int) string {
 	return string(buf[i:])
 }
 
-// ooxApplySheetFreezeAndFilter 为带表头的数据工作表自动设置冻结首行表头与自动筛选器
+// ooxApplySheetFreezeAndFilter 为带表头的数据工作表自动设置冻结首行表头并随续表扩展更新自动筛选器范围
 // 入参: sh 目标工作表, headerRow 表头起始零基行号, headerCount 表头行数, lastRow 数据末行零基行号, nCols 列数
 func ooxApplySheetFreezeAndFilter(sh *ooxgo.Sheet, headerRow, headerCount, lastRow, nCols int) {
 	if sh == nil || headerRow < 0 || nCols < 2 || lastRow <= headerRow+max(headerCount, 1) {
@@ -1953,10 +2048,12 @@ func ooxApplySheetFreezeAndFilter(sh *ooxgo.Sheet, headerRow, headerCount, lastR
 			State:       "frozen",
 		}
 	}
+	filterStart := headerRow + max(headerCount, 1)
+	ref := fmt.Sprintf("A%d:%s%d", filterStart, ooxExcelColName(nCols-1), lastRow+1)
 	if sh.AutoFilter == nil {
-		filterStart := headerRow + max(headerCount, 1)
-		ref := fmt.Sprintf("A%d:%s%d", filterStart, ooxExcelColName(nCols-1), lastRow+1)
 		sh.AutoFilter = &ooxgo.SheetAutoFilter{Ref: ref}
+	} else {
+		sh.AutoFilter.Ref = ref
 	}
 }
 
@@ -2374,23 +2471,6 @@ func ooxContainsMathSignal(s string) bool {
 	return false
 }
 
-// ooxWrapMathAtom 当数学子表达式含二元运算符且未包裹括号时添加圆括号以保持OMML结构准确
-// 入参: s 子表达式文本
-// 返回: string 规范化子表达式
-func ooxWrapMathAtom(s string) string {
-	tr := strings.TrimSpace(s)
-	if tr == "" {
-		return ""
-	}
-	if strings.HasPrefix(tr, "(") && strings.HasSuffix(tr, ")") {
-		return tr
-	}
-	if strings.ContainsAny(tr, "+-*/= ") {
-		return "(" + tr + ")"
-	}
-	return tr
-}
-
 // ooxComposeLinearMathExpr 将同一公式行内带上下标偏移的文本片段重组为标准线性数学表达式
 // 入参: items 按X坐标有序排列的同公式行文本片段
 // 返回: string 线性数学表达式, bool 是否包含有效上下标结构
@@ -2579,36 +2659,269 @@ func ooxIsMathWordValid(s string) bool {
 	return flushWord()
 }
 
-// ooxDetectMathFormulas 从页面正文与矢量路径中保守识别确定性高的分数、根号与上下标短数学公式集群
+// ooxIsMathFontName 判断原始PDF或OFD字体名称是否属于典型数学专用字体家族
+// 入参: raw 原始字体名称
+// 返回: bool 是否具备数学字体语义特征
+func ooxIsMathFontName(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if plus := strings.IndexByte(s, '+'); plus > 0 && plus <= 8 {
+		allUpper := true
+		for i := 0; i < plus; i++ {
+			if s[i] < 'A' || s[i] > 'Z' {
+				allUpper = false
+				break
+			}
+		}
+		if allUpper {
+			s = s[plus+1:]
+		}
+	}
+	up := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(s, "-", " "), "_", " "))
+	for _, pref := range []string{"CMMI", "CMSY", "CMEX", "MSAM", "MSBM", "EUFM", "EUSM", "LMMATH", "MT EXTRA", "MTEXTRA", "MATHTYPE", "STIX", "CAMBRIA MATH", "CAMBRIAMATH", "LATIN MODERN MATH", "XITS MATH", "ASANA MATH", "LIBERTINUS MATH", "DEJAVU MATH", "NOTO SANS MATH", "FIRA MATH", "TEX GYRE", "EUCLID MATH", "EUCLID SYMBOL", "SYMBOL"} {
+		if strings.HasPrefix(up, pref) || strings.Contains(up, pref) {
+			return true
+		}
+	}
+	return strings.Contains(up, " MATH") || strings.HasSuffix(up, "MATH")
+}
+
+// ooxEscapeOMMLText 按XML规则转义OMML文本节点内容
+// 入参: s 原始文本
+// 返回: string XML转义后文本
+func ooxEscapeOMMLText(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+// ooxWrapOMMLRun 将纯文本包装为标准OMML文本运行节点
+// 入参: s 文本内容
+// 返回: string OMML运行XML片段
+func ooxWrapOMMLRun(s string) string {
+	tr := strings.TrimSpace(s)
+	if tr == "" {
+		return ""
+	}
+	return `<m:r><m:t>` + ooxEscapeOMMLText(tr) + `</m:t></m:r>`
+}
+
+// ooxStripOMMLWrapper 剥离oMath外层标签返回可嵌套子表达式XML
+// 入参: raw 完整oMath XML字节
+// 返回: string 内部OMML元素XML片段
+func ooxStripOMMLWrapper(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	start := strings.IndexByte(s, '>')
+	end := strings.LastIndex(s, "</m:oMath>")
+	if start >= 0 && end > start {
+		return strings.TrimSpace(s[start+1 : end])
+	}
+	return ""
+}
+
+// ooxExprToOMMLInner 将线性或LaTeX数学表达式转为可嵌套的OMML内部XML片段
+// 入参: expr 数学表达式
+// 返回: string 可嵌套OMML内部XML片段
+func ooxExprToOMMLInner(expr string) string {
+	tr := strings.TrimSpace(expr)
+	if tr == "" {
+		return ""
+	}
+	if strings.ContainsRune(tr, '√') {
+		tr = ooxRewriteRadicalExpr(tr)
+	}
+	if mf := ooxgo.NewMathFormulaFromText(tr); mf != nil {
+		if raw, err := mf.MarshalXMLBytes(); err == nil && len(raw) > 0 {
+			if inner := ooxStripOMMLWrapper(raw); inner != "" {
+				return inner
+			}
+		}
+	}
+	return ooxWrapOMMLRun(tr)
+}
+
+// ooxBuildValidatedOMML 依据内部OMML元素XML构造经ParseOMML校验的ooxExtractedMath
+// 入参: innerXML 内部OMML元素XML, bounds 公式包围盒pt, display 是否块级显示, order 图元顺序
+// 返回: ooxExtractedMath 已校验公式对象, bool 是否有效
+func ooxBuildValidatedOMML(innerXML string, bounds gfxgo.Rect, display bool, order int) (ooxExtractedMath, bool) {
+	inner := strings.TrimSpace(innerXML)
+	if inner == "" {
+		return ooxExtractedMath{}, false
+	}
+	full := []byte(`<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">` + inner + `</m:oMath>`)
+	mf, err := ooxgo.ParseOMML(full)
+	if err != nil || mf == nil {
+		return ooxExtractedMath{}, false
+	}
+	raw, err := mf.MarshalXMLBytes()
+	if err != nil || len(raw) == 0 {
+		return ooxExtractedMath{}, false
+	}
+	return ooxExtractedMath{
+		bounds:  bounds,
+		expr:    mf.PlainText(),
+		formula: mf,
+		rawXML:  raw,
+		display: display,
+		order:   order,
+	}, true
+}
+
+// ooxIsLargeMathDelimiterPath 检测窄高矢量路径是否为矩阵或分段函数定界括号并返回括号字符
+// 入参: sp 候选矢量路径
+// 返回: string 定界符字符("{"/"["/"]"/"("/")"), bool 是否为大型定界括号
+func ooxIsLargeMathDelimiterPath(sp ooxExtractedPath) (string, bool) {
+	bw, bh := sp.bounds.Width(), sp.bounds.Height()
+	if bh < 22.0 || bh > 220.0 || bw < 2.0 || bw > 22.0 || bh < bw*1.8 || sp.path.Empty() {
+		return "", false
+	}
+	var pts []gfxgo.Point
+	hasCurve := false
+	for seg := range sp.path.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove, gfxgo.VerbLine:
+			pts = append(pts, seg.P0)
+		case gfxgo.VerbQuad:
+			hasCurve = true
+			pts = append(pts, seg.P1)
+		case gfxgo.VerbCubic:
+			hasCurve = true
+			pts = append(pts, seg.P2)
+		}
+	}
+	if len(pts) < 4 {
+		return "", false
+	}
+	midY := sp.bounds.Center().Y
+	topMinX, topMaxX := math.Inf(1), math.Inf(-1)
+	midMinX, midMaxX := math.Inf(1), math.Inf(-1)
+	botMinX, botMaxX := math.Inf(1), math.Inf(-1)
+	for _, pt := range pts {
+		if pt.Y <= sp.bounds.Min.Y+bh*0.20 {
+			topMinX = min(topMinX, pt.X)
+			topMaxX = max(topMaxX, pt.X)
+		} else if math.Abs(pt.Y-midY) <= bh*0.22 {
+			midMinX = min(midMinX, pt.X)
+			midMaxX = max(midMaxX, pt.X)
+		} else if pt.Y >= sp.bounds.Max.Y-bh*0.20 {
+			botMinX = min(botMinX, pt.X)
+			botMaxX = max(botMaxX, pt.X)
+		}
+	}
+	if !finite(topMinX) || !finite(botMinX) {
+		return "", false
+	}
+	if hasCurve && finite(midMinX) {
+		if midMinX <= sp.bounds.Min.X+bw*0.25 && topMaxX >= sp.bounds.Max.X-bw*0.30 && botMaxX >= sp.bounds.Max.X-bw*0.30 {
+			return "{", true
+		}
+		if midMaxX >= sp.bounds.Max.X-bw*0.25 && topMinX <= sp.bounds.Min.X+bw*0.30 && botMinX <= sp.bounds.Min.X+bw*0.30 {
+			return "}", true
+		}
+	}
+	if !hasCurve && len(pts) <= 6 {
+		leftSpine := 0
+		rightSpine := 0
+		for _, pt := range pts {
+			if pt.X <= sp.bounds.Min.X+bw*0.25 {
+				leftSpine++
+			}
+			if pt.X >= sp.bounds.Max.X-bw*0.25 {
+				rightSpine++
+			}
+		}
+		if leftSpine >= 2 && topMaxX >= sp.bounds.Max.X-bw*0.25 && botMaxX >= sp.bounds.Max.X-bw*0.25 {
+			return "[", true
+		}
+		if rightSpine >= 2 && topMinX <= sp.bounds.Min.X+bw*0.25 && botMinX <= sp.bounds.Min.X+bw*0.25 {
+			return "]", true
+		}
+	}
+	return "", false
+}
+
+// ooxDetectMathFormulas 从页面正文与矢量路径识别块级与行内OMML公式（支持嵌套分式与根号、大型算子上下限、矩阵、大括号分段函数及数学字体提示）
 // 入参: bodyTexts 页面正文文本, shapes 页面候选矢量路径, contentW 页面版心宽度pt
 // 返回: []ooxExtractedMath 识别出的原生公式列表, map[int]bool 被公式吸收的文本order集, map[int]bool 被公式吸收的路径下标集
 func ooxDetectMathFormulas(bodyTexts []ooxExtractedText, shapes []ooxExtractedPath, contentW float64) ([]ooxExtractedMath, map[int]bool, map[int]bool) {
+	return ooxDetectMathFormulasWithValidator(bodyTexts, shapes, contentW, ooxBuildValidatedOMML)
+}
+
+// ooxDetectMathFormulasWithValidator 使用可注入的OMML校验器识别页面公式并确保校验失败时零副作用回滚占用集
+// 入参: bodyTexts 页面正文文本, shapes 页面候选矢量路径, contentW 页面版心宽度pt, validateOMML OMML构建校验函数
+// 返回: []ooxExtractedMath 识别出的原生公式列表, map[int]bool 被公式吸收的文本order集, map[int]bool 被公式吸收的路径下标集
+func ooxDetectMathFormulasWithValidator(bodyTexts []ooxExtractedText, shapes []ooxExtractedPath, contentW float64, validateOMML func(string, gfxgo.Rect, bool, int) (ooxExtractedMath, bool)) ([]ooxExtractedMath, map[int]bool, map[int]bool) {
+	if validateOMML == nil {
+		validateOMML = ooxBuildValidatedOMML
+	}
 	if len(bodyTexts) == 0 {
 		return nil, nil, nil
 	}
 	usedText := make(map[int]bool)
 	usedShape := make(map[int]bool)
+	candText := make(map[int]bool)
+	candShape := make(map[int]bool)
 	var formulas []ooxExtractedMath
-	maxFracW := max(min(contentW*0.48, 220.0), 80.0)
+	maxFracW := max(min(contentW*0.52, 240.0), 80.0)
+	isDelimShape := make([]bool, len(shapes))
+	delimShapeChr := make([]string, len(shapes))
+	isRadShape := make([]bool, len(shapes))
+	radShapeRect := make([]gfxgo.Rect, len(shapes))
+	isHorizRuleShape := make([]bool, len(shapes))
+	var boxRects []gfxgo.Rect
+	type diagEntry struct {
+		idx    int
+		bounds gfxgo.Rect
+	}
+	var diagShapes []diagEntry
+	for si, sp := range shapes {
+		if chr, ok := ooxIsLargeMathDelimiterPath(sp); ok {
+			isDelimShape[si] = true
+			delimShapeChr[si] = chr
+		}
+		if rRect, ok := ooxIsRadicalBarPath(sp); ok {
+			isRadShape[si] = true
+			radShapeRect[si] = rRect
+		}
+		if ooxIsHorizontalRule(sp, 6.0) {
+			isHorizRuleShape[si] = true
+		}
+		if !isHorizRuleShape[si] && !isRadShape[si] && !isDelimShape[si] {
+			diagShapes = append(diagShapes, diagEntry{idx: si, bounds: sp.bounds})
+		}
+		if !sp.isLine && sp.bounds.Width() >= 12.0 && sp.bounds.Height() >= 10.0 && (sp.stroke != nil || sp.fill != nil) && !isDelimShape[si] && !isRadShape[si] {
+			boxRects = append(boxRects, gfxgo.Rect{Min: gfxgo.Pt(sp.bounds.Min.X-2.0, sp.bounds.Min.Y-2.0), Max: gfxgo.Pt(sp.bounds.Max.X+2.0, sp.bounds.Max.Y+2.0)})
+		}
+	}
+	slices.SortFunc(boxRects, func(a, b gfxgo.Rect) int { return cmp.Compare(a.Min.X, b.Min.X) })
+	slices.SortFunc(diagShapes, func(a, b diagEntry) int { return cmp.Compare(a.bounds.Min.X, b.bounds.Min.X) })
 	textInsideBox := func(b gfxgo.Rect) bool {
-		for _, sp := range shapes {
-			if sp.isLine || sp.bounds.Width() < 12.0 || sp.bounds.Height() < 10.0 {
-				continue
+		if len(boxRects) == 0 {
+			return false
+		}
+		cx, cy := b.Center().X, b.Center().Y
+		for _, exp := range boxRects {
+			if exp.Min.X > cx {
+				break
 			}
-			if sp.stroke == nil && sp.fill == nil {
-				continue
-			}
-			exp := gfxgo.Rect{Min: gfxgo.Pt(sp.bounds.Min.X-2.0, sp.bounds.Min.Y-2.0), Max: gfxgo.Pt(sp.bounds.Max.X+2.0, sp.bounds.Max.Y+2.0)}
-			if ooxBoxCenterInRect(b, exp) {
+			if cx <= exp.Max.X && cy >= exp.Min.Y && cy <= exp.Max.Y {
 				return true
 			}
 		}
 		return false
 	}
 	barConnectedToDiagram := func(idx int, bar gfxgo.Rect) bool {
-		exp := gfxgo.Rect{Min: gfxgo.Pt(bar.Min.X-4.0, bar.Min.Y-4.0), Max: gfxgo.Pt(bar.Max.X+4.0, bar.Max.Y+4.0)}
-		for j, other := range shapes {
-			if j == idx {
+		if len(diagShapes) == 0 {
+			return false
+		}
+		exp := gfxgo.Rect{Min: gfxgo.Pt(bar.Min.X-3.0, bar.Min.Y-3.0), Max: gfxgo.Pt(bar.Max.X+3.0, bar.Max.Y+3.0)}
+		for _, other := range diagShapes {
+			if other.bounds.Min.X > exp.Max.X {
+				break
+			}
+			if other.idx == idx || other.bounds.Max.X < exp.Min.X || other.bounds.Max.Y < exp.Min.Y || other.bounds.Min.Y > exp.Max.Y {
 				continue
 			}
 			if !exp.Intersect(other.bounds).Empty() {
@@ -2617,203 +2930,896 @@ func ooxDetectMathFormulas(bodyTexts []ooxExtractedText, shapes []ooxExtractedPa
 		}
 		return false
 	}
+	type mathUnit struct {
+		bounds   gfxgo.Rect
+		innerXML string
+		order    int
+		textOrds []int
+		shapes   []int
+		absorbed bool
+		isBlock  bool
+	}
+	var units []*mathUnit
+	type structCand struct {
+		isFrac   bool
+		shapeIdx int
+		area     float64
+		rect     gfxgo.Rect
+	}
+	var structCands []structCand
 	for si, sp := range shapes {
-		if usedShape[si] {
+		if isHorizRuleShape[si] && sp.bounds.Width() >= 8.0 && sp.bounds.Width() <= maxFracW && sp.bounds.Height() <= 3.5 && !barConnectedToDiagram(si, sp.bounds) {
+			structCands = append(structCands, structCand{
+				isFrac:   true,
+				shapeIdx: si,
+				area:     sp.bounds.Width() * max(sp.bounds.Height(), 1.0),
+				rect:     sp.bounds,
+			})
 			continue
 		}
-		if !ooxIsHorizontalRule(sp, 8.0) {
+		if isRadShape[si] {
+			radRect := radShapeRect[si]
+			structCands = append(structCands, structCand{
+				isFrac:   false,
+				shapeIdx: si,
+				area:     radRect.Width() * radRect.Height(),
+				rect:     radRect,
+			})
+		}
+	}
+	slices.SortFunc(structCands, func(a, b structCand) int {
+		if a.area != b.area {
+			return cmp.Compare(a.area, b.area)
+		}
+		return cmp.Compare(a.shapeIdx, b.shapeIdx)
+	})
+	composeMixInner := func(texts []ooxExtractedText, subUnits []*mathUnit) string {
+		if len(subUnits) == 0 {
+			expr, _ := ooxComposeLinearMathExpr(texts)
+			return ooxExprToOMMLInner(expr)
+		}
+		type piece struct {
+			minX     float64
+			innerXML string
+			text     *ooxExtractedText
+		}
+		pieces := make([]piece, 0, len(texts)+len(subUnits))
+		for i := range texts {
+			cp := texts[i]
+			pieces = append(pieces, piece{minX: cp.bounds.Min.X, text: &cp})
+		}
+		for _, u := range subUnits {
+			pieces = append(pieces, piece{minX: u.bounds.Min.X, innerXML: u.innerXML})
+		}
+		slices.SortFunc(pieces, func(a, b piece) int { return cmp.Compare(a.minX, b.minX) })
+		var sb strings.Builder
+		var runTexts []ooxExtractedText
+		flushTexts := func() {
+			if len(runTexts) > 0 {
+				expr, _ := ooxComposeLinearMathExpr(runTexts)
+				sb.WriteString(ooxExprToOMMLInner(expr))
+				runTexts = runTexts[:0]
+			}
+		}
+		for _, pc := range pieces {
+			if pc.text != nil {
+				runTexts = append(runTexts, *pc.text)
+			} else {
+				flushTexts()
+				sb.WriteString(pc.innerXML)
+			}
+		}
+		flushTexts()
+		return sb.String()
+	}
+	for _, sc := range structCands {
+		si := sc.shapeIdx
+		if candShape[si] {
 			continue
 		}
-		bw := sp.bounds.Width()
-		if bw < 8.0 || bw > maxFracW || sp.bounds.Height() > 3.5 {
+		sp := shapes[si]
+		if sc.isFrac {
+			bw := sp.bounds.Width()
+			barY := sp.bounds.Center().Y
+			var numTexts, denTexts []ooxExtractedText
+			var numUnits, denUnits []*mathUnit
+			for _, u := range units {
+				if u.absorbed {
+					continue
+				}
+				hOv := min(u.bounds.Max.X, sp.bounds.Max.X+4.0) - max(u.bounds.Min.X, sp.bounds.Min.X-4.0)
+				if hOv < min(u.bounds.Width(), bw)*0.40 {
+					continue
+				}
+				if u.bounds.Max.Y <= barY+3.0 && barY-u.bounds.Max.Y <= 26.0 {
+					numUnits = append(numUnits, u)
+				} else if u.bounds.Min.Y >= barY-3.0 && u.bounds.Min.Y-barY <= 26.0 {
+					denUnits = append(denUnits, u)
+				}
+			}
+			for _, tx := range bodyTexts {
+				if tx.bounds.Height() > 26.0 || tx.bounds.Max.X < sp.bounds.Min.X-3.0 || tx.bounds.Min.X > sp.bounds.Max.X+3.0 {
+					continue
+				}
+				isAbove := tx.bounds.Max.Y <= barY+2.5 && barY-tx.bounds.Max.Y <= 20.0
+				isBelow := !isAbove && tx.bounds.Min.Y >= barY-2.5 && tx.bounds.Min.Y-barY <= 20.0
+				if !isAbove && !isBelow {
+					continue
+				}
+				hOv := min(tx.bounds.Max.X, sp.bounds.Max.X+3.0) - max(tx.bounds.Min.X, sp.bounds.Min.X-3.0)
+				if hOv < min(tx.bounds.Width(), bw)*0.40 {
+					continue
+				}
+				if candText[tx.order] || math.Abs(tx.rotation) > 2.0 || !ooxIsMathTokenText(tx.text) || textInsideBox(tx.bounds) {
+					continue
+				}
+				if isAbove {
+					numTexts = append(numTexts, tx)
+				} else {
+					denTexts = append(denTexts, tx)
+				}
+			}
+			if (len(numTexts) == 0 && len(numUnits) == 0) || (len(denTexts) == 0 && len(denUnits) == 0) {
+				continue
+			}
+			if len(numTexts) > 0 {
+				numExpr, _ := ooxComposeLinearMathExpr(numTexts)
+				if !ooxIsMathTokenText(numExpr) || !ooxIsMathWordValid(numExpr) {
+					continue
+				}
+			}
+			if len(denTexts) > 0 {
+				denExpr, _ := ooxComposeLinearMathExpr(denTexts)
+				if !ooxIsMathTokenText(denExpr) || !ooxIsMathWordValid(denExpr) {
+					continue
+				}
+			}
+			var numBox, denBox gfxgo.Rect
+			hasNum, hasDen := false, false
+			for _, it := range numTexts {
+				if !hasNum {
+					numBox, hasNum = it.bounds, true
+				} else {
+					numBox = numBox.Union(it.bounds)
+				}
+			}
+			for _, u := range numUnits {
+				if !hasNum {
+					numBox, hasNum = u.bounds, true
+				} else {
+					numBox = numBox.Union(u.bounds)
+				}
+			}
+			for _, it := range denTexts {
+				if !hasDen {
+					denBox, hasDen = it.bounds, true
+				} else {
+					denBox = denBox.Union(it.bounds)
+				}
+			}
+			for _, u := range denUnits {
+				if !hasDen {
+					denBox, hasDen = u.bounds, true
+				} else {
+					denBox = denBox.Union(u.bounds)
+				}
+			}
+			if bw > max(numBox.Width(), denBox.Width())*2.6+24.0 {
+				continue
+			}
+			numInner := composeMixInner(numTexts, numUnits)
+			denInner := composeMixInner(denTexts, denUnits)
+			if numInner == "" || denInner == "" {
+				continue
+			}
+			fb := sp.bounds.Union(numBox).Union(denBox)
+			minOrd := sp.order
+			var ords []int
+			shIdxs := []int{si}
+			for _, it := range numTexts {
+				candText[it.order] = true
+				ords = append(ords, it.order)
+				minOrd = min(minOrd, it.order)
+			}
+			for _, it := range denTexts {
+				candText[it.order] = true
+				ords = append(ords, it.order)
+				minOrd = min(minOrd, it.order)
+			}
+			for _, u := range numUnits {
+				u.absorbed = true
+				ords = append(ords, u.textOrds...)
+				shIdxs = append(shIdxs, u.shapes...)
+				minOrd = min(minOrd, u.order)
+			}
+			for _, u := range denUnits {
+				u.absorbed = true
+				ords = append(ords, u.textOrds...)
+				shIdxs = append(shIdxs, u.shapes...)
+				minOrd = min(minOrd, u.order)
+			}
+			candShape[si] = true
+			units = append(units, &mathUnit{
+				bounds:   fb,
+				innerXML: `<m:f><m:num>` + numInner + `</m:num><m:den>` + denInner + `</m:den></m:f>`,
+				order:    minOrd,
+				textOrds: ords,
+				shapes:   shIdxs,
+			})
+		} else {
+			radRect := sc.rect
+			var innerTexts []ooxExtractedText
+			var innerUnits []*mathUnit
+			for _, u := range units {
+				if u.absorbed {
+					continue
+				}
+				if ooxBoxCenterInRect(u.bounds, radRect) {
+					innerUnits = append(innerUnits, u)
+				}
+			}
+			var degText *ooxExtractedText
+			for i := range bodyTexts {
+				tx := bodyTexts[i]
+				if candText[tx.order] || math.Abs(tx.rotation) > 2.0 || !ooxIsMathTokenText(tx.text) {
+					continue
+				}
+				if ooxBoxCenterInRect(tx.bounds, radRect) {
+					innerTexts = append(innerTexts, tx)
+					continue
+				}
+				tr := strings.TrimSpace(tx.text)
+				if degText == nil && utf8.RuneCountInString(tr) <= 3 && tx.bounds.Max.X <= sp.bounds.Min.X+sp.bounds.Width()*0.38 && tx.bounds.Min.X >= sp.bounds.Min.X-12.0 && tx.bounds.Min.Y >= sp.bounds.Min.Y-8.0 && tx.bounds.Max.Y <= sp.bounds.Center().Y+2.0 {
+					cp := tx
+					degText = &cp
+				}
+			}
+			if len(innerTexts) == 0 && len(innerUnits) == 0 {
+				continue
+			}
+			if len(innerTexts) > 0 {
+				radExpr, _ := ooxComposeLinearMathExpr(innerTexts)
+				if !ooxIsMathTokenText(radExpr) || !ooxIsMathWordValid(radExpr) {
+					continue
+				}
+			}
+			bodyInner := composeMixInner(innerTexts, innerUnits)
+			if bodyInner == "" {
+				continue
+			}
+			rb := sp.bounds
+			minOrd := sp.order
+			var ords []int
+			shIdxs := []int{si}
+			for _, it := range innerTexts {
+				candText[it.order] = true
+				ords = append(ords, it.order)
+				rb = rb.Union(it.bounds)
+				minOrd = min(minOrd, it.order)
+			}
+			for _, u := range innerUnits {
+				u.absorbed = true
+				ords = append(ords, u.textOrds...)
+				shIdxs = append(shIdxs, u.shapes...)
+				rb = rb.Union(u.bounds)
+				minOrd = min(minOrd, u.order)
+			}
+			radXML := `<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e>` + bodyInner + `</m:e></m:rad>`
+			if degText != nil {
+				candText[degText.order] = true
+				ords = append(ords, degText.order)
+				rb = rb.Union(degText.bounds)
+				minOrd = min(minOrd, degText.order)
+				radXML = `<m:rad><m:deg>` + ooxExprToOMMLInner(degText.text) + `</m:deg><m:e>` + bodyInner + `</m:e></m:rad>`
+			}
+			candShape[si] = true
+			units = append(units, &mathUnit{
+				bounds:   rb,
+				innerXML: radXML,
+				order:    minOrd,
+				textOrds: ords,
+				shapes:   shIdxs,
+			})
+		}
+	}
+	isNaryToken := func(s string) (string, bool) {
+		tr := strings.TrimSpace(s)
+		switch tr {
+		case "∑", "∫", "∏", "∮":
+			return tr, true
+		case "lim":
+			return "lim", true
+		}
+		return "", false
+	}
+	for _, tx := range bodyTexts {
+		if candText[tx.order] || math.Abs(tx.rotation) > 2.0 {
 			continue
 		}
-		if barConnectedToDiagram(si, sp.bounds) {
+		opChr, okOp := isNaryToken(tx.text)
+		if !okOp {
 			continue
 		}
-		barY := sp.bounds.Center().Y
-		var numItems, denItems []ooxExtractedText
+		opBox := tx.bounds
+		var subTexts, supTexts []ooxExtractedText
+		for _, cand := range bodyTexts {
+			if candText[cand.order] || cand.order == tx.order || math.Abs(cand.rotation) > 2.0 || !ooxIsMathTokenText(cand.text) || !ooxIsMathWordValid(cand.text) {
+				continue
+			}
+			if cand.bounds.Max.X < opBox.Min.X-14.0 || cand.bounds.Min.X > opBox.Max.X+18.0 {
+				continue
+			}
+			if cand.bounds.Min.Y >= opBox.Max.Y-4.0 && cand.bounds.Min.Y <= opBox.Max.Y+max(tx.fontSize*1.2, 16.0) {
+				subTexts = append(subTexts, cand)
+			} else if opChr != "lim" && cand.bounds.Max.Y <= opBox.Min.Y+4.0 && opBox.Min.Y-cand.bounds.Max.Y <= max(tx.fontSize*1.2, 16.0) {
+				supTexts = append(supTexts, cand)
+			}
+		}
+		if len(subTexts) == 0 && len(supTexts) == 0 {
+			continue
+		}
+		nb := opBox
+		minOrd := tx.order
+		ords := []int{tx.order}
+		candText[tx.order] = true
+		for _, it := range subTexts {
+			candText[it.order] = true
+			ords = append(ords, it.order)
+			nb = nb.Union(it.bounds)
+			minOrd = min(minOrd, it.order)
+		}
+		for _, it := range supTexts {
+			candText[it.order] = true
+			ords = append(ords, it.order)
+			nb = nb.Union(it.bounds)
+			minOrd = min(minOrd, it.order)
+		}
+		subExpr, _ := ooxComposeLinearMathExpr(subTexts)
+		supExpr, _ := ooxComposeLinearMathExpr(supTexts)
+		var rightTexts []ooxExtractedText
+		var rightUnits []*mathUnit
+		var shIdxs []int
+		opCY := opBox.Center().Y
+		rightEdge := nb.Max.X
+		for _, u := range units {
+			if u.absorbed {
+				continue
+			}
+			if u.bounds.Min.X >= opBox.Max.X-2.0 && u.bounds.Min.X <= rightEdge+max(tx.fontSize*2.4, 32.0) && math.Abs(u.bounds.Center().Y-opCY) <= max(u.bounds.Height()*0.65, 18.0) {
+				rightUnits = append(rightUnits, u)
+				rightEdge = max(rightEdge, u.bounds.Max.X)
+			}
+		}
+		for _, cand := range bodyTexts {
+			if candText[cand.order] || math.Abs(cand.rotation) > 2.0 || !ooxIsMathTokenText(cand.text) || !ooxIsMathWordValid(cand.text) {
+				continue
+			}
+			if cand.bounds.Min.X >= opBox.Max.X-1.0 && cand.bounds.Min.X <= rightEdge+max(tx.fontSize*2.6, 36.0) && math.Abs(cand.bounds.Center().Y-opCY) <= max(tx.fontSize*0.85, 12.0) {
+				if cand.isMathFont || ooxContainsMathSignal(cand.text) || utf8.RuneCountInString(strings.TrimSpace(cand.text)) <= 12 {
+					rightTexts = append(rightTexts, cand)
+					rightEdge = max(rightEdge, cand.bounds.Max.X)
+				}
+			}
+		}
+		for _, it := range rightTexts {
+			candText[it.order] = true
+			ords = append(ords, it.order)
+			nb = nb.Union(it.bounds)
+			minOrd = min(minOrd, it.order)
+		}
+		for _, u := range rightUnits {
+			u.absorbed = true
+			ords = append(ords, u.textOrds...)
+			shIdxs = append(shIdxs, u.shapes...)
+			nb = nb.Union(u.bounds)
+			minOrd = min(minOrd, u.order)
+		}
+		bodyXML := composeMixInner(rightTexts, rightUnits)
+		var innerXML string
+		if opChr == "lim" {
+			limXML := `<m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e><m:lim>` + ooxExprToOMMLInner(subExpr) + `</m:lim></m:limLow>`
+			innerXML = limXML + bodyXML
+		} else {
+			subHide := ""
+			supHide := ""
+			subTag := `<m:sub/>`
+			supTag := `<m:sup/>`
+			if subExpr == "" {
+				subHide = `<m:subHide m:val="1"/>`
+			} else {
+				subTag = `<m:sub>` + ooxExprToOMMLInner(subExpr) + `</m:sub>`
+			}
+			if supExpr == "" {
+				supHide = `<m:supHide m:val="1"/>`
+			} else {
+				supTag = `<m:sup>` + ooxExprToOMMLInner(supExpr) + `</m:sup>`
+			}
+			innerXML = `<m:nary><m:naryPr><m:chr m:val="` + ooxEscapeOMMLText(opChr) + `"/><m:limLoc m:val="undOvr"/>` + subHide + supHide + `</m:naryPr>` + subTag + supTag + `<m:e>` + bodyXML + `</m:e></m:nary>`
+		}
+		units = append(units, &mathUnit{
+			bounds:   nb,
+			innerXML: innerXML,
+			order:    minOrd,
+			textOrds: ords,
+			shapes:   shIdxs,
+		})
+	}
+	type delimCand struct {
+		chr      string
+		bounds   gfxgo.Rect
+		shapeIdx int
+		textOrd  int
+		order    int
+	}
+	var leftDelims, rightDelims []delimCand
+	for si, sp := range shapes {
+		if candShape[si] || !isDelimShape[si] {
+			continue
+		}
+		chr := delimShapeChr[si]
+		dc := delimCand{chr: chr, bounds: sp.bounds, shapeIdx: si, textOrd: -1, order: sp.order}
+		if chr == "{" || chr == "[" || chr == "(" {
+			leftDelims = append(leftDelims, dc)
+		} else {
+			rightDelims = append(rightDelims, dc)
+		}
+	}
+	for _, tx := range bodyTexts {
+		if candText[tx.order] || math.Abs(tx.rotation) > 2.0 {
+			continue
+		}
+		tr := strings.TrimSpace(tx.text)
+		if (tr == "{" || tr == "[" || tr == "(" || tr == "]" || tr == ")" || tr == "}") && tx.bounds.Height() >= 22.0 {
+			dc := delimCand{chr: tr, bounds: tx.bounds, shapeIdx: -1, textOrd: tx.order, order: tx.order}
+			if tr == "{" || tr == "[" || tr == "(" {
+				leftDelims = append(leftDelims, dc)
+			} else {
+				rightDelims = append(rightDelims, dc)
+			}
+		}
+	}
+	for _, ld := range leftDelims {
+		if (ld.shapeIdx >= 0 && candShape[ld.shapeIdx]) || (ld.textOrd >= 0 && candText[ld.textOrd]) {
+			continue
+		}
+		wantRight := ""
+		switch ld.chr {
+		case "[":
+			wantRight = "]"
+		case "(":
+			wantRight = ")"
+		}
+		var matchedR *delimCand
+		if wantRight != "" {
+			bestDX := math.Inf(1)
+			for ri := range rightDelims {
+				rd := &rightDelims[ri]
+				if rd.chr != wantRight || (rd.shapeIdx >= 0 && candShape[rd.shapeIdx]) || (rd.textOrd >= 0 && candText[rd.textOrd]) {
+					continue
+				}
+				if rd.bounds.Min.X <= ld.bounds.Max.X+6.0 || rd.bounds.Min.X-ld.bounds.Max.X > contentW*0.75 {
+					continue
+				}
+				vOv := min(ld.bounds.Max.Y, rd.bounds.Max.Y) - max(ld.bounds.Min.Y, rd.bounds.Min.Y)
+				if vOv < min(ld.bounds.Height(), rd.bounds.Height())*0.65 {
+					continue
+				}
+				if dx := rd.bounds.Min.X - ld.bounds.Max.X; dx < bestDX {
+					bestDX = dx
+					matchedR = rd
+				}
+			}
+		}
+		if ld.chr != "{" && matchedR == nil {
+			continue
+		}
+		regMinX := ld.bounds.Max.X - 2.0
+		regMaxX := ld.bounds.Max.X + min(contentW*0.68, 300.0)
+		if matchedR != nil {
+			regMaxX = matchedR.bounds.Min.X + 2.0
+		}
+		regMinY := ld.bounds.Min.Y - 6.0
+		regMaxY := ld.bounds.Max.Y + 6.0
+		var inTexts []ooxExtractedText
+		var inUnits []*mathUnit
 		for _, tx := range bodyTexts {
-			if usedText[tx.order] || math.Abs(tx.rotation) > 2.0 || !ooxIsMathTokenText(tx.text) || textInsideBox(tx.bounds) {
+			if candText[tx.order] || tx.order == ld.textOrd || (matchedR != nil && tx.order == matchedR.textOrd) || math.Abs(tx.rotation) > 2.0 {
 				continue
 			}
-			hOv := min(tx.bounds.Max.X, sp.bounds.Max.X+3.0) - max(tx.bounds.Min.X, sp.bounds.Min.X-3.0)
-			if hOv < min(tx.bounds.Width(), bw)*0.40 {
+			cx, cy := tx.bounds.Center().X, tx.bounds.Center().Y
+			if cx >= regMinX && cx <= regMaxX && cy >= regMinY && cy <= regMaxY {
+				if ooxIsMathTokenText(tx.text) {
+					inTexts = append(inTexts, tx)
+				}
+			}
+		}
+		for _, u := range units {
+			if u.absorbed {
 				continue
 			}
-			if tx.bounds.Max.Y <= barY+2.5 && barY-tx.bounds.Max.Y <= 18.0 && tx.bounds.Height() <= 26.0 {
-				numItems = append(numItems, tx)
-			} else if tx.bounds.Min.Y >= barY-2.5 && tx.bounds.Min.Y-barY <= 18.0 && tx.bounds.Height() <= 26.0 {
-				denItems = append(denItems, tx)
+			cx, cy := u.bounds.Center().X, u.bounds.Center().Y
+			if cx >= regMinX && cx <= regMaxX && cy >= regMinY && cy <= regMaxY {
+				inUnits = append(inUnits, u)
 			}
 		}
-		if len(numItems) == 0 || len(denItems) == 0 {
+		if len(inTexts)+len(inUnits) < 2 {
 			continue
 		}
-		numExpr, _ := ooxComposeLinearMathExpr(numItems)
-		denExpr, _ := ooxComposeLinearMathExpr(denItems)
-		if !ooxIsMathTokenText(numExpr) || !ooxIsMathTokenText(denExpr) || !ooxIsMathWordValid(numExpr) || !ooxIsMathWordValid(denExpr) {
+		type matAtom struct {
+			bounds   gfxgo.Rect
+			text     *ooxExtractedText
+			unit     *mathUnit
+			minX     float64
+			maxX     float64
+			cy       float64
+			fontSize float64
+		}
+		matAtoms := make([]matAtom, 0, len(inTexts)+len(inUnits))
+		for i := range inTexts {
+			cp := inTexts[i]
+			matAtoms = append(matAtoms, matAtom{bounds: cp.bounds, text: &cp, minX: cp.bounds.Min.X, maxX: cp.bounds.Max.X, cy: cp.bounds.Center().Y, fontSize: cp.fontSize})
+		}
+		for _, u := range inUnits {
+			matAtoms = append(matAtoms, matAtom{bounds: u.bounds, unit: u, minX: u.bounds.Min.X, maxX: u.bounds.Max.X, cy: u.bounds.Center().Y, fontSize: max(u.bounds.Height()*0.6, 10.0)})
+		}
+		slices.SortFunc(matAtoms, func(a, b matAtom) int {
+			if a.cy != b.cy {
+				return cmp.Compare(a.cy, b.cy)
+			}
+			return cmp.Compare(a.minX, b.minX)
+		})
+		var rows [][]matAtom
+		for _, ma := range matAtoms {
+			placed := false
+			if len(rows) > 0 {
+				lastRow := rows[len(rows)-1]
+				rowCY := 0.0
+				rowH := 10.0
+				for _, it := range lastRow {
+					rowCY += it.cy
+					rowH = max(rowH, it.bounds.Height())
+				}
+				rowCY /= float64(len(lastRow))
+				if math.Abs(ma.cy-rowCY) <= max(rowH*0.55, 7.0) {
+					rows[len(rows)-1] = append(rows[len(rows)-1], ma)
+					placed = true
+				}
+			}
+			if !placed {
+				rows = append(rows, []matAtom{ma})
+			}
+		}
+		if len(rows) < 2 {
 			continue
 		}
-		var numBox, denBox gfxgo.Rect
-		for idx, it := range numItems {
-			if idx == 0 {
-				numBox = it.bounds
+		var matSB strings.Builder
+		matSB.WriteString(`<m:m>`)
+		maxCols := 0
+		for _, row := range rows {
+			slices.SortFunc(row, func(a, b matAtom) int { return cmp.Compare(a.minX, b.minX) })
+			if matchedR != nil {
+				var cells [][]matAtom
+				cur := []matAtom{row[0]}
+				curMaxX := row[0].maxX
+				for k := 1; k < len(row); k++ {
+					if row[k].minX-curMaxX >= max(row[k].fontSize*0.75, 8.0) {
+						cells = append(cells, cur)
+						cur = []matAtom{row[k]}
+						curMaxX = row[k].maxX
+					} else {
+						cur = append(cur, row[k])
+						curMaxX = max(curMaxX, row[k].maxX)
+					}
+				}
+				cells = append(cells, cur)
+				maxCols = max(maxCols, len(cells))
+				matSB.WriteString(`<m:mr>`)
+				for _, cell := range cells {
+					var cTexts []ooxExtractedText
+					var cUnits []*mathUnit
+					for _, a := range cell {
+						if a.text != nil {
+							cTexts = append(cTexts, *a.text)
+						} else if a.unit != nil {
+							cUnits = append(cUnits, a.unit)
+						}
+					}
+					matSB.WriteString(`<m:e>`)
+					matSB.WriteString(composeMixInner(cTexts, cUnits))
+					matSB.WriteString(`</m:e>`)
+				}
+				matSB.WriteString(`</m:mr>`)
 			} else {
-				numBox = numBox.Union(it.bounds)
+				var rTexts []ooxExtractedText
+				var rUnits []*mathUnit
+				for _, a := range row {
+					if a.text != nil {
+						rTexts = append(rTexts, *a.text)
+					} else if a.unit != nil {
+						rUnits = append(rUnits, a.unit)
+					}
+				}
+				maxCols = max(maxCols, 1)
+				matSB.WriteString(`<m:mr><m:e>`)
+				matSB.WriteString(composeMixInner(rTexts, rUnits))
+				matSB.WriteString(`</m:e></m:mr>`)
 			}
 		}
-		for idx, it := range denItems {
-			if idx == 0 {
-				denBox = it.bounds
-			} else {
-				denBox = denBox.Union(it.bounds)
-			}
-		}
-		if bw > max(numBox.Width(), denBox.Width())*2.4+20.0 {
+		matSB.WriteString(`</m:m>`)
+		if matchedR != nil && maxCols < 2 {
 			continue
 		}
-		fracBounds := sp.bounds
-		minOrd := sp.order
-		fracPartUsed := make(map[int]bool, len(numItems)+len(denItems))
-		for _, it := range numItems {
-			fracBounds = fracBounds.Union(it.bounds)
-			minOrd = min(minOrd, it.order)
-			fracPartUsed[it.order] = true
+		mb := ld.bounds
+		minOrd := ld.order
+		var ords []int
+		var shIdxs []int
+		if ld.shapeIdx >= 0 {
+			candShape[ld.shapeIdx] = true
+			shIdxs = append(shIdxs, ld.shapeIdx)
 		}
-		for _, it := range denItems {
-			fracBounds = fracBounds.Union(it.bounds)
-			minOrd = min(minOrd, it.order)
-			fracPartUsed[it.order] = true
+		if ld.textOrd >= 0 {
+			candText[ld.textOrd] = true
+			ords = append(ords, ld.textOrd)
 		}
-		leftLimit := min(sp.bounds.Min.X, min(numBox.Min.X, denBox.Min.X))
-		rightLimit := max(sp.bounds.Max.X, max(numBox.Max.X, denBox.Max.X))
+		endChr := ""
+		if matchedR != nil {
+			endChr = matchedR.chr
+			mb = mb.Union(matchedR.bounds)
+			minOrd = min(minOrd, matchedR.order)
+			if matchedR.shapeIdx >= 0 {
+				candShape[matchedR.shapeIdx] = true
+				shIdxs = append(shIdxs, matchedR.shapeIdx)
+			}
+			if matchedR.textOrd >= 0 {
+				candText[matchedR.textOrd] = true
+				ords = append(ords, matchedR.textOrd)
+			}
+		}
+		for _, it := range inTexts {
+			candText[it.order] = true
+			ords = append(ords, it.order)
+			mb = mb.Union(it.bounds)
+			minOrd = min(minOrd, it.order)
+		}
+		for _, u := range inUnits {
+			u.absorbed = true
+			ords = append(ords, u.textOrds...)
+			shIdxs = append(shIdxs, u.shapes...)
+			mb = mb.Union(u.bounds)
+			minOrd = min(minOrd, u.order)
+		}
+		innerXML := `<m:d><m:dPr><m:begChr m:val="` + ooxEscapeOMMLText(ld.chr) + `"/><m:endChr m:val="` + ooxEscapeOMMLText(endChr) + `"/></m:dPr><m:e>` + matSB.String() + `</m:e></m:d>`
+		units = append(units, &mathUnit{
+			bounds:   mb,
+			innerXML: innerXML,
+			order:    minOrd,
+			textOrds: ords,
+			shapes:   shIdxs,
+			isBlock:  true,
+		})
+	}
+	isProseBodyText := func(tx ooxExtractedText) bool {
+		tr := strings.TrimSpace(tx.text)
+		if tr == "" {
+			return false
+		}
+		cjk := 0
+		for _, r := range tr {
+			if ooxIsCJKRune(r) || r == '。' || r == '，' || r == '；' || r == '：' {
+				cjk++
+			}
+		}
+		if cjk >= 2 {
+			return true
+		}
+		return !tx.isMathFont && !ooxIsMathWordValid(tr) && utf8.RuneCountInString(tr) >= 4
+	}
+	for _, u := range units {
+		if u.absorbed {
+			continue
+		}
+		ucy := u.bounds.Center().Y
 		var leftItems, rightItems []ooxExtractedText
 		for _, tx := range bodyTexts {
-			if usedText[tx.order] || fracPartUsed[tx.order] || math.Abs(tx.rotation) > 2.0 || !ooxIsMathTokenText(tx.text) {
+			if usedText[tx.order] || candText[tx.order] || math.Abs(tx.rotation) > 2.0 || !ooxIsMathTokenText(tx.text) || !ooxIsMathWordValid(tx.text) || isProseBodyText(tx) {
 				continue
 			}
-			cy := tx.bounds.Center().Y
-			if math.Abs(cy-barY) > max(tx.fontSize*0.65, 8.0) {
+			if math.Abs(tx.bounds.Center().Y-ucy) > max(tx.fontSize*0.75, 10.0) {
 				continue
 			}
-			if tx.bounds.Max.X <= leftLimit && sp.bounds.Min.X-tx.bounds.Max.X <= max(tx.fontSize*3.5, 48.0) {
-				if ooxContainsMathSignal(tx.text) || utf8.RuneCountInString(strings.TrimSpace(tx.text)) <= 8 {
+			if tx.bounds.Max.X <= u.bounds.Min.X+2.0 && u.bounds.Min.X-tx.bounds.Max.X <= max(tx.fontSize*3.5, 48.0) {
+				if tx.isMathFont || ooxContainsMathSignal(tx.text) || utf8.RuneCountInString(strings.TrimSpace(tx.text)) <= 8 {
 					leftItems = append(leftItems, tx)
 				}
-			} else if tx.bounds.Min.X >= rightLimit && tx.bounds.Min.X-sp.bounds.Max.X <= max(tx.fontSize*3.5, 48.0) {
-				if ooxContainsMathSignal(tx.text) || utf8.RuneCountInString(strings.TrimSpace(tx.text)) <= 8 {
+			} else if tx.bounds.Min.X >= u.bounds.Max.X-2.0 && tx.bounds.Min.X-u.bounds.Max.X <= max(tx.fontSize*3.5, 48.0) {
+				if tx.isMathFont || ooxContainsMathSignal(tx.text) || utf8.RuneCountInString(strings.TrimSpace(tx.text)) <= 8 {
 					rightItems = append(rightItems, tx)
 				}
 			}
 		}
-		expr := ooxWrapMathAtom(numExpr) + "/" + ooxWrapMathAtom(denExpr)
+		fullXML := u.innerXML
+		fb := u.bounds
+		minOrd := u.order
+		var extraTextOrds []int
 		if len(leftItems) > 0 {
 			if lExpr, _ := ooxComposeLinearMathExpr(leftItems); lExpr != "" {
-				expr = lExpr + " " + expr
+				fullXML = ooxExprToOMMLInner(lExpr) + fullXML
 				for _, it := range leftItems {
-					fracBounds = fracBounds.Union(it.bounds)
+					extraTextOrds = append(extraTextOrds, it.order)
+					fb = fb.Union(it.bounds)
 					minOrd = min(minOrd, it.order)
 				}
 			}
 		}
 		if len(rightItems) > 0 {
 			if rExpr, _ := ooxComposeLinearMathExpr(rightItems); rExpr != "" {
-				expr = expr + " " + rExpr
+				fullXML = fullXML + ooxExprToOMMLInner(rExpr)
 				for _, it := range rightItems {
-					fracBounds = fracBounds.Union(it.bounds)
+					extraTextOrds = append(extraTextOrds, it.order)
+					fb = fb.Union(it.bounds)
 					minOrd = min(minOrd, it.order)
 				}
 			}
 		}
-		if mf, ok := ooxBuildValidatedMath(expr, fracBounds, true, minOrd); ok {
-			usedShape[si] = true
-			for _, it := range numItems {
-				usedText[it.order] = true
-			}
-			for _, it := range denItems {
-				usedText[it.order] = true
-			}
-			for _, it := range leftItems {
-				usedText[it.order] = true
-			}
-			for _, it := range rightItems {
-				usedText[it.order] = true
-			}
-			formulas = append(formulas, mf)
+		selfOrds := make(map[int]bool, len(u.textOrds)+len(extraTextOrds))
+		for _, ord := range u.textOrds {
+			selfOrds[ord] = true
 		}
-	}
-	for si, sp := range shapes {
-		if usedShape[si] {
-			continue
+		for _, ord := range extraTextOrds {
+			selfOrds[ord] = true
 		}
-		radRect, isRad := ooxIsRadicalBarPath(sp)
-		if !isRad {
-			continue
-		}
-		var inner []ooxExtractedText
-		for _, tx := range bodyTexts {
-			if usedText[tx.order] || math.Abs(tx.rotation) > 2.0 || !ooxIsMathTokenText(tx.text) {
-				continue
-			}
-			if ooxBoxCenterInRect(tx.bounds, radRect) {
-				inner = append(inner, tx)
+		hasInlineProseNeighbor := false
+		if !u.isBlock && fb.Height() <= 40.0 {
+			for _, tx := range bodyTexts {
+				if usedText[tx.order] || selfOrds[tx.order] || math.Abs(tx.rotation) > 2.0 {
+					continue
+				}
+				if math.Abs(tx.bounds.Center().Y-fb.Center().Y) <= max(fb.Height()*0.65, 12.0) {
+					if (tx.bounds.Max.X <= fb.Min.X+4.0 && fb.Min.X-tx.bounds.Max.X <= 64.0) || (tx.bounds.Min.X >= fb.Max.X-4.0 && tx.bounds.Min.X-fb.Max.X <= 64.0) {
+						if isProseBodyText(tx) {
+							hasInlineProseNeighbor = true
+							break
+						}
+					}
+				}
 			}
 		}
-		if len(inner) == 0 {
-			continue
-		}
-		radExpr, _ := ooxComposeLinearMathExpr(inner)
-		if !ooxIsMathTokenText(radExpr) || !ooxIsMathWordValid(radExpr) {
-			continue
-		}
-		rb := sp.bounds
-		minOrd := sp.order
-		for _, it := range inner {
-			rb = rb.Union(it.bounds)
-			minOrd = min(minOrd, it.order)
-		}
-		if mf, ok := ooxBuildValidatedMath(`\sqrt{`+radExpr+`}`, rb, true, minOrd); ok {
-			usedShape[si] = true
-			for _, it := range inner {
-				usedText[it.order] = true
+		if mf, ok := validateOMML(fullXML, fb, !hasInlineProseNeighbor, minOrd); ok {
+			for _, ord := range u.textOrds {
+				usedText[ord] = true
+			}
+			for _, ord := range extraTextOrds {
+				usedText[ord] = true
+			}
+			for _, si := range u.shapes {
+				usedShape[si] = true
 			}
 			formulas = append(formulas, mf)
+		} else {
+			for _, ord := range u.textOrds {
+				delete(candText, ord)
+			}
+			for _, si := range u.shapes {
+				delete(candShape, si)
+			}
 		}
 	}
 	remTexts := make([]ooxExtractedText, 0, len(bodyTexts))
+	hasLinearMathHint := false
+	var nonCJKIdxs []int
 	for _, tx := range bodyTexts {
 		if !usedText[tx.order] && math.Abs(tx.rotation) <= 2.0 && !textInsideBox(tx.bounds) {
+			idx := len(remTexts)
 			remTexts = append(remTexts, tx)
+			hasCJK := false
+			for _, r := range tx.text {
+				if ooxIsCJKRune(r) {
+					hasCJK = true
+					break
+				}
+			}
+			if !hasCJK {
+				if !hasLinearMathHint && (tx.isMathFont || ooxContainsMathSignal(tx.text)) {
+					hasLinearMathHint = true
+				}
+				if len(tx.text) <= 48 && ooxIsMathTokenText(tx.text) {
+					nonCJKIdxs = append(nonCJKIdxs, idx)
+				}
+			} else if !hasLinearMathHint && (tx.isMathFont || ooxContainsMathSignal(tx.text)) {
+				hasLinearMathHint = true
+			}
 		}
 	}
+	if !hasLinearMathHint && len(nonCJKIdxs) >= 2 {
+		slices.SortFunc(nonCJKIdxs, func(i, j int) int {
+			a, b := remTexts[i].bounds, remTexts[j].bounds
+			if a.Min.Y != b.Min.Y {
+				return cmp.Compare(a.Min.Y, b.Min.Y)
+			}
+			return cmp.Compare(a.Min.X, b.Min.X)
+		})
+		for i := 0; i < len(nonCJKIdxs) && !hasLinearMathHint; i++ {
+			a := remTexts[nonCJKIdxs[i]]
+			for j := i + 1; j < len(nonCJKIdxs); j++ {
+				b := remTexts[nonCJKIdxs[j]]
+				if b.bounds.Min.Y-a.bounds.Max.Y > 14.0 {
+					break
+				}
+				if b.bounds.Min.X > a.bounds.Max.X+24.0 || a.bounds.Min.X > b.bounds.Max.X+24.0 {
+					continue
+				}
+				bigFS, smallFS := max(a.fontSize, b.fontSize), min(a.fontSize, b.fontSize)
+				if bigFS > 0 && smallFS > 0 && smallFS <= bigFS*0.85 {
+					hasLinearMathHint = true
+					break
+				}
+			}
+		}
+	}
+	if !hasLinearMathHint {
+		return formulas, usedText, usedShape
+	}
 	remLines := ooxClusterTextLinesSorted(remTexts)
+	var subCandIdxs []int
+	maxSubCandH := 0.0
+	for i := range remTexts {
+		tx := remTexts[i]
+		tr := strings.TrimSpace(tx.text)
+		if tr == "" || utf8.RuneCountInString(tr) > 8 {
+			continue
+		}
+		if ooxIsMathTokenText(tr) && ooxIsMathWordValid(tr) {
+			subCandIdxs = append(subCandIdxs, i)
+			if h := tx.bounds.Height(); h > maxSubCandH {
+				maxSubCandH = h
+			}
+		}
+	}
+	slices.SortFunc(subCandIdxs, func(i, j int) int {
+		a, b := remTexts[i].bounds, remTexts[j].bounds
+		if a.Min.Y != b.Min.Y {
+			return cmp.Compare(a.Min.Y, b.Min.Y)
+		}
+		return cmp.Compare(a.Min.X, b.Min.X)
+	})
+	isMathInlineAtom := func(it ooxExtractedText, mainFS, mainBaseY float64) bool {
+		tr := strings.TrimSpace(it.text)
+		if tr == "" {
+			return false
+		}
+		for _, r := range tr {
+			if ooxIsCJKRune(r) {
+				return false
+			}
+		}
+		if !ooxIsMathTokenText(tr) || !ooxIsMathWordValid(tr) {
+			return false
+		}
+		if it.isMathFont || ooxContainsMathSignal(tr) {
+			return true
+		}
+		by := it.baselineY
+		if by <= 0 {
+			by = it.bounds.Min.Y + it.bounds.Height()*0.80
+		}
+		if mainFS > 0 && it.fontSize <= mainFS*0.84 && (by < mainBaseY-mainFS*0.16 || by > mainBaseY+mainFS*0.11) && utf8.RuneCountInString(tr) <= 8 {
+			return true
+		}
+		if it.italic && utf8.RuneCountInString(tr) <= 4 {
+			return true
+		}
+		return false
+	}
 	for _, ln := range remLines {
 		if len(ln.items) == 0 {
 			continue
 		}
-		allUsed := true
-		for _, it := range ln.items {
-			if !usedText[it.order] {
-				allUsed = false
-				break
-			}
-		}
-		if allUsed {
-			continue
-		}
-		tr := strings.TrimSpace(ln.text)
-		if tr == "" || utf8.RuneCountInString(tr) > 48 {
-			continue
-		}
-		if !ooxIsMathTokenText(tr) || !ooxContainsMathSignal(tr) || !ooxIsMathWordValid(tr) {
-			continue
-		}
 		inLine := make(map[int]bool, len(ln.items))
-		lineItems := make([]ooxExtractedText, 0, len(ln.items)+2)
+		lineItems := make([]ooxExtractedText, 0, len(ln.items)+4)
 		lineBounds := ln.bounds
 		minOrd := ln.minOrder
 		mainFS := 0.0
+		hasMathFontInLine := false
 		for _, it := range ln.items {
 			if usedText[it.order] {
 				continue
@@ -2823,19 +3829,24 @@ func ooxDetectMathFormulas(bodyTexts []ooxExtractedText, shapes []ooxExtractedPa
 			if it.fontSize > mainFS {
 				mainFS = it.fontSize
 			}
+			if it.isMathFont {
+				hasMathFontInLine = true
+			}
 		}
-		for _, cand := range remTexts {
-			if usedText[cand.order] || inLine[cand.order] {
-				continue
+		if len(lineItems) == 0 {
+			continue
+		}
+		yLo := lineBounds.Min.Y - mainFS*0.35
+		yHi := lineBounds.Max.Y + mainFS*0.35
+		startIdx := sort.Search(len(subCandIdxs), func(idx int) bool {
+			return remTexts[subCandIdxs[idx]].bounds.Min.Y >= yLo-maxSubCandH
+		})
+		for idx := startIdx; idx < len(subCandIdxs); idx++ {
+			cand := remTexts[subCandIdxs[idx]]
+			if cand.bounds.Min.Y > yHi {
+				break
 			}
-			ct := strings.TrimSpace(cand.text)
-			if ct == "" || utf8.RuneCountInString(ct) > 8 || cand.fontSize > mainFS*0.85 {
-				continue
-			}
-			if !ooxIsMathTokenText(ct) || !ooxIsMathWordValid(ct) {
-				continue
-			}
-			if cand.bounds.Max.Y < lineBounds.Min.Y-mainFS*0.35 || cand.bounds.Min.Y > lineBounds.Max.Y+mainFS*0.35 {
+			if cand.bounds.Max.Y < yLo || cand.fontSize > mainFS*0.85 || usedText[cand.order] || inLine[cand.order] {
 				continue
 			}
 			nearHost := false
@@ -2852,20 +3863,100 @@ func ooxDetectMathFormulas(bodyTexts []ooxExtractedText, shapes []ooxExtractedPa
 			lineItems = append(lineItems, cand)
 			lineBounds = lineBounds.Union(cand.bounds)
 			minOrd = min(minOrd, cand.order)
+			if cand.isMathFont {
+				hasMathFontInLine = true
+			}
 		}
-		hasRadRune := strings.ContainsRune(tr, '√')
-		expr, hasScript := ooxComposeLinearMathExpr(lineItems)
-		if !hasScript && !hasRadRune {
+		tr := strings.TrimSpace(ln.text)
+		wholeLineMath := tr != "" && utf8.RuneCountInString(tr) <= 48 && ooxIsMathTokenText(tr) && ooxContainsMathSignal(tr) && ooxIsMathWordValid(tr)
+		if wholeLineMath {
+			hasRadRune := strings.ContainsRune(tr, '√')
+			expr, hasScript := ooxComposeLinearMathExpr(lineItems)
+			if hasScript || hasRadRune || (hasMathFontInLine && ooxContainsMathSignal(expr)) {
+				if hasRadRune {
+					expr = ooxRewriteRadicalExpr(expr)
+				}
+				if mf, ok := ooxBuildValidatedMath(expr, lineBounds, true, minOrd); ok {
+					for _, it := range lineItems {
+						usedText[it.order] = true
+					}
+					formulas = append(formulas, mf)
+					continue
+				}
+			}
+		}
+		if len(lineItems) < 2 {
 			continue
 		}
-		if hasRadRune {
-			expr = ooxRewriteRadicalExpr(expr)
-		}
-		if mf, ok := ooxBuildValidatedMath(expr, lineBounds, true, minOrd); ok {
-			for _, it := range lineItems {
-				usedText[it.order] = true
+		slices.SortFunc(lineItems, func(a, b ooxExtractedText) int {
+			if a.bounds.Min.X != b.bounds.Min.X {
+				return cmp.Compare(a.bounds.Min.X, b.bounds.Min.X)
 			}
-			formulas = append(formulas, mf)
+			return cmp.Compare(a.bounds.Min.Y, b.bounds.Min.Y)
+		})
+		mainBaseY := ln.baselineY
+		if mainBaseY <= 0 {
+			mainBaseY = ln.bounds.Min.Y + ln.bounds.Height()*0.80
+		}
+		for i := 0; i < len(lineItems); {
+			if usedText[lineItems[i].order] || !isMathInlineAtom(lineItems[i], mainFS, mainBaseY) {
+				i++
+				continue
+			}
+			j := i + 1
+			spanMaxX := lineItems[i].bounds.Max.X
+			for j < len(lineItems) {
+				if usedText[lineItems[j].order] {
+					break
+				}
+				if lineItems[j].bounds.Min.X-spanMaxX > max(mainFS*1.5, 16.0) {
+					break
+				}
+				if !isMathInlineAtom(lineItems[j], mainFS, mainBaseY) {
+					trJ := strings.TrimSpace(lineItems[j].text)
+					if !(len(trJ) <= 3 && ooxIsMathTokenText(trJ) && ooxIsMathWordValid(trJ) && j+1 < len(lineItems) && isMathInlineAtom(lineItems[j+1], mainFS, mainBaseY)) {
+						break
+					}
+				}
+				spanMaxX = max(spanMaxX, lineItems[j].bounds.Max.X)
+				j++
+			}
+			seg := lineItems[i:j]
+			i = j
+			hasSegMathFont := false
+			for _, it := range seg {
+				if it.isMathFont {
+					hasSegMathFont = true
+					break
+				}
+			}
+			expr, hasScript := ooxComposeLinearMathExpr(seg)
+			hasRadRune := strings.ContainsRune(expr, '√')
+			hasSig := ooxContainsMathSignal(expr)
+			if !hasSig && !hasScript {
+				continue
+			}
+			if !hasScript && !hasRadRune && !(hasSegMathFont && hasSig) {
+				continue
+			}
+			if !ooxIsMathTokenText(expr) || !ooxIsMathWordValid(expr) || ooxIsClauseToken(expr) {
+				continue
+			}
+			if hasRadRune {
+				expr = ooxRewriteRadicalExpr(expr)
+			}
+			sb := seg[0].bounds
+			sMinOrd := seg[0].order
+			for _, it := range seg[1:] {
+				sb = sb.Union(it.bounds)
+				sMinOrd = min(sMinOrd, it.order)
+			}
+			if mf, ok := ooxBuildValidatedMath(expr, sb, false, sMinOrd); ok {
+				for _, it := range seg {
+					usedText[it.order] = true
+				}
+				formulas = append(formulas, mf)
+			}
 		}
 	}
 	return formulas, usedText, usedShape
@@ -3377,12 +4468,19 @@ func ooxSanitizeBookmarkName(raw string, used map[string]bool) string {
 // 返回: *ooxDocxBookmarkIndex 书签索引
 func newOOXDocxBookmarkIndex(outlineLevels map[string]int, bookmarks []ooxDocxBookmarkTarget) *ooxDocxBookmarkIndex {
 	idx := &ooxDocxBookmarkIndex{
-		usedNames:   make(map[string]bool),
-		byHeading:   make(map[string]string),
-		byPage:      make(map[int]string),
-		pageTargets: make(map[int][]ooxDocxBookmarkTarget),
-		boundNames:  make(map[string]bool),
-		nextSeq:     1,
+		usedNames:           make(map[string]bool),
+		byHeading:           make(map[string]string),
+		byPage:              make(map[int]string),
+		pageTargets:         make(map[int][]ooxDocxBookmarkTarget),
+		boundNames:          make(map[string]bool),
+		fallbackBound:       make(map[string]bool),
+		boundHeadingByKey:   make(map[string]string),
+		boundHeadingByPage:  make(map[int]string),
+		reservedHeadings:    make(map[string]string),
+		reservedPageTargets: make(map[int][]string),
+		reservedPrintedPage: make(map[string]int),
+		tocPages:            make(map[int]bool),
+		nextSeq:             1,
 	}
 	for _, bm := range bookmarks {
 		name := ooxSanitizeBookmarkName(bm.name, idx.usedNames)
@@ -3396,6 +4494,7 @@ func newOOXDocxBookmarkIndex(outlineLevels map[string]int, bookmarks []ooxDocxBo
 		if bm.headingKey != "" {
 			if _, ok := idx.byHeading[bm.headingKey]; !ok {
 				idx.byHeading[bm.headingKey] = name
+				idx.byHeadingOrder = append(idx.byHeadingOrder, bm.headingKey)
 			}
 		}
 	}
@@ -3414,9 +4513,77 @@ func newOOXDocxBookmarkIndex(outlineLevels map[string]int, bookmarks []ooxDocxBo
 			name := ooxSanitizeBookmarkName("sec_"+strconv.Itoa(idx.nextSeq), idx.usedNames)
 			idx.nextSeq++
 			idx.byHeading[k] = name
+			idx.byHeadingOrder = append(idx.byHeadingOrder, k)
 		}
 	}
 	return idx
+}
+
+// ooxTextLooksLikeProseSentence 判断文本是否带有明显正文句读特征，避免普通段落误抢标题预约书签
+// 入参: s 原始段落文本
+// 返回: bool 是否为正文句子
+func ooxTextLooksLikeProseSentence(s string) bool {
+	tr := strings.TrimSpace(s)
+	if tr == "" {
+		return false
+	}
+	commas := 0
+	for _, r := range tr {
+		switch r {
+		case '。', '；', '？', '！', '?', '!':
+			return true
+		case '，', ',':
+			commas++
+			if commas >= 2 {
+				return true
+			}
+		}
+	}
+	return strings.HasSuffix(tr, ".") && utf8.RuneCountInString(tr) >= 16
+}
+
+// ooxHeadingKeyFuzzyMatch 判定两个明确标题或目录规范化键是否满足近似包含匹配及长度差
+// 入参: a 规范化标题键A, b 规范化标题键B
+// 返回: int 长度差绝对值, bool 是否匹配
+func ooxHeadingKeyFuzzyMatch(a, b string) (int, bool) {
+	if a == "" || b == "" {
+		return 0, false
+	}
+	la := utf8.RuneCountInString(a)
+	lb := utf8.RuneCountInString(b)
+	shortLen := min(la, lb)
+	longLen := max(la, lb)
+	if shortLen < 3 || shortLen*2 < longLen {
+		return 0, false
+	}
+	if !strings.Contains(a, b) && !strings.Contains(b, a) {
+		return 0, false
+	}
+	return longLen - shortLen, true
+}
+
+// ooxHeadingKeyStrictReservedMatch 对非标题短段落执行严格高占比前后缀匹配，防止普通正文子串误抢预约书签
+// 入参: reservedKey 预约标题规范化键, paraKey 段落规范化键
+// 返回: int 长度差绝对值, bool 是否严格匹配
+func ooxHeadingKeyStrictReservedMatch(reservedKey, paraKey string) (int, bool) {
+	if reservedKey == "" || paraKey == "" {
+		return 0, false
+	}
+	lr := utf8.RuneCountInString(reservedKey)
+	lp := utf8.RuneCountInString(paraKey)
+	shortLen := min(lr, lp)
+	longLen := max(lr, lp)
+	if shortLen < 4 || shortLen*10 < longLen*8 {
+		return 0, false
+	}
+	longStr, shortStr := reservedKey, paraKey
+	if lp > lr {
+		longStr, shortStr = paraKey, reservedKey
+	}
+	if !strings.HasPrefix(longStr, shortStr) && !strings.HasSuffix(longStr, shortStr) {
+		return 0, false
+	}
+	return longLen - shortLen, true
 }
 
 // ooxCellStyleKey 将CellStyle序列化为确定性去重键供流式XLSX工作簿复用StyleID
@@ -3535,10 +4702,10 @@ func ooxWriteSheetToStream(wb *ooxgo.WorkbookStreamWriter, sheetName string, sh 
 			}
 			switch cell.Type {
 			case ooxgo.CellNumber:
-				if cell.Formula == "" {
-					if fv, pErr := strconv.ParseFloat(cell.Raw, 64); pErr == nil {
-						sc.Value = fv
-					} else if cell.Text != "" {
+				if fv, pErr := strconv.ParseFloat(cell.Raw, 64); pErr == nil {
+					sc.Value = fv
+				} else if cell.Formula == "" {
+					if cell.Text != "" {
 						sc.Value = cell.Text
 					} else {
 						sc.Value = cell.Raw
@@ -3574,6 +4741,11 @@ func ooxWriteSheetToStream(wb *ooxgo.WorkbookStreamWriter, sheetName string, sh 
 	}
 	for _, im := range sh.Images {
 		if err := sw.AddImage(im); err != nil {
+			return err
+		}
+	}
+	for _, ch := range sh.Charts {
+		if err := sw.AddChart(ch); err != nil {
 			return err
 		}
 	}
@@ -3681,7 +4853,7 @@ func ooxCheckContinuedTableStep(prev *ooxTableTailSnap, cur *ooxExtractedPage) *
 						}
 					}
 				}
-				if prev.blockedTailLines <= 1 && blockedCur <= 1 && (blockedCur == 0 || len(contCapLineIdx) > 0) {
+				if prev.blockedTailLines == 0 && blockedCur <= 1 && (blockedCur == 0 || len(contCapLineIdx) > 0) {
 					curT.continuedFromPrev = true
 					rootHdr = prev.headerKeys
 					if len(contCapLineIdx) > 0 {
@@ -3742,6 +4914,2021 @@ func newOOXPPTXStreamSession(writer io.Writer, slideW, slideH float64, writeOpts
 	return &ooxPPTXStreamSession{sw: sw, slideW: max(slideW, 72.0), slideH: max(slideH, 72.0)}, nil
 }
 
+// ooxChartColorKey 将实心或渐变画刷主色编码为可比较的24位RGB键
+// 入参: p 场景画刷指针
+// 返回: uint32 RGB颜色键, bool 是否具有有效可见非白颜色
+func ooxChartColorKey(p *ooxgo.ScenePaint) (uint32, bool) {
+	c := ooxPaintPrimaryColor(p)
+	if c == nil || c.A <= 0.08 {
+		return 0, false
+	}
+	if c.R > 0.96 && c.G > 0.96 && c.B > 0.96 {
+		return 0, false
+	}
+	r := uint32(min(max(math.Round(float64(c.R)*255.0), 0), 255))
+	g := uint32(min(max(math.Round(float64(c.G)*255.0), 0), 255))
+	b := uint32(min(max(math.Round(float64(c.B)*255.0), 0), 255))
+	return (r << 16) | (g << 8) | b, true
+}
+
+// ooxChartSamplePathPoints 采样矢量路径顶点与曲线离散点供饼图扇形与折线系列分析使用
+// 入参: p 矢量路径
+// 返回: []gfxgo.Point 采样点切片, bool 是否闭合
+func ooxChartSamplePathPoints(p gfxgo.Path) ([]gfxgo.Point, bool) {
+	var pts []gfxgo.Point
+	var cur, start gfxgo.Point
+	hasCur := false
+	closed := false
+	for seg := range p.Segments() {
+		switch seg.Verb {
+		case gfxgo.VerbMove:
+			cur = seg.P0
+			start = seg.P0
+			hasCur = true
+			pts = append(pts, cur)
+		case gfxgo.VerbLine:
+			cur = seg.P0
+			pts = append(pts, cur)
+		case gfxgo.VerbQuad:
+			if hasCur {
+				for k := 1; k <= 4; k++ {
+					t := float64(k) / 4.0
+					mt := 1.0 - t
+					x := mt*mt*cur.X + 2*mt*t*seg.P0.X + t*t*seg.P1.X
+					y := mt*mt*cur.Y + 2*mt*t*seg.P0.Y + t*t*seg.P1.Y
+					pts = append(pts, gfxgo.Pt(x, y))
+				}
+			}
+			cur = seg.P1
+		case gfxgo.VerbCubic:
+			if hasCur {
+				for k := 1; k <= 6; k++ {
+					t := float64(k) / 6.0
+					mt := 1.0 - t
+					x := mt*mt*mt*cur.X + 3*mt*mt*t*seg.P0.X + 3*mt*t*t*seg.P1.X + t*t*t*seg.P2.X
+					y := mt*mt*mt*cur.Y + 3*mt*mt*t*seg.P0.Y + 3*mt*t*t*seg.P1.Y + t*t*t*seg.P2.Y
+					pts = append(pts, gfxgo.Pt(x, y))
+				}
+			}
+			cur = seg.P2
+		case gfxgo.VerbClose:
+			closed = true
+			if hasCur {
+				cur = start
+			}
+		}
+	}
+	if !closed && len(pts) >= 3 && math.Hypot(pts[0].X-pts[len(pts)-1].X, pts[0].Y-pts[len(pts)-1].Y) <= 2.5 {
+		closed = true
+	}
+	return pts, closed
+}
+
+// ooxChartParseLabelNumber 解析图表刻度或数据标签中的纯数字或百分比数值
+// 入参: s 标签文本
+// 返回: float64 数值, bool 是否为纯数字标签
+func ooxChartParseLabelNumber(s string) (float64, bool) {
+	tr := strings.TrimSpace(s)
+	if tr == "" || len(tr) > 20 {
+		return 0, false
+	}
+	tr = strings.TrimSuffix(tr, "%")
+	tr = strings.TrimPrefix(tr, "¥")
+	tr = strings.TrimPrefix(tr, "￥")
+	tr = strings.TrimPrefix(tr, "$")
+	tr = strings.ReplaceAll(tr, ",", "")
+	tr = strings.TrimSpace(tr)
+	if tr == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(tr, 64)
+	if err != nil || !finite(v) {
+		return 0, false
+	}
+	return v, true
+}
+
+// ooxDetectStructuredChartCluster 检测矢量簇是否构成规范的柱形图、条形图、折线图或同心多扇形饼图并重建为原生可编辑ooxgo.Chart
+// 入参: paths 矢量簇内路径切片, allTexts 页面待选正文文本, bounds 矢量簇包围盒pt
+// 返回: *ooxgo.Chart 原生图表对象, gfxgo.Rect 含标签合并后的包围盒, map[int]bool 已消费图内文本order集, bool 是否高置信命中
+func ooxDetectStructuredChartCluster(paths []ooxExtractedPath, allTexts []ooxExtractedText, bounds gfxgo.Rect) (*ooxgo.Chart, gfxgo.Rect, map[int]bool, bool) {
+	if len(paths) < 2 || bounds.Width() < 56.0 || bounds.Height() < 42.0 {
+		return nil, gfxgo.Rect{}, nil, false
+	}
+	searchBox := gfxgo.Rect{
+		Min: gfxgo.Pt(bounds.Min.X-68.0, bounds.Min.Y-42.0),
+		Max: gfxgo.Pt(bounds.Max.X+78.0, bounds.Max.Y+48.0),
+	}
+	var nearTexts []ooxExtractedText
+	for _, tx := range allTexts {
+		tr := strings.TrimSpace(tx.text)
+		if tr == "" || math.Abs(tx.rotation) > 45.0 {
+			continue
+		}
+		if !ooxBoxCenterInRect(tx.bounds, searchBox) {
+			continue
+		}
+		if ooxIsFigureOrTableCaption(tr) != "" || strings.ContainsRune(tr, '。') || utf8.RuneCountInString(tr) > 36 {
+			continue
+		}
+		nearTexts = append(nearTexts, tx)
+	}
+	nearLines := ooxClusterTextLinesSorted(nearTexts)
+	type chartTextSpan struct {
+		text     string
+		bounds   gfxgo.Rect
+		fontSize float64
+		bold     bool
+		orders   []int
+	}
+	spans := make([]chartTextSpan, 0, len(nearLines)*2)
+	for _, ln := range nearLines {
+		if len(ln.items) == 0 {
+			continue
+		}
+		cur := []ooxExtractedText{ln.items[0]}
+		flushSpan := func() {
+			if len(cur) == 0 {
+				return
+			}
+			var sb strings.Builder
+			b := cur[0].bounds
+			ords := make([]int, 0, len(cur))
+			maxFS := cur[0].fontSize
+			isBold := cur[0].bold
+			for idx, it := range cur {
+				if idx > 0 && it.bounds.Min.X-cur[idx-1].bounds.Max.X > max(it.fontSize*0.22, 1.5) && !strings.HasPrefix(it.text, " ") {
+					sb.WriteByte(' ')
+				}
+				sb.WriteString(it.text)
+				b = b.Union(it.bounds)
+				ords = append(ords, it.order)
+				if it.fontSize > maxFS {
+					maxFS = it.fontSize
+				}
+			}
+			tr := strings.TrimSpace(sb.String())
+			if tr != "" {
+				spans = append(spans, chartTextSpan{text: tr, bounds: b, fontSize: maxFS, bold: isBold, orders: ords})
+			}
+			cur = cur[:0]
+		}
+		for k := 1; k < len(ln.items); k++ {
+			gap := ln.items[k].bounds.Min.X - ln.items[k-1].bounds.Max.X
+			if gap > max(ln.fontSize*1.2, 10.0) {
+				flushSpan()
+			}
+			cur = append(cur, ln.items[k])
+		}
+		flushSpan()
+	}
+	consumed := make(map[int]bool)
+	usedSpan := make([]bool, len(spans))
+	consumeSpan := func(si int, outBox *gfxgo.Rect) {
+		if si < 0 || si >= len(spans) || usedSpan[si] {
+			return
+		}
+		usedSpan[si] = true
+		for _, ord := range spans[si].orders {
+			consumed[ord] = true
+		}
+		*outBox = outBox.Union(spans[si].bounds)
+	}
+	extractTitle := func(refBox gfxgo.Rect, outBox *gfxgo.Rect) string {
+		bestIdx := -1
+		bestY := -math.Inf(1)
+		for si, sp := range spans {
+			if usedSpan[si] {
+				continue
+			}
+			if _, isNum := ooxChartParseLabelNumber(sp.text); isNum {
+				continue
+			}
+			if sp.bounds.Max.Y <= refBox.Min.Y+4.0 && refBox.Min.Y-sp.bounds.Max.Y <= 36.0 {
+				if math.Abs(sp.bounds.Center().X-refBox.Center().X) <= max(refBox.Width()*0.32, 48.0) {
+					if sp.bounds.Min.Y > bestY {
+						bestY = sp.bounds.Min.Y
+						bestIdx = si
+					}
+				}
+			}
+		}
+		if bestIdx >= 0 {
+			consumeSpan(bestIdx, outBox)
+			return spans[bestIdx].text
+		}
+		return ""
+	}
+	type legendSwatch struct {
+		colorKey uint32
+		bounds   gfxgo.Rect
+	}
+	var swatches []legendSwatch
+	for _, p := range paths {
+		if !p.isLine && p.fill != nil && p.bounds.Width() >= 3.0 && p.bounds.Width() <= 16.0 && p.bounds.Height() >= 3.0 && p.bounds.Height() <= 14.0 {
+			if ck, ok := ooxChartColorKey(p.fill); ok {
+				swatches = append(swatches, legendSwatch{colorKey: ck, bounds: p.bounds})
+			}
+		}
+	}
+	matchLegendNames := func(refBox gfxgo.Rect, outBox *gfxgo.Rect) map[uint32]string {
+		res := make(map[uint32]string)
+		for _, sw := range swatches {
+			if ooxBoxCenterInRect(sw.bounds, refBox) {
+				continue
+			}
+			bestIdx := -1
+			bestDX := math.Inf(1)
+			for si, sp := range spans {
+				if usedSpan[si] {
+					continue
+				}
+				if _, isNum := ooxChartParseLabelNumber(sp.text); isNum {
+					continue
+				}
+				if math.Abs(sp.bounds.Center().Y-sw.bounds.Center().Y) <= max(sw.bounds.Height(), 10.0) && sp.bounds.Min.X >= sw.bounds.Max.X-2.0 && sp.bounds.Min.X-sw.bounds.Max.X <= 22.0 {
+					if dx := sp.bounds.Min.X - sw.bounds.Max.X; dx < bestDX {
+						bestDX = dx
+						bestIdx = si
+					}
+				}
+			}
+			if bestIdx >= 0 {
+				consumeSpan(bestIdx, outBox)
+				if _, exists := res[sw.colorKey]; !exists {
+					res[sw.colorKey] = spans[bestIdx].text
+				}
+			}
+		}
+		return res
+	}
+	type pieCand struct {
+		pathIdx  int
+		pts      []gfxgo.Point
+		colorKey uint32
+		fill     *ooxgo.ScenePaint
+	}
+	var pieCands []pieCand
+	for pi, p := range paths {
+		if p.isLine || p.fill == nil || p.path.Empty() || p.bounds.Width() < 10.0 || p.bounds.Height() < 10.0 {
+			continue
+		}
+		if !p.custom && (p.preset == "rect" || p.preset == "roundRect") {
+			continue
+		}
+		pts, closed := ooxChartSamplePathPoints(p.path)
+		if !closed || len(pts) < 5 {
+			continue
+		}
+		ck, ok := ooxChartColorKey(p.fill)
+		if !ok {
+			continue
+		}
+		pieCands = append(pieCands, pieCand{pathIdx: pi, pts: pts, colorKey: ck, fill: p.fill})
+	}
+	if len(pieCands) >= 2 {
+		type centerVote struct {
+			pt       gfxgo.Point
+			count    int
+			lastPath int
+		}
+		type voteCell struct {
+			gx, gy int
+		}
+		var votes []centerVote
+		grid := make(map[voteCell][]int, len(pieCands)*4)
+		for pi, pc := range pieCands {
+			for _, pt := range pc.pts {
+				gx := int(math.Floor(pt.X * 0.25))
+				gy := int(math.Floor(pt.Y * 0.25))
+				matched := -1
+				for oy := -1; oy <= 1; oy++ {
+					for ox := -1; ox <= 1; ox++ {
+						for _, vi := range grid[voteCell{gx: gx + ox, gy: gy + oy}] {
+							if matched >= 0 && vi >= matched {
+								continue
+							}
+							dx := pt.X - votes[vi].pt.X
+							dy := pt.Y - votes[vi].pt.Y
+							if dx*dx+dy*dy <= 16.0 {
+								matched = vi
+							}
+						}
+					}
+				}
+				if matched >= 0 {
+					if votes[matched].lastPath != pi {
+						votes[matched].count++
+						votes[matched].lastPath = pi
+					}
+				} else {
+					vi := len(votes)
+					votes = append(votes, centerVote{pt: pt, count: 1, lastPath: pi})
+					cell := voteCell{gx: gx, gy: gy}
+					grid[cell] = append(grid[cell], vi)
+				}
+			}
+		}
+		bestCenter := gfxgo.Point{}
+		bestVotes := 0
+		for _, v := range votes {
+			if v.count > bestVotes {
+				bestVotes = v.count
+				bestCenter = v.pt
+			}
+		}
+		if bestVotes >= 2 {
+			type pieWedge struct {
+				startDeg float64
+				midRad   float64
+				sweepDeg float64
+				radius   float64
+				colorKey uint32
+				fill     *ooxgo.ScenePaint
+				bounds   gfxgo.Rect
+			}
+			var wedges []pieWedge
+			radii := make([]float64, 0, len(pieCands))
+			for _, pc := range pieCands {
+				hasCenter := false
+				var arcPts []gfxgo.Point
+				var arcDists []float64
+				for _, pt := range pc.pts {
+					dx, dy := pt.X-bestCenter.X, pt.Y-bestCenter.Y
+					d2 := dx*dx + dy*dy
+					if d2 <= 20.25 {
+						hasCenter = true
+					} else if d2 >= 196.0 {
+						arcPts = append(arcPts, pt)
+						arcDists = append(arcDists, math.Sqrt(d2))
+					}
+				}
+				if !hasCenter || len(arcPts) < 3 {
+					continue
+				}
+				dists := slices.Clone(arcDists)
+				sort.Float64s(dists)
+				medR := dists[len(dists)/2]
+				if medR < 16.0 {
+					continue
+				}
+				tolR := max(medR*0.14, 3.0)
+				onArc := 0
+				for _, d := range dists {
+					if math.Abs(d-medR) <= tolR {
+						onArc++
+					}
+				}
+				if onArc*5 < len(dists)*3 {
+					continue
+				}
+				var filtered []gfxgo.Point
+				for i, pt := range arcPts {
+					if math.Abs(arcDists[i]-medR) <= tolR {
+						filtered = append(filtered, pt)
+					}
+				}
+				if len(filtered) < 2 {
+					continue
+				}
+				totalAng := 0.0
+				a0 := math.Atan2(filtered[0].Y-bestCenter.Y, filtered[0].X-bestCenter.X)
+				prevA := a0
+				for _, pt := range filtered[1:] {
+					a := math.Atan2(pt.Y-bestCenter.Y, pt.X-bestCenter.X)
+					da := a - prevA
+					for da > math.Pi {
+						da -= 2 * math.Pi
+					}
+					for da < -math.Pi {
+						da += 2 * math.Pi
+					}
+					totalAng += da
+					prevA = a
+				}
+				sweepDeg := math.Abs(totalAng) * 180.0 / math.Pi
+				if sweepDeg < 3.0 || sweepDeg > 358.0 {
+					continue
+				}
+				midRad := a0 + totalAng*0.5
+				startDeg := a0 * 180.0 / math.Pi
+				if startDeg < 0 {
+					startDeg += 360.0
+				}
+				wedges = append(wedges, pieWedge{
+					startDeg: startDeg,
+					midRad:   midRad,
+					sweepDeg: sweepDeg,
+					radius:   medR,
+					colorKey: pc.colorKey,
+					fill:     pc.fill,
+					bounds:   paths[pc.pathIdx].bounds,
+				})
+				radii = append(radii, medR)
+			}
+			if len(wedges) >= 2 {
+				sort.Float64s(radii)
+				pieR := radii[len(radii)/2]
+				totalSweep := 0.0
+				distinctClr := make(map[uint32]bool)
+				validR := true
+				var pieBox gfxgo.Rect
+				for i, w := range wedges {
+					if math.Abs(w.radius-pieR) > max(pieR*0.18, 5.0) {
+						validR = false
+						break
+					}
+					totalSweep += w.sweepDeg
+					distinctClr[w.colorKey] = true
+					if i == 0 {
+						pieBox = w.bounds
+					} else {
+						pieBox = pieBox.Union(w.bounds)
+					}
+				}
+				if validR && totalSweep >= 338.0 && totalSweep <= 378.0 && (len(distinctClr) >= 2 || len(wedges) >= 3) {
+					slices.SortFunc(wedges, func(a, b pieWedge) int { return cmp.Compare(a.startDeg, b.startDeg) })
+					outBox := bounds
+					title := extractTitle(pieBox, &outBox)
+					legendMap := matchLegendNames(pieBox, &outBox)
+					cats := make([]string, len(wedges))
+					vals := make([]float64, len(wedges))
+					dps := make([]ooxgo.ChartDataPoint, len(wedges))
+					hasAnyLabel := len(legendMap) > 0
+					for wi, w := range wedges {
+						vals[wi] = math.Round((w.sweepDeg/totalSweep)*1000.0) / 10.0
+						if nm, ok := legendMap[w.colorKey]; ok {
+							cats[wi] = nm
+						}
+						if w.fill != nil {
+							cp := *w.fill
+							dps[wi] = ooxgo.ChartDataPoint{Index: wi, Fill: &cp}
+						}
+						bestSI := -1
+						bestScore := math.Inf(1)
+						for si, sp := range spans {
+							if usedSpan[si] {
+								continue
+							}
+							dx := sp.bounds.Center().X - bestCenter.X
+							dy := sp.bounds.Center().Y - bestCenter.Y
+							dist := math.Hypot(dx, dy)
+							if dist < pieR*0.15 || dist > pieR*2.0+42.0 {
+								continue
+							}
+							ang := math.Atan2(dy, dx)
+							da := math.Abs(ang - w.midRad)
+							for da > math.Pi {
+								da = math.Abs(da - 2*math.Pi)
+							}
+							if da > max((w.sweepDeg*0.5+14.0)*math.Pi/180.0, 0.35) {
+								continue
+							}
+							score := da*120.0 + math.Abs(dist-pieR*0.85)
+							if score < bestScore {
+								bestScore = score
+								bestSI = si
+							}
+						}
+						if bestSI >= 0 {
+							consumeSpan(bestSI, &outBox)
+							hasAnyLabel = true
+							lbl := spans[bestSI].text
+							if fv, okN := ooxChartParseLabelNumber(lbl); okN {
+								if !strings.ContainsRune(lbl, '%') || math.Abs(fv-vals[wi]) <= 3.0 {
+									vals[wi] = fv
+								}
+							} else {
+								fields := strings.Fields(lbl)
+								if len(fields) >= 2 {
+									if fv, okN := ooxChartParseLabelNumber(fields[len(fields)-1]); okN {
+										if cats[wi] == "" {
+											cats[wi] = strings.Join(fields[:len(fields)-1], " ")
+										}
+										if !strings.ContainsRune(fields[len(fields)-1], '%') || math.Abs(fv-vals[wi]) <= 3.0 {
+											vals[wi] = fv
+										}
+									} else if cats[wi] == "" {
+										cats[wi] = lbl
+									}
+								} else if cats[wi] == "" {
+									cats[wi] = lbl
+								}
+							}
+						}
+						if cats[wi] == "" {
+							cats[wi] = fmt.Sprintf("类别%d", wi+1)
+						}
+					}
+					vary := true
+					ch := &ooxgo.Chart{
+						Type:       ooxgo.ChartPie,
+						Title:      title,
+						VaryColors: &vary,
+						Legend:     ooxgo.ChartLegend{Position: "b"},
+						DataLabels: &ooxgo.ChartDataLabels{ShowPercent: hasAnyLabel, ShowCategory: false},
+						Series: []ooxgo.ChartSeries{{
+							Name:       title,
+							Categories: cats,
+							Values:     vals,
+							DataPoints: dps,
+						}},
+					}
+					if ch.Series[0].Name == "" {
+						ch.Series[0].Name = "占比"
+					}
+					return ch, outBox, consumed, true
+				}
+			}
+		}
+	}
+	type axisSeg struct {
+		x0, y0, x1, y1 float64
+		pathIdx        int
+	}
+	var hLines, vLines []axisSeg
+	for pi, p := range paths {
+		if p.isLine {
+			dx, dy := math.Abs(p.p1.X-p.p0.X), math.Abs(p.p1.Y-p.p0.Y)
+			if dy <= 2.0 && dx >= 24.0 {
+				hLines = append(hLines, axisSeg{x0: min(p.p0.X, p.p1.X), y0: 0.5 * (p.p0.Y + p.p1.Y), x1: max(p.p0.X, p.p1.X), y1: 0.5 * (p.p0.Y + p.p1.Y), pathIdx: pi})
+			} else if dx <= 2.0 && dy >= 24.0 {
+				vLines = append(vLines, axisSeg{x0: 0.5 * (p.p0.X + p.p1.X), y0: min(p.p0.Y, p.p1.Y), x1: 0.5 * (p.p0.X + p.p1.X), y1: max(p.p0.Y, p.p1.Y), pathIdx: pi})
+			}
+			continue
+		}
+		if !p.custom && (p.preset == "rect" || p.preset == "roundRect") {
+			if p.bounds.Height() <= 2.2 && p.bounds.Width() >= 24.0 {
+				cy := p.bounds.Center().Y
+				hLines = append(hLines, axisSeg{x0: p.bounds.Min.X, y0: cy, x1: p.bounds.Max.X, y1: cy, pathIdx: pi})
+			} else if p.bounds.Width() <= 2.2 && p.bounds.Height() >= 24.0 {
+				cx := p.bounds.Center().X
+				vLines = append(vLines, axisSeg{x0: cx, y0: p.bounds.Min.Y, x1: cx, y1: p.bounds.Max.Y, pathIdx: pi})
+			}
+			continue
+		}
+		if p.custom && !p.path.Empty() && p.fill == nil {
+			pts, closed := ooxChartSamplePathPoints(p.path)
+			if !closed && len(pts) == 3 {
+				for k := 1; k < len(pts); k++ {
+					dx, dy := math.Abs(pts[k].X-pts[k-1].X), math.Abs(pts[k].Y-pts[k-1].Y)
+					if dy <= 2.0 && dx >= 24.0 {
+						hLines = append(hLines, axisSeg{x0: min(pts[k-1].X, pts[k].X), y0: 0.5 * (pts[k-1].Y + pts[k].Y), x1: max(pts[k-1].X, pts[k].X), y1: 0.5 * (pts[k-1].Y + pts[k].Y), pathIdx: pi})
+					} else if dx <= 2.0 && dy >= 24.0 {
+						vLines = append(vLines, axisSeg{x0: 0.5 * (pts[k-1].X + pts[k].X), y0: min(pts[k-1].Y, pts[k].Y), x1: 0.5 * (pts[k-1].X + pts[k].X), y1: max(pts[k-1].Y, pts[k].Y), pathIdx: pi})
+					}
+				}
+			}
+		}
+	}
+	calibrateYScale := func(plotRect gfxgo.Rect, outBox *gfxgo.Rect) (float64, float64, int, bool) {
+		type tickPt struct {
+			spanIdx int
+			y       float64
+			val     float64
+		}
+		var ticks []tickPt
+		for si, sp := range spans {
+			if usedSpan[si] {
+				continue
+			}
+			if sp.bounds.Max.X <= plotRect.Min.X+4.0 && plotRect.Min.X-sp.bounds.Max.X <= 48.0 && sp.bounds.Center().Y >= plotRect.Min.Y-12.0 && sp.bounds.Center().Y <= plotRect.Max.Y+12.0 {
+				if v, ok := ooxChartParseLabelNumber(sp.text); ok {
+					ticks = append(ticks, tickPt{spanIdx: si, y: sp.bounds.Center().Y, val: v})
+				}
+			}
+		}
+		if len(ticks) < 2 {
+			return 0, 0, len(ticks), false
+		}
+		slices.SortFunc(ticks, func(a, b tickPt) int { return cmp.Compare(b.y, a.y) })
+		sumX, sumY, sumXX, sumXY := 0.0, 0.0, 0.0, 0.0
+		n := float64(len(ticks))
+		for _, t := range ticks {
+			h := plotRect.Max.Y - t.y
+			sumX += h
+			sumY += t.val
+			sumXX += h * h
+			sumXY += h * t.val
+		}
+		denom := n*sumXX - sumX*sumX
+		if math.Abs(denom) < 1e-6 {
+			return 0, 0, len(ticks), false
+		}
+		slope := (n*sumXY - sumX*sumY) / denom
+		intercept := (sumY - slope*sumX) / n
+		if slope <= 1e-6 {
+			return 0, 0, len(ticks), false
+		}
+		meanY := sumY / n
+		ssTot, ssRes := 0.0, 0.0
+		for _, t := range ticks {
+			pred := intercept + slope*(plotRect.Max.Y-t.y)
+			ssTot += (t.val - meanY) * (t.val - meanY)
+			ssRes += (t.val - pred) * (t.val - pred)
+		}
+		if ssTot > 1e-6 && ssRes/ssTot > 0.04 {
+			return 0, 0, len(ticks), false
+		}
+		for _, t := range ticks {
+			consumeSpan(t.spanIdx, outBox)
+		}
+		return slope, intercept, len(ticks), true
+	}
+	calibrateXScale := func(plotRect gfxgo.Rect, outBox *gfxgo.Rect) (float64, float64, int, bool) {
+		type tickPt struct {
+			spanIdx int
+			x       float64
+			val     float64
+		}
+		var ticks []tickPt
+		for si, sp := range spans {
+			if usedSpan[si] {
+				continue
+			}
+			if sp.bounds.Min.Y >= plotRect.Max.Y-4.0 && sp.bounds.Min.Y-plotRect.Max.Y <= 30.0 && sp.bounds.Center().X >= plotRect.Min.X-14.0 && sp.bounds.Center().X <= plotRect.Max.X+14.0 {
+				if v, ok := ooxChartParseLabelNumber(sp.text); ok {
+					ticks = append(ticks, tickPt{spanIdx: si, x: sp.bounds.Center().X, val: v})
+				}
+			}
+		}
+		if len(ticks) < 2 {
+			return 0, 0, len(ticks), false
+		}
+		sumX, sumY, sumXX, sumXY := 0.0, 0.0, 0.0, 0.0
+		n := float64(len(ticks))
+		for _, t := range ticks {
+			w := t.x - plotRect.Min.X
+			sumX += w
+			sumY += t.val
+			sumXX += w * w
+			sumXY += w * t.val
+		}
+		denom := n*sumXX - sumX*sumX
+		if math.Abs(denom) < 1e-6 {
+			return 0, 0, len(ticks), false
+		}
+		slope := (n*sumXY - sumX*sumY) / denom
+		intercept := (sumY - slope*sumX) / n
+		if slope <= 1e-6 {
+			return 0, 0, len(ticks), false
+		}
+		meanY := sumY / n
+		ssTot, ssRes := 0.0, 0.0
+		for _, t := range ticks {
+			pred := intercept + slope*(t.x-plotRect.Min.X)
+			ssTot += (t.val - meanY) * (t.val - meanY)
+			ssRes += (t.val - pred) * (t.val - pred)
+		}
+		if ssTot > 1e-6 && ssRes/ssTot > 0.04 {
+			return 0, 0, len(ticks), false
+		}
+		for _, t := range ticks {
+			consumeSpan(t.spanIdx, outBox)
+		}
+		return slope, intercept, len(ticks), true
+	}
+	type barRect struct {
+		bounds   gfxgo.Rect
+		colorKey uint32
+		fill     *ooxgo.ScenePaint
+	}
+	var candBars []barRect
+	for _, p := range paths {
+		if p.isLine || p.custom || (p.preset != "rect" && p.preset != "roundRect") || p.fill == nil {
+			continue
+		}
+		bw, bh := p.bounds.Width(), p.bounds.Height()
+		if bw < 3.0 || bh < 2.5 || (bw >= bounds.Width()*0.82 && bh >= bounds.Height()*0.82) {
+			continue
+		}
+		ck, ok := ooxChartColorKey(p.fill)
+		if !ok {
+			continue
+		}
+		hasLongInsideText := false
+		for _, sp := range spans {
+			if ooxBoxCenterInRect(sp.bounds, p.bounds) {
+				if _, isNum := ooxChartParseLabelNumber(sp.text); !isNum && utf8.RuneCountInString(sp.text) > 3 {
+					hasLongInsideText = true
+					break
+				}
+			}
+		}
+		if hasLongInsideText {
+			continue
+		}
+		candBars = append(candBars, barRect{bounds: p.bounds, colorKey: ck, fill: p.fill})
+	}
+	if len(candBars) >= 2 && len(hLines) >= 1 {
+		bestBaseY := 0.0
+		var vBars []barRect
+		for _, hl := range hLines {
+			if hl.x1-hl.x0 < bounds.Width()*0.40 {
+				continue
+			}
+			var matched []barRect
+			for _, b := range candBars {
+				if b.bounds.Width() > bounds.Width()*0.38 || b.bounds.Min.X < hl.x0-6.0 || b.bounds.Max.X > hl.x1+6.0 {
+					continue
+				}
+				if math.Abs(b.bounds.Max.Y-hl.y0) <= 4.0 && b.bounds.Height() >= 3.0 {
+					matched = append(matched, b)
+				}
+			}
+			if len(matched) > len(vBars) {
+				vBars = matched
+				bestBaseY = hl.y0
+			}
+		}
+		if len(vBars) >= 2 {
+			minW, maxW, sumW := math.Inf(1), 0.0, 0.0
+			minBX, maxBX, minBY := math.Inf(1), math.Inf(-1), math.Inf(1)
+			for _, b := range vBars {
+				w := b.bounds.Width()
+				minW = min(minW, w)
+				maxW = max(maxW, w)
+				sumW += w
+				minBX = min(minBX, b.bounds.Min.X)
+				maxBX = max(maxBX, b.bounds.Max.X)
+				minBY = min(minBY, b.bounds.Min.Y)
+			}
+			avgW := sumW / float64(len(vBars))
+			plotMinX, plotMaxX, plotMinY := minBX, maxBX, minBY
+			hasAxisSupport := false
+			for _, hl := range hLines {
+				if math.Abs(hl.y0-bestBaseY) <= 4.0 && hl.x1-hl.x0 >= (maxBX-minBX)*0.80 {
+					plotMinX = min(plotMinX, hl.x0)
+					plotMaxX = max(plotMaxX, hl.x1)
+				}
+			}
+			for _, vl := range vLines {
+				if vl.x0 <= minBX+10.0 && vl.y1 >= bestBaseY-6.0 && vl.y1-vl.y0 >= (bestBaseY-minBY)*0.60 {
+					hasAxisSupport = true
+					plotMinX = min(plotMinX, vl.x0)
+					plotMinY = min(plotMinY, vl.y0)
+				}
+			}
+			gridCount := 0
+			for _, hl := range hLines {
+				if hl.y0 < bestBaseY-8.0 && hl.x1-hl.x0 >= (plotMaxX-plotMinX)*0.75 {
+					gridCount++
+					plotMinY = min(plotMinY, hl.y0)
+				}
+			}
+			if gridCount >= 2 {
+				hasAxisSupport = true
+			}
+			plotRect := gfxgo.Rect{Min: gfxgo.Pt(plotMinX, plotMinY), Max: gfxgo.Pt(plotMaxX, bestBaseY)}
+			if maxW <= minW*2.2+4.0 {
+				slices.SortFunc(vBars, func(a, b barRect) int { return cmp.Compare(a.bounds.Min.X, b.bounds.Min.X) })
+				type barGroup struct {
+					bars    []barRect
+					centerX float64
+				}
+				var groups []barGroup
+				for _, b := range vBars {
+					if len(groups) > 0 {
+						last := &groups[len(groups)-1]
+						prevB := last.bars[len(last.bars)-1]
+						if b.bounds.Min.X-prevB.bounds.Max.X <= max(avgW*0.55, 5.0) && b.colorKey != prevB.colorKey {
+							last.bars = append(last.bars, b)
+							continue
+						}
+					}
+					groups = append(groups, barGroup{bars: []barRect{b}})
+				}
+				for gi := range groups {
+					gMinX, gMaxX := groups[gi].bars[0].bounds.Min.X, groups[gi].bars[0].bounds.Max.X
+					for _, b := range groups[gi].bars[1:] {
+						gMinX = min(gMinX, b.bounds.Min.X)
+						gMaxX = max(gMaxX, b.bounds.Max.X)
+					}
+					groups[gi].centerX = 0.5 * (gMinX + gMaxX)
+				}
+				spacingOK := len(groups) >= 2
+				if len(groups) >= 3 {
+					minStep, maxStep := math.Inf(1), 0.0
+					for gi := 1; gi < len(groups); gi++ {
+						st := groups[gi].centerX - groups[gi-1].centerX
+						minStep = min(minStep, st)
+						maxStep = max(maxStep, st)
+					}
+					if minStep <= 0 || maxStep > minStep*1.75+10.0 {
+						spacingOK = false
+					}
+				}
+				if spacingOK {
+					outBox := bounds
+					ySlope, yIntercept, yTickCnt, hasYScale := calibrateYScale(plotRect, &outBox)
+					if yTickCnt >= 2 {
+						hasAxisSupport = true
+					}
+					if hasAxisSupport {
+						var seriesKeys []uint32
+						seriesFills := make(map[uint32]*ooxgo.ScenePaint)
+						for _, g := range groups {
+							for _, b := range g.bars {
+								if _, exists := seriesFills[b.colorKey]; !exists {
+									seriesKeys = append(seriesKeys, b.colorKey)
+									seriesFills[b.colorKey] = b.fill
+								}
+							}
+						}
+						if len(seriesKeys) > 0 && len(seriesKeys) <= 8 {
+							title := extractTitle(plotRect, &outBox)
+							legendNames := matchLegendNames(plotRect, &outBox)
+							cats := make([]string, len(groups))
+							catHits := 0
+							for gi, g := range groups {
+								bestSI := -1
+								bestDX := math.Inf(1)
+								for si, sp := range spans {
+									if usedSpan[si] {
+										continue
+									}
+									if sp.bounds.Min.Y >= bestBaseY-2.0 && sp.bounds.Min.Y-bestBaseY <= 30.0 {
+										dx := math.Abs(sp.bounds.Center().X - g.centerX)
+										if dx <= max(avgW*float64(len(g.bars))*1.5, 28.0) && dx < bestDX {
+											bestDX = dx
+											bestSI = si
+										}
+									}
+								}
+								if bestSI >= 0 {
+									consumeSpan(bestSI, &outBox)
+									cats[gi] = spans[bestSI].text
+									catHits++
+								} else {
+									cats[gi] = fmt.Sprintf("类别%d", gi+1)
+								}
+							}
+							seriesList := make([]ooxgo.ChartSeries, len(seriesKeys))
+							valLabelHits := 0
+							for siKey, ck := range seriesKeys {
+								vals := make([]float64, len(groups))
+								for gi, g := range groups {
+									var matched *barRect
+									for bi := range g.bars {
+										if g.bars[bi].colorKey == ck {
+											matched = &g.bars[bi]
+											break
+										}
+									}
+									if matched == nil {
+										continue
+									}
+									val := math.Round(matched.bounds.Height()*10.0) / 10.0
+									if hasYScale {
+										val = math.Round((yIntercept+ySlope*matched.bounds.Height())*100.0) / 100.0
+									}
+									bestLbl := -1
+									bestDist := math.Inf(1)
+									for sIdx, sp := range spans {
+										if usedSpan[sIdx] {
+											continue
+										}
+										if sp.bounds.Max.Y <= matched.bounds.Min.Y+4.0 && matched.bounds.Min.Y-sp.bounds.Max.Y <= 20.0 && math.Abs(sp.bounds.Center().X-matched.bounds.Center().X) <= max(matched.bounds.Width()*0.9, 14.0) {
+											if _, okN := ooxChartParseLabelNumber(sp.text); okN {
+												d := matched.bounds.Min.Y - sp.bounds.Max.Y
+												if d < bestDist {
+													bestDist = d
+													bestLbl = sIdx
+												}
+											}
+										}
+									}
+									if bestLbl >= 0 {
+										if fv, okN := ooxChartParseLabelNumber(spans[bestLbl].text); okN {
+											val = fv
+											consumeSpan(bestLbl, &outBox)
+											valLabelHits++
+										}
+									}
+									vals[gi] = val
+								}
+								sName := legendNames[ck]
+								if sName == "" {
+									if len(seriesKeys) == 1 && title != "" {
+										sName = title
+									} else {
+										sName = fmt.Sprintf("系列%d", siKey+1)
+									}
+								}
+								var fillCopy *ooxgo.ScenePaint
+								if f := seriesFills[ck]; f != nil {
+									cp := *f
+									fillCopy = &cp
+								}
+								seriesList[siKey] = ooxgo.ChartSeries{
+									Name:       sName,
+									Categories: cats,
+									Values:     vals,
+									Fill:       fillCopy,
+								}
+							}
+							if hasYScale || valLabelHits*2 >= len(vBars) || catHits*2 >= len(groups) {
+								legendPos := "b"
+								if len(seriesList) == 1 && len(legendNames) == 0 {
+									legendPos = "none"
+								}
+								ch := &ooxgo.Chart{
+									Type:       ooxgo.ChartBar,
+									Grouping:   "clustered",
+									Title:      title,
+									Legend:     ooxgo.ChartLegend{Position: legendPos},
+									Series:     seriesList,
+									DataLabels: &ooxgo.ChartDataLabels{ShowValue: valLabelHits > 0},
+								}
+								return ch, outBox, consumed, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(candBars) >= 2 && len(vLines) >= 1 {
+		bestBaseX := 0.0
+		var hBars []barRect
+		for _, vl := range vLines {
+			if vl.y1-vl.y0 < bounds.Height()*0.40 {
+				continue
+			}
+			var matched []barRect
+			for _, b := range candBars {
+				if b.bounds.Height() > bounds.Height()*0.38 || b.bounds.Min.Y < vl.y0-6.0 || b.bounds.Max.Y > vl.y1+6.0 {
+					continue
+				}
+				if math.Abs(b.bounds.Min.X-vl.x0) <= 4.0 && b.bounds.Width() >= 4.0 {
+					matched = append(matched, b)
+				}
+			}
+			if len(matched) > len(hBars) {
+				hBars = matched
+				bestBaseX = vl.x0
+			}
+		}
+		if len(hBars) >= 2 {
+			minH, maxH, sumH := math.Inf(1), 0.0, 0.0
+			minBY, maxBY, maxBX := math.Inf(1), math.Inf(-1), math.Inf(-1)
+			for _, b := range hBars {
+				h := b.bounds.Height()
+				minH = min(minH, h)
+				maxH = max(maxH, h)
+				sumH += h
+				minBY = min(minBY, b.bounds.Min.Y)
+				maxBY = max(maxBY, b.bounds.Max.Y)
+				maxBX = max(maxBX, b.bounds.Max.X)
+			}
+			avgH := sumH / float64(len(hBars))
+			plotMinY, plotMaxY, plotMaxX := minBY, maxBY, maxBX
+			hasAxisSupport := false
+			for _, vl := range vLines {
+				if math.Abs(vl.x0-bestBaseX) <= 4.0 && vl.y1-vl.y0 >= (maxBY-minBY)*0.80 {
+					plotMinY = min(plotMinY, vl.y0)
+					plotMaxY = max(plotMaxY, vl.y1)
+				}
+			}
+			for _, hl := range hLines {
+				if hl.y0 >= maxBY-10.0 && hl.x0 <= bestBaseX+6.0 && hl.x1-hl.x0 >= (maxBX-bestBaseX)*0.60 {
+					hasAxisSupport = true
+					plotMaxY = max(plotMaxY, hl.y0)
+					plotMaxX = max(plotMaxX, hl.x1)
+				}
+			}
+			plotRect := gfxgo.Rect{Min: gfxgo.Pt(bestBaseX, plotMinY), Max: gfxgo.Pt(plotMaxX, plotMaxY)}
+			if maxH <= minH*2.2+4.0 {
+				slices.SortFunc(hBars, func(a, b barRect) int { return cmp.Compare(a.bounds.Min.Y, b.bounds.Min.Y) })
+				outBox := bounds
+				xSlope, xIntercept, xTickCnt, hasXScale := calibrateXScale(plotRect, &outBox)
+				if xTickCnt >= 2 {
+					hasAxisSupport = true
+				}
+				if hasAxisSupport {
+					title := extractTitle(plotRect, &outBox)
+					cats := make([]string, len(hBars))
+					vals := make([]float64, len(hBars))
+					catHits, valHits := 0, 0
+					for i, b := range hBars {
+						bestCat := -1
+						bestDY := math.Inf(1)
+						for si, sp := range spans {
+							if usedSpan[si] {
+								continue
+							}
+							if sp.bounds.Max.X <= bestBaseX+2.0 && bestBaseX-sp.bounds.Max.X <= 64.0 {
+								dy := math.Abs(sp.bounds.Center().Y - b.bounds.Center().Y)
+								if dy <= max(avgH*0.9, 14.0) && dy < bestDY {
+									bestDY = dy
+									bestCat = si
+								}
+							}
+						}
+						if bestCat >= 0 {
+							consumeSpan(bestCat, &outBox)
+							cats[i] = spans[bestCat].text
+							catHits++
+						} else {
+							cats[i] = fmt.Sprintf("类别%d", i+1)
+						}
+						val := math.Round(b.bounds.Width()*10.0) / 10.0
+						if hasXScale {
+							val = math.Round((xIntercept+xSlope*b.bounds.Width())*100.0) / 100.0
+						}
+						for si, sp := range spans {
+							if usedSpan[si] {
+								continue
+							}
+							if sp.bounds.Min.X >= b.bounds.Max.X-2.0 && sp.bounds.Min.X-b.bounds.Max.X <= 24.0 && math.Abs(sp.bounds.Center().Y-b.bounds.Center().Y) <= max(avgH*0.8, 12.0) {
+								if fv, okN := ooxChartParseLabelNumber(sp.text); okN {
+									val = fv
+									consumeSpan(si, &outBox)
+									valHits++
+									break
+								}
+							}
+						}
+						vals[i] = val
+					}
+					if hasXScale || valHits*2 >= len(hBars) || catHits*2 >= len(hBars) {
+						var fillCopy *ooxgo.ScenePaint
+						if hBars[0].fill != nil {
+							cp := *hBars[0].fill
+							fillCopy = &cp
+						}
+						sName := title
+						if sName == "" {
+							sName = "系列1"
+						}
+						ch := &ooxgo.Chart{
+							Type:       ooxgo.ChartBarHorizontal,
+							Grouping:   "clustered",
+							Title:      title,
+							Legend:     ooxgo.ChartLegend{Position: "none"},
+							DataLabels: &ooxgo.ChartDataLabels{ShowValue: valHits > 0},
+							Series: []ooxgo.ChartSeries{{
+								Name:       sName,
+								Categories: cats,
+								Values:     vals,
+								Fill:       fillCopy,
+							}},
+						}
+						return ch, outBox, consumed, true
+					}
+				}
+			}
+		}
+	}
+	if len(hLines) >= 1 {
+		var mainXAxis axisSeg
+		hasXAxis := false
+		for _, hl := range hLines {
+			if hl.x1-hl.x0 >= bounds.Width()*0.45 && (!hasXAxis || hl.y0 > mainXAxis.y0) {
+				mainXAxis = hl
+				hasXAxis = true
+			}
+		}
+		if hasXAxis {
+			plotMinX, plotMaxX, plotMaxY := mainXAxis.x0, mainXAxis.x1, mainXAxis.y0
+			plotMinY := bounds.Min.Y
+			hasYAxis := false
+			for _, vl := range vLines {
+				if vl.x0 <= mainXAxis.x0+12.0 && vl.y1 >= mainXAxis.y0-8.0 && vl.y1-vl.y0 >= bounds.Height()*0.35 {
+					hasYAxis = true
+					plotMinX = min(plotMinX, vl.x0)
+					plotMinY = vl.y0
+				}
+			}
+			gridCnt := 0
+			for _, hl := range hLines {
+				if hl.y0 < mainXAxis.y0-8.0 && hl.x1-hl.x0 >= (mainXAxis.x1-mainXAxis.x0)*0.80 {
+					gridCnt++
+					plotMinY = min(plotMinY, hl.y0)
+				}
+			}
+			if hasYAxis || gridCnt >= 2 {
+				plotRect := gfxgo.Rect{Min: gfxgo.Pt(plotMinX, plotMinY), Max: gfxgo.Pt(plotMaxX, plotMaxY)}
+				expPlot := gfxgo.Rect{Min: gfxgo.Pt(plotRect.Min.X-6.0, plotRect.Min.Y-6.0), Max: gfxgo.Pt(plotRect.Max.X+6.0, plotRect.Max.Y+6.0)}
+				type lineSeriesCand struct {
+					pts      []gfxgo.Point
+					colorKey uint32
+					stroke   *ooxgo.SceneStroke
+				}
+				var lineSeries []lineSeriesCand
+				type rawSeg struct {
+					p0, p1   gfxgo.Point
+					colorKey uint32
+					stroke   *ooxgo.SceneStroke
+				}
+				var looseSegs []rawSeg
+				for _, p := range paths {
+					if p.stroke == nil || p.fill != nil {
+						continue
+					}
+					if p.isLine {
+						if !ooxBoxCenterInRect(p.bounds, expPlot) {
+							continue
+						}
+						if math.Abs(p.p1.Y-p.p0.Y) <= 1.5 && math.Abs(p.p1.X-p.p0.X) >= plotRect.Width()*0.75 {
+							continue
+						}
+						if math.Abs(p.p1.X-p.p0.X) <= 1.5 && math.Abs(p.p1.Y-p.p0.Y) >= plotRect.Height()*0.55 {
+							continue
+						}
+						a, b := p.p0, p.p1
+						if b.X < a.X {
+							a, b = b, a
+						}
+						if b.X-a.X <= 1.0 {
+							continue
+						}
+						ck, ok := ooxChartColorKey(&p.stroke.Paint)
+						if !ok {
+							ck = 0
+						}
+						looseSegs = append(looseSegs, rawSeg{p0: a, p1: b, colorKey: ck, stroke: p.stroke})
+						continue
+					}
+					if p.custom && !p.path.Empty() && ooxRectContainsRect(expPlot, p.bounds, 4.0) {
+						pts, closed := ooxChartSamplePathPoints(p.path)
+						if closed || len(pts) < 3 {
+							continue
+						}
+						mono := true
+						for k := 1; k < len(pts); k++ {
+							if pts[k].X <= pts[k-1].X+0.5 {
+								mono = false
+								break
+							}
+						}
+						if !mono {
+							continue
+						}
+						ck, _ := ooxChartColorKey(&p.stroke.Paint)
+						lineSeries = append(lineSeries, lineSeriesCand{pts: pts, colorKey: ck, stroke: p.stroke})
+					}
+				}
+				if len(looseSegs) >= 2 {
+					byClr := make(map[uint32][]rawSeg)
+					var clrOrder []uint32
+					for _, sg := range looseSegs {
+						if _, exists := byClr[sg.colorKey]; !exists {
+							clrOrder = append(clrOrder, sg.colorKey)
+						}
+						byClr[sg.colorKey] = append(byClr[sg.colorKey], sg)
+					}
+					for _, ck := range clrOrder {
+						segs := byClr[ck]
+						slices.SortFunc(segs, func(a, b rawSeg) int { return cmp.Compare(a.p0.X, b.p0.X) })
+						chain := []gfxgo.Point{segs[0].p0, segs[0].p1}
+						for _, sg := range segs[1:] {
+							tail := chain[len(chain)-1]
+							if math.Hypot(sg.p0.X-tail.X, sg.p0.Y-tail.Y) <= 4.0 && sg.p1.X > tail.X+0.5 {
+								chain = append(chain, sg.p1)
+							}
+						}
+						if len(chain) >= 3 {
+							lineSeries = append(lineSeries, lineSeriesCand{pts: chain, colorKey: ck, stroke: segs[0].stroke})
+						}
+					}
+				}
+				if len(lineSeries) >= 1 && len(lineSeries) <= 6 {
+					refPts := lineSeries[0].pts
+					outBox := bounds
+					ySlope, yIntercept, _, hasYScale := calibrateYScale(plotRect, &outBox)
+					title := extractTitle(plotRect, &outBox)
+					legendNames := matchLegendNames(plotRect, &outBox)
+					cats := make([]string, len(refPts))
+					catHits := 0
+					for pi, pt := range refPts {
+						bestSI := -1
+						bestDX := math.Inf(1)
+						for si, sp := range spans {
+							if usedSpan[si] {
+								continue
+							}
+							if sp.bounds.Min.Y >= plotMaxY-2.0 && sp.bounds.Min.Y-plotMaxY <= 30.0 {
+								dx := math.Abs(sp.bounds.Center().X - pt.X)
+								if dx <= 28.0 && dx < bestDX {
+									bestDX = dx
+									bestSI = si
+								}
+							}
+						}
+						if bestSI >= 0 {
+							consumeSpan(bestSI, &outBox)
+							cats[pi] = spans[bestSI].text
+							catHits++
+						} else {
+							cats[pi] = fmt.Sprintf("点%d", pi+1)
+						}
+					}
+					seriesList := make([]ooxgo.ChartSeries, 0, len(lineSeries))
+					valHits := 0
+					for si, ls := range lineSeries {
+						if len(ls.pts) != len(refPts) {
+							continue
+						}
+						vals := make([]float64, len(ls.pts))
+						for pi, pt := range ls.pts {
+							h := plotMaxY - pt.Y
+							val := math.Round(h*10.0) / 10.0
+							if hasYScale {
+								val = math.Round((yIntercept+ySlope*h)*100.0) / 100.0
+							}
+							for sIdx, sp := range spans {
+								if usedSpan[sIdx] {
+									continue
+								}
+								if math.Abs(sp.bounds.Center().X-pt.X) <= 16.0 && sp.bounds.Max.Y <= pt.Y+6.0 && pt.Y-sp.bounds.Max.Y <= 20.0 {
+									if fv, okN := ooxChartParseLabelNumber(sp.text); okN {
+										val = fv
+										consumeSpan(sIdx, &outBox)
+										valHits++
+										break
+									}
+								}
+							}
+							vals[pi] = val
+						}
+						sName := legendNames[ls.colorKey]
+						if sName == "" {
+							if len(lineSeries) == 1 && title != "" {
+								sName = title
+							} else {
+								sName = fmt.Sprintf("系列%d", si+1)
+							}
+						}
+						var stCopy *ooxgo.SceneStroke
+						if ls.stroke != nil {
+							cp := *ls.stroke
+							stCopy = &cp
+						}
+						seriesList = append(seriesList, ooxgo.ChartSeries{
+							Name:       sName,
+							Categories: cats,
+							Values:     vals,
+							Stroke:     stCopy,
+							Marker:     "circle",
+						})
+					}
+					if len(seriesList) > 0 && (hasYScale || valHits >= 2 || catHits >= 2) {
+						legendPos := "b"
+						if len(seriesList) == 1 && len(legendNames) == 0 {
+							legendPos = "none"
+						}
+						ch := &ooxgo.Chart{
+							Type:       ooxgo.ChartLine,
+							Grouping:   "standard",
+							Title:      title,
+							Legend:     ooxgo.ChartLegend{Position: legendPos},
+							Series:     seriesList,
+							DataLabels: &ooxgo.ChartDataLabels{ShowValue: valHits > 0},
+						}
+						return ch, outBox, consumed, true
+					}
+				}
+			}
+		}
+	}
+	return nil, gfxgo.Rect{}, nil, false
+}
+
+// ooxExtractPageChartsContext 支持上下文取消与大规模路径防线保护的页面矢量聚类原生图表识别
+// 入参: ctx 取消上下文, ep 页面提取结果, texts 待匹配正文文本
+// 返回: []ooxExtractedChart 原生图表切片, map[int]bool 已消费路径下标集, map[int]bool 已消费文本order集
+func ooxExtractPageChartsContext(ctx context.Context, ep *ooxExtractedPage, texts []ooxExtractedText) ([]ooxExtractedChart, map[int]bool, map[int]bool) {
+	if ep == nil || len(ep.paths) < 2 {
+		return nil, nil, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, nil
+	}
+	var candIdx []int
+	for si, sp := range ep.paths {
+		if si&1023 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, nil, nil
+		}
+		if !finite(sp.bounds.Min.X) || !finite(sp.bounds.Min.Y) || !finite(sp.bounds.Max.X) || !finite(sp.bounds.Max.Y) {
+			continue
+		}
+		if sp.bounds.Width() >= ep.width*0.94 && sp.bounds.Height() >= ep.height*0.88 && sp.stroke == nil {
+			continue
+		}
+		if sp.bounds.Width() < 0.25 && sp.bounds.Height() < 0.25 {
+			continue
+		}
+		candIdx = append(candIdx, si)
+		if len(candIdx) > ooxMaxChartCandidatePaths {
+			return nil, nil, nil
+		}
+	}
+	if len(candIdx) < 2 {
+		return nil, nil, nil
+	}
+	sort.SliceStable(candIdx, func(i, j int) bool {
+		return ep.paths[candIdx[i]].bounds.Min.X < ep.paths[candIdx[j]].bounds.Min.X
+	})
+	parent := make([]int, len(candIdx))
+	for i := range parent {
+		parent[i] = i
+	}
+	find := func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	pad := max(10.0, ep.width*0.018)
+	pairSteps := 0
+	for a := 0; a < len(candIdx); a++ {
+		if a&63 == 0 && ctx != nil && ctx.Err() != nil {
+			return nil, nil, nil
+		}
+		ba := ep.paths[candIdx[a]].bounds
+		expA := gfxgo.Rect{Min: gfxgo.Pt(ba.Min.X-pad, ba.Min.Y-pad), Max: gfxgo.Pt(ba.Max.X+pad, ba.Max.Y+pad)}
+		for b := a + 1; b < len(candIdx); b++ {
+			bb := ep.paths[candIdx[b]].bounds
+			if bb.Min.X > expA.Max.X {
+				break
+			}
+			pairSteps++
+			if pairSteps&1023 == 0 && ctx != nil && ctx.Err() != nil {
+				return nil, nil, nil
+			}
+			if pairSteps > ooxMaxChartPairSteps {
+				return nil, nil, nil
+			}
+			ra := find(a)
+			rb := find(b)
+			if ra == rb {
+				continue
+			}
+			if !expA.Intersect(bb).Empty() {
+				parent[ra] = rb
+			}
+		}
+	}
+	groups := make(map[int][]int)
+	var groupOrder []int
+	for i := range candIdx {
+		r := find(i)
+		if _, ok := groups[r]; !ok {
+			groupOrder = append(groupOrder, r)
+		}
+		groups[r] = append(groups[r], candIdx[i])
+	}
+	var charts []ooxExtractedChart
+	usedPaths := make(map[int]bool)
+	usedTexts := make(map[int]bool)
+	for _, root := range groupOrder {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil, nil
+		}
+		gIdxs := groups[root]
+		if len(gIdxs) < 2 {
+			continue
+		}
+		sub := make([]ooxExtractedPath, 0, len(gIdxs))
+		ub := ep.paths[gIdxs[0]].bounds
+		minOrd := ep.paths[gIdxs[0]].order
+		for _, si := range gIdxs {
+			sp := ep.paths[si]
+			sub = append(sub, sp)
+			ub = ub.Union(sp.bounds)
+			if sp.order < minOrd {
+				minOrd = sp.order
+			}
+		}
+		padX := max(ub.Width()*0.45, 72.0)
+		padY := max(ub.Height()*0.45, 72.0)
+		textZone := gfxgo.Rect{
+			Min: gfxgo.Pt(ub.Min.X-padX, ub.Min.Y-padY),
+			Max: gfxgo.Pt(ub.Max.X+padX, ub.Max.Y+padY),
+		}
+		var remTexts []ooxExtractedText
+		for _, tx := range texts {
+			if !usedTexts[tx.order] && !tx.bounds.Intersect(textZone).Empty() {
+				remTexts = append(remTexts, tx)
+			}
+		}
+		if ch, chBox, chTextOrds, ok := ooxDetectStructuredChartCluster(sub, remTexts, ub); ok && ch != nil {
+			charts = append(charts, ooxExtractedChart{bounds: chBox, chart: ch, order: minOrd})
+			for _, si := range gIdxs {
+				usedPaths[si] = true
+			}
+			maps.Copy(usedTexts, chTextOrds)
+		}
+	}
+	return charts, usedPaths, usedTexts
+}
+
+// ooxWriteChartsToSheet 将单页识别出的原生结构化图表按锚点行列精确定位写入XLSX工作表
+// 入参: sh 目标工作表, charts 原生图表切片, ep 单页提取结果, usedRows 已占用行数, contentMinX 内容区左基准pt, anchors 行Y锚点切片
+func ooxWriteChartsToSheet(sh *ooxgo.Sheet, charts []ooxExtractedChart, ep *ooxExtractedPage, usedRows int, contentMinX float64, anchors []ooxXLSXRowAnchor) {
+	if sh == nil || len(charts) == 0 {
+		return
+	}
+	maxCol := 0
+	for c := range sh.ColWidths {
+		if c+1 > maxCol {
+			maxCol = c + 1
+		}
+	}
+	if maxCol <= 0 {
+		maxCol = 6
+	}
+	colW := func(c int) float64 {
+		if w, ok := sh.ColWidths[c]; ok && w > 0 {
+			return w
+		}
+		return 64.0
+	}
+	rowH := func(r int) float64 {
+		if h, ok := sh.RowHeights[r]; ok && h > 0 {
+			return h
+		}
+		return 18.0
+	}
+	resolveCol := func(xPt float64) (int, float64) {
+		relX := max(xPt-contentMinX, 0.0)
+		acc := 0.0
+		for c := 0; c < maxCol+16; c++ {
+			w := colW(c)
+			if acc+w > relX {
+				return c, max(relX-acc, 0.0)
+			}
+			acc += w
+		}
+		return maxCol, 0
+	}
+	resolveRow := func(yPt float64) (int, float64) {
+		if len(anchors) > 0 {
+			for i, a := range anchors {
+				if yPt <= a.maxY {
+					h := rowH(a.row)
+					span := max(a.maxY-a.minY, 1.0)
+					frac := min(max((yPt-a.minY)/span, 0.0), 1.0)
+					return a.row, frac * h
+				}
+				if i+1 < len(anchors) && yPt < anchors[i+1].minY {
+					return a.row, rowH(a.row) * 0.85
+				}
+			}
+			return anchors[len(anchors)-1].row + 1, 0
+		}
+		return max(usedRows, 0), 0
+	}
+	for i, ch := range charts {
+		if ch.chart == nil {
+			continue
+		}
+		fc, fco := resolveCol(ch.bounds.Min.X)
+		fr, fro := resolveRow(ch.bounds.Min.Y)
+		w := max(ch.bounds.Width(), 180.0)
+		h := max(ch.bounds.Height(), 120.0)
+		if ep != nil && ep.width > 0 {
+			w = min(w, ep.width)
+		}
+		name := ch.chart.Title
+		if name == "" {
+			name = fmt.Sprintf("Chart %d", i+1)
+		}
+		sh.AddChart(ooxgo.SheetChart{
+			Name:       name,
+			FromCol:    fc,
+			FromColOff: fco,
+			FromRow:    fr,
+			FromRowOff: fro,
+			Width:      w,
+			Height:     h,
+			OneCell:    true,
+			Chart:      ch.chart,
+		})
+	}
+}
+
+// ooxInferDocStyleProfile 按采样页正文众数字体、字号、行距及1至6级标题实测样式构建定制WordDocDefaults与WordStyleDef集合
+// 入参: pages 采样页面列表, bodySize 正文众数字号pt, outlineLevels 大纲标题层级映射
+// 返回: *ooxgo.WordDocDefaults 全局文档默认样式, []ooxgo.WordStyleDef 定制Normal与Heading1至6样式列表
+func ooxInferDocStyleProfile(pages []*ooxExtractedPage, bodySize float64, outlineLevels map[string]int) (*ooxgo.WordDocDefaults, []ooxgo.WordStyleDef) {
+	if !finite(bodySize) || bodySize < 6.0 || bodySize > 24.0 {
+		bodySize = 10.5
+	}
+	eaCounts := make(map[string]int)
+	asciiCounts := make(map[string]int)
+	colorCounts := make(map[gfxgo.Color]int)
+	var bodyPitches []float64
+	type headSample struct {
+		eaCounts    map[string]int
+		asciiCounts map[string]int
+		sizes       []float64
+		boldCount   int
+		totalCount  int
+		colors      map[gfxgo.Color]int
+		alignCounts map[string]int
+	}
+	var headSamples [7]headSample
+	for lvl := 1; lvl <= 6; lvl++ {
+		headSamples[lvl] = headSample{
+			eaCounts:    make(map[string]int),
+			asciiCounts: make(map[string]int),
+			colors:      make(map[gfxgo.Color]int),
+			alignCounts: make(map[string]int),
+		}
+	}
+	for _, ep := range pages {
+		if ep == nil {
+			continue
+		}
+		lines := ooxPageVisualLines(ep)
+		var prevBody *ooxVisualLine
+		for i := range lines {
+			ln := &lines[i]
+			tr := strings.TrimSpace(ln.text)
+			if tr == "" || len(ln.items) == 0 {
+				continue
+			}
+			if ep.height > 0 && (ln.bounds.Max.Y <= ep.height*0.08 || ln.bounds.Min.Y >= ep.height*0.92) {
+				continue
+			}
+			lvl := 0
+			if ln.items[0].semHeading >= 1 && ln.items[0].semHeading <= 6 {
+				lvl = ln.items[0].semHeading
+			} else if len(outlineLevels) > 0 {
+				if ol, ok := outlineLevels[ooxNormalizeHeadingKey(tr)]; ok {
+					lvl = ol
+				}
+			}
+			if lvl == 0 && utf8.RuneCountInString(tr) <= 48 && ooxIsFigureOrTableCaption(tr) == "" {
+				if ln.fontSize >= bodySize*1.45 {
+					lvl = 1
+				} else if ln.fontSize >= bodySize*1.22 {
+					lvl = 2
+				} else if ln.fontSize >= bodySize*1.08 && ln.boldRatio >= 0.7 {
+					lvl = 3
+				}
+			}
+			if lvl >= 1 && lvl <= 6 {
+				hs := &headSamples[lvl]
+				hs.totalCount++
+				if ln.boldRatio >= 0.5 {
+					hs.boldCount++
+				}
+				hs.sizes = append(hs.sizes, ln.fontSize)
+				align := "left"
+				if ep.width > 0 {
+					lGap := ln.bounds.Min.X
+					rGap := ep.width - ln.bounds.Max.X
+					if ln.bounds.Width() < ep.width*0.72 && lGap > 24 && rGap > 24 && math.Abs(lGap-rGap) <= max(ep.width*0.08, 14.0) {
+						align = "center"
+					}
+				}
+				hs.alignCounts[align]++
+				for _, it := range ln.items {
+					w := max(utf8.RuneCountInString(strings.TrimSpace(it.text)), 1)
+					aF, eF := it.fontAscii, it.fontEastAsia
+					if aF == "" && eF == "" {
+						aF, eF = ooxSplitRunFonts(it.fontFamily)
+					}
+					if eF != "" {
+						hs.eaCounts[eF] += w
+					}
+					if aF != "" {
+						hs.asciiCounts[aF] += w
+					}
+					hs.colors[it.color] += w
+				}
+				prevBody = nil
+				continue
+			}
+			if math.Abs(ln.fontSize-bodySize) <= 1.5 {
+				for _, it := range ln.items {
+					w := max(utf8.RuneCountInString(strings.TrimSpace(it.text)), 1)
+					aF, eF := it.fontAscii, it.fontEastAsia
+					if aF == "" && eF == "" {
+						aF, eF = ooxSplitRunFonts(it.fontFamily)
+					}
+					if eF != "" {
+						eaCounts[eF] += w
+					}
+					if aF != "" {
+						asciiCounts[aF] += w
+					}
+					colorCounts[it.color] += w
+				}
+				if prevBody != nil && ln.bounds.Min.Y > prevBody.bounds.Min.Y && math.Abs(ln.bounds.Min.X-prevBody.bounds.Min.X) <= max(bodySize*3.0, 36.0) {
+					pitch := ln.baselineY - prevBody.baselineY
+					if pitch <= 0 {
+						pitch = ln.bounds.Center().Y - prevBody.bounds.Center().Y
+					}
+					if pitch >= bodySize*1.0 && pitch <= bodySize*2.4 {
+						bodyPitches = append(bodyPitches, pitch)
+					}
+				}
+				prevBody = ln
+			} else {
+				prevBody = nil
+			}
+		}
+	}
+	pickTopStr := func(m map[string]int, fallback string) string {
+		best, bestC := fallback, 0
+		for k, c := range m {
+			if c > bestC || (c == bestC && k < best) {
+				best, bestC = k, c
+			}
+		}
+		return best
+	}
+	pickTopColor := func(m map[gfxgo.Color]int, fallback gfxgo.Color) gfxgo.Color {
+		best, bestC := fallback, 0
+		lessColor := func(a, b gfxgo.Color) bool {
+			if a.R != b.R {
+				return a.R < b.R
+			}
+			if a.G != b.G {
+				return a.G < b.G
+			}
+			if a.B != b.B {
+				return a.B < b.B
+			}
+			return a.A < b.A
+		}
+		for k, c := range m {
+			if c > bestC || (c == bestC && bestC > 0 && lessColor(k, best)) {
+				best, bestC = k, c
+			}
+		}
+		return best
+	}
+	bodyEA := pickTopStr(eaCounts, "宋体")
+	bodyAscii := pickTopStr(asciiCounts, "Times New Roman")
+	bodyClr := pickTopColor(colorCounts, gfxgo.Black)
+	lineMult := 1.15
+	if len(bodyPitches) > 0 {
+		sort.Float64s(bodyPitches)
+		medPitch := bodyPitches[len(bodyPitches)/2]
+		lineMult = min(max(medPitch/bodySize, 1.05), 1.85)
+	}
+	bodyRun := &ooxgo.WordRun{
+		FontFamily:   bodyEA,
+		FontAscii:    bodyAscii,
+		FontHAnsi:    bodyAscii,
+		FontEastAsia: bodyEA,
+		FontCS:       bodyAscii,
+		FontSize:     math.Round(bodySize*2.0) / 2.0,
+		Color:        bodyClr,
+	}
+	bodyPara := &ooxgo.WordParagraph{
+		LineSpacing:         math.Round(lineMult*100.0) / 100.0,
+		SpaceBefore:         0,
+		SpaceAfter:          0,
+		ExplicitSpaceBefore: true,
+		ExplicitSpaceAfter:  true,
+	}
+	defaults := &ooxgo.WordDocDefaults{
+		Run:       bodyRun,
+		Paragraph: bodyPara,
+	}
+	styles := make([]ooxgo.WordStyleDef, 0, 7)
+	styles = append(styles, ooxgo.WordStyleDef{
+		ID:            "Normal",
+		Type:          "paragraph",
+		Name:          "Normal",
+		IsDefault:     true,
+		QFormat:       true,
+		HasQFormat:    true,
+		UIPriority:    0,
+		HasUIPriority: true,
+		Run:           bodyRun,
+		Paragraph:     bodyPara,
+	})
+	defaultScales := [7]float64{1.0, 1.60, 1.35, 1.18, 1.08, 1.04, 1.00}
+	for lvl := 1; lvl <= 6; lvl++ {
+		hs := headSamples[lvl]
+		hSize := math.Round(bodySize*defaultScales[lvl]*2.0) / 2.0
+		hEA := bodyEA
+		hAscii := bodyAscii
+		hBold := true
+		hClr := bodyClr
+		hAlign := "left"
+		if hs.totalCount > 0 {
+			sort.Float64s(hs.sizes)
+			hSize = math.Round(hs.sizes[len(hs.sizes)/2]*2.0) / 2.0
+			hEA = pickTopStr(hs.eaCounts, bodyEA)
+			hAscii = pickTopStr(hs.asciiCounts, bodyAscii)
+			hBold = hs.boldCount*2 >= hs.totalCount
+			hClr = pickTopColor(hs.colors, bodyClr)
+			hAlign = pickTopStr(hs.alignCounts, "left")
+		}
+		sb := max(math.Round(hSize*0.65), 6.0)
+		sa := max(math.Round(hSize*0.25), 2.0)
+		styles = append(styles, ooxgo.WordStyleDef{
+			ID:            "Heading" + strconv.Itoa(lvl),
+			Type:          "paragraph",
+			Name:          fmt.Sprintf("heading %d", lvl),
+			BasedOn:       "Normal",
+			Next:          "Normal",
+			QFormat:       true,
+			HasQFormat:    true,
+			UIPriority:    9,
+			HasUIPriority: true,
+			Run: &ooxgo.WordRun{
+				FontFamily:   hEA,
+				FontAscii:    hAscii,
+				FontHAnsi:    hAscii,
+				FontEastAsia: hEA,
+				FontCS:       hAscii,
+				FontSize:     hSize,
+				Bold:         hBold,
+				ExplicitBold: true,
+				Color:        hClr,
+			},
+			Paragraph: &ooxgo.WordParagraph{
+				OutlineLevel:        lvl,
+				Align:               hAlign,
+				ExplicitAlign:       hAlign != "left",
+				KeepNext:            true,
+				KeepLines:           true,
+				SpaceBefore:         sb,
+				SpaceAfter:          sa,
+				ExplicitSpaceBefore: true,
+				ExplicitSpaceAfter:  true,
+				LineSpacing:         1.15,
+			},
+		})
+	}
+	return defaults, styles
+}
+
+// ooxParseFootnoteLinePrefix 解析脚注行首编号标记与正文剩余文本
+// 入参: lineText 脚注行原文
+// 返回: string 原始标记文本, int 编号序号, string 去除标记后的脚注正文, bool 是否命中脚注编号前缀
+func ooxParseFootnoteLinePrefix(lineText string) (string, int, string, bool) {
+	tr := strings.TrimSpace(lineText)
+	if tr == "" {
+		return "", 0, "", false
+	}
+	firstR, sz := utf8.DecodeRuneInString(tr)
+	if firstR >= '①' && firstR <= '⑳' {
+		rest := strings.TrimSpace(tr[sz:])
+		if rest != "" {
+			return string(firstR), int(firstR-'①') + 1, rest, true
+		}
+	}
+	if firstR == '[' || firstR == '【' || firstR == '(' || firstR == '（' {
+		var endIdx int
+		switch firstR {
+		case '[':
+			endIdx = strings.IndexByte(tr[sz:], ']')
+		case '(':
+			endIdx = strings.IndexByte(tr[sz:], ')')
+		case '【':
+			endIdx = strings.Index(tr[sz:], "】")
+		case '（':
+			endIdx = strings.Index(tr[sz:], "）")
+		}
+		if endIdx > 0 {
+			endIdx += sz
+			if endIdx-sz <= 3 {
+				if n, err := strconv.Atoi(tr[sz:endIdx]); err == nil && n >= 1 && n <= 99 {
+					_, csz := utf8.DecodeRuneInString(tr[endIdx:])
+					rest := strings.TrimSpace(tr[endIdx+csz:])
+					if rest != "" {
+						return tr[:endIdx+csz], n, rest, true
+					}
+				}
+			}
+		}
+	}
+	i := 0
+	for i < len(tr) && i < 2 && tr[i] >= '0' && tr[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(tr) {
+		n, err := strconv.Atoi(tr[:i])
+		if err == nil && n >= 1 && n <= 99 {
+			ch := tr[i]
+			if ch == '.' || ch == ')' || ch == ' ' || ch == '\t' {
+				rest := strings.TrimSpace(tr[i+1:])
+				if rest != "" && utf8.RuneCountInString(rest) >= 2 {
+					return tr[:i], n, rest, true
+				}
+			} else if strings.HasPrefix(tr[i:], "、") || strings.HasPrefix(tr[i:], "）") {
+				_, csz := utf8.DecodeRuneInString(tr[i:])
+				rest := strings.TrimSpace(tr[i+csz:])
+				if rest != "" && utf8.RuneCountInString(rest) >= 2 {
+					return tr[:i], n, rest, true
+				}
+			}
+		}
+	}
+	return "", 0, "", false
+}
+
+// ooxExtractPageFootnotes 识别页底分隔线下方真脚注区并提取脚注编号、文本、已消费文本order集与分隔线路径下标
+// 入参: bodyTexts 页面正文文本, shapes 页面候选矢量路径, mLeft 左边距pt, mBot 下边距pt, contentW 版心宽pt, pageH 页高pt
+// 返回: []ooxExtractedFootnote 提取出的真脚注切片, map[int]bool 脚注区文本order集合, int 脚注分隔线路径下标（未找到为-1）
+func ooxExtractPageFootnotes(bodyTexts []ooxExtractedText, shapes []ooxExtractedPath, mLeft, mBot, contentW, pageH float64) ([]ooxExtractedFootnote, map[int]bool, int) {
+	sepIdx := -1
+	sepY := 0.0
+	for si, sp := range shapes {
+		if ooxIsHorizontalRule(sp, contentW*0.10) && sp.bounds.Width() <= contentW*0.55 && sp.bounds.Min.X <= mLeft+36.0 && sp.bounds.Min.Y >= pageH*0.58 && sp.bounds.Max.Y <= pageH-mBot+14.0 {
+			if sepIdx < 0 || sp.bounds.Min.Y > sepY {
+				sepIdx = si
+				sepY = sp.bounds.Max.Y
+			}
+		}
+	}
+	if sepIdx < 0 {
+		return nil, nil, -1
+	}
+	var fnTexts []ooxExtractedText
+	for _, tx := range bodyTexts {
+		if tx.bounds.Min.Y >= sepY-2.0 && tx.bounds.Max.Y <= pageH-mBot*0.20 {
+			fnTexts = append(fnTexts, tx)
+		}
+	}
+	if len(fnTexts) == 0 {
+		return nil, nil, -1
+	}
+	fnLines := ooxClusterTextLinesSorted(fnTexts)
+	var notes []ooxExtractedFootnote
+	for _, ln := range fnLines {
+		if mark, num, rest, ok := ooxParseFootnoteLinePrefix(ln.text); ok {
+			notes = append(notes, ooxExtractedFootnote{
+				mark:   mark,
+				number: num,
+				text:   rest,
+				bounds: ln.bounds,
+			})
+			continue
+		}
+		if len(ln.items) >= 2 {
+			firstTxt := strings.TrimSpace(ln.items[0].text)
+			if n, err := strconv.Atoi(firstTxt); err == nil && n >= 1 && n <= 99 && ln.items[0].fontSize <= ln.fontSize*0.92 {
+				var sb strings.Builder
+				for k := 1; k < len(ln.items); k++ {
+					if k > 1 && ln.items[k].bounds.Min.X-ln.items[k-1].bounds.Max.X > max(ln.fontSize*0.22, 1.5) && !strings.HasPrefix(ln.items[k].text, " ") {
+						sb.WriteByte(' ')
+					}
+					sb.WriteString(ln.items[k].text)
+				}
+				if rest := strings.TrimSpace(sb.String()); rest != "" {
+					notes = append(notes, ooxExtractedFootnote{
+						mark:   firstTxt,
+						number: n,
+						text:   rest,
+						bounds: ln.bounds,
+					})
+					continue
+				}
+			}
+		}
+		if len(notes) > 0 {
+			tr := strings.TrimSpace(ln.text)
+			if tr != "" {
+				last := &notes[len(notes)-1]
+				last.text += " " + tr
+				last.bounds = last.bounds.Union(ln.bounds)
+			}
+		}
+	}
+	if len(notes) == 0 {
+		return nil, nil, -1
+	}
+	consumed := make(map[int]bool, len(fnTexts))
+	for _, tx := range fnTexts {
+		consumed[tx.order] = true
+	}
+	return notes, consumed, sepIdx
+}
+
+// ooxSanitizeXLSXSheetName 将候选标题清洗为符合Excel规范且在工作簿内唯一（大小写不敏感）的工作表名
+// 入参: raw 原始候选标题, pageNum 一基回退页码, used 已用工作表名小写集合
+// 返回: string 合法唯一的工作表名称
+func ooxSanitizeXLSXSheetName(raw string, pageNum int, used map[string]bool) string {
+	var sb strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		switch r {
+		case '\\', '/', '?', '*', '[', ']', ':', '\r', '\n', '\t':
+			sb.WriteByte(' ')
+		default:
+			if r >= 0x20 {
+				sb.WriteRune(r)
+			}
+		}
+	}
+	clean := strings.Join(strings.Fields(sb.String()), " ")
+	clean = strings.Trim(clean, "' ")
+	runes := []rune(clean)
+	if len(runes) > 31 {
+		clean = strings.Trim(string(runes[:31]), "' ")
+	}
+	if utf8.RuneCountInString(clean) < 2 || strings.EqualFold(clean, "history") {
+		clean = fmt.Sprintf("第%d页", pageNum)
+	}
+	if _, err := strconv.ParseFloat(strings.ReplaceAll(clean, ",", ""), 64); err == nil {
+		clean = fmt.Sprintf("第%d页", pageNum)
+	}
+	if used == nil {
+		return clean
+	}
+	cand := clean
+	low := strings.ToLower(cand)
+	for seq := 2; used[low]; seq++ {
+		suf := fmt.Sprintf("_%d", seq)
+		baseRunes := []rune(clean)
+		maxBase := max(31-utf8.RuneCountInString(suf), 1)
+		if len(baseRunes) > maxBase {
+			baseRunes = baseRunes[:maxBase]
+		}
+		cand = strings.TrimRight(string(baseRunes), " '") + suf
+		low = strings.ToLower(cand)
+	}
+	used[low] = true
+	return cand
+}
+
+// ooxInferXLSXSheetName 按大纲标题、章节标题或页面首行主标题语义生成唯一规范Excel工作表名
+// 入参: ep 单页提取结果, lines 过滤页眉页脚后的页面视觉行, pageNum 一基页码, outlineTitle 可选大纲对应标题, used 已用工作表名小写集合
+// 返回: string 语义化唯一工作表名
+func ooxInferXLSXSheetName(ep *ooxExtractedPage, lines []ooxVisualLine, pageNum int, outlineTitle string, used map[string]bool) string {
+	if tr := strings.TrimSpace(outlineTitle); tr != "" {
+		return ooxSanitizeXLSXSheetName(tr, pageNum, used)
+	}
+	pickFromLines := func(candLines []ooxVisualLine) string {
+		var picked string
+		bestScore := -1.0
+		avgFS := 10.0
+		if len(candLines) > 0 {
+			sumFS := 0.0
+			for _, ln := range candLines {
+				sumFS += ln.fontSize
+			}
+			avgFS = max(sumFS/float64(len(candLines)), 8.0)
+		}
+		topLimit := 0.0
+		if ep != nil && ep.height > 0 {
+			topLimit = ep.height * 0.42
+		}
+		for li, ln := range candLines {
+			if li >= 6 {
+				break
+			}
+			if topLimit > 0 && ln.bounds.Min.Y > topLimit {
+				break
+			}
+			tr := strings.TrimSpace(ln.text)
+			rc := utf8.RuneCountInString(tr)
+			if rc < 2 || rc > 42 || ooxIsPageNumberText(tr) {
+				continue
+			}
+			if _, isNum := ooxChartParseLabelNumber(tr); isNum {
+				continue
+			}
+			if strings.Contains(tr, "单位：") || strings.Contains(tr, "单位:") || strings.HasPrefix(tr, "制表") || strings.HasPrefix(tr, "日期") {
+				continue
+			}
+			score := float64(6 - li)
+			if len(ln.items) > 0 && ln.items[0].semHeading >= 1 && ln.items[0].semHeading <= 3 {
+				score += 20.0
+			}
+			if ln.fontSize >= avgFS*1.18 {
+				score += 12.0
+			}
+			if ln.boldRatio >= 0.5 {
+				score += 6.0
+			}
+			if ep != nil && ep.width > 0 && math.Abs(ln.bounds.Center().X-ep.width*0.5) <= max(ep.width*0.14, 32.0) {
+				score += 8.0
+			}
+			if len(ep.tables) > 0 && ln.bounds.Max.Y <= ep.tables[0].framePt.Min.Y+4.0 {
+				score += 10.0
+			}
+			if score > bestScore {
+				bestScore = score
+				picked = tr
+			}
+		}
+		return picked
+	}
+	bestCand := pickFromLines(lines)
+	if bestCand == "" && ep != nil && len(ep.texts) > 0 {
+		bestCand = pickFromLines(ooxPageVisualLines(ep))
+	}
+	if bestCand == "" && ep != nil && len(ep.tables) > 0 && len(ep.tables[0].table.Cells) > 0 {
+		row0 := ep.tables[0].table.Cells[0]
+		if len(row0) > 0 && row0[0].ColSpan >= len(row0) {
+			bestCand = strings.TrimSpace(ooxTableCellPlainText(row0[0]))
+		}
+	}
+	return ooxSanitizeXLSXSheetName(bestCand, pageNum, used)
+}
+
 // newOOXXLSXStreamSession 创建XLSX流式写出工作簿会话
 // 入参: writer 输出流, writeOpts ooxgo写出选项
 // 返回: *ooxXLSXStreamSession 流式会话, error 创建错误
@@ -3755,6 +6942,8 @@ func newOOXXLSXStreamSession(writer io.Writer, writeOpts []ooxgo.WriteOption) (*
 		styleCache:        make(map[string]int, 64),
 		activeHeaderRow:   -1,
 		activeHeaderCount: 1,
+		activeTableStart:  -1,
+		usedSheetNames:    make(map[string]bool, 32),
 	}, nil
 }
 
@@ -3941,6 +7130,14 @@ func (xs *ooxXLSXStreamSession) InitHeaderFooter(samplePages []*ooxExtractedPage
 	xs.hfFilter = newOOXStreamHFFilter(samplePages)
 }
 
+// SetPageOutlineTitles 注册各零基页码对应的大纲首标题以生成语义化工作表名称
+// 入参: titles 零基页索引到大纲标题的映射
+func (xs *ooxXLSXStreamSession) SetPageOutlineTitles(titles map[int]string) {
+	if xs != nil {
+		xs.pageOutlineTitle = titles
+	}
+}
+
 // Resolve 综合PDF语义嵌套深度、左缩进阶梯与编号前缀形态计算多级列表ListID与ListLevel并按需注册WordListDef
 // 入参: spec 列表前缀规格, indentPt 相对栏左缘缩进pt, semListLevel PDF语义树L嵌套深度（1起，0未知）, fontSize 字号pt
 // 返回: int 注册的ListID, int 零基嵌套级别(0至8), error 列表注册错误
@@ -4035,7 +7232,59 @@ func (m *ooxDocxListManager) Resolve(spec ooxListSpec, indentPt float64, semList
 	return m.orderedID, lvl, nil
 }
 
-// EnsureHeadingBookmark 为实际出现的标题段落获取或分配唯一书签名并记录映射
+// SetDecimalStartPage 记录页眉页脚检测出的正文十进制起始零基物理页码以校准流式目录偏移
+// 入参: startPage 零基起始页索引
+func (bi *ooxDocxBookmarkIndex) SetDecimalStartPage(startPage int) {
+	if bi != nil && startPage > bi.decimalStartPage {
+		bi.decimalStartPage = startPage
+	}
+}
+
+// MarkFrontMatterPage 标记封面或目录前置页索引以避免流式TOC预约书签在到达正文前被过早消费
+// 入参: pageIdx 零基前置页索引
+func (bi *ooxDocxBookmarkIndex) MarkFrontMatterPage(pageIdx int) {
+	if bi == nil || pageIdx < 0 {
+		return
+	}
+	if bi.tocPages == nil {
+		bi.tocPages = make(map[int]bool)
+	}
+	bi.tocPages[pageIdx] = true
+	if pageIdx+1 > bi.minBodyPage {
+		bi.minBodyPage = pageIdx + 1
+	}
+}
+
+// calibratePageOffset 在预约目录书签命中真实正文标题页时按实测页码校准印刷页偏移量
+// 入参: name 已绑定书签名, pageIdx 零基物理页索引
+func (bi *ooxDocxBookmarkIndex) calibratePageOffset(name string, pageIdx int) {
+	if bi == nil || pageIdx < 0 || bi.hasCalibratedOffset {
+		return
+	}
+	if pNum, ok := bi.reservedPrintedPage[name]; ok && pNum >= 1 {
+		if off := pageIdx - (pNum - 1); off >= 0 {
+			bi.calibratedOffset = off
+			bi.hasCalibratedOffset = true
+		}
+	}
+}
+
+// effectivePageOffset 计算当前流式目录印刷页码到零基物理页索引的生效偏移量
+// 返回: int 零基页偏移量
+func (bi *ooxDocxBookmarkIndex) effectivePageOffset() int {
+	if bi == nil {
+		return 0
+	}
+	if bi.hasCalibratedOffset {
+		return bi.calibratedOffset
+	}
+	if bi.printedRelative {
+		return max(bi.decimalStartPage, bi.minBodyPage)
+	}
+	return 0
+}
+
+// EnsureHeadingBookmark 为实际出现的标题段落获取或分配全局唯一书签名并记录映射（优先复用未绑定的预留书签）
 // 入参: headingText 标题原文, pageIdx 零基页索引
 // 返回: string 绑定书签名
 func (bi *ooxDocxBookmarkIndex) EnsureHeadingBookmark(headingText string, pageIdx int) string {
@@ -4043,24 +7292,58 @@ func (bi *ooxDocxBookmarkIndex) EnsureHeadingBookmark(headingText string, pageId
 		return ""
 	}
 	key := ooxNormalizeHeadingKey(headingText)
-	if key != "" {
-		if existing, ok := bi.byHeading[key]; ok {
-			return existing
+	if key == "" {
+		return ""
+	}
+	bindHeading := func(name string) string {
+		bi.boundNames[name] = true
+		bi.calibratePageOffset(name, pageIdx)
+		if _, ok := bi.boundHeadingByKey[key]; !ok {
+			bi.boundHeadingByKey[key] = name
+			bi.boundHeadingOrder = append(bi.boundHeadingOrder, key)
 		}
-		name := ooxSanitizeBookmarkName("h_"+strconv.Itoa(bi.nextSeq), bi.usedNames)
-		bi.nextSeq++
-		bi.byHeading[key] = name
 		if pageIdx >= 0 {
+			if _, ok := bi.boundHeadingByPage[pageIdx]; !ok {
+				bi.boundHeadingByPage[pageIdx] = name
+			}
 			if _, ok := bi.byPage[pageIdx]; !ok {
 				bi.byPage[pageIdx] = name
 			}
 		}
 		return name
 	}
-	return ""
+	if existing, ok := bi.byHeading[key]; ok && !bi.boundNames[existing] {
+		return bindHeading(existing)
+	}
+	bestBM := ""
+	bestDiff := math.MaxInt
+	for _, rk := range bi.reservedOrder {
+		bm := bi.reservedHeadings[rk]
+		if bm == "" || bi.boundNames[bm] {
+			continue
+		}
+		if diff, ok := ooxHeadingKeyFuzzyMatch(rk, key); ok && diff < bestDiff {
+			bestDiff = diff
+			bestBM = bm
+		}
+	}
+	if bestBM != "" {
+		if _, exists := bi.byHeading[key]; !exists {
+			bi.byHeading[key] = bestBM
+			bi.byHeadingOrder = append(bi.byHeadingOrder, key)
+		}
+		return bindHeading(bestBM)
+	}
+	name := ooxSanitizeBookmarkName("h_"+strconv.Itoa(bi.nextSeq), bi.usedNames)
+	bi.nextSeq++
+	if _, exists := bi.byHeading[key]; !exists {
+		bi.byHeading[key] = name
+		bi.byHeadingOrder = append(bi.byHeadingOrder, key)
+	}
+	return bindHeading(name)
 }
 
-// ResolveTOCTarget 为目录项查找对应的内部书签跳转目标（优先精确标题匹配，其次页码映射）
+// ResolveTOCTarget 为目录项按确定性优先级查找真实已绑定标题书签或页码映射目标
 // 入参: tocLeft 目录条目左侧标题文本, tocPage 目录条目右侧页码文本
 // 返回: string 内部锚点URI("#bookmark")，未命中返回空
 func (bi *ooxDocxBookmarkIndex) ResolveTOCTarget(tocLeft, tocPage string) string {
@@ -4069,21 +7352,211 @@ func (bi *ooxDocxBookmarkIndex) ResolveTOCTarget(tocLeft, tocPage string) string
 	}
 	key := ooxNormalizeHeadingKey(tocLeft)
 	if key != "" {
-		if bm, ok := bi.byHeading[key]; ok {
+		if bm, ok := bi.boundHeadingByKey[key]; ok && bm != "" {
 			return "#" + bm
 		}
-		for hk, bm := range bi.byHeading {
-			if len(hk) >= 3 && (strings.Contains(hk, key) || strings.Contains(key, hk)) {
-				return "#" + bm
+		bestBM := ""
+		bestDiff := math.MaxInt
+		for _, hk := range bi.boundHeadingOrder {
+			bm := bi.boundHeadingByKey[hk]
+			if bm == "" {
+				continue
 			}
+			if diff, ok := ooxHeadingKeyFuzzyMatch(hk, key); ok && diff < bestDiff {
+				bestDiff = diff
+				bestBM = bm
+			}
+		}
+		if bestBM != "" {
+			return "#" + bestBM
+		}
+		if bm, ok := bi.byHeading[key]; ok && bm != "" && bi.boundNames[bm] && !bi.fallbackBound[bm] {
+			return "#" + bm
+		}
+		bestBoundBM := ""
+		bestBoundDiff := math.MaxInt
+		for _, hk := range bi.byHeadingOrder {
+			bm := bi.byHeading[hk]
+			if bm == "" || !bi.boundNames[bm] || bi.fallbackBound[bm] {
+				continue
+			}
+			if diff, ok := ooxHeadingKeyFuzzyMatch(hk, key); ok && diff < bestBoundDiff {
+				bestBoundDiff = diff
+				bestBoundBM = bm
+			}
+		}
+		if bestBoundBM != "" {
+			return "#" + bestBoundBM
 		}
 	}
 	if pNum, err := strconv.Atoi(strings.TrimSpace(tocPage)); err == nil && pNum >= 1 {
-		if bm, ok := bi.byPage[pNum-1]; ok {
+		off := bi.effectivePageOffset()
+		if off > 0 {
+			if bm, ok := bi.boundHeadingByPage[pNum-1+off]; ok && bm != "" {
+				return "#" + bm
+			}
+			if bm, ok := bi.byPage[pNum-1+off]; ok && bm != "" {
+				return "#" + bm
+			}
+		}
+		if bm, ok := bi.boundHeadingByPage[pNum-1]; ok && bm != "" {
+			return "#" + bm
+		}
+		if bm, ok := bi.byPage[pNum-1]; ok && bm != "" {
+			return "#" + bm
+		}
+	}
+	if key != "" {
+		if bm, ok := bi.byHeading[key]; ok && bm != "" {
 			return "#" + bm
 		}
 	}
 	return ""
+}
+
+// ReserveTOCTarget 为流式模式前向目录条目预先分配确定性书签锚点并按标题指纹与目标页码双路登记
+// 入参: tocLeft 目录条目左侧标题文本, tocPage 目录条目右侧页码文本
+// 返回: string 内部锚点URI("#bookmark")
+func (bi *ooxDocxBookmarkIndex) ReserveTOCTarget(tocLeft, tocPage string) string {
+	return bi.ReserveTOCTargetAt(tocLeft, tocPage, -1)
+}
+
+// ReserveTOCTargetAt 在指定目录页索引处为前向目录条目预约书签并记录前置目录页边界以防错位绑定
+// 入参: tocLeft 目录条目左侧标题文本, tocPage 目录条目右侧页码文本, tocPageIdx 当前目录零基页索引(-1表示未知)
+// 返回: string 内部锚点URI("#bookmark")
+func (bi *ooxDocxBookmarkIndex) ReserveTOCTargetAt(tocLeft, tocPage string, tocPageIdx int) string {
+	if bi == nil {
+		return ""
+	}
+	if tocPageIdx >= 0 {
+		bi.MarkFrontMatterPage(tocPageIdx)
+	}
+	pNum, pErr := strconv.Atoi(strings.TrimSpace(tocPage))
+	if pErr == nil && pNum >= 1 && tocPageIdx >= 0 && pNum-1 <= tocPageIdx {
+		bi.printedRelative = true
+	}
+	key := ooxNormalizeHeadingKey(tocLeft)
+	if key != "" {
+		if bm, ok := bi.byHeading[key]; ok {
+			if pErr == nil && pNum >= 1 {
+				if bi.reservedPrintedPage == nil {
+					bi.reservedPrintedPage = make(map[string]int)
+				}
+				if _, hasP := bi.reservedPrintedPage[bm]; !hasP {
+					bi.reservedPrintedPage[bm] = pNum
+				}
+			}
+			return "#" + bm
+		}
+	} else if pErr == nil && pNum >= 1 && !bi.printedRelative {
+		if bm, ok := bi.byPage[pNum-1]; ok {
+			return "#" + bm
+		}
+	}
+	name := ooxSanitizeBookmarkName("toc_"+strconv.Itoa(bi.nextSeq), bi.usedNames)
+	bi.nextSeq++
+	if key != "" {
+		bi.byHeading[key] = name
+		bi.byHeadingOrder = append(bi.byHeadingOrder, key)
+		if _, exists := bi.reservedHeadings[key]; !exists {
+			bi.reservedOrder = append(bi.reservedOrder, key)
+		}
+		bi.reservedHeadings[key] = name
+	}
+	if pErr == nil && pNum >= 1 {
+		if bi.reservedPrintedPage == nil {
+			bi.reservedPrintedPage = make(map[string]int)
+		}
+		bi.reservedPrintedPage[name] = pNum
+		bi.reservedPending = append(bi.reservedPending, ooxDocxReservedPageTarget{name: name, printedPage: pNum})
+		targetIdx := pNum - 1
+		if !bi.printedRelative {
+			if _, ok := bi.byPage[targetIdx]; !ok {
+				bi.byPage[targetIdx] = name
+			}
+		}
+		bi.reservedPageTargets[targetIdx] = append(bi.reservedPageTargets[targetIdx], name)
+	}
+	return "#" + name
+}
+
+// MatchReservedHeading 按确定性顺序与严格匹配策略检查短段落是否命中流式目录预约标题指纹并返回唯一待绑定书签名
+// 入参: text 段落原文
+// 返回: string 待绑定书签名，未命中返回空
+func (bi *ooxDocxBookmarkIndex) MatchReservedHeading(text string) string {
+	return bi.MatchReservedHeadingAt(text, -1)
+}
+
+// MatchReservedHeadingAt 在指定零基页码处按严格匹配策略绑定流式目录预约标题书签并校准页码偏移
+// 入参: text 段落原文, pageIdx 零基页索引(-1表示未知)
+// 返回: string 待绑定书签名，未命中返回空
+func (bi *ooxDocxBookmarkIndex) MatchReservedHeadingAt(text string, pageIdx int) string {
+	if bi == nil || len(bi.reservedHeadings) == 0 || ooxTextLooksLikeProseSentence(text) {
+		return ""
+	}
+	key := ooxNormalizeHeadingKey(text)
+	if key == "" || utf8.RuneCountInString(key) > 64 {
+		return ""
+	}
+	if bm, ok := bi.reservedHeadings[key]; ok && !bi.boundNames[bm] {
+		bi.boundNames[bm] = true
+		bi.calibratePageOffset(bm, pageIdx)
+		return bm
+	}
+	bestBM := ""
+	bestDiff := math.MaxInt
+	for _, rk := range bi.reservedOrder {
+		bm := bi.reservedHeadings[rk]
+		if bm == "" || bi.boundNames[bm] {
+			continue
+		}
+		if diff, ok := ooxHeadingKeyStrictReservedMatch(rk, key); ok && diff < bestDiff {
+			bestDiff = diff
+			bestBM = bm
+		}
+	}
+	if bestBM != "" {
+		bi.boundNames[bestBM] = true
+		bi.calibratePageOffset(bestBM, pageIdx)
+		return bestBM
+	}
+	return ""
+}
+
+// TakePendingPageBookmarks 取出指向指定零基页码且尚未绑定到标题段落的流式目录预约书签名列表
+// 入参: pageIdx 零基页索引
+// 返回: []string 待回退绑定至本页首段的书签名列表
+func (bi *ooxDocxBookmarkIndex) TakePendingPageBookmarks(pageIdx int) []string {
+	if bi == nil || pageIdx < 0 || bi.tocPages[pageIdx] || pageIdx < bi.minBodyPage {
+		return nil
+	}
+	if len(bi.reservedPending) == 0 {
+		return nil
+	}
+	off := bi.effectivePageOffset()
+	var out []string
+	kept := bi.reservedPending[:0]
+	for _, it := range bi.reservedPending {
+		if bi.boundNames[it.name] {
+			continue
+		}
+		targetIdx := it.printedPage - 1 + off
+		if targetIdx == pageIdx {
+			bi.boundNames[it.name] = true
+			if bi.fallbackBound == nil {
+				bi.fallbackBound = make(map[string]bool)
+			}
+			bi.fallbackBound[it.name] = true
+			out = append(out, it.name)
+			continue
+		}
+		if targetIdx > pageIdx {
+			kept = append(kept, it)
+		}
+	}
+	bi.reservedPending = kept
+	delete(bi.reservedPageTargets, pageIdx)
+	return out
 }
 
 // PushPage 将单页提取结果即时构建为Slide并流式压缩落盘
@@ -4094,7 +7567,7 @@ func (ps *ooxPPTXStreamSession) PushPage(ctx context.Context, idx int, ep *ooxEx
 		return err
 	}
 	slide := ooxgo.Slide{Name: fmt.Sprintf("Slide %d", idx+1)}
-	ooxBuildPPTXSlide(&slide, ep, ps.slideW, ps.slideH)
+	ooxBuildPPTXSlideContext(ctx, &slide, ep, ps.slideW, ps.slideH)
 	return ps.sw.WriteSlide(slide)
 }
 
@@ -4126,12 +7599,28 @@ func (ps *ooxPPTXStreamSession) Abort() {
 	}
 }
 
+// finalizeActiveTable 对当前已完成跨页拼接的活跃表格整段统一小数位并生成跨页原生SUM公式
+func (xs *ooxXLSXStreamSession) finalizeActiveTable() {
+	if xs.activeSheet == nil || xs.activeTableStart < 0 || xs.activeTableEnd <= xs.activeTableStart {
+		xs.activeTableStart = -1
+		xs.activeTableEnd = 0
+		xs.activeTableCols = 0
+		return
+	}
+	ooxUniformColumnDecimalFormats(xs.activeSheet, xs.activeTableStart, xs.activeTableEnd, xs.activeTableCols)
+	ooxApplySheetSummaryFormulas(xs.activeSheet, xs.activeTableStart, xs.activeTableEnd, xs.activeTableCols)
+	xs.activeTableStart = -1
+	xs.activeTableEnd = 0
+	xs.activeTableCols = 0
+}
+
 // flushActive 将当前已完成续表拼接的单张Sheet刷写至WorkbookStreamWriter并立即释放内存
 // 返回: error 刷写错误
 func (xs *ooxXLSXStreamSession) flushActive() error {
 	if xs.activeSheet == nil {
 		return nil
 	}
+	xs.finalizeActiveTable()
 	err := ooxWriteSheetToStream(xs.wb, xs.activeName, xs.activeSheet, xs.styleCache)
 	xs.activeSheet = nil
 	xs.activeName = ""
@@ -4157,6 +7646,26 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		return nil
 	}
 	xs.prevTail = ooxCheckContinuedTableStep(xs.prevTail, ep)
+	pageCharts, chartPaths, chartTextOrds := ooxExtractPageChartsContext(ctx, ep, ep.texts)
+	if len(chartPaths) > 0 {
+		keptPaths := ep.paths[:0]
+		for pi, p := range ep.paths {
+			if !chartPaths[pi] {
+				keptPaths = append(keptPaths, p)
+			}
+		}
+		ep.paths = keptPaths
+	}
+	if len(chartTextOrds) > 0 {
+		keptTexts := ep.texts[:0]
+		for _, tx := range ep.texts {
+			if !chartTextOrds[tx.order] {
+				keptTexts = append(keptTexts, tx)
+			}
+		}
+		ep.texts = keptTexts
+		ep.linesReady = false
+	}
 	rawLines := ooxPageVisualLines(ep)
 	if skipLines == nil && xs.hfFilter != nil {
 		skipLines = xs.hfFilter.SkipLines(pageNum-1, ep, rawLines)
@@ -4168,7 +7677,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		}
 		lines = append(lines, ln)
 	}
-	if len(ep.tables) == 0 && len(lines) == 0 && len(ep.images) == 0 && len(ep.paths) == 0 && len(ep.comments) == 0 && (xs.activeSheet != nil || xs.writtenSheets > 0) {
+	if len(ep.tables) == 0 && len(lines) == 0 && len(ep.images) == 0 && len(ep.paths) == 0 && len(ep.comments) == 0 && len(pageCharts) == 0 && (xs.activeSheet != nil || xs.writtenSheets > 0) {
 		return nil
 	}
 	var blocks []ooxXLSXBlock
@@ -4229,13 +7738,19 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		}
 		ooxApplySheetFreezeAndFilter(sh, headerRow, headerCount, lastRow-1, maxCols)
 	}
-	canMergePrev := xs.activeSheet != nil && len(ep.tables) > 0 && ep.tables[0].continuedFromPrev && len(blocks) > 0 && blocks[0].isTable
+	canMergePrev := xs.activeSheet != nil && xs.activeTableStart >= 0 && xs.activeTableEnd == xs.activeRow && len(ep.tables) > 0 && ep.tables[0].continuedFromPrev && len(blocks) > 0 && blocks[0].isTable
 	if canMergePrev {
 		prevAnchorLen := len(xs.activeAnchors)
 		for bi, blk := range blocks {
 			if blk.isTable {
 				if bi > 0 {
+					xs.finalizeActiveTable()
 					xs.activeRow++
+					xs.activeTableStart = xs.activeRow
+					xs.activeTableCols = len(blk.table.table.Columns)
+				} else if xs.activeTableStart < 0 {
+					xs.activeTableStart = xs.activeRow
+					xs.activeTableCols = len(blk.table.table.Columns)
 				}
 				skipHdr := 0
 				if bi == 0 {
@@ -4246,10 +7761,13 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 				if writeErr != nil {
 					return writeErr
 				}
-				if len(blk.table.table.Columns) > xs.activeMaxCols {
-					xs.activeMaxCols = len(blk.table.table.Columns)
+				xs.activeTableEnd = xs.activeRow
+				if len(blk.table.table.Columns) > xs.activeTableCols {
+					xs.activeTableCols = len(blk.table.table.Columns)
 				}
+				xs.activeMaxCols = max(xs.activeMaxCols, len(blk.table.table.Columns), xs.activeSheet.MaxCol+1)
 			} else {
+				xs.finalizeActiveTable()
 				if xs.activeRow > 0 {
 					xs.activeRow++
 				}
@@ -4261,6 +7779,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 			}
 		}
 		ooxWriteImagesToSheet(xs.activeSheet, ep, xs.activeRow, xs.activeMinX, xs.activeAnchors[prevAnchorLen:])
+		ooxWriteChartsToSheet(xs.activeSheet, pageCharts, ep, xs.activeRow, xs.activeMinX, xs.activeAnchors[prevAnchorLen:])
 		ooxWriteCommentsToSheet(xs.activeSheet, ep, xs.activeMinX, xs.activeAnchors[prevAnchorLen:])
 		finalizeSetup(xs.activeSheet, xs.activeHeaderRow, xs.activeHeaderCount, xs.activeRow, xs.activeMaxCols)
 		return nil
@@ -4269,13 +7788,16 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		return err
 	}
 	tmpWB := ooxgo.NewWorkbook()
-	sheetName := fmt.Sprintf("第%d页", pageNum)
+	sheetName := ooxInferXLSXSheetName(ep, lines, pageNum, xs.pageOutlineTitle[pageNum-1], xs.usedSheetNames)
 	sh := tmpWB.AddSheet(sheetName)
 	row := 0
 	var anchors []ooxXLSXRowAnchor
 	headerRow := -1
 	headerCount := 1
 	hintCols := 0
+	tblStart := -1
+	tblEnd := 0
+	tblCols := 0
 	minX := math.Inf(1)
 	for _, et := range ep.tables {
 		if len(et.table.Columns) > hintCols {
@@ -4296,6 +7818,10 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 			row++
 		}
 		if blk.isTable {
+			if tblStart >= 0 && tblEnd > tblStart {
+				ooxUniformColumnDecimalFormats(sh, tblStart, tblEnd, tblCols)
+				ooxApplySheetSummaryFormulas(sh, tblStart, tblEnd, tblCols)
+			}
 			if headerRow < 0 && len(blk.table.table.Rows) > 0 && blk.table.table.Rows[0].Header {
 				headerRow = row
 				headerCount = 0
@@ -4310,12 +7836,22 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 					headerCount = 1
 				}
 			}
+			tblStart = row
+			tblCols = len(blk.table.table.Columns)
 			var writeErr error
 			row, writeErr = ooxWriteTableToSheet(sh, blk.table, row, 0, &anchors)
 			if writeErr != nil {
 				return writeErr
 			}
+			tblEnd = row
 		} else {
+			if tblStart >= 0 && tblEnd > tblStart {
+				ooxUniformColumnDecimalFormats(sh, tblStart, tblEnd, tblCols)
+				ooxApplySheetSummaryFormulas(sh, tblStart, tblEnd, tblCols)
+				tblStart = -1
+				tblEnd = 0
+				tblCols = 0
+			}
 			var writeErr error
 			row, writeErr = ooxWriteLinesToSheet(sh, blk.lines, row, ep.width, hintCols, &anchors)
 			if writeErr != nil {
@@ -4323,7 +7859,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 			}
 		}
 	}
-	if len(sh.Rows) == 0 && (len(ep.paths) > 0 || len(ep.images) > 0) {
+	if len(sh.Rows) == 0 && (len(ep.paths) > 0 || len(ep.images) > 0) && len(pageCharts) == 0 {
 		st := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VAlign: "center"}
 		sh.SetCellValue(0, 0, fmt.Sprintf("第%d页矢量内容（无文本图层）", pageNum))
 		sh.SetCellStyle(0, 0, st)
@@ -4345,6 +7881,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		}
 	}
 	ooxWriteImagesToSheet(sh, ep, row, minX, anchors)
+	ooxWriteChartsToSheet(sh, pageCharts, ep, row, minX, anchors)
 	ooxWriteCommentsToSheet(sh, ep, minX, anchors)
 	finalizeSetup(sh, headerRow, headerCount, row, max(hintCols, sh.MaxCol+1))
 	xs.activeSheet = sh
@@ -4355,6 +7892,9 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 	xs.activeHeaderRow = headerRow
 	xs.activeHeaderCount = headerCount
 	xs.activeMaxCols = max(hintCols, sh.MaxCol+1)
+	xs.activeTableStart = tblStart
+	xs.activeTableEnd = tblEnd
+	xs.activeTableCols = tblCols
 	return nil
 }
 
@@ -4399,12 +7939,30 @@ func (m *ooxDocxMemSink) SetCurrentSectionColumns(cols *ooxgo.WordColumns) error
 	return nil
 }
 
+// ApplyDocumentStyles 将按原稿提取的全局默认样式与标题样式写入WordDocument
+func (m *ooxDocxMemSink) ApplyDocumentStyles(defaults *ooxgo.WordDocDefaults, styles []ooxgo.WordStyleDef) error {
+	if defaults != nil {
+		m.doc.DocDefaults = defaults
+	}
+	if len(styles) > 0 {
+		m.doc.Styles = styles
+	}
+	return nil
+}
+
+// EnableUpdateFieldsOnOpen 开启DOCX打开时自动刷新TOC等动态域
+func (m *ooxDocxMemSink) EnableUpdateFieldsOnOpen() {
+	m.doc.UpdateFieldsOnOpen = true
+}
+
 // EmitBlock 向当前节追加一个正文块
 func (m *ooxDocxMemSink) EmitBlock(blk ooxgo.WordBlock) error {
 	if blk.Kind == "paragraph" && blk.Paragraph != nil {
 		m.doc.AddParagraph(*blk.Paragraph)
 	} else if blk.Kind == "table" && blk.Table != nil {
 		m.doc.AddTable(*blk.Table)
+	} else if blk.Kind == "sdt" && blk.SDT != nil {
+		m.doc.AddSDT(*blk.SDT)
 	}
 	return nil
 }
@@ -4439,6 +7997,11 @@ func (m *ooxDocxMemSink) AddComment(author, text string, target *ooxgo.WordParag
 		return 0
 	}
 	return m.doc.AddComment(author, text, target)
+}
+
+// AddFootnote 向WordDocument注册原生页底脚注并返回新分配脚注ID
+func (m *ooxDocxMemSink) AddFootnote(text string, target *ooxgo.WordParagraph) (int, error) {
+	return m.doc.AddFootnote(text, target)
 }
 
 // BindBookmark 将具名书签绑定到目标段落并登记至文档书签表
@@ -4488,6 +8051,28 @@ func (s *ooxDocxStreamSink) SetCurrentSectionColumns(cols *ooxgo.WordColumns) er
 	return nil
 }
 
+// ApplyDocumentStyles 将定制全局默认属性与标题样式写入流式DOCX
+func (s *ooxDocxStreamSink) ApplyDocumentStyles(defaults *ooxgo.WordDocDefaults, styles []ooxgo.WordStyleDef) error {
+	if defaults != nil {
+		if err := s.sw.SetDocDefaults(defaults); err != nil {
+			return err
+		}
+	}
+	if len(styles) > 0 {
+		if err := s.sw.SetStyles(styles); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnableUpdateFieldsOnOpen 开启流式DOCX打开时自动刷新TOC等动态域
+func (s *ooxDocxStreamSink) EnableUpdateFieldsOnOpen() {
+	if s != nil && s.sw != nil {
+		_ = s.sw.SetUpdateFieldsOnOpen(true)
+	}
+}
+
 // EmitBlock 刷出前一挂起块并将新块暂存为单块滑窗，兼顾跨页衔接与O(1)内存
 func (s *ooxDocxStreamSink) EmitBlock(blk ooxgo.WordBlock) error {
 	if s.pending != nil {
@@ -4535,6 +8120,18 @@ func (s *ooxDocxStreamSink) AddComment(author, text string, target *ooxgo.WordPa
 		target.CommentIDs = append(target.CommentIDs, cid)
 	}
 	return cid
+}
+
+// AddFootnote 注册流式页底脚注并在可选目标段落末尾追加原生脚注引用，返回脚注ID
+func (s *ooxDocxStreamSink) AddFootnote(text string, target *ooxgo.WordParagraph) (int, error) {
+	id := s.sw.AddFootnote(text)
+	if id <= 0 {
+		return 0, fmt.Errorf("register stream footnote failed")
+	}
+	if target != nil {
+		target.Runs = append(target.Runs, ooxgo.WordRun{FootnoteID: id, Superscript: true})
+	}
+	return id, nil
 }
 
 // BindBookmark 将具名书签绑定到尚未刷盘的目标段落

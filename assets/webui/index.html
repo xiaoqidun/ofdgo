@@ -28,7 +28,7 @@
 		</div>
 		<header class="toolbar-frame">
 			<div class="toolbar app-bar">
-				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" multiple>
+				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" multiple>
 				<input id="fontInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc,font/*" multiple>
 				<input id="fontDirectoryInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc" webkitdirectory multiple>
 				<div class="tool-group">
@@ -307,7 +307,7 @@
 		<dialog id="convertPanel" class="form-dialog convert-dialog">
 			<form id="convertForm">
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
-				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" multiple>
+				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
 				<div class="convert-progress"><div id="convertProgress" class="progress-track"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
@@ -527,7 +527,7 @@
 		<dialog id="importPanel" class="form-dialog">
 			<form id="importForm">
 				<h2 id="importTitle" class="form-title">插入页面</h2>
-				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" required autofocus></div>
+				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" required autofocus></div>
 				<div class="form-row"><label for="importRange">范围</label><select id="importRange"><option value="all">全部</option><option value="custom">指定</option></select></div>
 				<div id="importDocuments" class="document-list" hidden></div>
 				<div id="importPagesRow" class="form-row" hidden><label id="importPagesLabel" for="importPages">页码</label><input id="importPages" type="text" autocomplete="off" spellcheck="false" disabled></div>
@@ -1282,7 +1282,7 @@
 					<label for="exportFormat">格式</label>
 					<select id="exportFormat" autofocus></select>
 				</div>
-				<div class="form-row">
+				<div id="exportDPIRow" class="form-row" hidden>
 					<label for="exportDPI">精度</label>
 					<select id="exportDPI" disabled>
 						<option value="96">96 DPI</option>
@@ -1304,6 +1304,25 @@
 					<div class="form-options">
 						<label><input id="exportOOXEmbedFonts" type="checkbox"><span>嵌入字体</span></label>
 						<label><input id="exportOOXPreserveVectors" type="checkbox" checked><span>保留矢量</span></label>
+					</div>
+				</div>
+				<div id="exportOOXDOCXRow" class="form-row" hidden>
+					<label for="exportOOXRevisionMode">修订</label>
+					<select id="exportOOXRevisionMode">
+						<option value="" selected>默认</option>
+						<option value="final">最终</option>
+						<option value="all">全部</option>
+						<option value="simple">简明</option>
+						<option value="original">原始</option>
+						<option value="none">无痕</option>
+					</select>
+				</div>
+				<div id="exportOOXCommentsRow" class="form-row" hidden>
+					<span>批注</span>
+					<div class="form-options">
+						<label><input id="exportOOXShowCommentsDefault" type="radio" name="exportOOXShowComments" value="default" checked><span>默认</span></label>
+						<label><input id="exportOOXShowCommentsOn" type="radio" name="exportOOXShowComments" value="true"><span>显示</span></label>
+						<label><input id="exportOOXShowCommentsOff" type="radio" name="exportOOXShowComments" value="false"><span>隐藏</span></label>
 					</div>
 				</div>
 				<div id="exportOOXExcelRow" class="form-row" hidden>
@@ -1328,9 +1347,9 @@
 						<label><input id="exportSpecified" type="radio" name="scope" value="specified"><span>指定</span></label>
 					</div>
 				</div>
-				<div class="form-row">
+				<div id="exportRangeRow" class="form-row" hidden>
 					<label for="exportRange">页码</label>
-					<input id="exportRange" type="text" autocomplete="off" spellcheck="false" disabled>
+					<input id="exportRange" type="text" placeholder="1-3,5" autocomplete="off" spellcheck="false" disabled>
 				</div>
 				<div class="form-actions">
 					<div id="exportRangeStatus" class="form-status"></div>

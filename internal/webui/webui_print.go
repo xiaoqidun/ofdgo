@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !wasm || js
+
 package webui
 
 import (
@@ -19,10 +21,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"image/jpeg"
-	"image/png"
 	"strings"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/ofdgo"
 )
 
@@ -312,14 +313,14 @@ func (e *businessEngine) printSideImage(args []platformValue) (any, error) {
 	switch format {
 	case "png":
 		mime = "image/png"
-		err = png.Encode(&output, img)
+		err = gfxgo.EncodePNGContext(ctx, &output, img, gfxgo.PNGEncodeOptions{CompressionLevel: 5, TextChunks: webuiPNGTextChunks})
 	case "jpg", "jpeg":
 		mime = "image/jpeg"
-		var opts *jpeg.Options
+		q := 75
 		if quality > 0 {
-			opts = &jpeg.Options{Quality: min(100, quality)}
+			q = min(100, quality)
 		}
-		err = jpeg.Encode(&output, img, opts)
+		err = gfxgo.EncodeJPEGContext(ctx, &output, img, gfxgo.JPEGEncodeOptions{Quality: q, ExtraSegments: webuiJPEGExtraSegments})
 	default:
 		return nil, fmt.Errorf("unsupported print image format %q", format)
 	}

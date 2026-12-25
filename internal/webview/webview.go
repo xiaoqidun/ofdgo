@@ -75,6 +75,7 @@ const (
 	fastResourceMaxBytes        = 16 << 20
 	maxPooledNoEscapeJSONBuffer = 4 << 20
 	earlyCancelTombstoneLimit   = 256
+	openDialogMaxAutoPatternLen = 80
 )
 
 // nativeStaticMetaCache 按文件名缓存嵌入静态资产的只读字节、强ETag与Content-Type，emptyResourceBytes用于零分配空内存响应，noEscapeJSONPool复用无HTML转义编码缓冲
@@ -1301,10 +1302,32 @@ func dialogMIMEExtensions(mimeType string) []string {
 		return []string{".oxps"}
 	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
 		return []string{".docx"}
+	case "application/vnd.ms-word.document.macroenabled.12":
+		return []string{".docm"}
+	case "application/vnd.openxmlformats-officedocument.wordprocessingml.template":
+		return []string{".dotx"}
+	case "application/vnd.ms-word.template.macroenabled.12":
+		return []string{".dotm"}
 	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
 		return []string{".xlsx"}
+	case "application/vnd.ms-excel.sheet.macroenabled.12":
+		return []string{".xlsm"}
+	case "application/vnd.openxmlformats-officedocument.spreadsheetml.template":
+		return []string{".xltx"}
+	case "application/vnd.ms-excel.template.macroenabled.12":
+		return []string{".xltm"}
 	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
 		return []string{".pptx"}
+	case "application/vnd.ms-powerpoint.presentation.macroenabled.12":
+		return []string{".pptm"}
+	case "application/vnd.openxmlformats-officedocument.presentationml.template":
+		return []string{".potx"}
+	case "application/vnd.ms-powerpoint.template.macroenabled.12":
+		return []string{".potm"}
+	case "application/vnd.openxmlformats-officedocument.presentationml.slideshow":
+		return []string{".ppsx"}
+	case "application/vnd.ms-powerpoint.slideshow.macroenabled.12":
+		return []string{".ppsm"}
 	default:
 		values, err := mime.ExtensionsByType(mimeType)
 		if err != nil {
@@ -1313,6 +1336,93 @@ func dialogMIMEExtensions(mimeType string) []string {
 		sort.Strings(values)
 		return values
 	}
+}
+
+// hasDialogFilterPatternHint 判断过滤项名称是否已包含系统识别的扩展名模式括号
+// 入参: name 过滤项显示名称
+// 返回: bool 是否已包含扩展名模式括号
+func hasDialogFilterPatternHint(name string) bool {
+	idx := strings.Index(name, "(*.")
+	return idx >= 0 && strings.IndexByte(name[idx:], ')') > 0
+}
+
+// compactOpenDialogPattern 生成精简的展示用扩展名模式，存在主格式时省略同类变体与别名
+// 入参: items 规范化去重后的扩展名通配项切片
+// 返回: string 展示用分号拼接模式
+func compactOpenDialogPattern(items []string) string {
+	secondary := map[string]string{
+		"*.docm":  "*.docx",
+		"*.dotx":  "*.docx",
+		"*.dotm":  "*.docx",
+		"*.xlsm":  "*.xlsx",
+		"*.xltx":  "*.xlsx",
+		"*.xltm":  "*.xlsx",
+		"*.pptm":  "*.pptx",
+		"*.potx":  "*.pptx",
+		"*.potm":  "*.pptx",
+		"*.ppsx":  "*.pptx",
+		"*.ppsm":  "*.pptx",
+		"*.jpeg":  "*.jpg",
+		"*.tiff":  "*.tif",
+		"*.jbig2": "*.jb2",
+		"*.j2k":   "*.jp2",
+		"*.wdp":   "*.jxr",
+		"*.hdp":   "*.jxr",
+	}
+	present := make(map[string]bool, len(items))
+	for _, item := range items {
+		present[item] = true
+	}
+	summary := make([]string, 0, len(items))
+	for _, item := range items {
+		if primary, ok := secondary[item]; ok && present[primary] {
+			continue
+		}
+		summary = append(summary, item)
+	}
+	return strings.Join(summary, ";")
+}
+
+// expandOpenDialogFilters 在原生打开文件对话框中补齐Office变体并精简过长扩展名的展示括号以避免系统截断
+// 入参: filters 原始文件过滤项切片
+// 返回: []guigo.FileFilter 优化后的打开文件过滤项切片
+func expandOpenDialogFilters(filters []guigo.FileFilter) []guigo.FileFilter {
+	variants := map[string][]string{
+		"*.docx": {"*.docm", "*.dotx", "*.dotm"},
+		"*.xlsx": {"*.xlsm", "*.xltx", "*.xltm"},
+		"*.pptx": {"*.pptm", "*.potx", "*.potm", "*.ppsx", "*.ppsm"},
+	}
+	out := make([]guigo.FileFilter, len(filters))
+	for i, f := range filters {
+		if f.Pattern == "*.*" || f.Pattern == "" {
+			out[i] = f
+			continue
+		}
+		parts := strings.Split(f.Pattern, ";")
+		seen := make(map[string]bool, len(parts)+12)
+		expanded := make([]string, 0, len(parts)+12)
+		for _, p := range parts {
+			item := strings.ToLower(strings.TrimSpace(p))
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			expanded = append(expanded, item)
+			for _, extra := range variants[item] {
+				if !seen[extra] {
+					seen[extra] = true
+					expanded = append(expanded, extra)
+				}
+			}
+		}
+		fullPattern := strings.Join(expanded, ";")
+		name := f.Name
+		if name != "" && !hasDialogFilterPatternHint(name) && len(fullPattern) > openDialogMaxAutoPatternLen {
+			name = fmt.Sprintf("%s (%s)", name, compactOpenDialogPattern(expanded))
+		}
+		out[i] = guigo.FileFilter{Name: name, Pattern: fullPattern}
+	}
+	return out
 }
 
 // dialogFiltersWithMap 将共用界面的文件类型映射到系统对话框并记录每项对应的原始types下标
@@ -5026,6 +5136,9 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}
 		filters, filterMap := dialogFiltersWithMap(args)
+		if name == "open" {
+			filters = expandOpenDialogFilters(filters)
+		}
 		options := guigo.DialogOptions{DefaultName: text("suggestedName"), Filters: filters}
 		if name == "open" {
 			var names []string

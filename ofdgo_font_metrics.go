@@ -593,6 +593,90 @@ func openFontWithDigest(backend FontBackend, data []byte, digest [32]byte, immut
 	return backend.OpenFont(data)
 }
 
+// isBuiltinSFNTFontResourceBackend 判断字体资源后端是否使用内置SFNT实现
+// 入参: backend 字体资源后端
+// 返回: bool 是否为内置SFNT资源后端
+func isBuiltinSFNTFontResourceBackend(backend FontResourceBackend) bool {
+	switch backend.(type) {
+	case SFNTBackend, *SFNTBackend:
+		return true
+	default:
+		return false
+	}
+}
+
+// openFontResourceWithDigest 优先透传已知SHA-256摘要解析字体资源，对内置只读字节免除大字体克隆
+// 入参: backend 字体资源后端, file 字体文件, index 集合索引, digest 可选SHA-256摘要, immutable 调用方是否保证数据只读不可变
+// 返回: *FontResource 字体资源, error 解析错误
+func openFontResourceWithDigest(backend FontResourceBackend, file FontFile, index int, digest [32]byte, immutable bool) (*FontResource, error) {
+	if isBuiltinSFNTFontResourceBackend(backend) {
+		return openSFNTFontResource(file, index, digest, immutable)
+	}
+	return backend.OpenFontResource(file, index)
+}
+
+// openSFNTFontResource 提取独立字体并按可选摘要复用进程级SFNT缓存构造字体资源
+// 入参: file 字体文件, index 集合索引, digest 可选SHA-256摘要, immutable 调用方是否保证数据只读不可变
+// 返回: *FontResource 字体资源, error 解析错误
+func openSFNTFontResource(file FontFile, index int, digest [32]byte, immutable bool) (*FontResource, error) {
+	var data []byte
+	var err error
+	if immutable {
+		raw, derr := decodeFontContainer(file.Data)
+		if derr != nil {
+			return nil, derr
+		}
+		data, err = basefont.ExtractFaceImmutable(raw, index)
+	} else {
+		data, err = file.Face(index)
+	}
+	if err != nil {
+		return nil, err
+	}
+	data, err = basefont.DefaultCFF2Font(data)
+	if err != nil {
+		return nil, err
+	}
+	if digest != ([32]byte{}) && (len(data) != len(file.Data) || len(data) == 0 || &data[0] != &file.Data[0]) {
+		digest = [32]byte{}
+	}
+	var sfnt *basefont.SFNT
+	if immutable {
+		sfnt, err = basefont.ParseSFNTCachedImmutableByDigest(digest, data)
+	} else {
+		sfnt, err = basefont.ParseSFNTCachedByDigest(digest, data)
+	}
+	if err != nil {
+		return nil, err
+	}
+	rawName, rawFamily, rawSubfamily, allNames := sfntDecodeNameTable(sfnt.Tables["name"])
+	name := codecpdf.EmbeddedFontName(strings.TrimSpace(rawName))
+	if name == "" {
+		return nil, fmt.Errorf("font has no name")
+	}
+	family := codecpdf.EmbeddedFontName(strings.TrimSpace(rawFamily))
+	bold, italic := sfntBinaryStyleFlags(sfnt.Tables)
+	if !bold || !italic {
+		nb, ni := fontNameStyleFlags(allNames...)
+		bold = bold || nb
+		italic = italic || ni
+		if !bold || !italic {
+			sb, si := fontNameStyleFlags(name, family, rawSubfamily)
+			bold = bold || sb
+			italic = italic || si
+		}
+	}
+	extension := ".ttf"
+	if sfnt.IsCFF {
+		extension = ".otf"
+	}
+	return &FontResource{
+		FontMetrics: sfntResourceMetrics{sfnt}, Data: data, Extension: extension,
+		Font:      Font{FontName: name, FamilyName: family, Charset: "unicode", Bold: bold, Italic: italic, Serif: sfntSerif(sfnt.Tables["OS/2"]), FixedWidth: len(sfnt.Tables["post"]) >= 16 && binary.BigEndian.Uint32(sfnt.Tables["post"][12:]) != 0},
+		CanSubset: basefont.Subsettable(sfnt),
+	}, nil
+}
+
 // newSFNTFontMetricsFromCached 基于已缓存的只读SFNT与完整只读字节构造字体度量实例
 // 入参: sfnt 只读SFNT实例, raw 完整只读独立字体字节, digest 内容摘要
 // 返回: *sfntFontMetrics 字体度量实例
@@ -1051,44 +1135,7 @@ func (SFNTBackend) Name() string { return "sfnt" }
 // 入参: file 字体文件, index 集合索引
 // 返回: *FontResource 字体资源, error 解析错误
 func (SFNTBackend) OpenFontResource(file FontFile, index int) (*FontResource, error) {
-	data, err := file.Face(index)
-	if err != nil {
-		return nil, err
-	}
-	data, err = basefont.DefaultCFF2Font(data)
-	if err != nil {
-		return nil, err
-	}
-	sfnt, err := basefont.ParseSFNTCached(data)
-	if err != nil {
-		return nil, err
-	}
-	rawName, rawFamily, rawSubfamily, allNames := sfntDecodeNameTable(sfnt.Tables["name"])
-	name := codecpdf.EmbeddedFontName(strings.TrimSpace(rawName))
-	if name == "" {
-		return nil, fmt.Errorf("font has no name")
-	}
-	family := codecpdf.EmbeddedFontName(strings.TrimSpace(rawFamily))
-	bold, italic := sfntBinaryStyleFlags(sfnt.Tables)
-	if !bold || !italic {
-		nb, ni := fontNameStyleFlags(allNames...)
-		bold = bold || nb
-		italic = italic || ni
-		if !bold || !italic {
-			sb, si := fontNameStyleFlags(name, family, rawSubfamily)
-			bold = bold || sb
-			italic = italic || si
-		}
-	}
-	extension := ".ttf"
-	if sfnt.IsCFF {
-		extension = ".otf"
-	}
-	return &FontResource{
-		FontMetrics: sfntResourceMetrics{sfnt}, Data: data, Extension: extension,
-		Font:      Font{FontName: name, FamilyName: family, Charset: "unicode", Bold: bold, Italic: italic, Serif: sfntSerif(sfnt.Tables["OS/2"]), FixedWidth: len(sfnt.Tables["post"]) >= 16 && binary.BigEndian.Uint32(sfnt.Tables["post"][12:]) != 0},
-		CanSubset: basefont.Subsettable(sfnt),
-	}, nil
+	return openSFNTFontResource(file, index, [32]byte{}, false)
 }
 
 // SubsetFont 裁剪新建字体并按要求保留显式字形编号

@@ -17,6 +17,7 @@ package ofdgo
 import (
 	"crypto/x509"
 	"slices"
+	"strings"
 )
 
 // Office导出时的版面重建策略枚举
@@ -40,6 +41,8 @@ type OOXImportOptions struct {
 	ExcelShowGridLines     *bool               `json:"excelShowGridLines,omitempty"`
 	SheetFilter            []string            `json:"sheetFilter,omitempty"`
 	IncludeNotesSlides     bool                `json:"includeNotesSlides,omitempty"`
+	RevisionMode           string              `json:"revisionMode,omitempty"`
+	ShowComments           *bool               `json:"showComments,omitempty"`
 	SignatureVerifyOptions *x509.VerifyOptions `json:"-"`
 }
 
@@ -51,9 +54,13 @@ type ImportedSignature struct {
 	Valid             bool   `json:"valid"`
 	Signer            string `json:"signer,omitempty"`
 	SignTime          string `json:"signTime,omitempty"`
+	XAdESLevel        string `json:"xadesLevel,omitempty"`
+	SetupID           string `json:"setupId,omitempty"`
 	CertChainVerified bool   `json:"certChainVerified,omitempty"`
 	CertChainValid    bool   `json:"certChainValid,omitempty"`
 	CertVerifyError   string `json:"certVerifyError,omitempty"`
+	RevocationChecked bool   `json:"revocationChecked,omitempty"`
+	RevocationError   string `json:"revocationError,omitempty"`
 	TimestampValid    bool   `json:"timestampValid,omitempty"`
 	TimestampTime     string `json:"timestampTime,omitempty"`
 	Comments          string `json:"comments,omitempty"`
@@ -101,6 +108,10 @@ func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
 		copy(cp, options.SheetFilter)
 		options.SheetFilter = cp
 	}
+	if options.ShowComments != nil {
+		v := *options.ShowComments
+		options.ShowComments = &v
+	}
 	if options.SignatureVerifyOptions != nil {
 		options.SignatureVerifyOptions = cloneX509VerifyOptions(options.SignatureVerifyOptions)
 	}
@@ -111,7 +122,7 @@ func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
 // 入参: options Office导入选项
 // 返回: bool 是否配置了非默认选项
 func ooxImportOptionsActive(options OOXImportOptions) bool {
-	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || options.SignatureVerifyOptions != nil
+	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil || options.SignatureVerifyOptions != nil
 }
 
 // cloneOOXExportOptions 深拷贝Office导出选项以隔离PreserveVectors指针引用

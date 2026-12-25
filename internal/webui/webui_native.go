@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !js || !wasm
+//go:build !wasm
 
 package webui
 
@@ -299,7 +299,7 @@ func nativeReadOnly(name string) bool {
 		"ofdgoEditorInfo", "ofdgoExportAttachment", "ofdgoExportDocument", "ofdgoExportFormats", "ofdgoExportImages",
 		"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportSelection", "ofdgoExportVersion",
 		"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
-		"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInvoice", "ofdgoInvoices",
+		"ofdgoGenerateVisualSeal", "ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInspectImage", "ofdgoInspectOfficeSource", "ofdgoInvoice", "ofdgoInvoices",
 		"ofdgoListHeaderFooter", "ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoMatchInvoiceBindings", "ofdgoMemoryStats", "ofdgoObjectDetail", "ofdgoOFDEntrySignatureProtected", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
 		"ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageInteractions", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoPageSettings", "ofdgoPageText", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoPreviewBarcode", "ofdgoPreviewImage",
 		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
@@ -361,7 +361,7 @@ func nativeConcurrentRead(name string, editing bool) bool {
 		"ofdgoFontPreview", "ofdgoSignaturePlacement":
 		return true
 	case "ofdgoOpenLinks", "ofdgoDocumentVersions", "ofdgoInvoices", "ofdgoInvoice", "ofdgoMatchInvoiceBindings", "ofdgoPageSettings",
-		"ofdgoInspectImage", "ofdgoImages", "ofdgoExportInvoice", "ofdgoValidateInvoice":
+		"ofdgoInspectImage", "ofdgoInspectOfficeSource", "ofdgoImages", "ofdgoExportInvoice", "ofdgoValidateInvoice":
 		return !editing
 	}
 	return false
@@ -421,7 +421,7 @@ func nativeEditorQueryPageIndex(name string, values []platformValue) (int, bool)
 // 入参: name 操作名称
 // 返回: bool 是否可直接并发读取
 func nativeSourceConcurrentRead(name string) bool {
-	return name == "ofdgoDocumentVersions"
+	return name == "ofdgoDocumentVersions" || name == "ofdgoInspectOfficeSource"
 }
 
 // nativeSourceProgressiveText 判断在渐进打开外部文档阶段走独立可让步并发只读通道的搜索与取文本操作
@@ -462,6 +462,7 @@ func closeDetachedSource(pending *pendingSource) {
 		pending.importer = nil
 	}
 	if pending.input != nil {
+		pending.inspectWg.Wait()
 		_ = pending.input.Close()
 		pending.input = nil
 	}
@@ -4521,6 +4522,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 			e.currentSession.sourceInput = pending.input
 			e.currentSession.sourceFormat = pending.format
 		} else if pending.input != nil {
+			pending.inspectWg.Wait()
 			_ = pending.input.Close()
 		}
 	} else {
@@ -4910,13 +4912,17 @@ func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit fun
 		stopTrack()
 		e.saves.Done()
 	}()
-	snapshot := e.takeSaveSnapshot()
+	snapshot, sourceCert, sourcePwd := e.takeSaveSnapshotWithMeta()
 	if snapshot == nil {
+		clear(sourcePwd)
 		return nativeFailure(fmt.Errorf("save snapshot is not prepared"))
 	}
+	defer clear(sourcePwd)
 	output := &NativeEngine{OpenWriter: e.OpenWriter, Runtime: e.Runtime, ConversionPool: e.ConversionPool}
 	output.compatibility = compat
 	output.currentEditor = snapshot
+	output.saveSnapshotKeepPwd = sourcePwd
+	output.saveSnapshotSourceCert = sourceCert
 	defer output.Close()
 	return output.call(ctx, "ofdgoSaveDocument", args, emit, direct)
 }
@@ -4959,6 +4965,10 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.sourceFontNames = nil
 		worker.sourceSkipHiddenSlides = false
 		worker.sourceOOXImport = ofdgo.OOXImportOptions{}
+		worker.sourceEncryptedCert = false
+		worker.sourceCertReencrypt = false
+		worker.editorEncryptionSet = false
+		worker.importedSignatures = nil
 		worker.detailsUnchanged = false
 		worker.baseRevision = 0
 		worker.pageCapCache = nil
@@ -4990,32 +5000,41 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.sourceFontNames = current.sourceFontNames
 		worker.sourceSkipHiddenSlides = current.sourceSkipHiddenSlides
 		worker.sourceOOXImport = cloneWebUIOOXImportOptions(current.sourceOOXImport)
+		worker.sourceEncryptedCert = current.sourceEncryptedCert
+		worker.sourceCertReencrypt = current.sourceCertReencrypt
+		worker.editorEncryptionSet = current.editorEncryptionSet
+		worker.importedSignatures = slices.Clone(current.importedSignatures)
 		worker.detailsUnchanged = current.detailsUnchanged
 		worker.baseRevision = current.baseRevision
 	}
 	sourcePassword := slices.Clone(e.sourcePassword)
 	defer clear(sourcePassword)
+	editorPassword := slices.Clone(e.editorPassword)
+	defer clear(editorPassword)
 	operation := &businessEngine{
-		runtime:         e.runtime,
-		currentSession:  worker,
-		currentEditor:   e.currentEditor,
-		sourcePassword:  sourcePassword,
-		sourceDecrypter: e.sourceDecrypter,
-		printDocument:   e.printDocument,
-		pendingImport:   e.pendingImport,
-		copiedObjects:   e.copiedObjects,
-		portableObjects: e.portableObjects,
-		copiedStyle:     e.copiedStyle,
-		ctx:             workerCtx,
-		resolveInput:    e.resolveInput,
-		loadFont:        e.loadFont,
-		conversionPool:  e.conversionPool,
-		batchFontKey:    e.batchFontKey,
-		batchFontFS:     e.batchFontFS,
-		compatibility:   e.compatibility,
-		fontDirs:        e.fontDirs,
-		historyLimit:    e.historyLimit,
-		historyLimitSet: e.historyLimitSet,
+		runtime:             e.runtime,
+		currentSession:      worker,
+		currentEditor:       e.currentEditor,
+		sourcePassword:      sourcePassword,
+		sourceDecrypter:     e.sourceDecrypter,
+		sourceCertificate:   slices.Clone(e.sourceCertificate),
+		editorPassword:      editorPassword,
+		editorEncryptionSet: e.editorEncryptionSet,
+		printDocument:       e.printDocument,
+		pendingImport:       e.pendingImport,
+		copiedObjects:       e.copiedObjects,
+		portableObjects:     e.portableObjects,
+		copiedStyle:         e.copiedStyle,
+		ctx:                 workerCtx,
+		resolveInput:        e.resolveInput,
+		loadFont:            e.loadFont,
+		conversionPool:      e.conversionPool,
+		batchFontKey:        e.batchFontKey,
+		batchFontFS:         e.batchFontFS,
+		compatibility:       e.compatibility,
+		fontDirs:            e.fontDirs,
+		historyLimit:        e.historyLimit,
+		historyLimitSet:     e.historyLimitSet,
 	}
 	fn := operation.businessCommands()[name]
 	if fn == nil {
@@ -5199,6 +5218,9 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 	compat := e.compatibility
 	sourcePassword := slices.Clone(e.sourcePassword)
 	sourceDecrypter := e.sourceDecrypter
+	sourceCertificate := slices.Clone(e.sourceCertificate)
+	editorPassword := slices.Clone(e.editorPassword)
+	editorEncryptionSet := e.editorEncryptionSet
 	syncGen := current.sourceSyncGen.Load()
 	needEditorReader := name == "ofdgoExportVersion" && editor != nil
 	var reused *session
@@ -5212,6 +5234,7 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 	e.stateMu.RUnlock()
 	if bgErr != nil {
 		clear(sourcePassword)
+		clear(editorPassword)
 		if needEditorReader {
 			e.endReadTask(readID, current, nil, false)
 		}
@@ -5227,12 +5250,13 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 		e.endReadTask(readID, current, nil, false)
 		if readErr != nil {
 			clear(sourcePassword)
+			clear(editorPassword)
 			e.endBgTask(taskID, current, nil, false, true)
 			return true, nativeFailure(readErr)
 		}
 		versionWorker = &session{Reader: reader, ctx: ctx}
 	}
-	return true, e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, sourcePassword, sourceDecrypter, direct)
+	return true, e.runConcurrentExport(ctx, name, args, emit, current, reused, versionWorker, syncGen, taskID, canRetain, compat, sourcePassword, sourceDecrypter, sourceCertificate, editorPassword, editorEncryptionSet, direct)
 }
 
 // tryDispatchConcurrentRead 尝试在无全局写门控下分派只读并发查询，不满足条件时交回串行路径
@@ -5258,6 +5282,23 @@ func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name strin
 		return false, nil
 	}
 	current := e.currentSession
+	if name == "ofdgoInspectOfficeSource" {
+		sourceInput := current.sourceInput
+		sourceFormat := current.sourceFormat
+		var pendingInspect *pendingSource
+		if sourceInput == nil && e.source != nil {
+			pendingInspect = e.source
+			sourceInput = pendingInspect.input
+			sourceFormat = pendingInspect.format
+			pendingInspect.inspectWg.Add(1)
+		}
+		importedSigs := slices.Clone(current.importedSignatures)
+		sourcePassword := slices.Clone(e.sourcePassword)
+		sourceDecrypter := e.sourceDecrypter
+		taskID := e.beginReadTask(ctx)
+		e.stateMu.RUnlock()
+		return true, e.runConcurrentInspectOffice(ctx, args, emit, current, pendingInspect, sourceInput, sourceFormat, importedSigs, sourcePassword, sourceDecrypter, taskID, direct)
+	}
 	syncGen := current.sourceSyncGen.Load()
 	reused := e.popIdleWorker(current)
 	taskID := e.beginReadTask(ctx)
@@ -5726,6 +5767,38 @@ func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *business
 	return result, true
 }
 
+// runConcurrentInspectOffice 在已登记的只读任务槽中直接检查未编辑外部Office源文档，不占用渲染空闲池且零副作用
+// 入参: ctx 取消上下文, args 调用参数, emit 进度回调, current 主会话, pendingInspect 渐进导入引用计数对象，可为nil, sourceInput 原始Office随机输入源, sourceFormat 源格式, importedSigs 签名摘要副本, sourcePassword 源口令副本, sourceDecrypter 源证书私钥解密器, taskID 任务编号, direct 是否启用零反射直通
+// 返回: map[string]any 检查结果
+func (e *NativeEngine) runConcurrentInspectOffice(ctx context.Context, args []any, emit func(any), current *session, pendingInspect *pendingSource, sourceInput *ofdgo.Input, sourceFormat string, importedSigs []ofdgo.ImportedSignature, sourcePassword []byte, sourceDecrypter crypto.Decrypter, taskID uint64, direct bool) map[string]any {
+	defer clear(sourcePassword)
+	if pendingInspect != nil {
+		defer pendingInspect.inspectWg.Done()
+	}
+	workerCtx, workerCancel := context.WithCancel(ctx)
+	defer func() {
+		workerCancel()
+		e.endReadTask(taskID, current, nil, false)
+	}()
+	snap := &session{
+		sourceInput:        sourceInput,
+		sourceFormat:       sourceFormat,
+		importedSignatures: importedSigs,
+		ctx:                workerCtx,
+	}
+	operation := &businessEngine{
+		runtime:         e.runtime,
+		currentSession:  snap,
+		sourcePassword:  sourcePassword,
+		sourceDecrypter: sourceDecrypter,
+		ctx:             workerCtx,
+		resolveInput:    e.resolveInput,
+		conversionPool:  e.conversionPool,
+	}
+	result, _ := e.execConcurrentOp(workerCtx, operation, "ofdgoInspectOfficeSource", nil, args, emit, false, direct)
+	return result
+}
+
 // runConcurrentRead 在已登记的独立只读工作会话上并发执行查询，不排空并行渲染池
 // 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 查询结果
@@ -5910,10 +5983,11 @@ func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, ar
 }
 
 // runConcurrentExport 在已登记的独立只读工作会话上并发执行导出，避免长耗时导出阻塞翻页
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, versionWorker 版本导出独立会话, syncGen 同步代数, taskID 任务编号, canRetain 结束后是否可归还空闲池, compat 兼容选项, sourcePassword 源口令副本, sourceDecrypter 源证书私钥解密器, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, versionWorker 版本导出独立会话, syncGen 同步代数, taskID 任务编号, canRetain 结束后是否可归还空闲池, compat 兼容选项, sourcePassword 源口令副本, sourceDecrypter 源证书私钥解密器, sourceCertificate 源证书DER副本, editorPassword 编辑器保存口令副本, editorEncryptionSet 编辑器是否显式配置加密策略, direct 是否启用零反射直通
 // 返回: map[string]any 导出结果
-func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, args []any, emit func(any), current, reused, versionWorker *session, syncGen, taskID uint64, canRetain bool, compat ofdgo.CompatibilityOptions, sourcePassword []byte, sourceDecrypter crypto.Decrypter, direct bool) map[string]any {
+func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, args []any, emit func(any), current, reused, versionWorker *session, syncGen, taskID uint64, canRetain bool, compat ofdgo.CompatibilityOptions, sourcePassword []byte, sourceDecrypter crypto.Decrypter, sourceCertificate []byte, editorPassword []byte, editorEncryptionSet bool, direct bool) map[string]any {
 	defer clear(sourcePassword)
+	defer clear(editorPassword)
 	var worker *session
 	retain := false
 	workerCtx, workerCancel := context.WithCancel(ctx)
@@ -5926,6 +6000,9 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 			worker.sourceFontNames = nil
 			worker.sourceSkipHiddenSlides = false
 			worker.sourceOOXImport = ofdgo.OOXImportOptions{}
+			worker.sourceEncryptedCert = false
+			worker.sourceCertReencrypt = false
+			worker.editorEncryptionSet = false
 			worker.editing = false
 			worker.editor = nil
 		}
@@ -5947,21 +6024,27 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		worker.sourceFontNames = current.sourceFontNames
 		worker.sourceSkipHiddenSlides = current.sourceSkipHiddenSlides
 		worker.sourceOOXImport = cloneWebUIOOXImportOptions(current.sourceOOXImport)
+		worker.sourceEncryptedCert = current.sourceEncryptedCert
+		worker.sourceCertReencrypt = current.sourceCertReencrypt
+		worker.editorEncryptionSet = current.editorEncryptionSet
 		worker.editing = current.editing
 		worker.editor = current.editor
 		e.forkMu.Unlock()
 	}
 	operation := &businessEngine{
-		runtime:         e.runtime,
-		currentSession:  worker,
-		sourcePassword:  sourcePassword,
-		sourceDecrypter: sourceDecrypter,
-		ctx:             workerCtx,
-		resolveInput:    e.resolveInput,
-		loadFont:        e.loadFont,
-		conversionPool:  e.conversionPool,
-		compatibility:   compat,
-		fontDirs:        e.fontDirs,
+		runtime:             e.runtime,
+		currentSession:      worker,
+		sourcePassword:      sourcePassword,
+		sourceDecrypter:     sourceDecrypter,
+		sourceCertificate:   sourceCertificate,
+		editorPassword:      editorPassword,
+		editorEncryptionSet: editorEncryptionSet,
+		ctx:                 workerCtx,
+		resolveInput:        e.resolveInput,
+		loadFont:            e.loadFont,
+		conversionPool:      e.conversionPool,
+		compatibility:       compat,
+		fontDirs:            e.fontDirs,
 	}
 	var result map[string]any
 	result, retain = e.execConcurrentOp(workerCtx, operation, name, nil, args, emit, true, direct)

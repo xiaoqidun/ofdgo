@@ -769,17 +769,6 @@ func regexASTHasNoBoundary(node *syntax.Regexp) bool {
 	return true
 }
 
-// extractRegexLiteralFilter 从正则语法树中提取必选出现的连续字面量用于页面纯文本预筛
-// 入参: pattern 完整正则模式, caseSensitive 是否区分大小写
-// 返回: string 去空白后的预筛字面量, bool 预筛时是否应对候选文本执行大小写折叠
-func extractRegexLiteralFilter(pattern string, caseSensitive bool) (string, bool) {
-	ast, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil || ast == nil {
-		return "", false
-	}
-	return extractRegexLiteralFromAST(ast, caseSensitive)
-}
-
 // compileSearchQuery 预编译搜索条件和正则表达式
 // 入参: query 原始搜索文本, options 搜索选项
 // 返回: *compiledSearchQuery 预编译查询条件, error 正则语法错误
@@ -1693,6 +1682,183 @@ func pageTextFingerprint(runs []TextRun) uint64 {
 	return h
 }
 
+// containsAnySearchNeedle 检查字节缓冲是否包含任一查询锚点
+// 入参: buf 已归一化字节缓冲, needles 非空查询锚点列表
+// 返回: bool 是否命中任一锚点
+func containsAnySearchNeedle(buf []byte, needles []string) bool {
+	if len(buf) == 0 {
+		return false
+	}
+	for _, needle := range needles {
+		if bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))) {
+			return true
+		}
+	}
+	return false
+}
+
+// precheckWholeWordBytesInJoined 在多TextObject拼接字节流上执行带对象边界容错的保守全词判定，绝不产生假阴性
+// 入参: joined 拼接字节串, target 查询目标串, boundaries 对象边界字节偏移递增表
+// 返回: bool 是否存在任一满足全词边界的匹配
+func precheckWholeWordBytesInJoined(joined string, target string, boundaries []int) bool {
+	if target == "" {
+		return false
+	}
+	firstRune, _ := utf8.DecodeRuneInString(target)
+	lastRune, _ := utf8.DecodeLastRuneInString(target)
+	needLeft := isSearchWordRune(firstRune)
+	needRight := isSearchWordRune(lastRune)
+	isBoundary := func(pos int) bool {
+		idx := sort.SearchInts(boundaries, pos)
+		return idx < len(boundaries) && boundaries[idx] == pos
+	}
+	for offset := 0; offset <= len(joined)-len(target); {
+		found := strings.Index(joined[offset:], target)
+		if found < 0 {
+			return false
+		}
+		start := offset + found
+		end := start + len(target)
+		leftOK := !needLeft || start == 0 || isBoundary(start)
+		if !leftOK {
+			prev, _ := utf8.DecodeLastRuneInString(joined[:start])
+			leftOK = !isSearchWordRune(prev)
+		}
+		rightOK := !needRight || end == len(joined) || isBoundary(end)
+		if !rightOK {
+			next, _ := utf8.DecodeRuneInString(joined[end:])
+			rightOK = !isSearchWordRune(next)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		_, w := utf8.DecodeRuneInString(joined[start:])
+		if w <= 0 {
+			return false
+		}
+		offset = start + w
+	}
+	return false
+}
+
+// matchWholeWordRegexInSlice 在单个独立文本切片上执行无锚点正则的全词判定
+// 入参: seg 单个文本对象切片, re 预编译无边界断言正则
+// 返回: bool 是否存在满足全词边界的正则匹配
+func matchWholeWordRegexInSlice(seg string, re *regexp.Regexp) bool {
+	for offset := 0; offset < len(seg); {
+		loc := re.FindStringIndex(seg[offset:])
+		if loc == nil {
+			return false
+		}
+		start := offset + loc[0]
+		end := offset + loc[1]
+		if start == end {
+			_, w := utf8.DecodeRuneInString(seg[start:])
+			if w <= 0 {
+				return false
+			}
+			offset = start + w
+			continue
+		}
+		firstRune, _ := utf8.DecodeRuneInString(seg[start:end])
+		lastRune, _ := utf8.DecodeLastRuneInString(seg[start:end])
+		leftOK := !isSearchWordRune(firstRune) || start == 0
+		if !leftOK {
+			prev, _ := utf8.DecodeLastRuneInString(seg[:start])
+			leftOK = !isSearchWordRune(prev)
+		}
+		rightOK := !isSearchWordRune(lastRune) || end == len(seg)
+		if !rightOK {
+			next, _ := utf8.DecodeRuneInString(seg[end:])
+			rightOK = !isSearchWordRune(next)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		_, w := utf8.DecodeRuneInString(seg[start:])
+		if w <= 0 {
+			return false
+		}
+		offset = start + w
+	}
+	return false
+}
+
+// precheckWholeWordRegexInJoined 先按单个TextObject文本切片逐个匹配全词正则，再校验跨对象拼接全词匹配，彻底消灭贪婪吞并假阴性
+// 入参: joined 拼接原文串, re 预编译无边界断言正则, boundaries 对象边界字节偏移递增表
+// 返回: bool 是否存在任一满足全词边界的正则匹配
+func precheckWholeWordRegexInJoined(joined string, re *regexp.Regexp, boundaries []int) bool {
+	prev := 0
+	segCount := 0
+	for _, b := range boundaries {
+		if b <= prev || b > len(joined) {
+			continue
+		}
+		segCount++
+		if matchWholeWordRegexInSlice(joined[prev:b], re) {
+			return true
+		}
+		prev = b
+	}
+	if prev < len(joined) {
+		segCount++
+		if matchWholeWordRegexInSlice(joined[prev:], re) {
+			return true
+		}
+	}
+	if segCount <= 1 {
+		return false
+	}
+	isBoundary := func(pos int) bool {
+		idx := sort.SearchInts(boundaries, pos)
+		return idx < len(boundaries) && boundaries[idx] == pos
+	}
+	for offset := 0; offset < len(joined); {
+		loc := re.FindStringIndex(joined[offset:])
+		if loc == nil {
+			return false
+		}
+		start := offset + loc[0]
+		end := offset + loc[1]
+		if start == end {
+			_, w := utf8.DecodeRuneInString(joined[start:])
+			if w <= 0 {
+				return false
+			}
+			offset = start + w
+			continue
+		}
+		firstRune, _ := utf8.DecodeRuneInString(joined[start:end])
+		lastRune, _ := utf8.DecodeLastRuneInString(joined[start:end])
+		leftOK := !isSearchWordRune(firstRune) || start == 0 || isBoundary(start)
+		if !leftOK {
+			prevR, _ := utf8.DecodeLastRuneInString(joined[:start])
+			leftOK = !isSearchWordRune(prevR)
+		}
+		rightOK := !isSearchWordRune(lastRune) || end == len(joined) || isBoundary(end)
+		if !rightOK {
+			nextR, _ := utf8.DecodeRuneInString(joined[end:])
+			rightOK = !isSearchWordRune(nextR)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		if leftOK && !rightOK {
+			for bi := sort.SearchInts(boundaries, start+1); bi < len(boundaries) && boundaries[bi] < end; bi++ {
+				if matchWholeWordRegexInSlice(joined[start:boundaries[bi]], re) {
+					return true
+				}
+			}
+		}
+		_, w := utf8.DecodeRuneInString(joined[start:])
+		if w <= 0 {
+			return false
+		}
+		offset = start + w
+	}
+	return false
+}
+
 // clearOnPathCaseChange 标记模板预筛缓存受包路径大小写兼容模式影响
 func (searchTemplateCacheKey) clearOnPathCaseChange() {}
 
@@ -2041,29 +2207,6 @@ func (r *Renderer) searchPageTextByIndexContext(ctx context.Context, pageRef Pag
 		return nil, false, err
 	}
 	return text, true, nil
-}
-
-// containsAnySearchNeedle 检查字节缓冲是否包含任一查询锚点
-// 入参: buf 已归一化字节缓冲, needles 非空查询锚点列表
-// 返回: bool 是否命中任一锚点
-func containsAnySearchNeedle(buf []byte, needles []string) bool {
-	if len(buf) == 0 {
-		return false
-	}
-	for _, needle := range needles {
-		if bytes.Contains(buf, unsafe.Slice(unsafe.StringData(needle), len(needle))) {
-			return true
-		}
-	}
-	return false
-}
-
-// precheckRawPageTextContext 零反射提取常规页面TextCode原始字节进行快速预筛，命中或保守放行时移交已解压字节免二次解压
-// 入参: ctx 取消Context, pageRef 页面引用, needle 已规范化的紧凑查询锚点, fold 是否忽略大小写折叠
-// 返回: bool 是否可能命中, []byte 移交的已解压字节, func() 释放回调, error 读取或取消错误
-func (r *Renderer) precheckRawPageTextContext(ctx context.Context, pageRef Page, needle string, fold bool) (bool, []byte, func(), error) {
-	needles := [1]string{needle}
-	return r.precheckRawPageTextNeedlesContext(ctx, pageRef, needles[:], fold)
 }
 
 // precheckRawPageTextNeedlesContext 零反射提取常规页面TextCode原始字节并匹配单个或析取查询锚点集合
@@ -2436,168 +2579,6 @@ func (r *Renderer) walkFastPlainPageText(ctx context.Context, page *PageContent,
 		}
 		return true
 	})
-}
-
-// precheckWholeWordBytesInJoined 在多TextObject拼接字节流上执行带对象边界容错的保守全词判定，绝不产生假阴性
-// 入参: joined 拼接字节串, target 查询目标串, boundaries 对象边界字节偏移递增表
-// 返回: bool 是否存在任一满足全词边界的匹配
-func precheckWholeWordBytesInJoined(joined string, target string, boundaries []int) bool {
-	if target == "" {
-		return false
-	}
-	firstRune, _ := utf8.DecodeRuneInString(target)
-	lastRune, _ := utf8.DecodeLastRuneInString(target)
-	needLeft := isSearchWordRune(firstRune)
-	needRight := isSearchWordRune(lastRune)
-	isBoundary := func(pos int) bool {
-		idx := sort.SearchInts(boundaries, pos)
-		return idx < len(boundaries) && boundaries[idx] == pos
-	}
-	for offset := 0; offset <= len(joined)-len(target); {
-		found := strings.Index(joined[offset:], target)
-		if found < 0 {
-			return false
-		}
-		start := offset + found
-		end := start + len(target)
-		leftOK := !needLeft || start == 0 || isBoundary(start)
-		if !leftOK {
-			prev, _ := utf8.DecodeLastRuneInString(joined[:start])
-			leftOK = !isSearchWordRune(prev)
-		}
-		rightOK := !needRight || end == len(joined) || isBoundary(end)
-		if !rightOK {
-			next, _ := utf8.DecodeRuneInString(joined[end:])
-			rightOK = !isSearchWordRune(next)
-		}
-		if leftOK && rightOK {
-			return true
-		}
-		_, w := utf8.DecodeRuneInString(joined[start:])
-		if w <= 0 {
-			return false
-		}
-		offset = start + w
-	}
-	return false
-}
-
-// matchWholeWordRegexInSlice 在单个独立文本切片上执行无锚点正则的全词判定
-// 入参: seg 单个文本对象切片, re 预编译无边界断言正则
-// 返回: bool 是否存在满足全词边界的正则匹配
-func matchWholeWordRegexInSlice(seg string, re *regexp.Regexp) bool {
-	for offset := 0; offset < len(seg); {
-		loc := re.FindStringIndex(seg[offset:])
-		if loc == nil {
-			return false
-		}
-		start := offset + loc[0]
-		end := offset + loc[1]
-		if start == end {
-			_, w := utf8.DecodeRuneInString(seg[start:])
-			if w <= 0 {
-				return false
-			}
-			offset = start + w
-			continue
-		}
-		firstRune, _ := utf8.DecodeRuneInString(seg[start:end])
-		lastRune, _ := utf8.DecodeLastRuneInString(seg[start:end])
-		leftOK := !isSearchWordRune(firstRune) || start == 0
-		if !leftOK {
-			prev, _ := utf8.DecodeLastRuneInString(seg[:start])
-			leftOK = !isSearchWordRune(prev)
-		}
-		rightOK := !isSearchWordRune(lastRune) || end == len(seg)
-		if !rightOK {
-			next, _ := utf8.DecodeRuneInString(seg[end:])
-			rightOK = !isSearchWordRune(next)
-		}
-		if leftOK && rightOK {
-			return true
-		}
-		_, w := utf8.DecodeRuneInString(seg[start:])
-		if w <= 0 {
-			return false
-		}
-		offset = start + w
-	}
-	return false
-}
-
-// precheckWholeWordRegexInJoined 先按单个TextObject文本切片逐个匹配全词正则，再校验跨对象拼接全词匹配，彻底消灭贪婪吞并假阴性
-// 入参: joined 拼接原文串, re 预编译无边界断言正则, boundaries 对象边界字节偏移递增表
-// 返回: bool 是否存在任一满足全词边界的正则匹配
-func precheckWholeWordRegexInJoined(joined string, re *regexp.Regexp, boundaries []int) bool {
-	prev := 0
-	segCount := 0
-	for _, b := range boundaries {
-		if b <= prev || b > len(joined) {
-			continue
-		}
-		segCount++
-		if matchWholeWordRegexInSlice(joined[prev:b], re) {
-			return true
-		}
-		prev = b
-	}
-	if prev < len(joined) {
-		segCount++
-		if matchWholeWordRegexInSlice(joined[prev:], re) {
-			return true
-		}
-	}
-	if segCount <= 1 {
-		return false
-	}
-	isBoundary := func(pos int) bool {
-		idx := sort.SearchInts(boundaries, pos)
-		return idx < len(boundaries) && boundaries[idx] == pos
-	}
-	for offset := 0; offset < len(joined); {
-		loc := re.FindStringIndex(joined[offset:])
-		if loc == nil {
-			return false
-		}
-		start := offset + loc[0]
-		end := offset + loc[1]
-		if start == end {
-			_, w := utf8.DecodeRuneInString(joined[start:])
-			if w <= 0 {
-				return false
-			}
-			offset = start + w
-			continue
-		}
-		firstRune, _ := utf8.DecodeRuneInString(joined[start:end])
-		lastRune, _ := utf8.DecodeLastRuneInString(joined[start:end])
-		leftOK := !isSearchWordRune(firstRune) || start == 0 || isBoundary(start)
-		if !leftOK {
-			prevR, _ := utf8.DecodeLastRuneInString(joined[:start])
-			leftOK = !isSearchWordRune(prevR)
-		}
-		rightOK := !isSearchWordRune(lastRune) || end == len(joined) || isBoundary(end)
-		if !rightOK {
-			nextR, _ := utf8.DecodeRuneInString(joined[end:])
-			rightOK = !isSearchWordRune(nextR)
-		}
-		if leftOK && rightOK {
-			return true
-		}
-		if leftOK && !rightOK {
-			for bi := sort.SearchInts(boundaries, start+1); bi < len(boundaries) && boundaries[bi] < end; bi++ {
-				if matchWholeWordRegexInSlice(joined[start:boundaries[bi]], re) {
-					return true
-				}
-			}
-		}
-		_, w := utf8.DecodeRuneInString(joined[start:])
-		if w <= 0 {
-			return false
-		}
-		offset = start + w
-	}
-	return false
 }
 
 // precheckPlainPageTextCompiled 零字体二阶段精确纯文本剪枝，彻底跳过未命中页的positionText与逐字坐标展开

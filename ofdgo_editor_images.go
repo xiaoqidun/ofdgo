@@ -338,7 +338,7 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 			preview.Set(dx, dy, pixels.At(bounds.Min.X+x, bounds.Min.Y+y))
 		}
 	}
-	return info, pdfgo.EncodePNG(ctx, writer, preview)
+	return info, gfxgo.EncodePNGContext(ctx, writer, preview, gfxgo.PNGEncodeOptions{CompressionLevel: 5, TextChunks: ofdPNGTextChunks})
 }
 
 // prepareImagePage 对单张图片执行摘要计算、轻量结构校验、元数据读取及按需黑白PNG压缩

@@ -320,12 +320,21 @@ func (e *Editor) CopyCompositeObjects(page int, path ObjectPath, indexes []int, 
 
 // OrderCompositeObjects 调整同一直接容器内的绘制顺序，不改变页块和其他实例
 // 入参: page 页面索引, path 父复合路径, indexes 成员序号, order 为up、down、top或bottom
-// 返回: []int 调整后的选区序号, error 错误信息
+// 返回: []int 与输入indexes一一对应的调整后选区序号, error 错误信息
 func (e *Editor) OrderCompositeObjects(page int, path ObjectPath, indexes []int, order string) ([]int, error) {
+	selected, _, err := e.OrderCompositeObjectsMap(page, path, indexes, order)
+	return selected, err
+}
+
+// OrderCompositeObjectsMap 调整同一直接容器内的绘制顺序，返回与输入对应的选区新序号及同容器受影响成员的双射置换表
+// 入参: page 页面索引, path 父复合路径, indexes 成员序号, order 为up、down、top或bottom
+// 返回: []int 与输入indexes一一对应的调整后选区序号, map[int]int 同容器发生偏移成员的旧到新序号映射, error 错误信息
+func (e *Editor) OrderCompositeObjectsMap(page int, path ObjectPath, indexes []int, order string) ([]int, map[int]int, error) {
 	if !slices.Contains([]string{"up", "down", "top", "bottom"}, order) {
-		return nil, fmt.Errorf("invalid object order %q", order)
+		return nil, nil, fmt.Errorf("invalid object order %q", order)
 	}
 	var result []int
+	var remapped map[int]int
 	err := e.editCompositeObjects(page, path, indexes, func(_ *Renderer, nodes []*editorCompositeNode, members []CompositeMember) error {
 		siblings := nodes[0].siblings()
 		selected := make([]bool, len(siblings))
@@ -338,20 +347,39 @@ func (e *Editor) OrderCompositeObjects(page int, path ObjectPath, indexes []int,
 		}
 		ordered := slices.Clone(siblings)
 		orderEditorObjects(ordered, selected, order)
+		moved := make(map[*editorCompositeNode]int, len(siblings))
 		for i, node := range siblings {
 			if node != ordered[i] {
 				node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, ordered[i].data})
+				if remapped == nil {
+					remapped = make(map[int]int, len(siblings))
+				}
+				remapped[ordered[i].index] = node.index
 			}
-			if slices.Contains(nodes, ordered[i]) {
-				result = append(result, node.index)
-			}
+			moved[ordered[i]] = node.index
+		}
+		result = make([]int, len(nodes))
+		for j, node := range nodes {
+			result[j] = moved[node]
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return result, nil
+	return result, remapped, nil
+}
+
+// CompositeObjectCount 获取复合对象直接可绘制成员数量，不执行几何度量
+// 入参: page 页面索引, path 父复合路径
+// 返回: int 直接成员数量, error 路径或解析错误
+func (e *Editor) CompositeObjectCount(page int, path ObjectPath) (int, error) {
+	_, _, _, members, cleanup, err := e.compositeScopeContext(context.Background(), page, path)
+	if err != nil {
+		return 0, err
+	}
+	defer cleanup()
+	return len(members), nil
 }
 
 // ReplaceCompositeImage 替换内部图片数据，保留变换、裁剪、蒙版、边框和透明度

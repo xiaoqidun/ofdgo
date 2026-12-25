@@ -53,9 +53,9 @@ type printStreamCopier struct {
 }
 
 // WritePrintPDF 从随机读取源组装打印纸面，保持矢量、文字、资源及透明组
-// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面
+// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典
 // 返回: error 资源、编码、写入或取消错误
-func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet) error {
+func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -216,13 +216,13 @@ func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, si
 			return err
 		}
 	}
-	return sw.Finish(nil, nil)
+	return sw.Finish(nil, info)
 }
 
 // WritePrintImages 逐纸面流式压缩并立刻写出光栅结果，消除多页打印时的整本内存峰值
-// 入参: ctx 输出上下文, writer 输出流, sheets 有序纸面, render 按索引渲染纸面
+// 入参: ctx 输出上下文, writer 输出流, sheets 有序纸面, info 文档信息字典, render 按索引渲染纸面
 // 返回: error 渲染、编码、写入或取消错误
-func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet, render func(int) (image.Image, error)) error {
+func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet, info pdfgo.Dictionary, render func(int) (image.Image, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -343,7 +343,7 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 			return err
 		}
 	}
-	return sw.Finish(nil, nil)
+	return sw.Finish(nil, info)
 }
 
 // printPDFNumbers 编码内容流数值，不使用PDF语法不接受的科学记数法并校验有限性

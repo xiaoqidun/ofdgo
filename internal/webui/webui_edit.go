@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !wasm || js
+
 package webui
 
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
@@ -54,10 +57,20 @@ const (
 	webuiMaxInspectImageBytes = 64 << 20
 	// inspectImagePixelBudget 预览图像解码允许的最大像素内存预算（字节）
 	inspectImagePixelBudget = 64 << 20
+	// webuiCreator 标识本程序导出的图像文件
+	webuiCreator = "xiaoqidun/ofdgo"
+	// webuiXMPNamespace 表示XMP元数据命名空间
+	webuiXMPNamespace = "http://ns.adobe.com/xap/1.0/"
+	// webuiCreatorXMP 记录导出图像文件的制作软件
+	webuiCreatorXMP = `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="` + webuiXMPNamespace + `"><xmp:CreatorTool>` + webuiCreator + `</xmp:CreatorTool></rdf:Description></rdf:RDF>`
 )
 
-// inspectPNGEncoder 并发复用的无损PNG编码器，仅保留小容量条带缓冲热槽
-var inspectPNGEncoder = gfxgo.NewPNGEncoder()
+// inspectPNGEncoder、webuiPNGTextChunks与webuiJPEGExtraSegments为包级复用编码器与预计算元数据
+var (
+	inspectPNGEncoder      = gfxgo.NewPNGEncoder()
+	webuiPNGTextChunks     = []gfxgo.PNGTextChunk{{Keyword: "Software", Text: webuiCreator}}
+	webuiJPEGExtraSegments = [][]byte{buildWebUIJPEGXMPSegment()}
+)
 
 // rawTableBorderSide 表示浏览器传入的单边边框配置
 type rawTableBorderSide struct {
@@ -888,6 +901,17 @@ func inspectTIFFLayoutWithinBudget(layout baseimage.TIFFLayout, limit int64) boo
 	return true
 }
 
+// buildWebUIJPEGXMPSegment 预计算包含软件标识的只读JPEG APP1 XMP元数据段
+// 返回: []byte 完整APP1段字节
+func buildWebUIJPEGXMPSegment() []byte {
+	metadata := []byte(webuiXMPNamespace + "\x00" + webuiCreatorXMP)
+	segment := make([]byte, len(metadata)+4)
+	segment[0], segment[1] = 0xff, 0xe1
+	binary.BigEndian.PutUint16(segment[2:], uint16(len(metadata)+2))
+	copy(segment[4:], metadata)
+	return segment
+}
+
 // encodeImageWithinBudget 按目标格式、质量与可选字节上限编码图像，超限时自动降质或按比例缩边直至达标
 // 入参: ctx 取消Context, target 源像素图像, outFormat 目标格式(png或jpg), jpegQuality 初始JPEG质量, minQuality 最低JPEG质量, maxBytes 目标字节上限(<=0不限制), allowJpegFallback PNG超限时是否允许回退JPEG
 // 返回: imageBudgetResult 编码结果与实际元数据, error 编码或取消错误
@@ -914,12 +938,12 @@ func encodeImageWithinBudget(ctx context.Context, target image.Image, outFormat 
 		var buf bytes.Buffer
 		if fmtName == "jpg" {
 			white := gfxgo.Color{R: 1, G: 1, B: 1, A: 1}
-			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: q, Background: &white}); err != nil {
+			if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: q, Background: &white, ExtraSegments: webuiJPEGExtraSegments}); err != nil {
 				return nil, "", "", err
 			}
 			return buf.Bytes(), "image/jpeg", "JPEG", nil
 		}
-		if err := inspectPNGEncoder.EncodeContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: pngLevel}); err != nil {
+		if err := inspectPNGEncoder.EncodeContext(ctx, &buf, img, gfxgo.PNGEncodeOptions{CompressionLevel: pngLevel, TextChunks: webuiPNGTextChunks}); err != nil {
 			return nil, "", "", err
 		}
 		return buf.Bytes(), "image/png", "PNG", nil
@@ -10226,6 +10250,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 					pending.importer = nil
 				}
 				if pending.input != nil {
+					pending.inspectWg.Wait()
 					_ = pending.input.Close()
 					pending.input = nil
 				}
@@ -10304,7 +10329,7 @@ func (e *businessEngine) editDocument(args []platformValue) (any, error) {
 		}
 		e.currentSession.ctx = prevSessionCtx
 		e.currentSession.input = pending.input
-		if !e.currentSession.Reader.Encryption().Encrypted {
+		if !e.currentSession.Reader.Encryption().Encrypted || isOOXFormat(pending.format) {
 			e.currentSession.sourceInput = pending.input
 			e.currentSession.sourceFormat = pending.format
 		}
@@ -10673,6 +10698,10 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		if sameDocument && len(e.currentSession.importedSignatures) > 0 {
 			nextSession.importedSignatures = slices.Clone(e.currentSession.importedSignatures)
 		}
+		if sameDocument {
+			nextSession.sourceEncryptedCert = e.currentSession.sourceEncryptedCert
+			nextSession.sourceCertReencrypt = e.currentSession.sourceCertReencrypt
+		}
 		nextSession.backend = e.currentSession.backend
 		if e.currentSession.fontFS != nil {
 			nextSession.fontFS = e.currentSession.fontFS
@@ -10790,6 +10819,9 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		if editor == e.currentEditor {
 			nextSession.input, e.currentSession.input = e.currentSession.input, nil
 			nextSession.ownedEditor, e.currentSession.ownedEditor = e.currentSession.ownedEditor, nil
+			nextSession.sourceEncryptedCert = e.currentSession.sourceEncryptedCert
+			nextSession.sourceCertReencrypt = e.currentSession.sourceCertReencrypt
+			nextSession.editorEncryptionSet = e.currentSession.editorEncryptionSet
 		}
 		_ = e.currentSession.close()
 	}

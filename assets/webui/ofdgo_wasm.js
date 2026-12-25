@@ -264,6 +264,59 @@ function prepareRenderFramePayload(rawFrame) {
 
 function zeroBuffer(value) {
 	if (ArrayBuffer.isView(value)) new Uint8Array(value.buffer, value.byteOffset, value.byteLength).fill(0);
+	else if (value instanceof ArrayBuffer) new Uint8Array(value).fill(0);
+}
+
+function collectSecretBuffers(value, out) {
+	if (!value) return;
+	if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+		out.push(value);
+		return;
+	}
+	if (typeof value !== "object") return;
+	for (const key of ["password", "outputPassword", "key", "keyPassword"]) {
+		if (value[key]) collectSecretBuffers(value[key], out);
+	}
+	if (value.credentials && typeof value.credentials === "object") collectSecretBuffers(value.credentials, out);
+	if (value.encryption && typeof value.encryption === "object") collectSecretBuffers(value.encryption, out);
+}
+
+function collectCallSecrets(name, args) {
+	const out = [];
+	if (!Array.isArray(args)) return out;
+	if (name === "ofdgoOpen") collectSecretBuffers(args[3], out);
+	else if (name === "ofdgoOpenSource") collectSecretBuffers(args[2], out);
+	else if (name === "ofdgoLoadImport" || name === "ofdgoSaveSigned" || name === "ofdgoConvertFile") collectSecretBuffers(args[1], out);
+	else if (name === "ofdgoImportPagesFromInput" || name === "ofdgoImportDocumentsFromInput") collectSecretBuffers(args[3], out);
+	else if (name === "ofdgoConvertBatch") {
+		collectSecretBuffers(args[1], out);
+		if (Array.isArray(args[0])) {
+			for (let i = 0; i < args[0].length; i++) {
+				const item = args[0][i];
+				if (item && typeof item === "object") {
+					collectSecretBuffers(item, out);
+					if (item.options && typeof item.options === "object") collectSecretBuffers(item.options, out);
+				}
+			}
+		}
+	}
+	else if (name === "ofdgoSetEncryption") collectSecretBuffers(args[0], out);
+	else if (name === "ofdgoExportDocument" || name === "ofdgoExportPage" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot") {
+		for (const arg of args) {
+			if (arg && typeof arg === "object" && !Array.isArray(arg) && !ArrayBuffer.isView(arg) && !(arg instanceof Blob)) {
+				collectSecretBuffers(arg, out);
+			}
+		}
+	}
+	return out;
+}
+
+function isSaveExportOptions(value) {
+	if (!value || typeof value !== "object" || Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof Blob) return false;
+	for (const key of ["mode", "compression", "keepPassword", "outputPassword", "ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI", "ooxLayout", "ooxEmbedFonts", "ooxPreserveVectors", "transparentBackground", "jpegQuality", "minQuality", "maxSide", "maxBytes", "allowJpegFallback", "svgPathMerge"]) {
+		if (value[key] !== undefined) return true;
+	}
+	return false;
 }
 
 function collectTransferables(data) {
@@ -457,7 +510,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 	let root = null;
 	let current = null;
 	let size = 0;
-	let credentials = null;
+	const secrets = collectCallSecrets(name, args);
 	const write = (bytes, done) => {
 		try {
 			if (isAborted()) return finish(done);
@@ -473,7 +526,6 @@ async function handleBatchMessage(engine, { id, name, args }) {
 		let payload;
 		if (name === "ofdgoConvertFile") {
 			const [file, options, fonts, destination] = args;
-			credentials = options.credentials;
 			engine.outputFormats ||= decodeWASMPayload(await globalThis.ofdgoEngineCall(engine.id, "ofdgoOutputFormats", null)).data;
 			const format = engine.outputFormats.find(item => item.value === options.format);
 			if (!format) throw new Error("不支持此格式");
@@ -557,9 +609,7 @@ async function handleBatchMessage(engine, { id, name, args }) {
 		}
 		postMessage({ id, ok: false, error: message, code: err.code, canceled: aborted, ...memoryMetrics(true) });
 	} finally {
-		zeroBuffer(credentials?.password);
-		zeroBuffer(credentials?.key);
-		zeroBuffer(credentials?.keyPassword);
+		for (const buf of secrets) zeroBuffer(buf);
 		yielder.close();
 		operations.delete(id);
 	}
@@ -571,6 +621,7 @@ async function handleMessage(engine, { id, name, args }) {
 	let saveFile;
 	let saveStamp;
 	let yielder;
+	const secrets = collectCallSecrets(name, args);
 	const operationEntry = operations.get(id);
 	const signal = operationEntry?.controller.signal;
 	const cancelFlag = operationEntry?.flag || new Uint8Array(1);
@@ -581,6 +632,7 @@ async function handleMessage(engine, { id, name, args }) {
 	const ensureYielder = () => (yielder ||= createYielder(signal, cancelFlag));
 	const checkpoint = createCheckpoint(id, cancelFlag, ensureYielder);
 	if (isAborted()) {
+		for (const buf of secrets) zeroBuffer(buf);
 		operations.delete(id);
 		postMessage({ id, ok: false, error: "操作已取消", canceled: true, ...memoryMetrics() });
 		return;
@@ -592,9 +644,6 @@ async function handleMessage(engine, { id, name, args }) {
 	const saving = name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot" || name === "ofdgoSaveSigned";
 	const resources = ["ofdgoPreparePrint", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPagesText", "ofdgoResources", "ofdgoPrepareSave"].includes(name);
 	const searching = name === "ofdgoSearchPage" || name === "ofdgoSearchPages";
-	const key = name === "ofdgoOpen" ? args[3]?.key : name === "ofdgoSaveSigned" || name === "ofdgoLoadImport" ? args[1]?.key : null;
-	const keyPassword = name === "ofdgoOpen" ? args[3]?.keyPassword : name === "ofdgoSaveSigned" || name === "ofdgoLoadImport" ? args[1]?.keyPassword : null;
-	const password = converting ? args[2] : name === "ofdgoSetEncryption" ? args[0]?.password : name === "ofdgoOpen" ? args[3]?.password : name === "ofdgoLoadImport" ? args[1]?.password : name === "ofdgoSaveSigned" ? args[1]?.encryption?.password : null;
 	try {
 		throwIfAborted();
 		if (["ofdgoOpen", "ofdgoOpenSource", "ofdgoLoadImport"].includes(name) && args[0] instanceof Blob) {
@@ -654,7 +703,7 @@ async function handleMessage(engine, { id, name, args }) {
 				const file = destination?.fileHandle || destination;
 				saveFile = file;
 				saveStamp = destination?.saveStamp;
-				const compression = (saving && name !== "ofdgoSaveSigned" || name === "ofdgoExportVersion") && args.at(-1)?.mode !== undefined ? args.pop() : null;
+				const compression = (saving && name !== "ofdgoSaveSigned" || name === "ofdgoExportVersion") && isSaveExportOptions(args.at(-1)) ? args.pop() : null;
 				const indices = saving ? args.shift() : null;
 				if (file) output = await file.createWritable();
 				throwIfAborted();
@@ -695,7 +744,7 @@ async function handleMessage(engine, { id, name, args }) {
 					if (compression || name === "ofdgoSaveSnapshot") args.push(indices, compression || {mode: 0}, done => finish(done));
 					else if (indices != null) args.push(indices);
 				}
-				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoExportVersion" && args.some(value => value?.mode !== undefined)) args.push(done => finish(done));
+				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoExportVersion" && args.some(isSaveExportOptions)) args.push(done => finish(done));
 			}
 		}
 		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource" && name !== "ofdgoSaveSnapshot") {
@@ -782,9 +831,7 @@ async function handleMessage(engine, { id, name, args }) {
 		postMessage(result);
 	} finally {
 		if (engine.activeSourceOp?.id === id) engine.activeSourceOp = null;
-		zeroBuffer(password);
-		zeroBuffer(key);
-		zeroBuffer(keyPassword);
+		for (const buf of secrets) zeroBuffer(buf);
 		yielder?.close();
 		operations.delete(id);
 	}

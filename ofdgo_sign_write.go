@@ -1251,7 +1251,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 	}
 	provider := options.Provider
 	if provider.ProviderName == "" {
-		provider.ProviderName = "ofdgo"
+		provider.ProviderName = ofdCreator
 	}
 	info := signatureWriteInfo{Provider: provider, SignatureMethod: identity.method, SignatureDateTime: options.Time.UTC().Format("20060102150405Z"), References: refs, Stamps: stamps}
 	if kind == SignTypeSeal {

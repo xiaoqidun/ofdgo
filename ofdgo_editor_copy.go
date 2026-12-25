@@ -1186,7 +1186,7 @@ func (e *Editor) copyObjectOrigin(before, after GraphicObject, maximum *uint64) 
 					return fmt.Errorf("duplicate object ID %q", id)
 				}
 				if *maximum >= maxUnitID {
-					return fmt.Errorf("ofdgo: MaxUnitID exceeds uint32 range")
+					return fmt.Errorf("MaxUnitID exceeds uint32 range")
 				}
 				*maximum += 1
 				ids[id] = formatUnitID(*maximum)

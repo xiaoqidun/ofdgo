@@ -31,6 +31,7 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
+// WASM单线程运行时的缓存预算、零拷贝阈值与JS类型常量
 const (
 	// WASM单线程受限内存环境下收敛后的文档会话各类缓存预算上限，合计32MiB
 	sessionTextCacheBytes    = 4 << 20
@@ -1318,15 +1319,21 @@ func (w *wasmEngines) prepareCall(args []js.Value) (func() (any, error), error) 
 		callArgs = callArgs[:13]
 	}
 	if name == "ofdgoSaveSnapshot" {
-		snapshot, runtime, _, snapErr := slot.takeSaveSnapshot()
+		snapshot, runtime, _, sourceCert, sourcePwd, snapErr := slot.takeSaveSnapshot()
 		if snapErr != nil {
 			return nil, snapErr
 		}
 		reqCtx, cleanupReq := slot.registerRequest(wasmCheckpointKey(checkpoint))
 		return func() (any, error) {
 			defer cleanupReq()
+			defer clear(sourcePwd)
 			defer func() { _ = snapshot.Close() }()
-			output := &businessEngine{runtime: runtime, ctx: reqCtx}
+			output := &businessEngine{
+				runtime:                runtime,
+				ctx:                    reqCtx,
+				saveSnapshotKeepPwd:    sourcePwd,
+				saveSnapshotSourceCert: sourceCert,
+			}
 			if !isNilValue(checkpoint) {
 				operation := output.newOutputContext(checkpoint)
 				defer operation.cancel()
@@ -1627,23 +1634,24 @@ func (s *wasmEngineSlot) isClosed() bool {
 	return closed
 }
 
-// takeSaveSnapshot 在不阻塞串行门控的前提下原子取出已准备的保存快照与槽位生命周期Context
-// 返回: *ofdgo.Editor 保存快照, *ofdgo.Runtime 共享运行时, context.Context 槽位生命周期Context, error 状态或快照错误
-func (s *wasmEngineSlot) takeSaveSnapshot() (*ofdgo.Editor, *ofdgo.Runtime, context.Context, error) {
+// takeSaveSnapshot 在不阻塞串行门控的前提下原子取出已准备的保存快照、加密状态与槽位生命周期上下文
+// 返回: *ofdgo.Editor 保存快照, *ofdgo.Runtime 共享运行时, context.Context 槽位生命周期上下文, bool 是否为仅外部Office证书加密源, []byte 源口令副本, error 状态或快照错误
+func (s *wasmEngineSlot) takeSaveSnapshot() (*ofdgo.Editor, *ofdgo.Runtime, context.Context, bool, []byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.engine == nil {
-		return nil, nil, nil, fmt.Errorf("engine is closed")
+		return nil, nil, nil, false, nil, fmt.Errorf("engine is closed")
 	}
-	snapshot := s.engine.takeSaveSnapshot()
+	snapshot, sourceCert, sourcePwd := s.engine.takeSaveSnapshotWithMeta()
 	if snapshot == nil {
-		return nil, nil, nil, fmt.Errorf("save snapshot is not prepared")
+		clear(sourcePwd)
+		return nil, nil, nil, false, nil, fmt.Errorf("save snapshot is not prepared")
 	}
 	lifeCtx := s.lifeCtx
 	if lifeCtx == nil {
 		lifeCtx = context.Background()
 	}
-	return snapshot, s.engine.runtime, lifeCtx, nil
+	return snapshot, s.engine.runtime, lifeCtx, sourceCert, sourcePwd, nil
 }
 
 // runSerial 在串行门控保护下执行业务回调并绑定可随关闭立即取消的Context

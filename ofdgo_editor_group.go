@@ -452,7 +452,7 @@ func (e *Editor) vectorInstance(renderer *Renderer, nodes []*editorCompositeNode
 	}
 	if resource == "" {
 		if e.maxID >= maxUnitID {
-			return nil, fmt.Errorf("ofdgo: MaxUnitID exceeds uint32 range")
+			return nil, fmt.Errorf("MaxUnitID exceeds uint32 range")
 		}
 		data, err := editorXMLContainer("CompositeGraphicUnit", ofdAttrs{{Name: xml.Name{Local: "ID"}, Value: formatUnitID(e.maxID + 1)}, {Name: xml.Name{Local: "Width"}, Value: ofdNumber(extent.W)}, {Name: xml.Name{Local: "Height"}, Value: ofdNumber(extent.H)}}, bytes.TrimPrefix(content, []byte(xml.Header)))
 		if err != nil {

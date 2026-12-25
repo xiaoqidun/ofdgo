@@ -51,9 +51,12 @@ type paragraphCandidate struct {
 	minLeft       float64
 	right         float64
 	lastRight     float64
+	hangRight     float64
 	size          float64
 	descent       float64
 	firstAdvance  float64
+	nativeWidth   float64
+	charGaps      int
 	text          string
 	color         uint32
 	bold          bool
@@ -80,9 +83,12 @@ type paragraphLine struct {
 	minLeft       float64
 	right         float64
 	lastRight     float64
+	hangRight     float64
 	size          float64
 	descent       float64
 	firstAdv      float64
+	nativeWidth   float64
+	charGaps      int
 	text          string
 	dominantColor uint32
 	dominantSize  float64
@@ -215,6 +221,10 @@ func summarizeParagraphLineStyle(items []paragraphCandidate) (uint32, float64, b
 // 返回: paragraphLine 单对象行段
 func singleCandidateLine(c paragraphCandidate) paragraphLine {
 	bold := c.nonSpaceCount > 0 && c.bold
+	hangRight := c.right
+	if c.nonSpaceCount >= 2 && c.hangRight > c.left && c.hangRight < c.right {
+		hangRight = c.hangRight
+	}
 	return paragraphLine{
 		items:         []paragraphCandidate{c},
 		bounds:        c.bounds,
@@ -224,9 +234,12 @@ func singleCandidateLine(c paragraphCandidate) paragraphLine {
 		minLeft:       c.minLeft,
 		right:         c.right,
 		lastRight:     c.lastRight,
+		hangRight:     hangRight,
 		size:          c.size,
 		descent:       c.descent,
 		firstAdv:      c.firstAdvance,
+		nativeWidth:   c.nativeWidth,
+		charGaps:      c.charGaps,
 		text:          c.text,
 		dominantColor: c.color,
 		dominantSize:  c.size,
@@ -444,12 +457,22 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 			}
 			seg := paragraphLine{lineCount: 1}
 			hasSeed := false
+			allSingleLine := true
+			totalNonSpace := 0
+			lastNonSpaceIdx := -1
 			var sb strings.Builder
 			for k := segStart; k < segEnd; k++ {
 				candIdx := row[k]
 				c := candidates[candIdx]
 				if candIdx == seedPos {
 					hasSeed = true
+				}
+				if c.multiLine || c.nativeWidth <= 0 {
+					allSingleLine = false
+				}
+				totalNonSpace += c.nonSpaceCount
+				if c.nonSpaceCount > 0 {
+					lastNonSpaceIdx = len(seg.items)
 				}
 				seg.items = append(seg.items, c)
 				seg.bounds = unionTextBox(seg.bounds, c.bounds)
@@ -472,7 +495,33 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 				if c.descent > seg.descent {
 					seg.descent = c.descent
 				}
+				if allSingleLine {
+					seg.nativeWidth += c.nativeWidth
+					seg.charGaps += c.charGaps
+					if k > segStart {
+						seg.charGaps++
+					}
+				}
 				sb.WriteString(c.text)
+			}
+			seg.hangRight = seg.right
+			if allSingleLine && totalNonSpace >= 2 && lastNonSpaceIdx >= 0 {
+				lastItem := seg.items[lastNonSpaceIdx]
+				if lastItem.hangRight > 0 && lastItem.hangRight < lastItem.right {
+					prevMax := seg.left
+					for i := 0; i < lastNonSpaceIdx; i++ {
+						if seg.items[i].right > prevMax {
+							prevMax = seg.items[i].right
+						}
+					}
+					if hr := math.Max(prevMax, lastItem.hangRight); hr > seg.left && hr < seg.right {
+						seg.hangRight = hr
+					}
+				}
+			}
+			if !allSingleLine {
+				seg.nativeWidth = 0
+				seg.charGaps = 0
 			}
 			seg.text = sb.String()
 			seg.dominantColor, seg.dominantSize, seg.allBold, seg.hasBold = summarizeParagraphLineStyle(seg.items)
@@ -514,6 +563,18 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 		}
 	}
 	return lines, seedLine
+}
+
+// isHangingEndPunct 判断字符是否属于版心行尾允许悬挂溢出的常见标点
+// 入参: r 字符码点
+// 返回: bool 是否为行尾可悬挂标点
+func isHangingEndPunct(r rune) bool {
+	switch r {
+	case '。', '，', '、', '；', '：', '！', '？', '”', '’', '）', '】', '》', '」', '』', '〉', '〕', '〗', '．',
+		'.', ',', ';', ':', '!', '?', ')', ']', '"', '\'':
+		return true
+	}
+	return false
 }
 
 // endsWithSentencePunctuation 判断行尾非空字符是否为常见句末标点
@@ -697,6 +758,18 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 		if endsWithSentencePunctuation(curr.text) && next.right-curr.lastRight > maxSize*2.2 {
 			break
 		}
+		if next.right-curr.lastRight > maxSize*2.2 {
+			if belowIdx := findNext(next, true); belowIdx >= 0 && (usedLines == nil || !usedLines[belowIdx]) {
+				below := lines[belowIdx]
+				belowSize := math.Max(next.size, below.size)
+				dyBelow := below.baseline - next.endBaseline
+				if styleCompatible(next, below) && dyBelow >= belowSize*0.85 && dyBelow <= belowSize*2.45 &&
+					next.left-below.minLeft >= belowSize*0.75 && next.left-below.minLeft <= belowSize*2.8 &&
+					!hasHorizontalBarrier(next, below, obstacles) {
+					break
+				}
+			}
+		}
 		if len(selected) >= 2 && paraRight-curr.lastRight > maxSize*2.2 && (endsWithSentencePunctuation(curr.text) || curr.lastRight-curr.minLeft < (paraRight-paraLeft)*0.75) {
 			break
 		}
@@ -757,7 +830,30 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 	return selected, selectedIdxs
 }
 
-// detectParagraphAlign 根据行起止边界与中心位置推断段落对齐方式
+// paragraphContentRight 计算去除行尾悬挂标点外溢后的主体对齐右边界
+// 入参: lines 段落行列表, paraLeft 段落左边界, paraRight 段落最大右边界, maxSize 最大字号
+// 返回: float64 主体对齐右边界, bool 是否存在行尾悬挂标点外溢
+func paragraphContentRight(lines []paragraphLine, paraLeft, paraRight, maxSize float64) (float64, bool) {
+	if len(lines) < 2 || maxSize <= 0 {
+		return paraRight, false
+	}
+	nonHangMax := paraLeft
+	for _, line := range lines {
+		r := line.hangRight
+		if r <= 0 || r > line.right {
+			r = line.right
+		}
+		if r > nonHangMax {
+			nonHangMax = r
+		}
+	}
+	if nonHangMax > paraLeft && paraRight-nonHangMax > maxSize*0.16 && paraRight-nonHangMax <= maxSize*1.25 {
+		return nonHangMax, true
+	}
+	return paraRight, false
+}
+
+// detectParagraphAlign 根据行起止边界、中心位置与字符拉伸特征推断段落对齐方式
 // 入参: lines 段落行列表, paraLeft 段落左边界, paraRight 段落右边界, firstIndent 首行缩进, maxSize 最大字号
 // 返回: string 对齐方式（left、center、right或justify）
 func detectParagraphAlign(lines []paragraphLine, paraLeft, paraRight, firstIndent, maxSize float64) string {
@@ -785,8 +881,43 @@ func detectParagraphAlign(lines []paragraphLine, paraLeft, paraRight, firstInden
 			allCenter = false
 		}
 	}
-	if allLeft && fullRightCount >= len(lines)-1 && len(lines) >= 3 {
-		return "justify"
+	justifyRight := paraRight
+	if allLeft && fullRightCount < len(lines)-1 {
+		if bodyRight, hasHang := paragraphContentRight(lines, paraLeft, paraRight, maxSize); hasHang {
+			hangFullCount := 0
+			for i := 0; i < len(lines)-1; i++ {
+				line := lines[i]
+				if math.Abs(line.right-bodyRight) <= tol || (line.hangRight > 0 && line.hangRight < line.right && line.right >= bodyRight-tol && line.hangRight <= bodyRight+tol) {
+					hangFullCount++
+				}
+			}
+			if hangFullCount >= len(lines)-1 {
+				fullRightCount = hangFullCount
+				justifyRight = bodyRight
+			}
+		}
+	}
+	if allLeft && fullRightCount >= len(lines)-1 {
+		if len(lines) >= 3 {
+			return "justify"
+		}
+		first, second := lines[0], lines[1]
+		softWrap := !strings.HasSuffix(first.text, "\n") && first.lastRight+second.firstAdv >= justifyRight-maxSize*0.65
+		if softWrap && first.nativeWidth > 0 && first.charGaps >= 4 {
+			stretch0 := (first.right - first.left) - first.nativeWidth
+			avg0 := stretch0 / float64(first.charGaps)
+			avg1 := 0.0
+			if second.nativeWidth > 0 && second.charGaps > 0 {
+				avg1 = ((second.right - second.left) - second.nativeWidth) / float64(second.charGaps)
+			}
+			secondBodyRight := second.right
+			if second.hangRight > 0 && second.hangRight < second.right && justifyRight < paraRight {
+				secondBodyRight = second.hangRight
+			}
+			if stretch0 >= maxSize*0.12 && avg0 >= maxSize*0.004 && (avg0 > avg1+maxSize*0.003 || math.Abs(secondBodyRight-justifyRight) <= maxSize*0.25) {
+				return "justify"
+			}
+		}
 	}
 	if allLeft {
 		return "left"
@@ -798,6 +929,35 @@ func detectParagraphAlign(lines []paragraphLine, paraLeft, paraRight, firstInden
 		return "right"
 	}
 	return "left"
+}
+
+// detectParagraphLetterSpacing 检测整段各行一致的正向字距设置，不误把两端对齐拉伸当作全段字距
+// 入参: lines 段落行列表, maxSize 最大字号
+// 返回: float64 推断出的均匀正字距（单位mm）
+func detectParagraphLetterSpacing(lines []paragraphLine, maxSize float64) float64 {
+	if len(lines) < 2 || maxSize <= 0 {
+		return 0
+	}
+	minAvg, maxAvg := math.Inf(1), math.Inf(-1)
+	for _, line := range lines {
+		if line.nativeWidth <= 0 || line.charGaps < 3 {
+			return 0
+		}
+		avg := ((line.right - line.left) - line.nativeWidth) / float64(line.charGaps)
+		if !finite(avg) || avg < maxSize*0.04 || avg > maxSize*0.35 {
+			return 0
+		}
+		if avg < minAvg {
+			minAvg = avg
+		}
+		if avg > maxAvg {
+			maxAvg = avg
+		}
+	}
+	if maxAvg-minAvg > maxSize*0.035 {
+		return 0
+	}
+	return math.Round(minAvg*100) / 100
 }
 
 // needsJoinSpace 判断软折行拼接的两行文本之间是否需要补充空格以防英文数字粘连
@@ -1752,10 +1912,10 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	}
 	text := t.Text()
 	chars := []rune(text)
-	var firstPt, lastPt Point
+	var firstPt, lastPt, lastNonSpacePt Point
 	hasVisible := false
 	visibleCount := 0
-	var bounds Box
+	var bounds, nonSpaceBounds Box
 	multiLine := false
 	lineCount := 1
 	scale := t.HScale
@@ -1767,16 +1927,16 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	if _, desc, _ := font.VerticalMetrics(); desc > 0 {
 		descent = float64(desc) * t.Size / upem * m.d
 	}
-	var firstAdv, lastAdv float64
+	var firstAdv, lastAdv, lastNonSpaceAdv float64
+	var lastNonSpaceRune rune
 	nonSpaceCount := 0
+	totalAdv, pendingSpaceAdv := 0.0, 0.0
+	effectiveChars, pendingSpaceCount := 0, 0
 	for i, ch := range chars {
 		if ch == '\n' {
 			multiLine = true
 			lineCount++
 			continue
-		}
-		if !unicode.IsSpace(ch) {
-			nonSpaceCount++
 		}
 		pt := points[i]
 		px, py := m.Transform(pt.X, pt.Y)
@@ -1798,29 +1958,65 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		visibleCount++
 		charBox := Box{X: px, Y: py - sizeMM, W: adv, H: sizeMM + descent}
 		bounds = unionTextBox(bounds, charBox)
+		if unicode.IsSpace(ch) {
+			pendingSpaceAdv += adv
+			pendingSpaceCount++
+		} else {
+			nonSpaceCount++
+			totalAdv += pendingSpaceAdv + adv
+			effectiveChars += pendingSpaceCount + 1
+			pendingSpaceAdv = 0
+			pendingSpaceCount = 0
+			lastNonSpacePt, lastNonSpaceAdv, lastNonSpaceRune = pt, adv, ch
+			nonSpaceBounds = unionTextBox(nonSpaceBounds, charBox)
+		}
 	}
 	if !hasVisible || !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W <= 0 || bounds.H <= 0 {
 		return paragraphCandidate{}, false
 	}
 	fx, fy := m.Transform(firstPt.X, firstPt.Y)
-	lx, ly := m.Transform(lastPt.X, lastPt.Y)
-	lastRight := lx + lastAdv
-	right := math.Max(lastRight, bounds.X+bounds.W)
-	minLeft := math.Min(fx, bounds.X)
+	endPt, endAdv := lastPt, lastAdv
+	effBounds := bounds
+	if nonSpaceCount > 0 && nonSpaceBounds.W > 0 && nonSpaceBounds.H > 0 {
+		endPt, endAdv = lastNonSpacePt, lastNonSpaceAdv
+		effBounds = Box{
+			X: bounds.X,
+			Y: bounds.Y,
+			W: math.Max(0.01, nonSpaceBounds.X+nonSpaceBounds.W-bounds.X),
+			H: bounds.H,
+		}
+	}
+	lx, ly := m.Transform(endPt.X, endPt.Y)
+	lastRight := lx + endAdv
+	right := math.Max(lastRight, effBounds.X+effBounds.W)
+	hangRight := right
+	if !multiLine && nonSpaceCount > 0 && isHangingEndPunct(lastNonSpaceRune) && lx < right {
+		hangRight = lx
+	}
+	minLeft := math.Min(fx, effBounds.X)
+	nativeWidth := 0.0
+	charGaps := 0
+	if !multiLine && effectiveChars > 0 && totalAdv > 0 {
+		nativeWidth = totalAdv
+		charGaps = effectiveChars - 1
+	}
 	return paragraphCandidate{
 		id:            id,
 		index:         index,
 		position:      pos,
-		bounds:        bounds,
+		bounds:        effBounds,
 		baseline:      fy,
 		endBaseline:   ly,
 		left:          fx,
 		minLeft:       minLeft,
 		right:         right,
 		lastRight:     lastRight,
+		hangRight:     hangRight,
 		size:          sizeMM,
 		descent:       descent,
 		firstAdvance:  firstAdv,
+		nativeWidth:   nativeWidth,
+		charGaps:      charGaps,
 		text:          text,
 		color:         colorKey,
 		bold:          t.Weight == 700,
@@ -1927,7 +2123,6 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			lineHeight = math.Round((sumDy/float64(count))*100) / 100
 		}
 	}
-	align := detectParagraphAlign(lines, paraLeft, paraRight, firstIndent, maxSize)
 	var runs []RichTextRun
 	appendRun := func(text string, format TextFormat) {
 		if text == "" {
@@ -1939,8 +2134,10 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		}
 		runs = append(runs, RichTextRun{Text: text, Format: format})
 	}
+	wrapRight, _ := paragraphContentRight(lines, paraLeft, paraRight, maxSize)
 	hasHardBreak := false
-	for i, line := range lines {
+	for i := range lines {
+		line := &lines[i]
 		var lastFmt TextFormat
 		for j, item := range line.items {
 			key := item.id
@@ -1961,6 +2158,18 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 					}
 					if gap >= threshold {
 						appendRun(" ", fmtStyle)
+						if line.nativeWidth > 0 {
+							spaceAdv := fmtStyle.Size * 0.35
+							if font, err := e.editorFont(fmtStyle.Font); err == nil && font.UnitsPerEm() > 0 {
+								if g := font.GlyphIndex(' '); g != 0 {
+									if a := float64(font.GlyphAdvance(g)) * fmtStyle.Size / float64(font.UnitsPerEm()); finite(a) && a > 0 {
+										spaceAdv = a
+									}
+								}
+							}
+							line.nativeWidth += spaceAdv
+							line.charGaps++
+						}
 					}
 				}
 			}
@@ -1969,7 +2178,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		}
 		if i+1 < len(lines) {
 			next := lines[i+1]
-			softWrap := !strings.HasSuffix(line.text, "\n") && line.lastRight+next.firstAdv >= paraRight-maxSize*0.65
+			softWrap := !strings.HasSuffix(line.text, "\n") && line.lastRight+next.firstAdv >= wrapRight-maxSize*0.65
 			if softWrap {
 				if needsJoinSpace(line.text, next.text) {
 					appendRun(" ", lastFmt)
@@ -1983,6 +2192,17 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 	if hasHardBreak && firstIndent > 0 {
 		firstIndent = 0
 	}
+	letterSpacing := detectParagraphLetterSpacing(lines, maxSize)
+	alignLines := lines
+	if letterSpacing > 0 {
+		alignLines = slices.Clone(lines)
+		for i := range alignLines {
+			if alignLines[i].nativeWidth > 0 && alignLines[i].charGaps > 0 {
+				alignLines[i].nativeWidth += float64(alignLines[i].charGaps) * letterSpacing
+			}
+		}
+	}
+	align := detectParagraphAlign(alignLines, paraLeft, paraRight, firstIndent, maxSize)
 	firstAscent := lines[0].size * 0.85
 	if len(lines[0].items) > 0 {
 		maxAscent := 0.0
@@ -2016,6 +2236,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			Wrap:            totalLines > 1,
 			Align:           align,
 			LineHeight:      lineHeight,
+			LetterSpacing:   letterSpacing,
 			FirstLineIndent: firstIndent,
 			AutoBidi:        true,
 		},

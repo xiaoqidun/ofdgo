@@ -183,7 +183,7 @@ func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*In
 	limit := options.MemoryLimit
 	if limit == 0 {
 		limit = 8 << 20
-		if runtime.GOOS == "js" {
+		if runtime.GOARCH == "wasm" {
 			limit = -1
 		}
 	}

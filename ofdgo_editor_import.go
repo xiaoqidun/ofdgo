@@ -50,7 +50,7 @@ type ObjectImportOptions struct {
 // ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS、OpenXPS或Office）的识别、解密与导入选项
 // InputFormat为空时自动识别输入格式；DocumentIndex用于按页导入时指定目标文档，按文档导入时自动保留全包全部文档
 // Credentials同时用于受保护OFD、PDF与Office解密，PasswordUTF8控制PDF口令的UTF-8标准编码
-// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片
+// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片；OOXImport配置Office修订视图、批注显示、Excel分页与签名校验
 // Compatibility同时作用于格式识别、OFD阅读与渲染兼容控制，零值严格遵循标准
 type ExternalImportOptions struct {
 	InputFormat       string
@@ -62,6 +62,7 @@ type ExternalImportOptions struct {
 	FallbackRasterDPI float64
 	Compatibility     CompatibilityOptions
 	Compression       CompressionOptions
+	OOXImport         OOXImportOptions
 	Runtime           *Runtime
 	Backends          *RenderBackends
 	ReaderOptions     []ReaderOption
@@ -447,15 +448,42 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			return nil, err
 		}
 		var password []byte
-		if options.Credentials != nil && options.Credentials.Password != nil {
-			password = options.Credentials.Password
-		} else {
-			for _, cred := range parsedReaderOpts.credentials {
-				if cred.Password != nil {
-					password = cred.Password
-					break
-				}
+		var merged Credentials
+		hasCred := false
+		if options.Credentials != nil {
+			merged = *options.Credentials
+			if options.Credentials.Password != nil {
+				password = options.Credentials.Password
 			}
+			hasCred = true
+		}
+		for _, cred := range parsedReaderOpts.credentials {
+			if len(merged.Password) == 0 && len(cred.Password) > 0 {
+				merged.Password = cred.Password
+				password = cred.Password
+				hasCred = true
+			} else if merged.Password == nil && cred.Password != nil {
+				merged.Password = cred.Password
+				password = cred.Password
+				hasCred = true
+			}
+			if merged.Decrypter == nil && cred.Decrypter != nil {
+				merged.Decrypter = cred.Decrypter
+				hasCred = true
+			}
+			if len(merged.Certificate) == 0 && len(cred.Certificate) > 0 {
+				merged.Certificate = cred.Certificate
+				hasCred = true
+			}
+			if merged.UserName == "" && cred.UserName != "" {
+				merged.UserName = cred.UserName
+				hasCred = true
+			}
+		}
+		var creds *Credentials
+		if hasCred {
+			cp := merged
+			creds = &cp
 		}
 		importOpts := ImportOptions{
 			Runtime:           effectiveRuntime,
@@ -464,11 +492,13 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			ExtractDocument:   extractSingle || docIndex > 0,
 			Password:          password,
 			PasswordUTF8:      options.PasswordUTF8,
+			Credentials:       creds,
 			RendererOptions:   rendererOpts,
 			Strict:            options.Strict,
 			SkipHiddenSlides:  options.SkipHiddenSlides,
 			FallbackRasterDPI: options.FallbackRasterDPI,
 			Compression:       options.Compression,
+			OOXImport:         cloneOOXImportOptions(options.OOXImport),
 			ResolveFile:       options.ResolveFile,
 			ResolveReference:  options.ResolveReference,
 		}
@@ -479,6 +509,8 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		defer pending.Close()
 		sourceEncrypted := false
 		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
+			sourceEncrypted = true
+		} else if ooxSession, ok := pending.session.(*ooxImportSession); ok && ooxSession.ooxReader != nil && ooxSession.ooxReader.Encrypted() {
 			sourceEncrypted = true
 		} else if encryptedOOX {
 			sourceEncrypted = true
@@ -804,6 +836,7 @@ func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) Exter
 		merged.RendererOptions = slices.Clone(options.RendererOptions)
 	}
 	merged.ReaderOptions = slices.Clone(options.ReaderOptions)
+	merged.OOXImport = cloneOOXImportOptions(options.OOXImport)
 	return merged
 }
 

@@ -1421,20 +1421,6 @@ func pdfBoolPtrEqual(a, b *bool) bool {
 	return a != nil && b != nil && *a == *b
 }
 
-// pdfPaintEqual 零反射比较两个PDF画刷是否完全等价
-// 入参: a 左画刷, b 右画刷
-// 返回: bool 是否完全等价
-func pdfPaintEqual(a, b pdfgo.Paint) bool {
-	return codecpdf.EqualPaint(a, b)
-}
-
-// pdfClipNodesEqual 零反射比较两条PDF裁剪链表是否逐段一致
-// 入参: a 左裁剪链表, b 右裁剪链表
-// 返回: bool 是否一致
-func pdfClipNodesEqual(a, b *pdfgo.ClipNode) bool {
-	return codecpdf.EqualClipNodes(a, b)
-}
-
 // pdfStyleEqual 零反射快速比较两个文字图形样式是否完全等价
 // 入参: a 左样式, b 右样式
 // 返回: bool 是否完全等价

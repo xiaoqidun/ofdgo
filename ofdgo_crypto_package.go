@@ -820,7 +820,7 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err != nil {
 		return 0, err
 	}
-	list := encryptionList{Records: []encryptionRecord{{ID: id, Provider: encryptionProvider{Name: "OFDGo", Version: "1.0"}, Scope: "All", Date: time.Now().Format(time.RFC3339), Seed: "/Encrypt/DecryptSeed.dat", Entries: "/Encrypt/Entries.dat"}}}
+	list := encryptionList{Records: []encryptionRecord{{ID: id, Provider: encryptionProvider{Name: ofdCreator, Version: "1.0"}, Scope: "All", Date: time.Now().Format(time.RFC3339), Seed: "/Encrypt/DecryptSeed.dat", Entries: "/Encrypt/Entries.dat"}}}
 	listData, err := xml.Marshal(list)
 	if err != nil {
 		return 0, err
