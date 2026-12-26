@@ -105,7 +105,7 @@ type versionEditGraph struct {
 }
 
 // parseDocumentVersionFast 使用池化无反射fastXMLScanner解析版本描述XML，遇到冷门语法时返回false回退标准解码器
-// 入参: ctx 取消Context, id 期望版本标识, location 版本描述包内路径, data 原始XML字节
+// 入参: ctx 取消上下文, id 期望版本标识, location 版本描述包内路径, data 原始XML字节
 // 返回: DocumentVersionInfo 版本信息, bool 是否由快速扫描器处理完毕, error 结构、校验或取消错误
 func parseDocumentVersionFast(ctx context.Context, id, location string, data []byte) (DocumentVersionInfo, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -281,7 +281,7 @@ func parseDocumentVersionFast(ctx context.Context, id, location string, data []b
 }
 
 // probeRootElementFast 使用池化无反射fastXMLScanner从前导字节快速探测XML根元素名称
-// 入参: ctx 取消Context, data 前导UTF-8字节
+// 入参: ctx 取消上下文, data 前导UTF-8字节
 // 返回: xml.Name 根元素名, bool 是否完成快速探测, error 取消错误
 func probeRootElementFast(ctx context.Context, data []byte) (xml.Name, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -415,7 +415,7 @@ func versionScopeSigLocsKey(list []Signature) string {
 }
 
 // pruneExtractedSignatureList 移除提取版本签名列表中指向缺失文件的悬空签名条目
-// 入参: ctx 取消Context, loc 签名列表包内路径, raw 原签名列表XML, files 提取版本包含的文件集合
+// 入参: ctx 取消上下文, loc 签名列表包内路径, raw 原签名列表XML, files 提取版本包含的文件集合
 // 返回: []byte 清理后的XML, error 解析或取消错误
 func pruneExtractedSignatureList(ctx context.Context, loc string, raw []byte, files map[string]bool) ([]byte, error) {
 	root, err := parseEditorXMLContext(ctx, raw)
@@ -927,7 +927,8 @@ func (r *Reader) documentEntryContext(ctx context.Context, index int) (string, e
 	if index == r.documentIndex {
 		return r.DocumentRootContext(ctx)
 	}
-	view := *r
+	view := r.detachedCopy()
+	defer view.releaseZipScratch()
 	view.documentIndex, view.documentRoot = index, ""
 	view.selectedVersion, view.versionInfo = nil, nil
 	return view.DocumentRootContext(ctx)
@@ -1695,7 +1696,8 @@ func (r *Reader) versionFileDependencies(ctx context.Context, entry string, part
 // 入参: ctx 取消上下文, entry 文档入口, parts 待修改条目, generated 本次自产页面及引用
 // 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取、结构或取消错误
 func (r *Reader) versionDependencies(ctx context.Context, entry string, parts map[string][]byte, generated map[string]editorGeneratedReferences) (map[string]bool, map[string]bool, error) {
-	view := *r
+	view := r.detachedCopy()
+	defer view.releaseZipScratch()
 	var normParts map[string][]byte
 	if len(parts) != 0 {
 		view.files = maps.Clone(r.files)
@@ -1748,7 +1750,8 @@ func (r *Reader) versionDependencies(ctx context.Context, entry string, parts ma
 // 入参: ctx 取消上下文, entry 文档入口, parts 待修改条目, generated 本次自产页面及引用
 // 返回: *versionEditGraph 依赖图, error 读取、结构或取消错误
 func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[string][]byte, generated map[string]editorGeneratedReferences) (*versionEditGraph, error) {
-	view := *r
+	view := r.detachedCopy()
+	defer view.releaseZipScratch()
 	var normParts map[string][]byte
 	if len(parts) != 0 {
 		view.files = maps.Clone(r.files)
@@ -1784,7 +1787,7 @@ func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[s
 			graph.files[name], graph.used[name] = &versionEditFile{}, true
 			continue
 		}
-		file := &versionEditFile{reader: &view, name: name, data: view.files[name]}
+		file := &versionEditFile{reader: view, name: name, data: view.files[name]}
 		graph.files[name], graph.used[name] = file, true
 		add := func(target string, kind int) {
 			target = view.resolvePackagePath(target)
@@ -1857,7 +1860,7 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 }
 
 // documentInactiveVersionFiles 汇总指定版本化文档的非活动版本与原始入口依赖
-// 入参: ctx 取消Context, index 文档索引, preserveAllOtherDoc 查询非当前文档时是否保护其全部版本
+// 入参: ctx 取消上下文, index 文档索引, preserveAllOtherDoc 查询非当前文档时是否保护其全部版本
 // 返回: map[string]bool 受保护文件路径, error 读取、结构或取消错误
 func (r *Reader) documentInactiveVersionFiles(ctx context.Context, index int, preserveAllOtherDoc bool) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -1867,7 +1870,8 @@ func (r *Reader) documentInactiveVersionFiles(ctx context.Context, index int, pr
 		return nil, nil
 	}
 	otherDoc := index != r.documentIndex
-	view := *r
+	view := r.detachedCopy()
+	defer view.releaseZipScratch()
 	if otherDoc {
 		view.documentIndex, view.documentRoot = index, ""
 		view.selectedVersion, view.versionInfo = nil, nil
@@ -1924,14 +1928,14 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 }
 
 // packageVersionPreservedFiles 汇总全包各文档非活动历史版本与原始入口依赖，供全包字体处理裁剪各文档活动版本独占字体
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: map[string]bool 需要保留的文件, error 读取或取消错误
 func (r *Reader) packageVersionPreservedFiles(ctx context.Context) (map[string]bool, error) {
 	return r.versionPreservedFilesMode(ctx, false)
 }
 
 // versionPreservedFilesMode 按多文档保护模式汇总封面、签章与历史版本依赖
-// 入参: ctx 取消Context, preserveAllOtherDoc 是否将非当前文档的活动版本一并保护
+// 入参: ctx 取消上下文, preserveAllOtherDoc 是否将非当前文档的活动版本一并保护
 // 返回: map[string]bool 需要保留的文件, error 读取或取消错误
 func (r *Reader) versionPreservedFilesMode(ctx context.Context, preserveAllOtherDoc bool) (map[string]bool, error) {
 	shared := make(map[string]bool)
@@ -2339,7 +2343,8 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	}
 	retainedShared := shared
 	if len(removed) != 0 && len(otherIndexes) != 0 && len(parts) != 0 {
-		afterView := *r
+		afterView := r.detachedCopy()
+		defer afterView.releaseZipScratch()
 		afterView.files = maps.Clone(r.files)
 		if afterView.files == nil {
 			afterView.files = make(map[string][]byte, len(parts))
@@ -2492,7 +2497,7 @@ func (r *Reader) versionManifest(ctx context.Context, parts map[string][]byte, p
 }
 
 // rewrite 按需读取并更新已隔离或跨目录迁移文件的引用，保留其余XML结构
-// 入参: ctx 取消Context, paths 路径映射表
+// 入参: ctx 取消上下文, paths 路径映射表
 // 返回: []byte 重写后的数据, error 读取、解析或取消错误
 func (file *versionEditFile) rewrite(ctx context.Context, paths map[string]string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {

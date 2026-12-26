@@ -84,7 +84,7 @@ type pngStreamScratch struct {
 }
 
 // EncodeRawImageStream 按压缩配置编码直通JPEG、JPX或JBIG2原始流，无更小候选时零重编码直通
-// 入参: ctx 取消Context, raw 原始图像流, compression 压缩配置, target 目标降采样尺寸
+// 入参: ctx 取消上下文, raw 原始图像流, compression 压缩配置, target 目标降采样尺寸
 // 返回: EncodedImageStream 编码结果, error 编码或取消错误
 func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.CompressionOptions, target image.Point) (EncodedImageStream, error) {
 	if err := ctx.Err(); err != nil {
@@ -94,6 +94,8 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 	width, height := raw.Width, raw.Height
 	bpc := raw.BitsPerComponent
 	colorSpace := raw.ColorSpace
+	colorSpaceObj := raw.ColorSpaceObj
+	decodeParms := raw.DecodeParms
 	filter := raw.Filter
 	if filter == "PNGRGBA" {
 		level := streamFlateLevel(compression, zlib.DefaultCompression)
@@ -125,15 +127,15 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 					if jerr := gfxgo.EncodeJPEGContext(ctx, &jbuf, candidateImg, gfxgo.JPEGEncodeOptions{Quality: compression.ImageQuality(), OptimizeCoding: true}); jerr == nil {
 						cand := jbuf.Bytes()
 						if len(cand) < len(data) {
-							data = cand
-							b := candidateImg.Bounds()
-							width, height = b.Dx(), b.Dy()
-							if _, ok := candidateImg.(*image.Gray); ok {
-								colorSpace = "DeviceGray"
-							} else {
-								colorSpace = "DeviceRGB"
+							if cs, ok := jpegStreamColorSpace(cand); ok {
+								data = cand
+								b := candidateImg.Bounds()
+								width, height = b.Dx(), b.Dy()
+								colorSpace = cs
+								colorSpaceObj = nil
+								decodeParms = nil
+								bpc = 8
 							}
-							bpc = 8
 						}
 					}
 				}
@@ -151,19 +153,19 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 	if bpc > 0 {
 		dict["BitsPerComponent"] = pdfgo.Integer(bpc)
 	}
-	if raw.ColorSpaceObj != nil {
-		dict["ColorSpace"] = raw.ColorSpaceObj
+	if colorSpaceObj != nil {
+		dict["ColorSpace"] = colorSpaceObj
 	} else if colorSpace != "" {
 		dict["ColorSpace"] = pdfgo.Name(colorSpace)
 	}
-	if len(raw.DecodeParms) > 0 {
-		dict["DecodeParms"] = raw.DecodeParms
+	if len(decodeParms) > 0 {
+		dict["DecodeParms"] = decodeParms
 	}
 	return EncodedImageStream{Dict: dict, Data: data}, ctx.Err()
 }
 
 // EncodePDFImageStreamInterpolate 按插值开关将图像编码为PDF图像流及可选软蒙版
-// 入参: ctx 取消Context, src 源图像, compression 压缩配置, target 目标降采样尺寸, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, src 源图像, compression 压缩配置, target 目标降采样尺寸, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 解码、编码或取消错误
 func EncodePDFImageStreamInterpolate(ctx context.Context, src image.Image, compression pdfgo.CompressionOptions, target image.Point, level int, interpolate *bool) (EncodedImageStream, error) {
 	if err := ctx.Err(); err != nil {
@@ -347,7 +349,7 @@ func streamFlateLevel(compression pdfgo.CompressionOptions, fallback int) int {
 }
 
 // cmykImageToNRGBA 使用标准DeviceCMYK到DeviceRGB转换将CMYK图像转为8位不透明NRGBA
-// 入参: ctx 取消Context, img CMYK源图像
+// 入参: ctx 取消上下文, img CMYK源图像
 // 返回: *image.NRGBA sRGB像素图像, error 转换或取消错误
 func cmykImageToNRGBA(ctx context.Context, img *image.CMYK) (*image.NRGBA, error) {
 	b := img.Bounds()
@@ -695,11 +697,11 @@ func lossyAlphaBleedAllowed(w, h int, isGray bool) bool {
 }
 
 // tryLossyAlphaJPEGFromSamples 从紧凑样本与透明通道原地延展构造无黑边不透明图并尝试编码更小JPEG主流
-// 入参: ctx 取消Context, samples 紧凑RGB或Gray样本（调用后可原地修改）, alpha 8位透明通道, w 宽, h 高, isGray 是否灰度, quality 画质, maxBytes 现有无损流字节数
-// 返回: []byte JPEG字节, bool 是否更小可采纳
-func tryLossyAlphaJPEGFromSamples(ctx context.Context, samples, alpha []byte, w, h int, isGray bool, quality, maxBytes int) ([]byte, bool) {
+// 入参: ctx 取消上下文, samples 紧凑RGB或Gray样本（调用后可原地修改）, alpha 8位透明通道, w 宽, h 高, isGray 是否灰度, quality 画质, maxBytes 现有无损流字节数
+// 返回: []byte JPEG字节, string 匹配JPEG真实通道数的PDF色彩空间名, bool 是否更小可采纳
+func tryLossyAlphaJPEGFromSamples(ctx context.Context, samples, alpha []byte, w, h int, isGray bool, quality, maxBytes int) ([]byte, string, bool) {
 	if !lossyAlphaBleedAllowed(w, h, isGray) || ctx.Err() != nil {
-		return nil, false
+		return nil, "", false
 	}
 	if isGray {
 		gray := samples[:w*h]
@@ -712,7 +714,7 @@ func tryLossyAlphaJPEGFromSamples(ctx context.Context, samples, alpha []byte, w,
 	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
 		if y&63 == 0 && ctx.Err() != nil {
-			return nil, false
+			return nil, "", false
 		}
 		srcRow := rgb[y*w*3:]
 		dstRow := rgba.Pix[y*rgba.Stride:]
@@ -725,13 +727,13 @@ func tryLossyAlphaJPEGFromSamples(ctx context.Context, samples, alpha []byte, w,
 }
 
 // tryLossyAlphaJPEGFromRGBA 从8位RGBA/NRGBA图像直接构造无黑边不透明主图并尝试编码更小JPEG主流
-// 入参: ctx 取消Context, pixels 源8位图像, isNRGBA 是否NRGBA, isGray 是否灰度, quality 画质, maxBytes 现有无损流字节数
-// 返回: []byte JPEG字节, bool 是否更小可采纳
-func tryLossyAlphaJPEGFromRGBA(ctx context.Context, pixels image.Image, isNRGBA, isGray bool, quality, maxBytes int) ([]byte, bool) {
+// 入参: ctx 取消上下文, pixels 源8位图像, isNRGBA 是否NRGBA, isGray 是否灰度, quality 画质, maxBytes 现有无损流字节数
+// 返回: []byte JPEG字节, string 匹配JPEG真实通道数的PDF色彩空间名, bool 是否更小可采纳
+func tryLossyAlphaJPEGFromRGBA(ctx context.Context, pixels image.Image, isNRGBA, isGray bool, quality, maxBytes int) ([]byte, string, bool) {
 	b := pixels.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if !lossyAlphaBleedAllowed(w, h, isGray) || ctx.Err() != nil {
-		return nil, false
+		return nil, "", false
 	}
 	n := w * h
 	alpha := make([]byte, n)
@@ -740,7 +742,7 @@ func tryLossyAlphaJPEGFromRGBA(ctx context.Context, pixels image.Image, isNRGBA,
 		gray := make([]byte, n)
 		for y := range h {
 			if y&63 == 0 && ctx.Err() != nil {
-				return nil, false
+				return nil, "", false
 			}
 			aRow := alpha[y*w : (y+1)*w]
 			extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, aRow)
@@ -756,7 +758,7 @@ func tryLossyAlphaJPEGFromRGBA(ctx context.Context, pixels image.Image, isNRGBA,
 	rgba := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
 		if y&63 == 0 && ctx.Err() != nil {
-			return nil, false
+			return nil, "", false
 		}
 		aRow := alpha[y*w : (y+1)*w]
 		extractRGBA8Row(pixels, y, w, isNRGBA, rgbRow, aRow)
@@ -771,7 +773,7 @@ func tryLossyAlphaJPEGFromRGBA(ctx context.Context, pixels image.Image, isNRGBA,
 }
 
 // decodeRawRGBAPNGToNRGBA 将8位RGBA PNG的合并IDAT载荷解压反滤波还原为NRGBA图像供有损重编与降采样使用
-// 入参: ctx 取消Context, idat 合并IDAT载荷, w 宽, h 高
+// 入参: ctx 取消上下文, idat 合并IDAT载荷, w 宽, h 高
 // 返回: *image.NRGBA 解码像素, error 解码或取消错误
 func decodeRawRGBAPNGToNRGBA(ctx context.Context, idat []byte, w, h int) (*image.NRGBA, error) {
 	if _, err := checkedSampleBytes(w, h, 4); err != nil {
@@ -817,7 +819,7 @@ func decodeRawRGBAPNGToNRGBA(ctx context.Context, idat []byte, w, h int) (*image
 }
 
 // encodeCMYKPDFImage 编码CMYK图像为PDF图像流，有损模式转换sRGB并尝试DCTDecode与无损FlateDecode择小
-// 入参: ctx 取消Context, img CMYK图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, img CMYK图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
 func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
@@ -848,8 +850,8 @@ func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, compression pdfgo.
 	if compression.Mode == pdfgo.CompressionLossy {
 		rgbImg, cErr := cmykImageToNRGBA(ctx, img)
 		if cErr == nil {
-			if jpg, ok := tryLossyJPEG(ctx, rgbImg, compression.ImageQuality(), len(data)); ok {
-				return EncodedImageStream{Dict: makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate), Data: jpg}, nil
+			if jpg, cs, ok := tryLossyJPEG(ctx, rgbImg, compression.ImageQuality(), len(data)); ok {
+				return EncodedImageStream{Dict: makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate), Data: jpg}, nil
 			}
 			if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
@@ -863,7 +865,7 @@ func encodeCMYKPDFImage(ctx context.Context, img *image.CMYK, compression pdfgo.
 }
 
 // encodeGray16PDFImage 保留16位灰度精度编码为PDF图像流，连续步幅零拷贝复用像素
-// 入参: ctx 取消Context, img 16位灰度图, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
+// 入参: ctx 取消上下文, img 16位灰度图, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
 func encodeGray16PDFImage(ctx context.Context, img *image.Gray16, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
@@ -895,7 +897,7 @@ func encodeGray16PDFImage(ctx context.Context, img *image.Gray16, level int, try
 }
 
 // encodeNRGBA64PDFImage 保留16位非预乘RGB与软蒙版精度编码为PDF图像流
-// 入参: ctx 取消Context, img 16位非预乘图, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
+// 入参: ctx 取消上下文, img 16位非预乘图, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
 func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	b := img.Bounds()
@@ -945,7 +947,7 @@ func encodeNRGBA64PDFImage(ctx context.Context, img *image.NRGBA64, level int, t
 }
 
 // encodeGeneric16PDFImage 保留任意16位非预乘图像视图精度编码为PDF图像流
-// 入参: ctx 取消Context, b 图像范围, src 16位像素访问器, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
+// 入参: ctx 取消上下文, b 图像范围, src 16位像素访问器, level zlib级别, tryBoth 是否双压择优, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 压缩或取消错误
 func encodeGeneric16PDFImage(ctx context.Context, b image.Rectangle, src interface{ NRGBA64At(int, int) color.NRGBA64 }, level int, tryBoth bool, interpolate *bool) (EncodedImageStream, error) {
 	w, h := b.Dx(), b.Dy()
@@ -996,7 +998,7 @@ func encodeGeneric16PDFImage(ctx context.Context, b image.Rectangle, src interfa
 }
 
 // encode8BitPDFImage 单遍提取8位颜色与透明度样本，按压缩档位择优输出二值、灰度、RGB或JPEG流
-// 入参: ctx 取消Context, pixels 源图像像素, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, pixels 源图像像素, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 编码或取消错误
 func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := pixels.Bounds()
@@ -1062,9 +1064,9 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 		mainDict := makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
 		if compression.Mode == pdfgo.CompressionLossy {
 			grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
-			if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+			if jpg, cs, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
-				mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+				mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 			} else if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -1155,15 +1157,15 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 			if compression.Mode == pdfgo.CompressionLossy {
 				if !hasAlpha {
 					grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
-					if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+					if jpg, cs, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
 						mainData = jpg
-						mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+						mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 					} else if err := ctx.Err(); err != nil {
 						return EncodedImageStream{}, err
 					}
-				} else if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, gray, alpha, w, h, true, compression.ImageQuality(), len(mainData)); ok {
+				} else if jpg, cs, ok := tryLossyAlphaJPEGFromSamples(ctx, gray, alpha, w, h, true, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
-					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+					mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 				} else if err := ctx.Err(); err != nil {
 					return EncodedImageStream{}, err
 				}
@@ -1178,15 +1180,15 @@ func encode8BitPDFImage(ctx context.Context, pixels image.Image, compression pdf
 		mainDict = makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
 		if compression.Mode == pdfgo.CompressionLossy {
 			if !hasAlpha {
-				if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+				if jpg, cs, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
-					mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+					mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 				} else if err := ctx.Err(); err != nil {
 					return EncodedImageStream{}, err
 				}
-			} else if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, rgb, alpha, w, h, false, compression.ImageQuality(), len(mainData)); ok {
+			} else if jpg, cs, ok := tryLossyAlphaJPEGFromSamples(ctx, rgb, alpha, w, h, false, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
-				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+				mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 			} else if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -1300,7 +1302,7 @@ func packSubByteIndices(src *image.Paletted, b image.Rectangle, bpc int, remap *
 }
 
 // encodePalettedPDFImage 为*image.Paletted执行零展开原生Indexed直出及半透明LUT行级流式编码
-// 入参: ctx 取消Context, src 调色板图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, src 调色板图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 编码或取消错误
 func encodePalettedPDFImage(ctx context.Context, src *image.Paletted, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := src.Bounds()
@@ -1349,9 +1351,9 @@ func encodePalettedPDFImage(ctx context.Context, src *image.Paletted, compressio
 		mainData := comp
 		mainDict := makeIndexedImageDict(w, h, 255, palBytes, 8, parms, interpolate)
 		if compression.Mode == pdfgo.CompressionLossy {
-			if jpg, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
+			if jpg, cs, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
-				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+				mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 			} else if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -1523,11 +1525,29 @@ func encodePalettedPDFImage(ctx context.Context, src *image.Paletted, compressio
 	}
 	mainDict := makeIndexedImageDict(w, h, hival, palBytes, bpc, mainParms, interpolate)
 	if !hasAlpha && compression.Mode == pdfgo.CompressionLossy {
-		if jpg, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
-			cs := "DeviceRGB"
-			if isGray {
-				cs = "DeviceGray"
+		var jpegSrc image.Image = src
+		if isGray {
+			grayImg := image.NewGray(image.Rect(0, 0, w, h))
+			for y := range h {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return EncodedImageStream{}, err
+					}
+				}
+				sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+				sRow := src.Pix[sOff : sOff+w]
+				dRow := grayImg.Pix[y*grayImg.Stride : y*grayImg.Stride+w]
+				for x := range w {
+					idx := int(sRow[x])
+					if idx >= palLen {
+						idx = 0
+					}
+					dRow[x] = lut[idx].R
+				}
 			}
+			jpegSrc = grayImg
+		}
+		if jpg, cs, ok := tryLossyJPEG(ctx, jpegSrc, compression.ImageQuality(), len(mainData)); ok {
 			return EncodedImageStream{Dict: makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate), Data: jpg}, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -1572,7 +1592,7 @@ func encodePalettedPDFImage(ctx context.Context, src *image.Paletted, compressio
 }
 
 // encodePalettedSemiAlphaStreaming 对含多级半透明的调色板图像以预展开LUT行级流式编码RGB/Gray与8位SMask
-// 入参: ctx 取消Context, src 调色板图像, lut 预展开NRGBA表, palLen 有效调色板数, isGray 是否灰度, isBinary 是否二值, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, src 调色板图像, lut 预展开NRGBA表, palLen 有效调色板数, isGray 是否灰度, isBinary 是否二值, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 编码或取消错误
 func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, lut *[256]color.NRGBA, palLen int, isGray, isBinary bool, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := src.Bounds()
@@ -1810,9 +1830,9 @@ func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, 
 						alpha[y*w+x] = c.A
 					}
 				}
-				if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, gray, alpha, w, h, true, compression.ImageQuality(), len(mainData)); ok {
+				if jpg, cs, ok := tryLossyAlphaJPEGFromSamples(ctx, gray, alpha, w, h, true, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
-					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+					mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 				} else if err := ctx.Err(); err != nil {
 					return EncodedImageStream{}, err
 				}
@@ -1841,9 +1861,9 @@ func encodePalettedSemiAlphaStreaming(ctx context.Context, src *image.Paletted, 
 					alpha[y*w+x] = c.A
 				}
 			}
-			if jpg, ok := tryLossyAlphaJPEGFromSamples(ctx, rgb, alpha, w, h, false, compression.ImageQuality(), len(mainData)); ok {
+			if jpg, cs, ok := tryLossyAlphaJPEGFromSamples(ctx, rgb, alpha, w, h, false, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
-				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+				mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 			} else if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -1930,7 +1950,7 @@ func extractYCbCrRow(src *image.YCbCr, b image.Rectangle, y int, rgbDst []byte) 
 }
 
 // encodeYCbCrPDFImage 对*image.YCbCr执行零整图RGB分配的行级流式PDF编码，纯灰场景直走DeviceGray
-// 入参: ctx 取消Context, src YCbCr图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, src YCbCr图像, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 编码或取消错误
 func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := src.Bounds()
@@ -2006,9 +2026,9 @@ func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfg
 		mainDict := makeImageDict(w, h, "DeviceGray", 8, "FlateDecode", parms, interpolate)
 		if compression.Mode == pdfgo.CompressionLossy {
 			grayImg := &image.Gray{Pix: gray, Stride: w, Rect: image.Rect(0, 0, w, h)}
-			if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+			if jpg, cs, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
-				mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+				mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 			} else if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -2109,9 +2129,9 @@ func encodeYCbCrPDFImage(ctx context.Context, src *image.YCbCr, compression pdfg
 	}
 	mainDict := makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
 	if compression.Mode == pdfgo.CompressionLossy {
-		if jpg, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
+		if jpg, cs, ok := tryLossyJPEG(ctx, src, compression.ImageQuality(), len(mainData)); ok {
 			mainData = jpg
-			mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+			mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 		} else if err := ctx.Err(); err != nil {
 			return EncodedImageStream{}, err
 		}
@@ -2235,7 +2255,7 @@ func appendStreamRowStage(zw *gfxgo.ZlibWriter, stage, cur, prev []byte, useUp b
 }
 
 // encodeRawRGBAPNGStreaming 单遍解压8位RGBA PNG的IDAT载荷并经SIMD反滤波与64KB分块批量压缩为PDF RGB流与惰性8位SMask
-// 入参: ctx 取消Context, idat 合并IDAT载荷, w 图像宽, h 图像高, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, idat 合并IDAT载荷, w 图像宽, h 图像高, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 解码、压缩或取消错误
 func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int, interpolate *bool) (EncodedImageStream, error) {
 	if _, err := checkedSampleBytes(w, h, 4); err != nil {
@@ -2493,7 +2513,7 @@ func extractRGBA8Row(pixels image.Image, y, w int, isNRGBA bool, rgbDst, aDst []
 }
 
 // probeRGBA8Image 零分配单遍扫描8位RGBA图像，检测灰度、二值、透明通道与PNG Up预测器收益
-// 入参: ctx 取消Context, pixels 源*image.NRGBA或*image.RGBA
+// 入参: ctx 取消上下文, pixels 源*image.NRGBA或*image.RGBA
 // 返回: rgba8ProbeResult 探测结果, error 取消错误
 func probeRGBA8Image(ctx context.Context, pixels image.Image) (rgba8ProbeResult, error) {
 	b := pixels.Bounds()
@@ -2669,7 +2689,7 @@ func makeUpDecodeParms(width, colors, bpc int) pdfgo.Dictionary {
 }
 
 // encodeRGBA8Streaming 对8位NRGBA/RGBA图像执行行级流式RGB+Alpha分流，消除整图RGB/Alpha大缓冲分配
-// 入参: ctx 取消Context, pixels 源*image.NRGBA或*image.RGBA, compression 压缩配置, level zlib级别, interpolate 可选插值开关
+// 入参: ctx 取消上下文, pixels 源*image.NRGBA或*image.RGBA, compression 压缩配置, level zlib级别, interpolate 可选插值开关
 // 返回: EncodedImageStream 编码结果, error 编码或取消错误
 func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression pdfgo.CompressionOptions, level int, interpolate *bool) (EncodedImageStream, error) {
 	b := pixels.Bounds()
@@ -2865,15 +2885,15 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 							dstRow[x] = rgbRow[x*3]
 						}
 					}
-					if jpg, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
+					if jpg, cs, ok := tryLossyJPEG(ctx, grayImg, compression.ImageQuality(), len(mainData)); ok {
 						mainData = jpg
-						mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+						mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 					} else if err := ctx.Err(); err != nil {
 						return EncodedImageStream{}, err
 					}
-				} else if jpg, ok := tryLossyAlphaJPEGFromRGBA(ctx, pixels, isNRGBA, true, compression.ImageQuality(), len(mainData)); ok {
+				} else if jpg, cs, ok := tryLossyAlphaJPEGFromRGBA(ctx, pixels, isNRGBA, true, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
-					mainDict = makeImageDict(w, h, "DeviceGray", 8, "DCTDecode", nil, interpolate)
+					mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 				} else if err := ctx.Err(); err != nil {
 					return EncodedImageStream{}, err
 				}
@@ -2887,15 +2907,15 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 		mainDict = makeImageDict(w, h, "DeviceRGB", 8, "FlateDecode", parms, interpolate)
 		if compression.Mode == pdfgo.CompressionLossy {
 			if !probe.hasAlpha {
-				if jpg, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
+				if jpg, cs, ok := tryLossyJPEG(ctx, pixels, compression.ImageQuality(), len(mainData)); ok {
 					mainData = jpg
-					mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+					mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 				} else if err := ctx.Err(); err != nil {
 					return EncodedImageStream{}, err
 				}
-			} else if jpg, ok := tryLossyAlphaJPEGFromRGBA(ctx, pixels, isNRGBA, false, compression.ImageQuality(), len(mainData)); ok {
+			} else if jpg, cs, ok := tryLossyAlphaJPEGFromRGBA(ctx, pixels, isNRGBA, false, compression.ImageQuality(), len(mainData)); ok {
 				mainData = jpg
-				mainDict = makeImageDict(w, h, "DeviceRGB", 8, "DCTDecode", nil, interpolate)
+				mainDict = makeImageDict(w, h, cs, 8, "DCTDecode", nil, interpolate)
 			} else if err := ctx.Err(); err != nil {
 				return EncodedImageStream{}, err
 			}
@@ -2917,19 +2937,74 @@ func encodeRGBA8Streaming(ctx context.Context, pixels image.Image, compression p
 	return res, nil
 }
 
-// tryLossyJPEG 尝试以gfxgo最优Huffman表编码有损JPEG，仅当体积小于既有无损流时采纳
-// 入参: ctx 取消Context, img 源图像, quality JPEG质量, maxBytes 现有无损流字节数
-// 返回: []byte JPEG字节, bool 是否更小可采纳
-func tryLossyJPEG(ctx context.Context, img image.Image, quality, maxBytes int) ([]byte, bool) {
+// jpegStreamColorSpace 从JPEG码流SOF段读取真实通道数并返回严格匹配的PDF设备色彩空间名
+// 入参: data JPEG码流字节
+// 返回: string PDF设备色彩空间名, bool 是否成功解析
+func jpegStreamColorSpace(data []byte) (string, bool) {
+	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
+		return "", false
+	}
+	i := 2
+	for i+1 < len(data) {
+		for i < len(data) && data[i] != 0xff {
+			i++
+		}
+		for i < len(data) && data[i] == 0xff {
+			i++
+		}
+		if i >= len(data) {
+			break
+		}
+		marker := data[i]
+		i++
+		if marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd9) {
+			continue
+		}
+		if marker == 0xda {
+			break
+		}
+		if i+2 > len(data) {
+			break
+		}
+		segLen := int(data[i])<<8 | int(data[i+1])
+		if segLen < 2 || i+segLen > len(data) {
+			break
+		}
+		if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+			if segLen < 8 {
+				return "", false
+			}
+			switch data[i+7] {
+			case 1:
+				return "DeviceGray", true
+			case 3:
+				return "DeviceRGB", true
+			case 4:
+				return "DeviceCMYK", true
+			default:
+				return "", false
+			}
+		}
+		i += segLen
+	}
+	return "", false
+}
+
+// tryLossyJPEG 尝试以gfxgo最优Huffman表编码有损JPEG，仅当体积小于既有无损流且通道数可辨识时采纳
+// 入参: ctx 取消上下文, img 源图像, quality JPEG质量, maxBytes 现有无损流字节数
+// 返回: []byte JPEG字节, string 匹配JPEG真实通道数的PDF色彩空间名, bool 是否更小可采纳
+func tryLossyJPEG(ctx context.Context, img image.Image, quality, maxBytes int) ([]byte, string, bool) {
 	var buf bytes.Buffer
 	if err := gfxgo.EncodeJPEGContext(ctx, &buf, img, gfxgo.JPEGEncodeOptions{Quality: quality, OptimizeCoding: true}); err != nil {
-		return nil, false
+		return nil, "", false
 	}
 	cand := buf.Bytes()
 	if len(cand) < maxBytes {
-		return cand, true
+		if cs, ok := jpegStreamColorSpace(cand); ok {
+			return cand, cs, true
+		}
 	}
-	return nil, false
+	return nil, "", false
 }
 
 // preferUpPredictor 通过8步长低开销行采样提前判定PNG Up预测器是否优于纯Flate
@@ -3105,7 +3180,7 @@ func makeImageDict(width, height int, colorSpace string, bpc int, filter string,
 }
 
 // decodeExportImage 单次临时解码待导出图像，有损模式规范化为8位格式，不在惰性源上留存像素缓存
-// 入参: ctx 取消Context, original 源图像, lossy 是否处于有损模式
+// 入参: ctx 取消上下文, original 源图像, lossy 是否处于有损模式
 // 返回: image.Image 解码像素, error 解码或范围错误
 func decodeExportImage(ctx context.Context, original image.Image, lossy bool) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -3125,7 +3200,7 @@ func decodeExportImage(ctx context.Context, original image.Image, lossy bool) (i
 }
 
 // normalizeLossyImage 将高精度图像降至8位以启用有损压缩优化
-// 入参: ctx 取消Context, pixels 源像素
+// 入参: ctx 取消上下文, pixels 源像素
 // 返回: image.Image 8位像素, error 取消错误
 func normalizeLossyImage(ctx context.Context, pixels image.Image) (image.Image, error) {
 	switch src := pixels.(type) {
@@ -3225,7 +3300,7 @@ func nrgba64Needs16Bit(img *image.NRGBA64) bool {
 }
 
 // has16BitPrecision 检测通用16位像素访问器是否包含超出8位精度的样本
-// 入参: ctx 取消Context, b 图像范围, src 16位像素访问器
+// 入参: ctx 取消上下文, b 图像范围, src 16位像素访问器
 // 返回: bool 是否需保留16位精度
 func has16BitPrecision(ctx context.Context, b image.Rectangle, src interface{ NRGBA64At(int, int) color.NRGBA64 }) bool {
 	w, h := b.Dx(), b.Dy()

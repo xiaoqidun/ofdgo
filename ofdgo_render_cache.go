@@ -28,6 +28,7 @@ import (
 
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
+	"github.com/xiaoqidun/ooxgo"
 )
 
 // defaultCacheBytes 定义默认缓存总预算及类别扩展基准
@@ -38,6 +39,12 @@ const defaultMaxEntryBytes = 512 << 20
 
 // glyphOutlineShardCount 定义字形轮廓缓存的分片数量
 const glyphOutlineShardCount = 64
+
+// defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用默认系统字体扫描结果
+var (
+	defaultOOXFontOnce  sync.Once
+	defaultOOXFontCache *ooxgo.FontCache
+)
 
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
 // Parallelism为0时使用GOMAXPROCS，MemoryLimit为0时不指定计算预算
@@ -68,6 +75,8 @@ type Runtime struct {
 	orderTail        *cacheNode
 	orderLen         int
 	sharded          []shardedCacheHook
+	ooxFontOnce      sync.Once
+	ooxFontCache     atomic.Pointer[ooxgo.FontCache]
 }
 
 // shardedCacheHook 保存分片缓存的弱存活检查、单步淘汰与全量清理回调
@@ -414,7 +423,7 @@ func (r *Runtime) ConversionPool() *ConversionPool {
 
 // Acquire 等待一个计算任务及其估算工作集额度，允许超预算任务独占执行
 // 调用方必须调用返回的释放函数，重复释放无效，不可持有额度再嵌套申请
-// 入参: ctx 等待Context, memory 估算字节数，零值仅限制并行
+// 入参: ctx 等待上下文, memory 估算字节数，零值仅限制并行
 // 返回: func() 释放额度, error 参数或取消错误
 func (r *Runtime) Acquire(ctx context.Context, memory int64) (func(), error) {
 	if memory < 0 {
@@ -459,6 +468,9 @@ func (r *Runtime) Clear() {
 		if h.clear != nil {
 			h.clear()
 		}
+	}
+	if fc := r.ooxFontCache.Load(); fc != nil {
+		fc.Clear()
 	}
 }
 
@@ -513,7 +525,29 @@ func (r *Runtime) CacheUsage() int64 {
 	if r == nil {
 		return 0
 	}
-	return r.used.Load()
+	total := r.used.Load()
+	if fc := r.ooxFontCache.Load(); fc != nil {
+		total += fc.MemoryBytes()
+	}
+	return total
+}
+
+// ooxDefaultFontCache 返回跨文档并发共享的默认ooxgo系统字体缓存，按需仅初始化一次
+// 返回: *ooxgo.FontCache 共享字体缓存
+func (r *Runtime) ooxDefaultFontCache() *ooxgo.FontCache {
+	if r == nil {
+		defaultOOXFontOnce.Do(func() {
+			defaultOOXFontCache = ooxgo.NewFontCache(ooxgo.FontOptions{})
+		})
+		return defaultOOXFontCache
+	}
+	if fc := r.ooxFontCache.Load(); fc != nil {
+		return fc
+	}
+	r.ooxFontOnce.Do(func() {
+		r.ooxFontCache.Store(ooxgo.NewFontCache(ooxgo.FontOptions{}))
+	})
+	return r.ooxFontCache.Load()
 }
 
 // parallelism 返回运行时允许的最大并发计算核数
@@ -574,8 +608,8 @@ func (r *Runtime) snapshotSpillLimit() int64 {
 }
 
 // context 为未指定转换池的操作附加运行时调度器
-// 入参: ctx 操作Context
-// 返回: context.Context 计算Context
+// 入参: ctx 操作上下文
+// 返回: context.Context 计算上下文
 func (r *Runtime) context(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1059,7 +1093,7 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 }
 
 // load 复用缓存并合并并发请求，命中走读锁快路，等待取消不影响正在读取的任务
-// 入参: ctx 当前任务Context, key 缓存键, read 加载数据及其内存成本
+// 入参: ctx 当前任务上下文, key 缓存键, read 加载数据及其内存成本
 // 返回: V 缓存值, error 读取或取消错误
 func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int, error)) (V, error) {
 	if ctx == nil {
@@ -1173,7 +1207,7 @@ func (c *gfxSurfaceCache) getByPath(resPath string) (*gfxgo.Surface, bool) {
 }
 
 // loadShared 按规范资源路径并发合并同一图像的Surface解码与缓存写入，防止并发不同指针重复占位
-// 入参: ctx 取消Context, resPath 规范化图像资源路径, rawKey 源图像指针键, loader 表面构建回调
+// 入参: ctx 取消上下文, resPath 规范化图像资源路径, rawKey 源图像指针键, loader 表面构建回调
 // 返回: *gfxgo.Surface 共享只读表面, error 解码或取消错误
 func (c *gfxSurfaceCache) loadShared(ctx context.Context, resPath string, rawKey image.Image, loader func() (*gfxgo.Surface, int, error)) (*gfxgo.Surface, error) {
 	if c == nil || c.cache == nil {

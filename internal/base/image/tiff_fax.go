@@ -24,6 +24,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// maxTIFFFaxBlockPrealloc 限制传真块切片初始预分配上限，防止畸形大块数一次申请巨额内存
+const maxTIFFFaxBlockPrealloc uint64 = 4096
+
 // tiffFaxImage 组合独立解码的传真条带或瓦片，保留紧凑的一位像素存储
 type tiffFaxImage struct {
 	blocks []image.Image
@@ -102,16 +105,40 @@ func decodeTIFFFax(ctx context.Context, data []byte, layout TIFFLayout) (image.I
 			return nil, fmt.Errorf("invalid TIFF tile offsets")
 		}
 	}
-	if uint64(width) > uint64(int(^uint(0)>>1)) || uint64(height) > uint64(int(^uint(0)>>1)) || locations == nil || lengths == nil {
+	maxInt := uint64(int(^uint(0) >> 1))
+	if layout.Width <= 0 || layout.Height <= 0 || uint64(width) > maxInt || uint64(height) > maxInt || locations == nil || lengths == nil {
 		return nil, fmt.Errorf("invalid TIFF fax blocks")
 	}
 	across := (uint64(layout.Width)-1)/uint64(width) + 1
 	down := (uint64(layout.Height)-1)/uint64(height) + 1
-	blocks := across * down
-	if blocks != uint64(order.Uint32(locations[4:])) || blocks != uint64(order.Uint32(lengths[4:])) {
+	if across > maxInt || across > uint64(^uint32(0))/down {
 		return nil, fmt.Errorf("invalid TIFF fax block count")
 	}
-	result := &tiffFaxImage{bounds: image.Rect(0, 0, layout.Width, layout.Height), width: int(width), height: int(height), across: int(across), blocks: make([]image.Image, 0, blocks)}
+	blocks := across * down
+	if blocks > maxInt || blocks != uint64(order.Uint32(locations[4:])) || blocks != uint64(order.Uint32(lengths[4:])) {
+		return nil, fmt.Errorf("invalid TIFF fax block count")
+	}
+	if _, err := tiffPlaneValue(data, order, locations, uint32(blocks-1)); err != nil {
+		return nil, fmt.Errorf("invalid TIFF fax block offsets: %w", err)
+	}
+	if _, err := tiffPlaneValue(data, order, lengths, uint32(blocks-1)); err != nil {
+		return nil, fmt.Errorf("invalid TIFF fax block lengths: %w", err)
+	}
+	if blocks > 2 {
+		locElem, lenElem := uint64(2), uint64(2)
+		if order.Uint16(locations[2:]) == 4 {
+			locElem = 4
+		}
+		if order.Uint16(lengths[2:]) == 4 {
+			lenElem = 4
+		}
+		minNeed := blocks*locElem + blocks*lenElem
+		if minNeed > uint64(len(data)) {
+			return nil, fmt.Errorf("truncated TIFF fax block table")
+		}
+	}
+	prealloc := int(min(blocks, maxTIFFFaxBlockPrealloc))
+	result := &tiffFaxImage{bounds: image.Rect(0, 0, layout.Width, layout.Height), width: int(width), height: int(height), across: int(across), blocks: make([]image.Image, 0, prealloc)}
 	var reverseBuf []byte
 	for i := uint64(0); i < blocks; i++ {
 		if err := ctx.Err(); err != nil {

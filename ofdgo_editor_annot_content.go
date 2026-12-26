@@ -89,7 +89,7 @@ func xmlRootLocalName(data []byte) (xml.Name, bool) {
 }
 
 // annotationPartsAffectFonts 判断增量包提交是否影响文档级字体声明、模板页或页面局部PageRes
-// 入参: ctx 取消Context, base 原包快照, prevDoc 原文档结构, doc 新文档结构, reader 新阅读器, inPlace 是否原地更新, docChanged/versionChanged/docResDirty 各类变更标记, dirtyResFiles/dirtyPageHeaders 受影响缓存路径, backups 文件备份, pageHeaderBackups 页头备份, updates 变更文件集
+// 入参: ctx 取消上下文, base 原包快照, prevDoc 原文档结构, doc 新文档结构, reader 新阅读器, inPlace 是否原地更新, docChanged/versionChanged/docResDirty 各类变更标记, dirtyResFiles/dirtyPageHeaders 受影响缓存路径, backups 文件备份, pageHeaderBackups 页头备份, updates 变更文件集
 // 返回: bool 是否影响字体声明
 func annotationPartsAffectFonts(ctx context.Context, base *editorSource, prevDoc, doc *Document, reader *Reader, inPlace, docChanged, versionChanged, docResDirty bool, dirtyResFiles, dirtyPageHeaders []string, backups map[string]editorFileBackup, pageHeaderBackups map[string]editorPageHeaderBackup, updates map[string][]byte) bool {
 	if docResDirty || len(dirtyResFiles) != 0 || versionChanged {
@@ -163,7 +163,8 @@ func annotationPartsAffectFonts(ctx context.Context, base *editorSource, prevDoc
 			if !backup.inBase {
 				return nil, false, true
 			}
-			backing := *base.reader
+			backing := base.reader.detachedCopy()
+			defer backing.releaseZipScratch()
 			backing.files = nil
 			backing.deleted = nil
 			oldData, err := backing.readFileViewContext(ctx, name)
@@ -1135,7 +1136,7 @@ func (e *Editor) appendAnnotations(index int, annotations []byte, generated bool
 }
 
 // appendPageAnnotations 向多个页面批量追加注解原文，单次解析与提交包快照
-// 入参: ctx 取消Context, indexes 页面索引列表, annotations 按页对应的注解XML片段, generated 是否为自产内容
+// 入参: ctx 取消上下文, indexes 页面索引列表, annotations 按页对应的注解XML片段, generated 是否为自产内容
 // 返回: error 错误信息
 func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annotations [][]byte, generated bool) error {
 	if err := ctx.Err(); err != nil {
@@ -1451,21 +1452,21 @@ func (e *Editor) commitAnnotationParts(base *editorSource, parts map[string][]by
 }
 
 // commitAnnotationPartsContext 准备并增量提交包快照，避免每次写入全量复制与重建索引
-// 入参: ctx 取消Context, base 原包, parts 修改的文件
+// 入参: ctx 取消上下文, base 原包, parts 修改的文件
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsContext(ctx context.Context, base *editorSource, parts map[string][]byte) error {
 	return e.commitAnnotationPartsModeScopedContext(ctx, base, parts, false, -1)
 }
 
 // commitAnnotationPartsModeContext 按追加或常规修改语义增量提交包快照并精准失效受影响缓存
-// 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否为不缩减原包引用的纯追加写入
+// 入参: ctx 取消上下文, base 原包, parts 修改的文件, appendOnly 是否为不缩减原包引用的纯追加写入
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool) error {
 	return e.commitAnnotationPartsModeScopedContext(ctx, base, parts, appendOnly, -1)
 }
 
 // commitAnnotationPartsModeScopedContext 执行增量包快照提交并在scopedPage>=0时收敛脏页范围
-// 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPage 单页索引
+// 入参: ctx 取消上下文, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPage 单页索引
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool, scopedPage int) error {
 	if scopedPage >= 0 {
@@ -1475,7 +1476,7 @@ func (e *Editor) commitAnnotationPartsModeScopedContext(ctx context.Context, bas
 }
 
 // commitAnnotationPartsModeScopedPagesContext 执行增量包快照提交并在满足局部页条件时收敛脏页范围
-// 入参: ctx 取消Context, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPages 受影响页码列表
+// 入参: ctx 取消上下文, base 原包, parts 修改的文件, appendOnly 是否纯追加, scopedPages 受影响页码列表
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context, base *editorSource, parts map[string][]byte, appendOnly bool, scopedPages []int) error {
 	parts, err := base.reader.versionChanges(ctx, parts)
@@ -1560,6 +1561,12 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 	}
 	inPlace := base.reader == e.ownedReader && e.ownedOwner == e && e.transactionChanges == nil && e.ownedTx == nil && !docResDirty && !versionChanged
 	var reader *Reader
+	committed := false
+	defer func() {
+		if !committed && !inPlace && reader != nil {
+			reader.releaseZipScratch()
+		}
+	}()
 	var backups map[string]editorFileBackup
 	var pageHeaderBackups map[string]editorPageHeaderBackup
 	var resFileBackups map[string]editorResFileBackup
@@ -1576,7 +1583,7 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 			files[name] = data
 			delete(deleted, name)
 		}
-		copied := *base.reader
+		copied := base.reader.detachedCopy()
 		copied.encHold = nil
 		copied.files = files
 		copied.deleted = deleted
@@ -1590,7 +1597,7 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 		for _, name := range dirtyResFiles {
 			delete(copied.resFileCache, name)
 		}
-		reader = &copied
+		reader = copied
 	}
 	if inPlace {
 		reader = base.reader
@@ -1725,7 +1732,8 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 	}
 	newAnnFiles, newPageAnnFiles := reader.annotationFiles, reader.pageAnnotFiles
 	if annChanged {
-		probe := *reader
+		probe := reader.detachedCopy()
+		defer probe.releaseZipScratch()
 		probe.doc = doc
 		probe.annotIndexLoaded = false
 		probe.annotationFiles = nil
@@ -1842,6 +1850,7 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 	e.resources = resources
 	e.source = &after
 	e.ownedReader = reader
+	committed = true
 	e.ownedOwner = e
 	e.ownedTx = e.transactionChanges
 	e.syncPackageNameCache(before, &after)
@@ -2032,7 +2041,7 @@ func (e *Editor) alignSourceRuntime() {
 }
 
 // commitAnnotationPartsFullContext 完整重建包快照与索引，用于根入口或资源索引变更时的回退路径
-// 入参: ctx 取消Context, base 原包, parts 修改的文件
+// 入参: ctx 取消上下文, base 原包, parts 修改的文件
 // 返回: error 结构、读取或取消错误
 func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *editorSource, parts map[string][]byte) error {
 	files := maps.Clone(base.reader.files)
@@ -2480,7 +2489,7 @@ func (e *Editor) consumePendingFontsInPartsFast(parts map[string][]byte) []strin
 }
 
 // addAuxiliaryStructureXMLBatch 批量提交无图元引用的自产PDF辅助标引XML，消除逐条O(N^2)索引重写与文件命名扫描
-// 入参: ctx 取消Context, tag 共享标引入口元数据, datas 独立辅助XML数据列表
+// 入参: ctx 取消上下文, tag 共享标引入口元数据, datas 独立辅助XML数据列表
 // 返回: error 校验、提交或取消错误
 func (e *Editor) addAuxiliaryStructureXMLBatch(ctx context.Context, tag CustomTag, datas [][]byte) error {
 	if err := ctx.Err(); err != nil {
@@ -2662,7 +2671,7 @@ func (e *Editor) addAuxiliaryStructureXMLBatch(ctx context.Context, tag CustomTa
 }
 
 // addValidatedStructureXML 提交已完成对象存在性校验的自产结构标引XML，跳过整包快照重建与重复扫描
-// 入参: ctx 取消Context, tag 标引入口, data 独立结构XML数据, objects 已验证的页级图元引用集合
+// 入参: ctx 取消上下文, tag 标引入口, data 独立结构XML数据, objects 已验证的页级图元引用集合
 // 返回: int 标引索引, error 校验、提交或取消错误
 func (e *Editor) addValidatedStructureXML(ctx context.Context, tag CustomTag, data []byte, objects map[string]map[string]bool) (int, error) {
 	if err := ctx.Err(); err != nil {

@@ -637,7 +637,7 @@ func isMemoryOutputWriter(writer io.Writer) bool {
 
 // wrapBufferedOutput 为非缓冲输出流包装256KiB写入缓冲，降低小块写入系统调用
 // 入参: writer 目标输出流
-// 返回: io.Writer 包装后输出流, *bufio.Writer 需在结束时冲刷的缓冲写入器
+// 返回: io.Writer 包装后输出流, *bufio.Writer 需在结束时刷新的缓冲写入器
 func wrapBufferedOutput(writer io.Writer) (io.Writer, *bufio.Writer) {
 	if isMemoryOutputWriter(writer) {
 		return writer, nil
@@ -648,7 +648,7 @@ func wrapBufferedOutput(writer io.Writer) (io.Writer, *bufio.Writer) {
 
 // acquireBufferedOutput 从对象池借用256KiB输出缓冲写入器，纯内存或已缓冲流直接透传
 // 入参: writer 目标输出流
-// 返回: io.Writer 包装后输出流, *bufio.Writer 待冲刷与归还的缓冲写入器
+// 返回: io.Writer 包装后输出流, *bufio.Writer 待刷新与归还的缓冲写入器
 func acquireBufferedOutput(writer io.Writer) (io.Writer, *bufio.Writer) {
 	if isMemoryOutputWriter(writer) {
 		return writer, nil
@@ -829,7 +829,7 @@ func encodeOFDXML(encode func(*ofdXML)) ([]byte, error) {
 }
 
 // encodeOFDXMLContext 编码文档节点，失败时不返回部分数据
-// 入参: ctx 取消Context，可为nil, encode 节点写入方法
+// 入参: ctx 取消上下文，可为nil, encode 节点写入方法
 // 返回: []byte XML数据, error 编码或取消错误
 func encodeOFDXMLContext(ctx context.Context, encode func(*ofdXML)) ([]byte, error) {
 	var data bytes.Buffer
@@ -1594,7 +1594,7 @@ func spillStagedBytes(raw []byte, method uint16, size uint64, checksum uint32, e
 }
 
 // encodeParallelPage 在工作Goroutine内完成单页XML编码、可选引用扫描、CRC32校验及Deflate压缩，超预算自动落盘
-// 入参: ctx 取消Context, e 编辑器只读快照, page 页面内容, name 包内路径, withHeader 是否写XML头, needScan 是否同步引用扫描, boundGraphicIDs 是否采集图元编号, storeOnly 是否仅存储不压缩, deflater 复用压缩器, xmlBuf 复用XML缓冲, compBuf 复用压缩缓冲, inFlight 累计堆内存计数
+// 入参: ctx 取消上下文, e 编辑器只读快照, page 页面内容, name 包内路径, withHeader 是否写XML头, needScan 是否同步引用扫描, boundGraphicIDs 是否采集图元编号, storeOnly 是否仅存储不压缩, deflater 复用压缩器, xmlBuf 复用XML缓冲, compBuf 复用压缩缓冲, inFlight 累计堆内存计数
 // 返回: *editorStagedPage 预压缩页句柄, *editorReferenceScan 引用扫描结果, error 编码或取消错误
 func encodeParallelPage(ctx context.Context, e *Editor, page PageContent, name string, withHeader, needScan, boundGraphicIDs, storeOnly bool, deflater resetFlateWriter, xmlBuf, compBuf *bytes.Buffer, inFlight *atomic.Int64) (*editorStagedPage, *editorReferenceScan, error) {
 	if err := ctx.Err(); err != nil {
@@ -1939,7 +1939,7 @@ func (e *Editor) hasEmbeddedSessionFonts() bool {
 // 保存目标与原实例共享，由输出实现协调并发事务及提交版本
 // 原包压缩数据独立复制并在快照间复用，超预算数据随最后一个快照释放
 // 自定义后端及字体文件系统仍由调用方提供，需支持并行读取
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Editor 独立快照, error 准备或取消错误
 func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 	if err := e.EnsureComplete(ctx); err != nil {
@@ -2018,7 +2018,7 @@ func (e *Editor) Output() Output {
 
 // Save 将当前完整OFD文档写回已绑定目标，不改变编辑状态及撤销记录
 // 调用需与编辑操作串行；后台保存应先创建Snapshot，成功后可继续编辑和保存
-// 入参: ctx 取消Context, options 输出配置
+// 入参: ctx 取消上下文, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) Save(ctx context.Context, options WriteOptions) (int64, error) {
 	format, err := normalizeDocumentFormat(options.Format)
@@ -2031,9 +2031,9 @@ func (e *Editor) Save(ctx context.Context, options WriteOptions) (int64, error) 
 	return e.saveOutput(ctx, e.saveTarget, options)
 }
 
-// SaveAs 将完整文档另存为指定固定版式格式（OFD、PDF、XPS或OpenXPS），仅OFD格式成功后切换保存目标，不改变撤销记录
+// SaveAs 将完整文档另存为指定文档格式（OFD、PDF、XPS、OpenXPS、DOCX、XLSX、PPTX或HTML），仅OFD格式成功后切换保存目标，不改变撤销记录
 // 调用需与编辑操作串行，取消或失败时保持原目标
-// 入参: ctx 取消Context, output 保存目标, options 输出配置
+// 入参: ctx 取消上下文, output 保存目标, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) SaveAs(ctx context.Context, output Output, options WriteOptions) (int64, error) {
 	format, err := normalizeDocumentFormat(options.Format)
@@ -2070,7 +2070,7 @@ func (e *Editor) WriteTo(writer io.Writer) (int64, error) {
 // Reader 获取当前文档的独立内存快照，不进行ZIP压缩，后续修改不影响已有快照
 // 优先以内存页面直挂避免全书XML预编码，返回的Reader可用于渲染、搜索和导出，二进制数据内部共享只读
 // 失败时不返回部分结果，不改变当前编辑状态或撤销记录
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Reader 阅读器, error 准备或取消错误
 func (e *Editor) Reader(ctx context.Context) (*Reader, error) {
 	return e.readerContext(ctx, nil)
@@ -2078,7 +2078,7 @@ func (e *Editor) Reader(ctx context.Context) (*Reader, error) {
 
 // SyncPreviewReader 增量覆写指定脏页与新增资源至已有预览阅读器，仅重编脏页而不扫描全书usedResources
 // 页面总数或页面标识顺序发生结构变化时返回错误，调用方应通过Reader重新创建快照
-// 入参: ctx 取消Context, target 目标预览阅读器, dirtyPages 发生修改的零基页码列表
+// 入参: ctx 取消上下文, target 目标预览阅读器, dirtyPages 发生修改的零基页码列表
 // 返回: error 同步、结构失配或取消错误
 func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPages []int) error {
 	if e == nil {
@@ -2763,7 +2763,7 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 }
 
 // copySnapshotArchive 复用条目未变的独立压缩包，取消或失败不发布缓存
-// 入参: ctx 取消Context, source 原压缩包
+// 入参: ctx 取消上下文, source 原压缩包
 // 返回: *zip.Reader 独立压缩包, error 复制错误
 func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*zip.Reader, error) {
 	if err := ctx.Err(); err != nil {
@@ -2823,7 +2823,7 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 }
 
 // saveOutput 使用输出事务提交文档并释放失败事务
-// 入参: ctx 取消Context, target 保存目标, options 输出配置
+// 入参: ctx 取消上下文, target 保存目标, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOptions) (n int64, err error) {
 	if target == nil {
@@ -2937,7 +2937,7 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 }
 
 // encodePagesParallel 在有界并发滑动窗口内并行执行页XML编码与Deflate压缩，并严格按确定页序交付主Goroutine拼装
-// 入参: ctx 取消Context, pages 待编码页面切片, names 对应包内路径切片, withHeader 是否写XML头, needScan 是否执行引用扫描, boundMask 可选页级图元编号采集掩码, progress 进度回调, onPage 确定页序消费回调
+// 入参: ctx 取消上下文, pages 待编码页面切片, names 对应包内路径切片, withHeader 是否写XML头, needScan 是否执行引用扫描, boundMask 可选页级图元编号采集掩码, progress 进度回调, onPage 确定页序消费回调
 // 返回: error 首个编码、写入或取消错误
 func (e *Editor) encodePagesParallel(ctx context.Context, pages []PageContent, names []string, withHeader, needScan bool, boundMask []bool, progress editorProgress, onPage func(index int, name string, staged *editorStagedPage, scan *editorReferenceScan) error) error {
 	total := len(pages)
@@ -3182,8 +3182,8 @@ func (e *Editor) reader(progress editorProgress) (*Reader, error) {
 	return e.readerContext(ctx, progress)
 }
 
-// readerContext 准备可取消的内存快照，版本隔离沿用调用方Context
-// 入参: ctx 取消Context, progress 准备进度回调
+// readerContext 准备可取消的内存快照，版本隔离沿用调用方上下文
+// 入参: ctx 取消上下文, progress 准备进度回调
 // 返回: *Reader 独立快照, error 准备或取消错误
 func (e *Editor) readerContext(ctx context.Context, progress editorProgress) (result *Reader, err error) {
 	result, _, err = e.readerWithOptions(ctx, progress, false)
@@ -3191,14 +3191,14 @@ func (e *Editor) readerContext(ctx context.Context, progress editorProgress) (re
 }
 
 // snapshotReader 准备包含普通文字排版标引同步结果的导出快照
-// 入参: ctx 取消Context, progress 准备进度回调
+// 入参: ctx 取消上下文, progress 准备进度回调
 // 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
 func (e *Editor) snapshotReader(ctx context.Context, progress editorProgress) (*Reader, map[string]bool, error) {
 	return e.readerWithOptions(ctx, progress, true)
 }
 
 // readerWithOptions 按预览或导出要求生成内存快照，预览模式保持原CustomTags下标不变
-// 入参: ctx 取消Context, progress 准备进度回调, syncText 是否同步普通文字标引
+// 入参: ctx 取消上下文, progress 准备进度回调, syncText 是否同步普通文字标引
 // 返回: *Reader 独立快照, map[string]bool 已淘汰的旧标引路径, error 准备或取消错误
 func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress, syncText bool) (result *Reader, retired map[string]bool, err error) {
 	uncompacted := e.source == nil || !e.canSkipResourceCompaction(e.source.reader) || e.hasEmbeddedSessionFonts()
@@ -3309,7 +3309,7 @@ func (e *Editor) readerWithOptions(ctx context.Context, progress editorProgress,
 }
 
 // skeletonReader 为渐进PDF导入创建不含未就绪页面XML的常驻骨架阅读器
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Reader 骨架阅读器, error 构建或取消错误
 func (e *Editor) skeletonReader(ctx context.Context) (*Reader, error) {
 	if err := ctx.Err(); err != nil {
@@ -3360,7 +3360,7 @@ func (e *Editor) invalidatePreviewPages(changes EditorChanges) {
 }
 
 // resourceReader 为临时图元编译准备资源索引，不序列化页面或作为公共快照
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Reader 资源阅读器, error 资源错误
 func (e *Editor) resourceReader(ctx context.Context) (*Reader, error) {
 	if e.source != nil || len(e.origins) != 0 {
@@ -3413,28 +3413,28 @@ func (e *Editor) validate() error {
 }
 
 // writeParts 生成根节点、文档、资源索引、页面及二进制资源
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调，预览时为nil
+// 入参: ctx 取消上下文, write 条目写入方法, progress 保存进度回调，预览时为nil
 // 返回: error 错误信息
 func (e *Editor) writeParts(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress) error {
 	return e.writePartsWithPages(ctx, write, progress, true, nil)
 }
 
 // writePartsWithPages 统一生成包条目，临时编译可省去页面XML和自定义标引
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否写出页面, previews 预览页面编码缓存
+// 入参: ctx 取消上下文, write 条目写入方法, progress 保存进度回调, includePages 是否写出页面, previews 预览页面编码缓存
 // 返回: error 写入错误
 func (e *Editor) writePartsWithPages(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages bool, previews map[string][]byte) error {
 	return e.writePartsWithOptions(ctx, write, progress, includePages, false, previews)
 }
 
 // writePartsWithOptions 统一生成包条目，支持跳过页面XML落地以便调用方按页流式写出ZIP
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否由调用方流式写出页面条目, previews 预览页面编码缓存
+// 入参: ctx 取消上下文, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否由调用方流式写出页面条目, previews 预览页面编码缓存
 // 返回: error 写入错误
 func (e *Editor) writePartsWithOptions(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages, skipPageEntries bool, previews map[string][]byte) error {
 	return e.writePartsWithPageWriter(ctx, write, progress, includePages, skipPageEntries, previews, nil)
 }
 
 // writePartsWithPageWriter 统一生成包条目，支持注入并行页编码回调以零重压顺序写出页面
-// 入参: ctx 取消Context, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否跳过页面条目, previews 预览页面编码缓存, customPages 可选自定义页面写出回调
+// 入参: ctx 取消上下文, write 条目写入方法, progress 保存进度回调, includePages 是否包含页面语义, skipPageEntries 是否跳过页面条目, previews 预览页面编码缓存, customPages 可选自定义页面写出回调
 // 返回: error 写入错误
 func (e *Editor) writePartsWithPageWriter(ctx context.Context, write func(string, []byte, bool) error, progress editorProgress, includePages, skipPageEntries bool, previews map[string][]byte, customPages func(context.Context, editorProgress) error) error {
 	progress = progress.withContext(ctx)
@@ -3686,7 +3686,7 @@ func (e *Editor) writePartsWithPageWriter(ctx context.Context, write func(string
 }
 
 // usedResources 沿图层、对象及资源依赖筛选新增资源、共享文件及提升生成的附加资源条目，不修改资源池
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []editorResource 新增字体, []editorResource 新增图片, []ColorSpace 新增颜色空间, map[string]bool 独立资源文件集合, map[string][]byte 附加资源条目, error 取消错误
 func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResource, spaces []ColorSpace, sourceFiles map[string]bool, extraParts map[string][]byte, err error) {
 	if err := ctx.Err(); err != nil {
@@ -4144,7 +4144,7 @@ func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResou
 }
 
 // pageResItemUnconflicted 检查单个页级资源标识是否不与公共资源或其他页级资源同名冲突
-// 入参: ctx 取消Context, parsed 所属页级资源, id 资源标识
+// 入参: ctx 取消上下文, parsed 所属页级资源, id 资源标识
 // 返回: bool 是否无冲突, error 读取或解析错误
 func (e *Editor) pageResItemUnconflicted(ctx context.Context, parsed *parsedRes, id string) (bool, error) {
 	if e.resolveScopeResourceFile(nil, id) != "" {
@@ -4163,7 +4163,7 @@ func (e *Editor) pageResItemUnconflicted(ctx context.Context, parsed *parsedRes,
 }
 
 // pageResSafeForDocument 检查页级资源文件是否不含与公共资源或其他页级资源同名的冲突标识
-// 入参: ctx 取消Context, parsed 已解析页级资源
+// 入参: ctx 取消上下文, parsed 已解析页级资源
 // 返回: bool 是否可安全挂入文档级资源, error 读取或解析错误
 func (e *Editor) pageResSafeForDocument(ctx context.Context, parsed *parsedRes) (bool, error) {
 	allPageRes, err := e.ensureSourcePageResourcesContext(ctx)
@@ -4200,7 +4200,7 @@ func (e *Editor) pageResSafeForDocument(ctx context.Context, parsed *parsedRes) 
 }
 
 // appendUnconflictedPageResItem 提取不含标识冲突的单个页级资源声明及嵌套引用供输出写入
-// 入参: ctx 取消Context, parsed 已解析页级资源, id 资源标识, fonts 待输出字体切片, images 待输出图片切片, spaces 待输出颜色空间切片, files 独立资源文件集合, extraParts 附加资源文件内容
+// 入参: ctx 取消上下文, parsed 已解析页级资源, id 资源标识, fonts 待输出字体切片, images 待输出图片切片, spaces 待输出颜色空间切片, files 独立资源文件集合, extraParts 附加资源文件内容
 // 返回: []string 传递引用的资源标识, error 读取或编码错误
 func (e *Editor) appendUnconflictedPageResItem(ctx context.Context, parsed *parsedRes, id string, fonts, images *[]editorResource, spaces *[]ColorSpace, files map[string]bool, extraParts map[string][]byte) ([]string, error) {
 	reader := e.source.reader
@@ -4281,7 +4281,7 @@ func (e *Editor) appendUnconflictedPageResItem(ctx context.Context, parsed *pars
 	return refs, nil
 }
 
-// encodeXML 按本次保存Context编码，不改变普通快照的输出
+// encodeXML 按本次保存上下文编码，不改变普通快照的输出
 // 入参: encode 节点写入方法
 // 返回: []byte XML数据, error 编码或取消错误
 func (e *Editor) encodeXML(encode func(*ofdXML)) ([]byte, error) {
@@ -4293,7 +4293,7 @@ func (e *Editor) encodeXML(encode func(*ofdXML)) ([]byte, error) {
 }
 
 // writeConvertedPDF 为PDF导入文档提供低内存流式写出，跳过重复全页快照扫描
-// 入参: ctx 取消Context, writer 输出流, options 输出压缩配置
+// 入参: ctx 取消上下文, writer 输出流, options 输出压缩配置
 // 返回: int64 已写入字节数, error 写出或取消错误
 func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, options CompressionOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
@@ -4521,7 +4521,7 @@ func (e *Editor) convertedLossyImages() map[string]bool {
 }
 
 // writeStreamingCompressed 按页流式编码直写ZIP并仅对非页面资源执行压缩去重，避免万页XML驻留内存
-// 入参: ctx 取消Context, archive 目标ZIP写出器, output 字节计数包装器, fonts 字体子集表, progress 进度回调
+// 入参: ctx 取消上下文, archive 目标ZIP写出器, output 字节计数包装器, fonts 字体子集表, progress 进度回调
 // 返回: int64 已写入字节数, error 编码或写入错误
 func (e *Editor) writeStreamingCompressed(ctx context.Context, archive *zip.Writer, output *ofdCountingWriter, fonts map[string][]byte, progress editorProgress) (int64, error) {
 	parts := make(map[string][]byte)
@@ -4768,7 +4768,7 @@ func (e *Editor) subsetFontsWithTemplates(progress editorProgress) (map[string][
 }
 
 // addOwnedTemplatePage 将本库生成的对象注册为标准OFD模板页，同时兼容纯内存与源文档模式
-// 入参: ctx 取消Context, area 模板页面区域, objects 模板图元对象, zOrder 模板层次, title 可选模板名称
+// 入参: ctx 取消上下文, area 模板页面区域, objects 模板图元对象, zOrder 模板层次, title 可选模板名称
 // 返回: string 模板标识, error 校验、编码或取消错误
 func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, objects []GraphicObject, zOrder, title string) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -4873,7 +4873,7 @@ func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, object
 			patched = editorPatchXML(docData, []editorXMLPatch{{at, at, fragment}})
 		}
 		docPath := baseReader.resolvePackagePath(baseReader.documentRoot)
-		nextReader := *baseReader
+		nextReader := baseReader.detachedCopy()
 		nextReader.encHold = nil
 		nextReader.files = maps.Clone(baseReader.files)
 		if nextReader.files == nil {
@@ -4889,14 +4889,14 @@ func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, object
 		nextDoc.CommonData.TemplatePage = append(slices.Clone(baseSource.document.CommonData.TemplatePage), TemplatePage{ID: tplID, Name: title, BaseLoc: "/" + loc, ZOrder: zOrder})
 		nextReader.doc = &nextDoc
 		nextSource := *baseSource
-		nextSource.reader = &nextReader
+		nextSource.reader = nextReader
 		nextSource.document = &nextDoc
 		nextSource.appendOnlyFiles = maps.Clone(baseSource.appendOnlyFiles)
 		nextSource.recordAppendOnlyFiles(map[string][]byte{loc: data, docPath: patched})
 		e.resources = append(e.resources, resource)
 		e.source = &nextSource
 		if e.ownedReader == baseReader {
-			e.ownedReader = &nextReader
+			e.ownedReader = nextReader
 			e.ownedOwner = e
 			e.ownedTx = e.transactionChanges
 		}
@@ -4936,7 +4936,7 @@ func (e *Editor) usedOwnedTemplates() ([]TemplatePage, map[string]bool) {
 }
 
 // Begin 创建本地文件写入事务
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: WriteTransaction 写入事务, error 文件状态错误
 func (o *fileOutput) Begin(ctx context.Context) (WriteTransaction, error) {
 	return o.target.Begin(ctx)
@@ -5150,7 +5150,7 @@ func (progress editorProgress) report(stage string, completed, total int) error 
 }
 
 // withContext 在进度回调前后检查取消，保留回调的原始错误
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: editorProgress 可取消的进度回调
 func (progress editorProgress) withContext(ctx context.Context) editorProgress {
 	return func(stage string, completed, total int) error {
@@ -5800,7 +5800,7 @@ func (x *ofdXML) token(token xml.Token) {
 	}
 }
 
-// checkContext 保留首个编码或取消错误，高频调用每64步检查一次Context以降低Interface调度开销
+// checkContext 保留首个编码或取消错误，高频调用每64步检查一次上下文以降低Interface调度开销
 // 返回: bool 是否可以继续编码
 func (x *ofdXML) checkContext() bool {
 	if x.err != nil {
@@ -5815,7 +5815,7 @@ func (x *ofdXML) checkContext() bool {
 	return x.err == nil
 }
 
-// checkContextNow 立即检查Context是否取消
+// checkContextNow 立即检查上下文是否取消
 // 返回: bool 是否可以继续编码
 func (x *ofdXML) checkContextNow() bool {
 	if x.err == nil && x.ctx != nil {

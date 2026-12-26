@@ -39,6 +39,7 @@ import (
 	"image/jpeg"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"math/big"
 	"os"
@@ -109,6 +110,9 @@ const pageCapabilityValidBit uint = 1 << 31
 // maxSafeJSInteger 表示JavaScript安全整数范围上限
 const maxSafeJSInteger = 9007199254740991
 
+// ooxInspectCacheMaxWorkbookBytes 限制会话内复用已解析XLSX工作簿缓存的源文件体积上限
+const ooxInspectCacheMaxWorkbookBytes = 8 << 20
+
 // Office离线吊销单条证据评估结论枚举
 const (
 	ooxRevocationNotApplicable ooxRevocationOutcome = iota
@@ -175,6 +179,8 @@ type session struct {
 	sourceCertReencrypt    bool
 	editorEncryptionSet    bool
 	importedSignatures     []ofdgo.ImportedSignature
+	xlsxSheets             []xlsxSheetSummary
+	ooxInspectCache        *ooxInspectCache
 	fontFS                 *ofdgo.FontFS
 	sourceFontFS           *ofdgo.FontFS
 	fontGen                uint64
@@ -307,6 +313,30 @@ type documentMeta struct {
 	CustomData     []ofdgo.CustomData `json:"customData,omitempty"`
 }
 
+// xlsxSheetSummary 描述XLSX工作簿中单个工作表的零基索引、页码映射与可见状态，供前端快捷跳转与AI工具使用
+type xlsxSheetSummary struct {
+	Name          string `json:"name"`
+	Index         int    `json:"index"`
+	StartPage     int    `json:"startPage"`
+	PageCount     int    `json:"pageCount"`
+	Hidden        bool   `json:"hidden,omitempty"`
+	authoritative bool
+}
+
+// ooxInspectCache 缓存当前未编辑Office源文档的只读检查静态元数据，避免重复解压解析OPC包
+type ooxInspectCache struct {
+	mu           sync.Mutex
+	baseLoaded   bool
+	baseInfo     map[string]any
+	xlsxSheets   []map[string]any
+	xlsxWorkbook *ooxgo.Workbook
+	docxLoaded   bool
+	docxData     map[string]any
+	pptxLoaded   bool
+	pptxData     map[string]any
+	pptxSlides   []map[string]any
+}
+
 // documentInfo 文档信息
 type documentInfo struct {
 	documentMeta
@@ -328,6 +358,7 @@ type documentInfo struct {
 	Fonts                 []ofdgo.FontInfo          `json:"fonts"`
 	Signatures            []signatureInfo           `json:"signatures"`
 	ImportedSignatures    []ofdgo.ImportedSignature `json:"importedSignatures,omitempty"`
+	XLSXSheets            []xlsxSheetSummary        `json:"xlsxSheets,omitempty"`
 	Pages                 []pageInfo                `json:"pages"`
 	PageIDs               []string                  `json:"pageIds,omitempty"`
 	PageIDRange           *pageIDRange              `json:"pageIdRange,omitempty"`
@@ -390,6 +421,7 @@ type documentDetails struct {
 	Fonts                 []ofdgo.FontInfo          `json:"fonts"`
 	Signatures            []signatureInfo           `json:"signatures"`
 	ImportedSignatures    []ofdgo.ImportedSignature `json:"importedSignatures,omitempty"`
+	XLSXSheets            []xlsxSheetSummary        `json:"xlsxSheets,omitempty"`
 }
 
 // attachmentInfo 附件信息，Size单位为KB
@@ -682,6 +714,7 @@ type exportOptions struct {
 	hasOOXImport        bool
 	ooxExport           ofdgo.OOXExportOptions
 	hasOOXExport        bool
+	htmlOpts            ofdgo.HTMLOptions
 	outputPassword      []byte
 	sourcePassword      []byte
 	sourceDecrypter     crypto.Decrypter
@@ -948,7 +981,7 @@ type batchFontCache struct {
 	owners map[string]map[*businessEngine]struct{}
 }
 
-// businessEngine 独立文档、编辑、剪贴板及操作Context
+// businessEngine 独立文档、编辑、剪贴板及操作上下文
 type businessEngine struct {
 	runtime                *ofdgo.Runtime
 	currentSession         *session
@@ -1537,7 +1570,7 @@ func deletePendingImportSignatures(importer *ofdgo.Importer) {
 }
 
 // finishPendingImport 完成外部文档全部页面转换并序列化警告信息
-// 入参: ctx 操作Context, importer 渐进导入器
+// 入参: ctx 操作上下文, importer 渐进导入器
 // 返回: *ofdgo.Editor 完整编辑器, []byte 警告JSON, error 转换错误
 func finishPendingImport(ctx context.Context, importer *ofdgo.Importer) (*ofdgo.Editor, []byte, error) {
 	editor, report, err := importer.Finish(ctx)
@@ -1555,10 +1588,34 @@ func finishPendingImport(ctx context.Context, importer *ofdgo.Importer) (*ofdgo.
 	return editor, warnings, nil
 }
 
+// lookupOutputFormat 按格式标识或常见别名查找标准输出格式描述
+// 入参: value 格式标识或别名(jpeg/openxps/htm)
+// 返回: ofdgo.OutputFormat 输出格式描述, bool 是否支持
+func lookupOutputFormat(value string) (ofdgo.OutputFormat, bool) {
+	switch value = strings.ToLower(strings.TrimSpace(value)); value {
+	case "jpeg":
+		value = ofdgo.FormatJPG
+	case "openxps":
+		value = ofdgo.FormatOXPS
+	case "htm":
+		value = ofdgo.FormatHTML
+	}
+	for _, format := range ofdgo.OutputFormats() {
+		if format.Value == value {
+			return format, true
+		}
+	}
+	return ofdgo.OutputFormat{}, false
+}
+
 // availableExportFormats 获取导出格式
 // 返回: []ofdgo.OutputFormat 导出格式列表
 func availableExportFormats() []ofdgo.OutputFormat {
-	return ofdgo.OutputFormats()[1:]
+	formats := ofdgo.OutputFormats()
+	if len(formats) <= 1 {
+		return nil
+	}
+	return formats[1:]
 }
 
 // newSharedPageCache 创建指定内存预算的共享页面内容LRU缓存
@@ -1636,18 +1693,11 @@ func newSession(reader *ofdgo.Reader, opts openOptions) (*session, error) {
 // 入参: value 格式值
 // 返回: ofdgo.OutputFormat 导出格式, bool 是否支持
 func exportFormat(value string) (ofdgo.OutputFormat, bool) {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value == "jpeg" {
-		value = "jpg"
-	} else if value == "openxps" {
-		value = "oxps"
+	format, ok := lookupOutputFormat(value)
+	if !ok || format.Value == ofdgo.FormatOFD {
+		return ofdgo.OutputFormat{}, false
 	}
-	for _, format := range availableExportFormats() {
-		if format.Value == value {
-			return format, true
-		}
-	}
-	return ofdgo.OutputFormat{}, false
+	return format, true
 }
 
 // isOOXFormat 判断格式标识是否为OOXML文档格式
@@ -1812,7 +1862,7 @@ func signatureIdentityError(err error) error {
 }
 
 // signaturePageAreaBox 按库层页面区域回退规则解析物理边界框
-// 入参: ctx 取消Context, reader 阅读器, page 页面引用
+// 入参: ctx 取消上下文, reader 阅读器, page 页面引用
 // 返回: ofdgo.Box 物理边界框, error 错误信息
 func signaturePageAreaBox(ctx context.Context, reader *ofdgo.Reader, page ofdgo.Page) (ofdgo.Box, error) {
 	area, err := reader.PageAreaContext(ctx, page)
@@ -2309,7 +2359,7 @@ func sameDocumentSignatures(previous, current *ofdgo.Reader) bool {
 }
 
 // sameExternalCustomTags 比较前后文档的外部自定义标引，排除编辑器内部排版标引
-// 入参: ctx 取消Context, previous 原阅读器, current 新阅读器
+// 入参: ctx 取消上下文, previous 原阅读器, current 新阅读器
 // 返回: bool 外部自定义标引是否未变化
 func sameExternalCustomTags(ctx context.Context, previous, current *ofdgo.Reader) bool {
 	prevDoc, prevErr := previous.DocStructureContext(ctx)
@@ -2603,8 +2653,8 @@ func isSVGSafeHrefValue(val []byte) bool {
 	if val[0] == '#' {
 		return len(val) > 1
 	}
-	if bytes.HasPrefix(val, []byte("/__native/")) {
-		return len(val) > len("/__native/") && !bytes.Contains(val, []byte(".."))
+	if bytes.HasPrefix(val, []byte("/__native/resource/")) {
+		return len(val) > len("/__native/resource/") && !bytes.Contains(val, []byte(".."))
 	}
 	if bytes.HasPrefix(val, []byte("ofdgo-image-")) {
 		if len(val) <= len("ofdgo-image-") {
@@ -2971,6 +3021,188 @@ func cloneWebUIOOXExportOptions(options ofdgo.OOXExportOptions) ofdgo.OOXExportO
 	return options
 }
 
+// cloneWebUIHTMLOptions 深拷贝HTML导出选项以隔离可选布尔指针
+// 入参: options 源HTML导出选项
+// 返回: ofdgo.HTMLOptions 独立副本
+func cloneWebUIHTMLOptions(options ofdgo.HTMLOptions) ofdgo.HTMLOptions {
+	if options.IncludeOutline != nil {
+		v := *options.IncludeOutline
+		options.IncludeOutline = &v
+	}
+	if options.InteractiveAnimations != nil {
+		v := *options.InteractiveAnimations
+		options.InteractiveAnimations = &v
+	}
+	return options
+}
+
+// htmlModeFromJS 将前端字符串或枚举值解析为HTML导出模式
+// 入参: value 平台参数值
+// 返回: ofdgo.HTMLMode HTML导出模式, error 参数错误
+func htmlModeFromJS(value platformValue) (ofdgo.HTMLMode, error) {
+	switch value.Type() {
+	case platformTypeString:
+		switch strings.ToLower(strings.TrimSpace(value.String())) {
+		case "", "auto":
+			return ofdgo.HTMLModeAuto, nil
+		case "fixed", "exact":
+			return ofdgo.HTMLModeFixed, nil
+		case "flow":
+			return ofdgo.HTMLModeFlow, nil
+		case "slides", "slide":
+			return ofdgo.HTMLModeSlides, nil
+		default:
+			return ofdgo.HTMLModeAuto, fmt.Errorf("invalid htmlMode %q", value.String())
+		}
+	case platformTypeNumber:
+		f := value.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > float64(ofdgo.HTMLModeSlides) {
+			return ofdgo.HTMLModeAuto, fmt.Errorf("invalid htmlMode %v", f)
+		}
+		return ofdgo.HTMLMode(int(f)), nil
+	default:
+		return ofdgo.HTMLModeAuto, fmt.Errorf("invalid htmlMode option")
+	}
+}
+
+// applyHTMLOptionsFromJS 从扁平选项或html对象中解析HTML导出选项并增量覆写目标配置
+// 入参: dst 目标HTML导出选项指针, value 平台参数对象
+// 返回: bool 是否包含显式配置, error 参数错误
+func applyHTMLOptionsFromJS(dst *ofdgo.HTMLOptions, value platformValue) (bool, error) {
+	if dst == nil || isNilValue(value) || value.Type() != platformTypeObject {
+		return false, nil
+	}
+	has := false
+	parseObj := func(obj platformValue, allowShort bool) error {
+		parseMode := func(key string) error {
+			if v := obj.Get(key); !isNilValue(v) {
+				mode, err := htmlModeFromJS(v)
+				if err != nil {
+					return err
+				}
+				dst.Mode = mode
+				has = true
+			}
+			return nil
+		}
+		parseBool := func(shortKey, longKey string, allowAuto bool, apply func(*bool)) error {
+			parseOne := func(v platformValue) error {
+				if isNilValue(v) {
+					return nil
+				}
+				if v.Type() == platformTypeBoolean {
+					b := v.Bool()
+					apply(&b)
+					has = true
+					return nil
+				}
+				if allowAuto && v.Type() == platformTypeString {
+					s := strings.ToLower(strings.TrimSpace(v.String()))
+					if s == "" || s == "auto" {
+						apply(nil)
+						has = true
+						return nil
+					}
+				}
+				return fmt.Errorf("invalid %s option", longKey)
+			}
+			if allowShort {
+				if err := parseOne(obj.Get(shortKey)); err != nil {
+					return err
+				}
+			}
+			return parseOne(obj.Get(longKey))
+		}
+		parseString := func(shortKey, longKey string, apply func(string)) error {
+			parseOne := func(v platformValue) error {
+				if isNilValue(v) {
+					return nil
+				}
+				if v.Type() != platformTypeString {
+					return fmt.Errorf("invalid %s option", longKey)
+				}
+				apply(strings.TrimSpace(v.String()))
+				has = true
+				return nil
+			}
+			if allowShort {
+				if err := parseOne(obj.Get(shortKey)); err != nil {
+					return err
+				}
+			}
+			return parseOne(obj.Get(longKey))
+		}
+		if allowShort {
+			if err := parseMode("mode"); err != nil {
+				return err
+			}
+		}
+		if err := parseMode("htmlMode"); err != nil {
+			return err
+		}
+		if err := parseString("lang", "htmlLang", func(s string) {
+			dst.Lang = s
+		}); err != nil {
+			return err
+		}
+		if err := parseBool("includeOutline", "htmlIncludeOutline", true, func(b *bool) {
+			if b == nil {
+				dst.IncludeOutline = nil
+				return
+			}
+			v := *b
+			dst.IncludeOutline = &v
+		}); err != nil {
+			return err
+		}
+		if err := parseBool("includeNotes", "htmlIncludeNotes", false, func(b *bool) {
+			if b != nil {
+				dst.IncludeNotes = *b
+			}
+		}); err != nil {
+			return err
+		}
+		if err := parseBool("embed", "htmlEmbed", false, func(b *bool) {
+			if b != nil {
+				dst.Embed = *b
+			}
+		}); err != nil {
+			return err
+		}
+		return parseBool("interactiveAnimations", "htmlInteractiveAnimations", false, func(b *bool) {
+			if b == nil {
+				return
+			}
+			v := *b
+			dst.InteractiveAnimations = &v
+		})
+	}
+	if nested := value.Get("html"); !isNilValue(nested) {
+		if nested.Type() != platformTypeObject {
+			return false, fmt.Errorf("invalid html option")
+		}
+		if err := parseObj(nested, true); err != nil {
+			return false, err
+		}
+	}
+	if err := parseObj(value, false); err != nil {
+		return false, err
+	}
+	return has, nil
+}
+
+// htmlOptionsFromJS 从扁平选项或html对象中解析HTML导出选项
+// 入参: value 平台参数对象
+// 返回: ofdgo.HTMLOptions HTML导出选项, bool 是否包含显式配置, error 参数错误
+func htmlOptionsFromJS(value platformValue) (ofdgo.HTMLOptions, bool, error) {
+	var opts ofdgo.HTMLOptions
+	has, err := applyHTMLOptionsFromJS(&opts, value)
+	if err != nil {
+		return ofdgo.HTMLOptions{}, false, err
+	}
+	return opts, has, nil
+}
+
 // cloneWebUIOOXImportOptions 深拷贝Office导入选项以隔离指针与工作表切片
 // 入参: options 源Office导入选项
 // 返回: ofdgo.OOXImportOptions 独立副本
@@ -2991,15 +3223,13 @@ func cloneWebUIOOXImportOptions(options ofdgo.OOXImportOptions) ofdgo.OOXImportO
 
 // normalizeOOXRevisionMode 校验并规范化Word修订视图模式取值
 // 入参: raw 原始修订视图模式字符串
-// 返回: string 规范化小写模式名称, error 非法模式错误
+// 返回: string 规范化模式名称, error 非法模式错误
 func normalizeOOXRevisionMode(raw string) (string, error) {
-	mode := strings.ToLower(strings.TrimSpace(raw))
-	switch mode {
-	case "", "all", "none", "original", "simple", "final":
-		return mode, nil
-	default:
+	mode, ok := ooxgo.NormalizeRevisionMode(raw)
+	if !ok {
 		return "", fmt.Errorf("invalid revisionMode %q", raw)
 	}
+	return mode, nil
 }
 
 // parseSkipHiddenSlidesFromJS 解析并校验skipHiddenSlides布尔选项
@@ -3093,6 +3323,20 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 				dst.ExcelShowGridLines = &b
 				has = true
 			}
+			if v := obj.Get("excelEvaluateAutoFilter"); !isNilValue(v) {
+				if v.Type() != platformTypeBoolean {
+					return fmt.Errorf("invalid ooxExcelEvaluateAutoFilter option")
+				}
+				dst.ExcelEvaluateAutoFilter = v.Bool()
+				has = true
+			}
+			if v := obj.Get("sourceFileName"); !isNilValue(v) {
+				if v.Type() != platformTypeString {
+					return fmt.Errorf("invalid ooxSourceFileName option")
+				}
+				dst.SourceFileName = strings.TrimSpace(v.String())
+				has = true
+			}
 			if v := obj.Get("sheetFilter"); !isNilValue(v) {
 				sheets, err := parseSheetFilterFromJS(v)
 				if err != nil {
@@ -3127,6 +3371,20 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 			}
 			b := v.Bool()
 			dst.ExcelShowGridLines = &b
+			has = true
+		}
+		if v := obj.Get("ooxExcelEvaluateAutoFilter"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxExcelEvaluateAutoFilter option")
+			}
+			dst.ExcelEvaluateAutoFilter = v.Bool()
+			has = true
+		}
+		if v := obj.Get("ooxSourceFileName"); !isNilValue(v) {
+			if v.Type() != platformTypeString {
+				return fmt.Errorf("invalid ooxSourceFileName option")
+			}
+			dst.SourceFileName = strings.TrimSpace(v.String())
 			has = true
 		}
 		if v := obj.Get("ooxSheetFilter"); !isNilValue(v) {
@@ -3202,7 +3460,7 @@ func hasOOXOpenOption(value platformValue) bool {
 	if isNilValue(value) || value.Type() != platformTypeObject {
 		return false
 	}
-	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
+	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
 		if !isNilValue(value.Get(key)) {
 			return true
 		}
@@ -3523,7 +3781,11 @@ func evaluateOOXCRL(ctx context.Context, raw []byte, cert *x509.Certificate, iss
 	if errors.Is(err, ooxgo.ErrRevocationNotChecked) {
 		return ooxRevocationNotApplicable, err
 	}
-	switch err.Error() {
+	if errors.Is(err, ooxgo.ErrCertRevoked) {
+		return ooxRevocationRevoked, err
+	}
+	msg := strings.TrimPrefix(err.Error(), ooxgo.ErrRevocationUnknown.Error()+": ")
+	switch msg {
 	case "certificate revoked by CRL":
 		return ooxRevocationRevoked, err
 	case "stale or future CRL":
@@ -3564,7 +3826,11 @@ func evaluateOOXOCSP(ctx context.Context, raw []byte, cert *x509.Certificate, is
 	if errors.Is(err, ooxgo.ErrRevocationNotChecked) {
 		return ooxRevocationNotApplicable, err
 	}
-	switch err.Error() {
+	if errors.Is(err, ooxgo.ErrCertRevoked) {
+		return ooxRevocationRevoked, err
+	}
+	msg := strings.TrimPrefix(err.Error(), ooxgo.ErrRevocationUnknown.Error()+": ")
+	switch msg {
 	case "certificate revoked by OCSP":
 		return ooxRevocationRevoked, err
 	case "OCSP issuer hash mismatch", "OCSP responder is not issued by certificate issuer", "OCSP responder certificate not found":
@@ -3929,29 +4195,56 @@ func reencryptOOXWithCert(ctx context.Context, formatValue string, plain, certDE
 	return ooxgo.EncryptStreamContext(ctx, writer, bytes.NewReader(plain), int64(len(plain)), ooxgo.EncryptionOptions{Certificates: []*x509.Certificate{cert}})
 }
 
-// extractOOXImportedSignatures 在外部Office文档首阶段打开时通过InspectOverview快速判断并提取XML-DSig数字签名摘要
-// 入参: ctx 取消Context, input 源文档输入, password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式
-// 返回: []ofdgo.ImportedSignature 导入签名摘要切片
-func extractOOXImportedSignatures(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, strict bool) []ofdgo.ImportedSignature {
-	if input == nil || input.Size() <= 0 {
-		return nil
+// buildWebUIOOXOpenOptions 组装WebUI层打开ooxgo.Reader的共用选项切片
+// 入参: password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式, xlsxImport 可选XLSX导入选项, extra 附加阅读器选项
+// 返回: []ooxgo.ReaderOption 阅读器选项切片
+func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, strict bool, xlsxImport *ofdgo.OOXImportOptions, extra ...ooxgo.ReaderOption) []ooxgo.ReaderOption {
+	openOpts := make([]ooxgo.ReaderOption, 0, len(extra)+7)
+	openOpts = append(openOpts, extra...)
+	if strict {
+		openOpts = append(openOpts, ooxgo.WithStrict(true))
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	openOpts := []ooxgo.ReaderOption{ooxgo.WithStrict(strict)}
 	if len(password) > 0 {
 		openOpts = append(openOpts, ooxgo.WithPassword(password))
 	}
 	if decrypter != nil {
 		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
 	}
-	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), openOpts...)
-	if err != nil {
+	if xlsxImport != nil {
+		if xlsxImport.ExcelFitToWidth > 0 {
+			openOpts = append(openOpts, ooxgo.WithSheetFitToWidth(xlsxImport.ExcelFitToWidth))
+		}
+		if xlsxImport.ExcelAutoLandscape {
+			openOpts = append(openOpts, ooxgo.WithSheetAutoLandscape(true))
+		}
+		if xlsxImport.ExcelShowGridLines != nil {
+			openOpts = append(openOpts, ooxgo.WithSheetShowGridLines(*xlsxImport.ExcelShowGridLines))
+		}
+		if xlsxImport.ExcelEvaluateAutoFilter {
+			openOpts = append(openOpts, ooxgo.WithSheetEvaluateAutoFilter(true))
+		}
+		if name := strings.TrimSpace(xlsxImport.SourceFileName); name != "" {
+			openOpts = append(openOpts, ooxgo.WithSourceFileName(name))
+		}
+		if len(xlsxImport.SheetFilter) > 0 {
+			openOpts = append(openOpts, ooxgo.WithSheetFilter(xlsxImport.SheetFilter...))
+		}
+	}
+	return openOpts
+}
+
+// readOOXDigitalSignatures 按需先用InspectOverview探测并在存在签名时读取映射为ImportedSignature列表
+// 入参: ctx 取消上下文, ooxReader 已打开的ooxgo阅读器, requireOverviewHit 为true时仅在InspectOverview成功且HasSignatures为true时读取
+// 返回: []ofdgo.ImportedSignature 导入签名摘要切片
+func readOOXDigitalSignatures(ctx context.Context, ooxReader *ooxgo.Reader, requireOverviewHit bool) []ofdgo.ImportedSignature {
+	if ooxReader == nil {
 		return nil
 	}
-	defer ooxReader.Close()
-	if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && !ov.HasSignatures {
+	if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil {
+		if !ov.HasSignatures {
+			return nil
+		}
+	} else if requireOverviewHit {
 		return nil
 	}
 	sigs, err := ooxReader.DigitalSignatures()
@@ -3963,6 +4256,24 @@ func extractOOXImportedSignatures(ctx context.Context, input *ofdgo.Input, passw
 		out = append(out, mapOOXDigitalSignature(ds, false))
 	}
 	return out
+}
+
+// extractOOXImportedSignatures 在外部Office文档首阶段打开时通过InspectOverview快速判断并提取XML-DSig数字签名摘要
+// 入参: ctx 取消上下文, input 源文档输入, password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式
+// 返回: []ofdgo.ImportedSignature 导入签名摘要切片
+func extractOOXImportedSignatures(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, strict bool) []ofdgo.ImportedSignature {
+	if input == nil || input.Size() <= 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), buildWebUIOOXOpenOptions(password, decrypter, strict, nil)...)
+	if err != nil {
+		return nil
+	}
+	defer ooxReader.Close()
+	return readOOXDigitalSignatures(ctx, ooxReader, false)
 }
 
 // ooxWordBlocksText 提取Word文档块切片中的纯文本摘要
@@ -4271,6 +4582,509 @@ func ooxCellTypeName(t ooxgo.CellValueType) string {
 	}
 }
 
+// applyXLSXOutlinePageRanges 根据OFD一基大纲或ooxgo零基大纲原地回填可见工作表的零基起始页与页数
+// 入参: sheets 待回填的工作表摘要切片, totalPages 文档总页数, docOutlines OFD一基大纲列表, ooxOutlines 可选ooxgo零基大纲列表, sheetFilter 可选工作表白名单, fallbackSequential 无大纲时是否按可见序号兜底分配单页
+func applyXLSXOutlinePageRanges(sheets []xlsxSheetSummary, totalPages int, docOutlines []ofdgo.OutlineInfo, ooxOutlines []ooxgo.OutlineItem, sheetFilter []string, fallbackSequential bool) {
+	type outlineAnchor struct {
+		title string
+		page  int
+	}
+	anchors := make([]outlineAnchor, 0, max(len(docOutlines), len(ooxOutlines)))
+	if len(docOutlines) > 0 {
+		for _, item := range docOutlines {
+			if item.Page > 0 {
+				anchors = append(anchors, outlineAnchor{title: strings.TrimSpace(item.Title), page: item.Page - 1})
+			}
+		}
+	} else if len(ooxOutlines) > 0 {
+		for _, item := range ooxOutlines {
+			if item.Page >= 0 {
+				anchors = append(anchors, outlineAnchor{title: strings.TrimSpace(item.Title), page: item.Page})
+			}
+		}
+	}
+	if len(anchors) == 0 && (!fallbackSequential || totalPages <= 0) {
+		return
+	}
+	used := make([]bool, len(anchors))
+	visIdx := 0
+	for i := range sheets {
+		if sheets[i].Hidden {
+			continue
+		}
+		if len(sheetFilter) > 0 {
+			matchedFilter := false
+			for _, want := range sheetFilter {
+				if ooxgo.MatchSheetName(sheets[i].Name, want) {
+					matchedFilter = true
+					break
+				}
+			}
+			if !matchedFilter {
+				continue
+			}
+		}
+		matched := -1
+		if visIdx < len(anchors) && !used[visIdx] && ooxgo.MatchSheetName(sheets[i].Name, anchors[visIdx].title) {
+			matched = visIdx
+		} else {
+			for cand := range anchors {
+				if !used[cand] && ooxgo.MatchSheetName(sheets[i].Name, anchors[cand].title) {
+					matched = cand
+					break
+				}
+			}
+		}
+		if matched >= 0 {
+			used[matched] = true
+			startP := anchors[matched].page
+			if totalPages > 0 && startP >= totalPages {
+				startP = totalPages - 1
+			}
+			if startP >= 0 {
+				endP := totalPages
+				for next := matched + 1; next < len(anchors); next++ {
+					if anchors[next].page > startP {
+						endP = anchors[next].page
+						break
+					}
+				}
+				if totalPages > 0 && endP > totalPages {
+					endP = totalPages
+				}
+				sheets[i].StartPage = startP
+				if endP > startP {
+					sheets[i].PageCount = endP - startP
+				} else if totalPages > 0 {
+					sheets[i].PageCount = 1
+				}
+			}
+		} else if len(anchors) == 0 && fallbackSequential && totalPages > 0 {
+			sheets[i].StartPage = min(visIdx, totalPages-1)
+			sheets[i].PageCount = 1
+		}
+		visIdx++
+	}
+}
+
+// buildXLSXSheetSummaries 优先依据ooxgo权威工作表分页区间构建导航摘要，缺失时回退工作簿与大纲计算
+// 入参: sheetRanges ooxgo权威工作表分页区间, wb 工作簿模型, totalPages 文档总页数, docOutlines 已生成的OFD一基大纲列表, ooxOutlines 可选ooxgo零基大纲列表, sheetFilter 可选工作表白名单
+// 返回: []xlsxSheetSummary 工作表快捷导航摘要切片
+func buildXLSXSheetSummaries(sheetRanges []ooxgo.SheetPageRange, wb *ooxgo.Workbook, totalPages int, docOutlines []ofdgo.OutlineInfo, ooxOutlines []ooxgo.OutlineItem, sheetFilter []string) []xlsxSheetSummary {
+	if len(sheetRanges) > 0 {
+		out := make([]xlsxSheetSummary, 0, len(sheetRanges))
+		for _, rg := range sheetRanges {
+			startPage := rg.StartPage
+			pageCount := rg.PageCount
+			if startPage < 0 || pageCount <= 0 {
+				startPage = -1
+				pageCount = 0
+			}
+			out = append(out, xlsxSheetSummary{
+				Name:          rg.SheetName,
+				Index:         rg.SheetIndex,
+				StartPage:     startPage,
+				PageCount:     pageCount,
+				Hidden:        rg.Hidden || rg.VeryHidden,
+				authoritative: true,
+			})
+		}
+		return out
+	}
+	if wb == nil || len(wb.Sheets) == 0 {
+		return nil
+	}
+	out := make([]xlsxSheetSummary, 0, len(wb.Sheets))
+	for idx, sh := range wb.Sheets {
+		if sh == nil {
+			continue
+		}
+		out = append(out, xlsxSheetSummary{
+			Name:      sh.Name,
+			Index:     idx,
+			StartPage: -1,
+			PageCount: 0,
+			Hidden:    sh.Hidden || sh.VeryHidden,
+		})
+	}
+	applyXLSXOutlinePageRanges(out, totalPages, docOutlines, ooxOutlines, sheetFilter, true)
+	return out
+}
+
+// reconcileXLSXSheetSummaries 在渐进导入导航物化后按最终OFD大纲精校非权威XLSX工作表起始页与页数
+// 入参: sheets 既有工作表摘要, totalPages 文档最终总页数, docOutlines OFD一基大纲列表
+// 返回: []xlsxSheetSummary 精校后的工作表摘要副本
+func reconcileXLSXSheetSummaries(sheets []xlsxSheetSummary, totalPages int, docOutlines []ofdgo.OutlineInfo) []xlsxSheetSummary {
+	if len(sheets) == 0 {
+		return nil
+	}
+	out := slices.Clone(sheets)
+	if totalPages <= 0 {
+		return out
+	}
+	hasAuthoritative := false
+	allInRange := true
+	for _, sh := range out {
+		if sh.authoritative {
+			hasAuthoritative = true
+		}
+		if sh.StartPage >= 0 && (sh.StartPage >= totalPages || sh.StartPage+sh.PageCount > totalPages) {
+			allInRange = false
+		}
+	}
+	if hasAuthoritative && allInRange {
+		return out
+	}
+	if len(docOutlines) == 0 {
+		return out
+	}
+	applyXLSXOutlinePageRanges(out, totalPages, docOutlines, nil, nil, false)
+	return out
+}
+
+// buildXLSXInspectSheets 构建XLSX工作表统计列表并合入零基起始页与页数信息
+// 入参: wb 工作簿模型, summaries 可选工作表分页摘要
+// 返回: []map[string]any 工作表检视列表
+func buildXLSXInspectSheets(wb *ooxgo.Workbook, summaries []xlsxSheetSummary) []map[string]any {
+	if wb == nil {
+		return []map[string]any{}
+	}
+	sheets := make([]map[string]any, 0, len(wb.Sheets))
+	for idx, sh := range wb.Sheets {
+		if sh == nil {
+			continue
+		}
+		dim := ""
+		nonEmpty := 0
+		formulaCount := 0
+		minR, minC, maxR, maxC := -1, -1, -1, -1
+		for rIdx, rowMap := range sh.Rows {
+			for cIdx, cell := range rowMap {
+				if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && cell.Formula == "" {
+					continue
+				}
+				nonEmpty++
+				if cell.Formula != "" {
+					formulaCount++
+				}
+				if minR < 0 || rIdx < minR {
+					minR = rIdx
+				}
+				if minC < 0 || cIdx < minC {
+					minC = cIdx
+				}
+				if rIdx > maxR {
+					maxR = rIdx
+				}
+				if cIdx > maxC {
+					maxC = cIdx
+				}
+			}
+		}
+		if minR >= 0 && minC >= 0 {
+			startRef, _ := ooxgo.CoordinatesToCellName(minR, minC)
+			endRef, _ := ooxgo.CoordinatesToCellName(maxR, maxC)
+			if startRef != "" && endRef != "" {
+				dim = startRef + ":" + endRef
+			}
+		}
+		sheets = append(sheets, map[string]any{
+			"index":         idx,
+			"name":          sh.Name,
+			"hidden":        sh.Hidden,
+			"veryHidden":    sh.VeryHidden,
+			"maxRow":        sh.MaxRow,
+			"maxCol":        sh.MaxCol,
+			"dimension":     dim,
+			"nonEmptyCells": nonEmpty,
+			"formulaCount":  formulaCount,
+			"commentCount":  len(sh.Comments),
+			"tableCount":    len(sh.Tables),
+			"chartCount":    len(sh.Charts),
+		})
+	}
+	return mergeXLSXSheetPagesIntoInspect(sheets, summaries)
+}
+
+// buildOOXBaseInspectInfo 提取Office文档通用变体、敏感度标签与导入签名元数据
+// 入参: ctx 取消上下文, ooxReader 已打开的ooxgo读取器, cachedSigs 会话已有导入签名
+// 返回: map[string]any 通用元数据映射
+func buildOOXBaseInspectInfo(ctx context.Context, ooxReader *ooxgo.Reader, cachedSigs []ofdgo.ImportedSignature) map[string]any {
+	info := map[string]any{
+		"format":         ooxReader.Format(),
+		"variant":        ooxReader.Variant(),
+		"isTemplate":     ooxReader.IsTemplate(),
+		"isMacroEnabled": ooxReader.IsMacroEnabled(),
+		"hasMacros":      ooxReader.HasMacros(),
+		"isStrictOOXML":  ooxReader.IsStrictOOXML(),
+		"encrypted":      ooxReader.Encrypted(),
+	}
+	if labels, labelErr := ooxReader.SensitivityLabels(); labelErr == nil && len(labels) > 0 {
+		info["sensitivityLabels"] = labels
+	}
+	if len(cachedSigs) > 0 {
+		info["importedSignatures"] = slices.Clone(cachedSigs)
+	} else if sigs := readOOXDigitalSignatures(ctx, ooxReader, true); len(sigs) > 0 {
+		info["importedSignatures"] = sigs
+	}
+	return info
+}
+
+// extractOOXOpenMeta 在打开外部Office文档首阶段单次读取签名，对XLSX同步提取工作表页码导航摘要并预热检视缓存
+// 入参: ctx 取消上下文, input 源文档输入, format 源格式, totalPages 文档总页数, docOutlines 已有OFD大纲, ooxImport Office导入选项, password 解密口令, decrypter 证书解密器, strict 是否严格模式, cache 可选检视缓存
+// 返回: []ofdgo.ImportedSignature 导入签名摘要, []xlsxSheetSummary XLSX工作表导航摘要
+func extractOOXOpenMeta(ctx context.Context, input *ofdgo.Input, format string, totalPages int, docOutlines []ofdgo.OutlineInfo, ooxImport ofdgo.OOXImportOptions, password []byte, decrypter crypto.Decrypter, strict bool, cache *ooxInspectCache) ([]ofdgo.ImportedSignature, []xlsxSheetSummary) {
+	if format != ofdgo.FormatXLSX {
+		return extractOOXImportedSignatures(ctx, input, password, decrypter, strict), nil
+	}
+	if input == nil || input.Size() <= 0 {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), buildWebUIOOXOpenOptions(password, decrypter, strict, &ooxImport)...)
+	if err != nil {
+		return nil, nil
+	}
+	defer ooxReader.Close()
+	sigs := readOOXDigitalSignatures(ctx, ooxReader, false)
+	wb, wbErr := ooxReader.WorkbookContext(ctx)
+	if wbErr != nil || wb == nil {
+		return sigs, nil
+	}
+	sheetRanges, _ := ooxReader.SheetPageRanges(ctx)
+	var ooxOutlines []ooxgo.OutlineItem
+	if len(sheetRanges) == 0 && len(docOutlines) == 0 {
+		ooxOutlines, _ = ooxReader.Outlines(ctx)
+	}
+	summaries := buildXLSXSheetSummaries(sheetRanges, wb, totalPages, docOutlines, ooxOutlines, ooxImport.SheetFilter)
+	if cache != nil {
+		var cachedWB *ooxgo.Workbook
+		if input.Size() <= ooxInspectCacheMaxWorkbookBytes {
+			cachedWB = wb
+		}
+		cache.storeXLSX(buildOOXBaseInspectInfo(ctx, ooxReader, sigs), buildXLSXInspectSheets(wb, summaries), cachedWB)
+	}
+	return sigs, summaries
+}
+
+// mapPPTXTransition 将PPTX幻灯片切换定义映射为结构化前端及AI摘要（含类型、时长与Morph标识）
+// 入参: tr 切换效果指针
+// 返回: map[string]any 切换效果摘要，nil表示无切换效果
+func mapPPTXTransition(tr *ooxgo.SlideTransition) map[string]any {
+	if tr == nil {
+		return nil
+	}
+	tType := strings.TrimSpace(tr.Type)
+	preset := strings.TrimSpace(tr.Preset)
+	morphOpt := strings.TrimSpace(tr.MorphOption)
+	if tType == "" {
+		tType = preset
+	}
+	isMorph := strings.EqualFold(tType, "morph") || strings.EqualFold(preset, "morph") || morphOpt != ""
+	if isMorph && tType == "" {
+		tType = "morph"
+	}
+	out := map[string]any{
+		"type":    tType,
+		"isMorph": isMorph,
+	}
+	if preset != "" {
+		out["preset"] = preset
+	}
+	if tr.Speed != "" {
+		out["speed"] = tr.Speed
+	}
+	if tr.DurationMs > 0 {
+		out["durationMs"] = tr.DurationMs
+	}
+	if tr.Direction != "" {
+		out["direction"] = tr.Direction
+	}
+	if morphOpt != "" {
+		out["morphOption"] = morphOpt
+	}
+	if tr.AdvanceClick != nil {
+		out["advanceClick"] = *tr.AdvanceClick
+	}
+	if tr.HasAdvanceAfter {
+		out["advanceAfterMs"] = tr.AdvanceAfterMs
+	}
+	if tr.SoundName != "" {
+		out["soundName"] = tr.SoundName
+	}
+	return out
+}
+
+// mapPPTXAnimations 消费ooxgo.CompileSlideTimeline统计单页幻灯片动画数量、点击步进与触发器摘要
+// 入参: sl 幻灯片模型指针
+// 返回: map[string]any 动画统计摘要，无动画时返回nil, int 编译后的动画轨道数量
+func mapPPTXAnimations(sl *ooxgo.Slide) (map[string]any, int) {
+	if sl == nil {
+		return nil, 0
+	}
+	tl := ooxgo.CompileSlideTimeline(sl)
+	if tl == nil || (len(tl.Tracks) == 0 && tl.TotalSteps == 0 && len(tl.Triggers) == 0) {
+		return nil, 0
+	}
+	out := map[string]any{
+		"animationCount": len(tl.Tracks),
+		"clickSteps":     tl.TotalSteps,
+		"triggerCount":   len(tl.Triggers),
+	}
+	if len(tl.InitialHiddenIDs) > 0 {
+		out["initialHiddenCount"] = len(tl.InitialHiddenIDs)
+	}
+	return out, len(tl.Tracks)
+}
+
+// appendPPTXElementMedia 递归收集幻灯片元素及其组合子元素中的音视频媒体元数据
+// 入参: elem 幻灯片元素指针, out 目标媒体列表指针
+func appendPPTXElementMedia(elem *ooxgo.SlideElement, out *[]map[string]any) {
+	if elem == nil {
+		return
+	}
+	if elem.Media != nil {
+		m := elem.Media
+		entry := map[string]any{
+			"kind":     m.Kind,
+			"embedded": len(m.Data) > 0,
+		}
+		if elem.Name != "" {
+			entry["name"] = elem.Name
+		}
+		if m.Format != "" {
+			entry["format"] = m.Format
+		}
+		if len(m.Data) > 0 {
+			entry["size"] = len(m.Data)
+		}
+		if m.ExternalURI != "" {
+			entry["externalUri"] = m.ExternalURI
+		}
+		if m.AutoPlay {
+			entry["autoPlay"] = true
+		}
+		if m.Loop {
+			entry["loop"] = true
+		}
+		if m.FullScreen {
+			entry["fullScreen"] = true
+		}
+		if m.PlayAcrossSlides {
+			entry["playAcrossSlides"] = true
+		}
+		if m.HideDuringShow {
+			entry["hideDuringShow"] = true
+		}
+		if m.TrimStartMs > 0 {
+			entry["trimStartMs"] = m.TrimStartMs
+		}
+		if m.TrimEndMs > 0 {
+			entry["trimEndMs"] = m.TrimEndMs
+		}
+		if len(m.Bookmarks) > 0 {
+			entry["bookmarkCount"] = len(m.Bookmarks)
+		}
+		if len(m.Captions) > 0 {
+			entry["captionCount"] = len(m.Captions)
+		}
+		*out = append(*out, entry)
+	}
+	for i := range elem.Children {
+		appendPPTXElementMedia(&elem.Children[i], out)
+	}
+}
+
+// collectPPTXSlideMedia 收集单张幻灯片中全部音视频媒体元数据列表
+// 入参: sl 幻灯片模型指针
+// 返回: []map[string]any 媒体元数据列表
+func collectPPTXSlideMedia(sl *ooxgo.Slide) []map[string]any {
+	if sl == nil || len(sl.Elements) == 0 {
+		return nil
+	}
+	var out []map[string]any
+	for _, elem := range sl.Elements {
+		appendPPTXElementMedia(elem, &out)
+	}
+	return out
+}
+
+// mapPPTXSlideGroup 将PPTX分节或自定义放映的幻灯片索引列表映射为一基检视条目
+// 入参: id 分节或放映标识, name 名称, slideIndices 零基幻灯片索引切片, slideCount 总幻灯片数
+// 返回: map[string]any 结构化条目
+func mapPPTXSlideGroup(id any, name string, slideIndices []int, slideCount int) map[string]any {
+	slides := make([]int, 0, len(slideIndices))
+	for _, sIdx := range slideIndices {
+		if sIdx >= 0 && sIdx < slideCount {
+			slides = append(slides, sIdx+1)
+		}
+	}
+	return map[string]any{
+		"id":     id,
+		"name":   name,
+		"slides": slides,
+	}
+}
+
+// cloneInspectSlice 复制检视条目切片及其直接映射容器，避免调用方修改影响会话缓存
+// 入参: src 源映射切片
+// 返回: []map[string]any 独立映射切片副本
+func cloneInspectSlice(src []map[string]any) []map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make([]map[string]any, len(src))
+	for i, item := range src {
+		out[i] = maps.Clone(item)
+	}
+	return out
+}
+
+// mergeXLSXSheetPagesIntoInspect 将最新工作表零基起始页与页数同步到XLSX检视条目副本
+// 入参: sheets 检视工作表列表, summaries 会话工作表分页摘要
+// 返回: []map[string]any 合并分页字段后的独立切片副本
+func mergeXLSXSheetPagesIntoInspect(sheets []map[string]any, summaries []xlsxSheetSummary) []map[string]any {
+	out := cloneInspectSlice(sheets)
+	if len(out) == 0 || len(summaries) == 0 {
+		return out
+	}
+	byIndex := make(map[int]xlsxSheetSummary, len(summaries))
+	for _, item := range summaries {
+		byIndex[item.Index] = item
+	}
+	applyPageInfo := func(entry map[string]any, info xlsxSheetSummary) {
+		if info.StartPage >= 0 {
+			entry["startPage"] = info.StartPage
+			entry["pageCount"] = info.PageCount
+		} else {
+			delete(entry, "startPage")
+			delete(entry, "pageCount")
+		}
+	}
+	for _, entry := range out {
+		if entry == nil {
+			continue
+		}
+		if idx, ok := entry["index"].(int); ok {
+			if info, hit := byIndex[idx]; hit {
+				applyPageInfo(entry, info)
+				continue
+			}
+		}
+		if name, ok := entry["name"].(string); ok {
+			for _, item := range summaries {
+				if ooxgo.MatchSheetName(name, item.Name) {
+					applyPageInfo(entry, item)
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
 // isAllPagesSelection 判断零基页码切片是否恰好按序覆盖旧视图全部页面
 // 入参: indices 零基页码切片, total 旧视图总页数
 // 返回: bool 是否为全页选择
@@ -4286,33 +5100,82 @@ func isAllPagesSelection(indices []int, total int) bool {
 	return true
 }
 
-// pptxSlideHasNotes 判断幻灯片是否包含非空演讲者备注正文或备注页元素
-// 入参: sl 目标幻灯片指针
-// 返回: bool 是否包含有效备注
-func pptxSlideHasNotes(sl *ooxgo.Slide) bool {
-	if sl == nil {
+// pptxSourceHasSlidesEffects 检测PPTX目标幻灯片是否包含可触发HTMLModeAuto解析为演示模式的动画或切换效果
+// 入参: ctx 取消上下文, input 源文档输入, password 解密口令, decrypter 证书解密器, oldSkipHidden 旧跳过隐藏标记, oldIncludeNotes 旧含备注页标记, newSkipHidden 新跳过隐藏标记, indices 旧视图零基选页索引
+// 返回: bool 是否应解析为动态演示幻灯片模式
+func pptxSourceHasSlidesEffects(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, oldSkipHidden, oldIncludeNotes, newSkipHidden bool, indices []int) bool {
+	if input == nil || input.Size() <= 0 {
 		return false
 	}
-	if strings.TrimSpace(sl.Notes) != "" {
-		return true
+	openSkip := oldSkipHidden
+	openNotes := oldIncludeNotes
+	if len(indices) == 0 {
+		openSkip = newSkipHidden
+		openNotes = false
 	}
-	var sb strings.Builder
-	for _, p := range sl.NotesParagraphs {
-		for _, r := range p.Runs {
-			sb.WriteString(r.Text)
+	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), buildWebUIOOXOpenOptions(password, decrypter, false, nil, ooxgo.WithSkipHiddenSlides(openSkip), ooxgo.WithIncludeNotesPages(openNotes))...)
+	if err != nil {
+		return false
+	}
+	defer ooxReader.Close()
+	infos, err := ooxReader.PagesInfo(ctx)
+	if err != nil || len(infos) == 0 {
+		return false
+	}
+	targetSlides := make([]int, 0, len(infos))
+	seen := make(map[int]bool, len(infos))
+	addSlide := func(info ooxgo.PageInfo) {
+		if info.IsNotes || info.SlideIndex < 0 {
+			return
 		}
-		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
-			sb.WriteByte('\n')
+		if newSkipHidden && info.Hidden {
+			return
+		}
+		if !seen[info.SlideIndex] {
+			seen[info.SlideIndex] = true
+			targetSlides = append(targetSlides, info.SlideIndex)
 		}
 	}
-	if strings.TrimSpace(sb.String()) != "" {
-		return true
+	if len(indices) == 0 {
+		for _, info := range infos {
+			addSlide(info)
+		}
+	} else {
+		for _, idx := range indices {
+			if idx >= 0 && idx < len(infos) {
+				addSlide(infos[idx])
+			}
+		}
 	}
-	return len(sl.NotesElements) > 0
+	if len(targetSlides) == 0 {
+		return false
+	}
+	pres, pErr := ooxReader.PresentationContext(ctx)
+	if pErr != nil || pres == nil {
+		return false
+	}
+	for _, slIdx := range targetSlides {
+		if ctx.Err() != nil {
+			return false
+		}
+		if slIdx < 0 || slIdx >= len(pres.Slides) || pres.Slides[slIdx] == nil {
+			continue
+		}
+		sl := pres.Slides[slIdx]
+		if sl.Transition != nil && (strings.TrimSpace(sl.Transition.Type) != "" || strings.TrimSpace(sl.Transition.Preset) != "") {
+			return true
+		}
+		if len(sl.Animations) > 0 || sl.TimingRoot != nil {
+			if tl := ooxgo.CompileSlideTimeline(sl); tl != nil && len(tl.Tracks) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-// remapPPTXPageIndices 按PPTX原始幻灯片与备注页结构将旧视图零基索引安全重映射到新导入选项对应的页码
-// 入参: ctx 取消Context, input 源文档输入, password 解密口令, decrypter 证书解密器, oldSkipHidden 旧跳过隐藏标记, oldIncludeNotes 旧含备注标记, newSkipHidden 新跳过隐藏标记, newIncludeNotes 新含备注标记, oldTotal 旧总页数, newTotal 新总页数, indices 旧视图零基索引, singlePage 是否单页导出
+// remapPPTXPageIndices 依据ooxgo权威PagesInfo槽位映射将PPTX旧视图零基索引安全重映射到新导入选项对应的页码
+// 入参: ctx 取消上下文, input 源文档输入, password 解密口令, decrypter 证书解密器, oldSkipHidden 旧跳过隐藏标记, oldIncludeNotes 旧含备注标记, newSkipHidden 新跳过隐藏标记, newIncludeNotes 新含备注标记, oldTotal 旧总页数, newTotal 新总页数, indices 旧视图零基索引, singlePage 是否单页导出
 // 返回: []int 新视图有效零基页码列表, error 越界或空页错误
 func remapPPTXPageIndices(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, oldSkipHidden, oldIncludeNotes, newSkipHidden, newIncludeNotes bool, oldTotal, newTotal int, indices []int, singlePage bool) ([]int, error) {
 	validateBounds := func(list []int) ([]int, error) {
@@ -4323,41 +5186,43 @@ func remapPPTXPageIndices(ctx context.Context, input *ofdgo.Input, password []by
 		}
 		return slices.Clone(list), nil
 	}
-	openOpts := []ooxgo.ReaderOption{}
-	if len(password) > 0 {
-		openOpts = append(openOpts, ooxgo.WithPassword(password))
-	}
-	if decrypter != nil {
-		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
-	}
-	ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), openOpts...)
-	if err != nil {
-		return validateBounds(indices)
-	}
-	defer ooxReader.Close()
-	pres, err := ooxReader.PresentationContext(ctx)
-	if err != nil || pres == nil {
-		return validateBounds(indices)
-	}
 	type slideEntry struct {
 		slideIdx int
 		isNotes  bool
 	}
-	buildEntries := func(skipHidden, includeNotes bool) []slideEntry {
-		entries := make([]slideEntry, 0, len(pres.Slides))
-		for slIdx, sl := range pres.Slides {
-			if skipHidden && sl != nil && sl.Hidden {
-				continue
-			}
-			entries = append(entries, slideEntry{slideIdx: slIdx, isNotes: false})
-			if includeNotes && pptxSlideHasNotes(sl) {
-				entries = append(entries, slideEntry{slideIdx: slIdx, isNotes: true})
-			}
+	loadEntries := func(skipHidden, includeNotes bool) ([]slideEntry, bool) {
+		ooxReader, err := ooxgo.OpenContext(ctx, input, input.Size(), buildWebUIOOXOpenOptions(password, decrypter, false, nil, ooxgo.WithSkipHiddenSlides(skipHidden), ooxgo.WithIncludeNotesPages(includeNotes))...)
+		if err != nil {
+			return nil, false
 		}
-		return entries
+		defer ooxReader.Close()
+		infos, err := ooxReader.PagesInfo(ctx)
+		if err != nil || len(infos) == 0 {
+			return nil, false
+		}
+		entries := make([]slideEntry, len(infos))
+		for i, info := range infos {
+			if info.SlideIndex < 0 {
+				return nil, false
+			}
+			entries[i] = slideEntry{slideIdx: info.SlideIndex, isNotes: info.IsNotes}
+		}
+		return entries, true
 	}
-	oldEntries := buildEntries(oldSkipHidden, oldIncludeNotes)
-	newEntries := buildEntries(newSkipHidden, newIncludeNotes)
+	oldEntries, okOld := loadEntries(oldSkipHidden, oldIncludeNotes)
+	if !okOld {
+		return validateBounds(indices)
+	}
+	var newEntries []slideEntry
+	if oldSkipHidden == newSkipHidden && oldIncludeNotes == newIncludeNotes {
+		newEntries = oldEntries
+	} else {
+		var okNew bool
+		newEntries, okNew = loadEntries(newSkipHidden, newIncludeNotes)
+		if !okNew {
+			return validateBounds(indices)
+		}
+	}
 	if len(oldEntries) != oldTotal || len(newEntries) != newTotal {
 		return validateBounds(indices)
 	}
@@ -5052,9 +5917,9 @@ func templateLayerOrder(ref ofdgo.Template, tpl ofdgo.TemplatePage) int {
 	}
 }
 
-// sourceSyncContext 返回不随单次视图取消中断的内存同步Context，避免已转换页面在注入瞬间被丢弃
-// 入参: ctx 基础Context
-// 返回: context.Context 不可由单次视图取消的同步Context
+// sourceSyncContext 返回不随单次视图取消中断的内存同步上下文，避免已转换页面在注入瞬间被丢弃
+// 入参: ctx 基础上下文
+// 返回: context.Context 不可由单次视图取消的同步上下文
 func sourceSyncContext(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.Background()
@@ -5858,6 +6723,93 @@ func parseExportImagesArgs(args []platformValue) (string, platformValue, int, st
 	return id, writeFn, pageIndex, objectID, nil
 }
 
+// loadXLSX 线程安全读取缓存的XLSX基础检视元数据、工作表摘要与可选工作簿引用
+// 返回: map[string]any 基础信息副本, []map[string]any 工作表列表, *ooxgo.Workbook 缓存工作簿指针
+func (c *ooxInspectCache) loadXLSX() (map[string]any, []map[string]any, *ooxgo.Workbook) {
+	if c == nil {
+		return nil, nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.baseLoaded || c.xlsxSheets == nil {
+		return nil, nil, nil
+	}
+	return maps.Clone(c.baseInfo), c.xlsxSheets, c.xlsxWorkbook
+}
+
+// storeXLSX 线程安全写入XLSX基础检视元数据、工作表列表与可选工作簿缓存
+// 入参: baseInfo 基础元数据, sheets 工作表检视列表, wb 可选缓存工作簿指针
+func (c *ooxInspectCache) storeXLSX(baseInfo map[string]any, sheets []map[string]any, wb *ooxgo.Workbook) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.baseLoaded = true
+	c.baseInfo = maps.Clone(baseInfo)
+	c.xlsxSheets = sheets
+	if wb != nil {
+		c.xlsxWorkbook = wb
+	}
+	c.mu.Unlock()
+}
+
+// loadDOCX 线程安全读取缓存的DOCX基础信息与修订批注检视副本
+// 返回: map[string]any 基础信息副本, map[string]any DOCX检视数据副本
+func (c *ooxInspectCache) loadDOCX() (map[string]any, map[string]any) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.baseLoaded || !c.docxLoaded {
+		return nil, nil
+	}
+	return maps.Clone(c.baseInfo), maps.Clone(c.docxData)
+}
+
+// storeDOCX 线程安全写入DOCX基础信息与修订批注检视缓存
+// 入参: baseInfo 基础元数据, docxData DOCX检视数据
+func (c *ooxInspectCache) storeDOCX(baseInfo, docxData map[string]any) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.baseLoaded = true
+	c.baseInfo = maps.Clone(baseInfo)
+	c.docxLoaded = true
+	c.docxData = maps.Clone(docxData)
+	c.mu.Unlock()
+}
+
+// loadPPTX 线程安全读取缓存的PPTX基础信息、汇总数据副本与逐页幻灯片检视列表
+// 返回: map[string]any 基础信息副本, map[string]any PPTX汇总副本, []map[string]any 幻灯片检视列表
+func (c *ooxInspectCache) loadPPTX() (map[string]any, map[string]any, []map[string]any) {
+	if c == nil {
+		return nil, nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.baseLoaded || !c.pptxLoaded {
+		return nil, nil, nil
+	}
+	return maps.Clone(c.baseInfo), maps.Clone(c.pptxData), c.pptxSlides
+}
+
+// storePPTX 线程安全写入PPTX基础信息、汇总数据与逐页幻灯片检视缓存
+// 入参: baseInfo 基础元数据, pptxData PPTX汇总数据, slides 幻灯片检视列表
+func (c *ooxInspectCache) storePPTX(baseInfo, pptxData map[string]any, slides []map[string]any) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.baseLoaded = true
+	c.baseInfo = maps.Clone(baseInfo)
+	c.pptxLoaded = true
+	c.pptxData = maps.Clone(pptxData)
+	c.pptxSlides = slides
+	c.mu.Unlock()
+}
+
 // hasExternalRefs 判断会话是否存在尚未归还的外部只读快照引用
 // 返回: bool 是否存在外部只读引用
 func (s *session) hasExternalRefs() bool {
@@ -5948,6 +6900,8 @@ func (s *session) closeNow() error {
 	s.sourceInput = nil
 	s.sourceFormat = ""
 	s.sourceFontNames = nil
+	s.xlsxSheets = nil
+	s.ooxInspectCache = nil
 	s.fontFS = nil
 	s.sourceFontFS = nil
 	s.backend = ""
@@ -6065,6 +7019,8 @@ func (s *session) document(index int) (*session, error) {
 		next.sourceOOXImport = cloneWebUIOOXImportOptions(s.sourceOOXImport)
 		next.sourceEncryptedCert = s.sourceEncryptedCert
 		next.sourceCertReencrypt = s.sourceCertReencrypt
+		next.xlsxSheets = slices.Clone(s.xlsxSheets)
+		next.ooxInspectCache = s.ooxInspectCache
 	}
 	next.editorEncryptionSet = s.editorEncryptionSet
 	return next, nil
@@ -6202,7 +7158,7 @@ func (s *session) setFonts(fonts []ofdgo.FontFile, extra ...fs.FS) error {
 	return nil
 }
 
-// pageText 获取指定页面文字，复用当前会话的文字索引并响应会话取消Context
+// pageText 获取指定页面文字，复用当前会话的文字索引并响应会话取消上下文
 // 入参: index 页面索引
 // 返回: *ofdgo.PageText 页面文字, error 错误信息
 func (s *session) pageText(index int) (*ofdgo.PageText, error) {
@@ -6219,7 +7175,7 @@ func (s *session) pageText(index int) (*ofdgo.PageText, error) {
 }
 
 // streamPageTextInto 优先复用已缓存页文本，否则调用核心零DOM流式纯文本提取写入目标缓冲
-// 入参: ctx 取消Context, index 页面索引, buf 目标文本缓冲
+// 入参: ctx 取消上下文, index 页面索引, buf 目标文本缓冲
 // 返回: error 提取或取消错误
 func (s *session) streamPageTextInto(ctx context.Context, index int, buf *bytes.Buffer) error {
 	buf.Reset()
@@ -6241,8 +7197,8 @@ func (s *session) streamPageTextInto(ctx context.Context, index int, buf *bytes.
 	return s.Renderer.RenderToMultiPageTextContext(ctx, buf, index)
 }
 
-// pageTextStringContext 在指定Context中零DOM流式获取页面原文
-// 入参: ctx 取消Context, index 页面索引
+// pageTextStringContext 在指定上下文中零DOM流式获取页面原文
+// 入参: ctx 取消上下文, index 页面索引
 // 返回: string 页面原文, error 错误信息
 func (s *session) pageTextStringContext(ctx context.Context, index int) (string, error) {
 	if cached := s.cachedPageText(index); cached != nil {
@@ -6256,7 +7212,7 @@ func (s *session) pageTextStringContext(ctx context.Context, index int) (string,
 }
 
 // searchPageContext 搜索页面文字并限制累计结果，零上限返回全部，取消时不返回部分结果
-// 入参: ctx 取消Context, index 页面索引, query 文字, limit 结果上限, options 搜索选项
+// 入参: ctx 取消上下文, index 页面索引, query 文字, limit 结果上限, options 搜索选项
 // 返回: []ofdgo.TextMatch 匹配结果, error 取消或读取错误
 func (s *session) searchPageContext(ctx context.Context, index int, query string, limit int, options ofdgo.SearchOptions) ([]ofdgo.TextMatch, error) {
 	if err := ctx.Err(); err != nil {
@@ -6300,7 +7256,7 @@ func (s *session) searchPageContext(ctx context.Context, index int, query string
 }
 
 // searchPageTextContext 使用本地已提取的页面文字执行搜索，优先复用会话文本索引且不因共享LRU淘汰漏搜
-// 入参: ctx 取消Context, index 页面索引, text 本地页面文字, query 查询文本, limit 结果上限, options 搜索选项
+// 入参: ctx 取消上下文, index 页面索引, text 本地页面文字, query 查询文本, limit 结果上限, options 搜索选项
 // 返回: []ofdgo.TextMatch 匹配结果, error 取消或搜索错误
 func (s *session) searchPageTextContext(ctx context.Context, index int, text *ofdgo.PageText, query string, limit int, options ofdgo.SearchOptions) ([]ofdgo.TextMatch, error) {
 	if err := ctx.Err(); err != nil {
@@ -6498,6 +7454,9 @@ func (s *session) exportPageWithMeta(index int, value string, dpi float64, opts 
 	if err := s.checkExportEncryption(format, opts); err != nil {
 		return ofdgo.OutputFormat{}, nil, err
 	}
+	if format.Value == ofdgo.FormatHTML {
+		return format, nil, s.exportHTML(opts, runtime, writer, true, index)
+	}
 	if isOOXFormat(format.Value) {
 		return format, nil, s.exportOOX(format.Value, opts, runtime, writer, index)
 	}
@@ -6606,6 +7565,9 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	if format.Value == "xps" || format.Value == "oxps" {
 		return format, s.exportXPS(format.Value, opts, runtime, writer, indices...)
 	}
+	if format.Value == ofdgo.FormatHTML {
+		return format, s.exportHTML(opts, runtime, writer, false, indices...)
+	}
 	if isOOXFormat(format.Value) {
 		return format, s.exportOOX(format.Value, opts, runtime, writer, indices...)
 	}
@@ -6669,7 +7631,9 @@ func (s *session) ooxImportOptionsChanged(opts exportOptions) bool {
 	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
 	switch s.sourceFormat {
 	case ofdgo.FormatDOCX:
-		if strings.ToLower(strings.TrimSpace(ooxImport.RevisionMode)) != strings.ToLower(strings.TrimSpace(s.sourceOOXImport.RevisionMode)) {
+		curMode, _ := ooxgo.NormalizeRevisionMode(ooxImport.RevisionMode)
+		srcMode, _ := ooxgo.NormalizeRevisionMode(s.sourceOOXImport.RevisionMode)
+		if curMode != srcMode {
 			return true
 		}
 		if (ooxImport.ShowComments == nil) != (s.sourceOOXImport.ShowComments == nil) {
@@ -6682,7 +7646,10 @@ func (s *session) ooxImportOptionsChanged(opts exportOptions) bool {
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
-		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape {
+		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter {
+			return true
+		}
+		if strings.TrimSpace(ooxImport.SourceFileName) != strings.TrimSpace(s.sourceOOXImport.SourceFileName) {
 			return true
 		}
 		if (ooxImport.ExcelShowGridLines == nil) != (s.sourceOOXImport.ExcelShowGridLines == nil) {
@@ -6711,7 +7678,7 @@ func (s *session) ooxImportMayRepaginate(opts exportOptions) bool {
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
-		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
+		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
 	default:
 		return false
 	}
@@ -6733,7 +7700,7 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 	if s.sourceFormat != ofdgo.FormatPPTX && ((opts.hasSkipHiddenSlides && opts.skipHiddenSlides) || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)) {
 		return fmt.Errorf("PPTX import options require an unedited PPTX source")
 	}
-	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || len(opts.ooxImport.SheetFilter) > 0) {
+	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || len(opts.ooxImport.SheetFilter) > 0) {
 		return fmt.Errorf("XLSX import options require an unedited XLSX source")
 	}
 	if s.ooxImportOptionsChanged(opts) && !s.canConvertOOXSource() {
@@ -6743,7 +7710,7 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 }
 
 // resolveRepaginatedIndices 根据重排后的真实总页数安全校验或重映射旧视图零基索引
-// 入参: ctx 取消Context, opts 扩展导出选项, newTotal 重排后总页数, singlePage 是否单页导出, indices 旧视图零基页码
+// 入参: ctx 取消上下文, opts 扩展导出选项, newTotal 重排后总页数, singlePage 是否单页导出, indices 旧视图零基页码
 // 返回: []int 目标零基页码列表, bool 是否按全页导出, error 越界或过滤为空错误
 func (s *session) resolveRepaginatedIndices(ctx context.Context, opts exportOptions, newTotal int, singlePage bool, indices []int) ([]int, bool, error) {
 	if len(indices) == 0 {
@@ -6784,9 +7751,18 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 		return ofdgo.OutputFormat{}, nil, err
 	}
 	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
-	needImporter := singlePage || format.Value == ofdgo.FormatOFD || (len(indices) > 0 && (s.ooxImportMayRepaginate(opts) || ooxImport.IncludeNotesSlides)) || !s.Renderer.RenderAnnotations()
+	effectiveOpts := opts
+	if format.Value == ofdgo.FormatHTML && s.Renderer.RenderAnnotations() && s.sourceFormat == ofdgo.FormatPPTX && effectiveOpts.htmlOpts.IncludeNotes && ooxImport.IncludeNotesSlides {
+		isSlidesHTML := effectiveOpts.htmlOpts.Mode == ofdgo.HTMLModeSlides || (effectiveOpts.htmlOpts.Mode == ofdgo.HTMLModeAuto && pptxSourceHasSlidesEffects(ctx, s.sourceInput, effectiveOpts.sourcePassword, effectiveOpts.sourceDecrypter, s.sourceSkipHiddenSlides, s.sourceOOXImport.IncludeNotesSlides, skipHidden, indices))
+		if isSlidesHTML {
+			ooxImport.IncludeNotesSlides = false
+			effectiveOpts.hasOOXImport = true
+			effectiveOpts.ooxImport = ooxImport
+		}
+	}
+	needImporter := singlePage || format.Value == ofdgo.FormatOFD || (len(indices) > 0 && (s.ooxImportMayRepaginate(effectiveOpts) || ooxImport.IncludeNotesSlides)) || !s.Renderer.RenderAnnotations()
 	if !needImporter {
-		err := s.exportSourceViaConvert(format.Value, dpi, opts, ooxExport, compression, runtime, writer, indices...)
+		err := s.exportSourceViaConvert(format.Value, dpi, effectiveOpts, ooxExport, compression, runtime, writer, indices...)
 		if format.Value == "png" || format.Value == "jpg" || format.Value == "svg" {
 			return ofdgo.OutputFormat{Value: "zip", Label: "ZIP", Extension: "zip", MIME: "application/zip"}, nil, err
 		}
@@ -6804,8 +7780,8 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 	backends := s.Renderer.Backends()
 	rendererOpts = append(rendererOpts, ofdgo.WithRenderBackends(backends))
 	var srcPwd []byte
-	if len(opts.sourcePassword) > 0 {
-		srcPwd = slices.Clone(opts.sourcePassword)
+	if len(effectiveOpts.sourcePassword) > 0 {
+		srcPwd = slices.Clone(effectiveOpts.sourcePassword)
 		defer clear(srcPwd)
 	}
 	importComp := compression
@@ -6818,25 +7794,31 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 		Password:          srcPwd,
 		PasswordUTF8:      true,
 		SkipHiddenSlides:  skipHidden,
-		FallbackRasterDPI: opts.fallbackRasterDPI,
+		FallbackRasterDPI: effectiveOpts.fallbackRasterDPI,
 		Compression:       importComp,
 		OOXImport:         ooxImport,
 		RendererOptions:   rendererOpts,
 	}
-	if opts.sourceDecrypter != nil || len(srcPwd) > 0 {
-		importOpts.Credentials = &ofdgo.Credentials{Password: srcPwd, Decrypter: opts.sourceDecrypter}
+	if effectiveOpts.sourceDecrypter != nil || len(srcPwd) > 0 {
+		importOpts.Credentials = &ofdgo.Credentials{Password: srcPwd, Decrypter: effectiveOpts.sourceDecrypter}
 	}
 	imp, err := ofdgo.NewImporter(ctx, s.sourceInput, importOpts)
 	if err != nil {
 		return ofdgo.OutputFormat{}, nil, err
 	}
 	defer imp.Close()
-	targetIndices, allPages, err := s.resolveRepaginatedIndices(ctx, opts, imp.PageCount(), singlePage, indices)
+	targetIndices, allPages, err := s.resolveRepaginatedIndices(ctx, effectiveOpts, imp.PageCount(), singlePage, indices)
 	if err != nil {
 		return ofdgo.OutputFormat{}, nil, err
 	}
 	if singlePage && len(targetIndices) != 1 {
 		return ofdgo.OutputFormat{}, nil, fmt.Errorf("selected page is unavailable after applying Office import options")
+	}
+	if format.Value == ofdgo.FormatHTML && s.Renderer.RenderAnnotations() {
+		if allPages {
+			return format, nil, s.exportSourceViaConvert(ofdgo.FormatHTML, 0, effectiveOpts, ooxExport, compression, runtime, writer)
+		}
+		return format, nil, s.exportSourceViaConvert(ofdgo.FormatHTML, 0, effectiveOpts, ooxExport, compression, runtime, writer, targetIndices...)
 	}
 	if format.Value == ofdgo.FormatOFD {
 		ed, _, finishErr := imp.Finish(ctx)
@@ -6986,6 +7968,7 @@ func (s *session) exportSourceViaConvert(formatValue string, dpi float64, opts e
 		Compression:       effectiveComp,
 		OOXImport:         ooxImport,
 		OOXExport:         ooxExport,
+		HTML:              cloneWebUIHTMLOptions(opts.htmlOpts),
 		Compatibility:     s.Renderer.Compatibility(),
 		FallbackRasterDPI: opts.fallbackRasterDPI,
 		OutputPassword:    opts.outputPassword,
@@ -7139,6 +8122,34 @@ func (s *session) exportXPS(formatValue string, opts exportOptions, runtime *ofd
 		return s.Renderer.RenderToMultiPageOpenXPSContext(ctx, writer, indices...)
 	}
 	return s.Renderer.RenderToMultiPageXPSContext(ctx, writer, indices...)
+}
+
+// exportHTML 导出文档或指定页面为单文件HTML，未编辑外部源直连转换通道以保留PPTX动态演示与语义流式版式
+// 入参: opts 扩展导出选项, runtime 共享运行时, writer 输出流, singlePage 是否单页导出, indices 零基页面索引，省略则全部
+// 返回: error 错误信息
+func (s *session) exportHTML(opts exportOptions, runtime *ofdgo.Runtime, writer io.Writer, singlePage bool, indices ...int) error {
+	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
+		return fmt.Errorf("ofd document is not opened")
+	}
+	fmtInfo, _ := lookupOutputFormat(ofdgo.FormatHTML)
+	if err := s.checkExportEncryption(fmtInfo, opts); err != nil {
+		return err
+	}
+	if err := s.validateOOXImportForExport(opts); err != nil {
+		return err
+	}
+	ctx := s.outputContext()
+	if s.canConvertOOXSource() && (s.Renderer.RenderAnnotations() || s.ooxImportOptionsChanged(opts)) {
+		_, _, err := s.exportOOXSource(fmtInfo, 0, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, singlePage, indices...)
+		return err
+	}
+	if s.sourceInput != nil && s.sourceFormat != "" && s.sourceFormat != ofdgo.FormatOFD && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
+		return s.exportSourceViaConvert(ofdgo.FormatHTML, 0, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, indices...)
+	}
+	prevHTML := s.Renderer.HTMLOptions()
+	s.Renderer.SetHTMLOptions(opts.htmlOpts)
+	defer s.Renderer.SetHTMLOptions(prevHTML)
+	return s.Renderer.RenderToMultiPageHTMLContext(ctx, writer, indices...)
 }
 
 // exportOOX 导出文档或指定页面为DOCX、XLSX或PPTX，未编辑外部源直连转换通道以启用全链路压缩与Office导出选项
@@ -7322,6 +8333,9 @@ func (s *session) summary(indexes []int) documentInfo {
 		ImportedSignatures: slices.Clone(s.importedSignatures),
 		Pages:              []pageInfo{},
 		DetailsPending:     true,
+	}
+	if len(s.xlsxSheets) > 0 && !s.editing && s.editor == nil {
+		info.XLSXSheets = slices.Clone(s.xlsxSheets)
 	}
 	firstPageHasOpen := false
 	if indexes == nil && pageCount > largeDocLazyPageSizeThreshold {
@@ -7566,8 +8580,8 @@ func (s *session) permissionsInfo() permissionsInfo {
 	return info
 }
 
-// pageAnnotationPreviews 提取指定页面的交互注解预览及边界几何，支持Context取消
-// 入参: ctx 取消Context, index 页面索引, page 页面内容, box 页面物理区域
+// pageAnnotationPreviews 提取指定页面的交互注解预览及边界几何，支持上下文取消
+// 入参: ctx 取消上下文, index 页面索引, page 页面内容, box 页面物理区域
 // 返回: []annotationPreview 注解预览列表, error 提取或取消错误
 func (s *session) pageAnnotationPreviews(ctx context.Context, index int, page *ofdgo.PageContent, box ofdgo.Box) ([]annotationPreview, error) {
 	renderer := s.Renderer
@@ -7836,7 +8850,7 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		}
 	}
 	s.retainPageSVGFonts(fonts, keep)
-	trustedSVG := resources.TrustedSVG || (hooks.imageURLPrefix != "" && len(resources.Fonts) == 0)
+	trustedSVG := resources.TrustedSVG
 	svgPrefixSafe := resources.TrustedSVG
 	if preview {
 		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, Fonts: resources.Fonts, Images: resources.Images}, nil
@@ -8043,7 +9057,7 @@ func (s *session) resetFontInfo() {
 }
 
 // scanFontInfo 分步统计字体，每次最多处理一页，遇取消错误保留游标不标为完成
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: bool 是否全部完成, error 取消或超时错误
 func (s *session) scanFontInfo(ctx context.Context) (bool, error) {
 	if ctx == nil {
@@ -8086,8 +9100,8 @@ func (s *session) localizeFontInfos(fonts []ofdgo.FontInfo) {
 	s.Renderer.LocalizeFontInfos(fonts, 3, 0x0804)
 }
 
-// scanFontInfoBatch 为大文档批量统计字体，限制每次处理的页数与耗时并支持Context取消
-// 入参: ctx 取消Context
+// scanFontInfoBatch 为大文档批量统计字体，限制每次处理的页数与耗时并支持上下文取消
+// 入参: ctx 取消上下文
 // 返回: bool 是否全部完成, error 取消或超时错误
 func (s *session) scanFontInfoBatch(ctx context.Context) (bool, error) {
 	limit := 32
@@ -8110,8 +9124,8 @@ func (s *session) scanFontInfoBatch(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// scanFontInfoAll 一次性完成全部剩余与待重算页面的字体用量统计，多核可用时并行扫描并支持Context取消
-// 入参: ctx 取消Context
+// scanFontInfoAll 一次性完成全部剩余与待重算页面的字体用量统计，多核可用时并行扫描并支持上下文取消
+// 入参: ctx 取消上下文
 // 返回: error 取消或超时错误
 func (s *session) scanFontInfoAll(ctx context.Context) error {
 	if ctx == nil {
@@ -8145,7 +9159,7 @@ func (s *session) scanFontInfoAll(ctx context.Context) error {
 }
 
 // readPageText 复用已加载页面，否则只解析文字所需图元
-// 入参: ctx 取消Context, index 页面索引
+// 入参: ctx 取消上下文, index 页面索引
 // 返回: *ofdgo.PageText 页面文字, error 错误信息
 func (s *session) readPageText(ctx context.Context, index int) (*ofdgo.PageText, error) {
 	if page, ok := s.cachedPage(index); ok {
@@ -8584,8 +9598,8 @@ func (s *session) encryptionInfo() encryptionInfo {
 	return encryptionInfo{Encrypted: info.Encrypted, Method: info.Method, Methods: info.Methods, Users: info.Users, Layers: info.Layers, PolicyRequired: info.PolicyRequired}
 }
 
-// outputContext 返回当前会话绑定的可取消Context，未设置时返回背景Context
-// 返回: context.Context 操作Context
+// outputContext 返回当前会话绑定的可取消上下文，未设置时返回背景上下文
+// 返回: context.Context 操作上下文
 func (s *session) outputContext() context.Context {
 	if s != nil && s.ctx != nil {
 		return s.ctx
@@ -8594,7 +9608,7 @@ func (s *session) outputContext() context.Context {
 }
 
 // attachmentInfos 按当前编辑态过滤并读取文档附件摘要
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: []attachmentInfo 附件列表, string 非取消读取错误文本, error 取消错误
 func (s *session) attachmentInfos(ctx context.Context) ([]attachmentInfo, string, error) {
 	attachments, err := s.Reader.AttachmentsContext(ctx)
@@ -8621,7 +9635,7 @@ func (s *session) attachmentInfos(ctx context.Context) ([]attachmentInfo, string
 }
 
 // detailsContext 获取文档标引、附件、可取消验签及声明字体信息
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: documentDetails 文档补充信息, error 取消错误
 func (s *session) detailsContext(ctx context.Context) (documentDetails, error) {
 	if err := ctx.Err(); err != nil {
@@ -8633,6 +9647,9 @@ func (s *session) detailsContext(ctx context.Context) (documentDetails, error) {
 		Fonts:              []ofdgo.FontInfo{},
 		Signatures:         []signatureInfo{},
 		ImportedSignatures: slices.Clone(s.importedSignatures),
+	}
+	if len(s.xlsxSheets) > 0 && !s.editing && s.editor == nil {
+		info.XLSXSheets = slices.Clone(s.xlsxSheets)
 	}
 	if structures, err := s.Reader.StructureContext(ctx); err == nil {
 		info.Structures = structures
@@ -8709,7 +9726,7 @@ func (s *session) hasDeclaredSignatures() bool {
 }
 
 // ofdSignatureProtectedContext 探测并缓存当前会话的OFD.xml入口是否受签名保护
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: bool 是否受签名保护
 func (s *session) ofdSignatureProtectedContext(ctx context.Context) bool {
 	if s.ofdProtectedRead {
@@ -8728,8 +9745,8 @@ func (s *session) ofdSignatureProtectedContext(ctx context.Context) bool {
 	return s.ofdProtected
 }
 
-// signatureInfosContext 在可取消Context中执行当前文档验签，取消时不缓存未完成状态
-// 入参: ctx 取消Context
+// signatureInfosContext 在可取消上下文中执行当前文档验签，取消时不缓存未完成状态
+// 入参: ctx 取消上下文
 // 返回: []signatureInfo 签名验证信息, error 验证或取消错误
 func (s *session) signatureInfosContext(ctx context.Context) ([]signatureInfo, error) {
 	if err := ctx.Err(); err != nil {
@@ -9545,8 +10562,8 @@ func (p *pendingSource) ensureLock() chan struct{} {
 	return p.lockCh
 }
 
-// lock 获取渐进导入器独占通道锁，支持Context取消瞬间退出
-// 入参: ctx 取消Context
+// lock 获取渐进导入器独占通道锁，支持上下文取消瞬间退出
+// 入参: ctx 取消上下文
 // 返回: error 取消错误
 func (p *pendingSource) lock(ctx context.Context) error {
 	ch := p.ensureLock()
@@ -9672,15 +10689,15 @@ func (p *pendingSource) endForeground() {
 	p.fgMu.Unlock()
 }
 
-// waitForeground 等待所有前台按需同步请求结束，响应Context取消及任务关闭
-// 入参: ctx 取消Context
+// waitForeground 等待所有前台按需同步请求结束，响应上下文取消及任务关闭
+// 入参: ctx 取消上下文
 // 返回: error 取消错误
 func (p *pendingSource) waitForeground(ctx context.Context) error {
 	return p.waitForegroundWake(ctx, nil)
 }
 
 // waitForegroundWake 等待前台按需同步请求结束，或在所属单飞任务升级为前台高优时立即唤醒返回
-// 入参: ctx 取消Context, flight 所属单飞任务
+// 入参: ctx 取消上下文, flight 所属单飞任务
 // 返回: error 取消错误
 func (p *pendingSource) waitForegroundWake(ctx context.Context, flight *sourcePairFlight) error {
 	for p.foregroundWaiters.Load() > 0 {
@@ -10363,7 +11380,10 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		return nil, err
 	}
 	var importedSigs []ofdgo.ImportedSignature
+	var xlsxSheets []xlsxSheetSummary
+	var inspectCache *ooxInspectCache
 	if isOOXFormat(actualFormat) {
+		inspectCache = &ooxInspectCache{}
 		var sigPwd []byte
 		var sigDec crypto.Decrypter
 		if sourcePwdEncrypted {
@@ -10372,7 +11392,7 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		if sourceOOXEncrypted {
 			sigDec = decrypter
 		}
-		importedSigs = extractOOXImportedSignatures(pending.operation, input, sigPwd, sigDec, importOpts.Strict)
+		importedSigs, xlsxSheets = extractOOXOpenMeta(pending.operation, input, actualFormat, len(nextSession.doc.Pages.Page), nextSession.doc.OutlineInfos(), importOpts.OOXImport, sigPwd, sigDec, importOpts.Strict, inspectCache)
 	}
 	e.clearSource()
 	e.clearImport()
@@ -10397,6 +11417,10 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		e.sourceSignatures = slices.Clone(importedSigs)
 		nextSession.importedSignatures = slices.Clone(importedSigs)
 	}
+	if len(xlsxSheets) > 0 {
+		nextSession.xlsxSheets = slices.Clone(xlsxSheets)
+	}
+	nextSession.ooxInspectCache = inspectCache
 	pending.syncGen = 1
 	pending.navLoaded.Store(!importOpts.LazyNavigation)
 	nextSession.sourceSyncGen.Store(1)
@@ -10513,6 +11537,9 @@ func (e *businessEngine) ensureSourceNavigation() error {
 	if err == nil {
 		if nextDoc, docErr := e.currentSession.Reader.DocStructureContext(syncCtx); docErr == nil && nextDoc != nil {
 			e.currentSession.doc = nextDoc
+			if e.currentSession.sourceFormat == ofdgo.FormatXLSX && len(e.currentSession.xlsxSheets) > 0 {
+				e.currentSession.xlsxSheets = reconcileXLSXSheetSummaries(e.currentSession.xlsxSheets, len(nextDoc.Pages.Page), nextDoc.OutlineInfos())
+			}
 		}
 		e.currentSession.Renderer.RebindReaderIncremental(e.currentSession.Reader)
 		e.currentSession.clearBackendRenderers()
@@ -10573,6 +11600,10 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	next.sourceCertReencrypt = previous.sourceCertReencrypt
 	next.editorEncryptionSet = previous.editorEncryptionSet
 	next.importedSignatures = slices.Clone(previous.importedSignatures)
+	if len(previous.xlsxSheets) > 0 {
+		next.xlsxSheets = reconcileXLSXSheetSummaries(previous.xlsxSheets, len(next.doc.Pages.Page), next.doc.OutlineInfos())
+	}
+	next.ooxInspectCache = previous.ooxInspectCache
 	next.imageURLPrefix = previous.imageURLPrefix
 	next.knownResource = previous.knownResource
 	next.readOnlyResources = previous.readOnlyResources
@@ -10651,7 +11682,7 @@ func (e *businessEngine) finishSource() ([]byte, error) {
 }
 
 // syncCompletedEditorSource 将已完成后台物化的懒加载编辑器全量同步至当前编辑预览会话
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 同步错误
 func (e *businessEngine) syncCompletedEditorSource(ctx context.Context) error {
 	if e.syncCompletedEditorSourceFast(ctx) {
@@ -10661,7 +11692,7 @@ func (e *businessEngine) syncCompletedEditorSource(ctx context.Context) error {
 }
 
 // syncCompletedEditorSourceFast 尝试原地将已完成物化的懒加载编辑器增量同步至当前预览阅读器
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: bool 是否已完成原地同步而无需重建会话
 func (e *businessEngine) syncCompletedEditorSourceFast(ctx context.Context) bool {
 	if e.currentSession == nil || e.currentEditor == nil {
@@ -10718,7 +11749,7 @@ func (e *businessEngine) syncCompletedEditorSourceFast(ctx context.Context) bool
 }
 
 // syncCompletedEditorSourceReplace 当原地同步不可用时以完整编辑器快照替换当前预览会话
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 替换错误
 func (e *businessEngine) syncCompletedEditorSourceReplace(ctx context.Context) error {
 	if e.currentSession == nil || e.currentEditor == nil {
@@ -10846,16 +11877,16 @@ func (e *businessEngine) checkDocument(name string) error {
 	}
 }
 
-// bindSourceOperation 更新取消Context并保留转换阶段，时间片检查不重置进度
+// bindSourceOperation 更新取消上下文并保留转换阶段，时间片检查不重置进度
 // 入参: pending 当前转换任务
-// 返回: func() 退出时释放派生取消Context的清理函数
+// 返回: func() 退出时释放派生取消上下文的清理函数
 func (e *businessEngine) bindSourceOperation(pending *pendingSource) func() {
 	return e.bindSourceContext(pending, e.operationContext())
 }
 
-// bindSourceContext 为渐进外部文档任务绑定指定取消Context与当次进度回调
-// 入参: pending 当前转换任务, baseCtx 本次请求的取消Context
-// 返回: func() 退出时释放派生取消Context的清理函数
+// bindSourceContext 为渐进外部文档任务绑定指定取消上下文与当次进度回调
+// 入参: pending 当前转换任务, baseCtx 本次请求的取消上下文
+// 返回: func() 退出时释放派生取消上下文的清理函数
 func (e *businessEngine) bindSourceContext(pending *pendingSource, baseCtx context.Context) func() {
 	if pending.operation != nil && pending.operation.cancel != nil {
 		pending.operation.cancel()
@@ -10886,9 +11917,9 @@ func (e *businessEngine) bindSourceContext(pending *pendingSource, baseCtx conte
 	}
 }
 
-// prepareSource 为页面读取、定位和后台加载绑定转换Context，不隐式补全文档
+// prepareSource 为页面读取、定位和后台加载绑定转换上下文，不隐式补全文档
 // 入参: name 命令名称, args 命令参数
-// 返回: func() 退出时释放派生取消Context的清理函数, error 转换或取消错误
+// 返回: func() 退出时释放派生取消上下文的清理函数, error 转换或取消错误
 func (e *businessEngine) prepareSource(name string, args []platformValue) (func(), error) {
 	if e.source == nil {
 		return nil, nil
@@ -10986,7 +12017,7 @@ func (e *businessEngine) prepareSourcePage(index int) error {
 }
 
 // prepareSourceText 按页提取渐进文档文字，保留当前阅读快照和有界搜索缓存
-// 入参: ctx 取消Context, index 零基页面索引
+// 入参: ctx 取消上下文, index 零基页面索引
 // 返回: error 转换、提取或取消错误
 func (e *businessEngine) prepareSourceText(ctx context.Context, index int) error {
 	if e.source == nil || e.currentSession.cachedPageText(index) != nil {
@@ -11083,8 +12114,7 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("missing conversion arguments")
 	}
 	settings := args[2]
-	backendName := cmp.Or(optionalString(settings.Get("backend")), "default")
-	backends, err := ofdgo.NewRenderBackends(backendName)
+	defaultBackends, err := ofdgo.NewRenderBackends("default")
 	if err != nil {
 		return nil, err
 	}
@@ -11092,81 +12122,24 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dpi := 150.0
-	if value := settings.Get("dpi"); value.Type() == platformTypeNumber {
-		dpi = value.Float()
-	}
 	convertCtx := e.newOutputContext(args[6])
 	defer convertCtx.cancel()
-	options := ofdgo.ConvertOptions{
+	base := ofdgo.ConvertOptions{
 		Runtime:         e.runtime,
-		OutputFormat:    strings.ToLower(strings.TrimSpace(settings.Get("format").String())),
-		PageRange:       optionalString(settings.Get("pages")),
 		Pool:            e.conversionPool,
 		SkipUnchanged:   true,
-		Backends:        &backends,
+		Backends:        &defaultBackends,
 		Compatibility:   e.compatibility,
-		RendererOptions: []ofdgo.RendererOption{ofdgo.WithDPI(dpi)},
+		RendererOptions: []ofdgo.RendererOption{ofdgo.WithDPI(150.0)},
 		OnProgress: func(progress ofdgo.ConvertProgress) error {
 			return awaitExport(convertCtx, args[4], progress.Stage, progress.Completed, progress.Total)
 		},
 	}
-	if value := settings.Get("compatibility"); !isNilValue(value) {
-		compat, err := e.compatibilityFromJS(value)
-		if err != nil {
-			return nil, err
-		}
-		options.Compatibility = compat
-	}
-	if value := settings.Get("fontMode"); value.Type() == platformTypeNumber {
-		mode := value.Int()
-		if mode < 0 || mode > int(ofdgo.FontExternal) {
-			return nil, fmt.Errorf("invalid font mode")
-		}
-		options.FontMode = ofdgo.FontMode(mode)
-	}
-	if value := settings.Get("compression"); !isNilValue(value) {
-		if err := e.compressionFromJS(value, &options.Compression); err != nil {
-			return nil, err
-		}
-	}
-	if value := settings.Get("documentIndex"); value.Type() == platformTypeNumber {
-		options.DocumentIndex = value.Int()
-	}
-	if value := settings.Get("versionId"); value.Type() == platformTypeString {
-		options.VersionID = value.String()
-	}
-	if value := settings.Get("primaryVersion"); value.Type() == platformTypeBoolean {
-		options.PrimaryVersion = value.Bool()
-	}
-	if value := settings.Get("extractDocument"); value.Type() == platformTypeBoolean {
-		options.ExtractDocument = value.Bool()
-	}
-	if value := settings.Get("strict"); value.Type() == platformTypeBoolean {
-		options.Strict = value.Bool()
-	}
-	if skip, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(settings); skipErr != nil {
-		return nil, skipErr
-	} else if hasSkip {
-		options.SkipHiddenSlides = skip
-	}
-	if ooxImport, hasImport, impErr := ooxImportFromJS(settings); impErr != nil {
-		return nil, impErr
-	} else if hasImport {
-		options.OOXImport = ooxImport
-	}
-	if value := settings.Get("fallbackRasterDPI"); value.Type() == platformTypeNumber {
-		options.FallbackRasterDPI = value.Float()
-	}
-	if ooxExport, hasOOX, err := ooxExportFromJS(settings); err != nil {
+	options, cleanup, err := e.convertOptionsFromJS(base, settings)
+	if err != nil {
 		return nil, err
-	} else if hasOOX {
-		options.OOXExport = ooxExport
-		options.RendererOptions = append(options.RendererOptions, ofdgo.WithOOXExport(ooxExport))
 	}
-	if value := settings.Get("skipUnchanged"); value.Type() == platformTypeBoolean {
-		options.SkipUnchanged = value.Bool()
-	}
+	defer cleanup()
 	if len(e.fontDirs) > 0 {
 		options.RendererOptions = append(options.RendererOptions, ofdgo.WithFontDirs(e.fontDirs...))
 	}
@@ -11177,31 +12150,10 @@ func (e *businessEngine) convertFile(args []platformValue) (any, error) {
 		}))
 	}
 	options.RendererOptions = append(options.RendererOptions, ofdgo.WithFontFS(fontSources...))
-	if value := settings.Get("credentials"); !isNilValue(value) {
-		credentials, err := e.credentialsFromJS(value)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(credentials.Password)
-		options.Credentials = &credentials
-		options.PasswordUTF8 = true
-	}
-	if value := settings.Get("keepPassword"); value.Type() == platformTypeBoolean {
-		options.KeepPassword = value.Bool()
-	}
-	if value := settings.Get("outputPassword"); !isNilValue(value) {
-		outPwd, err := e.passwordBytesFromJS(value)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(outPwd)
-		options.OutputPassword = outPwd
-	}
 	var format ofdgo.OutputFormat
-	for _, item := range ofdgo.OutputFormats() {
-		if item.Value == options.OutputFormat {
-			format = item
-		}
+	if item, ok := lookupOutputFormat(options.OutputFormat); ok {
+		format = item
+		options.OutputFormat = item.Value
 	}
 	reader := &browserReaderAt{read: args[0], checkpoint: args[6], size: int64(args[1].Float())}
 	defer reader.Close()
@@ -11713,6 +12665,9 @@ func (e *businessEngine) documentInfo(args []platformValue) (any, error) {
 		if len(e.currentSession.importedSignatures) > 0 {
 			out["importedSignatures"] = slices.Clone(e.currentSession.importedSignatures)
 		}
+		if len(e.currentSession.xlsxSheets) > 0 && !e.currentSession.editing && e.currentSession.editor == nil {
+			out["xlsxSheets"] = slices.Clone(e.currentSession.xlsxSheets)
+		}
 		return out, nil
 	}
 	if e.currentSession == nil {
@@ -11816,7 +12771,7 @@ func (e *businessEngine) documentImages(args []platformValue) (any, error) {
 }
 
 // exportSignatureImageData 提取签章外观导出图片字节、格式与建议文件名，兼容编辑态与只读态
-// 入参: ctx 取消Context, pageIndex 零基页面索引, objectID 签章画布标识, dpi 渲染分辨率
+// 入参: ctx 取消上下文, pageIndex 零基页面索引, objectID 签章画布标识, dpi 渲染分辨率
 // 返回: []byte 图片字节, string 格式名称, string 建议文件名, error 导出错误
 func (e *businessEngine) exportSignatureImageData(ctx context.Context, pageIndex int, objectID string, dpi float64) ([]byte, string, string, error) {
 	stampPath, err := parseSignatureStampPath(objectID)
@@ -11847,7 +12802,7 @@ func (e *businessEngine) exportSignatureImageData(ctx context.Context, pageIndex
 }
 
 // resolveObjectImageResourceID 按页面及对象标识解析对应图片对象的资源标识，兼容编辑态与只读态
-// 入参: ctx 取消Context, pageIndex 零基页面索引, objectID 画布对象标识
+// 入参: ctx 取消上下文, pageIndex 零基页面索引, objectID 画布对象标识
 // 返回: string 图片资源标识, error 查找或类型错误
 func (e *businessEngine) resolveObjectImageResourceID(ctx context.Context, pageIndex int, objectID string) (string, error) {
 	if pageIndex < 0 {
@@ -12361,7 +13316,7 @@ func (e *businessEngine) validateDocumentInvoice(args []platformValue) (any, err
 }
 
 // validateInvoiceDraft 在独立快照中校验发票修改
-// 入参: ctx 取消Context, request 已核对当前文档状态的操作
+// 入参: ctx 取消上下文, request 已核对当前文档状态的操作
 // 返回: any 草稿发票及诊断, error 演练或读取错误
 func (e *businessEngine) validateInvoiceDraft(ctx context.Context, request invoiceRequest) (any, error) {
 	r, close, err := e.currentInvoiceReader()
@@ -12462,7 +13417,7 @@ func (e *businessEngine) changeDocumentInvoice(args []platformValue) (any, error
 }
 
 // prepareInvoiceLayout 在发票创建事务内导入票面字体，不修改调用方布局
-// 入参: ctx 取消Context, editor 事务编辑器, request 发票请求
+// 入参: ctx 取消上下文, editor 事务编辑器, request 发票请求
 // 返回: error 字体处理错误
 func (e *businessEngine) prepareInvoiceLayout(ctx context.Context, editor *ofdgo.Editor, request *invoiceRequest) error {
 	if request.Options.Layout == nil || len(request.FontData) == 0 {
@@ -12483,7 +13438,7 @@ func (e *businessEngine) prepareInvoiceLayout(ctx context.Context, editor *ofdgo
 }
 
 // applyInvoiceRequest 校验来源摘要并执行发票操作
-// 入参: ctx 取消Context, editor 事务编辑器, request 操作参数
+// 入参: ctx 取消上下文, editor 事务编辑器, request 操作参数
 // 返回: ofdgo.InvoiceUpdateResult 提交结果, error 校验或写入错误
 func (e *businessEngine) applyInvoiceRequest(ctx context.Context, editor *ofdgo.Editor, request invoiceRequest) (ofdgo.InvoiceUpdateResult, error) {
 	var result ofdgo.InvoiceUpdateResult
@@ -12573,7 +13528,7 @@ func (e *businessEngine) applyInvoiceRequest(ctx context.Context, editor *ofdgo.
 }
 
 // applyInvoiceBatch 合并发票修改并同步票面
-// 入参: ctx 取消Context, editor 事务编辑器, request 批次及原始来源
+// 入参: ctx 取消上下文, editor 事务编辑器, request 批次及原始来源
 // 返回: ofdgo.InvoiceUpdateResult 提交结果, error 冲突或写入错误
 func (e *businessEngine) applyInvoiceBatch(ctx context.Context, editor *ofdgo.Editor, request invoiceRequest) (ofdgo.InvoiceUpdateResult, error) {
 	var result ofdgo.InvoiceUpdateResult
@@ -12856,7 +13811,7 @@ func (e *businessEngine) previewHooks() renderPreviewHooks {
 }
 
 // ensureEditorPreviewPage 在懒加载编辑态按需将指定页面物化并增量同步至当前主预览阅读器，严禁操作派生工作会话
-// 入参: ctx 取消Context, index 零基页面索引
+// 入参: ctx 取消上下文, index 零基页面索引
 // 返回: error 同步或取消错误
 func (e *businessEngine) ensureEditorPreviewPage(ctx context.Context, index int) error {
 	if e.currentEditor == nil || e.currentSession == nil || e.currentSession.Reader == nil || e.currentSession.source != nil {
@@ -13164,7 +14119,7 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 	return successPageResult(result), nil
 }
 
-// pageTextResult 按页并发只读提取页面文字与注解预览几何，支持Context取消
+// pageTextResult 按页并发只读提取页面文字与注解预览几何，支持上下文取消
 // 入参: args 页面索引
 // 返回: any 页面文字与注解载荷, error 提取或取消错误
 func (e *businessEngine) pageTextResult(args []platformValue) (any, error) {
@@ -13585,7 +14540,7 @@ func (e *businessEngine) resolvedPageID(id string) string {
 	return id
 }
 
-// pagesText 在单次Context中提取闭区间页面原文，支持并发提取、按页数组返回与取消
+// pagesText 在单次上下文中提取闭区间页面原文，支持并发提取、按页数组返回与取消
 // 入参: args 起始页、结束页、可选按页返回开关或选项对象及可选取消检查回调
 // 返回: any 合并后的页面原文或按页原文数组, error 提取或取消错误
 func (e *businessEngine) pagesText(args []platformValue) (any, error) {
@@ -13896,7 +14851,7 @@ func (s *zipPageTextSplitter) finish() error {
 }
 
 // extractPagesTextParallel 通过单次派生独立只读渲染器复用底层跨页sharedStreamTemplateCache与单缓冲流式拆分，消除每页64KiB缓冲与模板重复提取
-// 入参: ctx 取消Context, start 区间起始页码, pages 未缓存页码列表, texts 目标结果切片
+// 入参: ctx 取消上下文, start 区间起始页码, pages 未缓存页码列表, texts 目标结果切片
 // 返回: error 提取或取消错误
 func (e *businessEngine) extractPagesTextParallel(ctx context.Context, start int, pages []int, texts []string) error {
 	if err := ctx.Err(); err != nil {
@@ -14388,6 +15343,11 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		}
 		opts.ooxExport = ooxExport
 		opts.hasOOXExport = hasOOX
+		htmlOpts, _, htmlErr := htmlOptionsFromJS(optionsArg)
+		if htmlErr != nil {
+			return nil, 0, -1, exportOptions{}, nil, htmlErr
+		}
+		opts.htmlOpts = htmlOpts
 		skipHidden, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(optionsArg)
 		if skipErr != nil {
 			return nil, 0, -1, exportOptions{}, nil, skipErr
@@ -14519,6 +15479,8 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 		sourceCertReencrypt:    current.sourceCertReencrypt,
 		editorEncryptionSet:    current.editorEncryptionSet,
 		importedSignatures:     slices.Clone(current.importedSignatures),
+		xlsxSheets:             slices.Clone(current.xlsxSheets),
+		ooxInspectCache:        current.ooxInspectCache,
 		fontFS:                 current.fontFS,
 		sourceFontFS:           current.sourceFontFS,
 		doc:                    current.doc,
@@ -14953,7 +15915,7 @@ func (e *businessEngine) selectDocument(args []platformValue) (any, error) {
 }
 
 // activeReader 获取与当前视图文档及版本对齐的只读快照，保留未保存修改
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *ofdgo.Reader 当前视图读取器, error 快照或定位错误
 func (e *businessEngine) activeReader(ctx context.Context) (*ofdgo.Reader, error) {
 	if e.currentSession == nil {
@@ -15425,14 +16387,7 @@ func (e *businessEngine) verifyOOXImportedSignatures(ctx context.Context, source
 		X509:             x509Opts,
 		VerifyRevocation: buildOOXRevocationVerifier(crlsRaw, ocspRaw, extraCerts, verifyTime, maxAge, requireRevocation, markChecked),
 	}
-	openOpts := []ooxgo.ReaderOption{}
-	if len(e.sourcePassword) > 0 {
-		openOpts = append(openOpts, ooxgo.WithPassword(e.sourcePassword))
-	}
-	if e.sourceDecrypter != nil {
-		openOpts = append(openOpts, ooxgo.WithDecryptionKey(e.sourceDecrypter))
-	}
-	ooxReader, err := ooxgo.OpenContext(ctx, sourceInput, sourceInput.Size(), openOpts...)
+	ooxReader, err := ooxgo.OpenContext(ctx, sourceInput, sourceInput.Size(), buildWebUIOOXOpenOptions(e.sourcePassword, e.sourceDecrypter, false, nil)...)
 	if err != nil {
 		return nil, err
 	}
@@ -15460,7 +16415,7 @@ func (e *businessEngine) verifyOOXImportedSignatures(ctx context.Context, source
 	return out, nil
 }
 
-// inspectOfficeSource 只读检查当前未编辑外部Office源文档的变体、敏感度标签、签名与原生结构，零副作用不重建会话
+// inspectOfficeSource 只读检查当前未编辑外部Office源文档的变体、敏感度标签、签名与原生结构，优先复用会话检视缓存避免重复开销
 // 入参: args 可选查询参数对象（工作表/区域/上限或幻灯片序号）
 // 返回: any 结构化只读检查摘要, error 会话或参数错误
 func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) {
@@ -15487,103 +16442,18 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 		req = args[0]
 	}
 	ctx := e.operationContext()
-	openOpts := []ooxgo.ReaderOption{ooxgo.WithRevisionMode("all"), ooxgo.WithShowComments(true)}
-	if len(e.sourcePassword) > 0 {
-		openOpts = append(openOpts, ooxgo.WithPassword(e.sourcePassword))
-	}
-	if e.sourceDecrypter != nil {
-		openOpts = append(openOpts, ooxgo.WithDecryptionKey(e.sourceDecrypter))
-	}
-	ooxReader, err := ooxgo.OpenContext(ctx, sourceInput, sourceInput.Size(), openOpts...)
-	if err != nil {
-		return nil, err
-	}
-	defer ooxReader.Close()
-	result := map[string]any{
-		"format":         ooxReader.Format(),
-		"variant":        ooxReader.Variant(),
-		"isTemplate":     ooxReader.IsTemplate(),
-		"isMacroEnabled": ooxReader.IsMacroEnabled(),
-		"hasMacros":      ooxReader.HasMacros(),
-		"isStrictOOXML":  ooxReader.IsStrictOOXML(),
-		"encrypted":      ooxReader.Encrypted(),
-	}
-	if labels, labelErr := ooxReader.SensitivityLabels(); labelErr == nil && len(labels) > 0 {
-		result["sensitivityLabels"] = labels
-	}
-	if len(e.currentSession.importedSignatures) > 0 {
-		result["importedSignatures"] = slices.Clone(e.currentSession.importedSignatures)
-	} else if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && ov.HasSignatures {
-		if dsList, dsErr := ooxReader.DigitalSignatures(); dsErr == nil && len(dsList) > 0 {
-			mapped := make([]ofdgo.ImportedSignature, 0, len(dsList))
-			for _, ds := range dsList {
-				mapped = append(mapped, mapOOXDigitalSignature(ds, false))
-			}
-			result["importedSignatures"] = mapped
+	cache := e.currentSession.ooxInspectCache
+	openReader := func() (*ooxgo.Reader, error) {
+		var xlsxImp *ofdgo.OOXImportOptions
+		if sourceFormat == ofdgo.FormatXLSX {
+			imp := e.currentSession.sourceOOXImport
+			xlsxImp = &imp
 		}
+		openOpts := buildWebUIOOXOpenOptions(e.sourcePassword, e.sourceDecrypter, false, xlsxImp, ooxgo.WithRevisionMode("all"), ooxgo.WithShowComments(true))
+		return ooxgo.OpenContext(ctx, sourceInput, sourceInput.Size(), openOpts...)
 	}
-	switch ooxReader.Format() {
-	case ooxgo.FormatXLSX:
-		wb, wbErr := ooxReader.WorkbookContext(ctx)
-		if wbErr != nil {
-			return nil, wbErr
-		}
-		sheets := make([]map[string]any, 0, len(wb.Sheets))
-		for idx, sh := range wb.Sheets {
-			if sh == nil {
-				continue
-			}
-			dim := ""
-			nonEmpty := 0
-			formulaCount := 0
-			minR, minC, maxR, maxC := -1, -1, -1, -1
-			for rIdx, rowMap := range sh.Rows {
-				for cIdx, cell := range rowMap {
-					if cell.Type == ooxgo.CellEmpty && cell.Raw == "" && cell.Text == "" && cell.Formula == "" {
-						continue
-					}
-					nonEmpty++
-					if cell.Formula != "" {
-						formulaCount++
-					}
-					if minR < 0 || rIdx < minR {
-						minR = rIdx
-					}
-					if minC < 0 || cIdx < minC {
-						minC = cIdx
-					}
-					if rIdx > maxR {
-						maxR = rIdx
-					}
-					if cIdx > maxC {
-						maxC = cIdx
-					}
-				}
-			}
-			if minR >= 0 && minC >= 0 {
-				startRef, _ := ooxgo.CoordinatesToCellName(minR, minC)
-				endRef, _ := ooxgo.CoordinatesToCellName(maxR, maxC)
-				if startRef != "" && endRef != "" {
-					dim = startRef + ":" + endRef
-				}
-			}
-			sheets = append(sheets, map[string]any{
-				"index":         idx,
-				"name":          sh.Name,
-				"hidden":        sh.Hidden,
-				"veryHidden":    sh.VeryHidden,
-				"maxRow":        sh.MaxRow,
-				"maxCol":        sh.MaxCol,
-				"dimension":     dim,
-				"nonEmptyCells": nonEmpty,
-				"formulaCount":  formulaCount,
-				"commentCount":  len(sh.Comments),
-				"tableCount":    len(sh.Tables),
-				"chartCount":    len(sh.Charts),
-			})
-		}
-		result["sheetCount"] = len(sheets)
-		result["sheets"] = sheets
+	switch sourceFormat {
+	case ofdgo.FormatXLSX:
 		sheetName := strings.TrimSpace(optionalString(req.Get("sheet")))
 		rangeExpr := strings.TrimSpace(optionalString(req.Get("range")))
 		includeCells := optionalBool(req.Get("includeCells"))
@@ -15600,7 +16470,47 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 			}
 			maxCells = n
 		}
-		if sheetName != "" || hasSheetIndex || rangeExpr != "" || includeCells {
+		needCells := sheetName != "" || hasSheetIndex || rangeExpr != "" || includeCells
+		baseInfo, cachedSheets, wb := cache.loadXLSX()
+		if baseInfo == nil || cachedSheets == nil || (needCells && wb == nil) {
+			ooxReader, err := openReader()
+			if err != nil {
+				return nil, err
+			}
+			defer ooxReader.Close()
+			if baseInfo == nil {
+				baseInfo = buildOOXBaseInspectInfo(ctx, ooxReader, e.currentSession.importedSignatures)
+			}
+			parsedWB, wbErr := ooxReader.WorkbookContext(ctx)
+			if wbErr != nil {
+				return nil, wbErr
+			}
+			wb = parsedWB
+			summaries := e.currentSession.xlsxSheets
+			if len(summaries) == 0 {
+				sheetRanges, _ := ooxReader.SheetPageRanges(ctx)
+				var ooxOutlines []ooxgo.OutlineItem
+				if len(sheetRanges) == 0 {
+					ooxOutlines, _ = ooxReader.Outlines(ctx)
+				}
+				totalPages := 0
+				if e.currentSession.doc != nil {
+					totalPages = len(e.currentSession.doc.Pages.Page)
+				}
+				summaries = buildXLSXSheetSummaries(sheetRanges, wb, totalPages, nil, ooxOutlines, e.currentSession.sourceOOXImport.SheetFilter)
+			}
+			cachedSheets = buildXLSXInspectSheets(wb, summaries)
+			var cachedWB *ooxgo.Workbook
+			if sourceInput.Size() <= ooxInspectCacheMaxWorkbookBytes {
+				cachedWB = wb
+			}
+			cache.storeXLSX(baseInfo, cachedSheets, cachedWB)
+		}
+		result := maps.Clone(baseInfo)
+		sheets := mergeXLSXSheetPagesIntoInspect(cachedSheets, e.currentSession.xlsxSheets)
+		result["sheetCount"] = len(sheets)
+		result["sheets"] = sheets
+		if needCells && wb != nil {
 			var target *ooxgo.Sheet
 			if sheetName != "" {
 				target = wb.SheetByName(sheetName)
@@ -15679,105 +16589,186 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 				result["truncated"] = truncated
 			}
 		}
-	case ooxgo.FormatDOCX:
-		wdoc, docErr := ooxReader.WordContext(ctx)
-		if docErr != nil {
-			return nil, docErr
-		}
-		revisions := make([]map[string]any, 0)
-		revTruncated := false
-		const maxRevisions = 500
-		for _, sec := range wdoc.Sections {
-			if sec == nil {
-				continue
+		return result, nil
+	case ofdgo.FormatDOCX:
+		baseInfo, docxData := cache.loadDOCX()
+		if baseInfo == nil || docxData == nil {
+			ooxReader, err := openReader()
+			if err != nil {
+				return nil, err
 			}
-			if sec.Revision != nil && len(revisions) < maxRevisions {
-				revisions = append(revisions, map[string]any{
-					"id":       sec.Revision.ID,
-					"type":     sec.Revision.Type,
-					"author":   sec.Revision.Author,
-					"date":     sec.Revision.Date,
-					"location": "section",
-				})
+			defer ooxReader.Close()
+			baseInfo = buildOOXBaseInspectInfo(ctx, ooxReader, e.currentSession.importedSignatures)
+			wdoc, docErr := ooxReader.WordContext(ctx)
+			if docErr != nil {
+				return nil, docErr
 			}
-			collectWordBlockRevisions(sec.Blocks, "body", maxRevisions, &revisions, &revTruncated)
-			for _, hf := range []*ooxgo.WordHeaderFooter{sec.Header, sec.FirstHeader, sec.EvenHeader} {
-				if hf != nil {
-					collectWordBlockRevisions(hf.Blocks, "header", maxRevisions, &revisions, &revTruncated)
+			revisions := make([]map[string]any, 0)
+			revTruncated := false
+			const maxRevisions = 500
+			for _, sec := range wdoc.Sections {
+				if sec == nil {
+					continue
+				}
+				if sec.Revision != nil && len(revisions) < maxRevisions {
+					revisions = append(revisions, map[string]any{
+						"id":       sec.Revision.ID,
+						"type":     sec.Revision.Type,
+						"author":   sec.Revision.Author,
+						"date":     sec.Revision.Date,
+						"location": "section",
+					})
+				}
+				collectWordBlockRevisions(sec.Blocks, "body", maxRevisions, &revisions, &revTruncated)
+				for _, hf := range []*ooxgo.WordHeaderFooter{sec.Header, sec.FirstHeader, sec.EvenHeader} {
+					if hf != nil {
+						collectWordBlockRevisions(hf.Blocks, "header", maxRevisions, &revisions, &revTruncated)
+					}
+				}
+				for _, hf := range []*ooxgo.WordHeaderFooter{sec.Footer, sec.FirstFooter, sec.EvenFooter} {
+					if hf != nil {
+						collectWordBlockRevisions(hf.Blocks, "footer", maxRevisions, &revisions, &revTruncated)
+					}
 				}
 			}
-			for _, hf := range []*ooxgo.WordHeaderFooter{sec.Footer, sec.FirstFooter, sec.EvenFooter} {
-				if hf != nil {
-					collectWordBlockRevisions(hf.Blocks, "footer", maxRevisions, &revisions, &revTruncated)
+			for _, fn := range wdoc.Footnotes {
+				collectWordBlockRevisions(fn.Blocks, "footnote", maxRevisions, &revisions, &revTruncated)
+			}
+			for _, en := range wdoc.Endnotes {
+				collectWordBlockRevisions(en.Blocks, "endnote", maxRevisions, &revisions, &revTruncated)
+			}
+			comments := buildWordCommentsTree(wdoc.Comments)
+			docxData = map[string]any{
+				"trackRevisions": wdoc.TrackRevisions,
+				"revisionCount":  len(revisions),
+				"revisions":      revisions,
+				"commentCount":   len(wdoc.Comments),
+				"comments":       comments,
+			}
+			if revTruncated {
+				docxData["revisionsTruncated"] = true
+			}
+			cache.storeDOCX(baseInfo, docxData)
+		}
+		result := maps.Clone(baseInfo)
+		maps.Copy(result, docxData)
+		return result, nil
+	case ofdgo.FormatPPTX:
+		baseInfo, pptxData, allSlides := cache.loadPPTX()
+		if baseInfo == nil || pptxData == nil {
+			ooxReader, err := openReader()
+			if err != nil {
+				return nil, err
+			}
+			defer ooxReader.Close()
+			baseInfo = buildOOXBaseInspectInfo(ctx, ooxReader, e.currentSession.importedSignatures)
+			pres, presErr := ooxReader.PresentationContext(ctx)
+			if presErr != nil {
+				return nil, presErr
+			}
+			hiddenSlides := make([]int, 0)
+			allSlides = make([]map[string]any, 0, len(pres.Slides))
+			animationCount := 0
+			for idx, sl := range pres.Slides {
+				num := idx + 1
+				if sl != nil && sl.Hidden {
+					hiddenSlides = append(hiddenSlides, num)
+				}
+				entry := map[string]any{
+					"slide":  num,
+					"hidden": sl != nil && sl.Hidden,
+				}
+				if sl != nil {
+					if sl.Name != "" {
+						entry["name"] = sl.Name
+					}
+					if sl.LayoutName != "" {
+						entry["layoutName"] = sl.LayoutName
+					}
+					if notes := pptxSlideNotesText(sl); notes != "" {
+						entry["notes"] = notes
+					}
+					if len(sl.Comments) > 0 {
+						cList := make([]map[string]any, 0, len(sl.Comments))
+						for _, c := range sl.Comments {
+							cList = append(cList, mapSlideComment(c))
+						}
+						entry["comments"] = cList
+					}
+					if tr := mapPPTXTransition(sl.Transition); tr != nil {
+						entry["transition"] = tr
+					}
+					if anims, animCount := mapPPTXAnimations(sl); anims != nil {
+						entry["animations"] = anims
+						animationCount += animCount
+					}
+					if media := collectPPTXSlideMedia(sl); len(media) > 0 {
+						entry["media"] = media
+					}
+				}
+				allSlides = append(allSlides, entry)
+			}
+			sections := make([]map[string]any, 0, len(pres.Sections))
+			for _, sec := range pres.Sections {
+				sections = append(sections, mapPPTXSlideGroup(sec.ID, sec.Name, sec.SlideIndices, len(pres.Slides)))
+			}
+			customShows := make([]map[string]any, 0, len(pres.CustomShows))
+			for _, cs := range pres.CustomShows {
+				customShows = append(customShows, mapPPTXSlideGroup(cs.ID, cs.Name, cs.SlideIndices, len(pres.Slides)))
+			}
+			pptxData = map[string]any{
+				"slideCount":     len(pres.Slides),
+				"hiddenSlides":   hiddenSlides,
+				"slideWidth":     pres.Width,
+				"slideHeight":    pres.Height,
+				"sections":       sections,
+				"customShows":    customShows,
+				"hasAnimations":  animationCount > 0,
+				"animationCount": animationCount,
+			}
+			if pres.SlideSizeType != "" {
+				pptxData["slideSizeType"] = pres.SlideSizeType
+			}
+			if pres.ShowSpecialPlsOnTitleSlide != nil {
+				pptxData["showSpecialPlsOnTitleSlide"] = *pres.ShowSpecialPlsOnTitleSlide
+			}
+			if pres.RTL {
+				pptxData["rtl"] = true
+			}
+			if pres.PresProps != nil {
+				if pres.PresProps.PrintColorMode != "" {
+					pptxData["printColorMode"] = pres.PresProps.PrintColorMode
+				}
+				if pres.PresProps.FrameSlides != nil {
+					pptxData["frameSlides"] = *pres.PresProps.FrameSlides
 				}
 			}
+			cache.storePPTX(baseInfo, pptxData, allSlides)
 		}
-		for _, fn := range wdoc.Footnotes {
-			collectWordBlockRevisions(fn.Blocks, "footnote", maxRevisions, &revisions, &revTruncated)
-		}
-		for _, en := range wdoc.Endnotes {
-			collectWordBlockRevisions(en.Blocks, "endnote", maxRevisions, &revisions, &revTruncated)
-		}
-		comments := buildWordCommentsTree(wdoc.Comments)
-		result["trackRevisions"] = wdoc.TrackRevisions
-		result["revisionCount"] = len(revisions)
-		result["revisions"] = revisions
-		if revTruncated {
-			result["revisionsTruncated"] = true
-		}
-		result["commentCount"] = len(wdoc.Comments)
-		result["comments"] = comments
-	case ooxgo.FormatPPTX:
-		pres, presErr := ooxReader.PresentationContext(ctx)
-		if presErr != nil {
-			return nil, presErr
-		}
+		slideCount := len(allSlides)
 		filterSlide := 0
 		if v := req.Get("slide"); !isNilValue(v) && v.Type() == platformTypeNumber {
 			filterSlide = v.Int()
-			if filterSlide < 1 || filterSlide > len(pres.Slides) {
-				return nil, fmt.Errorf("slide %d out of range (1-%d)", filterSlide, len(pres.Slides))
+			if filterSlide < 1 || filterSlide > slideCount {
+				return nil, fmt.Errorf("slide %d out of range (1-%d)", filterSlide, slideCount)
 			}
 		}
-		hiddenSlides := make([]int, 0)
-		slides := make([]map[string]any, 0, len(pres.Slides))
-		for idx, sl := range pres.Slides {
-			num := idx + 1
-			if sl != nil && sl.Hidden {
-				hiddenSlides = append(hiddenSlides, num)
-			}
-			if filterSlide > 0 && num != filterSlide {
-				continue
-			}
-			entry := map[string]any{
-				"slide":  num,
-				"hidden": sl != nil && sl.Hidden,
-			}
-			if sl != nil {
-				if sl.Name != "" {
-					entry["name"] = sl.Name
-				}
-				if sl.LayoutName != "" {
-					entry["layoutName"] = sl.LayoutName
-				}
-				if notes := pptxSlideNotesText(sl); notes != "" {
-					entry["notes"] = notes
-				}
-				if len(sl.Comments) > 0 {
-					cList := make([]map[string]any, 0, len(sl.Comments))
-					for _, c := range sl.Comments {
-						cList = append(cList, mapSlideComment(c))
-					}
-					entry["comments"] = cList
-				}
-			}
-			slides = append(slides, entry)
+		result := maps.Clone(baseInfo)
+		maps.Copy(result, pptxData)
+		if filterSlide > 0 {
+			result["slides"] = []map[string]any{maps.Clone(allSlides[filterSlide-1])}
+		} else {
+			result["slides"] = cloneInspectSlice(allSlides)
 		}
-		result["slideCount"] = len(pres.Slides)
-		result["hiddenSlides"] = hiddenSlides
-		result["slides"] = slides
+		return result, nil
+	default:
+		ooxReader, err := openReader()
+		if err != nil {
+			return nil, err
+		}
+		defer ooxReader.Close()
+		return buildOOXBaseInspectInfo(ctx, ooxReader, e.currentSession.importedSignatures), nil
 	}
-	return result, nil
 }
 
 // verifySignatures 按本机信任锚、策略范围和离线证据重新验签，自定义严格策略不覆写常规会话缓存
@@ -16282,6 +17273,7 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
 	opts.OOXImport = cloneWebUIOOXImportOptions(base.OOXImport)
 	opts.OOXExport = cloneWebUIOOXExportOptions(base.OOXExport)
+	opts.HTML = cloneWebUIHTMLOptions(base.HTML)
 	if len(base.OutputPassword) > 0 {
 		outputPassword = slices.Clone(base.OutputPassword)
 		opts.OutputPassword = outputPassword
@@ -16365,6 +17357,9 @@ func (e *businessEngine) convertOptionsFromJS(base ofdgo.ConvertOptions, setting
 			opts.OOXExport.PreserveVectors = &v
 		}
 		opts.RendererOptions = append(opts.RendererOptions, ofdgo.WithOOXExport(opts.OOXExport))
+	}
+	if _, err := applyHTMLOptionsFromJS(&opts.HTML, settings); err != nil {
+		return opts, cleanup, err
 	}
 	if v := settings.Get("credentials"); !isNilValue(v) {
 		credentials, err := e.credentialsFromJS(v)
@@ -16466,15 +17461,6 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 			fn()
 		}
 	}()
-	findFormat := func(value string) (ofdgo.OutputFormat, error) {
-		value = strings.ToLower(strings.TrimSpace(value))
-		for _, f := range ofdgo.OutputFormats() {
-			if f.Value == value {
-				return f, nil
-			}
-		}
-		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported conversion format %q", value)
-	}
 	for i := range count {
 		entry := itemsArg.Index(i)
 		if isNilValue(entry) || entry.Type() != platformTypeObject {
@@ -16505,10 +17491,11 @@ func (e *businessEngine) convertBatch(args []platformValue) (any, error) {
 		if pagesVal := entry.Get("pages"); pagesVal.Type() == platformTypeString {
 			itemOpts.PageRange = strings.TrimSpace(pagesVal.String())
 		}
-		fmtInfo, err := findFormat(itemOpts.OutputFormat)
-		if err != nil {
-			return nil, err
+		fmtInfo, ok := lookupOutputFormat(itemOpts.OutputFormat)
+		if !ok {
+			return nil, fmt.Errorf("unsupported conversion format %q", itemOpts.OutputFormat)
 		}
+		itemOpts.OutputFormat = fmtInfo.Value
 		out := &batchItemOutput{format: fmtInfo}
 		outputs[i] = out
 		reencryptCert, certDER, planErr := planOOXCertReencrypt(ctx, input, itemOpts, fmtInfo)
@@ -17158,7 +18145,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		if sourceFormat != ofdgo.FormatPPTX && ((saveOpts.hasSkipHiddenSlides && saveOpts.skipHiddenSlides) || (saveOpts.hasOOXImport && saveOpts.ooxImport.IncludeNotesSlides)) {
 			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
 		}
-		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || len(saveOpts.ooxImport.SheetFilter) > 0) {
+		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || len(saveOpts.ooxImport.SheetFilter) > 0) {
 			return nil, fmt.Errorf("XLSX import options require an unedited XLSX source")
 		}
 		importChanged := e.currentSession.ooxImportOptionsChanged(saveOpts)
@@ -17458,9 +18445,9 @@ func (e *businessEngine) compressionFromJS(value platformValue, options *ofdgo.C
 	return options.Validate()
 }
 
-// newOutputContext 创建单次串行操作的取消Context，并复用或使用零分配取消检查器
+// newOutputContext 创建单次串行操作的取消上下文，并复用或使用零分配取消检查器
 // 入参: checkpoint 浏览器取消检查回调或共享取消标记
-// 返回: *outputContext 操作Context
+// 返回: *outputContext 操作上下文
 func (e *businessEngine) newOutputContext(checkpoint platformValue) *outputContext {
 	ctx, baseCancel := context.WithCancel(e.operationContext())
 	checkFn, release := newPlatformCheckpoint(checkpoint)
@@ -17478,7 +18465,7 @@ func (e *businessEngine) newOutputContext(checkpoint platformValue) *outputConte
 
 // newEditorOperationContext 在底层取消检查时保持最近的进度，避免版本处理期间界面无响应
 // 入参: callback 浏览器进度及取消回调
-// 返回: *outputContext 操作Context, func(string, int, int) error 阶段进度回调
+// 返回: *outputContext 操作上下文, func(string, int, int) error 阶段进度回调
 func (e *businessEngine) newEditorOperationContext(callback platformValue) (*outputContext, func(string, int, int) error) {
 	ctx, cancel := context.WithCancel(e.operationContext())
 	stage, completed, total := "ids", 0, 0
@@ -17714,8 +18701,8 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 	}
 }
 
-// operationContext 返回当前操作Context
-// 返回: context.Context 操作Context
+// operationContext 返回当前操作上下文
+// 返回: context.Context 操作上下文
 func (e *businessEngine) operationContext() context.Context {
 	if e.ctx != nil {
 		return e.ctx

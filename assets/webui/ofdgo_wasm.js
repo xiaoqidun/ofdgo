@@ -313,7 +313,7 @@ function collectCallSecrets(name, args) {
 
 function isSaveExportOptions(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof Blob) return false;
-	for (const key of ["mode", "compression", "keepPassword", "outputPassword", "ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI", "ooxLayout", "ooxEmbedFonts", "ooxPreserveVectors", "transparentBackground", "jpegQuality", "minQuality", "maxSide", "maxBytes", "allowJpegFallback", "svgPathMerge"]) {
+	for (const key of ["mode", "compression", "keepPassword", "outputPassword", "html", "htmlMode", "htmlLang", "htmlIncludeOutline", "htmlIncludeNotes", "htmlInteractiveAnimations", "htmlEmbed", "ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI", "ooxLayout", "ooxEmbedFonts", "ooxPreserveVectors", "transparentBackground", "jpegQuality", "minQuality", "maxSide", "maxBytes", "allowJpegFallback", "svgPathMerge"]) {
 		if (value[key] !== undefined) return true;
 	}
 	return false;

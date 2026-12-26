@@ -317,6 +317,8 @@
 						<div class="form-row"><label for="convertCompression">压缩</label><select id="convertCompression"><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select></div>
 						<div id="convertFontRow" class="form-row" hidden><label for="convertFontMode">字体</label><select id="convertFontMode"><option value="0">保持</option><option value="1">内嵌</option><option value="2">外部</option></select></div>
 						<div id="convertOOXLayoutRow" class="form-row" hidden><label for="convertOOXLayout">版式</label><select id="convertOOXLayout"><option value="auto" selected>自动</option><option value="flow">流式</option><option value="exact">保真</option></select></div>
+						<div id="convertHTMLModeRow" class="form-row" hidden><label for="convertHTMLMode">版式</label><select id="convertHTMLMode"><option value="auto" selected>自动</option><option value="fixed">保真</option><option value="flow">流式</option><option value="slides">演示</option></select></div>
+						<div id="convertHTMLOutlineRow" class="form-row" hidden><label for="convertHTMLOutline">目录</label><select id="convertHTMLOutline"><option value="auto" selected>自动</option><option value="true">显示</option><option value="false">隐藏</option></select></div>
 						<div id="convertDPIRow" class="form-row" hidden><label for="convertDPI">精度</label><div class="form-select"><select id="convertDPI"><option value="96">96 DPI</option><option value="150">150 DPI</option><option value="300" selected>300 DPI</option><option value="600">600 DPI</option></select><span id="convertDPIValue">300</span></div></div>
 						<div class="form-row"><label for="convertDestination">输出</label><select id="convertDestination"><option value="directory">目录</option><option value="archive">打包</option></select></div>
 					</div>
@@ -1299,6 +1301,23 @@
 						<option value="exact">保真</option>
 					</select>
 				</div>
+				<div id="exportHTMLModeRow" class="form-row" hidden>
+					<label for="exportHTMLMode">版式</label>
+					<select id="exportHTMLMode">
+						<option value="auto" selected>自动</option>
+						<option value="fixed">保真</option>
+						<option value="flow">流式</option>
+						<option value="slides">演示</option>
+					</select>
+				</div>
+				<div id="exportHTMLOutlineRow" class="form-row" hidden>
+					<label for="exportHTMLOutline">目录</label>
+					<select id="exportHTMLOutline">
+						<option value="auto" selected>自动</option>
+						<option value="true">显示</option>
+						<option value="false">隐藏</option>
+					</select>
+				</div>
 				<div id="exportOOXOptionsRow" class="form-row" hidden>
 					<span>选项</span>
 					<div class="form-options">
@@ -1418,20 +1437,23 @@
 				</div>
 			</aside>
 
-			<section class="viewer-panel" tabindex="0">
-				<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS 文件</div>
-				<div id="progressPanel" class="progress-panel" hidden>
-					<div class="progress-spinner"></div>
-					<div id="progressLabel" class="progress-label">加载中</div>
-					<button id="cancelExportButton" class="small-button" type="button" hidden>取消</button>
-					<div class="progress-track">
-						<div id="progressBar" class="progress-bar"></div>
+			<div class="viewer-stage">
+				<section class="viewer-panel" tabindex="0">
+					<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS 文件</div>
+					<div id="progressPanel" class="progress-panel" hidden>
+						<div class="progress-spinner"></div>
+						<div id="progressLabel" class="progress-label">加载中</div>
+						<button id="cancelExportButton" class="small-button" type="button" hidden>取消</button>
+						<div class="progress-track">
+							<div id="progressBar" class="progress-bar"></div>
+						</div>
 					</div>
-				</div>
-				<div id="pageFrame" class="page-frame" hidden>
-					<div id="svgHost" class="svg-host"></div>
-				</div>
-			</section>
+					<div id="pageFrame" class="page-frame" hidden>
+						<div id="svgHost" class="svg-host"></div>
+					</div>
+				</section>
+				<div id="xlsxSheetBar" class="xlsx-sheet-bar" hidden></div>
+			</div>
 
 			<aside class="meta-panel">
 				<div id="metaTabs" class="navigation-tabs meta-tabs" hidden>

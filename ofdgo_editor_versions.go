@@ -669,7 +669,8 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	target := versions[deletedIndex]
 	targetLoc := r.resolvePackagePath(target.Location)
 	targetDocRoot := r.resolvePackagePath(target.DocRoot)
-	targetView := *r
+	targetView := r.detachedCopy()
+	defer targetView.releaseZipScratch()
 	targetView.versionInfo = &target
 	targetView.documentRoot = target.DocRoot
 	targetView.doc = nil
@@ -682,6 +683,11 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 		scope *versionSignatureScope
 	}
 	otherScopes := make([]versionScopeEntry, 0, len(versions)-1)
+	defer func() {
+		for _, item := range otherScopes {
+			item.view.releaseZipScratch()
+		}
+	}()
 	otherVersionHasList := false
 	for i := range versions {
 		if i == deletedIndex {
@@ -694,15 +700,16 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 				break
 			}
 		}
-		view := *r
+		view := r.detachedCopy()
 		view.versionInfo = &ver
 		view.documentRoot = ver.DocRoot
 		view.doc = nil
 		scope, scopeErr := view.buildVersionSignatureScope(ctx, listPath, list)
 		if scopeErr != nil {
+			view.releaseZipScratch()
 			return nil, scopeErr
 		}
-		otherScopes = append(otherScopes, versionScopeEntry{view: &view, scope: scope})
+		otherScopes = append(otherScopes, versionScopeEntry{view: view, scope: scope})
 	}
 	docKeepKeys, docScoped, err := r.currentDocumentSignatureKeys(ctx, listPath, list)
 	if err != nil {
@@ -1194,76 +1201,82 @@ func (r *Reader) findAnyRetainedVersionSignatureListExcluding(ctx context.Contex
 			continue
 		}
 		ver := versions[i]
-		verView := *r
-		verView.versionInfo = &ver
-		verView.documentRoot = ver.DocRoot
-		verView.doc = nil
-		seen := make(map[string]bool, len(ver.Files))
-		for _, file := range ver.Files {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			loc := cleanPackagePath(file.Location)
-			if !validPackagePath(loc) || loc == cleanCurrent || loc == "OFD.xml" || seen[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
-				continue
-			}
-			seen[loc] = true
-			raw, readErr := r.readFileViewContext(ctx, loc)
-			if readErr != nil {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
+		if err := func() error {
+			verView := r.detachedCopy()
+			defer verView.releaseZipScratch()
+			verView.versionInfo = &ver
+			verView.documentRoot = ver.DocRoot
+			verView.doc = nil
+			seen := make(map[string]bool, len(ver.Files))
+			for _, file := range ver.Files {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				continue
-			}
-			var cand struct {
-				XMLName xml.Name `xml:"Signatures"`
-				Signatures
-			}
-			if xml.Unmarshal(raw, &cand) != nil || cand.XMLName.Local != "Signatures" || classifyOFDNamespace(cand.XMLName.Space) == ofdXMLUnknown || len(cand.List) == 0 {
-				continue
-			}
-			scope, scopeErr := verView.buildVersionSignatureScope(ctx, loc, cand.Signatures)
-			if scopeErr != nil {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				continue
-			}
-			matches := 0
-			for _, entry := range cand.List {
-				sigPath := r.resolvePackagePath(signatureRefPath(loc, entry.BaseLoc))
-				if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
+				loc := cleanPackagePath(file.Location)
+				if !validPackagePath(loc) || loc == cleanCurrent || loc == "OFD.xml" || seen[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
 					continue
 				}
-				if verView.versionSignatureMatches(ctx, scope, entry) {
-					matches++
+				seen[loc] = true
+				raw, readErr := r.readFileViewContext(ctx, loc)
+				if readErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					continue
+				}
+				var cand struct {
+					XMLName xml.Name `xml:"Signatures"`
+					Signatures
+				}
+				if xml.Unmarshal(raw, &cand) != nil || cand.XMLName.Local != "Signatures" || classifyOFDNamespace(cand.XMLName.Space) == ofdXMLUnknown || len(cand.List) == 0 {
+					continue
+				}
+				scope, scopeErr := verView.buildVersionSignatureScope(ctx, loc, cand.Signatures)
+				if scopeErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					continue
+				}
+				matches := 0
+				for _, entry := range cand.List {
+					sigPath := r.resolvePackagePath(signatureRefPath(loc, entry.BaseLoc))
+					if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
+						continue
+					}
+					if verView.versionSignatureMatches(ctx, scope, entry) {
+						matches++
+					}
+				}
+				if matches == 0 {
+					continue
+				}
+				item := candidate{
+					path:    loc,
+					current: ver.Current,
+					sameDir: preferredDir != "" && path.Dir(loc) == preferredDir,
+					index:   ver.Index,
+					matches: matches,
+				}
+				better := best.path == ""
+				if !better && item.current != best.current {
+					better = item.current
+				} else if !better && item.sameDir != best.sameDir {
+					better = item.sameDir
+				} else if !better && item.index != best.index {
+					better = item.index > best.index
+				} else if !better && item.matches != best.matches {
+					better = item.matches > best.matches
+				} else if !better {
+					better = item.path < best.path
+				}
+				if better {
+					best = item
 				}
 			}
-			if matches == 0 {
-				continue
-			}
-			item := candidate{
-				path:    loc,
-				current: ver.Current,
-				sameDir: preferredDir != "" && path.Dir(loc) == preferredDir,
-				index:   ver.Index,
-				matches: matches,
-			}
-			better := best.path == ""
-			if !better && item.current != best.current {
-				better = item.current
-			} else if !better && item.sameDir != best.sameDir {
-				better = item.sameDir
-			} else if !better && item.index != best.index {
-				better = item.index > best.index
-			} else if !better && item.matches != best.matches {
-				better = item.matches > best.matches
-			} else if !better {
-				better = item.path < best.path
-			}
-			if better {
-				best = item
-			}
+			return nil
+		}(); err != nil {
+			return "", err
 		}
 	}
 	return best.path, ctx.Err()
@@ -1449,7 +1462,8 @@ func (r *Reader) retireVersionFiles(ctx context.Context, candidates map[string]b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	view := *r
+	view := r.detachedCopy()
+	defer view.releaseZipScratch()
 	if err := view.initRootContext(ctx); err != nil {
 		return err
 	}

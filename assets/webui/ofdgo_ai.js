@@ -5178,7 +5178,8 @@ const AI_TOOLS = [
 					const styleGroups = new Map();
 					for (const id of hitIDs) {
 						const effID = replacedSigMain && id === mainID ? "0" : id;
-						const [groupKey] = [...groupIDsByContainer([effID]).keys()];
+						const [[groupKey] = []] = groupIDsByContainer([effID]);
+						if (!groupKey) continue;
 						if (!styleGroups.has(groupKey)) styleGroups.set(groupKey, []);
 						styleGroups.get(groupKey).push(id);
 					}
@@ -5622,24 +5623,29 @@ const AI_TOOLS = [
 	},
 	{
 		name: "export_document",
-		label: a => {
-			const fmt = String(a?.format || "").trim().toUpperCase();
-			return fmt ? `导出${fmt}` : "导出文档";
-		},
-		description: "将当前文档或指定页范围导出/转换为OFD、PDF、DOCX、XLSX、PPTX、XPS、OXPS、PNG、JPG、SVG或TXT，支持压缩等级与Office版式模式。",
+		label: () => "导出文档",
+		description: "将当前文档或指定页范围导出/转换为OFD、PDF、HTML、DOCX、XLSX、PPTX、XPS、OXPS、PNG、JPG、SVG或TXT，支持压缩等级、HTML版式（自动/保真/流式/演示）与Office版式模式。",
 		parameters: {
 			type: "object",
 			properties: {
 				format: {
 					type: "string",
-					enum: ["ofd", "pdf", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"],
-					description: "目标格式，如docx、xlsx、pptx、pdf、ofd",
+					enum: ["ofd", "pdf", "html", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"],
+					description: "目标格式，如html、docx、xlsx、pptx、pdf、ofd",
 				},
 				compression: {
 					type: "string",
 					enum: ["unchanged", "lossless", "light", "medium", "strong"],
 					description: "压缩等级：unchanged原始、lossless无损、light轻压、medium均衡、strong强压，默认unchanged",
 				},
+				htmlMode: {
+					type: "string",
+					enum: ["auto", "fixed", "flow", "slides"],
+					description: "HTML导出版式模式：auto自动、fixed保真、flow流式语义、slides动态演示，默认auto",
+				},
+				includeOutline: { type: "boolean", description: "HTML导出是否包含大纲目录导航" },
+				includeNotes: { type: "boolean", description: "HTML导出是否包含演讲者备注或批注" },
+				interactiveAnimations: { type: "boolean", description: "HTML导出是否启用PPTX交互动画与切换效果" },
 				ooxLayout: {
 					type: "string",
 					enum: ["auto", "flow", "exact"],
@@ -5651,6 +5657,7 @@ const AI_TOOLS = [
 				ooxExcelFitToWidth: { type: "integer", description: "XLSX源文档导入适应页宽（0默认，1适应1页宽）" },
 				ooxExcelAutoLandscape: { type: "boolean", description: "XLSX源文档宽表是否自动横向分页" },
 				ooxExcelShowGridLines: { type: "boolean", description: "XLSX源文档是否显式显示或隐藏网格线" },
+				ooxExcelEvaluateAutoFilter: { type: "boolean", description: "XLSX源文档是否按自动筛选条件实时隐藏不匹配行" },
 				ooxSheetFilter: { type: "array", items: { type: "string" }, description: "XLSX源文档筛选导出的工作表名称列表" },
 				ooxIncludeNotesSlides: { type: "boolean", description: "PPTX源文档是否包含备注页" },
 				revisionMode: {
@@ -5670,7 +5677,7 @@ const AI_TOOLS = [
 		async run(ctx, args) {
 			const st = ctx.requireDoc();
 			const format = String(args.format || "").trim().toLowerCase();
-			const allowedFormats = new Set(["ofd", "pdf", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"]);
+			const allowedFormats = new Set(["ofd", "pdf", "html", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"]);
 			if (!allowedFormats.has(format)) throw new Error(`不支持的目标格式：${format || "空"}`);
 			const compressionPreset = String(args.compression || "unchanged").trim().toLowerCase() || "unchanged";
 			const compressionMap = {
@@ -5683,9 +5690,14 @@ const AI_TOOLS = [
 			const compression = compressionMap[compressionPreset];
 			if (!compression) throw new Error(`无效的压缩等级：${compressionPreset}`);
 			const isOOX = format === "docx" || format === "xlsx" || format === "pptx";
+			const isHTML = format === "html";
 			const ooxLayout = isOOX ? (String(args.ooxLayout || "auto").trim().toLowerCase() || "auto") : "";
 			if (isOOX && !["auto", "flow", "exact"].includes(ooxLayout)) {
 				throw new Error(`无效的Office版式模式：${ooxLayout}`);
+			}
+			const htmlMode = isHTML ? (String(args.htmlMode || "auto").trim().toLowerCase() || "auto") : "";
+			if (isHTML && !["auto", "fixed", "flow", "slides"].includes(htmlMode)) {
+				throw new Error(`无效的HTML版式模式：${htmlMode}`);
 			}
 			const rawPages = String(args.pages || "").trim();
 			let indices = null;
@@ -5699,6 +5711,12 @@ const AI_TOOLS = [
 				options.ooxEmbedFonts = typeof args.ooxEmbedFonts === "boolean" ? args.ooxEmbedFonts : false;
 				options.ooxPreserveVectors = typeof args.ooxPreserveVectors === "boolean" ? args.ooxPreserveVectors : true;
 			}
+			if (isHTML) {
+				options.htmlMode = htmlMode;
+				if (typeof args.includeOutline === "boolean") options.includeOutline = args.includeOutline;
+				if (typeof args.includeNotes === "boolean") options.includeNotes = args.includeNotes;
+				if (typeof args.interactiveAnimations === "boolean") options.interactiveAnimations = args.interactiveAnimations;
+			}
 			if (typeof args.skipHiddenSlides === "boolean") options.skipHiddenSlides = args.skipHiddenSlides;
 			if (args.ooxExcelFitToWidth !== undefined && args.ooxExcelFitToWidth !== null) {
 				const fit = Number(args.ooxExcelFitToWidth);
@@ -5707,6 +5725,7 @@ const AI_TOOLS = [
 			}
 			if (typeof args.ooxExcelAutoLandscape === "boolean") options.ooxExcelAutoLandscape = args.ooxExcelAutoLandscape;
 			if (typeof args.ooxExcelShowGridLines === "boolean") options.ooxExcelShowGridLines = args.ooxExcelShowGridLines;
+			if (typeof args.ooxExcelEvaluateAutoFilter === "boolean") options.ooxExcelEvaluateAutoFilter = args.ooxExcelEvaluateAutoFilter;
 			if (Array.isArray(args.ooxSheetFilter)) {
 				options.ooxSheetFilter = args.ooxSheetFilter.map(v => String(v || "").trim()).filter(Boolean);
 			} else if (typeof args.ooxSheetFilter === "string" && args.ooxSheetFilter.trim()) {
@@ -5753,7 +5772,7 @@ const AI_TOOLS = [
 			const exported = await ctx.exportDocument(format, indices, options);
 			if (!exported?.ok) {
 				if (exported?.canceled) {
-					return { detail: "已取消", result: { ok: false, canceled: true, format, compression: compressionPreset, ...(isOOX ? { ooxLayout } : {}) } };
+					return { detail: "已取消", result: { ok: false, canceled: true, format, compression: compressionPreset, ...(isOOX ? { ooxLayout } : {}), ...(isHTML ? { htmlMode } : {}) } };
 				}
 				throw new Error(exported?.error || "导出失败");
 			}
@@ -5761,23 +5780,27 @@ const AI_TOOLS = [
 			const preservedOFDEncryption = format === "ofd" && args.keepPassword !== false && Boolean(docEnc?.encrypted && !docEnc?.sourceCertOnly && !docEnc?.policyRequired) && !hasOutputPassword;
 			const encryptedOutput = typeof exported.encrypted === "boolean" ? exported.encrypted : (hasOutputPassword || effectiveKeepPassword || preservedOFDEncryption);
 			const layoutLabels = { auto: "自动", flow: "流式", exact: "保真" };
+			const htmlModeLabels = { auto: "自动", fixed: "保真", flow: "流式", slides: "演示" };
 			const compLabels = { unchanged: "原始", lossless: "无损", light: "轻压", medium: "均衡", strong: "强压" };
 			const parts = [format.toUpperCase()];
 			if (compressionPreset !== "unchanged") parts.push(compLabels[compressionPreset]);
 			if (isOOX && ooxLayout !== "auto") parts.push(layoutLabels[ooxLayout]);
+			if (isHTML && htmlMode !== "auto") parts.push(htmlModeLabels[htmlMode]);
 			if (encryptedOutput) parts.push("加密");
-			if (indices) parts.push(`${indices.length}页`);
+			if (indices) parts.push(indices.length === 1 ? `第${indices[0] + 1}页` : `共${indices.length}页`);
 			return {
-				detail: parts.join(" · "),
+				detail: parts.join("、"),
 				result: {
 					ok: true,
 					format,
 					compression: compressionPreset,
 					...(isOOX ? { ooxLayout, ooxPreserveVectors: options.ooxPreserveVectors, ...(options.ooxEmbedFonts ? { ooxEmbedFonts: true } : {}) } : {}),
+					...(isHTML ? { htmlMode, ...(typeof options.includeOutline === "boolean" ? { includeOutline: options.includeOutline } : {}), ...(typeof options.includeNotes === "boolean" ? { includeNotes: options.includeNotes } : {}), ...(typeof options.interactiveAnimations === "boolean" ? { interactiveAnimations: options.interactiveAnimations } : {}) } : {}),
 					...(typeof options.skipHiddenSlides === "boolean" ? { skipHiddenSlides: options.skipHiddenSlides } : {}),
 					...(options.ooxExcelFitToWidth !== undefined ? { ooxExcelFitToWidth: options.ooxExcelFitToWidth } : {}),
 					...(typeof options.ooxExcelAutoLandscape === "boolean" ? { ooxExcelAutoLandscape: options.ooxExcelAutoLandscape } : {}),
 					...(typeof options.ooxExcelShowGridLines === "boolean" ? { ooxExcelShowGridLines: options.ooxExcelShowGridLines } : {}),
+					...(typeof options.ooxExcelEvaluateAutoFilter === "boolean" ? { ooxExcelEvaluateAutoFilter: options.ooxExcelEvaluateAutoFilter } : {}),
 					...(Array.isArray(options.ooxSheetFilter) ? { ooxSheetFilter: options.ooxSheetFilter } : {}),
 					...(typeof options.ooxIncludeNotesSlides === "boolean" ? { ooxIncludeNotesSlides: options.ooxIncludeNotesSlides } : {}),
 					...(options.revisionMode ? { revisionMode: options.revisionMode } : {}),
@@ -5792,8 +5815,8 @@ const AI_TOOLS = [
 	},
 	{
 		name: "inspect_office_source",
-		label: () => "检查Office源",
-		description: "只读检查当前未编辑外部Office文档（DOCX/XLSX/PPTX及其宏/模板变体）的原生结构、变体/模板/宏标记、敏感度标签与导入签名：XLSX返回工作表列表/维度/指定区域单元格公式与原始值；DOCX返回修订与批注回复；PPTX返回幻灯片数/隐藏页/备注与批注。",
+		label: () => "详查原档",
+		description: "只读检查当前未编辑外部Office文档（DOCX/XLSX/PPTX及其宏/模板变体）的原生结构、变体/模板/宏标记、敏感度标签与导入签名：XLSX返回工作表列表/起始页码(1基)/页数/维度/指定区域单元格公式与原始值；DOCX返回修订与批注回复；PPTX返回幻灯片尺寸/分节/自定义放映/隐藏页/每页切换(含Morph)/动画步进/音视频媒体/备注与批注。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5833,12 +5856,18 @@ const AI_TOOLS = [
 			}
 			const res = await ctx.callWASM("ofdgoInspectOfficeSource", req);
 			if (res && Array.isArray(res.sheets)) {
-				res.sheets = res.sheets.map(sh => (sh && typeof sh.index === "number" ? { ...sh, index: sh.index + 1 } : sh));
+				res.sheets = res.sheets.map(sh => {
+					if (!sh || typeof sh !== "object") return sh;
+					const mapped = { ...sh };
+					if (typeof mapped.index === "number") mapped.index += 1;
+					if (typeof mapped.startPage === "number" && mapped.startPage >= 0) mapped.startPage += 1;
+					return mapped;
+				});
 			}
 			let detail = String(res?.variant || res?.format || fmt).toUpperCase();
-			if (res?.format === "xlsx") detail = `${res.sheetCount || 0}表`;
-			else if (res?.format === "docx") detail = `修订${res.revisionCount || 0}·批注${res.commentCount || 0}`;
-			else if (res?.format === "pptx") detail = `${res.slideCount || 0}页`;
+			if (res?.format === "xlsx") detail = `共${res.sheetCount || 0}表`;
+			else if (res?.format === "docx") detail = `修订${res.revisionCount || 0}处、批注${res.commentCount || 0}条`;
+			else if (res?.format === "pptx") detail = `共${res.slideCount || 0}页`;
 			return { detail, result: res };
 		},
 	},
@@ -9388,8 +9417,8 @@ export function createAssistantFeature(api) {
 		if (!surface || !page || !box) return;
 		const mark = document.createElement("div");
 		mark.className = "ai-flash-box";
-		const x = Math.max(0, Number(box.x) || 0), y = Math.max(0, Number(box.y) || 0);
-		const w = Math.max(4, Number(box.w) || 20), h = Math.max(4, Number(box.h) || 10);
+		const x = Math.max(0, Number(box.X ?? box.x) || 0), y = Math.max(0, Number(box.Y ?? box.y) || 0);
+		const w = Math.max(4, Number(box.W ?? box.w ?? box.width) || 20), h = Math.max(4, Number(box.H ?? box.h ?? box.height) || 10);
 		const drawW = Math.max(0, Math.min(page.width - x, w));
 		const drawH = Math.max(0, Math.min(page.height - y, h));
 		if (drawW <= 0 || drawH <= 0) return;
@@ -9399,37 +9428,46 @@ export function createAssistantFeature(api) {
 	};
 	const navigatePage = async (tab, pageIndex, box = null, highlight = false, explicit = false) => {
 		if (!tab || tab.closed) return;
-		if (!isTabForeground(tab)) {
-			const count = tab.state?.doc?.pageCount || 0;
-			if (count > 0) tab.state.pageIndex = Math.max(0, Math.min(pageIndex, count - 1));
-			return;
-		}
 		const st = tab.state;
-		if (!explicit && tab.aiBatch?.active) {
-			const count = st?.doc?.pageCount || 0;
-			if (count > 0) tab.aiBatch.targetPage = Math.max(0, Math.min(pageIndex, count - 1));
+		const count = st?.doc?.pageCount || 0;
+		if (count < 1) return;
+		pageIndex = Math.max(0, Math.min(pageIndex, count - 1));
+		if (!isTabForeground(tab)) {
+			st.pageIndex = pageIndex;
 			return;
 		}
+		if (!explicit && tab.aiBatch?.active) {
+			tab.aiBatch.targetPage = pageIndex;
+			return;
+		}
+		const normBox = box && typeof box === "object" ? {
+			x: Number(box.X ?? box.x) || 0,
+			y: Number(box.Y ?? box.y) || 0,
+			w: Math.max(0, Number(box.W ?? box.w ?? box.width) || 0),
+			h: Math.max(0, Number(box.H ?? box.h ?? box.height) || 0),
+		} : null;
 		const pairIdx = st.pageLayout > 1 ? api.pageView.pairPageIndex(st.pageIndex) : -1;
 		const rendered = Boolean(api.pageView.pageShell(pageIndex)?.classList.contains("rendered"));
 		const alreadyVisible = rendered && (st.pageIndex === pageIndex || pairIdx === pageIndex || api.pageView.isPageInViewport(pageIndex));
 		if (explicit || !alreadyVisible) {
 			if (st.pageIndex !== pageIndex || !rendered) {
-				await api.renderPage(pageIndex);
-			} else if (explicit && box) {
-				const shell = api.pageView.pageShell(pageIndex);
-				const pageInfo = st.doc?.pages?.[pageIndex];
-				const scroller = shell?.closest?.(".viewer-panel");
-				if (shell && pageInfo?.height > 0 && scroller) {
-					const shellRect = shell.getBoundingClientRect();
-					const scrollerRect = scroller.getBoundingClientRect();
-					const ratioY = Math.max(0, Math.min(1, ((Number(box.y) || 0) + (Number(box.height) || 0) / 2) / pageInfo.height));
-					const targetY = scroller.scrollTop + (shellRect.top - scrollerRect.top) + shellRect.height * ratioY - scroller.clientHeight / 2;
-					scroller.scrollTop = Math.max(0, targetY);
+				if (normBox && api.pageView.scrollToPageBox) {
+					api.pageView.scrollToPageBox(pageIndex, normBox);
+					await api.renderPage(pageIndex, { scroll: false });
+				} else {
+					await api.renderPage(pageIndex);
 				}
+				if (tab.closed || !isTabForeground(tab)) return;
+				if (normBox && api.pageView.scrollToPageBox) {
+					api.pageView.scrollToPageBox(pageIndex, normBox);
+				}
+			} else if (normBox && api.pageView.scrollToPageBox) {
+				api.pageView.scrollToPageBox(pageIndex, normBox);
 			}
+		} else if (normBox && api.pageView.scrollToPageBox) {
+			api.pageView.scrollToPageBox(pageIndex, normBox);
 		}
-		if (highlight && box) flashBox(pageIndex, box, tab);
+		if (highlight && normBox) flashBox(pageIndex, normBox, tab);
 	};
 	const getSelectedObjects = (tab = api.getTab()) => {
 		if (!isTabForeground(tab)) return [];

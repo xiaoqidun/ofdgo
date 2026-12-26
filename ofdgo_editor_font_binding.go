@@ -81,7 +81,7 @@ type editorBindingFontCache struct {
 }
 
 // originalBindingFont 提取包内原字体供字形映射核对，不使用外部同名字体代替
-// 入参: ctx 取消Context, scan 文档引用, declaration 字体声明
+// 入参: ctx 取消上下文, scan 文档引用, declaration 字体声明
 // 返回: FontFile 独立字体, error 读取、解析或取消错误
 func originalBindingFont(ctx context.Context, scan *editorFontDocument, declaration *editorFontDeclaration) (FontFile, error) {
 	data, err := scan.fontCache.read(ctx, scan.reader, declaration.location)
@@ -100,7 +100,7 @@ func originalBindingFont(ctx context.Context, scan *editorFontDocument, declarat
 }
 
 // fontBindingFile 查找未占用的字体路径，同名内容一致时复用已有文件或本次待写资源
-// 入参: ctx 取消Context, reader 包快照, pending 待写资源, name 期望路径, data 字体内容
+// 入参: ctx 取消上下文, reader 包快照, pending 待写资源, name 期望路径, data 字体内容
 // 返回: string 包内路径, bool 是否复用, error 取消错误
 func fontBindingFile(ctx context.Context, reader *Reader, pending map[string][]byte, name string, data []byte) (string, bool, error) {
 	base, extension := strings.TrimSuffix(name, path.Ext(name)), path.Ext(name)
@@ -158,7 +158,7 @@ func sameBindingFont(source, target []byte) bool {
 }
 
 // checkFontBinding 核对字符覆盖及字形编号，外置仅允许等价的一对一字符映射
-// 入参: ctx 取消Context, object 文字对象, font 目标字体, mode 保存方式
+// 入参: ctx 取消上下文, object 文字对象, font 目标字体, mode 保存方式
 // 返回: error 字符、字形或取消错误
 func checkFontBinding(ctx context.Context, object TextObject, font *FontResource, mode FontMode) error {
 	if err := ctx.Err(); err != nil {
@@ -255,7 +255,7 @@ func externalFontName(name string) string {
 }
 
 // editableVersionLocation 确认当前编辑版本独占且未受签章保护的Version.xml路径
-// 入参: ctx 取消Context, reader 包快照, protectedFiles 受签章保护的文件路径
+// 入参: ctx 取消上下文, reader 包快照, protectedFiles 受签章保护的文件路径
 // 返回: string 允许同步更新的Version.xml路径，非独占、受保护或非版本入口时为空, error 读取或取消错误
 func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles map[string]bool) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -264,7 +264,8 @@ func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles
 	if !reader.currentVersioned() {
 		return "", nil
 	}
-	view := *reader
+	view := reader.detachedCopy()
+	defer view.releaseZipScratch()
 	if _, err := view.DocumentRootContext(ctx); err != nil {
 		return "", err
 	}
@@ -311,7 +312,7 @@ func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles
 }
 
 // pruneUnreferencedFiles 流式核对全包文件引用并仅同步当前编辑版本独占的Version.xml，尊重签章与历史版本保护
-// 入参: ctx 取消Context, reader 包快照, candidates 待清理的文件路径
+// 入参: ctx 取消上下文, reader 包快照, candidates 待清理的文件路径
 // 返回: error 取消或读取错误
 func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...string) error {
 	if err := ctx.Err(); err != nil {
@@ -472,7 +473,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	view := *reader
+	view := reader.detachedCopy()
 	view.files = maps.Clone(reader.files)
 	if view.files == nil {
 		view.files = make(map[string][]byte)
@@ -480,6 +481,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	maps.Copy(view.files, updates)
 	for name := range view.files {
 		if err := ctx.Err(); err != nil {
+			view.releaseZipScratch()
 			return err
 		}
 		if removed[reader.resolvePackagePath(name)] || removed[cleanPackagePath(name)] {
@@ -490,22 +492,25 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 		if view.fastZip != nil && view.zip == nil {
 			view.markPackageFilesDeleted(removed)
 		} else if view.zip != nil {
-			pruneReaderZip(&view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
+			pruneReaderZip(view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
 		}
 	}
 	if src := view.encryptedSource(); src != nil {
 		view.setEncryptedSource(src.omit(removed))
 	}
 	if err := view.initRootContext(ctx); err != nil {
+		view.releaseZipScratch()
 		return err
 	}
-	*reader = view
+	reader.releaseZipScratch()
+	view.releaseZipScratch()
+	*reader = *view
 	return nil
 }
 
 // EmbedFont 嵌入当前文档指定字体，保留资源标识及全部使用位置，成功后可撤销
 // file为空时从编辑器字体来源精确匹配；显式文件表示调用方确认替换，仍校验字符和字形
-// 入参: ctx 取消Context, id 字体标识, file 字体文件, index 集合索引
+// 入参: ctx 取消上下文, id 字体标识, file 字体文件, index 集合索引
 // 返回: error 字体、映射或包结构错误，失败时文档不变
 func (e *Editor) EmbedFont(ctx context.Context, id string, file FontFile, index int) error {
 	return e.changeFont(ctx, id, FontEmbed, file, index)
@@ -513,7 +518,7 @@ func (e *Editor) EmbedFont(ctx context.Context, id string, file FontFile, index 
 
 // ExternalizeFont 将当前文档指定字体改为外部引用，不保证其他设备具备该字体
 // 仅移除可由原字体字符映射等价恢复的显式字形变换，无法确认的映射保持内嵌并返回错误
-// 入参: ctx 取消Context, id 字体标识
+// 入参: ctx 取消上下文, id 字体标识
 // 返回: error 字体、映射或包结构错误，失败时文档不变
 func (e *Editor) ExternalizeFont(ctx context.Context, id string) error {
 	return e.changeFont(ctx, id, FontExternal, FontFile{}, 0)
@@ -521,14 +526,14 @@ func (e *Editor) ExternalizeFont(ctx context.Context, id string) error {
 
 // ProcessFonts 处理包内各文档的字体，逐字体保留不能转换的资源，取消或包结构错误时整体不提交
 // 返回成功与未处理明细，整个操作计入一条撤销记录
-// 入参: ctx 取消Context, mode 保存方式
+// 入参: ctx 取消上下文, mode 保存方式
 // 返回: []FontChange 字体处理结果, error 取消或结构错误
 func (e *Editor) ProcessFonts(ctx context.Context, mode FontMode) ([]FontChange, error) {
 	return e.ProcessFontsWithOptions(ctx, FontProcessOptions{Mode: mode})
 }
 
 // ProcessFontsWithOptions 处理包内字体并回报已处理数量，失败或取消时不提交修改
-// 入参: ctx 取消Context, options 字体处理选项
+// 入参: ctx 取消上下文, options 字体处理选项
 // 返回: []FontChange 字体处理结果, error 取消、回调或结构错误
 func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProcessOptions) ([]FontChange, error) {
 	if e == nil {
@@ -678,7 +683,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 }
 
 // subsetEmbeddedFontsInReader 按全包实际用字裁剪快照中可安全裁剪的内嵌字体，跳过已汇报的新嵌入记录
-// 入参: ctx 取消Context, reader 包快照, retired 待淘汰路径集合, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
+// 入参: ctx 取消上下文, reader 包快照, retired 待淘汰路径集合, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
 // 返回: []FontChange 新增裁剪记录, bool 是否有字体文件被缩小, error 取消或结构错误
 func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader, retired map[string]bool, skipReport func(doc int, id string) bool, progress func(stage string, completed, total int) error, reported int) ([]FontChange, bool, error) {
 	protectedFiles, sigErr := reader.signatureReferenceFiles(ctx, -1)
@@ -967,7 +972,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 }
 
 // changeFont 在独立包快照中修改单个字体，成功后一次提交
-// 入参: ctx 取消Context, id 字体标识, mode 保存方式, file 字体数据, index 集合索引
+// 入参: ctx 取消上下文, id 字体标识, mode 保存方式, file 字体数据, index 集合索引
 // 返回: error 检查或提交错误
 func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file FontFile, index int) error {
 	if err := ctx.Err(); err != nil {
@@ -1000,7 +1005,7 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 }
 
 // changeFontSnapshot 校验字体全部文字引用并修改独立阅读器，不改写正文定位
-// 入参: ctx 取消Context, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引
+// 入参: ctx 取消上下文, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引
 // 返回: bool 是否修改, error 字体或结构错误
 func (e *Editor) changeFontSnapshot(ctx context.Context, scan *editorFontDocument, id string, mode FontMode, file FontFile, index int) (bool, error) {
 	change, err := e.prepareFontBinding(ctx, scan, id, mode, file, index, nil)
@@ -1014,7 +1019,7 @@ func (e *Editor) changeFontSnapshot(ctx context.Context, scan *editorFontDocumen
 }
 
 // prepareFontBinding 校验单个字体并生成独立修改集，不改变文档及已准备的资源
-// 入参: ctx 取消Context, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引, pending 已准备的资源文件
+// 入参: ctx 取消上下文, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引, pending 已准备的资源文件
 // 返回: *editorFontChange 字体修改，无需处理时为nil, error 字体或结构错误
 func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocument, id string, mode FontMode, file FontFile, index int, pending map[string][]byte) (*editorFontChange, error) {
 	key := editorResourceID(id)
@@ -1176,7 +1181,7 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 
 // resolveBindingFont 精确匹配当前字体并提取独立字体数据，集合索引不传递到提取结果
 // 同一文档复用入口和资源定义，字体解析结果不跨调用保留
-// 入参: ctx 取消Context, scan 文档引用, declaration 字体声明
+// 入参: ctx 取消上下文, scan 文档引用, declaration 字体声明
 // 返回: FontFile 独立字体, error 匹配或解析错误
 func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocument, declaration *editorFontDeclaration) (FontFile, error) {
 	if err := ctx.Err(); err != nil {
@@ -1228,14 +1233,14 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 }
 
 // commitResourceSnapshot 重建资源缓存并记录包快照，避免旧缓存跨撤销或重做复用
-// 入参: ctx 取消Context, reader 修改后的独立快照
+// 入参: ctx 取消上下文, reader 修改后的独立快照
 // 返回: error 重建错误
 func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) error {
 	return e.commitResourceSnapshotWithCompaction(ctx, reader, false, false)
 }
 
 // commitResourceSnapshotWithCompaction 重建资源缓存并按需标记输出前资源整理与字体裁剪状态
-// 入参: ctx 取消Context, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪, fontsChanged 是否明确变更字体声明
+// 入参: ctx 取消上下文, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪, fontsChanged 是否明确变更字体声明
 // 返回: error 重建错误
 func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reader *Reader, forceShrink, fontsChanged bool) error {
 	if err := ctx.Err(); err != nil {
@@ -1366,7 +1371,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 }
 
 // retainPendingResources 保留未写入包的会话资源及未变化的注册映射，不提前持久化资源
-// 入参: ctx 取消Context, source 修改前的编辑状态
+// 入参: ctx 取消上下文, source 修改前的编辑状态
 // 返回: error 取消错误
 func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) error {
 	e.maxID = max(e.maxID, source.maxID)
@@ -1476,7 +1481,7 @@ func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) err
 }
 
 // retainLoadedStates 在重建资源快照后保留已加载页面及注解的内存会话状态
-// 入参: ctx 取消Context, source 修改前的编辑状态
+// 入参: ctx 取消上下文, source 修改前的编辑状态
 // 返回: error 页面读取或取消错误
 func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
 	if source.source != nil && e.source != nil {
@@ -1573,7 +1578,7 @@ func (e *Editor) registeredResource(id string) editorResource {
 }
 
 // matchesRegisteredResource 核对同一注册标识的定义与内容，允许文件迁移但不复用已变化的资源
-// 入参: ctx 取消Context, source 原状态, before 原资源, id 资源标识, local 是否为会话资源
+// 入参: ctx 取消上下文, source 原状态, before 原资源, id 资源标识, local 是否为会话资源
 // 返回: bool 是否可保留注册映射, error 取消错误
 func (e *Editor) matchesRegisteredResource(ctx context.Context, source *Editor, before editorResource, id string, local bool) (bool, error) {
 	after := e.registeredResource(id)
@@ -1655,7 +1660,7 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 }
 
 // apply 合并同一文档的XML修改，再统一隔离其他文档及版本使用的文件
-// 入参: ctx 取消Context, scan 修改前的文档引用
+// 入参: ctx 取消上下文, scan 修改前的文档引用
 // 返回: error 取消、引用或结构错误
 func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) error {
 	if err := ctx.Err(); err != nil {
@@ -1678,7 +1683,7 @@ func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) 
 }
 
 // read 复用当前文档最近读取的字体，避免共享引用重复解压，不缓存错误或取消结果
-// 入参: ctx 取消Context, reader 包快照, name 字体路径
+// 入参: ctx 取消上下文, reader 包快照, name 字体路径
 // 返回: []byte 只读字体数据, error 读取或取消错误
 func (c *editorBindingFontCache) read(ctx context.Context, reader *Reader, name string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -1701,7 +1706,7 @@ func (c *editorBindingFontCache) read(ctx context.Context, reader *Reader, name 
 }
 
 // open 按字体内容、名称及集合索引复用最近的解析结果，不缓存错误或取消结果
-// 入参: ctx 取消Context, backend 字体资源后端, file 字体文件, index 集合索引
+// 入参: ctx 取消上下文, backend 字体资源后端, file 字体文件, index 集合索引
 // 返回: *FontResource 只读字体资源, error 解析或取消错误
 func (c *editorBindingFontCache) open(ctx context.Context, backend FontResourceBackend, file FontFile, index int) (*FontResource, error) {
 	if err := ctx.Err(); err != nil {

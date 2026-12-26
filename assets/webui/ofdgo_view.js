@@ -313,11 +313,38 @@ function closePageBitmap(page) {
 
 function releaseFragmentCanvas(fragment) {
 	if (!fragment) return;
-	const canvas = fragment.querySelector?.(".ofd-canvas");
-	if (canvas) {
-		canvas.width = 0;
-		canvas.height = 0;
+	const canvases = fragment.querySelectorAll?.(".ofd-canvas");
+	if (canvases?.length) {
+		for (const canvas of canvases) {
+			canvas.width = 0;
+			canvas.height = 0;
+		}
 	}
+}
+
+function releaseDetachedPage(map, pageIdx) {
+	if (!map?.size) return;
+	const entry = map.get(pageIdx);
+	if (!entry) return;
+	releaseFragmentCanvas(entry.fragment);
+	map.delete(pageIdx);
+}
+
+function clearDetachedPages(map) {
+	if (!map?.size) return;
+	for (const entry of map.values()) releaseFragmentCanvas(entry?.fragment);
+	map.clear();
+}
+
+function isDetachedPageValid(state, entry, page, openSeq) {
+	if (!entry || entry.openSeq !== openSeq || entry.page !== page) return false;
+	if (Boolean(entry.editing) !== Boolean(state?.editing)) return false;
+	if (state?.editing) {
+		const curRev = state.editorInfo?.revision ?? null;
+		if (entry.docRev !== curRev) return false;
+		if (state.editorInfo && !(page?.hasEditorObjects && (state.renderMode !== "svg" || page.hasObjectIDs))) return false;
+	}
+	return true;
 }
 
 function surfaceArtwork(surface) {
@@ -2635,6 +2662,13 @@ export function createPageView(context) {
 					}
 				}
 			}
+			for (const shell of context.el.svgHost.children) {
+				const surface = shellSurface(shell);
+				if (surface) {
+					context.clearSurfaceOverlays(surface, false);
+					surface._page = null;
+				}
+			}
 			detachVirtualWindow(context.state.pageWindow);
 			context.el.svgHost.replaceChildren();
 			context.el.svgHost.style.width = "";
@@ -2691,6 +2725,14 @@ export function createPageView(context) {
 			flushChunkedSVGMount(targetState, index);
 		},
 
+		releaseDetachedPage(pageIdx, targetState = context.state) {
+			releaseDetachedPage(targetState?.detachedPages, pageIdx);
+		},
+
+		clearDetachedPages(targetState = context.state) {
+			clearDetachedPages(targetState?.detachedPages);
+		},
+
 		resetPageFlow(keepCache = false, options = null) {
 			pageView.detachWindows();
 			getRuntimeState(context.state).sizeRelayoutPending = false;
@@ -2710,7 +2752,7 @@ export function createPageView(context) {
 			if (!keepCache) {
 				pageView.clearPageCaches(context.state);
 			} else if (!options?.keepDetached) {
-				context.state.detachedPages.clear();
+				clearDetachedPages(context.state.detachedPages);
 				clearDetachedThumbs(context.state);
 			}
 		},
@@ -2749,10 +2791,7 @@ export function createPageView(context) {
 				for (const page of targetState.thumbCache.values()) releaseDeferredPagePayloads(page);
 				targetState.thumbCache.clear();
 			}
-			if (targetState.detachedPages?.size) {
-				for (const entry of targetState.detachedPages.values()) releaseFragmentCanvas(entry?.fragment);
-				targetState.detachedPages.clear();
-			}
+			clearDetachedPages(targetState.detachedPages);
 			clearDetachedThumbs(targetState);
 			stateDetachedThumbs.delete(targetState);
 			if (options?.releaseResources !== false) pageView.releasePageResources(targetState, true);
@@ -2773,7 +2812,7 @@ export function createPageView(context) {
 				}
 			}
 			for (const idx of [...state.detachedPages.keys()]) {
-				if (!keep.has(idx)) state.detachedPages.delete(idx);
+				if (!keep.has(idx)) releaseDetachedPage(state.detachedPages, idx);
 			}
 			for (const page of state.thumbCache.values()) releaseDeferredPagePayloads(page);
 			state.thumbCache.clear();
@@ -2854,7 +2893,7 @@ export function createPageView(context) {
 			for (const task of [...state.pageInFlight.values()]) {
 				if (task.index === index) pageView.cancelPageTask(task);
 			}
-			state.detachedPages.delete(index);
+			releaseDetachedPage(state.detachedPages, index);
 			deleteDetachedThumb(getDetachedThumbs(state), index);
 			releaseDeferredPagePayloads(state.thumbCache.get(index));
 			state.thumbCache.delete(index);
@@ -3071,10 +3110,8 @@ export function createPageView(context) {
 							else fragment.append(child);
 						}
 						const detached = state.detachedPages;
-						const prevDetached = detached.get(index);
-						if (prevDetached) releaseFragmentCanvas(prevDetached.fragment);
-						detached.delete(index);
-						detached.set(index, { openSeq: state.openSeq, page: cachedPage, fragment, nodeCount, textPending: true });
+						releaseDetachedPage(detached, index);
+						detached.set(index, { openSeq: state.openSeq, page: cachedPage, fragment, nodeCount, textPending: true, editing: false, docRev: null });
 						const maxDetached = state.pageLayout > 1 ? DETACHED_DOM_TWO_PAGE_LIMIT : DETACHED_DOM_LIMIT;
 						const minDetached = state.pageLayout > 1 ? 4 : 2;
 						let detachedBytes = 0;
@@ -3088,10 +3125,9 @@ export function createPageView(context) {
 							|| (detached.size > minDetached && detachedBytes > DETACHED_DOM_MAX_BYTES)) {
 							const oldestKey = detached.keys().next().value;
 							const oldest = detached.get(oldestKey);
-							releaseFragmentCanvas(oldest?.fragment);
 							detachedBytes -= oldest?.page?.cacheBytes || 0;
 							detachedNodes -= oldest?.nodeCount || 0;
-							detached.delete(oldestKey);
+							releaseDetachedPage(detached, oldestKey);
 						}
 					}
 				} else {
@@ -3219,7 +3255,7 @@ export function createPageView(context) {
 					upgrade: true,
 				});
 				if (!current() || !page || state.pageCache.get(index) !== page) return;
-				state.detachedPages.delete(index);
+				releaseDetachedPage(state.detachedPages, index);
 				const shell = pageView.pageShell(index);
 				if (shell?.classList.contains("rendered")) {
 					pageView.mountPageSVG(index, page, openSeq, null, { upgrade: true });
@@ -3773,7 +3809,7 @@ export function createPageView(context) {
 								state.thumbCache.delete(task.index);
 								deleteDetachedThumb(getDetachedThumbs(state), task.index);
 							}
-							state.detachedPages.delete(task.index);
+							releaseDetachedPage(state.detachedPages, task.index);
 							state.pageCache.delete(task.index);
 							state.pageCache.set(task.index, page);
 							payloadsAdopted = true;
@@ -4051,7 +4087,7 @@ export function createPageView(context) {
 					}
 					state.pageCache.delete(index);
 					releaseDeferredPagePayloads(page);
-					state.detachedPages.delete(index);
+					releaseDetachedPage(state.detachedPages, index);
 					if (!state.thumbCache.has(index)) {
 						deleteDetachedThumb(detachedThumbs, index);
 						if (!showThumbs || page.imageNames?.length || page.fonts?.length) {
@@ -4454,8 +4490,8 @@ export function createPageView(context) {
 					const sorted = [...state.pagePresentQueue.values()].sort(pageView.comparePageRenderTask);
 					let picked = null;
 					const evaluate = candidate => {
-						const detachedEntry = !state.editing ? state.detachedPages.get(candidate.index) : null;
-						const detachedHit = Boolean(detachedEntry && detachedEntry.page === candidate.page && detachedEntry.openSeq === candidate.openSeq);
+						const detachedEntry = state.detachedPages.get(candidate.index);
+						const detachedHit = isDetachedPageValid(state, detachedEntry, candidate.page, candidate.openSeq);
 						const estNodes = detachedHit
 							? (detachedEntry.nodeCount || candidate.page.domNodes || (candidate.page.domNodes = estimateSVGNodes(candidate.page.svg)))
 							: (candidate.page.domNodes || (candidate.page.domNodes = estimateSVGNodes(candidate.page.svg)));
@@ -4554,27 +4590,36 @@ export function createPageView(context) {
 			const surface = shellSurface(shell);
 			cancelPendingRasterFrame(surface);
 			surface._rasterSeq = (surface._rasterSeq || 0) + 1;
-			const detached = !state.editing ? state.detachedPages.get(index) : null;
-			if (!options.upgrade && detached && detached.openSeq === openSeq && detached.page === page) {
+			const detached = state.detachedPages.get(index);
+			if (!options.upgrade && isDetachedPageValid(state, detached, page, openSeq)) {
 				state.detachedPages.delete(index);
 				context.clearSurfaceOverlays(surface, false);
 				surface.replaceChildren(detached.fragment);
 				surface._page = page;
-				const hasLayer = Boolean(surface.querySelector(":scope > .text-layer"));
-				if (detached.textPending || page.textDeferred || !hasLayer) {
-					if (textLayer instanceof Node) {
-						delete shell.dataset.textPending;
-						const art = surfaceArtwork(surface);
-						if (art?.nextSibling) surface.insertBefore(textLayer, art.nextSibling);
-						else surface.append(textLayer);
-						if (page.textHash) surface.dataset.textHash = page.textHash;
-						markTextLayerHydrated(state, index);
-					} else {
-						shell.dataset.textPending = "1";
+				if (state.editing) {
+					shell.dataset.textPending = "1";
+					delete surface.dataset.textHash;
+					getRuntimeState(state).hydratedTextPages.delete(index);
+					if (state.editorInfo && pageView.displayMode() === "svg") {
+						context.mountEditorObjects(index, page, surface);
 					}
 				} else {
-					delete shell.dataset.textPending;
-					markTextLayerHydrated(state, index);
+					const hasLayer = Boolean(surface.querySelector(":scope > .text-layer"));
+					if (detached.textPending || page.textDeferred || !hasLayer) {
+						if (textLayer instanceof Node) {
+							delete shell.dataset.textPending;
+							const art = surfaceArtwork(surface);
+							if (art?.nextSibling) surface.insertBefore(textLayer, art.nextSibling);
+							else surface.append(textLayer);
+							if (page.textHash) surface.dataset.textHash = page.textHash;
+							markTextLayerHydrated(state, index);
+						} else {
+							shell.dataset.textPending = "1";
+						}
+					} else {
+						delete shell.dataset.textPending;
+						markTextLayerHydrated(state, index);
+					}
 				}
 				if (!page.annotationsDeferred && page.annotations?.length) {
 					context.mountAnnotationNotes(index, surface, page.annotations);
@@ -4588,6 +4633,7 @@ export function createPageView(context) {
 				else pageView.syncSurfaceOverlayScale(surface);
 				return;
 			}
+			if (detached) releaseDetachedPage(state.detachedPages, index);
 			if (page?.bitmapMode && (page.bitmap || page.bitmapBytes?.byteLength > 0)) {
 				const finishBitmapMount = (canvas, decoded, isUpdate) => {
 					paintCanvasBitmap(canvas, decoded, page);
@@ -4978,9 +5024,12 @@ export function createPageView(context) {
 
 		mountDetachedPage(index, page, openSeq = context.state.openSeq) {
 			const state = context.state;
-			if (openSeq !== state.openSeq || state.editing || !page || page.previewOnly) return false;
+			if (openSeq !== state.openSeq || !page || page.previewOnly) return false;
 			const detached = state.detachedPages.get(index);
-			if (!detached || detached.openSeq !== openSeq || detached.page !== page) return false;
+			if (!isDetachedPageValid(state, detached, page, openSeq)) {
+				if (detached) releaseDetachedPage(state.detachedPages, index);
+				return false;
+			}
 			const shell = pageView.pageShell(index);
 			if (!shell || shell.classList.contains("rendered")) return false;
 			pageView.mountPageSVG(index, page, openSeq, false);
@@ -4998,7 +5047,7 @@ export function createPageView(context) {
 			}
 		},
 
-		async patchChangedPages(changedSet, targetPageIndex, openSeq, skipScroll = false, dirtyByPage = null) {
+		async patchChangedPages(changedSet, targetPageIndex, openSeq, skipScroll = false, dirtyByPage = null, beforeMount = null) {
 			const state = context.state;
 			const pairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(targetPageIndex) : -1;
 			const viewerRect = context.el.viewerPanel.getBoundingClientRect();
@@ -5020,9 +5069,7 @@ export function createPageView(context) {
 				const { idx, shell } = offscreen[i];
 				releaseDeferredPagePayloads(state.pageCache.get(idx));
 				state.pageCache.delete(idx);
-				const prevDetached = state.detachedPages.get(idx);
-				if (prevDetached) releaseFragmentCanvas(prevDetached.fragment);
-				state.detachedPages.delete(idx);
+				releaseDetachedPage(state.detachedPages, idx);
 				context.canvasEditor.detachPage(idx);
 				if (shell) {
 					const surface = shellSurface(shell);
@@ -5046,6 +5093,7 @@ export function createPageView(context) {
 					if (loaded.length > 1) {
 						await new Promise(resolve => requestAnimationFrame(() => {
 							if (openSeq === state.openSeq) {
+								beforeMount?.();
 								for (const [idx, page] of loaded) {
 									if (page) pageView.mountPageSVG(idx, page, openSeq, null, { patch: true, dirtyObjectIds: dirtyByPage?.get(idx) || null });
 								}
@@ -5054,10 +5102,13 @@ export function createPageView(context) {
 						}));
 						if (openSeq !== state.openSeq) return;
 					} else {
+						beforeMount?.();
 						for (const [idx, page] of loaded) {
 							if (page) pageView.mountPageSVG(idx, page, openSeq, null, { patch: true, dirtyObjectIds: dirtyByPage?.get(idx) || null });
 						}
 					}
+				} else {
+					beforeMount?.();
 				}
 				if (!skipScroll && targetPageIndex >= 0 && !visible.includes(targetPageIndex)) {
 					await pageView.renderPage(targetPageIndex, { openSeq, keepBusy: true, waitPair: true, fit: false });
@@ -7166,15 +7217,26 @@ export function createPageView(context) {
 					img.draggable = false;
 					img.alt = "";
 					img._blobUrl = blobUrl;
+					let failed = false;
+					img.addEventListener("error", () => {
+						failed = true;
+						if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+						revokeThumbNode(img);
+					}, { once: true });
 					img.src = blobUrl;
 					if (prevNode && typeof img.decode === "function") {
 						container.dataset.pendingRenderKey = renderKey;
-						img.decode().catch(() => {}).then(() => {
-							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) {
+						img.decode().then(() => {
+							if (failed || openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey || !img.complete || img.naturalWidth <= 0) {
+								if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
 								revokeThumbNode(img);
 								return;
 							}
 							commitThumbNode(img, resolvedPage);
+						}, () => {
+							failed = true;
+							if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+							revokeThumbNode(img);
 						});
 					} else {
 						commitThumbNode(img, resolvedPage);
@@ -7201,12 +7263,23 @@ export function createPageView(context) {
 						img.decoding = "async";
 						img.draggable = false;
 						img.alt = "";
+						let failed = false;
+						img.addEventListener("error", () => {
+							failed = true;
+							if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+						}, { once: true });
 						img.src = imageEntry.url;
 						if (prevNode && typeof img.decode === "function") {
 							container.dataset.pendingRenderKey = renderKey;
-							img.decode().catch(() => {}).then(() => {
-								if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) return;
+							img.decode().then(() => {
+								if (failed || openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey || !img.complete || img.naturalWidth <= 0) {
+									if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+									return;
+								}
 								commitThumbNode(img, resolvedPage);
+							}, () => {
+								failed = true;
+								if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
 							});
 						} else {
 							commitThumbNode(img, resolvedPage);
@@ -7224,7 +7297,10 @@ export function createPageView(context) {
 					img.draggable = false;
 					img.alt = "";
 					img._blobUrl = blobUrl;
+					let blobFailed = false;
 					img.addEventListener("error", () => {
+						blobFailed = true;
+						if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
 						revokeThumbNode(img);
 						if (img.parentNode !== container || openSeq !== context.state.openSeq) return;
 						try {
@@ -7243,12 +7319,17 @@ export function createPageView(context) {
 					img.src = blobUrl;
 					if (thumbSVGNode(container) && typeof img.decode === "function") {
 						container.dataset.pendingRenderKey = renderKey;
-						img.decode().catch(() => {}).then(() => {
-							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) {
+						img.decode().then(() => {
+							if (blobFailed || openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey || !img.complete) {
+								if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
 								revokeThumbNode(img);
 								return;
 							}
 							commitThumbNode(img, resolvedPage);
+						}, () => {
+							blobFailed = true;
+							if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+							revokeThumbNode(img);
 						});
 					} else {
 						commitThumbNode(img, resolvedPage);
@@ -8274,6 +8355,11 @@ export function createPageView(context) {
 
 		stashVisiblePagesForTabSwitch(targetState = context.state) {
 			if (!targetState) return;
+			if (targetState.editing) {
+				context.canvasEditor?.closeText?.(true);
+				context.canvasEditor?.closeCrop?.();
+				context.canvasEditor?.cancel?.();
+			}
 			if (targetState.thumbnailWindow?.nodes.size) {
 				for (const [index, button] of targetState.thumbnailWindow.nodes) {
 					const thumb = thumbPaper(button);
@@ -8291,7 +8377,7 @@ export function createPageView(context) {
 					}
 				}
 			}
-			if (targetState.editing || !targetState.pageWindow?.nodes.size) return;
+			if (!targetState.pageWindow?.nodes.size) return;
 			const rt = getRuntimeState(targetState);
 			const keepIndices = new Set();
 			const start = pageView.pageGroupStart(targetState.pageIndex);
@@ -8300,6 +8386,8 @@ export function createPageView(context) {
 			for (const idx of targetState.visiblePages) {
 				if (pageView.isPageInViewport(idx, targetState.pageWindow)) keepIndices.add(idx);
 			}
+			const isEditing = Boolean(targetState.editing);
+			const docRev = isEditing ? (targetState.editorInfo?.revision ?? null) : null;
 			const nextDetached = new Map();
 			for (const index of keepIndices) {
 				if (rt.svgMountTasks.has(index)) {
@@ -8310,6 +8398,7 @@ export function createPageView(context) {
 				if (!shell?.classList.contains("rendered")) continue;
 				const cachedPage = targetState.pageCache.get(index);
 				if (!cachedPage || cachedPage.previewOnly) continue;
+				if (isEditing && targetState.editorInfo && !(cachedPage.hasEditorObjects && (targetState.renderMode !== "svg" || cachedPage.hasObjectIDs))) continue;
 				const surface = shellSurface(shell);
 				if (!surface || hasSurfaceMedia(targetState.mediaPlayers, surface)) continue;
 				const art = surfaceArtwork(surface);
@@ -8321,16 +8410,25 @@ export function createPageView(context) {
 				const fragment = document.createDocumentFragment();
 				while (surface.firstChild) {
 					const child = surface.firstChild;
-					if (child.classList?.contains("search-highlight") || child.classList?.contains("region-highlight") || child.classList?.contains("text-layer")) child.remove();
-					else fragment.append(child);
+					const cls = child.classList;
+					if (cls?.contains("search-highlight") || cls?.contains("region-highlight") || cls?.contains("text-layer")
+						|| cls?.contains("edit-layer") || cls?.contains("edit-selection") || cls?.contains("edit-crop")
+						|| cls?.contains("edit-preview") || cls?.contains("edit-drag-overlay") || cls?.contains("edit-text")
+						|| cls?.contains("edit-hf-layer") || cls?.contains("edit-ink-preview")) {
+						child.remove();
+					} else {
+						fragment.append(child);
+					}
 				}
-				nextDetached.set(index, { openSeq: targetState.openSeq, page: cachedPage, fragment, nodeCount, textPending: true });
+				nextDetached.set(index, { openSeq: targetState.openSeq, page: cachedPage, fragment, nodeCount, textPending: true, editing: isEditing, docRev });
 				rt.hydratedTextPages.delete(index);
 				surface._page = null;
 				shell.classList.remove("rendered");
 			}
 			for (const [oldIdx, oldEntry] of targetState.detachedPages) {
-				if (!nextDetached.has(oldIdx)) releaseFragmentCanvas(oldEntry?.fragment);
+				if (!nextDetached.has(oldIdx) || nextDetached.get(oldIdx)?.fragment !== oldEntry?.fragment) {
+					releaseFragmentCanvas(oldEntry?.fragment);
+				}
 			}
 			targetState.detachedPages.clear();
 			for (const [idx, entry] of nextDetached) targetState.detachedPages.set(idx, entry);
@@ -8361,7 +8459,7 @@ export function createPageView(context) {
 			const backgroundTabs = context.tabs.filter(tab => tab !== context.activeTab).sort((a, b) => b.touched - a.touched);
 			for (let i = 1; i < backgroundTabs.length; i++) {
 				clearDetachedThumbs(backgroundTabs[i].state);
-				if (i >= 2) backgroundTabs[i].state.detachedPages?.clear();
+				if (i >= 2) clearDetachedPages(backgroundTabs[i].state.detachedPages);
 			}
 			let total = 0;
 			for (const tab of context.tabs) total += bytes(tab);

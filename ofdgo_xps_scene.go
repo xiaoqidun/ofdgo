@@ -355,19 +355,6 @@ func xpsCountDrawOps(elem xpsgo.Element, limit int) int {
 	}
 }
 
-// xpsClampByte 将[0,1]浮点值夹紧量化为0-255字节
-// 入参: v 浮点值
-// 返回: int 整数通道值
-func xpsClampByte(v float64) int {
-	if math.IsNaN(v) || v <= 0 {
-		return 0
-	}
-	if v >= 1 {
-		return 255
-	}
-	return int(math.Round(v * 255))
-}
-
 // glyphOutlinesComplete 判断字形事件是否具备完整可用的矢量轮廓，避免纯位图字体或缺失轮廓被静默丢弃
 // 入参: ev 字形绘制事件
 // 返回: bool 轮廓是否完整可用
@@ -775,7 +762,7 @@ func pngHasCICP(data []byte) bool {
 }
 
 // encodeXPSImportedImageContext 按压缩选项将解码后的NRGBA图像使用gfxgo编码为最优JPEG或紧凑无损PNG
-// 入参: ctx 取消Context, img NRGBA图像, compression 压缩配置
+// 入参: ctx 取消上下文, img NRGBA图像, compression 压缩配置
 // 返回: []byte 编码字节, error 编码或取消错误
 func encodeXPSImportedImageContext(ctx context.Context, img *image.NRGBA, compression CompressionOptions) ([]byte, error) {
 	stats := pdfInspectImage(img)
@@ -1054,7 +1041,7 @@ func (c *xpsSceneConverter) onDiagnostic(diag xpsgo.Diagnostic) {
 }
 
 // onEnterGroup 处理Canvas与VisualBrush隔离组，对需要组混合或带OpacityMask的子树执行局部光栅回退
-// 入参: ctx 取消Context, ev 隔离组进入事件
+// 入参: ctx 取消上下文, ev 隔离组进入事件
 // 返回: error 遍历错误或xpsgo.ErrSkipGroup
 func (c *xpsSceneConverter) onEnterGroup(ctx context.Context, ev xpsgo.WalkGroupEvent) error {
 	if err := ctx.Err(); err != nil {
@@ -1108,7 +1095,7 @@ func (c *xpsSceneConverter) onEnterGroup(ctx context.Context, ev xpsgo.WalkGroup
 }
 
 // onLeaveGroup 退出隔离组并检查取消状态
-// 入参: ctx 取消Context, ev 隔离组离开事件
+// 入参: ctx 取消上下文, ev 隔离组离开事件
 // 返回: error 取消错误
 func (c *xpsSceneConverter) onLeaveGroup(ctx context.Context, _ xpsgo.WalkGroupEvent) error {
 	c.clearPendingImageLink()
@@ -1116,7 +1103,7 @@ func (c *xpsSceneConverter) onLeaveGroup(ctx context.Context, _ xpsgo.WalkGroupE
 }
 
 // onPath 将XPS路径绘制事件转换为OFD PathObject，支持局部光栅回退与复杂描边展开
-// 入参: ctx 取消Context, ev 路径绘制事件
+// 入参: ctx 取消上下文, ev 路径绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) error {
 	if err := ctx.Err(); err != nil {
@@ -1220,7 +1207,7 @@ func (c *xpsSceneConverter) onPath(ctx context.Context, ev xpsgo.WalkPathEvent) 
 }
 
 // emitFilledGeometry 将填充几何与画刷输出为OFD PathObject
-// 入参: ctx 取消Context, geo XPS几何, pageMatrix 变换到毫米页面坐标的矩阵, brush 填充画刷, state 图形状态, opacity 累计不透明度, actions 附加动作, fallbackElem 画刷光栅回退时的原始元素
+// 入参: ctx 取消上下文, geo XPS几何, pageMatrix 变换到毫米页面坐标的矩阵, brush 填充画刷, state 图形状态, opacity 累计不透明度, actions 附加动作, fallbackElem 画刷光栅回退时的原始元素
 // 返回: bool 是否触发整体元素光栅回退, error 转换错误
 func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.Geometry, pageMatrix xpsgo.Matrix, brush *xpsgo.Brush, state xpsgo.WalkState, opacity float64, actions []Action, fallbackElem xpsgo.Element) (bool, error) {
 	bounds, ok := codecxps.GeometryBounds(geo, pageMatrix)
@@ -1294,7 +1281,7 @@ func (c *xpsSceneConverter) emitFilledGeometry(ctx context.Context, geo *xpsgo.G
 }
 
 // emitStrokedPath 将常规均匀描边路径输出为OFD PathObject
-// 入参: ctx 取消Context, ev 路径事件, pageMatrix 页面毫米矩阵, effMatrix 有效几何矩阵, actions 附加动作
+// 入参: ctx 取消上下文, ev 路径事件, pageMatrix 页面毫米矩阵, effMatrix 有效几何矩阵, actions 附加动作
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitStrokedPath(ctx context.Context, ev xpsgo.WalkPathEvent, pageMatrix, effMatrix xpsgo.Matrix, actions []Action) error {
 	bounds, ok := codecxps.GeometryBounds(ev.Data, pageMatrix)
@@ -1571,7 +1558,7 @@ func (c *xpsSceneConverter) buildClipsWithExtra(stack []xpsgo.WalkClip, extra *x
 }
 
 // rasterizeElement 通过SceneSource.RenderElementMapped将复杂元素隔离光栅化为定位精确的OFD图像对象
-// 入参: ctx 取消Context, elem XPS视觉元素, state 图形状态
+// 入参: ctx 取消上下文, elem XPS视觉元素, state 图形状态
 // 返回: error 渲染或编码错误
 func (c *xpsSceneConverter) rasterizeElement(ctx context.Context, elem xpsgo.Element, state xpsgo.WalkState) error {
 	rendered, err := c.importer.source.RenderElementMapped(ctx, elem, state, &xpsgo.RenderOptions{DPI: c.importer.rasterDPI, Limits: xpsgo.RenderLimits{MaxImagePixels: xpsMaxImagePixels}})
@@ -1608,7 +1595,7 @@ func (c *xpsSceneConverter) rasterizeElement(ctx context.Context, elem xpsgo.Ele
 }
 
 // rasterizePathGeometry 构造临时Path节点并执行局部隔离光栅回退
-// 入参: ctx 取消Context, geo 路径几何, fill 填充画刷, state 图形状态
+// 入参: ctx 取消上下文, geo 路径几何, fill 填充画刷, state 图形状态
 // 返回: error 渲染错误
 func (c *xpsSceneConverter) rasterizePathGeometry(ctx context.Context, geo *xpsgo.Geometry, fill *xpsgo.Brush, state xpsgo.WalkState) error {
 	tmp := xpsgo.NewPath(geo)
@@ -1617,7 +1604,7 @@ func (c *xpsSceneConverter) rasterizePathGeometry(ctx context.Context, geo *xpsg
 }
 
 // resolveActions 将元素声明的NavigateURI解析为OFD跳转或外部URI动作列表
-// 入参: ctx 取消Context, state 图形状态
+// 入参: ctx 取消上下文, state 图形状态
 // 返回: []Action 动作列表
 func (c *xpsSceneConverter) resolveActions(ctx context.Context, state xpsgo.WalkState) []Action {
 	if state.NavigateURI == "" {
@@ -1646,7 +1633,7 @@ func (c *xpsSceneConverter) deferStreamLinkIfNeeded(state xpsgo.WalkState, actio
 }
 
 // resolveGlyphOutlines 仅在必须退化为矢量轮廓时按需单行解析字形几何，命中xpsgo跨页轮廓缓存
-// 入参: ctx 取消Context, ev 字形绘制事件
+// 入参: ctx 取消上下文, ev 字形绘制事件
 // 返回: xpsgo.WalkGlyphsEvent 附带轮廓的事件, bool 轮廓是否完整可用, error 取消错误
 func (c *xpsSceneConverter) resolveGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) (xpsgo.WalkGlyphsEvent, bool, error) {
 	if glyphOutlinesComplete(ev) {
@@ -1667,7 +1654,7 @@ func (c *xpsSceneConverter) resolveGlyphOutlines(ctx context.Context, ev xpsgo.W
 }
 
 // onGlyphs 将XPS字形序列转换为OFD TextObject，支持ODTTF解混淆、TTC拆面、字形簇与轮廓回退
-// 入参: ctx 取消Context, ev 字形绘制事件
+// 入参: ctx 取消上下文, ev 字形绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
 	if err := ctx.Err(); err != nil {
@@ -1734,7 +1721,7 @@ func (c *xpsSceneConverter) onGlyphs(ctx context.Context, ev xpsgo.WalkGlyphsEve
 }
 
 // emitTextWithExactPositions 构建带精确定位、字体模拟与最小必要CGTransform映射的OFD TextObject
-// 入参: ctx 取消Context, ev 字形绘制事件, font 已注册字体
+// 入参: ctx 取消上下文, ev 字形绘制事件, font 已注册字体
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev xpsgo.WalkGlyphsEvent, font *xpsImportedFont) error {
 	sizeMM := ev.FontSize * codecxps.MMPerUnit
@@ -1847,7 +1834,7 @@ func (c *xpsSceneConverter) emitTextWithExactPositions(ctx context.Context, ev x
 }
 
 // emitGlyphOutlines 将字形矢量轮廓直接输出为OFD PathObject集合
-// 入参: ctx 取消Context, ev 字形绘制事件
+// 入参: ctx 取消上下文, ev 字形绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) emitGlyphOutlines(ctx context.Context, ev xpsgo.WalkGlyphsEvent) error {
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
@@ -1880,7 +1867,7 @@ func (c *xpsSceneConverter) emitGlyphOutlines(ctx context.Context, ev xpsgo.Walk
 }
 
 // onImage 将XPS ImageBrush驱动的图像绘制事件转换为OFD ImageObject或平铺图案路径
-// 入参: ctx 取消Context, ev 图像绘制事件
+// 入参: ctx 取消上下文, ev 图像绘制事件
 // 返回: error 转换错误
 func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent) error {
 	if err := ctx.Err(); err != nil {
@@ -1997,7 +1984,7 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 	imgObj.CTM = codecxps.FormatMatrix(ctm)
 	imgObj.ResourceID = resID
 	imgObj.Actions = actions
-	alphaByte := xpsClampByte(ev.State.Opacity)
+	alphaByte := clampUnitByte(ev.State.Opacity)
 	if alphaByte < 255 {
 		imgObj.Alpha = c.arena.allocInt(alphaByte)
 	}
@@ -2014,7 +2001,7 @@ func (c *xpsSceneConverter) onImage(ctx context.Context, ev xpsgo.WalkImageEvent
 }
 
 // loadFont 读取、解混淆并拆包XPS字体，按内容哈希去重注册至OFD编辑器，并发模式下写入页级暂存区
-// 入参: ctx 取消Context, fontURI 字体部件URI, collectionIndex TTC面索引, hasCollection 是否声明集合索引
+// 入参: ctx 取消上下文, fontURI 字体部件URI, collectionIndex TTC面索引, hasCollection 是否声明集合索引
 // 返回: *xpsImportedFont 已注册或暂存字体记录, error 加载或解析错误
 func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIndex uint32, hasCollection bool) (*xpsImportedFont, error) {
 	baseURI, _, _ := strings.Cut(fontURI, "#")
@@ -2123,7 +2110,7 @@ func (p *xpsImporter) loadFont(ctx context.Context, fontURI string, collectionIn
 }
 
 // decodeXPSImage 读取并按压缩与色彩策略直通或解码编码XPS图像部件
-// 入参: ctx 取消Context, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
+// 入参: ctx 取消上下文, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
 // 返回: *xpsCachedImage 缓存图像结果, error 读取、解码或编码错误
 func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart string) (*xpsCachedImage, error) {
 	if profilePart == "" && p.compression.Mode != CompressionLossy {
@@ -2168,7 +2155,7 @@ func (p *xpsImporter) decodeXPSImage(ctx context.Context, imagePart, profilePart
 }
 
 // loadImage 读取XPS图像部件并按压缩与色彩策略直通或转码注册为OFD媒体资源，并发模式下写入页级暂存区
-// 入参: ctx 取消Context, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
+// 入参: ctx 取消上下文, imagePart 图像部件URI, profilePart 可选外部ICC部件URI
 // 返回: string 媒体资源ID或占位标识, error 解码或注册错误
 func (p *xpsImporter) loadImage(ctx context.Context, imagePart, profilePart string) (string, error) {
 	cacheKey := xpsImageCacheKey{imagePart: imagePart, profilePart: profilePart}

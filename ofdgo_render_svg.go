@@ -285,7 +285,7 @@ type svgPreviewConfig struct {
 	omitImageOrientationStyle bool
 }
 
-// renderCtxWriter 在流式编码写入路径按分块与字节步长检查Context取消
+// renderCtxWriter 在流式编码写入路径按分块与字节步长检查上下文取消
 type renderCtxWriter struct {
 	ctx     context.Context
 	w       io.Writer
@@ -436,7 +436,7 @@ type svgTemplateKey struct {
 	renderingStamp  bool
 }
 
-// svgTemplateFragment 保存可复用的模板页SVG片段、关联外部资源、裁剪定义、字形定义、命名空间化局部定义与本地文本运行
+// svgTemplateFragment 保存可复用的模板页SVG片段、关联外部资源、裁剪定义、字形定义、命名空间化局部定义与本地TextRun
 type svgTemplateFragment struct {
 	markup      []byte
 	rawDefs     []byte
@@ -1135,9 +1135,9 @@ func RenderStampToSVG(ctx context.Context, stamp Stamp, writer io.Writer, option
 	return renderer.RenderToSVGContext(ctx, page, writer)
 }
 
-// cloneTextRuns 复制文本运行切片，隔离共享模板缓存与调用方回调修改
-// 入参: runs 原始文本运行切片
-// 返回: []TextRun 独立文本运行切片
+// cloneTextRuns 复制TextRun切片，隔离共享模板缓存与调用方回调修改
+// 入参: runs 原始TextRun切片
+// 返回: []TextRun 独立TextRun切片
 func cloneTextRuns(runs []TextRun) []TextRun {
 	if len(runs) == 0 {
 		return nil
@@ -1313,8 +1313,8 @@ func appendXMLEscaped(buf []byte, s string) []byte {
 	return append(buf, s[start:]...)
 }
 
-// sha256Context 按分块响应Context取消计算字节切片的SHA-256摘要
-// 入参: ctx 取消Context, data 输入字节
+// sha256Context 按分块响应上下文取消计算字节切片的SHA-256摘要
+// 入参: ctx 取消上下文, data 输入字节
 // 返回: [32]byte 摘要结果, error 取消错误
 func sha256Context(ctx context.Context, data []byte) ([32]byte, error) {
 	if ctx != nil {
@@ -2321,7 +2321,7 @@ func svgHash128Bytes(data []byte) (uint64, uint64) {
 }
 
 // writeMaphashPairBytes 按分块响应取消将字节切片同时写入双种子maphash状态器
-// 入参: ctx 取消Context, h1 哈希器1, h2 哈希器2, data 输入字节
+// 入参: ctx 取消上下文, h1 哈希器1, h2 哈希器2, data 输入字节
 // 返回: bool 是否未取消且完成写入
 func writeMaphashPairBytes(ctx context.Context, h1, h2 *maphash.Hash, data []byte) bool {
 	const chunkSize = 256 << 10
@@ -2349,7 +2349,7 @@ func finishMaphashDigest(h1, h2 *maphash.Hash, tag, length uint64) [32]byte {
 }
 
 // writeDigestBytes 按分块响应取消并将像素或编码字节写入哈希计算器
-// 入参: ctx 取消Context, h 哈希实例, data 输入字节
+// 入参: ctx 取消上下文, h 哈希实例, data 输入字节
 // 返回: bool 是否未取消并完成写入
 func writeDigestBytes(ctx context.Context, h hash.Hash, data []byte) bool {
 	for len(data) > 0 {
@@ -2364,7 +2364,7 @@ func writeDigestBytes(ctx context.Context, h hash.Hash, data []byte) bool {
 }
 
 // materializeSVGImage 将延迟或包装像素图像转为标准缓冲，透传常见内存布局与1-bit打包位图以控制体积与内存
-// 入参: ctx 取消Context, img 原始图像, limit 允许物化的像素字节上限
+// 入参: ctx 取消上下文, img 原始图像, limit 允许物化的像素字节上限
 // 返回: image.Image 标准内存图像或原图, error 取消错误
 func materializeSVGImage(ctx context.Context, img image.Image, limit int) (image.Image, error) {
 	switch img.(type) {
@@ -2411,7 +2411,7 @@ func materializeSVGImage(ctx context.Context, img image.Image, limit int) (image
 }
 
 // svgPixelDigest 对编码图像或标准像素缓冲使用高速128位双种子maphash计算进程内去重摘要，不展开延迟图像
-// 入参: ctx 取消Context, img 原始图像, limit 可参与缓存的像素字节上限
+// 入参: ctx 取消上下文, img 原始图像, limit 可参与缓存的像素字节上限
 // 返回: [32]byte 内容摘要, bool 是否为支持的图像布局
 func svgPixelDigest(ctx context.Context, img image.Image, limit int) ([32]byte, bool) {
 	if limit <= 0 {
@@ -3108,7 +3108,7 @@ func (r *Renderer) renderSVGContext(ctx context.Context, page *PageContent, writ
 }
 
 // renderSVGPage 基于原生页面遍历流式输出SVG与分离资源，常规页面聚合顶部defs并池化访问器与缓冲
-// 入参: ctx 取消Context, page 页面内容, writer 输出流, externalImages 是否分离图片, objects 是否输出对象分组
+// 入参: ctx 取消上下文, page 页面内容, writer 输出流, externalImages 是否分离图片, objects 是否输出对象分组
 // 返回: SVGResources 外部资源, error 渲染或写入错误
 func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer io.Writer, externalImages, objects bool) (SVGResources, error) {
 	prevCtx := r.pageContext
@@ -3426,7 +3426,7 @@ func (o SVGPathMergeOptions) normalize() SVGPathMergeOptions {
 }
 
 // RenderSVG 使用默认后端输出SVG，按模式保留资源、路径合并与对象分组
-// 入参: ctx 取消Context, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容, writer 输出流, mode 资源模式
 // 返回: SVGResources 外部资源, error 错误信息
 func (DefaultBackend) RenderSVG(ctx context.Context, r *Renderer, page *PageContent, writer io.Writer, mode SVGMode) (SVGResources, error) {
 	if r == nil {
@@ -3745,7 +3745,7 @@ func (v *svgPageVisitor) EndTransparencyGroup() {
 	}
 }
 
-// renderTemplatePage 按模板页、精度与合并模式缓存并复用模板SVG片段及关联文本运行
+// renderTemplatePage 按模板页、精度与合并模式缓存并复用模板SVG片段及关联文本片段
 // 入参: template 模板页内容, offsetX 水平偏移, offsetY 垂直偏移, pageOrigin 页面原点变换
 // 返回: bool 是否已由缓存处理, error 渲染或写入错误
 func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix) (bool, error) {
@@ -3863,7 +3863,7 @@ func (v *svgPageVisitor) renderTemplatePage(template *PageContent, offsetX, offs
 	return true, v.appendTemplateFragment(frag)
 }
 
-// appendTemplateFragment 将缓存的模板SVG片段及图片、裁剪定义、命名空间化局部定义与本地文本运行合并到当前输出流
+// appendTemplateFragment 将缓存的模板SVG片段及图片、裁剪定义、命名空间化局部定义与本地TextRun合并到当前输出流
 // 入参: frag 模板片段
 // 返回: error 写入错误
 func (v *svgPageVisitor) appendTemplateFragment(frag *svgTemplateFragment) error {
@@ -7846,7 +7846,7 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 	return v.err
 }
 
-// writeBase64 使用64KB复用缓冲分块编码并流式写出Base64文本，响应Context取消
+// writeBase64 使用64KB复用缓冲分块编码并流式写出Base64文本，响应上下文取消
 // 入参: dst 输出流, data 原始二进制字节
 // 返回: error 写入或取消错误
 func (v *svgPageVisitor) writeBase64(dst io.Writer, data []byte) error {
@@ -8636,7 +8636,7 @@ func (v *svgPageVisitor) isKnownResource(name string) bool {
 	return v.knownResource != nil && v.knownResource(name)
 }
 
-// Write 按32KB分块与写次数步长检查Context取消并将数据写入底层流
+// Write 按32KB分块与写次数步长检查上下文取消并将数据写入底层流
 // 入参: p 待写入字节切片
 // 返回: int 实际写入字节数, error 取消或写入错误
 func (w *renderCtxWriter) Write(p []byte) (int, error) {

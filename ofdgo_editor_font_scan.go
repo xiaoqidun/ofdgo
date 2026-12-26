@@ -524,7 +524,7 @@ func editorDocumentViewContext(ctx context.Context, reader *Reader, index int) (
 }
 
 // customTagsResourceSafeTracked 零建树单遍流式校验自定义标引资源安全性并收集涉及的标引文件路径
-// 入参: ctx 取消Context, reader 包阅读器, index 文档索引
+// 入参: ctx 取消上下文, reader 包阅读器, index 文档索引
 // 返回: bool 是否满足已知命名空间资源引用完整性, map[string]bool 涉及的标引包内路径集合, error 读取或取消错误
 func customTagsResourceSafeTracked(ctx context.Context, reader *Reader, index int) (bool, map[string]bool, error) {
 	view, err := editorDocumentViewContext(ctx, reader, index)
@@ -658,10 +658,11 @@ func isNonFontCleanupExt(name string) bool {
 }
 
 // apply 隔离其他文档及版本的共享文件，提交字体修改和路径引用
-// 入参: ctx 取消Context, changes 按原文件路径保存的修改
+// 入参: ctx 取消上下文, changes 按原文件路径保存的修改
 // 返回: error 引用扫描或XML修改错误
 func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byte) error {
-	view := *s.reader
+	view := s.reader.detachedCopy()
+	defer view.releaseZipScratch()
 	if s.index != view.documentIndex {
 		view.selectedVersion = nil
 	}
@@ -671,7 +672,7 @@ func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byt
 	if err != nil {
 		return err
 	}
-	next := *s.reader
+	next := s.reader.detachedCopy()
 	next.files = maps.Clone(next.files)
 	if next.files == nil {
 		next.files = make(map[string][]byte)
@@ -680,12 +681,16 @@ func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byt
 		next.files[next.resolvePackagePath(name)] = data
 	}
 	if err := next.initRootContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		next.releaseZipScratch()
 		return err
 	}
-	*s.reader = next
+	s.reader.releaseZipScratch()
+	next.releaseZipScratch()
+	*s.reader = *next
 	return nil
 }
 
@@ -993,7 +998,7 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 }
 
 // fontCleanupCandidate 检查字体目录与文件范围，按扩展名跳过明显非字体后仅将可识别字体交给引用清理流程
-// 入参: ctx 取消Context, name 包内文件路径
+// 入参: ctx 取消上下文, name 包内文件路径
 // 返回: bool 是否为候选字体, error 读取或取消错误
 func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, error) {
 	if isNonFontCleanupExt(name) {

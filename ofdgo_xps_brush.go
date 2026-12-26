@@ -52,7 +52,7 @@ func buildShdSegments(stops []xpsgo.ResolvedGradientStop, opacity float64) []Shd
 	segments := make([]ShdSegment, 0, len(stops))
 	for _, stop := range stops {
 		pos := clampUnit(stop.Offset)
-		alphaByte := xpsClampByte(clampUnit(stop.Color.Alpha) * clampUnit(opacity))
+		alphaByte := clampUnitByte(clampUnit(stop.Color.Alpha) * clampUnit(opacity))
 		var alphaPtr *int
 		if alphaByte < 255 {
 			a := alphaByte
@@ -83,7 +83,7 @@ func clampUnit(v float64) float64 {
 }
 
 // buildBrush 将XPS画刷转换为OFD填充色（纯色、ICC色、轴向渐变、径向渐变或平铺图案），无法无损表达时标记fallback
-// 入参: ctx 取消Context, brush XPS画刷, state 当前图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消上下文, brush XPS画刷, state 当前图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor OFD填充色, bool 是否需要局部光栅回退, error 解析错误
 func (p *xpsImporter) buildBrush(ctx context.Context, brush *xpsgo.Brush, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	if brush == nil {
@@ -119,11 +119,11 @@ func (p *xpsImporter) buildBrush(ctx context.Context, brush *xpsgo.Brush, state 
 }
 
 // buildSolidFillColor 将XPS纯色（sRGB、scRGB、ContextColor+ICC）转换为OFD FillColor，sRGB本地直算免加锁并复用ColorResolver
-// 入参: ctx 取消Context, basePart 相对ICC基准部件, value XPS颜色, opacity 额外不透明度
+// 入参: ctx 取消上下文, basePart 相对ICC基准部件, value XPS颜色, opacity 额外不透明度
 // 返回: *FillColor OFD纯色节点, error 色彩解析错误
 func (p *xpsImporter) buildSolidFillColor(ctx context.Context, basePart string, value xpsgo.Color, opacity float64) (*FillColor, error) {
 	if value.Space == xpsgo.ColorSRGB && len(value.Components) == 3 && finite(value.Alpha) && value.Alpha >= 0 && value.Alpha <= 1 && finite(value.Components[0]) && finite(value.Components[1]) && finite(value.Components[2]) && value.Components[0] >= 0 && value.Components[0] <= 1 && value.Components[1] >= 0 && value.Components[1] <= 1 && value.Components[2] >= 0 && value.Components[2] <= 1 {
-		alphaByte := xpsClampByte(value.Alpha * clampUnit(opacity))
+		alphaByte := clampUnitByte(value.Alpha * clampUnit(opacity))
 		if alphaByte <= 0 {
 			return nil, nil
 		}
@@ -133,7 +133,7 @@ func (p *xpsImporter) buildSolidFillColor(ctx context.Context, basePart string, 
 			alphaPtr = &a
 		}
 		return &FillColor{
-			Value: xpsFormatRGB(uint8(xpsClampByte(value.Components[0])), uint8(xpsClampByte(value.Components[1])), uint8(xpsClampByte(value.Components[2]))),
+			Value: xpsFormatRGB(uint8(clampUnitByte(value.Components[0])), uint8(clampUnitByte(value.Components[1])), uint8(clampUnitByte(value.Components[2]))),
 			Alpha: alphaPtr,
 		}, nil
 	}
@@ -156,10 +156,10 @@ func (p *xpsImporter) buildSolidFillColor(ctx context.Context, basePart string, 
 }
 
 // resolvedColorToFill 根据解算颜色生成保留ICC配置或标准sRGB的OFD FillColor，按配置URI缓存颜色空间ID免重读ICC
-// 入参: ctx 取消Context, basePart 基准部件, raw 原始颜色定义, resolved 已解算颜色, opacity 附加不透明度
+// 入参: ctx 取消上下文, basePart 基准部件, raw 原始颜色定义, resolved 已解算颜色, opacity 附加不透明度
 // 返回: *FillColor OFD填充色, error 颜色空间注册错误
 func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, raw xpsgo.Color, resolved xpsgo.ResolvedColor, opacity float64) (*FillColor, error) {
-	alphaByte := xpsClampByte(clampUnit(resolved.Alpha) * clampUnit(opacity))
+	alphaByte := clampUnitByte(clampUnit(resolved.Alpha) * clampUnit(opacity))
 	if alphaByte <= 0 {
 		return nil, nil
 	}
@@ -200,7 +200,7 @@ func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, 
 					if i > 0 {
 						out = append(out, ' ')
 					}
-					out = strconv.AppendInt(out, int64(xpsClampByte(comp)), 10)
+					out = strconv.AppendInt(out, int64(clampUnitByte(comp)), 10)
 				}
 				return &FillColor{
 					Value:      string(out),
@@ -243,7 +243,7 @@ func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, e
 }
 
 // buildLinearGradient 将XPS线性渐变转换为OFD AxialShd轴向渐变
-// 入参: ctx 取消Context, brush 线性渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消上下文, brush 线性渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor 轴向渐变填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	rg, err := p.source.ResolveGradientStops(ctx, brush, basePart, state, &xpsgo.GradientResolveOptions{ResampleScRGB: true})
@@ -326,7 +326,7 @@ func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brus
 }
 
 // buildRadialGradient 将XPS椭圆径向渐变按奇异值分解为OFD RadialShd离心率与旋转角
-// 入参: ctx 取消Context, brush 径向渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消上下文, brush 径向渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor 径向渐变填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	rg, err := p.source.ResolveGradientStops(ctx, brush, basePart, state, &xpsgo.GradientResolveOptions{ResampleScRGB: true})
@@ -413,7 +413,7 @@ func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brus
 }
 
 // buildTilePattern 将XPS平铺ImageBrush或VisualBrush转换为OFD Pattern图案填充，纯矢量TileTile画刷优先输出矢量单元格
-// 入参: ctx 取消Context, brush 平铺画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度
+// 入参: ctx 取消上下文, brush 平铺画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度
 // 返回: *FillColor 图案填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64) (*FillColor, bool, error) {
 	patInfo, err := xpsgo.ResolveBrushTilePattern(brush, state.Matrix)
@@ -466,7 +466,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		CTM:        codecxps.FormatNumbers(tileW, 0, 0, tileH, 0, 0),
 		ResourceID: resID,
 	}
-	alphaByte := xpsClampByte(opacity)
+	alphaByte := clampUnitByte(opacity)
 	if alphaByte < 255 {
 		a := alphaByte
 		cellImg.Alpha = &a
@@ -487,7 +487,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 }
 
 // buildVectorTileObjects 尝试将无复杂回退的纯矢量VisualBrush单元格直接转换为OFD矢量图元列表
-// 入参: ctx 取消Context, root 瓦片根视觉元素, basePart 资源基准部件, state 父级图形状态, viewboxToTile 视图到瓦片矩阵, opacity 累计不透明度
+// 入参: ctx 取消上下文, root 瓦片根视觉元素, basePart 资源基准部件, state 父级图形状态, viewboxToTile 视图到瓦片矩阵, opacity 累计不透明度
 // 返回: []GraphicObject 矢量图元列表, bool 是否可纯矢量表达, error 错误
 func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Element, basePart string, state xpsgo.WalkState, viewboxToTile xpsgo.Matrix, opacity float64) ([]GraphicObject, bool, error) {
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)

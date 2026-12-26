@@ -201,7 +201,7 @@ type associationState struct {
 	Error string `json:"error,omitempty"`
 }
 
-// engineDocGate 为单个会话提供支持Context取消的写优先读写屏障，隔离文档切换与资源令牌快照
+// engineDocGate 为单个会话提供支持上下文取消的写优先读写屏障，隔离文档切换与资源令牌快照
 type engineDocGate struct {
 	mu             sync.Mutex
 	readers        int
@@ -479,7 +479,7 @@ type richTextFontFrameEntry struct {
 }
 
 // Run 启动共用WebUI的原生入口
-// 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
+// 入参: ctx 运行上下文, paths 初始文件路径, dataDir 浏览器数据目录
 // 返回: error 启动或运行错误
 func Run(ctx context.Context, paths []string, dataDir string) error {
 	appOptions, winOptions, err := hostOptions(dataDir)
@@ -804,13 +804,28 @@ func shouldDeleteSVGStream(r *http.Request, size int64) bool {
 	return ok && start+length >= size
 }
 
+// isNavigationFetchHeaders 判断Fetch元数据请求头是否属于文档或嵌入式框架导航上下文
+// 入参: mode Sec-Fetch-Mode请求头值, dest Sec-Fetch-Dest请求头值
+// 返回: bool 是否为文档或框架导航上下文
+func isNavigationFetchHeaders(mode, dest string) bool {
+	if strings.EqualFold(strings.TrimSpace(mode), "navigate") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(dest)) {
+	case "document", "iframe", "frame", "embed", "object", "fencedframe":
+		return true
+	}
+	return false
+}
+
 // isNavigationRequest 判断请求是否为文档或框架导航
 // 入参: r 资源请求
 // 返回: bool 是否为导航请求
 func isNavigationRequest(r *http.Request) bool {
-	mode := r.Header.Get("Sec-Fetch-Mode")
-	dest := r.Header.Get("Sec-Fetch-Dest")
-	return mode == "navigate" || dest == "document" || dest == "iframe"
+	if r == nil {
+		return false
+	}
+	return isNavigationFetchHeaders(r.Header.Get("Sec-Fetch-Mode"), r.Header.Get("Sec-Fetch-Dest"))
 }
 
 // docResourceURL 生成文档只读资源的原生直读路径，内容更新时附带版本查询串破除浏览器强缓存
@@ -1000,14 +1015,14 @@ func associationError(err error) error {
 }
 
 // applicationUpdate 比较官网与当前构建版本，兼容语义版本号与时间戳格式，仅远程更新时返回true
-// 入参: ctx 请求Context, version 当前版本, endpoint 官网地址
+// 入参: ctx 请求上下文, version 当前版本, endpoint 官网地址
 // 返回: bool 是否有更新, error 检查错误
 func applicationUpdate(ctx context.Context, version, endpoint string) (bool, error) {
 	return applicationUpdateWithTransport(ctx, nil, version, endpoint)
 }
 
 // applicationUpdateWithTransport 使用可选传输层检查远程更新，并禁止HTTPS重定向降级为HTTP
-// 入参: ctx 请求Context, transport 可选HTTP传输层, version 当前版本, endpoint 官网地址
+// 入参: ctx 请求上下文, transport 可选HTTP传输层, version 当前版本, endpoint 官网地址
 // 返回: bool 是否有更新, error 检查错误
 func applicationUpdateWithTransport(ctx context.Context, transport http.RoundTripper, version, endpoint string) (bool, error) {
 	current, ok := parseBuildVersion(version)
@@ -1548,8 +1563,8 @@ func parsePrintOptions(args map[string]any) (guigo.PrintOptions, error) {
 	return options, nil
 }
 
-// copyFileContext 按1MiB分块复制随机读取源到目标写入器，每块检查Context取消状态
-// 入参: ctx 取消Context, dst 目标写入器, src 随机读取源, size 待复制字节数
+// copyFileContext 按1MiB分块复制随机读取源到目标写入器，每块检查上下文取消状态
+// 入参: ctx 取消上下文, dst 目标写入器, src 随机读取源, size 待复制字节数
 // 返回: error 读取、写入或取消错误
 func copyFileContext(ctx context.Context, dst io.Writer, src io.ReaderAt, size int64) error {
 	const chunkSize = 1 << 20
@@ -3534,8 +3549,8 @@ func (s *svgStreamStore) deleteFromLocked(id string, items map[string]*svgStream
 	return true
 }
 
-// rlock 获取会话文档读锁并在有写者等待时让步，支持Context取消
-// 入参: ctx 取消Context
+// rlock 获取会话文档读锁并在有写者等待时让步，支持上下文取消
+// 入参: ctx 取消上下文
 // 返回: error 取消错误
 func (g *engineDocGate) rlock(ctx context.Context) error {
 	for {
@@ -3572,8 +3587,8 @@ func (g *engineDocGate) runlock() {
 	g.mu.Unlock()
 }
 
-// lock 获取会话文档写锁并等待既有读任务结束，支持Context取消
-// 入参: ctx 取消Context
+// lock 获取会话文档写锁并等待既有读任务结束，支持上下文取消
+// 入参: ctx 取消上下文
 // 返回: error 取消错误
 func (g *engineDocGate) lock(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -3882,7 +3897,7 @@ func (h *host) engineGateLocked(id string) *engineDocGate {
 }
 
 // rebuildEvictedPrintStream 按需并发单飞重建因超过缓存上限被淘汰的打印纸面SVG并尝试回填缓存
-// 入参: ctx 请求Context, id 打印流标识
+// 入参: ctx 请求上下文, id 打印流标识
 // 返回: io.ReaderAt 随机读取器, io.ReadSeeker 顺序读取器, int64 字节大小, string 媒体类型, bool 是否重建成功
 func (h *host) rebuildEvictedPrintStream(ctx context.Context, id string) (io.ReaderAt, io.ReadSeeker, int64, string, bool) {
 	if h.svgStreams == nil {
@@ -3943,7 +3958,7 @@ func (h *host) rebuildEvictedPrintStream(ctx context.Context, id string) (io.Rea
 }
 
 // runPrintRebuildFlight 在后台执行单个被淘汰打印纸面SVG的实时渲染与缓存回填，供并发请求共享结果
-// 入参: ctx 重建任务Context, id 打印流标识, ref 重建元信息, flight 共享等待状态
+// 入参: ctx 重建任务上下文, id 打印流标识, ref 重建元信息, flight 共享等待状态
 func (h *host) runPrintRebuildFlight(ctx context.Context, id string, ref printSideRef, flight *printRebuildFlight) {
 	var svgBytes []byte
 	var svgText string
@@ -4031,7 +4046,7 @@ func (h *host) fastStreamResource(method, id string, wantPayload bool, rangeHead
 	}, true
 }
 
-// fastResource 在WebView原生线程同步直出纯内存文档资源、静态资产及16MiB以内内存流，免后台调度与管道拷贝
+// fastResource 在WebView原生线程同步直出纯内存静态资产，内部/__native/端点回退带完整请求头的资源路由校验Sec-Fetch导航上下文
 // 入参: method 请求方法, rawURL 完整请求地址或站内路径, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
 // 返回: *guigo.Resource 纯内存资源响应, bool 是否同步命中
 func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*guigo.Resource, bool) {
@@ -4041,43 +4056,6 @@ func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*g
 	urlPath, ok := extractFastURLPath(rawURL)
 	if !ok || strings.Contains(urlPath, "..") {
 		return nil, false
-	}
-	if strings.HasPrefix(urlPath, "/__native/resource/") {
-		rest := strings.TrimPrefix(urlPath, "/__native/resource/")
-		token, rawName, found := strings.Cut(rest, "/")
-		if !found || token == "" || rawName == "" || h.docResources == nil {
-			return nil, false
-		}
-		name, err := url.PathUnescape(rawName)
-		if err != nil || name == "" {
-			return nil, false
-		}
-		item, hit := h.docResources.get(token, name)
-		if !hit || (method == http.MethodGet && len(item.data) > fastResourceMaxBytes) {
-			return nil, false
-		}
-		res := buildMemoryResource(method, item.data, safeResourceMIME(item.mime, item.data), "private, max-age=31536000, immutable", "", rangeHeader)
-		return res, res != nil
-	}
-	if strings.HasPrefix(urlPath, "/__native/svg/") {
-		if ifNoneMatch != "" || h.svgStreams == nil {
-			return nil, false
-		}
-		id := strings.TrimPrefix(urlPath, "/__native/svg/")
-		if id == "" || strings.Contains(id, "/") {
-			return nil, false
-		}
-		return h.fastStreamResource(method, id, false, rangeHeader)
-	}
-	if strings.HasPrefix(urlPath, "/__native/payload/") {
-		if ifNoneMatch != "" || h.svgStreams == nil {
-			return nil, false
-		}
-		id := strings.TrimPrefix(urlPath, "/__native/payload/")
-		if id == "" || strings.Contains(id, "/") {
-			return nil, false
-		}
-		return h.fastStreamResource(method, id, true, rangeHeader)
 	}
 	if strings.HasPrefix(urlPath, "/__native/") {
 		return nil, false
@@ -4558,7 +4536,7 @@ func (h *host) sendPaths(names []string, event string) (bool, error) {
 }
 
 // receiveLaunch 接收已有进程转交的文件及激活请求
-// 入参: ctx 请求Context, data 文件路径消息
+// 入参: ctx 请求上下文, data 文件路径消息
 // 返回: error 接收错误
 func (h *host) receiveLaunch(ctx context.Context, data []byte) error {
 	var paths []string
@@ -4825,7 +4803,7 @@ func (h *host) applyWindowDragRegions(regions []guigo.Rect) error {
 }
 
 // notify 处理前端通过window.guigo.notify发出的单向无回包宿主通知，严格校验ofdgo.host.前缀并解耦UI阻塞调用
-// 入参: ctx 页面Context, name 通知名称, value 通知参数
+// 入参: ctx 页面上下文, name 通知名称, value 通知参数
 func (h *host) notify(ctx context.Context, name string, value any) {
 	if !strings.HasPrefix(name, "ofdgo.host.") {
 		return
@@ -4842,7 +4820,7 @@ func (h *host) notify(ctx context.Context, name string, value any) {
 }
 
 // call 执行宿主协议并保留业务结果结构
-// 入参: ctx 调用Context, name 方法名称, value 已解码参数
+// 入参: ctx 调用上下文, name 方法名称, value 已解码参数
 // 返回: any 调用结果, error 执行错误
 func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	args, ok := value.(map[string]any)
@@ -5469,7 +5447,7 @@ func (h *host) requestWindowClose(closeFn func() error) (bool, error) {
 }
 
 // callEngine 执行原生引擎业务调用，按rawMode选择单次原始流直出或传统桥接载荷返回
-// 入参: ctx 调用Context, args 请求参数映射, rawMode 是否启用callRaw单次原始流直出
+// 入参: ctx 调用上下文, args 请求参数映射, rawMode 是否启用callRaw单次原始流直出
 // 返回: any 调用结果或guigo.Result, error 执行错误
 func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool) (any, error) {
 	id, _ := args["engine"].(string)
@@ -5665,7 +5643,7 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 }
 
 // encodeRenderPageDirectRawMode 编码强类型页面直出帧并在允许重试时检测跨页淘汰导致的已知图像缺失
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, res 强类型页面渲染结果, allowRetry 是否允许检测缺失并触发重渲染
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, res 强类型页面渲染结果, allowRetry 是否允许检测缺失并触发重渲染
 // 返回: guigo.Result 原始流或安全托管响应, bool 是否需要重渲染补齐缺失图像, error 编码错误
 func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docToken string, res webui.DirectRenderPageResult, allowRetry bool) (guigo.Result, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -5900,7 +5878,7 @@ func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docT
 }
 
 // encodeCallRaw 将引擎调用结果编码为callRaw单次原始字节帧或无转义JSON直出响应，含托管临时资源时回退支持失败释放的安全响应路径
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, printToken 打印流令牌, callName 业务方法名, args 请求参数, result 原生调用结果
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, printToken 打印流令牌, callName 业务方法名, args 请求参数, result 原生调用结果
 // 返回: guigo.Result 原始流或安全托管响应, error 编码错误
 func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, printToken uint64, callName string, args []any, result map[string]any) (guigo.Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -6405,7 +6383,7 @@ func (h *host) encodePayloadFields(engineID, docToken string, data, out map[stri
 }
 
 // encodeRenderPage 对页面渲染结果执行零拷贝编码，图片与字体直连只读内存池，大SVG与大JSON载荷转为一次性自动释放流
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, result 原生渲染结果
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, result 原生渲染结果
 // 返回: any 零拷贝编码后的渲染响应, bool 是否包含需要托管释放的临时流或文件句柄
 func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, result map[string]any) (any, bool) {
 	data, ok := result["data"].(map[string]any)
@@ -6518,7 +6496,7 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 }
 
 // encodePageText 对并发按需提取的页面文字与注解结果执行零拷贝与64KiB大载荷流式编码
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, result 原生页面文本结果
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, result 原生页面文本结果
 // 返回: any 编码后的页面文本响应, bool 是否包含需要托管释放的临时流或文件句柄
 func (h *host) encodePageText(ctx context.Context, engineID, docToken string, result map[string]any) (any, bool) {
 	data, ok := result["data"].(map[string]any)
@@ -6565,7 +6543,7 @@ func (h *host) encodePageText(ctx context.Context, engineID, docToken string, re
 }
 
 // encodePrintSideAt 按指定纸面索引对打印纸面SVG结果执行零拷贝编码，支持超限淘汰后按需实时重建
-// 入参: ctx 页面Context, engineID 会话标识, printToken 打印流代数令牌, sideIdx 零基纸面索引, result 原生打印纸面结果
+// 入参: ctx 页面上下文, engineID 会话标识, printToken 打印流代数令牌, sideIdx 零基纸面索引, result 原生打印纸面结果
 // 返回: any 零拷贝编码后的纸面响应, bool 是否包含需要托管释放的临时流或文件句柄
 func (h *host) encodePrintSideAt(ctx context.Context, engineID string, printToken uint64, sideIdx int, result map[string]any) (any, bool) {
 	data, ok := result["data"].(map[string]any)
@@ -6632,7 +6610,7 @@ func (h *host) encodePrintSideAt(ctx context.Context, engineID string, printToke
 }
 
 // encodeRenderImagesTracked 将图片字节批量登记到只读文档内存池并报告是否回退写入了临时文件句柄
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 图片列表
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, value 图片列表
 // 返回: any 零拷贝图片描述列表, bool 是否写入了nativeFile回退句柄
 func (h *host) encodeRenderImagesTracked(ctx context.Context, engineID, docToken string, value any) (any, bool) {
 	items, ok := value.([]any)
@@ -6689,7 +6667,7 @@ func (h *host) encodeRenderImagesTracked(ctx context.Context, engineID, docToken
 }
 
 // encodeRenderFontsTracked 将字体字节批量登记到只读文档内存池并报告是否回退写入了临时文件句柄
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 字体列表
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, value 字体列表
 // 返回: any 零拷贝字体描述列表, bool 是否写入了nativeFile回退句柄
 func (h *host) encodeRenderFontsTracked(ctx context.Context, engineID, docToken string, value any) (any, bool) {
 	items, ok := value.([]any)
@@ -6760,7 +6738,7 @@ func (h *host) encodeRenderFontsTracked(ctx context.Context, engineID, docToken 
 }
 
 // encodeSVGFontData 将按需请求的字体字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, args 请求参数, result 原生响应
+// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, args 请求参数, result 原生响应
 // 返回: any 编码后的字体响应, bool 是否包含需要托管释放的临时文件句柄
 func (h *host) encodeSVGFontData(ctx context.Context, engineID, docToken string, args []any, result map[string]any) (any, bool) {
 	data, ok := result["data"].(map[string]any)
@@ -6783,7 +6761,7 @@ func (h *host) encodeSVGFontData(ctx context.Context, engineID, docToken string,
 }
 
 // encode 将二进制输出登记为页面资源并在顶层响应映射附加hasNativeFile短路标记，同时返回是否含托管临时资源
-// 入参: ctx 页面Context, value 原生调用结果
+// 入参: ctx 页面上下文, value 原生调用结果
 // 返回: any 包含资源描述的调用结果, bool 是否包含需要托管释放的临时流或文件句柄
 func (h *host) encode(ctx context.Context, value any) (any, bool) {
 	encoded, _, hasNative, hasManaged := h.encodeValueTracked(ctx, value)
@@ -6800,7 +6778,7 @@ func (h *host) encode(ctx context.Context, value any) (any, bool) {
 }
 
 // encodeValueTracked 以写时复制方式递归登记二进制句柄，同时精确跟踪nativeFile解码需求与临时资源托管需求
-// 入参: ctx 页面Context, value 任意结果节点
+// 入参: ctx 页面上下文, value 任意结果节点
 // 返回: any 编码后的结果节点, bool 是否发生字节替换, bool 是否需前端解码nativeFile/payload, bool 是否需宿主Discard托管清理
 func (h *host) encodeValueTracked(ctx context.Context, value any) (any, bool, bool, bool) {
 	switch v := value.(type) {
@@ -6938,7 +6916,7 @@ func (h *host) discard(value any) {
 }
 
 // openWriter 将授权目标转换为原生事务写入器
-// 入参: ctx 调用Context, value 目标句柄, name 输出文件名
+// 入参: ctx 调用上下文, value 目标句柄, name 输出文件名
 // 返回: io.WriteCloser 事务写入器, error 创建错误
 func (h *host) openWriter(ctx context.Context, value any, name string) (io.WriteCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -6990,7 +6968,7 @@ func (h *host) openWriter(ctx context.Context, value any, name string) (io.Write
 }
 
 // reserveOutput 为一次转换预留独立输出文件或目录
-// 入参: ctx 调用Context, request 输出请求
+// 入参: ctx 调用上下文, request 输出请求
 // 返回: webui.NativeOutputTarget 预留目标, error 创建错误
 func (h *host) reserveOutput(ctx context.Context, request webui.NativeOutputRequest) (webui.NativeOutputTarget, error) {
 	if err := ctx.Err(); err != nil {
@@ -7002,7 +6980,7 @@ func (h *host) reserveOutput(ctx context.Context, request webui.NativeOutputRequ
 }
 
 // cleanupOutput 回滚本次转换创建的输出入口
-// 入参: ctx 调用Context, target 预留目标
+// 入参: ctx 调用上下文, target 预留目标
 // 返回: error 清理错误
 func (h *host) cleanupOutput(ctx context.Context, target webui.NativeOutputTarget) error {
 	return h.files.remove(handleID(target.Destination), target.Name, true)
@@ -7032,8 +7010,8 @@ func (h *host) startReadFonts() {
 	})
 }
 
-// waitFonts 等待系统字体索引就绪并响应调用方Context取消
-// 入参: ctx 调用Context
+// waitFonts 等待系统字体索引就绪并响应调用方上下文取消
+// 入参: ctx 调用上下文
 // 返回: error 取消错误
 func (h *host) waitFonts(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -7057,7 +7035,7 @@ func (h *host) waitFonts(ctx context.Context) error {
 }
 
 // readFonts 扫描当前系统字体文件并借助标准缓存目录持久化元数据索引构建按需读取目录
-// 入参: ctx 宿主生命周期Context
+// 入参: ctx 宿主生命周期上下文
 // 返回: func() 可选的异步缓存落盘回调
 func (h *host) readFonts(ctx context.Context) func() {
 	cachePath := h.fontIndexPath
@@ -7068,7 +7046,7 @@ func (h *host) readFonts(ctx context.Context) func() {
 }
 
 // readFontsFromWithCache 借助持久化字体元数据缓存仅重解析新增或变更文件并按输入顺序稳定汇总目录
-// 入参: ctx 宿主生命周期Context, files 待扫描字体路径列表, cachePath 持久化缓存文件路径，空串禁用磁盘读写
+// 入参: ctx 宿主生命周期上下文, files 待扫描字体路径列表, cachePath 持久化缓存文件路径，空串禁用磁盘读写
 // 返回: func() 缓存需要更新时返回的落盘函数
 func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cachePath string) func() {
 	if ctx == nil {
@@ -7212,7 +7190,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 }
 
 // matchNativeLocalFontsByEngine 按会话标识在原生宿主内完成系统字体与当前文档缺失字体的闭环匹配
-// 入参: ctx 调用Context, engineID 会话标识, disabledArg 可选禁用字体主名称列表
+// 入参: ctx 调用上下文, engineID 会话标识, disabledArg 可选禁用字体主名称列表
 // 返回: map[string]any 匹配到的少量字体元数据与可用总数, error 匹配错误
 func (h *host) matchNativeLocalFontsByEngine(ctx context.Context, engineID string, disabledArg any) (map[string]any, error) {
 	if engineID == "" {
@@ -7233,7 +7211,7 @@ func (h *host) matchNativeLocalFontsByEngine(ctx context.Context, engineID strin
 }
 
 // matchNativeLocalFonts 使用宿主已扫描的系统字体别名表在Go内闭环匹配当前文档所需字体，仅返回命中子集
-// 入参: ctx 调用Context, engine 原生引擎会话, disabledArg 可选禁用字体主名称列表
+// 入参: ctx 调用上下文, engine 原生引擎会话, disabledArg 可选禁用字体主名称列表
 // 返回: map[string]any 包含availableCount和命中fonts子集的映射, error 匹配或取消错误
 func (h *host) matchNativeLocalFonts(ctx context.Context, engine *webui.NativeEngine, disabledArg any) (map[string]any, error) {
 	if err := h.waitFonts(ctx); err != nil {
@@ -7315,7 +7293,7 @@ func (h *host) readFontFile(path string) ([]byte, error) {
 }
 
 // selectDefaultFont 在原生宿主侧按偏好顺序与按需表级字形覆盖检查选定默认编辑字体索引，避免整文件读盘与跨IPC传输
-// 入参: ctx 调用Context, families 偏好字体族别名组, text 需完整覆盖的样本文字
+// 入参: ctx 调用上下文, families 偏好字体族别名组, text 需完整覆盖的样本文字
 // 返回: int 命中字体在h.fonts中的零基索引，无可用时返回-1, error 取消或字体加载错误
 func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text string) (int, error) {
 	if err := h.waitFonts(ctx); err != nil {
@@ -7404,8 +7382,8 @@ func (h *host) selectDefaultFont(ctx context.Context, families [][]string, text 
 	return fallback, nil
 }
 
-// loadFont 按转换请求并发去重读取并缓存单个系统字体，支持单个等待者Context取消提前返回
-// 入参: ctx 调用Context, name 字体别名对应的文件名
+// loadFont 按转换请求并发去重读取并缓存单个系统字体，支持单个等待者上下文取消提前返回
+// 入参: ctx 调用上下文, name 字体别名对应的文件名
 // 返回: []byte 字体数据, error 读取错误
 func (h *host) loadFont(ctx context.Context, name string) ([]byte, error) {
 	if err := h.waitFonts(ctx); err != nil {

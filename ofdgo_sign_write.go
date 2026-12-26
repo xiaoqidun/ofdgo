@@ -299,7 +299,7 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 }
 
 // signatureWriteOverlayPackage 基于只读底包与增量覆盖层流式计算摘要、生成签名并完成回验
-// 入参: ctx 取消Context, baseZipPtr 只读底包指针, encSourcePtr 加密只读源指针, overlay 增量覆盖层, removed 已删除条目集合, runtime 共享运行时, compatibility 非标准兼容选项, options 签名写入选项, index 文档索引, selectedVersion 选中版本标识
+// 入参: ctx 取消上下文, baseZipPtr 只读底包指针, encSourcePtr 加密只读源指针, overlay 增量覆盖层, removed 已删除条目集合, runtime 共享运行时, compatibility 非标准兼容选项, options 签名写入选项, index 文档索引, selectedVersion 选中版本标识
 // 返回: error 签名或回验错误
 func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, encSourcePtr **encryptedPackageSource, overlay map[string][]byte, removed map[string]bool, runtime *Runtime, compatibility CompatibilityOptions, options SignatureWriteOptions, index int, selectedVersion *string) error {
 	baseZip := *baseZipPtr
@@ -1641,11 +1641,12 @@ func signatureReportUnaffectedByOverlay(r *Reader, sigPath string, prev Signatur
 // 返回: []byte 原始字节, []byte 更新后字节，未改动时为nil, error 读取或编码错误
 func signatureUpdateVersionManifest(ctx context.Context, r *Reader, verLoc, replaceFrom, replaceTo string, addFiles []string, removeFiles map[string]bool) ([]byte, []byte, error) {
 	if r.fileIndex == nil && r.fastZip == nil && (r.zip != nil || r.encrypted != nil) {
-		indexed := *r
+		indexed := r.detachedCopy()
+		defer indexed.releaseZipScratch()
 		if err := indexed.indexPackageContext(ctx); err != nil {
 			return nil, nil, err
 		}
-		r = &indexed
+		r = indexed
 	}
 	data, err := r.readFileViewContext(ctx, verLoc)
 	if err != nil {
@@ -1758,7 +1759,7 @@ func deleteSignatureDigestCachePath(cache map[[2]string][]byte, name string) {
 }
 
 // signatureWriteProtectedNames 校验并收集其他文档及历史版本签名的全部受保护路径，不整块克隆大附件内容
-// 入参: ctx 取消Context, r 包阅读器, baseZip 底包归档, encSource 加密按需解密源, overlay 覆盖层, runtime 共享运行时, options 既有签名的验证选项
+// 入参: ctx 取消上下文, r 包阅读器, baseZip 底包归档, encSource 加密按需解密源, overlay 覆盖层, runtime 共享运行时, options 既有签名的验证选项
 // 返回: map[string]bool 不可改写的包内路径集合, error 读取或验签错误
 func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.Reader, encSource *encryptedPackageSource, overlay map[string][]byte, runtime *Runtime, options []SignatureVerifyOption) (map[string]bool, error) {
 	protected := make(map[string]bool)
@@ -2865,11 +2866,12 @@ func (r *Reader) sameDocRetainedListKeys(ctx context.Context, listPath string, l
 		if !usesList {
 			continue
 		}
-		verView := *r
+		verView := r.detachedCopy()
 		verView.versionInfo = &ver
 		verView.documentRoot = ver.DocRoot
 		verView.doc = nil
 		verEntries, verErr := verView.viewSignatureEntries(ctx, cleanList, list)
+		verView.releaseZipScratch()
 		if verErr != nil {
 			return nil, verErr
 		}
@@ -3248,42 +3250,48 @@ func (r *Reader) versionSignatureListBackupSets(ctx context.Context, sourceListP
 		if excludeVersionID != "" && ver.ID == excludeVersionID {
 			continue
 		}
-		verView := *r
-		verView.versionInfo = &ver
-		verView.documentRoot = ver.DocRoot
-		verView.doc = nil
-		origKeys := verView.versionMatchedSignatureKeys(ctx, cleanSource)
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		if len(origKeys) == 0 {
-			continue
-		}
-		own := verView.versionOwnSignatureListContext(ctx, ver, preferredDir)
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		full := own != ""
-		if full && own != cleanSource {
-			ownKeys := verView.versionMatchedSignatureKeys(ctx, own)
+		if err := func() error {
+			verView := r.detachedCopy()
+			defer verView.releaseZipScratch()
+			verView.versionInfo = &ver
+			verView.documentRoot = ver.DocRoot
+			verView.doc = nil
+			origKeys := verView.versionMatchedSignatureKeys(ctx, cleanSource)
 			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+				return err
 			}
-			for key := range origKeys {
-				if !ownKeys[key] {
-					full = false
-					break
+			if len(origKeys) == 0 {
+				return nil
+			}
+			own := verView.versionOwnSignatureListContext(ctx, ver, preferredDir)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			full := own != ""
+			if full && own != cleanSource {
+				ownKeys := verView.versionMatchedSignatureKeys(ctx, own)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				for key := range origKeys {
+					if !ownKeys[key] {
+						full = false
+						break
+					}
 				}
 			}
-		}
-		if full {
-			for key := range origKeys {
-				covered[key] = true
+			if full {
+				for key := range origKeys {
+					covered[key] = true
+				}
+			} else {
+				for key := range origKeys {
+					needed[key] = true
+				}
 			}
-		} else {
-			for key := range origKeys {
-				needed[key] = true
-			}
+			return nil
+		}(); err != nil {
+			return nil, nil, err
 		}
 	}
 	return covered, needed, ctx.Err()
@@ -3326,15 +3334,18 @@ func (r *Reader) hasVersionSignatureID(ctx context.Context, id, excludeList stri
 			return false, err
 		}
 		ver := versions[i]
-		verView := *r
+		verView := r.detachedCopy()
 		verView.versionInfo = &ver
 		verView.documentRoot = ver.DocRoot
 		verView.doc = nil
 		own := verView.versionOwnSignatureListContext(ctx, ver, preferredDir)
 		if own == "" || own == cleanExclude {
+			verView.releaseZipScratch()
 			continue
 		}
-		for key := range verView.versionMatchedSignatureKeys(ctx, own) {
+		matchedKeys := verView.versionMatchedSignatureKeys(ctx, own)
+		verView.releaseZipScratch()
+		for key := range matchedKeys {
 			if key[0] == id {
 				return true, nil
 			}
@@ -3769,17 +3780,23 @@ func (r *Reader) splitPrimaryVersionSignatures(ctx context.Context, listPath str
 		scope *versionSignatureScope
 	}
 	scopes := make([]versionScopeEntry, 0, len(versions))
+	defer func() {
+		for _, item := range scopes {
+			item.view.releaseZipScratch()
+		}
+	}()
 	for i := range versions {
 		ver := versions[i]
-		view := *r
+		view := r.detachedCopy()
 		view.versionInfo = &ver
 		view.documentRoot = ver.DocRoot
 		view.doc = nil
 		scope, err := view.buildVersionSignatureScope(ctx, listPath, list)
 		if err != nil {
+			view.releaseZipScratch()
 			return nil, nil, err
 		}
-		scopes = append(scopes, versionScopeEntry{view: &view, scope: scope})
+		scopes = append(scopes, versionScopeEntry{view: view, scope: scope})
 	}
 	var currentEntries []Signature
 	var otherEntries []Signature
@@ -3823,20 +3840,26 @@ func (r *Reader) matchSameDocOtherViewSignatures(ctx context.Context, listPath s
 		scope *versionSignatureScope
 	}
 	otherScopes := make([]versionScopeEntry, 0, len(versions))
+	defer func() {
+		for _, item := range otherScopes {
+			item.view.releaseZipScratch()
+		}
+	}()
 	for i := range versions {
 		ver := versions[i]
 		if ver.ID == r.versionInfo.ID {
 			continue
 		}
-		view := *r
+		view := r.detachedCopy()
 		view.versionInfo = &ver
 		view.documentRoot = ver.DocRoot
 		view.doc = nil
 		scope, scopeErr := view.buildVersionSignatureScope(ctx, cleanList, list)
 		if scopeErr != nil {
+			view.releaseZipScratch()
 			return nil, nil, scopeErr
 		}
-		otherScopes = append(otherScopes, versionScopeEntry{view: &view, scope: scope})
+		otherScopes = append(otherScopes, versionScopeEntry{view: view, scope: scope})
 	}
 	body := r.ofd.DocBody[r.documentIndex]
 	hasMain := strings.TrimSpace(body.DocRoot) != ""

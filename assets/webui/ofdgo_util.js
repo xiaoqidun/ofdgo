@@ -958,7 +958,7 @@ export function bindDropdownPointer(list, choose, onInteractEnd = null) {
 	};
 }
 
-const KNOWN_DOCUMENT_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
+const KNOWN_DOCUMENT_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|html|htm)$/i;
 
 export function stripDocumentExtensions(name) {
 	let base = String(name || "").trim();

@@ -193,6 +193,19 @@ func clampColor(v int) int {
 	return v
 }
 
+// clampUnitByte 将[0,1]浮点值夹紧量化为0-255整数通道值
+// 入参: v 浮点值
+// 返回: int 整数通道值
+func clampUnitByte(v float64) int {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 255
+	}
+	return int(math.Round(v * 255))
+}
+
 // mergeAlpha 合并透明度
 // 入参: colorAlpha 颜色透明度, objectAlpha 对象透明度
 // 返回: *int 合并后的透明度
@@ -324,6 +337,253 @@ func colorToRGBA(c color.Color) color.RGBA {
 	}
 	r, g, b, a := c.RGBA()
 	return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
+}
+
+// splitColorFields 零分配扫描最多4个空白分隔色值分量，语义与strings.Fields完全等价
+// 入参: s 色值文本
+// 返回: [4]string 分量切片数组, int 有效分量数, bool 是否超出4个分量
+func splitColorFields(s string) ([4]string, int, bool) {
+	var fields [4]string
+	count := 0
+	n := len(s)
+	i := 0
+	for i < n {
+		for i < n {
+			b := s[i]
+			if b < utf8.RuneSelf {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+					i++
+					continue
+				}
+				break
+			}
+			ch, sz := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(ch) {
+				i += sz
+				continue
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n {
+			b := s[i]
+			if b < utf8.RuneSelf {
+				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
+					break
+				}
+				i++
+				continue
+			}
+			ch, sz := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(ch) {
+				break
+			}
+			i += sz
+		}
+		if count >= 4 {
+			return fields, count, true
+		}
+		fields[count] = s[start:i]
+		count++
+	}
+	return fields, count, false
+}
+
+// parseColorProfile 验证OFD模型与ICC源模型一致，不以设备色替代声明的配置
+// 入参: kind OFD颜色模型, data ICC文件
+// 返回: *colorProfile 解析结果, error 模型或配置错误
+func parseColorProfile(kind string, data []byte) (*colorProfile, error) {
+	model := map[string]string{"GRAY": "GRAY", "RGB": "RGB ", "CMYK": "CMYK"}[strings.ToUpper(kind)]
+	if len(data) < 132 || model == "" || string(data[16:20]) != model {
+		return nil, fmt.Errorf("ICC source model does not match OFD color space %q", kind)
+	}
+	space, err := baseimage.CachedICCColorSpace(data)
+	if err != nil {
+		return nil, err
+	}
+	prof := &colorProfile{space: space}
+	if conv, convErr := ofdDeviceRGBSpace.PrepareConversion(space, space.DefaultIntent(), pdfgo.ColorConversion{}); convErr == nil {
+		prof.conv = conv
+		prof.ready = true
+	}
+	return prof, nil
+}
+
+// displayColor 按源模型及配置转换显示颜色，保持源分量精度
+// 入参: kind 源模型, values 归一化分量, profile 可选ICC配置
+// 返回: [3]float64 sRGB分量, error 模型或转换错误
+func displayColor(kind string, values [4]float64, profile *colorProfile) ([3]float64, error) {
+	if profile != nil {
+		return profile.srgb(values)
+	}
+	switch kind {
+	case "GRAY":
+		return [3]float64{values[0], values[0], values[0]}, nil
+	case "RGB":
+		return [3]float64{values[0], values[1], values[2]}, nil
+	case "CMYK":
+		return pdfgo.DeviceCMYKToSRGB(values[0], values[1], values[2], values[3]), nil
+	default:
+		return [3]float64{}, fmt.Errorf("unsupported color space %q", kind)
+	}
+}
+
+// profileColor 将显示分量一次量化并按透明度预乘
+// 入参: rgb sRGB分量, alpha 非预乘透明度
+// 返回: color.RGBA 预乘颜色
+func profileColor(rgb [3]float64, alpha float64) color.RGBA {
+	alpha = math.Max(0, math.Min(1, alpha))
+	return color.RGBA{meshByte(rgb[0] * alpha), meshByte(rgb[1] * alpha), meshByte(rgb[2] * alpha), meshByte(alpha)}
+}
+
+// meshTriangleColor 按面积权重采样单个三角形，范围外不产生颜色
+// 入参: triangle 三角形顶点, x 横坐标, y 纵坐标
+// 返回: color.RGBA 预乘颜色, bool 是否位于三角形内
+func meshTriangleColor(triangle *[3]MeshVertex, x, y float64) (color.RGBA, bool) {
+	a, b, c := triangle[0].Point, triangle[1].Point, triangle[2].Point
+	d := (b.Y-c.Y)*(a.X-c.X) + (c.X-b.X)*(a.Y-c.Y)
+	if d == 0 {
+		return color.RGBA{}, false
+	}
+	u := ((b.Y-c.Y)*(x-c.X) + (c.X-b.X)*(y-c.Y)) / d
+	v := ((c.Y-a.Y)*(x-c.X) + (a.X-c.X)*(y-c.Y)) / d
+	w := 1 - u - v
+	if u < -1e-12 || v < -1e-12 || w < -1e-12 {
+		return color.RGBA{}, false
+	}
+	return meshInterpolateColor(triangle, u, v, w), true
+}
+
+// meshInterpolateColor 按重心权重插值三角形顶点颜色分量并预乘输出
+// 入参: triangle 三角形顶点, u 顶点0权重, v 顶点1权重, w 顶点2权重
+// 返回: color.RGBA 预乘颜色
+func meshInterpolateColor(triangle *[3]MeshVertex, u, v, w float64) color.RGBA {
+	v0, v1, v2 := &triangle[0], &triangle[1], &triangle[2]
+	alpha := u*v0.Alpha + v*v1.Alpha + w*v2.Alpha
+	values := [4]float64{
+		u*v0.Values[0] + v*v1.Values[0] + w*v2.Values[0],
+		u*v0.Values[1] + v*v1.Values[1] + w*v2.Values[1],
+		u*v0.Values[2] + v*v1.Values[2] + w*v2.Values[2],
+		u*v0.Values[3] + v*v1.Values[3] + w*v2.Values[3],
+	}
+	red, green, blue := v0.rgb(values)
+	return color.RGBA{meshByte(red * alpha), meshByte(green * alpha), meshByte(blue * alpha), meshByte(alpha)}
+}
+
+// buildPrecompTri 预计算单个三角形的重心线性边缘向量、逆分母与容差包围盒
+// 入参: tri 三角形顶点, order 原始绘制顺序索引
+// 返回: meshPrecompTri 预计算三角形, bool 是否非退化有效
+func buildPrecompTri(tri [3]MeshVertex, order int) (meshPrecompTri, bool) {
+	a, b, c := tri[0].Point, tri[1].Point, tri[2].Point
+	e0x, e0y := b.Y-c.Y, c.X-b.X
+	e1x, e1y := c.Y-a.Y, a.X-c.X
+	d := e0x*(a.X-c.X) + e0y*(a.Y-c.Y)
+	if d == 0 {
+		return meshPrecompTri{}, false
+	}
+	pt := meshPrecompTri{cx: c.X, cy: c.Y, order: order, tri: tri}
+	if !finite(d) {
+		pt.minX, pt.minY, pt.maxX, pt.maxY = math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)
+		pt.fallback = true
+		return pt, true
+	}
+	minX := min(a.X, min(b.X, c.X))
+	maxX := max(a.X, max(b.X, c.X))
+	minY := min(a.Y, min(b.Y, c.Y))
+	maxY := max(a.Y, max(b.Y, c.Y))
+	if finite(minX) && finite(minY) && finite(maxX) && finite(maxY) {
+		dx := 2e-12*(maxX-minX) + 1e-14*math.Max(math.Abs(minX), math.Abs(maxX))
+		dy := 2e-12*(maxY-minY) + 1e-14*math.Max(math.Abs(minY), math.Abs(maxY))
+		pt.minX, pt.maxX = math.Nextafter(minX-dx, math.Inf(-1)), math.Nextafter(maxX+dx, math.Inf(1))
+		pt.minY, pt.maxY = math.Nextafter(minY-dy, math.Inf(-1)), math.Nextafter(maxY+dy, math.Inf(1))
+		pt.centX = (a.X + b.X + c.X) * (1.0 / 3.0)
+		pt.centY = (a.Y + b.Y + c.Y) * (1.0 / 3.0)
+	} else {
+		pt.minX, pt.minY, pt.maxX, pt.maxY = math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)
+	}
+	invD := 1.0 / d
+	uX, uY := e0x*invD, e0y*invD
+	vX, vY := e1x*invD, e1y*invD
+	if !finite(invD) || invD == 0 || !finite(uX) || !finite(uY) || !finite(vX) || !finite(vY) {
+		pt.fallback = true
+		return pt, true
+	}
+	pt.uX, pt.uY, pt.vX, pt.vY = uX, uY, vX, vY
+	return pt, true
+}
+
+// meshTriangleIndices 校验控制点并生成共享边或格构三角形编号
+// 入参: points 控制点, columns 每行点数，零表示非格构, extend 延伸标志
+// 返回: [][3]int 三角形顶点编号, error 非法拓扑
+func meshTriangleIndices(points []ShdPoint, columns, extend int) ([][3]int, error) {
+	if len(points) < 3 || extend < 0 || extend > 1 {
+		return nil, fmt.Errorf("invalid mesh shading")
+	}
+	if columns != 0 && (columns < 2 || columns > len(points)/2 || len(points)%columns != 0) {
+		return nil, fmt.Errorf("invalid lattice shading dimensions")
+	}
+	for i, p := range points {
+		if !finite(p.X) || !finite(p.Y) || p.EdgeFlag < 0 || p.EdgeFlag > 2 {
+			return nil, fmt.Errorf("invalid mesh shading point %d", i)
+		}
+	}
+	var result [][3]int
+	if columns != 0 {
+		for i := columns; i < len(points); i++ {
+			if i%columns != 0 {
+				result = append(result, [3]int{i - columns - 1, i - columns, i - 1}, [3]int{i - columns, i - 1, i})
+			}
+		}
+		return result, nil
+	}
+	var triangle [3]int
+	for i := 0; i < len(points); {
+		switch points[i].EdgeFlag {
+		case 0:
+			if len(points)-i < 3 {
+				return nil, fmt.Errorf("incomplete mesh shading triangle")
+			}
+			triangle = [3]int{i, i + 1, i + 2}
+			i += 3
+		case 1, 2:
+			if i == 0 {
+				return nil, fmt.Errorf("mesh shading starts with a shared edge")
+			}
+			if points[i].EdgeFlag == 1 {
+				triangle[0] = triangle[1]
+			}
+			triangle[1], triangle[2] = triangle[2], i
+			i++
+		}
+		result = append(result, triangle)
+	}
+	return result, nil
+}
+
+// meshRGB 将插值后的颜色分量转换为RGB
+// 入参: space 颜色模型, values 分量
+// 返回: float64 红、绿、蓝分量
+func meshRGB(space string, values [4]float64) (float64, float64, float64) {
+	return (MeshVertex{Space: space}).rgb(values)
+}
+
+// meshByte 将归一化颜色分量量化为八位整数
+// 入参: value 分量
+// 返回: uint8 量化结果
+func meshByte(value float64) uint8 { return uint8(math.Round(math.Max(0, math.Min(1, value)) * 255)) }
+
+// meshBoxArea 计算二维包围盒表面积权重供SAH划分评估
+// 入参: minX 最小X, minY 最小Y, maxX 最大X, maxY 最大Y
+// 返回: float64 有效面积权重
+func meshBoxArea(minX, minY, maxX, maxY float64) float64 {
+	dx, dy := maxX-minX, maxY-minY
+	if dx <= 0 || dy <= 0 || !finite(dx) || !finite(dy) {
+		return 0
+	}
+	return dx*dy + 1e-12*(dx+dy)
 }
 
 // ResolveColor 按文档颜色空间和调色板解析颜色，返回预乘透明度的RGBA
@@ -469,59 +729,6 @@ func (g *profileGradient) At(t float64) color.RGBA {
 	last := g.colors[len(g.colors)-1]
 	r, green, b := last.rgb(last.Values)
 	return profileColor([3]float64{r, green, b}, last.Alpha)
-}
-
-// splitColorFields 零分配扫描最多4个空白分隔色值分量，语义与strings.Fields完全等价
-// 入参: s 色值文本
-// 返回: [4]string 分量切片数组, int 有效分量数, bool 是否超出4个分量
-func splitColorFields(s string) ([4]string, int, bool) {
-	var fields [4]string
-	count := 0
-	n := len(s)
-	i := 0
-	for i < n {
-		for i < n {
-			b := s[i]
-			if b < utf8.RuneSelf {
-				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
-					i++
-					continue
-				}
-				break
-			}
-			ch, sz := utf8.DecodeRuneInString(s[i:])
-			if unicode.IsSpace(ch) {
-				i += sz
-				continue
-			}
-			break
-		}
-		if i >= n {
-			break
-		}
-		start := i
-		for i < n {
-			b := s[i]
-			if b < utf8.RuneSelf {
-				if b == ' ' || b == '\t' || b == '\n' || b == '\v' || b == '\f' || b == '\r' {
-					break
-				}
-				i++
-				continue
-			}
-			ch, sz := utf8.DecodeRuneInString(s[i:])
-			if unicode.IsSpace(ch) {
-				break
-			}
-			i += sz
-		}
-		if count >= 4 {
-			return fields, count, true
-		}
-		fields[count] = s[start:i]
-		count++
-	}
-	return fields, count, false
 }
 
 // parseColorWithAlpha 解析带透明度的颜色，直接返回值类型消除color.Color接口装箱
@@ -712,53 +919,6 @@ func (r *Renderer) profileGradient(segments []ShdSegment, alpha *int) (func(floa
 	return gradient.At, nil
 }
 
-// parseColorProfile 验证OFD模型与ICC源模型一致，不以设备色替代声明的配置
-// 入参: kind OFD颜色模型, data ICC文件
-// 返回: *colorProfile 解析结果, error 模型或配置错误
-func parseColorProfile(kind string, data []byte) (*colorProfile, error) {
-	model := map[string]string{"GRAY": "GRAY", "RGB": "RGB ", "CMYK": "CMYK"}[strings.ToUpper(kind)]
-	if len(data) < 132 || model == "" || string(data[16:20]) != model {
-		return nil, fmt.Errorf("ICC source model does not match OFD color space %q", kind)
-	}
-	space, err := baseimage.CachedICCColorSpace(data)
-	if err != nil {
-		return nil, err
-	}
-	prof := &colorProfile{space: space}
-	if conv, convErr := ofdDeviceRGBSpace.PrepareConversion(space, space.DefaultIntent(), pdfgo.ColorConversion{}); convErr == nil {
-		prof.conv = conv
-		prof.ready = true
-	}
-	return prof, nil
-}
-
-// displayColor 按源模型及配置转换显示颜色，保持源分量精度
-// 入参: kind 源模型, values 归一化分量, profile 可选ICC配置
-// 返回: [3]float64 sRGB分量, error 模型或转换错误
-func displayColor(kind string, values [4]float64, profile *colorProfile) ([3]float64, error) {
-	if profile != nil {
-		return profile.srgb(values)
-	}
-	switch kind {
-	case "GRAY":
-		return [3]float64{values[0], values[0], values[0]}, nil
-	case "RGB":
-		return [3]float64{values[0], values[1], values[2]}, nil
-	case "CMYK":
-		return pdfgo.DeviceCMYKToSRGB(values[0], values[1], values[2], values[3]), nil
-	default:
-		return [3]float64{}, fmt.Errorf("unsupported color space %q", kind)
-	}
-}
-
-// profileColor 将显示分量一次量化并按透明度预乘
-// 入参: rgb sRGB分量, alpha 非预乘透明度
-// 返回: color.RGBA 预乘颜色
-func profileColor(rgb [3]float64, alpha float64) color.RGBA {
-	alpha = math.Max(0, math.Min(1, alpha))
-	return color.RGBA{meshByte(rgb[0] * alpha), meshByte(rgb[1] * alpha), meshByte(rgb[2] * alpha), meshByte(alpha)}
-}
-
 // srgb 转换归一化源分量，不在ICC变换前量化为8位
 // 入参: values 源分量
 // 返回: [3]float64 sRGB分量, error 变换错误
@@ -835,40 +995,6 @@ func (r *Renderer) colorDefinition(id string) *ColorSpace {
 	return space
 }
 
-// meshTriangleColor 按面积权重采样单个三角形，范围外不产生颜色
-// 入参: triangle 三角形顶点, x 横坐标, y 纵坐标
-// 返回: color.RGBA 预乘颜色, bool 是否位于三角形内
-func meshTriangleColor(triangle *[3]MeshVertex, x, y float64) (color.RGBA, bool) {
-	a, b, c := triangle[0].Point, triangle[1].Point, triangle[2].Point
-	d := (b.Y-c.Y)*(a.X-c.X) + (c.X-b.X)*(a.Y-c.Y)
-	if d == 0 {
-		return color.RGBA{}, false
-	}
-	u := ((b.Y-c.Y)*(x-c.X) + (c.X-b.X)*(y-c.Y)) / d
-	v := ((c.Y-a.Y)*(x-c.X) + (a.X-c.X)*(y-c.Y)) / d
-	w := 1 - u - v
-	if u < -1e-12 || v < -1e-12 || w < -1e-12 {
-		return color.RGBA{}, false
-	}
-	return meshInterpolateColor(triangle, u, v, w), true
-}
-
-// meshInterpolateColor 按重心权重插值三角形顶点颜色分量并预乘输出
-// 入参: triangle 三角形顶点, u 顶点0权重, v 顶点1权重, w 顶点2权重
-// 返回: color.RGBA 预乘颜色
-func meshInterpolateColor(triangle *[3]MeshVertex, u, v, w float64) color.RGBA {
-	v0, v1, v2 := &triangle[0], &triangle[1], &triangle[2]
-	alpha := u*v0.Alpha + v*v1.Alpha + w*v2.Alpha
-	values := [4]float64{
-		u*v0.Values[0] + v*v1.Values[0] + w*v2.Values[0],
-		u*v0.Values[1] + v*v1.Values[1] + w*v2.Values[1],
-		u*v0.Values[2] + v*v1.Values[2] + w*v2.Values[2],
-		u*v0.Values[3] + v*v1.Values[3] + w*v2.Values[3],
-	}
-	red, green, blue := v0.rgb(values)
-	return color.RGBA{meshByte(red * alpha), meshByte(green * alpha), meshByte(blue * alpha), meshByte(alpha)}
-}
-
 // sample 使用预计算重心系数无除法采样单个三角形，异常尺度自动回退精确公式
 // 入参: x 横坐标, y 纵坐标
 // 返回: color.RGBA 预乘颜色, bool 是否位于三角形内
@@ -894,108 +1020,6 @@ func (t *meshPrecompTri) sample(x, y float64) (color.RGBA, bool) {
 	}
 	return meshInterpolateColor(&t.tri, u, v, w), true
 }
-
-// buildPrecompTri 预计算单个三角形的重心线性边缘向量、逆分母与容差包围盒
-// 入参: tri 三角形顶点, order 原始绘制顺序索引
-// 返回: meshPrecompTri 预计算三角形, bool 是否非退化有效
-func buildPrecompTri(tri [3]MeshVertex, order int) (meshPrecompTri, bool) {
-	a, b, c := tri[0].Point, tri[1].Point, tri[2].Point
-	e0x, e0y := b.Y-c.Y, c.X-b.X
-	e1x, e1y := c.Y-a.Y, a.X-c.X
-	d := e0x*(a.X-c.X) + e0y*(a.Y-c.Y)
-	if d == 0 {
-		return meshPrecompTri{}, false
-	}
-	pt := meshPrecompTri{cx: c.X, cy: c.Y, order: order, tri: tri}
-	if !finite(d) {
-		pt.minX, pt.minY, pt.maxX, pt.maxY = math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)
-		pt.fallback = true
-		return pt, true
-	}
-	minX := min(a.X, min(b.X, c.X))
-	maxX := max(a.X, max(b.X, c.X))
-	minY := min(a.Y, min(b.Y, c.Y))
-	maxY := max(a.Y, max(b.Y, c.Y))
-	if finite(minX) && finite(minY) && finite(maxX) && finite(maxY) {
-		dx := 2e-12*(maxX-minX) + 1e-14*math.Max(math.Abs(minX), math.Abs(maxX))
-		dy := 2e-12*(maxY-minY) + 1e-14*math.Max(math.Abs(minY), math.Abs(maxY))
-		pt.minX, pt.maxX = math.Nextafter(minX-dx, math.Inf(-1)), math.Nextafter(maxX+dx, math.Inf(1))
-		pt.minY, pt.maxY = math.Nextafter(minY-dy, math.Inf(-1)), math.Nextafter(maxY+dy, math.Inf(1))
-		pt.centX = (a.X + b.X + c.X) * (1.0 / 3.0)
-		pt.centY = (a.Y + b.Y + c.Y) * (1.0 / 3.0)
-	} else {
-		pt.minX, pt.minY, pt.maxX, pt.maxY = math.Inf(-1), math.Inf(-1), math.Inf(1), math.Inf(1)
-	}
-	invD := 1.0 / d
-	uX, uY := e0x*invD, e0y*invD
-	vX, vY := e1x*invD, e1y*invD
-	if !finite(invD) || invD == 0 || !finite(uX) || !finite(uY) || !finite(vX) || !finite(vY) {
-		pt.fallback = true
-		return pt, true
-	}
-	pt.uX, pt.uY, pt.vX, pt.vY = uX, uY, vX, vY
-	return pt, true
-}
-
-// meshTriangleIndices 校验控制点并生成共享边或格构三角形编号
-// 入参: points 控制点, columns 每行点数，零表示非格构, extend 延伸标志
-// 返回: [][3]int 三角形顶点编号, error 非法拓扑
-func meshTriangleIndices(points []ShdPoint, columns, extend int) ([][3]int, error) {
-	if len(points) < 3 || extend < 0 || extend > 1 {
-		return nil, fmt.Errorf("invalid mesh shading")
-	}
-	if columns != 0 && (columns < 2 || columns > len(points)/2 || len(points)%columns != 0) {
-		return nil, fmt.Errorf("invalid lattice shading dimensions")
-	}
-	for i, p := range points {
-		if !finite(p.X) || !finite(p.Y) || p.EdgeFlag < 0 || p.EdgeFlag > 2 {
-			return nil, fmt.Errorf("invalid mesh shading point %d", i)
-		}
-	}
-	var result [][3]int
-	if columns != 0 {
-		for i := columns; i < len(points); i++ {
-			if i%columns != 0 {
-				result = append(result, [3]int{i - columns - 1, i - columns, i - 1}, [3]int{i - columns, i - 1, i})
-			}
-		}
-		return result, nil
-	}
-	var triangle [3]int
-	for i := 0; i < len(points); {
-		switch points[i].EdgeFlag {
-		case 0:
-			if len(points)-i < 3 {
-				return nil, fmt.Errorf("incomplete mesh shading triangle")
-			}
-			triangle = [3]int{i, i + 1, i + 2}
-			i += 3
-		case 1, 2:
-			if i == 0 {
-				return nil, fmt.Errorf("mesh shading starts with a shared edge")
-			}
-			if points[i].EdgeFlag == 1 {
-				triangle[0] = triangle[1]
-			}
-			triangle[1], triangle[2] = triangle[2], i
-			i++
-		}
-		result = append(result, triangle)
-	}
-	return result, nil
-}
-
-// meshRGB 将插值后的颜色分量转换为RGB
-// 入参: space 颜色模型, values 分量
-// 返回: float64 红、绿、蓝分量
-func meshRGB(space string, values [4]float64) (float64, float64, float64) {
-	return (MeshVertex{Space: space}).rgb(values)
-}
-
-// meshByte 将归一化颜色分量量化为八位整数
-// 入参: value 分量
-// 返回: uint8 量化结果
-func meshByte(value float64) uint8 { return uint8(math.Round(math.Max(0, math.Min(1, value)) * 255)) }
 
 // UnmarshalXML 解析高洛德渐变的控制点和背景色
 // 入参: d XML解码器, start 起始节点
@@ -1313,17 +1337,6 @@ func (v MeshVertex) rgb(values [4]float64) (float64, float64, float64) {
 		return 0, 0, 0
 	}
 	return rgb[0], rgb[1], rgb[2]
-}
-
-// meshBoxArea 计算二维包围盒表面积权重供SAH划分评估
-// 入参: minX 最小X, minY 最小Y, maxX 最大X, maxY 最大Y
-// 返回: float64 有效面积权重
-func meshBoxArea(minX, minY, maxX, maxY float64) float64 {
-	dx, dy := maxX-minX, maxY-minY
-	if dx <= 0 || dy <= 0 || !finite(dx) || !finite(dy) {
-		return 0
-	}
-	return dx*dy + 1e-12*(dx+dy)
 }
 
 // build 按最长轴SAH分桶或质心中位划分空间BVH，保留每个三角形的原始绘制顺序索引

@@ -47,6 +47,7 @@ type Renderer struct {
 	dpi                   float64
 	compression           CompressionOptions
 	ooxExport             OOXExportOptions
+	htmlOptions           HTMLOptions
 	renderAnnotations     bool
 	OnPageText            func(*PageContent, *PageText)
 	OnExportProgress      func(completed, total int) error
@@ -279,6 +280,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		dpi:                   src.dpi,
 		compression:           src.compression,
 		ooxExport:             cloneOOXExportOptions(src.ooxExport),
+		htmlOptions:           cloneHTMLOptions(src.htmlOptions),
 		renderAnnotations:     src.renderAnnotations,
 		drawParams:            drawParams,
 		compositeGraphicUnits: composites,
@@ -759,7 +761,7 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 // Fork 创建独立渲染实例，复用只读资源及线程安全的派生数据缓存
 // 创建过程需与原实例串行，输入生命周期遵循Reader.Fork，外部后端及字体文件系统需支持并行读取
 // 页面文字及导出进度回调不继承
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Renderer 独立渲染器, error 准备或取消错误
 func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	if r == nil || r.reader == nil {

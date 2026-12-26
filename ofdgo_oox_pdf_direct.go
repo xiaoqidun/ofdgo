@@ -648,7 +648,7 @@ func ooxPDFDictTextString(pr *pdfgo.Reader, dict pdfgo.Dictionary, key pdfgo.Nam
 }
 
 // ooxExtractPDFPageAnnotations 单遍扫描PDF页面注解同步提取Link外部超链接与文本/高亮批注
-// 入参: ctx 取消Context, pr PDF阅读器, page 目标页面, pageMat 页面pt变换矩阵
+// 入参: ctx 取消上下文, pr PDF阅读器, page 目标页面, pageMat 页面pt变换矩阵
 // 返回: []ooxLinkPt 外部链接热区切片, []ooxExtractedComment 页面批注切片, error 取消错误
 func ooxExtractPDFPageAnnotations(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, pageMat pdfgo.Matrix) ([]ooxLinkPt, []ooxExtractedComment, error) {
 	annots, err := page.AnnotationsContext(ctx)
@@ -2794,7 +2794,7 @@ func ooxPDFDestTopPt(pr *pdfgo.Reader, page *pdfgo.Page, dest pdfgo.Destination)
 }
 
 // ooxPDFOutlineData 遍历PDF书签大纲构建规范化标题文本到层级（1至6）的映射及目标页书签列表
-// 入参: ctx 取消Context, pr PDF阅读器, allPages 源页面切片, indices 选中页索引切片
+// 入参: ctx 取消上下文, pr PDF阅读器, allPages 源页面切片, indices 选中页索引切片
 // 返回: map[string]int 大纲标题层级映射, []ooxDocxBookmarkTarget 书签目标切片, error 取消错误
 func ooxPDFOutlineData(ctx context.Context, pr *pdfgo.Reader, allPages []*pdfgo.Page, indices []int) (map[string]int, []ooxDocxBookmarkTarget, error) {
 	levels := make(map[string]int)
@@ -2875,7 +2875,7 @@ func ooxDirectWriteOptions(props ooxgo.DocProperties, comp CompressionOptions, o
 }
 
 // convertPDFDirectToOOX 绕过OFD中转直接消费pdfgo.ExtractPageScene与ReadSemanticTree将PDF导出为DOCX、XLSX或PPTX
-// 入参: ctx 取消Context, input PDF输入源, size 输入字节数, writer 输出流, format 目标Office格式, options 转换选项, password 解密口令, outPassword 输出加密口令, report 转换报告模板, progress 进度回调
+// 入参: ctx 取消上下文, input PDF输入源, size 输入字节数, writer 输出流, format 目标Office格式, options 转换选项, password 解密口令, outPassword 输出加密口令, report 转换报告模板, progress 进度回调
 // 返回: ConvertReport 转换报告, error 转换错误
 func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer io.Writer, format string, options ConvertOptions, password, outPassword []byte, report ConvertReport, progress func(string, int, int) error) (ConvertReport, error) {
 	var parsedReaderOpts readerOptions

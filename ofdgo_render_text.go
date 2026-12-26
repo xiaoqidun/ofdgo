@@ -67,7 +67,7 @@ type glyphOutlineKey struct {
 	bold   bool
 }
 
-// directGlyphRun 保存直录模式下可直接提交给gfxgo.Recorder.DrawGlyphRun的字形运行、裁剪与可选同步文本运行
+// directGlyphRun 保存直录模式下可直接提交给gfxgo.Recorder.DrawGlyphRun的字形片段、裁剪与可选同步TextRun
 type directGlyphRun struct {
 	run         gfxgo.GlyphRun
 	clip        *GeometryPath
@@ -550,7 +550,7 @@ func appendTextCodeRunes(dst []rune, value string) []rune {
 
 // prepareDirectGlyphRun 为直录模式下的实色文字快速构建gfxgo.GlyphRun，按需同步采集文本与选区并跳过冗余Boundary矩形裁剪
 // 入参: object 文字对象, state 继承状态, needText 是否同步采集页面文本与字框
-// 返回: directGlyphRun 定位字形运行, bool 是否命中直录字形缓存通道, error 字体或几何错误
+// 返回: directGlyphRun 定位字形片段, bool 是否命中直录字形缓存通道, error 字体或几何错误
 func (r *Renderer) prepareDirectGlyphRun(object TextObject, state RenderState, needText bool) (directGlyphRun, bool, error) {
 	if state.Hidden || object.Visible != nil && !*object.Visible {
 		return directGlyphRun{}, true, nil

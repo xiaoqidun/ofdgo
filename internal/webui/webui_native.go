@@ -202,7 +202,7 @@ type renderLimiter struct {
 	waiters   []*renderWaiter
 }
 
-// nativeReader 在会话当前操作Context或请求Context中分块读取，不捕获已结束请求的Context
+// nativeReader 在会话当前操作上下文或请求上下文中分块读取，不捕获已结束请求的上下文
 type nativeReader struct {
 	engine *NativeEngine
 	ctx    context.Context
@@ -1561,7 +1561,7 @@ func newPlatformCheckpoint(checkpoint platformValue) (func() error, func()) {
 }
 
 // awaitExport 执行可取消宿主回调
-// 入参: ctx 取消Context, fn 宿主回调函数, args 回调参数
+// 入参: ctx 取消上下文, fn 宿主回调函数, args 回调参数
 // 返回: error 回调执行错误
 func awaitExport(ctx context.Context, fn platformValue, args ...any) error {
 	if ctx != nil {
@@ -1853,7 +1853,7 @@ func (e *NativeEngine) SetFontDirs(dirs ...string) {
 }
 
 // Call 执行worker输入协议，返回ok/data/error，字节保持[]byte，emit不含请求id
-// 入参: ctx 取消Context, name 原操作名, args worker参数, emit 同步进度通知
+// 入参: ctx 取消上下文, name 原操作名, args worker参数, emit 同步进度通知
 // 返回: map[string]any 操作结果，宿主负责将二进制转换为资源句柄
 // nativeFile只接受授权标识，size以Resolve结果为准，不接受路径字符串或nativeData输出标识
 // 输出目标为nil时导出返回data.blob，批量返回data.files中的name、mime及file字节
@@ -1864,14 +1864,14 @@ func (e *NativeEngine) Call(ctx context.Context, name string, args []any, emit f
 }
 
 // CallDirect 执行业务命令并对不含二进制字节的强类型结果以PureJSON直通返回，消除热路径反射装箱
-// 入参: ctx 调用Context, name 命令名, args 参数列表, emit 进度事件回调
+// 入参: ctx 调用上下文, name 命令名, args 参数列表, emit 进度事件回调
 // 返回: map[string]any 命令执行结果
 func (e *NativeEngine) CallDirect(ctx context.Context, name string, args []any, emit func(any)) map[string]any {
 	return e.call(ctx, name, args, emit, true)
 }
 
 // RenderPageDirect 以强类型零装箱方式在并发渲染池中直接渲染页面，跳过中间map[string]any装箱与反射解包
-// 入参: ctx 调用Context, args 渲染参数列表, emit 进度事件回调
+// 入参: ctx 调用上下文, args 渲染参数列表, emit 进度事件回调
 // 返回: DirectRenderPageResult 强类型页面渲染结果
 func (e *NativeEngine) RenderPageDirect(ctx context.Context, args []any, emit func(any)) DirectRenderPageResult {
 	e.init()
@@ -1882,7 +1882,7 @@ func (e *NativeEngine) RenderPageDirect(ctx context.Context, args []any, emit fu
 }
 
 // call 执行业务命令并按direct开关选择强类型PureJSON直通或兼容map/slice展开
-// 入参: ctx 调用Context, name 命令名, args 参数列表, emit 进度事件回调, direct 是否启用零反射直通
+// 入参: ctx 调用上下文, name 命令名, args 参数列表, emit 进度事件回调, direct 是否启用零反射直通
 // 返回: map[string]any 命令执行结果
 func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit func(any), direct bool) (result map[string]any) {
 	defer scrubNativeCallSecrets(name, args)
@@ -2264,8 +2264,8 @@ func (e *NativeEngine) init() {
 	})
 }
 
-// trackActiveContext 登记可取消活跃Context，仅在真正取消时递增无锁慢路计数器
-// 入参: ctx 活跃Context
+// trackActiveContext 登记可取消活跃上下文，仅在真正取消时递增无锁慢路计数器
+// 入参: ctx 活跃上下文
 // 返回: func() 幂等清理回调
 func (e *NativeEngine) trackActiveContext(ctx context.Context) func() {
 	if ctx == nil || ctx.Done() == nil {
@@ -2287,8 +2287,8 @@ func (e *NativeEngine) trackActiveContext(ctx context.Context) func() {
 	}
 }
 
-// acquireStateRLock 获取只读状态锁，若当前正处于短写修改临界区则让出等待并支持Context取消
-// 入参: ctx 取消Context
+// acquireStateRLock 获取只读状态锁，若当前正处于短写修改临界区则让出等待并支持上下文取消
+// 入参: ctx 取消上下文
 // 返回: error 取消错误
 func (e *NativeEngine) acquireStateRLock(ctx context.Context) error {
 	for {
@@ -2313,7 +2313,7 @@ func (e *NativeEngine) acquireStateRLock(ctx context.Context) error {
 }
 
 // enterMutation 进入排他状态修改临界区，锁外等待长后台任务以消除全局队头阻塞，再排空短前台读
-// 入参: ctx 取消Context, waitBg 是否同时排空后台长只读快照任务
+// 入参: ctx 取消上下文, waitBg 是否同时排空后台长只读快照任务
 // 返回: error 取消错误
 func (e *NativeEngine) enterMutation(ctx context.Context, waitBg bool) error {
 	if waitBg {
@@ -2372,7 +2372,7 @@ func (e *NativeEngine) canConcurrentRead(name string, args []any) bool {
 }
 
 // waitRenders 等待已开始的前台短只读任务结束，取消等待不修改当前会话
-// 入参: ctx 等待Context
+// 入参: ctx 等待上下文
 // 返回: error 取消错误
 func (e *NativeEngine) waitRenders(ctx context.Context) error {
 	e.renderMu.Lock()
@@ -2389,8 +2389,8 @@ func (e *NativeEngine) waitRenders(ctx context.Context) error {
 	}
 }
 
-// waitBgTasks 等待已开始的后台长导出、打印与文档信息任务结束，支持Context取消
-// 入参: ctx 等待Context
+// waitBgTasks 等待已开始的后台长导出、打印与文档信息任务结束，支持上下文取消
+// 入参: ctx 等待上下文
 // 返回: error 取消错误
 func (e *NativeEngine) waitBgTasks(ctx context.Context) error {
 	e.renderMu.Lock()
@@ -2407,8 +2407,8 @@ func (e *NativeEngine) waitBgTasks(ctx context.Context) error {
 	}
 }
 
-// beginReadTask 登记前台并发只读或渲染任务并绑定取消Context，调用时持有状态读锁
-// 入参: ctx 任务取消Context
+// beginReadTask 登记前台并发只读或渲染任务并绑定取消上下文，调用时持有状态读锁
+// 入参: ctx 任务取消上下文
 // 返回: uint64 任务编号
 func (e *NativeEngine) beginReadTask(ctx context.Context) uint64 {
 	stopTrack := e.trackActiveContext(ctx)
@@ -2428,7 +2428,7 @@ func (e *NativeEngine) beginReadTask(ctx context.Context) uint64 {
 }
 
 // beginBgTask 登记独立快照长只读任务并递增目标会话生命周期引用，会话已退役时拒绝登记
-// 入参: ctx 任务取消Context, target 关联主会话，可为nil
+// 入参: ctx 任务取消上下文, target 关联主会话，可为nil
 // 返回: uint64 任务编号, error 会话退役错误
 func (e *NativeEngine) beginBgTask(ctx context.Context, target *session) (uint64, error) {
 	if target != nil && !target.retain() {
@@ -2580,7 +2580,7 @@ func (e *NativeEngine) popIdleWorker(source *session) *session {
 }
 
 // prepareWorker 在全局门控之外复用或派生独立只读工作会话，仅在Fork瞬间短持forkMu保证串行安全
-// 入参: ctx 独立任务Context, source 主会话, reused 预先弹出的空闲工作会话, syncGen 当前同步代数
+// 入参: ctx 独立任务上下文, source 主会话, reused 预先弹出的空闲工作会话, syncGen 当前同步代数
 // 返回: *session 就绪工作会话, error 派生或重绑错误
 func (e *NativeEngine) prepareWorker(ctx context.Context, source, reused *session, syncGen uint64) (*session, error) {
 	if reused != nil {
@@ -2682,7 +2682,7 @@ func (e *NativeEngine) prepareWorker(ctx context.Context, source, reused *sessio
 }
 
 // newReadWorker 从主会话派生独立只读工作会话，跨worker共享只读页面、尺寸、打开动作与文字缓存
-// 入参: ctx 任务Context, source 主会话
+// 入参: ctx 任务上下文, source 主会话
 // 返回: *session 独立工作会话, error 派生错误
 func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*session, error) {
 	renderer, err := source.Renderer.Fork(ctx)
@@ -2744,7 +2744,7 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 }
 
 // acquireSourceGate 遵循pending.mu先于e.gate的单向锁序同时获取渐进外部文档锁和引擎门控
-// 入参: ctx 取消Context, locked 当前是否持有门控
+// 入参: ctx 取消上下文, locked 当前是否持有门控
 // 返回: *pendingSource 已锁定的渐进外部文档状态, bool 返回时是否持有门控, error 取消或关闭错误
 func (e *NativeEngine) acquireSourceGate(ctx context.Context, locked bool) (*pendingSource, bool, error) {
 	for {
@@ -2782,7 +2782,7 @@ func (e *NativeEngine) acquireSourceGate(ctx context.Context, locked bool) (*pen
 }
 
 // resetSourceNative 在持有渐进外部文档互斥锁的前提下获取引擎门控并排空并发读者后重建导入器与阅读快照
-// 入参: ctx 取消Context, pending 渐进外部文档状态
+// 入参: ctx 取消上下文, pending 渐进外部文档状态
 // 返回: *session 重建后的当前会话, error 重建或取消错误
 func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSource) (*session, error) {
 	gateHeld := false
@@ -2852,7 +2852,7 @@ func (e *NativeEngine) resetSourceNative(ctx context.Context, pending *pendingSo
 }
 
 // ensureSourceNavigationNative 在不排空并行渲染池的前提下补齐渐进外部文档的大纲、附件与打开动作
-// 入参: ctx 取消Context, pending 渐进外部文档状态
+// 入参: ctx 取消上下文, pending 渐进外部文档状态
 // 返回: map[string]any 导航与附件摘要, bool 导入是否已完成并切换为完整会话, error 补齐或取消错误
 func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending *pendingSource) (map[string]any, bool, error) {
 	pending.beginForeground()
@@ -2938,6 +2938,9 @@ func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending
 		target.clearBackendRenderers()
 		if nextDoc, docErr := target.Reader.DocStructureContext(syncCtx); docErr == nil && nextDoc != nil {
 			target.doc = nextDoc
+			if target.sourceFormat == ofdgo.FormatXLSX && len(target.xlsxSheets) > 0 {
+				target.xlsxSheets = reconcileXLSXSheetSummaries(target.xlsxSheets, len(nextDoc.Pages.Page), nextDoc.OutlineInfos())
+			}
 			if syncSourceMetaChanged(nextDoc, prevAnnots, prevAttach, prevTags, prevOutlines, prevActions, prevTemplates) {
 				pending.syncGen++
 				target.sourceSyncGen.Store(pending.syncGen)
@@ -2949,6 +2952,10 @@ func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending
 	hasOpenAction := target.hasDocumentOpenAction()
 	hasInvoiceCandidates := target.Reader.HasInvoiceCandidates()
 	importedSigs := slices.Clone(target.importedSignatures)
+	var xlsxSheets []xlsxSheetSummary
+	if len(target.xlsxSheets) > 0 && !target.editing && target.editor == nil {
+		xlsxSheets = slices.Clone(target.xlsxSheets)
+	}
 	attachments, attachErr, attErr := target.attachmentInfos(syncCtx)
 	e.forkMu.Unlock()
 	if attErr != nil {
@@ -2970,6 +2977,9 @@ func (e *NativeEngine) ensureSourceNavigationNative(ctx context.Context, pending
 	if len(importedSigs) > 0 {
 		out["importedSignatures"] = importedSigs
 	}
+	if len(xlsxSheets) > 0 {
+		out["xlsxSheets"] = xlsxSheets
+	}
 	return out, false, nil
 }
 
@@ -2987,7 +2997,7 @@ func (e *NativeEngine) sourcePageSynced(importer *ofdgo.Importer, target *ofdgo.
 }
 
 // prepareSourcePairSingleflight 以页对(pageIndex/2)合并同页对并发转换与批量同步请求，支持主视口前台抢占与缩略图后台礼让
-// 入参: ctx 取消Context, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调, foreground 是否为主视口高优请求
+// 入参: ctx 取消上下文, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调, foreground 是否为主视口高优请求
 // 返回: error 转换、同步或取消错误
 func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pending *pendingSource, target *session, pageIndex int, emit func(any), foreground bool) error {
 	if pageIndex < 0 {
@@ -3114,7 +3124,7 @@ func (e *NativeEngine) prepareSourcePairSingleflight(ctx context.Context, pendin
 }
 
 // prepareSourcePageNative 在引擎门控外按主视口高优或缩略图礼让模式转换目标页，并单次调用SyncReaderPages原子批量同步
-// 入参: ctx 取消Context, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调, foreground 是否为主视口高优请求, flight 所属单飞任务
+// 入参: ctx 取消上下文, pending 渐进外部文档状态, target 目标会话, pageIndex 页面索引, emit 进度回调, foreground 是否为主视口高优请求, flight 所属单飞任务
 // 返回: error 转换、同步或取消错误
 func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pendingSource, target *session, pageIndex int, emit func(any), foreground bool, flight *sourcePairFlight) error {
 	if pageIndex < 0 {
@@ -3386,7 +3396,7 @@ func (e *NativeEngine) prepareSourcePageNative(ctx context.Context, pending *pen
 }
 
 // switchRenderBackend 在写门控与短写屏障保护下切换当前会话及编辑器的渲染后端组合
-// 入参: ctx 取消Context, backend 目标渲染后端名称
+// 入参: ctx 取消上下文, backend 目标渲染后端名称
 // 返回: error 切换或取消错误
 func (e *NativeEngine) switchRenderBackend(ctx context.Context, backend string) error {
 	select {
@@ -3481,7 +3491,7 @@ func (e *NativeEngine) editorHasPending(editor *ofdgo.Editor) bool {
 }
 
 // syncEditorPreviewPage 在已登记前置读任务护栏保护下执行主会话单页增量同步，并保证退出时注销任务
-// 入参: ctx 取消Context, sess 主会话, editor 目标编辑器, pageIndex 零基页面索引, taskID 已登记的只读任务编号
+// 入参: ctx 取消上下文, sess 主会话, editor 目标编辑器, pageIndex 零基页面索引, taskID 已登记的只读任务编号
 // 返回: error 同步或取消错误
 func (e *NativeEngine) syncEditorPreviewPage(ctx context.Context, sess *session, editor *ofdgo.Editor, pageIndex int, taskID uint64) error {
 	defer e.endReadTask(taskID, sess, nil, false)
@@ -3490,7 +3500,7 @@ func (e *NativeEngine) syncEditorPreviewPage(ctx context.Context, sess *session,
 }
 
 // ensurePageSyncedBeforeSlotWithPriority 在不占用渲染或文字槽位的前提下按指定优先级完成渐进导入页对转换同步及懒编辑页物化
-// 入参: ctx 取消Context, pageIndex 零基页面索引, emit 进度回调, foreground 是否为主视口高优请求
+// 入参: ctx 取消上下文, pageIndex 零基页面索引, emit 进度回调, foreground 是否为主视口高优请求
 // 返回: error 转换、同步或取消错误
 func (e *NativeEngine) ensurePageSyncedBeforeSlotWithPriority(ctx context.Context, pageIndex int, emit func(any), foreground bool) error {
 	for {
@@ -3546,7 +3556,7 @@ func (e *NativeEngine) ensurePageSyncedBeforeSlotWithPriority(ctx context.Contex
 }
 
 // runConcurrentRenderDirect 在并行渲染池中强类型直通渲染页面，零map[string]any装箱与反射开销
-// 入参: ctx 取消Context, args 调用参数, emit 进度回调
+// 入参: ctx 取消上下文, args 调用参数, emit 进度回调
 // 返回: DirectRenderPageResult 强类型渲染结果
 func (e *NativeEngine) runConcurrentRenderDirect(ctx context.Context, args []any, emit func(any)) (result DirectRenderPageResult) {
 	defer func() {
@@ -3756,7 +3766,7 @@ func (e *NativeEngine) runConcurrentRenderDirect(ctx context.Context, args []any
 }
 
 // runConcurrentRender 在并行渲染池中无全局写门控阻塞地渲染普通或渐进外部文档页面，未同步页先合并转换再占槽
-// 入参: ctx 取消Context, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
+// 入参: ctx 取消上下文, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
 // 返回: map[string]any 渲染结果
 func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit func(any), direct bool) (result map[string]any) {
 	typed := e.runConcurrentRenderDirect(ctx, args, emit)
@@ -3842,7 +3852,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 }
 
 // runConcurrentPageText 在无全局写门控阻塞下并发提取单页文字与注解预览几何，未同步页先转换再占槽
-// 入参: ctx 取消Context, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
+// 入参: ctx 取消上下文, args 调用参数, emit 进度回调, direct 是否启用零拷贝字节直通
 // 返回: map[string]any 页面文字与注解结果
 func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, emit func(any), direct bool) (result map[string]any) {
 	defer func() {
@@ -3962,7 +3972,7 @@ func (e *NativeEngine) runConcurrentPageText(ctx context.Context, args []any, em
 }
 
 // tryDispatchConcurrentEditorQuery 在不排空并行渲染池下并发只读执行页对象、图像检视及编辑态只读查询
-// 入参: ctx 取消Context, name 操作名, args 调用参数, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名, args 调用参数, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 查询结果
 func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, name string, args []any, direct bool) (handled bool, result map[string]any) {
 	defer func() {
@@ -4096,7 +4106,7 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 }
 
 // runLoadSource 在不阻塞并行渲染池的前提下可抢占推进渐进导入或编辑态懒加载并在完成后平滑切换完整会话
-// 入参: ctx 取消Context, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 加载状态与文档摘要
 func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct bool) (result map[string]any) {
 	defer func() {
@@ -4558,7 +4568,7 @@ func (e *NativeEngine) runLoadSource(ctx context.Context, emit func(any), direct
 }
 
 // runDocumentInfo 在不抢占全局写门控也不排空并行渲染池的前提下执行文档详情验签或分批字体扫描
-// 入参: ctx 取消Context, args 调用参数, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, args 调用参数, direct 是否启用零反射直通
 // 返回: map[string]any 文档信息结果
 func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct bool) (result map[string]any) {
 	defer func() {
@@ -4788,6 +4798,9 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 	ofdProt := sess.ofdProtected
 	importedSigs := slices.Clone(sess.importedSignatures)
 	e.renderMu.Unlock()
+	e.forkMu.Lock()
+	xlsxSheets := slices.Clone(sess.xlsxSheets)
+	e.forkMu.Unlock()
 	taskID, bgErr := e.beginBgTask(ctx, sess)
 	if bgErr != nil {
 		e.stateMu.RUnlock()
@@ -4809,6 +4822,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 			worker.ofdProtectedRead = false
 			worker.ofdProtected = false
 			worker.importedSignatures = nil
+			worker.xlsxSheets = nil
 		}
 		e.endBgTask(taskID, sess, worker, retain, true)
 	}()
@@ -4823,6 +4837,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 	worker.ofdProtectedRead = ofdProtRead
 	worker.ofdProtected = ofdProt
 	worker.importedSignatures = importedSigs
+	worker.xlsxSheets = xlsxSheets
 	details, err := worker.detailsContext(workerCtx)
 	if err != nil {
 		return nativeFailure(err)
@@ -4846,8 +4861,8 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 	return map[string]any{"ok": true, "data": nativeEncodeValue(details, direct)}
 }
 
-// summaryWithContext 在排空前台读并绑定取消Context后读取当前会话文档摘要与外部警告
-// 入参: ctx 取消Context
+// summaryWithContext 在排空前台读并绑定取消上下文后读取当前会话文档摘要与外部警告
+// 入参: ctx 取消上下文
 // 返回: documentInfo 文档摘要, string 外部文档警告JSON, error 取消或状态错误
 func (e *NativeEngine) summaryWithContext(ctx context.Context) (documentInfo, string, error) {
 	if err := ctx.Err(); err != nil {
@@ -4885,7 +4900,7 @@ func (e *NativeEngine) summaryWithContext(ctx context.Context) (documentInfo, st
 }
 
 // runSaveSnapshot 绕开全局写门控和状态排空，直接原子取出已准备保存快照并异步写出
-// 入参: ctx 取消Context, args 保存参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, args 保存参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 保存结果
 func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit func(any), direct bool) map[string]any {
 	if err := ctx.Err(); err != nil {
@@ -4928,7 +4943,7 @@ func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit fun
 }
 
 // runSerialReadOnly 在持有引擎门控时派生独立只读工作会话执行串行只读命令，绝不无锁访问或覆写主会话字段
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 查询结果
 func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if e.currentEditor != nil {
@@ -4969,6 +4984,8 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.sourceCertReencrypt = false
 		worker.editorEncryptionSet = false
 		worker.importedSignatures = nil
+		worker.xlsxSheets = nil
+		worker.ooxInspectCache = nil
 		worker.detailsUnchanged = false
 		worker.baseRevision = 0
 		worker.pageCapCache = nil
@@ -5004,6 +5021,8 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.sourceCertReencrypt = current.sourceCertReencrypt
 		worker.editorEncryptionSet = current.editorEncryptionSet
 		worker.importedSignatures = slices.Clone(current.importedSignatures)
+		worker.xlsxSheets = slices.Clone(current.xlsxSheets)
+		worker.ooxInspectCache = current.ooxInspectCache
 		worker.detailsUnchanged = current.detailsUnchanged
 		worker.baseRevision = current.baseRevision
 	}
@@ -5057,7 +5076,7 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 }
 
 // tryDispatchMatchFontFiles 在非渐进文档阶段无写门控阻塞地分派字体文件匹配，渐进阶段回退串行门控
-// 入参: ctx 取消Context, args 调用参数, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, args 调用参数, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 匹配结果
 func (e *NativeEngine) tryDispatchMatchFontFiles(ctx context.Context, args []any, direct bool) (bool, map[string]any) {
 	if err := e.acquireStateRLock(ctx); err != nil {
@@ -5102,7 +5121,7 @@ func (e *NativeEngine) tryDispatchMatchFontFiles(ctx context.Context, args []any
 }
 
 // dispatchConcurrentPrint 在无全局写门控阻塞下分派并发打印操作
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 打印结果
 func (e *NativeEngine) dispatchConcurrentPrint(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if err := e.acquireStateRLock(ctx); err != nil {
@@ -5131,7 +5150,7 @@ func (e *NativeEngine) dispatchConcurrentPrint(ctx context.Context, name string,
 }
 
 // snapshotVersionReader 在状态锁之外读取文档版本目标并从当前编辑器创建独立只读快照
-// 入参: ctx 取消Context, current 主会话, editor 当前编辑器
+// 入参: ctx 取消上下文, current 主会话, editor 当前编辑器
 // 返回: *ofdgo.Reader 独立只读快照, error 快照或定位错误
 func (e *NativeEngine) snapshotVersionReader(ctx context.Context, current *session, editor *ofdgo.Editor) (*ofdgo.Reader, error) {
 	e.forkMu.Lock()
@@ -5178,7 +5197,7 @@ func (e *NativeEngine) snapshotVersionReader(ctx context.Context, current *sessi
 }
 
 // tryDispatchConcurrentExport 在无全局写门控阻塞下分派并发只读导出任务，需要编辑器上下文时交回串行路径
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 导出结果
 func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name string, args []any, emit func(any), direct bool) (bool, map[string]any) {
 	if err := e.acquireStateRLock(ctx); err != nil {
@@ -5260,7 +5279,7 @@ func (e *NativeEngine) tryDispatchConcurrentExport(ctx context.Context, name str
 }
 
 // tryDispatchConcurrentRead 尝试在无全局写门控下分派只读并发查询，不满足条件时交回串行路径
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 处理结果
 func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name string, args []any, emit func(any), direct bool) (bool, map[string]any) {
 	if !nativeConcurrentRead(name, false) {
@@ -5292,12 +5311,18 @@ func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name strin
 			sourceFormat = pendingInspect.format
 			pendingInspect.inspectWg.Add(1)
 		}
+		e.forkMu.Lock()
+		doc := current.doc
+		xlsxSheets := slices.Clone(current.xlsxSheets)
+		e.forkMu.Unlock()
 		importedSigs := slices.Clone(current.importedSignatures)
+		ooxImport := cloneWebUIOOXImportOptions(current.sourceOOXImport)
+		inspectCache := current.ooxInspectCache
 		sourcePassword := slices.Clone(e.sourcePassword)
 		sourceDecrypter := e.sourceDecrypter
 		taskID := e.beginReadTask(ctx)
 		e.stateMu.RUnlock()
-		return true, e.runConcurrentInspectOffice(ctx, args, emit, current, pendingInspect, sourceInput, sourceFormat, importedSigs, sourcePassword, sourceDecrypter, taskID, direct)
+		return true, e.runConcurrentInspectOffice(ctx, args, emit, current, pendingInspect, doc, sourceInput, sourceFormat, importedSigs, xlsxSheets, ooxImport, inspectCache, sourcePassword, sourceDecrypter, taskID, direct)
 	}
 	syncGen := current.sourceSyncGen.Load()
 	reused := e.popIdleWorker(current)
@@ -5307,7 +5332,7 @@ func (e *NativeEngine) tryDispatchConcurrentRead(ctx context.Context, name strin
 }
 
 // tryDispatchProgressiveSourceText 在渐进打开外部文档阶段通过独立可让步并发只读通道执行批量搜索与多页取文本，不占用全局写门控
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: bool 是否已处理, map[string]any 处理结果
 func (e *NativeEngine) tryDispatchProgressiveSourceText(ctx context.Context, name string, args []any, emit func(any), direct bool) (bool, map[string]any) {
 	if !nativeSourceProgressiveText(name) {
@@ -5362,7 +5387,7 @@ func (e *NativeEngine) tryDispatchProgressiveSourceText(ctx context.Context, nam
 }
 
 // runProgressiveSourceTextOp 在无全局写门控阻塞下分批提取渐进外部文档文字并主动礼让主视口翻页
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, pending 渐进导入状态, reused 预弹出工作会话, syncGen 同步代数, taskID 后台任务编号, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, current 主会话, pending 渐进导入状态, reused 预弹出工作会话, syncGen 同步代数, taskID 后台任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 执行结果, bool 是否因导入已转正需切换至完整并发读
 func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name string, args []any, emit func(any), current *session, pending *pendingSource, reused *session, syncGen, taskID uint64, direct bool) (result map[string]any, retryConcurrent bool) {
 	var worker *session
@@ -5711,7 +5736,7 @@ func (e *NativeEngine) runProgressiveSourceTextOp(ctx context.Context, name stri
 }
 
 // execConcurrentOp 在指定隔离业务引擎上执行原生命令并统一处理参数准备、异常捕获与输出事务
-// 入参: ctx 取消Context, operation 隔离业务引擎, name 操作名称, fn 业务命令回调，nil时按name查表, args 调用参数, emit 进度回调, withOutput 是否启用输出提交与清理, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, operation 隔离业务引擎, name 操作名称, fn 业务命令回调，nil时按name查表, args 调用参数, emit 进度回调, withOutput 是否启用输出提交与清理, direct 是否启用零反射直通
 // 返回: map[string]any 执行结果, bool 是否成功完成
 func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *businessEngine, name string, fn func([]platformValue) (any, error), args []any, emit func(any), withOutput, direct bool) (result map[string]any, ok bool) {
 	defer func() {
@@ -5768,9 +5793,9 @@ func (e *NativeEngine) execConcurrentOp(ctx context.Context, operation *business
 }
 
 // runConcurrentInspectOffice 在已登记的只读任务槽中直接检查未编辑外部Office源文档，不占用渲染空闲池且零副作用
-// 入参: ctx 取消上下文, args 调用参数, emit 进度回调, current 主会话, pendingInspect 渐进导入引用计数对象，可为nil, sourceInput 原始Office随机输入源, sourceFormat 源格式, importedSigs 签名摘要副本, sourcePassword 源口令副本, sourceDecrypter 源证书私钥解密器, taskID 任务编号, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, args 调用参数, emit 进度回调, current 主会话, pendingInspect 渐进导入引用计数对象，可为nil, doc 文档结构快照, sourceInput 原始Office随机输入源, sourceFormat 源格式, importedSigs 签名摘要副本, xlsxSheets 工作表分页摘要副本, ooxImport 导入选项副本, inspectCache 共享检视缓存, sourcePassword 源口令副本, sourceDecrypter 源证书私钥解密器, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 检查结果
-func (e *NativeEngine) runConcurrentInspectOffice(ctx context.Context, args []any, emit func(any), current *session, pendingInspect *pendingSource, sourceInput *ofdgo.Input, sourceFormat string, importedSigs []ofdgo.ImportedSignature, sourcePassword []byte, sourceDecrypter crypto.Decrypter, taskID uint64, direct bool) map[string]any {
+func (e *NativeEngine) runConcurrentInspectOffice(ctx context.Context, args []any, emit func(any), current *session, pendingInspect *pendingSource, doc *ofdgo.Document, sourceInput *ofdgo.Input, sourceFormat string, importedSigs []ofdgo.ImportedSignature, xlsxSheets []xlsxSheetSummary, ooxImport ofdgo.OOXImportOptions, inspectCache *ooxInspectCache, sourcePassword []byte, sourceDecrypter crypto.Decrypter, taskID uint64, direct bool) map[string]any {
 	defer clear(sourcePassword)
 	if pendingInspect != nil {
 		defer pendingInspect.inspectWg.Done()
@@ -5781,9 +5806,13 @@ func (e *NativeEngine) runConcurrentInspectOffice(ctx context.Context, args []an
 		e.endReadTask(taskID, current, nil, false)
 	}()
 	snap := &session{
+		doc:                doc,
 		sourceInput:        sourceInput,
 		sourceFormat:       sourceFormat,
+		sourceOOXImport:    ooxImport,
 		importedSignatures: importedSigs,
+		xlsxSheets:         xlsxSheets,
+		ooxInspectCache:    inspectCache,
 		ctx:                workerCtx,
 	}
 	operation := &businessEngine{
@@ -5800,7 +5829,7 @@ func (e *NativeEngine) runConcurrentInspectOffice(ctx context.Context, args []an
 }
 
 // runConcurrentRead 在已登记的独立只读工作会话上并发执行查询，不排空并行渲染池
-// 入参: ctx 取消Context, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 操作名称, args 调用参数, emit 进度回调, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 查询结果
 func (e *NativeEngine) runConcurrentRead(ctx context.Context, name string, args []any, emit func(any), current, reused *session, syncGen, taskID uint64, direct bool) map[string]any {
 	var worker *session
@@ -5869,7 +5898,7 @@ func (e *NativeEngine) syncSessionState() {
 }
 
 // runDetachedCall 绕开会话门控并发执行与当前文档会话无关的转换、打包、字体、图像和格式探测操作
-// 入参: ctx 取消Context, name 命令名, args 调用参数, emit 进度回调, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 命令名, args 调用参数, emit 进度回调, direct 是否启用零反射直通
 // 返回: map[string]any 执行结果
 func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []any, emit func(any), direct bool) map[string]any {
 	if err := ctx.Err(); err != nil {
@@ -5920,7 +5949,7 @@ func (e *NativeEngine) runDetachedCall(ctx context.Context, name string, args []
 }
 
 // runMatchFontFiles 在独立只读工作会话上并发匹配文档所需字体文件
-// 入参: ctx 取消Context, filesArg 文件列表参数, fontInfos 字体诊断快照, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, filesArg 文件列表参数, fontInfos 字体诊断快照, current 主会话, reused 预先弹出的空闲会话, syncGen 同步代数, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 匹配结果
 func (e *NativeEngine) runMatchFontFiles(ctx context.Context, filesArg any, fontInfos []ofdgo.FontInfo, current, reused *session, syncGen, taskID uint64, direct bool) (result map[string]any) {
 	defer func() {
@@ -5957,7 +5986,7 @@ func (e *NativeEngine) runMatchFontFiles(ctx context.Context, filesArg any, font
 }
 
 // runConcurrentPrintOp 在引擎门控外并发访问已准备的打印文档快照，避免打印导出与纸面渲染互相锁死引擎
-// 入参: ctx 取消Context, name 打印操作名, args 调用参数, emit 进度回调, doc 打印文档快照, taskID 任务编号, direct 是否启用零反射直通
+// 入参: ctx 取消上下文, name 打印操作名, args 调用参数, emit 进度回调, doc 打印文档快照, taskID 任务编号, direct 是否启用零反射直通
 // 返回: map[string]any 打印结果
 func (e *NativeEngine) runConcurrentPrintOp(ctx context.Context, name string, args []any, emit func(any), doc *ofdgo.PrintDocument, taskID uint64, direct bool) map[string]any {
 	defer e.endBgTask(taskID, nil, nil, false, false)
@@ -6003,6 +6032,8 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 			worker.sourceEncryptedCert = false
 			worker.sourceCertReencrypt = false
 			worker.editorEncryptionSet = false
+			worker.xlsxSheets = nil
+			worker.ooxInspectCache = nil
 			worker.editing = false
 			worker.editor = nil
 		}
@@ -6027,6 +6058,8 @@ func (e *NativeEngine) runConcurrentExport(ctx context.Context, name string, arg
 		worker.sourceEncryptedCert = current.sourceEncryptedCert
 		worker.sourceCertReencrypt = current.sourceCertReencrypt
 		worker.editorEncryptionSet = current.editorEncryptionSet
+		worker.xlsxSheets = slices.Clone(current.xlsxSheets)
+		worker.ooxInspectCache = current.ooxInspectCache
 		worker.editing = current.editing
 		worker.editor = current.editor
 		e.forkMu.Unlock()
@@ -6088,8 +6121,8 @@ func (e *NativeEngine) renderObjects(operation *businessEngine, editor *ofdgo.Ed
 	return operation.editorObjects(index, text)
 }
 
-// activeContext 返回当前活跃且未取消的操作Context，无活跃请求时返回后台Context
-// 返回: context.Context 活跃Context
+// activeContext 返回当前活跃且未取消的操作上下文，无活跃请求时返回后台上下文
+// 返回: context.Context 活跃上下文
 func (e *NativeEngine) activeContext() context.Context {
 	e.ctxMu.Lock()
 	defer e.ctxMu.Unlock()
@@ -6175,7 +6208,7 @@ func (e *NativeEngine) readerContextErr() error {
 }
 
 // resolveNativeInput 解析原生二进制或授权句柄并包装分块取消读取器
-// 入参: ctx 调用Context, value 输入字节或授权描述, bindContext 是否绑定本次请求Context
+// 入参: ctx 调用上下文, value 输入字节或授权描述, bindContext 是否绑定本次请求上下文
 // 返回: io.ReaderAt 随机读取器, int64 数据大小, error 授权或读取错误
 func (e *NativeEngine) resolveNativeInput(ctx context.Context, value any, bindContext bool) (io.ReaderAt, int64, error) {
 	if err := ctx.Err(); err != nil {
@@ -6210,7 +6243,7 @@ func (e *NativeEngine) resolveNativeInput(ctx context.Context, value any, bindCo
 }
 
 // readBytes 分块读取完整资源并检查取消状态
-// 入参: ctx 调用Context, value 资源参数
+// 入参: ctx 调用上下文, value 资源参数
 // 返回: []byte 资源数据, error 读取错误
 func (e *NativeEngine) readBytes(ctx context.Context, value any) ([]byte, error) {
 	input, size, err := e.resolveNativeInput(ctx, value, true)
@@ -6239,7 +6272,7 @@ func (e *NativeEngine) readBytes(ctx context.Context, value any) ([]byte, error)
 }
 
 // acquire 按优先级与估算工作集字节申请交互式渲染内存额度，单页超限时允许在空闲态独占执行
-// 入参: ctx 取消Context, priority 调度优先级, need 估算字节数
+// 入参: ctx 取消上下文, priority 调度优先级, need 估算字节数
 // 返回: func() 幂等释放函数, error 取消错误
 func (b *renderMemoryBudget) acquire(ctx context.Context, priority int, need int64) (func(), error) {
 	if b == nil || need <= 0 {
@@ -6405,8 +6438,8 @@ func (b *renderMemoryBudget) dispatchLocked() {
 	}
 }
 
-// acquire 按优先级申请并行渲染槽位，支持Context取消
-// 入参: ctx 取消Context, priority 调度优先级
+// acquire 按优先级申请并行渲染槽位，支持上下文取消
+// 入参: ctx 取消上下文, priority 调度优先级
 // 返回: func() 槽位释放函数, error 取消错误
 func (l *renderLimiter) acquire(ctx context.Context, priority int) (func(), error) {
 	isLow := priority >= renderPriorityPreview
@@ -6764,16 +6797,12 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		archive := options.Get("archive")
 		c.archive = archive.Type() == platformTypeBoolean && archive.Bool()
 		c.base = nativeOutputBase(options.Get("base"))
-		formatName := strings.ToLower(strings.TrimSpace(options.Get("format").String()))
-		for _, f := range ofdgo.OutputFormats() {
-			if f.Value == formatName {
-				c.mime = f.MIME
-				c.extension, c.paged = f.Extension, f.Paged
-			}
-		}
-		if c.extension == "" {
+		f, ok := lookupOutputFormat(options.Get("format").String())
+		if !ok {
 			return nil, fmt.Errorf("unsupported conversion format")
 		}
+		c.mime = f.MIME
+		c.extension, c.paged = f.Extension, f.Paged
 		if c.destination != nil {
 			if c.engine.ReserveOutput == nil || c.engine.CleanupOutput == nil {
 				return nil, fmt.Errorf("batch destination requires reservation and cleanup hooks")

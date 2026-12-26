@@ -18,6 +18,8 @@ import (
 	"crypto/x509"
 	"slices"
 	"strings"
+
+	"github.com/xiaoqidun/ooxgo"
 )
 
 // Office导出时的版面重建策略枚举
@@ -33,17 +35,21 @@ const (
 // OOXLayoutMode 选择Office导出时的版面重建策略
 type OOXLayoutMode uint8
 
-// OOXImportOptions 配置DOCX、XLSX、PPTX导入的分页、工作表筛选、备注页与数字签名证书链校验策略
+// OOXImportOptions 配置DOCX、XLSX、PPTX导入的分页、工作表筛选、备注页与数字签名证书链及吊销校验策略
 // SignatureVerifyOptions非nil时导入阶段将执行X.509证书链与TSA时间戳证书链校验（传入空结构体时使用系统信任根）
+// SignatureRevocationVerifier非nil时导入阶段将执行数字签名证书链CRL/OCSP吊销状态校验
 type OOXImportOptions struct {
-	ExcelFitToWidth        int                 `json:"excelFitToWidth,omitempty"`
-	ExcelAutoLandscape     bool                `json:"excelAutoLandscape,omitempty"`
-	ExcelShowGridLines     *bool               `json:"excelShowGridLines,omitempty"`
-	SheetFilter            []string            `json:"sheetFilter,omitempty"`
-	IncludeNotesSlides     bool                `json:"includeNotesSlides,omitempty"`
-	RevisionMode           string              `json:"revisionMode,omitempty"`
-	ShowComments           *bool               `json:"showComments,omitempty"`
-	SignatureVerifyOptions *x509.VerifyOptions `json:"-"`
+	ExcelFitToWidth             int                       `json:"excelFitToWidth,omitempty"`
+	ExcelAutoLandscape          bool                      `json:"excelAutoLandscape,omitempty"`
+	ExcelShowGridLines          *bool                     `json:"excelShowGridLines,omitempty"`
+	ExcelEvaluateAutoFilter     bool                      `json:"excelEvaluateAutoFilter,omitempty"`
+	SourceFileName              string                    `json:"sourceFileName,omitempty"`
+	SheetFilter                 []string                  `json:"sheetFilter,omitempty"`
+	IncludeNotesSlides          bool                      `json:"includeNotesSlides,omitempty"`
+	RevisionMode                string                    `json:"revisionMode,omitempty"`
+	ShowComments                *bool                     `json:"showComments,omitempty"`
+	SignatureVerifyOptions      *x509.VerifyOptions       `json:"-"`
+	SignatureRevocationVerifier ooxgo.RevocationCheckFunc `json:"-"`
 }
 
 // ImportedSignature 描述外部文档导入时校验提取的数字签名摘要与证书链/时间戳状态
@@ -122,7 +128,14 @@ func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
 // 入参: options Office导入选项
 // 返回: bool 是否配置了非默认选项
 func ooxImportOptionsActive(options OOXImportOptions) bool {
-	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil || options.SignatureVerifyOptions != nil
+	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || strings.TrimSpace(options.SourceFileName) != "" || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil || options.SignatureVerifyOptions != nil || options.SignatureRevocationVerifier != nil
+}
+
+// ooxExportOptionsActive 判断Office导出选项是否包含非零干预配置
+// 入参: options Office导出选项
+// 返回: bool 是否配置了非默认选项
+func ooxExportOptionsActive(options OOXExportOptions) bool {
+	return options.LayoutMode != OOXLayoutAuto || options.EmbedFonts || options.PreserveVectors != nil
 }
 
 // cloneOOXExportOptions 深拷贝Office导出选项以隔离PreserveVectors指针引用

@@ -2543,8 +2543,30 @@ export async function documentBytes(file) {
 	return new Uint8Array(await file.arrayBuffer());
 }
 
+function sanitizeSavePickerOptions(options) {
+	if (!options || typeof options !== "object" || !Array.isArray(options.types)) return options;
+	const types = options.types.map(entry => {
+		if (!entry || typeof entry !== "object" || !entry.accept || typeof entry.accept !== "object") return entry;
+		const accept = {};
+		for (const [rawMime, exts] of Object.entries(entry.accept)) {
+			const mime = String(rawMime).split(";")[0].trim();
+			if (!mime) continue;
+			if (!accept[mime]) {
+				accept[mime] = Array.isArray(exts) ? [...exts] : exts;
+			} else if (Array.isArray(accept[mime]) && Array.isArray(exts)) {
+				for (const ext of exts) {
+					if (!accept[mime].includes(ext)) accept[mime].push(ext);
+				}
+			}
+		}
+		return { ...entry, accept };
+	});
+	return { ...options, types };
+}
+
 export function saveFilePicker(options) {
-	return nativeHost ? nativeHost.savePicker(options) : window.showSaveFilePicker ? window.showSaveFilePicker(options) : null;
+	if (nativeHost) return nativeHost.savePicker(options);
+	return window.showSaveFilePicker ? window.showSaveFilePicker(sanitizeSavePickerOptions(options)) : null;
 }
 
 export function directoryPicker() {

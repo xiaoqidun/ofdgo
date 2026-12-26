@@ -516,6 +516,9 @@ func restoreTIFFPrediction(ctx context.Context, pixels image.Image, stride, widt
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if stride <= 0 || width <= 0 || packed > 16 {
+		return fmt.Errorf("invalid TIFF predictor dimensions")
+	}
 	var data []byte
 	var pitch, step int
 	switch pixels := pixels.(type) {
@@ -527,9 +530,27 @@ func restoreTIFFPrediction(ctx context.Context, pixels image.Image, stride, widt
 		return fmt.Errorf("unsupported TIFF predictor image")
 	}
 	bounds := pixels.Bounds()
-	columns := bounds.Dx() / max(int(packed), 1)
-	block := width * stride
-	for y := range bounds.Dy() {
+	w, h := bounds.Dx(), bounds.Dy()
+	if w < 0 || h < 0 {
+		return fmt.Errorf("invalid TIFF predictor bounds")
+	}
+	if w == 0 || h == 0 {
+		return ctx.Err()
+	}
+	columns := w / max(int(packed), 1)
+	if columns == 0 {
+		return ctx.Err()
+	}
+	if int64(width) > int64(math.MaxInt32)/int64(stride) {
+		return fmt.Errorf("TIFF predictor block dimensions exceed capacity")
+	}
+	rowBytes := int64(columns) * int64(step)
+	if pitch < 0 || rowBytes > int64(pitch) || int64(h-1)*int64(pitch)+rowBytes > int64(len(data)) {
+		return fmt.Errorf("TIFF predictor buffer exceeds capacity")
+	}
+	block64 := int64(width) * int64(stride)
+	block := int(min(block64, int64(columns)))
+	for y := range h {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

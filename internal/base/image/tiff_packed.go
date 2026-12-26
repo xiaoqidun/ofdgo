@@ -27,6 +27,12 @@ import (
 	tifflzw "golang.org/x/image/tiff/lzw"
 )
 
+// maxTIFFPackedTilePixels与maxTIFFPackedTileBytes限制单个紧凑瓦片的像素数与字节数上限，防止超大瓦片触发OOM或整型溢出
+const (
+	maxTIFFPackedTilePixels uint64 = 64 << 20
+	maxTIFFPackedTileBytes  uint64 = 128 << 20
+)
+
 // packed2BitTo16与packed2BitTo8将2位像素值快速扩展为16位或8位灰度值
 var (
 	packed2BitTo16 = [4]uint16{0x0000, 0x5555, 0xaaaa, 0xffff}
@@ -58,64 +64,11 @@ type tiffPackedSpec struct {
 	lenEntry    []byte
 }
 
-// Bounds 返回紧凑位平面的采样坐标范围
-// 返回: image.Rectangle 采样边界
-func (p *packedBitsPlane) Bounds() image.Rectangle {
-	return image.Rect(0, 0, p.width*p.samples, p.height)
-}
-
-// ColorModel 返回灰度颜色模型
-// 返回: color.Model 灰度模型
-func (p *packedBitsPlane) ColorModel() color.Model { return color.GrayModel }
-
-// At 读取指定采样位置的灰度颜色
-// 入参: x 采样列号, y 行号
-// 返回: color.Color 灰度颜色
-func (p *packedBitsPlane) At(x, y int) color.Color {
-	return color.Gray{Y: p.sampleAt8(x, y)}
-}
-
 // canDecodeTIFFPacked 判断压缩方式是否支持原生2位或4位紧凑位流解码
 // 入参: compression TIFF压缩方式
 // 返回: bool 是否支持原生紧凑解码
 func canDecodeTIFFPacked(compression uint32) bool {
 	return compression == 1 || compression == 5 || compression == 8 || compression == 32946 || compression == 32773
-}
-
-// sampleAt 读取紧凑位流中的单个采样并扩展为16位无符号值
-// 入参: col 采样列号, y 行号
-// 返回: uint16 16位归一化采样
-func (p *packedBitsPlane) sampleAt(col, y int) uint16 {
-	if y < 0 || y >= p.height || col < 0 || col >= p.width*p.samples {
-		return 0
-	}
-	if p.bits == 4 {
-		b := p.pix[y*p.stride+(col>>1)]
-		if col&1 == 0 {
-			return uint16(b>>4) * 0x1111
-		}
-		return uint16(b&0x0f) * 0x1111
-	}
-	b := p.pix[y*p.stride+(col>>2)]
-	return packed2BitTo16[(b>>uint(6-(col&3)*2))&3]
-}
-
-// sampleAt8 读取紧凑位流中的单个采样并扩展为8位无符号值
-// 入参: col 采样列号, y 行号
-// 返回: uint8 8位归一化采样
-func (p *packedBitsPlane) sampleAt8(col, y int) uint8 {
-	if y < 0 || y >= p.height || col < 0 || col >= p.width*p.samples {
-		return 0
-	}
-	if p.bits == 4 {
-		b := p.pix[y*p.stride+(col>>1)]
-		if col&1 == 0 {
-			return (b >> 4) * 0x11
-		}
-		return (b & 0x0f) * 0x11
-	}
-	b := p.pix[y*p.stride+(col>>2)]
-	return packed2BitTo8[(b>>uint(6-(col&3)*2))&3]
 }
 
 // decodeTIFFPackedPlane 直接将2位或4位TIFF条带/瓦片解码到原生紧凑位缓冲
@@ -128,10 +81,19 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	rowBytes := (width*spec.samples*int(spec.bits) + 7) / 8
-	if rowBytes <= 0 || rowBytes > int(^uint(0)>>1)/height {
+	if width <= 0 || height <= 0 || spec.samples <= 0 || (spec.bits != 2 && spec.bits != 4) {
 		return nil, fmt.Errorf("TIFF packed plane dimensions exceed capacity")
 	}
+	maxInt := uint64(int(^uint(0) >> 1))
+	uWidth, uHeight, uSamples, uBits := uint64(width), uint64(height), uint64(spec.samples), uint64(spec.bits)
+	if uWidth > maxInt/uSamples || uWidth*uSamples > (maxInt-7)/uBits {
+		return nil, fmt.Errorf("TIFF packed plane dimensions exceed capacity")
+	}
+	uRowBytes := (uWidth*uSamples*uBits + 7) / 8
+	if uRowBytes == 0 || uRowBytes > maxInt/uHeight {
+		return nil, fmt.Errorf("TIFF packed plane dimensions exceed capacity")
+	}
+	rowBytes := int(uRowBytes)
 	plane := &packedBitsPlane{
 		pix:     make([]byte, rowBytes*height),
 		stride:  rowBytes,
@@ -141,9 +103,27 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 		samples: spec.samples,
 	}
 	if spec.tileWidth > 0 {
-		tilesAcross := (width + spec.tileWidth - 1) / spec.tileWidth
-		tileRowBytes := (spec.tileWidth*spec.samples*int(spec.bits) + 7) / 8
-		tileBytes := tileRowBytes * spec.tileHeight
+		if spec.tileHeight <= 0 {
+			return nil, fmt.Errorf("invalid TIFF packed tile dimensions")
+		}
+		uTileW, uTileH := uint64(spec.tileWidth), uint64(spec.tileHeight)
+		if uTileW > maxTIFFPackedTilePixels/uTileH {
+			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
+		}
+		if uTileW > maxInt/uSamples || uTileW*uSamples > (maxInt-7)/uBits {
+			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
+		}
+		uTileRowBytes := (uTileW*uSamples*uBits + 7) / 8
+		tileLimit := min(maxTIFFPackedTileBytes, maxInt)
+		if uTileRowBytes == 0 || uTileRowBytes > tileLimit/uTileH {
+			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
+		}
+		uTilesAcross := (uWidth-1)/uTileW + 1
+		if uTilesAcross > maxInt {
+			return nil, fmt.Errorf("TIFF packed tile dimensions exceed capacity")
+		}
+		tileRowBytes := int(uTileRowBytes)
+		tileBytes := int(uTileRowBytes * uTileH)
 		blockBuf := make([]byte, tileBytes)
 		for i := uint32(0); i < spec.blockCount; i++ {
 			if err := ctx.Err(); err != nil {
@@ -157,17 +137,20 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 			if err != nil {
 				return nil, err
 			}
-			tx := int(i) % tilesAcross
-			ty := int(i) / tilesAcross
-			x0 := tx * spec.tileWidth
-			y0 := ty * spec.tileHeight
+			tx := uint64(i) % uTilesAcross
+			ty := uint64(i) / uTilesAcross
+			if tx > maxInt/uTileW || ty > maxInt/uTileH {
+				continue
+			}
+			x0 := int(tx * uTileW)
+			y0 := int(ty * uTileH)
 			copyW := min(spec.tileWidth, width-x0)
 			copyH := min(spec.tileHeight, height-y0)
 			if copyW <= 0 || copyH <= 0 {
 				continue
 			}
-			dstByteOff := (x0 * spec.samples * int(spec.bits)) / 8
-			copyBytes := (copyW*spec.samples*int(spec.bits) + 7) / 8
+			dstByteOff := int(uint64(x0) * uSamples * uBits / 8)
+			copyBytes := min(int((uint64(copyW)*uSamples*uBits+7)/8), plane.stride-dstByteOff)
 			for r := range copyH {
 				srcRow := decoded[r*tileRowBytes : (r+1)*tileRowBytes]
 				dstRow := plane.pix[(y0+r)*plane.stride+dstByteOff : (y0+r)*plane.stride+dstByteOff+copyBytes]
@@ -179,9 +162,15 @@ func decodeTIFFPackedPlane(ctx context.Context, data []byte, order binary.ByteOr
 		}
 		return plane, ctx.Err()
 	}
+	if spec.rowsPerStr <= 0 {
+		return nil, fmt.Errorf("invalid TIFF packed strip rows")
+	}
 	for i := uint32(0); i < spec.blockCount; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if uint64(i) > uint64(height-1)/uint64(spec.rowsPerStr) {
+			break
 		}
 		y0 := int(i) * spec.rowsPerStr
 		rows := min(spec.rowsPerStr, height-y0)
@@ -343,4 +332,57 @@ func restorePackedPredictionRow(row []byte, totalSamples, stride int, bits uint8
 		mask := byte(3) << curShift
 		row[col>>2] = (cb &^ mask) | (cur << curShift)
 	}
+}
+
+// Bounds 返回紧凑位平面的采样坐标范围
+// 返回: image.Rectangle 采样边界
+func (p *packedBitsPlane) Bounds() image.Rectangle {
+	return image.Rect(0, 0, p.width*p.samples, p.height)
+}
+
+// ColorModel 返回灰度颜色模型
+// 返回: color.Model 灰度模型
+func (p *packedBitsPlane) ColorModel() color.Model { return color.GrayModel }
+
+// At 读取指定采样位置的灰度颜色
+// 入参: x 采样列号, y 行号
+// 返回: color.Color 灰度颜色
+func (p *packedBitsPlane) At(x, y int) color.Color {
+	return color.Gray{Y: p.sampleAt8(x, y)}
+}
+
+// sampleAt 读取紧凑位流中的单个采样并扩展为16位无符号值
+// 入参: col 采样列号, y 行号
+// 返回: uint16 16位归一化采样
+func (p *packedBitsPlane) sampleAt(col, y int) uint16 {
+	if y < 0 || y >= p.height || col < 0 || col >= p.width*p.samples {
+		return 0
+	}
+	if p.bits == 4 {
+		b := p.pix[y*p.stride+(col>>1)]
+		if col&1 == 0 {
+			return uint16(b>>4) * 0x1111
+		}
+		return uint16(b&0x0f) * 0x1111
+	}
+	b := p.pix[y*p.stride+(col>>2)]
+	return packed2BitTo16[(b>>uint(6-(col&3)*2))&3]
+}
+
+// sampleAt8 读取紧凑位流中的单个采样并扩展为8位无符号值
+// 入参: col 采样列号, y 行号
+// 返回: uint8 8位归一化采样
+func (p *packedBitsPlane) sampleAt8(col, y int) uint8 {
+	if y < 0 || y >= p.height || col < 0 || col >= p.width*p.samples {
+		return 0
+	}
+	if p.bits == 4 {
+		b := p.pix[y*p.stride+(col>>1)]
+		if col&1 == 0 {
+			return (b >> 4) * 0x11
+		}
+		return (b & 0x0f) * 0x11
+	}
+	b := p.pix[y*p.stride+(col>>2)]
+	return packed2BitTo8[(b>>uint(6-(col&3)*2))&3]
 }

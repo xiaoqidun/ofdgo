@@ -97,14 +97,14 @@ func applyTIFFColorProfile(ctx context.Context, source image.Image, profile *pdf
 }
 
 // ParallelScanlineStrips 按扫描行块并行执行图像变换并在取消或出错时提前终止
-// 入参: ctx 取消Context, height 图像高度, width 图像宽度, fn 行区间处理回调
+// 入参: ctx 取消上下文, height 图像高度, width 图像宽度, fn 行区间处理回调
 // 返回: error 首个处理或取消错误
 func ParallelScanlineStrips(ctx context.Context, height, width int, fn func(y0, y1 int) error) error {
 	return parallelScanlineStrips(ctx, height, width, fn)
 }
 
 // parallelScanlineStrips 按扫描行块并行执行图像变换并在取消或出错时提前终止
-// 入参: ctx 取消Context, height 图像高度, width 图像宽度, fn 行区间处理回调
+// 入参: ctx 取消上下文, height 图像高度, width 图像宽度, fn 行区间处理回调
 // 返回: error 首个处理或取消错误
 func parallelScanlineStrips(ctx context.Context, height, width int, fn func(y0, y1 int) error) error {
 	workers := runtime.GOMAXPROCS(0)
@@ -377,14 +377,15 @@ func applyDiscreteProfileLUT(ctx context.Context, source image.Image, result *im
 			return nil
 		})
 	case *image.Paletted:
-		count := len(src.Palette)
+		count := min(len(src.Palette), 256)
 		if count == 0 || count >= totalPixels {
 			return false, nil
 		}
 		srcFloat := make([]float64, count*components)
 		dstFloat := make([]float64, count*3)
 		alphas := make([][2]byte, count)
-		for i, c := range src.Palette {
+		for i := range count {
+			c := src.Palette[i]
 			n64 := color.NRGBA64Model.Convert(c).(color.NRGBA64)
 			alphas[i] = [2]byte{byte(n64.A >> 8), byte(n64.A)}
 			rgb := [3]float64{float64(n64.R) / 65535, float64(n64.G) / 65535, float64(n64.B) / 65535}
@@ -405,16 +406,22 @@ func applyDiscreteProfileLUT(ctx context.Context, source image.Image, result *im
 			r16, g16, b16 := colorWord(dstFloat[so]), colorWord(dstFloat[so+1]), colorWord(dstFloat[so+2])
 			lut[i] = [8]byte{byte(r16 >> 8), byte(r16), byte(g16 >> 8), byte(g16), byte(b16 >> 8), byte(b16), alphas[i][0], alphas[i][1]}
 		}
+		minX, minY := bounds.Min.X, bounds.Min.Y
 		return true, parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
 			for y := y0; y < y1; y++ {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				sRow := src.Pix[y*src.Stride:]
+				sRow := src.Pix[src.PixOffset(minX, minY+y):]
 				dRow := result.Pix[y*result.Stride:]
 				for x := range w {
-					entry := lut[sRow[x]]
-					copy(dRow[x*8:x*8+8], entry[:])
+					idx := int(sRow[x])
+					if idx < len(lut) {
+						entry := lut[idx]
+						copy(dRow[x*8:x*8+8], entry[:])
+					} else {
+						clear(dRow[x*8 : x*8+8])
+					}
 				}
 			}
 			return nil

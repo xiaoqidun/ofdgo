@@ -644,15 +644,25 @@ func (e *Editor) commitLayerTemplatePartsMode(reader *Reader, parts map[string][
 		patches = append(patches, editorXMLPatch{at, at, definitions})
 	}
 	parts[docRoot] = editorPatchXML(data, patches)
+	var clonedReader *Reader
 	if e.source != nil && reader == e.source.reader {
-		copied := *reader
-		reader = &copied
+		clonedReader = reader.detachedCopy()
+		reader = clonedReader
 	}
 	scan := &editorFontDocument{reader: reader, index: reader.DocumentIndex()}
 	if err := scan.apply(ctx, parts); err != nil {
+		if clonedReader != nil {
+			clonedReader.releaseZipScratch()
+		}
 		return err
 	}
-	return e.commitResourceSnapshot(ctx, reader)
+	if err := e.commitResourceSnapshot(ctx, reader); err != nil {
+		if clonedReader != nil {
+			clonedReader.releaseZipScratch()
+		}
+		return err
+	}
+	return nil
 }
 
 // canCommitLayerPartsIncremental 判断图层与模板改动是否可走增量提交而不重建全文档页面索引

@@ -18,6 +18,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"context"
 	"encoding/binary"
 	"encoding/xml"
@@ -323,7 +324,7 @@ func newZipParallelWriterAll(editor *Editor, archive *zip.Writer, ctx context.Co
 }
 
 // newZipParallelWriterWithMode 按压缩模式与文档规模初始化同步直压或有界并行预压缩流水线
-// 入参: editor 编辑器快照, archive 输出归档, ctx 取消Context, optimize 是否执行体积优化重压
+// 入参: editor 编辑器快照, archive 输出归档, ctx 取消上下文, optimize 是否执行体积优化重压
 // 返回: *zipParallelWriter 预压缩流水线，单核时返回nil
 func newZipParallelWriterWithMode(editor *Editor, archive *zip.Writer, ctx context.Context, optimize bool) *zipParallelWriter {
 	entries, estBytes, known := estimateZipWriteScale(editor)
@@ -331,7 +332,7 @@ func newZipParallelWriterWithMode(editor *Editor, archive *zip.Writer, ctx conte
 }
 
 // newZipParallelWriterWithHint 按已知或估算的条目与字节规模初始化同步直压或有界并行预压缩流水线
-// 入参: editor 编辑器快照, archive 输出归档, ctx 取消Context, optimize 是否执行体积优化重压, entries 估算条目数, estBytes 估算字节数, known 是否已确定规模
+// 入参: editor 编辑器快照, archive 输出归档, ctx 取消上下文, optimize 是否执行体积优化重压, entries 估算条目数, estBytes 估算字节数, known 是否已确定规模
 // 返回: *zipParallelWriter 预压缩流水线，单核时返回nil
 func newZipParallelWriterWithHint(editor *Editor, archive *zip.Writer, ctx context.Context, optimize bool, entries int, estBytes uint64, known bool) *zipParallelWriter {
 	workers := conversionWorkers(ctx)
@@ -568,7 +569,7 @@ func releaseOutputBytesBuf(buf *bytes.Buffer) {
 }
 
 // compressDefaultBytesWithDeflater 使用默认压缩器完整压缩内存数据并响应取消，返回池化缓冲由调用方写出后归还
-// 入参: ctx 取消Context, deflater 压缩器, data 未压缩数据
+// 入参: ctx 取消上下文, deflater 压缩器, data 未压缩数据
 // 返回: []byte DEFLATE编码字节, *bytes.Buffer 池化缓冲, error 取消或编码错误
 func compressDefaultBytesWithDeflater(ctx context.Context, deflater *gfxgo.FlateWriter, data []byte) ([]byte, *bytes.Buffer, error) {
 	compressed := acquireOutputBytesBuf(min(len(data)/3+256, 256<<10))
@@ -600,7 +601,7 @@ func compressDefaultBytesWithDeflater(ctx context.Context, deflater *gfxgo.Flate
 }
 
 // compressOutputBytesWithDeflater 使用指定压缩器压缩内存数据并限制候选体积，超限即归还池化缓冲零垃圾退出
-// 入参: ctx 取消Context, deflater 压缩器, data 未压缩数据, limit 候选体积上限
+// 入参: ctx 取消上下文, deflater 压缩器, data 未压缩数据, limit 候选体积上限
 // 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 取消或编码错误
 func compressOutputBytesWithDeflater(ctx context.Context, deflater *gfxgo.FlateWriter, data []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	bound := min(limit, outputOptimizationBufferLimit)
@@ -644,7 +645,7 @@ func compressOutputBytesWithDeflater(ctx context.Context, deflater *gfxgo.FlateW
 }
 
 // compressOutputFileWithDeflater 分块重压缩ZIP条目，超过体积上限时立即早停并归还池化缓冲
-// 入参: ctx 取消Context, deflater 压缩器, file 原始条目, buffer 读取缓冲, limit 候选体积上限
+// 入参: ctx 取消上下文, deflater 压缩器, file 原始条目, buffer 读取缓冲, limit 候选体积上限
 // 返回: []byte 更小的DEFLATE编码, *bytes.Buffer 池化缓冲, error 读取、编码或取消错误
 func compressOutputFileWithDeflater(ctx context.Context, deflater *gfxgo.FlateWriter, file *zip.File, buffer []byte, limit int) ([]byte, *bytes.Buffer, error) {
 	input, err := file.Open()
@@ -766,7 +767,7 @@ func isCompressedTIFFFile(file *zip.File) bool {
 }
 
 // scanCompressionImageSafetyFast 单遍零反射扫描结构XML以收集蒙版关联图像并校验命名空间与结构安全性
-// 入参: ctx 取消Context, data 文件字节, name 文件路径, structured 是否结构化XML模式
+// 入参: ctx 取消上下文, data 文件字节, name 文件路径, structured 是否结构化XML模式
 // 返回: []string 需保护的规范资源ID列表, bool 是否安全, bool 是否由快速扫描器完成, error 取消错误
 func scanCompressionImageSafetyFast(ctx context.Context, data []byte, name string, structured bool) ([]string, bool, bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -1178,6 +1179,46 @@ func (o CompressionOptions) pdfOptions() pdfgo.CompressionOptions {
 	}
 }
 
+// pngLevel 根据压缩模式与强弱等级映射无损PNG压缩等级(4至9)
+// 返回: int PNG压缩等级
+func (o CompressionOptions) pngLevel() int {
+	switch o.Mode {
+	case CompressionLossless:
+		return 9
+	case CompressionLossy:
+		switch o.Level {
+		case CompressionStrong:
+			return 9
+		case CompressionMedium:
+			return 6
+		default:
+			return 4
+		}
+	default:
+		return 5
+	}
+}
+
+// zipFlateLevel 根据压缩模式与强弱等级映射ZIP/OOXML包DEFLATE压缩等级
+// 返回: int DEFLATE压缩等级, bool 是否显式启用了压缩覆写
+func (o CompressionOptions) zipFlateLevel() (int, bool) {
+	switch o.Mode {
+	case CompressionLossless:
+		return flate.BestCompression, true
+	case CompressionLossy:
+		switch o.Level {
+		case CompressionStrong:
+			return flate.BestCompression, true
+		case CompressionMedium:
+			return 6, true
+		default:
+			return flate.DefaultCompression, true
+		}
+	default:
+		return flate.DefaultCompression, false
+	}
+}
+
 // trackStagedFile 登记本次写出产生的落盘暂存文件路径以便统一清理
 // 入参: path 临时文件路径
 func (s *packageScanSnapshot) trackStagedFile(path string) {
@@ -1226,7 +1267,7 @@ func (o *outputOptimization) release() {
 }
 
 // WriteToWithOptions 按指定版式格式与压缩策略写出文档，Format为空默认OFD，签名文档不额外改写OFD资源内容
-// 入参: ctx 取消Context, writer 输出流, options 输出配置
+// 入参: ctx 取消上下文, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, options WriteOptions) (int64, error) {
 	if err := e.EnsureComplete(ctx); err != nil {
@@ -1254,7 +1295,7 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 // WritePagesTo 按指定顺序与版式格式另存页面，Format为空默认OFD，仅为所选页面准备资源和压缩计划
 // 保留关联资源、目录、注释和签章外观，生成新文档标识，不改变原文档和撤销记录
 // 签章外观不代表原签名在导出文档中仍有效，页码不可重复或为空
-// 入参: ctx 取消Context, writer 输出流, indexes 零基页码, options 输出配置
+// 入参: ctx 取消上下文, writer 输出流, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []int, options WriteOptions) (int64, error) {
 	format, err := normalizeDocumentFormat(options.Format)
@@ -1300,7 +1341,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 }
 
 // WritePagesToOutput 通过输出事务原子另存指定页面，取消或失败时自动回滚事务
-// 入参: ctx 取消Context, target 保存目标, indexes 零基页码, options 输出配置
+// 入参: ctx 取消上下文, target 保存目标, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes []int, options WriteOptions) (n int64, err error) {
 	if target == nil {
@@ -1331,8 +1372,8 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 	return n, tx.Commit()
 }
 
-// writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)文档
-// 入参: ctx 取消Context, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略
+// writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS、OpenXPS、Office(DOCX/XLSX/PPTX)或HTML文档
+// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略
 // 返回: int64 已写入字节数, error 渲染或写入错误
 func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, compression CompressionOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
@@ -1388,6 +1429,8 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 		err = renderer.renderMultiPageXLSXPagesContext(ctx, pages, bw)
 	case FormatPPTX:
 		err = renderer.renderMultiPagePPTXPagesContext(ctx, pages, bw)
+	case FormatHTML:
+		err = renderer.renderHTMLPagesContext(ctx, pages, bw)
 	default:
 		return 0, fmt.Errorf("unsupported document format %q", format)
 	}
@@ -1398,7 +1441,7 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 }
 
 // outputSnapshot 创建只读输出配置，原签名存在时仅调整ZIP封装
-// 入参: ctx 取消Context, options 输出配置
+// 入参: ctx 取消上下文, options 输出配置
 // 返回: *Editor 输出快照, error 配置或资源错误
 func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Editor, error) {
 	ctx = e.runtime.context(ctx)
@@ -1471,7 +1514,7 @@ func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Edi
 }
 
 // planMemoryLossyImages 在无源包新建模式下直接统计内存页面模型与资源映射，免建整包快照
-// 入参: ctx 取消Context, options 压缩配置
+// 入参: ctx 取消上下文, options 压缩配置
 // 返回: map[string]bool 允许有损压缩的图片路径, map[string]image.Point 最大显示像素需求, bool 是否可直接复用内存规划
 func (e *Editor) planMemoryLossyImages(ctx context.Context, options CompressionOptions) (map[string]bool, map[string]image.Point, bool) {
 	if e.source != nil || len(e.origins) != 0 {
@@ -2236,7 +2279,7 @@ func (e *zipPreparedEntry) release() {
 }
 
 // compressionImageSafety 按当前入口保护蒙版及其原图和替换图像，不完整的文档结构不参与降采样
-// 入参: ctx 取消Context, images 图片资源
+// 入参: ctx 取消上下文, images 图片资源
 // 返回: map[string]bool 只能无损处理的资源路径, bool 是否可分析尺寸, error 读取或取消错误
 func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo) (map[string]bool, bool, error) {
 	names := make(map[string]bool)
@@ -2393,7 +2436,7 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 
 // signatureReferenceFiles 收集包内活动签名列表及版本独立签名列表中全部签名文件、签名值、印章及Reference保护集路径
 // excludeDoc大于等于0时跳过该索引对应的文档
-// 入参: ctx 取消Context, excludeDoc 排除文档索引
+// 入参: ctx 取消上下文, excludeDoc 排除文档索引
 // 返回: map[string]bool 受保护文件路径, error 读取或取消错误
 func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (map[string]bool, error) {
 	if ctx == nil {
@@ -2642,7 +2685,7 @@ func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (m
 }
 
 // documentVersionsForIndex 读取指定文档索引的全部具名版本清单
-// 入参: ctx 取消Context, docIndex 文档索引
+// 入参: ctx 取消上下文, docIndex 文档索引
 // 返回: []DocumentVersionInfo 版本信息列表, error 读取、解析或取消错误
 func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]DocumentVersionInfo, error) {
 	if docIndex == r.documentIndex {
@@ -2655,7 +2698,7 @@ func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]
 }
 
 // versionHasIndependentSignatureList 流式检查具名版本清单中是否存在有效的独立签名列表文件
-// 入参: ctx 取消Context, versions 文档具名版本列表
+// 入参: ctx 取消上下文, versions 文档具名版本列表
 // 返回: bool 是否存在独立签名列表, error 取消错误
 func (r *Reader) versionHasIndependentSignatureList(ctx context.Context, versions []DocumentVersionInfo) (bool, error) {
 	seen := make(map[string]bool)

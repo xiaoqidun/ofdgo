@@ -307,6 +307,29 @@ func writeArchiveStream(ctx context.Context, archive *zip.Writer, file ArchiveFi
 	return nil
 }
 
+// registerFastZipDecompressor 为ZIP阅读器注册gfxgo池化高速DEFLATE解压器
+// 入参: reader ZIP阅读器
+func registerFastZipDecompressor(reader *zip.Reader) {
+	if reader == nil {
+		return
+	}
+	reader.RegisterDecompressor(zip.Deflate, func(src io.Reader) io.ReadCloser {
+		return &pooledGfxFlateReadCloser{reader: gfxgo.AcquireFlateReader(src)}
+	})
+}
+
+// configureArchive 统一归档压缩等级并接入gfxgo高速池化DEFLATE压缩器复用
+// 入参: archive 归档写入器, options 压缩配置
+func configureArchive(archive *zip.Writer, options CompressionOptions) {
+	level := 6
+	if options.Mode != CompressionUnchanged {
+		level = 9
+	}
+	archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
+		return &pooledGfxFlateWriteCloser{writer: gfxgo.AcquireFlateWriter(writer, level)}, nil
+	})
+}
+
 // Write 写入待压缩字节
 // 入参: data 输入字节
 // 返回: int 写入字节数, error 压缩错误
@@ -315,7 +338,7 @@ func (p *pooledGfxFlateWriteCloser) Write(data []byte) (int, error) {
 }
 
 // Close 完成当前条目压缩并将压缩器归还全局强热池
-// 返回: error 冲刷关闭错误
+// 返回: error 刷新关闭错误
 func (p *pooledGfxFlateWriteCloser) Close() error {
 	err := p.writer.Close()
 	gfxgo.ReleaseFlateWriter(p.writer)
@@ -351,27 +374,4 @@ func (p *pooledGfxFlateReadCloser) Close() error {
 		p.reader = nil
 	}
 	return nil
-}
-
-// registerFastZipDecompressor 为ZIP阅读器注册gfxgo池化高速DEFLATE解压器
-// 入参: reader ZIP阅读器
-func registerFastZipDecompressor(reader *zip.Reader) {
-	if reader == nil {
-		return
-	}
-	reader.RegisterDecompressor(zip.Deflate, func(src io.Reader) io.ReadCloser {
-		return &pooledGfxFlateReadCloser{reader: gfxgo.AcquireFlateReader(src)}
-	})
-}
-
-// configureArchive 统一归档压缩等级并接入gfxgo高速池化DEFLATE压缩器复用
-// 入参: archive 归档写入器, options 压缩配置
-func configureArchive(archive *zip.Writer, options CompressionOptions) {
-	level := 6
-	if options.Mode != CompressionUnchanged {
-		level = 9
-	}
-	archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
-		return &pooledGfxFlateWriteCloser{writer: gfxgo.AcquireFlateWriter(writer, level)}, nil
-	})
 }

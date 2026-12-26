@@ -282,38 +282,6 @@ func cachedSignatureCertPool(certs [][]byte) (*smx509.CertPool, error) {
 	return pool, nil
 }
 
-// getSigFile 并发安全读取会话级签名XML解析缓存
-// 入参: key 规范化包内路径
-// 返回: *SignatureFile 缓存对象, bool 是否命中
-func (o *signatureVerifyOptions) getSigFile(key string) (*SignatureFile, bool) {
-	if o == nil || o.sigFileCache == nil {
-		return nil, false
-	}
-	if o.cacheMu != nil {
-		o.cacheMu.Lock()
-		v, ok := o.sigFileCache[key]
-		o.cacheMu.Unlock()
-		return v, ok
-	}
-	v, ok := o.sigFileCache[key]
-	return v, ok
-}
-
-// putSigFile 并发安全写入会话级签名XML解析缓存
-// 入参: key 规范化包内路径, value 已解析签名结构
-func (o *signatureVerifyOptions) putSigFile(key string, value *SignatureFile) {
-	if o == nil || o.sigFileCache == nil {
-		return
-	}
-	if o.cacheMu != nil {
-		o.cacheMu.Lock()
-		o.sigFileCache[key] = value
-		o.cacheMu.Unlock()
-		return
-	}
-	o.sigFileCache[key] = value
-}
-
 // WithSignatureCert 添加数字签名验证证书
 // 入参: cert DER或PEM编码证书
 // 返回: SignatureVerifyOption 签名验证选项
@@ -1259,6 +1227,47 @@ func parseSignatureCerts(data []byte) [][]byte {
 	return [][]byte{append([]byte(nil), data...)}
 }
 
+// withSignatureFileCache 为单次签章或验签会话注入共享签名XML解析缓存
+// 入参: cache 路径到已解析SignatureFile的映射
+// 返回: SignatureVerifyOption 签名验证选项
+func withSignatureFileCache(cache map[string]*SignatureFile) SignatureVerifyOption {
+	return func(o *signatureVerifyOptions) {
+		o.sigFileCache = cache
+	}
+}
+
+// getSigFile 并发安全读取会话级签名XML解析缓存
+// 入参: key 规范化包内路径
+// 返回: *SignatureFile 缓存对象, bool 是否命中
+func (o *signatureVerifyOptions) getSigFile(key string) (*SignatureFile, bool) {
+	if o == nil || o.sigFileCache == nil {
+		return nil, false
+	}
+	if o.cacheMu != nil {
+		o.cacheMu.Lock()
+		v, ok := o.sigFileCache[key]
+		o.cacheMu.Unlock()
+		return v, ok
+	}
+	v, ok := o.sigFileCache[key]
+	return v, ok
+}
+
+// putSigFile 并发安全写入会话级签名XML解析缓存
+// 入参: key 规范化包内路径, value 已解析签名结构
+func (o *signatureVerifyOptions) putSigFile(key string, value *SignatureFile) {
+	if o == nil || o.sigFileCache == nil {
+		return
+	}
+	if o.cacheMu != nil {
+		o.cacheMu.Lock()
+		o.sigFileCache[key] = value
+		o.cacheMu.Unlock()
+		return
+	}
+	o.sigFileCache[key] = value
+}
+
 // IntegrityValid 判断签名完整性与外观位置是否有效
 // 返回: bool 是否有效
 func (report SignatureVerifyReport) IntegrityValid() bool {
@@ -1381,15 +1390,6 @@ func (r *Reader) VerifyDocumentVersionSignaturesContext(ctx context.Context, doc
 	return r.verifyDocumentSignaturesContext(ctx, docIndex, &id, opts...)
 }
 
-// withSignatureFileCache 为单次签章或验签会话注入共享签名XML解析缓存
-// 入参: cache 路径到已解析SignatureFile的映射
-// 返回: SignatureVerifyOption 签名验证选项
-func withSignatureFileCache(cache map[string]*SignatureFile) SignatureVerifyOption {
-	return func(o *signatureVerifyOptions) {
-		o.sigFileCache = cache
-	}
-}
-
 // verifyDocumentSignaturesContext 按指定文档索引与版本选择执行签名验证
 // 入参: ctx 取消上下文, index 文档索引, selectedVersion 显式版本选择，nil表示按默认规则选择, opts 签名验证选项
 // 返回: []SignatureVerifyReport 签名验证报告, error 验证或取消错误
@@ -1436,7 +1436,8 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 		if r.doc.Signatures == "" {
 			return nil, nil
 		}
-		snapshot := *r
+		snapshot := r.detachedCopy()
+		defer snapshot.releaseZipScratch()
 		snapshot.SetCompatibility(effectiveCompat)
 		docRoot = snapshot.documentRoot
 		if docRoot == "" {
@@ -1448,9 +1449,10 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 		if snapshot.rootDir == "" {
 			snapshot.rootDir = path.Dir(docRoot)
 		}
-		view = &snapshot
+		view = snapshot
 	} else {
 		view = r.deriveView(nil, index, selectedVersion)
+		defer view.releaseZipScratch()
 		view.SetCompatibility(effectiveCompat)
 		if (r.fileIndex != nil || r.fastZip != nil) && r.ofd != nil {
 			view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
@@ -1549,6 +1551,8 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 		for range workers {
 			go func() {
 				defer wg.Done()
+				workerView := view.detachedCopy()
+				defer workerView.releaseZipScratch()
 				for {
 					pos := int(next.Add(1) - 1)
 					if pos >= len(pending) || ctx.Err() != nil {
@@ -1556,7 +1560,7 @@ func (r *Reader) verifyDocumentSignaturesWithOverrides(ctx context.Context, inde
 					}
 					idx := pending[pos]
 					sigRef := entries[idx]
-					reports[idx] = view.verifySignature(ctx, sigListPath, &signatures, sigRef, entryOptions(sigRef.ID, &options))
+					reports[idx] = workerView.verifySignature(ctx, sigListPath, &signatures, sigRef, entryOptions(sigRef.ID, &options))
 				}
 			}()
 		}

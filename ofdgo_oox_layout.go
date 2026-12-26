@@ -342,7 +342,7 @@ func ooxTargetPixelsForBounds(boundsPt gfxgo.Rect, maxDPI int) (int, int) {
 }
 
 // ooxResizeImageToFit 将超出目标像素上限的图像按等比高质量降采样
-// 入参: ctx 取消Context, src 源图像, maxW 目标最大宽像素, maxH 目标最大高像素
+// 入参: ctx 取消上下文, src 源图像, maxW 目标最大宽像素, maxH 目标最大高像素
 // 返回: image.Image 缩放后或原始图像, bool 是否执行了降采样
 func ooxResizeImageToFit(ctx context.Context, src image.Image, maxW, maxH int) (image.Image, bool) {
 	if src == nil || maxW <= 0 || maxH <= 0 {
@@ -369,29 +369,8 @@ func ooxResizeImageToFit(ctx context.Context, src image.Image, maxW, maxH int) (
 	return resized, true
 }
 
-// ooxPNGLevelForExport 返回Office导出PNG编码所使用的DEFLATE压缩级别
-// 入参: comp 压缩选项
-// 返回: int PNG压缩级别(6至9)
-func ooxPNGLevelForExport(comp CompressionOptions) int {
-	switch comp.Mode {
-	case CompressionLossless:
-		return 9
-	case CompressionLossy:
-		switch comp.Level {
-		case CompressionStrong:
-			return 9
-		case CompressionMedium:
-			return 8
-		default:
-			return 7
-		}
-	default:
-		return 6
-	}
-}
-
 // ooxEncodeExportImage 按压缩模式与显示尺寸对导出图像执行降采样、JPEG/PNG择小与高压缩编码
-// 入参: ctx 取消Context, img 已解码图像（直通时可为nil）, rawBytes 可直接复用的原始标准sRGB字节, rawFmt 原始格式名, boundsPt 显示物理框pt, comp 压缩选项, preferJPEG 原图是否属于摄影或JPEG流
+// 入参: ctx 取消上下文, img 已解码图像（直通时可为nil）, rawBytes 可直接复用的原始标准sRGB字节, rawFmt 原始格式名, boundsPt 显示物理框pt, comp 压缩选项, preferJPEG 原图是否属于摄影或JPEG流
 // 返回: []byte 最终图像字节, string 最终格式名("jpeg"/"png"), bool 是否编码成功
 func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte, rawFmt string, boundsPt gfxgo.Rect, comp CompressionOptions, preferJPEG bool) ([]byte, string, bool) {
 	if ctx == nil {
@@ -400,7 +379,7 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 	if ctx.Err() != nil {
 		return nil, "", false
 	}
-	pngLevel := ooxPNGLevelForExport(comp)
+	pngLevel := comp.pngLevel()
 	workers := gfxImageWorkers(ctx)
 	encodePNG := func(pix image.Image, opaque bool) ([]byte, bool) {
 		buf := acquirePDFEncodeBuf()
@@ -516,7 +495,7 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 }
 
 // ooxApplyClipMaskToImage 使用矢量裁剪路径在目标像素分辨率下离屏预裁剪图像并按压缩档位编码
-// 入参: ctx 取消Context, src 源图像, imgBoundsPt 图像在页面中的位置框pt, clipPathPt 页面坐标系裁剪路径pt, limitRect 可选可见区域限制框pt, comp 压缩选项
+// 入参: ctx 取消上下文, src 源图像, imgBoundsPt 图像在页面中的位置框pt, clipPathPt 页面坐标系裁剪路径pt, limitRect 可选可见区域限制框pt, comp 压缩选项
 // 返回: []byte 裁剪后编码图像字节, string 最终格式名("png"/"jpeg"), gfxgo.Rect 裁剪后页面可见边界pt, bool 是否成功裁剪
 func ooxApplyClipMaskToImage(ctx context.Context, src image.Image, imgBoundsPt gfxgo.Rect, clipPathPt gfxgo.Path, limitRect gfxgo.Rect, comp CompressionOptions) ([]byte, string, gfxgo.Rect, bool) {
 	if src == nil || imgBoundsPt.Empty() || clipPathPt.Empty() {
@@ -1556,7 +1535,7 @@ func ooxPostProcessHeadersFooters(pages []*ooxExtractedPage, pageLines [][]ooxVi
 }
 
 // ooxCollectOFDEmbeddedFonts 从OFD阅读器提取内嵌的TTF/OTF字体原始字节供DOCX或PPTX子集嵌入
-// 入参: ctx 取消Context, r 渲染器, pages 已提取页面列表
+// 入参: ctx 取消上下文, r 渲染器, pages 已提取页面列表
 // 返回: []ooxExportEmbeddedFont 去重后的嵌入字体列表
 func ooxCollectOFDEmbeddedFonts(ctx context.Context, r *Renderer, pages []*ooxExtractedPage) []ooxExportEmbeddedFont {
 	usedFams := make(map[string]bool)
@@ -1665,7 +1644,7 @@ func ooxExtractSingleFaceSFNT(fontBytes []byte, names []string, bold, italic boo
 }
 
 // ooxCollectOFDEmbeddedFontsByFamilies 按累计字族名集合从OFD阅读器提取匹配的TTF/OTF/TTC单字面字体原始字节
-// 入参: ctx 取消Context, r 渲染器, usedFams 累计字族名集合
+// 入参: ctx 取消上下文, r 渲染器, usedFams 累计字族名集合
 // 返回: []ooxExportEmbeddedFont 去重后的嵌入字体列表
 func ooxCollectOFDEmbeddedFontsByFamilies(ctx context.Context, r *Renderer, usedFams map[string]bool) []ooxExportEmbeddedFont {
 	if r == nil || r.reader == nil || len(usedFams) == 0 {
@@ -2349,14 +2328,14 @@ func ooxPathHasUnsupportedSVG(paths []ooxExtractedPath) bool {
 // 入参: c 颜色值
 // 返回: string 十六进制颜色串, float64 不透明度(0至1)
 func ooxFormatSVGColor(c gfxgo.Color) (string, float64) {
-	r := int(math.Round(min(max(float64(c.R), 0.0), 1.0) * 255.0))
-	g := int(math.Round(min(max(float64(c.G), 0.0), 1.0) * 255.0))
-	b := int(math.Round(min(max(float64(c.B), 0.0), 1.0) * 255.0))
+	r := clampUnitByte(float64(c.R))
+	g := clampUnitByte(float64(c.G))
+	b := clampUnitByte(float64(c.B))
 	return fmt.Sprintf("#%02x%02x%02x", r, g, b), min(max(float64(c.A), 0.0), 1.0)
 }
 
 // ooxSceneToSVG 将录制完成的矢量gfxgo.Scene平移至局部原点并序列化为轻量化标准SVG字节，必要时附带框内文字元素
-// 入参: ctx 取消Context, scene 已录制矢量场景, rBounds 局部裁剪包围盒pt, fallbackTexts 可选未转轮廓的框内文本切片
+// 入参: ctx 取消上下文, scene 已录制矢量场景, rBounds 局部裁剪包围盒pt, fallbackTexts 可选未转轮廓的框内文本切片
 // 返回: []byte SVG文档字节, bool 是否成功序列化
 func ooxSceneToSVG(ctx context.Context, scene *gfxgo.Scene, rBounds gfxgo.Rect, fallbackTexts []ooxExtractedText) ([]byte, bool) {
 	if scene == nil || rBounds.Empty() || rBounds.Width() < 1.0 || rBounds.Height() < 1.0 {
@@ -2697,9 +2676,9 @@ func ooxEscapeOMMLText(s string) string {
 	return buf.String()
 }
 
-// ooxWrapOMMLRun 将纯文本包装为标准OMML文本运行节点
+// ooxWrapOMMLRun 将纯文本包装为标准OMML文本Run节点
 // 入参: s 文本内容
-// 返回: string OMML运行XML片段
+// 返回: string OMML文本Run的XML片段
 func ooxWrapOMMLRun(s string) string {
 	tr := strings.TrimSpace(s)
 	if tr == "" {
@@ -7560,7 +7539,7 @@ func (bi *ooxDocxBookmarkIndex) TakePendingPageBookmarks(pageIdx int) []string {
 }
 
 // PushPage 将单页提取结果即时构建为Slide并流式压缩落盘
-// 入参: ctx 取消Context, idx 零基页序, ep 单页提取结果
+// 入参: ctx 取消上下文, idx 零基页序, ep 单页提取结果
 // 返回: error 写出或取消错误
 func (ps *ooxPPTXStreamSession) PushPage(ctx context.Context, idx int, ep *ooxExtractedPage) error {
 	if err := ctx.Err(); err != nil {
@@ -7572,7 +7551,7 @@ func (ps *ooxPPTXStreamSession) PushPage(ctx context.Context, idx int, ep *ooxEx
 }
 
 // Close 注册可选嵌入字体并完成PPTX流式写出封装
-// 入参: ctx 取消Context, embedFonts 可选嵌入字体切片
+// 入参: ctx 取消上下文, embedFonts 可选嵌入字体切片
 // 返回: error 关闭或写出错误
 func (ps *ooxPPTXStreamSession) Close(ctx context.Context, embedFonts []ooxExportEmbeddedFont) error {
 	if ps == nil || ps.sw == nil {
@@ -7636,7 +7615,7 @@ func (xs *ooxXLSXStreamSession) flushActive() error {
 }
 
 // PushPage 逐页接收提取结果，执行续表判定、表格/文本/图片/批注填充并在非续表页切换时即时流式刷盘
-// 入参: ctx 取消Context, pageNum 一基页码, ep 单页提取结果, skipLines 可选页眉页脚跳过行集
+// 入参: ctx 取消上下文, pageNum 一基页码, ep 单页提取结果, skipLines 可选页眉页脚跳过行集
 // 返回: error 写入或刷盘错误
 func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *ooxExtractedPage, skipLines map[int]bool) error {
 	if err := ctx.Err(); err != nil {
@@ -7899,7 +7878,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 }
 
 // Close 刷出最后一张工作表并关闭XLSX流式工作簿写出器
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 关闭或写出错误
 func (xs *ooxXLSXStreamSession) Close(ctx context.Context) error {
 	if xs == nil || xs.wb == nil {

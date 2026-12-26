@@ -492,7 +492,7 @@ func (e *Editor) outlineXML() ([]byte, error) {
 		if node := root.child("Outlines"); node != nil {
 			return editorXMLStandalone(data[node.start:node.end], node)
 		}
-		return root.containerXML("Outlines", nil, nil)
+		return (&editorXML{name: xml.Name{Space: root.name.Space}}).containerXML("Outlines", nil, nil)
 	}
 	return editorXMLContainer("Outlines", nil, nil)
 }

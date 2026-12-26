@@ -24,6 +24,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// maxMeshSubdividedTriangles 限制双三次网格渐变跨补片预细分总三角形预算上限，防止高曲率补片触发内存耗尽
+const maxMeshSubdividedTriangles = 262144
+
 // meshSampleGridPool 复用网格光栅化超采样缓冲，避免每个瓦片重复分配与清零整块网格
 var meshSampleGridPool sync.Pool
 
@@ -375,10 +378,10 @@ func appendMeshSubTriangle(dst *[]meshSubTriangle, v0, v1, v2 meshVertex, patchI
 	})
 }
 
-// subdivideMeshPatch 对单个双三次曲面按平方距离平坦度判别递归预细分并收集三角形
-// 入参: ctx 取消Context, dst 目标三角形列表指针, flatLimit2 平直度阈值平方, subPxMM 子像素毫米尺寸, pts 曲面控制点, u0 起始u, u1 结束u, v0 起始v, v1 结束v, patchID 补片一基编号, depth 递归深度, steps 步数计数
+// subdivideMeshPatch 对单个双三次曲面按平方距离平坦度判别递归预细分并收集三角形，超预算后按当前层级输出叶子
+// 入参: ctx 取消上下文, dst 目标三角形列表指针, flatLimit2 平直度阈值平方, subPxMM 子像素毫米尺寸, pts 曲面控制点, u0 起始u, u1 结束u, v0 起始v, v1 结束v, patchID 补片一基编号, depth 递归深度, triLimit 三角形总数预算上限, steps 步数计数
 // 返回: error 取消错误
-func subdivideMeshPatch(ctx context.Context, dst *[]meshSubTriangle, flatLimit2, subPxMM float64, pts [4][4]pdfgo.Point, u0, u1, v0, v1 float64, patchID, depth int, steps *int) error {
+func subdivideMeshPatch(ctx context.Context, dst *[]meshSubTriangle, flatLimit2, subPxMM float64, pts [4][4]pdfgo.Point, u0, u1, v0, v1 float64, patchID, depth, triLimit int, steps *int) error {
 	*steps++
 	if *steps&1023 == 0 {
 		if err := ctx.Err(); err != nil {
@@ -403,7 +406,7 @@ func subdivideMeshPatch(ctx context.Context, dst *[]meshSubTriangle, flatLimit2,
 		}
 	}
 	var needU, needV bool
-	if depth < 11 && (maxX-minX > subPxMM || maxY-minY > subPxMM) {
+	if depth < 11 && len(*dst)+2 < triLimit && (maxX-minX > subPxMM || maxY-minY > subPxMM) {
 		var duu2, dvv2, duv2 float64
 		for i := range 4 {
 			for j := range 4 {
@@ -448,31 +451,31 @@ func subdivideMeshPatch(ctx context.Context, dst *[]meshSubTriangle, flatLimit2,
 		left, right := meshSplitPatchU(pts)
 		lb, lt := meshSplitPatchV(left)
 		rb, rt := meshSplitPatchV(right)
-		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, lb, u0, um, v0, vm, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, lb, u0, um, v0, vm, patchID, depth+1, triLimit, steps); err != nil {
 			return err
 		}
-		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, rb, um, u1, v0, vm, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, rb, um, u1, v0, vm, patchID, depth+1, triLimit, steps); err != nil {
 			return err
 		}
-		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, lt, u0, um, vm, v1, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, lt, u0, um, vm, v1, patchID, depth+1, triLimit, steps); err != nil {
 			return err
 		}
-		return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, rt, um, u1, vm, v1, patchID, depth+1, steps)
+		return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, rt, um, u1, vm, v1, patchID, depth+1, triLimit, steps)
 	}
 	if needU {
 		um := (u0 + u1) * 0.5
 		left, right := meshSplitPatchU(pts)
-		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, left, u0, um, v0, v1, patchID, depth+1, steps); err != nil {
+		if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, left, u0, um, v0, v1, patchID, depth+1, triLimit, steps); err != nil {
 			return err
 		}
-		return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, right, um, u1, v0, v1, patchID, depth+1, steps)
+		return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, right, um, u1, v0, v1, patchID, depth+1, triLimit, steps)
 	}
 	vm := (v0 + v1) * 0.5
 	bottom, top := meshSplitPatchV(pts)
-	if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, bottom, u0, u1, v0, vm, patchID, depth+1, steps); err != nil {
+	if err := subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, bottom, u0, u1, v0, vm, patchID, depth+1, triLimit, steps); err != nil {
 		return err
 	}
-	return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, top, u0, u1, vm, v1, patchID, depth+1, steps)
+	return subdivideMeshPatch(ctx, dst, flatLimit2, subPxMM, top, u0, u1, vm, v1, patchID, depth+1, triLimit, steps)
 }
 
 // buildMeshSpatialIndex 为预细分三角形列表建立均匀网格空间索引以加速跨瓦片查询
@@ -509,44 +512,6 @@ func buildMeshSpatialIndex(tris []meshSubTriangle, minX, minY, maxX, maxY float6
 		}
 	}
 	return idx
-}
-
-// ensureSubdivided 按目标DPI预细分网格一次并建立空间索引供所有瓦片并发复用
-// 入参: ctx 取消Context, dpi 光栅分辨率, samples 单轴超采样倍数
-// 返回: []meshSubTriangle 预细分三角形列表, *meshSpatialIndex 空间索引, error 取消错误
-func (p *MeshPrepared) ensureSubdivided(ctx context.Context, dpi float64, samples int) ([]meshSubTriangle, *meshSpatialIndex, error) {
-	p.subMu.Lock()
-	defer p.subMu.Unlock()
-	if p.subReady && p.subDPI == dpi {
-		return p.subTriangles, p.subIndex, nil
-	}
-	pxMM := 25.4 / dpi
-	flatLimit := pxMM / 8.0
-	flatLimit2 := flatLimit * flatLimit
-	subPxMM := pxMM / float64(samples)
-	tris := make([]meshSubTriangle, 0, len(p.patches)*8+len(p.triangles))
-	steps := 0
-	for i := range p.patches {
-		patch := &p.patches[i]
-		if err := subdivideMeshPatch(ctx, &tris, flatLimit2, subPxMM, patch.points, 0, 1, 0, 1, patch.index+1, 0, &steps); err != nil {
-			return nil, nil, err
-		}
-	}
-	for i := range p.triangles {
-		if i%CompositeTileSize == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, nil, err
-			}
-		}
-		t := &p.triangles[i]
-		appendMeshSubTriangle(&tris, t.vertices[0], t.vertices[1], t.vertices[2], t.patch+1)
-	}
-	idx := buildMeshSpatialIndex(tris, p.minX, p.minY, p.maxX, p.maxY)
-	p.subDPI = dpi
-	p.subTriangles = tris
-	p.subIndex = idx
-	p.subReady = true
-	return tris, idx, nil
 }
 
 // meshLinearAffineSpace 判断网格源颜色空间到混合目标空间的转换是否严格线性仿射
@@ -602,7 +567,7 @@ func meshLinearPatches(mesh *pdfgo.MeshGradient, space *pdfgo.ColorSpace) []bool
 }
 
 // MeshRasterPrepared 对预处理网格按当前瓦片紧致包围盒查询预细分索引并池化采样
-// 入参: ctx 取消Context, mesh 原曲面, prepared 预处理网格, space 混合空间, converter 已准备的颜色转换, options 采样配置
+// 入参: ctx 取消上下文, mesh 原曲面, prepared 预处理网格, space 混合空间, converter 已准备的颜色转换, options 采样配置
 // 返回: []ShadingPixel 颜色及覆盖, error 几何、颜色或取消错误
 func MeshRasterPrepared(ctx context.Context, mesh *pdfgo.MeshGradient, prepared *MeshPrepared, space *pdfgo.ColorSpace, converter pdfgo.ColorConverter, options MeshRasterOptions) ([]ShadingPixel, error) {
 	if err := ctx.Err(); err != nil {
@@ -705,7 +670,7 @@ func MeshRasterPrepared(ctx context.Context, mesh *pdfgo.MeshGradient, prepared 
 }
 
 // sampleMeshGrid 对紧致超采样网格执行颜色插值、批量色空间转换、边界裁切与箱式下采样
-// 入参: ctx 取消Context, mesh 原曲面, grid 紧致超采样网格, gw 网格宽度, pixX0 紧致左像素, pixY0 紧致上像素, pixX1 紧致右像素, pixY1 紧致下像素, scale 毫米到子像素缩放比例, samples 单轴超采样倍数, space 混合空间, converter 已准备的颜色转换, options 采样配置
+// 入参: ctx 取消上下文, mesh 原曲面, grid 紧致超采样网格, gw 网格宽度, pixX0 紧致左像素, pixY0 紧致上像素, pixX1 紧致右像素, pixY1 紧致下像素, scale 毫米到子像素缩放比例, samples 单轴超采样倍数, space 混合空间, converter 已准备的颜色转换, options 采样配置
 // 返回: []ShadingPixel 颜色及覆盖, error 几何、颜色或取消错误
 func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSample, gw, pixX0, pixY0, pixX1, pixY1 int, scale float64, samples int, space *pdfgo.ColorSpace, converter pdfgo.ColorConverter, options MeshRasterOptions) ([]ShadingPixel, error) {
 	pixels := make([]ShadingPixel, options.Width*options.Height)
@@ -962,4 +927,45 @@ func sampleMeshGrid(ctx context.Context, mesh *pdfgo.MeshGradient, grid []meshSa
 		}
 	}
 	return pixels, nil
+}
+
+// ensureSubdivided 按目标DPI预细分网格一次并建立空间索引供所有瓦片并发复用
+// 入参: ctx 取消上下文, dpi 光栅分辨率, samples 单轴超采样倍数
+// 返回: []meshSubTriangle 预细分三角形列表, *meshSpatialIndex 空间索引, error 取消错误
+func (p *MeshPrepared) ensureSubdivided(ctx context.Context, dpi float64, samples int) ([]meshSubTriangle, *meshSpatialIndex, error) {
+	p.subMu.Lock()
+	defer p.subMu.Unlock()
+	if p.subReady && p.subDPI == dpi {
+		return p.subTriangles, p.subIndex, nil
+	}
+	pxMM := 25.4 / dpi
+	flatLimit := pxMM / 8.0
+	flatLimit2 := flatLimit * flatLimit
+	subPxMM := pxMM / float64(samples)
+	initCap := min(len(p.patches)*8+len(p.triangles), maxMeshSubdividedTriangles)
+	tris := make([]meshSubTriangle, 0, initCap)
+	steps := 0
+	for i := range p.patches {
+		patch := &p.patches[i]
+		remainingMin := (len(p.patches) - 1 - i) * 2
+		triLimit := max(len(tris)+2, maxMeshSubdividedTriangles-remainingMin)
+		if err := subdivideMeshPatch(ctx, &tris, flatLimit2, subPxMM, patch.points, 0, 1, 0, 1, patch.index+1, 0, triLimit, &steps); err != nil {
+			return nil, nil, err
+		}
+	}
+	for i := range p.triangles {
+		if i%CompositeTileSize == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+		}
+		t := &p.triangles[i]
+		appendMeshSubTriangle(&tris, t.vertices[0], t.vertices[1], t.vertices[2], t.patch+1)
+	}
+	idx := buildMeshSpatialIndex(tris, p.minX, p.minY, p.maxX, p.maxY)
+	p.subDPI = dpi
+	p.subTriangles = tris
+	p.subIndex = idx
+	p.subReady = true
+	return tris, idx, nil
 }

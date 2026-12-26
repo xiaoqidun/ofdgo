@@ -247,6 +247,17 @@ func appendMatrixLinear(dst []byte, v float64) []byte {
 // 入参: dst 目标缓冲, clip 裁剪路径
 // 返回: []byte 追加后的缓冲
 func appendClipPathOps(dst []byte, clip gfxgo.Path) []byte {
+	return appendClipPathOpsRule(dst, clip, false)
+}
+
+// appendClipPathOpsRule 将PDF页面坐标系裁剪路径转为紧凑PDF裁剪指令并按绕数规则追加W n或W* n
+// 入参: dst 目标缓冲, clip 裁剪路径, evenOdd 是否采用奇偶规则裁剪
+// 返回: []byte 追加后的缓冲
+func appendClipPathOpsRule(dst []byte, clip gfxgo.Path, evenOdd bool) []byte {
+	clipOp := " W n"
+	if evenOdd {
+		clipOp = " W* n"
+	}
 	if rect, ok := transformedAxisRect(clip, gfxgo.Identity(), false); ok {
 		dst = append(dst, ' ')
 		dst = appendCoord(dst, rect.Min.X)
@@ -256,10 +267,11 @@ func appendClipPathOps(dst []byte, clip gfxgo.Path) []byte {
 		dst = appendCoord(dst, rect.Width())
 		dst = append(dst, ' ')
 		dst = appendCoord(dst, rect.Height())
-		return append(dst, " re W n"...)
+		dst = append(dst, " re"...)
+		return append(dst, clipOp...)
 	}
 	dst, _ = appendTransformedPathPDF(dst, clip, gfxgo.Identity(), false)
-	return append(dst, " W n"...)
+	return append(dst, clipOp...)
 }
 
 // transformedAxisRect 识别变换后为单一轴对齐矩形的路径以启用紧凑re操作符
@@ -1130,6 +1142,13 @@ func (b *ContentBuilder) RenderGlyphs(font *FontSource, size float64, vertical b
 // 入参: clip 页面坐标系裁剪路径, actualText 可选ActualText原文, style 可选文本渲染与描边样式
 // 返回: TextScopeMark 用于闭合或无字形时截断回滚的作用域标记
 func (b *ContentBuilder) BeginNativeTextScope(clip gfxgo.Path, actualText string, style *TextStrokeStyle) TextScopeMark {
+	return b.BeginNativeTextScopeWithRule(clip, false, actualText, style)
+}
+
+// BeginNativeTextScopeWithRule 按指定绕数规则追加裁剪、ActualText与文本描边样式前缀，支持非零与奇偶裁剪
+// 入参: clip 页面坐标系裁剪路径, clipEvenOdd 是否采用奇偶规则裁剪, actualText 可选ActualText原文, style 可选文本渲染与描边样式
+// 返回: TextScopeMark 用于闭合或无字形时截断回滚的作用域标记
+func (b *ContentBuilder) BeginNativeTextScopeWithRule(clip gfxgo.Path, clipEvenOdd bool, actualText string, style *TextStrokeStyle) TextScopeMark {
 	hasClip := !clip.Empty()
 	var encodedActual pdfgo.String
 	hasActual := false
@@ -1158,7 +1177,7 @@ func (b *ContentBuilder) BeginNativeTextScope(clip gfxgo.Path, actualText string
 	}
 	if hasClip {
 		b.buf = append(b.buf, " q"...)
-		b.buf = appendClipPathOps(b.buf, clip)
+		b.buf = appendClipPathOpsRule(b.buf, clip, clipEvenOdd)
 	}
 	if hasActual {
 		b.buf = append(b.buf, " /Span<</ActualText"...)
@@ -1187,15 +1206,17 @@ func (b *ContentBuilder) BeginNativeTextScope(clip gfxgo.Path, actualText string
 						b.state.alphaValid = true
 					}
 				}
-			} else if style.RenderMode == 1 && (c.A != 255 || !b.state.alphaValid || b.state.alpha != c.A) {
-				gsName, gsRef := b.sink.OpacityGS(c.A)
-				if b.resources.ExtGStates == nil || b.resources.ExtGStates[gsName] == (pdfgo.Reference{}) {
-					mark.addedGS = gsName
+			} else if style.RenderMode == 1 || !style.HasFill {
+				if c.A != 255 || !b.state.alphaValid || b.state.alpha != c.A {
+					gsName, gsRef := b.sink.OpacityGS(c.A)
+					if b.resources.ExtGStates == nil || b.resources.ExtGStates[gsName] == (pdfgo.Reference{}) {
+						mark.addedGS = gsName
+					}
+					b.addExtGState(gsName, gsRef)
+					b.buf = append(b.buf, " /"...)
+					b.buf = append(b.buf, gsName...)
+					b.buf = append(b.buf, " gs"...)
 				}
-				b.addExtGState(gsName, gsRef)
-				b.buf = append(b.buf, " /"...)
-				b.buf = append(b.buf, gsName...)
-				b.buf = append(b.buf, " gs"...)
 				b.forcedTextGS = true
 			}
 		}
@@ -1285,11 +1306,17 @@ func (b *ContentBuilder) DrawImage(name pdfgo.Name, ref pdfgo.Reference, imgW, i
 // DrawImageAlpha 绘制带常量透明度ExtGState与可选矢量裁剪的PDF图像XObject，支持半透明原始JPEG或PNG零解码直通
 // 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, alpha 常量不透明度
 func (b *ContentBuilder) DrawImageAlpha(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, alpha uint8) {
+	b.DrawImageAlphaWithClipRule(name, ref, imgW, imgH, m, clip, false, alpha)
+}
+
+// DrawImageAlphaWithClipRule 绘制带常量透明度ExtGState与可选绕数规则矢量裁剪的PDF图像XObject
+// 入参: name XObject资源名, ref XObject引用, imgW 图像像素宽, imgH 图像像素高, m 像素到毫米变换矩阵, clip 页面裁剪路径, clipEvenOdd 是否采用奇偶规则裁剪, alpha 常量不透明度
+func (b *ContentBuilder) DrawImageAlphaWithClipRule(name pdfgo.Name, ref pdfgo.Reference, imgW, imgH int, m gfxgo.Matrix, clip gfxgo.Path, clipEvenOdd bool, alpha uint8) {
 	b.EndText()
 	b.addXObject(name, ref)
 	b.buf = append(b.buf, " q"...)
 	if !clip.Empty() {
-		b.buf = appendClipPathOps(b.buf, clip)
+		b.buf = appendClipPathOpsRule(b.buf, clip, clipEvenOdd)
 	} else {
 		p := m.AffineParams()
 		if math.Abs(p[1]) > 1e-9 || math.Abs(p[2]) > 1e-9 {

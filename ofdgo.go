@@ -367,6 +367,16 @@ func WithOOXExport(options OOXExportOptions) RendererOption {
 	}
 }
 
+// WithHTMLOptions 设置HTML导出的版面模式与交互选项
+// 入参: options HTML导出选项
+// 返回: RendererOption 渲染选项
+func WithHTMLOptions(options HTMLOptions) RendererOption {
+	cloned := cloneHTMLOptions(options)
+	return func(r *Renderer) {
+		r.htmlOptions = cloneHTMLOptions(cloned)
+	}
+}
+
 // WithTransparentBackground 设置是否关闭页面白色背景
 // 入参: enabled 是否透明背景
 // 返回: RendererOption 渲染选项
@@ -627,6 +637,17 @@ func (o CompatibilityOptions) stampAlphaByte() uint8 {
 		return 255
 	}
 	return uint8((o.StampOpacity*255 + 50) / 100)
+}
+
+// detachedCopy 派生阅读器浅拷贝并分离ZIP暂存缓冲与解压器，避免与原实例共享或重复归还池对象
+// 返回: *Reader 独立持有ZIP暂存缓冲的只读副本
+func (r *Reader) detachedCopy() *Reader {
+	if r == nil {
+		return nil
+	}
+	copied := *r
+	copied.detachZipScratch()
+	return &copied
 }
 
 // Compatibility 返回阅读器当前的非标准兼容选项

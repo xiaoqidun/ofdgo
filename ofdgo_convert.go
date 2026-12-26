@@ -62,6 +62,8 @@ const (
 	FormatXLSX = "xlsx"
 	// FormatPPTX 表示PowerPoint PPTX演示文稿格式
 	FormatPPTX = "pptx"
+	// FormatHTML 表示单文件HTML5文档格式
+	FormatHTML = "html"
 )
 
 // convertBufioWriterPool 跨调用复用64KiB转换输出写缓冲，降低小文档冷启动分配
@@ -102,7 +104,7 @@ type ConvertProgress struct {
 // Compatibility配置OFD读取、转换与渲染的非标准兼容选项，零值严格遵循标准，非零值优先于ReaderOptions
 // FontMode仅用于OFD输出（支持保持、内嵌、外置，处理结果通过报告FontChanges返回）；内嵌自动按全包实际用字裁剪
 // ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
-// PageOutput仅用于逐页格式，同步调用export写出一页并自行处理提交或回滚；此时writer可为nil
+// PageOutput用于逐页格式及FormatHTML，同步调用export写出一页并自行处理提交或回滚；此时writer可为nil
 // 未提供PageOutput时，逐页格式打包ZIP；所有回调返回错误均会停止转换
 // DocumentIndex指定多文档OFD或XPS/OpenXPS的目标文档索引，从0开始；VersionID指定OFD历史版本标识，空字符串按默认入口打开
 // PrimaryVersion显式打开OFD目标文档主入口DocRoot，与VersionID互斥；多文档OFD整包导出XPS/OpenXPS时作用于全部文档
@@ -130,6 +132,7 @@ type ConvertOptions struct {
 	Compression       CompressionOptions
 	OOXImport         OOXImportOptions
 	OOXExport         OOXExportOptions
+	HTML              HTMLOptions
 	Compatibility     CompatibilityOptions
 	FontMode          FontMode
 	Backends          *RenderBackends
@@ -185,13 +188,13 @@ type convertPageTask struct {
 	err     error
 }
 
-// convertReader 将取消Context传递到随机读取
+// convertReader 将取消上下文传递到随机读取
 type convertReader struct {
 	ctx   context.Context
 	input io.ReaderAt
 }
 
-// convertWriter 将取消Context传递到写入并统计实际字节数
+// convertWriter 将取消上下文传递到写入并统计实际字节数
 type convertWriter struct {
 	ctx    context.Context
 	writer io.Writer
@@ -236,11 +239,11 @@ type BatchConvertResult struct {
 	Err    error
 }
 
-// Convert 将OFD、PDF、XPS或OpenXPS转换为指定格式，不关闭调用方的输入和输出
+// Convert 将OFD、PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)转换为指定格式，不关闭调用方的输入和输出
 // 原始模式完整OFD另存保持源字节；选页和跨格式输出重新生成文档，压缩仅作用于输出副本
 // 输入按需随机读取，输出分块写出；解析对象及后端可能缓存资源，不保证恒定内存
 // 出错时报告保留已有诊断，调用方应丢弃未完成输出；只有返回nil才表示转换成功
-// 入参: ctx 取消Context, input 输入源, writer 输出流, options 转换选项
+// 入参: ctx 取消上下文, input 输入源, writer 输出流, options 转换选项
 // 返回: ConvertReport 转换报告, error 错误信息
 func Convert(ctx context.Context, input *Input, writer io.Writer, options ConvertOptions) (report ConvertReport, err error) {
 	if ctx == nil {
@@ -314,13 +317,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	if err = ctx.Err(); err != nil {
 		return report, err
 	}
-	format := strings.ToLower(strings.TrimSpace(options.OutputFormat))
-	if format == "jpeg" {
-		format = FormatJPG
-	}
-	if format == "openxps" {
-		format = FormatOXPS
-	}
+	format := normalizeOutputFormatAlias(options.OutputFormat)
 	for _, candidate := range OutputFormats() {
 		if candidate.Value == format {
 			report.OutputFormat = candidate
@@ -337,7 +334,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	if options.FontMode > FontExternal || options.FontMode != FontKeep && format != FormatOFD {
 		return report, fmt.Errorf("font processing requires OFD output with a valid mode")
 	}
-	if options.PageOutput != nil && !report.OutputFormat.Paged {
+	if options.PageOutput != nil && !report.OutputFormat.Paged && format != FormatHTML {
 		return report, fmt.Errorf("page output requires a paged format")
 	}
 	if options.DocumentIndex < 0 {
@@ -470,7 +467,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	defer func() { clear(outPassword) }()
 	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
-	skipUnchanged := options.SkipUnchanged && report.InputFormat != FormatPDF && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && (!options.KeepPassword || sameOFD || isXPSInput || isOOXInput) && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportOptionsActive(options.OOXImport)))
+	skipUnchanged := options.SkipUnchanged && report.InputFormat != FormatPDF && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && (!options.KeepPassword || sameOFD || isXPSInput || isOOXInput) && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportOptionsActive(options.OOXImport) || ooxExportOptionsActive(options.OOXExport)))
 	maySkipPDF := report.InputFormat == FormatPDF && format == FormatPDF && options.SkipUnchanged && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
 	if !skipUnchanged && !maySkipPDF && writer == nil && options.PageOutput == nil {
 		return report, fmt.Errorf("missing output writer")
@@ -501,6 +498,12 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		_ = ooxDoc.Close()
 		if writer == nil && options.PageOutput == nil {
 			return report, fmt.Errorf("missing output writer")
+		}
+	}
+	if isOOXInput && (options.Backends == nil || rendererUsesDefaultBackends(*options.Backends)) {
+		handled, ooxReport, ooxErr := convertOOXDirect(ctx, operationInput, size, writer, format, options, effectiveRuntime, password, decrypter, outPassword, encryptedOOX, report, progress)
+		if handled {
+			return ooxReport, ooxErr
 		}
 	}
 	if report.InputFormat == FormatPDF && format == FormatPDF {
@@ -642,15 +645,12 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			indices[i] = i
 		}
 	} else {
-		if strings.TrimSpace(options.PageRange) != "" {
-			options.Pages, err = ParsePageRange(options.PageRange, count)
-			if err != nil {
-				return report, err
-			}
-		}
-		indices, err = exportPageIndices(count, options.Pages)
+		indices, err = resolveConvertPageIndices(count, options.Pages, options.PageRange)
 		if err != nil {
 			return report, err
+		}
+		if strings.TrimSpace(options.PageRange) != "" {
+			options.Pages = indices
 		}
 	}
 	report.Pages = len(indices)
@@ -752,18 +752,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		return report, err
 	}
-	var bufferedOut io.Writer = countingWriter
-	var flushOut func() error
-	if writer != nil {
-		switch writer.(type) {
-		case *bufio.Writer, *bytes.Buffer:
-		default:
-			bw := acquireConvertBufioWriter(countingWriter)
-			defer releaseConvertBufioWriter(bw)
-			bufferedOut = bw
-			flushOut = bw.Flush
-		}
-	}
+	bufferedOut, flushOut, releaseOut := acquireConvertOutput(writer, countingWriter)
+	defer releaseOut()
 	if reader == nil {
 		if err = progress("prepare", 0, count); err != nil {
 			return report, err
@@ -788,6 +778,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	renderer.SetCompression(options.Compression)
 	if options.OOXExport != (OOXExportOptions{}) {
 		renderer.SetOOXExport(options.OOXExport)
+	}
+	if htmlOptionsActive(options.HTML) {
+		renderer.SetHTMLOptions(options.HTML)
 	}
 	if len(outPassword) > 0 {
 		renderer.SetOutputPassword(outPassword)
@@ -814,6 +807,12 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		err = renderer.RenderToMultiPageXLSXContext(ctx, bufferedOut, indices...)
 	case FormatPPTX:
 		err = renderer.RenderToMultiPagePPTXContext(ctx, bufferedOut, indices...)
+	case FormatHTML:
+		if options.PageOutput != nil {
+			err = convertPagedOutput(ctx, renderer, indices, format, bufferedOut, &report, options.PageOutput, progress)
+		} else {
+			err = renderer.RenderToMultiPageHTMLContext(ctx, bufferedOut, indices...)
+		}
 	default:
 		err = convertPagedOutput(ctx, renderer, indices, format, bufferedOut, &report, options.PageOutput, progress)
 	}
@@ -824,7 +823,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 }
 
 // mergeEditorDocumentsToFirst 将多文档编辑器其余文档的全部页面与书签按序合并至首个文档
-// 入参: ctx 取消Context, editor 目标编辑器
+// 入参: ctx 取消上下文, editor 目标编辑器
 // 返回: error 合并或取消错误
 func mergeEditorDocumentsToFirst(ctx context.Context, editor *Editor) error {
 	if editor.DocumentIndex() != 0 {
@@ -865,7 +864,7 @@ func mergeEditorDocumentsToFirst(ctx context.Context, editor *Editor) error {
 }
 
 // convertXPSNative 执行XPS与OpenXPS同家族的原生直通优化、选页提取、单文档提取或方言互转
-// 入参: ctx 取消Context, input 随机读取输入, size 输入长度, output 输出流, targetFormat 目标格式, options 转换选项, report 报告模板, progress 进度回调
+// 入参: ctx 取消上下文, input 随机读取输入, size 输入长度, output 输出流, targetFormat 目标格式, options 转换选项, report 报告模板, progress 进度回调
 // 返回: ConvertReport 转换报告, error 转换错误
 func convertXPSNative(ctx context.Context, input *Input, size int64, output io.Writer, targetFormat string, options ConvertOptions, report ConvertReport, progress func(string, int, int) error) (result ConvertReport, err error) {
 	result = report
@@ -973,14 +972,7 @@ func convertXPSNative(ctx context.Context, input *Input, size int64, output io.W
 			pageCount = len(doc.Pages)
 			pageOffset = offset
 		}
-		selected := options.Pages
-		if strings.TrimSpace(options.PageRange) != "" {
-			selected, err = ParsePageRange(options.PageRange, pageCount)
-			if err != nil {
-				return result, err
-			}
-		}
-		indices, iErr := exportPageIndices(pageCount, selected)
+		indices, iErr := resolveConvertPageIndices(pageCount, options.Pages, options.PageRange)
 		if iErr != nil {
 			return result, iErr
 		}
@@ -1094,7 +1086,7 @@ func isDefaultXPSBackend(backend XPSBackend) bool {
 }
 
 // renderMultiDocOFDToXPS 将多文档OFD的所有DocBody按序写出为包含多个FixedDocument的XPS或OpenXPS
-// 入参: ctx 取消Context, reader 源OFD阅读器, format 目标格式, writer 输出流, options 转换选项, progress 进度回调
+// 入参: ctx 取消上下文, reader 源OFD阅读器, format 目标格式, writer 输出流, options 转换选项, progress 进度回调
 // 返回: int 总页数, error 导出错误
 func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, writer io.Writer, options ConvertOptions, progress func(string, int, int) error) (int, error) {
 	xpsFormat, err := codecxps.OutputFormat(format)
@@ -1176,7 +1168,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 }
 
 // renderMultiDocCustomXPS 使用自定义XPSBackend逐文档渲染并通过xpsgo.Compose合成为多文档XPS包
-// 入参: ctx 取消Context, xpsFormat 目标方言, format 格式标识, renderers 各文档渲染器, docPages 各文档页面列表, totalPages 总页数, writer 输出流, options 转换选项, progress 进度回调
+// 入参: ctx 取消上下文, xpsFormat 目标方言, format 格式标识, renderers 各文档渲染器, docPages 各文档页面列表, totalPages 总页数, writer 输出流, options 转换选项, progress 进度回调
 // 返回: int 总页数, error 导出或合成错误
 func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format string, renderers []*Renderer, docPages [][]RenderDocumentPage, totalPages int, writer io.Writer, options ConvertOptions, progress func(string, int, int) error) (int, error) {
 	buffers := make([]*editorSnapshotBuffer, 0, len(renderers))
@@ -1254,7 +1246,7 @@ func renderMultiDocCustomXPS(ctx context.Context, xpsFormat xpsgo.Format, format
 }
 
 // ConvertToOutput 通过输出事务将输入文档原子转换写出至目标，失败、取消或跳过无改动输出时自动回滚事务
-// 入参: ctx 取消Context, input 输入源, output 输出事务目标, options 转换选项
+// 入参: ctx 取消上下文, input 输入源, output 输出事务目标, options 转换选项
 // 返回: ConvertReport 转换报告, error 转换或提交错误
 func ConvertToOutput(ctx context.Context, input *Input, output Output, options ConvertOptions) (report ConvertReport, err error) {
 	if ctx == nil {
@@ -1326,6 +1318,7 @@ func OutputFormats() []OutputFormat {
 		{Value: FormatDOCX, Label: "DOCX", Extension: FormatDOCX, MIME: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
 		{Value: FormatXLSX, Label: "XLSX", Extension: FormatXLSX, MIME: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
 		{Value: FormatPPTX, Label: "PPTX", Extension: FormatPPTX, MIME: "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+		{Value: FormatHTML, Label: "HTML", Extension: FormatHTML, MIME: "text/html"},
 	}
 }
 
@@ -1340,6 +1333,7 @@ func DocumentFormats() []OutputFormat {
 		{Value: FormatDOCX, Label: "DOCX", Extension: FormatDOCX, MIME: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
 		{Value: FormatXLSX, Label: "XLSX", Extension: FormatXLSX, MIME: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
 		{Value: FormatPPTX, Label: "PPTX", Extension: FormatPPTX, MIME: "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+		{Value: FormatHTML, Label: "HTML", Extension: FormatHTML, MIME: "text/html"},
 	}
 }
 
@@ -1355,17 +1349,31 @@ func outputFormatInfo(value string) OutputFormat {
 	return OutputFormat{Value: value}
 }
 
+// normalizeOutputFormatAlias 规范化输出格式别名并返回小写标识
+// 入参: value 原始格式标识
+// 返回: string 规范化后的格式标识
+func normalizeOutputFormatAlias(value string) string {
+	switch format := strings.ToLower(strings.TrimSpace(value)); format {
+	case "jpeg":
+		return FormatJPG
+	case "openxps":
+		return FormatOXPS
+	case "htm":
+		return FormatHTML
+	default:
+		return format
+	}
+}
+
 // normalizeDocumentFormat 校验并规范化文档另存输出格式，空值默认OFD
 // 入参: value 目标格式标识
 // 返回: string 规范化格式标识, error 格式不受支持错误
 func normalizeDocumentFormat(value string) (string, error) {
-	format := strings.ToLower(strings.TrimSpace(value))
+	format := normalizeOutputFormatAlias(value)
 	switch format {
 	case "", FormatOFD:
 		return FormatOFD, nil
-	case "openxps":
-		return FormatOXPS, nil
-	case FormatPDF, FormatXPS, FormatOXPS, FormatDOCX, FormatXLSX, FormatPPTX:
+	case FormatPDF, FormatXPS, FormatOXPS, FormatDOCX, FormatXLSX, FormatPPTX, FormatHTML:
 		return format, nil
 	default:
 		return "", fmt.Errorf("unsupported document format %q", value)
@@ -1425,9 +1433,9 @@ func DetectFormat(input *Input, options ...ReaderOption) (string, error) {
 	return format, err
 }
 
-// detectFormatContext 按取消Context与兼容选项识别OFD、PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)
+// detectFormatContext 按取消上下文与兼容选项识别OFD、PDF、XPS、OpenXPS或Office(DOCX/XLSX/PPTX)
 // 遇到未解密的MS-OFFCRYPTO加密Office容器时返回ErrOOXPassword与ErrCredentialsRequired
-// 入参: ctx 取消Context, input 输入源, compatibility 非标准兼容选项
+// 入参: ctx 取消上下文, input 输入源, compatibility 非标准兼容选项
 // 返回: string 格式标识ofd、pdf、xps、oxps、docx、xlsx或pptx, error 读取、取消、加密口令或不支持的格式错误
 func detectFormatContext(ctx context.Context, input *Input, compatibility CompatibilityOptions) (string, error) {
 	if ctx == nil {
@@ -1490,7 +1498,7 @@ func detectFormatContext(ctx context.Context, input *Input, compatibility Compat
 }
 
 // convertPagedOutput 按页序执行逐页图像或矢量导出，多页时使用ConversionPool与Reader.Fork多核并发渲染
-// 入参: ctx 取消Context, renderer 渲染器, indices 导出页索引, format 输出格式, writer ZIP输出流, report 转换报告, pageOutput 逐页回调, progress 进度回调
+// 入参: ctx 取消上下文, renderer 渲染器, indices 导出页索引, format 输出格式, writer ZIP输出流, report 转换报告, pageOutput 逐页回调, progress 进度回调
 // 返回: error 导出或取消错误
 func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, format string, writer io.Writer, report *ConvertReport, pageOutput func(int, func(io.Writer) error) error, progress func(string, int, int) error) error {
 	if pageOutput == nil {
@@ -1533,7 +1541,7 @@ func convertPagedOutput(ctx context.Context, renderer *Renderer, indices []int, 
 }
 
 // conversionWorkers 按当前文件数量分配内部计算任务
-// 入参: ctx 转换Context
+// 入参: ctx 转换上下文
 // 返回: int 内部并行数
 func conversionWorkers(ctx context.Context) int {
 	p, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool)
@@ -1566,7 +1574,7 @@ func estimateRasterPageBytes(r *Renderer, page *PageContent) int64 {
 
 // extractConvertDocument 按转换选项抽取目标文档及指定版本为独立单文档阅读器
 // 保留附件、书签、标引、元数据及封面，移除其余文档与版本列表
-// 入参: ctx 取消Context, reader 源包阅读器, options 转换选项
+// 入参: ctx 取消上下文, reader 源包阅读器, options 转换选项
 // 返回: *Reader 独立单文档阅读器, error 读取、提取或取消错误
 func extractConvertDocument(ctx context.Context, reader *Reader, options ConvertOptions) (*Reader, error) {
 	if err := ctx.Err(); err != nil {
@@ -1689,7 +1697,7 @@ func extractConvertDocument(ctx context.Context, reader *Reader, options Convert
 }
 
 // filterPrimarySignatureFiles 过滤多版本文档主入口中仅归属历史版本的签章条目与文件
-// 入参: ctx 取消Context, reader 源阅读器, entry 主入口文档路径, listPath 签名列表路径
+// 入参: ctx 取消上下文, reader 源阅读器, entry 主入口文档路径, listPath 签名列表路径
 // 返回: []byte 过滤后的签名列表XML，未改动时为nil, map[string]bool 保留的签章文件集, error 读取或取消错误
 func filterPrimarySignatureFiles(ctx context.Context, reader *Reader, entry, listPath string) ([]byte, map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -1861,10 +1869,40 @@ func releaseConvertBufioWriter(bw *bufio.Writer) {
 	convertBufioWriterPool.Put(bw)
 }
 
+// acquireConvertOutput 为非缓冲输出流按需包装对象池写缓冲并返回刷写与归还回调
+// 入参: raw 原始输出流, dst 实际写入目标流
+// 返回: io.Writer 缓冲后输出流, func() error 刷写回调, func() 归还缓冲回调
+func acquireConvertOutput(raw, dst io.Writer) (io.Writer, func() error, func()) {
+	if raw != nil {
+		switch raw.(type) {
+		case *bufio.Writer, *bytes.Buffer:
+		default:
+			bw := acquireConvertBufioWriter(dst)
+			return bw, bw.Flush, func() { releaseConvertBufioWriter(bw) }
+		}
+	}
+	return dst, nil, func() {}
+}
+
+// resolveConvertPageIndices 结合页码表达式或零基索引解析并校验最终导出页索引
+// 入参: totalPages 文档总页数, pages 零基页面索引, pageRange 一基页码表达式
+// 返回: []int 升序去重的零基页面索引, error 范围或校验错误
+func resolveConvertPageIndices(totalPages int, pages []int, pageRange string) ([]int, error) {
+	selected := pages
+	if strings.TrimSpace(pageRange) != "" {
+		var err error
+		selected, err = ParsePageRange(pageRange, totalPages)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return exportPageIndices(totalPages, selected)
+}
+
 // ConvertBatch 并发执行多文件文档转换，在批次内自动共享Runtime、ConversionPool与字体来源
-// ContinueOnError为true时继续执行其余项并在对应结果的Err字段记录失败，仅在Context取消或回调出错时返回非空错误
+// ContinueOnError为true时继续执行其余项并在对应结果的Err字段记录失败，仅在上下文取消或回调出错时返回非空错误
 // ContinueOnError为false时首个单项失败立即取消剩余任务并返回该错误，结果切片仍保留已结束任务明细
-// 入参: ctx 取消Context, items 待转换任务列表, options 批量转换选项
+// 入参: ctx 取消上下文, items 待转换任务列表, options 批量转换选项
 // 返回: []BatchConvertResult 按输入下标对齐的结果列表, error 批次级或首个失败错误
 func ConvertBatch(ctx context.Context, items []BatchConvertItem, options BatchConvertOptions) ([]BatchConvertResult, error) {
 	if ctx == nil {
@@ -2014,6 +2052,7 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 	opts.RendererOptions = slices.Clone(base.RendererOptions)
 	opts.OOXImport = cloneOOXImportOptions(base.OOXImport)
 	opts.OOXExport = cloneOOXExportOptions(base.OOXExport)
+	opts.HTML = cloneHTMLOptions(base.HTML)
 	if base.Credentials != nil {
 		cred := *base.Credentials
 		cred.Password = slices.Clone(cred.Password)
@@ -2105,6 +2144,12 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 			v := *item.OOXImport.ExcelShowGridLines
 			opts.OOXImport.ExcelShowGridLines = &v
 		}
+		if item.OOXImport.ExcelEvaluateAutoFilter {
+			opts.OOXImport.ExcelEvaluateAutoFilter = true
+		}
+		if strings.TrimSpace(item.OOXImport.SourceFileName) != "" {
+			opts.OOXImport.SourceFileName = item.OOXImport.SourceFileName
+		}
 		if len(item.OOXImport.SheetFilter) > 0 {
 			opts.OOXImport.SheetFilter = slices.Clone(item.OOXImport.SheetFilter)
 		}
@@ -2121,6 +2166,9 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		if item.OOXImport.SignatureVerifyOptions != nil {
 			opts.OOXImport.SignatureVerifyOptions = cloneX509VerifyOptions(item.OOXImport.SignatureVerifyOptions)
 		}
+		if item.OOXImport.SignatureRevocationVerifier != nil {
+			opts.OOXImport.SignatureRevocationVerifier = item.OOXImport.SignatureRevocationVerifier
+		}
 		if item.OOXExport.LayoutMode != OOXLayoutAuto {
 			opts.OOXExport.LayoutMode = item.OOXExport.LayoutMode
 		}
@@ -2130,6 +2178,35 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		if item.OOXExport.PreserveVectors != nil {
 			v := *item.OOXExport.PreserveVectors
 			opts.OOXExport.PreserveVectors = &v
+		}
+		if strings.TrimSpace(item.HTML.Title) != "" {
+			opts.HTML.Title = item.HTML.Title
+		}
+		if strings.TrimSpace(item.HTML.Lang) != "" {
+			opts.HTML.Lang = item.HTML.Lang
+		}
+		if item.HTML.Mode != HTMLModeAuto {
+			opts.HTML.Mode = item.HTML.Mode
+		}
+		if item.HTML.IncludeOutline != nil {
+			v := *item.HTML.IncludeOutline
+			opts.HTML.IncludeOutline = &v
+		}
+		if item.HTML.IncludeNotes {
+			opts.HTML.IncludeNotes = true
+		}
+		if item.HTML.InteractiveAnimations != nil {
+			v := *item.HTML.InteractiveAnimations
+			opts.HTML.InteractiveAnimations = &v
+		}
+		if item.HTML.AutoPlayMs > 0 {
+			opts.HTML.AutoPlayMs = item.HTML.AutoPlayMs
+		}
+		if item.HTML.TextAsPath {
+			opts.HTML.TextAsPath = true
+		}
+		if item.HTML.Embed {
+			opts.HTML.Embed = true
 		}
 		if item.Compatibility != (CompatibilityOptions{}) {
 			opts.Compatibility = item.Compatibility
@@ -2309,17 +2386,8 @@ func convertPDFNative(ctx context.Context, input *Input, size int64, writer io.W
 	hasPageSelect := options.Pages != nil || strings.TrimSpace(options.PageRange) != ""
 	var selectedPages []int
 	if hasPageSelect {
-		selected := options.Pages
-		if strings.TrimSpace(options.PageRange) != "" {
-			var rErr error
-			selected, rErr = ParsePageRange(options.PageRange, totalPages)
-			if rErr != nil {
-				flushWarnings()
-				return true, report, rErr
-			}
-		}
 		var idxErr error
-		selectedPages, idxErr = exportPageIndices(totalPages, selected)
+		selectedPages, idxErr = resolveConvertPageIndices(totalPages, options.Pages, options.PageRange)
 		if idxErr != nil {
 			flushWarnings()
 			return true, report, idxErr
@@ -2337,18 +2405,8 @@ func convertPDFNative(ctx context.Context, input *Input, size int64, writer io.W
 		flushWarnings()
 		return true, report, fmt.Errorf("missing output writer")
 	}
-	outWriter := writer
-	var outFlush func() error
-	if writer != nil {
-		switch writer.(type) {
-		case *bufio.Writer, *bytes.Buffer:
-		default:
-			bw := acquireConvertBufioWriter(writer)
-			defer releaseConvertBufioWriter(bw)
-			outWriter = bw
-			outFlush = bw.Flush
-		}
-	}
+	outWriter, outFlush, releaseOut := acquireConvertOutput(writer, writer)
+	defer releaseOut()
 	optOpts := pdfgo.OptimizeOptions{
 		Compression:         options.Compression.pdfOptions(),
 		Creator:             ofdCreator,
@@ -2432,7 +2490,7 @@ func (p *ConversionPool) memoryLimit() int64 {
 }
 
 // acquire 等待转换或图像预算，超预算图像可独占运行
-// 入参: ctx 取消Context, image 是否为图像任务, size 图像工作量
+// 入参: ctx 取消上下文, image 是否为图像任务, size 图像工作量
 // 返回: error 取消错误
 func (p *ConversionPool) acquire(ctx context.Context, image bool, size int64) error {
 	var timer *time.Timer

@@ -17,10 +17,10 @@ package ofdgo
 import (
 	"bytes"
 	"cmp"
-	"compress/flate"
 	"context"
 	"crypto"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -80,67 +80,11 @@ const (
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
 var ErrOOXPassword = errors.New("Office password required")
 
-// OOXML复合文档魔数、SVG光栅降级哨兵、共享无边框及预置图案点阵常量
+// OOXML复合文档魔数、SVG光栅降级哨兵及共享无边框常量
 var (
 	ooxCFBMagic        = [8]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
 	errOOXSVGFallback  = errors.New("oox svg raster fallback")
 	ooxTableBorderNone = &TableBorder{Style: TableBorderNone}
-	ooxPatternBits     = map[string][8]uint8{
-		"pct5":       {0x80, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00},
-		"pct10":      {0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00},
-		"pct20":      {0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00},
-		"pct25":      {0xAA, 0x00, 0x55, 0x00, 0xAA, 0x00, 0x55, 0x00},
-		"pct30":      {0xAA, 0x44, 0xAA, 0x11, 0xAA, 0x44, 0xAA, 0x11},
-		"pct40":      {0xAA, 0x55, 0xAA, 0x22, 0xAA, 0x55, 0xAA, 0x88},
-		"pct50":      {0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55},
-		"pct60":      {0x55, 0xAA, 0x55, 0xDD, 0x55, 0xAA, 0x55, 0x77},
-		"pct70":      {0x55, 0xBB, 0x55, 0xEE, 0x55, 0xBB, 0x55, 0xEE},
-		"pct75":      {0x55, 0xFF, 0xAA, 0xFF, 0x55, 0xFF, 0xAA, 0xFF},
-		"pct80":      {0x77, 0xFF, 0xDD, 0xFF, 0x77, 0xFF, 0xDD, 0xFF},
-		"pct90":      {0x7F, 0xFF, 0xF7, 0xFF, 0x7F, 0xFF, 0xF7, 0xFF},
-		"horz":       {0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00},
-		"ltHorz":     {0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00},
-		"dkHorz":     {0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00},
-		"narHorz":    {0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00},
-		"dashHorz":   {0xF0, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00},
-		"vert":       {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88},
-		"ltVert":     {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88},
-		"dkVert":     {0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC},
-		"narVert":    {0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA},
-		"dashVert":   {0x80, 0x80, 0x80, 0x80, 0x08, 0x08, 0x08, 0x08},
-		"dnDiag":     {0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11},
-		"ltDnDiag":   {0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11},
-		"dkDnDiag":   {0xCC, 0x66, 0x33, 0x99, 0xCC, 0x66, 0x33, 0x99},
-		"wdDnDiag":   {0xE0, 0x70, 0x38, 0x1C, 0x0E, 0x07, 0x83, 0xC1},
-		"dashDnDiag": {0x80, 0x40, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00},
-		"upDiag":     {0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88},
-		"ltUpDiag":   {0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88},
-		"dkUpDiag":   {0x33, 0x66, 0xCC, 0x99, 0x33, 0x66, 0xCC, 0x99},
-		"wdUpDiag":   {0x07, 0x0E, 0x1C, 0x38, 0x70, 0xE0, 0xC1, 0x83},
-		"dashUpDiag": {0x00, 0x00, 0x00, 0x00, 0x10, 0x20, 0x40, 0x80},
-		"cross":      {0xFF, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
-		"diagCross":  {0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81},
-		"smGrid":     {0xFF, 0x88, 0x88, 0x88, 0xFF, 0x88, 0x88, 0x88},
-		"lgGrid":     {0xFF, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80},
-		"dotGrid":    {0xAA, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80},
-		"smCheck":    {0xCC, 0xCC, 0x33, 0x33, 0xCC, 0xCC, 0x33, 0x33},
-		"lgCheck":    {0xF0, 0xF0, 0xF0, 0xF0, 0x0F, 0x0F, 0x0F, 0x0F},
-		"smConfetti": {0x40, 0x04, 0x00, 0x80, 0x08, 0x20, 0x02, 0x10},
-		"lgConfetti": {0xC0, 0xC0, 0x0C, 0x0C, 0x30, 0x30, 0x03, 0x03},
-		"horzBrick":  {0xFF, 0x80, 0x80, 0x80, 0xFF, 0x08, 0x08, 0x08},
-		"diagBrick":  {0x81, 0x42, 0x24, 0x18, 0x08, 0x04, 0x02, 0x01},
-		"solidDmnd":  {0x10, 0x38, 0x7C, 0xFE, 0x7C, 0x38, 0x10, 0x00},
-		"openDmnd":   {0x10, 0x28, 0x44, 0x82, 0x44, 0x28, 0x10, 0x00},
-		"dotDmnd":    {0x82, 0x00, 0x28, 0x00, 0x82, 0x00, 0x28, 0x00},
-		"plaid":      {0xAA, 0x55, 0xAA, 0x55, 0xF0, 0xF0, 0xF0, 0xF0},
-		"sphere":     {0x38, 0x7C, 0xEE, 0xFE, 0xFE, 0x7C, 0x38, 0x00},
-		"weave":      {0x88, 0x54, 0x22, 0x11, 0x28, 0x44, 0x82, 0x11},
-		"divot":      {0x00, 0x40, 0x20, 0x40, 0x00, 0x04, 0x02, 0x04},
-		"shingle":    {0x81, 0x41, 0x22, 0x14, 0x08, 0x10, 0x20, 0xC0},
-		"wave":       {0x00, 0x38, 0x44, 0x82, 0x01, 0x38, 0x44, 0x82},
-		"trellis":    {0xFF, 0x66, 0xFF, 0x99, 0xFF, 0x66, 0xFF, 0x99},
-		"zigZag":     {0x81, 0x42, 0x24, 0x18, 0x81, 0x42, 0x24, 0x18},
-	}
 )
 
 // ooxImportConfig 配置OOXML按需选页下推参数
@@ -149,7 +93,7 @@ type ooxImportConfig struct {
 	pageRange string
 }
 
-// ooxImportInput 为OOXML随机读取提供支持取消Context动态切换的封装
+// ooxImportInput 为OOXML随机读取提供支持取消上下文动态切换的封装
 type ooxImportInput struct {
 	mu    sync.RWMutex
 	ctx   context.Context
@@ -317,21 +261,12 @@ type ooxSVGTarget struct {
 	objects   []GraphicObject
 }
 
-// ooxImportPageSource 描述导入后单个OFD页面对应的Office源页索引或PPTX演讲者备注页来源
-type ooxImportPageSource struct {
-	srcIndex int
-	isNotes  bool
-	slideIdx int
-}
-
 // ooxImportSession 实现DOCX/XLSX/PPTX按页渐进导入与懒加载编辑会话
 type ooxImportSession struct {
 	input             *Input
 	inputReader       *ooxImportInput
 	ooxReader         *ooxgo.Reader
 	ooxRenderer       *ooxgo.Renderer
-	notesPres         *ooxgo.Presentation
-	notesOpts         []ooxgo.ReaderOption
 	metaFontOpts      *ooxgo.FontOptions
 	editor            *Editor
 	renderer          *Renderer
@@ -342,7 +277,6 @@ type ooxImportSession struct {
 	docID             string
 	encryptionOptions *EncryptionOptions
 	sourcePages       []int
-	sourceEntries     []ooxImportPageSource
 	globalToLocal     map[int]int
 	totalPages        int
 	selectedOnly      bool
@@ -722,7 +656,15 @@ type ooxPageStage struct {
 	images []ooxStagedImage
 }
 
-// ooxPageTask 保存并行导入单页生成的OFD图元、表格、外链、资源暂存与诊断增量
+// ooxStagedTable 保存零拷贝ViewPageScene回调内预构建完成的独立语义表格与外接框
+type ooxStagedTable struct {
+	id    string
+	table Table
+	frame Box
+	valid bool
+}
+
+// ooxPageTask 保存并行导入单页生成的OFD图元、预构建表格、外链、资源暂存与诊断增量
 type ooxPageTask struct {
 	localPage    int
 	sceneWidth   float64
@@ -730,8 +672,7 @@ type ooxPageTask struct {
 	objects      []GraphicObject
 	objTableIdx  []int
 	pendingLinks []ooxPendingLink
-	tables       []ooxgo.SceneTable
-	elements     []ooxgo.SceneElement
+	stagedTables []ooxStagedTable
 	stage        *ooxPageStage
 	report       ImportReport
 	err          error
@@ -1041,15 +982,150 @@ func ooxRemapObjectsResources(objects []GraphicObject, fontMap, imgMap map[strin
 	}
 }
 
+// ooxResolveFontCache 在无自定义字体源时复用Runtime跨文档共享默认字体缓存，存在自定义字体源时构造隔离缓存
+// 入参: rt 运行时策略, r 渲染器
+// 返回: *ooxgo.FontCache 生效字体缓存, ooxgo.FontOptions 自定义字体选项, bool 是否含自定义字体源
+func ooxResolveFontCache(rt *Runtime, r *Renderer) (*ooxgo.FontCache, ooxgo.FontOptions, bool) {
+	if r != nil && (len(r.fontDirs) > 0 || len(r.fontFS) > 0) {
+		opts := ooxgo.FontOptions{Lookup: ooxBuildFontLookup(r)}
+		return ooxgo.NewFontCache(opts), opts, true
+	}
+	return rt.ooxDefaultFontCache(), ooxgo.FontOptions{}, false
+}
+
+// ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、严格模式、幻灯片/备注/表格选项与字体缓存）
+// 入参: input 输入源（用于回退源文件名）, password 解密口令, decrypter 证书私钥解密器, strict 是否严格模式, skipHidden 是否跳过隐藏幻灯片, includeNotes 是否包含备注页, ooxImport Office导入选项, fontCache 共享字体缓存, fontOpts 自定义字体配置, hasCustomFonts 是否启用自定义字体查找, warnings 诊断收集器
+// 返回: []ooxgo.ReaderOption 阅读器选项切片
+func ooxBuildOpenOptions(input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReaderOption {
+	openOpts := make([]ooxgo.ReaderOption, 0, 16)
+	if warnings != nil {
+		openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
+	}
+	openOpts = append(openOpts, ooxgo.WithSceneOutlineMode(ooxgo.SceneOutlineSkip))
+	if len(password) > 0 {
+		openOpts = append(openOpts, ooxgo.WithPassword(password))
+	}
+	if decrypter != nil {
+		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
+	}
+	if strict {
+		openOpts = append(openOpts, ooxgo.WithStrict(true))
+	}
+	if skipHidden {
+		openOpts = append(openOpts, ooxgo.WithSkipHiddenSlides(true))
+	}
+	if includeNotes {
+		openOpts = append(openOpts, ooxgo.WithIncludeNotesPages(true))
+	}
+	if ooxImport.ExcelFitToWidth > 0 {
+		openOpts = append(openOpts, ooxgo.WithSheetFitToWidth(ooxImport.ExcelFitToWidth))
+	}
+	if ooxImport.ExcelAutoLandscape {
+		openOpts = append(openOpts, ooxgo.WithSheetAutoLandscape(true))
+	}
+	if ooxImport.ExcelShowGridLines != nil {
+		openOpts = append(openOpts, ooxgo.WithSheetShowGridLines(*ooxImport.ExcelShowGridLines))
+	}
+	if ooxImport.ExcelEvaluateAutoFilter {
+		openOpts = append(openOpts, ooxgo.WithSheetEvaluateAutoFilter(true))
+	}
+	sourceName := strings.TrimSpace(ooxImport.SourceFileName)
+	if sourceName == "" && input != nil {
+		sourceName = strings.TrimSpace(input.path)
+	}
+	if sourceName != "" {
+		openOpts = append(openOpts, ooxgo.WithSourceFileName(sourceName))
+	}
+	if len(ooxImport.SheetFilter) > 0 {
+		openOpts = append(openOpts, ooxgo.WithSheetFilter(ooxImport.SheetFilter...))
+	}
+	if mode := strings.TrimSpace(ooxImport.RevisionMode); mode != "" {
+		openOpts = append(openOpts, ooxgo.WithRevisionMode(mode))
+	}
+	if ooxImport.ShowComments != nil {
+		openOpts = append(openOpts, ooxgo.WithShowComments(*ooxImport.ShowComments))
+	}
+	if hasCustomFonts {
+		openOpts = append(openOpts, ooxgo.WithFonts(fontOpts))
+	}
+	if fontCache != nil {
+		openOpts = append(openOpts, ooxgo.WithFontCache(fontCache))
+	}
+	return openOpts
+}
+
+// ooxWarnMacros 在Office文档包含VBA宏时记录安全跳过诊断警告
+// 入参: rd ooxgo阅读器, warnings 诊断收集器
+func ooxWarnMacros(rd *ooxgo.Reader, warnings *ooxWarningCollector) {
+	if rd != nil && warnings != nil && rd.HasMacros() {
+		warnings.add(ooxgo.Diagnostic{
+			Part:    "vbaProject",
+			Message: "文档包含VBA宏，已按安全原则跳过宏执行",
+		})
+	}
+}
+
+// ooxCollectSignatures 提取并按需校验OOXML数字签名、证书链与吊销状态摘要列表
+// 入参: ctx 取消上下文, rd 已打开的ooxgo阅读器, verifyOpts 可选X.509证书链校验选项, revocationVerifier 可选证书吊销校验回调
+// 返回: []ImportedSignature 导入签名摘要切片
+func ooxCollectSignatures(ctx context.Context, rd *ooxgo.Reader, verifyOpts *x509.VerifyOptions, revocationVerifier ooxgo.RevocationCheckFunc) []ImportedSignature {
+	if rd == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var sigs []ooxgo.DigitalSignatureInfo
+	var err error
+	certChainVerified := verifyOpts != nil
+	if certChainVerified || revocationVerifier != nil {
+		sigs, err = rd.VerifyDigitalSignaturesWithOptions(ctx, ooxgo.DigitalSignatureVerifyOptions{
+			X509:             verifyOpts,
+			VerifyRevocation: revocationVerifier,
+		})
+	} else {
+		sigs, err = rd.DigitalSignatures()
+	}
+	if err != nil || len(sigs) == 0 {
+		return nil
+	}
+	out := make([]ImportedSignature, 0, len(sigs))
+	for _, ds := range sigs {
+		signer := strings.TrimSpace(ds.Signer)
+		if signer == "" {
+			signer = strings.TrimSpace(ds.Subject)
+		}
+		out = append(out, ImportedSignature{
+			PartPath:          ds.PartPath,
+			Valid:             ds.Valid,
+			Signer:            signer,
+			SignTime:          ds.SignedAt,
+			XAdESLevel:        ds.XAdESLevel,
+			SetupID:           ds.SetupID,
+			CertChainVerified: certChainVerified,
+			CertChainValid:    certChainVerified && ds.CertChainValid,
+			CertVerifyError:   ds.CertVerifyError,
+			RevocationChecked: ds.RevocationChecked,
+			RevocationError:   ds.RevocationError,
+			TimestampValid:    ds.TimestampValid,
+			TimestampTime:     ds.TimestampTime,
+			Comments:          ds.SignatureComments,
+			Purpose:           ds.SignaturePurpose,
+			Error:             ds.Error,
+		})
+	}
+	return out
+}
+
 // newOOXImport 建立Office文档页面索引、元数据与书签大纲，不提前转换页面图元
-// 入参: ctx 取消Context, input 调用方持有的随机输入源, options 导入选项
+// 入参: ctx 取消上下文, input 调用方持有的随机输入源, options 导入选项
 // 返回: *ooxImportSession 渐进导入会话, error 读取、解密或校验错误
 func newOOXImport(ctx context.Context, input *Input, options ImportOptions) (*ooxImportSession, error) {
 	return newOOXImportWithConfig(ctx, input, options, ooxImportConfig{})
 }
 
 // importOOXForConvert 在Convert路径下前置校验页码并按需下推至OOXML导入，跳过未选页转换
-// 入参: ctx 取消Context, input 随机输入源, options 导入选项, pages 零基页索引, pageRange 一基页码表达式
+// 入参: ctx 取消上下文, input 随机输入源, options 导入选项, pages 零基页索引, pageRange 一基页码表达式
 // 返回: *Editor 编辑文档, ImportReport 导入报告, bool 是否已下推完成选页, error 导入或页码校验错误
 func importOOXForConvert(ctx context.Context, input *Input, options ImportOptions, pages []int, pageRange string) (*Editor, ImportReport, bool, error) {
 	hasSelection := len(pages) > 0 || strings.TrimSpace(pageRange) != ""
@@ -1066,7 +1142,7 @@ func importOOXForConvert(ctx context.Context, input *Input, options ImportOption
 }
 
 // newOOXImportWithConfig 建立Office文档导入会话并支持按需选页下推
-// 入参: ctx 取消Context, input 调用方持有的随机输入源, options 导入选项, cfg 选页配置
+// 入参: ctx 取消上下文, input 调用方持有的随机输入源, options 导入选项, cfg 选页配置
 // 返回: *ooxImportSession 渐进导入会话, error 读取、解密或初始化错误
 func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOptions, cfg ooxImportConfig) (*ooxImportSession, error) {
 	if options.Runtime == nil {
@@ -1115,53 +1191,8 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	}
 	inputReader := &ooxImportInput{ctx: ctx, input: input}
 	warnings := newOOXWarningCollector()
-	openOpts := make([]ooxgo.ReaderOption, 0, 10)
-	openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
-	if len(options.Password) > 0 {
-		pwCopy := slices.Clone(options.Password)
-		openOpts = append(openOpts, ooxgo.WithPassword(pwCopy))
-		clear(pwCopy)
-	}
-	if decrypter != nil {
-		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
-	}
-	if options.Strict {
-		openOpts = append(openOpts, ooxgo.WithStrict(true))
-	}
-	if options.SkipHiddenSlides {
-		openOpts = append(openOpts, ooxgo.WithSkipHiddenSlides(true))
-	}
-	if options.OOXImport.ExcelFitToWidth > 0 {
-		openOpts = append(openOpts, ooxgo.WithSheetFitToWidth(options.OOXImport.ExcelFitToWidth))
-	}
-	if options.OOXImport.ExcelAutoLandscape {
-		openOpts = append(openOpts, ooxgo.WithSheetAutoLandscape(true))
-	}
-	if options.OOXImport.ExcelShowGridLines != nil {
-		openOpts = append(openOpts, ooxgo.WithSheetShowGridLines(*options.OOXImport.ExcelShowGridLines))
-	}
-	if len(options.OOXImport.SheetFilter) > 0 {
-		openOpts = append(openOpts, ooxgo.WithSheetFilter(options.OOXImport.SheetFilter...))
-	}
-	if mode := strings.TrimSpace(options.OOXImport.RevisionMode); mode != "" {
-		openOpts = append(openOpts, ooxgo.WithRevisionMode(mode))
-	}
-	if options.OOXImport.ShowComments != nil {
-		openOpts = append(openOpts, ooxgo.WithShowComments(*options.OOXImport.ShowComments))
-	}
-	var notesOpts []ooxgo.ReaderOption
-	notesOpts = append(notesOpts, ooxgo.WithWarning(warnings.add))
-	var fontOpts ooxgo.FontOptions
-	if len(renderer.fontDirs) > 0 || len(renderer.fontFS) > 0 {
-		fontOpts.Lookup = ooxBuildFontLookup(renderer)
-		fontOpt := ooxgo.WithFonts(fontOpts)
-		openOpts = append(openOpts, fontOpt)
-		notesOpts = append(notesOpts, fontOpt)
-	}
-	fontCache := ooxgo.NewFontCache(fontOpts)
-	cacheOpt := ooxgo.WithFontCache(fontCache)
-	openOpts = append(openOpts, cacheOpt)
-	notesOpts = append(notesOpts, cacheOpt)
+	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(options.Runtime, renderer)
+	openOpts := ooxBuildOpenOptions(input, options.Password, decrypter, options.Strict, options.SkipHiddenSlides, options.OOXImport.IncludeNotesSlides, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
 	ooxReader, err := ooxgo.OpenContext(ctx, inputReader, input.Size(), openOpts...)
 	if err != nil {
 		return nil, wrapOOXOpenError(err, len(options.Password) > 0 || decrypter != nil)
@@ -1171,7 +1202,10 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 			_ = ooxReader.Close()
 		}
 	}()
-	ooxRenderer, err := ooxgo.NewRenderer(ooxReader, ooxgo.RenderOptions{FontCache: fontCache})
+	ooxRenderer, err := ooxgo.NewRenderer(ooxReader, ooxgo.RenderOptions{
+		FontCache:        fontCache,
+		SceneOutlineMode: ooxgo.SceneOutlineSkip,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1187,15 +1221,8 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	if totalPages <= 0 {
 		return nil, fmt.Errorf("Office document contains no pages")
 	}
-	selected := cfg.pages
 	hasSelection := len(cfg.pages) > 0 || strings.TrimSpace(cfg.pageRange) != ""
-	if strings.TrimSpace(cfg.pageRange) != "" {
-		selected, err = ParsePageRange(cfg.pageRange, totalPages)
-		if err != nil {
-			return nil, err
-		}
-	}
-	indices, err := exportPageIndices(totalPages, selected)
+	indices, err := resolveConvertPageIndices(totalPages, cfg.pages, cfg.pageRange)
 	if err != nil {
 		return nil, err
 	}
@@ -1214,128 +1241,39 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	if actualFormat == "" {
 		actualFormat = FormatDOCX
 	}
-	var notesPres *ooxgo.Presentation
-	var sourceEntries []ooxImportPageSource
-	if actualFormat == FormatPPTX && options.OOXImport.IncludeNotesSlides {
-		if pres, pErr := ooxReader.PresentationContext(ctx); pErr == nil && pres != nil {
-			notesPres = pres
-			visToSlide := make([]int, 0, len(pres.Slides))
-			for slIdx, sl := range pres.Slides {
-				if options.SkipHiddenSlides && sl != nil && sl.Hidden {
-					continue
-				}
-				visToSlide = append(visToSlide, slIdx)
-			}
-			sourceEntries = make([]ooxImportPageSource, 0, len(indices)*2)
-			for _, srcIdx := range indices {
-				slIdx := srcIdx
-				if srcIdx >= 0 && srcIdx < len(visToSlide) {
-					slIdx = visToSlide[srcIdx]
-				}
-				sourceEntries = append(sourceEntries, ooxImportPageSource{srcIndex: srcIdx, isNotes: false, slideIdx: slIdx})
-				if slIdx >= 0 && slIdx < len(pres.Slides) && ooxSlideHasNotes(pres.Slides[slIdx]) {
-					sourceEntries = append(sourceEntries, ooxImportPageSource{srcIndex: srcIdx, isNotes: true, slideIdx: slIdx})
-				}
-			}
-		} else if xpsContextError(ctx, pErr) {
-			return nil, pErr
-		}
-	}
-	if len(sourceEntries) == 0 {
-		sourceEntries = make([]ooxImportPageSource, len(indices))
-		for i, srcIdx := range indices {
-			sourceEntries[i] = ooxImportPageSource{srcIndex: srcIdx, slideIdx: srcIdx}
-		}
-	}
-	sourcePages := make([]int, len(sourceEntries))
-	for i, ent := range sourceEntries {
-		sourcePages[i] = ent.srcIndex
-	}
-	if err := progress.report("pages", 0, len(sourceEntries)); err != nil {
+	sourcePages := slices.Clone(indices)
+	if err := progress.report("pages", 0, len(sourcePages)); err != nil {
 		return nil, err
 	}
-	globalToLocal := make(map[int]int, len(indices))
-	pageIDs := make([]string, len(sourceEntries))
-	for i, ent := range sourceEntries {
+	globalToLocal := make(map[int]int, len(sourcePages))
+	pageIDs := make([]string, len(sourcePages))
+	for i, srcIdx := range sourcePages {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var wPt, hPt float64
-		if ent.isNotes && notesPres != nil {
-			wPt, hPt = notesPres.NotesWidth, notesPres.NotesHeight
-			if !finite(wPt) || !finite(hPt) || wPt <= 0 || hPt <= 0 {
-				wPt, hPt = 540.0, 720.0
-			}
-		} else {
-			var sErr error
-			wPt, hPt, sErr = ooxRenderer.PageSize(ctx, ent.srcIndex)
-			if sErr != nil || !finite(wPt) || !finite(hPt) || wPt <= 0 || hPt <= 0 {
-				wPt, hPt = ooxDefaultWidthPt, ooxDefaultHeightPt
-			}
+		wPt, hPt, sErr := ooxRenderer.PageSize(ctx, srcIdx)
+		if sErr != nil || !finite(wPt) || !finite(hPt) || wPt <= 0 || hPt <= 0 {
+			wPt, hPt = ooxDefaultWidthPt, ooxDefaultHeightPt
 		}
 		if _, err := editor.AddPage(wPt*ooxMMPerPt, hPt*ooxMMPerPt); err != nil {
 			return nil, err
 		}
 		pageIDs[i] = editor.pages[i].ID
-		if !ent.isNotes {
-			globalToLocal[ent.srcIndex] = i
-		}
-		if err := progress.report("pages", i+1, len(sourceEntries)); err != nil {
+		globalToLocal[srcIdx] = i
+		if err := progress.report("pages", i+1, len(sourcePages)); err != nil {
 			return nil, err
 		}
 	}
-	if ooxReader.HasMacros() {
-		warnings.add(ooxgo.Diagnostic{
-			Part:    "vbaProject",
-			Message: "文档包含VBA宏，已按安全原则跳过宏执行",
-		})
-	}
+	ooxWarnMacros(ooxReader, warnings)
 	if props, err := ooxReader.Properties(); err == nil {
 		applyOOXProperties(&editor.Info, props)
 	}
-	var importedSigs []ImportedSignature
-	var sigs []ooxgo.DigitalSignatureInfo
-	var sErr error
-	certChainVerified := options.OOXImport.SignatureVerifyOptions != nil
-	if certChainVerified {
-		sigs, sErr = ooxReader.VerifyDigitalSignatures(options.OOXImport.SignatureVerifyOptions)
-	} else {
-		sigs, sErr = ooxReader.DigitalSignatures()
-	}
-	if sErr == nil && len(sigs) > 0 {
-		importedSigs = make([]ImportedSignature, 0, len(sigs))
-		for _, ds := range sigs {
-			signer := strings.TrimSpace(ds.Signer)
-			if signer == "" {
-				signer = strings.TrimSpace(ds.Subject)
-			}
-			importedSigs = append(importedSigs, ImportedSignature{
-				PartPath:          ds.PartPath,
-				Valid:             ds.Valid,
-				Signer:            signer,
-				SignTime:          ds.SignedAt,
-				XAdESLevel:        ds.XAdESLevel,
-				SetupID:           ds.SetupID,
-				CertChainVerified: certChainVerified,
-				CertChainValid:    certChainVerified && ds.CertChainValid,
-				CertVerifyError:   ds.CertVerifyError,
-				RevocationChecked: ds.RevocationChecked,
-				RevocationError:   ds.RevocationError,
-				TimestampValid:    ds.TimestampValid,
-				TimestampTime:     ds.TimestampTime,
-				Comments:          ds.SignatureComments,
-				Purpose:           ds.SignaturePurpose,
-				Error:             ds.Error,
-			})
-		}
-	}
+	importedSigs := ooxCollectSignatures(ctx, ooxReader, options.OOXImport.SignatureVerifyOptions, options.OOXImport.SignatureRevocationVerifier)
 	session := &ooxImportSession{
 		input:           input,
 		inputReader:     inputReader,
 		ooxReader:       ooxReader,
 		ooxRenderer:     ooxRenderer,
-		notesPres:       notesPres,
-		notesOpts:       notesOpts,
 		metaFontOpts:    &fontOpts,
 		editor:          editor,
 		renderer:        renderer,
@@ -1345,14 +1283,13 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		format:          actualFormat,
 		docID:           editor.Info.DocID,
 		sourcePages:     sourcePages,
-		sourceEntries:   sourceEntries,
 		globalToLocal:   globalToLocal,
 		totalPages:      totalPages,
 		selectedOnly:    hasSelection && len(indices) < totalPages,
 		pageIDs:         pageIDs,
 		bookmarkDests:   make(map[string]ooxInternalDest),
 		pageFirstDest:   make(map[int]ooxInternalDest),
-		ready:           make([]bool, len(sourceEntries)),
+		ready:           make([]bool, len(sourcePages)),
 		fontsByTag:      make(map[uint64]*ooxImportedFont),
 		fontTagByPtr:    make(map[ooxFontPtrKey]uint64),
 		fontTagByHash:   make(map[ooxFontKey]uint64),
@@ -1378,7 +1315,7 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 		return nil, err
 	}
 	session.drainOOXWarnings()
-	if err := progress.report("convert", 0, len(sourceEntries)); err != nil {
+	if err := progress.report("convert", 0, len(sourcePages)); err != nil {
 		return nil, err
 	}
 	keep = true
@@ -1658,41 +1595,6 @@ func applyOOXProperties(info *DocInfo, props ooxgo.DocProperties) {
 	}
 }
 
-// ooxSlideNotesPlainText 提取幻灯片演讲者备注纯文本（汇总Notes字符串与NotesParagraphs）
-// 入参: sl 目标幻灯片指针
-// 返回: string 演讲者备注纯文本
-func ooxSlideNotesPlainText(sl *ooxgo.Slide) string {
-	if sl == nil {
-		return ""
-	}
-	if s := strings.TrimSpace(sl.Notes); s != "" {
-		return s
-	}
-	var sb strings.Builder
-	for _, p := range sl.NotesParagraphs {
-		for _, r := range p.Runs {
-			sb.WriteString(r.Text)
-		}
-		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
-			sb.WriteByte('\n')
-		}
-	}
-	return strings.TrimSpace(sb.String())
-}
-
-// ooxSlideHasNotes 判断幻灯片是否包含非空演讲者备注正文或备注页自定义元素
-// 入参: sl 目标幻灯片指针
-// 返回: bool 是否含有效演讲者备注
-func ooxSlideHasNotes(sl *ooxgo.Slide) bool {
-	if sl == nil {
-		return false
-	}
-	if ooxSlideNotesPlainText(sl) != "" {
-		return true
-	}
-	return len(sl.NotesElements) > 0
-}
-
 // ooxWordBlocksPlainText 提取WordBlock切片的纯文本内容供批注导入汇总
 // 入参: blocks 段落或表格块切片
 // 返回: string 拼接后的纯文本
@@ -1767,7 +1669,7 @@ func ooxNormalizeISODateTime(raw string) string {
 }
 
 // ooxCollectOFDPageComments 提取OFD单页文本、批注与高亮类注释转换为导出批注结构
-// 入参: ctx 取消Context, reader OFD阅读器, pageID 页面标识, pageBox 页面物理毫米框
+// 入参: ctx 取消上下文, reader OFD阅读器, pageID 页面标识, pageBox 页面物理毫米框
 // 返回: []ooxExtractedComment 页面批注切片
 func ooxCollectOFDPageComments(ctx context.Context, reader *Reader, pageID string, pageBox Box) []ooxExtractedComment {
 	if reader == nil || pageID == "" {
@@ -1907,11 +1809,11 @@ func ooxClampOpacity(v float64) float64 {
 // 返回: string OFD RGB颜色字符串
 func ooxFormatRGB(c gfxgo.Color) string {
 	var buf [16]byte
-	out := strconv.AppendInt(buf[:0], int64(xpsClampByte(float64(c.R))), 10)
+	out := strconv.AppendInt(buf[:0], int64(clampUnitByte(float64(c.R))), 10)
 	out = append(out, ' ')
-	out = strconv.AppendInt(out, int64(xpsClampByte(float64(c.G))), 10)
+	out = strconv.AppendInt(out, int64(clampUnitByte(float64(c.G))), 10)
 	out = append(out, ' ')
-	out = strconv.AppendInt(out, int64(xpsClampByte(float64(c.B))), 10)
+	out = strconv.AppendInt(out, int64(clampUnitByte(float64(c.B))), 10)
 	return string(out)
 }
 
@@ -1919,7 +1821,7 @@ func ooxFormatRGB(c gfxgo.Color) string {
 // 入参: c 源颜色, opacity 附加不透明度
 // 返回: *FillColor OFD填充颜色，全透明时返回nil
 func ooxColorToFill(c gfxgo.Color, opacity float64) *FillColor {
-	alpha := xpsClampByte(float64(c.A) * ooxClampOpacity(opacity))
+	alpha := clampUnitByte(float64(c.A) * ooxClampOpacity(opacity))
 	if alpha <= 0 {
 		return nil
 	}
@@ -1948,7 +1850,7 @@ func ooxBuildShdSegments(stops []ooxgo.SceneGradientStop, opacity float64) []Shd
 	segs := make([]ShdSegment, 0, len(sorted))
 	prev := 0.0
 	for i, st := range sorted {
-		a := xpsClampByte(float64(st.Color.A) * ooxClampOpacity(opacity))
+		a := clampUnitByte(float64(st.Color.A) * ooxClampOpacity(opacity))
 		var alphaPtr *int
 		if a < 255 {
 			av := a
@@ -2092,9 +1994,9 @@ func ooxBuildRadialShd(startPt, endPt gfxgo.Point, startRadiusPt, radiusPt float
 // 入参: pattern 图案名称, fg 前景色, bg 背景色, opacity 附加不透明度
 // 返回: *FillColor OFD图案填充
 func ooxBuildPatternFill(pattern string, fg, bg gfxgo.Color, opacity float64) *FillColor {
-	bits, ok := ooxPatternBits[pattern]
+	bits, ok := ooxgo.PatternBits(pattern)
 	if !ok {
-		bits = ooxPatternBits["pct50"]
+		bits, _ = ooxgo.PatternBits("pct50")
 	}
 	pixMM := 0.75 * ooxMMPerPt
 	cellMM := 8.0 * pixMM
@@ -2312,7 +2214,7 @@ func ooxBuildTileImagePattern(resID string, wPx, hPx int, boundsPt gfxgo.Rect, m
 		CTM:        ooxFormatMatrix(tileW, 0, 0, tileH, 0, 0),
 		ResourceID: resID,
 	}
-	if alpha := xpsClampByte(opacity); alpha < 255 {
+	if alpha := clampUnitByte(opacity); alpha < 255 {
 		a := alpha
 		cellImg.Alpha = &a
 	}
@@ -4413,14 +4315,14 @@ func ooxHasActiveEffects(eff *ooxgo.SceneEffects) bool {
 	return ooxHasBodyFilterEffects(eff) || ooxHasBackEffects(eff)
 }
 
-// ooxHasBodyFilterEffects 判断SceneEffects是否包含改变本体像素的滤镜（模糊、柔边、内阴影）
+// ooxHasBodyFilterEffects 判断SceneEffects是否包含改变本体像素的滤镜（模糊、柔边、内阴影与effectDag滤镜）
 // 入参: eff 视觉效果集合
 // 返回: bool 是否含本体滤镜
 func ooxHasBodyFilterEffects(eff *ooxgo.SceneEffects) bool {
 	if eff == nil {
 		return false
 	}
-	return (eff.Blur != nil && eff.Blur.Radius > 0) || (eff.SoftEdge != nil && eff.SoftEdge.Radius > 0) || eff.InnerShadow != nil
+	return (eff.Blur != nil && eff.Blur.Radius > 0) || (eff.SoftEdge != nil && eff.SoftEdge.Radius > 0) || eff.InnerShadow != nil || len(eff.DAGOps) > 0
 }
 
 // ooxHasBackEffects 判断SceneEffects是否包含外阴影、发光或倒影等背景特效
@@ -4433,117 +4335,23 @@ func ooxHasBackEffects(eff *ooxgo.SceneEffects) bool {
 	return eff.OuterShadow != nil || (eff.Glow != nil && eff.Glow.Radius > 0) || eff.Reflection != nil
 }
 
-// ooxComputeShadowTransformMatrix 计算带对齐锚点与缩放的外阴影变换矩阵
-// 入参: sh 外阴影参数, bounds 世界空间包围盒pt
-// 返回: gfxgo.Matrix 阴影变换矩阵, bool 是否存在非单位变换
-func ooxComputeShadowTransformMatrix(sh *ooxgo.SceneEffect, bounds gfxgo.Rect) (gfxgo.Matrix, bool) {
-	if sh == nil {
-		return gfxgo.Identity(), false
-	}
-	rad := sh.Dir * math.Pi / 180.0
-	dx := sh.Dist * math.Cos(rad)
-	dy := sh.Dist * math.Sin(rad)
-	sx, sy := sh.ScaleX, sh.ScaleY
-	if sx == 0 {
-		sx = 1.0
-	}
-	if sy == 0 {
-		sy = 1.0
-	}
-	m := gfxgo.Identity()
-	changed := false
-	if dx != 0 || dy != 0 {
-		m = m.Mul(gfxgo.Translate(dx, dy))
-		changed = true
-	}
-	if (math.Abs(sx-1) > 1e-4 || math.Abs(sy-1) > 1e-4) && !bounds.Empty() {
-		ax, ay := bounds.Center().X, bounds.Center().Y
-		switch sh.Align {
-		case "tl":
-			ax, ay = bounds.Min.X, bounds.Min.Y
-		case "t":
-			ax, ay = bounds.Center().X, bounds.Min.Y
-		case "tr":
-			ax, ay = bounds.Max.X, bounds.Min.Y
-		case "l":
-			ax, ay = bounds.Min.X, bounds.Center().Y
-		case "r":
-			ax, ay = bounds.Max.X, bounds.Center().Y
-		case "bl":
-			ax, ay = bounds.Min.X, bounds.Max.Y
-		case "b":
-			ax, ay = bounds.Center().X, bounds.Max.Y
-		case "br":
-			ax, ay = bounds.Max.X, bounds.Max.Y
-		}
-		m = m.Mul(gfxgo.Translate(ax, ay).Mul(gfxgo.Scale(sx, sy)).Mul(gfxgo.Translate(-ax, -ay)))
-		changed = true
-	}
-	return m, changed
-}
-
-// ooxBuildReflectionMaskScene 构造倒影竖直方向线性渐隐的SoftMask场景
-// 入参: bounds 倒影覆盖区域pt, startA 起始不透明度, endA 终止不透明度
-// 返回: *gfxgo.Scene 渐隐遮罩场景
-func ooxBuildReflectionMaskScene(bounds gfxgo.Rect, startA, endA float64) *gfxgo.Scene {
-	rec := gfxgo.NewRecorder()
-	var pb gfxgo.PathBuilder
-	pb.AddRect(bounds)
-	sa := min(max(startA, 0.0), 1.0)
-	ea := min(max(endA, 0.0), 1.0)
-	if sa == 0 && ea == 0 {
-		sa = 0.5
-	}
-	stops := []gfxgo.ColorStop{
-		{Offset: 0, Color: gfxgo.Color{R: 1, G: 1, B: 1, A: float32(sa)}},
-		{Offset: 1, Color: gfxgo.Color{R: 1, G: 1, B: 1, A: float32(ea)}},
-	}
-	rec.Fill(pb.Build(), gfxgo.FillNonZero, gfxgo.LinearGradient(gfxgo.Pt(bounds.Min.X, bounds.Min.Y), gfxgo.Pt(bounds.Min.X, bounds.Max.Y), stops, gfxgo.SpreadPad))
-	return rec.Finish()
-}
-
-// ooxEstimateEffectBoundsPt 根据本体世界包围盒与特效参数估算完整离屏合成渲染框（单位pt）
-// 入参: base 本体世界包围盒pt, eff 视觉效果集合
+// ooxEstimateEffectBoundsPt 调用ooxgo统一高精度特效管线估算包含外阴影、透视阴影、发光、模糊、倒影与effectDag的完整离屏渲染框（单位pt）
+// 入参: base 本体世界包围盒pt, eff 视觉效果集合, localMat 对象局部变换矩阵
 // 返回: gfxgo.Rect 扩展后的离屏渲染框pt
-func ooxEstimateEffectBoundsPt(base gfxgo.Rect, eff *ooxgo.SceneEffects) gfxgo.Rect {
-	out := base
+func ooxEstimateEffectBoundsPt(base gfxgo.Rect, eff *ooxgo.SceneEffects, localMat gfxgo.Matrix) gfxgo.Rect {
 	if eff == nil || base.Empty() {
-		return out
+		return base
 	}
-	pad := 2.0
-	if sh := eff.OuterShadow; sh != nil {
-		if m, has := ooxComputeShadowTransformMatrix(sh, base); has {
-			out = out.Union(base.Transform(m))
-		}
-		pad = max(pad, sh.Blur*2.5+2.0)
+	if localMat.IsZero() {
+		localMat = gfxgo.Identity()
 	}
-	if gl := eff.Glow; gl != nil && gl.Radius > 0 {
-		pad = max(pad, gl.Radius*2.5+2.0)
-	}
-	if bl := eff.Blur; bl != nil && bl.Radius > 0 {
-		pad = max(pad, bl.Radius*2.5+2.0)
-	}
-	if se := eff.SoftEdge; se != nil && se.Radius > 0 {
-		pad = max(pad, se.Radius*2.0+2.0)
-	}
-	if rf := eff.Reflection; rf != nil {
-		sy := math.Abs(rf.ScaleY)
-		if sy <= 0 {
-			sy = 1.0
-		}
-		reflTop := base.Max.Y + rf.Dist
-		reflRect := gfxgo.RectXYWH(base.Min.X, reflTop, base.Width(), base.Height()*sy)
-		out = out.Union(reflRect)
-		if rf.Blur > 0 {
-			pad = max(pad, rf.Blur*2.5+2.0)
-		}
-	}
-	return gfxgo.Rect{Min: gfxgo.Pt(out.Min.X-pad, out.Min.Y-pad), Max: gfxgo.Pt(out.Max.X+pad, out.Max.Y+pad)}
+	out := ooxgo.EstimateSceneEffectsBounds(base, eff, localMat)
+	return gfxgo.Rect{Min: gfxgo.Pt(out.Min.X-2.0, out.Min.Y-2.0), Max: gfxgo.Pt(out.Max.X+2.0, out.Max.Y+2.0)}
 }
 
-// ooxRecordWithEffects 在gfxgo.Recorder中复用gfxgo内置高性能LocalFilter按标准合成顺序录制外阴影、发光、本体滤镜、本体与倒影
-// 入参: rec 录制器, eff 视觉效果集合, worldBounds 世界包围盒pt, filterScale 像素缩放倍率, includeBody 是否绘制本体, draw 本体绘制闭包
-func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBounds gfxgo.Rect, filterScale float64, includeBody bool, draw func(r *gfxgo.Recorder)) {
+// ooxRecordWithEffects 携带对象局部变换矩阵委托ooxgo.RecordSceneEffects按OOXML标准顺序录制外阴影、透视阴影、发光、本体滤镜、倒影与effectDag滤镜
+// 入参: rec 录制器, eff 视觉效果集合, worldBounds 世界包围盒pt, localMat 对象局部变换矩阵, filterScale 像素缩放倍率, includeBody 是否绘制本体, draw 本体绘制闭包
+func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBounds gfxgo.Rect, localMat gfxgo.Matrix, filterScale float64, includeBody bool, draw func(r *gfxgo.Recorder)) {
 	if !ooxHasActiveEffects(eff) {
 		if includeBody {
 			draw(rec)
@@ -4553,135 +4361,35 @@ func ooxRecordWithEffects(rec *gfxgo.Recorder, eff *ooxgo.SceneEffects, worldBou
 	if filterScale <= 0 {
 		filterScale = 1.0
 	}
-	if sh := eff.OuterShadow; sh != nil {
-		blurSigma := max(0.0, sh.Blur*filterScale*0.5)
-		shClr := sh.Color
-		if shClr.A <= 0 {
-			shClr = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.35}
-		}
-		rec.Save()
-		if shMat, hasMat := ooxComputeShadowTransformMatrix(sh, worldBounds); hasMat {
-			rec.Concat(shMat)
-		}
-		rec.PushLayer(gfxgo.LayerSpec{
-			Isolated: true,
-			Filter: gfxgo.DropShadowFilter{
-				Radius:     blurSigma,
-				Color:      shClr,
-				ShadowOnly: true,
-			},
-		})
-		draw(rec)
-		rec.PopLayer()
-		rec.Restore()
+	if localMat.IsZero() {
+		localMat = gfxgo.Identity()
 	}
-	if gl := eff.Glow; gl != nil && gl.Radius > 0 {
-		radSigma := max(0.5, gl.Radius*filterScale*0.5)
-		glClr := gl.Color
-		if glClr.A <= 0 {
-			glClr.A = 0.45
-		}
-		rec.PushLayer(gfxgo.LayerSpec{
-			Isolated: true,
-			Filter: gfxgo.GlowFilter{
-				Radius:   radSigma,
-				Color:    glClr,
-				GlowOnly: true,
-			},
-		})
-		draw(rec)
-		rec.PopLayer()
+	p := localMat.AffineParams()
+	distScale := 0.5 * (math.Hypot(p[0], p[1]) + math.Hypot(p[2], p[3]))
+	if !finite(distScale) || distScale <= 0 {
+		distScale = 1.0
 	}
-	if includeBody {
-		pushedMain := 0
-		if se := eff.SoftEdge; se != nil && se.Radius > 0 {
-			rec.PushLayer(gfxgo.LayerSpec{
-				Isolated: true,
-				Filter: gfxgo.SoftEdgeFilter{
-					Radius: max(1.0, se.Radius*filterScale),
-				},
-			})
-			pushedMain++
-		}
-		if bl := eff.Blur; bl != nil && bl.Radius > 0 {
-			rec.PushLayer(gfxgo.LayerSpec{
-				Isolated: true,
-				Filter: gfxgo.BlurFilter{
-					Radius: max(0.5, bl.Radius*filterScale*0.5),
-				},
-			})
-			pushedMain++
-		}
-		if is := eff.InnerShadow; is != nil {
-			rad := is.Dir * math.Pi / 180.0
-			ox := is.Dist * math.Cos(rad) * filterScale
-			oy := is.Dist * math.Sin(rad) * filterScale
-			blurSigma := max(0.5, is.Blur*filterScale*0.5)
-			isClr := is.Color
-			if isClr.A <= 0 {
-				isClr = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.4}
-			}
-			rec.PushLayer(gfxgo.LayerSpec{
-				Isolated: true,
-				Filter: gfxgo.InnerShadowFilter{
-					DX:     ox,
-					DY:     oy,
-					Radius: blurSigma,
-					Color:  isClr,
-				},
-			})
-			pushedMain++
-		}
-		draw(rec)
-		for pushedMain > 0 {
-			rec.PopLayer()
-			pushedMain--
-		}
-	}
-	if rf := eff.Reflection; rf != nil && !worldBounds.Empty() {
-		sy := math.Abs(rf.ScaleY)
-		if sy <= 0 {
-			sy = 1.0
-		}
-		reflH := worldBounds.Height() * sy
-		reflTop := worldBounds.Max.Y + rf.Dist
-		reflBounds := gfxgo.RectXYWH(worldBounds.Min.X, reflTop, worldBounds.Width(), reflH)
-		maskScene := ooxBuildReflectionMaskScene(reflBounds, rf.StartAlpha, rf.EndAlpha)
-		layer := gfxgo.LayerSpec{
-			Isolated: true,
-			Mask: &gfxgo.SoftMask{
-				Scene:  maskScene,
-				Bounds: reflBounds,
-				Matrix: gfxgo.Identity(),
-				Mode:   gfxgo.MaskAlpha,
-			},
-		}
-		if rf.Blur > 0 {
-			layer.Filter = gfxgo.BlurFilter{Radius: max(0.5, rf.Blur*filterScale*0.5)}
-		}
-		rec.Save()
-		rec.PushLayer(layer)
-		rec.Concat(gfxgo.Translate(0, reflTop).Mul(gfxgo.Scale(1, -sy)).Mul(gfxgo.Translate(0, -worldBounds.Max.Y)))
-		draw(rec)
-		rec.PopLayer()
-		rec.Restore()
-	}
+	ooxgo.RecordSceneEffects(rec, eff, worldBounds, localMat, distScale, filterScale, includeBody, draw)
 }
 
-// ooxScenePaintToGFX 将ooxgo.ScenePaint转换为离屏gfxgo.Paint（支持渐变、预置图案与平铺位图）
-// 入参: ctx 取消Context, paint 场景画刷, opacity 附加不透明度
-// 返回: gfxgo.Paint gfxgo着色画刷, bool 是否有效
-func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity float64) (gfxgo.Paint, bool) {
-	op := float32(ooxClampOpacity(opacity))
-	scaleStops := func(src []ooxgo.SceneGradientStop) []gfxgo.ColorStop {
-		out := make([]gfxgo.ColorStop, len(src))
-		for i, st := range src {
-			c := st.Color
-			c.A *= op
-			out[i] = gfxgo.ColorStop{Offset: st.Offset, Color: c}
-		}
-		return out
+// ooxScaleSceneGradientStops 按附加不透明度缩放场景渐变停靠点颜色
+// 入参: src 原始场景停靠点, op 附加不透明度(0至1)
+// 返回: []gfxgo.ColorStop 缩放后的gfxgo停靠点列表
+func ooxScaleSceneGradientStops(src []ooxgo.SceneGradientStop, op float32) []gfxgo.ColorStop {
+	out := make([]gfxgo.ColorStop, len(src))
+	for i, st := range src {
+		c := st.Color
+		c.A *= op
+		out[i] = gfxgo.ColorStop{Offset: st.Offset, Color: c}
 	}
+	return out
+}
+
+// ooxBasicScenePaintToGFX 将纯色、线性渐变或径向渐变ScenePaint转换为gfxgo.Paint
+// 入参: paint 场景画刷, opacity 附加不透明度
+// 返回: gfxgo.Paint gfxgo着色画刷, bool 是否为基础原生矢量画刷且有效
+func ooxBasicScenePaintToGFX(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Paint, bool) {
+	op := float32(ooxClampOpacity(opacity))
 	switch paint.Kind {
 	case ooxgo.ScenePaintSolid:
 		c := paint.Color
@@ -4694,7 +4402,7 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 		if len(paint.Stops) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		return gfxgo.LinearGradient(paint.Start, paint.End, scaleStops(paint.Stops), paint.Spread), true
+		return gfxgo.LinearGradient(paint.Start, paint.End, ooxScaleSceneGradientStops(paint.Stops, op), paint.Spread), true
 	case ooxgo.ScenePaintRadial:
 		if len(paint.Stops) == 0 {
 			return gfxgo.Paint{}, false
@@ -4703,12 +4411,26 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 		if r <= 0 && paint.StartRadius <= 0 {
 			r = 1.0
 		}
-		return gfxgo.RadialGradient(paint.Start, paint.StartRadius, paint.End, r, scaleStops(paint.Stops), paint.Spread), true
+		return gfxgo.RadialGradient(paint.Start, paint.StartRadius, paint.End, r, ooxScaleSceneGradientStops(paint.Stops, op), paint.Spread), true
+	default:
+		return gfxgo.Paint{}, false
+	}
+}
+
+// ooxScenePaintToGFX 将ooxgo.ScenePaint转换为离屏gfxgo.Paint（支持渐变、预置图案与平铺位图）
+// 入参: ctx 取消上下文, paint 场景画刷, opacity 附加不透明度
+// 返回: gfxgo.Paint gfxgo着色画刷, bool 是否有效
+func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity float64) (gfxgo.Paint, bool) {
+	if gp, ok := ooxBasicScenePaintToGFX(paint, opacity); ok {
+		return gp, true
+	}
+	op := float32(ooxClampOpacity(opacity))
+	switch paint.Kind {
 	case ooxgo.ScenePaintSweep:
 		if len(paint.Stops) == 0 {
 			return gfxgo.Paint{}, false
 		}
-		return gfxgo.SweepGradient(paint.Start, paint.StartAngle, paint.EndAngle, scaleStops(paint.Stops), paint.Spread), true
+		return gfxgo.SweepGradient(paint.Start, paint.StartAngle, paint.EndAngle, ooxScaleSceneGradientStops(paint.Stops, op), paint.Spread), true
 	case ooxgo.ScenePaintPathGradient:
 		if len(paint.Stops) == 0 {
 			return gfxgo.Paint{}, false
@@ -4720,15 +4442,15 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 			return gfxgo.Solid(c), true
 		}
 		center, r := ooxPathGradientCenterRadius(b, paint.FillToRect)
-		return gfxgo.RadialGradient(center, 0, center, max(r, 1.0), scaleStops(paint.Stops), gfxgo.SpreadPad), true
+		return gfxgo.RadialGradient(center, 0, center, max(r, 1.0), ooxScaleSceneGradientStops(paint.Stops, op), gfxgo.SpreadPad), true
 	case ooxgo.ScenePaintPattern:
-		bits, ok := ooxPatternBits[paint.Pattern]
+		bits, ok := ooxgo.PatternBits(paint.Pattern)
 		if !ok {
-			bits = ooxPatternBits["pct50"]
+			bits, _ = ooxgo.PatternBits("pct50")
 		}
 		img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
-		fg := color.NRGBA{R: uint8(xpsClampByte(float64(paint.Color.R))), G: uint8(xpsClampByte(float64(paint.Color.G))), B: uint8(xpsClampByte(float64(paint.Color.B))), A: uint8(xpsClampByte(float64(paint.Color.A) * float64(op)))}
-		bg := color.NRGBA{R: uint8(xpsClampByte(float64(paint.BgColor.R))), G: uint8(xpsClampByte(float64(paint.BgColor.G))), B: uint8(xpsClampByte(float64(paint.BgColor.B))), A: uint8(xpsClampByte(float64(paint.BgColor.A) * float64(op)))}
+		fg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.Color.R))), G: uint8(clampUnitByte(float64(paint.Color.G))), B: uint8(clampUnitByte(float64(paint.Color.B))), A: uint8(clampUnitByte(float64(paint.Color.A) * float64(op)))}
+		bg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.BgColor.R))), G: uint8(clampUnitByte(float64(paint.BgColor.G))), B: uint8(clampUnitByte(float64(paint.BgColor.B))), A: uint8(clampUnitByte(float64(paint.BgColor.A) * float64(op)))}
 		for y := 0; y < 8; y++ {
 			for x := 0; x < 8; x++ {
 				if (bits[y]>>(7-uint(x)))&1 != 0 {
@@ -4873,7 +4595,7 @@ func ooxRecordSceneTextPlanToGFX(rec *gfxgo.Recorder, plan *ooxTextGFXPlan, opac
 		op := float32(opacity)
 		rec.PushLayer(gfxgo.LayerSpec{Opacity: &op, Isolated: true})
 	}
-	ooxRecordWithEffects(rec, eff, plan.worldBounds, filterScale, includeBody, drawBody)
+	ooxRecordWithEffects(rec, eff, plan.worldBounds, plan.matPt, filterScale, includeBody, drawBody)
 	if useOp {
 		rec.PopLayer()
 	}
@@ -5811,6 +5533,55 @@ func ooxScaleSceneStroke(st *ooxgo.SceneStroke, scale float64) *ooxgo.SceneStrok
 	return &cp
 }
 
+// ooxDetectVisualLineHeading 结合语义标记、文档大纲、字号比例与编号特征判定视觉行的标题级别(1至6，0表示正文)
+// 入参: ln 视觉行指针, bodySize 正文字号pt, outlineLevels 大纲标题映射, extraClauseOK 可选条文编号放行回调
+// 返回: int 标题级别(0至6)
+func ooxDetectVisualLineHeading(ln *ooxVisualLine, bodySize float64, outlineLevels map[string]int, extraClauseOK func(*ooxVisualLine) bool) int {
+	if ln == nil {
+		return 0
+	}
+	for _, it := range ln.items {
+		if it.semHeading >= 1 && it.semHeading <= 6 {
+			return it.semHeading
+		}
+	}
+	txt := strings.TrimSpace(ln.text)
+	if len(outlineLevels) > 0 {
+		if lvl, ok := outlineLevels[ooxNormalizeHeadingKey(txt)]; ok && lvl >= 1 && lvl <= 6 {
+			return lvl
+		}
+	}
+	if ooxIsFigureOrTableCaption(txt) != "" || ooxIsCodeLine(txt) {
+		return 0
+	}
+	runes := []rune(txt)
+	if len(runes) == 0 || len(runes) > 60 {
+		return 0
+	}
+	last := runes[len(runes)-1]
+	if last == '，' || last == ',' || last == ';' || last == '；' || last == '。' {
+		return 0
+	}
+	if bodySize <= 0 {
+		bodySize = 11.0
+	}
+	if ln.fontSize >= bodySize*1.45 {
+		return 1
+	}
+	if ln.fontSize >= bodySize*1.22 {
+		return 2
+	}
+	if cLvl := ooxIsStandardClauseLine(txt); cLvl > 0 {
+		if ln.boldRatio >= 0.5 || ln.fontSize >= bodySize*1.05 || (extraClauseOK != nil && extraClauseOK(ln)) {
+			return cLvl
+		}
+	}
+	if ln.fontSize >= bodySize*1.08 && ln.boldRatio >= 0.7 {
+		return 3
+	}
+	return 0
+}
+
 // ooxNormalizeHeadingKey 规范化标题文本用于OFD大纲与页内视觉行精确匹配
 // 入参: s 原始标题文本
 // 返回: string 去空白折叠后的小写匹配键
@@ -6066,7 +5837,7 @@ func ooxCollectOutlineLevels(elems []OutlineElem, level int, out map[string]int)
 }
 
 // ooxCollectPageTables 从Reader读取全部OFDGo.Table内部标引并按页面规范ID分组返回
-// 入参: ctx 取消Context, reader OFD阅读器
+// 入参: ctx 取消上下文, reader OFD阅读器
 // 返回: map[string][]ooxExportTable 页ID到表格列表映射
 func ooxCollectPageTables(ctx context.Context, reader *Reader) map[string][]ooxExportTable {
 	if reader == nil {
@@ -6351,7 +6122,7 @@ func ooxObjectsHaveCompositeActions(r *Renderer, objs []GraphicObject, texts []T
 }
 
 // ooxPageHasCompositeActions 检测页面自身动作、Link注释、批注外观、模板及嵌套复合图元资源内是否存在需精确提取的超链接来源
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容
 // 返回: bool 是否需预先调用PageLinksContext并合并页面级动作
 func ooxPageHasCompositeActions(ctx context.Context, r *Renderer, page *PageContent) bool {
 	if page == nil {
@@ -6443,7 +6214,7 @@ func ooxPageHasCompositeActions(ctx context.Context, r *Renderer, page *PageCont
 }
 
 // ooxPageOwnClickLinks 提取页面及关联模板自身Actions中的CLICK动作链接并转换为页面视口坐标
-// 入参: ctx 取消Context, r 渲染器, page 页面内容, pageBox 页面物理毫米框
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容, pageBox 页面物理毫米框
 // 返回: []PageLink 页面及模板自身点击链接切片
 func ooxPageOwnClickLinks(ctx context.Context, r *Renderer, page *PageContent, pageBox Box) []PageLink {
 	if r == nil || page == nil {
@@ -6513,7 +6284,7 @@ func ooxBuildLinksPt(links []PageLink, pageBox Box) []ooxLinkPt {
 }
 
 // ooxExtractPageWithCache 单遍遍历OFD页面同步收集点击超链接并复用导出会话级字体、图像与签章缓存
-// 入参: ctx 取消Context, r 渲染器, page 页面内容, pageBox 页面物理毫米框, tables 本页OFDGo.Table列表, cache 可选跨页导出缓存
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容, pageBox 页面物理毫米框, tables 本页OFDGo.Table列表, cache 可选跨页导出缓存
 // 返回: *ooxExtractedPage 提取结果, error 遍历错误
 func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent, pageBox Box, tables []ooxExportTable, cache *ooxExportSessionCache) (*ooxExtractedPage, error) {
 	if page == nil {
@@ -6845,14 +6616,15 @@ func ooxStrokeToTableBorder(st *ooxgo.SceneStroke) *TableBorder {
 	}
 	b := &TableBorder{
 		Style: TableBorderSolid,
-		Width: max(st.Width*ooxMMPerPt, 0.12),
+		Width: max(st.Width*ooxMMPerPt, 0.088),
 		Color: "0 0 0",
 	}
 	if st.Paint.Kind == ooxgo.ScenePaintSolid {
 		b.Color = ooxFormatRGB(st.Paint.Color)
 	}
 	if len(st.Dash) > 0 {
-		if st.Dash[0] <= max(st.Width*1.6, 1.5) {
+		dashOn := st.Dash[0]
+		if dashOn <= max(st.Width*1.45, 1.35) {
 			b.Style = TableBorderDotted
 		} else {
 			b.Style = TableBorderDashed
@@ -9872,13 +9644,15 @@ func ooxTableBorderToSceneStroke(b *TableBorder, fallback TableBorder) *ooxgo.Sc
 	w := eff.Width * ooxPtPerMM
 	if w <= 0 {
 		w = 0.5
+	} else {
+		w = max(math.Round(w*8.0)/8.0, 0.25)
 	}
 	st := &ooxgo.SceneStroke{Paint: ooxgo.SolidScenePaint(clr), Width: w}
 	switch eff.Style {
 	case TableBorderDashed:
-		st.Dash = []float64{4 * w, 2 * w}
+		st.Dash = []float64{3.5 * w, 2.0 * w}
 	case TableBorderDotted:
-		st.Dash = []float64{w, 2 * w}
+		st.Dash = []float64{1.0 * w, 1.5 * w}
 	}
 	return st
 }
@@ -9924,29 +9698,30 @@ func ooxTableBorderToExcel(b *TableBorder, fallback TableBorder) *ooxgo.CellBord
 	if parsed, ok := ooxParseRGBString(eff.Color); ok {
 		clr = parsed
 	}
+	wPt := eff.Width * ooxPtPerMM
 	style := "thin"
 	switch eff.Style {
 	case TableBorderDashed:
-		style = "dashed"
+		if wPt >= 1.15 {
+			style = "mediumDashed"
+		} else {
+			style = "dashed"
+		}
 	case TableBorderDotted:
 		style = "dotted"
 	default:
-		if eff.Width*ooxPtPerMM >= 1.8 {
+		if wPt >= 1.85 {
 			style = "thick"
-		} else if eff.Width*ooxPtPerMM >= 1.1 {
+		} else if wPt >= 1.1 {
 			style = "medium"
+		} else if wPt > 0 && wPt <= 0.35 {
+			style = "hair"
 		}
 	}
 	return &ooxgo.CellBorder{Style: style, Color: &clr}
 }
 
-// ooxBuildPPTXSlide 将单页提取结果按异形页居中缩放、大间隙分框、分散字距、原生无样式表格、矢量流程图成组与防重叠策略映射为高保真PPTX幻灯片
-// 入参: slide 目标幻灯片, ep 单页提取结果, slideW 幻灯片宽pt, slideH 幻灯片高pt
-func ooxBuildPPTXSlide(slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH float64) {
-	ooxBuildPPTXSlideContext(context.Background(), slide, ep, slideW, slideH)
-}
-
-// ooxBuildPPTXSlideContext 支持上下文取消的高保真单页PPTX幻灯片构建函数
+// ooxBuildPPTXSlideContext 将单页提取结果按异形页居中缩放、大间隙分框、分散字距、原生无样式表格、矢量流程图成组与防重叠策略映射为高保真PPTX幻灯片
 // 入参: ctx 取消上下文, slide 目标幻灯片, ep 单页提取结果, slideW 幻灯片宽pt, slideH 幻灯片高pt
 func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxExtractedPage, slideW, slideH float64) {
 	if slide == nil || ep == nil {
@@ -12316,7 +12091,7 @@ func ooxPathHasComplexPaint(p ooxExtractedPath) bool {
 }
 
 // ooxRasterizePathCluster 将复杂矢量图形或复合流程图连同框内真实文字合成为SVG或编码位图并返回真实格式名
-// 入参: ctx 取消Context, ep 所属页面提取结果（用于还原框内文字真实字形轮廓）, paths 集群矢量路径切片, innerTexts 集群包覆的框内文本切片, boundsPt 集群联合包围盒pt
+// 入参: ctx 取消上下文, ep 所属页面提取结果（用于还原框内文字真实字形轮廓）, paths 集群矢量路径切片, innerTexts 集群包覆的框内文本切片, boundsPt 集群联合包围盒pt
 // 返回: []byte 编码图像或SVG字节, string 图像格式名("svg"/"png"/"jpeg"), bool 是否成功合成
 func ooxRasterizePathCluster(ctx context.Context, ep *ooxExtractedPage, paths []ooxExtractedPath, innerTexts []ooxExtractedText, boundsPt gfxgo.Rect) ([]byte, string, bool) {
 	data, imgFmt, ok, _ := ooxRasterizePathClusterWithInfo(ctx, ep, paths, innerTexts, boundsPt)
@@ -12324,7 +12099,7 @@ func ooxRasterizePathCluster(ctx context.Context, ep *ooxExtractedPage, paths []
 }
 
 // ooxRasterizePathClusterWithInfo 将复杂矢量图形或复合流程图合成为SVG或位图并返回实际已绘入图像的框内文本序号集合
-// 入参: ctx 取消Context, ep 所属页面提取结果, paths 集群矢量路径切片, innerTexts 集群包覆的框内文本切片, boundsPt 集群联合包围盒pt
+// 入参: ctx 取消上下文, ep 所属页面提取结果, paths 集群矢量路径切片, innerTexts 集群包覆的框内文本切片, boundsPt 集群联合包围盒pt
 // 返回: []byte 编码图像或SVG字节, string 图像格式名("svg"/"png"/"jpeg"), bool 是否成功合成, map[int]bool 已成功绘入图像的框内文本order集合
 func ooxRasterizePathClusterWithInfo(ctx context.Context, ep *ooxExtractedPage, paths []ooxExtractedPath, innerTexts []ooxExtractedText, boundsPt gfxgo.Rect) ([]byte, string, bool, map[int]bool) {
 	if len(paths) == 0 || boundsPt.Empty() || boundsPt.Width() < 2 || boundsPt.Height() < 2 {
@@ -12819,7 +12594,7 @@ func newOOXDocxEmitter(sink ooxDocxSink, doc *ooxgo.WordDocument, samplePages []
 }
 
 // ooxBuildDOCXSectionWithBookmarks 在内存WordDocument中构建带显式书签、可跳转目录与原生批注的高保真DOCX文档
-// 入参: ctx 取消Context, doc 目标Word文档, pages 已提取页面列表, bodySize 正文众数字号pt, outlineLevels 大纲标题层级, bookmarks 显式书签目标
+// 入参: ctx 取消上下文, doc 目标Word文档, pages 已提取页面列表, bodySize 正文众数字号pt, outlineLevels 大纲标题层级, bookmarks 显式书签目标
 func ooxBuildDOCXSectionWithBookmarks(ctx context.Context, doc *ooxgo.WordDocument, pages []*ooxExtractedPage, bodySize float64, outlineLevels map[string]int, bookmarks []ooxDocxBookmarkTarget) {
 	if len(pages) == 0 {
 		return
@@ -12842,7 +12617,7 @@ func ooxBuildDOCXSectionWithBookmarks(ctx context.Context, doc *ooxgo.WordDocume
 }
 
 // ooxWriteExtractedDOCXWithBookmarks 将页面提取结果连同大纲与书签写出为DOCX，Exact模式与大页数自动启用WordStreamWriter流式引擎
-// 入参: ctx 取消Context, writer 输出流, extracted 页面提取结果切片, props 文档属性, outlineLevels 大纲标题层级, bookmarks 显式书签目标, embedFonts 可选嵌入字体, ooxExport Office导出选项, writeOpts ooxgo写出选项
+// 入参: ctx 取消上下文, writer 输出流, extracted 页面提取结果切片, props 文档属性, outlineLevels 大纲标题层级, bookmarks 显式书签目标, embedFonts 可选嵌入字体, ooxExport Office导出选项, writeOpts ooxgo写出选项
 // 返回: error 写出错误
 func ooxWriteExtractedDOCXWithBookmarks(ctx context.Context, writer io.Writer, extracted []*ooxExtractedPage, props ooxgo.DocProperties, outlineLevels map[string]int, bookmarks []ooxDocxBookmarkTarget, embedFonts []ooxExportEmbeddedFont, ooxExport OOXExportOptions, writeOpts []ooxgo.WriteOption) error {
 	if len(extracted) == 0 {
@@ -12922,7 +12697,7 @@ func ooxWriteExtractedDOCXWithBookmarks(ctx context.Context, writer io.Writer, e
 }
 
 // ooxWriteExtractedPPTX 将统一页面提取结果构建为高保真PPTX（按多数页选定基准尺寸，大页数接入PresentationStreamWriter）并写出
-// 入参: ctx 取消Context, writer 输出流, extracted 页面提取结果切片, props 文档属性, embedFonts 可选嵌入字体, writeOpts ooxgo写出选项
+// 入参: ctx 取消上下文, writer 输出流, extracted 页面提取结果切片, props 文档属性, embedFonts 可选嵌入字体, writeOpts ooxgo写出选项
 // 返回: error 写出错误
 func ooxWriteExtractedPPTX(ctx context.Context, writer io.Writer, extracted []*ooxExtractedPage, props ooxgo.DocProperties, embedFonts []ooxExportEmbeddedFont, writeOpts []ooxgo.WriteOption) error {
 	if len(extracted) == 0 {
@@ -13512,7 +13287,7 @@ func (em *ooxDocxEmitter) resolveDynamicSkipLines(pageIdx int, ep *ooxExtractedP
 }
 
 // PushPage 处理单页提取结果（含续表判定、OMML公式、SVG矢量、多栏配图、浮动环绕、多级列表、段落底纹、书签、可跳转TOC与批注）并立即写入接收器
-// 入参: ctx 取消Context, pageIdx 零基页索引, ep 当前页面提取结果, stepContinuedTable 是否需单步执行跨页续表检测
+// 入参: ctx 取消上下文, pageIdx 零基页索引, ep 当前页面提取结果, stepContinuedTable 是否需单步执行跨页续表检测
 // 返回: error 写出或取消错误
 func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtractedPage, stepContinuedTable bool) error {
 	if err := ctx.Err(); err != nil {
@@ -13617,10 +13392,12 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 			return
 		}
 		if em.hf.headerDist > 0 {
-			sec.HeaderDist = min(em.hf.headerDist, max(sec.MarginTop-8.0, 14.0))
+			sec.HeaderDist = math.Round(min(em.hf.headerDist, max(sec.MarginTop-8.0, 14.0))*2.0) / 2.0
+			sec.HasHeaderDist = true
 		}
 		if em.hf.footerDist > 0 {
-			sec.FooterDist = min(em.hf.footerDist, max(sec.MarginBottom-8.0, 14.0))
+			sec.FooterDist = math.Round(min(em.hf.footerDist, max(sec.MarginBottom-8.0, 14.0))*2.0) / 2.0
+			sec.HasFooterDist = true
 		}
 		sec.Header = makeHFBlock(em.hf.headerLines, cw)
 		sec.Footer = makeHFBlock(em.hf.footerLines, cw)
@@ -13821,41 +13598,9 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 		if cover {
 			return 0
 		}
-		if len(ln.items) > 0 && ln.items[0].semHeading >= 1 && ln.items[0].semHeading <= 6 {
-			return ln.items[0].semHeading
-		}
-		if len(em.outlineLevels) > 0 {
-			if lvl, ok := em.outlineLevels[ooxNormalizeHeadingKey(ln.text)]; ok {
-				return lvl
-			}
-		}
-		if ooxIsFigureOrTableCaption(ln.text) != "" || ooxIsCodeLine(ln.text) {
-			return 0
-		}
-		runes := []rune(ln.text)
-		if len(runes) == 0 || len(runes) > 60 {
-			return 0
-		}
-		last := runes[len(runes)-1]
-		if last == '，' || last == ',' || last == ';' || last == '；' || last == '。' {
-			return 0
-		}
-		if ln.fontSize >= bodySize*1.45 {
-			return 1
-		}
-		if ln.fontSize >= bodySize*1.22 {
-			return 2
-		}
-		if cLvl := ooxIsStandardClauseLine(ln.text); cLvl > 0 {
-			cat := lineMainCategory(ln)
-			if cat == "sans" || ln.boldRatio >= 0.5 || ln.fontSize >= bodySize*1.05 {
-				return cLvl
-			}
-		}
-		if ln.fontSize >= bodySize*1.08 && ln.boldRatio >= 0.7 {
-			return 3
-		}
-		return 0
+		return ooxDetectVisualLineHeading(ln, bodySize, em.outlineLevels, func(line *ooxVisualLine) bool {
+			return lineMainCategory(line) == "sans"
+		})
 	}
 	detectAlign := func(ln *ooxVisualLine, leftEdge, rightEdge float64) string {
 		if rightEdge <= leftEdge {
@@ -13912,14 +13657,17 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 	}
 	if newSection {
 		cw := max(pw-ml-mr, 120.0)
+		gridPitch := math.Round(max(bodySize*1.45, 15.6)*2.0) / 2.0
 		sec := ooxgo.WordSection{
 			PageWidth:    pw,
 			PageHeight:   ph,
 			Landscape:    pw > ph,
-			MarginTop:    mt,
-			MarginBottom: mb,
-			MarginLeft:   ml,
-			MarginRight:  mr,
+			MarginTop:    math.Round(mt*2.0) / 2.0,
+			MarginBottom: math.Round(mb*2.0) / 2.0,
+			MarginLeft:   math.Round(ml*2.0) / 2.0,
+			MarginRight:  math.Round(mr*2.0) / 2.0,
+			HasMargins:   true,
+			DocGrid:      &ooxgo.WordDocGrid{Type: "lines", LinePitch: gridPitch},
 		}
 		attachSecHF(&sec, cw, isCover)
 		if !isCover && hasPageRunHdr {
@@ -14168,11 +13916,11 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					}
 					if sp.fill != nil && sp.fill.Kind == ooxgo.ScenePaintSolid {
 						c := sp.fill.Color
-						colors[uint32(xpsClampByte(float64(c.R)))|uint32(xpsClampByte(float64(c.G)))<<8|uint32(xpsClampByte(float64(c.B)))<<16] = true
+						colors[uint32(clampUnitByte(float64(c.R)))|uint32(clampUnitByte(float64(c.G)))<<8|uint32(clampUnitByte(float64(c.B)))<<16] = true
 					}
 					if sp.stroke != nil && sp.stroke.Paint.Kind == ooxgo.ScenePaintSolid {
 						c := sp.stroke.Paint.Color
-						colors[uint32(xpsClampByte(float64(c.R)))|uint32(xpsClampByte(float64(c.G)))<<8|uint32(xpsClampByte(float64(c.B)))<<16] = true
+						colors[uint32(clampUnitByte(float64(c.R)))|uint32(clampUnitByte(float64(c.G)))<<8|uint32(clampUnitByte(float64(c.B)))<<16] = true
 					}
 					if idxPos == 0 {
 						ub = sp.bounds
@@ -14617,7 +14365,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				}
 				if len(activePitches) > 0 {
 					sort.Float64s(activePitches)
-					medPitch := activePitches[len(activePitches)/2]
+					medPitch := math.Round(activePitches[len(activePitches)/2]*2.0) / 2.0
 					if medPitch >= max(bodySize*0.95, 8.0) && medPitch <= max(bodySize*2.6, 36.0) {
 						activePara.LineSpacing = medPitch
 						activePara.LineRule = "atLeast"
@@ -15241,14 +14989,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						gap := ln.bounds.Min.Y - lastBlockBottom
 						if gap > 2.0 {
 							if isCover {
-								return min(gap, 220.0)
+								return math.Round(min(gap, 220.0)*2.0) / 2.0
 							}
-							return min(gap*0.75, 48.0)
+							return math.Round(min(gap*0.75, 48.0)*2.0) / 2.0
 						}
 						return 0
 					}
 					if isCover && ln.bounds.Min.Y > mTop+12.0 {
-						return min(ln.bounds.Min.Y-mTop, 180.0)
+						return math.Round(min(ln.bounds.Min.Y-mTop, 180.0)*2.0) / 2.0
 					}
 					return 0
 				}
@@ -17298,8 +17046,8 @@ func (em *ooxDocxEmitter) ResolvePendingTOCs() {
 	em.pendingTOCs = nil
 }
 
-// setContext 更新OOXML输入包装器的当前取消Context
-// 入参: ctx 新取消Context
+// setContext 更新OOXML输入包装器的当前取消上下文
+// 入参: ctx 新取消上下文
 func (r *ooxImportInput) setContext(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -17309,7 +17057,7 @@ func (r *ooxImportInput) setContext(ctx context.Context) {
 	r.mu.Unlock()
 }
 
-// ReadAt 使用当前活动Context从底层Input随机读取指定偏移字节
+// ReadAt 使用当前活动上下文从底层Input随机读取指定偏移字节
 // 入参: p 目标缓冲区, off 字节偏移
 // 返回: int 实际读取字节数, error 读取或取消错误
 func (r *ooxImportInput) ReadAt(p []byte, off int64) (int, error) {
@@ -17617,7 +17365,7 @@ func (t *ooxSVGTarget) DrawImage(surface *gfxgo.Surface, dst gfxgo.Rect, matrix 
 		ResourceID: resID,
 		Clips:      clipNode,
 	}
-	if alpha := xpsClampByte(effOp); alpha < 255 {
+	if alpha := clampUnitByte(effOp); alpha < 255 {
 		a := alpha
 		imgObj.Alpha = &a
 	}
@@ -17853,7 +17601,7 @@ func (c *ooxSharedImportCache) trackDirectImage(key [32]byte, call *ooxSharedIma
 }
 
 // prepareDirectImage 单飞校验无特效非SVG图像，支持PNG与JPEG零损直嵌，其余格式解码并紧凑编码为PNG或JBIG2且不驻留未压缩像素
-// 入参: ctx 取消Context, data 原始图像字节, sum 原始字节SHA-256摘要
+// 入参: ctx 取消上下文, data 原始图像字节, sum 原始字节SHA-256摘要
 // 返回: bool 是否零损直嵌, []byte 输出字节, string 输出格式（直嵌时为空）, [32]byte 输出摘要, int 像素宽, int 像素高, error 解码或取消错误
 func (c *ooxSharedImportCache) prepareDirectImage(ctx context.Context, data []byte, sum [32]byte) (bool, []byte, string, [32]byte, int, int, error) {
 	if ctx == nil {
@@ -18008,7 +17756,7 @@ func (s *ooxImportSession) SetEncryption(options *EncryptionOptions) error {
 }
 
 // ConvertPage 按需将单个Office页面场景无损转换为原生可编辑OFD图元与链接注解
-// 入参: ctx 取消Context, index 零基页索引
+// 入参: ctx 取消上下文, index 零基页索引
 // 返回: error 转换或取消错误
 func (s *ooxImportSession) ConvertPage(ctx context.Context, index int) (err error) {
 	if s.ooxReader == nil || s.ooxRenderer == nil {
@@ -18077,7 +17825,7 @@ func (s *ooxImportSession) ConvertPage(ctx context.Context, index int) (err erro
 }
 
 // Reader 准备指定页面并返回独立可读的OFD增量快照，index小于0时仅返回文档骨架
-// 入参: ctx 取消Context, index 零基页索引或负值
+// 入参: ctx 取消上下文, index 零基页索引或负值
 // 返回: *Reader 增量阅读器快照, error 转换或构造错误
 func (s *ooxImportSession) Reader(ctx context.Context, index int) (*Reader, error) {
 	if s.ooxReader == nil {
@@ -18115,7 +17863,7 @@ func (s *ooxImportSession) Reader(ctx context.Context, index int) (*Reader, erro
 }
 
 // SyncReader 按需转换指定页面并将新增资源与内容原地同步至目标阅读器
-// 入参: ctx 取消Context, target 目标阅读器, index 零基页索引或负值
+// 入参: ctx 取消上下文, target 目标阅读器, index 零基页索引或负值
 // 返回: error 转换或同步错误
 func (s *ooxImportSession) SyncReader(ctx context.Context, target *Reader, index int) error {
 	if s.ooxReader == nil {
@@ -18152,7 +17900,7 @@ func (s *ooxImportSession) SyncReader(ctx context.Context, target *Reader, index
 }
 
 // SyncReaderPages 批量按需转换指定页面并单次原子同步至目标阅读器
-// 入参: ctx 取消Context, target 目标阅读器, pages 目标零基页索引列表
+// 入参: ctx 取消上下文, target 目标阅读器, pages 目标零基页索引列表
 // 返回: error 转换或同步错误
 func (s *ooxImportSession) SyncReaderPages(ctx context.Context, target *Reader, pages []int) error {
 	if s.ooxReader == nil {
@@ -18217,7 +17965,7 @@ func (s *ooxImportSession) PageSynced(target *Reader, index int) bool {
 }
 
 // PageText 直接基于ooxgo.Renderer.PageText提取可搜索可复制的OFD毫米坐标文本层
-// 入参: ctx 取消Context, index 零基页索引, _ 忽略渲染器
+// 入参: ctx 取消上下文, index 零基页索引, _ 忽略渲染器
 // 返回: *PageText 页面文本层, error 提取错误
 func (s *ooxImportSession) PageText(ctx context.Context, index int, _ *Renderer) (*PageText, error) {
 	if s.ooxRenderer == nil {
@@ -18233,24 +17981,6 @@ func (s *ooxImportSession) PageText(ctx context.Context, index int, _ *Renderer)
 		return nil, err
 	}
 	s.inputReader.setContext(ctx)
-	if index < len(s.sourceEntries) && s.sourceEntries[index].isNotes && s.notesPres != nil {
-		ent := s.sourceEntries[index]
-		if ent.slideIdx >= 0 && ent.slideIdx < len(s.notesPres.Slides) && s.notesPres.Slides[ent.slideIdx] != nil {
-			notesText := strings.TrimSpace(ooxSlideNotesPlainText(s.notesPres.Slides[ent.slideIdx]))
-			out := &PageText{}
-			if notesText != "" {
-				runes := []rune(notesText)
-				box := Box{X: 15, Y: 120, W: 160, H: 10}
-				boxes := make([]Box, len(runes))
-				step := box.W / float64(len(runes))
-				for k := range runes {
-					boxes[k] = Box{X: box.X + float64(k)*step, Y: box.Y, W: step, H: box.H}
-				}
-				out.Runs = []TextRun{{ID: "1", Text: notesText, Boxes: boxes, Spans: []TextSpan{{Start: 0, End: len(runes), Matrix: [6]float64{box.W, 0, 0, box.H, box.X, box.Y}}}}}
-			}
-			return out, nil
-		}
-	}
 	pt, err := s.ooxRenderer.PageText(ctx, s.sourcePages[index])
 	if err != nil {
 		return nil, err
@@ -18291,7 +18021,7 @@ func (s *ooxImportSession) PageText(ctx context.Context, index int, _ *Renderer)
 }
 
 // Reset 放弃已转换内容并重建OOXML导入会话，保留原文档标识与输出加密策略
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 重建错误
 func (s *ooxImportSession) Reset(ctx context.Context) error {
 	if s.ooxReader == nil {
@@ -18315,7 +18045,7 @@ func (s *ooxImportSession) Reset(ctx context.Context) error {
 }
 
 // Finish 转换全部剩余页面并交付独立可编辑的*Editor与导入报告
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *Editor 独立编辑文档, ImportReport 导入报告, error 转换错误
 func (s *ooxImportSession) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 	if s.ooxReader == nil {
@@ -18381,8 +18111,6 @@ func (s *ooxImportSession) Close() error {
 		}
 		s.ooxReader = nil
 	}
-	s.notesPres = nil
-	s.notesOpts = nil
 	s.metaFontOpts = nil
 	s.editor = nil
 	s.input = nil
@@ -18462,7 +18190,7 @@ func (s *ooxImportSession) editorPageIndex(localPage int) int {
 }
 
 // importOutlines 将ooxgo文档大纲目录树同步写入OFD多级书签
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 读取或写入错误
 func (s *ooxImportSession) importOutlines(ctx context.Context) error {
 	items, err := s.ooxReader.Outlines(ctx)
@@ -18540,7 +18268,7 @@ func (s *ooxImportSession) importOutlines(ctx context.Context) error {
 }
 
 // importAnnotationsAndBookmarks 将DOCX/XLSX/PPTX原生批注与书签同步导入为标准OFD注释与书签
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 取消或严格模式下的写入错误
 func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) error {
 	if s == nil || s.ooxReader == nil || s.editor == nil || len(s.pageIDs) == 0 {
@@ -18733,7 +18461,7 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 		if len(wdoc.Comments) > 0 {
 			totalDocPages := s.totalPages
 			if totalDocPages <= 0 {
-				totalDocPages = len(s.sourceEntries)
+				totalDocPages = len(s.sourcePages)
 			}
 			totalDocPages = max(totalDocPages, 1)
 			type paraAnchor struct {
@@ -18920,18 +18648,31 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 					threads = append(threads, &docxCommentThread{root: cm})
 				}
 			}
-			sceneCache := make(map[int]*ooxgo.PageScene)
-			loadScene := func(globalPage int) *ooxgo.PageScene {
-				if sc, ok := sceneCache[globalPage]; ok {
-					return sc
-				}
-				sc, scErr := s.ooxRenderer.PageScene(ctx, globalPage)
-				if scErr != nil {
-					sceneCache[globalPage] = nil
+			findAnchorBoxInScene := func(globalPage int, needle string) (Box, bool) {
+				var found Box
+				okFound := false
+				_ = s.ooxRenderer.ViewPageScene(ctx, globalPage, func(sc *ooxgo.PageScene) error {
+					if sc == nil {
+						return nil
+					}
+					for _, el := range sc.Elements {
+						if el.Kind != ooxgo.SceneElementText || el.Text == nil {
+							continue
+						}
+						if strings.Contains(strings.ToLower(el.Text.Text), needle) {
+							found = Box{
+								X: el.Text.X * ooxMMPerPt,
+								Y: el.Text.Y * ooxMMPerPt,
+								W: max(el.Text.Width*ooxMMPerPt, 8.0),
+								H: max(el.Text.Height*ooxMMPerPt, 6.0),
+							}
+							okFound = true
+							break
+						}
+					}
 					return nil
-				}
-				sceneCache[globalPage] = sc
-				return sc
+				})
+				return found, okFound
 			}
 			commentTimeKey := func(cm *ooxgo.WordComment) string {
 				if t := ooxNormalizeISODateTime(cm.DateUTC); t != "" {
@@ -19033,26 +18774,13 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 						}
 					}
 					if !hasExactBox {
-						if sc := loadScene(estGlobalPage); sc != nil {
-							needle := strings.ToLower(anchorTxt)
-							if runes := []rune(needle); len(runes) > 24 {
-								needle = string(runes[:24])
-							}
-							for _, el := range sc.Elements {
-								if el.Kind != ooxgo.SceneElementText || el.Text == nil {
-									continue
-								}
-								if strings.Contains(strings.ToLower(el.Text.Text), needle) {
-									exactBox = Box{
-										X: el.Text.X * ooxMMPerPt,
-										Y: el.Text.Y * ooxMMPerPt,
-										W: max(el.Text.Width*ooxMMPerPt, 8.0),
-										H: max(el.Text.Height*ooxMMPerPt, 6.0),
-									}
-									hasExactBox = true
-									break
-								}
-							}
+						needle := strings.ToLower(anchorTxt)
+						if runes := []rune(needle); len(runes) > 24 {
+							needle = string(runes[:24])
+						}
+						if box, ok := findAnchorBoxInScene(estGlobalPage, needle); ok {
+							exactBox = box
+							hasExactBox = true
 						}
 					}
 				}
@@ -19107,80 +18835,122 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 		}
 		totalDocPages := s.totalPages
 		if totalDocPages <= 0 {
-			totalDocPages = len(s.sourceEntries)
+			totalDocPages = len(s.sourcePages)
 		}
 		totalDocPages = max(totalDocPages, 1)
-		outlines, _ := s.ooxReader.Outlines(ctx)
-		filterSet := make(map[string]bool, len(s.options.OOXImport.SheetFilter))
-		for _, n := range s.options.OOXImport.SheetFilter {
-			filterSet[strings.ToLower(strings.TrimSpace(n))] = true
-		}
 		type xlsxSheetPageRange struct {
 			sheet     *ooxgo.Sheet
 			startPage int
 			endPage   int
 		}
-		var visSheets []*ooxgo.Sheet
-		for _, sh := range wb.Sheets {
-			if sh == nil || sh.Hidden || sh.VeryHidden {
-				continue
-			}
-			if len(filterSet) > 0 && !filterSet[strings.ToLower(strings.TrimSpace(sh.Name))] {
-				continue
-			}
-			visSheets = append(visSheets, sh)
+		ranges := make([]xlsxSheetPageRange, 0, len(wb.Sheets))
+		rangeBySheet := make(map[string]xlsxSheetPageRange, len(wb.Sheets))
+		sheetRanges, srErr := s.ooxReader.SheetPageRanges(ctx)
+		if srErr != nil && xpsContextError(ctx, srErr) {
+			return srErr
 		}
-		ranges := make([]xlsxSheetPageRange, 0, len(visSheets))
-		rangeBySheet := make(map[string]xlsxSheetPageRange, len(visSheets))
-		outlineUsed := make([]bool, len(outlines))
-		for idx, sh := range visSheets {
-			oi := -1
-			if idx < len(outlines) && !outlineUsed[idx] && strings.EqualFold(strings.TrimSpace(outlines[idx].Title), strings.TrimSpace(sh.Name)) {
-				oi = idx
-			} else {
-				for cand := range outlines {
-					if !outlineUsed[cand] && strings.EqualFold(strings.TrimSpace(outlines[cand].Title), strings.TrimSpace(sh.Name)) {
-						oi = cand
-						break
+		if srErr == nil && len(sheetRanges) > 0 {
+			for _, rg := range sheetRanges {
+				if rg.StartPage < 0 || rg.PageCount <= 0 {
+					continue
+				}
+				var sh *ooxgo.Sheet
+				if rg.SheetIndex >= 0 && rg.SheetIndex < len(wb.Sheets) {
+					sh = wb.Sheets[rg.SheetIndex]
+				}
+				if sh == nil {
+					for _, cand := range wb.Sheets {
+						if cand != nil && ooxgo.MatchSheetName(cand.Name, rg.SheetName) {
+							sh = cand
+							break
+						}
 					}
 				}
+				if sh == nil {
+					continue
+				}
+				startP := rg.StartPage
+				if startP >= totalDocPages {
+					continue
+				}
+				endP := min(startP+rg.PageCount, totalDocPages)
+				if endP <= startP {
+					endP = min(startP+1, totalDocPages)
+				}
+				item := xlsxSheetPageRange{sheet: sh, startPage: startP, endPage: endP}
+				ranges = append(ranges, item)
+				rangeBySheet[strings.ToLower(strings.TrimSpace(sh.Name))] = item
 			}
-			startP := -1
-			endP := -1
-			if oi >= 0 {
-				outlineUsed[oi] = true
-				startP = outlines[oi].Page
-				endP = totalDocPages
-				for next := oi + 1; next < len(outlines); next++ {
-					if outlines[next].Page > startP {
-						endP = outlines[next].Page
-						break
+		} else {
+			outlines, _ := s.ooxReader.Outlines(ctx)
+			var visSheets []*ooxgo.Sheet
+			for _, sh := range wb.Sheets {
+				if sh == nil || sh.Hidden || sh.VeryHidden {
+					continue
+				}
+				if len(s.options.OOXImport.SheetFilter) > 0 {
+					matchedFilter := false
+					for _, want := range s.options.OOXImport.SheetFilter {
+						if ooxgo.MatchSheetName(sh.Name, want) {
+							matchedFilter = true
+							break
+						}
+					}
+					if !matchedFilter {
+						continue
 					}
 				}
-			} else if len(outlines) == 0 {
-				startP = min(idx, totalDocPages-1)
-				endP = min(startP+1, totalDocPages)
+				visSheets = append(visSheets, sh)
 			}
-			if startP < 0 || startP >= totalDocPages {
-				continue
+			outlineUsed := make([]bool, len(outlines))
+			for idx, sh := range visSheets {
+				oi := -1
+				if idx < len(outlines) && !outlineUsed[idx] && ooxgo.MatchSheetName(sh.Name, outlines[idx].Title) {
+					oi = idx
+				} else {
+					for cand := range outlines {
+						if !outlineUsed[cand] && ooxgo.MatchSheetName(sh.Name, outlines[cand].Title) {
+							oi = cand
+							break
+						}
+					}
+				}
+				startP := -1
+				endP := -1
+				if oi >= 0 {
+					outlineUsed[oi] = true
+					startP = outlines[oi].Page
+					endP = totalDocPages
+					for next := oi + 1; next < len(outlines); next++ {
+						if outlines[next].Page > startP {
+							endP = outlines[next].Page
+							break
+						}
+					}
+				} else if len(outlines) == 0 {
+					startP = min(idx, totalDocPages-1)
+					endP = min(startP+1, totalDocPages)
+				}
+				if startP < 0 || startP >= totalDocPages {
+					continue
+				}
+				if endP <= startP {
+					endP = min(startP+1, totalDocPages)
+				}
+				rg := xlsxSheetPageRange{sheet: sh, startPage: startP, endPage: endP}
+				ranges = append(ranges, rg)
+				rangeBySheet[strings.ToLower(strings.TrimSpace(sh.Name))] = rg
 			}
-			if endP <= startP {
-				endP = min(startP+1, totalDocPages)
-			}
-			rg := xlsxSheetPageRange{sheet: sh, startPage: startP, endPage: endP}
-			ranges = append(ranges, rg)
-			rangeBySheet[strings.ToLower(strings.TrimSpace(sh.Name))] = rg
 		}
 		type xlsxCellSceneHit struct {
 			globalPage int
 			boundsPt   gfxgo.Rect
 		}
 		type xlsxSheetSceneIndex struct {
-			loaded     bool
-			byCell     map[[2]int]xlsxCellSceneHit
-			pageScenes map[int]*ooxgo.PageScene
-			maxRow     int
-			maxCol     int
+			loaded bool
+			byCell map[[2]int]xlsxCellSceneHit
+			maxRow int
+			maxCol int
 		}
 		sheetSceneIdx := make(map[string]*xlsxSheetSceneIndex, len(ranges))
 		cellPlainText := func(sh *ooxgo.Sheet, r, c int) string {
@@ -19215,8 +18985,7 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 				return idx
 			}
 			idx := &xlsxSheetSceneIndex{
-				byCell:     make(map[[2]int]xlsxCellSceneHit),
-				pageScenes: make(map[int]*ooxgo.PageScene),
+				byCell: make(map[[2]int]xlsxCellSceneHit),
 			}
 			sheetSceneIdx[key] = idx
 			sh := rg.sheet
@@ -19267,59 +19036,60 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 				if err := ctx.Err(); err != nil {
 					return idx
 				}
-				sc, scErr := s.ooxRenderer.PageScene(ctx, gp)
-				if scErr != nil || sc == nil {
-					continue
-				}
-				idx.pageScenes[gp] = sc
-				for _, tbl := range sc.Tables {
-					if err := ctx.Err(); err != nil {
-						return idx
+				_ = s.ooxRenderer.ViewPageScene(ctx, gp, func(sc *ooxgo.PageScene) error {
+					if sc == nil {
+						return nil
 					}
-					if len(tbl.Cells) == 0 {
-						continue
-					}
-					rowOff, colOff := 0, 0
-					bestMatch := 0
-					type offsetVote struct {
-						dr, dc int
-					}
-					votes := make(map[offsetVote]int)
-					for ci, cell := range tbl.Cells {
-						if ci&255 == 0 {
-							if err := ctx.Err(); err != nil {
-								return idx
+					for _, tbl := range sc.Tables {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						if len(tbl.Cells) == 0 {
+							continue
+						}
+						rowOff, colOff := 0, 0
+						bestMatch := 0
+						type offsetVote struct {
+							dr, dc int
+						}
+						votes := make(map[offsetVote]int)
+						for ci, cell := range tbl.Cells {
+							if ci&255 == 0 {
+								if err := ctx.Err(); err != nil {
+									return err
+								}
+							}
+							ct := strings.TrimSpace(cell.Text)
+							if ct == "" {
+								continue
+							}
+							if cellPlainText(sh, cell.Row, cell.Col) == ct {
+								votes[offsetVote{0, 0}] += 3
+							}
+							for _, pos := range textToPos[ct] {
+								votes[offsetVote{pos.r - cell.Row, pos.c - cell.Col}]++
 							}
 						}
-						ct := strings.TrimSpace(cell.Text)
-						if ct == "" {
-							continue
+						for ov, cnt := range votes {
+							if cnt > bestMatch || (cnt == bestMatch && ov.dr == 0 && ov.dc == 0) {
+								bestMatch = cnt
+								rowOff, colOff = ov.dr, ov.dc
+							}
 						}
-						if cellPlainText(sh, cell.Row, cell.Col) == ct {
-							votes[offsetVote{0, 0}] += 3
-						}
-						for _, pos := range textToPos[ct] {
-							votes[offsetVote{pos.r - cell.Row, pos.c - cell.Col}]++
-						}
-					}
-					for ov, cnt := range votes {
-						if cnt > bestMatch || (cnt == bestMatch && ov.dr == 0 && ov.dc == 0) {
-							bestMatch = cnt
-							rowOff, colOff = ov.dr, ov.dc
-						}
-					}
-					for _, cell := range tbl.Cells {
-						absR := cell.Row + rowOff
-						absC := cell.Col + colOff
-						if absR < 0 || absC < 0 || cell.Bounds.Empty() {
-							continue
-						}
-						k := [2]int{absR, absC}
-						if _, exists := idx.byCell[k]; !exists {
-							idx.byCell[k] = xlsxCellSceneHit{globalPage: gp, boundsPt: cell.Bounds}
+						for _, cell := range tbl.Cells {
+							absR := cell.Row + rowOff
+							absC := cell.Col + colOff
+							if absR < 0 || absC < 0 || cell.Bounds.Empty() {
+								continue
+							}
+							k := [2]int{absR, absC}
+							if _, exists := idx.byCell[k]; !exists {
+								idx.byCell[k] = xlsxCellSceneHit{globalPage: gp, boundsPt: cell.Bounds}
+							}
 						}
 					}
-				}
+					return nil
+				})
 			}
 			idx.loaded = true
 			return idx
@@ -19633,51 +19403,63 @@ func (s *ooxImportSession) importAnnotationsAndBookmarks(ctx context.Context) er
 			}
 		}
 	case FormatPPTX:
-		pres := s.notesPres
-		if pres == nil {
-			parts, pErr := s.ooxReader.ListParts()
-			if pErr != nil {
-				return nil
-			}
-			hasComments := false
-			for _, pt := range parts {
-				low := strings.ToLower(pt)
-				if strings.Contains(low, "comment") {
-					hasComments = true
-					break
-				}
-			}
-			if !hasComments {
-				return nil
-			}
-			var err error
-			pres, err = s.ooxReader.PresentationContext(ctx)
-			if err != nil {
-				if xpsContextError(ctx, err) {
-					return err
-				}
-				return nil
+		parts, pErr := s.ooxReader.ListParts()
+		if pErr != nil {
+			return nil
+		}
+		hasComments := false
+		for _, pt := range parts {
+			low := strings.ToLower(pt)
+			if strings.Contains(low, "comment") {
+				hasComments = true
+				break
 			}
 		}
-		visToSlide := make([]int, 0, len(pres.Slides))
-		for slIdx, sl := range pres.Slides {
-			if s.options.SkipHiddenSlides && sl != nil && sl.Hidden {
-				continue
-			}
-			visToSlide = append(visToSlide, slIdx)
+		if !hasComments {
+			return nil
 		}
-		for localIdx, ent := range s.sourceEntries {
-			if ent.isNotes {
+		pres, err := s.ooxReader.PresentationContext(ctx)
+		if err != nil {
+			if xpsContextError(ctx, err) {
+				return err
+			}
+			return nil
+		}
+		slideToLogic := make(map[int]int, len(pres.Slides))
+		pageInfos, piErr := s.ooxReader.PagesInfo(ctx)
+		if piErr != nil && xpsContextError(ctx, piErr) {
+			return piErr
+		}
+		if piErr == nil && len(pageInfos) > 0 {
+			for _, info := range pageInfos {
+				if !info.IsNotes && info.SlideIndex >= 0 {
+					if _, exists := slideToLogic[info.SlideIndex]; !exists {
+						slideToLogic[info.SlideIndex] = info.PageIndex
+					}
+				}
+			}
+		} else {
+			logicPage := 0
+			for si, sl := range pres.Slides {
+				if s.options.SkipHiddenSlides && sl != nil && sl.Hidden {
+					continue
+				}
+				slideToLogic[si] = logicPage
+				logicPage++
+				if s.options.OOXImport.IncludeNotesSlides && sl != nil && sl.HasNotes() {
+					logicPage++
+				}
+			}
+		}
+		for si, sl := range pres.Slides {
+			curLogic, ok := slideToLogic[si]
+			if !ok || sl == nil {
 				continue
 			}
-			slIdx := ent.slideIdx
-			if ent.srcIndex >= 0 && ent.srcIndex < len(visToSlide) {
-				slIdx = visToSlide[ent.srcIndex]
-			}
-			if slIdx < 0 || slIdx >= len(pres.Slides) || pres.Slides[slIdx] == nil {
+			localIdx, ok := s.globalToLocal[curLogic]
+			if !ok {
 				continue
 			}
-			sl := pres.Slides[slIdx]
 			for ci, cm := range sl.Comments {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -19788,7 +19570,7 @@ func (s *ooxImportSession) importEmbeddedObjects(ctx context.Context) error {
 }
 
 // convertPages 批量转换多个零基页面索引
-// 入参: ctx 取消Context, pages 目标零基页索引列表
+// 入参: ctx 取消上下文, pages 目标零基页索引列表
 // 返回: error 转换或取消错误
 func (s *ooxImportSession) convertPages(ctx context.Context, pages []int) error {
 	if s.ooxReader == nil {
@@ -19813,8 +19595,6 @@ func (s *ooxImportSession) forkWorkerSession(forked *ooxgo.Renderer) *ooxImportS
 	return &ooxImportSession{
 		ooxReader:       s.ooxReader,
 		ooxRenderer:     forked,
-		notesPres:       s.notesPres,
-		notesOpts:       s.notesOpts,
 		metaFontOpts:    s.metaFontOpts,
 		editor:          s.editor,
 		renderer:        s.renderer,
@@ -19822,7 +19602,6 @@ func (s *ooxImportSession) forkWorkerSession(forked *ooxgo.Renderer) *ooxImportS
 		options:         s.options,
 		format:          s.format,
 		sourcePages:     s.sourcePages,
-		sourceEntries:   s.sourceEntries,
 		globalToLocal:   s.globalToLocal,
 		selectedOnly:    s.selectedOnly,
 		pageIDs:         s.pageIDs,
@@ -19844,7 +19623,7 @@ func (s *ooxImportSession) forkWorkerSession(forked *ooxgo.Renderer) *ooxImportS
 }
 
 // convertPagesBatch 在多核环境使用ooxgo.Renderer.Fork有界滑窗并行生成页面场景并按源序确定性提交资源与图元
-// 入参: ctx 取消Context, pages 待转换零基页索引列表
+// 入参: ctx 取消上下文, pages 待转换零基页索引列表
 // 返回: error 转换或取消错误
 func (s *ooxImportSession) convertPagesBatch(ctx context.Context, pages []int) error {
 	if len(pages) == 0 {
@@ -20042,76 +19821,83 @@ func (s *ooxImportSession) convertPagesBatch(ctx context.Context, pages []int) e
 	return retErr
 }
 
-// buildScenePageTask 生成单页OFD图元、背景路径、外链与表格元数据，供串行与多核并行路径共用
-// 入参: ctx 取消Context, localPage 零基局部页码
+// buildScenePageTask 零拷贝消费ooxgo.Renderer.ViewPageScene生成单页OFD图元、背景路径、外链与预构建表格元数据
+// 入参: ctx 取消上下文, localPage 零基局部页码
 // 返回: ooxPageTask 单页转换产物
 func (s *ooxImportSession) buildScenePageTask(ctx context.Context, localPage int) ooxPageTask {
 	task := ooxPageTask{localPage: localPage, stage: s.stage}
-	var scene *ooxgo.PageScene
-	var err error
-	if localPage >= 0 && localPage < len(s.sourceEntries) && s.sourceEntries[localPage].isNotes && s.notesPres != nil {
-		scene, err = s.notesPres.NotesPageScene(ctx, s.sourceEntries[localPage].slideIdx, s.notesOpts...)
-	} else {
-		srcIdx := s.sourcePages[localPage]
-		scene, err = s.ooxRenderer.PageScene(ctx, srcIdx)
-	}
-	if err != nil {
-		task.err = err
-		return task
-	}
-	if scene == nil {
-		return task
-	}
-	task.sceneWidth = scene.Width
-	task.sceneHeight = scene.Height
-	task.tables = scene.Tables
-	task.elements = scene.Elements
-	objects := make([]GraphicObject, 0, len(scene.Elements)+4)
-	var objTableIdx []int
-	var pendingLinks []ooxPendingLink
-	if scene.Background.A > 0 && !(scene.Background.R > 0.999 && scene.Background.G > 0.999 && scene.Background.B > 0.999 && scene.Background.A > 0.999) {
-		if fc := ooxColorToFill(scene.Background, 1.0); fc != nil && scene.Width > 0 && scene.Height > 0 {
-			wMM := scene.Width * ooxMMPerPt
-			hMM := scene.Height * ooxMMPerPt
-			fillTrue := true
-			strokeFalse := false
-			objects = append(objects, GraphicObject{
-				Type: "PathObject",
-				PathObject: &PathObject{
-					Boundary:        formatCompactBox(Box{W: wMM, H: hMM}),
-					Fill:            &fillTrue,
-					Stroke:          &strokeFalse,
-					FillColor:       fc,
-					AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdCompactNumber(wMM), ofdCompactNumber(wMM), ofdCompactNumber(hMM), ofdCompactNumber(hMM)),
-				},
+	srcIdx := s.sourcePages[localPage]
+	err := s.ooxRenderer.ViewPageScene(ctx, srcIdx, func(scene *ooxgo.PageScene) error {
+		if scene == nil {
+			return nil
+		}
+		task.sceneWidth = scene.Width
+		task.sceneHeight = scene.Height
+		objects := make([]GraphicObject, 0, len(scene.Elements)+4)
+		var objTableIdx []int
+		var pendingLinks []ooxPendingLink
+		if scene.Background.A > 0 && !(scene.Background.R > 0.999 && scene.Background.G > 0.999 && scene.Background.B > 0.999 && scene.Background.A > 0.999) {
+			if fc := ooxColorToFill(scene.Background, 1.0); fc != nil && scene.Width > 0 && scene.Height > 0 {
+				wMM := scene.Width * ooxMMPerPt
+				hMM := scene.Height * ooxMMPerPt
+				fillTrue := true
+				strokeFalse := false
+				objects = append(objects, GraphicObject{
+					Type: "PathObject",
+					PathObject: &PathObject{
+						Boundary:        formatCompactBox(Box{W: wMM, H: hMM}),
+						Fill:            &fillTrue,
+						Stroke:          &strokeFalse,
+						FillColor:       fc,
+						AbbreviatedData: fmt.Sprintf("M 0 0 L %s 0 L %s %s L 0 %s C", ofdCompactNumber(wMM), ofdCompactNumber(wMM), ofdCompactNumber(hMM), ofdCompactNumber(hMM)),
+					},
+				})
+				objTableIdx = append(objTableIdx, -1)
+				s.report.PathObjects++
+			}
+		}
+		elObjs, elTableIdx, elLinks, emitErr := s.emitSceneElements(ctx, scene.Elements, ooxGroupFrame{matrix: gfxgo.Identity(), opacity: 1.0}, nil, scene.Tables)
+		if emitErr != nil {
+			return emitErr
+		}
+		objects = append(objects, elObjs...)
+		objTableIdx = append(objTableIdx, elTableIdx...)
+		pendingLinks = append(pendingLinks, elLinks...)
+		for _, lk := range scene.Links {
+			if lk.Bounds.Empty() {
+				continue
+			}
+			box := ooxRectToBox(gfxgo.Rect{
+				Min: gfxgo.Pt(lk.Bounds.Min.X*ooxMMPerPt, lk.Bounds.Min.Y*ooxMMPerPt),
+				Max: gfxgo.Pt(lk.Bounds.Max.X*ooxMMPerPt, lk.Bounds.Max.Y*ooxMMPerPt),
 			})
-			objTableIdx = append(objTableIdx, -1)
-			s.report.PathObjects++
+			if pl, okLink := s.resolvePendingLink(box, lk.URI, lk.TargetPage, lk.TargetY); okLink {
+				pendingLinks = append(pendingLinks, pl)
+			}
 		}
-	}
-	elObjs, elTableIdx, elLinks, err := s.emitSceneElements(ctx, scene.Elements, ooxGroupFrame{matrix: gfxgo.Identity(), opacity: 1.0}, nil, scene.Tables)
+		if len(scene.Tables) > 0 && len(objects) > 0 {
+			pageData := ooxPrepareSceneTablePageData(scene.Tables, scene.Elements)
+			stagedTables := make([]ooxStagedTable, len(scene.Tables))
+			for ti, st := range scene.Tables {
+				tbl, frame, ok := ooxBuildTableFromPreparedScene(st, pageData)
+				stagedTables[ti] = ooxStagedTable{
+					id:    st.ID,
+					table: tbl,
+					frame: frame,
+					valid: ok,
+				}
+			}
+			task.stagedTables = stagedTables
+		}
+		task.objects = objects
+		task.objTableIdx = objTableIdx
+		task.pendingLinks = pendingLinks
+		return nil
+	})
 	if err != nil {
 		task.err = err
 		return task
 	}
-	objects = append(objects, elObjs...)
-	objTableIdx = append(objTableIdx, elTableIdx...)
-	pendingLinks = append(pendingLinks, elLinks...)
-	for _, lk := range scene.Links {
-		if lk.Bounds.Empty() {
-			continue
-		}
-		box := ooxRectToBox(gfxgo.Rect{
-			Min: gfxgo.Pt(lk.Bounds.Min.X*ooxMMPerPt, lk.Bounds.Min.Y*ooxMMPerPt),
-			Max: gfxgo.Pt(lk.Bounds.Max.X*ooxMMPerPt, lk.Bounds.Max.Y*ooxMMPerPt),
-		})
-		if pl, okLink := s.resolvePendingLink(box, lk.URI, lk.TargetPage, lk.TargetY); okLink {
-			pendingLinks = append(pendingLinks, pl)
-		}
-	}
-	task.objects = objects
-	task.objTableIdx = objTableIdx
-	task.pendingLinks = pendingLinks
 	if s.stage != nil {
 		task.report = s.report
 	}
@@ -20119,7 +19905,7 @@ func (s *ooxImportSession) buildScenePageTask(ctx context.Context, localPage int
 }
 
 // commitPageTask 将单页转换产物中的暂存资源提交至主编辑器并重映射图元、写入页面内容、外链与表格标引
-// 入参: ctx 取消Context, targetIdx 编辑器目标页下标, task 单页转换产物
+// 入参: ctx 取消上下文, targetIdx 编辑器目标页下标, task 单页转换产物
 // 返回: error 资源注册或提交错误
 func (s *ooxImportSession) commitPageTask(ctx context.Context, targetIdx int, task ooxPageTask) error {
 	if task.stage != nil {
@@ -20229,8 +20015,8 @@ func (s *ooxImportSession) commitPageTask(ctx context.Context, targetIdx int, ta
 			return err
 		}
 	}
-	if len(task.tables) > 0 && len(task.objects) > 0 {
-		if err := s.commitPageTables(ctx, targetIdx, task.tables, task.elements, prevCount, task.objTableIdx); err != nil {
+	if len(task.stagedTables) > 0 && len(task.objects) > 0 {
+		if err := s.commitPageTables(ctx, targetIdx, task.stagedTables, prevCount, task.objTableIdx); err != nil {
 			return err
 		}
 	}
@@ -20238,7 +20024,7 @@ func (s *ooxImportSession) commitPageTask(ctx context.Context, targetIdx int, ta
 }
 
 // commitConvertedPage 按与ConvertPage一致的事务回滚与进度语义提交并行生成的单页产物
-// 入参: ctx 取消Context, task 单页转换产物
+// 入参: ctx 取消上下文, task 单页转换产物
 // 返回: error 提交或取消错误
 func (s *ooxImportSession) commitConvertedPage(ctx context.Context, task ooxPageTask) (err error) {
 	index := task.localPage
@@ -20282,8 +20068,8 @@ func (s *ooxImportSession) commitConvertedPage(ctx context.Context, task ooxPage
 	return nil
 }
 
-// convertScenePage 消费ooxgo.Renderer.PageScene并输出OFD路径、文字、图像、链接注解与OFDGo.Table语义标引
-// 入参: ctx 取消Context, localPage 局部页码, targetIdx 编辑器目标页下标
+// convertScenePage 消费ooxgo.Renderer.ViewPageScene并输出OFD路径、文字、图像、链接注解与OFDGo.Table语义标引
+// 入参: ctx 取消上下文, localPage 局部页码, targetIdx 编辑器目标页下标
 // 返回: error 转换或提交错误
 func (s *ooxImportSession) convertScenePage(ctx context.Context, localPage, targetIdx int) error {
 	task := s.buildScenePageTask(ctx, localPage)
@@ -20337,7 +20123,7 @@ func (s *ooxImportSession) resolveFontTag(data []byte, index int) (uint64, [32]b
 }
 
 // renderOffscreenToImageObject 使用高分辨率gfxgo离屏光栅化渲染特效或透明合成组并输出精准透明OFD ImageObject
-// 入参: ctx 取消Context, boundsPt 页面pt坐标离屏框, opacity 附加不透明度, clips 裁剪栈, record 录制回调
+// 入参: ctx 取消上下文, boundsPt 页面pt坐标离屏框, opacity 附加不透明度, clips 裁剪栈, record 录制回调
 // 返回: []GraphicObject 生成的OFD图像图元切片, error 渲染或注册错误
 func (s *ooxImportSession) renderOffscreenToImageObject(ctx context.Context, boundsPt gfxgo.Rect, opacity float64, clips []ooxClipEntry, record func(rec *gfxgo.Recorder, filterScale float64)) ([]GraphicObject, error) {
 	if !finite(boundsPt.Min.X) || !finite(boundsPt.Min.Y) || !finite(boundsPt.Max.X) || !finite(boundsPt.Max.Y) || boundsPt.Empty() || boundsPt.Width() <= 1e-4 || boundsPt.Height() <= 1e-4 {
@@ -20383,7 +20169,7 @@ func (s *ooxImportSession) renderOffscreenToImageObject(ctx context.Context, bou
 		ResourceID: resID,
 		Clips:      clipNode,
 	}
-	if alpha := xpsClampByte(opacity); alpha < 255 {
+	if alpha := clampUnitByte(opacity); alpha < 255 {
 		a := alpha
 		imgObj.Alpha = &a
 	}
@@ -20392,7 +20178,7 @@ func (s *ooxImportSession) renderOffscreenToImageObject(ctx context.Context, bou
 }
 
 // recordScenePathToGFX 将单个ScenePath及其内描边、箭头与视觉效果录制到世界pt空间的gfxgo.Recorder
-// 入参: ctx 取消Context, rec 录制器, p 场景路径, matPt 局部到页面pt矩阵, opacity 元素不透明度, filterScale 滤镜像素倍率, eff 生效特效, includeBody 是否绘制路径本体
+// 入参: ctx 取消上下文, rec 录制器, p 场景路径, matPt 局部到页面pt矩阵, opacity 元素不透明度, filterScale 滤镜像素倍率, eff 生效特效, includeBody 是否绘制路径本体
 func (s *ooxImportSession) recordScenePathToGFX(ctx context.Context, rec *gfxgo.Recorder, p *ooxgo.ScenePath, matPt gfxgo.Matrix, opacity, filterScale float64, eff *ooxgo.SceneEffects, includeBody bool) {
 	if p == nil || p.Path.Empty() {
 		return
@@ -20491,14 +20277,14 @@ func (s *ooxImportSession) recordScenePathToGFX(ctx context.Context, rec *gfxgo.
 		op := float32(opacity)
 		rec.PushLayer(gfxgo.LayerSpec{Opacity: &op, Isolated: true})
 	}
-	ooxRecordWithEffects(rec, eff, worldBounds, filterScale, includeBody, drawBody)
+	ooxRecordWithEffects(rec, eff, worldBounds, matPt, filterScale, includeBody, drawBody)
 	if useOp {
 		rec.PopLayer()
 	}
 }
 
 // recordSceneImageToGFX 将单个SceneImage（含裁剪、颜色特效、平铺与视觉效果）录制到世界pt空间的gfxgo.Recorder
-// 入参: ctx 取消Context, rec 录制器, img 场景图像, matPt 局部到页面pt矩阵, opacity 元素不透明度, filterScale 滤镜像素倍率, eff 生效特效, includeBody 是否绘制图像本体
+// 入参: ctx 取消上下文, rec 录制器, img 场景图像, matPt 局部到页面pt矩阵, opacity 元素不透明度, filterScale 滤镜像素倍率, eff 生效特效, includeBody 是否绘制图像本体
 func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo.Recorder, img *ooxgo.SceneImage, matPt gfxgo.Matrix, opacity, filterScale float64, eff *ooxgo.SceneEffects, includeBody bool) {
 	if img == nil || len(img.Data) == 0 || img.Bounds.Empty() {
 		return
@@ -20572,14 +20358,14 @@ func (s *ooxImportSession) recordSceneImageToGFX(ctx context.Context, rec *gfxgo
 		op := float32(opacity)
 		rec.PushLayer(gfxgo.LayerSpec{Opacity: &op, Isolated: true})
 	}
-	ooxRecordWithEffects(rec, eff, worldBounds, filterScale, includeBody, drawBody)
+	ooxRecordWithEffects(rec, eff, worldBounds, matPt, filterScale, includeBody, drawBody)
 	if useOp {
 		rec.PopLayer()
 	}
 }
 
 // buildSceneTextGFXPlan 预构建SceneText离屏特效所需的字形矢量轮廓、彩色层、位图表面与世界包围盒
-// 入参: ctx 取消Context, t 场景文本, planned 预计算字形切片, matPt 局部到页面pt矩阵
+// 入参: ctx 取消上下文, t 场景文本, planned 预计算字形切片, matPt 局部到页面pt矩阵
 // 返回: ooxTextGFXPlan 可重复录制的字形绘制计划
 func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.SceneText, planned []ooxPlannedGlyph, matPt gfxgo.Matrix) ooxTextGFXPlan {
 	plan := ooxTextGFXPlan{matPt: matPt, stroke: t.Stroke}
@@ -20602,8 +20388,8 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 		if pg.hasColor || pg.hasBitmap {
 			continue
 		}
-		if !pg.glyph.Outline.Empty() {
-			plan.monoPaths = append(plan.monoPaths, pg.glyph.Outline.Transform(pg.colorMat))
+		if outline, ok := pg.glyph.GlyphOutline(); ok && !outline.Empty() {
+			plan.monoPaths = append(plan.monoPaths, outline.Transform(pg.colorMat))
 			continue
 		}
 		family := t.FontFamily
@@ -20700,7 +20486,7 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 }
 
 // emitGroupOffscreen 将含组级半透明或组级特效的多对象合成组离屏隔离渲染为精准透明OFD图像
-// 入参: ctx 取消Context, elems 组内子元素切片, grp 合成组定义, parentState 外层状态, clips 外层裁剪栈
+// 入参: ctx 取消上下文, elems 组内子元素切片, grp 合成组定义, parentState 外层状态, clips 外层裁剪栈
 // 返回: []GraphicObject 生成图元列表, []ooxPendingLink 组内链接列表, error 渲染错误
 func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo.SceneElement, grp *ooxgo.SceneGroup, parentState ooxGroupFrame, clips []ooxClipEntry) ([]GraphicObject, []ooxPendingLink, error) {
 	if grp == nil || len(elems) == 0 {
@@ -20741,12 +20527,12 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 					pad := el.Path.Stroke.Width * max(0.5*(math.Hypot(a[0], a[1])+math.Hypot(a[2], a[3])), 1.0) * 2.0
 					b = gfxgo.Rect{Min: gfxgo.Pt(b.Min.X-pad, b.Min.Y-pad), Max: gfxgo.Pt(b.Max.X+pad, b.Max.Y+pad)}
 				}
-				unionBounds = unionBounds.Union(ooxEstimateEffectBoundsPt(b, el.Path.Effects))
+				unionBounds = unionBounds.Union(ooxEstimateEffectBoundsPt(b, el.Path.Effects, mp))
 			}
 		case ooxgo.SceneElementImage:
 			if el.Image != nil && !el.Image.Bounds.Empty() {
 				mp := ooxCombineMatrix(curMat, el.Image.Matrix)
-				unionBounds = unionBounds.Union(ooxEstimateEffectBoundsPt(el.Image.Bounds.Transform(mp), el.Image.Effects))
+				unionBounds = unionBounds.Union(ooxEstimateEffectBoundsPt(el.Image.Bounds.Transform(mp), el.Image.Effects, mp))
 			}
 		case ooxgo.SceneElementText:
 			if el.Text != nil && (el.Text.Text != "" || len(el.Text.Glyphs) > 0) {
@@ -20757,7 +20543,7 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 					textPlans = make(map[int]ooxTextGFXPlan)
 				}
 				textPlans[idx] = plan
-				unionBounds = unionBounds.Union(ooxEstimateEffectBoundsPt(plan.worldBounds, el.Text.Effects))
+				unionBounds = unionBounds.Union(ooxEstimateEffectBoundsPt(plan.worldBounds, el.Text.Effects, mp))
 				if uri := strings.TrimSpace(el.Text.LinkURI); uri != "" && !plan.worldBounds.Empty() {
 					mmBox := ooxRectToBox(plan.worldBounds.Transform(gfxgo.Scale(ooxMMPerPt, ooxMMPerPt)))
 					if pl, okLink := s.resolvePendingLink(mmBox, uri, -1, 0); okLink {
@@ -20770,7 +20556,7 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 	if unionBounds.Empty() {
 		return nil, links, nil
 	}
-	renderBounds := ooxEstimateEffectBoundsPt(unionBounds, grpEff)
+	renderBounds := ooxEstimateEffectBoundsPt(unionBounds, grpEff, grpMat)
 	objs, err := s.renderOffscreenToImageObject(ctx, renderBounds, grpOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 		drawGroup := func(r *gfxgo.Recorder) {
 			gStack := []ooxGroupFrame{{matrix: grpMat, opacity: 1.0}}
@@ -20844,13 +20630,13 @@ func (s *ooxImportSession) emitGroupOffscreen(ctx context.Context, elems []ooxgo
 				}
 			}
 		}
-		ooxRecordWithEffects(rec, grpEff, unionBounds, filterScale, true, drawGroup)
+		ooxRecordWithEffects(rec, grpEff, unionBounds, grpMat, filterScale, true, drawGroup)
 	})
 	return objs, links, err
 }
 
 // emitSceneElements 递归遍历SceneElement显示列表并输出OFD图元、表格归属索引与链接热区
-// 入参: ctx 取消Context, elems 场景元素列表, initState 初始状态, initClips 初始裁剪栈, tables 本页语义表格列表
+// 入参: ctx 取消上下文, elems 场景元素列表, initState 初始状态, initClips 初始裁剪栈, tables 本页语义表格列表
 // 返回: []GraphicObject 图元列表, []int 各图元所属表格索引（-1表示无归属）, []ooxPendingLink 链接热区, error 转换错误
 func (s *ooxImportSession) emitSceneElements(ctx context.Context, elems []ooxgo.SceneElement, initState ooxGroupFrame, initClips []ooxClipEntry, tables []ooxgo.SceneTable) ([]GraphicObject, []int, []ooxPendingLink, error) {
 	objects := make([]GraphicObject, 0, len(elems))
@@ -21020,7 +20806,7 @@ func (s *ooxImportSession) emitSceneElements(ctx context.Context, elems []ooxgo.
 }
 
 // scenePaintToFillColor 将ScenePaint转换为OFD FillColor，支持平铺图像Pattern纹理填充与未扩描边原始边界
-// 入参: ctx 取消Context, paint 场景画刷, matMM 局部pt到页面mm矩阵, box 宿主毫米外接框, origWorldPt 未扩描边原始页面pt包围盒, opacity 累计不透明度
+// 入参: ctx 取消上下文, paint 场景画刷, matMM 局部pt到页面mm矩阵, box 宿主毫米外接框, origWorldPt 未扩描边原始页面pt包围盒, opacity 累计不透明度
 // 返回: *FillColor OFD填充颜色, error 注册错误
 func (s *ooxImportSession) scenePaintToFillColor(ctx context.Context, paint ooxgo.ScenePaint, matMM gfxgo.Matrix, box Box, origWorldPt gfxgo.Rect, opacity float64) (*FillColor, error) {
 	if paint.Kind != ooxgo.ScenePaintImage {
@@ -21042,8 +20828,77 @@ func (s *ooxImportSession) scenePaintToFillColor(ctx context.Context, paint ooxg
 	return ooxBuildTileImagePattern(resID, wPx, hPx, paint.Bounds, matMM, box, paint.TileScaleX, paint.TileScaleY, paint.TileOffsetX, paint.TileOffsetY, paint.TileFlip, paint.TileAlign, opacity), nil
 }
 
+// emitPureHardShadow 在满足纯矢量硬阴影安全防护条件时以纯矢量路径输出外阴影，否则返回handled=false交由离屏特效管线处理
+// 入参: ctx 取消上下文, p 场景路径, matPt 世界pt变换矩阵, effOp 累计不透明度, eff 视觉效果集合, hasFill 是否存在填充, hasStroke 是否存在描边, clips 当前裁剪栈, calcRawBounds 原始世界包围盒回调
+// 返回: []GraphicObject 生成阴影图元, bool 是否已按矢量硬阴影处理, error 生成或取消错误
+func (s *ooxImportSession) emitPureHardShadow(ctx context.Context, p *ooxgo.ScenePath, matPt gfxgo.Matrix, effOp float64, eff *ooxgo.SceneEffects, hasFill, hasStroke bool, clips []ooxClipEntry, calcRawBounds func() gfxgo.Rect) ([]GraphicObject, bool, error) {
+	sh := eff.OuterShadow
+	if sh == nil || sh.Blur > 1e-4 || sh.SkewX != 0 || sh.SkewY != 0 || strings.TrimSpace(sh.Preset) != "" || (eff.Glow != nil && eff.Glow.Radius > 0) || eff.Reflection != nil || len(eff.DAGOps) > 0 {
+		return nil, false, nil
+	}
+	if hasFill && p.Fill.Kind == ooxgo.ScenePaintImage {
+		return nil, false, nil
+	}
+	shClr := sh.Color
+	if shClr.A <= 0 {
+		shClr = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.35}
+	}
+	if hasFill && hasStroke && shClr.A < 1-1e-4 {
+		return nil, false, nil
+	}
+	rawWB := calcRawBounds()
+	rad := sh.Dir * math.Pi / 180.0
+	dx := sh.Dist * math.Cos(rad)
+	dy := sh.Dist * math.Sin(rad)
+	sx := sh.ScaleX
+	if sx == 0 {
+		sx = 1.0
+	}
+	sy := sh.ScaleY
+	if sy == 0 {
+		sy = 1.0
+	}
+	ax := 0.5 * (rawWB.Min.X + rawWB.Max.X)
+	ay := 0.5 * (rawWB.Min.Y + rawWB.Max.Y)
+	switch strings.ToLower(strings.TrimSpace(sh.Align)) {
+	case "tl":
+		ax, ay = rawWB.Min.X, rawWB.Min.Y
+	case "t":
+		ay = rawWB.Min.Y
+	case "tr":
+		ax, ay = rawWB.Max.X, rawWB.Min.Y
+	case "l":
+		ax = rawWB.Min.X
+	case "r":
+		ax = rawWB.Max.X
+	case "bl":
+		ax, ay = rawWB.Min.X, rawWB.Max.Y
+	case "b":
+		ay = rawWB.Max.Y
+	case "br":
+		ax, ay = rawWB.Max.X, rawWB.Max.Y
+	}
+	shMat := gfxgo.Translate(dx+ax, dy+ay).Mul(gfxgo.Scale(sx, sy)).Mul(gfxgo.Translate(-ax, -ay)).Mul(matPt)
+	shPath := &ooxgo.ScenePath{
+		Path:     p.Path,
+		FillRule: p.FillRule,
+		Matrix:   shMat,
+		Opacity:  1.0,
+	}
+	if hasFill {
+		shPath.Fill = ooxgo.SolidScenePaint(shClr)
+	}
+	if hasStroke {
+		stCopy := *p.Stroke
+		stCopy.Paint = ooxgo.SolidScenePaint(shClr)
+		shPath.Stroke = &stCopy
+	}
+	shObjs, shErr := s.emitScenePath(ctx, shPath, ooxGroupFrame{matrix: gfxgo.Identity(), opacity: effOp}, clips)
+	return shObjs, true, shErr
+}
+
 // emitScenePath 将ooxgo.ScenePath转换为OFD路径与图像对象，完整支持图案/图像填充、内描边裁剪、复合线型、线端箭头与高精度特效合成
-// 入参: ctx 取消Context, p 场景路径, state 累计状态, clips 当前裁剪栈
+// 入参: ctx 取消上下文, p 场景路径, state 累计状态, clips 当前裁剪栈
 // 返回: []GraphicObject 生成图元列表, error 注册或取消错误
 func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath, state ooxGroupFrame, clips []ooxClipEntry) ([]GraphicObject, error) {
 	if p == nil || p.Path.Empty() {
@@ -21072,7 +20927,7 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 			pad := p.Stroke.Width * ptSc * min(max(p.Stroke.MiterLimit, 1.0), 10.0)
 			wb = gfxgo.Rect{Min: gfxgo.Pt(wb.Min.X-pad, wb.Min.Y-pad), Max: gfxgo.Pt(wb.Max.X+pad, wb.Max.Y+pad)}
 		}
-		return rawWB, ooxEstimateEffectBoundsPt(wb, eff)
+		return rawWB, ooxEstimateEffectBoundsPt(wb, eff, matPt)
 	}
 	if ooxHasBodyFilterEffects(eff) {
 		_, renderBounds := calcEffectBounds()
@@ -21082,40 +20937,16 @@ func (s *ooxImportSession) emitScenePath(ctx context.Context, p *ooxgo.ScenePath
 	}
 	var out []GraphicObject
 	if ooxHasBackEffects(eff) {
-		sh := eff.OuterShadow
-		pureHardShadow := sh != nil && sh.Blur <= 1e-4 && (eff.Glow == nil || eff.Glow.Radius <= 0) && eff.Reflection == nil
-		emittedVectorShadow := false
-		if pureHardShadow && (!hasFill || p.Fill.Kind != ooxgo.ScenePaintImage) {
-			shClr := sh.Color
-			if shClr.A <= 0 {
-				shClr = gfxgo.Color{R: 0, G: 0, B: 0, A: 0.35}
-			}
-			if !(hasFill && hasStroke && shClr.A < 1-1e-4) {
-				rawWB := p.Path.Transform(matPt).Bounds()
-				shMat, _ := ooxComputeShadowTransformMatrix(sh, rawWB)
-				shPath := &ooxgo.ScenePath{
-					Path:     p.Path,
-					FillRule: p.FillRule,
-					Matrix:   shMat.Mul(matPt),
-					Opacity:  1.0,
-				}
-				if hasFill {
-					shPath.Fill = ooxgo.SolidScenePaint(shClr)
-				}
-				if hasStroke {
-					stCopy := *p.Stroke
-					stCopy.Paint = ooxgo.SolidScenePaint(shClr)
-					shPath.Stroke = &stCopy
-				}
-				shObjs, shErr := s.emitScenePath(ctx, shPath, ooxGroupFrame{matrix: gfxgo.Identity(), opacity: effOp}, clips)
-				if shErr != nil {
-					return nil, shErr
-				}
-				out = append(out, shObjs...)
-				emittedVectorShadow = true
-			}
+		shObjs, handled, shErr := s.emitPureHardShadow(ctx, p, matPt, effOp, eff, hasFill, hasStroke, clips, func() gfxgo.Rect {
+			rawWB, _ := calcEffectBounds()
+			return rawWB
+		})
+		if shErr != nil {
+			return nil, shErr
 		}
-		if !emittedVectorShadow {
+		if handled {
+			out = append(out, shObjs...)
+		} else {
 			_, renderBounds := calcEffectBounds()
 			fxObjs, fxErr := s.renderOffscreenToImageObject(ctx, renderBounds, effOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 				s.recordScenePathToGFX(ctx, rec, p, matPt, 1.0, filterScale, eff, false)
@@ -21634,8 +21465,8 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 				switch {
 				case !hasVertSubst && (vpStyle == ooxVertPunctRotate90 || g.RotatedVertical):
 					ocx, ocy := 0.5, 0.38
-					if !g.Outline.Empty() {
-						oc := g.Outline.Bounds().Center()
+					if outline, okO := g.GlyphOutline(); okO && !outline.Empty() {
+						oc := outline.Bounds().Center()
 						ocx, ocy = oc.X, oc.Y
 					}
 					dstX := t.X + sizePt*scaleX*0.5 + effXOff
@@ -21648,8 +21479,8 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 					slotCenter = dstY
 				case !hasVertSubst && vpStyle == ooxVertPunctTopRight:
 					shiftX, shiftY := 0.52, 0.52
-					if !g.Outline.Empty() {
-						oc := g.Outline.Bounds().Center()
+					if outline, okO := g.GlyphOutline(); okO && !outline.Empty() {
+						oc := outline.Bounds().Center()
 						shiftX = 0.76 - oc.X
 						shiftY = 0.72 - oc.Y
 					}
@@ -21742,7 +21573,7 @@ func (s *ooxImportSession) planSceneTextGlyphs(t *ooxgo.SceneText) ([]ooxPlanned
 }
 
 // emitSceneText 将ooxgo.SceneText转换为原生可编辑OFD TextObject，支持真实字体度量边界、组合附标跳过字距、精准竖排与高精度特效合成
-// 入参: ctx 取消Context, t 场景文本, state 累计状态, clips 当前裁剪栈
+// 入参: ctx 取消上下文, t 场景文本, state 累计状态, clips 当前裁剪栈
 // 返回: []GraphicObject 生成图元列表, []ooxPendingLink 链接热区列表, error 字体或图像注册错误
 func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText, state ooxGroupFrame, clips []ooxClipEntry) ([]GraphicObject, []ooxPendingLink, error) {
 	if t == nil || (t.Text == "" && len(t.Glyphs) == 0) {
@@ -21810,7 +21641,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 	}
 	if ooxHasBodyFilterEffects(eff) {
 		plan := s.buildSceneTextGFXPlan(ctx, t, planned, matPt)
-		renderBounds := ooxEstimateEffectBoundsPt(plan.worldBounds, eff)
+		renderBounds := ooxEstimateEffectBoundsPt(plan.worldBounds, eff, matPt)
 		fxObjs, fxErr := s.renderOffscreenToImageObject(ctx, renderBounds, state.opacity, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 			ooxRecordSceneTextPlanToGFX(rec, &plan, 1.0, filterScale, eff, true)
 		})
@@ -21823,7 +21654,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 	}
 	if ooxHasBackEffects(eff) {
 		plan := s.buildSceneTextGFXPlan(ctx, t, planned, matPt)
-		renderBounds := ooxEstimateEffectBoundsPt(plan.worldBounds, eff)
+		renderBounds := ooxEstimateEffectBoundsPt(plan.worldBounds, eff, matPt)
 		fxObjs, fxErr := s.renderOffscreenToImageObject(ctx, renderBounds, state.opacity, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 			ooxRecordSceneTextPlanToGFX(rec, &plan, 1.0, filterScale, eff, false)
 		})
@@ -22472,7 +22303,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 }
 
 // emitTextUnderline 按横排或竖排方向生成指定线型的文本下划线图元
-// 入参: ctx 取消Context, vertical 是否竖排, uStyle 线型名称, fixed 固定轴坐标pt, start 起点坐标pt, end 终点坐标pt, sizePt 字号pt, thick 线宽pt, uClr 下划线颜色, wordSegs 按词下划线区间列表, localMat 局部矩阵, state 累计状态, clips 当前裁剪栈
+// 入参: ctx 取消上下文, vertical 是否竖排, uStyle 线型名称, fixed 固定轴坐标pt, start 起点坐标pt, end 终点坐标pt, sizePt 字号pt, thick 线宽pt, uClr 下划线颜色, wordSegs 按词下划线区间列表, localMat 局部矩阵, state 累计状态, clips 当前裁剪栈
 // 返回: []GraphicObject 生成图元列表
 func (s *ooxImportSession) emitTextUnderline(ctx context.Context, vertical bool, uStyle string, fixed, start, end, sizePt, thick float64, uClr gfxgo.Color, wordSegs [][2]float64, localMat gfxgo.Matrix, state ooxGroupFrame, clips []ooxClipEntry) []GraphicObject {
 	var objs []GraphicObject
@@ -22573,7 +22404,7 @@ func (s *ooxImportSession) emitTextUnderline(ctx context.Context, vertical bool,
 }
 
 // emitTextEmphasisMarks 在指定字形中心点批量生成着重号装饰图元
-// 入参: ctx 取消Context, em 着重号样式名, centers 中心点坐标列表pt, sizePt 字号pt, clr 颜色, localMat 局部矩阵, state 累计状态, clips 当前裁剪栈
+// 入参: ctx 取消上下文, em 着重号样式名, centers 中心点坐标列表pt, sizePt 字号pt, clr 颜色, localMat 局部矩阵, state 累计状态, clips 当前裁剪栈
 // 返回: []GraphicObject 生成图元列表
 func (s *ooxImportSession) emitTextEmphasisMarks(ctx context.Context, em string, centers []gfxgo.Point, sizePt float64, clr gfxgo.Color, localMat gfxgo.Matrix, state ooxGroupFrame, clips []ooxClipEntry) []GraphicObject {
 	if len(centers) == 0 {
@@ -22613,7 +22444,7 @@ func (s *ooxImportSession) emitTextEmphasisMarks(ctx context.Context, em string,
 }
 
 // emitMetafileImage 将EMF/EMF+/WMF图元文件零损展开为标准SceneElement并递归转为原生OFD矢量、文字与位图
-// 入参: ctx 取消Context, img 场景图像, state 累计状态, clips 当前裁剪栈, effOp 累计不透明度
+// 入参: ctx 取消上下文, img 场景图像, state 累计状态, clips 当前裁剪栈, effOp 累计不透明度
 // 返回: []GraphicObject 生成图元列表, []ooxPendingLink 链接热区, bool 是否成功展开, error 转换错误
 func (s *ooxImportSession) emitMetafileImage(ctx context.Context, img *ooxgo.SceneImage, state ooxGroupFrame, clips []ooxClipEntry, effOp float64) ([]GraphicObject, []ooxPendingLink, bool, error) {
 	w, h := img.Bounds.Width(), img.Bounds.Height()
@@ -22766,7 +22597,7 @@ func (s *ooxImportSession) makeSVGTextResolver() func(context.Context, svg.TextS
 }
 
 // parseSVGScene 解析内嵌SVG文档并构建gfxgo矢量场景及其有效视口矩形
-// 入参: ctx 取消Context, data SVG原始字节
+// 入参: ctx 取消上下文, data SVG原始字节
 // 返回: *gfxgo.Scene 矢量场景, gfxgo.Rect 视口矩形, bool 视口是否非空, error 解析或构建错误
 func (s *ooxImportSession) parseSVGScene(ctx context.Context, data []byte) (*gfxgo.Scene, gfxgo.Rect, bool, error) {
 	decOpts := svg.DecodeOptions{ResolveText: s.makeSVGTextResolver()}
@@ -22793,7 +22624,7 @@ func (s *ooxImportSession) parseSVGScene(ctx context.Context, data []byte) (*gfx
 }
 
 // rasterizeSVGScene 按会话配置光栅化分辨率将SVG场景渲染为无损RGBA位图
-// 入参: ctx 取消Context, scene SVG场景, vb 视口矩形, wPt 目标宽pt, hPt 目标高pt
+// 入参: ctx 取消上下文, scene SVG场景, vb 视口矩形, wPt 目标宽pt, hPt 目标高pt
 // 返回: *image.RGBA 渲染位图, error 渲染错误
 func (s *ooxImportSession) rasterizeSVGScene(ctx context.Context, scene *gfxgo.Scene, vb gfxgo.Rect, wPt, hPt float64) (*image.RGBA, error) {
 	if scene == nil || !finite(vb.Min.X) || !finite(vb.Min.Y) || !finite(vb.Max.X) || !finite(vb.Max.Y) || vb.Width() <= 1e-6 || vb.Height() <= 1e-6 {
@@ -22810,7 +22641,7 @@ func (s *ooxImportSession) rasterizeSVGScene(ctx context.Context, scene *gfxgo.S
 }
 
 // emitSVGImage 将内嵌SVG图像优先通过gfxgo.Target直转为原生OFD矢量路径，遇滤镜或软蒙版回退为高分辨率无损PNG
-// 入参: ctx 取消Context, img 场景图像, state 累计状态, clips 当前裁剪栈, effOp 累计不透明度
+// 入参: ctx 取消上下文, img 场景图像, state 累计状态, clips 当前裁剪栈, effOp 累计不透明度
 // 返回: []GraphicObject 生成图元列表, error 转换错误
 func (s *ooxImportSession) emitSVGImage(ctx context.Context, img *ooxgo.SceneImage, state ooxGroupFrame, clips []ooxClipEntry, effOp float64) ([]GraphicObject, error) {
 	svgScene, vb, ok, err := s.parseSVGScene(ctx, img.Data)
@@ -22893,7 +22724,7 @@ func (s *ooxImportSession) emitSVGImage(ctx context.Context, img *ooxgo.SceneIma
 		ResourceID: resID,
 		Clips:      clipNode,
 	}
-	if alpha := xpsClampByte(effOp); alpha < 255 {
+	if alpha := clampUnitByte(effOp); alpha < 255 {
 		a := alpha
 		imgObj.Alpha = &a
 	}
@@ -22902,7 +22733,7 @@ func (s *ooxImportSession) emitSVGImage(ctx context.Context, img *ooxgo.SceneIma
 }
 
 // emitSceneImage 将ooxgo.SceneImage转换为OFD原生矢量（EMF/WMF/SVG）、平铺图案填充或精准特效合成ImageObject
-// 入参: ctx 取消Context, img 场景图像, state 累计状态, clips 当前裁剪栈
+// 入参: ctx 取消上下文, img 场景图像, state 累计状态, clips 当前裁剪栈
 // 返回: []GraphicObject 生成图元列表, []ooxPendingLink 链接热区, error 注册或转换错误
 func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneImage, state ooxGroupFrame, clips []ooxClipEntry) ([]GraphicObject, []ooxPendingLink, error) {
 	if img == nil || len(img.Data) == 0 || img.Bounds.Empty() {
@@ -22946,7 +22777,7 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 	}
 	if ooxHasBodyFilterEffects(eff) {
 		wb := img.Bounds.Transform(matPt)
-		renderBounds := ooxEstimateEffectBoundsPt(wb, eff)
+		renderBounds := ooxEstimateEffectBoundsPt(wb, eff, matPt)
 		objs, err := s.renderOffscreenToImageObject(ctx, renderBounds, effOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 			s.recordSceneImageToGFX(ctx, rec, img, matPt, 1.0, filterScale, eff, true)
 		})
@@ -22962,7 +22793,7 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 	var out []GraphicObject
 	if ooxHasBackEffects(eff) {
 		wb := img.Bounds.Transform(matPt)
-		renderBounds := ooxEstimateEffectBoundsPt(wb, eff)
+		renderBounds := ooxEstimateEffectBoundsPt(wb, eff, matPt)
 		backObjs, err := s.renderOffscreenToImageObject(ctx, renderBounds, effOp, clips, func(rec *gfxgo.Recorder, filterScale float64) {
 			s.recordSceneImageToGFX(ctx, rec, img, matPt, 1.0, filterScale, eff, false)
 		})
@@ -23057,7 +22888,7 @@ func (s *ooxImportSession) emitSceneImage(ctx context.Context, img *ooxgo.SceneI
 		ResourceID: resID,
 		Clips:      clipNode,
 	}
-	if alpha := xpsClampByte(effOp); alpha < 255 {
+	if alpha := clampUnitByte(effOp); alpha < 255 {
 		a := alpha
 		imgObj.Alpha = &a
 	}
@@ -23176,7 +23007,7 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 }
 
 // registerEncodedPNG 按内容摘要去重注册已编码PNG图像资源
-// 入参: ctx 取消Context, pngBytes PNG字节, decoded 对应像素图
+// 入参: ctx 取消上下文, pngBytes PNG字节, decoded 对应像素图
 // 返回: string OFD媒体资源ID, error 注册错误
 func (s *ooxImportSession) registerEncodedPNG(ctx context.Context, pngBytes []byte, decoded image.Image) (string, error) {
 	pngSum := sha256.Sum256(pngBytes)
@@ -23211,7 +23042,7 @@ func (s *ooxImportSession) registerEncodedPNG(ctx context.Context, pngBytes []by
 }
 
 // registerImageWithSize 按内容摘要去重注册图像资源并返回媒体资源ID与原始像素宽高，支持颜色特效、PNG/JPEG零损直嵌及SVG高分辨率无损PNG嵌入
-// 入参: ctx 取消Context, data 原始图像字节, format 格式标识, bounds 目标pt边界, eff 可选颜色特效
+// 入参: ctx 取消上下文, data 原始图像字节, format 格式标识, bounds 目标pt边界, eff 可选颜色特效
 // 返回: string OFD媒体资源ID, int 像素宽, int 像素高, error 解码或注册错误
 func (s *ooxImportSession) registerImageWithSize(ctx context.Context, data []byte, format string, bounds gfxgo.Rect, eff *ooxgo.SceneImageEffects) (string, int, int, error) {
 	hasEffects := ooxHasImageColorEffects(eff)
@@ -23380,7 +23211,7 @@ func (s *ooxImportSession) resolvePendingLink(box Box, rawURI string, targetPage
 }
 
 // commitPageLinks 去重并将当前页收集的超链接及内部书签跳转批量写入标准OFD LinkAnnotation注解
-// 入参: ctx 取消Context, targetIdx 编辑器目标页下标, rawLinks 原始链接列表
+// 入参: ctx 取消上下文, targetIdx 编辑器目标页下标, rawLinks 原始链接列表
 // 返回: error 注解写入错误
 func (s *ooxImportSession) commitPageLinks(ctx context.Context, targetIdx int, rawLinks []ooxPendingLink) error {
 	type linkKey struct {
@@ -23450,11 +23281,11 @@ func (s *ooxImportSession) commitPageLinks(ctx context.Context, targetIdx int, r
 	return nil
 }
 
-// commitPageTables 将ooxgo.PageScene.Tables批量写入标准OFDGo.Table语义标引，并保留每个单元格多段富文本与四边独立边框
-// 入参: ctx 取消Context, targetIdx 编辑器目标页下标, tables 场景表格列表, elems 场景图元列表, prevCount 本页原有对象数, objTableIdx 新增对象对应的表格索引
+// commitPageTables 将ViewPageScene内预构建完成的表格元数据批量写入标准OFDGo.Table语义标引
+// 入参: ctx 取消上下文, targetIdx 编辑器目标页下标, staged 预构建表格列表, prevCount 本页原有对象数, objTableIdx 新增对象对应的表格索引
 // 返回: error 标引编码或提交错误
-func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, tables []ooxgo.SceneTable, elems []ooxgo.SceneElement, prevCount int, objTableIdx []int) error {
-	if len(tables) == 0 || targetIdx < 0 || targetIdx >= len(s.editor.pages) {
+func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, staged []ooxStagedTable, prevCount int, objTableIdx []int) error {
+	if len(staged) == 0 || targetIdx < 0 || targetIdx >= len(s.editor.pages) {
 		return nil
 	}
 	layers := s.editor.pages[targetIdx].Content.Layer
@@ -23462,10 +23293,10 @@ func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, 
 		return nil
 	}
 	pageObjs := layers[0].Objects
-	idsByTable := make([][]string, len(tables))
+	idsByTable := make([][]string, len(staged))
 	seenObj := make(map[string]bool)
 	for i, tidx := range objTableIdx {
-		if tidx < 0 || tidx >= len(tables) {
+		if tidx < 0 || tidx >= len(staged) {
 			continue
 		}
 		pos := prevCount + i
@@ -23479,43 +23310,28 @@ func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, 
 		seenObj[oid] = true
 		idsByTable[tidx] = append(idsByTable[tidx], oid)
 	}
-	hasActiveTables := false
-	for ti := range tables {
-		if len(idsByTable[ti]) > 0 {
-			hasActiveTables = true
-			break
-		}
-	}
-	if !hasActiveTables {
-		return nil
-	}
-	pageData := ooxPrepareSceneTablePageData(tables, elems)
 	var items []tableMetadataItem
-	for ti, st := range tables {
-		if len(idsByTable[ti]) == 0 {
+	for ti, st := range staged {
+		if !st.valid || len(idsByTable[ti]) == 0 {
 			continue
 		}
-		tbl, frame, ok := ooxBuildTableFromPreparedScene(st, pageData)
-		if !ok {
-			continue
-		}
-		masters := tableMasterCoords(tbl)
+		masters := tableMasterCoords(st.table)
 		if len(masters) == 0 {
 			continue
 		}
 		anchors := make([][]int, len(masters))
 		for mi, coord := range masters {
-			nRuns := len(tbl.Cells[coord.row][coord.col].Content.Runs)
+			nRuns := len(st.table.Cells[coord.row][coord.col].Content.Runs)
 			if nRuns > 0 {
 				anchors[mi] = make([]int, nRuns)
 			}
 		}
-		digestSum := sha256.Sum256([]byte(fmt.Sprintf("oox-table:%d:%s:%s", targetIdx, st.ID, strings.Join(idsByTable[ti], ","))))
+		digestSum := sha256.Sum256([]byte(fmt.Sprintf("oox-table:%d:%s:%s", targetIdx, st.id, strings.Join(idsByTable[ti], ","))))
 		meta := tableMetadata{
 			Version: 1,
-			Value:   tbl,
-			Frame:   frame,
-			Extent:  frame,
+			Value:   st.table,
+			Frame:   st.frame,
+			Extent:  st.frame,
 			Offset:  [2]float64{0, 0},
 			Anchors: anchors,
 			Digest:  hex.EncodeToString(digestSum[:]),
@@ -23537,7 +23353,7 @@ func (s *ooxImportSession) commitPageTables(ctx context.Context, targetIdx int, 
 }
 
 // takeEditor 转换指定就绪页并将OOXML导入会话挂接为编辑器的按需懒加载后备源
-// 入参: ctx 取消Context, readyPages 立即转换的零基页码列表
+// 入参: ctx 取消上下文, readyPages 立即转换的零基页码列表
 // 返回: *Editor 可编辑文档, error 转换或会话错误
 func (s *ooxImportSession) takeEditor(ctx context.Context, readyPages []int) (*Editor, error) {
 	if s.ooxReader == nil {
@@ -23592,7 +23408,7 @@ func (s *ooxImportSession) hasPendingWork() bool {
 }
 
 // materializePage 按需物化单个尚未转换的Office源页面
-// 入参: ctx 取消Context, sourceIndex 零基源页索引
+// 入参: ctx 取消上下文, sourceIndex 零基源页索引
 // 返回: error 转换错误
 func (s *ooxImportSession) materializePage(ctx context.Context, sourceIndex int) error {
 	if s == nil || s.ooxReader == nil || s.finished || sourceIndex < 0 || sourceIndex >= len(s.ready) || s.ready[sourceIndex] {
@@ -23602,7 +23418,7 @@ func (s *ooxImportSession) materializePage(ctx context.Context, sourceIndex int)
 }
 
 // materializePages 批量按需物化多个尚未转换的Office源页面
-// 入参: ctx 取消Context, sourceIndices 零基源页索引列表
+// 入参: ctx 取消上下文, sourceIndices 零基源页索引列表
 // 返回: error 转换错误
 func (s *ooxImportSession) materializePages(ctx context.Context, sourceIndices []int) error {
 	if s == nil || s.ooxReader == nil || s.finished {
@@ -23625,14 +23441,14 @@ func (s *ooxImportSession) materializePages(ctx context.Context, sourceIndices [
 }
 
 // ensurePendingNavigation OOXML大纲与元数据在打开阶段已完成解析，直接检查取消状态
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: error 取消错误
 func (s *ooxImportSession) ensurePendingNavigation(ctx context.Context) error {
 	return ctx.Err()
 }
 
 // stepPending 按单页粒度推进懒加载编辑态的OOXML转换
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: bool 是否全部完成, error 转换错误
 func (s *ooxImportSession) stepPending(ctx context.Context) (bool, error) {
 	if s == nil || s.ooxReader == nil || s.finished {
@@ -23654,7 +23470,7 @@ func (s *ooxImportSession) stepPending(ctx context.Context) (bool, error) {
 }
 
 // completePending 补齐全部剩余未删除Office页面并标记会话完成
-// 入参: ctx 取消Context, _ 忽略保留标志
+// 入参: ctx 取消上下文, _ 忽略保留标志
 // 返回: error 转换错误
 func (s *ooxImportSession) completePending(ctx context.Context, _ bool) error {
 	if s == nil || s.ooxReader == nil || s.finished {
@@ -23957,7 +23773,7 @@ func (c *ooxPageCollector) rasterizeStamp(stamp Stamp, visible Box) ([]byte, err
 	subRenderer := NewRenderer(subReader, subOpts...)
 	defer subRenderer.Close()
 	var buf bytes.Buffer
-	if err := subRenderer.RenderToPNGContext(WithPNGCompressionLevel(ctx, ooxPNGLevelForExport(c.renderer.Compression())), page, &buf); err != nil {
+	if err := subRenderer.RenderToPNGContext(WithPNGCompressionLevel(ctx, c.renderer.Compression().pngLevel()), page, &buf); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -25054,8 +24870,10 @@ func (c *ooxPageCollector) extractImageBytes(obj ImageObject, boundsPt gfxgo.Rec
 // 返回: []ooxgo.WriteOption 写出选项切片
 func (r *Renderer) ooxWriteOptions(props ooxgo.DocProperties) []ooxgo.WriteOption {
 	opts := []ooxgo.WriteOption{ooxgo.WithProperties(props)}
-	if r != nil && r.compression.Mode != CompressionUnchanged {
-		opts = append(opts, ooxgo.WithCompressionLevel(flate.BestCompression))
+	if r != nil {
+		if level, ok := r.compression.zipFlateLevel(); ok {
+			opts = append(opts, ooxgo.WithCompressionLevel(level))
+		}
 	}
 	if r != nil && len(r.outputPassword) > 0 {
 		opts = append(opts, ooxgo.WithEncryption(ooxgo.EncryptionOptions{Password: r.outputPassword}))
@@ -25063,9 +24881,9 @@ func (r *Renderer) ooxWriteOptions(props ooxgo.DocProperties) []ooxgo.WriteOptio
 	return opts
 }
 
-// prepareOOXExport 校验OOXML导出渲染器、输出流与取消Context状态
-// 入参: ctx 取消Context, writer 输出流
-// 返回: context.Context 规范化后的Context, error 入口校验或取消错误
+// prepareOOXExport 校验OOXML导出渲染器、输出流与取消上下文状态
+// 入参: ctx 取消上下文, writer 输出流
+// 返回: context.Context 规范化后的上下文, error 入口校验或取消错误
 func (r *Renderer) prepareOOXExport(ctx context.Context, writer io.Writer) (context.Context, error) {
 	if r == nil {
 		return nil, fmt.Errorf("renderer is nil")
@@ -25083,8 +24901,8 @@ func (r *Renderer) prepareOOXExport(ctx context.Context, writer io.Writer) (cont
 }
 
 // collectOOXExportPages 校验导出入口并按零基页码收集待导出OFD页面列表
-// 入参: ctx 取消Context, writer 输出流, indices 零基页索引
-// 返回: []RenderDocumentPage 有序页面列表, context.Context 规范化后的Context, error 校验或读取错误
+// 入参: ctx 取消上下文, writer 输出流, indices 零基页索引
+// 返回: []RenderDocumentPage 有序页面列表, context.Context 规范化后的上下文, error 校验或读取错误
 func (r *Renderer) collectOOXExportPages(ctx context.Context, writer io.Writer, indices []int) ([]RenderDocumentPage, context.Context, error) {
 	ctx, err := r.prepareOOXExport(ctx, writer)
 	if err != nil {
@@ -25098,7 +24916,7 @@ func (r *Renderer) collectOOXExportPages(ctx context.Context, writer io.Writer, 
 }
 
 // renderMultiPagePPTXContext 将当前OFD文档所选页面1:1导出为可编辑多页PPTX演示文稿
-// 入参: ctx 取消Context, writer 输出流, indices 零基页索引
+// 入参: ctx 取消上下文, writer 输出流, indices 零基页索引
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPagePPTXContext(ctx context.Context, writer io.Writer, indices ...int) error {
 	pages, ctx, err := r.collectOOXExportPages(ctx, writer, indices)
@@ -25109,7 +24927,7 @@ func (r *Renderer) renderMultiPagePPTXContext(ctx context.Context, writer io.Wri
 }
 
 // renderMultiPagePPTXPagesContext 将已按目标顺序收集的OFD页面1:1导出为可编辑多页PPTX演示文稿
-// 入参: ctx 取消Context, pages 有序页面描述列表, writer 输出流, options 可选附加写出选项
+// 入参: ctx 取消上下文, pages 有序页面描述列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPagePPTXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
 	ctx, err := r.prepareOOXExport(ctx, writer)
@@ -25123,7 +24941,7 @@ func (r *Renderer) renderMultiPagePPTXPagesContext(ctx context.Context, pages []
 }
 
 // streamOOXPagesContext 使用多核有界滑窗并发提取OFD页面并按确定性页序即时回调消费，避免百页文档全量驻留内存
-// 入参: ctx 取消Context, pages 有序待导出页面列表, tablesByPage 预收集OFDGo.Table映射, keepPage 是否保留ep.page供矢量回退, onPage 按页序调用的消费回调
+// 入参: ctx 取消上下文, pages 有序待导出页面列表, tablesByPage 预收集OFDGo.Table映射, keepPage 是否保留ep.page供矢量回退, onPage 按页序调用的消费回调
 // 返回: error 读取、提取、写出或取消错误
 func (r *Renderer) streamOOXPagesContext(ctx context.Context, pages []RenderDocumentPage, tablesByPage map[string][]ooxExportTable, keepPage func(*ooxExtractedPage) bool, onPage func(idx int, ep *ooxExtractedPage) error) error {
 	exportCache := newOOXExportSessionCache()
@@ -25386,7 +25204,7 @@ func (r *Renderer) streamOOXPagesContext(ctx context.Context, pages []RenderDocu
 }
 
 // extractOOXPagesContext 使用多核有界滑窗并发提取OFD页面图元与几何网格表并按确定性页序归集与汇报进度
-// 入参: ctx 取消Context, pages 有序待导出页面列表, tablesByPage 预收集OFDGo.Table映射, keepPage 是否保留ep.page供矢量光栅回退
+// 入参: ctx 取消上下文, pages 有序待导出页面列表, tablesByPage 预收集OFDGo.Table映射, keepPage 是否保留ep.page供矢量光栅回退
 // 返回: []*ooxExtractedPage 按源页序排列的提取结果切片, error 读取、提取或取消错误
 func (r *Renderer) extractOOXPagesContext(ctx context.Context, pages []RenderDocumentPage, tablesByPage map[string][]ooxExportTable, keepPage func(*ooxExtractedPage) bool) ([]*ooxExtractedPage, error) {
 	extracted := make([]*ooxExtractedPage, 0, len(pages))
@@ -25401,7 +25219,7 @@ func (r *Renderer) extractOOXPagesContext(ctx context.Context, pages []RenderDoc
 }
 
 // writePPTXPagesContext 执行已校验页面切片的PPTX多核并发提取与写出，大页数启用PresentationStreamWriter边提边写
-// 入参: ctx 取消Context, pages 非空页面列表, writer 输出流, options 可选附加写出选项
+// 入参: ctx 取消上下文, pages 非空页面列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
 	prevCtx := r.pageContext
@@ -25452,7 +25270,7 @@ func (r *Renderer) writePPTXPagesContext(ctx context.Context, pages []RenderDocu
 }
 
 // renderMultiPageXLSXContext 将当前OFD文档所选页面导出为结构化XLSX工作簿（优先电子发票明细，其次OFDGo.Table与文本网格）
-// 入参: ctx 取消Context, writer 输出流, indices 零基页索引
+// 入参: ctx 取消上下文, writer 输出流, indices 零基页索引
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPageXLSXContext(ctx context.Context, writer io.Writer, indices ...int) error {
 	pages, ctx, err := r.collectOOXExportPages(ctx, writer, indices)
@@ -25463,7 +25281,7 @@ func (r *Renderer) renderMultiPageXLSXContext(ctx context.Context, writer io.Wri
 }
 
 // renderMultiPageXLSXPagesContext 将已按目标顺序收集的OFD页面导出为结构化XLSX工作簿
-// 入参: ctx 取消Context, pages 有序页面描述列表, writer 输出流, options 可选附加写出选项
+// 入参: ctx 取消上下文, pages 有序页面描述列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPageXLSXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
 	ctx, err := r.prepareOOXExport(ctx, writer)
@@ -25477,7 +25295,7 @@ func (r *Renderer) renderMultiPageXLSXPagesContext(ctx context.Context, pages []
 }
 
 // writeXLSXPagesContext 执行已校验页面切片的XLSX多核并发提取、续表合并与写出，大页数普通文档启用WorkbookStreamWriter边提边写
-// 入参: ctx 取消Context, pages 非空页面列表, writer 输出流, options 可选附加写出选项
+// 入参: ctx 取消上下文, pages 非空页面列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
 	prevCtx := r.pageContext
@@ -25546,7 +25364,7 @@ func (r *Renderer) writeXLSXPagesContext(ctx context.Context, pages []RenderDocu
 }
 
 // renderMultiPageDOCXContext 将当前OFD文档所选页面流式重组为原生可编辑DOCX文档
-// 入参: ctx 取消Context, writer 输出流, indices 零基页索引
+// 入参: ctx 取消上下文, writer 输出流, indices 零基页索引
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPageDOCXContext(ctx context.Context, writer io.Writer, indices ...int) error {
 	pages, ctx, err := r.collectOOXExportPages(ctx, writer, indices)
@@ -25557,7 +25375,7 @@ func (r *Renderer) renderMultiPageDOCXContext(ctx context.Context, writer io.Wri
 }
 
 // renderMultiPageDOCXPagesContext 将已按目标顺序收集的OFD页面流式重组为原生可编辑DOCX文档
-// 入参: ctx 取消Context, pages 有序页面描述列表, writer 输出流, options 可选附加写出选项
+// 入参: ctx 取消上下文, pages 有序页面描述列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) renderMultiPageDOCXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
 	ctx, err := r.prepareOOXExport(ctx, writer)
@@ -25571,7 +25389,7 @@ func (r *Renderer) renderMultiPageDOCXPagesContext(ctx context.Context, pages []
 }
 
 // writeDOCXPagesContext 执行已校验页面切片的DOCX多核并发提取、流式重组与写出，Exact模式与大页数启用WordStreamWriter边提边写
-// 入参: ctx 取消Context, pages 非空页面列表, writer 输出流, options 可选附加写出选项
+// 入参: ctx 取消上下文, pages 非空页面列表, writer 输出流, options 可选附加写出选项
 // 返回: error 导出或取消错误
 func (r *Renderer) writeDOCXPagesContext(ctx context.Context, pages []RenderDocumentPage, writer io.Writer, options ...ooxgo.WriteOption) error {
 	prevCtx := r.pageContext

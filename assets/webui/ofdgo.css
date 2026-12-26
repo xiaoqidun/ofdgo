@@ -265,7 +265,7 @@
 	background: transparent;
 }
 
-:root[data-window-material] :is(.toolbar-frame, .editor-toolbar, .app-footer, .document-tab[data-selected="true"]) {
+:root[data-window-material] :is(.toolbar-frame, .editor-toolbar, .app-footer, .xlsx-sheet-bar, .document-tab[data-selected="true"]) {
 	background: color-mix(in srgb, var(--bar-bg) 65%, transparent);
 }
 
@@ -4936,8 +4936,16 @@ button.outline-toggle:not(:disabled):hover {
 	font-weight: 400;
 }
 
+.viewer-stage {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	min-height: 0;
+}
+
 .viewer-panel {
 	position: relative;
+	flex: 1 1 auto;
 	isolation: isolate;
 	min-width: 0;
 	min-height: 0;
@@ -4949,6 +4957,82 @@ button.outline-toggle:not(:disabled):hover {
 		linear-gradient(0deg, var(--canvas-grid) 1px, transparent 1px),
 		var(--canvas);
 	background-size: 24px 24px;
+}
+
+.xlsx-sheet-bar {
+	display: flex;
+	align-items: center;
+	flex: 0 0 auto;
+	gap: 4px;
+	height: 32px;
+	padding: 0 10px;
+	border-top: 1px solid var(--bar-line);
+	background: var(--bar-bg);
+	overflow-x: auto;
+	overflow-y: hidden;
+	scrollbar-width: none;
+}
+
+.xlsx-sheet-bar::-webkit-scrollbar {
+	display: none;
+}
+
+.xlsx-sheet-bar[hidden] {
+	display: none;
+}
+
+.xlsx-sheet-tab {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	flex: 0 0 auto;
+	max-width: 180px;
+	height: 24px;
+	padding: 0 10px;
+	border: 1px solid transparent;
+	border-radius: var(--radius-control);
+	background: transparent;
+	color: var(--text-secondary);
+	font: inherit;
+	font-size: 12px;
+	line-height: 1;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	cursor: pointer;
+	user-select: none;
+	-webkit-user-select: none;
+}
+
+.xlsx-sheet-tab:hover {
+	background: var(--hover-fill);
+	color: var(--text);
+}
+
+.xlsx-sheet-tab:active {
+	background: color-mix(in srgb, var(--hover-fill) 78%, var(--pressed-overlay));
+}
+
+.xlsx-sheet-tab[data-selected="true"] {
+	background: var(--selected-fill);
+	color: var(--accent-strong);
+	font-weight: 600;
+}
+
+.xlsx-sheet-tab[data-selected="true"]::after {
+	content: "";
+	position: absolute;
+	left: 8px;
+	right: 8px;
+	bottom: 1px;
+	height: 2px;
+	border-radius: 1px;
+	background: var(--accent);
+}
+
+.xlsx-sheet-tab:focus-visible {
+	outline: 2px solid var(--focus);
+	outline-offset: -2px;
 }
 
 .viewer-panel.single-page-fits-height {

@@ -1107,7 +1107,8 @@ func (e *Editor) isolateCompressedChanges(ctx context.Context, reader *Reader, b
 			stagedPlaceholders[name] = true
 		}
 	}
-	baseView := *reader
+	baseView := reader.detachedCopy()
+	defer baseView.releaseZipScratch()
 	baseView.files = maps.Clone(reader.files)
 	if baseView.files == nil {
 		baseView.files = make(map[string][]byte, len(beforeParts))
