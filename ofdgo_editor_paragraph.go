@@ -1012,6 +1012,50 @@ func paragraphSelectionIDs(selection TextSelection) []string {
 	return ids
 }
 
+// paragraphReflowWidth 计算流式重排段落框宽，在保留原断行位置的前提下容纳轻微标点压缩与跨引擎子像素测量偏差
+// 入参: lines 段落视觉行列表, softWrapped 各行是否软换行标记, paraLeft 段落左边界, paraRight 段落右边界, firstIndent 首行缩进, letterSpacing 字距, maxSize 最大字号
+// 返回: float64 安全的段落重排框宽（单位mm）
+func paragraphReflowWidth(lines []paragraphLine, softWrapped []bool, paraLeft, paraRight, firstIndent, letterSpacing, maxSize float64) float64 {
+	baseW := math.Max(maxSize, paraRight-paraLeft+0.05)
+	if len(lines) < 2 || maxSize <= 0 {
+		return baseW
+	}
+	maxSafeW := baseW + maxSize*0.8
+	for i := 0; i+1 < len(lines); i++ {
+		if !softWrapped[i] || lines[i].nativeWidth <= 0 || lines[i+1].firstAdv <= 0 {
+			continue
+		}
+		indent := 0.0
+		if i == 0 {
+			indent = firstIndent
+		}
+		natW := indent + lines[i].nativeWidth + float64(lines[i].charGaps)*letterSpacing
+		noPull := natW + lines[i+1].firstAdv - math.Min(0.2, lines[i+1].firstAdv*0.25)
+		if noPull > baseW && noPull < maxSafeW {
+			maxSafeW = noPull
+		}
+	}
+	subpixelPad := math.Max(0.25, maxSize*0.06)
+	width := baseW
+	for i, line := range lines {
+		if line.nativeWidth <= 0 {
+			continue
+		}
+		indent := 0.0
+		if i == 0 {
+			indent = firstIndent
+		}
+		natW := indent + line.nativeWidth + float64(line.charGaps)*letterSpacing
+		if natW+0.05 <= maxSafeW {
+			cand := math.Min(natW+subpixelPad, maxSafeW)
+			if cand > width {
+				width = cand
+			}
+		}
+	}
+	return width
+}
+
 // DetectTextParagraph 从指定文字对象出发自动探测同容器内逻辑段落并生成流式富文本
 // 仅聚合水平正向、无阻隔且Z序安全的文本对象，独立单行或无法聚合时安全回退为单对象段落
 // 入参: page 页面索引, seed 种子文字对象路径（支持页面顶层及复合对象内部）
@@ -2135,6 +2179,29 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		runs = append(runs, RichTextRun{Text: text, Format: format})
 	}
 	wrapRight, _ := paragraphContentRight(lines, paraLeft, paraRight, maxSize)
+	pickSpaceFormat := func(preferred, fallback TextFormat) (TextFormat, float64, bool) {
+		candidates := [2]TextFormat{preferred, fallback}
+		for idx, cand := range candidates {
+			if cand.Font == "" || (idx == 1 && cand.Font == preferred.Font) {
+				continue
+			}
+			font, fErr := e.editorFont(cand.Font)
+			if fErr != nil || font.UnitsPerEm() == 0 {
+				continue
+			}
+			g := font.GlyphIndex(' ')
+			if g == 0 {
+				continue
+			}
+			spaceAdv := cand.Size * 0.35
+			if a := float64(font.GlyphAdvance(g)) * cand.Size / float64(font.UnitsPerEm()); finite(a) && a > 0 {
+				spaceAdv = a
+			}
+			return cand, spaceAdv, true
+		}
+		return TextFormat{}, 0, false
+	}
+	softWrapped := make([]bool, len(lines))
 	hasHardBreak := false
 	for i := range lines {
 		line := &lines[i]
@@ -2153,22 +2220,22 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 				if prevTrim == prev.text && currTrim == item.text {
 					prevRunes, currRunes := []rune(prev.text), []rune(item.text)
 					threshold := math.Min(prev.size, item.size) * 0.22
-					if len(prevRunes) > 0 && len(currRunes) > 0 && isCJKTextRune(prevRunes[len(prevRunes)-1]) && isCJKTextRune(currRunes[0]) {
-						threshold = math.Min(prev.size, item.size) * 0.55
+					if len(prevRunes) > 0 && len(currRunes) > 0 {
+						prevCJK := isCJKTextRune(prevRunes[len(prevRunes)-1])
+						currCJK := isCJKTextRune(currRunes[0])
+						if prevCJK && currCJK {
+							threshold = math.Min(prev.size, item.size) * 0.55
+						} else if prevCJK || currCJK {
+							threshold = math.Min(prev.size, item.size) * 0.45
+						}
 					}
 					if gap >= threshold {
-						appendRun(" ", fmtStyle)
-						if line.nativeWidth > 0 {
-							spaceAdv := fmtStyle.Size * 0.35
-							if font, err := e.editorFont(fmtStyle.Font); err == nil && font.UnitsPerEm() > 0 {
-								if g := font.GlyphIndex(' '); g != 0 {
-									if a := float64(font.GlyphAdvance(g)) * fmtStyle.Size / float64(font.UnitsPerEm()); finite(a) && a > 0 {
-										spaceAdv = a
-									}
-								}
+						if spaceFmt, spaceAdv, ok := pickSpaceFormat(fmtStyle, lastFmt); ok {
+							appendRun(" ", spaceFmt)
+							if line.nativeWidth > 0 {
+								line.nativeWidth += spaceAdv
+								line.charGaps++
 							}
-							line.nativeWidth += spaceAdv
-							line.charGaps++
 						}
 					}
 				}
@@ -2179,9 +2246,20 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		if i+1 < len(lines) {
 			next := lines[i+1]
 			softWrap := !strings.HasSuffix(line.text, "\n") && line.lastRight+next.firstAdv >= wrapRight-maxSize*0.65
+			softWrapped[i] = softWrap
 			if softWrap {
 				if needsJoinSpace(line.text, next.text) {
-					appendRun(" ", lastFmt)
+					var nextFmt TextFormat
+					if len(next.items) > 0 {
+						nextKey := next.items[0].id
+						if root != nil {
+							nextKey = strconv.Itoa(next.items[0].index)
+						}
+						nextFmt = runByKey[nextKey]
+					}
+					if spaceFmt, _, ok := pickSpaceFormat(lastFmt, nextFmt); ok {
+						appendRun(" ", spaceFmt)
+					}
 				}
 			} else {
 				hasHardBreak = true
@@ -2228,7 +2306,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 	if endBottom := lastLine.endBaseline + lastLine.descent; endBottom > bottom {
 		bottom = endBottom
 	}
-	paraWidth := math.Max(maxSize, paraRight-paraLeft+0.05)
+	paraWidth := paragraphReflowWidth(lines, softWrapped, paraLeft, paraRight, firstIndent, letterSpacing, maxSize)
 	bounds := Box{X: paraLeft, Y: top, W: paraWidth, H: math.Max(maxSize, bottom-top)}
 	rich := RichText{
 		Runs: runs,

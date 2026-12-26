@@ -13097,6 +13097,9 @@ async function openDocument(options = {}) {
 		if (openSeq !== state.openSeq) {
 			return;
 		}
+		if ((page || pageCount === 0) && !options.keepPreview && !fastRestore && !preloadedRestore && !state.exporting) {
+			setStatus(pageStatus(state.pageIndex, pageCount));
+		}
 		if (page && options.activateActions) {
 			const hasDocOpenAction = doc.hasOpenAction !== false;
 			const hasPageOpenAction = pageView.pageHasOpenAction(state.pageIndex);
@@ -23408,7 +23411,10 @@ function setProgress(text = "", percent = 0, status = "", tab = documentTab()) {
 }
 
 function setStatus(text) {
-	documentTab().status = text;
+	const tab = documentTab();
+	tab.status = text;
+	if (tab.busyVisualPayload) tab.busyVisualPayload.status = "";
+	if (pendingProgress && pendingProgress.tab === tab) pendingProgress.status = "";
 	setText(el.statusText, text);
 }
 
