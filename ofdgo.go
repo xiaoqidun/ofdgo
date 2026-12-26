@@ -367,10 +367,10 @@ func WithOOXExport(options OOXExportOptions) RendererOption {
 	}
 }
 
-// WithHTMLOptions 设置HTML导出的版面模式与交互选项
+// WithHTML 设置HTML导出的版面模式与交互选项
 // 入参: options HTML导出选项
 // 返回: RendererOption 渲染选项
-func WithHTMLOptions(options HTMLOptions) RendererOption {
+func WithHTML(options HTMLOptions) RendererOption {
 	cloned := cloneHTMLOptions(options)
 	return func(r *Renderer) {
 		r.htmlOptions = cloneHTMLOptions(cloned)

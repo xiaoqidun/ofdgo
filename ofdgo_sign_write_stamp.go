@@ -28,16 +28,8 @@ import (
 	"strings"
 )
 
-const (
-	// signatureStampDefaultDPI 签章默认渲染分辨率
-	signatureStampDefaultDPI = 300
-	// signatureStampMaxDPI 签章单次渲染允许的最高分辨率
-	signatureStampMaxDPI = 2400
-	// signatureStampMaxRenderDim 签章渲染单边最大像素上限
-	signatureStampMaxRenderDim = 16384
-	// signatureStampMaxRenderPixels 签章单次渲染最大像素总数上限
-	signatureStampMaxRenderPixels = 64 << 20
-)
+// signatureStampDefaultDPI 签章默认渲染分辨率
+const signatureStampDefaultDPI = 300
 
 // SignatureStampCapability 描述页面中单个签章外观及其编辑能力
 type SignatureStampCapability struct {
@@ -165,11 +157,11 @@ func validateSignatureStampPath(path ObjectPath) error {
 	return nil
 }
 
-// validateSignatureStampDPI 校验签章导出渲染分辨率是否有限且在安全上限内
+// validateSignatureStampDPI 校验签章导出渲染分辨率是否为正有限数值
 // 入参: dpi 渲染分辨率
-// 返回: error 分辨率非法或超限错误
+// 返回: error 分辨率非法错误
 func validateSignatureStampDPI(dpi float64) error {
-	if !finite(dpi) || dpi <= 0 || dpi > signatureStampMaxDPI {
+	if !finite(dpi) || dpi <= 0 {
 		return fmt.Errorf("invalid DPI: %v", dpi)
 	}
 	return nil
@@ -409,7 +401,7 @@ func (e *Editor) PageSignatureStampCapabilities(page int) ([]SignatureStampCapab
 }
 
 // SignatureStampDetail 获取页面指定签章外观的详细元数据与几何边界
-// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, path 签章对象路径
+// 入参: ctx 取消上下文，nil使用后台上下文, page 零基页面索引, path 签章对象路径
 // 返回: SignatureStampDetail 签章详情, error 查找、读取或取消错误
 func (e *Editor) SignatureStampDetail(ctx context.Context, page int, path ObjectPath) (SignatureStampDetail, error) {
 	if ctx == nil {
@@ -441,7 +433,7 @@ func (e *Editor) SignatureStampDetail(ctx context.Context, page int, path Object
 }
 
 // PageSignatureStampDetails 批量获取页面全部签章外观的详细元数据与几何边界，单次解析签名列表与印章名
-// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引
+// 入参: ctx 取消上下文，nil使用后台上下文, page 零基页面索引
 // 返回: []SignatureStampDetail 页面签章详情列表, error 页面、读取或取消错误
 func (e *Editor) PageSignatureStampDetails(ctx context.Context, page int) ([]SignatureStampDetail, error) {
 	if ctx == nil {
@@ -489,14 +481,14 @@ func (e *Editor) PageSignatureStampDetails(ctx context.Context, page int) ([]Sig
 }
 
 // ExportSignatureStampImage 导出签章外观图片字节，未裁切标准位图直接原样导出，OFD矢量或已裁切签章渲染为高清透明PNG
-// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率，为0时默认300
+// 入参: ctx 取消上下文，nil使用后台上下文, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率，为0时默认300
 // 返回: []byte 图片字节, string 格式扩展名, string 建议文件名, error 导出或取消错误
 func (e *Editor) ExportSignatureStampImage(ctx context.Context, page int, path ObjectPath, dpi float64) ([]byte, string, string, error) {
 	return e.exportSignatureStampImage(ctx, page, path, dpi, false)
 }
 
 // ExportSignatureStampRawImage 只读导出签章完整未裁切原图，在内存副本上忽略Clip，零写事务且支持受保护与多版本共享文档
-// 入参: ctx 取消Context，nil使用后台Context, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率，为0时默认300
+// 入参: ctx 取消上下文，nil使用后台上下文, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率，为0时默认300
 // 返回: []byte 图片字节, string 格式扩展名, string 建议文件名, error 导出或取消错误
 func (e *Editor) ExportSignatureStampRawImage(ctx context.Context, page int, path ObjectPath, dpi float64) ([]byte, string, string, error) {
 	return e.exportSignatureStampImage(ctx, page, path, dpi, true)
@@ -652,7 +644,7 @@ func (r *Reader) SignatureSeamStamps(pages []int, box Box) ([]SignatureStamp, er
 }
 
 // signatureStampCapabilities 按文档签章版本依赖返回统一的签章外观编辑能力
-// 入参: ctx 取消Context, doc 当前文档结构
+// 入参: ctx 取消上下文, doc 当前文档结构
 // 返回: ObjectCapabilities 签章外观编辑能力, error 读取错误
 func (r *Reader) signatureStampCapabilities(ctx context.Context, doc *Document) (ObjectCapabilities, error) {
 	if err := r.signatureStampVersionDependency(ctx, r.resolvePackagePath(r.ResPath(doc.Signatures))); err != nil {
@@ -665,7 +657,7 @@ func (r *Reader) signatureStampCapabilities(ctx context.Context, doc *Document) 
 }
 
 // signatureStampVersionDependency 判断文档级签名是否被其他历史入口共用，不改写版本语义
-// 入参: ctx 取消Context, name 签名列表路径
+// 入参: ctx 取消上下文, name 签名列表路径
 // 返回: error 历史依赖或读取错误
 func (r *Reader) signatureStampVersionDependency(ctx context.Context, name string) error {
 	if r.versionInfo != nil {
@@ -691,7 +683,7 @@ func (r *Reader) signatureStampVersionDependency(ctx context.Context, name strin
 }
 
 // signatureStampSealNames 批量解析指定签名集合对应的SES电子印章名称，单次解析签名列表与去重签名文件
-// 入参: ctx 取消Context, doc 当前文档结构, sigIDs 待解析的签名标识集合
+// 入参: ctx 取消上下文, doc 当前文档结构, sigIDs 待解析的签名标识集合
 // 返回: map[string]string 签名标识到印章名称的映射, error 取消错误
 func (r *Reader) signatureStampSealNames(ctx context.Context, doc *Document, sigIDs map[string]bool) (map[string]string, error) {
 	if r == nil || doc == nil || doc.Signatures == "" || len(sigIDs) == 0 {
@@ -773,7 +765,7 @@ func (r *Reader) signatureStampSealNames(ctx context.Context, doc *Document, sig
 }
 
 // signatureStampChanges 隔离其他签名及文档共用的描述文件和列表，并按需同步MaxSignId，不移动签名值与印章数据
-// 入参: ctx 取消Context, name 当前签名列表, changes 按签名标识保存的外观修改, maxSignID 需同步更新的MaxSignId，为空表示不修改
+// 入参: ctx 取消上下文, name 当前签名列表, changes 按签名标识保存的外观修改, maxSignID 需同步更新的MaxSignId，为空表示不修改
 // 返回: map[string][]byte 当前入口的独立修改, error 引用或XML错误
 func (r *Reader) signatureStampChanges(ctx context.Context, name string, changes map[string][]byte, maxSignID string) (map[string][]byte, error) {
 	if err := r.signatureStampVersionDependency(ctx, name); err != nil {
@@ -931,8 +923,8 @@ func (e *Editor) signatureStamp(page int, path ObjectPath) (Stamp, error) {
 	return e.signatureStampContext(context.Background(), page, path)
 }
 
-// signatureStampContext 按取消Context读取当前页指定签章外观，不借用其他文档或版本的缓存
-// 入参: ctx 取消Context, page 页面索引, path 签名及外观标识
+// signatureStampContext 按取消上下文读取当前页指定签章外观，不借用其他文档或版本的缓存
+// 入参: ctx 取消上下文, page 页面索引, path 签名及外观标识
 // 返回: Stamp 当前外观, error 页面、签名、取消或读取错误
 func (e *Editor) signatureStampContext(ctx context.Context, page int, path ObjectPath) (Stamp, error) {
 	if ctx == nil {
@@ -971,7 +963,7 @@ func (e *Editor) signatureStampContext(ctx context.Context, page int, path Objec
 }
 
 // exportSignatureStampImage 导出签章外观图片字节，支持在只读内存副本上忽略Clip以导出完整原图
-// 入参: ctx 取消Context, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率, ignoreClip 是否忽略Clip导出完整原图
+// 入参: ctx 取消上下文, page 零基页面索引, path 签章对象路径, dpi 渲染分辨率, ignoreClip 是否忽略Clip导出完整原图
 // 返回: []byte 图片字节, string 格式扩展名, string 建议文件名, error 导出或取消错误
 func (e *Editor) exportSignatureStampImage(ctx context.Context, page int, path ObjectPath, dpi float64, ignoreClip bool) ([]byte, string, string, error) {
 	if ctx == nil {
@@ -1008,7 +1000,7 @@ func (e *Editor) exportSignatureStampImage(ctx context.Context, page int, path O
 }
 
 // renderStampPNG 复用编辑器字体与度量缓存构造透明背景单页视图，将签章按当前可见范围渲染为高清透明PNG
-// 入参: ctx 取消Context, stamp 签章外观, dpi 渲染分辨率
+// 入参: ctx 取消上下文, stamp 签章外观, dpi 渲染分辨率
 // 返回: []byte 透明底PNG字节, error 渲染或取消错误
 func (e *Editor) renderStampPNG(ctx context.Context, stamp Stamp, dpi float64) ([]byte, error) {
 	if ctx == nil {
@@ -1031,8 +1023,8 @@ func (e *Editor) renderStampPNG(ctx context.Context, stamp Stamp, dpi float64) (
 		return nil, err
 	}
 	wPx, hPx := math.Ceil(visible.W*dpi/25.4), math.Ceil(visible.H*dpi/25.4)
-	if !finite(wPx) || !finite(hPx) || wPx <= 0 || hPx <= 0 || wPx > signatureStampMaxRenderDim || hPx > signatureStampMaxRenderDim || wPx*hPx > signatureStampMaxRenderPixels {
-		return nil, fmt.Errorf("stamp render dimensions %.0fx%.0f exceed limit", wPx, hPx)
+	if !finite(wPx) || !finite(hPx) || wPx <= 0 || hPx <= 0 || wPx > float64(math.MaxInt32) || hPx > float64(math.MaxInt32) || uint64(wPx) > uint64(math.MaxInt)/4/uint64(hPx) {
+		return nil, fmt.Errorf("stamp render dimensions %.0fx%.0f overflow", wPx, hPx)
 	}
 	preview := stamp
 	preview.Type = strings.ToLower(strings.TrimSpace(stamp.Type))
@@ -1074,7 +1066,7 @@ func (e *Editor) renderStampPNG(ctx context.Context, stamp Stamp, dpi float64) (
 }
 
 // loadSignatureStampContext 读取当前快照下的签名列表与活动签名条目
-// 入参: ctx 取消Context, reader 独立快照阅读器, doc 当前文档结构
+// 入参: ctx 取消上下文, reader 独立快照阅读器, doc 当前文档结构
 // 返回: string 签名列表路径, []byte 签名列表原文, Signatures 解析结果, []Signature 活动签名条目, error 读取或解析错误
 func (e *Editor) loadSignatureStampContext(ctx context.Context, reader *Reader, doc *Document) (string, []byte, Signatures, []Signature, error) {
 	if doc.Signatures == "" {
@@ -1097,7 +1089,7 @@ func (e *Editor) loadSignatureStampContext(ctx context.Context, reader *Reader, 
 }
 
 // changeSignatureStamps 原子修改或移除签章外观，保留签名值，由验签反映修改后的真实状态
-// 入参: ctx 取消Context, page 页面索引, paths 签章外观路径列表, matrix 变换矩阵，nil表示移除
+// 入参: ctx 取消上下文, page 页面索引, paths 签章外观路径列表, matrix 变换矩阵，nil表示移除
 // 返回: error 修改或提交错误
 func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []ObjectPath, matrix *Matrix) error {
 	if matrix == nil {
@@ -1111,7 +1103,7 @@ func (e *Editor) changeSignatureStamps(ctx context.Context, page int, paths []Ob
 }
 
 // transformSignatureStamps 原子对多个签章外观分别施加平移缩放或批量移除，单次提交快照并记录撤销历史
-// 入参: ctx 取消Context, page 页面索引, paths 签章外观路径列表, matrices 各路径对应矩阵，nil表示全部移除
+// 入参: ctx 取消上下文, page 页面索引, paths 签章外观路径列表, matrices 各路径对应矩阵，nil表示全部移除
 // 返回: error 修改或提交错误
 func (e *Editor) transformSignatureStamps(ctx context.Context, page int, paths []ObjectPath, matrices []Matrix) error {
 	if ctx == nil {
@@ -1236,7 +1228,7 @@ func (e *Editor) transformSignatureStamps(ctx context.Context, page int, paths [
 }
 
 // editSignatureStampCrop 更新或移除单个签章外观的Clip属性并提交快照
-// 入参: ctx 取消Context, page 页面索引, path 签章路径, box 页面绝对裁剪框，nil表示清空Clip
+// 入参: ctx 取消上下文, page 页面索引, path 签章路径, box 页面绝对裁剪框，nil表示清空Clip
 // 返回: error 修改或提交错误
 func (e *Editor) editSignatureStampCrop(ctx context.Context, page int, path ObjectPath, box *Box) error {
 	if ctx == nil {
@@ -1318,7 +1310,7 @@ func (e *Editor) editSignatureStampCrop(ctx context.Context, page int, path Obje
 }
 
 // copySignatureStampPaths 扫描全部签名标识上限并在对应Signature.xml中批量克隆StampAnnot，同步更新Signatures.xml的MaxSignId
-// 入参: ctx 取消Context, srcPage 源页索引, paths 源签章路径列表, dstPage 目标页索引, dx 横向位移, dy 纵向位移
+// 入参: ctx 取消上下文, srcPage 源页索引, paths 源签章路径列表, dstPage 目标页索引, dx 横向位移, dy 纵向位移
 // 返回: []ObjectPath 新签章路径列表, error 克隆或提交错误
 func (e *Editor) copySignatureStampPaths(ctx context.Context, srcPage int, paths []ObjectPath, dstPage int, dx, dy float64) ([]ObjectPath, error) {
 	if ctx == nil {
@@ -1504,7 +1496,7 @@ func (e *Editor) copySignatureStampPaths(ctx context.Context, srcPage int, paths
 }
 
 // commitSignatureStampChanges 隔离共享签名描述、校验受保护依赖并原子提交资源快照
-// 入参: ctx 取消Context, reader 独立快照阅读器, listName 签名列表路径, listData 签名列表原文, changes 按签名标识保存的修改, maxSignID 需同步更新的MaxSignId
+// 入参: ctx 取消上下文, reader 独立快照阅读器, listName 签名列表路径, listData 签名列表原文, changes 按签名标识保存的修改, maxSignID 需同步更新的MaxSignId
 // 返回: error 依赖、版本或提交错误
 func (e *Editor) commitSignatureStampChanges(ctx context.Context, reader *Reader, listName string, listData []byte, changes map[string][]byte, maxSignID string) error {
 	if len(changes) == 0 {

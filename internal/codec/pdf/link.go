@@ -24,12 +24,6 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// PDF链接区域的边数与四边形细分上限
-const (
-	LinkEdgeLimit = 4096
-	LinkQuadLimit = 65536
-)
-
 // linkTolerance 链接区域曲线逼近误差，单位为毫米
 const linkTolerance = 0.01
 
@@ -46,7 +40,7 @@ type linkCross struct {
 }
 
 // ActionRegion 将非零绕行区域分解为PDF链接四边形，保留空洞和相交轮廓
-// 入参: ctx 取消Context, outline 页面SVG路径, pageH 页面高度
+// 入参: ctx 取消上下文, outline 页面SVG路径, pageH 页面高度
 // 返回: *pdfgo.LinkRegion 链接区域，nil表示沿用矩形, error 解析或复杂度错误
 func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.LinkRegion, error) {
 	if outline == "" {
@@ -58,9 +52,6 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 	path, err := gfxgo.ParseSVGPath(outline)
 	if err != nil {
 		return nil, err
-	}
-	if path.Len() > LinkEdgeLimit {
-		return nil, fmt.Errorf("PDF link region exceeds edge limit")
 	}
 	if _, ok := path.Rect(); ok {
 		return nil, nil
@@ -135,9 +126,6 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 					return nil, fmt.Errorf("invalid PDF link intersection")
 				}
 				levels = append(levels, y)
-				if len(levels) > LinkQuadLimit {
-					return nil, fmt.Errorf("PDF link region exceeds intersection limit")
-				}
 			}
 		}
 	}
@@ -180,9 +168,6 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 				a, b := edges[left], edges[cross.edge]
 				quad := [4]pdfgo.Point{{X: a.x(low), Y: low}, {X: b.x(low), Y: low}, {X: b.x(high), Y: high}, {X: a.x(high), Y: high}}
 				region.Quads = appendLinkQuad(region.Quads, quad)
-				if len(region.Quads) > LinkQuadLimit {
-					return nil, fmt.Errorf("PDF link region exceeds quadrilateral limit")
-				}
 			}
 		}
 	}
@@ -192,14 +177,13 @@ func ActionRegion(ctx context.Context, outline string, pageH float64) (*pdfgo.Li
 	return linkRegionBounds(region.Quads), nil
 }
 
-// FlattenLink 在取消和数量限制内将动作路径展开为闭合折线路径
-// 入参: ctx 取消Context, path 页面路径
-// 返回: gfxgo.Path 闭合折线路径, error 精度或复杂度错误
+// FlattenLink 在取消与曲线递归深度保护内将动作路径展开为闭合折线路径
+// 入参: ctx 取消上下文, path 页面路径
+// 返回: gfxgo.Path 闭合折线路径, error 精度或取消错误
 func FlattenLink(ctx context.Context, path gfxgo.Path) (gfxgo.Path, error) {
 	curves := path.ToCurves(linkTolerance / 2)
 	var out gfxgo.PathBuilder
 	var current, start gfxgo.Point
-	count := 0
 	var flatten func([]gfxgo.Point, int) error
 	flatten = func(points []gfxgo.Point, depth int) error {
 		if err := ctx.Err(); err != nil {
@@ -220,10 +204,6 @@ func FlattenLink(ctx context.Context, path gfxgo.Path) (gfxgo.Path, error) {
 			return fmt.Errorf("invalid PDF link curve")
 		}
 		if distance <= linkTolerance/2 {
-			count++
-			if count > LinkEdgeLimit {
-				return fmt.Errorf("PDF link region exceeds edge limit")
-			}
 			out.LineTo(last)
 			return nil
 		}

@@ -22,6 +22,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"reflect"
 	"slices"
@@ -29,13 +30,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-)
-
-// 发票读取限额
-const (
-	invoiceXMLLimit    = 16 << 20
-	invoiceTotalLimit  = 64 << 20
-	invoiceSourceLimit = 256
 )
 
 // InvoiceReport 保存当前文档及版本的提取结果，不代表验签或联网查验结论
@@ -289,16 +283,10 @@ func (r *Reader) InvoicesContext(ctx context.Context) (InvoiceReport, error) {
 	if r.versionInfo != nil {
 		report.Version = r.versionInfo.ID
 	}
-	total, count := 0, 0
 	seen := make(map[string][]int)
 	consume := func(source InvoiceSource, data []byte, readErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		count++
-		total += len(data)
-		if count > invoiceSourceLimit || total > invoiceTotalLimit {
-			return fmt.Errorf("invoice extraction limit exceeded")
 		}
 		if readErr != nil {
 			report.Issues = append(report.Issues, InvoiceIssue{Code: "read-error", Message: readErr.Error(), Source: source})
@@ -327,10 +315,6 @@ func (r *Reader) InvoicesContext(ctx context.Context) (InvoiceReport, error) {
 		}
 		source.FileLoc = resolved
 		if indexes, ok := seen[resolved]; ok {
-			count++
-			if count > invoiceSourceLimit {
-				return fmt.Errorf("invoice extraction limit exceeded")
-			}
 			for _, index := range indexes {
 				report.Invoices[index].Sources = append(report.Invoices[index].Sources, source)
 			}
@@ -381,9 +365,6 @@ func (r *Reader) InvoicesContext(ctx context.Context) (InvoiceReport, error) {
 		if err == nil {
 			err = invoiceExtensionData(ctx, data, location, consume)
 		}
-		if count > invoiceSourceLimit || total > invoiceTotalLimit {
-			return InvoiceReport{}, fmt.Errorf("invoice extraction limit exceeded")
-		}
 		if err != nil {
 			report.Issues = append(report.Issues, InvoiceIssue{Code: "invalid-data", Message: err.Error(), Source: InvoiceSource{Kind: "extension", FileLoc: location}})
 		}
@@ -428,9 +409,9 @@ func (r *Reader) InvoicesContext(ctx context.Context) (InvoiceReport, error) {
 	return report, nil
 }
 
-// invoiceData 有界读取包内候选载荷，解压及读取期间响应取消
+// invoiceData 读取包内候选载荷，解压及读取期间响应取消
 // 入参: ctx 取消上下文, location 规范化包内路径
-// 返回: []byte XML数据, error 路径、限额、读取或取消错误
+// 返回: []byte XML数据, error 路径、读取或取消错误
 func (r *Reader) invoiceData(ctx context.Context, location string) ([]byte, error) {
 	if !validPackagePath(location) {
 		return nil, fmt.Errorf("invalid invoice resource path")
@@ -440,12 +421,9 @@ func (r *Reader) invoiceData(ctx context.Context, location string) ([]byte, erro
 		return nil, err
 	}
 	defer stream.Close()
-	data, err := io.ReadAll(io.LimitReader(imageInput{ReadCloser: stream, ctx: ctx}, invoiceXMLLimit+1))
+	data, err := io.ReadAll(imageInput{ReadCloser: stream, ctx: ctx})
 	if err != nil {
 		return data, err
-	}
-	if len(data) > invoiceXMLLimit {
-		return data, fmt.Errorf("invoice XML size limit exceeded")
 	}
 	return data, ctx.Err()
 }
@@ -723,8 +701,8 @@ func (r *Reader) readInvoiceXML(ctx context.Context, data []byte, source Invoice
 						report.Issues = append(report.Issues, InvoiceIssue{Code: "invalid-reference", Message: "invoice text reference is missing or ambiguous", Source: factSource, Field: nodePath})
 						continue
 					}
-					if len(values[0]) > invoiceXMLLimit-total {
-						return fmt.Errorf("invoice extraction limit exceeded")
+					if len(values[0]) > math.MaxInt-total {
+						return fmt.Errorf("invoice text size overflow")
 					}
 					total += len(values[0])
 					fact.Value += values[0]
@@ -806,9 +784,6 @@ func (e *Editor) changeInvoiceSource(ctx context.Context, source InvoiceSource, 
 		objectReference = invoiceReferenceRoot(root)
 	}
 	if !remove {
-		if len(data) > invoiceXMLLimit {
-			return InvoiceSource{}, fmt.Errorf("invoice data limit exceeded")
-		}
 		if objectReference {
 			r, err := e.Reader(ctx)
 			if err != nil {
@@ -890,6 +865,7 @@ func (e *Editor) changeInvoiceSource(ctx context.Context, source InvoiceSource, 
 		files[base.reader.resolvePackagePath(key)] = value
 	}
 	view := base.reader.deriveView(files, base.reader.documentIndex, base.reader.selectedVersion)
+	defer view.releaseZipScratch()
 	if err := view.initRootContext(ctx); err != nil {
 		return InvoiceSource{}, err
 	}

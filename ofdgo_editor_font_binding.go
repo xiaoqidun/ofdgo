@@ -1268,6 +1268,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 		}
 	}
 	clean := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, deleted: maps.Clone(reader.currentDeleted()), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	defer clean.releaseZipScratch()
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}

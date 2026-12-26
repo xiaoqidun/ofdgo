@@ -155,42 +155,23 @@ func partitionPDFActions(ctx context.Context, renderer *Renderer, areas []pdfAct
 		if err != nil {
 			return nil, err
 		}
-		if len(result) > codecpdf.LinkEdgeLimit {
-			return nil, fmt.Errorf("PDF action partition exceeds region limit")
-		}
 	}
 	if len(remaining) != 0 {
 		result = append(result, pdfActionArea{Path: remaining, Actions: []pdfNavigationAction{action}})
 	}
-	if len(result) > codecpdf.LinkEdgeLimit {
-		return nil, fmt.Errorf("PDF action partition exceeds region limit")
-	}
-	edges := 0
-	for _, area := range result {
-		edges += len(area.Path)
-		if edges > codecpdf.LinkQuadLimit {
-			return nil, fmt.Errorf("PDF action partition exceeds total edge limit")
-		}
-	}
 	return result, ctx.Err()
 }
 
-// combinePDFActionRegion 对有界点击路径执行布尔运算，检查取消及中间结果规模
+// combinePDFActionRegion 对点击路径执行布尔运算并响应取消
 // 入参: ctx 取消上下文, geometry 几何后端, left 左路径, right 右路径, operation 运算类型
-// 返回: GeometryPath 结果路径, error 几何、复杂度或取消错误
+// 返回: GeometryPath 结果路径, error 几何或取消错误
 func combinePDFActionRegion(ctx context.Context, geometry GeometryBackend, left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(left) > codecpdf.LinkEdgeLimit || len(right) > codecpdf.LinkEdgeLimit {
-		return nil, fmt.Errorf("PDF action partition exceeds edge limit")
-	}
 	result, err := geometry.Combine(left, right, operation)
 	if err != nil {
 		return nil, err
-	}
-	if len(result) > codecpdf.LinkEdgeLimit {
-		return nil, fmt.Errorf("PDF action partition exceeds edge limit")
 	}
 	return result, ctx.Err()
 }
@@ -248,9 +229,6 @@ func (n *pdfNavigation) addActions(renderer *Renderer, page int, source actionSo
 			parsed, err := gfxgo.ParseSVGPath(outline)
 			if err != nil {
 				return err
-			}
-			if parsed.Len() > codecpdf.LinkEdgeLimit {
-				return fmt.Errorf("PDF link region exceeds edge limit")
 			}
 			parsed, err = codecpdf.FlattenLink(ctx, parsed)
 			if err != nil {

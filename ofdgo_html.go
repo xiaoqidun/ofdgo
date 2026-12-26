@@ -37,7 +37,7 @@ import (
 
 // HTML导出模式枚举与默认配置常量
 const (
-	// HTMLModeAuto 根据源文档自动选择最佳HTML模式（PPTX含动画或页面切换效果时选演示模式，其余选固定版式）
+	// HTMLModeAuto 根据源文档自动选择最佳HTML模式（多页PPTX或含动画、页面切换效果的PPTX选演示模式，其余DOCX、XLSX、单页静态PPTX与OFD选固定版式）
 	HTMLModeAuto HTMLMode = iota
 	// HTMLModeFixed 高保真固定版式单文件HTML
 	HTMLModeFixed
@@ -45,15 +45,14 @@ const (
 	HTMLModeFlow
 	// HTMLModeSlides 动态交互幻灯片HTML
 	HTMLModeSlides
-	htmlDefaultLang              = "zh-CN"
-	htmlMaxInlineAttachmentBytes = 10 << 20
-	htmlIconSide                 = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5.8 2.5v11"/></svg>`
-	htmlIconPrev                 = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`
-	htmlIconNext                 = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>`
-	htmlIconNotes                = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5 6h6M5 9.2h4"/></svg>`
-	htmlIconTheme                = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/></svg>`
-	htmlIconFS                   = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.8V3.5a1 1 0 0 1 1-1h2.3M10.2 2.5h2.3a1 1 0 0 1 1 1v2.3M13.5 10.2v2.3a1 1 0 0 1-1 1h-2.3M5.8 13.5H3.5a1 1 0 0 1-1-1v-2.3"/></svg>`
-	htmlIconClose                = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>`
+	htmlDefaultLang = "zh-CN"
+	htmlIconSide    = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M5.8 2.5v11"/></svg>`
+	htmlIconPrev    = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>`
+	htmlIconNext    = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>`
+	htmlIconNotes   = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5 6h6M5 9.2h4"/></svg>`
+	htmlIconTheme   = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/></svg>`
+	htmlIconFS      = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5.8V3.5a1 1 0 0 1 1-1h2.3M10.2 2.5h2.3a1 1 0 0 1 1 1v2.3M13.5 10.2v2.3a1 1 0 0 1-1 1h-2.3M5.8 13.5H3.5a1 1 0 0 1-1-1v-2.3"/></svg>`
+	htmlIconClose   = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>`
 )
 
 // 流式语义HTML内容块类型枚举
@@ -69,6 +68,7 @@ const (
 type HTMLMode uint8
 
 // HTMLOptions 配置HTML导出的版面模式、语言、交互与嵌入选项
+// TextAsPath仅在OOX源文档直出HTML的SVG内联阶段将文字转为矢量路径，原生OFD导出忽略该项
 type HTMLOptions struct {
 	Title                 string   `json:"title,omitempty"`
 	Lang                  string   `json:"lang,omitempty"`
@@ -214,7 +214,6 @@ type htmlFlowCSSFlags struct {
 	hasFooter  bool
 	hasAttach  bool
 	hasList    bool
-	singlePage bool
 	embed      bool
 }
 
@@ -515,7 +514,7 @@ func htmlDocumentTitle(reader *Reader, fallback string) string {
 	return "文档"
 }
 
-// htmlCollectAttachments 收集OFD文档附件清单及安全阈值内的内联下载数据URI
+// htmlCollectAttachments 收集OFD文档附件清单及内联下载数据URI
 // 入参: ctx 取消上下文, reader OFD阅读器
 // 返回: []htmlAttachmentItem 附件列表, map[string]htmlAttachmentItem 按原始与规范ID索引的附件映射
 func htmlCollectAttachments(ctx context.Context, reader *Reader) ([]htmlAttachmentItem, map[string]htmlAttachmentItem) {
@@ -549,9 +548,7 @@ func htmlCollectAttachments(ctx context.Context, reader *Reader) ([]htmlAttachme
 		if att.ID != "" {
 			if data, dErr := reader.AttachmentDataContext(ctx, att.ID); dErr == nil && len(data) > 0 {
 				item.sizeBytes = int64(len(data))
-				if len(data) <= htmlMaxInlineAttachmentBytes {
-					item.dataURI = "data:application/octet-stream;base64," + base64.StdEncoding.EncodeToString(data)
-				}
+				item.dataURI = "data:application/octet-stream;base64," + base64.StdEncoding.EncodeToString(data)
 			}
 		}
 		items = append(items, item)
@@ -678,7 +675,7 @@ func htmlWriteOutlineCSS(bw *bufio.Writer, includePill bool) {
 	} else {
 		_, _ = bw.WriteString(`html[data-embed="1"] .ofd-side,html[data-embed="1"] .ofd-toggle{display:none!important}`)
 	}
-	_, _ = bw.WriteString(`@media(max-width:1040px){.ofd-side{position:fixed;top:0;left:0;bottom:0;height:auto;z-index:40;width:min(248px,80vw);min-width:0;background:var(--glass);backdrop-filter:blur(18px);border-right:1px solid var(--border);box-shadow:8px 0 30px rgba(15,23,42,.12);transform:translateX(-100%);opacity:1;padding:8px;pointer-events:auto}.ofd-side.collapsed{width:min(248px,80vw);min-width:0;padding:8px;border-right-width:1px;opacity:1}.ofd-side.open{transform:translateX(0)}.ofd-toggle{display:inline-flex}}`)
+	_, _ = bw.WriteString(`@media(max-width:1040px){.ofd-side{position:fixed;top:0;left:0;bottom:0;height:auto;z-index:40;width:min(248px,80vw);min-width:0;background:var(--glass);backdrop-filter:blur(18px);border-right:1px solid var(--border);box-shadow:8px 0 30px rgba(15,23,42,.12);transform:translateX(-100%);opacity:1;padding:8px;overflow:auto;pointer-events:auto}.ofd-side.collapsed{width:min(248px,80vw);min-width:0;padding:8px;border-right-width:1px;opacity:1;overflow:auto;pointer-events:auto}.ofd-side.open{transform:translateX(0)}.ofd-toggle{display:inline-flex}}`)
 }
 
 // htmlWriteOutlineSidebar 写出左下角目录唤醒浮标、抽屉蒙层、布局容器与左侧可折叠目录导航栏
@@ -699,16 +696,16 @@ func htmlWriteOutlineSidebar(bw *bufio.Writer, outlines []htmlOutlineNode, showP
 	_, _ = bw.WriteString(`</aside>`)
 }
 
-// htmlWriteOutlineToggleScript 写出宽屏折叠、1040px窄屏抽屉、URL参数及iframe宿主postMessage联动脚本
+// htmlWriteOutlineToggleScript 写出宽屏目录折叠与1040px窄屏抽屉交互脚本
 // 入参: bw 输出缓冲写入器, isFixed 是否为固定版式（启用滚动页码胶囊）, pageCount 页面总数
 func htmlWriteOutlineToggleScript(bw *bufio.Writer, isFixed bool, pageCount int) {
 	if isFixed {
 		_, _ = bw.WriteString(`<div id="ofdPill" class="ofd-pill">1 / `)
 		_, _ = bw.WriteString(strconv.Itoa(max(pageCount, 1)))
-		_, _ = bw.WriteString(`</div><script>(function(){var q=new URLSearchParams(location.search);if(q.get('embed')==='1')document.documentElement.setAttribute('data-embed','1');if(q.get('theme'))document.documentElement.setAttribute('data-theme',q.get('theme'));var b=document.getElementById('ofdToggle'),c=document.getElementById('ofdCollapse'),s=document.getElementById('ofdSide'),k=document.getElementById('ofdBackdrop'),pill=document.getElementById('ofdPill'),pages=Array.from(document.querySelectorAll('.ofd-page')),links=Array.from(document.querySelectorAll('.ofd-ol-item')),mq=window.matchMedia('(max-width:1040px)'),cur=0,hideT=0;function post(t,p){if(window.parent!==window)window.parent.postMessage({source:'doc-preview',type:t,payload:p},'*');}function sync(){if(mq.matches){if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}}function toggle(f){if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b)b.onclick=function(){toggle(true);};if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};function setCur(i){if(i<0||i>=pages.length)return;cur=i;if(pill)pill.textContent=(cur+1)+' / '+pages.length;links.forEach(function(a){a.classList.toggle('active',Number(a.getAttribute('data-target-page'))===cur);});post('page',{page:cur+1,total:pages.length});}function goTo(i){if(i<0||i>=pages.length)return;pages[i].scrollIntoView({behavior:'smooth',block:'start'});setCur(i);}links.forEach(function(a){a.addEventListener('click',function(){if(mq.matches)toggle(false);});});window.addEventListener('scroll',function(){if(pill&&pages.length>1){pill.classList.add('show');clearTimeout(hideT);hideT=setTimeout(function(){pill.classList.remove('show');},1200);}var mid=window.innerHeight*0.35;pages.forEach(function(p,i){var r=p.getBoundingClientRect();if(r.top<=mid&&r.bottom>mid)setCur(i);});},{passive:true});window.addEventListener('message',function(e){var m=e.data;if(!m||m.target!=='doc-preview')return;if(m.cmd==='goto')goTo(Number(m.page)-1);else if(m.cmd==='prev')goTo(cur-1);else if(m.cmd==='next')goTo(cur+1);else if(m.cmd==='toggleOutline')toggle();else if(m.cmd==='theme'){if(m.value==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');}});mq.addEventListener&&mq.addEventListener('change',sync);sync();if(window.ResizeObserver){new ResizeObserver(function(){post('resize',{height:document.documentElement.scrollHeight});}).observe(document.body);}post('ready',{mode:'fixed',pages:pages.length});})();</script>`)
+		_, _ = bw.WriteString(`</div><script>(function(){var b=document.getElementById('ofdToggle'),c=document.getElementById('ofdCollapse'),s=document.getElementById('ofdSide'),k=document.getElementById('ofdBackdrop'),pill=document.getElementById('ofdPill'),pages=Array.from(document.querySelectorAll('.ofd-page')),links=Array.from(document.querySelectorAll('.ofd-ol-item')),mq=window.matchMedia('(max-width:1040px)'),hideT=0;function sync(){if(!s)return;if(mq.matches){s.classList.remove('collapsed');if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}}function toggle(f){if(!s)return;if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b)b.onclick=function(){toggle(true);};if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};function setCur(i){if(i<0||i>=pages.length)return;if(pill)pill.textContent=(i+1)+' / '+pages.length;links.forEach(function(a){a.classList.toggle('active',a.hasAttribute('data-target-page')&&Number(a.getAttribute('data-target-page'))===i);});}links.forEach(function(a){a.addEventListener('click',function(){if(mq.matches)toggle(false);});});window.addEventListener('scroll',function(){if(pill&&pages.length>1){pill.classList.add('show');clearTimeout(hideT);hideT=setTimeout(function(){pill.classList.remove('show');},1200);}var mid=window.innerHeight*0.35;pages.forEach(function(p,i){var r=p.getBoundingClientRect();if(r.top<=mid&&r.bottom>mid)setCur(i);});},{passive:true});mq.addEventListener&&mq.addEventListener('change',sync);sync();})();</script>`)
 		return
 	}
-	_, _ = bw.WriteString(`<script>(function(){var q=new URLSearchParams(location.search);if(q.get('embed')==='1')document.documentElement.setAttribute('data-embed','1');if(q.get('theme'))document.documentElement.setAttribute('data-theme',q.get('theme'));var b=document.getElementById('ofdToggle'),c=document.getElementById('ofdCollapse'),s=document.getElementById('ofdSide'),k=document.getElementById('ofdBackdrop'),links=Array.from(document.querySelectorAll('.ofd-ol-item')),mq=window.matchMedia('(max-width:1040px)');function post(t,p){if(window.parent!==window)window.parent.postMessage({source:'doc-preview',type:t,payload:p},'*');}function sync(){if(mq.matches){if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}}function toggle(f){if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b)b.onclick=function(){toggle(true);};if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};links.forEach(function(a){a.addEventListener('click',function(){links.forEach(function(x){x.classList.remove('active');});a.classList.add('active');if(mq.matches)toggle(false);});});window.addEventListener('message',function(e){var m=e.data;if(!m||m.target!=='doc-preview')return;if(m.cmd==='toggleOutline')toggle();else if(m.cmd==='theme'){if(m.value==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');}else if(m.cmd==='goto'){var el=document.getElementById('page-'+m.page);if(el)el.scrollIntoView({behavior:'smooth'});}});mq.addEventListener&&mq.addEventListener('change',sync);sync();if(window.ResizeObserver){new ResizeObserver(function(){post('resize',{height:document.documentElement.scrollHeight});}).observe(document.body);}post('ready',{mode:'flow'});})();</script>`)
+	_, _ = bw.WriteString(`<script>(function(){var b=document.getElementById('ofdToggle'),c=document.getElementById('ofdCollapse'),s=document.getElementById('ofdSide'),k=document.getElementById('ofdBackdrop'),links=Array.from(document.querySelectorAll('.ofd-ol-item')),mq=window.matchMedia('(max-width:1040px)');function sync(){if(!s)return;if(mq.matches){s.classList.remove('collapsed');if(k)k.classList.toggle('open',s.classList.contains('open'));}else{if(k)k.classList.remove('open');s.classList.remove('open');if(b)b.classList.toggle('show',s.classList.contains('collapsed'));}}function toggle(f){if(!s)return;if(mq.matches){var v=typeof f==='boolean'?f:!s.classList.contains('open');s.classList.toggle('open',v);}else{var col=typeof f==='boolean'?!f:!s.classList.contains('collapsed');s.classList.toggle('collapsed',col);}sync();}if(b)b.onclick=function(){toggle(true);};if(c)c.onclick=function(){toggle(false);};if(k)k.onclick=function(){toggle(false);};links.forEach(function(a){a.addEventListener('click',function(){links.forEach(function(x){x.classList.remove('active');});a.classList.add('active');if(mq.matches)toggle(false);});});mq.addEventListener&&mq.addEventListener('change',sync);sync();})();</script>`)
 }
 
 // htmlWriteNoteAside 写出带可选作者前缀的备注或批注侧栏卡片
@@ -1226,7 +1223,7 @@ func htmlInjectSVGOverlaysWithContext(svgRaw string, pageBox Box, pageText *Page
 					}
 				}
 			}
-			if href == "" && strings.TrimSpace(lk.Attachment) != "" {
+			if href == "" && len(attachByID) > 0 && strings.TrimSpace(lk.Attachment) != "" {
 				if att, ok := attachByID[lk.Attachment]; ok {
 					href = "#" + att.safeID
 					titleText = "附件: " + att.name
@@ -1510,34 +1507,228 @@ func htmlBuildPathGeometry(p ooxExtractedPath) gfxgo.Path {
 	return pb.Build()
 }
 
-// htmlDirectPathsToSVG 将提取出的矢量路径与可选二维文本直接序列化为轻量化标准内联SVG片段
-// 入参: paths 矢量路径切片, texts 可选二维文本切片, boundsPt 局部裁剪包围盒pt, className CSS类名, ariaLabel 可选无障碍标签
+// htmlPathsCanUseSceneSVG 判断矢量路径集合是否可直接由gfxgo/svg矢量编码保留纯色、渐变与图案
+// 入参: paths 路径集合
+// 返回: bool 是否可交由gfxgo/svg编码
+func htmlPathsCanUseSceneSVG(paths []ooxExtractedPath) bool {
+	for _, p := range paths {
+		if p.fill != nil && p.fill.Kind == ooxgo.ScenePaintSweep {
+			return false
+		}
+		if p.stroke != nil && p.stroke.Paint.Kind == ooxgo.ScenePaintSweep {
+			return false
+		}
+	}
+	return true
+}
+
+// htmlAppendSVGGradientStops 向SVG渐变定义写入标准stop节点序列
+// 入参: defs 定义缓冲, stops 渐变停靠点切片
+func htmlAppendSVGGradientStops(defs *strings.Builder, stops []ooxgo.SceneGradientStop) {
+	sorted := make([]ooxgo.SceneGradientStop, len(stops))
+	copy(sorted, stops)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Offset < sorted[j].Offset })
+	for _, st := range sorted {
+		off := min(max(st.Offset, 0.0), 1.0) * 100.0
+		hex, op := ooxFormatSVGColor(st.Color)
+		defs.WriteString(`<stop offset="`)
+		defs.WriteString(htmlFormatNonNegMM(off))
+		defs.WriteString(`%" stop-color="`)
+		defs.WriteString(hex)
+		defs.WriteByte('"')
+		if op < 0.995 {
+			defs.WriteString(` stop-opacity="`)
+			defs.WriteString(htmlFormatNonNegMM(op))
+			defs.WriteByte('"')
+		}
+		defs.WriteString(`/>`)
+	}
+}
+
+// htmlEncodeDirectSVGPaint 将场景画刷编码为SVG fill/stroke属性值并按需向defs注册渐变或图案定义
+// 入参: paint 场景画刷, ox/oy 局部原点偏移pt, idPrefix 唯一ID前缀, defSeq 定义序号指针, defs 定义缓冲
+// 返回: string 颜色或url(#...)值, float64 不透明度, bool 是否有效可见
+func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix string, defSeq *int, defs *strings.Builder) (string, float64, bool) {
+	if paint == nil || paint.Kind == ooxgo.ScenePaintNone {
+		return "none", 1.0, false
+	}
+	spreadAttr := func(sp gfxgo.SpreadMode) string {
+		switch sp {
+		case gfxgo.SpreadRepeat:
+			return ` spreadMethod="repeat"`
+		case gfxgo.SpreadReflect:
+			return ` spreadMethod="reflect"`
+		default:
+			return ""
+		}
+	}
+	switch paint.Kind {
+	case ooxgo.ScenePaintSolid:
+		if paint.Color.A <= 1e-6 {
+			return "none", 0, false
+		}
+		hex, op := ooxFormatSVGColor(paint.Color)
+		return hex, op, true
+	case ooxgo.ScenePaintLinear:
+		if len(paint.Stops) == 0 {
+			return "none", 0, false
+		}
+		*defSeq++
+		id := idPrefix + "d" + strconv.Itoa(*defSeq)
+		defs.WriteString(`<linearGradient id="`)
+		defs.WriteString(html.EscapeString(id))
+		defs.WriteString(`" gradientUnits="userSpaceOnUse" x1="`)
+		defs.WriteString(htmlFormatMM(paint.Start.X - ox))
+		defs.WriteString(`" y1="`)
+		defs.WriteString(htmlFormatMM(paint.Start.Y - oy))
+		defs.WriteString(`" x2="`)
+		defs.WriteString(htmlFormatMM(paint.End.X - ox))
+		defs.WriteString(`" y2="`)
+		defs.WriteString(htmlFormatMM(paint.End.Y - oy))
+		defs.WriteByte('"')
+		defs.WriteString(spreadAttr(paint.Spread))
+		defs.WriteByte('>')
+		htmlAppendSVGGradientStops(defs, paint.Stops)
+		defs.WriteString(`</linearGradient>`)
+		return "url(#" + id + ")", 1.0, true
+	case ooxgo.ScenePaintRadial, ooxgo.ScenePaintPathGradient:
+		if len(paint.Stops) == 0 {
+			return "none", 0, false
+		}
+		cx, cy := paint.End.X-ox, paint.End.Y-oy
+		fx, fy := paint.Start.X-ox, paint.Start.Y-oy
+		r := paint.Radius
+		if paint.Kind == ooxgo.ScenePaintPathGradient && !paint.Bounds.Empty() {
+			center, pr := ooxPathGradientCenterRadius(paint.Bounds, paint.FillToRect)
+			cx, cy = center.X-ox, center.Y-oy
+			fx, fy = cx, cy
+			r = pr
+		}
+		if r <= 0 {
+			r = 1.0
+		}
+		*defSeq++
+		id := idPrefix + "d" + strconv.Itoa(*defSeq)
+		defs.WriteString(`<radialGradient id="`)
+		defs.WriteString(html.EscapeString(id))
+		defs.WriteString(`" gradientUnits="userSpaceOnUse" cx="`)
+		defs.WriteString(htmlFormatMM(cx))
+		defs.WriteString(`" cy="`)
+		defs.WriteString(htmlFormatMM(cy))
+		defs.WriteString(`" r="`)
+		defs.WriteString(htmlFormatNonNegMM(r))
+		defs.WriteString(`" fx="`)
+		defs.WriteString(htmlFormatMM(fx))
+		defs.WriteString(`" fy="`)
+		defs.WriteString(htmlFormatMM(fy))
+		defs.WriteByte('"')
+		if paint.StartRadius > 0 {
+			defs.WriteString(` fr="`)
+			defs.WriteString(htmlFormatNonNegMM(paint.StartRadius))
+			defs.WriteByte('"')
+		}
+		defs.WriteString(spreadAttr(paint.Spread))
+		defs.WriteByte('>')
+		htmlAppendSVGGradientStops(defs, paint.Stops)
+		defs.WriteString(`</radialGradient>`)
+		return "url(#" + id + ")", 1.0, true
+	case ooxgo.ScenePaintPattern:
+		bits, ok := ooxgo.PatternBits(paint.Pattern)
+		if !ok {
+			bits, _ = ooxgo.PatternBits("pct50")
+		}
+		*defSeq++
+		id := idPrefix + "d" + strconv.Itoa(*defSeq)
+		fgHex, fgOp := ooxFormatSVGColor(paint.Color)
+		bgHex, bgOp := ooxFormatSVGColor(paint.BgColor)
+		defs.WriteString(`<pattern id="`)
+		defs.WriteString(html.EscapeString(id))
+		defs.WriteString(`" width="6" height="6" patternUnits="userSpaceOnUse">`)
+		if bgOp > 0.005 {
+			defs.WriteString(`<rect width="6" height="6" fill="`)
+			defs.WriteString(bgHex)
+			defs.WriteByte('"')
+			if bgOp < 0.995 {
+				defs.WriteString(` fill-opacity="`)
+				defs.WriteString(htmlFormatNonNegMM(bgOp))
+				defs.WriteByte('"')
+			}
+			defs.WriteString(`/>`)
+		}
+		if fgOp > 0.005 {
+			for y := range 8 {
+				for x := range 8 {
+					if (bits[y]>>(7-uint(x)))&1 == 0 {
+						continue
+					}
+					defs.WriteString(`<rect x="`)
+					defs.WriteString(htmlFormatNonNegMM(float64(x) * 0.75))
+					defs.WriteString(`" y="`)
+					defs.WriteString(htmlFormatNonNegMM(float64(y) * 0.75))
+					defs.WriteString(`" width="0.75" height="0.75" fill="`)
+					defs.WriteString(fgHex)
+					defs.WriteByte('"')
+					if fgOp < 0.995 {
+						defs.WriteString(` fill-opacity="`)
+						defs.WriteString(htmlFormatNonNegMM(fgOp))
+						defs.WriteByte('"')
+					}
+					defs.WriteString(`/>`)
+				}
+			}
+		}
+		defs.WriteString(`</pattern>`)
+		return "url(#" + id + ")", 1.0, true
+	case ooxgo.ScenePaintImage:
+		if len(paint.ImageData) == 0 {
+			return "none", 0, false
+		}
+		w := max(paint.Bounds.Width(), 8.0)
+		h := max(paint.Bounds.Height(), 8.0)
+		*defSeq++
+		id := idPrefix + "d" + strconv.Itoa(*defSeq)
+		mime := htmlImageMIMEByFormat(paint.ImageFormat)
+		defs.WriteString(`<pattern id="`)
+		defs.WriteString(html.EscapeString(id))
+		defs.WriteString(`" patternUnits="userSpaceOnUse" x="`)
+		defs.WriteString(htmlFormatMM(paint.Bounds.Min.X - ox))
+		defs.WriteString(`" y="`)
+		defs.WriteString(htmlFormatMM(paint.Bounds.Min.Y - oy))
+		defs.WriteString(`" width="`)
+		defs.WriteString(htmlFormatNonNegMM(w))
+		defs.WriteString(`" height="`)
+		defs.WriteString(htmlFormatNonNegMM(h))
+		defs.WriteString(`"><image width="`)
+		defs.WriteString(htmlFormatNonNegMM(w))
+		defs.WriteString(`" height="`)
+		defs.WriteString(htmlFormatNonNegMM(h))
+		defs.WriteString(`" preserveAspectRatio="none" href="data:`)
+		defs.WriteString(mime)
+		defs.WriteString(`;base64,`)
+		defs.WriteString(base64.StdEncoding.EncodeToString(paint.ImageData))
+		defs.WriteString(`"/></pattern>`)
+		return "url(#" + id + ")", 1.0, true
+	default:
+		if c := ooxPaintPrimaryColor(paint); c != nil {
+			hex, op := ooxFormatSVGColor(*c)
+			return hex, op, op > 1e-6
+		}
+		return "none", 0, false
+	}
+}
+
+// htmlDirectPathsToSVGWithPrefix 按指定唯一ID前缀将矢量路径与二维文本序列化为保留evenodd、渐变与图案的标准内联SVG片段
+// 入参: paths 矢量路径切片, texts 可选二维文本切片, boundsPt 局部裁剪包围盒pt, className CSS类名, ariaLabel 可选无障碍标签, idPrefix 唯一ID前缀
 // 返回: string 内联SVG标签片段
-func htmlDirectPathsToSVG(paths []ooxExtractedPath, texts []ooxExtractedText, boundsPt gfxgo.Rect, className, ariaLabel string) string {
+func htmlDirectPathsToSVGWithPrefix(paths []ooxExtractedPath, texts []ooxExtractedText, boundsPt gfxgo.Rect, className, ariaLabel, idPrefix string) string {
 	w := boundsPt.Width()
 	h := boundsPt.Height()
 	if !finite(w) || !finite(h) || w < 0.5 || h < 0.5 {
 		return ""
 	}
-	var sb strings.Builder
-	sb.WriteString(`<svg`)
-	if className != "" {
-		sb.WriteString(` class="`)
-		sb.WriteString(html.EscapeString(className))
-		sb.WriteByte('"')
-	}
-	if ariaLabel != "" {
-		sb.WriteString(` role="img" aria-label="`)
-		sb.WriteString(html.EscapeString(ariaLabel))
-		sb.WriteByte('"')
-	}
-	sb.WriteString(` xmlns="http://www.w3.org/2000/svg" viewBox="0 0 `)
-	sb.WriteString(htmlFormatNonNegMM(w))
-	sb.WriteByte(' ')
-	sb.WriteString(htmlFormatNonNegMM(h))
-	sb.WriteString(`" style="width:min(100%,`)
-	sb.WriteString(htmlFormatNonNegMM(w))
-	sb.WriteString(`pt);height:auto;display:block;margin:0 auto">`)
+	var defs strings.Builder
+	var body strings.Builder
+	defSeq := 0
 	ox, oy := boundsPt.Min.X, boundsPt.Min.Y
 	hasBody := false
 	for _, p := range paths {
@@ -1589,54 +1780,55 @@ func htmlDirectPathsToSVG(paths []ooxExtractedPath, texts []ooxExtractedText, bo
 			continue
 		}
 		hasBody = true
-		sb.WriteString(`<path d="`)
-		sb.WriteString(d.String())
-		sb.WriteByte('"')
+		body.WriteString(`<path d="`)
+		body.WriteString(d.String())
+		body.WriteByte('"')
 		if p.fill != nil {
-			if c := ooxPaintPrimaryColor(p.fill); c != nil {
-				hex, op := ooxFormatSVGColor(*c)
-				sb.WriteString(` fill="`)
-				sb.WriteString(hex)
-				sb.WriteByte('"')
+			if fillVal, op, ok := htmlEncodeDirectSVGPaint(p.fill, ox, oy, idPrefix, &defSeq, &defs); ok {
+				body.WriteString(` fill="`)
+				body.WriteString(fillVal)
+				body.WriteByte('"')
 				if op < 0.995 {
-					sb.WriteString(` fill-opacity="`)
-					sb.WriteString(htmlFormatNonNegMM(op))
-					sb.WriteByte('"')
+					body.WriteString(` fill-opacity="`)
+					body.WriteString(htmlFormatNonNegMM(op))
+					body.WriteByte('"')
+				}
+				if p.fillRule == gfxgo.FillEvenOdd {
+					body.WriteString(` fill-rule="evenodd"`)
 				}
 			} else {
-				sb.WriteString(` fill="none"`)
+				body.WriteString(` fill="none"`)
 			}
 		} else {
-			sb.WriteString(` fill="none"`)
+			body.WriteString(` fill="none"`)
 		}
 		if p.stroke != nil {
-			if c := ooxPaintPrimaryColor(&p.stroke.Paint); c != nil {
-				hex, op := ooxFormatSVGColor(*c)
-				sb.WriteString(` stroke="`)
-				sb.WriteString(hex)
-				sb.WriteByte('"')
+			if strokeVal, op, ok := htmlEncodeDirectSVGPaint(&p.stroke.Paint, ox, oy, idPrefix, &defSeq, &defs); ok {
+				body.WriteString(` stroke="`)
+				body.WriteString(strokeVal)
+				body.WriteByte('"')
 				if op < 0.995 {
-					sb.WriteString(` stroke-opacity="`)
-					sb.WriteString(htmlFormatNonNegMM(op))
-					sb.WriteByte('"')
+					body.WriteString(` stroke-opacity="`)
+					body.WriteString(htmlFormatNonNegMM(op))
+					body.WriteByte('"')
 				}
 				sw := max(p.stroke.Width, 0.4)
-				sb.WriteString(` stroke-width="`)
-				sb.WriteString(htmlFormatNonNegMM(sw))
-				sb.WriteByte('"')
+				body.WriteString(` stroke-width="`)
+				body.WriteString(htmlFormatNonNegMM(sw))
+				body.WriteByte('"')
 				if len(p.stroke.Dash) > 0 {
-					sb.WriteString(` stroke-dasharray="`)
+					body.WriteString(` stroke-dasharray="`)
 					for di, dv := range p.stroke.Dash {
 						if di > 0 {
-							sb.WriteByte(' ')
+							body.WriteByte(' ')
 						}
-						sb.WriteString(htmlFormatNonNegMM(dv))
+						body.WriteString(htmlFormatNonNegMM(dv))
 					}
-					sb.WriteByte('"')
+					body.WriteByte('"')
 				}
 			}
 		}
-		sb.WriteString(`/>`)
+		body.WriteString(`/>`)
 	}
 	for _, tx := range texts {
 		txt := strings.TrimSpace(tx.text)
@@ -1655,43 +1847,68 @@ func htmlDirectPathsToSVG(paths []ooxExtractedPath, texts []ooxExtractedText, bo
 			fam = "Cambria Math,serif"
 		}
 		hexClr, op := ooxFormatSVGColor(tx.color)
-		sb.WriteString(`<text x="`)
-		sb.WriteString(htmlFormatMM(x))
-		sb.WriteString(`" y="`)
-		sb.WriteString(htmlFormatMM(y))
-		sb.WriteString(`" font-family="`)
-		sb.WriteString(html.EscapeString(fam))
-		sb.WriteString(`" font-size="`)
-		sb.WriteString(htmlFormatNonNegMM(fs))
-		sb.WriteString(`" fill="`)
-		sb.WriteString(hexClr)
-		sb.WriteByte('"')
+		body.WriteString(`<text x="`)
+		body.WriteString(htmlFormatMM(x))
+		body.WriteString(`" y="`)
+		body.WriteString(htmlFormatMM(y))
+		body.WriteString(`" font-family="`)
+		body.WriteString(html.EscapeString(fam))
+		body.WriteString(`" font-size="`)
+		body.WriteString(htmlFormatNonNegMM(fs))
+		body.WriteString(`" fill="`)
+		body.WriteString(hexClr)
+		body.WriteByte('"')
 		if op < 0.995 {
-			sb.WriteString(` fill-opacity="`)
-			sb.WriteString(htmlFormatNonNegMM(op))
-			sb.WriteByte('"')
+			body.WriteString(` fill-opacity="`)
+			body.WriteString(htmlFormatNonNegMM(op))
+			body.WriteByte('"')
 		}
 		if tx.bold {
-			sb.WriteString(` font-weight="bold"`)
+			body.WriteString(` font-weight="bold"`)
 		}
 		if tx.italic {
-			sb.WriteString(` font-style="italic"`)
+			body.WriteString(` font-style="italic"`)
 		}
-		sb.WriteByte('>')
-		sb.WriteString(html.EscapeString(txt))
-		sb.WriteString(`</text>`)
+		body.WriteByte('>')
+		body.WriteString(html.EscapeString(txt))
+		body.WriteString(`</text>`)
 	}
 	if !hasBody {
 		return ""
 	}
+	var sb strings.Builder
+	sb.WriteString(`<svg`)
+	if className != "" {
+		sb.WriteString(` class="`)
+		sb.WriteString(html.EscapeString(className))
+		sb.WriteByte('"')
+	}
+	if ariaLabel != "" {
+		sb.WriteString(` role="img" aria-label="`)
+		sb.WriteString(html.EscapeString(ariaLabel))
+		sb.WriteByte('"')
+	}
+	sb.WriteString(` xmlns="http://www.w3.org/2000/svg" viewBox="0 0 `)
+	sb.WriteString(htmlFormatNonNegMM(w))
+	sb.WriteByte(' ')
+	sb.WriteString(htmlFormatNonNegMM(h))
+	sb.WriteString(`" style="width:min(100%,`)
+	sb.WriteString(htmlFormatNonNegMM(w))
+	sb.WriteString(`pt);height:auto;display:block;margin:0 auto">`)
+	if defs.Len() > 0 {
+		sb.WriteString(`<defs>`)
+		sb.WriteString(defs.String())
+		sb.WriteString(`</defs>`)
+	}
+	sb.WriteString(body.String())
 	sb.WriteString(`</svg>`)
 	return sb.String()
 }
 
-// htmlPathsToInlineSVG 将一组矢量路径按gfxgo矢量编码优先转换为响应式嵌入式内联SVG片段
-// 入参: ctx 取消上下文, paths 矢量路径切片, texts 可选附带文本切片, boundsPt 原始包围盒pt, className CSS类名, ariaLabel 可选无障碍标签
+// htmlPathsToInlineSVGWithPrefix 按唯一ID前缀将矢量路径转换为保留evenodd、渐变与图案的内联SVG片段
+// 入参: ctx 取消上下文, paths 矢量路径切片, texts 可选附带文本切片, boundsPt 原始包围盒pt, className CSS类名, ariaLabel 可选无障碍标签, idPrefix 唯一ID前缀
 // 返回: string 内联SVG标签片段
-func htmlPathsToInlineSVG(ctx context.Context, paths []ooxExtractedPath, texts []ooxExtractedText, boundsPt gfxgo.Rect, className, ariaLabel string) string {
+func htmlPathsToInlineSVGWithPrefix(ctx context.Context, paths []ooxExtractedPath, texts []ooxExtractedText, boundsPt gfxgo.Rect, className, ariaLabel, idPrefix string) string {
 	if len(paths) == 0 && len(texts) == 0 {
 		return ""
 	}
@@ -1708,7 +1925,7 @@ func htmlPathsToInlineSVG(ctx context.Context, paths []ooxExtractedPath, texts [
 	if rBounds.Width() < 1.0 || rBounds.Height() < 1.0 {
 		return ""
 	}
-	if len(paths) > 0 && !ooxPathHasUnsupportedSVG(paths) {
+	if len(paths) > 0 && htmlPathsCanUseSceneSVG(paths) {
 		rec := gfxgo.NewRecorder()
 		drewAny := false
 		for _, p := range paths {
@@ -1718,7 +1935,7 @@ func htmlPathsToInlineSVG(ctx context.Context, paths []ooxExtractedPath, texts [
 			}
 			if p.fill != nil {
 				if fp, ok := ooxScenePaintToGFX(ctx, *p.fill, 1.0); ok {
-					rec.Fill(gp, gfxgo.FillNonZero, fp)
+					rec.Fill(gp, p.fillRule, fp)
 					drewAny = true
 				}
 			}
@@ -1731,7 +1948,7 @@ func htmlPathsToInlineSVG(ctx context.Context, paths []ooxExtractedPath, texts [
 		}
 		if drewAny {
 			scene := rec.Finish()
-			if rawSVG, ok := ooxSceneToSVG(ctx, scene, rBounds, texts); ok && len(rawSVG) > 0 {
+			if rawSVG, ok := ooxSceneToSVGWithIDPrefix(ctx, scene, rBounds, texts, idPrefix); ok && len(rawSVG) > 0 {
 				s := string(rawSVG)
 				if idx := strings.Index(s, "<svg"); idx >= 0 {
 					s = s[idx:]
@@ -1756,7 +1973,7 @@ func htmlPathsToInlineSVG(ctx context.Context, paths []ooxExtractedPath, texts [
 			}
 		}
 	}
-	return htmlDirectPathsToSVG(paths, texts, rBounds, className, ariaLabel)
+	return htmlDirectPathsToSVGWithPrefix(paths, texts, rBounds, className, ariaLabel, idPrefix)
 }
 
 // htmlRectsOverlap 判断两个包围盒（包含零厚度水平或垂直线段）是否存在重叠或接触
@@ -1776,10 +1993,10 @@ func htmlRectUnion(a, b gfxgo.Rect) gfxgo.Rect {
 	}
 }
 
-// htmlClusterVectorPaths 将页面剩余的视觉矢量路径（红头横线、电子印章、矢量图表、装饰边框、矢量二维码等）按空间邻近聚类为嵌入式SVG块
-// 入参: ctx 取消上下文, ep 页面提取结果, consumedPaths 已被公式/底纹/页眉线消费的路径索引集
+// htmlClusterVectorPaths 将页面剩余的视觉矢量路径（红头横线、电子印章、矢量图表、装饰边框、矢量二维码等）按空间邻近聚类为唯一前缀嵌入式SVG块
+// 入参: ctx 取消上下文, ep 页面提取结果, consumedPaths 已被公式/底纹/页眉线消费的路径索引集, svgSeq 文档级唯一内联SVG序号指针
 // 返回: []htmlFlowVectorBlock 矢量SVG块列表
-func htmlClusterVectorPaths(ctx context.Context, ep *ooxExtractedPage, consumedPaths map[int]bool) []htmlFlowVectorBlock {
+func htmlClusterVectorPaths(ctx context.Context, ep *ooxExtractedPage, consumedPaths map[int]bool, svgSeq *int) []htmlFlowVectorBlock {
 	if ep == nil || len(ep.paths) == 0 {
 		return nil
 	}
@@ -1873,7 +2090,12 @@ func htmlClusterVectorPaths(ctx context.Context, ep *ooxExtractedPage, consumedP
 		if ub.Width() < 2.0 && ub.Height() < 0.5 {
 			continue
 		}
-		svgHTML := htmlPathsToInlineSVG(ctx, paths, nil, ub, "ofd-vec-svg", "")
+		prefix := "v" + strconv.Itoa(len(out)+1) + "_"
+		if svgSeq != nil {
+			*svgSeq++
+			prefix = "fv" + strconv.Itoa(*svgSeq) + "_"
+		}
+		svgHTML := htmlPathsToInlineSVGWithPrefix(ctx, paths, nil, ub, "ofd-vec-svg", "", prefix)
 		if svgHTML == "" {
 			continue
 		}
@@ -1887,9 +2109,9 @@ func htmlClusterVectorPaths(ctx context.Context, ep *ooxExtractedPage, consumedP
 }
 
 // htmlBuildMathInlineSVG 将公式区域的原始矢量路径与二维坐标字形文本渲染为精准内联SVG
-// 入参: ctx 取消上下文, mf 识别出的公式对象, bodyTexts 页面正文文本切片, mathTextUsed 公式占用文本索引集, paths 页面路径切片, mathPathUsed 公式占用路径索引集
+// 入参: ctx 取消上下文, mf 识别出的公式对象, bodyTexts 页面正文文本切片, mathTextUsed 公式占用文本索引集, paths 页面路径切片, mathPathUsed 公式占用路径索引集, svgSeq 文档级唯一内联SVG序号指针
 // 返回: string 保留二维数学结构的内联SVG，无有效几何时返回空串
-func htmlBuildMathInlineSVG(ctx context.Context, mf ooxExtractedMath, bodyTexts []ooxExtractedText, mathTextUsed map[int]bool, paths []ooxExtractedPath, mathPathUsed map[int]bool) string {
+func htmlBuildMathInlineSVG(ctx context.Context, mf ooxExtractedMath, bodyTexts []ooxExtractedText, mathTextUsed map[int]bool, paths []ooxExtractedPath, mathPathUsed map[int]bool, svgSeq *int) string {
 	exp := gfxgo.Rect{
 		Min: gfxgo.Pt(mf.bounds.Min.X-4.0, mf.bounds.Min.Y-4.0),
 		Max: gfxgo.Pt(mf.bounds.Max.X+4.0, mf.bounds.Max.Y+4.0),
@@ -1914,7 +2136,12 @@ func htmlBuildMathInlineSVG(ctx context.Context, mf ooxExtractedMath, bodyTexts 
 	}
 	pad := 3.0
 	rBounds := gfxgo.Rect{Min: gfxgo.Pt(ub.Min.X-pad, ub.Min.Y-pad), Max: gfxgo.Pt(ub.Max.X+pad, ub.Max.Y+pad)}
-	return htmlDirectPathsToSVG(mPaths, mTexts, rBounds, "ofd-math-svg", strings.TrimSpace(mf.expr))
+	prefix := "fm_"
+	if svgSeq != nil {
+		*svgSeq++
+		prefix = "fm" + strconv.Itoa(*svgSeq) + "_"
+	}
+	return htmlDirectPathsToSVGWithPrefix(mPaths, mTexts, rBounds, "ofd-math-svg", strings.TrimSpace(mf.expr), prefix)
 }
 
 // htmlPrepareLineRunItems 为单行视觉文本计算行级上下标与高亮底纹元数据
@@ -2058,8 +2285,8 @@ func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]i
 }
 
 // htmlWriteFlowTable 将结构化表格输出为含合并单元格、内嵌图像、富文本样式、超链接与真实边框的语义HTML5表格
-// 入参: bw 输出缓冲写入器, et 结构化表格, pageBox 页面物理毫米框, pageLinks 页面超链接列表, pageIndexByID 页面ID索引表, attachByID 附件映射, bodySize 正文字号pt
-func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLinks []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, bodySize float64) {
+// 入参: bw 输出缓冲写入器, et 结构化表格, pageBox 页面物理毫米框, pageLinks 页面超链接列表, pageIndexByID 页面ID索引表, attachByID 附件映射, bodySize 正文字号pt, attachLabel 附件提示标签
+func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLinks []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, bodySize float64, attachLabel string) {
 	tbl := et.table
 	nRows := len(tbl.Rows)
 	nCols := len(tbl.Columns)
@@ -2083,6 +2310,30 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 	headerRows := 0
 	for r := 0; r < nRows && tbl.Rows[r].Header; r++ {
 		headerRows++
+	}
+	theadRows := headerRows
+	for theadRows > 0 {
+		cross := false
+		for r := 0; r < theadRows && !cross; r++ {
+			if r >= len(tbl.Cells) {
+				continue
+			}
+			for c := 0; c < nCols && c < len(tbl.Cells[r]); c++ {
+				cell := tbl.Cells[r][c]
+				if cell.Covered {
+					continue
+				}
+				rs := min(max(cell.RowSpan, 1), nRows-r)
+				if r+rs > theadRows {
+					cross = true
+					break
+				}
+			}
+		}
+		if !cross {
+			break
+		}
+		theadRows--
 	}
 	_, _ = bw.WriteString(`<div class="ofd-table-wrap"><table class="ofd-table">`)
 	writeRow := func(r int, inHead bool) {
@@ -2259,9 +2510,9 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 					}
 					hasContent = true
 					mime := htmlImageMIMEByFormat(im.format)
-					href := sanitizeLinkURI(im.linkURI, true)
+					href, imgTitle, dataPage := htmlResolveExtractedLink(im.linkURI, im.linkDest, im.linkAttachment, pageIndexByID, attachByID, attachLabel)
 					if href != "" {
-						htmlWriteAnchorOpen(bw, href, "", "", -1)
+						htmlWriteAnchorOpen(bw, href, "", imgTitle, dataPage)
 					}
 					_, _ = bw.WriteString(`<img class="ofd-cell-img" src="data:`)
 					_, _ = bw.WriteString(mime)
@@ -2282,26 +2533,117 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 		}
 		_, _ = bw.WriteString(`</tr>`)
 	}
-	if headerRows > 0 {
+	if theadRows > 0 {
 		_, _ = bw.WriteString(`<thead>`)
-		for r := 0; r < headerRows; r++ {
+		for r := 0; r < theadRows; r++ {
 			writeRow(r, true)
 		}
 		_, _ = bw.WriteString(`</thead>`)
 	}
-	if headerRows < nRows {
+	if theadRows < nRows {
 		_, _ = bw.WriteString(`<tbody>`)
-		for r := headerRows; r < nRows; r++ {
-			writeRow(r, false)
+		for r := theadRows; r < nRows; r++ {
+			writeRow(r, tbl.Rows[r].Header)
 		}
 		_, _ = bw.WriteString(`</tbody>`)
 	}
 	_, _ = bw.WriteString(`</table></div>`)
 }
 
-// htmlWriteFlowInlineRuns 将富文本片段、颜色字号字体底纹、上下标、内联公式与安全超链接序列化为HTML5内联节点
-// 入参: bw 输出缓冲写入器, runs 增强行内片段切片, stripPrefix 需剥离的列表前缀, bodySize 正文字号pt, isHeading 是否为标题行
-func htmlWriteFlowInlineRuns(bw *bufio.Writer, runs []htmlFlowRunItem, stripPrefix string, bodySize float64, isHeading bool) {
+// htmlResolveExtractedLink 将提取图元上的页内跳转、附件链接与外部URI统一解析为安全HTML链接属性
+// 入参: linkURI 外部URI, dest 页内跳转目标, attachment 附件标识, pageIndexByID 页面ID索引表, attachByID 附件映射, attachLabel 附件提示标签
+// 返回: string 安全链接地址, string 悬浮提示, int 目标零基页索引（非页内跳转返回-1）
+func htmlResolveExtractedLink(linkURI string, dest *Dest, attachment string, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, attachLabel string) (string, string, int) {
+	if dest != nil && dest.PageID != "" && len(pageIndexByID) > 0 {
+		if idx, ok := pageIndexByID[editorResourceID(dest.PageID)]; ok {
+			return "#page-" + strconv.Itoa(idx+1), "", idx
+		}
+	}
+	if len(attachByID) > 0 && strings.TrimSpace(attachment) != "" {
+		prefix := strings.TrimSpace(attachLabel)
+		if prefix == "" {
+			prefix = "附件"
+		}
+		if att, ok := attachByID[attachment]; ok {
+			return "#" + att.safeID, prefix + ": " + att.name, -1
+		}
+		if att, ok := attachByID[editorResourceID(attachment)]; ok {
+			return "#" + att.safeID, prefix + ": " + att.name, -1
+		}
+		return "#ofdAttachments", prefix + ": " + strings.TrimSpace(attachment), -1
+	}
+	if safe := sanitizeLinkURI(linkURI, true); safe != "" {
+		return safe, "", -1
+	}
+	return "", "", -1
+}
+
+// htmlInferParagraphBaseFont 按字符权重推断段落或行内片段集合的主流基础字体族名称
+// 入参: runs 行内富文本片段切片
+// 返回: string 归一化基础字体族名称，无显式字体时返回空串
+func htmlInferParagraphBaseFont(runs []htmlFlowRunItem) string {
+	counts := make(map[string]int)
+	bestFam := ""
+	bestCnt := 0
+	for _, r := range runs {
+		if r.item.inlineMath != nil {
+			continue
+		}
+		fam := htmlSanitizeCSSFontFamily(r.item.fontFamily)
+		if fam == "" {
+			continue
+		}
+		n := utf8.RuneCountInString(strings.TrimSpace(r.item.text))
+		if n <= 0 {
+			continue
+		}
+		key := strings.ToLower(fam)
+		counts[key] += n
+		if counts[key] > bestCnt {
+			bestCnt = counts[key]
+			bestFam = fam
+		}
+	}
+	return bestFam
+}
+
+// htmlInferDocBaseFont 按字符权重统计整份流式文档的主流正文字体族名称
+// 入参: extracted 提取出的页面切片
+// 返回: string 文档主流字体族名称
+func htmlInferDocBaseFont(extracted []*ooxExtractedPage) string {
+	counts := make(map[string]int)
+	bestFam := ""
+	bestCnt := 0
+	for _, ep := range extracted {
+		if ep == nil {
+			continue
+		}
+		for _, it := range ep.texts {
+			if it.inlineMath != nil {
+				continue
+			}
+			fam := htmlSanitizeCSSFontFamily(it.fontFamily)
+			if fam == "" {
+				continue
+			}
+			n := utf8.RuneCountInString(strings.TrimSpace(it.text))
+			if n <= 0 {
+				continue
+			}
+			key := strings.ToLower(fam)
+			counts[key] += n
+			if counts[key] > bestCnt {
+				bestCnt = counts[key]
+				bestFam = fam
+			}
+		}
+	}
+	return bestFam
+}
+
+// htmlWriteFlowInlineRuns 将富文本片段、颜色字号字体底纹、上下标、内联公式与页内/附件/外部超链接序列化为HTML5内联节点
+// 入参: bw 输出缓冲写入器, runs 增强行内片段切片, stripPrefix 需剥离的列表前缀, bodySize 正文字号pt, baseFont 段落基础字体族, isHeading 是否为标题行, pageIndexByID 页面ID索引表, attachByID 附件映射, attachLabel 附件提示标签
+func htmlWriteFlowInlineRuns(bw *bufio.Writer, runs []htmlFlowRunItem, stripPrefix string, bodySize float64, baseFont string, isHeading bool, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, attachLabel string) {
 	remStrip := stripPrefix
 	for _, r := range runs {
 		it := r.item
@@ -2340,9 +2682,9 @@ func htmlWriteFlowInlineRuns(bw *bufio.Writer, runs []htmlFlowRunItem, stripPref
 		if r.spaceBefore {
 			_ = bw.WriteByte(' ')
 		}
-		href := sanitizeLinkURI(it.linkURI, true)
+		href, linkTitle, dataPage := htmlResolveExtractedLink(it.linkURI, it.linkDest, it.linkAttachment, pageIndexByID, attachByID, attachLabel)
 		if href != "" {
-			htmlWriteAnchorOpen(bw, href, "", "", -1)
+			htmlWriteAnchorOpen(bw, href, "", linkTitle, dataPage)
 		}
 		var style strings.Builder
 		if !htmlIsNearBlackColor(it.color) && it.color.A > 0.01 {
@@ -2360,7 +2702,7 @@ func htmlWriteFlowInlineRuns(bw *bufio.Writer, runs []htmlFlowRunItem, stripPref
 			style.WriteString(htmlFormatNonNegMM(it.fontSize))
 			style.WriteString("pt;")
 		}
-		if fam := htmlSanitizeCSSFontFamily(it.fontFamily); fam != "" {
+		if fam := htmlSanitizeCSSFontFamily(it.fontFamily); fam != "" && !strings.EqualFold(fam, baseFont) {
 			style.WriteString(`font-family:"`)
 			style.WriteString(htmlEscapeCSSString(fam))
 			style.WriteString(`",sans-serif;`)
@@ -2435,8 +2777,8 @@ func htmlImageMIMEByFormat(format string) string {
 }
 
 // htmlWriteFlowDocumentHead 写出流式语义HTML5的按需精简样式表、左侧可折叠轻目录与洁净无界文档外壳
-// 入参: bw 输出缓冲写入器, title 文档标题, lang 文档语言标识, flags 按需CSS标记集, outlines 目录节点列表
-func htmlWriteFlowDocumentHead(bw *bufio.Writer, title, lang string, flags htmlFlowCSSFlags, outlines []htmlOutlineNode) {
+// 入参: bw 输出缓冲写入器, title 文档标题, lang 文档语言标识, docBaseFont 文档主流基础字体族, flags 按需CSS标记集, outlines 目录节点列表
+func htmlWriteFlowDocumentHead(bw *bufio.Writer, title, lang, docBaseFont string, flags htmlFlowCSSFlags, outlines []htmlOutlineNode) {
 	l10n := htmlStringsForLang(lang)
 	if strings.TrimSpace(title) == "" {
 		title = l10n.docTitle
@@ -2450,6 +2792,11 @@ func htmlWriteFlowDocumentHead(bw *bufio.Writer, title, lang string, flags htmlF
 		htmlWriteOutlineCSS(bw, false)
 	}
 	_, _ = bw.WriteString(`.ofd-flow-wrap{flex:1;min-width:0;padding:var(--doc-pad)}.ofd-flow{max-width:1060px;margin:0 auto;padding:0}html[data-embed="1"] .ofd-flow-wrap{padding:12px 18px 24px}`)
+	if docBaseFont != "" {
+		_, _ = bw.WriteString(`.ofd-flow{font-family:"`)
+		_, _ = bw.WriteString(htmlEscapeCSSString(docBaseFont))
+		_, _ = bw.WriteString(`",-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}`)
+	}
 	_, _ = bw.WriteString(`.ofd-flow h1,.ofd-flow h2,.ofd-flow h3,.ofd-flow h4,.ofd-flow h5,.ofd-flow h6{color:var(--ink);line-height:1.35;margin:1.5em 0 .6em}.ofd-flow h1{font-size:1.78em;font-weight:700;margin-top:0;letter-spacing:-.015em}.ofd-flow h2{font-size:1.25em;font-weight:650}.ofd-flow h3{font-size:1.1em;font-weight:600}`)
 	_, _ = bw.WriteString(`.ofd-flow p{margin:.65em 0;text-align:left;word-break:break-word}.ofd-flow a{color:var(--ink);text-decoration-color:var(--border);text-underline-offset:3px}.ofd-flow a:hover{text-decoration-color:var(--ink)}`)
 	if flags.hasList {
@@ -2493,8 +2840,8 @@ func htmlWriteFlowDocumentHead(bw *bufio.Writer, title, lang string, flags htmlF
 	_, _ = bw.WriteString(`<main class="ofd-flow-wrap"><article class="ofd-flow">`)
 }
 
-// htmlWriteFlowDocumentTail 写出流式语义HTML5的尾部按需脚本与闭合标签
-// 入参: bw 输出缓冲写入器, hasOutline 是否输出目录折叠脚本
+// htmlWriteFlowDocumentTail 写出流式语义HTML5的按需目录折叠脚本与文档闭合标签
+// 入参: bw 输出缓冲写入器, hasOutline 是否启用目录侧栏
 func htmlWriteFlowDocumentTail(bw *bufio.Writer, hasOutline bool) {
 	_, _ = bw.WriteString(`</article></main>`)
 	if hasOutline {
@@ -2606,18 +2953,18 @@ func (l *htmlFlowListWriter) close() {
 	l.indents = l.indents[:0]
 }
 
-// HTMLOptions 返回渲染器当前配置的HTML导出选项副本
+// HTML 返回渲染器当前配置的HTML导出选项副本
 // 返回: HTMLOptions HTML导出选项
-func (r *Renderer) HTMLOptions() HTMLOptions {
+func (r *Renderer) HTML() HTMLOptions {
 	if r == nil {
 		return HTMLOptions{}
 	}
 	return cloneHTMLOptions(r.htmlOptions)
 }
 
-// SetHTMLOptions 设置渲染器的HTML导出模式与交互选项
+// SetHTML 设置渲染器的HTML导出模式与交互选项
 // 入参: options HTML导出选项
-func (r *Renderer) SetHTMLOptions(options HTMLOptions) {
+func (r *Renderer) SetHTML(options HTMLOptions) {
 	if r != nil {
 		r.htmlOptions = cloneHTMLOptions(options)
 	}
@@ -2722,7 +3069,11 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		return err
 	}
 	pageIndexByID := htmlBuildPageIndexByID(pages)
-	attachments, attachByID := htmlCollectAttachments(ctx, r.reader)
+	var attachments []htmlAttachmentItem
+	var attachByID map[string]htmlAttachmentItem
+	if !slidesMode {
+		attachments, attachByID = htmlCollectAttachments(ctx, r.reader)
+	}
 	destAnchors := make(map[int][]htmlDestAnchor)
 	anchorSeen := make(map[string]bool)
 	knownRes := make(map[string]bool)
@@ -3052,9 +3403,9 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 			Notes:       slideNotes,
 		})
 		safeCfg := strings.ReplaceAll(string(cfgPayload), "</", `<\/`)
-		_, _ = bw.WriteString(`<script>(function(){var q=new URLSearchParams(location.search);if(q.get('embed')==='1')document.documentElement.setAttribute('data-embed','1');if(q.get('theme'))document.documentElement.setAttribute('data-theme',q.get('theme'));var C=`)
+		_, _ = bw.WriteString(`<script>(function(){var C=`)
 		_, _ = bw.WriteString(safeCfg)
-		_, _ = bw.WriteString(`;var slides=Array.from(document.querySelectorAll('.ofd-page')),cur=0,idleT=0,counter=document.getElementById('ofdCounter'),prog=document.getElementById('ofdProg'),side=document.getElementById('ofdSide'),notes=document.getElementById('ofdNotes'),stage=document.getElementById('ofdStage'),bar=document.getElementById('ofdBar');function post(t,p){if(window.parent!==window)window.parent.postMessage({source:'doc-preview',type:t,payload:p},'*');}function wake(){if(!bar)return;bar.classList.remove('idle');clearTimeout(idleT);idleT=setTimeout(function(){bar.classList.add('idle');},2000);}function show(idx){if(!slides.length)return;if(idx<0)idx=0;if(idx>=slides.length)idx=slides.length-1;slides.forEach(function(s,i){s.classList.toggle('active',i===idx);});cur=idx;if(counter)counter.textContent=(cur+1)+' / '+slides.length;if(prog)prog.style.width=((cur+1)/slides.length*100)+'%';if(notes&&C.notes)notes.textContent=C.notes[cur]||'';document.querySelectorAll('.ofd-ol-item').forEach(function(a){a.classList.toggle('active',Number(a.getAttribute('data-target-page'))===cur);});post('page',{page:cur+1,total:slides.length});wake();}function next(){if(cur+1<slides.length)show(cur+1);else if(C.autoPlayMs>0)show(0);}function prev(){if(cur>0)show(cur-1);}document.getElementById('ofdNext').onclick=function(e){e.stopPropagation();next();};document.getElementById('ofdPrev').onclick=function(e){e.stopPropagation();prev();};if(C.interactive&&stage){stage.onclick=function(e){if(e.target.closest('a,button,.ofd-bar,.ofd-notes,.ofd-side'))return;if(side)side.classList.remove('open');next();};}var bo=document.getElementById('ofdBtnOut'),bc=document.getElementById('ofdSideClose'),bn=document.getElementById('ofdBtnNotes'),bt=document.getElementById('ofdBtnTheme'),bfs=document.getElementById('ofdBtnFS');if(bo&&side)bo.onclick=function(e){e.stopPropagation();side.classList.toggle('open');};if(bc&&side)bc.onclick=function(e){e.stopPropagation();side.classList.remove('open');};if(bn&&notes)bn.onclick=function(e){e.stopPropagation();notes.classList.toggle('open');};if(bt)bt.onclick=function(e){e.stopPropagation();var t=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');};if(bfs)bfs.onclick=function(e){e.stopPropagation();if(!document.fullscreenElement)document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();else document.exitFullscreen&&document.exitFullscreen();};document.querySelectorAll('[data-target-page]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();var p=Number(a.getAttribute('data-target-page'));if(!isNaN(p)){show(p);if(side)side.classList.remove('open');}});});document.addEventListener('mousemove',wake,{passive:true});document.addEventListener('keydown',function(e){if(e.key==='ArrowRight'||e.key===' '||e.key==='Enter'||e.key==='PageDown'){e.preventDefault();next();}else if(e.key==='ArrowLeft'||e.key==='Backspace'||e.key==='PageUp'){e.preventDefault();prev();}else if(e.key==='Home'){show(0);}else if(e.key==='End'){show(slides.length-1);}else if((e.key==='n'||e.key==='N')&&notes){notes.classList.toggle('open');}else if((e.key==='o'||e.key==='O')&&side){side.classList.toggle('open');}else if((e.key==='f'||e.key==='F')&&bfs){bfs.click();}});window.addEventListener('message',function(e){var m=e.data;if(!m||m.target!=='doc-preview')return;if(m.cmd==='goto')show(Number(m.page)-1);else if(m.cmd==='prev')prev();else if(m.cmd==='next')next();else if(m.cmd==='toggleOutline'&&side)side.classList.toggle('open');else if(m.cmd==='theme'){if(m.value==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');}});show(0);post('ready',{mode:'slides',pages:slides.length});if(C.autoPlayMs>0){setInterval(next,C.autoPlayMs);}})();</script>`)
+		_, _ = bw.WriteString(`;var slides=Array.from(document.querySelectorAll('.ofd-page')),cur=0,idleT=0,counter=document.getElementById('ofdCounter'),prog=document.getElementById('ofdProg'),side=document.getElementById('ofdSide'),notes=document.getElementById('ofdNotes'),stage=document.getElementById('ofdStage'),bar=document.getElementById('ofdBar');function wake(){if(!bar)return;bar.classList.remove('idle');clearTimeout(idleT);idleT=setTimeout(function(){bar.classList.add('idle');},2000);}function show(idx){if(!slides.length)return;if(idx<0)idx=0;if(idx>=slides.length)idx=slides.length-1;slides.forEach(function(s,i){s.classList.toggle('active',i===idx);});cur=idx;if(counter)counter.textContent=(cur+1)+' / '+slides.length;if(prog)prog.style.width=((cur+1)/slides.length*100)+'%';if(notes&&C.notes)notes.textContent=C.notes[cur]||'';document.querySelectorAll('.ofd-ol-item').forEach(function(a){a.classList.toggle('active',a.hasAttribute('data-target-page')&&Number(a.getAttribute('data-target-page'))===cur);});wake();}function next(){if(cur+1<slides.length)show(cur+1);else if(C.autoPlayMs>0)show(0);}function prev(){if(cur>0)show(cur-1);}document.getElementById('ofdNext').onclick=function(e){e.stopPropagation();next();};document.getElementById('ofdPrev').onclick=function(e){e.stopPropagation();prev();};if(C.interactive&&stage){var downX=0,downY=0,dragged=false;stage.addEventListener('pointerdown',function(e){downX=e.clientX;downY=e.clientY;dragged=false;},{passive:true});stage.addEventListener('pointermove',function(e){if(Math.hypot(e.clientX-downX,e.clientY-downY)>5)dragged=true;},{passive:true});stage.onclick=function(e){if(e.target.closest('a,button,.ofd-bar,.ofd-notes,.ofd-side'))return;if(dragged||Math.hypot(e.clientX-downX,e.clientY-downY)>5)return;var sel=window.getSelection&&window.getSelection();if(sel&&!sel.isCollapsed&&String(sel).trim()!=='')return;if(side)side.classList.remove('open');next();};}var bo=document.getElementById('ofdBtnOut'),bc=document.getElementById('ofdSideClose'),bn=document.getElementById('ofdBtnNotes'),bt=document.getElementById('ofdBtnTheme'),bfs=document.getElementById('ofdBtnFS');if(bo&&side)bo.onclick=function(e){e.stopPropagation();side.classList.toggle('open');};if(bc&&side)bc.onclick=function(e){e.stopPropagation();side.classList.remove('open');};if(bn&&notes)bn.onclick=function(e){e.stopPropagation();notes.classList.toggle('open');};if(bt)bt.onclick=function(e){e.stopPropagation();var t=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');};if(bfs)bfs.onclick=function(e){e.stopPropagation();if(!document.fullscreenElement)document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();else document.exitFullscreen&&document.exitFullscreen();};document.querySelectorAll('[data-target-page]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();var p=Number(a.getAttribute('data-target-page'));if(!isNaN(p)){show(p);if(side)side.classList.remove('open');}});});document.addEventListener('mousemove',wake,{passive:true});document.addEventListener('keydown',function(e){if(e.key==='ArrowRight'||e.key===' '||e.key==='Enter'||e.key==='PageDown'){e.preventDefault();next();}else if(e.key==='ArrowLeft'||e.key==='Backspace'||e.key==='PageUp'){e.preventDefault();prev();}else if(e.key==='Home'){show(0);}else if(e.key==='End'){show(slides.length-1);}else if((e.key==='n'||e.key==='N')&&notes){notes.classList.toggle('open');}else if((e.key==='o'||e.key==='O')&&side){side.classList.toggle('open');}else if((e.key==='f'||e.key==='F')&&bfs){bfs.click();}});show(0);if(C.autoPlayMs>0){setInterval(next,C.autoPlayMs);}})();</script>`)
 	} else {
 		if hasOutline {
 			htmlWriteOutlineSidebar(bw, outlines, true, l10n)
@@ -3142,11 +3493,13 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 	if title == "" {
 		title = htmlDocumentTitle(r.reader, l10n.docTitle)
 	}
+	docBaseFont := htmlInferDocBaseFont(extracted)
 	var bodyBuf bytes.Buffer
 	bodyW := bufio.NewWriter(&bodyBuf)
 	var headingOutlines []htmlOutlineNode
 	headingSeq := 0
-	flags := htmlFlowCSSFlags{singlePage: len(pages) == 1, embed: r.htmlOptions.Embed}
+	inlineSVGSeq := 0
+	flags := htmlFlowCSSFlags{embed: r.htmlOptions.Embed}
 	for pIdx, ep := range extracted {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -3192,7 +3545,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 		for pi := range hf.skipPathsByPage[pIdx] {
 			consumedPaths[pi] = true
 		}
-		vecBlocks := htmlClusterVectorPaths(ctx, ep, consumedPaths)
+		vecBlocks := htmlClusterVectorPaths(ctx, ep, consumedPaths, &inlineSVGSeq)
 		if len(headerLines) > 0 {
 			flags.hasHeader = true
 			_, _ = bodyW.WriteString(`<header class="ofd-hdr">`)
@@ -3200,7 +3553,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 				if hi > 0 {
 					_, _ = bodyW.WriteString(`<br>`)
 				}
-				htmlWriteFlowInlineRuns(bodyW, htmlPrepareLineRunItems(&headerLines[hi], textBg), "", bodySize, false)
+				htmlWriteFlowInlineRuns(bodyW, htmlPrepareLineRunItems(&headerLines[hi], textBg), "", bodySize, docBaseFont, false, pageIndexByID, attachByID, l10n.attachLabel)
 			}
 			_, _ = bodyW.WriteString(`</header>`)
 		}
@@ -3216,7 +3569,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 			mf := allMath[i]
 			if mf.display {
 				displayMaths = append(displayMaths, mf)
-				displayMathSVGs = append(displayMathSVGs, htmlBuildMathInlineSVG(ctx, mf, bodyTexts, mathTextUsed, ep.paths, mathPathUsed))
+				displayMathSVGs = append(displayMathSVGs, htmlBuildMathInlineSVG(ctx, mf, bodyTexts, mathTextUsed, ep.paths, mathPathUsed, &inlineSVGSeq))
 			} else {
 				cp := mf
 				flags.hasMath = true
@@ -3273,14 +3626,30 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 				return
 			}
 			align := htmlDetectParagraphAlign(paraLines, contentLeft, contentRight)
+			paraFont := htmlInferParagraphBaseFont(paraRuns)
+			effFont := docBaseFont
+			var pStyle strings.Builder
 			if align != "" {
-				_, _ = bodyW.WriteString(`<p style="text-align:`)
-				_, _ = bodyW.WriteString(align)
+				pStyle.WriteString("text-align:")
+				pStyle.WriteString(align)
+				pStyle.WriteByte(';')
+			}
+			if paraFont != "" {
+				effFont = paraFont
+				if !strings.EqualFold(paraFont, docBaseFont) {
+					pStyle.WriteString(`font-family:"`)
+					pStyle.WriteString(htmlEscapeCSSString(paraFont))
+					pStyle.WriteString(`",sans-serif;`)
+				}
+			}
+			if pStyle.Len() > 0 {
+				_, _ = bodyW.WriteString(`<p style="`)
+				_, _ = bodyW.WriteString(html.EscapeString(pStyle.String()))
 				_, _ = bodyW.WriteString(`">`)
 			} else {
 				_, _ = bodyW.WriteString(`<p>`)
 			}
-			htmlWriteFlowInlineRuns(bodyW, paraRuns, "", bodySize, false)
+			htmlWriteFlowInlineRuns(bodyW, paraRuns, "", bodySize, effFont, false, pageIndexByID, attachByID, l10n.attachLabel)
 			_, _ = bodyW.WriteString(`</p>`)
 			paraRuns = paraRuns[:0]
 			paraLines = paraLines[:0]
@@ -3292,16 +3661,16 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 				flushPara()
 				listW.close()
 				flags.hasTable = true
-				htmlWriteFlowTable(bodyW, *blk.table, ep.pageBox, ep.links, pageIndexByID, attachByID, bodySize)
+				htmlWriteFlowTable(bodyW, *blk.table, ep.pageBox, ep.links, pageIndexByID, attachByID, bodySize, l10n.attachLabel)
 			case flowBlockImage:
 				flushPara()
 				listW.close()
 				flags.hasFig = true
 				mime := htmlImageMIMEByFormat(blk.image.format)
-				href := sanitizeLinkURI(blk.image.linkURI, true)
+				href, imgTitle, dataPage := htmlResolveExtractedLink(blk.image.linkURI, blk.image.linkDest, blk.image.linkAttachment, pageIndexByID, attachByID, l10n.attachLabel)
 				_, _ = bodyW.WriteString(`<figure class="ofd-fig">`)
 				if href != "" {
-					htmlWriteAnchorOpen(bodyW, href, "", "", -1)
+					htmlWriteAnchorOpen(bodyW, href, "", imgTitle, dataPage)
 				}
 				_, _ = bodyW.WriteString(`<img src="data:`)
 				_, _ = bodyW.WriteString(mime)
@@ -3357,12 +3726,23 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 						page:     pIdx,
 						anchorID: hid,
 					})
+					headFont := htmlInferParagraphBaseFont(lineRuns)
+					effHeadFont := docBaseFont
 					_, _ = bodyW.WriteString(`<h`)
 					_, _ = bodyW.WriteString(strconv.Itoa(lvl))
 					_, _ = bodyW.WriteString(` id="`)
 					_, _ = bodyW.WriteString(hid)
-					_, _ = bodyW.WriteString(`">`)
-					htmlWriteFlowInlineRuns(bodyW, lineRuns, "", bodySize, true)
+					_ = bodyW.WriteByte('"')
+					if headFont != "" {
+						effHeadFont = headFont
+						if !strings.EqualFold(headFont, docBaseFont) {
+							_, _ = bodyW.WriteString(` style="font-family:`)
+							_, _ = bodyW.WriteString(html.EscapeString(`"` + htmlEscapeCSSString(headFont) + `",sans-serif`))
+							_ = bodyW.WriteByte('"')
+						}
+					}
+					_ = bodyW.WriteByte('>')
+					htmlWriteFlowInlineRuns(bodyW, lineRuns, "", bodySize, effHeadFont, true, pageIndexByID, attachByID, l10n.attachLabel)
 					_, _ = bodyW.WriteString(`</h`)
 					_, _ = bodyW.WriteString(strconv.Itoa(lvl))
 					_ = bodyW.WriteByte('>')
@@ -3381,7 +3761,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 					}
 					level := listW.resolveLevel(listSpec, ln.bounds.Min.X, semLvl, max(ln.fontSize, bodySize))
 					listW.openItem(level, tag)
-					htmlWriteFlowInlineRuns(bodyW, lineRuns, listSpec.label, bodySize, false)
+					htmlWriteFlowInlineRuns(bodyW, lineRuns, listSpec.label, bodySize, docBaseFont, false, pageIndexByID, attachByID, l10n.attachLabel)
 					continue
 				}
 				listW.close()
@@ -3422,7 +3802,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 				if fi > 0 {
 					_, _ = bodyW.WriteString(`<br>`)
 				}
-				htmlWriteFlowInlineRuns(bodyW, htmlPrepareLineRunItems(&footerLines[fi], textBg), "", bodySize, false)
+				htmlWriteFlowInlineRuns(bodyW, htmlPrepareLineRunItems(&footerLines[fi], textBg), "", bodySize, docBaseFont, false, pageIndexByID, attachByID, l10n.attachLabel)
 			}
 			_, _ = bodyW.WriteString(`</footer>`)
 		}
@@ -3445,7 +3825,7 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 	hasOutline, outlines := htmlResolveOutlines(r.htmlOptions, realOutlines, len(pages), nil)
 	flags.hasOutline = hasOutline
 	bw := bufio.NewWriterSize(writer, 64<<10)
-	htmlWriteFlowDocumentHead(bw, title, lang, flags, outlines)
+	htmlWriteFlowDocumentHead(bw, title, lang, docBaseFont, flags, outlines)
 	_, _ = bw.Write(bodyBuf.Bytes())
 	htmlWriteFlowDocumentTail(bw, hasOutline && len(outlines) > 0)
 	return bw.Flush()

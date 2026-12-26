@@ -280,7 +280,7 @@ func remapXPSClips(clips *Clips, idMap map[string]string) {
 	}
 }
 
-// remapXPSGraphicObjects 零分配原地重映射XPS单页暂存图元的资源占位标识，避免seen Interface装箱与闭包分配
+// remapXPSGraphicObjects 零分配原地重映射XPS单页暂存图元的资源占位标识，避免seen接口装箱与闭包分配
 // 入参: objects 待重映射对象切片, idMap 占位标识到真实标识映射表, hasNonFont 是否存在图像或颜色空间重映射
 func remapXPSGraphicObjects(objects []GraphicObject, idMap map[string]string, hasNonFont bool) {
 	if len(idMap) == 0 || len(objects) == 0 {
@@ -402,7 +402,7 @@ func remapXPSFontUsage(usage map[string]*editorPageFontUsage, idMap map[string]s
 }
 
 // loadFont 合并并发字体解码请求，相同字体URI仅解混淆与解析一次
-// 入参: ctx 取消Context, key 字体缓存键, load 实际加载回调
+// 入参: ctx 取消上下文, key 字体缓存键, load 实际加载回调
 // 返回: *xpsCachedFont 只读字体结果, error 加载或取消错误
 func (c *xpsSharedParseCache) loadFont(ctx context.Context, key string, load func() (*xpsCachedFont, error)) (*xpsCachedFont, error) {
 	c.mu.Lock()
@@ -432,7 +432,7 @@ func (c *xpsSharedParseCache) loadFont(ctx context.Context, key string, load fun
 }
 
 // loadImage 合并并发图像读取与转码请求，常驻保留内容摘要，解码像素受有界LRU管控
-// 入参: ctx 取消Context, key 图像缓存键, load 实际加载回调
+// 入参: ctx 取消上下文, key 图像缓存键, load 实际加载回调
 // 返回: *xpsCachedImage 只读图像结果, error 加载或取消错误
 func (c *xpsSharedParseCache) loadImage(ctx context.Context, key string, load func() (*xpsCachedImage, error)) (*xpsCachedImage, error) {
 	c.mu.Lock()
@@ -566,7 +566,7 @@ func (p *xpsImporter) forkForWorker(shared *xpsSharedParseCache) *xpsImporter {
 }
 
 // resetForPage 清空工作Goroutine的页级映射并重置暂存区，跨页复用map容量、池化暂存区与无锁只读字体缓存
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 func (p *xpsImporter) resetForPage(ctx context.Context) {
 	clear(p.fonts)
 	clear(p.fontByHash)
@@ -581,7 +581,7 @@ func (p *xpsImporter) resetForPage(ctx context.Context) {
 }
 
 // registerEncodedImage 按内容摘要去重注册已编码PNG或JPEG图像，并发模式下写入页级暂存区
-// 入参: ctx 取消Context, encoded 已编码图像字节, decoded 已解码图像像素
+// 入参: ctx 取消上下文, encoded 已编码图像字节, decoded 已解码图像像素
 // 返回: string 资源标识或占位标识, error 注册错误
 func (p *xpsImporter) registerEncodedImage(ctx context.Context, encoded []byte, decoded image.Image) (string, error) {
 	digest := sha256.Sum256(encoded)
@@ -602,7 +602,7 @@ func (p *xpsImporter) registerEncodedImage(ctx context.Context, encoded []byte, 
 }
 
 // convertPagesParallel 使用有界工作池并发遍历多页XPS场景，并在主Goroutine按页序确定性注册资源与提交页面
-// 入参: ctx 取消Context, pages 待转换的文档内零基页序号列表, onPageCommitted 每页提交后的回调，可为nil
+// 入参: ctx 取消上下文, pages 待转换的文档内零基页序号列表, onPageCommitted 每页提交后的回调，可为nil
 // 返回: error 转换、提交或取消错误
 func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onPageCommitted func(localPage int) error) error {
 	if len(pages) == 0 {
@@ -765,7 +765,7 @@ func (p *xpsImporter) convertPagesParallel(ctx context.Context, pages []int, onP
 }
 
 // commitStagedPage 在主Goroutine按页序确定性注册暂存资源、回填真实标识、累加统计并提交页面对象
-// 入参: ctx 取消Context, localPage 文档内零基页序号, objects 页面对象列表, stage 暂存资源集, fontUsage 页级预收集字体用字, pageReport 单页统计与告警, shared 共享解析缓存
+// 入参: ctx 取消上下文, localPage 文档内零基页序号, objects 页面对象列表, stage 暂存资源集, fontUsage 页级预收集字体用字, pageReport 单页统计与告警, shared 共享解析缓存
 // 返回: error 注册或提交错误
 func (p *xpsImporter) commitStagedPage(ctx context.Context, localPage int, objects []GraphicObject, stage *xpsPageStage, fontUsage map[string]*editorPageFontUsage, pageReport ImportReport, shared *xpsSharedParseCache) error {
 	if err := ctx.Err(); err != nil {

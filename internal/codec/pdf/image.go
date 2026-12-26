@@ -413,7 +413,7 @@ func tryDirectCMYKFlateTIFF(ctx context.Context, reader *pdfgo.Reader, source *p
 }
 
 // verifyCMYKFlateStream 流式验证CMYK原始Flate解压总字节数与Adler-32校验和完整性
-// 入参: ctx 取消Context, raw 原始Deflate压缩数据, wantBytes 期望解压字节数
+// 入参: ctx 取消上下文, raw 原始Deflate压缩数据, wantBytes 期望解压字节数
 // 返回: bool 压缩流是否完整无误
 func verifyCMYKFlateStream(ctx context.Context, raw []byte, wantBytes uint64) bool {
 	zr, err := gfxgo.AcquireZlibReader(bytes.NewReader(raw))
@@ -578,7 +578,7 @@ func cmykHorizontalDiff16LE(dst []byte, src []uint16, samples int) {
 }
 
 // cmykPixEightBitCheck 在纯整数下检查16位交错分量是否可无损表达为8位不透明或带8位透明的CMYK
-// 入参: ctx 取消Context, pix 16位交错分量切片, width 宽度, height 高度, requireOpaque 是否要求全不透明
+// 入参: ctx 取消上下文, pix 16位交错分量切片, width 宽度, height 高度, requireOpaque 是否要求全不透明
 // 返回: bool 是否可无损降为8位, error 取消错误
 func cmykPixEightBitCheck(ctx context.Context, pix []uint16, width, height int, requireOpaque bool) (bool, error) {
 	total := width * height
@@ -677,7 +677,7 @@ func updateAdler32(s uint32, p []byte) uint32 {
 }
 
 // encodeCMYKTIFFPixels 默认启用Tag 317=2水平差分与多Strip压缩编码CMYK无损TIFF，预留头部避免二次拷贝
-// 入参: ctx 取消Context, components 四色分量视图, width 图像宽度, height 图像高度, profile 可选ICC配置, samples 通道数(4或5), depth 位深(8或16)
+// 入参: ctx 取消上下文, components 四色分量视图, width 图像宽度, height 图像高度, profile 可选ICC配置, samples 通道数(4或5), depth 位深(8或16)
 // 返回: []byte TIFF字节, bool 是否完成编码, error 编码或取消错误
 func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, samples, depth int) ([]byte, bool, error) {
 	eightBit := depth == 8
@@ -854,7 +854,7 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 }
 
 // RecompressCMYKTIFF 在100%保持CMYK色彩空间、像素与全部元数据的前提下以指定Deflate等级无损重压单页CMYK TIFF
-// 入参: ctx 取消Context, data 原始TIFF字节, flateLevel 目标Deflate等级(1至9)
+// 入参: ctx 取消上下文, data 原始TIFF字节, flateLevel 目标Deflate等级(1至9)
 // 返回: []byte 更小的无损CMYK TIFF，未缩小时为nil, bool 是否生成了更小结果, error 取消错误
 func RecompressCMYKTIFF(ctx context.Context, data []byte, flateLevel int) ([]byte, bool, error) {
 	if ctx == nil {
@@ -1249,7 +1249,7 @@ func cmykUnpredictRows(pix []byte, rows, rowBytes, samples, depth int, order bin
 }
 
 // cmykPackRecompressedTIFF 将无损原始CMYK像素按指定预测器与Deflate等级重新分条带压缩并保留全部原始标签
-// 入参: ctx 取消Context, raw 规范小端序原始像素, width 宽, height 高, samples 通道数, depth 位深, predictor 预测器(1或2), flateLevel Deflate等级, preserved 保留标签列表
+// 入参: ctx 取消上下文, raw 规范小端序原始像素, width 宽, height 高, samples 通道数, depth 位深, predictor 预测器(1或2), flateLevel Deflate等级, preserved 保留标签列表
 // 返回: []byte 完整小端序CMYK TIFF字节, error 错误信息
 func cmykPackRecompressedTIFF(ctx context.Context, raw []byte, width, height, samples, depth, predictor, flateLevel int, preserved []cmykTIFFTag) ([]byte, error) {
 	pixelBytes := samples * (depth / 8)
@@ -1551,7 +1551,7 @@ func (w *cmykZlibStreamWriter) Write(p []byte) (int, error) {
 }
 
 // Close 结束DEFLATE块并追加四字节大端Adler-32尾校验
-// 返回: error 冲刷错误
+// 返回: error 写出错误
 func (w *cmykZlibStreamWriter) Close() error {
 	if err := w.fw.Close(); err != nil {
 		return err

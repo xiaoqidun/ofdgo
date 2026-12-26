@@ -27,10 +27,8 @@ import (
 	"strings"
 )
 
-// SVG矢量导入安全上限与标准错误定义
+// SVG矢量导入递归深度与默认像素毫米换算常量
 const (
-	maxSVGInputBytes = 4 << 20
-	maxSVGNodes      = 8192
 	maxSVGDepth      = 64
 	svgDefaultPXToMM = 25.4 / 96.0
 )
@@ -206,14 +204,10 @@ func parseSVGDocument(data []byte) (*svgNode, Box, float64, float64, error) {
 	if len(trimmed) == 0 {
 		return nil, Box{}, 0, 0, fmt.Errorf("svg content is empty")
 	}
-	if len(trimmed) > maxSVGInputBytes {
-		return nil, Box{}, 0, 0, fmt.Errorf("svg content exceeds size limit")
-	}
 	dec := xml.NewDecoder(bytes.NewReader(trimmed))
 	dec.Strict = false
 	var root *svgNode
 	var stack []*svgNode
-	nodeCount := 0
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -230,10 +224,6 @@ func parseSVGDocument(data []byte) (*svgNode, Box, float64, float64, error) {
 			}
 			if isUnsupportedSVGElement(name) {
 				return nil, Box{}, 0, 0, fmt.Errorf("%w: element <%s>", ErrUnsupportedSVGFeature, name)
-			}
-			nodeCount++
-			if nodeCount > maxSVGNodes {
-				return nil, Box{}, 0, 0, fmt.Errorf("svg exceeds maximum node limit")
 			}
 			if len(stack) >= maxSVGDepth {
 				return nil, Box{}, 0, 0, fmt.Errorf("svg exceeds maximum nesting depth")
@@ -1273,7 +1263,7 @@ func (e *Editor) AddSVG(page int, box Box, svgData []byte, options SVGOptions) (
 }
 
 // AddSVGContext 带取消上下文将SVG源码解析为原生OFD矢量复合图元并插入指定页面
-// 入参: ctx 取消Context, page 零基页面索引, box 目标毫米位置与尺寸, svgData SVG字节, options 导入选项
+// 入参: ctx 取消上下文, page 零基页面索引, box 目标毫米位置与尺寸, svgData SVG字节, options 导入选项
 // 返回: string 新建复合对象标识, error 校验、超集特性、缺字或提交错误
 func (e *Editor) AddSVGContext(ctx context.Context, page int, box Box, svgData []byte, options SVGOptions) (string, error) {
 	if e == nil {
@@ -1317,7 +1307,7 @@ func (e *Editor) AddSVGContext(ctx context.Context, page int, box Box, svgData [
 }
 
 // buildSVGComposite 将已解析的SVG文档转换为可落盘的标准OFD复合对象并注册独立复合矢量资源
-// 入参: ctx 取消Context, root SVG根节点, viewBox 用户视口, box 目标页面毫米框, options 导入选项
+// 入参: ctx 取消上下文, root SVG根节点, viewBox 用户视口, box 目标页面毫米框, options 导入选项
 // 返回: GraphicObject 标准复合对象, error 转换、缺字或资源注册错误
 func (e *Editor) buildSVGComposite(ctx context.Context, root *svgNode, viewBox, box Box, options SVGOptions) (GraphicObject, error) {
 	conv := &svgConverter{

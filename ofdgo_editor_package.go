@@ -171,7 +171,7 @@ func (r *errReadCloser) Read([]byte) (int, error) {
 	return 0, r.err
 }
 
-// Close 实现io.Closer Interface且无需释放额外资源
+// Close 实现io.Closer接口且无需释放额外资源
 // 返回: error 恒为nil
 func (r *errReadCloser) Close() error {
 	return nil

@@ -2079,6 +2079,7 @@ func observeDocumentSignatureIDs(ctx context.Context, r *Reader, docIndex int, e
 			view := r.deriveView(nil, docIndex, nil)
 			view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
 			versions, err = view.DocumentVersionsContext(ctx)
+			view.releaseZipScratch()
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -2710,102 +2711,108 @@ func (r *Reader) documentSignatureReferences(ctx context.Context, docIndexes []i
 		if docIdx < 0 || docIdx >= len(r.ofd.DocBody) {
 			continue
 		}
-		body := r.ofd.DocBody[docIdx]
-		docView := r.deriveView(nil, docIdx, nil)
-		docView.fileIndex, docView.fileNames, docView.ofd = r.fileIndex, r.fileNames, r.ofd
-		scanList := func(rawPath string, strictList bool) error {
-			clean := cleanPackagePath(rawPath)
-			if !validPackagePath(clean) {
-				if strictList {
-					return fmt.Errorf("invalid signatures path: %s", rawPath)
-				}
-				return nil
-			}
-			key := seenKey{docIdx: docIdx, path: clean}
-			if seen[key] {
-				return nil
-			}
-			seen[key] = true
-			data, err := r.readFileViewContext(ctx, clean)
-			if err != nil {
-				if strictList || ctx.Err() != nil {
-					return err
-				}
-				return nil
-			}
-			var list Signatures
-			if strictList {
-				if err := xml.Unmarshal(data, &list); err != nil {
-					return err
-				}
-			} else {
-				var probe struct {
-					XMLName xml.Name `xml:"Signatures"`
-					Signatures
-				}
-				if xml.Unmarshal(data, &probe) != nil || probe.XMLName.Local != "Signatures" || classifyOFDNamespace(probe.XMLName.Space) == ofdXMLUnknown {
+		if err := func() error {
+			body := r.ofd.DocBody[docIdx]
+			docView := r.deriveView(nil, docIdx, nil)
+			defer docView.releaseZipScratch()
+			docView.fileIndex, docView.fileNames, docView.ofd = r.fileIndex, r.fileNames, r.ofd
+			scanList := func(rawPath string, strictList bool) error {
+				clean := cleanPackagePath(rawPath)
+				if !validPackagePath(clean) {
+					if strictList {
+						return fmt.Errorf("invalid signatures path: %s", rawPath)
+					}
 					return nil
 				}
-				list = probe.Signatures
-			}
-			protected[clean] = true
-			keepKeys, scoped, err := docView.currentDocumentSignatureKeys(ctx, clean, list)
-			if err != nil {
-				return err
-			}
-			for _, entry := range list.List {
-				if err := ctx.Err(); err != nil {
+				key := seenKey{docIdx: docIdx, path: clean}
+				if seen[key] {
+					return nil
+				}
+				seen[key] = true
+				data, err := r.readFileViewContext(ctx, clean)
+				if err != nil {
+					if strictList || ctx.Err() != nil {
+						return err
+					}
+					return nil
+				}
+				var list Signatures
+				if strictList {
+					if err := xml.Unmarshal(data, &list); err != nil {
+						return err
+					}
+				} else {
+					var probe struct {
+						XMLName xml.Name `xml:"Signatures"`
+						Signatures
+					}
+					if xml.Unmarshal(data, &probe) != nil || probe.XMLName.Local != "Signatures" || classifyOFDNamespace(probe.XMLName.Space) == ofdXMLUnknown {
+						return nil
+					}
+					list = probe.Signatures
+				}
+				protected[clean] = true
+				keepKeys, scoped, err := docView.currentDocumentSignatureKeys(ctx, clean, list)
+				if err != nil {
 					return err
 				}
-				sigLoc := cleanPackagePath(signatureRefPath(clean, entry.BaseLoc))
-				if !validPackagePath(sigLoc) {
-					if strictList {
-						return fmt.Errorf("invalid signature path: %s", entry.BaseLoc)
-					}
-					continue
-				}
-				if scoped && !keepKeys[[2]string{entry.ID, sigLoc}] {
-					continue
-				}
-				owned, refs, sigErr := r.signatureRemovalFiles(ctx, sigLoc)
-				if sigErr != nil {
-					if strictList || ctx.Err() != nil {
-						return sigErr
-					}
-					continue
-				}
-				maps.Copy(protected, owned)
-				maps.Copy(protected, refs)
-				maps.Copy(digestRefs, refs)
-			}
-			return nil
-		}
-		if strings.TrimSpace(body.Signatures) != "" {
-			if err := scanList(resolveResourcePath("OFD.xml", "", body.Signatures), strict); err != nil {
-				return nil, nil, err
-			}
-		}
-		if body.versioned {
-			versions, err := r.documentVersionsForIndex(ctx, docIdx)
-			if err != nil {
-				if strict || ctx.Err() != nil {
-					return nil, nil, err
-				}
-				continue
-			}
-			for _, ver := range versions {
-				for _, vf := range ver.Files {
+				for _, entry := range list.List {
 					if err := ctx.Err(); err != nil {
-						return nil, nil, err
+						return err
 					}
-					loc := cleanPackagePath(vf.Location)
-					if validPackagePath(loc) && loc != "OFD.xml" && strings.EqualFold(path.Ext(loc), ".xml") {
-						if err := scanList(loc, false); err != nil {
-							return nil, nil, err
+					sigLoc := cleanPackagePath(signatureRefPath(clean, entry.BaseLoc))
+					if !validPackagePath(sigLoc) {
+						if strictList {
+							return fmt.Errorf("invalid signature path: %s", entry.BaseLoc)
+						}
+						continue
+					}
+					if scoped && !keepKeys[[2]string{entry.ID, sigLoc}] {
+						continue
+					}
+					owned, refs, sigErr := r.signatureRemovalFiles(ctx, sigLoc)
+					if sigErr != nil {
+						if strictList || ctx.Err() != nil {
+							return sigErr
+						}
+						continue
+					}
+					maps.Copy(protected, owned)
+					maps.Copy(protected, refs)
+					maps.Copy(digestRefs, refs)
+				}
+				return nil
+			}
+			if strings.TrimSpace(body.Signatures) != "" {
+				if err := scanList(resolveResourcePath("OFD.xml", "", body.Signatures), strict); err != nil {
+					return err
+				}
+			}
+			if body.versioned {
+				versions, err := r.documentVersionsForIndex(ctx, docIdx)
+				if err != nil {
+					if strict || ctx.Err() != nil {
+						return err
+					}
+					return nil
+				}
+				for _, ver := range versions {
+					for _, vf := range ver.Files {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						loc := cleanPackagePath(vf.Location)
+						if validPackagePath(loc) && loc != "OFD.xml" && strings.EqualFold(path.Ext(loc), ".xml") {
+							if err := scanList(loc, false); err != nil {
+								return err
+							}
 						}
 					}
 				}
 			}
+			return nil
+		}(); err != nil {
+			return nil, nil, err
 		}
 	}
 	return protected, digestRefs, ctx.Err()
@@ -2922,6 +2929,7 @@ func (r *Reader) pruneDetachedSharedSignatureList(ctx context.Context, listPath 
 		otherView := r.deriveView(nil, docIdx, nil)
 		otherView.fileIndex, otherView.fileNames, otherView.ofd = r.fileIndex, r.fileNames, r.ofd
 		keys, scoped, err := otherView.currentDocumentSignatureKeys(ctx, cleanList, list)
+		otherView.releaseZipScratch()
 		if err != nil {
 			return nil, err
 		}
@@ -2934,6 +2942,7 @@ func (r *Reader) pruneDetachedSharedSignatureList(ctx context.Context, listPath 
 		return nil, nil
 	}
 	detachedView := r.deriveView(nil, detachedDocIndex, nil)
+	defer detachedView.releaseZipScratch()
 	detachedView.fileIndex, detachedView.fileNames, detachedView.ofd = r.fileIndex, r.fileNames, r.ofd
 	detachedKeys, detachedScoped, err := detachedView.currentDocumentSignatureKeys(ctx, cleanList, list)
 	if err != nil {
@@ -4001,6 +4010,7 @@ func (r *Reader) otherDocumentSignatureProtected(ctx context.Context) (map[strin
 			view := r.deriveView(nil, index, nil)
 			view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
 			versions, err := view.DocumentVersionsContext(ctx)
+			view.releaseZipScratch()
 			if err != nil {
 				return nil, err
 			}
@@ -4091,6 +4101,7 @@ func (r *Reader) signatureRemovalProtected(ctx context.Context, selected string,
 				verView.fileIndex, verView.fileNames, verView.ofd = r.fileIndex, r.fileNames, r.ofd
 				verView.versionInfo, verView.documentRoot = &verCopy, verCopy.DocRoot
 				verEntries, _, verErr := verView.filterViewSignatures(ctx, clean, list)
+				verView.releaseZipScratch()
 				if verErr != nil {
 					return verErr
 				}
@@ -4130,46 +4141,52 @@ func (r *Reader) signatureRemovalProtected(ctx context.Context, selected string,
 		return nil
 	}
 	for index, body := range r.ofd.DocBody {
-		var ownerView *Reader
-		if index != r.documentIndex {
-			ownerView = r.deriveView(nil, index, nil)
-			ownerView.fileIndex, ownerView.fileNames, ownerView.ofd = r.fileIndex, r.fileNames, r.ofd
-		}
-		if body.Signatures != "" {
-			name := signatureRefPath("OFD.xml", body.Signatures)
-			if validPackagePath(name) {
-				current := index == r.documentIndex && (r.versionInfo == nil || allowCurrentVersion && r.resolvePackagePath(name) == cleanSelected)
-				if err := collectList(ownerView, index, nil, name, current, true); err != nil {
-					return nil, nil, err
+		if err := func() error {
+			var ownerView *Reader
+			if index != r.documentIndex {
+				ownerView = r.deriveView(nil, index, nil)
+				defer ownerView.releaseZipScratch()
+				ownerView.fileIndex, ownerView.fileNames, ownerView.ofd = r.fileIndex, r.fileNames, r.ofd
+			}
+			if body.Signatures != "" {
+				name := signatureRefPath("OFD.xml", body.Signatures)
+				if validPackagePath(name) {
+					current := index == r.documentIndex && (r.versionInfo == nil || allowCurrentVersion && r.resolvePackagePath(name) == cleanSelected)
+					if err := collectList(ownerView, index, nil, name, current, true); err != nil {
+						return err
+					}
 				}
 			}
-		}
-		if body.versioned {
-			var versions []DocumentVersionInfo
-			var err error
-			if index == r.documentIndex {
-				versions, err = r.DocumentVersionsContext(ctx)
-			} else {
-				versions, err = ownerView.DocumentVersionsContext(ctx)
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			for i := range versions {
-				ver := versions[i]
-				listCurrent := index == r.documentIndex && r.versionInfo != nil && ver.ID == r.versionInfo.ID && allowCurrentVersion
-				for _, file := range ver.Files {
-					if err := ctx.Err(); err != nil {
-						return nil, nil, err
-					}
-					loc := r.resolvePackagePath(file.Location)
-					if validPackagePath(loc) && !strings.EqualFold(loc, "OFD.xml") && strings.EqualFold(path.Ext(loc), ".xml") {
-						if err := collectList(ownerView, index, &ver, loc, listCurrent, false); err != nil {
-							return nil, nil, err
+			if body.versioned {
+				var versions []DocumentVersionInfo
+				var err error
+				if index == r.documentIndex {
+					versions, err = r.DocumentVersionsContext(ctx)
+				} else {
+					versions, err = ownerView.DocumentVersionsContext(ctx)
+				}
+				if err != nil {
+					return err
+				}
+				for i := range versions {
+					ver := versions[i]
+					listCurrent := index == r.documentIndex && r.versionInfo != nil && ver.ID == r.versionInfo.ID && allowCurrentVersion
+					for _, file := range ver.Files {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						loc := r.resolvePackagePath(file.Location)
+						if validPackagePath(loc) && !strings.EqualFold(loc, "OFD.xml") && strings.EqualFold(path.Ext(loc), ".xml") {
+							if err := collectList(ownerView, index, &ver, loc, listCurrent, false); err != nil {
+								return err
+							}
 						}
 					}
 				}
 			}
+			return nil
+		}(); err != nil {
+			return nil, nil, err
 		}
 	}
 	for name := range retained {

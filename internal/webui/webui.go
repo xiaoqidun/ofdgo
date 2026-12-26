@@ -1203,7 +1203,7 @@ func typeMayContainFloat(t reflect.Type) bool {
 	return stored.(bool)
 }
 
-// checkTypeMayContainFloat 递归核查类型树是否包含Float32、Float64或Interface字段
+// checkTypeMayContainFloat 递归核查类型树是否包含Float32、Float64或接口字段
 // 入参: t 待检反射类型, visiting 递归防重集合
 // 返回: bool 是否可能含浮点
 func checkTypeMayContainFloat(t reflect.Type, visiting map[reflect.Type]bool) bool {
@@ -2637,6 +2637,133 @@ func matchSVGAttrEquals(data []byte, start int, name string) int {
 	return -1
 }
 
+// svgHexByte 解析两位十六进制ASCII字符为对应字节
+// 入参: hi 高位字符, lo 低位字符
+// 返回: byte 解码字节, bool 是否为合法十六进制
+func svgHexByte(hi, lo byte) (byte, bool) {
+	decode := func(b byte) (byte, bool) {
+		switch {
+		case b >= '0' && b <= '9':
+			return b - '0', true
+		case b >= 'a' && b <= 'f':
+			return b - 'a' + 10, true
+		case b >= 'A' && b <= 'F':
+			return b - 'A' + 10, true
+		default:
+			return 0, false
+		}
+	}
+	h, ok1 := decode(hi)
+	l, ok2 := decode(lo)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return (h << 4) | l, true
+}
+
+// isSVGSafeNativeResourceURL 严格校验/__native/resource/路径不含穿越、编码变体、反斜杠与协议头
+// 入参: val 待校验属性字节切片
+// 返回: bool 是否为安全的原生资源路径
+func isSVGSafeNativeResourceURL(val []byte) bool {
+	const prefix = "/__native/resource/"
+	if len(val) <= len(prefix) || !bytes.HasPrefix(val, []byte(prefix)) {
+		return false
+	}
+	rest := val[len(prefix):]
+	cut := bytes.IndexAny(rest, "?#")
+	pathPart := rest
+	var suffix []byte
+	if cut >= 0 {
+		pathPart = rest[:cut]
+		suffix = rest[cut:]
+	}
+	if len(pathPart) == 0 || pathPart[0] == '/' || pathPart[len(pathPart)-1] == '/' {
+		return false
+	}
+	for i := 0; i < len(pathPart); i++ {
+		b := pathPart[i]
+		if b == ':' || b == '\\' || isSVGASCIIControlOrSpace(b) {
+			return false
+		}
+		if b == '%' {
+			if i+2 >= len(pathPart) {
+				return false
+			}
+			decoded, ok := svgHexByte(pathPart[i+1], pathPart[i+2])
+			if !ok || decoded <= 0x1f || decoded == 0x7f || decoded == '.' || decoded == '/' || decoded == '\\' || decoded == '%' || decoded == ':' {
+				return false
+			}
+			i += 2
+		}
+	}
+	segStart := 0
+	for i := 0; i <= len(pathPart); i++ {
+		if i < len(pathPart) && pathPart[i] != '/' {
+			continue
+		}
+		seg := pathPart[segStart:i]
+		if len(seg) == 0 || bytes.Equal(seg, []byte(".")) || bytes.Equal(seg, []byte("..")) || bytes.Contains(seg, []byte("..")) {
+			return false
+		}
+		segStart = i + 1
+	}
+	if len(suffix) > 0 {
+		if bytes.Contains(suffix, []byte("..")) {
+			return false
+		}
+		for i := 0; i < len(suffix); i++ {
+			b := suffix[i]
+			if b == '\\' || isSVGASCIIControlOrSpace(b) {
+				return false
+			}
+			if b == '%' {
+				if i+2 >= len(suffix) {
+					return false
+				}
+				decoded, ok := svgHexByte(suffix[i+1], suffix[i+2])
+				if !ok || decoded <= 0x1f || decoded == 0x7f || decoded == '.' || decoded == '/' || decoded == '\\' {
+					return false
+				}
+				i += 2
+			}
+		}
+	}
+	return true
+}
+
+// isSVGSafeImagePlaceholder 严格校验ofdgo-image-*占位符仅匹配64位十六进制摘要或r前缀安全光栅键
+// 入参: val 待校验属性字节切片
+// 返回: bool 是否为合法内部图片占位符
+func isSVGSafeImagePlaceholder(val []byte) bool {
+	const prefix = "ofdgo-image-"
+	if len(val) <= len(prefix) || !bytes.HasPrefix(val, []byte(prefix)) {
+		return false
+	}
+	rest := val[len(prefix):]
+	if len(rest) == 64 {
+		allHex := true
+		for i := range rest {
+			b := rest[i]
+			if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			return true
+		}
+	}
+	if len(rest) < 2 || rest[0] != 'r' || bytes.Contains(rest, []byte("..")) {
+		return false
+	}
+	for i := 1; i < len(rest); i++ {
+		if !isSVGSafePlaceholderChar(rest[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // isSVGSafeHrefValue 严格校验href或xlink:href属性值是否属于绝对安全白名单
 // 入参: val 属性原始字节切片
 // 返回: bool 是否确认安全
@@ -2654,18 +2781,10 @@ func isSVGSafeHrefValue(val []byte) bool {
 		return len(val) > 1
 	}
 	if bytes.HasPrefix(val, []byte("/__native/resource/")) {
-		return len(val) > len("/__native/resource/") && !bytes.Contains(val, []byte(".."))
+		return isSVGSafeNativeResourceURL(val)
 	}
 	if bytes.HasPrefix(val, []byte("ofdgo-image-")) {
-		if len(val) <= len("ofdgo-image-") {
-			return false
-		}
-		for i := len("ofdgo-image-"); i < len(val); i++ {
-			if !isSVGSafePlaceholderChar(val[i]) {
-				return false
-			}
-		}
-		return true
+		return isSVGSafeImagePlaceholder(val)
 	}
 	if len(val) > 5 && bytes.EqualFold(val[:5], []byte("blob:")) {
 		return true
@@ -3132,12 +3251,40 @@ func applyHTMLOptionsFromJS(dst *ofdgo.HTMLOptions, value platformValue) (bool, 
 			}
 			return parseOne(obj.Get(longKey))
 		}
+		parseInt := func(shortKey, longKey string, apply func(int)) error {
+			parseOne := func(v platformValue) error {
+				if isNilValue(v) {
+					return nil
+				}
+				if v.Type() != platformTypeNumber {
+					return fmt.Errorf("invalid %s option", longKey)
+				}
+				f := v.Float()
+				if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > float64(math.MaxInt32) {
+					return fmt.Errorf("invalid %s option", longKey)
+				}
+				apply(int(f))
+				has = true
+				return nil
+			}
+			if allowShort {
+				if err := parseOne(obj.Get(shortKey)); err != nil {
+					return err
+				}
+			}
+			return parseOne(obj.Get(longKey))
+		}
 		if allowShort {
 			if err := parseMode("mode"); err != nil {
 				return err
 			}
 		}
 		if err := parseMode("htmlMode"); err != nil {
+			return err
+		}
+		if err := parseString("title", "htmlTitle", func(s string) {
+			dst.Title = s
+		}); err != nil {
 			return err
 		}
 		if err := parseString("lang", "htmlLang", func(s string) {
@@ -3169,8 +3316,21 @@ func applyHTMLOptionsFromJS(dst *ofdgo.HTMLOptions, value platformValue) (bool, 
 		}); err != nil {
 			return err
 		}
-		return parseBool("interactiveAnimations", "htmlInteractiveAnimations", false, func(b *bool) {
+		if err := parseInt("autoPlayMs", "htmlAutoPlayMs", func(ms int) {
+			dst.AutoPlayMs = ms
+		}); err != nil {
+			return err
+		}
+		if err := parseBool("textAsPath", "htmlTextAsPath", false, func(b *bool) {
+			if b != nil {
+				dst.TextAsPath = *b
+			}
+		}); err != nil {
+			return err
+		}
+		return parseBool("interactiveAnimations", "htmlInteractiveAnimations", true, func(b *bool) {
 			if b == nil {
+				dst.InteractiveAnimations = nil
 				return
 			}
 			v := *b
@@ -3491,6 +3651,10 @@ func mapOOXDigitalSignature(ds ooxgo.DigitalSignatureInfo, certChainVerified boo
 	if signer == "" {
 		signer = strings.TrimSpace(ds.Subject)
 	}
+	revErrStr := ""
+	if ds.RevocationErr != nil && !errors.Is(ds.RevocationErr, ooxgo.ErrRevocationNotChecked) {
+		revErrStr = ds.RevocationErr.Error()
+	}
 	return ofdgo.ImportedSignature{
 		PartPath:          ds.PartPath,
 		Valid:             ds.Valid,
@@ -3502,7 +3666,7 @@ func mapOOXDigitalSignature(ds ooxgo.DigitalSignatureInfo, certChainVerified boo
 		CertChainValid:    certChainVerified && ds.CertChainValid,
 		CertVerifyError:   ds.CertVerifyError,
 		RevocationChecked: ds.RevocationChecked,
-		RevocationError:   ds.RevocationError,
+		RevocationError:   revErrStr,
 		TimestampValid:    ds.TimestampValid,
 		TimestampTime:     ds.TimestampTime,
 		Comments:          ds.SignatureComments,
@@ -4814,7 +4978,7 @@ func buildOOXBaseInspectInfo(ctx context.Context, ooxReader *ooxgo.Reader, cache
 		"format":         ooxReader.Format(),
 		"variant":        ooxReader.Variant(),
 		"isTemplate":     ooxReader.IsTemplate(),
-		"isMacroEnabled": ooxReader.IsMacroEnabled(),
+		"isMacroEnabled": ooxReader.HasMacros(),
 		"hasMacros":      ooxReader.HasMacros(),
 		"isStrictOOXML":  ooxReader.IsStrictOOXML(),
 		"encrypted":      ooxReader.Encrypted(),
@@ -5100,7 +5264,7 @@ func isAllPagesSelection(indices []int, total int) bool {
 	return true
 }
 
-// pptxSourceHasSlidesEffects 检测PPTX目标幻灯片是否包含可触发HTMLModeAuto解析为演示模式的动画或切换效果
+// pptxSourceHasSlidesEffects 检测PPTX目标幻灯片是否应触发HTMLModeAuto解析为演示幻灯片模式
 // 入参: ctx 取消上下文, input 源文档输入, password 解密口令, decrypter 证书解密器, oldSkipHidden 旧跳过隐藏标记, oldIncludeNotes 旧含备注页标记, newSkipHidden 新跳过隐藏标记, indices 旧视图零基选页索引
 // 返回: bool 是否应解析为动态演示幻灯片模式
 func pptxSourceHasSlidesEffects(ctx context.Context, input *ofdgo.Input, password []byte, decrypter crypto.Decrypter, oldSkipHidden, oldIncludeNotes, newSkipHidden bool, indices []int) bool {
@@ -5150,23 +5314,15 @@ func pptxSourceHasSlidesEffects(ctx context.Context, input *ofdgo.Input, passwor
 	if len(targetSlides) == 0 {
 		return false
 	}
-	pres, pErr := ooxReader.PresentationContext(ctx)
-	if pErr != nil || pres == nil {
-		return false
+	if len(targetSlides) > 1 {
+		return true
 	}
 	for _, slIdx := range targetSlides {
 		if ctx.Err() != nil {
 			return false
 		}
-		if slIdx < 0 || slIdx >= len(pres.Slides) || pres.Slides[slIdx] == nil {
-			continue
-		}
-		sl := pres.Slides[slIdx]
-		if sl.Transition != nil && (strings.TrimSpace(sl.Transition.Type) != "" || strings.TrimSpace(sl.Transition.Preset) != "") {
-			return true
-		}
-		if len(sl.Animations) > 0 || sl.TimingRoot != nil {
-			if tl := ooxgo.CompileSlideTimeline(sl); tl != nil && len(tl.Tracks) > 0 {
+		if tl, tlErr := ooxReader.SlideTimeline(ctx, slIdx); tlErr == nil && tl != nil {
+			if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
 				return true
 			}
 		}
@@ -7752,12 +7908,16 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 	}
 	skipHidden, ooxImport := s.resolveExportOOXSourceOptions(opts)
 	effectiveOpts := opts
-	if format.Value == ofdgo.FormatHTML && s.Renderer.RenderAnnotations() && s.sourceFormat == ofdgo.FormatPPTX && effectiveOpts.htmlOpts.IncludeNotes && ooxImport.IncludeNotesSlides {
-		isSlidesHTML := effectiveOpts.htmlOpts.Mode == ofdgo.HTMLModeSlides || (effectiveOpts.htmlOpts.Mode == ofdgo.HTMLModeAuto && pptxSourceHasSlidesEffects(ctx, s.sourceInput, effectiveOpts.sourcePassword, effectiveOpts.sourceDecrypter, s.sourceSkipHiddenSlides, s.sourceOOXImport.IncludeNotesSlides, skipHidden, indices))
-		if isSlidesHTML {
-			ooxImport.IncludeNotesSlides = false
-			effectiveOpts.hasOOXImport = true
-			effectiveOpts.ooxImport = ooxImport
+	if format.Value == ofdgo.FormatHTML && s.Renderer.RenderAnnotations() && s.sourceFormat == ofdgo.FormatPPTX && ooxImport.IncludeNotesSlides {
+		wantsNotes := effectiveOpts.htmlOpts.IncludeNotes || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)
+		if wantsNotes {
+			isSlidesHTML := effectiveOpts.htmlOpts.Mode == ofdgo.HTMLModeSlides || (effectiveOpts.htmlOpts.Mode == ofdgo.HTMLModeAuto && pptxSourceHasSlidesEffects(ctx, s.sourceInput, effectiveOpts.sourcePassword, effectiveOpts.sourceDecrypter, s.sourceSkipHiddenSlides, s.sourceOOXImport.IncludeNotesSlides, skipHidden, indices))
+			if isSlidesHTML {
+				effectiveOpts.htmlOpts.IncludeNotes = true
+				ooxImport.IncludeNotesSlides = false
+				effectiveOpts.hasOOXImport = true
+				effectiveOpts.ooxImport = ooxImport
+			}
 		}
 	}
 	needImporter := singlePage || format.Value == ofdgo.FormatOFD || (len(indices) > 0 && (s.ooxImportMayRepaginate(effectiveOpts) || ooxImport.IncludeNotesSlides)) || !s.Renderer.RenderAnnotations()
@@ -8146,9 +8306,9 @@ func (s *session) exportHTML(opts exportOptions, runtime *ofdgo.Runtime, writer 
 	if s.sourceInput != nil && s.sourceFormat != "" && s.sourceFormat != ofdgo.FormatOFD && s.editor == nil && !s.editing && s.Renderer.RenderAnnotations() {
 		return s.exportSourceViaConvert(ofdgo.FormatHTML, 0, opts, ofdgo.OOXExportOptions{}, s.Renderer.Compression(), runtime, writer, indices...)
 	}
-	prevHTML := s.Renderer.HTMLOptions()
-	s.Renderer.SetHTMLOptions(opts.htmlOpts)
-	defer s.Renderer.SetHTMLOptions(prevHTML)
+	prevHTML := s.Renderer.HTML()
+	s.Renderer.SetHTML(opts.htmlOpts)
+	defer s.Renderer.SetHTML(prevHTML)
 	return s.Renderer.RenderToMultiPageHTMLContext(ctx, writer, indices...)
 }
 
@@ -16735,12 +16895,12 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 			if pres.RTL {
 				pptxData["rtl"] = true
 			}
-			if pres.PresProps != nil {
-				if pres.PresProps.PrintColorMode != "" {
-					pptxData["printColorMode"] = pres.PresProps.PrintColorMode
+			if pres.PresentationProperties != nil {
+				if pres.PresentationProperties.PrintColorMode != "" {
+					pptxData["printColorMode"] = pres.PresentationProperties.PrintColorMode
 				}
-				if pres.PresProps.FrameSlides != nil {
-					pptxData["frameSlides"] = *pres.PresProps.FrameSlides
+				if pres.PresentationProperties.FrameSlides != nil {
+					pptxData["frameSlides"] = *pres.PresentationProperties.FrameSlides
 				}
 			}
 			cache.storePPTX(baseInfo, pptxData, allSlides)

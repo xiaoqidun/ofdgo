@@ -31,9 +31,6 @@ import (
 	"golang.org/x/text/unicode/bidi"
 )
 
-// maxIndexRunes 限制单段索引字形展开后的最大字形数量
-const maxIndexRunes = 1 << 20
-
 // textGlyph 绘制字形
 type textGlyph struct {
 	Text    string
@@ -934,11 +931,8 @@ func (r *Renderer) fontGlyphRune(fontID string, glyphID int) (rune, bool) {
 // 返回: []textGlyph 绘制字形列表
 func (r *Renderer) parseIndexGlyphs(indexStr, fontID string) []textGlyph {
 	parts := strings.Fields(indexStr)
-	result := make([]textGlyph, 0, min(len(parts), maxIndexRunes))
+	result := make([]textGlyph, 0, len(parts))
 	for _, p := range parts {
-		if len(result) >= maxIndexRunes {
-			break
-		}
 		if startText, endText, ok := strings.Cut(p, "-"); ok {
 			if !strings.Contains(endText, "-") {
 				start, err1 := strconv.ParseUint(startText, 10, 16)
@@ -946,7 +940,7 @@ func (r *Renderer) parseIndexGlyphs(indexStr, fontID string) []textGlyph {
 				if err1 != nil || err2 != nil || start > end {
 					continue
 				}
-				for k := start; k <= end && len(result) < maxIndexRunes; k++ {
+				for k := start; k <= end; k++ {
 					result = append(result, r.textGlyphFromID(fontID, int(k)))
 				}
 			}

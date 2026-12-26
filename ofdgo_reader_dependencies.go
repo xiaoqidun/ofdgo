@@ -140,7 +140,7 @@ func packageReference(root, parent, name, attribute string) int {
 }
 
 // documentFiles 汇总指定文档及版本依赖，共享结构只解析一次，不读取附件等原始数据
-// 入参: ctx 取消Context, indexes 文档索引，为空时不扫描任何文档
+// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
 // 返回: map[string]bool 包内文件路径, error 读取或取消错误
 func (r *Reader) documentFiles(ctx context.Context, indexes ...int) (map[string]bool, error) {
 	files, _, err := r.documentDependencies(ctx, indexes...)
@@ -148,7 +148,7 @@ func (r *Reader) documentFiles(ctx context.Context, indexes ...int) (map[string]
 }
 
 // documentFilesScoped 汇总指定文档及版本依赖，在多文档共享签名列表中仅追踪归属指定文档的签名条目
-// 入参: ctx 取消Context, indexes 文档索引，为空时不扫描任何文档
+// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
 // 返回: map[string]bool 包内文件路径, error 读取或取消错误
 func (r *Reader) documentFilesScoped(ctx context.Context, indexes ...int) (map[string]bool, error) {
 	files, _, err := r.documentDependenciesScoped(ctx, true, indexes...)
@@ -156,14 +156,14 @@ func (r *Reader) documentFilesScoped(ctx context.Context, indexes ...int) (map[s
 }
 
 // documentDependencies 合并指定入口的依赖图，区分结构文件与原始数据
-// 入参: ctx 取消Context, indexes 文档索引，为空时返回空集合
+// 入参: ctx 取消上下文, indexes 文档索引，为空时返回空集合
 // 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
 func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[string]bool, map[string]bool, error) {
 	return r.documentDependenciesScoped(ctx, false, indexes...)
 }
 
 // documentDependenciesScoped 合并指定入口的依赖图，可选按文档归属筛选共享签名列表条目
-// 入参: ctx 取消Context, filterSharedSignatures 是否按归属筛选多文档共享签名列表, indexes 文档索引，为空时返回空集合
+// 入参: ctx 取消上下文, filterSharedSignatures 是否按归属筛选多文档共享签名列表, indexes 文档索引，为空时返回空集合
 // 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
 func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSignatures bool, indexes ...int) (map[string]bool, map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -283,7 +283,7 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 }
 
 // addScopedSignatureListDependencies 在多文档共享签名列表中仅将归属指定文档集合的签名描述加入依赖队列
-// 入参: ctx 取消Context, listPath 规范化签名列表路径, owners 引用该列表的文档索引列表, add 接收引用路径及类别
+// 入参: ctx 取消上下文, listPath 规范化签名列表路径, owners 引用该列表的文档索引列表, add 接收引用路径及类别
 // 返回: bool 是否已完成作用域筛选, error 读取或取消错误
 func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPath string, owners []int, add func(string, int)) (bool, error) {
 	data, release, err := r.readFileViewPooledContext(ctx, listPath)
@@ -304,6 +304,7 @@ func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPat
 		view := r.deriveView(nil, docIdx, nil)
 		view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
 		keys, scoped, err := view.currentDocumentSignatureKeys(ctx, listPath, list)
+		view.releaseZipScratch()
 		if err != nil {
 			return false, err
 		}
@@ -324,14 +325,14 @@ func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPat
 }
 
 // documentFileReferences 流式扫描结构文件，支持同一作用域内的未知命名空间
-// 入参: ctx 取消Context, name 文件路径, rejectUnknown 是否拒绝无法识别的扩展节点, add 接收引用路径及类别
+// 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝无法识别的扩展节点, add 接收引用路径及类别
 // 返回: error 读取或结构错误
 func (r *Reader) documentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int)) error {
 	return r.scanDocumentFileReferences(ctx, name, rejectUnknown, add, nil, nil)
 }
 
 // scanDocumentFileReferences 流式扫描文件依赖，按需记录引用节点位置，不构建完整节点树
-// 入参: ctx 取消Context, name 文件路径, rejectUnknown 是否拒绝未知扩展, add 接收依赖, record 接收引用位置，可为nil, inspect 检查节点，可为nil
+// 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝未知扩展, add 接收依赖, record 接收引用位置，可为nil, inspect 检查节点，可为nil
 // 返回: error 读取、结构或取消错误
 func (r *Reader) scanDocumentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int), record func(*editorXML, string, string), inspect func(xml.StartElement) error) error {
 	if record == nil && inspect == nil {
@@ -562,7 +563,7 @@ func depKnownLocalName(b []byte) string {
 }
 
 // scanDocumentFileReferencesFast 使用单遍零回溯UTF-8字节扫描器提取包内结构依赖，遇未知编码或异常语法返回handled=false回退标准库
-// 入参: ctx 取消Context, data 文件原始字节, name 文件包内路径, rejectUnknown 是否拒绝未知扩展命名空间
+// 入参: ctx 取消上下文, data 文件原始字节, name 文件包内路径, rejectUnknown 是否拒绝未知扩展命名空间
 // 返回: []depFileRef 发现的依赖列表, bool 是否完成快速扫描, error 取消错误
 func scanDocumentFileReferencesFast(ctx context.Context, data []byte, name string, rejectUnknown bool) ([]depFileRef, bool, error) {
 	if err := ctx.Err(); err != nil {

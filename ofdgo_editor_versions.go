@@ -1054,6 +1054,7 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	}
 	merged[newListPath] = filteredList
 	view := r.deriveView(merged, r.documentIndex, r.selectedVersion)
+	defer view.releaseZipScratch()
 	keepOnOrig := make(map[[2]string]bool)
 	for i := range versions {
 		if i == deletedIndex {

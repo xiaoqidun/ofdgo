@@ -755,7 +755,7 @@ func (r *Renderer) prepareRasterTriangle(triangle [3]u3dVertex, shader U3DShader
 	return true, nil
 }
 
-// enqueueRasterTriangle 将预投影三角面加入Tile批处理队列，满批或面积达阈值时并行冲刷
+// enqueueRasterTriangle 将预投影三角面加入Tile批处理队列，满批或面积达阈值时并行写出
 // 入参: batch 池化批处理容器, triangle 已裁剪三角面, shader 着色器, textures 预解析纹理组, fog 雾效常量
 // 返回: error 投影、数值、预算或取消错误
 func (r *Renderer) enqueueRasterTriangle(batch *u3dTileBatch, triangle [3]u3dVertex, shader U3DShader, textures *u3dTextureSet, fog *u3dPassFog) error {

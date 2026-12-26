@@ -15,11 +15,12 @@
 package ofdgo
 
 import (
+	"context"
 	"crypto/x509"
+	"errors"
 	"slices"
 	"strings"
-
-	"github.com/xiaoqidun/ooxgo"
+	"time"
 )
 
 // Office导出时的版面重建策略枚举
@@ -32,24 +33,44 @@ const (
 	OOXLayoutExact
 )
 
+// OOX数字签名证书吊销状态标准错误
+var (
+	ErrOOXCertRevoked       = errors.New("certificate revoked")
+	ErrOOXRevocationUnknown = errors.New("certificate revocation status unknown")
+)
+
 // OOXLayoutMode 选择Office导出时的版面重建策略
 type OOXLayoutMode uint8
+
+// OOXRevocationRequest 封装Office数字签名吊销校验回调所需的证书链、内嵌证据与时间上下文
+type OOXRevocationRequest struct {
+	Cert          *x509.Certificate
+	Chain         []*x509.Certificate
+	EmbeddedCRLs  [][]byte
+	EmbeddedOCSPs [][]byte
+	SigningTime   *time.Time
+	TimestampTime *time.Time
+	XAdESLevel    string
+}
+
+// OOXRevocationCheckFunc 定义Office数字签名证书链CRL/OCSP吊销状态校验回调
+type OOXRevocationCheckFunc func(ctx context.Context, req OOXRevocationRequest) error
 
 // OOXImportOptions 配置DOCX、XLSX、PPTX导入的分页、工作表筛选、备注页与数字签名证书链及吊销校验策略
 // SignatureVerifyOptions非nil时导入阶段将执行X.509证书链与TSA时间戳证书链校验（传入空结构体时使用系统信任根）
 // SignatureRevocationVerifier非nil时导入阶段将执行数字签名证书链CRL/OCSP吊销状态校验
 type OOXImportOptions struct {
-	ExcelFitToWidth             int                       `json:"excelFitToWidth,omitempty"`
-	ExcelAutoLandscape          bool                      `json:"excelAutoLandscape,omitempty"`
-	ExcelShowGridLines          *bool                     `json:"excelShowGridLines,omitempty"`
-	ExcelEvaluateAutoFilter     bool                      `json:"excelEvaluateAutoFilter,omitempty"`
-	SourceFileName              string                    `json:"sourceFileName,omitempty"`
-	SheetFilter                 []string                  `json:"sheetFilter,omitempty"`
-	IncludeNotesSlides          bool                      `json:"includeNotesSlides,omitempty"`
-	RevisionMode                string                    `json:"revisionMode,omitempty"`
-	ShowComments                *bool                     `json:"showComments,omitempty"`
-	SignatureVerifyOptions      *x509.VerifyOptions       `json:"-"`
-	SignatureRevocationVerifier ooxgo.RevocationCheckFunc `json:"-"`
+	ExcelFitToWidth             int                    `json:"excelFitToWidth,omitempty"`
+	ExcelAutoLandscape          bool                   `json:"excelAutoLandscape,omitempty"`
+	ExcelShowGridLines          *bool                  `json:"excelShowGridLines,omitempty"`
+	ExcelEvaluateAutoFilter     bool                   `json:"excelEvaluateAutoFilter,omitempty"`
+	SourceFileName              string                 `json:"sourceFileName,omitempty"`
+	SheetFilter                 []string               `json:"sheetFilter,omitempty"`
+	IncludeNotesSlides          bool                   `json:"includeNotesSlides,omitempty"`
+	RevisionMode                string                 `json:"revisionMode,omitempty"`
+	ShowComments                *bool                  `json:"showComments,omitempty"`
+	SignatureVerifyOptions      *x509.VerifyOptions    `json:"-"`
+	SignatureRevocationVerifier OOXRevocationCheckFunc `json:"-"`
 }
 
 // ImportedSignature 描述外部文档导入时校验提取的数字签名摘要与证书链/时间戳状态

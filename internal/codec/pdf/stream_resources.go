@@ -16,6 +16,7 @@ package pdf
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -175,12 +176,16 @@ func appendShadingPatternKey(dst []byte, paint gfxgo.Paint, m gfxgo.Matrix, segs
 			dst = append(dst, ',')
 			dst = pdfgo.AppendNumber(dst, g.R1*PtPerMM, 6)
 		}
-		if g.ExtendStart {
+		extStart, extEnd := g.ExtendStart, g.ExtendEnd
+		if g.Spread == gfxgo.SpreadNone {
+			extStart, extEnd = false, false
+		}
+		if extStart {
 			dst = append(dst, '1')
 		} else {
 			dst = append(dst, '0')
 		}
-		if g.ExtendEnd {
+		if extEnd {
 			dst = append(dst, '1')
 		} else {
 			dst = append(dst, '0')
@@ -191,17 +196,17 @@ func appendShadingPatternKey(dst []byte, paint gfxgo.Paint, m gfxgo.Matrix, segs
 				dst = pdfgo.AppendNumber(dst, seg.t0, 6)
 			}
 			dst = append(dst, ':')
-			dst = pdfgo.AppendNumber(dst, float64(seg.c0.R), 6)
+			dst = pdfgo.AppendNumber(dst, clampUnitChannel(float64(seg.c0.R)), 6)
 			dst = append(dst, ',')
-			dst = pdfgo.AppendNumber(dst, float64(seg.c0.G), 6)
+			dst = pdfgo.AppendNumber(dst, clampUnitChannel(float64(seg.c0.G)), 6)
 			dst = append(dst, ',')
-			dst = pdfgo.AppendNumber(dst, float64(seg.c0.B), 6)
+			dst = pdfgo.AppendNumber(dst, clampUnitChannel(float64(seg.c0.B)), 6)
 			dst = append(dst, ';')
-			dst = pdfgo.AppendNumber(dst, float64(seg.c1.R), 6)
+			dst = pdfgo.AppendNumber(dst, clampUnitChannel(float64(seg.c1.R)), 6)
 			dst = append(dst, ',')
-			dst = pdfgo.AppendNumber(dst, float64(seg.c1.G), 6)
+			dst = pdfgo.AppendNumber(dst, clampUnitChannel(float64(seg.c1.G)), 6)
 			dst = append(dst, ',')
-			dst = pdfgo.AppendNumber(dst, float64(seg.c1.B), 6)
+			dst = pdfgo.AppendNumber(dst, clampUnitChannel(float64(seg.c1.B)), 6)
 		}
 	} else {
 		dst = append(dst, 'N')
@@ -222,6 +227,59 @@ func appendShadingPatternKey(dst []byte, paint gfxgo.Paint, m gfxgo.Matrix, segs
 	return dst
 }
 
+// clampUnitChannel 将归一化浮点通道限幅至[0,1]范围并过滤非有限数值
+// 入参: v 浮点通道值
+// 返回: float64 限幅后的通道值
+func clampUnitChannel(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
+// ShadingPaintUniformAlpha 校验渐变是否可由原生PDF PatternType 2搭配单一透明状态表达并返回统一不透明度
+// 入参: paint gfxgo着色画刷
+// 返回: uint8 统一八位不透明度, bool 是否支持原生PDF着色图案
+func ShadingPaintUniformAlpha(paint gfxgo.Paint) (uint8, bool) {
+	if (paint.Kind != gfxgo.PaintLinear && paint.Kind != gfxgo.PaintRadial) || paint.Gradient == nil {
+		return 0, false
+	}
+	g := paint.Gradient
+	if len(g.Stops) == 0 || g.Sample != nil || g.Period != 0 {
+		return 0, false
+	}
+	if g.Spread == gfxgo.SpreadRepeat || g.Spread == gfxgo.SpreadReflect {
+		return 0, false
+	}
+	if !g.Matrix.IsZero() && !g.Matrix.IsIdentity() {
+		return 0, false
+	}
+	if !finite(g.Start.X) || !finite(g.Start.Y) || !finite(g.End.X) || !finite(g.End.Y) {
+		return 0, false
+	}
+	if paint.Kind == gfxgo.PaintRadial && (!finite(g.R0) || !finite(g.R1) || g.R0 < 0 || g.R1 < 0) {
+		return 0, false
+	}
+	a0f := float64(g.Stops[0].Color.A)
+	if !finite(a0f) {
+		return 0, false
+	}
+	a0 := uint8(math.Round(clampUnitChannel(a0f) * 255.0))
+	for _, st := range g.Stops[1:] {
+		af := float64(st.Color.A)
+		if !finite(af) {
+			return 0, false
+		}
+		if uint8(math.Round(clampUnitChannel(af)*255.0)) != a0 {
+			return 0, false
+		}
+	}
+	return a0, true
+}
+
 // buildShadingPatternDictFromSegs 基于预规范化分段构造PatternType 2字典，预分配字典容量消除哈希扩容
 // 入参: paint gfxgo渐变着色器, m 变换矩阵, segs 已规范化分段
 // 返回: pdfgo.Dictionary Pattern字典
@@ -229,18 +287,22 @@ func buildShadingPatternDictFromSegs(paint gfxgo.Paint, m gfxgo.Matrix, segs []g
 	shading := make(pdfgo.Dictionary, 5)
 	shading["ColorSpace"] = pdfgo.Name("DeviceRGB")
 	g := paint.Gradient
-	if g != nil {
+	if g != nil && len(segs) > 0 {
+		extStart, extEnd := g.ExtendStart, g.ExtendEnd
+		if g.Spread == gfxgo.SpreadNone {
+			extStart, extEnd = false, false
+		}
 		switch paint.Kind {
 		case gfxgo.PaintLinear:
 			shading["ShadingType"] = pdfgo.Integer(2)
 			shading["Coords"] = pdfgo.Array{pdfgo.Real(g.Start.X * PtPerMM), pdfgo.Real(g.Start.Y * PtPerMM), pdfgo.Real(g.End.X * PtPerMM), pdfgo.Real(g.End.Y * PtPerMM)}
 			shading["Function"] = buildGradientFunctionFromSegs(segs)
-			shading["Extend"] = pdfgo.Array{pdfgo.Boolean(g.ExtendStart), pdfgo.Boolean(g.ExtendEnd)}
+			shading["Extend"] = pdfgo.Array{pdfgo.Boolean(extStart), pdfgo.Boolean(extEnd)}
 		case gfxgo.PaintRadial:
 			shading["ShadingType"] = pdfgo.Integer(3)
 			shading["Coords"] = pdfgo.Array{pdfgo.Real(g.Start.X * PtPerMM), pdfgo.Real(g.Start.Y * PtPerMM), pdfgo.Real(g.R0 * PtPerMM), pdfgo.Real(g.End.X * PtPerMM), pdfgo.Real(g.End.Y * PtPerMM), pdfgo.Real(g.R1 * PtPerMM)}
 			shading["Function"] = buildGradientFunctionFromSegs(segs)
-			shading["Extend"] = pdfgo.Array{pdfgo.Boolean(g.ExtendStart), pdfgo.Boolean(g.ExtendEnd)}
+			shading["Extend"] = pdfgo.Array{pdfgo.Boolean(extStart), pdfgo.Boolean(extEnd)}
 		}
 	}
 	p := m.AffineParams()
@@ -269,8 +331,8 @@ func buildGradientFunctionFromSegs(segs []gradSeg) pdfgo.Dictionary {
 		d["FunctionType"] = pdfgo.Integer(2)
 		d["Domain"] = domain01
 		d["N"] = pdfgo.Integer(1)
-		d["C0"] = pdfgo.Array{pdfgo.Real(c0.R), pdfgo.Real(c0.G), pdfgo.Real(c0.B)}
-		d["C1"] = pdfgo.Array{pdfgo.Real(c1.R), pdfgo.Real(c1.G), pdfgo.Real(c1.B)}
+		d["C0"] = pdfgo.Array{pdfgo.Real(clampUnitChannel(float64(c0.R))), pdfgo.Real(clampUnitChannel(float64(c0.G))), pdfgo.Real(clampUnitChannel(float64(c0.B)))}
+		d["C1"] = pdfgo.Array{pdfgo.Real(clampUnitChannel(float64(c1.R))), pdfgo.Real(clampUnitChannel(float64(c1.G))), pdfgo.Real(clampUnitChannel(float64(c1.B)))}
 		return d
 	}
 	if len(segs) == 1 {

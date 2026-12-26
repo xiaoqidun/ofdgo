@@ -141,7 +141,7 @@ func ooxDirectResolveRenderConfig(rt *Runtime, options ConvertOptions) (ooxDirec
 	if options.Backends != nil {
 		WithRenderBackends(*options.Backends)(r)
 	}
-	htmlOpts := r.HTMLOptions()
+	htmlOpts := r.HTML()
 	if htmlOptionsActive(options.HTML) {
 		htmlOpts = cloneHTMLOptions(options.HTML)
 	}
@@ -428,6 +428,105 @@ func convertOOXDirect(ctx context.Context, input *Input, size int64, writer io.W
 	}
 }
 
+// ooxDirectResolveAutoHTMLMode 为OOX逐页导出在HTMLModeAuto下按整份文档统一判定HTML模式，避免同文档跨页模式分裂
+// 入参: ctx 取消上下文, rd ooxgo阅读器, format 源文档格式, indices 选中的零基页索引列表
+// 返回: ooxgo.HTMLMode 统一后的HTML导出模式
+func ooxDirectResolveAutoHTMLMode(ctx context.Context, rd *ooxgo.Reader, format string, indices []int) ooxgo.HTMLMode {
+	if format != FormatPPTX || rd == nil || len(indices) == 0 {
+		return ooxgo.HTMLModeFixed
+	}
+	if len(indices) > 1 {
+		return ooxgo.HTMLModeSlides
+	}
+	info, err := rd.PageInfo(ctx, indices[0])
+	if err != nil || info.IsNotes {
+		return ooxgo.HTMLModeFixed
+	}
+	if tl, tlErr := rd.SlideTimeline(ctx, info.SlideIndex); tlErr == nil && tl != nil {
+		if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
+			return ooxgo.HTMLModeSlides
+		}
+	}
+	return ooxgo.HTMLModeFixed
+}
+
+// ooxDirectSlideHasMediaElement 递归判断幻灯片或备注页元素树中是否包含图片、音视频或矢量媒体内容
+// 入参: elems 元素切片
+// 返回: bool 是否包含关联媒体或图形元素
+func ooxDirectSlideHasMediaElement(elems []*ooxgo.SlideElement) bool {
+	for _, el := range elems {
+		if el == nil || el.Hidden {
+			continue
+		}
+		if el.Kind == "image" || el.Kind == "picture" || el.Kind == "media" || el.Kind == "audio" || el.Kind == "video" || el.Kind == "chart" || el.Kind == "table" || el.Kind == "ole" || len(el.ImageData) > 0 || len(el.SVGData) > 0 || el.Media != nil || el.Table != nil || el.Chart != nil || el.SmartArt != nil {
+			return true
+		}
+		for i := range el.Children {
+			if ooxDirectSlideHasMediaElement([]*ooxgo.SlideElement{&el.Children[i]}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ooxDirectResolveHTMLIncludeNotes 在PPTX开启备注页与HTML备注时精细区分备注页、批注与流式关联媒体
+// 入参: ctx 取消上下文, rd ooxgo阅读器, format 源格式, mode 生效HTML模式, includeNotesSlides 是否包含独立备注页, wantIncludeNotes 调用方HTML.IncludeNotes设置, subPages 当前导出的逻辑页切片
+// 返回: bool 是否向下游开启IncludeNotes
+func ooxDirectResolveHTMLIncludeNotes(ctx context.Context, rd *ooxgo.Reader, format string, mode ooxgo.HTMLMode, includeNotesSlides, wantIncludeNotes bool, subPages []int) bool {
+	if !wantIncludeNotes {
+		return false
+	}
+	if format != FormatPPTX || !includeNotesSlides || rd == nil {
+		return true
+	}
+	if mode == ooxgo.HTMLModeFlow {
+		return true
+	}
+	infos, err := rd.PagesInfo(ctx)
+	if err != nil || len(infos) == 0 {
+		return true
+	}
+	pres, pErr := rd.PresentationContext(ctx)
+	if pErr != nil || pres == nil {
+		return true
+	}
+	notesPageCovered := make(map[int]bool)
+	slideSelected := make(map[int]bool)
+	for _, idx := range subPages {
+		if idx < 0 || idx >= len(infos) {
+			continue
+		}
+		info := infos[idx]
+		if info.IsNotes {
+			notesPageCovered[info.SlideIndex] = true
+		} else {
+			slideSelected[info.SlideIndex] = true
+		}
+	}
+	for slideIdx := range slideSelected {
+		if slideIdx < 0 || slideIdx >= len(pres.Slides) || pres.Slides[slideIdx] == nil {
+			continue
+		}
+		sl := pres.Slides[slideIdx]
+		if len(sl.Comments) > 0 {
+			return true
+		}
+		if (sl.HasNotes() || ooxDirectSlideHasMediaElement(sl.NotesElements)) && !notesPageCovered[slideIdx] {
+			return true
+		}
+	}
+	for slideIdx := range notesPageCovered {
+		if slideIdx < 0 || slideIdx >= len(pres.Slides) || pres.Slides[slideIdx] == nil {
+			continue
+		}
+		if len(pres.Slides[slideIdx].Comments) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // convertOOXDirectRender 执行OOX到PNG/JPG/SVG/TXT/HTML的全链路直通输出，不再绕道构建OFD编辑器
 // 入参: ctx 取消上下文, input 随机输入源, size 输入字节数, writer 输出流, format 目标格式, options 转换选项, rt 运行时策略, cfg 直通渲染配置, password 源解密口令, decrypter 证书解密器, report 转换报告模板, progress 进度回调
 // 返回: ConvertReport 转换报告, error 转换错误
@@ -534,9 +633,16 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 			v := *htmlOpts.InteractiveAnimations
 			interactivePtr = &v
 		}
-		includeNotesPanel := htmlOpts.IncludeNotes && !(report.InputFormat == FormatPPTX && includeNotes)
+		if options.PageOutput != nil && ooxMode == ooxgo.HTMLModeAuto {
+			ooxMode = ooxDirectResolveAutoHTMLMode(ctx, ooxDoc, report.InputFormat, indices)
+		}
 		writeSingleOrMultiHTML := func(target io.Writer, subPages []int) error {
-			return ooxRenderer.RenderPagesHTML(ctx, target, ooxgo.HTMLOptions{
+			effectiveMode := ooxMode
+			if effectiveMode == ooxgo.HTMLModeAuto {
+				effectiveMode = ooxDirectResolveAutoHTMLMode(ctx, ooxDoc, report.InputFormat, subPages)
+			}
+			includeNotesPanel := ooxDirectResolveHTMLIncludeNotes(ctx, ooxDoc, report.InputFormat, effectiveMode, includeNotes, htmlOpts.IncludeNotes, subPages)
+			return ooxRenderer.ExportHTML(ctx, target, ooxgo.HTMLOptions{
 				Title:                 htmlOpts.Title,
 				Lang:                  htmlOpts.Lang,
 				Mode:                  ooxMode,
@@ -932,7 +1038,7 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 // ooxDirectPDFInfoDict 将OOXML文档属性转换为标准PDF文档信息字典并写入Creator与Producer
 // 入参: props OOXML文档属性
 // 返回: pdfgo.Dictionary 文档信息字典, error 编码错误
-func ooxDirectPDFInfoDict(props ooxgo.DocProperties) (pdfgo.Dictionary, error) {
+func ooxDirectPDFInfoDict(props ooxgo.DocumentProperties) (pdfgo.Dictionary, error) {
 	dict := make(pdfgo.Dictionary)
 	creator := strings.TrimSpace(props.Application)
 	if creator == "" {
@@ -1015,34 +1121,302 @@ func ooxDirectMapPDFOutlines(items []ooxgo.OutlineItem, globalToLocal map[int]in
 	return out
 }
 
-// ooxDirectTryRawJPEGImage 在图像无需特效时尝试直接透传原始非CMYK且无Exif旋转风险的JPEG字节至codecpdf
-// 入参: data 图像原始编码字节
-// 返回: *codecpdf.RawImage 原始图像描述，不支持直通时返回nil
-func ooxDirectTryRawJPEGImage(data []byte) *codecpdf.RawImage {
-	if len(data) == 0 {
-		return nil
+// ooxMatrixMaxScale 计算仿射变换线性部分的精确最大奇异值缩放因子，用于放大组离屏包围盒外扩防裁切
+// 入参: m 仿射变换矩阵
+// 返回: float64 最大缩放因子(正有限值)
+func ooxMatrixMaxScale(m gfxgo.Matrix) float64 {
+	if m.IsZero() {
+		return 1.0
 	}
-	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
-		if !bytes.Contains(data[:min(len(data), 4096)], []byte("Exif\x00\x00")) {
-			if cfg, _, err := baseimage.DecodeConfig(bytes.NewReader(data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
-				cs := "DeviceRGB"
-				if cfg.ColorModel == color.GrayModel {
-					cs = "DeviceGray"
-				} else if cfg.ColorModel == color.CMYKModel {
-					return nil
+	p := m.AffineParams()
+	a, b, c, d := p[0], p[1], p[2], p[3]
+	s1 := a*a + b*b + c*c + d*d
+	diff := (a*a + b*b) - (c*c + d*d)
+	cross := 2 * (a*c + b*d)
+	s2 := math.Hypot(diff, cross)
+	scale := math.Sqrt(max((s1+s2)*0.5, 0))
+	if !finite(scale) || scale <= 0 {
+		return 1.0
+	}
+	return scale
+}
+
+// ooxJPEGExifOrientation 解析TIFF格式Exif载荷IFD0中的Orientation标签(0x0112)
+// 入参: exif 去除Exif\x00\x00头后的TIFF字节
+// 返回: int 方向值(1..8，未声明默认1), bool TIFF头与目录结构是否合法
+func ooxJPEGExifOrientation(exif []byte) (int, bool) {
+	if len(exif) < 8 {
+		return 0, false
+	}
+	var order binary.ByteOrder
+	switch string(exif[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0, false
+	}
+	if order.Uint16(exif[2:4]) != 42 {
+		return 0, false
+	}
+	ifdOff := uint64(order.Uint32(exif[4:8]))
+	if ifdOff < 8 || ifdOff+2 > uint64(len(exif)) {
+		return 0, false
+	}
+	count := int(order.Uint16(exif[ifdOff : ifdOff+2]))
+	if ifdOff+2+uint64(count)*12 > uint64(len(exif)) {
+		return 0, false
+	}
+	for i := range count {
+		entOff := ifdOff + 2 + uint64(i)*12
+		tag := order.Uint16(exif[entOff : entOff+2])
+		if tag != 0x0112 {
+			continue
+		}
+		typ := order.Uint16(exif[entOff+2 : entOff+4])
+		num := order.Uint32(exif[entOff+4 : entOff+8])
+		if typ != 3 || num < 1 {
+			return 0, false
+		}
+		ori := int(order.Uint16(exif[entOff+8 : entOff+10]))
+		if ori < 1 || ori > 8 {
+			return 0, false
+		}
+		return ori, true
+	}
+	return 1, true
+}
+
+// ooxDirectInspectJPEG 完整扫描JPEG全部段直至SOS/EOI，识别APP1 Exif方向、APP2 ICC_PROFILE及Adobe RGB标记
+// 入参: data JPEG编码字节
+// 返回: int Exif方向值(1..8), bool 是否含ICC_PROFILE段, bool 是否允许无损原始直通
+func ooxDirectInspectJPEG(data []byte) (int, bool, bool) {
+	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
+		return 1, false, false
+	}
+	orientation := 1
+	hasICC := false
+	rawSafe := true
+	pos := 2
+	for pos < len(data) {
+		if data[pos] != 0xff {
+			return orientation, hasICC, false
+		}
+		for pos < len(data) && data[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(data) {
+			return orientation, hasICC, false
+		}
+		marker := data[pos]
+		pos++
+		if marker == 0xda || marker == 0xd9 {
+			break
+		}
+		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+			continue
+		}
+		if pos+2 > len(data) {
+			return orientation, hasICC, false
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(data) {
+			return orientation, hasICC, false
+		}
+		payload := data[pos+2 : pos+segLen]
+		pos += segLen
+		switch marker {
+		case 0xe1:
+			if bytes.HasPrefix(payload, []byte("Exif\x00\x00")) {
+				ori, ok := ooxJPEGExifOrientation(payload[6:])
+				if !ok {
+					rawSafe = false
+				} else if ori != 1 {
+					orientation = ori
+					rawSafe = false
 				}
-				return &codecpdf.RawImage{
-					Data:             data,
-					Width:            cfg.Width,
-					Height:           cfg.Height,
-					BitsPerComponent: 8,
-					ColorSpace:       cs,
-					Filter:           "DCTDecode",
-				}
+			}
+		case 0xe2:
+			if bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00")) {
+				hasICC = true
+			}
+		case 0xee:
+			if len(payload) >= 12 && bytes.HasPrefix(payload, []byte("Adobe")) && payload[11] == 0 {
+				rawSafe = false
 			}
 		}
 	}
-	return nil
+	return orientation, hasICC, rawSafe
+}
+
+// ooxExifSourceCoord 将EXIF方向矫正后的目标像素坐标反向映射为源图像局部坐标
+// 入参: dx 目标横坐标, dy 目标纵坐标, w 源宽度, h 源高度, orientation EXIF方向编号(2..8)
+// 返回: int 源横坐标, int 源纵坐标
+func ooxExifSourceCoord(dx, dy, w, h, orientation int) (int, int) {
+	switch orientation {
+	case 2:
+		return w - 1 - dx, dy
+	case 3:
+		return w - 1 - dx, h - 1 - dy
+	case 4:
+		return dx, h - 1 - dy
+	case 5:
+		return dy, dx
+	case 6:
+		return dy, h - 1 - dx
+	case 7:
+		return w - 1 - dy, h - 1 - dx
+	case 8:
+		return w - 1 - dy, dx
+	default:
+		return dx, dy
+	}
+}
+
+// ooxApplyExifOrientation 按EXIF方向(2..8)旋转或翻转已解码图像以还原正向显示像素，常见像素格式走切片直操快路径
+// 入参: src 原始解码图像, orientation EXIF方向编号
+// 返回: image.Image 方向矫正后的图像
+func ooxApplyExifOrientation(src image.Image, orientation int) image.Image {
+	if src == nil || orientation < 2 || orientation > 8 {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return src
+	}
+	dw, dh := w, h
+	if orientation >= 5 {
+		dw, dh = h, w
+	}
+	switch s := src.(type) {
+	case *image.NRGBA:
+		dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+		dstPix := dst.Pix
+		dstStride := dst.Stride
+		srcPix := s.Pix
+		srcStride := s.Stride
+		for dy := range dh {
+			dRow := dy * dstStride
+			for dx := range dw {
+				sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
+				si := sy*srcStride + sx*4
+				di := dRow + dx*4
+				dstPix[di] = srcPix[si]
+				dstPix[di+1] = srcPix[si+1]
+				dstPix[di+2] = srcPix[si+2]
+				dstPix[di+3] = srcPix[si+3]
+			}
+		}
+		return dst
+	case *image.RGBA:
+		dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+		dstPix := dst.Pix
+		dstStride := dst.Stride
+		srcPix := s.Pix
+		srcStride := s.Stride
+		for dy := range dh {
+			dRow := dy * dstStride
+			for dx := range dw {
+				sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
+				si := sy*srcStride + sx*4
+				di := dRow + dx*4
+				dstPix[di] = srcPix[si]
+				dstPix[di+1] = srcPix[si+1]
+				dstPix[di+2] = srcPix[si+2]
+				dstPix[di+3] = srcPix[si+3]
+			}
+		}
+		return dst
+	case *image.YCbCr:
+		dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+		dstPix := dst.Pix
+		dstStride := dst.Stride
+		yStride := s.YStride
+		yPix := s.Y
+		cbPix := s.Cb
+		crPix := s.Cr
+		minX, minY := b.Min.X, b.Min.Y
+		for dy := range dh {
+			dRow := dy * dstStride
+			for dx := range dw {
+				sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
+				yi := sy*yStride + sx
+				ci := s.COffset(minX+sx, minY+sy)
+				r, g, bl := color.YCbCrToRGB(yPix[yi], cbPix[ci], crPix[ci])
+				di := dRow + dx*4
+				dstPix[di] = r
+				dstPix[di+1] = g
+				dstPix[di+2] = bl
+				dstPix[di+3] = 0xff
+			}
+		}
+		return dst
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+	for dy := range dh {
+		for dx := range dw {
+			sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
+			dst.Set(dx, dy, src.At(b.Min.X+sx, b.Min.Y+sy))
+		}
+	}
+	return dst
+}
+
+// ooxDirectTryRawJPEGImage 完整扫描JPEG APP1(Exif)与APP2(ICC_PROFILE)段，在无需旋转与非sRGB色彩转换时直通原始JPEG字节
+// 入参: ctx 取消上下文, data 图像原始编码字节
+// 返回: *codecpdf.RawImage 原始图像描述，需解码矫正或不支持直通时返回nil
+func ooxDirectTryRawJPEGImage(ctx context.Context, data []byte) *codecpdf.RawImage {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	orientation, hasICC, rawSafe := ooxDirectInspectJPEG(data)
+	if !rawSafe || orientation != 1 {
+		return nil
+	}
+	var w, h int
+	var cm color.Model
+	if hasICC {
+		enc, format, err := baseimage.DecodeContext(ctx, data)
+		if err != nil || format != "jpeg" {
+			return nil
+		}
+		eImg, ok := enc.(*baseimage.EncodedImage)
+		if !ok || eImg.NeedsColorTransform() {
+			return nil
+		}
+		b := eImg.Bounds()
+		w, h = b.Dx(), b.Dy()
+		cm = eImg.ColorModel()
+	} else {
+		cfg, format, err := baseimage.DecodeConfigDataContext(ctx, data)
+		if err != nil || format != "jpeg" {
+			return nil
+		}
+		w, h = cfg.Width, cfg.Height
+		cm = cfg.ColorModel
+	}
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	cs := "DeviceRGB"
+	if cm == color.GrayModel {
+		cs = "DeviceGray"
+	} else if cm == color.CMYKModel {
+		return nil
+	}
+	return &codecpdf.RawImage{
+		Data:             data,
+		Width:            w,
+		Height:           h,
+		BitsPerComponent: 8,
+		ColorSpace:       cs,
+		Filter:           "DCTDecode",
+	}
 }
 
 // ooxDirectToPDF 实现DOCX/XLSX/PPTX经ViewPageScene零拷贝直出PDF的完整流式引擎（支持真字体子集、矢量、图像、超链接、书签、元数据与AES-256加密）
@@ -1304,7 +1678,7 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 			}
 		}
 	}
-	var props ooxgo.DocProperties
+	var props ooxgo.DocumentProperties
 	if p, pErr := ooxDoc.Properties(); pErr == nil {
 		props = p
 	}
@@ -1348,7 +1722,7 @@ func ooxDirectEstimateSubBoundsPt(elems []ooxgo.SceneElement, baseMat gfxgo.Matr
 				mp := ooxCombineMatrix(cur, el.Path.Matrix)
 				pb := el.Path.Path.Transform(mp).Bounds()
 				if el.Path.Stroke != nil && el.Path.Stroke.Width > 0 {
-					pad := el.Path.Stroke.Width * 2.0
+					pad := el.Path.Stroke.Width * ooxMatrixMaxScale(mp) * 2.5
 					pb = gfxgo.Rect{Min: gfxgo.Pt(pb.Min.X-pad, pb.Min.Y-pad), Max: gfxgo.Pt(pb.Max.X+pad, pb.Max.Y+pad)}
 				}
 				ub = ub.Union(ooxEstimateEffectBoundsPt(pb, el.Path.Effects, mp))
@@ -1362,6 +1736,10 @@ func ooxDirectEstimateSubBoundsPt(elems []ooxgo.SceneElement, baseMat gfxgo.Matr
 			if el.Text != nil && (el.Text.Width > 0 || el.Text.Height > 0) {
 				mp := ooxCombineMatrix(cur, el.Text.Matrix)
 				tb := gfxgo.RectXYWH(el.Text.X, el.Text.Y, max(el.Text.Width, el.Text.FontSize), max(el.Text.Height, el.Text.FontSize*1.2)).Transform(mp)
+				if el.Text.Stroke != nil && el.Text.Stroke.Width > 0 {
+					pad := el.Text.Stroke.Width * ooxMatrixMaxScale(mp) * 2.5
+					tb = gfxgo.Rect{Min: gfxgo.Pt(tb.Min.X-pad, tb.Min.Y-pad), Max: gfxgo.Pt(tb.Max.X+pad, tb.Max.Y+pad)}
+				}
 				ub = ub.Union(ooxEstimateEffectBoundsPt(tb, el.Text.Effects, mp))
 			}
 		}
@@ -1417,35 +1795,35 @@ func (s *ooxDirectPDFSession) zlibLevel() int {
 	return 6
 }
 
-// FontResource 实现codecpdf.ContentResourceSink Interface，登记并返回文档级去重PDF字体引用
+// FontResource 实现codecpdf.ContentResourceSink接口，登记并返回文档级去重PDF字体引用
 // 入参: font 字体来源, vertical 是否竖排
 // 返回: pdfgo.Name 字体资源名, pdfgo.Reference 对象引用, *codecpdf.FontEntry 字体条目
 func (s *ooxDirectPDFSession) FontResource(font *codecpdf.FontSource, vertical bool) (pdfgo.Name, pdfgo.Reference, *codecpdf.FontEntry) {
 	return s.fonts.Register(font, vertical)
 }
 
-// OpacityGS 实现codecpdf.ContentResourceSink Interface，返回去重透明度图形状态
+// OpacityGS 实现codecpdf.ContentResourceSink接口，返回去重透明度图形状态
 // 入参: alpha 八位透明度
 // 返回: pdfgo.Name 状态名, pdfgo.Reference 引用
 func (s *ooxDirectPDFSession) OpacityGS(alpha uint8) (pdfgo.Name, pdfgo.Reference) {
 	return s.graphics.OpacityGS(alpha)
 }
 
-// OpacityPairGS 实现codecpdf.ContentResourceSink Interface，返回独立填充/描边透明度图形状态
+// OpacityPairGS 实现codecpdf.ContentResourceSink接口，返回独立填充/描边透明度图形状态
 // 入参: fillAlpha 填充透明度, strokeAlpha 描边透明度
 // 返回: pdfgo.Name 状态名, pdfgo.Reference 引用
 func (s *ooxDirectPDFSession) OpacityPairGS(fillAlpha, strokeAlpha uint8) (pdfgo.Name, pdfgo.Reference) {
 	return s.graphics.OpacityPairGS(fillAlpha, strokeAlpha)
 }
 
-// StandardType1Font 实现codecpdf.ContentResourceSink Interface，返回内置Type1字体引用
+// StandardType1Font 实现codecpdf.ContentResourceSink接口，返回内置Type1字体引用
 // 入参: baseFont 标准字体名
 // 返回: pdfgo.Name 字体名, pdfgo.Reference 引用
 func (s *ooxDirectPDFSession) StandardType1Font(baseFont string) (pdfgo.Name, pdfgo.Reference) {
 	return s.graphics.StandardType1Font(baseFont)
 }
 
-// ShadingPattern 实现codecpdf.ContentResourceSink Interface，返回去重渐变Pattern引用
+// ShadingPattern 实现codecpdf.ContentResourceSink接口，返回去重渐变Pattern引用
 // 入参: paint 渐变画刷, m 变换矩阵
 // 返回: pdfgo.Name 图案名, pdfgo.Reference 引用
 func (s *ooxDirectPDFSession) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) (pdfgo.Name, pdfgo.Reference) {
@@ -1913,17 +2291,23 @@ func (b *ooxDirectPDFPageBuilder) emitPath(p *ooxgo.ScenePath, state ooxGroupFra
 	if eff == nil {
 		eff = state.effects
 	}
-	fillPaint, fillNative := ooxBasicScenePaintToGFX(p.Fill, effOp)
+	fillPaint, fillVisible, fillNative := ooxNativePDFScenePaint(p.Fill, effOp)
+	hasFill = hasFill && fillVisible
 	var strokePaint gfxgo.Paint
-	strokeNative := false
+	strokeNative := true
 	if hasStroke {
-		strokePaint, strokeNative = ooxBasicScenePaintToGFX(p.Stroke.Paint, effOp)
+		var strokeVisible bool
+		strokePaint, strokeVisible, strokeNative = ooxNativePDFScenePaint(p.Stroke.Paint, effOp)
+		hasStroke = strokeVisible
+	}
+	if !hasFill && !hasStroke {
+		return nil
 	}
 	needsOffscreen := ooxHasActiveEffects(eff) || (hasFill && !fillNative) || (hasStroke && !strokeNative) || (hasStroke && strings.TrimSpace(p.Stroke.Compound) != "" && strings.ToLower(strings.TrimSpace(p.Stroke.Compound)) != "sng")
 	if needsOffscreen {
 		wb := p.Path.Transform(matPt).Bounds()
 		if hasStroke {
-			pad := p.Stroke.Width * 2.5
+			pad := p.Stroke.Width * ooxMatrixMaxScale(matPt) * 2.5
 			wb = gfxgo.Rect{Min: gfxgo.Pt(wb.Min.X-pad, wb.Min.Y-pad), Max: gfxgo.Pt(wb.Max.X+pad, wb.Max.Y+pad)}
 		}
 		rb := ooxEstimateEffectBoundsPt(wb, eff, matPt)
@@ -2062,8 +2446,8 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 	complexFill := false
 	if t.Fill != nil && t.Fill.Kind != ooxgo.ScenePaintNone {
 		if t.Fill.Kind == ooxgo.ScenePaintSolid {
-			fillPaint, hasFill = ooxBasicScenePaintToGFX(*t.Fill, effOp)
-		} else {
+			fillPaint, hasFill, _ = ooxNativePDFScenePaint(*t.Fill, effOp)
+		} else if _, vis, _ := ooxNativePDFScenePaint(*t.Fill, effOp); vis {
 			complexFill = true
 		}
 	} else {
@@ -2072,6 +2456,22 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		if c.A > 1e-6 {
 			fillPaint = gfxgo.Solid(c)
 			hasFill = true
+		}
+	}
+	if !complexFill {
+		for _, g := range t.Glyphs {
+			for _, cl := range g.ColorLayers {
+				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
+					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, gfxgo.Identity())
+					if _, vis, native := ooxNativePDFScenePaint(tp, effOp); vis && !native {
+						complexFill = true
+						break
+					}
+				}
+			}
+			if complexFill {
+				break
+			}
 		}
 	}
 	complexStroke := t.Stroke != nil && t.Stroke.Paint.Kind != ooxgo.ScenePaintNone && t.Stroke.Paint.Kind != ooxgo.ScenePaintSolid && t.Stroke.Width > 0
@@ -2086,7 +2486,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		}
 		tb := gfxgo.RectXYWH(t.X, t.Y, max(wPt, sizePt), max(t.Height, sizePt*1.2)).Transform(matPt)
 		if t.Stroke != nil && t.Stroke.Width > 0 {
-			pad := t.Stroke.Width * 2.5
+			pad := t.Stroke.Width * ooxMatrixMaxScale(matPt) * 2.5
 			tb = gfxgo.Rect{Min: gfxgo.Pt(tb.Min.X-pad, tb.Min.Y-pad), Max: gfxgo.Pt(tb.Max.X+pad, tb.Max.Y+pad)}
 		}
 		rb := ooxEstimateEffectBoundsPt(tb, eff, matPt)
@@ -2192,7 +2592,9 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 				var okP bool
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
 					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, gm)
-					lPaint, okP = ooxBasicScenePaintToGFX(tp, effOp)
+					var vis, native bool
+					lPaint, vis, native = ooxNativePDFScenePaint(tp, effOp)
+					okP = vis && native
 				} else if cl.UseForeground {
 					lPaint, okP = fillPaint, hasFill
 				} else {
@@ -2420,7 +2822,7 @@ func (b *ooxDirectPDFPageBuilder) emitImage(img *ooxgo.SceneImage, state ooxGrou
 	}
 	hasColorEff := ooxHasImageColorEffects(img.ImageEffects)
 	if !hasColorEff {
-		if raw := ooxDirectTryRawJPEGImage(img.Data); raw != nil {
+		if raw := ooxDirectTryRawJPEGImage(b.ctx, img.Data); raw != nil {
 			return b.drawDecodedImage(nil, raw, fullRect, matPt, effOp, effClips)
 		}
 	}
@@ -2462,6 +2864,11 @@ func (b *ooxDirectPDFPageBuilder) emitImage(img *ooxgo.SceneImage, state ooxGrou
 			})
 		}
 		return nil
+	}
+	if baseimage.IsJPEG(img.Data) {
+		if orientation, _, _ := ooxDirectInspectJPEG(img.Data); orientation >= 2 && orientation <= 8 {
+			dec = ooxApplyExifOrientation(dec, orientation)
+		}
 	}
 	if hasColorEff {
 		applied, aErr := ooxApplyImageColorEffectsContext(b.ctx, dec, img.ImageEffects)

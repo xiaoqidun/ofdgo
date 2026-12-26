@@ -188,7 +188,7 @@ type svgPrescanTextEntry struct {
 	lensStart int
 }
 
-// packed1BitImage 为支持1-bit打包位图零展开直读的隐式Interface
+// packed1BitImage 为支持1-bit打包位图零展开直读的隐式接口
 type packed1BitImage interface {
 	Bounds() image.Rectangle
 	Packed1Bit() ([]byte, int, bool)

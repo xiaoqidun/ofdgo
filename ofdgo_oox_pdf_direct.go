@@ -2727,9 +2727,9 @@ func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *
 
 // ooxPDFDocProperties 从PDF文档信息字典构造ooxgo标准文档属性
 // 入参: pr PDF阅读器
-// 返回: ooxgo.DocProperties 文档属性
-func ooxPDFDocProperties(pr *pdfgo.Reader) ooxgo.DocProperties {
-	props := ooxgo.DocProperties{Application: ofdCreator}
+// 返回: ooxgo.DocumentProperties 文档属性
+func ooxPDFDocProperties(pr *pdfgo.Reader) ooxgo.DocumentProperties {
+	props := ooxgo.DocumentProperties{Application: ofdCreator}
 	if pr == nil {
 		return props
 	}
@@ -2860,7 +2860,7 @@ func ooxPDFOutlineData(ctx context.Context, pr *pdfgo.Reader, allPages []*pdfgo.
 // ooxDirectWriteOptions 根据压缩选项与输出密码组装直连导出的ooxgo写出选项，克隆密码并在清理时清零
 // 入参: props 文档属性, comp 压缩选项, outPassword 可选输出密码
 // 返回: []ooxgo.WriteOption 写出选项切片, func() 密码清理函数
-func ooxDirectWriteOptions(props ooxgo.DocProperties, comp CompressionOptions, outPassword []byte) ([]ooxgo.WriteOption, func()) {
+func ooxDirectWriteOptions(props ooxgo.DocumentProperties, comp CompressionOptions, outPassword []byte) ([]ooxgo.WriteOption, func()) {
 	opts := []ooxgo.WriteOption{ooxgo.WithProperties(props)}
 	if comp.Mode != CompressionUnchanged {
 		opts = append(opts, ooxgo.WithCompressionLevel(flate.BestCompression))

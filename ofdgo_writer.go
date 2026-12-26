@@ -5800,7 +5800,7 @@ func (x *ofdXML) token(token xml.Token) {
 	}
 }
 
-// checkContext 保留首个编码或取消错误，高频调用每64步检查一次上下文以降低Interface调度开销
+// checkContext 保留首个编码或取消错误，高频调用每64步检查一次上下文以降低接口调度开销
 // 返回: bool 是否可以继续编码
 func (x *ofdXML) checkContext() bool {
 	if x.err != nil {

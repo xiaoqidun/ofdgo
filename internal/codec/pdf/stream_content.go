@@ -1469,14 +1469,18 @@ func (b *ContentBuilder) setAlpha(alpha uint8) {
 	b.state.alphaValid = true
 }
 
-// setFill 设置当前填充颜色或渐变，渐变前强制重置不透明状态
+// setFill 设置当前填充颜色或渐变，渐变按统一透明度同步图形状态
 // 入参: fill 填充画刷, m 当前矩阵
 func (b *ContentBuilder) setFill(fill gfxgo.Paint, m gfxgo.Matrix) {
 	if fill.Kind == gfxgo.PaintPattern || fill.Kind == gfxgo.PaintImage {
 		return
 	}
 	if fill.Kind == gfxgo.PaintLinear || fill.Kind == gfxgo.PaintRadial {
-		b.setAlpha(255)
+		alpha := uint8(255)
+		if uniformAlpha, ok := ShadingPaintUniformAlpha(fill); ok {
+			alpha = uniformAlpha
+		}
+		b.setAlpha(alpha)
 		name, ref := b.sink.ShadingPattern(fill, m)
 		b.addPattern(name, ref)
 		b.buf = append(b.buf, " /Pattern cs /"...)
@@ -1509,14 +1513,18 @@ func (b *ContentBuilder) setFill(fill gfxgo.Paint, m gfxgo.Matrix) {
 	b.state.fillValid = true
 }
 
-// setStroke 设置当前描边颜色或渐变，渐变前强制重置不透明状态
+// setStroke 设置当前描边颜色或渐变，渐变按统一透明度同步图形状态
 // 入参: stroke 描边画刷, m 当前矩阵
 func (b *ContentBuilder) setStroke(stroke gfxgo.Paint, m gfxgo.Matrix) {
 	if stroke.Kind == gfxgo.PaintPattern || stroke.Kind == gfxgo.PaintImage {
 		return
 	}
 	if stroke.Kind == gfxgo.PaintLinear || stroke.Kind == gfxgo.PaintRadial {
-		b.setAlpha(255)
+		alpha := uint8(255)
+		if uniformAlpha, ok := ShadingPaintUniformAlpha(stroke); ok {
+			alpha = uniformAlpha
+		}
+		b.setAlpha(alpha)
 		name, ref := b.sink.ShadingPattern(stroke, m)
 		b.addPattern(name, ref)
 		b.buf = append(b.buf, " /Pattern CS /"...)

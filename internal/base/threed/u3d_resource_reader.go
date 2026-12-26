@@ -119,7 +119,7 @@ func (r *u3dResourceReader) err() error {
 	return nil
 }
 
-// done 校验末尾冲刷字段和块边界
+// done 校验末尾刷新字段和块边界
 // 返回: error 读取或多余数据错误
 func (r *u3dResourceReader) done() error {
 	if err := r.err(); err != nil {

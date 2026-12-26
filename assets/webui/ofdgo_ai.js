@@ -5643,9 +5643,14 @@ const AI_TOOLS = [
 					enum: ["auto", "fixed", "flow", "slides"],
 					description: "HTML导出版式模式：auto自动、fixed保真、flow流式语义、slides动态演示，默认auto",
 				},
+				htmlTitle: { type: "string", description: "HTML导出自定义网页标题，留空沿用文档标题" },
+				htmlLang: { type: "string", description: "HTML导出文档语言标签如zh-CN、en、ja，留空自动" },
 				includeOutline: { type: "boolean", description: "HTML导出是否包含大纲目录导航" },
 				includeNotes: { type: "boolean", description: "HTML导出是否包含演讲者备注或批注" },
 				interactiveAnimations: { type: "boolean", description: "HTML导出是否启用PPTX交互动画与切换效果" },
+				htmlAutoPlayMs: { type: "integer", description: "HTML演示模式自动翻页间隔毫秒数（0关闭）" },
+				htmlTextAsPath: { type: "boolean", description: "HTML导出是否将文字转为矢量路径" },
+				htmlEmbed: { type: "boolean", description: "HTML导出是否生成适合iframe内嵌的无外框极简页面" },
 				ooxLayout: {
 					type: "string",
 					enum: ["auto", "flow", "exact"],
@@ -5713,9 +5718,26 @@ const AI_TOOLS = [
 			}
 			if (isHTML) {
 				options.htmlMode = htmlMode;
+				const rawTitle = typeof args.htmlTitle === "string" ? args.htmlTitle : (typeof args.title === "string" ? args.title : "");
+				if (rawTitle.trim()) options.htmlTitle = rawTitle.trim();
+				const rawLang = typeof args.htmlLang === "string" ? args.htmlLang : (typeof args.lang === "string" ? args.lang : "");
+				if (rawLang.trim()) options.htmlLang = rawLang.trim();
 				if (typeof args.includeOutline === "boolean") options.includeOutline = args.includeOutline;
+				else if (typeof args.htmlIncludeOutline === "boolean") options.includeOutline = args.htmlIncludeOutline;
 				if (typeof args.includeNotes === "boolean") options.includeNotes = args.includeNotes;
-				if (typeof args.interactiveAnimations === "boolean") options.interactiveAnimations = args.interactiveAnimations;
+				else if (typeof args.htmlIncludeNotes === "boolean") options.includeNotes = args.htmlIncludeNotes;
+				if (typeof args.interactiveAnimations === "boolean" || args.interactiveAnimations === "auto") options.interactiveAnimations = args.interactiveAnimations;
+				else if (typeof args.htmlInteractiveAnimations === "boolean" || args.htmlInteractiveAnimations === "auto") options.interactiveAnimations = args.htmlInteractiveAnimations;
+				const rawAutoPlay = args.htmlAutoPlayMs !== undefined ? args.htmlAutoPlayMs : args.autoPlayMs;
+				if (rawAutoPlay !== undefined && rawAutoPlay !== null) {
+					const ms = Number(rawAutoPlay);
+					if (!Number.isInteger(ms) || ms < 0) throw new Error(`无效的HTML自动播放间隔：${rawAutoPlay}`);
+					options.htmlAutoPlayMs = ms;
+				}
+				if (typeof args.htmlTextAsPath === "boolean") options.htmlTextAsPath = args.htmlTextAsPath;
+				else if (typeof args.textAsPath === "boolean") options.htmlTextAsPath = args.textAsPath;
+				if (typeof args.htmlEmbed === "boolean") options.htmlEmbed = args.htmlEmbed;
+				else if (typeof args.embed === "boolean") options.htmlEmbed = args.embed;
 			}
 			if (typeof args.skipHiddenSlides === "boolean") options.skipHiddenSlides = args.skipHiddenSlides;
 			if (args.ooxExcelFitToWidth !== undefined && args.ooxExcelFitToWidth !== null) {
@@ -5795,7 +5817,7 @@ const AI_TOOLS = [
 					format,
 					compression: compressionPreset,
 					...(isOOX ? { ooxLayout, ooxPreserveVectors: options.ooxPreserveVectors, ...(options.ooxEmbedFonts ? { ooxEmbedFonts: true } : {}) } : {}),
-					...(isHTML ? { htmlMode, ...(typeof options.includeOutline === "boolean" ? { includeOutline: options.includeOutline } : {}), ...(typeof options.includeNotes === "boolean" ? { includeNotes: options.includeNotes } : {}), ...(typeof options.interactiveAnimations === "boolean" ? { interactiveAnimations: options.interactiveAnimations } : {}) } : {}),
+					...(isHTML ? { htmlMode, ...(options.htmlTitle ? { htmlTitle: options.htmlTitle } : {}), ...(options.htmlLang ? { htmlLang: options.htmlLang } : {}), ...(typeof options.includeOutline === "boolean" ? { includeOutline: options.includeOutline } : {}), ...(typeof options.includeNotes === "boolean" ? { includeNotes: options.includeNotes } : {}), ...(typeof options.interactiveAnimations === "boolean" ? { interactiveAnimations: options.interactiveAnimations } : {}), ...(options.htmlAutoPlayMs !== undefined ? { htmlAutoPlayMs: options.htmlAutoPlayMs } : {}), ...(typeof options.htmlTextAsPath === "boolean" ? { htmlTextAsPath: options.htmlTextAsPath } : {}), ...(typeof options.htmlEmbed === "boolean" ? { htmlEmbed: options.htmlEmbed } : {}) } : {}),
 					...(typeof options.skipHiddenSlides === "boolean" ? { skipHiddenSlides: options.skipHiddenSlides } : {}),
 					...(options.ooxExcelFitToWidth !== undefined ? { ooxExcelFitToWidth: options.ooxExcelFitToWidth } : {}),
 					...(typeof options.ooxExcelAutoLandscape === "boolean" ? { ooxExcelAutoLandscape: options.ooxExcelAutoLandscape } : {}),
@@ -9452,19 +9474,30 @@ export function createAssistantFeature(api) {
 		if (explicit || !alreadyVisible) {
 			if (st.pageIndex !== pageIndex || !rendered) {
 				if (normBox && api.pageView.scrollToPageBox) {
-					api.pageView.scrollToPageBox(pageIndex, normBox);
-					await api.renderPage(pageIndex, { scroll: false });
+					const openSeq = st.openSeq;
+					const navigation = st.pageNavigation = { openSeq, index: pageIndex };
+					let landed = false;
+					try {
+						api.pageView.scrollToPageBox(pageIndex, normBox);
+						await api.renderPage(pageIndex, { scroll: false, navigation });
+						if (tab.closed || !isTabForeground(tab) || openSeq !== st.openSeq) return;
+						if (st.pageNavigation === navigation) st.pageNavigation = null;
+						api.pageView.scrollToPageBox(pageIndex, normBox);
+						landed = true;
+					} finally {
+						if (st.pageNavigation === navigation && (!landed || tab.closed || openSeq !== st.openSeq || st.pageIndex !== pageIndex)) {
+							st.pageNavigation = null;
+						}
+					}
 				} else {
 					await api.renderPage(pageIndex);
 				}
 				if (tab.closed || !isTabForeground(tab)) return;
-				if (normBox && api.pageView.scrollToPageBox) {
-					api.pageView.scrollToPageBox(pageIndex, normBox);
-				}
 			} else if (normBox && api.pageView.scrollToPageBox) {
 				api.pageView.scrollToPageBox(pageIndex, normBox);
 			}
 		} else if (normBox && api.pageView.scrollToPageBox) {
+			if (st.pageIndex !== pageIndex) api.pageView.setCurrentPage?.(pageIndex);
 			api.pageView.scrollToPageBox(pageIndex, normBox);
 		}
 		if (highlight && normBox) flashBox(pageIndex, normBox, tab);

@@ -203,17 +203,17 @@ type RasterSceneReuseBackend interface {
 	PrepareReuse(page *RasterPage, previous RasterScene) (RasterScene, error)
 }
 
-// rasterContextScene 包内可选的带Context取消绘制场景Interface
+// rasterContextScene 包内可选的带上下文取消绘制场景接口
 type rasterContextScene interface {
 	renderContext(ctx context.Context) (image.Image, error)
 }
 
-// rasterPooledScene 包内可选的复用持久化或池化RGBA画布绘制Interface，调用方用毕须执行归还回调
+// rasterPooledScene 包内可选的复用持久化或池化RGBA画布绘制接口，调用方用毕须执行归还回调
 type rasterPooledScene interface {
 	renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error)
 }
 
-// rasterContextPreparer 包内可选的带Context取消场景预编译Interface
+// rasterContextPreparer 包内可选的带上下文取消场景预编译接口
 type rasterContextPreparer interface {
 	prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error)
 }
@@ -398,14 +398,14 @@ func extractSceneBackground(page *RasterPage, w, h int, scale float64) (*gfxgo.C
 }
 
 // acquireRasterImageSurface 按图像共享属性与尺寸分流获取只读或临时池化gfxgo.Surface
-// 入参: ctx 取消Context, cmd 图像绘制指令, state 当前场景录制状态
+// 入参: ctx 取消上下文, cmd 图像绘制指令, state 当前场景录制状态
 // 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
 func acquireRasterImageSurface(ctx context.Context, cmd RasterCommand, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
 	return acquireImageSurface(ctx, cmd.Image, cmd.imageResPath, cmd.imageShared, cmd.imagePagePrivate, state)
 }
 
 // acquireImageSurface 按图像共享属性与尺寸分流获取只读或临时池化gfxgo.Surface
-// 入参: ctx 取消Context, img 源图像, resPath 可选图像资源路径, shared 是否跨页共享, pagePrivate 是否页面私有资源, state 当前场景录制状态
+// 入参: ctx 取消上下文, img 源图像, resPath 可选图像资源路径, shared 是否跨页共享, pagePrivate 是否页面私有资源, state 当前场景录制状态
 // 返回: *gfxgo.Surface 图像表面, image.Rectangle 图像边界, error 解码、转换或取消错误
 func acquireImageSurface(ctx context.Context, img image.Image, resPath string, shared, pagePrivate bool, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, error) {
 	if ctx != nil {
@@ -498,7 +498,7 @@ func acquireImageSurface(ctx context.Context, img image.Image, resPath string, s
 }
 
 // downsampleGfxSurfaceForDisplay 当超大图相对目标渲染像素显著缩小时按2倍安全超采样降采样，降低内存带宽且保证目标分辨率画质零损失
-// 入参: ctx 取消Context, surf 源像素表面, bounds 像素边界, m 录制器变换矩阵, pm 像素到目标画布实际变换矩阵, filter 重采样模式, state 录制状态
+// 入参: ctx 取消上下文, surf 源像素表面, bounds 像素边界, m 录制器变换矩阵, pm 像素到目标画布实际变换矩阵, filter 重采样模式, state 录制状态
 // 返回: *gfxgo.Surface 输出表面, image.Rectangle 有效边界, gfxgo.Matrix 调整后变换矩阵, error 缩放或取消错误
 func downsampleGfxSurfaceForDisplay(ctx context.Context, surf *gfxgo.Surface, bounds image.Rectangle, m gfxgo.Matrix, pm RasterMatrix, filter gfxgo.FilterMode, state *gfxRecordState) (*gfxgo.Surface, image.Rectangle, gfxgo.Matrix, error) {
 	if surf == nil || filter == gfxgo.FilterNearest {
@@ -688,7 +688,7 @@ func rasterCommandGeometry(geometry GeometryBackend, command RasterCommand) (Geo
 	return path, nil
 }
 
-// cloneRasterPage 隔离可变指令，源图片按Interface约定只读借用
+// cloneRasterPage 隔离可变指令，源图片按接口约定只读借用
 // 入参: page 绘制页面
 // 返回: *RasterPage 指令快照
 func cloneRasterPage(page *RasterPage) *RasterPage {
@@ -1269,8 +1269,8 @@ func (r *Renderer) PreparePage(page *PageContent) (RasterScene, error) {
 	return r.PreparePageContext(context.Background(), page)
 }
 
-// PreparePageContext 按取消Context编译并准备当前配置的独立页面快照
-// 入参: ctx 取消Context，nil使用后台Context, page 源页面
+// PreparePageContext 按取消上下文编译并准备当前配置的独立页面快照
+// 入参: ctx 取消上下文，nil使用后台上下文, page 源页面
 // 返回: RasterScene 可重复绘制场景, error 编译、准备或取消错误
 func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (RasterScene, error) {
 	if ctx == nil {
@@ -1339,7 +1339,7 @@ func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (R
 }
 
 // compilePageGfxScene 编译页面为不可变gfxgo场景，全默认后端走一步直录，自定义编译或几何后端自动走CompilePage回退
-// 入参: ctx 取消Context, page 页面内容, b 默认光栅后端, surfaceCache 跨页图像表面缓存, transient 是否允许单次池化大Surface
+// 入参: ctx 取消上下文, page 页面内容, b 默认光栅后端, surfaceCache 跨页图像表面缓存, transient 是否允许单次池化大Surface
 // 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 编译或取消错误
 func (r *Renderer) compilePageGfxScene(ctx context.Context, page *PageContent, b DefaultBackend, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
 	if direct, ok := r.canDirectGfxCompile(); ok {
@@ -1390,7 +1390,7 @@ func (DefaultBackend) ResolveFont(r *Renderer, id string, exact bool) (ResolvedF
 }
 
 // CompilePage 使用公共OFD语义编译器编译页面
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容
 // 返回: *RasterPage 绘制页面, error 编译或取消错误
 func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageContent) (*RasterPage, error) {
 	if r == nil {
@@ -1406,14 +1406,14 @@ func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageCo
 }
 
 // PageText 使用公共OFD语义编译器提取页面原文与坐标
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容
 // 返回: *PageText 页面文字, error 提取或取消错误
 func (DefaultBackend) PageText(ctx context.Context, r *Renderer, page *PageContent) (*PageText, error) {
 	return (OFDCompiler{}).PageText(ctx, r, page)
 }
 
 // MeasureObject 使用公共OFD语义编译器计算对象精确范围与可选轮廓
-// 入参: ctx 取消Context, r 渲染器, object 对象, options 度量选项
+// 入参: ctx 取消上下文, r 渲染器, object 对象, options 度量选项
 // 返回: ObjectMeasurement 对象度量, error 度量或取消错误
 func (DefaultBackend) MeasureObject(ctx context.Context, r *Renderer, object GraphicObject, options MeasureOptions) (ObjectMeasurement, error) {
 	return (OFDCompiler{}).MeasureObject(ctx, r, object, options)
@@ -1426,15 +1426,15 @@ func (b DefaultBackend) Prepare(page *RasterPage) (RasterScene, error) {
 	return b.prepareContext(context.Background(), page)
 }
 
-// Render 按取消Context绘制已编译页面，不修改输入数据
-// 入参: ctx 取消Context, page 只读页面
+// Render 按取消上下文绘制已编译页面，不修改输入数据
+// 入参: ctx 取消上下文, page 只读页面
 // 返回: image.Image 图像, error 绘制或取消错误
 func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Image, error) {
 	return b.renderTransientImage(ctx, page, nil)
 }
 
 // renderTransientImage 一次性编译并光栅化页面为独立RGBA图像，渲染完毕立即归还临时池化图像表面
-// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存
+// 入参: ctx 取消上下文, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存
 // 返回: image.Image 独立图像, error 绘制或取消错误
 func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache) (image.Image, error) {
 	if ctx == nil {
@@ -1458,7 +1458,7 @@ func (b DefaultBackend) renderTransientImage(ctx context.Context, page *RasterPa
 }
 
 // renderCompiledImage 将已预编译的gfxCompiledScene光栅化为独立RGBA图像并释放临时池化表面
-// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景
+// 入参: ctx 取消上下文, rt 可选共享运行时, compiled 已编译场景
 // 返回: image.Image 独立图像, error 绘制或取消错误
 func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene) (image.Image, error) {
 	defer compiled.release()
@@ -1482,7 +1482,7 @@ func (b DefaultBackend) renderCompiledImage(ctx context.Context, rt *Runtime, co
 }
 
 // renderCompiledPooled 将已预编译的gfxCompiledScene光栅化至调用方持久画布或池化Surface并返回精确不透明标记
-// 入参: ctx 取消Context, rt 可选共享运行时, compiled 已编译场景, scratch 可选调用方独占持久画布指针
+// 入参: ctx 取消上下文, rt 可选共享运行时, compiled 已编译场景, scratch 可选调用方独占持久画布指针
 // 返回: *image.RGBA 目标画布, bool 是否全画布不透明, func() 画布归还回调, error 绘制或取消错误
 func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, compiled *gfxCompiledScene, scratch **image.RGBA) (*image.RGBA, bool, func(), error) {
 	defer compiled.release()
@@ -1546,8 +1546,8 @@ func (b DefaultBackend) renderCompiledPooled(ctx context.Context, rt *Runtime, c
 	return dstSurf.AsRGBA(), dstSurf.Opaque, dstSurf.Release, nil
 }
 
-// RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
-// 入参: ctx 取消Context, page 只读页面, target 原点为零且尺寸匹配的目标缓冲
+// RenderInto 按取消上下文在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
+// 入参: ctx 取消上下文, page 只读页面, target 原点为零且尺寸匹配的目标缓冲
 // 返回: error 参数、取消或绘制错误
 func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target *image.RGBA) error {
 	if ctx == nil {
@@ -1580,8 +1580,8 @@ func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target
 	})
 }
 
-// prepareContext 按取消Context预编译只读页面为不可变gfxRasterScene
-// 入参: ctx 取消Context, page 只读页面
+// prepareContext 按取消上下文预编译只读页面为不可变gfxRasterScene
+// 入参: ctx 取消上下文, page 只读页面
 // 返回: RasterScene 预编译场景, error 编译或取消错误
 func (b DefaultBackend) prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error) {
 	compiled, err := b.compileGfxScene(ctx, page)
@@ -1594,14 +1594,14 @@ func (b DefaultBackend) prepareContext(ctx context.Context, page *RasterPage) (R
 }
 
 // compileGfxScene 将只读RasterPage录制成不可变gfxgo.Scene
-// 入参: ctx 取消Context, page 只读页面
+// 入参: ctx 取消上下文, page 只读页面
 // 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
 func (b DefaultBackend) compileGfxScene(ctx context.Context, page *RasterPage) (*gfxCompiledScene, error) {
 	return b.compileGfxSceneWithOptions(ctx, page, nil, false)
 }
 
 // compileGfxSceneWithOptions 将只读RasterPage录制成不可变gfxgo.Scene并按需启用跨页Surface缓存与临时池化
-// 入参: ctx 取消Context, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
+// 入参: ctx 取消上下文, page 只读页面, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
 // 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
 func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *RasterPage, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
 	if err := ctx.Err(); err != nil {
@@ -1646,7 +1646,7 @@ func (b DefaultBackend) compileGfxSceneWithOptions(ctx context.Context, page *Ra
 }
 
 // compileDirectGfxScene 一步将OFD页面语义直接录制为不可变gfxgo.Scene，免除中间RasterCommand切片与二次转译
-// 入参: ctx 取消Context, r 渲染器, page 页面内容, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
+// 入参: ctx 取消上下文, r 渲染器, page 页面内容, surfaceCache 可选跨页共享图像Surface缓存, transient 是否允许单次池化大Surface
 // 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 编译、录制或取消错误
 func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, page *PageContent, surfaceCache *gfxSurfaceCache, transient bool) (*gfxCompiledScene, error) {
 	if r == nil {
@@ -1734,7 +1734,7 @@ func (b DefaultBackend) compileDirectGfxScene(ctx context.Context, r *Renderer, 
 }
 
 // recordRasterCommands 将RasterCommand序列录制为gfxgo场景指令并支持嵌套透明组与裁剪
-// 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, state 录制状态
+// 入参: ctx 取消上下文, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, state 录制状态
 // 返回: error 录制或取消错误
 func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, state *gfxRecordState) error {
 	pb := gfxPathBuilderPool.Get().(*gfxgo.PathBuilder)
@@ -1920,8 +1920,8 @@ func (p *RasterPage) Bounds(geometry GeometryBackend) (Box, error) {
 	return p.BoundsContext(context.Background(), geometry)
 }
 
-// BoundsContext 按Context度量只读绘制指令，取消或失败时不返回部分范围
-// 入参: ctx 取消Context, geometry 几何后端
+// BoundsContext 按上下文度量只读绘制指令，取消或失败时不返回部分范围
+// 入参: ctx 取消上下文, geometry 几何后端
 // 返回: Box 毫米坐标范围, error 取消、几何或指令错误
 func (p *RasterPage) BoundsContext(ctx context.Context, geometry GeometryBackend) (Box, error) {
 	if err := ctx.Err(); err != nil {
@@ -2134,8 +2134,8 @@ func (s *gfxRasterScene) Update(page *RasterPage) error {
 	return nil
 }
 
-// renderContext 按取消Context将预编译矢量场景光栅化为独立RGBA图像
-// 入参: ctx 取消Context
+// renderContext 按取消上下文将预编译矢量场景光栅化为独立RGBA图像
+// 入参: ctx 取消上下文
 // 返回: image.Image 独立图像, error 绘制或取消错误
 func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error) {
 	if ctx == nil {
@@ -2157,8 +2157,8 @@ func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error)
 	return img, nil
 }
 
-// renderPooledContext 按取消Context将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
-// 入参: ctx 取消Context, scratch 可选调用方独占持久画布指针
+// renderPooledContext 按取消上下文将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
+// 入参: ctx 取消上下文, scratch 可选调用方独占持久画布指针
 // 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
 func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error) {
 	if ctx == nil {

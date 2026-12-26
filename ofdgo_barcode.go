@@ -46,7 +46,6 @@ const (
 	pdf417LatchByte6         = 924
 	barcodeMaxDimension      = 1e6
 	qrMaxContentLen          = 7089
-	code128MaxContentLen     = 512
 	pdf417MaxContentLen      = 2800
 )
 
@@ -568,9 +567,6 @@ func normalizeBarcodeOptions(options BarcodeOptions) (BarcodeOptions, color.NRGB
 		out.ErrorLevel = lvl
 		out.ShowText = false
 	case BarcodeCode128:
-		if len(out.Content) > code128MaxContentLen {
-			return BarcodeOptions{}, color.NRGBA{}, color.NRGBA{}, false, fmt.Errorf("Code 128 content length %d exceeds maximum limit %d", len(out.Content), code128MaxContentLen)
-		}
 		out.ErrorLevel = ""
 	case BarcodeEAN13:
 		out.ErrorLevel = ""
@@ -1525,15 +1521,12 @@ func encodeCode128Codes(content string) ([]int, error) {
 	if n == 0 {
 		return nil, fmt.Errorf("Code 128 content must not be empty")
 	}
-	if n > code128MaxContentLen {
-		return nil, fmt.Errorf("Code 128 content length %d exceeds maximum limit %d", n, code128MaxContentLen)
-	}
 	for i := 0; i < n; i++ {
 		if content[i] > 127 {
 			return nil, fmt.Errorf("Code 128 requires ASCII characters, got byte 0x%02X", content[i])
 		}
 	}
-	const inf = 1 << 29
+	const inf = math.MaxInt / 4
 	dp := make([][3]int, n+1)
 	prevPos := make([][3]int, n+1)
 	prevSet := make([][3]int, n+1)
@@ -1607,11 +1600,11 @@ func encodeCode128Codes(content string) ([]int, error) {
 	for i := 0; i < len(rev); i++ {
 		codes[i] = rev[len(rev)-1-i]
 	}
-	check := codes[0]
+	check := codes[0] % 103
 	for i := 1; i < len(rev); i++ {
-		check += i * codes[i]
+		check = (check + (i%103)*codes[i]) % 103
 	}
-	codes[len(rev)] = check % 103
+	codes[len(rev)] = check
 	codes[len(rev)+1] = 106
 	return codes, nil
 }

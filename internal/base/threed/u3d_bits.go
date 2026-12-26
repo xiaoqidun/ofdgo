@@ -129,8 +129,8 @@ func (r *u3dValues) done() error {
 	return nil
 }
 
-// finish 校验压缩块的冲刷字段及结束位置
-// 返回: error 截断、冲刷或多余数据错误
+// finish 校验压缩块的刷新字段及结束位置
+// 返回: error 截断、刷新或多余数据错误
 func (r *u3dBits) finish() error {
 	if r.err != nil {
 		return r.err

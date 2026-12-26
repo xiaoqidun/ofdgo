@@ -39,8 +39,8 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
-// xpsMaxImagePixels 定义XPS与OpenXPS读写、转换及打印统一使用的单图最大解码像素上限
-const xpsMaxImagePixels uint64 = 128 << 20
+// xpsMaxImagePixels 定义XPS与OpenXPS读写、转换及打印统一使用的防整数溢出像素预算
+const xpsMaxImagePixels uint64 = uint64(math.MaxInt) / 8
 
 // xpsStreamShardCount 指定XPS会话字体与图像哈希分片数量
 const xpsStreamShardCount = 16
@@ -298,7 +298,7 @@ func xpsRawXMLActionFlags(raw []byte, checkTplAct, checkTplGoto, checkCompAct, c
 }
 
 // newXPSStreamSession 创建包含分片去重缓存与共享PNG编码器的XPS流式写出会话
-// 入参: ctx 取消Context, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
+// 入参: ctx 取消上下文, writer XPS流式写出器, renderer 渲染器, compression 压缩选项
 // 返回: *xpsStreamSession 初始化后的写出会话
 func newXPSStreamSession(ctx context.Context, writer *xpsgo.StreamWriter, renderer *Renderer, compression CompressionOptions) *xpsStreamSession {
 	return &xpsStreamSession{
@@ -1052,7 +1052,7 @@ func xpsTIFFIFDDPI(data []byte) (float64, float64, bool, bool, bool) {
 }
 
 // RenderXPS 按指定方言流式输出多页XPS 1.0或OpenXPS文档，保留文字、矢量、图像、书签、链接与元数据
-// 入参: ctx 取消Context, r 渲染器, format 格式标识xps或oxps, pages 待输出页面列表, writer 输出流, progress 进度回调
+// 入参: ctx 取消上下文, r 渲染器, format 格式标识xps或oxps, pages 待输出页面列表, writer 输出流, progress 进度回调
 // 返回: error 导出或取消错误
 func (DefaultBackend) RenderXPS(ctx context.Context, r *Renderer, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
 	if r == nil {
@@ -1112,7 +1112,7 @@ func (s *xpsStreamSession) close() {
 }
 
 // getOrLoadOFDStamp 按内容摘要与兼容配置单飞缓存嵌套OFD矢量印章及其预解码页，消除跨页重复解析
-// 入参: ctx 取消Context, parentRenderer 父级渲染器, data OFD印章原始字节
+// 入参: ctx 取消上下文, parentRenderer 父级渲染器, data OFD印章原始字节
 // 返回: *xpsCachedOFDStamp 缓存印章条目, error 打开或解码错误
 func (s *xpsStreamSession) getOrLoadOFDStamp(ctx context.Context, parentRenderer *Renderer, data []byte) (*xpsCachedOFDStamp, error) {
 	if len(data) == 0 {
@@ -1238,7 +1238,7 @@ func (s *xpsStreamSession) sessionErr() error {
 }
 
 // writeDocumentPages 在当前StreamWriter中开启一个固定文档并逐页写出全部内容与大纲
-// 入参: ctx 取消Context, r 渲染器, pages 页面列表, progress 进度回调
+// 入参: ctx 取消上下文, r 渲染器, pages 页面列表, progress 进度回调
 // 返回: error 写出错误
 func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, pages []RenderDocumentPage, progress func(int, int) error) error {
 	docIdx, err := s.writer.BeginDocument(ctx)
@@ -1550,7 +1550,7 @@ func (s *xpsStreamSession) resolveLinkTargetAnchor(docIdx, targetIdx int, pages 
 }
 
 // collectNavigationAnchors 零页面囤积地从大纲、批注与页面XML并发预扫Goto目标并登记精确坐标锚点
-// 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, pages 待导出页面列表, pageIDToIndex 页ID到导出页序映射, forkedRenderers 可复用并发渲染器切片
+// 入参: ctx 取消上下文, r 渲染器, docIdx 文档序号, pages 待导出页面列表, pageIDToIndex 页ID到导出页序映射, forkedRenderers 可复用并发渲染器切片
 // 返回: error 取消错误
 func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Renderer, docIdx int, pages []RenderDocumentPage, pageIDToIndex map[string]int, forkedRenderers []*Renderer) error {
 	var doc *Document
@@ -1844,7 +1844,7 @@ func (s *xpsStreamSession) appendPageLinksDirect(links []PageLink, linkAnchors [
 }
 
 // writeOutlines 将OFD文档目录大纲树映射为XPS DocumentStructure并写入流式写出器
-// 入参: ctx 取消Context, r 渲染器, docIdx 文档序号, docPart 文档部件URI, pages 待导出页面列表, pageParts 已写出页部件列表, pageIDToIndex 页ID映射
+// 入参: ctx 取消上下文, r 渲染器, docIdx 文档序号, docPart 文档部件URI, pages 待导出页面列表, pageParts 已写出页部件列表, pageIDToIndex 页ID映射
 // 返回: error 写入错误
 func (s *xpsStreamSession) writeOutlines(ctx context.Context, r *Renderer, docIdx int, docPart string, pages []RenderDocumentPage, pageParts []string, pageIDToIndex map[string]int) error {
 	if r.reader == nil || len(pageParts) == 0 || docPart == "" {
@@ -1899,7 +1899,7 @@ func (s *xpsStreamSession) writeOutlines(ctx context.Context, r *Renderer, docId
 }
 
 // writeMetadata 将OFD DocInfo映射为OPC CoreProperties写入流式写出器
-// 入参: ctx 取消Context, r 渲染器
+// 入参: ctx 取消上下文, r 渲染器
 // 返回: error 写入错误
 func (s *xpsStreamSession) writeMetadata(ctx context.Context, r *Renderer) error {
 	if r.reader == nil || r.reader.ofd == nil {
@@ -1937,7 +1937,7 @@ func (s *xpsStreamSession) writeMetadata(ctx context.Context, r *Renderer) error
 }
 
 // addImage 优先对符合规范且无色彩空间或方向转换的原生PNG/JPEG原字节直通写入流式写出器，否则解码并按压缩配置编码去重写入
-// 入参: ctx 取消Context, img 源图像, placed 像素到OFD页面毫米矩阵
+// 入参: ctx 取消上下文, img 源图像, placed 像素到OFD页面毫米矩阵
 // 返回: xpsExportImage 已写入图像信息, error 编码或写入错误
 func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed Matrix) (xpsExportImage, error) {
 	bounds := img.Bounds()
@@ -1974,14 +1974,14 @@ func (s *xpsStreamSession) addImage(ctx context.Context, img image.Image, placed
 }
 
 // addRawImage 按摘要去重写入原始PNG或JPEG字节流
-// 入参: ctx 取消Context, raw 原始编码字节, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
+// 入参: ctx 取消上下文, raw 原始编码字节, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
 // 返回: xpsExportImage 图像信息, error 写入错误
 func (s *xpsStreamSession) addRawImage(ctx context.Context, raw []byte, vbW, vbH float64) (xpsExportImage, error) {
 	return s.addRawImageWithDigest(ctx, raw, [32]byte{}, vbW, vbH)
 }
 
 // addRawImageWithDigest 按哈希分片singleflight去重写入原始图像字节流，避免重复SHA-256与并发重复写
-// 入参: ctx 取消Context, raw 原始编码字节, digest 预计算SHA-256摘要，零值时自动计算, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
+// 入参: ctx 取消上下文, raw 原始编码字节, digest 预计算SHA-256摘要，零值时自动计算, vbW 96DPI逻辑视图框宽度, vbH 96DPI逻辑视图框高度
 // 返回: xpsExportImage 图像信息, error 写入错误
 func (s *xpsStreamSession) addRawImageWithDigest(ctx context.Context, raw []byte, digest [32]byte, vbW, vbH float64) (xpsExportImage, error) {
 	if digest == ([32]byte{}) {
@@ -2047,7 +2047,7 @@ func (s *xpsStreamSession) addRawImageWithDigest(ctx context.Context, raw []byte
 }
 
 // addGoImage 按压缩选项将Go图像编码为PNG或JPEG并去重写入流式写出器
-// 入参: ctx 取消Context, img 像素图像
+// 入参: ctx 取消上下文, img 像素图像
 // 返回: xpsExportImage 图像信息, error 编码或写入错误
 func (s *xpsStreamSession) addGoImage(ctx context.Context, img image.Image) (xpsExportImage, error) {
 	b := img.Bounds()

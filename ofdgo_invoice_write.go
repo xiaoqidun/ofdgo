@@ -22,6 +22,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -459,12 +460,12 @@ func ValidateInvoice(ctx context.Context, value Invoice) ([]InvoiceIssue, error)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		total += len(field.value)
-		if total > invoiceXMLLimit {
-			return nil, fmt.Errorf("invoice exceeds size limit")
+		if len(field.value) > math.MaxInt-total {
+			return nil, fmt.Errorf("invoice size overflow")
 		}
+		total += len(field.value)
 		if !invoiceWriteText(field.value) {
-			add("invalid-value", field.name, "invalid XML character or oversized field")
+			add("invalid-value", field.name, "invalid XML character")
 		}
 	}
 	return issues, nil
@@ -977,7 +978,7 @@ func invoiceWriteAllValues(value Invoice) []invoiceWriteField {
 // 入参: value 原始文本
 // 返回: 文本是否合法
 func invoiceWriteText(value string) bool {
-	if len(value) > invoiceXMLLimit || !utf8.ValidString(value) {
+	if !utf8.ValidString(value) {
 		return false
 	}
 	for _, r := range value {
@@ -1049,13 +1050,13 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if total > invoiceXMLLimit-512 {
-			return fmt.Errorf("invoice exceeds encoded size limit")
+		if total > math.MaxInt-512 {
+			return fmt.Errorf("invoice encoded size overflow")
 		}
 		total += 512
 		for _, s := range values {
-			if len(s) > (invoiceXMLLimit-total)/6 {
-				return fmt.Errorf("invoice exceeds encoded size limit")
+			if len(s) > (math.MaxInt-total)/6 {
+				return fmt.Errorf("invoice encoded size overflow")
 			}
 			total += 6 * len(s)
 		}
@@ -1115,8 +1116,8 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 		}
 	}
 	for _, raw := range [][]byte{options.HeaderXML, options.SellerAuthenticationXML, options.TaxSupervisionXML, options.TaxBureauSignatureXML} {
-		if len(raw) > invoiceXMLLimit-total {
-			return fmt.Errorf("invoice sections exceed size limit")
+		if len(raw) > math.MaxInt-total {
+			return fmt.Errorf("invoice sections size overflow")
 		}
 		total += len(raw)
 	}
@@ -1452,15 +1453,16 @@ func invoiceApplyXMLPatches(ctx context.Context, data []byte, patches []invoiceX
 		if p.begin < offset || p.end < p.begin || p.end > len(data) {
 			return nil, fmt.Errorf("overlapping invoice XML changes")
 		}
-		if b.Len()+p.begin-offset+len(p.data) > invoiceXMLLimit {
-			return nil, fmt.Errorf("invoice XML exceeds size limit")
+		gap := p.begin - offset
+		if gap > math.MaxInt-b.Len() || len(p.data) > math.MaxInt-b.Len()-gap {
+			return nil, fmt.Errorf("invoice XML size overflow")
 		}
 		b.Write(data[offset:p.begin])
 		b.Write(p.data)
 		offset = p.end
 	}
-	if b.Len()+len(data)-offset > invoiceXMLLimit {
-		return nil, fmt.Errorf("invoice XML exceeds size limit")
+	if len(data)-offset > math.MaxInt-b.Len() {
+		return nil, fmt.Errorf("invoice XML size overflow")
 	}
 	b.Write(data[offset:])
 	return b.Bytes(), nil

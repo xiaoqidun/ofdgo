@@ -129,7 +129,7 @@ const invoiceDocuments = new WeakMap();
 const invoiceReferenceStandard = "http://www.ofdspec.org/2016";
 const createPaperSizes = { a4: [210, 297], a3: [297, 420], a5: [148, 210] };
 const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => [name, document.querySelector(`#signPosition${name}`)]));
-const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null, exportFormats: [], exportFormatsPromise: null };
+const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, pendingViewDetach: null, keepLiveViewOnDetach: false, objectClipboard: null, textClipboard: null, batchCredentials: null, exportFormats: [], exportFormatsPromise: null };
 let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
@@ -4531,6 +4531,8 @@ async function commitDocumentView() {
 }
 
 function detachDocumentView() {
+	const keepLiveDOM = Boolean(workspace.keepLiveViewOnDetach);
+	workspace.keepLiveViewOnDetach = false;
 	const tab = documentTab();
 	headerFooterController.close();
 	tableController.cancelDrag();
@@ -4593,9 +4595,27 @@ function detachDocumentView() {
 	state.viewerFastScroll = state.thumbFastScroll = false;
 	state.openActionTask = null;
 	state.openActionPending = null;
-	pageView.stashVisiblePagesForTabSwitch(state);
-	pageView.resetPageLoading();
-	pageView.detachWindows(state);
+	const hasMountedView = Boolean(state.pageWindow?.nodes?.size || state.thumbnailWindow?.nodes?.size);
+	if (keepLiveDOM) {
+		if (hasMountedView) {
+			flushPendingViewDetach(false);
+			const snapshot = pageView.prepareTabSwitchStash(state);
+			if (snapshot) {
+				snapshot.openSeq = state.openSeq;
+				workspace.pendingViewDetach = { tab, state, snapshot, discard: false };
+			}
+			pageView.resetPageLoading();
+			pageView.detachWindows(state, { keepThumbs: true });
+		} else {
+			pageView.resetPageLoading();
+			pageView.detachWindows(state, { keepThumbs: true });
+		}
+	} else {
+		flushPendingViewDetach(false);
+		pageView.stashVisiblePagesForTabSwitch(state);
+		pageView.resetPageLoading();
+		pageView.detachWindows(state);
+	}
 	state.pageWindow = null;
 	state.thumbnailWindow = null;
 	state.visiblePages.clear();
@@ -4620,10 +4640,15 @@ function detachDocumentView() {
 }
 
 function clearDocumentViewDOM() {
+	if (workspace.pendingViewDetach) flushPendingViewDetach(false);
 	for (const shell of el.svgHost.children) {
 		const surface = shell._surface || shell.querySelector(":scope > .page-surface");
 		if (surface) {
 			clearSurfaceOverlays(surface, false);
+			for (const canvas of surface.querySelectorAll(".ofd-canvas")) {
+				canvas.width = 0;
+				canvas.height = 0;
+			}
 			surface._page = null;
 		}
 	}
@@ -4631,6 +4656,25 @@ function clearDocumentViewDOM() {
 	canvasEditor.clearPages();
 	pageView.resetViewState();
 	el.pageList.replaceChildren();
+}
+
+function tabWillMountDocument(target) {
+	const targetState = target?.state;
+	return Boolean(targetState?.doc && !target.opening && !target.error && !(targetState.wasmExited && targetState.editorInfo));
+}
+
+function flushPendingViewDetach(clearDOM = false) {
+	const pending = workspace.pendingViewDetach;
+	if (!pending) {
+		if (clearDOM) clearDocumentViewDOM();
+		return;
+	}
+	workspace.pendingViewDetach = null;
+	if (!pending.discard && !pending.tab.closed) {
+		pageView.stashVisiblePagesForTabSwitch(pending.state, pending.snapshot);
+	}
+	pageView.releasePendingTabSwitchStash(pending.snapshot);
+	if (clearDOM) clearDocumentViewDOM();
 }
 
 function attachDocumentTab(tab) {
@@ -4763,6 +4807,7 @@ async function activateDocumentTab(tab, closing = false) {
 			const needCommit = hasPendingCanvasEdit(activeTab) || Boolean(activeTab.state.editing && !activeTab.busy);
 			if (needCommit && !await commitDocumentView()) return false;
 			if (tab.closed || tab === documentTab()) return tab === documentTab();
+			workspace.keepLiveViewOnDetach = tabWillMountDocument(tab);
 			detachDocumentView();
 			attachDocumentTab(tab);
 			if (focused) el.documentTabs.querySelector('[data-selected="true"]')?.focus({preventScroll: true});
@@ -4772,7 +4817,10 @@ async function activateDocumentTab(tab, closing = false) {
 		await mountDocumentTab(tab);
 		return true;
 	} catch (error) {
-		if (isForegroundDocument(tab)) showError(error, !state.doc);
+		if (isForegroundDocument(tab)) {
+			if (workspace.pendingViewDetach || !state.pageWindow?.nodes?.size) flushPendingViewDetach(true);
+			showError(error, !state.doc || !state.pageWindow?.nodes?.size);
+		}
 		return false;
 	} finally {
 		const next = workspace.nextTab;
@@ -4855,15 +4903,16 @@ async function mountDocumentTab(tab) {
 			const keepLivePreview = liveView && (tab.refreshPending || configured);
 			const restoreNavTab = !keepLivePreview && !tab.initialLoad ? (view?.navigation || el.pagesTab) : null;
 			const restoreNavTop = !keepLivePreview && !tab.initialLoad ? (view?.navigationTop || 0) : null;
+			const deferPagesTab = Boolean(restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && workspace.pendingViewDetach);
 			if (restoreNavTab && restoreNavTab !== el.pagesTab) {
 				showNavigation(restoreNavTab);
-			} else if (restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true") {
+			} else if (restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && !deferPagesTab) {
 				showNavigation(el.pagesTab);
 			}
 			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: state.fitMode || "free", scale: state.scale,
 				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured,
 				keepPreview: keepLivePreview, preserveThumbnails: keepLivePreview, previewScroll: keepLivePreview ? { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop } : null,
-				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, resetScroll: Boolean(tab.initialLoad), openSeq });
+				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, preferredNavTab: deferPagesTab ? el.pagesTab : null, resetScroll: Boolean(tab.initialLoad), openSeq });
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			tab.configurePending = false;
 			tab.initialLoad = false;
@@ -4890,6 +4939,9 @@ async function mountDocumentTab(tab) {
 			completed = true;
 		} finally {
 			if (ownsLoading && tab.loadingSeq === openSeq) tab.loadingSeq = 0;
+			if (!completed && isForegroundDocument(tab) && workspace.pendingViewDetach) {
+				flushPendingViewDetach(true);
+			}
 			if (!completed && !tab.closed && (openSeq === state.openSeq || !isForegroundDocument(tab)) && !(tab.loadingSeq && tab.loadingSeq === state.openSeq)) {
 				const keepBusy = Boolean(tab.opening || tab.editTask || tab.editSwitching || tab.importLoadingSeq || tab.state.exporting || tab.fontTask || tab.preparationBusy);
 				setBusy(keepBusy, keepBusy ? tab.progress?.text || "" : "", keepBusy ? tab.progress?.percent ?? null : 0, tab.status, tab);
@@ -4919,6 +4971,7 @@ async function mountDocumentTab(tab) {
 async function releaseDocumentTab(tab) {
 	if (tab.closed || tab.releasing) return;
 	tab.releasing = true;
+	if (workspace.pendingViewDetach?.tab === tab) workspace.pendingViewDetach.discard = true;
 	clearBusyVisualTimer(tab);
 	assistantFeature?.dropSession(tab.id);
 	releaseCreateImages(tab);
@@ -5111,7 +5164,13 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 		try {
 			const index = workspace.tabs.indexOf(tab);
 			if (index < 0) return;
-			if (selected) detachDocumentView();
+			const nextTab = keepTab ? null : workspace.tabs[index + 1 < workspace.tabs.length ? index + 1 : index - 1];
+			const keepLiveDOM = Boolean(selected && nextTab && tabWillMountDocument(nextTab));
+			if (selected) {
+				workspace.keepLiveViewOnDetach = keepLiveDOM;
+				detachDocumentView();
+			}
+			if (selected && workspace.pendingViewDetach?.tab === tab) workspace.pendingViewDetach.discard = true;
 			if (keepTab) {
 				const empty = createDocumentTab();
 				empty.id = tab.id;
@@ -5128,8 +5187,17 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 			if (selected) attachDocumentTab(workspace.tabs[Math.min(index, workspace.tabs.length - 1)]);
 			workspace.switching = false;
 			await releaseDocumentTab(tab);
-			if (selected && workspace.active !== tab) await mountDocumentTab(documentTab());
-			else updateControls({ immediate: true });
+			if (selected && workspace.active !== tab) {
+				try {
+					await mountDocumentTab(documentTab());
+				} catch (error) {
+					const activeTab = documentTab();
+					if (isForegroundDocument(activeTab)) {
+						if (workspace.pendingViewDetach || !activeTab.state.pageWindow?.nodes?.size) flushPendingViewDetach(true);
+						showError(error, !activeTab.state.doc || !activeTab.state.pageWindow?.nodes?.size);
+					}
+				}
+			} else updateControls({ immediate: true });
 			updateWorkspaceDirty();
 			if (selected && focused) el.documentTabs.querySelector('[data-selected="true"]')?.focus({preventScroll: true});
 			return true;
@@ -9529,7 +9597,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			const samePage = pageIndexByID(doc.pages, previous.id);
 			const pageIndex = restoredIndex >= 0 ? restoredIndex : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
 			const dirtyByPage = dirtyObjectIds?.length && changedPages?.length === 1 ? new Map([[changedPages[0], dirtyObjectIds]]) : null;
-			await refreshChangedPages(doc, changedPages, pageIndex, openSeq, clearSelection, restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : nextSelection, ai, null, dirtyByPage);
+			await refreshChangedPages(doc, changedPages, pageIndex, openSeq, clearSelection, restoredIndex >= 0 ? { index: restoredIndex, ids: location.ids } : nextSelection, ai, null, dirtyByPage, { savedRichID });
 		} else if (tailAppended) {
 			const samePage = pageIndexByID(doc.pages, previous.id);
 			const pageIndex = restoredIndex >= 0 ? restoredIndex : flowEndPage >= 0 ? flowEndPage : doc.pageIndex ?? (samePage < 0 ? Math.min(state.pageIndex, doc.pageCount - 1) : samePage);
@@ -9854,6 +9922,10 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 					const surface = shell._surface || shell.querySelector(":scope > .page-surface");
 					if (surface) {
 						clearSurfaceOverlays(surface, false);
+						for (const canvas of surface.querySelectorAll(".ofd-canvas")) {
+							canvas.width = 0;
+							canvas.height = 0;
+						}
 						surface.replaceChildren();
 						surface._page = null;
 					}
@@ -10008,7 +10080,7 @@ async function refreshAppendedPages(doc, prevCount, changedPages, targetPageInde
 	}
 }
 
-async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, clearSelection = false, selection = null, skipScroll = false, previousDocOverride = null, dirtyByPage = null) {
+async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, clearSelection = false, selection = null, skipScroll = false, previousDocOverride = null, dirtyByPage = null, options = null) {
 	const tab = documentTab();
 	const previousDoc = previousDocOverride || state.doc;
 	const outlinesChanged = !outlinesEqual(doc.outlines, previousDoc?.outlines);
@@ -10031,6 +10103,12 @@ async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, 
 	const beforeMountChanged = () => {
 		if (!closingSavingText && canvasEditor.input?.saving) {
 			closingSavingText = true;
+			if (options?.savedRichID && canvasEditor.input.rich && (canvasEditor.input.item.draft || canvasEditor.input.item.paragraphIDs)) {
+				canvasEditor.input.item.id = options.savedRichID;
+				canvasEditor.input.item.draft = false;
+				delete canvasEditor.input.item.paragraphIDs;
+				delete canvasEditor.input.item.selectionIDs;
+			}
 			cancelScheduledObjectControlsUpdate();
 			canvasEditor.closeText(true);
 		}
@@ -10058,6 +10136,17 @@ async function refreshChangedPages(doc, changedPages, targetPageIndex, openSeq, 
 			pageView.scheduleThumbnailRefresh(idx, openSeq, state.pageCache.has(idx));
 		}
 		setStatus(pageStatus(state.pageIndex, doc.pageCount));
+	} catch (err) {
+		if (openSeq === state.openSeq && canvasEditor.input?.saving && canvasEditor.input.rich) {
+			if (options?.savedRichID && (canvasEditor.input.item.draft || canvasEditor.input.item.paragraphIDs)) {
+				canvasEditor.input.item.id = options.savedRichID;
+				canvasEditor.input.item.draft = false;
+				delete canvasEditor.input.item.paragraphIDs;
+				delete canvasEditor.input.item.selectionIDs;
+			}
+			canvasEditor.select(canvasEditor.input.item);
+		}
+		throw err;
 	} finally {
 		if (openSeq === state.openSeq) {
 			pageView.releasePageResources();
@@ -12732,13 +12821,14 @@ async function openDocument(options = {}) {
 	const targetPageHint = Math.min(Math.max(options.pageIndex || 0, 0), Math.max((initialDoc?.pageCount || state.doc?.pageCount || 1) - 1, 0));
 	const cachedHintPage = state.pageCache.get(targetPageHint);
 	const fastRestore = Boolean(options.restoreTab && !options.keepPreview && options.keepCache && initialDoc && !state.wasmExited && cachedHintPage && (!state.editing || !state.editorInfo || cachedHintPage.hasEditorObjects && (state.renderMode !== "svg" || cachedHintPage.hasObjectIDs)));
-	if (!fastRestore && !options.silentBusy) {
+	const deferTabSwitchBusy = Boolean(!options.keepPreview && initialDoc && !state.wasmExited && workspace.pendingViewDetach);
+	if (!fastRestore && !deferTabSwitchBusy && !options.silentBusy) {
 		options.keepPreview ? setBusy(true) : setBusy(true, "正在打开文档", 20, STATUS.opening);
 	}
 	let details;
 	let transitionThumbs = null;
 	try {
-		if (!options.keepPreview && !fastRestore) {
+		if (!options.keepPreview && !fastRestore && !deferTabSwitchBusy) {
 			setProgress("正在解析文档", 52);
 		}
 		if (openSeq !== state.openSeq) {
@@ -12841,7 +12931,7 @@ async function openDocument(options = {}) {
 				keepSearch: options.keepSearch, restoreTab: options.restoreTab, skipAutoFonts: true,
 				keepPreview: options.keepPreview, preserveThumbnails: options.preserveThumbnails,
 				previewScroll: options.previewScroll, previewAnchor: options.previewAnchor,
-				openSeq, reuseSession: true, fontsChanged: true, activateActions: options.activateActions, preferredNavTab,
+				openSeq, reuseSession: true, fontsChanged: true, activateActions: options.activateActions, preferredNavTab, restoreNavTop: options.restoreNavTop,
 			});
 			return;
 		}
@@ -12907,13 +12997,27 @@ async function openDocument(options = {}) {
 				return;
 			}
 		}
+		let preloadedRestore = false;
+		if (workspace.pendingViewDetach && !options.keepPreview && !fastRestore && pageCount > 0) {
+			const prePairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(pageIndex) : -1;
+			const preTargets = prePairIdx >= 0 && prePairIdx !== pageIndex && prePairIdx < pageCount ? [pageIndex, prePairIdx] : [pageIndex];
+			await Promise.all(preTargets.map(idx => pageView.loadPageData(idx, { openSeq, priority: 0, view: true }).catch(() => null)));
+			if (openSeq !== state.openSeq) return;
+			const loadedPrimary = state.pageCache.get(pageIndex);
+			preloadedRestore = Boolean(loadedPrimary && !loadedPrimary.previewOnly && (!state.editing || !state.editorInfo || loadedPrimary.hasEditorObjects && (state.renderMode !== "svg" || loadedPrimary.hasObjectIDs)));
+		}
+		if (workspace.pendingViewDetach) {
+			const sameTab = workspace.pendingViewDetach.tab === tab;
+			flushPendingViewDetach(false);
+			if (sameTab) pageView.syncDetachedPagesOpenSeq(state, openSeq);
+		}
 		if (!options.keepPreview) releaseMediaPlayers(null, tab);
 		if (options.clearSelection) options.resetEditor === false ? canvasEditor.clearSelection() : canvasEditor.clear();
 		canvasEditor.clearPages(options.resetEditor === false);
 		if (options.selection) canvasEditor.pendingSelection = options.selection;
 		if (options.keepPreview) transitionThumbs = pageView.captureThumbnailNodes();
-		pageView.resetPageFlow(options.keepPreview || options.keepCache, { keepDetached: Boolean(options.restoreTab && options.keepCache) });
-		if (!options.keepPreview && !fastRestore && pageCount > 0) {
+		pageView.resetPageFlow(options.keepPreview || options.keepCache || preloadedRestore, { keepDetached: Boolean(options.restoreTab && options.keepCache) });
+		if (!options.keepPreview && !fastRestore && !preloadedRestore && pageCount > 0) {
 			pageView.loadPageData(pageIndex, { openSeq, priority: 0, view: true }).catch(() => {});
 			if (state.pageLayout > 1) {
 				const pairIdx = pageView.pairPageIndex(pageIndex);
@@ -12922,7 +13026,7 @@ async function openDocument(options = {}) {
 				}
 			}
 		}
-		if (!options.keepPreview && !fastRestore && !options.silentBusy && pageView.thumbnailsVisible() && el.pageList.childElementCount === 0) {
+		if (!options.keepPreview && !fastRestore && !preloadedRestore && !options.silentBusy && pageView.thumbnailsVisible() && el.pageList.childElementCount === 0) {
 			const placeholder = document.createElement("div");
 			placeholder.className = "page-list-placeholder";
 			placeholder.textContent = "正在加载页面";
@@ -12966,7 +13070,7 @@ async function openDocument(options = {}) {
 				for (const [index, err] of previewErrors) pageView.markFlowPageError(index, err);
 				showError(previewErrors.values().next().value, false);
 			}
-		} else if (fastRestore && state.pageWindow) {
+		} else if ((fastRestore || preloadedRestore) && state.pageWindow) {
 			for (const index of state.pageWindow.nodes.keys()) {
 				const cachedPage = state.pageCache.get(index);
 				if (cachedPage && !cachedPage.previewOnly && (!state.editing || !state.editorInfo || cachedPage.hasEditorObjects && (state.renderMode !== "svg" || cachedPage.hasObjectIDs)) && (state.detachedPages.has(index) || index === pageIndex || index === pairIdx)) {
@@ -12976,20 +13080,20 @@ async function openDocument(options = {}) {
 			}
 			if (openSeq !== state.openSeq) return;
 		}
-		const fastMounted = fastRestore && pageView.pageShell(pageIndex)?.classList.contains("rendered")
+		const fastMounted = (fastRestore || preloadedRestore) && pageView.pageShell(pageIndex)?.classList.contains("rendered")
 			&& (pairIdx < 0 || pageView.pageShell(pairIdx)?.classList.contains("rendered"));
 		if (options.keepPreview) {
 			updateControls({ immediate: true });
 			if (!options.restoreTab) renderMeta(true);
 		}
-		if ((options.keepPreview || fastRestore) && !previewErrors?.size) {
+		if ((options.keepPreview || fastRestore || preloadedRestore) && !previewErrors?.size) {
 			setStatus(pageStatus(pageIndex, pageCount));
 		}
 		if (openSeq !== state.openSeq) {
 			return;
 		}
 		const page = options.keepPreview || fastMounted ? state.pageCache.get(pageIndex)
-			: await pageView.renderPage(pageIndex, { keepBusy: !fastRestore, scroll: false, openSeq, fit: false, deferNearby: true, waitPair: state.pageLayout > 1 });
+			: await pageView.renderPage(pageIndex, { keepBusy: !fastRestore && !deferTabSwitchBusy, scroll: false, openSeq, fit: false, deferNearby: true, waitPair: state.pageLayout > 1 });
 		if (openSeq !== state.openSeq) {
 			return;
 		}
@@ -13028,6 +13132,9 @@ async function openDocument(options = {}) {
 			if (!options.silentBusy) setBusy(false, "", 0, "", tab);
 			updateControls({ immediate: true });
 			renderMeta(false);
+			if (preferredNavTab === el.pagesTab && !el.pagesTab.hidden && el.pagesTab.getAttribute("data-selected") !== "true") {
+				showNavigation(el.pagesTab);
+			}
 			if (options.restoreTab || pageView.thumbnailsVisible()) {
 				const navTopOpt = Number.isFinite(options.restoreNavTop) ? { initialScrollTop: options.restoreNavTop } : null;
 				pageView.renderPageList(null, navTopOpt);
@@ -13040,7 +13147,7 @@ async function openDocument(options = {}) {
 			} else if (options.resetScroll || state.outlinesDirty || el.outlineList.childElementCount === 0) {
 				renderOutlines(!options.restoreTab);
 			}
-			if (preferredNavTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
+			if (preferredNavTab && preferredNavTab !== el.pagesTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
 			const schedulePostOpen = () => {
 				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 				if (deferPageSourceConfig) void syncPageSource().catch(() => {});
@@ -13058,6 +13165,9 @@ async function openDocument(options = {}) {
 	} catch (err) {
 		if (openSeq !== state.openSeq) {
 			return;
+		}
+		if (isForegroundDocument(tab) && workspace.pendingViewDetach) {
+			flushPendingViewDetach(true);
 		}
 		if (options.throwError) throw err;
 		if (!options.reuseSession && !options.doc) {
@@ -16907,7 +17017,10 @@ function updateBatchControls() {
 	setHidden(batchElements.OOXPPTXRow, !hasPPTXSource);
 	setDisabled(batchElements.SkipHiddenSlides, batch.running || !hasPPTXSource);
 	setDisabled(batchElements.OOXIncludeNotesSlides, batch.running || !hasPPTXSource);
-	setDisabled(batchElements.Compression, batch.running || batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt"));
+	setDisabled(batchElements.Compression, batch.running || batchElements.Destination.value !== "archive" && targets.every(item => {
+		const fmt = item?.format || batchElements.Format.value;
+		return fmt === "txt" || isHTMLExportFormat(fmt);
+	}));
 	setDisabled(batchElements.Clear, batch.running || !batch.items.length);
 	setDisabled(batchElements.Start, batch.running || !batch.items.length || !batch.formats.length);
 	setHidden(batchElements.Start, batch.running);
@@ -17126,7 +17239,10 @@ async function runBatch() {
 	const pageRange = item => item.pages.trim() === "全部" ? "" : item.pages.trim();
 	const dpi = Number(batchElements.DPI.value);
 	const archive = batchElements.Destination.value === "archive";
-	const compression = !archive && batch.items.every(item => (item.format || defaultFormat.value) === "txt") ? { mode: 0 } : compressionOptions(batchElements.Compression.value);
+	const compression = !archive && batch.items.every(item => {
+		const fmt = item.format || defaultFormat.value;
+		return fmt === "txt" || isHTMLExportFormat(fmt);
+	}) ? { mode: 0 } : compressionOptions(batchElements.Compression.value);
 	const ooxLayout = batchElements.OOXLayout?.value || "auto";
 	const htmlMode = batchElements.HTMLMode?.value || "auto";
 	const htmlOutlineChoice = batchElements.HTMLOutline?.value || "auto";
@@ -17146,8 +17262,9 @@ async function runBatch() {
 		const isHTMLTarget = isHTMLExportFormat(format.value);
 		const isXLSXSource = OFFICE_EXCEL_EXT_RE.test(item.file.name || "");
 		const isPPTXSource = OFFICE_PPT_EXT_RE.test(item.file.name || "");
+		const itemHTMLIncludeNotes = isPPTXSource && ooxIncludeNotesSlides;
 		const itemOOXExport = isOOXTarget ? [ooxLayout, ooxEmbedFonts, ooxPreserveVectors] : null;
-		const itemHTMLExport = isHTMLTarget ? [htmlMode, htmlOutlineChoice] : null;
+		const itemHTMLExport = isHTMLTarget ? [htmlMode, htmlOutlineChoice, itemHTMLIncludeNotes] : null;
 		const itemOOXImport = isXLSXSource ? [ooxExcelFitToWidth, ooxExcelAutoLandscape] : isPPTXSource ? [skipHiddenSlides, ooxIncludeNotesSlides] : null;
 		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, itemOOXExport, itemHTMLExport, itemOOXImport, compatibilityPayload(), batchItemFontMode(format.value)]);
 		if (item.settingsKey !== key) {
@@ -17240,10 +17357,15 @@ async function runBatch() {
 			const isHTMLTarget = isHTMLExportFormat(format.value);
 			const isXLSXSource = OFFICE_EXCEL_EXT_RE.test(item.file.name || "");
 			const isPPTXSource = OFFICE_PPT_EXT_RE.test(item.file.name || "");
+			const itemHTMLIncludeNotes = isPPTXSource && ooxIncludeNotesSlides;
 			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
 				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value),
 				...(isOOXTarget ? { ooxLayout, ooxEmbedFonts, ooxPreserveVectors } : {}),
-				...(isHTMLTarget ? { htmlMode, ...(typeof htmlIncludeOutline === "boolean" ? { htmlIncludeOutline } : {}) } : {}),
+				...(isHTMLTarget ? {
+					htmlMode,
+					...(typeof htmlIncludeOutline === "boolean" ? { htmlIncludeOutline } : {}),
+					...(itemHTMLIncludeNotes ? { htmlIncludeNotes: true } : {}),
+				} : {}),
 				...(isXLSXSource ? { ooxExcelFitToWidth, ooxExcelAutoLandscape } : {}),
 				...(isPPTXSource ? { skipHiddenSlides, ooxIncludeNotesSlides } : {}) };
 			return { item, format, options };
@@ -17686,6 +17808,10 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			extraExport.ooxEmbedFonts = typeof overrideOptions?.ooxEmbedFonts === "boolean" ? overrideOptions.ooxEmbedFonts : (fromExportPanel && Boolean(el.exportOOXEmbedFonts?.checked));
 			extraExport.ooxPreserveVectors = typeof overrideOptions?.ooxPreserveVectors === "boolean" ? overrideOptions.ooxPreserveVectors : (fromExportPanel && el.exportOOXPreserveVectors ? el.exportOOXPreserveVectors.checked : true);
 		}
+		const sourceFormat = state.sourceFormat || state.doc?.format || "";
+		const isDOCXSource = !state.editing && sourceFormat === "docx";
+		const isXLSXSource = !state.editing && sourceFormat === "xlsx";
+		const isPPTXSource = !state.editing && sourceFormat === "pptx";
 		if (!saving && isHTMLExportFormat(format.value)) {
 			const htmlMode = overrideOptions?.htmlMode || (fromExportPanel ? el.exportHTMLMode?.value : "") || "auto";
 			extraExport.htmlMode = htmlMode;
@@ -17696,19 +17822,22 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 				if (htmlOutlineChoice === "true") extraExport.htmlIncludeOutline = true;
 				else if (htmlOutlineChoice === "false") extraExport.htmlIncludeOutline = false;
 			}
+			if (typeof overrideOptions?.htmlTitle === "string" && overrideOptions.htmlTitle.trim()) extraExport.htmlTitle = overrideOptions.htmlTitle.trim();
+			else if (typeof overrideOptions?.title === "string" && overrideOptions.title.trim()) extraExport.htmlTitle = overrideOptions.title.trim();
 			if (typeof overrideOptions?.htmlLang === "string" && overrideOptions.htmlLang.trim()) extraExport.htmlLang = overrideOptions.htmlLang.trim();
 			else if (typeof overrideOptions?.lang === "string" && overrideOptions.lang.trim()) extraExport.htmlLang = overrideOptions.lang.trim();
-			if (typeof overrideOptions?.interactiveAnimations === "boolean") extraExport.htmlInteractiveAnimations = overrideOptions.interactiveAnimations;
-			else if (typeof overrideOptions?.htmlInteractiveAnimations === "boolean") extraExport.htmlInteractiveAnimations = overrideOptions.htmlInteractiveAnimations;
+			if (typeof overrideOptions?.interactiveAnimations === "boolean" || overrideOptions?.interactiveAnimations === "auto") extraExport.htmlInteractiveAnimations = overrideOptions.interactiveAnimations;
+			else if (typeof overrideOptions?.htmlInteractiveAnimations === "boolean" || overrideOptions?.htmlInteractiveAnimations === "auto") extraExport.htmlInteractiveAnimations = overrideOptions.htmlInteractiveAnimations;
 			if (typeof overrideOptions?.includeNotes === "boolean") extraExport.htmlIncludeNotes = overrideOptions.includeNotes;
 			else if (typeof overrideOptions?.htmlIncludeNotes === "boolean") extraExport.htmlIncludeNotes = overrideOptions.htmlIncludeNotes;
+			else if (fromExportPanel && isPPTXSource && el.exportOOXIncludeNotesSlides?.checked) extraExport.htmlIncludeNotes = true;
 			if (typeof overrideOptions?.embed === "boolean") extraExport.htmlEmbed = overrideOptions.embed;
 			else if (typeof overrideOptions?.htmlEmbed === "boolean") extraExport.htmlEmbed = overrideOptions.htmlEmbed;
+			if (Number.isInteger(overrideOptions?.htmlAutoPlayMs) && overrideOptions.htmlAutoPlayMs >= 0) extraExport.htmlAutoPlayMs = overrideOptions.htmlAutoPlayMs;
+			else if (Number.isInteger(overrideOptions?.autoPlayMs) && overrideOptions.autoPlayMs >= 0) extraExport.htmlAutoPlayMs = overrideOptions.autoPlayMs;
+			if (typeof overrideOptions?.htmlTextAsPath === "boolean") extraExport.htmlTextAsPath = overrideOptions.htmlTextAsPath;
+			else if (typeof overrideOptions?.textAsPath === "boolean") extraExport.htmlTextAsPath = overrideOptions.textAsPath;
 		}
-		const sourceFormat = state.sourceFormat || state.doc?.format || "";
-		const isDOCXSource = !state.editing && sourceFormat === "docx";
-		const isXLSXSource = !state.editing && sourceFormat === "xlsx";
-		const isPPTXSource = !state.editing && sourceFormat === "pptx";
 		if (typeof overrideOptions?.skipHiddenSlides === "boolean") extraExport.skipHiddenSlides = overrideOptions.skipHiddenSlides;
 		else if (!saving && fromExportPanel && isPPTXSource && el.exportSkipHiddenSlides?.checked) extraExport.skipHiddenSlides = true;
 		if (Number.isInteger(overrideOptions?.ooxExcelFitToWidth) && overrideOptions.ooxExcelFitToWidth >= 0) extraExport.ooxExcelFitToWidth = overrideOptions.ooxExcelFitToWidth;

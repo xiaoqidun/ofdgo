@@ -351,7 +351,7 @@ func (e *businessEngine) printHTML(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("missing output callback")
 	}
 	ctx := e.operationContext()
-	if len(args) > 1 && args[1].Type() == platformTypeFunction {
+	if len(args) > 1 && !isNilValue(args[1]) {
 		operation := e.newOutputContext(args[1])
 		defer operation.cancel()
 		ctx = operation
@@ -388,7 +388,7 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("missing output callback")
 	}
 	ctx := e.operationContext()
-	if len(args) > 1 && args[1].Type() == platformTypeFunction {
+	if len(args) > 1 && !isNilValue(args[1]) {
 		operation := e.newOutputContext(args[1])
 		defer operation.cancel()
 		ctx = operation

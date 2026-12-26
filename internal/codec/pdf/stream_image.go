@@ -31,14 +31,6 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// PDF图像导出像素与单缓冲分配上限，防止恶意超大尺寸触发内存耗尽或32位乘法溢出
-const (
-	maxExportImagePixels       uint64 = 128 << 20
-	maxExportImageResizePixels uint64 = 16 << 20
-	maxExportImageBuffer       uint64 = 256 << 20
-	maxLossyAlphaBleedBytes    uint64 = 64 << 20
-)
-
 // pngStreamStageBytes与上限常量控制流式PNG分块写入粒度与池化缓冲回收上限
 const (
 	pngStreamStageBytes    = 64 << 10
@@ -180,19 +172,16 @@ func EncodePDFImageStreamInterpolate(ctx context.Context, src image.Image, compr
 		return EncodedImageStream{}, fmt.Errorf("PDF output image pixel bounds differ")
 	}
 	lossy := compression.Mode == pdfgo.CompressionLossy
-	oversized := checkImagePixels(origW, origH) != nil
-	pixels, err := decodeExportImage(ctx, src, lossy && !oversized)
+	if err := checkImagePixels(origW, origH); err != nil {
+		return EncodedImageStream{}, err
+	}
+	pixels, err := decodeExportImage(ctx, src, lossy)
 	if err != nil {
 		return EncodedImageStream{}, err
 	}
 	b := pixels.Bounds()
 	w, h := b.Dx(), b.Dy()
 	resizeTarget := target
-	if checkImagePixels(w, h) != nil {
-		if resizeTarget.X <= 0 || resizeTarget.Y <= 0 || checkImagePixels(resizeTarget.X, resizeTarget.Y) != nil || uint64(resizeTarget.X)*uint64(resizeTarget.Y) > maxExportImageResizePixels {
-			resizeTarget = fitExportImagePixels(w, h, maxExportImageResizePixels)
-		}
-	}
 	if resizeTarget.X > 0 && resizeTarget.Y > 0 && (resizeTarget.X < w || resizeTarget.Y < h) {
 		if err := checkImagePixels(resizeTarget.X, resizeTarget.Y); err != nil {
 			return EncodedImageStream{}, err
@@ -204,27 +193,9 @@ func EncodePDFImageStreamInterpolate(ctx context.Context, src image.Image, compr
 		pixels = resized
 		b = pixels.Bounds()
 		w, h = b.Dx(), b.Dy()
-		if checkImagePixels(w, h) != nil {
-			fallback := fitExportImagePixels(w, h, maxExportImageResizePixels)
-			resized, rerr = pdfgo.ResizeImage(ctx, pixels, fallback)
-			if rerr != nil {
-				return EncodedImageStream{}, rerr
-			}
-			pixels = resized
-			b = pixels.Bounds()
-			w, h = b.Dx(), b.Dy()
-		}
 	}
 	if err := checkImagePixels(w, h); err != nil {
 		return EncodedImageStream{}, err
-	}
-	if lossy && oversized {
-		pixels, err = normalizeLossyImage(ctx, pixels)
-		if err != nil {
-			return EncodedImageStream{}, err
-		}
-		b = pixels.Bounds()
-		w, h = b.Dx(), b.Dy()
 	}
 	level = streamFlateLevel(compression, level)
 	tryBoth := compression.Mode == pdfgo.CompressionLossless
@@ -269,46 +240,23 @@ func TargetImageSize(widthMM, heightMM float64, dpi int) image.Point {
 	return image.Point{X: tw, Y: th}
 }
 
-// fitExportImagePixels 按像素上限等比计算安全降采样目标尺寸
-// 入参: w 原宽, h 原高, limit 像素上限
-// 返回: image.Point 目标尺寸
-func fitExportImagePixels(w, h int, limit uint64) image.Point {
-	if w <= 0 || h <= 0 || limit == 0 {
-		return image.Point{}
-	}
-	scale := math.Sqrt(float64(limit) / (float64(w) * float64(h)))
-	if !finite(scale) || scale >= 1 {
-		return image.Point{X: w, Y: h}
-	}
-	tw := max(1, int(math.Floor(float64(w)*scale)))
-	th := max(1, int(math.Floor(float64(h)*scale)))
-	for uint64(tw)*uint64(th) > limit && (tw > 1 || th > 1) {
-		if tw >= th && tw > 1 {
-			tw--
-		} else if th > 1 {
-			th--
-		}
-	}
-	return image.Point{X: tw, Y: th}
-}
-
-// checkImagePixels 校验图像宽高为正且像素总量不溢出、不超过导出像素上限
+// checkImagePixels 校验图像宽高为正且像素总量不发生整数乘法溢出
 // 入参: w 宽度, h 高度
-// 返回: error 尺寸非法或超限错误
+// 返回: error 尺寸非法或整数溢出错误
 func checkImagePixels(w, h int) error {
 	if w <= 0 || h <= 0 {
 		return fmt.Errorf("PDF output image pixel bounds differ")
 	}
 	uw, uh := uint64(w), uint64(h)
-	if uw > maxExportImagePixels/uh {
-		return fmt.Errorf("PDF image pixels exceed limit")
+	if uw > uint64(math.MaxInt)/uh {
+		return fmt.Errorf("PDF image pixels overflow")
 	}
 	return nil
 }
 
-// checkedSampleBytes 用64位除法校验并计算样本缓冲区字节数，防止32位乘法溢出与超额内存分配
+// checkedSampleBytes 用64位除法校验并计算样本缓冲区字节数，防止整数乘法溢出
 // 入参: w 宽度, h 高度, bytesPerPixel 单像素字节数
-// 返回: int 总字节数, error 尺寸或内存预算错误
+// 返回: int 总字节数, error 尺寸或整数溢出错误
 func checkedSampleBytes(w, h, bytesPerPixel int) (int, error) {
 	if err := checkImagePixels(w, h); err != nil {
 		return 0, err
@@ -316,10 +264,10 @@ func checkedSampleBytes(w, h, bytesPerPixel int) (int, error) {
 	if bytesPerPixel <= 0 {
 		return 0, fmt.Errorf("invalid PDF image sample bytes")
 	}
-	limit := min(maxExportImageBuffer, uint64(math.MaxInt))
+	limit := uint64(math.MaxInt)
 	uw, uh, ub := uint64(w), uint64(h), uint64(bytesPerPixel)
 	if uw > limit/ub || uh > limit/(uw*ub) {
-		return 0, fmt.Errorf("PDF image buffer exceeds limit")
+		return 0, fmt.Errorf("PDF image buffer size overflow")
 	}
 	return int(uw * uh * ub), nil
 }
@@ -679,21 +627,19 @@ func bleedTransparentGray(gray, alpha []byte, w, h int) {
 	}
 }
 
-// lossyAlphaBleedAllowed 检查图像尺寸是否在有损透明边缘延展内存预算范围内
+// lossyAlphaBleedAllowed 检查图像尺寸在有损透明边缘延展时是否满足整数缓冲安全范围
 // 入参: w 宽, h 高, isGray 是否灰度
 // 返回: bool 是否允许分配延展缓冲
 func lossyAlphaBleedAllowed(w, h int, isGray bool) bool {
 	if w <= 0 || h <= 0 {
 		return false
 	}
-	perPixel := uint64(4)
+	perPixel := 4
 	if isGray {
 		perPixel = 2
 	}
-	if _, err := checkedSampleBytes(w, h, int(perPixel)); err != nil {
-		return false
-	}
-	return uint64(w)*uint64(h)*perPixel <= maxLossyAlphaBleedBytes
+	_, err := checkedSampleBytes(w, h, perPixel)
+	return err == nil
 }
 
 // tryLossyAlphaJPEGFromSamples 从紧凑样本与透明通道原地延展构造无黑边不透明图并尝试编码更小JPEG主流
@@ -3082,7 +3028,7 @@ func compressImageSamples(raw []byte, width, height, colors, bpc, level int, try
 		return nil, nil, fmt.Errorf("PDF image row bytes overflow")
 	}
 	rowBytesU64 := (uint64(width)*bitsPerPixel + 7) / 8
-	limit := min(maxExportImageBuffer, uint64(math.MaxInt))
+	limit := uint64(math.MaxInt)
 	if rowBytesU64 == 0 || rowBytesU64 > limit || uint64(height) > uint64(len(raw))/rowBytesU64 {
 		return nil, nil, fmt.Errorf("invalid PDF image sample buffer")
 	}

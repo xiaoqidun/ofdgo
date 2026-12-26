@@ -64,7 +64,7 @@ func editorVersionTokenKey(directory, version string) string {
 }
 
 // editorDocBodyDirectory 解析文档入口对应的逻辑包内目录，兼容仅含版本入口的文档
-// 入参: ctx 取消Context, reader 包阅读器, body 文档入口
+// 入参: ctx 取消上下文, reader 包阅读器, body 文档入口
 // 返回: string 规范化文档目录
 func editorDocBodyDirectory(ctx context.Context, reader *Reader, body DocBody) string {
 	if root := cleanPackagePath(body.DocRoot); root != "" && root != "." {
@@ -110,7 +110,7 @@ func documentImportVersion(target, source string) (string, error) {
 }
 
 // documentImportOccupied 保留目标全部文档及版本的已声明路径
-// 入参: ctx 取消Context, reader 目标阅读器, data 根索引原文, root 根索引节点
+// 入参: ctx 取消上下文, reader 目标阅读器, data 根索引原文, root 根索引节点
 // 返回: map[string][]byte 占用路径, error 扫描错误
 func documentImportOccupied(ctx context.Context, reader *Reader, data []byte, root *editorXML) (map[string][]byte, error) {
 	migration := &editorDocumentImport{ctx: ctx, source: reader, files: make(map[string]*versionEditFile),
@@ -692,6 +692,7 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 						}
 						_, updatedVer, updateErr := signatureUpdateVersionManifest(ctx, otherView, verLoc, clean, newListPath, []string{newListPath}, nil)
 						if updateErr != nil {
+							otherView.releaseZipScratch()
 							return 0, updateErr
 						}
 						if updatedVer != nil {
@@ -704,6 +705,7 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 						}
 					}
 				}
+				otherView.releaseZipScratch()
 			}
 		}
 		retainedLists := make(map[string]bool)
@@ -1215,7 +1217,7 @@ func (e *Editor) ImportDocumentsWithOptions(source *Reader, indexes []int, at in
 
 // ImportDocumentsFromInput 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定整文档导入当前编辑器
 // documents为nil时导入外部包全部文档，空非nil切片不导入，不关闭调用方传入的input
-// 入参: ctx 取消Context, input 外部文档输入, documents 来源零基文档索引，nil表示全部文档, at 目标插入位置, options 外部导入选项
+// 入参: ctx 取消上下文, input 外部文档输入, documents 来源零基文档索引，nil表示全部文档, at 目标插入位置, options 外部导入选项
 // 返回: []int 新文档索引, error 识别、转换、导入或取消错误
 func (e *Editor) ImportDocumentsFromInput(ctx context.Context, input *Input, documents []int, at int, options ExternalImportOptions) ([]int, error) {
 	if e == nil {
@@ -1258,7 +1260,7 @@ func (e *Editor) ImportDocumentsFromInput(ctx context.Context, input *Input, doc
 // ImportDocumentsContext 原子导入文档并保留一次撤销记录
 // 保持输入索引顺序，拒绝重复索引，返回后可关闭来源阅读器
 // 保留签名数据和证书，入口或引用迁移后应重新验签
-// 入参: ctx 取消Context, source 来源阅读器, indexes 从0开始的文档索引，nil表示全部，空切片不导入, at 从0开始的插入位置，可等于文档数, options 导入选项
+// 入参: ctx 取消上下文, source 来源阅读器, indexes 从0开始的文档索引，nil表示全部，空切片不导入, at 从0开始的插入位置，可等于文档数, options 导入选项
 // 返回: []int 新文档索引, error 校验、导入或取消错误
 func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, indexes []int, at int, options DocumentImportOptions) ([]int, error) {
 	if e == nil {
@@ -1604,6 +1606,7 @@ func (m *editorDocumentImport) filterSignatureList(name string, data []byte) ([]
 		view := m.source.deriveView(nil, docIdx, nil)
 		view.fileIndex, view.fileNames, view.ofd = m.source.fileIndex, m.source.fileNames, m.source.ofd
 		keys, scoped, err := view.currentDocumentSignatureKeys(m.ctx, cleanList, list)
+		view.releaseZipScratch()
 		if err != nil {
 			return nil, false, err
 		}

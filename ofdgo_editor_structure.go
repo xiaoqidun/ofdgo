@@ -231,6 +231,11 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 	pageRemaps := make(map[string]map[string][]string)
 	remainingObjects := make(map[string]map[string]bool)
 	var snapshot *Reader
+	defer func() {
+		if snapshot != nil {
+			snapshot.releaseZipScratch()
+		}
+	}()
 	var snapshotPages map[string]Page
 	sources := make(map[string]*editorSourcePage, len(e.source.pages)+len(e.source.structureObjects))
 	for id, source := range e.source.pages {
@@ -695,7 +700,7 @@ func editorStructureIndex(base *editorSource, parts map[string][]byte) (string, 
 }
 
 // editorStructureIndexContext 读取或准备标引索引，文件读取及解析期间响应取消
-// 入参: ctx 取消Context, base 编辑包快照, parts 本次输出条目，可为nil
+// 入参: ctx 取消上下文, base 编辑包快照, parts 本次输出条目，可为nil
 // 返回: string 索引路径, []byte 原文, *editorXML 容器, []*editorXML 入口, error 读取或取消错误
 func editorStructureIndexContext(ctx context.Context, base *editorSource, parts map[string][]byte) (string, []byte, *editorXML, []*editorXML, error) {
 	if err := ctx.Err(); err != nil {
@@ -805,7 +810,7 @@ func (e *Editor) AddStructureXML(tag CustomTag, data []byte) (int, error) {
 }
 
 // AddStructureXMLContext 校验并保存XML标引原文，取消或失败时不提交编辑状态
-// 入参: ctx 取消Context, tag 标引入口, data 完整XML
+// 入参: ctx 取消上下文, tag 标引入口, data 完整XML
 // 返回: int 从0开始的标引索引, error 解析、引用、提交或取消错误
 func (e *Editor) AddStructureXMLContext(ctx context.Context, tag CustomTag, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -822,7 +827,7 @@ func (e *Editor) UpdateStructureXML(index int, data []byte) error {
 }
 
 // UpdateStructureXMLContext 校验并原子替换标引原文，相同内容不产生撤销记录
-// 入参: ctx 取消Context, index 标引索引, data 完整XML
+// 入参: ctx 取消上下文, index 标引索引, data 完整XML
 // 返回: error 索引、解析、引用、提交或取消错误
 func (e *Editor) UpdateStructureXMLContext(ctx context.Context, index int, data []byte) error {
 	return e.editStructureContext(ctx, index, func([]byte, *editorXML, CustomTag) ([]byte, error) {
@@ -1005,7 +1010,7 @@ func (e *Editor) SetStructureReferences(index int, path []int, references []Stru
 }
 
 // addStructureXML 接管独立XML数据并提交标引，复用编码或解码结果而不再次复制
-// 入参: ctx 取消Context, tag 标引入口, data 独立XML数据，提交后不再修改
+// 入参: ctx 取消上下文, tag 标引入口, data 独立XML数据，提交后不再修改
 // 返回: int 标引索引, error 校验、提交或取消错误
 func (e *Editor) addStructureXML(ctx context.Context, tag CustomTag, data []byte) (int, error) {
 	if err := ctx.Err(); err != nil {
@@ -1115,7 +1120,7 @@ func (e *Editor) editStructure(index int, edit func([]byte, *editorXML, CustomTa
 }
 
 // editStructureContext 校验并提交标引编辑，快照读取及引用遍历期间响应取消
-// 入参: ctx 取消Context, index 标引索引, edit 内容变换
+// 入参: ctx 取消上下文, index 标引索引, edit 内容变换
 // 返回: error 校验、解析、提交或取消错误
 func (e *Editor) editStructureContext(ctx context.Context, index int, edit func([]byte, *editorXML, CustomTag) ([]byte, error)) error {
 	if err := ctx.Err(); err != nil {
@@ -1184,14 +1189,14 @@ func (e *Editor) editStructureContext(ctx context.Context, index int, edit func(
 }
 
 // commitStructurePartsContext 准备标引引用记录并原子提交，取消时保留原编辑状态
-// 入参: ctx 取消Context, base 原包, parts 修改条目, objects 有效图元, index 标引入口序号, existing 是否修改既有标引入口
+// 入参: ctx 取消上下文, base 原包, parts 修改条目, objects 有效图元, index 标引入口序号, existing 是否修改既有标引入口
 // 返回: error 提交或取消错误
 func (e *Editor) commitStructurePartsContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index int, existing bool) error {
 	return e.commitStructurePartsPageContext(ctx, base, parts, objects, index, -1, existing)
 }
 
 // commitStructurePartsPageContext 提交内部标引更新，page>=0时保持单页脏页范围避免多页整文档刷新
-// 入参: ctx 取消Context, base 当前包快照, parts 变更文件, objects 涉及页图元引用, index 标引序号, page 单页索引, existing 是否修改既有标引入口
+// 入参: ctx 取消上下文, base 当前包快照, parts 变更文件, objects 涉及页图元引用, index 标引序号, page 单页索引, existing 是否修改既有标引入口
 // 返回: error 提交或取消错误
 func (e *Editor) commitStructurePartsPageContext(ctx context.Context, base *editorSource, parts map[string][]byte, objects map[string]map[string]bool, index, page int, existing bool) error {
 	next := *base
@@ -1261,7 +1266,7 @@ func (e *Editor) hasPendingStructureRemaps(base *editorSource, index int) bool {
 }
 
 // readStructureTagMaterialized 读取标引文件字节，存在未物化重映射时经快照将旧编号更新为当前有效编号
-// 入参: ctx 取消Context, base 当前包快照, index 标引入口序号, name 标引包内路径
+// 入参: ctx 取消上下文, base 当前包快照, index 标引入口序号, name 标引包内路径
 // 返回: []byte 标引XML字节, error 读取、快照或取消错误
 func (e *Editor) readStructureTagMaterialized(ctx context.Context, base *editorSource, index int, name string) ([]byte, error) {
 	if !e.hasPendingStructureRemaps(base, index) {
@@ -1287,7 +1292,7 @@ func (e *Editor) readStructureTagMaterialized(ctx context.Context, base *editorS
 }
 
 // isolateSharedTagFile 在标引文件被多个入口共享时执行写时复制并重定向当前入口FileLoc
-// 入参: ctx 取消Context, tags 当前标引入口列表, index 目标标引序号, name 当前文件路径, defaultFile 默认新文件名, parts 待提交文件映射
+// 入参: ctx 取消上下文, tags 当前标引入口列表, index 目标标引序号, name 当前文件路径, defaultFile 默认新文件名, parts 待提交文件映射
 // 返回: string 隔离后的目标文件路径, error 索引读取或重定向错误
 func (e *Editor) isolateSharedTagFile(ctx context.Context, tags []CustomTag, index int, name, defaultFile string, parts map[string][]byte) (string, error) {
 	for i, other := range tags {
@@ -1314,7 +1319,7 @@ func (e *Editor) isolateSharedTagFile(ctx context.Context, tags []CustomTag, ind
 }
 
 // validateStructureReferencesContext 校验当前文档及版本的引用，遍历及快照读取期间响应取消
-// 入参: ctx 取消Context, root 标引树, tag 标引入口, r 可复用的编辑快照
+// 入参: ctx 取消上下文, root 标引树, tag 标引入口, r 可复用的编辑快照
 // 返回: map[string]map[string]bool 已校验目标, error 引用或取消错误
 func (e *Editor) validateStructureReferencesContext(ctx context.Context, root *StructureNode, tag CustomTag, r *Reader) (map[string]map[string]bool, error) {
 	refs, err := collectStructureNodeRefs(ctx, root, tag)
@@ -1325,7 +1330,7 @@ func (e *Editor) validateStructureReferencesContext(ctx context.Context, root *S
 }
 
 // validateStructureRefsListContext 校验提取后的引用列表指向的页面与图元在当前文档中存在
-// 入参: ctx 取消Context, refs 图元引用列表, r 可复用的编辑快照
+// 入参: ctx 取消上下文, refs 图元引用列表, r 可复用的编辑快照
 // 返回: map[string]map[string]bool 已校验目标, error 引用或取消错误
 func (e *Editor) validateStructureRefsListContext(ctx context.Context, refs []StructureReference, r *Reader) (map[string]map[string]bool, error) {
 	if len(refs) == 0 {
@@ -1391,7 +1396,7 @@ func (e *Editor) validateStructureRefsListContext(ctx context.Context, refs []St
 }
 
 // validateStructureReferencesFast 优先通过内存页对象索引校验引用，避免批量添加时重复打包整本快照
-// 入参: ctx 取消Context, refs 待校验引用集合
+// 入参: ctx 取消上下文, refs 待校验引用集合
 // 返回: map[string]map[string]bool 已校验目标, bool 是否全部命中内存快路径, error 取消错误
 func (e *Editor) validateStructureReferencesFast(ctx context.Context, refs []StructureReference) (map[string]map[string]bool, bool, error) {
 	pageMap := make(map[string]int, len(e.pages))

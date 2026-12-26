@@ -130,7 +130,7 @@ type pdfCachedGlyphBounds struct {
 	err     error
 }
 
-// pdfGlyphWarnKey 按只读SFNT实例或外部诊断Interface与字形编号索引无锁提示告警缓存
+// pdfGlyphWarnKey 按只读SFNT实例或外部诊断接口与字形编号索引无锁提示告警缓存
 type pdfGlyphWarnKey struct {
 	sfnt *basefont.SFNT
 	diag FontGlyphDiagnostics
@@ -1149,7 +1149,7 @@ func pdfApplyStyleToTables(tbls map[string][]byte, descWeight uint16, descBold, 
 }
 
 // pdfBuildEmbeddedFontProgram 将容器恢复、SFNT表修复、cmap重建与粗斜体写回合并为单遍拆表与至多一次SerializeOTF流水线
-// 入参: ctx 取消Context, source 源PDF字体, descWeight 描述符字重, descBold 是否粗体, descItalic 是否斜体, recoverProgram 是否允许容器恢复, strict 是否严格模式, preTables 可选预拆表, preBaseData 预拆表对应字节, preRecovered 预拆阶段是否容器恢复, preWrapped 预拆阶段是否已封装CFF, precomputedGlyphMap 可选预计算字形映射
+// 入参: ctx 取消上下文, source 源PDF字体, descWeight 描述符字重, descBold 是否粗体, descItalic 是否斜体, recoverProgram 是否允许容器恢复, strict 是否严格模式, preTables 可选预拆表, preBaseData 预拆表对应字节, preRecovered 预拆阶段是否容器恢复, preWrapped 预拆阶段是否已封装CFF, precomputedGlyphMap 可选预计算字形映射
 // 返回: []byte 封装后SFNT字节, codecpdf.FontRepair 修复范围, map[string]uint16 Type1字形映射, bool 是否容器恢复, error 封装错误
 func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWeight uint16, descBold, descItalic, recoverProgram, strict bool, preTables map[string][]byte, preBaseData []byte, preRecovered, preWrapped bool, precomputedGlyphMap map[rune]uint16) ([]byte, codecpdf.FontRepair, map[string]uint16, bool, error) {
 	var repair codecpdf.FontRepair
@@ -1797,7 +1797,7 @@ func pdfBoxIntersectsClip(box, clip Box, eps float64) bool {
 }
 
 // pdfSharedFontGlyphMap 计算PDF源字体字典字形映射及其指纹以隔离共享缓存键并供封装复用
-// 入参: ctx 取消Context, source PDF源字体
+// 入参: ctx 取消上下文, source PDF源字体
 // 返回: map[rune]uint16 字形映射, [16]byte 映射摘要, bool 是否存在非空映射, bool 计算是否有效
 func pdfSharedFontGlyphMap(ctx context.Context, source *pdfgo.Font) (map[rune]uint16, [16]byte, bool, bool) {
 	var zero [16]byte
@@ -4750,8 +4750,8 @@ func (p *pdfImporter) embeddedTextFont(source *pdfgo.Font, glyphs []pdfgo.Glyph)
 	return matched
 }
 
-// cachedGlyphBounds 缓存工作Goroutine私有的单位字号字形设计包围盒，内置SFNT直接使用指针键免Interface装箱
-// 入参: provider 字形边界Interface, metrics 字体度量, gid 字形编号, size 毫米字号
+// cachedGlyphBounds 缓存工作Goroutine私有的单位字号字形设计包围盒，内置SFNT直接使用指针键免接口装箱
+// 入参: provider 字形边界接口, metrics 字体度量, gid 字形编号, size 毫米字号
 // 返回: Box 缩放后字形包围盒, error 轮廓错误
 func (p *pdfImporter) cachedGlyphBounds(provider FontGlyphBounds, metrics FontMetrics, gid uint16, size float64) (Box, error) {
 	sfnt, ok := asSFNTFontMetrics(metrics)
@@ -4785,8 +4785,8 @@ func (p *pdfImporter) cachedGlyphBounds(provider FontGlyphBounds, metrics FontMe
 	return Box{X: unitBox.X * scale, Y: unitBox.Y * scale, W: unitBox.W * scale, H: unitBox.H * scale}, nil
 }
 
-// cachedGlyphWarning 在工作Goroutine私有无锁映射中缓存字形hinting诊断结果，内置SFNT采用指针键消除锁争用与Interface装箱
-// 入参: diag 字形诊断Interface, metrics 字体度量, gid 字形编号
+// cachedGlyphWarning 在工作Goroutine私有无锁映射中缓存字形hinting诊断结果，内置SFNT采用指针键消除锁争用与接口装箱
+// 入参: diag 字形诊断接口, metrics 字体度量, gid 字形编号
 // 返回: error 诊断错误，无告警时为nil
 func (p *pdfImporter) cachedGlyphWarning(diag FontGlyphDiagnostics, metrics FontMetrics, gid uint16) error {
 	var key pdfGlyphWarnKey

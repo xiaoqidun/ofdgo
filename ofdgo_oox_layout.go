@@ -2334,10 +2334,69 @@ func ooxFormatSVGColor(c gfxgo.Color) (string, float64) {
 	return fmt.Sprintf("#%02x%02x%02x", r, g, b), min(max(float64(c.A), 0.0), 1.0)
 }
 
+// ooxPrefixSVGDefsIDs 为SVG片段内所有id属性及url(#...)/href="#..."/xlink:href="#..."引用添加唯一前缀，避免HTML5多内联SVG全局ID串扰
+// 入参: raw 原始SVG字节, prefix 唯一ID前缀
+// 返回: []byte 重写ID后的SVG字节
+func ooxPrefixSVGDefsIDs(raw []byte, prefix string) []byte {
+	if len(raw) == 0 || prefix == "" {
+		return raw
+	}
+	s := string(raw)
+	seen := make(map[string]bool)
+	var ids []string
+	pos := 0
+	for {
+		idx := strings.Index(s[pos:], `id="`)
+		if idx < 0 {
+			break
+		}
+		start := pos + idx + 4
+		if start > 4 {
+			prev := s[start-5]
+			if prev != ' ' && prev != '\t' && prev != '\n' && prev != '\r' {
+				pos = start
+				continue
+			}
+		}
+		endRel := strings.IndexByte(s[start:], '"')
+		if endRel < 0 {
+			break
+		}
+		id := s[start : start+endRel]
+		pos = start + endRel + 1
+		if id == "" || strings.HasPrefix(id, prefix) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return raw
+	}
+	pairs := make([]string, 0, len(ids)*8)
+	for _, id := range ids {
+		nid := prefix + id
+		pairs = append(pairs,
+			`id="`+id+`"`, `id="`+nid+`"`,
+			`url(#`+id+`)`, `url(#`+nid+`)`,
+			`href="#`+id+`"`, `href="#`+nid+`"`,
+			`xlink:href="#`+id+`"`, `xlink:href="#`+nid+`"`,
+		)
+	}
+	return []byte(strings.NewReplacer(pairs...).Replace(s))
+}
+
 // ooxSceneToSVG 将录制完成的矢量gfxgo.Scene平移至局部原点并序列化为轻量化标准SVG字节，必要时附带框内文字元素
 // 入参: ctx 取消上下文, scene 已录制矢量场景, rBounds 局部裁剪包围盒pt, fallbackTexts 可选未转轮廓的框内文本切片
 // 返回: []byte SVG文档字节, bool 是否成功序列化
 func ooxSceneToSVG(ctx context.Context, scene *gfxgo.Scene, rBounds gfxgo.Rect, fallbackTexts []ooxExtractedText) ([]byte, bool) {
+	return ooxSceneToSVGWithIDPrefix(ctx, scene, rBounds, fallbackTexts, "")
+}
+
+// ooxSceneToSVGWithIDPrefix 将矢量gfxgo.Scene序列化为标准SVG并按需为内部定义ID添加唯一前缀
+// 入参: ctx 取消上下文, scene 已录制矢量场景, rBounds 局部裁剪包围盒pt, fallbackTexts 可选框内文本切片, idPrefix 可选ID前缀
+// 返回: []byte SVG文档字节, bool 是否成功序列化
+func ooxSceneToSVGWithIDPrefix(ctx context.Context, scene *gfxgo.Scene, rBounds gfxgo.Rect, fallbackTexts []ooxExtractedText, idPrefix string) ([]byte, bool) {
 	if scene == nil || rBounds.Empty() || rBounds.Width() < 1.0 || rBounds.Height() < 1.0 {
 		return nil, false
 	}
@@ -2357,6 +2416,9 @@ func ooxSceneToSVG(ctx context.Context, scene *gfxgo.Scene, rBounds gfxgo.Rect, 
 		return nil, false
 	}
 	out := buf.Bytes()
+	if idPrefix != "" {
+		out = ooxPrefixSVGDefsIDs(out, idPrefix)
+	}
 	if len(fallbackTexts) > 0 {
 		idx := bytes.LastIndex(out, []byte("</svg>"))
 		if idx > 0 {

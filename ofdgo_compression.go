@@ -112,10 +112,11 @@ type CompressionOptions struct {
 	MaxDPI  int              `json:"maxDPI,omitempty"`
 }
 
-// WriteOptions 配置文档输出副本的版式格式与压缩策略，Format为空默认OFD，不修改编辑资源和撤销记录
+// WriteOptions 配置文档输出副本的版式格式、压缩策略与HTML导出选项，Format为空默认OFD，不修改编辑资源和撤销记录
 type WriteOptions struct {
 	Format      string
 	Compression CompressionOptions
+	HTML        HTMLOptions
 }
 
 // packageScanSnapshot 维护单次输出会话级不可变扫描快照，将多遍全包XML重解收敛为单遍
@@ -1278,7 +1279,7 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 		return 0, err
 	}
 	if format != FormatOFD {
-		return e.writeDocumentFormat(ctx, writer, format, nil, options.Compression)
+		return e.writeDocumentFormat(ctx, writer, format, nil, options.Compression, options.HTML)
 	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
@@ -1320,7 +1321,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 		if err := e.validatePageIndexes(indexes); err != nil {
 			return 0, err
 		}
-		return e.writeDocumentFormat(ctx, writer, format, indexes, options.Compression)
+		return e.writeDocumentFormat(ctx, writer, format, indexes, options.Compression, options.HTML)
 	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
@@ -1373,9 +1374,9 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 }
 
 // writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS、OpenXPS、Office(DOCX/XLSX/PPTX)或HTML文档
-// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略
+// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略, htmlOptions 可选HTML导出选项
 // 返回: int64 已写入字节数, error 渲染或写入错误
-func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, compression CompressionOptions) (int64, error) {
+func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, compression CompressionOptions, htmlOptions HTMLOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
@@ -1398,6 +1399,9 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 	defer releaseConvertBufioWriter(bw)
 	renderer := e.newRenderer(reader)
 	renderer.SetCompression(compression)
+	if htmlOptionsActive(htmlOptions) {
+		renderer.SetHTML(htmlOptions)
+	}
 	renderer.OnExportProgress = func(completed, total int) error {
 		return progress("export", completed, total)
 	}
@@ -2692,6 +2696,7 @@ func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]
 		return r.DocumentVersionsContext(ctx)
 	}
 	view := r.deriveView(nil, docIndex, nil)
+	defer view.releaseZipScratch()
 	view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
 	view.archiveLower = r.archiveLower
 	return view.DocumentVersionsContext(ctx)

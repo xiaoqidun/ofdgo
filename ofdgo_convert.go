@@ -780,7 +780,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		renderer.SetOOXExport(options.OOXExport)
 	}
 	if htmlOptionsActive(options.HTML) {
-		renderer.SetHTMLOptions(options.HTML)
+		renderer.SetHTML(options.HTML)
 	}
 	if len(outPassword) > 0 {
 		renderer.SetOutputPassword(outPassword)

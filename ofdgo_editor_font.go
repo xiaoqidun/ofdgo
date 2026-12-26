@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -166,7 +167,7 @@ func buildEditorSourceFontKey(data []byte, usage *editorFontUsage) (editorSource
 }
 
 // computeEditorFontSubset 无副作用计算字体子集结果，直接复用已解析字体与缓存摘要，安全时启用CGTransform紧凑GID重映射
-// 入参: ctx 取消Context, backend 字体资源后端, data 字体原始字节, parsed 已解析字体资源, usage 用字记录, preserve 是否存在显式字形引用, allowRemap 是否允许同步重映射CGTransform字形编号, cached 既有缓存
+// 入参: ctx 取消上下文, backend 字体资源后端, data 字体原始字节, parsed 已解析字体资源, usage 用字记录, preserve 是否存在显式字形引用, allowRemap 是否允许同步重映射CGTransform字形编号, cached 既有缓存
 // 返回: *editorFontSubset 新子集缓存, bool 是否需要替换既有缓存, error 裁剪或取消错误
 func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, data []byte, parsed *FontResource, usage *editorFontUsage, preserve, allowRemap bool, cached *editorFontSubset) (*editorFontSubset, bool, error) {
 	sfnt := fontResourceSFNT(parsed)
@@ -305,7 +306,7 @@ func hasUnicodeVariationSelectors(chars []rune) bool {
 }
 
 // subsetEditorFontData 在保留原编号或字符含变体选择符时优先传入字符集合裁剪，默认后端直接复用已解析字体
-// 入参: ctx 取消Context, backend 字体资源后端, sfnt 已解析字体，可为空, data 字体字节, chars 排序后字符, explicit 显式字形, ids 全部字形, preserve 是否保留原编号
+// 入参: ctx 取消上下文, backend 字体资源后端, sfnt 已解析字体，可为空, data 字体字节, chars 排序后字符, explicit 显式字形, ids 全部字形, preserve 是否保留原编号
 // 返回: []byte 字体子集, error 裁剪或取消错误
 func subsetEditorFontData(ctx context.Context, backend FontResourceBackend, sfnt *basefont.SFNT, data []byte, chars []rune, explicit, ids []uint16, preserve bool) ([]byte, error) {
 	hasVariations := false
@@ -389,7 +390,7 @@ func fontResourceSFNT(parsed *FontResource) *basefont.SFNT {
 }
 
 // runFontSubsetTasks 在任务数不少于2且存在多核预算时使用有界worker池并发执行，按索引确定返回首个错误
-// 入参: ctx 取消Context, count 任务数量, fn 单个任务执行回调
+// 入参: ctx 取消上下文, count 任务数量, fn 单个任务执行回调
 // 返回: error 取消或首个任务错误
 func runFontSubsetTasks(ctx context.Context, count int, fn func(context.Context, int) error) error {
 	if count == 0 {
@@ -640,7 +641,7 @@ func parseUint16Decimal(s string) (uint16, bool) {
 }
 
 // text 收集TextCode字符和CGTransform显式字形，异常编号使该字体保持原样
-// 入参: ctx 取消Context，可为nil, key 元素名称, value 元素文本
+// 入参: ctx 取消上下文，可为nil, key 元素名称, value 元素文本
 // 返回: error 取消错误
 func (u *editorFontUsage) text(ctx context.Context, key, value string) error {
 	if ctx != nil {
@@ -707,7 +708,7 @@ func (u *editorFontUsage) text(ctx context.Context, key, value string) error {
 }
 
 // index 解析TextCode的Index属性字形编号与区间，异常或超限时标记该字体不可裁剪
-// 入参: ctx 取消Context(可为nil), value Index属性值
+// 入参: ctx 取消上下文(可为nil), value Index属性值
 // 返回: error 取消错误
 func (u *editorFontUsage) index(ctx context.Context, value string) error {
 	if ctx != nil {
@@ -733,11 +734,12 @@ func (u *editorFontUsage) index(ctx context.Context, value string) error {
 				u.unsafe = true
 				return nil
 			}
-			total += int(end - start + 1)
-			if total > maxIndexRunes {
+			count := int(end - start + 1)
+			if total > math.MaxInt-count {
 				u.unsafe = true
 				return nil
 			}
+			total += count
 			for k := start; k <= end; k++ {
 				if ctx != nil && k&4095 == 0 {
 					if err := ctx.Err(); err != nil {
@@ -752,11 +754,11 @@ func (u *editorFontUsage) index(ctx context.Context, value string) error {
 				u.unsafe = true
 				return nil
 			}
-			total++
-			if total > maxIndexRunes {
+			if total == math.MaxInt {
 				u.unsafe = true
 				return nil
 			}
+			total++
 			u.glyphs[uint16(val)] = true
 		}
 	}
@@ -781,7 +783,7 @@ func (u *editorFontUsage) merge(other *editorFontUsage, unsafe bool) {
 }
 
 // prepareBatch 有界并发预裁剪去重后的独立字体，并将成功结果按序写入缓存
-// 入参: ctx 取消Context, backend 字体资源后端, tasks 去重后的独立字体任务
+// 入参: ctx 取消上下文, backend 字体资源后端, tasks 去重后的独立字体任务
 // 返回: map[editorSourceFontKey]error 裁剪错误映射, error 取消错误
 func (c *editorSourceFontCache) prepareBatch(ctx context.Context, backend FontResourceBackend, tasks []editorSourceFontTask) (map[editorSourceFontKey]error, error) {
 	if err := ctx.Err(); err != nil {
@@ -831,7 +833,7 @@ func (c *editorSourceFontCache) prepareBatch(ctx context.Context, backend FontRe
 }
 
 // subset 按原字体和用字复用安全子集，不缓存错误、取消结果或原始字体
-// 入参: ctx 取消Context, backend 字体资源后端, data 原字体, usage 用字记录
+// 入参: ctx 取消上下文, backend 字体资源后端, data 原字体, usage 用字记录
 // 返回: []byte 更小的字体子集，无收益时为nil, error 裁剪或取消错误
 func (c *editorSourceFontCache) subset(ctx context.Context, backend FontResourceBackend, data []byte, usage *editorFontUsage) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -971,7 +973,7 @@ func (e *Editor) syncSourceFontIndexAfterCommit(before, after *editorSource, rea
 }
 
 // sourceFontScanIndex 获取或增量刷新源文档字体声明索引，仅在标引脏时重验自定义标引
-// 入参: ctx 取消Context
+// 入参: ctx 取消上下文
 // 返回: *editorSourceFontIndex 源字体声明索引, bool 是否构建成功
 func (e *Editor) sourceFontScanIndex(ctx context.Context) (*editorSourceFontIndex, bool) {
 	reader := e.source.reader
@@ -1202,7 +1204,7 @@ func (e *Editor) findMergeableSourceFont(parsed *FontResource) (string, string, 
 }
 
 // sourceFontUsageCompatible 校验旧字体在原包、内存页面与未落盘复合资源中的全部文本引用是否可安全由完整源字体覆盖
-// 入参: ctx 取消Context, id 规范化字体标识, sourceTexts 原包引用节点, oldMetrics 旧字体度量，字节相同时可为nil, newMetrics 完整源字体度量, exactSame 字节是否完全相同
+// 入参: ctx 取消上下文, id 规范化字体标识, sourceTexts 原包引用节点, oldMetrics 旧字体度量，字节相同时可为nil, newMetrics 完整源字体度量, exactSame 字节是否完全相同
 // 返回: bool 是否完全等价且可安全合并
 func (e *Editor) sourceFontUsageCompatible(ctx context.Context, id string, sourceTexts []editorFontText, oldMetrics, newMetrics FontMetrics, exactSame bool) bool {
 	checkText := func(object TextObject) bool {
@@ -1368,7 +1370,7 @@ func (e *Editor) hasPageOrContentChanges() bool {
 }
 
 // readerProtectedChecker 构造按需缓存的签名与历史版本保护路径判定器
-// 入参: ctx 取消Context, reader 目标阅读器
+// 入参: ctx 取消上下文, reader 目标阅读器
 // 返回: func(string) (bool, error) 路径是否受保护判定函数
 func readerProtectedChecker(ctx context.Context, reader *Reader) func(string) (bool, error) {
 	var protectedFiles map[string]bool
@@ -1408,7 +1410,7 @@ func readerProtectedChecker(ctx context.Context, reader *Reader) func(string) (b
 }
 
 // retainMaterializedFonts 在重建快照后安全迁移已物化及升级字体，受保护或已被替换的升级字体不保留旧完整缓存
-// 入参: ctx 取消Context, source 修改前的编辑状态
+// 入参: ctx 取消上下文, source 修改前的编辑状态
 // 返回: bool 是否存在已物化内嵌字体, error 读取或取消错误
 func (e *Editor) retainMaterializedFonts(ctx context.Context, source *Editor) (bool, error) {
 	if e.source == nil || e.source.reader == nil || source == nil {
@@ -1586,7 +1588,7 @@ func (e *Editor) subsetFonts(progress editorProgress) (map[string][]byte, error)
 }
 
 // subsetSnapshotFonts 在写出时扫描快照中新增及升级字体的完整包引用，不改动既有未升级字体
-// 入参: ctx 取消Context, progress 写出进度
+// 入参: ctx 取消上下文, progress 写出进度
 // 返回: map[string][]byte 新增及升级字体的安全子集, error 扫描或裁剪错误
 func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgress) (map[string][]byte, error) {
 	if e.source == nil || e.backends.FontResources == nil {
@@ -1788,7 +1790,7 @@ func (e *Editor) subsetSnapshotFonts(ctx context.Context, progress editorProgres
 }
 
 // sessionNewFontUsage 在原包扩展或未知标引阻碍全包扫描时按当前文档页面、模板、批注与资源收集会话新增字体用字
-// 入参: ctx 取消Context, view 当前输出快照, read 文件读取回调
+// 入参: ctx 取消上下文, view 当前输出快照, read 文件读取回调
 // 返回: map[string]*editorFontUsage 字体路径用字表，遇到未知页面结构时返回nil, error 读取或取消错误
 func (e *Editor) sessionNewFontUsage(ctx context.Context, view *Reader, read func(string) ([]byte, error)) (map[string]*editorFontUsage, error) {
 	doc, err := view.docContext(ctx)
@@ -2306,7 +2308,7 @@ func (c *editorMemoryFontCollector) collectColor(color *FillColor) error {
 }
 
 // collectTextFontUsagePtr 按指针零拷贝收集文字图元的字符与显式字形编号，异常时放弃该字体裁剪
-// 入参: ctx 取消Context, obj 文字对象指针, used 新增字体用字表, mapped 显式字形映射标记
+// 入参: ctx 取消上下文, obj 文字对象指针, used 新增字体用字表, mapped 显式字形映射标记
 // 返回: error 取消错误
 func (e *Editor) collectTextFontUsagePtr(ctx context.Context, obj *TextObject, used map[string]*editorFontUsage, mapped map[string]bool) error {
 	fontID := editorResourceID(obj.Font)

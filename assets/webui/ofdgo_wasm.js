@@ -77,13 +77,53 @@ function decodeWASMPayload(payload) {
 	return payload;
 }
 
+function isSafeNativeResourceURL(url) {
+	if (!url.startsWith("/__native/resource/") || url.includes("\\")) return false;
+	const cut = url.search(/[?#]/);
+	const pathPart = cut >= 0 ? url.slice(19, cut) : url.slice(19);
+	const suffix = cut >= 0 ? url.slice(cut) : "";
+	if (!pathPart || pathPart.includes(":") || pathPart.startsWith("/") || pathPart.endsWith("/")) return false;
+	for (let i = 0; i < pathPart.length; i++) {
+		if (pathPart.charCodeAt(i) === 37) {
+			if (i + 2 >= pathPart.length) return false;
+			const hex = pathPart.slice(i + 1, i + 3);
+			if (!/^[0-9a-fA-F]{2}$/.test(hex)) return false;
+			const code = Number.parseInt(hex, 16);
+			if (code <= 0x1f || code === 0x7f || code === 0x2e || code === 0x2f || code === 0x5c || code === 0x25 || code === 0x3a) return false;
+			i += 2;
+		}
+	}
+	const segments = pathPart.split("/");
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i];
+		if (!seg || seg === "." || seg === ".." || seg.includes("..")) return false;
+	}
+	if (suffix) {
+		if (suffix.includes("..")) return false;
+		for (let i = 0; i < suffix.length; i++) {
+			if (suffix.charCodeAt(i) === 37) {
+				if (i + 2 >= suffix.length) return false;
+				const hex = suffix.slice(i + 1, i + 3);
+				if (!/^[0-9a-fA-F]{2}$/.test(hex)) return false;
+				const code = Number.parseInt(hex, 16);
+				if (code <= 0x1f || code === 0x7f || code === 0x2e || code === 0x2f || code === 0x5c) return false;
+				i += 2;
+			}
+		}
+	}
+	return true;
+}
+
 function safeSVGURL(value) {
-	const cleaned = String(value || "").replace(/[\u0000-\u0020\u007f]+/g, "");
-	if (!cleaned) return false;
-	if (cleaned.startsWith("#") || cleaned.startsWith("/__native/resource/")) return true;
-	if (/^ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+)$/.test(cleaned)) return true;
+	const raw = String(value || "");
+	if (!raw || /[\u0000-\u001f\u007f\\]/.test(raw)) return false;
+	const cleaned = raw.trim();
+	if (!cleaned || /[\u0000-\u0020\u007f\\]/.test(cleaned)) return false;
+	if (cleaned.startsWith("#")) return cleaned.length > 1;
+	if (cleaned.startsWith("/__native/resource/")) return isSafeNativeResourceURL(cleaned);
+	if (/^ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+)$/.test(cleaned) && !cleaned.includes("..")) return true;
 	const lower = cleaned.toLowerCase();
-	if (lower.startsWith("blob:")) return true;
+	if (lower.startsWith("blob:")) return cleaned.length > 5;
 	return /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);/i.test(cleaned);
 }
 
@@ -313,7 +353,7 @@ function collectCallSecrets(name, args) {
 
 function isSaveExportOptions(value) {
 	if (!value || typeof value !== "object" || Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof Blob) return false;
-	for (const key of ["mode", "compression", "keepPassword", "outputPassword", "html", "htmlMode", "htmlLang", "htmlIncludeOutline", "htmlIncludeNotes", "htmlInteractiveAnimations", "htmlEmbed", "ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI", "ooxLayout", "ooxEmbedFonts", "ooxPreserveVectors", "transparentBackground", "jpegQuality", "minQuality", "maxSide", "maxBytes", "allowJpegFallback", "svgPathMerge"]) {
+	for (const key of ["mode", "compression", "keepPassword", "outputPassword", "html", "htmlMode", "htmlTitle", "htmlLang", "htmlIncludeOutline", "htmlIncludeNotes", "htmlInteractiveAnimations", "htmlAutoPlayMs", "htmlTextAsPath", "htmlEmbed", "ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI", "ooxLayout", "ooxEmbedFonts", "ooxPreserveVectors", "transparentBackground", "jpegQuality", "minQuality", "maxSide", "maxBytes", "allowJpegFallback", "svgPathMerge"]) {
 		if (value[key] !== undefined) return true;
 	}
 	return false;
@@ -734,7 +774,7 @@ async function handleMessage(engine, { id, name, args }) {
 						try { postMessage({ id, type: "export", stage: "prepare", phase, completed, total }); } catch {}
 						finish(done);
 					}, compression || {mode: 0}, done => finish(done));
-				} else if (name === "ofdgoPrintPDF") {
+				} else if (name === "ofdgoPrintPDF" || name === "ofdgoPrintHTML") {
 					args.push(done => finish(done));
 				} else if (saving) {
 					args.push((phase, completed, total, done) => {
@@ -744,7 +784,7 @@ async function handleMessage(engine, { id, name, args }) {
 					if (compression || name === "ofdgoSaveSnapshot") args.push(indices, compression || {mode: 0}, done => finish(done));
 					else if (indices != null) args.push(indices);
 				}
-				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoExportVersion" && args.some(isSaveExportOptions)) args.push(done => finish(done));
+				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoPrintHTML" && name !== "ofdgoExportVersion" && args.some(isSaveExportOptions)) args.push(done => finish(done));
 			}
 		}
 		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource" && name !== "ofdgoSaveSnapshot") {
@@ -802,7 +842,7 @@ async function handleMessage(engine, { id, name, args }) {
 		if (started !== null && result.ok) result.elapsed = performance.now() - started;
 		if (cancellable && !importing && !converting && !processingFonts && !resources && result.ok) {
 			result.data.size = size;
-			if (name !== "ofdgoExportMedia" && name !== "ofdgoPrintPDF") postMessage({ id, type: "export", stage: "save" });
+			if (name !== "ofdgoExportMedia" && name !== "ofdgoPrintPDF" && name !== "ofdgoPrintHTML") postMessage({ id, type: "export", stage: "save" });
 			if (output) {
 				if (saveStamp) {
 					const current = await saveFile.getFile();
