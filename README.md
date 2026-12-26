@@ -1,39 +1,24 @@
 # OFDGo [![PkgGoDev](https://pkg.go.dev/badge/github.com/xiaoqidun/ofdgo)](https://pkg.go.dev/github.com/xiaoqidun/ofdgo)
 首个原生、全平台、纯 Go 语言高性能 OFD 引擎
 
-# 主要能力
-- 文档处理：创建、读写、合并、拆分、另存
-- 文档管理：新建、导入、切换、排序、删除
-- 版本管理：创建、改名、切换、提取、删除
-- 页面管理：增删、导入、排序、旋转、裁剪
-- 文档结构：图层、模板、目录、书签、标引
-- 资源管理：导入、绑定、替换、提取、清理
-- 文档编辑：选区、擦除、事务、撤销、重做
-- 流式排版：重排、段落、列表、续表、分页
-- 文字处理：插入、编辑、替换、排版、提取
-- 文字样式：混排、粗体、斜体、阴影、底色
-- 字体处理：匹配、内嵌、外置、裁剪、提取
-- 表格处理：行列、合并、拆分、边框、样式
-- 页眉页脚：页码、编号、变量、奇偶、避让
-- 图片处理：插入、替换、缩放、裁剪、提取
-- 图形处理：绘制、变换、组合、对齐、分布
-- 条码处理：一维、二维、生成、编辑、样式
-- 色彩管理：调色、渐变、图案、透明、转换
-- 注解管理：批注、高亮、水印、印章、链接
-- 交互动作：跳转、外链、附件、音频、视频
-- 文档阅读：搜索、缩放、旋转、双页、连续
-- 页面渲染：矢量、位图、裁剪、蒙版、合成
-- 三维处理：解析、材质、纹理、动画、渲染
-- 格式转换：互转、批量、选页、并行、打包
-- 办公互转：文档、表格、演示、版式、验签
-- 压缩优化：无损、有损、降采、底纹、去重
-- 打印输出：预览、双面、合印、小册、海报
-- 虚拟打印：独立、队列、弹窗、静默、并行
-- 文档安全：签名、签章、验签、加密、解密
-- 电子发票：提取、创建、编辑、校验、同步
-- 智能引擎：模型、问答、识图、工具、编排
-- 引擎架构：解耦、后端、并发、缓存、预算
-- 应用交互：标签、链接、关联、拖放、复用
+# 实施标准
+- 文档标准：GB/T 33190、ISO 32000、XPS 1.0、ECMA-388、ECMA-376、ISO/IEC 29500
+- 文档格式：OFD（.ofd）、[PDF](https://github.com/xiaoqidun/pdfgo)（.pdf）、[XPS](https://github.com/xiaoqidun/xpsgo)（.xps、.oxps）、[OOXML](https://github.com/xiaoqidun/ooxgo)（.docx、.xlsx、.pptx）
+- 矢量格式：[SVG 1.1、SVG 2](https://github.com/xiaoqidun/gfxgo) 静态图形（.svg）
+- 三维格式：U3D（ECMA-363）
+- 条码格式：Code 128、EAN-13、QR Code、PDF417
+- 图像格式：PNG、JPEG、GIF、BMP、TIFF、[JBIG2](https://github.com/xiaoqidun/jbig2)、[JPEG 2000](https://github.com/xiaoqidun/j2kgo)、[JPEG XL](https://github.com/xiaoqidun/jxlgo)、[JPEG XR](https://github.com/xiaoqidun/jxrgo)（.wdp、.jxr）
+- 色彩空间：Gray、RGB、CMYK（ICC Profile）
+- 字体格式：TrueType（.ttf、.ttc）、CFF1、CFF2（.otf）、Type 1、WOFF
+- 字体排版：OpenType（GDEF、GSUB、GPOS）、Unicode Bidi（UAX #9）
+- 网页标准：HTML5、CSS3（@page、@font-face、@keyframes）
+- 加密标准：GM/T 0099（SM4-CBC 口令与 SM2 证书加解密）
+- 数字签名：GB/T 35275、RFC 5652 CMS 签名验签（SM2、RSA、ECDSA）
+- 电子签章：GM/T 0031（SES v1、v2 验签）、GB/T 38540（SES v4 签章验签）
+- 信任校验：X.509 证书链、RFC 5280 CRL、RFC 6960 OCSP、RFC 3161 时间戳
+- 发票标准：财政部电子凭证会计数据标准（XBRL 实例）、电子发票 XML
+- 打印协议：IPP 1.1、IPP 2.0（RFC 8010、RFC 8011）
+- 模型协议：Gemini Interactions、OpenAI Responses、Anthropic Messages
 
 # 在线使用
 [OFDGo WebUI](https://ofdgo.aite.me/)，将OFDGo编译为WASM提供服务
