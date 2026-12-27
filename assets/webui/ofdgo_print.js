@@ -12,7 +12,7 @@ export class PrintDialog {
 		Object.assign(this, options);
 		this.instanceId = String(++printInstanceSequence);
 		const panel = this.panel || document.querySelector("#printPanel");
-		this.el = Object.fromEntries(["Panel", "Form", "Settings", "Printer", "Format", "Properties", "Copies", "Collation", "Duplex", "BackReverse", "BackRotate", "Contents", "Scope", "Range", "Parity", "Reverse", "Mode", "Paper", "Width", "Height", "Orientation", "Scaling", "Scale", "MarginTop", "MarginRight", "MarginBottom", "MarginLeft", "Grid", "PageOrder", "Gap", "Binding", "BookletSheets", "SheetFrom", "SheetTo", "Overlap", "Sides", "Rotate", "Grayscale", "Borders", "CropMarks", "Raster", "DPI", "DPIValue", "TileOnlyLarge", "Labels", "Preview", "Previous", "Next", "PreviewNumber", "PageControl", "PageCount", "Status", "Spinner", "ProgressTrack", "ProgressBar", "Cancel", "Submit"].map(name => [name, name === "Panel" ? panel : panel.querySelector(`#print${name}`)]));
+		this.el = Object.fromEntries(["Panel", "Form", "Settings", "Printer", "Format", "Properties", "Copies", "Collation", "Duplex", "BackReverse", "BackRotate", "Contents", "Scope", "Range", "Parity", "Reverse", "ExcelLayout", "ExcelAutoLandscape", "Mode", "Paper", "Width", "Height", "Orientation", "Scaling", "Scale", "MarginTop", "MarginRight", "MarginBottom", "MarginLeft", "Grid", "PageOrder", "Gap", "Binding", "BookletSheets", "SheetFrom", "SheetTo", "Overlap", "Sides", "Rotate", "Grayscale", "Borders", "CropMarks", "Raster", "DPI", "DPIValue", "TileOnlyLarge", "Labels", "Preview", "Previous", "Next", "PreviewNumber", "PageControl", "PageCount", "Status", "Spinner", "ProgressTrack", "ProgressBar", "Cancel", "Submit"].map(name => [name, name === "Panel" ? panel : panel.querySelector(`#print${name}`)]));
 		this.printerOptions = this.el.Printer.innerHTML;
 		this.paperOptions = this.el.Paper.innerHTML;
 		this.settings = new WeakMap();
@@ -132,6 +132,7 @@ export class PrintDialog {
 		this.context = context;
 		this.restoring = true;
 		this.prepared = false;
+		this.preparedExcelKey = "";
 		this.layout = null;
 		this.clearPreviewCache();
 		this.job = this.profile = null;
@@ -463,6 +464,7 @@ export class PrintDialog {
 			backRotate:manual && el.BackRotate.checked,
 			rows, columns, pageOrder:el.PageOrder.value, gap:el.Gap.disabled ? 0 : number("Gap"), binding:el.Binding.value, bookletSheets:!el.BookletSheets.disabled && el.BookletSheets.value ? number("BookletSheets") : 0, overlap:el.Overlap.disabled ? 0 : number("Overlap"),
 			...(el.Mode.value === "booklet" ? {sheetFrom:el.SheetFrom.value ? number("SheetFrom") : 0, sheetTo:el.SheetTo.value ? number("SheetTo") : 0} : {}),
+			...(this.context?.xlsxSheetPrint ? {excelLayout:el.ExcelLayout.value, excelAutoLandscape:!el.ExcelAutoLandscape.disabled && el.ExcelAutoLandscape.checked} : {}),
 			contents:el.Contents.value, grayscale:el.Grayscale.checked, borders:el.Borders.checked, cropMarks:el.CropMarks.checked, raster:el.Raster.checked, dpi:number("DPI"), tileOnlyLarge:el.TileOnlyLarge.checked, labels:el.Labels.checked
 		};
 	}
@@ -493,11 +495,12 @@ export class PrintDialog {
 		if (isManual && el.Sides.value === "all") el.Sides.value = "front";
 		for (const option of el.Duplex.options) option.disabled = this.isDevice() && !this.profile?.duplex && ["longEdge", "shortEdge"].includes(option.value) || mode === "booklet" && ["simplex", "longEdge", "manualLongEdge"].includes(option.value);
 		el.Orientation.disabled = mode === "booklet" || el.Paper.value === "source";
-		const rows = {device:this.isDevice(), export:el.Printer.value === "pdf", sides:el.Duplex.value !== "simplex", manual:isManual, range:el.Scope.value === "range", paper:el.Paper.value === "custom", scale:el.Scaling.value === "custom" || mode === "poster", multiple:mode === "multiple", gap:mode === "multiple" || mode === "booklet", booklet:mode === "booklet", poster:mode === "poster"};
+		const rows = {device:this.isDevice(), export:el.Printer.value === "pdf", sides:el.Duplex.value !== "simplex", manual:isManual, range:el.Scope.value === "range", xlsx:Boolean(this.context?.xlsxSheetPrint), paper:el.Paper.value === "custom", scale:el.Scaling.value === "custom" || mode === "poster", multiple:mode === "multiple", gap:mode === "multiple" || mode === "booklet", booklet:mode === "booklet", poster:mode === "poster"};
 		for (const row of el.Panel.querySelectorAll("[data-print-row]")) {
 			row.hidden = !rows[row.dataset.printRow];
 			for (const input of row.querySelectorAll("input, select")) input.disabled = row.hidden;
 		}
+		el.ExcelAutoLandscape.disabled = !rows.xlsx || el.ExcelLayout.value === "sheet";
 		el.Scaling.disabled = mode === "poster" || mode === "booklet";
 		el.DPI.disabled = !el.Raster.checked && !el.Grayscale.checked;
 		const sequence = ++this.sequence;
@@ -516,6 +519,7 @@ export class PrintDialog {
 		if (!this.context || this.destroyed) return;
 		if (updates) Object.assign(this.context, updates);
 		this.prepared = false;
+		this.preparedExcelKey = "";
 		this.layout = null;
 		this.clearPreviewCache();
 		this.job = null;
@@ -537,9 +541,12 @@ export class PrintDialog {
 			if (!this.current(sequence)) return;
 			this.profile = profile;
 			const options = this.options(profile);
-			const layout = await context.call(this.prepared ? "ofdgoLayoutPrint" : "ofdgoPreparePrint", options);
+			const excelKey = context.xlsxSheetPrint ? `${options.excelLayout || ""}:${options.excelAutoLandscape ? 1 : 0}` : "";
+			const needPrepare = !this.prepared || excelKey !== this.preparedExcelKey;
+			const layout = await context.call(needPrepare ? "ofdgoPreparePrint" : "ofdgoLayoutPrint", options);
 			if (!this.current(sequence)) return;
 			this.prepared = true;
+			this.preparedExcelKey = excelKey;
 			this.layout = layout;
 			if (this.isDevice()) this.el.Copies.max = Math.min(999, this.profile.maxCopies || 999);
 			await this.preview(Math.min(this.side, layout.sides.length - 1));

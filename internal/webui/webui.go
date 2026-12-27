@@ -1002,6 +1002,7 @@ type businessEngine struct {
 	saveSnapshotSourcePwd  []byte
 	saveSnapshotKeepPwd    []byte
 	printDocument          *ofdgo.PrintDocument
+	printExcelOpts         xlsxPrintOptions
 	pendingImport          *ofdgo.Reader
 	copiedObjects          *editorClipboard
 	portableObjects        *editorClipboard

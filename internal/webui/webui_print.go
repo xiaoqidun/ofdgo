@@ -31,17 +31,25 @@ import (
 	"github.com/xiaoqidun/ofdgo"
 )
 
+// xlsxPrintOptions 保存前端打印弹窗传入的电子表格排版覆盖选项
+type xlsxPrintOptions struct {
+	layout        string
+	autoLandscape bool
+}
+
 // xlsxPagedPrintKey 标识未编辑整表模式XLSX回退分页打印缓存的配置指纹
 type xlsxPagedPrintKey struct {
-	sourceInput       *ofdgo.Input
-	fontGen           uint64
-	compatibility     ofdgo.CompatibilityOptions
-	compression       ofdgo.CompressionOptions
-	dpi               float64
-	backends          ofdgo.RenderBackends
-	renderAnnotations bool
-	svgPathMerge      ofdgo.SVGPathMergeOptions
-	fontDirs          string
+	sourceInput        *ofdgo.Input
+	fontGen            uint64
+	compatibility      ofdgo.CompatibilityOptions
+	compression        ofdgo.CompressionOptions
+	dpi                float64
+	backends           ofdgo.RenderBackends
+	renderAnnotations  bool
+	svgPathMerge       ofdgo.SVGPathMergeOptions
+	fontDirs           string
+	excelFitToWidth    int
+	excelAutoLandscape bool
 }
 
 // xlsxPagedPrintCache 并发安全缓存未编辑整表模式XLSX对应的分页打印阅读器与页面尺寸
@@ -88,11 +96,78 @@ func printPageBoxFromJS(item platformValue) (ofdgo.Box, error) {
 	return ofdgo.Box{X: x, Y: y, W: wv.Float(), H: hv.Float()}, nil
 }
 
+// parsePrintOptionsFromJS 解析标准打印排版选项及可选的电子表格排版覆盖项
+// 入参: value 前端传入的打印选项对象
+// 返回: ofdgo.PrintOptions 标准打印选项, xlsxPrintOptions 电子表格排版选项, error 参数错误
+func parsePrintOptionsFromJS(value platformValue) (ofdgo.PrintOptions, xlsxPrintOptions, error) {
+	if isNilValue(value) {
+		return ofdgo.PrintOptions{}, xlsxPrintOptions{}, nil
+	}
+	if value.Type() != platformTypeObject || isArrayValue(value) {
+		return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid print options")
+	}
+	var options ofdgo.PrintOptions
+	if err := json.Unmarshal([]byte(platformJSON(value)), &options); err != nil {
+		return ofdgo.PrintOptions{}, xlsxPrintOptions{}, err
+	}
+	var excelOpts xlsxPrintOptions
+	if lv := value.Get("excelLayout"); !isNilValue(lv) {
+		if lv.Type() != platformTypeString {
+			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid excel print layout")
+		}
+		layout := strings.TrimSpace(lv.String())
+		switch layout {
+		case "":
+		case "fitWidth", "paged", "sheet":
+			excelOpts.layout = layout
+		default:
+			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid excel print layout")
+		}
+	}
+	if av := value.Get("excelAutoLandscape"); !isNilValue(av) {
+		if av.Type() != platformTypeBoolean {
+			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid excel print autoLandscape")
+		}
+		excelOpts.autoLandscape = av.Bool()
+	}
+	if excelOpts.layout == "sheet" {
+		excelOpts.autoLandscape = false
+	}
+	return options, excelOpts, nil
+}
+
+// usesSheet 判断当前打印请求是否直接使用当前整表预览页面而不重排分页
+// 返回: bool 是否使用整表页面
+func (o xlsxPrintOptions) usesSheet() bool {
+	return o.layout == "sheet"
+}
+
+// applyToImport 将电子表格打印排版选项合并至分页导入配置中
+// 入参: base 源会话的OOX导入选项
+// 返回: ofdgo.OOXImportOptions 合并后的分页导入选项
+func (o xlsxPrintOptions) applyToImport(base ofdgo.OOXImportOptions) ofdgo.OOXImportOptions {
+	out := cloneWebUIOOXImportOptions(base)
+	out.ExcelSheetLayout = ofdgo.OOXSheetLayoutPaged
+	switch o.layout {
+	case "fitWidth":
+		out.ExcelFitToWidth = 1
+		out.ExcelAutoLandscape = o.autoLandscape
+	case "paged":
+		out.ExcelFitToWidth = 0
+		out.ExcelAutoLandscape = o.autoLandscape
+	default:
+		if o.autoLandscape {
+			out.ExcelAutoLandscape = true
+		}
+	}
+	return out
+}
+
 // equal 判断两个XLSX分页打印配置指纹是否完全一致
 // 入参: other 待比较配置指纹
 // 返回: bool 是否一致
 func (k xlsxPagedPrintKey) equal(other xlsxPagedPrintKey) bool {
-	return k.sourceInput == other.sourceInput && k.fontGen == other.fontGen && k.compatibility == other.compatibility && k.compression == other.compression && k.dpi == other.dpi && sameRenderBackends(k.backends, other.backends) && k.renderAnnotations == other.renderAnnotations && k.svgPathMerge == other.svgPathMerge && k.fontDirs == other.fontDirs
+	return k.sourceInput == other.sourceInput && k.fontGen == other.fontGen && k.compatibility == other.compatibility && k.compression == other.compression && k.dpi == other.dpi && sameRenderBackends(k.backends, other.backends) && k.renderAnnotations == other.renderAnnotations && k.svgPathMerge == other.svgPathMerge && k.fontDirs == other.fontDirs && k.excelFitToWidth == other.excelFitToWidth && k.excelAutoLandscape == other.excelAutoLandscape
 }
 
 // reset 释放当前缓存的分页打印阅读器并允许后续再次打印时重建
@@ -197,31 +272,31 @@ func (e *businessEngine) xlsxPagedPrintRendererOptions() ([]ofdgo.RendererOption
 }
 
 // xlsxPagedPrintKey 生成未编辑整表模式XLSX分页打印缓存的当前配置指纹
-// 入参: sourceInput 原始XLSX输入源, fontDirsKey 字体目录拼接键
+// 入参: sourceInput 原始XLSX输入源, fontDirsKey 字体目录拼接键, importOpts 本次生效的OOX导入选项
 // 返回: xlsxPagedPrintKey 配置指纹
-func (e *businessEngine) xlsxPagedPrintKey(sourceInput *ofdgo.Input, fontDirsKey string) xlsxPagedPrintKey {
+func (e *businessEngine) xlsxPagedPrintKey(sourceInput *ofdgo.Input, fontDirsKey string, importOpts ofdgo.OOXImportOptions) xlsxPagedPrintKey {
 	sess := e.currentSession
 	source := sess.Renderer
 	return xlsxPagedPrintKey{
-		sourceInput:       sourceInput,
-		fontGen:           sess.fontGen,
-		compatibility:     source.Compatibility(),
-		compression:       source.Compression(),
-		dpi:               source.DPI(),
-		backends:          source.Backends(),
-		renderAnnotations: source.RenderAnnotations(),
-		svgPathMerge:      source.SVGPathMerge(),
-		fontDirs:          fontDirsKey,
+		sourceInput:        sourceInput,
+		fontGen:            sess.fontGen,
+		compatibility:      source.Compatibility(),
+		compression:        source.Compression(),
+		dpi:                source.DPI(),
+		backends:           source.Backends(),
+		renderAnnotations:  source.RenderAnnotations(),
+		svgPathMerge:       source.SVGPathMerge(),
+		fontDirs:           fontDirsKey,
+		excelFitToWidth:    importOpts.ExcelFitToWidth,
+		excelAutoLandscape: importOpts.ExcelAutoLandscape,
 	}
 }
 
-// buildXLSXPagedPrintReader 按纸张分页模式导入未编辑XLSX并提取全部页面物理尺寸
-// 入参: ctx 取消上下文, sourceInput 原始XLSX输入源, rendererOpts 渲染器选项
+// buildXLSXPagedPrintReader 按指定分页导入选项导入未编辑XLSX并提取全部页面物理尺寸
+// 入参: ctx 取消上下文, sourceInput 原始XLSX输入源, rendererOpts 渲染器选项, ooxImport 生效的OOX导入选项
 // 返回: *ofdgo.Reader 分页打印阅读器, []ofdgo.Box 页面物理尺寸列表, error 导入或读取错误
-func (e *businessEngine) buildXLSXPagedPrintReader(ctx context.Context, sourceInput *ofdgo.Input, rendererOpts []ofdgo.RendererOption) (*ofdgo.Reader, []ofdgo.Box, error) {
+func (e *businessEngine) buildXLSXPagedPrintReader(ctx context.Context, sourceInput *ofdgo.Input, rendererOpts []ofdgo.RendererOption, ooxImport ofdgo.OOXImportOptions) (*ofdgo.Reader, []ofdgo.Box, error) {
 	sess := e.currentSession
-	ooxImport := cloneWebUIOOXImportOptions(sess.sourceOOXImport)
-	ooxImport.ExcelSheetLayout = ofdgo.OOXSheetLayoutPaged
 	var srcPwd []byte
 	if len(e.sourcePassword) > 0 {
 		srcPwd = slices.Clone(e.sourcePassword)
@@ -282,14 +357,15 @@ func (e *businessEngine) buildXLSXPagedPrintReader(ctx context.Context, sourceIn
 }
 
 // withXLSXPagedPrint 命中或构建会话级XLSX分页打印缓存并在互斥保护下执行消费回调
-// 入参: ctx 取消上下文, sourceInput 原始XLSX输入源, fn 消费分页阅读器、页面尺寸与渲染选项的回调
+// 入参: ctx 取消上下文, sourceInput 原始XLSX输入源, excelOpts 电子表格打印排版选项, fn 消费分页阅读器、页面尺寸与渲染选项的回调
 // 返回: error 导入或回调错误
-func (e *businessEngine) withXLSXPagedPrint(ctx context.Context, sourceInput *ofdgo.Input, fn func(*ofdgo.Reader, []ofdgo.Box, []ofdgo.RendererOption) error) error {
+func (e *businessEngine) withXLSXPagedPrint(ctx context.Context, sourceInput *ofdgo.Input, excelOpts xlsxPrintOptions, fn func(*ofdgo.Reader, []ofdgo.Box, []ofdgo.RendererOption) error) error {
 	rendererOpts, fontDirsKey := e.xlsxPagedPrintRendererOptions()
-	key := e.xlsxPagedPrintKey(sourceInput, fontDirsKey)
+	ooxImport := excelOpts.applyToImport(e.currentSession.sourceOOXImport)
+	key := e.xlsxPagedPrintKey(sourceInput, fontDirsKey, ooxImport)
 	cache := e.currentSession.xlsxPagedPrint
 	if cache == nil {
-		reader, boxes, err := e.buildXLSXPagedPrintReader(ctx, sourceInput, rendererOpts)
+		reader, boxes, err := e.buildXLSXPagedPrintReader(ctx, sourceInput, rendererOpts, ooxImport)
 		if err != nil {
 			return err
 		}
@@ -303,7 +379,7 @@ func (e *businessEngine) withXLSXPagedPrint(ctx context.Context, sourceInput *of
 		return err
 	}
 	cache.mu.Unlock()
-	reader, boxes, err := e.buildXLSXPagedPrintReader(ctx, sourceInput, rendererOpts)
+	reader, boxes, err := e.buildXLSXPagedPrintReader(ctx, sourceInput, rendererOpts, ooxImport)
 	if err != nil {
 		return err
 	}
@@ -339,13 +415,17 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 	if len(args) < 2 {
 		return nil, fmt.Errorf("missing print plan arguments")
 	}
+	options, excelOpts, err := parsePrintOptionsFromJS(args[1])
+	if err != nil {
+		return nil, err
+	}
 	var pages []ofdgo.Box
 	if isNilValue(args[0]) {
 		if e.currentSession == nil || e.currentSession.doc == nil {
 			return nil, fmt.Errorf("ofd document is not opened")
 		}
-		if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok {
-			if err := e.withXLSXPagedPrint(e.operationContext(), sourceInput, func(_ *ofdgo.Reader, boxes []ofdgo.Box, _ []ofdgo.RendererOption) error {
+		if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok && !excelOpts.usesSheet() {
+			if err := e.withXLSXPagedPrint(e.operationContext(), sourceInput, excelOpts, func(_ *ofdgo.Reader, boxes []ofdgo.Box, _ []ofdgo.RendererOption) error {
 				pages = slices.Clone(boxes)
 				return nil
 			}); err != nil {
@@ -377,15 +457,6 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 			pages[i] = box
 		}
 	}
-	var options ofdgo.PrintOptions
-	if !isNilValue(args[1]) {
-		if args[1].Type() != platformTypeObject || isArrayValue(args[1]) {
-			return nil, fmt.Errorf("invalid print options")
-		}
-		if err := json.Unmarshal([]byte(platformJSON(args[1])), &options); err != nil {
-			return nil, err
-		}
-	}
 	layout, err := ofdgo.PlanPrint(pages, options)
 	if err != nil {
 		return nil, err
@@ -404,8 +475,8 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	if e.currentSession == nil || len(args) == 0 {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
-	var options ofdgo.PrintOptions
-	if err := json.Unmarshal([]byte(platformJSON(args[0])), &options); err != nil {
+	options, excelOpts, err := parsePrintOptionsFromJS(args[0])
+	if err != nil {
 		return nil, err
 	}
 	ctx := e.operationContext()
@@ -416,14 +487,19 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	}
 	source := e.currentSession.Renderer
 	var document *ofdgo.PrintDocument
-	var err error
+	var appliedExcelOpts xlsxPrintOptions
 	if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok {
-		err = e.withXLSXPagedPrint(ctx, sourceInput, func(reader *ofdgo.Reader, _ []ofdgo.Box, rendererOpts []ofdgo.RendererOption) error {
-			renderer := ofdgo.NewRenderer(reader, rendererOpts...)
-			var prepErr error
-			document, prepErr = renderer.PreparePrint(ctx, options)
-			return prepErr
-		})
+		appliedExcelOpts = excelOpts
+		if !excelOpts.usesSheet() {
+			err = e.withXLSXPagedPrint(ctx, sourceInput, excelOpts, func(reader *ofdgo.Reader, _ []ofdgo.Box, rendererOpts []ofdgo.RendererOption) error {
+				renderer := ofdgo.NewRenderer(reader, rendererOpts...)
+				var prepErr error
+				document, prepErr = renderer.PreparePrint(ctx, options)
+				return prepErr
+			})
+		} else {
+			document, err = source.PreparePrint(ctx, options)
+		}
 	} else if e.currentEditor == nil {
 		document, err = source.PreparePrint(ctx, options)
 	} else {
@@ -491,6 +567,7 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 		_ = e.printDocument.Close()
 	}
 	e.printDocument = document
+	e.printExcelOpts = appliedExcelOpts
 	data, err := json.Marshal(document.Layout())
 	if err != nil {
 		return nil, err
@@ -498,16 +575,19 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	return successResult(platformParseJSON(data)), nil
 }
 
-// layoutPrint 在既有快照上调整排版，预览期间不重复复制源包
+// layoutPrint 在既有快照上调整排版，预览期间不重复复制源包；电子表格排版切换时自动重建快照
 // 入参: args 新排版选项及可选输出任务标识
 // 返回: any 新纸面布局, error 状态、权限或排版错误
 func (e *businessEngine) layoutPrint(args []platformValue) (any, error) {
 	if e.printDocument == nil || len(args) == 0 {
 		return nil, fmt.Errorf("print document is not prepared")
 	}
-	var options ofdgo.PrintOptions
-	if err := json.Unmarshal([]byte(platformJSON(args[0])), &options); err != nil {
+	options, excelOpts, err := parsePrintOptionsFromJS(args[0])
+	if err != nil {
 		return nil, err
+	}
+	if _, ok := e.uneditedSheetXLSXPrintSource(); ok && excelOpts != e.printExcelOpts {
+		return e.preparePrint(args)
 	}
 	ctx := e.operationContext()
 	if len(args) > 1 {
@@ -717,6 +797,7 @@ func (e *businessEngine) discardPrint(_ []platformValue) (any, error) {
 		err = e.printDocument.Close()
 		e.printDocument = nil
 	}
+	e.printExcelOpts = xlsxPrintOptions{}
 	if e.currentSession != nil && e.currentSession.xlsxPagedPrint != nil {
 		err = errors.Join(err, e.currentSession.xlsxPagedPrint.reset())
 	}

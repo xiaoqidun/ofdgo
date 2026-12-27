@@ -922,9 +922,10 @@ async function openPrintPanel() {
 	const { PrintDialog } = await loadPrintModule();
 	if (tab.closed || !isForegroundDocument(tab) || !tab.state.doc || !tab.state.ready || document.body.hasAttribute("data-busy") || formDialogOpen()) return;
 	tab.print ||= createPrintDialog(tab, PrintDialog);
+	const xlsxSheetPrint = Boolean(!tab.state.encryptionDirty && !tab.state.fontDirty && !(tab.state.editorInfo && (tab.state.editorInfo.revision !== 0 || tab.state.editorInfo.canUndo)) && String(tab.state.sourceFormat || tab.state.doc?.format || "").toLowerCase() === "xlsx");
 	tab.print.open({tab, document:documentEntryKey(tab.state.doc.documents?.[tab.state.doc.documentIndex || 0]), call:(name, ...args) => callTabWASM(tab, name, ...args), page:tab.state.pageIndex,
 		selection:hasPageSelection(tab.state) ? selectedPageIndexes(tab.state) : [], annotations:tab.state.renderAnnotations,
-		permissions:tab.state.doc.permissions,
+		permissions:tab.state.doc.permissions, xlsxSheetPrint,
 		name:tab.state.fileName || tab.state.doc.title || "OFDGo"});
 }
 
