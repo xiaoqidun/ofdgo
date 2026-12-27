@@ -5785,7 +5785,8 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 	}
 	if (!parts.length) return null;
 	const n = parts.length;
-	const work = parts.map(p => Math.max(0, p.adv + (p.text === " " ? wordSpacing : 0)) + spacing);
+	const baseWork = parts.map(p => Math.max(0, p.adv + (p.text === " " ? wordSpacing : 0)) + spacing);
+	const work = baseWork.slice();
 	for (let i = 0; i + 1 < n; i++) {
 		const cur = parts[i].text, next = parts[i + 1].text;
 		if (autoSpace && isEastAsianAutoSpacePairChar(cur, next)) {
@@ -5816,7 +5817,10 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 				let visible = cand;
 				while (visible > start && parts[visible - 1].text === " ") visible--;
 				let length = sums[visible] - sums[start];
-				if (visible > start) length -= spacing;
+				if (visible > start) {
+					length -= spacing;
+					if (autoSpace && visible < n && work[visible - 1] > baseWork[visible - 1]) length -= work[visible - 1] - baseWork[visible - 1];
+				}
 				if (length > available && end > start) {
 					if (compressPunct && eastAsianLineCompressCap(parts, work, start, visible) >= length - available) {
 						end = cand;
@@ -5840,6 +5844,9 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 		let visible = end;
 		while (visible > start && parts[visible - 1].text === " ") visible--;
 		const steps = work.slice(start, end);
+		if (autoSpace && visible > start && visible < n && work[visible - 1] > baseWork[visible - 1]) {
+			steps[visible - 1 - start] = baseWork[visible - 1];
+		}
 		if (wrap && compressPunct && visible > start) {
 			let len = 0;
 			for (let k = start; k < visible; k++) len += steps[k - start];

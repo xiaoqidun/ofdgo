@@ -479,6 +479,9 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 			length := sums[visible] - sums[start]
 			if visible > start {
 				length -= spacing
+				if autoSpace && visible < len(runes) && work[visible-1] > advances[visible-1] {
+					length -= work[visible-1] - advances[visible-1]
+				}
 			}
 			if length > available && end > start {
 				var subSizes []float64

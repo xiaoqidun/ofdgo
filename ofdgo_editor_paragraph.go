@@ -49,6 +49,9 @@ type paragraphCandidate struct {
 	endBaseline        float64
 	left               float64
 	minLeft            float64
+	visibleLeft        float64
+	leadingSpaceWidth  float64
+	leadingSpaceCount  int
 	right              float64
 	lastRight          float64
 	rawLastRight       float64
@@ -56,6 +59,8 @@ type paragraphCandidate struct {
 	size               float64
 	descent            float64
 	firstAdvance       float64
+	firstUnitAdvance   float64
+	firstUnitOpen      bool
 	nativeWidth        float64
 	charGaps           int
 	trailingSpaceAdv   float64
@@ -89,15 +94,19 @@ type paragraphLine struct {
 	bounds        Box
 	baseline      float64
 	endBaseline   float64
-	left          float64
-	minLeft       float64
-	right         float64
-	lastRight     float64
-	hangRight     float64
-	size          float64
-	descent       float64
-	firstAdv      float64
-	nativeWidth   float64
+	left              float64
+	minLeft           float64
+	visibleLeft       float64
+	leadingSpaceWidth float64
+	leadingSpaceCount int
+	right             float64
+	lastRight         float64
+	hangRight         float64
+	size              float64
+	descent           float64
+	firstAdv          float64
+	firstUnitAdv      float64
+	nativeWidth       float64
 	charGaps      int
 	text          string
 	dominantColor uint32
@@ -226,6 +235,44 @@ func summarizeParagraphLineStyle(items []paragraphCandidate) (uint32, float64, b
 	return dominantColor, dominantSize, allBold, hasBold
 }
 
+// paragraphFirstUnitAdvance 计算首行首个不可拆分断行单元的原生宽度及是否未完结
+// 入参: runes 首行字符序列, advances 对应字符原生步进
+// 返回: float64 首断行单元宽度（单位mm）, bool 该单元是否覆盖到行尾且可能延续到相邻片段
+func paragraphFirstUnitAdvance(runes []rune, advances []float64) (float64, bool) {
+	n := min(len(runes), len(advances))
+	if n == 0 || unicode.IsSpace(runes[0]) {
+		return 0, false
+	}
+	isWordRune := func(r rune) bool {
+		return !isCJKTextRune(r) && (unicode.IsLetter(r) || unicode.IsDigit(r))
+	}
+	i := 0
+	width := 0.0
+	for i < n && isFullWidthOpenPunctRune(runes[i]) {
+		width += advances[i]
+		i++
+	}
+	if i == n {
+		return width, true
+	}
+	if !unicode.IsSpace(runes[i]) {
+		if isWordRune(runes[i]) {
+			for i < n && isWordRune(runes[i]) {
+				width += advances[i]
+				i++
+			}
+		} else {
+			width += advances[i]
+			i++
+		}
+		for i < n && isHangingEndPunct(runes[i]) {
+			width += advances[i]
+			i++
+		}
+	}
+	return width, i == n
+}
+
 // singleCandidateLine 由单个候选文字构造独立逻辑行段
 // 入参: c 候选文字
 // 返回: paragraphLine 单对象行段
@@ -236,27 +283,31 @@ func singleCandidateLine(c paragraphCandidate) paragraphLine {
 		hangRight = c.hangRight
 	}
 	return paragraphLine{
-		items:         []paragraphCandidate{c},
-		bounds:        c.bounds,
-		baseline:      c.baseline,
-		endBaseline:   c.endBaseline,
-		left:          c.left,
-		minLeft:       c.minLeft,
-		right:         c.right,
-		lastRight:     c.lastRight,
-		hangRight:     hangRight,
-		size:          c.size,
-		descent:       c.descent,
-		firstAdv:      c.firstAdvance,
-		nativeWidth:   c.nativeWidth,
-		charGaps:      c.charGaps,
-		text:          c.text,
-		dominantColor: c.color,
-		dominantSize:  c.size,
-		allBold:       bold,
-		hasBold:       bold,
-		hasLeader:     c.leader || containsLeaderRun(c.text),
-		lineCount:     c.lineCount,
+		items:             []paragraphCandidate{c},
+		bounds:            c.bounds,
+		baseline:          c.baseline,
+		endBaseline:       c.endBaseline,
+		left:              c.left,
+		minLeft:           c.minLeft,
+		visibleLeft:       c.visibleLeft,
+		leadingSpaceWidth: c.leadingSpaceWidth,
+		leadingSpaceCount: c.leadingSpaceCount,
+		right:             c.right,
+		lastRight:         c.lastRight,
+		hangRight:         hangRight,
+		size:              c.size,
+		descent:           c.descent,
+		firstAdv:          c.firstAdvance,
+		firstUnitAdv:      c.firstUnitAdvance,
+		nativeWidth:       c.nativeWidth,
+		charGaps:          c.charGaps,
+		text:              c.text,
+		dominantColor:     c.color,
+		dominantSize:      c.size,
+		allBold:           bold,
+		hasBold:           bold,
+		hasLeader:         c.leader || containsLeaderRun(c.text),
+		lineCount:         c.lineCount,
 	}
 }
 
@@ -470,6 +521,7 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 			allSingleLine := true
 			totalNonSpace := 0
 			lastNonSpaceIdx := -1
+			unitOpen := false
 			var sb strings.Builder
 			for k := segStart; k < segEnd; k++ {
 				candIdx := row[k]
@@ -490,9 +542,37 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 					seg.baseline = c.baseline
 					seg.left = c.left
 					seg.minLeft = c.minLeft
+					seg.visibleLeft = c.visibleLeft
+					seg.leadingSpaceWidth = c.leadingSpaceWidth
+					seg.leadingSpaceCount = c.leadingSpaceCount
 					seg.firstAdv = c.firstAdvance
-				} else if c.minLeft < seg.minLeft {
-					seg.minLeft = c.minLeft
+					seg.firstUnitAdv = c.firstUnitAdvance
+					unitOpen = c.firstUnitOpen
+				} else {
+					if c.minLeft < seg.minLeft {
+						seg.minLeft = c.minLeft
+					}
+					if unitOpen {
+						prevCand := candidates[row[k-1]]
+						gap := c.left - prevCand.right
+						if gap < math.Min(prevCand.size, c.size)*0.22 && c.leadingSpaceCount == 0 && c.firstUnitAdvance > 0 {
+							prevRunes := []rune(prevCand.text)
+							currRunes := []rune(c.text)
+							if len(prevRunes) > 0 && len(currRunes) > 0 {
+								pLast, cFirst := prevRunes[len(prevRunes)-1], currRunes[0]
+								if isFullWidthOpenPunctRune(pLast) || isHangingEndPunct(cFirst) || (!isCJKTextRune(pLast) && !isCJKTextRune(cFirst) && (unicode.IsLetter(pLast) || unicode.IsDigit(pLast)) && (unicode.IsLetter(cFirst) || unicode.IsDigit(cFirst))) {
+									seg.firstUnitAdv += c.firstUnitAdvance
+									unitOpen = c.firstUnitOpen
+								} else {
+									unitOpen = false
+								}
+							} else {
+								unitOpen = false
+							}
+						} else {
+							unitOpen = false
+						}
+					}
 				}
 				seg.endBaseline = math.Max(seg.endBaseline, c.endBaseline)
 				if c.right > seg.right {
@@ -671,12 +751,16 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 			return 0, "", false
 		}
 		leftDiff := math.Abs(upper.minLeft - lower.minLeft)
+		visLeftDiff := math.Abs(upper.visibleLeft - lower.visibleLeft)
 		rightDiff := math.Abs(upper.right - lower.right)
 		centerDiff := math.Abs((upper.minLeft+upper.right)/2 - (lower.minLeft+lower.right)/2)
-		isLeftAligned := leftDiff <= maxSize*0.65
-		isFirstIndent := allowUpperIndent && upper.left-lower.minLeft >= maxSize*0.75 && upper.left-lower.minLeft <= maxSize*2.8 && (upper.right >= lower.right-maxSize*2.5 || rightDiff <= maxSize*1.2)
-		isCenterAligned := centerDiff <= maxSize*0.65
-		isRightAligned := rightDiff <= maxSize*0.65
+		upperHasBigSpace := upper.leadingSpaceWidth > maxSize*0.65
+		lowerHasBigSpace := lower.leadingSpaceWidth > maxSize*0.65
+		indentDelta := upper.visibleLeft - lower.visibleLeft
+		isLeftAligned := leftDiff <= maxSize*0.65 && visLeftDiff <= maxSize*0.65
+		isFirstIndent := allowUpperIndent && !lowerHasBigSpace && indentDelta >= maxSize*0.75 && indentDelta <= maxSize*2.8 && (upper.right >= lower.right-maxSize*2.5 || rightDiff <= maxSize*1.2)
+		isCenterAligned := !upperHasBigSpace && !lowerHasBigSpace && centerDiff <= maxSize*0.65
+		isRightAligned := !upperHasBigSpace && !lowerHasBigSpace && rightDiff <= maxSize*0.65
 		mode := ""
 		switch alignMode {
 		case "left":
@@ -788,7 +872,7 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 		if len(selected) >= 2 && paraRight-curr.lastRight > maxSize*2.2 && (endsWithSentencePunctuation(curr.text) || curr.lastRight-curr.minLeft < (paraRight-paraLeft)*0.75) {
 			break
 		}
-		if next.left-paraLeft >= maxSize*0.75 && next.left-curr.minLeft >= maxSize*0.75 {
+		if (next.left-paraLeft >= maxSize*0.75 && next.left-curr.minLeft >= maxSize*0.75) || (next.visibleLeft-paraLeft >= maxSize*0.75 && next.visibleLeft-curr.visibleLeft >= maxSize*0.75) {
 			break
 		}
 		dy, mode, ok := compatible(curr, next, len(selected) == 1 && !hasAlignedUpper(seedLine, next, next.baseline-curr.endBaseline))
@@ -810,7 +894,7 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 	}
 	for {
 		curr := selected[0]
-		if len(selected) >= 2 && curr.left-selected[1].minLeft >= math.Max(curr.size, selected[1].size)*0.75 {
+		if len(selected) >= 2 && (curr.left-selected[1].minLeft >= math.Max(curr.size, selected[1].size)*0.75 || curr.visibleLeft-selected[1].visibleLeft >= math.Max(curr.size, selected[1].size)*0.75) {
 			break
 		}
 		prevIdx := findNext(curr, false)
@@ -822,7 +906,7 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 		if paraRight-prev.lastRight > maxSize*2.2 && (endsWithSentencePunctuation(prev.text) || prev.lastRight-prev.minLeft < (paraRight-paraLeft)*0.78) {
 			break
 		}
-		if len(selected) == 1 && curr.left-prev.minLeft >= maxSize*0.75 {
+		if len(selected) == 1 && (curr.left-prev.minLeft >= maxSize*0.75 || curr.visibleLeft-prev.visibleLeft >= maxSize*0.75) {
 			break
 		}
 		dy, mode, ok := compatible(prev, curr, !hasAlignedUpper(prevIdx, curr, curr.baseline-prev.endBaseline))
@@ -876,24 +960,46 @@ func detectParagraphAlign(lines []paragraphLine, paraLeft, paraRight, firstInden
 		return "left"
 	}
 	tol := maxSize * 0.65
+	tightTol := maxSize * 0.18
 	center := (paraLeft + paraRight) / 2
 	allLeft, allRight, allCenter := true, true, true
+	maxLeftErr, maxRightErr, maxCenterErr := 0.0, 0.0, 0.0
 	fullRightCount := 0
 	for i, line := range lines {
 		expectedLeft := paraLeft
 		if i == 0 && firstIndent > 0 {
 			expectedLeft += firstIndent
 		}
-		if math.Abs(line.left-expectedLeft) > tol {
+		leftErr := math.Abs(line.left - expectedLeft)
+		rightErr := math.Abs(line.right - paraRight)
+		centerErr := math.Abs((line.left+line.right)/2 - center)
+		if leftErr > maxLeftErr {
+			maxLeftErr = leftErr
+		}
+		if rightErr > maxRightErr {
+			maxRightErr = rightErr
+		}
+		if centerErr > maxCenterErr {
+			maxCenterErr = centerErr
+		}
+		if leftErr > tol {
 			allLeft = false
 		}
-		if math.Abs(line.right-paraRight) > tol {
+		if rightErr > tol {
 			allRight = false
 		} else if i < len(lines)-1 {
 			fullRightCount++
 		}
-		if math.Abs((line.left+line.right)/2-center) > tol {
+		if centerErr > tol {
 			allCenter = false
+		}
+	}
+	if maxLeftErr > tightTol {
+		if allCenter && maxCenterErr <= tightTol && maxCenterErr < maxLeftErr*0.5 {
+			return "center"
+		}
+		if allRight && maxRightErr <= tightTol && maxRightErr < maxLeftErr*0.5 {
+			return "right"
 		}
 	}
 	justifyRight := paraRight
@@ -917,7 +1023,11 @@ func detectParagraphAlign(lines []paragraphLine, paraLeft, paraRight, firstInden
 			return "justify"
 		}
 		first, second := lines[0], lines[1]
-		softWrap := !strings.HasSuffix(first.text, "\n") && first.lastRight+second.firstAdv >= justifyRight-maxSize*0.65
+		unitAdv := second.firstUnitAdv
+		if unitAdv <= 0 {
+			unitAdv = second.firstAdv
+		}
+		softWrap := !strings.HasSuffix(first.text, "\n") && second.leadingSpaceCount == 0 && first.lastRight+unitAdv >= justifyRight-maxSize*0.65
 		if softWrap && first.nativeWidth > 0 && first.charGaps >= 4 {
 			stretch0 := (first.right - first.left) - first.nativeWidth
 			avg0 := stretch0 / float64(first.charGaps)
@@ -1028,9 +1138,9 @@ func paragraphSelectionIDs(selection TextSelection) []string {
 }
 
 // paragraphReflowWidth 计算流式重排段落框宽，在保留原断行位置的前提下容纳轻微标点压缩与跨引擎子像素测量偏差
-// 入参: lines 段落视觉行列表, softWrapped 各行是否软换行标记, paraLeft 段落左边界, paraRight 段落右边界, firstIndent 首行缩进, letterSpacing 字距, maxSize 最大字号, autoSpace 是否启用中西文自动微距, compressPunct 是否启用标点挤压
+// 入参: lines 段落视觉行列表, softWrapped 各行是否软换行标记, paraLeft 段落左边界, paraRight 段落右边界, firstIndent 首行缩进, letterSpacing 字距, wordSpacing 空格附加间距, maxSize 最大字号, autoSpace 是否启用中西文自动微距, compressPunct 是否启用标点挤压
 // 返回: float64 安全的段落重排框宽（单位mm）
-func paragraphReflowWidth(lines []paragraphLine, softWrapped []bool, paraLeft, paraRight, firstIndent, letterSpacing, maxSize float64, autoSpace, compressPunct bool) float64 {
+func paragraphReflowWidth(lines []paragraphLine, softWrapped []bool, paraLeft, paraRight, firstIndent, letterSpacing, wordSpacing, maxSize float64, autoSpace, compressPunct bool) float64 {
 	baseW := math.Max(maxSize, paraRight-paraLeft+0.05)
 	if len(lines) < 2 || maxSize <= 0 || compressPunct {
 		return baseW
@@ -1048,17 +1158,30 @@ func paragraphReflowWidth(lines []paragraphLine, softWrapped []bool, paraLeft, p
 		}
 		return extra
 	}
+	lineWordSpaceW := func(line paragraphLine) float64 {
+		if wordSpacing == 0 {
+			return 0
+		}
+		return float64(strings.Count(strings.TrimRight(line.text, " "), " ")) * wordSpacing
+	}
 	maxSafeW := baseW + maxSize*0.8
 	for i := 0; i+1 < len(lines); i++ {
-		if !softWrapped[i] || lines[i].nativeWidth <= 0 || lines[i+1].firstAdv <= 0 {
+		if !softWrapped[i] || lines[i].nativeWidth <= 0 {
+			continue
+		}
+		nextUnit := lines[i+1].firstUnitAdv
+		if nextUnit <= 0 {
+			nextUnit = lines[i+1].firstAdv
+		}
+		if nextUnit <= 0 {
 			continue
 		}
 		indent := 0.0
 		if i == 0 {
 			indent = firstIndent
 		}
-		natW := indent + lines[i].nativeWidth + lineAutoSpaceW(lines[i]) + float64(lines[i].charGaps)*letterSpacing
-		noPull := natW + lines[i+1].firstAdv - math.Min(0.2, lines[i+1].firstAdv*0.25)
+		natW := indent + lines[i].nativeWidth + lineAutoSpaceW(lines[i]) + lineWordSpaceW(lines[i]) + float64(lines[i].charGaps)*letterSpacing
+		noPull := natW + nextUnit - math.Min(0.2, nextUnit*0.25)
 		if noPull > baseW && noPull < maxSafeW {
 			maxSafeW = noPull
 		}
@@ -1073,7 +1196,7 @@ func paragraphReflowWidth(lines []paragraphLine, softWrapped []bool, paraLeft, p
 		if i == 0 {
 			indent = firstIndent
 		}
-		natW := indent + line.nativeWidth + lineAutoSpaceW(line) + float64(line.charGaps)*letterSpacing
+		natW := indent + line.nativeWidth + lineAutoSpaceW(line) + lineWordSpaceW(line) + float64(line.charGaps)*letterSpacing
 		if natW+0.05 <= maxSafeW {
 			cand := math.Min(natW+subpixelPad, maxSafeW)
 			if cand > width {
@@ -1988,9 +2111,13 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	}
 	text := t.Text()
 	chars := []rune(text)
-	var firstPt, lastPt, lastNonSpacePt Point
+	var firstPt, lastPt, firstNonSpacePt, lastNonSpacePt Point
 	hasVisible := false
+	hasFirstNonSpace := false
 	visibleCount := 0
+	leadingSpaceCount := 0
+	var firstLineRunes []rune
+	var firstLineAdvs []float64
 	var bounds, nonSpaceBounds Box
 	multiLine := false
 	lineCount := 1
@@ -2036,6 +2163,10 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		if !finite(adv) || adv <= 0 {
 			adv = t.Size * m.a * 0.5
 		}
+		if !multiLine {
+			firstLineRunes = append(firstLineRunes, ch)
+			firstLineAdvs = append(firstLineAdvs, adv)
+		}
 		if isFullWidthOpenPunctRune(ch) || isFullWidthCloseOrStopPunctRune(ch) {
 			hasFullWidthPunct = true
 		}
@@ -2070,9 +2201,16 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		charBox := Box{X: px, Y: py - sizeMM, W: adv, H: sizeMM + descent}
 		bounds = unionTextBox(bounds, charBox)
 		if unicode.IsSpace(ch) {
+			if !hasFirstNonSpace && !multiLine {
+				leadingSpaceCount++
+			}
 			pendingSpaceAdv += adv
 			pendingSpaceCount++
 		} else {
+			if !hasFirstNonSpace {
+				firstNonSpacePt = pt
+				hasFirstNonSpace = true
+			}
 			nonSpaceCount++
 			totalAdv += pendingSpaceAdv + adv
 			effectiveChars += pendingSpaceCount + 1
@@ -2086,6 +2224,15 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		return paragraphCandidate{}, false
 	}
 	fx, fy := m.Transform(firstPt.X, firstPt.Y)
+	visibleLeft := fx
+	if hasFirstNonSpace {
+		vfx, _ := m.Transform(firstNonSpacePt.X, firstNonSpacePt.Y)
+		if finite(vfx) {
+			visibleLeft = vfx
+		}
+	}
+	leadingSpaceWidth := math.Max(0, visibleLeft-fx)
+	firstUnitAdv, firstUnitOpen := paragraphFirstUnitAdvance(firstLineRunes, firstLineAdvs)
 	rawLX, _ := m.Transform(lastPt.X, lastPt.Y)
 	rawLastRight := rawLX + lastAdv
 	endPt, endAdv := lastPt, lastAdv
@@ -2122,6 +2269,9 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		endBaseline:        ly,
 		left:               fx,
 		minLeft:            minLeft,
+		visibleLeft:        visibleLeft,
+		leadingSpaceWidth:  leadingSpaceWidth,
+		leadingSpaceCount:  leadingSpaceCount,
 		right:              right,
 		lastRight:          lastRight,
 		rawLastRight:       rawLastRight,
@@ -2129,6 +2279,8 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		size:               sizeMM,
 		descent:            descent,
 		firstAdvance:       firstAdv,
+		firstUnitAdvance:   firstUnitAdv,
+		firstUnitOpen:      firstUnitOpen,
 		nativeWidth:        nativeWidth,
 		charGaps:           charGaps,
 		trailingSpaceAdv:   pendingSpaceAdv,
@@ -2280,8 +2432,8 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		}
 		return TextFormat{}, 0, false
 	}
-	softWrapped := make([]bool, len(lines))
-	hasHardBreak := false
+	lineRunsList := make([][]RichTextRun, len(lines))
+	lineLastFmts := make([]TextFormat, len(lines))
 	autoSpaceHits, autoSpacePairs := 0, 0
 	punctCompHit := false
 	spaceExtraMin, spaceExtraMax, spaceExtraCount := 0.0, 0.0, 0
@@ -2300,6 +2452,17 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 	for i := range lines {
 		line := &lines[i]
 		var lastFmt TextFormat
+		var lineRuns []RichTextRun
+		appendLineRun := func(text string, format TextFormat) {
+			if text == "" {
+				return
+			}
+			if len(lineRuns) > 0 && lineRuns[len(lineRuns)-1].Format == format {
+				lineRuns[len(lineRuns)-1].Text += text
+				return
+			}
+			lineRuns = append(lineRuns, RichTextRun{Text: text, Format: format})
+		}
 		for j, item := range line.items {
 			autoSpaceHits += item.autoSpaceHits
 			autoSpacePairs += item.autoSpacePairs
@@ -2341,7 +2504,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 					}
 					if gap >= threshold {
 						if spaceFmt, spaceAdv, ok := pickSpaceFormat(fmtStyle, lastFmt); ok {
-							appendRun(" ", spaceFmt)
+							appendLineRun(" ", spaceFmt)
 							if line.nativeWidth > 0 {
 								line.nativeWidth += spaceAdv
 								line.charGaps++
@@ -2350,35 +2513,11 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 					}
 				}
 			}
-			appendRun(item.text, fmtStyle)
+			appendLineRun(item.text, fmtStyle)
 			lastFmt = fmtStyle
 		}
-		if i+1 < len(lines) {
-			next := lines[i+1]
-			softWrap := !strings.HasSuffix(line.text, "\n") && line.lastRight+next.firstAdv >= wrapRight-maxSize*0.65
-			softWrapped[i] = softWrap
-			if softWrap {
-				if needsJoinSpace(line.text, next.text) {
-					var nextFmt TextFormat
-					if len(next.items) > 0 {
-						nextKey := next.items[0].id
-						if root != nil {
-							nextKey = strconv.Itoa(next.items[0].index)
-						}
-						nextFmt = runByKey[nextKey]
-					}
-					if spaceFmt, _, ok := pickSpaceFormat(lastFmt, nextFmt); ok {
-						appendRun(" ", spaceFmt)
-					}
-				}
-			} else {
-				hasHardBreak = true
-				appendRun("\n", lastFmt)
-			}
-		}
-	}
-	if hasHardBreak && firstIndent > 0 {
-		firstIndent = 0
+		lineRunsList[i] = lineRuns
+		lineLastFmts[i] = lastFmt
 	}
 	letterSpacing := detectParagraphLetterSpacing(lines, maxSize)
 	wordSpacing := 0.0
@@ -2404,6 +2543,68 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		}
 	}
 	align := detectParagraphAlign(alignLines, paraLeft, paraRight, firstIndent, maxSize)
+	autoSpace := autoSpaceHits > 0 && autoSpaceHits*2 >= autoSpacePairs
+	softWrapped := make([]bool, len(lines))
+	hasHardBreak := false
+	for i := range lines {
+		line := &lines[i]
+		for _, lr := range lineRunsList[i] {
+			appendRun(lr.Text, lr.Format)
+		}
+		if i+1 < len(lines) {
+			next := lines[i+1]
+			expectedLeft := paraLeft
+			if i == 0 && firstIndent > 0 {
+				expectedLeft += firstIndent
+			}
+			leftTol := maxSize * 0.65
+			if align == "center" || align == "right" {
+				leftTol = maxSize * 0.18
+			}
+			leftAligned := line.left <= expectedLeft+leftTol
+			unitAdv := next.firstUnitAdv
+			if unitAdv <= 0 {
+				unitAdv = next.firstAdv
+			}
+			joinSpace := needsJoinSpace(line.text, next.text)
+			if joinSpace {
+				unitAdv += maxSize*0.35 + math.Max(0, wordSpacing)
+			} else if autoSpace {
+				prevTrim := strings.TrimRightFunc(line.text, unicode.IsSpace)
+				if prevTrim != "" && next.text != "" {
+					prevRunes := []rune(prevTrim)
+					nextRunes := []rune(next.text)
+					if isEastAsianAutoSpacePair(prevRunes[len(prevRunes)-1], nextRunes[0]) {
+						unitAdv += maxSize * 0.25
+					}
+				}
+			}
+			softWrap := !strings.HasSuffix(line.text, "\n") && leftAligned && next.leadingSpaceCount == 0 && line.lastRight+unitAdv > wrapRight+0.02
+			softWrapped[i] = softWrap
+			if softWrap {
+				if joinSpace {
+					var nextFmt TextFormat
+					if len(next.items) > 0 {
+						nextKey := next.items[0].id
+						if root != nil {
+							nextKey = strconv.Itoa(next.items[0].index)
+						}
+						nextFmt = runByKey[nextKey]
+					}
+					if spaceFmt, _, ok := pickSpaceFormat(lineLastFmts[i], nextFmt); ok {
+						appendRun(" ", spaceFmt)
+					}
+				}
+			} else {
+				hasHardBreak = true
+				appendRun("\n", lineLastFmts[i])
+			}
+		}
+	}
+	if hasHardBreak && firstIndent > 0 {
+		firstIndent = 0
+		align = detectParagraphAlign(alignLines, paraLeft, paraRight, 0, maxSize)
+	}
 	firstAscent := lines[0].size * 0.85
 	if len(lines[0].items) > 0 {
 		maxAscent := 0.0
@@ -2429,7 +2630,6 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 	if endBottom := lastLine.endBaseline + lastLine.descent; endBottom > bottom {
 		bottom = endBottom
 	}
-	autoSpace := autoSpaceHits > 0 && autoSpaceHits*2 >= autoSpacePairs
 	compressPunct := punctCompHit
 	if !compressPunct && len(lines) >= 2 {
 		bodyW := paraRight - paraLeft
@@ -2459,7 +2659,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			paraRight = rawRight
 		}
 	}
-	paraWidth := paragraphReflowWidth(lines, softWrapped, paraLeft, paraRight, firstIndent, letterSpacing, maxSize, autoSpace, compressPunct)
+	paraWidth := paragraphReflowWidth(lines, softWrapped, paraLeft, paraRight, firstIndent, letterSpacing, wordSpacing, maxSize, autoSpace, compressPunct)
 	bounds := Box{X: paraLeft, Y: top, W: paraWidth, H: math.Max(maxSize, bottom-top)}
 	rich := RichText{
 		Runs: runs,
