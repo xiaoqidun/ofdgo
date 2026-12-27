@@ -57,8 +57,11 @@ type MissingGlyphError struct {
 // LineHeight为毫米单位的基线间距，0使用字体度量；LetterSpacing为字素间的附加毫米间距，可为负
 // LeftIndent和RightIndent为左右缩进，FirstLineIndent为每段首行相对左缩进的偏移，单位为毫米
 // AutoBidi自动识别双向文字并启用塑形，零值保持显式换行和左对齐
+// AutoSpace启用中日韩文字与拉丁字母数字间的自动微距，CompressPunct启用东亚全角标点挤压
 type TextLayout struct {
 	AutoBidi        bool
+	AutoSpace       bool
+	CompressPunct   bool
 	Shape           bool
 	Shaping         TextShapeOptions
 	Wrap            bool
@@ -257,12 +260,190 @@ func rewriteTextDeltas(value string, old, replacement []rune, start, end int, ol
 	return output.String()
 }
 
+// isEastAsianAutoSpaceCJK 判断码点是否属于触发中西文自动间距的东亚表意或假名文字
+// 入参: r 字符码点
+// 返回: bool 是否为东亚正文字符
+func isEastAsianAutoSpaceCJK(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3400 && r <= 0x4DBF) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0x3040 && r <= 0x30FF) ||
+		(r >= 0xAC00 && r <= 0xD7AF) ||
+		(r >= 0x20000 && r <= 0x2FA1F)
+}
+
+// isEastAsianAutoSpaceLatinOrDigit 判断码点是否属于触发中西文自动间距的拉丁字母或数字
+// 入参: r 字符码点
+// 返回: bool 是否为拉丁字母或数字
+func isEastAsianAutoSpaceLatinOrDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= 0x00C0 && r <= 0x024F && unicode.IsLetter(r))
+}
+
+// isEastAsianAutoSpacePair 判断相邻两字符是否构成中西文或中数字自动微距边界
+// 入参: prev 前一字符, next 后一字符
+// 返回: bool 是否需要自动微距
+func isEastAsianAutoSpacePair(prev, next rune) bool {
+	return (isEastAsianAutoSpaceCJK(prev) && isEastAsianAutoSpaceLatinOrDigit(next)) ||
+		(isEastAsianAutoSpaceLatinOrDigit(prev) && isEastAsianAutoSpaceCJK(next))
+}
+
+// isFullWidthOpenPunctRune 判断码点是否为东亚全角开标点
+// 入参: r 字符码点
+// 返回: bool 是否为全角开标点
+func isFullWidthOpenPunctRune(r rune) bool {
+	switch r {
+	case '（', '《', '【', '「', '『', '“', '‘', '〔', '〈', '｛', '［', '〖', '〘', '〚', '〝':
+		return true
+	}
+	return false
+}
+
+// isFullWidthCloseOrStopPunctRune 判断码点是否为东亚全角闭标点或句读标点
+// 入参: r 字符码点
+// 返回: bool 是否为全角闭标点或句读标点
+func isFullWidthCloseOrStopPunctRune(r rune) bool {
+	switch r {
+	case '，', '。', '、', '；', '：', '！', '？', '）', '》', '】', '」', '』', '”', '’', '〕', '〉', '｝', '］', '．', '〗', '〙', '〛', '〞':
+		return true
+	}
+	return false
+}
+
+// isEastAsianPunctPairCompressible 判断连续两个全角标点是否触发半格挤压
+// 入参: prev 前一标点, next 后一标点
+// 返回: bool 是否应挤压半格
+func isEastAsianPunctPairCompressible(prev, next rune) bool {
+	prevClose := isFullWidthCloseOrStopPunctRune(prev)
+	prevOpen := isFullWidthOpenPunctRune(prev)
+	nextClose := isFullWidthCloseOrStopPunctRune(next)
+	nextOpen := isFullWidthOpenPunctRune(next)
+	return (prevClose && (nextClose || nextOpen)) || (prevOpen && nextOpen)
+}
+
+// eastAsianCharSize 返回指定位置字符的有效字号，缺失时回落邻近或默认字号
+// 入参: sizes 字符字号数组, idx 字符索引
+// 返回: float64 有效字号（单位mm）
+func eastAsianCharSize(sizes []float64, idx int) float64 {
+	if idx >= 0 && idx < len(sizes) && sizes[idx] > 0 {
+		return sizes[idx]
+	}
+	for _, s := range sizes {
+		if s > 0 {
+			return s
+		}
+	}
+	return 0
+}
+
+// applyEastAsianTextSpacing 向字符步进施加中西文自动微距与连续全角标点对挤压
+// 入参: runes 字符序列, sizes 字符字号, advances 待更新步进, autoSpace 是否启用自动微距, compressPunct 是否启用标点挤压
+func applyEastAsianTextSpacing(runes []rune, sizes, advances []float64, autoSpace, compressPunct bool) {
+	if (!autoSpace && !compressPunct) || len(runes) < 2 || len(advances) < len(runes) {
+		return
+	}
+	for i := 0; i+1 < len(runes); i++ {
+		if autoSpace && isEastAsianAutoSpacePair(runes[i], runes[i+1]) {
+			sz := max(eastAsianCharSize(sizes, i), eastAsianCharSize(sizes, i+1))
+			if sz > 0 {
+				advances[i] += sz * 0.25
+			}
+			continue
+		}
+		if compressPunct && isEastAsianPunctPairCompressible(runes[i], runes[i+1]) {
+			sz := eastAsianCharSize(sizes, i)
+			if nextSz := eastAsianCharSize(sizes, i+1); nextSz > 0 && (sz <= 0 || nextSz < sz) {
+				sz = nextSz
+			}
+			if sz > 0 {
+				advances[i] = max(sz*0.35, advances[i]-sz*0.50)
+			}
+		}
+	}
+}
+
+// eastAsianLinePunctCompressCap 计算单行内全角开闭与句读标点可用于吸收轻微超宽的最大压缩总量
+// 入参: runes 行字符, sizes 字符字号, advances 当前步进
+// 返回: float64 可压缩总宽度（单位mm）
+func eastAsianLinePunctCompressCap(runes []rune, sizes, advances []float64) float64 {
+	total := 0.0
+	for k, r := range runes {
+		sz := eastAsianCharSize(sizes, k)
+		if sz <= 0 {
+			continue
+		}
+		if isFullWidthCloseOrStopPunctRune(r) {
+			if k+1 < len(runes) && isEastAsianPunctPairCompressible(r, runes[k+1]) {
+				continue
+			}
+			if capW := min(sz*0.28, max(0, advances[k]-sz*0.55)); capW > 1e-4 {
+				total += capW
+			}
+		} else if isFullWidthOpenPunctRune(r) && k > 0 {
+			if isEastAsianPunctPairCompressible(runes[k-1], r) {
+				continue
+			}
+			if capW := min(sz*0.28, max(0, advances[k-1]-sz*0.35)); capW > 1e-4 {
+				total += capW
+			}
+		}
+	}
+	return total
+}
+
+// compressEastAsianLinePunct 按比例压缩行内全角标点白边以吸收行末轻微超宽
+// 入参: runes 行字符, sizes 字符字号, advances 待扣减步进, overflow 超宽量（单位mm）
+// 返回: bool 是否完全吸收超宽量
+func compressEastAsianLinePunct(runes []rune, sizes, advances []float64, overflow float64) bool {
+	if overflow <= 0 || len(runes) == 0 || len(advances) < len(runes) {
+		return overflow <= 0
+	}
+	total := eastAsianLinePunctCompressCap(runes, sizes, advances)
+	if total < overflow {
+		return false
+	}
+	ratio := overflow / total
+	for k, r := range runes {
+		sz := eastAsianCharSize(sizes, k)
+		if sz <= 0 {
+			continue
+		}
+		if isFullWidthCloseOrStopPunctRune(r) {
+			if k+1 < len(runes) && isEastAsianPunctPairCompressible(r, runes[k+1]) {
+				continue
+			}
+			if capW := min(sz*0.28, max(0, advances[k]-sz*0.55)); capW > 1e-4 {
+				advances[k] -= capW * ratio
+			}
+		} else if isFullWidthOpenPunctRune(r) && k > 0 {
+			if isEastAsianPunctPairCompressible(runes[k-1], r) {
+				continue
+			}
+			if capW := min(sz*0.28, max(0, advances[k-1]-sz*0.35)); capW > 1e-4 {
+				advances[k-1] -= capW * ratio
+			}
+		}
+	}
+	return true
+}
+
 // breakTextLines 优先使用Unicode断行机会，过长词仅在字素边界折行，不丢弃空白
 // 入参: runes 段落字符, advances 含字距的字符步进, width 本地排版宽度, wrap 是否自动折行, spacing 附加字距, indent 首行缩进
 // 返回: [][2]int 各行的字符起止索引，左闭右开
 func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, spacing, indent float64) [][2]int {
+	return breakTextLinesWithOptions(runes, nil, advances, width, wrap, spacing, indent, false, false)
+}
+
+// breakTextLinesWithOptions 在支持中西文自动微距与东亚标点挤压条件下执行Unicode断行
+// 入参: runes 段落字符, sizes 字符字号, advances 含字距的字符步进, width 本地排版宽度, wrap 是否自动折行, spacing 附加字距, indent 首行缩进, autoSpace 是否启用自动微距, compressPunct 是否启用标点挤压
+// 返回: [][2]int 各行的字符起止索引，左闭右开
+func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width float64, wrap bool, spacing, indent float64, autoSpace, compressPunct bool) [][2]int {
 	if !wrap || len(runes) == 0 {
 		return [][2]int{{0, len(runes)}}
+	}
+	work := advances
+	if autoSpace || compressPunct {
+		work = slices.Clone(advances)
+		applyEastAsianTextSpacing(runes, sizes, work, autoSpace, compressPunct)
 	}
 	var seg segmenter.Segmenter
 	seg.Init(runes)
@@ -277,7 +458,7 @@ func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, 
 		ends = append(ends, cluster.Offset+len(cluster.Text))
 	}
 	sums := make([]float64, len(runes)+1)
-	for i, advance := range advances {
+	for i, advance := range work {
 		sums[i+1] = sums[i] + advance
 	}
 	var lines [][2]int
@@ -298,6 +479,14 @@ func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, 
 				length -= spacing
 			}
 			if length > available && end > start {
+				if compressPunct && eastAsianLinePunctCompressCap(runes[start:visible], sizes[start:visible], work[start:visible]) >= length-available {
+					end = candidate
+					next++
+					if breaks[end] {
+						legal = end
+					}
+					continue
+				}
 				break
 			}
 			end = candidate
@@ -325,6 +514,13 @@ func breakTextLines(runes []rune, advances []float64, width float64, wrap bool, 
 // 入参: runes 行内字符, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点
 // 返回: float64 行首X坐标, string 字符间的DeltaX序列
 func alignTextLine(runes []rune, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool) (float64, string) {
+	return alignTextLineWithOptions(runes, nil, advances, width, alignment, justify, spacing, clusters, false)
+}
+
+// alignTextLineWithOptions 在支持中西文自动间距优先伸展条件下将行对齐转换为标准X和DeltaX
+// 入参: runes 行内字符, sizes 字符字号, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点, autoSpace 是否启用自动微距优先伸展
+// 返回: float64 行首X坐标, string 字符间的DeltaX序列
+func alignTextLineWithOptions(runes []rune, sizes, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool, autoSpace bool) (float64, string) {
 	end := len(runes)
 	for end > 0 && runes[end-1] == ' ' {
 		end--
@@ -365,13 +561,59 @@ func alignTextLine(runes []rune, advances []float64, width float64, alignment st
 			}
 		}
 	}
+	extras := make([]float64, max(0, len(runes)-1))
+	if extra > 0 && len(gaps) > 0 {
+		rem := extra
+		if alignment == "justify" && autoSpace {
+			var autoIdxs []int
+			autoCap := 0.0
+			for idx := range gaps {
+				if idx+1 < end && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+					sz := max(eastAsianCharSize(sizes, idx), eastAsianCharSize(sizes, idx+1))
+					if sz > 0 {
+						autoIdxs = append(autoIdxs, idx)
+						autoCap += sz * 0.25
+					}
+				}
+			}
+			if len(autoIdxs) > 0 && autoCap > 0 {
+				take := min(rem, autoCap)
+				for _, idx := range autoIdxs {
+					sz := max(eastAsianCharSize(sizes, idx), eastAsianCharSize(sizes, idx+1))
+					extras[idx] += take * ((sz * 0.25) / autoCap)
+				}
+				rem -= take
+			}
+		}
+		if rem > 1e-6 {
+			otherCount := 0
+			if alignment == "justify" && autoSpace {
+				for idx := range gaps {
+					if idx+1 < end && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+						continue
+					}
+					otherCount++
+				}
+			}
+			if otherCount > 0 {
+				each := rem / float64(otherCount)
+				for idx := range gaps {
+					if idx+1 < end && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+						continue
+					}
+					extras[idx] += each
+				}
+			} else {
+				each := rem / float64(len(gaps))
+				for idx := range gaps {
+					extras[idx] += each
+				}
+			}
+		}
+	}
 	deltas := make([]string, max(0, len(runes)-1))
 	for i := range deltas {
-		advance := advances[i]
-		if gaps[i] {
-			advance += extra / float64(len(gaps))
-		}
-		deltas[i] = ofdNumber(advance)
+		deltas[i] = ofdNumber(advances[i] + extras[i])
 	}
 	return x, strings.Join(deltas, " ")
 }

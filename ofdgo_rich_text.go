@@ -972,7 +972,14 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 		if err != nil {
 			return richLayout{}, err
 		}
-		lines := breakTextLines(paragraph, advances, available, local.Wrap, local.LetterSpacing, local.FirstLineIndent)
+		var paraSizes []float64
+		if local.AutoSpace || local.CompressPunct {
+			paraSizes = make([]float64, len(paragraph))
+			for pi := range paragraph {
+				paraSizes[pi] = value.Runs[owners[start+pi]].Format.Size
+			}
+		}
+		lines := breakTextLinesWithOptions(paragraph, paraSizes, advances, available, local.Wrap, local.LetterSpacing, local.FirstLineIndent, local.AutoSpace, local.CompressPunct)
 		for lineIndex := 0; lineIndex < len(lines); lineIndex++ {
 			line := lines[lineIndex]
 			indent := 0.0
@@ -981,16 +988,27 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			}
 			var spans []richSpan
 			var steps []float64
+			var lineSizes []float64
 			for {
-				spans, steps, err = richShapeLine(paragraph[line[0]:line[1]], owners[start+line[0]:start+line[1]], value, metrics, local, face)
+				lineRunes := paragraph[line[0]:line[1]]
+				spans, steps, err = richShapeLine(lineRunes, owners[start+line[0]:start+line[1]], value, metrics, local, face)
 				if err != nil {
 					return richLayout{}, err
 				}
-				if !local.Wrap || shapedLineWidth(paragraph[line[0]:line[1]], steps, local.LetterSpacing) <= available-indent {
+				if local.AutoSpace || local.CompressPunct {
+					lineSizes = paraSizes[line[0]:line[1]]
+					applyEastAsianTextSpacing(lineRunes, lineSizes, steps, local.AutoSpace, local.CompressPunct)
+					if local.Wrap && local.CompressPunct {
+						if lw := shapedLineWidth(lineRunes, steps, local.LetterSpacing); lw > available-indent {
+							compressEastAsianLinePunct(lineRunes, lineSizes, steps, lw-(available-indent))
+						}
+					}
+				}
+				if !local.Wrap || shapedLineWidth(lineRunes, steps, local.LetterSpacing) <= available-indent+1e-6 {
 					break
 				}
 				previous := 0
-				for at := range richTextBoundaries(string(paragraph[line[0]:line[1]])) {
+				for at := range richTextBoundaries(string(lineRunes)) {
 					if at < line[1]-line[0] {
 						previous = max(previous, at)
 					}
@@ -1031,7 +1049,7 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 					}
 				}
 			}
-			x, delta := alignTextLine(chars[from:to], steps, available-indent, local.Align, lineIndex+1 < len(lines), local.LetterSpacing, clusters)
+			x, delta := alignTextLineWithOptions(chars[from:to], lineSizes, steps, available-indent, local.Align, lineIndex+1 < len(lines), local.LetterSpacing, clusters, local.AutoSpace)
 			copy(steps, parseFloats(delta))
 			if local.Shaping.Direction == "rtl" {
 				for j := to - from - 1; j >= 0 && chars[from+j] == ' '; j-- {

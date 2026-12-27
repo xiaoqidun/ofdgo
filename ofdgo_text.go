@@ -615,13 +615,33 @@ func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontM
 				return fmt.Errorf("text advance exceeds finite range")
 			}
 		}
-		lines := breakTextLines(runes, advances, width, options.Wrap, options.LetterSpacing, options.FirstLineIndent)
+		var paraSizes []float64
+		if options.AutoSpace || options.CompressPunct {
+			paraSizes = make([]float64, len(runes))
+			for ri := range paraSizes {
+				paraSizes[ri] = obj.Size
+			}
+		}
+		lines := breakTextLinesWithOptions(runes, paraSizes, advances, width, options.Wrap, options.LetterSpacing, options.FirstLineIndent, options.AutoSpace, options.CompressPunct)
 		for i, line := range lines {
 			indent := 0.0
 			if i == 0 {
 				indent = options.FirstLineIndent
 			}
-			x, deltas := alignTextLine(runes[line[0]:line[1]], advances[line[0]:line[1]], width-indent, options.Align, i+1 < len(lines), options.LetterSpacing, nil)
+			lineRunes := runes[line[0]:line[1]]
+			lineAdvances := advances[line[0]:line[1]]
+			var lineSizes []float64
+			if options.AutoSpace || options.CompressPunct {
+				lineSizes = paraSizes[line[0]:line[1]]
+				lineAdvances = slices.Clone(lineAdvances)
+				applyEastAsianTextSpacing(lineRunes, lineSizes, lineAdvances, options.AutoSpace, options.CompressPunct)
+				if options.Wrap && options.CompressPunct {
+					if lw := shapedLineWidth(lineRunes, lineAdvances, options.LetterSpacing); lw > width-indent {
+						compressEastAsianLinePunct(lineRunes, lineSizes, lineAdvances, lw-(width-indent))
+					}
+				}
+			}
+			x, deltas := alignTextLineWithOptions(lineRunes, lineSizes, lineAdvances, width-indent, options.Align, i+1 < len(lines), options.LetterSpacing, nil, options.AutoSpace)
 			x += options.LeftIndent + indent
 			y := float64(ascender)*unit + float64(len(codes))*lineHeight
 			if !finite(x) || !finite(y) {
@@ -667,7 +687,14 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 		if err != nil {
 			return err
 		}
-		lines := breakTextLines(runes, advances, width, options.Wrap, options.LetterSpacing, options.FirstLineIndent)
+		var paraSizes []float64
+		if options.AutoSpace || options.CompressPunct {
+			paraSizes = make([]float64, len(runes))
+			for ri := range paraSizes {
+				paraSizes[ri] = obj.Size
+			}
+		}
+		lines := breakTextLinesWithOptions(runes, paraSizes, advances, width, options.Wrap, options.LetterSpacing, options.FirstLineIndent, options.AutoSpace, options.CompressPunct)
 		for i := 0; i < len(lines); i++ {
 			line := lines[i]
 			indent := 0.0
@@ -682,7 +709,23 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 					return err
 				}
 			}
-			for options.Wrap && shapedLineWidth(runes[line[0]:line[1]], lineAdvances, options.LetterSpacing) > available {
+			var lineSizes []float64
+			applyLineEA := func() {
+				if !options.AutoSpace && !options.CompressPunct {
+					return
+				}
+				lineRunes := runes[line[0]:line[1]]
+				lineSizes = paraSizes[line[0]:line[1]]
+				lineAdvances = slices.Clone(lineAdvances)
+				applyEastAsianTextSpacing(lineRunes, lineSizes, lineAdvances, options.AutoSpace, options.CompressPunct)
+				if options.Wrap && options.CompressPunct {
+					if lw := shapedLineWidth(lineRunes, lineAdvances, options.LetterSpacing); lw > available {
+						compressEastAsianLinePunct(lineRunes, lineSizes, lineAdvances, lw-available)
+					}
+				}
+			}
+			applyLineEA()
+			for options.Wrap && shapedLineWidth(runes[line[0]:line[1]], lineAdvances, options.LetterSpacing) > available+1e-6 {
 				var seg segmenter.Segmenter
 				seg.Init(runes[line[0]:line[1]])
 				previous := 0
@@ -704,6 +747,7 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 				if err != nil {
 					return err
 				}
+				applyLineEA()
 			}
 			chars := runes[line[0]:line[1]]
 			var clusters map[int]bool
@@ -713,7 +757,7 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 					clusters[glyph.Cluster] = true
 				}
 			}
-			x, delta := alignTextLine(chars, lineAdvances, available, options.Align, i+1 < len(lines), options.LetterSpacing, clusters)
+			x, delta := alignTextLineWithOptions(chars, lineSizes, lineAdvances, available, options.Align, i+1 < len(lines), options.LetterSpacing, clusters, options.AutoSpace)
 			if options.Shaping.Direction == "rtl" {
 				for j := len(chars) - 1; j >= 0 && chars[j] == ' '; j-- {
 					x -= lineAdvances[j]
