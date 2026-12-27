@@ -55,6 +55,7 @@ type MissingGlyphError struct {
 // Shaping提供可比较的塑形选项，非零值也会启用塑形，并随排版元数据保存
 // Wrap按CTM变换前的边界宽度折行，Align为left、center、right、justify或distributed
 // LineHeight为毫米单位的基线间距，0使用字体度量；LetterSpacing为字素间的附加毫米间距，可为负
+// WordSpacing为ASCII空格字符的附加毫米间距，可为负，用于保留全半角平衡宽空格等版面语义
 // LeftIndent和RightIndent为左右缩进，FirstLineIndent为每段首行相对左缩进的偏移，单位为毫米
 // AutoBidi自动识别双向文字并启用塑形，零值保持显式换行和左对齐
 // AutoSpace启用中日韩文字与拉丁字母数字间的自动微距，CompressPunct启用东亚全角标点挤压
@@ -68,6 +69,7 @@ type TextLayout struct {
 	Align           string
 	LineHeight      float64
 	LetterSpacing   float64
+	WordSpacing     float64
 	LeftIndent      float64
 	RightIndent     float64
 	FirstLineIndent float64
@@ -479,7 +481,11 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 				length -= spacing
 			}
 			if length > available && end > start {
-				if compressPunct && eastAsianLinePunctCompressCap(runes[start:visible], sizes[start:visible], work[start:visible]) >= length-available {
+				var subSizes []float64
+				if len(sizes) >= visible {
+					subSizes = sizes[start:visible]
+				}
+				if compressPunct && eastAsianLinePunctCompressCap(runes[start:visible], subSizes, work[start:visible]) >= length-available {
 					end = candidate
 					next++
 					if breaks[end] {
@@ -565,22 +571,22 @@ func alignTextLineWithOptions(runes []rune, sizes, advances []float64, width flo
 	if extra > 0 && len(gaps) > 0 {
 		rem := extra
 		if alignment == "justify" && autoSpace {
-			var autoIdxs []int
 			autoCap := 0.0
-			for idx := range gaps {
-				if idx+1 < end && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
-					sz := max(eastAsianCharSize(sizes, idx), eastAsianCharSize(sizes, idx+1))
-					if sz > 0 {
-						autoIdxs = append(autoIdxs, idx)
+			for idx := 0; idx+1 < end; idx++ {
+				if gaps[idx] && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+					if sz := max(eastAsianCharSize(sizes, idx), eastAsianCharSize(sizes, idx+1)); sz > 0 {
 						autoCap += sz * 0.25
 					}
 				}
 			}
-			if len(autoIdxs) > 0 && autoCap > 0 {
+			if autoCap > 0 {
 				take := min(rem, autoCap)
-				for _, idx := range autoIdxs {
-					sz := max(eastAsianCharSize(sizes, idx), eastAsianCharSize(sizes, idx+1))
-					extras[idx] += take * ((sz * 0.25) / autoCap)
+				for idx := 0; idx+1 < end; idx++ {
+					if gaps[idx] && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+						if sz := max(eastAsianCharSize(sizes, idx), eastAsianCharSize(sizes, idx+1)); sz > 0 {
+							extras[idx] += take * ((sz * 0.25) / autoCap)
+						}
+					}
 				}
 				rem -= take
 			}
@@ -588,25 +594,25 @@ func alignTextLineWithOptions(runes []rune, sizes, advances []float64, width flo
 		if rem > 1e-6 {
 			otherCount := 0
 			if alignment == "justify" && autoSpace {
-				for idx := range gaps {
-					if idx+1 < end && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
-						continue
+				for idx := 0; idx+1 < end; idx++ {
+					if gaps[idx] && !isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+						otherCount++
 					}
-					otherCount++
 				}
 			}
 			if otherCount > 0 {
 				each := rem / float64(otherCount)
-				for idx := range gaps {
-					if idx+1 < end && isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
-						continue
+				for idx := 0; idx+1 < end; idx++ {
+					if gaps[idx] && !isEastAsianAutoSpacePair(runes[idx], runes[idx+1]) {
+						extras[idx] += each
 					}
-					extras[idx] += each
 				}
 			} else {
 				each := rem / float64(len(gaps))
-				for idx := range gaps {
-					extras[idx] += each
+				for idx := 0; idx+1 < end; idx++ {
+					if gaps[idx] {
+						extras[idx] += each
+					}
 				}
 			}
 		}
@@ -616,6 +622,20 @@ func alignTextLineWithOptions(runes []rune, sizes, advances []float64, width flo
 		deltas[i] = ofdNumber(advances[i] + extras[i])
 	}
 	return x, strings.Join(deltas, " ")
+}
+
+// applyWordSpacingAdvances 将空格附加毫米间距叠加到每个ASCII空格步进上
+// 入参: runes 字符序列, advances 待更新步进, wordSpacing 空格附加间距（单位mm）
+func applyWordSpacingAdvances(runes []rune, advances []float64, wordSpacing float64) {
+	if wordSpacing == 0 {
+		return
+	}
+	limit := min(len(runes), len(advances))
+	for i := 0; i < limit; i++ {
+		if runes[i] == ' ' {
+			advances[i] = max(0, advances[i]+wordSpacing)
+		}
+	}
 }
 
 // spaceTextAdvances 将字距加入各字素末尾，不拆散组合字符

@@ -140,7 +140,7 @@ type richContextShaper struct {
 // 入参: v 段落选项
 // 返回: error 无效选项
 func validateRichLayout(v TextLayout) error {
-	if !finite(v.LineHeight) || v.LineHeight < 0 || !finite(v.LetterSpacing) || !finite(v.LeftIndent) || !finite(v.RightIndent) || !finite(v.FirstLineIndent) {
+	if !finite(v.LineHeight) || v.LineHeight < 0 || !finite(v.LetterSpacing) || !finite(v.WordSpacing) || !finite(v.LeftIndent) || !finite(v.RightIndent) || !finite(v.FirstLineIndent) {
 		return fmt.Errorf("invalid rich text layout dimensions")
 	}
 	switch v.Align {
@@ -282,6 +282,7 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 		}
 	}
 	spaceTextAdvances(chars, advances, options.LetterSpacing)
+	applyWordSpacingAdvances(chars, advances, options.WordSpacing)
 	var sum float64
 	for _, advance := range advances {
 		sum += advance

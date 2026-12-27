@@ -610,6 +610,7 @@ func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontM
 			continue
 		}
 		spaceTextAdvances(runes, advances, options.LetterSpacing)
+		applyWordSpacingAdvances(runes, advances, options.WordSpacing)
 		for _, advance := range advances {
 			if !finite(advance) {
 				return fmt.Errorf("text advance exceeds finite range")
@@ -687,6 +688,7 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 		if err != nil {
 			return err
 		}
+		applyWordSpacingAdvances(runes, advances, options.WordSpacing)
 		var paraSizes []float64
 		if options.AutoSpace || options.CompressPunct {
 			paraSizes = make([]float64, len(runes))
@@ -708,6 +710,7 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 				if err != nil {
 					return err
 				}
+				applyWordSpacingAdvances(runes[line[0]:line[1]], lineAdvances, options.WordSpacing)
 			}
 			var lineSizes []float64
 			applyLineEA := func() {
@@ -747,6 +750,7 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 				if err != nil {
 					return err
 				}
+				applyWordSpacingAdvances(runes[line[0]:line[1]], lineAdvances, options.WordSpacing)
 				applyLineEA()
 			}
 			chars := runes[line[0]:line[1]]

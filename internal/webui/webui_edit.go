@@ -7242,7 +7242,7 @@ func (e *businessEngine) browserRichText(value ofdgo.RichText) map[string]any {
 			"Script": layout.Shaping.Script, "Language": layout.Shaping.Language, "Features": layout.Shaping.Features,
 		},
 		"wrap": layout.Wrap, "align": layout.Align, "lineHeight": layout.LineHeight,
-		"letterSpacing": layout.LetterSpacing, "leftIndent": layout.LeftIndent,
+		"letterSpacing": layout.LetterSpacing, "wordSpacing": layout.WordSpacing, "leftIndent": layout.LeftIndent,
 		"rightIndent": layout.RightIndent, "firstLineIndent": layout.FirstLineIndent,
 	}}
 }
@@ -7584,6 +7584,11 @@ func (e *businessEngine) layoutEditorText(page int, path ofdgo.ObjectPath, args 
 		offset, width = args[0].Float(), args[1].Float()
 	}
 	layout := ofdgo.TextLayout{AutoBidi: true, Wrap: args[2].Bool(), Align: args[3].String(), LineHeight: args[4].Float(), LetterSpacing: args[5].Float(), LeftIndent: args[6].Float(), RightIndent: args[7].Float(), FirstLineIndent: args[8].Float()}
+	if prev, _, _, err := e.currentEditor.PrepareRichText(page, path, false); err == nil {
+		layout.WordSpacing = prev.Layout.WordSpacing
+		layout.AutoSpace = prev.Layout.AutoSpace
+		layout.CompressPunct = prev.Layout.CompressPunct
+	}
 	return e.currentEditor.LayoutTextFrame(page, path, layout, offset, width)
 }
 

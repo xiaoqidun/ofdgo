@@ -58,6 +58,7 @@ function sameRichLayout(a, b) {
 		&& (a.align || "left") === (b.align || "left")
 		&& (a.lineHeight || 0) === (b.lineHeight || 0)
 		&& (a.letterSpacing || 0) === (b.letterSpacing || 0)
+		&& (a.wordSpacing || 0) === (b.wordSpacing || 0)
 		&& (a.leftIndent || 0) === (b.leftIndent || 0)
 		&& (a.rightIndent || 0) === (b.rightIndent || 0)
 		&& (a.firstLineIndent || 0) === (b.firstLineIndent || 0)
@@ -462,7 +463,7 @@ export class RichTextSession {
 			this.model.runs = runs;
 			return false;
 		}
-		let nextKey = `${align}|${paraLayout.lineHeight || 0}|${paraLayout.letterSpacing || 0}|${paraLayout.leftIndent || 0}|${paraLayout.rightIndent || 0}|${paraLayout.firstLineIndent || 0}|${paraLayout.wrap ? 1 : 0}|${paraLayout.autoSpace ? 1 : 0}|${paraLayout.compressPunct ? 1 : 0}`;
+		let nextKey = `${align}|${paraLayout.lineHeight || 0}|${paraLayout.letterSpacing || 0}|${paraLayout.wordSpacing || 0}|${paraLayout.leftIndent || 0}|${paraLayout.rightIndent || 0}|${paraLayout.firstLineIndent || 0}|${paraLayout.wrap ? 1 : 0}|${paraLayout.autoSpace ? 1 : 0}|${paraLayout.compressPunct ? 1 : 0}`;
 		let leadPart = parts[0] || null;
 		for (let i = 0; i < parts.length; i++) {
 			const part = parts[i], f = part.format;
@@ -571,7 +572,8 @@ export class RichTextSession {
 			fontSize: this.model.runs.length ? "0px" : `${this.typing.size * PX_PER_MM}px`,
 			caretColor: this.typing.color || "#000000",
 			lineHeight: layout.lineHeight ? `${layout.lineHeight * PX_PER_MM}px` : "normal",
-			textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`, letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px` });
+			textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`, letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`,
+			wordSpacing: `${(layout.wordSpacing || 0) * PX_PER_MM}px` });
 		for (const run of this.model.runs) {
 			const pieces = run.text.split("\n");
 			for (let i = 0; i < pieces.length; i++) {
@@ -595,7 +597,7 @@ export class RichTextSession {
 			const customAlign = !SUPPORTS_INTER_CHARACTER ? (align === "distributed" ? "distributed" : align === "justify" && layout.wrap ? "justify" : "") : "";
 			const customMode = customAlign || ((autoSpace || compressPunct) ? (align === "distributed" ? "distributed" : align === "justify" && layout.wrap ? "justify" : align) : "");
 			const distribute = Boolean(customMode);
-			let baseKey = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}|${autoSpace ? 1 : 0}|${compressPunct ? 1 : 0}`;
+			let baseKey = `${align}|${layout.lineHeight || 0}|${layout.letterSpacing || 0}|${layout.wordSpacing || 0}|${layout.leftIndent || 0}|${layout.rightIndent || 0}|${layout.firstLineIndent || 0}|${layout.wrap ? 1 : 0}|${autoSpace ? 1 : 0}|${compressPunct ? 1 : 0}`;
 			let leadPart = parts[0] || null;
 			for (const part of parts) {
 				const f = part.format;
@@ -622,7 +624,8 @@ export class RichTextSession {
 				}
 				Object.assign(paragraph.style, { minWidth: layout.wrap ? "" : "max-content", textAlign: distribute ? (customMode === "center" || customMode === "right" ? customMode : "left") : align === "distributed" ? "justify" : align,
 					marginLeft: `${(layout.leftIndent || 0) * PX_PER_MM}px`, marginRight: `${(layout.rightIndent || 0) * PX_PER_MM}px`,
-					letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
+					letterSpacing: `${(layout.letterSpacing || 0) * PX_PER_MM}px`, wordSpacing: `${(layout.wordSpacing || 0) * PX_PER_MM}px`,
+					textIndent: `${(layout.firstLineIndent || 0) * PX_PER_MM}px`,
 					textAlignLast: !distribute && align === "distributed" ? "justify" : "auto", textJustify: align === "distributed" || align === "justify" ? "inter-character" : "auto" });
 			}
 			const leadSize = leadPart?.format?.size || this.typing.size || 0;
@@ -5390,7 +5393,7 @@ export function richTextModel(item) {
 		bold: Boolean(item.bold), italic: Boolean(item.italic), underline: Boolean(item.underline), strikeout: Boolean(item.strikeout),
 		shadow: Boolean(item.shadow), background: item.background || "" } }],
 		layout: { wrap: Boolean(item.wrap), align: item.align || "left", lineHeight: item.paragraphHeight || 0,
-			letterSpacing: item.letterSpacing || 0, leftIndent: item.leftIndent || 0, rightIndent: item.rightIndent || 0,
+			letterSpacing: item.letterSpacing || 0, wordSpacing: item.wordSpacing || 0, leftIndent: item.leftIndent || 0, rightIndent: item.rightIndent || 0,
 			firstLineIndent: item.firstLineIndent || 0, autoBidi: true, autoSpace: Boolean(item.autoSpace), compressPunct: Boolean(item.compressPunct) } };
 }
 
@@ -5699,27 +5702,27 @@ function isEastAsianPunctPairChar(prev, next) {
 	return (pClose && (nClose || nOpen)) || (pOpen && nOpen);
 }
 
-function eastAsianLineCompressCap(parts, steps, start, end) {
+function eastAsianLineCompressCap(parts, steps, start, end, stepBase = 0) {
 	let total = 0;
 	for (let k = start; k < end; k++) {
 		const ch = parts[k].text, sz = parts[k].size;
 		if (!(sz > 0)) continue;
 		if (isFullWidthCloseOrStopPunctChar(ch)) {
 			if (k + 1 < end && isEastAsianPunctPairChar(ch, parts[k + 1].text)) continue;
-			const cap = Math.min(sz * 0.28, Math.max(0, steps[k] - sz * 0.55));
+			const cap = Math.min(sz * 0.28, Math.max(0, steps[k - stepBase] - sz * 0.55));
 			if (cap > 0.01) total += cap;
 		} else if (isFullWidthOpenPunctChar(ch) && k > start) {
 			if (isEastAsianPunctPairChar(parts[k - 1].text, ch)) continue;
-			const cap = Math.min(sz * 0.28, Math.max(0, steps[k - 1] - sz * 0.35));
+			const cap = Math.min(sz * 0.28, Math.max(0, steps[k - 1 - stepBase] - sz * 0.35));
 			if (cap > 0.01) total += cap;
 		}
 	}
 	return total;
 }
 
-function compressEastAsianMeasuredLine(parts, steps, start, end, overflow) {
+function compressEastAsianMeasuredLine(parts, steps, start, end, overflow, stepBase = 0) {
 	if (!(overflow > 0)) return true;
-	const total = eastAsianLineCompressCap(parts, steps, start, end);
+	const total = eastAsianLineCompressCap(parts, steps, start, end, stepBase);
 	if (total < overflow) return false;
 	const ratio = overflow / total;
 	for (let k = start; k < end; k++) {
@@ -5727,24 +5730,25 @@ function compressEastAsianMeasuredLine(parts, steps, start, end, overflow) {
 		if (!(sz > 0)) continue;
 		if (isFullWidthCloseOrStopPunctChar(ch)) {
 			if (k + 1 < end && isEastAsianPunctPairChar(ch, parts[k + 1].text)) continue;
-			const cap = Math.min(sz * 0.28, Math.max(0, steps[k] - sz * 0.55));
-			if (cap > 0.01) steps[k] -= cap * ratio;
+			const cap = Math.min(sz * 0.28, Math.max(0, steps[k - stepBase] - sz * 0.55));
+			if (cap > 0.01) steps[k - stepBase] -= cap * ratio;
 		} else if (isFullWidthOpenPunctChar(ch) && k > start) {
 			if (isEastAsianPunctPairChar(parts[k - 1].text, ch)) continue;
-			const cap = Math.min(sz * 0.28, Math.max(0, steps[k - 1] - sz * 0.35));
-			if (cap > 0.01) steps[k - 1] -= cap * ratio;
+			const cap = Math.min(sz * 0.28, Math.max(0, steps[k - 1 - stepBase] - sz * 0.35));
+			if (cap > 0.01) steps[k - 1 - stepBase] -= cap * ratio;
 		}
 	}
 	return true;
 }
 
-function measureEastAsianParagraph(copy, range, spacing, mode, wrap, autoSpace, compressPunct, firstIndent) {
+function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap, autoSpace, compressPunct, firstIndent) {
 	const copyRect = copy.getBoundingClientRect();
 	if (!(copyRect.width > 0)) return undefined;
 	const style = getComputedStyle(copy);
 	if (style.direction === "rtl") return null;
 	copy.style.whiteSpace = "pre";
 	copy.style.letterSpacing = "0px";
+	copy.style.wordSpacing = "0px";
 	copy.style.textIndent = "0px";
 	const parts = [];
 	for (const span of copy.children) {
@@ -5761,7 +5765,7 @@ function measureEastAsianParagraph(copy, range, spacing, mode, wrap, autoSpace, 
 	}
 	if (!parts.length) return null;
 	const n = parts.length;
-	const work = parts.map(p => p.adv + spacing);
+	const work = parts.map(p => Math.max(0, p.adv + (p.text === " " ? wordSpacing : 0)) + spacing);
 	for (let i = 0; i + 1 < n; i++) {
 		const cur = parts[i].text, next = parts[i + 1].text;
 		if (autoSpace && isEastAsianAutoSpacePairChar(cur, next)) {
@@ -5815,22 +5819,22 @@ function measureEastAsianParagraph(copy, range, spacing, mode, wrap, autoSpace, 
 		const available = lineIdx === 0 ? Math.max(1, copyRect.width - firstIndent) : copyRect.width;
 		let visible = end;
 		while (visible > start && parts[visible - 1].text === " ") visible--;
-		const steps = work.slice();
+		const steps = work.slice(start, end);
 		if (wrap && compressPunct && visible > start) {
 			let len = 0;
-			for (let k = start; k < visible; k++) len += steps[k];
+			for (let k = start; k < visible; k++) len += steps[k - start];
 			len -= spacing;
-			if (len > available) compressEastAsianMeasuredLine(parts, steps, start, visible, len - available);
+			if (len > available) compressEastAsianMeasuredLine(parts, steps, start, visible, len - available, start);
 		}
 		let lineLen = 0;
-		for (let k = start; k < visible; k++) lineLen += steps[k];
+		for (let k = start; k < visible; k++) lineLen += steps[k - start];
 		if (visible > start) lineLen -= spacing;
 		const remain = visible - start > 1 ? Math.max(0, available - lineLen - 0.1) : 0;
 		if (remain > 0.1 && (mode === "distributed" || (mode === "justify" && lineIdx < lineRanges.length - 1))) {
 			const count = visible - start;
 			if (mode === "distributed") {
 				const extra = remain / (count - 1);
-				for (let k = start; k < visible - 1; k++) steps[k] += extra;
+				for (let k = start; k < visible - 1; k++) steps[k - start] += extra;
 			} else {
 				const preferred = new Set(), fallback = new Set();
 				for (let k = start; k < visible - 1; k++) {
@@ -5855,7 +5859,7 @@ function measureEastAsianParagraph(copy, range, spacing, mode, wrap, autoSpace, 
 					}
 					if (autoIdxs.length && autoCap > 0) {
 						const take = Math.min(rem, autoCap);
-						for (const item of autoIdxs) steps[item.k] += take * (item.cap / autoCap);
+						for (const item of autoIdxs) steps[item.k - start] += take * (item.cap / autoCap);
 						rem -= take;
 					}
 				}
@@ -5863,13 +5867,13 @@ function measureEastAsianParagraph(copy, range, spacing, mode, wrap, autoSpace, 
 					const others = autoSpace ? [...gapSet].filter(k => !isEastAsianAutoSpacePairChar(parts[k].text, parts[k + 1].text)) : [...gapSet];
 					const targets = others.length ? others : [...gapSet];
 					const each = rem / targets.length;
-					for (const k of targets) steps[k] += each;
+					for (const k of targets) steps[k - start] += each;
 				}
 			}
 		}
 		const spans = [];
 		for (let k = start; k < end; k++) {
-			let tracking = steps[k] - parts[k].adv;
+			let tracking = steps[k - start] - parts[k].adv - (parts[k].text === " " ? wordSpacing : 0);
 			if (k === visible - 1 && tracking > 0) tracking = 0;
 			else if (k >= visible) tracking = 0;
 			tracking = Math.round(tracking * 100) / 100;
@@ -5899,8 +5903,9 @@ function measureDistributedParagraphs(input, entries, containerWidth) {
 		return items.map(({ copy, mode, wrap, autoSpace, compressPunct, firstIndent }) => {
 			const style = getComputedStyle(copy);
 			const spacing = parseFloat(style.letterSpacing) || 0;
+			const wordSpacing = parseFloat(style.wordSpacing) || 0;
 			if (autoSpace || compressPunct) {
-				return measureEastAsianParagraph(copy, range, spacing, mode, wrap, autoSpace, compressPunct, firstIndent);
+				return measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap, autoSpace, compressPunct, firstIndent);
 			}
 			const lines = [];
 			const copyRect = copy.getBoundingClientRect();

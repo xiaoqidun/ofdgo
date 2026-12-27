@@ -68,6 +68,9 @@ type paragraphCandidate struct {
 	autoSpacePairs    int
 	punctCompHit      bool
 	hasFullWidthPunct bool
+	spaceExtraMin     float64
+	spaceExtraMax     float64
+	spaceExtraCount   int
 }
 
 // paragraphObstacle 保存同容器内可能阻断段落聚合的非文本对象范围
@@ -1995,6 +1998,7 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	effectiveChars, pendingSpaceCount := 0, 0
 	autoSpaceHits, autoSpacePairs := 0, 0
 	punctCompHit, hasFullWidthPunct := false, false
+	spaceExtraMin, spaceExtraMax, spaceExtraCount := 0.0, 0.0, 0
 	var prevRune rune
 	var prevX, prevAdv float64
 	hasPrevChar := false
@@ -2023,13 +2027,23 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		}
 		if hasPrevChar {
 			step := px - prevX
+			if prevRune == ' ' {
+				extra := step - prevAdv
+				if spaceExtraCount == 0 {
+					spaceExtraMin, spaceExtraMax = extra, extra
+				} else {
+					spaceExtraMin = min(spaceExtraMin, extra)
+					spaceExtraMax = max(spaceExtraMax, extra)
+				}
+				spaceExtraCount++
+			}
 			if isEastAsianAutoSpacePair(prevRune, ch) {
 				autoSpacePairs++
 				if gap := step - prevAdv; gap >= sizeMM*0.14 && gap <= sizeMM*0.60 {
 					autoSpaceHits++
 				}
 			}
-			if (isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch) || isEastAsianPunctPairCompressible(prevRune, ch)) && prevAdv > 0 && step > 0 && step < prevAdv*0.92 {
+			if !unicode.IsSpace(prevRune) && (isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) && prevAdv > 0 && step > 0 && step < prevAdv*0.92 {
 				punctCompHit = true
 			}
 		}
@@ -2111,6 +2125,9 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		autoSpacePairs:    autoSpacePairs,
 		punctCompHit:      punctCompHit,
 		hasFullWidthPunct: hasFullWidthPunct,
+		spaceExtraMin:     spaceExtraMin,
+		spaceExtraMax:     spaceExtraMax,
+		spaceExtraCount:   spaceExtraCount,
 	}, true
 }
 
@@ -2248,12 +2265,26 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 	hasHardBreak := false
 	autoSpaceHits, autoSpacePairs := 0, 0
 	punctCompHit := false
+	spaceExtraMin, spaceExtraMax, spaceExtraCount := 0.0, 0.0, 0
+	addSpaceExtra := func(lo, hi float64, cnt int) {
+		if cnt <= 0 {
+			return
+		}
+		if spaceExtraCount == 0 {
+			spaceExtraMin, spaceExtraMax = lo, hi
+		} else {
+			spaceExtraMin = min(spaceExtraMin, lo)
+			spaceExtraMax = max(spaceExtraMax, hi)
+		}
+		spaceExtraCount += cnt
+	}
 	for i := range lines {
 		line := &lines[i]
 		var lastFmt TextFormat
 		for j, item := range line.items {
 			autoSpaceHits += item.autoSpaceHits
 			autoSpacePairs += item.autoSpacePairs
+			addSpaceExtra(item.spaceExtraMin, item.spaceExtraMax, item.spaceExtraCount)
 			if item.punctCompHit {
 				punctCompHit = true
 			}
@@ -2265,6 +2296,10 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			if j > 0 {
 				prev := line.items[j-1]
 				gap := item.left - prev.right
+				if strings.HasSuffix(prev.text, " ") {
+					extra := item.left - prev.lastRight
+					addSpaceExtra(extra, extra, 1)
+				}
 				prevTrim := strings.TrimRightFunc(prev.text, unicode.IsSpace)
 				currTrim := strings.TrimLeftFunc(item.text, unicode.IsSpace)
 				if prevTrim == prev.text && currTrim == item.text {
@@ -2327,12 +2362,25 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		firstIndent = 0
 	}
 	letterSpacing := detectParagraphLetterSpacing(lines, maxSize)
+	wordSpacing := 0.0
+	if spaceExtraCount > 0 && maxSize > 0 {
+		effMin := spaceExtraMin - letterSpacing
+		effMax := spaceExtraMax - letterSpacing
+		if effMin >= maxSize*0.08 && effMax <= maxSize*0.65 && effMax-effMin <= maxSize*0.04 {
+			wordSpacing = math.Round(effMin*100) / 100
+		}
+	}
 	alignLines := lines
-	if letterSpacing > 0 {
+	if letterSpacing > 0 || wordSpacing > 0 {
 		alignLines = slices.Clone(lines)
 		for i := range alignLines {
-			if alignLines[i].nativeWidth > 0 && alignLines[i].charGaps > 0 {
-				alignLines[i].nativeWidth += float64(alignLines[i].charGaps) * letterSpacing
+			if alignLines[i].nativeWidth > 0 {
+				if letterSpacing > 0 && alignLines[i].charGaps > 0 {
+					alignLines[i].nativeWidth += float64(alignLines[i].charGaps) * letterSpacing
+				}
+				if wordSpacing > 0 {
+					alignLines[i].nativeWidth += float64(strings.Count(strings.TrimRight(alignLines[i].text, " "), " ")) * wordSpacing
+				}
 			}
 		}
 	}
@@ -2396,6 +2444,7 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			Align:           align,
 			LineHeight:      lineHeight,
 			LetterSpacing:   letterSpacing,
+			WordSpacing:     wordSpacing,
 			FirstLineIndent: firstIndent,
 			AutoBidi:        true,
 			AutoSpace:       autoSpace,

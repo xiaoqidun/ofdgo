@@ -315,6 +315,7 @@ func transformEditorObject(object GraphicObject, dx, dy, scale float64) (Graphic
 				layout := *obj.layout
 				layout.options.LineHeight *= scale
 				layout.options.LetterSpacing *= scale
+				layout.options.WordSpacing *= scale
 				layout.options.LeftIndent *= scale
 				layout.options.RightIndent *= scale
 				layout.options.FirstLineIndent *= scale
