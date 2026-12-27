@@ -2223,10 +2223,8 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 					if len(prevRunes) > 0 && len(currRunes) > 0 {
 						prevCJK := isCJKTextRune(prevRunes[len(prevRunes)-1])
 						currCJK := isCJKTextRune(currRunes[0])
-						if prevCJK && currCJK {
+						if prevCJK || currCJK {
 							threshold = math.Min(prev.size, item.size) * 0.55
-						} else if prevCJK || currCJK {
-							threshold = math.Min(prev.size, item.size) * 0.45
 						}
 					}
 					if gap >= threshold {
