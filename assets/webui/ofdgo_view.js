@@ -8463,7 +8463,7 @@ export function createPageView(context) {
 				dirty: false,
 				frame: 0,
 			};
-			context.el.viewerPanel.setPointerCapture(event.pointerId);
+			try { context.el.viewerPanel.setPointerCapture(event.pointerId); } catch {}
 			context.el.viewerPanel.classList.add("panning");
 			context.canvasEditor.focus();
 		},
@@ -8483,6 +8483,10 @@ export function createPageView(context) {
 		movePan(event) {
 			const pan = context.state.pan;
 			if (!pan || event.pointerId !== pan.id) {
+				return;
+			}
+			if (event.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+				pageView.endPan(event);
 				return;
 			}
 			pan.clientX = event.clientX;
@@ -8509,8 +8513,8 @@ export function createPageView(context) {
 			context.state.pan = null;
 			pageView.resetRelativeScroll();
 			context.el.viewerPanel.classList.remove("panning");
-			if (context.el.viewerPanel.hasPointerCapture(pan.id)) {
-				context.el.viewerPanel.releasePointerCapture(pan.id);
+			if (context.el.viewerPanel.hasPointerCapture?.(pan.id)) {
+				try { context.el.viewerPanel.releasePointerCapture(pan.id); } catch {}
 			}
 		},
 

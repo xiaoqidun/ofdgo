@@ -2501,9 +2501,9 @@ document.addEventListener("keydown", event => {
 	if (event.target.closest?.("input, textarea, select")) return;
 	if (event.key !== "Tab") { event.preventDefault(); event.stopImmediatePropagation(); }
 }, true);
-el.viewerPanel.addEventListener("pointermove", moveSealDrag, true);
-el.viewerPanel.addEventListener("pointerup", confirmSealPosition, true);
-el.viewerPanel.addEventListener("pointercancel", () => { if (sealPreview) finishSealPosition(); }, true);
+window.addEventListener("pointermove", moveSealDrag, true);
+window.addEventListener("pointerup", confirmSealPosition, true);
+window.addEventListener("pointercancel", () => { if (sealPreview) finishSealPosition(); }, true);
 el.verifyButton.addEventListener("click", async () => {
 	const tab = documentTab();
 	if (!state.doc || document.body.hasAttribute("data-busy")) return;
@@ -2872,9 +2872,9 @@ el.viewerPanel.addEventListener("pointerdown", event => {
 	const shell = event.target.closest(".page-shell");
 	if (shell && state.doc) pageView.setCurrentPage(Number(shell.dataset.pageIndex));
 });
-el.viewerPanel.addEventListener("pointermove", pageView.movePan);
-el.viewerPanel.addEventListener("pointerup", pageView.endPan);
-el.viewerPanel.addEventListener("pointercancel", pageView.endPan);
+window.addEventListener("pointermove", pageView.movePan);
+window.addEventListener("pointerup", pageView.endPan);
+window.addEventListener("pointercancel", pageView.endPan);
 el.viewerPanel.addEventListener("lostpointercapture", pageView.endPan);
 el.viewerPanel.addEventListener("click", () => {
 	if (COMPACT_LAYOUT.matches && (state.showPages || state.showMeta)) {
@@ -16591,12 +16591,16 @@ function beginSealDrag(event) {
 	preview.box = null;
 	sealPosition.Stamp.hidden = true;
 	surface.append(sealPosition.Layer);
-	el.viewerPanel.setPointerCapture(event.pointerId);
+	try { el.viewerPanel.setPointerCapture(event.pointerId); } catch {}
 }
 
-function moveSealDrag(event) {
+function moveSealDrag(event, fromConfirm = false) {
 	const preview = sealPreview;
 	if (!preview?.start || preview.pointer !== event.pointerId) return;
+	if (!fromConfirm && event.type === "pointermove" && event.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+		confirmSealPosition(event);
+		return;
+	}
 	event.preventDefault();
 	event.stopImmediatePropagation();
 	const point = sealPointer(event), start = preview.start, page = preview.page;
@@ -16623,9 +16627,11 @@ function moveSealDrag(event) {
 async function confirmSealPosition(event) {
 	const preview = sealPreview;
 	if (!preview?.start || preview.pointer !== event.pointerId || preview.confirming) return;
-	moveSealDrag(event);
+	moveSealDrag(event, true);
 	preview.start = null;
-	el.viewerPanel.releasePointerCapture(event.pointerId);
+	if (el.viewerPanel.hasPointerCapture?.(event.pointerId)) {
+		try { el.viewerPanel.releasePointerCapture(event.pointerId); } catch {}
+	}
 	const box = preview.box;
 	if (!box || box.width < 0.01 || box.height < 0.01) { sealPosition.Layer.remove(); return; }
 	preview.confirming = true;
@@ -21125,6 +21131,10 @@ function enablePageDrag(button, index) {
 		};
 		const move = next => {
 			if (next.pointerId !== pointer) return;
+			if (next.pointerType !== "touch" && typeof next.buttons === "number" && (next.buttons & 1) === 0) {
+				finish(true);
+				return;
+			}
 			x = next.clientX; y = next.clientY;
 			dragging ||= Math.hypot(x - event.clientX, y - event.clientY) > 4;
 			button.classList.toggle("reordering", dragging);
@@ -21136,13 +21146,15 @@ function enablePageDrag(button, index) {
 		const finish = async commit => {
 			owner.state.pageDragIndex = null;
 			if (frame) { cancelAnimationFrame(frame); frame = 0; }
-			grip.removeEventListener("pointermove", move);
-			grip.removeEventListener("pointerup", up);
-			grip.removeEventListener("pointercancel", cancel);
+			window.removeEventListener("pointermove", move);
+			window.removeEventListener("pointerup", up);
+			window.removeEventListener("pointercancel", cancel);
 			grip.removeEventListener("lostpointercapture", cancel);
 			clearMarker();
 			button.classList.remove("reordering");
-			if (grip.hasPointerCapture(pointer)) grip.releasePointerCapture(pointer);
+			if (grip.hasPointerCapture?.(pointer)) {
+				try { grip.releasePointerCapture(pointer); } catch {}
+			}
 			if (commit && dragging && position !== null && seq === state.openSeq && active()) {
 				await waitLightEdit(owner);
 				if (!active()) return;
@@ -21159,10 +21171,10 @@ function enablePageDrag(button, index) {
 		};
 		const up = next => { if (next.pointerId === pointer) finish(true); };
 		const cancel = () => finish(false);
-		grip.setPointerCapture(pointer);
-		grip.addEventListener("pointermove", move);
-		grip.addEventListener("pointerup", up);
-		grip.addEventListener("pointercancel", cancel);
+		try { grip.setPointerCapture(pointer); } catch {}
+		window.addEventListener("pointermove", move);
+		window.addEventListener("pointerup", up);
+		window.addEventListener("pointercancel", cancel);
 		grip.addEventListener("lostpointercapture", cancel);
 	});
 	button.addEventListener("keydown", async event => {
@@ -24245,13 +24257,17 @@ el.signaturePad.addEventListener("pointerdown", event => {
 		syncStampActionState();
 	}
 });
-el.signaturePad.addEventListener("pointermove", event => {
+window.addEventListener("pointermove", event => {
 	if (signaturePointerId === null || event.pointerId !== signaturePointerId || !signatureLastPoint) return;
+	if (event.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+		endSignatureStroke(event);
+		return;
+	}
 	const coalesced = event.getCoalescedEvents?.();
 	drawSignatureSamples(coalesced?.length ? coalesced : [event]);
 });
-el.signaturePad.addEventListener("pointerup", endSignatureStroke);
-el.signaturePad.addEventListener("pointercancel", endSignatureStroke);
+window.addEventListener("pointerup", endSignatureStroke);
+window.addEventListener("pointercancel", endSignatureStroke);
 el.signaturePad.addEventListener("lostpointercapture", endSignatureStroke);
 
 el.stampLibraryClose.addEventListener("click", () => { if (!el.stampLibraryForm.inert && !tabStampDraft().submitting) el.stampLibraryPanel.close(); });

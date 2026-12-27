@@ -5576,11 +5576,11 @@ button.outline-toggle:not(:disabled):hover {
 	display: none;
 	position: absolute;
 	z-index: 1;
-	width: calc(9px / var(--surface-scale));
-	height: calc(9px / var(--surface-scale));
-	border: calc(1px / var(--surface-scale)) solid var(--accent);
+	width: 9px;
+	height: 9px;
+	border: 1px solid var(--accent);
 	background: #fff;
-	transform: translate(-50%, -50%);
+	transform: translate(-50%, -50%) scale(calc(1 / var(--surface-scale)));
 }
 
 .selected .edit-handle,
@@ -5618,7 +5618,7 @@ button.outline-toggle:not(:disabled):hover {
 
 .edit-handle::before {
 	position: absolute;
-	inset: calc(-8px / var(--surface-scale));
+	inset: -8px;
 	content: "";
 }
 
@@ -5682,8 +5682,8 @@ button.outline-toggle:not(:disabled):hover {
 .edit-rotate {
 	left: 50%;
 	top: calc(-22px / var(--surface-scale));
-	width: calc(10px / var(--surface-scale));
-	height: calc(10px / var(--surface-scale));
+	width: 10px;
+	height: 10px;
 	border-radius: 50%;
 	cursor: grab;
 }
@@ -5698,11 +5698,11 @@ button.outline-toggle:not(:disabled):hover {
 	position: absolute;
 	left: 50%;
 	top: 50%;
-	width: calc(1px / var(--surface-scale));
-	height: calc(17px / var(--surface-scale));
+	width: 1px;
+	height: 17px;
 	background: var(--accent);
 	transform-origin: top center;
-	transform: translate(-50%, 0) rotate(var(--rotate-stem, 0deg)) translateY(calc(5px / var(--surface-scale)));
+	transform: translate(-50%, 0) rotate(var(--rotate-stem, 0deg)) translateY(5px);
 	pointer-events: none;
 	content: "";
 }
@@ -7788,22 +7788,24 @@ select:not([multiple]):not([size])::picker-icon {
 
 .edit-table-anchor {
 	position: absolute;
-	left: calc(-20px / var(--table-ui-scale));
-	top: calc(-20px / var(--table-ui-scale));
-	width: calc(18px / var(--table-ui-scale));
-	height: calc(18px / var(--table-ui-scale));
-	border: calc(1px / var(--table-ui-scale)) solid color-mix(in srgb, var(--accent) 45%, var(--line));
-	border-radius: calc(4px / var(--table-ui-scale));
+	left: calc(-2px / var(--table-ui-scale) - 18px);
+	top: calc(-2px / var(--table-ui-scale) - 18px);
+	width: 18px;
+	height: 18px;
+	border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+	border-radius: 4px;
 	background: var(--popup-fill);
 	color: var(--accent-strong);
 	display: grid;
 	place-items: center;
-	font-size: calc(11px / var(--table-ui-scale));
+	font-size: 11px;
 	line-height: 1;
 	padding: 0;
 	cursor: move;
 	pointer-events: auto;
-	box-shadow: 0 calc(1px / var(--table-ui-scale)) calc(4px / var(--table-ui-scale)) rgba(0, 0, 0, 0.14);
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+	transform-origin: 100% 100%;
+	transform: scale(calc(1 / var(--table-ui-scale)));
 }
 
 .edit-table-anchor.is-whole,
@@ -7859,17 +7861,19 @@ select:not([multiple]):not([size])::picker-icon {
 
 .edit-table-plus-pin {
 	position: absolute;
-	width: calc(15px / var(--table-ui-scale));
-	height: calc(15px / var(--table-ui-scale));
+	width: 15px;
+	height: 15px;
 	border-radius: 50%;
-	border: calc(1px / var(--table-ui-scale)) solid var(--accent);
+	border: 1px solid var(--accent);
 	background: var(--popup-fill);
 	color: var(--accent-strong);
-	font-size: calc(11px / var(--table-ui-scale));
+	font-size: 11px;
 	line-height: 1;
 	display: grid;
 	place-items: center;
 	opacity: 0;
+	transform-origin: 0 0;
+	transform: scale(calc(1 / var(--table-ui-scale)));
 	transition: opacity 120ms ease, background 120ms ease;
 }
 

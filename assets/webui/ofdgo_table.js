@@ -520,8 +520,10 @@ export function createTableController(deps) {
 			guide.className = "edit-table-plus-guide";
 			guide.style.left = `calc(7px / var(--table-ui-scale))`;
 			guide.style.top = `calc(18px / var(--table-ui-scale))`;
-			guide.style.width = `calc(1.5px / var(--table-ui-scale))`;
+			guide.style.width = "1.5px";
 			guide.style.height = "var(--table-h)";
+			guide.style.transformOrigin = "0 0";
+			guide.style.transform = "scaleX(calc(1 / var(--table-ui-scale)))";
 			zone.append(pin, guide);
 			zone.addEventListener("pointerdown", event => {
 				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
@@ -570,8 +572,10 @@ export function createTableController(deps) {
 			guide.className = "edit-table-plus-guide";
 			guide.style.top = `calc(7px / var(--table-ui-scale))`;
 			guide.style.left = `calc(18px / var(--table-ui-scale))`;
-			guide.style.height = `calc(1.5px / var(--table-ui-scale))`;
+			guide.style.height = "1.5px";
 			guide.style.width = "var(--table-w)";
+			guide.style.transformOrigin = "0 0";
+			guide.style.transform = "scaleY(calc(1 / var(--table-ui-scale)))";
 			zone.append(pin, guide);
 			zone.addEventListener("pointerdown", event => {
 				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;

@@ -1269,10 +1269,11 @@ export class CanvasEditor {
 		this.nudgeTimer = null;
 		this.pendingNudge = null;
 		viewer.addEventListener("pointerdown", (event) => this.start(event));
-		viewer.addEventListener("pointermove", (event) => this.move(event));
+		viewer.addEventListener("pointermove", (event) => { if (!this.drag) this.move(event); });
 		viewer.addEventListener("pointerleave", () => this.setHovered(null));
-		viewer.addEventListener("pointerup", (event) => this.end(event));
-		viewer.addEventListener("pointercancel", () => this.cancel());
+		window.addEventListener("pointermove", (event) => { if (this.drag) this.move(event); });
+		window.addEventListener("pointerup", (event) => { if (this.drag) this.end(event); });
+		window.addEventListener("pointercancel", () => { if (this.drag) this.cancel(); });
 		viewer.addEventListener("focusin", (event) => {
 			const target = event.target;
 			if (!target?.classList?.contains("edit-object")) return;
@@ -1320,6 +1321,7 @@ export class CanvasEditor {
 		viewer.addEventListener("scroll", () => { this.invalidateRects(); this.scroll(); }, { passive: true });
 		window.addEventListener("blur", () => { this.cancel(); this.commitNudge(); });
 		window.addEventListener("resize", () => { this.invalidateRects(); this.cancel(); });
+		document.addEventListener("visibilitychange", () => { if (document.hidden) { this.cancel(); this.commitNudge(); } });
 		this.resizeObserver = null;
 		if (typeof ResizeObserver === "function") {
 			this.resizeObserver = new ResizeObserver(() => this.invalidateRects());
@@ -1425,9 +1427,15 @@ export class CanvasEditor {
 		}
 	}
 
+	capturePointer(pointerID) {
+		if (pointerID != null) {
+			try { this.viewer.setPointerCapture?.(pointerID); } catch {}
+		}
+	}
+
 	releaseCapture(pointerID) {
 		if (pointerID != null && this.viewer.hasPointerCapture?.(pointerID)) {
-			this.viewer.releasePointerCapture(pointerID);
+			try { this.viewer.releasePointerCapture(pointerID); } catch {}
 		}
 	}
 
@@ -2747,7 +2755,7 @@ export class CanvasEditor {
 				page: item.page, surface: item.surface, rect, rotation, ...viewerMetrics,
 				origin: pagePoint(event.clientX, event.clientY, rect, item.page, rotation),
 				clientX: event.clientX, clientY: event.clientY };
-			this.viewer.setPointerCapture(event.pointerId);
+			this.capturePointer(event.pointerId);
 			this.syncActiveEditShells();
 			return;
 		}
@@ -2800,7 +2808,8 @@ export class CanvasEditor {
 			item.surface.classList.add("edit-rotating");
 			this.drag = { item, rotate: true, pointerID: event.pointerId, rect, rotation, center, startAngle, baseAngle, delta: 0,
 				clientX: event.clientX, clientY: event.clientY };
-			this.viewer.setPointerCapture(event.pointerId);
+			this.capturePointer(event.pointerId);
+			this.syncActiveEditShells();
 			return;
 		}
 		if (!canEditObject(item, "move")) return;
@@ -2811,7 +2820,7 @@ export class CanvasEditor {
 			clientX: event.clientX, clientY: event.clientY,
 			tableClickSelect: Boolean(wasSelected && !item.items && item.type === "TableObject" && !corner && !anchorHit),
 		};
-		this.viewer.setPointerCapture(event.pointerId);
+		this.capturePointer(event.pointerId);
 		this.syncActiveEditShells();
 	}
 
@@ -2946,6 +2955,15 @@ export class CanvasEditor {
 			return;
 		}
 		if (drag.pointerID !== event.pointerId) {
+			return;
+		}
+		if (event.type === "pointermove" && event.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+			this.end({
+				pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY,
+				shiftKey: event.shiftKey, altKey: event.altKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey,
+				pointerType: event.pointerType, pressure: event.pressure, timeStamp: event.timeStamp,
+				type: "pointerup", preventDefault() {},
+			});
 			return;
 		}
 		event.preventDefault();
@@ -3840,7 +3858,7 @@ export class CanvasEditor {
 		const initialRealPressure = event.pointerType === "pen" && event.pressure > 0 && Math.abs(event.pressure - 0.5) > 1e-3;
 		this.drag = { ink: true, pressure, realPressure: initialRealPressure, points: [], lastTime: event.timeStamp || performance.now(),
 			page, surface, style, layer, pointerID: event.pointerId, rect, rotation };
-		this.viewer.setPointerCapture(event.pointerId);
+		this.capturePointer(event.pointerId);
 		this.syncActiveEditShells();
 		this.moveInk(event, this.drag);
 	}
@@ -4007,7 +4025,7 @@ export class CanvasEditor {
 				{ fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }), { points: [], path: "" });
 			this.drag.node.setAttribute("fill-rule", "evenodd");
 		}
-		this.viewer.setPointerCapture(event.pointerId);
+		this.capturePointer(event.pointerId);
 		if (this.tool === "erase-object" || this.tool === "erase-path") {
 			this.enqueueErase(event, this.drag);
 			this.flushErase(this.drag, false);
@@ -4158,7 +4176,7 @@ export class CanvasEditor {
 		this.drag = { marquee: true, page, surface, before, base, parent: marqueeParent, origin, box: null, moved: false,
 			...this.createPreview(surface, page, "rectangle", { fill: true, fillColor: "var(--accent-soft)", stroke: true, strokeColor: "var(--accent)", lineWidth: 0.2 }),
 			pointerID: event.pointerId, clientX: event.clientX, clientY: event.clientY, rect, rotation };
-		this.viewer.setPointerCapture(event.pointerId);
+		this.capturePointer(event.pointerId);
 	}
 
 	moveMarquee(event, drag) {
@@ -4194,7 +4212,7 @@ export class CanvasEditor {
 		this.drag = { shape, annotation, page, surface, ...this.createPreview(surface, page, shape === "text" ? "rectangle" : shape, style), style, pointerID: event.pointerId,
 			rect, rotation, origin, clientX: event.clientX, clientY: event.clientY };
 		if (annotation === "watermark") this.drag.node.setAttribute("vector-effect", "non-scaling-stroke");
-		this.viewer.setPointerCapture(event.pointerId);
+		this.capturePointer(event.pointerId);
 	}
 
 	nearestSurface(event) {
@@ -7154,7 +7172,7 @@ export function createHeaderFooterController(deps) {
 		const pageBox = { width: pw, height: ph };
 		const startPt = pagePoint(event.clientX, event.clientY, rect, pageBox, rot);
 		const target = event.currentTarget;
-		target.setPointerCapture?.(event.pointerId);
+		try { target.setPointerCapture?.(event.pointerId); } catch {}
 		target.classList.add("is-dragging");
 		const initH = hfResolveBandMetrics(hfState.draft.header, pageIdx).edge;
 		const initF = hfResolveBandMetrics(hfState.draft.footer, pageIdx).edge;
