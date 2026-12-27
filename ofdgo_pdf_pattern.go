@@ -110,6 +110,123 @@ func pdfPatternInstanceRange(columns, rows float64, bounds []Box, width, height,
 	return int(left), int(right), int(top), int(bottom)
 }
 
+// pdfPatternCost 零反射有界估算图案公开数据的快照字节成本
+// 入参: pattern 图案指针, budget 剩余预算
+// 返回: int 字节成本，超预算时返回预算加一
+func pdfPatternCost(pattern *Pattern, budget int) int {
+	if budget < 0 {
+		return budget + 1
+	}
+	acc := pdfPatternBudgetCost{budget: budget}
+	if !acc.addBytes(int(unsafe.Sizeof(pattern))) || !acc.addPattern(pattern, 0) {
+		return budget + 1
+	}
+	return acc.cost
+}
+
+// pdfPatternRectangleBounds 识别无文字裁剪的单个轴对齐矩形，不把边界框当作路径覆盖范围
+// 入参: path 矩形路径
+// 返回: pdfgo.Rectangle 精确覆盖范围, bool 是否单矩形
+func pdfPatternRectangleBounds(path pdfgo.Path) (pdfgo.Rectangle, bool) {
+	if len(path.Text) != 0 || len(path.Ops) != 5 || len(path.Points) != 4 || path.Ops[0] != pdfgo.PathMoveTo || path.Ops[1] != pdfgo.PathLineTo || path.Ops[2] != pdfgo.PathLineTo || path.Ops[3] != pdfgo.PathLineTo || path.Ops[4] != pdfgo.PathClose {
+		return pdfgo.Rectangle{}, false
+	}
+	var points [4]pdfgo.Point
+	box := pdfgo.Rectangle{XMin: math.Inf(1), YMin: math.Inf(1), XMax: math.Inf(-1), YMax: math.Inf(-1)}
+	for i := range 4 {
+		point := path.Points[i]
+		if !finite(point.X) || !finite(point.Y) {
+			return pdfgo.Rectangle{}, false
+		}
+		points[i] = point
+		box.XMin, box.YMin = math.Min(box.XMin, point.X), math.Min(box.YMin, point.Y)
+		box.XMax, box.YMax = math.Max(box.XMax, point.X), math.Max(box.YMax, point.Y)
+	}
+	if box.XMin == box.XMax || box.YMin == box.YMax {
+		return pdfgo.Rectangle{}, false
+	}
+	corners := 0
+	for i, point := range points {
+		next := points[(i+1)%len(points)]
+		if (point.X == next.X) == (point.Y == next.Y) || point.X != box.XMin && point.X != box.XMax || point.Y != box.YMin && point.Y != box.YMax {
+			return pdfgo.Rectangle{}, false
+		}
+		corner := 0
+		if point.X == box.XMax {
+			corner++
+		}
+		if point.Y == box.YMax {
+			corner += 2
+		}
+		corners |= 1 << corner
+	}
+	return box, corners == 15
+}
+
+// pdfPatternRectanglePath 构造精确闭合矩形，用于连续覆盖的绘制及裁剪
+// 入参: box 矩形范围
+// 返回: pdfgo.Path 闭合矩形
+func pdfPatternRectanglePath(box pdfgo.Rectangle) pdfgo.Path {
+	return pdfgo.Path{
+		Ops:    []pdfgo.PathOp{pdfgo.PathMoveTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathClose},
+		Points: []pdfgo.Point{{X: box.XMin, Y: box.YMin}, {X: box.XMax, Y: box.YMin}, {X: box.XMax, Y: box.YMax}, {X: box.XMin, Y: box.YMax}},
+	}
+}
+
+// translatePatternTileObject 克隆并平移重叠平铺单元中的对象，同步平移直接页面相对底纹变换
+// 入参: object 单元图形对象, dx 横向位移, dy 纵向位移
+// 返回: GraphicObject 独立平移后的对象, error 几何或底纹变换解析错误
+func translatePatternTileObject(object GraphicObject, dx, dy float64) (GraphicObject, error) {
+	copied := cloneEditorData(object)
+	translated, err := transformEditorObject(copied, dx, dy, 1)
+	if err != nil {
+		return GraphicObject{}, err
+	}
+	if dx == 0 && dy == 0 {
+		return translated, nil
+	}
+	translateColor := func(color *FillColor) error {
+		if color == nil || color.Pattern == nil || color.Pattern.RelativeTo != "Page" {
+			return nil
+		}
+		if color.Pattern.CTM == "" {
+			color.Pattern.CTM = pdfNumbers(1, 0, 0, 1, dx, dy)
+			return nil
+		}
+		values := parseFloats(color.Pattern.CTM)
+		if len(values) != 6 {
+			return fmt.Errorf("invalid pattern CTM %q", color.Pattern.CTM)
+		}
+		values[4] += dx
+		values[5] += dy
+		color.Pattern.CTM = pdfMatrixNumbers(values...)
+		return nil
+	}
+	switch translated.Type {
+	case "PathObject", "Path":
+		if err := translateColor(translated.PathObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := translateColor((*FillColor)(translated.PathObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "TextObject", "Text":
+		if err := translateColor(translated.TextObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := translateColor((*FillColor)(translated.TextObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "ImageObject":
+		if translated.ImageObject.Border != nil {
+			if err := translateColor((*FillColor)(translated.ImageObject.Border.BorderColor)); err != nil {
+				return GraphicObject{}, err
+			}
+		}
+	}
+	return translated, nil
+}
+
 // addBytes 累加固定字节数并在超出预算时返回false
 // 入参: n 增量字节数
 // 返回: bool 是否仍在预算内
@@ -551,123 +668,6 @@ func (b *pdfPatternBudgetCost) addPattern(pat *Pattern, depth int) bool {
 		}
 	}
 	return true
-}
-
-// pdfPatternCost 零反射有界估算图案公开数据的快照字节成本
-// 入参: pattern 图案指针, budget 剩余预算
-// 返回: int 字节成本，超预算时返回预算加一
-func pdfPatternCost(pattern *Pattern, budget int) int {
-	if budget < 0 {
-		return budget + 1
-	}
-	acc := pdfPatternBudgetCost{budget: budget}
-	if !acc.addBytes(int(unsafe.Sizeof(pattern))) || !acc.addPattern(pattern, 0) {
-		return budget + 1
-	}
-	return acc.cost
-}
-
-// pdfPatternRectangleBounds 识别无文字裁剪的单个轴对齐矩形，不把边界框当作路径覆盖范围
-// 入参: path 矩形路径
-// 返回: pdfgo.Rectangle 精确覆盖范围, bool 是否单矩形
-func pdfPatternRectangleBounds(path pdfgo.Path) (pdfgo.Rectangle, bool) {
-	if len(path.Text) != 0 || len(path.Ops) != 5 || len(path.Points) != 4 || path.Ops[0] != pdfgo.PathMoveTo || path.Ops[1] != pdfgo.PathLineTo || path.Ops[2] != pdfgo.PathLineTo || path.Ops[3] != pdfgo.PathLineTo || path.Ops[4] != pdfgo.PathClose {
-		return pdfgo.Rectangle{}, false
-	}
-	var points [4]pdfgo.Point
-	box := pdfgo.Rectangle{XMin: math.Inf(1), YMin: math.Inf(1), XMax: math.Inf(-1), YMax: math.Inf(-1)}
-	for i := range 4 {
-		point := path.Points[i]
-		if !finite(point.X) || !finite(point.Y) {
-			return pdfgo.Rectangle{}, false
-		}
-		points[i] = point
-		box.XMin, box.YMin = math.Min(box.XMin, point.X), math.Min(box.YMin, point.Y)
-		box.XMax, box.YMax = math.Max(box.XMax, point.X), math.Max(box.YMax, point.Y)
-	}
-	if box.XMin == box.XMax || box.YMin == box.YMax {
-		return pdfgo.Rectangle{}, false
-	}
-	corners := 0
-	for i, point := range points {
-		next := points[(i+1)%len(points)]
-		if (point.X == next.X) == (point.Y == next.Y) || point.X != box.XMin && point.X != box.XMax || point.Y != box.YMin && point.Y != box.YMax {
-			return pdfgo.Rectangle{}, false
-		}
-		corner := 0
-		if point.X == box.XMax {
-			corner++
-		}
-		if point.Y == box.YMax {
-			corner += 2
-		}
-		corners |= 1 << corner
-	}
-	return box, corners == 15
-}
-
-// pdfPatternRectanglePath 构造精确闭合矩形，用于连续覆盖的绘制及裁剪
-// 入参: box 矩形范围
-// 返回: pdfgo.Path 闭合矩形
-func pdfPatternRectanglePath(box pdfgo.Rectangle) pdfgo.Path {
-	return pdfgo.Path{
-		Ops:    []pdfgo.PathOp{pdfgo.PathMoveTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathLineTo, pdfgo.PathClose},
-		Points: []pdfgo.Point{{X: box.XMin, Y: box.YMin}, {X: box.XMax, Y: box.YMin}, {X: box.XMax, Y: box.YMax}, {X: box.XMin, Y: box.YMax}},
-	}
-}
-
-// translatePatternTileObject 克隆并平移重叠平铺单元中的对象，同步平移直接页面相对底纹变换
-// 入参: object 单元图形对象, dx 横向位移, dy 纵向位移
-// 返回: GraphicObject 独立平移后的对象, error 几何或底纹变换解析错误
-func translatePatternTileObject(object GraphicObject, dx, dy float64) (GraphicObject, error) {
-	copied := cloneEditorData(object)
-	translated, err := transformEditorObject(copied, dx, dy, 1)
-	if err != nil {
-		return GraphicObject{}, err
-	}
-	if dx == 0 && dy == 0 {
-		return translated, nil
-	}
-	translateColor := func(color *FillColor) error {
-		if color == nil || color.Pattern == nil || color.Pattern.RelativeTo != "Page" {
-			return nil
-		}
-		if color.Pattern.CTM == "" {
-			color.Pattern.CTM = pdfNumbers(1, 0, 0, 1, dx, dy)
-			return nil
-		}
-		values := parseFloats(color.Pattern.CTM)
-		if len(values) != 6 {
-			return fmt.Errorf("invalid pattern CTM %q", color.Pattern.CTM)
-		}
-		values[4] += dx
-		values[5] += dy
-		color.Pattern.CTM = pdfMatrixNumbers(values...)
-		return nil
-	}
-	switch translated.Type {
-	case "PathObject", "Path":
-		if err := translateColor(translated.PathObject.FillColor); err != nil {
-			return GraphicObject{}, err
-		}
-		if err := translateColor((*FillColor)(translated.PathObject.StrokeColor)); err != nil {
-			return GraphicObject{}, err
-		}
-	case "TextObject", "Text":
-		if err := translateColor(translated.TextObject.FillColor); err != nil {
-			return GraphicObject{}, err
-		}
-		if err := translateColor((*FillColor)(translated.TextObject.StrokeColor)); err != nil {
-			return GraphicObject{}, err
-		}
-	case "ImageObject":
-		if translated.ImageObject.Border != nil {
-			if err := translateColor((*FillColor)(translated.ImageObject.Border.BorderColor)); err != nil {
-				return GraphicObject{}, err
-			}
-		}
-	}
-	return translated, nil
 }
 
 // tilingPattern 有界复用矢量图案，返回可独立编辑的对象副本

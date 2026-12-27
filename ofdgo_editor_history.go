@@ -198,7 +198,7 @@ func sameEditorSourceMeta(a, b *editorSource) bool {
 	if (a.pages == nil) != (b.pages == nil) || len(a.pages) != len(b.pages) {
 		return false
 	}
-	if !docInfoEqual(a.info, b.info) || !maps.Equal(a.annotationPages, b.annotationPages) || !maps.Equal(a.retiredAttachments, b.retiredAttachments) || !maps.Equal(a.removedAttachments, b.removedAttachments) {
+	if !docInfoEqual(a.info, b.info) || !maps.Equal(a.annotationPages, b.annotationPages) || !maps.Equal(a.retiredAttachments, b.retiredAttachments) || !maps.Equal(a.removedAttachments, b.removedAttachments) || !maps.Equal(a.retiredTemplates, b.retiredTemplates) {
 		return false
 	}
 	if len(a.annotationStates) != len(b.annotationStates) || len(a.templateStates) != len(b.templateStates) || len(a.structureObjects) != len(b.structureObjects) || len(a.structureStarts) != len(b.structureStarts) {
@@ -299,6 +299,7 @@ func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	source.annotationPages = maps.Clone(src.annotationPages)
 	source.retiredAttachments = maps.Clone(src.retiredAttachments)
 	source.removedAttachments = maps.Clone(src.removedAttachments)
+	source.retiredTemplates = maps.Clone(src.retiredTemplates)
 	source.structureObjects = cloneNestedMap(src.structureObjects)
 	source.structureStarts = cloneNestedMap(src.structureStarts)
 	source.attachmentIDs = maps.Clone(src.attachmentIDs)

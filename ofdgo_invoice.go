@@ -209,6 +209,91 @@ func invoiceExtensionData(ctx context.Context, data []byte, location string, con
 	return nil
 }
 
+// InvoiceDigest 计算原始导出数据的SHA256摘要
+// 入参: data 导出数据
+// 返回: string 小写十六进制摘要
+func InvoiceDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// invoiceReferenceEditability 一次计数并生成无共享引用的事实能力，字体和布局仍由事务预检
+// 入参: invoice 发票
+// 返回: []bool 与事实索引对应的编辑条件
+func invoiceReferenceEditability(invoice Invoice) []bool {
+	counts := make(map[string]int)
+	for _, fact := range invoice.Facts {
+		for _, ref := range fact.References {
+			for _, id := range ref.ObjectIDs {
+				counts[editorResourceID(ref.PageID)+"/"+editorResourceID(id)]++
+			}
+		}
+	}
+	result := make([]bool, len(invoice.Facts))
+	for i, fact := range invoice.Facts {
+		result[i] = len(fact.References) != 0
+		for _, ref := range fact.References {
+			result[i] = result[i] && editorResourceID(ref.PageID) != "" && len(ref.ObjectIDs) != 0
+			for _, id := range ref.ObjectIDs {
+				result[i] = result[i] && editorResourceID(id) != "" && counts[editorResourceID(ref.PageID)+"/"+editorResourceID(id)] == 1
+			}
+		}
+	}
+	return result
+}
+
+// invoiceReferenceDisplay 保留金额符号及已识别日期的显示格式，不改写引用结构
+// 入参: invoice 原发票, fact 原事实, value 新业务值
+// 返回: string 显示文字, error 值格式错误
+func invoiceReferenceDisplay(invoice Invoice, fact InvoiceFact, value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	binding, ok := invoiceNormalizedFactBinding(invoice, fact)
+	if !ok {
+		return value, nil
+	}
+	switch binding.Field {
+	case "amount", "taxAmount", "totalAmount":
+		old := strings.TrimSpace(fact.Value)
+		prefix := ""
+		for _, symbol := range []string{"¥", "￥"} {
+			if strings.HasPrefix(old, symbol) {
+				prefix = symbol
+			}
+		}
+		value = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(value), "¥￥"))
+		if invoiceDecimal(value) == nil {
+			return "", fmt.Errorf("invalid invoice amount")
+		}
+		return prefix + value, nil
+	case "date":
+		layouts := []string{"2006年01月02日", "2006-01-02", "20060102", "2006/01/02"}
+		for _, layout := range layouts {
+			if _, err := time.Parse(layout, fact.Value); err == nil {
+				for _, input := range layouts {
+					if date, err := time.Parse(input, value); err == nil {
+						return date.Format(layout), nil
+					}
+				}
+				return "", fmt.Errorf("invalid invoice date")
+			}
+		}
+		return "", fmt.Errorf("invoice date display format is unknown")
+	}
+	return value, nil
+}
+
+// invoiceNormalizedFactBinding 归一化标引命名空间并解析公共字段绑定
+// 入参: invoice 发票, fact 原始事实
+// 返回: InvoiceBinding 字段关联, bool 是否命中
+func invoiceNormalizedFactBinding(invoice Invoice, fact InvoiceFact) (InvoiceBinding, bool) {
+	if fact.Namespace == structureNamespaceEInvoice2016 || fact.Namespace == InvoiceStandardEDRM2019 {
+		fact.Namespace = invoice.Standard
+	}
+	return invoiceEDRMFactBinding(invoice, fact)
+}
+
 // HasInvoiceCandidates 快速判断当前文档是否可能包含结构化发票入口，不执行额外包内读取
 // 返回: bool 是否存在标引、扩展或附件等发票候选入口
 func (r *Reader) HasInvoiceCandidates() bool {
@@ -426,91 +511,6 @@ func (r *Reader) invoiceData(ctx context.Context, location string) ([]byte, erro
 		return data, err
 	}
 	return data, ctx.Err()
-}
-
-// InvoiceDigest 计算原始导出数据的SHA256摘要
-// 入参: data 导出数据
-// 返回: string 小写十六进制摘要
-func InvoiceDigest(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-// invoiceReferenceEditability 一次计数并生成无共享引用的事实能力，字体和布局仍由事务预检
-// 入参: invoice 发票
-// 返回: []bool 与事实索引对应的编辑条件
-func invoiceReferenceEditability(invoice Invoice) []bool {
-	counts := make(map[string]int)
-	for _, fact := range invoice.Facts {
-		for _, ref := range fact.References {
-			for _, id := range ref.ObjectIDs {
-				counts[editorResourceID(ref.PageID)+"/"+editorResourceID(id)]++
-			}
-		}
-	}
-	result := make([]bool, len(invoice.Facts))
-	for i, fact := range invoice.Facts {
-		result[i] = len(fact.References) != 0
-		for _, ref := range fact.References {
-			result[i] = result[i] && editorResourceID(ref.PageID) != "" && len(ref.ObjectIDs) != 0
-			for _, id := range ref.ObjectIDs {
-				result[i] = result[i] && editorResourceID(id) != "" && counts[editorResourceID(ref.PageID)+"/"+editorResourceID(id)] == 1
-			}
-		}
-	}
-	return result
-}
-
-// invoiceReferenceDisplay 保留金额符号及已识别日期的显示格式，不改写引用结构
-// 入参: invoice 原发票, fact 原事实, value 新业务值
-// 返回: string 显示文字, error 值格式错误
-func invoiceReferenceDisplay(invoice Invoice, fact InvoiceFact, value string) (string, error) {
-	if value == "" {
-		return "", nil
-	}
-	binding, ok := invoiceNormalizedFactBinding(invoice, fact)
-	if !ok {
-		return value, nil
-	}
-	switch binding.Field {
-	case "amount", "taxAmount", "totalAmount":
-		old := strings.TrimSpace(fact.Value)
-		prefix := ""
-		for _, symbol := range []string{"¥", "￥"} {
-			if strings.HasPrefix(old, symbol) {
-				prefix = symbol
-			}
-		}
-		value = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(value), "¥￥"))
-		if invoiceDecimal(value) == nil {
-			return "", fmt.Errorf("invalid invoice amount")
-		}
-		return prefix + value, nil
-	case "date":
-		layouts := []string{"2006年01月02日", "2006-01-02", "20060102", "2006/01/02"}
-		for _, layout := range layouts {
-			if _, err := time.Parse(layout, fact.Value); err == nil {
-				for _, input := range layouts {
-					if date, err := time.Parse(input, value); err == nil {
-						return date.Format(layout), nil
-					}
-				}
-				return "", fmt.Errorf("invalid invoice date")
-			}
-		}
-		return "", fmt.Errorf("invoice date display format is unknown")
-	}
-	return value, nil
-}
-
-// invoiceNormalizedFactBinding 归一化标引命名空间并解析公共字段绑定
-// 入参: invoice 发票, fact 原始事实
-// 返回: InvoiceBinding 字段关联, bool 是否命中
-func invoiceNormalizedFactBinding(invoice Invoice, fact InvoiceFact) (InvoiceBinding, bool) {
-	if fact.Namespace == structureNamespaceEInvoice2016 || fact.Namespace == InvoiceStandardEDRM2019 {
-		fact.Namespace = invoice.Standard
-	}
-	return invoiceEDRMFactBinding(invoice, fact)
 }
 
 // ReadInvoice 读取当前文档及版本声明的发票，字段路径相对导出XML，标引按对象引用提取文本

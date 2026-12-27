@@ -1999,6 +1999,9 @@ func (e *Editor) Snapshot(ctx context.Context) (*Editor, error) {
 			maps.Copy(snapshot.source.retiredAttachments, retiredTags)
 		}
 		snapshot.source.removedAttachments = maps.Clone(e.source.removedAttachments)
+		snapshot.source.retiredTemplates = maps.Clone(e.source.retiredTemplates)
+		snapshot.source.structureObjects = cloneNestedMap(e.source.structureObjects)
+		snapshot.source.structureStarts = cloneNestedMap(e.source.structureStarts)
 	}
 	return snapshot, nil
 }
@@ -2826,11 +2829,20 @@ func (e *Editor) copySnapshotArchive(ctx context.Context, source *zip.Reader) (*
 // 入参: ctx 取消上下文, target 保存目标, options 输出配置
 // 返回: int64 输出字节数, error 保存错误
 func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOptions) (n int64, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if target == nil {
 		return 0, ErrSaveTarget
 	}
-	if _, err := normalizeDocumentFormat(options.Format); err != nil {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
 		return 0, err
+	}
+	if format != FormatOFD {
+		if _, err := e.resolveDocumentFormatPassword(format, options); err != nil {
+			return 0, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -2839,9 +2851,13 @@ func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOpt
 	if err != nil {
 		return 0, err
 	}
+	committed := false
 	defer func() {
-		if err != nil {
-			err = errors.Join(err, writer.Abort())
+		if !committed {
+			abortErr := writer.Abort()
+			if err != nil {
+				err = errors.Join(err, abortErr)
+			}
 		}
 	}()
 	n, err = e.WriteToWithOptions(ctx, writer, options)
@@ -2851,7 +2867,9 @@ func (e *Editor) saveOutput(ctx context.Context, target Output, options WriteOpt
 	if err = ctx.Err(); err != nil {
 		return n, err
 	}
-	return n, writer.Commit()
+	err = writer.Commit()
+	committed = true
+	return n, err
 }
 
 // writePagesTo 按指定顺序将页面另存为独立OFD，不修改当前文档或撤销记录
@@ -2903,6 +2921,7 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 	}
 	defer reader.Close()
 	selected := NewEditor()
+	selected.SetRuntime(e.runtime)
 	selected.SetCompatibility(e.compatibility)
 	selected.SetRenderBackends(e.backends)
 	selected.SetFontDirs(e.fontDirs...)
@@ -2931,7 +2950,7 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 		}
 	}
 	if e.output != nil {
-		return selected.WriteToWithOptions(e.output.ctx, writer, WriteOptions{Compression: e.output.options})
+		return selected.WriteToWithOptions(e.output.ctx, writer, WriteOptions{Compression: e.output.options, OutputPassword: e.output.outputPassword, AllowDecrypted: e.output.allowDecrypted})
 	}
 	return selected.WriteTo(writer)
 }

@@ -7527,15 +7527,15 @@ func (v *svgPageVisitor) fillPattern(path GeometryPath, evenOdd bool, clip *Geom
 	endXF := math.Ceil((box.X+box.W)/xstep) + 1
 	startYF := math.Floor((box.Y-pattern.Height)/ystep) - 1
 	endYF := math.Ceil((box.Y+box.H)/ystep) + 1
-	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+	if !patternTileBoundsValid(startXF, endXF, startYF, endYF) {
 		return fmt.Errorf("invalid pattern bounds")
 	}
 	countX, countY := endXF-startXF+1, endYF-startYF+1
 	if countX <= 0 || countY <= 0 {
 		return nil
 	}
-	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
-		return fmt.Errorf("pattern tile count exceeds limit")
+	if !finite(countX * countY) {
+		return fmt.Errorf("invalid pattern bounds")
 	}
 	patternAlpha := fillAlphaByte(pattern.Alpha)
 	if patternAlpha == 0 {
@@ -8471,7 +8471,7 @@ func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point
 			}
 			var buffer bytes.Buffer
 			if err := gfxgo.EncodePNGContext(v.ctx, &renderCtxWriter{ctx: v.ctx, w: &buffer}, img, gfxgo.PNGEncodeOptions{
-				CompressionLevel: pngLevel,
+				CompressionLevel: gfxPNGCompressionLevel(pngLevel),
 				Workers:          pngWorkers,
 				Encoder:          enc,
 			}); err != nil {

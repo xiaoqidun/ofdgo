@@ -51,6 +51,7 @@ type ooxDirectRenderConfig struct {
 	htmlOptions        HTMLOptions
 	useDefaultBackends bool
 	hasOnPageText      bool
+	outPassword        []byte
 }
 
 // ooxDirectPDFImageRef 保存已写入流式PDF的去重图像XObject名称、引用与像素尺寸
@@ -136,6 +137,7 @@ func ooxDirectResolveRenderConfig(rt *Runtime, options ConvertOptions) (ooxDirec
 	}
 	r := NewRenderer(&Reader{runtime: rt}, options.RendererOptions...)
 	if err := r.compatibility.Validate(); err != nil {
+		_ = r.Close()
 		return ooxDirectRenderConfig{}, err
 	}
 	if options.Backends != nil {
@@ -156,6 +158,7 @@ func ooxDirectResolveRenderConfig(rt *Runtime, options ConvertOptions) (ooxDirec
 		htmlOptions:        htmlOpts,
 		useDefaultBackends: rendererUsesDefaultBackends(r.backends),
 		hasOnPageText:      r.OnPageText != nil,
+		outPassword:        slices.Clone(r.outputPassword),
 	}, nil
 }
 
@@ -411,6 +414,13 @@ func convertOOXDirect(ctx context.Context, input *Input, size int64, writer io.W
 	if err != nil {
 		return true, report, err
 	}
+	defer cfg.release()
+	if len(outPassword) == 0 && len(cfg.outPassword) > 0 {
+		if !formatSupportsPasswordEncryption(format) {
+			return true, report, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
+		}
+		outPassword = cfg.outPassword
+	}
 	if !cfg.useDefaultBackends || cfg.hasOnPageText {
 		return false, report, nil
 	}
@@ -428,7 +438,44 @@ func convertOOXDirect(ctx context.Context, input *Input, size int64, writer io.W
 	}
 }
 
-// ooxDirectResolveAutoHTMLMode 为OOX逐页导出在HTMLModeAuto下按整份文档统一判定HTML模式，避免同文档跨页模式分裂
+// ooxDirectMapPPTXLoadedSlideIndices 将PagesInfo逻辑页列表映射为已加载幻灯片与SlideTimeline对应的零基下标
+// 入参: infos 逻辑页元数据切片
+// 返回: []int 与infos等长的已加载幻灯片下标切片，无法匹配项为-1
+func ooxDirectMapPPTXLoadedSlideIndices(infos []ooxgo.PageInfo) []int {
+	out := make([]int, len(infos))
+	byPart := make(map[string]int, len(infos))
+	byOrig := make(map[int]int, len(infos))
+	nextIdx := 0
+	for i, info := range infos {
+		if part := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(info.PartPath), "/")); part != "" {
+			if idx, ok := byPart[part]; ok {
+				out[i] = idx
+				continue
+			}
+			byPart[part] = nextIdx
+			if info.SlideIndex >= 0 {
+				byOrig[info.SlideIndex] = nextIdx
+			}
+			out[i] = nextIdx
+			nextIdx++
+			continue
+		}
+		if info.SlideIndex >= 0 {
+			if idx, ok := byOrig[info.SlideIndex]; ok {
+				out[i] = idx
+				continue
+			}
+			byOrig[info.SlideIndex] = nextIdx
+			out[i] = nextIdx
+			nextIdx++
+			continue
+		}
+		out[i] = -1
+	}
+	return out
+}
+
+// ooxDirectResolveAutoHTMLMode 为OOX直出HTML在HTMLModeAuto下按最新ooxgo规则统一判定目标模式，兼容跳过隐藏页后的幻灯片索引映射
 // 入参: ctx 取消上下文, rd ooxgo阅读器, format 源文档格式, indices 选中的零基页索引列表
 // 返回: ooxgo.HTMLMode 统一后的HTML导出模式
 func ooxDirectResolveAutoHTMLMode(ctx context.Context, rd *ooxgo.Reader, format string, indices []int) ooxgo.HTMLMode {
@@ -438,14 +485,26 @@ func ooxDirectResolveAutoHTMLMode(ctx context.Context, rd *ooxgo.Reader, format 
 	if len(indices) > 1 {
 		return ooxgo.HTMLModeSlides
 	}
-	info, err := rd.PageInfo(ctx, indices[0])
-	if err != nil || info.IsNotes {
+	infos, err := rd.PagesInfo(ctx)
+	if err != nil || indices[0] < 0 || indices[0] >= len(infos) {
 		return ooxgo.HTMLModeFixed
 	}
-	if tl, tlErr := rd.SlideTimeline(ctx, info.SlideIndex); tlErr == nil && tl != nil {
+	info := infos[indices[0]]
+	if info.IsNotes {
+		return ooxgo.HTMLModeFixed
+	}
+	loadedMap := ooxDirectMapPPTXLoadedSlideIndices(infos)
+	loadedIdx := loadedMap[indices[0]]
+	if loadedIdx < 0 {
+		return ooxgo.HTMLModeFixed
+	}
+	if tl, tlErr := rd.SlideTimeline(ctx, loadedIdx); tlErr == nil && tl != nil {
 		if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
 			return ooxgo.HTMLModeSlides
 		}
+	}
+	if pres, pErr := rd.PresentationContext(ctx); pErr == nil && pres != nil && loadedIdx < len(pres.Slides) && pres.Slides[loadedIdx] != nil && pres.Slides[loadedIdx].Transition != nil {
+		return ooxgo.HTMLModeSlides
 	}
 	return ooxgo.HTMLModeFixed
 }
@@ -491,36 +550,37 @@ func ooxDirectResolveHTMLIncludeNotes(ctx context.Context, rd *ooxgo.Reader, for
 	if pErr != nil || pres == nil {
 		return true
 	}
+	loadedMap := ooxDirectMapPPTXLoadedSlideIndices(infos)
 	notesPageCovered := make(map[int]bool)
 	slideSelected := make(map[int]bool)
+	slideInfoHasNotes := make(map[int]bool)
 	for _, idx := range subPages {
 		if idx < 0 || idx >= len(infos) {
 			continue
 		}
 		info := infos[idx]
-		if info.IsNotes {
-			notesPageCovered[info.SlideIndex] = true
-		} else {
-			slideSelected[info.SlideIndex] = true
-		}
-	}
-	for slideIdx := range slideSelected {
-		if slideIdx < 0 || slideIdx >= len(pres.Slides) || pres.Slides[slideIdx] == nil {
+		loadedIdx := loadedMap[idx]
+		if loadedIdx < 0 {
 			continue
 		}
-		sl := pres.Slides[slideIdx]
+		if info.IsNotes {
+			notesPageCovered[loadedIdx] = true
+		} else {
+			slideSelected[loadedIdx] = true
+			if info.HasNotes {
+				slideInfoHasNotes[loadedIdx] = true
+			}
+		}
+	}
+	for loadedIdx := range slideSelected {
+		if loadedIdx < 0 || loadedIdx >= len(pres.Slides) || pres.Slides[loadedIdx] == nil {
+			continue
+		}
+		sl := pres.Slides[loadedIdx]
 		if len(sl.Comments) > 0 {
 			return true
 		}
-		if (sl.HasNotes() || ooxDirectSlideHasMediaElement(sl.NotesElements)) && !notesPageCovered[slideIdx] {
-			return true
-		}
-	}
-	for slideIdx := range notesPageCovered {
-		if slideIdx < 0 || slideIdx >= len(pres.Slides) || pres.Slides[slideIdx] == nil {
-			continue
-		}
-		if len(pres.Slides[slideIdx].Comments) > 0 {
+		if (slideInfoHasNotes[loadedIdx] || sl.HasNotes() || ooxDirectSlideHasMediaElement(sl.NotesElements)) && !notesPageCovered[loadedIdx] {
 			return true
 		}
 	}
@@ -534,7 +594,7 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 	warnings := newOOXWarningCollector()
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(rt, cfg.renderer)
 	includeNotes := options.OOXImport.IncludeNotesSlides
-	openOpts := ooxBuildOpenOptions(input, password, decrypter, options.Strict, options.SkipHiddenSlides, includeNotes, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts := ooxBuildOpenOptions(rt, input, password, decrypter, options.Strict, options.SkipHiddenSlides, includeNotes, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
 	ooxDoc, err := ooxgo.OpenContext(ctx, input, size, openOpts...)
 	if err != nil {
 		return report, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
@@ -645,7 +705,7 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 			return ooxRenderer.ExportHTML(ctx, target, ooxgo.HTMLOptions{
 				Title:                 htmlOpts.Title,
 				Lang:                  htmlOpts.Lang,
-				Mode:                  ooxMode,
+				Mode:                  effectiveMode,
 				Generator:             ofdCreator,
 				IncludeOutline:        includeOutlinePtr,
 				IncludeNotes:          includeNotesPanel,
@@ -850,7 +910,7 @@ func ooxMatchXLSXPageSheets(ranges []ooxgo.SheetPageRange, pageIndices []int) ma
 func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, writer io.Writer, format string, options ConvertOptions, rt *Runtime, cfg ooxDirectRenderConfig, password []byte, decrypter crypto.Decrypter, outPassword []byte, encryptedOOX bool, report ConvertReport, progress func(string, int, int) error) (bool, ConvertReport, error) {
 	warnings := newOOXWarningCollector()
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(rt, cfg.renderer)
-	openOpts := ooxBuildOpenOptions(input, password, decrypter, options.Strict, false, false, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts := ooxBuildOpenOptions(rt, input, password, decrypter, options.Strict, false, false, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
 	ooxDoc, err := ooxgo.OpenContext(ctx, input, size, openOpts...)
 	if err != nil {
 		return true, report, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
@@ -863,12 +923,12 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 	if actual != format {
 		return false, report, nil
 	}
+	if options.FontMode != FontKeep || options.Compression.Mode == CompressionLossy || ooxExportOptionsActive(options.OOXExport) || ooxImportTransformsSameFormat(actual, options.OOXImport) {
+		return false, report, nil
+	}
 	hasPageSelect := options.Pages != nil || strings.TrimSpace(options.PageRange) != ""
 	hasSheetFilter := actual == FormatXLSX && len(options.OOXImport.SheetFilter) > 0
 	if actual == FormatDOCX && hasPageSelect {
-		return false, report, nil
-	}
-	if actual == FormatPPTX && options.OOXImport.IncludeNotesSlides {
 		return false, report, nil
 	}
 	compLevel, hasCompLevel := options.Compression.zipFlateLevel()
@@ -877,9 +937,25 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 		writeOpts = append(writeOpts, ooxgo.WithCompressionLevel(compLevel))
 	}
 	if len(outPassword) > 0 {
+		encPwd := slices.Clone(outPassword)
+		defer clear(encPwd)
 		writeOpts = append(writeOpts, ooxgo.WithEncryption(ooxgo.EncryptionOptions{
-			Password: outPassword,
+			Password: encPwd,
 		}))
+	}
+	canSkipUnchanged := !hasPageSelect && !hasSheetFilter && !(actual == FormatPPTX && options.SkipHiddenSlides) && !encryptedOOX && !hasCompLevel && len(outPassword) == 0
+	if options.SkipUnchanged && canSkipUnchanged {
+		pageCount, pErr := ooxDoc.PageCount(ctx)
+		if pErr != nil {
+			return true, report, pErr
+		}
+		report.Pages = pageCount
+		report.Unchanged = true
+		ooxDirectFinalizeReport(ctx, &report, ooxDoc, warnings, options.OOXImport)
+		return true, report, ctx.Err()
+	}
+	if writer == nil {
+		return true, report, fmt.Errorf("missing output writer")
 	}
 	countingWriter := convertWriter{ctx: ctx, writer: writer, count: &report.Bytes}
 	bufferedOut, flushOut, releaseOut := acquireConvertOutput(writer, countingWriter)
@@ -939,15 +1015,15 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 		if wErr != nil {
 			return true, report, wErr
 		}
+		sheetRanges, rErr := ooxDoc.SheetPageRanges(ctx)
+		if hasPageSelect && rErr != nil {
+			return true, report, rErr
+		}
 		keepNames := make(map[string]bool)
 		if hasSheetFilter {
 			keepNames = ooxFilterXLSXSheetNames(wb, options.OOXImport.SheetFilter)
 		}
 		if hasPageSelect {
-			sheetRanges, rErr := ooxDoc.SheetPageRanges(ctx)
-			if rErr != nil {
-				return true, report, rErr
-			}
 			pageKeepNames := ooxMatchXLSXPageSheets(sheetRanges, pageIndices)
 			if hasSheetFilter {
 				for name := range keepNames {
@@ -972,7 +1048,19 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 		if hasPageSelect {
 			report.Pages = len(pageIndices)
 		} else {
-			report.Pages = len(wb.Sheets)
+			keptPages := 0
+			for _, rg := range sheetRanges {
+				if keepNames[rg.SheetName] && rg.PageCount > 0 {
+					keptPages += rg.PageCount
+				}
+			}
+			if keptPages > 0 {
+				report.Pages = keptPages
+			} else if totalPages > 0 {
+				report.Pages = totalPages
+			} else {
+				report.Pages = len(wb.Sheets)
+			}
 		}
 		if err := progress("write", 0, report.Pages); err != nil {
 			return true, report, err
@@ -990,14 +1078,8 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 		if err := progress("write", 0, report.Pages); err != nil {
 			return true, report, err
 		}
-		hasOOXOpts := ooxImportOptionsActive(options.OOXImport) || ooxExportOptionsActive(options.OOXExport)
 		switch {
-		case !encryptedOOX && !hasCompLevel && len(outPassword) == 0 && !hasOOXOpts:
-			if options.SkipUnchanged {
-				report.Unchanged = true
-				ooxDirectFinalizeReport(ctx, &report, ooxDoc, warnings, options.OOXImport)
-				return true, report, nil
-			}
+		case !encryptedOOX && !hasCompLevel && len(outPassword) == 0:
 			if _, err := io.Copy(bufferedOut, io.NewSectionReader(input, 0, size)); err != nil {
 				return true, report, err
 			}
@@ -1274,7 +1356,7 @@ func ooxExifSourceCoord(dx, dy, w, h, orientation int) (int, int) {
 	}
 }
 
-// ooxApplyExifOrientation 按EXIF方向(2..8)旋转或翻转已解码图像以还原正向显示像素，常见像素格式走切片直操快路径
+// ooxApplyExifOrientation 按EXIF方向(2..8)旋转或翻转已解码图像以还原正向显示像素，常见像素格式基于Bounds偏移直操快路径
 // 入参: src 原始解码图像, orientation EXIF方向编号
 // 返回: image.Image 方向矫正后的图像
 func ooxApplyExifOrientation(src image.Image, orientation int) image.Image {
@@ -1290,18 +1372,18 @@ func ooxApplyExifOrientation(src image.Image, orientation int) image.Image {
 	if orientation >= 5 {
 		dw, dh = h, w
 	}
+	minX, minY := b.Min.X, b.Min.Y
 	switch s := src.(type) {
 	case *image.NRGBA:
 		dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
 		dstPix := dst.Pix
 		dstStride := dst.Stride
 		srcPix := s.Pix
-		srcStride := s.Stride
 		for dy := range dh {
 			dRow := dy * dstStride
 			for dx := range dw {
 				sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
-				si := sy*srcStride + sx*4
+				si := s.PixOffset(minX+sx, minY+sy)
 				di := dRow + dx*4
 				dstPix[di] = srcPix[si]
 				dstPix[di+1] = srcPix[si+1]
@@ -1315,12 +1397,11 @@ func ooxApplyExifOrientation(src image.Image, orientation int) image.Image {
 		dstPix := dst.Pix
 		dstStride := dst.Stride
 		srcPix := s.Pix
-		srcStride := s.Stride
 		for dy := range dh {
 			dRow := dy * dstStride
 			for dx := range dw {
 				sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
-				si := sy*srcStride + sx*4
+				si := s.PixOffset(minX+sx, minY+sy)
 				di := dRow + dx*4
 				dstPix[di] = srcPix[si]
 				dstPix[di+1] = srcPix[si+1]
@@ -1333,16 +1414,14 @@ func ooxApplyExifOrientation(src image.Image, orientation int) image.Image {
 		dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
 		dstPix := dst.Pix
 		dstStride := dst.Stride
-		yStride := s.YStride
 		yPix := s.Y
 		cbPix := s.Cb
 		crPix := s.Cr
-		minX, minY := b.Min.X, b.Min.Y
 		for dy := range dh {
 			dRow := dy * dstStride
 			for dx := range dw {
 				sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
-				yi := sy*yStride + sx
+				yi := s.YOffset(minX+sx, minY+sy)
 				ci := s.COffset(minX+sx, minY+sy)
 				r, g, bl := color.YCbCrToRGB(yPix[yi], cbPix[ci], crPix[ci])
 				di := dRow + dx*4
@@ -1358,7 +1437,7 @@ func ooxApplyExifOrientation(src image.Image, orientation int) image.Image {
 	for dy := range dh {
 		for dx := range dw {
 			sx, sy := ooxExifSourceCoord(dx, dy, w, h, orientation)
-			dst.Set(dx, dy, src.At(b.Min.X+sx, b.Min.Y+sy))
+			dst.Set(dx, dy, src.At(minX+sx, minY+sy))
 		}
 	}
 	return dst
@@ -1425,7 +1504,7 @@ func ooxDirectTryRawJPEGImage(ctx context.Context, data []byte) *codecpdf.RawIma
 func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Writer, options ConvertOptions, rt *Runtime, cfg ooxDirectRenderConfig, password []byte, decrypter crypto.Decrypter, outPassword []byte, report ConvertReport, progress func(string, int, int) error) (ConvertReport, error) {
 	warnings := newOOXWarningCollector()
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(rt, cfg.renderer)
-	openOpts := ooxBuildOpenOptions(input, password, decrypter, options.Strict, options.SkipHiddenSlides, options.OOXImport.IncludeNotesSlides, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts := ooxBuildOpenOptions(rt, input, password, decrypter, options.Strict, options.SkipHiddenSlides, options.OOXImport.IncludeNotesSlides, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
 	ooxDoc, err := ooxgo.OpenContext(ctx, input, size, openOpts...)
 	if err != nil {
 		return report, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
@@ -1485,8 +1564,10 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 		compressLevel = zlib.BestCompression
 	}
 	var commonMediaBox pdfgo.Array
+	var commonWidthPt, commonHeightPt float64
 	if sameSize {
-		commonMediaBox = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(pageWidthsPt[0]), pdfgo.Real(pageHeightsPt[0])}
+		commonWidthPt, commonHeightPt = pageWidthsPt[0], pageHeightsPt[0]
+		commonMediaBox = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(commonWidthPt), pdfgo.Real(commonHeightPt)}
 	}
 	var enc *pdfgo.EncryptionOptions
 	if len(outPassword) > 0 {
@@ -1576,7 +1657,7 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 			"Contents":  contentRef,
 			"Resources": resRef,
 		}
-		if commonMediaBox == nil || math.Abs(wPt-pageWidthsPt[0]) > 1e-3 || math.Abs(hPt-pageHeightsPt[0]) > 1e-3 {
+		if commonMediaBox == nil || math.Abs(wPt-commonWidthPt) > 1e-3 || math.Abs(hPt-commonHeightPt) > 1e-3 {
 			pageDict["MediaBox"] = pdfgo.Array{pdfgo.Integer(0), pdfgo.Integer(0), pdfgo.Real(wPt), pdfgo.Real(hPt)}
 		}
 		if compiled.usesTransparency {
@@ -1781,6 +1862,139 @@ func ooxSFNTPhysicalStyle(sfnt *basefont.SFNT) (bool, bool) {
 // 返回: bool 是否含三维属性
 func ooxDirectImageHas3D(img *ooxgo.SceneImage) bool {
 	return img != nil && (img.Scene3D != nil || img.Shape3D != nil)
+}
+
+// ooxDirectHashImage 直接遍历图像像素缓冲计算SHA-256去重摘要，避免非RGBA图像触发二次PNG编码回退
+// 入参: img 解码后的源图像
+// 返回: [32]byte 像素内容摘要
+func ooxDirectHashImage(img image.Image) [32]byte {
+	var zero [32]byte
+	if img == nil {
+		return zero
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return zero
+	}
+	hasher := sha256.New()
+	var hdr [12]byte
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(w))
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(h))
+	writeRows := func(tag uint32, pix []byte, stride, rowBytes int, pixOffset func(x, y int) int) [32]byte {
+		binary.LittleEndian.PutUint32(hdr[0:4], tag)
+		_, _ = hasher.Write(hdr[:])
+		if stride == rowBytes && pixOffset(b.Min.X, b.Min.Y) == 0 && len(pix) == h*rowBytes {
+			_, _ = hasher.Write(pix)
+		} else {
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				off := pixOffset(b.Min.X, y)
+				if off >= 0 && off+rowBytes <= len(pix) {
+					_, _ = hasher.Write(pix[off : off+rowBytes])
+				}
+			}
+		}
+		var out [32]byte
+		copy(out[:], hasher.Sum(nil))
+		return out
+	}
+	switch im := img.(type) {
+	case *image.RGBA:
+		return writeRows(1, im.Pix, im.Stride, w*4, im.PixOffset)
+	case *image.NRGBA:
+		return writeRows(2, im.Pix, im.Stride, w*4, im.PixOffset)
+	case *image.Gray:
+		return writeRows(3, im.Pix, im.Stride, w, im.PixOffset)
+	case *image.RGBA64:
+		return writeRows(4, im.Pix, im.Stride, w*8, im.PixOffset)
+	case *image.NRGBA64:
+		return writeRows(5, im.Pix, im.Stride, w*8, im.PixOffset)
+	case *image.Gray16:
+		return writeRows(6, im.Pix, im.Stride, w*2, im.PixOffset)
+	case *image.CMYK:
+		return writeRows(7, im.Pix, im.Stride, w*4, im.PixOffset)
+	case *image.YCbCr:
+		binary.LittleEndian.PutUint32(hdr[0:4], 8)
+		_, _ = hasher.Write(hdr[:])
+		var ratioBuf [4]byte
+		binary.LittleEndian.PutUint32(ratioBuf[:], uint32(im.SubsampleRatio))
+		_, _ = hasher.Write(ratioBuf[:])
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			off := im.YOffset(b.Min.X, y)
+			if off >= 0 && off+w <= len(im.Y) {
+				_, _ = hasher.Write(im.Y[off : off+w])
+			}
+		}
+		var prevRowOff = -1
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			rowOff := im.COffset(b.Min.X, y)
+			if rowOff == prevRowOff {
+				continue
+			}
+			prevRowOff = rowOff
+			rowEnd := im.COffset(b.Max.X-1, y) + 1
+			if rowOff >= 0 && rowEnd >= rowOff && rowEnd <= len(im.Cb) && rowEnd <= len(im.Cr) {
+				_, _ = hasher.Write(im.Cb[rowOff:rowEnd])
+				_, _ = hasher.Write(im.Cr[rowOff:rowEnd])
+			}
+		}
+		var out [32]byte
+		copy(out[:], hasher.Sum(nil))
+		return out
+	case *image.Paletted:
+		binary.LittleEndian.PutUint32(hdr[0:4], 9)
+		_, _ = hasher.Write(hdr[:])
+		palBuf := make([]byte, 4+len(im.Palette)*8)
+		binary.LittleEndian.PutUint32(palBuf[0:4], uint32(len(im.Palette)))
+		for i, c := range im.Palette {
+			r, g, bl, a := c.RGBA()
+			base := 4 + i*8
+			binary.LittleEndian.PutUint16(palBuf[base:base+2], uint16(r))
+			binary.LittleEndian.PutUint16(palBuf[base+2:base+4], uint16(g))
+			binary.LittleEndian.PutUint16(palBuf[base+4:base+6], uint16(bl))
+			binary.LittleEndian.PutUint16(palBuf[base+6:base+8], uint16(a))
+		}
+		_, _ = hasher.Write(palBuf)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			off := im.PixOffset(b.Min.X, y)
+			if off >= 0 && off+w <= len(im.Pix) {
+				_, _ = hasher.Write(im.Pix[off : off+w])
+			}
+		}
+		var out [32]byte
+		copy(out[:], hasher.Sum(nil))
+		return out
+	}
+	binary.LittleEndian.PutUint32(hdr[0:4], 10)
+	_, _ = hasher.Write(hdr[:])
+	rowBuf := make([]byte, w*8)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := range w {
+			r, g, bl, a := img.At(b.Min.X+x, y).RGBA()
+			base := x * 8
+			binary.LittleEndian.PutUint16(rowBuf[base:base+2], uint16(r))
+			binary.LittleEndian.PutUint16(rowBuf[base+2:base+4], uint16(g))
+			binary.LittleEndian.PutUint16(rowBuf[base+4:base+6], uint16(bl))
+			binary.LittleEndian.PutUint16(rowBuf[base+6:base+8], uint16(a))
+		}
+		_, _ = hasher.Write(rowBuf)
+	}
+	var out [32]byte
+	copy(out[:], hasher.Sum(nil))
+	return out
+}
+
+// release 释放直通配置持有的渲染器并清零临时输出口令缓冲
+func (c *ooxDirectRenderConfig) release() {
+	if c == nil {
+		return
+	}
+	clear(c.outPassword)
+	c.outPassword = nil
+	if c.renderer != nil {
+		_ = c.renderer.Close()
+		c.renderer = nil
+	}
 }
 
 // zlibLevel 返回gfxgo.ZlibWriter有效的压缩级别(0..9)
@@ -2079,16 +2293,11 @@ func (b *ooxDirectPDFPageBuilder) renderOffscreenAndDraw(boundsPt gfxgo.Rect, op
 	if boundsPt.Empty() || len(elems) == 0 {
 		return nil
 	}
-	dpi := b.session.fallbackDPI
-	wPx := int(math.Ceil(boundsPt.Width() * dpi / 72.0))
-	hPx := int(math.Ceil(boundsPt.Height() * dpi / 72.0))
-	if wPx <= 0 || hPx <= 0 {
+	_, _, effScale, ok := ooxClampRasterSize(boundsPt.Width(), boundsPt.Height(), b.session.fallbackDPI)
+	if !ok {
 		return nil
 	}
-	if wPx > ooxMaxOffscreenRasterDim || hPx > ooxMaxOffscreenRasterDim {
-		scale := min(float64(ooxMaxOffscreenRasterDim)/float64(wPx), float64(ooxMaxOffscreenRasterDim)/float64(hPx))
-		dpi *= scale
-	}
+	dpi := effScale * 72.0
 	tr := gfxgo.Transparent
 	opts := ooxgo.RenderOptions{
 		DPI:        dpi,
@@ -2105,6 +2314,41 @@ func (b *ooxDirectPDFPageBuilder) renderOffscreenAndDraw(boundsPt gfxgo.Rect, op
 	return b.drawDecodedImage(rgba, nil, boundsPt, gfxgo.Identity(), opacity, clips)
 }
 
+// collectSubLinks 遍历即将走离屏光栅化通道的透明组子元素树并保留组内文本超链接热区
+// 入参: elems 组内子场景元素切片, baseMat 外层已合并的组变换矩阵
+func (b *ooxDirectPDFPageBuilder) collectSubLinks(elems []ooxgo.SceneElement, baseMat gfxgo.Matrix) {
+	if len(elems) == 0 {
+		return
+	}
+	matStack := []gfxgo.Matrix{baseMat}
+	for _, el := range elems {
+		cur := matStack[len(matStack)-1]
+		switch el.Kind {
+		case ooxgo.SceneElementGroupPush:
+			next := cur
+			if el.Group != nil {
+				next = ooxCombineMatrix(cur, el.Group.Matrix)
+			}
+			matStack = append(matStack, next)
+		case ooxgo.SceneElementGroupPop:
+			if len(matStack) > 1 {
+				matStack = matStack[:len(matStack)-1]
+			}
+		case ooxgo.SceneElementText:
+			if t := el.Text; t != nil {
+				if uri := strings.TrimSpace(t.LinkURI); uri != "" && t.Width > 0 && t.Height > 0 {
+					matPt := ooxCombineMatrix(cur, t.Matrix)
+					b.links = append(b.links, ooxDirectPDFPageLink{
+						rectPt:     gfxgo.RectXYWH(t.X, t.Y, t.Width, t.Height).Transform(matPt),
+						uri:        uri,
+						targetPage: -1,
+					})
+				}
+			}
+		}
+	}
+}
+
 // drawDecodedImage 将解码图像或直通图像流编码为去重PDF Image XObject并绘制至目标局部pt矩形
 // 入参: img 解码图像（raw非nil时可为nil）, raw 原始直通流, fullRectPt 局部pt坐标目标矩形, matPt 局部到页面pt矩阵, opacity 累计不透明度, clips 裁剪栈
 // 返回: error 编码或写入错误
@@ -2115,20 +2359,8 @@ func (b *ooxDirectPDFPageBuilder) drawDecodedImage(img image.Image, raw *codecpd
 	var sum [32]byte
 	if raw != nil {
 		sum = sha256.Sum256(raw.Data)
-	} else if rgba, ok := img.(*image.RGBA); ok {
-		h := sha256.New()
-		var hdr [8]byte
-		binary.LittleEndian.PutUint32(hdr[0:4], uint32(rgba.Bounds().Dx()))
-		binary.LittleEndian.PutUint32(hdr[4:8], uint32(rgba.Bounds().Dy()))
-		_, _ = h.Write(hdr[:])
-		_, _ = h.Write(rgba.Pix)
-		sum = [32]byte(h.Sum(nil))
 	} else {
-		var tmp bytes.Buffer
-		if err := gfxgo.EncodePNG(&tmp, img, gfxgo.PNGEncodeOptions{CompressionLevel: 1}); err != nil {
-			return err
-		}
-		sum = sha256.Sum256(tmp.Bytes())
+		sum = ooxDirectHashImage(img)
 	}
 	worldRect := fullRectPt.Transform(matPt)
 	var target image.Point
@@ -2214,6 +2446,7 @@ func (b *ooxDirectPDFPageBuilder) emitElements(elems []ooxgo.SceneElement, initS
 								if err := b.renderOffscreenAndDraw(rb, cur.opacity, clipStack, wrapped); err != nil {
 									return err
 								}
+								b.collectSubLinks(sub, grpMat)
 								i = popIdx
 								continue
 							}

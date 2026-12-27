@@ -29,9 +29,6 @@ import (
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
-// maxPatternTiles 限制单次底纹填充展开的最大平铺单元数，防止极小步长引发拒绝服务
-const maxPatternTiles = 262144
-
 // sharedSmallImageThreshold 定义无需二次出现即纳入共享Surface缓存的小图像像素字节阈值
 const sharedSmallImageThreshold = 512 << 10
 
@@ -92,6 +89,18 @@ type semanticCompiler struct {
 	gfxNonSRGB                           bool
 	gfxPatterns                          map[gfxPatternSceneKey]*gfxgo.Scene
 	gfxStampStack                        map[stampContentKey]bool
+}
+
+// patternTileBoundsValid 校验底纹平铺起止网格索引是否为有限值且处于安全整数范围，防止整型转换溢出
+// 入参: startXF 起始列, endXF 结束列, startYF 起始行, endYF 结束行
+// 返回: bool 网格范围是否安全有效
+func patternTileBoundsValid(startXF, endXF, startYF, endYF float64) bool {
+	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+		return false
+	}
+	const minTile = float64(math.MinInt / 2)
+	const maxTile = float64(math.MaxInt / 2)
+	return startXF >= minTile && endXF <= maxTile && startYF >= minTile && endYF <= maxTile
 }
 
 // newSemanticCompiler 绑定当前字体和几何能力
@@ -1765,15 +1774,15 @@ func (c *semanticCompiler) fillPattern(clip GeometryPath, pattern *PatternPaint,
 	endXF := math.Ceil((box.X+box.W)/xstep) + 1
 	startYF := math.Floor((box.Y-pattern.Height)/ystep) - 1
 	endYF := math.Ceil((box.Y+box.H)/ystep) + 1
-	if !finite(startXF) || !finite(endXF) || !finite(startYF) || !finite(endYF) {
+	if !patternTileBoundsValid(startXF, endXF, startYF, endYF) {
 		return fmt.Errorf("invalid pattern bounds")
 	}
 	countX, countY := endXF-startXF+1, endYF-startYF+1
 	if countX <= 0 || countY <= 0 {
 		return nil
 	}
-	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
-		return fmt.Errorf("pattern tile count exceeds limit")
+	if !finite(countX * countY) {
+		return fmt.Errorf("invalid pattern bounds")
 	}
 	patternAlpha := fillAlphaByte(pattern.Alpha)
 	if patternAlpha == 0 {

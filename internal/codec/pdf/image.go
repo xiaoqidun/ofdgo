@@ -42,6 +42,7 @@ var cmykRowBufPool sync.Pool
 type cmykZlibStreamWriter struct {
 	dst   *bytes.Buffer
 	fw    *gfxgo.FlateWriter
+	level int
 	adler uint32
 }
 
@@ -118,6 +119,42 @@ func EncodeCMYKTIFFWithReader(ctx context.Context, reader *pdfgo.Reader, source 
 	if err != nil {
 		return nil, err
 	}
+	return EncodeCMYKTIFFComponents(ctx, reader, source, components, 6)
+}
+
+// TryEncodeDirectCMYKFlateTIFF 尝试对满足单级Flate条件的8位无遮罩四色图像执行零解压TIFF封壳
+// 入参: ctx 取消上下文, reader 可选PDF阅读器, source PDF源图像
+// 返回: []byte 封壳TIFF字节, bool 是否命中直通, error 取消或不可恢复错误
+func TryEncodeDirectCMYKFlateTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.Image) ([]byte, bool, error) {
+	if ctx == nil || source == nil || source.ImageMask {
+		return nil, false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	family, err := source.ColorSpaceFamily()
+	if err != nil || family != "DeviceCMYK" && family != "ICCBased" {
+		return nil, false, err
+	}
+	if family == "ICCBased" {
+		count, err := source.ColorSpaceComponents()
+		if err != nil || count != 4 {
+			return nil, false, err
+		}
+	}
+	return tryDirectCMYKFlateTIFF(ctx, reader, source, family)
+}
+
+// EncodeCMYKTIFFComponents 将已解码的四色图像分量按指定Deflate等级无损编码为多Strip水平差分TIFF
+// 入参: ctx 取消上下文, reader 可选PDF阅读器, source PDF源图像, components 已解码四色分量视图, flateLevel Deflate压缩等级(1至9)
+// 返回: []byte 含ICC和非预乘透明度的TIFF，非四色图像为nil, error 编码或取消错误
+func EncodeCMYKTIFFComponents(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.Image, components *pdfgo.ImageComponents, flateLevel int) ([]byte, error) {
+	if ctx == nil || source == nil || components == nil {
+		return nil, fmt.Errorf("missing CMYK image context or components")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if components.Space == nil || components.Space.Model != "DeviceCMYK" || components.Space.Components() != 4 || components.ColorantSpace != nil {
 		return nil, nil
 	}
@@ -126,16 +163,19 @@ func EncodeCMYKTIFFWithReader(ctx context.Context, reader *pdfgo.Reader, source 
 	if width <= 0 || height <= 0 || width > int(^uint(0)>>1)/10 || uint64(width) > uint64(^uint32(0))/10 || uint64(height) > uint64(^uint32(0)) {
 		return nil, fmt.Errorf("invalid CMYK TIFF dimensions")
 	}
+	if flateLevel < 1 || flateLevel > 9 {
+		flateLevel = 6
+	}
 	profile := components.Space.ICCProfile(source.Intent)
 	if source.BitsPerComponent <= 8 && isDefaultCMYKDecode(reader, source.Decode) {
-		data, ok, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, 4, 8)
+		data, ok, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, 4, 8, flateLevel)
 		if err != nil {
 			return nil, err
 		}
 		if ok {
 			return data, nil
 		}
-		data, ok, err = encodeCMYKTIFFPixels(ctx, components, width, height, profile, 5, 8)
+		data, ok, err = encodeCMYKTIFFPixels(ctx, components, width, height, profile, 5, 8, flateLevel)
 		if err != nil {
 			return nil, err
 		}
@@ -143,7 +183,7 @@ func EncodeCMYKTIFFWithReader(ctx context.Context, reader *pdfgo.Reader, source 
 			return data, nil
 		}
 	}
-	data, _, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, 5, 16)
+	data, _, err := encodeCMYKTIFFPixels(ctx, components, width, height, profile, 5, 16, flateLevel)
 	return data, err
 }
 
@@ -624,13 +664,17 @@ func ImageProcessColorants(image *pdfgo.Image) ([4]bool, bool, error) {
 	return mask, mask != ([4]bool{}), nil
 }
 
-// acquireCMYKZlib 从gfxgo全局强热池借用高速DEFLATE并初始化RFC 1950 zlib流写入器
-// 入参: dst 输出缓冲
+// acquireCMYKZlib 从gfxgo全局强热池借用指定等级高速DEFLATE并初始化RFC 1950 zlib流写入器
+// 入参: dst 输出缓冲, level Deflate压缩等级
 // 返回: *cmykZlibStreamWriter 压缩写入器
-func acquireCMYKZlib(dst *bytes.Buffer) *cmykZlibStreamWriter {
+func acquireCMYKZlib(dst *bytes.Buffer, level int) *cmykZlibStreamWriter {
+	if level < 1 || level > 9 {
+		level = 6
+	}
 	return &cmykZlibStreamWriter{
 		dst:   dst,
-		fw:    gfxgo.AcquireFlateWriter(dst, 6),
+		fw:    gfxgo.AcquireFlateWriter(dst, level),
+		level: level,
 		adler: 1,
 	}
 }
@@ -677,9 +721,9 @@ func updateAdler32(s uint32, p []byte) uint32 {
 }
 
 // encodeCMYKTIFFPixels 默认启用Tag 317=2水平差分与多Strip压缩编码CMYK无损TIFF，预留头部避免二次拷贝
-// 入参: ctx 取消上下文, components 四色分量视图, width 图像宽度, height 图像高度, profile 可选ICC配置, samples 通道数(4或5), depth 位深(8或16)
+// 入参: ctx 取消上下文, components 四色分量视图, width 图像宽度, height 图像高度, profile 可选ICC配置, samples 通道数(4或5), depth 位深(8或16), flateLevel Deflate压缩等级
 // 返回: []byte TIFF字节, bool 是否完成编码, error 编码或取消错误
-func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, samples, depth int) ([]byte, bool, error) {
+func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, samples, depth, flateLevel int) ([]byte, bool, error) {
 	eightBit := depth == 8
 	pixelBytes := samples * (depth / 8)
 	cmyk8Pix, cmyk8Stride, hasCMYK8 := []byte(nil), 0, false
@@ -734,7 +778,7 @@ func encodeCMYKTIFFPixels(ctx context.Context, components *pdfgo.ImageComponents
 	if !eightBit && !hasPix16 {
 		rowRaw16 = make([]uint16, width*5)
 	}
-	writer := acquireCMYKZlib(buf)
+	writer := acquireCMYKZlib(buf, flateLevel)
 	defer releaseCMYKZlib(writer)
 	bounds := components.Rect
 	for s := range stripCount {
@@ -1532,13 +1576,22 @@ func (s *NativeImage) NRGBA64At(x, y int) color.NRGBA64 {
 	return color.NRGBA64{R: uint16(math.Round(rgb[0] * 65535)), G: uint16(math.Round(rgb[1] * 65535)), B: uint16(math.Round(rgb[2] * 65535)), A: uint16(math.Round(alpha * 65535))}
 }
 
-// Reset 重置zlib流并写入标准两字节默认压缩头
+// Reset 重置zlib流并写入对应压缩等级的标准两字节头
 // 入参: dst 目标输出缓冲
 func (w *cmykZlibStreamWriter) Reset(dst *bytes.Buffer) {
 	w.dst = dst
 	w.adler = 1
 	dst.WriteByte(0x78)
-	dst.WriteByte(0x9c)
+	switch {
+	case w.level <= 1:
+		dst.WriteByte(0x01)
+	case w.level < 6:
+		dst.WriteByte(0x5e)
+	case w.level < 9:
+		dst.WriteByte(0x9c)
+	default:
+		dst.WriteByte(0xda)
+	}
 	w.fw.Reset(dst)
 }
 

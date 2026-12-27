@@ -115,34 +115,6 @@ type editorMemoryFontCollector struct {
 	hasResourceRef bool
 }
 
-// AddFont 注册OpenType字体，集合字体按索引提取，重复资源复用标识，引用后写入文档
-// 入参: file 字体文件, index 集合内字体索引，单字体为0
-// 返回: string 字体资源标识, error 错误信息
-func (e *Editor) AddFont(file FontFile, index int) (string, error) {
-	id, err := e.addFontFile(file, index)
-	if err == nil {
-		e.pinResource(id)
-	}
-	return id, err
-}
-
-// AddExternalFont 注册不含字体文件的名称引用，重复注册复用标识，由阅读环境匹配
-// 入参: name 字体名称
-// 返回: string 字体资源标识, error 错误信息
-func (e *Editor) AddExternalFont(name string) (string, error) {
-	id, err := e.addExternalFont(name, "", "", false, false)
-	if err == nil {
-		e.pinResource(id)
-	}
-	return id, err
-}
-
-// FontRevision 返回当前源字体原地升级版本计数
-// 返回: uint64 字体升级修订号
-func (e *Editor) FontRevision() uint64 {
-	return e.fontRevision
-}
-
 // newEditorFontUsage 创建字体用字记录
 // 返回: *editorFontUsage 用字记录
 func newEditorFontUsage() *editorFontUsage {
@@ -538,6 +510,159 @@ func editorFontOS2Style(parsed *FontResource) (uint16, uint16, bool) {
 	return binary.BigEndian.Uint16(os2[4:6]), binary.BigEndian.Uint16(os2[6:8]), true
 }
 
+// parseUint16Decimal 零分配解析无符号十进制16位整数
+// 入参: s 十进制数字文本
+// 返回: uint16 解析结果, bool 是否合法且不溢出
+func parseUint16Decimal(s string) (uint16, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	var v uint32
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + uint32(c-'0')
+		if v > 65535 {
+			return 0, false
+		}
+	}
+	return uint16(v), true
+}
+
+// readerProtectedChecker 构造按需缓存的签名与历史版本保护路径判定器
+// 入参: ctx 取消上下文, reader 目标阅读器
+// 返回: func(string) (bool, error) 路径是否受保护判定函数
+func readerProtectedChecker(ctx context.Context, reader *Reader) func(string) (bool, error) {
+	var protectedFiles map[string]bool
+	var versionProtected map[string]bool
+	checked := false
+	safe := true
+	return func(name string) (bool, error) {
+		if !checked {
+			checked = true
+			var err error
+			protectedFiles, err = reader.signatureReferenceFiles(ctx, -1)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
+				safe = false
+				return true, nil
+			}
+			if reader.packageVersioned() {
+				versionProtected, err = reader.versionPreservedFiles(ctx)
+				if err != nil {
+					if ctx.Err() != nil {
+						return false, ctx.Err()
+					}
+					safe = false
+					return true, nil
+				}
+			}
+		}
+		if !safe {
+			return true, nil
+		}
+		clean := cleanPackagePath(name)
+		resolved := reader.resolvePackagePath(name)
+		return protectedFiles[clean] || protectedFiles[resolved] || versionProtected[clean] || versionProtected[resolved], nil
+	}
+}
+
+// markReferenceFilesUnsafe 将扫描引用中以非版本或资源定义方式引用的字体文件路径标记为不安全
+// 入参: usage 字体路径用字表, references 扫描引用集合, resolve 路径归一化函数
+func markReferenceFilesUnsafe(usage map[string]*editorFontUsage, references map[string]*editorResourceRefs, resolve func(string) string) {
+	markUnsafe := func(name string) {
+		if resolve != nil {
+			if font := usage[resolve(name)]; font != nil {
+				font.unsafe = true
+			}
+		}
+		if font := usage[name]; font != nil {
+			font.unsafe = true
+		}
+	}
+	for _, source := range references {
+		for name := range source.files {
+			if !source.versions[name] {
+				markUnsafe(name)
+			}
+		}
+		for _, definition := range source.definitions {
+			for name := range definition.files {
+				markUnsafe(name)
+			}
+		}
+	}
+}
+
+// remapCGTransformGlyphs 按紧凑子集GID重映射表替换CGTransform.Glyphs中的字形编号，保持数量与顺序不变
+// 入参: raw 原始字形编号列表, remap 原GID到新GID映射表
+// 返回: string 重映射后的空格分隔字形编号序列
+func remapCGTransformGlyphs(raw string, remap map[uint16]uint16) string {
+	if raw == "" || len(remap) == 0 {
+		return raw
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	first := true
+	var numBuf [8]byte
+	for pos := 0; pos < len(raw); {
+		tok, next := nextField(raw, pos, true)
+		pos = next
+		if tok == "" {
+			break
+		}
+		v, ok := parseUint16Decimal(tok)
+		if !ok {
+			return raw
+		}
+		mapped, ok := remap[v]
+		if !ok {
+			return raw
+		}
+		if !first {
+			out.WriteByte(' ')
+		}
+		first = false
+		out.Write(strconv.AppendUint(numBuf[:0], uint64(mapped), 10))
+	}
+	if first {
+		return raw
+	}
+	return out.String()
+}
+
+// AddFont 注册OpenType字体，集合字体按索引提取，重复资源复用标识，引用后写入文档
+// 入参: file 字体文件, index 集合内字体索引，单字体为0
+// 返回: string 字体资源标识, error 错误信息
+func (e *Editor) AddFont(file FontFile, index int) (string, error) {
+	id, err := e.addFontFile(file, index)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
+}
+
+// AddExternalFont 注册不含字体文件的名称引用，重复注册复用标识，由阅读环境匹配
+// 入参: name 字体名称
+// 返回: string 字体资源标识, error 错误信息
+func (e *Editor) AddExternalFont(name string) (string, error) {
+	id, err := e.addExternalFont(name, "", "", false, false)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
+}
+
+// FontRevision 返回当前源字体原地升级版本计数
+// 返回: uint64 字体升级修订号
+func (e *Editor) FontRevision() uint64 {
+	return e.fontRevision
+}
+
 // addFontFile 内部解析并注册OpenType字体，不标记为调用方持久持有资源
 // 入参: file 字体文件, index 集合内字体索引，单字体为0
 // 返回: string 字体资源标识, error 错误信息
@@ -617,27 +742,6 @@ func (e *Editor) addExternalFont(name, family, charset string, bold, italic bool
 	e.fontRenderer = nil
 	e.markFontChange(id, false)
 	return id, nil
-}
-
-// parseUint16Decimal 零分配解析无符号十进制16位整数
-// 入参: s 十进制数字文本
-// 返回: uint16 解析结果, bool 是否合法且不溢出
-func parseUint16Decimal(s string) (uint16, bool) {
-	if len(s) == 0 {
-		return 0, false
-	}
-	var v uint32
-	for i := range len(s) {
-		c := s[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		v = v*10 + uint32(c-'0')
-		if v > 65535 {
-			return 0, false
-		}
-	}
-	return uint16(v), true
 }
 
 // text 收集TextCode字符和CGTransform显式字形，异常编号使该字体保持原样
@@ -929,6 +1033,9 @@ func (e *Editor) invalidateSourceFontCache(customTagsOnly bool) {
 		e.sourceFontIndex.epoch = e.sourceEpoch
 		e.sourceFontIndex.customTagsDirty = true
 		return
+	}
+	if e.sourceFontIndex != nil && e.sourceFontIndex.scan != nil {
+		e.sourceFontIndex.scan.release()
 	}
 	e.sourceFontIndex = nil
 }
@@ -1369,46 +1476,6 @@ func (e *Editor) hasPageOrContentChanges() bool {
 	return false
 }
 
-// readerProtectedChecker 构造按需缓存的签名与历史版本保护路径判定器
-// 入参: ctx 取消上下文, reader 目标阅读器
-// 返回: func(string) (bool, error) 路径是否受保护判定函数
-func readerProtectedChecker(ctx context.Context, reader *Reader) func(string) (bool, error) {
-	var protectedFiles map[string]bool
-	var versionProtected map[string]bool
-	checked := false
-	safe := true
-	return func(name string) (bool, error) {
-		if !checked {
-			checked = true
-			var err error
-			protectedFiles, err = reader.signatureReferenceFiles(ctx, -1)
-			if err != nil {
-				if ctx.Err() != nil {
-					return false, ctx.Err()
-				}
-				safe = false
-				return true, nil
-			}
-			if reader.packageVersioned() {
-				versionProtected, err = reader.versionPreservedFiles(ctx)
-				if err != nil {
-					if ctx.Err() != nil {
-						return false, ctx.Err()
-					}
-					safe = false
-					return true, nil
-				}
-			}
-		}
-		if !safe {
-			return true, nil
-		}
-		clean := cleanPackagePath(name)
-		resolved := reader.resolvePackagePath(name)
-		return protectedFiles[clean] || protectedFiles[resolved] || versionProtected[clean] || versionProtected[resolved], nil
-	}
-}
-
 // retainMaterializedFonts 在重建快照后安全迁移已物化及升级字体，受保护或已被替换的升级字体不保留旧完整缓存
 // 入参: ctx 取消上下文, source 修改前的编辑状态
 // 返回: bool 是否存在已物化内嵌字体, error 读取或取消错误
@@ -1535,33 +1602,6 @@ func (r *editorResourceRefs) fontUsage(id string) *editorFontUsage {
 		r.fonts[id] = newEditorFontUsage()
 	}
 	return r.fonts[id]
-}
-
-// markReferenceFilesUnsafe 将扫描引用中以非版本或资源定义方式引用的字体文件路径标记为不安全
-// 入参: usage 字体路径用字表, references 扫描引用集合, resolve 路径归一化函数
-func markReferenceFilesUnsafe(usage map[string]*editorFontUsage, references map[string]*editorResourceRefs, resolve func(string) string) {
-	markUnsafe := func(name string) {
-		if resolve != nil {
-			if font := usage[resolve(name)]; font != nil {
-				font.unsafe = true
-			}
-		}
-		if font := usage[name]; font != nil {
-			font.unsafe = true
-		}
-	}
-	for _, source := range references {
-		for name := range source.files {
-			if !source.versions[name] {
-				markUnsafe(name)
-			}
-		}
-		for _, definition := range source.definitions {
-			for name := range definition.files {
-				markUnsafe(name)
-			}
-		}
-	}
 }
 
 // subsetFonts 仅解析实际引用的新增字体，合并用字后裁剪保存结果，保留完整编辑字体
@@ -2347,41 +2387,4 @@ func (e *Editor) collectTextFontUsagePtr(ctx context.Context, obj *TextObject, u
 		}
 	}
 	return nil
-}
-
-// remapCGTransformGlyphs 按紧凑子集GID重映射表替换CGTransform.Glyphs中的字形编号，保持数量与顺序不变
-// 入参: raw 原始字形编号列表, remap 原GID到新GID映射表
-// 返回: string 重映射后的空格分隔字形编号序列
-func remapCGTransformGlyphs(raw string, remap map[uint16]uint16) string {
-	if raw == "" || len(remap) == 0 {
-		return raw
-	}
-	var out strings.Builder
-	out.Grow(len(raw))
-	first := true
-	var numBuf [8]byte
-	for pos := 0; pos < len(raw); {
-		tok, next := nextField(raw, pos, true)
-		pos = next
-		if tok == "" {
-			break
-		}
-		v, ok := parseUint16Decimal(tok)
-		if !ok {
-			return raw
-		}
-		mapped, ok := remap[v]
-		if !ok {
-			return raw
-		}
-		if !first {
-			out.WriteByte(' ')
-		}
-		first = false
-		out.Write(strconv.AppendUint(numBuf[:0], uint64(mapped), 10))
-	}
-	if first {
-		return raw
-	}
-	return out.String()
 }

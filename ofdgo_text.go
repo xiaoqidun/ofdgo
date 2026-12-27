@@ -98,86 +98,6 @@ type configuredTextShaper struct {
 	options TextShapeOptions
 }
 
-// lookup 按单调递增的字符偏移查找对应变换，保留同位置后写覆盖语义
-// 入参: pos 文本对象内字符偏移
-// 返回: textGlyphTransformEntry 匹配变换, bool 是否命中
-func (c *textGlyphTransformCursor) lookup(pos int) (textGlyphTransformEntry, bool) {
-	if c == nil || len(c.entries) == 0 {
-		return textGlyphTransformEntry{}, false
-	}
-	if c.index >= len(c.entries) || c.entries[c.index].CodePosition > pos {
-		c.index = 0
-	}
-	for c.index < len(c.entries) && c.entries[c.index].CodePosition < pos {
-		c.index++
-	}
-	if c.index < len(c.entries) && c.entries[c.index].CodePosition == pos {
-		return c.entries[c.index], true
-	}
-	return textGlyphTransformEntry{}, false
-}
-
-// glyphsInto 复用目标缓冲切片使用线性游标将文本字符与CGTransform展开为绘制字形列表
-// 入参: dst 复用目标切片, runes 文本字符, codeOffset 文本编码偏移
-// 返回: []textGlyph 绘制字形列表
-func (c *textGlyphTransformCursor) glyphsInto(dst []textGlyph, runes []rune, codeOffset int) []textGlyph {
-	if c == nil || len(c.entries) == 0 {
-		if cap(dst) < len(runes) {
-			return textRuneGlyphs(runes)
-		}
-		dst = dst[:len(runes)]
-		for i, r := range runes {
-			dst[i] = textGlyph{Text: string(r), GlyphID: -1}
-		}
-		return dst
-	}
-	glyphs := dst[:0]
-	if cap(glyphs) < len(runes) {
-		glyphs = make([]textGlyph, 0, len(runes))
-	}
-	for i := 0; i < len(runes); {
-		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
-			glyphs = append(glyphs, entry.Glyphs...)
-			i += entry.CodeCount
-			continue
-		}
-		glyphs = append(glyphs, textGlyph{Text: string(runes[i]), GlyphID: -1})
-		i++
-	}
-	return glyphs
-}
-
-// spans 使用线性游标将绘制字形映射到原文字符区间，零map查找
-// 入参: runes 原文字符, codeOffset 文本编码偏移
-// 返回: [][2]int 每个字形对应的字符起止位置
-func (c *textGlyphTransformCursor) spans(runes []rune, codeOffset int) [][2]int {
-	spans := make([][2]int, 0, len(runes))
-	if c == nil || len(c.entries) == 0 {
-		for i := range runes {
-			spans = append(spans, [2]int{i, i + 1})
-		}
-		return spans
-	}
-	for i := 0; i < len(runes); {
-		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
-			if entry.CodeCount == len(entry.Glyphs) {
-				for k := range entry.Glyphs {
-					spans = append(spans, [2]int{i + k, i + k + 1})
-				}
-			} else {
-				for range entry.Glyphs {
-					spans = append(spans, [2]int{i, i + entry.CodeCount})
-				}
-			}
-			i += entry.CodeCount
-			continue
-		}
-		spans = append(spans, [2]int{i, i + 1})
-		i++
-	}
-	return spans
-}
-
 // parseHex4Code 解析4位十六进制ASCII字符为uint16
 // 入参: s 长度不少于4的字符串
 // 返回: uint16 解析数值, bool 是否合法十六进制
@@ -370,353 +290,6 @@ func textCodeText(value string) string {
 	return string(textCodeRunes(value))
 }
 
-// Text 获取定位后的文字，横向换行以换行符分隔，字形索引以占位字符表示
-// 返回: string 原文
-func (obj TextObject) Text() string {
-	if len(obj.TextCode) == 0 {
-		return ""
-	}
-	if len(obj.TextCode) == 1 {
-		code := obj.TextCode[0]
-		if code.Index == "" {
-			return textCodeText(code.Value)
-		}
-		return "\uFFFC"
-	}
-	lines := newTextLineScanner(obj)
-	var text strings.Builder
-	for _, code := range obj.TextCode {
-		if lines.next(code) {
-			text.WriteByte('\n')
-		}
-		if code.Index == "" {
-			text.WriteString(textCodeText(code.Value))
-		} else {
-			text.WriteRune('\uFFFC')
-		}
-	}
-	return text.String()
-}
-
-// UnmarshalXML 解析标准文字节点，保留跨TextCode的字形位置映射并统一为对象内全局字符索引
-// 入参: decoder XML解码器, start 起始节点
-// 返回: error 解码错误
-func (obj *TextObject) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	return obj.unmarshalXMLDepth(decoder, start, 0)
-}
-
-// unmarshalXMLDepth 按裁剪嵌套深度限制解析标准文字节点
-// 入参: decoder XML解码器, start 起始节点, depth 当前裁剪嵌套深度
-// 返回: error 解码错误
-func (obj *TextObject) unmarshalXMLDepth(decoder *xml.Decoder, start xml.StartElement, depth int) error {
-	type pendingTransform struct {
-		item       CGTransform
-		afterCodes int
-	}
-	var value TextObject
-	for _, attr := range start.Attr {
-		if attr.Name.Space != "" {
-			continue
-		}
-		switch attr.Name.Local {
-		case "ID":
-			value.ID = attr.Value
-		case "Name":
-			value.Name = attr.Value
-		case "Boundary":
-			value.Boundary = attr.Value
-		case "DrawParam":
-			value.DrawParam = attr.Value
-		case "LineWidth":
-			v, err := parseXMLFloat(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.LineWidth = v
-			value.LineWidthSet = v == 0
-		case "Cap":
-			value.Cap = attr.Value
-		case "DashPattern":
-			value.DashPattern = attr.Value
-			value.DashPatternSet = attr.Value == ""
-		case "DashOffset":
-			v, err := parseXMLFloat(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.DashOffset = &v
-		case "Join":
-			value.Join = attr.Value
-		case "MiterLimit":
-			v, err := parseXMLFloat(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.MiterLimit = v
-			value.MiterLimitSet = v == 0
-		case "Font":
-			value.Font = attr.Value
-		case "Size":
-			v, err := parseXMLFloat(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Size = v
-		case "Weight":
-			v, err := parseXMLInt(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Weight = v
-			value.WeightSet = true
-		case "Italic":
-			v, err := parseXMLBool(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Italic = v
-			value.ItalicSet = true
-		case "HScale":
-			v, err := parseXMLFloat(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.HScale = v
-		case "ReadDirection":
-			v, err := parseXMLInt(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.ReadDirection = v
-		case "CharDirection":
-			v, err := parseXMLInt(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.CharDirection = v
-		case "CTM":
-			value.CTM = attr.Value
-		case "Alpha":
-			v, err := parseXMLInt(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Alpha = &v
-		case "Visible":
-			v, err := parseXMLBool(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Visible = &v
-		case "Fill":
-			v, err := parseXMLBool(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Fill = &v
-		case "Stroke":
-			v, err := parseXMLBool(attr.Value)
-			if err != nil {
-				return err
-			}
-			value.Stroke = &v
-		}
-	}
-	var pending []pendingTransform
-	if err := decodeOFDChildren(decoder, start, func(d *xml.Decoder, node xml.StartElement) error {
-		switch node.Name.Local {
-		case "FillColor":
-			return d.DecodeElement(&value.FillColor, &node)
-		case "StrokeColor":
-			return d.DecodeElement(&value.StrokeColor, &node)
-		case "Clips":
-			var clips Clips
-			if err := clips.unmarshalXMLDepth(d, node, depth+1); err != nil {
-				return err
-			}
-			value.Clips = &clips
-			return nil
-		case "Actions":
-			return decodeOFDActions(d, node, &value.Actions)
-		case "CGTransform":
-			var item CGTransform
-			if err := d.DecodeElement(&item, &node); err != nil {
-				return err
-			}
-			pending = append(pending, pendingTransform{item: item, afterCodes: len(value.TextCode)})
-			return nil
-		case "TextCode":
-			var code TextCode
-			if err := code.UnmarshalXML(d, node); err != nil {
-				return err
-			}
-			value.TextCode = append(value.TextCode, code)
-			return nil
-		}
-		return d.Skip()
-	}); err != nil {
-		return err
-	}
-	if len(pending) != 0 && len(value.TextCode) != 0 {
-		offsets := make([]int, len(value.TextCode))
-		lengths := make([]int, len(value.TextCode))
-		total := 0
-		for i, code := range value.TextCode {
-			offsets[i] = total
-			lengths[i] = len(textCodeRunes(code.Value))
-			total += lengths[i]
-		}
-		valid := make([]CGTransform, 0, len(pending))
-		for _, entry := range pending {
-			item := entry.item
-			if item.CodePosition < 0 {
-				continue
-			}
-			pos := item.CodePosition
-			switch {
-			case entry.afterCodes == 0:
-				if pos >= total {
-					continue
-				}
-			case entry.afterCodes < len(value.TextCode):
-				segLen := lengths[entry.afterCodes]
-				if pos < segLen {
-					pos += offsets[entry.afterCodes]
-				} else if pos >= total {
-					continue
-				}
-			default:
-				if pos >= total {
-					continue
-				}
-			}
-			if item.CodeCount <= 0 {
-				item.CodeCount = 1
-			}
-			if item.CodeCount > total-pos {
-				item.CodeCount = total - pos
-			}
-			if item.GlyphCount <= 0 {
-				if n := len(strings.Fields(item.Glyphs)); n > 0 {
-					item.GlyphCount = n
-				} else {
-					item.GlyphCount = 1
-				}
-			}
-			item.CodePosition = pos
-			valid = append(valid, item)
-		}
-		value.CGTransform = valid
-	}
-	*obj = value
-	return nil
-}
-
-// GetDeltaX 获取X轴偏移量数组
-// 返回: []float64 偏移量数组
-func (tc *TextCode) GetDeltaX() []float64 {
-	return parseFloats(tc.DeltaX)
-}
-
-// GetDeltaY 获取Y轴偏移量数组
-// 返回: []float64 偏移量数组
-func (tc *TextCode) GetDeltaY() []float64 {
-	return parseFloats(tc.DeltaY)
-}
-
-// UnmarshalXML 解析文字定位及原文，不使用带外部命名空间的定位属性
-// 入参: decoder XML解码器, start 文字节点
-// 返回: error 解码错误
-func (code *TextCode) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	*code = TextCode{}
-	for _, attr := range start.Attr {
-		if attr.Name.Space != "" {
-			continue
-		}
-		switch attr.Name.Local {
-		case "X":
-			code.X = attr.Value
-		case "Y":
-			code.Y = attr.Value
-		case "DeltaX":
-			code.DeltaX = attr.Value
-		case "DeltaY":
-			code.DeltaY = attr.Value
-		case "Index":
-			code.Index = attr.Value
-		}
-	}
-	text, err := decodeXMLCharData(decoder, start)
-	if err != nil {
-		return err
-	}
-	code.Value = text
-	return nil
-}
-
-// UnmarshalXML 解析字形变换，省略的字符数和字形数均取1
-// 入参: decoder XML解码器, start 变换起始节点
-// 返回: error 解码错误
-func (transform *CGTransform) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	*transform = CGTransform{CodeCount: 1, GlyphCount: 1}
-	for _, attr := range start.Attr {
-		if attr.Name.Space != "" {
-			continue
-		}
-		var target *int
-		switch attr.Name.Local {
-		case "CodePosition":
-			target = &transform.CodePosition
-		case "CodeCount":
-			target = &transform.CodeCount
-		case "GlyphCount":
-			target = &transform.GlyphCount
-		}
-		if target != nil {
-			value, err := strconv.Atoi(strings.TrimSpace(attr.Value))
-			if err != nil {
-				return err
-			}
-			*target = value
-		}
-	}
-	return decodeOFDChildren(decoder, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local == "Glyphs" {
-			return d.DecodeElement(&transform.Glyphs, &node)
-		}
-		return d.Skip()
-	})
-}
-
-// pathStyle 提取文字绘制属性和变换，供路径描边处理复用
-// 返回: PathObject 绘制属性
-func (obj TextObject) pathStyle() PathObject {
-	return PathObject{CTM: obj.CTM, DrawParam: obj.DrawParam, Alpha: obj.Alpha, Fill: obj.Fill, Stroke: obj.Stroke,
-		FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, LineWidth: obj.LineWidth, LineWidthSet: obj.LineWidthSet,
-		Cap: obj.Cap, Join: obj.Join, MiterLimit: obj.MiterLimit, MiterLimitSet: obj.MiterLimitSet, DashPattern: obj.DashPattern,
-		DashPatternSet: obj.DashPatternSet, DashOffset: obj.DashOffset}
-}
-
-// withPathStyle 替换共用绘制属性，保留文字内容、字体及定位
-// 入参: style 绘制属性
-// 返回: TextObject 修改后的文字对象
-func (obj TextObject) withPathStyle(style PathObject) TextObject {
-	obj.DrawParam, obj.Alpha, obj.Fill, obj.Stroke = style.DrawParam, style.Alpha, style.Fill, style.Stroke
-	obj.FillColor, obj.StrokeColor = style.FillColor, style.StrokeColor
-	obj.LineWidth, obj.LineWidthSet = style.LineWidth, style.LineWidthSet
-	obj.Cap, obj.Join, obj.MiterLimit = style.Cap, style.Join, style.MiterLimit
-	obj.MiterLimitSet = style.MiterLimitSet
-	obj.DashPattern, obj.DashPatternSet, obj.DashOffset = style.DashPattern, style.DashPatternSet, style.DashOffset
-	return obj
-}
-
-// textObjectFontID 获取文本对象字体ID
-// 入参: text 文本对象
-// 返回: string 字体ID
-func (r *Renderer) textObjectFontID(text TextObject) string {
-	return text.Font
-}
-
 // textGlyphFromPrepared 按已定位字体快速映射字形ID或CID为绘制字形
 // 入参: prepared 已准备字体, glyphID 字形ID或CID
 // 返回: textGlyph 绘制字形
@@ -779,180 +352,6 @@ func appendParsedTextGlyphs(dst []textGlyph, prepared *PreparedFont, glyphs stri
 		}
 	}
 	return dst, added
-}
-
-// textObjectGlyphTransformCursorInto 复用调用方缓冲构建基于线性游标的有序字形变换表，零map分配
-// 入参: fontID 字体ID, text 文本对象, entriesBuf 复用变换项缓冲, poolBuf 复用字形缓冲
-// 返回: textGlyphTransformCursor 线性游标, []textGlyphTransformEntry 复用变换项切片, []textGlyph 复用字形切片
-func (r *Renderer) textObjectGlyphTransformCursorInto(fontID string, text TextObject, entriesBuf []textGlyphTransformEntry, poolBuf []textGlyph) (textGlyphTransformCursor, []textGlyphTransformEntry, []textGlyph) {
-	if fontID == "" || len(text.CGTransform) == 0 {
-		return textGlyphTransformCursor{}, entriesBuf[:0], poolBuf[:0]
-	}
-	prepared := r.preparedFontForID(fontID)
-	entries := entriesBuf[:0]
-	if cap(entries) < len(text.CGTransform) {
-		entries = make([]textGlyphTransformEntry, 0, len(text.CGTransform))
-	}
-	estGlyphs := len(text.CGTransform) * 2
-	sumGlyphs := 0
-	for _, transform := range text.CGTransform {
-		if transform.GlyphCount > 0 {
-			sumGlyphs += transform.GlyphCount
-		} else {
-			sumGlyphs++
-		}
-	}
-	if sumGlyphs > estGlyphs {
-		estGlyphs = sumGlyphs
-	}
-	pool := poolBuf[:0]
-	if cap(pool) < estGlyphs {
-		pool = make([]textGlyph, 0, estGlyphs)
-	}
-	sorted := true
-	hasDup := false
-	for _, transform := range text.CGTransform {
-		start := len(pool)
-		var count int
-		pool, count = appendParsedTextGlyphs(pool, prepared, transform.Glyphs, transform.GlyphCount)
-		if count == 0 {
-			continue
-		}
-		codeCount := transform.CodeCount
-		if codeCount <= 0 {
-			codeCount = 1
-		}
-		if len(entries) > 0 {
-			prev := entries[len(entries)-1].CodePosition
-			if transform.CodePosition < prev {
-				sorted = false
-			} else if transform.CodePosition == prev {
-				hasDup = true
-			}
-		}
-		entries = append(entries, textGlyphTransformEntry{
-			CodePosition: transform.CodePosition,
-			CodeCount:    codeCount,
-			Glyphs:       pool[start : start+count : start+count],
-		})
-	}
-	if len(entries) == 0 {
-		return textGlyphTransformCursor{}, entries[:0], pool[:0]
-	}
-	if !sorted {
-		slices.SortStableFunc(entries, func(a, b textGlyphTransformEntry) int {
-			return a.CodePosition - b.CodePosition
-		})
-		hasDup = true
-	}
-	if hasDup {
-		out := entries[:0]
-		for i := range entries {
-			if len(out) > 0 && out[len(out)-1].CodePosition == entries[i].CodePosition {
-				out[len(out)-1] = entries[i]
-			} else {
-				out = append(out, entries[i])
-			}
-		}
-		entries = out
-	}
-	return textGlyphTransformCursor{entries: entries}, entries, pool
-}
-
-// preparedFontForID 优先返回原生准备字体，未命中时回退带私用区映射的准备字体
-// 入参: fontID 字体ID
-// 返回: *PreparedFont 已准备字体
-func (r *Renderer) preparedFontForID(fontID string) *PreparedFont {
-	if prepared := r.preparedNativeFonts[fontID]; prepared != nil {
-		return prepared
-	}
-	return r.preparedFonts[fontID]
-}
-
-// textGlyphFromID 获取字形ID对应的绘制字形，原生路径优先直接返回uint16 GID
-// 入参: fontID 字体ID, glyphID 字形ID或CID
-// 返回: textGlyph 绘制字形
-func (r *Renderer) textGlyphFromID(fontID string, glyphID int) textGlyph {
-	if glyphID >= 0 && glyphID <= 0xFFFF {
-		if prepared := r.preparedFontForID(fontID); prepared != nil {
-			id := uint16(glyphID)
-			if len(prepared.cidToGID) > 0 {
-				if prepared.preferCID {
-					if gid, ok := prepared.cidToGID[id]; ok {
-						return textGlyph{GlyphID: int(gid)}
-					}
-				}
-				if prepared.numGlyphs > 0 && id < prepared.numGlyphs {
-					return textGlyph{GlyphID: int(id)}
-				}
-				if gid, ok := prepared.cidToGID[id]; ok {
-					return textGlyph{GlyphID: int(gid)}
-				}
-			}
-			if !prepared.hasPacked {
-				return textGlyph{GlyphID: glyphID}
-			}
-			if mapped, ok := r.fontGlyphRune(fontID, glyphID); ok {
-				return textGlyph{Text: string(mapped), GlyphID: -1}
-			}
-		}
-	}
-	return textGlyph{GlyphID: glyphID}
-}
-
-// fontGlyphRune 获取字形ID对应的包装字体字符
-// 入参: fontID 字体ID, glyphID 字形ID或CID
-// 返回: rune 包装字体字符, bool 是否存在
-func (r *Renderer) fontGlyphRune(fontID string, glyphID int) (rune, bool) {
-	if glyphID < 0 || glyphID > 0xFFFF {
-		return 0, false
-	}
-	id := uint16(glyphID)
-	prepared := r.preparedFonts[fontID]
-	if prepared == nil {
-		return 0, false
-	}
-	if prepared.preferCID {
-		if mapped, ok := prepared.CIDs[id]; ok {
-			return mapped, true
-		}
-	}
-	if mapped, ok := prepared.Glyphs[id]; ok {
-		return mapped, true
-	}
-	if mapped, ok := prepared.CIDs[id]; ok {
-		return mapped, true
-	}
-	return 0, false
-}
-
-// parseIndexGlyphs 解析索引字形
-// 入参: indexStr 索引字符串, fontID 字体ID
-// 返回: []textGlyph 绘制字形列表
-func (r *Renderer) parseIndexGlyphs(indexStr, fontID string) []textGlyph {
-	parts := strings.Fields(indexStr)
-	result := make([]textGlyph, 0, len(parts))
-	for _, p := range parts {
-		if startText, endText, ok := strings.Cut(p, "-"); ok {
-			if !strings.Contains(endText, "-") {
-				start, err1 := strconv.ParseUint(startText, 10, 16)
-				end, err2 := strconv.ParseUint(endText, 10, 16)
-				if err1 != nil || err2 != nil || start > end {
-					continue
-				}
-				for k := start; k <= end; k++ {
-					result = append(result, r.textGlyphFromID(fontID, int(k)))
-				}
-			}
-		} else {
-			val, err := strconv.ParseUint(p, 10, 16)
-			if err != nil {
-				continue
-			}
-			result = append(result, r.textGlyphFromID(fontID, int(val)))
-		}
-	}
-	return result
 }
 
 // NewTextPositioner 创建单个TextCode的定位器，按阅读方向应用增量位移
@@ -1069,94 +468,6 @@ func textCodeGlyphCount(code TextCode, offset int, transforms map[int][2]int) in
 	return glyphs
 }
 
-// Next 根据坐标与位移返回下一个字形原点
-// 返回: Point 字形原点
-func (p *TextPositioner) Next() Point {
-	if p.started {
-		if p.dxs.repeat > 0 || p.dxs.data != "" {
-			p.dxs.next()
-		}
-		if p.dys.repeat > 0 || p.dys.data != "" {
-			p.dys.next()
-		}
-		if p.dxs.present {
-			p.current.X += p.xSign * p.dxs.value
-		}
-		if p.dys.present {
-			p.current.Y += p.ySign * p.dys.value
-		}
-	}
-	if p.xs.repeat > 0 || p.xs.data != "" {
-		if x, ok := p.xs.next(); ok {
-			p.current.X = x
-		}
-	}
-	if p.ys.repeat > 0 || p.ys.data != "" {
-		if y, ok := p.ys.next(); ok {
-			p.current.Y = y
-		}
-	}
-	p.started = true
-	return p.current
-}
-
-// next 读取下一个定位数值
-// 返回: float64 数值, bool 是否存在
-func (v *textPositionValues) next() (float64, bool) {
-	if v.repeat > 0 {
-		v.repeat--
-		return v.value, true
-	}
-	if v.data == "" {
-		return v.value, false
-	}
-	return v.read()
-}
-
-// read 解析剩余定位字段并保存重复计数
-// 返回: float64 数值, bool 是否存在
-func (v *textPositionValues) read() (float64, bool) {
-	count, pending := 0, false
-	for field := v.field(); field != ""; field = v.field() {
-		if v.compressed && field == "g" {
-			pending = true
-			continue
-		}
-		if pending {
-			var err error
-			count, err = strconv.Atoi(field)
-			if err != nil {
-				count = 0
-			}
-			pending = false
-			continue
-		}
-		value, ok := parseOFDFloat(field)
-		if count > 0 {
-			repeat := count
-			count = 0
-			if ok {
-				v.value, v.repeat, v.present = value, repeat-1, true
-				return value, true
-			}
-			continue
-		}
-		if ok {
-			v.value, v.present = value, true
-			return value, true
-		}
-	}
-	return v.value, false
-}
-
-// field 读取定位数组中的下一个字段
-// 返回: string 数值或重复标记，无剩余字段时为空
-func (v *textPositionValues) field() string {
-	field, next := nextField(v.data, 0, true)
-	v.data = v.data[next:]
-	return field
-}
-
 // textCodeGlyphCountLinear 使用线性游标按文本段的字符起点统计实际字形数量
 // 入参: code 文本段, offset 对象内字符起点, transforms 按位置升序排列的变换列表, cursor 游标位置指针
 // 返回: int 字形数量
@@ -1211,123 +522,6 @@ func countGlyphIDFields(glyphs string, limit int) int {
 		}
 	}
 	return count
-}
-
-// glyphCount 首次需要字形范围时构建有序变换列表，后续文本段线性游标复用结果
-// 入参: code 文本段, offset 对象内字符起点
-// 返回: int 字形数量
-func (s *textLineScanner) glyphCount(code TextCode, offset int) int {
-	if len(s.pending) != 0 {
-		s.transforms = make([]textLineTransform, 0, len(s.pending))
-		sorted := true
-		hasDup := false
-		for _, transform := range s.pending {
-			if transform.CodePosition < 0 {
-				continue
-			}
-			glyphs := countGlyphIDFields(transform.Glyphs, transform.GlyphCount)
-			if glyphs <= 0 {
-				continue
-			}
-			if len(s.transforms) > 0 {
-				prev := s.transforms[len(s.transforms)-1].codePosition
-				if transform.CodePosition < prev {
-					sorted = false
-				} else if transform.CodePosition == prev {
-					hasDup = true
-				}
-			}
-			s.transforms = append(s.transforms, textLineTransform{
-				codePosition: transform.CodePosition,
-				codeCount:    max(1, transform.CodeCount),
-				glyphCount:   glyphs,
-			})
-		}
-		if !sorted {
-			slices.SortStableFunc(s.transforms, func(a, b textLineTransform) int {
-				return a.codePosition - b.codePosition
-			})
-			hasDup = true
-		}
-		if hasDup {
-			out := s.transforms[:0]
-			for _, item := range s.transforms {
-				if len(out) > 0 && out[len(out)-1].codePosition == item.codePosition {
-					out[len(out)-1] = item
-				} else {
-					out = append(out, item)
-				}
-			}
-			s.transforms = out
-		}
-		s.pending = nil
-	}
-	return textCodeGlyphCountLinear(code, offset, s.transforms, &s.cursor)
-}
-
-// next 继承文本段原点并根据实际字形范围判断是否换行
-// 入参: code 按文档顺序传入的文本段
-// 返回: bool 当前段前是否换行
-func (s *textLineScanner) next(code TextCode) bool {
-	if !s.enabled {
-		return false
-	}
-	previous, offset := s.previous, s.offset
-	prevX, okPrevX := s.prevX, s.hasPrevX
-	prevY, okPrevY := s.prevY, s.hasPrevY
-	if s.started && (len(s.pending) != 0 || len(s.transforms) != 0) {
-		s.offset += textCodeRuneCount(previous.Value)
-	}
-	var x, y float64
-	var okX, okY bool
-	if code.X == "" {
-		if okPrevX {
-			x, okX = prevX, true
-			code.X = ofdNumber(prevX)
-		} else {
-			code.X = previous.X
-		}
-	} else {
-		x, okX = firstPositionValue(code.X)
-	}
-	if code.Y == "" {
-		if okPrevY {
-			y, okY = prevY, true
-			code.Y = ofdNumber(prevY)
-		} else {
-			code.Y = previous.Y
-		}
-	} else if code.Y == previous.Y && okPrevY {
-		y, okY = prevY, true
-	} else {
-		y, okY = firstPositionValue(code.Y)
-	}
-	s.previous = code
-	s.prevX, s.hasPrevX = x, okX
-	s.prevY, s.hasPrevY = y, okY
-	if !s.started {
-		s.started, s.firstX, s.hasFirstX = true, x, okX
-		return false
-	}
-	if !okX || !s.hasFirstX || !okY || !okPrevY {
-		return false
-	}
-	if x == s.firstX && y != prevY {
-		return true
-	}
-	if !okPrevX || s.size <= 0 || y-prevY < s.size/2 || previous.DeltaY != "" || code.DeltaY != "" {
-		return false
-	}
-	count := s.glyphCount(previous, offset)
-	if count == 0 {
-		return false
-	}
-	right := prevX + s.size
-	positioner := NewTextPositioner(previous, 0)
-	for range count {
-		right = math.Max(right, positioner.Next().X+s.size)
-	}
-	return x <= right
 }
 
 // LayoutText 按自有字体度量重排横向文字，保留绘制属性，可显式启用字体塑形
@@ -1753,6 +947,812 @@ func validateTextGlyphs(obj TextObject, glyphCount int) error {
 		previous = end
 	}
 	return nil
+}
+
+// lookup 按单调递增的字符偏移查找对应变换，保留同位置后写覆盖语义
+// 入参: pos 文本对象内字符偏移
+// 返回: textGlyphTransformEntry 匹配变换, bool 是否命中
+func (c *textGlyphTransformCursor) lookup(pos int) (textGlyphTransformEntry, bool) {
+	if c == nil || len(c.entries) == 0 {
+		return textGlyphTransformEntry{}, false
+	}
+	if c.index >= len(c.entries) || c.entries[c.index].CodePosition > pos {
+		c.index = 0
+	}
+	for c.index < len(c.entries) && c.entries[c.index].CodePosition < pos {
+		c.index++
+	}
+	if c.index < len(c.entries) && c.entries[c.index].CodePosition == pos {
+		return c.entries[c.index], true
+	}
+	return textGlyphTransformEntry{}, false
+}
+
+// glyphsInto 复用目标缓冲切片使用线性游标将文本字符与CGTransform展开为绘制字形列表
+// 入参: dst 复用目标切片, runes 文本字符, codeOffset 文本编码偏移
+// 返回: []textGlyph 绘制字形列表
+func (c *textGlyphTransformCursor) glyphsInto(dst []textGlyph, runes []rune, codeOffset int) []textGlyph {
+	if c == nil || len(c.entries) == 0 {
+		if cap(dst) < len(runes) {
+			return textRuneGlyphs(runes)
+		}
+		dst = dst[:len(runes)]
+		for i, r := range runes {
+			dst[i] = textGlyph{Text: string(r), GlyphID: -1}
+		}
+		return dst
+	}
+	glyphs := dst[:0]
+	if cap(glyphs) < len(runes) {
+		glyphs = make([]textGlyph, 0, len(runes))
+	}
+	for i := 0; i < len(runes); {
+		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
+			glyphs = append(glyphs, entry.Glyphs...)
+			i += entry.CodeCount
+			continue
+		}
+		glyphs = append(glyphs, textGlyph{Text: string(runes[i]), GlyphID: -1})
+		i++
+	}
+	return glyphs
+}
+
+// spans 使用线性游标将绘制字形映射到原文字符区间，零map查找
+// 入参: runes 原文字符, codeOffset 文本编码偏移
+// 返回: [][2]int 每个字形对应的字符起止位置
+func (c *textGlyphTransformCursor) spans(runes []rune, codeOffset int) [][2]int {
+	spans := make([][2]int, 0, len(runes))
+	if c == nil || len(c.entries) == 0 {
+		for i := range runes {
+			spans = append(spans, [2]int{i, i + 1})
+		}
+		return spans
+	}
+	for i := 0; i < len(runes); {
+		if entry, ok := c.lookup(codeOffset + i); ok && i+entry.CodeCount <= len(runes) {
+			if entry.CodeCount == len(entry.Glyphs) {
+				for k := range entry.Glyphs {
+					spans = append(spans, [2]int{i + k, i + k + 1})
+				}
+			} else {
+				for range entry.Glyphs {
+					spans = append(spans, [2]int{i, i + entry.CodeCount})
+				}
+			}
+			i += entry.CodeCount
+			continue
+		}
+		spans = append(spans, [2]int{i, i + 1})
+		i++
+	}
+	return spans
+}
+
+// Text 获取定位后的文字，横向换行以换行符分隔，字形索引以占位字符表示
+// 返回: string 原文
+func (obj TextObject) Text() string {
+	if len(obj.TextCode) == 0 {
+		return ""
+	}
+	if len(obj.TextCode) == 1 {
+		code := obj.TextCode[0]
+		if code.Index == "" {
+			return textCodeText(code.Value)
+		}
+		return "\uFFFC"
+	}
+	lines := newTextLineScanner(obj)
+	var text strings.Builder
+	for _, code := range obj.TextCode {
+		if lines.next(code) {
+			text.WriteByte('\n')
+		}
+		if code.Index == "" {
+			text.WriteString(textCodeText(code.Value))
+		} else {
+			text.WriteRune('\uFFFC')
+		}
+	}
+	return text.String()
+}
+
+// UnmarshalXML 解析标准文字节点，保留跨TextCode的字形位置映射并统一为对象内全局字符索引
+// 入参: decoder XML解码器, start 起始节点
+// 返回: error 解码错误
+func (obj *TextObject) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
+	return obj.unmarshalXMLDepth(decoder, start, 0)
+}
+
+// unmarshalXMLDepth 按裁剪嵌套深度限制解析标准文字节点
+// 入参: decoder XML解码器, start 起始节点, depth 当前裁剪嵌套深度
+// 返回: error 解码错误
+func (obj *TextObject) unmarshalXMLDepth(decoder *xml.Decoder, start xml.StartElement, depth int) error {
+	type pendingTransform struct {
+		item       CGTransform
+		afterCodes int
+	}
+	var value TextObject
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "ID":
+			value.ID = attr.Value
+		case "Name":
+			value.Name = attr.Value
+		case "Boundary":
+			value.Boundary = attr.Value
+		case "DrawParam":
+			value.DrawParam = attr.Value
+		case "LineWidth":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.LineWidth = v
+			value.LineWidthSet = v == 0
+		case "Cap":
+			value.Cap = attr.Value
+		case "DashPattern":
+			value.DashPattern = attr.Value
+			value.DashPatternSet = attr.Value == ""
+		case "DashOffset":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.DashOffset = &v
+		case "Join":
+			value.Join = attr.Value
+		case "MiterLimit":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.MiterLimit = v
+			value.MiterLimitSet = v == 0
+		case "Font":
+			value.Font = attr.Value
+		case "Size":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Size = v
+		case "Weight":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Weight = v
+			value.WeightSet = true
+		case "Italic":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Italic = v
+			value.ItalicSet = true
+		case "HScale":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.HScale = v
+		case "ReadDirection":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.ReadDirection = v
+		case "CharDirection":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.CharDirection = v
+		case "CTM":
+			value.CTM = attr.Value
+		case "Alpha":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Alpha = &v
+		case "Visible":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Visible = &v
+		case "Fill":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Fill = &v
+		case "Stroke":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Stroke = &v
+		}
+	}
+	var pending []pendingTransform
+	if err := decodeOFDChildren(decoder, start, func(d *xml.Decoder, node xml.StartElement) error {
+		switch node.Name.Local {
+		case "FillColor":
+			return d.DecodeElement(&value.FillColor, &node)
+		case "StrokeColor":
+			return d.DecodeElement(&value.StrokeColor, &node)
+		case "Clips":
+			var clips Clips
+			if err := clips.unmarshalXMLDepth(d, node, depth+1); err != nil {
+				return err
+			}
+			value.Clips = &clips
+			return nil
+		case "Actions":
+			return decodeOFDActions(d, node, &value.Actions)
+		case "CGTransform":
+			var item CGTransform
+			if err := d.DecodeElement(&item, &node); err != nil {
+				return err
+			}
+			pending = append(pending, pendingTransform{item: item, afterCodes: len(value.TextCode)})
+			return nil
+		case "TextCode":
+			var code TextCode
+			if err := code.UnmarshalXML(d, node); err != nil {
+				return err
+			}
+			value.TextCode = append(value.TextCode, code)
+			return nil
+		}
+		return d.Skip()
+	}); err != nil {
+		return err
+	}
+	if len(pending) != 0 && len(value.TextCode) != 0 {
+		offsets := make([]int, len(value.TextCode))
+		lengths := make([]int, len(value.TextCode))
+		total := 0
+		for i, code := range value.TextCode {
+			offsets[i] = total
+			lengths[i] = len(textCodeRunes(code.Value))
+			total += lengths[i]
+		}
+		valid := make([]CGTransform, 0, len(pending))
+		for _, entry := range pending {
+			item := entry.item
+			if item.CodePosition < 0 {
+				continue
+			}
+			pos := item.CodePosition
+			switch {
+			case entry.afterCodes == 0:
+				if pos >= total {
+					continue
+				}
+			case entry.afterCodes < len(value.TextCode):
+				segLen := lengths[entry.afterCodes]
+				if pos < segLen {
+					pos += offsets[entry.afterCodes]
+				} else if pos >= total {
+					continue
+				}
+			default:
+				if pos >= total {
+					continue
+				}
+			}
+			if item.CodeCount <= 0 {
+				item.CodeCount = 1
+			}
+			if item.CodeCount > total-pos {
+				item.CodeCount = total - pos
+			}
+			if item.GlyphCount <= 0 {
+				if n := len(strings.Fields(item.Glyphs)); n > 0 {
+					item.GlyphCount = n
+				} else {
+					item.GlyphCount = 1
+				}
+			}
+			item.CodePosition = pos
+			valid = append(valid, item)
+		}
+		value.CGTransform = valid
+	}
+	*obj = value
+	return nil
+}
+
+// GetDeltaX 获取X轴偏移量数组
+// 返回: []float64 偏移量数组
+func (tc *TextCode) GetDeltaX() []float64 {
+	return parseFloats(tc.DeltaX)
+}
+
+// GetDeltaY 获取Y轴偏移量数组
+// 返回: []float64 偏移量数组
+func (tc *TextCode) GetDeltaY() []float64 {
+	return parseFloats(tc.DeltaY)
+}
+
+// UnmarshalXML 解析文字定位及原文，不使用带外部命名空间的定位属性
+// 入参: decoder XML解码器, start 文字节点
+// 返回: error 解码错误
+func (code *TextCode) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
+	*code = TextCode{}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "X":
+			code.X = attr.Value
+		case "Y":
+			code.Y = attr.Value
+		case "DeltaX":
+			code.DeltaX = attr.Value
+		case "DeltaY":
+			code.DeltaY = attr.Value
+		case "Index":
+			code.Index = attr.Value
+		}
+	}
+	text, err := decodeXMLCharData(decoder, start)
+	if err != nil {
+		return err
+	}
+	code.Value = text
+	return nil
+}
+
+// UnmarshalXML 解析字形变换，省略的字符数和字形数均取1
+// 入参: decoder XML解码器, start 变换起始节点
+// 返回: error 解码错误
+func (transform *CGTransform) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
+	*transform = CGTransform{CodeCount: 1, GlyphCount: 1}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		var target *int
+		switch attr.Name.Local {
+		case "CodePosition":
+			target = &transform.CodePosition
+		case "CodeCount":
+			target = &transform.CodeCount
+		case "GlyphCount":
+			target = &transform.GlyphCount
+		}
+		if target != nil {
+			value, err := strconv.Atoi(strings.TrimSpace(attr.Value))
+			if err != nil {
+				return err
+			}
+			*target = value
+		}
+	}
+	return decodeOFDChildren(decoder, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "Glyphs" {
+			return d.DecodeElement(&transform.Glyphs, &node)
+		}
+		return d.Skip()
+	})
+}
+
+// pathStyle 提取文字绘制属性和变换，供路径描边处理复用
+// 返回: PathObject 绘制属性
+func (obj TextObject) pathStyle() PathObject {
+	return PathObject{CTM: obj.CTM, DrawParam: obj.DrawParam, Alpha: obj.Alpha, Fill: obj.Fill, Stroke: obj.Stroke,
+		FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, LineWidth: obj.LineWidth, LineWidthSet: obj.LineWidthSet,
+		Cap: obj.Cap, Join: obj.Join, MiterLimit: obj.MiterLimit, MiterLimitSet: obj.MiterLimitSet, DashPattern: obj.DashPattern,
+		DashPatternSet: obj.DashPatternSet, DashOffset: obj.DashOffset}
+}
+
+// withPathStyle 替换共用绘制属性，保留文字内容、字体及定位
+// 入参: style 绘制属性
+// 返回: TextObject 修改后的文字对象
+func (obj TextObject) withPathStyle(style PathObject) TextObject {
+	obj.DrawParam, obj.Alpha, obj.Fill, obj.Stroke = style.DrawParam, style.Alpha, style.Fill, style.Stroke
+	obj.FillColor, obj.StrokeColor = style.FillColor, style.StrokeColor
+	obj.LineWidth, obj.LineWidthSet = style.LineWidth, style.LineWidthSet
+	obj.Cap, obj.Join, obj.MiterLimit = style.Cap, style.Join, style.MiterLimit
+	obj.MiterLimitSet = style.MiterLimitSet
+	obj.DashPattern, obj.DashPatternSet, obj.DashOffset = style.DashPattern, style.DashPatternSet, style.DashOffset
+	return obj
+}
+
+// textObjectFontID 获取文本对象字体ID
+// 入参: text 文本对象
+// 返回: string 字体ID
+func (r *Renderer) textObjectFontID(text TextObject) string {
+	return text.Font
+}
+
+// textObjectGlyphTransformCursorInto 复用调用方缓冲构建基于线性游标的有序字形变换表，零map分配
+// 入参: fontID 字体ID, text 文本对象, entriesBuf 复用变换项缓冲, poolBuf 复用字形缓冲
+// 返回: textGlyphTransformCursor 线性游标, []textGlyphTransformEntry 复用变换项切片, []textGlyph 复用字形切片
+func (r *Renderer) textObjectGlyphTransformCursorInto(fontID string, text TextObject, entriesBuf []textGlyphTransformEntry, poolBuf []textGlyph) (textGlyphTransformCursor, []textGlyphTransformEntry, []textGlyph) {
+	if fontID == "" || len(text.CGTransform) == 0 {
+		return textGlyphTransformCursor{}, entriesBuf[:0], poolBuf[:0]
+	}
+	prepared := r.preparedFontForID(fontID)
+	entries := entriesBuf[:0]
+	if cap(entries) < len(text.CGTransform) {
+		entries = make([]textGlyphTransformEntry, 0, len(text.CGTransform))
+	}
+	estGlyphs := len(text.CGTransform) * 2
+	sumGlyphs := 0
+	for _, transform := range text.CGTransform {
+		if transform.GlyphCount > 0 {
+			sumGlyphs += transform.GlyphCount
+		} else {
+			sumGlyphs++
+		}
+	}
+	if sumGlyphs > estGlyphs {
+		estGlyphs = sumGlyphs
+	}
+	pool := poolBuf[:0]
+	if cap(pool) < estGlyphs {
+		pool = make([]textGlyph, 0, estGlyphs)
+	}
+	sorted := true
+	hasDup := false
+	for _, transform := range text.CGTransform {
+		start := len(pool)
+		var count int
+		pool, count = appendParsedTextGlyphs(pool, prepared, transform.Glyphs, transform.GlyphCount)
+		if count == 0 {
+			continue
+		}
+		codeCount := transform.CodeCount
+		if codeCount <= 0 {
+			codeCount = 1
+		}
+		if len(entries) > 0 {
+			prev := entries[len(entries)-1].CodePosition
+			if transform.CodePosition < prev {
+				sorted = false
+			} else if transform.CodePosition == prev {
+				hasDup = true
+			}
+		}
+		entries = append(entries, textGlyphTransformEntry{
+			CodePosition: transform.CodePosition,
+			CodeCount:    codeCount,
+			Glyphs:       pool[start : start+count : start+count],
+		})
+	}
+	if len(entries) == 0 {
+		return textGlyphTransformCursor{}, entries[:0], pool[:0]
+	}
+	if !sorted {
+		slices.SortStableFunc(entries, func(a, b textGlyphTransformEntry) int {
+			return a.CodePosition - b.CodePosition
+		})
+		hasDup = true
+	}
+	if hasDup {
+		out := entries[:0]
+		for i := range entries {
+			if len(out) > 0 && out[len(out)-1].CodePosition == entries[i].CodePosition {
+				out[len(out)-1] = entries[i]
+			} else {
+				out = append(out, entries[i])
+			}
+		}
+		entries = out
+	}
+	return textGlyphTransformCursor{entries: entries}, entries, pool
+}
+
+// preparedFontForID 优先返回原生准备字体，未命中时回退带私用区映射的准备字体
+// 入参: fontID 字体ID
+// 返回: *PreparedFont 已准备字体
+func (r *Renderer) preparedFontForID(fontID string) *PreparedFont {
+	if prepared := r.preparedNativeFonts[fontID]; prepared != nil {
+		return prepared
+	}
+	return r.preparedFonts[fontID]
+}
+
+// textGlyphFromID 获取字形ID对应的绘制字形，原生路径优先直接返回uint16 GID
+// 入参: fontID 字体ID, glyphID 字形ID或CID
+// 返回: textGlyph 绘制字形
+func (r *Renderer) textGlyphFromID(fontID string, glyphID int) textGlyph {
+	if glyphID >= 0 && glyphID <= 0xFFFF {
+		if prepared := r.preparedFontForID(fontID); prepared != nil {
+			id := uint16(glyphID)
+			if len(prepared.cidToGID) > 0 {
+				if prepared.preferCID {
+					if gid, ok := prepared.cidToGID[id]; ok {
+						return textGlyph{GlyphID: int(gid)}
+					}
+				}
+				if prepared.numGlyphs > 0 && id < prepared.numGlyphs {
+					return textGlyph{GlyphID: int(id)}
+				}
+				if gid, ok := prepared.cidToGID[id]; ok {
+					return textGlyph{GlyphID: int(gid)}
+				}
+			}
+			if !prepared.hasPacked {
+				return textGlyph{GlyphID: glyphID}
+			}
+			if mapped, ok := r.fontGlyphRune(fontID, glyphID); ok {
+				return textGlyph{Text: string(mapped), GlyphID: -1}
+			}
+		}
+	}
+	return textGlyph{GlyphID: glyphID}
+}
+
+// fontGlyphRune 获取字形ID对应的包装字体字符
+// 入参: fontID 字体ID, glyphID 字形ID或CID
+// 返回: rune 包装字体字符, bool 是否存在
+func (r *Renderer) fontGlyphRune(fontID string, glyphID int) (rune, bool) {
+	if glyphID < 0 || glyphID > 0xFFFF {
+		return 0, false
+	}
+	id := uint16(glyphID)
+	prepared := r.preparedFonts[fontID]
+	if prepared == nil {
+		return 0, false
+	}
+	if prepared.preferCID {
+		if mapped, ok := prepared.CIDs[id]; ok {
+			return mapped, true
+		}
+	}
+	if mapped, ok := prepared.Glyphs[id]; ok {
+		return mapped, true
+	}
+	if mapped, ok := prepared.CIDs[id]; ok {
+		return mapped, true
+	}
+	return 0, false
+}
+
+// parseIndexGlyphs 解析索引字形
+// 入参: indexStr 索引字符串, fontID 字体ID
+// 返回: []textGlyph 绘制字形列表
+func (r *Renderer) parseIndexGlyphs(indexStr, fontID string) []textGlyph {
+	parts := strings.Fields(indexStr)
+	result := make([]textGlyph, 0, len(parts))
+	for _, p := range parts {
+		if startText, endText, ok := strings.Cut(p, "-"); ok {
+			if !strings.Contains(endText, "-") {
+				start, err1 := strconv.ParseUint(startText, 10, 16)
+				end, err2 := strconv.ParseUint(endText, 10, 16)
+				if err1 != nil || err2 != nil || start > end {
+					continue
+				}
+				for k := start; k <= end; k++ {
+					result = append(result, r.textGlyphFromID(fontID, int(k)))
+				}
+			}
+		} else {
+			val, err := strconv.ParseUint(p, 10, 16)
+			if err != nil {
+				continue
+			}
+			result = append(result, r.textGlyphFromID(fontID, int(val)))
+		}
+	}
+	return result
+}
+
+// Next 根据坐标与位移返回下一个字形原点
+// 返回: Point 字形原点
+func (p *TextPositioner) Next() Point {
+	if p.started {
+		if p.dxs.repeat > 0 || p.dxs.data != "" {
+			p.dxs.next()
+		}
+		if p.dys.repeat > 0 || p.dys.data != "" {
+			p.dys.next()
+		}
+		if p.dxs.present {
+			p.current.X += p.xSign * p.dxs.value
+		}
+		if p.dys.present {
+			p.current.Y += p.ySign * p.dys.value
+		}
+	}
+	if p.xs.repeat > 0 || p.xs.data != "" {
+		if x, ok := p.xs.next(); ok {
+			p.current.X = x
+		}
+	}
+	if p.ys.repeat > 0 || p.ys.data != "" {
+		if y, ok := p.ys.next(); ok {
+			p.current.Y = y
+		}
+	}
+	p.started = true
+	return p.current
+}
+
+// next 读取下一个定位数值
+// 返回: float64 数值, bool 是否存在
+func (v *textPositionValues) next() (float64, bool) {
+	if v.repeat > 0 {
+		v.repeat--
+		return v.value, true
+	}
+	if v.data == "" {
+		return v.value, false
+	}
+	return v.read()
+}
+
+// read 解析剩余定位字段并保存重复计数
+// 返回: float64 数值, bool 是否存在
+func (v *textPositionValues) read() (float64, bool) {
+	count, pending := 0, false
+	for field := v.field(); field != ""; field = v.field() {
+		if v.compressed && field == "g" {
+			pending = true
+			continue
+		}
+		if pending {
+			var err error
+			count, err = strconv.Atoi(field)
+			if err != nil {
+				count = 0
+			}
+			pending = false
+			continue
+		}
+		value, ok := parseOFDFloat(field)
+		if count > 0 {
+			repeat := count
+			count = 0
+			if ok {
+				v.value, v.repeat, v.present = value, repeat-1, true
+				return value, true
+			}
+			continue
+		}
+		if ok {
+			v.value, v.present = value, true
+			return value, true
+		}
+	}
+	return v.value, false
+}
+
+// field 读取定位数组中的下一个字段
+// 返回: string 数值或重复标记，无剩余字段时为空
+func (v *textPositionValues) field() string {
+	field, next := nextField(v.data, 0, true)
+	v.data = v.data[next:]
+	return field
+}
+
+// glyphCount 首次需要字形范围时构建有序变换列表，后续文本段线性游标复用结果
+// 入参: code 文本段, offset 对象内字符起点
+// 返回: int 字形数量
+func (s *textLineScanner) glyphCount(code TextCode, offset int) int {
+	if len(s.pending) != 0 {
+		s.transforms = make([]textLineTransform, 0, len(s.pending))
+		sorted := true
+		hasDup := false
+		for _, transform := range s.pending {
+			if transform.CodePosition < 0 {
+				continue
+			}
+			glyphs := countGlyphIDFields(transform.Glyphs, transform.GlyphCount)
+			if glyphs <= 0 {
+				continue
+			}
+			if len(s.transforms) > 0 {
+				prev := s.transforms[len(s.transforms)-1].codePosition
+				if transform.CodePosition < prev {
+					sorted = false
+				} else if transform.CodePosition == prev {
+					hasDup = true
+				}
+			}
+			s.transforms = append(s.transforms, textLineTransform{
+				codePosition: transform.CodePosition,
+				codeCount:    max(1, transform.CodeCount),
+				glyphCount:   glyphs,
+			})
+		}
+		if !sorted {
+			slices.SortStableFunc(s.transforms, func(a, b textLineTransform) int {
+				return a.codePosition - b.codePosition
+			})
+			hasDup = true
+		}
+		if hasDup {
+			out := s.transforms[:0]
+			for _, item := range s.transforms {
+				if len(out) > 0 && out[len(out)-1].codePosition == item.codePosition {
+					out[len(out)-1] = item
+				} else {
+					out = append(out, item)
+				}
+			}
+			s.transforms = out
+		}
+		s.pending = nil
+	}
+	return textCodeGlyphCountLinear(code, offset, s.transforms, &s.cursor)
+}
+
+// next 继承文本段原点并根据实际字形范围判断是否换行
+// 入参: code 按文档顺序传入的文本段
+// 返回: bool 当前段前是否换行
+func (s *textLineScanner) next(code TextCode) bool {
+	if !s.enabled {
+		return false
+	}
+	previous, offset := s.previous, s.offset
+	prevX, okPrevX := s.prevX, s.hasPrevX
+	prevY, okPrevY := s.prevY, s.hasPrevY
+	if s.started && (len(s.pending) != 0 || len(s.transforms) != 0) {
+		s.offset += textCodeRuneCount(previous.Value)
+	}
+	var x, y float64
+	var okX, okY bool
+	if code.X == "" {
+		if okPrevX {
+			x, okX = prevX, true
+			code.X = ofdNumber(prevX)
+		} else {
+			code.X = previous.X
+		}
+	} else {
+		x, okX = firstPositionValue(code.X)
+	}
+	if code.Y == "" {
+		if okPrevY {
+			y, okY = prevY, true
+			code.Y = ofdNumber(prevY)
+		} else {
+			code.Y = previous.Y
+		}
+	} else if code.Y == previous.Y && okPrevY {
+		y, okY = prevY, true
+	} else {
+		y, okY = firstPositionValue(code.Y)
+	}
+	s.previous = code
+	s.prevX, s.hasPrevX = x, okX
+	s.prevY, s.hasPrevY = y, okY
+	if !s.started {
+		s.started, s.firstX, s.hasFirstX = true, x, okX
+		return false
+	}
+	if !okX || !s.hasFirstX || !okY || !okPrevY {
+		return false
+	}
+	if x == s.firstX && y != prevY {
+		return true
+	}
+	if !okPrevX || s.size <= 0 || y-prevY < s.size/2 || previous.DeltaY != "" || code.DeltaY != "" {
+		return false
+	}
+	count := s.glyphCount(previous, offset)
+	if count == 0 {
+		return false
+	}
+	right := prevX + s.size
+	positioner := NewTextPositioner(previous, 0)
+	for range count {
+		right = math.Max(right, positioner.Next().X+s.size)
+	}
+	return x <= right
 }
 
 // ShapeText 使用固定选项塑形单行原文

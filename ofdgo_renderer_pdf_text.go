@@ -3215,8 +3215,8 @@ func (p *pdfRenderer) fillPattern(path GeometryPath, evenOdd bool, clip *Geometr
 			return patErr
 		}
 	}
-	if countX > maxPatternTiles || countY > maxPatternTiles || countX*countY > maxPatternTiles {
-		return fmt.Errorf("pattern tile count exceeds limit")
+	if !patternTileBoundsValid(startXF, endXF, startYF, endYF) || !finite(countX*countY) {
+		return fmt.Errorf("invalid pattern bounds")
 	}
 	if patternAlpha < 255 {
 		if p.BeginTransparencyGroup(patternAlpha) {

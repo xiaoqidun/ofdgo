@@ -19,13 +19,40 @@ package webui
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/ofdgo"
 )
+
+// xlsxPagedPrintKey 标识未编辑整表模式XLSX回退分页打印缓存的配置指纹
+type xlsxPagedPrintKey struct {
+	sourceInput       *ofdgo.Input
+	fontGen           uint64
+	compatibility     ofdgo.CompatibilityOptions
+	compression       ofdgo.CompressionOptions
+	dpi               float64
+	backends          ofdgo.RenderBackends
+	renderAnnotations bool
+	svgPathMerge      ofdgo.SVGPathMergeOptions
+	fontDirs          string
+}
+
+// xlsxPagedPrintCache 并发安全缓存未编辑整表模式XLSX对应的分页打印阅读器与页面尺寸
+type xlsxPagedPrintCache struct {
+	mu     sync.Mutex
+	key    xlsxPagedPrintKey
+	reader *ofdgo.Reader
+	boxes  []ofdgo.Box
+	valid  bool
+	closed bool
+}
 
 // printPageBoxFromJS 解析打印布局规划中的单页尺寸，x与y省略时默认0
 // 入参: item 页面尺寸对象
@@ -61,6 +88,250 @@ func printPageBoxFromJS(item platformValue) (ofdgo.Box, error) {
 	return ofdgo.Box{X: x, Y: y, W: wv.Float(), H: hv.Float()}, nil
 }
 
+// equal 判断两个XLSX分页打印配置指纹是否完全一致
+// 入参: other 待比较配置指纹
+// 返回: bool 是否一致
+func (k xlsxPagedPrintKey) equal(other xlsxPagedPrintKey) bool {
+	return k.sourceInput == other.sourceInput && k.fontGen == other.fontGen && k.compatibility == other.compatibility && k.compression == other.compression && k.dpi == other.dpi && sameRenderBackends(k.backends, other.backends) && k.renderAnnotations == other.renderAnnotations && k.svgPathMerge == other.svgPathMerge && k.fontDirs == other.fontDirs
+}
+
+// reset 释放当前缓存的分页打印阅读器并允许后续再次打印时重建
+// 返回: error 阅读器关闭错误
+func (c *xlsxPagedPrintCache) reset() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	reader := c.reader
+	c.reader = nil
+	c.boxes = nil
+	c.valid = false
+	c.mu.Unlock()
+	if reader != nil {
+		return reader.Close()
+	}
+	return nil
+}
+
+// closePermanent 永久关闭分页打印缓存并阻止滞后构建结果重新入驻
+// 返回: error 阅读器关闭错误
+func (c *xlsxPagedPrintCache) closePermanent() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.closed = true
+	reader := c.reader
+	c.reader = nil
+	c.boxes = nil
+	c.valid = false
+	c.mu.Unlock()
+	if reader != nil {
+		return reader.Close()
+	}
+	return nil
+}
+
+// uneditedSheetXLSXPrintSource 判断当前会话是否为未编辑的整表模式XLSX源文档并返回其原始输入源
+// 返回: *ofdgo.Input 原始XLSX输入源, bool 是否应自动回退纸张分页打印
+func (e *businessEngine) uneditedSheetXLSXPrintSource() (*ofdgo.Input, bool) {
+	sess := e.currentSession
+	if sess == nil || sess.Renderer == nil {
+		return nil, false
+	}
+	if sess.sourceOOXImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutSheet {
+		return nil, false
+	}
+	if e.editorEncryptionSet || sess.editorEncryptionSet {
+		return nil, false
+	}
+	if e.currentEditor != nil {
+		if e.currentEditor.Revision() != 0 || e.currentEditor.FontRevision() != 0 || e.currentEditor.CanUndo() {
+			return nil, false
+		}
+	}
+	sourceInput := sess.sourceInput
+	sourceFormat := sess.sourceFormat
+	if sourceInput == nil && e.source != nil {
+		sourceInput = e.source.input
+		sourceFormat = e.source.format
+	}
+	if sourceInput == nil || sourceFormat != ofdgo.FormatXLSX {
+		return nil, false
+	}
+	return sourceInput, true
+}
+
+// xlsxPagedPrintRendererOptions 组装复用当前会话字体、兼容、后端、压缩与DPI的分页打印渲染选项
+// 返回: []ofdgo.RendererOption 渲染器选项切片, string 字体目录拼接键
+func (e *businessEngine) xlsxPagedPrintRendererOptions() ([]ofdgo.RendererOption, string) {
+	sess := e.currentSession
+	source := sess.Renderer
+	dirs, sources := source.FontSources()
+	if e.source == nil && sess.sourceFontFS == nil && len(sess.sourceFontNames) != 0 && (e.loadFont != nil || e.sourceFont.Type() == platformTypeFunction) {
+		fontCallback := e.sourceFont
+		sources = append(slices.Clone(sources), ofdgo.NewLazyFontFS(sess.sourceFontNames, func(name string) ([]byte, error) {
+			if e.loadFont != nil {
+				return e.loadFont(name)
+			}
+			return e.loadConversionFont(fontCallback, name)
+		}))
+	}
+	opts := []ofdgo.RendererOption{
+		ofdgo.WithRenderBackends(source.Backends()),
+		ofdgo.WithRenderCompatibility(source.Compatibility()),
+		ofdgo.WithCompression(source.Compression()),
+		ofdgo.WithSVGPathMerge(source.SVGPathMerge()),
+		ofdgo.WithAnnotations(source.RenderAnnotations()),
+	}
+	if source.DPI() > 0 {
+		opts = append(opts, ofdgo.WithDPI(source.DPI()))
+	}
+	if len(dirs) > 0 {
+		opts = append(opts, ofdgo.WithFontDirs(dirs...))
+	}
+	if len(sources) > 0 {
+		opts = append(opts, ofdgo.WithFontFS(sources...))
+	}
+	return opts, strings.Join(dirs, "\x00")
+}
+
+// xlsxPagedPrintKey 生成未编辑整表模式XLSX分页打印缓存的当前配置指纹
+// 入参: sourceInput 原始XLSX输入源, fontDirsKey 字体目录拼接键
+// 返回: xlsxPagedPrintKey 配置指纹
+func (e *businessEngine) xlsxPagedPrintKey(sourceInput *ofdgo.Input, fontDirsKey string) xlsxPagedPrintKey {
+	sess := e.currentSession
+	source := sess.Renderer
+	return xlsxPagedPrintKey{
+		sourceInput:       sourceInput,
+		fontGen:           sess.fontGen,
+		compatibility:     source.Compatibility(),
+		compression:       source.Compression(),
+		dpi:               source.DPI(),
+		backends:          source.Backends(),
+		renderAnnotations: source.RenderAnnotations(),
+		svgPathMerge:      source.SVGPathMerge(),
+		fontDirs:          fontDirsKey,
+	}
+}
+
+// buildXLSXPagedPrintReader 按纸张分页模式导入未编辑XLSX并提取全部页面物理尺寸
+// 入参: ctx 取消上下文, sourceInput 原始XLSX输入源, rendererOpts 渲染器选项
+// 返回: *ofdgo.Reader 分页打印阅读器, []ofdgo.Box 页面物理尺寸列表, error 导入或读取错误
+func (e *businessEngine) buildXLSXPagedPrintReader(ctx context.Context, sourceInput *ofdgo.Input, rendererOpts []ofdgo.RendererOption) (*ofdgo.Reader, []ofdgo.Box, error) {
+	sess := e.currentSession
+	ooxImport := cloneWebUIOOXImportOptions(sess.sourceOOXImport)
+	ooxImport.ExcelSheetLayout = ofdgo.OOXSheetLayoutPaged
+	var srcPwd []byte
+	if len(e.sourcePassword) > 0 {
+		srcPwd = slices.Clone(e.sourcePassword)
+		defer clear(srcPwd)
+	}
+	importOpts := ofdgo.ImportOptions{
+		Runtime:          e.runtime,
+		InputFormat:      ofdgo.FormatXLSX,
+		Password:         srcPwd,
+		PasswordUTF8:     true,
+		SkipHiddenSlides: sess.sourceSkipHiddenSlides,
+		Compression:      sess.Renderer.Compression(),
+		OOXImport:        ooxImport,
+		RendererOptions:  rendererOpts,
+	}
+	if e.sourceDecrypter != nil || len(srcPwd) > 0 {
+		importOpts.Credentials = &ofdgo.Credentials{Password: srcPwd, Decrypter: e.sourceDecrypter}
+	}
+	imp, err := ofdgo.NewImporter(ctx, sourceInput, importOpts)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer imp.Close()
+	ed, _, err := imp.Finish(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer ed.Close()
+	reader, err := ed.Reader(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = reader.Close()
+		}
+	}()
+	doc, err := reader.DocStructureContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	areas, err := reader.PageAreasContext(ctx, doc.Pages.Page)
+	if err != nil {
+		return nil, nil, err
+	}
+	renderer := ofdgo.NewRenderer(reader, rendererOpts...)
+	boxes := make([]ofdgo.Box, len(areas))
+	for i, area := range areas {
+		box, boxErr := renderer.PageBoxContext(ctx, &ofdgo.PageContent{Area: area})
+		if boxErr != nil {
+			return nil, nil, boxErr
+		}
+		boxes[i] = box
+	}
+	keep = true
+	return reader, boxes, nil
+}
+
+// withXLSXPagedPrint 命中或构建会话级XLSX分页打印缓存并在互斥保护下执行消费回调
+// 入参: ctx 取消上下文, sourceInput 原始XLSX输入源, fn 消费分页阅读器、页面尺寸与渲染选项的回调
+// 返回: error 导入或回调错误
+func (e *businessEngine) withXLSXPagedPrint(ctx context.Context, sourceInput *ofdgo.Input, fn func(*ofdgo.Reader, []ofdgo.Box, []ofdgo.RendererOption) error) error {
+	rendererOpts, fontDirsKey := e.xlsxPagedPrintRendererOptions()
+	key := e.xlsxPagedPrintKey(sourceInput, fontDirsKey)
+	cache := e.currentSession.xlsxPagedPrint
+	if cache == nil {
+		reader, boxes, err := e.buildXLSXPagedPrintReader(ctx, sourceInput, rendererOpts)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		return fn(reader, boxes, rendererOpts)
+	}
+	cache.mu.Lock()
+	if cache.valid && !cache.closed && cache.reader != nil && cache.key.equal(key) {
+		err := fn(cache.reader, cache.boxes, rendererOpts)
+		cache.mu.Unlock()
+		return err
+	}
+	cache.mu.Unlock()
+	reader, boxes, err := e.buildXLSXPagedPrintReader(ctx, sourceInput, rendererOpts)
+	if err != nil {
+		return err
+	}
+	cache.mu.Lock()
+	if cache.closed {
+		cache.mu.Unlock()
+		_ = reader.Close()
+		return fmt.Errorf("ofd document is closed")
+	}
+	if cache.valid && cache.reader != nil && cache.key.equal(key) {
+		err = fn(cache.reader, cache.boxes, rendererOpts)
+		cache.mu.Unlock()
+		_ = reader.Close()
+		return err
+	}
+	oldReader := cache.reader
+	cache.key = key
+	cache.reader = reader
+	cache.boxes = boxes
+	cache.valid = true
+	err = fn(cache.reader, cache.boxes, rendererOpts)
+	cache.mu.Unlock()
+	if oldReader != nil {
+		_ = oldReader.Close()
+	}
+	return err
+}
+
 // planPrint 按页面尺寸与排版选项计算打印布局，不创建打印快照也不修改会话状态
 // 入参: args 页面尺寸数组或null沿用当前文档、排版选项
 // 返回: any 纸面布局, error 参数或排版错误
@@ -73,14 +344,23 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 		if e.currentSession == nil || e.currentSession.doc == nil {
 			return nil, fmt.Errorf("ofd document is not opened")
 		}
-		count := len(e.currentSession.doc.Pages.Page)
-		pages = make([]ofdgo.Box, count)
-		for i := range count {
-			box, err := e.currentSession.pageBox(i, nil)
-			if err != nil {
+		if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok {
+			if err := e.withXLSXPagedPrint(e.operationContext(), sourceInput, func(_ *ofdgo.Reader, boxes []ofdgo.Box, _ []ofdgo.RendererOption) error {
+				pages = slices.Clone(boxes)
+				return nil
+			}); err != nil {
 				return nil, err
 			}
-			pages[i] = box
+		} else {
+			count := len(e.currentSession.doc.Pages.Page)
+			pages = make([]ofdgo.Box, count)
+			for i := range count {
+				box, err := e.currentSession.pageBox(i, nil)
+				if err != nil {
+					return nil, err
+				}
+				pages[i] = box
+			}
 		}
 	} else {
 		if !isArrayValue(args[0]) {
@@ -137,7 +417,14 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	source := e.currentSession.Renderer
 	var document *ofdgo.PrintDocument
 	var err error
-	if e.currentEditor == nil {
+	if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok {
+		err = e.withXLSXPagedPrint(ctx, sourceInput, func(reader *ofdgo.Reader, _ []ofdgo.Box, rendererOpts []ofdgo.RendererOption) error {
+			renderer := ofdgo.NewRenderer(reader, rendererOpts...)
+			var prepErr error
+			document, prepErr = renderer.PreparePrint(ctx, options)
+			return prepErr
+		})
+	} else if e.currentEditor == nil {
 		document, err = source.PreparePrint(ctx, options)
 	} else {
 		if err = e.currentEditor.EnsureComplete(ctx); err != nil {
@@ -189,6 +476,9 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 			reader,
 			ofdgo.WithRenderBackends(source.Backends()),
 			ofdgo.WithRenderCompatibility(source.Compatibility()),
+			ofdgo.WithCompression(source.Compression()),
+			ofdgo.WithDPI(source.DPI()),
+			ofdgo.WithSVGPathMerge(source.SVGPathMerge()),
 			ofdgo.WithFontDirs(dirs...),
 			ofdgo.WithFontFS(fonts...),
 		)
@@ -422,12 +712,16 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 // 入参: _ 忽略参数
 // 返回: any 空结果, error 资源释放错误
 func (e *businessEngine) discardPrint(_ []platformValue) (any, error) {
+	var err error
 	if e.printDocument != nil {
-		err := e.printDocument.Close()
+		err = e.printDocument.Close()
 		e.printDocument = nil
-		if err != nil {
-			return nil, err
-		}
+	}
+	if e.currentSession != nil && e.currentSession.xlsxPagedPrint != nil {
+		err = errors.Join(err, e.currentSession.xlsxPagedPrint.reset())
+	}
+	if err != nil {
+		return nil, err
 	}
 	return successResult(nil), nil
 }

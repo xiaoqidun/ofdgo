@@ -292,6 +292,171 @@ type print struct {
 	Copies    *int  `xml:"Copies,attr"`
 }
 
+// DefaultPermissions 获取GB/T 33190标准默认文档权限
+// 返回: Permissions 默认文档权限
+func DefaultPermissions() Permissions {
+	return Permissions{
+		Edit:        true,
+		Annot:       true,
+		Export:      true,
+		Signature:   true,
+		Watermark:   true,
+		PrintScreen: true,
+		Print:       true,
+		Copies:      -1,
+	}
+}
+
+// decodeOFDTrimmedUint64 解析忽略前后空白的无符号整数子节点
+// 入参: d XML解码器, start 起始节点, target 目标无符号整数指针
+// 返回: error 解析错误
+func decodeOFDTrimmedUint64(d *xml.Decoder, start xml.StartElement, target *uint64) error {
+	var raw string
+	if err := d.DecodeElement(&raw, &start); err != nil {
+		return err
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		*target = 0
+		return nil
+	}
+	value, err := strconv.ParseUint(trimmed, 10, 64)
+	if err != nil {
+		return err
+	}
+	*target = value
+	return nil
+}
+
+// decodeOFDTrimmedString 解析并裁剪节点文本前后空白
+// 入参: d XML解码器, start 起始节点, target 目标字符串指针
+// 返回: error 解析错误
+func decodeOFDTrimmedString(d *xml.Decoder, start xml.StartElement, target *string) error {
+	var raw string
+	if err := d.DecodeElement(&raw, &start); err != nil {
+		return err
+	}
+	if value := strings.TrimSpace(raw); value != "" {
+		*target = value
+	}
+	return nil
+}
+
+// decodeOFDTrimmedBool 解析忽略前后空白的布尔子节点
+// 入参: d XML解码器, start 起始节点, target 目标布尔指针
+// 返回: error 解析错误
+func decodeOFDTrimmedBool(d *xml.Decoder, start xml.StartElement, target *bool) error {
+	var raw string
+	if err := d.DecodeElement(&raw, &start); err != nil {
+		return err
+	}
+	value, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	*target = value
+	return nil
+}
+
+// decodeOFDTrimmedFloat 解析忽略前后空白的浮点子节点
+// 入参: d XML解码器, start 起始节点, target 目标浮点指针
+// 返回: error 解析错误
+func decodeOFDTrimmedFloat(d *xml.Decoder, start xml.StartElement, target *float64) error {
+	var raw string
+	if err := d.DecodeElement(&raw, &start); err != nil {
+		return err
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return err
+	}
+	*target = value
+	return nil
+}
+
+// decodeDocumentIndex 读取索引的直接条目及路径文本，不提升外部扩展中的节点
+// 入参: d XML解码器, start 起始节点, name 条目名称, location 路径文本, values 条目列表
+// 返回: error 解析错误
+func decodeDocumentIndex[T any](d *xml.Decoder, start xml.StartElement, name string, location *string, values *[]T) error {
+	var text strings.Builder
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch node := token.(type) {
+		case xml.StartElement:
+			if node.Name.Local == name && ofdXMLChild(start.Name, node.Name) {
+				err = d.DecodeElement(values, &node)
+			} else {
+				err = d.Skip()
+			}
+			if err != nil {
+				return err
+			}
+		case xml.CharData:
+			text.Write(node)
+		case xml.EndElement:
+			if node.Name == start.Name {
+				*location = text.String()
+				return nil
+			}
+		}
+	}
+}
+
+// outlineInfos 转换目录节点信息
+// 入参: outlines 大纲节点, bookmarks 书签, pages 页码索引
+// 返回: []OutlineInfo 目录节点信息
+func outlineInfos(outlines []OutlineElem, bookmarks map[string]Dest, pages map[string]int) []OutlineInfo {
+	infos := make([]OutlineInfo, 0, len(outlines))
+	for _, outline := range outlines {
+		info := OutlineInfo{Title: outline.Title, Expanded: outline.Expanded, ActionCount: len(outline.Actions)}
+		for _, action := range outline.Actions {
+			if action.Goto != nil {
+				if dest := gotoDest(action.Goto, bookmarks); dest != nil {
+					info.Page, _ = resourceValue(pages, dest.PageID)
+					if info.Page != 0 {
+						break
+					}
+				}
+			}
+		}
+		if len(outline.OutlineElem) > 0 {
+			info.Children = outlineInfos(outline.OutlineElem, bookmarks, pages)
+		}
+		infos = append(infos, info)
+	}
+	return infos
+}
+
+// collectXMLNamespaces 合并父级与当前元素的命名空间声明，保持首次声明顺序并按前缀去重
+// 入参: attrs 当前元素属性, inherited 继承的命名空间声明
+// 返回: []xml.Attr 合并后的命名空间声明
+func collectXMLNamespaces(attrs, inherited []xml.Attr) []xml.Attr {
+	result := slices.Clone(inherited)
+	put := func(key, uri string) {
+		for i := range result {
+			if result[i].Name.Local == key {
+				result[i].Value = uri
+				return
+			}
+		}
+		result = append(result, xml.Attr{Name: xml.Name{Local: key}, Value: uri})
+	}
+	for _, attr := range attrs {
+		switch {
+		case attr.Name.Space == "" && attr.Name.Local == "xmlns":
+			put("xmlns", attr.Value)
+		case attr.Name.Space == "xmlns" && attr.Name.Local != "":
+			put("xmlns:"+attr.Name.Local, attr.Value)
+		case attr.Name.Space == "" && strings.HasPrefix(attr.Name.Local, "xmlns:"):
+			put(attr.Name.Local, attr.Value)
+		}
+	}
+	return result
+}
+
 // UnmarshalXML 读取主入口，区分标准文档条目与扩展中的同名节点
 // 入参: decoder XML解码器, start 起始节点
 // 返回: error 解析错误
@@ -495,144 +660,6 @@ func (data *CustomData) UnmarshalXML(d *xml.Decoder, start xml.StartElement) err
 	return nil
 }
 
-// DefaultPermissions 获取GB/T 33190标准默认文档权限
-// 返回: Permissions 默认文档权限
-func DefaultPermissions() Permissions {
-	return Permissions{
-		Edit:        true,
-		Annot:       true,
-		Export:      true,
-		Signature:   true,
-		Watermark:   true,
-		PrintScreen: true,
-		Print:       true,
-		Copies:      -1,
-	}
-}
-
-// decodeOFDTrimmedUint64 解析忽略前后空白的无符号整数子节点
-// 入参: d XML解码器, start 起始节点, target 目标无符号整数指针
-// 返回: error 解析错误
-func decodeOFDTrimmedUint64(d *xml.Decoder, start xml.StartElement, target *uint64) error {
-	var raw string
-	if err := d.DecodeElement(&raw, &start); err != nil {
-		return err
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		*target = 0
-		return nil
-	}
-	value, err := strconv.ParseUint(trimmed, 10, 64)
-	if err != nil {
-		return err
-	}
-	*target = value
-	return nil
-}
-
-// decodeOFDTrimmedString 解析并裁剪节点文本前后空白
-// 入参: d XML解码器, start 起始节点, target 目标字符串指针
-// 返回: error 解析错误
-func decodeOFDTrimmedString(d *xml.Decoder, start xml.StartElement, target *string) error {
-	var raw string
-	if err := d.DecodeElement(&raw, &start); err != nil {
-		return err
-	}
-	if value := strings.TrimSpace(raw); value != "" {
-		*target = value
-	}
-	return nil
-}
-
-// decodeOFDTrimmedBool 解析忽略前后空白的布尔子节点
-// 入参: d XML解码器, start 起始节点, target 目标布尔指针
-// 返回: error 解析错误
-func decodeOFDTrimmedBool(d *xml.Decoder, start xml.StartElement, target *bool) error {
-	var raw string
-	if err := d.DecodeElement(&raw, &start); err != nil {
-		return err
-	}
-	value, err := strconv.ParseBool(strings.TrimSpace(raw))
-	if err != nil {
-		return err
-	}
-	*target = value
-	return nil
-}
-
-// decodeOFDTrimmedFloat 解析忽略前后空白的浮点子节点
-// 入参: d XML解码器, start 起始节点, target 目标浮点指针
-// 返回: error 解析错误
-func decodeOFDTrimmedFloat(d *xml.Decoder, start xml.StartElement, target *float64) error {
-	var raw string
-	if err := d.DecodeElement(&raw, &start); err != nil {
-		return err
-	}
-	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
-		return err
-	}
-	*target = value
-	return nil
-}
-
-// decodeDocumentIndex 读取索引的直接条目及路径文本，不提升外部扩展中的节点
-// 入参: d XML解码器, start 起始节点, name 条目名称, location 路径文本, values 条目列表
-// 返回: error 解析错误
-func decodeDocumentIndex[T any](d *xml.Decoder, start xml.StartElement, name string, location *string, values *[]T) error {
-	var text strings.Builder
-	for {
-		token, err := d.Token()
-		if err != nil {
-			return err
-		}
-		switch node := token.(type) {
-		case xml.StartElement:
-			if node.Name.Local == name && ofdXMLChild(start.Name, node.Name) {
-				err = d.DecodeElement(values, &node)
-			} else {
-				err = d.Skip()
-			}
-			if err != nil {
-				return err
-			}
-		case xml.CharData:
-			text.Write(node)
-		case xml.EndElement:
-			if node.Name == start.Name {
-				*location = text.String()
-				return nil
-			}
-		}
-	}
-}
-
-// outlineInfos 转换目录节点信息
-// 入参: outlines 大纲节点, bookmarks 书签, pages 页码索引
-// 返回: []OutlineInfo 目录节点信息
-func outlineInfos(outlines []OutlineElem, bookmarks map[string]Dest, pages map[string]int) []OutlineInfo {
-	infos := make([]OutlineInfo, 0, len(outlines))
-	for _, outline := range outlines {
-		info := OutlineInfo{Title: outline.Title, Expanded: outline.Expanded, ActionCount: len(outline.Actions)}
-		for _, action := range outline.Actions {
-			if action.Goto != nil {
-				if dest := gotoDest(action.Goto, bookmarks); dest != nil {
-					info.Page, _ = resourceValue(pages, dest.PageID)
-					if info.Page != 0 {
-						break
-					}
-				}
-			}
-		}
-		if len(outline.OutlineElem) > 0 {
-			info.Children = outlineInfos(outline.OutlineElem, bookmarks, pages)
-		}
-		infos = append(infos, info)
-	}
-	return infos
-}
-
 // UnmarshalXML 按命名空间读取文档结构，扩展数据仍由原解码器保留原文
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解析错误
@@ -726,33 +753,6 @@ func (doc *Document) OutlineInfos() []OutlineInfo {
 		pages[page.ID] = index + 1
 	}
 	return outlineInfos(doc.Outlines.OutlineElem, bookmarks, pages)
-}
-
-// collectXMLNamespaces 合并父级与当前元素的命名空间声明，保持首次声明顺序并按前缀去重
-// 入参: attrs 当前元素属性, inherited 继承的命名空间声明
-// 返回: []xml.Attr 合并后的命名空间声明
-func collectXMLNamespaces(attrs, inherited []xml.Attr) []xml.Attr {
-	result := slices.Clone(inherited)
-	put := func(key, uri string) {
-		for i := range result {
-			if result[i].Name.Local == key {
-				result[i].Value = uri
-				return
-			}
-		}
-		result = append(result, xml.Attr{Name: xml.Name{Local: key}, Value: uri})
-	}
-	for _, attr := range attrs {
-		switch {
-		case attr.Name.Space == "" && attr.Name.Local == "xmlns":
-			put("xmlns", attr.Value)
-		case attr.Name.Space == "xmlns" && attr.Name.Local != "":
-			put("xmlns:"+attr.Name.Local, attr.Value)
-		case attr.Name.Space == "" && strings.HasPrefix(attr.Name.Local, "xmlns:"):
-			put(attr.Name.Local, attr.Value)
-		}
-	}
-	return result
 }
 
 // UnmarshalXML 读取扩展信息索引或文档中的索引路径并向下传递命名空间声明

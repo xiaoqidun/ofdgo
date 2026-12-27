@@ -29,88 +29,6 @@ import (
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
 
-// runConvertWorker 从有界转换队列并发消费打印作业并将源文档转为临时OFD
-func (s *Server) runConvertWorker() {
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case job := <-s.queue:
-			s.convertJob(job)
-		}
-	}
-}
-
-// convertJob 将单个作业转换为临时OFD后立即释放转换Worker，将交互准备等待与落盘交付解耦到独立阶段
-// 入参: job 待转换作业
-func (s *Server) convertJob(job queuedJob) {
-	defer os.Remove(job.sourcePath)
-	if s.ctx.Err() != nil || job.ctx.Err() != nil || s.isJobCanceled(job.id) {
-		return
-	}
-	ofdPath := filepath.Join(s.tempDir, fmt.Sprintf("job-%d.ofd", job.id))
-	pages, inputFormat, err := s.convertJobToOFD(job.ctx, job.sourcePath, job.format, ofdPath)
-	if err != nil {
-		_ = os.Remove(ofdPath)
-		if errors.Is(err, context.Canceled) || job.ctx.Err() != nil || s.ctx.Err() != nil {
-			s.finishJob(job.id, jobStateCanceled, 0)
-			return
-		}
-		if s.finishJob(job.id, jobStateAborted, 0) && s.ctx.Err() == nil {
-			s.reportError(fmt.Errorf("虚拟打印转换失败: %w", err))
-		}
-		return
-	}
-	out := Output{
-		JobID:   job.id,
-		JobName: job.name,
-		Format:  inputFormat,
-		Path:    ofdPath,
-		Pages:   pages,
-	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.deliverJob(job, out)
-	}()
-}
-
-// deliverJob 等待可选目标准备完成并交付临时OFD，按最终落盘结果原子推进作业终态并清理临时文件
-// 入参: job 作业元数据, out 已转换完成的临时OFD输出
-func (s *Server) deliverJob(job queuedJob, out Output) {
-	defer os.Remove(out.Path)
-	deliver := s.options.OnOutput
-	if job.prepare != nil {
-		select {
-		case <-job.prepare.done:
-		case <-job.ctx.Done():
-			s.finishJob(job.id, jobStateCanceled, 0)
-			return
-		}
-		if job.prepare.err != nil || job.prepare.deliver == nil {
-			return
-		}
-		deliver = job.prepare.deliver
-	}
-	if job.ctx.Err() != nil || s.ctx.Err() != nil {
-		s.finishJob(job.id, jobStateCanceled, 0)
-		return
-	}
-	if deliver != nil {
-		if err := deliver(job.ctx, out); err != nil {
-			if errors.Is(err, context.Canceled) || job.ctx.Err() != nil {
-				s.finishJob(job.id, jobStateCanceled, 0)
-				return
-			}
-			if s.finishJob(job.id, jobStateAborted, 0) && s.ctx.Err() == nil {
-				s.reportError(err)
-			}
-			return
-		}
-	}
-	s.finishJob(job.id, jobStateCompleted, out.Pages)
-}
-
 // validateSpoolDocument 轻量校验已接收的临时文档非空且内容格式受支持并与IPP声明兼容
 // 入参: ctx 取消Context, srcPath 源临时路径, declaredMIME IPP声明的MIME格式
 // 返回: string 校验后的ofdgo格式标识, error 格式不支持或校验错误
@@ -142,43 +60,6 @@ func compatibleDocumentFormat(declared, detected string) bool {
 		return true
 	}
 	return (declared == ofdgo.FormatOXPS || declared == ofdgo.FormatXPS) && (detected == ofdgo.FormatOXPS || detected == ofdgo.FormatXPS)
-}
-
-// convertJobToOFD 将接收到的OXPS/XPS/PDF/OFD打印流经ofdgo.Convert转换为OFD或校验后无损透传
-// 入参: ctx 转换Context, srcPath 源临时路径, declaredFormat IPP声明格式或已识别格式, dstPath 目标OFD临时路径
-// 返回: int 页数, string 实际源格式, error 转换错误
-func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, dstPath string) (int, string, error) {
-	input, err := ofdgo.OpenFile(ctx, srcPath, ofdgo.InputOptions{})
-	if err != nil {
-		return 0, "", err
-	}
-	defer input.Close()
-	format, err := resolveInputFormat(input, declaredFormat)
-	if err != nil {
-		return 0, "", err
-	}
-	fontMode := ofdgo.FontEmbed
-	if format == ofdgo.FormatOFD {
-		fontMode = ofdgo.FontKeep
-	}
-	outFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return 0, "", err
-	}
-	report, convertErr := ofdgo.Convert(ctx, input, outFile, ofdgo.ConvertOptions{
-		Runtime:      s.options.Runtime,
-		InputFormat:  format,
-		OutputFormat: ofdgo.FormatOFD,
-		FontMode:     fontMode,
-	})
-	closeErr := outFile.Close()
-	if convertErr != nil {
-		return 0, format, convertErr
-	}
-	if closeErr != nil {
-		return 0, format, closeErr
-	}
-	return report.Pages, report.InputFormat, nil
 }
 
 // declaredDocumentFormat 按统一优先级将IPP声明的MIME格式映射为ofdgo格式标识，空串与通用二进制流待自动识别
@@ -355,4 +236,123 @@ func SaveToFileContext(ctx context.Context, srcPath, targetPath string) error {
 		return err
 	}
 	return writer.Commit()
+}
+
+// runConvertWorker 从有界转换队列并发消费打印作业并将源文档转为临时OFD
+func (s *Server) runConvertWorker() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case job := <-s.queue:
+			s.convertJob(job)
+		}
+	}
+}
+
+// convertJob 将单个作业转换为临时OFD后立即释放转换Worker，将交互准备等待与落盘交付解耦到独立阶段
+// 入参: job 待转换作业
+func (s *Server) convertJob(job queuedJob) {
+	defer os.Remove(job.sourcePath)
+	if s.ctx.Err() != nil || job.ctx.Err() != nil || s.isJobCanceled(job.id) {
+		return
+	}
+	ofdPath := filepath.Join(s.tempDir, fmt.Sprintf("job-%d.ofd", job.id))
+	pages, inputFormat, err := s.convertJobToOFD(job.ctx, job.sourcePath, job.format, ofdPath)
+	if err != nil {
+		_ = os.Remove(ofdPath)
+		if errors.Is(err, context.Canceled) || job.ctx.Err() != nil || s.ctx.Err() != nil {
+			s.finishJob(job.id, jobStateCanceled, 0)
+			return
+		}
+		if s.finishJob(job.id, jobStateAborted, 0) && s.ctx.Err() == nil {
+			s.reportError(fmt.Errorf("虚拟打印转换失败: %w", err))
+		}
+		return
+	}
+	out := Output{
+		JobID:   job.id,
+		JobName: job.name,
+		Format:  inputFormat,
+		Path:    ofdPath,
+		Pages:   pages,
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.deliverJob(job, out)
+	}()
+}
+
+// deliverJob 等待可选目标准备完成并交付临时OFD，按最终落盘结果原子推进作业终态并清理临时文件
+// 入参: job 作业元数据, out 已转换完成的临时OFD输出
+func (s *Server) deliverJob(job queuedJob, out Output) {
+	defer os.Remove(out.Path)
+	deliver := s.options.OnOutput
+	if job.prepare != nil {
+		select {
+		case <-job.prepare.done:
+		case <-job.ctx.Done():
+			s.finishJob(job.id, jobStateCanceled, 0)
+			return
+		}
+		if job.prepare.err != nil || job.prepare.deliver == nil {
+			return
+		}
+		deliver = job.prepare.deliver
+	}
+	if job.ctx.Err() != nil || s.ctx.Err() != nil {
+		s.finishJob(job.id, jobStateCanceled, 0)
+		return
+	}
+	if deliver != nil {
+		if err := deliver(job.ctx, out); err != nil {
+			if errors.Is(err, context.Canceled) || job.ctx.Err() != nil {
+				s.finishJob(job.id, jobStateCanceled, 0)
+				return
+			}
+			if s.finishJob(job.id, jobStateAborted, 0) && s.ctx.Err() == nil {
+				s.reportError(err)
+			}
+			return
+		}
+	}
+	s.finishJob(job.id, jobStateCompleted, out.Pages)
+}
+
+// convertJobToOFD 将接收到的OXPS/XPS/PDF/OFD打印流经ofdgo.Convert转换为OFD或校验后无损透传
+// 入参: ctx 转换Context, srcPath 源临时路径, declaredFormat IPP声明格式或已识别格式, dstPath 目标OFD临时路径
+// 返回: int 页数, string 实际源格式, error 转换错误
+func (s *Server) convertJobToOFD(ctx context.Context, srcPath, declaredFormat, dstPath string) (int, string, error) {
+	input, err := ofdgo.OpenFile(ctx, srcPath, ofdgo.InputOptions{})
+	if err != nil {
+		return 0, "", err
+	}
+	defer input.Close()
+	format, err := resolveInputFormat(input, declaredFormat)
+	if err != nil {
+		return 0, "", err
+	}
+	fontMode := ofdgo.FontEmbed
+	if format == ofdgo.FormatOFD {
+		fontMode = ofdgo.FontKeep
+	}
+	outFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return 0, "", err
+	}
+	report, convertErr := ofdgo.Convert(ctx, input, outFile, ofdgo.ConvertOptions{
+		Runtime:      s.options.Runtime,
+		InputFormat:  format,
+		OutputFormat: ofdgo.FormatOFD,
+		FontMode:     fontMode,
+	})
+	closeErr := outFile.Close()
+	if convertErr != nil {
+		return 0, format, convertErr
+	}
+	if closeErr != nil {
+		return 0, format, closeErr
+	}
+	return report.Pages, report.InputFormat, nil
 }

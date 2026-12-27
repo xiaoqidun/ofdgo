@@ -73,8 +73,8 @@ const (
 	ooxVertPunctTopRight        = uint8(2)
 	ooxSharedImageCacheMaxBytes = 64 << 20
 	ooxMaxColumnBins            = 8192
-	ooxMaxOffscreenRasterDim    = 4096
-	ooxMaxOffscreenRasterPixels = 16 << 20
+	ooxMaxOffscreenRasterDim    = 16384
+	ooxMaxOffscreenRasterPixels = 64 << 20
 )
 
 // ErrOOXPassword 表示受加密保护的Office文档需要正确的解密口令
@@ -1000,13 +1000,16 @@ func ooxResolveFontCache(rt *Runtime, r *Renderer) (*ooxgo.FontCache, ooxgo.Font
 	return rt.ooxDefaultFontCache(), ooxgo.FontOptions{}, false
 }
 
-// ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、严格模式、幻灯片/备注/表格选项与字体缓存）
-// 入参: input 输入源（用于回退源文件名）, password 解密口令, decrypter 证书私钥解密器, strict 是否严格模式, skipHidden 是否跳过隐藏幻灯片, includeNotes 是否包含备注页, ooxImport Office导入选项, fontCache 共享字体缓存, fontOpts 自定义字体配置, hasCustomFonts 是否启用自定义字体查找, warnings 诊断收集器
+// ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、容器限额、严格模式、幻灯片/备注/表格选项与字体缓存）
+// 入参: rt 运行时策略（可为nil）, input 输入源（用于回退源文件名）, password 解密口令, decrypter 证书私钥解密器, strict 是否严格模式, skipHidden 是否跳过隐藏幻灯片, includeNotes 是否包含备注页, ooxImport Office导入选项, fontCache 共享字体缓存, fontOpts 自定义字体配置, hasCustomFonts 是否启用自定义字体查找, warnings 诊断收集器
 // 返回: []ooxgo.ReaderOption 阅读器选项切片
-func ooxBuildOpenOptions(input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReaderOption {
-	openOpts := make([]ooxgo.ReaderOption, 0, 16)
+func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReaderOption {
+	openOpts := make([]ooxgo.ReaderOption, 0, 18)
 	if warnings != nil {
 		openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
+	}
+	if limits, ok := ooxContainerLimitsFromRuntime(rt); ok {
+		openOpts = append(openOpts, ooxgo.WithContainerLimits(limits))
 	}
 	openOpts = append(openOpts, ooxgo.WithSceneOutlineMode(ooxgo.SceneOutlineSkip))
 	if len(password) > 0 {
@@ -1035,6 +1038,12 @@ func ooxBuildOpenOptions(input *Input, password []byte, decrypter crypto.Decrypt
 	}
 	if ooxImport.ExcelEvaluateAutoFilter {
 		openOpts = append(openOpts, ooxgo.WithSheetEvaluateAutoFilter(true))
+	}
+	switch ooxImport.ExcelSheetLayout {
+	case OOXSheetLayoutPaged:
+		openOpts = append(openOpts, ooxgo.WithSheetLayoutMode(ooxgo.SheetLayoutPaged))
+	case OOXSheetLayoutSheet:
+		openOpts = append(openOpts, ooxgo.WithSheetLayoutMode(ooxgo.SheetLayoutSheet))
 	}
 	sourceName := strings.TrimSpace(ooxImport.SourceFileName)
 	if sourceName == "" && input != nil {
@@ -1227,7 +1236,7 @@ func newOOXImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	inputReader := &ooxImportInput{ctx: ctx, input: input}
 	warnings := newOOXWarningCollector()
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(options.Runtime, renderer)
-	openOpts := ooxBuildOpenOptions(input, options.Password, decrypter, options.Strict, options.SkipHiddenSlides, options.OOXImport.IncludeNotesSlides, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts := ooxBuildOpenOptions(options.Runtime, input, options.Password, decrypter, options.Strict, options.SkipHiddenSlides, options.OOXImport.IncludeNotesSlides, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
 	ooxReader, err := ooxgo.OpenContext(ctx, inputReader, input.Size(), openOpts...)
 	if err != nil {
 		return nil, wrapOOXOpenError(err, len(options.Password) > 0 || decrypter != nil)
@@ -3557,13 +3566,17 @@ func ooxParseFontOTMeta(tables map[string][]byte) *ooxFontOTMeta {
 				stPos := lPos + int(binary.BigEndian.Uint16(gsub[lPos+6+si*2:lPos+8+si*2]))
 				effType := lType
 				if effType == 7 {
-					if stPos+8 > len(gsub) {
+					if stPos < 0 || stPos > len(gsub)-8 {
 						continue
 					}
 					effType = binary.BigEndian.Uint16(gsub[stPos+2 : stPos+4])
-					stPos += int(binary.BigEndian.Uint32(gsub[stPos+4 : stPos+8]))
+					extOff := binary.BigEndian.Uint32(gsub[stPos+4 : stPos+8])
+					if uint64(extOff) > uint64(len(gsub)-stPos) {
+						continue
+					}
+					stPos += int(extOff)
 				}
-				if effType != 1 || stPos+6 > len(gsub) {
+				if effType != 1 || stPos < 0 || stPos > len(gsub)-6 {
 					continue
 				}
 				sf := binary.BigEndian.Uint16(gsub[stPos : stPos+2])
@@ -6431,6 +6444,11 @@ func ooxExtractPageWithCache(ctx context.Context, r *Renderer, page *PageContent
 	}
 	if err := r.WalkPageContext(ctx, page, collector); err != nil {
 		return nil, err
+	}
+	if r != nil && r.OnPageText != nil {
+		if pt, tErr := r.PageTextContext(ctx, page); tErr == nil && pt != nil {
+			r.OnPageText(page, pt)
+		}
 	}
 	if collector.needExactLinks && !preloaded {
 		links, _ = r.PageLinksContext(ctx, page)
@@ -23669,11 +23687,11 @@ func (c *ooxPageCollector) collectObjectURILinks(actions []Action, boundary stri
 				return
 			}
 			if act.URI != nil {
-				if act.Region != nil || strings.TrimSpace(act.URI.Base) != "" {
+				if act.Region != nil {
 					c.needExactLinks = true
 					return
 				}
-				if strings.TrimSpace(act.URI.URI) != "" {
+				if strings.TrimSpace(resolveActionURI(URI{URI: strings.TrimSpace(act.URI.URI), Base: strings.TrimSpace(act.URI.Base)})) != "" {
 					hasClickURI = true
 				}
 			}
@@ -23698,7 +23716,7 @@ func (c *ooxPageCollector) collectObjectURILinks(actions []Action, boundary stri
 	rectPt := gfxgo.RectXYWH((linkBox.X-c.pageBox.X)*ooxPtPerMM, (linkBox.Y-c.pageBox.Y)*ooxPtPerMM, linkBox.W*ooxPtPerMM, linkBox.H*ooxPtPerMM)
 	for _, act := range actions {
 		if act.Event == "CLICK" && act.URI != nil {
-			if uri := strings.TrimSpace(act.URI.URI); uri != "" {
+			if uri := strings.TrimSpace(resolveActionURI(URI{URI: strings.TrimSpace(act.URI.URI), Base: strings.TrimSpace(act.URI.Base)})); uri != "" {
 				c.links = append(c.links, PageLink{URI: uri, Target: act.URI.Target, Box: linkBox})
 				c.linksPt = append(c.linksPt, ooxLinkPt{uri: uri, rect: rectPt})
 			}
@@ -24106,7 +24124,7 @@ func (c *ooxPageCollector) matchLinkTarget(actions []Action, boundsPt gfxgo.Rect
 			continue
 		}
 		if uri == "" && act.URI != nil {
-			if u := strings.TrimSpace(act.URI.URI); u != "" {
+			if u := strings.TrimSpace(resolveActionURI(URI{URI: strings.TrimSpace(act.URI.URI), Base: strings.TrimSpace(act.URI.Base)})); u != "" {
 				uri = u
 			}
 		}
@@ -25147,7 +25165,7 @@ func (r *Renderer) renderMultiPagePPTXPagesContext(ctx context.Context, pages []
 func (r *Renderer) streamOOXPagesContext(ctx context.Context, pages []RenderDocumentPage, tablesByPage map[string][]ooxExportTable, keepPage func(*ooxExtractedPage) bool, onPage func(idx int, ep *ooxExtractedPage) error) error {
 	exportCache := newOOXExportSessionCache()
 	workers := 1
-	if len(pages) > 1 && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
+	if len(pages) > 1 && r.OnPageText == nil && runtime.GOOS != "js" && runtime.GOARCH != "wasm" {
 		workers = min(len(pages), conversionWorkers(ctx))
 	}
 	if workers <= 1 {

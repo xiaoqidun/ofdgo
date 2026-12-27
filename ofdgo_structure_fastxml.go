@@ -595,65 +595,6 @@ func collectStructureReferencesFast(ctx context.Context, data []byte, tag Custom
 	return officialRefs, true, nil
 }
 
-// finishCollectFrame 闭合引用收集模式的栈帧并记录ObjectRef引用
-// 入参: frame 当前栈帧, rootNS 根命名空间, checkInvoice 是否校验发票结构, invoiceValid 发票有效标志指针, invoiceRefs 发票引用计数指针, officialRefs 公文引用输出, invRefs 发票引用输出
-// 返回: error 校验错误
-func (s *structureXMLScanner) finishCollectFrame(frame *structureVerifyFrame, rootNS string, checkInvoice bool, invoiceValid *bool, invoiceRefs *int, officialRefs, invRefs *[]StructureReference) error {
-	s.popNS(frame.nsMark)
-	var text string
-	if frame.isObjectRef || frame.invoiceObjRef {
-		if frame.useTextBuf {
-			text = s.streamBuf.String()
-		} else if frame.hasText {
-			text = string(s.data[frame.textStart:frame.textEnd])
-		}
-	}
-	if frame.isObjectRef {
-		if frame.childCount != 0 {
-			return fmt.Errorf("ObjectRef cannot contain child nodes")
-		}
-		ids := structureObjectIDs(text)
-		if editorResourceID(frame.pageRef) == "" || len(ids) == 0 {
-			return fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
-		}
-		for _, id := range ids {
-			if editorResourceID(id) == "" {
-				return fmt.Errorf("invalid custom tag object identifier: %s", id)
-			}
-		}
-		*officialRefs = append(*officialRefs, StructureReference{PageID: frame.pageRef, ObjectIDs: ids})
-	}
-	if checkInvoice && *invoiceValid {
-		if frame.invoiceObjRef {
-			ids := structureObjectIDs(text)
-			okIDs := frame.childCount == 0 && len(ids) != 0 && editorResourceID(frame.pageRef) != ""
-			if okIDs {
-				for _, id := range ids {
-					if editorResourceID(id) == "" {
-						okIDs = false
-						break
-					}
-				}
-			}
-			if !okIDs {
-				*invoiceValid = false
-			} else {
-				*invoiceRefs++
-				*invRefs = append(*invRefs, StructureReference{PageID: frame.pageRef, ObjectIDs: ids})
-			}
-		} else if frame.namespace != rootNS {
-			*invoiceValid = false
-		} else if frame.local == "ObjectData" {
-			if frame.childCount != 0 {
-				*invoiceValid = false
-			}
-		} else if frame.hasNonWS {
-			*invoiceValid = false
-		}
-	}
-	return nil
-}
-
 // encodeStructureNodeFast 零反射直写标引树为标准XML字节，语义与encodeStructureNodeContext完全一致
 // 入参: ctx 取消Context, node 根节点
 // 返回: []byte XML字节, error 校验、深度或取消错误
@@ -1322,6 +1263,343 @@ func structureFastEligible(data []byte) bool {
 		return false
 	}
 	return true
+}
+
+// structureASCIINameValid 校验ASCII XML名称的合法性
+// 入参: name 原始字节切片
+// 返回: bool 是否合法
+func structureASCIINameValid(name []byte) bool {
+	if len(name) == 0 {
+		return false
+	}
+	c0 := name[0]
+	if !(c0 >= 'A' && c0 <= 'Z' || c0 >= 'a' && c0 <= 'z' || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// xmlDeclUTF8 检查XML声明体中是否未指定编码或指定为UTF-8
+// 入参: body <?xml与?>之间的字节内容
+// 返回: bool 是否为UTF-8编码
+func xmlDeclUTF8(body []byte) bool {
+	idx := bytes.Index(body, []byte("encoding"))
+	if idx < 0 {
+		return true
+	}
+	p := idx + len("encoding")
+	for p < len(body) && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n') {
+		p++
+	}
+	if p >= len(body) || body[p] != '=' {
+		return true
+	}
+	p++
+	for p < len(body) && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n') {
+		p++
+	}
+	if p >= len(body) || body[p] != '"' && body[p] != '\'' {
+		return false
+	}
+	quote := body[p]
+	p++
+	end := bytes.IndexByte(body[p:], quote)
+	if end < 0 {
+		return false
+	}
+	enc := strings.TrimSpace(string(body[p : p+end]))
+	return enc == "" || strings.EqualFold(enc, "utf-8") || strings.EqualFold(enc, "utf8")
+}
+
+// structureRawAllWS 判断原始字节切片是否仅包含XML空白字符
+// 入参: raw 字节切片
+// 返回: bool 是否全为空白
+func structureRawAllWS(raw []byte) bool {
+	for _, b := range raw {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return false
+		}
+	}
+	return true
+}
+
+// structureChunkAllWS 判断根外文本块在实体解码后是否仅包含XML空白字符
+// 入参: chunk 文本字节切片, fallback 遇未知实体时置true
+// 返回: bool 是否全为空白
+func structureChunkAllWS(chunk []byte, fallback *bool) bool {
+	hasEntity := false
+	for _, b := range chunk {
+		if b == '&' {
+			hasEntity = true
+			break
+		}
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+			return false
+		}
+	}
+	if !hasEntity {
+		return true
+	}
+	decoded, ok := decodeXMLTextChunk(chunk)
+	if !ok {
+		*fallback = true
+		return false
+	}
+	return strings.Trim(decoded, " \t\r\n") == ""
+}
+
+// validEditorResourceIDBytes 零分配校验十进制正uint32图元或资源标识
+// 入参: raw 待校验字节切片
+// 返回: bool 是否为合法非零ST_ID
+func validEditorResourceIDBytes(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var v uint64
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return false
+		}
+		v = v*10 + uint64(b-'0')
+		if v > maxUnitID {
+			return false
+		}
+	}
+	return v != 0
+}
+
+// validateStructureObjectIDsBytes 零分配校验ObjectRef原始字节文本中的图元标识列表
+// 入参: raw ObjectRef文本字节切片
+// 返回: error 校验失败错误
+func validateStructureObjectIDsBytes(raw []byte) error {
+	count := 0
+	i := 0
+	n := len(raw)
+	for i < n {
+		for i < n && (raw[i] == ',' || raw[i] == ' ' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\n' && raw[i] != '\r' && raw[i] != '\t' {
+			i++
+		}
+		tok := raw[start:i]
+		if !validEditorResourceIDBytes(tok) {
+			return fmt.Errorf("invalid custom tag object identifier: %s", string(tok))
+		}
+		count++
+	}
+	if count == 0 {
+		return fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
+	}
+	return nil
+}
+
+// validateStructureObjectIDsString 零分配校验ObjectRef字符串中的图元标识列表
+// 入参: value ObjectRef文本
+// 返回: error 校验失败错误
+func validateStructureObjectIDsString(value string) error {
+	count := 0
+	i := 0
+	n := len(value)
+	for i < n {
+		for i < n && (value[i] == ',' || value[i] == ' ' || value[i] == '\n' || value[i] == '\r' || value[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && value[i] != ',' && value[i] != ' ' && value[i] != '\n' && value[i] != '\r' && value[i] != '\t' {
+			i++
+		}
+		tok := value[start:i]
+		id, err := strconv.ParseUint(tok, 10, 32)
+		if err != nil || id == 0 {
+			return fmt.Errorf("invalid custom tag object identifier: %s", tok)
+		}
+		count++
+	}
+	if count == 0 {
+		return fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
+	}
+	return nil
+}
+
+// parseStructureStd 使用标准encoding/xml回退解析非UTF-8或含DTD的标引XML
+// 入参: ctx 取消Context, data 标引XML, tag 标引入口
+// 返回: *StructureNode 根节点, error 解析、限额或取消错误
+func parseStructureStd(ctx context.Context, data []byte, tag CustomTag) (*StructureNode, error) {
+	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+	d := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
+	var root *StructureNode
+	var stack []*StructureNode
+	var text []*strings.Builder
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		token, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch token := token.(type) {
+		case xml.StartElement:
+			if len(stack) >= structureMaxDepth {
+				return nil, fmt.Errorf("custom tag structure limit exceeded")
+			}
+			if len(stack) == len(text) {
+				text = append(text, new(strings.Builder))
+			}
+			node := StructureNode{Name: token.Name.Local, Namespace: token.Name.Space}
+			attributes := make(map[xml.Name]bool, len(token.Attr))
+			for _, attr := range token.Attr {
+				if attributes[attr.Name] {
+					return nil, fmt.Errorf("duplicate custom tag attribute")
+				}
+				attributes[attr.Name] = true
+				if attr.Name.Space != "xmlns" && !(attr.Name.Space == "" && attr.Name.Local == "xmlns") {
+					node.Attributes = append(node.Attributes, StructureAttribute{Name: attr.Name.Local, Namespace: attr.Name.Space, Value: attr.Value})
+				}
+			}
+			if len(stack) == 0 {
+				if root != nil {
+					return nil, fmt.Errorf("multiple custom tag roots")
+				}
+				root = &node
+				stack = append(stack, root)
+			} else {
+				parent := stack[len(stack)-1]
+				parent.Children = append(parent.Children, node)
+				stack = append(stack, &parent.Children[len(parent.Children)-1])
+			}
+		case xml.CharData:
+			if len(stack) > 0 {
+				text[len(stack)-1].Write(token)
+			} else if strings.Trim(string(token), " \t\r\n") != "" {
+				return nil, fmt.Errorf("text outside custom tag root")
+			}
+		case xml.EndElement:
+			node := stack[len(stack)-1]
+			builder := text[len(stack)-1]
+			node.Text = builder.String()
+			builder.Reset()
+			official := structureOfficial(tag, root.Namespace)
+			for _, parent := range stack {
+				official = official && parent.Namespace == root.Namespace
+			}
+			if official && node.Name == "ObjectRef" && len(node.Children) == 0 {
+				var page string
+				for _, attr := range node.Attributes {
+					if attr.Name == "PageRef" && attr.Namespace == "" {
+						page = attr.Value
+					}
+				}
+				ids := structureObjectIDs(node.Text)
+				if editorResourceID(page) == "" || len(ids) == 0 {
+					return nil, fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
+				}
+				for _, id := range ids {
+					if editorResourceID(id) == "" {
+						return nil, fmt.Errorf("invalid custom tag object identifier: %s", id)
+					}
+				}
+				node.References = []StructureReference{{PageID: page, ObjectIDs: ids}}
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if root == nil {
+		return nil, fmt.Errorf("empty custom tag document")
+	}
+	if structureInvoiceReferences(root) {
+		var bind func(*StructureNode)
+		bind = func(node *StructureNode) {
+			if node.Name == "ObjectRef" {
+				for _, attr := range node.Attributes {
+					if attr.Name == "PageRef" && attr.Namespace == "" {
+						node.References = []StructureReference{{PageID: attr.Value, ObjectIDs: structureObjectIDs(node.Text)}}
+					}
+				}
+			}
+			for i := range node.Children {
+				bind(&node.Children[i])
+			}
+		}
+		bind(root)
+	}
+	return root, nil
+}
+
+// finishCollectFrame 闭合引用收集模式的栈帧并记录ObjectRef引用
+// 入参: frame 当前栈帧, rootNS 根命名空间, checkInvoice 是否校验发票结构, invoiceValid 发票有效标志指针, invoiceRefs 发票引用计数指针, officialRefs 公文引用输出, invRefs 发票引用输出
+// 返回: error 校验错误
+func (s *structureXMLScanner) finishCollectFrame(frame *structureVerifyFrame, rootNS string, checkInvoice bool, invoiceValid *bool, invoiceRefs *int, officialRefs, invRefs *[]StructureReference) error {
+	s.popNS(frame.nsMark)
+	var text string
+	if frame.isObjectRef || frame.invoiceObjRef {
+		if frame.useTextBuf {
+			text = s.streamBuf.String()
+		} else if frame.hasText {
+			text = string(s.data[frame.textStart:frame.textEnd])
+		}
+	}
+	if frame.isObjectRef {
+		if frame.childCount != 0 {
+			return fmt.Errorf("ObjectRef cannot contain child nodes")
+		}
+		ids := structureObjectIDs(text)
+		if editorResourceID(frame.pageRef) == "" || len(ids) == 0 {
+			return fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
+		}
+		for _, id := range ids {
+			if editorResourceID(id) == "" {
+				return fmt.Errorf("invalid custom tag object identifier: %s", id)
+			}
+		}
+		*officialRefs = append(*officialRefs, StructureReference{PageID: frame.pageRef, ObjectIDs: ids})
+	}
+	if checkInvoice && *invoiceValid {
+		if frame.invoiceObjRef {
+			ids := structureObjectIDs(text)
+			okIDs := frame.childCount == 0 && len(ids) != 0 && editorResourceID(frame.pageRef) != ""
+			if okIDs {
+				for _, id := range ids {
+					if editorResourceID(id) == "" {
+						okIDs = false
+						break
+					}
+				}
+			}
+			if !okIDs {
+				*invoiceValid = false
+			} else {
+				*invoiceRefs++
+				*invRefs = append(*invRefs, StructureReference{PageID: frame.pageRef, ObjectIDs: ids})
+			}
+		} else if frame.namespace != rootNS {
+			*invoiceValid = false
+		} else if frame.local == "ObjectData" {
+			if frame.childCount != 0 {
+				*invoiceValid = false
+			}
+		} else if frame.hasNonWS {
+			*invoiceValid = false
+		}
+	}
+	return nil
 }
 
 // finishBuildFrame 闭合建树模式当前栈帧并生成StructureNode，精准一次分配Children切片
@@ -2090,282 +2368,4 @@ func (s *structureXMLScanner) decodeAttrValue(raw []byte) (string, bool) {
 		return "", false
 	}
 	return val, true
-}
-
-// structureASCIINameValid 校验ASCII XML名称的合法性
-// 入参: name 原始字节切片
-// 返回: bool 是否合法
-func structureASCIINameValid(name []byte) bool {
-	if len(name) == 0 {
-		return false
-	}
-	c0 := name[0]
-	if !(c0 >= 'A' && c0 <= 'Z' || c0 >= 'a' && c0 <= 'z' || c0 == '_') {
-		return false
-	}
-	for i := 1; i < len(name); i++ {
-		c := name[i]
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
-			return false
-		}
-	}
-	return true
-}
-
-// xmlDeclUTF8 检查XML声明体中是否未指定编码或指定为UTF-8
-// 入参: body <?xml与?>之间的字节内容
-// 返回: bool 是否为UTF-8编码
-func xmlDeclUTF8(body []byte) bool {
-	idx := bytes.Index(body, []byte("encoding"))
-	if idx < 0 {
-		return true
-	}
-	p := idx + len("encoding")
-	for p < len(body) && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n') {
-		p++
-	}
-	if p >= len(body) || body[p] != '=' {
-		return true
-	}
-	p++
-	for p < len(body) && (body[p] == ' ' || body[p] == '\t' || body[p] == '\r' || body[p] == '\n') {
-		p++
-	}
-	if p >= len(body) || body[p] != '"' && body[p] != '\'' {
-		return false
-	}
-	quote := body[p]
-	p++
-	end := bytes.IndexByte(body[p:], quote)
-	if end < 0 {
-		return false
-	}
-	enc := strings.TrimSpace(string(body[p : p+end]))
-	return enc == "" || strings.EqualFold(enc, "utf-8") || strings.EqualFold(enc, "utf8")
-}
-
-// structureRawAllWS 判断原始字节切片是否仅包含XML空白字符
-// 入参: raw 字节切片
-// 返回: bool 是否全为空白
-func structureRawAllWS(raw []byte) bool {
-	for _, b := range raw {
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-			return false
-		}
-	}
-	return true
-}
-
-// structureChunkAllWS 判断根外文本块在实体解码后是否仅包含XML空白字符
-// 入参: chunk 文本字节切片, fallback 遇未知实体时置true
-// 返回: bool 是否全为空白
-func structureChunkAllWS(chunk []byte, fallback *bool) bool {
-	hasEntity := false
-	for _, b := range chunk {
-		if b == '&' {
-			hasEntity = true
-			break
-		}
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-			return false
-		}
-	}
-	if !hasEntity {
-		return true
-	}
-	decoded, ok := decodeXMLTextChunk(chunk)
-	if !ok {
-		*fallback = true
-		return false
-	}
-	return strings.Trim(decoded, " \t\r\n") == ""
-}
-
-// validEditorResourceIDBytes 零分配校验十进制正uint32图元或资源标识
-// 入参: raw 待校验字节切片
-// 返回: bool 是否为合法非零ST_ID
-func validEditorResourceIDBytes(raw []byte) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	var v uint64
-	for _, b := range raw {
-		if b < '0' || b > '9' {
-			return false
-		}
-		v = v*10 + uint64(b-'0')
-		if v > maxUnitID {
-			return false
-		}
-	}
-	return v != 0
-}
-
-// validateStructureObjectIDsBytes 零分配校验ObjectRef原始字节文本中的图元标识列表
-// 入参: raw ObjectRef文本字节切片
-// 返回: error 校验失败错误
-func validateStructureObjectIDsBytes(raw []byte) error {
-	count := 0
-	i := 0
-	n := len(raw)
-	for i < n {
-		for i < n && (raw[i] == ',' || raw[i] == ' ' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == '\t') {
-			i++
-		}
-		if i >= n {
-			break
-		}
-		start := i
-		for i < n && raw[i] != ',' && raw[i] != ' ' && raw[i] != '\n' && raw[i] != '\r' && raw[i] != '\t' {
-			i++
-		}
-		tok := raw[start:i]
-		if !validEditorResourceIDBytes(tok) {
-			return fmt.Errorf("invalid custom tag object identifier: %s", string(tok))
-		}
-		count++
-	}
-	if count == 0 {
-		return fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
-	}
-	return nil
-}
-
-// validateStructureObjectIDsString 零分配校验ObjectRef字符串中的图元标识列表
-// 入参: value ObjectRef文本
-// 返回: error 校验失败错误
-func validateStructureObjectIDsString(value string) error {
-	count := 0
-	i := 0
-	n := len(value)
-	for i < n {
-		for i < n && (value[i] == ',' || value[i] == ' ' || value[i] == '\n' || value[i] == '\r' || value[i] == '\t') {
-			i++
-		}
-		if i >= n {
-			break
-		}
-		start := i
-		for i < n && value[i] != ',' && value[i] != ' ' && value[i] != '\n' && value[i] != '\r' && value[i] != '\t' {
-			i++
-		}
-		tok := value[start:i]
-		id, err := strconv.ParseUint(tok, 10, 32)
-		if err != nil || id == 0 {
-			return fmt.Errorf("invalid custom tag object identifier: %s", tok)
-		}
-		count++
-	}
-	if count == 0 {
-		return fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
-	}
-	return nil
-}
-
-// parseStructureStd 使用标准encoding/xml回退解析非UTF-8或含DTD的标引XML
-// 入参: ctx 取消Context, data 标引XML, tag 标引入口
-// 返回: *StructureNode 根节点, error 解析、限额或取消错误
-func parseStructureStd(ctx context.Context, data []byte, tag CustomTag) (*StructureNode, error) {
-	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-	d := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
-	var root *StructureNode
-	var stack []*StructureNode
-	var text []*strings.Builder
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		token, err := d.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch token := token.(type) {
-		case xml.StartElement:
-			if len(stack) >= structureMaxDepth {
-				return nil, fmt.Errorf("custom tag structure limit exceeded")
-			}
-			if len(stack) == len(text) {
-				text = append(text, new(strings.Builder))
-			}
-			node := StructureNode{Name: token.Name.Local, Namespace: token.Name.Space}
-			attributes := make(map[xml.Name]bool, len(token.Attr))
-			for _, attr := range token.Attr {
-				if attributes[attr.Name] {
-					return nil, fmt.Errorf("duplicate custom tag attribute")
-				}
-				attributes[attr.Name] = true
-				if attr.Name.Space != "xmlns" && !(attr.Name.Space == "" && attr.Name.Local == "xmlns") {
-					node.Attributes = append(node.Attributes, StructureAttribute{Name: attr.Name.Local, Namespace: attr.Name.Space, Value: attr.Value})
-				}
-			}
-			if len(stack) == 0 {
-				if root != nil {
-					return nil, fmt.Errorf("multiple custom tag roots")
-				}
-				root = &node
-				stack = append(stack, root)
-			} else {
-				parent := stack[len(stack)-1]
-				parent.Children = append(parent.Children, node)
-				stack = append(stack, &parent.Children[len(parent.Children)-1])
-			}
-		case xml.CharData:
-			if len(stack) > 0 {
-				text[len(stack)-1].Write(token)
-			} else if strings.Trim(string(token), " \t\r\n") != "" {
-				return nil, fmt.Errorf("text outside custom tag root")
-			}
-		case xml.EndElement:
-			node := stack[len(stack)-1]
-			builder := text[len(stack)-1]
-			node.Text = builder.String()
-			builder.Reset()
-			official := structureOfficial(tag, root.Namespace)
-			for _, parent := range stack {
-				official = official && parent.Namespace == root.Namespace
-			}
-			if official && node.Name == "ObjectRef" && len(node.Children) == 0 {
-				var page string
-				for _, attr := range node.Attributes {
-					if attr.Name == "PageRef" && attr.Namespace == "" {
-						page = attr.Value
-					}
-				}
-				ids := structureObjectIDs(node.Text)
-				if editorResourceID(page) == "" || len(ids) == 0 {
-					return nil, fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
-				}
-				for _, id := range ids {
-					if editorResourceID(id) == "" {
-						return nil, fmt.Errorf("invalid custom tag object identifier: %s", id)
-					}
-				}
-				node.References = []StructureReference{{PageID: page, ObjectIDs: ids}}
-			}
-			stack = stack[:len(stack)-1]
-		}
-	}
-	if root == nil {
-		return nil, fmt.Errorf("empty custom tag document")
-	}
-	if structureInvoiceReferences(root) {
-		var bind func(*StructureNode)
-		bind = func(node *StructureNode) {
-			if node.Name == "ObjectRef" {
-				for _, attr := range node.Attributes {
-					if attr.Name == "PageRef" && attr.Namespace == "" {
-						node.References = []StructureReference{{PageID: attr.Value, ObjectIDs: structureObjectIDs(node.Text)}}
-					}
-				}
-			}
-			for i := range node.Children {
-				bind(&node.Children[i])
-			}
-		}
-		bind(root)
-	}
-	return root, nil
 }

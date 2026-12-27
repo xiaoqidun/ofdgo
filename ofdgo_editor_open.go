@@ -107,6 +107,7 @@ type editorSource struct {
 	annotationPages     map[string]bool
 	retiredAttachments  map[string]bool
 	removedAttachments  map[string]bool
+	retiredTemplates    map[string]bool
 	structureObjects    map[string]map[string]bool
 	structureStarts     map[int]map[string]int
 	attachmentIDs       map[string]bool

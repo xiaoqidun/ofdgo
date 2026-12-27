@@ -38,19 +38,6 @@ type prefetchedReaderAt struct {
 	head []byte
 }
 
-// ReadAt 优先从内存头部缓冲切片复制，超出预读区再回落底层随机读
-// 入参: p 目标切片, off 文件偏移
-// 返回: int 实际读取字节数, error 读取错误
-func (r *prefetchedReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if off >= 0 && off < int64(len(r.head)) {
-		avail := int64(len(r.head)) - off
-		if int64(len(p)) <= avail {
-			return copy(p, r.head[off:]), nil
-		}
-	}
-	return r.base.ReadAt(p, off)
-}
-
 // FileNames 按字体索引读取字体或集合中各项的名称
 // 入参: file 字体数据
 // 返回: [][]string 各字体名称及带样式的字体族名称
@@ -235,4 +222,17 @@ func fontNameValues(data []byte) ([]fontNameRecord, map[[4]uint16]string) {
 		values[[4]uint16{record.Platform, record.Encoding, record.Language, record.Name}] = name
 	}
 	return records, values
+}
+
+// ReadAt 优先从内存头部缓冲切片复制，超出预读区再回落底层随机读
+// 入参: p 目标切片, off 文件偏移
+// 返回: int 实际读取字节数, error 读取错误
+func (r *prefetchedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= 0 && off < int64(len(r.head)) {
+		avail := int64(len(r.head)) - off
+		if int64(len(p)) <= avail {
+			return copy(p, r.head[off:]), nil
+		}
+	}
+	return r.base.ReadAt(p, off)
 }

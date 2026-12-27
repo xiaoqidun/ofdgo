@@ -43,6 +43,15 @@ type virtualPrinterStatus struct {
 	Error         string               `json:"error,omitempty"`
 }
 
+// sameListenPort 判断两个监听地址是否使用相同端口
+// 入参: a 监听地址A, b 监听地址B
+// 返回: bool 端口相同且非空时返回true
+func sameListenPort(a, b string) bool {
+	_, portA, errA := net.SplitHostPort(a)
+	_, portB, errB := net.SplitHostPort(b)
+	return errA == nil && errB == nil && portA != "" && portA == portB
+}
+
 // startVirtualPrinterOnBoot 在宿主启动阶段按配置拉起本地IPP虚拟打印服务，失败仅记录错误不阻断主界面
 // 入参: ctx 运行Context
 func (h *host) startVirtualPrinterOnBoot(ctx context.Context) {
@@ -131,15 +140,6 @@ func (h *host) queryVirtualPrinter() virtualPrinterStatus {
 		System:        printer.QuerySystemPrinter(targetURL),
 		Error:         errText,
 	}
-}
-
-// sameListenPort 判断两个监听地址是否使用相同端口
-// 入参: a 监听地址A, b 监听地址B
-// 返回: bool 端口相同且非空时返回true
-func sameListenPort(a, b string) bool {
-	_, portA, errA := net.SplitHostPort(a)
-	_, portB, errB := net.SplitHostPort(b)
-	return errA == nil && errB == nil && portA != "" && portA == portB
 }
 
 // acquirePrinterDialog 获取虚拟打印保存对话框串行令牌并支持排队期间响应Context取消

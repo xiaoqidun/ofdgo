@@ -4986,6 +4986,7 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.importedSignatures = nil
 		worker.xlsxSheets = nil
 		worker.ooxInspectCache = nil
+		worker.xlsxPagedPrint = nil
 		worker.detailsUnchanged = false
 		worker.baseRevision = 0
 		worker.pageCapCache = nil
@@ -5023,6 +5024,7 @@ func (e *NativeEngine) runSerialReadOnly(ctx context.Context, name string, args 
 		worker.importedSignatures = slices.Clone(current.importedSignatures)
 		worker.xlsxSheets = slices.Clone(current.xlsxSheets)
 		worker.ooxInspectCache = current.ooxInspectCache
+		worker.xlsxPagedPrint = current.xlsxPagedPrint
 		worker.detailsUnchanged = current.detailsUnchanged
 		worker.baseRevision = current.baseRevision
 	}

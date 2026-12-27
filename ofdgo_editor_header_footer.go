@@ -1211,7 +1211,20 @@ func (e *Editor) HasHeaderFooterRules(ctx context.Context) (bool, error) {
 // HeaderFooterSnapshot 单次读取当前文档全部页眉页脚规则及按规则分组的零基页码受管对象表
 // 返回: []HeaderFooterRule 规则列表, map[string]map[int][]string 规则ID到页码再到对象ID列表映射, error 读取或解析错误
 func (e *Editor) HeaderFooterSnapshot() ([]HeaderFooterRule, map[string]map[int][]string, error) {
-	entries, err := e.loadHeaderFooterEntries(context.Background())
+	return e.HeaderFooterSnapshotContext(context.Background())
+}
+
+// HeaderFooterSnapshotContext 按取消上下文单次读取当前文档全部页眉页脚规则及按规则分组的零基页码受管对象表
+// 入参: ctx 取消上下文，nil使用后台上下文
+// 返回: []HeaderFooterRule 规则列表, map[string]map[int][]string 规则ID到页码再到对象ID列表映射, error 读取、解析或取消错误
+func (e *Editor) HeaderFooterSnapshotContext(ctx context.Context) ([]HeaderFooterRule, map[string]map[int][]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	entries, err := e.loadHeaderFooterEntries(ctx)
 	if err != nil || len(entries) == 0 {
 		return nil, nil, err
 	}
@@ -1241,7 +1254,20 @@ func (e *Editor) HeaderFooterSnapshot() ([]HeaderFooterRule, map[string]map[int]
 // HeaderFooterRules 读取当前文档全部托管的页眉页脚与贝茨编号规则
 // 返回: []HeaderFooterRule 规则列表（已恢复当前文档字体编号）, error 读取或解析错误
 func (e *Editor) HeaderFooterRules() ([]HeaderFooterRule, error) {
-	entries, err := e.loadHeaderFooterEntries(context.Background())
+	return e.HeaderFooterRulesContext(context.Background())
+}
+
+// HeaderFooterRulesContext 按取消上下文读取当前文档全部托管的页眉页脚与贝茨编号规则
+// 入参: ctx 取消上下文，nil使用后台上下文
+// 返回: []HeaderFooterRule 规则列表（已恢复当前文档字体编号）, error 读取、解析或取消错误
+func (e *Editor) HeaderFooterRulesContext(ctx context.Context) ([]HeaderFooterRule, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	entries, err := e.loadHeaderFooterEntries(ctx)
 	if err != nil {
 		return nil, err
 	}

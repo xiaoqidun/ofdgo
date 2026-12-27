@@ -1657,6 +1657,13 @@ func ooxSanitizePDFEmbeddedFontDataWithVert(program []byte, fontName string, toU
 // 入参: ctx 取消上下文, pr PDF阅读器, page PDF页面, scene 页面场景树, semTree 文档语义树, cache 跨页直连缓存, options 转换选项
 // 返回: *ooxExtractedPage 页面提取结果, []ooxPDFPageEmbedFont 本页发现的嵌入字体候选, error 提取或取消错误
 func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, scene *pdfgo.PageScene, semTree *pdfgo.SemanticTree, cache *ooxPDFDirectCache, options ConvertOptions) (*ooxExtractedPage, []ooxPDFPageEmbedFont, error) {
+	return ooxExtractPDFPageSceneCollectWithAnnotations(ctx, pr, page, scene, semTree, cache, options, true)
+}
+
+// ooxExtractPDFPageSceneCollectWithAnnotations 并发安全地消费pdfgo.PageScene并按开关决定是否提取页面注解与批注
+// 入参: ctx 取消上下文, pr PDF阅读器, page PDF页面, scene 页面场景树, semTree 文档语义树, cache 跨页直连缓存, options 转换选项, renderAnnotations 是否提取页面注解与批注
+// 返回: *ooxExtractedPage 页面提取结果, []ooxPDFPageEmbedFont 本页发现的嵌入字体候选, error 提取或取消错误
+func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, scene *pdfgo.PageScene, semTree *pdfgo.SemanticTree, cache *ooxPDFDirectCache, options ConvertOptions, renderAnnotations bool) (*ooxExtractedPage, []ooxPDFPageEmbedFont, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -1668,9 +1675,14 @@ func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *
 		pageH = ooxDefaultHeightPt
 	}
 	pageRect := gfxgo.RectXYWH(0, 0, pageW, pageH)
-	linksPt, pageComments, linkErr := ooxExtractPDFPageAnnotations(ctx, pr, page, pageMat)
-	if linkErr != nil {
-		return nil, nil, linkErr
+	var linksPt []ooxLinkPt
+	var pageComments []ooxExtractedComment
+	if renderAnnotations {
+		var linkErr error
+		linksPt, pageComments, linkErr = ooxExtractPDFPageAnnotations(ctx, pr, page, pageMat)
+		if linkErr != nil {
+			return nil, nil, linkErr
+		}
 	}
 	matchLink := func(b gfxgo.Rect) string {
 		for _, lk := range linksPt {
@@ -2874,6 +2886,113 @@ func ooxDirectWriteOptions(props ooxgo.DocumentProperties, comp CompressionOptio
 	return opts, cleanup
 }
 
+// convertPDFDirectFallbackToOFDOOX 在PDF转Office存在自定义字体源、兼容开关或OnPageText回调时经完整OFD导入与渲染链路透传全部配置
+// 入参: ctx 取消上下文, input PDF输入源, writer 输出流, format 目标Office格式, options 转换选项, parsedReaderOpts 已解析的阅读选项, effectiveCompat 合并后的兼容选项, password 解密口令, outPassword 输出加密口令, report 转换报告模板, progress 进度回调
+// 返回: ConvertReport 转换报告, error 转换错误
+func convertPDFDirectFallbackToOFDOOX(ctx context.Context, input *Input, writer io.Writer, format string, options ConvertOptions, parsedReaderOpts readerOptions, effectiveCompat CompatibilityOptions, password, outPassword []byte, report ConvertReport, progress func(string, int, int) error) (ConvertReport, error) {
+	if writer == nil {
+		return report, fmt.Errorf("missing output writer")
+	}
+	rt := options.Runtime
+	if rt == nil {
+		rt = parsedReaderOpts.runtime
+	}
+	ownsRuntime := false
+	if rt == nil {
+		var rtErr error
+		rt, rtErr = NewRuntime(RuntimeOptions{})
+		if rtErr != nil {
+			return report, rtErr
+		}
+		ownsRuntime = true
+	}
+	if ownsRuntime {
+		defer rt.Clear()
+	}
+	renderOpts := slices.Clone(options.RendererOptions)
+	if effectiveCompat != (CompatibilityOptions{}) {
+		renderOpts = append([]RendererOption{WithRenderCompatibility(effectiveCompat)}, renderOpts...)
+	}
+	if options.Backends != nil {
+		renderOpts = append(renderOpts, WithRenderBackends(*options.Backends))
+	}
+	importOpts := ImportOptions{
+		Runtime:           rt,
+		InputFormat:       FormatPDF,
+		Password:          password,
+		PasswordUTF8:      options.PasswordUTF8,
+		Credentials:       options.Credentials,
+		RendererOptions:   renderOpts,
+		OnProgress:        progress,
+		Strict:            options.Strict,
+		FallbackRasterDPI: options.FallbackRasterDPI,
+		Compression:       options.Compression,
+		ResolveFile:       options.ResolveFile,
+		ResolveReference:  options.ResolveReference,
+	}
+	editor, importReport, pushedPages, err := importPDFForConvert(ctx, input, importOpts, options.Pages, options.PageRange)
+	report.Warnings = importReport.Warnings
+	if err != nil {
+		return report, err
+	}
+	defer editor.Close()
+	ofdReader, err := editor.Reader(ctx)
+	if err != nil {
+		return report, err
+	}
+	defer ofdReader.Close()
+	pageCount, err := ofdReader.DocumentPageCountContext(ctx, ofdReader.documentIndex)
+	if err != nil {
+		return report, err
+	}
+	var indices []int
+	if pushedPages {
+		indices = make([]int, pageCount)
+		for i := range pageCount {
+			indices[i] = i
+		}
+	} else {
+		indices, err = resolveConvertPageIndices(pageCount, options.Pages, options.PageRange)
+		if err != nil {
+			return report, err
+		}
+	}
+	report.Pages = len(indices)
+	renderer := NewRenderer(ofdReader, renderOpts...)
+	defer renderer.Close()
+	if err := renderer.compatibility.Validate(); err != nil {
+		return report, err
+	}
+	renderer.SetCompression(options.Compression)
+	if options.OOXExport != (OOXExportOptions{}) {
+		renderer.SetOOXExport(options.OOXExport)
+	}
+	if len(outPassword) > 0 {
+		renderer.SetOutputPassword(outPassword)
+		defer renderer.SetOutputPassword(nil)
+	}
+	renderer.OnExportProgress = func(completed, total int) error {
+		return progress("export", completed, total)
+	}
+	countingWriter := convertWriter{ctx: ctx, writer: writer, count: &report.Bytes}
+	bufferedOut, flushOut, releaseOut := acquireConvertOutput(writer, countingWriter)
+	defer releaseOut()
+	switch format {
+	case FormatDOCX:
+		err = renderer.RenderToMultiPageDOCXContext(ctx, bufferedOut, indices...)
+	case FormatXLSX:
+		err = renderer.RenderToMultiPageXLSXContext(ctx, bufferedOut, indices...)
+	case FormatPPTX:
+		err = renderer.RenderToMultiPagePPTXContext(ctx, bufferedOut, indices...)
+	default:
+		err = fmt.Errorf("unsupported direct Office format %s", format)
+	}
+	if err == nil && flushOut != nil {
+		err = flushOut()
+	}
+	return report, err
+}
+
 // convertPDFDirectToOOX 绕过OFD中转直接消费pdfgo.ExtractPageScene与ReadSemanticTree将PDF导出为DOCX、XLSX或PPTX
 // 入参: ctx 取消上下文, input PDF输入源, size 输入字节数, writer 输出流, format 目标Office格式, options 转换选项, password 解密口令, outPassword 输出加密口令, report 转换报告模板, progress 进度回调
 // 返回: ConvertReport 转换报告, error 转换错误
@@ -2897,33 +3016,53 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 			}
 		}
 	}
-	var resolvedOutPwd []byte
+	if err := options.Compatibility.Validate(); err != nil {
+		return report, err
+	}
+	if err := parsedReaderOpts.compatibility.Validate(); err != nil {
+		return report, err
+	}
+	probe := Renderer{renderAnnotations: true}
+	defer probe.Close()
 	if len(options.RendererOptions) > 0 {
-		var tmp Renderer
 		for _, opt := range options.RendererOptions {
 			if opt != nil {
-				opt(&tmp)
+				opt(&probe)
 			}
 		}
-		defer clear(tmp.outputPassword)
-		if options.OOXExport == (OOXExportOptions{}) && tmp.ooxExport != (OOXExportOptions{}) {
-			options.OOXExport = cloneOOXExportOptions(tmp.ooxExport)
+		if options.OOXExport == (OOXExportOptions{}) && probe.ooxExport != (OOXExportOptions{}) {
+			options.OOXExport = cloneOOXExportOptions(probe.ooxExport)
 		}
-		if options.Compression == (CompressionOptions{}) && tmp.compression != (CompressionOptions{}) {
-			options.Compression = tmp.compression
+		if options.Compression == (CompressionOptions{}) && probe.compression != (CompressionOptions{}) {
+			options.Compression = probe.compression
 		}
-		if options.FallbackRasterDPI <= 0 && tmp.dpi > 0 {
-			options.FallbackRasterDPI = tmp.dpi
+		if options.FallbackRasterDPI <= 0 && probe.dpi > 0 {
+			options.FallbackRasterDPI = probe.dpi
 		}
-		if len(outPassword) == 0 && len(tmp.outputPassword) > 0 {
-			resolvedOutPwd = slices.Clone(tmp.outputPassword)
-			defer clear(resolvedOutPwd)
-			outPassword = resolvedOutPwd
+	}
+	if len(outPassword) == 0 {
+		if renPwd := extractRendererOutputPassword(options.RendererOptions); len(renPwd) > 0 {
+			outPassword = renPwd
+			defer clear(renPwd)
 		}
+	}
+	if err := probe.compatibility.Validate(); err != nil {
+		return report, err
 	}
 	if err := options.Compression.Validate(); err != nil {
 		return report, err
 	}
+	effectiveCompat := probe.compatibility
+	if effectiveCompat == (CompatibilityOptions{}) {
+		effectiveCompat = options.Compatibility
+	}
+	if effectiveCompat == (CompatibilityOptions{}) {
+		effectiveCompat = parsedReaderOpts.compatibility
+	}
+	if len(probe.fontDirs) > 0 || len(probe.fontFS) > 0 || probe.OnPageText != nil || effectiveCompat != (CompatibilityOptions{}) {
+		return convertPDFDirectFallbackToOFDOOX(ctx, input, writer, format, options, parsedReaderOpts, effectiveCompat, password, outPassword, report, progress)
+	}
+	renderAnnotations := probe.renderAnnotations
 	var warnMu sync.Mutex
 	var warnList []Diagnostic
 	warnSeen := make(map[Diagnostic]bool)
@@ -2934,7 +3073,11 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 		}
 		warnMu.Unlock()
 	}
-	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming}
+	effectiveRuntime := options.Runtime
+	if effectiveRuntime == nil {
+		effectiveRuntime = parsedReaderOpts.runtime
+	}
+	pdfOpts := pdfgo.ReaderOptions{Password: password, PasswordUTF8: options.PasswordUTF8, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: effectiveRuntime.pdfMaxStreamBytes()}
 	if !options.Strict {
 		pdfOpts.Warning = func(w pdfgo.Diagnostic) {
 			if w.Message == "" {
@@ -3016,6 +3159,13 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	sceneOpts := pdfgo.PageSceneOptions{IncludeHiddenText: &includeHidden}
 	if !options.Strict {
 		sceneOpts.Warning = pdfOpts.Warning
+	}
+	fileResolver := adaptPDFFileResolver(options.ResolveFile)
+	refResolver := adaptPDFReferenceResolver(options.ResolveReference)
+	makeRefResolver := func(cache *codecpdf.ReferenceCache) pdfgo.ReferenceResolver {
+		return func(refCtx context.Context, source *pdfgo.Reader, reference pdfgo.ReferenceXObject) (*pdfgo.Page, error) {
+			return cache.Resolve(refCtx, source, reference, fileResolver, refResolver, pdfOpts.Warning)
+		}
 	}
 	var outlineLevels map[string]int
 	var bookmarks []ooxDocxBookmarkTarget
@@ -3162,6 +3312,10 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 		workers = min(len(indices), conversionWorkers(ctx))
 	}
 	if workers <= 1 {
+		refCache := &codecpdf.ReferenceCache{MaxStreamBytes: pdfOpts.MaxStreamBytes}
+		defer refCache.Close()
+		serialSceneOpts := sceneOpts
+		serialSceneOpts.Reference = makeRefResolver(refCache)
 		for pos, pIdx := range indices {
 			if err := ctx.Err(); err != nil {
 				abortStreams()
@@ -3169,13 +3323,13 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 				return report, err
 			}
 			pg := allPages[pIdx]
-			sc, scErr := pr.ExtractPageScene(ctx, pg, sceneOpts)
+			sc, scErr := pr.ExtractPageScene(ctx, pg, serialSceneOpts)
 			if scErr != nil {
 				abortStreams()
 				flushWarnings()
 				return report, fmt.Errorf("extract PDF page %d scene: %w", pIdx+1, scErr)
 			}
-			ep, pageFonts, eErr := ooxExtractPDFPageSceneCollect(ctx, pr, pg, sc, semTree, cache, options)
+			ep, pageFonts, eErr := ooxExtractPDFPageSceneCollectWithAnnotations(ctx, pr, pg, sc, semTree, cache, options, renderAnnotations)
 			if eErr != nil {
 				abortStreams()
 				flushWarnings()
@@ -3225,6 +3379,10 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 			wg.Add(1)
 			go func(reader *pdfgo.Reader) {
 				defer wg.Done()
+				workerRefCache := &codecpdf.ReferenceCache{MaxStreamBytes: pdfOpts.MaxStreamBytes}
+				defer workerRefCache.Close()
+				workerSceneOpts := sceneOpts
+				workerSceneOpts.Reference = makeRefResolver(workerRefCache)
 				var curJob pdfOOXJob
 				hasJob := false
 				defer func() {
@@ -3257,7 +3415,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 					curJob = job
 					hasJob = true
 					pg := reader.BindPage(allPages[job.pIdx])
-					sc, scErr := reader.ExtractPageScene(runCtx, pg, sceneOpts)
+					sc, scErr := reader.ExtractPageScene(runCtx, pg, workerSceneOpts)
 					if scErr != nil {
 						hasJob = false
 						select {
@@ -3267,7 +3425,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 						cancel()
 						continue
 					}
-					ep, pageFonts, eErr := ooxExtractPDFPageSceneCollect(runCtx, reader, pg, sc, semTree, cache, options)
+					ep, pageFonts, eErr := ooxExtractPDFPageSceneCollectWithAnnotations(runCtx, reader, pg, sc, semTree, cache, options, renderAnnotations)
 					hasJob = false
 					if eErr != nil {
 						select {

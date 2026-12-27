@@ -103,6 +103,28 @@ func pdfCompositePatternCell(target *pdfCompositePixel, initial, source pdfCompo
 	}
 }
 
+// tilingNodesNeedBackdrop 检查高密度平铺单元内是否存在依赖外部背景的非Normal混合
+// 入参: nodes 平铺合成节点列表
+// 返回: bool 是否依赖外部背景
+func tilingNodesNeedBackdrop(nodes []pdfCompositeNode) bool {
+	for _, node := range nodes {
+		if g := node.group; g != nil {
+			if !codecpdf.NormalBlend(g.BlendMode) {
+				return true
+			}
+			if !g.Isolated && tilingNodesNeedBackdrop(node.children) {
+				return true
+			}
+			continue
+		}
+		style, _, _ := node.style()
+		if !codecpdf.NormalBlend(style.BlendMode) {
+			return true
+		}
+	}
+	return false
+}
+
 // opaqueTransfer 复用图案不透明性检查，图案内部函数不提前作用于源颜色
 // 返回: bool 是否允许使用外层设备函数, error 单元解析错误
 func (p *pdfCompositePattern) opaqueTransfer() (bool, error) {
@@ -274,28 +296,6 @@ func (c *pdfCompositor) tiling(paint pdfgo.Paint, backdrop []pdfCompositePixel, 
 	}
 	complete = true
 	return result, nil
-}
-
-// tilingNodesNeedBackdrop 检查高密度平铺单元内是否存在依赖外部背景的非Normal混合
-// 入参: nodes 平铺合成节点列表
-// 返回: bool 是否依赖外部背景
-func tilingNodesNeedBackdrop(nodes []pdfCompositeNode) bool {
-	for _, node := range nodes {
-		if g := node.group; g != nil {
-			if !codecpdf.NormalBlend(g.BlendMode) {
-				return true
-			}
-			if !g.Isolated && tilingNodesNeedBackdrop(node.children) {
-				return true
-			}
-			continue
-		}
-		style, _, _ := node.style()
-		if !codecpdf.NormalBlend(style.BlendMode) {
-			return true
-		}
-	}
-	return false
 }
 
 // tilingDense 对超密集或亚像素步距平铺图案执行单周期折叠并在当前块查表填充

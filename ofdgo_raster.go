@@ -915,17 +915,16 @@ func clipRasterCommandsToViewport(commands []RasterCommand, t RasterMatrix, fact
 	return out
 }
 
-// printCompileDPI 在光栅像素安全上限内计算源页编译分辨率，避免超大倍率编译触发像素上限错误
+// printCompileDPI 计算源页编译分辨率，仅在超过整型像素缓冲乘法上限时夹紧防溢出
 // 入参: width 源页宽度, height 源页高度, desiredDPI 目标有效分辨率
 // 返回: float64 安全编译分辨率
 func printCompileDPI(width, height, desiredDPI float64) float64 {
 	if !rasterPositive(width) || !rasterPositive(height) || !rasterPositive(desiredDPI) {
 		return desiredDPI
 	}
-	const maxCompilePixels = float64(64 << 20)
-	const maxCompileEdge = float64(32768)
-	maxByArea := 25.4 * math.Sqrt(maxCompilePixels/(width*height))
-	maxByEdge := 25.4 * maxCompileEdge / math.Max(width, height)
+	maxPixels := float64(math.MaxInt / 4)
+	maxByArea := 25.4 * math.Sqrt(maxPixels/(width*height))
+	maxByEdge := 25.4 * float64(math.MaxInt) / math.Max(width, height)
 	return math.Min(desiredDPI, math.Min(maxByArea, maxByEdge))
 }
 
@@ -1894,7 +1893,7 @@ func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Rec
 	return nil
 }
 
-// PixelSize 检查页面尺寸并计算目标像素大小，合法正尺寸至少保留一个像素
+// PixelSize 检查页面尺寸并计算目标像素大小，合法正尺寸至少保留一个像素，仅防护整型像素缓冲乘法溢出
 // 返回: int 宽度, int 高度, error 无效尺寸
 func (p *RasterPage) PixelSize() (int, int, error) {
 	if p == nil || !rasterPositive(p.Width) || !rasterPositive(p.Height) || !rasterPositive(p.DPI) {
@@ -1905,11 +1904,14 @@ func (p *RasterPage) PixelSize() (int, int, error) {
 		return 0, 0, fmt.Errorf("invalid raster page size or DPI")
 	}
 	w, h := math.Max(1, math.Floor(p.Width*scale+0.5)), math.Max(1, math.Floor(p.Height*scale+0.5))
-	const maxRasterPagePixels = 256 << 20
-	if !rasterPositive(w) || !rasterPositive(h) || w > 1<<20 || h > 1<<20 || !finite(w*h) || w*h > maxRasterPagePixels {
+	if !rasterPositive(w) || !rasterPositive(h) || w > float64(math.MaxInt) || h > float64(math.MaxInt) || !finite(w*h) {
 		return 0, 0, fmt.Errorf("invalid raster pixel dimensions: %g x %g", w, h)
 	}
-	return int(w), int(h), nil
+	iw, ih := int(w), int(h)
+	if iw <= 0 || ih <= 0 || int64(iw) > int64(math.MaxInt/4)/int64(ih) {
+		return 0, 0, fmt.Errorf("invalid raster pixel dimensions: %g x %g", w, h)
+	}
+	return iw, ih, nil
 }
 
 // Bounds 度量已编译指令的页面坐标范围，不重新定位文字或读取图片像素

@@ -72,6 +72,41 @@ func compressionObjectPattern(object GraphicObject) (*FillColor, *StrokeColor) {
 	return nil, nil
 }
 
+// hasXMLPatternTag 精确判断XML字节中是否包含Pattern元素起始标签，避免误判正文英文或DashPattern属性
+// 入参: raw 原始XML字节
+// 返回: bool 是否包含Pattern起始标签
+func hasXMLPatternTag(raw []byte) bool {
+	needle := []byte("Pattern")
+	for off := 0; off < len(raw); {
+		idx := bytes.Index(raw[off:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		after := pos + len(needle)
+		off = after
+		if after < len(raw) {
+			c := raw[after]
+			if c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '>' && c != '/' {
+				continue
+			}
+		}
+		if pos > 0 && raw[pos-1] == '<' {
+			return true
+		}
+		if pos > 1 && raw[pos-1] == ':' {
+			i := pos - 2
+			for i >= 0 && raw[i] != '<' && raw[i] != '>' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != '"' && raw[i] != '\'' && raw[i] != '=' {
+				i--
+			}
+			if i >= 0 && raw[i] == '<' && i+1 < pos-1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // patternCompressionProtected 判断提取底纹绘制参数是否会改写受签章保护的文档入口、版本清单或资源索引
 // 返回: bool 是否跳过底纹提取, error 读取或取消错误
 func (e *Editor) patternCompressionProtected() (bool, error) {
@@ -120,41 +155,6 @@ func (e *Editor) patternCompressionProtected() (bool, error) {
 		}
 	}
 	return false, nil
-}
-
-// hasXMLPatternTag 精确判断XML字节中是否包含Pattern元素起始标签，避免误判正文英文或DashPattern属性
-// 入参: raw 原始XML字节
-// 返回: bool 是否包含Pattern起始标签
-func hasXMLPatternTag(raw []byte) bool {
-	needle := []byte("Pattern")
-	for off := 0; off < len(raw); {
-		idx := bytes.Index(raw[off:], needle)
-		if idx < 0 {
-			return false
-		}
-		pos := off + idx
-		after := pos + len(needle)
-		off = after
-		if after < len(raw) {
-			c := raw[after]
-			if c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '>' && c != '/' {
-				continue
-			}
-		}
-		if pos > 0 && raw[pos-1] == '<' {
-			return true
-		}
-		if pos > 1 && raw[pos-1] == ':' {
-			i := pos - 2
-			for i >= 0 && raw[i] != '<' && raw[i] != '>' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != '"' && raw[i] != '\'' && raw[i] != '=' {
-				i--
-			}
-			if i >= 0 && raw[i] == '<' && i+1 < pos-1 {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // compressPatternPaints 将重复的大底纹颜色提取为绘制参数，仅修改输出快照且跳过受签名保护内容

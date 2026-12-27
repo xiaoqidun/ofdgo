@@ -56,13 +56,20 @@ type printStreamCopier struct {
 // 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典
 // 返回: error 资源、编码、写入或取消错误
 func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary) error {
+	return WritePrintPDFWithLimit(ctx, writer, source, size, sheets, info, 0)
+}
+
+// WritePrintPDFWithLimit 从随机读取源组装打印纸面并将单流解压上限透传至pdfgo阅读器
+// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典, maxStreamBytes 单流最大解压字节数（0默认，负值不限）
+// 返回: error 资源、编码、写入或取消错误
+func WritePrintPDFWithLimit(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary, maxStreamBytes int64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var reader *pdfgo.Reader
 	if size > 0 {
 		var err error
-		reader, err = pdfgo.NewReader(source, size)
+		reader, err = pdfgo.NewReaderWithOptions(source, size, pdfgo.ReaderOptions{MaxStreamBytes: maxStreamBytes})
 		if err != nil {
 			return err
 		}

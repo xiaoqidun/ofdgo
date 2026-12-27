@@ -1218,34 +1218,48 @@ function fastHash(value) {
 function sameElementAttributes(a, b) {
 	if (a.attributes.length !== b.attributes.length) return false;
 	for (const attr of a.attributes) {
-		if (b.getAttribute(attr.name) !== attr.value) return false;
+		const other = attr.namespaceURI ? b.getAttributeNS(attr.namespaceURI, attr.localName) : b.getAttribute(attr.name);
+		if (other !== attr.value) return false;
 	}
 	return true;
 }
 
 function syncElementAttributes(target, source) {
 	for (const attr of [...target.attributes]) {
-		if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+		if (attr.namespaceURI) {
+			if (!source.hasAttributeNS(attr.namespaceURI, attr.localName)) target.removeAttributeNS(attr.namespaceURI, attr.localName);
+		} else if (!source.hasAttribute(attr.name)) {
+			target.removeAttribute(attr.name);
+		}
 	}
 	for (const attr of source.attributes) {
-		if (target.getAttribute(attr.name) !== attr.value) target.setAttribute(attr.name, attr.value);
+		if (attr.namespaceURI) {
+			if (target.getAttributeNS(attr.namespaceURI, attr.localName) !== attr.value) target.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+		} else if (target.getAttribute(attr.name) !== attr.value) {
+			target.setAttribute(attr.name, attr.value);
+		}
 	}
 }
 
 function patchSVGDefs(oldDefs, newDefs) {
 	const oldById = new Map();
+	const oldAnon = [];
 	for (const child of [...oldDefs.children]) {
 		const id = child.getAttribute("id");
-		if (id) oldById.set(id, child);
-		else child.remove();
+		if (id && !oldById.has(id)) oldById.set(id, child);
+		else oldAnon.push(child);
 	}
 	const kept = new Set();
 	for (const next of [...newDefs.children]) {
 		const id = next.getAttribute("id");
-		const existing = id ? oldById.get(id) : null;
+		const existing = id && !kept.has(id) ? oldById.get(id) : null;
 		if (existing) {
 			kept.add(id);
-			if (!existing.isEqualNode(next)) existing.replaceWith(next);
+			if (!svgNodesFastEqual(existing, next)) existing.replaceWith(next);
+		} else if (!id) {
+			const anonIdx = oldAnon.findIndex(node => svgNodesFastEqual(node, next));
+			if (anonIdx >= 0) oldAnon.splice(anonIdx, 1);
+			else oldDefs.append(next);
 		} else {
 			oldDefs.append(next);
 		}
@@ -1253,6 +1267,7 @@ function patchSVGDefs(oldDefs, newDefs) {
 	for (const [id, node] of oldById) {
 		if (!kept.has(id)) node.remove();
 	}
+	for (const node of oldAnon) node.remove();
 }
 
 function cleanSVGPreviewState(root) {
@@ -1302,27 +1317,102 @@ function svgNodesFastEqual(a, b) {
 	return a.isEqualNode(b);
 }
 
-function patchSVGContainer(oldParent, newParent) {
+function patchSVGContainer(oldParent, newParent, preservedDefs = null) {
 	const oldByKey = new Map();
+	const oldDefsList = [];
+	const pushOldKey = (key, node) => {
+		const existing = oldByKey.get(key);
+		if (!existing) oldByKey.set(key, node);
+		else if (Array.isArray(existing)) existing.push(node);
+		else oldByKey.set(key, [existing, node]);
+	};
+	const popOldKey = key => {
+		const existing = oldByKey.get(key);
+		if (!existing) return null;
+		if (Array.isArray(existing)) {
+			const node = existing.shift();
+			if (!existing.length) oldByKey.delete(key);
+			return node;
+		}
+		oldByKey.delete(key);
+		return existing;
+	};
+	const removeOldKeyNode = (key, node) => {
+		const existing = oldByKey.get(key);
+		if (!existing) return;
+		if (existing === node) {
+			oldByKey.delete(key);
+		} else if (Array.isArray(existing)) {
+			const idx = existing.indexOf(node);
+			if (idx >= 0) existing.splice(idx, 1);
+			if (!existing.length) oldByKey.delete(key);
+		}
+	};
 	for (const child of oldParent.childNodes) {
+		if (child === preservedDefs) continue;
 		const key = svgNodeKey(child);
-		if (key && !oldByKey.has(key)) oldByKey.set(key, child);
+		if (key) pushOldKey(key, child);
+		else if (child.nodeType === 1 && child.localName === "defs") oldDefsList.push(child);
 	}
 	const nextChildren = [...newParent.childNodes];
-	const nextKeys = new Set();
+	const nextKeyCounts = new Map();
+	let nextDefsCount = 0;
 	for (const node of nextChildren) {
 		const key = svgNodeKey(node);
-		if (key) nextKeys.add(key);
+		if (key) nextKeyCounts.set(key, (nextKeyCounts.get(key) || 0) + 1);
+		else if (node.nodeType === 1 && node.localName === "defs") nextDefsCount++;
 	}
 	let cursor = oldParent.firstChild;
+	const skipPreservedDefs = () => {
+		while (cursor && cursor === preservedDefs) cursor = cursor.nextSibling;
+	};
 	for (const next of nextChildren) {
+		skipPreservedDefs();
+		if (next.nodeType === 1 && next.localName === "defs" && !svgNodeKey(next)) {
+			nextDefsCount--;
+			const existingDefs = oldDefsList.shift();
+			if (existingDefs) {
+				if (existingDefs === cursor) cursor = cursor.nextSibling;
+				else oldParent.insertBefore(existingDefs, cursor);
+				patchSVGDefs(existingDefs, next);
+			} else {
+				oldParent.insertBefore(next, cursor);
+			}
+			continue;
+		}
+		while (cursor) {
+			if (cursor === preservedDefs) {
+				cursor = cursor.nextSibling;
+				continue;
+			}
+			const cursorKey = svgNodeKey(cursor);
+			if (cursorKey && (nextKeyCounts.get(cursorKey) || 0) === 0) {
+				const removed = cursor;
+				cursor = cursor.nextSibling;
+				removeOldKeyNode(cursorKey, removed);
+				removed.remove();
+				continue;
+			}
+			if (!cursorKey && cursor.nodeType === 1 && cursor.localName === "defs" && nextDefsCount <= 0) {
+				const removed = cursor;
+				cursor = cursor.nextSibling;
+				const di = oldDefsList.indexOf(removed);
+				if (di >= 0) oldDefsList.splice(di, 1);
+				removed.remove();
+				continue;
+			}
+			break;
+		}
 		const key = svgNodeKey(next);
 		if (key) {
-			const match = oldByKey.get(key);
+			const rem = (nextKeyCounts.get(key) || 0) - 1;
+			if (rem > 0) nextKeyCounts.set(key, rem);
+			else nextKeyCounts.delete(key);
+			const match = popOldKey(key);
 			if (match) {
-				oldByKey.delete(key);
-				if (match.tagName === next.tagName && match.tagName.toLowerCase() === "g"
-					&& hasOfdChildFast(match) && hasOfdChildFast(next)) {
+				const canRecurseGroup = match.tagName === next.tagName && match.localName === "g"
+					&& (hasOfdChildFast(match) && hasOfdChildFast(next) || Boolean(match.querySelector("image") && next.querySelector("image")));
+				if (canRecurseGroup) {
 					if (match !== cursor) oldParent.insertBefore(match, cursor);
 					else cursor = cursor.nextSibling;
 					syncElementAttributes(match, next);
@@ -1342,33 +1432,67 @@ function patchSVGContainer(oldParent, newParent) {
 			}
 			continue;
 		}
-		while (cursor && svgNodeKey(cursor) && oldByKey.has(svgNodeKey(cursor))) {
-			const skipped = cursor;
-			cursor = cursor.nextSibling;
-			if (!nextKeys.has(svgNodeKey(skipped))) {
-				oldByKey.delete(svgNodeKey(skipped));
-				skipped.remove();
+		while (cursor) {
+			if (cursor === preservedDefs) {
+				cursor = cursor.nextSibling;
+				continue;
 			}
+			const cursorKey = svgNodeKey(cursor);
+			if (cursorKey && oldByKey.has(cursorKey)) {
+				const skipped = cursor;
+				cursor = cursor.nextSibling;
+				if ((nextKeyCounts.get(cursorKey) || 0) === 0) {
+					removeOldKeyNode(cursorKey, skipped);
+					skipped.remove();
+				}
+				continue;
+			}
+			if (!cursorKey && cursor.nodeType === 1 && cursor.localName === "defs") {
+				cursor = cursor.nextSibling;
+				continue;
+			}
+			break;
 		}
 		if (cursor && cursor.nodeType === next.nodeType && !svgNodeKey(cursor)) {
 			if (cursor.nodeType === 1 && cursor.tagName === next.tagName) {
-				const tag = cursor.tagName.toLowerCase();
-				if (tag === "defs") {
-					patchSVGDefs(cursor, next);
-					cursor = cursor.nextSibling;
-					continue;
-				}
-				if (tag === "g" && sameElementAttributes(cursor, next)) {
-					patchSVGContainer(cursor, next);
-					cursor = cursor.nextSibling;
-					continue;
-				}
 				if (svgNodesFastEqual(cursor, next)) {
 					cursor = cursor.nextSibling;
 					continue;
 				}
-			} else if (cursor.isEqualNode(next)) {
+				if (cursor.localName === "g" && sameElementAttributes(cursor, next)) {
+					patchSVGContainer(cursor, next);
+					cursor = cursor.nextSibling;
+					continue;
+				}
+				const after = cursor.nextSibling;
+				cursor.replaceWith(next);
+				cursor = after;
+				continue;
+			}
+			if (cursor.nodeType !== 1 && cursor.isEqualNode(next)) {
 				cursor = cursor.nextSibling;
+				continue;
+			}
+			if (cursor.nodeType === 1) {
+				const peek = cursor.nextSibling;
+				if (peek && peek !== preservedDefs && !svgNodeKey(peek) && peek.nodeType === 1 && peek.tagName === next.tagName) {
+					cursor.remove();
+					cursor = peek;
+					if (svgNodesFastEqual(cursor, next)) {
+						cursor = cursor.nextSibling;
+						continue;
+					}
+					if (cursor.localName === "g" && sameElementAttributes(cursor, next)) {
+						patchSVGContainer(cursor, next);
+						cursor = cursor.nextSibling;
+						continue;
+					}
+					const after = cursor.nextSibling;
+					cursor.replaceWith(next);
+					cursor = after;
+					continue;
+				}
+				oldParent.insertBefore(next, cursor);
 				continue;
 			}
 			const after = cursor.nextSibling;
@@ -1381,9 +1505,16 @@ function patchSVGContainer(oldParent, newParent) {
 	while (cursor) {
 		const remove = cursor;
 		cursor = cursor.nextSibling;
-		remove.remove();
+		if (remove !== preservedDefs) remove.remove();
 	}
-	for (const stale of oldByKey.values()) stale.remove();
+	for (const stale of oldByKey.values()) {
+		if (Array.isArray(stale)) {
+			for (const node of stale) node.remove();
+		} else {
+			stale.remove();
+		}
+	}
+	for (const staleDef of oldDefsList) staleDef.remove();
 }
 
 function applyPreserveHidden(root, preserveHidden) {
@@ -1496,13 +1627,39 @@ function patchSVGDirtyObjects(oldSvg, newSvg, dirtyIds, preserveHidden = null) {
 }
 
 function patchSVGInPlace(oldSvg, newSvg, preserveHidden = null, dirtyIds = null) {
+	if (!oldSvg || !newSvg) return newSvg || oldSvg;
 	if (dirtyIds?.length && patchSVGDirtyObjects(oldSvg, newSvg, dirtyIds, preserveHidden)) {
 		return oldSvg;
 	}
-	if (preserveHidden?.size) applyPreserveHidden(newSvg, preserveHidden);
-	oldSvg.replaceWith(newSvg);
-	newSvg._artworkMap = null;
-	return newSvg;
+	if (oldSvg.tagName !== newSvg.tagName
+		|| oldSvg.getAttribute("viewBox") !== newSvg.getAttribute("viewBox")
+		|| oldSvg.getAttribute("width") !== newSvg.getAttribute("width")
+		|| oldSvg.getAttribute("height") !== newSvg.getAttribute("height")) {
+		if (preserveHidden?.size) applyPreserveHidden(newSvg, preserveHidden);
+		oldSvg.replaceWith(newSvg);
+		newSvg._artworkMap = null;
+		return newSvg;
+	}
+	cleanSVGPreviewState(oldSvg);
+	syncElementAttributes(oldSvg, newSvg);
+	const oldDefs = oldSvg.querySelector(":scope > defs");
+	const newDefs = newSvg.querySelector(":scope > defs");
+	let syncedDefs = null;
+	if (oldDefs && newDefs) {
+		patchSVGDefs(oldDefs, newDefs);
+		newDefs.remove();
+		syncedDefs = oldDefs;
+	} else if (!oldDefs && newDefs) {
+		oldSvg.prepend(newDefs);
+		syncedDefs = newDefs;
+	} else if (oldDefs && !newDefs) {
+		oldDefs.remove();
+	}
+	patchSVGContainer(oldSvg, newSvg, syncedDefs);
+	if (preserveHidden?.size) applyPreserveHidden(oldSvg, preserveHidden);
+	oldSvg._syncImages = Boolean(newSvg._syncImages);
+	oldSvg._artworkMap = null;
+	return oldSvg;
 }
 
 export function resolveDefaultView({ viewportWidth = window.innerWidth, pageCount = 0, pageLayout = 1, page = null, rotation = 0 } = {}) {
@@ -3309,6 +3466,7 @@ export function createPageView(context) {
 				if (current() && thumb && !state.thumbCache.has(index)) {
 					delete thumb.dataset.renderKey;
 					delete thumb.dataset.pendingRenderKey;
+					delete thumb.dataset.previewKey;
 					if (pageView.thumbnailsVisible()) pageView.queueThumbPresentation(index, openSeq);
 				}
 				if (current()) pageView.trimPageCache();
@@ -3330,16 +3488,16 @@ export function createPageView(context) {
 				const revision = state.editing ? (state.editorInfo?.revision ?? null) : null;
 				if (preview && state.thumbCache.has(index)) {
 					const thumb = state.thumbCache.get(index);
-					if (!state.editing || thumb.revision === revision) {
+					if (!thumb.previewOnly && (!state.editing || thumb.revision === revision)) {
 						state.thumbCache.delete(index);
 						state.thumbCache.set(index, thumb);
 						return Promise.resolve(thumb);
 					}
-					state.thumbCache.delete(index);
+					if (!thumb.previewOnly) state.thumbCache.delete(index);
 				}
 				const cached = state.pageCache.get(index);
 				const svgEditNeedsIds = state.editing && state.editorInfo && pageView.displayMode() === "svg";
-				if (cached && (preview ? (!state.editing || cached.revision === revision) : !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision)) && (!options.withText || !cached.textDeferred))) {
+				if (cached && !cached.previewOnly && (preview ? (!state.editing || cached.revision === revision) : (!state.editing || !state.editorInfo || cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision)) && (!options.withText || !cached.textDeferred))) {
 					state.pageCache.delete(index);
 					state.pageCache.set(index, cached);
 					return Promise.resolve(cached);
@@ -3547,15 +3705,15 @@ export function createPageView(context) {
 							const revision = state.editing ? (state.editorInfo?.revision ?? null) : null;
 							if (task.preview && state.thumbCache.has(task.index)) {
 								const thumb = state.thumbCache.get(task.index);
-								if (!state.editing || thumb.revision === revision) {
+								if (!thumb.previewOnly && (!state.editing || thumb.revision === revision)) {
 									task.resolve(thumb);
 									continue;
 								}
-								state.thumbCache.delete(task.index);
+								if (!thumb.previewOnly) state.thumbCache.delete(task.index);
 							}
 							const cached = state.pageCache.get(task.index);
 							const svgEditNeedsIds = state.editing && state.editorInfo && pageView.displayMode() === "svg";
-							if (cached && (task.preview ? (!state.editing || cached.revision === revision) : !cached.previewOnly && (!state.editing || !state.editorInfo || cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision)) && (!task.withText || !cached.textDeferred))) {
+							if (cached && !cached.previewOnly && (task.preview ? (!state.editing || cached.revision === revision) : (!state.editing || !state.editorInfo || cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision)) && (!task.withText || !cached.textDeferred))) {
 								task.resolve(cached);
 								continue;
 							}
@@ -3825,7 +3983,8 @@ export function createPageView(context) {
 						page.hasObjectIDs = Boolean(task.editing && !task.preview && !page.raster);
 						if (task.preview) {
 							deleteDetachedThumb(getDetachedThumbs(state), task.index);
-							page.previewOnly = true;
+							page.thumbRender = true;
+							page.previewOnly = false;
 							const prevThumb = state.thumbCache.get(task.index);
 							if (prevThumb && prevThumb !== page) {
 								releaseDeferredPagePayloads(prevThumb);
@@ -3840,14 +3999,14 @@ export function createPageView(context) {
 								releaseDeferredPagePayloads(previous);
 								rt.resourcesDirty = true;
 							}
+							page.thumbRender = false;
 							page.previewOnly = false;
 							page.hasEditorObjects = Boolean(state.editing && state.editorInfo && Array.isArray(page.objects));
-							if (task.refresh && state.editing) {
-								const prevThumb = state.thumbCache.get(task.index);
-								if (prevThumb) {
-									releaseDeferredPagePayloads(prevThumb);
-									rt.resourcesDirty = true;
-								}
+							const prevThumb = state.thumbCache.get(task.index);
+							const replacedPreviewThumb = Boolean(prevThumb?.previewOnly);
+							if (prevThumb && ((task.refresh && state.editing) || replacedPreviewThumb)) {
+								releaseDeferredPagePayloads(prevThumb);
+								rt.resourcesDirty = true;
 								state.thumbCache.delete(task.index);
 								deleteDetachedThumb(getDetachedThumbs(state), task.index);
 							}
@@ -3855,13 +4014,14 @@ export function createPageView(context) {
 							state.pageCache.delete(task.index);
 							state.pageCache.set(task.index, page);
 							payloadsAdopted = true;
-							if (!state.thumbCache.has(task.index) && previous && (previous.raster || previous.bitmapMode || previous.imageNames?.length || previous.fonts?.length) && (previous.svg !== page.svg || previous.bitmapBytes !== page.bitmapBytes)) {
+							if (!state.thumbCache.has(task.index) && (replacedPreviewThumb || previous && (previous.raster || previous.bitmapMode || previous.imageNames?.length || previous.fonts?.length) && (previous.svg !== page.svg || previous.bitmapBytes !== page.bitmapBytes))) {
 								deleteDetachedThumb(getDetachedThumbs(state), task.index);
 								const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(task.index))
 									|| context.el.pageList.querySelector(`[data-page-index="${task.index}"] .thumb-paper`);
 								if (thumb) {
 									delete thumb.dataset.renderKey;
 									delete thumb.dataset.pendingRenderKey;
+									delete thumb.dataset.previewKey;
 									if (!pageView.thumbnailsVisible() || state.thumbnailObserver && !state.visibleThumbnails.has(task.index) && task.index !== state.pageIndex) {
 										if (thumbSVGNode(thumb)) pageView.setThumbnailContent(thumb, "", task.index, task.openSeq);
 									} else {
@@ -4400,15 +4560,21 @@ export function createPageView(context) {
 			return 6;
 		},
 
-		getThumbnailPage(index, state = context.state) {
+		getThumbnailPage(index, state = context.state, allowPreview = false) {
 			const revision = state.editing ? (state.editorInfo?.revision ?? null) : null;
 			const thumb = state.thumbCache.get(index);
 			if (thumb) {
-				if (!state.editing || thumb.revision === revision) return thumb;
-				state.thumbCache.delete(index);
+				if (!thumb.previewOnly) {
+					if (!state.editing || thumb.revision === revision) return thumb;
+					state.thumbCache.delete(index);
+				} else if (allowPreview) {
+					const page = state.pageCache.get(index);
+					if (page && !page.previewOnly && (!state.editing || page.revision === revision)) return page;
+					return thumb;
+				}
 			}
 			const page = state.pageCache.get(index);
-			if (page && (!state.editing || page.revision === revision)) return page;
+			if (page && !page.previewOnly && (!state.editing || page.revision === revision)) return page;
 			return null;
 		},
 
@@ -6614,6 +6780,7 @@ export function createPageView(context) {
 				thumb._page = null;
 				delete thumb.dataset.renderKey;
 				delete thumb.dataset.pendingRenderKey;
+				delete thumb.dataset.previewKey;
 				captured.set(id, { node, page: prevPage });
 			}
 			return captured;
@@ -6711,10 +6878,20 @@ export function createPageView(context) {
 				if (readyThumbText) {
 					pageView.setThumbnailContent(thumb, readyThumbText, page.index, openSeq, readyPage);
 				} else if (!rebuildEntry?.node) {
-					thumb.classList.add("pending");
-					thumb.textContent = String(page.index + 1);
-					thumb._svgNode = null;
-					thumb._page = null;
+					const previewPage = !context.state.viewerFastScroll
+						? pageView.getThumbnailPage(page.index, context.state, true)
+						: null;
+					const previewThumbText = previewPage?.previewOnly && hasPageVisual(previewPage)
+						? (previewPage.bitmapMode ? (previewPage.bitmapBytes?.byteLength > 0 ? "__bitmap__" : "") : (previewPage.svg || ""))
+						: "";
+					if (previewThumbText) {
+						pageView.setThumbnailContent(thumb, previewThumbText, page.index, openSeq, previewPage);
+					} else {
+						thumb.classList.add("pending");
+						thumb.textContent = String(page.index + 1);
+						thumb._svgNode = null;
+						thumb._page = null;
+					}
 				}
 			}
 			const label = document.createElement("span");
@@ -7239,10 +7416,16 @@ export function createPageView(context) {
 
 		setThumbnailContent(container, svgText, index, openSeq = context.state.openSeq, page = null) {
 			const renderKey = pageView.thumbRenderKey(index, openSeq);
+			const resolvedPage = page || pageView.getThumbnailPage(index);
+			const isPreviewPlaceholder = Boolean(resolvedPage?.previewOnly);
+			const targetRenderKey = isPreviewPlaceholder ? `${renderKey}:preview` : renderKey;
 			if (svgText && container.dataset.renderKey === renderKey) {
 				return;
 			}
 			if (svgText && container.dataset.pendingRenderKey === renderKey) {
+				return;
+			}
+			if (svgText && isPreviewPlaceholder && (container.dataset.previewKey === targetRenderKey || container.dataset.pendingRenderKey === targetRenderKey)) {
 				return;
 			}
 			const prevNode = thumbSVGNode(container);
@@ -7251,6 +7434,7 @@ export function createPageView(context) {
 				container._svgNode = null;
 				delete container.dataset.renderKey;
 				delete container.dataset.pendingRenderKey;
+				delete container.dataset.previewKey;
 				container.replaceChildren();
 				container._page = null;
 				container.classList.remove("error");
@@ -7265,7 +7449,13 @@ export function createPageView(context) {
 				if (oldNode && oldNode !== node) revokeThumbNode(oldNode);
 				container._svgNode = node;
 				delete container.dataset.pendingRenderKey;
-				container.dataset.renderKey = renderKey;
+				if (isPreviewPlaceholder) {
+					delete container.dataset.renderKey;
+					container.dataset.previewKey = targetRenderKey;
+				} else {
+					delete container.dataset.previewKey;
+					container.dataset.renderKey = renderKey;
+				}
 				container._page = pageObj;
 			};
 			const resetThumbError = () => {
@@ -7275,19 +7465,21 @@ export function createPageView(context) {
 				container._page = null;
 				delete container.dataset.renderKey;
 				delete container.dataset.pendingRenderKey;
+				delete container.dataset.previewKey;
 				container.replaceChildren();
 				container.classList.remove("pending");
 				container.classList.add("error");
 				container.textContent = String(index + 1);
 			};
-			const detached = getDetachedThumbs(context.state);
-			const cached = detached.get(index);
-			if (cached && cached.renderKey === renderKey) {
-				detached.delete(index);
-				commitThumbNode(cached.svg, cached.page || page || pageView.getThumbnailPage(index));
-				return;
+			if (!isPreviewPlaceholder) {
+				const detached = getDetachedThumbs(context.state);
+				const cached = detached.get(index);
+				if (cached && cached.renderKey === renderKey) {
+					detached.delete(index);
+					commitThumbNode(cached.svg, cached.page || resolvedPage);
+					return;
+				}
 			}
-			const resolvedPage = page || pageView.getThumbnailPage(index);
 			try {
 				if (resolvedPage?.bitmapMode && resolvedPage.bitmapBytes?.byteLength > 0) {
 					const blob = new Blob([resolvedPage.bitmapBytes], { type: resolvedPage.bitmapMime || "image/jpeg" });
@@ -7304,7 +7496,7 @@ export function createPageView(context) {
 						if (handled) return;
 						handled = true;
 						failed = true;
-						const wasPending = container.dataset.pendingRenderKey === renderKey;
+						const wasPending = container.dataset.pendingRenderKey === targetRenderKey;
 						const wasMounted = img.parentNode === container || container._svgNode === img;
 						if (wasPending) delete container.dataset.pendingRenderKey;
 						revokeThumbNode(img);
@@ -7314,10 +7506,10 @@ export function createPageView(context) {
 					img.addEventListener("error", handleBitmapFail, { once: true });
 					img.src = blobUrl;
 					if (prevNode && typeof img.decode === "function") {
-						container.dataset.pendingRenderKey = renderKey;
+						container.dataset.pendingRenderKey = targetRenderKey;
 						img.decode().then(() => {
-							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) {
-								if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== targetRenderKey) {
+								if (container.dataset.pendingRenderKey === targetRenderKey) delete container.dataset.pendingRenderKey;
 								revokeThumbNode(img);
 								return;
 							}
@@ -7337,6 +7529,7 @@ export function createPageView(context) {
 					container._svgNode = null;
 					delete container.dataset.renderKey;
 					delete container.dataset.pendingRenderKey;
+					delete container.dataset.previewKey;
 					container.replaceChildren();
 					container._page = null;
 					container.classList.remove("error");
@@ -7358,7 +7551,7 @@ export function createPageView(context) {
 							if (handled) return;
 							handled = true;
 							failed = true;
-							const wasPending = container.dataset.pendingRenderKey === renderKey;
+							const wasPending = container.dataset.pendingRenderKey === targetRenderKey;
 							const wasMounted = img.parentNode === container || container._svgNode === img;
 							if (wasPending) delete container.dataset.pendingRenderKey;
 							if (openSeq !== context.state.openSeq || !container.isConnected) return;
@@ -7367,10 +7560,10 @@ export function createPageView(context) {
 						img.addEventListener("error", handleRasterFail, { once: true });
 						img.src = imageEntry.url;
 						if (prevNode && typeof img.decode === "function") {
-							container.dataset.pendingRenderKey = renderKey;
+							container.dataset.pendingRenderKey = targetRenderKey;
 							img.decode().then(() => {
-								if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) {
-									if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+								if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== targetRenderKey) {
+									if (container.dataset.pendingRenderKey === targetRenderKey) delete container.dataset.pendingRenderKey;
 									return;
 								}
 								if (failed || !img.complete || img.naturalWidth <= 0) {
@@ -7401,7 +7594,7 @@ export function createPageView(context) {
 						if (blobHandled) return;
 						blobHandled = true;
 						blobFailed = true;
-						const wasPending = container.dataset.pendingRenderKey === renderKey;
+						const wasPending = container.dataset.pendingRenderKey === targetRenderKey;
 						const wasMounted = img.parentNode === container || container._svgNode === img;
 						if (wasPending) delete container.dataset.pendingRenderKey;
 						revokeThumbNode(img);
@@ -7417,10 +7610,10 @@ export function createPageView(context) {
 					img.addEventListener("error", fallbackToInlineSVG, { once: true });
 					img.src = blobUrl;
 					if (prevNode && typeof img.decode === "function") {
-						container.dataset.pendingRenderKey = renderKey;
+						container.dataset.pendingRenderKey = targetRenderKey;
 						img.decode().then(() => {
-							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== renderKey) {
-								if (container.dataset.pendingRenderKey === renderKey) delete container.dataset.pendingRenderKey;
+							if (openSeq !== context.state.openSeq || !container.isConnected || container.dataset.pendingRenderKey !== targetRenderKey) {
+								if (container.dataset.pendingRenderKey === targetRenderKey) delete container.dataset.pendingRenderKey;
 								revokeThumbNode(img);
 								return;
 							}
@@ -7502,6 +7695,14 @@ export function createPageView(context) {
 				await pageView.queueThumbPresentation(index, openSeq);
 				return;
 			}
+			const previewPage = pageView.getThumbnailPage(index, state, true);
+			if (previewPage?.previewOnly && hasPageVisual(previewPage)) {
+				const thumb = thumbPaper(state.thumbnailWindow?.nodes.get(index));
+				if (thumb && !thumb.dataset.renderKey && !thumbSVGNode(thumb)) {
+					const previewText = previewPage.bitmapMode ? (previewPage.bitmapBytes?.byteLength > 0 ? "__bitmap__" : "") : (previewPage.svg || "");
+					if (previewText) pageView.setThumbnailContent(thumb, previewText, index, openSeq, previewPage);
+				}
+			}
 			if (state.thumbFastScroll && index !== state.pageIndex) return;
 			try {
 				const page = await pageView.loadPageData(index, { openSeq, priority: 5, preview: true, view: true });
@@ -7544,6 +7745,7 @@ export function createPageView(context) {
 			if (!thumb) return;
 			delete thumb.dataset.renderKey;
 			delete thumb.dataset.pendingRenderKey;
+			delete thumb.dataset.previewKey;
 			const visible = pageView.thumbnailsVisible()
 				&& (!state.thumbnailObserver || state.visibleThumbnails.has(index) || index === state.pageIndex);
 			if (!visible) return;
@@ -7576,6 +7778,7 @@ export function createPageView(context) {
 				thumb._page = null;
 				delete thumb.dataset.renderKey;
 				delete thumb.dataset.pendingRenderKey;
+				delete thumb.dataset.previewKey;
 				thumb.classList.add("error");
 				thumb.textContent = String(index + 1);
 			}
@@ -8710,9 +8913,10 @@ export function createPageView(context) {
 					const kind = scopeMatch[1], pageIdx = scopeMatch[2];
 					const ownPrefix = `${kind}${pageIdx}-`;
 					const prefixSafe = page?.svgPrefixSafe === true && (page.index === undefined || Number(page.index) === Number(pageIdx));
-					if (prefixSafe && (kind === "p" && !page.previewOnly || kind === "t" && page.previewOnly)) {
+					const isThumbSVG = page?.thumbRender === true;
+					if (prefixSafe && (kind === "p" && !isThumbSVG || kind === "t" && isThumbSVG)) {
 						needsPrefixWalk = false;
-					} else if (prefixSafe && kind === "t" && !page.previewOnly) {
+					} else if (prefixSafe && kind === "t" && !isThumbSVG) {
 						const pagePrefix = `p${pageIdx}-`;
 						if (page._thumbPrefixKey === prefix && page._thumbPrefixed && (!hasPlaceholderImage || page._thumbImageSig === imgSig)) {
 							markup = page._thumbPrefixed;

@@ -48,6 +48,9 @@ type editorFontDocument struct {
 	nonTagUnsafe   bool
 	customTagsSafe bool
 	customTagFiles map[string]bool
+	protectedReady bool
+	protectedFiles map[string]bool
+	allProtected   bool
 }
 
 // editorFontXML 保存字体声明及文字引用所在的XML
@@ -514,9 +517,11 @@ func editorDocumentViewContext(ctx context.Context, reader *Reader, index int) (
 		archiveLower:    reader.archiveLower,
 	}
 	if err := next.initRootContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	if _, err := next.docContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	next.bindEncryptionHold()
@@ -694,6 +699,15 @@ func (s *editorFontDocument) apply(ctx context.Context, changes map[string][]byt
 	return nil
 }
 
+// release 释放字体扫描文档持有的临时字体解析阅读器解压缓冲
+func (s *editorFontDocument) release() {
+	if s == nil || s.fontReader == nil {
+		return
+	}
+	s.fontReader.releaseZipScratch()
+	s.fontReader = nil
+}
+
 // compactPackageFonts 清理无引用字体，补齐多文档及历史版本的字体裁剪，不修改编辑器快照
 // 入参: ctx 取消上下文, parts 输出修改, removed 待删除条目, generated 本次编码的页面引用
 // 返回: error 读取、结构或取消错误
@@ -737,6 +751,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 		resources = reader.runtime
 	}
 	view := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), deleted: maps.Clone(reader.currentDeleted()), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
+	defer view.releaseZipScratch()
 	if view.files == nil {
 		view.files = make(map[string][]byte)
 	}

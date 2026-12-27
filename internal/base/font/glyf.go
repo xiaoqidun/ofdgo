@@ -80,18 +80,6 @@ type ttGlyph struct {
 	warning error
 }
 
-// contains 判断指定字形编号是否已在当前递归调用链中
-// 入参: id 字形编号
-// 返回: bool 是否构成环引用
-func (w *ttCompositeWalk) contains(id uint16) bool {
-	for i := range w.depth {
-		if w.stack[i] == id {
-			return true
-		}
-	}
-	return false
-}
-
 // ttRecoverableHint 判断栈参数、区点轮廓及函数引用或控制流错误是否允许保留执行前轮廓
 // 入参: err 指令错误
 // 返回: bool 是否可恢复
@@ -268,6 +256,18 @@ func ttOutlineOnly(tables map[string][]byte, code []byte) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// contains 判断指定字形编号是否已在当前递归调用链中
+// 入参: id 字形编号
+// 返回: bool 是否构成环引用
+func (w *ttCompositeWalk) contains(id uint16) bool {
+	for i := range w.depth {
+		if w.stack[i] == id {
+			return true
+		}
+	}
+	return false
 }
 
 // EmptyGlyph 快速判定TrueType字形是否为空轮廓，非空或CFF字形返回false由轮廓求精确包围盒

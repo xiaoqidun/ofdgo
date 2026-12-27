@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/adler32"
 	"image"
 	"image/color"
 	"io"
@@ -37,24 +36,17 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// PDF原生有损照片防膨胀JPEG编码与超大图像降采样护栏参数
+// PDF原生有损照片防膨胀JPEG编码、软遮罩快速探测上限与共享图像缓存预算参数
 const (
-	pdfPhotoJPEGQuality     = 92
-	pdfPhotoMinPixels       = 65536
-	pdfJPEGMinPixels        = 1024
-	pdfMaxSafeImagePixels   = 32 << 20
-	pdfGuardTargetPixels    = 16 << 20
-	pdfExtremeDPIPixels     = 16 << 20
-	pdfExtremeDPIThreshold  = 1200.0
-	pdfGuardMinDPI          = 600.0
-	pdfSharedImageMaxBudget = 32 << 20
+	pdfPhotoJPEGQuality       = 92
+	pdfPhotoMinPixels         = 65536
+	pdfJPEGMinPixels          = 1024
+	pdfSoftMaskProbeMaxPixels = 32 << 20
+	pdfSharedImageMaxBudget   = 32 << 20
 )
 
 // pdfSharedPNGEncoder 复用并发安全的紧凑PNG编码器，避免重复分配DEFLATE与条带缓冲
 var pdfSharedPNGEncoder = gfxgo.NewPNGEncoder()
-
-// pdfCMYKRowPool 复用CMYK快速无损TIFF的行差分缓冲，降低大图峰值分配
-var pdfCMYKRowPool sync.Pool
 
 // pdfEncodeBufPool 跨图像编码复用4MB以内的临时字节缓冲以消除反复扩容分配
 var pdfEncodeBufPool = sync.Pool{
@@ -73,20 +65,6 @@ type pdfImageStats struct {
 type pdfImageValueBudget struct {
 	nodes int
 	bytes int
-}
-
-// pdfCMYKTIFFLayout 保存快速CMYK无损TIFF的IFD骨架与数据段偏移
-type pdfCMYKTIFFLayout struct {
-	entries         [][4]uint32
-	bitsOffset      uint64
-	stripOffsetsPos uint64
-	stripCountsPos  uint64
-	profileOffset   uint64
-	dataOffset      uint64
-	bitsIdx         int
-	offsetsIdx      int
-	countsIdx       int
-	profileIdx      int
 }
 
 // pdfImageKey 区分图像引用或流、渲染意图、原生输出空间、模板填充色及采样尺寸
@@ -225,7 +203,7 @@ func pdfSoftMaskAllOpaque(ctx context.Context, smask *pdfgo.Image) (bool, error)
 	if smask == nil || smask.ImageMask || smask.BitsPerComponent > 8 || smask.Width <= 0 || smask.Height <= 0 {
 		return false, ctx.Err()
 	}
-	if uint64(smask.Width)*uint64(smask.Height) > pdfMaxSafeImagePixels {
+	if uint64(smask.Width)*uint64(smask.Height) > pdfSoftMaskProbeMaxPixels {
 		return false, ctx.Err()
 	}
 	decoded, err := smask.DecodeImageContext(ctx)
@@ -750,425 +728,8 @@ func pdfSameImage(left, right *pdfgo.Image) bool {
 		pdfgo.EqualObject(left.SoftMask, right.SoftMask)
 }
 
-// pdfIsDirectCMYKFlateCandidate 快速判断CMYK源图像是否满足单级Flate零重压缩封壳前提
-// 入参: reader PDF阅读器, source PDF源图像
-// 返回: bool 是否应交由单级Flate直通封壳处理
-func pdfIsDirectCMYKFlateCandidate(reader *pdfgo.Reader, source *pdfgo.Image) bool {
-	if source == nil || source.BitsPerComponent != 8 || source.ImageMask || source.Mask != nil || source.SoftMask != nil || source.Stream == nil || source.Stream.Dictionary == nil {
-		return false
-	}
-	dict := source.Stream.Dictionary
-	if dict["Mask"] != nil || dict["SMask"] != nil || dict["Matte"] != nil || dict["F"] != nil || dict["FFilter"] != nil {
-		return false
-	}
-	filterObj := dict["Filter"]
-	if filterObj == nil {
-		return false
-	}
-	if reader != nil {
-		if resolved, err := reader.Resolve(filterObj); err == nil {
-			filterObj = resolved
-		}
-	}
-	var name pdfgo.Name
-	switch v := filterObj.(type) {
-	case pdfgo.Name:
-		name = v
-	case pdfgo.Array:
-		if len(v) != 1 {
-			return false
-		}
-		item := v[0]
-		if reader != nil {
-			if resolved, err := reader.Resolve(item); err == nil {
-				item = resolved
-			}
-		}
-		name, _ = item.(pdfgo.Name)
-	}
-	return name == "FlateDecode" || name == "Fl"
-}
-
-// pdfIsDefaultCMYKDecode 判断Decode数组是否为空或严格等于CMYK默认区间[0 1 0 1 0 1 0 1]
-// 入参: reader 可选PDF阅读器, decode PDF Decode数组
-// 返回: bool 是否为默认四色区间
-func pdfIsDefaultCMYKDecode(reader *pdfgo.Reader, decode pdfgo.Array) bool {
-	if len(decode) == 0 {
-		return true
-	}
-	if len(decode) != 8 {
-		return false
-	}
-	for i := range 8 {
-		obj := decode[i]
-		if reader != nil {
-			resolved, err := reader.Resolve(obj)
-			if err != nil {
-				return false
-			}
-			obj = resolved
-		}
-		var val float64
-		switch v := obj.(type) {
-		case pdfgo.Integer:
-			val = float64(v)
-		case pdfgo.Real:
-			val = float64(v)
-			if !finite(val) {
-				return false
-			}
-		default:
-			return false
-		}
-		want := 0.0
-		if i&1 == 1 {
-			want = 1.0
-		}
-		if val != want {
-			return false
-		}
-	}
-	return true
-}
-
-// pdfBuildCMYKTIFFLayout 计算多Strip CMYK无损TIFF的IFD骨架与数据偏移
-// 入参: width 宽, height 高, samples 通道数, rowsPerStrip 每Strip行数, stripCount Strip数, profileLen ICC字节长度
-// 返回: pdfCMYKTIFFLayout 头部布局, error 超限错误
-func pdfBuildCMYKTIFFLayout(width, height, samples, rowsPerStrip, stripCount, profileLen int) (pdfCMYKTIFFLayout, error) {
-	entries := make([][4]uint32, 0, 14)
-	entries = append(entries,
-		[4]uint32{256, 4, 1, uint32(width)},
-		[4]uint32{257, 4, 1, uint32(height)},
-		[4]uint32{258, 3, uint32(samples), 0},
-		[4]uint32{259, 3, 1, 8},
-		[4]uint32{262, 3, 1, 5},
-		[4]uint32{273, 4, uint32(stripCount), 0},
-		[4]uint32{277, 3, 1, uint32(samples)},
-		[4]uint32{278, 4, 1, uint32(rowsPerStrip)},
-		[4]uint32{279, 4, uint32(stripCount), 0},
-		[4]uint32{284, 3, 1, 1},
-		[4]uint32{317, 3, 1, 2},
-		[4]uint32{332, 3, 1, 1},
-	)
-	if samples == 5 {
-		entries = append(entries, [4]uint32{338, 3, 1, 2})
-	}
-	if profileLen != 0 {
-		entries = append(entries, [4]uint32{34675, 7, uint32(profileLen), 0})
-	}
-	layout := pdfCMYKTIFFLayout{entries: entries, bitsIdx: 2, offsetsIdx: 5, countsIdx: 8, profileIdx: -1}
-	if profileLen != 0 {
-		layout.profileIdx = len(entries) - 1
-	}
-	cursor := uint64(8 + 2 + len(entries)*12 + 4)
-	layout.bitsOffset = cursor
-	cursor += uint64(samples * 2)
-	if stripCount > 1 {
-		cursor = (cursor + 3) &^ uint64(3)
-		layout.stripOffsetsPos = cursor
-		cursor += uint64(stripCount) * 4
-		layout.stripCountsPos = cursor
-		cursor += uint64(stripCount) * 4
-	}
-	layout.profileOffset = cursor
-	cursor += uint64(profileLen)
-	layout.dataOffset = (cursor + 1) &^ uint64(1)
-	if layout.dataOffset > uint64(^uint32(0)) {
-		return layout, fmt.Errorf("CMYK TIFF profile exceeds size limit")
-	}
-	return layout, nil
-}
-
-// pdfWriteCMYKTIFFHeader 将CMYK TIFF头部、IFD、Strip索引表与ICC配置原地写入缓冲前缀
-// 入参: dst 完整TIFF缓冲, layout 头部布局, samples 通道数, depth 位深, profile ICC配置, stripOffsets Strip偏移表, stripCounts Strip长度表
-func pdfWriteCMYKTIFFHeader(dst []byte, layout pdfCMYKTIFFLayout, samples, depth int, profile []byte, stripOffsets, stripCounts []uint32) {
-	entries := layout.entries
-	entries[layout.bitsIdx][3] = uint32(layout.bitsOffset)
-	if len(stripOffsets) == 1 {
-		entries[layout.offsetsIdx][3] = stripOffsets[0]
-		entries[layout.countsIdx][3] = stripCounts[0]
-	} else {
-		entries[layout.offsetsIdx][3] = uint32(layout.stripOffsetsPos)
-		entries[layout.countsIdx][3] = uint32(layout.stripCountsPos)
-	}
-	if layout.profileIdx >= 0 {
-		entries[layout.profileIdx][3] = uint32(layout.profileOffset)
-	}
-	copy(dst, "II")
-	binary.LittleEndian.PutUint16(dst[2:], 42)
-	binary.LittleEndian.PutUint32(dst[4:], 8)
-	binary.LittleEndian.PutUint16(dst[8:], uint16(len(entries)))
-	for i, entry := range entries {
-		off := dst[10+i*12:]
-		binary.LittleEndian.PutUint16(off, uint16(entry[0]))
-		binary.LittleEndian.PutUint16(off[2:], uint16(entry[1]))
-		binary.LittleEndian.PutUint32(off[4:], entry[2])
-		binary.LittleEndian.PutUint32(off[8:], entry[3])
-	}
-	for i := range samples {
-		binary.LittleEndian.PutUint16(dst[int(layout.bitsOffset)+2*i:], uint16(depth))
-	}
-	if len(stripOffsets) > 1 {
-		for i, off := range stripOffsets {
-			binary.LittleEndian.PutUint32(dst[int(layout.stripOffsetsPos)+i*4:], off)
-		}
-		for i, cnt := range stripCounts {
-			binary.LittleEndian.PutUint32(dst[int(layout.stripCountsPos)+i*4:], cnt)
-		}
-	}
-	copy(dst[int(layout.profileOffset):], profile)
-}
-
-// pdfEncodeCMYKTIFFFastPixels 使用gfxgo高速Deflate与Tag 317=2水平差分无损压缩8位CMYK/CMYKA或16位CMYKA TIFF像素
-// 入参: ctx 取消Context, components 已解码四色分量, width 宽, height 高, profile ICC配置, eightBit 是否尝试8位编码, flateLevel Deflate压缩等级
-// 返回: []byte 无损TIFF字节, bool 是否完成编码, error 错误信息
-func pdfEncodeCMYKTIFFFastPixels(ctx context.Context, components *pdfgo.ImageComponents, width, height int, profile []byte, eightBit bool, flateLevel int) ([]byte, bool, error) {
-	samples, depth, pixelBytes := 5, 16, 10
-	if eightBit {
-		samples, depth, pixelBytes = 4, 8, 4
-	}
-	cmyk8Pix, cmyk8Stride, hasCMYK8 := []byte(nil), 0, false
-	if eightBit {
-		cmyk8Pix, cmyk8Stride, hasCMYK8 = components.CMYK8Bytes()
-		if hasCMYK8 && (cmyk8Stride < width*4 || len(cmyk8Pix) < (height-1)*cmyk8Stride+width*4) {
-			hasCMYK8 = false
-		}
-	}
-	hasPix16 := !hasCMYK8 && len(components.Pix) >= width*height*5
-	bounds := components.Rect
-	if eightBit && hasPix16 {
-		total := width * height
-		hasAlpha := false
-		for i := range total {
-			if i&4095 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, false, err
-				}
-			}
-			off := i * 5
-			if components.Pix[off]%257 != 0 || components.Pix[off+1]%257 != 0 || components.Pix[off+2]%257 != 0 || components.Pix[off+3]%257 != 0 || components.Pix[off+4]%257 != 0 {
-				return nil, false, nil
-			}
-			if components.Pix[off+4] != 65535 {
-				hasAlpha = true
-			}
-		}
-		if hasAlpha {
-			samples, depth, pixelBytes = 5, 8, 5
-		}
-	} else if eightBit && !hasCMYK8 {
-		hasAlpha := false
-		for y := range height {
-			for x := range width {
-				if x&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, false, err
-					}
-				}
-				values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
-				if !finite(alpha) || alpha < 0 || alpha > 1 {
-					return nil, false, fmt.Errorf("invalid CMYK TIFF component")
-				}
-				aw := uint16(alpha*65535 + 0.5)
-				if aw%257 != 0 {
-					return nil, false, nil
-				}
-				if aw != 65535 {
-					hasAlpha = true
-				}
-				for ch := range 4 {
-					v := values[ch]
-					if !finite(v) || v < 0 || v > 1 {
-						return nil, false, fmt.Errorf("invalid CMYK TIFF component")
-					}
-					if uint16(v*65535+0.5)%257 != 0 {
-						return nil, false, nil
-					}
-				}
-			}
-		}
-		if hasAlpha {
-			samples, depth, pixelBytes = 5, 8, 5
-		}
-	}
-	rowBytes := width * pixelBytes
-	rowsPerStrip := max(1, (128<<10)/max(1, rowBytes))
-	if rowsPerStrip > height {
-		rowsPerStrip = height
-	}
-	stripCount := (height + rowsPerStrip - 1) / rowsPerStrip
-	layout, err := pdfBuildCMYKTIFFLayout(width, height, samples, rowsPerStrip, stripCount, len(profile))
-	if err != nil {
-		return nil, false, err
-	}
-	headerLen := int(layout.dataOffset)
-	estSize := headerLen + min(width*height*pixelBytes/2+stripCount*64, 32<<20)
-	buf := bytes.NewBuffer(make([]byte, headerLen, estSize))
-	stripOffsets := make([]uint32, stripCount)
-	stripCounts := make([]uint32, stripCount)
-	var row []byte
-	var rowPtr *[]byte
-	if rowBytes <= 1<<20 {
-		if pooled, ok := pdfCMYKRowPool.Get().(*[]byte); ok && cap(*pooled) >= rowBytes {
-			rowPtr = pooled
-			row = (*pooled)[:rowBytes]
-		}
-	}
-	if row == nil {
-		row = make([]byte, rowBytes)
-		if rowBytes <= 1<<20 {
-			tmp := row
-			rowPtr = &tmp
-		}
-	}
-	if rowPtr != nil {
-		defer pdfCMYKRowPool.Put(rowPtr)
-	}
-	var rowRaw8 []byte
-	var rowRaw16 []uint16
-	if !hasCMYK8 && eightBit {
-		rowRaw8 = make([]byte, width*samples)
-	}
-	if !eightBit && !hasPix16 {
-		rowRaw16 = make([]uint16, width*5)
-	}
-	fw := gfxgo.AcquireFlateWriter(buf, flateLevel)
-	defer gfxgo.ReleaseFlateWriter(fw)
-	adler := adler32.New()
-	zlibHdr := [2]byte{0x78, 0x01}
-	if flateLevel >= 5 {
-		zlibHdr[1] = 0x9c
-	} else if flateLevel >= 2 {
-		zlibHdr[1] = 0x5e
-	}
-	for s := range stripCount {
-		yStart := s * rowsPerStrip
-		yEnd := min(height, yStart+rowsPerStrip)
-		stripStart := uint64(buf.Len())
-		if stripStart > uint64(^uint32(0)) {
-			return nil, false, fmt.Errorf("CMYK TIFF exceeds size limit")
-		}
-		stripOffsets[s] = uint32(stripStart)
-		_, _ = buf.Write(zlibHdr[:])
-		fw.Reset(buf)
-		adler.Reset()
-		for y := yStart; y < yEnd; y++ {
-			if err := ctx.Err(); err != nil {
-				_ = fw.Close()
-				return nil, false, err
-			}
-			if hasCMYK8 {
-				srcRow := cmyk8Pix[y*cmyk8Stride : y*cmyk8Stride+rowBytes]
-				copy(row[:4], srcRow[:4])
-				for i := 4; i < rowBytes; i++ {
-					row[i] = srcRow[i] - srcRow[i-4]
-				}
-			} else if eightBit && hasPix16 {
-				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
-				if samples == 5 {
-					for x := range width {
-						srcOff, dstOff := x*5, x*5
-						rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
-						rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
-						rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
-						rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
-						rowRaw8[dstOff+4] = byte(pixRow[srcOff+4] >> 8)
-					}
-				} else {
-					for x := range width {
-						srcOff, dstOff := x*5, x*4
-						rowRaw8[dstOff] = byte(pixRow[srcOff] >> 8)
-						rowRaw8[dstOff+1] = byte(pixRow[srcOff+1] >> 8)
-						rowRaw8[dstOff+2] = byte(pixRow[srcOff+2] >> 8)
-						rowRaw8[dstOff+3] = byte(pixRow[srcOff+3] >> 8)
-					}
-				}
-				copy(row[:samples], rowRaw8[:samples])
-				for i := samples; i < rowBytes; i++ {
-					row[i] = rowRaw8[i] - rowRaw8[i-samples]
-				}
-			} else if !eightBit && hasPix16 {
-				pixRow := components.Pix[y*width*5 : (y+1)*width*5]
-				for i := range 5 {
-					binary.LittleEndian.PutUint16(row[i*2:], pixRow[i])
-				}
-				for i := 5; i < len(pixRow); i++ {
-					binary.LittleEndian.PutUint16(row[i*2:], pixRow[i]-pixRow[i-5])
-				}
-			} else if eightBit {
-				for x := range width {
-					if x&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							_ = fw.Close()
-							return nil, false, err
-						}
-					}
-					values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
-					dstOff := x * samples
-					for ch := range 4 {
-						rowRaw8[dstOff+ch] = byte(uint16(values[ch]*65535+0.5) >> 8)
-					}
-					if samples == 5 {
-						rowRaw8[dstOff+4] = byte(uint16(alpha*65535+0.5) >> 8)
-					}
-				}
-				copy(row[:samples], rowRaw8[:samples])
-				for i := samples; i < rowBytes; i++ {
-					row[i] = rowRaw8[i] - rowRaw8[i-samples]
-				}
-			} else {
-				for x := range width {
-					if x&1023 == 0 {
-						if err := ctx.Err(); err != nil {
-							_ = fw.Close()
-							return nil, false, err
-						}
-					}
-					values, alpha := components.ValuesAt(bounds.Min.X+x, bounds.Min.Y+y)
-					dstOff := x * 5
-					for ch, v := range [5]float64{values[0], values[1], values[2], values[3], alpha} {
-						if !finite(v) || v < 0 || v > 1 {
-							_ = fw.Close()
-							return nil, false, fmt.Errorf("invalid CMYK TIFF component")
-						}
-						rowRaw16[dstOff+ch] = uint16(v*65535 + 0.5)
-					}
-				}
-				for i := range 5 {
-					binary.LittleEndian.PutUint16(row[i*2:], rowRaw16[i])
-				}
-				for i := 5; i < len(rowRaw16); i++ {
-					binary.LittleEndian.PutUint16(row[i*2:], rowRaw16[i]-rowRaw16[i-5])
-				}
-			}
-			_, _ = adler.Write(row)
-			if _, err := fw.Write(row); err != nil {
-				_ = fw.Close()
-				return nil, false, err
-			}
-		}
-		if err := fw.Close(); err != nil {
-			return nil, false, err
-		}
-		var tail [4]byte
-		binary.BigEndian.PutUint32(tail[:], adler.Sum32())
-		_, _ = buf.Write(tail[:])
-		endPos := uint64(buf.Len())
-		if endPos > uint64(^uint32(0)) || endPos > uint64(int(^uint(0)>>1)) {
-			return nil, false, fmt.Errorf("CMYK TIFF exceeds size limit")
-		}
-		stripCounts[s] = uint32(endPos - stripStart)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	out := buf.Bytes()
-	pdfWriteCMYKTIFFHeader(out, layout, samples, depth, profile, stripOffsets, stripCounts)
-	return out, true, nil
-}
-
-// pdfEncodeCMYKTIFF 对直接四色图像编码无损TIFF，单级Flate走零重压缩封壳，其余路径走跨页共享分量与高速Deflate压缩
-// 入参: ctx 取消Context, reader PDF阅读器, source PDF源图像, sharedImages 跨Goroutine共享图像缓存, allowRefKey 是否允许主文档引用去重, fastPreview 是否快速预览档
+// pdfEncodeCMYKTIFF 对直接四色图像编码无损TIFF，单级Flate走零重压缩封壳，其余路径走跨页共享分量与统一无损压缩
+// 入参: ctx 取消上下文, reader PDF阅读器, source PDF源图像, sharedImages 跨Goroutine共享图像缓存, allowRefKey 是否允许主文档引用去重, fastPreview 是否快速预览档
 // 返回: []byte 无损CMYK TIFF字节，非四色图像返回nil, error 错误信息
 func pdfEncodeCMYKTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.Image, sharedImages *pdfSharedImageCache, allowRefKey, fastPreview bool) ([]byte, error) {
 	if ctx == nil || source == nil || source.ImageMask {
@@ -1187,8 +748,10 @@ func pdfEncodeCMYKTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.
 			return nil, err
 		}
 	}
-	if pdfIsDirectCMYKFlateCandidate(reader, source) {
-		return codecpdf.EncodeCMYKTIFFWithReader(ctx, reader, source)
+	if direct, ok, err := codecpdf.TryEncodeDirectCMYKFlateTIFF(ctx, reader, source); err != nil {
+		return nil, err
+	} else if ok {
+		return direct, nil
 	}
 	var components *pdfgo.ImageComponents
 	if sharedImages != nil {
@@ -1199,30 +762,11 @@ func pdfEncodeCMYKTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.
 	if err != nil {
 		return nil, err
 	}
-	if components.Space == nil || components.Space.Model != "DeviceCMYK" || components.Space.Components() != 4 || components.ColorantSpace != nil {
-		return nil, nil
-	}
-	bounds := components.Rect
-	width, height := bounds.Dx(), bounds.Dy()
-	if width <= 0 || height <= 0 || width > int(^uint(0)>>1)/10 || uint64(width) > uint64(^uint32(0))/10 || uint64(height) > uint64(^uint32(0)) {
-		return nil, fmt.Errorf("invalid CMYK TIFF dimensions")
-	}
-	profile := components.Space.ICCProfile(source.Intent)
 	flateLevel := 1
 	if !fastPreview {
 		flateLevel = 5
 	}
-	if source.BitsPerComponent <= 8 && pdfIsDefaultCMYKDecode(reader, source.Decode) {
-		data, ok, err := pdfEncodeCMYKTIFFFastPixels(ctx, components, width, height, profile, true, flateLevel)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return data, nil
-		}
-	}
-	data, _, err := pdfEncodeCMYKTIFFFastPixels(ctx, components, width, height, profile, false, flateLevel)
-	return data, err
+	return codecpdf.EncodeCMYKTIFFComponents(ctx, reader, source, components, flateLevel)
 }
 
 // pdfImageMostlyFlat 均匀抽样判断图像是否大面积平涂，用于决定大图是否对比PNG体积
@@ -2204,42 +1748,38 @@ func (p *pdfImporter) imageEffectiveDimensions(source *pdfgo.Image) (int, int) {
 	return w, h
 }
 
-// guardImageSize 对像素总量超限或等效DPI极高的巨图计算安全降采样尺寸
+// guardImageSize 仅在触及平台整型溢出或显式Runtime内存上限时计算安全降采样尺寸，默认保留高清原图画质
 // 入参: effW 有效宽度, effH 有效高度, markMatrix 图像页面变换矩阵
 // 返回: image.Point 降采样目标尺寸，无需护栏时返回零值
 func (p *pdfImporter) guardImageSize(effW, effH int, markMatrix pdfgo.Matrix) image.Point {
 	if effW <= 0 || effH <= 0 {
 		return image.Point{}
 	}
-	effPixels := uint64(effW) * uint64(effH)
-	m := p.matrix.Mul(markMatrix)
-	scaleBoost := max(1.0, p.imageScaleBoost)
-	drawWMM := math.Hypot(m[0], m[1]) * scaleBoost
-	drawHMM := math.Hypot(m[2], m[3]) * scaleBoost
-	effDPI := 0.0
-	if drawWMM > 0 && drawHMM > 0 {
-		effDPI = math.Max(float64(effW)/(drawWMM/25.4), float64(effH)/(drawHMM/25.4))
-	}
-	if effPixels <= pdfMaxSafeImagePixels && (effPixels <= pdfExtremeDPIPixels || effDPI <= pdfExtremeDPIThreshold) {
-		return image.Point{}
-	}
-	gw, gh := effW, effH
-	if drawWMM > 0 && drawHMM > 0 {
-		targetDPI := math.Max(p.rasterDPI, pdfGuardMinDPI)
-		tw := math.Ceil(drawWMM * targetDPI / 25.4)
-		th := math.Ceil(drawHMM * targetDPI / 25.4)
-		if finite(tw) && finite(th) && tw > 0 && th > 0 {
-			scale := math.Max(tw/float64(effW), th/float64(effH))
-			if scale < 1 {
-				gw = max(1, int(math.Ceil(float64(effW)*scale)))
-				gh = max(1, int(math.Ceil(float64(effH)*scale)))
-			}
+	maxPixels := uint64(math.MaxInt) / 8
+	if p.runtime != nil && p.runtime.options.MemoryLimit > 0 {
+		memPixels := max(uint64(1), uint64(p.runtime.options.MemoryLimit)/4)
+		if memPixels < maxPixels {
+			maxPixels = memPixels
 		}
 	}
-	if uint64(gw)*uint64(gh) > pdfGuardTargetPixels {
-		scale := math.Sqrt(float64(pdfGuardTargetPixels) / float64(uint64(gw)*uint64(gh)))
-		gw = max(1, int(math.Floor(float64(gw)*scale)))
-		gh = max(1, int(math.Floor(float64(gh)*scale)))
+	wU, hU := uint64(effW), uint64(effH)
+	if wU <= maxPixels && hU <= maxPixels/wU {
+		return image.Point{}
+	}
+	scale := math.Sqrt(float64(maxPixels) / (float64(effW) * float64(effH)))
+	if !finite(scale) || scale <= 0 || scale >= 1 {
+		return image.Point{}
+	}
+	gw := max(1, int(math.Floor(float64(effW)*scale)))
+	gh := max(1, int(math.Floor(float64(effH)*scale)))
+	for uint64(gw) > maxPixels || uint64(gh) > maxPixels/uint64(gw) {
+		if gw >= gh && gw > 1 {
+			gw--
+		} else if gh > 1 {
+			gh--
+		} else {
+			break
+		}
 	}
 	if gw >= effW && gh >= effH {
 		return image.Point{}

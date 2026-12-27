@@ -1046,6 +1046,9 @@ func (e *Editor) adoptDocumentReader(ctx context.Context, reader *Reader, retire
 		next.source.fromNew = e.source.fromNew
 		next.source.mayShrinkResources = next.source.mayShrinkResources || e.source.mayShrinkResources || e.hasEmbeddedSessionFonts()
 		next.source.removedAttachments = maps.Clone(e.source.removedAttachments)
+		next.source.retiredTemplates = maps.Clone(e.source.retiredTemplates)
+		next.source.structureObjects = cloneNestedMap(e.source.structureObjects)
+		next.source.structureStarts = cloneNestedMap(e.source.structureStarts)
 		next.source.idsReady = next.source.idsReady || e.source.idsReady
 	}
 	next.history, next.historyIndex, next.historyLimit, next.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs

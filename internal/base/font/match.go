@@ -739,135 +739,6 @@ func BuildFileIndex(candidates []FileCandidate) *FileIndex {
 	}
 }
 
-// ProbePaths 基于文件名倒排索引按规范名映射定位最可能命中的少量候选路径，不触盘读取文件内容
-// 入参: names 请求字体名称, bold 是否粗体, italic 是否斜体, limit 最大候选路径数
-// 返回: []string 按层级、样式与名称优先级排序的去重路径列表
-func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) []string {
-	if idx == nil || len(idx.candidates) == 0 || len(names) == 0 {
-		return nil
-	}
-	wantBold, wantItalic := bold, italic
-	for _, name := range names {
-		if _, nb, ni := SplitNameStyle(name); nb || ni {
-			wantBold = wantBold || nb
-			wantItalic = wantItalic || ni
-		}
-	}
-	type scoredPath struct {
-		name      string
-		tier      int
-		styleRank int
-		priority  int
-	}
-	var scored []scoredPath
-	seen := make(map[string]int, 8)
-	addCandidate := func(pos int, matcher *patternMatcher, tier, priority int) {
-		file := &idx.candidates[pos]
-		key := file.fold
-		sr := fileStyleRank(matcher.styleSuffixNormalized(matcher.candidateName(file)), wantBold, wantItalic)
-		if existing, ok := seen[key]; ok {
-			cur := &scored[existing]
-			if tier < cur.tier || (tier == cur.tier && (sr < cur.styleRank || (sr == cur.styleRank && priority < cur.priority))) {
-				cur.tier = tier
-				cur.styleRank = sr
-				cur.priority = priority
-			}
-			return
-		}
-		seen[key] = len(scored)
-		scored = append(scored, scoredPath{name: file.Name, tier: tier, styleRank: sr, priority: priority})
-	}
-	addStem := func(stem string, tier, priority int) {
-		if stem == "" {
-			return
-		}
-		matcher := patternMatcher{stem: stem, stemMask: strCharMask(stem), priority: priority, tier: tier}
-		setFirstByteBit(&matcher.stemFirst, stem)
-		for _, pos := range idx.byName[stem] {
-			addCandidate(pos, &matcher, tier, priority)
-		}
-		for _, suffix := range knownStyleSuffixes {
-			for _, pos := range idx.byName[stem+suffix] {
-				addCandidate(pos, &matcher, tier, priority)
-			}
-		}
-	}
-	for i, name := range names {
-		if name == "" {
-			continue
-		}
-		basePriority := (i - len(names)) * 4
-		base, _, _ := SplitNameStyle(name)
-		origNorm := NormalizeName(name)
-		addStem(origNorm, 0, basePriority)
-		for _, variant := range styleNameVariants(base, wantBold, wantItalic) {
-			if variant != origNorm {
-				addStem(variant, 0, basePriority+1)
-			}
-		}
-		if baseNorm := NormalizeName(base); baseNorm != "" && baseNorm != origNorm {
-			addStem(baseNorm, 0, basePriority+2)
-		}
-		for _, alias := range qualifiedNames(name) {
-			addStem(NormalizeName(alias), 0, basePriority+3)
-		}
-	}
-	for pIdx, spec := range filePatternSpecs(names, true) {
-		matcher := cachedPatternMatcher(spec.pattern)
-		matcher.priority = pIdx
-		matcher.tier = spec.tier
-		if !strings.ContainsAny(matcher.lowerPattern, "*?[") {
-			for _, pos := range idx.byLowerBase[matcher.lowerPattern] {
-				addCandidate(pos, &matcher, spec.tier, pIdx)
-			}
-		}
-		if matcher.stem != "" {
-			addStem(matcher.stem, spec.tier, pIdx)
-			for _, alias := range matcher.aliases {
-				addStem(alias, spec.tier, pIdx)
-			}
-			if len(matcher.stem) >= 2 {
-				for _, pos := range idx.byPrefix[matcher.stem[:2]] {
-					file := &idx.candidates[pos]
-					if rank, _ := matcher.rankAndName(file, nil, -1); rank == MatchExact || rank == MatchPartial {
-						addCandidate(pos, &matcher, spec.tier, pIdx+rank*16)
-					}
-				}
-			}
-		}
-	}
-	if len(scored) == 0 {
-		return nil
-	}
-	sort.SliceStable(scored, func(i, j int) bool {
-		if scored[i].tier != scored[j].tier {
-			return scored[i].tier < scored[j].tier
-		}
-		if scored[i].styleRank != scored[j].styleRank {
-			return scored[i].styleRank < scored[j].styleRank
-		}
-		return scored[i].priority < scored[j].priority
-	})
-	if limit > 0 && len(scored) > limit {
-		scored = scored[:limit]
-	}
-	paths := make([]string, len(scored))
-	for i, item := range scored {
-		paths[i] = item.name
-	}
-	return paths
-}
-
-// Matches 使用预建倒排索引匹配字体文件候选
-// 入参: names 字体名称, bold 是否粗体, italic 是否斜体
-// 返回: []FileMatch 按优先级排列的字体匹配
-func (idx *FileIndex) Matches(names []string, bold, italic bool) []FileMatch {
-	if idx == nil || len(idx.candidates) == 0 {
-		return nil
-	}
-	return matchFileCandidates(idx.candidates, idx, names, bold, italic)
-}
-
 // FileMatches 匹配字体文件候选
 // 入参: candidates 字体候选, names 字体名称, bold 是否粗体, italic 是否斜体
 // 返回: []FileMatch 按优先级排列的字体匹配
@@ -1871,6 +1742,172 @@ func expandPatternNames(names []string) []string {
 	return expanded
 }
 
+// isCanonicalExactAlias 判断两个字体名称是否同属同一规则的规范精确同义别名
+// 入参: a 字体名称A, b 字体名称B
+// 返回: bool 是否互为规范精确别名
+func isCanonicalExactAlias(a, b string) bool {
+	baseA, _, _ := SplitNameStyle(a)
+	baseB, _, _ := SplitNameStyle(b)
+	na := NormalizeName(baseA)
+	nb := NormalizeName(baseB)
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	for _, rule := range matchRules {
+		if ruleMatchLevel(rule, na) == MatchExact && ruleMatchLevel(rule, nb) == MatchExact {
+			return true
+		}
+	}
+	return false
+}
+
+// primaryExactSpecLimit 计算首个非空查询名在filePatternSpecs中生成的精确规范别名索引上限
+// 入参: queryNames 查询字体名称列表
+// 返回: int 首个主名对应的精确别名模式计数
+func primaryExactSpecLimit(queryNames []string) int {
+	for _, name := range queryNames {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		expanded := expandPatternNames([]string{name})
+		levels := matchLevels(expanded)
+		return len(candidateNamesAtLevel(MatchExact, expanded, levels))
+	}
+	return 0
+}
+
+// ProbePaths 基于文件名倒排索引按规范名映射定位最可能命中的少量候选路径，不触盘读取文件内容
+// 入参: names 请求字体名称, bold 是否粗体, italic 是否斜体, limit 最大候选路径数
+// 返回: []string 按层级、样式与名称优先级排序的去重路径列表
+func (idx *FileIndex) ProbePaths(names []string, bold, italic bool, limit int) []string {
+	if idx == nil || len(idx.candidates) == 0 || len(names) == 0 {
+		return nil
+	}
+	wantBold, wantItalic := bold, italic
+	for _, name := range names {
+		if _, nb, ni := SplitNameStyle(name); nb || ni {
+			wantBold = wantBold || nb
+			wantItalic = wantItalic || ni
+		}
+	}
+	type scoredPath struct {
+		name      string
+		tier      int
+		styleRank int
+		priority  int
+	}
+	var scored []scoredPath
+	seen := make(map[string]int, 8)
+	addCandidate := func(pos int, matcher *patternMatcher, tier, priority int) {
+		file := &idx.candidates[pos]
+		key := file.fold
+		sr := fileStyleRank(matcher.styleSuffixNormalized(matcher.candidateName(file)), wantBold, wantItalic)
+		if existing, ok := seen[key]; ok {
+			cur := &scored[existing]
+			if tier < cur.tier || (tier == cur.tier && (sr < cur.styleRank || (sr == cur.styleRank && priority < cur.priority))) {
+				cur.tier = tier
+				cur.styleRank = sr
+				cur.priority = priority
+			}
+			return
+		}
+		seen[key] = len(scored)
+		scored = append(scored, scoredPath{name: file.Name, tier: tier, styleRank: sr, priority: priority})
+	}
+	addStem := func(stem string, tier, priority int) {
+		if stem == "" {
+			return
+		}
+		matcher := patternMatcher{stem: stem, stemMask: strCharMask(stem), priority: priority, tier: tier}
+		setFirstByteBit(&matcher.stemFirst, stem)
+		for _, pos := range idx.byName[stem] {
+			addCandidate(pos, &matcher, tier, priority)
+		}
+		for _, suffix := range knownStyleSuffixes {
+			for _, pos := range idx.byName[stem+suffix] {
+				addCandidate(pos, &matcher, tier, priority)
+			}
+		}
+	}
+	for i, name := range names {
+		if name == "" {
+			continue
+		}
+		basePriority := (i - len(names)) * 4
+		base, _, _ := SplitNameStyle(name)
+		origNorm := NormalizeName(name)
+		addStem(origNorm, 0, basePriority)
+		for _, variant := range styleNameVariants(base, wantBold, wantItalic) {
+			if variant != origNorm {
+				addStem(variant, 0, basePriority+1)
+			}
+		}
+		if baseNorm := NormalizeName(base); baseNorm != "" && baseNorm != origNorm {
+			addStem(baseNorm, 0, basePriority+2)
+		}
+		for _, alias := range qualifiedNames(name) {
+			addStem(NormalizeName(alias), 0, basePriority+3)
+		}
+	}
+	for pIdx, spec := range filePatternSpecs(names, true) {
+		matcher := cachedPatternMatcher(spec.pattern)
+		matcher.priority = pIdx
+		matcher.tier = spec.tier
+		if !strings.ContainsAny(matcher.lowerPattern, "*?[") {
+			for _, pos := range idx.byLowerBase[matcher.lowerPattern] {
+				addCandidate(pos, &matcher, spec.tier, pIdx)
+			}
+		}
+		if matcher.stem != "" {
+			addStem(matcher.stem, spec.tier, pIdx)
+			for _, alias := range matcher.aliases {
+				addStem(alias, spec.tier, pIdx)
+			}
+			if len(matcher.stem) >= 2 {
+				for _, pos := range idx.byPrefix[matcher.stem[:2]] {
+					file := &idx.candidates[pos]
+					if rank, _ := matcher.rankAndName(file, nil, -1); rank == MatchExact || rank == MatchPartial {
+						addCandidate(pos, &matcher, spec.tier, pIdx+rank*16)
+					}
+				}
+			}
+		}
+	}
+	if len(scored) == 0 {
+		return nil
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].tier != scored[j].tier {
+			return scored[i].tier < scored[j].tier
+		}
+		if scored[i].styleRank != scored[j].styleRank {
+			return scored[i].styleRank < scored[j].styleRank
+		}
+		return scored[i].priority < scored[j].priority
+	})
+	if limit > 0 && len(scored) > limit {
+		scored = scored[:limit]
+	}
+	paths := make([]string, len(scored))
+	for i, item := range scored {
+		paths[i] = item.name
+	}
+	return paths
+}
+
+// Matches 使用预建倒排索引匹配字体文件候选
+// 入参: names 字体名称, bold 是否粗体, italic 是否斜体
+// 返回: []FileMatch 按优先级排列的字体匹配
+func (idx *FileIndex) Matches(names []string, bold, italic bool) []FileMatch {
+	if idx == nil || len(idx.candidates) == 0 {
+		return nil
+	}
+	return matchFileCandidates(idx.candidates, idx, names, bold, italic)
+}
+
 // matchGlob 检查文件名是否匹配通配符模式，简单单星号模式走零分配前后缀快路
 // 入参: base 原始文件名, lowerBase 小写文件名
 // 返回: bool 是否匹配
@@ -2021,41 +2058,4 @@ func (m *patternMatcher) styleSuffixNormalized(name string) string {
 		}
 	}
 	return ""
-}
-
-// isCanonicalExactAlias 判断两个字体名称是否同属同一规则的规范精确同义别名
-// 入参: a 字体名称A, b 字体名称B
-// 返回: bool 是否互为规范精确别名
-func isCanonicalExactAlias(a, b string) bool {
-	baseA, _, _ := SplitNameStyle(a)
-	baseB, _, _ := SplitNameStyle(b)
-	na := NormalizeName(baseA)
-	nb := NormalizeName(baseB)
-	if na == "" || nb == "" {
-		return false
-	}
-	if na == nb {
-		return true
-	}
-	for _, rule := range matchRules {
-		if ruleMatchLevel(rule, na) == MatchExact && ruleMatchLevel(rule, nb) == MatchExact {
-			return true
-		}
-	}
-	return false
-}
-
-// primaryExactSpecLimit 计算首个非空查询名在filePatternSpecs中生成的精确规范别名索引上限
-// 入参: queryNames 查询字体名称列表
-// 返回: int 首个主名对应的精确别名模式计数
-func primaryExactSpecLimit(queryNames []string) int {
-	for _, name := range queryNames {
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		expanded := expandPatternNames([]string{name})
-		levels := matchLevels(expanded)
-		return len(candidateNamesAtLevel(MatchExact, expanded, levels))
-	}
-	return 0
 }

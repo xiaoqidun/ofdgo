@@ -1523,78 +1523,6 @@ func editorXMLStripInheritedNamespaces(data []byte, parent *editorXML) ([]byte, 
 	return editorPatchXML(data, []editorXMLPatch{{start, open, openTag.Bytes()}}), nil
 }
 
-// child 查找OFD直接子节点
-// 入参: name 节点名称
-// 返回: *editorXML 节点，不存在时为nil
-func (n *editorXML) child(name string) *editorXML {
-	return n.childAt(name, 0)
-}
-
-// childAt 查找指定序号的OFD直接子节点
-// 入参: name 节点名称, index 从0开始的节点序号
-// 返回: *editorXML 节点，不存在时为nil
-func (n *editorXML) childAt(name string, index int) *editorXML {
-	for _, child := range n.children {
-		if child.matchesOFD(name) {
-			if index == 0 {
-				return child
-			}
-			index--
-		}
-	}
-	return nil
-}
-
-// attr 获取无命名空间的属性值
-// 入参: name 属性名称
-// 返回: string 属性值
-func (n *editorXML) attr(name string) string {
-	for _, attr := range n.attrs {
-		if attr.Name.Space == "" && attr.Name.Local == name {
-			return attr.Value
-		}
-	}
-	return ""
-}
-
-// hasAttr 判断属性是否存在，区分空值与省略
-// 入参: name 属性名称
-// 返回: bool 是否存在
-func (n *editorXML) hasAttr(name string) bool {
-	return slices.ContainsFunc(n.attrs, func(attr xml.Attr) bool { return attr.Name.Space == "" && attr.Name.Local == name })
-}
-
-// ReadByte 读取XML词元字节，每4096字节检查取消状态
-// 返回: byte 当前字节, error 取消或读取错误
-func (r *editorXMLReader) ReadByte() (byte, error) {
-	if r.offset&4095 == 0 {
-		if err := r.ctx.Err(); err != nil {
-			return 0, err
-		}
-	}
-	if r.offset >= len(r.data) {
-		return 0, io.EOF
-	}
-	b := r.data[r.offset]
-	r.offset++
-	return b, nil
-}
-
-// Read 读取XML原文字节并检查取消状态
-// 入参: p 接收缓冲区
-// 返回: int 已读字节数, error 取消或读取错误
-func (r *editorXMLReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if r.offset >= len(r.data) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.data[r.offset:])
-	r.offset += n
-	return n, nil
-}
-
 // editorXMLGenerated 将自产标准片段用于指定命名空间，已标准化的旧版裁剪保持2016语义
 // 入参: data 自产XML片段，不含待保留的源文件原文, namespace 目标命名空间
 // 返回: []byte XML片段, error 解析错误
@@ -1713,6 +1641,78 @@ func editorXMLNamespacePrefix(node *editorXML, base string) string {
 		prefix = base + strconv.Itoa(index)
 	}
 	return prefix
+}
+
+// child 查找OFD直接子节点
+// 入参: name 节点名称
+// 返回: *editorXML 节点，不存在时为nil
+func (n *editorXML) child(name string) *editorXML {
+	return n.childAt(name, 0)
+}
+
+// childAt 查找指定序号的OFD直接子节点
+// 入参: name 节点名称, index 从0开始的节点序号
+// 返回: *editorXML 节点，不存在时为nil
+func (n *editorXML) childAt(name string, index int) *editorXML {
+	for _, child := range n.children {
+		if child.matchesOFD(name) {
+			if index == 0 {
+				return child
+			}
+			index--
+		}
+	}
+	return nil
+}
+
+// attr 获取无命名空间的属性值
+// 入参: name 属性名称
+// 返回: string 属性值
+func (n *editorXML) attr(name string) string {
+	for _, attr := range n.attrs {
+		if attr.Name.Space == "" && attr.Name.Local == name {
+			return attr.Value
+		}
+	}
+	return ""
+}
+
+// hasAttr 判断属性是否存在，区分空值与省略
+// 入参: name 属性名称
+// 返回: bool 是否存在
+func (n *editorXML) hasAttr(name string) bool {
+	return slices.ContainsFunc(n.attrs, func(attr xml.Attr) bool { return attr.Name.Space == "" && attr.Name.Local == name })
+}
+
+// ReadByte 读取XML词元字节，每4096字节检查取消状态
+// 返回: byte 当前字节, error 取消或读取错误
+func (r *editorXMLReader) ReadByte() (byte, error) {
+	if r.offset&4095 == 0 {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	b := r.data[r.offset]
+	r.offset++
+	return b, nil
+}
+
+// Read 读取XML原文字节并检查取消状态
+// 入参: p 接收缓冲区
+// 返回: int 已读字节数, error 取消或读取错误
+func (r *editorXMLReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.offset:])
+	r.offset += n
+	return n, nil
 }
 
 // matchesOFD 匹配OFD节点，兼容与父节点一致的未知命名空间

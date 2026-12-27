@@ -129,7 +129,7 @@ const invoiceDocuments = new WeakMap();
 const invoiceReferenceStandard = "http://www.ofdspec.org/2016";
 const createPaperSizes = { a4: [210, 297], a3: [297, 420], a5: [148, 210] };
 const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => [name, document.querySelector(`#signPosition${name}`)]));
-const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, pendingViewDetach: null, keepLiveViewOnDetach: false, objectClipboard: null, textClipboard: null, batchCredentials: null, exportFormats: [], exportFormatsPromise: null };
+const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, switchSeq: 0, nextTab: null, closing: false, pendingViewDetach: null, keepLiveViewOnDetach: false, objectClipboard: null, textClipboard: null, batchCredentials: null, exportFormats: [], exportFormatsPromise: null };
 let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
@@ -4792,40 +4792,53 @@ async function openEmptyDocumentTab() {
 	}
 }
 
+function isLiveTab(tab) {
+	return Boolean(tab && !tab.closed && workspace.tabs.includes(tab));
+}
+
+function handleTabMountError(tab, switchSeq, error) {
+	if (workspace.switchSeq === switchSeq && isForegroundDocument(tab)) {
+		if (workspace.pendingViewDetach || !tab.state.pageWindow?.nodes?.size) flushPendingViewDetach(true);
+		showError(error, !tab.state.doc || !tab.state.pageWindow?.nodes?.size);
+	}
+}
+
 async function activateDocumentTab(tab, closing = false) {
-	if (!tab || tab.closed) return false;
+	if (!isLiveTab(tab)) return false;
 	if (workspace.closing && !closing) return false;
-	if (tab === documentTab()) return true;
 	if (workspace.switching) { workspace.nextTab = tab; return false; }
+	if (tab === documentTab()) return true;
 	const focused = el.documentTitleBar.contains(document.activeElement);
+	const switchSeq = ++workspace.switchSeq;
 	workspace.switching = true;
+	workspace.nextTab = null;
 	try {
-		try {
+		if (workspace.switchSeq === switchSeq) {
 			const activeTab = documentTab();
 			if (activeTab.editSwitchingSilent) await waitSilentEditSwitch(activeTab);
-			if (tab.closed || tab === documentTab()) return tab === documentTab();
+			if (!isLiveTab(tab) || tab === documentTab() || workspace.switchSeq !== switchSeq) return tab === documentTab();
 			const needCommit = hasPendingCanvasEdit(activeTab) || Boolean(activeTab.state.editing && !activeTab.busy);
 			if (needCommit && !await commitDocumentView()) return false;
-			if (tab.closed || tab === documentTab()) return tab === documentTab();
+			if (!isLiveTab(tab) || tab === documentTab() || workspace.switchSeq !== switchSeq) return tab === documentTab();
+			if (workspace.nextTab && workspace.nextTab !== tab && !workspace.nextTab.closed) return false;
 			workspace.keepLiveViewOnDetach = tabWillMountDocument(tab);
 			detachDocumentView();
 			attachDocumentTab(tab);
 			if (focused) el.documentTabs.querySelector('[data-selected="true"]')?.focus({preventScroll: true});
-		} finally {
-			workspace.switching = false;
 		}
 		await mountDocumentTab(tab);
-		return true;
+		return workspace.switchSeq === switchSeq && isForegroundDocument(tab);
 	} catch (error) {
-		if (isForegroundDocument(tab)) {
-			if (workspace.pendingViewDetach || !state.pageWindow?.nodes?.size) flushPendingViewDetach(true);
-			showError(error, !state.doc || !state.pageWindow?.nodes?.size);
-		}
+		handleTabMountError(tab, switchSeq, error);
 		return false;
 	} finally {
-		const next = workspace.nextTab;
-		workspace.nextTab = null;
-		if (next && next !== workspace.active && !next.closed) queueMicrotask(() => activateDocumentTab(next));
+		let next = null;
+		if (workspace.switchSeq === switchSeq) {
+			workspace.switching = false;
+			next = workspace.nextTab;
+			workspace.nextTab = null;
+		}
+		if (isLiveTab(next) && next !== workspace.active) queueMicrotask(() => activateDocumentTab(next));
 	}
 }
 
@@ -4909,7 +4922,7 @@ async function mountDocumentTab(tab) {
 			} else if (restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && !deferPagesTab) {
 				showNavigation(el.pagesTab);
 			}
-			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: state.fitMode || "free", scale: state.scale,
+			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: tab.initialLoad ? undefined : (state.fitMode || "free"), scale: tab.initialLoad ? undefined : state.scale,
 				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured,
 				keepPreview: keepLivePreview, preserveThumbnails: keepLivePreview, previewScroll: keepLivePreview ? { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop } : null,
 				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, preferredNavTab: deferPagesTab ? el.pagesTab : null, resetScroll: Boolean(tab.initialLoad), openSeq });
@@ -5153,12 +5166,22 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 		await waitLightEdit(tab);
 		if (tab.closed || workspace.closing) return;
 		if (tab.state.dirty || hasPendingCanvasEdit(tab)) {
-			if (tab !== workspace.active && !await activateDocumentTab(tab)) return;
+			if (tab !== workspace.active) {
+				while (workspace.switching) await nextFrame();
+				if (tab.closed || workspace.closing) return;
+				if (!await activateDocumentTab(tab)) return;
+			}
 			if (!await confirmDocumentClose(tab) || tab.closed || workspace.closing) return;
 		}
-		while (workspace.switching) await nextFrame();
-		if (tab.closed) return;
+		if (workspace.nextTab === tab) workspace.nextTab = null;
+		while (workspace.switching) {
+			if (workspace.nextTab === tab) workspace.nextTab = null;
+			await nextFrame();
+		}
+		if (tab.closed || workspace.closing) return;
 		const selected = workspace.active === tab;
+		const switchSeq = ++workspace.switchSeq;
+		workspace.nextTab = null;
 		workspace.switching = true;
 		const focused = el.documentTitleBar.contains(document.activeElement);
 		try {
@@ -5185,16 +5208,15 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 				}
 			}
 			if (selected) attachDocumentTab(workspace.tabs[Math.min(index, workspace.tabs.length - 1)]);
-			workspace.switching = false;
 			await releaseDocumentTab(tab);
+			if (workspace.nextTab === tab) workspace.nextTab = null;
 			if (selected && workspace.active !== tab) {
-				try {
-					await mountDocumentTab(documentTab());
-				} catch (error) {
-					const activeTab = documentTab();
-					if (isForegroundDocument(activeTab)) {
-						if (workspace.pendingViewDetach || !activeTab.state.pageWindow?.nodes?.size) flushPendingViewDetach(true);
-						showError(error, !activeTab.state.doc || !activeTab.state.pageWindow?.nodes?.size);
+				const superseded = Boolean(!workspace.closing && workspace.nextTab && workspace.nextTab !== workspace.active && !workspace.nextTab.closed && workspace.tabs.includes(workspace.nextTab));
+				if (!superseded) {
+					try {
+						await mountDocumentTab(documentTab());
+					} catch (error) {
+						handleTabMountError(documentTab(), switchSeq, error);
 					}
 				}
 			} else updateControls({ immediate: true });
@@ -5202,7 +5224,13 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 			if (selected && focused) el.documentTabs.querySelector('[data-selected="true"]')?.focus({preventScroll: true});
 			return true;
 		} finally {
-			workspace.switching = false;
+			let next = null;
+			if (workspace.switchSeq === switchSeq) {
+				workspace.switching = false;
+				next = workspace.nextTab;
+				workspace.nextTab = null;
+			}
+			if (next && next !== workspace.active && !next.closed && workspace.tabs.includes(next)) queueMicrotask(() => activateDocumentTab(next));
 		}
 	} finally {
 		tab.closing = false;
@@ -6443,7 +6471,7 @@ async function toggleEditor(options = {}) {
 				if (doc.pages?.[cachedIdx]?.id !== undefined) cachedPage.id = doc.pages[cachedIdx].id;
 			}
 			for (const thumbPage of state.thumbCache.values()) {
-				thumbPage.revision = doc.revision;
+				if (!thumbPage.previewOnly) thumbPage.revision = doc.revision;
 			}
 			updateControls({ immediate: true });
 			renderDocumentFonts();
@@ -9495,21 +9523,31 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			nextSelection = postSelection || { index: item.index, ids: doc.selectedIDs || [] };
 			canvasEditor.pendingSelection = nextSelection;
 		}
-		const changedPages = !doc.changes?.all && Array.isArray(doc.changes?.pages) ? doc.changes.pages : null;
-		const singleChangedPage = changedPages?.length === 1 ? changedPages[0] : -1;
+		const reportedChangedPages = !doc.changes?.all && Array.isArray(doc.changes?.pages)
+			? [...new Set(doc.changes.pages.filter(idx => Number.isInteger(idx) && idx >= 0 && idx < doc.pageCount))]
+			: null;
+		const singleChangedPage = reportedChangedPages?.length === 1 ? reportedChangedPages[0] : -1;
+		const multiChangedPages = Boolean(reportedChangedPages && reportedChangedPages.length > 1);
 		const visibleCurrentPage = idx => idx === state.pageIndex || state.pageLayout > 1 && pageView.pairPageIndex(state.pageIndex) === idx;
 		const singlePageUndo = restoring && singleChangedPage >= 0 && visibleCurrentPage(singleChangedPage) && (restoredIndex < 0 || restoredIndex === singleChangedPage);
 		const singlePageDirect = singleChangedPage >= 0 && Boolean(pageView.pageShell(singleChangedPage)) && !changingFont;
-		const candidateSinglePage = !changingFont && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoReplaceTextMatch"].includes(name) || inserting || editingAnnotation || singlePageDirect);
-		const targetPageIndex = singlePageUndo || singlePageDirect ? singleChangedPage : item ? item.index : args[0];
+		const candidateSinglePage = !changingFont && !multiChangedPages && (singlePageUndo || Boolean(item) || ["ofdgoPasteObjects", "ofdgoImportObjects", "ofdgoReplaceTextMatch"].includes(name) || inserting || editingAnnotation || singlePageDirect);
+		const copyTargetPage = name === "ofdgoCopyObjects" && typeof args[4] === "number" ? args[4] : -1;
+		const targetPageIndex = singleChangedPage >= 0 ? singleChangedPage : copyTargetPage >= 0 ? copyTargetPage : item ? item.index : args[0];
 		const oldTargetPage = state.doc.pages?.[targetPageIndex];
 		const newTargetPage = doc.pages?.[targetPageIndex];
 		const sameTargetPageSize = Boolean(oldTargetPage && newTargetPage
 			&& oldTargetPage.id === newTargetPage.id && oldTargetPage.width === newTargetPage.width && oldTargetPage.height === newTargetPage.height);
 		const multiPageAllChanged = Boolean(doc.changes?.all) && doc.pageCount > 1;
-		const singlePageEdit = candidateSinglePage && sameTargetPageSize && !multiPageAllChanged;
+		const targetPageMounted = Number.isInteger(targetPageIndex) && targetPageIndex >= 0 && Boolean(pageView.pageShell(targetPageIndex));
+		const singlePageEdit = candidateSinglePage && sameTargetPageSize && !multiPageAllChanged && targetPageMounted;
 		const prevPageCount = state.doc?.pageCount || 0;
 		const inPlacePage = singlePageEdit && !doc.resynchronized;
+		const changedPages = reportedChangedPages?.length
+			? reportedChangedPages
+			: !doc.changes?.all && !multiPageAllChanged && candidateSinglePage && Number.isInteger(targetPageIndex) && targetPageIndex >= 0 && targetPageIndex < doc.pageCount
+				? [targetPageIndex]
+				: null;
 		const partialRefresh = !doc.resynchronized && !changingFont && Boolean(changedPages?.length) && samePagesGeometry(state.doc, doc);
 		const allInPlace = !changingFont && Boolean(state.pageWindow?.nodes?.size > 0) && samePagesGeometry(state.doc, doc);
 		const knownFlowTail = name === "ofdgoAppendFlowContent" && Number.isInteger(doc.flow?.startPage) && doc.flow.startPage >= 0;
@@ -9552,15 +9590,17 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				tab.aiBatch.dirtyPages.add(targetPageIndex);
 				recordBatchDirtyObjects(targetPageIndex);
 			} else if (changedPages?.length) {
+				const allowObjectPatch = changedPages.length === 1;
 				for (const idx of changedPages) {
 					if (Number.isInteger(idx) && idx >= 0 && idx < doc.pageCount) {
 						tab.aiBatch.dirtyPages.add(idx);
-						recordBatchDirtyObjects(idx);
+						if (allowObjectPatch) recordBatchDirtyObjects(idx);
+						else tab.aiBatch.dirtyObjectsByPage?.set(idx, null);
 					}
 				}
 			} else if (tailAppended && knownFlowTail) {
 				for (let idx = doc.flow.startPage; idx < prevPageCount; idx++) tab.aiBatch.dirtyPages.add(idx);
-			} else if (allInPlace) {
+			} else if (doc.changes?.all || allInPlace) {
 				tab.aiBatch.allDirty = true;
 			}
 			if (isForegroundDocument(tab) && !restoring) rememberEditorView(before, revision, rememberAfter);
@@ -12769,20 +12809,21 @@ async function openDocument(options = {}) {
 		thumbnailPreviews = new Map();
 		const nextDoc = options.doc || null;
 		const changedIDSet = new Set();
-		if (nextDoc && !nextDoc.changes?.all && Array.isArray(nextDoc.changes?.pages)) {
+		const hasExplicitPageChanges = Boolean(nextDoc?.changes && !nextDoc.changes.all && Array.isArray(nextDoc.changes.pages) && !nextDoc.changes.fontsOverwritten && !nextDoc.resynchronized && !options.fontsChanged && !options.reuseSession);
+		if (hasExplicitPageChanges) {
 			for (const idx of nextDoc.changes.pages) {
 				const p = nextDoc.pages?.[idx];
 				if (p?.id) changedIDSet.add(p.id);
 			}
 		}
-		const canPreserveFullPages = Boolean(nextDoc?.changes && !nextDoc.changes.all && !nextDoc.changes.fontsOverwritten && !nextDoc.resynchronized);
+		const canPreserveFullPages = hasExplicitPageChanges;
 		for (const page of state.thumbCache.values()) {
 			if (page?.id && !changedIDSet.has(page.id)) thumbnailPreviews.set(page.id, page);
 		}
 		for (const page of state.pageCache.values()) {
 			if (!page?.id || changedIDSet.has(page.id)) continue;
 			thumbnailPreviews.set(page.id, page);
-			if (canPreserveFullPages) {
+			if (canPreserveFullPages && !page.previewOnly) {
 				preservedPages ??= new Map();
 				preservedPages.set(page.id, page);
 			}
@@ -12962,10 +13003,16 @@ async function openDocument(options = {}) {
 			pageView.resetPageLoading();
 			clearTabPageCaches(state, { releaseResources: false });
 			const revPatch = doc.revision != null ? { revision: doc.revision } : null;
+			const canPreserveExact = Boolean(options.doc && doc?.changes && !doc.changes.all && Array.isArray(doc.changes.pages) && !doc.changes.fontsOverwritten && !doc.resynchronized && !options.fontsChanged && !options.reuseSession);
 			if (thumbnailPreviews?.size) {
 				for (const [id, preview] of thumbnailPreviews) {
 					const index = pageIndexByID(doc.pages, id);
-					if (index >= 0) state.thumbCache.set(index, { ...preview, ...revPatch, index, number: index + 1, previewOnly: true });
+					if (index < 0) continue;
+					const nextInfo = doc.pages[index];
+					const sameSize = Boolean(nextInfo && nextInfo.width === preview.width && nextInfo.height === preview.height);
+					const keepExact = canPreserveExact && sameSize && !preview.previewOnly;
+					const prefixPatch = index !== preview.index ? { svgPrefixSafe: false } : null;
+					state.thumbCache.set(index, { ...preview, ...(keepExact ? revPatch : null), ...prefixPatch, index, number: index + 1, previewOnly: !keepExact });
 				}
 			}
 			const preservedIndices = new Set();
@@ -12973,8 +13020,9 @@ async function openDocument(options = {}) {
 				for (const [id, cachedPage] of preservedPages) {
 					const index = pageIndexByID(doc.pages, id);
 					const nextInfo = index >= 0 ? doc.pages[index] : null;
-					if (nextInfo && nextInfo.width === cachedPage.width && nextInfo.height === cachedPage.height) {
-						state.pageCache.set(index, { ...cachedPage, ...revPatch, index, number: index + 1 });
+					if (nextInfo && !cachedPage.previewOnly && nextInfo.width === cachedPage.width && nextInfo.height === cachedPage.height) {
+						const prefixPatch = index !== cachedPage.index ? { svgPrefixSafe: false } : null;
+						state.pageCache.set(index, { ...cachedPage, ...revPatch, ...prefixPatch, index, number: index + 1, previewOnly: false });
 						preservedIndices.add(index);
 					}
 				}

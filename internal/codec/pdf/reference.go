@@ -36,11 +36,13 @@ type ReferenceSource struct {
 type ReferenceSourceResolver func(context.Context, pdfgo.ReferenceXObject) (ReferenceSource, error)
 
 // ReferenceCache 保存单次会话拥有的引用文档及页面，零值可用，须串行使用且使用后不应复制
+// MaxStreamBytes控制外部引用PDF的单流最大解压字节数，0沿用默认策略，负值不限制
 // Close只释放缓存自行打开的阅读器，不关闭来源文档
 type ReferenceCache struct {
-	readers map[referenceReaderKey]*pdfgo.Reader
-	streams map[*pdfgo.Stream]*pdfgo.Reader
-	pages   map[referencePageKey]*pdfgo.Page
+	MaxStreamBytes int64
+	readers        map[referenceReaderKey]*pdfgo.Reader
+	streams        map[*pdfgo.Stream]*pdfgo.Reader
+	pages          map[referencePageKey]*pdfgo.Page
 }
 
 // referenceReaderKey 按文档内容与密码参数区分已打开的引用阅读器
@@ -86,7 +88,7 @@ func (c *ReferenceCache) openReader(data, password []byte, passwordUTF8 bool, wa
 	if reader := c.readers[key]; reader != nil {
 		return reader, nil
 	}
-	reader, err := pdfgo.NewReaderWithOptions(bytes.NewReader(data), int64(len(data)), pdfgo.ReaderOptions{Password: password, PasswordUTF8: passwordUTF8, Warning: warning})
+	reader, err := pdfgo.NewReaderWithOptions(bytes.NewReader(data), int64(len(data)), pdfgo.ReaderOptions{Password: password, PasswordUTF8: passwordUTF8, Warning: warning, MaxStreamBytes: c.MaxStreamBytes})
 	if err != nil {
 		return nil, err
 	}

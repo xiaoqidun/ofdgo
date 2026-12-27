@@ -187,48 +187,6 @@ func LookupStandard14(names []string, bold, italic bool) (*Standard14Metrics, bo
 	return nil, false
 }
 
-// Name 返回标准14字体PostScript名称
-// 返回: string 字体名称
-func (m *Standard14Metrics) Name() string { return m.name }
-
-// UnitsPerEm 返回标准Type1设计单位1000
-// 返回: uint16 每em单位数
-func (m *Standard14Metrics) UnitsPerEm() uint16 { return 1000 }
-
-// NumGlyphs 返回内置ASCII可打印区与缺省字形数量
-// 返回: uint16 字形数
-func (m *Standard14Metrics) NumGlyphs() uint16 { return 96 }
-
-// GlyphIndex 将可打印ASCII字符映射为内置字形索引，超出范围返回0
-// 入参: char 字符
-// 返回: uint16 字形编号
-func (m *Standard14Metrics) GlyphIndex(char rune) uint16 {
-	if char >= 32 && char <= 126 {
-		return uint16(char - 31)
-	}
-	return 0
-}
-
-// GlyphAdvance 返回指定字形的千分之一em水平字宽
-// 入参: gid 字形编号
-// 返回: uint16 水平字宽
-func (m *Standard14Metrics) GlyphAdvance(gid uint16) uint16 {
-	if gid >= 1 && gid <= 95 {
-		return m.widths[gid-1]
-	}
-	return m.defaultWidth
-}
-
-// VerticalMetrics 返回上升高度、下降高度及行间隙
-// 返回: uint16 上升高度, uint16 下降高度, uint16 行间隙
-func (m *Standard14Metrics) VerticalMetrics() (uint16, uint16, uint16) {
-	return m.ascender, m.descender, 0
-}
-
-// BBox 返回字体全局包围盒，依次为xMin、yMin、xMax、yMax
-// 返回: [4]int16 包围盒坐标
-func (m *Standard14Metrics) BBox() [4]int16 { return m.bbox }
-
 // applyStandard14Style 按粗斜体请求选择同族标准14字体变体
 // 入参: base 基础度量, bold 是否粗体, italic 是否斜体
 // 返回: *Standard14Metrics 匹配样式的度量
@@ -288,3 +246,45 @@ func applyStandard14Style(base *Standard14Metrics, bold, italic bool) *Standard1
 	}
 	return base
 }
+
+// Name 返回标准14字体PostScript名称
+// 返回: string 字体名称
+func (m *Standard14Metrics) Name() string { return m.name }
+
+// UnitsPerEm 返回标准Type1设计单位1000
+// 返回: uint16 每em单位数
+func (m *Standard14Metrics) UnitsPerEm() uint16 { return 1000 }
+
+// NumGlyphs 返回内置ASCII可打印区与缺省字形数量
+// 返回: uint16 字形数
+func (m *Standard14Metrics) NumGlyphs() uint16 { return 96 }
+
+// GlyphIndex 将可打印ASCII字符映射为内置字形索引，超出范围返回0
+// 入参: char 字符
+// 返回: uint16 字形编号
+func (m *Standard14Metrics) GlyphIndex(char rune) uint16 {
+	if char >= 32 && char <= 126 {
+		return uint16(char - 31)
+	}
+	return 0
+}
+
+// GlyphAdvance 返回指定字形的千分之一em水平字宽
+// 入参: gid 字形编号
+// 返回: uint16 水平字宽
+func (m *Standard14Metrics) GlyphAdvance(gid uint16) uint16 {
+	if gid >= 1 && gid <= 95 {
+		return m.widths[gid-1]
+	}
+	return m.defaultWidth
+}
+
+// VerticalMetrics 返回上升高度、下降高度及行间隙
+// 返回: uint16 上升高度, uint16 下降高度, uint16 行间隙
+func (m *Standard14Metrics) VerticalMetrics() (uint16, uint16, uint16) {
+	return m.ascender, m.descender, 0
+}
+
+// BBox 返回字体全局包围盒，依次为xMin、yMin、xMax、yMax
+// 返回: [4]int16 包围盒坐标
+func (m *Standard14Metrics) BBox() [4]int16 { return m.bbox }

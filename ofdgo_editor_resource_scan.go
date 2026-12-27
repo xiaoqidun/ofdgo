@@ -1468,7 +1468,7 @@ func (e *Editor) canSkipResourceCompaction(reader *Reader) bool {
 	if e.source == nil || reader == nil || e.source.mayShrinkResources || readerHasUncompactedFonts(reader) {
 		return false
 	}
-	if len(e.removedPages) != 0 || len(e.source.retiredAttachments) != 0 || len(e.source.removedAttachments) != 0 {
+	if len(e.removedPages) != 0 || len(e.source.retiredAttachments) != 0 || len(e.source.removedAttachments) != 0 || len(e.source.retiredTemplates) != 0 {
 		return false
 	}
 	if e.source.info.Cover != "" && e.Info.Cover != e.source.info.Cover {

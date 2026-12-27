@@ -100,6 +100,7 @@ const (
 	defaultFlowImageCaptionGap    = 2.0
 	defaultFlowSpacerHeight       = 6.0
 	defaultFlowMinTableRemainH    = 22.0
+	flowListMaxDepth              = 128
 )
 
 // FlowBlockKind 定义流式文档排版块类型
@@ -429,11 +430,11 @@ func (n FlowListNode) Validate() error {
 	return n.validateDepth(0)
 }
 
-// validateDepth 按嵌套层级校验列表树节点（最多6层）
+// validateDepth 按嵌套层级校验列表树节点，仅保留防栈溢出深度保护
 // 入参: depth 当前嵌套深度
 // 返回: error 校验错误
 func (n FlowListNode) validateDepth(depth int) error {
-	if depth >= 6 {
+	if depth >= flowListMaxDepth {
 		return fmt.Errorf("nested list exceeds maximum depth")
 	}
 	if !structureXMLText(n.Text) {

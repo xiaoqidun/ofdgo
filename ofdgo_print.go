@@ -429,8 +429,8 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 		for _, index := range selected {
 			pw, ph := pages[index].W*o.Scale, pages[index].H*o.Scale
 			if o.TileOnlyLarge && pw <= area.W && ph <= area.H {
-				if len(result.Sides)+1 > 10000 {
-					return result, fmt.Errorf("too many poster sides")
+				if len(result.Sides) == math.MaxInt {
+					return result, fmt.Errorf("poster tile count overflow")
 				}
 				m := [6]float64{o.Scale, 0, 0, o.Scale, area.X + (area.W-pw)/2, area.Y + (area.H-ph)/2}
 				side := PrintSide{Width: w, Height: h, TileRow: 1, TileColumn: 1, TileRows: 1, TileColumns: 1, Placements: []PrintPlacement{{PageIndex: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
@@ -442,15 +442,20 @@ func planPrint(pages []Box, o PrintOptions) (PrintLayout, error) {
 				continue
 			}
 			columns, rows := max(1, math.Ceil((pw-o.Overlap)/(area.W-o.Overlap))), max(1, math.Ceil((ph-o.Overlap)/(area.H-o.Overlap)))
-			if !printPositive(columns*rows) || columns*rows > 10000 || len(result.Sides)+int(columns*rows) > 10000 {
-				return result, fmt.Errorf("too many poster sides")
+			maxIntF := float64(math.MaxInt)
+			if !printPositive(columns) || !printPositive(rows) || columns >= maxIntF || rows >= maxIntF {
+				return result, fmt.Errorf("poster tile count overflow")
 			}
-			for row := 0; row < int(rows); row++ {
-				for column := 0; column < int(columns); column++ {
+			colsInt, rowsInt := int(columns), int(rows)
+			if colsInt <= 0 || rowsInt <= 0 || colsInt > math.MaxInt/rowsInt || colsInt*rowsInt > math.MaxInt-len(result.Sides) {
+				return result, fmt.Errorf("poster tile count overflow")
+			}
+			for row := 0; row < rowsInt; row++ {
+				for column := 0; column < colsInt; column++ {
 					m := [6]float64{o.Scale, 0, 0, o.Scale, area.X - float64(column)*(area.W-o.Overlap), area.Y - float64(row)*(area.H-o.Overlap)}
-					side := PrintSide{Width: w, Height: h, TileRow: row + 1, TileColumn: column + 1, TileRows: int(rows), TileColumns: int(columns), Placements: []PrintPlacement{{PageIndex: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
+					side := PrintSide{Width: w, Height: h, TileRow: row + 1, TileColumn: column + 1, TileRows: rowsInt, TileColumns: colsInt, Placements: []PrintPlacement{{PageIndex: index, Width: pages[index].W, Height: pages[index].H, Transform: m, Clip: area}}}
 					if o.Labels {
-						side.Label = fmt.Sprintf("Page %d  Row %d/%d  Column %d/%d", index+1, row+1, int(rows), column+1, int(columns))
+						side.Label = fmt.Sprintf("Page %d  Row %d/%d  Column %d/%d", index+1, row+1, rowsInt, column+1, colsInt)
 						side.LabelX, side.LabelY = area.X+1, area.Y+area.H+3.5
 					}
 					result.Sides = append(result.Sides, side)
@@ -710,231 +715,6 @@ func selectedPrintPageSet(pageCount int, o PrintOptions) (map[int]bool, error) {
 		return nil, fmt.Errorf("no pages selected for printing")
 	}
 	return needed, nil
-}
-
-// Layout 返回可供第三方预览和检查的独立布局副本
-// 返回: PrintLayout 独立布局副本
-func (p *PrintDocument) Layout() PrintLayout {
-	if p == nil {
-		return PrintLayout{CopiesLimit: -1}
-	}
-	p.stateMu.RLock()
-	defer p.stateMu.RUnlock()
-	result := p.layout
-	result.Sides = slices.Clone(result.Sides)
-	for i := range result.Sides {
-		result.Sides[i].Placements = slices.Clone(result.Sides[i].Placements)
-	}
-	return result
-}
-
-// Reconfigure 在相同文档快照上创建新的打印任务，不改变原任务的布局
-// 入参: ctx 准备上下文, options 新排版选项
-// 返回: *PrintDocument 独立打印任务, error 布局或读取错误
-func (p *PrintDocument) Reconfigure(ctx context.Context, options PrintOptions) (*PrintDocument, error) {
-	if p == nil {
-		return nil, fmt.Errorf("nil print document")
-	}
-	p.stateMu.RLock()
-	defer p.stateMu.RUnlock()
-	if p.closed || p.renderer == nil {
-		return nil, fmt.Errorf("print document is closed")
-	}
-	p.forkMu.Lock()
-	defer p.forkMu.Unlock()
-	return p.renderer.PreparePrint(ctx, options)
-}
-
-// Close 释放任务持有的派生缓存、并发渲染池和快照，不关闭调用方借入的输入
-// 返回: error 资源释放错误
-func (p *PrintDocument) Close() error {
-	if p == nil {
-		return nil
-	}
-	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
-	if p.closed {
-		return nil
-	}
-	p.closed = true
-	p.pages.clear()
-	p.poolMu.Lock()
-	pooled := p.pool
-	p.pool = nil
-	p.poolMu.Unlock()
-	var err error
-	for _, worker := range pooled {
-		if worker != nil {
-			if closeErr := worker.Close(); closeErr != nil && err == nil {
-				err = closeErr
-			}
-		}
-	}
-	if p.renderer == nil {
-		return err
-	}
-	if closeErr := p.renderer.Close(); closeErr != nil && err == nil {
-		err = closeErr
-	}
-	p.renderer = nil
-	return err
-}
-
-// acquireWorker 在读锁保护下从并发池借用或通过Renderer.Fork派生独立渲染器，调用方必须执行返回释放回调
-// 入参: ctx 输出Context
-// 返回: *Renderer 独立渲染器, func(bool) 归还与解锁回调, error 关闭或派生错误
-func (p *PrintDocument) acquireWorker(ctx context.Context) (*Renderer, func(bool), error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	p.stateMu.RLock()
-	if p.closed || p.renderer == nil {
-		p.stateMu.RUnlock()
-		return nil, nil, fmt.Errorf("print document is closed")
-	}
-	var worker *Renderer
-	p.poolMu.Lock()
-	if n := len(p.pool); n > 0 {
-		worker = p.pool[n-1]
-		p.pool[n-1] = nil
-		p.pool = p.pool[:n-1]
-	}
-	p.poolMu.Unlock()
-	if worker == nil {
-		p.forkMu.Lock()
-		var err error
-		worker, err = p.renderer.Fork(ctx)
-		p.forkMu.Unlock()
-		if err != nil {
-			p.stateMu.RUnlock()
-			return nil, nil, err
-		}
-	}
-	released := false
-	release := func(reusable bool) {
-		if released {
-			return
-		}
-		released = true
-		worker.pageContext = nil
-		if reusable && ctx.Err() == nil {
-			p.poolMu.Lock()
-			if len(p.pool) < p.maxPool {
-				p.pool = append(p.pool, worker)
-				worker = nil
-			}
-			p.poolMu.Unlock()
-		}
-		if worker != nil {
-			_ = worker.Close()
-		}
-		p.stateMu.RUnlock()
-	}
-	return worker, release, nil
-}
-
-// PreparePrint 固定当前阅读入口、版本及配置，底层输入由调用方保持存活
-// 入参: ctx 准备上下文, options 排版选项
-// 返回: *PrintDocument 打印任务, error 准备错误
-func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*PrintDocument, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if r == nil || r.reader == nil {
-		return nil, fmt.Errorf("missing print renderer")
-	}
-	if err := r.compatibility.Validate(); err != nil {
-		return nil, err
-	}
-	if err := r.compression.Validate(); err != nil {
-		return nil, err
-	}
-	o, err := normalizePrintOptions(options)
-	if err != nil {
-		return nil, err
-	}
-	view, err := r.Fork(ctx)
-	if err != nil {
-		return nil, err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = view.Close()
-		}
-	}()
-	doc, err := view.reader.docStructureContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	needed, err := selectedPrintPageSet(len(doc.Pages.Page), o)
-	if err != nil {
-		return nil, err
-	}
-	boxes := make([]Box, len(doc.Pages.Page))
-	for i, page := range doc.Pages.Page {
-		if !needed[i] {
-			boxes[i] = Box{W: 1, H: 1}
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		area, err := view.reader.readPageHeaderContext(ctx, page)
-		if err != nil {
-			return nil, err
-		}
-		boxes[i], err = view.PageBoxContext(ctx, &area)
-		if err != nil {
-			return nil, err
-		}
-	}
-	layout, err := planPrint(boxes, o)
-	if err != nil {
-		return nil, err
-	}
-	layout.CopiesLimit = doc.Permissions.Copies
-	view.printing = true
-	view.printContents = string(o.Contents)
-	view.renderAnnotations = true
-	cleanup = false
-	return &PrintDocument{renderer: view, maxPool: max(2, min(8, runtime.GOMAXPROCS(0))), layout: layout, options: o, pages: newRenderCache[int, []byte](view.runtime(), 32<<20)}, nil
-}
-
-// PreparePrint 从独立编辑快照创建打印任务，继承编辑器后端与字体配置，不修改源编辑器或撤销记录
-// 入参: ctx 准备上下文, options 排版选项, rendererOptions 字体及后端覆盖配置
-// 返回: *PrintDocument 打印任务, error 快照或准备错误
-func (e *Editor) PreparePrint(ctx context.Context, options PrintOptions, rendererOptions ...RendererOption) (*PrintDocument, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if e == nil {
-		return nil, fmt.Errorf("missing print editor")
-	}
-	snapshot, err := e.Snapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer snapshot.Close()
-	reader, err := snapshot.Reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	opts := make([]RendererOption, 0, 3+len(rendererOptions))
-	opts = append(opts, WithRenderBackends(e.backends))
-	if len(e.fontDirs) > 0 {
-		opts = append(opts, WithFontDirs(e.fontDirs...))
-	}
-	if len(e.fontFS) > 0 {
-		opts = append(opts, WithFontFS(e.fontFS...))
-	}
-	opts = append(opts, rendererOptions...)
-	renderer := NewRenderer(reader, opts...)
-	return renderer.PreparePrint(ctx, options)
 }
 
 // stripSVGOuterTag 剥离单页SVG的根标签外壳与制作软件元数据，保留内部图元与局部样式定义
@@ -1258,6 +1038,231 @@ func isSVGAttrSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
+// Layout 返回可供第三方预览和检查的独立布局副本
+// 返回: PrintLayout 独立布局副本
+func (p *PrintDocument) Layout() PrintLayout {
+	if p == nil {
+		return PrintLayout{CopiesLimit: -1}
+	}
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
+	result := p.layout
+	result.Sides = slices.Clone(result.Sides)
+	for i := range result.Sides {
+		result.Sides[i].Placements = slices.Clone(result.Sides[i].Placements)
+	}
+	return result
+}
+
+// Reconfigure 在相同文档快照上创建新的打印任务，不改变原任务的布局
+// 入参: ctx 准备上下文, options 新排版选项
+// 返回: *PrintDocument 独立打印任务, error 布局或读取错误
+func (p *PrintDocument) Reconfigure(ctx context.Context, options PrintOptions) (*PrintDocument, error) {
+	if p == nil {
+		return nil, fmt.Errorf("nil print document")
+	}
+	p.stateMu.RLock()
+	defer p.stateMu.RUnlock()
+	if p.closed || p.renderer == nil {
+		return nil, fmt.Errorf("print document is closed")
+	}
+	p.forkMu.Lock()
+	defer p.forkMu.Unlock()
+	return p.renderer.PreparePrint(ctx, options)
+}
+
+// Close 释放任务持有的派生缓存、并发渲染池和快照，不关闭调用方借入的输入
+// 返回: error 资源释放错误
+func (p *PrintDocument) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	p.pages.clear()
+	p.poolMu.Lock()
+	pooled := p.pool
+	p.pool = nil
+	p.poolMu.Unlock()
+	var err error
+	for _, worker := range pooled {
+		if worker != nil {
+			if closeErr := worker.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}
+	}
+	if p.renderer == nil {
+		return err
+	}
+	if closeErr := p.renderer.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
+	p.renderer = nil
+	return err
+}
+
+// acquireWorker 在读锁保护下从并发池借用或通过Renderer.Fork派生独立渲染器，调用方必须执行返回释放回调
+// 入参: ctx 输出Context
+// 返回: *Renderer 独立渲染器, func(bool) 归还与解锁回调, error 关闭或派生错误
+func (p *PrintDocument) acquireWorker(ctx context.Context) (*Renderer, func(bool), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	p.stateMu.RLock()
+	if p.closed || p.renderer == nil {
+		p.stateMu.RUnlock()
+		return nil, nil, fmt.Errorf("print document is closed")
+	}
+	var worker *Renderer
+	p.poolMu.Lock()
+	if n := len(p.pool); n > 0 {
+		worker = p.pool[n-1]
+		p.pool[n-1] = nil
+		p.pool = p.pool[:n-1]
+	}
+	p.poolMu.Unlock()
+	if worker == nil {
+		p.forkMu.Lock()
+		var err error
+		worker, err = p.renderer.Fork(ctx)
+		p.forkMu.Unlock()
+		if err != nil {
+			p.stateMu.RUnlock()
+			return nil, nil, err
+		}
+	}
+	released := false
+	release := func(reusable bool) {
+		if released {
+			return
+		}
+		released = true
+		worker.pageContext = nil
+		if reusable && ctx.Err() == nil {
+			p.poolMu.Lock()
+			if len(p.pool) < p.maxPool {
+				p.pool = append(p.pool, worker)
+				worker = nil
+			}
+			p.poolMu.Unlock()
+		}
+		if worker != nil {
+			_ = worker.Close()
+		}
+		p.stateMu.RUnlock()
+	}
+	return worker, release, nil
+}
+
+// PreparePrint 固定当前阅读入口、版本及配置，底层输入由调用方保持存活
+// 入参: ctx 准备上下文, options 排版选项
+// 返回: *PrintDocument 打印任务, error 准备错误
+func (r *Renderer) PreparePrint(ctx context.Context, options PrintOptions) (*PrintDocument, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("missing print renderer")
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return nil, err
+	}
+	if err := r.compression.Validate(); err != nil {
+		return nil, err
+	}
+	o, err := normalizePrintOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	view, err := r.Fork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = view.Close()
+		}
+	}()
+	doc, err := view.reader.docStructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	needed, err := selectedPrintPageSet(len(doc.Pages.Page), o)
+	if err != nil {
+		return nil, err
+	}
+	boxes := make([]Box, len(doc.Pages.Page))
+	for i, page := range doc.Pages.Page {
+		if !needed[i] {
+			boxes[i] = Box{W: 1, H: 1}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		area, err := view.reader.readPageHeaderContext(ctx, page)
+		if err != nil {
+			return nil, err
+		}
+		boxes[i], err = view.PageBoxContext(ctx, &area)
+		if err != nil {
+			return nil, err
+		}
+	}
+	layout, err := planPrint(boxes, o)
+	if err != nil {
+		return nil, err
+	}
+	layout.CopiesLimit = doc.Permissions.Copies
+	view.printing = true
+	view.printContents = string(o.Contents)
+	view.renderAnnotations = true
+	cleanup = false
+	return &PrintDocument{renderer: view, maxPool: max(2, min(8, runtime.GOMAXPROCS(0))), layout: layout, options: o, pages: newRenderCache[int, []byte](view.runtime(), 32<<20)}, nil
+}
+
+// PreparePrint 从独立编辑快照创建打印任务，继承编辑器后端与字体配置，不修改源编辑器或撤销记录
+// 入参: ctx 准备上下文, options 排版选项, rendererOptions 字体及后端覆盖配置
+// 返回: *PrintDocument 打印任务, error 快照或准备错误
+func (e *Editor) PreparePrint(ctx context.Context, options PrintOptions, rendererOptions ...RendererOption) (*PrintDocument, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e == nil {
+		return nil, fmt.Errorf("missing print editor")
+	}
+	snapshot, err := e.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	reader, err := snapshot.Reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	opts := make([]RendererOption, 0, 3+len(rendererOptions))
+	opts = append(opts, WithRenderBackends(e.backends))
+	if len(e.fontDirs) > 0 {
+		opts = append(opts, WithFontDirs(e.fontDirs...))
+	}
+	if len(e.fontFS) > 0 {
+		opts = append(opts, WithFontFS(e.fontFS...))
+	}
+	opts = append(opts, rendererOptions...)
+	renderer := NewRenderer(reader, opts...)
+	return renderer.PreparePrint(ctx, options)
+}
+
 // WriteSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源，支持多Goroutine并发调用
 // 入参: ctx 输出Context, side 零基纸面索引, writer 输出流
 // 返回: error 读取、后端、写入或取消错误；失败时调用方丢弃部分输出
@@ -1416,14 +1421,19 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
 	if len(indices) == 0 {
-		if err := codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets, info); err != nil {
+		if err := codecpdf.WritePrintPDFWithLimit(ctx, writer, nil, 0, sheets, info, worker.runtime().pdfMaxStreamBytes()); err != nil {
 			return err
 		}
 		ok = true
 		return nil
 	}
-	source := editorSnapshotBuffer{encryptSpill: worker.reader != nil && worker.reader.encryption != nil}
+	source := editorSnapshotBuffer{spillLimit: worker.runtime().snapshotSpillLimit(), encryptSpill: worker.reader != nil && worker.reader.encryption != nil}
 	defer func() { _ = source.Close() }()
+	prevDPI := worker.dpi
+	if p.options.DPI > 0 {
+		worker.dpi = p.options.DPI
+	}
+	defer func() { worker.dpi = prevDPI }()
 	if err := worker.RenderToMultiPagePDFContext(ctx, &source, indices...); err != nil {
 		return err
 	}
@@ -1432,7 +1442,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
 		}
 	}
-	if err := codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets, info); err != nil {
+	if err := codecpdf.WritePrintPDFWithLimit(ctx, writer, &source, source.size, sheets, info, worker.runtime().pdfMaxStreamBytes()); err != nil {
 		return err
 	}
 	ok = true
@@ -1520,14 +1530,16 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 	}
 	slices.Sort(indices)
 	indices = slices.Compact(indices)
+	xpsReaderOpts := xpsgo.DefaultReaderOptions()
+	worker.runtime().applyXPSLimits(&xpsReaderOpts.Limits)
 	if len(indices) == 0 {
-		if err := codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, nil, 0, sheets); err != nil {
+		if err := codecxps.WritePrintXPSWithOptions(ctx, writer, xpsFormat, swOpts, ticket, nil, 0, sheets, &xpsReaderOpts); err != nil {
 			return err
 		}
 		ok = true
 		return nil
 	}
-	source := editorSnapshotBuffer{encryptSpill: worker.reader != nil && worker.reader.encryption != nil}
+	source := editorSnapshotBuffer{spillLimit: worker.runtime().snapshotSpillLimit(), encryptSpill: worker.reader != nil && worker.reader.encryption != nil}
 	defer func() { _ = source.Close() }()
 	prevDPI := worker.dpi
 	if p.options.DPI > 0 {
@@ -1547,7 +1559,7 @@ func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, write
 			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
 		}
 	}
-	if err := codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, &source, source.size, sheets); err != nil {
+	if err := codecxps.WritePrintXPSWithOptions(ctx, writer, xpsFormat, swOpts, ticket, &source, source.size, sheets, &xpsReaderOpts); err != nil {
 		return err
 	}
 	ok = true

@@ -118,6 +118,22 @@ func newEncodedImageContext(ctx context.Context, data []byte) (*EncodedImage, er
 	return img, nil
 }
 
+// PixelDataTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不写入长期像素缓存
+// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
+// 返回: image.Image 解码像素, error 解码或取消错误
+func PixelDataTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if encoded, ok := img.(*EncodedImage); ok {
+		return encoded.decodeTransient(ctx)
+	}
+	return PixelDataContext(ctx, img)
+}
+
 // Bytes 返回只读原始编码，调用方不得修改
 // 返回: []byte 原始编码
 func (img *EncodedImage) Bytes() []byte { return img.data }
@@ -235,22 +251,6 @@ func (img *EncodedImage) decodeContext(ctx context.Context, pending chan struct{
 	}
 	img.result.Store(&encodedImageResult{image: pixels, err: err})
 	return pixels, err
-}
-
-// PixelDataTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不写入长期像素缓存
-// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
-// 返回: image.Image 解码像素, error 解码或取消错误
-func PixelDataTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if encoded, ok := img.(*EncodedImage); ok {
-		return encoded.decodeTransient(ctx)
-	}
-	return PixelDataContext(ctx, img)
 }
 
 // decodeTransient 返回已缓存结果或执行单次临时解码，不将未压缩像素写入长期缓存

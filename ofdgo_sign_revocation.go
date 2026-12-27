@@ -602,118 +602,6 @@ func ocspIssuerHashes(method string, rawSubject, keyBytes []byte) ([]byte, []byt
 	return signatureHashBytes(h, rawSubject), signatureHashBytes(h, keyBytes), nil
 }
 
-// applySignatureRevocation 检查签署者及制章者的离线吊销证据
-// 入参: ctx 取消上下文, o 验签选项, signerCerts 签署证书列表, sealCert 制章证书, extra 辅助证书, trustedTime 可信签署时间戳时间, trustedSealTime 可信制章时间戳时间
-func (report *SignatureVerifyReport) applySignatureRevocation(ctx context.Context, o *signatureVerifyOptions, signerCerts [][]byte, sealCert []byte, extra [][]byte, trustedTime, trustedSealTime *time.Time) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var options SignatureRevocationOptions
-	if o.Revocation != nil {
-		options = *o.Revocation
-	}
-	if o.Policy != nil {
-		options.Required = options.Required || o.Policy.RequireRevocation
-	}
-	if o.Revocation == nil && !options.Required {
-		return
-	}
-	evidenceAt := time.Now()
-	if o.VerifyTime != nil {
-		evidenceAt = *o.VerifyTime
-	}
-	if options.VerifyTime != nil {
-		evidenceAt = *options.VerifyTime
-	}
-	signAt := evidenceAt
-	if options.VerifyTime == nil && o.VerifyTime == nil && trustedTime != nil {
-		signAt = *trustedTime
-	}
-	sealAt := evidenceAt
-	if options.VerifyTime == nil && o.VerifyTime == nil {
-		if trustedSealTime != nil {
-			sealAt = *trustedSealTime
-		} else if trustedTime != nil {
-			sealAt = *trustedTime
-		}
-	}
-	type revocationTarget struct {
-		raw      []byte
-		statusAt time.Time
-	}
-	signerCerts = compactSignatureCerts(signerCerts)
-	targets := make([]revocationTarget, 0, len(signerCerts)+1)
-	sealDuplicate := false
-	for _, raw := range signerCerts {
-		targets = append(targets, revocationTarget{raw: raw, statusAt: signAt})
-		if len(sealCert) != 0 && bytes.Equal(raw, sealCert) && signAt.Equal(sealAt) {
-			sealDuplicate = true
-		}
-	}
-	if len(sealCert) != 0 && !sealDuplicate {
-		targets = append(targets, revocationTarget{raw: sealCert, statusAt: sealAt})
-	}
-	pool := appendSignatureCerts(nil, options.Certificates...)
-	pool = append(pool, extra...)
-	pool = append(pool, o.SignCerts...)
-	pool = append(pool, o.TrustCerts...)
-	pool = compactSignatureCerts(pool)
-	for _, target := range targets {
-		if err := ctx.Err(); err != nil {
-			report.Revocations = append(report.Revocations, SignatureRevocationReport{Certificate: signatureCertInfo(target.raw), Status: "unknown", Error: err.Error()})
-			break
-		}
-		result := SignatureRevocationReport{Certificate: signatureCertInfo(target.raw), Status: "unknown", Error: "revocation issuer not found"}
-		cert, err := parseSignatureCertificate(target.raw)
-		if err == nil {
-			var primary, secondary, fallback [][]byte
-			for _, issuerRaw := range pool {
-				issuer, err := parseSignatureCertificate(issuerRaw)
-				if err != nil || !bytes.Equal(cert.RawIssuer, issuer.RawSubject) {
-					continue
-				}
-				ok, err := verifyCertificateSignature(cert, issuerRaw)
-				if err != nil || !ok {
-					continue
-				}
-				if timeInRange(target.statusAt, issuer.NotBefore, issuer.NotAfter) {
-					primary = append(primary, issuerRaw)
-				} else if evidenceAt.After(target.statusAt) && timeInRange(evidenceAt, issuer.NotBefore, issuer.NotAfter) {
-					secondary = append(secondary, issuerRaw)
-				} else {
-					fallback = append(fallback, issuerRaw)
-				}
-			}
-			candidates := append(primary, secondary...)
-			candidates = append(candidates, fallback...)
-			for _, issuerRaw := range candidates {
-				if err := ctx.Err(); err != nil {
-					result = SignatureRevocationReport{Certificate: signatureCertInfo(target.raw), Status: "unknown", Error: err.Error()}
-					break
-				}
-				candidate := verifySignatureRevocationAt(ctx, target.raw, issuerRaw, options, target.statusAt, evidenceAt)
-				if candidate.Checked && (candidate.OK || candidate.Status == "revoked") {
-					result = candidate
-					break
-				}
-				if !result.Checked && (candidate.Checked || result.Error == "revocation issuer not found" || candidate.Error != "invalid revocation issuer validity" && candidate.Error != "usable revocation evidence not found") {
-					result = candidate
-				}
-			}
-		}
-		report.Revocations = append(report.Revocations, result)
-	}
-	if len(report.Revocations) != 0 {
-		report.RevocationChecked, report.RevocationOK = true, true
-		for _, result := range report.Revocations {
-			report.RevocationOK = report.RevocationOK && result.Checked && result.OK
-		}
-	}
-	if options.Required && !report.RevocationChecked {
-		report.appendSignaturePolicyError("required revocation evidence missing")
-	}
-}
-
 // verifySignatureCRLs 验证完整CRL及增量合并后的目标状态
 // 入参: raws CRL字节, cert 证书, issuer 颁发者, at 验证时间, maxAge 最大年龄
 // 返回: SignatureRevocationReport 吊销结果
@@ -945,4 +833,116 @@ func signatureCRLStatusEqual(a, b *smx509.RevocationListEntry) bool {
 		return aGood == bGood
 	}
 	return a.ReasonCode == b.ReasonCode && a.RevocationTime.Equal(b.RevocationTime)
+}
+
+// applySignatureRevocation 检查签署者及制章者的离线吊销证据
+// 入参: ctx 取消上下文, o 验签选项, signerCerts 签署证书列表, sealCert 制章证书, extra 辅助证书, trustedTime 可信签署时间戳时间, trustedSealTime 可信制章时间戳时间
+func (report *SignatureVerifyReport) applySignatureRevocation(ctx context.Context, o *signatureVerifyOptions, signerCerts [][]byte, sealCert []byte, extra [][]byte, trustedTime, trustedSealTime *time.Time) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var options SignatureRevocationOptions
+	if o.Revocation != nil {
+		options = *o.Revocation
+	}
+	if o.Policy != nil {
+		options.Required = options.Required || o.Policy.RequireRevocation
+	}
+	if o.Revocation == nil && !options.Required {
+		return
+	}
+	evidenceAt := time.Now()
+	if o.VerifyTime != nil {
+		evidenceAt = *o.VerifyTime
+	}
+	if options.VerifyTime != nil {
+		evidenceAt = *options.VerifyTime
+	}
+	signAt := evidenceAt
+	if options.VerifyTime == nil && o.VerifyTime == nil && trustedTime != nil {
+		signAt = *trustedTime
+	}
+	sealAt := evidenceAt
+	if options.VerifyTime == nil && o.VerifyTime == nil {
+		if trustedSealTime != nil {
+			sealAt = *trustedSealTime
+		} else if trustedTime != nil {
+			sealAt = *trustedTime
+		}
+	}
+	type revocationTarget struct {
+		raw      []byte
+		statusAt time.Time
+	}
+	signerCerts = compactSignatureCerts(signerCerts)
+	targets := make([]revocationTarget, 0, len(signerCerts)+1)
+	sealDuplicate := false
+	for _, raw := range signerCerts {
+		targets = append(targets, revocationTarget{raw: raw, statusAt: signAt})
+		if len(sealCert) != 0 && bytes.Equal(raw, sealCert) && signAt.Equal(sealAt) {
+			sealDuplicate = true
+		}
+	}
+	if len(sealCert) != 0 && !sealDuplicate {
+		targets = append(targets, revocationTarget{raw: sealCert, statusAt: sealAt})
+	}
+	pool := appendSignatureCerts(nil, options.Certificates...)
+	pool = append(pool, extra...)
+	pool = append(pool, o.SignCerts...)
+	pool = append(pool, o.TrustCerts...)
+	pool = compactSignatureCerts(pool)
+	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			report.Revocations = append(report.Revocations, SignatureRevocationReport{Certificate: signatureCertInfo(target.raw), Status: "unknown", Error: err.Error()})
+			break
+		}
+		result := SignatureRevocationReport{Certificate: signatureCertInfo(target.raw), Status: "unknown", Error: "revocation issuer not found"}
+		cert, err := parseSignatureCertificate(target.raw)
+		if err == nil {
+			var primary, secondary, fallback [][]byte
+			for _, issuerRaw := range pool {
+				issuer, err := parseSignatureCertificate(issuerRaw)
+				if err != nil || !bytes.Equal(cert.RawIssuer, issuer.RawSubject) {
+					continue
+				}
+				ok, err := verifyCertificateSignature(cert, issuerRaw)
+				if err != nil || !ok {
+					continue
+				}
+				if timeInRange(target.statusAt, issuer.NotBefore, issuer.NotAfter) {
+					primary = append(primary, issuerRaw)
+				} else if evidenceAt.After(target.statusAt) && timeInRange(evidenceAt, issuer.NotBefore, issuer.NotAfter) {
+					secondary = append(secondary, issuerRaw)
+				} else {
+					fallback = append(fallback, issuerRaw)
+				}
+			}
+			candidates := append(primary, secondary...)
+			candidates = append(candidates, fallback...)
+			for _, issuerRaw := range candidates {
+				if err := ctx.Err(); err != nil {
+					result = SignatureRevocationReport{Certificate: signatureCertInfo(target.raw), Status: "unknown", Error: err.Error()}
+					break
+				}
+				candidate := verifySignatureRevocationAt(ctx, target.raw, issuerRaw, options, target.statusAt, evidenceAt)
+				if candidate.Checked && (candidate.OK || candidate.Status == "revoked") {
+					result = candidate
+					break
+				}
+				if !result.Checked && (candidate.Checked || result.Error == "revocation issuer not found" || candidate.Error != "invalid revocation issuer validity" && candidate.Error != "usable revocation evidence not found") {
+					result = candidate
+				}
+			}
+		}
+		report.Revocations = append(report.Revocations, result)
+	}
+	if len(report.Revocations) != 0 {
+		report.RevocationChecked, report.RevocationOK = true, true
+		for _, result := range report.Revocations {
+			report.RevocationOK = report.RevocationOK && result.Checked && result.OK
+		}
+	}
+	if options.Required && !report.RevocationChecked {
+		report.appendSignaturePolicyError("required revocation evidence missing")
+	}
 }

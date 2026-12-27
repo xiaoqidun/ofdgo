@@ -800,9 +800,11 @@ func (r *Reader) DocumentVersionContext(ctx context.Context, id string) (*Reader
 	next := r.deriveView(nil, r.documentIndex, &id)
 	next.pdfDestinations = r.pdfDestinations.clone()
 	if err := next.initRootContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	if _, err := next.docContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	next.bindEncryptionHold()
@@ -911,9 +913,11 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 		next.setEncryptedSource(src.filter(keep))
 	}
 	if err := next.initRootContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	if _, err := next.docStructureContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	next.bindEncryptionHold()

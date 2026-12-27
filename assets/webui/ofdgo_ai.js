@@ -1076,7 +1076,8 @@ function summarizeInvoice(inv, invoiceIndex, detail, opts = {}) {
 function formatPageScope(raw, total) {
 	const s = String(raw || "").trim();
 	if (!s) return `共${total || 1}页`;
-	return s.startsWith("第") ? s : `第${s}页`;
+	const body = s.replace(/^第/, "").replace(/页$/, "");
+	return body ? `第${body}页` : `共${total || 1}页`;
 }
 
 function bytesToBase64(bytes) {
@@ -4108,7 +4109,7 @@ const AI_TOOLS = [
 					const pageTextRaw = await ctx.callWASM("ofdgoPageText", pageIdx).catch(() => null);
 					const { rows: rowCount, cols: colCount, matrix, merges } = extractReadOnlyTableMatrix(target, pageTextRaw);
 					return {
-						detail: `${rowCount}×${colCount}`,
+						detail: `${rowCount}行${colCount}列`,
 						result: {
 							page: pageIdx + 1,
 							id,
@@ -4127,7 +4128,7 @@ const AI_TOOLS = [
 				}
 				const { rows: rowCount, cols: colCount, matrix, merges } = buildTableMatrix(tbl);
 				return {
-					detail: `${rowCount}×${colCount}`,
+					detail: `${rowCount}行${colCount}列`,
 					result: { page: pageIdx + 1, id, ...(target.template || String(id).startsWith("template:") ? { inTemplate: true } : {}), rows: rowCount, cols: colCount, colWidths: (tbl.colWidths || []).map(w => roundMM(w)), cells: matrix, merges },
 				};
 			}
@@ -5847,6 +5848,8 @@ const AI_TOOLS = [
 				range: { type: "string", description: "XLSX单元格区域如A1:F20或单格B2（可选）" },
 				includeCells: { type: "boolean", description: "XLSX未指定工作表/区域时是否返回首表单元格（可选）" },
 				maxCells: { type: "integer", description: "XLSX最多返回单元格数量，默认200，上限1000（可选）" },
+				revisionOffset: { type: "integer", description: "DOCX修订列表起始偏移，从0开始（可选）" },
+				revisionLimit: { type: "integer", description: "DOCX修订列表最多返回条数，0或省略返回全部（可选）" },
 				slide: { type: "integer", description: "PPTX指定幻灯片页码，从1开始，省略返回全部页（可选）" },
 			},
 		},
@@ -5870,6 +5873,16 @@ const AI_TOOLS = [
 				const cap = Number(args.maxCells);
 				if (!Number.isInteger(cap) || cap < 1 || cap > 1000) throw new Error(`无效的单元格上限：${args.maxCells}`);
 				req.maxCells = cap;
+			}
+			if (args.revisionOffset !== undefined && args.revisionOffset !== null) {
+				const off = Number(args.revisionOffset);
+				if (!Number.isInteger(off) || off < 0) throw new Error(`无效的修订偏移：${args.revisionOffset}`);
+				req.revisionOffset = off;
+			}
+			if (args.revisionLimit !== undefined && args.revisionLimit !== null) {
+				const lim = Number(args.revisionLimit);
+				if (!Number.isInteger(lim) || lim < 0) throw new Error(`无效的修订条数上限：${args.revisionLimit}`);
+				req.revisionLimit = lim;
 			}
 			if (args.slide !== undefined && args.slide !== null) {
 				const sl = Number(args.slide);
@@ -8744,7 +8757,7 @@ class AssistantController {
 						sentImageInStep = false;
 						sentArrayToolOutput = false;
 						geminiInput = stripSessionImages(session, geminiInput, AI_PROMPTS.payloadStrippedImage);
-						this.appendStepNote(stepsWrap, "done", "优化载荷 · 已省略本步大图", ts);
+						this.appendStepNote(stepsWrap, "done", "优化载荷 · 省略大图", ts);
 						step--;
 						continue;
 					}
@@ -8895,7 +8908,7 @@ class AssistantController {
 										if (ownerTab?.closed) {
 											tabClosed = true;
 											chip.className = "ai-step failed";
-											chip.textContent = `${label} · 文档标签已关闭`;
+											chip.textContent = `${label} · 标签关闭`;
 											runResults[i] = { tc, outputObj: { error: "文档标签已关闭" }, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
 											continue;
 										}
@@ -8957,7 +8970,7 @@ class AssistantController {
 						}
 						const label = formatToolLabel(tc.name, tc.args);
 						if (tc.parseError) {
-							this.appendStepNote(stepsWrap, "failed", `${label} · 参数被截断，将自动分批续写`, ts);
+							this.appendStepNote(stepsWrap, "failed", `${label} · 参数截断，自动续写`, ts);
 							rawToolOutputs.push({ tc, outputObj: { error: AI_PROMPTS.truncatedToolArgsError }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
@@ -9037,7 +9050,7 @@ class AssistantController {
 				let haltNote = "";
 				if (abortController.signal.aborted) haltNote = "任务中止 · 已停止";
 				else if (tabClosed) haltNote = "任务中止 · 标签关闭";
-				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续相同错误已熔断";
+				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续错误熔断";
 				if (haltNote) {
 					this.appendStepNote(stepsWrap, "skipped", haltNote, ts);
 					if (protocol === "anthropic") {

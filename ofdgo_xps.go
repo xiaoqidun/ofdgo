@@ -241,6 +241,7 @@ func newXPSImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	}
 	inputReader := &xpsImportInput{ctx: ctx, input: input}
 	readerOpts := xpsgo.DefaultReaderOptions()
+	options.Runtime.applyXPSLimits(&readerOpts.Limits)
 	var openWarnMu sync.Mutex
 	var openWarnings []Diagnostic
 	var warnTarget *xpsImporter

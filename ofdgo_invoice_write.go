@@ -384,9 +384,6 @@ func ValidateInvoice(ctx context.Context, value Invoice) ([]InvoiceIssue, error)
 	if err := invoiceWriteLimits(ctx, value, InvoiceEncodingOptions{}); err != nil {
 		return nil, err
 	}
-	if len(value.Items) > 100000 || len(value.Facts) > 100000 {
-		return nil, fmt.Errorf("invoice exceeds structural limit")
-	}
 	var issues []InvoiceIssue
 	add := func(code, field, message string) {
 		issues = append(issues, InvoiceIssue{Code: code, Field: field, Message: message})
@@ -1035,15 +1032,12 @@ func invoiceWriteEscape(value string) string {
 	return b.String()
 }
 
-// invoiceWriteLimits 在构造字段列表和XML前限制节点数及转义后的保守空间上界
-// 入参: ctx 上下文，value 发票，options 显式定义和XML片段
-// 返回: 取消或限额错误
+// invoiceWriteLimits 在构造字段列表和XML前校验取消状态及转义后的整数溢出防护
+// 入参: ctx 取消上下文, value 发票, options 显式定义和XML片段
+// 返回: error 取消或溢出错误
 func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncodingOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if len(value.Items) > 100000 || len(value.Facts) > 100000 || len(options.Units) > 256 || len(options.SchemaRef) > 4096 || len(options.Context.Scheme) > 4096 || len(options.Context.Identifier) > 64<<10 {
-		return fmt.Errorf("invoice exceeds structural limit")
 	}
 	total := 0
 	charge := func(values ...string) error {
@@ -1073,15 +1067,9 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 		}
 	}
 	facts := func(fields []InvoiceFact) error {
-		if len(fields) > 100000 {
-			return fmt.Errorf("invoice exceeds structural limit")
-		}
 		for _, f := range fields {
 			if err := charge(f.Name, f.Namespace, f.Value, f.Context, f.Unit, f.Decimals, f.Precision); err != nil {
 				return err
-			}
-			if len(f.Dimensions) > 128 {
-				return fmt.Errorf("invoice exceeds structural limit")
 			}
 			for _, d := range f.Dimensions {
 				if err := charge(d.Name, d.Namespace, d.Value); err != nil {
@@ -1108,9 +1096,6 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 		return err
 	}
 	for _, unit := range options.Units {
-		if len(unit.Namespace) > 4096 {
-			return fmt.Errorf("invoice unit namespace exceeds limit")
-		}
 		if err := charge(unit.ID, unit.Namespace, unit.Name); err != nil {
 			return err
 		}

@@ -189,24 +189,110 @@ func rewriteStructureReferences(ctx context.Context, data []byte, tag CustomTag,
 	return editorPatchXML(data, patches), nil
 }
 
+// editorStructureIndex 读取或准备当前文档的标引索引，保留内联入口和未知扩展
+// 入参: base 编辑包快照, parts 本次输出条目，可为nil
+// 返回: string 索引文件路径, []byte 原文, *editorXML 容器, []*editorXML 标引入口, error 读取错误
+func editorStructureIndex(base *editorSource, parts map[string][]byte) (string, []byte, *editorXML, []*editorXML, error) {
+	return editorStructureIndexContext(context.Background(), base, parts)
+}
+
+// editorStructureIndexContext 读取或准备标引索引，文件读取及解析期间响应取消
+// 入参: ctx 取消上下文, base 编辑包快照, parts 本次输出条目，可为nil
+// 返回: string 索引路径, []byte 原文, *editorXML 容器, []*editorXML 入口, error 读取或取消错误
+func editorStructureIndexContext(ctx context.Context, base *editorSource, parts map[string][]byte) (string, []byte, *editorXML, []*editorXML, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, nil, nil, err
+	}
+	name := base.reader.documentRoot
+	if base.document.CustomTags.Path != "" {
+		name = base.reader.ResPath(base.document.CustomTags.Path)
+	}
+	data, ok := parts[name]
+	if !ok {
+		var err error
+		data, err = base.reader.readFileViewContext(ctx, name)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+	}
+	root, err := parseEditorXMLContext(ctx, data)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	if base.document.CustomTags.Path == "" {
+		container := root.child("CustomTags")
+		if container == nil || len(container.children) == 0 {
+			name = packageAvailableName(base.reader, nil, path.Join(base.reader.rootDir, "CustomTags.xml"))
+			data, err = (&editorXML{name: xml.Name{Space: root.name.Space}}).containerXML("CustomTags", nil, nil)
+			if err == nil {
+				data = append([]byte(xml.Header), data...)
+				root, err = parseEditorXMLContext(ctx, data)
+			}
+			if err != nil {
+				return "", nil, nil, nil, err
+			}
+		} else {
+			root = container
+		}
+	}
+	var entries []*editorXML
+	for _, child := range root.children {
+		if child.matchesOFD("CustomTag") {
+			entries = append(entries, child)
+		}
+	}
+	return name, data, root, entries, nil
+}
+
+// editorStructureNode 按完整XML子节点索引定位，与Reader.Structure的路径一致
+// 入参: root 根节点, path 从0开始的路径
+// 返回: *editorXML 节点, error 路径错误
+func editorStructureNode(root *editorXML, path []int) (*editorXML, error) {
+	for _, index := range path {
+		if index < 0 || index >= len(root.children) {
+			return nil, fmt.Errorf("custom tag node not found")
+		}
+		root = root.children[index]
+	}
+	return root, nil
+}
+
+// editorCustomTagEntryXML 编码标引入口节点，parent为空时复用标准ofd前缀作用域
+// 入参: parent 目标标引索引容器，可为nil, tag 标引入口
+// 返回: []byte CustomTag节点XML, error 编码错误
+func editorCustomTagEntryXML(parent *editorXML, tag CustomTag) ([]byte, error) {
+	if parent == nil {
+		parent = &editorXML{name: xml.Name{Space: ofdNamespace2016}, attrs: []xml.Attr{{Name: xml.Name{Space: "xmlns", Local: "ofd"}, Value: ofdNamespace2016}}}
+	}
+	var attrs ofdAttrs
+	attrs.add("TypeID", tag.TypeID)
+	attrs.add("NameSpace", tag.NameSpace)
+	var content []byte
+	if tag.SchemaLoc != "" {
+		content = append(content, parent.textXML("SchemaLoc", tag.SchemaLoc)...)
+	}
+	content = append(content, parent.textXML("FileLoc", tag.FileLoc)...)
+	return parent.containerXML("CustomTag", attrs, content)
+}
+
 // pruneStructureReferences 迁移公文图元编号并清理已删除的引用，保留未知标引和原有悬空引用
 // 改动进入输出快照，由既有文档及版本隔离流程维护共享文件
 // 入参: ctx 取消上下文, parts 输出覆盖条目, generated 本次编码结果及扫描记录
-// 返回: error 读取、解析或取消错误
-func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string][]byte, generated map[string]editorGeneratedReferences) error {
+// 返回: map[string]bool 已清空且待淘汰的标引文件路径, error 读取、解析或取消错误
+func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string][]byte, generated map[string]editorGeneratedReferences) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if e.source.document.CustomTags.Path == "" && len(e.source.document.CustomTags.CustomTag) == 0 {
-		return nil
+		return nil, nil
 	}
 	tags, err := e.source.reader.CustomTagsContext(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	knownTags, err := e.source.reader.structureReferenceTags(ctx, tags)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for i, tag := range tags {
 		if tag.TypeID == textTagType && tag.NameSpace == textNamespace {
@@ -214,7 +300,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		}
 	}
 	if !slices.Contains(knownTags, true) {
-		return nil
+		return nil, nil
 	}
 	templates := e.source.reader.currentTemplates()
 	pages := make(map[string]bool, len(e.pages)+len(templates))
@@ -227,6 +313,11 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		}
 	}
 	removedPages := make(map[string]bool)
+	for id := range e.source.retiredTemplates {
+		if !pages[id] {
+			removedPages[id] = true
+		}
+	}
 	removedObjects := make(map[string]map[string]bool)
 	pageRemaps := make(map[string]map[string][]string)
 	remainingObjects := make(map[string]map[string]bool)
@@ -275,11 +366,11 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			snapshot = reader.deriveView(files, reader.documentIndex, reader.selectedVersion)
 			snapshot.encryption = e.encryption
 			if err := snapshot.initRootContext(ctx); err != nil {
-				return err
+				return nil, err
 			}
 			doc, err := snapshot.docStructureContext(ctx)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			snapshotPages = make(map[string]Page, len(doc.Pages.Page)+len(doc.CommonData.TemplatePage))
 			for _, page := range doc.Pages.Page {
@@ -298,7 +389,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			var err error
 			original, err = structurePageObjectIDs(ctx, e.source.reader, source.ref)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		maps.Copy(original, known)
@@ -310,22 +401,22 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			var err error
 			remaining, err = structurePageObjectIDs(ctx, snapshot, page)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		} else if snapshot.doc.Annotations != "" {
 			if _, err := snapshot.docContext(ctx); err != nil {
-				return err
+				return nil, err
 			}
 			annots, err := snapshot.pageAnnotationsContext(ctx, page.ID)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			visitor := &structureObjectVisitor{objects: maps.Clone(remaining)}
 			renderer := NewRenderer(snapshot)
 			renderer.pageContext = ctx
 			for _, annotation := range annots {
 				if err := renderer.walkAnnotation(annotation, visitor); err != nil {
-					return err
+					return nil, err
 				}
 			}
 			remaining = visitor.objects
@@ -333,13 +424,13 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		remainingObjects[key] = remaining
 		links, err := structureRemapLinks(ctx, e.structureRemaps[key])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		related := make(map[string][]string)
 		for from, targets := range links {
 			for _, to := range targets {
 				if err := ctx.Err(); err != nil {
-					return err
+					return nil, err
 				}
 				related[from] = append(related[from], to)
 				related[to] = append(related[to], from)
@@ -353,7 +444,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		pending := slices.Collect(maps.Keys(original))
 		for len(pending) != 0 {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			id := pending[len(pending)-1]
 			pending = pending[:len(pending)-1]
@@ -366,7 +457,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		}
 		for id := range original {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			if len(links[id]) != 0 {
 				if pageRemaps[key] == nil {
@@ -383,7 +474,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		}
 	}
 	if len(removedPages) == 0 && len(removedObjects) == 0 && len(pageRemaps) == 0 {
-		return nil
+		return nil, nil
 	}
 	protected := make(map[string]bool)
 	for index, tag := range tags {
@@ -396,7 +487,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 	redirects := make(map[int]string)
 	removedEntries := make(map[int]bool)
 	keptFiles := make(map[string]bool)
-	emptyBarcodeFiles := make(map[string]bool)
+	emptyTagFiles := make(map[string]bool)
 	for index, tag := range tags {
 		if !knownTags[index] {
 			continue
@@ -408,7 +499,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			if !ok {
 				data, err = e.source.reader.readFileViewContext(ctx, name)
 				if err != nil {
-					return err
+					return nil, err
 				}
 			}
 			originals[name] = data
@@ -426,7 +517,7 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 				}
 				links, err := structureRemapLinks(ctx, pending)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				remaps[page] = links
 			}
@@ -463,19 +554,20 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			return page, kept, nil
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
+		isPayloadTag := isBarcode || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
 		if !bytes.Equal(data, updated) {
 			if isBarcode {
 				e.pruneComposites = true
-				if keptRefs == 0 {
-					removedEntries[index] = true
-					if !protected[name] {
-						emptyBarcodeFiles[name] = true
-					}
-					continue
+			}
+			if isPayloadTag && keptRefs == 0 {
+				removedEntries[index] = true
+				if !protected[name] {
+					emptyTagFiles[name] = true
 				}
+				continue
 			}
 			if protected[name] {
 				target := isolated[name]
@@ -492,15 +584,22 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 			keptFiles[name] = true
 		}
 	}
-	for name := range emptyBarcodeFiles {
+	var retiredTags map[string]bool
+	for name := range emptyTagFiles {
 		if !keptFiles[name] {
 			delete(parts, name)
+			if retiredTags == nil {
+				retiredTags = make(map[string]bool, len(emptyTagFiles))
+			}
+			retiredTags[name] = true
 		}
 	}
 	if len(redirects) != 0 || len(removedEntries) != 0 {
-		return e.patchStructureEntries(parts, redirects, removedEntries)
+		if err := e.patchStructureEntries(parts, redirects, removedEntries); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return retiredTags, nil
 }
 
 // patchStructureEntries 一次改写或移除输出快照中的标引入口，保留同次页面及索引改动
@@ -690,92 +789,6 @@ func (m *editorPageImport) structures() ([]byte, error) {
 		entries = append(entries, entry...)
 	}
 	return entries, nil
-}
-
-// editorStructureIndex 读取或准备当前文档的标引索引，保留内联入口和未知扩展
-// 入参: base 编辑包快照, parts 本次输出条目，可为nil
-// 返回: string 索引文件路径, []byte 原文, *editorXML 容器, []*editorXML 标引入口, error 读取错误
-func editorStructureIndex(base *editorSource, parts map[string][]byte) (string, []byte, *editorXML, []*editorXML, error) {
-	return editorStructureIndexContext(context.Background(), base, parts)
-}
-
-// editorStructureIndexContext 读取或准备标引索引，文件读取及解析期间响应取消
-// 入参: ctx 取消上下文, base 编辑包快照, parts 本次输出条目，可为nil
-// 返回: string 索引路径, []byte 原文, *editorXML 容器, []*editorXML 入口, error 读取或取消错误
-func editorStructureIndexContext(ctx context.Context, base *editorSource, parts map[string][]byte) (string, []byte, *editorXML, []*editorXML, error) {
-	if err := ctx.Err(); err != nil {
-		return "", nil, nil, nil, err
-	}
-	name := base.reader.documentRoot
-	if base.document.CustomTags.Path != "" {
-		name = base.reader.ResPath(base.document.CustomTags.Path)
-	}
-	data, ok := parts[name]
-	if !ok {
-		var err error
-		data, err = base.reader.readFileViewContext(ctx, name)
-		if err != nil {
-			return "", nil, nil, nil, err
-		}
-	}
-	root, err := parseEditorXMLContext(ctx, data)
-	if err != nil {
-		return "", nil, nil, nil, err
-	}
-	if base.document.CustomTags.Path == "" {
-		container := root.child("CustomTags")
-		if container == nil || len(container.children) == 0 {
-			name = packageAvailableName(base.reader, nil, path.Join(base.reader.rootDir, "CustomTags.xml"))
-			data, err = (&editorXML{name: xml.Name{Space: root.name.Space}}).containerXML("CustomTags", nil, nil)
-			if err == nil {
-				data = append([]byte(xml.Header), data...)
-				root, err = parseEditorXMLContext(ctx, data)
-			}
-			if err != nil {
-				return "", nil, nil, nil, err
-			}
-		} else {
-			root = container
-		}
-	}
-	var entries []*editorXML
-	for _, child := range root.children {
-		if child.matchesOFD("CustomTag") {
-			entries = append(entries, child)
-		}
-	}
-	return name, data, root, entries, nil
-}
-
-// editorStructureNode 按完整XML子节点索引定位，与Reader.Structure的路径一致
-// 入参: root 根节点, path 从0开始的路径
-// 返回: *editorXML 节点, error 路径错误
-func editorStructureNode(root *editorXML, path []int) (*editorXML, error) {
-	for _, index := range path {
-		if index < 0 || index >= len(root.children) {
-			return nil, fmt.Errorf("custom tag node not found")
-		}
-		root = root.children[index]
-	}
-	return root, nil
-}
-
-// editorCustomTagEntryXML 编码标引入口节点，parent为空时复用标准ofd前缀作用域
-// 入参: parent 目标标引索引容器，可为nil, tag 标引入口
-// 返回: []byte CustomTag节点XML, error 编码错误
-func editorCustomTagEntryXML(parent *editorXML, tag CustomTag) ([]byte, error) {
-	if parent == nil {
-		parent = &editorXML{name: xml.Name{Space: ofdNamespace2016}, attrs: []xml.Attr{{Name: xml.Name{Space: "xmlns", Local: "ofd"}, Value: ofdNamespace2016}}}
-	}
-	var attrs ofdAttrs
-	attrs.add("TypeID", tag.TypeID)
-	attrs.add("NameSpace", tag.NameSpace)
-	var content []byte
-	if tag.SchemaLoc != "" {
-		content = append(content, parent.textXML("SchemaLoc", tag.SchemaLoc)...)
-	}
-	content = append(content, parent.textXML("FileLoc", tag.FileLoc)...)
-	return parent.containerXML("CustomTag", attrs, content)
 }
 
 // Structure 获取当前编辑状态的标引，包括页面和图元删除后的引用调整

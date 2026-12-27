@@ -83,6 +83,226 @@ type pdfCompositeImageSampler struct {
 	convertBuf  [4]float64
 }
 
+// compositePaintOverNormal64 内联常规Normal混合公式，超范围分量安全回退标准合成器以保持逐位等价
+// 入参: tp 背景及输出像素, values 源分量, alpha 源不透明度, comps 空间通道数, space 混合空间, mode 混合模式
+// 返回: error 混合错误
+func compositePaintOverNormal64(tp *pdfCompositePixel, values [4]float64, alpha float64, comps int, space *pdfgo.ColorSpace, mode pdfgo.Name) error {
+	if alpha == 0 {
+		return nil
+	}
+	ba := tp.Alpha
+	if alpha > 0 && alpha <= 1 && ba >= 0 && ba <= 1 {
+		if ba == 0 || alpha == 1 {
+			switch comps {
+			case 3:
+				tp.Values[0], tp.Values[1], tp.Values[2] = values[0], values[1], values[2]
+			case 4:
+				tp.Values = values
+			case 1:
+				tp.Values[0] = values[0]
+			default:
+				for i := range comps {
+					tp.Values[i] = values[i]
+				}
+			}
+			tp.Alpha = alpha
+			tp.Effect = alpha + tp.Effect*(1-alpha)
+			return nil
+		}
+		valid := true
+		for i := range comps {
+			bv := tp.Values[i]
+			if !(bv >= 0 && bv <= 1) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			invA := 1 - alpha
+			combined := alpha + ba*invA
+			wB := ba * invA / combined
+			wS := alpha / combined
+			for i := range comps {
+				v := tp.Values[i]*wB + values[i]*wS
+				if v < 0 {
+					v = 0
+				} else if v > 1 {
+					v = 1
+				}
+				tp.Values[i] = v
+			}
+			if combined > 1 {
+				combined = 1
+			}
+			tp.Alpha = combined
+			effect := alpha + tp.Effect*invA
+			if effect > 1 {
+				effect = 1
+			}
+			tp.Effect = effect
+			return nil
+		}
+	}
+	return codecpdf.CompositePaintOver(tp, values, alpha, space, mode, false, nil)
+}
+
+// mask32OutsideVal 计算软蒙版在当前块全外部覆盖时的精确常量透明度
+// 入参: mask 软蒙版, space 蒙版混合空间
+// 返回: float32 常量蒙版值, error 亮度或传递函数错误
+func mask32OutsideVal(mask *pdfgo.SoftMask, space *pdfgo.ColorSpace) (float32, error) {
+	if mask.Subtype == "Luminosity" {
+		comp := 3
+		if space != nil {
+			comp = space.Components()
+		}
+		var bg [4]float64
+		copy(bg[:comp], mask.Backdrop)
+		lum, err := space.Luminosity(bg[:comp], "RelativeColorimetric")
+		if err != nil {
+			return 0, err
+		}
+		v, err := mask.Transfer(lum)
+		if err != nil {
+			return 0, err
+		}
+		return float32(v), nil
+	}
+	v, err := mask.Transfer(0)
+	if err != nil {
+		return 0, err
+	}
+	return float32(v), nil
+}
+
+// fillMask32Outside 将蒙版结果中位于dirty矩形之外的像素批量填充为常量oobVal
+// 入参: result 蒙版切片, width 行宽, height 行高, dirty 脏矩形, oobVal 外部常量值
+func fillMask32Outside(result []float32, width, height int, dirty image.Rectangle, oobVal float32) {
+	fillSpan := func(dst []float32) {
+		if oobVal == 0 {
+			clear(dst)
+			return
+		}
+		for i := range dst {
+			dst[i] = oobVal
+		}
+	}
+	if dirty.Min.Y > 0 {
+		fillSpan(result[:dirty.Min.Y*width])
+	}
+	if dirty.Max.Y < height {
+		fillSpan(result[dirty.Max.Y*width:])
+	}
+	if dirty.Min.X > 0 || dirty.Max.X < width {
+		for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
+			row := result[y*width : (y+1)*width]
+			if dirty.Min.X > 0 {
+				fillSpan(row[:dirty.Min.X])
+			}
+			if dirty.Max.X < width {
+				fillSpan(row[dirty.Max.X:])
+			}
+		}
+	}
+}
+
+// pdfClampLinearSpan 求解线性步进坐标v0+i*dv落入闭区间[lo,hi]的合法索引区间[start,end)
+// 入参: n 扫描线长度, v0 起点值, dv 步长, lo 下界, hi 上界
+// 返回: int 起始索引, int 结束索引
+func pdfClampLinearSpan(n int, v0, dv, lo, hi float64) (int, int) {
+	if n <= 0 || lo >= hi || !finite(v0) || !finite(dv) {
+		return 0, 0
+	}
+	if dv == 0 {
+		if v0 >= lo && v0 <= hi {
+			return 0, n
+		}
+		return 0, 0
+	}
+	t0 := (lo - v0) / dv
+	t1 := (hi - v0) / dv
+	if t0 > t1 {
+		t0, t1 = t1, t0
+	}
+	if t1 < 0 || t0 > float64(n-1) {
+		return 0, 0
+	}
+	var s int
+	if t0 <= 0 {
+		s = 0
+	} else if t0 >= float64(n) {
+		return 0, 0
+	} else {
+		s = int(math.Ceil(t0))
+	}
+	var e int
+	if t1 >= float64(n-1) {
+		e = n
+	} else {
+		e = int(math.Floor(t1)) + 1
+	}
+	for s < e {
+		if v := v0 + float64(s)*dv; v >= lo && v <= hi {
+			break
+		}
+		s++
+	}
+	for s < e {
+		if v := v0 + float64(e-1)*dv; v >= lo && v <= hi {
+			break
+		}
+		e--
+	}
+	if s >= e {
+		return 0, 0
+	}
+	return s, e
+}
+
+// compositeNodesDirectOver 检查节点列表是否满足ISO 32000-1第11.4.3节Normal源覆盖结合律，允许孤立透明组原地直通合成
+// 入参: nodes 透明组子节点列表
+// 返回: bool 是否允许在父缓冲直接按序绘制
+func compositeNodesDirectOver(nodes []pdfCompositeNode) bool {
+	for i := range nodes {
+		n := &nodes[i]
+		if g := n.group; g != nil {
+			if !codecpdf.NormalBlend(g.BlendMode) || g.AlphaIsShape {
+				return false
+			}
+			if g.Isolated {
+				continue
+			}
+			if g.Knockout || g.Alpha != 1 || g.SoftMask != nil || !compositeNodesDirectOver(n.children) {
+				return false
+			}
+			continue
+		}
+		s, fill, stroke := n.stylePtr()
+		if !codecpdf.NormalBlend(s.BlendMode) || s.AlphaIsShape || fill && stroke {
+			return false
+		}
+	}
+	return true
+}
+
+// pdfFixedSpanSafe 检验指定扫描线区间是否可安全使用32.32定点数无越界步进
+// 入参: start 起点浮点坐标, step 横向浮点步长, span 像素个数, maxIdx 允许的最大整数索引
+// 返回: int64 起点定点数, int64 步长定点数, bool 是否可安全启用定点步进
+func pdfFixedSpanSafe(start, step float64, span, maxIdx int) (int64, int64, bool) {
+	if span <= 0 || maxIdx < 0 || maxIdx > 1<<24 || !finite(start) || !finite(step) || math.Abs(step) >= 1<<24 {
+		return 0, 0, false
+	}
+	if start < 0 || start > float64(maxIdx+1) {
+		return 0, 0, false
+	}
+	fx := int64(start * pdfImgFracScale)
+	dfx := int64(math.Round(step * pdfImgFracScale))
+	lastFX := fx + int64(span-1)*dfx
+	if fx < 0 || lastFX < 0 || int(fx>>pdfImgFracBits) > maxIdx || int(lastFX>>pdfImgFracBits) > maxIdx {
+		return 0, 0, false
+	}
+	return fx, dfx, true
+}
+
 // draw 按原始顺序在当前颜色空间绘制图元及透明组
 // 入参: nodes 图元, pixels 背景与输出像素, space 混合空间
 // 返回: error 几何或颜色错误
@@ -177,69 +397,6 @@ func (c *pdfCompositor) drawMark(node pdfCompositeNode, pixels []pdfCompositePix
 		return codecpdf.CompositeGroupRegion(c.importer.ctx, pixels, initial, result, c.width, region, space, space, style.Fill.Alpha, mask, style.BlendMode, style.RenderingIntent, style.ColorConversion)
 	}
 	return nil
-}
-
-// compositePaintOverNormal64 内联常规Normal混合公式，超范围分量安全回退标准合成器以保持逐位等价
-// 入参: tp 背景及输出像素, values 源分量, alpha 源不透明度, comps 空间通道数, space 混合空间, mode 混合模式
-// 返回: error 混合错误
-func compositePaintOverNormal64(tp *pdfCompositePixel, values [4]float64, alpha float64, comps int, space *pdfgo.ColorSpace, mode pdfgo.Name) error {
-	if alpha == 0 {
-		return nil
-	}
-	ba := tp.Alpha
-	if alpha > 0 && alpha <= 1 && ba >= 0 && ba <= 1 {
-		if ba == 0 || alpha == 1 {
-			switch comps {
-			case 3:
-				tp.Values[0], tp.Values[1], tp.Values[2] = values[0], values[1], values[2]
-			case 4:
-				tp.Values = values
-			case 1:
-				tp.Values[0] = values[0]
-			default:
-				for i := range comps {
-					tp.Values[i] = values[i]
-				}
-			}
-			tp.Alpha = alpha
-			tp.Effect = alpha + tp.Effect*(1-alpha)
-			return nil
-		}
-		valid := true
-		for i := range comps {
-			bv := tp.Values[i]
-			if !(bv >= 0 && bv <= 1) {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			invA := 1 - alpha
-			combined := alpha + ba*invA
-			wB := ba * invA / combined
-			wS := alpha / combined
-			for i := range comps {
-				v := tp.Values[i]*wB + values[i]*wS
-				if v < 0 {
-					v = 0
-				} else if v > 1 {
-					v = 1
-				}
-				tp.Values[i] = v
-			}
-			if combined > 1 {
-				combined = 1
-			}
-			tp.Alpha = combined
-			effect := alpha + tp.Effect*invA
-			if effect > 1 {
-				effect = 1
-			}
-			tp.Effect = effect
-			return nil
-		}
-	}
-	return codecpdf.CompositePaintOver(tp, values, alpha, space, mode, false, nil)
 }
 
 // drawImageFast64 在64位合成缓冲上对轴对齐无插值8位同空间图像执行32.32定点步进与内联Normal合成
@@ -1694,34 +1851,6 @@ func (c *pdfCompositor) mask(mask *pdfgo.SoftMask, inherited *pdfgo.ColorSpace) 
 	return result, nil
 }
 
-// mask32OutsideVal 计算软蒙版在当前块全外部覆盖时的精确常量透明度
-// 入参: mask 软蒙版, space 蒙版混合空间
-// 返回: float32 常量蒙版值, error 亮度或传递函数错误
-func mask32OutsideVal(mask *pdfgo.SoftMask, space *pdfgo.ColorSpace) (float32, error) {
-	if mask.Subtype == "Luminosity" {
-		comp := 3
-		if space != nil {
-			comp = space.Components()
-		}
-		var bg [4]float64
-		copy(bg[:comp], mask.Backdrop)
-		lum, err := space.Luminosity(bg[:comp], "RelativeColorimetric")
-		if err != nil {
-			return 0, err
-		}
-		v, err := mask.Transfer(lum)
-		if err != nil {
-			return 0, err
-		}
-		return float32(v), nil
-	}
-	v, err := mask.Transfer(0)
-	if err != nil {
-		return 0, err
-	}
-	return float32(v), nil
-}
-
 // mask32AllOutside 判断软蒙版节点列表是否与当前合成块完全不相交，同时支持Alpha与Luminosity软蒙版
 // 入参: nodes 软蒙版节点列表
 // 返回: bool 是否完全位于当前块外部
@@ -1801,37 +1930,6 @@ func (c *pdfCompositor) storeMask32Const(mask *pdfgo.SoftMask, val float32) ([]f
 	}
 	c.masks32State[mask] = pdfMask32Entry{constVal: val, isConst: true}
 	return nil, val, true, nil
-}
-
-// fillMask32Outside 将蒙版结果中位于dirty矩形之外的像素批量填充为常量oobVal
-// 入参: result 蒙版切片, width 行宽, height 行高, dirty 脏矩形, oobVal 外部常量值
-func fillMask32Outside(result []float32, width, height int, dirty image.Rectangle, oobVal float32) {
-	fillSpan := func(dst []float32) {
-		if oobVal == 0 {
-			clear(dst)
-			return
-		}
-		for i := range dst {
-			dst[i] = oobVal
-		}
-	}
-	if dirty.Min.Y > 0 {
-		fillSpan(result[:dirty.Min.Y*width])
-	}
-	if dirty.Max.Y < height {
-		fillSpan(result[dirty.Max.Y*width:])
-	}
-	if dirty.Min.X > 0 || dirty.Max.X < width {
-		for y := dirty.Min.Y; y < dirty.Max.Y; y++ {
-			row := result[y*width : (y+1)*width]
-			if dirty.Min.X > 0 {
-				fillSpan(row[:dirty.Min.X])
-			}
-			if dirty.Max.X < width {
-				fillSpan(row[dirty.Max.X:])
-			}
-		}
-	}
 }
 
 // mask32Tri 计算三态单精度软蒙版，支持Alpha与Luminosity全外部跳过、16B预乘绘制、Dirty矩形裁剪与常量折叠
@@ -2813,104 +2911,6 @@ func (s *pdfCompositeColorSampler) color(point pdfgo.Point) ([4]float64, bool, e
 		}
 	}
 	return values, visible, err
-}
-
-// pdfClampLinearSpan 求解线性步进坐标v0+i*dv落入闭区间[lo,hi]的合法索引区间[start,end)
-// 入参: n 扫描线长度, v0 起点值, dv 步长, lo 下界, hi 上界
-// 返回: int 起始索引, int 结束索引
-func pdfClampLinearSpan(n int, v0, dv, lo, hi float64) (int, int) {
-	if n <= 0 || lo >= hi || !finite(v0) || !finite(dv) {
-		return 0, 0
-	}
-	if dv == 0 {
-		if v0 >= lo && v0 <= hi {
-			return 0, n
-		}
-		return 0, 0
-	}
-	t0 := (lo - v0) / dv
-	t1 := (hi - v0) / dv
-	if t0 > t1 {
-		t0, t1 = t1, t0
-	}
-	if t1 < 0 || t0 > float64(n-1) {
-		return 0, 0
-	}
-	var s int
-	if t0 <= 0 {
-		s = 0
-	} else if t0 >= float64(n) {
-		return 0, 0
-	} else {
-		s = int(math.Ceil(t0))
-	}
-	var e int
-	if t1 >= float64(n-1) {
-		e = n
-	} else {
-		e = int(math.Floor(t1)) + 1
-	}
-	for s < e {
-		if v := v0 + float64(s)*dv; v >= lo && v <= hi {
-			break
-		}
-		s++
-	}
-	for s < e {
-		if v := v0 + float64(e-1)*dv; v >= lo && v <= hi {
-			break
-		}
-		e--
-	}
-	if s >= e {
-		return 0, 0
-	}
-	return s, e
-}
-
-// compositeNodesDirectOver 检查节点列表是否满足ISO 32000-1第11.4.3节Normal源覆盖结合律，允许孤立透明组原地直通合成
-// 入参: nodes 透明组子节点列表
-// 返回: bool 是否允许在父缓冲直接按序绘制
-func compositeNodesDirectOver(nodes []pdfCompositeNode) bool {
-	for i := range nodes {
-		n := &nodes[i]
-		if g := n.group; g != nil {
-			if !codecpdf.NormalBlend(g.BlendMode) || g.AlphaIsShape {
-				return false
-			}
-			if g.Isolated {
-				continue
-			}
-			if g.Knockout || g.Alpha != 1 || g.SoftMask != nil || !compositeNodesDirectOver(n.children) {
-				return false
-			}
-			continue
-		}
-		s, fill, stroke := n.stylePtr()
-		if !codecpdf.NormalBlend(s.BlendMode) || s.AlphaIsShape || fill && stroke {
-			return false
-		}
-	}
-	return true
-}
-
-// pdfFixedSpanSafe 检验指定扫描线区间是否可安全使用32.32定点数无越界步进
-// 入参: start 起点浮点坐标, step 横向浮点步长, span 像素个数, maxIdx 允许的最大整数索引
-// 返回: int64 起点定点数, int64 步长定点数, bool 是否可安全启用定点步进
-func pdfFixedSpanSafe(start, step float64, span, maxIdx int) (int64, int64, bool) {
-	if span <= 0 || maxIdx < 0 || maxIdx > 1<<24 || !finite(start) || !finite(step) || math.Abs(step) >= 1<<24 {
-		return 0, 0, false
-	}
-	if start < 0 || start > float64(maxIdx+1) {
-		return 0, 0, false
-	}
-	fx := int64(start * pdfImgFracScale)
-	dfx := int64(math.Round(step * pdfImgFracScale))
-	lastFX := fx + int64(span-1)*dfx
-	if fx < 0 || lastFX < 0 || int(fx>>pdfImgFracBits) > maxIdx || int(lastFX>>pdfImgFracBits) > maxIdx {
-		return 0, 0, false
-	}
-	return fx, dfx, true
 }
 
 // recordNodeOrigin 向合成器来源集合登记当前图元的逻辑结构序列

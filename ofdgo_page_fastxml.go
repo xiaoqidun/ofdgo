@@ -262,6 +262,1401 @@ func decodePageContentFastWithArena(ctx context.Context, data []byte, textOnly, 
 	return content, true, nil
 }
 
+// validFastXMLControlBytes 校验字节切片不含XML 1.0非法控制字符
+// 入参: raw 原始字节切片
+// 返回: bool 是否不含非法控制字节
+func validFastXMLControlBytes(raw []byte) bool {
+	for _, b := range raw {
+		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+			return false
+		}
+	}
+	return true
+}
+
+// validFastXMLAttrEntities 校验属性值中的全部实体引用均合法
+// 入参: raw 属性值原始字节切片
+// 返回: bool 是否全部实体合法
+func validFastXMLAttrEntities(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		rel := bytes.IndexByte(raw[i:], '&')
+		if rel < 0 {
+			return true
+		}
+		i += rel
+		_, adv, ok := decodeXMLEntity(raw[i:])
+		if !ok {
+			return false
+		}
+		i += adv
+	}
+	return true
+}
+
+// decodeXMLAttrValue 解码XML属性值字节，保留\t与\n并展开标准与数字字符实体以与Go encoding/xml等价
+// 入参: raw 原始属性值字节
+// 返回: string 解码后字符串, bool 是否合法
+func decodeXMLAttrValue(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	hasSpecial := false
+	for _, b := range raw {
+		if b == '&' || b == '\r' {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return string(raw), true
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '\r' {
+			out.WriteByte('\n')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if b == '&' {
+			r, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return "", false
+			}
+			out.WriteRune(r)
+			i += adv
+			continue
+		}
+		out.WriteByte(b)
+		i++
+	}
+	return out.String(), true
+}
+
+// decodeXMLTextChunk 解码XML文本区段，统一CRLF/CR为LF、校验非法序列并展开实体引用
+// 入参: raw 原始文本区段字节
+// 返回: string 解码后文本, bool 是否合法
+func decodeXMLTextChunk(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	hasSpecial := false
+	for i, b := range raw {
+		if b == '&' || b == '\r' {
+			hasSpecial = true
+		} else if b == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
+			return "", false
+		} else if b < 0x20 && b != '\t' && b != '\n' {
+			return "", false
+		}
+	}
+	if !hasSpecial {
+		return string(raw), true
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '\r' {
+			out.WriteByte('\n')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if b == '&' {
+			r, adv, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return "", false
+			}
+			out.WriteRune(r)
+			i += adv
+			continue
+		}
+		out.WriteByte(b)
+		i++
+	}
+	return out.String(), true
+}
+
+// normalizeXMLNewlines 将CDATA中的CRLF与单独CR统一规范化为LF
+// 入参: raw 原始字节
+// 返回: string 规范化文本
+func normalizeXMLNewlines(raw []byte) string {
+	var out strings.Builder
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] == '\r' {
+			out.WriteByte('\n')
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		out.WriteByte(raw[i])
+		i++
+	}
+	return out.String()
+}
+
+// isXML10Char 判断码点是否位于XML 1.0规范允许的合法字符范围内
+// 入参: r Unicode码点
+// 返回: bool 是否合法
+func isXML10Char(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		r >= 0x20 && r <= 0xD7FF ||
+		r >= 0xE000 && r <= 0xFFFD ||
+		r >= 0x10000 && r <= 0x10FFFF
+}
+
+// decodeXMLEntity 解析标准XML预定义实体及十进制、小写十六进制数字字符引用，代理项按Go encoding/xml转为U+FFFD，非法控制码点与越界码点回退标准库
+// 入参: raw 以'&'开头的切片
+// 返回: rune 解码字符, int 消耗字节数, bool 是否为受支持的合法实体
+func decodeXMLEntity(raw []byte) (rune, int, bool) {
+	semi := bytes.IndexByte(raw, ';')
+	if semi < 2 || semi > 12 {
+		return 0, 0, false
+	}
+	name := raw[1:semi]
+	adv := semi + 1
+	if name[0] == '#' {
+		var code uint64
+		var err error
+		if len(name) >= 2 && name[1] == 'x' {
+			if len(name) < 3 {
+				return 0, 0, false
+			}
+			code, err = strconv.ParseUint(string(name[2:]), 16, 64)
+		} else {
+			if len(name) < 2 {
+				return 0, 0, false
+			}
+			code, err = strconv.ParseUint(string(name[1:]), 10, 64)
+		}
+		if err != nil || code > utf8.MaxRune {
+			return 0, 0, false
+		}
+		r := rune(code)
+		if r >= 0xD800 && r <= 0xDFFF {
+			return utf8.RuneError, adv, true
+		}
+		if !isXML10Char(r) {
+			return 0, 0, false
+		}
+		return r, adv, true
+	}
+	switch string(name) {
+	case "lt":
+		return '<', adv, true
+	case "gt":
+		return '>', adv, true
+	case "amp":
+		return '&', adv, true
+	case "quot":
+		return '"', adv, true
+	case "apos":
+		return '\'', adv, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// trimRightASCIIWhitespace 内联裁剪尾部ASCII空白字符，替代bytes.TrimRight热路径开销
+// 入参: b 字节切片
+// 返回: []byte 裁剪后的切片视图
+func trimRightASCIIWhitespace(b []byte) []byte {
+	for len(b) > 0 {
+		switch b[len(b)-1] {
+		case ' ', '\t', '\r', '\n':
+			b = b[:len(b)-1]
+		default:
+			return b
+		}
+	}
+	return b
+}
+
+// trimASCIIWhitespace 内联裁剪首尾ASCII空白字符
+// 入参: b 字节切片
+// 返回: []byte 裁剪后的切片视图
+func trimASCIIWhitespace(b []byte) []byte {
+	for len(b) > 0 {
+		switch b[0] {
+		case ' ', '\t', '\r', '\n':
+			b = b[1:]
+		default:
+			return trimRightASCIIWhitespace(b)
+		}
+	}
+	return b
+}
+
+// parseFastASCIIFloat 无分配解析常规十进制浮点字节，在15位有效数字内与strconv.ParseFloat逐位等价
+// 入参: b 已裁剪首尾空白的字节切片
+// 返回: float64 浮点值, bool 是否命中快速路径
+func parseFastASCIIFloat(b []byte) (float64, bool) {
+	return parseOFDFastFloatCore(b)
+}
+
+// parseFastASCIIInt 无分配解析常规十进制整数字节
+// 入参: b 已裁剪首尾空白的字节切片
+// 返回: int 整数值, bool 是否命中快速路径
+func parseFastASCIIInt(b []byte) (int, bool) {
+	n := len(b)
+	if n == 0 || n > 18 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	switch b[0] {
+	case '-':
+		neg = true
+		i = 1
+	case '+':
+		i = 1
+	}
+	if i >= n {
+		return 0, false
+	}
+	var v int64
+	for ; i < n; i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(c-'0')
+	}
+	if neg {
+		v = -v
+	}
+	if strconv.IntSize == 32 && (v < -1<<31 || v > 1<<31-1) {
+		return 0, false
+	}
+	return int(v), true
+}
+
+// parseFastXMLFloat 零分配解析常见XML浮点属性字节，含实体或超长科学计数法时回退标准库
+// 入参: raw 属性值字节
+// 返回: float64 浮点值, bool 是否解析成功
+func parseFastXMLFloat(raw []byte) (float64, bool) {
+	if bytes.IndexByte(raw, '&') >= 0 {
+		s, ok := decodeXMLAttrValue(raw)
+		if !ok {
+			return 0, false
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return v, err == nil
+	}
+	trimmed := trimASCIIWhitespace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	if v, ok := parseFastASCIIFloat(trimmed); ok {
+		return v, true
+	}
+	v, err := strconv.ParseFloat(string(trimmed), 64)
+	return v, err == nil
+}
+
+// parseFastXMLInt 零分配解析XML整数属性字节
+// 入参: raw 属性值字节
+// 返回: int 整数值, bool 是否解析成功
+func parseFastXMLInt(raw []byte) (int, bool) {
+	if bytes.IndexByte(raw, '&') >= 0 {
+		s, ok := decodeXMLAttrValue(raw)
+		if !ok {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 0)
+		return int(v), err == nil
+	}
+	trimmed := trimASCIIWhitespace(raw)
+	if len(trimmed) == 0 {
+		return 0, false
+	}
+	if v, ok := parseFastASCIIInt(trimmed); ok {
+		return v, true
+	}
+	v, err := strconv.ParseInt(string(trimmed), 10, 0)
+	return int(v), err == nil
+}
+
+// parseFastXMLBool 零分配解析XML布尔属性字节
+// 入参: raw 属性值字节
+// 返回: bool 布尔值, bool 是否解析成功
+func parseFastXMLBool(raw []byte) (bool, bool) {
+	if bytes.IndexByte(raw, '&') >= 0 {
+		s, ok := decodeXMLAttrValue(raw)
+		if !ok {
+			return false, false
+		}
+		v, err := strconv.ParseBool(strings.TrimSpace(s))
+		return v, err == nil
+	}
+	trimmed := trimASCIIWhitespace(raw)
+	if len(trimmed) == 4 && string(trimmed) == "true" {
+		return true, true
+	}
+	if len(trimmed) == 5 && string(trimmed) == "false" {
+		return false, true
+	}
+	v, err := strconv.ParseBool(string(trimmed))
+	return v, err == nil
+}
+
+// countTextCodeRunes 零分配统计TextCode文本解码后的字符数，仅在含反斜杠转义时回退完整解码
+// 入参: value 文本编码字符串
+// 返回: int 字符数量
+func countTextCodeRunes(value string) int {
+	if strings.ContainsAny(value, "\r\n") {
+		value = strings.TrimSpace(value)
+	}
+	if strings.IndexByte(value, '\\') >= 0 {
+		return len(textCodeRunes(value))
+	}
+	return utf8.RuneCountInString(value)
+}
+
+// countASCIIFields 零分配统计以空白分隔的词段数量，遇非ASCII字节回退strings.Fields保证等价
+// 入参: s 原始字符串
+// 返回: int 词段数量
+func countASCIIFields(s string) int {
+	count := 0
+	inField := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return len(strings.Fields(s))
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			inField = false
+		} else if !inField {
+			inField = true
+			count++
+		}
+	}
+	return count
+}
+
+// decodePageAnnotFast 在标准UTF-8分页注释XML上执行零反射流式解码，遇非常规语法返回false以回退标准库
+// 入参: ctx 取消Context, data 分页注释XML字节
+// 返回: PageAnnot 分页注释模型, bool 是否完成快速解码, error 取消错误
+func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return PageAnnot{}, false, err
+	}
+	if len(data) < 11 {
+		return PageAnnot{}, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return PageAnnot{}, false, nil
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
+	s.internLen = 0
+	s.scratchCodes = s.scratchCodes[:0]
+	s.scratchPending = s.scratchPending[:0]
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	s.steps = 0
+	s.clipDepth = 0
+	s.patternDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		clear(s.scratchCodes[:cap(s.scratchCodes)])
+		s.scratchCodes = s.scratchCodes[:0]
+		clear(s.scratchPending[:cap(s.scratchPending)])
+		s.scratchPending = s.scratchPending[:0]
+		clear(s.scratchCG[:cap(s.scratchCG)])
+		s.scratchCG = s.scratchCG[:0]
+		s.scratchOffsets = s.scratchOffsets[:0]
+		s.scratchLengths = s.scratchLengths[:0]
+		if cap(s.textScratch) > 64<<10 {
+			s.textScratch = nil
+		} else {
+			s.textScratch = s.textScratch[:0]
+		}
+		if cap(s.chunkScratch) > 64<<10 {
+			s.chunkScratch = nil
+		} else {
+			s.chunkScratch = s.chunkScratch[:0]
+		}
+		s.clipDepth = 0
+		s.patternDepth = 0
+		s.err = nil
+		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+			fastXMLScannerPool.Put(s)
+		}
+	}()
+	root, ok := s.nextStartTag()
+	if !ok {
+		return PageAnnot{}, false, s.err
+	}
+	if string(root.local) != "PageAnnot" {
+		return PageAnnot{}, false, nil
+	}
+	pageAnnot := PageAnnot{XMLName: xml.Name{Space: root.space, Local: string(root.local)}}
+	if !root.selfEnd {
+		parentName := pageAnnot.XMLName
+		for {
+			child, childOK := s.nextChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					return PageAnnot{}, false, s.err
+				}
+				break
+			}
+			if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Annot" {
+				if !s.skipElement(child) {
+					return PageAnnot{}, false, s.err
+				}
+				continue
+			}
+			annot, aOK := s.decodeAnnotation(child)
+			if !aOK {
+				return PageAnnot{}, false, s.err
+			}
+			pageAnnot.Annot = append(pageAnnot.Annot, annot)
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		return PageAnnot{}, false, s.err
+	}
+	return pageAnnot, true, nil
+}
+
+// appendStreamTextBytes 向目标文本缓冲追加一段非空文本并自动插入对象间换行分隔符
+// 入参: dst 目标输出缓冲, raw 待写入UTF-8字节切片
+func appendStreamTextBytes(dst *bytes.Buffer, raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	if dst.Len() > 0 {
+		dst.WriteByte('\n')
+	}
+	dst.Write(raw)
+}
+
+// appendStreamTextString 向目标文本缓冲追加一段非空字符串并自动插入对象间换行分隔符
+// 入参: dst 目标输出缓冲, raw 待写入UTF-8字符串
+func appendStreamTextString(dst *bytes.Buffer, raw string) {
+	if raw == "" {
+		return
+	}
+	if dst.Len() > 0 {
+		dst.WriteByte('\n')
+	}
+	dst.WriteString(raw)
+}
+
+// containsPlaceholderBytes 检查UTF-8字节切片是否包含U+00A4占位字符(0xC2 0xA4)
+// 入参: b 待检字节切片
+// 返回: bool 是否包含U+00A4
+func containsPlaceholderBytes(b []byte) bool {
+	for i := 0; i+1 < len(b); i++ {
+		if b[i] == 0xC2 && b[i+1] == 0xA4 {
+			return true
+		}
+	}
+	return false
+}
+
+// boxHasNonPositiveSizeBytes 零分配纯字节检测原始Boundary属性宽或高是否非正
+// 入参: raw 原始Boundary字节切片
+// 返回: bool 是否合法且宽或高<=0
+func boxHasNonPositiveSizeBytes(raw []byte) bool {
+	if len(raw) == 0 || bytes.IndexByte(raw, '&') >= 0 {
+		return false
+	}
+	end := len(raw)
+	for end > 0 && (raw[end-1] == ' ' || raw[end-1] == '\t' || raw[end-1] == '\r' || raw[end-1] == '\n') {
+		end--
+	}
+	if end == 0 {
+		return false
+	}
+	hStart := end
+	for hStart > 0 && raw[hStart-1] != ' ' && raw[hStart-1] != '\t' && raw[hStart-1] != '\r' && raw[hStart-1] != '\n' {
+		hStart--
+	}
+	hRaw := raw[hStart:end]
+	wEnd := hStart
+	for wEnd > 0 && (raw[wEnd-1] == ' ' || raw[wEnd-1] == '\t' || raw[wEnd-1] == '\r' || raw[wEnd-1] == '\n') {
+		wEnd--
+	}
+	if wEnd == 0 {
+		return false
+	}
+	wStart := wEnd
+	for wStart > 0 && raw[wStart-1] != ' ' && raw[wStart-1] != '\t' && raw[wStart-1] != '\r' && raw[wStart-1] != '\n' {
+		wStart--
+	}
+	wRaw := raw[wStart:wEnd]
+	isSimplePositive := func(b []byte) bool {
+		if len(b) == 0 {
+			return false
+		}
+		hasNonZero := false
+		seenDot := false
+		for _, c := range b {
+			if c >= '1' && c <= '9' {
+				hasNonZero = true
+			} else if c == '0' {
+			} else if c == '.' && !seenDot {
+				seenDot = true
+			} else {
+				return false
+			}
+		}
+		return hasNonZero
+	}
+	if isSimplePositive(wRaw) && isSimplePositive(hRaw) {
+		return false
+	}
+	box, err := ParseBox(string(raw))
+	return err == nil && (box.W <= 0 || box.H <= 0)
+}
+
+// ofdXMLChildSpace 零分配判断子节点命名空间是否属于同一OFD结构，避免为xml.Name构造string
+// 入参: parentSpace 父元素命名空间, childSpace 子元素命名空间
+// 返回: bool 是否属于同一OFD结构
+func ofdXMLChildSpace(parentSpace, childSpace string) bool {
+	return classifyOFDNamespace(childSpace) != ofdXMLUnknown || childSpace == parentSpace
+}
+
+// appendNormalizedXMLNewlines 按XML 1.0规范将\r\n与孤立\r归一化为\n追加至dst
+// 入参: dst 目标切片, raw 原始字节
+// 返回: []byte 追加结果
+func appendNormalizedXMLNewlines(dst, raw []byte) []byte {
+	if bytes.IndexByte(raw, '\r') < 0 {
+		return append(dst, raw...)
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' {
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			dst = append(dst, '\n')
+			continue
+		}
+		dst = append(dst, raw[i])
+	}
+	return dst
+}
+
+// appendDecodedXMLTextBytes 零字符串分配解码XML字符数据实体与换行并追加至dst，同时校验非法序列
+// 入参: dst 目标切片, raw 原始字符数据切片
+// 返回: []byte 解码后字节切片, bool 是否合法
+func appendDecodedXMLTextBytes(dst, raw []byte) ([]byte, bool) {
+	hasAmp := false
+	for i, b := range raw {
+		if b == '&' {
+			hasAmp = true
+		} else if b == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
+			return nil, false
+		} else if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+			return nil, false
+		}
+	}
+	if !hasAmp {
+		return appendNormalizedXMLNewlines(dst, raw), true
+	}
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if b == '&' {
+			r, n, ok := decodeXMLEntity(raw[i:])
+			if !ok {
+				return nil, false
+			}
+			dst = utf8.AppendRune(dst, r)
+			i += n
+			continue
+		}
+		if b == '\r' {
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			dst = append(dst, '\n')
+			i++
+			continue
+		}
+		dst = append(dst, b)
+		i++
+	}
+	return dst, true
+}
+
+// streamExtractCompositeUnitText 递归遍历内存复合图元定义中的文本对象并直接写入纯文本缓冲
+// 入参: r 渲染器, unit 复合图元定义, dst 输出缓冲, refs 循环引用检测表指针
+// 返回: error 循环引用或文本提取错误
+func streamExtractCompositeUnitText(r *Renderer, unit *CompositeGraphicUnit, dst *bytes.Buffer, refs *map[*CompositeGraphicUnit]bool) error {
+	if unit == nil {
+		return nil
+	}
+	if *refs != nil && (*refs)[unit] {
+		return fmt.Errorf("cyclic composite resource %q", unit.ID)
+	}
+	if *refs == nil {
+		*refs = make(map[*CompositeGraphicUnit]bool, 4)
+	}
+	(*refs)[unit] = true
+	defer delete(*refs, unit)
+	for member := range unit.objects() {
+		switch member.Type {
+		case "TextObject":
+			if member.TextObject == nil {
+				continue
+			}
+			if member.TextObject.Visible != nil && !*member.TextObject.Visible {
+				continue
+			}
+			pos, err := r.positionText(*member.TextObject, RenderState{}, textPosContentOnly)
+			if err != nil {
+				return err
+			}
+			appendStreamTextString(dst, pos.Run.Text)
+		case "CompositeObject":
+			if member.CompositeObject == nil {
+				continue
+			}
+			if member.CompositeObject.Visible != nil && !*member.CompositeObject.Visible {
+				continue
+			}
+			if member.CompositeObject.Boundary != "" && boxHasNonPositiveSize(member.CompositeObject.Boundary) {
+				continue
+			}
+			if member.CompositeObject.ResourceID != "" {
+				if sub := r.compositeDefinition(member.CompositeObject.ResourceID); sub != nil {
+					if err := streamExtractCompositeUnitText(r, sub, dst, refs); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// parseFirstFastFloatBytes 零分配解析坐标字节切片的首个有限浮点值，遇实体或压缩格式标记回退
+// 入参: raw 原始坐标属性字节切片
+// 返回: float64 首个数值, bool 是否解析出有限数, bool 是否需回退精确路径
+func parseFirstFastFloatBytes(raw []byte) (float64, bool, bool) {
+	if len(raw) == 0 {
+		return 0, false, false
+	}
+	if bytes.IndexByte(raw, '&') >= 0 || bytes.IndexByte(raw, 'g') >= 0 {
+		return 0, false, true
+	}
+	i := 0
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i >= len(raw) {
+		return 0, false, false
+	}
+	j := i
+	for j < len(raw) && raw[j] != ' ' && raw[j] != '\t' && raw[j] != '\r' && raw[j] != '\n' {
+		j++
+	}
+	v, ok := parseFastXMLFloat(raw[i:j])
+	if !ok || !finite(v) {
+		return 0, false, true
+	}
+	return v, true, false
+}
+
+// decodeResFast 在标准UTF-8资源XML上执行零反射流式解码，遇特殊编码或异常语法返回false以回退标准库
+// 入参: ctx 取消Context, data 资源XML原始字节
+// 返回: Res 资源结构, bool 是否完成快速解码, error 取消错误
+func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Res{}, false, err
+	}
+	if len(data) < 7 {
+		return Res{}, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return Res{}, false, nil
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
+	s.internLen = 0
+	s.scratchCodes = s.scratchCodes[:0]
+	s.scratchPending = s.scratchPending[:0]
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	s.steps = 0
+	s.clipDepth = 0
+	s.patternDepth = 0
+	s.failed = false
+	s.err = nil
+	defer func() {
+		s.ctx = nil
+		s.data = nil
+		s.arena = nil
+		s.localArena = graphicObjectArena{}
+		clear(s.ns[:cap(s.ns)])
+		s.ns = s.ns[:0]
+		clear(s.attrPool[:cap(s.attrPool)])
+		s.attrPool = s.attrPool[:0]
+		clear(s.intern[:s.internLen])
+		s.internLen = 0
+		clear(s.scratchCodes[:cap(s.scratchCodes)])
+		s.scratchCodes = s.scratchCodes[:0]
+		clear(s.scratchPending[:cap(s.scratchPending)])
+		s.scratchPending = s.scratchPending[:0]
+		clear(s.scratchCG[:cap(s.scratchCG)])
+		s.scratchCG = s.scratchCG[:0]
+		s.scratchOffsets = s.scratchOffsets[:0]
+		s.scratchLengths = s.scratchLengths[:0]
+		if cap(s.textScratch) > 64<<10 {
+			s.textScratch = nil
+		} else {
+			s.textScratch = s.textScratch[:0]
+		}
+		if cap(s.chunkScratch) > 64<<10 {
+			s.chunkScratch = nil
+		} else {
+			s.chunkScratch = s.chunkScratch[:0]
+		}
+		s.clipDepth = 0
+		s.patternDepth = 0
+		s.err = nil
+		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+			fastXMLScannerPool.Put(s)
+		}
+	}()
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Res" {
+		if s.err != nil {
+			return Res{}, false, s.err
+		}
+		if err := ctx.Err(); err != nil {
+			return Res{}, false, err
+		}
+		return Res{}, false, nil
+	}
+	res := Res{XMLName: xml.Name{Space: root.space, Local: "Res"}}
+	for _, a := range root.attrs {
+		if string(a.local) == "BaseLoc" {
+			v, decOK := s.decodeAttrIntern(a.val)
+			if !decOK {
+				return Res{}, false, nil
+			}
+			res.BaseLoc = v
+			break
+		}
+	}
+	if !root.selfEnd {
+		parentName := res.XMLName
+		for {
+			child, childOK := s.nextChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					return Res{}, false, s.err
+				}
+				break
+			}
+			if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
+				if !s.skipElement(child) {
+					return Res{}, false, s.err
+				}
+				continue
+			}
+			switch string(child.local) {
+			case "ColorSpaces":
+				if !s.decodeResColorSpaces(child, &res.ColorSpaces.ColorSpace) {
+					return Res{}, false, s.err
+				}
+			case "Fonts":
+				if !s.decodeResFonts(child, &res.Fonts.Font) {
+					return Res{}, false, s.err
+				}
+			case "MultiMedias":
+				if !s.decodeResMultiMedias(child, &res.MultiMedias.MultiMedia) {
+					return Res{}, false, s.err
+				}
+			case "DrawParams":
+				if !s.decodeResDrawParams(child, &res.DrawParams.DrawParam) {
+					return Res{}, false, s.err
+				}
+			case "CompositeGraphicUnits":
+				if !s.decodeResCompositeUnits(child, &res.CompositeGraphicUnits.CompositeGraphicUnit) {
+					return Res{}, false, s.err
+				}
+			default:
+				if !s.skipElement(child) {
+					return Res{}, false, s.err
+				}
+			}
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return Res{}, false, err
+		}
+		return Res{}, false, s.err
+	}
+	return res, true, nil
+}
+
+// acquireFastXMLScanner 校验UTF-8输入并从对象池借用初始化完成的快速XML扫描器
+// 入参: ctx 取消Context, data 原始XML字节, minLen 最小有效长度
+// 返回: *fastXMLScanner 扫描器, bool 是否可执行快速解码, error 取消错误
+func acquireFastXMLScanner(ctx context.Context, data []byte, minLen int) (*fastXMLScanner, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(data) < minLen {
+		return nil, false, nil
+	}
+	pos := 0
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return nil, false, nil
+	}
+	s := fastXMLScannerPool.Get().(*fastXMLScanner)
+	s.ctx = ctx
+	s.data = data
+	s.pos = pos
+	s.ns = s.ns[:0]
+	s.attrPool = s.attrPool[:0]
+	s.localArena = graphicObjectArena{}
+	s.arena = &s.localArena
+	s.internLen = 0
+	s.scratchCodes = s.scratchCodes[:0]
+	s.scratchPending = s.scratchPending[:0]
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	s.steps = 0
+	s.clipDepth = 0
+	s.patternDepth = 0
+	s.failed = false
+	s.err = nil
+	return s, true, nil
+}
+
+// releaseFastXMLScanner 清理扫描器引用并归还全局对象池
+// 入参: s 待归还扫描器
+func releaseFastXMLScanner(s *fastXMLScanner) {
+	s.ctx = nil
+	s.data = nil
+	s.arena = nil
+	s.localArena = graphicObjectArena{}
+	clear(s.ns[:cap(s.ns)])
+	s.ns = s.ns[:0]
+	clear(s.attrPool[:cap(s.attrPool)])
+	s.attrPool = s.attrPool[:0]
+	clear(s.intern[:s.internLen])
+	s.internLen = 0
+	clear(s.scratchCodes[:cap(s.scratchCodes)])
+	s.scratchCodes = s.scratchCodes[:0]
+	clear(s.scratchPending[:cap(s.scratchPending)])
+	s.scratchPending = s.scratchPending[:0]
+	clear(s.scratchCG[:cap(s.scratchCG)])
+	s.scratchCG = s.scratchCG[:0]
+	s.scratchOffsets = s.scratchOffsets[:0]
+	s.scratchLengths = s.scratchLengths[:0]
+	if cap(s.textScratch) > 64<<10 {
+		s.textScratch = nil
+	} else {
+		s.textScratch = s.textScratch[:0]
+	}
+	if cap(s.chunkScratch) > 64<<10 {
+		s.chunkScratch = nil
+	} else {
+		s.chunkScratch = s.chunkScratch[:0]
+	}
+	s.clipDepth = 0
+	s.patternDepth = 0
+	s.err = nil
+	if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
+		fastXMLScannerPool.Put(s)
+	}
+}
+
+// hasDuplicateFastAttrs 检查单个标签属性列表是否存在重复本地属性名或过多属性，触发时回退标准库
+// 入参: attrs 属性列表
+// 返回: bool 是否存在重复或超限
+func hasDuplicateFastAttrs(attrs []fastXMLAttr) bool {
+	n := len(attrs)
+	if n <= 1 {
+		return false
+	}
+	if n > 32 {
+		return true
+	}
+	for i := 1; i < n; i++ {
+		for j := 0; j < i; j++ {
+			if bytes.Equal(attrs[i].local, attrs[j].local) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// decodeDocumentFastFull 全零反射解析标准UTF-8 Document.xml，遇复杂ExtensionData或畸形语法返回false回退标准库
+// 入参: ctx 取消Context, data Document.xml原始字节
+// 返回: Document 文档结构, bool 是否完成快速解码, error 取消错误
+func decodeDocumentFastFull(ctx context.Context, data []byte) (Document, bool, error) {
+	s, ok, err := acquireFastXMLScanner(ctx, data, 10)
+	if !ok || err != nil {
+		return Document{}, false, err
+	}
+	defer releaseFastXMLScanner(s)
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Document" || hasDuplicateFastAttrs(root.attrs) {
+		if err := ctx.Err(); err != nil {
+			return Document{}, false, err
+		}
+		return Document{}, false, s.err
+	}
+	doc := Document{XMLName: xml.Name{Space: root.space, Local: "Document"}, Permissions: DefaultPermissions()}
+	if !root.selfEnd {
+		rootName := doc.XMLName
+		for {
+			child, childOK := s.nextStrictChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					if err := ctx.Err(); err != nil {
+						return Document{}, false, err
+					}
+					return Document{}, false, s.err
+				}
+				break
+			}
+			if hasDuplicateFastAttrs(child.attrs) {
+				return Document{}, false, nil
+			}
+			if !ofdXMLChild(rootName, xml.Name{Space: child.space, Local: string(child.local)}) {
+				if !s.skipElement(child) {
+					return Document{}, false, s.err
+				}
+				continue
+			}
+			switch string(child.local) {
+			case "CommonData":
+				if !s.decodeDocCommonData(child, &doc.CommonData) {
+					return Document{}, false, s.err
+				}
+			case "Pages":
+				if !s.decodeDocPages(child, &doc.Pages) {
+					return Document{}, false, s.err
+				}
+			case "Outlines":
+				if !s.decodeDocOutlines(child, &doc.Outlines) {
+					return Document{}, false, s.err
+				}
+			case "Permissions":
+				doc.hasPermissions = true
+				if !s.decodeDocPermissions(child, &doc.Permissions) {
+					return Document{}, false, s.err
+				}
+			case "Actions":
+				if !s.decodeActions(child, &doc.Actions) {
+					return Document{}, false, s.err
+				}
+			case "VPreferences":
+				vp := &VPreferences{}
+				if !s.decodeDocVPreferences(child, vp) {
+					return Document{}, false, s.err
+				}
+				doc.VPreferences = vp
+			case "Bookmarks":
+				if !s.decodeDocBookmarks(child, &doc.Bookmarks) {
+					return Document{}, false, s.err
+				}
+			case "Annotations":
+				v, vOK := s.readCharData(child)
+				if !vOK {
+					return Document{}, false, s.err
+				}
+				doc.Annotations = v
+			case "Attachments":
+				if !s.decodeDocAttachments(child, &doc.Attachments) {
+					return Document{}, false, s.err
+				}
+			case "CustomTags":
+				if !s.decodeDocCustomTags(child, &doc.CustomTags) {
+					return Document{}, false, s.err
+				}
+			case "Extensions":
+				if !s.decodeDocExtensions(child, &doc.Extensions) {
+					return Document{}, false, s.err
+				}
+			default:
+				if !s.skipElement(child) {
+					return Document{}, false, s.err
+				}
+			}
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return Document{}, false, err
+		}
+		return Document{}, false, s.err
+	}
+	return doc, true, nil
+}
+
+// decodeAnnotationsFast 零反射解析Annotations.xml注解索引
+// 入参: ctx 取消Context, data Annotations.xml原始字节
+// 返回: Annotations 注解索引, bool 是否完成快速解码, error 取消错误
+func decodeAnnotationsFast(ctx context.Context, data []byte) (Annotations, bool, error) {
+	s, ok, err := acquireFastXMLScanner(ctx, data, 13)
+	if !ok || err != nil {
+		return Annotations{}, false, err
+	}
+	defer releaseFastXMLScanner(s)
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Annotations" || hasDuplicateFastAttrs(root.attrs) {
+		if err := ctx.Err(); err != nil {
+			return Annotations{}, false, err
+		}
+		return Annotations{}, false, s.err
+	}
+	res := Annotations{XMLName: xml.Name{Space: root.space, Local: "Annotations"}}
+	if !root.selfEnd {
+		rootName := res.XMLName
+		for {
+			child, childOK := s.nextStrictChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					if err := ctx.Err(); err != nil {
+						return Annotations{}, false, err
+					}
+					return Annotations{}, false, s.err
+				}
+				break
+			}
+			if hasDuplicateFastAttrs(child.attrs) {
+				return Annotations{}, false, nil
+			}
+			if !ofdXMLChild(rootName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Page" {
+				if !s.skipElement(child) {
+					return Annotations{}, false, s.err
+				}
+				continue
+			}
+			var page AnnPage
+			for _, a := range child.attrs {
+				if string(a.local) == "PageID" {
+					v, vOK := s.decodeAttr(a.val)
+					if !vOK {
+						return Annotations{}, false, nil
+					}
+					page.PageID = v
+					break
+				}
+			}
+			if !child.selfEnd {
+				pageName := xml.Name{Space: child.space, Local: string(child.local)}
+				for {
+					sub, subOK := s.nextStrictChildOrEnd(child.fullName)
+					if !subOK {
+						if s.failed {
+							return Annotations{}, false, s.err
+						}
+						break
+					}
+					if hasDuplicateFastAttrs(sub.attrs) {
+						return Annotations{}, false, nil
+					}
+					if !ofdXMLChild(pageName, xml.Name{Space: sub.space, Local: string(sub.local)}) || string(sub.local) != "FileLoc" {
+						if !s.skipElement(sub) {
+							return Annotations{}, false, s.err
+						}
+						continue
+					}
+					v, vOK := s.readCharData(sub)
+					if !vOK {
+						return Annotations{}, false, s.err
+					}
+					page.FileLoc = v
+				}
+			}
+			s.popNS(child.nsMark)
+			res.Page = append(res.Page, page)
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return Annotations{}, false, err
+		}
+		return Annotations{}, false, s.err
+	}
+	return res, true, nil
+}
+
+// decodeSignaturesFast 零反射解析Signatures.xml签名列表索引
+// 入参: ctx 取消Context, data Signatures.xml原始字节
+// 返回: Signatures 签名列表, bool 是否完成快速解码, error 取消错误
+func decodeSignaturesFast(ctx context.Context, data []byte) (Signatures, bool, error) {
+	s, ok, err := acquireFastXMLScanner(ctx, data, 12)
+	if !ok || err != nil {
+		return Signatures{}, false, err
+	}
+	defer releaseFastXMLScanner(s)
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Signatures" || hasDuplicateFastAttrs(root.attrs) {
+		if err := ctx.Err(); err != nil {
+			return Signatures{}, false, err
+		}
+		return Signatures{}, false, s.err
+	}
+	res := Signatures{XMLName: xml.Name{Space: root.space, Local: "Signatures"}}
+	if !root.selfEnd {
+		for {
+			child, childOK := s.nextStrictChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					if err := ctx.Err(); err != nil {
+						return Signatures{}, false, err
+					}
+					return Signatures{}, false, s.err
+				}
+				break
+			}
+			if hasDuplicateFastAttrs(child.attrs) {
+				return Signatures{}, false, nil
+			}
+			switch string(child.local) {
+			case "MaxSignId":
+				v, vOK := s.readCharData(child)
+				if !vOK {
+					return Signatures{}, false, s.err
+				}
+				res.MaxSignID = v
+			case "Signature":
+				var sig Signature
+				for _, a := range child.attrs {
+					switch string(a.local) {
+					case "ID":
+						v, vOK := s.decodeAttr(a.val)
+						if !vOK {
+							return Signatures{}, false, nil
+						}
+						sig.ID = v
+					case "BaseLoc":
+						v, vOK := s.decodeAttr(a.val)
+						if !vOK {
+							return Signatures{}, false, nil
+						}
+						sig.BaseLoc = v
+					case "Type":
+						v, vOK := s.decodeAttrIntern(a.val)
+						if !vOK {
+							return Signatures{}, false, nil
+						}
+						sig.Type = SignType(v)
+					}
+				}
+				if !s.skipElement(child) {
+					return Signatures{}, false, s.err
+				}
+				res.List = append(res.List, sig)
+			default:
+				if !s.skipElement(child) {
+					return Signatures{}, false, s.err
+				}
+			}
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return Signatures{}, false, err
+		}
+		return Signatures{}, false, s.err
+	}
+	return res, true, nil
+}
+
+// decodeSignatureIndexFast 零反射解析单个Signature.xml索引信息，跳过包含大量Reference节点的References子树
+// 入参: ctx 取消Context, data Signature.xml原始字节
+// 返回: SignatureFile 仅含印章索引所需字段的签名结构, bool 是否完成快速解码, error 取消错误
+func decodeSignatureIndexFast(ctx context.Context, data []byte) (SignatureFile, bool, error) {
+	s, ok, err := acquireFastXMLScanner(ctx, data, 11)
+	if !ok || err != nil {
+		return SignatureFile{}, false, err
+	}
+	defer releaseFastXMLScanner(s)
+	root, ok := s.nextStartTag()
+	if !ok || s.failed || string(root.local) != "Signature" || hasDuplicateFastAttrs(root.attrs) {
+		if err := ctx.Err(); err != nil {
+			return SignatureFile{}, false, err
+		}
+		return SignatureFile{}, false, s.err
+	}
+	res := SignatureFile{XMLName: xml.Name{Space: root.space, Local: "Signature"}}
+	if !root.selfEnd {
+		for {
+			child, childOK := s.nextStrictChildOrEnd(root.fullName)
+			if !childOK {
+				if s.failed {
+					if err := ctx.Err(); err != nil {
+						return SignatureFile{}, false, err
+					}
+					return SignatureFile{}, false, s.err
+				}
+				break
+			}
+			if hasDuplicateFastAttrs(child.attrs) {
+				return SignatureFile{}, false, nil
+			}
+			switch string(child.local) {
+			case "SignedValue":
+				v, vOK := s.readCharData(child)
+				if !vOK {
+					return SignatureFile{}, false, s.err
+				}
+				res.SignedValue = v
+			case "SignedInfo":
+				if !child.selfEnd {
+					for {
+						sub, subOK := s.nextStrictChildOrEnd(child.fullName)
+						if !subOK {
+							if s.failed {
+								return SignatureFile{}, false, s.err
+							}
+							break
+						}
+						if hasDuplicateFastAttrs(sub.attrs) {
+							return SignatureFile{}, false, nil
+						}
+						switch string(sub.local) {
+						case "Seal":
+							if !sub.selfEnd {
+								for {
+									locTag, locOK := s.nextStrictChildOrEnd(sub.fullName)
+									if !locOK {
+										if s.failed {
+											return SignatureFile{}, false, s.err
+										}
+										break
+									}
+									if hasDuplicateFastAttrs(locTag.attrs) {
+										return SignatureFile{}, false, nil
+									}
+									if string(locTag.local) == "BaseLoc" {
+										v, vOK := s.readCharData(locTag)
+										if !vOK {
+											return SignatureFile{}, false, s.err
+										}
+										res.SignedInfo.Seal.BaseLoc = v
+									} else if !s.skipElement(locTag) {
+										return SignatureFile{}, false, s.err
+									}
+								}
+							}
+							s.popNS(sub.nsMark)
+						case "StampAnnot":
+							var stamp SignatureStamp
+							for _, a := range sub.attrs {
+								switch string(a.local) {
+								case "ID":
+									v, vOK := s.decodeAttr(a.val)
+									if !vOK {
+										return SignatureFile{}, false, nil
+									}
+									stamp.ID = v
+								case "PageRef":
+									v, vOK := s.decodeAttrIntern(a.val)
+									if !vOK {
+										return SignatureFile{}, false, nil
+									}
+									stamp.PageRef = v
+								case "Boundary":
+									v, vOK := s.decodeAttr(a.val)
+									if !vOK {
+										return SignatureFile{}, false, nil
+									}
+									stamp.Boundary = v
+								case "Clip":
+									v, vOK := s.decodeAttr(a.val)
+									if !vOK {
+										return SignatureFile{}, false, nil
+									}
+									stamp.Clip = v
+								}
+							}
+							if !s.skipElement(sub) {
+								return SignatureFile{}, false, s.err
+							}
+							res.SignedInfo.StampAnnot = append(res.SignedInfo.StampAnnot, stamp)
+						default:
+							if !s.skipElement(sub) {
+								return SignatureFile{}, false, s.err
+							}
+						}
+					}
+				}
+				s.popNS(child.nsMark)
+			default:
+				if !s.skipElement(child) {
+					return SignatureFile{}, false, s.err
+				}
+			}
+		}
+		s.popNS(root.nsMark)
+	}
+	if !s.skipTrailingMisc() {
+		if err := ctx.Err(); err != nil {
+			return SignatureFile{}, false, err
+		}
+		return SignatureFile{}, false, s.err
+	}
+	return res, true, nil
+}
+
 // lookupNS 按命名空间栈自顶向下解析前缀对应的URI
 // 入参: prefix 命名空间前缀，空切片表示默认命名空间
 // 返回: string 命名空间URI
@@ -407,37 +1802,6 @@ func (s *fastXMLScanner) decodeAttrIntern(raw []byte) (string, bool) {
 		}
 	}
 	return s.decodeAttr(raw)
-}
-
-// validFastXMLControlBytes 校验字节切片不含XML 1.0非法控制字符
-// 入参: raw 原始字节切片
-// 返回: bool 是否不含非法控制字节
-func validFastXMLControlBytes(raw []byte) bool {
-	for _, b := range raw {
-		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-			return false
-		}
-	}
-	return true
-}
-
-// validFastXMLAttrEntities 校验属性值中的全部实体引用均合法
-// 入参: raw 属性值原始字节切片
-// 返回: bool 是否全部实体合法
-func validFastXMLAttrEntities(raw []byte) bool {
-	for i := 0; i < len(raw); {
-		rel := bytes.IndexByte(raw[i:], '&')
-		if rel < 0 {
-			return true
-		}
-		i += rel
-		_, adv, ok := decodeXMLEntity(raw[i:])
-		if !ok {
-			return false
-		}
-		i += adv
-	}
-	return true
 }
 
 // skipWS 跳过XML空白字符
@@ -991,12 +2355,6 @@ func (s *fastXMLScanner) parseStartTag(startPos int) (fastXMLTag, bool) {
 	}
 	nsMark := len(s.ns)
 	s.attrPool = s.attrPool[:0]
-	type prefixedAttr struct {
-		prefix []byte
-		local  []byte
-	}
-	var prefixedBuf [8]prefixedAttr
-	prefixedLen := 0
 	selfEnd := false
 	for {
 		wsStart := p
@@ -1117,14 +2475,9 @@ func (s *fastXMLScanner) parseStartTag(startPos int) (fastXMLTag, bool) {
 				s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
 				continue
 			}
-			if hasAmp || prefixedLen >= len(prefixedBuf) {
-				s.popNS(nsMark)
-				s.failed = true
-				return fastXMLTag{}, false
-			}
-			prefixedBuf[prefixedLen] = prefixedAttr{prefix: aPrefix, local: aLocal}
-			prefixedLen++
-			continue
+			s.popNS(nsMark)
+			s.failed = true
+			return fastXMLTag{}, false
 		}
 		aLocal := d[aStart:aEnd]
 		if len(aLocal) == 5 && string(aLocal) == "xmlns" {
@@ -1152,25 +2505,6 @@ func (s *fastXMLScanner) parseStartTag(startPos int) (fastXMLTag, bool) {
 		s.popNS(nsMark)
 		s.failed = true
 		return fastXMLTag{}, false
-	}
-	if prefixedLen > 0 {
-		var resolvedURI [8]string
-		for i := 0; i < prefixedLen; i++ {
-			uri := s.lookupNS(prefixedBuf[i].prefix)
-			if uri == "" {
-				s.popNS(nsMark)
-				s.failed = true
-				return fastXMLTag{}, false
-			}
-			resolvedURI[i] = uri
-			for j := 0; j < i; j++ {
-				if resolvedURI[j] == uri && bytes.Equal(prefixedBuf[j].local, prefixedBuf[i].local) {
-					s.popNS(nsMark)
-					s.failed = true
-					return fastXMLTag{}, false
-				}
-			}
-		}
 	}
 	s.pos = p
 	space := s.lookupNS(prefix)
@@ -3999,469 +5333,6 @@ func (s *fastXMLScanner) decodeClips(tag fastXMLTag) (*Clips, bool) {
 	}
 }
 
-// decodeXMLAttrValue 解码XML属性值字节，保留\t与\n并展开标准与数字字符实体以与Go encoding/xml等价
-// 入参: raw 原始属性值字节
-// 返回: string 解码后字符串, bool 是否合法
-func decodeXMLAttrValue(raw []byte) (string, bool) {
-	if len(raw) == 0 {
-		return "", true
-	}
-	hasSpecial := false
-	for _, b := range raw {
-		if b == '&' || b == '\r' {
-			hasSpecial = true
-			break
-		}
-	}
-	if !hasSpecial {
-		return string(raw), true
-	}
-	var out strings.Builder
-	out.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		b := raw[i]
-		if b == '\r' {
-			out.WriteByte('\n')
-			if i+1 < len(raw) && raw[i+1] == '\n' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if b == '&' {
-			r, adv, ok := decodeXMLEntity(raw[i:])
-			if !ok {
-				return "", false
-			}
-			out.WriteRune(r)
-			i += adv
-			continue
-		}
-		out.WriteByte(b)
-		i++
-	}
-	return out.String(), true
-}
-
-// decodeXMLTextChunk 解码XML文本区段，统一CRLF/CR为LF、校验非法序列并展开实体引用
-// 入参: raw 原始文本区段字节
-// 返回: string 解码后文本, bool 是否合法
-func decodeXMLTextChunk(raw []byte) (string, bool) {
-	if len(raw) == 0 {
-		return "", true
-	}
-	hasSpecial := false
-	for i, b := range raw {
-		if b == '&' || b == '\r' {
-			hasSpecial = true
-		} else if b == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
-			return "", false
-		} else if b < 0x20 && b != '\t' && b != '\n' {
-			return "", false
-		}
-	}
-	if !hasSpecial {
-		return string(raw), true
-	}
-	var out strings.Builder
-	out.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		b := raw[i]
-		if b == '\r' {
-			out.WriteByte('\n')
-			if i+1 < len(raw) && raw[i+1] == '\n' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		if b == '&' {
-			r, adv, ok := decodeXMLEntity(raw[i:])
-			if !ok {
-				return "", false
-			}
-			out.WriteRune(r)
-			i += adv
-			continue
-		}
-		out.WriteByte(b)
-		i++
-	}
-	return out.String(), true
-}
-
-// normalizeXMLNewlines 将CDATA中的CRLF与单独CR统一规范化为LF
-// 入参: raw 原始字节
-// 返回: string 规范化文本
-func normalizeXMLNewlines(raw []byte) string {
-	var out strings.Builder
-	out.Grow(len(raw))
-	for i := 0; i < len(raw); {
-		if raw[i] == '\r' {
-			out.WriteByte('\n')
-			if i+1 < len(raw) && raw[i+1] == '\n' {
-				i += 2
-			} else {
-				i++
-			}
-			continue
-		}
-		out.WriteByte(raw[i])
-		i++
-	}
-	return out.String()
-}
-
-// isXML10Char 判断码点是否位于XML 1.0规范允许的合法字符范围内
-// 入参: r Unicode码点
-// 返回: bool 是否合法
-func isXML10Char(r rune) bool {
-	return r == 0x09 || r == 0x0A || r == 0x0D ||
-		r >= 0x20 && r <= 0xD7FF ||
-		r >= 0xE000 && r <= 0xFFFD ||
-		r >= 0x10000 && r <= 0x10FFFF
-}
-
-// decodeXMLEntity 解析标准XML预定义实体及十进制、小写十六进制数字字符引用，代理项按Go encoding/xml转为U+FFFD，非法控制码点与越界码点回退标准库
-// 入参: raw 以'&'开头的切片
-// 返回: rune 解码字符, int 消耗字节数, bool 是否为受支持的合法实体
-func decodeXMLEntity(raw []byte) (rune, int, bool) {
-	semi := bytes.IndexByte(raw, ';')
-	if semi < 2 || semi > 12 {
-		return 0, 0, false
-	}
-	name := raw[1:semi]
-	adv := semi + 1
-	if name[0] == '#' {
-		var code uint64
-		var err error
-		if len(name) >= 2 && name[1] == 'x' {
-			if len(name) < 3 {
-				return 0, 0, false
-			}
-			code, err = strconv.ParseUint(string(name[2:]), 16, 64)
-		} else {
-			if len(name) < 2 {
-				return 0, 0, false
-			}
-			code, err = strconv.ParseUint(string(name[1:]), 10, 64)
-		}
-		if err != nil || code > utf8.MaxRune {
-			return 0, 0, false
-		}
-		r := rune(code)
-		if r >= 0xD800 && r <= 0xDFFF {
-			return utf8.RuneError, adv, true
-		}
-		if !isXML10Char(r) {
-			return 0, 0, false
-		}
-		return r, adv, true
-	}
-	switch string(name) {
-	case "lt":
-		return '<', adv, true
-	case "gt":
-		return '>', adv, true
-	case "amp":
-		return '&', adv, true
-	case "quot":
-		return '"', adv, true
-	case "apos":
-		return '\'', adv, true
-	default:
-		return 0, 0, false
-	}
-}
-
-// trimRightASCIIWhitespace 内联裁剪尾部ASCII空白字符，替代bytes.TrimRight热路径开销
-// 入参: b 字节切片
-// 返回: []byte 裁剪后的切片视图
-func trimRightASCIIWhitespace(b []byte) []byte {
-	for len(b) > 0 {
-		switch b[len(b)-1] {
-		case ' ', '\t', '\r', '\n':
-			b = b[:len(b)-1]
-		default:
-			return b
-		}
-	}
-	return b
-}
-
-// trimASCIIWhitespace 内联裁剪首尾ASCII空白字符
-// 入参: b 字节切片
-// 返回: []byte 裁剪后的切片视图
-func trimASCIIWhitespace(b []byte) []byte {
-	for len(b) > 0 {
-		switch b[0] {
-		case ' ', '\t', '\r', '\n':
-			b = b[1:]
-		default:
-			return trimRightASCIIWhitespace(b)
-		}
-	}
-	return b
-}
-
-// parseFastASCIIFloat 无分配解析常规十进制浮点字节，在15位有效数字内与strconv.ParseFloat逐位等价
-// 入参: b 已裁剪首尾空白的字节切片
-// 返回: float64 浮点值, bool 是否命中快速路径
-func parseFastASCIIFloat(b []byte) (float64, bool) {
-	return parseOFDFastFloatCore(b)
-}
-
-// parseFastASCIIInt 无分配解析常规十进制整数字节
-// 入参: b 已裁剪首尾空白的字节切片
-// 返回: int 整数值, bool 是否命中快速路径
-func parseFastASCIIInt(b []byte) (int, bool) {
-	n := len(b)
-	if n == 0 || n > 18 {
-		return 0, false
-	}
-	i := 0
-	neg := false
-	switch b[0] {
-	case '-':
-		neg = true
-		i = 1
-	case '+':
-		i = 1
-	}
-	if i >= n {
-		return 0, false
-	}
-	var v int64
-	for ; i < n; i++ {
-		c := b[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		v = v*10 + int64(c-'0')
-	}
-	if neg {
-		v = -v
-	}
-	if strconv.IntSize == 32 && (v < -1<<31 || v > 1<<31-1) {
-		return 0, false
-	}
-	return int(v), true
-}
-
-// parseFastXMLFloat 零分配解析常见XML浮点属性字节，含实体或超长科学计数法时回退标准库
-// 入参: raw 属性值字节
-// 返回: float64 浮点值, bool 是否解析成功
-func parseFastXMLFloat(raw []byte) (float64, bool) {
-	if bytes.IndexByte(raw, '&') >= 0 {
-		s, ok := decodeXMLAttrValue(raw)
-		if !ok {
-			return 0, false
-		}
-		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-		return v, err == nil
-	}
-	trimmed := trimASCIIWhitespace(raw)
-	if len(trimmed) == 0 {
-		return 0, false
-	}
-	if v, ok := parseFastASCIIFloat(trimmed); ok {
-		return v, true
-	}
-	v, err := strconv.ParseFloat(string(trimmed), 64)
-	return v, err == nil
-}
-
-// parseFastXMLInt 零分配解析XML整数属性字节
-// 入参: raw 属性值字节
-// 返回: int 整数值, bool 是否解析成功
-func parseFastXMLInt(raw []byte) (int, bool) {
-	if bytes.IndexByte(raw, '&') >= 0 {
-		s, ok := decodeXMLAttrValue(raw)
-		if !ok {
-			return 0, false
-		}
-		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 0)
-		return int(v), err == nil
-	}
-	trimmed := trimASCIIWhitespace(raw)
-	if len(trimmed) == 0 {
-		return 0, false
-	}
-	if v, ok := parseFastASCIIInt(trimmed); ok {
-		return v, true
-	}
-	v, err := strconv.ParseInt(string(trimmed), 10, 0)
-	return int(v), err == nil
-}
-
-// parseFastXMLBool 零分配解析XML布尔属性字节
-// 入参: raw 属性值字节
-// 返回: bool 布尔值, bool 是否解析成功
-func parseFastXMLBool(raw []byte) (bool, bool) {
-	if bytes.IndexByte(raw, '&') >= 0 {
-		s, ok := decodeXMLAttrValue(raw)
-		if !ok {
-			return false, false
-		}
-		v, err := strconv.ParseBool(strings.TrimSpace(s))
-		return v, err == nil
-	}
-	trimmed := trimASCIIWhitespace(raw)
-	if len(trimmed) == 4 && string(trimmed) == "true" {
-		return true, true
-	}
-	if len(trimmed) == 5 && string(trimmed) == "false" {
-		return false, true
-	}
-	v, err := strconv.ParseBool(string(trimmed))
-	return v, err == nil
-}
-
-// countTextCodeRunes 零分配统计TextCode文本解码后的字符数，仅在含反斜杠转义时回退完整解码
-// 入参: value 文本编码字符串
-// 返回: int 字符数量
-func countTextCodeRunes(value string) int {
-	if strings.ContainsAny(value, "\r\n") {
-		value = strings.TrimSpace(value)
-	}
-	if strings.IndexByte(value, '\\') >= 0 {
-		return len(textCodeRunes(value))
-	}
-	return utf8.RuneCountInString(value)
-}
-
-// countASCIIFields 零分配统计以空白分隔的词段数量，遇非ASCII字节回退strings.Fields保证等价
-// 入参: s 原始字符串
-// 返回: int 词段数量
-func countASCIIFields(s string) int {
-	count := 0
-	inField := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= utf8.RuneSelf {
-			return len(strings.Fields(s))
-		}
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
-			inField = false
-		} else if !inField {
-			inField = true
-			count++
-		}
-	}
-	return count
-}
-
-// decodePageAnnotFast 在标准UTF-8分页注释XML上执行零反射流式解码，遇非常规语法返回false以回退标准库
-// 入参: ctx 取消Context, data 分页注释XML字节
-// 返回: PageAnnot 分页注释模型, bool 是否完成快速解码, error 取消错误
-func decodePageAnnotFast(ctx context.Context, data []byte) (PageAnnot, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return PageAnnot{}, false, err
-	}
-	if len(data) < 11 {
-		return PageAnnot{}, false, nil
-	}
-	pos := 0
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		pos = 3
-	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
-		return PageAnnot{}, false, nil
-	}
-	s := fastXMLScannerPool.Get().(*fastXMLScanner)
-	s.ctx = ctx
-	s.data = data
-	s.pos = pos
-	s.ns = s.ns[:0]
-	s.attrPool = s.attrPool[:0]
-	s.localArena = graphicObjectArena{}
-	s.arena = &s.localArena
-	s.internLen = 0
-	s.scratchCodes = s.scratchCodes[:0]
-	s.scratchPending = s.scratchPending[:0]
-	s.scratchCG = s.scratchCG[:0]
-	s.scratchOffsets = s.scratchOffsets[:0]
-	s.scratchLengths = s.scratchLengths[:0]
-	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
-	s.failed = false
-	s.err = nil
-	defer func() {
-		s.ctx = nil
-		s.data = nil
-		s.arena = nil
-		s.localArena = graphicObjectArena{}
-		clear(s.ns[:cap(s.ns)])
-		s.ns = s.ns[:0]
-		clear(s.attrPool[:cap(s.attrPool)])
-		s.attrPool = s.attrPool[:0]
-		clear(s.intern[:s.internLen])
-		s.internLen = 0
-		clear(s.scratchCodes[:cap(s.scratchCodes)])
-		s.scratchCodes = s.scratchCodes[:0]
-		clear(s.scratchPending[:cap(s.scratchPending)])
-		s.scratchPending = s.scratchPending[:0]
-		clear(s.scratchCG[:cap(s.scratchCG)])
-		s.scratchCG = s.scratchCG[:0]
-		s.scratchOffsets = s.scratchOffsets[:0]
-		s.scratchLengths = s.scratchLengths[:0]
-		if cap(s.textScratch) > 64<<10 {
-			s.textScratch = nil
-		} else {
-			s.textScratch = s.textScratch[:0]
-		}
-		if cap(s.chunkScratch) > 64<<10 {
-			s.chunkScratch = nil
-		} else {
-			s.chunkScratch = s.chunkScratch[:0]
-		}
-		s.clipDepth = 0
-		s.patternDepth = 0
-		s.err = nil
-		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
-			fastXMLScannerPool.Put(s)
-		}
-	}()
-	root, ok := s.nextStartTag()
-	if !ok {
-		return PageAnnot{}, false, s.err
-	}
-	if string(root.local) != "PageAnnot" {
-		return PageAnnot{}, false, nil
-	}
-	pageAnnot := PageAnnot{XMLName: xml.Name{Space: root.space, Local: string(root.local)}}
-	if !root.selfEnd {
-		parentName := pageAnnot.XMLName
-		for {
-			child, childOK := s.nextChildOrEnd(root.fullName)
-			if !childOK {
-				if s.failed {
-					return PageAnnot{}, false, s.err
-				}
-				break
-			}
-			if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Annot" {
-				if !s.skipElement(child) {
-					return PageAnnot{}, false, s.err
-				}
-				continue
-			}
-			annot, aOK := s.decodeAnnotation(child)
-			if !aOK {
-				return PageAnnot{}, false, s.err
-			}
-			pageAnnot.Annot = append(pageAnnot.Annot, annot)
-		}
-		s.popNS(root.nsMark)
-	}
-	if !s.skipTrailingMisc() {
-		return PageAnnot{}, false, s.err
-	}
-	return pageAnnot, true, nil
-}
-
 // decodeAnnotation 零反射解析单个Annot元素及其Remark、Parameters与Appearance子节点
 // 入参: tag Annot起始标签
 // 返回: Annotation 批注模型, bool 是否成功
@@ -4685,105 +5556,6 @@ func (cfg *streamPageTextConfig) close() {
 		cfg.pageResUnbind()
 		cfg.pageResUnbind = nil
 	}
-}
-
-// appendStreamTextBytes 向目标文本缓冲追加一段非空文本并自动插入对象间换行分隔符
-// 入参: dst 目标输出缓冲, raw 待写入UTF-8字节切片
-func appendStreamTextBytes(dst *bytes.Buffer, raw []byte) {
-	if len(raw) == 0 {
-		return
-	}
-	if dst.Len() > 0 {
-		dst.WriteByte('\n')
-	}
-	dst.Write(raw)
-}
-
-// appendStreamTextString 向目标文本缓冲追加一段非空字符串并自动插入对象间换行分隔符
-// 入参: dst 目标输出缓冲, raw 待写入UTF-8字符串
-func appendStreamTextString(dst *bytes.Buffer, raw string) {
-	if raw == "" {
-		return
-	}
-	if dst.Len() > 0 {
-		dst.WriteByte('\n')
-	}
-	dst.WriteString(raw)
-}
-
-// containsPlaceholderBytes 检查UTF-8字节切片是否包含U+00A4占位字符(0xC2 0xA4)
-// 入参: b 待检字节切片
-// 返回: bool 是否包含U+00A4
-func containsPlaceholderBytes(b []byte) bool {
-	for i := 0; i+1 < len(b); i++ {
-		if b[i] == 0xC2 && b[i+1] == 0xA4 {
-			return true
-		}
-	}
-	return false
-}
-
-// boxHasNonPositiveSizeBytes 零分配纯字节检测原始Boundary属性宽或高是否非正
-// 入参: raw 原始Boundary字节切片
-// 返回: bool 是否合法且宽或高<=0
-func boxHasNonPositiveSizeBytes(raw []byte) bool {
-	if len(raw) == 0 || bytes.IndexByte(raw, '&') >= 0 {
-		return false
-	}
-	end := len(raw)
-	for end > 0 && (raw[end-1] == ' ' || raw[end-1] == '\t' || raw[end-1] == '\r' || raw[end-1] == '\n') {
-		end--
-	}
-	if end == 0 {
-		return false
-	}
-	hStart := end
-	for hStart > 0 && raw[hStart-1] != ' ' && raw[hStart-1] != '\t' && raw[hStart-1] != '\r' && raw[hStart-1] != '\n' {
-		hStart--
-	}
-	hRaw := raw[hStart:end]
-	wEnd := hStart
-	for wEnd > 0 && (raw[wEnd-1] == ' ' || raw[wEnd-1] == '\t' || raw[wEnd-1] == '\r' || raw[wEnd-1] == '\n') {
-		wEnd--
-	}
-	if wEnd == 0 {
-		return false
-	}
-	wStart := wEnd
-	for wStart > 0 && raw[wStart-1] != ' ' && raw[wStart-1] != '\t' && raw[wStart-1] != '\r' && raw[wStart-1] != '\n' {
-		wStart--
-	}
-	wRaw := raw[wStart:wEnd]
-	isSimplePositive := func(b []byte) bool {
-		if len(b) == 0 {
-			return false
-		}
-		hasNonZero := false
-		seenDot := false
-		for _, c := range b {
-			if c >= '1' && c <= '9' {
-				hasNonZero = true
-			} else if c == '0' {
-			} else if c == '.' && !seenDot {
-				seenDot = true
-			} else {
-				return false
-			}
-		}
-		return hasNonZero
-	}
-	if isSimplePositive(wRaw) && isSimplePositive(hRaw) {
-		return false
-	}
-	box, err := ParseBox(string(raw))
-	return err == nil && (box.W <= 0 || box.H <= 0)
-}
-
-// ofdXMLChildSpace 零分配判断子节点命名空间是否属于同一OFD结构，避免为xml.Name构造string
-// 入参: parentSpace 父元素命名空间, childSpace 子元素命名空间
-// 返回: bool 是否属于同一OFD结构
-func ofdXMLChildSpace(parentSpace, childSpace string) bool {
-	return classifyOFDNamespace(childSpace) != ofdXMLUnknown || childSpace == parentSpace
 }
 
 // tryFastSkipTextSubElement 在零DOM流式文本扫描时免属性解析跳过TextObject内非TextCode子节点
@@ -5064,68 +5836,6 @@ func (s *fastXMLScanner) readCharDataBytes(tag fastXMLTag, dst []byte) ([]byte, 
 	}
 	s.failed = true
 	return nil, false
-}
-
-// appendNormalizedXMLNewlines 按XML 1.0规范将\r\n与孤立\r归一化为\n追加至dst
-// 入参: dst 目标切片, raw 原始字节
-// 返回: []byte 追加结果
-func appendNormalizedXMLNewlines(dst, raw []byte) []byte {
-	if bytes.IndexByte(raw, '\r') < 0 {
-		return append(dst, raw...)
-	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\r' {
-			if i+1 < len(raw) && raw[i+1] == '\n' {
-				i++
-			}
-			dst = append(dst, '\n')
-			continue
-		}
-		dst = append(dst, raw[i])
-	}
-	return dst
-}
-
-// appendDecodedXMLTextBytes 零字符串分配解码XML字符数据实体与换行并追加至dst，同时校验非法序列
-// 入参: dst 目标切片, raw 原始字符数据切片
-// 返回: []byte 解码后字节切片, bool 是否合法
-func appendDecodedXMLTextBytes(dst, raw []byte) ([]byte, bool) {
-	hasAmp := false
-	for i, b := range raw {
-		if b == '&' {
-			hasAmp = true
-		} else if b == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
-			return nil, false
-		} else if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-			return nil, false
-		}
-	}
-	if !hasAmp {
-		return appendNormalizedXMLNewlines(dst, raw), true
-	}
-	for i := 0; i < len(raw); {
-		b := raw[i]
-		if b == '&' {
-			r, n, ok := decodeXMLEntity(raw[i:])
-			if !ok {
-				return nil, false
-			}
-			dst = utf8.AppendRune(dst, r)
-			i += n
-			continue
-		}
-		if b == '\r' {
-			if i+1 < len(raw) && raw[i+1] == '\n' {
-				i++
-			}
-			dst = append(dst, '\n')
-			i++
-			continue
-		}
-		dst = append(dst, b)
-		i++
-	}
-	return dst, true
 }
 
 // streamExtractPageText 直接从池化XML字节单遍流式提取页面纯文本，跳过所有非文本图元与DOM构造，遇复杂编码或异常安全回退
@@ -5713,85 +6423,6 @@ func (s *fastXMLScanner) streamCompositeObject(tag fastXMLTag, cfg *streamPageTe
 	return true
 }
 
-// streamExtractCompositeUnitText 递归遍历内存复合图元定义中的文本对象并直接写入纯文本缓冲
-// 入参: r 渲染器, unit 复合图元定义, dst 输出缓冲, refs 循环引用检测表指针
-// 返回: error 循环引用或文本提取错误
-func streamExtractCompositeUnitText(r *Renderer, unit *CompositeGraphicUnit, dst *bytes.Buffer, refs *map[*CompositeGraphicUnit]bool) error {
-	if unit == nil {
-		return nil
-	}
-	if *refs != nil && (*refs)[unit] {
-		return fmt.Errorf("cyclic composite resource %q", unit.ID)
-	}
-	if *refs == nil {
-		*refs = make(map[*CompositeGraphicUnit]bool, 4)
-	}
-	(*refs)[unit] = true
-	defer delete(*refs, unit)
-	for member := range unit.objects() {
-		switch member.Type {
-		case "TextObject":
-			if member.TextObject == nil {
-				continue
-			}
-			if member.TextObject.Visible != nil && !*member.TextObject.Visible {
-				continue
-			}
-			pos, err := r.positionText(*member.TextObject, RenderState{}, textPosContentOnly)
-			if err != nil {
-				return err
-			}
-			appendStreamTextString(dst, pos.Run.Text)
-		case "CompositeObject":
-			if member.CompositeObject == nil {
-				continue
-			}
-			if member.CompositeObject.Visible != nil && !*member.CompositeObject.Visible {
-				continue
-			}
-			if member.CompositeObject.Boundary != "" && boxHasNonPositiveSize(member.CompositeObject.Boundary) {
-				continue
-			}
-			if member.CompositeObject.ResourceID != "" {
-				if sub := r.compositeDefinition(member.CompositeObject.ResourceID); sub != nil {
-					if err := streamExtractCompositeUnitText(r, sub, dst, refs); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// parseFirstFastFloatBytes 零分配解析坐标字节切片的首个有限浮点值，遇实体或压缩格式标记回退
-// 入参: raw 原始坐标属性字节切片
-// 返回: float64 首个数值, bool 是否解析出有限数, bool 是否需回退精确路径
-func parseFirstFastFloatBytes(raw []byte) (float64, bool, bool) {
-	if len(raw) == 0 {
-		return 0, false, false
-	}
-	if bytes.IndexByte(raw, '&') >= 0 || bytes.IndexByte(raw, 'g') >= 0 {
-		return 0, false, true
-	}
-	i := 0
-	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
-		i++
-	}
-	if i >= len(raw) {
-		return 0, false, false
-	}
-	j := i
-	for j < len(raw) && raw[j] != ' ' && raw[j] != '\t' && raw[j] != '\r' && raw[j] != '\n' {
-		j++
-	}
-	v, ok := parseFastXMLFloat(raw[i:j])
-	if !ok || !finite(v) {
-		return 0, false, true
-	}
-	return v, true, false
-}
-
 // streamTextObject 零DOM流式扫描TextObject，单段与常规多段文本零分配直接写出，遇缩进换行或占位符无缝回退精确路径
 // 入参: tag TextObject起始标签, cfg 页面流式配置, dst 输出缓冲
 // 返回: bool 是否成功扫描
@@ -6169,152 +6800,6 @@ func (s *fastXMLScanner) streamTextObject(tag fastXMLTag, cfg *streamPageTextCon
 	}
 	appendStreamTextString(dst, pos.Run.Text)
 	return true
-}
-
-// decodeResFast 在标准UTF-8资源XML上执行零反射流式解码，遇特殊编码或异常语法返回false以回退标准库
-// 入参: ctx 取消Context, data 资源XML原始字节
-// 返回: Res 资源结构, bool 是否完成快速解码, error 取消错误
-func decodeResFast(ctx context.Context, data []byte) (Res, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return Res{}, false, err
-	}
-	if len(data) < 7 {
-		return Res{}, false, nil
-	}
-	pos := 0
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		pos = 3
-	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
-		return Res{}, false, nil
-	}
-	s := fastXMLScannerPool.Get().(*fastXMLScanner)
-	s.ctx = ctx
-	s.data = data
-	s.pos = pos
-	s.ns = s.ns[:0]
-	s.attrPool = s.attrPool[:0]
-	s.localArena = graphicObjectArena{}
-	s.arena = &s.localArena
-	s.internLen = 0
-	s.scratchCodes = s.scratchCodes[:0]
-	s.scratchPending = s.scratchPending[:0]
-	s.scratchCG = s.scratchCG[:0]
-	s.scratchOffsets = s.scratchOffsets[:0]
-	s.scratchLengths = s.scratchLengths[:0]
-	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
-	s.failed = false
-	s.err = nil
-	defer func() {
-		s.ctx = nil
-		s.data = nil
-		s.arena = nil
-		s.localArena = graphicObjectArena{}
-		clear(s.ns[:cap(s.ns)])
-		s.ns = s.ns[:0]
-		clear(s.attrPool[:cap(s.attrPool)])
-		s.attrPool = s.attrPool[:0]
-		clear(s.intern[:s.internLen])
-		s.internLen = 0
-		clear(s.scratchCodes[:cap(s.scratchCodes)])
-		s.scratchCodes = s.scratchCodes[:0]
-		clear(s.scratchPending[:cap(s.scratchPending)])
-		s.scratchPending = s.scratchPending[:0]
-		clear(s.scratchCG[:cap(s.scratchCG)])
-		s.scratchCG = s.scratchCG[:0]
-		s.scratchOffsets = s.scratchOffsets[:0]
-		s.scratchLengths = s.scratchLengths[:0]
-		if cap(s.textScratch) > 64<<10 {
-			s.textScratch = nil
-		} else {
-			s.textScratch = s.textScratch[:0]
-		}
-		if cap(s.chunkScratch) > 64<<10 {
-			s.chunkScratch = nil
-		} else {
-			s.chunkScratch = s.chunkScratch[:0]
-		}
-		s.clipDepth = 0
-		s.patternDepth = 0
-		s.err = nil
-		if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
-			fastXMLScannerPool.Put(s)
-		}
-	}()
-	root, ok := s.nextStartTag()
-	if !ok || s.failed || string(root.local) != "Res" {
-		if s.err != nil {
-			return Res{}, false, s.err
-		}
-		if err := ctx.Err(); err != nil {
-			return Res{}, false, err
-		}
-		return Res{}, false, nil
-	}
-	res := Res{XMLName: xml.Name{Space: root.space, Local: "Res"}}
-	for _, a := range root.attrs {
-		if string(a.local) == "BaseLoc" {
-			v, decOK := s.decodeAttrIntern(a.val)
-			if !decOK {
-				return Res{}, false, nil
-			}
-			res.BaseLoc = v
-			break
-		}
-	}
-	if !root.selfEnd {
-		parentName := res.XMLName
-		for {
-			child, childOK := s.nextChildOrEnd(root.fullName)
-			if !childOK {
-				if s.failed {
-					return Res{}, false, s.err
-				}
-				break
-			}
-			if !ofdXMLChild(parentName, xml.Name{Space: child.space, Local: string(child.local)}) {
-				if !s.skipElement(child) {
-					return Res{}, false, s.err
-				}
-				continue
-			}
-			switch string(child.local) {
-			case "ColorSpaces":
-				if !s.decodeResColorSpaces(child, &res.ColorSpaces.ColorSpace) {
-					return Res{}, false, s.err
-				}
-			case "Fonts":
-				if !s.decodeResFonts(child, &res.Fonts.Font) {
-					return Res{}, false, s.err
-				}
-			case "MultiMedias":
-				if !s.decodeResMultiMedias(child, &res.MultiMedias.MultiMedia) {
-					return Res{}, false, s.err
-				}
-			case "DrawParams":
-				if !s.decodeResDrawParams(child, &res.DrawParams.DrawParam) {
-					return Res{}, false, s.err
-				}
-			case "CompositeGraphicUnits":
-				if !s.decodeResCompositeUnits(child, &res.CompositeGraphicUnits.CompositeGraphicUnit) {
-					return Res{}, false, s.err
-				}
-			default:
-				if !s.skipElement(child) {
-					return Res{}, false, s.err
-				}
-			}
-		}
-		s.popNS(root.nsMark)
-	}
-	if !s.skipTrailingMisc() {
-		if err := ctx.Err(); err != nil {
-			return Res{}, false, err
-		}
-		return Res{}, false, s.err
-	}
-	return res, true, nil
 }
 
 // decodeResColorSpaces 零反射解码ColorSpaces集合
@@ -6911,104 +7396,6 @@ func (s *fastXMLScanner) decodeResCompositeChildren(parent fastXMLTag, cgu *Comp
 	}
 }
 
-// acquireFastXMLScanner 校验UTF-8输入并从对象池借用初始化完成的快速XML扫描器
-// 入参: ctx 取消Context, data 原始XML字节, minLen 最小有效长度
-// 返回: *fastXMLScanner 扫描器, bool 是否可执行快速解码, error 取消错误
-func acquireFastXMLScanner(ctx context.Context, data []byte, minLen int) (*fastXMLScanner, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	if len(data) < minLen {
-		return nil, false, nil
-	}
-	pos := 0
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		pos = 3
-	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
-		return nil, false, nil
-	}
-	s := fastXMLScannerPool.Get().(*fastXMLScanner)
-	s.ctx = ctx
-	s.data = data
-	s.pos = pos
-	s.ns = s.ns[:0]
-	s.attrPool = s.attrPool[:0]
-	s.localArena = graphicObjectArena{}
-	s.arena = &s.localArena
-	s.internLen = 0
-	s.scratchCodes = s.scratchCodes[:0]
-	s.scratchPending = s.scratchPending[:0]
-	s.scratchCG = s.scratchCG[:0]
-	s.scratchOffsets = s.scratchOffsets[:0]
-	s.scratchLengths = s.scratchLengths[:0]
-	s.steps = 0
-	s.clipDepth = 0
-	s.patternDepth = 0
-	s.failed = false
-	s.err = nil
-	return s, true, nil
-}
-
-// releaseFastXMLScanner 清理扫描器引用并归还全局对象池
-// 入参: s 待归还扫描器
-func releaseFastXMLScanner(s *fastXMLScanner) {
-	s.ctx = nil
-	s.data = nil
-	s.arena = nil
-	s.localArena = graphicObjectArena{}
-	clear(s.ns[:cap(s.ns)])
-	s.ns = s.ns[:0]
-	clear(s.attrPool[:cap(s.attrPool)])
-	s.attrPool = s.attrPool[:0]
-	clear(s.intern[:s.internLen])
-	s.internLen = 0
-	clear(s.scratchCodes[:cap(s.scratchCodes)])
-	s.scratchCodes = s.scratchCodes[:0]
-	clear(s.scratchPending[:cap(s.scratchPending)])
-	s.scratchPending = s.scratchPending[:0]
-	clear(s.scratchCG[:cap(s.scratchCG)])
-	s.scratchCG = s.scratchCG[:0]
-	s.scratchOffsets = s.scratchOffsets[:0]
-	s.scratchLengths = s.scratchLengths[:0]
-	if cap(s.textScratch) > 64<<10 {
-		s.textScratch = nil
-	} else {
-		s.textScratch = s.textScratch[:0]
-	}
-	if cap(s.chunkScratch) > 64<<10 {
-		s.chunkScratch = nil
-	} else {
-		s.chunkScratch = s.chunkScratch[:0]
-	}
-	s.clipDepth = 0
-	s.patternDepth = 0
-	s.err = nil
-	if cap(s.scratchCodes) <= 1024 && cap(s.scratchPending) <= 1024 && cap(s.attrPool) <= 512 {
-		fastXMLScannerPool.Put(s)
-	}
-}
-
-// hasDuplicateFastAttrs 检查单个标签属性列表是否存在重复本地属性名或过多属性，触发时回退标准库
-// 入参: attrs 属性列表
-// 返回: bool 是否存在重复或超限
-func hasDuplicateFastAttrs(attrs []fastXMLAttr) bool {
-	n := len(attrs)
-	if n <= 1 {
-		return false
-	}
-	if n > 32 {
-		return true
-	}
-	for i := 1; i < n; i++ {
-		for j := 0; j < i; j++ {
-			if bytes.Equal(attrs[i].local, attrs[j].local) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // nextStrictChildOrEnd 在父元素体内扫描直接子标签或父结束标签，同时校验跳过字符数据的XML良构性
 // 入参: parentFullName 父元素完整标签名
 // 返回: fastXMLTag 子标签, bool 是否为子标签
@@ -7084,112 +7471,6 @@ func (s *fastXMLScanner) nextStrictChildOrEnd(parentFullName []byte) (fastXMLTag
 	}
 	s.failed = true
 	return fastXMLTag{}, false
-}
-
-// decodeDocumentFastFull 全零反射解析标准UTF-8 Document.xml，遇复杂ExtensionData或畸形语法返回false回退标准库
-// 入参: ctx 取消Context, data Document.xml原始字节
-// 返回: Document 文档结构, bool 是否完成快速解码, error 取消错误
-func decodeDocumentFastFull(ctx context.Context, data []byte) (Document, bool, error) {
-	s, ok, err := acquireFastXMLScanner(ctx, data, 10)
-	if !ok || err != nil {
-		return Document{}, false, err
-	}
-	defer releaseFastXMLScanner(s)
-	root, ok := s.nextStartTag()
-	if !ok || s.failed || string(root.local) != "Document" || hasDuplicateFastAttrs(root.attrs) {
-		if err := ctx.Err(); err != nil {
-			return Document{}, false, err
-		}
-		return Document{}, false, s.err
-	}
-	doc := Document{XMLName: xml.Name{Space: root.space, Local: "Document"}, Permissions: DefaultPermissions()}
-	if !root.selfEnd {
-		rootName := doc.XMLName
-		for {
-			child, childOK := s.nextStrictChildOrEnd(root.fullName)
-			if !childOK {
-				if s.failed {
-					if err := ctx.Err(); err != nil {
-						return Document{}, false, err
-					}
-					return Document{}, false, s.err
-				}
-				break
-			}
-			if hasDuplicateFastAttrs(child.attrs) {
-				return Document{}, false, nil
-			}
-			if !ofdXMLChild(rootName, xml.Name{Space: child.space, Local: string(child.local)}) {
-				if !s.skipElement(child) {
-					return Document{}, false, s.err
-				}
-				continue
-			}
-			switch string(child.local) {
-			case "CommonData":
-				if !s.decodeDocCommonData(child, &doc.CommonData) {
-					return Document{}, false, s.err
-				}
-			case "Pages":
-				if !s.decodeDocPages(child, &doc.Pages) {
-					return Document{}, false, s.err
-				}
-			case "Outlines":
-				if !s.decodeDocOutlines(child, &doc.Outlines) {
-					return Document{}, false, s.err
-				}
-			case "Permissions":
-				doc.hasPermissions = true
-				if !s.decodeDocPermissions(child, &doc.Permissions) {
-					return Document{}, false, s.err
-				}
-			case "Actions":
-				if !s.decodeActions(child, &doc.Actions) {
-					return Document{}, false, s.err
-				}
-			case "VPreferences":
-				vp := &VPreferences{}
-				if !s.decodeDocVPreferences(child, vp) {
-					return Document{}, false, s.err
-				}
-				doc.VPreferences = vp
-			case "Bookmarks":
-				if !s.decodeDocBookmarks(child, &doc.Bookmarks) {
-					return Document{}, false, s.err
-				}
-			case "Annotations":
-				v, vOK := s.readCharData(child)
-				if !vOK {
-					return Document{}, false, s.err
-				}
-				doc.Annotations = v
-			case "Attachments":
-				if !s.decodeDocAttachments(child, &doc.Attachments) {
-					return Document{}, false, s.err
-				}
-			case "CustomTags":
-				if !s.decodeDocCustomTags(child, &doc.CustomTags) {
-					return Document{}, false, s.err
-				}
-			case "Extensions":
-				if !s.decodeDocExtensions(child, &doc.Extensions) {
-					return Document{}, false, s.err
-				}
-			default:
-				if !s.skipElement(child) {
-					return Document{}, false, s.err
-				}
-			}
-		}
-		s.popNS(root.nsMark)
-	}
-	if !s.skipTrailingMisc() {
-		if err := ctx.Err(); err != nil {
-			return Document{}, false, err
-		}
-		return Document{}, false, s.err
-	}
-	return doc, true, nil
 }
 
 // decodeDocCommonData 零反射解析Document.CommonData节点
@@ -8174,315 +8455,4 @@ func (s *fastXMLScanner) decodeDocExtensions(parent fastXMLTag, dst *Extensions)
 		dst.Extension = append(dst.Extension, ext)
 		return true
 	})
-}
-
-// decodeAnnotationsFast 零反射解析Annotations.xml注解索引
-// 入参: ctx 取消Context, data Annotations.xml原始字节
-// 返回: Annotations 注解索引, bool 是否完成快速解码, error 取消错误
-func decodeAnnotationsFast(ctx context.Context, data []byte) (Annotations, bool, error) {
-	s, ok, err := acquireFastXMLScanner(ctx, data, 13)
-	if !ok || err != nil {
-		return Annotations{}, false, err
-	}
-	defer releaseFastXMLScanner(s)
-	root, ok := s.nextStartTag()
-	if !ok || s.failed || string(root.local) != "Annotations" || hasDuplicateFastAttrs(root.attrs) {
-		if err := ctx.Err(); err != nil {
-			return Annotations{}, false, err
-		}
-		return Annotations{}, false, s.err
-	}
-	res := Annotations{XMLName: xml.Name{Space: root.space, Local: "Annotations"}}
-	if !root.selfEnd {
-		rootName := res.XMLName
-		for {
-			child, childOK := s.nextStrictChildOrEnd(root.fullName)
-			if !childOK {
-				if s.failed {
-					if err := ctx.Err(); err != nil {
-						return Annotations{}, false, err
-					}
-					return Annotations{}, false, s.err
-				}
-				break
-			}
-			if hasDuplicateFastAttrs(child.attrs) {
-				return Annotations{}, false, nil
-			}
-			if !ofdXMLChild(rootName, xml.Name{Space: child.space, Local: string(child.local)}) || string(child.local) != "Page" {
-				if !s.skipElement(child) {
-					return Annotations{}, false, s.err
-				}
-				continue
-			}
-			var page AnnPage
-			for _, a := range child.attrs {
-				if string(a.local) == "PageID" {
-					v, vOK := s.decodeAttr(a.val)
-					if !vOK {
-						return Annotations{}, false, nil
-					}
-					page.PageID = v
-					break
-				}
-			}
-			if !child.selfEnd {
-				pageName := xml.Name{Space: child.space, Local: string(child.local)}
-				for {
-					sub, subOK := s.nextStrictChildOrEnd(child.fullName)
-					if !subOK {
-						if s.failed {
-							return Annotations{}, false, s.err
-						}
-						break
-					}
-					if hasDuplicateFastAttrs(sub.attrs) {
-						return Annotations{}, false, nil
-					}
-					if !ofdXMLChild(pageName, xml.Name{Space: sub.space, Local: string(sub.local)}) || string(sub.local) != "FileLoc" {
-						if !s.skipElement(sub) {
-							return Annotations{}, false, s.err
-						}
-						continue
-					}
-					v, vOK := s.readCharData(sub)
-					if !vOK {
-						return Annotations{}, false, s.err
-					}
-					page.FileLoc = v
-				}
-			}
-			s.popNS(child.nsMark)
-			res.Page = append(res.Page, page)
-		}
-		s.popNS(root.nsMark)
-	}
-	if !s.skipTrailingMisc() {
-		if err := ctx.Err(); err != nil {
-			return Annotations{}, false, err
-		}
-		return Annotations{}, false, s.err
-	}
-	return res, true, nil
-}
-
-// decodeSignaturesFast 零反射解析Signatures.xml签名列表索引
-// 入参: ctx 取消Context, data Signatures.xml原始字节
-// 返回: Signatures 签名列表, bool 是否完成快速解码, error 取消错误
-func decodeSignaturesFast(ctx context.Context, data []byte) (Signatures, bool, error) {
-	s, ok, err := acquireFastXMLScanner(ctx, data, 12)
-	if !ok || err != nil {
-		return Signatures{}, false, err
-	}
-	defer releaseFastXMLScanner(s)
-	root, ok := s.nextStartTag()
-	if !ok || s.failed || string(root.local) != "Signatures" || hasDuplicateFastAttrs(root.attrs) {
-		if err := ctx.Err(); err != nil {
-			return Signatures{}, false, err
-		}
-		return Signatures{}, false, s.err
-	}
-	res := Signatures{XMLName: xml.Name{Space: root.space, Local: "Signatures"}}
-	if !root.selfEnd {
-		for {
-			child, childOK := s.nextStrictChildOrEnd(root.fullName)
-			if !childOK {
-				if s.failed {
-					if err := ctx.Err(); err != nil {
-						return Signatures{}, false, err
-					}
-					return Signatures{}, false, s.err
-				}
-				break
-			}
-			if hasDuplicateFastAttrs(child.attrs) {
-				return Signatures{}, false, nil
-			}
-			switch string(child.local) {
-			case "MaxSignId":
-				v, vOK := s.readCharData(child)
-				if !vOK {
-					return Signatures{}, false, s.err
-				}
-				res.MaxSignID = v
-			case "Signature":
-				var sig Signature
-				for _, a := range child.attrs {
-					switch string(a.local) {
-					case "ID":
-						v, vOK := s.decodeAttr(a.val)
-						if !vOK {
-							return Signatures{}, false, nil
-						}
-						sig.ID = v
-					case "BaseLoc":
-						v, vOK := s.decodeAttr(a.val)
-						if !vOK {
-							return Signatures{}, false, nil
-						}
-						sig.BaseLoc = v
-					case "Type":
-						v, vOK := s.decodeAttrIntern(a.val)
-						if !vOK {
-							return Signatures{}, false, nil
-						}
-						sig.Type = SignType(v)
-					}
-				}
-				if !s.skipElement(child) {
-					return Signatures{}, false, s.err
-				}
-				res.List = append(res.List, sig)
-			default:
-				if !s.skipElement(child) {
-					return Signatures{}, false, s.err
-				}
-			}
-		}
-		s.popNS(root.nsMark)
-	}
-	if !s.skipTrailingMisc() {
-		if err := ctx.Err(); err != nil {
-			return Signatures{}, false, err
-		}
-		return Signatures{}, false, s.err
-	}
-	return res, true, nil
-}
-
-// decodeSignatureIndexFast 零反射解析单个Signature.xml索引信息，跳过包含大量Reference节点的References子树
-// 入参: ctx 取消Context, data Signature.xml原始字节
-// 返回: SignatureFile 仅含印章索引所需字段的签名结构, bool 是否完成快速解码, error 取消错误
-func decodeSignatureIndexFast(ctx context.Context, data []byte) (SignatureFile, bool, error) {
-	s, ok, err := acquireFastXMLScanner(ctx, data, 11)
-	if !ok || err != nil {
-		return SignatureFile{}, false, err
-	}
-	defer releaseFastXMLScanner(s)
-	root, ok := s.nextStartTag()
-	if !ok || s.failed || string(root.local) != "Signature" || hasDuplicateFastAttrs(root.attrs) {
-		if err := ctx.Err(); err != nil {
-			return SignatureFile{}, false, err
-		}
-		return SignatureFile{}, false, s.err
-	}
-	res := SignatureFile{XMLName: xml.Name{Space: root.space, Local: "Signature"}}
-	if !root.selfEnd {
-		for {
-			child, childOK := s.nextStrictChildOrEnd(root.fullName)
-			if !childOK {
-				if s.failed {
-					if err := ctx.Err(); err != nil {
-						return SignatureFile{}, false, err
-					}
-					return SignatureFile{}, false, s.err
-				}
-				break
-			}
-			if hasDuplicateFastAttrs(child.attrs) {
-				return SignatureFile{}, false, nil
-			}
-			switch string(child.local) {
-			case "SignedValue":
-				v, vOK := s.readCharData(child)
-				if !vOK {
-					return SignatureFile{}, false, s.err
-				}
-				res.SignedValue = v
-			case "SignedInfo":
-				if !child.selfEnd {
-					for {
-						sub, subOK := s.nextStrictChildOrEnd(child.fullName)
-						if !subOK {
-							if s.failed {
-								return SignatureFile{}, false, s.err
-							}
-							break
-						}
-						if hasDuplicateFastAttrs(sub.attrs) {
-							return SignatureFile{}, false, nil
-						}
-						switch string(sub.local) {
-						case "Seal":
-							if !sub.selfEnd {
-								for {
-									locTag, locOK := s.nextStrictChildOrEnd(sub.fullName)
-									if !locOK {
-										if s.failed {
-											return SignatureFile{}, false, s.err
-										}
-										break
-									}
-									if hasDuplicateFastAttrs(locTag.attrs) {
-										return SignatureFile{}, false, nil
-									}
-									if string(locTag.local) == "BaseLoc" {
-										v, vOK := s.readCharData(locTag)
-										if !vOK {
-											return SignatureFile{}, false, s.err
-										}
-										res.SignedInfo.Seal.BaseLoc = v
-									} else if !s.skipElement(locTag) {
-										return SignatureFile{}, false, s.err
-									}
-								}
-							}
-							s.popNS(sub.nsMark)
-						case "StampAnnot":
-							var stamp SignatureStamp
-							for _, a := range sub.attrs {
-								switch string(a.local) {
-								case "ID":
-									v, vOK := s.decodeAttr(a.val)
-									if !vOK {
-										return SignatureFile{}, false, nil
-									}
-									stamp.ID = v
-								case "PageRef":
-									v, vOK := s.decodeAttrIntern(a.val)
-									if !vOK {
-										return SignatureFile{}, false, nil
-									}
-									stamp.PageRef = v
-								case "Boundary":
-									v, vOK := s.decodeAttr(a.val)
-									if !vOK {
-										return SignatureFile{}, false, nil
-									}
-									stamp.Boundary = v
-								case "Clip":
-									v, vOK := s.decodeAttr(a.val)
-									if !vOK {
-										return SignatureFile{}, false, nil
-									}
-									stamp.Clip = v
-								}
-							}
-							if !s.skipElement(sub) {
-								return SignatureFile{}, false, s.err
-							}
-							res.SignedInfo.StampAnnot = append(res.SignedInfo.StampAnnot, stamp)
-						default:
-							if !s.skipElement(sub) {
-								return SignatureFile{}, false, s.err
-							}
-						}
-					}
-				}
-				s.popNS(child.nsMark)
-			default:
-				if !s.skipElement(child) {
-					return SignatureFile{}, false, s.err
-				}
-			}
-		}
-		s.popNS(root.nsMark)
-	}
-	if !s.skipTrailingMisc() {
-		if err := ctx.Err(); err != nil {
-			return SignatureFile{}, false, err
-		}
-		return SignatureFile{}, false, s.err
-	}
-	return res, true, nil
 }

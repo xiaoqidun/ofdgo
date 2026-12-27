@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/xiaoqidun/ooxgo"
 )
 
 // Office导出时的版面重建策略枚举
@@ -33,6 +35,16 @@ const (
 	OOXLayoutExact
 )
 
+// Excel工作表导入成页的布局模式枚举
+const (
+	// OOXSheetLayoutAuto 按当前调用路径默认策略决定工作表布局模式
+	OOXSheetLayoutAuto OOXSheetLayout = iota
+	// OOXSheetLayoutPaged 按工作表纸张设置、打印区域与分页符进行分页排版
+	OOXSheetLayoutPaged
+	// OOXSheetLayoutSheet 按工作表有效内容自然宽高成页并自动等宽纵向续页
+	OOXSheetLayoutSheet
+)
+
 // OOX数字签名证书吊销状态标准错误
 var (
 	ErrOOXCertRevoked       = errors.New("certificate revoked")
@@ -41,6 +53,9 @@ var (
 
 // OOXLayoutMode 选择Office导出时的版面重建策略
 type OOXLayoutMode uint8
+
+// OOXSheetLayout 选择Excel工作表导入成页的布局模式
+type OOXSheetLayout uint8
 
 // OOXRevocationRequest 封装Office数字签名吊销校验回调所需的证书链、内嵌证据与时间上下文
 type OOXRevocationRequest struct {
@@ -64,6 +79,7 @@ type OOXImportOptions struct {
 	ExcelAutoLandscape          bool                   `json:"excelAutoLandscape,omitempty"`
 	ExcelShowGridLines          *bool                  `json:"excelShowGridLines,omitempty"`
 	ExcelEvaluateAutoFilter     bool                   `json:"excelEvaluateAutoFilter,omitempty"`
+	ExcelSheetLayout            OOXSheetLayout         `json:"excelSheetLayout,omitempty"`
 	SourceFileName              string                 `json:"sourceFileName,omitempty"`
 	SheetFilter                 []string               `json:"sheetFilter,omitempty"`
 	IncludeNotesSlides          bool                   `json:"includeNotesSlides,omitempty"`
@@ -149,7 +165,50 @@ func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
 // 入参: options Office导入选项
 // 返回: bool 是否配置了非默认选项
 func ooxImportOptionsActive(options OOXImportOptions) bool {
-	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || strings.TrimSpace(options.SourceFileName) != "" || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil || options.SignatureVerifyOptions != nil || options.SignatureRevocationVerifier != nil
+	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || options.ExcelSheetLayout != OOXSheetLayoutAuto || strings.TrimSpace(options.SourceFileName) != "" || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil || options.SignatureVerifyOptions != nil || options.SignatureRevocationVerifier != nil
+}
+
+// ooxImportTransformsSameFormat 判断Office导入选项是否要求在同格式转换时重建内容（不含XLSX原生支持的SheetFilter、仅影响渲染成页的ExcelSheetLayout与纯验签回调）
+// 入参: format 文档格式, options Office导入选项
+// 返回: bool 是否必须退出同格式直通改走完整转换
+func ooxImportTransformsSameFormat(format string, options OOXImportOptions) bool {
+	if options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || strings.TrimSpace(options.SourceFileName) != "" || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil {
+		return true
+	}
+	return format != FormatXLSX && len(options.SheetFilter) > 0
+}
+
+// ooxContainerLimitsFromRuntime 将运行时单条目解压上限配置转换为下游ooxgo容器限额
+// 入参: rt 运行时策略，可为nil
+// 返回: ooxgo.ContainerLimits 容器限额配置, bool 是否应透传至ooxgo
+func ooxContainerLimitsFromRuntime(rt *Runtime) (ooxgo.ContainerLimits, bool) {
+	if rt == nil {
+		return ooxgo.ContainerLimits{}, false
+	}
+	maxEntry := rt.options.MaxEntryBytes
+	if maxEntry < 0 {
+		return ooxgo.ContainerLimits{
+			MaxEntries:          -1,
+			MaxPartBytes:        -1,
+			MaxTotalBytes:       -1,
+			MaxStreamPartBytes:  -1,
+			MaxRelsBytes:        -1,
+			MaxReaderTotalBytes: -1,
+		}, true
+	}
+	if maxEntry == 0 {
+		return ooxgo.ContainerLimits{}, false
+	}
+	limits := ooxgo.ContainerLimits{
+		MaxPartBytes:       maxEntry,
+		MaxStreamPartBytes: maxEntry,
+		MaxRelsBytes:       maxEntry,
+	}
+	if maxEntry > int64(2<<30) {
+		limits.MaxTotalBytes = -1
+		limits.MaxReaderTotalBytes = -1
+	}
+	return limits, true
 }
 
 // ooxExportOptionsActive 判断Office导出选项是否包含非零干预配置

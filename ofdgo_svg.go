@@ -27,11 +27,8 @@ import (
 	"strings"
 )
 
-// SVG矢量导入递归深度与默认像素毫米换算常量
-const (
-	maxSVGDepth      = 64
-	svgDefaultPXToMM = 25.4 / 96.0
-)
+// svgDefaultPXToMM 为SVG矢量导入默认像素毫米换算常量
+const svgDefaultPXToMM = 25.4 / 96.0
 
 // ErrUnsupportedSVGFeature 表示SVG包含无法以纯矢量表达的超集特性（如滤镜、外嵌HTML或蒙版）
 var ErrUnsupportedSVGFeature = errors.New("unsupported svg feature")
@@ -224,9 +221,6 @@ func parseSVGDocument(data []byte) (*svgNode, Box, float64, float64, error) {
 			}
 			if isUnsupportedSVGElement(name) {
 				return nil, Box{}, 0, 0, fmt.Errorf("%w: element <%s>", ErrUnsupportedSVGFeature, name)
-			}
-			if len(stack) >= maxSVGDepth {
-				return nil, Box{}, 0, 0, fmt.Errorf("svg exceeds maximum nesting depth")
 			}
 			attrs := make(map[string]string, len(t.Attr))
 			for _, a := range t.Attr {

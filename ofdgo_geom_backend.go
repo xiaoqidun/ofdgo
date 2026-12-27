@@ -81,541 +81,6 @@ type geometrySubpath struct {
 	box  Box
 }
 
-// Geometry 返回当前几何后端，不隐式恢复默认实现
-// 返回: GeometryBackend 几何后端, error 未配置错误
-func (r *Renderer) Geometry() (GeometryBackend, error) {
-	if r == nil || r.backends.Geometry == nil {
-		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
-	}
-	return r.backends.Geometry, nil
-}
-
-// PathOutline 使用配置的几何后端生成页面坐标中的SVG轮廓
-// 入参: object 路径对象
-// 返回: string SVG路径, error 几何或编码错误
-func (r *Renderer) PathOutline(object PathObject) (string, error) {
-	geometry, err := r.Geometry()
-	if err != nil {
-		return "", err
-	}
-	path, err := geometry.Path(object)
-	if err != nil {
-		return "", err
-	}
-	return path.SVG()
-}
-
-// Geometry 返回编辑器配置的几何后端
-// 返回: GeometryBackend 几何后端, error 未配置错误
-func (e *Editor) Geometry() (GeometryBackend, error) {
-	if e == nil || e.backends.Geometry == nil {
-		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
-	}
-	return e.backends.Geometry, nil
-}
-
-// Curves 在输出边界将椭圆弧转换为高精度三次贝塞尔曲线，其他指令保持原样
-// 入参: path 页面路径
-// 返回: GeometryPath 贝塞尔路径, error 路径错误
-func (DefaultBackend) Curves(path GeometryPath) (GeometryPath, error) {
-	if err := path.validate(); err != nil {
-		return nil, err
-	}
-	for _, seg := range path {
-		if seg.Verb == GeometryArc {
-			return path.Curves(0.001)
-		}
-	}
-	return slices.Clone(path), nil
-}
-
-// Path 解析对象的标准紧缩路径并转换到页面坐标
-// 入参: object 路径对象
-// 返回: GeometryPath 页面路径, error 无效路径错误
-func (b DefaultBackend) Path(object PathObject) (GeometryPath, error) {
-	if object.Boundary == "0 0 1 1" && object.CTM == "" {
-		path, err := ParseGeometryPath(object.AbbreviatedData)
-		if err != nil || len(path) == 0 {
-			return path, err
-		}
-		hasArc := false
-		for _, s := range path {
-			if s.Verb == GeometryArc {
-				hasArc = true
-				break
-			}
-		}
-		if !hasArc {
-			var start Point
-			for i := range path {
-				if path[i].Verb == GeometryMove {
-					start = path[i].End
-				} else if path[i].Verb == GeometryClose {
-					path[i].End = start
-				}
-			}
-			return path, nil
-		}
-		return path.Transform(IdentityMatrix())
-	}
-	return objectGeometryPath(b, object)
-}
-
-// Region 解析动作区域并保持椭圆弧与退化变换的标准处理
-// 入参: region 动作区域, matrix 页面变换
-// 返回: GeometryPath 页面路径, error 解析错误
-func (b DefaultBackend) Region(region *Region, matrix Matrix) (GeometryPath, error) {
-	if region == nil {
-		return nil, nil
-	}
-	var path GeometryPath
-	for _, area := range region.Area {
-		start := parseFloats(area.Start)
-		if len(start) != 2 || !finite(start[0]) || !finite(start[1]) {
-			continue
-		}
-		cur := Point{X: start[0], Y: start[1]}
-		subStart := cur
-		path = append(path, GeometrySegment{Verb: GeometryMove, End: cur})
-		for _, command := range area.Command {
-			p1, p2, p3 := parseFloats(command.Point1), parseFloats(command.Point2), parseFloats(command.Point3)
-			switch command.Type {
-			case "Move":
-				if len(p1) == 2 && finite(p1[0]) && finite(p1[1]) {
-					path = append(path, GeometrySegment{Verb: GeometryClose})
-					cur = Point{X: p1[0], Y: p1[1]}
-					subStart = cur
-					path = append(path, GeometrySegment{Verb: GeometryMove, End: cur})
-				}
-			case "Line":
-				if len(p1) == 2 && finite(p1[0]) && finite(p1[1]) {
-					cur = Point{X: p1[0], Y: p1[1]}
-					path = append(path, GeometrySegment{Verb: GeometryLine, End: cur})
-				}
-			case "QuadraticBezier":
-				if len(p1) == 2 && len(p2) == 2 && finite(p1[0]) && finite(p1[1]) && finite(p2[0]) && finite(p2[1]) {
-					cur = Point{X: p2[0], Y: p2[1]}
-					path = append(path, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: p1[0], Y: p1[1]}, End: cur})
-				}
-			case "CubicBezier":
-				if len(p3) == 2 && finite(p3[0]) && finite(p3[1]) {
-					first, second := cur, Point{X: p3[0], Y: p3[1]}
-					if len(p1) == 2 && finite(p1[0]) && finite(p1[1]) {
-						first = Point{X: p1[0], Y: p1[1]}
-					}
-					if len(p2) == 2 && finite(p2[0]) && finite(p2[1]) {
-						second = Point{X: p2[0], Y: p2[1]}
-					}
-					cur = Point{X: p3[0], Y: p3[1]}
-					path = append(path, GeometrySegment{Verb: GeometryCubic, Control1: first, Control2: second, End: cur})
-				}
-			case "Arc":
-				size, end := parseFloats(command.EllipseSize), parseFloats(command.EndPoint)
-				angle, err := strconv.ParseFloat(command.RotationAngle, 64)
-				large, largeErr := strconv.ParseBool(command.LargeArc)
-				sweep, sweepErr := strconv.ParseBool(command.SweepDirection)
-				if len(end) == 2 && finite(end[0]) && finite(end[1]) && err == nil && finite(angle) && largeErr == nil && sweepErr == nil {
-					rx, ry := 0.0, 0.0
-					if len(size) == 1 {
-						rx, ry = math.Abs(size[0])/2, math.Abs(size[0])/2
-					} else if len(size) >= 2 {
-						rx, ry = math.Abs(size[0])/2, math.Abs(size[1])/2
-					}
-					if finite(rx) && finite(ry) {
-						cur = Point{X: end[0], Y: end[1]}
-						if rx == 0 || ry == 0 {
-							path = append(path, GeometrySegment{Verb: GeometryLine, End: cur})
-						} else {
-							path = append(path, GeometrySegment{Verb: GeometryArc, RadiusX: rx, RadiusY: ry, Rotation: math.Mod(angle, 360), Large: large, Sweep: sweep, End: cur})
-						}
-					}
-				}
-			case "Close":
-				path = append(path, GeometrySegment{Verb: GeometryClose})
-				cur = subStart
-			}
-		}
-		path = append(path, GeometrySegment{Verb: GeometryClose})
-	}
-	if len(path) == 0 {
-		return nil, nil
-	}
-	if geometryEqual(matrix.a*matrix.d-matrix.b*matrix.c, 0) {
-		var err error
-		path, err = b.Curves(path)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return b.Transform(path, matrix)
-}
-
-// Bounds 计算曲线路径的精确范围
-// 入参: path 页面路径
-// 返回: Box 路径范围, error 无效路径错误
-func (DefaultBackend) Bounds(path GeometryPath) (Box, error) {
-	return path.Bounds()
-}
-
-// Transform 变换路径并保持曲线与椭圆弧，不修改源路径
-// 入参: path 页面路径, matrix 页面变换
-// 返回: GeometryPath 新路径, error 无效路径错误
-func (DefaultBackend) Transform(path GeometryPath, matrix Matrix) (GeometryPath, error) {
-	return path.Transform(matrix)
-}
-
-// Normalize 按填充规则整理自交区域为标准非零填充轮廓
-// 入参: path 页面路径, evenOdd 是否采用奇偶规则
-// 返回: GeometryPath 非零填充路径, error 无效路径错误
-func (b DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath, error) {
-	if len(path) == 0 {
-		return nil, nil
-	}
-	gp, err := geometryToGfxPath(path)
-	if err != nil || gp.Empty() {
-		return nil, err
-	}
-	rule := gfxgo.FillNonZero
-	if evenOdd {
-		rule = gfxgo.FillEvenOdd
-	}
-	res, err := gfxgo.Simplify(gp, rule, 0.01)
-	if err != nil || res.Empty() {
-		return nil, err
-	}
-	return gfxPathToGeometry(res), nil
-}
-
-// Combine 计算两个非零填充区域的布尔运算
-// 入参: left 左路径, right 右路径, operation 运算类型
-// 返回: GeometryPath 结果路径, error 运算错误
-func (b DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
-	var op gfxgo.BoolOp
-	switch operation {
-	case GeometryIntersect:
-		op = gfxgo.BoolIntersect
-	case GeometryUnion:
-		op = gfxgo.BoolUnion
-	case GeometrySubtract:
-		op = gfxgo.BoolSubtract
-	case GeometryXor:
-		op = gfxgo.BoolXor
-	default:
-		return nil, fmt.Errorf("unsupported geometry operation %d", operation)
-	}
-	if len(left) == 0 {
-		if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
-			return b.Normalize(right, false)
-		}
-		return nil, right.validate()
-	}
-	if len(right) == 0 {
-		if op == gfxgo.BoolIntersect {
-			return nil, left.validate()
-		}
-		return b.Normalize(left, false)
-	}
-	a, err := geometryToGfxPath(left)
-	if err != nil {
-		return nil, err
-	}
-	r, err := geometryToGfxPath(right)
-	if err != nil {
-		return nil, err
-	}
-	res, err := gfxgo.Combine(a, r, op, 0.01)
-	if err != nil || res.Empty() {
-		return nil, err
-	}
-	return gfxPathToGeometry(res), nil
-}
-
-// Stroke 将绝对长度虚线与描边转换为非零填充区域
-// 入参: path 页面路径, options 描边样式
-// 返回: GeometryPath 描边区域, error 样式或路径错误
-func (DefaultBackend) Stroke(path GeometryPath, options StrokeOptions) (GeometryPath, error) {
-	if err := validateStrokeOptions(options); err != nil {
-		return nil, err
-	}
-	if len(path) == 0 {
-		return nil, nil
-	}
-	gp, err := geometryToGfxPath(path)
-	if err != nil {
-		return nil, err
-	}
-	if gp.Empty() {
-		return nil, nil
-	}
-	style := gfxStrokeStyleFromOptions(options)
-	if style.Tolerance <= 0 {
-		style.Tolerance = 0.005
-	}
-	outline, err := gfxgo.StrokePath(gp, style)
-	if err != nil {
-		return nil, err
-	}
-	return gfxPathToGeometry(outline), nil
-}
-
-// Clip 解析对象裁剪并与父裁剪相交，保留未裁剪与完全裁去的区别
-// 入参: r 渲染器, clips OFD裁剪, matrix 裁剪坐标到页面的变换, parent 父裁剪
-// 返回: *GeometryPath 页面裁剪, error 无效父路径或几何错误
-func (b DefaultBackend) Clip(r *Renderer, clips *Clips, matrix Matrix, parent *GeometryPath) (*GeometryPath, error) {
-	if parent != nil {
-		if err := parent.validate(); err != nil {
-			return nil, err
-		}
-	}
-	if clips == nil {
-		return parent, nil
-	}
-	if r != nil {
-		if r.clipDepth >= maxClipDepth {
-			return nil, fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
-		}
-		r.clipDepth++
-		defer func() {
-			r.clipDepth--
-		}()
-	}
-	var current *GeometryPath
-	if parent != nil {
-		cp := slices.Clone(*parent)
-		current = &cp
-	}
-	for _, clip := range clips.Clip {
-		var areaUnion GeometryPath
-		hasArea := false
-		for _, area := range clip.Area {
-			areaCTM := matrix.Multiply(NewMatrix(area.CTM))
-			for _, pathObj := range area.Path {
-				part, err := b.clipAreaPath(r, pathObj, area.DrawParam, areaCTM)
-				if err != nil {
-					return nil, err
-				}
-				if len(part) == 0 {
-					continue
-				}
-				if !hasArea {
-					areaUnion = part
-					hasArea = true
-				} else {
-					areaUnion, err = b.Combine(areaUnion, part, GeometryUnion)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-			for _, textObj := range area.Text {
-				part, err := b.clipAreaText(r, textObj, area.DrawParam, areaCTM)
-				if err != nil {
-					return nil, err
-				}
-				if len(part) == 0 {
-					continue
-				}
-				if !hasArea {
-					areaUnion = part
-					hasArea = true
-				} else {
-					areaUnion, err = b.Combine(areaUnion, part, GeometryUnion)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-		if !hasArea || len(areaUnion) == 0 {
-			empty := GeometryPath{}
-			return &empty, nil
-		}
-		if current == nil {
-			cp := areaUnion
-			current = &cp
-		} else {
-			inter, err := clipGeometry(b, *current, &areaUnion)
-			if err != nil {
-				return nil, err
-			}
-			if len(inter) == 0 {
-				empty := GeometryPath{}
-				return &empty, nil
-			}
-			current = &inter
-		}
-	}
-	return current, nil
-}
-
-// clipAreaPath 构建单个路径裁剪轮廓并应用区域变换与嵌套对象裁剪
-// 入参: r 渲染器, obj 裁剪路径, drawParam 区域绘制参数, parent 区域变换
-// 返回: GeometryPath 页面坐标裁剪轮廓, error 几何错误
-func (b DefaultBackend) clipAreaPath(r *Renderer, obj PathObject, drawParam string, parent Matrix) (GeometryPath, error) {
-	if obj.Visible != nil && !*obj.Visible {
-		return nil, nil
-	}
-	box, _ := ParseBox(obj.Boundary)
-	local := NewMatrix(obj.CTM)
-	m := parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(local)
-	subClip, err := r.objectGeometryClip(obj.Clips, obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
-	if err != nil {
-		return nil, err
-	}
-	raw, err := ParseGeometryPath(obj.AbbreviatedData)
-	if err != nil {
-		return nil, err
-	}
-	var result GeometryPath
-	stroke := obj.Stroke != nil && *obj.Stroke
-	fill := obj.Fill != nil && *obj.Fill || !stroke
-	if fill && len(raw) > 0 {
-		closed := geometryClose(raw)
-		if obj.Rule == "Even-Odd" {
-			closed, err = b.Normalize(closed, true)
-			if err != nil {
-				return nil, err
-			}
-		}
-		result = closed
-	}
-	if stroke && len(raw) > 0 {
-		dp := r.drawParamDefaults(obj.DrawParam, r.drawParamDefaults(drawParam, nil))
-		options := StrokeOptions{Width: defaultPathLineWidth, Cap: "Butt", Join: "Miter", MiterLimit: defaultMiterLimit}
-		if dp != nil {
-			if dp.LineWidth > 0 || dp.LineWidthSet {
-				options.Width = dp.LineWidth
-			}
-			if dp.Cap != "" {
-				options.Cap = dp.Cap
-			}
-			if dp.Join != "" {
-				options.Join = dp.Join
-			}
-			if dp.MiterLimit > 0 || dp.MiterLimitSet {
-				options.MiterLimit = dp.MiterLimit
-				options.MiterLimitSet = dp.MiterLimitSet
-			}
-			options.Dashes = parseFloats(dp.DashPattern)
-			if dp.DashOffset != nil {
-				options.DashOffset = *dp.DashOffset
-			}
-		}
-		if obj.LineWidth > 0 || obj.LineWidthSet {
-			options.Width = obj.LineWidth
-		}
-		if obj.Cap != "" {
-			options.Cap = obj.Cap
-		}
-		if obj.Join != "" {
-			options.Join = obj.Join
-		}
-		if obj.MiterLimit > 0 || obj.MiterLimitSet {
-			options.MiterLimit = obj.MiterLimit
-			options.MiterLimitSet = obj.MiterLimitSet
-		}
-		if obj.DashPattern != "" || obj.DashPatternSet {
-			options.Dashes = parseFloats(obj.DashPattern)
-		}
-		if obj.DashOffset != nil {
-			options.DashOffset = *obj.DashOffset
-		}
-		if scale := math.Sqrt(math.Abs(m.a*m.d - m.b*m.c)); scale > 0 {
-			options.Width = r.deviceLineWidth(options.Width*scale) / scale
-		} else {
-			options.Width = r.deviceLineWidth(options.Width)
-		}
-		stroked, err := b.Stroke(raw, options)
-		if err != nil {
-			return nil, err
-		}
-		if len(result) == 0 {
-			result = stroked
-		} else if len(stroked) > 0 {
-			result, err = b.Combine(result, stroked, GeometryUnion)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	if len(result) == 0 {
-		return nil, nil
-	}
-	result, err = b.Transform(result, m)
-	if err != nil {
-		return nil, err
-	}
-	return clipGeometry(b, result, subClip)
-}
-
-// clipAreaText 构建单个文字裁剪轮廓并应用区域变换与嵌套对象裁剪
-// 入参: r 渲染器, obj 裁剪文字, drawParam 区域绘制参数, parent 区域变换
-// 返回: GeometryPath 页面坐标裁剪轮廓, error 字体或几何错误
-func (b DefaultBackend) clipAreaText(r *Renderer, obj TextObject, drawParam string, parent Matrix) (GeometryPath, error) {
-	if obj.Visible != nil && !*obj.Visible {
-		return nil, nil
-	}
-	local := NewMatrix(obj.CTM)
-	subClip, err := r.objectGeometryClip(obj.Clips, obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
-	if err != nil {
-		return nil, err
-	}
-	clean := obj
-	clean.Clips = nil
-	clean.Alpha = nil
-	clean.FillColor = nil
-	clean.StrokeColor = nil
-	positioned, err := r.positionText(clean, RenderState{Defaults: r.drawParamDefaults(drawParam, nil), Parent: &parent, BoundaryInCTM: true}, textPosGlyphsOnly)
-	if err != nil {
-		return nil, err
-	}
-	shouldFill := obj.Fill == nil || *obj.Fill
-	shouldStroke := obj.Stroke != nil && *obj.Stroke
-	var result GeometryPath
-	var strokeOpts StrokeOptions
-	if shouldStroke {
-		_, linear := renderObjectMatrix(obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
-		c := semanticCompiler{renderer: r, geometry: b}
-		style := c.objectStyle(obj.pathStyle(), r.drawParamDefaults(drawParam, nil), linear)
-		strokeOpts = style.options
-	}
-	for _, g := range positioned.Glyphs {
-		if len(g.Path) == 0 {
-			continue
-		}
-		if shouldFill {
-			if len(result) == 0 {
-				result = g.Path
-			} else {
-				result, err = b.Combine(result, g.Path, GeometryUnion)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-		if shouldStroke {
-			stroked, err := b.Stroke(g.Path, strokeOpts)
-			if err != nil {
-				return nil, err
-			}
-			if len(stroked) > 0 {
-				if len(result) == 0 {
-					result = stroked
-				} else {
-					result, err = b.Combine(result, stroked, GeometryUnion)
-					if err != nil {
-						return nil, err
-					}
-				}
-			}
-		}
-	}
-	if len(result) == 0 {
-		return nil, nil
-	}
-	return clipGeometry(b, result, subClip)
-}
-
 // clipGeometry 将非零填充路径与页面裁剪相交
 // 入参: geometry 几何后端, path 页面路径, clip 页面裁剪
 // 返回: GeometryPath 裁剪路径, error 几何错误
@@ -1237,4 +702,539 @@ func gfxStrokeStyleFromOptions(options StrokeOptions) gfxgo.StrokeStyle {
 		style.DashOffset, style.Dashes = normalizeDashPattern(options.DashOffset, options.Dashes)
 	}
 	return style
+}
+
+// Geometry 返回当前几何后端，不隐式恢复默认实现
+// 返回: GeometryBackend 几何后端, error 未配置错误
+func (r *Renderer) Geometry() (GeometryBackend, error) {
+	if r == nil || r.backends.Geometry == nil {
+		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
+	}
+	return r.backends.Geometry, nil
+}
+
+// PathOutline 使用配置的几何后端生成页面坐标中的SVG轮廓
+// 入参: object 路径对象
+// 返回: string SVG路径, error 几何或编码错误
+func (r *Renderer) PathOutline(object PathObject) (string, error) {
+	geometry, err := r.Geometry()
+	if err != nil {
+		return "", err
+	}
+	path, err := geometry.Path(object)
+	if err != nil {
+		return "", err
+	}
+	return path.SVG()
+}
+
+// Geometry 返回编辑器配置的几何后端
+// 返回: GeometryBackend 几何后端, error 未配置错误
+func (e *Editor) Geometry() (GeometryBackend, error) {
+	if e == nil || e.backends.Geometry == nil {
+		return nil, fmt.Errorf("geometry: %w", ErrBackendUnavailable)
+	}
+	return e.backends.Geometry, nil
+}
+
+// Curves 在输出边界将椭圆弧转换为高精度三次贝塞尔曲线，其他指令保持原样
+// 入参: path 页面路径
+// 返回: GeometryPath 贝塞尔路径, error 路径错误
+func (DefaultBackend) Curves(path GeometryPath) (GeometryPath, error) {
+	if err := path.validate(); err != nil {
+		return nil, err
+	}
+	for _, seg := range path {
+		if seg.Verb == GeometryArc {
+			return path.Curves(0.001)
+		}
+	}
+	return slices.Clone(path), nil
+}
+
+// Path 解析对象的标准紧缩路径并转换到页面坐标
+// 入参: object 路径对象
+// 返回: GeometryPath 页面路径, error 无效路径错误
+func (b DefaultBackend) Path(object PathObject) (GeometryPath, error) {
+	if object.Boundary == "0 0 1 1" && object.CTM == "" {
+		path, err := ParseGeometryPath(object.AbbreviatedData)
+		if err != nil || len(path) == 0 {
+			return path, err
+		}
+		hasArc := false
+		for _, s := range path {
+			if s.Verb == GeometryArc {
+				hasArc = true
+				break
+			}
+		}
+		if !hasArc {
+			var start Point
+			for i := range path {
+				if path[i].Verb == GeometryMove {
+					start = path[i].End
+				} else if path[i].Verb == GeometryClose {
+					path[i].End = start
+				}
+			}
+			return path, nil
+		}
+		return path.Transform(IdentityMatrix())
+	}
+	return objectGeometryPath(b, object)
+}
+
+// Region 解析动作区域并保持椭圆弧与退化变换的标准处理
+// 入参: region 动作区域, matrix 页面变换
+// 返回: GeometryPath 页面路径, error 解析错误
+func (b DefaultBackend) Region(region *Region, matrix Matrix) (GeometryPath, error) {
+	if region == nil {
+		return nil, nil
+	}
+	var path GeometryPath
+	for _, area := range region.Area {
+		start := parseFloats(area.Start)
+		if len(start) != 2 || !finite(start[0]) || !finite(start[1]) {
+			continue
+		}
+		cur := Point{X: start[0], Y: start[1]}
+		subStart := cur
+		path = append(path, GeometrySegment{Verb: GeometryMove, End: cur})
+		for _, command := range area.Command {
+			p1, p2, p3 := parseFloats(command.Point1), parseFloats(command.Point2), parseFloats(command.Point3)
+			switch command.Type {
+			case "Move":
+				if len(p1) == 2 && finite(p1[0]) && finite(p1[1]) {
+					path = append(path, GeometrySegment{Verb: GeometryClose})
+					cur = Point{X: p1[0], Y: p1[1]}
+					subStart = cur
+					path = append(path, GeometrySegment{Verb: GeometryMove, End: cur})
+				}
+			case "Line":
+				if len(p1) == 2 && finite(p1[0]) && finite(p1[1]) {
+					cur = Point{X: p1[0], Y: p1[1]}
+					path = append(path, GeometrySegment{Verb: GeometryLine, End: cur})
+				}
+			case "QuadraticBezier":
+				if len(p1) == 2 && len(p2) == 2 && finite(p1[0]) && finite(p1[1]) && finite(p2[0]) && finite(p2[1]) {
+					cur = Point{X: p2[0], Y: p2[1]}
+					path = append(path, GeometrySegment{Verb: GeometryQuad, Control1: Point{X: p1[0], Y: p1[1]}, End: cur})
+				}
+			case "CubicBezier":
+				if len(p3) == 2 && finite(p3[0]) && finite(p3[1]) {
+					first, second := cur, Point{X: p3[0], Y: p3[1]}
+					if len(p1) == 2 && finite(p1[0]) && finite(p1[1]) {
+						first = Point{X: p1[0], Y: p1[1]}
+					}
+					if len(p2) == 2 && finite(p2[0]) && finite(p2[1]) {
+						second = Point{X: p2[0], Y: p2[1]}
+					}
+					cur = Point{X: p3[0], Y: p3[1]}
+					path = append(path, GeometrySegment{Verb: GeometryCubic, Control1: first, Control2: second, End: cur})
+				}
+			case "Arc":
+				size, end := parseFloats(command.EllipseSize), parseFloats(command.EndPoint)
+				angle, err := strconv.ParseFloat(command.RotationAngle, 64)
+				large, largeErr := strconv.ParseBool(command.LargeArc)
+				sweep, sweepErr := strconv.ParseBool(command.SweepDirection)
+				if len(end) == 2 && finite(end[0]) && finite(end[1]) && err == nil && finite(angle) && largeErr == nil && sweepErr == nil {
+					rx, ry := 0.0, 0.0
+					if len(size) == 1 {
+						rx, ry = math.Abs(size[0])/2, math.Abs(size[0])/2
+					} else if len(size) >= 2 {
+						rx, ry = math.Abs(size[0])/2, math.Abs(size[1])/2
+					}
+					if finite(rx) && finite(ry) {
+						cur = Point{X: end[0], Y: end[1]}
+						if rx == 0 || ry == 0 {
+							path = append(path, GeometrySegment{Verb: GeometryLine, End: cur})
+						} else {
+							path = append(path, GeometrySegment{Verb: GeometryArc, RadiusX: rx, RadiusY: ry, Rotation: math.Mod(angle, 360), Large: large, Sweep: sweep, End: cur})
+						}
+					}
+				}
+			case "Close":
+				path = append(path, GeometrySegment{Verb: GeometryClose})
+				cur = subStart
+			}
+		}
+		path = append(path, GeometrySegment{Verb: GeometryClose})
+	}
+	if len(path) == 0 {
+		return nil, nil
+	}
+	if geometryEqual(matrix.a*matrix.d-matrix.b*matrix.c, 0) {
+		var err error
+		path, err = b.Curves(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return b.Transform(path, matrix)
+}
+
+// Bounds 计算曲线路径的精确范围
+// 入参: path 页面路径
+// 返回: Box 路径范围, error 无效路径错误
+func (DefaultBackend) Bounds(path GeometryPath) (Box, error) {
+	return path.Bounds()
+}
+
+// Transform 变换路径并保持曲线与椭圆弧，不修改源路径
+// 入参: path 页面路径, matrix 页面变换
+// 返回: GeometryPath 新路径, error 无效路径错误
+func (DefaultBackend) Transform(path GeometryPath, matrix Matrix) (GeometryPath, error) {
+	return path.Transform(matrix)
+}
+
+// Normalize 按填充规则整理自交区域为标准非零填充轮廓
+// 入参: path 页面路径, evenOdd 是否采用奇偶规则
+// 返回: GeometryPath 非零填充路径, error 无效路径错误
+func (b DefaultBackend) Normalize(path GeometryPath, evenOdd bool) (GeometryPath, error) {
+	if len(path) == 0 {
+		return nil, nil
+	}
+	gp, err := geometryToGfxPath(path)
+	if err != nil || gp.Empty() {
+		return nil, err
+	}
+	rule := gfxgo.FillNonZero
+	if evenOdd {
+		rule = gfxgo.FillEvenOdd
+	}
+	res, err := gfxgo.Simplify(gp, rule, 0.01)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
+}
+
+// Combine 计算两个非零填充区域的布尔运算
+// 入参: left 左路径, right 右路径, operation 运算类型
+// 返回: GeometryPath 结果路径, error 运算错误
+func (b DefaultBackend) Combine(left, right GeometryPath, operation GeometryOperation) (GeometryPath, error) {
+	var op gfxgo.BoolOp
+	switch operation {
+	case GeometryIntersect:
+		op = gfxgo.BoolIntersect
+	case GeometryUnion:
+		op = gfxgo.BoolUnion
+	case GeometrySubtract:
+		op = gfxgo.BoolSubtract
+	case GeometryXor:
+		op = gfxgo.BoolXor
+	default:
+		return nil, fmt.Errorf("unsupported geometry operation %d", operation)
+	}
+	if len(left) == 0 {
+		if op == gfxgo.BoolUnion || op == gfxgo.BoolXor {
+			return b.Normalize(right, false)
+		}
+		return nil, right.validate()
+	}
+	if len(right) == 0 {
+		if op == gfxgo.BoolIntersect {
+			return nil, left.validate()
+		}
+		return b.Normalize(left, false)
+	}
+	a, err := geometryToGfxPath(left)
+	if err != nil {
+		return nil, err
+	}
+	r, err := geometryToGfxPath(right)
+	if err != nil {
+		return nil, err
+	}
+	res, err := gfxgo.Combine(a, r, op, 0.01)
+	if err != nil || res.Empty() {
+		return nil, err
+	}
+	return gfxPathToGeometry(res), nil
+}
+
+// Stroke 将绝对长度虚线与描边转换为非零填充区域
+// 入参: path 页面路径, options 描边样式
+// 返回: GeometryPath 描边区域, error 样式或路径错误
+func (DefaultBackend) Stroke(path GeometryPath, options StrokeOptions) (GeometryPath, error) {
+	if err := validateStrokeOptions(options); err != nil {
+		return nil, err
+	}
+	if len(path) == 0 {
+		return nil, nil
+	}
+	gp, err := geometryToGfxPath(path)
+	if err != nil {
+		return nil, err
+	}
+	if gp.Empty() {
+		return nil, nil
+	}
+	style := gfxStrokeStyleFromOptions(options)
+	if style.Tolerance <= 0 {
+		style.Tolerance = 0.005
+	}
+	outline, err := gfxgo.StrokePath(gp, style)
+	if err != nil {
+		return nil, err
+	}
+	return gfxPathToGeometry(outline), nil
+}
+
+// Clip 解析对象裁剪并与父裁剪相交，保留未裁剪与完全裁去的区别
+// 入参: r 渲染器, clips OFD裁剪, matrix 裁剪坐标到页面的变换, parent 父裁剪
+// 返回: *GeometryPath 页面裁剪, error 无效父路径或几何错误
+func (b DefaultBackend) Clip(r *Renderer, clips *Clips, matrix Matrix, parent *GeometryPath) (*GeometryPath, error) {
+	if parent != nil {
+		if err := parent.validate(); err != nil {
+			return nil, err
+		}
+	}
+	if clips == nil {
+		return parent, nil
+	}
+	if r != nil {
+		if r.clipDepth >= maxClipDepth {
+			return nil, fmt.Errorf("clip nesting depth exceeds limit %d", maxClipDepth)
+		}
+		r.clipDepth++
+		defer func() {
+			r.clipDepth--
+		}()
+	}
+	var current *GeometryPath
+	if parent != nil {
+		cp := slices.Clone(*parent)
+		current = &cp
+	}
+	for _, clip := range clips.Clip {
+		var areaUnion GeometryPath
+		hasArea := false
+		for _, area := range clip.Area {
+			areaCTM := matrix.Multiply(NewMatrix(area.CTM))
+			for _, pathObj := range area.Path {
+				part, err := b.clipAreaPath(r, pathObj, area.DrawParam, areaCTM)
+				if err != nil {
+					return nil, err
+				}
+				if len(part) == 0 {
+					continue
+				}
+				if !hasArea {
+					areaUnion = part
+					hasArea = true
+				} else {
+					areaUnion, err = b.Combine(areaUnion, part, GeometryUnion)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			for _, textObj := range area.Text {
+				part, err := b.clipAreaText(r, textObj, area.DrawParam, areaCTM)
+				if err != nil {
+					return nil, err
+				}
+				if len(part) == 0 {
+					continue
+				}
+				if !hasArea {
+					areaUnion = part
+					hasArea = true
+				} else {
+					areaUnion, err = b.Combine(areaUnion, part, GeometryUnion)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		if !hasArea || len(areaUnion) == 0 {
+			empty := GeometryPath{}
+			return &empty, nil
+		}
+		if current == nil {
+			cp := areaUnion
+			current = &cp
+		} else {
+			inter, err := clipGeometry(b, *current, &areaUnion)
+			if err != nil {
+				return nil, err
+			}
+			if len(inter) == 0 {
+				empty := GeometryPath{}
+				return &empty, nil
+			}
+			current = &inter
+		}
+	}
+	return current, nil
+}
+
+// clipAreaPath 构建单个路径裁剪轮廓并应用区域变换与嵌套对象裁剪
+// 入参: r 渲染器, obj 裁剪路径, drawParam 区域绘制参数, parent 区域变换
+// 返回: GeometryPath 页面坐标裁剪轮廓, error 几何错误
+func (b DefaultBackend) clipAreaPath(r *Renderer, obj PathObject, drawParam string, parent Matrix) (GeometryPath, error) {
+	if obj.Visible != nil && !*obj.Visible {
+		return nil, nil
+	}
+	box, _ := ParseBox(obj.Boundary)
+	local := NewMatrix(obj.CTM)
+	m := parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(local)
+	subClip, err := r.objectGeometryClip(obj.Clips, obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := ParseGeometryPath(obj.AbbreviatedData)
+	if err != nil {
+		return nil, err
+	}
+	var result GeometryPath
+	stroke := obj.Stroke != nil && *obj.Stroke
+	fill := obj.Fill != nil && *obj.Fill || !stroke
+	if fill && len(raw) > 0 {
+		closed := geometryClose(raw)
+		if obj.Rule == "Even-Odd" {
+			closed, err = b.Normalize(closed, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+		result = closed
+	}
+	if stroke && len(raw) > 0 {
+		dp := r.drawParamDefaults(obj.DrawParam, r.drawParamDefaults(drawParam, nil))
+		options := StrokeOptions{Width: defaultPathLineWidth, Cap: "Butt", Join: "Miter", MiterLimit: defaultMiterLimit}
+		if dp != nil {
+			if dp.LineWidth > 0 || dp.LineWidthSet {
+				options.Width = dp.LineWidth
+			}
+			if dp.Cap != "" {
+				options.Cap = dp.Cap
+			}
+			if dp.Join != "" {
+				options.Join = dp.Join
+			}
+			if dp.MiterLimit > 0 || dp.MiterLimitSet {
+				options.MiterLimit = dp.MiterLimit
+				options.MiterLimitSet = dp.MiterLimitSet
+			}
+			options.Dashes = parseFloats(dp.DashPattern)
+			if dp.DashOffset != nil {
+				options.DashOffset = *dp.DashOffset
+			}
+		}
+		if obj.LineWidth > 0 || obj.LineWidthSet {
+			options.Width = obj.LineWidth
+		}
+		if obj.Cap != "" {
+			options.Cap = obj.Cap
+		}
+		if obj.Join != "" {
+			options.Join = obj.Join
+		}
+		if obj.MiterLimit > 0 || obj.MiterLimitSet {
+			options.MiterLimit = obj.MiterLimit
+			options.MiterLimitSet = obj.MiterLimitSet
+		}
+		if obj.DashPattern != "" || obj.DashPatternSet {
+			options.Dashes = parseFloats(obj.DashPattern)
+		}
+		if obj.DashOffset != nil {
+			options.DashOffset = *obj.DashOffset
+		}
+		if scale := math.Sqrt(math.Abs(m.a*m.d - m.b*m.c)); scale > 0 {
+			options.Width = r.deviceLineWidth(options.Width*scale) / scale
+		} else {
+			options.Width = r.deviceLineWidth(options.Width)
+		}
+		stroked, err := b.Stroke(raw, options)
+		if err != nil {
+			return nil, err
+		}
+		if len(result) == 0 {
+			result = stroked
+		} else if len(stroked) > 0 {
+			result, err = b.Combine(result, stroked, GeometryUnion)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	result, err = b.Transform(result, m)
+	if err != nil {
+		return nil, err
+	}
+	return clipGeometry(b, result, subClip)
+}
+
+// clipAreaText 构建单个文字裁剪轮廓并应用区域变换与嵌套对象裁剪
+// 入参: r 渲染器, obj 裁剪文字, drawParam 区域绘制参数, parent 区域变换
+// 返回: GeometryPath 页面坐标裁剪轮廓, error 字体或几何错误
+func (b DefaultBackend) clipAreaText(r *Renderer, obj TextObject, drawParam string, parent Matrix) (GeometryPath, error) {
+	if obj.Visible != nil && !*obj.Visible {
+		return nil, nil
+	}
+	local := NewMatrix(obj.CTM)
+	subClip, err := r.objectGeometryClip(obj.Clips, obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
+	if err != nil {
+		return nil, err
+	}
+	clean := obj
+	clean.Clips = nil
+	clean.Alpha = nil
+	clean.FillColor = nil
+	clean.StrokeColor = nil
+	positioned, err := r.positionText(clean, RenderState{Defaults: r.drawParamDefaults(drawParam, nil), Parent: &parent, BoundaryInCTM: true}, textPosGlyphsOnly)
+	if err != nil {
+		return nil, err
+	}
+	shouldFill := obj.Fill == nil || *obj.Fill
+	shouldStroke := obj.Stroke != nil && *obj.Stroke
+	var result GeometryPath
+	var strokeOpts StrokeOptions
+	if shouldStroke {
+		_, linear := renderObjectMatrix(obj.Boundary, local, RenderState{Parent: &parent, BoundaryInCTM: true})
+		c := semanticCompiler{renderer: r, geometry: b}
+		style := c.objectStyle(obj.pathStyle(), r.drawParamDefaults(drawParam, nil), linear)
+		strokeOpts = style.options
+	}
+	for _, g := range positioned.Glyphs {
+		if len(g.Path) == 0 {
+			continue
+		}
+		if shouldFill {
+			if len(result) == 0 {
+				result = g.Path
+			} else {
+				result, err = b.Combine(result, g.Path, GeometryUnion)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if shouldStroke {
+			stroked, err := b.Stroke(g.Path, strokeOpts)
+			if err != nil {
+				return nil, err
+			}
+			if len(stroked) > 0 {
+				if len(result) == 0 {
+					result = stroked
+				} else {
+					result, err = b.Combine(result, stroked, GeometryUnion)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	return clipGeometry(b, result, subClip)
 }

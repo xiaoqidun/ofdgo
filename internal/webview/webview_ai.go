@@ -31,11 +31,10 @@ import (
 	"time"
 )
 
-// 原生AI接口单次响应体、错误体、流式单行上限、空闲超时及批聚合常量
+// 原生AI接口可寻址上限、错误体截断上限、空闲超时及批聚合常量
 const (
-	aiMaxFetchBodyBytes   = 8 << 20
+	aiMaxAddressableBytes = int64(int(^uint(0) >> 1))
 	aiMaxErrorBodyBytes   = 256 << 10
-	aiMaxStreamLineBytes  = 16 << 20
 	aiDefaultFetchTimeout = 90 * time.Second
 	aiStreamIdleTimeout   = 120 * time.Second
 	aiStreamBatchInterval = 16 * time.Millisecond
@@ -182,12 +181,45 @@ func newAIHTTPRequest(ctx context.Context, reqArgs aiRequestArgs) (*http.Request
 	return req, nil
 }
 
-// readLimitedLine 按单行字节上限读取一行SSE数据，短行直接返回避免冗余拷贝
-// 入参: reader 缓冲读取器, limit 单行最大字节数
+// readAllAIResponseBody 按上下文取消状态流式读取完整AI响应正文，防止可寻址空间溢出
+// 入参: ctx 调用上下文, r HTTP响应体读取器
+// 返回: string 完整响应正文, error 读取、溢出或取消错误
+func readAllAIResponseBody(ctx context.Context, r io.Reader) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out strings.Builder
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			if int64(n) > aiMaxAddressableBytes-int64(out.Len()) {
+				return "", fmt.Errorf("响应正文超过可寻址空间限制")
+			}
+			out.Write(buf[:n])
+		}
+		if err == io.EOF {
+			return out.String(), nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+// readLimitedLine 按可选单行字节上限读取一行SSE数据，非正上限时不设人为截断仅防可寻址溢出，短行直接返回避免冗余拷贝
+// 入参: reader 缓冲读取器, limit 单行最大字节数（<=0表示仅受可寻址空间限制）
 // 返回: string 单行内容, error 读取或超限错误
 func readLimitedLine(reader *bufio.Reader, limit int) (string, error) {
+	maxBytes := aiMaxAddressableBytes
+	if limit > 0 {
+		maxBytes = int64(limit)
+	}
 	chunk, err := reader.ReadSlice('\n')
-	if len(chunk) > limit {
+	if int64(len(chunk)) > maxBytes {
 		return "", fmt.Errorf("响应单行超过大小限制")
 	}
 	if !errors.Is(err, bufio.ErrBufferFull) {
@@ -197,7 +229,7 @@ func readLimitedLine(reader *bufio.Reader, limit int) (string, error) {
 	buf.Write(chunk)
 	for {
 		chunk, err = reader.ReadSlice('\n')
-		if buf.Len()+len(chunk) > limit {
+		if int64(len(chunk)) > maxBytes-int64(buf.Len()) {
 			return "", fmt.Errorf("响应单行超过大小限制")
 		}
 		buf.Write(chunk)
@@ -208,7 +240,7 @@ func readLimitedLine(reader *bufio.Reader, limit int) (string, error) {
 }
 
 // aiFetch 执行非流式AI接口请求（如拉取模型列表或连接测试）并返回状态码与响应文本
-// 入参: ctx 调用Context, args 前端请求参数
+// 入参: ctx 调用上下文, args 前端请求参数
 // 返回: map[string]any 状态与响应正文, error 网络或校验错误
 func (h *host) aiFetch(ctx context.Context, args map[string]any) (map[string]any, error) {
 	reqArgs, err := parseAIRequestArgs(args)
@@ -229,17 +261,14 @@ func (h *host) aiFetch(ctx context.Context, args map[string]any) (map[string]any
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, aiMaxFetchBodyBytes+1))
+	body, err := readAllAIResponseBody(ctx, resp.Body)
 	if err != nil {
 		return nil, err
-	}
-	if len(data) > aiMaxFetchBodyBytes {
-		return nil, fmt.Errorf("响应正文超过大小限制")
 	}
 	return map[string]any{
 		"status": resp.StatusCode,
 		"ok":     resp.StatusCode >= 200 && resp.StatusCode < 300,
-		"body":   string(data),
+		"body":   body,
 	}, nil
 }
 
@@ -350,7 +379,7 @@ func (h *host) aiStream(args map[string]any) (any, error) {
 		go func() {
 			defer close(lineCh)
 			for {
-				line, readErr := readLimitedLine(reader, aiMaxStreamLineBytes)
+				line, readErr := readLimitedLine(reader, 0)
 				select {
 				case lineCh <- aiStreamLine{line: line, err: readErr}:
 				case <-streamCtx.Done():

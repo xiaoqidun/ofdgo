@@ -139,331 +139,6 @@ func packageReference(root, parent, name, attribute string) int {
 	return packageReferenceNone
 }
 
-// documentFiles 汇总指定文档及版本依赖，共享结构只解析一次，不读取附件等原始数据
-// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
-// 返回: map[string]bool 包内文件路径, error 读取或取消错误
-func (r *Reader) documentFiles(ctx context.Context, indexes ...int) (map[string]bool, error) {
-	files, _, err := r.documentDependencies(ctx, indexes...)
-	return files, err
-}
-
-// documentFilesScoped 汇总指定文档及版本依赖，在多文档共享签名列表中仅追踪归属指定文档的签名条目
-// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
-// 返回: map[string]bool 包内文件路径, error 读取或取消错误
-func (r *Reader) documentFilesScoped(ctx context.Context, indexes ...int) (map[string]bool, error) {
-	files, _, err := r.documentDependenciesScoped(ctx, true, indexes...)
-	return files, err
-}
-
-// documentDependencies 合并指定入口的依赖图，区分结构文件与原始数据
-// 入参: ctx 取消上下文, indexes 文档索引，为空时返回空集合
-// 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
-func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[string]bool, map[string]bool, error) {
-	return r.documentDependenciesScoped(ctx, false, indexes...)
-}
-
-// documentDependenciesScoped 合并指定入口的依赖图，可选按文档归属筛选共享签名列表条目
-// 入参: ctx 取消上下文, filterSharedSignatures 是否按归属筛选多文档共享签名列表, indexes 文档索引，为空时返回空集合
-// 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
-func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSignatures bool, indexes ...int) (map[string]bool, map[string]bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	selected := make(map[int]bool, len(indexes))
-	for _, index := range indexes {
-		if index < 0 || index >= r.DocumentCount() {
-			return nil, nil, fmt.Errorf("document index out of range: %d", index)
-		}
-		selected[index] = true
-	}
-	selectedCount := len(selected)
-	var queue []string
-	seen := make(map[string]bool)
-	queued := make(map[string]bool)
-	structures := make(map[string]bool)
-	if selectedCount == 0 {
-		return seen, structures, ctx.Err()
-	}
-	add := func(name string, kind int) {
-		name = r.resolvePackagePath(name)
-		seen[name] = true
-		if kind == packageReferenceXML && !queued[name] {
-			queued[name] = true
-			queue = append(queue, name)
-		}
-	}
-	data, releaseOFD, err := r.readFileViewPooledContext(ctx, "OFD.xml")
-	if err != nil {
-		return nil, nil, err
-	}
-	root, err := parseEditorXMLContext(ctx, data)
-	if err != nil {
-		releaseOFD()
-		return nil, nil, err
-	}
-	sigListOwners := make(map[string][]int)
-	var collect func(*editorXML, int) error
-	collect = func(node *editorXML, docIdx int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if !node.matchesOFD(node.name.Local) {
-			return nil
-		}
-		parent := node.parent.name.Local
-		if kind := packageReference("OFD", parent, node.name.Local, ""); kind != packageReferenceNone {
-			if value := strings.TrimSpace(editorImportText(data, node)); value != "" {
-				target := resolveResourcePath("OFD.xml", "", value)
-				add(target, kind)
-				if filterSharedSignatures && parent == "DocBody" && node.name.Local == "Signatures" {
-					if cleanTarget := r.resolvePackagePath(target); validPackagePath(cleanTarget) {
-						sigListOwners[cleanTarget] = append(sigListOwners[cleanTarget], docIdx)
-					}
-				}
-			}
-		}
-		for _, attr := range node.attrs {
-			if attr.Name.Space != "" || strings.TrimSpace(attr.Value) == "" {
-				continue
-			}
-			if kind := packageReference("OFD", parent, node.name.Local, attr.Name.Local); kind != packageReferenceNone {
-				add(resolveResourcePath("OFD.xml", "", attr.Value), kind)
-			}
-		}
-		for _, child := range node.children {
-			if err := collect(child, docIdx); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	index := 0
-	for _, body := range root.children {
-		if !body.matchesOFD("DocBody") {
-			continue
-		}
-		if selected[index] {
-			if err := collect(body, index); err != nil {
-				releaseOFD()
-				return nil, nil, err
-			}
-			delete(selected, index)
-		}
-		index++
-	}
-	releaseOFD()
-	if len(selected) != 0 {
-		return nil, nil, fmt.Errorf("document body not found")
-	}
-	for len(queue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		actual := queue[0]
-		queue = queue[1:]
-		if !r.hasPackageFile(actual) {
-			continue
-		}
-		structures[actual] = true
-		cleanActual := cleanPackagePath(actual)
-		if owners := sigListOwners[cleanActual]; filterSharedSignatures && len(owners) != 0 && r.ofd != nil && len(r.ofd.DocBody) > 1 && selectedCount < len(r.ofd.DocBody) {
-			handled, scopeErr := r.addScopedSignatureListDependencies(ctx, cleanActual, owners, add)
-			if scopeErr != nil {
-				return nil, nil, scopeErr
-			}
-			if handled {
-				continue
-			}
-		}
-		if err := r.documentFileReferences(ctx, actual, false, add); err != nil {
-			return nil, nil, err
-		}
-	}
-	return seen, structures, ctx.Err()
-}
-
-// addScopedSignatureListDependencies 在多文档共享签名列表中仅将归属指定文档集合的签名描述加入依赖队列
-// 入参: ctx 取消上下文, listPath 规范化签名列表路径, owners 引用该列表的文档索引列表, add 接收引用路径及类别
-// 返回: bool 是否已完成作用域筛选, error 读取或取消错误
-func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPath string, owners []int, add func(string, int)) (bool, error) {
-	data, release, err := r.readFileViewPooledContext(ctx, listPath)
-	if err != nil {
-		return false, err
-	}
-	var list Signatures
-	unmarshalErr := xml.Unmarshal(data, &list)
-	release()
-	if unmarshalErr != nil {
-		return false, nil
-	}
-	if len(list.List) == 0 {
-		return true, nil
-	}
-	allowed := make(map[[2]string]bool, len(list.List))
-	for _, docIdx := range owners {
-		view := r.deriveView(nil, docIdx, nil)
-		view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
-		keys, scoped, err := view.currentDocumentSignatureKeys(ctx, listPath, list)
-		view.releaseZipScratch()
-		if err != nil {
-			return false, err
-		}
-		if !scoped {
-			return false, nil
-		}
-		for key := range keys {
-			allowed[key] = true
-		}
-	}
-	for _, entry := range list.List {
-		sigPath := cleanPackagePath(signatureRefPath(listPath, entry.BaseLoc))
-		if validPackagePath(sigPath) && allowed[[2]string{entry.ID, sigPath}] {
-			add(sigPath, packageReferenceXML)
-		}
-	}
-	return true, ctx.Err()
-}
-
-// documentFileReferences 流式扫描结构文件，支持同一作用域内的未知命名空间
-// 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝无法识别的扩展节点, add 接收引用路径及类别
-// 返回: error 读取或结构错误
-func (r *Reader) documentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int)) error {
-	return r.scanDocumentFileReferences(ctx, name, rejectUnknown, add, nil, nil)
-}
-
-// scanDocumentFileReferences 流式扫描文件依赖，按需记录引用节点位置，不构建完整节点树
-// 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝未知扩展, add 接收依赖, record 接收引用位置，可为nil, inspect 检查节点，可为nil
-// 返回: error 读取、结构或取消错误
-func (r *Reader) scanDocumentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int), record func(*editorXML, string, string), inspect func(xml.StartElement) error) error {
-	if record == nil && inspect == nil {
-		data, release, err := r.readFileViewPooledContext(ctx, name)
-		if err != nil {
-			return err
-		}
-		refs, handled, fastErr := scanDocumentFileReferencesFast(ctx, data, name, rejectUnknown)
-		release()
-		if fastErr != nil {
-			return fastErr
-		}
-		if handled {
-			for _, ref := range refs {
-				add(ref.target, ref.kind)
-			}
-			return nil
-		}
-	}
-	input, err := r.openFile(name)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	decoder := xml.NewDecoder(imageInput{ReadCloser: input, ctx: ctx})
-	var stack []xml.Name
-	var positions []*editorXML
-	root, base := "", ""
-	var text strings.Builder
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		start := int(decoder.InputOffset())
-		token, err := decoder.Token()
-		if err == io.EOF {
-			if root == "" {
-				return fmt.Errorf("empty document dependency: %s", name)
-			}
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("document dependency %s: %w", name, err)
-		}
-		switch node := token.(type) {
-		case xml.StartElement:
-			if inspect != nil {
-				if err := inspect(node); err != nil {
-					return err
-				}
-			}
-			parent := ""
-			if len(stack) == 0 {
-				if root != "" {
-					return fmt.Errorf("multiple XML roots in %s", name)
-				}
-				root = node.Name.Local
-			} else {
-				owner := stack[len(stack)-1]
-				parent = owner.Local
-				if classifyOFDNamespace(node.Name.Space) == ofdXMLUnknown && node.Name.Space != owner.Space {
-					if rejectUnknown {
-						return fmt.Errorf("cannot determine document dependencies in %s", name)
-					}
-					if err := decoder.Skip(); err != nil {
-						return err
-					}
-					continue
-				}
-			}
-			if parent == "Extension" && node.Name.Local == "Data" {
-				if err := decoder.Skip(); err != nil {
-					return err
-				}
-				continue
-			}
-			var position *editorXML
-			for _, attr := range node.Attr {
-				if attr.Name.Space != "" || strings.TrimSpace(attr.Value) == "" {
-					continue
-				}
-				if len(stack) == 0 && root == "Res" && attr.Name.Local == "BaseLoc" {
-					base = attr.Value
-				} else if kind := packageReference(root, parent, node.Name.Local, attr.Name.Local); kind != packageReferenceNone {
-					target := resolveResourcePath(name, base, attr.Value)
-					add(target, kind)
-					if record != nil {
-						if position == nil {
-							position = &editorXML{name: node.Name, attrs: node.Attr, start: start, open: int(decoder.InputOffset())}
-						}
-						record(position, attr.Name.Local, target)
-					}
-				}
-			}
-			if record != nil {
-				if position == nil && packageReference(root, parent, node.Name.Local, "") != packageReferenceNone {
-					position = &editorXML{name: node.Name, attrs: node.Attr, start: start, open: int(decoder.InputOffset())}
-				}
-				positions = append(positions, position)
-			}
-			stack = append(stack, node.Name)
-			text.Reset()
-		case xml.CharData:
-			if len(stack) >= 2 && packageReference(root, stack[len(stack)-2].Local, stack[len(stack)-1].Local, "") != packageReferenceNone {
-				text.Write(node)
-			}
-		case xml.EndElement:
-			var position *editorXML
-			if record != nil {
-				position = positions[len(positions)-1]
-				if position != nil {
-					position.close, position.end = start, int(decoder.InputOffset())
-				}
-				positions = positions[:len(positions)-1]
-			}
-			if len(stack) >= 2 {
-				kind := packageReference(root, stack[len(stack)-2].Local, node.Name.Local, "")
-				if value := strings.TrimSpace(text.String()); kind != packageReferenceNone && value != "" {
-					target := resolveResourcePath(name, base, value)
-					add(target, kind)
-					if record != nil {
-						record(position, "", target)
-					}
-				}
-			}
-			stack = stack[:len(stack)-1]
-			text.Reset()
-		}
-	}
-}
-
 // depKnownLocalName 将已知OFD依赖节点名映射为编译期常量字符串，避免热路径堆分配
 // 入参: b 本地标签名字节
 // 返回: string 本地标签名，无需关注时返回空串
@@ -939,5 +614,330 @@ func scanDocumentFileReferencesFast(ctx context.Context, data []byte, name strin
 		capture := len(stack) >= 1 && packageReference(root, parent, local, "") != packageReferenceNone
 		stack = append(stack, depElemFrame{fullName: fullName, local: local, space: space, nsMark: nsMark, capture: capture})
 		text.Reset()
+	}
+}
+
+// documentFiles 汇总指定文档及版本依赖，共享结构只解析一次，不读取附件等原始数据
+// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
+// 返回: map[string]bool 包内文件路径, error 读取或取消错误
+func (r *Reader) documentFiles(ctx context.Context, indexes ...int) (map[string]bool, error) {
+	files, _, err := r.documentDependencies(ctx, indexes...)
+	return files, err
+}
+
+// documentFilesScoped 汇总指定文档及版本依赖，在多文档共享签名列表中仅追踪归属指定文档的签名条目
+// 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
+// 返回: map[string]bool 包内文件路径, error 读取或取消错误
+func (r *Reader) documentFilesScoped(ctx context.Context, indexes ...int) (map[string]bool, error) {
+	files, _, err := r.documentDependenciesScoped(ctx, true, indexes...)
+	return files, err
+}
+
+// documentDependencies 合并指定入口的依赖图，区分结构文件与原始数据
+// 入参: ctx 取消上下文, indexes 文档索引，为空时返回空集合
+// 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
+func (r *Reader) documentDependencies(ctx context.Context, indexes ...int) (map[string]bool, map[string]bool, error) {
+	return r.documentDependenciesScoped(ctx, false, indexes...)
+}
+
+// documentDependenciesScoped 合并指定入口的依赖图，可选按文档归属筛选共享签名列表条目
+// 入参: ctx 取消上下文, filterSharedSignatures 是否按归属筛选多文档共享签名列表, indexes 文档索引，为空时返回空集合
+// 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取或取消错误
+func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSignatures bool, indexes ...int) (map[string]bool, map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	selected := make(map[int]bool, len(indexes))
+	for _, index := range indexes {
+		if index < 0 || index >= r.DocumentCount() {
+			return nil, nil, fmt.Errorf("document index out of range: %d", index)
+		}
+		selected[index] = true
+	}
+	selectedCount := len(selected)
+	var queue []string
+	seen := make(map[string]bool)
+	queued := make(map[string]bool)
+	structures := make(map[string]bool)
+	if selectedCount == 0 {
+		return seen, structures, ctx.Err()
+	}
+	add := func(name string, kind int) {
+		name = r.resolvePackagePath(name)
+		seen[name] = true
+		if kind == packageReferenceXML && !queued[name] {
+			queued[name] = true
+			queue = append(queue, name)
+		}
+	}
+	data, releaseOFD, err := r.readFileViewPooledContext(ctx, "OFD.xml")
+	if err != nil {
+		return nil, nil, err
+	}
+	root, err := parseEditorXMLContext(ctx, data)
+	if err != nil {
+		releaseOFD()
+		return nil, nil, err
+	}
+	sigListOwners := make(map[string][]int)
+	var collect func(*editorXML, int) error
+	collect = func(node *editorXML, docIdx int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !node.matchesOFD(node.name.Local) {
+			return nil
+		}
+		parent := node.parent.name.Local
+		if kind := packageReference("OFD", parent, node.name.Local, ""); kind != packageReferenceNone {
+			if value := strings.TrimSpace(editorImportText(data, node)); value != "" {
+				target := resolveResourcePath("OFD.xml", "", value)
+				add(target, kind)
+				if filterSharedSignatures && parent == "DocBody" && node.name.Local == "Signatures" {
+					if cleanTarget := r.resolvePackagePath(target); validPackagePath(cleanTarget) {
+						sigListOwners[cleanTarget] = append(sigListOwners[cleanTarget], docIdx)
+					}
+				}
+			}
+		}
+		for _, attr := range node.attrs {
+			if attr.Name.Space != "" || strings.TrimSpace(attr.Value) == "" {
+				continue
+			}
+			if kind := packageReference("OFD", parent, node.name.Local, attr.Name.Local); kind != packageReferenceNone {
+				add(resolveResourcePath("OFD.xml", "", attr.Value), kind)
+			}
+		}
+		for _, child := range node.children {
+			if err := collect(child, docIdx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	index := 0
+	for _, body := range root.children {
+		if !body.matchesOFD("DocBody") {
+			continue
+		}
+		if selected[index] {
+			if err := collect(body, index); err != nil {
+				releaseOFD()
+				return nil, nil, err
+			}
+			delete(selected, index)
+		}
+		index++
+	}
+	releaseOFD()
+	if len(selected) != 0 {
+		return nil, nil, fmt.Errorf("document body not found")
+	}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		actual := queue[0]
+		queue = queue[1:]
+		if !r.hasPackageFile(actual) {
+			continue
+		}
+		structures[actual] = true
+		cleanActual := cleanPackagePath(actual)
+		if owners := sigListOwners[cleanActual]; filterSharedSignatures && len(owners) != 0 && r.ofd != nil && len(r.ofd.DocBody) > 1 && selectedCount < len(r.ofd.DocBody) {
+			handled, scopeErr := r.addScopedSignatureListDependencies(ctx, cleanActual, owners, add)
+			if scopeErr != nil {
+				return nil, nil, scopeErr
+			}
+			if handled {
+				continue
+			}
+		}
+		if err := r.documentFileReferences(ctx, actual, false, add); err != nil {
+			return nil, nil, err
+		}
+	}
+	return seen, structures, ctx.Err()
+}
+
+// addScopedSignatureListDependencies 在多文档共享签名列表中仅将归属指定文档集合的签名描述加入依赖队列
+// 入参: ctx 取消上下文, listPath 规范化签名列表路径, owners 引用该列表的文档索引列表, add 接收引用路径及类别
+// 返回: bool 是否已完成作用域筛选, error 读取或取消错误
+func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPath string, owners []int, add func(string, int)) (bool, error) {
+	data, release, err := r.readFileViewPooledContext(ctx, listPath)
+	if err != nil {
+		return false, err
+	}
+	var list Signatures
+	unmarshalErr := xml.Unmarshal(data, &list)
+	release()
+	if unmarshalErr != nil {
+		return false, nil
+	}
+	if len(list.List) == 0 {
+		return true, nil
+	}
+	allowed := make(map[[2]string]bool, len(list.List))
+	for _, docIdx := range owners {
+		view := r.deriveView(nil, docIdx, nil)
+		view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
+		keys, scoped, err := view.currentDocumentSignatureKeys(ctx, listPath, list)
+		view.releaseZipScratch()
+		if err != nil {
+			return false, err
+		}
+		if !scoped {
+			return false, nil
+		}
+		for key := range keys {
+			allowed[key] = true
+		}
+	}
+	for _, entry := range list.List {
+		sigPath := cleanPackagePath(signatureRefPath(listPath, entry.BaseLoc))
+		if validPackagePath(sigPath) && allowed[[2]string{entry.ID, sigPath}] {
+			add(sigPath, packageReferenceXML)
+		}
+	}
+	return true, ctx.Err()
+}
+
+// documentFileReferences 流式扫描结构文件，支持同一作用域内的未知命名空间
+// 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝无法识别的扩展节点, add 接收引用路径及类别
+// 返回: error 读取或结构错误
+func (r *Reader) documentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int)) error {
+	return r.scanDocumentFileReferences(ctx, name, rejectUnknown, add, nil, nil)
+}
+
+// scanDocumentFileReferences 流式扫描文件依赖，按需记录引用节点位置，不构建完整节点树
+// 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝未知扩展, add 接收依赖, record 接收引用位置，可为nil, inspect 检查节点，可为nil
+// 返回: error 读取、结构或取消错误
+func (r *Reader) scanDocumentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int), record func(*editorXML, string, string), inspect func(xml.StartElement) error) error {
+	if record == nil && inspect == nil {
+		data, release, err := r.readFileViewPooledContext(ctx, name)
+		if err != nil {
+			return err
+		}
+		refs, handled, fastErr := scanDocumentFileReferencesFast(ctx, data, name, rejectUnknown)
+		release()
+		if fastErr != nil {
+			return fastErr
+		}
+		if handled {
+			for _, ref := range refs {
+				add(ref.target, ref.kind)
+			}
+			return nil
+		}
+	}
+	input, err := r.openFile(name)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	decoder := xml.NewDecoder(imageInput{ReadCloser: input, ctx: ctx})
+	var stack []xml.Name
+	var positions []*editorXML
+	root, base := "", ""
+	var text strings.Builder
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start := int(decoder.InputOffset())
+		token, err := decoder.Token()
+		if err == io.EOF {
+			if root == "" {
+				return fmt.Errorf("empty document dependency: %s", name)
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("document dependency %s: %w", name, err)
+		}
+		switch node := token.(type) {
+		case xml.StartElement:
+			if inspect != nil {
+				if err := inspect(node); err != nil {
+					return err
+				}
+			}
+			parent := ""
+			if len(stack) == 0 {
+				if root != "" {
+					return fmt.Errorf("multiple XML roots in %s", name)
+				}
+				root = node.Name.Local
+			} else {
+				owner := stack[len(stack)-1]
+				parent = owner.Local
+				if classifyOFDNamespace(node.Name.Space) == ofdXMLUnknown && node.Name.Space != owner.Space {
+					if rejectUnknown {
+						return fmt.Errorf("cannot determine document dependencies in %s", name)
+					}
+					if err := decoder.Skip(); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if parent == "Extension" && node.Name.Local == "Data" {
+				if err := decoder.Skip(); err != nil {
+					return err
+				}
+				continue
+			}
+			var position *editorXML
+			for _, attr := range node.Attr {
+				if attr.Name.Space != "" || strings.TrimSpace(attr.Value) == "" {
+					continue
+				}
+				if len(stack) == 0 && root == "Res" && attr.Name.Local == "BaseLoc" {
+					base = attr.Value
+				} else if kind := packageReference(root, parent, node.Name.Local, attr.Name.Local); kind != packageReferenceNone {
+					target := resolveResourcePath(name, base, attr.Value)
+					add(target, kind)
+					if record != nil {
+						if position == nil {
+							position = &editorXML{name: node.Name, attrs: node.Attr, start: start, open: int(decoder.InputOffset())}
+						}
+						record(position, attr.Name.Local, target)
+					}
+				}
+			}
+			if record != nil {
+				if position == nil && packageReference(root, parent, node.Name.Local, "") != packageReferenceNone {
+					position = &editorXML{name: node.Name, attrs: node.Attr, start: start, open: int(decoder.InputOffset())}
+				}
+				positions = append(positions, position)
+			}
+			stack = append(stack, node.Name)
+			text.Reset()
+		case xml.CharData:
+			if len(stack) >= 2 && packageReference(root, stack[len(stack)-2].Local, stack[len(stack)-1].Local, "") != packageReferenceNone {
+				text.Write(node)
+			}
+		case xml.EndElement:
+			var position *editorXML
+			if record != nil {
+				position = positions[len(positions)-1]
+				if position != nil {
+					position.close, position.end = start, int(decoder.InputOffset())
+				}
+				positions = positions[:len(positions)-1]
+			}
+			if len(stack) >= 2 {
+				kind := packageReference(root, stack[len(stack)-2].Local, node.Name.Local, "")
+				if value := strings.TrimSpace(text.String()); kind != packageReferenceNone && value != "" {
+					target := resolveResourcePath(name, base, value)
+					add(target, kind)
+					if record != nil {
+						record(position, "", target)
+					}
+				}
+			}
+			stack = stack[:len(stack)-1]
+			text.Reset()
+		}
 	}
 }

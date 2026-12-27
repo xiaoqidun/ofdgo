@@ -657,6 +657,28 @@ func signatureWritePropertyInfo(property string) string {
 	return strings.Join(parts, "/")
 }
 
+// validateSM2DERSignature 校验SM2签名值为合法规范的ASN.1 DER编码且分量位于曲线阶内
+// 入参: sig 签名值字节
+// 返回: error 校验错误
+func validateSM2DERSignature(sig []byte) error {
+	var rs struct {
+		R, S *big.Int
+	}
+	rest, err := asn1.Unmarshal(sig, &rs)
+	if err != nil || len(rest) != 0 || rs.R == nil || rs.S == nil || rs.R.Sign() <= 0 || rs.S.Sign() <= 0 {
+		return fmt.Errorf("invalid SM2 ASN.1 DER signature")
+	}
+	order := sm2.P256().Params().N
+	if rs.R.Cmp(order) >= 0 || rs.S.Cmp(order) >= 0 {
+		return fmt.Errorf("SM2 signature scalar out of range")
+	}
+	canonical, err := asn1.Marshal(rs)
+	if err != nil || !bytes.Equal(canonical, sig) {
+		return fmt.Errorf("non-canonical SM2 ASN.1 DER signature")
+	}
+	return nil
+}
+
 // sign 编码数字签名或SES v4签章
 // 入参: data 最终Signature.xml原文, property 包内绝对路径, options 签署选项
 // 返回: []byte 签名值, error 错误信息
@@ -685,28 +707,6 @@ func (key *signatureWriteKey) sign(data []byte, property string, options Signatu
 		Algorithm   asn1.ObjectIdentifier
 		Signature   asn1.BitString
 	}{asn1.RawValue{FullBytes: tbs}, key.cert.Raw, asn1.ObjectIdentifier{1, 2, 156, 10197, 1, 501}, asn1.BitString{Bytes: signature, BitLength: len(signature) * 8}})
-}
-
-// validateSM2DERSignature 校验SM2签名值为合法规范的ASN.1 DER编码且分量位于曲线阶内
-// 入参: sig 签名值字节
-// 返回: error 校验错误
-func validateSM2DERSignature(sig []byte) error {
-	var rs struct {
-		R, S *big.Int
-	}
-	rest, err := asn1.Unmarshal(sig, &rs)
-	if err != nil || len(rest) != 0 || rs.R == nil || rs.S == nil || rs.R.Sign() <= 0 || rs.S.Sign() <= 0 {
-		return fmt.Errorf("invalid SM2 ASN.1 DER signature")
-	}
-	order := sm2.P256().Params().N
-	if rs.R.Cmp(order) >= 0 || rs.S.Cmp(order) >= 0 {
-		return fmt.Errorf("SM2 signature scalar out of range")
-	}
-	canonical, err := asn1.Marshal(rs)
-	if err != nil || !bytes.Equal(canonical, sig) {
-		return fmt.Errorf("non-canonical SM2 ASN.1 DER signature")
-	}
-	return nil
 }
 
 // signMessage 使用签署器对数据签名

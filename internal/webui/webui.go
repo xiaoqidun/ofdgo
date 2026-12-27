@@ -181,6 +181,7 @@ type session struct {
 	importedSignatures     []ofdgo.ImportedSignature
 	xlsxSheets             []xlsxSheetSummary
 	ooxInspectCache        *ooxInspectCache
+	xlsxPagedPrint         *xlsxPagedPrintCache
 	fontFS                 *ofdgo.FontFS
 	sourceFontFS           *ofdgo.FontFS
 	fontGen                uint64
@@ -3392,6 +3393,41 @@ func normalizeOOXRevisionMode(raw string) (string, error) {
 	return mode, nil
 }
 
+// parseOOXSheetLayoutFromJS 解析并校验Excel工作表布局模式选项
+// 入参: value 平台参数值
+// 返回: ofdgo.OOXSheetLayout 工作表布局模式, error 参数错误
+func parseOOXSheetLayoutFromJS(value platformValue) (ofdgo.OOXSheetLayout, error) {
+	if value.Type() == platformTypeString {
+		switch strings.ToLower(strings.TrimSpace(value.String())) {
+		case "", "auto":
+			return ofdgo.OOXSheetLayoutAuto, nil
+		case "paged":
+			return ofdgo.OOXSheetLayoutPaged, nil
+		case "sheet":
+			return ofdgo.OOXSheetLayoutSheet, nil
+		default:
+			return ofdgo.OOXSheetLayoutAuto, fmt.Errorf("invalid ooxExcelSheetLayout %q", value.String())
+		}
+	}
+	if value.Type() == platformTypeNumber {
+		f := value.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
+			return ofdgo.OOXSheetLayoutAuto, fmt.Errorf("invalid ooxExcelSheetLayout %v", f)
+		}
+		switch int(f) {
+		case int(ofdgo.OOXSheetLayoutAuto):
+			return ofdgo.OOXSheetLayoutAuto, nil
+		case int(ofdgo.OOXSheetLayoutPaged):
+			return ofdgo.OOXSheetLayoutPaged, nil
+		case int(ofdgo.OOXSheetLayoutSheet):
+			return ofdgo.OOXSheetLayoutSheet, nil
+		default:
+			return ofdgo.OOXSheetLayoutAuto, fmt.Errorf("invalid ooxExcelSheetLayout %v", f)
+		}
+	}
+	return ofdgo.OOXSheetLayoutAuto, fmt.Errorf("invalid ooxExcelSheetLayout option")
+}
+
 // parseSkipHiddenSlidesFromJS 解析并校验skipHiddenSlides布尔选项
 // 入参: value 平台参数对象
 // 返回: bool 是否跳过隐藏幻灯片, bool 是否显式提供, error 参数错误
@@ -3449,6 +3485,8 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 		return false, nil
 	}
 	has := false
+	explicitSheetLayout := false
+	pagedOverride := false
 	parseFit := func(v platformValue) error {
 		if v.Type() != platformTypeNumber {
 			return fmt.Errorf("invalid ooxExcelFitToWidth option")
@@ -3458,6 +3496,9 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 			return fmt.Errorf("invalid ooxExcelFitToWidth %v", f)
 		}
 		dst.ExcelFitToWidth = int(f)
+		if dst.ExcelFitToWidth > 0 {
+			pagedOverride = true
+		}
 		has = true
 		return nil
 	}
@@ -3473,6 +3514,9 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 					return fmt.Errorf("invalid ooxExcelAutoLandscape option")
 				}
 				dst.ExcelAutoLandscape = v.Bool()
+				if dst.ExcelAutoLandscape {
+					pagedOverride = true
+				}
 				has = true
 			}
 			if v := obj.Get("excelShowGridLines"); !isNilValue(v) {
@@ -3488,6 +3532,15 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 					return fmt.Errorf("invalid ooxExcelEvaluateAutoFilter option")
 				}
 				dst.ExcelEvaluateAutoFilter = v.Bool()
+				has = true
+			}
+			if v := obj.Get("excelSheetLayout"); !isNilValue(v) {
+				mode, err := parseOOXSheetLayoutFromJS(v)
+				if err != nil {
+					return err
+				}
+				dst.ExcelSheetLayout = mode
+				explicitSheetLayout = true
 				has = true
 			}
 			if v := obj.Get("sourceFileName"); !isNilValue(v) {
@@ -3523,6 +3576,9 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 				return fmt.Errorf("invalid ooxExcelAutoLandscape option")
 			}
 			dst.ExcelAutoLandscape = v.Bool()
+			if dst.ExcelAutoLandscape {
+				pagedOverride = true
+			}
 			has = true
 		}
 		if v := obj.Get("ooxExcelShowGridLines"); !isNilValue(v) {
@@ -3538,6 +3594,15 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 				return fmt.Errorf("invalid ooxExcelEvaluateAutoFilter option")
 			}
 			dst.ExcelEvaluateAutoFilter = v.Bool()
+			has = true
+		}
+		if v := obj.Get("ooxExcelSheetLayout"); !isNilValue(v) {
+			mode, err := parseOOXSheetLayoutFromJS(v)
+			if err != nil {
+				return err
+			}
+			dst.ExcelSheetLayout = mode
+			explicitSheetLayout = true
 			has = true
 		}
 		if v := obj.Get("ooxSourceFileName"); !isNilValue(v) {
@@ -3598,6 +3663,9 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 	if err := parseObj(value, true); err != nil {
 		return false, err
 	}
+	if !explicitSheetLayout && pagedOverride && dst.ExcelSheetLayout == ofdgo.OOXSheetLayoutSheet {
+		dst.ExcelSheetLayout = ofdgo.OOXSheetLayoutPaged
+	}
 	return has, nil
 }
 
@@ -3620,7 +3688,7 @@ func hasOOXOpenOption(value platformValue) bool {
 	if isNilValue(value) || value.Type() != platformTypeObject {
 		return false
 	}
-	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
+	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxExcelSheetLayout", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "excelSheetLayout", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
 		if !isNilValue(value.Get(key)) {
 			return true
 		}
@@ -4387,6 +4455,12 @@ func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, stric
 		if xlsxImport.ExcelEvaluateAutoFilter {
 			openOpts = append(openOpts, ooxgo.WithSheetEvaluateAutoFilter(true))
 		}
+		switch xlsxImport.ExcelSheetLayout {
+		case ofdgo.OOXSheetLayoutPaged:
+			openOpts = append(openOpts, ooxgo.WithSheetLayoutMode(ooxgo.SheetLayoutPaged))
+		case ofdgo.OOXSheetLayoutSheet:
+			openOpts = append(openOpts, ooxgo.WithSheetLayoutMode(ooxgo.SheetLayoutSheet))
+		}
 		if name := strings.TrimSpace(xlsxImport.SourceFileName); name != "" {
 			openOpts = append(openOpts, ooxgo.WithSourceFileName(name))
 		}
@@ -4476,15 +4550,11 @@ func ooxWordBlocksText(blocks []ooxgo.WordBlock) string {
 	return strings.TrimSpace(sb.String())
 }
 
-// collectWordBlockRevisions 递归提取Word正文与表格块中的修订痕迹列表
-// 入参: blocks Word块列表, location 所在位置标识, limit 最大收集条数, out 修订结果切片指针, truncated 截断标记指针
-func collectWordBlockRevisions(blocks []ooxgo.WordBlock, location string, limit int, out *[]map[string]any, truncated *bool) {
+// collectWordBlockRevisions 递归提取Word正文与表格块中的全部修订痕迹列表
+// 入参: blocks Word块列表, location 所在位置标识, out 修订结果切片指针
+func collectWordBlockRevisions(blocks []ooxgo.WordBlock, location string, out *[]map[string]any) {
 	addRev := func(rev *ooxgo.WordRevision, text, loc string) {
 		if rev == nil {
-			return
-		}
-		if len(*out) >= limit {
-			*truncated = true
 			return
 		}
 		entry := map[string]any{
@@ -4500,9 +4570,6 @@ func collectWordBlockRevisions(blocks []ooxgo.WordBlock, location string, limit 
 		*out = append(*out, entry)
 	}
 	for _, blk := range blocks {
-		if *truncated {
-			return
-		}
 		if blk.Paragraph != nil {
 			p := blk.Paragraph
 			if p.Revision != nil {
@@ -4535,7 +4602,7 @@ func collectWordBlockRevisions(blocks []ooxgo.WordBlock, location string, limit 
 					if cell.CellRevision != nil {
 						addRev(cell.CellRevision, ooxWordBlocksText(cell.Blocks), "table")
 					}
-					collectWordBlockRevisions(cell.Blocks, "table", limit, out, truncated)
+					collectWordBlockRevisions(cell.Blocks, "table", out)
 				}
 			}
 			if blk.Table.GridRevision != nil {
@@ -4550,7 +4617,7 @@ func collectWordBlockRevisions(blocks []ooxgo.WordBlock, location string, limit 
 					addRev(r.FormatRevision, r.Text, location)
 				}
 			}
-			collectWordBlockRevisions(blk.SDT.Blocks, location, limit, out, truncated)
+			collectWordBlockRevisions(blk.SDT.Blocks, location, out)
 		}
 	}
 }
@@ -6879,6 +6946,21 @@ func parseExportImagesArgs(args []platformValue) (string, platformValue, int, st
 	return id, writeFn, pageIndex, objectID, nil
 }
 
+// clampSliceWindow 计算无32位加法溢出的安全分页切片闭开区间
+// 入参: total 总条数, offset 起始偏移, limit 最大返回条数（小于等于0表示不限）
+// 返回: int 夹紧后的起始索引, int 夹紧后的结束索引
+func clampSliceWindow(total, offset, limit int) (int, int) {
+	if total <= 0 {
+		return 0, 0
+	}
+	start := min(max(offset, 0), total)
+	end := total
+	if limit > 0 && limit < end-start {
+		end = start + limit
+	}
+	return start, end
+}
+
 // loadXLSX 线程安全读取缓存的XLSX基础检视元数据、工作表摘要与可选工作簿引用
 // 返回: map[string]any 基础信息副本, []map[string]any 工作表列表, *ooxgo.Workbook 缓存工作簿指针
 func (c *ooxInspectCache) loadXLSX() (map[string]any, []map[string]any, *ooxgo.Workbook) {
@@ -7047,6 +7129,8 @@ func (s *session) closeNow() error {
 	input := s.input
 	ownedEditor := s.ownedEditor
 	fontScanWorker := s.fontScanWorker
+	isRootSession := s.source == nil
+	xlsxPagedPrint := s.xlsxPagedPrint
 	s.Reader = nil
 	s.Renderer = nil
 	s.backendRenderers = nil
@@ -7058,6 +7142,7 @@ func (s *session) closeNow() error {
 	s.sourceFontNames = nil
 	s.xlsxSheets = nil
 	s.ooxInspectCache = nil
+	s.xlsxPagedPrint = nil
 	s.fontFS = nil
 	s.sourceFontFS = nil
 	s.backend = ""
@@ -7094,6 +7179,9 @@ func (s *session) closeNow() error {
 	}
 	if fontScanWorker != nil {
 		err = fontScanWorker.close()
+	}
+	if isRootSession && xlsxPagedPrint != nil {
+		err = errors.Join(err, xlsxPagedPrint.closePermanent())
 	}
 	if reader != nil {
 		err = errors.Join(err, reader.Close())
@@ -7802,7 +7890,7 @@ func (s *session) ooxImportOptionsChanged(opts exportOptions) bool {
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
-		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter {
+		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || ooxImport.ExcelSheetLayout != s.sourceOOXImport.ExcelSheetLayout {
 			return true
 		}
 		if strings.TrimSpace(ooxImport.SourceFileName) != strings.TrimSpace(s.sourceOOXImport.SourceFileName) {
@@ -7834,7 +7922,7 @@ func (s *session) ooxImportMayRepaginate(opts exportOptions) bool {
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
-		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
+		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || ooxImport.ExcelSheetLayout != s.sourceOOXImport.ExcelSheetLayout || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
 	default:
 		return false
 	}
@@ -7856,7 +7944,7 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 	if s.sourceFormat != ofdgo.FormatPPTX && ((opts.hasSkipHiddenSlides && opts.skipHiddenSlides) || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)) {
 		return fmt.Errorf("PPTX import options require an unedited PPTX source")
 	}
-	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || len(opts.ooxImport.SheetFilter) > 0) {
+	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || opts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(opts.ooxImport.SheetFilter) > 0) {
 		return fmt.Errorf("XLSX import options require an unedited XLSX source")
 	}
 	if s.ooxImportOptionsChanged(opts) && !s.canConvertOOXSource() {
@@ -11483,11 +11571,19 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 			}
 		}
 	}
+	tentativeSheetLayout := false
+	if (format == ofdgo.FormatXLSX || format == "") && importOpts.OOXImport.ExcelSheetLayout == ofdgo.OOXSheetLayoutAuto && importOpts.OOXImport.ExcelFitToWidth <= 0 && !importOpts.OOXImport.ExcelAutoLandscape {
+		importOpts.OOXImport.ExcelSheetLayout = ofdgo.OOXSheetLayoutSheet
+		tentativeSheetLayout = format == ""
+	}
 	importer, importErr := ofdgo.NewImporter(pending.operation, input, importOpts)
 	if importErr != nil {
 		return nil, importErr
 	}
 	actualFormat := importer.InputFormat()
+	if tentativeSheetLayout && actualFormat != ofdgo.FormatXLSX {
+		importOpts.OOXImport.ExcelSheetLayout = ofdgo.OOXSheetLayoutAuto
+	}
 	sourcePwdEncrypted := false
 	sourceCertEncrypted := false
 	sourceOOXEncrypted := false
@@ -11581,6 +11677,9 @@ func (e *businessEngine) openExternalSource(input *ofdgo.Input, format string, f
 		nextSession.xlsxSheets = slices.Clone(xlsxSheets)
 	}
 	nextSession.ooxInspectCache = inspectCache
+	if actualFormat == ofdgo.FormatXLSX && importOpts.OOXImport.ExcelSheetLayout == ofdgo.OOXSheetLayoutSheet {
+		nextSession.xlsxPagedPrint = &xlsxPagedPrintCache{}
+	}
 	pending.syncGen = 1
 	pending.navLoaded.Store(!importOpts.LazyNavigation)
 	nextSession.sourceSyncGen.Store(1)
@@ -11764,6 +11863,7 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 		next.xlsxSheets = reconcileXLSXSheetSummaries(previous.xlsxSheets, len(next.doc.Pages.Page), next.doc.OutlineInfos())
 	}
 	next.ooxInspectCache = previous.ooxInspectCache
+	next.xlsxPagedPrint, previous.xlsxPagedPrint = previous.xlsxPagedPrint, nil
 	next.imageURLPrefix = previous.imageURLPrefix
 	next.knownResource = previous.knownResource
 	next.readOnlyResources = previous.readOnlyResources
@@ -13305,9 +13405,6 @@ func (e *businessEngine) decodeInvoiceRequest(args []platformValue) (invoiceRequ
 		return request, fmt.Errorf("invalid invoice arguments")
 	}
 	data := args[0].String()
-	if len(data) > 64<<20 {
-		return request, fmt.Errorf("invoice request exceeds size limit")
-	}
 	if err := json.Unmarshal([]byte(data), &request); err != nil {
 		return request, err
 	}
@@ -13699,7 +13796,7 @@ func (e *businessEngine) applyInvoiceBatch(ctx context.Context, editor *ofdgo.Ed
 	if request.Digest == "" || ofdgo.InvoiceDigest(data) != request.Digest {
 		return result, fmt.Errorf("invoice source has changed")
 	}
-	if len(request.Operations) == 0 || len(request.Operations) > 256 {
+	if len(request.Operations) == 0 {
 		return result, fmt.Errorf("invalid invoice batch size")
 	}
 	report, err := ofdgo.DecodeInvoices(ctx, data)
@@ -14913,6 +15010,10 @@ func (s *zipPageTextSplitter) Write(p []byte) (int, error) {
 			return len(p), nil
 		}
 		headerLen := 30 + nameLen + extraLen
+		if uint64(compSize) > uint64(math.MaxInt-headerLen) {
+			s.fallback = true
+			return len(p), nil
+		}
 		totalLen := headerLen + int(compSize)
 		if len(raw) < totalLen {
 			return len(p), nil
@@ -15084,11 +15185,32 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 	if query == "" || count <= 0 {
 		return nil, ctx.Err()
 	}
+	if start < 0 {
+		rem := count + start
+		if rem <= 0 {
+			return nil, ctx.Err()
+		}
+		start, count = 0, rem
+	}
+	end := 0
+	if e.currentSession.doc != nil {
+		total := len(e.currentSession.doc.Pages.Page)
+		if start >= total {
+			return nil, ctx.Err()
+		}
+		start, end = clampSliceWindow(total, start, count)
+		count = end - start
+	} else {
+		if count > math.MaxInt-start {
+			count = math.MaxInt - start
+		}
+		end = start + count
+	}
 	var results []pageSearchMatch
 	if e.source == nil {
 		var cachedPages []int
 		var uncachedPages []int
-		for page := start; page < start+count; page++ {
+		for page := start; page < end; page++ {
 			if e.currentSession.cachedPageText(page) == nil && !e.currentSession.hasCachedPage(page) {
 				uncachedPages = append(uncachedPages, page)
 			} else {
@@ -15196,7 +15318,10 @@ func (e *businessEngine) searchPages(args []platformValue) (any, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		batchEnd := min(count, offset+batchSize)
+		batchEnd := count
+		if batchSize < count-offset {
+			batchEnd = offset + batchSize
+		}
 		var needConvert []int
 		for i := offset; i < batchEnd; i++ {
 			page := start + i
@@ -16764,13 +16889,11 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 				return nil, docErr
 			}
 			revisions := make([]map[string]any, 0)
-			revTruncated := false
-			const maxRevisions = 500
 			for _, sec := range wdoc.Sections {
 				if sec == nil {
 					continue
 				}
-				if sec.Revision != nil && len(revisions) < maxRevisions {
+				if sec.Revision != nil {
 					revisions = append(revisions, map[string]any{
 						"id":       sec.Revision.ID,
 						"type":     sec.Revision.Type,
@@ -16779,23 +16902,23 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 						"location": "section",
 					})
 				}
-				collectWordBlockRevisions(sec.Blocks, "body", maxRevisions, &revisions, &revTruncated)
+				collectWordBlockRevisions(sec.Blocks, "body", &revisions)
 				for _, hf := range []*ooxgo.WordHeaderFooter{sec.Header, sec.FirstHeader, sec.EvenHeader} {
 					if hf != nil {
-						collectWordBlockRevisions(hf.Blocks, "header", maxRevisions, &revisions, &revTruncated)
+						collectWordBlockRevisions(hf.Blocks, "header", &revisions)
 					}
 				}
 				for _, hf := range []*ooxgo.WordHeaderFooter{sec.Footer, sec.FirstFooter, sec.EvenFooter} {
 					if hf != nil {
-						collectWordBlockRevisions(hf.Blocks, "footer", maxRevisions, &revisions, &revTruncated)
+						collectWordBlockRevisions(hf.Blocks, "footer", &revisions)
 					}
 				}
 			}
 			for _, fn := range wdoc.Footnotes {
-				collectWordBlockRevisions(fn.Blocks, "footnote", maxRevisions, &revisions, &revTruncated)
+				collectWordBlockRevisions(fn.Blocks, "footnote", &revisions)
 			}
 			for _, en := range wdoc.Endnotes {
-				collectWordBlockRevisions(en.Blocks, "endnote", maxRevisions, &revisions, &revTruncated)
+				collectWordBlockRevisions(en.Blocks, "endnote", &revisions)
 			}
 			comments := buildWordCommentsTree(wdoc.Comments)
 			docxData = map[string]any{
@@ -16805,13 +16928,38 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 				"commentCount":   len(wdoc.Comments),
 				"comments":       comments,
 			}
-			if revTruncated {
-				docxData["revisionsTruncated"] = true
-			}
 			cache.storeDOCX(baseInfo, docxData)
 		}
 		result := maps.Clone(baseInfo)
 		maps.Copy(result, docxData)
+		if allRevs, ok := docxData["revisions"].([]map[string]any); ok {
+			revOffset := 0
+			if v := req.Get("revisionOffset"); !isNilValue(v) && v.Type() == platformTypeNumber {
+				n := v.Int()
+				if n < 0 {
+					return nil, fmt.Errorf("invalid revisionOffset %d", n)
+				}
+				revOffset = n
+			}
+			revLimit := 0
+			if v := req.Get("revisionLimit"); !isNilValue(v) && v.Type() == platformTypeNumber {
+				n := v.Int()
+				if n < 0 {
+					return nil, fmt.Errorf("invalid revisionLimit %d", n)
+				}
+				revLimit = n
+			}
+			if revOffset > 0 || revLimit > 0 {
+				start, end := clampSliceWindow(len(allRevs), revOffset, revLimit)
+				result["revisions"] = cloneInspectSlice(allRevs[start:end])
+				result["revisionOffset"] = start
+				if end < len(allRevs) {
+					result["revisionsTruncated"] = true
+				}
+			} else {
+				result["revisions"] = cloneInspectSlice(allRevs)
+			}
+		}
 		return result, nil
 	case ofdgo.FormatPPTX:
 		baseInfo, pptxData, allSlides := cache.loadPPTX()
@@ -17169,7 +17317,7 @@ func (e *businessEngine) pageInfos(args []platformValue) (any, error) {
 		if count <= 0 || start >= total {
 			return []pageInfo{}, nil
 		}
-		end := min(total, start+count)
+		start, end := clampSliceWindow(total, start, count)
 		indexes = make([]int, end-start)
 		for i := start; i < end; i++ {
 			indexes[i-start] = i
@@ -17827,6 +17975,9 @@ func (e *businessEngine) setEncryption(args []platformValue) (any, error) {
 	}
 	if e.currentSession != nil {
 		e.currentSession.editorEncryptionSet = true
+		if e.currentSession.xlsxPagedPrint != nil {
+			_ = e.currentSession.xlsxPagedPrint.reset()
+		}
 	}
 	return e.editorSummary(), nil
 }
@@ -18305,7 +18456,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		if sourceFormat != ofdgo.FormatPPTX && ((saveOpts.hasSkipHiddenSlides && saveOpts.skipHiddenSlides) || (saveOpts.hasOOXImport && saveOpts.ooxImport.IncludeNotesSlides)) {
 			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
 		}
-		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || len(saveOpts.ooxImport.SheetFilter) > 0) {
+		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || saveOpts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(saveOpts.ooxImport.SheetFilter) > 0) {
 			return nil, fmt.Errorf("XLSX import options require an unedited XLSX source")
 		}
 		importChanged := e.currentSession.ooxImportOptionsChanged(saveOpts)

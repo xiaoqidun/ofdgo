@@ -24,29 +24,47 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 )
 
 // IPP 2.0协议分组标签、值类型标签、操作码与状态码常量
 const (
-	tagOperationAttributes = 0x01
-	tagJobAttributes       = 0x02
-	tagEndOfAttributes     = 0x03
-	tagPrinterAttributes   = 0x04
-	tagInteger             = 0x21
-	tagBoolean             = 0x22
-	tagEnum                = 0x23
-	tagResolution          = 0x32
-	tagRangeOfInteger      = 0x33
-	tagBegCollection       = 0x34
-	tagEndCollection       = 0x37
-	tagTextWithoutLang     = 0x41
-	tagNameWithoutLang     = 0x42
-	tagKeyword             = 0x44
-	tagURI                 = 0x45
-	tagCharset             = 0x47
-	tagNaturalLanguage     = 0x48
-	tagMimeMediaType       = 0x49
-	tagMemberAttrName      = 0x4A
+	tagOperationAttributes         = 0x01
+	tagJobAttributes               = 0x02
+	tagEndOfAttributes             = 0x03
+	tagPrinterAttributes           = 0x04
+	tagUnsupportedAttributes       = 0x05
+	tagSubscriptionAttributes      = 0x06
+	tagEventNotificationAttributes = 0x07
+	tagResourceAttributes          = 0x08
+	tagDocumentAttributes          = 0x09
+
+	tagUnsupported     = 0x10
+	tagUnknown         = 0x12
+	tagNoValue         = 0x13
+	tagNotSettable     = 0x15
+	tagDeleteAttribute = 0x16
+	tagAdminDefine     = 0x17
+	tagInteger         = 0x21
+	tagBoolean         = 0x22
+	tagEnum            = 0x23
+	tagOctetString     = 0x30
+	tagDateTime        = 0x31
+	tagResolution      = 0x32
+	tagRangeOfInteger  = 0x33
+	tagBegCollection   = 0x34
+	tagTextWithLang    = 0x35
+	tagNameWithLang    = 0x36
+	tagEndCollection   = 0x37
+	tagTextWithoutLang = 0x41
+	tagNameWithoutLang = 0x42
+	tagKeyword         = 0x44
+	tagURI             = 0x45
+	tagURIScheme       = 0x46
+	tagCharset         = 0x47
+	tagNaturalLanguage = 0x48
+	tagMimeMediaType   = 0x49
+	tagMemberAttrName  = 0x4A
 
 	opPrintJob             = 0x0002
 	opValidateJob          = 0x0004
@@ -63,6 +81,8 @@ const (
 	statusClientNotFound            = 0x0406
 	statusClientRequestTooBig       = 0x0408
 	statusClientFormatNotSupp       = 0x040A
+	statusClientAttrOrValNotSupp    = 0x040B
+	statusClientCompressionNotSupp  = 0x040F
 	statusClientDocumentFormatError = 0x0410
 	statusServerOpNotSupported      = 0x0501
 	statusServerVerNotSupp          = 0x0503
@@ -93,10 +113,11 @@ var standardMedia = []struct {
 
 // ippAttribute 保存解析后的单条IPP属性
 type ippAttribute struct {
-	group byte
-	tag   byte
-	name  string
-	raw   []byte
+	group        byte
+	tag          byte
+	name         string
+	raw          []byte
+	inCollection bool
 }
 
 // ippMessage 保存解析后的IPP请求头与属性集合
@@ -111,6 +132,99 @@ type ippMessage struct {
 // ippWriter 构造符合RFC 8010的IPP二进制报文
 type ippWriter struct {
 	buf bytes.Buffer
+}
+
+// isValidIPPDelimiterTag 校验字节是否为RFC 8010合法属性分组标签（拒绝保留字节0x00与未定义分组）
+// 入参: tag 标签字节
+// 返回: bool 是否合法分组标签
+func isValidIPPDelimiterTag(tag byte) bool {
+	return tag >= tagOperationAttributes && tag <= tagDocumentAttributes && tag != tagEndOfAttributes
+}
+
+// isValidIPPValueTag 校验字节是否为RFC 8010合法属性值类型标签
+// 入参: tag 标签字节
+// 返回: bool 是否合法值类型标签
+func isValidIPPValueTag(tag byte) bool {
+	switch tag {
+	case tagUnsupported, tagUnknown, tagNoValue, tagNotSettable, tagDeleteAttribute, tagAdminDefine,
+		tagInteger, tagBoolean, tagEnum,
+		tagOctetString, tagDateTime, tagResolution, tagRangeOfInteger, tagBegCollection, tagTextWithLang, tagNameWithLang, tagEndCollection,
+		tagTextWithoutLang, tagNameWithoutLang, tagKeyword, tagURI, tagURIScheme, tagCharset, tagNaturalLanguage, tagMimeMediaType, tagMemberAttrName:
+		return true
+	default:
+		return false
+	}
+}
+
+// isIPPStringTag 判断属性值标签是否属于文本、名称、关键词、URI、字符集或MIME等字符串类标签
+// 入参: tag 值类型标签
+// 返回: bool 是否为字符串类标签
+func isIPPStringTag(tag byte) bool {
+	switch tag {
+	case tagOctetString, tagTextWithLang, tagNameWithLang, tagTextWithoutLang, tagNameWithoutLang, tagKeyword, tagURI, tagURIScheme, tagCharset, tagNaturalLanguage, tagMimeMediaType:
+		return true
+	default:
+		return false
+	}
+}
+
+// decodeIPPStringWithLang 解析textWithLanguage或nameWithLanguage二进制值并剥离语言前缀返回正文
+// 入参: raw 原始值字节
+// 返回: string 正文文本, bool 编码结构是否合法
+func decodeIPPStringWithLang(raw []byte) (string, bool) {
+	if len(raw) < 4 {
+		return "", false
+	}
+	langLen := int(binary.BigEndian.Uint16(raw[0:2]))
+	if 2+langLen+2 > len(raw) {
+		return "", false
+	}
+	textLen := int(binary.BigEndian.Uint16(raw[2+langLen : 4+langLen]))
+	if 4+langLen+textLen != len(raw) {
+		return "", false
+	}
+	return string(raw[4+langLen : 4+langLen+textLen]), true
+}
+
+// validateIPPValuePayload 按RFC 8010校验定长、带语言与集合控制类属性值的载荷合法性
+// 入参: tag 值类型标签, val 原始值字节
+// 返回: error 载荷格式错误
+func validateIPPValuePayload(tag byte, val []byte) error {
+	switch tag {
+	case tagUnsupported, tagUnknown, tagNoValue, tagNotSettable, tagDeleteAttribute, tagAdminDefine, tagBegCollection, tagEndCollection:
+		if len(val) != 0 {
+			return fmt.Errorf("IPP标签0x%02x值长度必须为0", tag)
+		}
+	case tagInteger, tagEnum:
+		if len(val) != 4 {
+			return fmt.Errorf("IPP标签0x%02x值长度必须为4", tag)
+		}
+	case tagBoolean:
+		if len(val) != 1 || (val[0] != 0 && val[0] != 1) {
+			return errors.New("IPP布尔属性值无效")
+		}
+	case tagDateTime:
+		if len(val) != 11 {
+			return errors.New("IPP日期时间属性值长度无效")
+		}
+	case tagResolution:
+		if len(val) != 9 {
+			return errors.New("IPP分辨率属性值长度无效")
+		}
+	case tagRangeOfInteger:
+		if len(val) != 8 {
+			return errors.New("IPP整数区间属性值长度无效")
+		}
+	case tagTextWithLang, tagNameWithLang:
+		if _, ok := decodeIPPStringWithLang(val); !ok {
+			return errors.New("IPP带语言字符串属性值编码无效")
+		}
+	case tagMemberAttrName:
+		if len(val) == 0 {
+			return errors.New("IPP集合成员属性名不能为空")
+		}
+	}
+	return nil
 }
 
 // readIPPMessage 从带缓冲流解析IPP请求头与全部属性段，保留后续文档载荷待流式读取
@@ -129,6 +243,7 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 	}
 	var group byte
 	var lastName string
+	var memberStack []string
 	total := 8
 	for {
 		tag, err := br.ReadByte()
@@ -139,13 +254,31 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 		if total > maxIPPHeaderBytes {
 			return nil, errors.New("IPP属性段超过长度上限")
 		}
+		if tag == 0x00 {
+			return nil, errors.New("IPP报文包含非法保留标签0x00")
+		}
 		if tag == tagEndOfAttributes {
+			if len(memberStack) != 0 {
+				return nil, errors.New("IPP集合属性缺少结束标签")
+			}
 			return msg, nil
 		}
 		if tag < 0x10 {
+			if !isValidIPPDelimiterTag(tag) {
+				return nil, fmt.Errorf("不支持的IPP分组标签: 0x%02x", tag)
+			}
+			if len(memberStack) != 0 {
+				return nil, errors.New("IPP集合属性未在分组切换前闭合")
+			}
 			group = tag
 			lastName = ""
 			continue
+		}
+		if !isValidIPPValueTag(tag) {
+			return nil, fmt.Errorf("不支持的IPP值类型标签: 0x%02x", tag)
+		}
+		if group == 0 {
+			return nil, errors.New("IPP属性值缺少前置分组标签")
 		}
 		var lenBuf [2]byte
 		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
@@ -179,47 +312,113 @@ func readIPPMessage(br *bufio.Reader) (*ippMessage, error) {
 				return nil, fmt.Errorf("读取IPP属性值失败: %w", err)
 			}
 		}
-		if name != "" {
-			lastName = name
-		} else if tag != tagMemberAttrName && tag != tagEndCollection {
-			name = lastName
+		if err := validateIPPValuePayload(tag, val); err != nil {
+			return nil, err
 		}
-		msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, name: name, raw: val})
+		switch tag {
+		case tagBegCollection:
+			if len(memberStack) >= 64 {
+				return nil, errors.New("IPP集合嵌套深度超出上限")
+			}
+			if len(memberStack) == 0 {
+				if name != "" {
+					lastName = name
+				} else if lastName != "" {
+					name = lastName
+				} else {
+					return nil, errors.New("IPP集合属性缺少属性名")
+				}
+				msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, name: name, raw: val})
+			} else {
+				memberName := memberStack[len(memberStack)-1]
+				if name != "" || memberName == "" {
+					return nil, errors.New("IPP嵌套集合缺少成员属性名")
+				}
+				msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, name: memberName, raw: val, inCollection: true})
+			}
+			memberStack = append(memberStack, "")
+		case tagMemberAttrName:
+			if len(memberStack) == 0 || name != "" {
+				return nil, errors.New("IPP成员属性名位置无效")
+			}
+			memberStack[len(memberStack)-1] = string(val)
+			msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, raw: val, inCollection: true})
+		case tagEndCollection:
+			if len(memberStack) == 0 || name != "" {
+				return nil, errors.New("IPP集合结束标签不匹配")
+			}
+			memberStack = memberStack[:len(memberStack)-1]
+			msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, raw: val, inCollection: len(memberStack) > 0})
+		default:
+			if len(memberStack) > 0 {
+				memberName := memberStack[len(memberStack)-1]
+				if name != "" || memberName == "" {
+					return nil, errors.New("IPP集合成员值编码无效")
+				}
+				msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, name: memberName, raw: val, inCollection: true})
+			} else {
+				if name != "" {
+					lastName = name
+				} else if lastName != "" {
+					name = lastName
+				} else {
+					return nil, errors.New("IPP顶层属性缺少属性名")
+				}
+				msg.attrs = append(msg.attrs, ippAttribute{group: group, tag: tag, name: name, raw: val})
+			}
+		}
 	}
 }
 
-// stringValue 读取首个同名字符串属性的值
+// stringValue 读取首个同名顶层字符串属性的正文值，自动剥离带语言字符串的语言前缀
 // 入参: name 属性名
-// 返回: string 属性值
+// 返回: string 属性正文值
 func (m *ippMessage) stringValue(name string) string {
 	for _, a := range m.attrs {
-		if a.name == name {
-			return string(a.raw)
+		if a.inCollection || a.name != name || !isIPPStringTag(a.tag) {
+			continue
 		}
+		if a.tag == tagTextWithLang || a.tag == tagNameWithLang {
+			if text, ok := decodeIPPStringWithLang(a.raw); ok {
+				return text
+			}
+			continue
+		}
+		return string(a.raw)
 	}
 	return ""
 }
 
-// intValue 读取首个同名整型或枚举属性的值
+// intAttr 读取首个同名顶层整型或枚举属性的值及其存在标记
+// 入参: name 属性名
+// 返回: int32 属性值, bool 是否存在有效整型或枚举属性
+func (m *ippMessage) intAttr(name string) (int32, bool) {
+	for _, a := range m.attrs {
+		if a.inCollection || a.name != name || (a.tag != tagInteger && a.tag != tagEnum) || len(a.raw) != 4 {
+			continue
+		}
+		return int32(binary.BigEndian.Uint32(a.raw)), true
+	}
+	return 0, false
+}
+
+// intValue 读取首个同名顶层整型或枚举属性的值
 // 入参: name 属性名
 // 返回: int32 属性值
 func (m *ippMessage) intValue(name string) int32 {
-	for _, a := range m.attrs {
-		if a.name == name && len(a.raw) == 4 {
-			return int32(binary.BigEndian.Uint32(a.raw))
-		}
-	}
-	return 0
+	v, _ := m.intAttr(name)
+	return v
 }
 
-// boolValue 读取首个同名布尔属性的值，缺省时返回fallback
+// boolValue 读取首个同名顶层布尔属性的值，缺省时返回fallback
 // 入参: name 属性名, fallback 缺省值
 // 返回: bool 属性值
 func (m *ippMessage) boolValue(name string, fallback bool) bool {
 	for _, a := range m.attrs {
-		if a.name == name && len(a.raw) == 1 {
-			return a.raw[0] != 0
+		if a.inCollection || a.name != name || a.tag != tagBoolean || len(a.raw) != 1 {
+			continue
 		}
+		return a.raw[0] != 0
 	}
 	return fallback
 }
@@ -445,7 +644,7 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 		}
 		w.writeMediaCol(k, item.width, item.height)
 	}
-	w.writeInt(tagInteger, "finishings-default", 3)
+	w.writeInt(tagEnum, "finishings-default", 3)
 	w.writeInt(tagEnum, "finishings-supported", 3)
 	w.writeString(tagKeyword, "output-bin-default", "face-down")
 	w.writeString(tagKeyword, "output-bin-supported", "face-down")
@@ -470,7 +669,7 @@ func (s *Server) writePrinterAttributes(w *ippWriter, printerURI string) {
 func (s *Server) writeJobAttributes(w *ippWriter, printerURI string, job *jobState) {
 	w.writeTag(tagJobAttributes)
 	w.writeInt(tagInteger, "job-id", job.id)
-	w.writeString(tagURI, "job-uri", fmt.Sprintf("%s/jobs/%d", printerURI, job.id))
+	w.writeString(tagURI, "job-uri", fmt.Sprintf("%s/jobs/%d", strings.TrimRight(printerURI, "/"), job.id))
 	w.writeString(tagURI, "job-printer-uri", printerURI)
 	w.writeString(tagNameWithoutLang, "job-name", job.name)
 	w.writeString(tagNameWithoutLang, "job-originating-user-name", job.user)

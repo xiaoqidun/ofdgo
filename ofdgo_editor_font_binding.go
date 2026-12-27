@@ -239,6 +239,44 @@ func checkFontBinding(ctx context.Context, object TextObject, font *FontResource
 	return ctx.Err()
 }
 
+// signatureProtectedFontFiles 收集全包受电子签章保护的资源与正文路径，签章解析失败时保守保护整包
+// 入参: ctx 取消上下文, reader 包快照
+// 返回: map[string]bool 受保护文件路径集合, bool 是否保守保护整包, error 取消错误
+func signatureProtectedFontFiles(ctx context.Context, reader *Reader) (map[string]bool, bool, error) {
+	if reader == nil {
+		return nil, false, ctx.Err()
+	}
+	protectedFiles, err := reader.signatureReferenceFiles(ctx, -1)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, true, nil
+	}
+	return protectedFiles, false, ctx.Err()
+}
+
+// isFontFileSignatureProtected 判断指定包内路径是否受现有电子签章保护
+// 入参: reader 包快照, protectedFiles 受保护文件路径集合, allProtected 是否整包受保护, name 待改写文件路径
+// 返回: bool 是否受电子签章保护
+func isFontFileSignatureProtected(reader *Reader, protectedFiles map[string]bool, allProtected bool, name string) bool {
+	if allProtected {
+		return true
+	}
+	if len(protectedFiles) == 0 || name == "" {
+		return false
+	}
+	if protectedFiles[name] || protectedFiles[cleanPackagePath(name)] {
+		return true
+	}
+	if reader != nil {
+		if resolved := reader.resolvePackagePath(name); resolved != "" && protectedFiles[resolved] {
+			return true
+		}
+	}
+	return false
+}
+
 // externalFontName 去除PDF字体子集前缀
 // 入参: name 字体名称
 // 返回: string 外部匹配名称
@@ -591,6 +629,10 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		doc int
 		id  string
 	}
+	protectedFiles, allProtected, err := signatureProtectedFontFiles(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
 	var report []FontChange
 	var externalFiles []string
 	newlyEmbedded := make(map[fontDocKey]bool)
@@ -603,6 +645,9 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		if err != nil {
 			return nil, err
 		}
+		scan.protectedReady = true
+		scan.protectedFiles = protectedFiles
+		scan.allProtected = allProtected
 		pending := &editorFontChange{patches: make(map[string][]editorXMLPatch), files: make(map[string][]byte)}
 		ids := slices.Sorted(maps.Keys(scan.fonts))
 		ids = slices.DeleteFunc(ids, func(id string) bool {
@@ -614,16 +659,19 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		}
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
+				scan.release()
 				return nil, err
 			}
 			declaration := scan.fonts[id]
 			if err := progress("fonts", len(report), total); err != nil {
+				scan.release()
 				return nil, err
 			}
 			item := FontChange{DocumentIndex: document, ID: id, Name: declaration.font.FontName}
 			change, err := e.prepareFontBinding(ctx, scan, id, mode, FontFile{}, 0, pending.files)
 			if err != nil {
 				if ctx.Err() != nil {
+					scan.release()
 					return nil, ctx.Err()
 				}
 				item.Reason = err.Error()
@@ -638,6 +686,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 			}
 			report = append(report, item)
 			if err := progress("fonts", len(report), total); err != nil {
+				scan.release()
 				return nil, err
 			}
 			if item.Changed {
@@ -649,8 +698,10 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 				}
 			}
 		}
-		if err := pending.apply(ctx, scan); err != nil {
-			return nil, err
+		applyErr := pending.apply(ctx, scan)
+		scan.release()
+		if applyErr != nil {
+			return nil, applyErr
 		}
 	}
 	if mode == FontEmbed {
@@ -992,6 +1043,14 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 	if err != nil {
 		return err
 	}
+	defer scan.release()
+	protectedFiles, allProtected, err := signatureProtectedFontFiles(ctx, reader)
+	if err != nil {
+		return err
+	}
+	scan.protectedReady = true
+	scan.protectedFiles = protectedFiles
+	scan.allProtected = allProtected
 	changed, err := e.changeFontSnapshot(ctx, scan, id, mode, file, index)
 	if err != nil || !changed {
 		return err
@@ -1033,6 +1092,18 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 	explicit := mode == FontEmbed && len(file.Data) != 0
 	if (mode == FontEmbed) == (declaration.location != "") && !explicit {
 		return nil, nil
+	}
+	if !scan.protectedReady {
+		protectedFiles, allProtected, protErr := signatureProtectedFontFiles(ctx, scan.reader)
+		if protErr != nil {
+			return nil, protErr
+		}
+		scan.protectedReady = true
+		scan.protectedFiles = protectedFiles
+		scan.allProtected = allProtected
+	}
+	if isFontFileSignatureProtected(scan.reader, scan.protectedFiles, scan.allProtected, declaration.file.name) {
+		return nil, fmt.Errorf("font resource is protected by signature")
 	}
 	if scan.unsafe {
 		return nil, fmt.Errorf("font references include unsupported content")
@@ -1108,6 +1179,9 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 		if mode == FontExternal {
 			for _, child := range node.children {
 				if child.matchesOFD("CGTransform") {
+					if isFontFileSignatureProtected(scan.reader, scan.protectedFiles, scan.allProtected, file.name) {
+						return nil, fmt.Errorf("font page is protected by signature")
+					}
 					change.patches[file.name] = append(change.patches[file.name], editorXMLPatch{start: child.start, end: child.end})
 				}
 			}
@@ -1198,9 +1272,11 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 			reader.selectedVersion = scan.reader.selectedVersion
 		}
 		if err := reader.initRootContext(ctx); err != nil {
+			reader.releaseZipScratch()
 			return FontFile{}, err
 		}
 		if _, err := reader.docContext(ctx); err != nil {
+			reader.releaseZipScratch()
 			return FontFile{}, err
 		}
 		scan.fontReader = reader
@@ -1334,6 +1410,9 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 			}
 		}
 		next.source.removedAttachments = maps.Clone(e.source.removedAttachments)
+		next.source.retiredTemplates = maps.Clone(e.source.retiredTemplates)
+		next.source.structureObjects = cloneNestedMap(e.source.structureObjects)
+		next.source.structureStarts = cloneNestedMap(e.source.structureStarts)
 		next.source.fallbackDocID = e.source.fallbackDocID
 		next.source.fromNew = e.source.fromNew
 	} else if e.source == nil && next.source != nil && next.DocumentCount() == 1 {
@@ -1679,6 +1758,17 @@ func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) 
 	}
 	if err := invalidateResourcePreviews(ctx, scan, changes, c.fonts...); err != nil {
 		return err
+	}
+	for name := range changes {
+		if _, explicit := c.patches[name]; explicit {
+			continue
+		}
+		if _, added := c.files[name]; added {
+			continue
+		}
+		if isFontFileSignatureProtected(scan.reader, scan.protectedFiles, scan.allProtected, name) {
+			delete(changes, name)
+		}
 	}
 	return scan.apply(ctx, changes)
 }

@@ -147,7 +147,7 @@ type pdfStructureBinding struct {
 	end      int
 }
 
-// pdfStructureValues 保存属性值类型及间接对象共享关系
+// pdfStructureValues 保存属性值类型、间接对象共享关系及运行时数据预算
 type pdfStructureValues struct {
 	ctx       context.Context
 	reader    *pdfgo.Reader
@@ -155,6 +155,7 @@ type pdfStructureValues struct {
 	elements  map[pdfgo.Reference]bool
 	objects   []StructureNode
 	auxiliary bool
+	maxBytes  int64
 	dataBytes int64
 }
 
@@ -435,6 +436,16 @@ func writePDFStructureAttrXML(buf *bytes.Buffer, name, value string) {
 	buf.WriteString(`" `)
 	buf.WriteString(name)
 	buf.WriteString(`Encoding="base64"`)
+}
+
+// pdfStructureBudgetFromRuntime 从共享运行时提取PDF结构树数据预算，nil回退默认预算，负值表示不限制
+// 入参: rt 运行时策略
+// 返回: int64 字节预算
+func pdfStructureBudgetFromRuntime(rt *Runtime) int64 {
+	if rt == nil {
+		return 0
+	}
+	return rt.options.MaxEntryBytes
 }
 
 // objectReferences 汇总注解及XObject调用对应的已提交图元，按页面顺序确定性排列
@@ -1004,6 +1015,30 @@ func (v *pdfStructureValues) extensions(dictionary pdfgo.Dictionary, known []pdf
 	return result, v.ctx.Err()
 }
 
+// budgetLimit 返回结构树序列化数据字节上限，负值表示不限制，零值回退默认64MiB预算
+// 返回: int64 生效字节预算
+func (v *pdfStructureValues) budgetLimit() int64 {
+	if v.maxBytes < 0 {
+		return -1
+	}
+	if v.maxBytes > 0 {
+		return v.maxBytes
+	}
+	return pdfStructureDataBudget
+}
+
+// consumeData 校验并累加结构树字符串或流数据的原始字节占用
+// 入参: size 新增字节数
+// 返回: error 超出预算错误
+func (v *pdfStructureValues) consumeData(size int) error {
+	limit := v.budgetLimit()
+	if limit >= 0 && int64(size) > limit-v.dataBytes {
+		return fmt.Errorf("PDF structure data budget exceeded")
+	}
+	v.dataBytes += int64(size)
+	return nil
+}
+
 // encode 按原始类型保存属性对象，间接对象仅展开一次，字符串保留原始字节
 // 入参: object 属性对象, depth 当前值层级
 // 返回: StructureNode 类型化属性值, error 读取、层级或取消错误
@@ -1031,10 +1066,9 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 		node.Name = "Name"
 		node.Attributes = pdfStructureAttribute("Value", string(value))
 	case pdfgo.String:
-		if int64(len(value)) > pdfStructureDataBudget-v.dataBytes {
-			return node, fmt.Errorf("PDF structure data budget exceeded")
+		if err := v.consumeData(len(value)); err != nil {
+			return node, err
 		}
-		v.dataBytes += int64(len(value))
 		node.Name, node.Text = "String", base64.StdEncoding.EncodeToString(value)
 		node.Attributes = []StructureAttribute{{Name: "Encoding", Value: "base64"}}
 	case pdfgo.Reference:
@@ -1102,10 +1136,9 @@ func (v *pdfStructureValues) encode(object pdfgo.Object, depth int) (StructureNo
 		if err != nil {
 			return node, err
 		}
-		if int64(len(data)) > pdfStructureDataBudget-v.dataBytes {
-			return node, fmt.Errorf("PDF structure data budget exceeded")
+		if err := v.consumeData(len(data)); err != nil {
+			return node, err
 		}
-		v.dataBytes += int64(len(data))
 		node.Children = []StructureNode{dictionary, {Name: dataName, Namespace: pdfStructureNamespace, Attributes: []StructureAttribute{{Name: "Encoding", Value: "base64"}}, Text: base64.StdEncoding.EncodeToString(data)}}
 	default:
 		return node, fmt.Errorf("invalid PDF structure attribute value")
@@ -1169,10 +1202,9 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 			writePDFStructureAttrXML(out, "Value", string(value))
 			out.WriteString("></Name>")
 		case pdfgo.String:
-			if int64(len(value)) > pdfStructureDataBudget-v.dataBytes {
-				return fmt.Errorf("PDF structure data budget exceeded")
+			if err := v.consumeData(len(value)); err != nil {
+				return err
 			}
-			v.dataBytes += int64(len(value))
 			out.WriteString(`<String Encoding="base64">`)
 			if len(value) != 0 {
 				encLen := base64.StdEncoding.EncodedLen(len(value))
@@ -1282,10 +1314,9 @@ func (v *pdfStructureValues) encodeAuxiliaryXML(name string, object pdfgo.Object
 			if err != nil {
 				return err
 			}
-			if int64(len(data)) > pdfStructureDataBudget-v.dataBytes {
-				return fmt.Errorf("PDF structure data budget exceeded")
+			if err := v.consumeData(len(data)); err != nil {
+				return err
 			}
-			v.dataBytes += int64(len(data))
 			if xmlDepth+1 > structureMaxDepth {
 				return fmt.Errorf("custom tag structure limit exceeded")
 			}
@@ -1729,7 +1760,7 @@ func (p *pdfImporter) projectStructure(ctx context.Context, mainReader *pdfgo.Re
 		semTree = nil
 	}
 	root := StructureNode{Name: "Structure", Namespace: pdfStructureNamespace}
-	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool)}
+	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool), maxBytes: pdfStructureBudgetFromRuntime(p.runtime)}
 	if tree.Reference != (pdfgo.Reference{}) {
 		root.Attributes = pdfStructureSource(tree.Reference)
 	}
@@ -2073,7 +2104,7 @@ func (p *pdfImporter) pdfCatalogObject(name pdfgo.Name) (pdfgo.Object, error) {
 // 入参: ctx 取消上下文, name 来源字段, object 原始对象
 // 返回: error 读取、编码或提交错误
 func (p *pdfImporter) preservePDFObject(ctx context.Context, name string, object pdfgo.Object) error {
-	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool), auxiliary: true}
+	values := pdfStructureValues{ctx: ctx, reader: p.reader, seen: make(map[pdfgo.Reference]bool), auxiliary: true, maxBytes: pdfStructureBudgetFromRuntime(p.runtime)}
 	data, err := values.encodeAuxiliaryXML(name, object)
 	if err != nil {
 		return err

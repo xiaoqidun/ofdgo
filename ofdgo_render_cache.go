@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"math"
 	"reflect"
 	"runtime"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/ooxgo"
+	"github.com/xiaoqidun/xpsgo"
 )
 
 // defaultCacheBytes 定义默认缓存总预算及类别扩展基准
@@ -1253,28 +1255,36 @@ func (c *gfxSurfaceCache) loadShared(ctx context.Context, resPath string, rawKey
 			}
 			continue
 		}
-		call := &gfxSurfaceCall{done: make(chan struct{})}
+		call := &gfxSurfaceCall{done: make(chan struct{}), err: errors.New("surface loading interrupted")}
 		if c.inflight == nil {
 			c.inflight = make(map[string]*gfxSurfaceCall, 8)
 		}
 		c.inflight[resPath] = call
 		c.mu.Unlock()
-		surf, err := c.cache.load(ctx, rawKey, loader)
-		c.mu.Lock()
-		if err == nil && surf != nil {
-			if c.byPath == nil {
-				c.byPath = make(map[string]weak.Pointer[gfxgo.Surface], 16)
+		var surf *gfxgo.Surface
+		var err error
+		completed := false
+		defer func() {
+			c.mu.Lock()
+			if completed {
+				if err == nil && surf != nil {
+					if c.byPath == nil {
+						c.byPath = make(map[string]weak.Pointer[gfxgo.Surface], 16)
+					}
+					if len(c.byPath) >= 1024 {
+						clear(c.byPath)
+					}
+					c.byPath[resPath] = weak.Make(surf)
+				}
+				call.surf = surf
+				call.err = err
 			}
-			if len(c.byPath) >= 1024 {
-				clear(c.byPath)
-			}
-			c.byPath[resPath] = weak.Make(surf)
-		}
-		call.surf = surf
-		call.err = err
-		delete(c.inflight, resPath)
-		close(call.done)
-		c.mu.Unlock()
+			delete(c.inflight, resPath)
+			close(call.done)
+			c.mu.Unlock()
+		}()
+		surf, err = c.cache.load(ctx, rawKey, loader)
+		completed = true
 		return surf, err
 	}
 }
@@ -1780,5 +1790,38 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendMu.Unlock()
 	if dst.imageCache != nil && imgBudget != nil {
 		dst.imageCache.attachBudget(imgBudget)
+	}
+}
+
+// pdfMaxStreamBytes 返回透传至pdfgo的流最大解压字节上限，负值表示不限制，nil运行时回退默认策略
+// 返回: int64 PDF单流最大解压字节数
+func (r *Runtime) pdfMaxStreamBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.options.MaxEntryBytes
+}
+
+// applyXPSLimits 将运行时的单条目解压字节上限透传至xpsgo资源限制，负值映射为最大正整数以解除单部件限制
+// 入参: limits 待更新的XPS资源限制指针
+func (r *Runtime) applyXPSLimits(limits *xpsgo.Limits) {
+	if r == nil || limits == nil {
+		return
+	}
+	limit := r.options.MaxEntryBytes
+	if limit < 0 {
+		limits.MaxPartBytes = math.MaxInt64
+		limits.MaxPackageBytes = math.MaxInt64
+		limits.MaxMetadataBytes = math.MaxInt64
+		return
+	}
+	if limit > 0 {
+		limits.MaxPartBytes = limit
+		if limits.MaxPackageBytes > 0 && limits.MaxPackageBytes < limit {
+			limits.MaxPackageBytes = limit
+		}
+		if limit > defaultMaxEntryBytes && limits.MaxMetadataBytes > 0 && limits.MaxMetadataBytes < limit {
+			limits.MaxMetadataBytes = limit
+		}
 	}
 }

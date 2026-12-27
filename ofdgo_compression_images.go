@@ -132,11 +132,12 @@ func pngChunkInfo(data []byte) (baseimage.Density, int, int, bool, bool) {
 	width, height := 0, 0
 	special := false
 	pos := 8
-	for pos+12 <= len(data) {
-		length := int(binary.BigEndian.Uint32(data[pos : pos+4]))
-		if length < 0 || pos+12+length > len(data) {
+	for pos <= len(data)-12 {
+		chunkLen := binary.BigEndian.Uint32(data[pos : pos+4])
+		if uint64(chunkLen) > uint64(len(data)-pos-12) {
 			return baseimage.Density{}, 0, 0, false, false
 		}
+		length := int(chunkLen)
 		chunkType := string(data[pos+4 : pos+8])
 		payload := data[pos+8 : pos+8+length]
 		switch chunkType {

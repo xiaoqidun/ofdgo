@@ -1168,6 +1168,19 @@ func (e *Editor) DeletePage(index int) error {
 // 入参: indexes 不重复的页面索引
 // 返回: error 错误信息
 func (e *Editor) DeletePages(indexes []int) error {
+	return e.DeletePagesContext(context.Background(), indexes)
+}
+
+// DeletePagesContext 按取消上下文删除指定页面，输出时清理页面引用，一次操作计入一条撤销记录
+// 入参: ctx 取消上下文，nil使用后台上下文, indexes 不重复的页面索引
+// 返回: error 参数或取消错误
+func (e *Editor) DeletePagesContext(ctx context.Context, indexes []int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.validatePageIndexes(indexes); err != nil {
 		return err
 	}
@@ -1175,7 +1188,7 @@ func (e *Editor) DeletePages(indexes []int) error {
 		return nil
 	}
 	if e.pendingImport != nil && !e.materializingPending {
-		if err := e.ensurePendingPagesContext(context.Background(), indexes); err != nil {
+		if err := e.ensurePendingPagesContext(ctx, indexes); err != nil {
 			return err
 		}
 	}
@@ -1288,6 +1301,19 @@ func (e *Editor) MovePage(from, to int) error {
 // 入参: indexes 不重复的原页面索引, to 移动后的起始页面索引，最大值为总页数减去移动页数
 // 返回: error 错误信息
 func (e *Editor) MovePages(indexes []int, to int) error {
+	return e.MovePagesContext(context.Background(), indexes, to)
+}
+
+// MovePagesContext 按取消上下文将指定页面移动到目标位置，一次操作计入一条撤销记录
+// 入参: ctx 取消上下文，nil使用后台上下文, indexes 不重复的原页面索引, to 移动后的起始页面索引
+// 返回: error 参数或取消错误
+func (e *Editor) MovePagesContext(ctx context.Context, indexes []int, to int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.validatePageIndexes(indexes); err != nil {
 		return err
 	}
@@ -1338,10 +1364,23 @@ func (e *Editor) ResizePage(index int, width, height float64) error {
 // 入参: indexes 不重复的页面索引, width 页面宽度, height 页面高度
 // 返回: error 错误信息
 func (e *Editor) ResizePages(indexes []int, width, height float64) error {
+	return e.ResizePagesContext(context.Background(), indexes, width, height)
+}
+
+// ResizePagesContext 按取消上下文统一调整指定页面尺寸，不缩放或移动对象，一次操作计入一条撤销记录
+// 入参: ctx 取消上下文，nil使用后台上下文, indexes 不重复的页面索引, width 页面宽度, height 页面高度
+// 返回: error 参数或取消错误
+func (e *Editor) ResizePagesContext(ctx context.Context, indexes []int, width, height float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.validatePageIndexes(indexes); err != nil {
 		return err
 	}
-	if err := e.ensurePendingPagesContext(context.Background(), indexes); err != nil {
+	if err := e.ensurePendingPagesContext(ctx, indexes); err != nil {
 		return err
 	}
 	if !finite(width) || !finite(height) || width <= 0 || height <= 0 {

@@ -305,19 +305,21 @@ type pdfClipTextEntry struct {
 
 // pdfMergedTextState 跟踪正在连续合并的同层同行文本对象可变状态，避免重复解析与二次方字符串拼接
 type pdfMergedTextState struct {
-	base        *TextObject
-	box         Box
-	initBox     Box
-	ctm         Matrix
-	pageOriginX float64
-	pageOriginY float64
-	lastX       float64
-	lastY       float64
-	totalRunes  int
-	lastDeltas  []float64
-	lastVal     strings.Builder
-	transforms  []CGTransform
-	dirty       bool
+	base             *TextObject
+	box              Box
+	initBox          Box
+	ctm              Matrix
+	pageOriginX      float64
+	pageOriginY      float64
+	lastX            float64
+	lastY            float64
+	totalRunes       int
+	lastDeltas       []float64
+	lastVal          strings.Builder
+	transforms       []CGTransform
+	lastGlyphs       strings.Builder
+	lastGlyphsActive bool
+	dirty            bool
 }
 
 // newPDFSharedFontCache 创建跨工作Goroutine字体解析缓存
@@ -2236,12 +2238,19 @@ func pdfTryAppendTextObject(state *pdfMergedTextState, src *TextObject) bool {
 		if n := len(state.transforms); n > 0 {
 			prev := &state.transforms[n-1]
 			if prev.CodeCount > 0 && prev.CodeCount == prev.GlyphCount && shifted.CodeCount > 0 && shifted.CodeCount == shifted.GlyphCount && prev.CodePosition+prev.CodeCount == shifted.CodePosition {
+				if !state.lastGlyphsActive {
+					state.lastGlyphs.Reset()
+					state.lastGlyphs.WriteString(prev.Glyphs)
+					state.lastGlyphsActive = true
+				}
+				state.lastGlyphs.WriteByte(' ')
+				state.lastGlyphs.WriteString(shifted.Glyphs)
 				prev.CodeCount += shifted.CodeCount
 				prev.GlyphCount += shifted.GlyphCount
-				prev.Glyphs += " " + shifted.Glyphs
 				continue
 			}
 		}
+		state.flushLastGlyphs()
 		state.transforms = append(state.transforms, shifted)
 	}
 	state.totalRunes += runesB
@@ -5556,9 +5565,19 @@ func (p *pdfImporter) pdfFontDescriptorInfo(font *pdfgo.Font) (string, uint16, b
 	return family, meta.weight, bold || meta.bold, italic || meta.italic, embBold || meta.embBold, embItalic || meta.embItalic, nil
 }
 
+// flushLastGlyphs 将缓冲的末尾连续字形编号序列一次性写回CGTransform
+func (s *pdfMergedTextState) flushLastGlyphs() {
+	if s.lastGlyphsActive && len(s.transforms) > 0 {
+		s.transforms[len(s.transforms)-1].Glyphs = s.lastGlyphs.String()
+		s.lastGlyphs.Reset()
+		s.lastGlyphsActive = false
+	}
+}
+
 // finish 将累计合并状态写回独立TextObject，精确更新Boundary、CTM、TextCode、CGTransform及Clips
 // 返回: *TextObject 更新后的独立文本对象
 func (s *pdfMergedTextState) finish() *TextObject {
+	s.flushLastGlyphs()
 	merged := *s.base
 	merged.Boundary = pdfBoundary(s.box)
 	merged.CTM = pdfMatrixNumbers(s.ctm.a, s.ctm.b, s.ctm.c, s.ctm.d, s.pageOriginX-s.box.X, s.pageOriginY-s.box.Y)

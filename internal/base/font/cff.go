@@ -1751,56 +1751,6 @@ func makeCFFArenaPayload(arena []byte, ends []int) (cffIndexPayload, error) {
 	return cffIndexPayload{arena: arena, ends: ends, offSize: offSize, size: total}, nil
 }
 
-// writeTo 将索引载荷一次性写入预分配目标切片并返回写入字节数
-// 入参: dst 目标切片（长度精确等于p.size）
-// 返回: int 写入字节数
-func (p cffIndexPayload) writeTo(dst []byte) int {
-	if p.raw != nil {
-		return copy(dst, p.raw)
-	}
-	count := len(p.ends)
-	if count == 0 {
-		dst[0], dst[1] = 0, 0
-		return 2
-	}
-	binary.BigEndian.PutUint16(dst[0:2], uint16(count))
-	dst[2] = byte(p.offSize)
-	offPos := 3
-	switch p.offSize {
-	case 1:
-		dst[offPos] = 1
-		offPos++
-		for _, end := range p.ends {
-			dst[offPos] = byte(end + 1)
-			offPos++
-		}
-	case 2:
-		binary.BigEndian.PutUint16(dst[offPos:], 1)
-		offPos += 2
-		for _, end := range p.ends {
-			binary.BigEndian.PutUint16(dst[offPos:], uint16(end+1))
-			offPos += 2
-		}
-	case 3:
-		dst[offPos], dst[offPos+1], dst[offPos+2] = 0, 0, 1
-		offPos += 3
-		for _, end := range p.ends {
-			v := uint32(end + 1)
-			dst[offPos], dst[offPos+1], dst[offPos+2] = byte(v>>16), byte(v>>8), byte(v)
-			offPos += 3
-		}
-	default:
-		binary.BigEndian.PutUint32(dst[offPos:], 1)
-		offPos += 4
-		for _, end := range p.ends {
-			binary.BigEndian.PutUint32(dst[offPos:], uint32(end+1))
-			offPos += 4
-		}
-	}
-	copy(dst[offPos:], p.arena)
-	return p.size
-}
-
 // encodeCFFIndexChecked 校验项数和偏移范围后一次性精确分配并编码CFF索引结构
 // 入参: items 数据项列表
 // 返回: []byte 编码后的索引数据, error 项数或大小超限错误
@@ -2461,4 +2411,54 @@ func getUnicodeFromName(name string) rune {
 		return rune(name[0])
 	}
 	return 0
+}
+
+// writeTo 将索引载荷一次性写入预分配目标切片并返回写入字节数
+// 入参: dst 目标切片（长度精确等于p.size）
+// 返回: int 写入字节数
+func (p cffIndexPayload) writeTo(dst []byte) int {
+	if p.raw != nil {
+		return copy(dst, p.raw)
+	}
+	count := len(p.ends)
+	if count == 0 {
+		dst[0], dst[1] = 0, 0
+		return 2
+	}
+	binary.BigEndian.PutUint16(dst[0:2], uint16(count))
+	dst[2] = byte(p.offSize)
+	offPos := 3
+	switch p.offSize {
+	case 1:
+		dst[offPos] = 1
+		offPos++
+		for _, end := range p.ends {
+			dst[offPos] = byte(end + 1)
+			offPos++
+		}
+	case 2:
+		binary.BigEndian.PutUint16(dst[offPos:], 1)
+		offPos += 2
+		for _, end := range p.ends {
+			binary.BigEndian.PutUint16(dst[offPos:], uint16(end+1))
+			offPos += 2
+		}
+	case 3:
+		dst[offPos], dst[offPos+1], dst[offPos+2] = 0, 0, 1
+		offPos += 3
+		for _, end := range p.ends {
+			v := uint32(end + 1)
+			dst[offPos], dst[offPos+1], dst[offPos+2] = byte(v>>16), byte(v>>8), byte(v)
+			offPos += 3
+		}
+	default:
+		binary.BigEndian.PutUint32(dst[offPos:], 1)
+		offPos += 4
+		for _, end := range p.ends {
+			binary.BigEndian.PutUint32(dst[offPos:], uint32(end+1))
+			offPos += 4
+		}
+	}
+	copy(dst[offPos:], p.arena)
+	return p.size
 }

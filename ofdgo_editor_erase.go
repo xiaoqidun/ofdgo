@@ -630,10 +630,24 @@ func (e *Editor) eraseObjects(page int, ids []string, box Box, points []Point, r
 // 入参: regions 待脱敏页面区域列表, options 脱敏配置
 // 返回: RedactionReport 脱敏执行统计, error 参数或编辑错误
 func (e *Editor) RedactRegions(regions []RedactionRegion, options RedactionOptions) (RedactionReport, error) {
+	return e.RedactRegionsContext(context.Background(), regions, options)
+}
+
+// RedactRegionsContext 按取消上下文对指定页面区域执行永久密文脱敏，取消时回滚撤销事务
+// 入参: ctx 取消上下文，nil使用后台上下文, regions 待脱敏页面区域列表, options 脱敏配置
+// 返回: RedactionReport 脱敏执行统计, error 参数、编辑或取消错误
+func (e *Editor) RedactRegionsContext(ctx context.Context, regions []RedactionRegion, options RedactionOptions) (RedactionReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RedactionReport{}, err
+	}
 	if len(regions) == 0 {
 		return RedactionReport{}, fmt.Errorf("redaction requires at least one region")
 	}
 	byPage := make(map[int][]Box)
+	pages := make([]int, 0, len(regions))
 	for _, r := range regions {
 		if r.Page < 0 || r.Page >= e.PageCount() {
 			return RedactionReport{}, fmt.Errorf("page index %d out of range", r.Page)
@@ -641,15 +655,34 @@ func (e *Editor) RedactRegions(regions []RedactionRegion, options RedactionOptio
 		if err := validateCreationBox(r.Box); err != nil {
 			return RedactionReport{}, err
 		}
+		if _, exists := byPage[r.Page]; !exists {
+			pages = append(pages, r.Page)
+		}
 		byPage[r.Page] = append(byPage[r.Page], r.Box)
 	}
-	return e.applyRedactions(byPage, nil, options)
+	if err := e.ensurePendingPagesContext(ctx, pages); err != nil {
+		return RedactionReport{}, err
+	}
+	return e.applyRedactionsContext(ctx, byPage, nil, options)
 }
 
 // RedactSearch 按搜索条件全本或指定页查找并永久脱敏全部命中区域，整批写入单次撤销事务
 // 入参: pages 零基页码列表（空为全部页面）, query 搜索关键词或正则, search 搜索选项, options 脱敏配置
 // 返回: RedactionReport 脱敏执行统计, error 搜索或脱敏错误
 func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, options RedactionOptions) (RedactionReport, error) {
+	return e.RedactSearchContext(context.Background(), pages, query, search, options)
+}
+
+// RedactSearchContext 按取消上下文与搜索条件查找并永久脱敏全部命中区域，整批写入单次撤销事务
+// 入参: ctx 取消上下文，nil使用后台上下文, pages 零基页码列表（空为全部页面）, query 搜索关键词或正则, search 搜索选项, options 脱敏配置
+// 返回: RedactionReport 脱敏执行统计, error 搜索、脱敏或取消错误
+func (e *Editor) RedactSearchContext(ctx context.Context, pages []int, query string, search SearchOptions, options RedactionOptions) (RedactionReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RedactionReport{}, err
+	}
 	if query == "" {
 		return RedactionReport{}, fmt.Errorf("redaction search query is empty")
 	}
@@ -661,7 +694,10 @@ func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, o
 	if err != nil {
 		return RedactionReport{}, err
 	}
-	reader, err := e.Reader(context.Background())
+	if err := e.ensurePendingPagesContext(ctx, indices); err != nil {
+		return RedactionReport{}, err
+	}
+	reader, err := e.Reader(ctx)
 	if err != nil {
 		return RedactionReport{}, err
 	}
@@ -670,26 +706,29 @@ func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, o
 	byPage := make(map[int][]Box)
 	forceAnnotsByPage := make(map[int]map[string]bool)
 	for _, page := range indices {
+		if err := ctx.Err(); err != nil {
+			return RedactionReport{}, err
+		}
 		pageBox, boxErr := e.pageAreaBox(page)
 		if boxErr != nil {
 			return RedactionReport{}, boxErr
 		}
-		text, textErr := renderer.PageTextByIndex(page)
+		text, textErr := renderer.PageTextByIndexContext(ctx, page)
 		if textErr != nil {
 			return RedactionReport{}, textErr
 		}
 		var annots []Annotation
 		if e.source != nil && e.source.document != nil && e.source.document.Annotations != "" {
-			if _, docErr := e.source.reader.docInternal(); docErr != nil {
+			if _, docErr := e.source.reader.docContext(ctx); docErr != nil {
 				return RedactionReport{}, docErr
 			}
 			var annotErr error
-			annots, annotErr = e.source.reader.pageAnnotationsContext(context.Background(), e.pages[page].ID)
+			annots, annotErr = e.source.reader.pageAnnotationsContext(ctx, e.pages[page].ID)
 			if annotErr != nil {
 				return RedactionReport{}, annotErr
 			}
 		}
-		if err := text.searchCompiled(context.Background(), compiled, func(match TextMatch) error {
+		if err := text.searchCompiled(ctx, compiled, func(match TextMatch) error {
 			for _, matchBox := range mergeLineBoxes(match.Boxes) {
 				rb := Box{X: matchBox.X + pageBox.X, Y: matchBox.Y + pageBox.Y, W: matchBox.W, H: matchBox.H}
 				byPage[page] = append(byPage[page], rb)
@@ -713,13 +752,19 @@ func (e *Editor) RedactSearch(pages []int, query string, search SearchOptions, o
 	if len(byPage) == 0 {
 		return RedactionReport{}, nil
 	}
-	return e.applyRedactions(byPage, forceAnnotsByPage, options)
+	return e.applyRedactionsContext(ctx, byPage, forceAnnotsByPage, options)
 }
 
-// applyRedactions 校验脱敏样式并在单次撤销事务中批量执行各页物理脱敏
-// 入参: byPage 按零基页码分组的脱敏框, forceAnnots 按页强制清理的注解集合, options 脱敏配置
-// 返回: RedactionReport 脱敏执行统计, error 校验或编辑错误
-func (e *Editor) applyRedactions(byPage map[int][]Box, forceAnnots map[int]map[string]bool, options RedactionOptions) (RedactionReport, error) {
+// applyRedactionsContext 校验脱敏样式并在单次撤销事务中按取消上下文批量执行各页物理脱敏
+// 入参: ctx 取消上下文, byPage 按零基页码分组的脱敏框, forceAnnots 按页强制清理的注解集合, options 脱敏配置
+// 返回: RedactionReport 脱敏执行统计, error 校验、编辑或取消错误
+func (e *Editor) applyRedactionsContext(ctx context.Context, byPage map[int][]Box, forceAnnots map[int]map[string]bool, options RedactionOptions) (RedactionReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return RedactionReport{}, err
+	}
 	fillColor := strings.TrimSpace(options.FillColor)
 	if fillColor == "" {
 		fillColor = "0 0 0"
@@ -756,6 +801,9 @@ func (e *Editor) applyRedactions(byPage map[int][]Box, forceAnnots map[int]map[s
 			overlayFont = id
 		}
 		for _, page := range pageList {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := e.redactPage(page, byPage[page], fillColor, fillRGBA, options.OverlayText, overlayColor, overlayFont, options.OverlaySize, options.CleanRemarks, forceAnnots[page], &report); err != nil {
 				return err
 			}
@@ -768,7 +816,7 @@ func (e *Editor) applyRedactions(byPage map[int][]Box, forceAnnots map[int]map[s
 			}
 			e.pruneComposites = true
 		}
-		return nil
+		return ctx.Err()
 	})
 	if err != nil {
 		return RedactionReport{}, err
@@ -1383,7 +1431,7 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	var clipPtErr error
 	var objMat Matrix
 	if t.Clips != nil && boundErr == nil {
-		clipPoints, _, clipPtErr = e.redactTextPoints(t)
+		clipPoints, _, _, clipPtErr = e.redactTextPoints(t)
 		objMat = TranslationMatrix(boundary.X, boundary.Y).Multiply(NewMatrix(t.CTM))
 	}
 	effective := make([]effChar, 0, len(chars))
@@ -1470,9 +1518,15 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	if keptCount == 0 {
 		return 2, TextObject{}
 	}
-	points, ascent, err := e.redactTextPoints(t)
+	points, clusterGlyphPoints, ascent, err := e.redactTextPoints(t)
 	if err != nil || len(points) != len(chars) {
 		return 2, TextObject{}
+	}
+	xSign, ySign := 1.0, 1.0
+	if t.ReadDirection == 180 {
+		xSign = -1
+	} else if t.ReadDirection == 270 {
+		ySign = -1
 	}
 	resolvedCodes := textCodeOrigins(t.TextCode, ascent)
 	clusterByStart := make(map[int]cgCluster, len(clusters))
@@ -1490,7 +1544,11 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 	emitRange := func(start, end int) {
 		for idx := start; idx < end; {
 			if c, ok := clusterByStart[idx]; ok && c.end <= end {
-				pt := points[effective[c.start].charIdx]
+				gPts := clusterGlyphPoints[c.start]
+				if len(gPts) == 0 {
+					gPts = []Point{points[effective[c.start].charIdx]}
+				}
+				pt := gPts[0]
 				var sb strings.Builder
 				for k := c.start; k < c.end; k++ {
 					sb.WriteRune(effective[k].ch)
@@ -1498,15 +1556,13 @@ func (e *Editor) redactTextObject(t TextObject, runs []TextRun, boxes []Box, pag
 					keptIdx++
 				}
 				tc := TextCode{X: ofdNumber(pt.X), Y: ofdNumber(pt.Y), Value: escapeOFDText(sb.String())}
-				if c.mapping.GlyphCount > 1 && c.end-c.start == c.mapping.GlyphCount {
-					dxVals := make([]string, 0, c.end-c.start-1)
-					dyVals := make([]string, 0, c.end-c.start-1)
+				if len(gPts) > 1 {
+					dxVals := make([]string, 0, len(gPts)-1)
+					dyVals := make([]string, 0, len(gPts)-1)
 					hasDY := false
-					for k := c.start + 1; k < c.end; k++ {
-						prevPt := points[effective[k-1].charIdx]
-						curPt := points[effective[k].charIdx]
-						dxVals = append(dxVals, ofdNumber(curPt.X-prevPt.X))
-						dy := curPt.Y - prevPt.Y
+					for j := 1; j < len(gPts); j++ {
+						dxVals = append(dxVals, ofdNumber(xSign*(gPts[j].X-gPts[j-1].X)))
+						dy := ySign * (gPts[j].Y - gPts[j-1].Y)
 						if math.Abs(dy) > 1e-6 {
 							hasDY = true
 						}
@@ -1998,6 +2054,8 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, fillRGBA color.NRGBA
 	var pendingDefs []pendingTpl
 	replacements := make(map[string]string)
 	var retiredCandidates []string
+	hasCustomTags := e.source != nil && (e.source.document.CustomTags.Path != "" || len(e.source.document.CustomTags.CustomTag) != 0)
+	var replacedObjects map[string]bool
 	var redactOne func(tplID string, visiting map[string]bool) (string, bool, error)
 	redactOne = func(tplID string, visiting map[string]bool) (string, bool, error) {
 		normID := editorResourceID(tplID)
@@ -2139,6 +2197,14 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, fillRGBA color.NRGBA
 		if !tplChanged {
 			return tplID, false, nil
 		}
+		if hasCustomTags {
+			if oldObjs, objErr := structurePageObjectIDs(context.Background(), r, Page{ID: tplDef.ID, BaseLoc: tplDef.BaseLoc}); objErr == nil && len(oldObjs) != 0 {
+				if replacedObjects == nil {
+					replacedObjects = make(map[string]bool, len(oldObjs))
+				}
+				maps.Copy(replacedObjects, oldObjs)
+			}
+		}
 		tplPath := r.ResPath(tplDef.BaseLoc)
 		tplDir := path.Dir(tplPath)
 		cloned.PageRes = resolveTemplatePageRes(r, tplDir, cloned.PageRes)
@@ -2216,7 +2282,27 @@ func (e *Editor) redactPageTemplates(page int, boxes []Box, fillRGBA color.NRGBA
 	if err := e.replacePageTemplates(page, replacements); err != nil {
 		return err
 	}
-	return e.retireUnreferencedTemplates(retiredCandidates)
+	if err := e.retireUnreferencedTemplates(retiredCandidates); err != nil {
+		return err
+	}
+	if len(replacedObjects) != 0 && e.source != nil && page >= 0 && page < len(e.pages) {
+		pageKey := editorResourceID(e.pages[page].ID)
+		if pageKey != "" {
+			nextSource := *e.source
+			nextSource.structureObjects = cloneNestedMap(e.source.structureObjects)
+			if nextSource.structureObjects == nil {
+				nextSource.structureObjects = make(map[string]map[string]bool, 1)
+			}
+			known := maps.Clone(nextSource.structureObjects[pageKey])
+			if known == nil {
+				known = make(map[string]bool, len(replacedObjects))
+			}
+			maps.Copy(known, replacedObjects)
+			nextSource.structureObjects[pageKey] = known
+			e.source = &nextSource
+		}
+	}
+	return nil
 }
 
 // countCompositeRedactionStats 按复合对象实际成员类型累计脱敏删除计数
@@ -2270,17 +2356,18 @@ func (e *Editor) countCompositeObjectStats(resourceID string, report *RedactionR
 	}
 }
 
-// redactTextPoints 计算脱敏文字对象的字符定位点与字体上升高度，兼容仅含Index的TextCode
+// redactTextPoints 计算脱敏文字对象的字符定位点、多字形簇完整字形坐标与字体上升高度，兼容仅含Index的TextCode
 // 入参: t 文字对象
-// 返回: []Point 含换行占位的码点原点, float64 字体上升高度, error 字体或映射错误
-func (e *Editor) redactTextPoints(t TextObject) ([]Point, float64, error) {
+// 返回: []Point 含换行占位的码点原点, map[int][]Point 按CodePosition索引的簇字形坐标序列, float64 字体上升高度, error 字体或映射错误
+func (e *Editor) redactTextPoints(t TextObject) ([]Point, map[int][]Point, float64, error) {
 	font, err := e.editorFont(t.Font)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	ascentRaw, _, _ := font.VerticalMetrics()
 	ascent := float64(ascentRaw) * t.Size / float64(font.UnitsPerEm())
 	var points []Point
+	var clusterGlyphPoints map[int][]Point
 	lines := newTextLineScanner(t)
 	mappings := make(map[int]CGTransform, len(t.CGTransform))
 	for _, mapping := range t.CGTransform {
@@ -2305,24 +2392,39 @@ func (e *Editor) redactTextPoints(t TextObject) ([]Point, float64, error) {
 				i++
 				continue
 			}
-			if mapping.CodeCount <= 0 || mapping.GlyphCount <= 0 || i+mapping.CodeCount > len(chars) {
-				return nil, 0, fmt.Errorf("invalid text character mapping")
+			if mapping.CodeCount < 0 || mapping.GlyphCount < 0 {
+				return nil, nil, 0, fmt.Errorf("invalid text character mapping")
 			}
-			glyphPoints := make([]Point, mapping.GlyphCount)
+			codeCount := mapping.CodeCount
+			if codeCount == 0 {
+				codeCount = 1
+			}
+			glyphCount := mapping.GlyphCount
+			if glyphCount == 0 {
+				glyphCount = 1
+			}
+			if i+codeCount > len(chars) {
+				return nil, nil, 0, fmt.Errorf("invalid text character mapping")
+			}
+			glyphPoints := make([]Point, glyphCount)
 			for j := range glyphPoints {
 				glyphPoints[j] = position.Next()
 			}
-			for j := 0; j < mapping.CodeCount; j++ {
+			if clusterGlyphPoints == nil {
+				clusterGlyphPoints = make(map[int][]Point)
+			}
+			clusterGlyphPoints[offset+i] = glyphPoints
+			for j := 0; j < codeCount; j++ {
 				points = append(points, glyphPoints[min(j, len(glyphPoints)-1)])
 			}
-			i += mapping.CodeCount
+			i += codeCount
 		}
 		offset += len(chars)
 	}
 	if len(points) == 0 || len(points) != utf8.RuneCountInString(t.Text()) {
-		return nil, 0, fmt.Errorf("text redaction requires a nonempty character mapping")
+		return nil, nil, 0, fmt.Errorf("text redaction requires a nonempty character mapping")
 	}
-	return points, ascent, nil
+	return points, clusterGlyphPoints, ascent, nil
 }
 
 // redactTemplateComposite 递归检查模板页复合图元内部成员真实几何相交情况，未相交保留，相交时精确脱敏或删空

@@ -47,7 +47,6 @@ const (
 	defaultConvertQueueCap = maxPendingJobs * 2
 	staleJobAgeSec         = 600
 	maxIPPHeaderBytes      = 1 << 20
-	maxSpoolBytes          = 512 << 20
 	spoolCopyBufSize       = 32 << 10
 	maxSaveNameAttempts    = 10000
 )
@@ -59,6 +58,7 @@ type Options struct {
 	Mode           string
 	Runtime        *ofdgo.Runtime
 	ConvertWorkers int
+	MaxSpoolBytes  int64
 	OnPrepare      func(context.Context, Job) (func(context.Context, Output) error, error)
 	OnOutput       func(context.Context, Output) error
 	OnError        func(error)
@@ -391,6 +391,16 @@ func Start(parent context.Context, options Options) (*Server, error) {
 	return s, nil
 }
 
+// stableUUID 基于打印机名称生成符合RFC 4122格式的稳定URN UUID
+// 入参: name 打印机名称
+// 返回: string urn:uuid字符串
+func stableUUID(name string) string {
+	sum := sha256.Sum256([]byte("ofdgo-ipp-printer:" + name))
+	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
 // Addr 返回服务实际监听的TCP网络地址
 // 返回: string 实际监听地址
 func (s *Server) Addr() string {
@@ -463,14 +473,4 @@ func (s *Server) uptimeSeconds() int32 {
 		return 1
 	}
 	return sec
-}
-
-// stableUUID 基于打印机名称生成符合RFC 4122格式的稳定URN UUID
-// 入参: name 打印机名称
-// 返回: string urn:uuid字符串
-func stableUUID(name string) string {
-	sum := sha256.Sum256([]byte("ofdgo-ipp-printer:" + name))
-	sum[6] = (sum[6] & 0x0f) | 0x50
-	sum[8] = (sum[8] & 0x3f) | 0x80
-	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }

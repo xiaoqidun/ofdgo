@@ -254,7 +254,7 @@ func encodeNonStandardImageForOFD(ctx context.Context, data []byte, actual strin
 
 // RenderImagePreview 输出最长边不超过size像素的PNG预览，并返回建页物理尺寸
 // 使用原图方向和密度，缺少密度时使用96DPI，不修改源图片
-// 入参: ctx 取消Context, data 图片数据, writer 预览输出流, size 最长边像素数
+// 入参: ctx 取消上下文, data 图片数据, writer 预览输出流, size 最长边像素数
 // 返回: ImagePreviewInfo 物理尺寸, error 解码、取消或输出错误
 func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size int) (ImagePreviewInfo, error) {
 	if ctx == nil {
@@ -273,17 +273,8 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 	if config.Width <= 0 || config.Height <= 0 {
 		return ImagePreviewInfo{}, fmt.Errorf("invalid image dimensions")
 	}
-	if int64(config.Width) > outputOptimizationBufferLimit/4/int64(config.Height) {
-		return ImagePreviewInfo{}, fmt.Errorf("image dimensions exceed preview memory limit")
-	}
-	if format == "tiff" {
-		layout, layoutErr := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(data))
-		if layoutErr != nil {
-			return ImagePreviewInfo{}, layoutErr
-		}
-		if !tiffLayoutWithinBudget(layout, outputOptimizationBufferLimit) {
-			return ImagePreviewInfo{}, fmt.Errorf("TIFF image exceeds preview memory limit")
-		}
+	if uint64(config.Width) > math.MaxInt64/uint64(config.Height) {
+		return ImagePreviewInfo{}, fmt.Errorf("image dimensions overflow")
 	}
 	metadata, err := baseimage.PageMetadataContext(ctx, data, format, 96)
 	if err != nil {
@@ -299,25 +290,49 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 	if err != nil {
 		return ImagePreviewInfo{}, err
 	}
-	scale := min(1, float64(size)/float64(max(config.Width, config.Height)))
-	pixels, err = pdfgo.ResizeImage(ctx, pixels, image.Pt(max(1, int(float64(config.Width)*scale)), max(1, int(float64(config.Height)*scale))))
-	if err != nil {
-		return ImagePreviewInfo{}, err
+	srcBounds := pixels.Bounds()
+	srcW, srcH := srcBounds.Dx(), srcBounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return ImagePreviewInfo{}, fmt.Errorf("invalid image dimensions")
+	}
+	scale := min(1, float64(size)/float64(max(srcW, srcH)))
+	targetW := max(1, int(float64(srcW)*scale))
+	targetH := max(1, int(float64(srcH)*scale))
+	if targetW < srcW || targetH < srcH {
+		pixels, err = pdfgo.ResizeImage(ctx, pixels, image.Pt(targetW, targetH))
+		if err != nil {
+			return ImagePreviewInfo{}, err
+		}
 	}
 	bounds := pixels.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
+	bw, bh := bounds.Dx(), bounds.Dy()
+	w, h := min(bw, targetW), min(bh, targetH)
+	if targetW >= srcW && targetH >= srcH {
+		w, h = bw, bh
+	}
 	width, height := w, h
 	if metadata.Orientation >= 5 {
 		width, height = h, w
 		info.Width, info.Height = info.Height, info.Width
 		info.PixelWidth, info.PixelHeight = info.PixelHeight, info.PixelWidth
 	}
+	if int64(width) > math.MaxInt/4/int64(height) {
+		return ImagePreviewInfo{}, fmt.Errorf("preview image dimensions overflow")
+	}
 	preview := image.NewNRGBA(image.Rect(0, 0, width, height))
 	for y := range h {
 		if err := ctx.Err(); err != nil {
 			return ImagePreviewInfo{}, err
 		}
+		sy := y
+		if bh != h {
+			sy = int(int64(y) * int64(bh) / int64(h))
+		}
 		for x := range w {
+			sx := x
+			if bw != w {
+				sx = int(int64(x) * int64(bw) / int64(w))
+			}
 			dx, dy := x, y
 			switch metadata.Orientation {
 			case 2:
@@ -335,7 +350,7 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 			case 8:
 				dx, dy = y, w-1-x
 			}
-			preview.Set(dx, dy, pixels.At(bounds.Min.X+x, bounds.Min.Y+y))
+			preview.Set(dx, dy, pixels.At(bounds.Min.X+sx, bounds.Min.Y+sy))
 		}
 	}
 	return info, gfxgo.EncodePNGContext(ctx, writer, preview, gfxgo.PNGEncodeOptions{CompressionLevel: 5, TextChunks: ofdPNGTextChunks})
@@ -915,229 +930,6 @@ func imagePageOrientation(orientation int, w, h float64) Matrix {
 	}
 }
 
-// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL逐张建页并插入指定位置，一次操作计入一条撤销记录
-// 保留像素及透明度，方向通过对象变换实现，不重新采样；图片压缩沿用AddImage规则
-// 同一批次的相同图片复用校验及元数据，不额外保留像素数据
-// 失败或取消时不修改文档
-// 入参: ctx 取消Context, sources 按页面顺序排列的图片, at 插入位置, options 建页选项
-// 返回: error 错误信息
-func (e *Editor) ImportImages(ctx context.Context, sources []ImagePageSource, at int, options ImagePageOptions) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if at < 0 || at > len(e.pages) {
-		return fmt.Errorf("page index %d out of range", at)
-	}
-	if !finite(options.Width) || !finite(options.Height) || !finite(options.Margin) || !finite(options.DPI) || options.Margin < 0 || options.DPI < 0 {
-		return fmt.Errorf("invalid image page options")
-	}
-	if (options.Width != 0 || options.Height != 0) && (options.Width <= 2*options.Margin || options.Height <= 2*options.Margin) {
-		return fmt.Errorf("page margins leave no image area")
-	}
-	if options.DPI == 0 {
-		options.DPI = 96
-	}
-	for _, source := range sources {
-		if source.Read == nil {
-			return fmt.Errorf("image %q has no reader", source.Name)
-		}
-	}
-	check := func(stage string, completed int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if options.OnProgress != nil {
-			if err := options.OnProgress(stage, completed, len(sources)); err != nil {
-				return err
-			}
-		}
-		return ctx.Err()
-	}
-	if err := check("images", 0); err != nil || len(sources) == 0 {
-		return err
-	}
-	return e.Transaction(func(e *Editor) error {
-		indexes := make([]int, 0, len(sources))
-		verified := make(map[[32]byte]editorImagePageInfo)
-		workers := min(len(sources), conversionWorkers(ctx))
-		if workers <= 1 {
-			for i, source := range sources {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				data, err := source.Read(ctx)
-				if err != nil {
-					return fmt.Errorf("image %q: %w", source.Name, err)
-				}
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				prepared, err := prepareImagePage(ctx, data, options, verified, nil)
-				if err != nil {
-					return fmt.Errorf("image %q: %w", source.Name, err)
-				}
-				page, err := e.commitPreparedImagePage(ctx, prepared, options)
-				if err != nil {
-					return fmt.Errorf("image %q: %w", source.Name, err)
-				}
-				indexes = append(indexes, page)
-				if err := check("images", i+1); err != nil {
-					return err
-				}
-			}
-			if err := e.MovePages(indexes, at); err != nil {
-				return err
-			}
-			return check("commit", len(sources))
-		}
-		runCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		var verifiedMu sync.Mutex
-		window := workers * 2
-		jobs := make(chan *editorImageTask, window)
-		inflight := make(chan *editorImageTask, window)
-		var workerWG sync.WaitGroup
-		for range workers {
-			workerWG.Add(1)
-			go func() {
-				defer workerWG.Done()
-				for task := range jobs {
-					if err := runCtx.Err(); err != nil {
-						task.err = err
-						task.data = nil
-						close(task.done)
-						continue
-					}
-					prepared, err := prepareImagePage(runCtx, task.data, options, verified, &verifiedMu)
-					if err != nil {
-						task.err = fmt.Errorf("image %q: %w", task.name, err)
-					} else {
-						task.prepared = prepared
-					}
-					task.data = nil
-					close(task.done)
-				}
-			}()
-		}
-		var producerWG sync.WaitGroup
-		producerWG.Add(1)
-		go func() {
-			defer producerWG.Done()
-			defer close(jobs)
-			defer close(inflight)
-			for _, source := range sources {
-				if err := runCtx.Err(); err != nil {
-					return
-				}
-				data, err := source.Read(runCtx)
-				task := &editorImageTask{name: source.Name, data: data, done: make(chan struct{})}
-				if err != nil {
-					task.err = fmt.Errorf("image %q: %w", source.Name, err)
-					close(task.done)
-					select {
-					case <-runCtx.Done():
-					case inflight <- task:
-					}
-					return
-				}
-				select {
-				case <-runCtx.Done():
-					return
-				case inflight <- task:
-				}
-				select {
-				case <-runCtx.Done():
-					task.err = runCtx.Err()
-					task.data = nil
-					close(task.done)
-					return
-				case jobs <- task:
-				}
-			}
-		}()
-		finish := func() {
-			cancel()
-			producerWG.Wait()
-			workerWG.Wait()
-		}
-		for i := range sources {
-			task, ok := <-inflight
-			if !ok {
-				finish()
-				return runCtx.Err()
-			}
-			select {
-			case <-task.done:
-			case <-ctx.Done():
-				finish()
-				return ctx.Err()
-			}
-			if task.err != nil {
-				finish()
-				return task.err
-			}
-			page, err := e.commitPreparedImagePage(ctx, task.prepared, options)
-			task.prepared.data = nil
-			if err != nil {
-				finish()
-				return fmt.Errorf("image %q: %w", task.name, err)
-			}
-			indexes = append(indexes, page)
-			if err := check("images", i+1); err != nil {
-				finish()
-				return err
-			}
-		}
-		finish()
-		if err := e.MovePages(indexes, at); err != nil {
-			return err
-		}
-		return check("commit", len(sources))
-	})
-}
-
-// commitPreparedImagePage 将已预处理完成的图片注册为资源并按物理尺寸与方向建页
-// 入参: ctx 取消Context, prepared 预处理结果, options 建页选项
-// 返回: int 从0开始的页面索引, error 错误信息
-func (e *Editor) commitPreparedImagePage(ctx context.Context, prepared editorPreparedImage, options ImagePageOptions) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	metadata := prepared.info.metadata
-	w, h := float64(prepared.info.size.X)*25.4/metadata.XDPI, float64(prepared.info.size.Y)*25.4/metadata.YDPI
-	if metadata.Orientation >= 5 {
-		w, h = h, w
-	}
-	pw, ph := options.Width, options.Height
-	if pw == 0 && ph == 0 {
-		pw, ph = w+2*options.Margin, h+2*options.Margin
-	} else {
-		scale := math.Min((pw-2*options.Margin)/w, (ph-2*options.Margin)/h)
-		w, h = w*scale, h*scale
-	}
-	if !finite(w) || !finite(h) || w <= 0 || h <= 0 {
-		return 0, fmt.Errorf("invalid image page dimensions")
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	resource, err := e.addImage(ctx, prepared.data, prepared.info.size, prepared.format, nil, prepared.checksum, true)
-	if err != nil {
-		return 0, err
-	}
-	page, err := e.AddPage(pw, ph)
-	if err != nil {
-		return 0, err
-	}
-	matrix := imagePageOrientation(metadata.Orientation, w, h)
-	_, err = e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &ImageObject{
-		ResourceID: resource,
-		Boundary:   fmt.Sprintf("%s %s %s %s", ofdNumber((pw-w)/2), ofdNumber((ph-h)/2), ofdNumber(w), ofdNumber(h)),
-		CTM:        matrix.String(),
-	}})
-	return page, err
-}
-
 // editorBinaryImage 尝试纯黑白无损编码，不改变透明度，带附加信息或无体积收益时保留原图
 // 入参: ctx 取消上下文, data PNG图片数据, img 已解码像素，为nil时读取原图
 // 返回: []byte 更小的JBIG2数据，不适用时为nil, error 取消错误
@@ -1394,6 +1186,229 @@ func pngBinaryProbeFilter(row, previous []byte, stride int, filter byte) bool {
 		}
 	}
 	return true
+}
+
+// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL逐张建页并插入指定位置，一次操作计入一条撤销记录
+// 保留像素及透明度，方向通过对象变换实现，不重新采样；图片压缩沿用AddImage规则
+// 同一批次的相同图片复用校验及元数据，不额外保留像素数据
+// 失败或取消时不修改文档
+// 入参: ctx 取消Context, sources 按页面顺序排列的图片, at 插入位置, options 建页选项
+// 返回: error 错误信息
+func (e *Editor) ImportImages(ctx context.Context, sources []ImagePageSource, at int, options ImagePageOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if at < 0 || at > len(e.pages) {
+		return fmt.Errorf("page index %d out of range", at)
+	}
+	if !finite(options.Width) || !finite(options.Height) || !finite(options.Margin) || !finite(options.DPI) || options.Margin < 0 || options.DPI < 0 {
+		return fmt.Errorf("invalid image page options")
+	}
+	if (options.Width != 0 || options.Height != 0) && (options.Width <= 2*options.Margin || options.Height <= 2*options.Margin) {
+		return fmt.Errorf("page margins leave no image area")
+	}
+	if options.DPI == 0 {
+		options.DPI = 96
+	}
+	for _, source := range sources {
+		if source.Read == nil {
+			return fmt.Errorf("image %q has no reader", source.Name)
+		}
+	}
+	check := func(stage string, completed int) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if options.OnProgress != nil {
+			if err := options.OnProgress(stage, completed, len(sources)); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	if err := check("images", 0); err != nil || len(sources) == 0 {
+		return err
+	}
+	return e.Transaction(func(e *Editor) error {
+		indexes := make([]int, 0, len(sources))
+		verified := make(map[[32]byte]editorImagePageInfo)
+		workers := min(len(sources), conversionWorkers(ctx))
+		if workers <= 1 {
+			for i, source := range sources {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				data, err := source.Read(ctx)
+				if err != nil {
+					return fmt.Errorf("image %q: %w", source.Name, err)
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				prepared, err := prepareImagePage(ctx, data, options, verified, nil)
+				if err != nil {
+					return fmt.Errorf("image %q: %w", source.Name, err)
+				}
+				page, err := e.commitPreparedImagePage(ctx, prepared, options)
+				if err != nil {
+					return fmt.Errorf("image %q: %w", source.Name, err)
+				}
+				indexes = append(indexes, page)
+				if err := check("images", i+1); err != nil {
+					return err
+				}
+			}
+			if err := e.MovePages(indexes, at); err != nil {
+				return err
+			}
+			return check("commit", len(sources))
+		}
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var verifiedMu sync.Mutex
+		window := workers * 2
+		jobs := make(chan *editorImageTask, window)
+		inflight := make(chan *editorImageTask, window)
+		var workerWG sync.WaitGroup
+		for range workers {
+			workerWG.Add(1)
+			go func() {
+				defer workerWG.Done()
+				for task := range jobs {
+					if err := runCtx.Err(); err != nil {
+						task.err = err
+						task.data = nil
+						close(task.done)
+						continue
+					}
+					prepared, err := prepareImagePage(runCtx, task.data, options, verified, &verifiedMu)
+					if err != nil {
+						task.err = fmt.Errorf("image %q: %w", task.name, err)
+					} else {
+						task.prepared = prepared
+					}
+					task.data = nil
+					close(task.done)
+				}
+			}()
+		}
+		var producerWG sync.WaitGroup
+		producerWG.Add(1)
+		go func() {
+			defer producerWG.Done()
+			defer close(jobs)
+			defer close(inflight)
+			for _, source := range sources {
+				if err := runCtx.Err(); err != nil {
+					return
+				}
+				data, err := source.Read(runCtx)
+				task := &editorImageTask{name: source.Name, data: data, done: make(chan struct{})}
+				if err != nil {
+					task.err = fmt.Errorf("image %q: %w", source.Name, err)
+					close(task.done)
+					select {
+					case <-runCtx.Done():
+					case inflight <- task:
+					}
+					return
+				}
+				select {
+				case <-runCtx.Done():
+					return
+				case inflight <- task:
+				}
+				select {
+				case <-runCtx.Done():
+					task.err = runCtx.Err()
+					task.data = nil
+					close(task.done)
+					return
+				case jobs <- task:
+				}
+			}
+		}()
+		finish := func() {
+			cancel()
+			producerWG.Wait()
+			workerWG.Wait()
+		}
+		for i := range sources {
+			task, ok := <-inflight
+			if !ok {
+				finish()
+				return runCtx.Err()
+			}
+			select {
+			case <-task.done:
+			case <-ctx.Done():
+				finish()
+				return ctx.Err()
+			}
+			if task.err != nil {
+				finish()
+				return task.err
+			}
+			page, err := e.commitPreparedImagePage(ctx, task.prepared, options)
+			task.prepared.data = nil
+			if err != nil {
+				finish()
+				return fmt.Errorf("image %q: %w", task.name, err)
+			}
+			indexes = append(indexes, page)
+			if err := check("images", i+1); err != nil {
+				finish()
+				return err
+			}
+		}
+		finish()
+		if err := e.MovePages(indexes, at); err != nil {
+			return err
+		}
+		return check("commit", len(sources))
+	})
+}
+
+// commitPreparedImagePage 将已预处理完成的图片注册为资源并按物理尺寸与方向建页
+// 入参: ctx 取消Context, prepared 预处理结果, options 建页选项
+// 返回: int 从0开始的页面索引, error 错误信息
+func (e *Editor) commitPreparedImagePage(ctx context.Context, prepared editorPreparedImage, options ImagePageOptions) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	metadata := prepared.info.metadata
+	w, h := float64(prepared.info.size.X)*25.4/metadata.XDPI, float64(prepared.info.size.Y)*25.4/metadata.YDPI
+	if metadata.Orientation >= 5 {
+		w, h = h, w
+	}
+	pw, ph := options.Width, options.Height
+	if pw == 0 && ph == 0 {
+		pw, ph = w+2*options.Margin, h+2*options.Margin
+	} else {
+		scale := math.Min((pw-2*options.Margin)/w, (ph-2*options.Margin)/h)
+		w, h = w*scale, h*scale
+	}
+	if !finite(w) || !finite(h) || w <= 0 || h <= 0 {
+		return 0, fmt.Errorf("invalid image page dimensions")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	resource, err := e.addImage(ctx, prepared.data, prepared.info.size, prepared.format, nil, prepared.checksum, true)
+	if err != nil {
+		return 0, err
+	}
+	page, err := e.AddPage(pw, ph)
+	if err != nil {
+		return 0, err
+	}
+	matrix := imagePageOrientation(metadata.Orientation, w, h)
+	_, err = e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &ImageObject{
+		ResourceID: resource,
+		Boundary:   fmt.Sprintf("%s %s %s %s", ofdNumber((pw-w)/2), ofdNumber((ph-h)/2), ofdNumber(w), ofdNumber(h)),
+		CTM:        matrix.String(),
+	}})
+	return page, err
 }
 
 // Read 读取有限的IDAT数据，边界或长度无效时停止检查

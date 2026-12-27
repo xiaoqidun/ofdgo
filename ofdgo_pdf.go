@@ -572,7 +572,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
 	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: &pdfCompositePool{}, localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
-	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming}
+	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
 			warning.Page = importer.page + 1
@@ -620,7 +620,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	importer.resolveFile = adaptPDFFileResolver(options.ResolveFile)
 	importer.resolveReference = adaptPDFReferenceResolver(options.ResolveReference)
 	importer.compression = options.Compression
-	importer.references = &codecpdf.ReferenceCache{}
+	importer.references = &codecpdf.ReferenceCache{MaxStreamBytes: importer.runtime.pdfMaxStreamBytes()}
 	defer func() {
 		if !keep {
 			importer.references.Close()
@@ -1781,7 +1781,7 @@ func (p *pdfImporter) hasReferenceDocuments() bool {
 // 返回: *pdfgo.Page 目标页面，不可用时为空, error 取消或调用方解析错误
 func (p *pdfImporter) referencePage(ctx context.Context, source *pdfgo.Reader, reference pdfgo.ReferenceXObject) (*pdfgo.Page, error) {
 	if p.references == nil {
-		p.references = &codecpdf.ReferenceCache{}
+		p.references = &codecpdf.ReferenceCache{MaxStreamBytes: p.runtime.pdfMaxStreamBytes()}
 	}
 	page, err := p.references.Resolve(ctx, source, reference, p.resolveFile, p.resolveReference, p.warning)
 	if page != nil {
@@ -4945,6 +4945,7 @@ func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []i
 			archiveLower:  target.archiveLower,
 			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
 		}
+		defer parseView.releaseZipScratch()
 		for _, defPath := range defPaths {
 			fullPath := target.ResPath(defPath)
 			if baseSnap.resourcesRead[fullPath] {

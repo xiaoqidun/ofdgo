@@ -456,6 +456,28 @@ func pdfShadingClippedNode(node pdfCompositeNode, box pdfgo.Rectangle, matrix pd
 	return node
 }
 
+// pdfRGB8String 零浮点格式化8位RGB三通道文本，对纯黑与纯白直接返回常量
+// 入参: rf 红色通道值, gf 绿色通道值, bf 蓝色通道值
+// 返回: string 空格分隔的RGB数值文本
+func pdfRGB8String(rf, gf, bf float64) string {
+	if rf == 0 && gf == 0 && bf == 0 {
+		return "0 0 0"
+	}
+	if rf == 255 && gf == 255 && bf == 255 {
+		return "255 255 255"
+	}
+	if rf >= 0 && rf <= 255 && gf >= 0 && gf <= 255 && bf >= 0 && bf <= 255 {
+		var buf [16]byte
+		out := strconv.AppendInt(buf[:0], int64(rf), 10)
+		out = append(out, ' ')
+		out = strconv.AppendInt(out, int64(gf), 10)
+		out = append(out, ' ')
+		out = strconv.AppendInt(out, int64(bf), 10)
+		return string(out)
+	}
+	return pdfNumbers(rf, gf, bf)
+}
+
 // iccColorSpace 注册16位ICC空间，复用同一源空间与意图的资源
 // 入参: space 源颜色空间, intent 输出渲染意图
 // 返回: string OFD资源标识, error 配置或注册错误
@@ -1612,28 +1634,6 @@ func (p *pdfImporter) color(paint pdfgo.Paint, intent pdfgo.Name) (*FillColor, e
 		return &FillColor{ColorSpace: p.rgbSpace, Value: value, Alpha: &alpha}, nil
 	}
 	return &FillColor{Value: pdfRGB8String(math.Round(paint.RGB[0]*255), math.Round(paint.RGB[1]*255), math.Round(paint.RGB[2]*255)), Alpha: &alpha}, nil
-}
-
-// pdfRGB8String 零浮点格式化8位RGB三通道文本，对纯黑与纯白直接返回常量
-// 入参: rf 红色通道值, gf 绿色通道值, bf 蓝色通道值
-// 返回: string 空格分隔的RGB数值文本
-func pdfRGB8String(rf, gf, bf float64) string {
-	if rf == 0 && gf == 0 && bf == 0 {
-		return "0 0 0"
-	}
-	if rf == 255 && gf == 255 && bf == 255 {
-		return "255 255 255"
-	}
-	if rf >= 0 && rf <= 255 && gf >= 0 && gf <= 255 && bf >= 0 && bf <= 255 {
-		var buf [16]byte
-		out := strconv.AppendInt(buf[:0], int64(rf), 10)
-		out = append(out, ' ')
-		out = strconv.AppendInt(out, int64(gf), 10)
-		out = append(out, ' ')
-		out = strconv.AppendInt(out, int64(bf), 10)
-		return string(out)
-	}
-	return pdfNumbers(rf, gf, bf)
 }
 
 // paintColor 将页面渐变转换为对象局部坐标

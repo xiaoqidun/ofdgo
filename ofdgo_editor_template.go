@@ -708,7 +708,20 @@ func (e *Editor) DeleteTemplate(id string) error {
 		}); err != nil {
 			return err
 		}
+		if e.source != nil {
+			if key := editorResourceID(id); key != "" {
+				nextSource := *e.source
+				nextSource.retiredTemplates = maps.Clone(e.source.retiredTemplates)
+				if nextSource.retiredTemplates == nil {
+					nextSource.retiredTemplates = make(map[string]bool, 1)
+				}
+				nextSource.retiredTemplates[key] = true
+				nextSource.mayShrinkResources = true
+				e.source = &nextSource
+			}
+		}
 		e.clearTemplateState(id)
+		e.invalidateCustomTagsCache()
 		return nil
 	})
 }
@@ -917,13 +930,24 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 			return nil
 		}
 		nextDoc := editorPatchXML(docData, patches)
-		if e.source != nil && len(retiredPaths) > 0 {
+		if e.source != nil && (len(retiredPaths) > 0 || len(retiredIDs) > 0) {
 			nextSource := *e.source
-			nextSource.retiredAttachments = maps.Clone(e.source.retiredAttachments)
-			if nextSource.retiredAttachments == nil {
-				nextSource.retiredAttachments = make(map[string]bool, len(retiredPaths))
+			if len(retiredPaths) > 0 {
+				nextSource.retiredAttachments = maps.Clone(e.source.retiredAttachments)
+				if nextSource.retiredAttachments == nil {
+					nextSource.retiredAttachments = make(map[string]bool, len(retiredPaths))
+				}
+				maps.Copy(nextSource.retiredAttachments, retiredPaths)
 			}
-			maps.Copy(nextSource.retiredAttachments, retiredPaths)
+			if len(retiredIDs) > 0 {
+				nextSource.retiredTemplates = maps.Clone(e.source.retiredTemplates)
+				if nextSource.retiredTemplates == nil {
+					nextSource.retiredTemplates = make(map[string]bool, len(retiredIDs))
+				}
+				for _, id := range retiredIDs {
+					nextSource.retiredTemplates[id] = true
+				}
+			}
 			nextSource.mayShrinkResources = true
 			if err := e.commitAnnotationPartsContext(ctx, &nextSource, map[string][]byte{r.documentRoot: nextDoc}); err != nil {
 				return err
@@ -934,6 +958,7 @@ func (e *Editor) retireUnreferencedTemplates(oldIDs []string) error {
 		for _, id := range retiredIDs {
 			e.clearTemplateState(id)
 		}
+		e.invalidateCustomTagsCache()
 		return nil
 	})
 }

@@ -514,9 +514,9 @@ func htmlDocumentTitle(reader *Reader, fallback string) string {
 	return "文档"
 }
 
-// htmlCollectAttachments 收集OFD文档附件清单及内联下载数据URI
+// htmlCollectAttachments 收集OFD文档可见附件清单及内联下载数据URI，自动过滤隐藏附件
 // 入参: ctx 取消上下文, reader OFD阅读器
-// 返回: []htmlAttachmentItem 附件列表, map[string]htmlAttachmentItem 按原始与规范ID索引的附件映射
+// 返回: []htmlAttachmentItem 可见附件列表, map[string]htmlAttachmentItem 按原始与规范ID索引的可见附件映射
 func htmlCollectAttachments(ctx context.Context, reader *Reader) ([]htmlAttachmentItem, map[string]htmlAttachmentItem) {
 	if reader == nil {
 		return nil, nil
@@ -528,6 +528,9 @@ func htmlCollectAttachments(ctx context.Context, reader *Reader) ([]htmlAttachme
 	items := make([]htmlAttachmentItem, 0, len(atts))
 	byID := make(map[string]htmlAttachmentItem, len(atts)*2)
 	for i, att := range atts {
+		if !att.Visible {
+			continue
+		}
 		name := strings.TrimSpace(att.Name)
 		if name == "" {
 			name = strings.TrimSpace(att.FileLoc)
@@ -783,7 +786,7 @@ func htmlCollectOFDOutlinesWithExtras(reader *Reader, pages []RenderDocumentPage
 					}
 				}
 				if act.URI != nil {
-					if safe := sanitizeLinkURI(resolveActionURI(*act.URI), true); safe != "" {
+					if safe := sanitizeLinkURI(resolveActionURI(URI{URI: strings.TrimSpace(act.URI.URI), Base: strings.TrimSpace(act.URI.Base)}), true); safe != "" {
 						href = safe
 						break
 					}
@@ -812,6 +815,45 @@ func htmlCollectOFDOutlinesWithExtras(reader *Reader, pages []RenderDocumentPage
 		return out
 	}
 	return convert(outlines)
+}
+
+// htmlBindFlowHeadingAnchors 将文档大纲树中与流式页面标题匹配的页级锚点精细化为标题元素锚点，完整保留原有多级结构
+// 入参: nodes 文档大纲节点切片, headings 流式正文检测到的标题锚点切片
+func htmlBindFlowHeadingAnchors(nodes []htmlOutlineNode, headings []htmlOutlineNode) {
+	if len(nodes) == 0 || len(headings) == 0 {
+		return
+	}
+	type pageTitleKey struct {
+		page int
+		key  string
+	}
+	headingByPageTitle := make(map[pageTitleKey]string, len(headings))
+	for _, h := range headings {
+		if h.anchorID == "" {
+			continue
+		}
+		k := pageTitleKey{page: h.page, key: ooxNormalizeHeadingKey(h.title)}
+		if k.key != "" {
+			if _, exists := headingByPageTitle[k]; !exists {
+				headingByPageTitle[k] = h.anchorID
+			}
+		}
+	}
+	var bind func(list []htmlOutlineNode)
+	bind = func(list []htmlOutlineNode) {
+		for i := range list {
+			n := &list[i]
+			if n.href == "" && !n.isAttachment && n.page >= 0 && n.anchorID == "page-"+strconv.Itoa(n.page+1) {
+				if aid, ok := headingByPageTitle[pageTitleKey{page: n.page, key: ooxNormalizeHeadingKey(n.title)}]; ok {
+					n.anchorID = aid
+				}
+			}
+			if len(n.children) > 0 {
+				bind(n.children)
+			}
+		}
+	}
+	bind(nodes)
 }
 
 // htmlWriteOutlineTree 递归写出HTML目录侧边栏嵌套导航列表
@@ -926,6 +968,224 @@ func htmlRegisterSharedImage(img SVGImage, byName map[string]*htmlSharedImageAss
 	*list = append(*list, asset)
 }
 
+// htmlRewriteSVGTagHref 去重合并SVG标签属性并将xlink:href或href替换为目标地址，防止产生重复href属性
+// 入参: tag 原始标签文本, targetTag 目标标签名, newHref 新链接地址
+// 返回: string 属性去重后的新标签文本
+func htmlRewriteSVGTagHref(tag, targetTag, newHref string) string {
+	selfClose := len(tag) >= 2 && tag[len(tag)-2] == '/'
+	bodyEnd := len(tag) - 1
+	if selfClose {
+		bodyEnd--
+	}
+	nameEnd := 1
+	for nameEnd < bodyEnd && tag[nameEnd] != ' ' && tag[nameEnd] != '\t' && tag[nameEnd] != '\n' && tag[nameEnd] != '\r' {
+		nameEnd++
+	}
+	attrs := htmlParseTagAttrs(tag[nameEnd:bodyEnd])
+	var out strings.Builder
+	out.Grow(len(tag) + len(newHref) + 8)
+	out.WriteByte('<')
+	out.WriteString(targetTag)
+	wroteHref := false
+	seen := make(map[string]bool, len(attrs)+1)
+	for _, attr := range attrs {
+		low := strings.ToLower(attr[0])
+		if low == "href" || low == "xlink:href" {
+			if !wroteHref {
+				out.WriteString(` href="`)
+				out.WriteString(html.EscapeString(newHref))
+				out.WriteByte('"')
+				wroteHref = true
+			}
+			continue
+		}
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		out.WriteByte(' ')
+		out.WriteString(attr[0])
+		out.WriteString(`="`)
+		out.WriteString(html.EscapeString(attr[1]))
+		out.WriteByte('"')
+	}
+	if !wroteHref {
+		out.WriteString(` href="`)
+		out.WriteString(html.EscapeString(newHref))
+		out.WriteByte('"')
+	}
+	if selfClose {
+		out.WriteString("/>")
+	} else {
+		out.WriteByte('>')
+	}
+	return out.String()
+}
+
+// htmlParseTagAttrs 解析XML/SVG开标签属性段为保序键值对切片，忽略引号内空白与尖括号
+// 入参: raw 仅含属性部分的字符串
+// 返回: [][2]string 按出现顺序排列的(属性名,解转义属性值)切片
+func htmlParseTagAttrs(raw string) [][2]string {
+	var out [][2]string
+	i, n := 0, len(raw)
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		nameStart := i
+		for i < n && raw[i] != '=' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+			i++
+		}
+		name := raw[nameStart:i]
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if name == "" {
+			i++
+			continue
+		}
+		if i >= n || raw[i] != '=' {
+			out = append(out, [2]string{name, ""})
+			continue
+		}
+		i++
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		if i >= n {
+			out = append(out, [2]string{name, ""})
+			break
+		}
+		quote := raw[i]
+		var val string
+		if quote == '"' || quote == '\'' {
+			i++
+			valStart := i
+			for i < n && raw[i] != quote {
+				i++
+			}
+			val = html.UnescapeString(raw[valStart:i])
+			if i < n {
+				i++
+			}
+		} else {
+			valStart := i
+			for i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+				i++
+			}
+			val = html.UnescapeString(raw[valStart:i])
+		}
+		out = append(out, [2]string{name, val})
+	}
+	return out
+}
+
+// htmlMergeSVGOpenTagAttrs 解析并去重SVG根开标签属性，安全合并class、style与覆写属性以彻底消除重复属性风险
+// 入参: svgRaw 原始SVG字符串, setAttrs 需合并或覆写的(属性名,属性值)切片
+// 返回: string 属性去重合并后的SVG字符串
+func htmlMergeSVGOpenTagAttrs(svgRaw string, setAttrs [][2]string) string {
+	idx := strings.Index(svgRaw, "<svg")
+	if idx < 0 {
+		return svgRaw
+	}
+	inQuote := byte(0)
+	tagEnd := -1
+	for i := idx + 4; i < len(svgRaw); i++ {
+		ch := svgRaw[i]
+		if inQuote != 0 {
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			inQuote = ch
+			continue
+		}
+		if ch == '>' {
+			tagEnd = i
+			break
+		}
+	}
+	if tagEnd < idx+4 {
+		return svgRaw
+	}
+	selfClose := tagEnd > idx+4 && svgRaw[tagEnd-1] == '/'
+	attrEnd := tagEnd
+	if selfClose {
+		attrEnd--
+	}
+	parsed := htmlParseTagAttrs(svgRaw[idx+4 : attrEnd])
+	merged := make([][2]string, 0, len(parsed)+len(setAttrs))
+	posByKey := make(map[string]int, len(parsed)+len(setAttrs))
+	mergeOne := func(name, val string, overwrite bool) {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			return
+		}
+		if pos, exists := posByKey[key]; exists {
+			if !overwrite {
+				return
+			}
+			switch key {
+			case "class":
+				prev := strings.Fields(merged[pos][1])
+				seenCls := make(map[string]bool, len(prev)+2)
+				for _, c := range prev {
+					seenCls[c] = true
+				}
+				for _, c := range strings.Fields(val) {
+					if !seenCls[c] {
+						seenCls[c] = true
+						prev = append(prev, c)
+					}
+				}
+				merged[pos][1] = strings.Join(prev, " ")
+			case "style":
+				prev := strings.TrimSpace(strings.TrimRight(merged[pos][1], ";"))
+				next := strings.TrimSpace(val)
+				if prev != "" && next != "" {
+					merged[pos][1] = prev + ";" + next
+				} else if next != "" {
+					merged[pos][1] = next
+				}
+			default:
+				merged[pos][1] = val
+			}
+			return
+		}
+		posByKey[key] = len(merged)
+		merged = append(merged, [2]string{name, val})
+	}
+	for _, attr := range parsed {
+		mergeOne(attr[0], attr[1], false)
+	}
+	for _, attr := range setAttrs {
+		mergeOne(attr[0], attr[1], true)
+	}
+	var out strings.Builder
+	out.Grow(len(svgRaw) + 64)
+	out.WriteString(svgRaw[:idx])
+	out.WriteString("<svg")
+	for _, attr := range merged {
+		out.WriteByte(' ')
+		out.WriteString(attr[0])
+		out.WriteString(`="`)
+		out.WriteString(html.EscapeString(attr[1]))
+		out.WriteByte('"')
+	}
+	if selfClose {
+		out.WriteString("/>")
+	} else {
+		out.WriteByte('>')
+	}
+	out.WriteString(svgRaw[tagEnd+1:])
+	return out.String()
+}
+
 // htmlRewriteSVGExternalImages 将页面SVG中的外部图像引用替换为跨页共享symbol的<use>或内联Data URI
 // 入参: svgRaw 页面原始SVG字符串, assets 跨页图像资产表
 // 返回: string 自包含且跨页去重后的SVG字符串
@@ -985,18 +1245,9 @@ func htmlRewriteSVGExternalImages(svgRaw string, assets map[string]*htmlSharedIm
 			continue
 		}
 		if selfClose && asset.useSym {
-			out.WriteString("<use")
-			out.WriteString(tag[len("<image"):hPos])
-			out.WriteString(`href="#`)
-			out.WriteString(html.EscapeString(asset.id))
-			out.WriteByte('"')
-			out.WriteString(tag[valEnd+1:])
+			out.WriteString(htmlRewriteSVGTagHref(tag, "use", "#"+asset.id))
 		} else {
-			out.WriteString(tag[:hPos])
-			out.WriteString(`href="`)
-			out.WriteString(html.EscapeString(asset.dataURI))
-			out.WriteByte('"')
-			out.WriteString(tag[valEnd+1:])
+			out.WriteString(htmlRewriteSVGTagHref(tag, "image", asset.dataURI))
 		}
 		pos = tagEnd
 	}
@@ -1230,9 +1481,6 @@ func htmlInjectSVGOverlaysWithContext(svgRaw string, pageBox Box, pageText *Page
 				} else if att, ok := attachByID[editorResourceID(lk.Attachment)]; ok {
 					href = "#" + att.safeID
 					titleText = "附件: " + att.name
-				} else {
-					href = "#ofdAttachments"
-					titleText = "附件: " + strings.TrimSpace(lk.Attachment)
 				}
 			}
 			if href == "" && lk.URI != "" {
@@ -1329,6 +1577,23 @@ func htmlSanitizeCSSFontFamily(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// htmlDetectFontMIME 根据嵌入字体字节魔数识别正确的字体MIME类型
+// 入参: data 字体原始字节
+// 返回: string 对应MIME类型(font/woff2、font/woff、font/otf或font/ttf)
+func htmlDetectFontMIME(data []byte) string {
+	if len(data) >= 4 {
+		switch string(data[:4]) {
+		case "wOF2":
+			return "font/woff2"
+		case "wOFF":
+			return "font/woff"
+		case "OTTO":
+			return "font/otf"
+		}
+	}
+	return "font/ttf"
+}
+
 // htmlWriteFontFaceCSS 将跨页收集的唯一外置SVG字体以@font-face形式写入样式表
 // 入参: bw 输出缓冲写入器, fonts 去重字体列表
 func htmlWriteFontFaceCSS(bw *bufio.Writer, fonts []SVGFont) {
@@ -1349,7 +1614,9 @@ func htmlWriteFontFaceCSS(bw *bufio.Writer, fonts []SVGFont) {
 			_, _ = bw.WriteString(htmlSanitizeFontStyle(f.Style))
 			_ = bw.WriteByte(';')
 		}
-		_, _ = bw.WriteString(`src:url(data:font/ttf;base64,`)
+		_, _ = bw.WriteString(`src:url(data:`)
+		_, _ = bw.WriteString(htmlDetectFontMIME(f.Data))
+		_, _ = bw.WriteString(`;base64,`)
 		_, _ = bw.WriteString(base64.StdEncoding.EncodeToString(f.Data))
 		_, _ = bw.WriteString(`)}`)
 	}
@@ -1953,23 +2220,15 @@ func htmlPathsToInlineSVGWithPrefix(ctx context.Context, paths []ooxExtractedPat
 				if idx := strings.Index(s, "<svg"); idx >= 0 {
 					s = s[idx:]
 				}
-				if tagEnd := strings.IndexByte(s, '>'); tagEnd > 4 {
-					var attrs strings.Builder
-					if className != "" {
-						attrs.WriteString(` class="`)
-						attrs.WriteString(html.EscapeString(className))
-						attrs.WriteByte('"')
-					}
-					if ariaLabel != "" {
-						attrs.WriteString(` role="img" aria-label="`)
-						attrs.WriteString(html.EscapeString(ariaLabel))
-						attrs.WriteByte('"')
-					}
-					attrs.WriteString(` style="width:min(100%,`)
-					attrs.WriteString(htmlFormatNonNegMM(rBounds.Width()))
-					attrs.WriteString(`pt);height:auto;display:block;margin:0 auto"`)
-					return s[:4] + attrs.String() + s[4:]
+				var setAttrs [][2]string
+				if className != "" {
+					setAttrs = append(setAttrs, [2]string{"class", className})
 				}
+				if ariaLabel != "" {
+					setAttrs = append(setAttrs, [2]string{"role", "img"}, [2]string{"aria-label", ariaLabel})
+				}
+				setAttrs = append(setAttrs, [2]string{"style", "width:min(100%," + htmlFormatNonNegMM(rBounds.Width()) + "pt);height:auto;display:block;margin:0 auto"})
+				return htmlMergeSVGOpenTagAttrs(s, setAttrs)
 			}
 		}
 	}
@@ -2250,10 +2509,10 @@ func htmlDetectParagraphAlign(lines []*ooxVisualLine, contentLeft, contentRight 
 
 // htmlMatchCellLink 查找中心点落在指定单元格物理毫米区域内的页面超链接目标
 // 入参: cellBox 单元格物理毫米框, links 页面超链接切片, pageIndexByID 页面ID索引表, attachByID 附件映射
-// 返回: string 安全链接地址, string 提示标题
-func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem) (string, string) {
+// 返回: string 安全链接地址, string 提示标题, int 目标零基页索引（非页内跳转返回-1）
+func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem) (string, string, int) {
 	if len(links) == 0 || cellBox.W <= 0 || cellBox.H <= 0 {
-		return "", ""
+		return "", "", -1
 	}
 	for _, lk := range links {
 		if lk.Box.W <= 0 || lk.Box.H <= 0 {
@@ -2266,22 +2525,22 @@ func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]i
 		}
 		if lk.Dest != nil && lk.Dest.PageID != "" {
 			if idx, ok := pageIndexByID[editorResourceID(lk.Dest.PageID)]; ok {
-				return "#page-" + strconv.Itoa(idx+1), ""
+				return "#page-" + strconv.Itoa(idx+1), "", idx
 			}
 		}
 		if strings.TrimSpace(lk.Attachment) != "" {
 			if att, ok := attachByID[lk.Attachment]; ok {
-				return "#" + att.safeID, "附件: " + att.name
+				return "#" + att.safeID, "附件: " + att.name, -1
 			}
 			if att, ok := attachByID[editorResourceID(lk.Attachment)]; ok {
-				return "#" + att.safeID, "附件: " + att.name
+				return "#" + att.safeID, "附件: " + att.name, -1
 			}
 		}
 		if safe := sanitizeLinkURI(lk.URI, true); safe != "" {
-			return safe, ""
+			return safe, "", -1
 		}
 	}
-	return "", ""
+	return "", "", -1
 }
 
 // htmlWriteFlowTable 将结构化表格输出为含合并单元格、内嵌图像、富文本样式、超链接与真实边框的语义HTML5表格
@@ -2430,10 +2689,17 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 				W: colOffsets[c+cs] - colOffsets[c],
 				H: rowOffsets[r+rs] - rowOffsets[r],
 			}
-			cellHref, cellTitle := htmlMatchCellLink(cellBox, pageLinks, pageIndexByID, attachByID)
+			cellHref, cellTitle, cellDataPage := htmlMatchCellLink(cellBox, pageLinks, pageIndexByID, attachByID)
+			hasRunText := false
+			for _, run := range cell.Content.Runs {
+				if run.Text != "" {
+					hasRunText = true
+					break
+				}
+			}
 			hasContent := false
-			if cellHref != "" && len(cell.Content.Runs) > 0 {
-				htmlWriteAnchorOpen(bw, cellHref, "", cellTitle, -1)
+			if cellHref != "" && hasRunText {
+				htmlWriteAnchorOpen(bw, cellHref, "", cellTitle, cellDataPage)
 			}
 			for _, run := range cell.Content.Runs {
 				if run.Text == "" {
@@ -2500,7 +2766,7 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 					_, _ = bw.WriteString("</span>")
 				}
 			}
-			if cellHref != "" && len(cell.Content.Runs) > 0 {
+			if cellHref != "" && hasRunText {
 				_, _ = bw.WriteString("</a>")
 			}
 			if imgs := et.cellImages[[2]int{r, c}]; len(imgs) > 0 {
@@ -2570,7 +2836,6 @@ func htmlResolveExtractedLink(linkURI string, dest *Dest, attachment string, pag
 		if att, ok := attachByID[editorResourceID(attachment)]; ok {
 			return "#" + att.safeID, prefix + ": " + att.name, -1
 		}
-		return "#ofdAttachments", prefix + ": " + strings.TrimSpace(attachment), -1
 	}
 	if safe := sanitizeLinkURI(linkURI, true); safe != "" {
 		return safe, "", -1
@@ -3069,11 +3334,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		return err
 	}
 	pageIndexByID := htmlBuildPageIndexByID(pages)
-	var attachments []htmlAttachmentItem
-	var attachByID map[string]htmlAttachmentItem
-	if !slidesMode {
-		attachments, attachByID = htmlCollectAttachments(ctx, r.reader)
-	}
+	attachments, attachByID := htmlCollectAttachments(ctx, r.reader)
 	destAnchors := make(map[int][]htmlDestAnchor)
 	anchorSeen := make(map[string]bool)
 	knownRes := make(map[string]bool)
@@ -3163,7 +3424,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		if lks, lErr := r.PageLinksContext(ctx, content); lErr == nil {
 			links = lks
 		}
-		svgHTML = htmlInjectSVGOverlaysWithContext(svgHTML, box, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen)
+		svgHTML = htmlMergeSVGOpenTagAttrs(htmlInjectSVGOverlaysWithContext(svgHTML, box, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen), nil)
 		var notes []ooxExtractedComment
 		if r.htmlOptions.IncludeNotes && r.reader != nil {
 			pageID := editorResourceID(pg.Source.ID)
@@ -3213,7 +3474,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 	}
 	hasOutline, outlines := htmlResolveOutlines(r.htmlOptions, realOutlines, len(rendered), pageTitles)
 	interactive := htmlInteractiveAnimationsValue(r.htmlOptions)
-	hasAttach := len(attachments) > 0 && !slidesMode
+	hasAttach := len(attachments) > 0
 	hasDestAnchors := len(destAnchors) > 0
 	bw := bufio.NewWriterSize(writer, 64<<10)
 	htmlWriteHeadStart(bw, title, lang, r.htmlOptions.Embed)
@@ -3249,12 +3510,15 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		if r.htmlOptions.IncludeNotes && hasAnyNotes {
 			_, _ = bw.WriteString(`.ofd-notes{display:none;position:absolute;left:50%;bottom:54px;transform:translateX(-50%);width:min(640px,calc(100% - 24px));max-height:28%;overflow:auto;padding:10px 14px;border-radius:8px;background:var(--pill);backdrop-filter:blur(16px);border:1px solid var(--pill-bd);color:var(--pill-ink);font-size:13px;line-height:1.6;white-space:pre-wrap;z-index:22}.ofd-notes.open{display:block}`)
 		}
+		if hasAttach {
+			_, _ = bw.WriteString(`.ofd-attach{display:none;position:absolute;left:50%;bottom:54px;transform:translateX(-50%);width:min(520px,calc(100% - 24px));max-height:36%;overflow:auto;padding:10px 14px;border-radius:8px;background:var(--pill);backdrop-filter:blur(16px);border:1px solid var(--pill-bd);color:var(--pill-ink);z-index:24}.ofd-attach.open{display:block}.ofd-attach-head{font-size:12.5px;color:var(--pill-muted);margin:0 0 8px}.ofd-attach-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}.ofd-attach-list li{display:flex;align-items:center;gap:10px;font-size:13px;padding:3px 6px;border-radius:5px}.ofd-attach-list li.active{background:rgba(128,128,128,.16)}.ofd-attach-link{color:var(--pill-ink);text-decoration:none;border-bottom:1px solid var(--pill-bd)}.ofd-attach-link:hover{border-bottom-color:var(--pill-ink)}.ofd-attach-meta{color:var(--pill-muted);font-size:12px}`)
+		}
 		_, _ = bw.WriteString(`.ofd-bar{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);z-index:20;display:flex;align-items:center;gap:2px;padding:3px 7px;border-radius:999px;background:var(--pill);backdrop-filter:blur(14px);border:1px solid var(--pill-bd);color:var(--pill-ink);box-shadow:0 4px 18px rgba(0,0,0,.12);transition:opacity .28s ease}.ofd-bar.idle{opacity:.14}.ofd-bar:hover{opacity:1}`)
 		_, _ = bw.WriteString(`.ofd-bar button{width:28px;height:28px;border:none;border-radius:999px;background:transparent;color:var(--pill-ink);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:background .15s}.ofd-bar button:hover{background:rgba(128,128,128,.16)}`)
 		_, _ = bw.WriteString(`.ofd-cnt{font-size:11.5px;color:var(--pill-muted);padding:0 5px;font-variant-numeric:tabular-nums;min-width:40px;text-align:center}.ofd-sep{width:1px;height:13px;background:var(--pill-bd);margin:0 2px}`)
 		_, _ = bw.WriteString(`.ofd-prog{position:absolute;left:0;right:0;bottom:0;height:2px;background:rgba(128,128,128,.12);z-index:25}.ofd-prog-fill{height:100%;background:var(--prog);width:0;transition:width .24s ease}`)
 		_, _ = bw.WriteString(`html[data-embed="1"] .ofd-page{border:none}html[data-embed="1"] .ofd-btn-fs{display:none}`)
-		_, _ = bw.WriteString(`@media print{html,body{height:auto;background:#fff;overflow:visible}.ofd-side,.ofd-bar,.ofd-prog,.ofd-notes{display:none!important}.ofd-app,.ofd-stage{display:block;height:auto;width:auto;padding:0;overflow:visible}.ofd-page{display:block!important;border:none;break-after:page;page-break-after:always;width:100%!important;max-width:none;max-height:none;margin:0;animation:none!important}.ofd-page:last-child{break-after:auto;page-break-after:auto}.ofd-page svg{width:100%;height:auto}}`)
+		_, _ = bw.WriteString(`@media print{html,body{height:auto;background:#fff;overflow:visible}.ofd-side,.ofd-bar,.ofd-prog,.ofd-notes,.ofd-attach{display:none!important}.ofd-app,.ofd-stage{display:block;height:auto;width:auto;padding:0;overflow:visible}.ofd-page{display:block!important;border:none;break-after:page;page-break-after:always;width:100%!important;max-width:none;max-height:none;margin:0;animation:none!important}.ofd-page:last-child{break-after:auto;page-break-after:auto}.ofd-page svg{width:100%;height:auto}}`)
 	} else {
 		_, _ = bw.WriteString(`:root{--bg:#ffffff;--surface:#ffffff;--ink:#18181b;--muted:#6b7280;--border:#eceef2;--glass:rgba(255,255,255,.88);--hover:rgba(15,23,42,.045);--note-bg:#faf9f6;--note-bd:#d6ccb8}html[data-theme="dark"]{--bg:#111215;--surface:#181a1f;--ink:#f4f4f5;--muted:#9ca3af;--border:#252832;--glass:rgba(24,26,31,.88);--hover:rgba(255,255,255,.08);--note-bg:#1b1a17;--note-bd:#5c5340}`)
 		_, _ = bw.WriteString(`*{box-sizing:border-box}html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}`)
@@ -3358,6 +3622,9 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		if showNotesPanel {
 			_, _ = bw.WriteString(`<section id="ofdNotes" class="ofd-notes"></section>`)
 		}
+		if hasAttach {
+			htmlWriteAttachmentsSection(bw, attachments, l10n)
+		}
 		_, _ = bw.WriteString(`<footer id="ofdBar" class="ofd-bar">`)
 		if hasOutline {
 			_, _ = bw.WriteString(`<button id="ofdBtnOut" type="button" title="`)
@@ -3405,7 +3672,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		safeCfg := strings.ReplaceAll(string(cfgPayload), "</", `<\/`)
 		_, _ = bw.WriteString(`<script>(function(){var C=`)
 		_, _ = bw.WriteString(safeCfg)
-		_, _ = bw.WriteString(`;var slides=Array.from(document.querySelectorAll('.ofd-page')),cur=0,idleT=0,counter=document.getElementById('ofdCounter'),prog=document.getElementById('ofdProg'),side=document.getElementById('ofdSide'),notes=document.getElementById('ofdNotes'),stage=document.getElementById('ofdStage'),bar=document.getElementById('ofdBar');function wake(){if(!bar)return;bar.classList.remove('idle');clearTimeout(idleT);idleT=setTimeout(function(){bar.classList.add('idle');},2000);}function show(idx){if(!slides.length)return;if(idx<0)idx=0;if(idx>=slides.length)idx=slides.length-1;slides.forEach(function(s,i){s.classList.toggle('active',i===idx);});cur=idx;if(counter)counter.textContent=(cur+1)+' / '+slides.length;if(prog)prog.style.width=((cur+1)/slides.length*100)+'%';if(notes&&C.notes)notes.textContent=C.notes[cur]||'';document.querySelectorAll('.ofd-ol-item').forEach(function(a){a.classList.toggle('active',a.hasAttribute('data-target-page')&&Number(a.getAttribute('data-target-page'))===cur);});wake();}function next(){if(cur+1<slides.length)show(cur+1);else if(C.autoPlayMs>0)show(0);}function prev(){if(cur>0)show(cur-1);}document.getElementById('ofdNext').onclick=function(e){e.stopPropagation();next();};document.getElementById('ofdPrev').onclick=function(e){e.stopPropagation();prev();};if(C.interactive&&stage){var downX=0,downY=0,dragged=false;stage.addEventListener('pointerdown',function(e){downX=e.clientX;downY=e.clientY;dragged=false;},{passive:true});stage.addEventListener('pointermove',function(e){if(Math.hypot(e.clientX-downX,e.clientY-downY)>5)dragged=true;},{passive:true});stage.onclick=function(e){if(e.target.closest('a,button,.ofd-bar,.ofd-notes,.ofd-side'))return;if(dragged||Math.hypot(e.clientX-downX,e.clientY-downY)>5)return;var sel=window.getSelection&&window.getSelection();if(sel&&!sel.isCollapsed&&String(sel).trim()!=='')return;if(side)side.classList.remove('open');next();};}var bo=document.getElementById('ofdBtnOut'),bc=document.getElementById('ofdSideClose'),bn=document.getElementById('ofdBtnNotes'),bt=document.getElementById('ofdBtnTheme'),bfs=document.getElementById('ofdBtnFS');if(bo&&side)bo.onclick=function(e){e.stopPropagation();side.classList.toggle('open');};if(bc&&side)bc.onclick=function(e){e.stopPropagation();side.classList.remove('open');};if(bn&&notes)bn.onclick=function(e){e.stopPropagation();notes.classList.toggle('open');};if(bt)bt.onclick=function(e){e.stopPropagation();var t=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');};if(bfs)bfs.onclick=function(e){e.stopPropagation();if(!document.fullscreenElement)document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();else document.exitFullscreen&&document.exitFullscreen();};document.querySelectorAll('[data-target-page]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();var p=Number(a.getAttribute('data-target-page'));if(!isNaN(p)){show(p);if(side)side.classList.remove('open');}});});document.addEventListener('mousemove',wake,{passive:true});document.addEventListener('keydown',function(e){if(e.key==='ArrowRight'||e.key===' '||e.key==='Enter'||e.key==='PageDown'){e.preventDefault();next();}else if(e.key==='ArrowLeft'||e.key==='Backspace'||e.key==='PageUp'){e.preventDefault();prev();}else if(e.key==='Home'){show(0);}else if(e.key==='End'){show(slides.length-1);}else if((e.key==='n'||e.key==='N')&&notes){notes.classList.toggle('open');}else if((e.key==='o'||e.key==='O')&&side){side.classList.toggle('open');}else if((e.key==='f'||e.key==='F')&&bfs){bfs.click();}});show(0);if(C.autoPlayMs>0){setInterval(next,C.autoPlayMs);}})();</script>`)
+		_, _ = bw.WriteString(`;var slides=Array.from(document.querySelectorAll('.ofd-page')),cur=0,idleT=0,counter=document.getElementById('ofdCounter'),prog=document.getElementById('ofdProg'),side=document.getElementById('ofdSide'),notes=document.getElementById('ofdNotes'),attPanel=document.getElementById('ofdAttachments'),stage=document.getElementById('ofdStage'),bar=document.getElementById('ofdBar');function wake(){if(!bar)return;bar.classList.remove('idle');clearTimeout(idleT);idleT=setTimeout(function(){bar.classList.add('idle');},2000);}function openAtt(hash){if(!attPanel)return;attPanel.classList.add('open');if(notes)notes.classList.remove('open');attPanel.querySelectorAll('li').forEach(function(li){li.classList.remove('active');});var id=hash&&hash.charAt(0)==='#'?hash.slice(1):'';if(id&&id!=='ofdAttachments'){var t=document.getElementById(id);if(t){t.classList.add('active');t.scrollIntoView&&t.scrollIntoView({block:'nearest'});}}}function show(idx){if(!slides.length)return;if(idx<0)idx=0;if(idx>=slides.length)idx=slides.length-1;slides.forEach(function(s,i){s.classList.toggle('active',i===idx);});cur=idx;if(counter)counter.textContent=(cur+1)+' / '+slides.length;if(prog)prog.style.width=((cur+1)/slides.length*100)+'%';if(notes&&C.notes)notes.textContent=C.notes[cur]||'';document.querySelectorAll('.ofd-ol-item').forEach(function(a){a.classList.toggle('active',a.hasAttribute('data-target-page')&&Number(a.getAttribute('data-target-page'))===cur);});wake();}function next(){if(cur+1<slides.length)show(cur+1);else if(C.autoPlayMs>0)show(0);}function prev(){if(cur>0)show(cur-1);}document.getElementById('ofdNext').onclick=function(e){e.stopPropagation();next();};document.getElementById('ofdPrev').onclick=function(e){e.stopPropagation();prev();};if(C.interactive&&stage){var downX=0,downY=0,dragged=false;stage.addEventListener('pointerdown',function(e){downX=e.clientX;downY=e.clientY;dragged=false;},{passive:true});stage.addEventListener('pointermove',function(e){if(Math.hypot(e.clientX-downX,e.clientY-downY)>5)dragged=true;},{passive:true});stage.onclick=function(e){if(e.target.closest('a,button,.ofd-bar,.ofd-notes,.ofd-attach,.ofd-side'))return;if(dragged||Math.hypot(e.clientX-downX,e.clientY-downY)>5)return;var sel=window.getSelection&&window.getSelection();if(sel&&!sel.isCollapsed&&String(sel).trim()!=='')return;if(side)side.classList.remove('open');if(attPanel)attPanel.classList.remove('open');next();};}var bo=document.getElementById('ofdBtnOut'),bc=document.getElementById('ofdSideClose'),bn=document.getElementById('ofdBtnNotes'),bt=document.getElementById('ofdBtnTheme'),bfs=document.getElementById('ofdBtnFS');if(bo&&side)bo.onclick=function(e){e.stopPropagation();side.classList.toggle('open');};if(bc&&side)bc.onclick=function(e){e.stopPropagation();side.classList.remove('open');};if(bn&&notes)bn.onclick=function(e){e.stopPropagation();if(attPanel)attPanel.classList.remove('open');notes.classList.toggle('open');};if(bt)bt.onclick=function(e){e.stopPropagation();var t=document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark';if(t==='dark')document.documentElement.setAttribute('data-theme','dark');else document.documentElement.removeAttribute('data-theme');};if(bfs)bfs.onclick=function(e){e.stopPropagation();if(!document.fullscreenElement)document.documentElement.requestFullscreen&&document.documentElement.requestFullscreen();else document.exitFullscreen&&document.exitFullscreen();};document.querySelectorAll('[data-target-page]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();var p=Number(a.getAttribute('data-target-page'));if(!isNaN(p)){show(p);if(side)side.classList.remove('open');}});});if(attPanel){document.querySelectorAll('a[href^="#att-"],a[href="#ofdAttachments"]').forEach(function(a){a.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();openAtt(a.getAttribute('href'));if(side)side.classList.remove('open');});});}document.addEventListener('mousemove',wake,{passive:true});document.addEventListener('keydown',function(e){if(e.key==='Escape'){if(attPanel)attPanel.classList.remove('open');if(notes)notes.classList.remove('open');if(side)side.classList.remove('open');}else if(e.key==='ArrowRight'||e.key===' '||e.key==='Enter'||e.key==='PageDown'){e.preventDefault();next();}else if(e.key==='ArrowLeft'||e.key==='Backspace'||e.key==='PageUp'){e.preventDefault();prev();}else if(e.key==='Home'){show(0);}else if(e.key==='End'){show(slides.length-1);}else if((e.key==='n'||e.key==='N')&&notes){notes.classList.toggle('open');}else if((e.key==='o'||e.key==='O')&&side){side.classList.toggle('open');}else if((e.key==='f'||e.key==='F')&&bfs){bfs.click();}});show(0);if(C.autoPlayMs>0){setInterval(next,C.autoPlayMs);}})();</script>`)
 	} else {
 		if hasOutline {
 			htmlWriteOutlineSidebar(bw, outlines, true, l10n)
@@ -3818,9 +4085,11 @@ func (r *Renderer) renderFlowHTMLPagesContext(ctx context.Context, pages []Rende
 		htmlWriteAttachmentsSection(bodyW, attachments, l10n)
 	}
 	_ = bodyW.Flush()
-	realOutlines := headingOutlines
-	if len(realOutlines) == 0 {
-		realOutlines = htmlCollectOFDOutlinesWithExtras(r.reader, pages, attachByID, nil, nil)
+	realOutlines := htmlCollectOFDOutlinesWithExtras(r.reader, pages, attachByID, nil, nil)
+	if len(realOutlines) > 0 {
+		htmlBindFlowHeadingAnchors(realOutlines, headingOutlines)
+	} else {
+		realOutlines = headingOutlines
 	}
 	hasOutline, outlines := htmlResolveOutlines(r.htmlOptions, realOutlines, len(pages), nil)
 	flags.hasOutline = hasOutline

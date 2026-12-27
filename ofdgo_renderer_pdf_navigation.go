@@ -197,6 +197,143 @@ func pdfNavigationValues(actions []pdfNavigationAction, pages []pdfgo.Reference)
 	return values
 }
 
+// newPDFNavigation 建立文档导航与输出页索引，不读取页面图元
+// 入参: renderer 渲染器, doc 文档结构, pages 输出页面描述
+// 返回: *pdfNavigation 导航信息, error 资源或目标错误
+func newPDFNavigation(renderer *Renderer, doc *Document, pages []RenderDocumentPage) (*pdfNavigation, error) {
+	ctx := renderer.outputContext()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	navigation := &pdfNavigation{
+		Link:      make(map[int][]pdfLink),
+		PageOpen:  make(map[int][]pdfNavigationAction),
+		pageIndex: make(map[string]int, len(pages)),
+		bookmarks: make(map[string]Dest),
+		source:    renderer.reader,
+	}
+	if doc != nil && (doc.Attachments.Path != "" || len(doc.Attachments.Attachment) != 0) {
+		attachments, err := renderer.reader.AttachmentsContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		navigation.attachments = make(map[string]Attachment, len(attachments))
+		for _, attachment := range attachments {
+			if attachment.ID == "" {
+				continue
+			}
+			if _, exists := navigation.attachments[attachment.ID]; exists {
+				return nil, fmt.Errorf("duplicate attachment identifier: %s", attachment.ID)
+			}
+			navigation.attachments[attachment.ID] = attachment
+		}
+		for i, attachment := range attachments {
+			if attachment.ID != "" {
+				continue
+			}
+			key := fmt.Sprintf("attachment-%d", i+1)
+			for {
+				if _, exists := navigation.attachments[key]; !exists {
+					break
+				}
+				key += "-"
+			}
+			navigation.attachments[key] = attachment
+		}
+	}
+	pageIndex := navigation.pageIndex
+	for i, page := range pages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		id := page.Source.ID
+		if page.Content != nil {
+			id = page.Content.ID
+		}
+		pageIndex[id] = i
+	}
+	bookmarks := navigation.bookmarks
+	if doc != nil {
+		for _, bookmark := range doc.Bookmarks.Bookmark {
+			bookmarks[bookmark.Name] = bookmark.Dest
+		}
+		if err := navigation.addLifecycleActions(renderer.outputContext(), actionSource{Actions: doc.Actions}, -1, bookmarks, pageIndex, pages); err != nil {
+			return nil, err
+		}
+	}
+	return navigation, nil
+}
+
+// pdfSourceRect 转换PDF动作区域为左下原点毫米矩形
+// 入参: box OFD区域, pageH 页面高度
+// 返回: gfxgo.Rect PDF区域
+func pdfSourceRect(box Box, pageH float64) gfxgo.Rect {
+	return gfxgo.RectXYWH(box.X, pageH-box.Y-box.H, box.W, box.H)
+}
+
+// pdfDestination 按OFD目标语义及目标页物理区域转换PDF坐标、显示模式与缩放比例
+// 入参: dest OFD跳转目标, box 目标页面物理区域
+// 返回: pdfgo.Destination 待关联输出页的目标, error 目标参数错误
+func pdfDestination(dest Dest, box Box) (pdfgo.Destination, error) {
+	if _, err := dest.attributes(); err != nil {
+		return pdfgo.Destination{}, err
+	}
+	val := func(p *float64) float64 {
+		if p == nil {
+			return 0
+		}
+		return *p
+	}
+	left := val(dest.Left) - box.X
+	top := val(dest.Top) - box.Y
+	right := val(dest.Right) - box.X
+	bottom := val(dest.Bottom) - box.Y
+	const scale = 72.0 / 25.4
+	result := pdfgo.Destination{Mode: pdfgo.Name(dest.Type)}
+	switch dest.Type {
+	case "XYZ":
+		result.Parameters = pdfgo.Array{pdfgo.Real(left * scale), pdfgo.Real((box.H - top) * scale), pdfgo.Real(val(dest.Zoom))}
+	case "FitH":
+		result.Parameters = pdfgo.Array{pdfgo.Real((box.H - top) * scale)}
+	case "FitV":
+		result.Parameters = pdfgo.Array{pdfgo.Real(left * scale)}
+	case "FitR":
+		result.Parameters = pdfgo.Array{pdfgo.Real(left * scale), pdfgo.Real((box.H - bottom) * scale), pdfgo.Real(right * scale), pdfgo.Real((box.H - top) * scale)}
+	}
+	return result, nil
+}
+
+// pdfVideoContentType 转换明确声明的视频格式，未知格式留待检查文件头
+// 入参: media 视频资源
+// 返回: string 媒体类型，无法确定时为空
+func pdfVideoContentType(media MultiMedia) string {
+	format := strings.ToLower(strings.TrimSpace(media.Format))
+	if format == "" {
+		format = strings.TrimPrefix(strings.ToLower(path.Ext(media.MediaFile)), ".")
+	}
+	switch format {
+	case "mp4", "m4v":
+		return "video/mp4"
+	case "mpeg", "mpg":
+		return "video/mpeg"
+	case "mov", "qt":
+		return "video/quicktime"
+	case "webm":
+		return "video/webm"
+	case "ogv", "ogg":
+		return "video/ogg"
+	case "avi":
+		return "video/x-msvideo"
+	case "wmv":
+		return "video/x-ms-wmv"
+	case "3gp":
+		return "video/3gpp"
+	case "3g2":
+		return "video/3gpp2"
+	}
+	return ""
+}
+
 // addActions 按命中区域组合同一对象的点击动作，不合并其他对象的事件
 // 入参: renderer 渲染器, page 页面索引, source 动作来源, bookmarks 书签, pageIndex 页面索引表, pages 页面数据
 // 返回: error 区域、目标或取消错误
@@ -327,112 +464,6 @@ func (n *pdfNavigation) writeAttachments(ctx context.Context, options *pdfgo.Rew
 		options.Attachments[id] = &pdfgo.EmbeddedFile{Name: attachment.FileName(), Data: data}
 	}
 	return ctx.Err()
-}
-
-// newPDFNavigation 建立文档导航与输出页索引，不读取页面图元
-// 入参: renderer 渲染器, doc 文档结构, pages 输出页面描述
-// 返回: *pdfNavigation 导航信息, error 资源或目标错误
-func newPDFNavigation(renderer *Renderer, doc *Document, pages []RenderDocumentPage) (*pdfNavigation, error) {
-	ctx := renderer.outputContext()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	navigation := &pdfNavigation{
-		Link:      make(map[int][]pdfLink),
-		PageOpen:  make(map[int][]pdfNavigationAction),
-		pageIndex: make(map[string]int, len(pages)),
-		bookmarks: make(map[string]Dest),
-		source:    renderer.reader,
-	}
-	if doc != nil && (doc.Attachments.Path != "" || len(doc.Attachments.Attachment) != 0) {
-		attachments, err := renderer.reader.AttachmentsContext(ctx)
-		if err != nil {
-			return nil, err
-		}
-		navigation.attachments = make(map[string]Attachment, len(attachments))
-		for _, attachment := range attachments {
-			if attachment.ID == "" {
-				continue
-			}
-			if _, exists := navigation.attachments[attachment.ID]; exists {
-				return nil, fmt.Errorf("duplicate attachment identifier: %s", attachment.ID)
-			}
-			navigation.attachments[attachment.ID] = attachment
-		}
-		for i, attachment := range attachments {
-			if attachment.ID != "" {
-				continue
-			}
-			key := fmt.Sprintf("attachment-%d", i+1)
-			for {
-				if _, exists := navigation.attachments[key]; !exists {
-					break
-				}
-				key += "-"
-			}
-			navigation.attachments[key] = attachment
-		}
-	}
-	pageIndex := navigation.pageIndex
-	for i, page := range pages {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		id := page.Source.ID
-		if page.Content != nil {
-			id = page.Content.ID
-		}
-		pageIndex[id] = i
-	}
-	bookmarks := navigation.bookmarks
-	if doc != nil {
-		for _, bookmark := range doc.Bookmarks.Bookmark {
-			bookmarks[bookmark.Name] = bookmark.Dest
-		}
-		if err := navigation.addLifecycleActions(renderer.outputContext(), actionSource{Actions: doc.Actions}, -1, bookmarks, pageIndex, pages); err != nil {
-			return nil, err
-		}
-	}
-	return navigation, nil
-}
-
-// pdfSourceRect 转换PDF动作区域为左下原点毫米矩形
-// 入参: box OFD区域, pageH 页面高度
-// 返回: gfxgo.Rect PDF区域
-func pdfSourceRect(box Box, pageH float64) gfxgo.Rect {
-	return gfxgo.RectXYWH(box.X, pageH-box.Y-box.H, box.W, box.H)
-}
-
-// pdfDestination 按OFD目标语义及目标页物理区域转换PDF坐标、显示模式与缩放比例
-// 入参: dest OFD跳转目标, box 目标页面物理区域
-// 返回: pdfgo.Destination 待关联输出页的目标, error 目标参数错误
-func pdfDestination(dest Dest, box Box) (pdfgo.Destination, error) {
-	if _, err := dest.attributes(); err != nil {
-		return pdfgo.Destination{}, err
-	}
-	val := func(p *float64) float64 {
-		if p == nil {
-			return 0
-		}
-		return *p
-	}
-	left := val(dest.Left) - box.X
-	top := val(dest.Top) - box.Y
-	right := val(dest.Right) - box.X
-	bottom := val(dest.Bottom) - box.Y
-	const scale = 72.0 / 25.4
-	result := pdfgo.Destination{Mode: pdfgo.Name(dest.Type)}
-	switch dest.Type {
-	case "XYZ":
-		result.Parameters = pdfgo.Array{pdfgo.Real(left * scale), pdfgo.Real((box.H - top) * scale), pdfgo.Real(val(dest.Zoom))}
-	case "FitH":
-		result.Parameters = pdfgo.Array{pdfgo.Real((box.H - top) * scale)}
-	case "FitV":
-		result.Parameters = pdfgo.Array{pdfgo.Real(left * scale)}
-	case "FitR":
-		result.Parameters = pdfgo.Array{pdfgo.Real(left * scale), pdfgo.Real((box.H - bottom) * scale), pdfgo.Real(right * scale), pdfgo.Real((box.H - top) * scale)}
-	}
-	return result, nil
 }
 
 // addPage 收集当前页面及模板、注释中的导航，不保留页面图元
@@ -602,37 +633,6 @@ func (n *pdfNavigation) pageNavLinks(page int, pageRefs []pdfgo.Reference) []cod
 // 返回: bool 是否含视频或音频动作
 func (n *pdfNavigation) hasDeferredMedia() bool {
 	return len(n.video) > 0 || len(n.audio) > 0
-}
-
-// pdfVideoContentType 转换明确声明的视频格式，未知格式留待检查文件头
-// 入参: media 视频资源
-// 返回: string 媒体类型，无法确定时为空
-func pdfVideoContentType(media MultiMedia) string {
-	format := strings.ToLower(strings.TrimSpace(media.Format))
-	if format == "" {
-		format = strings.TrimPrefix(strings.ToLower(path.Ext(media.MediaFile)), ".")
-	}
-	switch format {
-	case "mp4", "m4v":
-		return "video/mp4"
-	case "mpeg", "mpg":
-		return "video/mpeg"
-	case "mov", "qt":
-		return "video/quicktime"
-	case "webm":
-		return "video/webm"
-	case "ogv", "ogg":
-		return "video/ogg"
-	case "avi":
-		return "video/x-msvideo"
-	case "wmv":
-		return "video/x-ms-wmv"
-	case "3gp":
-		return "video/3gpp"
-	case "3g2":
-		return "video/3gpp2"
-	}
-	return ""
 }
 
 // values 将资源控制关联到全部播放区域，重新播放前停止同一资源的其他实例

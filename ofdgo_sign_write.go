@@ -192,6 +192,7 @@ func signatureDocumentDirectory(ctx context.Context, r *Reader, index int, body 
 	}
 	if body.versioned {
 		view := &Reader{zip: r.zip, fastZip: r.fastZip, encrypted: r.encryptedSource(), files: r.files, deleted: r.currentDeleted(), documentIndex: index, runtime: r.runtime, compatibility: r.compatibility}
+		defer view.releaseZipScratch()
 		if view.initRootContext(ctx) == nil {
 			if root, err := view.DocumentRootContext(ctx); err == nil {
 				dir := path.Dir(cleanPackagePath(root))
@@ -270,6 +271,7 @@ func signatureWriteOutput(ctx context.Context, r *Reader, writer io.Writer, opti
 	}
 	if encryption != nil {
 		encReader := &Reader{zip: baseZip, encrypted: encSource, files: overlay, runtime: r.runtime, compatibility: r.compatibility}
+		defer encReader.releaseZipScratch()
 		if err := encReader.indexPackageContext(ctx); err != nil {
 			return 0, err
 		}
@@ -314,6 +316,11 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		return fmt.Errorf("digital signature cannot contain stamp annotations")
 	}
 	r := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, runtime: runtime, compatibility: compatibility}
+	defer func() {
+		if r != nil {
+			r.releaseZipScratch()
+		}
+	}()
 	if err := r.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -488,6 +495,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 						*encSourcePtr = encSource
 					}
 				}
+				r.releaseZipScratch()
 				r = &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, runtime: runtime, compatibility: compatibility}
 				if err := r.initRootContext(ctx); err != nil {
 					return err
@@ -1125,6 +1133,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		}
 	}
 	scoped := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, runtime: runtime, compatibility: compatibility}
+	defer scoped.releaseZipScratch()
 	if err := scoped.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1266,6 +1275,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 		return err
 	}
 	check := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, selectedVersion: selectedVersion, runtime: runtime, compatibility: compatibility}
+	defer check.releaseZipScratch()
 	if err := check.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1780,6 +1790,7 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 		return nil
 	}
 	collectView := func(view *Reader, index int, protectList bool) error {
+		defer view.releaseZipScratch()
 		if err := view.initRootContext(ctx); err != nil {
 			return err
 		}
@@ -1912,9 +1923,11 @@ func signatureWriteProtectedNames(ctx context.Context, r *Reader, baseZip *zip.R
 		if body.versioned {
 			baseView := &Reader{zip: baseZip, encrypted: encSource, files: overlay, documentIndex: index, runtime: runtime, compatibility: r.compatibility}
 			if err := baseView.initRootContext(ctx); err != nil {
+				baseView.releaseZipScratch()
 				return nil, err
 			}
 			versions, err := baseView.DocumentVersionsContext(ctx)
+			baseView.releaseZipScratch()
 			if err != nil {
 				return nil, err
 			}
@@ -3443,9 +3456,13 @@ func (r *Reader) SignToOutput(ctx context.Context, output Output, options Signat
 	if err != nil {
 		return 0, err
 	}
+	committed := false
 	defer func() {
-		if err != nil {
-			err = errors.Join(err, tx.Abort())
+		if !committed {
+			abortErr := tx.Abort()
+			if err != nil {
+				err = errors.Join(err, abortErr)
+			}
 		}
 	}()
 	n, err = r.SignToContext(ctx, tx, options)
@@ -3455,7 +3472,9 @@ func (r *Reader) SignToOutput(ctx context.Context, output Output, options Signat
 	if err = ctx.Err(); err != nil {
 		return n, err
 	}
-	return n, tx.Commit()
+	err = tx.Commit()
+	committed = true
+	return n, err
 }
 
 // signatureRemovalFiles 区分签名自有文件和摘要保护内容，正文不作为删除候选
@@ -4358,6 +4377,47 @@ func (e *Editor) SignToContext(ctx context.Context, writer io.Writer, options Si
 		options.progress = editorProgress(e.OnWriteProgress)
 	}
 	return r.SignToContext(ctx, writer, options)
+}
+
+// SignToOutput 通过输出事务签署编辑器文档并原子提交，取消或失败时自动中止事务
+// 入参: ctx 取消上下文，nil使用后台上下文, output 输出目标, options 签署选项
+// 返回: int64 写出字节数, error 签署、输出事务或取消错误
+func (e *Editor) SignToOutput(ctx context.Context, output Output, options SignatureWriteOptions) (n int64, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e == nil {
+		return 0, fmt.Errorf("nil signature editor")
+	}
+	if output == nil {
+		return 0, ErrSaveTarget
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	tx, err := output.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			abortErr := tx.Abort()
+			if err != nil {
+				err = errors.Join(err, abortErr)
+			}
+		}
+	}()
+	n, err = e.SignToContext(ctx, tx, options)
+	if err != nil {
+		return n, err
+	}
+	if err = ctx.Err(); err != nil {
+		return n, err
+	}
+	err = tx.Commit()
+	committed = true
+	return n, err
 }
 
 // removeSignatures 在独立快照中移除签名入口，校验保留依赖后提交历史

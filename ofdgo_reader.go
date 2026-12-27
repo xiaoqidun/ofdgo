@@ -2507,9 +2507,11 @@ func (r *Reader) DocumentContext(ctx context.Context, index int) (*Reader, error
 	next := r.deriveView(nil, index, nil)
 	next.pdfDestinations = r.pdfDestinations.clone()
 	if err := next.initRootContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	if _, err := next.docContext(ctx); err != nil {
+		next.releaseZipScratch()
 		return nil, err
 	}
 	next.bindEncryptionHold()
@@ -2863,10 +2865,50 @@ func (r *Reader) DocType() string {
 // DocInfo 获取文档元数据的独立副本
 // 返回: *DocInfo 元数据副本, error 错误信息
 func (r *Reader) DocInfo() (*DocInfo, error) {
-	if r.ofd == nil || r.documentIndex < 0 || r.documentIndex >= len(r.ofd.DocBody) {
+	return r.DocInfoContext(context.Background())
+}
+
+// DocInfoContext 按取消上下文获取文档元数据的独立副本
+// 入参: ctx 取消上下文，nil使用后台上下文
+// 返回: *DocInfo 元数据副本, error 取消或读取错误
+func (r *Reader) DocInfoContext(ctx context.Context) (*DocInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.ofd == nil || r.documentIndex < 0 || r.documentIndex >= len(r.ofd.DocBody) {
 		return nil, fmt.Errorf("no docbody found")
 	}
 	return cloneDocInfo(&r.ofd.DocBody[r.documentIndex].DocInfo), nil
+}
+
+// PlainText 提取当前文档全部或指定页面的纯文本，非空页面之间以换行分隔
+// 入参: indices 零基页面索引，省略则提取全部页面，按原页序去重
+// 返回: string 纯文本内容, error 提取错误
+func (r *Reader) PlainText(indices ...int) (string, error) {
+	return r.PlainTextContext(context.Background(), indices...)
+}
+
+// PlainTextContext 按取消上下文提取当前文档全部或指定页面的纯文本，非空页面之间以换行分隔
+// 入参: ctx 取消上下文，nil使用后台上下文, indices 零基页面索引，省略则提取全部页面，按原页序去重
+// 返回: string 纯文本内容, error 提取或取消错误
+func (r *Reader) PlainTextContext(ctx context.Context, indices ...int) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if r == nil {
+		return "", fmt.Errorf("reader is nil")
+	}
+	var buf bytes.Buffer
+	if err := NewRenderer(r).RenderToMultiPageTextContext(ctx, &buf, indices...); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 
 // Permissions 获取文档权限信息的独立副本，不加载注解或签名
@@ -2882,7 +2924,23 @@ func (r *Reader) Permissions() (*Permissions, error) {
 // Outlines 获取文档大纲的独立副本，不加载注解或签名
 // 返回: []OutlineElem 大纲列表副本, error 错误信息
 func (r *Reader) Outlines() ([]OutlineElem, error) {
-	doc, err := r.docStructure()
+	return r.OutlinesContext(context.Background())
+}
+
+// OutlinesContext 按取消上下文获取文档大纲的独立副本，不加载注解或签名
+// 入参: ctx 取消上下文，nil使用后台上下文
+// 返回: []OutlineElem 大纲列表副本, error 读取或取消错误
+func (r *Reader) OutlinesContext(ctx context.Context) ([]OutlineElem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil {
+		return nil, fmt.Errorf("reader is nil")
+	}
+	doc, err := r.docStructureContext(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -484,6 +484,334 @@ func acquirePageContentArena() *pageContentArena {
 	return a
 }
 
+// parseXMLFloat 解析XML浮点属性，语义与标准库encoding/xml保持一致
+// 入参: raw 属性原文
+// 返回: float64 浮点值, error 语法错误
+func parseXMLFloat(raw string) (float64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if v, ok := parseOFDFastFloat(trimmed); ok {
+		return v, nil
+	}
+	return strconv.ParseFloat(trimmed, 64)
+}
+
+// parseXMLInt 解析XML整数属性，语义与标准库encoding/xml保持一致
+// 入参: raw 属性原文
+// 返回: int 整数值, error 语法错误
+func parseXMLInt(raw string) (int, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 0)
+	return int(v), err
+}
+
+// parseXMLBool 解析XML布尔属性，语义与标准库encoding/xml保持一致
+// 入参: raw 属性原文
+// 返回: bool 布尔值, error 语法错误
+func parseXMLBool(raw string) (bool, error) {
+	return strconv.ParseBool(strings.TrimSpace(raw))
+}
+
+// decodeGraphicObject 解析图形对象
+// 入参: d XML解码器, start 起始节点, target 解码目标
+// 返回: bool 是否命中图形对象, error 解码错误
+func decodeGraphicObject(d *xml.Decoder, start xml.StartElement, target graphicObjectTarget) (bool, error) {
+	var blocks []string
+	if len(target.stack) != 0 {
+		blocks = slices.Clone(target.stack)
+	}
+	switch start.Name.Local {
+	case "TextObject":
+		obj := new(TextObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
+			return true, err
+		}
+		*target.text = append(*target.text, *obj)
+		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, TextObject: obj, pageBlocks: blocks})
+	case "PathObject":
+		obj := new(PathObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
+			return true, err
+		}
+		*target.path = append(*target.path, *obj)
+		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, PathObject: obj, pageBlocks: blocks})
+	case "ImageObject":
+		obj := new(ImageObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
+			return true, err
+		}
+		*target.image = append(*target.image, *obj)
+		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, ImageObject: obj, pageBlocks: blocks})
+	case "CompositeObject":
+		obj := new(CompositeObject)
+		if err := d.DecodeElement(obj, &start); err != nil {
+			return true, err
+		}
+		*target.composite = append(*target.composite, *obj)
+		*target.objects = append(*target.objects, GraphicObject{Type: "CompositeObject", CompositeObject: obj, pageBlocks: blocks})
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// decodePageBlock 递归解析页块并保留嵌套层级标识与扁平对象序列
+// 入参: d XML解码器, start 起始节点, target 解码目标
+// 返回: error 解码错误
+func decodePageBlock(d *xml.Decoder, start xml.StartElement, target graphicObjectTarget) error {
+	if len(target.stack) >= maxPageBlockDepth {
+		return fmt.Errorf("page block nesting depth exceeds limit %d", maxPageBlockDepth)
+	}
+	block := PageBlock{ID: attrValue(start, "ID")}
+	nextStack := append(slices.Clone(target.stack), block.ID)
+	nested := target
+	nested.blocks = &block.PageBlock
+	nested.stack = nextStack
+	err := decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		before := len(*nested.objects)
+		decoded, err := decodeGraphicObject(d, node, nested)
+		if err != nil {
+			return err
+		}
+		if decoded {
+			obj := (*nested.objects)[before]
+			block.Objects = append(block.Objects, obj)
+			switch obj.Type {
+			case "TextObject":
+				block.TextObject = append(block.TextObject, *obj.TextObject)
+			case "PathObject":
+				block.PathObject = append(block.PathObject, *obj.PathObject)
+			case "ImageObject":
+				block.ImageObject = append(block.ImageObject, *obj.ImageObject)
+			case "CompositeObject":
+				block.CompositeObject = append(block.CompositeObject, *obj.CompositeObject)
+			}
+			return nil
+		}
+		if node.Name.Local == "PageBlock" {
+			beforeChild := len(*nested.objects)
+			if err := decodePageBlock(d, node, nested); err != nil {
+				return err
+			}
+			for i := beforeChild; i < len(*nested.objects); i++ {
+				obj := (*nested.objects)[i]
+				block.Objects = append(block.Objects, obj)
+			}
+			return nil
+		}
+		return d.Skip()
+	})
+	if err != nil {
+		return err
+	}
+	if target.blocks != nil {
+		*target.blocks = append(*target.blocks, block)
+	}
+	return nil
+}
+
+// attrValue 获取无命名空间的XML属性值
+// 入参: start 起始节点, name 属性名
+// 返回: string 属性值
+func attrValue(start xml.StartElement, name string) string {
+	for _, attr := range start.Attr {
+		if attr.Name.Space == "" && attr.Name.Local == name {
+			return attr.Value
+		}
+	}
+	return ""
+}
+
+// decodeXMLCharData 无反射读取元素内全部字符数据并跳过嵌套子元素直至配对结束标签
+// 入参: d XML解码器, start 元素起始标记
+// 返回: string 字符文本, error 解码错误
+func decodeXMLCharData(d *xml.Decoder, start xml.StartElement) (string, error) {
+	var text strings.Builder
+	var first string
+	hasFirst := false
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return "", err
+		}
+		switch v := tok.(type) {
+		case xml.CharData:
+			if !hasFirst {
+				first = string(v)
+				hasFirst = true
+			} else {
+				if text.Len() == 0 {
+					text.WriteString(first)
+				}
+				text.Write(v)
+			}
+		case xml.StartElement:
+			if err := d.Skip(); err != nil {
+				return "", err
+			}
+		case xml.EndElement:
+			if v.Name == start.Name {
+				if text.Len() > 0 {
+					return text.String(), nil
+				}
+				return first, nil
+			}
+		}
+	}
+}
+
+// yieldPageBlockObjects 递归按绘制顺序遍历页块中的图形对象
+// 入参: block 页块, prefix 父级页块标识栈, yield 回调函数
+// 返回: bool 是否继续遍历
+func yieldPageBlockObjects(block PageBlock, prefix []string, yield func(GraphicObject) bool) bool {
+	stack := append(slices.Clone(prefix), block.ID)
+	if len(block.Objects) != 0 {
+		for _, object := range block.Objects {
+			if len(object.pageBlocks) == 0 {
+				object.pageBlocks = stack
+			}
+			if !yield(object) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range block.TextObject {
+		if !yield(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}) {
+			return false
+		}
+	}
+	for i := range block.PathObject {
+		if !yield(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}) {
+			return false
+		}
+	}
+	for i := range block.ImageObject {
+		if !yield(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}) {
+			return false
+		}
+	}
+	for i := range block.CompositeObject {
+		if !yield(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}) {
+			return false
+		}
+	}
+	for _, child := range block.PageBlock {
+		if !yieldPageBlockObjects(child, stack, yield) {
+			return false
+		}
+	}
+	return true
+}
+
+// ofdXMLChild 判断子节点是否属于可识别的OFD命名空间或父节点所在的未知命名空间
+// 入参: parent 父节点名称, child 子节点名称
+// 返回: bool 是否属于同一OFD结构
+func ofdXMLChild(parent, child xml.Name) bool {
+	return classifyOFDNamespace(child.Space) != ofdXMLUnknown || child.Space == parent.Space
+}
+
+// ofdXMLStart 保留OFD节点的无命名空间属性，不修改解码器返回的属性切片
+// 入参: start 起始节点
+// 返回: xml.StartElement 供标准结构解码使用的节点
+func ofdXMLStart(start xml.StartElement) xml.StartElement {
+	for i, attr := range start.Attr {
+		if attr.Name.Space == "" {
+			continue
+		}
+		attrs := make([]xml.Attr, i, len(start.Attr)-1)
+		copy(attrs, start.Attr[:i])
+		for _, attr := range start.Attr[i+1:] {
+			if attr.Name.Space == "" {
+				attrs = append(attrs, attr)
+			}
+		}
+		start.Attr = attrs
+		break
+	}
+	return start
+}
+
+// decodeOFDChildren 按命名空间解析直接子节点，跳过外部扩展而不提升其内部节点
+// 入参: d XML解码器, start 容器起始节点, decode 子节点解码函数
+// 返回: error 解析错误
+func decodeOFDChildren(d *xml.Decoder, start xml.StartElement, decode func(*xml.Decoder, xml.StartElement) error) error {
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch node := token.(type) {
+		case xml.StartElement:
+			if !ofdXMLChild(start.Name, node.Name) {
+				if err := d.Skip(); err != nil {
+					return err
+				}
+				continue
+			}
+			node = ofdXMLStart(node)
+			if err := decode(d, node); err != nil {
+				return err
+			}
+		case xml.EndElement:
+			if node.Name == start.Name {
+				return nil
+			}
+		}
+	}
+}
+
+// decodeOFDCollection 按命名空间追加同类子节点，保留重复资源集合的记录
+// 入参: d XML解码器, start 集合起始节点, name 子节点名称, values 接收结果的切片
+// 返回: error 解析错误
+func decodeOFDCollection[T any](d *xml.Decoder, start xml.StartElement, name string, values *[]T) error {
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == name {
+			return d.DecodeElement(values, &node)
+		}
+		return d.Skip()
+	})
+}
+
+// classifyOFDNamespace 识别OFD命名空间，未声明与未知版本分别处理
+// 入参: namespace XML命名空间
+// 返回: ofdXMLNamespace 命名空间类别
+func classifyOFDNamespace(namespace string) ofdXMLNamespace {
+	switch namespace {
+	case "":
+		return ofdXMLUnqualified
+	case ofdNamespaceLegacy:
+		return ofdXMLLegacy
+	case ofdNamespace2016:
+		return ofdXML2016
+	default:
+		return ofdXMLUnknown
+	}
+}
+
+// ofdXMLIDValid 按XML 1.0的NCName规则校验xs:ID，不用于数值型ST_ID
+// 入参: id 标识
+// 返回: bool 是否有效
+func ofdXMLIDValid(id string) bool {
+	if id == "" || !utf8.ValidString(id) {
+		return false
+	}
+	for i, c := range id {
+		if c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+			c >= 0xC0 && c <= 0xD6 || c >= 0xD8 && c <= 0xF6 ||
+			c >= 0xF8 && c <= 0x2FF || c >= 0x370 && c <= 0x37D ||
+			c >= 0x37F && c <= 0x1FFF || c >= 0x200C && c <= 0x200D ||
+			c >= 0x2070 && c <= 0x218F || c >= 0x2C00 && c <= 0x2FEF ||
+			c >= 0x3001 && c <= 0xD7FF || c >= 0xF900 && c <= 0xFDCF ||
+			c >= 0xFDF0 && c <= 0xFFFD || c >= 0x10000 && c <= 0xEFFFF {
+			continue
+		}
+		if i == 0 || !(c == '-' || c == '.' || c >= '0' && c <= '9' ||
+			c == 0xB7 || c >= 0x300 && c <= 0x36F || c >= 0x203F && c <= 0x2040) {
+			return false
+		}
+	}
+	return true
+}
+
 // Release 清理所有指针与字符串引用并将多块slab截断至常规上限后归还对象池，压降跨页堆分配
 func (p *pageContentArena) Release() {
 	if p == nil || !p.inUse.CompareAndSwap(true, false) {
@@ -1241,130 +1569,6 @@ func (a *graphicObjectArena) allocLayers() []Layer {
 	return nil
 }
 
-// parseXMLFloat 解析XML浮点属性，语义与标准库encoding/xml保持一致
-// 入参: raw 属性原文
-// 返回: float64 浮点值, error 语法错误
-func parseXMLFloat(raw string) (float64, error) {
-	trimmed := strings.TrimSpace(raw)
-	if v, ok := parseOFDFastFloat(trimmed); ok {
-		return v, nil
-	}
-	return strconv.ParseFloat(trimmed, 64)
-}
-
-// parseXMLInt 解析XML整数属性，语义与标准库encoding/xml保持一致
-// 入参: raw 属性原文
-// 返回: int 整数值, error 语法错误
-func parseXMLInt(raw string) (int, error) {
-	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 0)
-	return int(v), err
-}
-
-// parseXMLBool 解析XML布尔属性，语义与标准库encoding/xml保持一致
-// 入参: raw 属性原文
-// 返回: bool 布尔值, error 语法错误
-func parseXMLBool(raw string) (bool, error) {
-	return strconv.ParseBool(strings.TrimSpace(raw))
-}
-
-// decodeGraphicObject 解析图形对象
-// 入参: d XML解码器, start 起始节点, target 解码目标
-// 返回: bool 是否命中图形对象, error 解码错误
-func decodeGraphicObject(d *xml.Decoder, start xml.StartElement, target graphicObjectTarget) (bool, error) {
-	var blocks []string
-	if len(target.stack) != 0 {
-		blocks = slices.Clone(target.stack)
-	}
-	switch start.Name.Local {
-	case "TextObject":
-		obj := new(TextObject)
-		if err := d.DecodeElement(obj, &start); err != nil {
-			return true, err
-		}
-		*target.text = append(*target.text, *obj)
-		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, TextObject: obj, pageBlocks: blocks})
-	case "PathObject":
-		obj := new(PathObject)
-		if err := d.DecodeElement(obj, &start); err != nil {
-			return true, err
-		}
-		*target.path = append(*target.path, *obj)
-		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, PathObject: obj, pageBlocks: blocks})
-	case "ImageObject":
-		obj := new(ImageObject)
-		if err := d.DecodeElement(obj, &start); err != nil {
-			return true, err
-		}
-		*target.image = append(*target.image, *obj)
-		*target.objects = append(*target.objects, GraphicObject{Type: start.Name.Local, ImageObject: obj, pageBlocks: blocks})
-	case "CompositeObject":
-		obj := new(CompositeObject)
-		if err := d.DecodeElement(obj, &start); err != nil {
-			return true, err
-		}
-		*target.composite = append(*target.composite, *obj)
-		*target.objects = append(*target.objects, GraphicObject{Type: "CompositeObject", CompositeObject: obj, pageBlocks: blocks})
-	default:
-		return false, nil
-	}
-	return true, nil
-}
-
-// decodePageBlock 递归解析页块并保留嵌套层级标识与扁平对象序列
-// 入参: d XML解码器, start 起始节点, target 解码目标
-// 返回: error 解码错误
-func decodePageBlock(d *xml.Decoder, start xml.StartElement, target graphicObjectTarget) error {
-	if len(target.stack) >= maxPageBlockDepth {
-		return fmt.Errorf("page block nesting depth exceeds limit %d", maxPageBlockDepth)
-	}
-	block := PageBlock{ID: attrValue(start, "ID")}
-	nextStack := append(slices.Clone(target.stack), block.ID)
-	nested := target
-	nested.blocks = &block.PageBlock
-	nested.stack = nextStack
-	err := decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		before := len(*nested.objects)
-		decoded, err := decodeGraphicObject(d, node, nested)
-		if err != nil {
-			return err
-		}
-		if decoded {
-			obj := (*nested.objects)[before]
-			block.Objects = append(block.Objects, obj)
-			switch obj.Type {
-			case "TextObject":
-				block.TextObject = append(block.TextObject, *obj.TextObject)
-			case "PathObject":
-				block.PathObject = append(block.PathObject, *obj.PathObject)
-			case "ImageObject":
-				block.ImageObject = append(block.ImageObject, *obj.ImageObject)
-			case "CompositeObject":
-				block.CompositeObject = append(block.CompositeObject, *obj.CompositeObject)
-			}
-			return nil
-		}
-		if node.Name.Local == "PageBlock" {
-			beforeChild := len(*nested.objects)
-			if err := decodePageBlock(d, node, nested); err != nil {
-				return err
-			}
-			for i := beforeChild; i < len(*nested.objects); i++ {
-				obj := (*nested.objects)[i]
-				block.Objects = append(block.Objects, obj)
-			}
-			return nil
-		}
-		return d.Skip()
-	})
-	if err != nil {
-		return err
-	}
-	if target.blocks != nil {
-		*target.blocks = append(*target.blocks, block)
-	}
-	return nil
-}
-
 // UnmarshalXML 解析页块及其嵌套图元与子页块
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解码错误
@@ -1388,18 +1592,6 @@ func (b *PageBlock) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 		}
 		return d.Skip()
 	})
-}
-
-// attrValue 获取无命名空间的XML属性值
-// 入参: start 起始节点, name 属性名
-// 返回: string 属性值
-func attrValue(start xml.StartElement, name string) string {
-	for _, attr := range start.Attr {
-		if attr.Name.Space == "" && attr.Name.Local == name {
-			return attr.Value
-		}
-	}
-	return ""
 }
 
 // Actions 返回对象动作的独立副本，不修改原对象
@@ -1758,44 +1950,6 @@ func (border *ImageBorder) UnmarshalXML(d *xml.Decoder, start xml.StartElement) 
 		}
 		return d.Skip()
 	})
-}
-
-// decodeXMLCharData 无反射读取元素内全部字符数据并跳过嵌套子元素直至配对结束标签
-// 入参: d XML解码器, start 元素起始标记
-// 返回: string 字符文本, error 解码错误
-func decodeXMLCharData(d *xml.Decoder, start xml.StartElement) (string, error) {
-	var text strings.Builder
-	var first string
-	hasFirst := false
-	for {
-		tok, err := d.Token()
-		if err != nil {
-			return "", err
-		}
-		switch v := tok.(type) {
-		case xml.CharData:
-			if !hasFirst {
-				first = string(v)
-				hasFirst = true
-			} else {
-				if text.Len() == 0 {
-					text.WriteString(first)
-				}
-				text.Write(v)
-			}
-		case xml.StartElement:
-			if err := d.Skip(); err != nil {
-				return "", err
-			}
-		case xml.EndElement:
-			if v.Name == start.Name {
-				if text.Len() > 0 {
-					return text.String(), nil
-				}
-				return first, nil
-			}
-		}
-	}
 }
 
 // UnmarshalXML 解析绘制参数并保留显式实线和零值参数对基础参数的覆盖
@@ -2158,50 +2312,6 @@ func (p PatternContent) objects() iter.Seq[GraphicObject] {
 	}
 }
 
-// yieldPageBlockObjects 递归按绘制顺序遍历页块中的图形对象
-// 入参: block 页块, prefix 父级页块标识栈, yield 回调函数
-// 返回: bool 是否继续遍历
-func yieldPageBlockObjects(block PageBlock, prefix []string, yield func(GraphicObject) bool) bool {
-	stack := append(slices.Clone(prefix), block.ID)
-	if len(block.Objects) != 0 {
-		for _, object := range block.Objects {
-			if len(object.pageBlocks) == 0 {
-				object.pageBlocks = stack
-			}
-			if !yield(object) {
-				return false
-			}
-		}
-		return true
-	}
-	for i := range block.TextObject {
-		if !yield(GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}) {
-			return false
-		}
-	}
-	for i := range block.PathObject {
-		if !yield(GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}) {
-			return false
-		}
-	}
-	for i := range block.ImageObject {
-		if !yield(GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}) {
-			return false
-		}
-	}
-	for i := range block.CompositeObject {
-		if !yield(GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}) {
-			return false
-		}
-	}
-	for _, child := range block.PageBlock {
-		if !yieldPageBlockObjects(child, stack, yield) {
-			return false
-		}
-	}
-	return true
-}
-
 // objects 按绘制顺序访问矢量内容，Objects优先于分类数组
 // 返回: iter.Seq[GraphicObject] 对象序列
 func (c CompositeGraphicUnit) objects() iter.Seq[GraphicObject] {
@@ -2341,114 +2451,4 @@ func (p *PatternContent) decodeObject(d *xml.Decoder, start xml.StartElement) er
 		return decodePageBlock(d, start, target)
 	}
 	return d.Skip()
-}
-
-// ofdXMLChild 判断子节点是否属于可识别的OFD命名空间或父节点所在的未知命名空间
-// 入参: parent 父节点名称, child 子节点名称
-// 返回: bool 是否属于同一OFD结构
-func ofdXMLChild(parent, child xml.Name) bool {
-	return classifyOFDNamespace(child.Space) != ofdXMLUnknown || child.Space == parent.Space
-}
-
-// ofdXMLStart 保留OFD节点的无命名空间属性，不修改解码器返回的属性切片
-// 入参: start 起始节点
-// 返回: xml.StartElement 供标准结构解码使用的节点
-func ofdXMLStart(start xml.StartElement) xml.StartElement {
-	for i, attr := range start.Attr {
-		if attr.Name.Space == "" {
-			continue
-		}
-		attrs := make([]xml.Attr, i, len(start.Attr)-1)
-		copy(attrs, start.Attr[:i])
-		for _, attr := range start.Attr[i+1:] {
-			if attr.Name.Space == "" {
-				attrs = append(attrs, attr)
-			}
-		}
-		start.Attr = attrs
-		break
-	}
-	return start
-}
-
-// decodeOFDChildren 按命名空间解析直接子节点，跳过外部扩展而不提升其内部节点
-// 入参: d XML解码器, start 容器起始节点, decode 子节点解码函数
-// 返回: error 解析错误
-func decodeOFDChildren(d *xml.Decoder, start xml.StartElement, decode func(*xml.Decoder, xml.StartElement) error) error {
-	for {
-		token, err := d.Token()
-		if err != nil {
-			return err
-		}
-		switch node := token.(type) {
-		case xml.StartElement:
-			if !ofdXMLChild(start.Name, node.Name) {
-				if err := d.Skip(); err != nil {
-					return err
-				}
-				continue
-			}
-			node = ofdXMLStart(node)
-			if err := decode(d, node); err != nil {
-				return err
-			}
-		case xml.EndElement:
-			if node.Name == start.Name {
-				return nil
-			}
-		}
-	}
-}
-
-// decodeOFDCollection 按命名空间追加同类子节点，保留重复资源集合的记录
-// 入参: d XML解码器, start 集合起始节点, name 子节点名称, values 接收结果的切片
-// 返回: error 解析错误
-func decodeOFDCollection[T any](d *xml.Decoder, start xml.StartElement, name string, values *[]T) error {
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local == name {
-			return d.DecodeElement(values, &node)
-		}
-		return d.Skip()
-	})
-}
-
-// classifyOFDNamespace 识别OFD命名空间，未声明与未知版本分别处理
-// 入参: namespace XML命名空间
-// 返回: ofdXMLNamespace 命名空间类别
-func classifyOFDNamespace(namespace string) ofdXMLNamespace {
-	switch namespace {
-	case "":
-		return ofdXMLUnqualified
-	case ofdNamespaceLegacy:
-		return ofdXMLLegacy
-	case ofdNamespace2016:
-		return ofdXML2016
-	default:
-		return ofdXMLUnknown
-	}
-}
-
-// ofdXMLIDValid 按XML 1.0的NCName规则校验xs:ID，不用于数值型ST_ID
-// 入参: id 标识
-// 返回: bool 是否有效
-func ofdXMLIDValid(id string) bool {
-	if id == "" || !utf8.ValidString(id) {
-		return false
-	}
-	for i, c := range id {
-		if c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
-			c >= 0xC0 && c <= 0xD6 || c >= 0xD8 && c <= 0xF6 ||
-			c >= 0xF8 && c <= 0x2FF || c >= 0x370 && c <= 0x37D ||
-			c >= 0x37F && c <= 0x1FFF || c >= 0x200C && c <= 0x200D ||
-			c >= 0x2070 && c <= 0x218F || c >= 0x2C00 && c <= 0x2FEF ||
-			c >= 0x3001 && c <= 0xD7FF || c >= 0xF900 && c <= 0xFDCF ||
-			c >= 0xFDF0 && c <= 0xFFFD || c >= 0x10000 && c <= 0xEFFFF {
-			continue
-		}
-		if i == 0 || !(c == '-' || c == '.' || c >= '0' && c <= '9' ||
-			c == 0xB7 || c >= 0x300 && c <= 0x36F || c >= 0x203F && c <= 0x2040) {
-			return false
-		}
-	}
-	return true
 }

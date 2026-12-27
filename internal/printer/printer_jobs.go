@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,80 @@ var (
 	errJobCanceled        = errors.New("print job canceled")
 	errJobAborted         = errors.New("print job aborted")
 )
+
+// parseEndpointPath 校验并提取IPP端点基础路径及可选作业编号尾部
+// 入参: path HTTP请求路径
+// 返回: string 基础路径, string 作业编号文本, bool 是否匹配受支持端点
+func parseEndpointPath(path string) (string, string, bool) {
+	base, tail, hasJobs := strings.Cut(path, "/jobs/")
+	if hasJobs {
+		if base == "" {
+			base = "/"
+		}
+		if base != IPPPath && base != "/ipp" && base != "/" {
+			return "", "", false
+		}
+		return base, tail, true
+	}
+	switch path {
+	case IPPPath, "/ipp", "/":
+		return path, "", true
+	default:
+		return "", "", false
+	}
+}
+
+// isAcceptedDocumentFormat 判断声明的打印文档格式是否被当前纯矢量管线支持
+// 入参: format IPP声明的MIME格式
+// 返回: bool 是否允许接收
+func isAcceptedDocumentFormat(format string) bool {
+	_, ok := declaredDocumentFormat(format)
+	return ok
+}
+
+// resolveJobID 从IPP属性、URL尾部或job-uri提取作业编号
+// 入参: req IPP请求, urlTail URL中的作业编号尾部
+// 返回: int32 作业编号，未找到返回0
+func resolveJobID(req *ippMessage, urlTail string) int32 {
+	if id := req.intValue("job-id"); id > 0 {
+		return id
+	}
+	if urlTail != "" {
+		if id, err := strconv.Atoi(urlTail); err == nil && id > 0 {
+			return int32(id)
+		}
+	}
+	if jobURI := req.stringValue("job-uri"); jobURI != "" {
+		if _, tail, ok := strings.Cut(jobURI, "/jobs/"); ok {
+			if id, err := strconv.Atoi(tail); err == nil && id > 0 {
+				return int32(id)
+			}
+		}
+	}
+	return 0
+}
+
+// isSupportedIPPVersion 校验IPP主版本号与次版本号是否符合支持的RFC 8011版本(1.0/1.1/2.0)
+// 入参: major 主版本号, minor 次版本号
+// 返回: bool 是否支持该版本
+func isSupportedIPPVersion(major, minor byte) bool {
+	return (major == 1 && (minor == 0 || minor == 1)) || (major == 2 && minor == 0)
+}
+
+// isSupportedCompression 校验客户端声明的compression操作属性是否受支持（当前仅支持缺省或none）
+// 入参: compression 压缩类型关键字
+// 返回: bool 是否受支持
+func isSupportedCompression(compression string) bool {
+	c := strings.ToLower(strings.TrimSpace(compression))
+	return c == "" || c == "none"
+}
+
+// isTerminalJobState 判断IPP作业状态是否已到达不可变更的终态
+// 入参: state IPP作业状态枚举值
+// 返回: bool 是否为终态
+func isTerminalJobState(state int32) bool {
+	return state == jobStateCompleted || state == jobStateCanceled || state == jobStateAborted
+}
 
 // serveHTTP 处理IPP over HTTP请求并路由至核心IPP操作状态机
 // 入参: w HTTP响应写入器, r HTTP请求
@@ -79,7 +154,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var resp ippWriter
-	if req.major != 1 && req.major != 2 {
+	if !isSupportedIPPVersion(req.major, req.minor) {
 		resp.writeBase(2, 0, statusServerVerNotSupp, req.reqID)
 		s.writeIPPResponse(w, &resp)
 		return
@@ -91,7 +166,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.writePrinterAttributes(&resp, printerURI)
 	case opValidateJob:
 		status := uint16(statusOK)
-		if !isAcceptedDocumentFormat(req.stringValue("document-format")) {
+		if !isSupportedCompression(req.stringValue("compression")) {
+			status = statusClientCompressionNotSupp
+		} else if !isAcceptedDocumentFormat(req.stringValue("document-format")) {
 			status = statusClientFormatNotSupp
 		}
 		resp.writeBase(req.major, req.minor, status, req.reqID)
@@ -124,28 +201,6 @@ func (s *Server) writeIPPResponse(w http.ResponseWriter, resp *ippWriter) {
 	_, _ = w.Write(data)
 }
 
-// parseEndpointPath 校验并提取IPP端点基础路径及可选作业编号尾部
-// 入参: path HTTP请求路径
-// 返回: string 基础路径, string 作业编号文本, bool 是否匹配受支持端点
-func parseEndpointPath(path string) (string, string, bool) {
-	base, tail, hasJobs := strings.Cut(path, "/jobs/")
-	if hasJobs {
-		if base == "" {
-			base = "/"
-		}
-		if base != IPPPath && base != "/ipp" && base != "/" {
-			return "", "", false
-		}
-		return base, tail, true
-	}
-	switch path {
-	case IPPPath, "/ipp", "/":
-		return path, "", true
-	default:
-		return "", "", false
-	}
-}
-
 // resolvePrinterURI 依据请求Host与端点路径动态生成标准ipp协议打印机URI，兼容本机与局域网访问
 // 入参: r HTTP请求, basePath 端点基础路径
 // 返回: string 动态打印机URI
@@ -157,39 +212,13 @@ func (s *Server) resolvePrinterURI(r *http.Request, basePath string) string {
 	return "ipp://" + host + basePath
 }
 
-// isAcceptedDocumentFormat 判断声明的打印文档格式是否被当前纯矢量管线支持
-// 入参: format IPP声明的MIME格式
-// 返回: bool 是否允许接收
-func isAcceptedDocumentFormat(format string) bool {
-	_, ok := declaredDocumentFormat(format)
-	return ok
-}
-
-// resolveJobID 从IPP属性、URL尾部或job-uri提取作业编号
-// 入参: req IPP请求, urlTail URL中的作业编号尾部
-// 返回: int32 作业编号，未找到返回0
-func resolveJobID(req *ippMessage, urlTail string) int32 {
-	if id := req.intValue("job-id"); id > 0 {
-		return id
-	}
-	if urlTail != "" {
-		if id, err := strconv.Atoi(urlTail); err == nil && id > 0 {
-			return int32(id)
-		}
-	}
-	if jobURI := req.stringValue("job-uri"); jobURI != "" {
-		if _, tail, ok := strings.Cut(jobURI, "/jobs/"); ok {
-			if id, err := strconv.Atoi(tail); err == nil && id > 0 {
-				return int32(id)
-			}
-		}
-	}
-	return 0
-}
-
 // handlePrintJob 处理单步Print-Job请求，流式保存并校验有效文档后再触发目标准备与后台转换
-// 入参: w HTTP响应写入器, reqCtx 请求Context, resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI
+// 入参: w HTTP响应写入器, reqCtx 请求上下文, resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI
 func (s *Server) handlePrintJob(w http.ResponseWriter, reqCtx context.Context, resp *ippWriter, req *ippMessage, payload io.Reader, printerURI string) {
+	if !isSupportedCompression(req.stringValue("compression")) {
+		resp.writeBase(req.major, req.minor, statusClientCompressionNotSupp, req.reqID)
+		return
+	}
 	format := req.stringValue("document-format")
 	if !isAcceptedDocumentFormat(format) {
 		resp.writeBase(req.major, req.minor, statusClientFormatNotSupp, req.reqID)
@@ -214,7 +243,12 @@ func (s *Server) handlePrintJob(w http.ResponseWriter, reqCtx context.Context, r
 	}
 	s.mu.Unlock()
 	spoolCtx, stopSpool := s.bindSpoolContext(w, reqCtx, jobCtx)
-	n, err := s.spoolPayload(spoolCtx, srcPath, payload, false, maxSpoolBytes)
+	hasLimit := s.options.MaxSpoolBytes > 0
+	spoolLimit := s.options.MaxSpoolBytes
+	if !hasLimit {
+		spoolLimit = 0
+	}
+	n, err := s.spoolPayloadWithLimit(spoolCtx, srcPath, payload, false, spoolLimit, hasLimit)
 	spoolCanceled := spoolCtx.Err() != nil
 	stopSpool()
 	if err != nil {
@@ -268,8 +302,12 @@ func (s *Server) handleCreateJob(resp *ippWriter, req *ippMessage, printerURI st
 }
 
 // handleSendDocument 处理Send-Document请求，支持分片追加并在末段校验通过后触发目标准备与后台转换
-// 入参: w HTTP响应写入器, reqCtx 请求Context, resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI, urlTail 作业尾部
+// 入参: w HTTP响应写入器, reqCtx 请求上下文, resp 响应写入器, req IPP请求, payload 后续文档流, printerURI 动态打印机URI, urlTail 作业尾部
 func (s *Server) handleSendDocument(w http.ResponseWriter, reqCtx context.Context, resp *ippWriter, req *ippMessage, payload io.Reader, printerURI, urlTail string) {
+	if !isSupportedCompression(req.stringValue("compression")) {
+		resp.writeBase(req.major, req.minor, statusClientCompressionNotSupp, req.reqID)
+		return
+	}
 	id := resolveJobID(req, urlTail)
 	format := req.stringValue("document-format")
 	if !isAcceptedDocumentFormat(format) {
@@ -303,8 +341,12 @@ func (s *Server) handleSendDocument(w http.ResponseWriter, reqCtx context.Contex
 	jobCtx := job.ctx
 	s.mu.Unlock()
 	spoolCtx, stopSpool := s.bindSpoolContext(w, reqCtx, jobCtx)
-	remaining := int64(maxSpoolBytes) - existing
-	n, err := s.spoolPayload(spoolCtx, srcPath, payload, appendMode, remaining)
+	hasLimit := s.options.MaxSpoolBytes > 0
+	remaining := math.MaxInt64 - existing
+	if hasLimit {
+		remaining = s.options.MaxSpoolBytes - existing
+	}
+	n, err := s.spoolPayloadWithLimit(spoolCtx, srcPath, payload, appendMode, remaining, hasLimit)
 	spoolCanceled := spoolCtx.Err() != nil
 	stopSpool()
 	if err != nil {
@@ -386,12 +428,23 @@ func (s *Server) handleGetJobAttributes(resp *ippWriter, req *ippMessage, printe
 	s.writeJobAttributes(resp, printerURI, &snapshot)
 }
 
-// handleGetJobs 按过滤条件返回保留的作业列表
+// handleGetJobs 按过滤条件与limit参数返回保留的作业列表，拒绝非法which-jobs与非正limit
 // 入参: resp 响应写入器, req IPP请求, printerURI 动态打印机URI
 func (s *Server) handleGetJobs(resp *ippWriter, req *ippMessage, printerURI string) {
-	which := strings.ToLower(req.stringValue("which-jobs"))
+	which := strings.ToLower(strings.TrimSpace(req.stringValue("which-jobs")))
 	if which == "" {
 		which = "not-completed"
+	}
+	switch which {
+	case "not-completed", "completed", "all":
+	default:
+		resp.writeBase(req.major, req.minor, statusClientAttrOrValNotSupp, req.reqID)
+		return
+	}
+	limit, hasLimit := req.intAttr("limit")
+	if hasLimit && limit <= 0 {
+		resp.writeBase(req.major, req.minor, statusClientBadRequest, req.reqID)
+		return
 	}
 	s.mu.Lock()
 	list := make([]jobState, 0, len(s.jobOrder))
@@ -408,6 +461,9 @@ func (s *Server) handleGetJobs(resp *ippWriter, req *ippMessage, printerURI stri
 			continue
 		}
 		list = append(list, *job)
+		if hasLimit && len(list) >= int(limit) {
+			break
+		}
 	}
 	s.mu.Unlock()
 	resp.writeBase(req.major, req.minor, statusOK, req.reqID)
@@ -513,16 +569,48 @@ func (s *Server) handleFormatFailure(id int32, jobCtx context.Context, declaredF
 	return statusClientDocumentFormatError
 }
 
-// spoolPayload 将HTTP流中的文档载荷按字节配额流式写入临时文件，实时响应取消并清理临时文件
-// 入参: ctx 取消Context, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数
+// spoolPayload 将HTTP流中的文档载荷按可选字节配额流式写入临时文件，实时响应取消并清理临时文件
+// 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数（0表示不限制）
 // 返回: int64 本次写入字节数, error 写入、取消或超限错误
 func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, appendMode bool, limit int64) (int64, error) {
+	return s.spoolPayloadWithLimit(ctx, path, r, appendMode, limit, limit != 0)
+}
+
+// spoolPayloadWithLimit 按显式限流开关将文档载荷流式写入临时文件，剩余配额为0时仍允许0字节EOF收尾
+// 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 剩余允许写入字节数, hasLimit 是否启用配额上限
+// 返回: int64 本次写入字节数, error 写入、取消或超限错误
+func (s *Server) spoolPayloadWithLimit(ctx context.Context, path string, r io.Reader, appendMode bool, limit int64, hasLimit bool) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		_ = os.Remove(path)
 		return 0, err
 	}
-	if limit < 0 {
+	if hasLimit && limit < 0 {
+		_ = os.Remove(path)
 		return 0, errSpoolLimitExceeded
+	}
+	if hasLimit && limit == 0 {
+		var probe [1]byte
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = os.Remove(path)
+				return 0, err
+			}
+			nr, readErr := r.Read(probe[:])
+			if nr > 0 {
+				_ = os.Remove(path)
+				return 0, errSpoolLimitExceeded
+			}
+			if readErr == io.EOF {
+				return 0, nil
+			}
+			if readErr != nil {
+				_ = os.Remove(path)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return 0, ctxErr
+				}
+				return 0, readErr
+			}
+		}
 	}
 	flags := os.O_CREATE | os.O_WRONLY
 	if appendMode {
@@ -549,10 +637,10 @@ func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, app
 				_ = os.Remove(path)
 				return total, err
 			}
-			if total+int64(nr) > limit {
+			if int64(nr) > math.MaxInt64-total || (hasLimit && total+int64(nr) > limit) {
 				_ = f.Close()
 				_ = os.Remove(path)
-				return total + int64(nr), errSpoolLimitExceeded
+				return total, errSpoolLimitExceeded
 			}
 			nw, writeErr := f.Write(buf[:nr])
 			total += int64(nw)
@@ -588,13 +676,6 @@ func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, app
 		return total, err
 	}
 	return total, nil
-}
-
-// isTerminalJobState 判断IPP作业状态是否已到达不可变更的终态
-// 入参: state IPP作业状态枚举值
-// 返回: bool 是否为终态
-func isTerminalJobState(state int32) bool {
-	return state == jobStateCompleted || state == jobStateCanceled || state == jobStateAborted
 }
 
 // newJob 分配新作业记录、清理滞留超期作业并限制活跃未完成作业并发数

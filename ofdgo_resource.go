@@ -381,242 +381,6 @@ func resourceValue[T comparable](values map[string]T, id string) (T, bool) {
 	return value, found
 }
 
-// UnmarshalXML 解析资源文件，隔离外部命名空间的同名集合
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (res *Res) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	if start.Name.Local != "Res" {
-		return fmt.Errorf("expected Res element, got %s", start.Name.Local)
-	}
-	*res = Res{XMLName: start.Name, BaseLoc: attrValue(start, "BaseLoc")}
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		var target any
-		switch node.Name.Local {
-		case "ColorSpaces":
-			target = &res.ColorSpaces
-		case "Fonts":
-			target = &res.Fonts
-		case "MultiMedias":
-			target = &res.MultiMedias
-		case "DrawParams":
-			target = &res.DrawParams
-		case "CompositeGraphicUnits":
-			target = &res.CompositeGraphicUnits
-		default:
-			return d.Skip()
-		}
-		return d.DecodeElement(target, &node)
-	})
-}
-
-// UnmarshalXML 解析颜色空间集合
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (spaces *ColorSpaces) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return decodeOFDCollection(d, start, "ColorSpace", &spaces.ColorSpace)
-}
-
-// UnmarshalXML 解析颜色空间属性及调色板
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (space *ColorSpace) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	*space = ColorSpace{ID: attrValue(start, "ID"), Type: attrValue(start, "Type"), BitsPerComponent: 8, Profile: attrValue(start, "Profile")}
-	if value := strings.TrimSpace(attrValue(start, "BitsPerComponent")); value != "" {
-		bits, err := strconv.Atoi(value)
-		if err != nil {
-			return err
-		}
-		space.BitsPerComponent = bits
-		space.bitsSet = true
-	}
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local == "Palette" {
-			return decodeOFDCollection(d, node, "CV", &space.Palette)
-		}
-		return d.Skip()
-	})
-}
-
-// UnmarshalXML 解析字体集合
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (fonts *Fonts) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return decodeOFDCollection(d, start, "Font", &fonts.Font)
-}
-
-// UnmarshalXML 解析字体声明及内嵌字体路径
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (font *Font) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	charset := attrValue(start, "Charset")
-	if strings.TrimSpace(charset) == "" {
-		charset = "unicode"
-	}
-	*font = Font{ID: attrValue(start, "ID"), FontName: attrValue(start, "FontName"), FamilyName: attrValue(start, "FamilyName"), Charset: charset}
-	for _, attr := range start.Attr {
-		if attr.Name.Space != "" {
-			continue
-		}
-		var target *bool
-		switch attr.Name.Local {
-		case "Italic":
-			target = &font.Italic
-		case "Bold":
-			target = &font.Bold
-		case "Serif":
-			target = &font.Serif
-		case "FixedWidth":
-			target = &font.FixedWidth
-		}
-		if value := strings.TrimSpace(attr.Value); target != nil && value != "" {
-			flag, err := strconv.ParseBool(value)
-			if err != nil {
-				return err
-			}
-			*target = flag
-		}
-	}
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local == "FontFile" {
-			return d.DecodeElement(&font.FontFile, &node)
-		}
-		return d.Skip()
-	})
-}
-
-// UnmarshalXML 解析多媒体集合
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (media *MultiMedias) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return decodeOFDCollection(d, start, "MultiMedia", &media.MultiMedia)
-}
-
-// UnmarshalXML 解析多媒体声明及包内文件路径
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (media *MultiMedia) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	*media = MultiMedia{ID: attrValue(start, "ID"), Type: attrValue(start, "Type"), Format: attrValue(start, "Format")}
-	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
-		if node.Name.Local == "MediaFile" {
-			return d.DecodeElement(&media.MediaFile, &node)
-		}
-		return d.Skip()
-	})
-}
-
-// UnmarshalXML 解析绘制参数集合
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (params *DrawParams) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return decodeOFDCollection(d, start, "DrawParam", &params.DrawParam)
-}
-
-// UnmarshalXML 解析复合图元资源集合
-// 入参: d XML解码器, start 起始节点
-// 返回: error 解码错误
-func (units *CompositeGraphicUnits) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
-	return decodeOFDCollection(d, start, "CompositeGraphicUnit", &units.CompositeGraphicUnit)
-}
-
-// put 写入资源项并同步维护无歧义十进制标准键
-// 入参: id 原始标识, value 资源值
-func (idx *resourceIndex[T]) put(id string, value T) {
-	if idx.exact == nil {
-		idx.exact = make(map[string]T)
-	}
-	idx.exact[id] = value
-	key := editorResourceID(id)
-	if key == "" {
-		return
-	}
-	if idx.ambiguous[key] {
-		return
-	}
-	if idx.canonical == nil {
-		idx.canonical = make(map[string]T)
-	}
-	if prev, exists := idx.canonical[key]; exists && prev != value {
-		delete(idx.canonical, key)
-		if idx.ambiguous == nil {
-			idx.ambiguous = make(map[string]bool)
-		}
-		idx.ambiguous[key] = true
-		return
-	}
-	idx.canonical[key] = value
-}
-
-// get 按原始标识或唯一标准十进制标识查找资源
-// 入参: id 待查标识
-// 返回: T 资源值, bool 是否命中
-func (idx *resourceIndex[T]) get(id string) (T, bool) {
-	var zero T
-	if idx == nil || id == "" {
-		return zero, false
-	}
-	if value, ok := idx.exact[id]; ok {
-		return value, true
-	}
-	key := editorResourceID(id)
-	if key == "" {
-		return zero, false
-	}
-	if value, ok := idx.exact[key]; ok {
-		return value, true
-	}
-	if idx.ambiguous[key] {
-		return zero, false
-	}
-	value, ok := idx.canonical[key]
-	return value, ok
-}
-
-// clone 复制资源索引表供派生阅读器独立扩展
-// 返回: *resourceIndex[T] 索引副本
-func (idx *resourceIndex[T]) clone() *resourceIndex[T] {
-	if idx == nil {
-		return &resourceIndex[T]{}
-	}
-	out := &resourceIndex[T]{}
-	if len(idx.exact) != 0 {
-		out.exact = make(map[string]T, len(idx.exact))
-		for k, v := range idx.exact {
-			out.exact[k] = v
-		}
-	}
-	if len(idx.canonical) != 0 {
-		out.canonical = make(map[string]T, len(idx.canonical))
-		for k, v := range idx.canonical {
-			out.canonical[k] = v
-		}
-	}
-	if len(idx.ambiguous) != 0 {
-		out.ambiguous = make(map[string]bool, len(idx.ambiguous))
-		for k, v := range idx.ambiguous {
-			out.ambiguous[k] = v
-		}
-	}
-	return out
-}
-
-// cloneWith 按共享指针映射表深拷贝局部资源表，保持同一阅读器内的指针等价关系
-// 入参: spaces 颜色空间映射, fonts 字体映射, drawParams 绘制参数映射, composites 复合图元映射
-// 返回: *parsedRes 独立局部资源表副本
-func (p *parsedRes) cloneWith(spaces map[*ColorSpace]*ColorSpace, fonts map[*Font]*Font, drawParams map[*DrawParam]*DrawParam, composites map[*CompositeGraphicUnit]*CompositeGraphicUnit) *parsedRes {
-	if p == nil {
-		return nil
-	}
-	return &parsedRes{
-		path:        p.path,
-		colorSpaces: *cloneResourceIndexPtr(&p.colorSpaces, spaces, cloneColorSpacePtr),
-		medias:      *p.medias.clone(),
-		resPaths:    *p.resPaths.clone(),
-		fonts:       *cloneResourceIndexPtr(&p.fonts, fonts, cloneFontPtr),
-		drawParams:  *cloneResourceIndexPtr(&p.drawParams, drawParams, cloneDrawParamPtr),
-		composites:  *cloneResourceIndexPtr(&p.composites, composites, cloneCompositeUnitPtr),
-	}
-}
-
 // scanResourcePageResult 流式收集常规页面引用与PageRes声明，优先使用零反射字节快扫并在特殊结构时回退标准XML解码
 // 入参: ctx 取消上下文, file 页面原文, pages 文件页码
 // 返回: editorStreamResult 无副作用单页扫描结果, error 解析或取消错误
@@ -1394,6 +1158,242 @@ func resourceReferenceOwner(node *editorXML) string {
 		}
 	}
 	return id
+}
+
+// UnmarshalXML 解析资源文件，隔离外部命名空间的同名集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (res *Res) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if start.Name.Local != "Res" {
+		return fmt.Errorf("expected Res element, got %s", start.Name.Local)
+	}
+	*res = Res{XMLName: start.Name, BaseLoc: attrValue(start, "BaseLoc")}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		var target any
+		switch node.Name.Local {
+		case "ColorSpaces":
+			target = &res.ColorSpaces
+		case "Fonts":
+			target = &res.Fonts
+		case "MultiMedias":
+			target = &res.MultiMedias
+		case "DrawParams":
+			target = &res.DrawParams
+		case "CompositeGraphicUnits":
+			target = &res.CompositeGraphicUnits
+		default:
+			return d.Skip()
+		}
+		return d.DecodeElement(target, &node)
+	})
+}
+
+// UnmarshalXML 解析颜色空间集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (spaces *ColorSpaces) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "ColorSpace", &spaces.ColorSpace)
+}
+
+// UnmarshalXML 解析颜色空间属性及调色板
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (space *ColorSpace) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	*space = ColorSpace{ID: attrValue(start, "ID"), Type: attrValue(start, "Type"), BitsPerComponent: 8, Profile: attrValue(start, "Profile")}
+	if value := strings.TrimSpace(attrValue(start, "BitsPerComponent")); value != "" {
+		bits, err := strconv.Atoi(value)
+		if err != nil {
+			return err
+		}
+		space.BitsPerComponent = bits
+		space.bitsSet = true
+	}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "Palette" {
+			return decodeOFDCollection(d, node, "CV", &space.Palette)
+		}
+		return d.Skip()
+	})
+}
+
+// UnmarshalXML 解析字体集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (fonts *Fonts) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "Font", &fonts.Font)
+}
+
+// UnmarshalXML 解析字体声明及内嵌字体路径
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (font *Font) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	charset := attrValue(start, "Charset")
+	if strings.TrimSpace(charset) == "" {
+		charset = "unicode"
+	}
+	*font = Font{ID: attrValue(start, "ID"), FontName: attrValue(start, "FontName"), FamilyName: attrValue(start, "FamilyName"), Charset: charset}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		var target *bool
+		switch attr.Name.Local {
+		case "Italic":
+			target = &font.Italic
+		case "Bold":
+			target = &font.Bold
+		case "Serif":
+			target = &font.Serif
+		case "FixedWidth":
+			target = &font.FixedWidth
+		}
+		if value := strings.TrimSpace(attr.Value); target != nil && value != "" {
+			flag, err := strconv.ParseBool(value)
+			if err != nil {
+				return err
+			}
+			*target = flag
+		}
+	}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "FontFile" {
+			return d.DecodeElement(&font.FontFile, &node)
+		}
+		return d.Skip()
+	})
+}
+
+// UnmarshalXML 解析多媒体集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (media *MultiMedias) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "MultiMedia", &media.MultiMedia)
+}
+
+// UnmarshalXML 解析多媒体声明及包内文件路径
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (media *MultiMedia) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	*media = MultiMedia{ID: attrValue(start, "ID"), Type: attrValue(start, "Type"), Format: attrValue(start, "Format")}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "MediaFile" {
+			return d.DecodeElement(&media.MediaFile, &node)
+		}
+		return d.Skip()
+	})
+}
+
+// UnmarshalXML 解析绘制参数集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (params *DrawParams) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "DrawParam", &params.DrawParam)
+}
+
+// UnmarshalXML 解析复合图元资源集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (units *CompositeGraphicUnits) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "CompositeGraphicUnit", &units.CompositeGraphicUnit)
+}
+
+// put 写入资源项并同步维护无歧义十进制标准键
+// 入参: id 原始标识, value 资源值
+func (idx *resourceIndex[T]) put(id string, value T) {
+	if idx.exact == nil {
+		idx.exact = make(map[string]T)
+	}
+	idx.exact[id] = value
+	key := editorResourceID(id)
+	if key == "" {
+		return
+	}
+	if idx.ambiguous[key] {
+		return
+	}
+	if idx.canonical == nil {
+		idx.canonical = make(map[string]T)
+	}
+	if prev, exists := idx.canonical[key]; exists && prev != value {
+		delete(idx.canonical, key)
+		if idx.ambiguous == nil {
+			idx.ambiguous = make(map[string]bool)
+		}
+		idx.ambiguous[key] = true
+		return
+	}
+	idx.canonical[key] = value
+}
+
+// get 按原始标识或唯一标准十进制标识查找资源
+// 入参: id 待查标识
+// 返回: T 资源值, bool 是否命中
+func (idx *resourceIndex[T]) get(id string) (T, bool) {
+	var zero T
+	if idx == nil || id == "" {
+		return zero, false
+	}
+	if value, ok := idx.exact[id]; ok {
+		return value, true
+	}
+	key := editorResourceID(id)
+	if key == "" {
+		return zero, false
+	}
+	if value, ok := idx.exact[key]; ok {
+		return value, true
+	}
+	if idx.ambiguous[key] {
+		return zero, false
+	}
+	value, ok := idx.canonical[key]
+	return value, ok
+}
+
+// clone 复制资源索引表供派生阅读器独立扩展
+// 返回: *resourceIndex[T] 索引副本
+func (idx *resourceIndex[T]) clone() *resourceIndex[T] {
+	if idx == nil {
+		return &resourceIndex[T]{}
+	}
+	out := &resourceIndex[T]{}
+	if len(idx.exact) != 0 {
+		out.exact = make(map[string]T, len(idx.exact))
+		for k, v := range idx.exact {
+			out.exact[k] = v
+		}
+	}
+	if len(idx.canonical) != 0 {
+		out.canonical = make(map[string]T, len(idx.canonical))
+		for k, v := range idx.canonical {
+			out.canonical[k] = v
+		}
+	}
+	if len(idx.ambiguous) != 0 {
+		out.ambiguous = make(map[string]bool, len(idx.ambiguous))
+		for k, v := range idx.ambiguous {
+			out.ambiguous[k] = v
+		}
+	}
+	return out
+}
+
+// cloneWith 按共享指针映射表深拷贝局部资源表，保持同一阅读器内的指针等价关系
+// 入参: spaces 颜色空间映射, fonts 字体映射, drawParams 绘制参数映射, composites 复合图元映射
+// 返回: *parsedRes 独立局部资源表副本
+func (p *parsedRes) cloneWith(spaces map[*ColorSpace]*ColorSpace, fonts map[*Font]*Font, drawParams map[*DrawParam]*DrawParam, composites map[*CompositeGraphicUnit]*CompositeGraphicUnit) *parsedRes {
+	if p == nil {
+		return nil
+	}
+	return &parsedRes{
+		path:        p.path,
+		colorSpaces: *cloneResourceIndexPtr(&p.colorSpaces, spaces, cloneColorSpacePtr),
+		medias:      *p.medias.clone(),
+		resPaths:    *p.resPaths.clone(),
+		fonts:       *cloneResourceIndexPtr(&p.fonts, fonts, cloneFontPtr),
+		drawParams:  *cloneResourceIndexPtr(&p.drawParams, drawParams, cloneDrawParamPtr),
+		composites:  *cloneResourceIndexPtr(&p.composites, composites, cloneCompositeUnitPtr),
+	}
 }
 
 // Resources 列出当前文档及所选版本的资源，标记缺失文件，不读取二进制内容或执行媒体动作

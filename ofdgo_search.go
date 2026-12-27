@@ -2020,6 +2020,8 @@ func (r *Renderer) forkTextReadOnly(ctx context.Context) (*Renderer, error) {
 	next.rasterDisabled = true
 	next.textContentOnly = r.textContentOnly
 	next.glyphOutlines = r.glyphOutlines
+	clear(next.outputPassword)
+	next.outputPassword = nil
 	return next, nil
 }
 

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"math/big"
 	"slices"
 	"sort"
@@ -73,6 +74,9 @@ const invoiceXMLSignature = "http://www.w3.org/2000/09/xmldsig#"
 
 // invoiceStandardEDRM2016 表示2016版电子发票标引命名空间
 const invoiceStandardEDRM2016 = "http://www.edrm.org.cn/schema/e-invoice/2016"
+
+// invoiceXMLMaxDepth 限制恶意深嵌套XML递归深度以防止栈溢出
+const invoiceXMLMaxDepth = 512
 
 // defaultInvoiceXMLNS 提供只读默认命名空间绑定供无新增命名空间的节点写时复制共享
 var defaultInvoiceXMLNS = map[string]string{"xml": XMLNamespace}
@@ -188,32 +192,6 @@ func invoiceDecimal(s string) *big.Rat {
 	return r
 }
 
-// nodePath 按需惰性构造并缓存节点的展开命名空间路径
-// 返回: string 节点完整路径
-func (n *invoiceXMLNode) nodePath() string {
-	if n == nil {
-		return ""
-	}
-	if n.path != "" {
-		return n.path
-	}
-	var b strings.Builder
-	b.Grow(n.pathLen)
-	if n.parent != nil {
-		b.WriteString(n.parent.nodePath())
-	}
-	b.WriteString("/{")
-	b.WriteString(n.name.Space)
-	b.WriteByte('}')
-	b.WriteString(n.name.Local)
-	b.WriteByte('[')
-	var numBuf [20]byte
-	b.Write(strconv.AppendInt(numBuf[:0], int64(n.index), 10))
-	b.WriteByte(']')
-	n.path = b.String()
-	return n.path
-}
-
 // invoiceXMLAttr 按命名空间读取属性
 // 入参: n 节点, space 命名空间, name 属性名
 // 返回: string 属性值
@@ -252,17 +230,14 @@ func invoiceXMLTreeReadOnly(ctx context.Context, data []byte) (*invoiceXMLNode, 
 	return invoiceXMLTreeCore(ctx, data, false)
 }
 
-// invoiceXMLTreeCore 读取受限XML树，不解析外部实体
-// 入参: ctx 取消Context, data 文档字节, eagerPathAndParts 是否在建树期即时填充path与叶节点parts
+// invoiceXMLTreeCore 读取发票XML树，不解析外部实体并防止恶意深嵌套栈溢出
+// 入参: ctx 取消上下文, data 文档字节, eagerPathAndParts 是否在建树期即时填充path与叶节点parts
 // 返回: *invoiceXMLNode 根节点, error 解析错误
 func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool) (*invoiceXMLNode, error) {
-	if len(data) > 16<<20 {
-		return nil, fmt.Errorf("invoice XML exceeds size limit")
-	}
 	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	d := xml.NewDecoder(bytes.NewReader(data))
 	var root, current *invoiceXMLNode
-	nodes, depth, bindings, pathBytes := 0, 0, 0, 0
+	depth := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -297,17 +272,13 @@ func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool
 					}
 				}
 			}
-			nodes++
 			depth++
-			if nodes > 100000 || depth > 128 {
-				return nil, fmt.Errorf("invoice XML exceeds structural limit")
+			if depth > invoiceXMLMaxDepth {
+				return nil, fmt.Errorf("invoice XML exceeds nesting depth limit")
 			}
 			nsAdded := 0
 			for _, a := range v.Attr {
 				if a.Name.Space == "xmlns" || a.Name.Space == "" && a.Name.Local == "xmlns" {
-					if len(a.Value) > 4096 {
-						return nil, fmt.Errorf("invoice XML exceeds namespace URI limit")
-					}
 					nsAdded++
 				}
 			}
@@ -357,15 +328,11 @@ func invoiceXMLTreeCore(ctx context.Context, data []byte, eagerPathAndParts bool
 				current.children = append(current.children, n)
 				current.parts = append(current.parts, invoiceXMLPart{child: n})
 			}
-			bindings += len(ns)
-			if bindings > 1000000 {
-				return nil, fmt.Errorf("invoice XML exceeds namespace limit")
+			segmentLen := len(n.name.Space) + len(n.name.Local) + decimalDigitCount(index) + 5
+			if segmentLen < 0 || parentPathLen > math.MaxInt-segmentLen {
+				return nil, fmt.Errorf("invoice XML path length overflow")
 			}
-			pathLength := parentPathLen + len(n.name.Space) + len(n.name.Local) + decimalDigitCount(index) + 5
-			if pathLength > 16<<10 || pathLength > (64<<20)-pathBytes {
-				return nil, fmt.Errorf("invoice XML exceeds path limit")
-			}
-			pathBytes += pathLength
+			pathLength := parentPathLen + segmentLen
 			n.index = index
 			n.pathLen = pathLength
 			if eagerPathAndParts {
@@ -1668,4 +1635,30 @@ func invoiceEInvoiceTaxRateValid(value string) bool {
 		trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, "%"))
 	}
 	return invoiceDecimal(trimmed) != nil
+}
+
+// nodePath 按需惰性构造并缓存节点的展开命名空间路径
+// 返回: string 节点完整路径
+func (n *invoiceXMLNode) nodePath() string {
+	if n == nil {
+		return ""
+	}
+	if n.path != "" {
+		return n.path
+	}
+	var b strings.Builder
+	b.Grow(n.pathLen)
+	if n.parent != nil {
+		b.WriteString(n.parent.nodePath())
+	}
+	b.WriteString("/{")
+	b.WriteString(n.name.Space)
+	b.WriteByte('}')
+	b.WriteString(n.name.Local)
+	b.WriteByte('[')
+	var numBuf [20]byte
+	b.Write(strconv.AppendInt(numBuf[:0], int64(n.index), 10))
+	b.WriteByte(']')
+	n.path = b.String()
+	return n.path
 }

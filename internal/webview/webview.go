@@ -59,12 +59,12 @@ const (
 	applicationDownloadURL      = "https://ofdgo.aite.me/releases/"
 	fontCacheMaxEntries         = 16
 	fontCacheMaxBytes           = 64 << 20
-	docResourceMaxBytes         = 256 << 20
+	docResourceMaxBytes         = 0
+	docResourceEvictBytes       = 256 << 20
 	inlineSVGMaxBytes           = 128 << 10
 	inlinePayloadMaxBytes       = 64 << 10
-	svgStreamMaxBytes           = 256 << 20
-	payloadStreamMaxBytes       = 128 << 20
-	printStreamMaxBytes         = 256 << 20
+	svgStreamMaxBytes           = 0
+	svgStreamEvictBytes         = 256 << 20
 	svgStreamTTL                = 60 * time.Second
 	engineCacheMaxBytes         = 192 << 20
 	closingForceMinInterval     = 1500 * time.Millisecond
@@ -301,6 +301,7 @@ type docResourceBucket struct {
 type docResourceStore struct {
 	mu           sync.RWMutex
 	maxBytes     int64
+	evictBytes   int64
 	totalBytes   int64
 	engineTokens map[string]string
 	buckets      map[string]*docResourceBucket
@@ -343,6 +344,7 @@ type svgStreamStore struct {
 	payloadOrder    []string
 	docTokens       map[string]string
 	printMaxBytes   int64
+	evictBytes      int64
 	printBytes      int64
 	printItems      map[string]*svgStreamItem
 	printOrder      []string
@@ -619,36 +621,40 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	return nil
 }
 
-// newDocResourceStore 创建带总字节上限的文档只读资源内存池
-// 入参: maxBytes 内存池最大字节数
+// newDocResourceStore 创建带可选硬预算或软淘汰水位的文档只读资源内存池
+// 入参: maxBytes 内存池硬预算字节数，非正值表示不设单条或总量硬上限仅按软水位淘汰旧项
 // 返回: *docResourceStore 文档只读资源池
 func newDocResourceStore(maxBytes int64) *docResourceStore {
+	evictBytes := int64(0)
+	if maxBytes <= 0 {
+		maxBytes = 0
+		evictBytes = docResourceEvictBytes
+	}
 	return &docResourceStore{
 		maxBytes:     maxBytes,
+		evictBytes:   evictBytes,
 		engineTokens: make(map[string]string),
 		buckets:      make(map[string]*docResourceBucket),
 	}
 }
 
 // newSVGStreamStore 创建分离式大SVG与大JSON载荷内存流存储，阅读流一次性自动回收，打印流独立非自毁只读
-// 入参: maxBytes 单个流池最大保留字节数
+// 入参: maxBytes 单个流池硬预算字节数，非正值表示不设单条或总量硬上限仅按软水位淘汰旧项
 // 返回: *svgStreamStore 大SVG与大JSON载荷内存流存储
 func newSVGStreamStore(maxBytes int64) *svgStreamStore {
-	payloadMax := maxBytes
-	if payloadMax <= 0 || payloadMax > payloadStreamMaxBytes {
-		payloadMax = payloadStreamMaxBytes
-	}
-	printMax := maxBytes
-	if printMax <= 0 {
-		printMax = printStreamMaxBytes
+	evictBytes := int64(0)
+	if maxBytes <= 0 {
+		maxBytes = 0
+		evictBytes = svgStreamEvictBytes
 	}
 	return &svgStreamStore{
 		maxBytes:        maxBytes,
 		items:           make(map[string]*svgStreamItem),
-		payloadMaxBytes: payloadMax,
+		payloadMaxBytes: maxBytes,
 		payloadItems:    make(map[string]*svgStreamItem),
 		docTokens:       make(map[string]string),
-		printMaxBytes:   printMax,
+		printMaxBytes:   maxBytes,
+		evictBytes:      evictBytes,
 		printItems:      make(map[string]*svgStreamItem),
 		printTokens:     make(map[string]uint64),
 	}
@@ -2507,9 +2513,16 @@ func (s *docResourceStore) putLocked(bucket *docResourceBucket, token, name, mim
 	if len(protected) > 0 {
 		protectToken = token
 	}
-	for s.maxBytes > 0 && s.totalBytes+size > s.maxBytes {
+	evictLimit := s.maxBytes
+	if evictLimit <= 0 {
+		evictLimit = s.evictBytes
+	}
+	for evictLimit > 0 && s.totalBytes+size > evictLimit {
 		if !s.evictOneLocked(protectToken, protected) {
-			return ""
+			if s.maxBytes > 0 {
+				return ""
+			}
+			break
 		}
 	}
 	entry := &docResourceEntry{token: token, name: name, version: nextVersion, item: docResourceItem{mime: mimeType, data: data}}
@@ -2959,7 +2972,11 @@ func (s *svgStreamStore) putStream(engineID, docToken string, checkToken bool, d
 	}
 	now := time.Now()
 	s.pruneExpiredLocked(now)
-	for limit > 0 && len(*order) > 0 && *total+size > limit {
+	evictLimit := limit
+	if evictLimit <= 0 {
+		evictLimit = s.evictBytes
+	}
+	for evictLimit > 0 && len(*order) > 0 && *total+size > evictLimit {
 		if !s.evictOldestFromLocked(items, order, total) {
 			break
 		}
@@ -3020,7 +3037,11 @@ func (s *svgStreamStore) putPrintStream(engineID string, token uint64, side int,
 	if s.printItems == nil {
 		s.printItems = make(map[string]*svgStreamItem)
 	}
-	for s.printMaxBytes > 0 && len(s.printOrder) > 0 && s.printBytes+size > s.printMaxBytes {
+	evictLimit := s.printMaxBytes
+	if evictLimit <= 0 {
+		evictLimit = s.evictBytes
+	}
+	for evictLimit > 0 && len(s.printOrder) > 0 && s.printBytes+size > evictLimit {
 		if !s.evictOldestPrintLocked() {
 			break
 		}
@@ -3078,7 +3099,11 @@ func (s *svgStreamStore) restoreEvictedPrint(id string, ref printSideRef, data [
 		delete(s.printEvicted, id)
 		return true, true
 	}
-	for s.printMaxBytes > 0 && len(s.printOrder) > 0 && s.printBytes+size > s.printMaxBytes {
+	evictLimit := s.printMaxBytes
+	if evictLimit <= 0 {
+		evictLimit = s.evictBytes
+	}
+	for evictLimit > 0 && len(s.printOrder) > 0 && s.printBytes+size > evictLimit {
 		if !s.evictOldestPrintLocked() {
 			break
 		}
@@ -4855,7 +4880,15 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return h.setIntelligence(cfg)
 	case "intelligence.fetch":
-		return h.aiFetch(ctx, args)
+		res, err := h.aiFetch(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		delivered, wasStreamed := h.maybeStreamPayload("", "", res)
+		if wasStreamed {
+			return guigo.Result{Value: delivered, Discard: func() { h.discard(delivered) }}, nil
+		}
+		return delivered, nil
 	case "intelligence.stream":
 		return h.aiStream(args)
 	case "intelligence.cancel":

@@ -144,9 +144,16 @@ func WritePrintImages(ctx context.Context, writer io.Writer, format xpsgo.Format
 }
 
 // WritePrintXPS 从后端生成的源XPS随机读取流组装矢量打印纸面，保留文字、矢量、资源与透明组
-// 入参: ctx 取消Context, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, source 源XPS随机读取流, size 源字节长度, sheets 有序纸面
+// 入参: ctx 取消上下文, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, source 源XPS随机读取流, size 源字节长度, sheets 有序纸面
 // 返回: error 读取、拼版、写入或取消错误
 func WritePrintXPS(ctx context.Context, writer io.Writer, format xpsgo.Format, swOpts xpsgo.StreamWriteOptions, ticket *xpsgo.PrintSettings, source io.ReaderAt, size int64, sheets []PrintSheet) error {
+	return WritePrintXPSWithOptions(ctx, writer, format, swOpts, ticket, source, size, sheets, nil)
+}
+
+// WritePrintXPSWithOptions 从源XPS随机读取流组装矢量打印纸面并透传自定义阅读器限额选项
+// 入参: ctx 取消上下文, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, source 源XPS随机读取流, size 源字节长度, sheets 有序纸面, readerOpts 可选XPS阅读器配置
+// 返回: error 读取、拼版、写入或取消错误
+func WritePrintXPSWithOptions(ctx context.Context, writer io.Writer, format xpsgo.Format, swOpts xpsgo.StreamWriteOptions, ticket *xpsgo.PrintSettings, source io.ReaderAt, size int64, sheets []PrintSheet, readerOpts *xpsgo.ReaderOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -156,7 +163,7 @@ func WritePrintXPS(ctx context.Context, writer io.Writer, format xpsgo.Format, s
 	var reader *xpsgo.Reader
 	if size > 0 {
 		var err error
-		reader, err = xpsgo.NewReader(ctx, source, size, nil)
+		reader, err = xpsgo.NewReader(ctx, source, size, readerOpts)
 		if err != nil {
 			return err
 		}
@@ -361,6 +368,36 @@ func isOpaqueImage(img image.Image) bool {
 	return true
 }
 
+// cloneGeometry 深拷贝XPS路径几何模型，定义项清空ResourceKey，引用项保留静态资源键并清除内联字段
+// 入参: src 源几何, isDefinition 是否作为资源字典定义项
+// 返回: *xpsgo.Geometry 独立几何副本
+func cloneGeometry(src *xpsgo.Geometry, isDefinition bool) *xpsgo.Geometry {
+	if src == nil {
+		return nil
+	}
+	if !isDefinition && src.ResourceKey != "" {
+		return &xpsgo.Geometry{ResourceKey: src.ResourceKey}
+	}
+	dst := &xpsgo.Geometry{
+		FillRule:          src.FillRule,
+		TransformResource: src.TransformResource,
+	}
+	if src.TransformResource == "" && src.Transform != nil {
+		m := *src.Transform
+		dst.Transform = &m
+	}
+	if len(src.Figures) > 0 {
+		dst.Figures = make([]xpsgo.GeometryFigure, len(src.Figures))
+		for i, fig := range src.Figures {
+			dst.Figures[i] = fig
+			if len(fig.Segments) > 0 {
+				dst.Figures[i].Segments = slices.Clone(fig.Segments)
+			}
+		}
+	}
+	return dst
+}
+
 // copyFont 复制源字体部件至目标StreamWriter并保留原集合索引与字形编号
 // 入参: basePart 当前基准部件URI, fontURI 源字体URI
 // 返回: string 目标字体URI, error 读取或写入错误
@@ -476,36 +513,6 @@ func (c *printXPSCopier) cloneElementProps(basePart string, src xpsgo.ElementPro
 		dst.Language = &lang
 	}
 	return dst, nil
-}
-
-// cloneGeometry 深拷贝XPS路径几何模型，定义项清空ResourceKey，引用项保留静态资源键并清除内联字段
-// 入参: src 源几何, isDefinition 是否作为资源字典定义项
-// 返回: *xpsgo.Geometry 独立几何副本
-func cloneGeometry(src *xpsgo.Geometry, isDefinition bool) *xpsgo.Geometry {
-	if src == nil {
-		return nil
-	}
-	if !isDefinition && src.ResourceKey != "" {
-		return &xpsgo.Geometry{ResourceKey: src.ResourceKey}
-	}
-	dst := &xpsgo.Geometry{
-		FillRule:          src.FillRule,
-		TransformResource: src.TransformResource,
-	}
-	if src.TransformResource == "" && src.Transform != nil {
-		m := *src.Transform
-		dst.Transform = &m
-	}
-	if len(src.Figures) > 0 {
-		dst.Figures = make([]xpsgo.GeometryFigure, len(src.Figures))
-		for i, fig := range src.Figures {
-			dst.Figures[i] = fig
-			if len(fig.Segments) > 0 {
-				dst.Figures[i].Segments = slices.Clone(fig.Segments)
-			}
-		}
-	}
-	return dst
 }
 
 // cloneColor 深拷贝XPS颜色并重写可选ICC配置引用

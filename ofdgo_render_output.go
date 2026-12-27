@@ -42,8 +42,17 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// PNGNoCompression 表示RFC2083标准无损无压缩PNG等级，适用于本地高DPI实时光栅预览
-const PNGNoCompression = gfxgo.PNGNoCompression
+// PNG无损压缩等级常量，支持无压缩Stored块及Deflate 1至9等级，独立于底层编码库类型
+const (
+	// PNGNoCompression 表示RFC2083标准无损无压缩PNG等级，适用于本地高DPI实时光栅预览
+	PNGNoCompression = -2
+	// PNGDefaultCompression 表示默认无损PNG压缩等级
+	PNGDefaultCompression = 0
+	// PNGBestSpeed 表示最快无损PNG压缩等级
+	PNGBestSpeed = 1
+	// PNGBestCompression 表示最高压缩率无损PNG压缩等级
+	PNGBestCompression = 9
+)
 
 // xmpNamespace 表示XMP元数据命名空间
 const xmpNamespace = "http://ns.adobe.com/xap/1.0/"
@@ -598,6 +607,16 @@ func pngCompressionLevel(ctx context.Context) int {
 		}
 	}
 	return 5
+}
+
+// gfxPNGCompressionLevel 将公开PNG压缩等级常量映射到底层gfxgo编码等级
+// 入参: level 公开无损PNG压缩等级
+// 返回: int gfxgo压缩等级
+func gfxPNGCompressionLevel(level int) int {
+	if level == PNGNoCompression {
+		return gfxgo.PNGNoCompression
+	}
+	return level
 }
 
 // withRenderWorkerQuota 将内部光栅与图像编码核数配额绑定至上下文
@@ -1592,7 +1611,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 				GlyphCache: gfxgo.DefaultGlyphCache(),
 			}
 			pngOpts := gfxgo.PNGEncodeOptions{
-				CompressionLevel: pngCompressionLevel(ctx),
+				CompressionLevel: gfxPNGCompressionLevel(pngCompressionLevel(ctx)),
 				Workers:          pngWorkers,
 				TextChunks:       ofdPNGTextChunks,
 				Encoder:          r.pngEncoder,
@@ -1637,7 +1656,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 	}
 	pngWorkers := resolveEncodeWorkers(rt, renderPNGWorkers(ctx))
 	pngOpts := gfxgo.PNGEncodeOptions{
-		CompressionLevel: pngLevel,
+		CompressionLevel: gfxPNGCompressionLevel(pngLevel),
 		Workers:          pngWorkers,
 		TextChunks:       ofdPNGTextChunks,
 		Encoder:          r.pngEncoder,
@@ -2404,6 +2423,114 @@ func (r *Renderer) RenderPagesToOpenXPS(contents []*PageContent, writer io.Write
 // 返回: error 导出或取消错误
 func (r *Renderer) RenderPagesToOpenXPSContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
 	return r.renderPagesListXPSContext(ctx, "oxps", contents, writer)
+}
+
+// RenderPagesToHTML 按指定顺序将已解析页面列表导出为单文件HTML5文档
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 导出错误
+func (r *Renderer) RenderPagesToHTML(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToHTMLContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToHTMLContext 按取消上下文将已解析页面列表导出为单文件HTML5文档
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToHTMLContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	pages, err := r.collectRenderPagesFromContents(ctx, contents, writer)
+	if err != nil {
+		return err
+	}
+	return r.renderHTMLPagesContext(ctx, pages, writer)
+}
+
+// RenderPagesToDOCX 按指定顺序将已解析页面列表导出为自然流式可编辑DOCX文档
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 导出错误
+func (r *Renderer) RenderPagesToDOCX(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToDOCXContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToDOCXContext 按取消上下文将已解析页面列表导出为自然流式可编辑DOCX文档
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToDOCXContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	pages, err := r.collectRenderPagesFromContents(ctx, contents, writer)
+	if err != nil {
+		return err
+	}
+	return r.renderMultiPageDOCXPagesContext(ctx, pages, writer)
+}
+
+// RenderPagesToXLSX 按指定顺序将已解析页面列表导出为可编辑XLSX工作簿
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 导出错误
+func (r *Renderer) RenderPagesToXLSX(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToXLSXContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToXLSXContext 按取消上下文将已解析页面列表导出为可编辑XLSX工作簿
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToXLSXContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	pages, err := r.collectRenderPagesFromContents(ctx, contents, writer)
+	if err != nil {
+		return err
+	}
+	return r.renderMultiPageXLSXPagesContext(ctx, pages, writer)
+}
+
+// RenderPagesToPPTX 按指定顺序将已解析页面列表导出为可编辑PPTX演示文稿
+// 入参: contents 页面内容列表, writer 输出流
+// 返回: error 导出错误
+func (r *Renderer) RenderPagesToPPTX(contents []*PageContent, writer io.Writer) error {
+	return r.RenderPagesToPPTXContext(context.Background(), contents, writer)
+}
+
+// RenderPagesToPPTXContext 按取消上下文将已解析页面列表导出为可编辑PPTX演示文稿
+// 入参: ctx 取消上下文，nil使用后台上下文, contents 页面内容列表, writer 输出流
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderPagesToPPTXContext(ctx context.Context, contents []*PageContent, writer io.Writer) error {
+	pages, err := r.collectRenderPagesFromContents(ctx, contents, writer)
+	if err != nil {
+		return err
+	}
+	return r.renderMultiPagePPTXPagesContext(ctx, pages, writer)
+}
+
+// collectRenderPagesFromContents 校验已解析页面切片并按序构建RenderDocumentPage导出列表
+// 入参: ctx 取消上下文, contents 页面内容列表, writer 目标输出流
+// 返回: []RenderDocumentPage 页面描述列表, error 校验或读取错误
+func (r *Renderer) collectRenderPagesFromContents(ctx context.Context, contents []*PageContent, writer io.Writer) ([]RenderDocumentPage, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return nil, fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(contents) == 0 {
+		return nil, fmt.Errorf("no pages found")
+	}
+	pages := make([]RenderDocumentPage, len(contents))
+	for i, page := range contents {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if page == nil {
+			return nil, fmt.Errorf("page %d is nil", i+1)
+		}
+		box, err := r.PageBoxContext(ctx, page)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read page %d area: %w", i+1, err)
+		}
+		pages[i] = RenderDocumentPage{Content: page, Box: box}
+	}
+	return pages, nil
 }
 
 // collectExportPages 收集多页导出所需的页面引用与物理区域，大文档并行流式扫头并复用默认页框

@@ -131,6 +131,12 @@ func pdfMoviePlaybackSupported(movie pdfgo.Movie, parameters pdfgo.MovieActivati
 	return (parameters.Start == nil || parameters.Start.Value == 0) && parameters.Duration == nil && parameters.Rate == 1 && parameters.Volume == 1 && !parameters.ShowControls && !parameters.Synchronous && parameters.Mode == "Once" && movie.Rotate == 0
 }
 
+// newPDFSharedThreeDCache 创建会话级U3D模型解码缓存
+// 返回: *pdfSharedThreeDCache 并发安全缓存
+func newPDFSharedThreeDCache() *pdfSharedThreeDCache {
+	return &pdfSharedThreeDCache{entries: make(map[pdfThreeDKey]*pdfSharedThreeDEntry)}
+}
+
 // mediaInstance 为播放目标分配独立标识，同一目标的动作继续共用控制状态
 // 入参: id 已注册的媒体资源, target 目标注解, page 所属页面索引
 // 返回: string 独立资源标识, error 资源复制或取消错误
@@ -1151,12 +1157,6 @@ func (p *pdfImporter) collectRenditions() error {
 		}
 	}
 	return p.ctx.Err()
-}
-
-// newPDFSharedThreeDCache 创建会话级U3D模型解码缓存
-// 返回: *pdfSharedThreeDCache 并发安全缓存
-func newPDFSharedThreeDCache() *pdfSharedThreeDCache {
-	return &pdfSharedThreeDCache{entries: make(map[pdfThreeDKey]*pdfSharedThreeDEntry)}
 }
 
 // has 检查指定模型键是否已存在解码缓存条目

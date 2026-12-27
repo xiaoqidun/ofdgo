@@ -134,6 +134,65 @@ type fontUsageObject struct {
 	Border      *ImageBorder `xml:"Border"`
 }
 
+// isKnownBinaryPackageExt 判断包内路径扩展名是否属于确定非XML资源文件的二进制类型
+// 入参: name 规范化包内路径
+// 返回: bool 是否属于已知二进制资源扩展名
+func isKnownBinaryPackageExt(name string) bool {
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot < strings.LastIndexByte(name, '/') {
+		return false
+	}
+	switch strings.ToLower(name[dot+1:]) {
+	case "ttf", "otf", "ttc", "woff", "woff2", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "jb2", "jbig2", "jp2", "j2k", "jxr", "jxl", "icc", "icm", "dat", "esl", "bin", "mp3", "mp4", "wav", "pdf":
+		return true
+	default:
+		return false
+	}
+}
+
+// isXMLByteSpace 判断单字节是否为XML空白字符
+// 入参: c 待判定字节
+// 返回: bool 是否为空白字节
+func isXMLByteSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// splitXMLByteName 拆分XML限定名为前缀与本地名，含多冒号或空段时返回false
+// 入参: name 原始限定名字节切片
+// 返回: []byte 前缀, []byte 本地名, bool 是否合法
+func splitXMLByteName(name []byte) ([]byte, []byte, bool) {
+	if len(name) == 0 {
+		return nil, nil, false
+	}
+	colon := bytes.IndexByte(name, ':')
+	if colon < 0 {
+		return nil, name, true
+	}
+	if colon == 0 || colon == len(name)-1 || bytes.IndexByte(name[colon+1:], ':') >= 0 {
+		return nil, nil, false
+	}
+	return name[:colon], name[colon+1:], true
+}
+
+// hasXMLSpecialAttrByte 判断属性值是否包含需XML实体反转义或空白规范化的特殊字符
+// 入参: val 属性值字节切片
+// 返回: bool 是否包含特殊字节
+func hasXMLSpecialAttrByte(val []byte) bool {
+	for _, c := range val {
+		if c == '&' || c == '<' || c == '\r' || c == '\n' || c == '\t' {
+			return true
+		}
+	}
+	return false
+}
+
+// isSimpleXMLBoolBytes 快速校验常见无空白布尔属性字面量
+// 入参: val 属性值字节切片
+// 返回: bool 是否为常规布尔字面量
+func isSimpleXMLBoolBytes(val []byte) bool {
+	return bytes.Equal(val, []byte("true")) || bytes.Equal(val, []byte("false")) || bytes.Equal(val, []byte("1")) || bytes.Equal(val, []byte("0"))
+}
+
 // Refresh 为同一文档的局部编辑建立增量扫描，接续未完成扫描并重算已扫描的变化页
 // 调用方须保证页序、模板和共享资源语义不变，并提供全部变化页码
 // 入参: renderer 新快照的渲染器, pages 变化页码
@@ -1386,22 +1445,6 @@ func (r *Reader) hasCandidatePageResFiles(doc *Document) bool {
 	return false
 }
 
-// isKnownBinaryPackageExt 判断包内路径扩展名是否属于确定非XML资源文件的二进制类型
-// 入参: name 规范化包内路径
-// 返回: bool 是否属于已知二进制资源扩展名
-func isKnownBinaryPackageExt(name string) bool {
-	dot := strings.LastIndexByte(name, '.')
-	if dot < 0 || dot < strings.LastIndexByte(name, '/') {
-		return false
-	}
-	switch strings.ToLower(name[dot+1:]) {
-	case "ttf", "otf", "ttc", "woff", "woff2", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "jb2", "jbig2", "jp2", "j2k", "jxr", "jxl", "icc", "icm", "dat", "esl", "bin", "mp3", "mp4", "wav", "pdf":
-		return true
-	default:
-		return false
-	}
-}
-
 // fontInfoDocument 获取字体诊断文档结构
 // 返回: *Document 文档结构, error 错误信息
 func (r *Renderer) fontInfoDocument() (*Document, error) {
@@ -2081,49 +2124,6 @@ func (r *Renderer) scanSimplePageTextFonts(ctx context.Context, data []byte) (ma
 		return nil, false
 	}
 	return usage, true
-}
-
-// isXMLByteSpace 判断单字节是否为XML空白字符
-// 入参: c 待判定字节
-// 返回: bool 是否为空白字节
-func isXMLByteSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
-}
-
-// splitXMLByteName 拆分XML限定名为前缀与本地名，含多冒号或空段时返回false
-// 入参: name 原始限定名字节切片
-// 返回: []byte 前缀, []byte 本地名, bool 是否合法
-func splitXMLByteName(name []byte) ([]byte, []byte, bool) {
-	if len(name) == 0 {
-		return nil, nil, false
-	}
-	colon := bytes.IndexByte(name, ':')
-	if colon < 0 {
-		return nil, name, true
-	}
-	if colon == 0 || colon == len(name)-1 || bytes.IndexByte(name[colon+1:], ':') >= 0 {
-		return nil, nil, false
-	}
-	return name[:colon], name[colon+1:], true
-}
-
-// hasXMLSpecialAttrByte 判断属性值是否包含需XML实体反转义或空白规范化的特殊字符
-// 入参: val 属性值字节切片
-// 返回: bool 是否包含特殊字节
-func hasXMLSpecialAttrByte(val []byte) bool {
-	for _, c := range val {
-		if c == '&' || c == '<' || c == '\r' || c == '\n' || c == '\t' {
-			return true
-		}
-	}
-	return false
-}
-
-// isSimpleXMLBoolBytes 快速校验常见无空白布尔属性字面量
-// 入参: val 属性值字节切片
-// 返回: bool 是否为常规布尔字面量
-func isSimpleXMLBoolBytes(val []byte) bool {
-	return bytes.Equal(val, []byte("true")) || bytes.Equal(val, []byte("false")) || bytes.Equal(val, []byte("1")) || bytes.Equal(val, []byte("0"))
 }
 
 // countPageFonts 统计页面及其实际绑定模板的字体使用次数

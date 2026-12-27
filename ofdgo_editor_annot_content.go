@@ -2065,6 +2065,12 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		delete(deleted, name)
 	}
 	reader := &Reader{zip: base.reader.zip, fastZip: base.reader.fastZip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, deleted: deleted, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
+	committed := false
+	defer func() {
+		if !committed {
+			reader.releaseZipScratch()
+		}
+	}()
 	if err := reader.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -2119,6 +2125,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	}
 	e.resources = resources
 	e.source = &after
+	committed = true
 	e.resetFontCache()
 	e.ownedReader = reader
 	e.ownedOwner = e

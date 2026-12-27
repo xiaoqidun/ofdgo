@@ -81,6 +81,11 @@ type CompatibilityOptions struct {
 	StampOpacity               int  `json:"stampOpacity,omitempty"`
 }
 
+// multiCloser 顺序关闭多个关联资源并聚合全部关闭错误
+type multiCloser struct {
+	closers []io.Closer
+}
+
 // OpenFile 打开文件输入，不复制文件内容，Close释放文件句柄
 // 入参: ctx 取消上下文, path 文件路径, options 输入选项
 // 返回: *Input 输入源, error 打开或大小错误
@@ -295,6 +300,66 @@ func NewReaderContext(ctx context.Context, input *Input, options ...ReaderOption
 	return reader, nil
 }
 
+// OpenFileReader 直接从本地文件路径打开OFD阅读器，调用Close时自动关闭底层文件句柄
+// 入参: path 文件路径, options 阅读选项
+// 返回: *Reader 阅读器实例, error 打开或解析错误
+func OpenFileReader(path string, options ...ReaderOption) (*Reader, error) {
+	return OpenFileReaderContext(context.Background(), path, options...)
+}
+
+// OpenFileReaderContext 按取消上下文直接从本地文件路径打开OFD阅读器，调用Close时自动关闭底层文件句柄
+// 入参: ctx 取消上下文，nil使用后台上下文, path 文件路径, options 阅读选项
+// 返回: *Reader 阅读器实例, error 打开、解析或取消错误
+func OpenFileReaderContext(ctx context.Context, path string, options ...ReaderOption) (*Reader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	input, err := OpenFile(ctx, path, InputOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var merged []ReaderOption
+	merged = append(merged, options...)
+	var probe readerOptions
+	for _, option := range options {
+		if option != nil {
+			option(&probe)
+		}
+	}
+	for i := range probe.credentials {
+		clear(probe.credentials[i].Password)
+	}
+	if probe.closer != nil {
+		merged = append(merged, WithCloser(multiCloser{closers: []io.Closer{probe.closer, input}}))
+	} else {
+		merged = append(merged, WithCloser(input))
+	}
+	reader, err := NewReaderContext(ctx, input, merged...)
+	if err != nil {
+		_ = input.Close()
+		return nil, err
+	}
+	return reader, nil
+}
+
+// OpenBytes 直接从内存字节切片打开OFD阅读器，数据在阅读器使用期间不得被调用方原地修改
+// 入参: data OFD字节数据, options 阅读选项
+// 返回: *Reader 阅读器实例, error 解析错误
+func OpenBytes(data []byte, options ...ReaderOption) (*Reader, error) {
+	return OpenBytesContext(context.Background(), data, options...)
+}
+
+// OpenBytesContext 按取消上下文直接从内存字节切片打开OFD阅读器，数据在阅读器使用期间不得被调用方原地修改
+// 入参: ctx 取消上下文，nil使用后台上下文, data OFD字节数据, options 阅读选项
+// 返回: *Reader 阅读器实例, error 解析或取消错误
+func OpenBytesContext(ctx context.Context, data []byte, options ...ReaderOption) (*Reader, error) {
+	input, err := NewInput(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	return NewReaderContext(ctx, input, options...)
+}
+
 // NewRenderer 创建渲染器
 // 入参: reader 阅读器，nil时创建空阅读器, opts 渲染选项
 // 返回: *Renderer 渲染器实例
@@ -374,6 +439,16 @@ func WithHTML(options HTMLOptions) RendererOption {
 	cloned := cloneHTMLOptions(options)
 	return func(r *Renderer) {
 		r.htmlOptions = cloneHTMLOptions(cloned)
+	}
+}
+
+// WithOutputPassword 设置PDF/DOCX/XLSX/PPTX加密导出格式的输出口令，传空切片清除口令
+// 入参: password 导出加密口令字节切片
+// 返回: RendererOption 渲染选项
+func WithOutputPassword(password []byte) RendererOption {
+	cloned := slices.Clone(password)
+	return func(r *Renderer) {
+		r.SetOutputPassword(cloned)
 	}
 }
 
@@ -795,4 +870,16 @@ func (e *Editor) SetCompatibility(options CompatibilityOptions) {
 	if e.ownedReader != nil {
 		e.ownedReader.SetCompatibility(options)
 	}
+}
+
+// Close 依次关闭聚合的底层关闭器并汇总全部错误
+// 返回: error 关闭错误
+func (c multiCloser) Close() error {
+	var err error
+	for _, item := range c.closers {
+		if item != nil {
+			err = errors.Join(err, item.Close())
+		}
+	}
+	return err
 }

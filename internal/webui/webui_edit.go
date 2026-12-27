@@ -53,10 +53,8 @@ const (
 	defaultTableBorderRGB = "139 154 162"
 	// defaultTableBorderHex 表格默认边框十六进制色值
 	defaultTableBorderHex = "#8b9aa2"
-	// webuiMaxInspectImageBytes 阅读态按图提取时的单图最大允许字节数
-	webuiMaxInspectImageBytes = 64 << 20
-	// inspectImagePixelBudget 预览图像解码允许的最大像素内存预算（字节）
-	inspectImagePixelBudget = 64 << 20
+	// maxInspectImageAddressableBytes 预览图像解码允许的最大可寻址字节数，防止整数乘法溢出
+	maxInspectImageAddressableBytes = int64(int(^uint(0) >> 1))
 	// webuiCreator 标识本程序导出的图像文件
 	webuiCreator = "xiaoqidun/ofdgo"
 	// webuiXMPNamespace 表示XMP元数据命名空间
@@ -868,6 +866,35 @@ func applyEditorBarcode(item map[string]any, info ofdgo.BarcodeInfo, hasTransfor
 	}
 }
 
+// readAllInspectImageContext 按上下文取消状态流式读取完整图像字节，防止可寻址空间溢出
+// 入参: ctx 取消上下文, r 图像输入流
+// 返回: []byte 完整图像字节, error 读取、溢出或取消错误
+func readAllInspectImageContext(ctx context.Context, r io.Reader) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out bytes.Buffer
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := r.Read(buf)
+		if n > 0 {
+			if int64(n) > maxInspectImageAddressableBytes-int64(out.Len()) {
+				return nil, fmt.Errorf("image exceeds address space")
+			}
+			out.Write(buf[:n])
+		}
+		if err == io.EOF {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
 // inspectTIFFLayoutWithinBudget 检查TIFF布局解码像素体积是否在安全内存预算内
 // 入参: layout TIFF布局信息, limit 允许的最大字节数
 // 返回: bool 是否满足内存预算
@@ -1101,16 +1128,16 @@ func encodeInspectImageWithBudget(ctx context.Context, rawData []byte, maxDim in
 	if config.Width <= 0 || config.Height <= 0 {
 		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("invalid image dimensions")
 	}
-	if int64(config.Width) > inspectImagePixelBudget/4/int64(config.Height) {
-		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("image dimensions exceed preview memory limit")
+	if int64(config.Width) > maxInspectImageAddressableBytes/4/int64(config.Height) {
+		return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("image dimensions exceed address space")
 	}
 	if detectedFormat == "tiff" {
 		layout, layoutErr := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(rawData))
 		if layoutErr != nil {
 			return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, layoutErr
 		}
-		if !inspectTIFFLayoutWithinBudget(layout, inspectImagePixelBudget) {
-			return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("TIFF image exceeds preview memory limit")
+		if !inspectTIFFLayoutWithinBudget(layout, maxInspectImageAddressableBytes) {
+			return ofdgo.ImagePreviewInfo{}, imageBudgetResult{}, fmt.Errorf("TIFF image exceeds address space")
 		}
 	}
 	metadata, err := baseimage.PageMetadataContext(ctx, rawData, detectedFormat, 96)
@@ -9127,13 +9154,10 @@ func (e *businessEngine) inspectImage(args []platformValue) (any, error) {
 			if format == "" {
 				format = strings.TrimPrefix(strings.ToLower(path.Ext(meta.Location)), ".")
 			}
-			rawData, err = io.ReadAll(io.LimitReader(stream, webuiMaxInspectImageBytes+1))
+			rawData, err = readAllInspectImageContext(ctx, stream)
 			_ = stream.Close()
 			if err != nil {
 				return nil, err
-			}
-			if len(rawData) > webuiMaxInspectImageBytes {
-				return nil, fmt.Errorf("image exceeds maximum preview size")
 			}
 		}
 	}
@@ -10573,6 +10597,9 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 			if syncErr == nil {
 				sess.sourceInput = nil
 				sess.sourceFormat = ""
+				if sess.xlsxPagedPrint != nil {
+					_ = sess.xlsxPagedPrint.reset()
+				}
 				sess.baseRevision = sess.revision
 				sess.revision = editor.Revision()
 				sess.summaryChanges = &changes

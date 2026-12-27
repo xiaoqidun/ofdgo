@@ -221,6 +221,39 @@ func SerializeOTFCached(tables map[string][]byte) ([]byte, error) {
 	return globalOTFCache.put(key, data), nil
 }
 
+// digestFontTables 按排序后的表标签、长度与表字节计算确定性SHA-256摘要
+// 入参: tables 字体表映射
+// 返回: [32]byte 表集合摘要
+func digestFontTables(tables map[string][]byte) [32]byte {
+	var tagBuf [32]string
+	var tags []string
+	if len(tables) <= len(tagBuf) {
+		tags = tagBuf[:0]
+	} else {
+		tags = make([]string, 0, len(tables))
+	}
+	for tag := range tables {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(tags)))
+	_, _ = h.Write(lenBuf[:])
+	for _, tag := range tags {
+		data := tables[tag]
+		_, _ = h.Write([]byte(tag))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data)))
+		_, _ = h.Write(lenBuf[:])
+		if len(data) > 0 {
+			_, _ = h.Write(data)
+		}
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 // SerializedOTF 返回只读序列化OTF字节快照并在字体实例与进程缓存中复用，调用方不得修改返回切片
 // 返回: []byte 只读OTF字节快照, error 序列化错误
 func (f *SFNT) SerializedOTF() ([]byte, error) {
@@ -322,37 +355,4 @@ func (c *otfLRUCache) put(key sfntCacheKey, data []byte) []byte {
 	c.entries[key] = elem
 	c.bytes += cost
 	return data
-}
-
-// digestFontTables 按排序后的表标签、长度与表字节计算确定性SHA-256摘要
-// 入参: tables 字体表映射
-// 返回: [32]byte 表集合摘要
-func digestFontTables(tables map[string][]byte) [32]byte {
-	var tagBuf [32]string
-	var tags []string
-	if len(tables) <= len(tagBuf) {
-		tags = tagBuf[:0]
-	} else {
-		tags = make([]string, 0, len(tables))
-	}
-	for tag := range tables {
-		tags = append(tags, tag)
-	}
-	sort.Strings(tags)
-	h := sha256.New()
-	var lenBuf [8]byte
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(tags)))
-	_, _ = h.Write(lenBuf[:])
-	for _, tag := range tags {
-		data := tables[tag]
-		_, _ = h.Write([]byte(tag))
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data)))
-		_, _ = h.Write(lenBuf[:])
-		if len(data) > 0 {
-			_, _ = h.Write(data)
-		}
-	}
-	var sum [32]byte
-	h.Sum(sum[:0])
-	return sum
 }

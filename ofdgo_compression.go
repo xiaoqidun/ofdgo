@@ -112,11 +112,16 @@ type CompressionOptions struct {
 	MaxDPI  int              `json:"maxDPI,omitempty"`
 }
 
-// WriteOptions 配置文档输出副本的版式格式、压缩策略与HTML导出选项，Format为空默认OFD，不修改编辑资源和撤销记录
+// WriteOptions 配置文档输出副本的版式格式、压缩策略、Office/HTML导出选项、输出加密口令与脱密许可，Format为空默认OFD，不修改编辑资源和撤销记录
+// OutputPassword非空时对支持加密的输出格式(OFD/PDF/DOCX/XLSX/PPTX)启用口令加密，留空时沿用编辑器原有加密策略
+// 源文档受加密保护且目标非OFD无法保留加密时默认返回ErrEncryptionPolicyRequired，设置AllowDecrypted为true可显式允许脱密输出
 type WriteOptions struct {
-	Format      string
-	Compression CompressionOptions
-	HTML        HTMLOptions
+	Format         string
+	Compression    CompressionOptions
+	OOXExport      OOXExportOptions
+	HTML           HTMLOptions
+	OutputPassword []byte
+	AllowDecrypted bool
 }
 
 // packageScanSnapshot 维护单次输出会话级不可变扫描快照，将多遍全包XML重解收敛为单遍
@@ -148,6 +153,8 @@ type outputOptimization struct {
 	resources        *editorResourceSelection
 	references       *renderCache[editorScanKey, editorScanValue]
 	scan             *packageScanSnapshot
+	outputPassword   []byte
+	allowDecrypted   bool
 	storeOnly        bool
 	noPlaintextSpill bool
 }
@@ -759,7 +766,7 @@ func isCompressedTIFFFile(file *zip.File) bool {
 		return false
 	}
 	defer rc.Close()
-	buf := make([]byte, min(int(file.UncompressedSize64), 64<<10))
+	buf := make([]byte, int(min(file.UncompressedSize64, uint64(64<<10))))
 	n, _ := io.ReadFull(rc, buf)
 	if n < 8 {
 		return false
@@ -1258,8 +1265,12 @@ func (o *outputOptimization) compressor(writer io.Writer) *gfxgo.FlateWriter {
 	return o.deflater
 }
 
-// release 释放输出目标并归还压缩器，由对象池按需复用或回收
+// release 释放输出目标、归还压缩器并清零临时输出口令，由对象池按需复用或回收
 func (o *outputOptimization) release() {
+	if len(o.outputPassword) > 0 {
+		clear(o.outputPassword)
+		o.outputPassword = nil
+	}
 	if o.deflater == nil {
 		return
 	}
@@ -1271,6 +1282,9 @@ func (o *outputOptimization) release() {
 // 入参: ctx 取消上下文, writer 输出流, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, options WriteOptions) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := e.EnsureComplete(ctx); err != nil {
 		return 0, err
 	}
@@ -1278,8 +1292,11 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 	if err != nil {
 		return 0, err
 	}
+	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
+		return 0, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
+	}
 	if format != FormatOFD {
-		return e.writeDocumentFormat(ctx, writer, format, nil, options.Compression, options.HTML)
+		return e.writeDocumentFormat(ctx, writer, format, nil, options)
 	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
@@ -1299,9 +1316,15 @@ func (e *Editor) WriteToWithOptions(ctx context.Context, writer io.Writer, optio
 // 入参: ctx 取消上下文, writer 输出流, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []int, options WriteOptions) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	format, err := normalizeDocumentFormat(options.Format)
 	if err != nil {
 		return 0, err
+	}
+	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
+		return 0, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
 	}
 	if err := e.validatePageIndexes(indexes); err != nil && len(indexes) > 0 {
 		return 0, err
@@ -1321,7 +1344,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 		if err := e.validatePageIndexes(indexes); err != nil {
 			return 0, err
 		}
-		return e.writeDocumentFormat(ctx, writer, format, indexes, options.Compression, options.HTML)
+		return e.writeDocumentFormat(ctx, writer, format, indexes, options)
 	}
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
@@ -1335,7 +1358,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 	}
 	snapshot := *e
 	snapshot.OnWriteProgress = editorProgress(e.OnWriteProgress).withContext(ctx)
-	snapshot.output = &outputOptimization{ctx: ctx, options: options.Compression}
+	snapshot.output = &outputOptimization{ctx: ctx, options: options.Compression, outputPassword: slices.Clone(options.OutputPassword), allowDecrypted: options.AllowDecrypted}
 	defer snapshot.output.release()
 	var count int64
 	return snapshot.writePagesTo(convertWriter{ctx: ctx, writer: writer, count: &count}, indexes)
@@ -1345,11 +1368,23 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 // 入参: ctx 取消上下文, target 保存目标, indexes 零基页码, options 输出配置
 // 返回: int64 已写入字节数, error 错误信息
 func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes []int, options WriteOptions) (n int64, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if target == nil {
 		return 0, ErrSaveTarget
 	}
-	if _, err := normalizeDocumentFormat(options.Format); err != nil {
+	format, err := normalizeDocumentFormat(options.Format)
+	if err != nil {
 		return 0, err
+	}
+	if len(options.OutputPassword) > 0 && !formatSupportsPasswordEncryption(format) {
+		return 0, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
+	}
+	if format != FormatOFD {
+		if _, err := e.resolveDocumentFormatPassword(format, options); err != nil {
+			return 0, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -1358,9 +1393,13 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 	if err != nil {
 		return 0, err
 	}
+	committed := false
 	defer func() {
-		if err != nil {
-			err = errors.Join(err, tx.Abort())
+		if !committed {
+			abortErr := tx.Abort()
+			if err != nil {
+				err = errors.Join(err, abortErr)
+			}
 		}
 	}()
 	n, err = e.WritePagesTo(ctx, tx, indexes, options)
@@ -1370,13 +1409,40 @@ func (e *Editor) WritePagesToOutput(ctx context.Context, target Output, indexes 
 	if err = ctx.Err(); err != nil {
 		return n, err
 	}
-	return n, tx.Commit()
+	err = tx.Commit()
+	committed = true
+	return n, err
+}
+
+// resolveDocumentFormatPassword 按源加密状态与目标格式解析非OFD导出的有效加密口令并拦截静默明文泄露
+// 入参: format 规范化非OFD目标格式, options 输出配置
+// 返回: []byte 生效输出口令，无需加密时返回nil, error 加密策略拒绝错误
+func (e *Editor) resolveDocumentFormatPassword(format string, options WriteOptions) ([]byte, error) {
+	if len(options.OutputPassword) > 0 {
+		if !formatSupportsPasswordEncryption(format) {
+			return nil, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
+		}
+		return options.OutputPassword, nil
+	}
+	if e.encryption == nil || options.AllowDecrypted {
+		return nil, nil
+	}
+	if !formatSupportsPasswordEncryption(format) {
+		return nil, fmt.Errorf("cannot preserve encryption when exporting to %s: %w", format, ErrEncryptionPolicyRequired)
+	}
+	if e.encryption.options != nil && len(e.encryption.options.Password) > 0 {
+		return e.encryption.options.Password, nil
+	}
+	if e.encryption.lease != nil && len(e.encryption.lease.password) > 0 {
+		return e.encryption.lease.password, nil
+	}
+	return nil, fmt.Errorf("cannot preserve non-password encryption when exporting to %s: %w", format, ErrEncryptionPolicyRequired)
 }
 
 // writeDocumentFormat 从内存快照直接渲染并写出PDF、XPS、OpenXPS、Office(DOCX/XLSX/PPTX)或HTML文档
-// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, compression 压缩策略, htmlOptions 可选HTML导出选项
+// 入参: ctx 取消上下文, writer 输出流, format 目标文档格式, indexes 可选零基页码列表，nil表示全部页面, options 输出配置
 // 返回: int64 已写入字节数, error 渲染或写入错误
-func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, compression CompressionOptions, htmlOptions HTMLOptions) (int64, error) {
+func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, format string, indexes []int, options WriteOptions) (int64, error) {
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
@@ -1384,7 +1450,11 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := compression.Validate(); err != nil {
+	if err := options.Compression.Validate(); err != nil {
+		return 0, err
+	}
+	outPwd, err := e.resolveDocumentFormatPassword(format, options)
+	if err != nil {
 		return 0, err
 	}
 	progress := editorProgress(e.OnWriteProgress).withContext(ctx)
@@ -1398,9 +1468,13 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 	bw := acquireConvertBufioWriter(counting)
 	defer releaseConvertBufioWriter(bw)
 	renderer := e.newRenderer(reader)
-	renderer.SetCompression(compression)
-	if htmlOptionsActive(htmlOptions) {
-		renderer.SetHTML(htmlOptions)
+	defer renderer.Close()
+	renderer.SetCompression(options.Compression)
+	if ooxExportOptionsActive(options.OOXExport) {
+		renderer.SetOOXExport(options.OOXExport)
+	}
+	if htmlOptionsActive(options.HTML) {
+		renderer.SetHTML(options.HTML)
 	}
 	renderer.OnExportProgress = func(completed, total int) error {
 		return progress("export", completed, total)
@@ -1409,16 +1483,9 @@ func (e *Editor) writeDocumentFormat(ctx context.Context, writer io.Writer, form
 	if err != nil {
 		return 0, err
 	}
-	if format == FormatPDF || format == FormatDOCX || format == FormatXLSX || format == FormatPPTX {
-		if e.encryption != nil {
-			if e.encryption.options != nil && len(e.encryption.options.Password) > 0 {
-				renderer.SetOutputPassword(e.encryption.options.Password)
-				defer renderer.SetOutputPassword(nil)
-			} else if e.encryption.lease != nil && len(e.encryption.lease.password) > 0 {
-				renderer.SetOutputPassword(e.encryption.lease.password)
-				defer renderer.SetOutputPassword(nil)
-			}
-		}
+	if len(outPwd) > 0 {
+		renderer.SetOutputPassword(outPwd)
+		defer renderer.SetOutputPassword(nil)
 	}
 	switch format {
 	case FormatPDF:
@@ -1457,8 +1524,24 @@ func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Edi
 	}
 	snapshot := *e
 	snapshot.OnWriteProgress = editorProgress(e.OnWriteProgress).withContext(ctx)
-	snapshot.output = &outputOptimization{ctx: ctx, options: options.Compression, scan: &packageScanSnapshot{}}
+	outPassword := slices.Clone(options.OutputPassword)
+	snapshot.output = &outputOptimization{ctx: ctx, options: options.Compression, scan: &packageScanSnapshot{}, outputPassword: outPassword, allowDecrypted: options.AllowDecrypted}
+	delivered := false
+	defer func() {
+		if !delivered {
+			snapshot.output.release()
+		}
+	}()
+	if len(outPassword) > 0 {
+		snapshot.encryption = &encryptionState{
+			info:    EncryptionInfo{Encrypted: true},
+			options: &EncryptionOptions{Password: outPassword, Runtime: e.runtime},
+		}
+	} else if options.AllowDecrypted {
+		snapshot.encryption = nil
+	}
 	if options.Compression.Mode == CompressionUnchanged {
+		delivered = true
 		return &snapshot, nil
 	}
 	if e.source != nil {
@@ -1471,6 +1554,7 @@ func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Edi
 		snapshot.output.protectedDocs = protectedDocs
 		snapshot.output.protectedFiles = protectedFiles
 		if protected {
+			delivered = true
 			return &snapshot, nil
 		}
 	}
@@ -1514,6 +1598,7 @@ func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Edi
 			return nil, err
 		}
 	}
+	delivered = true
 	return &snapshot, nil
 }
 

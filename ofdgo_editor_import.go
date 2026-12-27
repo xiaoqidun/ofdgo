@@ -445,6 +445,7 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 			rendererOpts = append(rendererOpts, WithRenderBackends(*options.Backends))
 		}
 		checkRenderer := NewRenderer(&Reader{runtime: effectiveRuntime}, rendererOpts...)
+		defer checkRenderer.Close()
 		if err := checkRenderer.compatibility.Validate(); err != nil {
 			return nil, err
 		}

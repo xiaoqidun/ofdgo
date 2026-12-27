@@ -1233,10 +1233,64 @@ func (obj TextObject) TextLayout() (string, TextLayout) {
 	return obj.Text(), TextLayout{}
 }
 
+// SearchText 在当前编辑态文档（包含未保存修改与自定义字体配置）中按页序流式检索文字
+// 入参: ctx 取消上下文，nil使用后台上下文, query 检索关键词, visit 命中回调，返回错误立即停止, indices 可选零基页码列表，省略则检索全部页面
+// 返回: error 检索、回调或取消错误
+func (e *Editor) SearchText(ctx context.Context, query string, visit func(int, TextMatch) error, indices ...int) error {
+	return e.SearchTextWithOptions(ctx, query, SearchOptions{}, visit, indices...)
+}
+
+// SearchTextWithOptions 在当前编辑态文档中按检索选项流式检索文字，自动包含尚未保存的编辑改动
+// 入参: ctx 取消上下文，nil使用后台上下文, query 检索关键词或正则, options 检索选项, visit 命中回调，返回错误立即停止, indices 可选零基页码列表，省略则检索全部页面
+// 返回: error 检索、正则、回调或取消错误
+func (e *Editor) SearchTextWithOptions(ctx context.Context, query string, options SearchOptions, visit func(int, TextMatch) error, indices ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e == nil {
+		return fmt.Errorf("editor is nil")
+	}
+	if len(indices) == 0 {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	} else {
+		if err := e.ensurePendingPagesContext(ctx, indices); err != nil {
+			return err
+		}
+	}
+	reader, err := e.readerContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	renderer := e.newRenderer(reader)
+	return renderer.SearchTextWithOptions(ctx, query, options, visit, indices...)
+}
+
 // ReplaceTextMatch 替换页面上单处搜索命中，支持单对象、跨对象及富文本对象，单次撤销恢复
 // 入参: page 页面索引, match 搜索命中项, query 原始搜索条件（正则捕获展开用）, replacement 替换内容, options 替换选项
 // 返回: error 校验、缺字或编辑错误
 func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement string, options TextReplaceOptions) error {
+	return e.ReplaceTextMatchContext(context.Background(), page, match, query, replacement, options)
+}
+
+// ReplaceTextMatchContext 按取消上下文替换页面上单处搜索命中，支持单对象、跨对象及富文本对象，单次撤销恢复
+// 入参: ctx 取消上下文，nil使用后台上下文, page 页面索引, match 搜索命中项, query 原始搜索条件（正则捕获展开用）, replacement 替换内容, options 替换选项
+// 返回: error 校验、缺字、编辑或取消错误
+func (e *Editor) ReplaceTextMatchContext(ctx context.Context, page int, match TextMatch, query, replacement string, options TextReplaceOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := e.ensurePendingPageContext(ctx, page); err != nil {
+		return err
+	}
 	if !utf8.ValidString(replacement) || strings.ContainsAny(replacement, "\r\t") {
 		return fmt.Errorf("invalid replacement text")
 	}
@@ -1250,6 +1304,9 @@ func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement 
 	}
 	actual := expandReplaceText(compiled, match.Before, match.Text, match.After, replacement)
 	return e.Transaction(func(e *Editor) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		defer e.bindPageIndex(page)()
 		fontID := options.Font
 		if len(options.FontData) > 0 {
@@ -1267,6 +1324,19 @@ func (e *Editor) ReplaceTextMatch(page int, match TextMatch, query, replacement 
 // 入参: pages 零基页码列表（为空时替换全部页面）, query 搜索条件, replacement 替换内容, options 替换选项
 // 返回: TextReplaceResult 替换与跳过统计, error 正则、参数或致命编辑错误
 func (e *Editor) ReplaceText(pages []int, query, replacement string, options TextReplaceOptions) (TextReplaceResult, error) {
+	return e.ReplaceTextContext(context.Background(), pages, query, replacement, options)
+}
+
+// ReplaceTextContext 按取消上下文与搜索选项批量替换指定页或全文档中的匹配正文，整批写入单次撤销事务
+// 入参: ctx 取消上下文，nil使用后台上下文, pages 零基页码列表（为空时替换全部页面）, query 搜索条件, replacement 替换内容, options 替换选项
+// 返回: TextReplaceResult 替换与跳过统计, error 正则、参数、编辑或取消错误
+func (e *Editor) ReplaceTextContext(ctx context.Context, pages []int, query, replacement string, options TextReplaceOptions) (TextReplaceResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return TextReplaceResult{}, err
+	}
 	if query == "" {
 		return TextReplaceResult{}, fmt.Errorf("search query is empty")
 	}
@@ -1279,6 +1349,9 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 	}
 	indices, err := exportPageIndices(e.PageCount(), pages)
 	if err != nil {
+		return TextReplaceResult{}, err
+	}
+	if err := e.ensurePendingPagesContext(ctx, indices); err != nil {
 		return TextReplaceResult{}, err
 	}
 	var result TextReplaceResult
@@ -1297,7 +1370,7 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 			}
 			return fontID, nil
 		}
-		reader, err := e.Reader(context.Background())
+		reader, err := e.Reader(ctx)
 		if err != nil {
 			return err
 		}
@@ -1308,12 +1381,15 @@ func (e *Editor) ReplaceText(pages []int, query, replacement string, options Tex
 		tplCache := make(map[string]*cachedTemplateMembers)
 		replacedPageSet := make(map[int]bool)
 		for _, page := range indices {
-			text, err := renderer.PageTextByIndex(page)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			text, err := renderer.PageTextByIndexContext(ctx, page)
 			if err != nil {
 				return err
 			}
 			var matches []TextMatch
-			if err := text.searchCompiled(context.Background(), compiled, func(m TextMatch) error {
+			if err := text.searchCompiled(ctx, compiled, func(m TextMatch) error {
 				matches = append(matches, m)
 				return nil
 			}); err != nil {

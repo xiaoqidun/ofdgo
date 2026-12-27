@@ -581,7 +581,8 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 			return nil, nil, nil, err
 		}
 	}
-	if err := e.pruneStructureReferences(ctx, parts, generated); err != nil {
+	prunedTagFiles, err := e.pruneStructureReferences(ctx, parts, generated)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 	var retired map[string]bool
@@ -590,6 +591,12 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		if err != nil {
 			return nil, nil, nil, err
 		}
+	}
+	if len(prunedTagFiles) != 0 {
+		if retired == nil {
+			retired = make(map[string]bool, len(prunedTagFiles))
+		}
+		maps.Copy(retired, prunedTagFiles)
 	}
 	retired, err = e.collectRetiredPages(ctx, keptSource, retired)
 	if err != nil {
@@ -1706,9 +1713,11 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	}
 	reader := &Reader{zip: zipArchive, fastZip: fastZipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, memoryID: e.ensureMemoryID(), files: files, deleted: deleted, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
+		reader.releaseZipScratch()
 		return nil, nil, err
 	}
 	if _, err := reader.docContext(ctx); err != nil {
+		reader.releaseZipScratch()
 		return nil, nil, err
 	}
 	for name, header := range e.source.reader.pageHeaderCache {

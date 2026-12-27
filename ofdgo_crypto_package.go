@@ -210,6 +210,59 @@ func EncryptPackageTo(ctx context.Context, input *Input, writer io.Writer, optio
 	return encryptPackageToWriter(ctx, writer, r, options, nil)
 }
 
+// DecryptPackage 对GM/T0099加密OFD包执行解密并返回完整明文OFD字节，保留原有全部条目与先签后加密签章
+// 入参: data 加密或明文OFD包字节, options 解密凭据及阅读选项
+// 返回: []byte 明文OFD包字节, error 凭据、读取或解密错误
+func DecryptPackage(data []byte, options ...ReaderOption) ([]byte, error) {
+	return DecryptPackageContext(context.Background(), data, options...)
+}
+
+// DecryptPackageContext 按取消上下文对GM/T0099加密OFD包执行解密并返回完整明文OFD字节
+// 入参: ctx 取消上下文，nil使用后台上下文, data 加密或明文OFD包字节, options 解密凭据及阅读选项
+// 返回: []byte 明文OFD包字节, error 凭据、读取、解密或取消错误
+func DecryptPackageContext(ctx context.Context, data []byte, options ...ReaderOption) ([]byte, error) {
+	var output bytes.Buffer
+	if _, err := DecryptPackageTo(ctx, &Input{reader: bytes.NewReader(data), size: int64(len(data))}, &output, options...); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
+}
+
+// DecryptPackageTo 按取消上下文对OFD输入执行流式GM/T0099解密并写出明文OFD包，不关闭输入或输出流
+// 输入为未加密OFD包时原样直通写出；出错时调用方应丢弃部分输出
+// 入参: ctx 取消上下文，nil使用后台上下文, input 输入源, writer 目标输出流, options 解密凭据及阅读选项
+// 返回: int64 写出字节数, error 凭据、读取、解密或取消错误
+func DecryptPackageTo(ctx context.Context, input *Input, writer io.Writer, options ...ReaderOption) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if input == nil {
+		return 0, fmt.Errorf("missing input")
+	}
+	if writer == nil {
+		return 0, fmt.Errorf("nil output writer")
+	}
+	if err := sameOutputFile(input.info, writer); err != nil {
+		return 0, err
+	}
+	r, err := NewReaderContext(ctx, input, options...)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	var count int64
+	out := convertWriter{ctx: ctx, writer: writer, count: &count}
+	if !r.Encryption().Encrypted {
+		_, err = io.Copy(out, io.NewSectionReader(input, 0, input.Size()))
+		return count, err
+	}
+	err = signatureWriteZIPOverlayTo(ctx, out, nil, r.encryptedSource(), r.files, nil, CompressionOptions{}, r.entryLimit())
+	return count, err
+}
+
 // newSM4CBCDecryptReader 构造流式SM4-CBC解密读取器
 // 入参: src 密文输入流, key 16字节密钥, iv 16字节初始向量
 // 返回: io.ReadCloser 明文流, error 密钥或向量错误
@@ -1663,6 +1716,7 @@ func (r *Reader) openContext(ctx context.Context, options []ReaderOption) (err e
 			r.encHold = nil
 			r.encryption = nil
 			r.encrypted = nil
+			r.releaseZipScratch()
 		}
 	}()
 	if err := r.indexPackageContext(ctx); err != nil {

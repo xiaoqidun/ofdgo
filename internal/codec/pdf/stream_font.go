@@ -169,18 +169,6 @@ func fastFontDigest32(data []byte) [32]byte {
 	return out
 }
 
-// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
-// 返回: map[uint16]rune 反向映射表
-func (s *FontSource) ReverseCmap() map[uint16]rune {
-	if s == nil || s.SFNT == nil {
-		return nil
-	}
-	s.reverseOnce.Do(func() {
-		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
-	})
-	return s.reverseCmap
-}
-
 // NewFontSource 从只读SFNT字体字节解析并构造PDF输出字体来源
 // 入参: name 字体名称, data SFNT字节, bold 是否粗体, italic 是否斜体
 // 返回: *FontSource 字体来源, error 解析错误
@@ -222,25 +210,6 @@ func newGlyphSubsetter() *glyphSubsetter {
 		index: map[uint16]uint16{0: 0},
 		list:  []uint16{0},
 	}
-}
-
-// get 登记源GID并返回连续子集CID编号
-// 入参: gid 源字体字形编号
-// 返回: uint16 子集编号
-func (s *glyphSubsetter) get(gid uint16) uint16 {
-	if mapped, ok := s.index[gid]; ok {
-		return mapped
-	}
-	next := uint16(len(s.list))
-	s.index[gid] = next
-	s.list = append(s.list, gid)
-	return next
-}
-
-// glyphs 返回按子集CID顺序排列的源GID切片副本
-// 返回: []uint16 源GID列表
-func (s *glyphSubsetter) glyphs() []uint16 {
-	return slices.Clone(s.list)
 }
 
 // NewFontRegistry 创建文档级并发安全字体注册表
@@ -1261,6 +1230,37 @@ func standardPDFFontName(src *FontSource) string {
 		}
 	}
 	return ""
+}
+
+// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
+// 返回: map[uint16]rune 反向映射表
+func (s *FontSource) ReverseCmap() map[uint16]rune {
+	if s == nil || s.SFNT == nil {
+		return nil
+	}
+	s.reverseOnce.Do(func() {
+		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
+	})
+	return s.reverseCmap
+}
+
+// get 登记源GID并返回连续子集CID编号
+// 入参: gid 源字体字形编号
+// 返回: uint16 子集编号
+func (s *glyphSubsetter) get(gid uint16) uint16 {
+	if mapped, ok := s.index[gid]; ok {
+		return mapped
+	}
+	next := uint16(len(s.list))
+	s.index[gid] = next
+	s.list = append(s.list, gid)
+	return next
+}
+
+// glyphs 返回按子集CID顺序排列的源GID切片副本
+// 返回: []uint16 源GID列表
+func (s *glyphSubsetter) glyphs() []uint16 {
+	return slices.Clone(s.list)
 }
 
 // MapGlyph 通过覆盖全65536字形的两级无锁原子表登记源字形编号并返回子集连续CID编号

@@ -91,7 +91,26 @@ type signatureTimestampEvidence struct {
 // 入参: token DER编码TimeStampToken, data 被时间戳保护的原始字节, options 验证选项
 // 返回: SignatureTimestampReport 验证报告
 func VerifySignatureTimestamp(token, data []byte, options SignatureTimestampOptions) (report SignatureTimestampReport) {
-	return verifyTimestampToken(token, data, nil, options, false, &SignaturePolicy{RejectWeakAlgorithms: true})
+	return VerifySignatureTimestampContext(context.Background(), token, data, options)
+}
+
+// VerifySignatureTimestampContext 按取消上下文验证RFC3161令牌与原始字节的绑定
+// 入参: ctx 取消上下文，nil使用后台上下文, token DER编码TimeStampToken, data 被时间戳保护的原始字节, options 验证选项
+// 返回: SignatureTimestampReport 验证报告
+func VerifySignatureTimestampContext(ctx context.Context, token, data []byte, options SignatureTimestampOptions) (report SignatureTimestampReport) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		report.Error = err.Error()
+		return report
+	}
+	report = verifyTimestampToken(token, data, nil, options, false, &SignaturePolicy{RejectWeakAlgorithms: true})
+	if err := ctx.Err(); err != nil {
+		report.Valid = false
+		report.Error = err.Error()
+	}
+	return report
 }
 
 // WithSignatureTimestamp 设置离线时间戳验证

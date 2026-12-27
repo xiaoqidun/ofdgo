@@ -894,11 +894,27 @@ func (e *Editor) RotatePage(page, degrees int) error {
 // 入参: pages 不重复的零基页码列表, degrees 顺时针旋转角度（90度整数倍）
 // 返回: error 参数、签章保护或变换错误
 func (e *Editor) RotatePages(pages []int, degrees int) error {
+	return e.RotatePagesContext(context.Background(), pages, degrees)
+}
+
+// RotatePagesContext 按取消上下文永久顺时针旋转多页（支持90度整数倍），取消时自动回滚事务
+// 入参: ctx 取消上下文，nil使用后台上下文, pages 不重复的零基页码列表, degrees 顺时针旋转角度（90度整数倍）
+// 返回: error 参数、签章保护、变换或取消错误
+func (e *Editor) RotatePagesContext(ctx context.Context, pages []int, degrees int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.validatePageIndexes(pages); err != nil {
 		return err
 	}
 	if degrees%90 != 0 {
 		return fmt.Errorf("page rotation must be a multiple of 90 degrees")
+	}
+	if err := e.ensurePendingPagesContext(ctx, pages); err != nil {
+		return err
 	}
 	turn := ((degrees % 360) + 360) % 360
 	if turn == 0 {
@@ -908,9 +924,15 @@ func (e *Editor) RotatePages(pages []int, degrees int) error {
 		cache := make(map[pageTemplateTransformKey]string)
 		destTargets := make(map[string]Matrix, len(pages))
 		for _, page := range pages {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := e.rotateSinglePage(page, turn, cache, destTargets); err != nil {
 				return err
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		return e.transformPageDestinationsBatch(destTargets)
 	})
@@ -927,19 +949,41 @@ func (e *Editor) CropPage(page int, box Box) error {
 // 入参: pages 不重复的零基页码列表, box 相对原页面左上角的裁剪区域，单位为毫米
 // 返回: error 参数、签章保护或裁剪错误
 func (e *Editor) CropPages(pages []int, box Box) error {
+	return e.CropPagesContext(context.Background(), pages, box)
+}
+
+// CropPagesContext 按取消上下文永久裁剪多页至相同视口区域，取消时自动回滚事务
+// 入参: ctx 取消上下文，nil使用后台上下文, pages 不重复的零基页码列表, box 相对原页面左上角的裁剪区域，单位为毫米
+// 返回: error 参数、签章保护、裁剪或取消错误
+func (e *Editor) CropPagesContext(ctx context.Context, pages []int, box Box) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.validatePageIndexes(pages); err != nil {
 		return err
 	}
 	if !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) || box.W < 1 || box.H < 1 {
 		return fmt.Errorf("crop box must be finite and at least 1mm")
 	}
+	if err := e.ensurePendingPagesContext(ctx, pages); err != nil {
+		return err
+	}
 	return e.Transaction(func(e *Editor) error {
 		cache := make(map[pageTemplateTransformKey]string)
 		destTargets := make(map[string]Matrix, len(pages))
 		for _, page := range pages {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := e.cropSinglePage(page, box, cache, destTargets); err != nil {
 				return err
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		return e.transformPageDestinationsBatch(destTargets)
 	})
@@ -949,6 +993,19 @@ func (e *Editor) CropPages(pages []int, box Box) error {
 // 入参: pages 不重复的零基页码列表, top 上裁边距, right 右裁边距, bottom 下裁边距, left 左裁边距，单位为毫米
 // 返回: error 参数、签章保护或裁剪错误
 func (e *Editor) CropPagesByMargins(pages []int, top, right, bottom, left float64) error {
+	return e.CropPagesByMarginsContext(context.Background(), pages, top, right, bottom, left)
+}
+
+// CropPagesByMarginsContext 按取消上下文与四边内缩边距批量永久裁剪多页，取消时自动回滚事务
+// 入参: ctx 取消上下文，nil使用后台上下文, pages 不重复的零基页码列表, top 上裁边距, right 右裁边距, bottom 下裁边距, left 左裁边距，单位为毫米
+// 返回: error 参数、签章保护、裁剪或取消错误
+func (e *Editor) CropPagesByMarginsContext(ctx context.Context, pages []int, top, right, bottom, left float64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.validatePageIndexes(pages); err != nil {
 		return err
 	}
@@ -958,10 +1015,16 @@ func (e *Editor) CropPagesByMargins(pages []int, top, right, bottom, left float6
 	if top == 0 && right == 0 && bottom == 0 && left == 0 {
 		return nil
 	}
+	if err := e.ensurePendingPagesContext(ctx, pages); err != nil {
+		return err
+	}
 	return e.Transaction(func(e *Editor) error {
 		cache := make(map[pageTemplateTransformKey]string)
 		destTargets := make(map[string]Matrix, len(pages))
 		for _, page := range pages {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			oldBox, err := e.pageAreaBox(page)
 			if err != nil {
 				return err
@@ -974,6 +1037,9 @@ func (e *Editor) CropPagesByMargins(pages []int, top, right, bottom, left float6
 			if err := e.cropSinglePage(page, Box{X: left, Y: top, W: w, H: h}, cache, destTargets); err != nil {
 				return err
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		return e.transformPageDestinationsBatch(destTargets)
 	})

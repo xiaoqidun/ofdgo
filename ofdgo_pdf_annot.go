@@ -85,6 +85,65 @@ func pdfAnnotationType(subtype pdfgo.Name) string {
 	return ""
 }
 
+// pdfResolveNumber 解析PDF整数或实数为有限浮点数
+// 入参: reader PDF阅读器, object PDF对象
+// 返回: float64 数值, bool 是否为有效有限数值
+func pdfResolveNumber(reader *pdfgo.Reader, object pdfgo.Object) (float64, bool) {
+	resolved, err := reader.Resolve(object)
+	if err != nil || resolved == nil {
+		return 0, false
+	}
+	switch v := resolved.(type) {
+	case pdfgo.Integer:
+		return float64(v), true
+	case pdfgo.Real:
+		n := float64(v)
+		return n, finite(n)
+	}
+	return 0, false
+}
+
+// pdfAnnotationAppearanceBox 从注解外观顶层透明组提取页面坐标下的实际边界
+// 入参: matrix 页面到OFD的坐标变换, nodes 已收集的注解外观节点
+// 返回: Box OFD毫米边界, bool 是否存在有效边界
+func pdfAnnotationAppearanceBox(matrix pdfgo.Matrix, nodes []pdfCompositeNode) (Box, bool) {
+	var points []pdfgo.Point
+	for _, node := range nodes {
+		if g := node.group; g != nil && g.Bounds.XMax > g.Bounds.XMin && g.Bounds.YMax > g.Bounds.YMin {
+			m := matrix.Mul(g.Matrix)
+			b := g.Bounds
+			points = append(points,
+				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMin}),
+				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMin}),
+				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMax}),
+				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMax}),
+			)
+		}
+	}
+	if len(points) == 0 {
+		return Box{}, false
+	}
+	box := pdfBounds(points)
+	if box.W <= 0 || box.H <= 0 || !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) {
+		return Box{}, false
+	}
+	return box, true
+}
+
+// prunePDFOutlineNodes 剪枝指向未选页且无有效子节点的目录条目
+// 入参: nodes 同级目录节点切片
+// 返回: []*pdfOutlineNode 过滤后的节点切片
+func prunePDFOutlineNodes(nodes []*pdfOutlineNode) []*pdfOutlineNode {
+	kept := nodes[:0]
+	for _, node := range nodes {
+		node.children = prunePDFOutlineNodes(node.children)
+		if len(node.actions) > 0 || !node.hadTarget || len(node.children) > 0 {
+			kept = append(kept, node)
+		}
+	}
+	return kept
+}
+
 // recoverAnnotationObject 在非严格模式下保留或告警跳过故障注解，不吞掉取消与底层读取错误
 // 入参: ctx 取消上下文, name 来源字段, object 原始对象, cause 故障原因
 // 返回: error 严格模式、取消或不可恢复错误
@@ -246,24 +305,6 @@ func (p *pdfImporter) appearanceAnnotation(ctx context.Context, page *pdfgo.Page
 	return p.paintedAnnotation(ctx, page, annotation, nil, actions...)
 }
 
-// pdfResolveNumber 解析PDF整数或实数为有限浮点数
-// 入参: reader PDF阅读器, object PDF对象
-// 返回: float64 数值, bool 是否为有效有限数值
-func pdfResolveNumber(reader *pdfgo.Reader, object pdfgo.Object) (float64, bool) {
-	resolved, err := reader.Resolve(object)
-	if err != nil || resolved == nil {
-		return 0, false
-	}
-	switch v := resolved.(type) {
-	case pdfgo.Integer:
-		return float64(v), true
-	case pdfgo.Real:
-		n := float64(v)
-		return n, finite(n)
-	}
-	return 0, false
-}
-
 // linkAppearanceEmpty 判断无AP的Link注解是否因边框宽为零或颜色为空而必然产出空外观
 // 入参: annotation PDF注解
 // 返回: bool 是否可安全跳过外观遍历与合成
@@ -364,33 +405,6 @@ func (p *pdfImporter) linkAppearanceEmpty(annotation pdfgo.Annotation) bool {
 		}
 	}
 	return width == 0 || !hasColor
-}
-
-// pdfAnnotationAppearanceBox 从注解外观顶层透明组提取页面坐标下的实际边界
-// 入参: matrix 页面到OFD的坐标变换, nodes 已收集的注解外观节点
-// 返回: Box OFD毫米边界, bool 是否存在有效边界
-func pdfAnnotationAppearanceBox(matrix pdfgo.Matrix, nodes []pdfCompositeNode) (Box, bool) {
-	var points []pdfgo.Point
-	for _, node := range nodes {
-		if g := node.group; g != nil && g.Bounds.XMax > g.Bounds.XMin && g.Bounds.YMax > g.Bounds.YMin {
-			m := matrix.Mul(g.Matrix)
-			b := g.Bounds
-			points = append(points,
-				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMin}),
-				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMin}),
-				m.Apply(pdfgo.Point{X: b.XMax, Y: b.YMax}),
-				m.Apply(pdfgo.Point{X: b.XMin, Y: b.YMax}),
-			)
-		}
-	}
-	if len(points) == 0 {
-		return Box{}, false
-	}
-	box := pdfBounds(points)
-	if box.W <= 0 || box.H <= 0 || !finite(box.X) || !finite(box.Y) || !finite(box.W) || !finite(box.H) {
-		return Box{}, false
-	}
-	return box, true
 }
 
 // paintedAnnotation 复用注解坐标、标志与元数据处理，允许替换静态绘制内容
@@ -1347,7 +1361,7 @@ func (p *pdfImporter) destinationBounds(page *pdfgo.Page) (Box, error) {
 		matrix:  matrix, pageBox: page.CropBox, pageWidth: width, pageHeight: height,
 		rasterDPI: p.rasterDPI, fontIDs: make(map[*pdfgo.Font]string),
 		resolveFile: p.resolveFile, resolveReference: p.resolveReference,
-		references:       &codecpdf.ReferenceCache{},
+		references:       &codecpdf.ReferenceCache{MaxStreamBytes: p.runtime.pdfMaxStreamBytes()},
 		halftoneWarnings: make(map[*pdfgo.Halftone]bool),
 	}
 	defer local.references.Close()
@@ -1399,20 +1413,6 @@ func (p *pdfImporter) destinationBounds(page *pdfgo.Page) (Box, error) {
 	}
 	p.destinationBoxes[page.Reference] = box
 	return box, nil
-}
-
-// prunePDFOutlineNodes 剪枝指向未选页且无有效子节点的目录条目
-// 入参: nodes 同级目录节点切片
-// 返回: []*pdfOutlineNode 过滤后的节点切片
-func prunePDFOutlineNodes(nodes []*pdfOutlineNode) []*pdfOutlineNode {
-	kept := nodes[:0]
-	for _, node := range nodes {
-		node.children = prunePDFOutlineNodes(node.children)
-		if len(node.actions) > 0 || !node.hadTarget || len(node.children) > 0 {
-			kept = append(kept, node)
-		}
-	}
-	return kept
 }
 
 // outlines 按先序批量转换目录，保留层级、展开状态和动作顺序

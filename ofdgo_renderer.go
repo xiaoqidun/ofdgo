@@ -304,6 +304,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		glyphOutlines:         outlinesCache,
 		transparentBackground: src.transparentBackground,
 		compatibility:         src.compatibility,
+		outputPassword:        slices.Clone(src.outputPassword),
 	}
 	next.syncBoundSnapshot(reader)
 	if shareImage {

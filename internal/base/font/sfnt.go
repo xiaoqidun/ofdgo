@@ -348,48 +348,6 @@ func parseSFNTTablesCore(table map[string][]byte, isTrueType, isCFF bool) (*SFNT
 // nopFontRelease 空操作释放函数，避免无句柄字体额外闭包分配
 func nopFontRelease() {}
 
-// loadCmaps 解析并校验cmap表内容后更新SFNT字符映射状态
-// 入参: cmapData 原始cmap表字节
-// 返回: error 格式或字形编号越界错误
-func (f *SFNT) loadCmaps(cmapData []byte) error {
-	cmaps, err := readSFNTCmaps(cmapData)
-	if err != nil {
-		return err
-	}
-	f.cmaps = cmaps
-	f.bmp.Store(nil)
-	f.hasUnicodeCmap = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.isUnicode() })
-	f.hasSymbolCmap = !f.hasUnicodeCmap && slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return !c.duplicate && c.isSymbol() })
-	f.hasCmapVariations = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.format == 14 })
-	for _, cmap := range f.cmaps {
-		if cmap.duplicate {
-			continue
-		}
-		if cmap.format4 != nil {
-			if cmap.format4.hasOutOfRange(f.count) {
-				return fmt.Errorf("cmap glyph index out of range")
-			}
-			continue
-		}
-		if cmap.groups != nil {
-			for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
-				group := cmap.groups[offset:]
-				first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
-				if maxGID, ok := format12GroupMaxGID(first, last, glyph); ok && maxGID >= f.count {
-					return fmt.Errorf("cmap glyph index out of range")
-				}
-			}
-			continue
-		}
-		for _, glyph := range cmap.mapping {
-			if glyph >= f.count {
-				return fmt.Errorf("cmap glyph index out of range")
-			}
-		}
-	}
-	return nil
-}
-
 // validSFNTMetrics 校验完整度量记录和末尾边距数组的范围
 // 入参: data 度量表, count 字形数, metrics 完整度量记录数
 // 返回: bool 是否有效
@@ -483,6 +441,164 @@ func readSFNTCmaps(data []byte) ([]sfntCmap, error) {
 		seen[result[i].offset] = true
 	}
 	return result, nil
+}
+
+// parseSFNTFormat4 校验有序cmap format 4原始段表并统计有效映射数，无序时回退展开表
+// 入参: sub Format4子表字节
+// 返回: *sfntCmapFormat4 原始段表视图, uint64 有效映射数, bool 是否支持二分查找
+func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, uint64, bool) {
+	if len(sub) < 16 {
+		return nil, 0, false
+	}
+	length := int(binary.BigEndian.Uint16(sub[2:4]))
+	if length > len(sub) {
+		length = len(sub)
+	}
+	segCount := int(binary.BigEndian.Uint16(sub[6:8]) / 2)
+	endPos := 14
+	startPos := endPos + segCount*2 + 2
+	deltaPos := startPos + segCount*2
+	rangePos := deltaPos + segCount*2
+	if segCount == 0 || rangePos+segCount*2 > length {
+		return nil, 0, false
+	}
+	var entries uint64
+	hasPrev := false
+	var prevEnd uint16
+	for i := range segCount {
+		end := binary.BigEndian.Uint16(sub[endPos+i*2:])
+		start := binary.BigEndian.Uint16(sub[startPos+i*2:])
+		if start > end {
+			return nil, 0, false
+		}
+		if hasPrev && start <= prevEnd {
+			return nil, 0, false
+		}
+		hasPrev = true
+		prevEnd = end
+		if start == 0xFFFF && end == 0xFFFF {
+			continue
+		}
+		delta := binary.BigEndian.Uint16(sub[deltaPos+i*2:])
+		rangeOffsetPos := rangePos + i*2
+		rangeOffset := binary.BigEndian.Uint16(sub[rangeOffsetPos:])
+		if rangeOffset == 0 {
+			span := uint64(end) - uint64(start) + 1
+			zeroCode := uint16(0 - delta)
+			if zeroCode >= start && zeroCode <= end {
+				span--
+			}
+			entries += span
+			continue
+		}
+		for c := uint32(start); c <= uint32(end); c++ {
+			gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
+			if gidPos+2 > length {
+				continue
+			}
+			gid := binary.BigEndian.Uint16(sub[gidPos:])
+			if gid != 0 && uint16(gid+delta) != 0 {
+				entries++
+			}
+		}
+	}
+	return &sfntCmapFormat4{
+		data:     sub[:length],
+		segCount: segCount,
+		endPos:   endPos,
+		startPos: startPos,
+		deltaPos: deltaPos,
+		rangePos: rangePos,
+	}, entries, true
+}
+
+// format12GroupValidCount 按区间算术统计单个格式12分组内的有效非零映射数，精确排除代理区
+// 入参: first 起始码点, last 结束码点, glyph 起始字形编号
+// 返回: uint64 有效映射项数量
+func format12GroupValidCount(first, last, glyph uint32) uint64 {
+	if first > last || first > utf8.MaxRune || glyph > 65535 {
+		return 0
+	}
+	lo := uint64(first)
+	hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
+	if glyph == 0 {
+		lo++
+	}
+	if lo > hi {
+		return 0
+	}
+	total := hi - lo + 1
+	if lo <= 0xDFFF && hi >= 0xD800 {
+		total -= min(hi, 0xDFFF) - max(lo, 0xD800) + 1
+	}
+	return total
+}
+
+// format12GroupMaxGID 计算单个格式12分组内有效非零映射的最大字形编号，精确排除代理区
+// 入参: first 起始码点, last 结束码点, glyph 起始字形编号
+// 返回: uint16 最大字形编号, bool 是否存在有效映射
+func format12GroupMaxGID(first, last, glyph uint32) (uint16, bool) {
+	if first > last || first > utf8.MaxRune || glyph > 65535 {
+		return 0, false
+	}
+	lo := uint64(first)
+	hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
+	if glyph == 0 {
+		lo++
+	}
+	if lo > hi {
+		return 0, false
+	}
+	maxChar := hi
+	if maxChar >= 0xD800 && maxChar <= 0xDFFF {
+		if lo >= 0xD800 {
+			return 0, false
+		}
+		maxChar = 0xD7FF
+	}
+	return uint16(uint64(glyph) + maxChar - uint64(first)), true
+}
+
+// loadCmaps 解析并校验cmap表内容后更新SFNT字符映射状态
+// 入参: cmapData 原始cmap表字节
+// 返回: error 格式或字形编号越界错误
+func (f *SFNT) loadCmaps(cmapData []byte) error {
+	cmaps, err := readSFNTCmaps(cmapData)
+	if err != nil {
+		return err
+	}
+	f.cmaps = cmaps
+	f.bmp.Store(nil)
+	f.hasUnicodeCmap = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.isUnicode() })
+	f.hasSymbolCmap = !f.hasUnicodeCmap && slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return !c.duplicate && c.isSymbol() })
+	f.hasCmapVariations = slices.ContainsFunc(cmaps, func(c sfntCmap) bool { return c.format == 14 })
+	for _, cmap := range f.cmaps {
+		if cmap.duplicate {
+			continue
+		}
+		if cmap.format4 != nil {
+			if cmap.format4.hasOutOfRange(f.count) {
+				return fmt.Errorf("cmap glyph index out of range")
+			}
+			continue
+		}
+		if cmap.groups != nil {
+			for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
+				group := cmap.groups[offset:]
+				first, last, glyph := binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:])
+				if maxGID, ok := format12GroupMaxGID(first, last, glyph); ok && maxGID >= f.count {
+					return fmt.Errorf("cmap glyph index out of range")
+				}
+			}
+			continue
+		}
+		for _, glyph := range cmap.mapping {
+			if glyph >= f.count {
+				return fmt.Errorf("cmap glyph index out of range")
+			}
+		}
+	}
+	return nil
 }
 
 // UnitsPerEm 返回字体设计单位
@@ -1776,75 +1892,6 @@ func (c sfntCmap) priority() int {
 	return 4
 }
 
-// parseSFNTFormat4 校验有序cmap format 4原始段表并统计有效映射数，无序时回退展开表
-// 入参: sub Format4子表字节
-// 返回: *sfntCmapFormat4 原始段表视图, uint64 有效映射数, bool 是否支持二分查找
-func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, uint64, bool) {
-	if len(sub) < 16 {
-		return nil, 0, false
-	}
-	length := int(binary.BigEndian.Uint16(sub[2:4]))
-	if length > len(sub) {
-		length = len(sub)
-	}
-	segCount := int(binary.BigEndian.Uint16(sub[6:8]) / 2)
-	endPos := 14
-	startPos := endPos + segCount*2 + 2
-	deltaPos := startPos + segCount*2
-	rangePos := deltaPos + segCount*2
-	if segCount == 0 || rangePos+segCount*2 > length {
-		return nil, 0, false
-	}
-	var entries uint64
-	hasPrev := false
-	var prevEnd uint16
-	for i := range segCount {
-		end := binary.BigEndian.Uint16(sub[endPos+i*2:])
-		start := binary.BigEndian.Uint16(sub[startPos+i*2:])
-		if start > end {
-			return nil, 0, false
-		}
-		if hasPrev && start <= prevEnd {
-			return nil, 0, false
-		}
-		hasPrev = true
-		prevEnd = end
-		if start == 0xFFFF && end == 0xFFFF {
-			continue
-		}
-		delta := binary.BigEndian.Uint16(sub[deltaPos+i*2:])
-		rangeOffsetPos := rangePos + i*2
-		rangeOffset := binary.BigEndian.Uint16(sub[rangeOffsetPos:])
-		if rangeOffset == 0 {
-			span := uint64(end) - uint64(start) + 1
-			zeroCode := uint16(0 - delta)
-			if zeroCode >= start && zeroCode <= end {
-				span--
-			}
-			entries += span
-			continue
-		}
-		for c := uint32(start); c <= uint32(end); c++ {
-			gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
-			if gidPos+2 > length {
-				continue
-			}
-			gid := binary.BigEndian.Uint16(sub[gidPos:])
-			if gid != 0 && uint16(gid+delta) != 0 {
-				entries++
-			}
-		}
-	}
-	return &sfntCmapFormat4{
-		data:     sub[:length],
-		segCount: segCount,
-		endPos:   endPos,
-		startPos: startPos,
-		deltaPos: deltaPos,
-		rangePos: rangePos,
-	}, entries, true
-}
-
 // hasOutOfRange 检查原始Format4段表是否包含越界字形编号
 // 入参: count 字体总字形数
 // 返回: bool 是否存在越界非零字形编号
@@ -1982,53 +2029,6 @@ func (f *SFNT) skipReverseCmap(c sfntCmap) bool {
 		return !c.isSymbol()
 	}
 	return !c.isMacRoman()
-}
-
-// format12GroupValidCount 按区间算术统计单个格式12分组内的有效非零映射数，精确排除代理区
-// 入参: first 起始码点, last 结束码点, glyph 起始字形编号
-// 返回: uint64 有效映射项数量
-func format12GroupValidCount(first, last, glyph uint32) uint64 {
-	if first > last || first > utf8.MaxRune || glyph > 65535 {
-		return 0
-	}
-	lo := uint64(first)
-	hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
-	if glyph == 0 {
-		lo++
-	}
-	if lo > hi {
-		return 0
-	}
-	total := hi - lo + 1
-	if lo <= 0xDFFF && hi >= 0xD800 {
-		total -= min(hi, 0xDFFF) - max(lo, 0xD800) + 1
-	}
-	return total
-}
-
-// format12GroupMaxGID 计算单个格式12分组内有效非零映射的最大字形编号，精确排除代理区
-// 入参: first 起始码点, last 结束码点, glyph 起始字形编号
-// 返回: uint16 最大字形编号, bool 是否存在有效映射
-func format12GroupMaxGID(first, last, glyph uint32) (uint16, bool) {
-	if first > last || first > utf8.MaxRune || glyph > 65535 {
-		return 0, false
-	}
-	lo := uint64(first)
-	hi := min(uint64(last), uint64(first)+65535-uint64(glyph), uint64(utf8.MaxRune))
-	if glyph == 0 {
-		lo++
-	}
-	if lo > hi {
-		return 0, false
-	}
-	maxChar := hi
-	if maxChar >= 0xD800 && maxChar <= 0xDFFF {
-		if lo >= 0xD800 {
-			return 0, false
-		}
-		maxChar = 0xD7FF
-	}
-	return uint16(uint64(glyph) + maxChar - uint64(first)), true
 }
 
 // glyphCharacters 返回指向指定字形的全部字符，连续区间通过排序前缀索引二分反查

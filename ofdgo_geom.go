@@ -27,9 +27,6 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// maxCompressedFloats 限制单个带g数组展开后的最大元素数量
-const maxCompressedFloats = 1 << 20
-
 // 几何路径指令，包括直线、曲线、椭圆弧和闭合
 const (
 	GeometryMove GeometryVerb = iota
@@ -184,47 +181,6 @@ func TranslationMatrix(x, y float64) Matrix {
 	return Matrix{a: 1, d: 1, e: x, f: y}
 }
 
-// Values 返回a、b、c、d、e、f的独立副本，保留原始浮点精度
-// 返回: [6]float64 矩阵分量
-func (m Matrix) Values() [6]float64 {
-	return [6]float64{m.a, m.b, m.c, m.d, m.e, m.f}
-}
-
-// Multiply 矩阵乘法 (m * o)
-// 入参: o 右侧矩阵
-// 返回: Matrix 结果矩阵
-func (m Matrix) Multiply(o Matrix) Matrix {
-	return Matrix{
-		a: m.a*o.a + m.c*o.b,
-		b: m.b*o.a + m.d*o.b,
-		c: m.a*o.c + m.c*o.d,
-		d: m.b*o.c + m.d*o.d,
-		e: m.a*o.e + m.c*o.f + m.e,
-		f: m.b*o.e + m.d*o.f + m.f,
-	}
-}
-
-// Transform 应用变换矩阵
-// 入参: x X坐标, y Y坐标
-// 返回: float64 变换后X, float64 变换后Y
-func (m Matrix) Transform(x, y float64) (float64, float64) {
-	return m.a*x + m.c*y + m.e, m.b*x + m.d*y + m.f
-}
-
-// TransformBox 获取矩形经仿射变换后的轴对齐边界
-// 入参: box 原始矩形范围
-// 返回: Box 变换后的轴对齐边界
-func (m Matrix) TransformBox(box Box) Box {
-	x, y := m.Transform(box.X, box.Y)
-	left, top, right, bottom := x, y, x, y
-	corners := [3][2]float64{{box.X + box.W, box.Y}, {box.X, box.Y + box.H}, {box.X + box.W, box.Y + box.H}}
-	for _, point := range corners {
-		x, y = m.Transform(point[0], point[1])
-		left, top, right, bottom = math.Min(left, x), math.Min(top, y), math.Max(right, x), math.Max(bottom, y)
-	}
-	return Box{X: left, Y: top, W: right - left, H: bottom - top}
-}
-
 // appendOFDNumber 将有限浮点数零分配追加到字节切片，与ofdNumber格式完全一致
 // 入参: buf 目标切片, value 数值
 // 返回: []byte 追加后的字节切片
@@ -247,51 +203,6 @@ func appendMatrix(buf []byte, m Matrix) []byte {
 	buf = appendOFDNumber(buf, m.e)
 	buf = append(buf, ' ')
 	return appendOFDNumber(buf, m.f)
-}
-
-// String 返回标准CTM属性值
-// 返回: string 六个空格分隔的矩阵分量
-func (m Matrix) String() string {
-	var tmp [160]byte
-	return string(appendMatrix(tmp[:0], m))
-}
-
-// Invert 求仿射矩阵的逆变换
-// 返回: Matrix 逆矩阵，失败时返回单位矩阵, bool 是否存在有限逆矩阵
-func (m Matrix) Invert() (Matrix, bool) {
-	if !finite(m.a) || !finite(m.b) || !finite(m.c) || !finite(m.d) || !finite(m.e) || !finite(m.f) {
-		return IdentityMatrix(), false
-	}
-	det, ds := matrixProductDifference(m.a, m.d, m.b, m.c)
-	x, xs := matrixProductDifference(m.c, m.f, m.d, m.e)
-	y, ys := matrixProductDifference(m.b, m.e, m.a, m.f)
-	if det != 0 && ds && xs && ys {
-		n := Matrix{a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det, e: x / det, f: y / det}
-		if finite(n.a) && finite(n.b) && finite(n.c) && finite(n.d) && finite(n.e) && finite(n.f) {
-			return n, true
-		}
-	}
-	determinant, exponent := matrixProductSum(m.a, m.d, -m.b, m.c)
-	if determinant == 0 {
-		return IdentityMatrix(), false
-	}
-	divide := func(value float64, power int) float64 {
-		mantissa, shift := math.Frexp(value)
-		return math.Ldexp(mantissa/determinant, power+shift-exponent)
-	}
-	x, xe := matrixProductSum(m.c, m.f, -m.d, m.e)
-	y, ye := matrixProductSum(m.b, m.e, -m.a, m.f)
-	n := Matrix{a: divide(m.d, 0), b: divide(-m.b, 0), c: divide(-m.c, 0), d: divide(m.a, 0), e: divide(x, xe), f: divide(y, ye)}
-	if !finite(n.a) || !finite(n.b) || !finite(n.c) || !finite(n.d) || !finite(n.e) || !finite(n.f) {
-		return IdentityMatrix(), false
-	}
-	return n, true
-}
-
-// YScale 获取Y轴缩放比例
-// 返回: float64 缩放比例
-func (m Matrix) YScale() float64 {
-	return math.Hypot(m.c, m.d)
 }
 
 // geometryEqual 比较毫米坐标，使用固定绝对误差
@@ -422,18 +333,26 @@ func parseFloats(s string) []float64 {
 	return result
 }
 
-// parseFloatsWithG 解析带g的压缩浮点数数组，支持空格与逗号分隔并过滤非有限数
+// parseFloatsWithG 解析带g的压缩浮点数数组，支持空格与逗号分隔并过滤非有限数，不实施人为数量截断
 // 入参: s 字符串
 // 返回: []float64 浮点数数组
 func parseFloatsWithG(s string) []float64 {
+	values, err := parseFloatsWithGStrict(s)
+	if err != nil {
+		return nil
+	}
+	return values
+}
+
+// parseFloatsWithGStrict 严格解析带g的压缩浮点数数组，遇整数计数溢出或非法重复计数时返回错误且不静默截断
+// 入参: s 字符串
+// 返回: []float64 浮点数数组, error 计数溢出或畸形错误
+func parseFloatsWithGStrict(s string) ([]float64, error) {
 	var result []float64
 	gFlag := false
 	gCount := 0
 	pos := 0
 	for {
-		if len(result) >= maxCompressedFloats {
-			break
-		}
 		p, next := nextField(s, pos, true)
 		if p == "" {
 			break
@@ -447,16 +366,19 @@ func parseFloatsWithG(s string) []float64 {
 			var err error
 			gCount, err = strconv.Atoi(p)
 			if err != nil || gCount < 0 {
-				gCount = 0
+				return nil, fmt.Errorf("invalid compressed float repeat count %q", p)
 			}
 			gFlag = false
 			continue
 		}
 		if gCount > 0 {
 			if v, ok := parseOFDFloat(p); ok {
-				count := min(gCount, maxCompressedFloats-len(result))
-				result = slices.Grow(result, count)
-				for j := 0; j < count; j++ {
+				maxLen := int(min(uint64(math.MaxInt)/8, uint64(1)<<36))
+				if gCount > maxLen-len(result) {
+					return nil, fmt.Errorf("compressed float count overflow: %d", gCount)
+				}
+				result = slices.Grow(result, gCount)
+				for j := 0; j < gCount; j++ {
 					result = append(result, v)
 				}
 			}
@@ -467,7 +389,7 @@ func parseFloatsWithG(s string) []float64 {
 			}
 		}
 	}
-	return result
+	return result, nil
 }
 
 // parseInts 解析整数数组
@@ -522,355 +444,6 @@ func ParseGeometryPath(data string) (GeometryPath, error) {
 		result = append(result, segment)
 	})
 	if err != nil || count == 0 {
-		return nil, err
-	}
-	return result, nil
-}
-
-// SVG 将几何路径编码为SVG路径，不改变曲线或坐标精度
-// 返回: string SVG路径, error 不支持的路径指令
-func (p GeometryPath) SVG() (string, error) {
-	return p.encode(true)
-}
-
-// OFD 将几何路径编码为OFD紧缩路径
-// 返回: string 紧缩路径, error 不支持的路径指令
-func (p GeometryPath) OFD() (string, error) {
-	return p.encode(false)
-}
-
-// Bounds 通过解析极值计算直线、贝塞尔和椭圆弧的轴对齐边界
-// 不进行曲线展开且不使用Tolerance，结果受float64舍入误差影响，不保证向外舍入
-// 返回: Box 浮点路径范围, error 无效路径、弧线或数值溢出
-func (p GeometryPath) Bounds() (Box, error) {
-	if len(p) == 0 {
-		return Box{}, nil
-	}
-	left, top, right, bottom := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-	started := false
-	var current, start Point
-	for _, s := range p {
-		switch s.Verb {
-		case GeometryMove:
-			if !finite(s.End.X) || !finite(s.End.Y) {
-				return Box{}, fmt.Errorf("non-finite geometry coordinate")
-			}
-			started = true
-			start = s.End
-		case GeometryLine:
-			if !started {
-				return Box{}, fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) {
-				return Box{}, fmt.Errorf("non-finite geometry coordinate")
-			}
-		case GeometryClose:
-			if !started {
-				return Box{}, fmt.Errorf("geometry path must start with move")
-			}
-			s.End = start
-		case GeometryArc:
-			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
-				return Box{}, fmt.Errorf("invalid arc parameters")
-			}
-			if !started {
-				return Box{}, fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) {
-				return Box{}, fmt.Errorf("non-finite geometry coordinate")
-			}
-			a, err := centerArc(current, s)
-			if err != nil {
-				return Box{}, err
-			}
-			if a.delta != 0 {
-				angles := [2]float64{math.Atan2(a.v.X, a.u.X), math.Atan2(a.v.Y, a.u.Y)}
-				for _, base := range angles {
-					if f := a.fraction(base); f > 0 && f < 1 {
-						pt := a.point(base)
-						left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
-						right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
-					}
-					if f := a.fraction(base + math.Pi); f > 0 && f < 1 {
-						pt := a.point(base + math.Pi)
-						left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
-						right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
-					}
-				}
-			}
-		case GeometryQuad, GeometryCubic:
-			if !started {
-				return Box{}, fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
-				return Box{}, fmt.Errorf("non-finite geometry coordinate")
-			}
-			if s.Verb == GeometryCubic && (!finite(s.Control2.X) || !finite(s.Control2.Y)) {
-				return Box{}, fmt.Errorf("non-finite geometry coordinate")
-			}
-			if s.End.X < left {
-				left = s.End.X
-			}
-			if s.End.X > right {
-				right = s.End.X
-			}
-			if s.End.Y < top {
-				top = s.End.Y
-			}
-			if s.End.Y > bottom {
-				bottom = s.End.Y
-			}
-			needX := s.Control1.X < left || s.Control1.X > right || (s.Verb == GeometryCubic && (s.Control2.X < left || s.Control2.X > right))
-			needY := s.Control1.Y < top || s.Control1.Y > bottom || (s.Verb == GeometryCubic && (s.Control2.Y < top || s.Control2.Y > bottom))
-			if needX || needY {
-				for axisIdx := range 2 {
-					if axisIdx == 0 && !needX || axisIdx == 1 && !needY {
-						continue
-					}
-					var axis [4]float64
-					if axisIdx == 0 {
-						axis = [4]float64{current.X, s.Control1.X, s.Control2.X, s.End.X}
-					} else {
-						axis = [4]float64{current.Y, s.Control1.Y, s.Control2.Y, s.End.Y}
-					}
-					if s.Verb == GeometryQuad {
-						axis[2] = 0
-					}
-					scale := math.Max(math.Abs(axis[0]), math.Max(math.Abs(axis[1]), math.Max(math.Abs(axis[2]), math.Abs(axis[3]))))
-					if scale != 0 {
-						inv := 1 / scale
-						axis[0] *= inv
-						axis[1] *= inv
-						axis[2] *= inv
-						axis[3] *= inv
-					}
-					var roots [2]float64
-					var n int
-					if s.Verb == GeometryQuad {
-						roots, n = geometryRoots(0, axis[0]-2*axis[1]+axis[3], axis[1]-axis[0])
-					} else {
-						roots, n = geometryRoots(-axis[0]+3*axis[1]-3*axis[2]+axis[3], 2*(axis[0]-2*axis[1]+axis[2]), axis[1]-axis[0])
-					}
-					for i := range n {
-						t := roots[i]
-						if t > 0 && t < 1 {
-							q := lerpPoint(current, s.Control1, t)
-							if s.Verb == GeometryQuad {
-								q = lerpPoint(q, lerpPoint(s.Control1, s.End, t), t)
-							} else {
-								r := lerpPoint(s.Control1, s.Control2, t)
-								q = lerpPoint(lerpPoint(q, r, t), lerpPoint(r, lerpPoint(s.Control2, s.End, t), t), t)
-							}
-							if q.X < left {
-								left = q.X
-							}
-							if q.X > right {
-								right = q.X
-							}
-							if q.Y < top {
-								top = q.Y
-							}
-							if q.Y > bottom {
-								bottom = q.Y
-							}
-						}
-					}
-				}
-			}
-			current = s.End
-			continue
-		default:
-			return Box{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
-		}
-		if s.End.X < left {
-			left = s.End.X
-		}
-		if s.End.X > right {
-			right = s.End.X
-		}
-		if s.End.Y < top {
-			top = s.End.Y
-		}
-		if s.End.Y > bottom {
-			bottom = s.End.Y
-		}
-		current = s.End
-	}
-	if !finite(left) || !finite(top) || !finite(right-left) || !finite(bottom-top) {
-		return Box{}, fmt.Errorf("geometry bounds overflow")
-	}
-	return Box{left, top, right - left, bottom - top}, nil
-}
-
-// Curves 按毫米误差上限将端点式椭圆弧转换为三次贝塞尔曲线，其他指令保持原样
-// 入参: tolerance 正有限误差上限
-// 返回: GeometryPath 独立路径, error 参数错误
-func (p GeometryPath) Curves(tolerance float64) (GeometryPath, error) {
-	if err := p.validate(); err != nil {
-		return nil, err
-	}
-	if tolerance <= 0 || !finite(tolerance) {
-		return nil, fmt.Errorf("invalid curve tolerance")
-	}
-	result := make(GeometryPath, 0, len(p))
-	var current, start Point
-	for _, s := range p {
-		switch s.Verb {
-		case GeometryMove:
-			start = s.End
-		case GeometryArc:
-			curves, err := arcCurves(current, s, tolerance)
-			if err != nil {
-				return nil, err
-			}
-			result = append(result, curves...)
-			current = s.End
-			continue
-		case GeometryClose:
-			result = append(result, s)
-			current = start
-			continue
-		case GeometryLine, GeometryQuad, GeometryCubic:
-		default:
-			return nil, fmt.Errorf("unsupported geometry command %d", s.Verb)
-		}
-		result = append(result, s)
-		current = s.End
-	}
-	return result, nil
-}
-
-// Stroke 按端点和转角样式将曲线、虚线转换为非零填充轮廓
-// 入参: options 描边样式
-// 返回: GeometryPath 描边轮廓, error 无效参数或精度限制
-func (p GeometryPath) Stroke(options StrokeOptions) (GeometryPath, error) {
-	if options.MiterLimit == 0 && !options.MiterLimitSet {
-		options.MiterLimit = defaultMiterLimit
-	}
-	return (DefaultBackend{}).Stroke(p, options)
-}
-
-// Transform 精确变换控制点和椭圆轴，退化弧沿投影极值分段保留折返
-// 入参: matrix 仿射变换
-// 返回: GeometryPath 独立路径, error 无效路径或数值溢出
-func (p GeometryPath) Transform(matrix Matrix) (GeometryPath, error) {
-	if err := p.validate(); err != nil {
-		return nil, err
-	}
-	if !finite(matrix.a) || !finite(matrix.b) || !finite(matrix.c) || !finite(matrix.d) || !finite(matrix.e) || !finite(matrix.f) {
-		return nil, fmt.Errorf("invalid geometry transform")
-	}
-	if len(p) == 0 {
-		return nil, nil
-	}
-	if matrix == IdentityMatrix() {
-		hasArc := false
-		for _, s := range p {
-			if s.Verb == GeometryArc {
-				hasArc = true
-				break
-			}
-		}
-		if !hasArc {
-			result := make(GeometryPath, len(p))
-			var start Point
-			for i, s := range p {
-				if s.Verb == GeometryMove {
-					start = s.End
-				} else if s.Verb == GeometryClose {
-					s.End = start
-				}
-				result[i] = s
-			}
-			return result, nil
-		}
-	}
-	matrixScale := math.Max(math.Max(math.Abs(matrix.a), math.Abs(matrix.b)), math.Max(math.Abs(matrix.c), math.Abs(matrix.d)))
-	determinant, _ := matrixProductSum(matrix.a, matrix.d, -matrix.b, matrix.c)
-	transform := func(pt Point) Point {
-		x, y := matrix.Transform(pt.X, pt.Y)
-		return Point{x, y}
-	}
-	result := make(GeometryPath, 0, len(p))
-	var current, start Point
-	for _, s := range p {
-		originalSegment := s
-		original := s.End
-		s.End = transform(s.End)
-		switch s.Verb {
-		case GeometryMove:
-			start = original
-		case GeometryQuad:
-			s.Control1 = transform(s.Control1)
-		case GeometryCubic:
-			s.Control1, s.Control2 = transform(s.Control1), transform(s.Control2)
-		case GeometryClose:
-			original, s.End = start, transform(start)
-		case GeometryArc:
-			a, err := centerArc(current, originalSegment)
-			if err != nil {
-				return nil, err
-			}
-			if current == original {
-				current = original
-				continue
-			}
-			if s.RadiusX == 0 || s.RadiusY == 0 {
-				s = GeometrySegment{Verb: GeometryLine, End: s.End}
-			} else {
-				a.center = transform(a.center)
-				a.u.X, a.u.Y = matrixVector(matrix, a.u.X, a.u.Y)
-				a.v.X, a.v.Y = matrixVector(matrix, a.v.X, a.v.Y)
-				scale := math.Max(math.Hypot(a.u.X, a.u.Y), math.Hypot(a.v.X, a.v.Y))
-				if !finite(scale) {
-					return nil, fmt.Errorf("arc transform overflow")
-				}
-				if scale == 0 {
-					if matrixScale != 0 {
-						return nil, fmt.Errorf("arc transform precision exhausted")
-					}
-					s = GeometrySegment{Verb: GeometryLine, End: s.End}
-				} else {
-					ux, uy, vx, vy := a.u.X/scale, a.u.Y/scale, a.v.X/scale, a.v.Y/scale
-					det := ux*vy - uy*vx
-					if determinant != 0 && det == 0 {
-						return nil, fmt.Errorf("arc transform precision exhausted")
-					}
-					if determinant == 0 {
-						var fractions []float64
-						angles := [2]float64{math.Atan2(a.v.X, a.u.X), math.Atan2(a.v.Y, a.u.Y)}
-						for _, base := range angles {
-							if f := a.fraction(base); f > 0 && f < 1 {
-								fractions = append(fractions, f)
-							}
-							if f := a.fraction(base + math.Pi); f > 0 && f < 1 {
-								fractions = append(fractions, f)
-							}
-						}
-						slices.Sort(fractions)
-						for _, f := range slices.Compact(fractions) {
-							result = append(result, GeometrySegment{Verb: GeometryLine, End: a.point(a.theta + f*a.delta)})
-						}
-						s = GeometrySegment{Verb: GeometryLine, End: s.End}
-					} else {
-						xx, yy, xy := ux*ux+vx*vx, uy*uy+vy*vy, ux*uy+vx*vy
-						radius := math.Sqrt((xx + yy + math.Hypot(xx-yy, 2*xy)) / 2)
-						s.RadiusX, s.RadiusY = scale*radius, scale*math.Abs(det)/radius
-						if s.RadiusY == 0 {
-							return nil, fmt.Errorf("arc transform precision exhausted")
-						}
-						s.Rotation = math.Atan2(2*xy, xx-yy) * 90 / math.Pi
-						if det < 0 {
-							s.Sweep = !s.Sweep
-						}
-					}
-				}
-			}
-		}
-		result = append(result, s)
-		current = original
-	}
-	if err := result.validate(); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -982,95 +555,6 @@ func appendGeometryPath(buf []byte, p GeometryPath, svg bool) ([]byte, error) {
 // 返回: []byte 追加后的字节切片, error 非有限坐标或不支持指令错误
 func appendGeometryPathSVG(buf []byte, p GeometryPath) ([]byte, error) {
 	return appendGeometryPath(buf, p, true)
-}
-
-// encode 按目标格式写入路径，圆弧标志采用两种格式均支持的0和1
-// 入参: svg 是否使用SVG指令
-// 返回: string 路径数据, error 不支持的路径指令
-func (p GeometryPath) encode(svg bool) (string, error) {
-	if len(p) == 0 {
-		return "", nil
-	}
-	buf := make([]byte, 0, len(p)*24)
-	out, err := appendGeometryPath(buf, p, svg)
-	if err != nil {
-		return "", err
-	}
-	return string(out), nil
-}
-
-// validate 校验公共路径指令、子路径起点和有限坐标
-// 返回: error 无效路径
-func (p GeometryPath) validate() error {
-	started := false
-	for _, s := range p {
-		switch s.Verb {
-		case GeometryMove:
-			started = true
-			if !finite(s.End.X) || !finite(s.End.Y) {
-				return fmt.Errorf("non-finite geometry coordinate")
-			}
-		case GeometryLine:
-			if !started {
-				return fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) {
-				return fmt.Errorf("non-finite geometry coordinate")
-			}
-		case GeometryQuad:
-			if !started {
-				return fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
-				return fmt.Errorf("non-finite geometry coordinate")
-			}
-		case GeometryCubic:
-			if !started {
-				return fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) || !finite(s.Control2.X) || !finite(s.Control2.Y) {
-				return fmt.Errorf("non-finite geometry coordinate")
-			}
-		case GeometryArc:
-			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
-				return fmt.Errorf("invalid arc parameters")
-			}
-			if !started {
-				return fmt.Errorf("geometry path must start with move")
-			}
-			if !finite(s.End.X) || !finite(s.End.Y) {
-				return fmt.Errorf("non-finite geometry coordinate")
-			}
-		case GeometryClose:
-			if !started {
-				return fmt.Errorf("geometry path must start with move")
-			}
-		default:
-			return fmt.Errorf("unsupported geometry command %d", s.Verb)
-		}
-	}
-	return nil
-}
-
-// point 计算椭圆参数对应的坐标
-// 入参: angle 参数角
-// 返回: Point 椭圆上的点
-func (a geometryArc) point(angle float64) Point {
-	s, c := math.Sincos(angle)
-	return Point{a.center.X + a.u.X*c + a.v.X*s, a.center.Y + a.u.Y*c + a.v.Y*s}
-}
-
-// fraction 判断参数角是否位于有向弧段内
-// 入参: angle 参数角
-// 返回: float64 弧段比例
-func (a geometryArc) fraction(angle float64) float64 {
-	d := math.Mod(angle-a.theta, 2*math.Pi)
-	if a.delta > 0 && d < 0 {
-		d += 2 * math.Pi
-	} else if a.delta < 0 && d > 0 {
-		d -= 2 * math.Pi
-	}
-	return d / a.delta
 }
 
 // walkGeometryPath 逐指令解析紧缩路径，纯校验时不分配路径或词元列表
@@ -1358,195 +842,6 @@ func strokePathConservativeBounds(path GeometryPath, options StrokeOptions) (Box
 		return Box{}, false
 	}
 	out := Box{X: pb.X - margin, Y: pb.Y - margin, W: pb.W + 2*margin, H: pb.H + 2*margin}
-	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
-		return Box{}, false
-	}
-	return out, true
-}
-
-// init 初始化描边保守外接矩形单遍追踪器
-// 入参: opts 描边选项
-func (t *directStrokeBoundsTracker) init(opts StrokeOptions) {
-	t.opts = opts
-	t.active = true
-	t.half = opts.Width / 2
-	t.endPad = 0
-	if opts.Cap == "Round" || opts.Cap == "Square" {
-		t.endPad = t.half
-	}
-	t.segOnly = true
-	t.expectLine = false
-	t.segInvalid = false
-	t.segCount = 0
-	t.rectOK = true
-	t.rectClosed = false
-	t.rectN = 0
-}
-
-// moveTo 记录变换后的MoveTo顶点
-// 入参: x 横坐标, y 纵坐标
-func (t *directStrokeBoundsTracker) moveTo(x, y float64) {
-	if !t.active {
-		return
-	}
-	if t.segOnly {
-		if t.expectLine {
-			t.segOnly = false
-		} else {
-			t.m0x, t.m0y = x, y
-			t.expectLine = true
-		}
-	}
-	if t.rectOK {
-		if t.rectN == 0 && !t.rectClosed {
-			t.rectPts[0] = Point{X: x, Y: y}
-			t.rectN = 1
-		} else {
-			t.rectOK = false
-		}
-	}
-}
-
-// lineTo 记录变换后的LineTo顶点并增量累积独立线段描边外接矩形
-// 入参: x 横坐标, y 纵坐标
-func (t *directStrokeBoundsTracker) lineTo(x, y float64) {
-	if !t.active {
-		return
-	}
-	if t.segOnly {
-		if !t.expectLine {
-			t.segOnly = false
-		} else {
-			t.expectLine = false
-			dx, dy := x-t.m0x, y-t.m0y
-			var sx0, sy0, sx1, sy1 float64
-			switch {
-			case dx == 0 && dy == 0:
-				sx0, sy0, sx1, sy1 = t.m0x-t.endPad, t.m0y-t.endPad, t.m0x+t.endPad, t.m0y+t.endPad
-			case dy == 0:
-				sx0, sx1 = min(t.m0x, x)-t.endPad, max(t.m0x, x)+t.endPad
-				sy0, sy1 = t.m0y-t.half, t.m0y+t.half
-			case dx == 0:
-				sx0, sx1 = t.m0x-t.half, t.m0x+t.half
-				sy0, sy1 = min(t.m0y, y)-t.endPad, max(t.m0y, y)+t.endPad
-			default:
-				length := math.Hypot(dx, dy)
-				if !finite(length) || length == 0 {
-					t.segInvalid = true
-					t.segOnly = false
-				} else {
-					tx, ty := dx/length, dy/length
-					radX, radY := math.Abs(ty)*t.half, math.Abs(tx)*t.half
-					switch t.opts.Cap {
-					case "Round":
-						radX, radY = t.half, t.half
-					case "Square":
-						radX += math.Abs(tx) * t.half
-						radY += math.Abs(ty) * t.half
-					}
-					sx0, sx1 = min(t.m0x, x)-radX, max(t.m0x, x)+radX
-					sy0, sy1 = min(t.m0y, y)-radY, max(t.m0y, y)+radY
-				}
-			}
-			if t.segOnly {
-				if t.segCount == 0 {
-					t.sMinX, t.sMinY, t.sMaxX, t.sMaxY = sx0, sy0, sx1, sy1
-				} else {
-					t.sMinX, t.sMinY = min(t.sMinX, sx0), min(t.sMinY, sy0)
-					t.sMaxX, t.sMaxY = max(t.sMaxX, sx1), max(t.sMaxY, sy1)
-				}
-				t.segCount++
-			}
-		}
-	}
-	if t.rectOK {
-		if !t.rectClosed && t.rectN >= 1 && t.rectN < 5 {
-			t.rectPts[t.rectN] = Point{X: x, Y: y}
-			t.rectN++
-		} else {
-			t.rectOK = false
-		}
-	}
-}
-
-// curveTo 标记路径含曲线段，退出纯线段与轴对齐矩形快路
-func (t *directStrokeBoundsTracker) curveTo() {
-	if !t.active {
-		return
-	}
-	t.segOnly = false
-	t.rectOK = false
-}
-
-// closePath 标记子路径闭合
-func (t *directStrokeBoundsTracker) closePath() {
-	if !t.active {
-		return
-	}
-	t.segOnly = false
-	if t.rectOK {
-		if !t.rectClosed && (t.rectN == 4 || t.rectN == 5) {
-			t.rectClosed = true
-		} else {
-			t.rectOK = false
-		}
-	}
-}
-
-// finish 结合路径控制点范围输出最终精确保守描边外接矩形
-// 入参: minX 最小横坐标, minY 最小纵坐标, maxX 最大横坐标, maxY 最大纵坐标
-// 返回: Box 描边保守外接矩形, bool 是否成功计算有限范围
-func (t *directStrokeBoundsTracker) finish(minX, minY, maxX, maxY float64) (Box, bool) {
-	if !t.active || !finite(t.opts.Width) || t.opts.Width < 0 || t.segInvalid {
-		return Box{}, false
-	}
-	if t.opts.Width == 0 {
-		out := Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
-		if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
-			return Box{}, false
-		}
-		return out, true
-	}
-	if t.segOnly && !t.expectLine && t.segCount > 0 {
-		w, h := t.sMaxX-t.sMinX, t.sMaxY-t.sMinY
-		if !finite(t.sMinX) || !finite(t.sMinY) || !finite(w) || !finite(h) {
-			return Box{}, false
-		}
-		return Box{X: t.sMinX, Y: t.sMinY, W: w, H: h}, true
-	}
-	if t.rectOK && (t.rectN == 4 || t.rectN == 5 && t.rectPts[4] == t.rectPts[0]) {
-		a, p1, c, d := t.rectPts[0], t.rectPts[1], t.rectPts[2], t.rectPts[3]
-		if a.X != c.X && a.Y != c.Y && (a.X == p1.X && p1.Y == c.Y && c.X == d.X && d.Y == a.Y || a.Y == p1.Y && p1.X == c.X && c.Y == d.Y && d.X == a.X) {
-			rw, rh := math.Abs(c.X-a.X), math.Abs(c.Y-a.Y)
-			out := Box{X: min(a.X, c.X) - t.half, Y: min(a.Y, c.Y) - t.half, W: rw + t.opts.Width, H: rh + t.opts.Width}
-			if !finite(rw) || !finite(rh) || !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
-				return Box{}, false
-			}
-			return out, true
-		}
-	}
-	factor := 1.0
-	if t.opts.Cap == "Square" {
-		factor = math.Sqrt2
-	}
-	if t.opts.Join != "Round" && t.opts.Join != "Bevel" {
-		ml := t.opts.MiterLimit
-		if ml <= 0 && !t.opts.MiterLimitSet {
-			ml = defaultMiterLimit
-		} else if !finite(ml) {
-			return Box{}, false
-		} else if ml < 1 {
-			ml = max(defaultMiterLimit, 10.0)
-		}
-		if ml > factor {
-			factor = ml
-		}
-	}
-	margin := t.half * factor
-	if !finite(margin) {
-		return Box{}, false
-	}
-	out := Box{X: minX - margin, Y: minY - margin, W: (maxX - minX) + 2*margin, H: (maxY - minY) + 2*margin}
 	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
 		return Box{}, false
 	}
@@ -1920,4 +1215,717 @@ func convexGeometryPolygon(path GeometryPath) ([]gfxgo.Point, bool) {
 		return nil, false
 	}
 	return polygons[0], true
+}
+
+// Values 返回a、b、c、d、e、f的独立副本，保留原始浮点精度
+// 返回: [6]float64 矩阵分量
+func (m Matrix) Values() [6]float64 {
+	return [6]float64{m.a, m.b, m.c, m.d, m.e, m.f}
+}
+
+// Multiply 矩阵乘法 (m * o)
+// 入参: o 右侧矩阵
+// 返回: Matrix 结果矩阵
+func (m Matrix) Multiply(o Matrix) Matrix {
+	return Matrix{
+		a: m.a*o.a + m.c*o.b,
+		b: m.b*o.a + m.d*o.b,
+		c: m.a*o.c + m.c*o.d,
+		d: m.b*o.c + m.d*o.d,
+		e: m.a*o.e + m.c*o.f + m.e,
+		f: m.b*o.e + m.d*o.f + m.f,
+	}
+}
+
+// Transform 应用变换矩阵
+// 入参: x X坐标, y Y坐标
+// 返回: float64 变换后X, float64 变换后Y
+func (m Matrix) Transform(x, y float64) (float64, float64) {
+	return m.a*x + m.c*y + m.e, m.b*x + m.d*y + m.f
+}
+
+// TransformBox 获取矩形经仿射变换后的轴对齐边界
+// 入参: box 原始矩形范围
+// 返回: Box 变换后的轴对齐边界
+func (m Matrix) TransformBox(box Box) Box {
+	x, y := m.Transform(box.X, box.Y)
+	left, top, right, bottom := x, y, x, y
+	corners := [3][2]float64{{box.X + box.W, box.Y}, {box.X, box.Y + box.H}, {box.X + box.W, box.Y + box.H}}
+	for _, point := range corners {
+		x, y = m.Transform(point[0], point[1])
+		left, top, right, bottom = math.Min(left, x), math.Min(top, y), math.Max(right, x), math.Max(bottom, y)
+	}
+	return Box{X: left, Y: top, W: right - left, H: bottom - top}
+}
+
+// String 返回标准CTM属性值
+// 返回: string 六个空格分隔的矩阵分量
+func (m Matrix) String() string {
+	var tmp [160]byte
+	return string(appendMatrix(tmp[:0], m))
+}
+
+// Invert 求仿射矩阵的逆变换
+// 返回: Matrix 逆矩阵，失败时返回单位矩阵, bool 是否存在有限逆矩阵
+func (m Matrix) Invert() (Matrix, bool) {
+	if !finite(m.a) || !finite(m.b) || !finite(m.c) || !finite(m.d) || !finite(m.e) || !finite(m.f) {
+		return IdentityMatrix(), false
+	}
+	det, ds := matrixProductDifference(m.a, m.d, m.b, m.c)
+	x, xs := matrixProductDifference(m.c, m.f, m.d, m.e)
+	y, ys := matrixProductDifference(m.b, m.e, m.a, m.f)
+	if det != 0 && ds && xs && ys {
+		n := Matrix{a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det, e: x / det, f: y / det}
+		if finite(n.a) && finite(n.b) && finite(n.c) && finite(n.d) && finite(n.e) && finite(n.f) {
+			return n, true
+		}
+	}
+	determinant, exponent := matrixProductSum(m.a, m.d, -m.b, m.c)
+	if determinant == 0 {
+		return IdentityMatrix(), false
+	}
+	divide := func(value float64, power int) float64 {
+		mantissa, shift := math.Frexp(value)
+		return math.Ldexp(mantissa/determinant, power+shift-exponent)
+	}
+	x, xe := matrixProductSum(m.c, m.f, -m.d, m.e)
+	y, ye := matrixProductSum(m.b, m.e, -m.a, m.f)
+	n := Matrix{a: divide(m.d, 0), b: divide(-m.b, 0), c: divide(-m.c, 0), d: divide(m.a, 0), e: divide(x, xe), f: divide(y, ye)}
+	if !finite(n.a) || !finite(n.b) || !finite(n.c) || !finite(n.d) || !finite(n.e) || !finite(n.f) {
+		return IdentityMatrix(), false
+	}
+	return n, true
+}
+
+// YScale 获取Y轴缩放比例
+// 返回: float64 缩放比例
+func (m Matrix) YScale() float64 {
+	return math.Hypot(m.c, m.d)
+}
+
+// SVG 将几何路径编码为SVG路径，不改变曲线或坐标精度
+// 返回: string SVG路径, error 不支持的路径指令
+func (p GeometryPath) SVG() (string, error) {
+	return p.encode(true)
+}
+
+// OFD 将几何路径编码为OFD紧缩路径
+// 返回: string 紧缩路径, error 不支持的路径指令
+func (p GeometryPath) OFD() (string, error) {
+	return p.encode(false)
+}
+
+// Bounds 通过解析极值计算直线、贝塞尔和椭圆弧的轴对齐边界
+// 不进行曲线展开且不使用Tolerance，结果受float64舍入误差影响，不保证向外舍入
+// 返回: Box 浮点路径范围, error 无效路径、弧线或数值溢出
+func (p GeometryPath) Bounds() (Box, error) {
+	if len(p) == 0 {
+		return Box{}, nil
+	}
+	left, top, right, bottom := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	started := false
+	var current, start Point
+	for _, s := range p {
+		switch s.Verb {
+		case GeometryMove:
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			started = true
+			start = s.End
+		case GeometryLine:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+		case GeometryClose:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			s.End = start
+		case GeometryArc:
+			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
+				return Box{}, fmt.Errorf("invalid arc parameters")
+			}
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			a, err := centerArc(current, s)
+			if err != nil {
+				return Box{}, err
+			}
+			if a.delta != 0 {
+				angles := [2]float64{math.Atan2(a.v.X, a.u.X), math.Atan2(a.v.Y, a.u.Y)}
+				for _, base := range angles {
+					if f := a.fraction(base); f > 0 && f < 1 {
+						pt := a.point(base)
+						left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
+						right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
+					}
+					if f := a.fraction(base + math.Pi); f > 0 && f < 1 {
+						pt := a.point(base + math.Pi)
+						left, top = math.Min(left, pt.X), math.Min(top, pt.Y)
+						right, bottom = math.Max(right, pt.X), math.Max(bottom, pt.Y)
+					}
+				}
+			}
+		case GeometryQuad, GeometryCubic:
+			if !started {
+				return Box{}, fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			if s.Verb == GeometryCubic && (!finite(s.Control2.X) || !finite(s.Control2.Y)) {
+				return Box{}, fmt.Errorf("non-finite geometry coordinate")
+			}
+			if s.End.X < left {
+				left = s.End.X
+			}
+			if s.End.X > right {
+				right = s.End.X
+			}
+			if s.End.Y < top {
+				top = s.End.Y
+			}
+			if s.End.Y > bottom {
+				bottom = s.End.Y
+			}
+			needX := s.Control1.X < left || s.Control1.X > right || (s.Verb == GeometryCubic && (s.Control2.X < left || s.Control2.X > right))
+			needY := s.Control1.Y < top || s.Control1.Y > bottom || (s.Verb == GeometryCubic && (s.Control2.Y < top || s.Control2.Y > bottom))
+			if needX || needY {
+				for axisIdx := range 2 {
+					if axisIdx == 0 && !needX || axisIdx == 1 && !needY {
+						continue
+					}
+					var axis [4]float64
+					if axisIdx == 0 {
+						axis = [4]float64{current.X, s.Control1.X, s.Control2.X, s.End.X}
+					} else {
+						axis = [4]float64{current.Y, s.Control1.Y, s.Control2.Y, s.End.Y}
+					}
+					if s.Verb == GeometryQuad {
+						axis[2] = 0
+					}
+					scale := math.Max(math.Abs(axis[0]), math.Max(math.Abs(axis[1]), math.Max(math.Abs(axis[2]), math.Abs(axis[3]))))
+					if scale != 0 {
+						inv := 1 / scale
+						axis[0] *= inv
+						axis[1] *= inv
+						axis[2] *= inv
+						axis[3] *= inv
+					}
+					var roots [2]float64
+					var n int
+					if s.Verb == GeometryQuad {
+						roots, n = geometryRoots(0, axis[0]-2*axis[1]+axis[3], axis[1]-axis[0])
+					} else {
+						roots, n = geometryRoots(-axis[0]+3*axis[1]-3*axis[2]+axis[3], 2*(axis[0]-2*axis[1]+axis[2]), axis[1]-axis[0])
+					}
+					for i := range n {
+						t := roots[i]
+						if t > 0 && t < 1 {
+							q := lerpPoint(current, s.Control1, t)
+							if s.Verb == GeometryQuad {
+								q = lerpPoint(q, lerpPoint(s.Control1, s.End, t), t)
+							} else {
+								r := lerpPoint(s.Control1, s.Control2, t)
+								q = lerpPoint(lerpPoint(q, r, t), lerpPoint(r, lerpPoint(s.Control2, s.End, t), t), t)
+							}
+							if q.X < left {
+								left = q.X
+							}
+							if q.X > right {
+								right = q.X
+							}
+							if q.Y < top {
+								top = q.Y
+							}
+							if q.Y > bottom {
+								bottom = q.Y
+							}
+						}
+					}
+				}
+			}
+			current = s.End
+			continue
+		default:
+			return Box{}, fmt.Errorf("unsupported geometry command %d", s.Verb)
+		}
+		if s.End.X < left {
+			left = s.End.X
+		}
+		if s.End.X > right {
+			right = s.End.X
+		}
+		if s.End.Y < top {
+			top = s.End.Y
+		}
+		if s.End.Y > bottom {
+			bottom = s.End.Y
+		}
+		current = s.End
+	}
+	if !finite(left) || !finite(top) || !finite(right-left) || !finite(bottom-top) {
+		return Box{}, fmt.Errorf("geometry bounds overflow")
+	}
+	return Box{left, top, right - left, bottom - top}, nil
+}
+
+// Curves 按毫米误差上限将端点式椭圆弧转换为三次贝塞尔曲线，其他指令保持原样
+// 入参: tolerance 正有限误差上限
+// 返回: GeometryPath 独立路径, error 参数错误
+func (p GeometryPath) Curves(tolerance float64) (GeometryPath, error) {
+	if err := p.validate(); err != nil {
+		return nil, err
+	}
+	if tolerance <= 0 || !finite(tolerance) {
+		return nil, fmt.Errorf("invalid curve tolerance")
+	}
+	result := make(GeometryPath, 0, len(p))
+	var current, start Point
+	for _, s := range p {
+		switch s.Verb {
+		case GeometryMove:
+			start = s.End
+		case GeometryArc:
+			curves, err := arcCurves(current, s, tolerance)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, curves...)
+			current = s.End
+			continue
+		case GeometryClose:
+			result = append(result, s)
+			current = start
+			continue
+		case GeometryLine, GeometryQuad, GeometryCubic:
+		default:
+			return nil, fmt.Errorf("unsupported geometry command %d", s.Verb)
+		}
+		result = append(result, s)
+		current = s.End
+	}
+	return result, nil
+}
+
+// Stroke 按端点和转角样式将曲线、虚线转换为非零填充轮廓
+// 入参: options 描边样式
+// 返回: GeometryPath 描边轮廓, error 无效参数或精度限制
+func (p GeometryPath) Stroke(options StrokeOptions) (GeometryPath, error) {
+	if options.MiterLimit == 0 && !options.MiterLimitSet {
+		options.MiterLimit = defaultMiterLimit
+	}
+	return (DefaultBackend{}).Stroke(p, options)
+}
+
+// Transform 精确变换控制点和椭圆轴，退化弧沿投影极值分段保留折返
+// 入参: matrix 仿射变换
+// 返回: GeometryPath 独立路径, error 无效路径或数值溢出
+func (p GeometryPath) Transform(matrix Matrix) (GeometryPath, error) {
+	if err := p.validate(); err != nil {
+		return nil, err
+	}
+	if !finite(matrix.a) || !finite(matrix.b) || !finite(matrix.c) || !finite(matrix.d) || !finite(matrix.e) || !finite(matrix.f) {
+		return nil, fmt.Errorf("invalid geometry transform")
+	}
+	if len(p) == 0 {
+		return nil, nil
+	}
+	if matrix == IdentityMatrix() {
+		hasArc := false
+		for _, s := range p {
+			if s.Verb == GeometryArc {
+				hasArc = true
+				break
+			}
+		}
+		if !hasArc {
+			result := make(GeometryPath, len(p))
+			var start Point
+			for i, s := range p {
+				if s.Verb == GeometryMove {
+					start = s.End
+				} else if s.Verb == GeometryClose {
+					s.End = start
+				}
+				result[i] = s
+			}
+			return result, nil
+		}
+	}
+	matrixScale := math.Max(math.Max(math.Abs(matrix.a), math.Abs(matrix.b)), math.Max(math.Abs(matrix.c), math.Abs(matrix.d)))
+	determinant, _ := matrixProductSum(matrix.a, matrix.d, -matrix.b, matrix.c)
+	transform := func(pt Point) Point {
+		x, y := matrix.Transform(pt.X, pt.Y)
+		return Point{x, y}
+	}
+	result := make(GeometryPath, 0, len(p))
+	var current, start Point
+	for _, s := range p {
+		originalSegment := s
+		original := s.End
+		s.End = transform(s.End)
+		switch s.Verb {
+		case GeometryMove:
+			start = original
+		case GeometryQuad:
+			s.Control1 = transform(s.Control1)
+		case GeometryCubic:
+			s.Control1, s.Control2 = transform(s.Control1), transform(s.Control2)
+		case GeometryClose:
+			original, s.End = start, transform(start)
+		case GeometryArc:
+			a, err := centerArc(current, originalSegment)
+			if err != nil {
+				return nil, err
+			}
+			if current == original {
+				current = original
+				continue
+			}
+			if s.RadiusX == 0 || s.RadiusY == 0 {
+				s = GeometrySegment{Verb: GeometryLine, End: s.End}
+			} else {
+				a.center = transform(a.center)
+				a.u.X, a.u.Y = matrixVector(matrix, a.u.X, a.u.Y)
+				a.v.X, a.v.Y = matrixVector(matrix, a.v.X, a.v.Y)
+				scale := math.Max(math.Hypot(a.u.X, a.u.Y), math.Hypot(a.v.X, a.v.Y))
+				if !finite(scale) {
+					return nil, fmt.Errorf("arc transform overflow")
+				}
+				if scale == 0 {
+					if matrixScale != 0 {
+						return nil, fmt.Errorf("arc transform precision exhausted")
+					}
+					s = GeometrySegment{Verb: GeometryLine, End: s.End}
+				} else {
+					ux, uy, vx, vy := a.u.X/scale, a.u.Y/scale, a.v.X/scale, a.v.Y/scale
+					det := ux*vy - uy*vx
+					if determinant != 0 && det == 0 {
+						return nil, fmt.Errorf("arc transform precision exhausted")
+					}
+					if determinant == 0 {
+						var fractions []float64
+						angles := [2]float64{math.Atan2(a.v.X, a.u.X), math.Atan2(a.v.Y, a.u.Y)}
+						for _, base := range angles {
+							if f := a.fraction(base); f > 0 && f < 1 {
+								fractions = append(fractions, f)
+							}
+							if f := a.fraction(base + math.Pi); f > 0 && f < 1 {
+								fractions = append(fractions, f)
+							}
+						}
+						slices.Sort(fractions)
+						for _, f := range slices.Compact(fractions) {
+							result = append(result, GeometrySegment{Verb: GeometryLine, End: a.point(a.theta + f*a.delta)})
+						}
+						s = GeometrySegment{Verb: GeometryLine, End: s.End}
+					} else {
+						xx, yy, xy := ux*ux+vx*vx, uy*uy+vy*vy, ux*uy+vx*vy
+						radius := math.Sqrt((xx + yy + math.Hypot(xx-yy, 2*xy)) / 2)
+						s.RadiusX, s.RadiusY = scale*radius, scale*math.Abs(det)/radius
+						if s.RadiusY == 0 {
+							return nil, fmt.Errorf("arc transform precision exhausted")
+						}
+						s.Rotation = math.Atan2(2*xy, xx-yy) * 90 / math.Pi
+						if det < 0 {
+							s.Sweep = !s.Sweep
+						}
+					}
+				}
+			}
+		}
+		result = append(result, s)
+		current = original
+	}
+	if err := result.validate(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// encode 按目标格式写入路径，圆弧标志采用两种格式均支持的0和1
+// 入参: svg 是否使用SVG指令
+// 返回: string 路径数据, error 不支持的路径指令
+func (p GeometryPath) encode(svg bool) (string, error) {
+	if len(p) == 0 {
+		return "", nil
+	}
+	buf := make([]byte, 0, len(p)*24)
+	out, err := appendGeometryPath(buf, p, svg)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// validate 校验公共路径指令、子路径起点和有限坐标
+// 返回: error 无效路径
+func (p GeometryPath) validate() error {
+	started := false
+	for _, s := range p {
+		switch s.Verb {
+		case GeometryMove:
+			started = true
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return fmt.Errorf("non-finite geometry coordinate")
+			}
+		case GeometryLine:
+			if !started {
+				return fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return fmt.Errorf("non-finite geometry coordinate")
+			}
+		case GeometryQuad:
+			if !started {
+				return fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) {
+				return fmt.Errorf("non-finite geometry coordinate")
+			}
+		case GeometryCubic:
+			if !started {
+				return fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) || !finite(s.Control1.X) || !finite(s.Control1.Y) || !finite(s.Control2.X) || !finite(s.Control2.Y) {
+				return fmt.Errorf("non-finite geometry coordinate")
+			}
+		case GeometryArc:
+			if !finite(s.RadiusX) || !finite(s.RadiusY) || !finite(s.Rotation) || s.RadiusX < 0 || s.RadiusY < 0 {
+				return fmt.Errorf("invalid arc parameters")
+			}
+			if !started {
+				return fmt.Errorf("geometry path must start with move")
+			}
+			if !finite(s.End.X) || !finite(s.End.Y) {
+				return fmt.Errorf("non-finite geometry coordinate")
+			}
+		case GeometryClose:
+			if !started {
+				return fmt.Errorf("geometry path must start with move")
+			}
+		default:
+			return fmt.Errorf("unsupported geometry command %d", s.Verb)
+		}
+	}
+	return nil
+}
+
+// point 计算椭圆参数对应的坐标
+// 入参: angle 参数角
+// 返回: Point 椭圆上的点
+func (a geometryArc) point(angle float64) Point {
+	s, c := math.Sincos(angle)
+	return Point{a.center.X + a.u.X*c + a.v.X*s, a.center.Y + a.u.Y*c + a.v.Y*s}
+}
+
+// fraction 判断参数角是否位于有向弧段内
+// 入参: angle 参数角
+// 返回: float64 弧段比例
+func (a geometryArc) fraction(angle float64) float64 {
+	d := math.Mod(angle-a.theta, 2*math.Pi)
+	if a.delta > 0 && d < 0 {
+		d += 2 * math.Pi
+	} else if a.delta < 0 && d > 0 {
+		d -= 2 * math.Pi
+	}
+	return d / a.delta
+}
+
+// init 初始化描边保守外接矩形单遍追踪器
+// 入参: opts 描边选项
+func (t *directStrokeBoundsTracker) init(opts StrokeOptions) {
+	t.opts = opts
+	t.active = true
+	t.half = opts.Width / 2
+	t.endPad = 0
+	if opts.Cap == "Round" || opts.Cap == "Square" {
+		t.endPad = t.half
+	}
+	t.segOnly = true
+	t.expectLine = false
+	t.segInvalid = false
+	t.segCount = 0
+	t.rectOK = true
+	t.rectClosed = false
+	t.rectN = 0
+}
+
+// moveTo 记录变换后的MoveTo顶点
+// 入参: x 横坐标, y 纵坐标
+func (t *directStrokeBoundsTracker) moveTo(x, y float64) {
+	if !t.active {
+		return
+	}
+	if t.segOnly {
+		if t.expectLine {
+			t.segOnly = false
+		} else {
+			t.m0x, t.m0y = x, y
+			t.expectLine = true
+		}
+	}
+	if t.rectOK {
+		if t.rectN == 0 && !t.rectClosed {
+			t.rectPts[0] = Point{X: x, Y: y}
+			t.rectN = 1
+		} else {
+			t.rectOK = false
+		}
+	}
+}
+
+// lineTo 记录变换后的LineTo顶点并增量累积独立线段描边外接矩形
+// 入参: x 横坐标, y 纵坐标
+func (t *directStrokeBoundsTracker) lineTo(x, y float64) {
+	if !t.active {
+		return
+	}
+	if t.segOnly {
+		if !t.expectLine {
+			t.segOnly = false
+		} else {
+			t.expectLine = false
+			dx, dy := x-t.m0x, y-t.m0y
+			var sx0, sy0, sx1, sy1 float64
+			switch {
+			case dx == 0 && dy == 0:
+				sx0, sy0, sx1, sy1 = t.m0x-t.endPad, t.m0y-t.endPad, t.m0x+t.endPad, t.m0y+t.endPad
+			case dy == 0:
+				sx0, sx1 = min(t.m0x, x)-t.endPad, max(t.m0x, x)+t.endPad
+				sy0, sy1 = t.m0y-t.half, t.m0y+t.half
+			case dx == 0:
+				sx0, sx1 = t.m0x-t.half, t.m0x+t.half
+				sy0, sy1 = min(t.m0y, y)-t.endPad, max(t.m0y, y)+t.endPad
+			default:
+				length := math.Hypot(dx, dy)
+				if !finite(length) || length == 0 {
+					t.segInvalid = true
+					t.segOnly = false
+				} else {
+					tx, ty := dx/length, dy/length
+					radX, radY := math.Abs(ty)*t.half, math.Abs(tx)*t.half
+					switch t.opts.Cap {
+					case "Round":
+						radX, radY = t.half, t.half
+					case "Square":
+						radX += math.Abs(tx) * t.half
+						radY += math.Abs(ty) * t.half
+					}
+					sx0, sx1 = min(t.m0x, x)-radX, max(t.m0x, x)+radX
+					sy0, sy1 = min(t.m0y, y)-radY, max(t.m0y, y)+radY
+				}
+			}
+			if t.segOnly {
+				if t.segCount == 0 {
+					t.sMinX, t.sMinY, t.sMaxX, t.sMaxY = sx0, sy0, sx1, sy1
+				} else {
+					t.sMinX, t.sMinY = min(t.sMinX, sx0), min(t.sMinY, sy0)
+					t.sMaxX, t.sMaxY = max(t.sMaxX, sx1), max(t.sMaxY, sy1)
+				}
+				t.segCount++
+			}
+		}
+	}
+	if t.rectOK {
+		if !t.rectClosed && t.rectN >= 1 && t.rectN < 5 {
+			t.rectPts[t.rectN] = Point{X: x, Y: y}
+			t.rectN++
+		} else {
+			t.rectOK = false
+		}
+	}
+}
+
+// curveTo 标记路径含曲线段，退出纯线段与轴对齐矩形快路
+func (t *directStrokeBoundsTracker) curveTo() {
+	if !t.active {
+		return
+	}
+	t.segOnly = false
+	t.rectOK = false
+}
+
+// closePath 标记子路径闭合
+func (t *directStrokeBoundsTracker) closePath() {
+	if !t.active {
+		return
+	}
+	t.segOnly = false
+	if t.rectOK {
+		if !t.rectClosed && (t.rectN == 4 || t.rectN == 5) {
+			t.rectClosed = true
+		} else {
+			t.rectOK = false
+		}
+	}
+}
+
+// finish 结合路径控制点范围输出最终精确保守描边外接矩形
+// 入参: minX 最小横坐标, minY 最小纵坐标, maxX 最大横坐标, maxY 最大纵坐标
+// 返回: Box 描边保守外接矩形, bool 是否成功计算有限范围
+func (t *directStrokeBoundsTracker) finish(minX, minY, maxX, maxY float64) (Box, bool) {
+	if !t.active || !finite(t.opts.Width) || t.opts.Width < 0 || t.segInvalid {
+		return Box{}, false
+	}
+	if t.opts.Width == 0 {
+		out := Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+		if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+			return Box{}, false
+		}
+		return out, true
+	}
+	if t.segOnly && !t.expectLine && t.segCount > 0 {
+		w, h := t.sMaxX-t.sMinX, t.sMaxY-t.sMinY
+		if !finite(t.sMinX) || !finite(t.sMinY) || !finite(w) || !finite(h) {
+			return Box{}, false
+		}
+		return Box{X: t.sMinX, Y: t.sMinY, W: w, H: h}, true
+	}
+	if t.rectOK && (t.rectN == 4 || t.rectN == 5 && t.rectPts[4] == t.rectPts[0]) {
+		a, p1, c, d := t.rectPts[0], t.rectPts[1], t.rectPts[2], t.rectPts[3]
+		if a.X != c.X && a.Y != c.Y && (a.X == p1.X && p1.Y == c.Y && c.X == d.X && d.Y == a.Y || a.Y == p1.Y && p1.X == c.X && c.Y == d.Y && d.X == a.X) {
+			rw, rh := math.Abs(c.X-a.X), math.Abs(c.Y-a.Y)
+			out := Box{X: min(a.X, c.X) - t.half, Y: min(a.Y, c.Y) - t.half, W: rw + t.opts.Width, H: rh + t.opts.Width}
+			if !finite(rw) || !finite(rh) || !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+				return Box{}, false
+			}
+			return out, true
+		}
+	}
+	factor := 1.0
+	if t.opts.Cap == "Square" {
+		factor = math.Sqrt2
+	}
+	if t.opts.Join != "Round" && t.opts.Join != "Bevel" {
+		ml := t.opts.MiterLimit
+		if ml <= 0 && !t.opts.MiterLimitSet {
+			ml = defaultMiterLimit
+		} else if !finite(ml) {
+			return Box{}, false
+		} else if ml < 1 {
+			ml = max(defaultMiterLimit, 10.0)
+		}
+		if ml > factor {
+			factor = ml
+		}
+	}
+	margin := t.half * factor
+	if !finite(margin) {
+		return Box{}, false
+	}
+	out := Box{X: minX - margin, Y: minY - margin, W: (maxX - minX) + 2*margin, H: (maxY - minY) + 2*margin}
+	if !finite(out.X) || !finite(out.Y) || !finite(out.W) || !finite(out.H) {
+		return Box{}, false
+	}
+	return out, true
 }

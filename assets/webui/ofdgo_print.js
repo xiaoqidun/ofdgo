@@ -18,6 +18,7 @@ export class PrintDialog {
 		this.settings = new WeakMap();
 		this.queue = Promise.resolve();
 		this.sequence = 0;
+		this.runningSequence = 0;
 		this.urls = [];
 		this.previewURL = null;
 		this.previewOwned = false;
@@ -302,7 +303,7 @@ export class PrintDialog {
 			? this.el.Paper.value
 			: previousOption?.dataset.width ? `${previousOption.dataset.width},${previousOption.dataset.height}` : this.el.Paper.value;
 		this.layout = this.job = this.profile = null;
-		this.previewCache = null;
+		this.clearPreviewCache();
 		this.loading = true;
 		this.status();
 		this.controls();
@@ -727,6 +728,7 @@ export class PrintDialog {
 		const sequence = this.sequence, context = this.context;
 		const job = this.job;
 		this.running = "print";
+		this.runningSequence = sequence;
 		this.controls();
 		this.status("正在等待打印", true);
 		const previous = printQueue;
@@ -735,8 +737,9 @@ export class PrintDialog {
 		await previous;
 		if (!this.current(sequence)) {
 			release();
-			if (this.running === "print") {
+			if (this.running === "print" && this.runningSequence === sequence) {
 				this.running = false;
+				this.runningSequence = 0;
 				if (!this.destroyed) this.controls();
 			}
 			return;
@@ -935,6 +938,7 @@ export class PrintDialog {
 		this.releasePrint?.();
 		this.releasePrint = null;
 		this.waiting = this.running = false;
+		this.runningSequence = 0;
 		if (this.pendingPreviewCleanup) {
 			this.pendingPreviewCleanup = false;
 			this.clearPreviewCache();
@@ -965,6 +969,7 @@ export class PrintDialog {
 		}[format];
 		const name = `${sanitizeFileName(stripDocumentExtensions(context.name), "OFDGo")}-打印${spec.ext}`;
 		this.running = "pdf";
+		this.runningSequence = sequence;
 		this.controls();
 		this.status("正在生成文件", true);
 		let file = null;
@@ -984,8 +989,9 @@ export class PrintDialog {
 			if (this.current(sequence)) this.status(error.name === "AbortError" ? "导出已取消" : error.message);
 		} finally {
 			await this.release?.(file);
-			if (this.running === "pdf") {
+			if (this.running === "pdf" && this.runningSequence === sequence) {
 				this.running = false;
+				this.runningSequence = 0;
 				if (!this.destroyed) this.controls();
 			}
 		}

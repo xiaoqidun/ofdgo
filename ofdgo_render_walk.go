@@ -108,37 +108,6 @@ type PageTransparencyGroups interface {
 	EndTransparencyGroup()
 }
 
-// clipEmpty 判断当前渲染状态是否已被完全裁剪为空
-// 返回: bool 是否空裁剪
-func (s RenderState) clipEmpty() bool {
-	if s.Clip != nil {
-		return len(*s.Clip) == 0
-	}
-	return s.HasClipRect && (s.ClipRect.W <= 0 || s.ClipRect.H <= 0)
-}
-
-// hasAnyClip 判断当前渲染状态是否携带路径裁剪或轴对齐矩形裁剪
-// 返回: bool 是否存在裁剪
-func (s RenderState) hasAnyClip() bool {
-	return s.Clip != nil || s.HasClipRect
-}
-
-// materializeClip 按需将轴对齐矩形裁剪物化为路径指针，已有路径裁剪时零分配直通返回
-// 返回: *GeometryPath 页面坐标裁剪路径
-func (s RenderState) materializeClip() *GeometryPath {
-	if s.Clip != nil {
-		return s.Clip
-	}
-	if !s.HasClipRect {
-		return nil
-	}
-	if s.ClipRect.W <= 0 || s.ClipRect.H <= 0 {
-		return new(GeometryPath)
-	}
-	rect := geometryRectangle(s.ClipRect)
-	return &rect
-}
-
 // visitorSupportsClipRect 判断页面访问器是否直接消费RenderState.ClipRect零分配矩形裁剪快轨
 // 入参: visitor 页面访问器
 // 返回: bool 是否支持ClipRect值快轨
@@ -239,20 +208,6 @@ func pathControlBoundsFast(path GeometryPath) (Box, bool) {
 		return Box{}, true
 	}
 	return Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, true
-}
-
-// isDefaultGeometry 判断渲染器当前是否使用内置默认几何后端
-// 返回: bool 是否为内置默认几何后端
-func (r *Renderer) isDefaultGeometry() bool {
-	if r == nil {
-		return false
-	}
-	switch r.backends.Geometry.(type) {
-	case DefaultBackend, *DefaultBackend:
-		return true
-	default:
-		return false
-	}
 }
 
 // pageIncludesHidden 查询访问器是否需要分析隐藏内容，不改变渲染器配置
@@ -425,6 +380,51 @@ func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transpare
 		(*cache)[img] = transparentEdgeResult{img: padded, pad: pad}
 	}
 	return padded, pad, nil
+}
+
+// clipEmpty 判断当前渲染状态是否已被完全裁剪为空
+// 返回: bool 是否空裁剪
+func (s RenderState) clipEmpty() bool {
+	if s.Clip != nil {
+		return len(*s.Clip) == 0
+	}
+	return s.HasClipRect && (s.ClipRect.W <= 0 || s.ClipRect.H <= 0)
+}
+
+// hasAnyClip 判断当前渲染状态是否携带路径裁剪或轴对齐矩形裁剪
+// 返回: bool 是否存在裁剪
+func (s RenderState) hasAnyClip() bool {
+	return s.Clip != nil || s.HasClipRect
+}
+
+// materializeClip 按需将轴对齐矩形裁剪物化为路径指针，已有路径裁剪时零分配直通返回
+// 返回: *GeometryPath 页面坐标裁剪路径
+func (s RenderState) materializeClip() *GeometryPath {
+	if s.Clip != nil {
+		return s.Clip
+	}
+	if !s.HasClipRect {
+		return nil
+	}
+	if s.ClipRect.W <= 0 || s.ClipRect.H <= 0 {
+		return new(GeometryPath)
+	}
+	rect := geometryRectangle(s.ClipRect)
+	return &rect
+}
+
+// isDefaultGeometry 判断渲染器当前是否使用内置默认几何后端
+// 返回: bool 是否为内置默认几何后端
+func (r *Renderer) isDefaultGeometry() bool {
+	if r == nil {
+		return false
+	}
+	switch r.backends.Geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
 }
 
 // WalkPage 按模板、图层、注解和印章顺序访问页面，不依赖任何绘图库

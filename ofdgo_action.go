@@ -190,6 +190,59 @@ func resolveActionURI(action URI) string {
 	return base.ResolveReference(target).String()
 }
 
+// validRegionCommandType 校验动作区域路径绘制指令是否属于GB/T33190标准白名单
+// 入参: kind 绘制指令类型
+// 返回: bool 是否合法
+func validRegionCommandType(kind string) bool {
+	switch kind {
+	case "Move", "Line", "QuadraticBezier", "CubicBezier", "Arc", "Close":
+		return true
+	default:
+		return false
+	}
+}
+
+// float64Ptr 返回指向浮点值的独立指针
+// 入参: value 浮点数值
+// 返回: *float64 独立指针
+func float64Ptr(value float64) *float64 {
+	return &value
+}
+
+// cloneFloat64Ptr 复制浮点指针，nil原样返回
+// 入参: value 原浮点指针
+// 返回: *float64 独立副本
+func cloneFloat64Ptr(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	v := *value
+	return &v
+}
+
+// float64PtrEqual 比较两个浮点指针的省略状态与数值是否一致
+// 入参: left 左侧指针, right 右侧指针
+// 返回: bool 是否相等
+func float64PtrEqual(left, right *float64) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+// destEqual 比较两个跳转目标的值语义是否完全一致
+// 入参: left 左侧目标, right 右侧目标
+// 返回: bool 是否相等
+func destEqual(left, right Dest) bool {
+	return left.Type == right.Type &&
+		left.PageID == right.PageID &&
+		float64PtrEqual(left.Left, right.Left) &&
+		float64PtrEqual(left.Right, right.Right) &&
+		float64PtrEqual(left.Top, right.Top) &&
+		float64PtrEqual(left.Bottom, right.Bottom) &&
+		float64PtrEqual(left.Zoom, right.Zoom)
+}
+
 // UnmarshalXML 读取事件、区域和动作内容，忽略外部同名节点
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解析错误
@@ -354,18 +407,6 @@ func (region *Region) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error
 		}
 		return d.DecodeElement(&region.Area, &node)
 	})
-}
-
-// validRegionCommandType 校验动作区域路径绘制指令是否属于GB/T33190标准白名单
-// 入参: kind 绘制指令类型
-// 返回: bool 是否合法
-func validRegionCommandType(kind string) bool {
-	switch kind {
-	case "Move", "Line", "QuadraticBezier", "CubicBezier", "Arc", "Close":
-		return true
-	default:
-		return false
-	}
 }
 
 // UnmarshalXML 按原顺序读取区域指令，外部同名节点及非法指令不参与路径绘制
@@ -574,47 +615,6 @@ func (r *Renderer) actionLinkRegion(source actionSource, action Action) (Box, st
 	}
 	outline, err := path.SVG()
 	return box, outline, err
-}
-
-// float64Ptr 返回指向浮点值的独立指针
-// 入参: value 浮点数值
-// 返回: *float64 独立指针
-func float64Ptr(value float64) *float64 {
-	return &value
-}
-
-// cloneFloat64Ptr 复制浮点指针，nil原样返回
-// 入参: value 原浮点指针
-// 返回: *float64 独立副本
-func cloneFloat64Ptr(value *float64) *float64 {
-	if value == nil {
-		return nil
-	}
-	v := *value
-	return &v
-}
-
-// float64PtrEqual 比较两个浮点指针的省略状态与数值是否一致
-// 入参: left 左侧指针, right 右侧指针
-// 返回: bool 是否相等
-func float64PtrEqual(left, right *float64) bool {
-	if left == nil || right == nil {
-		return left == right
-	}
-	return *left == *right
-}
-
-// destEqual 比较两个跳转目标的值语义是否完全一致
-// 入参: left 左侧目标, right 右侧目标
-// 返回: bool 是否相等
-func destEqual(left, right Dest) bool {
-	return left.Type == right.Type &&
-		left.PageID == right.PageID &&
-		float64PtrEqual(left.Left, right.Left) &&
-		float64PtrEqual(left.Right, right.Right) &&
-		float64PtrEqual(left.Top, right.Top) &&
-		float64PtrEqual(left.Bottom, right.Bottom) &&
-		float64PtrEqual(left.Zoom, right.Zoom)
 }
 
 // effective 复制跳转目标的独立指针副本，避免外部修改污染原始声明
