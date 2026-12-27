@@ -5056,15 +5056,17 @@ const AI_TOOLS = [
 						for (const tid of remainingPlain) {
 							assertOpScope("text", [tid]);
 							const plainObj = objMap.get(tid);
-							let curSize = ptToMM(args.fontSize);
-							if (!curSize && plainObj?.size) curSize = plainObj.size;
-							const effSize = curSize || ptToMM(10.5);
+							const explicitSize = ptToMM(args.fontSize);
+							const effSize = explicitSize || plainObj?.size || ptToMM(10.5);
+							const sizeChanged = Boolean(explicitSize && plainObj?.size && Math.abs(explicitSize - plainObj.size) > 1e-4);
+							const hasLayoutChange = args.align !== undefined || args.lineHeight !== undefined || args.letterSpacing !== undefined;
+							const needReflow = Boolean(sizeChanged || hasLayoutChange || plainObj?.capabilities?.layoutKnown);
 							const op = {
 								op: "text",
 								id: tid,
 								text: nextText,
 								size: effSize,
-								reflow: true,
+								reflow: needReflow,
 								...(explicitFontBytes ? { fontData: explicitFontBytes } : {}),
 								...(args.color ? { color: String(args.color) } : {}),
 							};
@@ -5430,12 +5432,26 @@ const AI_TOOLS = [
 			}
 			if (ops.length) {
 				const attemptedFonts = new Set();
+				let retriedReflow = false;
 				let ok = false;
 				while (true) {
 					try {
 						ok = await ctx.changeDocument("ofdgoApplyObjectOps", pageIdx, ops);
 						break;
 					} catch (err) {
+						if (!retriedReflow && err?.reasonCode === "layoutRequired") {
+							let upgraded = false;
+							for (const op of ops) {
+								if (op.op === "text" && !op.reflow) {
+									op.reflow = true;
+									upgraded = true;
+								}
+							}
+							if (upgraded) {
+								retriedReflow = true;
+								continue;
+							}
+						}
 						const fontID = err?.missingGlyphs?.fontID;
 						if (!fontID || attemptedFonts.has(fontID) || !fontRecoverySpecs.length) throw formatMissingGlyphError(err);
 						attemptedFonts.add(fontID);

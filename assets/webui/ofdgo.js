@@ -11423,6 +11423,7 @@ async function loadWASM(tab = documentTab()) {
 				} else {
 					const err = new Error(missingGlyphMessage(data.missingGlyphs) || (data.reasonCode === "layoutRequired" ? "跨段或换行修改需先设置段落排版" : data.error));
 					err.code = data.code;
+					err.reasonCode = data.reasonCode;
 					if (data.errorName) err.name = data.errorName;
 					err.missingGlyphs = data.missingGlyphs;
 					if (data.canceled || request.canceled) {

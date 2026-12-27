@@ -1172,6 +1172,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 			e.restoreResources(rollback)
 		}
 	}()
+	before := cloneEditorData(*object.TextObject)
 	reflow := style.Reflow
 	if reflow {
 		if object.TextObject.ReadDirection != 0 || object.TextObject.CharDirection != 0 {
@@ -1187,7 +1188,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		if capability.LayoutKnown {
 			_, layout = object.TextObject.TextLayout()
 		}
-		if err := e.LayoutText(object.TextObject, value, layout); err != nil {
+		if err := e.layoutTextPreservingOrigin(object.TextObject, value, layout, before); err != nil {
 			return err
 		}
 		style.Font, style.Size = "", 0
@@ -1209,7 +1210,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 	}
 	if capability.LayoutKnown {
 		_, layout := text.TextLayout()
-		err = e.LayoutText(text, value, layout)
+		err = e.layoutTextPreservingOrigin(text, value, layout, before)
 	} else {
 		err = e.RewriteText(text, value)
 	}
@@ -2082,6 +2083,7 @@ func (e *Editor) styleTextObjects(objects []GraphicObject, style TextStyle) ([]G
 		}
 		updates[i] = cloneEditorData(object)
 		text := updates[i].TextObject
+		before := cloneEditorData(*text)
 		value, layout := text.TextLayout()
 		known := e.objectOrigin(id) == nil || text.layout != nil
 		if style.Reflow {
@@ -2107,7 +2109,7 @@ func (e *Editor) styleTextObjects(objects []GraphicObject, style TextStyle) ([]G
 			text.Size = style.Size
 		}
 		if known && (fontChanged || sizeChanged || style.Reflow) {
-			if err := e.LayoutText(text, value, layout); err != nil {
+			if err := e.layoutTextPreservingOrigin(text, value, layout, before); err != nil {
 				return nil, err
 			}
 		}
@@ -2831,4 +2833,69 @@ func (e *Editor) findNewPageCompositeID(page int, before map[string]bool) string
 		}
 	}
 	return ""
+}
+
+// textObjectOriginOffset 计算已有文字对象相对默认排版的水平与顶部基线偏移
+// 入参: before 原文字对象快照, nextLayout 目标段落选项
+// 返回: float64 水平偏移dx, float64 垂直基线偏移dy, bool 是否存在有效原始坐标
+func (e *Editor) textObjectOriginOffset(before TextObject, nextLayout TextLayout) (float64, float64, bool) {
+	if len(before.TextCode) == 0 {
+		return 0, 0, false
+	}
+	resolved := textCodeOrigins(before.TextCode, 0)
+	origin, err := creationNumbers(resolved[0].X+" "+resolved[0].Y, 2)
+	if err != nil {
+		return 0, 0, false
+	}
+	oldBaseline := before.Size
+	if font, fErr := e.editorFont(before.Font); fErr == nil && font.UnitsPerEm() > 0 {
+		asc, _, _ := font.VerticalMetrics()
+		oldBaseline = float64(asc) * before.Size / float64(font.UnitsPerEm())
+	}
+	dy := origin[1] - oldBaseline
+	if nextLayout.Align == "center" || nextLayout.Align == "right" || nextLayout.Align == "justify" || nextLayout.Align == "distributed" {
+		if !finite(dy) {
+			dy = 0
+		}
+		return 0, dy, true
+	}
+	oldValue, oldLayout := before.TextLayout()
+	baseX := oldLayout.LeftIndent + oldLayout.FirstLineIndent
+	probe := cloneEditorData(before)
+	if pErr := e.LayoutText(&probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
+		if px, parseErr := strconv.ParseFloat(probe.TextCode[0].X, 64); parseErr == nil && finite(px) {
+			baseX = px
+		}
+		if py, parseErr := strconv.ParseFloat(probe.TextCode[0].Y, 64); parseErr == nil && finite(py) {
+			dy = origin[1] - py
+		}
+	}
+	dx := origin[0] - baseX
+	if !finite(dx) {
+		dx = 0
+	}
+	if !finite(dy) {
+		dy = 0
+	}
+	return dx, dy, true
+}
+
+// layoutTextPreservingOrigin 按目标段落选项重排已有文字并保持原首行偏移与顶部锚点
+// 入参: obj 目标文字对象, value 新文本, layout 目标段落选项, before 重排前文字快照
+// 返回: error 排版或字形错误
+func (e *Editor) layoutTextPreservingOrigin(obj *TextObject, value string, layout TextLayout, before TextObject) error {
+	dx, dy, hasOrigin := e.textObjectOriginOffset(before, layout)
+	if err := e.LayoutText(obj, value, layout); err != nil {
+		return err
+	}
+	if !hasOrigin || len(obj.TextCode) == 0 || (math.Abs(dx) <= 1e-6 && math.Abs(dy) <= 1e-6) {
+		return nil
+	}
+	for i := range obj.TextCode {
+		code := &obj.TextCode[i]
+		cx, _ := strconv.ParseFloat(code.X, 64)
+		cy, _ := strconv.ParseFloat(code.Y, 64)
+		code.X, code.Y = ofdNumber(cx+dx), ofdNumber(cy+dy)
+	}
+	return nil
 }

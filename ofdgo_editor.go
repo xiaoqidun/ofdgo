@@ -1637,9 +1637,10 @@ func (e *Editor) UpdateText(page int, id, value, fontID string, size float64) er
 		return fmt.Errorf("object %q is not text", id)
 	}
 	object := copyEditorGraphicObject(layer.Objects[index])
+	before := cloneEditorData(*object.TextObject)
 	object.TextObject.Font, object.TextObject.Size = fontID, size
 	_, layout := object.TextObject.TextLayout()
-	if err := e.LayoutText(object.TextObject, value, layout); err != nil {
+	if err := e.layoutTextPreservingOrigin(object.TextObject, value, layout, before); err != nil {
 		return err
 	}
 	return e.UpdateObject(page, id, object)

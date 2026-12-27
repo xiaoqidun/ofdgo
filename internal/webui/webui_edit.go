@@ -5952,6 +5952,7 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		return nil, err
 	}
 	text := object.TextObject
+	before := *text
 	editor := e.currentEditor
 	customEditor := false
 	fontID := ""
@@ -5974,29 +5975,10 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		if fontID != "" {
 			text.Font = fontID
 		}
-		var x, y float64
-		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
-			x, _ = strconv.ParseFloat(text.TextCode[0].X, 64)
-			y, _ = strconv.ParseFloat(text.TextCode[0].Y, 64)
-		}
 		text.Size = args[4].Float()
 		_, layout := text.TextLayout()
-		if customEditor {
-			err = editor.LayoutText(text, args[2].String(), layout)
-		} else {
-			err = editor.LayoutTextAt(pageIndex, targetPath, text, args[2].String(), layout)
-		}
-		if err != nil {
+		if err = e.layoutTextPreservingOrigin(editor, pageIndex, targetPath, customEditor, text, args[2].String(), layout, before); err != nil {
 			return nil, err
-		}
-		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
-			baseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
-			for i := range text.TextCode {
-				code := &text.TextCode[i]
-				cx, _ := strconv.ParseFloat(code.X, 64)
-				cy, _ := strconv.ParseFloat(code.Y, 64)
-				code.X, code.Y = fmt.Sprint(cx+x), fmt.Sprint(cy+y-baseline)
-			}
 		}
 	} else {
 		if customEditor {
@@ -6595,6 +6577,7 @@ func (e *businessEngine) applyTextUpdate(args []platformValue) error {
 	if object.Type != "TextObject" || object.TextObject == nil {
 		return fmt.Errorf("object %q is not text", id)
 	}
+	before := *object.TextObject
 	if !isNilValue(args[3]) {
 		data, err := e.bytesFromJS(args[3])
 		if err != nil {
@@ -6632,7 +6615,7 @@ func (e *businessEngine) applyTextUpdate(args []platformValue) error {
 		}
 		object.TextObject.Size = args[4].Float()
 		_, layout := object.TextObject.TextLayout()
-		if err := e.currentEditor.LayoutText(object.TextObject, args[2].String(), layout); err != nil {
+		if err := e.layoutTextPreservingOrigin(e.currentEditor, page, ofdgo.ObjectPath{ID: id}, false, object.TextObject, args[2].String(), layout, before); err != nil {
 			return err
 		}
 	} else if len(args) > 4 && !isNilValue(args[4]) && args[4].Type() == platformTypeNumber {
@@ -6646,6 +6629,70 @@ func (e *businessEngine) applyTextUpdate(args []platformValue) error {
 		}
 	}
 	return e.currentEditor.UpdateObject(page, id, object)
+}
+
+// layoutTextPreservingOrigin 在WebUI重排已有文字对象时保留原始水平偏移与顶部基线锚点
+// 入参: editor 目标编辑器, page 页面索引, path 对象路径, customEditor 是否使用临时字体编辑器, text 目标文字对象, value 新文本, layout 目标排版选项, before 重排前文字快照
+// 返回: error 排版错误
+func (e *businessEngine) layoutTextPreservingOrigin(editor *ofdgo.Editor, page int, path ofdgo.ObjectPath, customEditor bool, text *ofdgo.TextObject, value string, layout ofdgo.TextLayout, before ofdgo.TextObject) error {
+	var originX, originY float64
+	hasOrigin := false
+	if len(before.TextCode) > 0 {
+		sx := strings.TrimSpace(before.TextCode[0].X)
+		sy := strings.TrimSpace(before.TextCode[0].Y)
+		var ox, oy float64
+		var xErr, yErr error
+		if sx != "" {
+			ox, xErr = strconv.ParseFloat(sx, 64)
+		}
+		if sy != "" {
+			oy, yErr = strconv.ParseFloat(sy, 64)
+		}
+		if xErr == nil && yErr == nil && !math.IsNaN(ox) && !math.IsInf(ox, 0) && !math.IsNaN(oy) && !math.IsInf(oy, 0) {
+			originX, originY, hasOrigin = ox, oy, true
+		}
+	}
+	var baseX, baseY float64
+	hasBase := false
+	if hasOrigin && e.currentEditor != nil {
+		probe := before
+		oldValue, oldLayout := before.TextLayout()
+		if pErr := e.currentEditor.LayoutTextAt(page, path, &probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
+			bx, xErr := strconv.ParseFloat(probe.TextCode[0].X, 64)
+			by, yErr := strconv.ParseFloat(probe.TextCode[0].Y, 64)
+			if xErr == nil && yErr == nil && !math.IsNaN(bx) && !math.IsInf(bx, 0) && !math.IsNaN(by) && !math.IsInf(by, 0) {
+				baseX, baseY, hasBase = bx, by, true
+			}
+		}
+	}
+	var err error
+	if customEditor {
+		err = editor.LayoutText(text, value, layout)
+	} else {
+		err = editor.LayoutTextAt(page, path, text, value, layout)
+	}
+	if err != nil || !hasOrigin || len(text.TextCode) == 0 {
+		return err
+	}
+	if !hasBase {
+		newY, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
+		baseX, baseY = 0, newY
+	}
+	dx, dy := originX-baseX, originY-baseY
+	if layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed" {
+		dx = 0
+	}
+	if math.Abs(dx) <= 1e-6 && math.Abs(dy) <= 1e-6 {
+		return nil
+	}
+	for i := range text.TextCode {
+		code := &text.TextCode[i]
+		cx, _ := strconv.ParseFloat(code.X, 64)
+		cy, _ := strconv.ParseFloat(code.Y, 64)
+		code.X = strconv.FormatFloat(cx+dx, 'f', -1, 64)
+		code.Y = strconv.FormatFloat(cy+dy, 'f', -1, 64)
+	}
+	return nil
 }
 
 // checkFontGlyphs 只检查候选字体，不注册资源或改变文档

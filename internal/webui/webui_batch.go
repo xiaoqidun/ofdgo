@@ -1287,6 +1287,7 @@ func (e *businessEngine) applyBatchTextOp(page int, ids []string, scope objectOp
 	if object.Type != "TextObject" || object.TextObject == nil {
 		return fmt.Errorf("object %q is not text", id)
 	}
+	before := *object.TextObject
 	if len(fontData) > 0 {
 		value := object.TextObject.Text()
 		if hasText {
@@ -1324,7 +1325,7 @@ func (e *businessEngine) applyBatchTextOp(page int, ids []string, scope objectOp
 		}
 		object.TextObject.Size = effSize
 		_, layout := object.TextObject.TextLayout()
-		if err := e.currentEditor.LayoutText(object.TextObject, textField.String(), layout); err != nil {
+		if err := e.layoutTextPreservingOrigin(e.currentEditor, page, ofdgo.ObjectPath{ID: id}, false, object.TextObject, textField.String(), layout, before); err != nil {
 			return err
 		}
 	} else if hasSize && size > 0 {
