@@ -194,6 +194,7 @@ func ooxContainerLimitsFromRuntime(rt *Runtime) (ooxgo.ContainerLimits, bool) {
 			MaxStreamPartBytes:  -1,
 			MaxRelsBytes:        -1,
 			MaxReaderTotalBytes: -1,
+			MaxDepth:            -1,
 		}, true
 	}
 	if maxEntry == 0 {
