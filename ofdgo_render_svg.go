@@ -406,7 +406,6 @@ type svgStrokeMergeKey struct {
 	join       string
 	miterLimit float64
 	clipID     string
-	crispEdges bool
 }
 
 // svgClipDef 保存原生SVG裁剪路径标识、路径数据与奇偶裁剪规则标志
@@ -2600,84 +2599,6 @@ func svgBorderHasMixedAlpha(pix []byte, stride, w, h int) bool {
 		}
 	}
 	return false
-}
-
-// svgIsCrispOrthoStroke 判断页面描边路径是否为适合启用crispEdges像素对齐的纯轴对齐不透明细实线
-// 入参: qOps 量化路径指令, compactOK 是否已量化, path 原始几何路径, c 描边颜色, options 描边选项
-// 返回: bool 是否应输出crispEdges渲染提示
-func svgIsCrispOrthoStroke(qOps []svgQuantOp, compactOK bool, path GeometryPath, c color.RGBA, options StrokeOptions) bool {
-	if c.A != 255 || len(options.Dashes) > 0 || options.Width <= 0 || options.Width > 0.40 {
-		return false
-	}
-	hasOrtho := false
-	if compactOK && len(qOps) > 0 {
-		var sx, sy, cx, cy int64
-		hasCur := false
-		for _, op := range qOps {
-			switch op.verb {
-			case GeometryMove:
-				sx, sy, cx, cy, hasCur = op.x, op.y, op.x, op.y, true
-			case GeometryLine:
-				if !hasCur {
-					return false
-				}
-				if op.x != cx && op.y != cy {
-					return false
-				}
-				if op.x != cx || op.y != cy {
-					hasOrtho = true
-				}
-				cx, cy = op.x, op.y
-			case GeometryClose:
-				if hasCur {
-					if sx != cx && sy != cy {
-						return false
-					}
-					if sx != cx || sy != cy {
-						hasOrtho = true
-					}
-					cx, cy = sx, sy
-				}
-			default:
-				return false
-			}
-		}
-		return hasOrtho
-	}
-	var sx, sy, cx, cy float64
-	hasCur := false
-	for _, seg := range path {
-		switch seg.Verb {
-		case GeometryMove:
-			sx, sy, cx, cy, hasCur = seg.End.X, seg.End.Y, seg.End.X, seg.End.Y, true
-		case GeometryLine:
-			if !hasCur {
-				return false
-			}
-			dx, dy := math.Abs(seg.End.X-cx), math.Abs(seg.End.Y-cy)
-			if dx > 1e-4 && dy > 1e-4 {
-				return false
-			}
-			if dx > 1e-4 || dy > 1e-4 {
-				hasOrtho = true
-			}
-			cx, cy = seg.End.X, seg.End.Y
-		case GeometryClose:
-			if hasCur {
-				dx, dy := math.Abs(sx-cx), math.Abs(sy-cy)
-				if dx > 1e-4 && dy > 1e-4 {
-					return false
-				}
-				if dx > 1e-4 || dy > 1e-4 {
-					hasOrtho = true
-				}
-				cx, cy = sx, sy
-			}
-		default:
-			return false
-		}
-	}
-	return hasOrtho
 }
 
 // reset 重置直出字形路径收集器并配置线性缩放矩阵与定点倍率
@@ -7058,14 +6979,13 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 	prec, scale := svgPrecisionScale(v.precision)
 	qOps, _, _, compactOK := svgInspectGeomPath(path, float64(scale), v.qOps)
 	v.qOps = qOps
-	crispEdges := svgIsCrispOrthoStroke(qOps, compactOK, path, c, options)
 	canMergeStroke := (!v.hasObjects || v.suppressObjects > 0) && v.pathMerge.Mode != SVGPathMergeOff && c.A == 255 && len(options.Dashes) == 0 && compactOK && len(qOps) > 0 && len(qOps) <= 16 && qOps[0].verb == GeometryMove
 	if canMergeStroke {
 		ml := options.MiterLimit
 		if ml <= 0 && !options.MiterLimitSet {
 			ml = defaultMiterLimit
 		}
-		key := svgStrokeMergeKey{color: c, width: options.Width, cap: options.Cap, join: options.Join, miterLimit: ml, clipID: clipID, crispEdges: crispEdges}
+		key := svgStrokeMergeKey{color: c, width: options.Width, cap: options.Cap, join: options.Join, miterLimit: ml, clipID: clipID}
 		if v.pendingHasPath {
 			v.flushPendingPathOnly()
 		}
@@ -7177,9 +7097,6 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 				output = append(output, '"')
 			}
 		}
-	}
-	if crispEdges {
-		output = append(output, ` shape-rendering="crispEdges"`...)
 	}
 	output = append(output, '/', '>')
 	if clipID != "" {
@@ -8606,9 +8523,6 @@ func (v *svgPageVisitor) flushPendingStrokePath() {
 			output = appendOFDNumber(output, key.miterLimit)
 			output = append(output, '"')
 		}
-	}
-	if key.crispEdges {
-		output = append(output, ` shape-rendering="crispEdges"`...)
 	}
 	output = append(output, '/', '>')
 	if key.clipID != "" {
