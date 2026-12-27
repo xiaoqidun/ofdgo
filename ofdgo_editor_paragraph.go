@@ -41,36 +41,39 @@ type TextParagraph struct {
 
 // paragraphCandidate 保存同容器内可用于段落聚类的横排文字候选信息
 type paragraphCandidate struct {
-	id                string
-	index             int
-	position          ObjectPosition
-	bounds            Box
-	baseline          float64
-	endBaseline       float64
-	left              float64
-	minLeft           float64
-	right             float64
-	lastRight         float64
-	hangRight         float64
-	size              float64
-	descent           float64
-	firstAdvance      float64
-	nativeWidth       float64
-	charGaps          int
-	text              string
-	color             uint32
-	bold              bool
-	leader            bool
-	nonSpaceCount     int
-	multiLine         bool
-	lineCount         int
-	autoSpaceHits     int
-	autoSpacePairs    int
-	punctCompHit      bool
-	hasFullWidthPunct bool
-	spaceExtraMin     float64
-	spaceExtraMax     float64
-	spaceExtraCount   int
+	id                 string
+	index              int
+	position           ObjectPosition
+	bounds             Box
+	baseline           float64
+	endBaseline        float64
+	left               float64
+	minLeft            float64
+	right              float64
+	lastRight          float64
+	rawLastRight       float64
+	hangRight          float64
+	size               float64
+	descent            float64
+	firstAdvance       float64
+	nativeWidth        float64
+	charGaps           int
+	trailingSpaceAdv   float64
+	trailingSpaceCount int
+	text               string
+	color              uint32
+	bold               bool
+	leader             bool
+	nonSpaceCount      int
+	multiLine          bool
+	lineCount          int
+	autoSpaceHits      int
+	autoSpacePairs     int
+	punctCompHit       bool
+	hasFullWidthPunct  bool
+	spaceExtraMin      float64
+	spaceExtraMax      float64
+	spaceExtraCount    int
 }
 
 // paragraphObstacle 保存同容器内可能阻断段落聚合的非文本对象范围
@@ -503,11 +506,16 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 					seg.descent = c.descent
 				}
 				if allSingleLine {
-					seg.nativeWidth += c.nativeWidth
-					seg.charGaps += c.charGaps
 					if k > segStart {
+						prevCand := candidates[row[k-1]]
+						if prevCand.trailingSpaceCount > 0 {
+							seg.nativeWidth += prevCand.trailingSpaceAdv
+							seg.charGaps += prevCand.trailingSpaceCount
+						}
 						seg.charGaps++
 					}
+					seg.nativeWidth += c.nativeWidth
+					seg.charGaps += c.charGaps
 				}
 				sb.WriteString(c.text)
 			}
@@ -1191,7 +1199,9 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(object.TextObject.CTM))
 				cand, valid := e.makeParagraphCandidate(id, entry.Position.Index, entry.Position, *resolved.TextObject, matrix)
 				if !valid {
-					batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+					if txt := object.TextObject.Text(); strings.TrimSpace(txt) != "" {
+						batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(txt)})
+					}
 					continue
 				}
 				batch.hasTextSeeds = true
@@ -1480,8 +1490,8 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 			}
 			cand, valid := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix)
 			if !valid {
-				if member.Bounds.W > 0 && member.Bounds.H > 0 {
-					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(member.Object.TextObject.Text())})
+				if txt := member.Object.TextObject.Text(); strings.TrimSpace(txt) != "" && member.Bounds.W > 0 && member.Bounds.H > 0 {
+					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(txt)})
 				}
 				continue
 			}
@@ -1825,8 +1835,8 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 				if idx == seedIdx {
 					return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
 				}
-				if member.Bounds.W > 0 && member.Bounds.H > 0 {
-					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(member.Object.TextObject.Text())})
+				if txt := member.Object.TextObject.Text(); strings.TrimSpace(txt) != "" && member.Bounds.W > 0 && member.Bounds.H > 0 {
+					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(txt)})
 				}
 				continue
 			}
@@ -1903,7 +1913,9 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 			if id == seedID {
 				return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
 			}
-			obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+			if txt := object.TextObject.Text(); strings.TrimSpace(txt) != "" {
+				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(txt)})
+			}
 			continue
 		}
 		if id == seedID {
@@ -2007,6 +2019,8 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 			multiLine = true
 			lineCount++
 			hasPrevChar = false
+			pendingSpaceAdv = 0
+			pendingSpaceCount = 0
 			continue
 		}
 		pt := points[i]
@@ -2068,13 +2082,15 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 			nonSpaceBounds = unionTextBox(nonSpaceBounds, charBox)
 		}
 	}
-	if !hasVisible || !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W <= 0 || bounds.H <= 0 {
+	if !hasVisible || nonSpaceCount == 0 || !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W <= 0 || bounds.H <= 0 {
 		return paragraphCandidate{}, false
 	}
 	fx, fy := m.Transform(firstPt.X, firstPt.Y)
+	rawLX, _ := m.Transform(lastPt.X, lastPt.Y)
+	rawLastRight := rawLX + lastAdv
 	endPt, endAdv := lastPt, lastAdv
 	effBounds := bounds
-	if nonSpaceCount > 0 && nonSpaceBounds.W > 0 && nonSpaceBounds.H > 0 {
+	if nonSpaceBounds.W > 0 && nonSpaceBounds.H > 0 {
 		endPt, endAdv = lastNonSpacePt, lastNonSpaceAdv
 		effBounds = Box{
 			X: bounds.X,
@@ -2087,7 +2103,7 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	lastRight := lx + endAdv
 	right := math.Max(lastRight, effBounds.X+effBounds.W)
 	hangRight := right
-	if !multiLine && nonSpaceCount > 0 && isHangingEndPunct(lastNonSpaceRune) && lx < right {
+	if !multiLine && isHangingEndPunct(lastNonSpaceRune) && lx < right {
 		hangRight = lx
 	}
 	minLeft := math.Min(fx, effBounds.X)
@@ -2098,36 +2114,39 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		charGaps = effectiveChars - 1
 	}
 	return paragraphCandidate{
-		id:                id,
-		index:             index,
-		position:          pos,
-		bounds:            effBounds,
-		baseline:          fy,
-		endBaseline:       ly,
-		left:              fx,
-		minLeft:           minLeft,
-		right:             right,
-		lastRight:         lastRight,
-		hangRight:         hangRight,
-		size:              sizeMM,
-		descent:           descent,
-		firstAdvance:      firstAdv,
-		nativeWidth:       nativeWidth,
-		charGaps:          charGaps,
-		text:              text,
-		color:             colorKey,
-		bold:              t.Weight == 700,
-		leader:            isLeaderText(text),
-		nonSpaceCount:     nonSpaceCount,
-		multiLine:         multiLine,
-		lineCount:         lineCount,
-		autoSpaceHits:     autoSpaceHits,
-		autoSpacePairs:    autoSpacePairs,
-		punctCompHit:      punctCompHit,
-		hasFullWidthPunct: hasFullWidthPunct,
-		spaceExtraMin:     spaceExtraMin,
-		spaceExtraMax:     spaceExtraMax,
-		spaceExtraCount:   spaceExtraCount,
+		id:                 id,
+		index:              index,
+		position:           pos,
+		bounds:             effBounds,
+		baseline:           fy,
+		endBaseline:        ly,
+		left:               fx,
+		minLeft:            minLeft,
+		right:              right,
+		lastRight:          lastRight,
+		rawLastRight:       rawLastRight,
+		hangRight:          hangRight,
+		size:               sizeMM,
+		descent:            descent,
+		firstAdvance:       firstAdv,
+		nativeWidth:        nativeWidth,
+		charGaps:           charGaps,
+		trailingSpaceAdv:   pendingSpaceAdv,
+		trailingSpaceCount: pendingSpaceCount,
+		text:               text,
+		color:              colorKey,
+		bold:               t.Weight == 700,
+		leader:             isLeaderText(text),
+		nonSpaceCount:      nonSpaceCount,
+		multiLine:          multiLine,
+		lineCount:          lineCount,
+		autoSpaceHits:      autoSpaceHits,
+		autoSpacePairs:     autoSpacePairs,
+		punctCompHit:       punctCompHit,
+		hasFullWidthPunct:  hasFullWidthPunct,
+		spaceExtraMin:      spaceExtraMin,
+		spaceExtraMax:      spaceExtraMax,
+		spaceExtraCount:    spaceExtraCount,
 	}, true
 }
 
@@ -2296,8 +2315,8 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			if j > 0 {
 				prev := line.items[j-1]
 				gap := item.left - prev.right
-				if strings.HasSuffix(prev.text, " ") {
-					extra := item.left - prev.lastRight
+				if prev.trailingSpaceCount == 1 && strings.HasSuffix(prev.text, " ") {
+					extra := item.left - prev.rawLastRight
 					addSpaceExtra(extra, extra, 1)
 				}
 				prevTrim := strings.TrimRightFunc(prev.text, unicode.IsSpace)
@@ -2433,6 +2452,11 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 				compressPunct = true
 				break
 			}
+		}
+	}
+	if len(lines) == 1 && len(lines[0].items) > 0 {
+		if rawRight := lines[0].items[len(lines[0].items)-1].rawLastRight; rawRight > paraRight {
+			paraRight = rawRight
 		}
 	}
 	paraWidth := paragraphReflowWidth(lines, softWrapped, paraLeft, paraRight, firstIndent, letterSpacing, maxSize, autoSpace, compressPunct)

@@ -4675,7 +4675,10 @@ function flushPendingViewDetach(clearDOM = false) {
 		pageView.stashVisiblePagesForTabSwitch(pending.state, pending.snapshot);
 	}
 	pageView.releasePendingTabSwitchStash(pending.snapshot);
-	if (clearDOM) clearDocumentViewDOM();
+	if (clearDOM) {
+		clearDocumentViewDOM();
+		updateEditorTools();
+	}
 }
 
 function attachDocumentTab(tab) {
@@ -9043,8 +9046,8 @@ const LIGHT_EDIT_OPERATIONS = new Set([
 	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop",
 	"ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine", "ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle",
 	"ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects", "ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects",
-	"ofdgoInsertShape", "ofdgoInsertBarcode", "ofdgoUpdateBarcode", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects", "ofdgoApplyObjectOps",
-	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoChangePage", "ofdgoBatchPages", "ofdgoChangeInvoice",
+	"ofdgoInsertShape", "ofdgoInsertBarcode", "ofdgoUpdateBarcode", "ofdgoInsertText", "ofdgoInsertImage", "ofdgoReplaceImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable", "ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations", "ofdgoChangeSelection", "ofdgoChangeCompositeObjects", "ofdgoApplyObjectOps",
+	"ofdgoAppendFlowContent", "ofdgoWriteAnnotation", "ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoMoveOutline", "ofdgoReplaceText", "ofdgoRedactSearch", "ofdgoRedactRegions", "ofdgoChangePage", "ofdgoBatchPages", "ofdgoChangeInvoice",
 	"ofdgoUndo", "ofdgoRedo",
 ]);
 
@@ -11714,7 +11717,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.pageIndex = remote?.pageIndex || 0;
 		tab.initialLoad = true;
 		tab.opening = null;
-		tab.busy = false;
+		setBusy(false, "", 0, "", tab);
 		accepted = true;
 		if (isForegroundDocument(tab)) {
 			const openSeq = tab.state.openSeq;
@@ -11722,13 +11725,19 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 			if (tab.compatibilityPending && !tab.state.saving && !tab.state.wasmExited) {
 				const sentCompatibility = compatibilitySettings;
 				const compatResult = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
-				if (tab.closed || openSeq !== tab.state.openSeq) return;
+				if (tab.closed || openSeq !== tab.state.openSeq) {
+					if (!tab.closed && tab.status === STATUS.opening) tab.status = "文档已打开";
+					return;
+				}
 				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
 				if (compatResult?.reloaded && compatResult.doc) activeDoc = tab.state.doc = normalizeDocument(compatResult.doc);
 			}
 			if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) {
 				await openDocument({doc: activeDoc, pageIndex: tab.state.pageIndex, activateActions: true, resetScroll: true, openSeq});
 				if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) tab.initialLoad = false;
+				else if (!tab.closed && tab.status === STATUS.opening) tab.status = "文档已打开";
+			} else if (!tab.closed && tab.status === STATUS.opening) {
+				tab.status = "文档已打开";
 			}
 		}
 		else tab.status = "文档已打开";
@@ -12865,12 +12874,12 @@ async function openDocument(options = {}) {
 	const fastRestore = Boolean(options.restoreTab && !options.keepPreview && options.keepCache && initialDoc && !state.wasmExited && cachedHintPage && (!state.editing || !state.editorInfo || cachedHintPage.hasEditorObjects && (state.renderMode !== "svg" || cachedHintPage.hasObjectIDs)));
 	const deferTabSwitchBusy = Boolean(!options.keepPreview && initialDoc && !state.wasmExited && workspace.pendingViewDetach);
 	if (!fastRestore && !deferTabSwitchBusy && !options.silentBusy) {
-		options.keepPreview ? setBusy(true) : setBusy(true, "正在打开文档", 20, STATUS.opening);
+		options.keepPreview || initialDoc ? setBusy(true) : setBusy(true, "正在打开文档", 20, STATUS.opening);
 	}
 	let details;
 	let transitionThumbs = null;
 	try {
-		if (!options.keepPreview && !fastRestore && !deferTabSwitchBusy) {
+		if (!options.keepPreview && !fastRestore && !deferTabSwitchBusy && !initialDoc) {
 			setProgress("正在解析文档", 52);
 		}
 		if (openSeq !== state.openSeq) {
@@ -13046,14 +13055,31 @@ async function openDocument(options = {}) {
 				return;
 			}
 		}
+		const prePairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(pageIndex) : -1;
 		let preloadedRestore = false;
 		if (workspace.pendingViewDetach && !options.keepPreview && !fastRestore && pageCount > 0) {
-			const prePairIdx = state.pageLayout > 1 ? pageView.pairPageIndex(pageIndex) : -1;
 			const preTargets = prePairIdx >= 0 && prePairIdx !== pageIndex && prePairIdx < pageCount ? [pageIndex, prePairIdx] : [pageIndex];
 			await Promise.all(preTargets.map(idx => pageView.loadPageData(idx, { openSeq, priority: 0, view: true }).catch(() => null)));
 			if (openSeq !== state.openSeq) return;
 			const loadedPrimary = state.pageCache.get(pageIndex);
 			preloadedRestore = Boolean(loadedPrimary && !loadedPrimary.previewOnly && (!state.editing || !state.editorInfo || loadedPrimary.hasEditorObjects && (state.renderMode !== "svg" || loadedPrimary.hasObjectIDs)));
+		}
+		if ((options.keepPreview || fastRestore || preloadedRestore) && pageCount > 0) {
+			const bitmapTargets = [pageIndex];
+			if (prePairIdx >= 0 && prePairIdx !== pageIndex && prePairIdx < pageCount) bitmapTargets.push(prePairIdx);
+			if (state.continuous) {
+				if (pageIndex > 0) bitmapTargets.push(pageIndex - 1);
+				if (pageIndex + 1 < pageCount) bitmapTargets.push(pageIndex + 1);
+				if (prePairIdx >= 0 && prePairIdx + 1 < pageCount) bitmapTargets.push(prePairIdx + 1);
+			}
+			if (options.keepPreview && previewIDs?.length) {
+				for (const id of previewIDs) {
+					const idx = pageIndexByID(doc.pages, id);
+					if (idx >= 0) bitmapTargets.push(idx);
+				}
+			}
+			await pageView.predecodePageBitmaps(bitmapTargets, openSeq);
+			if (openSeq !== state.openSeq) return;
 		}
 		if (workspace.pendingViewDetach) {
 			const sameTab = workspace.pendingViewDetach.tab === tab;
@@ -22693,8 +22719,11 @@ function updateControls(options = {}) {
 }
 
 function updateEditorTools() {
-	if (el.viewerPanel.classList.contains("editing") !== state.editing) el.viewerPanel.classList.toggle("editing", state.editing);
-	if (el.app && el.app.classList.contains("is-editing") !== state.editing) el.app.classList.toggle("is-editing", state.editing);
+	const deferLayoutToggle = Boolean(workspace.pendingViewDetach);
+	if (!deferLayoutToggle) {
+		if (el.viewerPanel.classList.contains("editing") !== state.editing) el.viewerPanel.classList.toggle("editing", state.editing);
+		if (el.app && el.app.classList.contains("is-editing") !== state.editing) el.app.classList.toggle("is-editing", state.editing);
+	}
 	setDisabled(el.editButton, !state.doc || !state.ready || state.exporting || isBusyVisual() || Boolean(sealPreview || resourceManager.pick));
 	setAttr(el.editButton, "data-pressed", state.editing);
 	const editTitle = state.editing ? "阅读" : "编辑";
@@ -22702,8 +22731,10 @@ function updateEditorTools() {
 	const saveDisabled = !state.doc || !state.ready || state.exporting || state.saving || (!state.editorInfo && !state.ofdBytes);
 	setDisabled(el.saveButton, saveDisabled);
 	setDisabled(el.saveAsButton, saveDisabled);
-	setHidden(el.editorTools, !state.editing);
-	syncXLSXSheetBar();
+	if (!deferLayoutToggle) {
+		setHidden(el.editorTools, !state.editing);
+		syncXLSXSheetBar();
+	}
 	if (!state.editing) {
 		cancelScheduledObjectControlsUpdate();
 		headerFooterController.close();
@@ -23563,6 +23594,7 @@ function visibleXLSXSheets(doc = state.doc) {
 }
 
 function syncXLSXSheetBar() {
+	if (workspace.pendingViewDetach) return;
 	const bar = el.xlsxSheetBar;
 	if (!bar) return;
 	const wasHidden = bar.hidden;
@@ -24416,12 +24448,6 @@ async function flushAIBatch(tab, end = false) {
 				if (infoDirty) renderMeta();
 			}
 			await scrollToBatchTarget(currentOpenSeq);
-			if (batch.detailsChanged && isForegroundDocument(tab) && currentOpenSeq === tab.state.openSeq && tab.state.doc) {
-				batch.detailsChanged = false;
-				tab.state.doc.detailsUnchanged = false;
-				tab.state.doc.detailsPending = true;
-				loadDocumentDetails(currentOpenSeq);
-			}
 			if (isForegroundDocument(tab) && currentOpenSeq === tab.state.openSeq && el.annotationsTab.getAttribute("data-selected") === "true") {
 				await loadAnnotationSummary();
 			}
@@ -24481,15 +24507,21 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 		addTab: () => { const t = createDocumentTab(); copyApplicationPreferences(t.state); workspace.tabs.push(t); renderDocumentTabs(); return t; },
 		mountCreated: async (t, doc) => {
 			await ensureEditModules();
-			await openDocument({ doc, skipAutoFonts: true, silentBusy: true, openSeq: t.state.openSeq });
-			if (isForegroundDocument(t)) updateTextFonts(null, true);
-			else if (!t.closed) { clearTabPageCaches(t.state); await refreshDocumentTab(t); }
+			if (t.closed) return;
+			if (isForegroundDocument(t)) {
+				await openDocument({ doc, skipAutoFonts: true, silentBusy: true, openSeq: t.state.openSeq });
+				if (isForegroundDocument(t)) updateTextFonts(null, true);
+				else if (!t.closed) { clearTabPageCaches(t.state); await refreshDocumentTab(t); }
+			} else {
+				clearTabPageCaches(t.state);
+				await refreshDocumentTab(t);
+			}
 			updateWorkspaceDirty();
 		},
 		syncControls: updateControls,
 		exportDocument: async (t, format, indices = null, options = null) => {
 			const target = t || documentTab();
-			if (!target || target.closed || !target.state.doc) throw new Error("未开文档");
+			if (!target || target.closed || !target.state.doc) throw new Error("未打开文档");
 			if (!isForegroundDocument(target)) throw new Error("请先切换到目标文档标签后再导出");
 			if (target.aiBatch?.active) await flushAIBatch(target, false);
 			if (!workspace.exportFormats.length) await loadExportFormats(target).catch(() => {});

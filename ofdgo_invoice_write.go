@@ -367,14 +367,14 @@ func InvoiceFormats() []InvoiceFormat {
 }
 
 // DecodeInvoices 提取独立XML或XBRL中的发票，不执行联网或完整XSD验证
-// 入参: ctx 取消上下文，data 原始XML
+// 入参: ctx 取消上下文, data 原始XML
 // 返回: 提取结果及解析错误
 func DecodeInvoices(ctx context.Context, data []byte) (InvoiceReport, error) {
 	return parseInvoiceXML(ctx, data, InvoiceSource{})
 }
 
 // ValidateInvoice 检查已映射字段的词法、金额及可表达性，不替代税务业务或XSD验证
-// 入参: ctx 取消上下文，value 发票
+// 入参: ctx 取消上下文, value 发票
 // 返回: 字段诊断及取消错误
 func ValidateInvoice(ctx context.Context, value Invoice) ([]InvoiceIssue, error) {
 	ctx = invoiceWriteContext(ctx)
@@ -469,14 +469,14 @@ func ValidateInvoice(ctx context.Context, value Invoice) ([]InvoiceIssue, error)
 }
 
 // EncodeInvoice 从明确业务字段生成独立XML，不将提取摘要覆盖原始载荷
-// 入参: ctx 取消上下文，value 发票
+// 入参: ctx 取消上下文, value 发票
 // 返回: 结构化XML及创建错误
 func EncodeInvoice(ctx context.Context, value Invoice) ([]byte, error) {
 	return EncodeInvoiceWithOptions(ctx, value, InvoiceEncodingOptions{})
 }
 
 // EncodeInvoiceWithOptions 使用调用方指定的XBRL定义创建独立结构化文件
-// 入参: ctx 上下文，value 发票，options 分类标准入口、上下文及单位
+// 入参: ctx 上下文, value 发票, options 分类标准入口、上下文及单位
 // 返回: XML及创建错误
 func EncodeInvoiceWithOptions(ctx context.Context, value Invoice, options InvoiceEncodingOptions) ([]byte, error) {
 	ctx = invoiceWriteContext(ctx)
@@ -534,7 +534,7 @@ func EncodeInvoiceWithOptions(ctx context.Context, value Invoice, options Invoic
 }
 
 // PatchInvoice 精确修改已有事实叶节点，未知节点及其他字节保持不变
-// 入参: ctx 上下文，data 原始XML，changes 节点修改与原值或摘要前置条件
+// 入参: ctx 上下文, data 原始XML, changes 节点修改与原值或摘要前置条件
 // 返回: 修改后XML及路径、校验或取消错误
 func PatchInvoice(ctx context.Context, data []byte, changes []InvoiceFieldChange) ([]byte, error) {
 	ctx = invoiceWriteContext(ctx)
@@ -631,7 +631,7 @@ func PatchInvoice(ctx context.Context, data []byte, changes []InvoiceFieldChange
 }
 
 // UpdateInvoiceXML 更新指定候选的公共字段和明细，保留未映射原文及其他候选
-// 入参: ctx 上下文，data 原XML，invoiceIndex 候选序号，value 完整目标值
+// 入参: ctx 上下文, data 原XML, invoiceIndex 候选序号, value 完整目标值
 // 返回: 修改后XML及不可安全表达的修改错误
 func UpdateInvoiceXML(ctx context.Context, data []byte, invoiceIndex int, value Invoice) ([]byte, error) {
 	ctx = invoiceWriteContext(ctx)
@@ -1110,7 +1110,7 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 }
 
 // invoiceWriteRepresented 拒绝格式无法承载的非空公共字段
-// 入参: want 输入业务数据，got 编码后数据
+// 入参: want 输入业务数据, got 编码后数据
 // 返回: 不可表达字段错误
 func invoiceWriteRepresented(want, got Invoice) error {
 	a := []string{want.Number, want.Code, want.Date, want.Status, want.Amount, want.TaxAmount, want.TotalAmount, want.Remarks, want.Buyer.Name, want.Buyer.TaxID, want.Buyer.Address, want.Buyer.Phone, want.Buyer.Bank, want.Buyer.Account, want.Seller.Name, want.Seller.TaxID, want.Seller.Address, want.Seller.Phone, want.Seller.Bank, want.Seller.Account}
@@ -1139,7 +1139,7 @@ func invoiceWriteRepresented(want, got Invoice) error {
 }
 
 // invoiceEncodeXBRL 构造单主体XBRL实例
-// 入参: value 发票，options 显式分类标准、上下文和单位
+// 入参: value 发票, options 显式分类标准、上下文和单位
 // 返回: XBRL数据及表达错误
 func invoiceEncodeXBRL(value Invoice, options InvoiceEncodingOptions) ([]byte, error) {
 	if options.SchemaRef == "" || !invoiceWriteText(options.SchemaRef) || !invoiceNCName(options.Context.ID) || options.Context.Identifier == "" || options.Context.Scheme == "" {
@@ -1248,7 +1248,7 @@ func invoiceEncodeXBRL(value Invoice, options InvoiceEncodingOptions) ([]byte, e
 }
 
 // invoiceWriteFact 写入单个无维度事实，数值不经过浮点转换
-// 入参: b 输出，value 发票，fact 事实，options 上下文和单位
+// 入参: b 输出, value 发票, fact 事实, options 上下文和单位
 // 返回: 不支持的事实错误
 func invoiceWriteFact(b *strings.Builder, value Invoice, fact InvoiceFact, options InvoiceEncodingOptions) error {
 	if !invoiceWriteKnownFact(value.Kind, fact.Name) {
@@ -1364,7 +1364,7 @@ func invoiceEncodePlain(value Invoice) ([]byte, error) {
 }
 
 // invoiceWriteSpans 将有界解析树与原始字节边界关联，保留BOM和空元素
-// 入参: ctx 上下文，data XML
+// 入参: ctx 上下文, data XML
 // 返回: 根节点、路径索引及错误
 func invoiceWriteSpans(ctx context.Context, data []byte) (*invoiceXMLNode, map[string]invoiceXMLSpan, error) {
 	root, err := invoiceXMLTree(ctx, data)
@@ -1425,7 +1425,7 @@ func invoiceWriteSpans(ctx context.Context, data []byte) (*invoiceXMLNode, map[s
 }
 
 // invoiceApplyXMLPatches 原子合并互不重叠的字节修改
-// 入参: ctx 上下文，data 原文，patches 修改列表
+// 入参: ctx 上下文, data 原文, patches 修改列表
 // 返回: 新XML及错误
 func invoiceApplyXMLPatches(ctx context.Context, data []byte, patches []invoiceXMLPatch) ([]byte, error) {
 	sort.SliceStable(patches, func(i, j int) bool { return patches[i].begin < patches[j].begin })
@@ -1454,7 +1454,7 @@ func invoiceApplyXMLPatches(ctx context.Context, data []byte, patches []invoiceX
 }
 
 // invoiceValidateXMLWrite 检查已有字段词法及相对原文新增的损坏，不强制补齐历史创建字段
-// 入参: ctx 上下文，before 原文，nil表示导入，after 待写入XML
+// 入参: ctx 上下文, before 原文（nil表示导入）, after 待写入XML
 // 返回: 新增或变更诊断错误
 func invoiceValidateXMLWrite(ctx context.Context, before, after []byte) error {
 	ctx = invoiceWriteContext(ctx)
@@ -1485,7 +1485,7 @@ func invoiceValidateXMLWrite(ctx context.Context, before, after []byte) error {
 }
 
 // invoiceWriteXMLProblems 按节点路径及问题值归类诊断
-// 入参: ctx 上下文，data 原文，tuples 是否检查元组必有字段
+// 入参: ctx 上下文, data 原文, tuples 是否检查元组必有字段
 // 返回: 定位诊断及解析错误
 func invoiceWriteXMLProblems(ctx context.Context, data []byte, tuples bool) (map[string]InvoiceIssue, error) {
 	report, err := DecodeInvoices(ctx, data)
@@ -1581,7 +1581,7 @@ func invoiceWriteXMLProblems(ctx context.Context, data []byte, tuples bool) (map
 }
 
 // invoiceWriteLeaf 使用展开名称写入单个节点，并保留原有属性
-// 入参: n 原节点，value 新值，nilValue 空值标记
+// 入参: n 原节点, value 新值, nilValue 空值标记
 // 返回: 节点XML及编码错误
 func invoiceWriteLeaf(n *invoiceXMLNode, value string, nilValue bool) ([]byte, error) {
 	var b bytes.Buffer
@@ -1627,7 +1627,7 @@ func invoiceWriteLeaf(n *invoiceXMLNode, value string, nilValue bool) ([]byte, e
 }
 
 // invoiceWriteNewIssues 拒绝修改新增的解析诊断，不隐藏原始文件诊断
-// 入参: before 修改前诊断，after 修改后诊断
+// 入参: before 修改前诊断, after 修改后诊断
 // 返回: 新增诊断错误
 func invoiceWriteNewIssues(before, after []InvoiceIssue) error {
 	counts := map[string]int{}
@@ -1709,7 +1709,7 @@ func invoiceEncodeEDRM(value Invoice) ([]byte, error) {
 }
 
 // invoiceUpdateEDRM 按2019版原节点写回摘要及明细，保留扩展与未修改字节
-// 入参: ctx 上下文，data 原文，old 原发票，value 目标发票
+// 入参: ctx 上下文, data 原文, old 原发票, value 目标发票
 // 返回: 修改后XML及错误
 func invoiceUpdateEDRM(ctx context.Context, data []byte, old, value Invoice) ([]byte, error) {
 	if err := invoiceWriteUnmapped(old.Facts, value.Facts); err != nil {
@@ -1876,7 +1876,7 @@ func invoiceUpdateEDRM(ctx context.Context, data []byte, old, value Invoice) ([]
 }
 
 // invoiceWriteContains 判断字段是否位于已知顺序表
-// 入参: names 字段列表，name 字段
+// 入参: names 字段列表, name 字段
 // 返回: 是否存在
 func invoiceWriteContains(names []string, name string) bool {
 	for _, n := range names {
@@ -1888,7 +1888,7 @@ func invoiceWriteContains(names []string, name string) bool {
 }
 
 // invoiceWriteUnmapped 拒绝通过摘要更改或删除未映射事实，原文修改使用PatchInvoice
-// 入参: before 原事实，after 目标事实
+// 入参: before 原事实, after 目标事实
 // 返回: 不支持的事实修改错误
 func invoiceWriteUnmapped(before, after []InvoiceFact) error {
 	if len(after) == 0 {
@@ -1914,7 +1914,7 @@ func invoiceWriteUnmapped(before, after []InvoiceFact) error {
 }
 
 // invoiceWriteOriginalOptions 读取原上下文及单位定义
-// 入参: root 原XML，value 原候选
+// 入参: root 原XML, value 原候选
 // 返回: 原定义及不支持的复杂上下文错误
 func invoiceWriteOriginalOptions(root *invoiceXMLNode, value Invoice) (InvoiceEncodingOptions, error) {
 	var options InvoiceEncodingOptions
@@ -2005,7 +2005,7 @@ func invoiceWriteNode(n *invoiceXMLNode) ([]byte, error) {
 }
 
 // invoiceWriteInsert 生成父节点内追加内容的修改，支持空元素
-// 入参: span 父节点边界，raw 新内容，data 原文
+// 入参: span 父节点边界, raw 新内容, data 原文
 // 返回: 插入修改及错误
 func invoiceWriteInsert(span invoiceXMLSpan, raw, data []byte) (invoiceXMLPatch, error) {
 	if !span.empty {
@@ -2025,7 +2025,7 @@ func invoiceWriteInsert(span invoiceXMLSpan, raw, data []byte) (invoiceXMLPatch,
 }
 
 // invoiceWriteMergeChildren 合并已知叶节点，其他属性、子节点及空白保持原样
-// 入参: data 原文，spans 边界，old 原父节点，desired 目标父节点，space 命名空间，names 已知字段
+// 入参: data 原文, spans 边界, old 原父节点, desired 目标父节点, space 命名空间, names 已知字段
 // 返回: 修改列表及歧义错误
 func invoiceWriteMergeChildren(data []byte, spans map[string]invoiceXMLSpan, old, desired *invoiceXMLNode, space string, names []string) ([]invoiceXMLPatch, error) {
 	var patches []invoiceXMLPatch
@@ -2099,7 +2099,7 @@ func invoiceWriteMergeChildren(data []byte, spans map[string]invoiceXMLSpan, old
 }
 
 // invoiceWriteMergeItems 按原明细来源重排或修改元组，删除仅作用于显式移除的明细
-// 入参: ctx 上下文，data 原文，spans 边界，parent 原父节点，generated 新父节点，old 原发票，value 目标发票
+// 入参: ctx 上下文, data 原文, spans 边界, parent 原父节点, generated 新父节点, old 原发票, value 目标发票
 // 返回: 明细修改及错误
 func invoiceWriteMergeItems(ctx context.Context, data []byte, spans map[string]invoiceXMLSpan, parent, generated *invoiceXMLNode, old, value Invoice) ([]invoiceXMLPatch, error) {
 	if reflect.DeepEqual(old.Items, value.Items) {
@@ -2258,7 +2258,7 @@ func invoiceWriteMergeItems(ctx context.Context, data []byte, spans map[string]i
 }
 
 // invoiceWriteOrderedInsert 在后继已知元素前插入，未知节点不移动
-// 入参: data 原文，spans 边界，parent 父节点，space 命名空间，name 新节点名，names 规范顺序，raw 新内容
+// 入参: data 原文, spans 边界, parent 父节点, space 命名空间, name 新节点名, names 规范顺序, raw 新内容
 // 返回: 插入修改及错误
 func invoiceWriteOrderedInsert(data []byte, spans map[string]invoiceXMLSpan, parent *invoiceXMLNode, space, name string, names []string, raw []byte) (invoiceXMLPatch, error) {
 	position := -1
@@ -2313,7 +2313,7 @@ func invoiceWriteCreation(value Invoice) error {
 }
 
 // invoiceWriteKnownFact 限制新建事实为已核实的分类标准概念
-// 入参: kind 票种，name 概念名
+// 入参: kind 票种, name 概念名
 // 返回: 是否支持新建
 func invoiceWriteKnownFact(kind, name string) bool {
 	if invoiceWriteContains(invoiceWriteHeader(Invoice{Kind: kind}), name) {
@@ -2337,14 +2337,14 @@ func invoiceWriteKnownFact(kind, name string) bool {
 }
 
 // invoiceWriteDateFact 识别规范中的日期类型，而非自由文本日期时间
-// 入参: kind 票种，name 概念名
+// 入参: kind 票种, name 概念名
 // 返回: 是否为日期事实
 func invoiceWriteDateFact(kind, name string) bool {
 	return kind == "inv" && name == "DateOfIssue" || kind == "atr" && invoiceWriteContains(strings.Fields("IssueDate CarrierDate EffectiveDate ExpirationDate"), name) || kind == "rai" && (name == "DateOfIssue" || name == "TravelDate")
 }
 
 // invoiceWritePlainSections 接入调用方提供的官方头部、认证及签名片段，不生成税务签名
-// 入参: ctx 上下文，data 生成XML，options 显式业务片段
+// 入参: ctx 上下文, data 生成XML, options 显式业务片段
 // 返回: XML及片段错误
 func invoiceWritePlainSections(ctx context.Context, data []byte, options InvoiceEncodingOptions) ([]byte, error) {
 	root, spans, err := invoiceWriteSpans(ctx, data)

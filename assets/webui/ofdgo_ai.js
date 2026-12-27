@@ -4362,7 +4362,7 @@ const AI_TOOLS = [
 		label: a => {
 			if (a?.action === "list") return "读取批注";
 			if (a?.action === "update") return "修改批注";
-			if (a?.action === "delete") return a?.kind === "watermark" ? "清除水印" : "删除批注";
+			if (a?.action === "delete") return ({ watermark: "清除水印", stamp: "删除印章", highlight: "清除高亮", link: "删除链接" }[a?.kind] || "删除批注");
 			return a?.kind === "highlight" ? "添加高亮" : "添加批注";
 		},
 		description: "查询、添加、修改或删除批注、高亮与水印：list按页/类型列出全文档批注；add在指定页添加高亮或批注；update按页与ID原地修改批注说明/作者；delete按ID精确删除或按kind（如watermark/note/highlight/all）及页码范围单步原子清除。",
@@ -8987,7 +8987,7 @@ class AssistantController {
 									const prevId = prevTab?.id;
 									ownerTab = nextTab;
 									if (batchRefreshTools) {
-										if (prevTab) void this.options.flushToolBatch?.(prevTab, true);
+										if (prevTab) void Promise.resolve(this.options.flushToolBatch?.(prevTab, true)).catch(() => {});
 										this.options.beginToolBatch?.(nextTab);
 									}
 									if (prevId !== undefined && nextTab.id !== prevId) this.migrateTab(prevId, nextTab.id);
@@ -9609,7 +9609,7 @@ export function createAssistantFeature(api) {
 			throw err;
 		}
 		const cur = tab.state;
-		if (!cur.doc) throw new Error("未开文档");
+		if (!cur.doc) throw new Error("未打开文档");
 		if (cur.editing) {
 			await waitTabIdle(tab, signal);
 			return;
@@ -9824,7 +9824,7 @@ export function createAssistantFeature(api) {
 			},
 			requireDoc: () => {
 				assertOwnerAlive();
-				if (!ownerTab.state.doc) throw new Error("未开文档");
+				if (!ownerTab.state.doc) throw new Error("未打开文档");
 				return ownerTab.state;
 			},
 			readContent: id => {

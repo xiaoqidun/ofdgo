@@ -516,13 +516,6 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 	return lines
 }
 
-// alignTextLine 将段落对齐转换为标准X和DeltaX，两端对齐保留段落末行左对齐
-// 入参: runes 行内字符, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点
-// 返回: float64 行首X坐标, string 字符间的DeltaX序列
-func alignTextLine(runes []rune, advances []float64, width float64, alignment string, justify bool, spacing float64, clusters map[int]bool) (float64, string) {
-	return alignTextLineWithOptions(runes, nil, advances, width, alignment, justify, spacing, clusters, false)
-}
-
 // alignTextLineWithOptions 在支持中西文自动间距优先伸展条件下将行对齐转换为标准X和DeltaX
 // 入参: runes 行内字符, sizes 字符字号, advances 含字距的字符步进, width 本地排版宽度, alignment 对齐方式, justify 是否允许本行两端对齐, spacing 附加字距, clusters 可选塑形簇起点, autoSpace 是否启用自动微距优先伸展
 // 返回: float64 行首X坐标, string 字符间的DeltaX序列

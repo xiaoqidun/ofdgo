@@ -4463,12 +4463,14 @@ export class CanvasEditor {
 		input.setAttribute("dir", "auto");
 		input.contentEditable = "true";
 		input.spellcheck = false;
-		for (const text of item.text.split("\n")) {
-			const paragraph = document.createElement("div");
-			paragraph.setAttribute("dir", "auto");
-			if (text) paragraph.textContent = text;
-			else paragraph.append(document.createElement("br"));
-			input.append(paragraph);
+		if (!rich) {
+			for (const text of item.text.split("\n")) {
+				const paragraph = document.createElement("div");
+				paragraph.setAttribute("dir", "auto");
+				if (text) paragraph.textContent = text;
+				else paragraph.append(document.createElement("br"));
+				input.append(paragraph);
+			}
 		}
 		const left = rich ? 0 : item.leftIndent || 0;
 		const frame = { ...(rich?.frame || item.textFrame || { width: item.width, height: item.height, matrix: [1, 0, 0, 1, item.x, item.y] }) };
@@ -4519,7 +4521,7 @@ export class CanvasEditor {
 		}
 		item.surface.append(input);
 		this.syncActiveEditShells();
-		this.fitTextInput();
+		if (!editing.rich) this.fitTextInput();
 		if (source) this.paintSourceText(source);
 		input.addEventListener("input", () => {
 			if (this.input !== editing || editing.composing) return;

@@ -22307,47 +22307,58 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 		}
 		return emitLayer(0, 0, nil)
 	}
-	var runBuf []ooxPlannedGlyph
-	flushRun := func(isFull bool) error {
-		if len(runBuf) == 0 {
-			return nil
+	skipPlainText := strings.TrimSpace(t.Text) == ""
+	if skipPlainText {
+		for _, pg := range planned {
+			if pg.hasColor || pg.hasBitmap || (t.Text == "" && ((pg.glyph.Rune != 0 && !unicode.IsSpace(pg.glyph.Rune)) || (pg.glyph.Rune == 0 && pg.glyph.GID != 0))) {
+				skipPlainText = false
+				break
+			}
 		}
-		err := emitRun(runBuf, isFull)
-		runBuf = runBuf[:0]
-		return err
 	}
-	for _, pg := range planned {
-		if pg.hasColor {
-			if err := flushRun(false); err != nil {
-				return nil, nil, err
+	if !skipPlainText {
+		var runBuf []ooxPlannedGlyph
+		flushRun := func(isFull bool) error {
+			if len(runBuf) == 0 {
+				return nil
 			}
-			if err := emitColorGlyph(pg); err != nil {
-				return nil, nil, err
-			}
-			continue
+			err := emitRun(runBuf, isFull)
+			runBuf = runBuf[:0]
+			return err
 		}
-		if pg.hasBitmap {
-			if err := flushRun(false); err != nil {
-				return nil, nil, err
-			}
-			if err := emitBitmapGlyph(pg); err != nil {
-				return nil, nil, err
-			}
-			continue
-		}
-		if len(runBuf) > 0 {
-			prev := runBuf[0]
-			same := pg.charDir == prev.charDir && pg.fontTag == prev.fontTag && pg.glyph.FontFamily == prev.glyph.FontFamily && pg.glyph.Bold == prev.glyph.Bold && pg.glyph.Italic == prev.glyph.Italic && pg.glyph.Weight == prev.glyph.Weight
-			if !same {
+		for _, pg := range planned {
+			if pg.hasColor {
 				if err := flushRun(false); err != nil {
 					return nil, nil, err
 				}
+				if err := emitColorGlyph(pg); err != nil {
+					return nil, nil, err
+				}
+				continue
 			}
+			if pg.hasBitmap {
+				if err := flushRun(false); err != nil {
+					return nil, nil, err
+				}
+				if err := emitBitmapGlyph(pg); err != nil {
+					return nil, nil, err
+				}
+				continue
+			}
+			if len(runBuf) > 0 {
+				prev := runBuf[0]
+				same := pg.charDir == prev.charDir && pg.fontTag == prev.fontTag && pg.glyph.FontFamily == prev.glyph.FontFamily && pg.glyph.Bold == prev.glyph.Bold && pg.glyph.Italic == prev.glyph.Italic && pg.glyph.Weight == prev.glyph.Weight
+				if !same {
+					if err := flushRun(false); err != nil {
+						return nil, nil, err
+					}
+				}
+			}
+			runBuf = append(runBuf, pg)
 		}
-		runBuf = append(runBuf, pg)
-	}
-	if err := flushRun(len(runBuf) == len(planned)); err != nil {
-		return nil, nil, err
+		if err := flushRun(len(runBuf) == len(planned)); err != nil {
+			return nil, nil, err
+		}
 	}
 	hasUnderline := t.Underline || (t.UnderlineStyle != "" && t.UnderlineStyle != "none")
 	thick := max(sizePt*0.065, 0.5)

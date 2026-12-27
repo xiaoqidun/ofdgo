@@ -1018,7 +1018,7 @@ func releaseSVGVisitor(v *svgPageVisitor) {
 	v.pendingOps = 0
 	v.pendingHasUnion = false
 	v.pendingHasPath = false
-	v.pendingStrokePath = v.pendingStrokePath[:0]
+	v.pendingStrokePath = resetBytes(v.pendingStrokePath)
 	v.pendingStrokeKey = svgStrokeMergeKey{}
 	v.pendingStrokeCursor = svgPathCursor{}
 	v.pendingStrokeOps = 0
@@ -6982,7 +6982,7 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 	canMergeStroke := (!v.hasObjects || v.suppressObjects > 0) && v.pathMerge.Mode != SVGPathMergeOff && c.A == 255 && len(options.Dashes) == 0 && compactOK && len(qOps) > 0 && len(qOps) <= 16 && qOps[0].verb == GeometryMove
 	if canMergeStroke {
 		ml := options.MiterLimit
-		if ml <= 0 && !options.MiterLimitSet {
+		if !finite(ml) || ml < 1 {
 			ml = defaultMiterLimit
 		}
 		key := svgStrokeMergeKey{color: c, width: options.Width, cap: options.Cap, join: options.Join, miterLimit: ml, clipID: clipID}
@@ -6995,17 +6995,19 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 		if v.err != nil {
 			return v.err
 		}
-		strokeMaxOps := 128
-		strokeMaxBytes := 4096
+		exceedsBudget := false
 		if v.pathMerge.Mode == SVGPathMergeAuto {
+			strokeMaxOps := 128
+			strokeMaxBytes := 4096
 			if v.pathMerge.MaxOps > 0 {
 				strokeMaxOps = v.pathMerge.MaxOps
 			}
 			if v.pathMerge.MaxBytes > 0 {
 				strokeMaxBytes = v.pathMerge.MaxBytes
 			}
+			exceedsBudget = v.pendingStrokeOps+len(qOps) > strokeMaxOps || len(v.pendingStrokePath) >= strokeMaxBytes
 		}
-		if v.pendingHasStroke && (v.pendingStrokeKey != key || v.pendingStrokeOps+len(qOps) > strokeMaxOps || len(v.pendingStrokePath) >= strokeMaxBytes) {
+		if v.pendingHasStroke && (v.pendingStrokeKey != key || exceedsBudget) {
 			v.flushPendingStrokePath()
 			if v.err != nil {
 				return v.err
@@ -7071,7 +7073,7 @@ func (v *svgPageVisitor) writeNativeStrokePath(path GeometryPath, c color.RGBA, 
 		output = append(output, ` stroke-linejoin="bevel"`...)
 	default:
 		ml := options.MiterLimit
-		if ml <= 0 && !options.MiterLimitSet {
+		if !finite(ml) || ml < 1 {
 			ml = defaultMiterLimit
 		}
 		if ml != 4 {
@@ -8518,9 +8520,13 @@ func (v *svgPageVisitor) flushPendingStrokePath() {
 	case "Bevel":
 		output = append(output, ` stroke-linejoin="bevel"`...)
 	default:
-		if key.miterLimit != 4 {
+		ml := key.miterLimit
+		if !finite(ml) || ml < 1 {
+			ml = defaultMiterLimit
+		}
+		if ml != 4 {
 			output = append(output, ` stroke-miterlimit="`...)
-			output = appendOFDNumber(output, key.miterLimit)
+			output = appendOFDNumber(output, ml)
 			output = append(output, '"')
 		}
 	}

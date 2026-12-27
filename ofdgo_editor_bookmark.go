@@ -26,8 +26,8 @@ import (
 )
 
 // editorBookmarks 读取标准书签定义，拒绝重复集合、重名及缺失或重复目标，不解析扩展子树
-// 入参: data 文档原文；root 文档根节点
-// 返回: []Bookmark 独立定义列表；error 结构或解码错误
+// 入参: data 文档原文, root 文档根节点
+// 返回: []Bookmark 独立定义列表, error 结构或解码错误
 func editorBookmarks(data []byte, root *editorXML) ([]Bookmark, error) {
 	if root.childAt("Bookmarks", 1) != nil {
 		return nil, fmt.Errorf("multiple bookmark collections")
@@ -82,8 +82,8 @@ func validateBookmarkName(name string) error {
 }
 
 // editorBookmarkIsolate 在无法完整分析其他入口时保护所有已有文件，复制修改文件及其标准引用祖先
-// 入参: reader 原包；changes 当前入口修改集
-// 返回: map[string][]byte 隔离后的修改集；error 当前入口依赖或版本清单错误
+// 入参: reader 原包, changes 当前入口修改集
+// 返回: map[string][]byte 隔离后的修改集, error 当前入口依赖或版本清单错误
 func editorBookmarkIsolate(reader *Reader, changes map[string][]byte) (map[string][]byte, error) {
 	ctx := context.Background()
 	entry, err := reader.DocumentRootContext(ctx)
@@ -166,8 +166,8 @@ func editorBookmarkIsolate(reader *Reader, changes map[string][]byte) (map[strin
 }
 
 // editorBookmarkDefinition 修改指定书签的标准字段，保留其扩展属性、扩展节点及其他定义原文
-// 入参: data 文档原文；name 原名称；next 新定义，nil表示删除；add 是否新增；pages 当前有效页面集合
-// 返回: []byte 修改后的文档；error 结构或编码错误
+// 入参: data 文档原文, name 原名称, next 新定义（nil表示删除）, add 是否新增, pages 当前有效页面集合
+// 返回: []byte 修改后的文档, error 结构或编码错误
 func editorBookmarkDefinition(data []byte, name string, next *Bookmark, add bool, pages map[string]bool) ([]byte, error) {
 	root, err := parseEditorXML(data)
 	if err != nil {
@@ -299,8 +299,8 @@ func editorBookmarkDefinition(data []byte, name string, next *Bookmark, add bool
 }
 
 // editorBookmarkReferences 扫描当前入口依赖中的标准书签跳转，拒绝带引用删除或生成重命名补丁
-// 入参: reader 包含未保存修改的快照；name 原名称；next 新定义，nil表示删除
-// 返回: map[string][]byte 需要修改的结构文件；error 读取、解析或被引用错误
+// 入参: reader 包含未保存修改的快照, name 原名称, next 新定义（nil表示删除）
+// 返回: map[string][]byte 需要修改的结构文件, error 读取、解析或被引用错误
 func editorBookmarkReferences(reader *Reader, name string, next *Bookmark) (map[string][]byte, error) {
 	_, structures, err := reader.versionDependencies(context.Background(), reader.documentRoot, nil, nil)
 	if err != nil {
@@ -324,8 +324,8 @@ func editorBookmarkReferences(reader *Reader, name string, next *Bookmark) (map[
 }
 
 // editorBookmarkReferenceXML 仅识别标准动作中的名称引用，保留扩展命名空间及不透明扩展负载
-// 入参: data 结构原文；file 错误上下文中的文件名；name 原名称；next 新定义，nil表示检查删除
-// 返回: []byte 修改后的原文；error 解析、属性编码或被引用错误
+// 入参: data 结构原文, file 错误上下文中的文件名, name 原名称, next 新定义（nil表示检查删除）
+// 返回: []byte 修改后的原文, error 解析、属性编码或被引用错误
 func editorBookmarkReferenceXML(data []byte, file, name string, next *Bookmark) ([]byte, error) {
 	if !bytes.Contains(data, []byte("Bookmark")) {
 		return data, nil
@@ -377,7 +377,7 @@ func editorBookmarkReferenceXML(data []byte, file, name string, next *Bookmark) 
 }
 
 // Bookmarks 按声明顺序读取当前文档版本的命名书签，返回独立副本，不读取跳转引用
-// 返回: []Bookmark 书签列表，无书签时为nil；error 读取、结构或名称重复错误
+// 返回: []Bookmark 书签列表（无书签时为nil）, error 读取、结构或名称重复错误
 func (e *Editor) Bookmarks() ([]Bookmark, error) {
 	if e.pendingImport != nil && !e.materializingPending {
 		if err := e.EnsureComplete(context.Background()); err != nil {
@@ -410,21 +410,21 @@ func (e *Editor) Bookmarks() ([]Bookmark, error) {
 }
 
 // AddBookmark 在当前文档版本末尾添加名称唯一的书签，保留扩展内容并记录一次撤销
-// 入参: name 非空且区分大小写的名称，不自动裁剪空白；dest 目标，PageID为当前页面标识而非页序号
+// 入参: name 非空且区分大小写的名称（不自动裁剪空白）, dest 目标（PageID为当前页面标识而非页序号）
 // 返回: error 名称、目标、页面或提交错误
 func (e *Editor) AddBookmark(name string, dest Dest) error {
 	return e.editBookmark("", &Bookmark{Name: name, Dest: dest}, true)
 }
 
 // UpdateBookmark 按原名称更新书签，重命名同步当前文档全部标准跳转引用，整体可撤销
-// 入参: name 原名称；next 完整的新书签，Dest.PageID为当前页面标识；名称不变时仅修改目标
-// 返回: error 名称不存在、重名、目标无效、引用读取或提交错误；内容未变时不记录撤销
+// 入参: name 原名称, next 完整的新书签（Dest.PageID为当前页面标识，名称不变时仅修改目标）
+// 返回: error 名称不存在、重名、目标无效、引用读取或提交错误（内容未变时不记录撤销）
 func (e *Editor) UpdateBookmark(name string, next Bookmark) error {
 	return e.editBookmark(name, &next, false)
 }
 
 // DeleteBookmark 删除当前文档版本的命名书签，存在标准跳转引用时拒绝删除
-// 入参: name 书签名称；其他文档和历史版本的引用不阻止当前版本删除
+// 入参: name 书签名称（其他文档和历史版本的引用不阻止当前版本删除）
 // 返回: error 名称不存在、仍被引用、引用读取或提交错误
 func (e *Editor) DeleteBookmark(name string) error {
 	return e.editBookmark(name, nil, false)
@@ -450,7 +450,7 @@ func (e *Editor) validateBookmark(bookmark Bookmark) error {
 }
 
 // editBookmark 校验定义后原子提交局部XML补丁，重命名使用包含未保存编辑的完整快照
-// 入参: name 原名称；next 新定义，nil表示删除；add 是否新增
+// 入参: name 原名称, next 新定义（nil表示删除）, add 是否新增
 // 返回: error 校验、引用扫描或提交错误
 func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
 	if e.pendingImport != nil {
@@ -659,7 +659,7 @@ func (e *Editor) commitBookmarkSnapshot(reader *Reader) error {
 }
 
 // commitBookmarkParts 执行版本隔离后走增量提交路径，异常结构回退安全隔离路径
-// 入参: base 原包快照；parts 当前入口修改集
+// 入参: base 原包快照, parts 当前入口修改集
 // 返回: error 依赖解析、隔离或提交错误
 func (e *Editor) commitBookmarkParts(base *editorSource, parts map[string][]byte) error {
 	changes, err := base.reader.versionChanges(context.Background(), parts)

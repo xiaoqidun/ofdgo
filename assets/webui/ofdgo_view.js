@@ -5266,6 +5266,32 @@ export function createPageView(context) {
 			return shell.classList.contains("rendered");
 		},
 
+		async predecodePageBitmaps(indices, openSeq = context.state.openSeq) {
+			const state = context.state;
+			if (!state || openSeq !== state.openSeq) return;
+			const tasks = [];
+			for (const index of new Set(indices || [])) {
+				if (index < 0) continue;
+				const page = state.pageCache.get(index);
+				if (!page || page.previewOnly || !page.bitmapMode || page.bitmap || !page.bitmapBytes?.byteLength) continue;
+				const detached = state.detachedPages.get(index);
+				if (isDetachedPageValid(state, detached, page, openSeq)) continue;
+				tasks.push(decodePageBitmap(page).then(decoded => {
+					if (!decoded) return;
+					if (openSeq !== context.state.openSeq || context.state.pageCache.get(index) !== page || page.bitmap) {
+						disposeDecodedBitmap(decoded);
+						return;
+					}
+					if (decoded.bitmap) {
+						page.bitmap = decoded.bitmap;
+					} else {
+						disposeDecodedBitmap(decoded);
+					}
+				}).catch(() => {}));
+			}
+			if (tasks.length) await Promise.all(tasks);
+		},
+
 		mountCachedPages(openSeq, primaryIndex, pairIdx = -1, options = null) {
 			const state = context.state;
 			if (openSeq !== state.openSeq) return;
