@@ -6990,7 +6990,6 @@ export function createHeaderFooterController(deps) {
 		const customRange = rule.rangeMode === "custom";
 		ui.optRangeMode.value = rule.rangeMode;
 		ui.optPages.disabled = !customRange;
-		ui.optPages.placeholder = customRange ? "1-3,5" : rule.rangeMode === "current" ? "当前" : "全部";
 		if (document.activeElement !== ui.optPages) ui.optPages.value = customRange ? rule.pages : "";
 		ui.optOverlap.value = rule.overlap || "overlay";
 		ui.optDiffFirst.checked = Boolean(rule.differentFirst);
@@ -7794,7 +7793,6 @@ export function createHeaderFooterController(deps) {
 		if (src === ui.optRangeMode && rule.rangeMode === "current") hfState.anchorPageIndex = getState().pageIndex || 0;
 		const customRange = rule.rangeMode === "custom";
 		ui.optPages.disabled = !customRange;
-		ui.optPages.placeholder = customRange ? "1-3,5" : rule.rangeMode === "current" ? "当前" : "全部";
 		if (src === ui.optPages && customRange) {
 			rule.pages = ui.optPages.value.trim();
 		} else if (src === ui.optRangeMode && customRange && prevMode !== "custom") {

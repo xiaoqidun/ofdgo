@@ -624,7 +624,7 @@
 					</div>
 					<div class="form-pair">
 						<div class="form-row"><label for="hfOptRangeMode">范围</label><select id="hfOptRangeMode"><option value="all">全部</option><option value="current">当前</option><option value="custom">指定</option></select></div>
-						<div class="form-row"><label for="hfOptPages">页码</label><input id="hfOptPages" type="text" autocomplete="off" spellcheck="false" placeholder="1-3,5" disabled></div>
+						<div class="form-row"><label for="hfOptPages">页码</label><input id="hfOptPages" type="text" autocomplete="off" spellcheck="false" disabled></div>
 					</div>
 					<div class="form-pair">
 						<div class="form-row"><label for="hfOptOverlap">方式</label><select id="hfOptOverlap"><option value="overlay">叠加</option><option value="shrink">避让</option><option value="overwrite">覆盖</option></select></div>
@@ -1249,7 +1249,7 @@
 							<div class="form-row" data-print-row="export" hidden><label for="printFormat">输出格式</label><select id="printFormat"><option value="pdf">PDF</option><option value="xps">XPS</option><option value="oxps">OXPS</option></select></div>
 							<div class="form-row" data-print-row="device" hidden><label for="printCopies">打印份数</label><div class="print-field"><input id="printCopies" type="number" min="1" max="999" value="1"><label class="print-check"><input id="printCollation" type="checkbox" checked>逐份打印</label></div></div>
 							<div class="form-row"><label for="printScope">打印范围</label><select id="printScope"><option value="all">全部页面</option><option value="current">当前页面</option><option value="selected">所选页面</option><option value="range">指定页码</option></select></div>
-							<div class="form-row" data-print-row="range" hidden><label for="printRange">指定页码</label><input id="printRange" type="text" placeholder="1-3,5" autocomplete="off" spellcheck="false"></div>
+							<div class="form-row" data-print-row="range" hidden><label for="printRange">指定页码</label><input id="printRange" type="text" autocomplete="off" spellcheck="false"></div>
 							<div class="form-row"><label for="printParity">奇偶筛选</label><div class="print-field"><select id="printParity"><option value="all">全部页面</option><option value="odd">奇数页面</option><option value="even">偶数页面</option></select><label class="print-check"><input id="printReverse" type="checkbox">逆序打印</label></div></div>
 							<div class="form-row" data-print-row="xlsx" hidden><label for="printExcelLayout">表格排版</label><div class="print-field"><select id="printExcelLayout"><option value="fitWidth">适应页宽</option><option value="paged">原始分页</option><option value="sheet">当前整表</option></select><label class="print-check"><input id="printExcelAutoLandscape" type="checkbox">自动横向</label></div></div>
 							<div class="form-row"><label for="printMode">页面排版</label><select id="printMode"><option value="single">单页打印</option><option value="multiple">多页合印</option><option value="booklet">小册打印</option><option value="poster">海报拼接</option></select></div>
@@ -1369,7 +1369,7 @@
 				</div>
 				<div id="exportRangeRow" class="form-row" hidden>
 					<label for="exportRange">页码</label>
-					<input id="exportRange" type="text" placeholder="1-3,5" autocomplete="off" spellcheck="false" disabled>
+					<input id="exportRange" type="text" autocomplete="off" spellcheck="false" disabled>
 				</div>
 				<div class="form-actions">
 					<div id="exportRangeStatus" class="form-status"></div>
