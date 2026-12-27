@@ -53,6 +53,15 @@ const SCALE_COMMIT_DELAY = 200;
 const TEXT_HYDRATE_FRAME_BUDGET = 4;
 const THUMB_PRESENT_FRAME_BUDGET = 4.5;
 const PAGE_LAYOUT_GAP = 16;
+const HAIRLINE_SKIP_TAGS = new Set([
+	"defs", "clippath", "mask", "pattern", "symbol", "marker",
+	"lineargradient", "radialgradient", "filter", "text", "tspan",
+	"textpath", "image", "use", "title", "desc", "metadata", "style",
+]);
+const HAIRLINE_CURVE_RE = /[CcSsQqTtAa]/;
+const HAIRLINE_STYLE_CONFLICT_RE = /(?:^|;)\s*(?:stroke|fill|opacity|vector-effect)\s*:/i;
+const SVG_PATH_NUM_RE = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y;
+const svgHairlineOriginals = new WeakMap();
 const SVG_BLOCKED_TAGS = new Set([
 	"script", "style", "foreignobject", "iframe", "object", "embed", "applet",
 	"frame", "frameset", "meta", "link", "base", "animate", "set",
@@ -1626,8 +1635,483 @@ function patchSVGDirtyObjects(oldSvg, newSvg, dirtyIds, preserveHidden = null) {
 	return true;
 }
 
+function mod1000(value) {
+	const scaled = Math.round(value * 1000);
+	return ((scaled % 1000) + 1000) % 1000;
+}
+
+function fmtSnapNum(value) {
+	const rounded = Math.round(value * 10000) / 10000;
+	return rounded === 0 ? "0" : String(rounded);
+}
+
+function snapStrokeCenter(pos, widthPx) {
+	return (widthPx & 1) ? Math.round(pos - 0.5) + 0.5 : Math.round(pos);
+}
+
+function makePhysMapper(ctm, dpr) {
+	if (!ctm) return null;
+	const mxx = ctm.a * dpr, mxy = ctm.c * dpr, mtx = ctm.e * dpr;
+	const myx = ctm.b * dpr, myy = ctm.d * dpr, mty = ctm.f * dpr;
+	if (!Number.isFinite(mxx) || !Number.isFinite(mxy) || !Number.isFinite(mtx)
+		|| !Number.isFinite(myx) || !Number.isFinite(myy) || !Number.isFinite(mty)) return null;
+	const eps = 1e-4;
+	if (Math.abs(mxy) <= eps && Math.abs(myx) <= eps) {
+		const sx = Math.abs(mxx), sy = Math.abs(myy);
+		if (!(sx > 1e-4 && sy > 1e-4) || Math.abs(sx - sy) > Math.max(sx, sy) * 1e-2) return null;
+		return {
+			scale: (sx + sy) * 0.5,
+			toPhysX: x => mxx * x + mtx,
+			toPhysY: (x, y) => myy * y + mty,
+			fromPhysX: px => (px - mtx) / mxx,
+			fromPhysY: (px, py) => (py - mty) / myy,
+			key: `${mxx.toFixed(4)}|${myy.toFixed(4)}|${mod1000(mtx)}|${mod1000(mty)}`,
+		};
+	}
+	if (Math.abs(mxx) <= eps && Math.abs(myy) <= eps) {
+		const sx = Math.abs(myx), sy = Math.abs(mxy);
+		if (!(sx > 1e-4 && sy > 1e-4) || Math.abs(sx - sy) > Math.max(sx, sy) * 1e-2) return null;
+		return {
+			scale: (sx + sy) * 0.5,
+			toPhysX: (x, y) => mxy * y + mtx,
+			toPhysY: x => myx * x + mty,
+			fromPhysX: (px, py) => (py - mty) / myx,
+			fromPhysY: px => (px - mtx) / mxy,
+			key: `R|${mxy.toFixed(4)}|${myx.toFixed(4)}|${mod1000(mtx)}|${mod1000(mty)}`,
+		};
+	}
+	return null;
+}
+
+function parseOrthoSubpaths(d) {
+	if (!d || HAIRLINE_CURVE_RE.test(d)) return null;
+	const len = d.length;
+	let i = 0;
+	const skipSep = () => {
+		while (i < len) {
+			const c = d.charCodeAt(i);
+			if (c <= 32 || c === 44) i++;
+			else break;
+		}
+	};
+	const readNum = () => {
+		skipSep();
+		if (i >= len) return NaN;
+		SVG_PATH_NUM_RE.lastIndex = i;
+		const match = SVG_PATH_NUM_RE.exec(d);
+		if (!match) return NaN;
+		i = SVG_PATH_NUM_RE.lastIndex;
+		return Number(match[0]);
+	};
+	const isCmdChar = c => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+	const subpaths = [];
+	let curPts = null;
+	let cx = 0, cy = 0, sx = 0, sy = 0;
+	let cmd = "";
+	const pushPoint = (nx, ny) => {
+		const prev = curPts[curPts.length - 1];
+		const dx = nx - prev[0], dy = ny - prev[1];
+		if (Math.abs(dx) <= 1e-6 && Math.abs(dy) <= 1e-6) return true;
+		if (Math.abs(dx) > 1e-4 && Math.abs(dy) > 1e-4) return false;
+		if (curPts.length >= 2) {
+			const before = curPts[curPts.length - 2];
+			const prevHoriz = Math.abs(prev[1] - before[1]) <= 1e-4;
+			const curHoriz = Math.abs(dy) <= 1e-4;
+			if (prevHoriz === curHoriz) {
+				prev[0] = nx;
+				prev[1] = ny;
+				return true;
+			}
+		}
+		curPts.push([nx, ny]);
+		return true;
+	};
+	const finishSubpath = closed => {
+		if (!curPts) return true;
+		if (closed) {
+			if (curPts.length >= 2) {
+				const last = curPts[curPts.length - 1];
+				const first = curPts[0];
+				if (Math.abs(last[0] - first[0]) <= 1e-6 && Math.abs(last[1] - first[1]) <= 1e-6) {
+					curPts.pop();
+				} else {
+					const dx = first[0] - last[0], dy = first[1] - last[1];
+					if (Math.abs(dx) > 1e-4 && Math.abs(dy) > 1e-4) return false;
+				}
+				if (curPts.length >= 3) {
+					const a = curPts[curPts.length - 1], b = curPts[0], c = curPts[1];
+					const h1 = Math.abs(b[1] - a[1]) <= 1e-4;
+					const h2 = Math.abs(c[1] - b[1]) <= 1e-4;
+					if (h1 === h2) curPts.shift();
+				}
+			}
+			if (curPts.length >= 3) {
+				subpaths.push({ points: curPts, closed: true });
+			}
+		} else if (curPts.length >= 2) {
+			subpaths.push({ points: curPts, closed: false });
+		}
+		curPts = null;
+		return true;
+	};
+	while (true) {
+		skipSep();
+		if (i >= len) break;
+		const code = d.charCodeAt(i);
+		if (isCmdChar(code)) {
+			cmd = d[i++];
+		} else if (!cmd) {
+			return null;
+		}
+		if (cmd === "M" || cmd === "m") {
+			if (!finishSubpath(false)) return null;
+			const x = readNum(), y = readNum();
+			if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+			cx = cmd === "m" ? cx + x : x;
+			cy = cmd === "m" ? cy + y : y;
+			sx = cx;
+			sy = cy;
+			curPts = [[cx, cy]];
+			cmd = cmd === "m" ? "l" : "L";
+		} else if (cmd === "L" || cmd === "l") {
+			if (!curPts) return null;
+			const x = readNum(), y = readNum();
+			if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+			cx = cmd === "l" ? cx + x : x;
+			cy = cmd === "l" ? cy + y : y;
+			if (!pushPoint(cx, cy)) return null;
+		} else if (cmd === "H" || cmd === "h") {
+			if (!curPts) return null;
+			const x = readNum();
+			if (!Number.isFinite(x)) return null;
+			cx = cmd === "h" ? cx + x : x;
+			if (!pushPoint(cx, cy)) return null;
+		} else if (cmd === "V" || cmd === "v") {
+			if (!curPts) return null;
+			const y = readNum();
+			if (!Number.isFinite(y)) return null;
+			cy = cmd === "v" ? cy + y : y;
+			if (!pushPoint(cx, cy)) return null;
+		} else if (cmd === "Z" || cmd === "z") {
+			if (!finishSubpath(true)) return null;
+			cx = sx;
+			cy = sy;
+			cmd = "";
+		} else {
+			return null;
+		}
+	}
+	if (!finishSubpath(false)) return null;
+	return subpaths.length ? subpaths : null;
+}
+
+function isNonePaint(value) {
+	if (!value) return true;
+	const lower = value.trim().toLowerCase();
+	return !lower || lower === "none" || lower === "transparent";
+}
+
+function isSolidPaint(value) {
+	if (isNonePaint(value)) return false;
+	return !value.trim().toLowerCase().startsWith("url(");
+}
+
+function parseOpacityAttr(value, fallback) {
+	if (value === null || value === "") return fallback;
+	const n = Number(value);
+	return Number.isFinite(n) ? n : fallback;
+}
+
+function getPathOriginalRecord(el) {
+	let rec = svgHairlineOriginals.get(el);
+	if (rec) return rec;
+	const d = el.getAttribute("d") || "";
+	rec = {
+		d,
+		hasStrokeWidth: el.hasAttribute("stroke-width"),
+		strokeWidthAttr: el.getAttribute("stroke-width"),
+		subpaths: parseOrthoSubpaths(d),
+	};
+	svgHairlineOriginals.set(el, rec);
+	return rec;
+}
+
+function restorePathOriginal(el) {
+	const rec = svgHairlineOriginals.get(el);
+	if (!rec) return;
+	if (el.getAttribute("d") !== rec.d) el.setAttribute("d", rec.d);
+	if (rec.hasStrokeWidth) {
+		if (el.getAttribute("stroke-width") !== rec.strokeWidthAttr) el.setAttribute("stroke-width", rec.strokeWidthAttr);
+	} else if (el.hasAttribute("stroke-width")) {
+		el.removeAttribute("stroke-width");
+	}
+}
+
+export function restoreSVGHairlineSnap(svg) {
+	if (!svg) return;
+	const snapped = svg._snappedPaths;
+	if (snapped?.size) {
+		for (const el of snapped) {
+			if (el) restorePathOriginal(el);
+		}
+		snapped.clear();
+	}
+	svg._hairlineSnapKey = "";
+}
+
+function findCrossSnap(rawVal, isMinEnd, orthPos, selfHalfW, selfRawHalf, refs, maxRefHalf) {
+	if (!refs.length) return Math.round(rawVal);
+	const maxGap = selfRawHalf + maxRefHalf + 0.5;
+	let lo = 0, hi = refs.length;
+	const lowerBound = rawVal - maxGap;
+	while (lo < hi) {
+		const mid = (lo + hi) >> 1;
+		if (refs[mid].rawPos < lowerBound) lo = mid + 1;
+		else hi = mid;
+	}
+	let best = null, bestDist = Infinity;
+	const upperBound = rawVal + maxGap;
+	for (let k = lo; k < refs.length; k++) {
+		const ref = refs[k];
+		if (ref.rawPos > upperBound) break;
+		const dist = Math.abs(rawVal - ref.rawPos);
+		const tol = selfRawHalf + ref.rawHalf + 0.5;
+		if (dist > tol || dist >= bestDist) continue;
+		if (orthPos < ref.min - tol || orthPos > ref.max + tol) continue;
+		best = ref;
+		bestDist = dist;
+	}
+	if (!best) return Math.round(rawVal);
+	const ext = Math.min(selfHalfW, best.halfW);
+	return isMinEnd ? best.pos - ext : best.pos + ext;
+}
+
+function appendOrthoSubpathD(parts, physPts, closed, mapper) {
+	if (physPts.length < 2) return;
+	let prevX = fmtSnapNum(mapper.fromPhysX(physPts[0][0], physPts[0][1]));
+	let prevY = fmtSnapNum(mapper.fromPhysY(physPts[0][0], physPts[0][1]));
+	parts.push(`M${prevX} ${prevY}`);
+	for (let i = 1; i < physPts.length; i++) {
+		const lx = fmtSnapNum(mapper.fromPhysX(physPts[i][0], physPts[i][1]));
+		const ly = fmtSnapNum(mapper.fromPhysY(physPts[i][0], physPts[i][1]));
+		if (lx === prevX && ly === prevY) continue;
+		if (lx === prevX) parts.push(`V${ly}`);
+		else if (ly === prevY) parts.push(`H${lx}`);
+		else parts.push(`L${lx} ${ly}`);
+		prevX = lx;
+		prevY = ly;
+	}
+	if (closed) parts.push("Z");
+}
+
+function collectHairlineCandidates(root, baseState, hasTransform, out) {
+	for (let node = root.firstElementChild; node; node = node.nextElementSibling) {
+		const tag = (node.localName || node.tagName || "").toLowerCase();
+		if (HAIRLINE_SKIP_TAGS.has(tag)) continue;
+		const cachedPath = tag === "path" ? svgHairlineOriginals.get(node) : null;
+		const fillAttr = node.getAttribute("fill");
+		const strokeAttr = node.getAttribute("stroke");
+		const swAttr = cachedPath ? (cachedPath.hasStrokeWidth ? cachedPath.strokeWidthAttr : null) : node.getAttribute("stroke-width");
+		const dashAttr = node.getAttribute("stroke-dasharray");
+		const capAttr = node.getAttribute("stroke-linecap");
+		const vecAttr = node.getAttribute("vector-effect");
+		const styleAttr = node.getAttribute("style");
+		const opacity = baseState.opacity * parseOpacityAttr(node.getAttribute("opacity"), 1);
+		if (opacity <= 0) continue;
+		const state = {
+			fill: fillAttr !== null ? fillAttr : baseState.fill,
+			stroke: strokeAttr !== null ? strokeAttr : baseState.stroke,
+			strokeWidth: swAttr !== null ? swAttr : baseState.strokeWidth,
+			dash: dashAttr !== null ? dashAttr : baseState.dash,
+			cap: capAttr !== null ? capAttr : baseState.cap,
+			vec: vecAttr !== null ? vecAttr : baseState.vec,
+			opacity,
+			strokeOpacity: parseOpacityAttr(node.getAttribute("stroke-opacity"), baseState.strokeOpacity),
+			fillOpacity: parseOpacityAttr(node.getAttribute("fill-opacity"), baseState.fillOpacity),
+			styleConflict: baseState.styleConflict || (styleAttr !== null && HAIRLINE_STYLE_CONFLICT_RE.test(styleAttr)),
+		};
+		const nodeHasTransform = hasTransform || node.hasAttribute("transform");
+		if (tag === "path") {
+			if (state.styleConflict || state.vec === "non-scaling-stroke") continue;
+			const hasStroke = isSolidPaint(state.stroke) && state.strokeOpacity > 0;
+			const hasFill = isSolidPaint(state.fill) && state.fillOpacity > 0;
+			const hasDash = state.dash && state.dash.trim().toLowerCase() !== "none";
+			const capLower = (state.cap || "").trim().toLowerCase();
+			if (hasStroke && !hasDash && (capLower === "" || capLower === "butt" || capLower === "square")) {
+				const swVal = state.strokeWidth !== null && state.strokeWidth !== "" ? Number.parseFloat(state.strokeWidth) : 1;
+				if (Number.isFinite(swVal) && swVal > 0) {
+					const rec = getPathOriginalRecord(node);
+					if (rec.subpaths && (!hasFill || rec.subpaths.every(sp => sp.closed && sp.points.length === 4))) {
+						out.push({ el: node, rec, origSW: swVal, hasTransform: nodeHasTransform });
+					}
+				}
+			}
+		} else if (node.firstElementChild) {
+			collectHairlineCandidates(node, state, nodeHasTransform, out);
+		}
+	}
+}
+
+export function snapSVGHairlines(svg, dpr = window.devicePixelRatio || 1) {
+	if (!svg || !svg.isConnected || !(dpr > 0 && Number.isFinite(dpr))) return;
+	let rootCTM = null;
+	try {
+		rootCTM = svg.getScreenCTM?.();
+	} catch {
+		return;
+	}
+	const rootMapper = makePhysMapper(rootCTM, dpr);
+	if (!rootMapper) return;
+	const snapKey = `${dpr.toFixed(4)}|${rootMapper.key}`;
+	if (svg._hairlineSnapKey === snapKey) return;
+	const prevSnapped = svg._snappedPaths;
+	const candidates = [];
+	collectHairlineCandidates(svg, {
+		fill: svg.getAttribute("fill") ?? "#000",
+		stroke: svg.getAttribute("stroke") ?? "none",
+		strokeWidth: svg.getAttribute("stroke-width"),
+		dash: svg.getAttribute("stroke-dasharray") ?? "",
+		cap: svg.getAttribute("stroke-linecap") ?? "",
+		vec: svg.getAttribute("vector-effect") ?? "",
+		opacity: parseOpacityAttr(svg.getAttribute("opacity"), 1),
+		strokeOpacity: parseOpacityAttr(svg.getAttribute("stroke-opacity"), 1),
+		fillOpacity: parseOpacityAttr(svg.getAttribute("fill-opacity"), 1),
+		styleConflict: false,
+	}, false, candidates);
+	const hRefs = [];
+	const vRefs = [];
+	let maxHHalf = 0;
+	let maxVHalf = 0;
+	const work = [];
+	for (let i = 0; i < candidates.length; i++) {
+		const item = candidates[i];
+		let mapper = rootMapper;
+		if (item.hasTransform) {
+			let elCTM = null;
+			try {
+				elCTM = item.el.getScreenCTM?.();
+			} catch {
+				elCTM = null;
+			}
+			mapper = makePhysMapper(elCTM, dpr);
+			if (!mapper) continue;
+		}
+		const rawPx = item.origSW * mapper.scale;
+		if (!(rawPx > 0)) continue;
+		const wPx = Math.max(1, Math.round(rawPx));
+		const halfW = wPx * 0.5;
+		const rawHalf = rawPx * 0.5;
+		const spWork = [];
+		const subpaths = item.rec.subpaths;
+		for (let s = 0; s < subpaths.length; s++) {
+			const sp = subpaths[s];
+			const physPts = new Array(sp.points.length);
+			for (let p = 0; p < sp.points.length; p++) {
+				const pt = sp.points[p];
+				physPts[p] = [mapper.toPhysX(pt[0], pt[1]), mapper.toPhysY(pt[0], pt[1])];
+			}
+			const n = physPts.length;
+			const edgeCount = sp.closed ? n : n - 1;
+			const edges = new Array(edgeCount);
+			for (let e = 0; e < edgeCount; e++) {
+				const a = physPts[e];
+				const b = physPts[(e + 1) % n];
+				if (Math.abs(b[1] - a[1]) <= 1e-2) {
+					const rawPos = (a[1] + b[1]) * 0.5;
+					const pos = snapStrokeCenter(rawPos, wPx);
+					const minX = Math.min(a[0], b[0]), maxX = Math.max(a[0], b[0]);
+					edges[e] = { horiz: true, rawPos, pos };
+					hRefs.push({ rawPos, pos, min: minX, max: maxX, halfW, rawHalf });
+					if (rawHalf > maxHHalf) maxHHalf = rawHalf;
+				} else {
+					const rawPos = (a[0] + b[0]) * 0.5;
+					const pos = snapStrokeCenter(rawPos, wPx);
+					const minY = Math.min(a[1], b[1]), maxY = Math.max(a[1], b[1]);
+					edges[e] = { horiz: false, rawPos, pos };
+					vRefs.push({ rawPos, pos, min: minY, max: maxY, halfW, rawHalf });
+					if (rawHalf > maxVHalf) maxVHalf = rawHalf;
+				}
+			}
+			spWork.push({ physPts, closed: sp.closed, edges });
+		}
+		work.push({ el: item.el, mapper, wPx, halfW, rawHalf, spWork });
+	}
+	if (hRefs.length > 1) hRefs.sort((a, b) => a.rawPos - b.rawPos);
+	if (vRefs.length > 1) vRefs.sort((a, b) => a.rawPos - b.rawPos);
+	const nextSnapped = new Set();
+	for (let i = 0; i < work.length; i++) {
+		const job = work[i];
+		const parts = [];
+		for (let s = 0; s < job.spWork.length; s++) {
+			const sp = job.spWork[s];
+			const pts = sp.physPts;
+			const edges = sp.edges;
+			const m = edges.length;
+			const outPts = new Array(pts.length);
+			if (m === 1) {
+				const e0 = edges[0];
+				if (e0.horiz) {
+					const x0 = findCrossSnap(pts[0][0], pts[0][0] <= pts[1][0], e0.rawPos, job.halfW, job.rawHalf, vRefs, maxVHalf);
+					const x1 = findCrossSnap(pts[1][0], pts[1][0] < pts[0][0], e0.rawPos, job.halfW, job.rawHalf, vRefs, maxVHalf);
+					outPts[0] = [x0, e0.pos];
+					outPts[1] = [x1, e0.pos];
+				} else {
+					const y0 = findCrossSnap(pts[0][1], pts[0][1] <= pts[1][1], e0.rawPos, job.halfW, job.rawHalf, hRefs, maxHHalf);
+					const y1 = findCrossSnap(pts[1][1], pts[1][1] < pts[0][1], e0.rawPos, job.halfW, job.rawHalf, hRefs, maxHHalf);
+					outPts[0] = [e0.pos, y0];
+					outPts[1] = [e0.pos, y1];
+				}
+			} else if (sp.closed) {
+				for (let k = 0; k < pts.length; k++) {
+					const prev = edges[(k - 1 + m) % m];
+					const next = edges[k];
+					outPts[k] = prev.horiz ? [next.pos, prev.pos] : [prev.pos, next.pos];
+				}
+			} else {
+				const eFirst = edges[0];
+				if (eFirst.horiz) {
+					const x0 = findCrossSnap(pts[0][0], pts[0][0] <= pts[1][0], eFirst.rawPos, job.halfW, job.rawHalf, vRefs, maxVHalf);
+					outPts[0] = [x0, eFirst.pos];
+				} else {
+					const y0 = findCrossSnap(pts[0][1], pts[0][1] <= pts[1][1], eFirst.rawPos, job.halfW, job.rawHalf, hRefs, maxHHalf);
+					outPts[0] = [eFirst.pos, y0];
+				}
+				for (let k = 1; k < pts.length - 1; k++) {
+					const prev = edges[k - 1], next = edges[k];
+					outPts[k] = prev.horiz ? [next.pos, prev.pos] : [prev.pos, next.pos];
+				}
+				const eLast = edges[m - 1];
+				const lastIdx = pts.length - 1;
+				if (eLast.horiz) {
+					const xn = findCrossSnap(pts[lastIdx][0], pts[lastIdx][0] < pts[lastIdx - 1][0], eLast.rawPos, job.halfW, job.rawHalf, vRefs, maxVHalf);
+					outPts[lastIdx] = [xn, eLast.pos];
+				} else {
+					const yn = findCrossSnap(pts[lastIdx][1], pts[lastIdx][1] < pts[lastIdx - 1][1], eLast.rawPos, job.halfW, job.rawHalf, hRefs, maxHHalf);
+					outPts[lastIdx] = [eLast.pos, yn];
+				}
+			}
+			appendOrthoSubpathD(parts, outPts, sp.closed, job.mapper);
+		}
+		const nextD = parts.join("");
+		if (nextD) {
+			if (job.el.getAttribute("d") !== nextD) job.el.setAttribute("d", nextD);
+			const nextSW = fmtSnapNum(job.wPx / job.mapper.scale);
+			if (job.el.getAttribute("stroke-width") !== nextSW) job.el.setAttribute("stroke-width", nextSW);
+			nextSnapped.add(job.el);
+		}
+	}
+	if (prevSnapped?.size) {
+		for (const el of prevSnapped) {
+			if (!nextSnapped.has(el)) restorePathOriginal(el);
+		}
+	}
+	svg._snappedPaths = nextSnapped;
+	svg._hairlineSnapKey = snapKey;
+}
+
 function patchSVGInPlace(oldSvg, newSvg, preserveHidden = null, dirtyIds = null) {
 	if (!oldSvg || !newSvg) return newSvg || oldSvg;
+	restoreSVGHairlineSnap(oldSvg);
 	if (dirtyIds?.length && patchSVGDirtyObjects(oldSvg, newSvg, dirtyIds, preserveHidden)) {
 		return oldSvg;
 	}
@@ -1686,6 +2170,25 @@ export function createPageView(context) {
 	let appliedWidthFitTarget = 0;
 	const thumbRefreshTimers = new Map();
 	let rasterUpgradeTimer = 0;
+	let hairlineSnapFrame = 0;
+	const cancelHairlineSnap = () => {
+		if (hairlineSnapFrame) {
+			cancelAnimationFrame(hairlineSnapFrame);
+			hairlineSnapFrame = 0;
+		}
+	};
+	const watchHairlineDPR = () => {
+		if (typeof window.matchMedia !== "function") return;
+		const media = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+		const onChange = () => {
+			if (typeof media.addEventListener !== "function" && typeof media.removeListener === "function") media.removeListener(onChange);
+			pageView.scheduleHairlineSnap();
+			watchHairlineDPR();
+		};
+		if (typeof media.addEventListener === "function") media.addEventListener("change", onChange, { once: true });
+		else if (typeof media.addListener === "function") media.addListener(onChange);
+	};
+	watchHairlineDPR();
 	const clearThumbRefreshTimers = () => {
 		for (const entry of thumbRefreshTimers.values()) {
 			clearTimeout(entry.timer);
@@ -2224,6 +2727,7 @@ export function createPageView(context) {
 			if (rt) rt.viewerRectValid = false;
 			const view = context.state?.pageWindow;
 			if (view) pageView.invalidateViewportMetrics(view);
+			pageView.scheduleHairlineSnap();
 		}).observe(context.el.viewerPanel);
 	}
 	if (typeof ResizeObserver === "function" && context.el?.pageList) {
@@ -3139,6 +3643,7 @@ export function createPageView(context) {
 			clearImageDecodeQueue(rt);
 			clearThumbRefreshTimers();
 			clearRasterUpgradeTimer();
+			cancelHairlineSnap();
 			cancelTextHydration(rt);
 			rt.textHydrateQueue.clear();
 			for (const entry of rt.textInFlight.values()) entry.controller?.abort();
@@ -4840,6 +5345,7 @@ export function createPageView(context) {
 				const info = pageView.pageInfo(index);
 				if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) pageView.layoutPageShell(shell, info);
 				else pageView.syncSurfaceOverlayScale(surface);
+				pageView.snapPageHairlines(surface);
 				return;
 			}
 			if (detached) releaseDetachedPage(state.detachedPages, index);
@@ -5080,6 +5586,7 @@ export function createPageView(context) {
 					} else {
 						existingSvg.replaceWith(svg);
 						context.canvasEditor?.rebindArtwork?.(index, surface);
+						pageView.snapPageHairlines(surface);
 					}
 					surface._page = page;
 					clearFlowPageError(shell, index);
@@ -5143,6 +5650,7 @@ export function createPageView(context) {
 				pageView.syncPageSearchHighlights(index, surface);
 				const info = pageView.pageInfo(index);
 				if (info && shell._layoutKey !== pageView.shellLayoutKey(info)) pageView.layoutPageShell(shell, info);
+				pageView.snapPageHairlines(surface);
 				return;
 			}
 			const commitVectorSVG = readySvg => {
@@ -5188,6 +5696,7 @@ export function createPageView(context) {
 				} else {
 					pageView.syncSurfaceOverlayScale(surface);
 				}
+				pageView.snapPageHairlines(surface);
 				const scanTargets = !syncImages && !shell.classList.contains("rendered")
 					? findScanBackgroundImageTargets(readySvg, page, state.svgImages)
 					: null;
@@ -6700,14 +7209,19 @@ export function createPageView(context) {
 				pageView.invalidateWindowMetrics(view);
 				captureViewportMetrics(view);
 			}
-			if (options?.skipSync) return;
+			if (options?.skipSync) {
+				pageView.snapVisiblePageHairlines();
+				return;
+			}
 			const scaleAnchor = options?.anchor || null;
 			if (scaleAnchor && (options?.preservePosition || !(context.state.fitMode === "height" || (context.state.fitMode === "width" && scaleAnchor.y <= 0)))) {
 				pageView.applyScaleAnchor(view, scaleAnchor, { metricsReady: true });
+				pageView.snapVisiblePageHairlines();
 				return;
 			}
 			if (options?.scrollToCurrent || scaleAnchor) {
 				pageView.scrollToPage(scaleAnchor ? scaleAnchor.index : context.state.pageIndex);
+				pageView.snapVisiblePageHairlines();
 				return;
 			}
 			const targetIndex = Math.max(0, Math.min(defaultAnchor.index, count - 1));
@@ -6717,6 +7231,37 @@ export function createPageView(context) {
 			const syncOpts = options?.skipObserve ? { metricsReady: true, skipObserve: options.skipObserve } : { metricsReady: true };
 			pageView.syncPageWindow(view, targetTop, syncOpts);
 			pageView.resetScrollTracker(view);
+			pageView.snapVisiblePageHairlines();
+		},
+
+		snapPageHairlines(surface) {
+			if (!surface || pageView.displayMode() !== "svg") return;
+			const rt = context.state ? stateRuntime.get(context.state) : null;
+			if (rt?.zoomSession) return;
+			const svg = surface.querySelector(":scope > .ofd-svg");
+			if (svg) snapSVGHairlines(svg);
+		},
+
+		snapVisiblePageHairlines() {
+			if (pageView.displayMode() !== "svg") return;
+			const state = context.state;
+			const view = state?.pageWindow;
+			if (!view?.nodes?.size) return;
+			const rt = stateRuntime.get(state);
+			if (rt?.zoomSession) return;
+			for (const shell of view.nodes.values()) {
+				const surface = shellSurface(shell);
+				const svg = surface?.querySelector(":scope > .ofd-svg");
+				if (svg) snapSVGHairlines(svg);
+			}
+		},
+
+		scheduleHairlineSnap() {
+			if (hairlineSnapFrame || pageView.displayMode() !== "svg") return;
+			hairlineSnapFrame = requestAnimationFrame(() => {
+				hairlineSnapFrame = 0;
+				pageView.snapVisiblePageHairlines();
+			});
 		},
 
 		syncSurfaceOverlayScale(surface, scale = surface?._scale, rotation = surface?._rotation) {
