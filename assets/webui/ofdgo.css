@@ -4964,8 +4964,8 @@ button.outline-toggle:not(:disabled):hover {
 	align-items: center;
 	flex: 0 0 auto;
 	gap: 4px;
-	height: 32px;
-	padding: 0 10px;
+	height: 33px;
+	padding: 0 4px;
 	border-top: 1px solid var(--bar-line);
 	background: var(--bar-bg);
 	overflow-x: auto;
