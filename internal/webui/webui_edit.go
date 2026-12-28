@@ -6708,6 +6708,19 @@ func (e *businessEngine) layoutTextPreservingOrigin(editor *ofdgo.Editor, page i
 		}
 	}
 	if isComposite {
+		oldValue, oldLayout := before.TextLayout()
+		compBaseX := oldLayout.LeftIndent + oldLayout.FirstLineIndent
+		compZeroX := layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed"
+		if hasOrigin && !compZeroX && e.currentEditor != nil {
+			probe := before
+			probe.TextCode = slices.Clone(before.TextCode)
+			probe.CGTransform = slices.Clone(before.CGTransform)
+			if pErr := e.currentEditor.LayoutTextAt(page, path, &probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
+				if bx, xErr := strconv.ParseFloat(probe.TextCode[0].X, 64); xErr == nil && !math.IsNaN(bx) && !math.IsInf(bx, 0) {
+					compBaseX = bx
+				}
+			}
+		}
 		var err error
 		if customEditor {
 			err = editor.LayoutText(text, value, layout)
@@ -6718,8 +6731,8 @@ func (e *businessEngine) layoutTextPreservingOrigin(editor *ofdgo.Editor, page i
 			return err
 		}
 		newBaseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
-		dx, dy := originX, originY-newBaseline
-		if layout.Align == "center" || layout.Align == "right" {
+		dx, dy := originX-compBaseX, originY-newBaseline
+		if compZeroX {
 			dx = 0
 		}
 		if math.Abs(dx) <= 1e-6 && math.Abs(dy) <= 1e-6 {

@@ -5822,10 +5822,20 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 					if (visible < n && work[visible - 1] !== baseWork[visible - 1]) length -= work[visible - 1] - baseWork[visible - 1];
 				}
 				if (length > available && end > start) {
-					if (compressPunct && eastAsianLineCompressCap(parts, work, start, visible) >= length - available) {
-						end = cand;
-						if (breaks[end]) legal = end;
-						continue;
+					if (compressPunct) {
+						let saved = 0, restored = false;
+						if (visible > start && visible < n && work[visible - 1] !== baseWork[visible - 1]) {
+							saved = work[visible - 1];
+							work[visible - 1] = baseWork[visible - 1];
+							restored = true;
+						}
+						const capW = eastAsianLineCompressCap(parts, work, start, visible);
+						if (restored) work[visible - 1] = saved;
+						if (capW >= length - available) {
+							end = cand;
+							if (breaks[end]) legal = end;
+							continue;
+						}
 					}
 					break;
 				}

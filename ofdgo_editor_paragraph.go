@@ -838,7 +838,10 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 		if dyLower > 0 && dyUpper > dyLower*1.25 && dyUpper-dyLower > 1.0 {
 			return false
 		}
-		if math.Abs(upper.minLeft-curr.minLeft) > maxSize*0.65 || math.Abs(upper.visibleLeft-curr.visibleLeft) > maxSize*0.65 {
+		sameLeft := math.Abs(upper.minLeft-curr.minLeft) <= maxSize*0.65 && math.Abs(upper.visibleLeft-curr.visibleLeft) <= maxSize*0.65
+		upperIndent := upper.visibleLeft - curr.visibleLeft
+		isFirstIndentUpper := upper.leadingSpaceWidth <= maxSize*0.65 && upperIndent >= maxSize*0.75 && upperIndent <= maxSize*2.8 && upper.right >= curr.right-maxSize*2.5
+		if !sameLeft && !isFirstIndentUpper {
 			return false
 		}
 		if endsWithSentencePunctuation(upper.text) && math.Max(curr.right, lower.right)-upper.lastRight > maxSize*2.2 {
@@ -855,7 +858,11 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 			return true
 		}
 		rightDiff := math.Abs(upper.right - lower.right)
-		if rightDiff <= maxSize*0.65 && !strings.ContainsAny(upper.text, "：:") {
+		if rightDiff <= maxSize*0.65 && !strings.ContainsAny(upper.text, "：:") && !endsWithSentencePunctuation(upper.text) {
+			indentDelta := lower.visibleLeft - upper.visibleLeft
+			if indentDelta >= maxSize*0.75 && indentDelta <= maxSize*2.8 && upper.right-upper.minLeft >= maxSize*15 {
+				return false
+			}
 			return true
 		}
 		return false
@@ -871,7 +878,7 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 		if endsWithSentencePunctuation(curr.text) && next.right-curr.lastRight > maxSize*2.2 {
 			break
 		}
-		if next.right-curr.lastRight > maxSize*2.2 {
+		if next.right-curr.lastRight > maxSize*2.2 || next.visibleLeft-curr.visibleLeft >= maxSize*0.75 {
 			if belowIdx := findNext(next, true); belowIdx >= 0 && (usedLines == nil || !usedLines[belowIdx]) {
 				below := lines[belowIdx]
 				belowSize := math.Max(next.size, below.size)
@@ -879,7 +886,8 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 				nextIndent := next.visibleLeft - below.visibleLeft
 				if styleCompatible(next, below) && dyBelow >= belowSize*0.85 && dyBelow <= belowSize*2.45 &&
 					nextIndent >= belowSize*0.75 && nextIndent <= belowSize*2.8 &&
-					!hasHorizontalBarrier(next, below, obstacles) {
+					!hasHorizontalBarrier(next, below, obstacles) &&
+					(next.right-curr.lastRight > maxSize*2.2 || math.Abs(below.visibleLeft-curr.visibleLeft) <= maxSize*0.65) {
 					break
 				}
 			}

@@ -248,7 +248,12 @@ function buildCanvasEditorOptions() {
 	onTextAutoWidth: item => saveTextParagraphs(item, { wrap: false }),
 	onCrop: (item, box) => changeDocument("ofdgoCropImage", item, box.x, box.y, box.width, box.height),
 	onCropChange: () => {
-		if (canvasEditor.crop?.item?.surface) pageView.syncSurfaceOverlayScale(canvasEditor.crop.item.surface);
+		if (canvasEditor.crop?.item?.surface) {
+			pageView.syncSurfaceOverlayScale(canvasEditor.crop.item.surface);
+			pageView.snapPageHairlines(canvasEditor.crop.item.surface);
+		} else {
+			pageView.snapVisiblePageHairlines();
+		}
 		updatePendingChanges();
 		updateObjectControls(canvasEditor.selected);
 		syncSelection();
@@ -24461,7 +24466,7 @@ async function flushAIBatch(tab, end = false) {
 					});
 				}
 			} else if (allDirty && tab.state.pageWindow?.nodes?.size > 0) {
-				await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc, deferDetails: false });
+				await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc });
 			} else if (!allDirty && pages.length === 1 && pageView.pageShell(pages[0])) {
 				await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc, dirtyObjectIds: dirtyByPage.get(pages[0]) || null });
 			} else if (!allDirty) {

@@ -1689,13 +1689,10 @@ func (e *Editor) changeCompositeText(page int, path ObjectPath, indexes []int, v
 // 入参: node 原文节点, member 有效快照, value 新内容, style 样式增量, options 段落选项, frame 文字框调整
 // 返回: error 错误信息
 func (e *Editor) updateCompositeText(node *editorCompositeNode, member CompositeMember, value *string, style TextStyle, options *TextLayout, frame *Box) error {
-	if style.Reflow {
-		options = &TextLayout{AutoBidi: true}
-	}
 	if node.object.Type != "TextObject" {
 		return fmt.Errorf("composite text style is not supported")
 	}
-	rewriteOnly := value != nil && options == nil && frame == nil && style.Color == "" && (style.Font == "" || style.Font == member.Object.TextObject.Font) && (style.Size == 0 || style.Size == member.Object.TextObject.Size)
+	rewriteOnly := !style.Reflow && value != nil && options == nil && frame == nil && style.Color == "" && (style.Font == "" || style.Font == member.Object.TextObject.Font) && (style.Size == 0 || style.Size == member.Object.TextObject.Size)
 	if !member.Capabilities.ReplaceFont && !(rewriteOnly && member.Capabilities.RewriteText) {
 		return fmt.Errorf("composite text style is not supported")
 	}
@@ -1711,6 +1708,14 @@ func (e *Editor) updateCompositeText(node *editorCompositeNode, member Composite
 		state.layout, state.origin = text.layout, [2]float64{x, y}
 	}
 	content, layout := text.TextLayout()
+	if style.Reflow && options == nil {
+		if state.layout != nil {
+			reflowLayout := layout
+			options = &reflowLayout
+		} else {
+			options = &TextLayout{AutoBidi: true}
+		}
+	}
 	original := content
 	if style.Font != "" {
 		if state.layout == nil && options == nil && (style.Size == 0 || style.Size == text.Size) {

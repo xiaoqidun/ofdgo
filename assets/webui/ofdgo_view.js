@@ -2025,9 +2025,13 @@ function findCrossSnap(rawVal, isMinEnd, orthPos, selfHalfW, selfRawHalf, cap, r
 }
 
 function appendOrthoSubpathD(parts, physPts, closed, mapper) {
-	if (physPts.length < 2) return;
-	let prevX = fmtSnapNum(mapper.fromPhysX(physPts[0][0], physPts[0][1]));
-	let prevY = fmtSnapNum(mapper.fromPhysY(physPts[0][0], physPts[0][1]));
+	if (physPts.length < 2) return false;
+	const baseLen = parts.length;
+	const firstX = fmtSnapNum(mapper.fromPhysX(physPts[0][0], physPts[0][1]));
+	const firstY = fmtSnapNum(mapper.fromPhysY(physPts[0][0], physPts[0][1]));
+	let prevX = firstX;
+	let prevY = firstY;
+	let segCount = 0;
 	parts.push(`M${prevX} ${prevY}`);
 	for (let i = 1; i < physPts.length; i++) {
 		const lx = fmtSnapNum(mapper.fromPhysX(physPts[i][0], physPts[i][1]));
@@ -2038,8 +2042,21 @@ function appendOrthoSubpathD(parts, physPts, closed, mapper) {
 		else parts.push(`L${lx} ${ly}`);
 		prevX = lx;
 		prevY = ly;
+		segCount++;
 	}
-	if (closed) parts.push("Z");
+	if (closed) {
+		if (segCount < 3 || (prevX === firstX && prevY === firstY)) {
+			parts.length = baseLen;
+			return false;
+		}
+		parts.push("Z");
+		return true;
+	}
+	if (segCount < 1) {
+		parts.length = baseLen;
+		return false;
+	}
+	return true;
 }
 
 function collectHairlineCandidates(root, baseState, ctmNode, localMatrix, out) {
@@ -2050,7 +2067,7 @@ function collectHairlineCandidates(root, baseState, ctmNode, localMatrix, out) {
 		if (tag === "path") {
 			const effectiveStroke = strokeAttr !== null ? strokeAttr : baseState.stroke;
 			if (!isSolidPaint(effectiveStroke)) continue;
-			const cachedPath = tag === "path" ? svgHairlineOriginals.get(node) : null;
+			const cachedPath = svgHairlineOriginals.get(node);
 			const styleAttr = node.getAttribute("style");
 			if (baseState.styleConflict || (styleAttr !== null && HAIRLINE_STYLE_CONFLICT_RE.test(styleAttr))) continue;
 			const opacity = baseState.opacity * parseOpacityAttr(node.getAttribute("opacity"), 1);
@@ -2304,8 +2321,25 @@ function computeSVGHairlineWrites(svg, dpr) {
 					}
 				}
 			}
-			if (!valid) break;
-			appendOrthoSubpathD(parts, outPts, sp.closed, job.mapper);
+			if (valid && !sp.closed) {
+				for (let e = 0; e < m; e++) {
+					const a0 = pts[e], b0 = pts[e + 1];
+					const a1 = outPts[e], b1 = outPts[e + 1];
+					if (edges[e].horiz) {
+						if ((b1[0] - a1[0]) * (b0[0] - a0[0]) <= 0) {
+							valid = false;
+							break;
+						}
+					} else if ((b1[1] - a1[1]) * (b0[1] - a0[1]) <= 0) {
+						valid = false;
+						break;
+					}
+				}
+			}
+			if (!valid || !appendOrthoSubpathD(parts, outPts, sp.closed, job.mapper)) {
+				valid = false;
+				break;
+			}
 		}
 		if (!valid) continue;
 		const nextD = parts.join("");
@@ -8940,8 +8974,7 @@ export function createPageView(context) {
 			if (!session) return false;
 			const { targetScale, anchor } = session;
 			clearZoomPreview(context.state);
-			pageView.setScale(targetScale, true, "free", { anchor });
-			pageView.scheduleHairlineSnap();
+			pageView.setScale(targetScale, true, "free", { anchor, fromZoomPreview: true });
 			return true;
 		},
 
@@ -9065,6 +9098,7 @@ export function createPageView(context) {
 		},
 
 		setScale(nextScale, updateStatus = true, fitMode = "free", options = null) {
+			const hadZoomPreview = Boolean(options?.fromZoomPreview || stateRuntime.get(context.state)?.zoomSession);
 			clearZoomPreview(context.state);
 			if (updateStatus !== false && hasPendingEdit()) {
 				deferAfterPendingEdit(context.documentTab(), () => pageView.setScale(nextScale, true, fitMode, options));
@@ -9177,6 +9211,7 @@ export function createPageView(context) {
 			if (!positioned) {
 				if (anchor) pageView.restoreScaleAnchor(anchor);
 				else if (scrollToCurrent) pageView.scrollToPage(state.pageIndex);
+				if (hadZoomPreview) pageView.scheduleHairlineSnap();
 			}
 			if (layoutChanged && pageView.displayMode() === "raster") {
 				pageView.scheduleRasterClarityCheck();
