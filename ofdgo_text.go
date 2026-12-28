@@ -552,6 +552,9 @@ func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontM
 	if !finite(options.LetterSpacing) {
 		return fmt.Errorf("letter spacing must be finite")
 	}
+	if !finite(options.WordSpacing) {
+		return fmt.Errorf("word spacing must be finite")
+	}
 	if !finite(options.LeftIndent) || !finite(options.RightIndent) || !finite(options.FirstLineIndent) {
 		return fmt.Errorf("paragraph indents must be finite")
 	}

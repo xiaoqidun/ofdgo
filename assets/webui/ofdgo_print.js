@@ -119,7 +119,7 @@ export class PrintDialog {
 					for (const img of this.root.querySelectorAll("img")) img.src = "";
 				}
 				delete this.root.dataset.printOwner;
-				this.root.textContent = "请先在OFDGo中打开打印预览，准备完整文档后打印。";
+				this.root.textContent = "请先在OFDGo中打开打印预览，准备完整文档后打印";
 			}
 		};
 		window.addEventListener("afterprint", this.afterPrint);

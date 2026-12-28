@@ -1279,64 +1279,15 @@ func (e *businessEngine) applyBatchTextOp(page int, ids []string, scope objectOp
 		}
 		return e.currentEditor.StyleCompositeText(page, path, indexes, style)
 	}
-	id := ids[0]
-	object, err := e.currentEditor.Object(page, id)
-	if err != nil {
-		return err
-	}
-	if object.Type != "TextObject" || object.TextObject == nil {
-		return fmt.Errorf("object %q is not text", id)
-	}
-	before := *object.TextObject
-	if len(fontData) > 0 {
-		value := object.TextObject.Text()
-		if hasText {
-			value = textField.String()
-		}
-		if err := e.checkFontGlyphs(fontData, value); err != nil {
-			return err
-		}
-		object.TextObject.Font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
-		if err != nil {
-			return err
-		}
-	}
+	textValue := ""
 	if hasText {
-		effSize := object.TextObject.Size
-		if hasSize && size > 0 {
-			effSize = size
-		}
-		if effSize == object.TextObject.Size || reflow {
-			style := ofdgo.TextStyle{Reflow: reflow}
-			if reflow {
-				style.Size = effSize
-			}
-			if len(fontData) > 0 {
-				style.Font = object.TextObject.Font
-			}
-			if hasColor {
-				var fill ofdgo.FillColor
-				if err := e.setEditorColor(&fill, colorField.String()); err != nil {
-					return err
-				}
-				style.Color = fill.Value
-			}
-			return e.currentEditor.UpdateTextContent(page, id, textField.String(), style)
-		}
-		object.TextObject.Size = effSize
-		_, layout := object.TextObject.TextLayout()
-		if err := e.layoutTextPreservingOrigin(e.currentEditor, page, ofdgo.ObjectPath{ID: id}, false, object.TextObject, textField.String(), layout, before); err != nil {
-			return err
-		}
-	} else if hasSize && size > 0 {
-		object.TextObject.Size = size
+		textValue = textField.String()
 	}
+	colorHex := ""
 	if hasColor {
-		if err := e.setTextColor(object.TextObject, colorField.String()); err != nil {
-			return err
-		}
+		colorHex = colorField.String()
 	}
-	return e.currentEditor.UpdateObject(page, id, object)
+	return e.applyTopLevelTextUpdate(page, ids[0], hasText, textValue, fontData, hasSize && size > 0, size, hasColor, colorHex, reflow)
 }
 
 // applyBatchStyleTextOp 在事务中批量修改纯文本与富文本的字体、字号和颜色
@@ -1347,7 +1298,7 @@ func (e *businessEngine) applyBatchStyleTextOp(page int, ids []string, op platfo
 	if err != nil {
 		return err
 	}
-	style := ofdgo.TextStyle{Size: size}
+	style := ofdgo.TextStyle{Size: size, Reflow: optionalBool(op.Get("reflow"))}
 	fontData, err := e.readOpBytes(op.Get("fontData"))
 	if err != nil {
 		return err

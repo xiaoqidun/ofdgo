@@ -5819,7 +5819,7 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 				let length = sums[visible] - sums[start];
 				if (visible > start) {
 					length -= spacing;
-					if (autoSpace && visible < n && work[visible - 1] > baseWork[visible - 1]) length -= work[visible - 1] - baseWork[visible - 1];
+					if (visible < n && work[visible - 1] !== baseWork[visible - 1]) length -= work[visible - 1] - baseWork[visible - 1];
 				}
 				if (length > available && end > start) {
 					if (compressPunct && eastAsianLineCompressCap(parts, work, start, visible) >= length - available) {
@@ -5844,7 +5844,7 @@ function measureEastAsianParagraph(copy, range, spacing, wordSpacing, mode, wrap
 		let visible = end;
 		while (visible > start && parts[visible - 1].text === " ") visible--;
 		const steps = work.slice(start, end);
-		if (autoSpace && visible > start && visible < n && work[visible - 1] > baseWork[visible - 1]) {
+		if (visible > start && visible < n && work[visible - 1] !== baseWork[visible - 1]) {
 			steps[visible - 1 - start] = baseWork[visible - 1];
 		}
 		if (wrap && compressPunct && visible > start) {
@@ -7179,7 +7179,8 @@ export function createHeaderFooterController(deps) {
 		const pageBox = { width: pw, height: ph };
 		const startPt = pagePoint(event.clientX, event.clientY, rect, pageBox, rot);
 		const target = event.currentTarget;
-		try { target.setPointerCapture?.(event.pointerId); } catch {}
+		const pointerId = event.pointerId;
+		try { target.setPointerCapture?.(pointerId); } catch {}
 		target.classList.add("is-dragging");
 		const initH = hfResolveBandMetrics(hfState.draft.header, pageIdx).edge;
 		const initF = hfResolveBandMetrics(hfState.draft.footer, pageIdx).edge;
@@ -7188,7 +7189,12 @@ export function createHeaderFooterController(deps) {
 		const snap = v => Math.round(v * 2) / 2;
 		let finished = false;
 		const onMove = ev => {
-			if (finished) return;
+			if (finished || ev.pointerId !== pointerId) return;
+			if (!hfState.draft) { onUp(); return; }
+			if (ev.pointerType !== "touch" && typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+				onUp();
+				return;
+			}
 			const curPt = pagePoint(ev.clientX, ev.clientY, rect, pageBox, rot);
 			const dx = curPt.x - startPt.x, dy = curPt.y - startPt.y;
 			if (guide === "header") {
@@ -7212,22 +7218,35 @@ export function createHeaderFooterController(deps) {
 			}
 			refreshAllLayers();
 		};
-		const onUp = () => {
+		const onVisibility = () => {
+			if (document.hidden) onUp();
+		};
+		const onUp = ev => {
 			if (finished) return;
+			if (ev && (ev.type === "pointerup" || ev.type === "pointercancel") && typeof ev.pointerId === "number" && ev.pointerId !== pointerId) return;
 			finished = true;
+			try {
+				if (target.hasPointerCapture?.(pointerId)) target.releasePointerCapture(pointerId);
+			} catch {}
 			target.classList.remove("is-dragging");
 			target.removeEventListener("lostpointercapture", onUp);
-			window.removeEventListener("pointermove", onMove);
-			window.removeEventListener("pointerup", onUp);
-			window.removeEventListener("pointercancel", onUp);
+			window.removeEventListener("pointermove", onMove, true);
+			window.removeEventListener("pointerup", onUp, true);
+			window.removeEventListener("pointercancel", onUp, true);
+			window.removeEventListener("blur", onUp);
+			document.removeEventListener("visibilitychange", onVisibility);
 			hfHideTip();
-			updatePendingChanges();
-			if (panel.open) syncOptionsDialog();
+			if (hfState.draft) {
+				updatePendingChanges();
+				if (panel.open) syncOptionsDialog();
+			}
 		};
 		target.addEventListener("lostpointercapture", onUp);
-		window.addEventListener("pointermove", onMove);
-		window.addEventListener("pointerup", onUp);
-		window.addEventListener("pointercancel", onUp);
+		window.addEventListener("pointermove", onMove, true);
+		window.addEventListener("pointerup", onUp, true);
+		window.addEventListener("pointercancel", onUp, true);
+		window.addEventListener("blur", onUp);
+		document.addEventListener("visibilitychange", onVisibility);
 	};
 	const captureSlotCaret = node => {
 		const sel = window.getSelection();

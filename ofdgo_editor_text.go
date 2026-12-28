@@ -479,7 +479,7 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 			length := sums[visible] - sums[start]
 			if visible > start {
 				length -= spacing
-				if autoSpace && visible < len(runes) && work[visible-1] > advances[visible-1] {
+				if (autoSpace || compressPunct) && visible < len(runes) && work[visible-1] != advances[visible-1] {
 					length -= work[visible-1] - advances[visible-1]
 				}
 			}
@@ -488,13 +488,25 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 				if len(sizes) >= visible {
 					subSizes = sizes[start:visible]
 				}
-				if compressPunct && eastAsianLinePunctCompressCap(runes[start:visible], subSizes, work[start:visible]) >= length-available {
-					end = candidate
-					next++
-					if breaks[end] {
-						legal = end
+				if compressPunct {
+					saved, restored := 0.0, false
+					if visible > start && visible < len(runes) && work[visible-1] != advances[visible-1] {
+						saved = work[visible-1]
+						work[visible-1] = advances[visible-1]
+						restored = true
 					}
-					continue
+					capW := eastAsianLinePunctCompressCap(runes[start:visible], subSizes, work[start:visible])
+					if restored {
+						work[visible-1] = saved
+					}
+					if capW >= length-available {
+						end = candidate
+						next++
+						if breaks[end] {
+							legal = end
+						}
+						continue
+					}
 				}
 				break
 			}
@@ -1193,6 +1205,15 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		}
 		style.Font, style.Size = "", 0
 		style.Reflow = false
+	}
+	if capability.LayoutKnown && !reflow && (style.Font != "" || style.Size != 0) {
+		if style.Font != "" {
+			object.TextObject.Font = style.Font
+		}
+		if style.Size != 0 {
+			object.TextObject.Size = style.Size
+		}
+		style.Font, style.Size = "", 0
 	}
 	if !capability.LayoutKnown && !reflow && style.Font != "" {
 		if err := e.RewriteTextWithFont(object.TextObject, value, style.Font); err != nil {
@@ -2842,18 +2863,31 @@ func (e *Editor) textObjectOriginOffset(before TextObject, nextLayout TextLayout
 	if len(before.TextCode) == 0 {
 		return 0, 0, false
 	}
-	resolved := textCodeOrigins(before.TextCode, 0)
-	origin, err := creationNumbers(resolved[0].X+" "+resolved[0].Y, 2)
-	if err != nil {
+	oldBaseline, hasOldBaseline := 0.0, false
+	computeOldBaseline := func() float64 {
+		if hasOldBaseline {
+			return oldBaseline
+		}
+		oldBaseline = before.Size
+		if font, fErr := e.editorFont(before.Font); fErr == nil && font.UnitsPerEm() > 0 {
+			asc, _, _ := font.VerticalMetrics()
+			oldBaseline = float64(asc) * before.Size / float64(font.UnitsPerEm())
+		}
+		hasOldBaseline = true
+		return oldBaseline
+	}
+	ascent := 0.0
+	if before.TextCode[0].Y == "" {
+		ascent = computeOldBaseline()
+	}
+	resolved := textCodeOrigins(before.TextCode, ascent)
+	originX, okX := firstPositionValue(resolved[0].X)
+	originY, okY := firstPositionValue(resolved[0].Y)
+	if !okX || !okY || !finite(originX) || !finite(originY) {
 		return 0, 0, false
 	}
-	oldBaseline := before.Size
-	if font, fErr := e.editorFont(before.Font); fErr == nil && font.UnitsPerEm() > 0 {
-		asc, _, _ := font.VerticalMetrics()
-		oldBaseline = float64(asc) * before.Size / float64(font.UnitsPerEm())
-	}
-	dy := origin[1] - oldBaseline
-	if nextLayout.Align == "center" || nextLayout.Align == "right" || nextLayout.Align == "justify" || nextLayout.Align == "distributed" {
+	if nextLayout.Align == "center" || nextLayout.Align == "right" {
+		dy := originY - computeOldBaseline()
 		if !finite(dy) {
 			dy = 0
 		}
@@ -2863,14 +2897,29 @@ func (e *Editor) textObjectOriginOffset(before TextObject, nextLayout TextLayout
 	baseX := oldLayout.LeftIndent + oldLayout.FirstLineIndent
 	probe := cloneEditorData(before)
 	if pErr := e.LayoutText(&probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
-		if px, parseErr := strconv.ParseFloat(probe.TextCode[0].X, 64); parseErr == nil && finite(px) {
+		if px, ok := firstPositionValue(probe.TextCode[0].X); ok && finite(px) {
 			baseX = px
 		}
-		if py, parseErr := strconv.ParseFloat(probe.TextCode[0].Y, 64); parseErr == nil && finite(py) {
-			dy = origin[1] - py
+		dy := 0.0
+		if py, ok := firstPositionValue(probe.TextCode[0].Y); ok && finite(py) {
+			dy = originY - py
+		} else {
+			dy = originY - computeOldBaseline()
 		}
+		dx := originX - baseX
+		if !finite(dx) {
+			dx = 0
+		}
+		if !finite(dy) {
+			dy = 0
+		}
+		return dx, dy, true
 	}
-	dx := origin[0] - baseX
+	dy := originY - computeOldBaseline()
+	dx := originX - baseX
+	if oldLayout.Align == "center" || oldLayout.Align == "right" {
+		dx = 0
+	}
 	if !finite(dx) {
 		dx = 0
 	}

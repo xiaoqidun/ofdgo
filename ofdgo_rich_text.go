@@ -939,6 +939,13 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			if err != nil {
 				return richLayout{}, err
 			}
+			if local.AutoSpace || local.CompressPunct {
+				paraSizes := make([]float64, len(paragraph))
+				for pi := range paragraph {
+					paraSizes[pi] = value.Runs[owners[start+pi]].Format.Size
+				}
+				applyEastAsianTextSpacing(paragraph, paraSizes, advances, local.AutoSpace, local.CompressPunct)
+			}
 			length := shapedLineWidth(paragraph, advances, local.LetterSpacing)
 			width = max(width, local.LeftIndent+local.RightIndent+max(0, local.FirstLineIndent)+1, local.LeftIndent+local.RightIndent+local.FirstLineIndent+length)
 			if end == len(chars) {

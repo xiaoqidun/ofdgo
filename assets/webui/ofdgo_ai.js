@@ -5049,6 +5049,7 @@ const AI_TOOLS = [
 					}
 				}
 				const remainingPlain = plainIDs.filter(tid => !richTargets.includes(tid) && objMap.get(tid)?.type === "TextObject");
+				const canReflowID = tid => objMap.get(tid)?.capabilities?.reflow !== false;
 				if (remainingPlain.length) {
 					if (args.text !== undefined) {
 						const nextText = normalizeModelText(String(args.text));
@@ -5057,16 +5058,15 @@ const AI_TOOLS = [
 							assertOpScope("text", [tid]);
 							const plainObj = objMap.get(tid);
 							const explicitSize = ptToMM(args.fontSize);
-							const effSize = explicitSize || plainObj?.size || ptToMM(10.5);
-							const sizeChanged = Boolean(explicitSize && plainObj?.size && Math.abs(explicitSize - plainObj.size) > 1e-4);
+							const sizeChanged = Boolean(explicitSize > 0 && (!plainObj?.size || Math.abs(explicitSize - plainObj.size) > 1e-4));
 							const hasLayoutChange = args.align !== undefined || args.lineHeight !== undefined || args.letterSpacing !== undefined;
-							const needReflow = Boolean(sizeChanged || hasLayoutChange || plainObj?.capabilities?.layoutKnown);
+							const needReflow = Boolean(canReflowID(tid) && (sizeChanged || hasLayoutChange || plainObj?.capabilities?.layoutKnown));
 							const op = {
 								op: "text",
 								id: tid,
 								text: nextText,
-								size: effSize,
 								reflow: needReflow,
+								...(explicitSize > 0 ? { size: explicitSize } : {}),
 								...(explicitFontBytes ? { fontData: explicitFontBytes } : {}),
 								...(args.color ? { color: String(args.color) } : {}),
 							};
@@ -5089,7 +5089,11 @@ const AI_TOOLS = [
 					if (typeof args.underline === "boolean") fmtPatch.underline = args.underline;
 					if (typeof args.strikeout === "boolean") fmtPatch.strikeout = args.strikeout;
 					if (Object.keys(fmtPatch).length) {
-						ops.push({ op: "formatText", ids: remainingPlain, patch: JSON.stringify(fmtPatch), reflow: true });
+						const affectsMetrics = fmtPatch.size !== undefined || fmtPatch.bold !== undefined || fmtPatch.italic !== undefined;
+						const reflowIDs = affectsMetrics ? remainingPlain.filter(tid => objMap.get(tid)?.capabilities?.layoutKnown && canReflowID(tid)) : [];
+						const keepIDs = reflowIDs.length ? remainingPlain.filter(tid => !reflowIDs.includes(tid)) : remainingPlain;
+						if (keepIDs.length) ops.push({ op: "formatText", ids: keepIDs, patch: JSON.stringify(fmtPatch), reflow: false });
+						if (reflowIDs.length) ops.push({ op: "formatText", ids: reflowIDs, patch: JSON.stringify(fmtPatch), reflow: true });
 					}
 					if (args.align !== undefined || args.lineHeight !== undefined || args.letterSpacing !== undefined) {
 						const layoutPatch = {};
@@ -5440,10 +5444,32 @@ const AI_TOOLS = [
 						break;
 					} catch (err) {
 						if (!retriedReflow && err?.reasonCode === "layoutRequired") {
+							const canReflow = tid => objMap.get(tid)?.capabilities?.reflow !== false;
 							let upgraded = false;
-							for (const op of ops) {
-								if (op.op === "text" && !op.reflow) {
+							for (let i = 0; i < ops.length; i++) {
+								const op = ops[i];
+								if (op.op === "text" && !op.reflow && canReflow(op.id)) {
 									op.reflow = true;
+									upgraded = true;
+								} else if ((op.op === "formatText" || op.op === "styleText") && !op.reflow && Array.isArray(op.ids)) {
+									let isOnlyColor = false;
+									if (op.op === "formatText") {
+										try {
+											const keys = Object.keys(JSON.parse(op.patch || "{}"));
+											isOnlyColor = keys.length > 0 && keys.every(k => k === "color");
+										} catch {}
+									}
+									if (isOnlyColor) continue;
+									const eligible = op.ids.filter(canReflow);
+									if (!eligible.length) continue;
+									if (eligible.length === op.ids.length) {
+										op.reflow = true;
+									} else {
+										const rest = op.ids.filter(tid => !canReflow(tid));
+										op.ids = rest;
+										ops.splice(i + 1, 0, { ...op, ids: eligible, reflow: true });
+										i++;
+									}
 									upgraded = true;
 								}
 							}

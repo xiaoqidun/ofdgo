@@ -1123,7 +1123,7 @@ resourceElements.Rename.addEventListener("click", () => {
 resourceElements.Delete.addEventListener("click", () => resourceTask(async () => {
 	const item = resourceManager.selected;
 	if (!item) return;
-	const message = item.kind === "Attachment" ? `删除附件“${item.name}”？相关附件链接将一并移除。` : `删除资源“${item.name}”？`;
+	const message = item.kind === "Attachment" ? `删除附件“${item.name}”？相关附件链接将一并移除` : `删除资源“${item.name}”？`;
 	if (await requestConfirmation(message)) await changeManagedResource("delete", item);
 }));
 for (const [button, action] of [[resourceElements.Bind, "bind"], [resourceElements.Unbind, "unbind"]]) {
@@ -2823,7 +2823,14 @@ window.addEventListener("resize", () => {
 el.documentTabs.addEventListener("scroll", () => scheduleTitleBarLayout(false), { passive: true });
 window.addEventListener("blur", () => {
 	pageView.endPan();
+	endSignatureStroke();
 	el.viewerPanel.classList.remove("drop-active");
+});
+document.addEventListener("visibilitychange", () => {
+	if (document.hidden) {
+		pageView.endPan();
+		endSignatureStroke();
+	}
 });
 COMPACT_LAYOUT.addEventListener("change", syncLayoutMode);
 el.viewerPanel.addEventListener("scroll", () => {
@@ -11421,7 +11428,10 @@ async function loadWASM(tab = documentTab()) {
 				if (data.ok) {
 					request.resolve(data.data);
 				} else {
-					const err = new Error(missingGlyphMessage(data.missingGlyphs) || (data.reasonCode === "layoutRequired" ? "跨段或换行修改需先设置段落排版" : data.error));
+					const layoutMsg = typeof data.error === "string" && data.error.includes("horizontal")
+						? "当前文字方向不支持段落重排"
+						: "跨段或换行修改需先设置段落排版";
+					const err = new Error(missingGlyphMessage(data.missingGlyphs) || (data.reasonCode === "layoutRequired" ? layoutMsg : data.error));
 					err.code = data.code;
 					err.reasonCode = data.reasonCode;
 					if (data.errorName) err.name = data.errorName;
@@ -15397,7 +15407,7 @@ function renderTemplateSettings() {
 	const sourcePage = settingsPages(source, "SourcePage", settings.page);
 	sourcePage.closest("label").firstElementChild.textContent = "来源";
 	const write = async (operation, order = 0) => {
-		if (operation === "replace" && !await requestConfirmation("替换模板内容？当前文档中引用此模板的页面将同步更新。")) return;
+		if (operation === "replace" && !await requestConfirmation("替换模板内容？当前文档中引用此模板的页面将同步更新")) return;
 		const selected = settings.selected;
 		if (operation === "add") settings.selected = entries.length;
 		if (!await commitSettings("ofdgoChangeTemplate", operation, ["add", "replace"].includes(operation) ? Number(settingsValue("SourcePage")) : settings.page, entry?.ID || "", settingsValue("Name"), ["bind", "order"].includes(operation) ? settingsValue("BindingOrder") : settingsValue("TemplateOrder"), order)) settings.selected = selected;
@@ -24386,7 +24396,7 @@ async function flushAIBatch(tab, end = false) {
 	const targetPage = batch.targetPage;
 	const outlinesDirty = batch.outlinesDirty;
 	const infoDirty = batch.infoDirty;
-	batch.active = false;
+	if (end) batch.active = false;
 	batch.dirtyPages.clear();
 	batch.dirtyObjectsByPage?.clear();
 	batch.allDirty = false;
@@ -24421,10 +24431,14 @@ async function flushAIBatch(tab, end = false) {
 			}
 			await scrollToBatchTarget(tab.state.openSeq);
 			if (detailsChanged && tab.state.doc) {
-				tab.state.doc.detailsUnchanged = false;
-				tab.state.doc.detailsPending = true;
-				if (isForegroundDocument(tab)) {
-					loadDocumentDetails(tab.state.openSeq);
+				if (!end && batch.active) {
+					batch.detailsChanged = true;
+				} else {
+					tab.state.doc.detailsUnchanged = false;
+					tab.state.doc.detailsPending = true;
+					if (isForegroundDocument(tab)) {
+						loadDocumentDetails(tab.state.openSeq);
+					}
 				}
 			}
 			return;
