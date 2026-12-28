@@ -28,10 +28,6 @@ const PRESENT_MAX_NODES_PER_FRAME = 3000;
 const CHUNKED_SVG_NODE_THRESHOLD = 4000;
 const CHUNKED_SVG_BATCH_NODES = 1500;
 const CHUNKED_SVG_FRAME_BUDGET_MS = 4;
-const THUMB_INLINE_IMAGE_MAX_BYTES = 128 * 1024;
-const THUMB_INLINE_TOTAL_MAX_BYTES = 256 * 1024;
-const THUMB_NATIVE_RES_RE = /\/__native\/resource\/[^/"]+\/([^"]+)/g;
-const THUMB_HREF_IMAGE_RE = /(\b(?:xlink:)?href)="(?:\/__native\/resource\/[^/"]+\/([^"]+)|(ofdgo-image-(?:[a-f0-9]{64}|r[0-9a-zA-Z._-]+)))"/g;
 const SVG_DEF_TAGS = new Set(["defs", "clippath", "mask", "lineargradient", "radialgradient", "pattern", "filter", "symbol"]);
 const RECENT_OFFSCREEN_PROTECT_MS = 3000;
 const TRIM_BATCH_BUDGET_MS = 4;
@@ -660,52 +656,7 @@ function pageImageSignature(page, images) {
 	return sig;
 }
 
-function decodeThumbResourceName(raw) {
-	if (!raw) return "";
-	if (!raw.includes("%")) return raw;
-	try { return decodeURIComponent(raw); }
-	catch { return raw; }
-}
-
-function extractThumbImageNames(svgText, page) {
-	if (!svgText) return page?.imageNames ? [...page.imageNames] : [];
-	const hasNative = svgText.includes("/__native/");
-	const hasToken = svgText.includes("ofdgo-image-");
-	if (!hasNative && !hasToken) {
-		return page?.imageNames?.length ? null : [];
-	}
-	const names = new Set();
-	if (hasNative) {
-		let pos = svgText.indexOf("/__native/");
-		while (pos !== -1) {
-			if (!svgText.startsWith("/__native/resource/", pos)) return null;
-			pos = svgText.indexOf("/__native/", pos + 10);
-		}
-		THUMB_NATIVE_RES_RE.lastIndex = 0;
-		let match;
-		while ((match = THUMB_NATIVE_RES_RE.exec(svgText)) !== null) {
-			const name = decodeThumbResourceName(match[1]);
-			if (!name) return null;
-			names.add(name);
-		}
-		if (!names.size) return null;
-	}
-	if (hasToken) {
-		if (page?.imageNames?.length) {
-			for (let i = 0; i < page.imageNames.length; i++) names.add(page.imageNames[i]);
-		} else {
-			THUMB_HREF_IMAGE_RE.lastIndex = 0;
-			let match;
-			while ((match = THUMB_HREF_IMAGE_RE.exec(svgText)) !== null) {
-				if (match[3]) names.add(match[3]);
-			}
-		}
-		if (!names.size) return null;
-	}
-	return [...names];
-}
-
-function canRenderThumbAsBlob(svgText, page, images = null) {
+function canRenderThumbAsBlob(svgText, page) {
 	if (!svgText || page?.fonts?.length) return false;
 	if (svgText.includes("ofdgo-font-") || SVG_FONT_FACE_RE.test(svgText)) return false;
 	if (svgText.includes("blob:")) return false;
@@ -8465,7 +8416,7 @@ export function createPageView(context) {
 						return;
 					}
 				}
-				if (canRenderThumbAsBlob(svgText, resolvedPage, context.state.svgImages)) {
+				if (canRenderThumbAsBlob(svgText, resolvedPage)) {
 					const standalone = ensureStandaloneSVGMarkup(svgText);
 					const blob = new Blob([standalone], { type: "image/svg+xml" });
 					const blobUrl = URL.createObjectURL(blob);

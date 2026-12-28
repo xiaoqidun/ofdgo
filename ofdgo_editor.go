@@ -983,6 +983,8 @@ func (e *Editor) StepPendingSource(ctx context.Context) (bool, error) {
 }
 
 // EnsureComplete 补齐全部尚未转换的懒加载源页面与延迟文档结构并释放导入会话，已完成时幂等返回nil
+// 入参: ctx 取消控制上下文
+// 返回: error 转换或关闭错误
 func (e *Editor) EnsureComplete(ctx context.Context) error {
 	if e == nil || e.pendingImport == nil {
 		return nil
@@ -1922,6 +1924,7 @@ func (e *Editor) newRenderer(reader *Reader) *Renderer {
 }
 
 // attachPendingImport 挂接懒加载导入会话并原子标记待物化状态
+// 入参: pending 待挂接的懒加载导入会话
 func (e *Editor) attachPendingImport(pending *editorPendingImport) {
 	if e == nil {
 		return
@@ -1974,6 +1977,7 @@ func (e *Editor) ensurePendingPageContext(ctx context.Context, index int) error 
 }
 
 // markPendingPageReady 为新完成懒加载物化的页面分配递增物化序号并记录初始干净页面
+// 入参: index 页面索引
 func (e *Editor) markPendingPageReady(index int) {
 	if e == nil || e.pendingImport == nil || index < 0 || index >= len(e.pages) {
 		return

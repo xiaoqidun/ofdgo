@@ -919,8 +919,9 @@ func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []parag
 		}
 		prev := lines[prevIdx]
 		maxSize := math.Max(prev.size, curr.size)
+		isCenterPair := prev.leadingSpaceWidth <= maxSize*0.65 && curr.leadingSpaceWidth <= maxSize*0.65 && math.Abs((prev.minLeft+prev.right)/2-(curr.minLeft+curr.right)/2) <= maxSize*0.65
 		allowCenterOrRight := alignMode == "center" || alignMode == "right" || (alignMode == "" && isCenteredOrRightPair(prev, curr, maxSize))
-		if alignMode != "center" && paraRight-prev.lastRight > maxSize*2.2 && (endsWithSentencePunctuation(prev.text) || prev.lastRight-prev.minLeft < (paraRight-paraLeft)*0.78) {
+		if alignMode != "center" && !(alignMode == "" && isCenterPair) && paraRight-prev.lastRight > maxSize*2.2 && (endsWithSentencePunctuation(prev.text) || prev.lastRight-prev.minLeft < (paraRight-paraLeft)*0.78) {
 			break
 		}
 		if !allowCenterOrRight && len(selected) == 1 && (curr.left-prev.minLeft >= maxSize*0.75 || curr.visibleLeft-prev.visibleLeft >= maxSize*0.75) {

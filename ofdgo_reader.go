@@ -5367,21 +5367,25 @@ func (r *Reader) ensureLiveStore() *readerLiveStore {
 }
 
 // publishLiveSnapshot 原子替换增量快照并同步主阅读器字段，无需排空并发Fork读者
+// 入参: snap 待发布的增量快照
 func (r *Reader) publishLiveSnapshot(snap *readerLiveSnapshot) {
 	r.publishLiveSnapshotMode(snap, false, false)
 }
 
 // publishLiveSnapshotOverwrite 原子替换增量快照并按需前置递增覆写修订号，消除先发布后递增竞态窗口
+// 入参: snap 待发布的增量快照, forceOverwrite 是否强制递增覆写修订号
 func (r *Reader) publishLiveSnapshotOverwrite(snap *readerLiveSnapshot, forceOverwrite bool) {
 	r.publishLiveSnapshotMode(snap, false, forceOverwrite)
 }
 
 // publishAppendOnlyLiveSnapshot 原子替换纯追加渐进快照并保持覆写修订号不变，供渲染器保留旧资源与字体缓存
+// 入参: snap 纯追加增量快照
 func (r *Reader) publishAppendOnlyLiveSnapshot(snap *readerLiveSnapshot) {
 	r.publishLiveSnapshotMode(snap, true, false)
 }
 
 // publishLiveSnapshotMode 按是否纯追加模式原子发布增量快照并同步主阅读器字段
+// 入参: snap 待发布的增量快照, appendOnly 是否纯追加模式, forceOverwrite 是否强制递增覆写修订号
 func (r *Reader) publishLiveSnapshotMode(snap *readerLiveSnapshot, appendOnly, forceOverwrite bool) {
 	if r == nil || snap == nil {
 		return
@@ -5529,6 +5533,8 @@ func (r *Reader) currentFonts() (*resourceIndex[*Font], map[string]*Font) {
 }
 
 // materializeMemPagesContext 将阅读器中仅存于内存直挂表的页面按需编码为XML并写入目标文件表
+// 入参: ctx 取消上下文, dst 目标文件字节映射
+// 返回: error 编码或取消错误
 func (r *Reader) materializeMemPagesContext(ctx context.Context, dst map[string][]byte) error {
 	memPages := r.currentMemPages()
 	if len(memPages) == 0 {

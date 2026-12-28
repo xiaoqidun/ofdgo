@@ -1601,6 +1601,7 @@ func (e *Editor) canRecordPageDelta(before *Editor, scope EditorChanges) bool {
 }
 
 // applyPageDelta 应用按页增量快照，仅替换变动页面和变动的原文映射键
+// 入参: indexes 变动页索引列表, pages 对应页面快照列表, origins 变动对象来源映射记录, snapSeq 快照序列号
 func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []editorOriginChange, snapSeq uint64) {
 	ps := e.pendingState
 	for i, index := range indexes {

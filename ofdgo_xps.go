@@ -2195,6 +2195,8 @@ func (x *xpsImport) appendRemainingDocuments(ctx context.Context) error {
 }
 
 // takeEditor 转换指定就绪XPS页面并将底层导入会话移交为编辑器的按需懒加载后备源
+// 入参: ctx 取消上下文, readyPages 需预先转换的页索引列表
+// 返回: *Editor 编辑器实例, error 转换或状态错误
 func (x *xpsImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, error) {
 	if x.importer == nil {
 		return nil, fmt.Errorf("XPS import is closed")
@@ -2235,6 +2237,7 @@ func (x *xpsImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, 
 }
 
 // hasPendingWork 判断已移交的XPS导入会话是否仍有未转换页面或未合并子文档
+// 返回: bool 是否仍有未完成的导入工作
 func (x *xpsImport) hasPendingWork() bool {
 	if x == nil || x.importer == nil || x.finished {
 		return false
@@ -2250,6 +2253,8 @@ func (x *xpsImport) hasPendingWork() bool {
 }
 
 // materializePage 按需物化单个尚未转换的XPS源页面
+// 入参: ctx 取消上下文, sourceIndex 源页面零基索引
+// 返回: error 转换错误
 func (x *xpsImport) materializePage(ctx context.Context, sourceIndex int) error {
 	if x == nil || x.importer == nil || x.finished {
 		return nil
@@ -2261,6 +2266,8 @@ func (x *xpsImport) materializePage(ctx context.Context, sourceIndex int) error 
 }
 
 // materializePages 批量按需物化多个尚未转换的XPS源页面
+// 入参: ctx 取消上下文, sourceIndices 源页面零基索引列表
+// 返回: error 转换错误
 func (x *xpsImport) materializePages(ctx context.Context, sourceIndices []int) error {
 	if x == nil || x.importer == nil || x.finished {
 		return nil
@@ -2282,11 +2289,15 @@ func (x *xpsImport) materializePages(ctx context.Context, sourceIndices []int) e
 }
 
 // ensurePendingNavigation XPS导入在打开阶段已完成大纲与元数据解析，直接返回nil
+// 入参: ctx 取消上下文
+// 返回: error 上下文取消错误
 func (x *xpsImport) ensurePendingNavigation(ctx context.Context) error {
 	return ctx.Err()
 }
 
 // stepPending 按单页或子文档分片推进懒加载编辑态的XPS导入任务
+// 入参: ctx 取消上下文
+// 返回: bool 是否全部完成, error 推进错误
 func (x *xpsImport) stepPending(ctx context.Context) (bool, error) {
 	if x == nil || x.importer == nil || x.finished {
 		return true, nil
@@ -2314,6 +2325,8 @@ func (x *xpsImport) stepPending(ctx context.Context) (bool, error) {
 }
 
 // completePending 补齐全部剩余未删除XPS页面及多文档子文档并标记完成
+// 入参: ctx 取消上下文
+// 返回: error 转换错误
 func (x *xpsImport) completePending(ctx context.Context, _ bool) error {
 	if x == nil || x.importer == nil || x.finished {
 		return nil

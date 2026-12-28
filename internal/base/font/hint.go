@@ -246,12 +246,6 @@ func acquireTTInterpreter(base *ttInterpreter) *ttInterpreter {
 	return c
 }
 
-// clone 为单个字形创建独立存储，避免字形顺序和并发改变输出
-// 返回: *ttInterpreter 独立执行器
-func (v *ttInterpreter) clone() *ttInterpreter {
-	return acquireTTInterpreter(v)
-}
-
 // release 清理外部引用并将常规容量执行器归还对象池
 func (v *ttInterpreter) release() {
 	v.storage = nil

@@ -7961,18 +7961,24 @@ func (xs *ooxXLSXStreamSession) Abort() {
 }
 
 // SetInitialSection 添加DOCX首节配置
+// 入参: sec 首节配置
+// 返回: error 写入错误
 func (m *ooxDocxMemSink) SetInitialSection(sec ooxgo.WordSection) error {
 	m.doc.AddSection(sec)
 	return nil
 }
 
 // AddSection 追加新分节配置
+// 入参: sec 新增节配置
+// 返回: error 写入错误
 func (m *ooxDocxMemSink) AddSection(sec ooxgo.WordSection) error {
 	m.doc.AddSection(sec)
 	return nil
 }
 
 // SetCurrentSectionColumns 为当前活跃节设置多栏配置
+// 入参: cols 多栏配置
+// 返回: error 写入错误
 func (m *ooxDocxMemSink) SetCurrentSectionColumns(cols *ooxgo.WordColumns) error {
 	if len(m.doc.Sections) > 0 && m.doc.Sections[len(m.doc.Sections)-1] != nil {
 		m.doc.Sections[len(m.doc.Sections)-1].Columns = cols
@@ -7981,6 +7987,8 @@ func (m *ooxDocxMemSink) SetCurrentSectionColumns(cols *ooxgo.WordColumns) error
 }
 
 // ApplyDocumentStyles 将按原稿提取的全局默认样式与标题样式写入WordDocument
+// 入参: defaults 文档全局默认样式, styles 标题及段落样式定义列表
+// 返回: error 写入错误
 func (m *ooxDocxMemSink) ApplyDocumentStyles(defaults *ooxgo.WordDocDefaults, styles []ooxgo.WordStyleDef) error {
 	if defaults != nil {
 		m.doc.DocDefaults = defaults
@@ -7997,6 +8005,8 @@ func (m *ooxDocxMemSink) EnableUpdateFieldsOnOpen() {
 }
 
 // EmitBlock 向当前节追加一个正文块
+// 入参: blk 正文块
+// 返回: error 写入错误
 func (m *ooxDocxMemSink) EmitBlock(blk ooxgo.WordBlock) error {
 	if blk.Kind == "paragraph" && blk.Paragraph != nil {
 		m.doc.AddParagraph(*blk.Paragraph)
@@ -8009,6 +8019,7 @@ func (m *ooxDocxMemSink) EmitBlock(blk ooxgo.WordBlock) error {
 }
 
 // LastBlock 返回当前节末尾块指针以支持跨页续表与跨页段落拼接
+// 返回: *ooxgo.WordBlock 末尾块指针
 func (m *ooxDocxMemSink) LastBlock() *ooxgo.WordBlock {
 	if len(m.doc.Sections) == 0 {
 		return nil
@@ -8021,6 +8032,7 @@ func (m *ooxDocxMemSink) LastBlock() *ooxgo.WordBlock {
 }
 
 // ReplaceLastBlock 原地更新当前节末尾块
+// 入参: blk 替换后的正文块
 func (m *ooxDocxMemSink) ReplaceLastBlock(blk ooxgo.WordBlock) {
 	if last := m.LastBlock(); last != nil {
 		*last = blk
@@ -8028,11 +8040,15 @@ func (m *ooxDocxMemSink) ReplaceLastBlock(blk ooxgo.WordBlock) {
 }
 
 // RegisterList 向WordDocument注册多级列表定义并返回分配ID
+// 入参: def 多级列表定义
+// 返回: int 分配列表标识, error 写入错误
 func (m *ooxDocxMemSink) RegisterList(def ooxgo.WordListDef) (int, error) {
 	return m.doc.AddList(def), nil
 }
 
 // AddComment 向WordDocument添加批注并绑定至目标段落，缺失合法宿主段落时不写出孤儿批注
+// 入参: author 批注作者, text 批注正文, target 宿主段落指针
+// 返回: int 分配批注标识
 func (m *ooxDocxMemSink) AddComment(author, text string, target *ooxgo.WordParagraph) int {
 	if target == nil {
 		return 0
@@ -8041,11 +8057,14 @@ func (m *ooxDocxMemSink) AddComment(author, text string, target *ooxgo.WordParag
 }
 
 // AddFootnote 向WordDocument注册原生页底脚注并返回新分配脚注ID
+// 入参: text 脚注文本, target 目标段落指针
+// 返回: int 分配脚注标识, error 注册错误
 func (m *ooxDocxMemSink) AddFootnote(text string, target *ooxgo.WordParagraph) (int, error) {
 	return m.doc.AddFootnote(text, target)
 }
 
 // BindBookmark 将具名书签绑定到目标段落并登记至文档书签表
+// 入参: name 书签名称, target 目标段落指针
 func (m *ooxDocxMemSink) BindBookmark(name string, target *ooxgo.WordParagraph) {
 	if name == "" || target == nil {
 		return
@@ -8062,9 +8081,12 @@ func (m *ooxDocxMemSink) BindBookmark(name string, target *ooxgo.WordParagraph) 
 }
 
 // Flush 内存模式无挂起缓冲需刷写
+// 返回: error 刷盘错误
 func (m *ooxDocxMemSink) Flush() error { return nil }
 
 // SetInitialSection 配置流式DOCX首节页面属性
+// 入参: sec 首节配置
+// 返回: error 写入错误
 func (s *ooxDocxStreamSink) SetInitialSection(sec ooxgo.WordSection) error {
 	s.curSec = sec
 	s.hasSec = true
@@ -8072,6 +8094,8 @@ func (s *ooxDocxStreamSink) SetInitialSection(sec ooxgo.WordSection) error {
 }
 
 // AddSection 先刷出挂起末块再向WordStreamWriter写出分节符并切换至下一节配置
+// 入参: sec 下一节配置
+// 返回: error 刷盘或写入错误
 func (s *ooxDocxStreamSink) AddSection(sec ooxgo.WordSection) error {
 	if err := s.Flush(); err != nil {
 		return err
@@ -8084,6 +8108,8 @@ func (s *ooxDocxStreamSink) AddSection(sec ooxgo.WordSection) error {
 }
 
 // SetCurrentSectionColumns 更新当前活跃节的多栏配置并同步至WordStreamWriter
+// 入参: cols 多栏配置
+// 返回: error 同步写入错误
 func (s *ooxDocxStreamSink) SetCurrentSectionColumns(cols *ooxgo.WordColumns) error {
 	s.curSec.Columns = cols
 	if s.hasSec {
@@ -8093,6 +8119,8 @@ func (s *ooxDocxStreamSink) SetCurrentSectionColumns(cols *ooxgo.WordColumns) er
 }
 
 // ApplyDocumentStyles 将定制全局默认属性与标题样式写入流式DOCX
+// 入参: defaults 文档全局默认样式, styles 标题及段落样式定义列表
+// 返回: error 写入错误
 func (s *ooxDocxStreamSink) ApplyDocumentStyles(defaults *ooxgo.WordDocDefaults, styles []ooxgo.WordStyleDef) error {
 	if defaults != nil {
 		if err := s.sw.SetDocDefaults(defaults); err != nil {
@@ -8115,6 +8143,8 @@ func (s *ooxDocxStreamSink) EnableUpdateFieldsOnOpen() {
 }
 
 // EmitBlock 刷出前一挂起块并将新块暂存为单块滑窗，兼顾跨页衔接与O(1)内存
+// 入参: blk 待写出正文块
+// 返回: error 刷盘错误
 func (s *ooxDocxStreamSink) EmitBlock(blk ooxgo.WordBlock) error {
 	if s.pending != nil {
 		if err := s.sw.WriteBlock(*s.pending); err != nil {
@@ -8127,17 +8157,21 @@ func (s *ooxDocxStreamSink) EmitBlock(blk ooxgo.WordBlock) error {
 }
 
 // LastBlock 返回单块滑窗中挂起的末尾块指针
+// 返回: *ooxgo.WordBlock 挂起末尾块指针
 func (s *ooxDocxStreamSink) LastBlock() *ooxgo.WordBlock {
 	return s.pending
 }
 
 // ReplaceLastBlock 更新挂起的末尾块
+// 入参: blk 替换后的正文块
 func (s *ooxDocxStreamSink) ReplaceLastBlock(blk ooxgo.WordBlock) {
 	cp := blk
 	s.pending = &cp
 }
 
 // RegisterList 向WordStreamWriter注册多级列表定义并返回稳定ListID与写出错误
+// 入参: def 多级列表定义
+// 返回: int 列表标识, error 写入错误
 func (s *ooxDocxStreamSink) RegisterList(def ooxgo.WordListDef) (int, error) {
 	if def.ID <= 0 {
 		def.ID = s.nextListID
@@ -8152,6 +8186,8 @@ func (s *ooxDocxStreamSink) RegisterList(def ooxgo.WordListDef) (int, error) {
 }
 
 // AddComment 注册流式批注并将批注ID绑定至尚未刷盘的目标段落，缺失合法宿主段落时不写出孤儿批注
+// 入参: author 批注作者, text 批注正文, target 宿主段落指针
+// 返回: int 分配批注标识
 func (s *ooxDocxStreamSink) AddComment(author, text string, target *ooxgo.WordParagraph) int {
 	if target == nil {
 		return 0
@@ -8164,6 +8200,8 @@ func (s *ooxDocxStreamSink) AddComment(author, text string, target *ooxgo.WordPa
 }
 
 // AddFootnote 注册流式页底脚注并在可选目标段落末尾追加原生脚注引用，返回脚注ID
+// 入参: text 脚注文本, target 可选目标段落指针
+// 返回: int 分配脚注标识, error 注册错误
 func (s *ooxDocxStreamSink) AddFootnote(text string, target *ooxgo.WordParagraph) (int, error) {
 	id := s.sw.AddFootnote(text)
 	if id <= 0 {
@@ -8176,6 +8214,7 @@ func (s *ooxDocxStreamSink) AddFootnote(text string, target *ooxgo.WordParagraph
 }
 
 // BindBookmark 将具名书签绑定到尚未刷盘的目标段落
+// 入参: name 书签名称, target 目标段落指针
 func (s *ooxDocxStreamSink) BindBookmark(name string, target *ooxgo.WordParagraph) {
 	if name == "" || target == nil {
 		return
@@ -8186,6 +8225,7 @@ func (s *ooxDocxStreamSink) BindBookmark(name string, target *ooxgo.WordParagrap
 }
 
 // Flush 将单块滑窗中残留的末尾块刷写进WordStreamWriter
+// 返回: error 刷盘错误
 func (s *ooxDocxStreamSink) Flush() error {
 	if s.pending == nil {
 		return nil

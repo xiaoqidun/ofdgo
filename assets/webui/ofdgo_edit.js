@@ -1271,9 +1271,9 @@ export class CanvasEditor {
 		viewer.addEventListener("pointerdown", (event) => this.start(event));
 		viewer.addEventListener("pointermove", (event) => { if (!this.drag) this.move(event); });
 		viewer.addEventListener("pointerleave", () => this.setHovered(null));
-		window.addEventListener("pointermove", (event) => { if (this.drag) this.move(event); });
-		window.addEventListener("pointerup", (event) => { if (this.drag) this.end(event); });
-		window.addEventListener("pointercancel", () => { if (this.drag) this.cancel(); });
+		window.addEventListener("pointermove", (event) => { if (this.drag) this.move(event); }, true);
+		window.addEventListener("pointerup", (event) => { if (this.drag) this.end(event); }, true);
+		window.addEventListener("pointercancel", (event) => { if (this.drag && (typeof event.pointerId !== "number" || this.drag.pointerID == null || event.pointerId === this.drag.pointerID)) this.cancel(); }, true);
 		viewer.addEventListener("focusin", (event) => {
 			const target = event.target;
 			if (!target?.classList?.contains("edit-object")) return;
