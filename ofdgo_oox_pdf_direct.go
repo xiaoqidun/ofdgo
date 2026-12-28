@@ -1653,13 +1653,6 @@ func ooxSanitizePDFEmbeddedFontDataWithVert(program []byte, fontName string, toU
 	return rebuilt, true
 }
 
-// ooxExtractPDFPageSceneCollect 并发安全地消费pdfgo.PageScene构建ooxExtractedPage并返回本页嵌入字体候选供主Goroutine按页序归集
-// 入参: ctx 取消上下文, pr PDF阅读器, page PDF页面, scene 页面场景树, semTree 文档语义树, cache 跨页直连缓存, options 转换选项
-// 返回: *ooxExtractedPage 页面提取结果, []ooxPDFPageEmbedFont 本页发现的嵌入字体候选, error 提取或取消错误
-func ooxExtractPDFPageSceneCollect(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, scene *pdfgo.PageScene, semTree *pdfgo.SemanticTree, cache *ooxPDFDirectCache, options ConvertOptions) (*ooxExtractedPage, []ooxPDFPageEmbedFont, error) {
-	return ooxExtractPDFPageSceneCollectWithAnnotations(ctx, pr, page, scene, semTree, cache, options, true)
-}
-
 // ooxExtractPDFPageSceneCollectWithAnnotations 并发安全地消费pdfgo.PageScene并按开关决定是否提取页面注解与批注
 // 入参: ctx 取消上下文, pr PDF阅读器, page PDF页面, scene 页面场景树, semTree 文档语义树, cache 跨页直连缓存, options 转换选项, renderAnnotations 是否提取页面注解与批注
 // 返回: *ooxExtractedPage 页面提取结果, []ooxPDFPageEmbedFont 本页发现的嵌入字体候选, error 提取或取消错误
@@ -3751,12 +3744,6 @@ func (c *ooxPDFDirectCache) hydrateDeferredToUni(ctx context.Context, agg *ooxPD
 	}
 	agg.deferredFonts = nil
 	agg.deferredVertFonts = nil
-}
-
-// mergePageFonts 按页序聚合同一单字面PDF字体程序流的字符映射并为冲突的不同子集分配唯一区分字族名与同步Run引用
-// 入参: ep 当前页提取结果, list 当前页收集到的嵌入字体候选列表
-func (c *ooxPDFDirectCache) mergePageFonts(ep *ooxExtractedPage, list []ooxPDFPageEmbedFont) {
-	c.mergePageFontsContext(context.Background(), ep, list)
 }
 
 // mergePageFontsContext 按页序聚合PDF字体映射，流式模式下在落盘前实时清洗校验并隔离撤销不合格页引用

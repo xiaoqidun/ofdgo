@@ -449,16 +449,6 @@ func (v *ttInterpreter) read(values []int32, index int32) int32 {
 	return values[index]
 }
 
-// write 写入控制值或存储区
-// 入参: values 存储区, index 位置, value 存储值
-func (v *ttInterpreter) write(values []int32, index, value int32) {
-	if index < 0 || int64(index) >= int64(len(values)) {
-		v.err = fmt.Errorf("invalid TrueType storage reference")
-		return
-	}
-	values[index] = value
-}
-
 // move 沿自由向量移动点，使其投影改变指定距离
 // 入参: point 点, distance 投影距离, touch 是否标记触及状态
 func (v *ttInterpreter) move(point *ttPoint, distance int32, touch bool) {

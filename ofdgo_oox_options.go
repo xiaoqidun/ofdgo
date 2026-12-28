@@ -161,13 +161,6 @@ func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
 	return options
 }
 
-// ooxImportOptionsActive 判断Office导入选项是否包含非零干预配置
-// 入参: options Office导入选项
-// 返回: bool 是否配置了非默认选项
-func ooxImportOptionsActive(options OOXImportOptions) bool {
-	return options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || options.ExcelSheetLayout != OOXSheetLayoutAuto || strings.TrimSpace(options.SourceFileName) != "" || len(options.SheetFilter) > 0 || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil || options.SignatureVerifyOptions != nil || options.SignatureRevocationVerifier != nil
-}
-
 // ooxImportTransformsSameFormat 判断Office导入选项是否要求在同格式转换时重建内容（不含XLSX原生支持的SheetFilter、仅影响渲染成页的ExcelSheetLayout与纯验签回调）
 // 入参: format 文档格式, options Office导入选项
 // 返回: bool 是否必须退出同格式直通改走完整转换

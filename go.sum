@@ -20,10 +20,10 @@ github.com/xiaoqidun/jxlgo v1.0.8 h1:JdCuvIPcMO1j4SmcuB+pL7HMhFfVgmihLdJQkUigwtE
 github.com/xiaoqidun/jxlgo v1.0.8/go.mod h1:ZMkpI+LA/3W0mzpCMjiyqfXvM+IViSDLh9jsQYoMaGc=
 github.com/xiaoqidun/jxrgo v1.0.11 h1:6twZrv/Mu++B93KkIB3U7pJz4LHOuQS/NBS5H06khQY=
 github.com/xiaoqidun/jxrgo v1.0.11/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
-github.com/xiaoqidun/ooxgo v1.1.5-0.20261228075832-34df0f2fcdd6 h1:aQ69oNGdrl+zZa4MlubKz+yzPE/J1nzt0Kb6mgf84Dc=
-github.com/xiaoqidun/ooxgo v1.1.5-0.20261228075832-34df0f2fcdd6/go.mod h1:vQFipgf8smPQqSLi1GzqVFj08ebpkNzElYcDVxd59L4=
-github.com/xiaoqidun/pdfgo v1.1.20-0.20261228075756-a657bf0c3167 h1:qC++K3u355TQrLubEt8K16b8rch1c8j6uKN1s6VkOwc=
-github.com/xiaoqidun/pdfgo v1.1.20-0.20261228075756-a657bf0c3167/go.mod h1:3Ka/BWjhPjiLgvfRjhhz6KFDszWj1KLz6u+VywfSK+E=
+github.com/xiaoqidun/ooxgo v1.1.5 h1:CIZmKcYqmKF+xdASMPX7fCGBwj8Vcozo0keX4L9Hohc=
+github.com/xiaoqidun/ooxgo v1.1.5/go.mod h1:vQFipgf8smPQqSLi1GzqVFj08ebpkNzElYcDVxd59L4=
+github.com/xiaoqidun/pdfgo v1.1.20 h1:6mNP+IKsURhkV928cua/YhiAjTs5j1Z6Ccwu2MVrFE4=
+github.com/xiaoqidun/pdfgo v1.1.20/go.mod h1:3Ka/BWjhPjiLgvfRjhhz6KFDszWj1KLz6u+VywfSK+E=
 github.com/xiaoqidun/xpsgo v1.0.15 h1:kQHI9VXPg3/mt40SpNujZM4YZoJq+4N8Jo1qnvrszZQ=
 github.com/xiaoqidun/xpsgo v1.0.15/go.mod h1:WS8nK6Ar+N2QzcUE7AnG9MVJ+wfK+OwbVq3vtyXJ8Kk=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=

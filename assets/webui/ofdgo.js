@@ -4687,10 +4687,38 @@ function flushPendingViewDetach(clearDOM = false) {
 		pageView.stashVisiblePagesForTabSwitch(pending.state, pending.snapshot);
 	}
 	pageView.releasePendingTabSwitchStash(pending.snapshot);
+	if (pending.sidePanelsPending && isForegroundDocument(pending.sidePanelsPending)) {
+		resetTabSidePanels(pending.sidePanelsPending, pending.searchReset);
+	}
 	if (clearDOM) {
 		clearDocumentViewDOM();
 		updateEditorTools();
 	}
+}
+
+function resetTabSidePanels(tab = documentTab(), searchReset = null) {
+	if (!tab || !isForegroundDocument(tab)) return;
+	const target = tab.state;
+	outlineList.set(null);
+	for (const node of [...el.outlineList.children]) {
+		if (node !== outlineVirtualHost) node.remove();
+	}
+	target.outlinesDirty = true;
+	const fp = target.doc ? annotationSummaryFingerprint(target) : null;
+	const keepAnnotations = Boolean(fp && sameAnnotationSummaryFingerprint(target.annotationSummary, fp) && !target.annotationSummary.loading);
+	if (!keepAnnotations) {
+		annotationList.set(null);
+		el.annotationsStatus.textContent = "";
+		el.annotationsKind.replaceChildren(new Option("全部", ""));
+	}
+	el.annotationsFilter.value = target.annotationFilter.query;
+	el.searchInput.value = searchReset === "all" ? "" : (tab.view?.search || "");
+	el.replaceInput.value = searchReset === "all" ? "" : (tab.view?.replace || "");
+	syncSearchOptionButtons();
+	el.searchStatus.textContent = searchReset ? "" : (tab.view?.searchStatus || "");
+	updateSearchActionButton();
+	el.searchResults.replaceChildren();
+	renderSearchResults();
 }
 
 function attachDocumentTab(tab) {
@@ -4714,6 +4742,7 @@ function attachDocumentTab(tab) {
 	advanceDocumentSequence();
 	pageView.syncDetachedPagesOpenSeq(state, state.openSeq);
 	if (state.annotationCreate) state.annotationCreate.openSeq = state.openSeq;
+	if (state.annotationSummary && !state.annotationSummary.loading) state.annotationSummary.seq = state.openSeq;
 	el.attachmentDialog.attachmentEdit = tab.attachmentEdit ? {...tab.attachmentEdit, openSeq: state.openSeq} : null;
 	tableController.syncTabOpenSeq(tab);
 	assistantFeature?.switchSession(tab.id);
@@ -4721,28 +4750,19 @@ function attachDocumentTab(tab) {
 	clearSearchHighlights();
 	clearRegionHighlights();
 	const willMountDocument = Boolean(state.doc && !tab.opening && !tab.error && !(state.wasmExited && state.editorInfo));
+	const deferSidePanels = Boolean(willMountDocument && workspace.pendingViewDetach);
 	if (!willMountDocument) {
 		clearDocumentViewDOM();
 	} else {
 		canvasEditor.clearPages();
 	}
-	outlineList.set(null);
-	for (const node of [...el.outlineList.children]) {
-		if (node !== outlineVirtualHost) node.remove();
-	}
 	state.outlinesDirty = true;
-	annotationList.set(null);
-	el.annotationsStatus.textContent = "";
-	el.annotationsFilter.value = state.annotationFilter.query;
-	el.annotationsKind.replaceChildren(new Option("全部", ""));
-	el.searchInput.value = tab.view?.search || "";
-	el.replaceInput.value = tab.view?.replace || "";
 	state.searchOptions = { caseSensitive: false, wholeWord: false, regex: false, crossLine: false, ...(tab.view?.searchOptions || state.searchOptions || {}) };
-	syncSearchOptionButtons();
-	el.searchStatus.textContent = tab.view?.searchStatus || "";
-	updateSearchActionButton();
-	el.searchResults.replaceChildren();
-	renderSearchResults();
+	if (deferSidePanels) {
+		workspace.pendingViewDetach.sidePanelsPending = tab;
+	} else {
+		resetTabSidePanels(tab);
+	}
 	el.ofdInput.value = "";
 	canvasEditor.pendingSelection = tab.view?.selection || null;
 	documentDialogs.setOwner(tab);
@@ -4761,7 +4781,7 @@ function attachDocumentTab(tab) {
 		const busyText = latest.text || tab.progress?.text || "";
 		const busyPercent = latest.percent ?? tab.progress?.percent ?? 0;
 		const busyStatus = latest.status || tab.status || "";
-		const immediateVisual = Boolean(tab.busyVisualActive || !nativeHost || tab.state.exporting || tab.state.saving || tab.state.importing);
+		const immediateVisual = isImmediateBusyVisual(tab);
 		if (immediateVisual) {
 			clearBusyVisualTimer(tab);
 			tab.busyVisualActive = true;
@@ -4933,15 +4953,14 @@ async function mountDocumentTab(tab) {
 			const restoreNavTab = !keepLivePreview && !tab.initialLoad ? (view?.navigation || el.pagesTab) : null;
 			const restoreNavTop = !keepLivePreview && !tab.initialLoad ? (view?.navigationTop || 0) : null;
 			const deferPagesTab = Boolean(restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && workspace.pendingViewDetach);
-			if (restoreNavTab && restoreNavTab !== el.pagesTab) {
+			const deferNavTab = Boolean(deferPagesTab || restoreNavTab && restoreNavTab !== el.pagesTab && workspace.pendingViewDetach);
+			if (restoreNavTab && !deferNavTab && (restoreNavTab !== el.pagesTab || el.pagesTab.getAttribute("data-selected") !== "true")) {
 				showNavigation(restoreNavTab);
-			} else if (restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && !deferPagesTab) {
-				showNavigation(el.pagesTab);
 			}
 			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: tab.initialLoad ? undefined : (state.fitMode || "free"), scale: tab.initialLoad ? undefined : state.scale,
 				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured,
 				keepPreview: keepLivePreview, preserveThumbnails: keepLivePreview, previewScroll: keepLivePreview ? { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop } : null,
-				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, preferredNavTab: deferPagesTab ? el.pagesTab : null, resetScroll: Boolean(tab.initialLoad), openSeq });
+				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, preferredNavTab: deferNavTab ? restoreNavTab : null, resetScroll: Boolean(tab.initialLoad), openSeq });
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			tab.configurePending = false;
 			tab.initialLoad = false;
@@ -4951,7 +4970,7 @@ async function mountDocumentTab(tab) {
 			pageView.flushSizeRelayout(state);
 			if (!keepLivePreview) {
 				if (restoreNavTab !== el.pagesTab || !state.thumbnailWindow) {
-					showNavigation(view?.navigation || el.pagesTab);
+					showNavigation(view?.navigation && !view.navigation.hidden ? view.navigation : el.pagesTab);
 					el.navigationContent.scrollTop = view?.navigationTop || 0;
 				}
 				el.metaContent.scrollTop = view?.metaTop || 0;
@@ -12875,8 +12894,14 @@ async function openDocument(options = {}) {
 		return;
 	}
 	const resetLocalFonts = !options.skipAutoFonts && !options.keepLocalFonts;
-	if (!options.keepSearch) resetSearch();
-	else if (!options.keepSearchResults && state.searchQuery) resetSearch(false);
+	const deferSearchDOM = Boolean(workspace.pendingViewDetach?.sidePanelsPending);
+	if (!options.keepSearch) {
+		resetSearch(true, !deferSearchDOM);
+		if (deferSearchDOM) workspace.pendingViewDetach.searchReset = "all";
+	} else if (!options.keepSearchResults && state.searchQuery) {
+		resetSearch(false, !deferSearchDOM);
+		if (deferSearchDOM && workspace.pendingViewDetach.searchReset !== "all") workspace.pendingViewDetach.searchReset = "results";
+	}
 	if (resetLocalFonts) {
 		fontManager.localFonts = [];
 		tab.matchedUserFonts = null;
@@ -13241,7 +13266,7 @@ async function openDocument(options = {}) {
 			} else if (options.resetScroll || state.outlinesDirty || el.outlineList.childElementCount === 0) {
 				renderOutlines(!options.restoreTab);
 			}
-			if (preferredNavTab && preferredNavTab !== el.pagesTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
+			if (preferredNavTab && preferredNavTab !== el.pagesTab) showNavigation(preferredNavTab.hidden ? el.pagesTab : preferredNavTab);
 			const schedulePostOpen = () => {
 				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 				if (deferPageSourceConfig) void syncPageSource().catch(() => {});
@@ -13373,7 +13398,6 @@ function completeSource(tab, force = false) {
 			if (!result.done) continue;
 			state.sourceComplete = true;
 			if (state.doc) state.doc.pendingSource = false;
-			state.annotationSummary = null;
 			tab.sourceTask = null;
 			tab.sourceForce = false;
 			if (nativeHost && state.pendingSourceRelease) {
@@ -19295,6 +19319,12 @@ async function focusSearch(direction = 0) {
 }
 
 function showNavigation(selected) {
+	if (workspace.pendingViewDetach?.sidePanelsPending && isForegroundDocument(workspace.pendingViewDetach.sidePanelsPending)) {
+		const pending = workspace.pendingViewDetach;
+		const pendingTab = pending.sidePanelsPending;
+		pending.sidePanelsPending = null;
+		resetTabSidePanels(pendingTab, pending.searchReset);
+	}
 	if (selected !== el.annotationsTab) cancelAnnotationSummary(documentTab());
 	for (const [tab, panel] of [[el.pagesTab, el.pageList], [el.outlinesTab, el.outlineList], [el.annotationsTab, el.annotationsPanel], [el.searchTab, el.searchPanel]]) {
 		if (tab.getAttribute("data-selected") === "true" && tab !== selected) {
@@ -19327,10 +19357,28 @@ function showNavigation(selected) {
 	if (selected === el.annotationsTab) loadAnnotationSummary();
 }
 
+function annotationSummaryFingerprint(targetState) {
+	return {
+		scope: documentContentKey(targetState),
+		revision: targetState.editorInfo?.revision ?? 0,
+		editing: Boolean(targetState.editing),
+		sourceComplete: Boolean(targetState.sourceComplete),
+	};
+}
+
+function sameAnnotationSummaryFingerprint(summary, fingerprint) {
+	return Boolean(summary
+		&& summary.scope === fingerprint.scope
+		&& summary.revision === fingerprint.revision
+		&& summary.editing === fingerprint.editing
+		&& summary.sourceComplete === fingerprint.sourceComplete);
+}
+
 function cancelAnnotationSummary(tab) {
+	tab.state.annotationSummaryPending = null;
 	for (const [id, request] of wasmRequests) {
 		if (request.tab === tab && request.name === "ofdgoAnnotationInfos" && !request.canceled) {
-			tab.state.annotationSummary = null;
+			if (tab.state.annotationSummary?.loading) tab.state.annotationSummary = null;
 			cancelOperation(id);
 		}
 	}
@@ -19339,24 +19387,39 @@ function cancelAnnotationSummary(tab) {
 async function loadAnnotationSummary() {
 	const tab = documentTab(), state = tab.state;
 	if (!state.doc || !state.ready) return;
-	const scope = documentContentKey(state);
+	const fp = annotationSummaryFingerprint(state);
+	const scope = fp.scope;
 	if (state.annotationFilter.scope !== scope) {
 		state.annotationFilter = {scope, query: "", kind: ""};
 		el.annotationsKind.replaceChildren(new Option("全部", ""));
+		if (state.annotationSummary?.scope !== scope) state.annotationSummary = null;
 	}
 	el.annotationsFilter.value = state.annotationFilter.query;
 	const seq = state.openSeq;
-	if (state.annotationSummary?.seq === seq) { renderAnnotationSummary(true); return; }
-	cancelAnnotationSummary(tab);
-	if (!state.editing && state.doc.hasAnnotations === false && (!state.sourceFormat || state.sourceComplete) && !state.doc.pendingSource) {
-		state.annotationSummary = {seq, items: [], search: [], loading: false};
+	if (sameAnnotationSummaryFingerprint(state.annotationSummary, fp) && !state.annotationSummary.loading) {
+		state.annotationSummary.seq = seq;
 		renderAnnotationSummary(true);
 		return;
 	}
-	const summary = {seq, items: [], search: [], loading: true};
-	state.annotationSummary = summary;
-	annotationList.set(null);
-	el.annotationsStatus.textContent = "正在读取注解";
+	if (state.annotationSummaryPending && state.annotationSummaryPending.seq === seq && sameAnnotationSummaryFingerprint(state.annotationSummaryPending, fp)) {
+		return;
+	}
+	cancelAnnotationSummary(tab);
+	if (!state.editing && state.doc.hasAnnotations === false && (!state.sourceFormat || state.sourceComplete) && !state.doc.pendingSource) {
+		state.annotationSummary = {seq, ...fp, items: [], search: [], loading: false};
+		renderAnnotationSummary(true);
+		return;
+	}
+	const previous = state.annotationSummary && !state.annotationSummary.loading && state.annotationSummary.scope === scope ? state.annotationSummary : null;
+	const summary = {seq, ...fp, items: [], search: [], loading: true};
+	state.annotationSummaryPending = summary;
+	if (previous) {
+		previous.seq = seq;
+		if (annotationList.view !== previous.view) renderAnnotationSummary(true);
+	} else {
+		state.annotationSummary = summary;
+		el.annotationsStatus.textContent = "正在读取注解";
+	}
 	try {
 		const appendItems = items => {
 			for (const item of items || []) {
@@ -19366,22 +19429,25 @@ async function loadAnnotationSummary() {
 		};
 		if (nativeHost) {
 			const items = await callTabWASM(tab, "ofdgoAnnotationInfos", wasmCallOptions({ priority: 7, background: true }));
-			if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+			if (tab.closed || seq !== state.openSeq || state.annotationSummaryPending !== summary) return;
 			appendItems(items);
 		} else {
 			const batchSize = 256;
 			for (let page = 0; page < state.doc.pageCount; page += batchSize) {
 				const items = await callTabWASM(tab, "ofdgoAnnotationInfos", page, Math.min(batchSize, state.doc.pageCount - page), wasmCallOptions({ priority: 7, background: true }));
-				if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+				if (tab.closed || seq !== state.openSeq || state.annotationSummaryPending !== summary) return;
 				appendItems(items);
-				if (isForegroundDocument(tab) && items?.length) renderAnnotationSummary();
+				if (!previous && isForegroundDocument(tab) && items?.length) renderAnnotationSummary();
 			}
 		}
 		summary.loading = false;
+		if (state.annotationSummaryPending === summary) state.annotationSummaryPending = null;
+		state.annotationSummary = summary;
 		if (isForegroundDocument(tab)) renderAnnotationSummary(true);
 	} catch (error) {
-		if (seq === state.openSeq && state.annotationSummary === summary) {
-			state.annotationSummary = null;
+		if (seq === state.openSeq && state.annotationSummaryPending === summary) {
+			state.annotationSummaryPending = null;
+			if (!previous && state.annotationSummary === summary) state.annotationSummary = null;
 			if (isForegroundDocument(tab)) el.annotationsStatus.textContent = error.name === "AbortError" ? "" : error.message;
 		}
 	}
@@ -19597,7 +19663,7 @@ function stopSearch() {
 	updateSearchReplaceControls();
 }
 
-function resetSearch(clearInput = true) {
+function resetSearch(clearInput = true, clearDOM = true) {
 	state.searchController?.abort();
 	state.searchController = null;
 	cancelSearchRequests();
@@ -19614,6 +19680,7 @@ function resetSearch(clearInput = true) {
 	state.searchMatchMap = new Map();
 	state.searchIndex = -1;
 	state.searchResultPage = 0;
+	if (!clearDOM) return;
 	if (clearInput) {
 		el.searchInput.value = "";
 		el.replaceInput.value = "";
@@ -22759,10 +22826,9 @@ function updateEditorTools() {
 	const saveDisabled = !state.doc || !state.ready || state.exporting || state.saving || (!state.editorInfo && !state.ofdBytes);
 	setDisabled(el.saveButton, saveDisabled);
 	setDisabled(el.saveAsButton, saveDisabled);
-	if (!deferLayoutToggle) {
-		setHidden(el.editorTools, !state.editing);
-		syncXLSXSheetBar();
-	}
+	if (deferLayoutToggle) return;
+	setHidden(el.editorTools, !state.editing);
+	syncXLSXSheetBar();
 	if (!state.editing) {
 		cancelScheduledObjectControlsUpdate();
 		headerFooterController.close();
@@ -23409,6 +23475,10 @@ function applyBusyVisual(tab, busy, text = "", percent = 0, status = "") {
 	}
 }
 
+function isImmediateBusyVisual(tab) {
+	return Boolean(tab.busyVisualActive || tab.opening || !tab.state.doc || tab.state.exporting || tab.state.saving || tab.state.importing);
+}
+
 function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab()) {
 	const operation = operationRequest(tab);
 	if (!busy && operation) tab.preparationBusy = true;
@@ -23447,7 +23517,7 @@ function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab())
 				|| state.doc?.pages[state.pageIndex]?.id && state.doc.pages[state.pageIndex].id !== state.openActionPage && pageView.pageHasOpenAction(state.pageIndex))) scheduleOpenActions();
 		return;
 	}
-	const deferVisual = Boolean(nativeHost) && !tab.busyVisualActive && !tab.state.exporting && !tab.state.saving && !tab.state.importing;
+	const deferVisual = !isImmediateBusyVisual(tab);
 	if (deferVisual) {
 		tab.busyVisualPayload = { text, percent, status };
 		if (!tab.busyVisualTimer) {
