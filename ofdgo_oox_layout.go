@@ -608,7 +608,7 @@ func ooxApplyWordRunFonts(run *ooxgo.WordRun, family, explicitAscii, explicitEA 
 	}
 	run.FontFamily = asciiF
 	run.FontASCII = asciiF
-	run.FontHANSI = asciiF
+	run.FontHighANSI = asciiF
 	run.FontEastAsia = eaF
 }
 
@@ -4372,39 +4372,39 @@ func ooxBuildFloatingWrapImage(im ooxExtractedImage, colW, colLeftEdge, colRight
 	lGap := im.bounds.Min.X - colLeftEdge
 	rGap := colRightEdge - im.bounds.Max.X
 	anchor := &ooxgo.WordAnchor{
-		RelativeFromHorizontal: "column",
-		RelativeFromVertical:   "paragraph",
-		PositionY:              0,
-		HasPositionY:           true,
-		DistanceTop:            3.0,
-		DistanceBottom:         3.0,
-		DistanceLeft:           6.0,
-		DistanceRight:          6.0,
-		WrapText:               "bothSides",
-		AllowOverlap:           false,
+		RelFromH:     "column",
+		RelFromV:     "paragraph",
+		PosY:         0,
+		HasPosY:      true,
+		DistTop:      3.0,
+		DistBottom:   3.0,
+		DistLeft:     6.0,
+		DistRight:    6.0,
+		WrapText:     "bothSides",
+		AllowOverlap: false,
 	}
 	if rGap < lGap && rGap <= max(colW*0.18, 36.0) {
 		anchor.HorizontalAlign = "right"
 	} else if lGap <= max(colW*0.18, 36.0) {
 		anchor.HorizontalAlign = "left"
 	} else {
-		anchor.PositionX = max(lGap, 0.0)
-		anchor.HasPositionX = true
+		anchor.PosX = max(lGap, 0.0)
+		anchor.HasPosX = true
 	}
 	wImg := ooxgo.WordImage{
-		Data:         im.data,
-		Format:       im.format,
-		Width:        max(w, 4.0),
-		Height:       max(h, 4.0),
-		Inline:       false,
-		Wrap:         wrap,
-		Rotation:     im.rotation,
-		FlipH:        im.flipH,
-		FlipV:        im.flipV,
-		Crop:         im.crop,
-		PresetGeom:   im.presetGeom,
-		AdjustValues: im.adjustValues,
-		Anchor:       anchor,
+		Data:           im.data,
+		Format:         im.format,
+		Width:          max(w, 4.0),
+		Height:         max(h, 4.0),
+		Inline:         false,
+		Wrap:           wrap,
+		Rotation:       im.rotation,
+		FlipH:          im.flipH,
+		FlipV:          im.flipV,
+		Crop:           im.crop,
+		PresetGeometry: im.presetGeom,
+		AdjustValues:   im.adjustValues,
+		Anchor:         anchor,
 	}
 	if strings.EqualFold(im.format, "svg") {
 		wImg.SVGData = im.data
@@ -6617,7 +6617,7 @@ func ooxInferDocStyleProfile(pages []*ooxExtractedPage, bodySize float64, outlin
 	bodyRun := &ooxgo.WordRun{
 		FontFamily:   bodyEA,
 		FontASCII:    bodyAscii,
-		FontHANSI:    bodyAscii,
+		FontHighANSI: bodyAscii,
 		FontEastAsia: bodyEA,
 		FontCS:       bodyAscii,
 		FontSize:     math.Round(bodySize*2.0) / 2.0,
@@ -6680,7 +6680,7 @@ func ooxInferDocStyleProfile(pages []*ooxExtractedPage, bodySize float64, outlin
 			Run: &ooxgo.WordRun{
 				FontFamily:   hEA,
 				FontASCII:    hAscii,
-				FontHANSI:    hAscii,
+				FontHighANSI: hAscii,
 				FontEastAsia: hEA,
 				FontCS:       hAscii,
 				FontSize:     hSize,

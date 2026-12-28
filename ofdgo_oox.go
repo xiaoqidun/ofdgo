@@ -1002,11 +1002,11 @@ func ooxResolveFontCache(rt *Runtime, r *Renderer) (*ooxgo.FontCache, ooxgo.Font
 
 // ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、容器限额、严格模式、幻灯片/备注/表格选项与字体缓存）
 // 入参: rt 运行时策略（可为nil）, input 输入源（用于回退源文件名）, password 解密口令, decrypter 证书私钥解密器, strict 是否严格模式, skipHidden 是否跳过隐藏幻灯片, includeNotes 是否包含备注页, ooxImport Office导入选项, fontCache 共享字体缓存, fontOpts 自定义字体配置, hasCustomFonts 是否启用自定义字体查找, warnings 诊断收集器
-// 返回: []ooxgo.ReadOption 阅读器选项切片
-func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReadOption {
-	openOpts := make([]ooxgo.ReadOption, 0, 18)
+// 返回: []ooxgo.ReaderOption 阅读器选项切片
+func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReaderOption {
+	openOpts := make([]ooxgo.ReaderOption, 0, 18)
 	if warnings != nil {
-		openOpts = append(openOpts, ooxgo.WithReadWarning(warnings.add))
+		openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
 	}
 	if limits, ok := ooxContainerLimitsFromRuntime(rt); ok {
 		openOpts = append(openOpts, ooxgo.WithContainerLimits(limits))
@@ -2520,7 +2520,7 @@ func ooxHasImageColorEffects(eff *ooxgo.SceneImageEffects) bool {
 	if eff == nil {
 		return false
 	}
-	return len(eff.Ops) > 0 || eff.Grayscale || eff.HasBiLevel || eff.HasDuotone || eff.HasAlphaModulate || eff.AlphaModulateFixed > 0 || math.Abs(eff.Luminance) > 1e-4 || math.Abs(eff.LuminanceContrast) > 1e-4 || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInvert || eff.HasAlphaReplace || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightnessContrast || eff.HasSaturation || eff.HasColorTemperature || eff.HasSharpenSoften || eff.HasBackgroundRemoval || eff.ArtisticEffect != ""
+	return len(eff.Ops) > 0 || eff.Grayscale || eff.HasBiLevel || eff.HasDuotone || eff.HasAlphaModulate || eff.AlphaModulateFixed > 0 || math.Abs(eff.Luminance) > 1e-4 || math.Abs(eff.Contrast) > 1e-4 || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInvert || eff.HasAlphaReplace || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightnessContrast || eff.HasSaturation || eff.HasColorTemperature || eff.HasSharpenSoften || eff.HasBackgroundRemoval || eff.ArtisticEffect != ""
 }
 
 // ooxApplyImageColorEffectsContext 复用ooxgo.ApplyImageEffects对解码位图执行支持上下文取消的完整OOXML色彩与艺术特效管道
@@ -4501,7 +4501,7 @@ func ooxNativePDFScenePaint(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Pain
 		if !anyVisible {
 			return gfxgo.Paint{}, false, true
 		}
-		if anyTranslucent || paint.Spread == gfxgo.SpreadRepeat || paint.Spread == gfxgo.SpreadReflect || strings.TrimSpace(paint.GradFlip) != "" || !paint.TileRect.Empty() {
+		if anyTranslucent || paint.Spread == gfxgo.SpreadRepeat || paint.Spread == gfxgo.SpreadReflect || strings.TrimSpace(paint.GradientFlip) != "" || !paint.TileRect.Empty() {
 			return gfxgo.Paint{}, true, false
 		}
 		gp, ok := ooxBasicScenePaintToGFX(paint, opacity)
@@ -11339,20 +11339,20 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 							continue
 						}
 						sh.AddImage(ooxgo.SheetImage{
-							Data:       ci.data,
-							Format:     ci.format,
-							FromCol:    cIdx,
-							FromRow:    outR,
-							FromColOff: 2.0,
-							FromRowOff: 2.0,
-							Width:      max(ci.bounds.Width(), 4.0),
-							Height:     max(ci.bounds.Height(), 4.0),
-							OneCell:    true,
-							Rotation:   ci.rotation,
-							FlipH:      ci.flipH,
-							FlipV:      ci.flipV,
-							Crop:       ci.crop,
-							PresetGeom: ci.presetGeom,
+							Data:           ci.data,
+							Format:         ci.format,
+							FromCol:        cIdx,
+							FromRow:        outR,
+							FromColOff:     2.0,
+							FromRowOff:     2.0,
+							Width:          max(ci.bounds.Width(), 4.0),
+							Height:         max(ci.bounds.Height(), 4.0),
+							OneCell:        true,
+							Rotation:       ci.rotation,
+							FlipH:          ci.flipH,
+							FlipV:          ci.flipV,
+							Crop:           ci.crop,
+							PresetGeometry: ci.presetGeom,
 						})
 					}
 				}
@@ -12178,14 +12178,14 @@ func ooxBuildWordTable(et ooxExportTable, maxW, colLeftEdge, colRightEdge float6
 								ih *= sc
 							}
 							wi := ooxgo.WordImage{
-								Data:         ci.data,
-								Format:       ci.format,
-								Width:        max(iw, 4.0),
-								Height:       max(ih, 4.0),
-								Inline:       true,
-								Crop:         ci.crop,
-								PresetGeom:   ci.presetGeom,
-								AdjustValues: ci.adjustValues,
+								Data:           ci.data,
+								Format:         ci.format,
+								Width:          max(iw, 4.0),
+								Height:         max(ih, 4.0),
+								Inline:         true,
+								Crop:           ci.crop,
+								PresetGeometry: ci.presetGeom,
+								AdjustValues:   ci.adjustValues,
 							}
 							blocks = append(blocks, ooxgo.WordBlock{
 								Kind: "paragraph",
@@ -14705,28 +14705,28 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				if blk.image.isStamp {
 					flushPara()
 					wImg := ooxgo.WordImage{
-						Data:         blk.image.data,
-						Format:       blk.image.format,
-						Width:        min(blk.image.bounds.Width(), colW),
-						Height:       blk.image.bounds.Height(),
-						Inline:       false,
-						X:            blk.image.bounds.Min.X,
-						Y:            0,
-						Wrap:         "none",
-						Rotation:     blk.image.rotation,
-						FlipH:        blk.image.flipH,
-						FlipV:        blk.image.flipV,
-						Crop:         blk.image.crop,
-						PresetGeom:   blk.image.presetGeom,
-						AdjustValues: blk.image.adjustValues,
+						Data:           blk.image.data,
+						Format:         blk.image.format,
+						Width:          min(blk.image.bounds.Width(), colW),
+						Height:         blk.image.bounds.Height(),
+						Inline:         false,
+						X:              blk.image.bounds.Min.X,
+						Y:              0,
+						Wrap:           "none",
+						Rotation:       blk.image.rotation,
+						FlipH:          blk.image.flipH,
+						FlipV:          blk.image.flipV,
+						Crop:           blk.image.crop,
+						PresetGeometry: blk.image.presetGeom,
+						AdjustValues:   blk.image.adjustValues,
 						Anchor: &ooxgo.WordAnchor{
-							RelativeFromHorizontal: "page",
-							RelativeFromVertical:   "paragraph",
-							PositionX:              blk.image.bounds.Min.X,
-							PositionY:              0,
-							HasPositionX:           true,
-							HasPositionY:           true,
-							AllowOverlap:           true,
+							RelFromH:     "page",
+							RelFromV:     "paragraph",
+							PosX:         blk.image.bounds.Min.X,
+							PosY:         0,
+							HasPosX:      true,
+							HasPosY:      true,
+							AllowOverlap: true,
 						},
 					}
 					if strings.EqualFold(blk.image.format, "svg") {
@@ -14737,30 +14737,30 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				}
 				if isBgImage(*blk.image) && (len(allBodyLines) > 0 || len(ep.tables) > 0) {
 					wImg := ooxgo.WordImage{
-						Data:         blk.image.data,
-						Format:       blk.image.format,
-						Width:        max(blk.image.bounds.Width(), 4.0),
-						Height:       max(blk.image.bounds.Height(), 4.0),
-						Inline:       false,
-						X:            blk.image.bounds.Min.X,
-						Y:            blk.image.bounds.Min.Y,
-						BehindDoc:    true,
-						Wrap:         "none",
-						Rotation:     blk.image.rotation,
-						FlipH:        blk.image.flipH,
-						FlipV:        blk.image.flipV,
-						Crop:         blk.image.crop,
-						PresetGeom:   blk.image.presetGeom,
-						AdjustValues: blk.image.adjustValues,
+						Data:           blk.image.data,
+						Format:         blk.image.format,
+						Width:          max(blk.image.bounds.Width(), 4.0),
+						Height:         max(blk.image.bounds.Height(), 4.0),
+						Inline:         false,
+						X:              blk.image.bounds.Min.X,
+						Y:              blk.image.bounds.Min.Y,
+						BehindDoc:      true,
+						Wrap:           "none",
+						Rotation:       blk.image.rotation,
+						FlipH:          blk.image.flipH,
+						FlipV:          blk.image.flipV,
+						Crop:           blk.image.crop,
+						PresetGeometry: blk.image.presetGeom,
+						AdjustValues:   blk.image.adjustValues,
 						Anchor: &ooxgo.WordAnchor{
-							RelativeFromHorizontal: "page",
-							RelativeFromVertical:   "page",
-							PositionX:              blk.image.bounds.Min.X,
-							PositionY:              blk.image.bounds.Min.Y,
-							HasPositionX:           true,
-							HasPositionY:           true,
-							BehindDoc:              true,
-							AllowOverlap:           true,
+							RelFromH:     "page",
+							RelFromV:     "page",
+							PosX:         blk.image.bounds.Min.X,
+							PosY:         blk.image.bounds.Min.Y,
+							HasPosX:      true,
+							HasPosY:      true,
+							BehindDoc:    true,
+							AllowOverlap: true,
 						},
 					}
 					if strings.EqualFold(blk.image.format, "svg") {
@@ -14805,17 +14805,17 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				}
 				flushPara()
 				wImg := ooxgo.WordImage{
-					Data:         blk.image.data,
-					Format:       blk.image.format,
-					Width:        max(w, 4.0),
-					Height:       max(h, 4.0),
-					Inline:       true,
-					Rotation:     blk.image.rotation,
-					FlipH:        blk.image.flipH,
-					FlipV:        blk.image.flipV,
-					Crop:         blk.image.crop,
-					PresetGeom:   blk.image.presetGeom,
-					AdjustValues: blk.image.adjustValues,
+					Data:           blk.image.data,
+					Format:         blk.image.format,
+					Width:          max(w, 4.0),
+					Height:         max(h, 4.0),
+					Inline:         true,
+					Rotation:       blk.image.rotation,
+					FlipH:          blk.image.flipH,
+					FlipV:          blk.image.flipV,
+					Crop:           blk.image.crop,
+					PresetGeometry: blk.image.presetGeom,
+					AdjustValues:   blk.image.adjustValues,
 				}
 				if strings.EqualFold(blk.image.format, "svg") {
 					wImg.SVGData = blk.image.data
@@ -14991,14 +14991,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					BehindDoc:      true,
 					Wrap:           "none",
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              sp.bounds.Min.X,
-						PositionY:              sp.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						BehindDoc:              true,
-						AllowOverlap:           true,
+						RelFromH:     "page",
+						RelFromV:     "page",
+						PosX:         sp.bounds.Min.X,
+						PosY:         sp.bounds.Min.Y,
+						HasPosX:      true,
+						HasPosY:      true,
+						BehindDoc:    true,
+						AllowOverlap: true,
 					},
 				}
 				if sp.custom && !sp.path.Empty() {
@@ -15056,13 +15056,13 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 							},
 						}},
 						Anchor: &ooxgo.WordAnchor{
-							RelativeFromHorizontal: "page",
-							RelativeFromVertical:   "page",
-							PositionX:              cx - boxW*0.5,
-							PositionY:              cy - boxH*0.5,
-							HasPositionX:           true,
-							HasPositionY:           true,
-							AllowOverlap:           true,
+							RelFromH:     "page",
+							RelFromV:     "page",
+							PosX:         cx - boxW*0.5,
+							PosY:         cy - boxH*0.5,
+							HasPosX:      true,
+							HasPosY:      true,
+							AllowOverlap: true,
 						},
 					}
 					pendingFloatRuns = append(pendingFloatRuns, ooxgo.WordRun{Shape: &ws, FontSize: 1})
@@ -15682,14 +15682,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						HasTextPadding: [4]bool{true, true, true, true},
 						Blocks:         cellBlocks,
 						Anchor: &ooxgo.WordAnchor{
-							RelativeFromHorizontal: "page",
-							RelativeFromVertical:   "page",
-							PositionX:              ch.bounds.Min.X,
-							PositionY:              ch.bounds.Min.Y,
-							HasPositionX:           true,
-							HasPositionY:           true,
-							AllowOverlap:           true,
-							RelativeHeight:         251658240 + ci*16,
+							RelFromH:       "page",
+							RelFromV:       "page",
+							PosX:           ch.bounds.Min.X,
+							PosY:           ch.bounds.Min.Y,
+							HasPosX:        true,
+							HasPosY:        true,
+							AllowOverlap:   true,
+							RelativeHeight: 251658240 + ci*16,
 						},
 					}
 					floatRuns = append(floatRuns, ooxgo.WordRun{Shape: &ws, FontSize: 1})
@@ -15868,11 +15868,11 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				}
 				sx, sy := sh.X, sh.Y
 				if sh.Anchor != nil {
-					if sh.Anchor.HasPositionX {
-						sx = sh.Anchor.PositionX
+					if sh.Anchor.HasPosX {
+						sx = sh.Anchor.PosX
 					}
-					if sh.Anchor.HasPositionY {
-						sy = sh.Anchor.PositionY
+					if sh.Anchor.HasPosY {
+						sy = sh.Anchor.PosY
 					}
 				}
 				sMaxX := sx + max(sh.Width, 1.0)
@@ -16206,14 +16206,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						},
 					}},
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              ln.bounds.Min.X,
-						PositionY:              ln.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						AllowOverlap:           true,
-						RelativeHeight:         251660000 + oi,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           ln.bounds.Min.X,
+						PosY:           ln.bounds.Min.Y,
+						HasPosX:        true,
+						HasPosY:        true,
+						AllowOverlap:   true,
+						RelativeHeight: 251660000 + oi,
 					},
 				}
 				ocrRuns = append(ocrRuns, ooxgo.WordRun{Shape: &ws, FontSize: 1})
@@ -16647,15 +16647,15 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					BehindDoc:      true,
 					Wrap:           "none",
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              sp.bounds.Min.X,
-						PositionY:              sp.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						BehindDoc:              true,
-						AllowOverlap:           true,
-						RelativeHeight:         251658240 + sp.order,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           sp.bounds.Min.X,
+						PosY:           sp.bounds.Min.Y,
+						HasPosX:        true,
+						HasPosY:        true,
+						BehindDoc:      true,
+						AllowOverlap:   true,
+						RelativeHeight: 251658240 + sp.order,
 					},
 				}
 				if sp.custom && !sp.path.Empty() {
@@ -16718,14 +16718,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					HasTextPadding: [4]bool{true, true, true, true},
 					Blocks:         cBlocks,
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              card.bounds.Min.X,
-						PositionY:              card.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						AllowOverlap:           true,
-						RelativeHeight:         251658240 + card.order,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           card.bounds.Min.X,
+						PosY:           card.bounds.Min.Y,
+						HasPosX:        true,
+						HasPosY:        true,
+						AllowOverlap:   true,
+						RelativeHeight: 251658240 + card.order,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: card.order, run: ooxgo.WordRun{Shape: &ws, FontSize: 1}})
@@ -16733,31 +16733,31 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 			for _, im := range remImages {
 				isBg := !im.isStamp && im.bounds.Width()*im.bounds.Height() >= pw*ph*0.45
 				wImg := ooxgo.WordImage{
-					Data:         im.data,
-					Format:       im.format,
-					Width:        max(im.bounds.Width(), 4.0),
-					Height:       max(im.bounds.Height(), 4.0),
-					Inline:       false,
-					X:            im.bounds.Min.X,
-					Y:            im.bounds.Min.Y,
-					BehindDoc:    isBg,
-					Wrap:         "none",
-					Rotation:     im.rotation,
-					FlipH:        im.flipH,
-					FlipV:        im.flipV,
-					Crop:         im.crop,
-					PresetGeom:   im.presetGeom,
-					AdjustValues: im.adjustValues,
+					Data:           im.data,
+					Format:         im.format,
+					Width:          max(im.bounds.Width(), 4.0),
+					Height:         max(im.bounds.Height(), 4.0),
+					Inline:         false,
+					X:              im.bounds.Min.X,
+					Y:              im.bounds.Min.Y,
+					BehindDoc:      isBg,
+					Wrap:           "none",
+					Rotation:       im.rotation,
+					FlipH:          im.flipH,
+					FlipV:          im.flipV,
+					Crop:           im.crop,
+					PresetGeometry: im.presetGeom,
+					AdjustValues:   im.adjustValues,
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              im.bounds.Min.X,
-						PositionY:              im.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						BehindDoc:              isBg,
-						AllowOverlap:           true,
-						RelativeHeight:         251658240 + im.order,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           im.bounds.Min.X,
+						PosY:           im.bounds.Min.Y,
+						HasPosX:        true,
+						HasPosY:        true,
+						BehindDoc:      isBg,
+						AllowOverlap:   true,
+						RelativeHeight: 251658240 + im.order,
 					},
 				}
 				if strings.EqualFold(im.format, "svg") {
@@ -16779,14 +16779,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					Wrap:   "none",
 					Alt:    ch.chart.Title,
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              ch.bounds.Min.X,
-						PositionY:              ch.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						AllowOverlap:           true,
-						RelativeHeight:         251658240 + ch.order,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           ch.bounds.Min.X,
+						PosY:           ch.bounds.Min.Y,
+						HasPosX:        true,
+						HasPosY:        true,
+						AllowOverlap:   true,
+						RelativeHeight: 251658240 + ch.order,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: ch.order, run: ooxgo.WordRun{Chart: &wc, FontSize: 1}})
@@ -16823,14 +16823,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						},
 					}},
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              mf.bounds.Min.X,
-						PositionY:              mf.bounds.Min.Y,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						AllowOverlap:           true,
-						RelativeHeight:         251658240 + mf.order,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           mf.bounds.Min.X,
+						PosY:           mf.bounds.Min.Y,
+						HasPosX:        true,
+						HasPosY:        true,
+						AllowOverlap:   true,
+						RelativeHeight: 251658240 + mf.order,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: mf.order, run: ooxgo.WordRun{Shape: &ws, FontSize: 1}})
@@ -16894,14 +16894,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					HasTextPadding: [4]bool{true, true, true, true},
 					Blocks:         []ooxgo.WordBlock{{Kind: "paragraph", Paragraph: p}},
 					Anchor: &ooxgo.WordAnchor{
-						RelativeFromHorizontal: "page",
-						RelativeFromVertical:   "page",
-						PositionX:              posX,
-						PositionY:              posY,
-						HasPositionX:           true,
-						HasPositionY:           true,
-						AllowOverlap:           true,
-						RelativeHeight:         251658240 + ln.minOrder,
+						RelFromH:       "page",
+						RelFromV:       "page",
+						PosX:           posX,
+						PosY:           posY,
+						HasPosX:        true,
+						HasPosY:        true,
+						AllowOverlap:   true,
+						RelativeHeight: 251658240 + ln.minOrder,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: ln.minOrder, run: ooxgo.WordRun{Shape: &ws, FontSize: 1}})
@@ -16959,14 +16959,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 							Y:      ub.Min.Y,
 							Wrap:   "none",
 							Anchor: &ooxgo.WordAnchor{
-								RelativeFromHorizontal: "page",
-								RelativeFromVertical:   "page",
-								PositionX:              ub.Min.X,
-								PositionY:              ub.Min.Y,
-								HasPositionX:           true,
-								HasPositionY:           true,
-								BehindDoc:              true,
-								AllowOverlap:           true,
+								RelFromH:     "page",
+								RelFromV:     "page",
+								PosX:         ub.Min.X,
+								PosY:         ub.Min.Y,
+								HasPosX:      true,
+								HasPosY:      true,
+								BehindDoc:    true,
+								AllowOverlap: true,
 							},
 						}
 						if strings.EqualFold(imgFmt, "svg") {

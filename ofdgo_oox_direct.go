@@ -498,7 +498,7 @@ func ooxDirectResolveAutoHTMLMode(ctx context.Context, rd *ooxgo.Reader, format 
 	if loadedIdx < 0 {
 		return ooxgo.HTMLModeFixed
 	}
-	if tl, tlErr := rd.SlideTimelineContext(ctx, loadedIdx); tlErr == nil && tl != nil {
+	if tl, tlErr := rd.SlideTimeline(ctx, loadedIdx); tlErr == nil && tl != nil {
 		if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
 			return ooxgo.HTMLModeSlides
 		}
@@ -3023,7 +3023,7 @@ func (b *ooxDirectPDFPageBuilder) emitImage(img *ooxgo.SceneImage, state ooxGrou
 		if has3D {
 			pad := 0.0
 			if img.Shape3D != nil {
-				pad += max(img.Shape3D.ExtrusionH, 0) + max(img.Shape3D.ContourW, 0) + max(img.Shape3D.BevelTopW, 0) + max(img.Shape3D.BevelBottomW, 0)
+				pad += max(img.Shape3D.ExtrusionHeight, 0) + max(img.Shape3D.ContourWidth, 0) + max(img.Shape3D.BevelTopWidth, 0) + max(img.Shape3D.BevelBottomWidth, 0)
 			}
 			if img.Scene3D != nil {
 				pad = max(pad, max(wb.Width(), wb.Height())*0.15)

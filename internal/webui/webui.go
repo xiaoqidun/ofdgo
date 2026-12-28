@@ -4430,9 +4430,9 @@ func reencryptOOXWithCert(ctx context.Context, formatValue string, plain, certDE
 
 // buildWebUIOOXOpenOptions 组装WebUI层打开ooxgo.Reader的共用选项切片
 // 入参: password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式, xlsxImport 可选XLSX导入选项, extra 附加阅读器选项
-// 返回: []ooxgo.ReadOption 阅读器选项切片
-func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, strict bool, xlsxImport *ofdgo.OOXImportOptions, extra ...ooxgo.ReadOption) []ooxgo.ReadOption {
-	openOpts := make([]ooxgo.ReadOption, 0, len(extra)+7)
+// 返回: []ooxgo.ReaderOption 阅读器选项切片
+func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, strict bool, xlsxImport *ofdgo.OOXImportOptions, extra ...ooxgo.ReaderOption) []ooxgo.ReaderOption {
+	openOpts := make([]ooxgo.ReaderOption, 0, len(extra)+7)
 	openOpts = append(openOpts, extra...)
 	if strict {
 		openOpts = append(openOpts, ooxgo.WithStrictValidation(true))
@@ -5389,7 +5389,7 @@ func pptxSourceHasSlidesEffects(ctx context.Context, input *ofdgo.Input, passwor
 		if ctx.Err() != nil {
 			return false
 		}
-		if tl, tlErr := ooxReader.SlideTimelineContext(ctx, slIdx); tlErr == nil && tl != nil {
+		if tl, tlErr := ooxReader.SlideTimeline(ctx, slIdx); tlErr == nil && tl != nil {
 			if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
 				return true
 			}

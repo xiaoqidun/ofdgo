@@ -1477,7 +1477,7 @@ func DetectFormatContext(ctx context.Context, input *Input, options ...ReaderOpt
 			if len(cred.Password) == 0 && cred.Decrypter == nil {
 				continue
 			}
-			var ooxOpts []ooxgo.ReadOption
+			var ooxOpts []ooxgo.ReaderOption
 			if limits, ok := ooxContainerLimitsFromRuntime(settings.runtime); ok {
 				ooxOpts = append(ooxOpts, ooxgo.WithContainerLimits(limits))
 			}
@@ -2694,7 +2694,7 @@ func ooxPasswordUnlocked(ctx context.Context, input *Input, size int64, encInfo 
 	if encInfo == nil || !encInfo.PasswordProtected || len(password) == 0 {
 		return false, nil
 	}
-	ooxOpts := make([]ooxgo.ReadOption, 0, 2)
+	ooxOpts := make([]ooxgo.ReaderOption, 0, 2)
 	if limits, ok := ooxContainerLimitsFromRuntime(rt); ok {
 		ooxOpts = append(ooxOpts, ooxgo.WithContainerLimits(limits))
 	}
