@@ -111,11 +111,30 @@ func subsetCFFCharstrings(data []byte, keep map[uint16]bool) ([]byte, error) {
 	return rebuildNamedCFF(data, font, chars, nil, false)
 }
 
-// normalizeCFFCharstring 将空Type2字形程序规范化为合法的endchar指令
+// isScrubbedCFFCharstring 判断字形程序是否为原位抹除留下的全零或全0x01占位填充
+// 入参: program 原始字形程序
+// 返回: bool 是否为原位抹除占位填充
+func isScrubbedCFFCharstring(program []byte) bool {
+	if len(program) == 0 {
+		return false
+	}
+	fill := program[0]
+	if fill != 0x00 && fill != 0x01 {
+		return false
+	}
+	for _, b := range program[1:] {
+		if b != fill {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeCFFCharstring 将空或原位抹除占位的Type2字形程序规范化为合法的endchar指令
 // 入参: program 原始字形程序
 // 返回: []byte 规范化后的字形程序
 func normalizeCFFCharstring(program []byte) []byte {
-	if len(program) == 0 {
+	if len(program) == 0 || isScrubbedCFFCharstring(program) {
 		return []byte{14}
 	}
 	return program

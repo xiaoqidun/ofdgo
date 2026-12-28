@@ -1017,9 +1017,7 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 		if !isIdentityCFFMatrix(matrices[fdSelect[gid]]) {
 			state.matrix = &matrices[fdSelect[gid]]
 		}
-		if len(cs) == 0 {
-			cs = []byte{14}
-		}
+		cs = normalizeCFFCharstring(cs)
 		if _, err := state.run(cs, 0); err != nil {
 			return nil, fmt.Errorf("CFF glyph %d: %w", gid, err)
 		}
@@ -1936,9 +1934,7 @@ func parseCFFWidths(data []byte, numGlyphs int) ([]uint16, error) {
 	var stack [48]float64
 	var steps int
 	for gid, program := range font.chars {
-		if len(program) == 0 {
-			program = []byte{14}
-		}
+		program = normalizeCFFCharstring(program)
 		steps = 0
 		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
 		if _, err := state.run(program, 0); err != nil && !state.widthSet {

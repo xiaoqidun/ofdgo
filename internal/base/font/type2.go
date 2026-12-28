@@ -260,6 +260,14 @@ func normalizeType2ProgramsMatrixWithWidths(data []byte, matrix *[6]float64) ([]
 				continue
 			}
 			program = []byte{14}
+		} else if isScrubbedCFFCharstring(program) {
+			program = []byte{14}
+			if matrix == nil {
+				widths[gid] = font.def
+				result[gid] = program
+				changed = true
+				continue
+			}
 		}
 		if matrix == nil {
 			steps = 0
