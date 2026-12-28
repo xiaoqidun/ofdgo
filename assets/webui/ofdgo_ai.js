@@ -183,9 +183,9 @@ const AI_PROMPTS = {
 			"单位与色彩：坐标尺寸用mm，字号行距用pt；页码与表格行列均从1开始；颜色支持#RRGGBB与#RRGGBBAA。",
 			"字体与字符：优先选用[当前状态]列出的可用字体，无匹配时省略font由引擎默认处理，勿臆造字体名；文档内容禁止输出Emoji与生僻装饰符号以免缺字。",
 			"事实与安全：严格以工具真实返回为准，绝不编造；信息脱敏必须用redact_by_pattern，严禁用图形遮挡假脱敏。",
-			"新建与修改：仅未开文档或明确要求另建时调create_document，同轮勿重复新建；改删前先定位，外部散行用edit_paragraph，批量改字用replace_text，表格/发票/批注水印/眉脚/大纲均走对应专用工具，避免删除重建。",
+			"新建与修改：仅未开文档或明确要求另建时调create_document，同轮勿重复新建；改删前先定位，外部散行用edit_paragraph，批量改字用replace_text，表格/发票/批注水印/眉脚/目录均走对应专用工具，避免删除重建。",
 			"排版与续排：成篇文档首选append_flow_content自动分页，长文按章节分批续排（传入上批endPage与cursorY）直至完整交付；封面与自由版式组合图形、条码、SVG、图片、文字及layout_objects，保持层级清晰、留白克制、无重叠截断。",
-			"执行与核验：互不依赖的只读查询可并行调用，写操作顺序执行" + (visionEnabled ? "；复杂排版落位后集中调用一次inspect_page_image巡检并按需微调。" : "。"),
+			"执行与核验：互不依赖的只读查询可并行调用，未编辑Office文档查原生公式、修订、批注回复或备注优先调inspect_office_source；写操作顺序执行" + (visionEnabled ? "；复杂排版落位后集中调用一次inspect_page_image巡检并按需微调。" : "。"),
 			"用简洁中文回复最终结果，不使用表情符号。",
 		];
 		const lines = [
@@ -3019,7 +3019,7 @@ const AI_TOOLS = [
 				const after = ctx.getState();
 				await ctx.navigatePage(Math.max(0, (after.doc?.pageCount || 1) - 1));
 				return {
-					detail: invoice.number ? `号码${invoice.number}` : "已创建",
+					detail: "已创建",
 					result: { ok: true, pageCount: after.doc?.pageCount || 1, invoiceResult: after.doc?.invoiceResult || null },
 				};
 			}
@@ -4014,7 +4014,7 @@ const AI_TOOLS = [
 	},
 	{
 		name: "manage_table",
-		label: a => ({ read: "读取表格", update_cells: "更新表格", style_cells: "美化表格", preset: "美化表格" }[a?.action] || "调整表格"),
+		label: a => ({ read: "读取表格", update_cells: "修改表格", style_cells: "美化表格", preset: "美化表格" }[a?.action] || "编辑表格"),
 		description: "原地读取或修改已有表格（含正文表格与template:<id>/<idx>模板表格；新建表格请用append_flow_content的table块）：支持read读全表、update_cells批量改格、style_cells改底纹/边框/文字样式、insert_row/delete_rows/insert_col/delete_cols、merge/split合并拆分、resize_col/resize_row/distribute_cols/distribute_rows与preset风格。行列均从1开始且第1行包含表头。",
 		parameters: {
 			type: "object",
@@ -4362,7 +4362,7 @@ const AI_TOOLS = [
 		label: a => {
 			if (a?.action === "list") return "读取批注";
 			if (a?.action === "update") return "修改批注";
-			if (a?.action === "delete") return ({ watermark: "清除水印", stamp: "删除印章", highlight: "清除高亮", link: "删除链接" }[a?.kind] || "删除批注");
+			if (a?.action === "delete") return ({ watermark: "删除水印", stamp: "删除印章", highlight: "删除高亮", link: "删除链接" }[a?.kind] || "删除批注");
 			return a?.kind === "highlight" ? "添加高亮" : "添加批注";
 		},
 		description: "查询、添加、修改或删除批注、高亮与水印：list按页/类型列出全文档批注；add在指定页添加高亮或批注；update按页与ID原地修改批注说明/作者；delete按ID精确删除或按kind（如watermark/note/highlight/all）及页码范围单步原子清除。",
@@ -4617,7 +4617,7 @@ const AI_TOOLS = [
 	},
 	{
 		name: "manage_pages",
-		label: a => ({ add: "新增页面", copy: "复制页面", delete: "删除页面", rotate: "旋转页面", resize: "调整尺寸", move: "移动页面" }[a?.action] || "管理页面"),
+		label: a => ({ add: "新增页面", copy: "复制页面", delete: "删除页面", rotate: "旋转页面", resize: "调整尺寸", move: "移动页面" }[a?.action] || "编辑页面"),
 		description: "增删改页面：add(新增空白页)、copy(复制)、delete(删页)、rotate(旋转90/180/270)、resize(改宽高mm)、move(移动到目标页)。",
 		parameters: {
 			type: "object",
@@ -9012,7 +9012,7 @@ class AssistantController {
 						}
 						const label = formatToolLabel(tc.name, tc.args);
 						if (tc.parseError) {
-							this.appendStepNote(stepsWrap, "failed", `${label} · 参数截断，自动续写`, ts);
+							this.appendStepNote(stepsWrap, "failed", `${label} · 参数截断`, ts);
 							rawToolOutputs.push({ tc, outputObj: { error: AI_PROMPTS.truncatedToolArgsError }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
@@ -9092,7 +9092,7 @@ class AssistantController {
 				let haltNote = "";
 				if (abortController.signal.aborted) haltNote = "任务中止 · 已停止";
 				else if (tabClosed) haltNote = "任务中止 · 标签关闭";
-				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续错误熔断";
+				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续失败";
 				if (haltNote) {
 					this.appendStepNote(stepsWrap, "skipped", haltNote, ts);
 					if (protocol === "anthropic") {
@@ -9119,7 +9119,7 @@ class AssistantController {
 			if (err?.name === "AbortError") {
 				this.appendStepNote(stepsWrap, "skipped", "任务中止 · 已停止", ts);
 			} else if (isContextOverflowError(err)) {
-				this.appendStepNote(stepsWrap, "failed", "请求失败 · 上下文超限，请清空", ts);
+				this.appendStepNote(stepsWrap, "failed", "请求失败 · 上下文超限", ts);
 			} else {
 				this.appendStepNote(stepsWrap, "failed", `请求失败 · ${parseAPIError(err?.message || err, err?.status)}`, ts);
 			}
