@@ -4430,12 +4430,12 @@ func reencryptOOXWithCert(ctx context.Context, formatValue string, plain, certDE
 
 // buildWebUIOOXOpenOptions 组装WebUI层打开ooxgo.Reader的共用选项切片
 // 入参: password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式, xlsxImport 可选XLSX导入选项, extra 附加阅读器选项
-// 返回: []ooxgo.ReaderOption 阅读器选项切片
-func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, strict bool, xlsxImport *ofdgo.OOXImportOptions, extra ...ooxgo.ReaderOption) []ooxgo.ReaderOption {
-	openOpts := make([]ooxgo.ReaderOption, 0, len(extra)+7)
+// 返回: []ooxgo.ReadOption 阅读器选项切片
+func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, strict bool, xlsxImport *ofdgo.OOXImportOptions, extra ...ooxgo.ReadOption) []ooxgo.ReadOption {
+	openOpts := make([]ooxgo.ReadOption, 0, len(extra)+7)
 	openOpts = append(openOpts, extra...)
 	if strict {
-		openOpts = append(openOpts, ooxgo.WithStrict(true))
+		openOpts = append(openOpts, ooxgo.WithStrictValidation(true))
 	}
 	if len(password) > 0 {
 		openOpts = append(openOpts, ooxgo.WithPassword(password))
@@ -5049,7 +5049,7 @@ func buildOOXBaseInspectInfo(ctx context.Context, ooxReader *ooxgo.Reader, cache
 		"isMacroEnabled": ooxReader.HasMacros(),
 		"hasMacros":      ooxReader.HasMacros(),
 		"isStrictOOXML":  ooxReader.IsStrictOOXML(),
-		"encrypted":      ooxReader.Encrypted(),
+		"encrypted":      ooxReader.IsEncrypted(),
 	}
 	if labels, labelErr := ooxReader.SensitivityLabels(); labelErr == nil && len(labels) > 0 {
 		info["sensitivityLabels"] = labels
@@ -5389,7 +5389,7 @@ func pptxSourceHasSlidesEffects(ctx context.Context, input *ofdgo.Input, passwor
 		if ctx.Err() != nil {
 			return false
 		}
-		if tl, tlErr := ooxReader.SlideTimeline(ctx, slIdx); tlErr == nil && tl != nil {
+		if tl, tlErr := ooxReader.SlideTimelineContext(ctx, slIdx); tlErr == nil && tl != nil {
 			if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
 				return true
 			}
@@ -16681,7 +16681,7 @@ func (e *businessEngine) verifyOOXImportedSignatures(ctx context.Context, source
 	if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && !ov.HasSignatures {
 		return nil, nil
 	}
-	sigs, err := ooxReader.VerifyDigitalSignaturesWithOptions(ctx, ooxVerifyOpts)
+	sigs, err := ooxReader.VerifyDigitalSignaturesWithOptionsContext(ctx, ooxVerifyOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -16799,7 +16799,7 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 		if needCells && wb != nil {
 			var target *ooxgo.Sheet
 			if sheetName != "" {
-				target = wb.SheetByName(sheetName)
+				target = wb.FindSheet(sheetName)
 				if target == nil {
 					return nil, fmt.Errorf("sheet %q not found", sheetName)
 				}
@@ -17038,8 +17038,8 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 			if pres.SlideSizeType != "" {
 				pptxData["slideSizeType"] = pres.SlideSizeType
 			}
-			if pres.ShowSpecialPlsOnTitleSlide != nil {
-				pptxData["showSpecialPlsOnTitleSlide"] = *pres.ShowSpecialPlsOnTitleSlide
+			if pres.ShowSpecialPlaceholdersOnTitleSlide != nil {
+				pptxData["showSpecialPlsOnTitleSlide"] = *pres.ShowSpecialPlaceholdersOnTitleSlide
 			}
 			if pres.RTL {
 				pptxData["rtl"] = true

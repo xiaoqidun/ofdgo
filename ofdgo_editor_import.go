@@ -512,7 +512,7 @@ func openImportSource(ctx context.Context, input *Input, options ExternalImportO
 		sourceEncrypted := false
 		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
 			sourceEncrypted = true
-		} else if ooxSession, ok := pending.session.(*ooxImportSession); ok && ooxSession.ooxReader != nil && ooxSession.ooxReader.Encrypted() {
+		} else if ooxSession, ok := pending.session.(*ooxImportSession); ok && ooxSession.ooxReader != nil && ooxSession.ooxReader.IsEncrypted() {
 			sourceEncrypted = true
 		} else if encryptedOOX {
 			sourceEncrypted = true

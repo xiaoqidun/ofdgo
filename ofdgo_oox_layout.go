@@ -607,8 +607,8 @@ func ooxApplyWordRunFonts(run *ooxgo.WordRun, family, explicitAscii, explicitEA 
 		eaF = explicitEA
 	}
 	run.FontFamily = asciiF
-	run.FontAscii = asciiF
-	run.FontHAnsi = asciiF
+	run.FontASCII = asciiF
+	run.FontHANSI = asciiF
 	run.FontEastAsia = eaF
 }
 
@@ -1741,7 +1741,7 @@ func ooxBuildPPTXSharedLayout(pres *ooxgo.Presentation) {
 			}
 			_, _ = h.Write([]byte{1, byte(p.Kind), byte(p.Spread)})
 			writeColor(p.Color)
-			writeColor(p.BgColor)
+			writeColor(p.BackgroundColor)
 			writeF(p.Start.X)
 			writeF(p.Start.Y)
 			writeF(p.End.X)
@@ -1770,11 +1770,11 @@ func ooxBuildPPTXSharedLayout(pres *ooxgo.Presentation) {
 			}
 		}
 		writeStr(el.Kind)
-		writeStr(el.PresetGeom)
+		writeStr(el.PresetGeometry)
 		writeStr(el.LinkURI)
 		writeStr(el.ImageFormat)
-		writeStr(el.TextVAlign)
-		writeStr(el.TextVert)
+		writeStr(el.TextVerticalAlign)
+		writeStr(el.TextDirection)
 		writeF(el.Bounds.Min.X)
 		writeF(el.Bounds.Min.Y)
 		writeF(el.Bounds.Max.X)
@@ -1787,7 +1787,7 @@ func ooxBuildPPTXSharedLayout(pres *ooxgo.Presentation) {
 		writeF(el.Crop.Min.Y * 1000)
 		writeF(el.Crop.Max.X * 1000)
 		writeF(el.Crop.Max.Y * 1000)
-		writeF(el.TextRot)
+		writeF(el.TextRotation)
 		for _, pad := range el.TextPadding {
 			writeF(pad)
 		}
@@ -2071,8 +2071,8 @@ func ooxNewBorderlessLayoutTable(colWidths []float64, cells []ooxgo.WordTableCel
 		cells[i].Width = colWidths[i]
 		cells[i].ColSpan = 1
 		cells[i].RowSpan = 1
-		if cells[i].VAlign == "" {
-			cells[i].VAlign = "top"
+		if cells[i].VerticalAlign == "" {
+			cells[i].VerticalAlign = "top"
 		}
 		cells[i].ExplicitBorders = [4]bool{true, true, true, true}
 		cells[i].BorderStyles = [4]string{"none", "none", "none", "none"}
@@ -2126,13 +2126,13 @@ func ooxNewCardContainerTable(card ooxLayoutCard, availW, colLeftEdge float64, b
 		}
 	}
 	cell := ooxgo.WordTableCell{
-		Width:      w,
-		ColSpan:    1,
-		RowSpan:    1,
-		VAlign:     "top",
-		Padding:    [4]float64{5.0, 7.0, 5.0, 7.0},
-		HasPadding: [4]bool{true, true, true, true},
-		Blocks:     blocks,
+		Width:         w,
+		ColSpan:       1,
+		RowSpan:       1,
+		VerticalAlign: "top",
+		Padding:       [4]float64{5.0, 7.0, 5.0, 7.0},
+		HasPadding:    [4]bool{true, true, true, true},
+		Blocks:        blocks,
 	}
 	if len(cell.Blocks) == 0 {
 		falseVal := false
@@ -4372,24 +4372,24 @@ func ooxBuildFloatingWrapImage(im ooxExtractedImage, colW, colLeftEdge, colRight
 	lGap := im.bounds.Min.X - colLeftEdge
 	rGap := colRightEdge - im.bounds.Max.X
 	anchor := &ooxgo.WordAnchor{
-		RelFromH:     "column",
-		RelFromV:     "paragraph",
-		PosY:         0,
-		HasPosY:      true,
-		DistTop:      3.0,
-		DistBottom:   3.0,
-		DistLeft:     6.0,
-		DistRight:    6.0,
-		WrapText:     "bothSides",
-		AllowOverlap: false,
+		RelativeFromHorizontal: "column",
+		RelativeFromVertical:   "paragraph",
+		PositionY:              0,
+		HasPositionY:           true,
+		DistanceTop:            3.0,
+		DistanceBottom:         3.0,
+		DistanceLeft:           6.0,
+		DistanceRight:          6.0,
+		WrapText:               "bothSides",
+		AllowOverlap:           false,
 	}
 	if rGap < lGap && rGap <= max(colW*0.18, 36.0) {
-		anchor.AlignH = "right"
+		anchor.HorizontalAlign = "right"
 	} else if lGap <= max(colW*0.18, 36.0) {
-		anchor.AlignH = "left"
+		anchor.HorizontalAlign = "left"
 	} else {
-		anchor.PosX = max(lGap, 0.0)
-		anchor.HasPosX = true
+		anchor.PositionX = max(lGap, 0.0)
+		anchor.HasPositionX = true
 	}
 	wImg := ooxgo.WordImage{
 		Data:         im.data,
@@ -4655,11 +4655,11 @@ func ooxCellStyleKey(st *ooxgo.CellStyle) string {
 		sb.WriteByte('W')
 	}
 	sb.WriteByte('|')
-	sb.WriteString(st.HAlign)
+	sb.WriteString(st.Align)
 	sb.WriteByte('|')
-	sb.WriteString(st.VAlign)
+	sb.WriteString(st.VerticalAlign)
 	sb.WriteByte('|')
-	sb.WriteString(st.NumFmt)
+	sb.WriteString(st.NumberFormat)
 	if st.FontColor != nil {
 		sb.WriteString(fmt.Sprintf("|fc:%0.3f,%0.3f,%0.3f,%0.3f", st.FontColor.R, st.FontColor.G, st.FontColor.B, st.FontColor.A))
 	}
@@ -6616,8 +6616,8 @@ func ooxInferDocStyleProfile(pages []*ooxExtractedPage, bodySize float64, outlin
 	}
 	bodyRun := &ooxgo.WordRun{
 		FontFamily:   bodyEA,
-		FontAscii:    bodyAscii,
-		FontHAnsi:    bodyAscii,
+		FontASCII:    bodyAscii,
+		FontHANSI:    bodyAscii,
 		FontEastAsia: bodyEA,
 		FontCS:       bodyAscii,
 		FontSize:     math.Round(bodySize*2.0) / 2.0,
@@ -6636,16 +6636,16 @@ func ooxInferDocStyleProfile(pages []*ooxExtractedPage, bodySize float64, outlin
 	}
 	styles := make([]ooxgo.WordStyleDef, 0, 7)
 	styles = append(styles, ooxgo.WordStyleDef{
-		ID:            "Normal",
-		Type:          "paragraph",
-		Name:          "Normal",
-		IsDefault:     true,
-		QFormat:       true,
-		HasQFormat:    true,
-		UIPriority:    0,
-		HasUIPriority: true,
-		Run:           bodyRun,
-		Paragraph:     bodyPara,
+		ID:             "Normal",
+		Type:           "paragraph",
+		Name:           "Normal",
+		IsDefault:      true,
+		QuickFormat:    true,
+		HasQuickFormat: true,
+		UIPriority:     0,
+		HasUIPriority:  true,
+		Run:            bodyRun,
+		Paragraph:      bodyPara,
 	})
 	defaultScales := [7]float64{1.0, 1.60, 1.35, 1.18, 1.08, 1.04, 1.00}
 	for lvl := 1; lvl <= 6; lvl++ {
@@ -6668,19 +6668,19 @@ func ooxInferDocStyleProfile(pages []*ooxExtractedPage, bodySize float64, outlin
 		sb := max(math.Round(hSize*0.65), 6.0)
 		sa := max(math.Round(hSize*0.25), 2.0)
 		styles = append(styles, ooxgo.WordStyleDef{
-			ID:            "Heading" + strconv.Itoa(lvl),
-			Type:          "paragraph",
-			Name:          fmt.Sprintf("heading %d", lvl),
-			BasedOn:       "Normal",
-			Next:          "Normal",
-			QFormat:       true,
-			HasQFormat:    true,
-			UIPriority:    9,
-			HasUIPriority: true,
+			ID:             "Heading" + strconv.Itoa(lvl),
+			Type:           "paragraph",
+			Name:           fmt.Sprintf("heading %d", lvl),
+			BasedOn:        "Normal",
+			Next:           "Normal",
+			QuickFormat:    true,
+			HasQuickFormat: true,
+			UIPriority:     9,
+			HasUIPriority:  true,
 			Run: &ooxgo.WordRun{
 				FontFamily:   hEA,
-				FontAscii:    hAscii,
-				FontHAnsi:    hAscii,
+				FontASCII:    hAscii,
+				FontHANSI:    hAscii,
 				FontEastAsia: hEA,
 				FontCS:       hAscii,
 				FontSize:     hSize,
@@ -7901,7 +7901,7 @@ func (xs *ooxXLSXStreamSession) PushPage(ctx context.Context, pageNum int, ep *o
 		}
 	}
 	if len(sh.Rows) == 0 && (len(ep.paths) > 0 || len(ep.images) > 0) && len(pageCharts) == 0 {
-		st := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VAlign: "center"}
+		st := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VerticalAlign: "center"}
 		sh.SetCellValue(0, 0, fmt.Sprintf("第%d页矢量内容（无文本图层）", pageNum))
 		sh.SetCellStyle(0, 0, st)
 		sh.SetRowHeight(0, 20)

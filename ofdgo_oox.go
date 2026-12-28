@@ -1002,11 +1002,11 @@ func ooxResolveFontCache(rt *Runtime, r *Renderer) (*ooxgo.FontCache, ooxgo.Font
 
 // ooxBuildOpenOptions 组装打开ooxgo.Reader的统一选项切片（含凭据、容器限额、严格模式、幻灯片/备注/表格选项与字体缓存）
 // 入参: rt 运行时策略（可为nil）, input 输入源（用于回退源文件名）, password 解密口令, decrypter 证书私钥解密器, strict 是否严格模式, skipHidden 是否跳过隐藏幻灯片, includeNotes 是否包含备注页, ooxImport Office导入选项, fontCache 共享字体缓存, fontOpts 自定义字体配置, hasCustomFonts 是否启用自定义字体查找, warnings 诊断收集器
-// 返回: []ooxgo.ReaderOption 阅读器选项切片
-func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReaderOption {
-	openOpts := make([]ooxgo.ReaderOption, 0, 18)
+// 返回: []ooxgo.ReadOption 阅读器选项切片
+func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter crypto.Decrypter, strict, skipHidden, includeNotes bool, ooxImport OOXImportOptions, fontCache *ooxgo.FontCache, fontOpts ooxgo.FontOptions, hasCustomFonts bool, warnings *ooxWarningCollector) []ooxgo.ReadOption {
+	openOpts := make([]ooxgo.ReadOption, 0, 18)
 	if warnings != nil {
-		openOpts = append(openOpts, ooxgo.WithWarning(warnings.add))
+		openOpts = append(openOpts, ooxgo.WithReadWarning(warnings.add))
 	}
 	if limits, ok := ooxContainerLimitsFromRuntime(rt); ok {
 		openOpts = append(openOpts, ooxgo.WithContainerLimits(limits))
@@ -1019,7 +1019,7 @@ func ooxBuildOpenOptions(rt *Runtime, input *Input, password []byte, decrypter c
 		openOpts = append(openOpts, ooxgo.WithDecryptionKey(decrypter))
 	}
 	if strict {
-		openOpts = append(openOpts, ooxgo.WithStrict(true))
+		openOpts = append(openOpts, ooxgo.WithStrictValidation(true))
 	}
 	if skipHidden {
 		openOpts = append(openOpts, ooxgo.WithSkipHiddenSlides(true))
@@ -1119,7 +1119,7 @@ func ooxCollectSignatures(ctx context.Context, rd *ooxgo.Reader, verifyOpts *x50
 				return err
 			}
 		}
-		sigs, err = rd.VerifyDigitalSignaturesWithOptions(ctx, ooxgo.DigitalSignatureVerifyOptions{
+		sigs, err = rd.VerifyDigitalSignaturesWithOptionsContext(ctx, ooxgo.DigitalSignatureVerifyOptions{
 			X509:             verifyOpts,
 			VerifyRevocation: ooxRev,
 		})
@@ -2176,7 +2176,7 @@ func ooxTileOriginPt(bounds gfxgo.Rect, tw, th, tx, ty float64, align string) (f
 func ooxResolveNoRotatePaint(paint ooxgo.ScenePaint, matPt gfxgo.Matrix, worldBoundsPt gfxgo.Rect) (ooxgo.ScenePaint, gfxgo.Matrix, bool) {
 	scaleMM := gfxgo.Scale(ooxMMPerPt, ooxMMPerPt)
 	matMM := scaleMM.Mul(matPt)
-	if paint.RotWithShape == nil || *paint.RotWithShape {
+	if paint.RotateWithShape == nil || *paint.RotateWithShape {
 		return paint, matMM, false
 	}
 	if paint.Kind == ooxgo.ScenePaintNone || paint.Kind == ooxgo.ScenePaintSolid || matPt.IsZero() || matPt.IsIdentity() {
@@ -2190,7 +2190,7 @@ func ooxResolveNoRotatePaint(paint ooxgo.ScenePaint, matPt gfxgo.Matrix, worldBo
 		return paint, matMM, false
 	}
 	wp := paint
-	wp.RotWithShape = nil
+	wp.RotateWithShape = nil
 	switch paint.Kind {
 	case ooxgo.ScenePaintLinear:
 		dir := paint.End.Sub(paint.Start)
@@ -2294,7 +2294,7 @@ func ooxBuildTileImagePattern(resID string, wPx, hPx int, boundsPt gfxgo.Rect, m
 // 入参: paint 场景画刷, matMM 局部pt到页面mm的仿射矩阵, box 宿主对象毫米外接框, origWorldPt 未扩描边的原始页面pt包围盒, opacity 附加不透明度
 // 返回: *FillColor OFD填充节点
 func ooxPaintToFillColor(paint ooxgo.ScenePaint, matMM gfxgo.Matrix, box Box, origWorldPt gfxgo.Rect, opacity float64) *FillColor {
-	if paint.RotWithShape != nil && !*paint.RotWithShape {
+	if paint.RotateWithShape != nil && !*paint.RotateWithShape {
 		matPt := gfxgo.Scale(ooxPtPerMM, ooxPtPerMM).Mul(matMM)
 		wbPt := origWorldPt
 		if wbPt.Empty() && box.W > 0 && box.H > 0 {
@@ -2392,7 +2392,7 @@ func ooxPaintToFillColor(paint ooxgo.ScenePaint, matMM gfxgo.Matrix, box Box, or
 		}
 		return ooxBuildRadialShd(center, center, 0, maxDist, paint.Spread, paint.Stops, matMM, box, opacity)
 	case ooxgo.ScenePaintPattern:
-		return ooxBuildPatternFill(paint.Pattern, paint.Color, paint.BgColor, opacity)
+		return ooxBuildPatternFill(paint.Pattern, paint.Color, paint.BackgroundColor, opacity)
 	default:
 		return nil
 	}
@@ -2520,7 +2520,7 @@ func ooxHasImageColorEffects(eff *ooxgo.SceneImageEffects) bool {
 	if eff == nil {
 		return false
 	}
-	return len(eff.Ops) > 0 || eff.Grayscale || eff.HasBiLevel || eff.HasDuotone || eff.HasAlphaMod || eff.AlphaModFix > 0 || math.Abs(eff.Luminance) > 1e-4 || math.Abs(eff.Contrast) > 1e-4 || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInv || eff.HasAlphaRepl || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightContrast || eff.HasSaturation || eff.HasColorTemp || eff.HasSharpenSoften || eff.HasBgRemoval || eff.ArtisticEffect != ""
+	return len(eff.Ops) > 0 || eff.Grayscale || eff.HasBiLevel || eff.HasDuotone || eff.HasAlphaModulate || eff.AlphaModulateFixed > 0 || math.Abs(eff.Luminance) > 1e-4 || math.Abs(eff.LuminanceContrast) > 1e-4 || (eff.ColorFrom != nil && eff.ColorTo != nil) || eff.ColorReplace != nil || eff.ColorMatrix != nil || eff.HasTint || eff.HasHSL || eff.BlurRadius > 0 || eff.FillOverlayColor != nil || eff.HasAlphaBiLevel || eff.AlphaInvert || eff.HasAlphaReplace || eff.AlphaCeiling || eff.AlphaFloor || eff.HasBrightnessContrast || eff.HasSaturation || eff.HasColorTemperature || eff.HasSharpenSoften || eff.HasBackgroundRemoval || eff.ArtisticEffect != ""
 }
 
 // ooxApplyImageColorEffectsContext 复用ooxgo.ApplyImageEffects对解码位图执行支持上下文取消的完整OOXML色彩与艺术特效管道
@@ -3058,7 +3058,7 @@ func ooxBuildTableFromPreparedScene(st ooxgo.SceneTable, pageData ooxSceneTableP
 		if sc.Background != nil && sc.Background.A > 0 {
 			cell.Background = ooxFormatRGB(*sc.Background)
 		}
-		switch strings.ToLower(strings.TrimSpace(sc.VAlign)) {
+		switch strings.ToLower(strings.TrimSpace(sc.VerticalAlign)) {
 		case "top":
 			cell.VAlign = TableVAlignTop
 		case "bottom":
@@ -4520,7 +4520,7 @@ func ooxNativePDFScenePaint(paint ooxgo.ScenePaint, opacity float64) (gfxgo.Pain
 		}
 		return gfxgo.Paint{}, false, true
 	case ooxgo.ScenePaintPattern:
-		if float64(paint.Color.A)*float64(op) <= 1e-6 && float64(paint.BgColor.A)*float64(op) <= 1e-6 {
+		if float64(paint.Color.A)*float64(op) <= 1e-6 && float64(paint.BackgroundColor.A)*float64(op) <= 1e-6 {
 			return gfxgo.Paint{}, false, true
 		}
 		return gfxgo.Paint{}, true, false
@@ -4567,7 +4567,7 @@ func ooxScenePaintToGFX(ctx context.Context, paint ooxgo.ScenePaint, opacity flo
 		}
 		img := image.NewNRGBA(image.Rect(0, 0, 8, 8))
 		fg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.Color.R))), G: uint8(clampUnitByte(float64(paint.Color.G))), B: uint8(clampUnitByte(float64(paint.Color.B))), A: uint8(clampUnitByte(float64(paint.Color.A) * float64(op)))}
-		bg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.BgColor.R))), G: uint8(clampUnitByte(float64(paint.BgColor.G))), B: uint8(clampUnitByte(float64(paint.BgColor.B))), A: uint8(clampUnitByte(float64(paint.BgColor.A) * float64(op)))}
+		bg := color.NRGBA{R: uint8(clampUnitByte(float64(paint.BackgroundColor.R))), G: uint8(clampUnitByte(float64(paint.BackgroundColor.G))), B: uint8(clampUnitByte(float64(paint.BackgroundColor.B))), A: uint8(clampUnitByte(float64(paint.BackgroundColor.A) * float64(op)))}
 		for y := 0; y < 8; y++ {
 			for x := 0; x < 8; x++ {
 				if (bits[y]>>(7-uint(x)))&1 != 0 {
@@ -5574,7 +5574,7 @@ func ooxUniformColumnDecimalFormats(sh *ooxgo.Sheet, r0, r1, maxCols int) {
 			}
 			nf := ""
 			if cell.Style != nil {
-				nf = cell.Style.NumFmt
+				nf = cell.Style.NumberFormat
 			}
 			curr, comma, dec, ok := parseDec(nf)
 			if !ok {
@@ -5621,8 +5621,8 @@ func ooxUniformColumnDecimalFormats(sh *ooxgo.Sheet, r0, r1, maxCols int) {
 			if cell.Style != nil {
 				st = *cell.Style
 			}
-			if st.NumFmt != targetFmt {
-				st.NumFmt = targetFmt
+			if st.NumberFormat != targetFmt {
+				st.NumberFormat = targetFmt
 				sh.SetCellStyle(r, c, &st)
 			}
 		}
@@ -5796,7 +5796,7 @@ func ooxApplySheetSummaryFormulas(sh *ooxgo.Sheet, startRow, endRow, nCols int) 
 			if !ok || cell.Style == nil {
 				continue
 			}
-			nf := cell.Style.NumFmt
+			nf := cell.Style.NumberFormat
 			if strings.Contains(nf, ";(") {
 				colHasAccounting[c] = true
 			}
@@ -5859,19 +5859,19 @@ func ooxApplySheetSummaryFormulas(sh *ooxgo.Sheet, startRow, endRow, nCols int) 
 			}
 			cell.Formula = formula
 			if cell.Style == nil {
-				cell.Style = &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VAlign: "center", HAlign: "right"}
+				cell.Style = &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VerticalAlign: "center", Align: "right"}
 			} else {
 				st := *cell.Style
 				cell.Style = &st
 			}
 			if colHasAccounting[c] {
 				prefix := colCurrency[c]
-				cell.Style.NumFmt = prefix + "#,##0.00;(" + prefix + "#,##0.00)"
-			} else if cell.Style.NumFmt == "" || cell.Style.NumFmt == "#,##0.00" || cell.Style.NumFmt == "0.00" {
+				cell.Style.NumberFormat = prefix + "#,##0.00;(" + prefix + "#,##0.00)"
+			} else if cell.Style.NumberFormat == "" || cell.Style.NumberFormat == "#,##0.00" || cell.Style.NumberFormat == "0.00" {
 				if colCurrency[c] != "" {
-					cell.Style.NumFmt = colCurrency[c] + "#,##0.00;(" + colCurrency[c] + "#,##0.00)"
+					cell.Style.NumberFormat = colCurrency[c] + "#,##0.00;(" + colCurrency[c] + "#,##0.00)"
 				} else if math.Abs(targetVal) >= 1000.0 || math.Abs(targetVal-math.Round(targetVal)) > 1e-6 || targetVal < 0 {
-					cell.Style.NumFmt = "#,##0.00;(#,##0.00)"
+					cell.Style.NumberFormat = "#,##0.00;(#,##0.00)"
 				}
 			}
 			sh.SetCell(r, c, cell)
@@ -10327,26 +10327,26 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 				Max: gfxgo.Pt(max(x0, x1), max(y0, y1)),
 			}
 			return ooxgo.SlideElement{
-				Kind:        "shape",
-				Name:        name,
-				Bounds:      lb,
-				PresetGeom:  "line",
-				Stroke:      scaledStroke,
-				IsConnector: true,
-				FlipH:       x1 < x0,
-				FlipV:       y1 < y0,
+				Kind:           "shape",
+				Name:           name,
+				Bounds:         lb,
+				PresetGeometry: "line",
+				Stroke:         scaledStroke,
+				IsConnector:    true,
+				FlipH:          x1 < x0,
+				FlipV:          y1 < y0,
 			}, true
 		}
 		if sb.Width() < 0.25 && sb.Height() < 0.25 {
 			return ooxgo.SlideElement{}, false
 		}
 		el := ooxgo.SlideElement{
-			Kind:       "shape",
-			Name:       name,
-			Bounds:     sb,
-			PresetGeom: p.preset,
-			Fill:       p.fill,
-			Stroke:     scaledStroke,
+			Kind:           "shape",
+			Name:           name,
+			Bounds:         sb,
+			PresetGeometry: p.preset,
+			Fill:           p.fill,
+			Stroke:         scaledStroke,
 		}
 		if math.Abs(p.rotation) > 0.05 {
 			el.Rotation = p.rotation
@@ -10494,7 +10494,7 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 				}
 				minPitch := max(ln.fontSize*scale*0.95, 6.0)
 				if pitch >= minPitch && pitch <= max(ln.fontSize*scale*2.8, 60.0) {
-					sp.LineSpacingPts = pitch
+					sp.LineSpacingPt = pitch
 				}
 				if gap := (ln.bounds.Min.Y - prevLn.bounds.Max.Y) * scale; gap > prevLn.fontSize*scale*0.40 {
 					extra := min(gap-prevLn.fontSize*scale*0.25, 16.0)
@@ -10509,7 +10509,7 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 				}
 				minPitch := max(ln.fontSize*scale*0.95, 6.0)
 				if pitch >= minPitch && pitch <= max(ln.fontSize*scale*2.8, 60.0) {
-					sp.LineSpacingPts = pitch
+					sp.LineSpacingPt = pitch
 				}
 			}
 			paras = append(paras, sp)
@@ -10522,17 +10522,17 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 		}
 		wrapTrue := true
 		return ooxgo.SlideElement{
-			Kind:        "textbox",
-			Name:        name,
-			Bounds:      tb,
-			Rotation:    tg.rotation,
-			PresetGeom:  "rect",
-			Paragraphs:  paras,
-			TextPadding: [4]float64{0, 0, 0, 0},
-			TextVAlign:  "top",
-			TextVert:    textVert,
-			TextAutoFit: "norm",
-			TextWrap:    &wrapTrue,
+			Kind:              "textbox",
+			Name:              name,
+			Bounds:            tb,
+			Rotation:          tg.rotation,
+			PresetGeometry:    "rect",
+			Paragraphs:        paras,
+			TextPadding:       [4]float64{0, 0, 0, 0},
+			TextVerticalAlign: "top",
+			TextDirection:     textVert,
+			TextAutoFit:       "norm",
+			TextWrap:          &wrapTrue,
 		}
 	}
 	zItems := make([]ooxPPTXZItem, 0, len(ep.paths)+len(ep.images)+len(ep.tables)+len(tGroups)+len(diagGroups)+len(mathFormulas)+len(chartItems))
@@ -10601,7 +10601,7 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 				el.Crop = img.crop
 			}
 			if img.presetGeom != "" {
-				el.PresetGeom = img.presetGeom
+				el.PresetGeometry = img.presetGeom
 				el.AdjustValues = img.adjustValues
 			}
 			if img.linkURI != "" {
@@ -10684,11 +10684,11 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 					}
 					switch src.VAlign {
 					case TableVAlignTop:
-						dst.VAlign = "top"
+						dst.TextVerticalAlign = "top"
 					case TableVAlignBottom:
-						dst.VAlign = "bottom"
+						dst.TextVerticalAlign = "bottom"
 					default:
-						dst.VAlign = "middle"
+						dst.TextVerticalAlign = "middle"
 					}
 					align := src.Content.Layout.Align
 					if align == "" {
@@ -10841,13 +10841,13 @@ func ooxBuildPPTXSlideContext(ctx context.Context, slide *ooxgo.Slide, ep *ooxEx
 			ooxApplySlideRunFonts(&sr, fam, "", "")
 			wrapFalse := false
 			el := ooxgo.SlideElement{
-				Kind:        "textbox",
-				Name:        fmt.Sprintf("OCRText %d", oi+1),
-				Bounds:      ob,
-				PresetGeom:  "rect",
-				TextPadding: [4]float64{0, 0, 0, 0},
-				TextVAlign:  "top",
-				TextWrap:    &wrapFalse,
+				Kind:              "textbox",
+				Name:              fmt.Sprintf("OCRText %d", oi+1),
+				Bounds:            ob,
+				PresetGeometry:    "rect",
+				TextPadding:       [4]float64{0, 0, 0, 0},
+				TextVerticalAlign: "top",
+				TextWrap:          &wrapFalse,
 				Paragraphs: []ooxgo.SlideParagraph{{
 					Align:             "left",
 					EndParaFontSize:   sz,
@@ -10977,14 +10977,14 @@ func ooxWriteInvoiceSheet(wb *ooxgo.Workbook, invoices []Invoice) error {
 	borderClr := gfxgo.Color{R: 0.72, G: 0.76, B: 0.82, A: 1}
 	thin := &ooxgo.CellBorder{Style: "thin", Color: &borderClr}
 	allBorders := [4]*ooxgo.CellBorder{thin, thin, thin, thin}
-	titleStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 12, Bold: true, FontColor: &white, FillColor: &titleBg, HAlign: "center", VAlign: "center", Borders: allBorders}
-	headerStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &headerBg, HAlign: "center", VAlign: "center", Borders: allBorders}
-	labelStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &headerBg, HAlign: "left", VAlign: "center", Borders: allBorders}
-	cellStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VAlign: "center", WrapText: true, Borders: allBorders}
-	numStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, HAlign: "right", VAlign: "center", Borders: allBorders}
-	moneyStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, HAlign: "right", VAlign: "center", NumFmt: "¥#,##0.00", Borders: allBorders}
-	sumLabelStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &sumBg, HAlign: "center", VAlign: "center", Borders: allBorders}
-	sumMoneyStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &sumBg, HAlign: "right", VAlign: "center", NumFmt: "¥#,##0.00", Borders: allBorders}
+	titleStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 12, Bold: true, FontColor: &white, FillColor: &titleBg, Align: "center", VerticalAlign: "center", Borders: allBorders}
+	headerStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &headerBg, Align: "center", VerticalAlign: "center", Borders: allBorders}
+	labelStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &headerBg, Align: "left", VerticalAlign: "center", Borders: allBorders}
+	cellStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VerticalAlign: "center", WrapText: true, Borders: allBorders}
+	numStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Align: "right", VerticalAlign: "center", Borders: allBorders}
+	moneyStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Align: "right", VerticalAlign: "center", NumberFormat: "¥#,##0.00", Borders: allBorders}
+	sumLabelStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &sumBg, Align: "center", VerticalAlign: "center", Borders: allBorders}
+	sumMoneyStyle := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, Bold: true, FillColor: &sumBg, Align: "right", VerticalAlign: "center", NumberFormat: "¥#,##0.00", Borders: allBorders}
 	row := 0
 	setText := func(r, c int, val string, st *ooxgo.CellStyle) {
 		sh.SetCellValue(r, c, val)
@@ -10996,14 +10996,14 @@ func ooxWriteInvoiceSheet(wb *ooxgo.Workbook, invoices []Invoice) error {
 			if asMoney {
 				st := *moneyStyle
 				if numFmt != "" && (strings.HasPrefix(numFmt, "¥") || strings.HasPrefix(numFmt, "$") || strings.HasPrefix(numFmt, "€") || strings.HasPrefix(numFmt, "£")) {
-					st.NumFmt = numFmt
+					st.NumberFormat = numFmt
 				}
 				sh.SetCellStyle(r, c, &st)
 				return &st
 			}
 			st := *numStyle
 			if numFmt != "" {
-				st.NumFmt = numFmt
+				st.NumberFormat = numFmt
 			}
 			sh.SetCellStyle(r, c, &st)
 			return &st
@@ -11207,17 +11207,17 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 					ooxTableBorderToExcel(cell.Borders.Left, defBorder),
 				}
 				st := &ooxgo.CellStyle{
-					FontFamily: "Microsoft YaHei",
-					FontSize:   10,
-					VAlign:     "center",
-					WrapText:   true,
-					Borders:    borders,
+					FontFamily:    "Microsoft YaHei",
+					FontSize:      10,
+					VerticalAlign: "center",
+					WrapText:      true,
+					Borders:       borders,
 				}
 				switch cell.VAlign {
 				case TableVAlignTop:
-					st.VAlign = "top"
+					st.VerticalAlign = "top"
 				case TableVAlignBottom:
-					st.VAlign = "bottom"
+					st.VerticalAlign = "bottom"
 				}
 				if bg, ok := ooxParseRGBString(cell.Background); ok {
 					st.FillColor = &bg
@@ -11298,7 +11298,7 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 					}
 				}
 				if cell.Content.Layout.Align != "" {
-					st.HAlign = cell.Content.Layout.Align
+					st.Align = cell.Content.Layout.Align
 				}
 				text := ooxTableCellPlainText(cell)
 				if !multiStyle && text == "" && st.FillColor == nil && rs == 1 && cs == 1 && borders[0] == nil && borders[1] == nil && borders[2] == nil && borders[3] == nil {
@@ -11312,15 +11312,15 @@ func ooxWriteTableToSheet(sh *ooxgo.Sheet, et ooxExportTable, startRow int, skip
 					sh.SetCellRichText(outR, cIdx, richRuns)
 				} else if tm, dateFmt, ok := ooxParseDateString(text); ok {
 					sh.SetCellValue(outR, cIdx, tm)
-					st.NumFmt = dateFmt
+					st.NumberFormat = dateFmt
 				} else if !skipNum {
 					if fv, numFmt, ok := ooxParseNumericString(text); ok {
 						sh.SetCellValue(outR, cIdx, fv)
 						if numFmt != "" {
-							st.NumFmt = numFmt
+							st.NumberFormat = numFmt
 						}
-						if st.HAlign == "" {
-							st.HAlign = "right"
+						if st.Align == "" {
+							st.Align = "right"
 						}
 					} else {
 						sh.SetCellValue(outR, cIdx, text)
@@ -11570,16 +11570,16 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 			}
 			clr := first.color
 			st := &ooxgo.CellStyle{
-				FontFamily: fam,
-				FontSize:   max(first.fontSize, 8.0),
-				Bold:       first.bold,
-				Italic:     first.italic,
-				Underline:  first.underline,
-				Strikeout:  first.strikeout,
-				FontColor:  &clr,
-				HAlign:     "center",
-				VAlign:     "center",
-				WrapText:   true,
+				FontFamily:    fam,
+				FontSize:      max(first.fontSize, 8.0),
+				Bold:          first.bold,
+				Italic:        first.italic,
+				Underline:     first.underline,
+				Strikeout:     first.strikeout,
+				FontColor:     &clr,
+				Align:         "center",
+				VerticalAlign: "center",
+				WrapText:      true,
 			}
 			sh.SetCellValue(row, 0, sp.text)
 			sh.SetCellStyle(row, 0, st)
@@ -11628,15 +11628,15 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 			clr := first.color
 			firstSize := max(first.fontSize, 8.0)
 			st := &ooxgo.CellStyle{
-				FontFamily: fam,
-				FontSize:   firstSize,
-				Bold:       first.bold,
-				Italic:     first.italic,
-				Underline:  first.underline,
-				Strikeout:  first.strikeout,
-				FontColor:  &clr,
-				VAlign:     "center",
-				WrapText:   true,
+				FontFamily:    fam,
+				FontSize:      firstSize,
+				Bold:          first.bold,
+				Italic:        first.italic,
+				Underline:     first.underline,
+				Strikeout:     first.strikeout,
+				FontColor:     &clr,
+				VerticalAlign: "center",
+				WrapText:      true,
 			}
 			var richRuns []ooxgo.CellRichRun
 			multiStyle := false
@@ -11692,14 +11692,14 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 				sh.SetCellRichText(row, bestCol, richRuns)
 			} else if tm, dateFmt, ok := ooxParseDateString(sp.text); ok {
 				sh.SetCellValue(row, bestCol, tm)
-				st.NumFmt = dateFmt
+				st.NumberFormat = dateFmt
 			} else if !skipClause {
 				if fv, numFmt, ok := ooxParseNumericString(sp.text); ok {
 					sh.SetCellValue(row, bestCol, fv)
 					if numFmt != "" {
-						st.NumFmt = numFmt
+						st.NumberFormat = numFmt
 					}
-					st.HAlign = "right"
+					st.Align = "right"
 					isNumericCell = true
 				} else {
 					sh.SetCellValue(row, bestCol, sp.text)
@@ -11707,22 +11707,22 @@ func ooxWriteLinesToSheet(sh *ooxgo.Sheet, lines []ooxVisualLine, startRow int, 
 			} else {
 				sh.SetCellValue(row, bestCol, sp.text)
 			}
-			if !isNumericCell && st.HAlign == "" {
+			if !isNumericCell && st.Align == "" {
 				spW := sp.maxX - sp.minX
 				if len(spans) == 1 && pageW > 0 {
 					if spW < pageW*0.75 && math.Abs(sp.centerX-pageW*0.5) <= max(pageW*0.06, 12.0) && sp.minX > pageW*0.10 {
-						st.HAlign = "center"
+						st.Align = "center"
 					} else if spW < pageW*0.55 && sp.minX > pageW*0.42 && pageW-sp.maxX <= max(pageW*0.14, 48.0) {
-						st.HAlign = "right"
+						st.Align = "right"
 					}
 				} else if bestCol < len(clusters) {
 					cl := clusters[bestCol]
 					clW := cl.maxX - cl.minX
 					if clW > 18.0 && spW < clW*0.80 {
 						if math.Abs(sp.centerX-0.5*(cl.minX+cl.maxX)) <= 4.0 && sp.minX-cl.minX >= 6.0 && cl.maxX-sp.maxX >= 6.0 {
-							st.HAlign = "center"
+							st.Align = "center"
 						} else if cl.maxX-sp.maxX <= 4.0 && sp.minX-cl.minX >= max(firstSize*1.2, 8.0) {
-							st.HAlign = "right"
+							st.Align = "right"
 						}
 					}
 				}
@@ -12075,18 +12075,18 @@ func ooxBuildWordTable(et ooxExportTable, maxW, colLeftEdge, colRightEdge float6
 					hPad = 3.5
 				}
 				wCell := ooxgo.WordTableCell{
-					Width:      spanWidth(cIdx, cs),
-					ColSpan:    cs,
-					RowSpan:    rs,
-					VAlign:     "center",
-					Padding:    [4]float64{vPad, hPad, vPad, hPad},
-					HasPadding: [4]bool{true, true, true, true},
+					Width:         spanWidth(cIdx, cs),
+					ColSpan:       cs,
+					RowSpan:       rs,
+					VerticalAlign: "center",
+					Padding:       [4]float64{vPad, hPad, vPad, hPad},
+					HasPadding:    [4]bool{true, true, true, true},
 				}
 				switch src.VAlign {
 				case TableVAlignTop:
-					wCell.VAlign = "top"
+					wCell.VerticalAlign = "top"
 				case TableVAlignBottom:
-					wCell.VAlign = "bottom"
+					wCell.VerticalAlign = "bottom"
 				}
 				if bg, ok := ooxParseRGBString(src.Background); ok {
 					wCell.Shading = &bg
@@ -13298,7 +13298,7 @@ func ooxWriteExtractedXLSXWithOutlines(ctx context.Context, writer io.Writer, ex
 			}
 		}
 		if len(sh.Rows) == 0 && (len(ep.paths) > 0 || len(ep.images) > 0) && len(pageCharts) == 0 {
-			st := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VAlign: "center"}
+			st := &ooxgo.CellStyle{FontFamily: "Microsoft YaHei", FontSize: 10, VerticalAlign: "center"}
 			sh.SetCellValue(0, 0, fmt.Sprintf("第%d页矢量内容（无文本图层）", pageNum))
 			sh.SetCellStyle(0, 0, st)
 			sh.SetRowHeight(0, 20)
@@ -14720,13 +14720,13 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						PresetGeom:   blk.image.presetGeom,
 						AdjustValues: blk.image.adjustValues,
 						Anchor: &ooxgo.WordAnchor{
-							RelFromH:     "page",
-							RelFromV:     "paragraph",
-							PosX:         blk.image.bounds.Min.X,
-							PosY:         0,
-							HasPosX:      true,
-							HasPosY:      true,
-							AllowOverlap: true,
+							RelativeFromHorizontal: "page",
+							RelativeFromVertical:   "paragraph",
+							PositionX:              blk.image.bounds.Min.X,
+							PositionY:              0,
+							HasPositionX:           true,
+							HasPositionY:           true,
+							AllowOverlap:           true,
 						},
 					}
 					if strings.EqualFold(blk.image.format, "svg") {
@@ -14753,14 +14753,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						PresetGeom:   blk.image.presetGeom,
 						AdjustValues: blk.image.adjustValues,
 						Anchor: &ooxgo.WordAnchor{
-							RelFromH:     "page",
-							RelFromV:     "page",
-							PosX:         blk.image.bounds.Min.X,
-							PosY:         blk.image.bounds.Min.Y,
-							HasPosX:      true,
-							HasPosY:      true,
-							BehindDoc:    true,
-							AllowOverlap: true,
+							RelativeFromHorizontal: "page",
+							RelativeFromVertical:   "page",
+							PositionX:              blk.image.bounds.Min.X,
+							PositionY:              blk.image.bounds.Min.Y,
+							HasPositionX:           true,
+							HasPositionY:           true,
+							BehindDoc:              true,
+							AllowOverlap:           true,
 						},
 					}
 					if strings.EqualFold(blk.image.format, "svg") {
@@ -14978,27 +14978,27 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					preset = "rect"
 				}
 				ws := ooxgo.WordShape{
-					PresetGeom:  preset,
-					Width:       w,
-					Height:      h,
-					Inline:      false,
-					IsConnector: sp.isLine,
-					X:           sp.bounds.Min.X,
-					Y:           sp.bounds.Min.Y,
-					Rotation:    sp.rotation,
-					Fill:        sp.fill,
-					Stroke:      sp.stroke,
-					BehindDoc:   true,
-					Wrap:        "none",
+					PresetGeometry: preset,
+					Width:          w,
+					Height:         h,
+					Inline:         false,
+					IsConnector:    sp.isLine,
+					X:              sp.bounds.Min.X,
+					Y:              sp.bounds.Min.Y,
+					Rotation:       sp.rotation,
+					Fill:           sp.fill,
+					Stroke:         sp.stroke,
+					BehindDoc:      true,
+					Wrap:           "none",
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:     "page",
-						RelFromV:     "page",
-						PosX:         sp.bounds.Min.X,
-						PosY:         sp.bounds.Min.Y,
-						HasPosX:      true,
-						HasPosY:      true,
-						BehindDoc:    true,
-						AllowOverlap: true,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              sp.bounds.Min.X,
+						PositionY:              sp.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						BehindDoc:              true,
+						AllowOverlap:           true,
 					},
 				}
 				if sp.custom && !sp.path.Empty() {
@@ -15032,7 +15032,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					boxH := max(tb.Height()+max(ln.fontSize*0.4, 4.0), 12.0)
 					cx, cy := tb.Center().X, tb.Center().Y
 					ws := ooxgo.WordShape{
-						PresetGeom:     "rect",
+						PresetGeometry: "rect",
 						Width:          boxW,
 						Height:         boxH,
 						Inline:         false,
@@ -15056,13 +15056,13 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 							},
 						}},
 						Anchor: &ooxgo.WordAnchor{
-							RelFromH:     "page",
-							RelFromV:     "page",
-							PosX:         cx - boxW*0.5,
-							PosY:         cy - boxH*0.5,
-							HasPosX:      true,
-							HasPosY:      true,
-							AllowOverlap: true,
+							RelativeFromHorizontal: "page",
+							RelativeFromVertical:   "page",
+							PositionX:              cx - boxW*0.5,
+							PositionY:              cy - boxH*0.5,
+							HasPositionX:           true,
+							HasPositionY:           true,
+							AllowOverlap:           true,
 						},
 					}
 					pendingFloatRuns = append(pendingFloatRuns, ooxgo.WordRun{Shape: &ws, FontSize: 1})
@@ -15671,7 +15671,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					boxW := max(ch.bounds.Width()+8.0, 24.0)
 					boxH := max(ch.bounds.Height()+6.0, 16.0)
 					ws := ooxgo.WordShape{
-						PresetGeom:     "rect",
+						PresetGeometry: "rect",
 						Width:          min(boxW, pw-ch.bounds.Min.X),
 						Height:         min(boxH, ph-ch.bounds.Min.Y),
 						Inline:         false,
@@ -15682,14 +15682,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						HasTextPadding: [4]bool{true, true, true, true},
 						Blocks:         cellBlocks,
 						Anchor: &ooxgo.WordAnchor{
-							RelFromH:       "page",
-							RelFromV:       "page",
-							PosX:           ch.bounds.Min.X,
-							PosY:           ch.bounds.Min.Y,
-							HasPosX:        true,
-							HasPosY:        true,
-							AllowOverlap:   true,
-							RelativeHeight: 251658240 + ci*16,
+							RelativeFromHorizontal: "page",
+							RelativeFromVertical:   "page",
+							PositionX:              ch.bounds.Min.X,
+							PositionY:              ch.bounds.Min.Y,
+							HasPositionX:           true,
+							HasPositionY:           true,
+							AllowOverlap:           true,
+							RelativeHeight:         251658240 + ci*16,
 						},
 					}
 					floatRuns = append(floatRuns, ooxgo.WordRun{Shape: &ws, FontSize: 1})
@@ -15757,11 +15757,11 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						maxY = y
 					}
 					cells[ci] = ooxgo.WordTableCell{
-						Width:      colWidths[ci],
-						VAlign:     "top",
-						Padding:    [4]float64{2.0, cPadR, 2.0, cPadL},
-						HasPadding: [4]bool{true, true, true, true},
-						Blocks:     cellBlocks,
+						Width:         colWidths[ci],
+						VerticalAlign: "top",
+						Padding:       [4]float64{2.0, cPadR, 2.0, cPadL},
+						HasPadding:    [4]bool{true, true, true, true},
+						Blocks:        cellBlocks,
 					}
 				}
 				if npb {
@@ -15868,11 +15868,11 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				}
 				sx, sy := sh.X, sh.Y
 				if sh.Anchor != nil {
-					if sh.Anchor.HasPosX {
-						sx = sh.Anchor.PosX
+					if sh.Anchor.HasPositionX {
+						sx = sh.Anchor.PositionX
 					}
-					if sh.Anchor.HasPosY {
-						sy = sh.Anchor.PosY
+					if sh.Anchor.HasPositionY {
+						sy = sh.Anchor.PositionY
 					}
 				}
 				sMaxX := sx + max(sh.Width, 1.0)
@@ -16183,7 +16183,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				}
 				ooxApplyWordRunFonts(&wr, fam, "", "")
 				ws := ooxgo.WordShape{
-					PresetGeom:     "rect",
+					PresetGeometry: "rect",
 					Width:          min(w, pw),
 					Height:         min(h, ph),
 					Inline:         false,
@@ -16206,14 +16206,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						},
 					}},
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           ln.bounds.Min.X,
-						PosY:           ln.bounds.Min.Y,
-						HasPosX:        true,
-						HasPosY:        true,
-						AllowOverlap:   true,
-						RelativeHeight: 251660000 + oi,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              ln.bounds.Min.X,
+						PositionY:              ln.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						AllowOverlap:           true,
+						RelativeHeight:         251660000 + oi,
 					},
 				}
 				ocrRuns = append(ocrRuns, ooxgo.WordRun{Shape: &ws, FontSize: 1})
@@ -16634,28 +16634,28 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					preset = "rect"
 				}
 				ws := ooxgo.WordShape{
-					PresetGeom:  preset,
-					Width:       w,
-					Height:      h,
-					Inline:      false,
-					IsConnector: sp.isLine,
-					X:           sp.bounds.Min.X,
-					Y:           sp.bounds.Min.Y,
-					Rotation:    sp.rotation,
-					Fill:        sp.fill,
-					Stroke:      sp.stroke,
-					BehindDoc:   true,
-					Wrap:        "none",
+					PresetGeometry: preset,
+					Width:          w,
+					Height:         h,
+					Inline:         false,
+					IsConnector:    sp.isLine,
+					X:              sp.bounds.Min.X,
+					Y:              sp.bounds.Min.Y,
+					Rotation:       sp.rotation,
+					Fill:           sp.fill,
+					Stroke:         sp.stroke,
+					BehindDoc:      true,
+					Wrap:           "none",
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           sp.bounds.Min.X,
-						PosY:           sp.bounds.Min.Y,
-						HasPosX:        true,
-						HasPosY:        true,
-						BehindDoc:      true,
-						AllowOverlap:   true,
-						RelativeHeight: 251658240 + sp.order,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              sp.bounds.Min.X,
+						PositionY:              sp.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						BehindDoc:              true,
+						AllowOverlap:           true,
+						RelativeHeight:         251658240 + sp.order,
 					},
 				}
 				if sp.custom && !sp.path.Empty() {
@@ -16704,7 +16704,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					adj = map[string]float64{"adj": card.cornerRatio}
 				}
 				ws := ooxgo.WordShape{
-					PresetGeom:     preset,
+					PresetGeometry: preset,
 					AdjustValues:   adj,
 					Width:          max(card.bounds.Width(), 16.0),
 					Height:         max(card.bounds.Height(), 12.0),
@@ -16718,14 +16718,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					HasTextPadding: [4]bool{true, true, true, true},
 					Blocks:         cBlocks,
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           card.bounds.Min.X,
-						PosY:           card.bounds.Min.Y,
-						HasPosX:        true,
-						HasPosY:        true,
-						AllowOverlap:   true,
-						RelativeHeight: 251658240 + card.order,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              card.bounds.Min.X,
+						PositionY:              card.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						AllowOverlap:           true,
+						RelativeHeight:         251658240 + card.order,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: card.order, run: ooxgo.WordRun{Shape: &ws, FontSize: 1}})
@@ -16749,15 +16749,15 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					PresetGeom:   im.presetGeom,
 					AdjustValues: im.adjustValues,
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           im.bounds.Min.X,
-						PosY:           im.bounds.Min.Y,
-						HasPosX:        true,
-						HasPosY:        true,
-						BehindDoc:      isBg,
-						AllowOverlap:   true,
-						RelativeHeight: 251658240 + im.order,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              im.bounds.Min.X,
+						PositionY:              im.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						BehindDoc:              isBg,
+						AllowOverlap:           true,
+						RelativeHeight:         251658240 + im.order,
 					},
 				}
 				if strings.EqualFold(im.format, "svg") {
@@ -16779,14 +16779,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					Wrap:   "none",
 					Alt:    ch.chart.Title,
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           ch.bounds.Min.X,
-						PosY:           ch.bounds.Min.Y,
-						HasPosX:        true,
-						HasPosY:        true,
-						AllowOverlap:   true,
-						RelativeHeight: 251658240 + ch.order,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              ch.bounds.Min.X,
+						PositionY:              ch.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						AllowOverlap:           true,
+						RelativeHeight:         251658240 + ch.order,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: ch.order, run: ooxgo.WordRun{Chart: &wc, FontSize: 1}})
@@ -16796,7 +16796,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					continue
 				}
 				ws := ooxgo.WordShape{
-					PresetGeom:     "rect",
+					PresetGeometry: "rect",
 					Width:          max(mf.bounds.Width()+12.0, 24.0),
 					Height:         max(mf.bounds.Height()+8.0, 16.0),
 					Inline:         false,
@@ -16823,14 +16823,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 						},
 					}},
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           mf.bounds.Min.X,
-						PosY:           mf.bounds.Min.Y,
-						HasPosX:        true,
-						HasPosY:        true,
-						AllowOverlap:   true,
-						RelativeHeight: 251658240 + mf.order,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              mf.bounds.Min.X,
+						PositionY:              mf.bounds.Min.Y,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						AllowOverlap:           true,
+						RelativeHeight:         251658240 + mf.order,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: mf.order, run: ooxgo.WordRun{Shape: &ws, FontSize: 1}})
@@ -16882,7 +16882,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					}
 				}
 				ws := ooxgo.WordShape{
-					PresetGeom:     "rect",
+					PresetGeometry: "rect",
 					Width:          min(boxW, pw-posX),
 					Height:         min(boxH, ph-posY),
 					Inline:         false,
@@ -16894,14 +16894,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 					HasTextPadding: [4]bool{true, true, true, true},
 					Blocks:         []ooxgo.WordBlock{{Kind: "paragraph", Paragraph: p}},
 					Anchor: &ooxgo.WordAnchor{
-						RelFromH:       "page",
-						RelFromV:       "page",
-						PosX:           posX,
-						PosY:           posY,
-						HasPosX:        true,
-						HasPosY:        true,
-						AllowOverlap:   true,
-						RelativeHeight: 251658240 + ln.minOrder,
+						RelativeFromHorizontal: "page",
+						RelativeFromVertical:   "page",
+						PositionX:              posX,
+						PositionY:              posY,
+						HasPositionX:           true,
+						HasPositionY:           true,
+						AllowOverlap:           true,
+						RelativeHeight:         251658240 + ln.minOrder,
 					},
 				}
 				canvasItems = append(canvasItems, exactCanvasItem{order: ln.minOrder, run: ooxgo.WordRun{Shape: &ws, FontSize: 1}})
@@ -16959,14 +16959,14 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 							Y:      ub.Min.Y,
 							Wrap:   "none",
 							Anchor: &ooxgo.WordAnchor{
-								RelFromH:     "page",
-								RelFromV:     "page",
-								PosX:         ub.Min.X,
-								PosY:         ub.Min.Y,
-								HasPosX:      true,
-								HasPosY:      true,
-								BehindDoc:    true,
-								AllowOverlap: true,
+								RelativeFromHorizontal: "page",
+								RelativeFromVertical:   "page",
+								PositionX:              ub.Min.X,
+								PositionY:              ub.Min.Y,
+								HasPositionX:           true,
+								HasPositionY:           true,
+								BehindDoc:              true,
+								AllowOverlap:           true,
 							},
 						}
 						if strings.EqualFold(imgFmt, "svg") {
@@ -20632,7 +20632,7 @@ func (s *ooxImportSession) buildSceneTextGFXPlan(ctx context.Context, t *ooxgo.S
 				var lPaint gfxgo.Paint
 				var lOK bool
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
-					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, pg.colorMat)
+					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, pg.colorMat)
 					lPaint, lOK = ooxScenePaintToGFX(ctx, tp, 1.0)
 				} else if cl.UseForeground {
 					lPaint, lOK = plan.fillPaint, plan.hasFill
@@ -21022,9 +21022,9 @@ func (s *ooxImportSession) emitPureHardShadow(ctx context.Context, p *ooxgo.Scen
 		return nil, false, nil
 	}
 	rawWB := calcRawBounds()
-	rad := sh.Dir * math.Pi / 180.0
-	dx := sh.Dist * math.Cos(rad)
-	dy := sh.Dist * math.Sin(rad)
+	rad := sh.Direction * math.Pi / 180.0
+	dx := sh.Distance * math.Cos(rad)
+	dy := sh.Distance * math.Sin(rad)
 	sx := sh.ScaleX
 	if sx == 0 {
 		sx = 1.0
@@ -21867,7 +21867,7 @@ func (s *ooxImportSession) emitSceneText(ctx context.Context, t *ooxgo.SceneText
 			var layerFill ooxgo.ScenePaint
 			layerOp := 1.0
 			if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
-				layerFill = ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, pg.colorMat)
+				layerFill = ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, pg.colorMat)
 				if layerFill.Bounds.Empty() {
 					layerFill.Bounds = layerPath.Bounds()
 				}

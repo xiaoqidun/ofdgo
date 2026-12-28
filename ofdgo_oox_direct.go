@@ -498,7 +498,7 @@ func ooxDirectResolveAutoHTMLMode(ctx context.Context, rd *ooxgo.Reader, format 
 	if loadedIdx < 0 {
 		return ooxgo.HTMLModeFixed
 	}
-	if tl, tlErr := rd.SlideTimeline(ctx, loadedIdx); tlErr == nil && tl != nil {
+	if tl, tlErr := rd.SlideTimelineContext(ctx, loadedIdx); tlErr == nil && tl != nil {
 		if len(tl.Tracks) > 0 || len(tl.ClickSteps) > 0 || tl.Transition != nil {
 			return ooxgo.HTMLModeSlides
 		}
@@ -2695,7 +2695,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		for _, g := range t.Glyphs {
 			for _, cl := range g.ColorLayers {
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
-					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, gfxgo.Identity())
+					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, gfxgo.Identity())
 					if _, vis, native := ooxNativePDFScenePaint(tp, effOp); vis && !native {
 						complexFill = true
 						break
@@ -2824,7 +2824,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 				var lPaint gfxgo.Paint
 				var okP bool
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
-					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, gm)
+					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, gm)
 					var vis, native bool
 					lPaint, vis, native = ooxNativePDFScenePaint(tp, effOp)
 					okP = vis && native

@@ -1907,7 +1907,7 @@ func htmlEncodeDirectSVGPaint(paint *ooxgo.ScenePaint, ox, oy float64, idPrefix 
 		*defSeq++
 		id := idPrefix + "d" + strconv.Itoa(*defSeq)
 		fgHex, fgOp := ooxFormatSVGColor(paint.Color)
-		bgHex, bgOp := ooxFormatSVGColor(paint.BgColor)
+		bgHex, bgOp := ooxFormatSVGColor(paint.BackgroundColor)
 		defs.WriteString(`<pattern id="`)
 		defs.WriteString(html.EscapeString(id))
 		defs.WriteString(`" width="6" height="6" patternUnits="userSpaceOnUse">`)
