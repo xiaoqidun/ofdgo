@@ -16411,7 +16411,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 			blocks  []ooxgo.WordBlock
 		}
 		var segs []colPageSeg
-		colCfg := &ooxgo.WordColumns{Count: colCount, Space: max(colGutter, 18.0), EqualWidth: true, Sep: hasColSep}
+		colCfg := &ooxgo.WordColumns{Count: colCount, Space: max(colGutter, 18.0), EqualWidth: true, Separator: hasColSep}
 		if len(colBoundsX) == colCount && colCount >= 2 {
 			rawW := make([]float64, len(colBoundsX))
 			rawSp := make([]float64, len(colBoundsX))
@@ -16440,7 +16440,7 @@ func (em *ooxDocxEmitter) PushPage(ctx context.Context, pageIdx int, ep *ooxExtr
 				colCfg = &ooxgo.WordColumns{
 					Count:      len(colBoundsX),
 					EqualWidth: false,
-					Sep:        hasColSep,
+					Separator:  hasColSep,
 					Cols:       specs,
 				}
 			}
