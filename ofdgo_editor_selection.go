@@ -309,7 +309,8 @@ func (e *Editor) DeleteSelection(page int, objects, annotations []string) error 
 	})
 }
 
-// StyleSelection 原子设置正文与注解内部图元的样式，保留未指定属性
+// StyleSelection 原子设置正文与注解样式，保留未指定属性
+// 设置Visible时写入注解原生Visible标志并保留内部图元原Alpha与显隐状态
 // 入参: page 页面索引, objects 正文标识, annotations 注解标识, style 样式增量
 // 返回: error 标识、样式或编辑错误
 func (e *Editor) StyleSelection(page int, objects, annotations []string, style ObjectStyle) error {
@@ -317,8 +318,21 @@ func (e *Editor) StyleSelection(page int, objects, annotations []string, style O
 		if err := edit.StyleObjects(page, objects, style); err != nil {
 			return err
 		}
+		if len(annotations) == 0 {
+			return nil
+		}
+		if style.Visible != nil {
+			if err := edit.setAnnotationsVisible(page, annotations, *style.Visible); err != nil {
+				return err
+			}
+		}
+		childStyle := style
+		childStyle.Visible = nil
+		if childStyle == (ObjectStyle{}) {
+			return nil
+		}
 		return edit.editSelectionAnnotations(page, annotations, func(path ObjectPath, indexes []int) error {
-			return edit.StyleCompositeObjects(page, path, indexes, style)
+			return edit.StyleCompositeObjects(page, path, indexes, childStyle)
 		})
 	})
 }

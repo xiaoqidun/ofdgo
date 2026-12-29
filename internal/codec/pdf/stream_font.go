@@ -45,14 +45,12 @@ type glyphUnicodeBlock [256]atomic.Uint32
 
 // FontSource 描述独立于绘图库的PDF输出字体来源与只读SFNT解析结构
 type FontSource struct {
-	Digest      [32]byte
-	Name        string
-	Bold        bool
-	Italic      bool
-	Data        []byte
-	SFNT        *basefont.SFNT
-	reverseOnce sync.Once
-	reverseCmap map[uint16]rune
+	Digest [32]byte
+	Name   string
+	Bold   bool
+	Italic bool
+	Data   []byte
+	SFNT   *basefont.SFNT
 }
 
 // glyphSubsetter 维护源字形编号到连续子集CID的单调双向映射
@@ -1230,18 +1228,6 @@ func standardPDFFontName(src *FontSource) string {
 		}
 	}
 	return ""
-}
-
-// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
-// 返回: map[uint16]rune 反向映射表
-func (s *FontSource) ReverseCmap() map[uint16]rune {
-	if s == nil || s.SFNT == nil {
-		return nil
-	}
-	s.reverseOnce.Do(func() {
-		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
-	})
-	return s.reverseCmap
 }
 
 // get 登记源GID并返回连续子集CID编号

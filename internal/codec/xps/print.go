@@ -152,13 +152,6 @@ func WritePrintImages(ctx context.Context, writer io.Writer, format xpsgo.Format
 	return sw.Close(ctx)
 }
 
-// WritePrintXPS 从后端生成的源XPS随机读取流组装矢量打印纸面，保留文字、矢量、资源与透明组
-// 入参: ctx 取消上下文, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, source 源XPS随机读取流, size 源字节长度, sheets 有序纸面
-// 返回: error 读取、拼版、写入或取消错误
-func WritePrintXPS(ctx context.Context, writer io.Writer, format xpsgo.Format, swOpts xpsgo.StreamWriteOptions, ticket *xpsgo.PrintSettings, source io.ReaderAt, size int64, sheets []PrintSheet) error {
-	return WritePrintXPSWithOptions(ctx, writer, format, swOpts, ticket, source, size, sheets, nil)
-}
-
 // WritePrintXPSWithOptions 从源XPS随机读取流组装矢量打印纸面并透传自定义阅读器限额选项
 // 入参: ctx 取消上下文, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, source 源XPS随机读取流, size 源字节长度, sheets 有序纸面, readerOpts 可选XPS阅读器配置
 // 返回: error 读取、拼版、写入或取消错误

@@ -522,7 +522,7 @@ func (e *Editor) ResizeCompositeObjects(page int, path ObjectPath, indexes []int
 	})
 }
 
-// StyleCompositeObjects 原子修改成员透明度及文字、路径的填充和描边
+// StyleCompositeObjects 原子修改成员显隐、透明度及文字、路径的填充和描边
 // 不重排文字，不改写继承参数；显式实线覆盖原虚线继承
 // 入参: page 页面索引, path 父路径, indexes 成员序号, style 待修改属性，线宽、虚线长度及偏移使用页面毫米
 // 返回: error 错误信息
@@ -536,7 +536,7 @@ func (e *Editor) StyleCompositeObjects(page int, path ObjectPath, indexes []int,
 		paint := style.Fill != nil || style.Stroke != nil || style.FillColor != nil || style.StrokeColor != nil || style.LineWidth != nil || style.MiterLimit != nil || style.DashPattern != nil || style.DashOffset != nil || style.Cap != nil || style.Join != nil
 		for i, node := range nodes {
 			capability := members[i].Capabilities
-			if !capability.Transform || paint && !capability.Paint {
+			if paint && !capability.Paint || (paint || style.Alpha != nil) && !capability.Transform {
 				return fmt.Errorf("composite member %d cannot accept this style: %w", indexes[i], capability.editError())
 			}
 			local := style
@@ -956,7 +956,7 @@ func (e *Editor) compositeMembers(n *editorCompositeNode, reader *Reader, render
 	return append(result, n.children...), nil
 }
 
-// measureCompositeMembers 按父变换、裁剪和继承样式度量成员，透明对象保留选区，未着色路径按轮廓度量
+// measureCompositeMembers 按父变换、裁剪和继承样式度量成员，透明与隐藏对象保留选区，未着色路径按轮廓度量
 // 入参: renderer 渲染器, nodes 成员
 // 返回: []CompositeMember 独立快照及操作能力, error 度量错误
 func (e *Editor) measureCompositeMembers(renderer *Renderer, nodes []*editorCompositeNode) ([]CompositeMember, error) {
@@ -1016,10 +1016,12 @@ func (e *Editor) measureCompositeMembersOptionsContext(ctx context.Context, rend
 		case "TextObject":
 			copied := *object.TextObject
 			copied.Alpha = nil
+			copied.Visible = nil
 			object.TextObject = &copied
 		case "PathObject":
 			copied := *object.PathObject
 			copied.Alpha = nil
+			copied.Visible = nil
 			if copied.Stroke != nil && !*copied.Stroke && (copied.Fill == nil || !*copied.Fill) {
 				copied.Stroke = nil
 			}
@@ -1027,10 +1029,12 @@ func (e *Editor) measureCompositeMembersOptionsContext(ctx context.Context, rend
 		case "ImageObject":
 			copied := *object.ImageObject
 			copied.Alpha = nil
+			copied.Visible = nil
 			object.ImageObject = &copied
 		case "CompositeObject":
 			copied := *object.CompositeObject
 			copied.Alpha = nil
+			copied.Visible = nil
 			object.CompositeObject = &copied
 		}
 		if node.visible {

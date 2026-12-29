@@ -7540,8 +7540,63 @@ function buildMarkdownBlockNode(blk) {
 	return p;
 }
 
+function canAppendInlineMarkdownSuffix(prevText, nextText, suffix) {
+	if (!suffix || suffix.includes("\n")) return false;
+	if (!/[*`]/.test(suffix)) return true;
+	const pattern = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`)/g;
+	for (const match of nextText.matchAll(pattern)) {
+		if (match.index + match[0].length > prevText.length) return false;
+	}
+	return true;
+}
+
 function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 	if (!node || !prevBlk || !nextBlk || prevBlk.type !== nextBlk.type) return false;
+	if (nextBlk.type === "p") {
+		if (node.tagName !== "P") return false;
+		const prevLines = prevBlk.lines;
+		const nextLines = nextBlk.lines;
+		if (!Array.isArray(prevLines) || !Array.isArray(nextLines) || !prevLines.length || nextLines.length < prevLines.length) return false;
+		const fixedCount = prevLines.length - 1;
+		for (let idx = 0; idx < fixedCount; idx++) {
+			if (prevLines[idx] !== nextLines[idx]) return false;
+		}
+		let brCount = 0;
+		let lastBr = null;
+		for (let child = node.firstChild; child; child = child.nextSibling) {
+			if (child.nodeType === 1 && child.tagName === "BR") {
+				brCount++;
+				lastBr = child;
+			}
+		}
+		if (brCount !== fixedCount) return false;
+		const prevLast = prevLines[fixedCount];
+		const nextLast = nextLines[fixedCount];
+		if (prevLast !== nextLast) {
+			const suffix = nextLast.startsWith(prevLast) ? nextLast.slice(prevLast.length) : "";
+			if (canAppendInlineMarkdownSuffix(prevLast, nextLast, suffix)) {
+				if (node.lastChild?.nodeType === 3) node.lastChild.appendData(suffix);
+				else node.append(document.createTextNode(suffix));
+			} else {
+				let cur = lastBr ? lastBr.nextSibling : node.firstChild;
+				while (cur) {
+					const next = cur.nextSibling;
+					cur.remove();
+					cur = next;
+				}
+				appendInlineMarkdown(node, nextLast);
+			}
+		}
+		if (nextLines.length > prevLines.length) {
+			const frag = document.createDocumentFragment();
+			for (let idx = prevLines.length; idx < nextLines.length; idx++) {
+				frag.append(document.createElement("br"));
+				appendInlineMarkdown(frag, nextLines[idx]);
+			}
+			node.append(frag);
+		}
+		return true;
+	}
 	if (nextBlk.type === "pre") {
 		if (!nextBlk.content.startsWith(prevBlk.content)) return false;
 		const codeEl = node.tagName === "PRE" ? node.firstElementChild : null;
@@ -7689,13 +7744,21 @@ function createMarkdownStreamRenderer(container) {
 				tailPrefix++;
 			}
 			const keepTotal = committedCount + tailPrefix;
-			const canPatchTailInPlace = tailBlocks.length > 0
-				&& tailPrefix === tailBlocks.length - 1
-				&& existingTailLen === tailBlocks.length
+			const canPatchTailInPlace = existingTailLen > 0
+				&& tailPrefix === existingTailLen - 1
+				&& tailBlocks.length >= existingTailLen
 				&& container.childNodes.length === committedCount + existingTailLen
 				&& patchMarkdownBlockInPlace(container.lastChild, prevTailBlocks[tailPrefix], tailBlocks[tailPrefix]);
 			if (canPatchTailInPlace) {
 				prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
+				if (tailBlocks.length > existingTailLen) {
+					const frag = document.createDocumentFragment();
+					for (let i = existingTailLen; i < tailBlocks.length; i++) {
+						frag.append(buildMarkdownBlockNode(tailBlocks[i]));
+						prevKeys.push(tailBlocks[i].key);
+					}
+					container.append(frag);
+				}
 				prevTailBlocks = tailBlocks;
 			} else {
 				while (container.childNodes.length > keepTotal) container.lastChild.remove();

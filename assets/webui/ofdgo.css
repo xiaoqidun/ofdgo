@@ -6029,7 +6029,7 @@ button.outline-toggle:not(:disabled):hover {
 .progress-panel {
 	position: fixed;
 	left: 50%;
-	bottom: calc(var(--bar-height) + 14px);
+	bottom: calc(var(--bar-height) + 15px);
 	z-index: 20;
 	display: grid;
 	grid-template-columns: auto minmax(0, 1fr);
@@ -7478,6 +7478,9 @@ audio.page-media {
 .app-footer {
 	z-index: 12;
 	justify-content: space-between;
+	height: calc(var(--bar-height) + 1px);
+	min-height: calc(var(--bar-height) + 1px);
+	flex: 0 0 calc(var(--bar-height) + 1px);
 	overflow: hidden;
 	border-top: 1px solid var(--bar-line);
 	box-shadow: none;

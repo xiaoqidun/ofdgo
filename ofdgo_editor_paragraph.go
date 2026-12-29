@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unsafe"
 
 	"github.com/go-text/typesetting/segmenter"
 )
@@ -84,10 +85,33 @@ type paragraphCandidate struct {
 	synBold               bool
 	synBoldHits           int
 	synBoldPairs          int
+	synBoldAboveMin       int
 	synBoldExtraWidth     float64
 	synBoldLastExtra      float64
+	synBoldRightExtra     float64
 	synBoldFirstExtra     float64
 	synBoldFirstUnitExtra float64
+}
+
+// paragraphSynBoldKey 标识单页段落探测期间按局部资源作用域与字体标识区分的合成粗体缓存键
+type paragraphSynBoldKey struct {
+	scopePtr **parsedRes
+	scopeLen int
+	fontID   string
+}
+
+// paragraphSynBoldLineStats 保存单行在原始坐标系下用于合成粗体与两端对齐判定的样本统计
+type paragraphSynBoldLineStats struct {
+	pairs           int
+	hits            int
+	aboveMin        int
+	autoSpacePairs  int
+	autoSpaceHits   int
+	spaceExtraCount int
+	spaceExtraMin   float64
+	extraWidth      float64
+	hasSpace        bool
+	punctCompHit    bool
 }
 
 // paragraphObstacle 保存同容器内可能阻断段落聚合的非文本对象范围
@@ -322,15 +346,19 @@ func applySyntheticBoldLines(lines []paragraphLine) []paragraphLine {
 				unitOpen = items[j].firstUnitOpen
 			}
 		}
+		maxItemRight := line.right
 		for j := range items {
 			if !items[j].synBold {
+				if items[j].right > maxItemRight {
+					maxItemRight = items[j].right
+				}
 				continue
 			}
 			if line.nativeWidth > 0 {
 				line.nativeWidth += items[j].synBoldExtraWidth
 			}
+			oldRight := items[j].right
 			if extra := items[j].synBoldLastExtra; extra > 0 {
-				oldRight := items[j].right
 				items[j].lastRight += extra
 				if items[j].trailingSpaceCount == 0 {
 					items[j].rawLastRight += extra
@@ -338,9 +366,17 @@ func applySyntheticBoldLines(lines []paragraphLine) []paragraphLine {
 				if items[j].right < items[j].lastRight {
 					items[j].right = items[j].lastRight
 				}
-				if items[j].hangRight == oldRight {
-					items[j].hangRight = items[j].right
+			}
+			if extra := items[j].synBoldRightExtra; extra > 0 {
+				if newRight := oldRight + extra; newRight > items[j].right {
+					items[j].right = newRight
 				}
+			}
+			if items[j].hangRight == oldRight && items[j].right > oldRight {
+				items[j].hangRight = items[j].right
+			}
+			if items[j].right > maxItemRight {
+				maxItemRight = items[j].right
 			}
 		}
 		if len(items) > 0 {
@@ -348,11 +384,11 @@ func applySyntheticBoldLines(lines []paragraphLine) []paragraphLine {
 			if lastItem.lastRight > line.lastRight {
 				line.lastRight = lastItem.lastRight
 			}
-			if lastItem.right > line.right {
+			if maxItemRight > line.right {
 				if line.hangRight == line.right {
-					line.hangRight = lastItem.right
+					line.hangRight = maxItemRight
 				}
-				line.right = lastItem.right
+				line.right = maxItemRight
 			}
 		}
 	}
@@ -416,6 +452,326 @@ func boxesIntersect(a, b Box) bool {
 		return false
 	}
 	return a.X < b.X+b.W && a.X+a.W > b.X && a.Y < b.Y+b.H && a.Y+a.H > b.Y
+}
+
+// paragraphObjectHidden 判断图形对象自身是否显式隐藏，避免隐藏图元阻隔段落聚合
+// 入参: object 图形对象
+// 返回: bool 是否显式隐藏
+func paragraphObjectHidden(object GraphicObject) bool {
+	switch object.Type {
+	case "TextObject":
+		return object.TextObject != nil && object.TextObject.Visible != nil && !*object.TextObject.Visible
+	case "PathObject":
+		return object.PathObject != nil && object.PathObject.Visible != nil && !*object.PathObject.Visible
+	case "ImageObject":
+		return object.ImageObject != nil && object.ImageObject.Visible != nil && !*object.ImageObject.Visible
+	case "CompositeObject":
+		return object.CompositeObject != nil && object.CompositeObject.Visible != nil && !*object.CompositeObject.Visible
+	}
+	return false
+}
+
+// paragraphBoundsAndIndent 汇总段落行的左右上下边界、最大字号、总视觉行数及首行缩进
+// 入参: lines 段落行列表
+// 返回: float64 段落左边界, float64 段落右边界, float64 顶边界, float64 底边界, float64 最大字号, int 总视觉行数, float64 首行缩进
+func paragraphBoundsAndIndent(lines []paragraphLine) (float64, float64, float64, float64, float64, int, float64) {
+	paraLeft := lines[0].minLeft
+	paraRight := lines[0].right
+	top := lines[0].bounds.Y
+	bottom := lines[0].bounds.Y + lines[0].bounds.H
+	maxSize := lines[0].size
+	totalLines := lines[0].lineCount
+	for _, line := range lines[1:] {
+		if line.minLeft < paraLeft {
+			paraLeft = line.minLeft
+		}
+		if line.right > paraRight {
+			paraRight = line.right
+		}
+		if line.bounds.Y < top {
+			top = line.bounds.Y
+		}
+		if line.bounds.Y+line.bounds.H > bottom {
+			bottom = line.bounds.Y + line.bounds.H
+		}
+		if line.size > maxSize {
+			maxSize = line.size
+		}
+		totalLines += line.lineCount
+	}
+	firstIndent := 0.0
+	if len(lines) >= 2 {
+		bodyLeft := lines[1].minLeft
+		for _, line := range lines[2:] {
+			if line.minLeft < bodyLeft {
+				bodyLeft = line.minLeft
+			}
+		}
+		bodyAligned := true
+		for _, line := range lines[1:] {
+			if math.Abs(line.minLeft-bodyLeft) > maxSize*0.65 {
+				bodyAligned = false
+				break
+			}
+		}
+		if bodyAligned && lines[0].left-bodyLeft >= maxSize*0.75 && lines[0].left-bodyLeft <= maxSize*2.8 {
+			skipFirstIndent := false
+			if len(lines) == 2 {
+				l0, l1 := lines[0], lines[1]
+				rightAlignedShort := math.Abs(l0.right-l1.right) <= maxSize*0.18 && l1.right-l1.minLeft < maxSize*18 && !endsWithSentencePunctuation(l1.text)
+				centeredShort := math.Abs((l0.minLeft+l0.right)/2-(l1.minLeft+l1.right)/2) <= maxSize*0.18 && l1.right-l0.right >= maxSize*0.5
+				if rightAlignedShort || centeredShort {
+					skipFirstIndent = true
+				}
+			}
+			if !skipFirstIndent {
+				firstIndent = math.Round((lines[0].left-bodyLeft)*100) / 100
+				paraLeft = bodyLeft
+			}
+		}
+	}
+	return paraLeft, paraRight, top, bottom, maxSize, totalLines, firstIndent
+}
+
+// detectParagraphSyntheticBold 综合对象内与跨对象粗体间距及两端对齐特征判断是否启用合成粗体步进
+// 入参: lines 原始未修正段落行列表
+// 返回: bool 是否启用合成粗体步进
+func detectParagraphSyntheticBold(lines []paragraphLine) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	rowStats := make([]paragraphSynBoldLineStats, len(lines))
+	totalPairs, totalHits, totalAboveMin := 0, 0, 0
+	totalAutoPairs, totalAutoHits := 0, 0
+	anyPunctCompHit := false
+	for i, line := range lines {
+		st := &rowStats[i]
+		for j, item := range line.items {
+			st.pairs += item.synBoldPairs
+			st.hits += item.synBoldHits
+			st.aboveMin += item.synBoldAboveMin
+			st.autoSpacePairs += item.autoSpacePairs
+			st.autoSpaceHits += item.autoSpaceHits
+			if item.synBold {
+				st.extraWidth += item.synBoldExtraWidth
+			}
+			if item.punctCompHit {
+				st.punctCompHit = true
+				anyPunctCompHit = true
+			}
+			if item.spaceExtraCount > 0 {
+				if st.spaceExtraCount == 0 {
+					st.spaceExtraMin = item.spaceExtraMin
+				} else {
+					st.spaceExtraMin = min(st.spaceExtraMin, item.spaceExtraMin)
+				}
+				st.spaceExtraCount += item.spaceExtraCount
+			}
+			if strings.ContainsRune(item.text, ' ') {
+				st.hasSpace = true
+			}
+			if j == 0 {
+				continue
+			}
+			prev := line.items[j-1]
+			if prev.trailingSpaceCount == 1 && strings.HasSuffix(prev.text, " ") {
+				extra := item.left - prev.rawLastRight
+				if st.spaceExtraCount == 0 {
+					st.spaceExtraMin = extra
+				} else {
+					st.spaceExtraMin = min(st.spaceExtraMin, extra)
+				}
+				st.spaceExtraCount++
+				st.hasSpace = true
+			}
+			prevTrim := strings.TrimRightFunc(prev.text, unicode.IsSpace)
+			currTrim := strings.TrimLeftFunc(item.text, unicode.IsSpace)
+			if prevTrim != prev.text || currTrim != item.text {
+				continue
+			}
+			prevRunes, currRunes := []rune(prev.text), []rune(item.text)
+			if len(prevRunes) == 0 || len(currRunes) == 0 {
+				continue
+			}
+			prevLast, currFirst := prevRunes[len(prevRunes)-1], currRunes[0]
+			minSz := math.Min(prev.size, item.size)
+			maxSz := math.Max(prev.size, item.size)
+			threshold := minSz * 0.22
+			if isCJKTextRune(prevLast) || isCJKTextRune(currFirst) {
+				threshold = minSz * 0.55
+			}
+			gap := item.left - prev.right
+			if gap >= threshold {
+				st.hasSpace = true
+				continue
+			}
+			if isEastAsianAutoSpacePair(prevLast, currFirst) {
+				st.autoSpacePairs++
+				if gap >= minSz*0.14 && gap <= minSz*0.60 {
+					st.autoSpaceHits++
+				}
+				continue
+			}
+			if !prev.synBold || !item.synBold || prev.multiLine || item.multiLine || minSz <= 0 || maxSz-minSz > maxSz*0.02 {
+				continue
+			}
+			if !isSyntheticBoldAdvanceRune(prevLast) || unicode.Is(unicode.Mn, currFirst) || unicode.Is(unicode.Cf, currFirst) || isFullWidthCloseOrStopPunctRune(prevLast) || isFullWidthOpenPunctRune(currFirst) {
+				continue
+			}
+			prevEnd := prev.lastRight
+			if prevEnd <= 0 {
+				prevEnd = prev.right
+			}
+			synGap := item.left - prevEnd
+			if synGap < -minSz*0.1 {
+				continue
+			}
+			st.pairs++
+			if synGap >= minSz*0.020 {
+				st.aboveMin++
+				if synGap <= minSz*0.048 {
+					st.hits++
+				}
+			}
+		}
+		totalPairs += st.pairs
+		totalHits += st.hits
+		totalAboveMin += st.aboveMin
+		totalAutoPairs += st.autoSpacePairs
+		totalAutoHits += st.autoSpaceHits
+	}
+	if totalPairs == 0 {
+		return false
+	}
+	if len(lines) < 2 {
+		return totalHits > 0 && totalHits*2 >= totalPairs
+	}
+	preLeft, preRight, _, _, preMaxSize, _, preFirstIndent := paragraphBoundsAndIndent(lines)
+	if detectParagraphAlign(lines, preLeft, preRight, preFirstIndent, preMaxSize) != "justify" {
+		return totalHits > 0 && totalHits*2 >= totalPairs
+	}
+	justifyRight, _ := paragraphContentRight(lines, preLeft, preRight, preMaxSize)
+	lineBodyRight := func(line paragraphLine) float64 {
+		if justifyRight < preRight && line.hangRight > 0 && line.hangRight < line.right {
+			return line.hangRight
+		}
+		return line.right
+	}
+	unstretchedHits, unstretchedPairs := 0, 0
+	for i, line := range lines {
+		if justifyRight-lineBodyRight(line) > preMaxSize*0.65 {
+			unstretchedHits += rowStats[i].hits
+			unstretchedPairs += rowStats[i].pairs
+		}
+	}
+	if unstretchedPairs == 0 {
+		last := rowStats[len(lines)-1]
+		if last.pairs > 0 {
+			unstretchedHits = last.hits
+			unstretchedPairs = last.pairs
+		}
+	}
+	if unstretchedPairs > 0 {
+		return unstretchedHits > 0 && unstretchedHits*2 >= unstretchedPairs
+	}
+	if totalAboveMin*10 < totalPairs*8 {
+		return false
+	}
+	for _, st := range rowStats {
+		if st.pairs > 0 && st.spaceExtraCount > 0 && st.spaceExtraMin >= preMaxSize*0.08 && st.hits*2 >= st.pairs {
+			return true
+		}
+	}
+	if anyPunctCompHit {
+		return false
+	}
+	autoSpace := totalAutoHits > 0 && totalAutoHits*2 >= totalAutoPairs
+	for i := 0; i+1 < len(lines); i++ {
+		line, next := lines[i], lines[i+1]
+		st := rowStats[i]
+		if st.hasSpace || line.nativeWidth <= 0 || strings.HasSuffix(line.text, "\n") || next.leadingSpaceCount != 0 {
+			continue
+		}
+		nextUnit := next.firstUnitAdv
+		if nextUnit <= 0 {
+			nextUnit = next.firstAdv
+		}
+		if nextUnit <= 0 {
+			continue
+		}
+		nextUnitSynExtra := 0.0
+		if len(next.items) > 0 {
+			if next.items[0].synBold {
+				if next.firstUnitAdv > 0 {
+					nextUnitSynExtra += next.items[0].synBoldFirstUnitExtra
+				} else {
+					nextUnitSynExtra += next.items[0].synBoldFirstExtra
+				}
+			}
+			if next.firstUnitAdv > 0 {
+				unitOpen := next.items[0].firstUnitOpen
+				for j := 1; j < len(next.items) && unitOpen; j++ {
+					if !paragraphFirstUnitContinues(next.items[j-1], next.items[j]) {
+						break
+					}
+					if next.items[j].synBold {
+						nextUnitSynExtra += next.items[j].synBoldFirstUnitExtra
+					}
+					unitOpen = next.items[j].firstUnitOpen
+				}
+			}
+		}
+		autoW := 0.0
+		if autoSpace {
+			rs := []rune(line.text)
+			for k := 0; k+1 < len(rs); k++ {
+				if isEastAsianAutoSpacePair(rs[k], rs[k+1]) {
+					autoW += line.size * 0.25
+				}
+			}
+		}
+		indent := 0.0
+		if i == 0 {
+			indent = preFirstIndent
+		}
+		lastExtra := 0.0
+		if len(line.items) > 0 && line.items[len(line.items)-1].synBold {
+			lastExtra = line.items[len(line.items)-1].synBoldLastExtra
+		}
+		gapSynExtra := math.Max(0, st.extraWidth-lastExtra)
+		baseW := indent + line.nativeWidth + autoW
+		synW := baseW + gapSynExtra
+		actualW := lineBodyRight(line) - preLeft
+		if gapSynExtra > preMaxSize*0.15 && baseW+nextUnit <= actualW-preMaxSize*0.08 && synW+nextUnit+nextUnitSynExtra > actualW-preMaxSize*0.05 && actualW >= synW-preMaxSize*0.05 {
+			return true
+		}
+	}
+	return false
+}
+
+// paragraphSyntheticBold 查询当前局部资源作用域下指定字体是否需要合成粗体并写入单页轻量缓存
+// 入参: fontID 字体标识, cache 单页局部缓存，可为nil
+// 返回: bool 是否需要合成粗体
+func (e *Editor) paragraphSyntheticBold(fontID string, cache map[paragraphSynBoldKey]bool) bool {
+	if cache == nil {
+		synBold, _ := e.richSynthetic(TextFormat{Font: fontID, Bold: true})
+		return synBold
+	}
+	normID := fontID
+	if key := editorResourceID(fontID); key != "" {
+		normID = key
+	}
+	cacheKey := paragraphSynBoldKey{
+		scopePtr: unsafe.SliceData(e.pageScope),
+		scopeLen: len(e.pageScope),
+		fontID:   normID,
+	}
+	if cached, ok := cache[cacheKey]; ok {
+		return cached
+	}
+	synBold, _ := e.richSynthetic(TextFormat{Font: fontID, Bold: true})
+	cache[cacheKey] = synBold
+	return synBold
 }
 
 // objectBoundaryBox 解析对象自身的页面Boundary边界
@@ -1367,6 +1723,7 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 		hasTextSeeds bool
 	}
 	var batches []containerBatch
+	synBoldCache := make(map[paragraphSynBoldKey]bool, 8)
 	for li := range content.Content.Layer {
 		layer := &content.Content.Layer[li]
 		nodes := e.objectOrderNodes(page, layer)
@@ -1394,22 +1751,28 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				object := layer.Objects[layerIdx]
 				id := editorObjectID(object)
 				if object.Type != "TextObject" {
-					if box, ok := objectBoundaryBox(object); ok {
-						batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: object.Type == "ImageObject"})
+					if !paragraphObjectHidden(object) {
+						if box, ok := objectBoundaryBox(object); ok {
+							batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: object.Type == "ImageObject"})
+						}
 					}
 					continue
 				}
 				entry, ok := info[id]
 				if !ok || !entry.Capabilities.RewriteText {
-					if box, ok := objectBoundaryBox(object); ok {
-						batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+					if !paragraphObjectHidden(object) {
+						if box, ok := objectBoundaryBox(object); ok {
+							batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+						}
 					}
 					continue
 				}
 				resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
 				if err != nil {
-					if box, ok := objectBoundaryBox(object); ok {
-						batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+					if !paragraphObjectHidden(object) {
+						if box, ok := objectBoundaryBox(object); ok {
+							batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+						}
 					}
 					continue
 				}
@@ -1419,10 +1782,12 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				}
 				pageCache.resolved[id] = *resolved.TextObject
 				matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(object.TextObject.CTM))
-				cand, valid := e.makeParagraphCandidate(id, entry.Position.Index, entry.Position, *resolved.TextObject, matrix)
+				cand, valid := e.makeParagraphCandidateCached(id, entry.Position.Index, entry.Position, *resolved.TextObject, matrix, synBoldCache)
 				if !valid {
-					if txt := object.TextObject.Text(); strings.TrimSpace(txt) != "" {
-						batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(txt)})
+					if !paragraphObjectHidden(object) {
+						if txt := object.TextObject.Text(); strings.TrimSpace(txt) != "" {
+							batch.obstacles = append(batch.obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(txt)})
+						}
 					}
 					continue
 				}
@@ -1571,7 +1936,7 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				continue
 			}
 			seenTpl[tplKey] = true
-			tplParagraphs, err := e.detectTemplateTextParagraphsContext(ctx, page, tplID, &snapshot, &pageCache, docID, rev)
+			tplParagraphs, err := e.detectTemplateTextParagraphsContext(ctx, page, tplID, &snapshot, &pageCache, synBoldCache, docID, rev)
 			if err != nil {
 				return nil, err
 			}
@@ -1614,9 +1979,9 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 }
 
 // detectTemplateTextParagraphsContext 扫描单个模板页内全部可编辑横排散行文字并聚合为互斥逻辑段落
-// 入参: ctx 取消Context, page 页面索引, tplID 模板标识, snapshot 共享只读事务快照, cache 单页共享选区分析缓存, docID 文档身份, rev 当前修订号
+// 入参: ctx 取消Context, page 页面索引, tplID 模板标识, snapshot 共享只读事务快照, cache 单页共享选区分析缓存, synBoldCache 单页合成粗体局部缓存, docID 文档身份, rev 当前修订号
 // 返回: []TextParagraph 模板内探测到的逻辑段落, error 取消错误
-func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page int, tplID string, snapshot *Editor, cache *textSelectionPageCache, docID editorDocumentIdentity, rev uint64) ([]TextParagraph, error) {
+func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page int, tplID string, snapshot *Editor, cache *textSelectionPageCache, synBoldCache map[paragraphSynBoldKey]bool, docID editorDocumentIdentity, rev uint64) ([]TextParagraph, error) {
 	_, renderer, _, nodes, cleanup, err := e.compositeScopeContext(ctx, page, ObjectPath{Template: tplID})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1699,21 +2064,23 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 		for _, idx := range groupIndexes {
 			member := members[idx]
 			if member.Object.Type != "TextObject" {
-				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+				if !paragraphObjectHidden(member.Object) && member.Bounds.W > 0 && member.Bounds.H > 0 {
 					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: member.Object.Type == "ImageObject"})
 				}
 				continue
 			}
 			if !member.Capabilities.RewriteText {
-				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+				if !paragraphObjectHidden(member.Object) && member.Bounds.W > 0 && member.Bounds.H > 0 {
 					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(member.Object.TextObject.Text())})
 				}
 				continue
 			}
-			cand, valid := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix)
+			cand, valid := e.makeParagraphCandidateCached(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix, synBoldCache)
 			if !valid {
-				if txt := member.Object.TextObject.Text(); strings.TrimSpace(txt) != "" && member.Bounds.W > 0 && member.Bounds.H > 0 {
-					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(txt)})
+				if !paragraphObjectHidden(member.Object) {
+					if txt := member.Object.TextObject.Text(); strings.TrimSpace(txt) != "" && member.Bounds.W > 0 && member.Bounds.H > 0 {
+						obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(txt)})
+					}
 				}
 				continue
 			}
@@ -1980,7 +2347,8 @@ func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[str
 		}
 		seedID = seed.ID
 	}
-	candidates, obstacles, seedPos, err := e.collectParagraphCandidates(page, root, seedID, seedIdx, excluded)
+	synBoldCache := make(map[paragraphSynBoldKey]bool, 8)
+	candidates, obstacles, seedPos, err := e.collectParagraphCandidates(page, root, seedID, seedIdx, excluded, synBoldCache)
 	if err != nil {
 		return TextParagraph{}, err
 	}
@@ -1999,9 +2367,9 @@ func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[str
 }
 
 // collectParagraphCandidates 收集与种子处于同一直接容器的横排候选文字及非文本阻隔范围
-// 入参: page 页面索引, root 父复合路径（顶层为nil）, seedID 顶层种子标识, seedIdx 内部种子序号, excluded 已归属排除集合
+// 入参: page 页面索引, root 父复合路径（顶层为nil）, seedID 顶层种子标识, seedIdx 内部种子序号, excluded 已归属排除集合, synBoldCache 单页合成粗体局部缓存
 // 返回: []paragraphCandidate 候选文字, []paragraphObstacle 非文本阻隔, int 种子候选下标, error 错误信息
-func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID string, seedIdx int, excluded map[string]bool) ([]paragraphCandidate, []paragraphObstacle, int, error) {
+func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID string, seedIdx int, excluded map[string]bool, synBoldCache map[paragraphSynBoldKey]bool) ([]paragraphCandidate, []paragraphObstacle, int, error) {
 	var candidates []paragraphCandidate
 	var obstacles []paragraphObstacle
 	seedPos := -1
@@ -2038,7 +2406,7 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 		for i, member := range members {
 			idx := sameContainer[i]
 			if member.Object.Type != "TextObject" {
-				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+				if !paragraphObjectHidden(member.Object) && member.Bounds.W > 0 && member.Bounds.H > 0 {
 					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: member.Object.Type == "ImageObject"})
 				}
 				continue
@@ -2047,18 +2415,20 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 				if idx == seedIdx {
 					return nil, nil, -1, member.Capabilities.editError()
 				}
-				if member.Bounds.W > 0 && member.Bounds.H > 0 {
+				if !paragraphObjectHidden(member.Object) && member.Bounds.W > 0 && member.Bounds.H > 0 {
 					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(member.Object.TextObject.Text())})
 				}
 				continue
 			}
-			cand, ok := e.makeParagraphCandidate(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix)
+			cand, ok := e.makeParagraphCandidateCached(member.Object.TextObject.ID, idx, member.Position, *member.Object.TextObject, member.Matrix, synBoldCache)
 			if !ok {
 				if idx == seedIdx {
 					return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
 				}
-				if txt := member.Object.TextObject.Text(); strings.TrimSpace(txt) != "" && member.Bounds.W > 0 && member.Bounds.H > 0 {
-					obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(txt)})
+				if !paragraphObjectHidden(member.Object) {
+					if txt := member.Object.TextObject.Text(); strings.TrimSpace(txt) != "" && member.Bounds.W > 0 && member.Bounds.H > 0 {
+						obstacles = append(obstacles, paragraphObstacle{bounds: member.Bounds, isImage: true, isLeader: isLeaderText(txt)})
+					}
 				}
 				continue
 			}
@@ -2088,14 +2458,18 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 		object := layer.Objects[layerIdx]
 		id := editorObjectID(object)
 		if object.Type != "TextObject" {
-			if box, ok := objectBoundaryBox(object); ok {
-				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: object.Type == "ImageObject"})
+			if !paragraphObjectHidden(object) {
+				if box, ok := objectBoundaryBox(object); ok {
+					obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: object.Type == "ImageObject"})
+				}
 			}
 			continue
 		}
 		if excluded != nil && excluded[id] && id != seedID {
-			if box, ok := objectBoundaryBox(object); ok {
-				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+			if !paragraphObjectHidden(object) {
+				if box, ok := objectBoundaryBox(object); ok {
+					obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+				}
 			}
 			continue
 		}
@@ -2107,8 +2481,10 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 				}
 				return nil, nil, -1, fmt.Errorf("seed text object is not editable")
 			}
-			if box, ok := objectBoundaryBox(object); ok {
-				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+			if !paragraphObjectHidden(object) {
+				if box, ok := objectBoundaryBox(object); ok {
+					obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+				}
 			}
 			continue
 		}
@@ -2117,8 +2493,10 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 			if id == seedID {
 				return nil, nil, -1, err
 			}
-			if box, ok := objectBoundaryBox(object); ok {
-				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+			if !paragraphObjectHidden(object) {
+				if box, ok := objectBoundaryBox(object); ok {
+					obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(object.TextObject.Text())})
+				}
 			}
 			continue
 		}
@@ -2130,13 +2508,15 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 			continue
 		}
 		matrix := TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(object.TextObject.CTM))
-		cand, valid := e.makeParagraphCandidate(id, entry.Position.Index, entry.Position, *resolved.TextObject, matrix)
+		cand, valid := e.makeParagraphCandidateCached(id, entry.Position.Index, entry.Position, *resolved.TextObject, matrix, synBoldCache)
 		if !valid {
 			if id == seedID {
 				return nil, nil, -1, fmt.Errorf("seed text object is not horizontal editable text")
 			}
-			if txt := object.TextObject.Text(); strings.TrimSpace(txt) != "" {
-				obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(txt)})
+			if !paragraphObjectHidden(object) {
+				if txt := object.TextObject.Text(); strings.TrimSpace(txt) != "" {
+					obstacles = append(obstacles, paragraphObstacle{bounds: box, isImage: true, isLeader: isLeaderText(txt)})
+				}
 			}
 			continue
 		}
@@ -2158,6 +2538,13 @@ func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID s
 // 入参: id 对象标识, index 序号, pos 容器位置, t 解析后文字对象, m 局部到页面矩阵
 // 返回: paragraphCandidate 候选信息, bool 是否可参与段落聚类
 func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition, t TextObject, m Matrix) (paragraphCandidate, bool) {
+	return e.makeParagraphCandidateCached(id, index, pos, t, m, nil)
+}
+
+// makeParagraphCandidateCached 验证单个文字对象并使用单页局部合成粗体缓存计算精确页面字形范围与基线信息
+// 入参: id 对象标识, index 序号, pos 容器位置, t 解析后文字对象, m 局部到页面矩阵, synBoldCache 单页合成粗体局部缓存
+// 返回: paragraphCandidate 候选信息, bool 是否可参与段落聚类
+func (e *Editor) makeParagraphCandidateCached(id string, index int, pos ObjectPosition, t TextObject, m Matrix, synBoldCache map[paragraphSynBoldKey]bool) (paragraphCandidate, bool) {
 	if t.ReadDirection != 0 || t.CharDirection != 0 || math.Abs(m.b) > 1e-9 || math.Abs(m.c) > 1e-9 || m.a <= 0 || m.d <= 0 {
 		return paragraphCandidate{}, false
 	}
@@ -2227,7 +2614,7 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	sizeMM := t.Size * m.d
 	isSynBold := false
 	if t.Weight == 700 {
-		isSynBold, _ = e.richSynthetic(TextFormat{Font: t.Font, Bold: true})
+		isSynBold = e.paragraphSyntheticBold(t.Font, synBoldCache)
 	}
 	descent := sizeMM * 0.2
 	if _, desc, _ := font.VerticalMetrics(); desc > 0 {
@@ -2241,8 +2628,9 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	autoSpaceHits, autoSpacePairs := 0, 0
 	punctCompHit, hasFullWidthPunct := false, false
 	spaceExtraMin, spaceExtraMax, spaceExtraCount := 0.0, 0.0, 0
-	synBoldHits, synBoldPairs := 0, 0
+	synBoldHits, synBoldPairs, synBoldAboveMin := 0, 0, 0
 	synBoldExtraWidth, lastNonSpaceSynBoldExtra, synBoldFirstExtra := 0.0, 0.0, 0.0
+	maxNonSpaceSynRight := math.Inf(-1)
 	var prevRune rune
 	var prevX, prevAdv float64
 	hasPrevChar := false
@@ -2301,8 +2689,11 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 				}
 			} else if isSynBold && isSyntheticBoldAdvanceRune(prevRune) && !unicode.Is(unicode.Mn, ch) && !unicode.Is(unicode.Cf, ch) && prevAdv > 0 && !(isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) {
 				synBoldPairs++
-				if gap := step - prevAdv; gap >= sizeMM*0.020 && gap <= sizeMM*0.048 {
-					synBoldHits++
+				if gap := step - prevAdv; gap >= sizeMM*0.020 {
+					synBoldAboveMin++
+					if gap <= sizeMM*0.048 {
+						synBoldHits++
+					}
 				}
 			}
 			if !unicode.IsSpace(prevRune) && (isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) && prevAdv > 0 && step > 0 && step < prevAdv*0.92 {
@@ -2339,6 +2730,9 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 			pendingSpaceCount = 0
 			lastNonSpacePt, lastNonSpaceAdv, lastNonSpaceRune = pt, adv, ch
 			lastNonSpaceSynBoldExtra = chSynBoldExtra
+			if synRight := px + adv + chSynBoldExtra; synRight > maxNonSpaceSynRight {
+				maxNonSpaceSynRight = synRight
+			}
 			nonSpaceBounds = unionTextBox(nonSpaceBounds, charBox)
 		}
 	}
@@ -2380,6 +2774,10 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	lx, ly := m.Transform(endPt.X, endPt.Y)
 	lastRight := lx + endAdv
 	right := math.Max(lastRight, effBounds.X+effBounds.W)
+	synBoldRightExtra := 0.0
+	if isSynBold && maxNonSpaceSynRight > right {
+		synBoldRightExtra = maxNonSpaceSynRight - right
+	}
 	hangRight := right
 	if !multiLine && isHangingEndPunct(lastNonSpaceRune) && lx < right {
 		hangRight = lx
@@ -2433,8 +2831,10 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		synBold:               isSynBold,
 		synBoldHits:           synBoldHits,
 		synBoldPairs:          synBoldPairs,
+		synBoldAboveMin:       synBoldAboveMin,
 		synBoldExtraWidth:     synBoldExtraWidth,
 		synBoldLastExtra:      lastNonSpaceSynBoldExtra,
+		synBoldRightExtra:     synBoldRightExtra,
 		synBoldFirstExtra:     synBoldFirstExtra,
 		synBoldFirstUnitExtra: synBoldFirstUnitExtra,
 	}, true
@@ -2478,72 +2878,11 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			runByKey[key] = analysis.RichText.Runs[i].Format
 		}
 	}
-	synBoldHits, synBoldPairs := 0, 0
-	for i := range lines {
-		for _, item := range lines[i].items {
-			synBoldHits += item.synBoldHits
-			synBoldPairs += item.synBoldPairs
-		}
-	}
-	synBoldAdvance := synBoldHits > 0 && synBoldHits*2 >= synBoldPairs
+	synBoldAdvance := detectParagraphSyntheticBold(lines)
 	if synBoldAdvance {
 		lines = applySyntheticBoldLines(lines)
 	}
-	paraLeft := lines[0].minLeft
-	paraRight := lines[0].right
-	top := lines[0].bounds.Y
-	bottom := lines[0].bounds.Y + lines[0].bounds.H
-	maxSize := lines[0].size
-	totalLines := lines[0].lineCount
-	for _, line := range lines[1:] {
-		if line.minLeft < paraLeft {
-			paraLeft = line.minLeft
-		}
-		if line.right > paraRight {
-			paraRight = line.right
-		}
-		if line.bounds.Y < top {
-			top = line.bounds.Y
-		}
-		if line.bounds.Y+line.bounds.H > bottom {
-			bottom = line.bounds.Y + line.bounds.H
-		}
-		if line.size > maxSize {
-			maxSize = line.size
-		}
-		totalLines += line.lineCount
-	}
-	firstIndent := 0.0
-	if len(lines) >= 2 {
-		bodyLeft := lines[1].minLeft
-		for _, line := range lines[2:] {
-			if line.minLeft < bodyLeft {
-				bodyLeft = line.minLeft
-			}
-		}
-		bodyAligned := true
-		for _, line := range lines[1:] {
-			if math.Abs(line.minLeft-bodyLeft) > maxSize*0.65 {
-				bodyAligned = false
-				break
-			}
-		}
-		if bodyAligned && lines[0].left-bodyLeft >= maxSize*0.75 && lines[0].left-bodyLeft <= maxSize*2.8 {
-			skipFirstIndent := false
-			if len(lines) == 2 {
-				l0, l1 := lines[0], lines[1]
-				rightAlignedShort := math.Abs(l0.right-l1.right) <= maxSize*0.18 && l1.right-l1.minLeft < maxSize*18 && !endsWithSentencePunctuation(l1.text)
-				centeredShort := math.Abs((l0.minLeft+l0.right)/2-(l1.minLeft+l1.right)/2) <= maxSize*0.18 && l1.right-l0.right >= maxSize*0.5
-				if rightAlignedShort || centeredShort {
-					skipFirstIndent = true
-				}
-			}
-			if !skipFirstIndent {
-				firstIndent = math.Round((lines[0].left-bodyLeft)*100) / 100
-				paraLeft = bodyLeft
-			}
-		}
-	}
+	paraLeft, paraRight, top, bottom, maxSize, totalLines, firstIndent := paragraphBoundsAndIndent(lines)
 	lineHeight := 0.0
 	if len(lines) >= 2 {
 		sumDy, count := 0.0, 0

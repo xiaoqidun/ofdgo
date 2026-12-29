@@ -762,6 +762,9 @@ func (r *xpsPageRenderer) DrawObject(object *GraphicObject, state RenderState) e
 	if err := r.session.sessionErr(); err != nil {
 		return err
 	}
+	if state.Hidden {
+		return nil
+	}
 	switch object.Type {
 	case "PathObject":
 		return r.drawPathObject(*object.PathObject, state)

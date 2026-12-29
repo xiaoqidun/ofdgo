@@ -569,13 +569,6 @@ func (s *Server) handleFormatFailure(id int32, jobCtx context.Context, declaredF
 	return statusClientDocumentFormatError
 }
 
-// spoolPayload 将HTTP流中的文档载荷按可选字节配额流式写入临时文件，实时响应取消并清理临时文件
-// 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数（0表示不限制）
-// 返回: int64 本次写入字节数, error 写入、取消或超限错误
-func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, appendMode bool, limit int64) (int64, error) {
-	return s.spoolPayloadWithLimit(ctx, path, r, appendMode, limit, limit != 0)
-}
-
 // spoolPayloadWithLimit 按显式限流开关将文档载荷流式写入临时文件，剩余配额为0时仍允许0字节EOF收尾
 // 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 剩余允许写入字节数, hasLimit 是否启用配额上限
 // 返回: int64 本次写入字节数, error 写入、取消或超限错误

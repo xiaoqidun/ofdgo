@@ -218,38 +218,6 @@ func readBoxFromOp(op platformValue, nestedKey string) (ofdgo.Box, bool, error) 
 	return ofdgo.Box{X: x, Y: y, W: w, H: h}, true, nil
 }
 
-// setGraphicObjectVisible 就地修改图形对象的显隐标志指针
-// 入参: object 图形对象指针, visible 目标可见状态
-// 返回: error 不支持的类型错误
-func setGraphicObjectVisible(object *ofdgo.GraphicObject, visible bool) error {
-	v := visible
-	switch object.Type {
-	case "TextObject":
-		if object.TextObject == nil {
-			return fmt.Errorf("text object is nil")
-		}
-		object.TextObject.Visible = &v
-	case "PathObject":
-		if object.PathObject == nil {
-			return fmt.Errorf("path object is nil")
-		}
-		object.PathObject.Visible = &v
-	case "ImageObject":
-		if object.ImageObject == nil {
-			return fmt.Errorf("image object is nil")
-		}
-		object.ImageObject.Visible = &v
-	case "CompositeObject":
-		if object.CompositeObject == nil {
-			return fmt.Errorf("composite object is nil")
-		}
-		object.CompositeObject.Visible = &v
-	default:
-		return fmt.Errorf("unsupported object type %q for visible", object.Type)
-	}
-	return nil
-}
-
 // applyBatchIDStepDetail 按单步结构变换映射对象标识并指示对象是否仍然存活
 // 入参: step 单步结构变换规则, id 待变换对象标识
 // 返回: string 变换后的对象标识, bool 是否未删除存活
@@ -645,6 +613,10 @@ func (e *businessEngine) parseBatchAppearance(op platformValue) (ofdgo.ObjectApp
 		src = nested
 	}
 	style := e.objectStyle(src)
+	if vField := src.Get("visible"); !isNilValue(vField) && vField.Type() == platformTypeBoolean {
+		v := vField.Bool()
+		style.Visible = &v
+	}
 	if style.Alpha == nil {
 		if f, ok, err := readFiniteFloat(src.Get("opacity"), "opacity"); err != nil {
 			return ofdgo.ObjectAppearance{}, err
@@ -1958,14 +1930,16 @@ func (e *businessEngine) applySelectionAppearance(page int, paths []ofdgo.Object
 	})
 }
 
-// applyBatchVisibleOp 在事务中修改顶层对象、复合子路径、模板及批注路径的显隐状态
+// applyBatchVisibleOp 在事务中无损修改顶层对象、复合子路径、模板及批注路径的显隐状态
 // 入参: page 页码, ids 对象ID列表, scope 作用域, visible 目标可见状态
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchVisibleOp(page int, ids []string, scope objectOpScope, visible bool) error {
-	alpha := 0
-	if visible {
-		alpha = 255
+	for _, id := range ids {
+		if strings.HasPrefix(id, "signature:") {
+			return fmt.Errorf("signature %q does not support visible", id)
+		}
 	}
+	style := ofdgo.ObjectStyle{Visible: &visible}
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
 		if err != nil {
@@ -1975,57 +1949,16 @@ func (e *businessEngine) applyBatchVisibleOp(page int, ids []string, scope objec
 		if err != nil {
 			return err
 		}
-		return e.currentEditor.StyleCompositeObjects(page, path, indexes, ofdgo.ObjectStyle{Alpha: &alpha})
+		return e.currentEditor.StyleCompositeObjects(page, path, indexes, style)
 	}
 	if scope.mode == "selection" {
-		var topIDs []string
-		var scopedIDs []string
-		for _, id := range ids {
-			if strings.HasPrefix(id, "signature:") {
-				return fmt.Errorf("signature %q does not support visible", id)
-			}
-			if strings.Contains(id, "/") || strings.HasPrefix(id, "annotation:") || strings.HasPrefix(id, "template:") {
-				scopedIDs = append(scopedIDs, id)
-			} else {
-				topIDs = append(topIDs, id)
-			}
-		}
-		for _, id := range topIDs {
-			object, err := e.currentEditor.Object(page, id)
-			if err != nil {
-				return err
-			}
-			if err := setGraphicObjectVisible(&object, visible); err != nil {
-				return err
-			}
-			if err := e.currentEditor.UpdateObject(page, id, object); err != nil {
-				return err
-			}
-		}
-		if len(scopedIDs) > 0 {
-			paths, err := e.editorTargetPaths(scopedIDs)
-			if err != nil {
-				return err
-			}
-			if err := e.currentEditor.StyleTargets(page, paths, ofdgo.ObjectStyle{Alpha: &alpha}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, id := range ids {
-		object, err := e.currentEditor.Object(page, id)
+		paths, err := e.editorTargetPaths(ids)
 		if err != nil {
 			return err
 		}
-		if err := setGraphicObjectVisible(&object, visible); err != nil {
-			return err
-		}
-		if err := e.currentEditor.UpdateObject(page, id, object); err != nil {
-			return err
-		}
+		return e.currentEditor.StyleTargets(page, paths, style)
 	}
-	return nil
+	return e.currentEditor.StyleObjects(page, ids, style)
 }
 
 // applyBatchActionsOp 在事务中替换指定对象列表的动作集合

@@ -1725,6 +1725,9 @@ func ooxCollectOFDPageComments(ctx context.Context, reader *Reader, pageID strin
 	}
 	var out []ooxExtractedComment
 	for _, an := range annots {
+		if an.Visible != nil && !*an.Visible {
+			continue
+		}
 		typ := strings.ToLower(strings.TrimSpace(an.Type))
 		sub := strings.ToLower(strings.TrimSpace(an.Subtype))
 		if typ == "link" || typ == "watermark" || typ == "stamp" {

@@ -996,7 +996,25 @@ func (r *Renderer) compositeUnitObjectCount(unit CompositeGraphicUnit, reference
 		}
 		for member := range current.objects() {
 			switch member.Type {
+			case "TextObject":
+				if member.TextObject != nil && member.TextObject.Visible != nil && !*member.TextObject.Visible {
+					continue
+				}
+				count++
+			case "PathObject":
+				if member.PathObject != nil && member.PathObject.Visible != nil && !*member.PathObject.Visible {
+					continue
+				}
+				count++
+			case "ImageObject":
+				if member.ImageObject != nil && member.ImageObject.Visible != nil && !*member.ImageObject.Visible {
+					continue
+				}
+				count++
 			case "CompositeObject":
+				if member.CompositeObject == nil || member.CompositeObject.Visible != nil && !*member.CompositeObject.Visible {
+					continue
+				}
 				if member.CompositeObject.ResourceID != "" {
 					if ref := r.compositeDefinition(member.CompositeObject.ResourceID); ref != nil && !references[ref] && !seen[ref] {
 						if seen == nil {

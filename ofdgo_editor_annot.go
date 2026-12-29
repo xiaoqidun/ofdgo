@@ -23,6 +23,7 @@ import (
 	"math"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -306,6 +307,35 @@ func (e *Editor) MoveAnnotations(index int, ids []string, dx, dy float64) error 
 // 返回: error 错误信息
 func (e *Editor) DeleteAnnotations(index int, ids []string) error {
 	return e.editAnnotations(index, ids, func([]byte, *editorXML) ([]byte, error) { return nil, nil })
+}
+
+// setAnnotationsVisible 原子修改同页注解的原生Visible属性，保留外观子图元、原Alpha及未知扩展
+// 入参: index 页面索引, ids 不重复的注解标识, visible 目标可见状态
+// 返回: error 标识或编辑错误
+func (e *Editor) setAnnotationsVisible(index int, ids []string, visible bool) error {
+	return e.editAnnotations(index, ids, func(data []byte, node *editorXML) ([]byte, error) {
+		standalone, err := editorXMLStandalone(data[node.start:node.end], node)
+		if err != nil {
+			return nil, err
+		}
+		var annotation Annotation
+		if err := xml.Unmarshal(standalone, &annotation); err != nil {
+			return nil, err
+		}
+		current := annotation.Visible == nil || *annotation.Visible
+		if current == visible && (visible && annotation.Visible == nil || annotation.Visible != nil && *annotation.Visible == visible) {
+			return data[node.start:node.end], nil
+		}
+		root, err := parseEditorXML(standalone)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := editorXMLAttribute(standalone, root, "Visible", strconv.FormatBool(visible))
+		if err != nil {
+			return nil, err
+		}
+		return editorAnnotationDate(updated)
+	})
 }
 
 // CaptureAnnotations 捕获注解选区，保留未知字段、外观及动作

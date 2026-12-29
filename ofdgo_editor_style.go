@@ -25,10 +25,12 @@ import (
 )
 
 // ObjectStyle 对象外观，nil字段保持原值，颜色的Alpha为nil时保留原颜色透明度
+// Visible为nil时保留原值，为false时隐藏对象且保留原Alpha不透明度
 // StyleObjects使用对象坐标毫米，StyleCompositeObjects的线宽、虚线长度及偏移使用页面毫米
 // Cap为端点样式，Join为转角样式，MiterLimit为尖角截断值，DashPattern为虚线间隔序列
 type ObjectStyle struct {
 	Alpha       *int
+	Visible     *bool
 	Fill        *bool
 	Stroke      *bool
 	FillColor   *FillColor
@@ -1255,9 +1257,17 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 		if style.Alpha != nil {
 			object.ImageObject.Alpha = style.Alpha
 		}
+		if style.Visible != nil {
+			v := *style.Visible
+			object.ImageObject.Visible = &v
+		}
 	case "CompositeObject":
 		if style.Alpha != nil {
 			object.CompositeObject.Alpha = style.Alpha
+		}
+		if style.Visible != nil {
+			v := *style.Visible
+			object.CompositeObject.Visible = &v
 		}
 	case "TextObject", "PathObject":
 		var path PathObject
@@ -1312,8 +1322,16 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 		}
 		if object.Type == "TextObject" {
 			updated := object.TextObject.withPathStyle(path)
+			if style.Visible != nil {
+				v := *style.Visible
+				updated.Visible = &v
+			}
 			object.TextObject = &updated
 		} else {
+			if style.Visible != nil {
+				v := *style.Visible
+				path.Visible = &v
+			}
 			object.PathObject = &path
 		}
 	default:

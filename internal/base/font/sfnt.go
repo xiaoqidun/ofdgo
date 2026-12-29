@@ -156,7 +156,6 @@ type sfntCmap struct {
 	mapping                    map[rune]uint16
 	groups                     []byte
 	format4                    *sfntCmapFormat4
-	entries                    uint64
 	duplicate                  bool
 }
 
@@ -385,9 +384,8 @@ func readSFNTCmaps(data []byte) ([]sfntCmap, error) {
 			case 0:
 				parseCmapFormat0(sub, cmap.mapping)
 			case 4:
-				if f4, entries, ok := parseSFNTFormat4(sub); ok {
+				if f4, ok := parseSFNTFormat4(sub); ok {
 					cmap.format4 = f4
-					cmap.entries = entries
 					cmap.mapping = nil
 				} else {
 					parseCmapFormat4(sub, cmap.mapping)
@@ -411,10 +409,6 @@ func readSFNTCmaps(data []byte) ([]sfntCmap, error) {
 						}
 						if cmap.groups != nil {
 							cmap.mapping = nil
-							for offset := 0; offset+12 <= len(cmap.groups); offset += 12 {
-								group := cmap.groups[offset:]
-								cmap.entries += format12GroupValidCount(binary.BigEndian.Uint32(group), binary.BigEndian.Uint32(group[4:]), binary.BigEndian.Uint32(group[8:]))
-							}
 						}
 					}
 				}
@@ -443,12 +437,12 @@ func readSFNTCmaps(data []byte) ([]sfntCmap, error) {
 	return result, nil
 }
 
-// parseSFNTFormat4 校验有序cmap format 4原始段表并统计有效映射数，无序时回退展开表
+// parseSFNTFormat4 校验有序cmap format 4原始段表，无序时回退展开表
 // 入参: sub Format4子表字节
-// 返回: *sfntCmapFormat4 原始段表视图, uint64 有效映射数, bool 是否支持二分查找
-func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, uint64, bool) {
+// 返回: *sfntCmapFormat4 原始段表视图, bool 是否支持二分查找
+func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, bool) {
 	if len(sub) < 16 {
-		return nil, 0, false
+		return nil, false
 	}
 	length := int(binary.BigEndian.Uint16(sub[2:4]))
 	if length > len(sub) {
@@ -460,47 +454,21 @@ func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, uint64, bool) {
 	deltaPos := startPos + segCount*2
 	rangePos := deltaPos + segCount*2
 	if segCount == 0 || rangePos+segCount*2 > length {
-		return nil, 0, false
+		return nil, false
 	}
-	var entries uint64
 	hasPrev := false
 	var prevEnd uint16
 	for i := range segCount {
 		end := binary.BigEndian.Uint16(sub[endPos+i*2:])
 		start := binary.BigEndian.Uint16(sub[startPos+i*2:])
 		if start > end {
-			return nil, 0, false
+			return nil, false
 		}
 		if hasPrev && start <= prevEnd {
-			return nil, 0, false
+			return nil, false
 		}
 		hasPrev = true
 		prevEnd = end
-		if start == 0xFFFF && end == 0xFFFF {
-			continue
-		}
-		delta := binary.BigEndian.Uint16(sub[deltaPos+i*2:])
-		rangeOffsetPos := rangePos + i*2
-		rangeOffset := binary.BigEndian.Uint16(sub[rangeOffsetPos:])
-		if rangeOffset == 0 {
-			span := uint64(end) - uint64(start) + 1
-			zeroCode := uint16(0 - delta)
-			if zeroCode >= start && zeroCode <= end {
-				span--
-			}
-			entries += span
-			continue
-		}
-		for c := uint32(start); c <= uint32(end); c++ {
-			gidPos := rangeOffsetPos + int(rangeOffset) + int(c-uint32(start))*2
-			if gidPos+2 > length {
-				continue
-			}
-			gid := binary.BigEndian.Uint16(sub[gidPos:])
-			if gid != 0 && uint16(gid+delta) != 0 {
-				entries++
-			}
-		}
 	}
 	return &sfntCmapFormat4{
 		data:     sub[:length],
@@ -509,7 +477,7 @@ func parseSFNTFormat4(sub []byte) (*sfntCmapFormat4, uint64, bool) {
 		startPos: startPos,
 		deltaPos: deltaPos,
 		rangePos: rangePos,
-	}, entries, true
+	}, true
 }
 
 // format12GroupValidCount 按区间算术统计单个格式12分组内的有效非零映射数，精确排除代理区
@@ -630,16 +598,6 @@ func (f *SFNT) BeginGlyphBatch() func() {
 	return nopFontRelease
 }
 
-// CmapEntries 返回各编码记录的映射项总数，共享子表按记录分别计数
-// 返回: uint64 用于缓存预算的映射项数量
-func (f *SFNT) CmapEntries() uint64 {
-	var count uint64
-	for _, cmap := range f.cmaps {
-		count += uint64(len(cmap.mapping)) + cmap.entries
-	}
-	return count
-}
-
 // HasUnicodeCmap 判断字体是否包含常规Unicode字符映射子表
 // 返回: bool 是否含Unicode子表
 func (f *SFNT) HasUnicodeCmap() bool {
@@ -671,16 +629,6 @@ func (f *SFNT) GlyphIndex(char rune) uint16 {
 		return blk[uint32(char)&0xFF]
 	}
 	return f.lookupCmap(char)
-}
-
-// GlyphToUnicode 返回指定字形在Unicode优先级编码表下对应的全部字符
-// 入参: gid 字形编号
-// 返回: []rune 排序后的字符列表
-func (f *SFNT) GlyphToUnicode(gid uint16) []rune {
-	if f == nil {
-		return nil
-	}
-	return f.glyphCharacters(gid)
 }
 
 // LookupGlyphUnicode 按需反查单个字形对应的最小Unicode码点，高频调用时自适应构建紧凑直查表且不触发完整反向表
