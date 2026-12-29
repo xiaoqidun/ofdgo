@@ -16,6 +16,7 @@ package image
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -24,7 +25,10 @@ import (
 	"io"
 	"math/bits"
 
+	"github.com/xiaoqidun/j2kgo"
+	"github.com/xiaoqidun/jbig2"
 	"github.com/xiaoqidun/jxlgo"
+	"github.com/xiaoqidun/jxrgo"
 )
 
 // bmpColorMask 保存一个BMP颜色分量的位域位置和取值范围
@@ -39,12 +43,26 @@ type bmpColorMask struct {
 // 返回: image.Config 图片配置, string 图片格式, error 头部错误
 func DecodeConfig(input io.Reader) (image.Config, string, error) {
 	if raw, ok := input.(interface{ Bytes() []byte }); ok {
-		if data := raw.Bytes(); IsJXL(data) {
+		data := raw.Bytes()
+		if IsJXR(data) {
+			cfg, err := DecodeJXRConfigContext(context.Background(), data)
+			return cfg, "jxr", err
+		}
+		if IsJXL(data) {
 			info, err := jxlgo.DecodeInfoBytes(context.Background(), data, jxlDecodeOptions(0, ignoreJXLWarning))
 			if err != nil {
 				return image.Config{}, "jxl", err
 			}
 			return image.Config{ColorModel: color.NRGBA64Model, Width: info.Width, Height: info.Height}, "jxl", nil
+		}
+		if IsJ2K(data) {
+			format, _ := j2kFormat(data)
+			cfg, err := j2kgo.DecodeConfigContext(context.Background(), bytes.NewReader(data), nil)
+			return cfg, format, err
+		}
+		if IsJBIG2(data) {
+			cfg, err := DecodeJBIG2ConfigContext(context.Background(), data)
+			return cfg, "jbig2", err
 		}
 	}
 	buffer := bufio.NewReader(input)
@@ -57,12 +75,37 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 		size := layout.DisplaySize()
 		return image.Config{Width: size.X, Height: size.Y}, "tiff", nil
 	}
+	if IsJXR(prefix) {
+		ctx := context.Background()
+		dec, err := jxrgo.NewDecoder(ctx, buffer, jxrDecodeOptions(0, ignoreJXRWarning))
+		if err != nil {
+			return image.Config{}, "jxr", err
+		}
+		defer func() { _ = dec.Close() }()
+		target, owned, _, err := selectPrimaryJXR(ctx, dec)
+		if err != nil {
+			return image.Config{}, "jxr", err
+		}
+		if owned {
+			defer func() { _ = target.Close() }()
+		}
+		return target.Config(), "jxr", nil
+	}
 	if IsJXL(prefix) {
 		info, err := jxlgo.DecodeInfo(context.Background(), buffer, jxlDecodeOptions(0, ignoreJXLWarning))
 		if err != nil {
 			return image.Config{}, "jxl", err
 		}
 		return image.Config{ColorModel: color.NRGBA64Model, Width: info.Width, Height: info.Height}, "jxl", nil
+	}
+	if IsJ2K(prefix) {
+		format, _ := j2kFormat(prefix)
+		cfg, err := j2kgo.DecodeConfigContext(context.Background(), buffer, nil)
+		return cfg, format, err
+	}
+	if IsJBIG2(prefix) {
+		cfg, err := jbig2.DecodeConfigWithOptions(buffer, &jbig2.DecodeOptions{Context: context.Background()})
+		return cfg, "jbig2", err
 	}
 	if len(prefix) == 34 && string(prefix[:2]) == "BM" {
 		header := binary.LittleEndian.Uint32(prefix[14:18])

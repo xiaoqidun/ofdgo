@@ -2561,12 +2561,12 @@ el.credentialsForm.addEventListener("submit", async event => {
 el.togglePagesButton.addEventListener("click", () => toggleSidebar("pages"));
 el.toggleMetaButton.addEventListener("click", () => toggleSidebar("meta"));
 el.pagesTab.addEventListener("click", () => showNavigation(el.pagesTab));
-el.annotationsTab.addEventListener("click", () => showNavigation(el.annotationsTab));
+el.annotationsTab.addEventListener("click", () => focusAnnotations());
 el.annotationsList.addEventListener("scroll", () => {
 	if (!el.annotationsPanel.hidden && annotationList.view === state.annotationSummary?.view) state.annotationFilter.top = el.annotationsList.scrollTop;
 });
 el.annotationsFilter.addEventListener("input", () => { state.annotationFilter.query = el.annotationsFilter.value; state.annotationFilter.top = 0; renderAnnotationSummary(); });
-el.annotationsKind.addEventListener("change", () => { state.annotationFilter.kind = el.annotationsKind.value; state.annotationFilter.top = 0; renderAnnotationSummary(); });
+el.annotationsKind.addEventListener("change", () => { state.annotationFilter.kind = el.annotationsKind.value; syncAnnotationsKindState(); state.annotationFilter.top = 0; renderAnnotationSummary(); });
 el.versionExport.addEventListener("click", exportManagedVersion);
 editorClick(settingsElements.Button, () => openDocumentSettings(), false, false);
 editorClick(el.invoiceButton, () => openDocumentSettings(true), false, false);
@@ -2929,7 +2929,18 @@ if (nativeHost) document.title = "OFDGo - OFD编辑器";
 documentTab();
 renderDocumentTabs();
 el.documentNewTab.addEventListener("click", openEmptyDocumentTab);
-updateSidebarState();
+if (COMPACT_LAYOUT.matches) {
+	const root = document.documentElement;
+	const switching = !root.hasAttribute("data-theme-switching");
+	if (switching) root.setAttribute("data-theme-switching", "");
+	updateSidebarState();
+	if (switching) {
+		void root.offsetHeight;
+		root.removeAttribute("data-theme-switching");
+	}
+} else {
+	updateSidebarState();
+}
 boot();
 
 function editableTextControl(target) {
@@ -4691,10 +4702,17 @@ function flushPendingViewDetach(clearDOM = false) {
 		return;
 	}
 	workspace.pendingViewDetach = null;
+	if (pending.clearHighlightsPending) {
+		clearSearchHighlights();
+		clearRegionHighlights();
+	}
 	if (!pending.discard && !pending.tab.closed) {
 		pageView.stashVisiblePagesForTabSwitch(pending.state, pending.snapshot);
 	}
 	pageView.releasePendingTabSwitchStash(pending.snapshot);
+	if (pending.assistantPending && isForegroundDocument(pending.assistantPending)) {
+		assistantFeature?.switchSession(pending.assistantPending.id);
+	}
 	if (pending.sidePanelsPending && isForegroundDocument(pending.sidePanelsPending)) {
 		resetTabSidePanels(pending.sidePanelsPending, pending.searchReset);
 	}
@@ -4720,6 +4738,7 @@ function resetTabSidePanels(tab = documentTab(), searchReset = null) {
 		el.annotationsCount.textContent = "0 / 0";
 		el.annotationsKind.replaceChildren(new Option("全部", ""));
 	}
+	syncAnnotationsKindState();
 	el.annotationsFilter.value = target.annotationFilter.query;
 	el.searchInput.value = searchReset === "all" ? "" : (tab.view?.search || "");
 	el.replaceInput.value = searchReset === "all" ? "" : (tab.view?.replace || "");
@@ -4754,12 +4773,14 @@ function attachDocumentTab(tab) {
 	if (state.annotationSummary && !state.annotationSummary.loading) state.annotationSummary.seq = state.openSeq;
 	el.attachmentDialog.attachmentEdit = tab.attachmentEdit ? {...tab.attachmentEdit, openSeq: state.openSeq} : null;
 	tableController.syncTabOpenSeq(tab);
-	assistantFeature?.switchSession(tab.id);
 	el.pageFrame.style.visibility = "";
-	clearSearchHighlights();
-	clearRegionHighlights();
 	const willMountDocument = Boolean(state.doc && !tab.opening && !tab.error && !(state.wasmExited && state.editorInfo));
 	const deferSidePanels = Boolean(willMountDocument && workspace.pendingViewDetach);
+	if (!deferSidePanels) {
+		assistantFeature?.switchSession(tab.id);
+		clearSearchHighlights();
+		clearRegionHighlights();
+	}
 	if (!willMountDocument) {
 		clearDocumentViewDOM();
 	} else {
@@ -4769,6 +4790,8 @@ function attachDocumentTab(tab) {
 	state.searchOptions = { caseSensitive: false, wholeWord: false, regex: false, crossLine: false, ...(tab.view?.searchOptions || state.searchOptions || {}) };
 	if (deferSidePanels) {
 		workspace.pendingViewDetach.sidePanelsPending = tab;
+		workspace.pendingViewDetach.assistantPending = tab;
+		workspace.pendingViewDetach.clearHighlightsPending = true;
 	} else {
 		resetTabSidePanels(tab);
 	}
@@ -6375,6 +6398,11 @@ async function toggleEditor(options = {}) {
 				for (const [pageIdx, page] of [...state.pageCache]) {
 					if (!Array.isArray(page.objects) || !page.hasEditorObjects || !page.hasObjectIDs) state.pageCache.delete(pageIdx);
 				}
+			} else if (state.pageWindow) {
+				syncThumbnailEditingState();
+				pageView.invalidateViewportMetrics(state.pageWindow);
+				pageView.applyFit(false);
+				pageView.restoreScaleAnchor(anchor);
 			}
 			if (state.renderMode !== "svg") {
 				state.pageCache.clear();
@@ -6403,6 +6431,12 @@ async function toggleEditor(options = {}) {
 				updateControls({ immediate: true });
 				renderOutlines(false);
 				renderMeta(true);
+				if (state.pageWindow) {
+					syncThumbnailEditingState();
+					pageView.invalidateViewportMetrics(state.pageWindow);
+					pageView.applyFit(false);
+					pageView.restoreScaleAnchor(anchor);
+				}
 				if (state.renderMode !== "svg") {
 					state.pageCache.clear();
 				}
@@ -9957,6 +9991,10 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 			cancelScheduledObjectControlsUpdate();
 			canvasEditor.closeText(true);
 		}
+		const closingCommittingCrop = Boolean(canvasEditor.crop?.committing);
+		if (closingCommittingCrop) {
+			canvasEditor.closeCrop(true);
+		}
 		const pendingForPage = canvasEditor.pendingSelection?.index === index;
 		if (clearSelection) {
 			if (pendingForPage) {
@@ -9968,7 +10006,7 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 				canvasEditor.pendingSelection = pending;
 			}
 		}
-		pageView.mountPageSVG(index, page, openSeq, null, { patch: inPlace, dirtyObjectIds: options.dirtyObjectIds || null });
+		pageView.mountPageSVG(index, page, openSeq, null, { patch: inPlace, dirtyObjectIds: closingCommittingCrop ? null : (options.dirtyObjectIds || null) });
 		if (clearSelection && pendingForPage && canvasEditor.pendingSelection) {
 			const pending = canvasEditor.pendingSelection;
 			canvasEditor.clearSelection();
@@ -10622,9 +10660,16 @@ function updateSidebarState() {
 }
 
 function syncLayoutMode(event) {
+	const root = document.documentElement;
+	const switching = !root.hasAttribute("data-theme-switching");
+	if (switching) root.setAttribute("data-theme-switching", "");
 	state.showPages = !event.matches;
 	state.showMeta = !event.matches;
 	updateSidebarState();
+	if (switching) {
+		void root.offsetHeight;
+		root.removeAttribute("data-theme-switching");
+	}
 	resizeViewer();
 }
 
@@ -19327,6 +19372,18 @@ async function focusSearch(direction = 0) {
 	el.searchInput.select();
 }
 
+function focusAnnotations() {
+	showNavigation(el.annotationsTab);
+	if (!el.annotationsFilter.disabled && !formDialogOpen()) {
+		el.annotationsFilter.focus({ preventScroll: true });
+		el.annotationsFilter.select();
+	}
+}
+
+function syncAnnotationsKindState() {
+	el.annotationsKind.dataset.filtered = String(Boolean(el.annotationsKind.value));
+}
+
 function showNavigation(selected) {
 	if (workspace.pendingViewDetach?.sidePanelsPending && isForegroundDocument(workspace.pendingViewDetach.sidePanelsPending)) {
 		const pending = workspace.pendingViewDetach;
@@ -19335,6 +19392,7 @@ function showNavigation(selected) {
 		resetTabSidePanels(pendingTab, pending.searchReset);
 	}
 	if (selected !== el.annotationsTab) cancelAnnotationSummary(documentTab());
+	const switched = selected.getAttribute("data-selected") !== "true" || (selected === el.pagesTab && el.pageList.hidden);
 	for (const [tab, panel] of [[el.pagesTab, el.pageList], [el.outlinesTab, el.outlineList], [el.annotationsTab, el.annotationsPanel], [el.searchTab, el.searchPanel]]) {
 		if (tab.getAttribute("data-selected") === "true" && tab !== selected) {
 			const currentTop = tab === el.outlinesTab ? outlineVirtualHost.scrollTop : el.navigationContent.scrollTop;
@@ -19351,7 +19409,7 @@ function showNavigation(selected) {
 	el.navigationContent.scrollTop = selected === el.outlinesTab ? 0 : (state.navigationScroll.get(selected) || 0);
 	if (selected === el.pagesTab) {
 		pageView.syncThumbnailWindow();
-		if (state.doc) pageView.revealThumbnail(state.pageIndex);
+		if (state.doc && switched) pageView.revealThumbnail(state.pageIndex);
 	}
 	if (selected === el.outlinesTab) {
 		const savedTop = state.navigationScroll.get(el.outlinesTab) ?? state.outlineView?.top ?? 0;
@@ -19403,6 +19461,7 @@ async function loadAnnotationSummary() {
 		el.annotationsKind.replaceChildren(new Option("全部", ""));
 		if (state.annotationSummary?.scope !== scope) state.annotationSummary = null;
 	}
+	syncAnnotationsKindState();
 	el.annotationsFilter.value = state.annotationFilter.query;
 	const seq = state.openSeq;
 	if (sameAnnotationSummaryFingerprint(state.annotationSummary, fp) && !state.annotationSummary.loading) {
@@ -19459,7 +19518,12 @@ async function loadAnnotationSummary() {
 			state.annotationSummaryPending = null;
 			if (!previous && state.annotationSummary === summary) state.annotationSummary = null;
 			if (isForegroundDocument(tab)) {
-				el.annotationsStatus.textContent = error.name === "AbortError" ? "" : error.message;
+				if (error.name === "AbortError") {
+					el.annotationsStatus.textContent = "";
+				} else {
+					el.annotationsStatus.textContent = "失败";
+					showError(error, false);
+				}
 				el.annotationsCount.textContent = "0 / 0";
 			}
 		}
@@ -19479,6 +19543,7 @@ function renderAnnotationSummary(reset = false) {
 		if (![...el.annotationsKind.options].some(option => option.value === state.annotationFilter.kind)) state.annotationFilter.kind = "";
 		el.annotationsKind.value = state.annotationFilter.kind;
 	}
+	syncAnnotationsKindState();
 	const query = state.annotationFilter.query.trim().toLocaleLowerCase();
 	const kind = state.annotationFilter.kind;
 	const previous = summary.view;
@@ -19617,7 +19682,6 @@ function renderOutlines(reset = true) {
 	el.outlineList.replaceChildren();
 	state.outlinesDirty = true;
 	const target = selected && !selected.hidden ? selected : el.pagesTab;
-	if (target === el.outlinesTab) mountOutlines();
 	if (target !== el.outlinesTab) el.navigationContent.scrollTop = scrollTop;
 	showNavigation(target);
 }
@@ -24526,7 +24590,33 @@ async function flushAIBatch(tab, end = false) {
 			const rendered = Boolean(pageView.pageShell(dest)?.classList.contains("rendered"));
 			const alreadyVisible = rendered && (st.pageIndex === dest || pairIdx === dest || pageView.isPageInViewport(dest));
 			if (!alreadyVisible) {
-				await runViewAction(() => pageView.renderPage(dest, { fit: false }));
+				await runViewAction(async () => {
+					if (!isForegroundDocument(tab) || !st.doc?.pageCount || openSeq !== st.openSeq) return;
+					const destPair = st.pageLayout > 1 ? pageView.pairPageIndex(dest) : -1;
+					const targets = [dest];
+					if (destPair >= 0 && destPair !== dest && destPair < st.doc.pageCount) targets.push(destPair);
+					const missing = targets.filter(idx => !pageView.hasValidCachedPage(idx, st));
+					if (missing.length) {
+						await Promise.all(missing.map(idx => pageView.loadPageData(idx, { openSeq, priority: idx === dest ? 0 : 1 }).catch(() => null)));
+						if (!isForegroundDocument(tab) || openSeq !== st.openSeq) return;
+					}
+					await pageView.predecodePageBitmaps(targets, openSeq);
+					if (!isForegroundDocument(tab) || openSeq !== st.openSeq) return;
+					if (pageView.hasValidCachedPage(dest, st) && st.pageWindow) {
+						pageView.setCurrentPage(dest);
+						pageView.scrollToPage(dest);
+						for (const idx of targets) {
+							const cached = st.pageCache.get(idx);
+							const shell = pageView.pageShell(idx);
+							if (cached && !cached.previewOnly && shell && !shell.classList.contains("rendered")) {
+								pageView.mountPageSVG(idx, cached, openSeq, false);
+							}
+						}
+						pageView.queueNearbyPages(dest, openSeq);
+						return;
+					}
+					await pageView.renderPage(dest, { openSeq, fit: false, waitPair: st.pageLayout > 1 });
+				});
 			}
 		};
 		if (!doc || (!pages.length && !allDirty)) {
@@ -24616,6 +24706,14 @@ async function flushAIBatch(tab, end = false) {
 			}
 		} else if (tab && !tab.closed && tab.aiBatch === batch) {
 			batch.active = wasActive;
+			if (isForegroundDocument(tab) && controlsPending) {
+				const needFull = !controlsPendingLight;
+				updateControls({ immediate: true, light: true });
+				if (needFull) {
+					controlsPending = true;
+					controlsPendingLight = false;
+				}
+			}
 		}
 	}
 }

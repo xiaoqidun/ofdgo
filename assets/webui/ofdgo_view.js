@@ -6081,6 +6081,15 @@ export function createPageView(context) {
 			if (tasks.length) await Promise.all(tasks);
 		},
 
+		hasValidCachedPage(index, state = context.state) {
+			const cached = state?.pageCache?.get(index);
+			if (!cached || cached.previewOnly) return false;
+			if (!state.editing || !state.editorInfo) return true;
+			const revision = state.editorInfo?.revision ?? null;
+			const svgEditNeedsIds = pageView.displayMode() === "svg";
+			return Boolean(cached.hasEditorObjects && (!svgEditNeedsIds || cached.hasObjectIDs) && (cached.revision == null || cached.revision === revision));
+		},
+
 		mountCachedPages(openSeq, primaryIndex, pairIdx = -1, options = null) {
 			const state = context.state;
 			if (openSeq !== state.openSeq) return;
@@ -6157,7 +6166,30 @@ export function createPageView(context) {
 					beforeMount?.();
 				}
 				if (!skipScroll && targetPageIndex >= 0 && !visible.includes(targetPageIndex)) {
-					await pageView.renderPage(targetPageIndex, { openSeq, keepBusy: true, waitPair: true, fit: false });
+					const pageCount = state.doc?.pageCount || 0;
+					const targets = [targetPageIndex];
+					if (pairIdx >= 0 && pairIdx !== targetPageIndex && pairIdx < pageCount) targets.push(pairIdx);
+					const missing = targets.filter(idx => !pageView.hasValidCachedPage(idx, state));
+					if (missing.length) {
+						await Promise.all(missing.map(idx => pageView.loadPageData(idx, { openSeq, priority: idx === targetPageIndex ? 0 : 1 }).catch(() => null)));
+						if (openSeq !== state.openSeq) return;
+					}
+					await pageView.predecodePageBitmaps(targets, openSeq);
+					if (openSeq !== state.openSeq) return;
+					if (pageView.hasValidCachedPage(targetPageIndex, state) && state.pageWindow) {
+						pageView.setCurrentPage(targetPageIndex);
+						pageView.scrollToPage(targetPageIndex);
+						for (const idx of targets) {
+							const cached = state.pageCache.get(idx);
+							const shell = pageView.pageShell(idx);
+							if (cached && !cached.previewOnly && shell && !shell.classList.contains("rendered")) {
+								pageView.mountPageSVG(idx, cached, openSeq, false);
+							}
+						}
+						pageView.queueNearbyPages(targetPageIndex, openSeq);
+					} else {
+						await pageView.renderPage(targetPageIndex, { openSeq, keepBusy: true, waitPair: true, fit: false });
+					}
 				}
 			} finally {
 				if (openSeq === state.openSeq && state.pageWindow) {

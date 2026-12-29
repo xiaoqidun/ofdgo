@@ -849,7 +849,7 @@ func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Rendere
 	return progress("export", len(indices), len(indices))
 }
 
-// ooxFilterXLSXSheetNames 将SheetFilter列表映射为工作簿中的真实工作表名集合，优先精确匹配再委托ooxgo.MatchSheetName兜底
+// ooxFilterXLSXSheetNames 将SheetFilter列表映射为工作簿中的真实工作表名集合，优先精确匹配再委托ooxgo.MatchSheetName回退
 // 入参: wb Excel工作簿模型, rawFilter 调用方指定的工作表筛选名列表
 // 返回: map[string]bool 命中的真实工作表名集合
 func ooxFilterXLSXSheetNames(wb *ooxgo.Workbook, rawFilter []string) map[string]bool {

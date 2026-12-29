@@ -26,6 +26,13 @@ import (
 // 入参: sfnt 已解析字体
 // 返回: bool 是否具备可裁剪的变化数据
 func variableSFNTSubsettable(sfnt *SFNT) bool {
+	if sfnt.IsLazy() && (sfnt.Tables["fvar"] == nil || sfnt.Tables["gvar"] == nil || (sfnt.hasTable("GSUB") && sfnt.Tables["GSUB"] == nil)) {
+		full, err := materializeSFNT(sfnt)
+		if err != nil {
+			return false
+		}
+		sfnt = full
+	}
 	fvar, gvar := sfnt.Tables["fvar"], sfnt.Tables["gvar"]
 	if len(fvar) < 16 || len(gvar) < 20 || binary.BigEndian.Uint32(fvar) != 0x10000 || binary.BigEndian.Uint32(gvar) != 0x10000 {
 		return false
@@ -43,6 +50,13 @@ func variableSFNTSubsettable(sfnt *SFNT) bool {
 // 入参: sfnt 已解析字体, glyphs 使用的字形
 // 返回: []byte 字体子集, error 字形或变化表错误
 func subsetVariableSFNTFont(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
+	if sfnt.IsLazy() {
+		full, err := materializeSFNT(sfnt)
+		if err != nil {
+			return nil, err
+		}
+		sfnt = full
+	}
 	if !variableSFNTSubsettable(sfnt) {
 		return nil, fmt.Errorf("invalid TrueType variation tables")
 	}

@@ -355,11 +355,34 @@ func (h *host) setTheme(theme string, dark bool, material string) error {
 	}
 	h.themeMu.Lock()
 	defer h.themeMu.Unlock()
-	window := h.waitWindow()
-	if window == nil {
-		return fmt.Errorf("窗口尚未就绪")
+	setMaterial := h.setWindowMaterialFn
+	setColors := h.setTitleBarColorsFn
+	setBackground := h.setBackgroundColorFn
+	if setMaterial == nil || setColors == nil || setBackground == nil {
+		window := h.waitWindow()
+		if window == nil {
+			return fmt.Errorf("窗口尚未就绪")
+		}
+		if setMaterial == nil {
+			setMaterial = window.SetWindowMaterial
+		}
+		if setColors == nil {
+			setColors = window.SetTitleBarColors
+		}
+		if setBackground == nil {
+			setBackground = window.SetBackgroundColor
+		}
 	}
-	return h.applyThemeLocked(appearance, dark, window.SetWindowMaterial, window.SetTitleBarColors, window.SetBackgroundColor)
+	if theme == "system" {
+		h.configMu.Lock()
+		if !h.systemDarkReady {
+			h.systemDark = systemDark()
+			h.systemDarkReady = true
+		}
+		dark = h.systemDark
+		h.configMu.Unlock()
+	}
+	return h.applyThemeLocked(appearance, dark, setMaterial, setColors, setBackground)
 }
 
 // applyThemeLocked 在themeMu保护下执行窗口跨线程外观更新，仅读写配置时短持configMu
@@ -372,16 +395,19 @@ func (h *host) applyThemeLocked(appearance applicationAppearance, dark bool, set
 	h.configMu.Unlock()
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, setMaterial(windowMaterial(previous.Material)), setColors(themeColors(previousDark)), setBackground(themeBackgroundColor(previousDark)))
+			bgErr := setBackground(themeBackgroundColor(previousDark))
+			colorErr := setColors(themeColors(previousDark))
+			matErr := setMaterial(windowMaterial(previous.Material))
+			err = errors.Join(err, bgErr, colorErr, matErr)
 		}
 	}()
-	if err = setMaterial(windowMaterial(appearance.Material)); err != nil {
+	if err = setBackground(themeBackgroundColor(dark)); err != nil {
 		return err
 	}
 	if err = setColors(themeColors(dark)); err != nil {
 		return err
 	}
-	if err = setBackground(themeBackgroundColor(dark)); err != nil {
+	if err = setMaterial(windowMaterial(appearance.Material)); err != nil {
 		return err
 	}
 	h.configMu.Lock()

@@ -23,7 +23,7 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
-// stampContentKey 区分印章内容、物理尺寸、裁剪、字体栅格化精度、打印状态、色彩空间分支与非标准兼容选项，不含放置位置
+// stampContentKey 区分印章内容、物理尺寸、裁剪、字体光栅化精度、打印状态、色彩空间分支与非标准兼容选项，不含放置位置
 type stampContentKey struct {
 	data          [16]byte
 	dataLen       int

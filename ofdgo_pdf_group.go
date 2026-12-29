@@ -1788,7 +1788,7 @@ func (p *pdfImporter) appendRasterGroup(img image.Image, box Box, opacity float6
 	return nil
 }
 
-// maskClip 将二值亮度或透明度软蒙版转换为标准矢量裁剪，不栅格化原图元
+// maskClip 将二值亮度或透明度软蒙版转换为标准矢量裁剪，不光栅化原图元
 // 入参: mask PDF蒙版
 // 返回: pdfgo.Path 页面坐标裁剪路径, error 不可精确转换或几何错误
 func (p *pdfImporter) maskClip(mask *pdfgo.SoftMask) (pdfgo.Path, error) {

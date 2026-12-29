@@ -59,7 +59,7 @@ func Decode(data []byte) (image.Image, string, error) {
 }
 
 // DecodeContext 解码图片并传递取消状态，PNG和JPEG仍保留惰性像素解码
-// 入参: ctx 取消Context, data 只读图片编码
+// 入参: ctx 取消上下文, data 只读图片编码
 // 返回: image.Image 图片对象, string 图片格式, error 解码或取消错误
 func DecodeContext(ctx context.Context, data []byte) (img image.Image, format string, err error) {
 	if err := ctx.Err(); err != nil {
@@ -122,7 +122,7 @@ func DecodeContext(ctx context.Context, data []byte) (img image.Image, format st
 }
 
 // DecodePixelsContext 完整解码图片，确保像素可读取并传递取消状态
-// 入参: ctx 取消Context, data 图片编码数据
+// 入参: ctx 取消上下文, data 图片编码数据
 // 返回: image.Image 解码像素, string 图片格式, error 解码或取消错误
 func DecodePixelsContext(ctx context.Context, data []byte) (image.Image, string, error) {
 	img, format, err := DecodeContext(ctx, data)
@@ -162,8 +162,8 @@ func IsJBIG2(data []byte) bool {
 	return len(data) >= 8 && bytes.Equal(data[:8], []byte("\x97JB2\r\n\x1a\n"))
 }
 
-// DecodeJ2KContext 零拷贝直读字节切片解码JPEG 2000图像并响应Context取消，复用内部池化光栅缓冲
-// 入参: ctx 取消Context, data JPEG 2000字节切片, opts 可选解码选项
+// DecodeJ2KContext 零拷贝直读字节切片解码JPEG 2000图像并响应上下文取消，复用内部池化光栅缓冲
+// 入参: ctx 取消上下文, data JPEG 2000字节切片, opts 可选解码选项
 // 返回: image.Image 解码图像, error 解码或取消错误
 func DecodeJ2KContext(ctx context.Context, data []byte, opts *j2kgo.DecodeOptions) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -173,7 +173,7 @@ func DecodeJ2KContext(ctx context.Context, data []byte, opts *j2kgo.DecodeOption
 }
 
 // DecodeJ2KInfoContext 零拷贝直读字节切片解析JPEG 2000容器与分量元数据，不触发像素解码
-// 入参: ctx 取消Context, data JPEG 2000字节切片, opts 可选解码选项
+// 入参: ctx 取消上下文, data JPEG 2000字节切片, opts 可选解码选项
 // 返回: j2kgo.Info 图像元数据, error 解析或取消错误
 func DecodeJ2KInfoContext(ctx context.Context, data []byte, opts *j2kgo.DecodeOptions) (j2kgo.Info, error) {
 	if err := ctx.Err(); err != nil {
@@ -188,8 +188,8 @@ func DecodeJ2KInfoContext(ctx context.Context, data []byte, opts *j2kgo.DecodeOp
 	return info, nil
 }
 
-// DecodeJBIG2Context 零拷贝直读字节切片解码JBIG2首页图像并响应Context取消
-// 入参: ctx 取消Context, data JBIG2文件字节切片
+// DecodeJBIG2Context 零拷贝直读字节切片解码JBIG2首页图像并响应上下文取消
+// 入参: ctx 取消上下文, data JBIG2文件字节切片
 // 返回: image.Image 解码图像, error 解码或取消错误
 func DecodeJBIG2Context(ctx context.Context, data []byte) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -199,7 +199,7 @@ func DecodeJBIG2Context(ctx context.Context, data []byte) (image.Image, error) {
 }
 
 // DecodeJBIG2ConfigContext 零拷贝直读字节切片读取JBIG2首页尺寸与颜色模型
-// 入参: ctx 取消Context, data JBIG2文件字节切片
+// 入参: ctx 取消上下文, data JBIG2文件字节切片
 // 返回: image.Config 图像配置, error 读取或取消错误
 func DecodeJBIG2ConfigContext(ctx context.Context, data []byte) (image.Config, error) {
 	if err := ctx.Err(); err != nil {
@@ -209,7 +209,7 @@ func DecodeJBIG2ConfigContext(ctx context.Context, data []byte) (image.Config, e
 }
 
 // DecodeJBIG2PackedContext 零拷贝直读字节切片解码JBIG2黑白首页为只读1位打包位图视图，避免8倍字节展开
-// 入参: ctx 取消Context, data JBIG2文件字节切片
+// 入参: ctx 取消上下文, data JBIG2文件字节切片
 // 返回: jbig2.PackedBitmap 1位打包黑白位图视图, error 解码、彩色页或取消错误
 func DecodeJBIG2PackedContext(ctx context.Context, data []byte) (jbig2.PackedBitmap, error) {
 	if err := ctx.Err(); err != nil {
@@ -226,7 +226,7 @@ func DecodeConfigData(data []byte) (image.Config, string, error) {
 }
 
 // DecodeConfigDataContext 读取图片尺寸和颜色模型，传递布局解析中的取消状态
-// 入参: ctx 取消Context, data 图片数据
+// 入参: ctx 取消上下文, data 图片数据
 // 返回: image.Config 图片配置, string 图片格式, error 读取或取消错误
 func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Config, format string, err error) {
 	if err := ctx.Err(); err != nil {
@@ -303,7 +303,7 @@ func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Con
 }
 
 // DecodeBMPContext 解码BMP真彩色像素，逐行检查取消
-// 入参: ctx 取消Context, data 图片数据
+// 入参: ctx 取消上下文, data 图片数据
 // 返回: image.Image 图片对象, error 格式或取消错误
 func DecodeBMPContext(ctx context.Context, data []byte) (image.Image, error) {
 	if err := ctx.Err(); err != nil {
@@ -400,8 +400,8 @@ func PixelData(img image.Image) (image.Image, error) {
 	return img, nil
 }
 
-// PixelDataContext 获取像素并传递取消状态，兼容不接收Context的图像实现
-// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
+// PixelDataContext 获取像素并传递取消状态，兼容不接收上下文的图像实现
+// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
 // 返回: image.Image 解码像素, error 解码或取消错误
 func PixelDataContext(ctx context.Context, img image.Image) (image.Image, error) {
 	if ctx == nil {
@@ -423,7 +423,7 @@ func PixelDataContext(ctx context.Context, img image.Image) (image.Image, error)
 }
 
 // RawPixelDataContext 获取未应用显示色彩配置的原始解码像素并传递取消状态
-// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
+// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
 // 返回: image.Image 原始解码像素, error 解码或取消错误
 func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, error) {
 	if ctx == nil {
@@ -443,7 +443,7 @@ func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, err
 }
 
 // DecodeTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不长期驻留像素缓冲
-// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
+// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
 // 返回: image.Image 解码像素, error 解码或取消错误
 func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
 	return PixelDataTransientContext(ctx, img)
@@ -621,7 +621,7 @@ func NRGBAAt(img image.Image, x, y int) color.NRGBA {
 }
 
 // CopyToNRGBA 将任意源图像批量拷贝到同尺寸*image.NRGBA，对常见像素布局及透明补边图像走整行快路
-// 入参: ctx 取消Context，可为nil, dst 目标NRGBA图像, src 源图像
+// 入参: ctx 取消上下文，可为nil, dst 目标NRGBA图像, src 源图像
 // 返回: error 取消错误
 func CopyToNRGBA(ctx context.Context, dst *image.NRGBA, src image.Image) error {
 	if ctx == nil {
@@ -801,7 +801,7 @@ func CopyRowToNRGBA(dst []byte, src image.Image, y int) {
 }
 
 // ToNRGBA 将任意源图像批量物化为以原点为起点的独立*image.NRGBA
-// 入参: ctx 取消Context，可为nil, src 源图像
+// 入参: ctx 取消上下文，可为nil, src 源图像
 // 返回: *image.NRGBA 物化后的NRGBA图像, error 取消错误
 func ToNRGBA(ctx context.Context, src image.Image) (*image.NRGBA, error) {
 	bounds := src.Bounds()
@@ -951,7 +951,7 @@ func NRGBA64At(img image.Image, x, y int) color.NRGBA64 {
 }
 
 // WithTransparentEdge 扫描透明边缘并共享只读像素，保留原图采样精度
-// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
+// 入参: ctx 取消上下文，nil使用后台上下文, img 图片对象
 // 返回: image.Image 补边图像, int 补边像素数, error 解码或取消错误
 func WithTransparentEdge(ctx context.Context, img image.Image) (image.Image, int, error) {
 	if ctx == nil {
@@ -1088,7 +1088,7 @@ func isOpaqueImage(img image.Image) bool {
 }
 
 // hasMixedZeroAlpha 扫描底层像素缓冲判断图像是否同时包含全透明与可见像素
-// 入参: ctx 取消Context, source 已解码图像
+// 入参: ctx 取消上下文, source 已解码图像
 // 返回: bool 是否同时存在零Alpha与非零Alpha像素, error 取消错误
 func hasMixedZeroAlpha(ctx context.Context, source image.Image) (bool, error) {
 	bounds := source.Bounds()
@@ -1139,7 +1139,7 @@ func hasMixedZeroAlpha(ctx context.Context, source image.Image) (bool, error) {
 }
 
 // scanPixAlpha4 直接扫描四字节RGBA或NRGBA切片的第四字节判断混合透明
-// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha4(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	rowBytes := w * 4
@@ -1180,7 +1180,7 @@ func scanPixAlpha4(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPixAlpha8 直接扫描八字节十六位RGBA64或NRGBA64切片判断混合透明
-// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha8(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	rowBytes := w * 8
@@ -1208,7 +1208,7 @@ func scanPixAlpha8(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPixAlpha1 直接扫描单通道Alpha切片判断混合透明
-// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha1(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	if stride < w || len(pix) < (h-1)*stride+w {
@@ -1235,7 +1235,7 @@ func scanPixAlpha1(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPixAlpha2 直接扫描十六位单通道Alpha16切片判断混合透明
-// 入参: ctx 取消Context, pix 像素缓冲, stride 行步长, w 宽度, h 高度
+// 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPixAlpha2(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	rowBytes := w * 2
@@ -1263,7 +1263,7 @@ func scanPixAlpha2(ctx context.Context, pix []byte, stride, w, h int) (bool, err
 }
 
 // scanPalettedZeroAlpha 先检查调色板再扫描索引字节判断混合透明
-// 入参: ctx 取消Context, src 调色板图像, w 宽度, h 高度
+// 入参: ctx 取消上下文, src 调色板图像, w 宽度, h 高度
 // 返回: bool 是否同时存在零Alpha与非零Alpha, error 取消错误
 func scanPalettedZeroAlpha(ctx context.Context, src *image.Paletted, w, h int) (bool, error) {
 	if len(src.Palette) == 0 || src.Stride < w || len(src.Pix) < (h-1)*src.Stride+w {
@@ -1304,7 +1304,7 @@ func scanPalettedZeroAlpha(ctx context.Context, src *image.Paletted, w, h int) (
 }
 
 // rawImageSourceContext 按需恢复未应用显示色彩配置的原始采样图像，保留方向与透明蒙版结构
-// 入参: ctx 取消Context, img 已解码图像
+// 入参: ctx 取消上下文, img 已解码图像
 // 返回: image.Image 底层原始采样图像, error 解码或取消错误
 func rawImageSourceContext(ctx context.Context, img image.Image) (image.Image, error) {
 	switch src := img.(type) {
@@ -1688,7 +1688,7 @@ func (s *transparentEdgeImage) CopyRowToNRGBA(dst []byte, y int) {
 }
 
 // CopyToNRGBA 批量物化透明补边整图到目标*image.NRGBA，首尾边行复用邻行拷贝并覆写边距Alpha
-// 入参: ctx 取消Context，可为nil, dst 目标NRGBA图像
+// 入参: ctx 取消上下文，可为nil, dst 目标NRGBA图像
 // 返回: error 取消错误
 func (s *transparentEdgeImage) CopyToNRGBA(ctx context.Context, dst *image.NRGBA) error {
 	if ctx == nil {

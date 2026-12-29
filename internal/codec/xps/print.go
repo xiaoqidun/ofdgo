@@ -77,7 +77,7 @@ func OutputFormat(format string) (xpsgo.Format, error) {
 }
 
 // WritePrintImages 逐纸面流式写出光栅打印XPS或OpenXPS，内嵌作业级PrintTicket
-// 入参: ctx 取消Context, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, quality 图像质量, lossy 是否启用有损压缩, sheets 有序纸面, render 按纸面索引渲染光栅图像
+// 入参: ctx 取消上下文, writer 输出流, format 目标方言, swOpts 流式写出选项, ticket 作业级打印票据, quality 图像质量, lossy 是否启用有损压缩, sheets 有序纸面, render 按纸面索引渲染光栅图像
 // 返回: error 渲染、编码、写入或取消错误
 func WritePrintImages(ctx context.Context, writer io.Writer, format xpsgo.Format, swOpts xpsgo.StreamWriteOptions, ticket *xpsgo.PrintSettings, quality int, lossy bool, sheets []PrintSheet, render func(int) (image.Image, error)) error {
 	if ctx == nil {
@@ -90,6 +90,14 @@ func WritePrintImages(ctx context.Context, writer io.Writer, format xpsgo.Format
 	if err != nil {
 		return err
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = sw.Close(canceledCtx)
+		}
+	}()
 	if ticket != nil {
 		if _, err := sw.SetPrintTicket(ctx, "", ticket); err != nil {
 			return err
@@ -140,6 +148,7 @@ func WritePrintImages(ctx context.Context, writer io.Writer, format xpsgo.Format
 	if err := sw.EndDocument(ctx); err != nil {
 		return err
 	}
+	closed = true
 	return sw.Close(ctx)
 }
 
@@ -173,6 +182,14 @@ func WritePrintXPSWithOptions(ctx context.Context, writer io.Writer, format xpsg
 	if err != nil {
 		return err
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = sw.Close(canceledCtx)
+		}
+	}()
 	if ticket != nil {
 		if _, err := sw.SetPrintTicket(ctx, "", ticket); err != nil {
 			return err
@@ -302,11 +319,12 @@ func WritePrintXPSWithOptions(ctx context.Context, writer io.Writer, format xpsg
 	if err := sw.EndDocument(ctx); err != nil {
 		return err
 	}
+	closed = true
 	return sw.Close(ctx)
 }
 
 // registerPrintLabelFont 注册海报拼接标签使用的内嵌GoRegular延迟子集化字体
-// 入参: ctx 取消Context, sw 流式写出器
+// 入参: ctx 取消上下文, sw 流式写出器
 // 返回: *printLabelFont 标签字体记录, error 解析或注册错误
 func registerPrintLabelFont(ctx context.Context, sw *xpsgo.StreamWriter) (*printLabelFont, error) {
 	parsed, err := xpsgo.ParseFontResource(ctx, goregular.TTF, 0)
@@ -322,7 +340,7 @@ func registerPrintLabelFont(ctx context.Context, sw *xpsgo.StreamWriter) (*print
 }
 
 // appendPrintLabel 向XPS打印纸面绘制海报拼接标签原生Glyphs
-// 入参: ctx 取消Context, lf 标签字体, page 目标XPS页, label 标签文本, xMM, yMM 基线毫米坐标
+// 入参: ctx 取消上下文, lf 标签字体, page 目标XPS页, label 标签文本, xMM, yMM 基线毫米坐标
 // 返回: error 字形构建错误
 func appendPrintLabel(ctx context.Context, lf *printLabelFont, page *xpsgo.Page, label string, xMM, yMM float64) error {
 	emSize := 2.8 * UnitPerMM
@@ -399,12 +417,21 @@ func cloneGeometry(src *xpsgo.Geometry, isDefinition bool) *xpsgo.Geometry {
 }
 
 // copyFont 复制源字体部件至目标StreamWriter并保留原集合索引与字形编号
-// 入参: basePart 当前基准部件URI, fontURI 源字体URI
+// 入参: basePart 当前基准部件URI, fontPart 已解析字体部件路径, fontURI 源字体URI, hasColl 是否显式指定集合索引, collIdx 集合字面索引
 // 返回: string 目标字体URI, error 读取或写入错误
-func (c *printXPSCopier) copyFont(basePart, fontURI string) (string, error) {
-	partURI, collIdx, hasColl, err := xpsgo.ParseFontURI(fontURI)
-	if err != nil {
-		return "", err
+func (c *printXPSCopier) copyFont(basePart, fontPart, fontURI string, hasColl bool, collIdx uint32) (string, error) {
+	partURI := fontPart
+	if partURI == "" {
+		var uriIdx uint32
+		var uriHasColl bool
+		var err error
+		partURI, uriIdx, uriHasColl, err = xpsgo.ParseFontURI(fontURI)
+		if err != nil {
+			return "", err
+		}
+		if !hasColl {
+			collIdx, hasColl = uriIdx, uriHasColl
+		}
 	}
 	resolvedPart, err := xpsgo.ResolvePartURI(basePart, partURI)
 	if err != nil {
@@ -529,6 +556,7 @@ func (c *printXPSCopier) cloneColor(basePart string, src xpsgo.Color) (xpsgo.Col
 			return xpsgo.Color{}, err
 		}
 		dst.ProfileURI = prof
+		dst.Raw = ""
 	}
 	return dst, nil
 }
@@ -768,7 +796,7 @@ func (c *printXPSCopier) cloneElement(basePart string, elem xpsgo.Element) (xpsg
 		if err != nil {
 			return nil, err
 		}
-		fontURI, err := c.copyFont(basePart, src.FontURI)
+		fontURI, err := c.copyFont(basePart, src.FontPart, src.FontURI, src.HasCollectionIndex, src.CollectionIndex)
 		if err != nil {
 			return nil, err
 		}

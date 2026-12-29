@@ -335,10 +335,7 @@ func (f *Outliner) Path(path glyphPather, glyph uint16, scale float64) error {
 	type point struct{ X, Y float64 }
 	if !f.Font.IsTrueType {
 		f.cffOnce.Do(func() {
-			data, err := SanitizeCFF(f.Font.Tables["CFF "])
-			if err == nil {
-				data, err = NormalizeCFFCharstringsAt(data, f.Font.UnitsPerEm())
-			}
+			data, err := sanitizeAndNormalizeCFF(f.Font.Tables["CFF "], f.Font.UnitsPerEm())
 			if err != nil {
 				f.cffErr = err
 				return

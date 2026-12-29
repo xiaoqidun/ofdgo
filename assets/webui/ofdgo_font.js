@@ -1646,7 +1646,7 @@ function ensureSHA256Worker() {
 		blobUrl = "";
 	};
 	try {
-		const script = `const SHA256_K=${JSON.stringify(SHA256_K)};${sha256JS.toString()};self.onmessage=e=>{const{id,bytes}=e.data;try{self.postMessage({id,hex:sha256JS(new Uint8Array(bytes))});}catch(err){self.postMessage({id,error:err?.message||"sha256 failed"});}};`;
+		const script = `const SHA256_K=${JSON.stringify(SHA256_K)};${sha256JS.toString()};self.onmessage=e=>{const{id,bytes}=e.data;try{self.postMessage({id,hex:sha256JS(new Uint8Array(bytes))});}catch(err){self.postMessage({id,error:err?.message||"校验计算失败"});}};`;
 		blobUrl = URL.createObjectURL(new Blob([script], { type: "text/javascript" }));
 		const worker = new Worker(blobUrl);
 		worker.onmessage = ({ data }) => {
@@ -1661,7 +1661,7 @@ function ensureSHA256Worker() {
 			revokeBlobUrl();
 			sha256WorkerFailed = true;
 			if (sha256Worker === worker) sha256Worker = null;
-			for (const entry of sha256WorkerPending.values()) entry.reject(new Error("worker error"));
+			for (const entry of sha256WorkerPending.values()) entry.reject(new Error("后台线程异常"));
 			sha256WorkerPending.clear();
 			worker.terminate();
 		};

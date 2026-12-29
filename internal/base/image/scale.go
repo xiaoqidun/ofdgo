@@ -39,8 +39,8 @@ func UseNearestNeighbor(b image.Rectangle, m [6]float64, interpolate *bool) bool
 	return b.Dx() <= 8 && b.Dy() <= 8 && sx >= 4 && sy >= 4
 }
 
-// ResizeImageContext 复用gfxgo高精度缩放器将图像缩放至目标尺寸并响应Context取消
-// 入参: ctx 取消Context, src 源图像, dstW 目标宽度, dstH 目标高度, nearest 是否采用最近邻过滤
+// ResizeImageContext 复用gfxgo高精度缩放器将图像缩放至目标尺寸并响应上下文取消
+// 入参: ctx 取消上下文, src 源图像, dstW 目标宽度, dstH 目标高度, nearest 是否采用最近邻过滤
 // 返回: *image.RGBA 缩放结果图像, error 参数或取消错误
 func ResizeImageContext(ctx context.Context, src image.Image, dstW, dstH int, nearest bool) (*image.RGBA, error) {
 	filter := gfxgo.FilterBicubic

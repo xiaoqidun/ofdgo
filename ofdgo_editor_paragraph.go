@@ -43,41 +43,41 @@ type TextParagraph struct {
 
 // paragraphCandidate 保存同容器内可用于段落聚类的横排文字候选信息
 type paragraphCandidate struct {
-	id                 string
-	index              int
-	position           ObjectPosition
-	bounds             Box
-	baseline           float64
-	endBaseline        float64
-	left               float64
-	minLeft            float64
-	visibleLeft        float64
-	leadingSpaceWidth  float64
-	leadingSpaceCount  int
-	right              float64
-	lastRight          float64
-	rawLastRight       float64
-	hangRight          float64
-	size               float64
-	descent            float64
-	firstAdvance       float64
-	firstUnitAdvance   float64
-	firstUnitOpen      bool
-	nativeWidth        float64
-	charGaps           int
-	trailingSpaceAdv   float64
-	trailingSpaceCount int
-	text               string
-	color              uint32
-	bold               bool
-	leader             bool
-	nonSpaceCount      int
-	multiLine          bool
-	lineCount          int
-	autoSpaceHits      int
-	autoSpacePairs     int
-	punctCompHit       bool
-	hasFullWidthPunct  bool
+	id                    string
+	index                 int
+	position              ObjectPosition
+	bounds                Box
+	baseline              float64
+	endBaseline           float64
+	left                  float64
+	minLeft               float64
+	visibleLeft           float64
+	leadingSpaceWidth     float64
+	leadingSpaceCount     int
+	right                 float64
+	lastRight             float64
+	rawLastRight          float64
+	hangRight             float64
+	size                  float64
+	descent               float64
+	firstAdvance          float64
+	firstUnitAdvance      float64
+	firstUnitOpen         bool
+	nativeWidth           float64
+	charGaps              int
+	trailingSpaceAdv      float64
+	trailingSpaceCount    int
+	text                  string
+	color                 uint32
+	bold                  bool
+	leader                bool
+	nonSpaceCount         int
+	multiLine             bool
+	lineCount             int
+	autoSpaceHits         int
+	autoSpacePairs        int
+	punctCompHit          bool
+	hasFullWidthPunct     bool
 	spaceExtraMin         float64
 	spaceExtraMax         float64
 	spaceExtraCount       int
@@ -244,13 +244,13 @@ func summarizeParagraphLineStyle(items []paragraphCandidate) (uint32, float64, b
 	return dominantColor, dominantSize, allBold, hasBold
 }
 
-// paragraphFirstUnitAdvance 计算首行首个不可拆分断行单元的原生宽度及是否未完结
+// paragraphFirstUnitAdvance 计算首行首个不可拆分断行单元的原生宽度、结束下标及是否未完结
 // 入参: runes 首行字符序列, advances 对应字符原生步进
-// 返回: float64 首断行单元宽度（单位mm）, bool 该单元是否覆盖到行尾且可能延续到相邻片段
-func paragraphFirstUnitAdvance(runes []rune, advances []float64) (float64, bool) {
+// 返回: float64 首断行单元宽度（单位mm）, int 首断行单元结束下标, bool 该单元是否覆盖到行尾且可能延续到相邻片段
+func paragraphFirstUnitAdvance(runes []rune, advances []float64) (float64, int, bool) {
 	n := min(len(runes), len(advances))
 	if n == 0 || unicode.IsSpace(runes[0]) {
-		return 0, false
+		return 0, 0, false
 	}
 	var seg segmenter.Segmenter
 	seg.Init(runes[:n])
@@ -277,7 +277,86 @@ func paragraphFirstUnitAdvance(runes []rune, advances []float64) (float64, bool)
 	for k := 0; k < end; k++ {
 		width += advances[k]
 	}
-	return width, end == n
+	return width, end, end == n
+}
+
+// paragraphFirstUnitContinues 判断同一逻辑行内相邻片段是否延续首个不可拆分断行单元
+// 入参: prev 前一个候选片段, curr 当前候选片段
+// 返回: bool 是否延续首断行单元
+func paragraphFirstUnitContinues(prev, curr paragraphCandidate) bool {
+	gap := curr.left - prev.right
+	if gap >= math.Min(prev.size, curr.size)*0.22 || curr.leadingSpaceCount != 0 || curr.firstUnitAdvance <= 0 {
+		return false
+	}
+	prevRunes := []rune(prev.text)
+	currRunes := []rune(curr.text)
+	if len(prevRunes) == 0 || len(currRunes) == 0 {
+		return false
+	}
+	pLast, cFirst := prevRunes[len(prevRunes)-1], currRunes[0]
+	return isFullWidthOpenPunctRune(pLast) || isHangingEndPunct(cFirst) || (!isCJKTextRune(pLast) && !isCJKTextRune(cFirst) && (unicode.IsLetter(pLast) || unicode.IsDigit(pLast)) && (unicode.IsLetter(cFirst) || unicode.IsDigit(cFirst)))
+}
+
+// applySyntheticBoldLines 为启用合成粗体步进的段落行副本同步修正行宽、右边界、悬挂边界与首断行单元宽度
+// 入参: lines 原始段落行切片
+// 返回: []paragraphLine 修正后的独立段落行切片
+func applySyntheticBoldLines(lines []paragraphLine) []paragraphLine {
+	updated := slices.Clone(lines)
+	for i := range updated {
+		line := &updated[i]
+		items := slices.Clone(line.items)
+		line.items = items
+		if len(items) > 0 {
+			if items[0].synBold {
+				line.firstAdv += items[0].synBoldFirstExtra
+				line.firstUnitAdv += items[0].synBoldFirstUnitExtra
+			}
+			unitOpen := items[0].firstUnitOpen
+			for j := 1; j < len(items) && unitOpen; j++ {
+				if !paragraphFirstUnitContinues(items[j-1], items[j]) {
+					break
+				}
+				if items[j].synBold {
+					line.firstUnitAdv += items[j].synBoldFirstUnitExtra
+				}
+				unitOpen = items[j].firstUnitOpen
+			}
+		}
+		for j := range items {
+			if !items[j].synBold {
+				continue
+			}
+			if line.nativeWidth > 0 {
+				line.nativeWidth += items[j].synBoldExtraWidth
+			}
+			if extra := items[j].synBoldLastExtra; extra > 0 {
+				oldRight := items[j].right
+				items[j].lastRight += extra
+				if items[j].trailingSpaceCount == 0 {
+					items[j].rawLastRight += extra
+				}
+				if items[j].right < items[j].lastRight {
+					items[j].right = items[j].lastRight
+				}
+				if items[j].hangRight == oldRight {
+					items[j].hangRight = items[j].right
+				}
+			}
+		}
+		if len(items) > 0 {
+			lastItem := items[len(items)-1]
+			if lastItem.lastRight > line.lastRight {
+				line.lastRight = lastItem.lastRight
+			}
+			if lastItem.right > line.right {
+				if line.hangRight == line.right {
+					line.hangRight = lastItem.right
+				}
+				line.right = lastItem.right
+			}
+		}
+	}
+	return updated
 }
 
 // singleCandidateLine 由单个候选文字构造独立逻辑行段
@@ -560,22 +639,9 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 						seg.minLeft = c.minLeft
 					}
 					if unitOpen {
-						prevCand := candidates[row[k-1]]
-						gap := c.left - prevCand.right
-						if gap < math.Min(prevCand.size, c.size)*0.22 && c.leadingSpaceCount == 0 && c.firstUnitAdvance > 0 {
-							prevRunes := []rune(prevCand.text)
-							currRunes := []rune(c.text)
-							if len(prevRunes) > 0 && len(currRunes) > 0 {
-								pLast, cFirst := prevRunes[len(prevRunes)-1], currRunes[0]
-								if isFullWidthOpenPunctRune(pLast) || isHangingEndPunct(cFirst) || (!isCJKTextRune(pLast) && !isCJKTextRune(cFirst) && (unicode.IsLetter(pLast) || unicode.IsDigit(pLast)) && (unicode.IsLetter(cFirst) || unicode.IsDigit(cFirst))) {
-									seg.firstUnitAdv += c.firstUnitAdvance
-									unitOpen = c.firstUnitOpen
-								} else {
-									unitOpen = false
-								}
-							} else {
-								unitOpen = false
-							}
+						if paragraphFirstUnitContinues(candidates[row[k-1]], c) {
+							seg.firstUnitAdv += c.firstUnitAdvance
+							unitOpen = c.firstUnitOpen
 						} else {
 							unitOpen = false
 						}
@@ -2151,7 +2217,6 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	leadingSpaceCount := 0
 	var firstLineRunes []rune
 	var firstLineAdvs []float64
-	var firstLineBoldAdvs []float64
 	var bounds, nonSpaceBounds Box
 	multiLine := false
 	lineCount := 1
@@ -2204,15 +2269,12 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 			adv = t.Size * m.a * 0.5
 		}
 		chSynBoldExtra := 0.0
-		if isSynBold && !unicode.IsSpace(ch) && !unicode.Is(unicode.Mn, ch) && adv > 0 {
+		if isSynBold && isSyntheticBoldAdvanceRune(ch) && adv > 0 {
 			chSynBoldExtra = sizeMM * richSyntheticBoldAdvanceRatio
 		}
 		if !multiLine {
 			firstLineRunes = append(firstLineRunes, ch)
 			firstLineAdvs = append(firstLineAdvs, adv)
-			if isSynBold {
-				firstLineBoldAdvs = append(firstLineBoldAdvs, adv+chSynBoldExtra)
-			}
 		}
 		if isFullWidthOpenPunctRune(ch) || isFullWidthCloseOrStopPunctRune(ch) {
 			hasFullWidthPunct = true
@@ -2237,7 +2299,7 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 				if gap := step - prevAdv; gap >= sizeMM*0.14 && gap <= sizeMM*0.60 {
 					autoSpaceHits++
 				}
-			} else if isSynBold && !unicode.IsSpace(prevRune) && !unicode.Is(unicode.Mn, prevRune) && prevAdv > 0 && !(isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) {
+			} else if isSynBold && isSyntheticBoldAdvanceRune(prevRune) && !unicode.Is(unicode.Mn, ch) && !unicode.Is(unicode.Cf, ch) && prevAdv > 0 && !(isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) {
 				synBoldPairs++
 				if gap := step - prevAdv; gap >= sizeMM*0.020 && gap <= sizeMM*0.048 {
 					synBoldHits++
@@ -2292,11 +2354,15 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		}
 	}
 	leadingSpaceWidth := math.Max(0, visibleLeft-fx)
-	firstUnitAdv, firstUnitOpen := paragraphFirstUnitAdvance(firstLineRunes, firstLineAdvs)
+	firstUnitAdv, firstUnitEnd, firstUnitOpen := paragraphFirstUnitAdvance(firstLineRunes, firstLineAdvs)
 	synBoldFirstUnitExtra := 0.0
-	if isSynBold && len(firstLineBoldAdvs) == len(firstLineRunes) {
-		boldUnitAdv, _ := paragraphFirstUnitAdvance(firstLineRunes, firstLineBoldAdvs)
-		synBoldFirstUnitExtra = math.Max(0, boldUnitAdv-firstUnitAdv)
+	if isSynBold && firstUnitEnd > 0 {
+		boldExtra := sizeMM * richSyntheticBoldAdvanceRatio
+		for k := 0; k < firstUnitEnd; k++ {
+			if isSyntheticBoldAdvanceRune(firstLineRunes[k]) && firstLineAdvs[k] > 0 {
+				synBoldFirstUnitExtra += boldExtra
+			}
+		}
 	}
 	rawLX, _ := m.Transform(lastPt.X, lastPt.Y)
 	rawLastRight := rawLX + lastAdv
@@ -2412,6 +2478,17 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			runByKey[key] = analysis.RichText.Runs[i].Format
 		}
 	}
+	synBoldHits, synBoldPairs := 0, 0
+	for i := range lines {
+		for _, item := range lines[i].items {
+			synBoldHits += item.synBoldHits
+			synBoldPairs += item.synBoldPairs
+		}
+	}
+	synBoldAdvance := synBoldHits > 0 && synBoldHits*2 >= synBoldPairs
+	if synBoldAdvance {
+		lines = applySyntheticBoldLines(lines)
+	}
 	paraLeft := lines[0].minLeft
 	paraRight := lines[0].right
 	top := lines[0].bounds.Y
@@ -2514,61 +2591,6 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			return cand, spaceAdv, true
 		}
 		return TextFormat{}, 0, false
-	}
-	synBoldHits, synBoldPairs := 0, 0
-	for i := range lines {
-		for _, item := range lines[i].items {
-			synBoldHits += item.synBoldHits
-			synBoldPairs += item.synBoldPairs
-		}
-	}
-	synBoldAdvance := synBoldHits > 0 && synBoldHits*2 >= synBoldPairs
-	if synBoldAdvance {
-		for i := range lines {
-			line := &lines[i]
-			items := slices.Clone(line.items)
-			line.items = items
-			for j := range items {
-				if !items[j].synBold {
-					continue
-				}
-				if line.nativeWidth > 0 {
-					line.nativeWidth += items[j].synBoldExtraWidth
-				}
-				if extra := items[j].synBoldLastExtra; extra > 0 {
-					items[j].lastRight += extra
-					if items[j].trailingSpaceCount == 0 {
-						items[j].rawLastRight += extra
-					}
-					if items[j].right < items[j].lastRight {
-						items[j].right = items[j].lastRight
-					}
-					if items[j].hangRight == items[j].right-extra {
-						items[j].hangRight = items[j].right
-					}
-				}
-				if j == 0 {
-					line.firstAdv += items[j].synBoldFirstExtra
-					line.firstUnitAdv += items[j].synBoldFirstUnitExtra
-				}
-			}
-			if len(items) > 0 {
-				lastItem := items[len(items)-1]
-				if lastItem.lastRight > line.lastRight {
-					line.lastRight = lastItem.lastRight
-				}
-				if lastItem.right > line.right {
-					if line.hangRight == line.right {
-						line.hangRight = lastItem.right
-					}
-					line.right = lastItem.right
-				}
-				if line.right > paraRight {
-					paraRight = line.right
-				}
-			}
-		}
-		wrapRight, _ = paragraphContentRight(lines, paraLeft, paraRight, maxSize)
 	}
 	lineRunsList := make([][]RichTextRun, len(lines))
 	lineLastFmts := make([]TextFormat, len(lines))

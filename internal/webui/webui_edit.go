@@ -46,6 +46,7 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// 表格默认边框、预览解码上限与导出图像元数据常量
 const (
 	// defaultTableBorderWidthMM 表格默认边框线宽（毫米）
 	defaultTableBorderWidthMM = 0.352778
@@ -7732,6 +7733,7 @@ func (e *businessEngine) layoutEditorText(page int, path ofdgo.ObjectPath, args 
 		layout.WordSpacing = prev.Layout.WordSpacing
 		layout.AutoSpace = prev.Layout.AutoSpace
 		layout.CompressPunct = prev.Layout.CompressPunct
+		layout.SyntheticBoldAdvance = prev.Layout.SyntheticBoldAdvance
 	}
 	return e.currentEditor.LayoutTextFrame(page, path, layout, offset, width)
 }

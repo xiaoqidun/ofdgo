@@ -121,7 +121,7 @@ func LookupSFNTCachedVerified(digest [32]byte, data []byte) (*SFNT, []byte, bool
 }
 
 // OpenSFNTFileLazy 按表级懒加载打开磁盘字体文件，以表目录域分离指纹命中进程缓存并即时关闭文件句柄
-// 入参: ctx 取消Context, path 磁盘字体路径, faceIndex 集合字面索引
+// 入参: ctx 取消上下文, path 磁盘字体路径, faceIndex 集合字面索引
 // 返回: *SFNT 支持按需读取单字形的只读字体快照, [32]byte 元数据表目录指纹, error 打开或格式错误
 func OpenSFNTFileLazy(ctx context.Context, path string, faceIndex int) (*SFNT, [32]byte, error) {
 	if ctx != nil {

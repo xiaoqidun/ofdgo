@@ -246,7 +246,7 @@ export class DocumentDialogs {
 	}
 
 	entry(tab, panel) {
-		if (!tab || this.released.has(tab)) throw new Error("Document dialog owner is unavailable");
+		if (!tab || this.released.has(tab)) throw new Error("文档对话框所属标签不可用");
 		this.register(panel);
 		if (!this.tabs.has(tab)) this.tabs.set(tab, { entries: new Map(), stack: [] });
 		const entries = this.tabs.get(tab).entries;
@@ -417,7 +417,7 @@ export class DocumentDialogs {
 
 	showApplication(panel, { allowStacked = false } = {}) {
 		this.register(panel);
-		if (allowStacked ? this.current()?.stack.includes(panel) : [...this.tabs.values()].some(state => state.stack.includes(panel))) throw new Error("Document dialog is already in use");
+		if (allowStacked ? this.current()?.stack.includes(panel) : [...this.tabs.values()].some(state => state.stack.includes(panel))) throw new Error("文档对话框正在使用中");
 		const record = this.records.get(panel);
 		this.rememberFocus();
 		this.dismissPopovers();

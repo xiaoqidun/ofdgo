@@ -4237,7 +4237,7 @@ func (p *pdfImporter) compositeRegionBounds(node pdfCompositeNode) (Box, error) 
 	return box, nil
 }
 
-// emitCompositeTextLayer 为局部栅格化的透明组或混合模式节点中的文字补充3 Tr不可见可提取文本层，跳过零透明及裁空节点并继承父裁剪
+// emitCompositeTextLayer 为局部光栅化的透明组或混合模式节点中的文字补充3 Tr不可见可提取文本层，跳过零透明及裁空节点并继承父裁剪
 // 入参: node 已完成光栅输出的合成节点, parentClips 继承自祖先节点的裁剪链
 // 返回: error 伴生文本转换错误
 func (p *pdfImporter) emitCompositeTextLayer(node pdfCompositeNode, parentClips *pdfgo.ClipNode) error {
@@ -4308,7 +4308,7 @@ func (p *pdfImporter) finishCompositeRegion(output *image.NRGBA, box Box, node p
 	return nil
 }
 
-// compositeRegion 按原始背景计算局部效果，不将组外文字和图形栅格化
+// compositeRegion 按原始背景计算局部效果，不将组外文字和图形光栅化
 // 入参: backdrop 前序图元, node 当前效果, space 页面混合空间, flatten 是否合并页面背景
 // 返回: error 合成或保存错误
 func (p *pdfImporter) compositeRegion(backdrop []pdfCompositeNode, node pdfCompositeNode, space *pdfgo.ColorSpace, flatten bool) error {
@@ -4892,7 +4892,7 @@ func (p *pdfImporter) prewarmFast32(cache *pdfCompositeCache, space *pdfgo.Color
 }
 
 // runCompositeTilesRGBA32FParallel 使用绑定导入器池的可复用工作缓冲并行渲染16字节预乘合成块
-// 入参: jobs 非空合成块列表, node 目标图元, space 混合空间, box 总合成区域, step 像素毫米步长, inverse 页面逆矩阵, cache 单页只读缓存, output 目标输出图像, tileCap 块像素容量, graySpace 是否灰度空间, flatten 是否平铺白底, outputDirty 输出缓冲是否含脏数据, workers 并发工作数, parallelGeoms 预热只读几何表, parallelSoftMask 预热图像软蒙版表, origins 来源集合输出
+// 入参: jobs 非空合成块列表, node 目标图元, space 混合空间, box 总合成区域, step 像素毫米步长, inverse 页面逆矩阵, cache 单页只读缓存, output 目标输出图像, tileCap 块像素容量, graySpace 是否灰度空间, flatten 是否平铺白底, outputDirty 输出缓冲是否含残留像素, workers 并发工作数, parallelGeoms 预热只读几何表, parallelSoftMask 预热图像软蒙版表, origins 来源集合输出
 // 返回: error 首个绘制或取消错误
 func (p *pdfImporter) runCompositeTilesRGBA32FParallel(jobs []pdfCompositeTileJob, node pdfCompositeNode, space *pdfgo.ColorSpace, box Box, step float64, inverse pdfgo.Matrix, cache *pdfCompositeCache, output *image.NRGBA, tileCap int, graySpace, flatten, outputDirty bool, workers int, parallelGeoms map[pdfCompositeKey]pdfCompositeGeometry, parallelSoftMask map[*pdfgo.Image]bool, origins *pdfOriginSet) error {
 	if p.inParallelTiles != nil {
@@ -4978,7 +4978,7 @@ func (p *pdfImporter) runCompositeTilesRGBA32FParallel(jobs []pdfCompositeTileJo
 }
 
 // runCompositeTiles32PParallel 使用绑定导入器池的可复用工作缓冲并行渲染24字节预乘合成块
-// 入参: jobs 非空合成块列表, node 目标图元, space 混合空间, box 总合成区域, step 像素毫米步长, inverse 页面逆矩阵, cache 单页只读缓存, output 目标输出图像, tileCap 块像素容量, graySpace 是否灰度空间, flatten 是否平铺白底, outputDirty 输出缓冲是否含脏数据, workers 并发工作数, parallelGeoms 预热只读几何表, parallelSoftMask 预热图像软蒙版表, origins 来源集合输出
+// 入参: jobs 非空合成块列表, node 目标图元, space 混合空间, box 总合成区域, step 像素毫米步长, inverse 页面逆矩阵, cache 单页只读缓存, output 目标输出图像, tileCap 块像素容量, graySpace 是否灰度空间, flatten 是否平铺白底, outputDirty 输出缓冲是否含残留像素, workers 并发工作数, parallelGeoms 预热只读几何表, parallelSoftMask 预热图像软蒙版表, origins 来源集合输出
 // 返回: error 首个绘制或取消错误
 func (p *pdfImporter) runCompositeTiles32PParallel(jobs []pdfCompositeTileJob, node pdfCompositeNode, space *pdfgo.ColorSpace, box Box, step float64, inverse pdfgo.Matrix, cache *pdfCompositeCache, output *image.NRGBA, tileCap int, graySpace, flatten, outputDirty bool, workers int, parallelGeoms map[pdfCompositeKey]pdfCompositeGeometry, parallelSoftMask map[*pdfgo.Image]bool, origins *pdfOriginSet) error {
 	if p.inParallelTiles != nil {

@@ -242,14 +242,14 @@ func (r *u3dBits) index(count uint32) uint32 {
 	return value
 }
 
-// dynamic 读取动态上下文数值，逃逸后的字面量仍使用当前算术区间
+// dynamic 读取动态上下文数值，转义后的字面量仍使用当前算术区间
 // 入参: h 频次上下文
 // 返回: uint32 原始整数
 func (r *u3dBits) dynamic(h *u3dHistogram) uint32 {
 	return r.dynamicValue(h, false)
 }
 
-// dynamicValue 按字段位宽处理动态上下文的逃逸字面量，分配前检查可选预算
+// dynamicValue 按字段位宽处理动态上下文的转义字面量，分配前检查可选预算
 // 入参: h 频次上下文, small 是否为8位字段
 // 返回: uint32 解码值
 func (r *u3dBits) dynamicValue(h *u3dHistogram, small bool) uint32 {

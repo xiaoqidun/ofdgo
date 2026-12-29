@@ -468,12 +468,17 @@ func normalizeCFFCharstringsAtReadOnly(data []byte, unitsPerEm uint16) ([]byte, 
 				}
 				localData = data[start:end]
 				pDict[19] = []float64{0}
-				for {
+				converged := false
+				for range 16 {
 					length := len(encodeCFFDict(pDict))
 					if pDict[19][0] == float64(length) {
+						converged = true
 						break
 					}
 					pDict[19][0] = float64(length)
+				}
+				if !converged {
+					return nil, fmt.Errorf("CFF private subrs offset did not converge")
 				}
 			}
 			privData = encodeCFFDict(pDict)
@@ -676,12 +681,17 @@ func sanitizeCFFReadOnly(data []byte) ([]byte, error) {
 		}
 		if _, ok := pDict[19]; ok || len(localSubrData) > 0 {
 			pDict[19] = []float64{0}
-			for {
+			converged := false
+			for range 16 {
 				length := len(encodeCFFDict(pDict))
 				if pDict[19][0] == float64(length) {
+					converged = true
 					break
 				}
 				pDict[19][0] = float64(length)
+			}
+			if !converged {
+				return nil, fmt.Errorf("CFF private subrs offset did not converge")
 			}
 		}
 		finalPrivData = encodeCFFDict(pDict)
@@ -1034,6 +1044,7 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	scratch.arena = arena
 	scratch.ends = ends
 	ros := slices.Clone(topDict[1230])
+	cidCharset := readRawCFFCharset(data, topDict, len(charStrings))
 	for op := 1230; op <= 1238; op++ {
 		delete(topDict, op)
 	}
@@ -1079,7 +1090,7 @@ func sanitizeMultiFDCFF(data []byte, nameIndexData []byte, topDict cffDict, stri
 	numGlyphs := len(ends)
 	var out []byte
 	if numGlyphs-1 > 64999 && len(ros) == 3 {
-		out, err = encodeSanitizedCIDCFFPayload([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, numGlyphs, nil, charPayload, nil, finalPrivData, nil)
+		out, err = encodeSanitizedCIDCFFPayload([]byte{1, 0, 4, 4}, nameIndexData, topDict, ros, stringIndexData, []byte{0, 0}, numGlyphs, cidCharset, charPayload, nil, finalPrivData, nil)
 	} else {
 		var charsetData []byte
 		stringIndexData, charsetData, err = sanitizedCFFCharset(stringIndexData, numGlyphs)
@@ -1130,7 +1141,10 @@ func normalizeCFFHeader(data []byte) ([]byte, error) {
 		dict[op] = append([]float64(nil), vals...)
 	}
 	topEnd := topStart + topSize
-	newTop := encodeCFFIndex([][]byte{encodeCFFDict(dict)})
+	newTop, err := encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
+	if err != nil {
+		return nil, err
+	}
 	for range 6 {
 		shift := (4 - hdrSize) + (len(newTop) - topSize)
 		for _, op := range []int{15, 16, 17} {
@@ -1149,7 +1163,10 @@ func normalizeCFFHeader(data []byte) ([]byte, error) {
 				dict[18] = []float64{values[0], float64(offset + shift)}
 			}
 		}
-		updated := encodeCFFIndex([][]byte{encodeCFFDict(dict)})
+		updated, err := encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
+		if err != nil {
+			return nil, err
+		}
 		if len(updated) == len(newTop) {
 			newTop = updated
 			break
@@ -1241,7 +1258,8 @@ func encodeSanitizedCFFPayload(header, names []byte, dict cffDict, strings, glob
 	dict[18] = []float64{float64(len(private)), 0}
 	prefix := len(header) + len(names) + len(strings) + len(globals)
 	var top []byte
-	for {
+	converged := false
+	for range 16 {
 		var err error
 		top, err = encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
 		if err != nil {
@@ -1251,6 +1269,7 @@ func encodeSanitizedCFFPayload(header, names []byte, dict cffDict, strings, glob
 		charOffset := charsetOffset + len(charset)
 		privateOffset := charOffset + chars.size
 		if (len(charset) == 0 || dict[15][0] == float64(charsetOffset)) && dict[17][0] == float64(charOffset) && dict[18][1] == float64(privateOffset) {
+			converged = true
 			break
 		}
 		if len(charset) > 0 {
@@ -1258,6 +1277,9 @@ func encodeSanitizedCFFPayload(header, names []byte, dict cffDict, strings, glob
 		}
 		dict[17][0] = float64(charOffset)
 		dict[18][1] = float64(privateOffset)
+	}
+	if !converged {
+		return nil, fmt.Errorf("CFF offsets did not converge")
 	}
 	total := prefix + len(top) + len(charset) + chars.size + len(private) + len(locals)
 	out := make([]byte, total)
@@ -1809,17 +1831,6 @@ func encodeCFFIndexChecked(items [][]byte) ([]byte, error) {
 		dataPos += copy(data[dataPos:], item)
 	}
 	return data, nil
-}
-
-// encodeCFFIndex 编码CFF索引结构，越界时直接拒绝而非静默截断
-// 入参: items 数据项列表
-// 返回: []byte 编码后的索引数据
-func encodeCFFIndex(items [][]byte) []byte {
-	data, err := encodeCFFIndexChecked(items)
-	if err != nil {
-		panic(err)
-	}
-	return data
 }
 
 // getCFFIndexCount 读取CFF索引的计数和大小

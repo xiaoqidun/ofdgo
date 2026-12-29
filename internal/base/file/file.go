@@ -199,7 +199,7 @@ func (w *Writer) Commit() error {
 		return err
 	}
 	w.target.info = info
-	if current, err := os.Stat(w.target.name); err == nil {
+	if current, err := os.Lstat(w.target.name); err == nil {
 		w.target.info = current
 	}
 	return nil

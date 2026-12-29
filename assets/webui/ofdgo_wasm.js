@@ -911,12 +911,12 @@ self.onmessage = ({ data }) => {
 	}
 	const engineID = data.engineID;
 	if (typeof engineID !== "string" || !engineID) {
-		self.postMessage({ engineID, id: data.id, ok: false, error: "missing engine ID" });
+		self.postMessage({ engineID, id: data.id, ok: false, error: "缺少引擎标识" });
 		return;
 	}
 	if (data.type === "open") {
 		if (engines.has(engineID)) {
-			self.postMessage({ engineID, type: "exit", error: "engine already exists" });
+			self.postMessage({ engineID, type: "exit", error: "引擎实例已存在" });
 			return;
 		}
 		const engine = { id: engineID, transient: !!data.transient, operations: new Map(), fontRequests: new Map(), active: new Set(), closed: false, outputFormats: null, sourceContextBound: false, activeSourceOp: null };
@@ -940,7 +940,7 @@ self.onmessage = ({ data }) => {
 		return;
 	}
 	if (!engine || engine.closed && data.type !== "close") {
-		self.postMessage({ engineID, id: data.id, ok: false, error: "unknown or closed engine" });
+		self.postMessage({ engineID, id: data.id, ok: false, error: "引擎未找到或已关闭" });
 		return;
 	}
 	if (data.type === "close") {
@@ -976,7 +976,7 @@ self.onmessage = ({ data }) => {
 		engine.init.then(() => {
 			if (engine.closed) {
 				engine.operations.delete(data.id);
-				self.postMessage({ engineID, id: data.id, ok: false, error: "unknown or closed engine", ...memoryMetrics() });
+				self.postMessage({ engineID, id: data.id, ok: false, error: "引擎未找到或已关闭", ...memoryMetrics() });
 				return;
 			}
 			const operation = handleMessage(engine, data).catch(error => {

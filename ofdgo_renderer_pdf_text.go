@@ -1370,7 +1370,7 @@ func (p *pdfRawImage) At(x, y int) color.Color {
 	return color.Transparent
 }
 
-// close 兜底释放会话中全部在途或尚未排空的直通原始图像池化句柄
+// close 回退释放会话中全部在途或尚未排空的直通原始图像池化句柄
 func (s *pdfStreamSession) close() {
 	if s == nil {
 		return

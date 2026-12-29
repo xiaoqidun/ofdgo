@@ -104,7 +104,7 @@ type CompressionLevel uint8
 // CompressionOptions 配置输出压缩，原始模式沿用现有输出策略，不额外优化
 // Quality为有损质量1至100，0按Level使用85、60或40
 // MaxDPI为图片降采样目标1至9600，0按Level使用不限、150或96，不改变页面尺寸或整页导出精度
-// 无损表示不引入额外损失，不保证跨格式转换可逆；有损不栅格化文字和矢量
+// 无损表示不引入额外损失，不保证跨格式转换可逆；有损不光栅化文字和矢量
 type CompressionOptions struct {
 	Mode    CompressionMode  `json:"mode"`
 	Level   CompressionLevel `json:"level,omitempty"`

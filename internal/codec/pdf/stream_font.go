@@ -1369,7 +1369,7 @@ func (r *FontRegistry) Register(font *FontSource, vertical bool) (pdfgo.Name, pd
 }
 
 // WriteAll 多核并发完成全部字体的子集化、ToUnicode构建与Flate压缩，并按序流式写出
-// 入参: ctx 取消Context, writer 流式PDF写出器, workers 并发工作Goroutine数
+// 入参: ctx 取消上下文, writer 流式PDF写出器, workers 并发工作协程数
 // 返回: error 子集化或写出错误
 func (r *FontRegistry) WriteAll(ctx context.Context, writer *pdfgo.StreamWriter, workers int) error {
 	r.mu.Lock()

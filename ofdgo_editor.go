@@ -1746,11 +1746,18 @@ func (e *Editor) AlignObject(page int, id, alignment string) error {
 // 入参: obj 文字对象, value 原文, options 段落排版选项
 // 返回: error 字体或排版错误
 func (e *Editor) LayoutText(obj *TextObject, value string, options TextLayout) error {
+	if obj == nil {
+		return LayoutText(obj, value, options, nil)
+	}
 	metrics, err := e.editorFont(obj.Font)
 	if err != nil {
 		return err
 	}
-	return LayoutText(obj, value, options, metrics)
+	synBold := false
+	if options.SyntheticBoldAdvance && obj.Weight >= 600 {
+		synBold, _ = e.richSynthetic(TextFormat{Font: obj.Font, Bold: true})
+	}
+	return layoutText(obj, value, options, metrics, synBold)
 }
 
 // addDecodedImage 注册图片并复用与编码数据一致的像素

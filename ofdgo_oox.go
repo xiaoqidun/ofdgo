@@ -499,14 +499,14 @@ type ooxPageClusterTextEntry struct {
 	rectPt    gfxgo.Rect
 }
 
-// ooxPageClusterGlyphKey 区分流程图框内文字栅格化缓存中的字体标识、字形编号与毫米字号
+// ooxPageClusterGlyphKey 区分流程图框内文字光栅化缓存中的字体标识、字形编号与毫米字号
 type ooxPageClusterGlyphKey struct {
 	fontID string
 	gid    uint16
 	size   uint64
 }
 
-// ooxPageClusterFontCache 缓存流程图框内文字栅格化所需的单套字体度量与轮廓接口
+// ooxPageClusterFontCache 缓存流程图框内文字光栅化所需的单套字体度量与轮廓接口
 type ooxPageClusterFontCache struct {
 	metrics  FontMetrics
 	outliner FontOutlines

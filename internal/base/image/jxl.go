@@ -36,8 +36,8 @@ func IsJXL(data []byte) bool {
 	return jxlgo.Sniff(data) != jxlgo.FormatUnknown
 }
 
-// DecodeJXLContext 按取消Context解码JPEG XL图片并执行ICC与色彩空间显示转换
-// 入参: ctx 取消Context, data JPEG XL图片数据
+// DecodeJXLContext 按取消上下文解码JPEG XL图片并执行ICC与色彩空间显示转换
+// 入参: ctx 取消上下文, data JPEG XL图片数据
 // 返回: image.Image 显示图像, error 解码或取消错误
 func DecodeJXLContext(ctx context.Context, data []byte) (image.Image, error) {
 	img, _, err := DecodeJXLWithInfoContext(ctx, data, 0, ignoreJXLWarning)
@@ -45,7 +45,7 @@ func DecodeJXLContext(ctx context.Context, data []byte) (image.Image, error) {
 }
 
 // DecodeJXLWithInfoContext 零拷贝打开JPEG XL并一次性返回标准sRGB显示图像与容器元数据
-// 入参: ctx 取消Context, data JPEG XL图片数据, workers 并发上限，0表示自动, warning 诊断警告回调
+// 入参: ctx 取消上下文, data JPEG XL图片数据, workers 并发上限，0表示自动, warning 诊断警告回调
 // 返回: image.Image 显示图像, jxlgo.Info 图像元数据, error 解码或取消错误
 func DecodeJXLWithInfoContext(ctx context.Context, data []byte, workers int, warning func(jxlgo.Diagnostic)) (image.Image, jxlgo.Info, error) {
 	if err := ctx.Err(); err != nil {
@@ -68,8 +68,8 @@ func DecodeJXLWithInfoContext(ctx context.Context, data []byte, workers int, war
 	return img, info, nil
 }
 
-// DecodeJXLConfigContext 按取消Context读取JPEG XL图片显示尺寸与颜色模型
-// 入参: ctx 取消Context, data JPEG XL图片数据
+// DecodeJXLConfigContext 按取消上下文读取JPEG XL图片显示尺寸与颜色模型
+// 入参: ctx 取消上下文, data JPEG XL图片数据
 // 返回: image.Config 图片配置, error 读取或取消错误
 func DecodeJXLConfigContext(ctx context.Context, data []byte) (image.Config, error) {
 	info, err := DecodeJXLInfoContext(ctx, data)
@@ -83,8 +83,8 @@ func DecodeJXLConfigContext(ctx context.Context, data []byte) (image.Config, err
 	}, nil
 }
 
-// DecodeJXLInfoContext 按取消Context读取JPEG XL容器与码流元数据
-// 入参: ctx 取消Context, data JPEG XL图片数据
+// DecodeJXLInfoContext 按取消上下文读取JPEG XL容器与码流元数据
+// 入参: ctx 取消上下文, data JPEG XL图片数据
 // 返回: jxlgo.Info 图像元数据, error 读取或取消错误
 func DecodeJXLInfoContext(ctx context.Context, data []byte) (jxlgo.Info, error) {
 	if err := ctx.Err(); err != nil {
@@ -131,7 +131,7 @@ func jxlLimits() jxlgo.Limits {
 }
 
 // jxlDecodeOptions 构造带并发上限与资源限额的JPEG XL解码配置
-// 入参: workers 最大并发Goroutine数，0表示自动, warning 诊断警告回调
+// 入参: workers 最大并发协程数，0表示自动, warning 诊断警告回调
 // 返回: *jxlgo.DecodeOptions 解码配置
 func jxlDecodeOptions(workers int, warning func(jxlgo.Diagnostic)) *jxlgo.DecodeOptions {
 	return &jxlgo.DecodeOptions{Workers: max(0, workers), Limits: jxlLimits(), Warning: warning}

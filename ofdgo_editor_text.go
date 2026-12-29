@@ -38,6 +38,9 @@ const textTagType = "OFDGo.Text"
 // textNamespace 标识普通文字编辑语义的命名空间，版本仅随不兼容的语义变更升级
 const textNamespace = "https://ofdgo.aite.me/ns/text/1"
 
+// richSyntheticBoldAdvanceRatio 与OOXGo合成粗体对齐的单字步进增量比例
+const richSyntheticBoldAdvanceRatio = 0.032
+
 // errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
 var errNoTextReplaced = errors.New("no text replaced")
 
@@ -50,9 +53,6 @@ type MissingGlyphError struct {
 	Location   string `json:"location,omitempty"`
 }
 
-// richSyntheticBoldAdvanceRatio 与OOXGo合成粗体对齐的单字步进增量比例
-const richSyntheticBoldAdvanceRatio = 0.032
-
 // TextLayout 本地横向段落选项
 // Shape显式启用FontShaper，保存为标准TextCode和CGTransform，不改变阅读时的原文定位
 // Shaping提供可比较的塑形选项，非零值也会启用塑形，并随排版元数据保存
@@ -62,7 +62,7 @@ const richSyntheticBoldAdvanceRatio = 0.032
 // LeftIndent和RightIndent为左右缩进，FirstLineIndent为每段首行相对左缩进的偏移，单位为毫米
 // AutoBidi自动识别双向文字并启用塑形，零值保持显式换行和左对齐
 // AutoSpace启用中日韩文字与拉丁字母数字间的自动微距，CompressPunct启用东亚全角标点挤压
-// SyntheticBoldAdvance启用与合成粗体对齐的字符步进增量，避免无独立粗体字库在重排时整体缩窄
+// SyntheticBoldAdvance启用与合成粗体对齐的字符步进增量，仅对非真粗体字库的粗体文字（TextObject的Weight>=600或RichText的Bold）生效，避免无独立粗体字库在重排时整体缩窄
 type TextLayout struct {
 	AutoBidi             bool
 	AutoSpace            bool
@@ -1086,54 +1086,6 @@ func (e *MissingGlyphError) Error() string {
 	return msg
 }
 
-// enrichMissingGlyphError 为缺字错误补充字体名称与可选出错位置信息
-// 入参: err 原始错误, location 可选出错位置描述
-// 返回: error 补充后的错误
-func (e *Editor) enrichMissingGlyphError(err error, location string) error {
-	var missing *MissingGlyphError
-	if !errors.As(err, &missing) || missing == nil {
-		return err
-	}
-	if missing.FontName == "" && missing.FontID != "" {
-		missing.FontName = e.fontDisplayName(missing.FontID)
-	}
-	if missing.Location == "" && location != "" {
-		missing.Location = location
-	}
-	return err
-}
-
-// fontDisplayName 根据字体资源标识解析可读字体名
-// 入参: id 字体资源标识
-// 返回: string 字体名称（未找到时为空）
-func (e *Editor) fontDisplayName(id string) string {
-	key := editorResourceID(id)
-	if key == "" {
-		return ""
-	}
-	for _, res := range e.resources {
-		if res.font != nil && editorResourceID(res.font.ID) == key {
-			if name := strings.TrimSpace(res.font.FontName); name != "" {
-				return name
-			}
-			return strings.TrimSpace(res.font.FamilyName)
-		}
-	}
-	if e.source != nil && e.source.reader != nil {
-		if fonts, err := e.source.reader.DocumentFonts(); err == nil {
-			for _, f := range fonts {
-				if editorResourceID(f.ID) == key {
-					if name := strings.TrimSpace(f.FontName); name != "" {
-						return name
-					}
-					return strings.TrimSpace(f.FamilyName)
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // StyleText 原子更新同页文字样式，全部校验通过后提交一次撤销记录
 // 已知段落重新排版；原布局未知时替换字体和颜色保留坐标，不允许自动调整字号
 // 入参: page 页面索引, ids 文字对象标识, style 样式增量
@@ -2095,6 +2047,54 @@ func (obj TextObject) textMetadata() (string, error) {
 	}
 	data, err := json.Marshal(textMetadata{Text: obj.layout.value, Layout: obj.layout.options, AutoWidth: obj.layout.autoWidth, Digest: obj.textDigest()})
 	return string(data), err
+}
+
+// enrichMissingGlyphError 为缺字错误补充字体名称与可选出错位置信息
+// 入参: err 原始错误, location 可选出错位置描述
+// 返回: error 补充后的错误
+func (e *Editor) enrichMissingGlyphError(err error, location string) error {
+	var missing *MissingGlyphError
+	if !errors.As(err, &missing) || missing == nil {
+		return err
+	}
+	if missing.FontName == "" && missing.FontID != "" {
+		missing.FontName = e.fontDisplayName(missing.FontID)
+	}
+	if missing.Location == "" && location != "" {
+		missing.Location = location
+	}
+	return err
+}
+
+// fontDisplayName 根据字体资源标识解析可读字体名
+// 入参: id 字体资源标识
+// 返回: string 字体名称（未找到时为空）
+func (e *Editor) fontDisplayName(id string) string {
+	key := editorResourceID(id)
+	if key == "" {
+		return ""
+	}
+	for _, res := range e.resources {
+		if res.font != nil && editorResourceID(res.font.ID) == key {
+			if name := strings.TrimSpace(res.font.FontName); name != "" {
+				return name
+			}
+			return strings.TrimSpace(res.font.FamilyName)
+		}
+	}
+	if e.source != nil && e.source.reader != nil {
+		if fonts, err := e.source.reader.DocumentFonts(); err == nil {
+			for _, f := range fonts {
+				if editorResourceID(f.ID) == key {
+					if name := strings.TrimSpace(f.FontName); name != "" {
+						return name
+					}
+					return strings.TrimSpace(f.FamilyName)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // styleTextObjects 生成文字样式副本，不提交文档或历史

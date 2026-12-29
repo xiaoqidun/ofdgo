@@ -88,7 +88,7 @@ type xpsImageCacheKey struct {
 	profilePart string
 }
 
-// xpsProfileCacheKey 按基准部件、ICC配置URI与色彩空间模型缓存已注册的颜色空间ID
+// xpsProfileCacheKey 按基准部件、ICC配置URI与颜色空间模型缓存已注册的颜色空间ID
 type xpsProfileCacheKey struct {
 	basePart   string
 	profileURI string

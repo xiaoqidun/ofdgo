@@ -2732,6 +2732,7 @@ func (e *NativeEngine) newReadWorker(ctx context.Context, source *session) (*ses
 		svgFonts:          make(map[string][]byte),
 		fontAnnotations:   renderer.RenderAnnotations(),
 		editing:           source.editing,
+		editor:            source.editor,
 		revision:          source.revision,
 		renderEpoch:       source.renderEpoch,
 		imageURLPrefix:    e.ImageURLPrefix,
@@ -3669,6 +3670,10 @@ func (e *NativeEngine) runConcurrentRenderDirect(ctx context.Context, args []any
 		if len(values) > 1 && values[1].Type() == platformTypeString {
 			if backend := values[1].String(); backend != "" && backend != e.currentSession.backend {
 				e.stateMu.RUnlock()
+				releaseBudget()
+				releaseBudget = nil
+				releaseSlot()
+				releaseSlot = nil
 				if err := e.switchRenderBackend(ctx, backend); err != nil {
 					return directRenderFailure(err)
 				}
@@ -4823,6 +4828,7 @@ func (e *NativeEngine) runDocumentInfo(ctx context.Context, args []any, direct b
 			worker.ofdProtected = false
 			worker.importedSignatures = nil
 			worker.xlsxSheets = nil
+			worker.editor = nil
 		}
 		e.endBgTask(taskID, sess, worker, retain, true)
 	}()

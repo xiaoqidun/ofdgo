@@ -34,9 +34,9 @@ import (
 
 // 单作业载荷超限及作业取消与中止原因错误
 var (
-	errSpoolLimitExceeded = errors.New("print job payload exceeds size limit")
-	errJobCanceled        = errors.New("print job canceled")
-	errJobAborted         = errors.New("print job aborted")
+	errSpoolLimitExceeded = errors.New("打印作业载荷超出大小限制")
+	errJobCanceled        = errors.New("打印作业已取消")
+	errJobAborted         = errors.New("打印作业已中止")
 )
 
 // parseEndpointPath 校验并提取IPP端点基础路径及可选作业编号尾部

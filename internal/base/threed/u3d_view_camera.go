@@ -18,6 +18,7 @@ import (
 	"errors"
 )
 
+// U3D视图相机解析错误定义
 var (
 	// ErrCameraNotFound 视图相机路径缺失错误
 	ErrCameraNotFound = errors.New("missing U3D camera path")

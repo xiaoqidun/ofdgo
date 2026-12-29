@@ -185,8 +185,8 @@ func TIFFConversionDensity(data []byte, layout TIFFLayout, allowColorConversion 
 }
 
 // PageMetadataContext 读取图片方向与密度，扫描目录或数据段时响应取消
-// TIFF与JPEG XR方向由解码器处理，JPEG的EXIF密度优先于JFIF
-// 入参: ctx 取消Context, data 图片数据, format 图像格式, dpi 缺少物理密度时使用的DPI
+// TIFF、JPEG XR与JPEG XL方向由解码器处理，JPEG的EXIF密度优先于JFIF
+// 入参: ctx 取消上下文, data 图片数据, format 图像格式, dpi 缺少物理密度时使用的DPI
 // 返回: PageInfo 方向与横纵DPI, error 元数据或取消错误
 func PageMetadataContext(ctx context.Context, data []byte, format string, dpi float64) (PageInfo, error) {
 	info := PageInfo{Orientation: 1, XDPI: dpi, YDPI: dpi}

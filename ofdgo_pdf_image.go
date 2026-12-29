@@ -1346,7 +1346,7 @@ func (p *pdfImporter) pngCompressionLevel() int {
 	return 5
 }
 
-// image 转换图像样本，不将整页或其他对象栅格化
+// image 转换图像样本，不将整页或其他对象光栅化
 // 有损编码复用已解码像素，候选容量超限时沿用原编码路径
 // 入参: mark PDF图像绘制信息
 // 返回: error 错误信息

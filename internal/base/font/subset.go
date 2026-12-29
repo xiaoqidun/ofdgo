@@ -170,16 +170,32 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 				usage.Characters[char] = true
 			}
 		}
-		if sourceSFNTTablesAllowed(sfnt.Tables) {
+		if sfntSourceTablesAllowed(sfnt) {
+			work := sfnt
 			origSize := len(data)
-			if origSize == 0 {
+			if work.IsLazy() {
+				raw := data
+				if len(raw) == 0 {
+					var err error
+					raw, err = work.MaterializeOTF()
+					if err != nil {
+						return nil, err
+					}
+					origSize = len(raw)
+				}
+				parsed, err := ParseSFNT(raw)
+				if err != nil {
+					return nil, err
+				}
+				work = parsed
+			} else if origSize == 0 {
 				var err error
-				origSize, err = serializedOTFSize(sfnt.Tables)
+				origSize, err = serializedOTFSize(work.Tables)
 				if err != nil {
 					return nil, err
 				}
 			}
-			if subset := subsetSourceSFNTTables(sfnt, sfnt.Tables, usage, origSize); subset != nil {
+			if subset := subsetSourceSFNTTables(work, work.Tables, usage, origSize); subset != nil {
 				return subset, nil
 			}
 		}
@@ -239,7 +255,7 @@ func SubsetSourceSFNT(data []byte, usage *Usage) []byte {
 // 入参: sfnt 已解析字体, usage 全包用字记录, size 原字体字节长度
 // 返回: []byte 更小的字体子集，无确定收益时为空
 func SubsetSourceSFNTParsed(sfnt *SFNT, usage *Usage, size int) []byte {
-	if sfnt == nil || usage == nil || usage.Unsafe || len(usage.Characters)+len(usage.Glyphs) == 0 || !sourceSFNTTablesAllowed(sfnt.Tables) {
+	if sfnt == nil || usage == nil || usage.Unsafe || len(usage.Characters)+len(usage.Glyphs) == 0 || !sfntSourceTablesAllowed(sfnt) {
 		return nil
 	}
 	return subsetSourceSFNTTables(sfnt, sfnt.Tables, usage, size)
@@ -318,18 +334,60 @@ func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	return result, nil
 }
 
+// sourceSFNTTableTagAllowed 校验单个OpenType表标签是否属于安全可裁剪的标准表集合
+// 入参: tag 四字节表标签
+// 返回: bool 是否允许裁剪
+func sourceSFNTTableTagAllowed(tag string) bool {
+	switch tag {
+	case "cmap", "head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "CFF ", "cvt ", "fpgm", "prep", "gasp", "kern", "vhea", "vmtx", "VORG", "GDEF", "GPOS", "GSUB", "BASE", "MATH", "meta", "PCLT", "FFTM", "STAT", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "DSIG", "MERG", "TSI0", "TSI1", "TSI2", "TSI3", "TSI4", "TSI5", "TSIB", "TSID", "TSIJ", "TSIP", "TSIS", "TSIV", "PfEd", "Debg":
+		return true
+	default:
+		return false
+	}
+}
+
 // sourceSFNTTablesAllowed 校验原有字体是否仅包含安全可裁剪的标准表集合
 // 入参: fontTables 字体表映射
 // 返回: bool 是否允许裁剪
 func sourceSFNTTablesAllowed(fontTables map[string][]byte) bool {
 	for tag := range fontTables {
-		switch tag {
-		case "cmap", "head", "hhea", "hmtx", "maxp", "OS/2", "post", "name", "glyf", "loca", "CFF ", "cvt ", "fpgm", "prep", "gasp", "kern", "vhea", "vmtx", "VORG", "GDEF", "GPOS", "GSUB", "BASE", "MATH", "meta", "PCLT", "FFTM", "STAT", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "DSIG", "MERG", "TSI0", "TSI1", "TSI2", "TSI3", "TSI4", "TSI5", "TSIB", "TSID", "TSIJ", "TSIP", "TSIS", "TSIV", "PfEd", "Debg":
-		default:
+		if !sourceSFNTTableTagAllowed(tag) {
 			return false
 		}
 	}
 	return true
+}
+
+// sfntSourceTablesAllowed 校验已解析字体及其懒加载目录是否仅包含安全可裁剪的标准表集合
+// 入参: sfnt 已解析字体
+// 返回: bool 是否允许裁剪
+func sfntSourceTablesAllowed(sfnt *SFNT) bool {
+	if sfnt == nil {
+		return false
+	}
+	if sfnt.IsLazy() {
+		for _, rec := range sfnt.lazy.dirRecords {
+			if !sourceSFNTTableTagAllowed(rec.tag) {
+				return false
+			}
+		}
+		return true
+	}
+	return sourceSFNTTablesAllowed(sfnt.Tables)
+}
+
+// materializeSFNT 将懒加载字体按需物化为包含完整表的内存SFNT实例
+// 入参: sfnt 已解析字体
+// 返回: *SFNT 完整内存字体, error 物化或解析错误
+func materializeSFNT(sfnt *SFNT) (*SFNT, error) {
+	if sfnt == nil || !sfnt.IsLazy() {
+		return sfnt, nil
+	}
+	raw, err := sfnt.MaterializeOTF()
+	if err != nil {
+		return nil, err
+	}
+	return ParseSFNT(raw)
 }
 
 // hasColorTables 判断字体是否包含彩色字形表
@@ -543,11 +601,19 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 			return nil
 		}
 	}
+	canCompact := len(usage.Glyphs) == 0 && !sfnt.hasTable("GSUB") && !sfnt.hasTable("GPOS") && !sfnt.hasTable("GDEF") && !sfnt.hasTable("kern") && !sfnt.hasTable("MATH")
+	directCompact := canCompact && len(glyphs) < int(sfnt.NumGlyphs())
+	if sfnt.IsLazy() && (sfnt.hasTable("GSUB") || !directCompact) {
+		full, err := materializeSFNT(sfnt)
+		if err != nil {
+			return nil
+		}
+		sfnt = full
+		baseTables = full.Tables
+	}
 	if !retainSFNTSubstitutions(baseTables["GSUB"], glyphs, sfnt.NumGlyphs()) {
 		return nil
 	}
-	canCompact := len(usage.Glyphs) == 0 && baseTables["GSUB"] == nil && baseTables["GPOS"] == nil && baseTables["GDEF"] == nil && baseTables["kern"] == nil && baseTables["MATH"] == nil
-	directCompact := canCompact && len(glyphs) < int(sfnt.NumGlyphs())
 	if sfnt.IsCFF {
 		if directCompact {
 			if compact, ids, err := compactCFFDirect(baseTables["CFF "], int(sfnt.NumGlyphs()), glyphs); err == nil {
@@ -555,6 +621,14 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 					return candidate
 				}
 			}
+		}
+		if sfnt.IsLazy() {
+			full, err := materializeSFNT(sfnt)
+			if err != nil {
+				return nil
+			}
+			sfnt = full
+			baseTables = full.Tables
 		}
 		count, err := parseCFFAndCountGlyphs(baseTables["CFF "])
 		if err != nil || count != int(sfnt.NumGlyphs()) {
@@ -588,13 +662,21 @@ func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usa
 	}
 	if directCompact {
 		if candidate, err := subsetCompactSFNTFont(sfnt, slices.Sorted(maps.Keys(glyphs)), mapping, variations); err == nil {
-			if len(candidate) == 0 && hasBitmapTables(baseTables) {
+			if len(candidate) == 0 && sfnt.hasBitmapTables() {
 				return nil
 			}
 			if len(candidate) > 0 && len(candidate) < size {
 				return candidate
 			}
 		}
+	}
+	if sfnt.IsLazy() {
+		full, err := materializeSFNT(sfnt)
+		if err != nil {
+			return nil
+		}
+		sfnt = full
+		baseTables = full.Tables
 	}
 	for id := 0; id < int(sfnt.NumGlyphs()); id++ {
 		if _, err := trueTypeGlyphData(baseTables, uint16(id)); err != nil {

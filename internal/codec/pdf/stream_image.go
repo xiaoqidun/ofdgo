@@ -103,7 +103,7 @@ func EncodeRawImageStream(ctx context.Context, raw *RawImage, compression pdfgo.
 			if optimized, err := pdfgo.OptimizeJPEG(ctx, data); err == nil && len(optimized) < len(data) {
 				data = optimized
 			}
-		} else if compression.Mode == pdfgo.CompressionLossy {
+		} else if compression.Mode == pdfgo.CompressionLossy && raw.ColorSpaceObj == nil && len(raw.DecodeParms) == 0 {
 			needsResize := target.X > 0 && target.Y > 0 && (target.X < width || target.Y < height)
 			cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(data))
 			if cfgErr == nil && checkImagePixels(cfg.Width, cfg.Height) == nil && (!needsResize || checkImagePixels(target.X, target.Y) == nil) {
@@ -2326,7 +2326,12 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 					if err != nil {
 						return EncodedImageStream{}, err
 					}
-					for range y - 1 {
+					for i := range y - 1 {
+						if i&63 == 0 {
+							if err := ctx.Err(); err != nil {
+								return EncodedImageStream{}, err
+							}
+						}
 						alphaStage, err = appendStreamRowStage(alphaZW, alphaStage, aPrev, aPrev, true)
 						if err != nil {
 							return EncodedImageStream{}, err
@@ -2337,7 +2342,12 @@ func encodeRawRGBAPNGStreaming(ctx context.Context, idat []byte, w, h, level int
 					for i := range w {
 						opaqueRow[i] = 255
 					}
-					for range y {
+					for i := range y {
+						if i&63 == 0 {
+							if err := ctx.Err(); err != nil {
+								return EncodedImageStream{}, err
+							}
+						}
 						alphaStage, err = appendStreamRowStage(alphaZW, alphaStage, opaqueRow, nil, false)
 						if err != nil {
 							return EncodedImageStream{}, err
@@ -3034,21 +3044,13 @@ func compressImageSamples(raw []byte, width, height, colors, bpc, level int, try
 	}
 	rowBytes := int(rowBytesU64)
 	canPred := height > 1 && len(raw) >= 64 && rowBytesU64+1 <= limit/uint64(height)
-	makeParms := func() pdfgo.Dictionary {
-		return pdfgo.Dictionary{
-			"Predictor":        pdfgo.Integer(12),
-			"Colors":           pdfgo.Integer(colors),
-			"BitsPerComponent": pdfgo.Integer(bpc),
-			"Columns":          pdfgo.Integer(width),
-		}
-	}
 	if !tryBoth {
 		if canPred && preferUpPredictor(raw, height, rowBytes) {
 			pred, err := compressImageSamplesUp(raw, height, rowBytes, level)
 			if err != nil {
 				return nil, nil, err
 			}
-			return pred, makeParms(), nil
+			return pred, makeUpDecodeParms(width, colors, bpc), nil
 		}
 		plain, err := pdfgo.CompressFlateInto(nil, level, raw)
 		return plain, nil, err
@@ -3065,7 +3067,7 @@ func compressImageSamples(raw []byte, width, height, colors, bpc, level int, try
 		return nil, nil, err
 	}
 	if len(pred) < len(plain) {
-		return pred, makeParms(), nil
+		return pred, makeUpDecodeParms(width, colors, bpc), nil
 	}
 	return plain, nil, nil
 }
@@ -3150,7 +3152,7 @@ func decodeExportImage(ctx context.Context, original image.Image, lossy bool) (i
 // 返回: image.Image 8位像素, error 取消错误
 func normalizeLossyImage(ctx context.Context, pixels image.Image) (image.Image, error) {
 	switch src := pixels.(type) {
-	case *image.NRGBA, *image.RGBA, *image.Gray, *image.YCbCr, *image.CMYK:
+	case *image.NRGBA, *image.RGBA, *image.Gray, *image.YCbCr, *image.CMYK, *image.Paletted:
 		return pixels, ctx.Err()
 	case *image.Gray16:
 		b := src.Bounds()

@@ -5363,7 +5363,7 @@ export class CanvasEditor {
 		crop.committing = true;
 		const promise = Promise.resolve().then(() => this.options.onCrop(crop.item, crop.box)).then(saved => {
 			if (saved) {
-				if (this.crop === crop) this.closeCrop();
+				if (this.crop === crop) this.closeCrop(true);
 			} else if (this.crop === crop) {
 				crop.committing = false;
 			}

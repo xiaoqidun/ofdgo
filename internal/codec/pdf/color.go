@@ -694,7 +694,7 @@ func applyGroupBlend64(cur *CompositePixel, src [4]float64, model pdfgo.Name, co
 }
 
 // CompositeGroupRegion 在组覆盖区域合成像素，保留原栅格及形状贡献
-// 入参: ctx 取消Context, pixels 父组输出, initial 初始背景，nil表示全零隔离初始背景, result 组结果, stride 行跨度, region 覆盖区域, space 组空间, parent 父空间, opacity 组不透明度, mask 蒙版, mode 混合模式, intent 渲染意图, conversion 设备转换函数
+// 入参: ctx 取消上下文, pixels 父组输出, initial 初始背景，nil表示全零隔离初始背景, result 组结果, stride 行跨度, region 覆盖区域, space 组空间, parent 父空间, opacity 组不透明度, mask 蒙版, mode 混合模式, intent 渲染意图, conversion 设备转换函数
 // 返回: error 缓冲、区域、颜色或混合错误
 func CompositeGroupRegion(ctx context.Context, pixels, initial, result []CompositePixel, stride int, region image.Rectangle, space, parent *pdfgo.ColorSpace, opacity float64, mask []float64, mode, intent pdfgo.Name, conversion pdfgo.ColorConversion) error {
 	if err := ctx.Err(); err != nil {
@@ -1557,7 +1557,7 @@ func CompositeOverRGBA32FSpan(dst []RGBA32F, covRow []byte, maskRow []float32, s
 }
 
 // CompositeGroupRegionRGBA32F 在16字节预乘父缓冲与紧致隔离组缓冲间一步应用代数恒等消元合成
-// 入参: ctx 取消Context, dst 父预乘像素, dstStride 父行跨度, dstOff 子组在父缓冲的左上偏移, src 紧致隔离组结果, srcStride 子组行跨度, region 子组内Dirty矩形, space 混合空间, opacity 组不透明度, mask 可选单精度软蒙版, maskStride 蒙版行跨度, maskOff 蒙版左上偏移, mode 混合模式
+// 入参: ctx 取消上下文, dst 父预乘像素, dstStride 父行跨度, dstOff 子组在父缓冲的左上偏移, src 紧致隔离组结果, srcStride 子组行跨度, region 子组内脏矩形, space 混合空间, opacity 组不透明度, mask 可选单精度软蒙版, maskStride 蒙版行跨度, maskOff 蒙版左上偏移, mode 混合模式
 // 返回: error 混合或取消错误
 func CompositeGroupRegionRGBA32F(ctx context.Context, dst []RGBA32F, dstStride int, dstOff image.Point, src []RGBA32F, srcStride int, region image.Rectangle, space *pdfgo.ColorSpace, opacity float32, mask []float32, maskStride int, maskOff image.Point, mode pdfgo.Name) error {
 	if err := ctx.Err(); err != nil {
@@ -1695,7 +1695,7 @@ func CompositeGroupRegionRGBA32F(ctx context.Context, dst []RGBA32F, dstStride i
 	return nil
 }
 
-// clearTileOutsideNRGBA 清零瓦片在Dirty矩形之外的目标NRGBA像素区域
+// clearTileOutsideNRGBA 清零瓦片在脏矩形之外的目标NRGBA像素区域
 // 入参: output 目标NRGBA图像, tileX 块左偏移, tileY 块上偏移, tileW 块宽, tileH 块高, dirty 有效脏矩形
 func clearTileOutsideNRGBA(output *image.NRGBA, tileX, tileY, tileW, tileH int, dirty image.Rectangle) {
 	if dirty.Empty() {
@@ -1726,7 +1726,7 @@ func clearTileOutsideNRGBA(output *image.NRGBA, tileX, tileY, tileW, tileH int, 
 	}
 }
 
-// CompositeWriteTileOutputRGBA32F 将16字节预乘单精度合成块按Dirty矩形量化写入NRGBA输出图像
+// CompositeWriteTileOutputRGBA32F 将16字节预乘单精度合成块按脏矩形量化写入NRGBA输出图像
 // 入参: pixels 预乘块像素, stride 块行跨度, dirty 块内有效脏矩形, output 目标NRGBA图像, tileX 块左偏移, tileY 块上偏移, tileW 块宽, tileH 块高, gray 是否单通道灰度, flatten 是否平铺白底, zeroOutside 是否需清零未覆写脏缓冲像素
 func CompositeWriteTileOutputRGBA32F(pixels []RGBA32F, stride int, dirty image.Rectangle, output *image.NRGBA, tileX, tileY, tileW, tileH int, gray, flatten, zeroOutside bool) {
 	if tileW <= 0 || tileH <= 0 {
@@ -1893,6 +1893,7 @@ func CompositeOver32PSpan(dst []CompositePixel32P, covRow []byte, maskRow []floa
 	if n == 0 {
 		return false, nil
 	}
+	paintAlpha = clamp01f32(paintAlpha)
 	if !alphaIsShape && code == BlendNormal32 {
 		if covRow == nil {
 			if maskRow == nil {
@@ -2370,7 +2371,7 @@ func CompositeKnockout32P(target *CompositePixel32P, initial, source CompositePi
 }
 
 // CompositeGroupRegionRGBA32FTo32P 将16字节预乘隔离组结果一步合成回24字节预乘父缓冲
-// 入参: ctx 取消Context, dst 父预乘像素, dstStride 父行跨度, dstOff 子组左上偏移, src 紧致隔离组结果, srcStride 子组行跨度, region 子组内Dirty矩形, space 混合空间, opacity 组不透明度, mask 可选单精度软蒙版, maskStride 蒙版行跨度, maskOff 蒙版左上偏移, mode 混合模式
+// 入参: ctx 取消上下文, dst 父预乘像素, dstStride 父行跨度, dstOff 子组左上偏移, src 紧致隔离组结果, srcStride 子组行跨度, region 子组内脏矩形, space 混合空间, opacity 组不透明度, mask 可选单精度软蒙版, maskStride 蒙版行跨度, maskOff 蒙版左上偏移, mode 混合模式
 // 返回: error 混合或取消错误
 func CompositeGroupRegionRGBA32FTo32P(ctx context.Context, dst []CompositePixel32P, dstStride int, dstOff image.Point, src []RGBA32F, srcStride int, region image.Rectangle, space *pdfgo.ColorSpace, opacity float32, mask []float32, maskStride int, maskOff image.Point, mode pdfgo.Name) error {
 	if err := ctx.Err(); err != nil {
@@ -2486,7 +2487,7 @@ func CompositeGroupRegionRGBA32FTo32P(ctx context.Context, dst []CompositePixel3
 }
 
 // CompositeGroupRegion32PFull 在24字节预乘父缓冲与紧致子组缓冲间一步应用ISO 32000-1代数恒等消元合成
-// 入参: ctx 取消Context, dst 父预乘像素, dstStride 父行跨度, dstOff 子组左上偏移, initial 可选初始预乘背景，nil表示隔离透明底, initStride 初始背景行跨度, initOff 初始背景左上偏移, result 紧致组预乘结果, resStride 结果行跨度, region 子组内Dirty矩形, space 混合空间, opacity 组不透明度, mask 可选单精度软蒙版, maskStride 蒙版行跨度, maskOff 蒙版左上偏移, mode 混合模式, alphaIsShape Alpha是否作为形状通道
+// 入参: ctx 取消上下文, dst 父预乘像素, dstStride 父行跨度, dstOff 子组左上偏移, initial 可选初始预乘背景，nil表示隔离透明底, initStride 初始背景行跨度, initOff 初始背景左上偏移, result 紧致组预乘结果, resStride 结果行跨度, region 子组内脏矩形, space 混合空间, opacity 组不透明度, mask 可选单精度软蒙版, maskStride 蒙版行跨度, maskOff 蒙版左上偏移, mode 混合模式, alphaIsShape Alpha是否作为形状通道
 // 返回: error 混合或取消错误
 func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, dstStride int, dstOff image.Point, initial []CompositePixel32P, initStride int, initOff image.Point, result []CompositePixel32P, resStride int, region image.Rectangle, space *pdfgo.ColorSpace, opacity float32, mask []float32, maskStride int, maskOff image.Point, mode pdfgo.Name, alphaIsShape bool) error {
 	if err := ctx.Err(); err != nil {
@@ -2564,7 +2565,7 @@ func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, d
 							}
 							continue
 						}
-						bounded := cur.Effect <= cur.Shape && p.Effect <= pShape
+						bounded := cur.Effect <= cur.Shape && p.Effect <= p.Shape
 						invA := 1 - effA
 						cur.R = p.R*opacity + cur.R*invA
 						cur.G = p.G*opacity + cur.G*invA
@@ -2644,7 +2645,7 @@ func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, d
 						}
 						continue
 					}
-					bounded := cur.Effect <= cur.Shape && p.Effect <= pShape
+					bounded := cur.Effect <= cur.Shape && p.Effect <= p.Shape
 					invA := 1 - effA
 					cur.R = p.R*q + cur.R*invA
 					cur.G = p.G*q + cur.G*invA
@@ -2733,7 +2734,7 @@ func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, d
 					pr := clampRangef32(p.R-init.R*invEff, 0, p.Effect)
 					pg := clampRangef32(p.G-init.G*invEff, 0, p.Effect)
 					pb := clampRangef32(p.B-init.B*invEff, 0, p.Effect)
-					bounded := cur.Effect <= cur.Shape && p.Effect <= pShape
+					bounded := cur.Effect <= cur.Shape && p.Effect <= p.Shape
 					invA := 1 - effA
 					cur.R = pr*opacity + cur.R*invA
 					cur.G = pg*opacity + cur.G*invA
@@ -2825,7 +2826,7 @@ func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, d
 				pr := clampRangef32(p.R-init.R*invEff, 0, p.Effect)
 				pg := clampRangef32(p.G-init.G*invEff, 0, p.Effect)
 				pb := clampRangef32(p.B-init.B*invEff, 0, p.Effect)
-				bounded := cur.Effect <= cur.Shape && p.Effect <= pShape
+				bounded := cur.Effect <= cur.Shape && p.Effect <= p.Shape
 				invA := 1 - effA
 				cur.R = pr*q + cur.R*invA
 				cur.G = pg*q + cur.G*invA
@@ -2887,7 +2888,7 @@ func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, d
 				pb = clampRangef32(pb-init.B*invEff, 0, p.Effect)
 			}
 			invE := 1 / p.Effect
-			bounded := cur.Effect <= cur.Shape && p.Effect <= pShape
+			bounded := cur.Effect <= cur.Shape && p.Effect <= p.Shape
 			if err := CompositeOver32PWithMode(cur, clamp01f32(pr*invE), clamp01f32(pg*invE), clamp01f32(pb*invE), effA, space, mode, code); err != nil {
 				return err
 			}
@@ -2901,7 +2902,7 @@ func CompositeGroupRegion32PFull(ctx context.Context, dst []CompositePixel32P, d
 	return nil
 }
 
-// CompositeWriteTileOutput32P 将24字节预乘单精度合成块按Dirty矩形量化写入NRGBA输出图像
+// CompositeWriteTileOutput32P 将24字节预乘单精度合成块按脏矩形量化写入NRGBA输出图像
 // 入参: pixels 预乘块像素, stride 块行跨度, dirty 块内有效脏矩形, output 目标NRGBA图像, tileX 块左偏移, tileY 块上偏移, tileW 块宽, tileH 块高, gray 是否单通道灰度, flatten 是否平铺白底, zeroOutside 是否需清零未覆写脏缓冲像素
 func CompositeWriteTileOutput32P(pixels []CompositePixel32P, stride int, dirty image.Rectangle, output *image.NRGBA, tileX, tileY, tileW, tileH int, gray, flatten, zeroOutside bool) {
 	if tileW <= 0 || tileH <= 0 {

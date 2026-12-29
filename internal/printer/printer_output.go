@@ -47,7 +47,7 @@ func validateSpoolDocument(ctx context.Context, srcPath, declaredMIME string) (s
 		return "", fmt.Errorf("不支持的打印文档格式: %s", declaredMIME)
 	}
 	if declared != "" && !compatibleDocumentFormat(declared, detected) {
-		return "", fmt.Errorf("打印文档格式不匹配: 声明%s 实际%s", declared, detected)
+		return "", fmt.Errorf("打印文档格式不匹配: 声明%s，实际%s", declared, detected)
 	}
 	return detected, nil
 }

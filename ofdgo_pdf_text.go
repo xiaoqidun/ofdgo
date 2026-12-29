@@ -4670,9 +4670,9 @@ func (p *pdfImporter) disjointText(node pdfCompositeNode) (bool, error) {
 	return true, nil
 }
 
-// shapePDFText 使用导入字体整形注释文字，将毫米坐标约定转换为PDF文字空间方向
+// shapePDFText 使用导入字体塑形注释文字，将毫米坐标约定转换为PDF文字空间方向
 // 入参: ctx 取消上下文, source 源字体, text 单行原文, rightToLeft 段落方向
-// 返回: []pdfgo.ShapedGlyph 千分之一字号的定位字形, error 字体、整形或取消错误
+// 返回: []pdfgo.ShapedGlyph 千分之一字号的定位字形, error 字体、塑形或取消错误
 func (p *pdfImporter) shapePDFText(ctx context.Context, source *pdfgo.Font, text string, rightToLeft bool) ([]pdfgo.ShapedGlyph, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err

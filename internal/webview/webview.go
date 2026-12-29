@@ -174,6 +174,7 @@ type testHooks struct {
 	now                  func() time.Time
 	emitFn               func(string, any) error
 	waitPrintFn          func(context.Context) error
+	setWindowMaterialFn  func(guigo.WindowMaterial) error
 	setTitleBarColorsFn  func(guigo.TitleBarColors) error
 	setBackgroundColorFn func(string) error
 	setTitleFn           func(string) error
@@ -4570,7 +4571,7 @@ func (h *host) receiveLaunch(ctx context.Context, data []byte) error {
 	}
 	for _, path := range paths {
 		if !filepath.IsAbs(path) {
-			return errors.New("file path must be absolute")
+			return errors.New("文件路径必须为绝对路径")
 		}
 	}
 	h.launchMu.Lock()
@@ -5030,7 +5031,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	case "engine.start":
 		operationName := text("name")
 		if operationName != "ofdgoConvertFile" && operationName != "ofdgoPackFiles" {
-			return nil, fmt.Errorf("unsupported batch operation")
+			return nil, fmt.Errorf("不支持的批量操作")
 		}
 		id := text("engine")
 		key := id + "/" + fmt.Sprint(args["id"])
@@ -5042,7 +5043,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if engine == nil || duplicate {
 			h.mu.Unlock()
 			cancel()
-			return nil, fmt.Errorf("invalid batch operation")
+			return nil, fmt.Errorf("无效的批量操作")
 		}
 		if h.consumeEarlyCancelLocked(key) {
 			h.mu.Unlock()
@@ -5191,9 +5192,6 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 						if regular {
 							if len(allowed) != 0 && !allowed[strings.ToLower(filepath.Ext(entry.Name()))] {
 								return nil
-							}
-							if len(names) >= 10000 {
-								return fmt.Errorf("目录文件数量超出单次选择上限")
 							}
 							names = append(names, path)
 						}
@@ -7227,7 +7225,7 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 // 返回: map[string]any 匹配到的少量字体元数据与可用总数, error 匹配错误
 func (h *host) matchNativeLocalFontsByEngine(ctx context.Context, engineID string, disabledArg any) (map[string]any, error) {
 	if engineID == "" {
-		return nil, fmt.Errorf("missing engine ID")
+		return nil, fmt.Errorf("缺少会话标识")
 	}
 	h.mu.Lock()
 	engine := h.engines[engineID]

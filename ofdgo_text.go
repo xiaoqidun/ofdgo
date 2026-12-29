@@ -529,6 +529,21 @@ func countGlyphIDFields(glyphs string, limit int) int {
 // 入参: obj 文字对象, value 原文, options 段落排版选项, metrics 字体度量
 // 返回: error 错误信息
 func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontMetrics) error {
+	synBold := options.SyntheticBoldAdvance && obj != nil && obj.Weight >= 600
+	if synBold {
+		if sfnt, ok := asSFNTFontMetrics(metrics); ok {
+			if fontBold, _ := sfnt.styleFlags(); fontBold {
+				synBold = false
+			}
+		}
+	}
+	return layoutText(obj, value, options, metrics, synBold)
+}
+
+// layoutText 按指定合成粗体标志执行普通文字段落排版
+// 入参: obj 文字对象, value 原文, options 段落排版选项, metrics 字体度量, syntheticBold 是否启用合成粗体步进增量
+// 返回: error 错误信息
+func layoutText(obj *TextObject, value string, options TextLayout, metrics FontMetrics, syntheticBold bool) error {
 	if obj == nil || metrics == nil {
 		return fmt.Errorf("text object and font metrics are required")
 	}
@@ -594,8 +609,9 @@ func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontM
 		}
 	}
 	if options.Shape || options.Shaping != (TextShapeOptions{}) {
-		return layoutShapedText(obj, value, options, metrics, width, lineHeight, hScale, float64(ascender)*unit)
+		return layoutShapedText(obj, value, options, metrics, width, lineHeight, hScale, float64(ascender)*unit, syntheticBold)
 	}
+	boldExtra := obj.Size * richSyntheticBoldAdvanceRatio * hScale
 	var codes []TextCode
 	var missing []rune
 	for _, paragraph := range strings.Split(value, "\n") {
@@ -607,7 +623,11 @@ func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontM
 				missing = append(missing, char)
 				continue
 			}
-			advances[i] = float64(metrics.GlyphAdvance(glyph)) * unit * hScale
+			adv := float64(metrics.GlyphAdvance(glyph)) * unit * hScale
+			if syntheticBold && isSyntheticBoldAdvanceRune(char) && adv > 0 {
+				adv += boldExtra
+			}
+			advances[i] = adv
 		}
 		if len(missing) != 0 {
 			continue
@@ -668,9 +688,9 @@ func LayoutText(obj *TextObject, value string, options TextLayout, metrics FontM
 }
 
 // layoutShapedText 将显式塑形结果保存为标准文字定位，成功前不修改对象
-// 入参: obj 文字对象, value 原文, options 排版选项, metrics 字体度量, width 行宽, lineHeight 行高, hScale 横向比例, baseline 首行基线
+// 入参: obj 文字对象, value 原文, options 排版选项, metrics 字体度量, width 行宽, lineHeight 行高, hScale 横向比例, baseline 首行基线, syntheticBold 是否启用合成粗体步进增量
 // 返回: error 塑形或排版错误
-func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics FontMetrics, width, lineHeight, hScale, baseline float64) error {
+func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics FontMetrics, width, lineHeight, hScale, baseline float64, syntheticBold bool) error {
 	shaper, ok := metrics.(FontShaper)
 	if !ok {
 		return fmt.Errorf("font shaping: %w", ErrBackendUnavailable)
@@ -682,6 +702,7 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 		}
 		shaper = configuredTextShaper{FontShaperOptions: configured, options: options.Shaping}
 	}
+	boldExtra := obj.Size * richSyntheticBoldAdvanceRatio * hScale
 	var codes []TextCode
 	var transforms []CGTransform
 	offset := 0
@@ -690,6 +711,9 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 		paragraphGlyphs, advances, err := shapeTextLine(shaper, runes, obj.Font, obj.Size, hScale, options.LetterSpacing)
 		if err != nil {
 			return err
+		}
+		if syntheticBold {
+			applySyntheticBoldClusterAdvances(runes, paragraphGlyphs, advances, boldExtra)
 		}
 		applyWordSpacingAdvances(runes, advances, options.WordSpacing)
 		var paraSizes []float64
@@ -709,11 +733,15 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 			available := width - indent
 			glyphs, lineAdvances := paragraphGlyphs, advances
 			if line[0] != 0 || line[1] != len(runes) {
-				glyphs, lineAdvances, err = shapeTextLine(shaper, runes[line[0]:line[1]], obj.Font, obj.Size, hScale, options.LetterSpacing)
+				lineRunes := runes[line[0]:line[1]]
+				glyphs, lineAdvances, err = shapeTextLine(shaper, lineRunes, obj.Font, obj.Size, hScale, options.LetterSpacing)
 				if err != nil {
 					return err
 				}
-				applyWordSpacingAdvances(runes[line[0]:line[1]], lineAdvances, options.WordSpacing)
+				if syntheticBold {
+					applySyntheticBoldClusterAdvances(lineRunes, glyphs, lineAdvances, boldExtra)
+				}
+				applyWordSpacingAdvances(lineRunes, lineAdvances, options.WordSpacing)
 			}
 			var lineSizes []float64
 			applyLineEA := func() {
@@ -749,11 +777,15 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 					lines = append(lines, [2]int{line[1], oldEnd})
 				}
 				lines[i] = line
-				glyphs, lineAdvances, err = shapeTextLine(shaper, runes[line[0]:line[1]], obj.Font, obj.Size, hScale, options.LetterSpacing)
+				lineRunes := runes[line[0]:line[1]]
+				glyphs, lineAdvances, err = shapeTextLine(shaper, lineRunes, obj.Font, obj.Size, hScale, options.LetterSpacing)
 				if err != nil {
 					return err
 				}
-				applyWordSpacingAdvances(runes[line[0]:line[1]], lineAdvances, options.WordSpacing)
+				if syntheticBold {
+					applySyntheticBoldClusterAdvances(lineRunes, glyphs, lineAdvances, boldExtra)
+				}
+				applyWordSpacingAdvances(lineRunes, lineAdvances, options.WordSpacing)
 				applyLineEA()
 			}
 			chars := runes[line[0]:line[1]]
@@ -843,6 +875,61 @@ func layoutShapedText(obj *TextObject, value string, options TextLayout, metrics
 	obj.TextCode, obj.CGTransform = codes, transforms
 	obj.layout = &textLayout{value: value, options: options}
 	return nil
+}
+
+// isSyntheticBoldAdvanceRune 判断字符是否应叠加合成粗体步进增量
+// 入参: ch 待判断字符
+// 返回: bool 是否为有效非空白基字符
+func isSyntheticBoldAdvanceRune(ch rune) bool {
+	return !unicode.IsSpace(ch) && !unicode.Is(unicode.Mn, ch) && !unicode.Is(unicode.Cf, ch)
+}
+
+// applySyntheticBoldClusterAdvances 按塑形簇区间为包含正步进字形与有效基字符的簇各叠加一次合成粗体步进增量
+// 入参: runes 逻辑字符序列, glyphs 按逻辑簇递增的塑形字形, steps 待更新字符步进, boldExtra 单簇增量
+func applySyntheticBoldClusterAdvances(runes []rune, glyphs []ShapedGlyph, steps []float64, boldExtra float64) {
+	if boldExtra <= 0 || len(glyphs) == 0 {
+		return
+	}
+	for i := 0; i < len(glyphs); {
+		end := i + 1
+		for end < len(glyphs) && glyphs[end].Cluster == glyphs[i].Cluster {
+			end++
+		}
+		start := glyphs[i].Cluster
+		next := len(runes)
+		if end < len(glyphs) {
+			next = glyphs[end].Cluster
+		}
+		if start >= 0 && start < next && next <= len(steps) {
+			hasPositiveAdvance := false
+			for _, glyph := range glyphs[i:end] {
+				if glyph.Advance > 0 {
+					hasPositiveAdvance = true
+					break
+				}
+			}
+			if hasPositiveAdvance {
+				hasBaseRune := false
+				for _, ch := range runes[start:next] {
+					if isSyntheticBoldAdvanceRune(ch) {
+						hasBaseRune = true
+						break
+					}
+				}
+				if hasBaseRune {
+					if next-start == 1 {
+						steps[start] += boldExtra
+					} else {
+						share := boldExtra / float64(next-start)
+						for j := start; j < next; j++ {
+							steps[j] += share
+						}
+					}
+				}
+			}
+		}
+		i = end
+	}
 }
 
 // bidiClusterShifts 按视觉簇顺序累计字距和两端对齐产生的偏移

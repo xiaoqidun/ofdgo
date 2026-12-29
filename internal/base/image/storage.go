@@ -54,6 +54,9 @@ func StorageCost(img image.Image, limit int) int {
 	switch source := img.(type) {
 	case *colorImage:
 		buffers[0] = cap(source.Pix)
+		if source.rawTIFF != nil {
+			buffers[1] = cap(source.rawTIFF.data)
+		}
 	case *image.RGBA:
 		buffers[0] = cap(source.Pix)
 	case *image.RGBA64:

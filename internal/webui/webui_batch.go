@@ -62,6 +62,12 @@ type compositeDeleteGroup struct {
 	beforeTotal int
 }
 
+// batchAppearanceGroup 记录跨容器外观应用时按父路径聚合的复合或模板成员索引
+type batchAppearanceGroup struct {
+	path    ofdgo.ObjectPath
+	indexes []int
+}
+
 // batchOpTracker 维护单事务复合批处理过程中的选区追踪、ID映射与按页脏集合
 type batchOpTracker struct {
 	currentIDs     []string
@@ -1867,9 +1873,89 @@ func (e *businessEngine) applyBatchStyleOp(page int, ids []string, scope objectO
 		if err != nil {
 			return err
 		}
+		if appearance.SetLink || appearance.Border != nil || appearance.FillPattern != nil || appearance.StrokePattern != nil {
+			return e.applySelectionAppearance(page, paths, appearance)
+		}
 		return e.currentEditor.StyleTargets(page, paths, appearance.Style)
 	}
 	return e.currentEditor.ApplyAppearance(page, ids, appearance)
+}
+
+// applySelectionAppearance 在跨容器选区上原子应用含链接、图片边框或图案布局的完整外观增量
+// 入参: page 零基页码, paths 目标对象路径切片, appearance 完整外观增量
+// 返回: error 路径校验或外观应用错误
+func (e *businessEngine) applySelectionAppearance(page int, paths []ofdgo.ObjectPath, appearance ofdgo.ObjectAppearance) error {
+	var objects, annotations []string
+	var groups []batchAppearanceGroup
+	for i, path := range paths {
+		kinds := 0
+		if path.ID != "" {
+			kinds++
+		}
+		if path.Template != "" {
+			kinds++
+		}
+		if path.Annotation != "" {
+			kinds++
+		}
+		if path.Signature != "" || kinds != 1 || path.Template != "" && len(path.Children) == 0 || slices.ContainsFunc(path.Children, func(index int) bool { return index < 0 }) {
+			return fmt.Errorf("选区包含不支持设置外观的对象路径")
+		}
+		for _, other := range paths[:i] {
+			length := min(len(path.Children), len(other.Children))
+			if path.ID == other.ID && path.Template == other.Template && path.Annotation == other.Annotation && slices.Equal(path.Children[:length], other.Children[:length]) {
+				return fmt.Errorf("选区对象路径存在重叠")
+			}
+		}
+		if len(path.Children) == 0 {
+			if path.Annotation != "" {
+				annotations = append(annotations, path.Annotation)
+			} else {
+				objects = append(objects, path.ID)
+			}
+			continue
+		}
+		index := path.Children[len(path.Children)-1]
+		parent := ofdgo.ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children[:len(path.Children)-1])}
+		groupIdx := slices.IndexFunc(groups, func(group batchAppearanceGroup) bool {
+			return parent.ID == group.path.ID && parent.Template == group.path.Template && parent.Annotation == group.path.Annotation && slices.Equal(parent.Children, group.path.Children)
+		})
+		if groupIdx < 0 {
+			groups = append(groups, batchAppearanceGroup{path: parent, indexes: []int{index}})
+		} else {
+			groups[groupIdx].indexes = append(groups[groupIdx].indexes, index)
+		}
+	}
+	return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+		for _, group := range groups {
+			if err := editor.ApplyCompositeAppearance(page, group.path, group.indexes, appearance); err != nil {
+				return err
+			}
+		}
+		if len(objects) != 0 {
+			if err := editor.ApplyAppearance(page, objects, appearance); err != nil {
+				return err
+			}
+		}
+		for _, id := range annotations {
+			path := ofdgo.ObjectPath{Annotation: id}
+			count, err := editor.CompositeObjectCount(page, path)
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				return fmt.Errorf("批注%q不包含可设置外观的成员", id)
+			}
+			indexes := make([]int, count)
+			for i := range indexes {
+				indexes[i] = i
+			}
+			if err := editor.ApplyCompositeAppearance(page, path, indexes, appearance); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // applyBatchVisibleOp 在事务中修改顶层对象、复合子路径、模板及批注路径的显隐状态

@@ -1893,7 +1893,7 @@ func failureResult(err error) apiResult {
 	result := apiResult{Error: err.Error()}
 	switch {
 	case errors.Is(err, ofdgo.ErrOFDEntryProtected):
-		result.Code, result.Error = "ofdEntryProtected", "OFD.xml 入口受现有签名保护，无法直接修改入口或共享签名列表"
+		result.Code, result.Error = "ofdEntryProtected", "OFD.xml入口受现有签名保护，无法直接修改入口或共享签名列表"
 	case errors.Is(err, ofdgo.ErrSignatureDependency):
 		result.Code, result.Error = "signatureDependency", "存在签名或版本依赖冲突，无法执行当前操作"
 	case errors.Is(err, ofdgo.ErrIncompleteDocument):

@@ -21,6 +21,7 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// XPS逻辑单位与毫米换算常量
 const (
 	// MMPerUnit 表示单个XPS逻辑单位对应的毫米数
 	MMPerUnit = 25.4 / 96.0
@@ -409,7 +410,13 @@ func GeometryToAbbreviatedData(geo *xpsgo.Geometry, matrix xpsgo.Matrix, offsetX
 // 入参: start 起点坐标, seg 圆弧段定义
 // 返回: [][3]xpsgo.Point 各三次贝塞尔段的控制点与终点
 func arcToCubics(start xpsgo.Point, seg xpsgo.GeometrySegment) [][3]xpsgo.Point {
+	isFinite := func(v float64) bool {
+		return !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
 	end := seg.Point
+	if !isFinite(start.X) || !isFinite(start.Y) || !isFinite(end.X) || !isFinite(end.Y) || !isFinite(seg.RadiusX) || !isFinite(seg.RadiusY) || !isFinite(seg.RotationAngle) {
+		return nil
+	}
 	if start == end {
 		return nil
 	}
@@ -427,15 +434,21 @@ func arcToCubics(start xpsgo.Point, seg xpsgo.GeometrySegment) [][3]xpsgo.Point 
 	rxSq, rySq := rx*rx, ry*ry
 	x1pSq, y1pSq := x1p*x1p, y1p*y1p
 	lambda := x1pSq/rxSq + y1pSq/rySq
+	if !isFinite(lambda) {
+		return nil
+	}
 	if lambda > 1 {
 		scale := math.Sqrt(lambda)
 		rx *= scale
 		ry *= scale
 		rxSq, rySq = rx*rx, ry*ry
+		if !isFinite(rx) || !isFinite(ry) || !isFinite(rxSq) || !isFinite(rySq) {
+			return nil
+		}
 	}
 	num := rxSq*rySq - rxSq*y1pSq - rySq*x1pSq
 	den := rxSq*y1pSq + rySq*x1pSq
-	if den <= 1e-24 {
+	if !isFinite(num) || !isFinite(den) || den <= 1e-24 {
 		return nil
 	}
 	factor := 0.0
@@ -458,9 +471,15 @@ func arcToCubics(start xpsgo.Point, seg xpsgo.GeometrySegment) [][3]xpsgo.Point 
 	} else if seg.SweepClockwise && dTheta < 0 {
 		dTheta += 2 * math.Pi
 	}
+	if !isFinite(cx) || !isFinite(cy) || !isFinite(theta1) || !isFinite(dTheta) {
+		return nil
+	}
 	steps := max(1, int(math.Ceil(math.Abs(dTheta)/(math.Pi*0.5))))
 	delta := dTheta / float64(steps)
 	alpha := (4.0 / 3.0) * math.Tan(delta*0.25)
+	if !isFinite(alpha) {
+		return nil
+	}
 	result := make([][3]xpsgo.Point, 0, steps)
 	for i := range steps {
 		t1 := theta1 + float64(i)*delta
@@ -475,11 +494,16 @@ func arcToCubics(start xpsgo.Point, seg xpsgo.GeometrySegment) [][3]xpsgo.Point 
 				Y: cy + sinPhi*rx*px + cosPhi*ry*py,
 			}
 		}
+		p1 := mapPt(p1x, p1y)
+		p2 := mapPt(p2x, p2y)
 		endPt := mapPt(cos2, sin2)
 		if i == steps-1 {
 			endPt = end
 		}
-		result = append(result, [3]xpsgo.Point{mapPt(p1x, p1y), mapPt(p2x, p2y), endPt})
+		if !isFinite(p1.X) || !isFinite(p1.Y) || !isFinite(p2.X) || !isFinite(p2.Y) || !isFinite(endPt.X) || !isFinite(endPt.Y) {
+			return nil
+		}
+		result = append(result, [3]xpsgo.Point{p1, p2, endPt})
 	}
 	return result
 }

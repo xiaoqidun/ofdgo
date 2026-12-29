@@ -116,13 +116,13 @@ type u3dRasterTri struct {
 	opacityOverride bool
 }
 
-// u3dWorkerFrag 保存工作Goroutine在Tile光栅化期间收集的局部透明片元
+// u3dWorkerFrag 保存工作协程在Tile光栅化期间收集的局部透明片元
 type u3dWorkerFrag struct {
 	pixel int
 	frag  u3dFragment
 }
 
-// u3dWorkerFragQuota 管理工作Goroutine在并行光栅化期间的透明片元原子预算租约
+// u3dWorkerFragQuota 管理工作协程在并行光栅化期间的透明片元原子预算租约
 type u3dWorkerFragQuota struct {
 	shared  *atomic.Int64
 	workers int64
@@ -274,6 +274,7 @@ func (r *Renderer) drawMesh(instance u3dInstance, node *U3DNode, mesh *U3DMesh, 
 			batch.area = 0
 			batch.transparentTris = 0
 			batch.transparentArea = 0
+			batch.workerFrags = batch.workerFrags[:cap(batch.workerFrags)]
 			for i := range batch.workerFrags {
 				if cap(batch.workerFrags[i]) > 16384 {
 					batch.workerFrags[i] = nil
@@ -1008,7 +1009,7 @@ func (q *u3dWorkerFragQuota) take() bool {
 	}
 }
 
-// release 将工作Goroutine尚未使用的本地透明片元配额原子归还至共享预算计数器
+// release 将工作协程尚未使用的本地透明片元配额原子归还至共享预算计数器
 func (q *u3dWorkerFragQuota) release() {
 	if q.local > 0 {
 		q.shared.Add(q.local)
@@ -1386,7 +1387,12 @@ func (r *Renderer) resolveFragments() error {
 						pDepth := depths[i]
 						pOrder := orders[i]
 						scratch = scratch[:0]
+						steps := 0
 						for index := head; index >= 0; {
+							steps++
+							if steps&1023 == 0 && r.ctx.Err() != nil {
+								return
+							}
 							current := int(index)
 							fragment := get(current)
 							index = fragment.next
@@ -1417,7 +1423,10 @@ func (r *Renderer) resolveFragments() error {
 							})
 						}
 						col := colors[i]
-						for _, index := range scratch {
+						for layer, index := range scratch {
+							if layer&1023 == 0 && layer > 0 && r.ctx.Err() != nil {
+								return
+							}
 							fragment := get(index)
 							alpha := fragment.color[3]
 							if fragment.blend == 0x607 {

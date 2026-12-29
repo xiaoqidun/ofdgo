@@ -977,17 +977,36 @@ func (b *ContentBuilder) RenderSimplePath(segs []SimplePathSeg, style PathStyle,
 			b.buf = append(b.buf, " S"...)
 		}
 	} else if style.HasFill && style.HasStroke {
-		b.setFill(style.Fill, id)
-		b.setStroke(style.Stroke, id)
-		b.setStrokeStyle(style.Style)
-		closed := b.appendSimplePathOps(segs, true, true, false)
-		if closed {
-			b.buf = append(b.buf, " b"...)
+		sameAlpha := style.Fill.Kind == gfxgo.PaintSolid && style.Stroke.Kind == gfxgo.PaintSolid && style.Fill.Color.ToRGBA8().A == style.Stroke.Color.ToRGBA8().A
+		if sameAlpha {
+			b.setFill(style.Fill, id)
+			b.setStroke(style.Stroke, id)
+			b.setStrokeStyle(style.Style)
+			closed := b.appendSimplePathOps(segs, true, true, false)
+			if closed {
+				b.buf = append(b.buf, " b"...)
+			} else {
+				b.buf = append(b.buf, " B"...)
+			}
+			if style.FillRule == gfxgo.FillEvenOdd {
+				b.buf = append(b.buf, '*')
+			}
 		} else {
-			b.buf = append(b.buf, " B"...)
-		}
-		if style.FillRule == gfxgo.FillEvenOdd {
-			b.buf = append(b.buf, '*')
+			b.setFill(style.Fill, id)
+			b.appendSimplePathOps(segs, false, false, closeOpen)
+			if style.FillRule == gfxgo.FillEvenOdd {
+				b.buf = append(b.buf, " f*"...)
+			} else {
+				b.buf = append(b.buf, " f"...)
+			}
+			b.setStroke(style.Stroke, id)
+			b.setStrokeStyle(style.Style)
+			closed := b.appendSimplePathOps(segs, true, true, false)
+			if closed {
+				b.buf = append(b.buf, " s"...)
+			} else {
+				b.buf = append(b.buf, " S"...)
+			}
 		}
 	}
 	if hasClip {
@@ -1706,10 +1725,19 @@ func (b *ContentBuilder) setTextRenderMode(mode int) {
 // writeGlyphs 编码并写入字形序列及精确字距调整，对齐整数W宽度以消除长行累计漂移
 // 入参: vertical 是否竖排, glyphs 字形列表
 func (b *ContentBuilder) writeGlyphs(vertical bool, glyphs []TextGlyph) {
-	if len(glyphs) == 0 || b.state.font == nil || b.state.fontEntry == nil || b.state.font.SFNT == nil || b.state.font.SFNT.UnitsPerEm() == 0 {
+	if len(glyphs) == 0 || b.state.font == nil || b.state.fontEntry == nil {
 		return
 	}
 	entry := b.state.fontEntry
+	if entry.StandardName != "" && (b.state.font.SFNT == nil || b.state.font.SFNT.UnitsPerEm() == 0) {
+		b.appendGlyphString(entry, glyphs)
+		b.buf = append(b.buf, "Tj"...)
+		b.state.textDirty = true
+		return
+	}
+	if b.state.font.SFNT == nil || b.state.font.SFNT.UnitsPerEm() == 0 {
+		return
+	}
 	sfnt := b.state.font.SFNT
 	f := 1000.0 / float64(sfnt.UnitsPerEm())
 	hasAdjust := false
@@ -1721,7 +1749,7 @@ func (b *ContentBuilder) writeGlyphs(vertical bool, glyphs []TextGlyph) {
 		}
 		var pdfW int
 		if !vertical || !glyph.Vertical {
-			pdfW = int(f*float64(sfnt.GlyphAdvance(glyph.ID)) + 0.5)
+			pdfW = int(math.Round(f * float64(sfnt.GlyphAdvance(glyph.ID))))
 			targetPos += f * float64(glyph.XAdvance)
 		} else {
 			pdfW = -int(math.Round(f * float64(sfnt.GlyphVerticalAdvance(glyph.ID))))
@@ -1750,7 +1778,7 @@ func (b *ContentBuilder) writeGlyphs(vertical bool, glyphs []TextGlyph) {
 		}
 		var pdfW int
 		if !vertical || !glyph.Vertical {
-			pdfW = int(f*float64(sfnt.GlyphAdvance(glyph.ID)) + 0.5)
+			pdfW = int(math.Round(f * float64(sfnt.GlyphAdvance(glyph.ID))))
 			targetPos += f * float64(glyph.XAdvance)
 		} else {
 			pdfW = -int(math.Round(f * float64(sfnt.GlyphVerticalAdvance(glyph.ID))))

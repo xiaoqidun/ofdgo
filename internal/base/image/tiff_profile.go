@@ -107,6 +107,9 @@ func ParallelScanlineStrips(ctx context.Context, height, width int, fn func(y0, 
 // 入参: ctx 取消上下文, height 图像高度, width 图像宽度, fn 行区间处理回调
 // 返回: error 首个处理或取消错误
 func parallelScanlineStrips(ctx context.Context, height, width int, fn func(y0, y1 int) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	workers := runtime.GOMAXPROCS(0)
 	if workers <= 1 || height < 16 || width*height < 16384 {
 		return fn(0, height)
@@ -595,6 +598,10 @@ func applyEightBitProfileRows(ctx context.Context, source image.Image, result *i
 				for x := range w {
 					so, do := x*3, x*8
 					rv, gv, bv, av := rgbRow[so], rgbRow[so+1], rgbRow[so+2], sRow[x*4+3]
+					if av == 0 {
+						clear(dRow[do : do+8])
+						continue
+					}
 					dRow[do], dRow[do+1] = rv, rv
 					dRow[do+2], dRow[do+3] = gv, gv
 					dRow[do+4], dRow[do+5] = bv, bv
