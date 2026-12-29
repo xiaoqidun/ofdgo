@@ -38,9 +38,9 @@ var systemDark = guigo.SystemDark
 // 返回: guigo.TitleBarColors 标题栏配色
 func themeColors(dark bool) guigo.TitleBarColors {
 	if dark {
-		return guigo.TitleBarColors{Background: "#20272b", Foreground: "#e0e7eb", InactiveBackground: "#242b30", InactiveForeground: "#9aa8b1"}
+		return guigo.TitleBarColors{Background: "#1a1c1f", Foreground: "#e6e9ec", InactiveBackground: "#1e2023", InactiveForeground: "#8e969e"}
 	}
-	return guigo.TitleBarColors{Background: "#e8edee", Foreground: "#263238", InactiveBackground: "#eef1f3", InactiveForeground: "#728087"}
+	return guigo.TitleBarColors{Background: "#eaedf0", Foreground: "#1f262a", InactiveBackground: "#eeeff1", InactiveForeground: "#757e85"}
 }
 
 // themeBackgroundColor 返回应用对应外观的原生窗口底色
@@ -48,9 +48,9 @@ func themeColors(dark bool) guigo.TitleBarColors {
 // 返回: string CSS十六进制背景色
 func themeBackgroundColor(dark bool) string {
 	if dark {
-		return "#1b2024"
+		return "#16181a"
 	}
-	return "#eef1f3"
+	return "#eeeff1"
 }
 
 // resolveThemeDarkWithSystem 根据主题设置与指定系统深色偏好计算当前深色状态
@@ -269,8 +269,8 @@ func (h *host) themeIndexWithETag() ([]byte, string, error) {
 		}
 	}
 	background := ""
-	if windowMaterial(material) != guigo.WindowSolid {
-		background = " data-window-material"
+	if activeMaterial := windowMaterial(material); activeMaterial != guigo.WindowSolid {
+		background = ` data-window-material="` + string(activeMaterial) + `"`
 	}
 	data = bytes.Replace(data, []byte(`<html lang="zh-CN">`), []byte(`<html lang="zh-CN" data-theme="`+effectiveTheme+`" data-theme-mode="`+theme+`" data-window-choice="`+material+`" data-window-materials="`+strings.Join(materials, ",")+`"`+background+` style="`+tbStyle+`">`), 1)
 	data = bytes.Replace(data, []byte(`<div id="documentTitleBar" class="document-titlebar">`), []byte(`<div id="documentTitleBar" class="document-titlebar" data-active="`+strconv.FormatBool(tb.Active)+`" data-maximized="`+strconv.FormatBool(tb.Maximized)+`">`), 1)

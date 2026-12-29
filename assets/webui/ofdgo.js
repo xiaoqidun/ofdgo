@@ -4124,7 +4124,15 @@ function applyTitleBarInfo(info, options = null) {
 	const wasReady = Boolean(workspace.titleBarReady);
 	workspace.titleBarReady = true;
 	if (info.material !== undefined) {
-		document.documentElement.toggleAttribute("data-window-material", info.material === "micaAlt" || info.material === "acrylic");
+		const nextMaterial = info.material === "micaAlt" || info.material === "acrylic" ? info.material : "";
+		const currentMaterial = document.documentElement.getAttribute("data-window-material") || "";
+		if (currentMaterial !== nextMaterial) {
+			document.documentElement.setAttribute("data-theme-switching", "");
+			if (nextMaterial) document.documentElement.dataset.windowMaterial = nextMaterial;
+			else document.documentElement.removeAttribute("data-window-material");
+			void document.documentElement.offsetHeight;
+			document.documentElement.removeAttribute("data-theme-switching");
+		}
 	}
 	const h = `${info.height}px`;
 	const l = `${info.left || 0}px`;

@@ -123,10 +123,17 @@
 	function apply() {
 		root.dataset.themeMode = mode;
 		const dark = mode === "system" ? (hostDark !== null ? hostDark : preference.matches) : mode === "dark";
-		root.dataset.theme = dark ? "dark" : "light";
-		document.querySelector('meta[name="theme-color"]').content = root.dataset.theme === "dark" ? "#272e33" : "#fafbfc";
+		const nextTheme = dark ? "dark" : "light";
+		const switched = Boolean(root.dataset.theme && root.dataset.theme !== nextTheme);
+		if (switched) root.setAttribute("data-theme-switching", "");
+		root.dataset.theme = nextTheme;
+		document.querySelector('meta[name="theme-color"]').content = dark ? "#222528" : "#fbfcfd";
 		for (const button of document.querySelectorAll("[data-theme-choice]")) button.dataset.pressed = String(button.dataset.themeChoice === mode);
 		for (const button of document.querySelectorAll("[data-material-choice]")) button.dataset.pressed = String(button.dataset.materialChoice === material);
+		if (switched) {
+			void root.offsetHeight;
+			root.removeAttribute("data-theme-switching");
+		}
 	}
 	function sync() {
 		if (!host) return;
