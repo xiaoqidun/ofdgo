@@ -1120,8 +1120,8 @@ resourceElements.Panel.addEventListener("close", () => {
 	if (resourceManager.requestID) cancelOperation(resourceManager.requestID);
 	releaseResourcePreview();
 });
-resourceElements.List.closest(".resource-list-container").addEventListener("scroll", renderResourceWindow, {passive: true});
-new ResizeObserver(renderResourceWindow).observe(resourceElements.List.closest(".resource-list-container"));
+resourceElements.List.closest(".resource-list-body").addEventListener("scroll", renderResourceWindow, {passive: true});
+new ResizeObserver(renderResourceWindow).observe(resourceElements.List.closest(".resource-list-body"));
 resourceElements.List.addEventListener("keydown", event => {
 	if (resourceManager.busy) return;
 	const items = resourceManager.filteredItems, index = items.indexOf(resourceManager.selected);
@@ -1131,9 +1131,9 @@ resourceElements.List.addEventListener("keydown", event => {
 	const sequence = state.openSeq;
 	chooseManagedResource(items[target]).then(() => {
 		if (!resourceElements.Panel.open || sequence !== state.openSeq || items !== resourceManager.filteredItems || resourceManager.selected !== items[target]) return;
-		const container = resourceElements.List.closest(".resource-list-container");
+		const container = resourceElements.List.closest(".resource-list-body");
 		const height = parseFloat(getComputedStyle(resourceElements.List).getPropertyValue("--resource-row-height"));
-		const viewport = container.clientHeight - container.querySelector(".resource-heading").offsetHeight;
+		const viewport = container.clientHeight;
 		const top = target * height;
 		if (top < container.scrollTop) container.scrollTop = top;
 		else if (top + height > container.scrollTop + viewport) container.scrollTop = top + height - viewport;
@@ -2301,7 +2301,7 @@ batchElements.List.addEventListener("click", event => {
 	setBatchProgress(0, 1);
 	renderBatchList(true);
 });
-batchElements.List.closest(".convert-table").addEventListener("scroll", () => {
+batchElements.List.closest(".convert-body").addEventListener("scroll", () => {
 	if (batch.items.length <= 80 || batch.renderFrame) return;
 	batch.renderFrame = requestAnimationFrame(() => { batch.renderFrame = 0; renderBatchList(false); });
 });
@@ -16132,7 +16132,7 @@ function renderResourceTabs() {
 function rememberResourceView() {
 	if (!resourceManager.viewScope || workspace.resourceView !== resourceManager) return;
 	resourceManager.views.set(resourceManager.kind, {selected: resourceManager.selected?.id,
-		scroll: resourceElements.List.closest(".resource-list-container").scrollTop,
+		scroll: resourceElements.List.closest(".resource-list-body").scrollTop,
 		reference: Number(resourceElements.Reference.value), page: resourceElements.Page.value, object: resourceElements.Object.value});
 }
 
@@ -16214,7 +16214,7 @@ async function renderResourceList() {
 	resourceElements.Empty.hidden = items.length !== 0;
 	const height = parseFloat(getComputedStyle(resourceElements.List).getPropertyValue("--resource-row-height"));
 	resourceElements.List.style.height = `${items.length * height}px`;
-	resourceElements.List.closest(".resource-list-container").scrollTop = view?.scroll || 0;
+	resourceElements.List.closest(".resource-list-body").scrollTop = view?.scroll || 0;
 	await selectManagedResource(selected, saved?.reference);
 	if (!isForegroundDocument(tab) || !resourceElements.Panel.open || resourceManager.selected !== selected) return;
 	if (saved && (resourceElements.Page.value !== saved.page || resourceElements.Object.value !== saved.object) && ensurePageSelectOption(resourceElements.Page, saved.page)) {
@@ -16227,9 +16227,9 @@ async function renderResourceList() {
 function renderResourceWindow() {
 	if (!resourceElements.Panel.open) return;
 	const items = resourceManager.filteredItems, list = resourceElements.List;
-	const container = list.closest(".resource-list-container");
+	const container = list.closest(".resource-list-body");
 	const height = parseFloat(getComputedStyle(list).getPropertyValue("--resource-row-height"));
-	const viewport = container.clientHeight - container.querySelector(".resource-heading").offsetHeight;
+	const viewport = container.clientHeight;
 	const start = Math.max(0, Math.min(items.length, Math.floor(container.scrollTop / height)) - 4);
 	const end = Math.min(items.length, Math.ceil((container.scrollTop + viewport) / height) + 4);
 	if (start === resourceManager.start && end === resourceManager.end) return;
@@ -17384,7 +17384,7 @@ function renderBatchList(force = true) {
 	let start = 0;
 	let end = total;
 	if (virtual) {
-		const container = batchElements.List.closest(".convert-table");
+		const container = batchElements.List.closest(".convert-body");
 		const rowHeight = Math.max(36, batch.rowHeight || 56);
 		const height = container?.clientHeight || 420;
 		const top = container?.scrollTop || 0;
