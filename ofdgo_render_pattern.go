@@ -895,7 +895,8 @@ func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix, gro
 		key.hasPatternPage = true
 		key.patternPage = c.patternPage.Values()
 	}
-	if commands, ok := c.patterns.get(key); ok {
+	patterns := c.patternCache()
+	if commands, ok := patterns.get(key); ok {
 		return translatePatternCommands(commands, x, y), nil
 	}
 	if c.patternReferences == nil {
@@ -908,7 +909,7 @@ func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix, gro
 		return nil, err
 	}
 	cellPatternPage := tileMatrix
-	child := &semanticCompiler{renderer: c.renderer, geometry: c.geometry, page: &RasterPage{Width: c.page.Width, Height: c.page.Height, DPI: c.page.DPI}, pattern: true, patterns: c.patterns, patternReferences: c.patternReferences, patternPage: &cellPatternPage, pageScopes: c.pageScopes}
+	child := &semanticCompiler{renderer: c.renderer, geometry: c.geometry, page: &RasterPage{Width: c.page.Width, Height: c.page.Height, DPI: c.page.DPI}, pattern: true, patterns: patterns, patternReferences: c.patternReferences, patternPage: &cellPatternPage, pageScopes: c.pageScopes}
 	prevPatternPage := c.renderer.patternPage
 	c.renderer.patternPage = &cellPatternPage
 	defer func() {
@@ -931,8 +932,8 @@ func (c *semanticCompiler) patternCell(pattern *PatternPaint, matrix Matrix, gro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cost := rasterCommandsCost(child.page.Commands, c.patterns.limit)
-	c.patterns.put(key, child.page.Commands, cost)
+	cost := rasterCommandsCost(child.page.Commands, patterns.limit)
+	patterns.put(key, child.page.Commands, cost)
 	return translatePatternCommands(child.page.Commands, x, y), nil
 }
 

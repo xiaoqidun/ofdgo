@@ -405,8 +405,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	operationInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: size}
 	report.InputFormat = strings.ToLower(strings.TrimSpace(options.InputFormat))
 	encryptedOOX := false
+	var zipHint *fastZipOpenHint
 	if report.InputFormat == "" {
-		report.InputFormat, err = detectFormatContext(ctx, operationInput, effectiveCompat)
+		report.InputFormat, zipHint, err = detectFormatWithHintContext(ctx, operationInput, effectiveCompat)
 		if errors.Is(err, ErrOOXPassword) {
 			encryptedOOX = true
 			err = nil
@@ -577,7 +578,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		} else if options.PrimaryVersion {
 			readerOpts = append(readerOpts, WithVersion(""))
 		}
-		reader, err = NewReaderContext(ctx, operationInput, readerOpts...)
+		reader, err = newReaderWithZipHintContext(ctx, operationInput, zipHint, readerOpts...)
 		if err != nil {
 			return report, err
 		}
@@ -607,7 +608,16 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				return report, fmt.Errorf("cannot keep password encryption without a password when converting to %s: %w", format, ErrEncryptionPolicyRequired)
 			}
 		}
-		count, err = reader.DocumentPageCountContext(ctx, reader.documentIndex)
+		ofdPassthrough := format == FormatOFD && !extractDoc && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0
+		if ofdPassthrough {
+			count, err = reader.DocumentPageCountContext(ctx, reader.documentIndex)
+		} else {
+			var doc *Document
+			doc, err = reader.docStructureContext(ctx)
+			if err == nil {
+				count = len(doc.Pages.Page)
+			}
+		}
 		if err != nil {
 			return report, err
 		}
@@ -692,6 +702,10 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	if report.InputFormat == FormatOFD && format == FormatOFD && !extractDoc && options.Pages == nil && reader.DocumentCount() > 1 {
 		totalPages := 0
 		for docIdx := range reader.DocumentCount() {
+			if docIdx == reader.documentIndex {
+				totalPages += count
+				continue
+			}
 			docPages, pErr := reader.DocumentPageCountContext(ctx, docIdx)
 			if pErr != nil {
 				return report, pErr
@@ -1854,63 +1868,71 @@ func SplitPages(ctx context.Context, input *Input, options SplitOptions, emit fu
 // 入参: ctx 取消上下文, input 输入源, compatibility 非标准兼容选项
 // 返回: string 格式标识ofd、pdf、xps、oxps、docx、xlsx或pptx, error 读取、取消、加密口令或不支持的格式错误
 func detectFormatContext(ctx context.Context, input *Input, compatibility CompatibilityOptions) (string, error) {
+	format, _, err := detectFormatWithHintContext(ctx, input, compatibility)
+	return format, err
+}
+
+// detectFormatWithHintContext 识别输入格式并在命中OFD时透传已解析ZIP目录提示以消除重复读取
+// 入参: ctx 取消上下文, input 输入源, compatibility 非标准兼容选项
+// 返回: string 格式标识, *fastZipOpenHint 可复用ZIP目录提示, error 读取、取消、加密口令或不支持的格式错误
+func detectFormatWithHintContext(ctx context.Context, input *Input, compatibility CompatibilityOptions) (string, *fastZipOpenHint, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if input == nil || input.Size() <= 0 {
-		return "", fmt.Errorf("empty document input")
+		return "", nil, fmt.Errorf("empty document input")
 	}
 	size := input.Size()
 	var header [1024]byte
 	data := header[:min(size, int64(len(header)))]
 	n, err := input.ReadAt(data, 0)
 	if err != nil && err != io.EOF {
-		return "", err
+		return "", nil, err
 	}
 	if n != len(data) {
-		return "", io.ErrUnexpectedEOF
+		return "", nil, io.ErrUnexpectedEOF
 	}
 	if bytes.HasPrefix(data, []byte("%PDF-")) {
-		return FormatPDF, nil
+		return FormatPDF, nil, nil
 	}
-	probe, err := probeZipFormatContext(ctx, input, size, compatibility.IgnorePathCase)
+	probe, hint, err := probeZipFormatWithHintContext(ctx, input, size, compatibility.IgnorePathCase)
 	if err == nil {
 		if probe.hasOFD {
-			return FormatOFD, nil
+			return FormatOFD, hint, nil
 		}
 		if xpsFormat, xpsErr := xpsgo.DetectFormat(ctx, input, size); xpsErr == nil {
 			if name := xpsFormatString(xpsFormat); name != "" {
-				return name, nil
+				return name, nil, nil
 			}
 		} else if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", nil, ctx.Err()
 		}
 		if ooxFormat, encrypted, ooxErr := ooxgo.DetectFormat(input, size); ooxErr == nil && !encrypted {
 			if name := ooxFormatString(ooxFormat); name != "" && probe.hasOOXMainPart(name) {
-				return name, nil
+				return name, nil, nil
 			}
 		} else if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", nil, ctx.Err()
 		}
 	} else {
 		if !errors.Is(err, zip.ErrFormat) {
-			return "", err
+			return "", nil, err
 		}
 		if bytes.Contains(data, []byte("%PDF-")) {
-			return FormatPDF, nil
+			return FormatPDF, nil, nil
 		}
 		if len(data) >= len(ooxCFBMagic) && bytes.Equal(data[:len(ooxCFBMagic)], ooxCFBMagic[:]) {
 			if encInfo, ooxErr := ooxgo.DetectEncryptionContext(ctx, input, size); ooxErr == nil && encInfo != nil {
-				return "", fmt.Errorf("%w: %w", ErrOOXPassword, ErrCredentialsRequired)
+				return "", nil, fmt.Errorf("%w: %w", ErrOOXPassword, ErrCredentialsRequired)
 			} else if ctx.Err() != nil {
-				return "", ctx.Err()
+				return "", nil, ctx.Err()
 			}
 		}
 	}
-	return "", fmt.Errorf("unsupported input format")
+	return "", nil, fmt.Errorf("unsupported input format")
 }
 
 // convertPagedOutput 按页序执行逐页图像或矢量导出，多页时使用ConversionPool与Reader.Fork多核并发渲染

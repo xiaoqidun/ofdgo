@@ -42,6 +42,9 @@ const defaultMaxEntryBytes = 512 << 20
 // glyphOutlineShardCount 定义字形轮廓缓存的分片数量
 const glyphOutlineShardCount = 64
 
+// svgCompactGlyphShardCount 定义紧凑SVG字形缓存的分片数量
+const svgCompactGlyphShardCount = 64
+
 // defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用默认系统字体扫描结果
 var (
 	defaultOOXFontOnce  sync.Once
@@ -124,6 +127,38 @@ type glyphOutlineBatchItem struct {
 	path GeometryPath
 	cost int
 }
+
+// svgCompactGlyphCacheEntry 保存紧凑SVG字形缓存条目与Second-Chance访问位
+type svgCompactGlyphCacheEntry struct {
+	key        svgCompactGlyphKey
+	value      svgCompactGlyphEntry
+	cost       int
+	referenced atomic.Bool
+	prev       *svgCompactGlyphCacheEntry
+	next       *svgCompactGlyphCacheEntry
+}
+
+// svgCompactGlyphShard 保存紧凑SVG字形缓存单个分片的独立锁、哈希表与侵入式双向链表
+type svgCompactGlyphShard struct {
+	mu      sync.RWMutex
+	entries map[svgCompactGlyphKey]*svgCompactGlyphCacheEntry
+	head    *svgCompactGlyphCacheEntry
+	tail    *svgCompactGlyphCacheEntry
+	used    int
+}
+
+// shardedSVGCompactGlyphCache 使用64独立分片无全局锁缓存预序列化毫米级SVG字形
+type shardedSVGCompactGlyphCache struct {
+	runtime    *Runtime
+	limit      int
+	shardLimit int
+	used       atomic.Int64
+	evictClock atomic.Uint32
+	shards     [svgCompactGlyphShardCount]svgCompactGlyphShard
+}
+
+// pngEncoderCacheKey 区分跨Fork渲染器共享的并发安全无损PNG编码器
+type pngEncoderCacheKey struct{}
 
 // cacheNodeOwner 为全局淘汰节点提供零闭包弱存活探测与本地淘汰钩子
 type cacheNodeOwner interface {
@@ -215,6 +250,7 @@ type gfxSurfaceCache struct {
 	cache    *renderCache[image.Image, *gfxgo.Surface]
 	mu       sync.Mutex
 	seenPath map[string]struct{}
+	seenSVG  map[svgImageResourceKey]struct{}
 	byPath   map[string]weak.Pointer[gfxgo.Surface]
 	inflight map[string]*gfxSurfaceCall
 }
@@ -412,6 +448,66 @@ func glyphOutlineShardIndex(key glyphOutlineKey) uint32 {
 		h ^= 0x9e3779b9
 	}
 	return (h ^ (h >> 16)) & (glyphOutlineShardCount - 1)
+}
+
+// newShardedSVGCompactGlyphCache 按共享运行时预算创建64分片无全局锁紧凑SVG字形缓存
+// 入参: runtime 共享运行时策略, baseline 类别基准预算
+// 返回: *shardedSVGCompactGlyphCache 64分片紧凑SVG字形缓存
+func newShardedSVGCompactGlyphCache(runtime *Runtime, baseline int) *shardedSVGCompactGlyphCache {
+	limit := baseline
+	if runtime != nil {
+		lim := min(runtime.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+		if baseline > 0 && lim > int64(baseline) {
+			share := int64(baseline)
+			if lim > defaultCacheBytes {
+				scaled := float64(baseline) * (float64(lim) / defaultCacheBytes)
+				share = lim
+				if scaled < float64(lim) {
+					share = int64(scaled)
+				}
+			}
+			lim = min(lim, share)
+		}
+		limit = int(lim)
+	}
+	shardLimit := 0
+	if limit > 0 {
+		shardLimit = min(limit, max(4096, (limit+svgCompactGlyphShardCount-1)/svgCompactGlyphShardCount))
+	}
+	cache := &shardedSVGCompactGlyphCache{
+		runtime:    runtime,
+		limit:      limit,
+		shardLimit: shardLimit,
+	}
+	if runtime != nil {
+		ref := weak.Make(cache)
+		runtime.registerShardedCache(shardedCacheHook{
+			alive: func() bool { return ref.Value() != nil },
+			evict: func(force bool) bool {
+				c := ref.Value()
+				if c == nil {
+					return false
+				}
+				return c.evictOne(force)
+			},
+			clear: func() {
+				if c := ref.Value(); c != nil {
+					c.clear()
+				}
+			},
+		})
+	}
+	return cache
+}
+
+// svgCompactGlyphShardIndex 将紧凑SVG字形键散列到64个独立分片之一
+// 入参: key 紧凑SVG字形缓存键
+// 返回: uint32 分片下标
+func svgCompactGlyphShardIndex(key svgCompactGlyphKey) uint32 {
+	h := uint32(key.glyph)*2654435761 ^ uint32(key.prec)*2246822519 ^ uint32(key.digest[0])<<3 ^ uint32(key.digest[1])<<11
+	m := key.a ^ (key.b << 1) ^ (key.c >> 1) ^ (key.d << 3)
+	h ^= uint32(m) ^ uint32(m>>32)
+	return (h ^ (h >> 16)) & (svgCompactGlyphShardCount - 1)
 }
 
 // ConversionPool 返回运行时策略共享的转换调度器
@@ -1339,6 +1435,235 @@ func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
 	return false
 }
 
+// markAndCheckSharedSVGKey 记录SVG编码图像键并在第二次及以上出现时返回true，用于批量SVG/HTML导出二次命中缓存策略
+// 入参: key SVG图像编码缓存键
+// 返回: bool 是否已二次复现
+func (c *gfxSurfaceCache) markAndCheckSharedSVGKey(key svgImageResourceKey) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seenSVG == nil {
+		c.seenSVG = make(map[svgImageResourceKey]struct{})
+	}
+	if _, ok := c.seenSVG[key]; ok {
+		return true
+	}
+	if len(c.seenSVG) >= 1024 {
+		clear(c.seenSVG)
+	}
+	c.seenSVG[key] = struct{}{}
+	return false
+}
+
+// pushFront 将紧凑SVG字形条目插入侵入式双向链表头部
+// 入参: e 待插入条目
+func (s *svgCompactGlyphShard) pushFront(e *svgCompactGlyphCacheEntry) {
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+// moveToFront 将紧凑SVG字形条目移至侵入式双向链表头部
+// 入参: e 待移动条目
+func (s *svgCompactGlyphShard) moveToFront(e *svgCompactGlyphCacheEntry) {
+	if s.head == e {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+// remove 从紧凑SVG字形分片移除条目并扣减分片占用字节
+// 入参: e 待移除条目
+// 返回: int 释放的字节数
+func (s *svgCompactGlyphShard) remove(e *svgCompactGlyphCacheEntry) int {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	delete(s.entries, e.key)
+	s.used -= e.cost
+	return e.cost
+}
+
+// evictVictimLocked 在持有分片写锁时按Second-Chance Clock淘汰最冷紧凑SVG字形条目
+// 入参: force 是否跳过热度标记强制淘汰
+// 返回: int 释放的字节数
+func (s *svgCompactGlyphShard) evictVictimLocked(force bool) int {
+	if s.tail == nil {
+		return 0
+	}
+	if !force {
+		limit := min(64, len(s.entries))
+		for range limit {
+			e := s.tail
+			if e == nil {
+				return 0
+			}
+			if e.referenced.Swap(false) {
+				s.moveToFront(e)
+				continue
+			}
+			return s.remove(e)
+		}
+	}
+	if s.tail != nil {
+		return s.remove(s.tail)
+	}
+	return 0
+}
+
+// get 在对应分片读锁下查询紧凑SVG字形条目并无锁标记热度
+// 入参: key 紧凑SVG字形缓存键
+// 返回: svgCompactGlyphEntry 缓存条目, bool 是否命中
+func (c *shardedSVGCompactGlyphCache) get(key svgCompactGlyphKey) (svgCompactGlyphEntry, bool) {
+	if c == nil || c.limit <= 0 {
+		return svgCompactGlyphEntry{}, false
+	}
+	s := &c.shards[svgCompactGlyphShardIndex(key)]
+	s.mu.RLock()
+	e := s.entries[key]
+	if e != nil {
+		if !e.referenced.Load() {
+			e.referenced.Store(true)
+		}
+		val := e.value
+		s.mu.RUnlock()
+		return val, true
+	}
+	s.mu.RUnlock()
+	return svgCompactGlyphEntry{}, false
+}
+
+// put 写入单条紧凑SVG字形条目并原子计入Runtime字节使用量，按分片与全局预算触发回收
+// 入参: key 缓存键, value 缓存值, cost 估算字节成本
+func (c *shardedSVGCompactGlyphCache) put(key svgCompactGlyphKey, value svgCompactGlyphEntry, cost int) {
+	if c == nil {
+		return
+	}
+	r := c.runtime
+	if r != nil {
+		r.refresh()
+	}
+	if cost <= 0 || c.limit <= 0 || cost > c.shardLimit || r != nil && int64(cost) > r.limit.Load() {
+		return
+	}
+	s := &c.shards[svgCompactGlyphShardIndex(key)]
+	var delta int64
+	s.mu.Lock()
+	if existing := s.entries[key]; existing != nil {
+		existing.referenced.Store(true)
+		s.mu.Unlock()
+		return
+	}
+	if s.entries == nil {
+		s.entries = make(map[svgCompactGlyphKey]*svgCompactGlyphCacheEntry, 16)
+	}
+	for cost > c.shardLimit-s.used && s.tail != nil {
+		delta -= int64(s.evictVictimLocked(false))
+	}
+	entry := &svgCompactGlyphCacheEntry{key: key, value: value, cost: cost}
+	s.pushFront(entry)
+	s.entries[key] = entry
+	s.used += cost
+	delta += int64(cost)
+	s.mu.Unlock()
+	if delta != 0 {
+		total := c.used.Add(delta)
+		if r != nil {
+			r.used.Add(delta)
+		}
+		for total > int64(c.limit) {
+			if !c.evictOne(false) {
+				break
+			}
+			total = c.used.Load()
+		}
+		if r != nil {
+			if limit := r.limit.Load(); r.used.Load() > limit {
+				r.trim(limit)
+			}
+		}
+	}
+}
+
+// evictOne 轮询64分片淘汰一条最冷紧凑SVG字形条目并原子归还Runtime字节使用量
+// 入参: force 是否强制淘汰
+// 返回: bool 是否成功淘汰
+func (c *shardedSVGCompactGlyphCache) evictOne(force bool) bool {
+	if c == nil {
+		return false
+	}
+	start := c.evictClock.Add(1) - 1
+	for i := range uint32(svgCompactGlyphShardCount) {
+		s := &c.shards[(start+i)&(svgCompactGlyphShardCount-1)]
+		s.mu.Lock()
+		freed := s.evictVictimLocked(force)
+		s.mu.Unlock()
+		if freed > 0 {
+			c.used.Add(-int64(freed))
+			if c.runtime != nil {
+				c.runtime.used.Add(-int64(freed))
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// clear 释放所有分片紧凑SVG字形条目并原子归还Runtime字节计数
+func (c *shardedSVGCompactGlyphCache) clear() {
+	if c == nil {
+		return
+	}
+	var freed int64
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		freed += int64(s.used)
+		s.entries = nil
+		s.head = nil
+		s.tail = nil
+		s.used = 0
+		s.mu.Unlock()
+	}
+	if freed > 0 {
+		c.used.Add(-freed)
+		if c.runtime != nil {
+			c.runtime.used.Add(-freed)
+		}
+	}
+}
+
 // pushFront 将条目插入侵入式双向链表头部
 // 入参: e 待插入条目
 func (s *glyphOutlineShard) pushFront(e *glyphOutlineEntry) {
@@ -1756,16 +2081,53 @@ func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
 	return cache
 }
 
+// sharedPNGEncoder 获取或按需创建跨Fork共享的并发安全无损PNG编码器
+// 返回: *gfxgo.PNGEncoder 并发安全PNG编码器
+func (r *Renderer) sharedPNGEncoder() *gfxgo.PNGEncoder {
+	if r == nil {
+		return nil
+	}
+	if r.pngEncoder != nil {
+		return r.pngEncoder
+	}
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[pngEncoderCacheKey{}]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		enc := state.(*gfxgo.PNGEncoder)
+		r.pngEncoder = enc
+		return enc
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[pngEncoderCacheKey{}]; ok {
+		r.sharedBackendMu.Unlock()
+		enc := state.(*gfxgo.PNGEncoder)
+		r.pngEncoder = enc
+		return enc
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	enc := gfxgo.NewPNGEncoder()
+	r.sharedBackendStates[pngEncoderCacheKey{}] = enc
+	r.sharedBackendMu.Unlock()
+	r.pngEncoder = enc
+	return enc
+}
+
 // forkSharedState 将默认后端的线程安全共享缓存传递给Fork子渲染器
 // 入参: src 源渲染器, dst 目标子渲染器
 func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	svgRes := src.svgImageResources()
 	svgIdx := src.svgImageIndex()
 	svgTpl := src.svgTemplateFragments()
+	svgGlyphs := src.svgCompactGlyphs()
+	searchTpl := src.searchTemplatePrechecks()
 	imgBudget := src.imageBudget()
 	imgEff := src.imageEffectCache()
 	gfxSurf := src.gfxSurfaceCache()
 	gfxPat := src.gfxSharedPatterns()
+	pngEnc := src.sharedPNGEncoder()
 	var stampState *stampContentState
 	var svgStamp *renderCache[svgStampKey, *svgStampFragment]
 	if isDefaultStampBackends(src.backends) {
@@ -1779,15 +2141,19 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendStates[svgResourceCacheKey{}] = svgRes
 	dst.sharedBackendStates[svgImageIndexCacheKey{}] = svgIdx
 	dst.sharedBackendStates[svgTemplateCacheKey{}] = svgTpl
+	dst.sharedBackendStates[svgCompactGlyphCacheKey{}] = svgGlyphs
+	dst.sharedBackendStates[searchTemplateCacheKey{}] = searchTpl
 	dst.sharedBackendStates[imageBudgetCacheKey{}] = imgBudget
 	dst.sharedBackendStates[imageEffectCacheKey{}] = imgEff
 	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = gfxSurf
 	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = gfxPat
+	dst.sharedBackendStates[pngEncoderCacheKey{}] = pngEnc
 	if stampState != nil {
 		dst.sharedBackendStates[stampContentStateKey{}] = stampState
 		dst.sharedBackendStates[svgStampCacheKey{}] = svgStamp
 	}
 	dst.sharedBackendMu.Unlock()
+	dst.pngEncoder = pngEnc
 	if dst.imageCache != nil && imgBudget != nil {
 		dst.imageCache.attachBudget(imgBudget)
 	}

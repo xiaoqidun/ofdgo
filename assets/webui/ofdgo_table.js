@@ -361,14 +361,16 @@ export function createTableController(deps) {
 		return { top: b, right: b, bottom: b, left: b };
 	}
 
-	function layoutOverlayControls(overlay, colOffsets, colWidths, rowOffsets, rowHeights, totalW, totalH) {
+	function layoutOverlayControls(overlay, colOffsets, colWidths, rowOffsets, rowHeights, totalW, totalH, colRange = null, rowRange = null) {
 		const controls = overlay._controls;
 		if (!controls || !(totalW > 0) || !(totalH > 0)) return;
 		const toPctX = x => (x / totalW) * 100;
 		const toPctY = y => (y / totalH) * 100;
 		const toPctW = w => (w / totalW) * 100;
 		const toPctH = h => (h / totalH) * 100;
-		for (let c = 0; c < colWidths.length; c++) {
+		const cStart = colRange ? Math.max(0, colRange[0]) : 0;
+		const cEnd = colRange ? Math.min(colWidths.length, colRange[1]) : colWidths.length;
+		for (let c = cStart; c < cEnd; c++) {
 			const x0 = colOffsets[c], cw = colWidths[c], edgeX = x0 + cw;
 			if (controls.colSels[c]) {
 				controls.colSels[c].style.left = `${toPctX(x0) + toPctW(cw) * 0.12}%`;
@@ -381,7 +383,9 @@ export function createTableController(deps) {
 				controls.colResizers[c].style.left = `${toPctX(edgeX)}%`;
 			}
 		}
-		for (let r = 0; r < rowHeights.length; r++) {
+		const rStart = rowRange ? Math.max(0, rowRange[0]) : 0;
+		const rEnd = rowRange ? Math.min(rowHeights.length, rowRange[1]) : rowHeights.length;
+		for (let r = rStart; r < rEnd; r++) {
 			const y0 = rowOffsets[r], rh = rowHeights[r], edgeY = y0 + rh;
 			if (controls.rowSels[r]) {
 				controls.rowSels[r].style.top = `${toPctY(y0) + toPctH(rh) * 0.12}%`;
@@ -485,29 +489,24 @@ export function createTableController(deps) {
 		anchor.tabIndex = -1;
 		anchor.className = "edit-table-anchor edit-table-control";
 		anchor.textContent = "✥";
-		anchor.addEventListener("pointerdown", event => {
-			if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
-			setCellSelection(item, null, "whole");
-		});
+		anchor.dataset.tableAction = "whole";
 		overlay.append(anchor);
 
+		const frag = document.createDocumentFragment();
 		const controls = { colSels: [], colZones: [], colResizers: [], rowSels: [], rowZones: [], rowResizers: [] };
 		for (let c = 0; c < table.cols; c++) {
 			const colSel = document.createElement("div");
 			colSel.className = "edit-table-col-sel edit-table-control";
 			colSel.textContent = "↓";
-			colSel.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
-				event.preventDefault();
-				event.stopPropagation();
-				setCellSelection(item, { startRow: 0, startCol: c, endRow: table.rows - 1, endCol: c }, "cells", { row: 0, col: c }, { row: table.rows - 1, col: c });
-				getCanvasEditor().focus();
-			});
+			colSel.dataset.tableAction = "col-sel";
+			colSel.dataset.tableIndex = String(c);
 			controls.colSels[c] = colSel;
-			overlay.append(colSel);
+			frag.append(colSel);
 
 			const zone = document.createElement("div");
 			zone.className = "edit-table-plus-zone edit-table-control";
+			zone.dataset.tableAction = "col-add";
+			zone.dataset.tableIndex = String(c);
 			zone.style.top = `calc(-18px / var(--table-ui-scale))`;
 			zone.style.width = `calc(16px / var(--table-ui-scale))`;
 			zone.style.height = `calc(18px / var(--table-ui-scale))`;
@@ -525,22 +524,17 @@ export function createTableController(deps) {
 			guide.style.transformOrigin = "0 0";
 			guide.style.transform = "scaleX(calc(1 / var(--table-ui-scale)))";
 			zone.append(pin, guide);
-			zone.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
-				event.preventDefault();
-				event.stopPropagation();
-				runAction(item, "insertCol", { col: c + 1, width: 0 }, { startRow: 0, startCol: c + 1, endRow: table.rows - 1, endCol: c + 1 });
-			});
 			controls.colZones[c] = zone;
-			overlay.append(zone);
+			frag.append(zone);
 
 			if (c < table.cols - 1) {
 				const resizer = document.createElement("div");
 				resizer.className = "edit-table-resizer-v edit-table-control";
 				resizer.style.cursor = colResizeCursor;
-				resizer.addEventListener("pointerdown", event => startColResize(event, item, c, overlay));
+				resizer.dataset.tableAction = "col-resize";
+				resizer.dataset.tableIndex = String(c);
 				controls.colResizers[c] = resizer;
-				overlay.append(resizer);
+				frag.append(resizer);
 			}
 		}
 
@@ -548,18 +542,15 @@ export function createTableController(deps) {
 			const rowSel = document.createElement("div");
 			rowSel.className = "edit-table-row-sel edit-table-control";
 			rowSel.textContent = "→";
-			rowSel.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
-				event.preventDefault();
-				event.stopPropagation();
-				setCellSelection(item, { startRow: r, startCol: 0, endRow: r, endCol: table.cols - 1 }, "cells", { row: r, col: 0 }, { row: r, col: table.cols - 1 });
-				getCanvasEditor().focus();
-			});
+			rowSel.dataset.tableAction = "row-sel";
+			rowSel.dataset.tableIndex = String(r);
 			controls.rowSels[r] = rowSel;
-			overlay.append(rowSel);
+			frag.append(rowSel);
 
 			const zone = document.createElement("div");
 			zone.className = "edit-table-plus-zone edit-table-control";
+			zone.dataset.tableAction = "row-add";
+			zone.dataset.tableIndex = String(r);
 			zone.style.left = `calc(-18px / var(--table-ui-scale))`;
 			zone.style.width = `calc(18px / var(--table-ui-scale))`;
 			zone.style.height = `calc(16px / var(--table-ui-scale))`;
@@ -577,24 +568,55 @@ export function createTableController(deps) {
 			guide.style.transformOrigin = "0 0";
 			guide.style.transform = "scaleY(calc(1 / var(--table-ui-scale)))";
 			zone.append(pin, guide);
-			zone.addEventListener("pointerdown", event => {
-				if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
-				event.preventDefault();
-				event.stopPropagation();
-				runAction(item, "insertRow", { row: r + 1 }, { startRow: r + 1, startCol: 0, endRow: r + 1, endCol: table.cols - 1 });
-			});
 			controls.rowZones[r] = zone;
-			overlay.append(zone);
+			frag.append(zone);
 
 			if (r < table.rows - 1) {
 				const resizer = document.createElement("div");
 				resizer.className = "edit-table-resizer-h edit-table-control";
 				resizer.style.cursor = rowResizeCursor;
-				resizer.addEventListener("pointerdown", event => startRowResize(event, item, r, overlay));
+				resizer.dataset.tableAction = "row-resize";
+				resizer.dataset.tableIndex = String(r);
 				controls.rowResizers[r] = resizer;
-				overlay.append(resizer);
+				frag.append(resizer);
 			}
 		}
+		overlay.append(frag);
+		overlay.addEventListener("pointerdown", event => {
+			if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
+			const target = event.target instanceof Element ? event.target.closest("[data-table-action]") : null;
+			if (!target || !overlay.contains(target)) return;
+			const action = target.dataset.tableAction;
+			if (action === "whole") {
+				setCellSelection(item, null, "whole");
+				return;
+			}
+			const idx = Number(target.dataset.tableIndex);
+			if (!Number.isInteger(idx) || idx < 0) return;
+			if (action === "col-sel") {
+				event.preventDefault();
+				event.stopPropagation();
+				setCellSelection(item, { startRow: 0, startCol: idx, endRow: table.rows - 1, endCol: idx }, "cells", { row: 0, col: idx }, { row: table.rows - 1, col: idx });
+				getCanvasEditor().focus();
+			} else if (action === "row-sel") {
+				event.preventDefault();
+				event.stopPropagation();
+				setCellSelection(item, { startRow: idx, startCol: 0, endRow: idx, endCol: table.cols - 1 }, "cells", { row: idx, col: 0 }, { row: idx, col: table.cols - 1 });
+				getCanvasEditor().focus();
+			} else if (action === "col-add") {
+				event.preventDefault();
+				event.stopPropagation();
+				runAction(item, "insertCol", { col: idx + 1, width: 0 }, { startRow: 0, startCol: idx + 1, endRow: table.rows - 1, endCol: idx + 1 });
+			} else if (action === "row-add") {
+				event.preventDefault();
+				event.stopPropagation();
+				runAction(item, "insertRow", { row: idx + 1 }, { startRow: idx + 1, startCol: 0, endRow: idx + 1, endCol: table.cols - 1 });
+			} else if (action === "col-resize") {
+				startColResize(event, item, idx, overlay, target);
+			} else if (action === "row-resize") {
+				startRowResize(event, item, idx, overlay, target);
+			}
+		});
 
 		overlay._table = table;
 		overlay._rotation = rotation;
@@ -708,9 +730,13 @@ export function createTableController(deps) {
 		captureTarget?.addEventListener("lostpointercapture", handleCancel);
 	}
 
-	function createResizePreview(item, overlay) {
+	function createResizePreview(item, overlay, dragAxis = "", dragIndex = -1) {
 		const table = item.table;
 		const fallbackBorder = table.style.border || { style: "solid", width: 0.352778, color: "#8b9aa2" };
+		const baseColOffsets = table.colOffsets;
+		const baseRowOffsets = table.rowOffsets;
+		const isColDrag = dragAxis === "col" && dragIndex >= 0;
+		const isRowDrag = dragAxis === "row" && dragIndex >= 0;
 		let mounted = false;
 		let resizedFrame = false;
 		let prevArtworkVisibility = "";
@@ -719,9 +745,56 @@ export function createTableController(deps) {
 		let maskRect = null;
 		let activeLine = null;
 		let textLayer = null;
+		let staticFillGroup = null;
+		let shiftFillGroup = null;
+		let activeFillGroup = null;
+		let staticBorderGroup = null;
+		let shiftBorderGroup = null;
+		let activeBorderGroup = null;
+		let staticTextLayer = null;
+		let shiftTextLayer = null;
+		let activeTextLayer = null;
 		const fillEntries = [];
 		const borderEntries = [];
 		const textEntries = [];
+		const classifyCell = cell => {
+			if (isRowDrag) {
+				if (cell.row + cell.rowSpan <= dragIndex) return "static";
+				if (cell.row > dragIndex) return "shift";
+				return "active";
+			}
+			if (isColDrag) {
+				if (cell.col + cell.colSpan <= dragIndex) return "static";
+				if (cell.col > dragIndex + 1) return "shift";
+				return "active";
+			}
+			return "active";
+		};
+		const classifyHBorder = (r, c1, c2) => {
+			if (isRowDrag) {
+				if (r <= dragIndex) return "static";
+				return "shift";
+			}
+			if (isColDrag) {
+				if (c2 <= dragIndex) return "static";
+				if (c1 > dragIndex + 1) return "shift";
+				return "active";
+			}
+			return "active";
+		};
+		const classifyVBorder = (c, r1, r2) => {
+			if (isRowDrag) {
+				if (r2 <= dragIndex) return "static";
+				if (r1 > dragIndex) return "shift";
+				return "active";
+			}
+			if (isColDrag) {
+				if (c <= dragIndex) return "static";
+				if (c > dragIndex + 1) return "shift";
+				return "active";
+			}
+			return "active";
+		};
 
 		const mount = () => {
 			if (mounted) return;
@@ -739,10 +812,24 @@ export function createTableController(deps) {
 				maskRect.setAttribute("fill", "#ffffff");
 				svg.append(maskRect);
 			}
+			staticFillGroup = document.createElementNS(SVG_NAMESPACE, "g");
+			shiftFillGroup = document.createElementNS(SVG_NAMESPACE, "g");
+			activeFillGroup = document.createElementNS(SVG_NAMESPACE, "g");
+			staticBorderGroup = document.createElementNS(SVG_NAMESPACE, "g");
+			shiftBorderGroup = document.createElementNS(SVG_NAMESPACE, "g");
+			activeBorderGroup = document.createElementNS(SVG_NAMESPACE, "g");
+			svg.append(staticFillGroup, shiftFillGroup, activeFillGroup, staticBorderGroup, shiftBorderGroup, activeBorderGroup);
 			const hasTexts = table.cells.some(cell => cell.text);
 			if (hasTexts) {
 				textLayer = document.createElement("div");
 				textLayer.className = "edit-table-preview-texts";
+				staticTextLayer = document.createElement("div");
+				shiftTextLayer = document.createElement("div");
+				activeTextLayer = document.createElement("div");
+				for (const sub of [staticTextLayer, shiftTextLayer, activeTextLayer]) {
+					sub.style.cssText = "position:absolute;inset:0;pointer-events:none;";
+				}
+				textLayer.append(staticTextLayer, shiftTextLayer, activeTextLayer);
 			}
 			const hGrid = Array.from({ length: table.rows + 1 }, () => new Array(table.cols).fill(null));
 			const vGrid = Array.from({ length: table.rows }, () => new Array(table.cols + 1).fill(null));
@@ -754,11 +841,23 @@ export function createTableController(deps) {
 				}
 				: null;
 			for (const cell of table.cells) {
+				const bucket = classifyCell(cell);
+				const cx = baseColOffsets[cell.col], cy = baseRowOffsets[cell.row];
+				const cw = baseColOffsets[cell.col + cell.colSpan] - cx;
+				const ch = baseRowOffsets[cell.row + cell.rowSpan] - cy;
 				if (cell.background) {
 					const rect = document.createElementNS(SVG_NAMESPACE, "rect");
 					rect.setAttribute("fill", cell.background);
-					svg.append(rect);
-					fillEntries.push({ cell, node: rect });
+					rect.setAttribute("x", String(cx));
+					rect.setAttribute("y", String(cy));
+					rect.setAttribute("width", String(cw));
+					rect.setAttribute("height", String(ch));
+					if (bucket === "static") staticFillGroup.append(rect);
+					else if (bucket === "shift") shiftFillGroup.append(rect);
+					else {
+						activeFillGroup.append(rect);
+						fillEntries.push({ cell, node: rect });
+					}
 				}
 				const sides = cellBorderSides(cell, fallbackBorder);
 				const top = normalizeSide(sides.top);
@@ -800,6 +899,10 @@ export function createTableController(deps) {
 					if (cell.underline) dec.push("underline");
 					if (cell.strikeout) dec.push("line-through");
 					Object.assign(box.style, {
+						left: `${cx * PX_PER_MM}px`,
+						top: `${cy * PX_PER_MM}px`,
+						width: `${cw * PX_PER_MM}px`,
+						height: `${ch * PX_PER_MM}px`,
 						padding: `${padT * PX_PER_MM}px ${padR * PX_PER_MM}px ${padB * PX_PER_MM}px ${padL * PX_PER_MM}px`,
 						fontFamily: cell.fontName ? `"${cell.fontName.replace(/"/g, '\\"')}", sans-serif` : "sans-serif",
 						fontSize: `${(cell.size || 3.704) * PX_PER_MM}px`,
@@ -817,18 +920,26 @@ export function createTableController(deps) {
 					if (cell.textBg) span.style.background = cell.textBg;
 					if (cell.shadow) span.style.textShadow = "1px 1px 1px rgba(0, 0, 0, 0.35)";
 					box.append(span);
-					textLayer.append(box);
-					textEntries.push({ cell, node: box });
+					if (bucket === "static") staticTextLayer.append(box);
+					else if (bucket === "shift") shiftTextLayer.append(box);
+					else {
+						activeTextLayer.append(box);
+						textEntries.push({ cell, node: box });
+					}
 				}
 			}
-			const addBorderLine = side => {
+			const addBorderLine = (side, group, x1, y1, x2, y2) => {
 				const line = document.createElementNS(SVG_NAMESPACE, "line");
 				line.setAttribute("stroke", side.color);
 				line.setAttribute("stroke-width", String(side.width));
 				line.setAttribute("stroke-linecap", "square");
 				const dash = borderDashArray(side.style, side.width);
 				if (dash) line.setAttribute("stroke-dasharray", dash);
-				svg.append(line);
+				line.setAttribute("x1", String(x1));
+				line.setAttribute("y1", String(y1));
+				line.setAttribute("x2", String(x2));
+				line.setAttribute("y2", String(y2));
+				group.append(line);
 				return line;
 			};
 			for (let r = 0; r <= table.rows; r++) {
@@ -838,7 +949,10 @@ export function createTableController(deps) {
 					if (!side) { c++; continue; }
 					let c2 = c + 1;
 					while (c2 < table.cols && samePreviewBorder(side, hGrid[r][c2])) c2++;
-					borderEntries.push({ axis: "h", row: r, c1: c, c2, node: addBorderLine(side) });
+					const bucket = classifyHBorder(r, c, c2);
+					const group = bucket === "static" ? staticBorderGroup : bucket === "shift" ? shiftBorderGroup : activeBorderGroup;
+					const line = addBorderLine(side, group, baseColOffsets[c], baseRowOffsets[r], baseColOffsets[c2], baseRowOffsets[r]);
+					if (bucket === "active") borderEntries.push({ axis: "h", row: r, c1: c, c2, node: line });
 					c = c2;
 				}
 			}
@@ -849,7 +963,10 @@ export function createTableController(deps) {
 					if (!side) { r++; continue; }
 					let r2 = r + 1;
 					while (r2 < table.rows && samePreviewBorder(side, vGrid[r2][c])) r2++;
-					borderEntries.push({ axis: "v", col: c, r1: r, r2, node: addBorderLine(side) });
+					const bucket = classifyVBorder(c, r, r2);
+					const group = bucket === "static" ? staticBorderGroup : bucket === "shift" ? shiftBorderGroup : activeBorderGroup;
+					const line = addBorderLine(side, group, baseColOffsets[c], baseRowOffsets[r], baseColOffsets[c], baseRowOffsets[r2]);
+					if (bucket === "active") borderEntries.push({ axis: "v", col: c, r1: r, r2, node: line });
 					r = r2;
 				}
 			}
@@ -885,13 +1002,38 @@ export function createTableController(deps) {
 					getCanvasEditor().placeTable(item, { x: 0, y: 0, width: totalW, height: totalH });
 				}
 				const viewBox = `0 0 ${totalW} ${totalH}`;
-				svg.setAttribute("viewBox", viewBox);
-				activeSvg.setAttribute("viewBox", viewBox);
+				if (svg.getAttribute("viewBox") !== viewBox) {
+					svg.setAttribute("viewBox", viewBox);
+					activeSvg.setAttribute("viewBox", viewBox);
+				}
 				if (maskRect) {
 					maskRect.setAttribute("x", "-1");
 					maskRect.setAttribute("y", "-1");
 					maskRect.setAttribute("width", String(Math.max(table.width, totalW) + 2));
 					maskRect.setAttribute("height", String(Math.max(table.height, totalH) + 2));
+				}
+				if (isRowDrag) {
+					const dy = totalH - table.height;
+					const svgTr = dy ? `translate(0 ${dy})` : "";
+					if (svgTr) {
+						shiftFillGroup.setAttribute("transform", svgTr);
+						shiftBorderGroup.setAttribute("transform", svgTr);
+					} else {
+						shiftFillGroup.removeAttribute("transform");
+						shiftBorderGroup.removeAttribute("transform");
+					}
+					if (shiftTextLayer) shiftTextLayer.style.transform = dy ? `translate3d(0, ${dy * PX_PER_MM}px, 0)` : "";
+				} else if (isColDrag) {
+					const dx = totalW - table.width;
+					const svgTr = dx ? `translate(${dx} 0)` : "";
+					if (svgTr) {
+						shiftFillGroup.setAttribute("transform", svgTr);
+						shiftBorderGroup.setAttribute("transform", svgTr);
+					} else {
+						shiftFillGroup.removeAttribute("transform");
+						shiftBorderGroup.removeAttribute("transform");
+					}
+					if (shiftTextLayer) shiftTextLayer.style.transform = dx ? `translate3d(${dx * PX_PER_MM}px, 0, 0)` : "";
 				}
 				for (let i = 0; i < fillEntries.length; i++) {
 					const { cell, node } = fillEntries[i];
@@ -943,7 +1085,9 @@ export function createTableController(deps) {
 				} else if (activeLine) {
 					activeLine.style.display = "none";
 				}
-				layoutOverlayControls(overlay, colOffsets, colWidths, rowOffsets, rowHeights, totalW, totalH);
+				const colRange = isColDrag && Math.abs(totalW - table.width) <= 1e-6 ? [dragIndex, dragIndex + 2] : (isRowDrag ? [0, 0] : null);
+				const rowRange = isColDrag && Math.abs(totalH - table.height) <= 1e-6 ? [0, 0] : null;
+				layoutOverlayControls(overlay, colOffsets, colWidths, rowOffsets, rowHeights, totalW, totalH, colRange, rowRange);
 				syncOverlaySelection(overlay, item, { colOffsets, rowOffsets, width: totalW, height: totalH });
 			},
 			hideActiveLine() {
@@ -978,7 +1122,7 @@ export function createTableController(deps) {
 		};
 	}
 
-	function startColResize(event, item, col, overlay) {
+	function startColResize(event, item, col, overlay, captureTarget = null) {
 		if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 		event.preventDefault();
 		event.stopPropagation();
@@ -987,14 +1131,14 @@ export function createTableController(deps) {
 		const inv = invertMatrix(table.matrix);
 		const startVP = pagePoint(event.clientX, event.clientY, startRect, item.page, getState().rotation);
 		const startP = applyPoint(inv, startVP.x, startVP.y);
-		const preview = createResizePreview(item, overlay);
+		const preview = createResizePreview(item, overlay, "col", col);
 		const colWidths = table.colWidths.slice();
 		const rowHeights = table.rowHeights.slice();
 		let targetW = table.colWidths[col];
 		const pair = table.colWidths[col] + table.colWidths[col + 1];
 		const minW = Math.min(6, pair / 2);
 		startPointerDrag(event, item, {
-			captureTarget: event.currentTarget,
+			captureTarget: captureTarget || event.currentTarget,
 			overlay,
 			initialRect: startRect,
 			onMove(ev, rect) {
@@ -1020,7 +1164,7 @@ export function createTableController(deps) {
 		});
 	}
 
-	function startRowResize(event, item, row, overlay) {
+	function startRowResize(event, item, row, overlay, captureTarget = null) {
 		if (event.button !== 0 || isTableInteractionBlocked(overlay)) return;
 		event.preventDefault();
 		event.stopPropagation();
@@ -1029,12 +1173,12 @@ export function createTableController(deps) {
 		const inv = invertMatrix(table.matrix);
 		const startVP = pagePoint(event.clientX, event.clientY, startRect, item.page, getState().rotation);
 		const startP = applyPoint(inv, startVP.x, startVP.y);
-		const preview = createResizePreview(item, overlay);
+		const preview = createResizePreview(item, overlay, "row", row);
 		const colWidths = table.colWidths.slice();
 		const rowHeights = table.rowHeights.slice();
 		let targetH = table.rowHeights[row];
 		startPointerDrag(event, item, {
-			captureTarget: event.currentTarget,
+			captureTarget: captureTarget || event.currentTarget,
 			overlay,
 			initialRect: startRect,
 			onMove(ev, rect) {

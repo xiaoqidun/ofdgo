@@ -1151,7 +1151,7 @@ func (e *Editor) copiedObjectStyle(object GraphicObject, layer string) (GraphicO
 // 返回: *editorObjectOrigin 原文来源
 func (e *Editor) snapshotOrigin(object GraphicObject) *editorObjectOrigin {
 	if object.origin != nil {
-		if object.origin.editor == e && e.documentIdentity().matches(object.origin.document) || object.origin.page != nil && e.source != nil && e.source.pages[object.origin.page.ref.ID] == object.origin.page {
+		if object.origin.editor == e && e.documentIdentity().matches(object.origin.document) || object.origin.page != nil && e.source != nil && e.source.page(object.origin.page.ref.ID) == object.origin.page {
 			return object.origin
 		}
 		return nil
@@ -1301,7 +1301,7 @@ func (e *Editor) pageLocalScope(page int) []*parsedRes {
 		return e.pages[page].pageResources
 	}
 	if e.source != nil {
-		if source := e.source.pages[e.pages[page].ID]; source != nil && source.original != nil {
+		if source := e.source.page(e.pages[page].ID); source != nil && source.original != nil {
 			return source.original.pageResources
 		}
 	}
@@ -1738,7 +1738,7 @@ func (e *Editor) remapCopiedObject(object GraphicObject, origin *editorObjectOri
 	if e.source == nil || len(srcScope) == 0 && len(dstScope) == 0 {
 		return object, origin, nil
 	}
-	targetSource := e.source.pages[e.pages[targetPage].ID]
+	targetSource := e.source.page(e.pages[targetPage].ID)
 	var data []byte
 	var err error
 	if origin != nil {

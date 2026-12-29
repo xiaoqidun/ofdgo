@@ -195,7 +195,7 @@ func sameEditorSourceMeta(a, b *editorSource) bool {
 	if a.reader != b.reader || a.document != b.document || a.directory != b.directory || a.fromNew != b.fromNew || a.fallbackDocID != b.fallbackDocID {
 		return false
 	}
-	if (a.pages == nil) != (b.pages == nil) || len(a.pages) != len(b.pages) {
+	if (a.basePages == nil && a.pageOverrides == nil) != (b.basePages == nil && b.pageOverrides == nil) || a.pageLen() != b.pageLen() {
 		return false
 	}
 	if !docInfoEqual(a.info, b.info) || !maps.Equal(a.annotationPages, b.annotationPages) || !maps.Equal(a.retiredAttachments, b.retiredAttachments) || !maps.Equal(a.removedAttachments, b.removedAttachments) || !maps.Equal(a.retiredTemplates, b.retiredTemplates) {
@@ -284,8 +284,8 @@ func cloneStructureRemaps(src map[string][]map[string]string) map[string][]map[s
 	return dst
 }
 
-// cloneEditorSourceFields 复制文档来源的共享可变字段，按需隔离原始页面与对象缓存
-// 入参: src 文档来源, clonePages 是否克隆原始页面与对象映射
+// cloneEditorSourceFields 复制文档来源的共享可变字段，零拷贝共享不可变页面底表并按需隔离稀疏覆盖表与增量对象缓存
+// 入参: src 文档来源, clonePages 是否克隆稀疏覆盖表、已加载页面与对象缓存
 // 返回: *editorSource 隔离后的来源副本
 func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	if src == nil {
@@ -306,7 +306,7 @@ func cloneEditorSourceFields(src *editorSource, clonePages bool) *editorSource {
 	source.initialFiles = maps.Clone(src.initialFiles)
 	source.appendOnlyFiles = maps.Clone(src.appendOnlyFiles)
 	if clonePages {
-		source.pages = maps.Clone(src.pages)
+		source.pageOverrides = maps.Clone(src.pageOverrides)
 		source.loadedPages = maps.Clone(src.loadedPages)
 		source.origins = maps.Clone(src.origins)
 		source.objectPage = maps.Clone(src.objectPage)
@@ -1480,7 +1480,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			for i, index := range indexes {
 				page := before.cowPageAt(index, e.pages)
 				if isUnloadedSourcePage(page) && e.source != nil {
-					if src := e.source.pages[page.ID]; src != nil && src.original != nil {
+					if src := e.source.page(page.ID); src != nil && src.original != nil {
 						page = editorSourceInitialPage(src)
 					}
 				}
@@ -1503,7 +1503,7 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			for i, index := range indexes {
 				page := before.cowPageAt(index, e.pages)
 				if isUnloadedSourcePage(page) && e.source != nil {
-					if src := e.source.pages[page.ID]; src != nil && src.original != nil {
+					if src := e.source.page(page.ID); src != nil && src.original != nil {
 						page = editorSourceInitialPage(src)
 					}
 				}
@@ -1612,7 +1612,7 @@ func (e *Editor) applyPageDelta(indexes []int, pages []PageContent, origins []ed
 			}
 		}
 		if isUnloadedSourcePage(page) && e.source != nil {
-			if src := e.source.pages[page.ID]; src != nil && src.original != nil {
+			if src := e.source.page(page.ID); src != nil && src.original != nil {
 				page = editorSourceInitialPage(src)
 			}
 		}
@@ -1656,12 +1656,16 @@ func (e *Editor) rollbackLoadedSourcePages() {
 		if idx < 0 || !isUnloadedSourcePage(e.pages[idx]) {
 			continue
 		}
-		src := e.source.pages[pageID]
+		src := e.source.page(pageID)
 		if src == nil || src.original == nil {
 			delete(e.source.loadedPages, pageID)
 			continue
 		}
-		e.source.pages[pageID] = &editorSourcePage{ref: src.ref}
+		if base := e.source.basePages[pageID]; base != nil && base.original == nil {
+			e.source.setPage(pageID, base)
+		} else {
+			e.source.setPage(pageID, &editorSourcePage{ref: src.ref})
+		}
 		delete(e.source.loadedPages, pageID)
 		for id := range src.nodes {
 			if cur := e.source.origins[id]; cur != nil && cur.page == src {
@@ -1682,7 +1686,7 @@ func (e *Editor) syncLoadedSourcePages() {
 		return
 	}
 	for pageID, hintIdx := range e.source.loadedPages {
-		src := e.source.pages[pageID]
+		src := e.source.page(pageID)
 		if src == nil || src.original == nil {
 			continue
 		}
@@ -1728,12 +1732,12 @@ func (e *Editor) transactionFontDiff(before *Editor, scope EditorChanges) (chang
 	}
 	checkPageRes := func(bp, ep PageContent) bool {
 		if isUnloadedSourcePage(bp) && e.source != nil {
-			if src := e.source.pages[bp.ID]; src != nil && src.original != nil {
+			if src := e.source.page(bp.ID); src != nil && src.original != nil {
 				bp = editorSourceInitialPage(src)
 			}
 		}
 		if isUnloadedSourcePage(ep) && before.source != nil {
-			if src := before.source.pages[ep.ID]; src != nil && src.original != nil {
+			if src := before.source.page(ep.ID); src != nil && src.original != nil {
 				ep = editorSourceInitialPage(src)
 			}
 		}

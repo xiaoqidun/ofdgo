@@ -168,7 +168,7 @@ func (e *Editor) compressPatternPaints() error {
 	}
 	if e.source != nil {
 		source := *e.source
-		source.pages, source.origins = maps.Clone(source.pages), maps.Clone(source.origins)
+		source.pageOverrides, source.origins = maps.Clone(source.pageOverrides), maps.Clone(source.origins)
 		e.source = &source
 		e.pages = slices.Clone(e.pages)
 		for index := range e.pages {
@@ -176,7 +176,7 @@ func (e *Editor) compressPatternPaints() error {
 				return err
 			}
 			pageID := e.pages[index].ID
-			if srcPage := e.source.pages[pageID]; srcPage != nil {
+			if srcPage := e.source.page(pageID); srcPage != nil {
 				loc := cleanPackagePath(e.source.reader.ResPath(srcPage.ref.BaseLoc))
 				if protectedOutputPath(e.source.reader, loc, e.output.protectedFiles) {
 					continue
@@ -203,7 +203,7 @@ func (e *Editor) compressPatternPaints() error {
 			continue
 		}
 		if e.source != nil {
-			if srcPage := e.source.pages[page.ID]; srcPage != nil {
+			if srcPage := e.source.page(page.ID); srcPage != nil {
 				if protectedOutputPath(e.source.reader, e.source.reader.ResPath(srcPage.ref.BaseLoc), e.output.protectedFiles) {
 					continue
 				}

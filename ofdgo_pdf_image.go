@@ -196,23 +196,213 @@ func newPDFSharedImageCacheWithRuntime(rt *Runtime) *pdfSharedImageCache {
 	return &pdfSharedImageCache{runtime: rt, limit: limit, entries: make(map[pdfImageKey][]*pdfSharedImageEntry)}
 }
 
-// pdfSoftMaskAllOpaque 快速检测8位及以下灰度软遮罩是否所有像素均为完全不透明，遇任意非不透明像素立即早停
+// pdfSoftMaskPaeth 按RFC 2083定义计算单通道PNG Paeth预测值
+// 入参: a 左像素, b 上像素, c 左上像素
+// 返回: byte Paeth预测字节
+func pdfSoftMaskPaeth(a, b, c byte) byte {
+	ia, ib, ic := int(a), int(b), int(c)
+	p := ia + ib - ic
+	pa := p - ia
+	if pa < 0 {
+		pa = -pa
+	}
+	pb := p - ib
+	if pb < 0 {
+		pb = -pb
+	}
+	pc := p - ic
+	if pc < 0 {
+		pc = -pc
+	}
+	if pa <= pb && pa <= pc {
+		return a
+	}
+	if pb <= pc {
+		return b
+	}
+	return c
+}
+
+// pdfSoftMaskStreamAllOpaque 对原始或单Flate编码的8位灰度软遮罩流式扫描检测全不透明，遇首字节非255立即早停
 // 入参: ctx 取消Context, smask 分离提取的软遮罩图像
-// 返回: bool 是否全不透明, error 取消错误
-func pdfSoftMaskAllOpaque(ctx context.Context, smask *pdfgo.Image) (bool, error) {
-	if smask == nil || smask.ImageMask || smask.BitsPerComponent > 8 || smask.Width <= 0 || smask.Height <= 0 {
-		return false, ctx.Err()
+// 返回: bool 是否全不透明, bool 是否由流式快路得出确定结论, error 取消错误
+func pdfSoftMaskStreamAllOpaque(ctx context.Context, smask *pdfgo.Image) (bool, bool, error) {
+	if smask == nil || smask.Stream == nil || smask.ImageMask || smask.BitsPerComponent != 8 || smask.Width <= 0 || smask.Height <= 0 {
+		return false, false, ctx.Err()
 	}
-	if uint64(smask.Width)*uint64(smask.Height) > pdfSoftMaskProbeMaxPixels {
-		return false, ctx.Err()
+	expected := int64(smask.Width) * int64(smask.Height)
+	if expected <= 0 || uint64(expected) > pdfSoftMaskProbeMaxPixels {
+		return false, false, ctx.Err()
 	}
-	decoded, err := smask.DecodeImageContext(ctx)
+	info, err := smask.RawEncodingInfo(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		return false, nil
+		return false, false, ctx.Err()
 	}
+	if !info.DefaultDecode || (info.Colors != 0 && info.Colors != 1) || (info.ColorSpaceName != "" && info.ColorSpaceName != "DeviceGray") {
+		return false, false, ctx.Err()
+	}
+	data := smask.Stream.Data
+	if len(data) == 0 {
+		return false, false, ctx.Err()
+	}
+	if len(info.Filters) == 0 {
+		if int64(len(data)) < expected {
+			return false, false, ctx.Err()
+		}
+		for i := int64(0); i < expected; i++ {
+			if i&16383 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, false, err
+				}
+			}
+			if data[i] != 255 {
+				return false, true, nil
+			}
+		}
+		return true, true, nil
+	}
+	if !info.IsSingleFlate {
+		return false, false, ctx.Err()
+	}
+	if info.Predictor <= 1 {
+		zr, zErr := gfxgo.AcquireZlibReader(bytes.NewReader(data))
+		if zErr != nil {
+			return false, false, ctx.Err()
+		}
+		defer gfxgo.ReleaseZlibReader(zr)
+		var buf [4096]byte
+		var total int64
+		for total < expected {
+			if err := ctx.Err(); err != nil {
+				return false, false, err
+			}
+			n, rErr := zr.Read(buf[:])
+			if n > 0 {
+				check := int(min(int64(n), expected-total))
+				for i := range check {
+					if buf[i] != 255 {
+						return false, true, nil
+					}
+				}
+				total += int64(check)
+			}
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				return false, false, ctx.Err()
+			}
+		}
+		if total >= expected {
+			return true, true, nil
+		}
+		return false, false, ctx.Err()
+	}
+	if info.Predictor >= 10 && info.Predictor <= 15 {
+		var dp pdfgo.Dictionary
+		switch raw := smask.Stream.Dictionary["DecodeParms"].(type) {
+		case pdfgo.Dictionary:
+			dp = raw
+		case pdfgo.Array:
+			if len(raw) == 0 {
+				return false, false, ctx.Err()
+			}
+			d, ok := raw[len(raw)-1].(pdfgo.Dictionary)
+			if !ok {
+				return false, false, ctx.Err()
+			}
+			dp = d
+		default:
+			return false, false, ctx.Err()
+		}
+		if v, exists := dp["Colors"]; exists {
+			n, ok := v.(pdfgo.Integer)
+			if !ok || n != 1 {
+				return false, false, ctx.Err()
+			}
+		}
+		if v, exists := dp["BitsPerComponent"]; exists {
+			n, ok := v.(pdfgo.Integer)
+			if !ok || n != 8 {
+				return false, false, ctx.Err()
+			}
+		}
+		cols := 1
+		if v, exists := dp["Columns"]; exists {
+			n, ok := v.(pdfgo.Integer)
+			if !ok {
+				return false, false, ctx.Err()
+			}
+			cols = int(n)
+		}
+		if cols != smask.Width {
+			return false, false, ctx.Err()
+		}
+		zr, zErr := gfxgo.AcquireZlibReader(bytes.NewReader(data))
+		if zErr != nil {
+			return false, false, ctx.Err()
+		}
+		defer gfxgo.ReleaseZlibReader(zr)
+		w := smask.Width
+		rawRow := make([]byte, w+1)
+		prevRow := make([]byte, w)
+		curRow := make([]byte, w)
+		for y := range smask.Height {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, false, err
+				}
+			}
+			if _, rErr := io.ReadFull(zr, rawRow); rErr != nil {
+				return false, false, ctx.Err()
+			}
+			src := rawRow[1:]
+			switch rawRow[0] {
+			case 0:
+				copy(curRow, src)
+			case 1:
+				var left byte
+				for x := range w {
+					left += src[x]
+					curRow[x] = left
+				}
+			case 2:
+				for x := range w {
+					curRow[x] = src[x] + prevRow[x]
+				}
+			case 3:
+				var left byte
+				for x := range w {
+					curRow[x] = src[x] + byte((int(left)+int(prevRow[x]))>>1)
+					left = curRow[x]
+				}
+			case 4:
+				var left, upLeft byte
+				for x := range w {
+					up := prevRow[x]
+					curRow[x] = src[x] + pdfSoftMaskPaeth(left, up, upLeft)
+					left = curRow[x]
+					upLeft = up
+				}
+			default:
+				return false, false, ctx.Err()
+			}
+			for x := range w {
+				if curRow[x] != 255 {
+					return false, true, nil
+				}
+			}
+			prevRow, curRow = curRow, prevRow
+		}
+		return true, true, nil
+	}
+	return false, false, ctx.Err()
+}
+
+// pdfSoftMaskImageOpaque 检查已解码灰度软遮罩图像是否全不透明，遇首非255像素即早停
+// 入参: ctx 取消Context, decoded 已解码软遮罩图像
+// 返回: bool 是否全不透明, error 取消错误
+func pdfSoftMaskImageOpaque(ctx context.Context, decoded image.Image) (bool, error) {
 	b := decoded.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
@@ -282,6 +472,161 @@ func pdfSoftMaskAllOpaque(ctx context.Context, smask *pdfgo.Image) (bool, error)
 		}
 		return true, nil
 	}
+}
+
+// pdfSoftMaskAllOpaque 快速检测8位及以下灰度软遮罩是否所有像素均为完全不透明，优先流式早停并在回退解码时透传已解码像素
+// 入参: ctx 取消Context, smask 分离提取的软遮罩图像, allowDecode 非流式可判时是否允许解码整张软遮罩
+// 返回: bool 是否全不透明, image.Image 回退解码得到的软遮罩像素（未解码或全不透明时为nil）, error 取消错误
+func pdfSoftMaskAllOpaque(ctx context.Context, smask *pdfgo.Image, allowDecode bool) (bool, image.Image, error) {
+	if smask == nil || smask.ImageMask || smask.BitsPerComponent > 8 || smask.Width <= 0 || smask.Height <= 0 {
+		return false, nil, ctx.Err()
+	}
+	if uint64(smask.Width)*uint64(smask.Height) > pdfSoftMaskProbeMaxPixels {
+		return false, nil, ctx.Err()
+	}
+	opaque, decided, err := pdfSoftMaskStreamAllOpaque(ctx, smask)
+	if err != nil {
+		return false, nil, err
+	}
+	if decided {
+		return opaque, nil, nil
+	}
+	if !allowDecode {
+		return false, nil, ctx.Err()
+	}
+	decoded, decErr := smask.DecodeImageContext(ctx)
+	if decErr != nil {
+		if ctx.Err() != nil {
+			return false, nil, ctx.Err()
+		}
+		return false, nil, nil
+	}
+	opaque, err = pdfSoftMaskImageOpaque(ctx, decoded)
+	if err != nil {
+		return false, nil, err
+	}
+	if opaque {
+		return true, nil, nil
+	}
+	return false, decoded, nil
+}
+
+// pdfApplyDecodedSoftMask 将已解码的同尺寸灰度软遮罩无损合成至主图像Alpha通道，避免同一软遮罩整图解码两次
+// 入参: ctx 取消Context, base 主图像像素, smask 已解码灰度软遮罩像素
+// 返回: image.Image 合成后的NRGBA图像, bool 是否适用原地复用合成, error 取消错误
+func pdfApplyDecodedSoftMask(ctx context.Context, base, smask image.Image) (image.Image, bool, error) {
+	if base == nil || smask == nil {
+		return base, false, ctx.Err()
+	}
+	bb := base.Bounds()
+	sb := smask.Bounds()
+	w, h := bb.Dx(), bb.Dy()
+	if w <= 0 || h <= 0 || sb.Dx() != w || sb.Dy() != h {
+		return base, false, ctx.Err()
+	}
+	smGray, isGray := smask.(*image.Gray)
+	if _, is16 := base.(*image.NRGBA64); is16 {
+		return base, false, ctx.Err()
+	}
+	if _, isG16 := base.(*image.Gray16); isG16 {
+		return base, false, ctx.Err()
+	}
+	if _, isRGBA64 := base.(*image.RGBA64); isRGBA64 {
+		return base, false, ctx.Err()
+	}
+	var dst *image.NRGBA
+	if nrgba, ok := base.(*image.NRGBA); ok {
+		dst = nrgba
+	} else {
+		dst = image.NewNRGBA(image.Rect(0, 0, w, h))
+		switch src := base.(type) {
+		case *image.RGBA:
+			for y := range h {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+				}
+				sOff := src.PixOffset(bb.Min.X, bb.Min.Y+y)
+				dOff := y * dst.Stride
+				for x := range w {
+					sp := sOff + x*4
+					dp := dOff + x*4
+					a := src.Pix[sp+3]
+					switch a {
+					case 0:
+						dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = 0, 0, 0, 0
+					case 255:
+						dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = src.Pix[sp], src.Pix[sp+1], src.Pix[sp+2], 255
+					default:
+						dst.Pix[dp] = uint8(min(255, (int(src.Pix[sp])*255+int(a)/2)/int(a)))
+						dst.Pix[dp+1] = uint8(min(255, (int(src.Pix[sp+1])*255+int(a)/2)/int(a)))
+						dst.Pix[dp+2] = uint8(min(255, (int(src.Pix[sp+2])*255+int(a)/2)/int(a)))
+						dst.Pix[dp+3] = a
+					}
+				}
+			}
+		case *image.Gray:
+			for y := range h {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+				}
+				sOff := src.PixOffset(bb.Min.X, bb.Min.Y+y)
+				dOff := y * dst.Stride
+				for x := range w {
+					g := src.Pix[sOff+x]
+					dp := dOff + x*4
+					dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = g, g, g, 255
+				}
+			}
+		default:
+			for y := range h {
+				if y&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, false, err
+					}
+				}
+				dOff := y * dst.Stride
+				for x := range w {
+					nc := color.NRGBAModel.Convert(base.At(bb.Min.X+x, bb.Min.Y+y)).(color.NRGBA)
+					dp := dOff + x*4
+					dst.Pix[dp], dst.Pix[dp+1], dst.Pix[dp+2], dst.Pix[dp+3] = nc.R, nc.G, nc.B, nc.A
+				}
+			}
+		}
+	}
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		dOff := dst.PixOffset(dst.Rect.Min.X, dst.Rect.Min.Y+y)
+		var gRow []byte
+		if isGray {
+			gOff := smGray.PixOffset(sb.Min.X, sb.Min.Y+y)
+			gRow = smGray.Pix[gOff : gOff+w]
+		}
+		for x := range w {
+			var m byte
+			if isGray {
+				m = gRow[x]
+			} else {
+				r, _, _, _ := smask.At(sb.Min.X+x, sb.Min.Y+y).RGBA()
+				m = uint8(r >> 8)
+			}
+			dp := dOff + x*4
+			a := dst.Pix[dp+3]
+			if a == 255 {
+				dst.Pix[dp+3] = m
+			} else if m != 255 {
+				dst.Pix[dp+3] = uint8((uint32(a)*uint32(m) + 127) / 255)
+			}
+		}
+	}
+	return dst, true, nil
 }
 
 // pdfDowncastNRGBA8 将16位非预乘图像精确四舍五入降为8位NRGBA，避免8位源图经色彩转换后膨胀为64bpp PNG或拖慢JPEG编码
@@ -662,7 +1007,7 @@ func encodePDFPNGInspectContext(ctx context.Context, dst io.Writer, img image.Im
 		workers = 1
 	}
 	if level < 1 || level > 9 {
-		level = 5
+		level = 3
 	}
 	maxProbe := int64(0)
 	if fastPreview || level <= 1 || !stats.gray && stats.manyColors {
@@ -764,7 +1109,7 @@ func pdfEncodeCMYKTIFF(ctx context.Context, reader *pdfgo.Reader, source *pdfgo.
 	}
 	flateLevel := 1
 	if !fastPreview {
-		flateLevel = 5
+		flateLevel = 3
 	}
 	return codecpdf.EncodeCMYKTIFFComponents(ctx, reader, source, components, flateLevel)
 }
@@ -838,7 +1183,7 @@ func pdfImageMostlyFlat(img image.Image) bool {
 // 入参: ctx 取消Context, dst 输出流, img 源图像, knownOpaque 是否确认全不透明, workers 并发工作数
 // 返回: error 编码或取消错误
 func encodePDFPNGContext(ctx context.Context, dst io.Writer, img image.Image, knownOpaque bool, workers int) error {
-	return encodePDFPNGLevelContext(ctx, dst, img, knownOpaque, workers, 5)
+	return encodePDFPNGLevelContext(ctx, dst, img, knownOpaque, workers, 3)
 }
 
 // encodePDFPNGLevelContext 按指定无损压缩等级输出PNG图像并复用全局压缩状态
@@ -849,7 +1194,7 @@ func encodePDFPNGLevelContext(ctx context.Context, dst io.Writer, img image.Imag
 		workers = 1
 	}
 	if level < 1 || level > 9 {
-		level = 5
+		level = 3
 	}
 	return gfxgo.EncodePNGContext(ctx, dst, img, gfxgo.PNGEncodeOptions{
 		CompressionLevel: level,
@@ -1343,7 +1688,7 @@ func (p *pdfImporter) pngCompressionLevel() int {
 	if p != nil && p.fastPreview {
 		return 1
 	}
-	return 5
+	return 3
 }
 
 // image 转换图像样本，不将整页或其他对象光栅化
@@ -1495,14 +1840,19 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			}
 			hasRealSMask := false
 			smaskMaxBits := 0
+			var decodedSMask image.Image
+			var smaskMatte []float64
+			isCMYKOrICC4 := rawInfo.ColorSpaceName == "DeviceCMYK" || rawInfo.ColorSpaceName == "ICCBased" && rawInfo.Colors == 4
 			if encodeErr == nil && !source.ImageMask && source.SoftMask != nil && source.Mask == nil {
-				smask, _, smErr := source.SoftMaskImageContext(p.ctx)
+				smask, matte, smErr := source.SoftMaskImageContext(p.ctx)
 				if smErr != nil {
 					if p.ctx.Err() != nil {
 						encodeErr = p.ctx.Err()
 					}
 				} else if smask != nil {
-					opaqueSM, opErr := pdfSoftMaskAllOpaque(p.ctx, smask)
+					smaskMatte = matte
+					directGain := !guarded && (rawInfo.IsJPEG || rawInfo.IsJBIG2 || (source.BitsPerComponent == 1 && p.compression.Mode != CompressionLossy) || (!rawInfo.IsJPEG && isCMYKOrICC4 && p.compression.Mode != CompressionLossy))
+					opaqueSM, smImg, opErr := pdfSoftMaskAllOpaque(p.ctx, smask, directGain)
 					if opErr != nil {
 						encodeErr = opErr
 					} else if opaqueSM {
@@ -1515,10 +1865,10 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					} else {
 						hasRealSMask = true
 						smaskMaxBits = smask.BitsPerComponent
+						decodedSMask = smImg
 					}
 				}
 			}
-			isCMYKOrICC4 := rawInfo.ColorSpaceName == "DeviceCMYK" || rawInfo.ColorSpaceName == "ICCBased" && rawInfo.Colors == 4
 			pdfOpts := p.compression.pdfOptions()
 			pdfOpts.SourceJPEG = rawInfo.IsJPEG
 			if encodeErr == nil && key.process != "" {
@@ -1555,10 +1905,27 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 					preferJPEG, encodeErr = p.preferLossyPhotoJPEG(effectiveSource, rawInfo, key.process, hasRealSMask)
 				}
 				need8BitCMYKSMask := hasRealSMask && rawInfo.IsJPEG && isCMYKOrICC4 && effectiveSource.BitsPerComponent <= 8 && smaskMaxBits <= 8
-				if encodeErr == nil && len(data) == 0 && (effectiveSource.ImageMask || effectiveSize != (image.Point{}) || p.compression.Mode == CompressionLossy || preferJPEG || need8BitCMYKSMask) {
+				reuseSMask := decodedSMask != nil && len(smaskMatte) == 0 && effectiveSource.BitsPerComponent <= 8 && smaskMaxBits <= 8 && effectiveSize == (image.Point{}) && decodedSMask.Bounds().Size() == image.Pt(effectiveSource.Width, effectiveSource.Height)
+				if encodeErr == nil && len(data) == 0 && (effectiveSource.ImageMask || effectiveSize != (image.Point{}) || p.compression.Mode == CompressionLossy || preferJPEG || need8BitCMYKSMask || reuseSMask) {
 					if decoded != nil {
 						if effectiveSize != (image.Point{}) && decoded.Bounds().Size() != effectiveSize {
 							decoded, encodeErr = pdfgo.ResizeImage(p.ctx, decoded, effectiveSize)
+						}
+					} else if reuseSMask {
+						stripped := *effectiveSource
+						stripped.SoftMask = nil
+						baseImg, baseErr := stripped.DecodeImageContext(p.ctx)
+						if baseErr != nil {
+							encodeErr = baseErr
+						} else {
+							merged, applied, applyErr := pdfApplyDecodedSoftMask(p.ctx, baseImg, decodedSMask)
+							if applyErr != nil {
+								encodeErr = applyErr
+							} else if applied {
+								decoded = merged
+							} else {
+								decoded, encodeErr = effectiveSource.DecodeImageSizeContext(p.ctx, effectiveSize)
+							}
 						}
 					} else {
 						decoded, encodeErr = effectiveSource.DecodeImageSizeContext(p.ctx, effectiveSize)

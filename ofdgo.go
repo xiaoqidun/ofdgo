@@ -276,6 +276,13 @@ func NewReader(input *Input, options ...ReaderOption) (*Reader, error) {
 // 入参: ctx 取消上下文，nil使用后台上下文, input 输入源, options 阅读选项
 // 返回: *Reader 阅读器实例, error 打开或取消错误
 func NewReaderContext(ctx context.Context, input *Input, options ...ReaderOption) (*Reader, error) {
+	return newReaderWithZipHintContext(ctx, input, nil, options...)
+}
+
+// newReaderWithZipHintContext 复用格式探测阶段已读取的ZIP中央目录提示创建OFD阅读器
+// 入参: ctx 取消上下文, input 输入源, hint 可选ZIP目录提示, options 阅读选项
+// 返回: *Reader 阅读器实例, error 打开或取消错误
+func newReaderWithZipHintContext(ctx context.Context, input *Input, hint *fastZipOpenHint, options ...ReaderOption) (*Reader, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -285,7 +292,7 @@ func NewReaderContext(ctx context.Context, input *Input, options ...ReaderOption
 	if input == nil {
 		return nil, fmt.Errorf("missing input")
 	}
-	fz, err := newFastZipReaderContext(ctx, input, input.Size())
+	fz, err := newFastZipReaderWithHintContext(ctx, input, input.Size(), hint)
 	if err != nil {
 		return nil, err
 	}

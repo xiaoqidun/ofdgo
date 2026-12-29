@@ -157,16 +157,22 @@ type svgClipHashKey struct {
 
 // svgDirectGlyphBuilder 直接将Outliner.Path输出的字形坐标线性缩放并量化为毫米级定点指令，跳过GeometrySegment构造
 type svgDirectGlyphBuilder struct {
-	ops      []svgQuantOp
-	m        Matrix
-	fscale   float64
-	minX     float64
-	minY     float64
-	maxX     float64
-	maxY     float64
-	hasPoint bool
-	open     bool
-	invalid  bool
+	ops       []svgQuantOp
+	rawXY     []float64
+	m         Matrix
+	fscale    float64
+	minX      float64
+	minY      float64
+	maxX      float64
+	maxY      float64
+	minQX     int64
+	minQY     int64
+	maxQX     int64
+	maxQY     int64
+	recordRaw bool
+	hasPoint  bool
+	open      bool
+	invalid   bool
 }
 
 // svgGlyphOutlineBuilder 提供可池化复用的字形轮廓构建缓冲，消除频繁扩容导致的堆分配
@@ -613,7 +619,7 @@ type SVGResources struct {
 
 // PreviewOptions 指定页面显示方式，光栅预览不提供SVG对象分组
 // RasterFormat指定光栅预览编码格式，空或"png"为PNG，"jpeg"/"jpg"(不区分大小写)为JPEG；JPEGQuality非正数默认85
-// PNGCompressionLevel指定光栅预览及矢量预览需重编图像的无损PNG压缩等级(PNGNoCompression或1至9，0默认5，1为最快压缩无损)
+// PNGCompressionLevel指定光栅预览及矢量预览需重编图像的无损PNG压缩等级(PNGNoCompression或1至9，0默认3，1为最快压缩无损)
 // RasterResourceKey指定可选光栅预览稳定资源名，非空时复用该键并跳过整页图像SHA-256计算
 // KnownResources与KnownResource标识调用方已持有的资源以避免重复返回数据，ReadOnlyResources为true时返回只读共享字节切片
 // IDPrefix指定SVG内部局部ID前缀，ImageURLPrefix非空时为外链图片xlink:href追加转义前缀
@@ -2602,12 +2608,15 @@ func svgBorderHasMixedAlpha(pix []byte, stride, w, h int) bool {
 }
 
 // reset 重置直出字形路径收集器并配置线性缩放矩阵与定点倍率
-// 入参: m 字体EM至页面毫米的线性矩阵, fscale 毫米坐标定点缩放倍率
+// 入参: m 字体EM至页面毫米的仿射矩阵, fscale 毫米坐标定点缩放倍率
 func (b *svgDirectGlyphBuilder) reset(m Matrix, fscale float64) {
 	b.ops = b.ops[:0]
+	b.rawXY = b.rawXY[:0]
 	b.m = m
 	b.fscale = fscale
 	b.minX, b.minY, b.maxX, b.maxY = 0, 0, 0, 0
+	b.minQX, b.minQY, b.maxQX, b.maxQY = 0, 0, 0, 0
+	b.recordRaw = false
 	b.hasPoint = false
 	b.open = false
 	b.invalid = false
@@ -2617,16 +2626,22 @@ func (b *svgDirectGlyphBuilder) reset(m Matrix, fscale float64) {
 // 入参: x 字体横坐标, y 字体纵坐标
 // 返回: int64 量化横坐标, int64 量化纵坐标, bool 是否有效
 func (b *svgDirectGlyphBuilder) transform(x, y float64) (int64, int64, bool) {
-	px := b.m.a*x - b.m.c*y
-	py := b.m.b*x - b.m.d*y
+	px := b.m.a*x - b.m.c*y + b.m.e
+	py := b.m.b*x - b.m.d*y + b.m.f
 	sx, sy := px*b.fscale, py*b.fscale
 	if !finite(sx) || !finite(sy) || math.Abs(sx) > 1e14 || math.Abs(sy) > 1e14 {
 		b.invalid = true
 		return 0, 0, false
 	}
+	if b.recordRaw {
+		b.rawXY = append(b.rawXY, px, py)
+	}
+	qx, qy := int64(math.Round(sx)), int64(math.Round(sy))
 	if !b.hasPoint {
 		b.minX, b.maxX = px, px
 		b.minY, b.maxY = py, py
+		b.minQX, b.maxQX = qx, qx
+		b.minQY, b.maxQY = qy, qy
 		b.hasPoint = true
 	} else {
 		if px < b.minX {
@@ -2641,8 +2656,20 @@ func (b *svgDirectGlyphBuilder) transform(x, y float64) (int64, int64, bool) {
 		if py > b.maxY {
 			b.maxY = py
 		}
+		if qx < b.minQX {
+			b.minQX = qx
+		}
+		if qx > b.maxQX {
+			b.maxQX = qx
+		}
+		if qy < b.minQY {
+			b.minQY = qy
+		}
+		if qy > b.maxQY {
+			b.maxQY = qy
+		}
 	}
-	return int64(math.Round(sx)), int64(math.Round(sy)), true
+	return qx, qy, true
 }
 
 // MoveTo 记录毫米级字形移动命令
@@ -2716,10 +2743,30 @@ func (b *svgDirectGlyphBuilder) Close() {
 	b.open = false
 }
 
-// svgCompactGlyphs 获取派生渲染器共享的紧凑预序列化毫米级SVG字形缓存
-// 返回: *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] 共享字形缓存
-func (r *Renderer) svgCompactGlyphs() *renderCache[svgCompactGlyphKey, svgCompactGlyphEntry] {
-	return sharedBackendCache[svgCompactGlyphKey, svgCompactGlyphEntry](r, svgCompactGlyphCacheKey{}, 8<<20)
+// svgCompactGlyphs 获取派生渲染器共享的64分片无全局锁紧凑预序列化毫米级SVG字形缓存
+// 返回: *shardedSVGCompactGlyphCache 共享分片字形缓存
+func (r *Renderer) svgCompactGlyphs() *shardedSVGCompactGlyphCache {
+	if r == nil {
+		return nil
+	}
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[svgCompactGlyphCacheKey{}]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		return state.(*shardedSVGCompactGlyphCache)
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[svgCompactGlyphCacheKey{}]; ok {
+		r.sharedBackendMu.Unlock()
+		return state.(*shardedSVGCompactGlyphCache)
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	cache := newShardedSVGCompactGlyphCache(r.runtime(), 8<<20)
+	r.sharedBackendStates[svgCompactGlyphCacheKey{}] = cache
+	r.sharedBackendMu.Unlock()
+	return cache
 }
 
 // RenderPageToSVGContext 按零起始页索引以零拷贝只读路径渲染单页为SVG，避免可编辑页面深拷贝
@@ -3337,10 +3384,14 @@ func (r *Renderer) renderSVGPage(ctx context.Context, page *PageContent, writer 
 	return SVGResources{Images: images, TrustedSVG: true}, ctx.Err()
 }
 
-// svgImageResources 获取派生渲染器共享的图片编码缓存
+// svgImageResources 获取派生渲染器共享的图片编码缓存，纳入统一图像内存水位
 // 返回: *renderCache 图片编码缓存
 func (r *Renderer) svgImageResources() *renderCache[svgImageResourceKey, SVGImage] {
-	return sharedBackendCache[svgImageResourceKey, SVGImage](r, svgResourceCacheKey{}, 64<<20)
+	cache := sharedBackendCache[svgImageResourceKey, SVGImage](r, svgResourceCacheKey{}, 64<<20)
+	if budget := r.imageBudget(); budget != nil {
+		cache.attachBudget(budget)
+	}
+	return cache
 }
 
 // svgImageIndex 获取派生渲染器共享的SVG图像资源名轻量索引缓存
@@ -5181,22 +5232,8 @@ func (v *svgPageVisitor) drawTextObjectDirect(object TextObject, state RenderSta
 						continue
 					}
 				}
-				emPath, singleErr := v.preparedOutlineEMSingle(prepared, sfntDirect, gid)
-				if singleErr != nil {
-					return true, singleErr
-				}
-				if len(emPath) == 0 {
-					continue
-				}
-				emTransform := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d, e: x, f: y}
-				qOps, box, fbox, ops, compactOK := svgInspectTransformedGeomPath(emPath, emTransform, fscale, v.qOps)
-				v.qOps = qOps
-				var effClip *GeometryPath
-				if !rc.none() && !(compactOK && clipIsRect && fbox.X >= clipRect.X-1e-6 && fbox.Y >= clipRect.Y-1e-6 && fbox.X+fbox.W <= clipRect.X+clipRect.W+1e-6 && fbox.Y+fbox.H <= clipRect.Y+clipRect.H+1e-6) {
-					effClip = rc.materialize()
-				}
-				if err := v.writeSolidQuantPath(emPath, emTransform, true, qOps, box, ops, compactOK, fill.Color, false, effClip, false); err != nil {
-					return true, err
+				if directErr := v.writeDirectQuantGlyph(prepared, sfntDirect, gid, emLinear, x, y, fscale, fill.Color, &rc); directErr != nil {
+					return true, directErr
 				}
 				continue
 			}
@@ -6001,44 +6038,128 @@ func (v *svgPageVisitor) writeReusableGlyphDirect(emKey svgEMGlyphKey, fontDiges
 		c:      normFloatBits(scaleMat.c),
 		d:      normFloatBits(scaleMat.d),
 	}
-	entry, err := v.renderer.svgCompactGlyphs().load(v.ctx, cKey, func() (svgCompactGlyphEntry, int, error) {
+	glyphCache := v.renderer.svgCompactGlyphs()
+	entry, hit := glyphCache.get(cKey)
+	decodedLocal := false
+	if !hit {
 		if gid >= sfnt.NumGlyphs() {
-			return svgCompactGlyphEntry{}, 0, fmt.Errorf("invalid glyph or size")
+			return true, fmt.Errorf("invalid glyph or size")
 		}
 		b := &v.directGlyphBuilder
 		b.reset(scaleMat, fscale)
+		b.recordRaw = true
 		if err := sfnt.outlines.Path(b, gid, 1.0); err != nil {
-			return svgCompactGlyphEntry{}, 0, err
+			return true, err
 		}
 		if b.open {
 			b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
 			b.open = false
 		}
+		decodedLocal = true
+		var cost int
 		if !b.invalid && len(b.ops) == 0 {
-			return svgCompactGlyphEntry{valid: true}, 64, nil
+			entry, cost = svgCompactGlyphEntry{valid: true}, 64
+		} else if b.invalid || !b.hasPoint || len(b.ops) < 4 {
+			entry, cost = svgCompactGlyphEntry{valid: false}, 64
+		} else {
+			var cursor svgPathCursor
+			dBuf := appendCompactSVGGeomOps(v.pathData[:0], b.ops, prec, scale, &cursor)
+			v.pathData = dBuf
+			if len(dBuf) < 32 {
+				entry, cost = svgCompactGlyphEntry{valid: false}, 64
+			} else {
+				fbox := Box{X: b.minX, Y: b.minY, W: b.maxX - b.minX, H: b.maxY - b.minY}
+				dStr := string(dBuf)
+				entry, cost = svgCompactGlyphEntry{d: dStr, fbox: fbox, valid: true}, len(dStr)+96
+			}
 		}
-		if b.invalid || !b.hasPoint || len(b.ops) < 4 {
-			return svgCompactGlyphEntry{valid: false}, 64, nil
+		glyphCache.put(cKey, entry, cost)
+	}
+	emitDecodedInline := func() (bool, error) {
+		if !decodedLocal || emLinear != baseLinear {
+			return false, nil
 		}
-		var cursor svgPathCursor
-		dBuf := appendCompactSVGGeomOps(v.pathData[:0], b.ops, prec, scale, &cursor)
-		v.pathData = dBuf
-		if len(dBuf) < 32 {
-			return svgCompactGlyphEntry{valid: false}, 64, nil
+		b := &v.directGlyphBuilder
+		if b.invalid || !b.hasPoint || len(b.ops) == 0 {
+			return false, nil
 		}
-		fbox := Box{X: b.minX, Y: b.minY, W: b.maxX - b.minX, H: b.maxY - b.minY}
-		dStr := string(dBuf)
-		return svgCompactGlyphEntry{d: dStr, fbox: fbox, valid: true}, len(dStr) + 96, nil
-	})
-	if err != nil {
-		return true, err
+		rawIdx := 0
+		var ibox svgIntBox
+		hasIBox := false
+		quantPoint := func() (int64, int64, bool) {
+			if rawIdx+1 >= len(b.rawXY) {
+				return 0, 0, false
+			}
+			px := b.rawXY[rawIdx] + x
+			py := b.rawXY[rawIdx+1] + y
+			rawIdx += 2
+			qx, qy, ok := svgQuantizeXY(px, py, fscale)
+			if !ok {
+				return 0, 0, false
+			}
+			if !hasIBox {
+				ibox = svgIntBox{minX: qx, minY: qy, maxX: qx, maxY: qy}
+				hasIBox = true
+			} else {
+				if qx < ibox.minX {
+					ibox.minX = qx
+				}
+				if qx > ibox.maxX {
+					ibox.maxX = qx
+				}
+				if qy < ibox.minY {
+					ibox.minY = qy
+				}
+				if qy > ibox.maxY {
+					ibox.maxY = qy
+				}
+			}
+			return qx, qy, true
+		}
+		for i := range b.ops {
+			switch b.ops[i].verb {
+			case GeometryMove, GeometryLine:
+				qx, qy, ok := quantPoint()
+				if !ok {
+					return false, nil
+				}
+				b.ops[i].x, b.ops[i].y = qx, qy
+			case GeometryQuad:
+				c1x, c1y, ok1 := quantPoint()
+				qx, qy, ok2 := quantPoint()
+				if !ok1 || !ok2 {
+					return false, nil
+				}
+				b.ops[i].c1x, b.ops[i].c1y = c1x, c1y
+				b.ops[i].x, b.ops[i].y = qx, qy
+			case GeometryCubic:
+				c1x, c1y, ok1 := quantPoint()
+				c2x, c2y, ok2 := quantPoint()
+				qx, qy, ok3 := quantPoint()
+				if !ok1 || !ok2 || !ok3 {
+					return false, nil
+				}
+				b.ops[i].c1x, b.ops[i].c1y = c1x, c1y
+				b.ops[i].c2x, b.ops[i].c2y = c2x, c2y
+				b.ops[i].x, b.ops[i].y = qx, qy
+			}
+		}
+		if !hasIBox || rawIdx != len(b.rawXY) {
+			return false, nil
+		}
+		fbox := Box{X: b.minX + x, Y: b.minY + y, W: b.maxX - b.minX, H: b.maxY - b.minY}
+		var effClip *GeometryPath
+		if rc != nil && !rc.none() && !(rc.hasRect && fbox.X >= rc.rect.X-1e-6 && fbox.Y >= rc.rect.Y-1e-6 && fbox.X+fbox.W <= rc.rect.X+rc.rect.W+1e-6 && fbox.Y+fbox.H <= rc.rect.Y+rc.rect.H+1e-6) {
+			effClip = rc.materialize()
+		}
+		return true, v.writeSolidQuantPath(nil, Matrix{}, false, b.ops, ibox, len(b.ops), true, c, false, effClip, false)
 	}
 	if !entry.valid {
 		if v.directGlyphDefs == nil {
 			v.directGlyphDefs = make(map[svgEMGlyphKey]svgDirectGlyphDef)
 		}
 		v.directGlyphDefs[emKey] = svgDirectGlyphDef{valid: false}
-		return false, nil
+		return emitDecodedInline()
 	}
 	if entry.d == "" {
 		if v.directGlyphDefs == nil {
@@ -6052,7 +6173,7 @@ func (v *svgPageVisitor) writeReusableGlyphDirect(emKey svgEMGlyphKey, fontDiges
 			v.directGlyphDefs = make(map[svgEMGlyphKey]svgDirectGlyphDef)
 		}
 		v.directGlyphDefs[emKey] = svgDirectGlyphDef{valid: false}
-		return false, nil
+		return emitDecodedInline()
 	}
 	defID, err := v.registerReusableGlyphDef(nil, entry.d)
 	if err != nil {
@@ -6064,6 +6185,48 @@ func (v *svgPageVisitor) writeReusableGlyphDirect(emKey svgEMGlyphKey, fontDiges
 	}
 	v.directGlyphDefs[emKey] = def
 	return emitUse(def)
+}
+
+// writeDirectQuantGlyph 通过svgDirectGlyphBuilder单遍缩放量化输出低频字形，避免先建GeometryPath再二次遍历
+// 入参: prepared 已准备字体, sfnt SFNT度量, gid 字形编号, emLinear 含字号线性矩阵, x/y 页面基线坐标, fscale 定点缩放倍率, c 填充色, rc 已解析裁剪
+// 返回: error 字形解析或写入错误
+func (v *svgPageVisitor) writeDirectQuantGlyph(prepared *PreparedFont, sfnt sfntFontMetrics, gid uint16, emLinear Matrix, x, y, fscale float64, c color.RGBA, rc *resolvedClip) error {
+	if gid >= sfnt.NumGlyphs() {
+		return fmt.Errorf("invalid glyph or size")
+	}
+	invUpem := 1 / float64(sfnt.UnitsPerEm())
+	mat := Matrix{a: emLinear.a * invUpem, b: emLinear.b * invUpem, c: emLinear.c * invUpem, d: emLinear.d * invUpem, e: x, f: y}
+	b := &v.directGlyphBuilder
+	b.reset(mat, fscale)
+	if err := sfnt.outlines.Path(b, gid, 1.0); err != nil {
+		return err
+	}
+	if b.open {
+		b.ops = append(b.ops, svgQuantOp{verb: GeometryClose})
+		b.open = false
+	}
+	if !b.invalid && len(b.ops) == 0 {
+		return nil
+	}
+	if !b.invalid && b.hasPoint {
+		ibox := svgIntBox{minX: b.minQX, minY: b.minQY, maxX: b.maxQX, maxY: b.maxQY}
+		fbox := Box{X: b.minX, Y: b.minY, W: b.maxX - b.minX, H: b.maxY - b.minY}
+		var effClip *GeometryPath
+		if rc != nil && !rc.none() && !(rc.hasRect && fbox.X >= rc.rect.X-1e-6 && fbox.Y >= rc.rect.Y-1e-6 && fbox.X+fbox.W <= rc.rect.X+rc.rect.W+1e-6 && fbox.Y+fbox.H <= rc.rect.Y+rc.rect.H+1e-6) {
+			effClip = rc.materialize()
+		}
+		return v.writeSolidQuantPath(nil, Matrix{}, false, b.ops, ibox, len(b.ops), true, c, false, effClip, false)
+	}
+	emPath, err := v.preparedOutlineEMSingle(prepared, sfnt, gid)
+	if err != nil || len(emPath) == 0 {
+		return err
+	}
+	emTransform := Matrix{a: emLinear.a, b: emLinear.b, c: emLinear.c, d: emLinear.d, e: x, f: y}
+	var effClip *GeometryPath
+	if rc != nil && !rc.none() {
+		effClip = rc.materialize()
+	}
+	return v.writeSolidQuantPath(emPath, emTransform, true, nil, svgIntBox{}, 0, false, c, false, effClip, false)
 }
 
 // writeReusableGlyphEMResolved 基于单位EM空间轮廓免segArena输出同字号零变换且跨字号复用的<defs><path>与<use>，完全在矩形裁剪内时零裁剪物化
@@ -6751,7 +6914,7 @@ func (v *svgPageVisitor) writeSolidCachedGlyph(entry svgCachedGlyphBody, qx, qy 
 // 入参: srcPath 原始路径, srcMatrix 可选仿射矩阵, hasMatrix 是否需在回退路径应用srcMatrix, qOps 量化指令切片, box 量化包围盒, ops 指令数, compactOK 是否支持紧凑序列化, c 预乘颜色, evenOdd 是否奇偶填充, clip 可选裁剪, allowShapeReuse 是否允许通用形状去重
 // 返回: error 写入错误
 func (v *svgPageVisitor) writeSolidQuantPath(srcPath GeometryPath, srcMatrix Matrix, hasMatrix bool, qOps []svgQuantOp, box svgIntBox, ops int, compactOK bool, c color.RGBA, evenOdd bool, clip *GeometryPath, allowShapeReuse bool) error {
-	if v.err != nil || len(srcPath) == 0 || c.A == 0 {
+	if v.err != nil || (len(srcPath) == 0 && (!compactOK || len(qOps) == 0)) || c.A == 0 {
 		return v.err
 	}
 	v.pathCount++
@@ -8377,12 +8540,36 @@ func (v *svgPageVisitor) imageResource(img image.Image, target image.Point) (SVG
 		}
 		if digest, ok := svgPixelDigest(v.ctx, img, limit); ok {
 			key := svgImageResourceKey{digest: digest, options: v.renderer.compression, target: target, pngLevel: pngCompressionLevel(v.ctx)}
-			result, err := cache.load(v.ctx, key, func() (SVGImage, int, error) {
-				result, err := v.encodeImageResource(img, target)
-				return result, cap(result.Data) + 256, err
-			})
-			if err != nil {
-				return SVGImage{}, err
+			var result SVGImage
+			if batchVectorExportFromContext(v.ctx) && !v.renderer.renderingTemplate {
+				if cached, hit := cache.get(key); hit {
+					result = cached
+				} else if !v.renderer.gfxSurfaceCache().markAndCheckSharedSVGKey(key) {
+					result, err = v.encodeImageResource(img, target)
+					if err != nil {
+						return SVGImage{}, err
+					}
+					if v.externalImages && v.isKnownResource(result.Name) {
+						result.Data = nil
+					}
+					return result, nil
+				} else {
+					result, err = cache.load(v.ctx, key, func() (SVGImage, int, error) {
+						encoded, encErr := v.encodeImageResource(img, target)
+						return encoded, cap(encoded.Data) + 256, encErr
+					})
+					if err != nil {
+						return SVGImage{}, err
+					}
+				}
+			} else {
+				result, err = cache.load(v.ctx, key, func() (SVGImage, int, error) {
+					encoded, encErr := v.encodeImageResource(img, target)
+					return encoded, cap(encoded.Data) + 256, encErr
+				})
+				if err != nil {
+					return SVGImage{}, err
+				}
 			}
 			if v.externalImages {
 				if v.isKnownResource(result.Name) {
@@ -8457,10 +8644,7 @@ func (v *svgPageVisitor) encodeImageResource(img image.Image, target image.Point
 			var enc *gfxgo.PNGEncoder
 			pngWorkers := renderPNGWorkers(v.ctx)
 			if v.renderer != nil {
-				if v.renderer.pngEncoder == nil {
-					v.renderer.pngEncoder = gfxgo.NewPNGEncoder()
-				}
-				enc = v.renderer.pngEncoder
+				enc = v.renderer.sharedPNGEncoder()
 				if pngWorkers <= 0 {
 					if rt := v.renderer.runtime(); rt != nil {
 						pngWorkers = rt.renderWorkers(0)

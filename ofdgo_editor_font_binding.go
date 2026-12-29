@@ -1373,7 +1373,7 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 		retired := maps.Clone(e.source.retiredAttachments)
 		keptSource := make(map[string]bool, len(e.pages))
 		for _, page := range e.pages {
-			if e.source.pages[page.ID] != nil {
+			if e.source.page(page.ID) != nil {
 				keptSource[page.ID] = true
 			}
 		}

@@ -1097,30 +1097,77 @@ function isSupportedImageFile(file) {
 	return !t && IMAGE_FILE_EXT_RE.test(String(file.name || ""));
 }
 
-async function prepareAttachmentImage(file) {
-	const srcURL = URL.createObjectURL(file);
-	try {
-		const img = await new Promise((resolve, reject) => {
-			const el = new Image();
-			el.onload = () => resolve(el);
-			el.onerror = () => reject(new Error("图片读取失败"));
-			el.src = srcURL;
-		});
-		const width = img.naturalWidth || img.width || 0;
-		const height = img.naturalHeight || img.height || 0;
-		if (!width || !height) throw new Error("图片尺寸无效");
-		const encodeCanvas = (w, h, outMime, quality) => new Promise((resolve, reject) => {
-			const canvas = document.createElement("canvas");
-			canvas.width = w;
-			canvas.height = h;
+async function encodeImageBlob(source, w, h, outMime, quality) {
+	if (typeof OffscreenCanvas === "function" && typeof OffscreenCanvas.prototype.convertToBlob === "function") {
+		try {
+			const canvas = new OffscreenCanvas(w, h);
 			const c2d = canvas.getContext("2d");
-			if (outMime === "image/jpeg") {
-				c2d.fillStyle = "#ffffff";
-				c2d.fillRect(0, 0, w, h);
+			if (c2d) {
+				if (outMime === "image/jpeg") {
+					c2d.fillStyle = "#ffffff";
+					c2d.fillRect(0, 0, w, h);
+				}
+				c2d.drawImage(source, 0, 0, w, h);
+				return await canvas.convertToBlob({ type: outMime, quality });
 			}
-			c2d.drawImage(img, 0, 0, w, h);
-			canvas.toBlob(b => b ? resolve(b) : reject(new Error("图片编码失败")), outMime, quality);
-		});
+		} catch {}
+	}
+	return await new Promise((resolve, reject) => {
+		const canvas = document.createElement("canvas");
+		canvas.width = w;
+		canvas.height = h;
+		const c2d = canvas.getContext("2d");
+		if (outMime === "image/jpeg") {
+			c2d.fillStyle = "#ffffff";
+			c2d.fillRect(0, 0, w, h);
+		}
+		c2d.drawImage(source, 0, 0, w, h);
+		canvas.toBlob(b => b ? resolve(b) : reject(new Error("图片编码失败")), outMime, quality);
+	});
+}
+
+async function resolveAttachmentVisionBase64(att) {
+	if (!att) return "";
+	if (att.visionBase64) return att.visionBase64;
+	if (att.visionBlob instanceof Blob) {
+		return bytesToBase64(new Uint8Array(await att.visionBlob.arrayBuffer()));
+	}
+	if (att.bytes?.byteLength) {
+		return bytesToBase64(att.bytes);
+	}
+	return "";
+}
+
+function revokeAttachmentThumbURL(att) {
+	if (!att?.thumbIsObjectURL || typeof att.thumbURL !== "string" || !att.thumbURL.startsWith("blob:")) return;
+	try { URL.revokeObjectURL(att.thumbURL); } catch {}
+	att.thumbIsObjectURL = false;
+	att.thumbURL = "";
+}
+
+async function prepareAttachmentImage(file) {
+	let bitmap = null;
+	let fallbackURL = "";
+	let source = null;
+	try {
+		if (typeof createImageBitmap === "function") {
+			try {
+				bitmap = await createImageBitmap(file);
+				source = bitmap;
+			} catch {}
+		}
+		if (!source) {
+			fallbackURL = URL.createObjectURL(file);
+			source = await new Promise((resolve, reject) => {
+				const el = new Image();
+				el.onload = () => resolve(el);
+				el.onerror = () => reject(new Error("图片读取失败"));
+				el.src = fallbackURL;
+			});
+		}
+		const width = source.naturalWidth || source.width || 0;
+		const height = source.naturalHeight || source.height || 0;
+		if (!width || !height) throw new Error("图片尺寸无效");
 		const rawType = String(file.type || "").toLowerCase();
 		let mime = rawType === "image/jpeg" ? "image/jpeg" : rawType === "image/png" ? "image/png" : "";
 		let bytes;
@@ -1128,36 +1175,30 @@ async function prepareAttachmentImage(file) {
 			bytes = new Uint8Array(await file.arrayBuffer());
 		} else {
 			mime = "image/png";
-			const pngBlob = await encodeCanvas(width, height, "image/png");
+			const pngBlob = await encodeImageBlob(source, width, height, "image/png");
 			bytes = new Uint8Array(await pngBlob.arrayBuffer());
 		}
 		let visionMime = mime;
-		let visionBase64;
+		let visionBlob = null;
 		const maxSide = Math.max(width, height);
-		if (maxSide <= VISION_IMAGE_MAX_DIM && bytes.length <= 2 * 1024 * 1024) {
-			visionBase64 = bytesToBase64(bytes);
-		} else {
+		if (maxSide > VISION_IMAGE_MAX_DIM || bytes.length > 2 * 1024 * 1024) {
 			const scale = maxSide > VISION_IMAGE_MAX_DIM ? VISION_IMAGE_MAX_DIM / maxSide : 1;
 			const vw = Math.max(1, Math.round(width * scale));
 			const vh = Math.max(1, Math.round(height * scale));
 			visionMime = "image/jpeg";
-			const vBlob = await encodeCanvas(vw, vh, "image/jpeg", 0.85);
-			visionBase64 = bytesToBase64(new Uint8Array(await vBlob.arrayBuffer()));
+			visionBlob = await encodeImageBlob(source, vw, vh, "image/jpeg", 0.85);
 		}
 		const thumbScale = Math.min(1, THUMB_IMAGE_MAX_DIM / maxSide);
 		const tw = Math.max(1, Math.round(width * thumbScale));
 		const th = Math.max(1, Math.round(height * thumbScale));
-		const tCanvas = document.createElement("canvas");
-		tCanvas.width = tw;
-		tCanvas.height = th;
-		const tCtx = tCanvas.getContext("2d");
-		tCtx.fillStyle = "#ffffff";
-		tCtx.fillRect(0, 0, tw, th);
-		tCtx.drawImage(img, 0, 0, tw, th);
-		const thumbURL = tCanvas.toDataURL("image/jpeg", 0.78);
-		return { name: String(file.name || ""), mime, bytes, byteLength: bytes.byteLength, width, height, visionMime, visionBase64, thumbURL };
+		const thumbBlob = await encodeImageBlob(source, tw, th, "image/jpeg", 0.78);
+		const thumbURL = URL.createObjectURL(thumbBlob);
+		return { name: String(file.name || ""), mime, bytes, byteLength: bytes.byteLength, width, height, visionMime, visionBlob, visionBase64: "", thumbURL, thumbIsObjectURL: true };
 	} finally {
-		URL.revokeObjectURL(srcURL);
+		if (bitmap) {
+			try { bitmap.close(); } catch {}
+		}
+		if (fallbackURL) URL.revokeObjectURL(fallbackURL);
 	}
 }
 
@@ -6073,14 +6114,21 @@ function saveCachedModelLimits(map, validNames) {
 
 async function saveIntelligenceConfig(cfg) {
 	const normalized = window.ofdgoConfig.normalizeIntelligence(cfg);
+	const profiles = normalized.profiles.map(p => ({
+		name: p.name,
+		protocol: p.protocol,
+		endpoint: p.endpoint,
+		key: p.key,
+		model: p.model,
+	}));
 	if (nativeHost) {
 		return window.ofdgoConfig.normalizeIntelligence(await nativeHost.call("intelligence", {
 			enabled: normalized.enabled,
 			current: normalized.current,
-			profiles: normalized.profiles,
+			profiles,
 		}));
 	}
-	return window.ofdgoConfig.write({ intelligence: normalized }).intelligence;
+	return window.ofdgoConfig.write({ intelligence: { ...normalized, profiles } }).intelligence;
 }
 
 function parseAPIError(text, status) {
@@ -7089,7 +7137,7 @@ function estimateSystemPromptTokens(text) {
 function invalidateItemMetrics(item) {
 	if (!item || typeof item !== "object") return;
 	itemMetricsVersion++;
-	if (Object.prototype.hasOwnProperty.call(item, "_tokens")) item._tokens = -1;
+	if (Object.prototype.hasOwnProperty.call(item, "_estTokens")) item._estTokens = -1;
 }
 
 function setHiddenMetric(item, key, value) {
@@ -7104,7 +7152,17 @@ function setHiddenMetric(item, key, value) {
 function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TURNS, keepInTurnTools = KEEP_IN_TURN_FULL_TOOLS } = {}) {
 	const store = session?.contentStore || null;
 	const foldLimit = Math.max(400, budget?.foldToolTokens || 1000);
-	const needsFold = text => typeof text === "string" && estimateTokens(text) > foldLimit;
+	const needsFoldText = (owner, text, extra = 0) => {
+		if (typeof text !== "string" || text.length * 0.65 <= foldLimit) return false;
+		if (owner && typeof owner === "object") {
+			const cached = owner._estTokens;
+			if (typeof cached === "number" && cached >= 0) return cached - extra > foldLimit;
+			const est = estimateTokens(text);
+			setHiddenMetric(owner, "_estTokens", est + extra);
+			return est > foldLimit;
+		}
+		return estimateTokens(text) > foldLimit;
+	};
 	const oa = session.openaiInput;
 	const oaUserIdx = findUserTurnIndices(oa);
 	const oaImageCutoff = oaUserIdx.length > 1 ? oaUserIdx[oaUserIdx.length - 1] : 0;
@@ -7134,13 +7192,13 @@ function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TU
 						oaCurImages.push({ field: "output", item });
 					}
 				}
-				if (i < oaToolCutoff && item.output.some(p => p?.type === "input_text" && needsFold(p.text))) {
+				if (i < oaToolCutoff && item.output.some(p => p?.type === "input_text" && needsFoldText(p, p.text))) {
 					item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: foldToolTextForHistory(p.text, budget, store) } : p);
 					invalidateItemMetrics(item);
 				} else if (i >= oaImageCutoff) {
 					oaCurTurnTools.push(item);
 				}
-			} else if (i < oaToolCutoff && needsFold(item.output)) {
+			} else if (i < oaToolCutoff && needsFoldText(item, item.output, 10)) {
 				item.output = foldToolTextForHistory(item.output, budget, store);
 				invalidateItemMetrics(item);
 			} else if (i >= oaImageCutoff) {
@@ -7151,11 +7209,11 @@ function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TU
 	for (let i = 0; i < oaCurTurnTools.length - keepInTurnTools; i++) {
 		const item = oaCurTurnTools[i];
 		if (Array.isArray(item.output)) {
-			if (item.output.some(p => p?.type === "input_text" && needsFold(p.text))) {
+			if (item.output.some(p => p?.type === "input_text" && needsFoldText(p, p.text))) {
 				item.output = item.output.map(p => p?.type === "input_text" ? { type: "input_text", text: foldToolTextForHistory(p.text, budget, store) } : p);
 				invalidateItemMetrics(item);
 			}
-		} else if (needsFold(item.output)) {
+		} else if (needsFoldText(item, item.output, 10)) {
 			item.output = foldToolTextForHistory(item.output, budget, store);
 			invalidateItemMetrics(item);
 		}
@@ -7191,7 +7249,7 @@ function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TU
 					anCurImageBlocks.push({ msg, block });
 				}
 			}
-			if (i < anToolCutoff && block.content.some(p => p?.type === "text" && needsFold(p.text))) {
+			if (i < anToolCutoff && block.content.some(p => p?.type === "text" && needsFoldText(p, p.text))) {
 				block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: foldToolTextForHistory(p.text, budget, store) } : p);
 				invalidateItemMetrics(msg);
 				invalidateItemMetrics(block);
@@ -7202,7 +7260,7 @@ function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TU
 	}
 	for (let i = 0; i < anCurTurnToolBlocks.length - keepInTurnTools; i++) {
 		const { msg, block } = anCurTurnToolBlocks[i];
-		if (block.content.some(p => p?.type === "text" && needsFold(p.text))) {
+		if (block.content.some(p => p?.type === "text" && needsFoldText(p, p.text))) {
 			block.content = block.content.map(p => p?.type === "text" ? { type: "text", text: foldToolTextForHistory(p.text, budget, store) } : p);
 			invalidateItemMetrics(msg);
 			invalidateItemMetrics(block);
@@ -7218,7 +7276,7 @@ function pruneSession(session, budget = null, { keepRecentTurns = KEEP_RECENT_TU
 
 function measurePayloadItemTokens(item) {
 	if (!item || typeof item !== "object") return estimateTokens(String(item || ""));
-	if (typeof item._tokens === "number" && item._tokens >= 0) return item._tokens;
+	if (typeof item._estTokens === "number" && item._estTokens >= 0) return item._estTokens;
 	let total = 0;
 	if (item.type === "image" || item.type === "input_image") {
 		total = 1000;
@@ -7239,7 +7297,7 @@ function measurePayloadItemTokens(item) {
 	} else {
 		try { total = estimateTokens(JSON.stringify(item)); } catch {}
 	}
-	setHiddenMetric(item, "_tokens", total);
+	setHiddenMetric(item, "_estTokens", total);
 	return total;
 }
 
@@ -7598,15 +7656,36 @@ function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 		return true;
 	}
 	if (nextBlk.type === "pre") {
-		if (!nextBlk.content.startsWith(prevBlk.content)) return false;
 		const codeEl = node.tagName === "PRE" ? node.firstElementChild : null;
 		if (codeEl?.tagName !== "CODE") return false;
-		const suffix = nextBlk.content.slice(prevBlk.content.length);
-		if (suffix) {
-			if (codeEl.firstChild?.nodeType === 3) codeEl.firstChild.appendData(suffix);
-			else codeEl.append(document.createTextNode(suffix));
+		const prevText = prevBlk.content;
+		const nextText = nextBlk.content;
+		if (nextText.startsWith(prevText)) {
+			const suffix = nextText.slice(prevText.length);
+			if (suffix) {
+				if (codeEl.firstChild?.nodeType === 3) codeEl.firstChild.appendData(suffix);
+				else codeEl.append(document.createTextNode(suffix));
+			}
+			return true;
 		}
-		return true;
+		if (prevText === `${nextText}\n` || prevText === `${nextText}\r\n` || prevText === `${nextText}\r`) {
+			const textNode = codeEl.firstChild;
+			if (textNode?.nodeType === 3 && codeEl.childNodes.length === 1 && textNode.data === prevText) {
+				textNode.deleteData(nextText.length, prevText.length - nextText.length);
+				return true;
+			}
+			return false;
+		}
+		if (prevText.endsWith("\r") && nextText.startsWith(`${prevText.slice(0, -1)}\n`)) {
+			const textNode = codeEl.firstChild;
+			if (textNode?.nodeType === 3 && codeEl.childNodes.length === 1 && textNode.data === prevText) {
+				textNode.replaceData(prevText.length - 1, 1, "\n");
+				const suffix = nextText.slice(prevText.length);
+				if (suffix) textNode.appendData(suffix);
+				return true;
+			}
+		}
+		return false;
 	}
 	if (nextBlk.type === "table") {
 		if (node.tagName !== "TABLE" || !sameStringArray(prevBlk.headers, nextBlk.headers)) return false;
@@ -7684,6 +7763,34 @@ function createMarkdownStreamRenderer(container) {
 	let lastHeadSig = "";
 	let lastTailSig = "";
 	let pendingCR = false;
+	let openFence = null;
+	const hasClosingFenceLine = (prefixLine, delta) => {
+		if (!delta.includes("`") && !prefixLine.includes("`")) return false;
+		const combined = (prefixLine + delta).replace(/\r\n?/g, "\n");
+		const lines = combined.split("\n");
+		for (let i = 0; i < lines.length; i++) {
+			if (lines[i].trimStart().startsWith("```")) return true;
+		}
+		return false;
+	};
+	const flushOpenFenceToBuffer = () => {
+		if (!openFence) return;
+		const appended = openFence.appendedDelta.length ? openFence.appendedDelta.join("") : "";
+		const rawAdded = appended + openFence.deferredTrail;
+		if (rawAdded) {
+			tailBuffer += rawAdded;
+		}
+		if (appended) {
+			const targetBlk = prevTailBlocks[openFence.blockIndex];
+			if (targetBlk?.type === "pre") {
+				targetBlk.content += appended;
+				prevKeys[committedCount + openFence.blockIndex] = `pre:${targetBlk.content}`;
+			}
+			openFence.appendedDelta.length = 0;
+		}
+		openFence.deferredTrail = "";
+		openFence = null;
+	};
 	const resetAll = () => {
 		if (container.childNodes.length) container.replaceChildren();
 		prevKeys = [];
@@ -7694,6 +7801,7 @@ function createMarkdownStreamRenderer(container) {
 		lastHeadSig = "";
 		lastTailSig = "";
 		pendingCR = false;
+		openFence = null;
 	};
 	return {
 		update(raw) {
@@ -7709,9 +7817,10 @@ function createMarkdownStreamRenderer(container) {
 			if (incremental) {
 				if (str.length === lastLength) return;
 				let delta = str.slice(lastLength);
+				let crJoined = false;
 				if (pendingCR) {
 					if (delta.charCodeAt(0) === 10) {
-						tailBuffer = tailBuffer.slice(0, -1) + "\n";
+						crJoined = true;
 						delta = delta.slice(1);
 					}
 					pendingCR = false;
@@ -7720,6 +7829,39 @@ function createMarkdownStreamRenderer(container) {
 					pendingCR = delta.charCodeAt(delta.length - 1) === 13;
 					delta = delta.replace(/\r\n/g, "\n");
 				}
+				if (openFence && crJoined && openFence.deferredTrail === "\r") {
+					openFence.deferredTrail = "\n";
+					openFence.tailLine = "";
+					crJoined = false;
+				}
+				if (openFence && !crJoined && openFence.textNode.isConnected && !hasClosingFenceLine(openFence.tailLine, delta)) {
+					if (delta) {
+						const piece = openFence.deferredTrail + delta;
+						let toAppend = piece;
+						let nextTrail = "";
+						if (piece.length > 0) {
+							const lastCode = piece.charCodeAt(piece.length - 1);
+							if (lastCode === 10 || lastCode === 13) {
+								toAppend = piece.slice(0, -1);
+								nextTrail = piece.slice(-1);
+							}
+						}
+						if (toAppend) {
+							openFence.textNode.appendData(toAppend);
+							openFence.appendedDelta.push(toAppend);
+						}
+						openFence.deferredTrail = nextTrail;
+						const combinedTail = openFence.tailLine + piece;
+						const nl = combinedTail.lastIndexOf("\n");
+						openFence.tailLine = nl >= 0 ? combinedTail.slice(nl + 1) : combinedTail;
+					}
+					lastLength = str.length;
+					lastHeadSig = str.slice(0, 32);
+					lastTailSig = str.slice(Math.max(0, lastLength - 32), lastLength);
+					return;
+				}
+				flushOpenFenceToBuffer();
+				if (crJoined) tailBuffer = tailBuffer.slice(0, -1) + "\n";
 				tailBuffer += delta;
 			} else {
 				resetAll();
@@ -7786,6 +7928,27 @@ function createMarkdownStreamRenderer(container) {
 					}
 				}
 			}
+			const lastIdx = prevTailBlocks.length - 1;
+			const lastBlk = lastIdx >= 0 ? prevTailBlocks[lastIdx] : null;
+			if (lastBlk?.type === "pre" && !lastBlk.closed && tailBuffer.includes("\n")) {
+				const codeEl = container.lastChild?.tagName === "PRE" ? container.lastChild.firstElementChild : null;
+				if (codeEl?.tagName === "CODE") {
+					let textNode = codeEl.firstChild;
+					if (!textNode || textNode.nodeType !== 3) {
+						textNode = document.createTextNode(codeEl.textContent || "");
+						codeEl.replaceChildren(textNode);
+					}
+					const nl = tailBuffer.lastIndexOf("\n");
+					openFence = {
+						codeEl,
+						textNode,
+						tailLine: nl >= 0 ? tailBuffer.slice(nl + 1) : "",
+						blockIndex: lastIdx,
+						appendedDelta: [],
+						deferredTrail: "",
+					};
+				}
+			}
 		},
 	};
 }
@@ -7797,13 +7960,19 @@ class AssistantController {
 		this.activeTab = "info";
 		this.tabStates = new Map();
 		this.currentTabId = options.getTab()?.id ?? 0;
-		this.tabStates.set(this.currentTabId, this.newTabState());
+		const initial = this.newTabState(true);
+		this.tabStates.set(this.currentTabId, initial);
 		this.cachedModels = loadCachedModels();
 		this.modelLimits = loadCachedModelLimits();
 		this.draggingAttRef = "";
 		this.metricsHovered = false;
 		this.metricsTip = null;
+		this.scrollSyncToken = 0;
+		this.hydratingConfig = false;
 		this.bindPanel();
+		window.addEventListener("pagehide", () => {
+			for (const ts of this.tabStates.values()) this.clearTabAttachments(ts);
+		});
 	}
 
 	getModelLimits(profileName, modelId) {
@@ -7834,12 +8003,17 @@ class AssistantController {
 		};
 	}
 
-	newTabState() {
+	newTabState(visible = false) {
+		const pane = document.createElement("div");
+		pane.className = "ai-session-pane";
+		pane.hidden = !visible;
+		this.options.messages?.append(pane);
 		return {
 			session: this.newSession(),
-			fragment: document.createDocumentFragment(),
+			pane,
 			pendingAttachments: [],
 			attachments: new Map(),
+			messageObjectURLs: new Set(),
 			attSeq: 0,
 			metricsText: "",
 			metricsTitle: "",
@@ -7852,6 +8026,14 @@ class AssistantController {
 
 	clearTabAttachments(ts) {
 		if (!ts) return;
+		for (const att of ts.pendingAttachments || []) revokeAttachmentThumbURL(att);
+		for (const att of ts.attachments?.values?.() || []) revokeAttachmentThumbURL(att);
+		if (ts.messageObjectURLs?.size) {
+			for (const url of ts.messageObjectURLs) {
+				try { URL.revokeObjectURL(url); } catch {}
+			}
+			ts.messageObjectURLs.clear();
+		}
 		ts.pendingAttachments = [];
 		ts.attachments?.clear?.();
 		ts.attSeq = 0;
@@ -7974,7 +8156,8 @@ class AssistantController {
 		const ts = this.getTabState();
 		const idx = ts.pendingAttachments.findIndex(a => a.ref === ref);
 		if (idx < 0) return;
-		ts.pendingAttachments.splice(idx, 1);
+		const [removed] = ts.pendingAttachments.splice(idx, 1);
+		if (removed && !ts.messageObjectURLs?.has(removed.thumbURL)) revokeAttachmentThumbURL(removed);
 		this.renderAttachments(ts);
 		this.syncSendState();
 	}
@@ -7988,7 +8171,10 @@ class AssistantController {
 		for (const file of valid.slice(0, room)) {
 			try {
 				const prepared = await prepareAttachmentImage(file);
-				if (ts.pendingAttachments.length >= MAX_PENDING_IMAGES) break;
+				if (ts.pendingAttachments.length >= MAX_PENDING_IMAGES) {
+					revokeAttachmentThumbURL(prepared);
+					break;
+				}
 				const ref = `img_${++ts.attSeq}`;
 				ts.pendingAttachments.push({ ...prepared, ref });
 			} catch {}
@@ -8000,7 +8186,7 @@ class AssistantController {
 	}
 
 	getTabState(tabId = this.currentTabId) {
-		if (!this.tabStates.has(tabId)) this.tabStates.set(tabId, this.newTabState());
+		if (!this.tabStates.has(tabId)) this.tabStates.set(tabId, this.newTabState(tabId === this.currentTabId));
 		return this.tabStates.get(tabId);
 	}
 
@@ -8012,8 +8198,7 @@ class AssistantController {
 		const ts = this.tabStates.get(tabId);
 		if (!ts) return false;
 		if (ts.running || ts.pendingAttachments?.length || ts.attachments?.size || ts.session?.transcript?.length) return true;
-		const domCount = this.currentTabId === tabId ? (this.options.messages?.childElementCount || 0) : (ts.fragment?.childElementCount || 0);
-		return domCount > 0;
+		return (ts.pane?.childElementCount || 0) > 0;
 	}
 
 	renameProfile(oldName, newName) {
@@ -8022,18 +8207,30 @@ class AssistantController {
 		}
 	}
 
+	restorePaneScroll(ts) {
+		if (!ts?.pane) return;
+		const token = ++this.scrollSyncToken;
+		this.switchingScroll = true;
+		ts.pane.scrollTop = ts.autoScroll ? ts.pane.scrollHeight : ts.scrollTop;
+		requestAnimationFrame(() => {
+			if (token !== this.scrollSyncToken) return;
+			if (ts === this.getTabState() && ts.pane.clientHeight > 0) {
+				ts.pane.scrollTop = ts.autoScroll ? ts.pane.scrollHeight : ts.scrollTop;
+			}
+			this.switchingScroll = false;
+		});
+	}
+
 	switchTab(tabId) {
 		if (tabId === undefined || tabId === null || tabId === this.currentTabId) return;
 		const prev = this.getTabState(this.currentTabId);
-		const box = this.options.messages;
-		prev.scrollTop = box.scrollTop;
-		this.switchingScroll = true;
-		while (box.firstChild) prev.fragment.append(box.firstChild);
+		if (prev.pane.clientHeight > 0) prev.scrollTop = prev.pane.scrollTop;
+		prev.pane.hidden = true;
 		this.currentTabId = tabId;
 		const next = this.getTabState(tabId);
-		box.append(next.fragment);
-		box.scrollTop = next.autoScroll ? box.scrollHeight : next.scrollTop;
-		requestAnimationFrame(() => { this.switchingScroll = false; });
+		if (next.pane.parentNode !== this.options.messages) this.options.messages.append(next.pane);
+		next.pane.hidden = false;
+		this.restorePaneScroll(next);
 		this.paintStateMetrics(next);
 		this.renderAttachments(next);
 		this.syncRunningUI();
@@ -8047,24 +8244,20 @@ class AssistantController {
 			if (wasCurrent) this.switchTab(toId);
 			return;
 		}
-		const prevBox = this.options.messages;
-		if (wasCurrent) {
-			this.switchingScroll = true;
-			while (prevBox.firstChild) src.fragment.append(prevBox.firstChild);
-		}
-		this.tabStates.set(fromId, this.newTabState());
+		this.tabStates.set(fromId, this.newTabState(false));
 		const existing = this.tabStates.get(toId);
 		if (existing && existing !== src) {
 			existing.abortController?.abort();
 			this.clearTabAttachments(existing);
+			existing.pane?.remove();
 		}
 		this.tabStates.set(toId, src);
 		if (wasCurrent) this.currentTabId = toId;
-		if (wasCurrent || this.currentTabId === toId) {
-			this.switchingScroll = true;
-			prevBox.replaceChildren(src.fragment);
-			prevBox.scrollTop = src.autoScroll ? prevBox.scrollHeight : src.scrollTop;
-			requestAnimationFrame(() => { this.switchingScroll = false; });
+		const show = wasCurrent || this.currentTabId === toId;
+		src.pane.hidden = !show;
+		if (show) {
+			if (src.pane.parentNode !== this.options.messages) this.options.messages.append(src.pane);
+			this.restorePaneScroll(src);
 			this.paintStateMetrics(src);
 			this.renderAttachments(src);
 			this.syncRunningUI();
@@ -8076,16 +8269,15 @@ class AssistantController {
 		if (!ts) return;
 		ts.abortController?.abort();
 		this.clearTabAttachments(ts);
+		ts.pane?.remove();
 		this.tabStates.delete(tabId);
 		if (this.currentTabId === tabId) {
 			const fallbackId = this.options.getTab()?.id ?? 0;
 			this.currentTabId = fallbackId;
 			const next = this.getTabState(fallbackId);
-			const box = this.options.messages;
-			this.switchingScroll = true;
-			box.replaceChildren(next.fragment);
-			box.scrollTop = next.autoScroll ? box.scrollHeight : next.scrollTop;
-			requestAnimationFrame(() => { this.switchingScroll = false; });
+			if (next.pane.parentNode !== this.options.messages) this.options.messages.append(next.pane);
+			next.pane.hidden = false;
+			this.restorePaneScroll(next);
 			this.paintStateMetrics(next);
 			this.renderAttachments(next);
 			this.syncRunningUI();
@@ -8186,10 +8378,16 @@ class AssistantController {
 	}
 
 	setActiveTab(tab) {
+		const prevTab = this.activeTab;
 		const target = tab === "assistant" && this.config.enabled ? "assistant" : "info";
+		if (prevTab === "assistant" && target !== "assistant") {
+			const cur = this.getTabState();
+			if (cur?.pane && cur.pane.clientHeight > 0) cur.scrollTop = cur.pane.scrollTop;
+		}
 		this.activeTab = target;
 		this.syncVisibility();
 		if (target === "assistant") {
+			this.restorePaneScroll(this.getTabState());
 			this.updateMeta();
 			this.options.input.focus();
 		}
@@ -8234,12 +8432,14 @@ class AssistantController {
 			this.setActiveTab(nextTab);
 			(nextTab === "assistant" ? assistantTab : infoTab).focus();
 		});
-		messages.addEventListener("scroll", () => {
+		messages.addEventListener("scroll", event => {
 			if (this.switchingScroll) return;
 			const ts = this.getTabState();
-			ts.autoScroll = messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 36;
-			ts.scrollTop = messages.scrollTop;
-		});
+			const pane = ts.pane;
+			if (!pane || event.target !== pane || pane.clientHeight <= 0) return;
+			ts.autoScroll = pane.scrollHeight - pane.scrollTop - pane.clientHeight <= 36;
+			ts.scrollTop = pane.scrollTop;
+		}, true);
 		form.addEventListener("submit", event => {
 			event.preventDefault();
 			if (this.running) {
@@ -8370,8 +8570,7 @@ class AssistantController {
 		ts.session = this.newSession();
 		ts.autoScroll = true;
 		ts.scrollTop = 0;
-		ts.fragment = document.createDocumentFragment();
-		this.options.messages.replaceChildren();
+		ts.pane.replaceChildren();
 		this.renderAttachments(ts);
 		this.clearMetrics(ts);
 		this.syncSendState();
@@ -8387,7 +8586,7 @@ class AssistantController {
 	}
 
 	messageContainer(ts) {
-		return this.getTabState() === ts ? this.options.messages : ts.fragment;
+		return ts.pane;
 	}
 
 	scrollToBottom(ts = this.getTabState(), force = false) {
@@ -8403,9 +8602,9 @@ class AssistantController {
 			this._scrollPendingTs = null;
 			this._scrollPendingForce = false;
 			if (!targetTs || this.getTabState() !== targetTs || (!forced && !targetTs.autoScroll)) return;
-			const box = this.options.messages;
-			const maxTop = Math.max(0, box.scrollHeight - box.clientHeight);
-			if (Math.abs(box.scrollTop - maxTop) >= 1) box.scrollTop = maxTop;
+			const pane = targetTs.pane;
+			const maxTop = Math.max(0, pane.scrollHeight - pane.clientHeight);
+			if (Math.abs(pane.scrollTop - maxTop) >= 1) pane.scrollTop = maxTop;
 			targetTs.scrollTop = maxTop;
 		});
 	}
@@ -8431,6 +8630,16 @@ class AssistantController {
 		const currentTab = this.options.getTab();
 		if (currentTab && currentTab.id !== this.currentTabId) this.switchTab(currentTab.id);
 		const ts = this.getTabState();
+		if (ts.running || this.hydratingConfig) return;
+		const preProfile = this.activeProfile();
+		if (this.options.ensureConfig && ((preProfile?.hasKey && !preProfile?.key) || this.options.needsConfigHydration?.())) {
+			this.hydratingConfig = true;
+			try {
+				await this.options.ensureConfig();
+			} finally {
+				this.hydratingConfig = false;
+			}
+		}
 		const session = ts.session;
 		const profile = this.activeProfile();
 		if (!profile) {
@@ -8463,6 +8672,7 @@ class AssistantController {
 			const imgsWrap = document.createElement("div");
 			imgsWrap.className = "ai-msg-images";
 			for (const att of turnAttachments) {
+				if (att.thumbIsObjectURL && att.thumbURL) ts.messageObjectURLs.add(att.thumbURL);
 				const img = document.createElement("img");
 				img.className = "ai-msg-image";
 				img.src = att.thumbURL;
@@ -8739,27 +8949,31 @@ class AssistantController {
 			userMsgPushedLen = protocol === "openai" ? session.openaiInput.length : protocol === "anthropic" ? session.anthropicMessages.length : -1;
 			let geminiInput = promptWithContext;
 			if (attachVision) {
+				const visionEncoded = await Promise.all(turnAttachments.map(a => resolveAttachmentVisionBase64(a)));
 				sentImageInStep = true;
 				if (protocol === "openai") {
 					pushUserMessage([
 						{ type: "input_text", text: promptWithContext },
-						...turnAttachments.map(a => ({ type: "input_image", image_url: `data:${a.visionMime};base64,${a.visionBase64}` })),
+						...turnAttachments.map((a, idx) => ({ type: "input_image", image_url: `data:${a.visionMime};base64,${visionEncoded[idx]}` })),
 					]);
 				} else if (protocol === "anthropic") {
 					pushUserMessage([
 						{ type: "text", text: promptWithContext },
-						...turnAttachments.map(a => ({ type: "image", source: { type: "base64", media_type: a.visionMime, data: a.visionBase64 } })),
+						...turnAttachments.map((a, idx) => ({ type: "image", source: { type: "base64", media_type: a.visionMime, data: visionEncoded[idx] } })),
 					]);
 				} else {
 					geminiInput = [
 						{ type: "text", text: promptWithContext },
-						...turnAttachments.map(a => ({ type: "image", data: a.visionBase64, mime_type: a.visionMime })),
+						...turnAttachments.map((a, idx) => ({ type: "image", data: visionEncoded[idx], mime_type: a.visionMime })),
 					];
 				}
 			} else {
 				pushUserMessage(promptWithContext);
 			}
-			for (const att of turnAttachments) att.visionBase64 = "";
+			for (const att of turnAttachments) {
+				att.visionBase64 = "";
+				att.visionBlob = null;
+			}
 
 			for (let step = 0; ; step++) {
 				if (abortController.signal.aborted || ownerTab?.closed) break;
@@ -9344,7 +9558,7 @@ export function createAssistantFeature(api) {
 		const groups = [];
 		for (const prof of ordered) {
 			const ep = cleanEndpoint(prof.endpoint);
-			const ready = Boolean(ep) && (prof.protocol !== "gemini" || Boolean(prof.key));
+			const ready = Boolean(ep) && (prof.protocol !== "gemini" || Boolean(prof.key) || Boolean(prof.hasKey));
 			if (prof.name !== active.name && !ready) continue;
 			const set = new Set(controller.cachedModels.get(prof.name) || []);
 			if (prof.model) set.add(prof.model);
@@ -9378,6 +9592,9 @@ export function createAssistantFeature(api) {
 					btn.dataset.selected = String(Boolean(activeProf && profile.name === activeProf.name && id === activeProf.model));
 					btn.addEventListener("click", async () => {
 						hideMenu(ui.quickModelMenu);
+						if (api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key)) {
+							await api.ensureIntelligenceConfig?.(true);
+						}
 						const next = window.ofdgoConfig.normalizeIntelligence(settings);
 						next.current = profile.name;
 						next.profiles = next.profiles.map(p => p.name === profile.name ? { ...p, model: id } : p);
@@ -10024,6 +10241,12 @@ export function createAssistantFeature(api) {
 		beginToolBatch: api.beginToolBatch,
 		flushToolBatch: api.flushToolBatch,
 		onInfoVisible: api.onInfoVisible,
+		needsConfigHydration: () => api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key),
+		ensureConfig: async () => {
+			const missingKey = settings.profiles.some(p => p.hasKey && !p.key);
+			if (!missingKey && api.isIntelligenceHydrated?.() !== false) return true;
+			return Boolean(await api.ensureIntelligenceConfig?.(missingKey));
+		},
 	});
 	ui.quickModelButton.addEventListener("click", () => {
 		if (controller.running) return;
@@ -10139,6 +10362,9 @@ export function createAssistantFeature(api) {
 	}
 	ui.modelsButton.addEventListener("click", async () => {
 		if (busy) return;
+		if (api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key)) {
+			await api.ensureIntelligenceConfig?.(true);
+		}
 		const res = await commitControls();
 		if (!res.saved || res.hostChanged || res.nameError) return;
 		const active = getActiveProfile(settings);
@@ -10168,6 +10394,9 @@ export function createAssistantFeature(api) {
 	});
 	ui.testButton.addEventListener("click", async () => {
 		if (busy) return;
+		if (api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key)) {
+			await api.ensureIntelligenceConfig?.(true);
+		}
 		const res = await commitControls();
 		if (!res.saved || res.hostChanged || res.nameError) return;
 		const active = getActiveProfile(settings);

@@ -720,7 +720,7 @@ func (e *Editor) ImportSelectionContext(ctx context.Context, source *Reader, pag
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	doc, err := source.docContext(ctx)
+	doc, err := source.docStructureContext(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -926,7 +926,7 @@ func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage
 		return nil, nil, err
 	}
 	defer reader.Close()
-	doc, err := reader.docInternal()
+	doc, err := reader.docStructureContext(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1078,7 +1078,7 @@ func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int,
 	if at < 0 || at > len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", at)
 	}
-	doc, err := source.docContext(ctx)
+	doc, err := source.docStructureContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2408,7 +2408,7 @@ func (m *editorPageImport) signatureID(source, kind, id string) (string, error) 
 	}
 	if m.signatureIDs == nil {
 		var sequence signatureIDSequence
-		doc, err := m.target.docInternal()
+		doc, err := m.target.docStructureContext(m.ctx)
 		if err != nil {
 			return "", err
 		}
@@ -2889,13 +2889,21 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	if err := reader.initRoot(); err != nil {
 		return nil, err
 	}
-	doc, err := reader.docContext(m.ctx)
+	doc, err := reader.docStructureContext(m.ctx)
 	if err != nil {
 		return nil, err
 	}
+	if doc.Annotations != "" {
+		if err := reader.ensureAnnotationIndexContext(m.ctx); err != nil {
+			return nil, err
+		}
+	}
 	next := *base
 	next.reader, next.document = reader, doc
-	next.pages, next.origins = maps.Clone(base.pages), maps.Clone(base.origins)
+	next.pageOverrides, next.origins = maps.Clone(base.pageOverrides), maps.Clone(base.origins)
+	if next.pageOverrides == nil {
+		next.pageOverrides = make(map[string]*editorSourcePage)
+	}
 	next.customTagCount = 0
 	next.customTagCountReady = false
 	next.attachmentIDs = nil
@@ -2907,20 +2915,15 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	next.tableTagKnown = false
 	next.tableTagPath = ""
 	next.tableTagIndex = -1
-	for id, page := range next.pages {
-		if page.original == nil {
-			next.pages[id] = &editorSourcePage{ref: page.ref}
-		}
-	}
 	for _, ref := range refs {
-		next.pages[ref.ID] = &editorSourcePage{ref: ref}
+		next.setPage(ref.ID, &editorSourcePage{ref: ref})
 	}
 	for _, p := range doc.Pages.Page {
-		if page := next.pages[p.ID]; page != nil {
+		if page := next.page(p.ID); page != nil {
 			if page.ref != p {
 				copied := *page
 				copied.ref = p
-				next.pages[p.ID] = &copied
+				next.setPage(p.ID, &copied)
 				if page.original != nil {
 					for id, origin := range next.origins {
 						if origin != nil && origin.page == page {
@@ -2932,7 +2935,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 				}
 			}
 		} else {
-			next.pages[p.ID] = &editorSourcePage{ref: p}
+			next.setPage(p.ID, &editorSourcePage{ref: p})
 		}
 	}
 	next.idsReady = true

@@ -18,6 +18,37 @@ const SUPPORTS_INTER_CHARACTER = typeof CSS !== "undefined" && typeof CSS.suppor
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 let textMeasureContext = null;
 
+function invertAffine6(m) {
+	const [a, b, c, d, e, f] = m;
+	const det = a * d - b * c;
+	if (!Number.isFinite(det) || Math.abs(det) <= 1e-12) return null;
+	const inv = 1 / det;
+	return [
+		d * inv,
+		-b * inv,
+		-c * inv,
+		a * inv,
+		(c * f - d * e) * inv,
+		(b * e - a * f) * inv,
+	];
+}
+
+function mulAffine6(m1, m2) {
+	return [
+		m1[0] * m2[0] + m1[2] * m2[1],
+		m1[1] * m2[0] + m1[3] * m2[1],
+		m1[0] * m2[2] + m1[2] * m2[3],
+		m1[1] * m2[2] + m1[3] * m2[3],
+		m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+		m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+	];
+}
+
+function composeFrameScaleTransform(base, baseInv, tx, ty, sx, sy) {
+	const shifted = [base[0] * sx, base[1] * sx, base[2] * sy, base[3] * sy, base[0] * tx + base[2] * ty + base[4], base[1] * tx + base[3] * ty + base[5]];
+	return mulAffine6(shifted, baseInv);
+}
+
 function getSurfaceArtworkMap(surface) {
 	const svg = surface?.querySelector(":scope > .ofd-svg") || null;
 	if (svg && svg._artworkMap) return svg._artworkMap;
@@ -486,7 +517,16 @@ export class RichTextSession {
 		entry.leadFamily = leadFamily;
 		this.record(runs, true);
 		if (this.model.autoWidth && !this.model.layout.wrap && !this.initialAutoWidth) this.editor.fitTextInput();
-		if (!this.editing.item.tableCell && paraLayout.lineHeight > 0 && (lineIdx === 0 || lineIdx === this.renderedLines.length - 1)) this.syncEdgeTrim();
+		if (!this.editing.item.tableCell && paraLayout.lineHeight > 0 && (lineIdx === 0 || lineIdx === this.renderedLines.length - 1)) {
+			this.pendingEdgeTrimIndex = this.pendingEdgeTrimIndex == null || this.pendingEdgeTrimIndex === lineIdx ? lineIdx : -1;
+			if (!this.edgeTrimFrame) {
+				this.edgeTrimFrame = requestAnimationFrame(() => {
+					this.edgeTrimFrame = 0;
+					if (!this.destroyed && this.editor.input === this.editing && !this.editing.composing && !this.editing.saving) this.syncEdgeTrim();
+					this.pendingEdgeTrimIndex = null;
+				});
+			}
+		}
 		return true;
 	}
 	readInput() {
@@ -696,7 +736,14 @@ export class RichTextSession {
 		for (const paragraph of this.pendingDistribute.keys()) {
 			if (paragraph.parentNode !== input) this.pendingDistribute.delete(paragraph);
 		}
+		if (this.edgeTrimFrame) {
+			cancelAnimationFrame(this.edgeTrimFrame);
+			this.edgeTrimFrame = 0;
+			this.pendingEdgeTrimIndex = null;
+		}
+		this.pendingEdgeTrimIndex = -1;
 		this.syncEdgeTrim();
+		this.pendingEdgeTrimIndex = null;
 		this.editing.range = null;
 		input.focus({ preventScroll: true });
 		restoreTextSelection(collectTextPositions(input), this.caret);
@@ -705,17 +752,16 @@ export class RichTextSession {
 		else if (this.distributeFrame) { cancelAnimationFrame(this.distributeFrame); this.distributeFrame = 0; }
 	}
 	syncEdgeTrim() {
+		const dirtyIndex = this.pendingEdgeTrimIndex ?? -1;
 		const isCell = Boolean(this.editing.item.tableCell);
 		const input = this.editing.input;
 		const rendered = this.renderedLines;
-		if (isCell || !rendered?.length) return;
-		for (let i = 0; i < rendered.length; i++) {
-			const node = rendered[i]?.node;
-			if (!node) continue;
-			node.style.marginTop = "";
-			node.style.marginBottom = "";
-		}
-		if (!input.isConnected) return;
+		if (isCell || !rendered?.length || !input.isConnected) return;
+		const singlePara = rendered.length === 1;
+		const lastIdx = rendered.length - 1;
+		if (!singlePara && dirtyIndex >= 0 && dirtyIndex !== 0 && dirtyIndex !== lastIdx) return;
+		const checkFirst = singlePara || dirtyIndex < 0 || dirtyIndex === 0;
+		const checkLast = singlePara || dirtyIndex < 0 || dirtyIndex === lastIdx;
 		const rawRot = this.editor.options.rotation?.() || 0;
 		const rot = ((rawRot % 360) + 360) % 360;
 		const cos = rot === 0 ? 1 : rot === 90 ? 0 : rot === 180 ? -1 : rot === 270 ? 0 : Math.cos(rot * Math.PI / 180);
@@ -784,7 +830,10 @@ export class RichTextSession {
 		};
 		const explicitInputLineHeight = this.model.layout.lineHeight ? `${this.model.layout.lineHeight * PX_PER_MM}px` : "normal";
 		let cachedFirstSpans = null;
-		if (rendered.length === 1) {
+		let singleLineTrimmed = false;
+		let singleLineRestore = null;
+		let needRestoreInputLH = false;
+		if (singlePara) {
 			const p0 = rendered[0]?.node;
 			const p0Layout = { ...this.model.layout, ...this.model.paragraphs?.[0] };
 			if (p0 && p0Layout.lineHeight > 0) {
@@ -807,36 +856,49 @@ export class RichTextSession {
 					}
 				}
 				if (singleLine) {
-					p0.style.lineHeight = "normal";
-					if (p0.textContent) {
-						p0.style.fontSize = "";
-						p0.style.fontFamily = "";
+					singleLineTrimmed = true;
+				} else {
+					const leadSize = rendered[0].leadSize || this.typing.size || 0;
+					const leadFamily = rendered[0].leadFamily || (this.editing.face ? `"${this.editing.face.family}"` : "");
+					const expectedFontSize = !p0.textContent
+						? (p0.firstElementChild?.style.fontSize || (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : ""))
+						: (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : "");
+					const expectedFontFamily = !p0.textContent
+						? (p0.firstElementChild?.style.fontFamily || leadFamily)
+						: (leadSize > 0 ? leadFamily : "");
+					const needsRestore = Boolean(rendered[0].trimmedSingleLine) || p0.style.lineHeight === "normal"
+						|| (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal")
+						|| (expectedFontSize && !p0.style.fontSize) || (expectedFontFamily && !p0.style.fontFamily);
+					if (needsRestore) {
+						singleLineRestore = { p0, lineHeightPx, expectedFontSize, expectedFontFamily };
+						cachedFirstSpans = null;
 					}
-					input.style.lineHeight = "normal";
-					rendered[0].trimmedSingleLine = true;
-					return;
-				}
-				const leadSize = rendered[0].leadSize || this.typing.size || 0;
-				const leadFamily = rendered[0].leadFamily || (this.editing.face ? `"${this.editing.face.family}"` : "");
-				const expectedFontSize = !p0.textContent
-					? (p0.firstElementChild?.style.fontSize || (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : ""))
-					: (leadSize > 0 ? `${leadSize * PX_PER_MM}px` : "");
-				const expectedFontFamily = !p0.textContent
-					? (p0.firstElementChild?.style.fontFamily || leadFamily)
-					: (leadSize > 0 ? leadFamily : "");
-				const needsRestore = Boolean(rendered[0].trimmedSingleLine) || p0.style.lineHeight === "normal"
-					|| (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal")
-					|| (expectedFontSize && !p0.style.fontSize) || (expectedFontFamily && !p0.style.fontFamily);
-				if (needsRestore) {
-					p0.style.lineHeight = lineHeightPx;
-					p0.style.fontSize = expectedFontSize;
-					p0.style.fontFamily = expectedFontFamily;
-					input.style.lineHeight = explicitInputLineHeight;
-					rendered[0].trimmedSingleLine = false;
-					cachedFirstSpans = null;
 				}
 			}
 		} else if (this.model.layout.lineHeight > 0 && input.style.lineHeight === "normal") {
+			needRestoreInputLH = true;
+		}
+		if (singleLineTrimmed) {
+			const p0 = rendered[0].node;
+			if (p0.style.marginTop) p0.style.marginTop = "";
+			if (p0.style.marginBottom) p0.style.marginBottom = "";
+			if (p0.style.lineHeight !== "normal") p0.style.lineHeight = "normal";
+			if (p0.textContent) {
+				if (p0.style.fontSize) p0.style.fontSize = "";
+				if (p0.style.fontFamily) p0.style.fontFamily = "";
+			}
+			if (input.style.lineHeight !== "normal") input.style.lineHeight = "normal";
+			rendered[0].trimmedSingleLine = true;
+			return;
+		}
+		if (singleLineRestore) {
+			const { p0, lineHeightPx, expectedFontSize, expectedFontFamily } = singleLineRestore;
+			p0.style.lineHeight = lineHeightPx;
+			p0.style.fontSize = expectedFontSize;
+			p0.style.fontFamily = expectedFontFamily;
+			input.style.lineHeight = explicitInputLineHeight;
+			rendered[0].trimmedSingleLine = false;
+		} else if (needRestoreInputLH) {
 			input.style.lineHeight = explicitInputLineHeight;
 		}
 		const measureEdge = (index, wantTop, wantBottom, preSpans = null) => {
@@ -874,18 +936,36 @@ export class RichTextSession {
 			}
 			return { para, top: Number.isFinite(top) && top > 0.1 ? top : 0, bottom: Number.isFinite(bottom) && bottom > 0.1 ? bottom : 0 };
 		};
-		if (rendered.length === 1) {
+		if (singlePara) {
 			const edge = measureEdge(0, true, true, cachedFirstSpans);
 			if (edge.para) {
-				if (edge.top > 0) edge.para.style.marginTop = `${-edge.top}px`;
-				if (edge.bottom > 0) edge.para.style.marginBottom = `${-edge.bottom}px`;
+				const nextTop = edge.top > 0 ? `${-edge.top}px` : "";
+				const nextBottom = edge.bottom > 0 ? `${-edge.bottom}px` : "";
+				if (edge.para.style.marginTop !== nextTop) edge.para.style.marginTop = nextTop;
+				if (edge.para.style.marginBottom !== nextBottom) edge.para.style.marginBottom = nextBottom;
 			}
 			return;
 		}
-		const first = measureEdge(0, true, false);
-		const last = measureEdge(rendered.length - 1, false, true);
-		if (first.para && first.top > 0) first.para.style.marginTop = `${-first.top}px`;
-		if (last.para && last.bottom > 0) last.para.style.marginBottom = `${-last.bottom}px`;
+		const first = checkFirst ? measureEdge(0, true, false) : null;
+		const last = checkLast ? measureEdge(lastIdx, false, true) : null;
+		if (dirtyIndex < 0) {
+			for (let i = 1; i < lastIdx; i++) {
+				const node = rendered[i]?.node;
+				if (!node) continue;
+				if (node.style.marginTop) node.style.marginTop = "";
+				if (node.style.marginBottom) node.style.marginBottom = "";
+			}
+		}
+		if (first?.para) {
+			const nextTop = first.top > 0 ? `${-first.top}px` : "";
+			if (first.para.style.marginTop !== nextTop) first.para.style.marginTop = nextTop;
+			if (first.para.style.marginBottom) first.para.style.marginBottom = "";
+		}
+		if (last?.para) {
+			const nextBottom = last.bottom > 0 ? `${-last.bottom}px` : "";
+			if (last.para.style.marginTop) last.para.style.marginTop = "";
+			if (last.para.style.marginBottom !== nextBottom) last.para.style.marginBottom = nextBottom;
+		}
 	}
 	scheduleDistribute() {
 		if (this.destroyed) return;
@@ -933,6 +1013,11 @@ export class RichTextSession {
 		clearTimeout(this.previewTimer);
 		cancelAnimationFrame(this.distributeFrame);
 		this.distributeFrame = 0;
+		if (this.edgeTrimFrame) {
+			cancelAnimationFrame(this.edgeTrimFrame);
+			this.edgeTrimFrame = 0;
+		}
+		this.pendingEdgeTrimIndex = null;
 		this.pendingDistribute.clear();
 		this.distributeCache.clear();
 		document.removeEventListener("selectionchange", this.selectionListener);
@@ -1010,6 +1095,7 @@ function alignmentGuidePath(axis, position, target, box) {
 export class ObjectIndex {
 	constructor(source, deferBuild = false) {
 		this.leafById = new Map();
+		this.slotById = new Map();
 		this.itemCount = source.length;
 		this.updateCount = 0;
 		this.root = null;
@@ -1040,7 +1126,10 @@ export class ObjectIndex {
 				const leafItems = items.slice(start, end);
 				node = { ...bounds, items: leafItems };
 				for (let i = 0; i < leafItems.length; i++) {
-					if (leafItems[i]?.id != null) index.leafById.set(leafItems[i].id, node);
+					if (leafItems[i]?.id != null) {
+						index.leafById.set(leafItems[i].id, node);
+						index.slotById.set(leafItems[i].id, i);
+					}
 				}
 			} else {
 				const axis = bounds.width >= bounds.height ? "x" : "y", middle = (start + end) >> 1;
@@ -1120,7 +1209,10 @@ export class ObjectIndex {
 		let node = this.root;
 		if (!node) {
 			this.root = { x: item.x, y: item.y, width: item.width, height: item.height, parent: null, items: [item] };
-			if (item.id != null) this.leafById.set(item.id, this.root);
+			if (item.id != null) {
+				this.leafById.set(item.id, this.root);
+				this.slotById.set(item.id, 0);
+			}
 			return;
 		}
 		const expandedArea = box => {
@@ -1135,8 +1227,12 @@ export class ObjectIndex {
 			else if (!node.right) node = node.left;
 			else node = expandedArea(node.left) <= expandedArea(node.right) ? node.left : node.right;
 		}
+		const slot = node.items.length;
 		node.items.push(item);
-		if (item.id != null) this.leafById.set(item.id, node);
+		if (item.id != null) {
+			this.leafById.set(item.id, node);
+			this.slotById.set(item.id, slot);
+		}
 		this.recomputeUp(node);
 	}
 
@@ -1146,15 +1242,19 @@ export class ObjectIndex {
 		let deltaCount = 0;
 		const added = [];
 		const moved = [];
+		const replaced = [];
 		for (let i = 0; i < newItems.length; i++) {
 			const item = newItems[i];
 			const oldItem = oldById.get(item.id);
 			if (!oldItem) {
 				added.push(item);
 				if (++deltaCount > 16) return false;
-			} else if (oldItem.x !== item.x || oldItem.y !== item.y || oldItem.width !== item.width || oldItem.height !== item.height) {
-				moved.push(item);
-				if (++deltaCount > 16) return false;
+			} else if (oldItem !== item) {
+				replaced.push(item);
+				if (oldItem.x !== item.x || oldItem.y !== item.y || oldItem.width !== item.width || oldItem.height !== item.height) {
+					moved.push(item);
+					if (++deltaCount > 16) return false;
+				}
 			}
 		}
 		const removed = [];
@@ -1169,17 +1269,33 @@ export class ObjectIndex {
 			const id = removed[i];
 			const leaf = this.leafById.get(id);
 			if (!leaf) return false;
-			const pos = leaf.items.findIndex(member => member.id === id);
-			if (pos >= 0) leaf.items.splice(pos, 1);
+			const slot = this.slotById.get(id);
+			const pos = slot !== undefined && leaf.items[slot]?.id === id ? slot : leaf.items.findIndex(member => member.id === id);
+			if (pos >= 0) {
+				const last = leaf.items.pop();
+				if (pos < leaf.items.length) {
+					leaf.items[pos] = last;
+					if (last?.id != null) this.slotById.set(last.id, pos);
+				}
+			}
 			this.leafById.delete(id);
+			this.slotById.delete(id);
 			dirtyLeaves.add(leaf);
 		}
-		for (let i = 0; i < newItems.length; i++) {
-			const item = newItems[i];
+		for (let i = 0; i < replaced.length; i++) {
+			const item = replaced[i];
 			const leaf = this.leafById.get(item.id);
 			if (!leaf) continue;
-			const pos = leaf.items.findIndex(member => member.id === item.id);
-			if (pos >= 0) leaf.items[pos] = item;
+			const slot = this.slotById.get(item.id);
+			if (slot !== undefined && leaf.items[slot]?.id === item.id) {
+				leaf.items[slot] = item;
+			} else {
+				const pos = leaf.items.findIndex(member => member.id === item.id);
+				if (pos >= 0) {
+					leaf.items[pos] = item;
+					this.slotById.set(item.id, pos);
+				}
+			}
 		}
 		for (let i = 0; i < moved.length; i++) {
 			const leaf = this.leafById.get(moved[i].id);
@@ -1849,8 +1965,17 @@ export class CanvasEditor {
 			const isSelected = selected.has(object.id);
 			const isHovered = prevHoveredId !== null && object.id === prevHoveredId;
 			const needNode = !virtual || isSelected && selected.size <= VIRTUAL_EDIT_THRESHOLD || isHovered || Boolean(object.note);
-			const item = { ...object, order, index, page: pageSize, node: null, surface, layer, virtual, framed, needContour };
-			item.artwork = artwork.get(object.id)?.node;
+			const artNode = artwork.get(object.id)?.node;
+			if (!needNode && oldItem && !oldItem.node && oldItem._source === object && oldItem.order === order && oldItem.surface === surface && oldItem.layer === layer && oldItem.page.width === pageSize.width && oldItem.page.height === pageSize.height) {
+				oldItem.artwork = artNode;
+				items.push(oldItem);
+				byId.set(oldItem.id, oldItem);
+				if (isSelected) selection.push(oldItem);
+				if (isHovered) this.hovered = oldItem;
+				continue;
+			}
+			const item = { ...object, _source: object, order, index, page: pageSize, node: null, surface, layer, virtual, framed, needContour };
+			item.artwork = artNode;
 			let sameContour = false;
 			if (needContour && (oldItem?.hitPaths || oldItem?.contour)) {
 				sameContour = getContourKey(oldItem) === getContourKey(item);
@@ -3127,9 +3252,13 @@ export class CanvasEditor {
 			drag.box = box;
 			this.placeTable(drag.item, drag.box);
 			if (table.width > 1e-6 && table.height > 1e-6) {
-				const matrix = new DOMMatrix(table.matrix), sx = drag.box.width / table.width, sy = drag.box.height / table.height;
-				const transform = matrix.translate(drag.box.x, drag.box.y).scale(sx, sy).multiply(matrix.inverse());
-				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
+				const base = drag.baseMatrix || (drag.baseMatrix = table.matrix);
+				const baseInv = drag.baseMatrixInverse !== undefined ? drag.baseMatrixInverse : (drag.baseMatrixInverse = invertAffine6(base));
+				if (baseInv) {
+					const sx = drag.box.width / table.width, sy = drag.box.height / table.height;
+					const m = composeFrameScaleTransform(base, baseInv, drag.box.x, drag.box.y, sx, sy);
+					drag.item.artwork?.setAttribute("transform", `matrix(${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]})`);
+				}
 			}
 			return;
 		}
@@ -3152,9 +3281,13 @@ export class CanvasEditor {
 			drag.box = reshapeFrame(frame, to.x - from.x, to.y - from.y, drag.corner, event.shiftKey);
 			this.placeOriented(drag.item, drag.box);
 			if (frame.box.width > 1e-6 && frame.box.height > 1e-6) {
-				const matrix = new DOMMatrix(frame.matrix), sx = drag.box.width / frame.box.width, sy = drag.box.height / frame.box.height;
-				const transform = matrix.translate(drag.box.x - frame.box.x * sx, drag.box.y - frame.box.y * sy).scale(sx, sy).multiply(matrix.inverse());
-				drag.item.artwork?.setAttribute("transform", `matrix(${[transform.a, transform.b, transform.c, transform.d, transform.e, transform.f].join(" ")})`);
+				const base = drag.baseMatrix || (drag.baseMatrix = frame.matrix);
+				const baseInv = drag.baseMatrixInverse !== undefined ? drag.baseMatrixInverse : (drag.baseMatrixInverse = invertAffine6(base));
+				if (baseInv) {
+					const sx = drag.box.width / frame.box.width, sy = drag.box.height / frame.box.height;
+					const m = composeFrameScaleTransform(base, baseInv, drag.box.x - frame.box.x * sx, drag.box.y - frame.box.y * sy, sx, sy);
+					drag.item.artwork?.setAttribute("transform", `matrix(${m[0]} ${m[1]} ${m[2]} ${m[3]} ${m[4]} ${m[5]})`);
+				}
 			}
 			return;
 		}

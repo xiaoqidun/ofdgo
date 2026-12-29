@@ -69,7 +69,7 @@ const (
 	engineCacheMaxBytes         = 192 << 20
 	closingForceMinInterval     = 1500 * time.Millisecond
 	staticAssetCacheControl     = "no-cache"
-	indexAssetCacheControl      = "no-cache"
+	indexAssetCacheControl      = "no-store"
 	nativePayloadURLKey         = "__nativePayloadUrl"
 	fontIndexCacheVersion       = 1
 	fastResourceMaxBytes        = 16 << 20
@@ -98,6 +98,7 @@ type host struct {
 	configMu            sync.Mutex
 	themeMu             sync.Mutex
 	config              applicationConfig
+	configGen           uint64
 	configPath          string
 	themeDark           bool
 	systemDark          bool
@@ -147,6 +148,7 @@ type host struct {
 	fontCtx             context.Context
 	fontCancel          context.CancelFunc
 	fonts               []map[string]any
+	fontsJSON           []byte
 	fontEntries         []nativeFontEntry
 	fontFiles           map[string]string
 	fontPrimaryNames    []string
@@ -460,6 +462,7 @@ type directRawPageData struct {
 	Objects         *[]any           `json:"objects,omitempty"`
 	Fonts           []directRawFont  `json:"fonts"`
 	Images          []directRawImage `json:"images"`
+	UsedFonts       []string         `json:"usedFonts"`
 }
 
 // directRawPageEnvelope 描述强类型callRaw页面响应的顶层帧元数据信封
@@ -1632,6 +1635,7 @@ func hostDirectCalls() []string {
 		"ofdgo.host.intelligence.fetch",
 		"ofdgo.host.intelligence.stream",
 		"ofdgo.host.intelligence.cancel",
+		"ofdgo.host.fonts",
 		"ofdgo.host.fonts.default",
 		"ofdgo.host.fonts.match",
 	}
@@ -1678,7 +1682,7 @@ func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) 
 		MinHeight:                240,
 		Center:                   true,
 		Maximized:                true,
-		MaxFastMemoryStreamBytes: 512 << 10,
+		MaxFastMemoryStreamBytes: 4 << 20,
 		MaxConcurrentCalls:       max(32, runtime.GOMAXPROCS(0)*2),
 		DirectCalls:              hostDirectCalls(),
 	}
@@ -2186,6 +2190,23 @@ func hasOtherConditionalHeaders(r *http.Request) bool {
 		r.Header.Get("If-Modified-Since") != "" ||
 		r.Header.Get("If-Unmodified-Since") != "" ||
 		r.Header.Get("If-Range") != ""
+}
+
+// hasFastOtherConditionalHeaders 通过FastResourceRequest定向查询除If-None-Match外的其他条件请求头
+// 入参: req 同步快路径资源请求
+// 返回: bool 是否含其他条件头
+func hasFastOtherConditionalHeaders(req *guigo.FastResourceRequest) bool {
+	return req.Header("If-Match") != "" ||
+		req.Header("If-Modified-Since") != "" ||
+		req.Header("If-Unmodified-Since") != "" ||
+		req.Header("If-Range") != ""
+}
+
+// hasFastConditionalHeaders 通过FastResourceRequest定向查询全部HTTP条件请求头
+// 入参: req 同步快路径资源请求
+// 返回: bool 是否含条件头
+func hasFastConditionalHeaders(req *guigo.FastResourceRequest) bool {
+	return req.Header("If-None-Match") != "" || hasFastOtherConditionalHeaders(req)
 }
 
 // nativeLocalFontName 生成与前端fontManager.localName一致的系统字体主名称
@@ -4072,18 +4093,80 @@ func (h *host) fastStreamResource(method, id string, wantPayload bool, rangeHead
 	}, true
 }
 
-// fastResource 在WebView原生线程同步直出纯内存静态资产，内部/__native/端点回退带完整请求头的资源路由校验Sec-Fetch导航上下文
-// 入参: method 请求方法, rawURL 完整请求地址或站内路径, rangeHeader Range请求头, ifNoneMatch If-None-Match请求头
+// fastResource 在WebView原生线程通过O(1)定向查询请求头同步直出纯内存静态资产与/__native/*内部子资源
+// 入参: req 原生同步快路径只读资源请求
 // 返回: *guigo.Resource 纯内存资源响应, bool 是否同步命中
-func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*guigo.Resource, bool) {
+func (h *host) fastResource(req *guigo.FastResourceRequest) (*guigo.Resource, bool) {
+	if req == nil {
+		return nil, false
+	}
+	method := req.Method
 	if method != http.MethodGet && method != http.MethodHead {
 		return nil, false
 	}
-	urlPath, ok := extractFastURLPath(rawURL)
+	urlPath, ok := extractFastURLPath(req.URL)
 	if !ok || strings.Contains(urlPath, "..") {
 		return nil, false
 	}
 	if strings.HasPrefix(urlPath, "/__native/") {
+		if isNavigationFetchHeaders(req.Header("Sec-Fetch-Mode"), req.Header("Sec-Fetch-Dest")) {
+			return nil, false
+		}
+		if strings.HasPrefix(urlPath, "/__native/resource/") {
+			rest := strings.TrimPrefix(urlPath, "/__native/resource/")
+			token, rawName, cutOK := strings.Cut(rest, "/")
+			if !cutOK || token == "" || rawName == "" || h.docResources == nil {
+				return nil, false
+			}
+			name, err := url.PathUnescape(rawName)
+			if err != nil || name == "" {
+				return nil, false
+			}
+			item, found := h.docResources.get(token, name)
+			if !found {
+				return nil, false
+			}
+			if method == http.MethodGet && len(item.data) > fastResourceMaxBytes {
+				return nil, false
+			}
+			res := buildMemoryResource(method, item.data, safeResourceMIME(item.mime, item.data), "private, max-age=31536000, immutable", "", req.Header("Range"))
+			return res, res != nil
+		}
+		if strings.HasPrefix(urlPath, "/__native/svg/") {
+			if hasFastConditionalHeaders(req) {
+				return nil, false
+			}
+			id := strings.TrimPrefix(urlPath, "/__native/svg/")
+			if id == "" || strings.Contains(id, "/") || h.svgStreams == nil {
+				return nil, false
+			}
+			return h.fastStreamResource(method, id, false, req.Header("Range"))
+		}
+		if strings.HasPrefix(urlPath, "/__native/payload/") {
+			if hasFastConditionalHeaders(req) {
+				return nil, false
+			}
+			id := strings.TrimPrefix(urlPath, "/__native/payload/")
+			if id == "" || strings.Contains(id, "/") || h.svgStreams == nil {
+				return nil, false
+			}
+			return h.fastStreamResource(method, id, true, req.Header("Range"))
+		}
+		if strings.HasPrefix(urlPath, "/__native/data/") {
+			if hasFastConditionalHeaders(req) || h.files == nil {
+				return nil, false
+			}
+			dataID := strings.TrimPrefix(urlPath, "/__native/data/")
+			data, memOK := h.files.resourceBytes(dataID)
+			if !memOK || (method == http.MethodGet && len(data) > fastResourceMaxBytes) {
+				return nil, false
+			}
+			res := buildMemoryResource(method, data, "application/octet-stream", "no-store", "", req.Header("Range"))
+			return res, res != nil
+		}
+		return nil, false
+	}
+	if hasFastOtherConditionalHeaders(req) {
 		return nil, false
 	}
 	if strings.IndexByte(urlPath, '%') >= 0 {
@@ -4124,7 +4207,7 @@ func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*g
 			etag = meta.etag
 		}
 	}
-	if etag != "" && matchETag(ifNoneMatch, etag) {
+	if etag != "" && matchETag(req.Header("If-None-Match"), etag) {
 		return &guigo.Resource{
 			StatusCode:   http.StatusNotModified,
 			ContentType:  contentType,
@@ -4136,7 +4219,7 @@ func (h *host) fastResource(method, rawURL, rangeHeader, ifNoneMatch string) (*g
 	if method == http.MethodGet && len(data) > fastResourceMaxBytes {
 		return nil, false
 	}
-	res := buildMemoryResource(method, data, contentType, cacheControl, etag, rangeHeader)
+	res := buildMemoryResource(method, data, contentType, cacheControl, etag, req.Header("Range"))
 	return res, res != nil
 }
 
@@ -5353,11 +5436,26 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if err := h.waitFonts(ctx); err != nil {
 			return nil, err
 		}
-		delivered, wasStreamed := h.maybeStreamPayload("", "", h.fonts)
-		if wasStreamed {
-			return guigo.Result{Value: delivered, Discard: func() { h.discard(delivered) }}, nil
+		rawJSON := h.fontsJSON
+		if len(rawJSON) == 0 {
+			encoded, err := marshalNoEscape(h.fonts)
+			if err != nil {
+				return nil, err
+			}
+			rawJSON = encoded
 		}
-		return delivered, nil
+		if flag("raw") {
+			return guigo.Result{RawBytes: rawJSON, ContentType: "application/json"}, nil
+		}
+		if len(rawJSON) <= inlinePayloadMaxBytes {
+			return guigo.Result{Value: json.RawMessage(rawJSON), RawBytes: rawJSON, ContentType: "application/json"}, nil
+		}
+		delivered, wasStreamed := h.maybeStreamPayload("", "", h.fonts)
+		var discard func()
+		if wasStreamed {
+			discard = func() { h.discard(delivered) }
+		}
+		return guigo.Result{Value: delivered, RawBytes: rawJSON, ContentType: "application/json", Discard: discard}, nil
 	case "fonts.default":
 		var families [][]string
 		if rawFamilies, ok := args["families"].([]any); ok {
@@ -5585,7 +5683,7 @@ func (h *host) callEngine(ctx context.Context, args map[string]any, rawMode bool
 	finishCall := h.files.beginHolderCall(id, callName, values)
 	defer finishCall(false)
 	var emitFn func(any)
-	if !rawMode {
+	if !rawMode || (callName != "ofdgoRenderPage" && callName != "ofdgoPageText" && callName != "ofdgoPageInteractions") {
 		emitFn = func(event any) {
 			if value, ok := event.(map[string]any); ok {
 				value["id"] = args["id"]
@@ -5692,6 +5790,10 @@ func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docT
 		rawRes, err := marshalCallRawJSON(envelope)
 		return rawRes, false, err
 	}
+	usedFonts := res.UsedFonts
+	if usedFonts == nil {
+		usedFonts = []string{}
+	}
 	if res.BitmapMode {
 		textRaw := json.RawMessage(res.TextJSON)
 		if len(textRaw) == 0 {
@@ -5731,6 +5833,7 @@ func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docT
 			Objects:         objectsPtr,
 			Fonts:           []directRawFont{},
 			Images:          []directRawImage{},
+			UsedFonts:       usedFonts,
 		}
 		envelope := directRawPageEnvelope{
 			OK:            true,
@@ -5882,6 +5985,7 @@ func (h *host) encodeRenderPageDirectRawMode(ctx context.Context, engineID, docT
 		Objects:         objectsPtr,
 		Fonts:           fonts,
 		Images:          images,
+		UsedFonts:       usedFonts,
 	}
 	envelope := directRawPageEnvelope{
 		OK:            true,
@@ -5966,6 +6070,14 @@ func (h *host) encodeCallRaw(ctx context.Context, engineID, docToken string, pri
 						out[key] = rawPayloadMessage(item, "[]")
 					default:
 						out[key] = item
+					}
+				case "usedFonts":
+					if list, ok := item.([]string); ok && list != nil {
+						out[key] = list
+					} else if list, ok := item.([]any); ok && list != nil {
+						out[key] = list
+					} else {
+						out[key] = []string{}
 					}
 				case "index", "number", "id", "width", "height", "previewOnly", "hasOpenAction", "textDeferred", "objectsDeferred", "links", "trustedSvg", "svgPrefixSafe", "bitmapMode", "bitmapMime", "bitmapWidth", "bitmapHeight", "bitmapLength":
 					out[key] = item
@@ -7203,6 +7315,11 @@ func (h *host) readFontsFromWithCache(ctx context.Context, files []string, cache
 		return nil
 	}
 	h.fonts = fonts
+	if encoded, err := marshalNoEscape(fonts); err == nil {
+		h.fontsJSON = encoded
+	} else {
+		h.fontsJSON = nil
+	}
 	h.fontEntries = fontEntries
 	h.fontFiles = fontFiles
 	h.fontPrimaryNames, h.fontAliasKeys, h.fontAliasMap = buildNativeFontAliases(fontEntries, nil)
@@ -7310,7 +7427,30 @@ func (h *host) matchNativeLocalFonts(ctx context.Context, engine *webui.NativeEn
 		seen[fontIdx] = len(matched)
 		matched = append(matched, item)
 	}
-	return map[string]any{"availableCount": availableCount, "fonts": matched}, nil
+	updatedSeen := make(map[string]struct{}, len(matched)*2)
+	updatedFonts := make([]string, 0, len(matched)*2)
+	addUpdatedFont := func(raw any) {
+		name, ok := raw.(string)
+		if !ok {
+			return
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if _, exists := updatedSeen[name]; exists {
+			return
+		}
+		updatedSeen[name] = struct{}{}
+		updatedFonts = append(updatedFonts, name)
+	}
+	for _, item := range matched {
+		addUpdatedFont(item["family"])
+		addUpdatedFont(item["menuFamily"])
+		addUpdatedFont(item["fullName"])
+	}
+	sort.Strings(updatedFonts)
+	return map[string]any{"availableCount": availableCount, "fonts": matched, "updatedFonts": updatedFonts}, nil
 }
 
 // readFontFile 读取单个系统字体文件字节

@@ -323,7 +323,7 @@ func (e *Editor) setAnnotationsVisible(index int, ids []string, visible bool) er
 			return nil, err
 		}
 		current := annotation.Visible == nil || *annotation.Visible
-		if current == visible && (visible && annotation.Visible == nil || annotation.Visible != nil && *annotation.Visible == visible) {
+		if current == visible {
 			return data[node.start:node.end], nil
 		}
 		root, err := parseEditorXML(standalone)

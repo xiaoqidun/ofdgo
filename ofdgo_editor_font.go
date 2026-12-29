@@ -169,17 +169,26 @@ func computeEditorFontSubset(ctx context.Context, backend FontResourceBackend, d
 	if cached != nil && cached.source == checksum && cached.chars == charsDigest && cached.mapped == preserve && cached.allowRemap == allowRemap && slices.Equal(cached.glyphs, ids) {
 		return cached, false, nil
 	}
+	if sfnt != nil && isDefaultFontResourceBackend(backend) && len(ids) >= int(sfnt.NumGlyphs()) && !sfntHasExtraSubsetTables(sfnt, preserve) {
+		return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: nil, mapped: preserve, allowRemap: allowRemap}, true, nil
+	}
 	if allowRemap && preserve && sfnt != nil && isDefaultFontResourceBackend(backend) && !hasUnicodeVariationSelectors(chars) && len(ids) < int(sfnt.NumGlyphs()) {
-		if compact, remap, err := basefont.SubsetSFNTCompactWithRemap(sfnt, ids); err == nil && len(compact) > 0 && len(compact) < len(data) {
-			allMapped := true
-			for gid := range usage.glyphs {
-				if _, found := remap[gid]; !found {
-					allMapped = false
-					break
+		if compact, remap, err := basefont.SubsetSFNTCompactWithRemap(sfnt, ids); err == nil && len(compact) > 0 {
+			if len(compact) >= len(data) {
+				if canSkipPreserveSubsetAfterCompact(sfnt, data, compact, chars) {
+					return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: nil, mapped: preserve, allowRemap: allowRemap}, true, nil
 				}
-			}
-			if allMapped {
-				return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: compact, remap: remap, mapped: preserve, allowRemap: true}, true, nil
+			} else {
+				allMapped := true
+				for gid := range usage.glyphs {
+					if _, found := remap[gid]; !found {
+						allMapped = false
+						break
+					}
+				}
+				if allMapped {
+					return &editorFontSubset{source: checksum, chars: charsDigest, glyphs: ids, data: compact, remap: remap, mapped: preserve, allowRemap: true}, true, nil
+				}
 			}
 		}
 	}
@@ -328,6 +337,56 @@ func subsetEditorFontData(ctx context.Context, backend FontResourceBackend, sfnt
 		return basefont.SubsetSFNTParsed(sfnt, data, ids, preserve)
 	}
 	return backend.SubsetFont(data, ids, preserve)
+}
+
+// sfntHasExtraSubsetTables 判断已解析SFNT字体是否包含可被子集化剔除或截短的多余表
+// 入参: sfnt 已解析SFNT字体, preserve 是否保留原字形编号
+// 返回: bool 是否含可裁剪的多余表
+func sfntHasExtraSubsetTables(sfnt *basefont.SFNT, preserve bool) bool {
+	if sfnt == nil || sfnt.IsLazy() {
+		return true
+	}
+	for tag, data := range sfnt.Tables {
+		if len(data) == 0 {
+			return true
+		}
+		if tag == "post" && len(data) > 32 {
+			return true
+		}
+		switch tag {
+		case "fvar", "DSIG", "EBDT", "EBLC", "EBSC", "JSTF", "hdmx", "LTSH", "VDMX", "MERG", "TSI0", "TSI1", "TSI2", "TSI3", "TSI4", "TSI5", "TSIB", "TSID", "TSIJ", "TSIP", "TSIS", "TSIV", "PfEd", "Debg":
+			return true
+		}
+		if !preserve {
+			switch tag {
+			case "GSUB", "GPOS", "GDEF", "kern", "MATH", "STAT", "meta", "PCLT", "FFTM":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canSkipPreserveSubsetAfterCompact 判断紧凑重映射子集不小于原字体时能否安全跳过保号裁剪路径
+// 仅在静态满度量TrueType且无别名cmap缩减空间与对齐差额时早退，避免丢失保号路径无损压缩收益
+// 入参: sfnt 已解析字体, data 原始字体字节, compact 紧凑重映射结果, chars 使用字符集合
+// 返回: bool 是否可安全早退
+func canSkipPreserveSubsetAfterCompact(sfnt *basefont.SFNT, data, compact []byte, chars []rune) bool {
+	if sfnt == nil || sfnt.IsLazy() || sfnt.IsCFF || !sfnt.IsTrueType || len(chars) > 0 {
+		return false
+	}
+	numGlyphs := sfnt.NumGlyphs()
+	hhea := sfnt.Tables["hhea"]
+	if len(hhea) < 36 || binary.BigEndian.Uint16(hhea[34:36]) < numGlyphs {
+		return false
+	}
+	if vhea := sfnt.Tables["vhea"]; len(vhea) > 0 && (len(vhea) < 36 || binary.BigEndian.Uint16(vhea[34:36]) < numGlyphs) {
+		return false
+	}
+	if glyf := sfnt.Tables["glyf"]; len(glyf) <= 0x1fffe && len(glyf)+int(numGlyphs)*2 > 0x1fffe {
+		return false
+	}
+	return len(compact)-len(data) >= int(numGlyphs)*2+4
 }
 
 // isDefaultFontResourceBackend 判断字体资源后端是否为内置SFNT实现
@@ -1448,7 +1507,7 @@ func (e *Editor) hasPageOrContentChanges() bool {
 	if e.source == nil {
 		return len(e.pages) != 0
 	}
-	if e.source.mayShrinkResources || len(e.removedPages) != 0 || len(e.pages) != len(e.source.pages) || len(e.source.appendOnlyFiles) != 0 {
+	if e.source.mayShrinkResources || len(e.removedPages) != 0 || len(e.pages) != e.source.pageLen() || len(e.source.appendOnlyFiles) != 0 {
 		return true
 	}
 	if e.source.reader != nil {
@@ -1460,7 +1519,7 @@ func (e *Editor) hasPageOrContentChanges() bool {
 		}
 	}
 	for _, page := range e.pages {
-		orig := e.source.pages[page.ID]
+		orig := e.source.page(page.ID)
 		if orig == nil {
 			return true
 		}
@@ -2056,22 +2115,19 @@ func (e *Editor) subsetNewFonts(progress editorProgress) (map[string][]byte, err
 	}
 	usedPrecollect := false
 	if !nested && e.source == nil && len(e.origins) == 0 && e.precollectedFontValid && e.precollectedFontRevision == e.revision {
-		allCovered := true
 		for fontID := range used {
-			if e.precollectedFontUsage[fontID] == nil {
-				allCovered = false
-				break
-			}
-		}
-		if allCovered {
-			for fontID := range used {
-				used[fontID] = e.precollectedFontUsage[fontID]
-				if e.precollectedFontMapped[fontID] {
-					mapped[fontID] = true
+			if pre := e.precollectedFontUsage[fontID]; pre != nil {
+				if pre.unsafe {
+					delete(used, fontID)
+					continue
 				}
+				used[fontID] = pre
 			}
-			usedPrecollect = true
+			if e.precollectedFontMapped[fontID] {
+				mapped[fontID] = true
+			}
 		}
+		usedPrecollect = true
 	}
 	if !usedPrecollect {
 		collector := editorMemoryFontCollector{editor: e, ctx: ctx, used: used, mapped: mapped}

@@ -458,7 +458,7 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 		}
 		if okJ {
 			rawRGB := int64(pixels) * 3
-			if pixels > 160000 && int64(len(jpgBytes))*5 <= rawRGB*2 {
+			if (preferJPEG && pixels > 65536 && !pdfImageMostlyFlat(img)) || (pixels > 160000 && int64(len(jpgBytes))*5 <= rawRGB*2) {
 				return jpgBytes, "jpeg", true
 			}
 			if pngBytes, okP := encodePNG(img, true); okP && len(pngBytes) < len(jpgBytes) {
@@ -473,7 +473,7 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 	if comp.Mode == CompressionUnchanged && preferJPEG && opaque && pixels >= 4096 {
 		if jpgBytes, okJ := encodeJPEG(img, 90); okJ {
 			rawRGB := int64(pixels) * 3
-			if pixels > 160000 && int64(len(jpgBytes))*5 <= rawRGB*2 {
+			if (pixels > 65536 && !pdfImageMostlyFlat(img)) || (pixels > 160000 && int64(len(jpgBytes))*5 <= rawRGB*2) {
 				return jpgBytes, "jpeg", true
 			}
 			if pngBytes, okP := encodePNG(img, true); okP && len(pngBytes) < len(jpgBytes) {

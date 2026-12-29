@@ -9,7 +9,44 @@ let editModulesPromise = null;
 let printModulePromise = null;
 let assistantModulePromise = null;
 let assistantPendingSettings = undefined;
+let nativeConfigHydrated = !nativeHost;
+let nativeConfigHydratePromise = null;
 let fontRestorePromise = null;
+let desktopFontRestoreScheduled = false;
+let desktopFontRestoreRunner = null;
+const BACKGROUND_TAB_SHRINK_DELAY_MS = 15000;
+
+function ensureFontRestored() {
+	if (desktopFontRestoreRunner) {
+		const runner = desktopFontRestoreRunner;
+		desktopFontRestoreRunner = null;
+		return runner();
+	}
+	return fontRestorePromise;
+}
+
+function clearBackgroundTabShrink(tab) {
+	if (!tab?.backgroundShrinkTimer) return;
+	window.clearTimeout(tab.backgroundShrinkTimer);
+	tab.backgroundShrinkTimer = 0;
+}
+
+function scheduleBackgroundTabShrink(tab) {
+	if (!tab || tab.closed || !tab.state?.doc) return;
+	clearBackgroundTabShrink(tab);
+	tab.backgroundShrinkTimer = window.setTimeout(() => {
+		tab.backgroundShrinkTimer = 0;
+		if (tab.closed || isForegroundDocument(tab) || !tab.state?.doc) return;
+		if (tab.busy || tab.opening || tab.editTask || tab.lightEditTask || tab.state.saving || tab.state.exporting) {
+			scheduleBackgroundTabShrink(tab);
+			return;
+		}
+		pageView.shrinkBackgroundTabCache(tab.state);
+		if (nativeHost && tab.state.ready && !tab.state.wasmExited && tab.worker) {
+			void callTabWASM(tab, "ofdgoShrinkSession", wasmCallOptions({ silent: true, background: true, priority: 9 })).catch(() => {});
+		}
+	}, BACKGROUND_TAB_SHRINK_DELAY_MS);
+}
 let fontListDirty = false;
 let canEditObject = () => false;
 let richTextModel = null;
@@ -561,9 +598,29 @@ function ensureAssistantFeature() {
 		assistantModulePromise = null;
 		throw err;
 	}).finally(() => {
-		if (section) section.inert = false;
+		if (section) section.inert = Boolean(nativeConfigHydratePromise);
 	});
 	return assistantModulePromise;
+}
+
+function ensureNativeConfigHydrated(force = false) {
+	if (!nativeHost) return Promise.resolve(true);
+	if (nativeConfigHydrated && !force) return Promise.resolve(true);
+	if (nativeConfigHydratePromise) return nativeConfigHydratePromise;
+	const task = nativeHost.call("config.query", {}).then(async stored => {
+		nativeConfigHydrated = true;
+		if (stored && typeof stored === "object") {
+			if (typeof stored.associationSupported === "boolean") el.associationCategory.hidden = !stored.associationSupported;
+			applyCompatibilitySettings(stored.compatibility, false);
+			if (assistantFeature) await assistantFeature.applySettings(stored.intelligence, false);
+			else assistantPendingSettings = stored.intelligence;
+		}
+		return true;
+	}).catch(() => false).finally(() => {
+		if (nativeConfigHydratePromise === task) nativeConfigHydratePromise = null;
+	});
+	nativeConfigHydratePromise = task;
+	return task;
 }
 
 function applyAssistantSettingsLazy(raw) {
@@ -3205,7 +3262,17 @@ function restoreAppearanceStatus(category) {
 
 function ensureAppearanceCategoryData(category) {
 	if (category === "assistant") {
-		void ensureAssistantFeature().catch(() => {});
+		const section = document.getElementById("assistantSection");
+		const needHydrate = Boolean(nativeHost && !nativeConfigHydrated);
+		if (needHydrate && section) section.inert = true;
+		void Promise.all([
+			ensureAssistantFeature().catch(() => null),
+			needHydrate ? ensureNativeConfigHydrated() : Promise.resolve(true),
+		]).then(([feature]) => {
+			if (feature) feature.syncControls();
+		}).finally(() => {
+			if (needHydrate && section) section.inert = Boolean(!assistantFeature && assistantModulePromise);
+		});
 		return;
 	}
 	if (!nativeHost) return;
@@ -3218,13 +3285,16 @@ function ensureAppearanceCategoryData(category) {
 }
 
 function selectAppearanceCategory(value) {
+	let target = value;
+	const targetButton = el.appearancePanel.querySelector(`[data-appearance-category="${CSS.escape(String(target || ""))}"]`);
+	if (!targetButton || targetButton.hidden) target = "theme";
 	const previous = activeAppearanceCategory();
-	if (previous !== value) restoreAppearanceStatus(previous);
-	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.dataset.selected = String(button.dataset.appearanceCategory === value);
-	for (const section of el.appearancePanel.querySelectorAll("[data-appearance-page]")) section.hidden = section.dataset.appearancePage !== value;
+	if (previous !== target) restoreAppearanceStatus(previous);
+	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.dataset.selected = String(button.dataset.appearanceCategory === target);
+	for (const section of el.appearancePanel.querySelectorAll("[data-appearance-page]")) section.hidden = section.dataset.appearancePage !== target;
 	el.appearancePanel.querySelector(".appearance-content").scrollTop = 0;
 	renderAppearanceStatus();
-	if (el.appearancePanel.open) ensureAppearanceCategoryData(value);
+	if (el.appearancePanel.open) ensureAppearanceCategoryData(target);
 }
 
 async function refreshFileAssociations(keepMessage = false) {
@@ -4588,6 +4658,7 @@ function detachDocumentView() {
 	tab.fontBinding = {...fontBinding};
 	tab.attachmentEdit = el.attachmentDialog.attachmentEdit;
 	tab.worker?.setForeground?.(false);
+	scheduleBackgroundTabShrink(tab);
 	window.clearTimeout(wasmRecoveryTimer);
 	wasmRecoveryTimer = 0;
 	const selection = canvasEditor.selected;
@@ -4750,6 +4821,7 @@ function resetTabSidePanels(tab = documentTab(), searchReset = null) {
 }
 
 function attachDocumentTab(tab) {
+	clearBackgroundTabShrink(tab);
 	copyApplicationPreferences(tab.state);
 	workspace.active = tab;
 	tab.touched = Date.now();
@@ -5051,6 +5123,7 @@ async function mountDocumentTab(tab) {
 async function releaseDocumentTab(tab) {
 	if (tab.closed || tab.releasing) return;
 	tab.releasing = true;
+	clearBackgroundTabShrink(tab);
 	if (workspace.pendingViewDetach?.tab === tab) workspace.pendingViewDetach.discard = true;
 	clearBusyVisualTimer(tab);
 	assistantFeature?.dropSession(tab.id);
@@ -5305,33 +5378,53 @@ async function closeFile(tab = documentTab(), keepTab = false) {
 	}
 }
 
-function normalizePageCapabilities(raw, pageCount = 0) {
+function normalizePageCapabilities(raw, pageCount = 0, source = null) {
 	if (raw && raw.sparseCaps === true) return raw;
-	if (!Array.isArray(raw)) {
-		return { sparseCaps: true, length: pageCount || 0, defaultMask: 0, overrides: new Map() };
-	}
-	const len = raw.length;
-	let defaultMask = len ? (raw[0] | 0) : 0;
-	if (len > 4) {
-		const counts = new Map();
-		const step = Math.max(1, Math.floor(len / 16));
-		let bestCount = 0;
-		for (let i = 0; i < len; i += step) {
-			const mask = raw[i] | 0;
-			const next = (counts.get(mask) || 0) + 1;
-			counts.set(mask, next);
-			if (next > bestCount) {
-				bestCount = next;
-				defaultMask = mask;
+	if (Array.isArray(raw)) {
+		const len = raw.length;
+		let defaultMask = len ? (raw[0] | 0) : 0;
+		if (len > 4) {
+			const counts = new Map();
+			const step = Math.max(1, Math.floor(len / 16));
+			let bestCount = 0;
+			for (let i = 0; i < len; i += step) {
+				const mask = raw[i] | 0;
+				const next = (counts.get(mask) || 0) + 1;
+				counts.set(mask, next);
+				if (next > bestCount) {
+					bestCount = next;
+					defaultMask = mask;
+				}
 			}
 		}
+		const overrides = new Map();
+		for (let i = 0; i < len; i++) {
+			const mask = raw[i] | 0;
+			if (mask !== defaultMask) overrides.set(i, mask);
+		}
+		return { sparseCaps: true, length: pageCount || len, defaultMask, overrides };
 	}
-	const overrides = new Map();
-	for (let i = 0; i < len; i++) {
-		const mask = raw[i] | 0;
-		if (mask !== defaultMask) overrides.set(i, mask);
+	if (source && typeof source === "object" && Number.isFinite(source.pageCapabilityCount) && source.pageCapabilityCount > 0) {
+		const length = source.pageCapabilityCount | 0;
+		const defaultMask = source.pageCapabilityDefault | 0;
+		const overrides = new Map();
+		const srcOv = source.pageCapabilityOverrides;
+		if (srcOv instanceof Map) {
+			for (const [k, v] of srcOv) {
+				const idx = Number(k);
+				const mask = v | 0;
+				if (Number.isInteger(idx) && idx >= 0 && idx < length && mask !== defaultMask) overrides.set(idx, mask);
+			}
+		} else if (srcOv && typeof srcOv === "object") {
+			for (const [k, v] of Object.entries(srcOv)) {
+				const idx = Number(k);
+				const mask = v | 0;
+				if (Number.isInteger(idx) && idx >= 0 && idx < length && mask !== defaultMask) overrides.set(idx, mask);
+			}
+		}
+		return { sparseCaps: true, length: pageCount || length, defaultMask, overrides };
 	}
-	return { sparseCaps: true, length: pageCount || len, defaultMask, overrides };
+	return { sparseCaps: true, length: pageCount || 0, defaultMask: 0, overrides: new Map() };
 }
 
 function getPageCapability(caps, index) {
@@ -5343,12 +5436,17 @@ function getPageCapability(caps, index) {
 	return caps[index] || 0;
 }
 
+function getPageCapabilityMask(info, index) {
+	if (!info || index < 0) return 0;
+	return getPageCapability(info.pageCapabilities, index) | 0;
+}
+
 function buildEditorInfo(doc) {
 	return {
 		revision: doc.revision,
 		canUndo: doc.canUndo,
 		canRedo: doc.canRedo,
-		pageCapabilities: normalizePageCapabilities(doc.pageCapabilities, doc.pageCount),
+		pageCapabilities: normalizePageCapabilities(doc.pageCapabilities, doc.pageCount, doc),
 		editWarnings: doc.editWarnings || [],
 	};
 }
@@ -5830,7 +5928,7 @@ function rememberEditorView(before, revision, after = null) {
 
 function pageCan(capability, index = state.pageIndex) {
 	const bit = { insert: 1, copy: 2, delete: 4, move: 8, resize: 16 }[capability];
-	return Boolean(getPageCapability(state.editorInfo?.pageCapabilities, index) & bit);
+	return Boolean(getPageCapabilityMask(state.editorInfo, index) & bit);
 }
 
 function cancelEditorEntryPendingReads(tab) {
@@ -9663,21 +9761,30 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				}
 				for (let idx = prevPageCount; idx < doc.pageCount; idx++) tab.aiBatch.dirtyPages.add(idx);
 			}
+			const bumpBatchPageEdit = pageIdx => {
+				if (!tab.aiBatch?.editCountByPage || !Number.isInteger(pageIdx) || pageIdx < 0) return;
+				tab.aiBatch.editCountByPage.set(pageIdx, (tab.aiBatch.editCountByPage.get(pageIdx) || 0) + 1);
+			};
 			if (flowEndPage >= 0) tab.aiBatch.targetPage = flowEndPage;
 			if (inPlacePage && targetPageIndex >= 0 && targetPageIndex < doc.pageCount) {
 				tab.aiBatch.dirtyPages.add(targetPageIndex);
+				bumpBatchPageEdit(targetPageIndex);
 				recordBatchDirtyObjects(targetPageIndex);
 			} else if (changedPages?.length) {
 				const allowObjectPatch = changedPages.length === 1;
 				for (const idx of changedPages) {
 					if (Number.isInteger(idx) && idx >= 0 && idx < doc.pageCount) {
 						tab.aiBatch.dirtyPages.add(idx);
+						bumpBatchPageEdit(idx);
 						if (allowObjectPatch) recordBatchDirtyObjects(idx);
 						else tab.aiBatch.dirtyObjectsByPage?.set(idx, null);
 					}
 				}
 			} else if (tailAppended && knownFlowTail) {
-				for (let idx = doc.flow.startPage; idx < prevPageCount; idx++) tab.aiBatch.dirtyPages.add(idx);
+				for (let idx = doc.flow.startPage; idx < prevPageCount; idx++) {
+					tab.aiBatch.dirtyPages.add(idx);
+					bumpBatchPageEdit(idx);
+				}
 			} else if (doc.changes?.all || allInPlace) {
 				tab.aiBatch.allDirty = true;
 			}
@@ -9699,6 +9806,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 			if (tab.aiBatch.detailsChanged) doc.detailsUnchanged = false;
 			tab.aiBatch.dirtyPages.clear();
 			tab.aiBatch.dirtyObjectsByPage?.clear();
+			tab.aiBatch.editCountByPage?.clear();
 			tab.aiBatch.allDirty = false;
 			tab.aiBatch.initialDoc = null;
 			tab.aiBatch.lastDoc = null;
@@ -9975,19 +10083,90 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 	state.documentSelection = null;
 	if (inPlace) pageView.cancelPageTasks(index);
 	else pageView.resetPageLoading();
+	const cachedForPatch = inPlace ? state.pageCache.get(index) : null;
+	const canApplyDirtyPatch = Boolean(inPlace && !options.disableDirtyPatch && cachedForPatch
+		&& typeof cachedForPatch.revision === "number" && cachedForPatch.revision === (doc.baseRevision ?? 0)
+		&& doc.dirtyPatch && typeof doc.dirtyPatch === "object"
+		&& Array.isArray(doc.dirtyPatch.objects) && doc.dirtyPatch.objects.length
+		&& !canvasEditor.crop?.committing && pageView.displayMode() === "svg"
+		&& pageView.pageShell(index)?.classList.contains("rendered"));
 	let details;
+	let preparedInfo = null;
+	let hasPreparedInfo = false;
+	let closedSavingText = false;
 	try {
+		if (canApplyDirtyPatch) {
+			cachedForPatch.members?.clear();
+			const needObjects = Boolean(state.editing && state.editorInfo);
+			const [objectsOk, prepared] = await Promise.all([
+				needObjects ? loadPageObjects(tab, cachedForPatch, index, { priority: 0 }) : Promise.resolve(true),
+				retained ? doc : callWASM("ofdgoDocumentInfo").catch(err => ({ detailsError: err.message })),
+			]);
+			if (openSeq !== state.openSeq) return;
+			preparedInfo = prepared;
+			hasPreparedInfo = true;
+			if (objectsOk) {
+				if (needObjects) {
+					await prehydratePageObjects(tab, cachedForPatch, index, canvasEditor.pendingSelection, { priority: 0 });
+					if (openSeq !== state.openSeq) return;
+					await loadEditorMembers(tab, cachedForPatch, index, canvasEditor.pendingSelection);
+					if (openSeq !== state.openSeq) return;
+				}
+				if (canvasEditor.input?.saving) {
+					closedSavingText = true;
+					cancelScheduledObjectControlsUpdate();
+					canvasEditor.closeText(true);
+				}
+				const pendingForPage = canvasEditor.pendingSelection?.index === index;
+				if (clearSelection) {
+					if (pendingForPage) {
+						canvasEditor.closeCrop();
+						canvasEditor.cancel();
+					} else {
+						const pending = canvasEditor.pendingSelection;
+						canvasEditor.clearSelection();
+						canvasEditor.pendingSelection = pending;
+					}
+				}
+				if (pageView.applyDirtyPatch(index, doc.dirtyPatch, openSeq, { revision: doc.revision })) {
+					details = prepared.detailsError ? null : prepared;
+					if (!deferDetails) Object.assign(doc, { detailsPending: false, detailsError: "" }, prepared);
+					if (state.editing && state.editorInfo) {
+						const shell = pageView.pageShell(index);
+						const surface = shell?._surface || shell?.querySelector(":scope > .page-surface");
+						if (surface) mountEditorObjects(index, cachedForPatch, surface);
+					}
+					if (clearSelection && pendingForPage && canvasEditor.pendingSelection) {
+						const pending = canvasEditor.pendingSelection;
+						canvasEditor.clearSelection();
+						canvasEditor.pendingSelection = pending;
+					}
+					if (closedSavingText) {
+						if (!pageView.pageShell(index) && canvasEditor.selected && (canvasEditor.selected.draft || canvasEditor.selected.paragraphIDs || canvasEditor.selected.selectionIDs)) {
+							canvasEditor.select(null);
+						}
+						updatePendingChanges();
+						syncSelection();
+						if (state.fontRenderPending) window.setTimeout(refreshPendingFonts, 0);
+					}
+					pageView.scheduleThumbnailRefresh(index, openSeq);
+					setStatus(pageStatus(state.pageIndex, doc.pageCount));
+					return;
+				}
+			}
+		}
 		const [page, prepared] = await Promise.all([
 			pageView.loadPageData(index, { openSeq, priority: 0, refresh: true }),
-			retained ? doc : callWASM("ofdgoDocumentInfo").catch(err => ({ detailsError: err.message })),
+			hasPreparedInfo ? preparedInfo : (retained ? doc : callWASM("ofdgoDocumentInfo").catch(err => ({ detailsError: err.message }))),
 		]);
 		if (openSeq !== state.openSeq) {
 			return;
 		}
 		details = prepared.detailsError ? null : prepared;
 		if (!deferDetails) Object.assign(doc, { detailsPending: false, detailsError: "" }, prepared);
-		const closingSavingText = Boolean(canvasEditor.input?.saving);
-		if (closingSavingText) {
+		const closingSavingText = closedSavingText || Boolean(canvasEditor.input?.saving);
+		if (!closedSavingText && closingSavingText) {
+			closedSavingText = true;
 			cancelScheduledObjectControlsUpdate();
 			canvasEditor.closeText(true);
 		}
@@ -10848,7 +11027,7 @@ function applyCompatibilitySettings(raw, persist = true) {
 }
 
 async function boot() {
-	pageView.scrollbarWidth();
+	pageView.scheduleScrollbarWidth();
 	window.ofdgoTheme.connect(nativeHost, error => reportAppearanceError(error, "theme"));
 	if (nativeHost) {
 		el.printerCategory.hidden = false;
@@ -10862,6 +11041,7 @@ async function boot() {
 	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
 		clearAppearanceIdleStatus();
+		selectAppearanceCategory(activeAppearanceCategory());
 		syncCompatibilityControls();
 		if (assistantFeature) assistantFeature.syncControls();
 		else if (activeAppearanceCategory() === "assistant") void ensureAssistantFeature().catch(() => {});
@@ -10907,7 +11087,7 @@ async function boot() {
 	el.appearancePanel.addEventListener("close", () => {
 		clearAppearanceIdleStatus();
 		applyCompatibilitySettings(readCompatibilityControls());
-		if (assistantFeature) void assistantFeature.commitControls();
+		if (assistantFeature && nativeConfigHydrated && !nativeConfigHydratePromise) void assistantFeature.commitControls();
 		if (nativeHost && virtualPrinterState && !virtualPrinterState.external && (el.printerListenAddr.value.trim() || "127.0.0.1:8631") !== (virtualPrinterState.listenAddress || "127.0.0.1:8631")) {
 			void applyVirtualPrinterSettings();
 		}
@@ -10943,26 +11123,53 @@ async function boot() {
 			nativeHost.bridge.on("ofdgo.closing", () => closeWorkspace().catch(err => showError(err, false)));
 			nativeHost.bridge.on("ofdgo.closing.aborted", restoreCloseProtection);
 			new ResizeObserver(() => scheduleTitleBarLayout(true)).observe(el.documentTitleBar);
-			const configTask = nativeHost.call("config.query", {}).then(stored => {
+			const applyInitConfig = stored => {
 				if (typeof stored?.associationSupported === "boolean") el.associationCategory.hidden = !stored.associationSupported;
 				applyCompatibilitySettings(stored?.compatibility, false);
 				applyAssistantSettingsLazy(stored?.intelligence);
-			}).catch(() => {});
+			};
+			let configTask;
+			if (window.__OFDGO_INIT_CONFIG__ && typeof window.__OFDGO_INIT_CONFIG__ === "object") {
+				const initSnapshot = window.__OFDGO_INIT_CONFIG__;
+				try { delete window.__OFDGO_INIT_CONFIG__; } catch { window.__OFDGO_INIT_CONFIG__ = null; }
+				for (const script of document.querySelectorAll("script:not([src])")) {
+					if (script.textContent?.includes("__OFDGO_INIT_CONFIG__")) script.remove();
+				}
+				nativeConfigHydrated = false;
+				applyInitConfig(initSnapshot);
+				configTask = Promise.resolve();
+			} else {
+				configTask = nativeHost.call("config.query", {}).then(stored => {
+					nativeConfigHydrated = true;
+					applyInitConfig(stored);
+				}).catch(() => {});
+			}
 			const windowInfoTask = requestTitleBarInfo();
 			const wasmTask = ensureTabEngine(bootTab);
-			const fontTask = fontManager.restore().then(() => {
-				updateFontSummary();
-				renderFontList();
-				return true;
-			}, () => {
-				if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq && !bootTab.state.doc && !bootTab.opening) {
-					setStatus("字体读取失败");
-				}
-				return false;
-			}).finally(() => {
-				if (fontRestorePromise === fontTask) fontRestorePromise = null;
-			});
-			fontRestorePromise = fontTask;
+			const startDesktopFontRestore = () => {
+				if (desktopFontRestoreScheduled) return fontRestorePromise;
+				desktopFontRestoreScheduled = true;
+				desktopFontRestoreRunner = null;
+				const fontTask = fontManager.restore().then(() => {
+					updateFontSummary();
+					renderFontList();
+					return true;
+				}, () => {
+					if (isForegroundDocument(bootTab) && openSeq === bootTab.state.openSeq && !bootTab.state.doc && !bootTab.opening) {
+						setStatus("字体读取失败");
+					}
+					return false;
+				}).finally(() => {
+					if (fontRestorePromise === fontTask) fontRestorePromise = null;
+				});
+				fontRestorePromise = fontTask;
+				return fontTask;
+			};
+			desktopFontRestoreRunner = startDesktopFontRestore;
+			const scheduleDesktopFonts = () => {
+				if (typeof requestIdleCallback === "function") requestIdleCallback(() => { void startDesktopFontRestore(); }, { timeout: 600 });
+				else requestAnimationFrame(() => window.setTimeout(() => { void startDesktopFontRestore(); }, 0));
+			};
 			const permTask = fontManager.refreshPermission().catch(() => {});
 			const initReady = Promise.all([wasmTask, configTask]);
 			const startTask = nativeHost.start(async (files, launch) => {
@@ -10979,6 +11186,7 @@ async function boot() {
 				setStatus(STATUS.ready);
 				setBusy(false, "", 0, "", bootTab);
 			}
+			scheduleDesktopFonts();
 			void loadExportFormats(bootTab).catch(() => {});
 			void permTask;
 			void windowInfoTask;
@@ -11006,9 +11214,19 @@ async function boot() {
 		}
 		void loadExportFormats(bootTab).catch(() => {});
 		void permTask;
-		const runOffline = () => { void prepareOffline(); };
-		if (typeof requestIdleCallback === "function") requestIdleCallback(runOffline, { timeout: 2000 });
-		else setTimeout(runOffline, 800);
+		const scheduleOffline = () => {
+			const runOffline = () => {
+				if (document.body.hasAttribute("data-busy")) {
+					window.setTimeout(runOffline, 1500);
+					return;
+				}
+				void prepareOffline();
+			};
+			if (typeof requestIdleCallback === "function") requestIdleCallback(runOffline, { timeout: 4000 });
+			else window.setTimeout(runOffline, 1500);
+		};
+		if (document.readyState === "complete") scheduleOffline();
+		else window.addEventListener("load", scheduleOffline, { once: true });
 		if ("launchQueue" in window) {
 			let opening = Promise.resolve();
 			window.launchQueue.setConsumer(({ files }) => {
@@ -11777,7 +11995,8 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		if (external) {
 			setProgress("正在转换文档", 25, "", tab);
 			await ensureTabEngine(tab);
-			if (fontRestorePromise) await fontRestorePromise;
+			const pendingFonts = ensureFontRestored();
+			if (pendingFonts) await pendingFonts;
 			if (!current()) return;
 			let converted;
 			try {
@@ -11792,7 +12011,8 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 			convertedDoc = converted;
 		}
 		await ensureTabEngine(tab);
-		if (fontRestorePromise) await fontRestorePromise;
+		const pendingFonts = ensureFontRestored();
+		if (pendingFonts) await pendingFonts;
 		if (!current()) return;
 		const doc = convertedDoc || await openWithCredentials(await fontManager.sessionFiles(false, false), tab.state.openSeq, bytes, false, false, tab);
 		if (!current()) return;
@@ -12056,7 +12276,30 @@ async function applySilentAutoFontChange(tab, openSeq) {
 		return false;
 	}
 	const sameGeometry = samePagesGeometry(state.doc, nextDoc);
-	const affectedFonts = (nextDoc.fonts || []).some(f => previousFonts.get(f.id) !== `${f.status || ""}:${f.matched || ""}`);
+	const changedFontKeys = new Set();
+	const addFontKey = raw => {
+		const text = String(raw || "").trim();
+		if (!text) return;
+		changedFontKeys.add(text);
+		const lower = text.toLowerCase();
+		if (lower !== text) changedFontKeys.add(lower);
+	};
+	if (Array.isArray(nextDoc?.updatedFonts)) {
+		for (const item of nextDoc.updatedFonts) {
+			if (typeof item === "string") addFontKey(item);
+		}
+	}
+	let affectedFonts = changedFontKeys.size > 0;
+	for (const f of nextDoc.fonts || []) {
+		if (previousFonts.get(f.id) !== `${f.status || ""}:${f.matched || ""}`) {
+			affectedFonts = true;
+			addFontKey(f.id);
+			addFontKey(f.name);
+			addFontKey(f.family);
+			addFontKey(f.alias);
+			addFontKey(f.matched);
+		}
+	}
 	state.doc = nextDoc;
 	const needsPageSource = !nativeHost && !state.editorInfo && !state.doc.encryption?.encrypted && Boolean(state.ofdBytes);
 	tab.worker.configurePages?.(needsPageSource ? {
@@ -12076,8 +12319,10 @@ async function applySilentAutoFontChange(tab, openSeq) {
 		const bounds = pageView.pageShell(idx)?.getBoundingClientRect();
 		if (bounds && bounds.bottom > viewport.top && bounds.top < viewport.bottom) visibleIndices.add(idx);
 	}
-	pageView.invalidatePagesForFontChange(visibleIndices);
-	await Promise.all([...visibleIndices].map(async idx => {
+	const fontFilter = changedFontKeys.size ? changedFontKeys : null;
+	pageView.invalidatePagesForFontChange(visibleIndices, fontFilter);
+	const refreshVisible = [...visibleIndices].filter(idx => !fontFilter || pageView.isPageAffectedByFonts(idx, fontFilter));
+	await Promise.all(refreshVisible.map(async idx => {
 		try {
 			const page = await pageView.loadPageData(idx, { openSeq, priority: 3, refresh: true, view: true });
 			if (openSeq !== state.openSeq || !isForegroundDocument(tab) || state.editing || !page) return;
@@ -12089,7 +12334,7 @@ async function applySilentAutoFontChange(tab, openSeq) {
 		pageView.releasePageResources(state);
 		if (pageView.thumbnailsVisible()) {
 			for (const idx of state.visibleThumbnails) {
-				if (!visibleIndices.has(idx)) pageView.renderThumbnail(idx, openSeq);
+				if (!visibleIndices.has(idx) && (!fontFilter || pageView.isPageAffectedByFonts(idx, fontFilter))) pageView.renderThumbnail(idx, openSeq);
 			}
 		}
 	}
@@ -12345,13 +12590,38 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 	const visibleSet = new Set(visibleIndices);
 	setBusy(true);
 	let deferredRelease = false;
+	let changedFontKeys = null;
 	try {
 		const fonts = fontsChanged ? await fontManager.sessionFiles(true) : null;
 		if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 		if (fontsChanged) {
+			const previousFonts = new Map((state.doc?.fonts || []).map(f => [f.id, `${f.status || ""}:${f.matched || ""}`]));
 			const doc = normalizeDocument(await callTabWASM(tab, "ofdgoConfigure", fonts, state.renderAnnotations));
 			if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 			const sameGeometry = samePagesGeometry(state.doc, doc);
+			if (Array.isArray(doc?.updatedFonts) && doc.updatedFonts.length) {
+				changedFontKeys = new Set();
+				for (const item of doc.updatedFonts) {
+					if (typeof item !== "string") continue;
+					const t = item.trim();
+					if (!t) continue;
+					changedFontKeys.add(t);
+					changedFontKeys.add(t.toLowerCase());
+				}
+			} else if (previousFonts.size && Array.isArray(doc?.fonts)) {
+				const diff = new Set();
+				for (const f of doc.fonts) {
+					if (previousFonts.get(f.id) !== `${f.status || ""}:${f.matched || ""}`) {
+						for (const v of [f.id, f.name, f.family, f.alias, f.matched]) {
+							const t = String(v || "").trim();
+							if (!t) continue;
+							diff.add(t);
+							diff.add(t.toLowerCase());
+						}
+					}
+				}
+				if (diff.size) changedFontKeys = diff;
+			}
 			state.doc = doc;
 			if (!sameGeometry) {
 				await openDocument({
@@ -12377,10 +12647,13 @@ async function refreshFontPreview(fontsChanged, tab = documentTab()) {
 		} : null);
 		pageView.resetPageLoading();
 		for (const idx of visibleSet) pageView.cancelPageTasks(idx);
-		pageView.invalidatePagesForFontChange(visibleSet);
+		pageView.invalidatePagesForFontChange(visibleSet, changedFontKeys);
 		deferredRelease = true;
 		let firstError = null;
-		const loaded = await Promise.all(visibleIndices.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true }).then(
+		const refreshVisible = changedFontKeys?.size
+			? visibleIndices.filter(index => pageView.isPageAffectedByFonts(index, changedFontKeys))
+			: visibleIndices;
+		const loaded = await Promise.all(refreshVisible.map(index => pageView.loadPageData(index, { openSeq, priority: 0, refresh: true }).then(
 			page => ({ index, page, err: null }),
 			err => ({ index, page: null, err })
 		)));
@@ -12980,7 +13253,10 @@ async function openDocument(options = {}) {
 		if (openSeq !== state.openSeq) {
 			return;
 		}
-		if (!fastRestore && fontRestorePromise) await fontRestorePromise;
+		if (!fastRestore) {
+			const pendingFonts = ensureFontRestored();
+			if (pendingFonts) await pendingFonts;
+		}
 		if (openSeq !== state.openSeq) return;
 		const fonts = !options.doc && (!options.reuseSession || options.fontsChanged)
 			? await fontManager.sessionFiles(!resetLocalFonts) : null;
@@ -20708,8 +20984,11 @@ function createSparsePages(count, baseWidth, baseHeight, pageIds, pageIdRange, o
 function normalizeDocument(doc) {
 	if (!doc || typeof doc !== "object") return doc;
 	const count = doc.pageCount || 0;
-	if (Array.isArray(doc.pageCapabilities)) {
-		doc.pageCapabilities = normalizePageCapabilities(doc.pageCapabilities, count);
+	if (Array.isArray(doc.pageCapabilities) || (Number.isFinite(doc.pageCapabilityCount) && doc.pageCapabilityCount > 0)) {
+		doc.pageCapabilities = normalizePageCapabilities(doc.pageCapabilities, count, doc);
+		delete doc.pageCapabilityCount;
+		delete doc.pageCapabilityDefault;
+		delete doc.pageCapabilityOverrides;
 	}
 	const overrides = new Map();
 	const idToIndex = new Map();
@@ -23420,22 +23699,41 @@ async function mergeEditorSummary(tab, value, document, editor) {
 	if (value && typeof value === "object") {
 		if (!value.incremental) {
 			if (value.defaultPageSize && value.pageCount) normalizeDocument(value);
-			else if (Array.isArray(value.pageCapabilities)) value.pageCapabilities = normalizePageCapabilities(value.pageCapabilities, value.pageCount);
+			else if (Array.isArray(value.pageCapabilities) || (Number.isFinite(value.pageCapabilityCount) && value.pageCapabilityCount > 0)) {
+				value.pageCapabilities = normalizePageCapabilities(value.pageCapabilities, value.pageCount, value);
+				delete value.pageCapabilityCount;
+				delete value.pageCapabilityDefault;
+				delete value.pageCapabilityOverrides;
+			}
 		}
 		if (value.doc && typeof value.doc === "object") {
 			if (value.doc.defaultPageSize && value.doc.pageCount) normalizeDocument(value.doc);
-			else if (Array.isArray(value.doc.pageCapabilities)) value.doc.pageCapabilities = normalizePageCapabilities(value.doc.pageCapabilities, value.doc.pageCount);
+			else if (Array.isArray(value.doc.pageCapabilities) || (Number.isFinite(value.doc.pageCapabilityCount) && value.doc.pageCapabilityCount > 0)) {
+				value.doc.pageCapabilities = normalizePageCapabilities(value.doc.pageCapabilities, value.doc.pageCount, value.doc);
+				delete value.doc.pageCapabilityCount;
+				delete value.doc.pageCapabilityDefault;
+				delete value.doc.pageCapabilityOverrides;
+			}
 		}
 	}
 	if (!value?.incremental) return value;
-	if ((value.baseRevision || 0) !== editor?.revision) return {...value, ...await callTabWASM(tab, "ofdgoEditorInfo"), incremental:false, detailsUnchanged:false, resynchronized:true, changes:{all:true}};
-	const baseCaps = normalizePageCapabilities(editor.pageCapabilities, document?.pageCount || 0);
+	if ((value.baseRevision || 0) !== editor?.revision) {
+		const resynced = {...value, ...await callTabWASM(tab, "ofdgoEditorInfo"), incremental:false, detailsUnchanged:false, resynchronized:true, changes:{all:true}};
+		delete resynced.pageCapabilityCount;
+		delete resynced.pageCapabilityDefault;
+		delete resynced.pageCapabilityOverrides;
+		return resynced;
+	}
+	const baseCaps = normalizePageCapabilities(editor.pageCapabilities, document?.pageCount || 0, editor);
 	const capOverrides = new Map(baseCaps.overrides);
 	const setCap = (idx, mask) => {
 		const normalized = mask | 0;
 		if (normalized === baseCaps.defaultMask) capOverrides.delete(idx);
 		else capOverrides.set(idx, normalized);
 	};
+	const hasIncCaps = Array.isArray(value.pageCapabilities) || (Number.isFinite(value.pageCapabilityCount) && value.pageCapabilityCount > 0);
+	const incCaps = hasIncCaps ? normalizePageCapabilities(value.pageCapabilities, value.pages.length, value) : null;
+	const readIncrementalCap = (position, idx) => incCaps ? getPageCapability(incCaps, position) : getPageCapability(baseCaps, idx);
 	const capabilities = { sparseCaps: true, length: baseCaps.length, defaultMask: baseCaps.defaultMask, overrides: capOverrides };
 	const oldSparse = sparsePagesMeta.get(document?.pages);
 	let pages;
@@ -23451,7 +23749,7 @@ async function mergeEditorSummary(tab, value, document, editor) {
 			if (idToIndex.get(oldKey) === idx) idToIndex.delete(oldKey);
 			overrides.set(idx, page);
 			if (page.id !== undefined) idToIndex.set(referenceIDKey(page.id), idx);
-			setCap(idx, value.pageCapabilities[position]);
+			setCap(idx, readIncrementalCap(position, idx));
 		}
 		pages = createSparsePages(oldSparse.count, oldSparse.baseWidth, oldSparse.baseHeight, oldSparse.pageIds, oldSparse.pageIdRange, overrides, idToIndex);
 		result = {
@@ -23468,10 +23766,13 @@ async function mergeEditorSummary(tab, value, document, editor) {
 		pages = document.pages.slice();
 		for (const [position, page] of value.pages.entries()) {
 			pages[page.index] = page;
-			setCap(page.index, value.pageCapabilities[position]);
+			setCap(page.index, readIncrementalCap(position, page.index));
 		}
 		result = {...value, pages, pageCapabilities:capabilities};
 	}
+	delete result.pageCapabilityCount;
+	delete result.pageCapabilityDefault;
+	delete result.pageCapabilityOverrides;
 	if (value.detailsUnchanged && !document.detailsPending && !document.detailsError) {
 		for (const key of ["structures", "structureError", "fontCount", "signatureCount", "ofdSignatureProtected", "signatureError", "attachmentError", "attachments", "fonts", "signatures", "importedSignatures", "detailsPending", "detailsError"]) result[key] = document[key];
 	}
@@ -24543,7 +24844,7 @@ el.signatureDownloadButton.addEventListener("click", async () => {
 
 function beginAIBatch(tab) {
 	if (!tab || tab.closed) return;
-	tab.aiBatch = { active: true, dirtyPages: new Set(), dirtyObjectsByPage: new Map(), allDirty: false, initialDoc: null, lastDoc: null, clearSelection: false, detailsChanged: false, appended: false, prevCount: 0, targetPage: -1, outlinesDirty: false, infoDirty: false };
+	tab.aiBatch = { active: true, dirtyPages: new Set(), dirtyObjectsByPage: new Map(), editCountByPage: new Map(), allDirty: false, initialDoc: null, lastDoc: null, clearSelection: false, detailsChanged: false, appended: false, prevCount: 0, targetPage: -1, outlinesDirty: false, infoDirty: false };
 }
 
 async function flushAIBatch(tab, end = false) {
@@ -24557,6 +24858,7 @@ async function flushAIBatch(tab, end = false) {
 			if (objSet?.size) dirtyByPage.set(pIdx, [...objSet]);
 		}
 	}
+	const editCounts = new Map(batch.editCountByPage);
 	const allDirty = batch.allDirty;
 	const initialDoc = batch.initialDoc;
 	const doc = batch.lastDoc;
@@ -24570,6 +24872,7 @@ async function flushAIBatch(tab, end = false) {
 	if (end) batch.active = false;
 	batch.dirtyPages.clear();
 	batch.dirtyObjectsByPage?.clear();
+	batch.editCountByPage?.clear();
 	batch.allDirty = false;
 	batch.initialDoc = null;
 	batch.lastDoc = null;
@@ -24660,7 +24963,8 @@ async function flushAIBatch(tab, end = false) {
 			} else if (allDirty && tab.state.pageWindow?.nodes?.size > 0) {
 				await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc });
 			} else if (!allDirty && pages.length === 1 && pageView.pageShell(pages[0])) {
-				await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc, dirtyObjectIds: dirtyByPage.get(pages[0]) || null });
+				const disableDirtyPatch = (editCounts.get(pages[0]) || 0) > 1;
+				await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc, dirtyObjectIds: dirtyByPage.get(pages[0]) || null, disableDirtyPatch });
 			} else if (!allDirty) {
 				await refreshChangedPages(doc, pages, pageIdx, currentOpenSeq, clearSel, null, true, initialDoc, dirtyByPage.size ? dirtyByPage : null);
 			} else {
@@ -24770,6 +25074,8 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 		},
 		setStatus: (t, b) => setAppearanceStatus(t, b, "assistant"),
 		reportError: e => reportAppearanceError(e, "assistant"),
+		isIntelligenceHydrated: () => nativeConfigHydrated,
+		ensureIntelligenceConfig: force => ensureNativeConfigHydrated(force),
 	});
 }
 

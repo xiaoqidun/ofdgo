@@ -2331,6 +2331,197 @@ func (e *Editor) mergePrecollectedFontUsage(pageUsage map[string]*editorPageFont
 	}
 }
 
+// collectPrecollectedObjects 增量收集拥有所有权的页面图元树中的字体字符与显式字形到预收集表，遇外部资源或复合引用返回false以回退全包扫描
+// 入参: ctx 取消上下文, objects 待收集图元列表
+// 返回: bool 是否完整覆盖无外部嵌套引用, error 取消错误
+func (e *Editor) collectPrecollectedObjects(ctx context.Context, objects []GraphicObject) (bool, error) {
+	if len(objects) == 0 {
+		return true, nil
+	}
+	collectText := func(obj *TextObject) (bool, error) {
+		if obj == nil {
+			return true, nil
+		}
+		if obj.DrawParam != "" {
+			return false, nil
+		}
+		fontID := editorResourceID(obj.Font)
+		if fontID == "" {
+			fontID = obj.Font
+		}
+		if fontID != "" {
+			if e.precollectedFontUsage == nil {
+				e.precollectedFontUsage = make(map[string]*editorFontUsage, 8)
+			}
+			usage := e.precollectedFontUsage[fontID]
+			if usage == nil {
+				usage = newEditorFontUsage()
+				e.precollectedFontUsage[fontID] = usage
+			}
+			for i := range obj.TextCode {
+				code := &obj.TextCode[i]
+				if code.Index != "" {
+					if e.precollectedFontMapped == nil {
+						e.precollectedFontMapped = make(map[string]bool)
+					}
+					e.precollectedFontMapped[fontID] = true
+					usage.hasIndex = true
+					if err := usage.index(ctx, code.Index); err != nil {
+						return false, err
+					}
+				}
+				if err := usage.text(ctx, "TextCode", code.Value); err != nil {
+					return false, err
+				}
+			}
+			for i := range obj.CGTransform {
+				if e.precollectedFontMapped == nil {
+					e.precollectedFontMapped = make(map[string]bool)
+				}
+				e.precollectedFontMapped[fontID] = true
+				if err := usage.text(ctx, "Glyphs", obj.CGTransform[i].Glyphs); err != nil {
+					return false, err
+				}
+			}
+		}
+		return true, nil
+	}
+	var collectObject func(GraphicObject) (bool, error)
+	var collectClips func(*Clips) (bool, error)
+	var collectColor func(*FillColor) (bool, error)
+	collectClips = func(clips *Clips) (bool, error) {
+		if clips == nil {
+			return true, nil
+		}
+		for i := range clips.Clip {
+			for j := range clips.Clip[i].Area {
+				area := &clips.Clip[i].Area[j]
+				if area.DrawParam != "" {
+					return false, nil
+				}
+				for k := range area.Path {
+					p := &area.Path[k]
+					if p.DrawParam != "" {
+						return false, nil
+					}
+					ok, err := collectClips(p.Clips)
+					if err != nil || !ok {
+						return ok, err
+					}
+					ok, err = collectColor(p.FillColor)
+					if err != nil || !ok {
+						return ok, err
+					}
+					ok, err = collectColor((*FillColor)(p.StrokeColor))
+					if err != nil || !ok {
+						return ok, err
+					}
+				}
+				for k := range area.Text {
+					t := &area.Text[k]
+					ok, err := collectText(t)
+					if err != nil || !ok {
+						return ok, err
+					}
+					ok, err = collectClips(t.Clips)
+					if err != nil || !ok {
+						return ok, err
+					}
+					ok, err = collectColor(t.FillColor)
+					if err != nil || !ok {
+						return ok, err
+					}
+					ok, err = collectColor((*FillColor)(t.StrokeColor))
+					if err != nil || !ok {
+						return ok, err
+					}
+				}
+			}
+		}
+		return true, nil
+	}
+	collectColor = func(fill *FillColor) (bool, error) {
+		if fill == nil || fill.Pattern == nil {
+			return true, nil
+		}
+		for obj := range fill.Pattern.CellContent.objects() {
+			ok, err := collectObject(obj)
+			if err != nil || !ok {
+				return ok, err
+			}
+		}
+		return true, nil
+	}
+	collectObject = func(object GraphicObject) (bool, error) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		switch object.Type {
+		case "TextObject", "Text":
+			if object.TextObject == nil {
+				return true, nil
+			}
+			ok, err := collectText(object.TextObject)
+			if err != nil || !ok {
+				return ok, err
+			}
+			ok, err = collectClips(object.TextObject.Clips)
+			if err != nil || !ok {
+				return ok, err
+			}
+			ok, err = collectColor(object.TextObject.FillColor)
+			if err != nil || !ok {
+				return ok, err
+			}
+			return collectColor((*FillColor)(object.TextObject.StrokeColor))
+		case "PathObject", "Path":
+			if object.PathObject == nil {
+				return true, nil
+			}
+			if object.PathObject.DrawParam != "" {
+				return false, nil
+			}
+			ok, err := collectClips(object.PathObject.Clips)
+			if err != nil || !ok {
+				return ok, err
+			}
+			ok, err = collectColor(object.PathObject.FillColor)
+			if err != nil || !ok {
+				return ok, err
+			}
+			return collectColor((*FillColor)(object.PathObject.StrokeColor))
+		case "ImageObject":
+			if object.ImageObject == nil {
+				return true, nil
+			}
+			if object.ImageObject.DrawParam != "" {
+				return false, nil
+			}
+			ok, err := collectClips(object.ImageObject.Clips)
+			if err != nil || !ok {
+				return ok, err
+			}
+			if object.ImageObject.Border != nil {
+				return collectColor((*FillColor)(object.ImageObject.Border.BorderColor))
+			}
+			return true, nil
+		case "CompositeObject", "CompositeGraphicUnit":
+			return false, nil
+		default:
+			return false, nil
+		}
+	}
+	for i := range objects {
+		ok, err := collectObject(objects[i])
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	return true, nil
+}
+
 // prepareText 校验并补全标准文字定位，避免依赖阅读器的缺省字距补偿
 // 入参: obj 文字对象
 // 返回: error 错误信息
@@ -3007,7 +3198,7 @@ func (v *editorValidation) appendValidatedObjects(ctx context.Context, page int,
 		layers := copyEditorPage(e.pages[page]).Content.Layer
 		target := 0
 		if e.originalPage(page) {
-			target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
+			target = len(e.source.page(e.pages[page].ID).original.Content.Layer)
 		}
 		if target < len(layers) {
 			target = len(layers) - 1

@@ -2030,7 +2030,7 @@ func (p *pdfImporter) validateProjectedStructureObjects(ctx context.Context, roo
 				return false
 			}
 			content := &e.pages[pageIdx]
-			if e.source != nil && e.source.pages[content.ID] != nil && e.source.pages[content.ID].original == nil {
+			if e.source != nil && e.source.page(content.ID) != nil && e.source.page(content.ID).original == nil {
 				return false
 			}
 			positions := pagePositions[pageIdx]

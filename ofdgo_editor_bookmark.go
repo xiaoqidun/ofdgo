@@ -561,7 +561,7 @@ func (e *Editor) editBookmark(name string, next *Bookmark, add bool) error {
 					if isUnloadedSourcePage(e.pages[i]) {
 						continue
 					}
-					if srcPage := base.pages[e.pages[i].ID]; srcPage != nil {
+					if srcPage := base.page(e.pages[i].ID); srcPage != nil {
 						pagePath := base.reader.resolvePackagePath(base.reader.ResPath(srcPage.ref.BaseLoc))
 						if _, touched := parts[pagePath]; touched {
 							needsSnapshot = true

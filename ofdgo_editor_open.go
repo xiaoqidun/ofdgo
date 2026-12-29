@@ -95,7 +95,8 @@ type editorSource struct {
 	fallbackDocID       string
 	directory           string
 	fromNew             bool
-	pages               map[string]*editorSourcePage
+	basePages           map[string]*editorSourcePage
+	pageOverrides       map[string]*editorSourcePage
 	loadedPages         map[string]int
 	origins             map[string]*editorObjectOrigin
 	objectPage          map[string]string
@@ -994,7 +995,7 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 	if r.currentPageReady() != nil {
 		return nil, ErrIncompleteDocument
 	}
-	_, err := r.docContext(ctx)
+	_, err := r.docStructureContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1009,6 +1010,11 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 		reader.memPages = nil
 	}
 	doc := reader.doc
+	if doc.Annotations != "" {
+		if err := reader.ensureAnnotationIndexContext(ctx); err != nil {
+			return nil, err
+		}
+	}
 	maximum := doc.CommonData.MaxUnitID
 	info, err := reader.DocInfo()
 	if err != nil {
@@ -1025,7 +1031,8 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 	e.sourceFile = r.sourceFile
 	e.pdfDestinations = r.pdfDestinations.clone()
 	directory := cleanPackagePath(reader.rootDir)
-	e.source = &editorSource{reader: reader, document: doc, info: cloneEditorData(*info), fallbackDocID: e.Info.DocID, directory: directory, pages: make(map[string]*editorSourcePage, len(doc.Pages.Page)), loadedPages: make(map[string]int), origins: make(map[string]*editorObjectOrigin), objectPage: make(map[string]string), initialFiles: maps.Clone(reader.files)}
+	basePages := make(map[string]*editorSourcePage, len(doc.Pages.Page))
+	e.source = &editorSource{reader: reader, document: doc, info: cloneEditorData(*info), fallbackDocID: e.Info.DocID, directory: directory, basePages: basePages, pageOverrides: make(map[string]*editorSourcePage), loadedPages: make(map[string]int), origins: make(map[string]*editorObjectOrigin), objectPage: make(map[string]string), initialFiles: maps.Clone(reader.files)}
 	e.Info, e.maxID = cloneEditorData(*info), maximum
 	e.ownedReader, e.ownedOwner = reader, e
 	e.pages = make([]PageContent, len(doc.Pages.Page))
@@ -1034,11 +1041,11 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if page.ID == "" || e.source.pages[page.ID] != nil {
+		if page.ID == "" || basePages[page.ID] != nil {
 			return nil, fmt.Errorf("missing or duplicate page ID %q", page.ID)
 		}
 		sourcePages[i].ref = page
-		e.source.pages[page.ID] = &sourcePages[i]
+		basePages[page.ID] = &sourcePages[i]
 		e.pages[i] = PageContent{ID: page.ID}
 	}
 	if err := ctx.Err(); err != nil {
@@ -1053,6 +1060,102 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 		e.encryption.lease.release()
 	}
 	return e, nil
+}
+
+// page 读取指定页面标识对应的原始页面记录，优先查询稀疏写时复制覆盖表再回退只读底表
+// 入参: id 页面标识
+// 返回: *editorSourcePage 原始页面记录，不存在或已删除时为nil
+func (s *editorSource) page(id string) *editorSourcePage {
+	if s == nil {
+		return nil
+	}
+	if s.pageOverrides != nil {
+		if p, ok := s.pageOverrides[id]; ok {
+			return p
+		}
+	}
+	return s.basePages[id]
+}
+
+// setPage 写入或删除原始页面记录，仅变更稀疏覆盖表而不原地修改共享只读底表
+// 入参: id 页面标识, page 原始页面记录，nil表示删除标记
+func (s *editorSource) setPage(id string, page *editorSourcePage) {
+	if s == nil {
+		return
+	}
+	if page == nil {
+		if _, inBase := s.basePages[id]; inBase {
+			if s.pageOverrides == nil {
+				s.pageOverrides = make(map[string]*editorSourcePage, 4)
+			}
+			s.pageOverrides[id] = nil
+		} else if s.pageOverrides != nil {
+			delete(s.pageOverrides, id)
+		}
+		return
+	}
+	if base, inBase := s.basePages[id]; inBase && base == page {
+		if s.pageOverrides != nil {
+			delete(s.pageOverrides, id)
+		}
+		return
+	}
+	if s.pageOverrides == nil {
+		s.pageOverrides = make(map[string]*editorSourcePage, 4)
+	}
+	s.pageOverrides[id] = page
+}
+
+// pageLen 返回当前有效原始页面总数，基于只读底表长度与稀疏覆盖表净增量计算
+// 返回: int 有效原始页面数
+func (s *editorSource) pageLen() int {
+	if s == nil {
+		return 0
+	}
+	n := len(s.basePages)
+	for id, v := range s.pageOverrides {
+		_, inBase := s.basePages[id]
+		if v != nil {
+			if !inBase {
+				n++
+			}
+		} else if inBase {
+			n--
+		}
+	}
+	return n
+}
+
+// forEachPage 遍历全部有效原始页面记录，稀疏覆盖表优先且跳过已删除标记，回调返回false时早停
+// 入参: fn 遍历回调，返回false中止遍历
+func (s *editorSource) forEachPage(fn func(string, *editorSourcePage) bool) {
+	if s == nil {
+		return
+	}
+	for id, p := range s.basePages {
+		if s.pageOverrides != nil {
+			if ov, ok := s.pageOverrides[id]; ok {
+				if ov != nil && !fn(id, ov) {
+					return
+				}
+				continue
+			}
+		}
+		if p != nil && !fn(id, p) {
+			return
+		}
+	}
+	for id, ov := range s.pageOverrides {
+		if ov == nil {
+			continue
+		}
+		if _, inBase := s.basePages[id]; inBase {
+			continue
+		}
+		if !fn(id, ov) {
+			return
+		}
+	}
 }
 
 // PageCapabilities 获取页面操作范围，复制和删除由库统一维护标准引用
@@ -1135,29 +1238,33 @@ func (e *Editor) PageCapabilitiesBatchContext(ctx context.Context, indexes []int
 			return nil, fmt.Errorf("page index %d out of range", index)
 		}
 	}
-	if e.source != nil && len(indexes) >= 32 {
-		refs := make([]Page, 0, len(indexes))
-		for _, index := range indexes {
-			if len(e.pages[index].pageResources) > 0 {
-				continue
+	result := make([]PageCapabilities, len(indexes))
+	var refs []Page
+	for chunkStart := 0; chunkStart < len(indexes); chunkStart += exportPageHeaderChunk {
+		chunkEnd := min(chunkStart+exportPageHeaderChunk, len(indexes))
+		if e.source != nil && chunkEnd-chunkStart >= 32 {
+			refs = refs[:0]
+			for _, index := range indexes[chunkStart:chunkEnd] {
+				if len(e.pages[index].pageResources) > 0 {
+					continue
+				}
+				if source := e.source.page(e.pages[index].ID); source != nil && source.original == nil {
+					refs = append(refs, source.ref)
+				}
 			}
-			if source := e.source.pages[e.pages[index].ID]; source != nil && source.original == nil {
-				refs = append(refs, source.ref)
+			if len(refs) >= 32 {
+				if err := e.source.reader.preloadPageHeadersContext(ctx, refs); err != nil {
+					return nil, err
+				}
 			}
 		}
-		if len(refs) >= 32 {
-			if err := e.source.reader.preloadPageHeadersContext(ctx, refs); err != nil {
+		for i := chunkStart; i < chunkEnd; i++ {
+			capability, err := e.PageCapabilitiesContext(ctx, indexes[i])
+			if err != nil {
 				return nil, err
 			}
+			result[i] = capability
 		}
-	}
-	result := make([]PageCapabilities, len(indexes))
-	for i, index := range indexes {
-		capability, err := e.PageCapabilitiesContext(ctx, index)
-		if err != nil {
-			return nil, err
-		}
-		result[i] = capability
 	}
 	return result, ctx.Err()
 }
@@ -1408,7 +1515,7 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 // 入参: index 页面索引
 // 返回: bool 是否为原始页面
 func (e *Editor) originalPage(index int) bool {
-	return e.source != nil && index >= 0 && index < len(e.pages) && e.source.pages[e.pages[index].ID] != nil
+	return e.source != nil && index >= 0 && index < len(e.pages) && e.source.page(e.pages[index].ID) != nil
 }
 
 // pageNoLocalRes 基于已加载页或缓存页头判断目标页是否确定无页面级PageRes声明
@@ -1428,7 +1535,7 @@ func (e *Editor) pageContentNoLocalRes(page PageContent) bool {
 	if e.source == nil {
 		return true
 	}
-	source := e.source.pages[page.ID]
+	source := e.source.page(page.ID)
 	if source == nil {
 		return true
 	}
@@ -1700,8 +1807,15 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	source := e.source.pages[e.pages[index].ID]
-	if source == nil || source.original != nil {
+	source := e.source.page(e.pages[index].ID)
+	if source == nil {
+		return nil
+	}
+	if source.original != nil {
+		if isUnloadedSourcePage(e.pages[index]) {
+			e.cowPreparePage(index)
+			e.pages[index] = editorSourceInitialPage(source)
+		}
 		return nil
 	}
 	loaded := *source
@@ -1734,7 +1848,7 @@ func (e *Editor) loadSourcePageContext(ctx context.Context, index int) error {
 			}
 		}
 	}
-	e.source.pages[source.ref.ID] = source
+	e.source.setPage(source.ref.ID, source)
 	if e.source.loadedPages == nil {
 		e.source.loadedPages = make(map[string]int)
 	}
@@ -1827,7 +1941,7 @@ func (e *Editor) loadSourcePageWithXMLContext(ctx context.Context, index int, so
 	source.initialTemplates = copied.Template
 	source.initialPageRes = copied.PageRes
 	source.original = page
-	e.source.pages[source.ref.ID] = source
+	e.source.setPage(source.ref.ID, source)
 	if e.source.loadedPages == nil {
 		e.source.loadedPages = make(map[string]int)
 	}
@@ -1860,7 +1974,7 @@ func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	source := e.source.pages[pageID]
+	source := e.source.page(pageID)
 	if source == nil || source.original == nil || source.root != nil {
 		return nil
 	}
@@ -1998,7 +2112,7 @@ func (e *Editor) ensureSourcePageXMLByIDContext(ctx context.Context, pageID stri
 			}
 		}
 	}
-	e.source.pages[pageID] = &loaded
+	e.source.setPage(pageID, &loaded)
 	return nil
 }
 
@@ -2640,7 +2754,7 @@ func (e *Editor) bindPageIndexContext(ctx context.Context, index int) (func(), e
 		return e.bindParsedScope(e.pages[index].pageResources), nil
 	}
 	if e.originalPage(index) {
-		if source := e.source.pages[e.pages[index].ID]; source != nil {
+		if source := e.source.page(e.pages[index].ID); source != nil {
 			if source.original != nil && len(source.original.pageResources) > 0 {
 				return e.bindParsedScope(source.original.pageResources), nil
 			}

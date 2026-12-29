@@ -1,9 +1,12 @@
 const CACHE_PREFIX = `ofdgo:${self.registration.scope}:app:`;
 const META_CACHE = `${CACHE_PREFIX}meta`;
+const STAGING_CACHE = `${CACHE_PREFIX}staging`;
 const ASSETS = ["./", "ofdgo.css", "ofdgo.ico", "ofdgo.js", "ofdgo.json", "ofdgo.png", "ofdgo.svg", "ofdgo.wasm", "ofdgo_ai.js", "ofdgo_edit.js", "ofdgo_font.js", "ofdgo_host.js", "ofdgo_print.js", "ofdgo_table.js", "ofdgo_theme.js", "ofdgo_util.js", "ofdgo_view.js", "ofdgo_wasm.js", "ofdgo_work.js", "wasm_exec.js"]
 	.map((path) => new URL(path, self.registration.scope).href);
+const ASSETS_SET = new Set(ASSETS);
 const CLIENT_PREFIX = new URL("__client/", self.registration.scope).href;
 let metaCachePromise = null;
+let stagingCachePromise = null;
 let activeBundle = null;
 const clientBundles = new Map();
 const openedCaches = new Map();
@@ -40,6 +43,28 @@ function openMetaCache() {
 		});
 	}
 	return metaCachePromise;
+}
+
+function openStagingCache() {
+	if (!stagingCachePromise) {
+		stagingCachePromise = caches.open(STAGING_CACHE).catch((err) => {
+			stagingCachePromise = null;
+			throw err;
+		});
+	}
+	return stagingCachePromise;
+}
+
+async function fetchAndStageAsset(request, url) {
+	const response = await fetch(request);
+	if (response.status === 200 && !response.redirected && ASSETS_SET.has(url)) {
+		const expected = typeof BUNDLE_CHECKSUM === "string" ? BUNDLE_CHECKSUM : "";
+		if (!expected || response.headers.get("X-OFDGo-Checksum") === expected) {
+			const clone = response.clone();
+			openStagingCache().then(cache => cache.put(url, clone)).catch(() => {});
+		}
+	}
+	return response;
 }
 
 self.addEventListener("install", (event) => {
@@ -166,7 +191,7 @@ async function readResource(event, navigation) {
 	let bundle = hydrateBundle(await readBundle(meta, navigation ? self.registration.scope : CLIENT_PREFIX + event.clientId));
 	if (!bundle || !await caches.has(bundle.name)) {
 		const fallback = navigation ? null : hydrateBundle(await readBundle(meta, self.registration.scope));
-		if (!await isBundleComplete(fallback)) return fetch(event.request);
+		if (!await isBundleComplete(fallback)) return fetchAndStageAsset(event.request, url);
 		bundle = fallback;
 		if (event.clientId) await meta.put(CLIENT_PREFIX + event.clientId, Response.json({ name: bundle.name, assets: bundle.assets }));
 	}
@@ -180,7 +205,9 @@ async function readResource(event, navigation) {
 		return fetch(event.request);
 	}
 	const cache = await openBundleCache(bundle.name);
-	return await cache.match(url) || fetch(event.request);
+	const cached = await cache.match(url);
+	if (cached) return cached;
+	return fetchAndStageAsset(event.request, url);
 }
 
 function randomID() {
@@ -203,16 +230,24 @@ async function updateBundle(meta) {
 	const bundle = { name: CACHE_PREFIX + randomID(), assets: ASSETS };
 	try {
 		const cache = await caches.open(bundle.name);
+		const staging = await openStagingCache().catch(() => null);
 		const fetchAndStore = async (url) => {
+			if (staging) {
+				const staged = await staging.match(url).catch(() => null);
+				if (staged && staged.status === 200 && !staged.redirected && staged.headers.get("X-OFDGo-Checksum") === expected) {
+					await cache.put(url, staged);
+					return;
+				}
+			}
 			let response = await fetch(new Request(url, { cache: "default", signal: controller.signal }));
-			if (!response.ok || response.redirected) {
+			if (response.status !== 200 || response.redirected) {
 				response.body?.cancel?.().catch(() => {});
 				throw new Error("资源下载失败");
 			}
 			if (response.headers.get("X-OFDGo-Checksum") !== expected) {
 				response.body?.cancel?.().catch(() => {});
 				response = await fetch(new Request(url, { cache: "reload", signal: controller.signal }));
-				if (!response.ok || response.redirected) {
+				if (response.status !== 200 || response.redirected) {
 					response.body?.cancel?.().catch(() => {});
 					throw new Error("资源下载失败");
 				}
@@ -235,6 +270,8 @@ async function updateBundle(meta) {
 			await cleanBundles(meta, bundle.name);
 			await meta.put(self.registration.scope, Response.json(bundle));
 		});
+		stagingCachePromise = null;
+		await caches.delete(STAGING_CACHE).catch(() => {});
 		const hydrated = hydrateBundle(bundle);
 		activeBundle = hydrated;
 		openedCaches.set(bundle.name, Promise.resolve(cache));
@@ -251,7 +288,7 @@ async function updateBundle(meta) {
 
 async function cleanBundles(meta, pending) {
 	const current = await readBundle(meta, self.registration.scope);
-	const keep = new Set([META_CACHE, current?.name, pending].filter(Boolean));
+	const keep = new Set([META_CACHE, STAGING_CACHE, current?.name, pending].filter(Boolean));
 	for (const key of await meta.keys()) {
 		if (!key.url.startsWith(CLIENT_PREFIX)) {
 			continue;

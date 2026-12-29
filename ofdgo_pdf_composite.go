@@ -46,7 +46,7 @@ const (
 	pdfCompositeNRGBAMaxBucket = 25
 	pdfCompositeNRGBABuckets   = pdfCompositeNRGBAMaxBucket - pdfCompositeNRGBAMinBucket + 1
 	pdfCompositeNRGBAMaxBytes  = 1 << pdfCompositeNRGBAMaxBucket
-	pdfCompositeNRGBAPoolCap   = 192 << 20
+	pdfCompositeNRGBAPoolCap   = 48 << 20
 	pdfCompositeLocalNRGBAMax  = 2 << 20
 )
 
@@ -161,6 +161,8 @@ type pdfColorSamplerEntry struct {
 
 // pdfCompositePool 绑定至文档导入会话的细粒度分锁长驻分档缓冲池，跨页面与并发瓦片无缝复用并免疫GC抖动清空
 type pdfCompositePool struct {
+	runtime       *Runtime
+	nrgbaCap      int64
 	scratchMu     sync.Mutex
 	scratches     []*pdfCompositeScratch
 	tileMu        sync.Mutex
@@ -1352,6 +1354,17 @@ func compositeWriteTileOutput(ctx context.Context, pixels []pdfCompositePixel, o
 	return writeRows(0, height, scratch)
 }
 
+// newPDFCompositePool 按运行时内存上限创建文档级合成缓冲池，强引用上限默认48MiB并随MemoryLimit收敛
+// 入参: rt 可选共享运行时策略
+// 返回: *pdfCompositePool 合成缓冲池
+func newPDFCompositePool(rt *Runtime) *pdfCompositePool {
+	capBytes := int64(pdfCompositeNRGBAPoolCap)
+	if rt != nil && rt.options.MemoryLimit > 0 {
+		capBytes = min(capBytes, max(int64(4<<20), rt.options.MemoryLimit/4))
+	}
+	return &pdfCompositePool{runtime: rt, nrgbaCap: capBytes}
+}
+
 // release 释放工作Goroutine私有合成缓冲并将可复用NRGBA切片归还全局分档池供后续文档复用
 func (lb *pdfCompositeLocalBuf) release() {
 	if lb == nil {
@@ -1633,6 +1646,24 @@ func (a *pdfNodeArena) allocGroup(mark pdfgo.GroupMark) *pdfgo.GroupMark {
 	cur = append(cur, mark)
 	a.groupChunks[a.groupIdx] = cur
 	return &cur[len(cur)-1]
+}
+
+// maxNRGBABytes 返回当前合成缓冲池允许强引用驻留的NRGBA缓冲总字节上限
+// 返回: int64 强引用上限字节数
+func (p *pdfCompositePool) maxNRGBABytes() int64 {
+	if p == nil {
+		return 0
+	}
+	capBytes := p.nrgbaCap
+	if capBytes <= 0 {
+		capBytes = pdfCompositeNRGBAPoolCap
+	}
+	if p.runtime != nil && p.runtime.pool != nil {
+		if lim := p.runtime.pool.memoryLimit(); lim > 0 {
+			capBytes = min(capBytes, max(int64(4<<20), lim/4))
+		}
+	}
+	return capBytes
 }
 
 // reset 释放文档级池持有的全部缓冲引用
@@ -2574,7 +2605,7 @@ func (c *pdfCompositor) releaseMasks() {
 // 返回: *pdfCompositePool 合成缓冲池
 func (p *pdfImporter) ensureCompositePool() *pdfCompositePool {
 	if p.compositePool == nil {
-		p.compositePool = &pdfCompositePool{}
+		p.compositePool = newPDFCompositePool(p.runtime)
 	}
 	return p.compositePool
 }
@@ -2847,7 +2878,7 @@ func (p *pdfImporter) putNRGBAPixToPool(pix []byte) {
 	pix = pix[:0]
 	if p.compositePool != nil {
 		pool := p.compositePool
-		if pool.nrgbaBytes.Load()+int64(c) <= pdfCompositeNRGBAPoolCap {
+		if pool.nrgbaBytes.Load()+int64(c) <= pool.maxNRGBABytes() {
 			pool.nrgbaMu[idx].Lock()
 			if len(pool.nrgbaBuckets[idx]) < 8 {
 				pool.nrgbaBuckets[idx] = append(pool.nrgbaBuckets[idx], pix)

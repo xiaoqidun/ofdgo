@@ -470,7 +470,7 @@ func (e *Editor) editLayerPageMode(page int, appendOnly bool, edit func(*Reader,
 					allUntouched = false
 					break
 				}
-				if srcPage := e.source.pages[p.ID]; srcPage != nil && srcPage.original != nil && (srcPage.repaired || !sourcePageUntouched(p, srcPage)) {
+				if srcPage := e.source.page(p.ID); srcPage != nil && srcPage.original != nil && (srcPage.repaired || !sourcePageUntouched(p, srcPage)) {
 					allUntouched = false
 					break
 				}
@@ -688,7 +688,7 @@ func (e *Editor) canCommitLayerPartsIncremental(reader *Reader, parts map[string
 		if page.ID != doc.Pages.Page[i].ID {
 			return false
 		}
-		if srcPage := e.source.pages[page.ID]; srcPage != nil && srcPage.original != nil {
+		if srcPage := e.source.page(page.ID); srcPage != nil && srcPage.original != nil {
 			if srcPage.repaired {
 				return false
 			}
@@ -794,7 +794,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	var dirtyPages []int
 	for i := range e.pages {
 		pageID := e.pages[i].ID
-		srcPage := e.source.pages[pageID]
+		srcPage := e.source.page(pageID)
 		if srcPage == nil {
 			continue
 		}
@@ -825,7 +825,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 		return nil
 	}
 	nextSource := *e.source
-	nextSource.pages = maps.Clone(e.source.pages)
+	nextSource.pageOverrides = maps.Clone(e.source.pageOverrides)
 	nextSource.origins = maps.Clone(e.source.origins)
 	if len(e.source.objectPage) != 0 {
 		nextSource.objectPage = maps.Clone(e.source.objectPage)
@@ -838,7 +838,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	originsCloned := false
 	for _, idx := range dirtyPages {
 		pageID := e.pages[idx].ID
-		oldSource := e.source.pages[pageID]
+		oldSource := e.source.page(pageID)
 		wasLoaded := oldSource != nil && oldSource.original != nil
 		var states map[string]GraphicObject
 		if len(e.pages[idx].Content.Layer) != 0 {
@@ -870,7 +870,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 				}
 			}
 		}
-		e.source.pages[pageID] = &editorSourcePage{ref: newDoc.Pages.Page[idx]}
+		e.source.setPage(pageID, &editorSourcePage{ref: newDoc.Pages.Page[idx]})
 		if wasLoaded {
 			if err := e.loadSourcePageContext(ctx, idx); err != nil {
 				return err

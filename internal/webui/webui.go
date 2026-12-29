@@ -107,6 +107,12 @@ const (
 // pageCapabilityValidBit 标记页面能力缓存条目已精确计算
 const pageCapabilityValidBit uint = 1 << 31
 
+// sparsePageCapabilityThreshold 定义启用稀疏PageCapabilities协议的页数阈值
+const sparsePageCapabilityThreshold = 256
+
+// dirtyPatchMaxObjects 定义局部编辑允许输出脏对象SVG补丁的顶层对象数上限
+const dirtyPatchMaxObjects = 8
+
 // maxSafeJSInteger 表示JavaScript安全整数范围上限
 const maxSafeJSInteger = 9007199254740991
 
@@ -162,6 +168,12 @@ type openOptions struct {
 	RendererOptions   []ofdgo.RendererOption
 }
 
+// appliedFontEntry 保存单份已注入外部字体的内容摘要与字体家族名称列表
+type appliedFontEntry struct {
+	digest   [32]byte
+	families []string
+}
+
 // session WebUI文档会话
 type session struct {
 	Reader                 *ofdgo.Reader
@@ -185,6 +197,8 @@ type session struct {
 	fontFS                 *ofdgo.FontFS
 	sourceFontFS           *ofdgo.FontFS
 	fontGen                uint64
+	appliedFontMu          sync.Mutex
+	appliedFonts           map[string]appliedFontEntry
 	backend                string
 	doc                    *ofdgo.Document
 	pageCache              *sharedPageCache
@@ -199,6 +213,8 @@ type session struct {
 	svgFonts               map[string][]byte
 	svgFontOrder           []string
 	svgFontBytes           int64
+	svgFontBudget          int64
+	cacheShrunk            atomic.Bool
 	fontScan               *ofdgo.FontInfoScanner
 	fontScanMu             *sync.Mutex
 	fontScanStateMu        sync.Mutex
@@ -374,6 +390,7 @@ type documentInfo struct {
 	Permissions           permissionsInfo           `json:"permissions"`
 	VPreferences          *ofdgo.VPreferences       `json:"vPreferences,omitempty"`
 	DetailsPending        bool                      `json:"detailsPending,omitempty"`
+	UpdatedFonts          []string                  `json:"updatedFonts,omitempty"`
 }
 
 // permissionsInfo 文档权限声明及是否显式存在Permissions节点
@@ -476,6 +493,7 @@ type pageSVG struct {
 	Links         []ofdgo.PageLink    `json:"-"`
 	Fonts         []ofdgo.SVGFont     `json:"-"`
 	Images        []ofdgo.SVGImage    `json:"-"`
+	UsedFonts     []string            `json:"usedFonts"`
 	Annotations   []annotationPreview `json:"annotations,omitempty"`
 }
 
@@ -526,6 +544,7 @@ type DirectRenderPageResult struct {
 	Objects         []any
 	Fonts           []DirectRenderFont
 	Images          []DirectRenderImage
+	UsedFonts       []string `json:"usedFonts"`
 }
 
 // renderPreviewHooks 封装原生直通的资源前缀、权威判存、位图直出与只读零克隆选项
@@ -803,19 +822,37 @@ type editorClipboard struct {
 	originY   float64
 }
 
+// DirtyObjectPatch 描述单页局部编辑后单个脏顶层对象的SVG替换或删除补丁
+type DirtyObjectPatch struct {
+	ID     string `json:"id"`
+	SVG    string `json:"svg,omitempty"`
+	Remove bool   `json:"remove,omitempty"`
+}
+
+// DirtyPagePatch 描述单页少量顶层对象局部编辑的增量SVG补丁
+type DirtyPagePatch struct {
+	Page    int                `json:"page"`
+	Defs    string             `json:"defs,omitempty"`
+	Objects []DirtyObjectPatch `json:"objects"`
+}
+
 // editorInfo 编辑文档信息与操作状态
 type editorInfo struct {
 	documentInfo
-	Revision         uint64              `json:"revision"`
-	CanUndo          bool                `json:"canUndo"`
-	CanRedo          bool                `json:"canRedo"`
-	PendingSource    bool                `json:"pendingSource"`
-	PageCapabilities []uint              `json:"pageCapabilities"`
-	EditWarnings     []string            `json:"editWarnings,omitempty"`
-	Changes          ofdgo.EditorChanges `json:"changes"`
-	Incremental      bool                `json:"incremental,omitempty"`
-	DetailsUnchanged bool                `json:"detailsUnchanged,omitempty"`
-	BaseRevision     uint64              `json:"baseRevision,omitempty"`
+	Revision                uint64              `json:"revision"`
+	CanUndo                 bool                `json:"canUndo"`
+	CanRedo                 bool                `json:"canRedo"`
+	PendingSource           bool                `json:"pendingSource"`
+	PageCapabilities        []uint              `json:"pageCapabilities,omitempty"`
+	PageCapabilityDefault   uint                `json:"pageCapabilityDefault,omitempty"`
+	PageCapabilityCount     int                 `json:"pageCapabilityCount,omitempty"`
+	PageCapabilityOverrides map[int]uint        `json:"pageCapabilityOverrides,omitempty"`
+	EditWarnings            []string            `json:"editWarnings,omitempty"`
+	Changes                 ofdgo.EditorChanges `json:"changes"`
+	Incremental             bool                `json:"incremental,omitempty"`
+	DetailsUnchanged        bool                `json:"detailsUnchanged,omitempty"`
+	BaseRevision            uint64              `json:"baseRevision,omitempty"`
+	DirtyPatch              *DirtyPagePatch     `json:"dirtyPatch,omitempty"`
 }
 
 // editorPageInfo 页面操作结果与目标页面
@@ -1678,6 +1715,7 @@ func newSession(reader *ofdgo.Reader, opts openOptions) (*session, error) {
 		Reader:          reader,
 		Renderer:        renderer,
 		fontFS:          fontFS,
+		appliedFonts:    describeAppliedFonts(opts.Fonts),
 		doc:             doc,
 		pageCache:       newSharedPageCache(sessionPageCacheBytes),
 		pageMetaMu:      &sync.RWMutex{},
@@ -1685,6 +1723,7 @@ func newSession(reader *ofdgo.Reader, opts openOptions) (*session, error) {
 		openActionCache: make([]int8, len(doc.Pages.Page)),
 		textCache:       ofdgo.NewPageTextCache(sessionTextCacheBytes),
 		svgFonts:        make(map[string][]byte),
+		svgFontBudget:   sessionSVGFontCacheBytes,
 		fontScanMu:      &sync.Mutex{},
 		fontAnnotations: renderer.RenderAnnotations(),
 		editorObjCache:  newEditorObjectCache(),
@@ -6962,6 +7001,119 @@ func clampSliceWindow(total, offset, limit int) (int, int) {
 	return start, end
 }
 
+// describeAppliedFonts 计算注入字体文件的唯一键、内容摘要与字体家族名称集合
+// 入参: fonts 外部字体文件列表
+// 返回: map[string]appliedFontEntry 字体键到摘要与家族名的映射
+func describeAppliedFonts(fonts []ofdgo.FontFile) map[string]appliedFontEntry {
+	if len(fonts) == 0 {
+		return nil
+	}
+	out := make(map[string]appliedFontEntry, len(fonts))
+	for _, font := range fonts {
+		if len(font.Data) == 0 {
+			continue
+		}
+		sum := sha256.Sum256(font.Data)
+		key := strings.ToLower(strings.TrimSpace(font.Name))
+		if key == "" {
+			key = hex.EncodeToString(sum[:8])
+		}
+		out[key] = appliedFontEntry{
+			digest:   sum,
+			families: extractFontFileFamilies(font),
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// extractFontFileFamilies 从字体文件头与文件名提取去重后的字体家族名称列表
+// 入参: font 外部字体文件
+// 返回: []string 字体家族名称列表
+func extractFontFileFamilies(font ofdgo.FontFile) []string {
+	seen := make(map[string]struct{}, 4)
+	var names []string
+	add := func(raw string) {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if faces, err := font.LocalizedFaces(3, 0x0804); err == nil && len(faces) > 0 {
+		for _, face := range faces {
+			add(face.Family)
+			add(face.MenuFamily)
+			add(face.FullName)
+		}
+	}
+	if len(names) == 0 {
+		base := strings.TrimSpace(path.Base(strings.ReplaceAll(font.Name, "\\", "/")))
+		if ext := path.Ext(base); ext != "" {
+			base = strings.TrimSuffix(base, ext)
+		}
+		add(base)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// diffAppliedFonts 比较新旧注入字体集合，返回是否有实质变更及受影响的去重排序字体家族列表
+// 入参: prev 变更前注入字体映射, next 变更后注入字体映射
+// 返回: []string 受影响的字体家族名称列表, bool 是否发生实质变更
+func diffAppliedFonts(prev, next map[string]appliedFontEntry) ([]string, bool) {
+	if len(prev) == len(next) {
+		same := true
+		for key, item := range next {
+			old, ok := prev[key]
+			if !ok || old.digest != item.digest {
+				same = false
+				break
+			}
+		}
+		if same {
+			return nil, false
+		}
+	}
+	seen := make(map[string]struct{}, 8)
+	var changed []string
+	addList := func(items []string) {
+		for _, name := range items {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			changed = append(changed, name)
+		}
+	}
+	for key, item := range next {
+		old, ok := prev[key]
+		if !ok || old.digest != item.digest {
+			addList(item.families)
+			if ok {
+				addList(old.families)
+			}
+		}
+	}
+	for key, old := range prev {
+		if _, ok := next[key]; !ok {
+			addList(old.families)
+		}
+	}
+	slices.Sort(changed)
+	return changed, true
+}
+
 // loadXLSX 线程安全读取缓存的XLSX基础检视元数据、工作表摘要与可选工作簿引用
 // 返回: map[string]any 基础信息副本, []map[string]any 工作表列表, *ooxgo.Workbook 缓存工作簿指针
 func (c *ooxInspectCache) loadXLSX() (map[string]any, []map[string]any, *ooxgo.Workbook) {
@@ -7242,6 +7394,7 @@ func (s *session) document(index int) (*session, error) {
 	}
 	next.fontFS = s.fontFS
 	next.sourceFontFS = s.sourceFontFS
+	next.appliedFonts = s.cloneAppliedFonts()
 	if sources := next.fontSources(); len(sources) > 0 {
 		next.Renderer.SetFontFS(sources...)
 		if s.editor != nil && s.editing {
@@ -7316,6 +7469,7 @@ func (s *session) documentVersion(id string) (*session, error) {
 	}
 	next.fontFS = s.fontFS
 	next.sourceFontFS = s.sourceFontFS
+	next.appliedFonts = s.cloneAppliedFonts()
 	if sources := next.fontSources(); len(sources) > 0 {
 		next.Renderer.SetFontFS(sources...)
 	}
@@ -7369,15 +7523,52 @@ func (s *session) setBackend(name string) (bool, error) {
 	return changed, nil
 }
 
+// cloneAppliedFonts 复制当前会话已注入字体的摘要映射副本
+// 返回: map[string]appliedFontEntry 注入字体映射副本
+func (s *session) cloneAppliedFonts() map[string]appliedFontEntry {
+	if s == nil {
+		return nil
+	}
+	s.appliedFontMu.Lock()
+	defer s.appliedFontMu.Unlock()
+	if len(s.appliedFonts) == 0 {
+		return nil
+	}
+	out := make(map[string]appliedFontEntry, len(s.appliedFonts))
+	for k, v := range s.appliedFonts {
+		out[k] = appliedFontEntry{digest: v.digest, families: slices.Clone(v.families)}
+	}
+	return out
+}
+
 // setFonts 更新字体配置并保留文档、页面和验签结果
 // 入参: fonts 字体文件列表, extra 额外字体文件系统
 // 返回: error 错误信息
 func (s *session) setFonts(fonts []ofdgo.FontFile, extra ...fs.FS) error {
+	_, _, err := s.setFontsDiff(fonts, extra...)
+	return err
+}
+
+// setFontsDiff 按内容摘要增量更新字体配置，仅在实质变化时失效派生缓存并上报受影响的字体家族列表
+// 入参: fonts 字体文件列表, extra 额外字体文件系统
+// 返回: []string 新增或变更的字体家族名称列表, bool 是否发生实质变更, error 错误信息
+func (s *session) setFontsDiff(fonts []ofdgo.FontFile, extra ...fs.FS) ([]string, bool, error) {
+	nextApplied := describeAppliedFonts(fonts)
+	s.appliedFontMu.Lock()
+	prevApplied := s.appliedFonts
+	s.appliedFontMu.Unlock()
+	updatedFonts, changed := diffAppliedFonts(prevApplied, nextApplied)
+	if !changed && len(extra) == 0 && (len(fonts) == 0) == (s.fontFS == nil) {
+		return nil, false, nil
+	}
+	s.fontScanStateMu.Lock()
+	prevDocFonts := slices.Clone(s.fontInfos)
+	s.fontScanStateMu.Unlock()
 	var sources []fs.FS
 	if len(fonts) > 0 {
 		fontFS := ofdgo.NewFontFS(fonts)
 		if fontFS.Len() == 0 {
-			return fmt.Errorf("invalid font file")
+			return nil, false, fmt.Errorf("invalid font file")
 		}
 		sources = append(sources, fontFS)
 		s.fontFS = fontFS
@@ -7392,6 +7583,9 @@ func (s *session) setFonts(fonts []ofdgo.FontFile, extra ...fs.FS) error {
 			sources = append(sources, fsys)
 		}
 	}
+	s.appliedFontMu.Lock()
+	s.appliedFonts = nextApplied
+	s.appliedFontMu.Unlock()
 	s.fontGen++
 	s.bumpRenderEpoch()
 	s.Renderer.SetFontFS(sources...)
@@ -7400,13 +7594,46 @@ func (s *session) setFonts(fonts []ofdgo.FontFile, extra ...fs.FS) error {
 	s.textCache.Clear()
 	s.clearSVGFonts()
 	s.resetFontInfo()
-	return nil
+	if len(prevDocFonts) > 0 {
+		if declared, err := s.Renderer.DeclaredFontInfos(); err == nil && len(declared) > 0 {
+			prevByID := make(map[string]ofdgo.FontInfo, len(prevDocFonts))
+			for _, f := range prevDocFonts {
+				prevByID[f.ID] = f
+			}
+			seen := make(map[string]struct{}, len(updatedFonts)+len(declared))
+			for _, name := range updatedFonts {
+				seen[name] = struct{}{}
+			}
+			addName := func(raw string) {
+				name := strings.TrimSpace(raw)
+				if name == "" {
+					return
+				}
+				if _, ok := seen[name]; ok {
+					return
+				}
+				seen[name] = struct{}{}
+				updatedFonts = append(updatedFonts, name)
+			}
+			for _, cur := range declared {
+				if old, ok := prevByID[cur.ID]; ok && (old.Status != cur.Status || old.Matched != cur.Matched) {
+					addName(cur.FamilyName)
+					addName(cur.FontName)
+					addName(cur.Matched)
+					addName(old.Matched)
+				}
+			}
+			slices.Sort(updatedFonts)
+		}
+	}
+	return updatedFonts, true, nil
 }
 
 // pageText 获取指定页面文字，复用当前会话的文字索引并响应会话取消上下文
 // 入参: index 页面索引
 // 返回: *ofdgo.PageText 页面文字, error 错误信息
 func (s *session) pageText(index int) (*ofdgo.PageText, error) {
+	s.restoreCaches()
 	text := s.cachedPageText(index)
 	if text == nil {
 		var err error
@@ -8999,8 +9226,9 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 			bmpW = max(1, int(math.Floor(box.W*(effDPI/25.4)+0.5)))
 			bmpH = max(1, int(math.Floor(box.H*(effDPI/25.4)+0.5)))
 		}
+		usedFonts := s.collectPageUsedFonts(ctx, page)
 		if preview {
-			return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes}, nil
+			return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes, UsedFonts: usedFonts}, nil
 		}
 		links, err := renderer.PageLinksContext(ctx, page)
 		if err != nil {
@@ -9020,7 +9248,7 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 			hasOpenAction = &hasOpen
 			s.storeOpenActionCache(index, hasOpen)
 		}
-		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes, HasOpenAction: hasOpenAction, Links: links, Annotations: annotations}, nil
+		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, BitmapMode: true, BitmapMIME: mime, BitmapWidth: bmpW, BitmapHeight: bmpH, BitmapBytes: bitmapBytes, HasOpenAction: hasOpenAction, Links: links, UsedFonts: usedFonts, Annotations: annotations}, nil
 	}
 	idPrefix, precision := fmt.Sprintf("p%d-", index), 3
 	var pathMerge *ofdgo.SVGPathMergeOptions
@@ -9101,8 +9329,9 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 	s.retainPageSVGFonts(fonts, keep)
 	trustedSVG := resources.TrustedSVG
 	svgPrefixSafe := resources.TrustedSVG
+	usedFonts := s.collectPageUsedFonts(ctx, page)
 	if preview {
-		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, Fonts: resources.Fonts, Images: resources.Images}, nil
+		return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, Fonts: resources.Fonts, Images: resources.Images, UsedFonts: usedFonts}, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return pageSVG{}, err
@@ -9125,7 +9354,315 @@ func (s *session) renderPageWithHooks(index int, backend string, dpi float64, ra
 		hasOpenAction = &hasOpen
 		s.storeOpenActionCache(index, hasOpen)
 	}
-	return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, HasOpenAction: hasOpenAction, Links: links, Fonts: resources.Fonts, Images: resources.Images, Annotations: annotations}, nil
+	return pageSVG{Index: index, Number: index + 1, ID: pageID, Width: box.W, Height: box.H, SVGBytes: svgBytes, TrustedSVG: trustedSVG, SVGPrefixSafe: svgPrefixSafe, HasOpenAction: hasOpenAction, Links: links, Fonts: resources.Fonts, Images: resources.Images, UsedFonts: usedFonts, Annotations: annotations}, nil
+}
+
+// collectPageUsedFonts 快速收集页面及其引用模板页、图层图元和复合对象声明使用的字体标识与字体名称去重集合
+// 入参: ctx 取消上下文, page 页面内容
+// 返回: []string 去重排序后的字体标识与名称非nil切片
+func (s *session) collectPageUsedFonts(ctx context.Context, page *ofdgo.PageContent) []string {
+	used := make([]string, 0)
+	if s == nil || page == nil {
+		return used
+	}
+	seenTokens := make(map[string]struct{}, 8)
+	addToken := func(raw string) {
+		token := strings.TrimSpace(raw)
+		if token == "" {
+			return
+		}
+		if _, exists := seenTokens[token]; exists {
+			return
+		}
+		seenTokens[token] = struct{}{}
+		used = append(used, token)
+	}
+	var resCache map[string]*ofdgo.Res
+	loadRes := func(resLink string) *ofdgo.Res {
+		if resLink == "" || s.Reader == nil {
+			return nil
+		}
+		if resCache == nil {
+			resCache = make(map[string]*ofdgo.Res, 4)
+		}
+		if parsed, loaded := resCache[resLink]; loaded {
+			return parsed
+		}
+		data, err := s.Reader.ResData(resLink)
+		if err != nil {
+			resCache[resLink] = nil
+			return nil
+		}
+		var parsed ofdgo.Res
+		if xml.Unmarshal(data, &parsed) != nil {
+			resCache[resLink] = nil
+			return nil
+		}
+		resCache[resLink] = &parsed
+		return &parsed
+	}
+	var tplDefs map[string]ofdgo.TemplatePage
+	lookupTemplate := func(id string) (ofdgo.TemplatePage, bool) {
+		if s.doc == nil || len(s.doc.CommonData.TemplatePage) == 0 {
+			return ofdgo.TemplatePage{}, false
+		}
+		if tplDefs == nil {
+			tplDefs = make(map[string]ofdgo.TemplatePage, len(s.doc.CommonData.TemplatePage))
+			for _, tpl := range s.doc.CommonData.TemplatePage {
+				if normID := normalizeTemplateID(tpl.ID); normID != "" {
+					if _, exists := tplDefs[normID]; !exists {
+						tplDefs[normID] = tpl
+					}
+				}
+			}
+		}
+		normID := normalizeTemplateID(id)
+		if normID == "" {
+			return ofdgo.TemplatePage{}, false
+		}
+		tpl, ok := tplDefs[normID]
+		return tpl, ok
+	}
+	recordFont := func(scopePage *ofdgo.PageContent, fontID string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}) {
+		id := strings.TrimSpace(fontID)
+		if id == "" {
+			return
+		}
+		if _, done := scopeSeen[id]; done {
+			return
+		}
+		scopeSeen[id] = struct{}{}
+		addToken(id)
+		for _, res := range extraRes {
+			if res == nil {
+				continue
+			}
+			for i := range res.Fonts.Font {
+				f := &res.Fonts.Font[i]
+				if sameWebUIObjectID(f.ID, id) {
+					addToken(f.ID)
+					addToken(f.FontName)
+					addToken(f.FamilyName)
+					return
+				}
+			}
+		}
+		if s.Reader != nil {
+			if font, ok := s.Reader.PageFont(scopePage, id); ok {
+				addToken(font.ID)
+				addToken(font.FontName)
+				addToken(font.FamilyName)
+				return
+			}
+		}
+		if scopePage != nil {
+			for _, resLink := range scopePage.PageRes {
+				res := loadRes(resLink)
+				if res == nil {
+					continue
+				}
+				for i := range res.Fonts.Font {
+					f := &res.Fonts.Font[i]
+					if sameWebUIObjectID(f.ID, id) {
+						addToken(f.ID)
+						addToken(f.FontName)
+						addToken(f.FamilyName)
+						return
+					}
+				}
+			}
+		}
+	}
+	lookupComposite := func(scopePage *ofdgo.PageContent, resID string, extraResLinks []string) (*ofdgo.CompositeGraphicUnit, *ofdgo.Res) {
+		var candidates []string
+		candidates = append(candidates, extraResLinks...)
+		if scopePage != nil {
+			candidates = append(candidates, scopePage.PageRes...)
+		}
+		if s.doc != nil {
+			candidates = append(candidates, s.doc.CommonData.DocumentRes...)
+			candidates = append(candidates, s.doc.CommonData.PublicRes...)
+		}
+		var seenRes map[string]struct{}
+		for _, resLink := range candidates {
+			if resLink == "" {
+				continue
+			}
+			if seenRes == nil {
+				seenRes = make(map[string]struct{}, len(candidates))
+			}
+			if _, done := seenRes[resLink]; done {
+				continue
+			}
+			seenRes[resLink] = struct{}{}
+			res := loadRes(resLink)
+			if res == nil {
+				continue
+			}
+			for i := range res.CompositeGraphicUnits.CompositeGraphicUnit {
+				unit := &res.CompositeGraphicUnits.CompositeGraphicUnit[i]
+				if sameWebUIObjectID(unit.ID, resID) {
+					return unit, res
+				}
+			}
+		}
+		return nil, nil
+	}
+	var walkObjects func(scopePage *ofdgo.PageContent, objects []ofdgo.GraphicObject, texts []ofdgo.TextObject, paths []ofdgo.PathObject, images []ofdgo.ImageObject, composites []ofdgo.CompositeObject, blocks []ofdgo.PageBlock, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int)
+	var walkText func(scopePage *ofdgo.PageContent, text *ofdgo.TextObject, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int)
+	walkClips := func(scopePage *ofdgo.PageContent, clips *ofdgo.Clips, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int) {
+		if clips == nil || depth > 16 {
+			return
+		}
+		for i := range clips.Clip {
+			for j := range clips.Clip[i].Area {
+				area := &clips.Clip[i].Area[j]
+				for k := range area.Text {
+					walkText(scopePage, &area.Text[k], extraResLinks, extraRes, scopeSeen, visitedComp, depth+1)
+				}
+			}
+		}
+	}
+	walkPattern := func(scopePage *ofdgo.PageContent, pattern *ofdgo.Pattern, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int) {
+		if pattern == nil || depth > 16 {
+			return
+		}
+		cell := &pattern.CellContent
+		walkObjects(scopePage, cell.Objects, cell.TextObject, cell.PathObject, cell.ImageObject, cell.CompositeObject, cell.PageBlock, extraResLinks, extraRes, scopeSeen, visitedComp, depth+1)
+	}
+	walkText = func(scopePage *ofdgo.PageContent, text *ofdgo.TextObject, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int) {
+		if text == nil {
+			return
+		}
+		recordFont(scopePage, text.Font, extraRes, scopeSeen)
+		walkClips(scopePage, text.Clips, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		if text.FillColor != nil && text.FillColor.Pattern != nil {
+			walkPattern(scopePage, text.FillColor.Pattern, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+		if text.StrokeColor != nil && text.StrokeColor.Pattern != nil {
+			walkPattern(scopePage, text.StrokeColor.Pattern, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+	}
+	walkPath := func(scopePage *ofdgo.PageContent, pathObj *ofdgo.PathObject, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int) {
+		if pathObj == nil {
+			return
+		}
+		walkClips(scopePage, pathObj.Clips, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		if pathObj.FillColor != nil && pathObj.FillColor.Pattern != nil {
+			walkPattern(scopePage, pathObj.FillColor.Pattern, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+		if pathObj.StrokeColor != nil && pathObj.StrokeColor.Pattern != nil {
+			walkPattern(scopePage, pathObj.StrokeColor.Pattern, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+	}
+	walkComposite := func(scopePage *ofdgo.PageContent, compObj *ofdgo.CompositeObject, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int) {
+		if compObj == nil {
+			return
+		}
+		walkClips(scopePage, compObj.Clips, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		if compObj.ResourceID == "" || depth > 16 {
+			return
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		key := normalizeTemplateID(compObj.ResourceID)
+		if key == "" {
+			key = compObj.ResourceID
+		}
+		if _, done := visitedComp[key]; done {
+			return
+		}
+		visitedComp[key] = struct{}{}
+		unit, unitRes := lookupComposite(scopePage, compObj.ResourceID, extraResLinks)
+		if unit == nil {
+			return
+		}
+		nextExtraRes := extraRes
+		nextScopeSeen := scopeSeen
+		if unitRes != nil {
+			nextExtraRes = append([]*ofdgo.Res{unitRes}, extraRes...)
+			nextScopeSeen = make(map[string]struct{}, 4)
+		}
+		walkObjects(scopePage, unit.Objects, unit.TextObject, unit.PathObject, unit.ImageObject, unit.CompositeObject, unit.PageBlock, extraResLinks, nextExtraRes, nextScopeSeen, visitedComp, depth+1)
+	}
+	walkObjects = func(scopePage *ofdgo.PageContent, objects []ofdgo.GraphicObject, texts []ofdgo.TextObject, paths []ofdgo.PathObject, images []ofdgo.ImageObject, composites []ofdgo.CompositeObject, blocks []ofdgo.PageBlock, extraResLinks []string, extraRes []*ofdgo.Res, scopeSeen map[string]struct{}, visitedComp map[string]struct{}, depth int) {
+		if depth > 24 {
+			return
+		}
+		if len(objects) > 0 {
+			for i := range objects {
+				obj := &objects[i]
+				switch obj.Type {
+				case "TextObject":
+					walkText(scopePage, obj.TextObject, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+				case "PathObject":
+					walkPath(scopePage, obj.PathObject, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+				case "ImageObject":
+					if obj.ImageObject != nil {
+						walkClips(scopePage, obj.ImageObject.Clips, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+					}
+				case "CompositeObject":
+					walkComposite(scopePage, obj.CompositeObject, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+				}
+			}
+			return
+		}
+		for i := range texts {
+			walkText(scopePage, &texts[i], extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+		for i := range paths {
+			walkPath(scopePage, &paths[i], extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+		for i := range images {
+			walkClips(scopePage, images[i].Clips, extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+		for i := range composites {
+			walkComposite(scopePage, &composites[i], extraResLinks, extraRes, scopeSeen, visitedComp, depth)
+		}
+		for i := range blocks {
+			block := &blocks[i]
+			walkObjects(scopePage, block.Objects, block.TextObject, block.PathObject, block.ImageObject, block.CompositeObject, block.PageBlock, extraResLinks, extraRes, scopeSeen, visitedComp, depth+1)
+		}
+	}
+	visitedTpl := make(map[string]struct{}, 4)
+	var walkPage func(curPage *ofdgo.PageContent, depth int)
+	walkPage = func(curPage *ofdgo.PageContent, depth int) {
+		if curPage == nil || depth > 16 {
+			return
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		for _, ref := range curPage.Template {
+			normID := normalizeTemplateID(ref.TemplateID)
+			if normID == "" {
+				continue
+			}
+			if _, done := visitedTpl[normID]; done {
+				continue
+			}
+			visitedTpl[normID] = struct{}{}
+			tpl, ok := lookupTemplate(ref.TemplateID)
+			if !ok || s.Reader == nil {
+				continue
+			}
+			tplPage, err := s.Reader.PageContentContext(ctx, ofdgo.Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+			if err != nil || tplPage == nil {
+				continue
+			}
+			walkPage(tplPage, depth+1)
+		}
+		scopeSeen := make(map[string]struct{}, 8)
+		visitedComp := make(map[string]struct{}, 4)
+		for i := range curPage.Content.Layer {
+			layer := &curPage.Content.Layer[i]
+			walkObjects(curPage, layer.Objects, layer.TextObject, layer.PathObject, layer.ImageObject, layer.CompositeObject, layer.PageBlock, curPage.PageRes, nil, scopeSeen, visitedComp, depth)
+		}
+	}
+	walkPage(page, 0)
+	slices.Sort(used)
+	return used
 }
 
 // clearSVGFonts 清空当前会话缓存的页面字体数据及LRU顺序
@@ -9238,7 +9775,11 @@ func (s *session) retainPageSVGFonts(fonts map[string][]byte, keep map[string]bo
 		s.svgFontBytes += int64(len(data))
 		s.touchSVGFont(name)
 	}
-	if s.svgFontBytes <= sessionSVGFontCacheBytes {
+	budget := s.svgFontBudget
+	if budget <= 0 {
+		budget = sessionSVGFontCacheBytes
+	}
+	if s.svgFontBytes <= budget {
 		return
 	}
 	kept := s.svgFontOrder[:0]
@@ -9247,7 +9788,7 @@ func (s *session) retainPageSVGFonts(fonts map[string][]byte, keep map[string]bo
 		if !exists {
 			continue
 		}
-		if s.svgFontBytes > sessionSVGFontCacheBytes && !keep[name] && len(fonts[name]) == 0 {
+		if s.svgFontBytes > budget && !keep[name] && len(fonts[name]) == 0 {
 			delete(s.svgFonts, name)
 			s.svgFontBytes -= int64(len(data))
 			continue
@@ -9258,6 +9799,119 @@ func (s *session) retainPageSVGFonts(fonts map[string][]byte, keep map[string]bo
 		s.svgFontOrder[i] = ""
 	}
 	s.svgFontOrder = kept
+}
+
+// shrinkSVGFonts 将页面SVG字体缓存水位收敛至指定上限并按LRU淘汰旧条目
+// 入参: budget 目标字节上限
+func (s *session) shrinkSVGFonts(budget int64) {
+	if s == nil {
+		return
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	s.svgFontMu.Lock()
+	defer s.svgFontMu.Unlock()
+	s.svgFontBudget = budget
+	if s.svgFontBytes <= budget {
+		return
+	}
+	kept := s.svgFontOrder[:0]
+	for _, name := range s.svgFontOrder {
+		data, exists := s.svgFonts[name]
+		if !exists {
+			continue
+		}
+		if s.svgFontBytes > budget {
+			delete(s.svgFonts, name)
+			s.svgFontBytes -= int64(len(data))
+			continue
+		}
+		kept = append(kept, name)
+	}
+	for i := len(kept); i < len(s.svgFontOrder); i++ {
+		s.svgFontOrder[i] = ""
+	}
+	s.svgFontOrder = kept
+}
+
+// restoreSVGFontBudget 恢复页面SVG字体缓存的默认字节水位
+func (s *session) restoreSVGFontBudget() {
+	if s == nil {
+		return
+	}
+	s.svgFontMu.Lock()
+	s.svgFontBudget = sessionSVGFontCacheBytes
+	s.svgFontMu.Unlock()
+}
+
+// shrinkTextCache 按最久未使用顺序淘汰页面文字缓存直至降至目标字节水位
+// 入参: budget 目标字节上限
+func (s *session) shrinkTextCache(budget int64) {
+	if s == nil || s.textCache == nil {
+		return
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	type textEntry struct {
+		index int
+		size  int64
+	}
+	var entries []textEntry
+	var total int64
+	s.textCache.Range(func(index int, text *ofdgo.PageText) bool {
+		if text == nil {
+			return true
+		}
+		sz := text.MemorySize() + 128
+		total += sz
+		entries = append(entries, textEntry{index: index, size: sz})
+		return true
+	})
+	if total <= budget {
+		return
+	}
+	for _, item := range entries {
+		if total <= budget {
+			break
+		}
+		s.textCache.Delete(item.index)
+		total -= item.size
+	}
+}
+
+// shrinkCaches 将会话各类派生缓存水位安全收敛至默认上限的四分之一，不丢失文档或编辑状态
+func (s *session) shrinkCaches() {
+	if s == nil {
+		return
+	}
+	if s.pageCache != nil {
+		s.pageCache.shrinkTo(max(int64(1), sessionPageCacheBytes/4))
+	}
+	if s.editorObjCache != nil {
+		s.editorObjCache.shrinkTo(max(int64(1), editorObjectCacheBytes/4))
+	}
+	s.shrinkSVGFonts(max(int64(1), sessionSVGFontCacheBytes/4))
+	s.shrinkTextCache(max(int64(1), sessionTextCacheBytes/4))
+	s.cacheShrunk.Store(true)
+}
+
+// restoreCaches 在会话重新活跃或开始渲染时将缓存水位无感恢复至默认上限
+func (s *session) restoreCaches() {
+	if s == nil || !s.cacheShrunk.Load() {
+		return
+	}
+	if !s.cacheShrunk.CompareAndSwap(true, false) {
+		return
+	}
+	if s.pageCache != nil {
+		s.pageCache.restoreBudget(sessionPageCacheBytes)
+	}
+	if s.editorObjCache != nil {
+		s.editorObjCache.restoreBudget(editorObjectCacheBytes)
+	}
+	s.restoreSVGFontBudget()
 }
 
 // tryLockFontScan 非阻塞尝试获取字体扫描状态互斥锁，未配置互斥锁时直接返回true
@@ -9777,6 +10431,7 @@ func (s *session) pageContent(index int) (*ofdgo.PageContent, error) {
 	if s == nil || s.Reader == nil || s.Renderer == nil || s.doc == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
+	s.restoreCaches()
 	if page, ok := s.cachedPage(index); ok {
 		return page, nil
 	}
@@ -10362,6 +11017,47 @@ func (c *editorObjectCache) evictLocked(protectIndex int) {
 	}
 }
 
+// shrinkTo 将编辑态对象缓存字节上限收敛至目标水位并按LRU淘汰旧页条目
+// 入参: budget 目标字节上限
+func (c *editorObjectCache) shrinkTo(budget int64) {
+	if c == nil {
+		return
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.maxBytes = budget
+	for c.totalBytes > c.maxBytes && len(c.order) > 0 {
+		victim := c.order[0]
+		copy(c.order[0:], c.order[1:])
+		c.order = c.order[:len(c.order)-1]
+		if entry := c.pages[victim]; entry != nil {
+			c.totalBytes -= entry.bytes
+			delete(c.pages, victim)
+		}
+		if snap := c.snapshots[victim]; snap != nil {
+			c.totalBytes -= snap.bytes
+			delete(c.snapshots, victim)
+		}
+	}
+}
+
+// restoreBudget 恢复编辑态对象缓存的字节预算上限
+// 入参: budget 恢复后的字节预算
+func (c *editorObjectCache) restoreBudget(budget int64) {
+	if c == nil {
+		return
+	}
+	if budget <= 0 {
+		budget = editorObjectCacheBytes
+	}
+	c.mu.Lock()
+	c.maxBytes = budget
+	c.mu.Unlock()
+}
+
 // delete 移除指定页面的编辑态几何与整页快照缓存条目，避免删空页后旧条目滞留
 // 入参: index 页面索引
 func (c *editorObjectCache) delete(index int) {
@@ -10541,11 +11237,11 @@ func (c *sharedPageCache) put(index int, page *ofdgo.PageContent) {
 		return
 	}
 	size := estimatePageContentBytes(page)
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.budget > 0 && size > c.budget {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = make(map[int]*pageCacheEntry)
 	}
@@ -10620,6 +11316,34 @@ func (c *sharedPageCache) touchLocked(entry *pageCacheEntry) {
 			return
 		}
 	}
+}
+
+// shrinkTo 将共享页面缓存预算收敛至目标水位并按LRU淘汰旧页
+// 入参: budget 目标字节预算
+func (c *sharedPageCache) shrinkTo(budget int64) {
+	if c == nil {
+		return
+	}
+	if budget < 1 {
+		budget = 1
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.budget = budget
+	for c.bytes > c.budget && len(c.order) > 0 {
+		c.evictLocked()
+	}
+}
+
+// restoreBudget 恢复共享页面缓存的字节预算上限
+// 入参: budget 恢复后的字节预算
+func (c *sharedPageCache) restoreBudget(budget int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.budget = budget
+	c.mu.Unlock()
 }
 
 // evictLocked 在持锁状态下淘汰最久未使用的队头条目
@@ -11852,6 +12576,7 @@ func (e *businessEngine) replaceSourceReader(reader *ofdgo.Reader) error {
 	}
 	next.fontFS = previous.fontFS
 	next.sourceFontFS = previous.sourceFontFS
+	next.appliedFonts = previous.cloneAppliedFonts()
 	next.sourceFormat = previous.sourceFormat
 	next.sourceFontNames = previous.sourceFontNames
 	next.sourceSkipHiddenSlides = previous.sourceSkipHiddenSlides
@@ -12129,7 +12854,7 @@ func (e *businessEngine) checkDocument(name string) error {
 	}
 	switch name {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground", "ofdgoPreviewBarcode",
-		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats":
+		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats", "ofdgoShrinkSession":
 		return nil
 	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected", "ofdgoInspectOfficeSource":
 		return nil
@@ -12654,6 +13379,7 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 	if e.currentSession == nil {
 		return nil, fmt.Errorf("ofd document is not opened")
 	}
+	var updatedFonts []string
 	if len(args) > 0 && !isNilValue(args[0]) {
 		fonts, err := e.fontsFromJS(args[0])
 		if err != nil {
@@ -12663,10 +13389,12 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 		if e.source != nil && e.source.lazyFontFS != nil {
 			extra = append(extra, e.source.lazyFontFS)
 		}
-		if err := e.currentSession.setFonts(fonts, extra...); err != nil {
+		var changed bool
+		updatedFonts, changed, err = e.currentSession.setFontsDiff(fonts, extra...)
+		if err != nil {
 			return nil, err
 		}
-		if e.currentEditor != nil {
+		if changed && e.currentEditor != nil {
 			e.syncEditorFontFS(e.currentEditor, e.currentSession.fontFS, e.currentSession.sourceFontFS)
 		}
 	}
@@ -12722,7 +13450,23 @@ func (e *businessEngine) configureDocument(args []platformValue) (any, error) {
 			}
 		}
 	}
-	return e.currentSession.summary(nil), nil
+	summary := e.currentSession.summary(nil)
+	if len(updatedFonts) > 0 {
+		summary.UpdatedFonts = updatedFonts
+	}
+	return summary, nil
+}
+
+// shrinkSession 收敛当前后台标签页会话的派生缓存水位至四分之一，不丢失文档或编辑状态
+// 入参: args 忽略参数
+// 返回: any 收缩状态摘要, error 错误信息
+func (e *businessEngine) shrinkSession(args []platformValue) (any, error) {
+	if e.currentSession == nil {
+		return map[string]any{"shrunk": false}, nil
+	}
+	e.currentSession.clearBackendRenderers()
+	e.currentSession.shrinkCaches()
+	return map[string]any{"shrunk": true}, nil
 }
 
 // compatibilityFromJS 解析并校验来自前端的非标准兼容选项
@@ -12838,6 +13582,7 @@ func (e *businessEngine) setCompatibility(args []platformValue) (any, error) {
 				nextSession.Renderer.SetSVGPathMerge(svgPathMerge)
 				nextSession.fontFS = fontFS
 				nextSession.sourceFontFS = sourceFontFS
+				nextSession.appliedFonts = s.cloneAppliedFonts()
 				nextSession.sourceEncryptedCert = s.sourceEncryptedCert
 				nextSession.sourceCertReencrypt = s.sourceCertReencrypt
 				nextSession.editorEncryptionSet = s.editorEncryptionSet
@@ -14161,6 +14906,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 	if _, err := e.currentSession.setBackend(backend); err != nil {
 		return DirectRenderPageResult{}, err
 	}
+	e.currentSession.restoreCaches()
 	if e.currentEditor != nil && e.currentSession.editing {
 		if err := e.ensureEditorPreviewPage(ctx, pageIndex); err != nil {
 			return DirectRenderPageResult{}, err
@@ -14281,6 +15027,10 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 	for i, image := range page.Images {
 		images[i] = DirectRenderImage{Name: image.Name, MIME: image.MIME, Bytes: image.Data}
 	}
+	usedFonts := page.UsedFonts
+	if usedFonts == nil {
+		usedFonts = []string{}
+	}
 	return DirectRenderPageResult{
 		OK:              true,
 		Index:           page.Index,
@@ -14307,6 +15057,7 @@ func (e *businessEngine) renderPageTyped(args []platformValue) (DirectRenderPage
 		Objects:         objects,
 		Fonts:           fonts,
 		Images:          images,
+		UsedFonts:       usedFonts,
 	}, nil
 }
 
@@ -14330,6 +15081,10 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 	for i, image := range typed.Images {
 		images[i] = map[string]any{"name": image.Name, "mime": image.MIME, "bytes": image.Bytes}
 	}
+	usedFonts := make([]any, len(typed.UsedFonts))
+	for i, name := range typed.UsedFonts {
+		usedFonts[i] = name
+	}
 	result := map[string]any{
 		"previewOnly": typed.PreviewOnly,
 		"annotations": typed.AnnotationsJSON,
@@ -14341,6 +15096,7 @@ func (e *businessEngine) renderPage(args []platformValue) (any, error) {
 		"links":       typed.Links,
 		"fonts":       fonts,
 		"images":      images,
+		"usedFonts":   usedFonts,
 		"text":        typed.TextJSON,
 	}
 	if typed.BitmapMode {
@@ -18843,6 +19599,7 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoPackFiles":                  e.packFiles,
 		"ofdgoOutputFormats":              func([]platformValue) (any, error) { return ofdgo.OutputFormats(), nil },
 		"ofdgoMemoryStats":                func([]platformValue) (any, error) { return readMemoryStats(), nil },
+		"ofdgoShrinkSession":              e.shrinkSession,
 		"ofdgoConfigure":                  e.configureDocument,
 		"ofdgoSetCompatibility":           e.setCompatibility,
 		"ofdgoDocumentInfo":               e.documentInfo,

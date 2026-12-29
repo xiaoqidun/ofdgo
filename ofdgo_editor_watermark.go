@@ -224,7 +224,7 @@ func (e *Editor) AddWatermarks(ctx context.Context, indexes []int, object Graphi
 			selected := make([]Page, 0, len(indexes))
 			for _, index := range indexes {
 				if isUnloadedSourcePage(edit.pages[index]) {
-					if src := edit.source.pages[edit.pages[index].ID]; src != nil {
+					if src := edit.source.page(edit.pages[index].ID); src != nil {
 						selected = append(selected, src.ref)
 					}
 				}
@@ -442,7 +442,7 @@ func (e *Editor) watermarkPageScope(ctx context.Context, index int) ([]*parsedRe
 		return scope, nil
 	}
 	if e.originalPage(index) {
-		if source := e.source.pages[e.pages[index].ID]; source != nil {
+		if source := e.source.page(e.pages[index].ID); source != nil {
 			header, err := e.source.reader.readPageHeaderContext(ctx, source.ref)
 			if err != nil {
 				return nil, err
@@ -463,7 +463,7 @@ func (e *Editor) watermarkPageMeta(ctx context.Context, index int) ([]*parsedRes
 	if err := ctx.Err(); err != nil {
 		return nil, PageArea{}, err
 	}
-	if e.source == nil || e.source.fromNew && e.source.pages[e.pages[index].ID] == nil {
+	if e.source == nil || e.source.fromNew && e.source.page(e.pages[index].ID) == nil {
 		area := e.pages[index].Area
 		if area == (PageArea{}) && len(e.pages) > 0 {
 			area = e.pages[0].Area
@@ -479,7 +479,7 @@ func (e *Editor) watermarkPageMeta(ctx context.Context, index int) ([]*parsedRes
 		}
 		return scope, area, nil
 	}
-	source := e.source.pages[e.pages[index].ID]
+	source := e.source.page(e.pages[index].ID)
 	if source == nil {
 		area, err := reader.resolvePageAreaContext(ctx, e.pages[index].Area, e.pages[index].Template)
 		if err != nil {

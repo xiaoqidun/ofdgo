@@ -3346,6 +3346,10 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 	var pageSizes []htmlPageSizeDef
 	rendered := make([]htmlRenderedSVGPage, 0, len(pages))
 	hasAnyNotes := false
+	renderCtx := ctx
+	if len(pages) > 1 {
+		renderCtx = withBatchVectorExport(ctx)
+	}
 	var svgBuf bytes.Buffer
 	for i, pg := range pages {
 		if err := ctx.Err(); err != nil {
@@ -3364,7 +3368,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		wMM := max(box.W, 1.0)
 		hMM := max(box.H, 1.0)
 		svgBuf.Reset()
-		res, err := r.RenderPreviewContext(ctx, content, &svgBuf, PreviewOptions{
+		res, err := r.RenderPreviewContext(renderCtx, content, &svgBuf, PreviewOptions{
 			KnownResources:    knownRes,
 			ReadOnlyResources: true,
 			IDPrefix:          "p" + strconv.Itoa(i) + "_",
@@ -3392,7 +3396,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		} else {
 			untrustedRaw := bytes.Clone(svgBuf.Bytes())
 			svgBuf.Reset()
-			rasterRes, rErr := r.RenderPreviewContext(ctx, content, &svgBuf, PreviewOptions{
+			rasterRes, rErr := r.RenderPreviewContext(renderCtx, content, &svgBuf, PreviewOptions{
 				Raster:            true,
 				KnownResources:    knownRes,
 				ReadOnlyResources: true,

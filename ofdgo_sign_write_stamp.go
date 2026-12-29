@@ -321,7 +321,7 @@ func (e *Editor) SignatureStampCapabilities(page int, path ObjectPath) (ObjectCa
 	if err := validateSignatureStampPath(path); err != nil {
 		return ObjectCapabilities{}, err
 	}
-	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
+	if e.source == nil || e.source.page(e.pages[page].ID) == nil {
 		return ObjectCapabilities{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 	}
 	reader := e.source.reader
@@ -363,7 +363,7 @@ func (e *Editor) PageSignatureStampCapabilities(page int) ([]SignatureStampCapab
 	if page < 0 || page >= len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", page)
 	}
-	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
+	if e.source == nil || e.source.page(e.pages[page].ID) == nil {
 		return []SignatureStampCapability{}, nil
 	}
 	reader := e.source.reader
@@ -445,7 +445,7 @@ func (e *Editor) PageSignatureStampDetails(ctx context.Context, page int) ([]Sig
 	if page < 0 || page >= len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", page)
 	}
-	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
+	if e.source == nil || e.source.page(e.pages[page].ID) == nil {
 		return []SignatureStampDetail{}, nil
 	}
 	reader := e.source.reader
@@ -939,7 +939,7 @@ func (e *Editor) signatureStampContext(ctx context.Context, page int, path Objec
 	if err := validateSignatureStampPath(path); err != nil {
 		return Stamp{}, err
 	}
-	if e.source == nil || e.source.pages[e.pages[page].ID] == nil {
+	if e.source == nil || e.source.page(e.pages[page].ID) == nil {
 		return Stamp{}, fmt.Errorf("signature appearance not found: %s/%s", path.Signature, path.ID)
 	}
 	reader := e.source.reader

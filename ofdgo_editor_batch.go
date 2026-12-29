@@ -917,7 +917,7 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 	layers := copyEditorPage(e.pages[page]).Content.Layer
 	target := 0
 	if e.originalPage(page) {
-		target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
+		target = len(e.source.page(e.pages[page].ID).original.Content.Layer)
 	}
 	if target < len(layers) {
 		target = len(layers) - 1
@@ -1002,10 +1002,10 @@ func (e *Editor) objectOrderIndexes(page int, layer *Layer, id string) (*editorX
 // 返回: map[string]*editorXML 原节点映射
 func (e *Editor) objectOrderNodes(page int, layer *Layer) map[string]*editorXML {
 	if e.originalPage(page) {
-		source := e.source.pages[e.pages[page].ID]
+		source := e.source.page(e.pages[page].ID)
 		if source != nil && source.original != nil && source.root == nil {
 			_ = e.ensureSourcePageXMLContext(context.Background(), page)
-			source = e.source.pages[e.pages[page].ID]
+			source = e.source.page(e.pages[page].ID)
 		}
 		if source != nil && source.original != nil && slices.ContainsFunc(source.original.Content.Layer, func(original Layer) bool { return original.ID == layer.ID }) {
 			return source.nodes
@@ -1054,11 +1054,11 @@ func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 	var source *editorSourcePage
 	var origins map[string]*editorObjectOrigin
 	if e.source != nil {
-		reader, source = e.source.reader, e.source.pages[before.ID]
+		reader, source = e.source.reader, e.source.page(before.ID)
 		if source != nil && source.original != nil {
 			if source.root == nil {
 				_ = e.ensureSourcePageXMLContext(context.Background(), page)
-				source = e.source.pages[before.ID]
+				source = e.source.page(before.ID)
 			}
 			origins = make(map[string]*editorObjectOrigin, len(source.nodes))
 			for id := range source.nodes {
@@ -1068,8 +1068,8 @@ func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 	}
 	apply := func(e *Editor, layers []Layer) {
 		if source != nil && source.original != nil && e.source != nil && e.source.reader == reader && e.pages[page].ID == before.ID {
-			if current := e.source.pages[before.ID]; current != nil && current.original == nil {
-				e.source.pages[before.ID] = source
+			if current := e.source.page(before.ID); current != nil && current.original == nil {
+				e.source.setPage(before.ID, source)
 				for id, origin := range origins {
 					e.source.origins[id] = origin
 				}
@@ -1362,7 +1362,7 @@ func (e *Editor) pageActiveCompositeResources(page int, excludeIDs map[string]bo
 		return active
 	}
 	if e.source != nil && e.source.reader != nil {
-		if srcPage := e.source.pages[e.pages[page].ID]; srcPage != nil {
+		if srcPage := e.source.page(e.pages[page].ID); srcPage != nil {
 			if raw, err := e.source.reader.readFileView(e.source.reader.ResPath(srcPage.ref.BaseLoc)); err == nil && bytes.Contains(raw, []byte("CompositeObject")) {
 				if root, parseErr := parseEditorXML(raw); parseErr == nil {
 					var walk func(*editorXML)
@@ -1741,10 +1741,12 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 			objects[i].CompositeObject.ID = id
 		}
 	}
+	prevRev := e.revision
+	canKeepPrecollect := e.precollectedFontValid && e.precollectedFontRevision == prevRev && !e.materializingPending && e.source == nil && len(e.origins) == 0
 	layers := copyEditorPage(e.pages[page]).Content.Layer
 	target := 0
 	if e.originalPage(page) {
-		target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
+		target = len(e.source.page(e.pages[page].ID).original.Content.Layer)
 	}
 	if target < len(layers) {
 		target = len(layers) - 1
@@ -1765,5 +1767,19 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 		layers[target].Objects = append(layers[target].Objects, objects...)
 	}
 	e.replacePreparedLayers(page, layers)
+	if canKeepPrecollect {
+		ok, err := e.collectPrecollectedObjects(ctx, objects)
+		if err != nil {
+			e.precollectedFontValid = false
+			return err
+		}
+		if ok {
+			e.precollectedFontRevision = e.revision
+		} else {
+			e.precollectedFontValid = false
+		}
+	} else {
+		e.precollectedFontValid = false
+	}
 	return nil
 }

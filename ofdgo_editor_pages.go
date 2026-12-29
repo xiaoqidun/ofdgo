@@ -455,9 +455,10 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 	if removed == nil {
 		removed = make(map[string]bool)
 	}
-	for id := range e.source.pages {
+	e.source.forEachPage(func(id string, _ *editorSourcePage) bool {
 		removed[editorResourceID(id)] = true
-	}
+		return true
+	})
 	for id := range e.source.annotationPages {
 		removed[editorResourceID(id)] = true
 	}
@@ -1721,7 +1722,7 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 	}
 	for pi := range e.pages {
 		if e.source != nil && isUnloadedSourcePage(e.pages[pi]) {
-			srcPage := e.source.pages[e.pages[pi].ID]
+			srcPage := e.source.page(e.pages[pi].ID)
 			if srcPage == nil {
 				continue
 			}
@@ -1744,7 +1745,7 @@ func (e *Editor) transformPageDestinationsBatch(targets map[string]Matrix) error
 		}
 		if e.source != nil && e.source.reader != nil && len(p.PageRes) > 0 {
 			pagePath := e.source.reader.documentRoot
-			if srcPage := e.source.pages[p.ID]; srcPage != nil {
+			if srcPage := e.source.page(p.ID); srcPage != nil {
 				pagePath = e.source.reader.ResPath(srcPage.ref.BaseLoc)
 			}
 			for _, res := range p.PageRes {

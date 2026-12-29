@@ -1177,6 +1177,13 @@ func (r *Renderer) cachedImageResource(resPath string) (image.Image, error) {
 		if !r.gfxSurfaceCache().isSeen(resPath) {
 			return r.readImageResource(resPath)
 		}
+	} else if batchVectorExportFromContext(r.pageContext) && !r.renderingTemplate {
+		if img, ok := r.imageCache.get(resPath); ok {
+			return img, nil
+		}
+		if !r.gfxSurfaceCache().markAndCheckShared(resPath) {
+			return r.readImageResource(resPath)
+		}
 	}
 	_ = r.imageBudget()
 	return r.imageCache.load(r.pageContext, resPath, func() (image.Image, int, error) {

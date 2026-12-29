@@ -2506,7 +2506,7 @@ func (e *Editor) editorMemoryHasPattern() bool {
 			continue
 		}
 		if e.source != nil {
-			if srcPage := e.source.pages[page.ID]; srcPage != nil {
+			if srcPage := e.source.page(page.ID); srcPage != nil {
 				if protectedOutputPath(e.source.reader, e.source.reader.ResPath(srcPage.ref.BaseLoc), e.output.protectedFiles) {
 					continue
 				}
@@ -2732,7 +2732,7 @@ func (e *Editor) prescanSourceOutputResources(ctx context.Context) (bool, error)
 		return false, ctx.Err()
 	}
 	for _, page := range e.pages {
-		srcPage := e.source.pages[page.ID]
+		srcPage := e.source.page(page.ID)
 		if srcPage == nil || srcPage.original != nil {
 			continue
 		}

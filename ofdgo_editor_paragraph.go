@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unsafe"
 
 	"github.com/go-text/typesetting/segmenter"
 )
@@ -93,13 +92,6 @@ type paragraphCandidate struct {
 	synBoldFirstUnitExtra float64
 }
 
-// paragraphSynBoldKey 标识单页段落探测期间按局部资源作用域与字体标识区分的合成粗体缓存键
-type paragraphSynBoldKey struct {
-	scopePtr **parsedRes
-	scopeLen int
-	fontID   string
-}
-
 // paragraphSynBoldLineStats 保存单行在原始坐标系下用于合成粗体与两端对齐判定的样本统计
 type paragraphSynBoldLineStats struct {
 	pairs           int
@@ -119,6 +111,13 @@ type paragraphObstacle struct {
 	bounds   Box
 	isImage  bool
 	isLeader bool
+}
+
+// paragraphObstacleIndex 按Y轴有序组织障碍物并维护前缀最大底边与独立引导符切片以实现O(log M)剪枝
+type paragraphObstacleIndex struct {
+	items      []paragraphObstacle
+	prefixMaxY []float64
+	leaders    []paragraphObstacle
 }
 
 // paragraphLine 表示按基线和列间距聚合后的单个逻辑行段
@@ -749,31 +748,6 @@ func detectParagraphSyntheticBold(lines []paragraphLine) bool {
 	return false
 }
 
-// paragraphSyntheticBold 查询当前局部资源作用域下指定字体是否需要合成粗体并写入单页轻量缓存
-// 入参: fontID 字体标识, cache 单页局部缓存，可为nil
-// 返回: bool 是否需要合成粗体
-func (e *Editor) paragraphSyntheticBold(fontID string, cache map[paragraphSynBoldKey]bool) bool {
-	if cache == nil {
-		synBold, _ := e.richSynthetic(TextFormat{Font: fontID, Bold: true})
-		return synBold
-	}
-	normID := fontID
-	if key := editorResourceID(fontID); key != "" {
-		normID = key
-	}
-	cacheKey := paragraphSynBoldKey{
-		scopePtr: unsafe.SliceData(e.pageScope),
-		scopeLen: len(e.pageScope),
-		fontID:   normID,
-	}
-	if cached, ok := cache[cacheKey]; ok {
-		return cached
-	}
-	synBold, _ := e.richSynthetic(TextFormat{Font: fontID, Bold: true})
-	cache[cacheKey] = synBold
-	return synBold
-}
-
 // objectBoundaryBox 解析对象自身的页面Boundary边界
 // 入参: object 图形对象
 // 返回: Box 对象边界, bool 是否有效
@@ -789,15 +763,66 @@ func objectBoundaryBox(object GraphicObject) (Box, bool) {
 	return box, true
 }
 
+// newParagraphObstacleIndex 构建按bounds.Y排序并含prefixMaxY剪枝表与独立引导符切片的障碍物索引
+// 入参: obstacles 原始障碍物列表
+// 返回: paragraphObstacleIndex 障碍物查询索引
+func newParagraphObstacleIndex(obstacles []paragraphObstacle) paragraphObstacleIndex {
+	if len(obstacles) == 0 {
+		return paragraphObstacleIndex{}
+	}
+	items := make([]paragraphObstacle, 0, len(obstacles))
+	for _, obs := range obstacles {
+		if obs.bounds.W > 0 && obs.bounds.H > 0 {
+			items = append(items, obs)
+		}
+	}
+	if len(items) == 0 {
+		return paragraphObstacleIndex{}
+	}
+	slices.SortFunc(items, func(a, b paragraphObstacle) int {
+		if a.bounds.Y < b.bounds.Y {
+			return -1
+		}
+		if a.bounds.Y > b.bounds.Y {
+			return 1
+		}
+		if a.bounds.X < b.bounds.X {
+			return -1
+		}
+		if a.bounds.X > b.bounds.X {
+			return 1
+		}
+		return 0
+	})
+	prefixMaxY := make([]float64, len(items))
+	var leaders []paragraphObstacle
+	maxBottom := items[0].bounds.Y + items[0].bounds.H
+	for i, obs := range items {
+		bottom := obs.bounds.Y + obs.bounds.H
+		if bottom > maxBottom {
+			maxBottom = bottom
+		}
+		prefixMaxY[i] = maxBottom
+		if obs.isLeader {
+			leaders = append(leaders, obs)
+		}
+	}
+	return paragraphObstacleIndex{items: items, prefixMaxY: prefixMaxY, leaders: leaders}
+}
+
 // hasVerticalBarrier 判断同一行两段文字之间是否存在竖线或图片阻隔
-// 入参: left 左段右边缘, right 右段左边缘, top 行顶, bottom 行底, obstacles 非文本阻隔列表
+// 入参: left 左段右边缘, right 右段左边缘, top 行顶, bottom 行底, obstacles 非文本阻隔索引
 // 返回: bool 是否存在垂直阻隔
-func hasVerticalBarrier(left, right, top, bottom float64, obstacles []paragraphObstacle) bool {
-	if right <= left {
+func hasVerticalBarrier(left, right, top, bottom float64, obstacles *paragraphObstacleIndex) bool {
+	if right <= left || obstacles == nil || len(obstacles.items) == 0 {
+		return false
+	}
+	start, end := obstacles.rangeY(top, bottom)
+	if start >= end {
 		return false
 	}
 	gapBox := Box{X: left, Y: top, W: right - left, H: bottom - top}
-	for _, obs := range obstacles {
+	for _, obs := range obstacles.items[start:end] {
 		if !boxesIntersect(obs.bounds, gapBox) {
 			continue
 		}
@@ -812,9 +837,12 @@ func hasVerticalBarrier(left, right, top, bottom float64, obstacles []paragraphO
 }
 
 // hasHorizontalBarrier 判断上下两行之间是否存在表格横线、分隔线或插图阻隔
-// 入参: upper 上行, lower 下行, obstacles 非文本阻隔列表
+// 入参: upper 上行, lower 下行, obstacles 非文本阻隔索引
 // 返回: bool 是否存在水平阻隔
-func hasHorizontalBarrier(upper, lower paragraphLine, obstacles []paragraphObstacle) bool {
+func hasHorizontalBarrier(upper, lower paragraphLine, obstacles *paragraphObstacleIndex) bool {
+	if obstacles == nil || len(obstacles.items) == 0 {
+		return false
+	}
 	x1 := math.Min(upper.left, lower.left)
 	x2 := math.Max(upper.right, lower.right)
 	width := x2 - x1
@@ -830,8 +858,12 @@ func hasHorizontalBarrier(upper, lower paragraphLine, obstacles []paragraphObsta
 	if yBottom <= yTop {
 		return false
 	}
+	start, end := obstacles.rangeY(yTop, yBottom)
+	if start >= end {
+		return false
+	}
 	band := Box{X: x1, Y: yTop, W: width, H: yBottom - yTop}
-	for _, obs := range obstacles {
+	for _, obs := range obstacles.items[start:end] {
 		if !boxesIntersect(obs.bounds, band) {
 			continue
 		}
@@ -847,9 +879,9 @@ func hasHorizontalBarrier(upper, lower paragraphLine, obstacles []paragraphObsta
 }
 
 // buildParagraphLines 将同容器候选文字按基线聚类并按列间距和竖向阻隔切分为逻辑行段
-// 入参: candidates 候选文字列表, obstacles 非文本阻隔列表, seedPos 种子在候选中的下标
+// 入参: candidates 候选文字列表, obstacles 非文本阻隔索引, seedPos 种子在候选中的下标
 // 返回: []paragraphLine 按垂直阅读顺序排列的行段列表, int 种子所在行段下标
-func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphObstacle, seedPos int) ([]paragraphLine, int) {
+func buildParagraphLines(candidates []paragraphCandidate, obstacles *paragraphObstacleIndex, seedPos int) ([]paragraphLine, int) {
 	var singles, multis []int
 	for i, c := range candidates {
 		if c.multiLine {
@@ -883,25 +915,32 @@ func buildParagraphLines(candidates []paragraphCandidate, obstacles []paragraphO
 	}
 	var entries []lineEntry
 	hasAdjacentLeader := func(b Box, size float64) bool {
+		if obstacles == nil || len(obstacles.leaders) == 0 {
+			return false
+		}
 		reach := math.Max(size*4.0, 6.0)
-		for _, obs := range obstacles {
-			if !obs.isLeader {
+		bBottom := b.Y + b.H
+		boxRight := b.X + b.W
+		for _, obs := range obstacles.leaders {
+			if obs.bounds.Y >= bBottom {
+				break
+			}
+			if obs.bounds.Y+obs.bounds.H <= b.Y {
 				continue
 			}
-			overlapY := math.Min(b.Y+b.H, obs.bounds.Y+obs.bounds.H) - math.Max(b.Y, obs.bounds.Y)
+			overlapY := math.Min(bBottom, obs.bounds.Y+obs.bounds.H) - math.Max(b.Y, obs.bounds.Y)
 			minH := math.Min(b.H, obs.bounds.H)
 			if minH <= 0 || overlapY < minH*0.5 {
 				continue
 			}
 			obsRight := obs.bounds.X + obs.bounds.W
-			boxRight := b.X + b.W
 			if obs.bounds.X < boxRight && obsRight > b.X {
 				return true
 			}
-			if obs.bounds.X >= boxRight && obs.bounds.X-boxRight <= reach && !hasVerticalBarrier(boxRight, obs.bounds.X, math.Min(b.Y, obs.bounds.Y), math.Max(b.Y+b.H, obs.bounds.Y+obs.bounds.H), obstacles) {
+			if obs.bounds.X >= boxRight && obs.bounds.X-boxRight <= reach && !hasVerticalBarrier(boxRight, obs.bounds.X, math.Min(b.Y, obs.bounds.Y), math.Max(bBottom, obs.bounds.Y+obs.bounds.H), obstacles) {
 				return true
 			}
-			if b.X >= obsRight && b.X-obsRight <= reach && !hasVerticalBarrier(obsRight, b.X, math.Min(b.Y, obs.bounds.Y), math.Max(b.Y+b.H, obs.bounds.Y+obs.bounds.H), obstacles) {
+			if b.X >= obsRight && b.X-obsRight <= reach && !hasVerticalBarrier(obsRight, b.X, math.Min(b.Y, obs.bounds.Y), math.Max(bBottom, obs.bounds.Y+obs.bounds.H), obstacles) {
 				return true
 			}
 		}
@@ -1118,9 +1157,9 @@ func endsWithSentencePunctuation(text string) bool {
 }
 
 // expandParagraphLines 从种子行段向上和向下贪心聚合属于同一逻辑段落的相邻行段
-// 入参: lines 全容器逻辑行段列表, seedLine 种子行段下标, obstacles 非文本阻隔列表, usedLines 可选已归属行段标记
+// 入参: lines 全容器逻辑行段列表, seedLine 种子行段下标, obstacles 非文本阻隔索引, usedLines 可选已归属行段标记
 // 返回: []paragraphLine 按从上到下排列的段落行段列表, []int 选中行段在lines中的下标列表
-func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles []paragraphObstacle, usedLines []bool) ([]paragraphLine, []int) {
+func expandParagraphLines(lines []paragraphLine, seedLine int, obstacles *paragraphObstacleIndex, usedLines []bool) ([]paragraphLine, []int) {
 	selected := []paragraphLine{lines[seedLine]}
 	selectedIdxs := []int{seedLine}
 	paraLeft := lines[seedLine].minLeft
@@ -1662,6 +1701,58 @@ func paragraphReflowWidth(lines []paragraphLine, softWrapped []bool, paraLeft, p
 	return width
 }
 
+// rangeY 通过两次二分查找剪枝定位与垂直区间(yTop, yBottom)可能重叠的障碍物切片范围
+// 入参: yTop 区间顶边, yBottom 区间底边
+// 返回: int 起始下标, int 结束下标(不含)
+func (idx *paragraphObstacleIndex) rangeY(yTop, yBottom float64) (int, int) {
+	if idx == nil || len(idx.items) == 0 || yBottom <= yTop {
+		return 0, 0
+	}
+	lo, hi := 0, len(idx.items)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if idx.items[mid].bounds.Y < yBottom {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	end := lo
+	if end == 0 || idx.prefixMaxY[end-1] <= yTop {
+		return 0, 0
+	}
+	lo, hi = 0, end
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if idx.prefixMaxY[mid] <= yTop {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, end
+}
+
+// paragraphSyntheticBold 查询当前局部资源作用域下指定字体是否需要合成粗体并写入局部缓存
+// 入参: fontID 字体标识, cache 当前资源作用域局部缓存，可为nil
+// 返回: bool 是否需要合成粗体
+func (e *Editor) paragraphSyntheticBold(fontID string, cache map[string]bool) bool {
+	if cache == nil {
+		synBold, _ := e.richSynthetic(TextFormat{Font: fontID, Bold: true})
+		return synBold
+	}
+	normID := fontID
+	if key := editorResourceID(fontID); key != "" {
+		normID = key
+	}
+	if cached, ok := cache[normID]; ok {
+		return cached
+	}
+	synBold, _ := e.richSynthetic(TextFormat{Font: fontID, Bold: true})
+	cache[normID] = synBold
+	return synBold
+}
+
 // DetectTextParagraph 从指定文字对象出发自动探测同容器内逻辑段落并生成流式富文本
 // 仅聚合水平正向、无阻隔且Z序安全的文本对象，独立单行或无法聚合时安全回退为单对象段落
 // 入参: page 页面索引, seed 种子文字对象路径（支持页面顶层及复合对象内部）
@@ -1716,6 +1807,7 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 		layer        *Layer
 		indexes      []int
 		obstacles    []paragraphObstacle
+		obsIndex     paragraphObstacleIndex
 		lines        []paragraphLine
 		lineByID     map[string]int
 		candByID     map[string]paragraphCandidate
@@ -1723,7 +1815,7 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 		hasTextSeeds bool
 	}
 	var batches []containerBatch
-	synBoldCache := make(map[paragraphSynBoldKey]bool, 8)
+	synBoldCache := make(map[string]bool, 8)
 	for li := range content.Content.Layer {
 		layer := &content.Content.Layer[li]
 		nodes := e.objectOrderNodes(page, layer)
@@ -1806,7 +1898,8 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				continue
 			}
 			if len(candidates) > 0 {
-				batch.lines, _ = buildParagraphLines(candidates, batch.obstacles, -1)
+				batch.obsIndex = newParagraphObstacleIndex(batch.obstacles)
+				batch.lines, _ = buildParagraphLines(candidates, &batch.obsIndex, -1)
 				batch.lineByID = make(map[string]int, len(candidates))
 				batch.candByID = make(map[string]paragraphCandidate, len(candidates))
 				for lineIdx, line := range batch.lines {
@@ -1894,7 +1987,7 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				result = append(result, paragraph)
 				continue
 			}
-			selectedLines, selectedIdxs := expandParagraphLines(batch.lines, lineIdx, batch.obstacles, usedLines)
+			selectedLines, selectedIdxs := expandParagraphLines(batch.lines, lineIdx, &batch.obsIndex, usedLines)
 			paragraph, err := e.buildTextParagraph(page, nil, selectedLines, batch.candByID[id], analyze)
 			if err != nil {
 				visited[id] = true
@@ -1936,7 +2029,7 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 				continue
 			}
 			seenTpl[tplKey] = true
-			tplParagraphs, err := e.detectTemplateTextParagraphsContext(ctx, page, tplID, &snapshot, &pageCache, synBoldCache, docID, rev)
+			tplParagraphs, err := e.detectTemplateTextParagraphsContext(ctx, page, tplID, &snapshot, &pageCache, docID, rev)
 			if err != nil {
 				return nil, err
 			}
@@ -1979,9 +2072,9 @@ func (e *Editor) DetectTextParagraphsContext(ctx context.Context, page int) ([]T
 }
 
 // detectTemplateTextParagraphsContext 扫描单个模板页内全部可编辑横排散行文字并聚合为互斥逻辑段落
-// 入参: ctx 取消Context, page 页面索引, tplID 模板标识, snapshot 共享只读事务快照, cache 单页共享选区分析缓存, synBoldCache 单页合成粗体局部缓存, docID 文档身份, rev 当前修订号
+// 入参: ctx 取消Context, page 页面索引, tplID 模板标识, snapshot 共享只读事务快照, cache 单页共享选区分析缓存, docID 文档身份, rev 当前修订号
 // 返回: []TextParagraph 模板内探测到的逻辑段落, error 取消错误
-func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page int, tplID string, snapshot *Editor, cache *textSelectionPageCache, synBoldCache map[paragraphSynBoldKey]bool, docID editorDocumentIdentity, rev uint64) ([]TextParagraph, error) {
+func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page int, tplID string, snapshot *Editor, cache *textSelectionPageCache, docID editorDocumentIdentity, rev uint64) ([]TextParagraph, error) {
 	_, renderer, _, nodes, cleanup, err := e.compositeScopeContext(ctx, page, ObjectPath{Template: tplID})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -2057,6 +2150,7 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 		}
 		prevScope := e.pageScope
 		e.pageScope = groupScope
+		synBoldCache := make(map[string]bool, 4)
 		var candidates []paragraphCandidate
 		var obstacles []paragraphObstacle
 		var leaderByIdx map[int]paragraphCandidate
@@ -2102,8 +2196,9 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 		var lines []paragraphLine
 		var lineByIdx map[int]int
 		var candByIdx map[int]paragraphCandidate
+		obsIndex := newParagraphObstacleIndex(obstacles)
 		if len(candidates) > 0 {
-			lines, _ = buildParagraphLines(candidates, obstacles, -1)
+			lines, _ = buildParagraphLines(candidates, &obsIndex, -1)
 			lineByIdx = make(map[int]int, len(candidates))
 			candByIdx = make(map[int]paragraphCandidate, len(candidates))
 			for lineIdx, line := range lines {
@@ -2175,7 +2270,8 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 					visited[idx] = true
 					continue
 				}
-				subLines, subSeedLine := buildParagraphLines(filtered, filteredObs, seedPos)
+				filteredObsIdx := newParagraphObstacleIndex(filteredObs)
+				subLines, subSeedLine := buildParagraphLines(filtered, &filteredObsIdx, seedPos)
 				if subSeedLine < 0 {
 					visited[idx] = true
 					continue
@@ -2184,7 +2280,7 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 				if subLines[subSeedLine].hasLeader {
 					chosen = []paragraphLine{singleCandidateLine(filtered[seedPos])}
 				} else {
-					chosen, _ = expandParagraphLines(subLines, subSeedLine, filteredObs, nil)
+					chosen, _ = expandParagraphLines(subLines, subSeedLine, &filteredObsIdx, nil)
 				}
 				paragraph, err := e.buildTextParagraph(page, &tplRoot, chosen, filtered[seedPos], analyze)
 				if err != nil {
@@ -2197,7 +2293,7 @@ func (e *Editor) detectTemplateTextParagraphsContext(ctx context.Context, page i
 				result = append(result, paragraph)
 				continue
 			}
-			selectedLines, selectedIdxs := expandParagraphLines(lines, lineIdx, obstacles, usedLines)
+			selectedLines, selectedIdxs := expandParagraphLines(lines, lineIdx, &obsIndex, usedLines)
 			paragraph, err := e.buildTextParagraph(page, &tplRoot, selectedLines, candByIdx[idx], analyze)
 			if err != nil {
 				visited[idx] = true
@@ -2347,12 +2443,13 @@ func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[str
 		}
 		seedID = seed.ID
 	}
-	synBoldCache := make(map[paragraphSynBoldKey]bool, 8)
+	synBoldCache := make(map[string]bool, 8)
 	candidates, obstacles, seedPos, err := e.collectParagraphCandidates(page, root, seedID, seedIdx, excluded, synBoldCache)
 	if err != nil {
 		return TextParagraph{}, err
 	}
-	lines, seedLine := buildParagraphLines(candidates, obstacles, seedPos)
+	obsIndex := newParagraphObstacleIndex(obstacles)
+	lines, seedLine := buildParagraphLines(candidates, &obsIndex, seedPos)
 	if seedLine < 0 {
 		return TextParagraph{}, fmt.Errorf("seed text object cannot be grouped")
 	}
@@ -2362,14 +2459,14 @@ func (e *Editor) detectTextParagraph(page int, seed ObjectPath, excluded map[str
 	if lines[seedLine].hasLeader {
 		return e.buildTextParagraph(page, root, []paragraphLine{singleCandidateLine(candidates[seedPos])}, candidates[seedPos], analyze)
 	}
-	selectedLines, _ := expandParagraphLines(lines, seedLine, obstacles, nil)
+	selectedLines, _ := expandParagraphLines(lines, seedLine, &obsIndex, nil)
 	return e.buildTextParagraph(page, root, selectedLines, candidates[seedPos], analyze)
 }
 
 // collectParagraphCandidates 收集与种子处于同一直接容器的横排候选文字及非文本阻隔范围
-// 入参: page 页面索引, root 父复合路径（顶层为nil）, seedID 顶层种子标识, seedIdx 内部种子序号, excluded 已归属排除集合, synBoldCache 单页合成粗体局部缓存
+// 入参: page 页面索引, root 父复合路径（顶层为nil）, seedID 顶层种子标识, seedIdx 内部种子序号, excluded 已归属排除集合, synBoldCache 当前资源作用域合成粗体局部缓存
 // 返回: []paragraphCandidate 候选文字, []paragraphObstacle 非文本阻隔, int 种子候选下标, error 错误信息
-func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID string, seedIdx int, excluded map[string]bool, synBoldCache map[paragraphSynBoldKey]bool) ([]paragraphCandidate, []paragraphObstacle, int, error) {
+func (e *Editor) collectParagraphCandidates(page int, root *ObjectPath, seedID string, seedIdx int, excluded map[string]bool, synBoldCache map[string]bool) ([]paragraphCandidate, []paragraphObstacle, int, error) {
 	var candidates []paragraphCandidate
 	var obstacles []paragraphObstacle
 	seedPos := -1
@@ -2541,10 +2638,10 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	return e.makeParagraphCandidateCached(id, index, pos, t, m, nil)
 }
 
-// makeParagraphCandidateCached 验证单个文字对象并使用单页局部合成粗体缓存计算精确页面字形范围与基线信息
-// 入参: id 对象标识, index 序号, pos 容器位置, t 解析后文字对象, m 局部到页面矩阵, synBoldCache 单页合成粗体局部缓存
+// makeParagraphCandidateCached 验证单个文字对象并使用当前资源作用域局部合成粗体缓存计算精确页面字形范围与基线信息
+// 入参: id 对象标识, index 序号, pos 容器位置, t 解析后文字对象, m 局部到页面矩阵, synBoldCache 当前资源作用域合成粗体局部缓存
 // 返回: paragraphCandidate 候选信息, bool 是否可参与段落聚类
-func (e *Editor) makeParagraphCandidateCached(id string, index int, pos ObjectPosition, t TextObject, m Matrix, synBoldCache map[paragraphSynBoldKey]bool) (paragraphCandidate, bool) {
+func (e *Editor) makeParagraphCandidateCached(id string, index int, pos ObjectPosition, t TextObject, m Matrix, synBoldCache map[string]bool) (paragraphCandidate, bool) {
 	if t.ReadDirection != 0 || t.CharDirection != 0 || math.Abs(m.b) > 1e-9 || math.Abs(m.c) > 1e-9 || m.a <= 0 || m.d <= 0 {
 		return paragraphCandidate{}, false
 	}

@@ -114,7 +114,7 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 		}
 	}
 	if selection.source == nil && path.Template == "" && e.source != nil {
-		selection.source = e.source.pages[e.pages[page].ID]
+		selection.source = e.source.page(e.pages[page].ID)
 	}
 	for j, i := range indexes {
 		if i < 0 || i >= len(nodes) || j > 0 && indexes[j-1] == i {

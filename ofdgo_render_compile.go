@@ -103,7 +103,7 @@ func patternTileBoundsValid(startXF, endXF, startYF, endYF float64) bool {
 	return startXF >= minTile && endXF <= maxTile && startYF >= minTile && endYF <= maxTile
 }
 
-// newSemanticCompiler 绑定当前字体和几何能力
+// newSemanticCompiler 绑定当前字体和几何能力，底纹缓存按需惰性构建
 // 入参: r 渲染器
 // 返回: *semanticCompiler 编译器, error 能力错误
 func newSemanticCompiler(r *Renderer) (*semanticCompiler, error) {
@@ -111,7 +111,7 @@ func newSemanticCompiler(r *Renderer) (*semanticCompiler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &semanticCompiler{renderer: r, geometry: geometry, patterns: newRenderCache[patternCellKey, []RasterCommand](nil, 8<<20)}, nil
+	return &semanticCompiler{renderer: r, geometry: geometry}, nil
 }
 
 // rectGfxPath 借用池化PathBuilder构造轴对齐矩形gfxgo.Path
@@ -657,6 +657,15 @@ func acquireCompiledImageSurface(ctx context.Context, img image.Image, resPath s
 // Name 返回页面编译器标识
 // 返回: string 编译器标识
 func (OFDCompiler) Name() string { return "ofd" }
+
+// patternCache 按需惰性构建旧光栅指令路径使用的底纹单元格缓存
+// 返回: *renderCache[patternCellKey, []RasterCommand] 底纹单元格缓存
+func (c *semanticCompiler) patternCache() *renderCache[patternCellKey, []RasterCommand] {
+	if c.patterns == nil {
+		c.patterns = newRenderCache[patternCellKey, []RasterCommand](nil, 8<<20)
+	}
+	return c.patterns
+}
 
 // CompilePage 使用公共OFD语义和配置的字形、几何能力编译页面
 // 入参: ctx 取消上下文, r 渲染器, page 页面

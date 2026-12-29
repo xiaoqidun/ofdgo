@@ -735,12 +735,16 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 		src.sharedBackendMu.RLock()
 		resCache, _ := src.sharedBackendStates[svgResourceCacheKey{}].(*renderCache[svgImageResourceKey, SVGImage])
 		idxCache, _ := src.sharedBackendStates[svgImageIndexCacheKey{}].(*renderCache[svgImageIndexKey, svgImageIndexEntry])
+		var compactCache *shardedSVGCompactGlyphCache
+		if sameFontsBackend {
+			compactCache, _ = src.sharedBackendStates[svgCompactGlyphCacheKey{}].(*shardedSVGCompactGlyphCache)
+		}
 		var stampCache *renderCache[svgStampKey, *svgStampFragment]
 		if isDefaultStampBackends(r.backends) && isDefaultStampBackends(src.backends) && sameFontsBackend && slices.Equal(r.fontDirs, src.fontDirs) && sameInheritFontFS(r.fontFS, src.fontFS) {
 			stampCache, _ = src.sharedBackendStates[svgStampCacheKey{}].(*renderCache[svgStampKey, *svgStampFragment])
 		}
 		src.sharedBackendMu.RUnlock()
-		if resCache != nil || idxCache != nil || stampCache != nil {
+		if resCache != nil || idxCache != nil || compactCache != nil || stampCache != nil {
 			r.sharedBackendMu.Lock()
 			if r.sharedBackendStates == nil {
 				r.sharedBackendStates = make(map[any]any)
@@ -750,6 +754,9 @@ func (r *Renderer) InheritCache(src *Renderer, sameFonts bool) {
 			}
 			if idxCache != nil {
 				r.sharedBackendStates[svgImageIndexCacheKey{}] = idxCache
+			}
+			if compactCache != nil {
+				r.sharedBackendStates[svgCompactGlyphCacheKey{}] = compactCache
 			}
 			if stampCache != nil {
 				r.sharedBackendStates[svgStampCacheKey{}] = stampCache

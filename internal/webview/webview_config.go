@@ -57,6 +57,7 @@ type applicationIntelligenceProfile struct {
 	Protocol string `json:"protocol"`
 	Endpoint string `json:"endpoint"`
 	Key      string `json:"key"`
+	HasKey   bool   `json:"hasKey,omitempty"`
 	Model    string `json:"model"`
 }
 
@@ -328,6 +329,10 @@ func (h *host) loadConfig() error {
 	}
 	h.configMu.Lock()
 	h.config = cfg
+	h.configGen++
+	h.themeIndexKey = ""
+	h.themeIndexData = nil
+	h.themeIndexETag = ""
 	h.systemDark = sysDark
 	h.systemDarkReady = sysReady
 	h.themeDark = resolveThemeDarkWithSystem(cfg.Appearance.Theme, sysDark)
@@ -341,6 +346,10 @@ func (h *host) loadConfig() error {
 func (h *host) saveConfigLocked(cfg applicationConfig) error {
 	if h.configPath == "" {
 		h.config = cfg
+		h.configGen++
+		h.themeIndexKey = ""
+		h.themeIndexData = nil
+		h.themeIndexETag = ""
 		return nil
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -371,6 +380,10 @@ func (h *host) saveConfigLocked(cfg applicationConfig) error {
 		return err
 	}
 	h.config = cfg
+	h.configGen++
+	h.themeIndexKey = ""
+	h.themeIndexData = nil
+	h.themeIndexETag = ""
 	return nil
 }
 
@@ -391,6 +404,17 @@ func (h *host) queryConfigSnapshot() applicationConfigSnapshot {
 		applicationConfig:    h.queryConfig(),
 		AssociationSupported: guigo.FileAssociationSupported(),
 	}
+}
+
+// initConfigSnapshot 返回用于桌面首页内联注入的脱敏配置快照，剥离全部智能引擎明文API密钥并保留hasKey标记
+// 返回: applicationConfigSnapshot 脱敏后的首页初始化配置快照
+func (h *host) initConfigSnapshot() applicationConfigSnapshot {
+	snapshot := h.queryConfigSnapshot()
+	for i := range snapshot.Intelligence.Profiles {
+		snapshot.Intelligence.Profiles[i].HasKey = snapshot.Intelligence.Profiles[i].Key != ""
+		snapshot.Intelligence.Profiles[i].Key = ""
+	}
+	return snapshot
 }
 
 // setIntelligence 校验并原子保存智能引擎配置

@@ -319,7 +319,7 @@ func (e *Editor) PageTemplates(page int) ([]Template, error) {
 		}
 	}
 	if e.source != nil {
-		if src := e.source.pages[e.pages[page].ID]; src != nil && src.original == nil {
+		if src := e.source.page(e.pages[page].ID); src != nil && src.original == nil {
 			header, err := e.source.reader.readPageHeaderContext(context.Background(), src.ref)
 			if err != nil {
 				return nil, err
@@ -343,7 +343,7 @@ func (e *Editor) TemplateReferences() ([]TemplateReference, error) {
 	if e.source != nil {
 		pending := make([]Page, 0)
 		for i := range e.pages {
-			if src := e.source.pages[e.pages[i].ID]; src != nil && src.original == nil {
+			if src := e.source.page(e.pages[i].ID); src != nil && src.original == nil {
 				pending = append(pending, src.ref)
 			}
 		}
@@ -357,7 +357,7 @@ func (e *Editor) TemplateReferences() ([]TemplateReference, error) {
 	for i := range e.pages {
 		var refs []Template
 		if e.source != nil {
-			if src := e.source.pages[e.pages[i].ID]; src != nil && src.original == nil {
+			if src := e.source.page(e.pages[i].ID); src != nil && src.original == nil {
 				header, err := e.source.reader.readPageHeaderContext(ctx, src.ref)
 				if err != nil {
 					return nil, err
@@ -1113,7 +1113,7 @@ func (e *Editor) canReuseSourceReader() bool {
 		if p.ID != e.source.document.Pages.Page[i].ID {
 			return false
 		}
-		if srcPage := e.source.pages[p.ID]; srcPage != nil && srcPage.original != nil && (srcPage.repaired || !sourcePageUntouched(p, srcPage)) {
+		if srcPage := e.source.page(p.ID); srcPage != nil && srcPage.original != nil && (srcPage.repaired || !sourcePageUntouched(p, srcPage)) {
 			return false
 		}
 	}

@@ -34,6 +34,7 @@ import (
 	"math"
 	"net/url"
 	"path"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1469,6 +1470,370 @@ func readOnlyObjectID(obj ofdgo.GraphicObject) string {
 	return ""
 }
 
+// packEditorPageCapabilities 按页数阈值与稀疏度互斥填充稀疏协议字段或普通PageCapabilities数组
+// 入参: info 待填充的编辑摘要指针, caps 完整能力位掩码切片
+func packEditorPageCapabilities(info *editorInfo, caps []uint) {
+	if len(caps) == 0 {
+		info.PageCapabilities = nil
+		info.PageCapabilityCount = 0
+		info.PageCapabilityDefault = 0
+		info.PageCapabilityOverrides = nil
+		return
+	}
+	if len(caps) <= sparsePageCapabilityThreshold {
+		info.PageCapabilities = caps
+		info.PageCapabilityCount = 0
+		info.PageCapabilityDefault = 0
+		info.PageCapabilityOverrides = nil
+		return
+	}
+	defaultMask := caps[0]
+	var counts map[uint]int
+	bestCount := 0
+	for _, mask := range caps {
+		if counts == nil {
+			counts = make(map[uint]int, 4)
+		}
+		counts[mask]++
+		if counts[mask] > bestCount {
+			bestCount = counts[mask]
+			defaultMask = mask
+		}
+	}
+	diffCount := 0
+	for _, mask := range caps {
+		if mask != defaultMask {
+			diffCount++
+		}
+	}
+	if diffCount*4 < len(caps) {
+		info.PageCapabilities = nil
+		info.PageCapabilityCount = len(caps)
+		info.PageCapabilityDefault = defaultMask
+		if diffCount > 0 {
+			overrides := make(map[int]uint, diffCount)
+			for i, mask := range caps {
+				if mask != defaultMask {
+					overrides[i] = mask
+				}
+			}
+			info.PageCapabilityOverrides = overrides
+		} else {
+			info.PageCapabilityOverrides = nil
+		}
+		return
+	}
+	info.PageCapabilities = caps
+	info.PageCapabilityCount = 0
+	info.PageCapabilityDefault = 0
+	info.PageCapabilityOverrides = nil
+}
+
+// pageLayerTopObjects 提取单层全部顶层图形对象并拒绝含嵌套PageBlock的复杂图层
+// 入参: layer 页面图层
+// 返回: []ofdgo.GraphicObject 顶层对象切片, bool 是否可安全按顶层对象比对
+func pageLayerTopObjects(layer ofdgo.Layer) ([]ofdgo.GraphicObject, bool) {
+	if len(layer.PageBlock) > 0 {
+		return nil, false
+	}
+	if len(layer.Objects) > 0 {
+		return layer.Objects, true
+	}
+	total := len(layer.TextObject) + len(layer.PathObject) + len(layer.ImageObject) + len(layer.CompositeObject)
+	if total == 0 {
+		return nil, true
+	}
+	out := make([]ofdgo.GraphicObject, 0, total)
+	for i := range layer.TextObject {
+		out = append(out, ofdgo.GraphicObject{Type: "TextObject", TextObject: &layer.TextObject[i]})
+	}
+	for i := range layer.PathObject {
+		out = append(out, ofdgo.GraphicObject{Type: "PathObject", PathObject: &layer.PathObject[i]})
+	}
+	for i := range layer.ImageObject {
+		out = append(out, ofdgo.GraphicObject{Type: "ImageObject", ImageObject: &layer.ImageObject[i]})
+	}
+	for i := range layer.CompositeObject {
+		out = append(out, ofdgo.GraphicObject{Type: "CompositeObject", CompositeObject: &layer.CompositeObject[i]})
+	}
+	return out, true
+}
+
+// diffDirtyTopObjects 精确比对单页编辑前后的顶层对象差异，拒绝尺寸模板层结构变更、新增或重排
+// 入参: beforePage 修改前页面内容, afterPage 修改后页面内容
+// 返回: map[string]bool 修改对象集合, []string 修改对象顺序列表, []string 删除对象顺序列表, bool 是否满足安全局部补丁条件
+func diffDirtyTopObjects(beforePage, afterPage *ofdgo.PageContent) (map[string]bool, []string, []string, bool) {
+	if beforePage == nil || afterPage == nil {
+		return nil, nil, nil, false
+	}
+	if beforePage.Area != afterPage.Area || !slices.Equal(beforePage.Template, afterPage.Template) || !slices.Equal(beforePage.PageRes, afterPage.PageRes) {
+		return nil, nil, nil, false
+	}
+	if len(beforePage.Content.Layer) != len(afterPage.Content.Layer) {
+		return nil, nil, nil, false
+	}
+	seenBefore := make(map[string]bool)
+	var modifiedSet map[string]bool
+	var modifiedOrder []string
+	var removedOrder []string
+	for i := range beforePage.Content.Layer {
+		bLayer := beforePage.Content.Layer[i]
+		aLayer := afterPage.Content.Layer[i]
+		if bLayer.ID != aLayer.ID || bLayer.Type != aLayer.Type || bLayer.DrawParam != aLayer.DrawParam {
+			return nil, nil, nil, false
+		}
+		bObjs, okB := pageLayerTopObjects(bLayer)
+		aObjs, okA := pageLayerTopObjects(aLayer)
+		if !okB || !okA {
+			return nil, nil, nil, false
+		}
+		afterIDs := make(map[string]bool, len(aObjs))
+		afterKeys := make([]string, len(aObjs))
+		for k, obj := range aObjs {
+			id, ok := graphicObjectID(obj)
+			if !ok || id == "" || afterIDs[id] {
+				return nil, nil, nil, false
+			}
+			afterIDs[id] = true
+			afterKeys[k] = id
+		}
+		j := 0
+		for _, bObj := range bObjs {
+			bID, ok := graphicObjectID(bObj)
+			if !ok || bID == "" || seenBefore[bID] {
+				return nil, nil, nil, false
+			}
+			seenBefore[bID] = true
+			if !afterIDs[bID] {
+				removedOrder = append(removedOrder, bID)
+				continue
+			}
+			if j >= len(aObjs) || afterKeys[j] != bID {
+				return nil, nil, nil, false
+			}
+			if !reflect.DeepEqual(bObj, aObjs[j]) {
+				if modifiedSet == nil {
+					modifiedSet = make(map[string]bool, dirtyPatchMaxObjects)
+				}
+				modifiedSet[bID] = true
+				modifiedOrder = append(modifiedOrder, bID)
+			}
+			j++
+		}
+		if j != len(aObjs) {
+			return nil, nil, nil, false
+		}
+	}
+	totalDirty := len(modifiedOrder) + len(removedOrder)
+	if totalDirty == 0 || totalDirty > dirtyPatchMaxObjects {
+		return nil, nil, nil, false
+	}
+	return modifiedSet, modifiedOrder, removedOrder, true
+}
+
+// extractDirtySVGFragments 从受控迷你SVG中严格解析顶层defs内容与各data-ofd-object分组片段
+// 入参: svg 迷你页SVG字节, wantIDs 期望提取的对象标识顺序列表
+// 返回: string 合并后的defs内部定义片段, map[string]string 按对象标识索引的完整g片段, bool 是否完整精确匹配
+func extractDirtySVGFragments(svg []byte, wantIDs []string) (string, map[string]string, bool) {
+	n := len(svg)
+	if n == 0 || len(wantIDs) == 0 {
+		return "", nil, false
+	}
+	pos := skipSVGSpaces(svg, 0)
+	if pos >= n || !bytes.HasPrefix(svg[pos:], []byte("<svg")) {
+		return "", nil, false
+	}
+	openEnd, selfClose, ok := findSVGTagEnd(svg, pos)
+	if !ok || selfClose {
+		return "", nil, false
+	}
+	pos = openEnd
+	want := make(map[string]bool, len(wantIDs))
+	for _, id := range wantIDs {
+		want[id] = true
+	}
+	objects := make(map[string]string, len(wantIDs))
+	var defsBuf bytes.Buffer
+	for {
+		pos = skipSVGSpaces(svg, pos)
+		if pos >= n {
+			return "", nil, false
+		}
+		if bytes.HasPrefix(svg[pos:], []byte("</svg>")) {
+			pos = skipSVGSpaces(svg, pos+len("</svg>"))
+			if pos != n {
+				return "", nil, false
+			}
+			break
+		}
+		if bytes.HasPrefix(svg[pos:], []byte("<defs")) && isSVGTagBoundary(svg, pos+len("<defs")) {
+			tagEnd, closed, valid := findSVGTagEnd(svg, pos)
+			if !valid {
+				return "", nil, false
+			}
+			if closed {
+				pos = tagEnd
+				continue
+			}
+			closeIdx := bytes.Index(svg[tagEnd:], []byte("</defs>"))
+			if closeIdx < 0 {
+				return "", nil, false
+			}
+			defsBuf.Write(svg[tagEnd : tagEnd+closeIdx])
+			pos = tagEnd + closeIdx + len("</defs>")
+			continue
+		}
+		if bytes.HasPrefix(svg[pos:], []byte("<g")) && isSVGTagBoundary(svg, pos+len("<g")) {
+			start := pos
+			tagEnd, closed, valid := findSVGTagEnd(svg, pos)
+			if !valid {
+				return "", nil, false
+			}
+			objID, hasObjID := extractSVGAttrValue(svg[start:tagEnd], "data-ofd-object")
+			if !hasObjID || !want[objID] {
+				return "", nil, false
+			}
+			if _, dup := objects[objID]; dup {
+				return "", nil, false
+			}
+			end := tagEnd
+			if !closed {
+				var matched bool
+				end, matched = findBalancedSVGGroupEnd(svg, tagEnd)
+				if !matched {
+					return "", nil, false
+				}
+			}
+			objects[objID] = string(svg[start:end])
+			pos = end
+			continue
+		}
+		return "", nil, false
+	}
+	if len(objects) != len(wantIDs) {
+		return "", nil, false
+	}
+	for _, id := range wantIDs {
+		if objects[id] == "" {
+			return "", nil, false
+		}
+	}
+	return defsBuf.String(), objects, true
+}
+
+// skipSVGSpaces 跳过SVG字节切片当前位置的ASCII空白字符
+// 入参: data SVG字节切片, pos 起始偏移
+// 返回: int 首个非空白字节偏移
+func skipSVGSpaces(data []byte, pos int) int {
+	for pos < len(data) {
+		switch data[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// isSVGTagBoundary 判断标签名后继字符是否为合法空白、斜杠或闭尖括号边界
+// 入参: data SVG字节切片, pos 标签名后首个偏移
+// 返回: bool 是否为标签名边界
+func isSVGTagBoundary(data []byte, pos int) bool {
+	if pos >= len(data) {
+		return false
+	}
+	switch data[pos] {
+	case ' ', '\t', '\r', '\n', '>', '/':
+		return true
+	}
+	return false
+}
+
+// findSVGTagEnd 定位当前XML开始标签的结束位置并识别自闭合标记，正确跳过属性引号内容
+// 入参: data SVG字节切片, start 左尖括号位置
+// 返回: int 闭尖括号后继偏移, bool 是否自闭合标签, bool 是否语法完整
+func findSVGTagEnd(data []byte, start int) (int, bool, bool) {
+	if start >= len(data) || data[start] != '<' {
+		return 0, false, false
+	}
+	var quote byte
+	for i := start + 1; i < len(data); i++ {
+		b := data[i]
+		if quote != 0 {
+			if b == quote {
+				quote = 0
+			}
+			continue
+		}
+		if b == '"' || b == '\'' {
+			quote = b
+			continue
+		}
+		if b == '>' {
+			return i + 1, i > start+1 && data[i-1] == '/', true
+		}
+	}
+	return 0, false, false
+}
+
+// extractSVGAttrValue 从单个SVG开始标签字节中提取指定属性并执行HTML反转义
+// 入参: tag 开始标签字节, attr 目标属性名
+// 返回: string 反转义后的属性值, bool 是否存在该属性
+func extractSVGAttrValue(tag []byte, attr string) (string, bool) {
+	needle := []byte(attr + `="`)
+	idx := bytes.Index(tag, needle)
+	if idx < 0 {
+		return "", false
+	}
+	valStart := idx + len(needle)
+	valEnd := bytes.IndexByte(tag[valStart:], '"')
+	if valEnd < 0 {
+		return "", false
+	}
+	return html.UnescapeString(string(tag[valStart : valStart+valEnd])), true
+}
+
+// findBalancedSVGGroupEnd 从首个外层g开始标签之后扫描并返回与之配对的结束g标签后继偏移
+// 入参: data SVG字节切片, pos 外层g开始标签之后的位置
+// 返回: int 配对结束标签的后继偏移, bool 是否完整配对
+func findBalancedSVGGroupEnd(data []byte, pos int) (int, bool) {
+	depth := 1
+	n := len(data)
+	for pos < n {
+		lt := bytes.IndexByte(data[pos:], '<')
+		if lt < 0 {
+			return 0, false
+		}
+		pos += lt
+		if bytes.HasPrefix(data[pos:], []byte("</g>")) {
+			pos += len("</g>")
+			depth--
+			if depth == 0 {
+				return pos, true
+			}
+			continue
+		}
+		if bytes.HasPrefix(data[pos:], []byte("<g")) && isSVGTagBoundary(data, pos+len("<g")) {
+			tagEnd, selfClose, ok := findSVGTagEnd(data, pos)
+			if !ok {
+				return 0, false
+			}
+			if !selfClose {
+				depth++
+			}
+			pos = tagEnd
+			continue
+		}
+		tagEnd, _, ok := findSVGTagEnd(data, pos)
+		if !ok {
+			return 0, false
+		}
+		pos = tagEnd
+	}
+	return 0, false
+}
+
 // editorSummary 获取当前编辑文档状态
 // 返回: editorInfo 文档信息
 func (e *businessEngine) editorSummary() editorInfo {
@@ -1525,67 +1890,125 @@ func (e *businessEngine) editorSummaryPagesWithFocus(indexes []int, focusPages [
 	if indexes == nil {
 		capCount = info.PageCount
 	}
-	info.PageCapabilities = make([]uint, capCount)
-	if e.currentSession.doc.CommonData.DefaultCS == 0 {
-		fullMask := e.pageCapabilityMask(ofdgo.PageCapabilities{Insert: true, Copy: true, Delete: true, Move: true, Resize: true})
-		for i := range info.PageCapabilities {
-			info.PageCapabilities[i] = fullMask
-		}
-	} else if capCount > 0 {
-		ctx := e.operationContext()
-		totalPages := info.PageCount
-		if len(e.currentSession.pageCapCache) != totalPages {
-			e.currentSession.pageCapCache = make([]uint, totalPages)
-		}
-		if indexes != nil {
-			pageIndexes := make([]int, len(info.Pages))
-			for i := range info.Pages {
-				pageIndexes[i] = info.Pages[i].Index
-			}
-			if capabilities, err := e.currentEditor.PageCapabilitiesBatchContext(ctx, pageIndexes); err == nil {
-				for i := 0; i < len(capabilities) && i < len(info.PageCapabilities); i++ {
-					mask := e.pageCapabilityMask(capabilities[i])
-					info.PageCapabilities[i] = mask
-					if idx := pageIndexes[i]; idx >= 0 && idx < len(e.currentSession.pageCapCache) {
-						e.currentSession.pageCapCache[idx] = mask | pageCapabilityValidBit
-					}
+	if capCount > 0 {
+		if e.currentSession.doc.CommonData.DefaultCS == 0 {
+			fullMask := e.pageCapabilityMask(ofdgo.PageCapabilities{Insert: true, Copy: true, Delete: true, Move: true, Resize: true})
+			if indexes == nil && capCount > sparsePageCapabilityThreshold {
+				info.PageCapabilities = nil
+				info.PageCapabilityCount = capCount
+				info.PageCapabilityDefault = fullMask
+				info.PageCapabilityOverrides = nil
+			} else {
+				caps := make([]uint, capCount)
+				for i := range caps {
+					caps[i] = fullMask
 				}
+				info.PageCapabilities = caps
+				info.PageCapabilityCount = 0
+				info.PageCapabilityDefault = 0
+				info.PageCapabilityOverrides = nil
 			}
 		} else {
-			defaultInsert := false
-			if cs, err := e.currentSession.Reader.ColorSpace(ctx, strconv.FormatUint(e.currentSession.doc.CommonData.DefaultCS, 10)); err == nil && cs != nil {
-				defaultInsert = cs.Type == "" || strings.EqualFold(cs.Type, "RGB")
+			ctx := e.operationContext()
+			totalPages := info.PageCount
+			if len(e.currentSession.pageCapCache) != totalPages {
+				e.currentSession.pageCapCache = make([]uint, totalPages)
 			}
-			defaultMask := e.pageCapabilityMask(ofdgo.PageCapabilities{Insert: defaultInsert, Copy: true, Delete: true, Move: true, Resize: true})
-			for i := range capCount {
-				if cached := e.currentSession.pageCapCache[i]; cached&pageCapabilityValidBit != 0 {
-					info.PageCapabilities[i] = cached &^ pageCapabilityValidBit
-					continue
+			if indexes != nil {
+				caps := make([]uint, capCount)
+				pageIndexes := make([]int, len(info.Pages))
+				for i := range info.Pages {
+					pageIndexes[i] = info.Pages[i].Index
 				}
-				info.PageCapabilities[i] = defaultMask
-			}
-			targets := focusPages
-			if len(targets) == 0 {
-				targets = []int{0}
-			}
-			seen := make(map[int]bool, len(targets))
-			var pendingIndexes []int
-			for _, idx := range targets {
-				if idx < 0 || idx >= capCount || seen[idx] {
-					continue
-				}
-				seen[idx] = true
-				if e.currentSession.pageCapCache[idx]&pageCapabilityValidBit == 0 {
-					pendingIndexes = append(pendingIndexes, idx)
-				}
-			}
-			if len(pendingIndexes) > 0 {
-				if capabilities, err := e.currentEditor.PageCapabilitiesBatchContext(ctx, pendingIndexes); err == nil {
-					for i := 0; i < len(capabilities) && i < len(pendingIndexes); i++ {
+				if capabilities, err := e.currentEditor.PageCapabilitiesBatchContext(ctx, pageIndexes); err == nil {
+					for i := 0; i < len(capabilities) && i < len(caps); i++ {
 						mask := e.pageCapabilityMask(capabilities[i])
-						idx := pendingIndexes[i]
-						info.PageCapabilities[idx] = mask
-						e.currentSession.pageCapCache[idx] = mask | pageCapabilityValidBit
+						caps[i] = mask
+						if idx := pageIndexes[i]; idx >= 0 && idx < len(e.currentSession.pageCapCache) {
+							e.currentSession.pageCapCache[idx] = mask | pageCapabilityValidBit
+						}
+					}
+				}
+				info.PageCapabilities = caps
+				info.PageCapabilityCount = 0
+				info.PageCapabilityDefault = 0
+				info.PageCapabilityOverrides = nil
+			} else {
+				defaultInsert := false
+				if cs, err := e.currentSession.Reader.ColorSpace(ctx, strconv.FormatUint(e.currentSession.doc.CommonData.DefaultCS, 10)); err == nil && cs != nil {
+					defaultInsert = cs.Type == "" || strings.EqualFold(cs.Type, "RGB")
+				}
+				defaultMask := e.pageCapabilityMask(ofdgo.PageCapabilities{Insert: defaultInsert, Copy: true, Delete: true, Move: true, Resize: true})
+				targets := focusPages
+				if len(targets) == 0 {
+					targets = []int{0}
+				}
+				seen := make(map[int]bool, len(targets))
+				var pendingIndexes []int
+				for _, idx := range targets {
+					if idx < 0 || idx >= capCount || seen[idx] {
+						continue
+					}
+					seen[idx] = true
+					if e.currentSession.pageCapCache[idx]&pageCapabilityValidBit == 0 {
+						pendingIndexes = append(pendingIndexes, idx)
+					}
+				}
+				if len(pendingIndexes) > 0 {
+					if capabilities, err := e.currentEditor.PageCapabilitiesBatchContext(ctx, pendingIndexes); err == nil {
+						for i := 0; i < len(capabilities) && i < len(pendingIndexes); i++ {
+							mask := e.pageCapabilityMask(capabilities[i])
+							idx := pendingIndexes[i]
+							e.currentSession.pageCapCache[idx] = mask | pageCapabilityValidBit
+						}
+					}
+				}
+				if capCount <= sparsePageCapabilityThreshold {
+					caps := make([]uint, capCount)
+					for i := range capCount {
+						if cached := e.currentSession.pageCapCache[i]; cached&pageCapabilityValidBit != 0 {
+							caps[i] = cached &^ pageCapabilityValidBit
+							continue
+						}
+						caps[i] = defaultMask
+					}
+					packEditorPageCapabilities(&info, caps)
+				} else {
+					diffCount := 0
+					for i := range capCount {
+						if cached := e.currentSession.pageCapCache[i]; cached&pageCapabilityValidBit != 0 {
+							if (cached &^ pageCapabilityValidBit) != defaultMask {
+								diffCount++
+							}
+						}
+					}
+					if diffCount*4 < capCount {
+						info.PageCapabilities = nil
+						info.PageCapabilityCount = capCount
+						info.PageCapabilityDefault = defaultMask
+						if diffCount > 0 {
+							overrides := make(map[int]uint, diffCount)
+							for i := range capCount {
+								if cached := e.currentSession.pageCapCache[i]; cached&pageCapabilityValidBit != 0 {
+									if mask := cached &^ pageCapabilityValidBit; mask != defaultMask {
+										overrides[i] = mask
+									}
+								}
+							}
+							info.PageCapabilityOverrides = overrides
+						} else {
+							info.PageCapabilityOverrides = nil
+						}
+					} else {
+						caps := make([]uint, capCount)
+						for i := range capCount {
+							if cached := e.currentSession.pageCapCache[i]; cached&pageCapabilityValidBit != 0 {
+								caps[i] = cached &^ pageCapabilityValidBit
+								continue
+							}
+							caps[i] = defaultMask
+						}
+						packEditorPageCapabilities(&info, caps)
 					}
 				}
 			}
@@ -10730,6 +11153,34 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 		changes := editor.Changes()
 		if !changes.All && len(changes.Pages) > 0 && !changes.FontsOverwritten && editor.Revision() != e.currentSession.revision && !e.currentSession.hasExternalRefs() {
 			sess := e.currentSession
+			var beforePage *ofdgo.PageContent
+			var beforeBox ofdgo.Box
+			var beforeAnnots []ofdgo.Annotation
+			var beforePageID string
+			canDirtyPatch := len(changes.Pages) == 1 && !changes.FontsChanged && sess.editing && changes.Pages[0] >= 0 && changes.Pages[0] < len(sess.doc.Pages.Page)
+			if canDirtyPatch {
+				pageIdx := changes.Pages[0]
+				beforePageID = sess.doc.Pages.Page[pageIdx].ID
+				if cached, hit := sess.cachedPage(pageIdx); hit && cached != nil {
+					beforePage = cached
+				} else if loaded, loadErr := sess.Reader.PageContentByIndexContext(ctx, pageIdx); loadErr == nil && loaded != nil {
+					beforePage = loaded
+				}
+				if beforePage != nil {
+					if box, boxErr := sess.pageBox(pageIdx, beforePage); boxErr == nil {
+						beforeBox = box
+					} else {
+						beforePage = nil
+					}
+				}
+				if beforePage != nil && sess.Renderer.RenderAnnotations() && sess.doc.Annotations != "" {
+					if annots, annotErr := sess.Reader.PageAnnotationsContext(ctx, beforePageID); annotErr == nil {
+						beforeAnnots = annots
+					} else {
+						beforePage = nil
+					}
+				}
+			}
 			if e.forkLock != nil {
 				e.forkLock.Lock()
 			}
@@ -10831,7 +11282,11 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 				e.keepRenderIdle = true
 				e.syncEditorFontFS(editor, sess.fontFS, sess.sourceFontFS)
 				e.syncEditorBackends(editor, sess.Renderer.Backends())
-				return e.editorSummaryPages(append([]int{}, changes.Pages...)), nil
+				info := e.editorSummaryPages(append([]int{}, changes.Pages...))
+				if canDirtyPatch && beforePage != nil {
+					info.DirtyPatch = e.buildDirtyPagePatch(ctx, sess, editor, changes.Pages[0], beforePage, beforeBox, beforePageID, beforeAnnots)
+				}
+				return info, nil
 			}
 		}
 	}
@@ -10885,6 +11340,7 @@ func (e *businessEngine) previewEditor(editor *ofdgo.Editor, annotations bool) (
 			nextSession.fontFS = e.currentSession.fontFS
 			targetFontFS = nextSession.fontFS
 		}
+		nextSession.appliedFonts = e.currentSession.cloneAppliedFonts()
 		if e.currentSession.sourceFontFS != nil {
 			nextSession.sourceFontFS = e.currentSession.sourceFontFS
 			targetSourceFS = nextSession.sourceFontFS
@@ -13178,4 +13634,129 @@ func (e *businessEngine) updateBarcode(args []platformValue) (any, error) {
 		return e.currentEditor.UpdateBarcode(page, id, boxPtr, opts)
 	})
 	return tableSelectionResult(result, err, id)
+}
+
+// buildDirtyPagePatch 在严格满足单页少量顶层对象且无结构与资源冲突时构造脏对象增量SVG补丁
+// 入参: ctx 操作上下文, sess 当前会话, editor 当前编辑器, pageIdx 零基页码, beforePage 修改前页面内容, beforeBox 修改前页面边界, beforePageID 修改前页面标识, beforeAnnots 修改前页面注解
+// 返回: *DirtyPagePatch 安全可用的增量补丁，不满足条件时返回nil回退全页更新
+func (e *businessEngine) buildDirtyPagePatch(ctx context.Context, sess *session, editor *ofdgo.Editor, pageIdx int, beforePage *ofdgo.PageContent, beforeBox ofdgo.Box, beforePageID string, beforeAnnots []ofdgo.Annotation) *DirtyPagePatch {
+	if sess == nil || editor == nil || beforePage == nil || sess.doc == nil || pageIdx < 0 || pageIdx >= len(sess.doc.Pages.Page) {
+		return nil
+	}
+	if sess.doc.Pages.Page[pageIdx].ID != beforePageID {
+		return nil
+	}
+	afterPage, err := sess.pageContent(pageIdx)
+	if err != nil || afterPage == nil {
+		return nil
+	}
+	afterBox, err := sess.pageBox(pageIdx, afterPage)
+	if err != nil || afterBox != beforeBox {
+		return nil
+	}
+	if sess.Renderer.RenderAnnotations() && sess.doc.Annotations != "" {
+		afterAnnots, annotErr := sess.Reader.PageAnnotationsContext(ctx, beforePageID)
+		if annotErr != nil || !reflect.DeepEqual(beforeAnnots, afterAnnots) {
+			return nil
+		}
+	}
+	modifiedSet, modifiedOrder, removedOrder, ok := diffDirtyTopObjects(beforePage, afterPage)
+	if !ok {
+		return nil
+	}
+	if len(modifiedOrder) == 0 {
+		patches := make([]DirtyObjectPatch, len(removedOrder))
+		for i, id := range removedOrder {
+			patches[i] = DirtyObjectPatch{ID: id, Remove: true}
+		}
+		return &DirtyPagePatch{Page: pageIdx, Objects: patches}
+	}
+	miniPage := *afterPage
+	miniPage.ID = ""
+	miniPage.Template = nil
+	miniLayers := make([]ofdgo.Layer, len(afterPage.Content.Layer))
+	for i, layer := range afterPage.Content.Layer {
+		objs, layerOK := pageLayerTopObjects(layer)
+		if !layerOK {
+			return nil
+		}
+		var kept []ofdgo.GraphicObject
+		for _, obj := range objs {
+			if id, hasID := graphicObjectID(obj); hasID && modifiedSet[id] {
+				kept = append(kept, obj)
+			}
+		}
+		miniLayers[i] = ofdgo.Layer{
+			ID:        layer.ID,
+			Type:      layer.Type,
+			DrawParam: layer.DrawParam,
+			Objects:   kept,
+		}
+	}
+	miniPage.Content.Layer = miniLayers
+	buf := svgBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		buf.Reset()
+		if buf.Cap() <= maxPooledSVGBuffer {
+			svgBufferPool.Put(buf)
+		}
+	}()
+	previewOpts := ofdgo.PreviewOptions{
+		Objects:                   true,
+		KnownResource:             e.knownResource,
+		ReadOnlyResources:         e.readOnlyResources,
+		ImageURLPrefix:            e.imageURLPrefix,
+		IDPrefix:                  fmt.Sprintf("p%d-r%d-", pageIdx, editor.Revision()),
+		Precision:                 3,
+		MergeGlyphPaths:           false,
+		OmitMetadata:              true,
+		OmitImageOrientationStyle: true,
+	}
+	prevTransparent := sess.Renderer.TransparentBackground()
+	if !prevTransparent {
+		sess.Renderer.SetTransparentBackground(true)
+		defer sess.Renderer.SetTransparentBackground(false)
+	}
+	resources, err := sess.Renderer.RenderPreviewContext(ctx, &miniPage, buf, previewOpts)
+	if err != nil || !resources.TrustedSVG {
+		return nil
+	}
+	if len(resources.Images) > 0 {
+		if e.imageURLPrefix == "" || e.knownResource == nil {
+			return nil
+		}
+		for _, img := range resources.Images {
+			if len(img.Data) > 0 || !e.knownResource(img.Name) {
+				return nil
+			}
+		}
+	}
+	for _, font := range resources.Fonts {
+		if len(font.Data) > 0 {
+			if e.knownResource != nil {
+				return nil
+			}
+			cached := sess.svgFontLookup(font.Name)
+			if len(cached) == 0 || !bytes.Equal(cached, font.Data) {
+				return nil
+			}
+			continue
+		}
+		if (e.knownResource == nil || !e.knownResource(font.Name)) && len(sess.svgFontLookup(font.Name)) == 0 {
+			return nil
+		}
+	}
+	defs, extracted, ok := extractDirtySVGFragments(buf.Bytes(), modifiedOrder)
+	if !ok {
+		return nil
+	}
+	patches := make([]DirtyObjectPatch, 0, len(modifiedOrder)+len(removedOrder))
+	for _, id := range modifiedOrder {
+		patches = append(patches, DirtyObjectPatch{ID: id, SVG: extracted[id]})
+	}
+	for _, id := range removedOrder {
+		patches = append(patches, DirtyObjectPatch{ID: id, Remove: true})
+	}
+	return &DirtyPagePatch{Page: pageIdx, Defs: defs, Objects: patches}
 }

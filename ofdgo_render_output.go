@@ -61,10 +61,13 @@ const xmpNamespace = "http://ns.adobe.com/xap/1.0/"
 const creatorXMP = `<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="` + xmpNamespace + `"><xmp:CreatorTool>` + ofdCreator + `</xmp:CreatorTool></rdf:Description></rdf:RDF>`
 
 // convertPageTaskBufLimit 限制池化复用的单页输出缓冲最大容量，超限时直接丢弃由GC回收
-const convertPageTaskBufLimit = 8 << 20
+const convertPageTaskBufLimit = 1 << 20
 
 // defaultRasterParallelBudget 定义光栅多页并发默认内存工作集预算上限
 const defaultRasterParallelBudget = 96 << 20
+
+// exportPageHeaderChunk 定义多页导出预读页面头部的分块大小，防止超过4096项LRU上限引发雪崩淘汰
+const exportPageHeaderChunk = 2048
 
 // ofdPNGTextChunks、ofdPNGSoftwareTextChunk、ofdJPEGXMPSegment与ofdJPEGExtraSegments为包级只读预计算元数据切片
 var (
@@ -81,6 +84,9 @@ var (
 
 // batchRasterExportKey 标记多页批量光栅导出上下文以区分单页独享图与跨页复用图
 type batchRasterExportKey struct{}
+
+// batchVectorExportKey 标记多页批量SVG/HTML矢量导出上下文以启用单页独享图二次命中缓存策略
+type batchVectorExportKey struct{}
 
 // renderWorkerQuotaKey 标识传递瓦片光栅化与图像编码并发核数配额的上下文键
 type renderWorkerQuotaKey struct{}
@@ -171,6 +177,27 @@ func batchRasterExportFromContext(ctx context.Context) bool {
 	return v
 }
 
+// withBatchVectorExport 附加多页批量SVG/HTML矢量导出上下文标记
+// 入参: ctx 基础上下文
+// 返回: context.Context 携带矢量批导出标记的上下文
+func withBatchVectorExport(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, batchVectorExportKey{}, true)
+}
+
+// batchVectorExportFromContext 判断当前渲染是否处于多页批量SVG/HTML矢量导出模式
+// 入参: ctx 当前上下文
+// 返回: bool 是否为多页批量矢量导出
+func batchVectorExportFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(batchVectorExportKey{}).(bool)
+	return v
+}
+
 // WithRenderWorkerQuota 将瓦片光栅化与图像条带编码并发核数配额绑定至上下文
 // 入参: ctx 基础上下文，nil使用后台上下文, tileWorkers 瓦片光栅化核数，非正数表示自适应, encodeWorkers 图像编码核数，非正数表示自适应
 // 返回: context.Context 携带并发配额的子上下文
@@ -185,7 +212,7 @@ func WithRenderWorkerQuota(ctx context.Context, tileWorkers, encodeWorkers int) 
 	})
 }
 
-// WithPNGCompressionLevel 将无损PNG压缩等级(PNGNoCompression或1至9)绑定至上下文，未设置或越界时默认5
+// WithPNGCompressionLevel 将无损PNG压缩等级(PNGNoCompression或1至9)绑定至上下文，未设置或越界时默认3
 // 入参: ctx 基础上下文，nil使用后台上下文, level 无损压缩等级
 // 返回: context.Context 携带PNG压缩等级的子上下文
 func WithPNGCompressionLevel(ctx context.Context, level int) context.Context {
@@ -260,11 +287,17 @@ func planRasterParallelWorkersMode(ctx context.Context, r *Renderer, doc *Docume
 	}
 	var pageEst int64
 	if streamingPNG {
-		pageEst = max(canvasBytes/4, int64(8<<20))
+		pageEst = max(canvasBytes/4+int64(6<<20), int64(10<<20))
 	} else {
 		pageEst = max(canvasBytes, int64(16<<20))
 	}
-	pageWorkers := max(1, min(int(memBudget/pageEst), maxPages))
+	capPages := maxPages
+	if totalWorkers >= 12 {
+		capPages = min(capPages, max(4, min(8, totalWorkers/2)))
+	} else if totalWorkers > 8 {
+		capPages = min(capPages, 6)
+	}
+	pageWorkers := max(1, min(int(memBudget/pageEst), capPages))
 	innerWorkers := max(1, totalWorkers/pageWorkers)
 	return pageWorkers, innerWorkers
 }
@@ -597,7 +630,7 @@ func resolveEncodeWorkers(rt *Runtime, explicit int) int {
 	return min(8, runtime.GOMAXPROCS(0))
 }
 
-// pngCompressionLevel 读取当前上下文的无损PNG压缩等级，有效值为PNGNoCompression或1至9，默认5
+// pngCompressionLevel 读取当前上下文的无损PNG压缩等级，有效值为PNGNoCompression或1至9，默认3
 // 入参: ctx 当前上下文
 // 返回: int 无损PNG压缩等级
 func pngCompressionLevel(ctx context.Context) int {
@@ -606,7 +639,7 @@ func pngCompressionLevel(ctx context.Context) int {
 			return level
 		}
 	}
-	return 5
+	return 3
 }
 
 // gfxPNGCompressionLevel 将公开PNG压缩等级常量映射到底层gfxgo编码等级
@@ -823,7 +856,7 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
-	doc, err := r.reader.docContext(ctx)
+	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -894,9 +927,12 @@ func (r *Renderer) RenderToZIPContext(ctx context.Context, writer io.Writer, for
 		return ctx.Err()
 	}
 	isBatchRaster := len(indices) > 1 && (extension == "png" || extension == "jpg")
+	isBatchVector := len(indices) > 1 && (extension == "svg" || extension == "html")
 	renderCtx := ctx
 	if isBatchRaster {
 		renderCtx = withBatchRasterExport(ctx)
+	} else if isBatchVector {
+		renderCtx = withBatchVectorExport(ctx)
 	}
 	for i, index := range indices {
 		var page *PageContent
@@ -1592,9 +1628,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 				}
 				return err
 			}
-			if r.pngEncoder == nil {
-				r.pngEncoder = gfxgo.NewPNGEncoder()
-			}
+			pngEnc := r.sharedPNGEncoder()
 			bg := compiled.background
 			if bg == nil {
 				bg = &gfxgo.Transparent
@@ -1614,7 +1648,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 				CompressionLevel: gfxPNGCompressionLevel(pngCompressionLevel(ctx)),
 				Workers:          pngWorkers,
 				TextChunks:       ofdPNGTextChunks,
-				Encoder:          r.pngEncoder,
+				Encoder:          pngEnc,
 				KnownOpaque:      compiled.background != nil && compiled.background.A >= 1,
 			}
 			err = gfxgo.RenderPNGContext(ctx, cw, compiled.scene, compiled.w, compiled.h, renderOpts, pngOpts)
@@ -1643,9 +1677,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 		}
 		return err
 	}
-	if r.pngEncoder == nil {
-		r.pngEncoder = gfxgo.NewPNGEncoder()
-	}
+	pngEnc := r.sharedPNGEncoder()
 	rt := r.runtime()
 	if rt != nil {
 		defer rt.beginRender()()
@@ -1659,7 +1691,7 @@ func (r *Renderer) RenderToPNGContext(ctx context.Context, page *PageContent, wr
 		CompressionLevel: gfxPNGCompressionLevel(pngLevel),
 		Workers:          pngWorkers,
 		TextChunks:       ofdPNGTextChunks,
-		Encoder:          r.pngEncoder,
+		Encoder:          pngEnc,
 		KnownOpaque:      knownOpaque,
 	}
 	if r.compression.Mode == CompressionUnchanged {
@@ -1968,6 +2000,8 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	streamingPNG := raster && strings.EqualFold(trimmedFormat, "png") && r.compression.Mode == CompressionUnchanged && rendererUsesDefaultBackends(r.backends)
 	if raster {
 		pageWorkers, innerWorkers = planRasterParallelWorkersMode(ctx, r, doc, indices, workers, pool, streamingPNG)
+	} else if len(indices) <= 6 {
+		pageWorkers = min(pageWorkers, max(2, (len(indices)+1)/2))
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -2003,11 +2037,7 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 		}
 		poolWorkers = append(poolWorkers, pageWorker{renderer: clone, render: fn})
 	}
-	window := pageWorkers * 2
-	if raster {
-		window = pageWorkers + min(pageWorkers, 4)
-	}
-	window = min(len(indices), max(1, window))
+	window := min(len(indices), max(1, pageWorkers+min(max(1, pageWorkers/2), 4)))
 	jobs := make(chan *convertPageTask, window)
 	slots := make([]chan *convertPageTask, window)
 	tasks := make([]convertPageTask, window)
@@ -2037,6 +2067,8 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 	})
 	if raster {
 		renderCtx = withBatchRasterExport(renderCtx)
+	} else if strings.EqualFold(trimmedFormat, "svg") || strings.EqualFold(trimmedFormat, "html") {
+		renderCtx = withBatchVectorExport(renderCtx)
 	}
 	var avgPageBytes atomic.Int64
 	streamTXT := textOnly && strings.EqualFold(trimmedFormat, "txt") && r.OnPageText == nil && !r.printing && rendererUsesDefaultBackends(r.backends)
@@ -2050,10 +2082,11 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 		go func(w pageWorker) {
 			defer wg.Done()
 			var fw *gfxgo.FlateWriter
-			if precompressLevel >= 0 {
-				fw = gfxgo.AcquireFlateWriter(io.Discard, precompressLevel)
-				defer gfxgo.ReleaseFlateWriter(fw)
-			}
+			defer func() {
+				if fw != nil {
+					gfxgo.ReleaseFlateWriter(fw)
+				}
+			}()
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
 					task.err = err
@@ -2103,7 +2136,10 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 				}
 				if renderErr != nil {
 					task.err = fmt.Errorf("failed to export page %d: %w", task.index+1, renderErr)
-				} else if fw != nil {
+				} else if precompressLevel >= 0 {
+					if fw == nil {
+						fw = gfxgo.AcquireFlateWriter(io.Discard, precompressLevel)
+					}
 					raw := task.buf.Bytes()
 					task.rawSize = uint64(len(raw))
 					task.crc = crc32.ChecksumIEEE(raw)
@@ -2187,6 +2223,9 @@ func (r *Renderer) renderPagesParallelCore(ctx context.Context, indices []int, f
 			}
 			jobs <- task
 			nextSend++
+		} else {
+			task.buf = bytes.Buffer{}
+			task.compBuf = bytes.Buffer{}
 		}
 	}
 	cancel()
@@ -2551,7 +2590,7 @@ func (r *Renderer) collectExportPagesOrdered(ctx context.Context, indices []int)
 // 入参: ctx 取消上下文, indices 可选零基页码列表, preserveOrder 是否保持调用方页码顺序
 // 返回: []RenderDocumentPage 页面描述列表, error 读取错误
 func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, preserveOrder bool) ([]RenderDocumentPage, error) {
-	doc, err := r.reader.docContext(ctx)
+	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2586,15 +2625,6 @@ func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, pr
 	if err := r.exportProgress(0, len(indices)); err != nil {
 		return nil, err
 	}
-	if len(indices) >= 2 && r.reader.hasArchive() {
-		refs := make([]Page, len(indices))
-		for i, index := range indices {
-			refs[i] = doc.Pages.Page[index]
-		}
-		if err := r.reader.preloadExportPageHeadersContext(ctx, refs); err != nil {
-			return nil, err
-		}
-	}
 	defaultBox, defaultBoxErr := parsePageAreaBox(doc.CommonData.PageArea)
 	hasDefaultBox := defaultBoxErr == nil
 	docTemplates := r.reader.currentTemplates()
@@ -2613,49 +2643,73 @@ func (r *Renderer) collectExportPagesMode(ctx context.Context, indices []int, pr
 		tplCounts = make(map[string]int, len(docTemplates))
 	}
 	pages := make([]RenderDocumentPage, len(indices))
-	for i, index := range indices {
-		ref := doc.Pages.Page[index]
-		if metaByLoc != nil && ref.BaseLoc != "" {
-			if cached, ok := metaByLoc[ref.BaseLoc]; ok {
-				if collectTpl {
-					for _, tpl := range cached.templates {
-						key := editorResourceID(tpl.TemplateID)
-						if key == "" {
-							key = tpl.TemplateID
-						}
-						tplCounts[key]++
+	hasArchive := r.reader.hasArchive()
+	cacheRaw := len(indices) <= exportPageHeaderChunk
+	var chunkRefs []Page
+	for chunkStart := 0; chunkStart < len(indices); chunkStart += exportPageHeaderChunk {
+		chunkEnd := min(chunkStart+exportPageHeaderChunk, len(indices))
+		if hasArchive && chunkEnd-chunkStart >= 2 {
+			chunkRefs = chunkRefs[:0]
+			for i := chunkStart; i < chunkEnd; i++ {
+				ref := doc.Pages.Page[indices[i]]
+				if metaByLoc != nil && ref.BaseLoc != "" {
+					if _, ok := metaByLoc[ref.BaseLoc]; ok {
+						continue
 					}
 				}
-				pages[i] = RenderDocumentPage{Source: ref, Box: cached.box}
-				continue
+				chunkRefs = append(chunkRefs, ref)
 			}
-		}
-		page, err := r.reader.readPageHeaderContext(ctx, ref)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read page %d: %w", index+1, err)
-		}
-		var box Box
-		if page.Area == (PageArea{}) && (!hasDocTemplates || len(page.Template) == 0) && hasDefaultBox {
-			box = defaultBox
-		} else {
-			box, err = r.PageBoxContext(ctx, &page)
-			if err != nil {
-				return nil, fmt.Errorf("failed to read page %d area: %w", index+1, err)
-			}
-		}
-		if collectTpl {
-			for _, tpl := range page.Template {
-				key := editorResourceID(tpl.TemplateID)
-				if key == "" {
-					key = tpl.TemplateID
+			if len(chunkRefs) >= 2 {
+				if err := r.reader.preloadPageHeadersModeContext(ctx, chunkRefs, cacheRaw); err != nil {
+					return nil, err
 				}
-				tplCounts[key]++
 			}
 		}
-		if metaByLoc != nil && ref.BaseLoc != "" {
-			metaByLoc[ref.BaseLoc] = exportPageMeta{box: box, templates: page.Template}
+		for i := chunkStart; i < chunkEnd; i++ {
+			index := indices[i]
+			ref := doc.Pages.Page[index]
+			if metaByLoc != nil && ref.BaseLoc != "" {
+				if cached, ok := metaByLoc[ref.BaseLoc]; ok {
+					if collectTpl {
+						for _, tpl := range cached.templates {
+							key := editorResourceID(tpl.TemplateID)
+							if key == "" {
+								key = tpl.TemplateID
+							}
+							tplCounts[key]++
+						}
+					}
+					pages[i] = RenderDocumentPage{Source: ref, Box: cached.box}
+					continue
+				}
+			}
+			page, err := r.reader.readPageHeaderContext(ctx, ref)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read page %d: %w", index+1, err)
+			}
+			var box Box
+			if page.Area == (PageArea{}) && (!hasDocTemplates || len(page.Template) == 0) && hasDefaultBox {
+				box = defaultBox
+			} else {
+				box, err = r.PageBoxContext(ctx, &page)
+				if err != nil {
+					return nil, fmt.Errorf("failed to read page %d area: %w", index+1, err)
+				}
+			}
+			if collectTpl {
+				for _, tpl := range page.Template {
+					key := editorResourceID(tpl.TemplateID)
+					if key == "" {
+						key = tpl.TemplateID
+					}
+					tplCounts[key]++
+				}
+			}
+			if metaByLoc != nil && ref.BaseLoc != "" {
+				metaByLoc[ref.BaseLoc] = exportPageMeta{box: box, templates: page.Template}
+			}
+			pages[i] = RenderDocumentPage{Source: ref, Box: box}
 		}
-		pages[i] = RenderDocumentPage{Source: ref, Box: box}
 	}
 	if collectTpl && len(pages) > 0 {
 		allPages := len(indices) == len(doc.Pages.Page)

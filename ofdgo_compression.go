@@ -1187,7 +1187,7 @@ func (o CompressionOptions) pdfOptions() pdfgo.CompressionOptions {
 	}
 }
 
-// pngLevel 根据压缩模式与强弱等级映射无损PNG压缩等级(4至9)
+// pngLevel 根据压缩模式与强弱等级映射无损PNG压缩等级(3至9)
 // 返回: int PNG压缩等级
 func (o CompressionOptions) pngLevel() int {
 	switch o.Mode {
@@ -1203,7 +1203,7 @@ func (o CompressionOptions) pngLevel() int {
 			return 4
 		}
 	default:
-		return 5
+		return 3
 	}
 }
 

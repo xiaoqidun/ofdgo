@@ -1168,7 +1168,7 @@ func (s *xpsStreamSession) getOrLoadOFDStamp(ctx context.Context, parentRenderer
 			if rErr != nil {
 				return nil, rErr
 			}
-			doc, dErr := reader.docContext(ctx)
+			doc, dErr := reader.docStructureContext(ctx)
 			if dErr != nil {
 				_ = reader.Close()
 				return nil, dErr
@@ -1272,7 +1272,7 @@ func (s *xpsStreamSession) writeDocumentPages(ctx context.Context, r *Renderer, 
 	s.pageWorkers = workers
 	if r.reader != nil {
 		if r.renderAnnotations {
-			if _, docErr := r.reader.docContext(ctx); docErr == nil {
+			if _, docErr := r.reader.docStructureContext(ctx); docErr == nil {
 				if err := r.reader.ensureAnnotationIndexContext(ctx); err != nil {
 					return err
 				}
@@ -1558,7 +1558,7 @@ func (s *xpsStreamSession) collectNavigationAnchors(ctx context.Context, r *Rend
 	var docBookmarks map[string]Dest
 	if r.reader != nil {
 		var err error
-		doc, err = r.reader.docContext(ctx)
+		doc, err = r.reader.docStructureContext(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1851,7 +1851,7 @@ func (s *xpsStreamSession) writeOutlines(ctx context.Context, r *Renderer, docId
 	if r.reader == nil || len(pageParts) == 0 || docPart == "" {
 		return nil
 	}
-	doc, err := r.reader.docContext(ctx)
+	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

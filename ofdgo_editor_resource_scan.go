@@ -1477,7 +1477,7 @@ func (e *Editor) canSkipResourceCompaction(reader *Reader) bool {
 	if e.outlines != nil && len(e.source.document.Outlines.OutlineElem) != 0 {
 		return false
 	}
-	if len(e.pages) < len(e.source.pages) {
+	if len(e.pages) < e.source.pageLen() {
 		return false
 	}
 	for name, data := range reader.files {
@@ -1492,7 +1492,7 @@ func (e *Editor) canSkipResourceCompaction(reader *Reader) bool {
 	}
 	keptSourceCount := 0
 	for _, page := range e.pages {
-		orig := e.source.pages[page.ID]
+		orig := e.source.page(page.ID)
 		if orig == nil {
 			continue
 		}
@@ -1504,7 +1504,7 @@ func (e *Editor) canSkipResourceCompaction(reader *Reader) bool {
 			return false
 		}
 	}
-	return keptSourceCount == len(e.source.pages)
+	return keptSourceCount == e.source.pageLen()
 }
 
 // generatedVectorReferences 合并未改变的自产矢量引用，不修改调用方集合

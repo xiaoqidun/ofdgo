@@ -432,6 +432,8 @@ func (e *Editor) SetPageActions(index int, actions []Action) error {
 		return nil
 	}
 	before, after := cloneEditorData(page.Actions), cloneEditorData(actions)
+	prevRev := e.revision
+	keepPrecollect := e.precollectedFontValid && e.precollectedFontRevision == prevRev
 	page.Actions = cloneEditorData(after)
 	if change := e.recordChange(index); change != nil {
 		change.undo = func(e *Editor) {
@@ -442,6 +444,9 @@ func (e *Editor) SetPageActions(index int, actions []Action) error {
 			e.cowPreparePage(index)
 			e.pages[index].Actions = cloneEditorData(after)
 		}
+	}
+	if keepPrecollect {
+		e.precollectedFontRevision = e.revision
 	}
 	return nil
 }

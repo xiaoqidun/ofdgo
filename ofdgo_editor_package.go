@@ -223,7 +223,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		var batchNames []string
 		var batchBounds []bool
 		for i, page := range e.pages {
-			if source.pages[page.ID] == nil && !e.sourcePagePreserved(page) {
+			if source.page(page.ID) == nil && !e.sourcePagePreserved(page) {
 				batchIdx = append(batchIdx, i)
 				batchNames = append(batchNames, e.packageName(packagePagePath("", page.ID)))
 				batchBounds = append(batchBounds, len(source.structureObjects[editorResourceID(page.ID)]) != 0)
@@ -300,7 +300,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 			}
 			return nil, nil, nil, err
 		}
-		original := source.pages[page.ID]
+		original := source.page(page.ID)
 		if original != nil {
 			keptSource[page.ID] = true
 			originalCount++
@@ -575,7 +575,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		parts[name] = updated
 	}
 	var remaps map[string]string
-	if originalCount != len(source.pages) || len(source.annotationPages) != 0 || len(e.removedPages) != 0 || len(source.removedAttachments) != 0 {
+	if originalCount != source.pageLen() || len(source.annotationPages) != 0 || len(e.removedPages) != 0 || len(source.removedAttachments) != 0 {
 		remaps, err = e.pruneDocumentReferences(ctx, parts, generated)
 		if err != nil {
 			return nil, nil, nil, err
@@ -632,7 +632,7 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 // 返回: map[string]bool 合并后的淘汰路径集合, error 读取或取消错误
 func (e *Editor) collectRetiredPages(ctx context.Context, keptSource, retired map[string]bool) (map[string]bool, error) {
 	source := e.source
-	if source == nil || len(keptSource) == len(source.pages) {
+	if source == nil || len(keptSource) == source.pageLen() {
 		return retired, ctx.Err()
 	}
 	reader := source.reader
@@ -647,34 +647,38 @@ func (e *Editor) collectRetiredPages(ctx context.Context, keptSource, retired ma
 		retired[clean] = true
 	}
 	removedPageIDs := make(map[string]bool)
-	for id, orig := range source.pages {
+	var loopErr error
+	source.forEachPage(func(id string, orig *editorSourcePage) bool {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			loopErr = err
+			return false
 		}
 		if keptSource[id] {
-			continue
+			return true
 		}
 		if rid := editorResourceID(id); rid != "" {
 			removedPageIDs[rid] = true
 		}
 		pagePath := cleanPackagePath(reader.ResPath(orig.ref.BaseLoc))
 		if pagePath == "" || pagePath == "." {
-			continue
+			return true
 		}
 		addRetired(pagePath)
 		data, err := reader.readFileViewContext(ctx, pagePath)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				loopErr = ctx.Err()
+				return false
 			}
-			continue
+			return true
 		}
 		root, err := parseEditorXMLContext(ctx, data)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				loopErr = ctx.Err()
+				return false
 			}
-			continue
+			return true
 		}
 		for _, child := range root.children {
 			if child.matchesOFD("PageRes") && len(child.children) == 0 {
@@ -683,6 +687,10 @@ func (e *Editor) collectRetiredPages(ctx context.Context, keptSource, retired ma
 				}
 			}
 		}
+		return true
+	})
+	if loopErr != nil {
+		return nil, loopErr
 	}
 	if len(removedPageIDs) != 0 && source.document.Annotations != "" {
 		annotsPath := cleanPackagePath(reader.ResPath(source.document.Annotations))
@@ -757,7 +765,7 @@ func (e *Editor) sourcePageXML(index int, source *editorSourcePage) ([]byte, err
 		if err := e.ensureSourcePageXMLContext(context.Background(), index); err != nil {
 			return nil, err
 		}
-		source = e.source.pages[page.ID]
+		source = e.source.page(page.ID)
 	}
 	if source.root.open == source.root.end {
 		copy := *source
@@ -1657,12 +1665,13 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	}
 	otherParts := maps.Clone(parts)
 	if len(parts) != 0 {
-		for _, page := range e.source.pages {
+		e.source.forEachPage(func(_ string, page *editorSourcePage) bool {
 			if page.original != nil {
 				name := e.source.reader.resolvePackagePath(e.source.reader.ResPath(page.ref.BaseLoc))
 				delete(otherParts, name)
 			}
-		}
+			return true
+		})
 	}
 	if len(otherParts) == 0 && len(retired) == 0 && (!syncText || e.source.reader.encryptedSource() == nil) {
 		reader := cloneEditorReader(e.source.reader)

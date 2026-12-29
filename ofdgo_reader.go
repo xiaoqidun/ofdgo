@@ -82,6 +82,14 @@ var zipReadBufTiers = [6]int{4 << 10, 16 << 10, 64 << 10, 256 << 10, 1 << 20, ma
 // zipReadBufPools 按容量分档池化短生命周期ZIP解压缓冲
 var zipReadBufPools [len(zipReadBufTiers)]sync.Pool
 
+// zipSmallCompBufPool 池化小条目单次ReadAt合并读取LFH与压缩体的临时缓冲
+var zipSmallCompBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, fastZipInlineMaxCompSize+256)
+		return &b
+	},
+}
+
 // nopZipRelease 表示无需归还对象池的空释放回调
 var nopZipRelease = func() {}
 
@@ -1207,7 +1215,24 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 			}
 			buf := ensureScratch(size)
 			out := buf[:size]
-			if err := readFastZipStoreFull(ctx, fz, idx, out); err != nil {
+			if size <= fastZipInlineMaxCompSize {
+				bp := acquireZipSmallCompBuf()
+				raw, compBuf, ok, rerr := fz.readSmallEntryRaw(idx, *bp)
+				*bp = compBuf
+				if rerr != nil {
+					releaseZipSmallCompBuf(bp)
+					return nil, nopZipRelease, rerr
+				}
+				if ok {
+					copy(out, raw)
+					releaseZipSmallCompBuf(bp)
+				} else {
+					releaseZipSmallCompBuf(bp)
+					if err := readFastZipStoreFull(ctx, fz, idx, out); err != nil {
+						return nil, nopZipRelease, err
+					}
+				}
+			} else if err := readFastZipStoreFull(ctx, fz, idx, out); err != nil {
 				return nil, nopZipRelease, err
 			}
 			if ctx != nil {
@@ -1226,6 +1251,58 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 			return nil, nopZipRelease, err
 		}
 		return readStreamBoundedCore(ctx, raw, uncompSize, wantCRC, name, limit, true)
+	}
+	if method != zip.Deflate {
+		return nil, nopZipRelease, zip.ErrAlgorithm
+	}
+	if method == zip.Deflate && compSize <= fastZipInlineMaxCompSize && (uncompSize <= maxZipEntryPrealloc || (limit > 0 && limit <= maxZipEntryPrealloc)) {
+		bp := acquireZipSmallCompBuf()
+		rawComp, compBuf, ok, rerr := fz.readSmallEntryRaw(idx, *bp)
+		*bp = compBuf
+		if rerr != nil {
+			releaseZipSmallCompBuf(bp)
+			return nil, nopZipRelease, rerr
+		}
+		if ok {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					releaseZipSmallCompBuf(bp)
+					return nil, nopZipRelease, err
+				}
+			}
+			prealloc := 512
+			if uncompSize > 0 {
+				est := uncompSize
+				if limit > 0 && est > uint64(limit) {
+					est = uint64(limit)
+				}
+				if est > maxZipEntryPrealloc {
+					est = maxZipEntryPrealloc
+				}
+				prealloc = int(est)
+			}
+			var base []byte
+			usingScratch := prealloc <= maxZipPooledBuf
+			if usingScratch {
+				base = ensureScratch(prealloc)
+			} else {
+				base = make([]byte, prealloc)
+			}
+			out, derr := decompressFastZipSmall(base[:0], rawComp, uncompSize, wantCRC, name, limit)
+			releaseZipSmallCompBuf(bp)
+			if derr != nil {
+				return nil, nopZipRelease, derr
+			}
+			if len(out) == 0 {
+				return []byte{}, nopZipRelease, nil
+			}
+			if usingScratch && len(base) > 0 && &out[0] == &base[0] {
+				keepBusy = true
+				return out, getRelease(), nil
+			}
+			return out, nopZipRelease, nil
+		}
+		releaseZipSmallCompBuf(bp)
 	}
 	raw, err := fz.openRaw(idx)
 	if err != nil {
@@ -1347,6 +1424,59 @@ func readFastZipPooledWithScratchContext(ctx context.Context, fz *fastZipReader,
 	return out, getRelease(), nil
 }
 
+// acquireZipSmallCompBuf 从对象池借用小条目合并读取缓冲
+// 返回: *[]byte 临时读取缓冲指针
+func acquireZipSmallCompBuf() *[]byte {
+	return zipSmallCompBufPool.Get().(*[]byte)
+}
+
+// releaseZipSmallCompBuf 将合理容量的小条目读取缓冲归还对象池
+// 入参: bp 临时读取缓冲指针
+func releaseZipSmallCompBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	if cap(*bp) <= 256<<10 {
+		*bp = (*bp)[:0]
+		zipSmallCompBufPool.Put(bp)
+	}
+}
+
+// decompressFastZipSmall 使用有界切片快路解压已读入内存的小Deflate条目并校验长度与CRC32
+// 入参: dst 目标前缀缓冲, rawComp 原始压缩体, uncompSize 预期解压长度, wantCRC 预期CRC32, name 条目路径, limit 最大解压字节上限
+// 返回: []byte 解压结果切片, error 超限、校验或格式错误
+func decompressFastZipSmall(dst, rawComp []byte, uncompSize uint64, wantCRC uint32, name string, limit int64) ([]byte, error) {
+	var maxOut int64
+	limitIsSizeCap := false
+	if uncompSize > 0 {
+		if limit > 0 && uncompSize >= uint64(limit) {
+			maxOut = limit
+			limitIsSizeCap = true
+		} else {
+			maxOut = int64(uncompSize)
+		}
+	} else if limit > 0 {
+		maxOut = limit
+		limitIsSizeCap = true
+	} else {
+		maxOut = 1
+	}
+	out, err := gfxgo.DecompressFlateLimit(dst, rawComp, maxOut)
+	if err != nil {
+		if errors.Is(err, gfxgo.ErrLimit) {
+			if limitIsSizeCap {
+				return nil, fmt.Errorf("package entry %s (%d bytes): %w", name, limit, ErrEntryTooLarge)
+			}
+			return nil, zip.ErrChecksum
+		}
+		return nil, err
+	}
+	if uint64(len(out)) != uncompSize || crc32.ChecksumIEEE(out) != wantCRC {
+		return nil, zip.ErrChecksum
+	}
+	return out, nil
+}
+
 // readFastZipInternal 统一读取自研只读ZIP的Store与Deflate条目，按需复用分档池化缓冲
 // 入参: ctx 取消Context, fz 只读ZIP索引器, idx 条目下标, name 条目路径, limit 最大解压字节上限, pooled 是否启用池化缓冲
 // 返回: []byte 解压字节, func() 归还回调, error 读取、校验、超限或取消错误
@@ -1379,6 +1509,29 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 					}
 					return nil, nopZipRelease, err
 				}
+			} else if size <= fastZipInlineMaxCompSize {
+				bp := acquireZipSmallCompBuf()
+				raw, compBuf, ok, rerr := fz.readSmallEntryRaw(idx, *bp)
+				*bp = compBuf
+				if rerr != nil {
+					releaseZipSmallCompBuf(bp)
+					if handle != nil {
+						handle.put()
+					}
+					return nil, nopZipRelease, rerr
+				}
+				if ok {
+					copy(out, raw)
+					releaseZipSmallCompBuf(bp)
+				} else {
+					releaseZipSmallCompBuf(bp)
+					if err := readFastZipStoreFull(ctx, fz, idx, out); err != nil {
+						if handle != nil {
+							handle.put()
+						}
+						return nil, nopZipRelease, err
+					}
+				}
 			} else if err := readFastZipStoreFull(ctx, fz, idx, out); err != nil {
 				if handle != nil {
 					handle.put()
@@ -1409,6 +1562,67 @@ func readFastZipInternal(ctx context.Context, fz *fastZipReader, idx int, name s
 			return nil, nopZipRelease, err
 		}
 		return readStreamBoundedCore(ctx, raw, uncompSize, wantCRC, name, limit, pooled)
+	}
+	if method != zip.Deflate {
+		return nil, nopZipRelease, zip.ErrAlgorithm
+	}
+	if method == zip.Deflate && compSize <= fastZipInlineMaxCompSize && (uncompSize <= maxZipEntryPrealloc || (limit > 0 && limit <= maxZipEntryPrealloc)) {
+		bp := acquireZipSmallCompBuf()
+		rawComp, compBuf, ok, rerr := fz.readSmallEntryRaw(idx, *bp)
+		*bp = compBuf
+		if rerr != nil {
+			releaseZipSmallCompBuf(bp)
+			return nil, nopZipRelease, rerr
+		}
+		if ok {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					releaseZipSmallCompBuf(bp)
+					return nil, nopZipRelease, err
+				}
+			}
+			prealloc := 512
+			if uncompSize > 0 {
+				est := uncompSize
+				if limit > 0 && est > uint64(limit) {
+					est = uint64(limit)
+				}
+				if est > maxZipEntryPrealloc {
+					est = maxZipEntryPrealloc
+				}
+				prealloc = int(est)
+			}
+			var handle *zipReadBufHandle
+			var base []byte
+			if pooled && prealloc <= maxZipPooledBuf {
+				handle = acquireZipReadBuf(prealloc)
+				base = handle.buf
+			} else {
+				base = make([]byte, prealloc)
+			}
+			out, derr := decompressFastZipSmall(base[:0], rawComp, uncompSize, wantCRC, name, limit)
+			releaseZipSmallCompBuf(bp)
+			if derr != nil {
+				if handle != nil {
+					handle.put()
+				}
+				return nil, nopZipRelease, derr
+			}
+			if len(out) == 0 {
+				if handle != nil {
+					handle.put()
+				}
+				return []byte{}, nopZipRelease, nil
+			}
+			if handle != nil {
+				if len(base) > 0 && &out[0] == &base[0] {
+					return out, handle.release, nil
+				}
+				handle.put()
+			}
+			return out, nopZipRelease, nil
+		}
+		releaseZipSmallCompBuf(bp)
 	}
 	raw, err := fz.openRaw(idx)
 	if err != nil {
@@ -2510,7 +2724,7 @@ func (r *Reader) DocumentContext(ctx context.Context, index int) (*Reader, error
 		next.releaseZipScratch()
 		return nil, err
 	}
-	if _, err := next.docContext(ctx); err != nil {
+	if _, err := next.docStructureContext(ctx); err != nil {
 		next.releaseZipScratch()
 		return nil, err
 	}

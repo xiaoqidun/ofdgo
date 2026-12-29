@@ -17730,7 +17730,7 @@ func (c *ooxSharedImportCache) loadEmbeddedFont(data []byte, index int, sum [32]
 		if len(parsed.Data) != len(data) || unsafe.SliceData(parsed.Data) != unsafe.SliceData(data) {
 			parsedSum = sha256.Sum256(parsed.Data)
 		}
-		metrics, mErr := openFontWithDigest(backends.Fonts, parsed.Data, parsedSum, true)
+		metrics, mErr := openFontMetricsFromResource(backends.Fonts, parsed, parsedSum, true)
 		if mErr != nil {
 			call.err = mErr
 		} else if metrics == nil {
@@ -23134,7 +23134,7 @@ func (s *ooxImportSession) registerFont(data []byte, index int, family string, w
 				if len(parsed.Data) != len(data) || unsafe.SliceData(parsed.Data) != unsafe.SliceData(data) {
 					parsedSum = sha256.Sum256(parsed.Data)
 				}
-				metrics, embedErr = openFontWithDigest(s.editor.backends.Fonts, parsed.Data, parsedSum, true)
+				metrics, embedErr = openFontMetricsFromResource(s.editor.backends.Fonts, parsed, parsedSum, true)
 			}
 		}
 		if embedErr == nil && parsed != nil && metrics != nil {
@@ -25210,6 +25210,22 @@ func (r *Renderer) streamOOXPagesContext(ctx context.Context, pages []RenderDocu
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if r.reader != nil && (r.reader.doc != nil || r.reader.ofd != nil) {
+		if r.renderAnnotations {
+			if err := r.reader.ensureAnnotationIndexContext(runCtx); err != nil {
+				return err
+			}
+		}
+		doc, docErr := r.reader.docStructureContext(runCtx)
+		if docErr != nil {
+			return docErr
+		}
+		if doc != nil && doc.Signatures != "" {
+			if err := r.reader.ensureSignatureIndexContext(runCtx); err != nil {
+				return err
+			}
+		}
+	}
 	forkedWorkers := make([]*Renderer, 0, workers)
 	for range workers {
 		forked, fErr := r.Fork(runCtx)

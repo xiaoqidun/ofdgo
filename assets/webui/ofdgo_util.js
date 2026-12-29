@@ -1,21 +1,56 @@
+const VIRTUAL_MAX_SCROLL_HEIGHT = 4000000;
+
 export class VirtualList {
 	constructor(container, render) {
 		this.container = container;
 		this.render = render;
 		this.rows = new Map();
 		this.rowHeight = 100;
+		this.offsetBuf = new Float64Array(64);
+		this.offsets = this.offsetBuf.subarray(0, 1);
+		this.lastVOff = 0;
+		this.viewportWidth = 0;
+		this.viewportHeight = 0;
+		this.pendingHeights = new Map();
+		this.viewportChanged = false;
+		this.scrollFrame = 0;
+		this.frame = 0;
 		this.content = document.createElement("div");
 		this.content.style.position = "relative";
-		this.observer = new ResizeObserver(() => {
+		this.observer = new ResizeObserver(entries => {
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				if (entry.target === container) {
+					const w = entry.contentRect?.width ?? 0;
+					const h = entry.contentRect?.height ?? 0;
+					if (w !== this.viewportWidth || h !== this.viewportHeight) {
+						this.viewportWidth = w;
+						this.viewportHeight = h;
+						this.viewportChanged = true;
+					}
+					continue;
+				}
+				const idxStr = entry.target.dataset?.listIndex;
+				if (idxStr === undefined) continue;
+				const boxSize = Array.isArray(entry.borderBoxSize) ? entry.borderBoxSize[0] : entry.borderBoxSize;
+				const measured = boxSize?.blockSize > 0 ? boxSize.blockSize : (entry.contentRect?.height || 0);
+				if (Number.isFinite(measured) && measured > 0) this.pendingHeights.set(Number(idxStr), measured);
+			}
 			if (this.frame) return;
 			this.frame = requestAnimationFrame(() => { this.frame = 0; this.measure(); });
 		});
 		this.observer.observe(container);
 		container.addEventListener("scroll", () => {
 			if (!this.view) return;
-			this.view.top = container.scrollTop;
-			this.update();
-		});
+			this.view.top = this.logicalScrollTop(container.scrollTop);
+			if (this.scrollFrame) return;
+			this.scrollFrame = requestAnimationFrame(() => {
+				this.scrollFrame = 0;
+				if (!this.view) return;
+				this.view.top = this.logicalScrollTop(this.container.scrollTop);
+				this.update();
+			});
+		}, { passive: true });
 		container.addEventListener("keydown", event => {
 			if (event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey || !this.view) return;
 			const row = event.target.closest("[data-list-index]");
@@ -33,68 +68,162 @@ export class VirtualList {
 		});
 	}
 
+	totalHeight() {
+		return this.offsets.length ? this.offsets[this.offsets.length - 1] : 0;
+	}
+
+	physicalHeight(total = this.totalHeight()) {
+		return total > VIRTUAL_MAX_SCROLL_HEIGHT ? VIRTUAL_MAX_SCROLL_HEIGHT : total;
+	}
+
+	logicalScrollTop(scrollTop = this.container.scrollTop) {
+		const total = this.totalHeight();
+		if (total <= VIRTUAL_MAX_SCROLL_HEIGHT) return scrollTop;
+		const vh = this.viewportHeight || this.container.clientHeight || 0;
+		const maxLogical = Math.max(1, total - vh);
+		const maxPhysical = Math.max(1, VIRTUAL_MAX_SCROLL_HEIGHT - vh);
+		return Math.max(0, Math.min(maxLogical, scrollTop * maxLogical / maxPhysical));
+	}
+
+	physicalScrollTop(logicalTop) {
+		const total = this.totalHeight();
+		if (total <= VIRTUAL_MAX_SCROLL_HEIGHT) return logicalTop;
+		const vh = this.viewportHeight || this.container.clientHeight || 0;
+		const maxLogical = Math.max(1, total - vh);
+		const maxPhysical = Math.max(1, VIRTUAL_MAX_SCROLL_HEIGHT - vh);
+		return Math.max(0, Math.min(maxPhysical, logicalTop * maxPhysical / maxLogical));
+	}
+
+	virtualOffset(scrollTop, logicalTop) {
+		return this.totalHeight() > VIRTUAL_MAX_SCROLL_HEIGHT ? logicalTop - scrollTop : 0;
+	}
+
 	set(view) {
 		if (view && view === this.view) {
 			if (this.offsets.length !== view.items.length + 1) this.layout(this.offsets.length <= view.items.length ? this.offsets.length - 1 : 0);
 			this.measure();
 			return;
 		}
-		if (this.view) this.view.top = this.container.scrollTop;
+		if (this.scrollFrame) {
+			cancelAnimationFrame(this.scrollFrame);
+			this.scrollFrame = 0;
+		}
+		if (this.view) this.view.top = this.logicalScrollTop(this.container.scrollTop);
 		for (const row of this.rows.values()) this.observer.unobserve(row);
 		this.rows.clear();
+		this.pendingHeights.clear();
+		this.lastVOff = 0;
 		this.content.replaceChildren();
 		this.view = view;
 		if (!view) { this.container.replaceChildren(); return; }
 		this.container.replaceChildren(this.content);
 		view.heights ||= new Map();
-		this.layout();
-		this.container.scrollTop = view.top || 0;
+		this.layout(0);
+		const targetTop = view.top || 0;
+		this.container.scrollTop = this.physicalScrollTop(targetTop);
 		this.update();
 	}
 
 	layout(start = 0) {
 		const view = this.view;
-		if (!start) this.offsets = [0];
-		for (let index = start; index < view.items.length; index++) this.offsets.push(this.offsets.at(-1) + (view.heights.get(view.items[index]) || this.rowHeight));
-		this.content.style.height = `${this.offsets.at(-1)}px`;
-		for (const [index, row] of this.rows) row.style.top = `${this.offsets[index]}px`;
+		if (!view) return;
+		const count = view.items.length;
+		const needed = count + 1;
+		if (this.offsetBuf.length < needed) {
+			let cap = Math.max(64, this.offsetBuf.length);
+			while (cap < needed) cap *= 2;
+			const next = new Float64Array(cap);
+			if (start > 0 && this.offsets.length > 0) next.set(this.offsets.subarray(0, Math.min(start + 1, this.offsets.length)));
+			this.offsetBuf = next;
+		}
+		const from = Math.max(0, Math.min(start, count));
+		if (from === 0) this.offsetBuf[0] = 0;
+		let acc = this.offsetBuf[from];
+		const items = view.items;
+		const heights = view.heights;
+		const fallback = this.rowHeight;
+		for (let i = from; i < count; i++) {
+			acc += heights.get(items[i]) || fallback;
+			this.offsetBuf[i + 1] = acc;
+		}
+		this.offsets = this.offsetBuf.subarray(0, needed);
+		const physH = this.physicalHeight(acc);
+		const nextHeight = `${physH}px`;
+		if (this.content.style.height !== nextHeight) this.content.style.height = nextHeight;
+		const scrollTop = this.container.scrollTop;
+		const vOff = this.virtualOffset(scrollTop, this.logicalScrollTop(scrollTop));
+		const vOffChanged = vOff !== this.lastVOff;
+		this.lastVOff = vOff;
+		for (const [index, row] of this.rows) {
+			if (index < from && !vOffChanged) continue;
+			row.style.transform = `translate3d(0, ${this.offsets[index] - vOff}px, 0)`;
+		}
 	}
 
 	index(top) {
 		let low = 0, high = this.view.items.length;
+		const offsets = this.offsets;
 		while (low < high) {
 			const middle = (low + high) >>> 1;
-			if (this.offsets[middle + 1] <= top) low = middle + 1;
+			if (offsets[middle + 1] <= top) low = middle + 1;
 			else high = middle;
 		}
 		return low;
 	}
 
 	measure() {
-		const view = this.view, width = this.container.clientWidth;
-		if (!view || !width || !this.container.clientHeight) return;
-		const anchor = this.index(this.container.scrollTop), offset = this.container.scrollTop - this.offsets[anchor];
-		let changed = view.width !== width;
-		if (changed) { view.width = width; view.heights.clear(); }
-		for (const [index, row] of this.rows) {
-			const computed = parseFloat(getComputedStyle(row).height);
-			const measured = Number.isFinite(computed) && computed > 0 ? computed : row.getBoundingClientRect().height;
-			const height = Number.isFinite(measured) && measured > 0 ? measured : this.rowHeight;
-			const item = view.items[index];
-			if (view.heights.get(item) !== height) { view.heights.set(item, height); changed = true; }
+		const view = this.view;
+		if (!view) return;
+		const width = this.viewportWidth || this.container.clientWidth;
+		const height = this.viewportHeight || this.container.clientHeight;
+		if (!width || !height) return;
+		const curLogical = this.logicalScrollTop(this.container.scrollTop);
+		const anchor = this.index(curLogical), offset = curLogical - this.offsets[anchor];
+		let minDirty = Infinity;
+		if (view.width !== width) {
+			view.width = width;
+			view.heights.clear();
+			minDirty = 0;
 		}
-		if (changed) {
-			this.layout();
-			this.container.scrollTop = this.offsets[anchor] + offset;
-			view.top = this.container.scrollTop;
+		if (this.pendingHeights.size) {
+			for (const [index, measured] of this.pendingHeights) {
+				if (index < 0 || index >= view.items.length) continue;
+				const item = view.items[index];
+				if (view.heights.get(item) !== measured) {
+					view.heights.set(item, measured);
+					if (index < minDirty) minDirty = index;
+				}
+			}
+			this.pendingHeights.clear();
+		} else if (minDirty === 0) {
+			for (const [index, row] of this.rows) {
+				const measured = row.offsetHeight;
+				if (measured > 0) {
+					const item = view.items[index];
+					if (view.heights.get(item) !== measured) view.heights.set(item, measured);
+				}
+			}
+		}
+		this.viewportChanged = false;
+		if (minDirty < Infinity) {
+			this.layout(minDirty);
+			const nextLogical = this.offsets[anchor] + offset;
+			const nextPhys = this.physicalScrollTop(nextLogical);
+			if (Math.abs(this.container.scrollTop - nextPhys) >= 0.5) this.container.scrollTop = nextPhys;
+			view.top = nextLogical;
 		}
 		this.update();
 	}
 
 	update(extra) {
 		const view = this.view;
-		if (!view || !this.container.clientHeight) return;
-		const top = this.container.scrollTop, height = this.container.clientHeight;
+		if (!view) return;
+		const height = this.viewportHeight || this.container.clientHeight;
+		if (!height) return;
+		const scrollTop = this.container.scrollTop;
+		const top = this.logicalScrollTop(scrollTop);
+		const vOff = this.virtualOffset(scrollTop, top);
+		this.lastVOff = vOff;
 		const first = this.index(Math.max(0, top - height)), last = Math.min(view.items.length, this.index(top + height * 2) + 1);
 		const indices = new Set();
 		for (let index = first; index < last; index++) indices.add(index);
@@ -105,21 +234,28 @@ export class VirtualList {
 			this.observer.unobserve(row);
 			row.remove();
 			this.rows.delete(index);
+			this.pendingHeights.delete(index);
 		}
 		let position = 0;
-		for (const index of [...indices].sort((a, b) => a - b)) {
+		const sorted = [...indices].sort((a, b) => a - b);
+		for (let s = 0; s < sorted.length; s++) {
+			const index = sorted[s];
 			let row = this.rows.get(index);
+			const y = this.offsets[index] - vOff;
+			const transform = `translate3d(0, ${y}px, 0)`;
 			if (!row) {
 				row = this.render(view.items[index]);
 				row.dataset.listIndex = index;
-				Object.assign(row.style, {position: "absolute", top: `${this.offsets[index]}px`, left: "0", right: "0"});
+				Object.assign(row.style, { position: "absolute", top: "0", left: "0", right: "0", transform });
 				this.rows.set(index, row);
 				this.observer.observe(row);
+			} else if (row.style.transform !== transform) {
+				row.style.transform = transform;
 			}
 			if (this.content.children[position] !== row) this.content.insertBefore(row, this.content.children[position] || null);
 			position++;
 		}
-		if (active?.isConnected && this.content.contains(active) && document.activeElement !== active) active.focus({preventScroll: true});
+		if (active?.isConnected && this.content.contains(active) && document.activeElement !== active) active.focus({ preventScroll: true });
 	}
 }
 
@@ -214,10 +350,16 @@ export class DocumentDialogs {
 		}
 	}
 
+	ensureInitial(record, panel) {
+		if (!record?.captureInitial) return null;
+		if (!record.initial) record.initial = this.snapshot(panel);
+		return record.initial;
+	}
+
 	register(panel, { shared = true, persistent = false, backdropClose = false } = {}) {
 		if (this.records.has(panel)) return panel;
 		if (!panel.hasAttribute("tabindex")) panel.tabIndex = -1;
-		const record = { show: panel.show.bind(panel), owner: null, application: false, shared, backdropClose, clicks: new WeakMap(), initial: shared && !persistent ? this.snapshot(panel) : null };
+		const record = { show: panel.show.bind(panel), owner: null, application: false, shared, backdropClose, clicks: new WeakMap(), captureInitial: Boolean(shared && !persistent), initial: null };
 		this.records.set(panel, record);
 		panel.showModal = panel.show = () => this.openFor(this.owner, panel);
 		panel.close = value => {
@@ -250,7 +392,10 @@ export class DocumentDialogs {
 		this.register(panel);
 		if (!this.tabs.has(tab)) this.tabs.set(tab, { entries: new Map(), stack: [] });
 		const entries = this.tabs.get(tab).entries;
-		if (!entries.has(panel)) entries.set(panel, { snapshot: this.records.get(panel).initial, setup: [], updates: [], resolve: null, promise: null });
+		if (!entries.has(panel)) {
+			const record = this.records.get(panel);
+			entries.set(panel, { snapshot: this.ensureInitial(record, panel), setup: [], updates: [], resolve: null, promise: null });
+		}
 		return entries.get(panel);
 	}
 

@@ -29,13 +29,16 @@
 			seen.add(name);
 			const protocol = ["gemini", "openai", "anthropic"].includes(src.protocol) ? src.protocol : "gemini";
 			const endpoint = String(src.endpoint || "").trim().replace(/\/+$/, "");
-			out.push({
+			const key = String(src.key || "").trim();
+			const profile = {
 				name,
 				protocol,
 				endpoint,
-				key: String(src.key || "").trim(),
+				key,
 				model: String(src.model || "").trim(),
-			});
+			};
+			if (src.hasKey === true && !key) profile.hasKey = true;
+			out.push(profile);
 		}
 		base.profiles = out;
 		const current = String(raw.current || "").trim();

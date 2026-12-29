@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -305,7 +306,7 @@ func nativeReadOnly(name string) bool {
 		"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 		"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
-		"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
+		"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoShrinkSession", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
 		"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
 		"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp":
 		return true
@@ -892,7 +893,10 @@ func checkPureJSONType(t reflect.Type, visiting map[reflect.Type]bool) bool {
 		defer delete(visiting, t)
 		return checkPureJSONType(t.Elem(), visiting)
 	case reflect.Map:
-		if t.Key().Kind() != reflect.String {
+		switch t.Key().Kind() {
+		case reflect.String, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		default:
 			return false
 		}
 		visiting[t] = true
@@ -948,14 +952,11 @@ func normalizeDocumentInfoDirect(info documentInfo) documentInfo {
 	return info
 }
 
-// normalizeEditorInfoDirect 规整editorInfo中不带omitempty的空切片字段，保持直通与反射编码语义一致
+// normalizeEditorInfoDirect 规整editorInfo中不带omitempty的空切片字段，稀疏模式下保留PageCapabilities为nil
 // 入参: info 编辑摘要副本
 // 返回: editorInfo 规整后的编辑摘要
 func normalizeEditorInfoDirect(info editorInfo) editorInfo {
 	info.documentInfo = normalizeDocumentInfoDirect(info.documentInfo)
-	if info.PageCapabilities == nil {
-		info.PageCapabilities = []uint{}
-	}
 	return info
 }
 
@@ -1064,6 +1065,15 @@ func nativePlain(value any) any {
 			result[k] = item
 		}
 		return result
+	case map[int]uint:
+		if v == nil {
+			return nil
+		}
+		result := make(map[string]any, len(v))
+		for k, item := range v {
+			result[strconv.Itoa(k)] = item
+		}
+		return result
 	case memoryStats:
 		return map[string]any{"heapInuse": v.HeapInuse, "heapAlloc": v.HeapAlloc, "heapSys": v.HeapSys, "sys": v.Sys}
 	case pageInfo:
@@ -1106,16 +1116,33 @@ func nativePlain(value any) any {
 		}
 		return nativePlain(v.Elem().Interface())
 	}
-	if v.Kind() == reflect.Map && v.Type().Key().Kind() == reflect.String {
+	if v.Kind() == reflect.Map {
 		if v.IsNil() {
 			return nil
 		}
-		result := make(map[string]any, v.Len())
-		iter := v.MapRange()
-		for iter.Next() {
-			result[iter.Key().String()] = nativePlain(iter.Value().Interface())
+		switch v.Type().Key().Kind() {
+		case reflect.String:
+			result := make(map[string]any, v.Len())
+			iter := v.MapRange()
+			for iter.Next() {
+				result[iter.Key().String()] = nativePlain(iter.Value().Interface())
+			}
+			return result
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			result := make(map[string]any, v.Len())
+			iter := v.MapRange()
+			for iter.Next() {
+				result[strconv.FormatInt(iter.Key().Int(), 10)] = nativePlain(iter.Value().Interface())
+			}
+			return result
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			result := make(map[string]any, v.Len())
+			iter := v.MapRange()
+			for iter.Next() {
+				result[strconv.FormatUint(iter.Key().Uint(), 10)] = nativePlain(iter.Value().Interface())
+			}
+			return result
 		}
-		return result
 	}
 	if v.Kind() == reflect.Struct {
 		if fields := nativeStructFields(v.Type()); fields != nil {
@@ -1881,6 +1908,54 @@ func (e *NativeEngine) RenderPageDirect(ctx context.Context, args []any, emit fu
 	return e.runConcurrentRenderDirect(ctx, args, emit)
 }
 
+// ShrinkSession 在非阻塞获取引擎门控与写锁且确认无活跃前台渲染和后台任务时释放空闲工作会话并收敛主会话缓存水位，不丢失编辑态
+// 入参: ctx 取消上下文
+// 返回: int 已释放的空闲工作会话数, error 关闭或取消错误
+func (e *NativeEngine) ShrinkSession(ctx context.Context) (int, error) {
+	e.init()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if e.closedFlag.Load() {
+		return 0, fmt.Errorf("native engine is closed")
+	}
+	select {
+	case e.gate <- struct{}{}:
+		defer func() { <-e.gate }()
+	default:
+		return 0, nil
+	}
+	if e.closedFlag.Load() {
+		return 0, fmt.Errorf("native engine is closed")
+	}
+	if !e.stateMu.TryLock() {
+		return 0, nil
+	}
+	e.renderMu.Lock()
+	if e.renderCount != 0 || e.bgCount != 0 || e.mutating {
+		e.renderMu.Unlock()
+		e.stateMu.Unlock()
+		return 0, nil
+	}
+	idle := e.renderIdle
+	e.renderIdle = nil
+	sess := e.activeSession
+	if sess != nil && e.currentSession != sess {
+		sess = nil
+	}
+	e.renderMu.Unlock()
+	if sess != nil {
+		sess.shrinkCaches()
+		sess.clearBackendRenderers()
+	}
+	e.stateMu.Unlock()
+	released := len(idle)
+	closeSessions(idle)
+	return released, nil
+}
+
 // call 执行业务命令并按direct开关选择强类型PureJSON直通或兼容map/slice展开
 // 入参: ctx 调用上下文, name 命令名, args 参数列表, emit 进度事件回调, direct 是否启用零反射直通
 // 返回: map[string]any 命令执行结果
@@ -1889,6 +1964,13 @@ func (e *NativeEngine) call(ctx context.Context, name string, args []any, emit f
 	e.init()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if name == "ofdgoShrinkSession" {
+		released, err := e.ShrinkSession(ctx)
+		if err != nil {
+			return nativeFailure(err)
+		}
+		return map[string]any{"ok": true, "data": map[string]any{"shrunk": true, "releasedIdle": released}}
 	}
 	if name == "ofdgoParsePageRange" {
 		if err := ctx.Err(); err != nil {
@@ -3681,6 +3763,7 @@ func (e *NativeEngine) runConcurrentRenderDirect(ctx context.Context, args []any
 			}
 		}
 		current = e.currentSession
+		current.restoreCaches()
 		editor = e.currentEditor
 		syncGen = current.sourceSyncGen.Load()
 		reused = e.popIdleWorker(current)
@@ -3803,6 +3886,10 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 	for i, image := range typed.Images {
 		images[i] = map[string]any{"name": image.Name, "mime": image.MIME, "bytes": image.Bytes}
 	}
+	usedFonts := make([]any, len(typed.UsedFonts))
+	for i, name := range typed.UsedFonts {
+		usedFonts[i] = name
+	}
 	page := map[string]any{
 		"previewOnly": typed.PreviewOnly,
 		"index":       typed.Index,
@@ -3813,6 +3900,7 @@ func (e *NativeEngine) runConcurrentRender(ctx context.Context, args []any, emit
 		"links":       typed.Links,
 		"fonts":       fonts,
 		"images":      images,
+		"usedFonts":   usedFonts,
 	}
 	if typed.BitmapMode {
 		page["bitmapMode"] = true
@@ -4046,6 +4134,7 @@ func (e *NativeEngine) tryDispatchConcurrentEditorQuery(ctx context.Context, nam
 			}
 		}
 		current = e.currentSession
+		current.restoreCaches()
 		editor = e.currentEditor
 		syncGen = current.sourceSyncGen.Load()
 		reused = e.popIdleWorker(current)

@@ -514,7 +514,7 @@ func (e *Editor) ungroupCompositeNode(renderer *Renderer, node *editorCompositeN
 	}
 	var srcPage *editorSourcePage
 	if e.source != nil && node.pageID != "" {
-		srcPage = e.source.pages[node.pageID]
+		srcPage = e.source.page(node.pageID)
 	}
 	localScope := e.pageScope
 	if len(renderer.pageResources) > 0 {

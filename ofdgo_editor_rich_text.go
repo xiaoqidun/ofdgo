@@ -2409,7 +2409,7 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 		}
 		pageTemplates := page.Template
 		if len(pageTemplates) == 0 && e != nil && e.source != nil {
-			if src := e.source.pages[page.ID]; src != nil && src.original == nil {
+			if src := e.source.page(page.ID); src != nil && src.original == nil {
 				readCtx := ctx
 				if readCtx == nil {
 					readCtx = context.Background()
@@ -2518,16 +2518,17 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 	for _, page := range e.pages {
 		pageKey := editorResourceID(page.ID)
 		activePages[pageKey] = true
-		src := e.source.pages[page.ID]
+		src := e.source.page(page.ID)
 		if src == nil || src.original != nil {
 			loadedPages[pageKey] = true
 		}
 	}
-	for pageID := range e.source.pages {
+	e.source.forEachPage(func(pageID string, _ *editorSourcePage) bool {
 		if key := editorResourceID(pageID); key != "" && !activePages[key] {
 			loadedPages[key] = true
 		}
-	}
+		return true
+	})
 	for pageID, removed := range e.removedPages {
 		if removed {
 			if key := editorResourceID(pageID); key != "" {
@@ -2584,7 +2585,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			}
 			templates := page.Template
 			if len(templates) == 0 {
-				if src := e.source.pages[page.ID]; src != nil && src.original == nil {
+				if src := e.source.page(page.ID); src != nil && src.original == nil {
 					header, hdrErr := e.source.reader.readPageHeaderContext(ctx, src.ref)
 					if hdrErr != nil {
 						if ctx.Err() != nil {
@@ -2691,15 +2692,16 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 				var loaded bool
 				if live, loaded = liveObjects[pKey]; !loaded {
 					var srcPage *editorSourcePage
-					if sp := e.source.pages[pageID]; sp != nil {
+					if sp := e.source.page(pageID); sp != nil {
 						srcPage = sp
 					} else {
-						for id, sp := range e.source.pages {
+						e.source.forEachPage(func(id string, sp *editorSourcePage) bool {
 							if editorResourceID(id) == pKey {
 								srcPage = sp
-								break
+								return false
 							}
-						}
+							return true
+						})
 					}
 					if srcPage != nil {
 						var liveErr error

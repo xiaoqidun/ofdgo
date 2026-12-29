@@ -5147,7 +5147,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	if cached := p.fontPrograms[key]; cached != nil {
 		result.resource, result.metrics, result.checksum = cached.resource, cached.metrics, cached.checksum
 	} else {
-		result.resource, err = p.editor.backends.FontResources.OpenFontResource(FontFile{Name: source.Name + ".ttf", Data: program}, 0)
+		result.resource, err = openFontResourceWithDigest(p.editor.backends.FontResources, FontFile{Name: source.Name + ".ttf", Data: program}, 0, [32]byte{}, true)
 		if err != nil {
 			err = fmt.Errorf("PDF font %s resource: %w", source.Name, err)
 			finishShared(nil, false, false, err)
@@ -5168,8 +5168,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 		} else {
 			result.checksum = pdfFastDigest32(result.resource.Data)
 		}
-		sfntDigest := sha256.Sum256(result.resource.Data)
-		result.metrics, err = openFontWithDigest(p.editor.backends.Fonts, result.resource.Data, sfntDigest, true)
+		result.metrics, err = openFontMetricsFromResource(p.editor.backends.Fonts, result.resource, [32]byte{}, true)
 		if err != nil {
 			err = fmt.Errorf("PDF font %s metrics: %w", source.Name, err)
 			finishShared(nil, false, false, err)
@@ -5246,12 +5245,12 @@ func (p *pdfImporter) symbolFont(source *pdfgo.Font) (*pdfImportedFont, error) {
 		p.symbolFonts[source] = nil
 		return nil, nil
 	}
-	resource, err := p.editor.backends.FontResources.OpenFontResource(FontFile{Name: name + ".ttf", Data: program}, 0)
+	resource, err := openFontResourceWithDigest(p.editor.backends.FontResources, FontFile{Name: name + ".ttf", Data: program}, 0, [32]byte{}, true)
 	if err != nil {
 		return nil, err
 	}
 	checksum := pdfFastDigest32(resource.Data)
-	metrics, err := openFontWithDigest(p.editor.backends.Fonts, resource.Data, sha256.Sum256(resource.Data), true)
+	metrics, err := openFontMetricsFromResource(p.editor.backends.Fonts, resource, [32]byte{}, true)
 	if err != nil {
 		return nil, err
 	}

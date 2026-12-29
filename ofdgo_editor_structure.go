@@ -328,10 +328,11 @@ func (e *Editor) pruneStructureReferences(ctx context.Context, parts map[string]
 		}
 	}()
 	var snapshotPages map[string]Page
-	sources := make(map[string]*editorSourcePage, len(e.source.pages)+len(e.source.structureObjects))
-	for id, source := range e.source.pages {
+	sources := make(map[string]*editorSourcePage, e.source.pageLen()+len(e.source.structureObjects))
+	e.source.forEachPage(func(id string, source *editorSourcePage) bool {
 		sources[editorResourceID(id)] = source
-	}
+		return true
+	})
 	for id := range e.source.structureObjects {
 		if _, ok := sources[id]; !ok {
 			sources[id] = nil
@@ -696,7 +697,7 @@ func (e *Editor) annotationStructureSource(page int, wanted map[string]bool) (*e
 	if _, err := base.reader.docInternal(); err != nil {
 		return nil, err
 	}
-	if source := base.pages[e.pages[page].ID]; source != nil {
+	if source := base.page(e.pages[page].ID); source != nil {
 		if _, err := base.reader.PageContent(source.ref); err != nil {
 			return nil, err
 		}
@@ -1429,7 +1430,7 @@ func (e *Editor) validateStructureReferencesFast(ctx context.Context, refs []Str
 			return nil, false, nil
 		}
 		content := &e.pages[pageIdx]
-		if e.source != nil && e.source.pages[content.ID] != nil && e.source.pages[content.ID].original == nil {
+		if e.source != nil && e.source.page(content.ID) != nil && e.source.page(content.ID).original == nil {
 			return nil, false, nil
 		}
 		positions := e.objectPositions(content)

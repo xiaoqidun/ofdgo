@@ -213,12 +213,13 @@ func (h *host) initialTitleBarGeometry() guigo.TitleBarInfo {
 	return defaultTitleBarGeometry()
 }
 
-// themeIndexWithETag 获取并按主题、材质、宿主深浅色与初始标题栏几何缓存渲染后的首页字节与强ETag
+// themeIndexWithETag 获取并按主题、材质、配置快照、宿主深浅色与初始标题栏几何缓存渲染后的首页字节与强ETag
 // 返回: []byte 页面内容, string 强ETag, error 资源读取错误
 func (h *host) themeIndexWithETag() ([]byte, string, error) {
 	h.configMu.Lock()
 	theme, material := h.config.Appearance.Theme, h.config.Appearance.Material
 	hostDark, ready := h.systemDark, h.systemDarkReady
+	cfgGen := h.configGen
 	h.configMu.Unlock()
 	if !ready {
 		hostDark = systemDark()
@@ -246,7 +247,21 @@ func (h *host) themeIndexWithETag() ([]byte, string, error) {
 	}
 	tb := h.initialTitleBarGeometry()
 	tbStyle := buildTitleBarStyleVars(tb)
-	cacheKey := theme + "|" + material + "|" + strconv.FormatBool(hostDark) + "|" + tbStyle + "|" + strconv.FormatBool(tb.Active) + "|" + strconv.FormatBool(tb.Maximized)
+	buildInitConfig := func() []byte {
+		snapshot := h.initConfigSnapshot()
+		snapshot.Appearance.Theme = theme
+		snapshot.Appearance.Material = material
+		if encoded, err := json.Marshal(snapshot); err == nil && len(encoded) > 0 {
+			return encoded
+		}
+		return []byte("{}")
+	}
+	var cfgJSON []byte
+	cacheKey := theme + "|" + material + "|" + strconv.FormatBool(hostDark) + "|" + tbStyle + "|" + strconv.FormatBool(tb.Active) + "|" + strconv.FormatBool(tb.Maximized) + "|" + strconv.FormatUint(cfgGen, 10)
+	if cfgGen == 0 {
+		cfgJSON = buildInitConfig()
+		cacheKey += "|" + string(cfgJSON)
+	}
 	h.configMu.Lock()
 	if h.themeIndexKey == cacheKey && len(h.themeIndexData) > 0 {
 		cachedData, cachedETag := h.themeIndexData, h.themeIndexETag
@@ -254,6 +269,9 @@ func (h *host) themeIndexWithETag() ([]byte, string, error) {
 		return cachedData, cachedETag, nil
 	}
 	h.configMu.Unlock()
+	if len(cfgJSON) == 0 {
+		cfgJSON = buildInitConfig()
+	}
 	data, err := webuiassets.NativeFS.ReadFile("index.html")
 	if err != nil {
 		return nil, "", err
@@ -292,7 +310,7 @@ func (h *host) themeIndexWithETag() ([]byte, string, error) {
 		tbJSON = []byte("{}")
 	}
 	themeScript := []byte(`<script src="./ofdgo_theme.js"></script>`)
-	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;window.__OFDGO_TITLEBAR_INFO__=` + string(tbJSON) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
+	inject := []byte(`<script>window.__OFDGO_HOST_DARK__=` + strconv.FormatBool(hostDark) + `;window.__OFDGO_TITLEBAR_INFO__=` + string(tbJSON) + `;window.__OFDGO_INIT_CONFIG__=` + string(cfgJSON) + `;</script>` + "\n\t" + `<script src="./ofdgo_theme.js"></script>`)
 	rendered := bytes.Replace(data, themeScript, inject, 1)
 	etag := contentETag(rendered)
 	h.configMu.Lock()

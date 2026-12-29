@@ -593,6 +593,26 @@ func openFontWithDigest(backend FontBackend, data []byte, digest [32]byte, immut
 	return backend.OpenFont(data)
 }
 
+// openFontMetricsFromResource 优先直接复用FontResource内已解析的只读SFNT构造字体度量，免除双倍克隆、哈希与解析
+// 入参: backend 字体后端, resource 已解析字体资源, digest 可选内容SHA-256摘要, immutable 调用方是否保证数据只读不可变
+// 返回: FontMetrics 字体度量, error 解析错误
+func openFontMetricsFromResource(backend FontBackend, resource *FontResource, digest [32]byte, immutable bool) (FontMetrics, error) {
+	if resource == nil {
+		return nil, fmt.Errorf("empty font resource")
+	}
+	if immutable && isBuiltinSFNTBackend(backend) {
+		if sfnt := fontResourceSFNT(resource); sfnt != nil {
+			return newSFNTFontMetricsFromCached(sfnt, resource.Data, digest), nil
+		}
+	}
+	if digest == ([32]byte{}) && len(resource.Data) > 0 {
+		if _, ok := backend.(FontDigestBackend); ok {
+			digest = sha256.Sum256(resource.Data)
+		}
+	}
+	return openFontWithDigest(backend, resource.Data, digest, immutable)
+}
+
 // isBuiltinSFNTFontResourceBackend 判断字体资源后端是否使用内置SFNT实现
 // 入参: backend 字体资源后端
 // 返回: bool 是否为内置SFNT资源后端

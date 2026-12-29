@@ -2170,7 +2170,7 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		pagePath := cleanPackagePath(target.ResPath(pageRef.BaseLoc))
 		page := e.pages[idx]
 		useMemory := directMemoryOK
-		if !useMemory && e.source != nil && e.source.pages[page.ID] == nil && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0 {
+		if !useMemory && e.source != nil && e.source.page(page.ID) == nil && len(e.origins) == 0 && len(e.removedPages) == 0 && len(e.writeGlyphRemaps) == 0 {
 			useMemory = true
 		}
 		if useMemory {
@@ -2199,17 +2199,17 @@ func (e *Editor) SyncPreviewReader(ctx context.Context, target *Reader, dirtyPag
 		var pageXML []byte
 		var err error
 		if e.source != nil {
-			if srcPage := e.source.pages[page.ID]; srcPage != nil {
+			if srcPage := e.source.page(page.ID); srcPage != nil {
 				if srcPage.original == nil {
 					if err := e.loadSourcePageContext(ctx, idx); err != nil {
 						return err
 					}
-					srcPage = e.source.pages[page.ID]
+					srcPage = e.source.page(page.ID)
 				}
 				if err := e.ensureSourcePageXMLContext(ctx, idx); err != nil {
 					return err
 				}
-				srcPage = e.source.pages[page.ID]
+				srcPage = e.source.page(page.ID)
 				pageXML, err = e.sourcePageXML(idx, srcPage)
 			} else {
 				pageXML, err = e.sourceNewPageXML(page)
@@ -2897,12 +2897,14 @@ func (e *Editor) writePagesTo(writer io.Writer, indexes []int) (int64, error) {
 	snapshot.pages = make([]PageContent, len(indexes))
 	if e.source != nil {
 		source := *e.source
-		source.pages = make(map[string]*editorSourcePage, len(indexes))
+		subsetPages := make(map[string]*editorSourcePage, len(indexes))
+		source.basePages = subsetPages
+		source.pageOverrides = make(map[string]*editorSourcePage)
 		source.annotationPages = nil
 		for _, index := range indexes {
 			id := e.pages[index].ID
-			if page := e.source.pages[id]; page != nil {
-				source.pages[id] = page
+			if page := e.source.page(id); page != nil {
+				subsetPages[id] = page
 			}
 		}
 		snapshot.source = &source
@@ -3759,7 +3761,7 @@ func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResou
 			localResCache[key] = nil
 			return nil, nil
 		}
-		if sp := e.source.pages[pageID]; sp != nil {
+		if sp := e.source.page(pageID); sp != nil {
 			if sp.original != nil && len(sp.original.pageResources) > 0 {
 				localResCache[key] = sp.original.pageResources
 				return sp.original.pageResources, nil
@@ -3884,7 +3886,7 @@ func (e *Editor) usedResources(ctx context.Context) (fonts, images []editorResou
 		}
 		var srcPage *editorSourcePage
 		if e.source != nil {
-			srcPage = e.source.pages[page.ID]
+			srcPage = e.source.page(page.ID)
 			if srcPage != nil && srcPage.original == nil {
 				continue
 			}
@@ -4921,6 +4923,16 @@ func (e *Editor) addOwnedTemplatePage(ctx context.Context, area PageArea, object
 		}
 		committed = true
 		return tplID, nil
+	}
+	if e.precollectedFontValid {
+		ok, err := e.collectPrecollectedObjects(ctx, prepared)
+		if err != nil {
+			e.precollectedFontValid = false
+			return "", err
+		}
+		if !ok {
+			e.precollectedFontValid = false
+		}
 	}
 	e.resources = append(e.resources, resource)
 	committed = true

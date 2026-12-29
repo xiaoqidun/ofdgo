@@ -27,12 +27,26 @@ const LOW_READ_OPERATIONS = new Set([
 	"ofdgoStructureObjects", "ofdgoStructureTargets", "ofdgoStructureXML",
 	"ofdgoDocumentNavigation", "ofdgoDocumentVersions", "ofdgoPackageDocuments",
 	"ofdgoOutlineLinks", "ofdgoOpenLinks", "ofdgoPageInteractions", "ofdgoMatchFontFiles", "ofdgoMatchNativeLocalFonts",
-	"ofdgoListPageObjects",
+	"ofdgoListPageObjects", "ofdgoShrinkSession",
 ]);
 const SLOT_AUX_READ_OPERATIONS = new Set(["ofdgoPageText", "ofdgoPagesText", "ofdgoSearchPages", "ofdgoListPageObjects"]);
 const SLOT_SYNC_OPERATIONS = new Set(["ofdgoConfigure", "ofdgoSetCompatibility"]);
 const SLOT_SUSPEND_OPERATIONS = new Set(["ofdgoEditDocument", "ofdgoSetEditing"]);
 const RAW_CALL_OPERATIONS = new Set([
+	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoSelectDocument", "ofdgoSelectVersion", "ofdgoChangeDocument",
+	"ofdgoEditDocument", "ofdgoUndo", "ofdgoRedo", "ofdgoFonts", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoShrinkSession",
+	"ofdgoTransformObject", "ofdgoTransformObjects", "ofdgoTransformMatrix", "ofdgoRotateObjects", "ofdgoFlipObjects", "ofdgoResizeObjects",
+	"ofdgoAlignObject", "ofdgoAlignObjects", "ofdgoDistributeObjects", "ofdgoStyleObjects", "ofdgoUpdatePathStyle", "ofdgoCompositeTextColor",
+	"ofdgoUpdateText", "ofdgoStyleText", "ofdgoFormatText", "ofdgoStyleTextFonts", "ofdgoLayoutText", "ofdgoLayoutTexts",
+	"ofdgoSaveRichText", "ofdgoCommitParagraph", "ofdgoUpdateTextSelection", "ofdgoReplaceTextMatch", "ofdgoReplaceText",
+	"ofdgoCropImage", "ofdgoResetImageCrop", "ofdgoResetCompositeCrop", "ofdgoFitImage", "ofdgoReshapeObject", "ofdgoReshapeLine",
+	"ofdgoEraseObjects", "ofdgoEraseObjectsPath", "ofdgoPasteStyle", "ofdgoDeleteObject", "ofdgoDeleteObjects", "ofdgoCopyObjects",
+	"ofdgoPasteObjects", "ofdgoOrderObjects", "ofdgoGroupObjects", "ofdgoInsertShape", "ofdgoInsertBarcode", "ofdgoUpdateBarcode",
+	"ofdgoInsertText", "ofdgoInsertImage", "ofdgoReplaceImage", "ofdgoInsertSVG", "ofdgoInsertInk", "ofdgoInsertTable",
+	"ofdgoTableAction", "ofdgoTableCellRichText", "ofdgoStyleTableCells", "ofdgoFormatTableCells", "ofdgoChangeAnnotations",
+	"ofdgoChangeSelection", "ofdgoChangeCompositeObjects", "ofdgoApplyObjectOps", "ofdgoAppendFlowContent", "ofdgoWriteAnnotation",
+	"ofdgoHeaderFooterAction", "ofdgoUpdateInfo", "ofdgoChangeOutline", "ofdgoMoveOutline", "ofdgoChangePage", "ofdgoBatchPages",
+	"ofdgoChangeInvoice", "ofdgoRedactSearch", "ofdgoRedactRegions",
 	"ofdgoRenderPage", "ofdgoPageText", "ofdgoPagesText", "ofdgoPageInteractions",
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoDocumentInfo", "ofdgoPageInfos",
 	"ofdgoDeclaredResources", "ofdgoResources", "ofdgoAnnotationInfos", "ofdgoOutlineLinks",
@@ -54,7 +68,7 @@ const PURE_JSON_OPERATIONS = new Set([
 	"ofdgoOutputFormats", "ofdgoPackageDocuments", "ofdgoPageInfos", "ofdgoPageObjects", "ofdgoPageSettings",
 	"ofdgoPageText", "ofdgoPagesText", "ofdgoPageInteractions", "ofdgoParsePageRange", "ofdgoRenderBackends",
 	"ofdgoResourceLocations", "ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources",
-	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoStructureObjects", "ofdgoStructureTargets",
+	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoShrinkSession", "ofdgoStructureObjects", "ofdgoStructureTargets",
 	"ofdgoStructureXML", "ofdgoStyleResource",
 ]);
 const HEAVY_READ_OPERATIONS = new Set([
@@ -74,7 +88,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintHTML", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoReadAnnotation", "ofdgoRemoveImageBackground", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
 	"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
-	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
+	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoShrinkSession", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
 	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
 	"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
 ]);

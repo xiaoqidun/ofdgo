@@ -1418,13 +1418,24 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 // annotationFiles 获取仍被引用的注解文件，保留原文件中的未知页引用
 // 返回: []string 文件路径
 func (e *Editor) annotationFiles() []string {
+	if e.source == nil || e.source.reader == nil {
+		return nil
+	}
+	if !e.source.reader.annotIndexLoaded && e.source.document != nil && e.source.document.Annotations != "" {
+		ctx := context.Background()
+		if e.output != nil && e.output.ctx != nil {
+			ctx = e.output.ctx
+		}
+		_ = e.source.reader.ensureAnnotationIndexContext(ctx)
+	}
 	if len(e.source.reader.annotationFiles) == 0 {
 		return nil
 	}
 	removed := make(map[string]bool)
-	for id := range e.source.pages {
+	e.source.forEachPage(func(id string, _ *editorSourcePage) bool {
 		removed[editorResourceID(id)] = true
-	}
+		return true
+	})
 	for id := range e.source.annotationPages {
 		removed[editorResourceID(id)] = true
 	}
@@ -1573,6 +1584,7 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 	prevDoc := base.reader.doc
 	prevAnnFiles := base.reader.annotationFiles
 	prevPageAnnFiles := base.reader.pageAnnotFiles
+	prevAnnotLoaded := base.reader.annotIndexLoaded
 	setupCopy := func() {
 		files := maps.Clone(base.reader.files)
 		if files == nil {
@@ -1797,7 +1809,11 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 		reader.pageAnnotsLoaded = nil
 		reader.annotCanon = nil
 		reader.annotCanonLen = 0
+		reader.annotIndexLoaded = true
 	} else if len(reader.annots) != 0 || len(reader.pageAnnotsLoaded) != 0 {
+		if !reader.annotIndexLoaded && doc != nil && doc.Annotations != "" {
+			_ = reader.ensureAnnotationIndexContext(ctx)
+		}
 		var dirtyPages []string
 		for name := range updates {
 			if pages := reader.annotationFiles[name]; len(pages) > 0 {
@@ -1941,6 +1957,7 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 				reader.pageAnnotsLoaded = nil
 				reader.annotCanon = nil
 				reader.annotCanonLen = 0
+				reader.annotIndexLoaded = prevAnnotLoaded
 				if fontCacheDirty || len(resFileBackups) != 0 {
 					e.resetFontCache()
 				}
@@ -1979,6 +1996,9 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 				reader.pageAnnotsLoaded = nil
 				reader.annotCanon = nil
 				reader.annotCanonLen = 0
+				if annChanged {
+					reader.annotIndexLoaded = true
+				}
 				if fontCacheDirty || len(resFileBackups) != 0 {
 					e.resetFontCache()
 				}
@@ -2082,6 +2102,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	reader.annotIndexLoaded = true
 	before, after := e.source, *base
 	after.reader, after.document = reader, doc
 	after.attachmentIDs = nil

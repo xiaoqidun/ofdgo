@@ -27,6 +27,7 @@ import (
 	"sync"
 	"syscall/js"
 	"time"
+	"unsafe"
 
 	"github.com/xiaoqidun/ofdgo"
 )
@@ -571,6 +572,16 @@ func marshalWASMJSON(item any) ([]byte, error) {
 	return json.Marshal(sanitizeJSONFloats(item))
 }
 
+// wasmStringReadOnlyBytes 返回指向字符串底层内存的只读字节切片，严禁修改返回切片元素
+// 入参: s 源字符串
+// 返回: []byte 零拷贝只读字节视图
+func wasmStringReadOnlyBytes(s string) []byte {
+	if len(s) == 0 {
+		return nil
+	}
+	return unsafe.Slice(unsafe.StringData(s), len(s))
+}
+
 // isWASMSVGSegmentSafe 判断WASM帧尾部SVG片段是否安全，支持零拷贝字节与字符串片段
 // 入参: seg SVG片段
 // 返回: bool 是否确认安全
@@ -579,19 +590,19 @@ func isWASMSVGSegmentSafe(seg wasmFrameSegment) bool {
 		return isWASMSVGBytesSafe(seg.data)
 	}
 	if len(seg.str) > 0 {
-		return isWASMSVGBytesSafe([]byte(seg.str))
+		return isWASMSVGBytesSafe(wasmStringReadOnlyBytes(seg.str))
 	}
 	return false
 }
 
-// successPageResult 对位图直出与分离大资源模式输出独立Uint8Array便于Worker零拷贝Transferable，默认矢量页走池化单块__frame
+// successPageResult 对矢量页统一输出池化单块__frame零退化传输，仅位图直出走独立Uint8Array便于Transferable
 // 入参: data 页面结果映射
 // 返回: js.Value 打包后的浏览器响应对象
 func successPageResult(data map[string]any) js.Value {
 	g := jsGlobals()
 	bitmapMode, _ := data["bitmapMode"].(bool)
 	detachedBlobs, _ := data["__detachedBlobs"].(bool)
-	if !bitmapMode && !detachedBlobs {
+	if !bitmapMode {
 		if _, isRenderPage := data["svg"]; isRenderPage {
 			if frameBuf, err := encodeWASMPageFramePooled(data); err == nil {
 				outData := g.object.New()
@@ -619,7 +630,7 @@ func successPageResult(data map[string]any) js.Value {
 		case "text", "annotations":
 			switch raw := item.(type) {
 			case string:
-				jsonBag.Set(key, bytesToJS([]byte(raw)))
+				jsonBag.Set(key, bytesToJS(wasmStringReadOnlyBytes(raw)))
 				hasJSON = true
 			case []byte:
 				jsonBag.Set(key, bytesToJS(raw))
@@ -657,11 +668,12 @@ func successPageResult(data map[string]any) js.Value {
 					outData.Set(key, string(raw))
 				}
 			case string:
-				if !svgSafe && isWASMSVGBytesSafe([]byte(raw)) {
+				rawView := wasmStringReadOnlyBytes(raw)
+				if !svgSafe && isWASMSVGBytesSafe(rawView) {
 					svgSafe = true
 				}
 				if detachedBlobs || len(raw) >= wasmInlineSVGMaxBytes {
-					outData.Set("__svgBytes", bytesToJS([]byte(raw)))
+					outData.Set("__svgBytes", bytesToJS(rawView))
 				} else {
 					outData.Set(key, raw)
 				}
@@ -717,6 +729,21 @@ func successPageResult(data map[string]any) js.Value {
 				outData.Set(key, jsList)
 			} else {
 				outData.Set(key, item)
+			}
+		case "usedFonts":
+			switch list := item.(type) {
+			case []string:
+				jsList := g.array.New(len(list))
+				for i, name := range list {
+					jsList.SetIndex(i, name)
+				}
+				outData.Set(key, jsList)
+			case []any:
+				jsList := g.array.New(len(list))
+				for i, entry := range list {
+					jsList.SetIndex(i, entry)
+				}
+				outData.Set(key, jsList)
 			}
 		default:
 			outData.Set(key, item)

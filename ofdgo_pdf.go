@@ -571,7 +571,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
-	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: &pdfCompositePool{}, localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
+	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: newPDFCompositePool(options.Runtime), localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
 	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
@@ -723,6 +723,7 @@ func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOpt
 	if err := progress.report("convert", 0, len(editor.pages)); err != nil {
 		return nil, err
 	}
+	editor.enablePrecollectedFontUsage()
 	keep = true
 	return &pdfImport{input: input, inputCache: inputCache, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}, navigationPending: navigationPending, oneShot: cfg.oneShot}, nil
 }
@@ -1078,6 +1079,24 @@ func cloneResourceFilesByKind(src map[string]map[string]string) map[string]map[s
 		dst[k] = maps.Clone(bucket)
 	}
 	return dst
+}
+
+// pdfAdaptivePageWorkers 按待转换页数与源PDF体积自适应收敛并行工作协程数，避免小中文档冷启动过度并发
+// 入参: ctx 取消上下文, pageCount 待转换页数, inputBytes 源PDF字节数
+// 返回: int 推荐并行工作协程数
+func pdfAdaptivePageWorkers(ctx context.Context, pageCount int, inputBytes int64) int {
+	workers := min(pageCount, conversionWorkers(ctx))
+	if workers <= 1 {
+		return 1
+	}
+	if inputBytes > 0 && inputBytes < 2<<20 {
+		if pageCount <= 4 {
+			workers = min(workers, 2)
+		} else if pageCount <= 8 {
+			workers = min(workers, 4)
+		}
+	}
+	return max(1, workers)
 }
 
 // readAt 并发安全地从32KB直接映射只读页缓存读取区间字节，超大块直接透传避免污染缓存
@@ -2842,7 +2861,11 @@ func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
 	}()
 	workers := 1
 	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil {
-		workers = min(len(pending), conversionWorkers(runCtx))
+		var inputSize int64
+		if p.input != nil {
+			inputSize = p.input.Size()
+		}
+		workers = pdfAdaptivePageWorkers(runCtx, len(pending), inputSize)
 	}
 	if workers <= 1 {
 		for _, index := range pending {
@@ -3286,6 +3309,7 @@ func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
 		editor.origins = savedOrigins
 		editor.previewPages = nil
 		editor.nameCache = nil
+		editor.precollectedFontValid = false
 		importer.report = savedReport
 		importer.restoreWarningState(savedWarnings)
 		if importer.structureBindings != nil {
@@ -3519,7 +3543,11 @@ func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTem
 	}
 	workers := 1
 	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil && len(leaders) > 1 {
-		workers = min(len(leaders), conversionWorkers(ctx))
+		var inputSize int64
+		if p.input != nil {
+			inputSize = p.input.Size()
+		}
+		workers = pdfAdaptivePageWorkers(ctx, len(leaders), inputSize)
 	}
 	if workers <= 1 {
 		for _, index := range pending {
@@ -3981,6 +4009,11 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 				}
 			}
 		}
+		for i := resStart; i < len(workerEditor.resources); i++ {
+			if workerEditor.resources[i].image != nil || workerEditor.resources[i].font != nil || workerEditor.resources[i].space != nil {
+				workerEditor.resources[i].data = nil
+			}
+		}
 	}
 	res.objects = objects
 	res.bindings = bindings
@@ -4025,7 +4058,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			if resource.font.FontFile != "" && len(resource.data) != 0 {
 				parsed := res.addedFonts[resource.font.ID]
 				if parsed == nil {
-					parsed, err = importer.editor.backends.FontResources.OpenFontResource(FontFile{Data: resource.data}, 0)
+					parsed, err = openFontResourceWithDigest(importer.editor.backends.FontResources, FontFile{Data: resource.data}, 0, [32]byte{}, true)
 					if err != nil {
 						return err
 					}
@@ -4409,6 +4442,7 @@ func (p *pdfImport) finishPageCommit(ctx context.Context, index int, tx *pdfPage
 		importer.editor.ownedOwner = tx.savedOwnedOwner
 		importer.editor.ownedTx = tx.savedOwnedTx
 		importer.editor.previewPages = nil
+		importer.editor.precollectedFontValid = false
 		importer.rollbackPageUndo(&tx.undo)
 		if tx.savedPendingAnnots <= len(importer.pendingAnnotations) {
 			clear(importer.pendingAnnotations[tx.savedPendingAnnots:])
@@ -5525,14 +5559,20 @@ func (w *pdfPageWorker) close() {
 // 返回: *pdfPageWorker 初始化完成的工作槽
 func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot, imgWorkers int, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, sharedThreeD *pdfSharedThreeDCache) *pdfPageWorker {
 	mainImporter := p.importer
-	workerRenderer := NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
-	workerRenderer.dpi = mainImporter.renderer.dpi
-	workerRenderer.fontSourcesCache = mainImporter.renderer.fontSourcesCache.child()
+	var workerRenderer *Renderer
+	if mainImporter.renderer != nil {
+		workerRenderer = newDerivedRenderer(mainImporter.renderer, &Reader{runtime: mainImporter.runtime}, true, true)
+	} else {
+		workerRenderer = NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
+	}
 	workerEditor := NewEditor()
 	workerEditor.runtime = mainImporter.runtime
 	workerEditor.SetRenderBackends(workerRenderer.Backends())
 	workerEditor.fontDirs, workerEditor.fontFS = workerRenderer.FontSources()
 	workerEditor.fontSourcesCache = workerRenderer.fontSourcesCache
+	workerEditor.sharedFontMetrics = workerRenderer.fontMetrics
+	workerEditor.sharedGlyphOutlines = workerRenderer.glyphOutlines
+	workerEditor.sharedFontPreparations = workerRenderer.fontPreparations
 	_, _ = workerEditor.AddPage(1, 1)
 	workerImporter := &pdfImporter{
 		runtime:              mainImporter.runtime,

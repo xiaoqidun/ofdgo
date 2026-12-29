@@ -223,11 +223,16 @@ async function prepareRenderPageResult(engine, data, isAborted = null) {
 			}
 		}
 	}
-	if (data.svgSafe || data.trustedSvg) return;
+	if (data.svgSafe || data.trustedSvg) {
+		return;
+	}
 	if (typeof data.svg === "string" && data.svg) {
 		if (isSVGMarkupSafeFast(data.svg)) data.svgSafe = true;
 	} else if (ArrayBuffer.isView(data.__svgBytes) && data.__svgBytes.byteLength) {
-		if (isSVGMarkupSafeFast(utf8Decoder.decode(data.__svgBytes))) data.svgSafe = true;
+		const decodedSvg = utf8Decoder.decode(data.__svgBytes);
+		if (isSVGMarkupSafeFast(decodedSvg)) data.svgSafe = true;
+		data.svg = decodedSvg;
+		delete data.__svgBytes;
 	}
 }
 
@@ -274,12 +279,14 @@ function prepareRenderFramePayload(rawFrame) {
 	if (meta && typeof meta === "object" && meta.ok === false) return { error: meta };
 	const data = typeof meta?.ok === "boolean" && meta.data && typeof meta.data === "object" ? meta.data : meta;
 	const dataBase = data?.relativeOffsets ? 4 + metaLen : 0;
-	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg);
+	let svgSafe = Boolean(data?.svgSafe || data?.trustedSvg || meta?.trustedSvg);
+	let decodedSvg = null;
 	if (!svgSafe && data && typeof data.svgOffset === "number" && typeof data.svgLength === "number" && data.svgLength > 0) {
 		const svgStart = dataBase + data.svgOffset;
 		if (svgStart >= dataBase && svgStart + data.svgLength <= frame.byteLength) {
 			const checkedSvg = utf8Decoder.decode(frame.subarray(svgStart, svgStart + data.svgLength));
 			if (isSVGMarkupSafeFast(checkedSvg)) svgSafe = true;
+			decodedSvg = checkedSvg;
 		}
 	}
 	if (data && typeof data === "object") {
@@ -299,7 +306,7 @@ function prepareRenderFramePayload(rawFrame) {
 		}
 	}
 	const transfer = frame.byteLength && frame.buffer instanceof ArrayBuffer && frame.buffer !== wasmBuffer && frame.byteOffset === 0 && frame.byteLength === frame.buffer.byteLength ? [frame.buffer] : [];
-	return { frame, meta, svgSafe, transfer };
+	return { frame, meta, svgSafe, svg: decodedSvg, transfer };
 }
 
 function zeroBuffer(value) {
@@ -818,6 +825,7 @@ async function handleMessage(engine, { id, name, args }) {
 				if (packed) {
 					const message = { id, ok: true, __frame: packed.frame, __frameMeta: packed.meta, ...memoryMetrics() };
 					if (packed.svgSafe) message.__frameSvgSafe = true;
+					if (packed.svg !== null) message.__frameSvg = packed.svg;
 					if (started !== null) message.elapsed = performance.now() - started;
 					postMessage(message, packed.transfer);
 					return;
