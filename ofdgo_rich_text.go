@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/go-text/typesetting/di"
@@ -228,6 +229,8 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 				end++
 			}
 			font := metrics[owner].font
+			synBold := options.SyntheticBoldAdvance && metrics[owner].bold
+			boldExtra := format.Size * richSyntheticBoldAdvanceRatio
 			span := richSpan{start: start, end: end, owner: owner, rtl: part.Direction.Progression() == di.TowardTopLeft}
 			if options.Shape || options.Shaping != (TextShapeOptions{}) {
 				settings := options.Shaping
@@ -258,6 +261,13 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 				if err != nil {
 					return nil, nil, err
 				}
+				if synBold {
+					for i, char := range chars[start:end] {
+						if !unicode.IsSpace(char) && !unicode.Is(unicode.Mn, char) && steps[i] > 0 {
+							steps[i] += boldExtra
+						}
+					}
+				}
 				span.glyphs = glyphs
 				copy(advances[start:end], steps)
 			} else {
@@ -269,6 +279,9 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 						missing = append(missing, char)
 					}
 					step := float64(font.GlyphAdvance(id)) * format.Size / float64(font.UnitsPerEm())
+					if synBold && !unicode.IsSpace(char) && !unicode.Is(unicode.Mn, char) && step > 0 {
+						step += boldExtra
+					}
 					span.glyphs = append(span.glyphs, ShapedGlyph{Glyph: id, Cluster: i, VisualOrder: i, X: x, Advance: step})
 					advances[start+i] = step
 					x += step

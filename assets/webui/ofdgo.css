@@ -3395,7 +3395,7 @@ body[data-hide-meta] .meta-panel {
 .navigation-content {
 	flex: 1;
 	min-height: 0;
-	padding: 12px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
+	padding: 10px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
 	scrollbar-gutter: stable;
 	overflow-x: hidden;
 	overflow-y: auto;
@@ -3407,7 +3407,13 @@ body[data-hide-meta] .meta-panel {
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	margin-top: 12px;
+	margin-top: 10px;
+	padding-bottom: 8px;
+	border-bottom: 1px solid var(--line);
+}
+
+.page-selection-tools:not([hidden]) + .navigation-content:not(.is-full-panel) {
+	padding-top: 8px;
 }
 
 .page-selection-tools > span {
@@ -4225,17 +4231,23 @@ body[data-hide-meta] .meta-panel {
 
 .annotation-summary-list {
 	min-height: 0;
-	padding: 8px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
+	padding: 4px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
 	scrollbar-gutter: stable;
 	overflow-x: hidden;
 	overflow-y: auto;
 	overflow-anchor: none;
+	flex: 1;
 }
 
 .annotation-summary {
 	min-width: 0;
-	padding: 8px 4px;
+	padding: 8px 6px;
 	border-bottom: 1px solid var(--line);
+	transition: background-color 0.14s ease;
+}
+
+.annotation-summary:hover {
+	background: color-mix(in srgb, var(--hover-fill) 78%, transparent);
 }
 
 .annotation-summary-head {
@@ -4314,19 +4326,10 @@ body[data-hide-meta] .meta-panel {
 
 #annotationsPanel select {
 	min-width: 0;
-	padding-left: 6px;
+	padding-left: 8px;
 	border: 1px solid var(--line);
 	background-color: var(--control-fill);
 	color: var(--text);
-}
-
-#annotationsStatus {
-	flex-shrink: 0;
-	margin: 8px 12px 0;
-}
-
-#annotationsStatus:empty {
-	display: none;
 }
 
 .navigation-tabs button {
@@ -4372,9 +4375,10 @@ body[data-hide-meta] .meta-panel {
 
 #annotationsPanel > .search-form,
 #searchPanel > .search-form {
-	margin: 12px 12px 0;
+	margin: 10px 12px 0;
 }
 
+#annotationsPanel > .annotations-tools,
 #searchPanel > .search-replace,
 #searchPanel > .search-options,
 #searchPanel > .search-tools {
@@ -4388,17 +4392,23 @@ body[data-hide-meta] .meta-panel {
 }
 
 #outlineList > .outline-tools {
-	margin: 12px 12px 0;
+	margin: 10px 12px 0;
+	padding-bottom: 8px;
+	border-bottom: 1px solid var(--line);
 	flex-shrink: 0;
 }
 
 .outline-virtual {
 	min-height: 0;
-	padding: 8px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
+	padding: 10px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
 	scrollbar-gutter: stable;
 	overflow-x: hidden;
 	overflow-y: auto;
 	flex: 1;
+}
+
+#outlineList > .outline-tools + .outline-virtual {
+	padding-top: 4px;
 }
 
 .outline-row {
@@ -4547,7 +4557,7 @@ button.outline-toggle:not(:disabled):hover {
 
 .search-results {
 	min-height: 0;
-	padding: 8px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
+	padding: 4px max(2px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
 	scrollbar-gutter: stable;
 	overflow-x: hidden;
 	overflow-y: auto;
@@ -4581,7 +4591,7 @@ button.outline-toggle:not(:disabled):hover {
 	min-width: 0;
 	flex: 1;
 	height: var(--control-height);
-	padding: 0 6px;
+	padding: 0 8px;
 	border: 1px solid var(--line);
 	border-radius: var(--radius-control);
 	background: var(--control-fill);
@@ -4629,20 +4639,33 @@ button.outline-toggle:not(:disabled):hover {
 	font-size: 12px;
 }
 
+.annotations-tools,
 .search-tools {
 	display: flex;
 	flex-shrink: 0;
 	align-items: center;
 	gap: 6px;
-	margin: 8px 0;
+	min-height: 24px;
+	padding-bottom: 6px;
+	border-bottom: 1px solid var(--line);
 	color: var(--text-muted);
 	font-size: 12px;
 	font-variant-numeric: tabular-nums;
 }
 
+#annotationsStatus,
 #searchStatus {
 	flex: 1;
 	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+#annotationsCount,
+#searchCount {
+	flex-shrink: 0;
+	white-space: nowrap;
 }
 
 .search-tools button {
@@ -4655,7 +4678,7 @@ button.outline-toggle:not(:disabled):hover {
 	display: block;
 	width: 100%;
 	height: auto;
-	padding: 8px 4px;
+	padding: 8px 6px;
 	border: 0;
 	border-bottom: 1px solid var(--line);
 	background: transparent;
@@ -4663,6 +4686,11 @@ button.outline-toggle:not(:disabled):hover {
 	line-height: 1.5;
 	text-align: left;
 	overflow-wrap: anywhere;
+	transition: background-color 0.14s ease;
+}
+
+.search-result:not(:disabled):hover {
+	background: color-mix(in srgb, var(--hover-fill) 78%, transparent);
 }
 
 .search-result[data-current="true"],
@@ -5317,6 +5345,10 @@ button.outline-toggle:not(:disabled):hover {
 	line-height: 0;
 }
 
+.edit-text br[data-text-wrap] {
+	font-size: 0;
+}
+
 .edit-text span[data-glyph] {
 	position: relative;
 	-webkit-text-fill-color: transparent;
@@ -5485,7 +5517,6 @@ button.outline-toggle:not(:disabled):hover {
 .outline-tools {
 	display: flex;
 	gap: 6px;
-	margin-bottom: 10px;
 }
 
 .form-format {
@@ -6915,7 +6946,10 @@ audio.page-media {
 }
 
 :root button.outline-link:not(:disabled):hover,
-:root button.outline-link:not(:disabled):active {
+:root button.outline-link:not(:disabled):active,
+:root button.annotation-summary-heading:not(:disabled):active,
+:root button.annotation-summary-target:not(:disabled):active,
+:root button.annotation-summary-edit:not(:disabled):active {
 	background: transparent;
 	background-image: none;
 }

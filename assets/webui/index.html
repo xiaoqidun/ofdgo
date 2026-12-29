@@ -1397,8 +1397,11 @@
 					<div id="pageList" class="page-list"></div>
 					<div id="outlineList" hidden></div>
 					<div id="annotationsPanel" hidden>
-						<div class="search-form"><input id="annotationsFilter" type="search" placeholder="搜索文字" autocomplete="off"><select id="annotationsKind"><option value="">全部</option></select></div>
-						<div id="annotationsStatus" class="form-status"></div>
+						<div class="search-form"><input id="annotationsFilter" type="search" placeholder="搜索" autocomplete="off"><select id="annotationsKind"><option value="">全部</option></select></div>
+						<div id="annotationsTools" class="annotations-tools">
+							<span id="annotationsStatus"></span>
+							<span id="annotationsCount">0 / 0</span>
+						</div>
 						<div id="annotationsList" class="annotation-summary-list"></div>
 					</div>
 					<div id="searchPanel" hidden>
@@ -1412,8 +1415,8 @@
 								<button id="replaceOneButton" type="button" class="button" disabled>替换</button>
 							</div>
 							<div class="search-replace-actions">
-								<button id="replaceAllButton" type="button" class="button" disabled>全部替换</button>
-								<button id="redactSearchButton" type="button" class="button" disabled>匹配脱敏</button>
+								<button id="replaceAllButton" type="button" class="button" disabled>全换</button>
+								<button id="redactSearchButton" type="button" class="button" disabled>脱敏</button>
 							</div>
 						</div>
 						<div class="search-options">

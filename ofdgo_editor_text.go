@@ -50,6 +50,9 @@ type MissingGlyphError struct {
 	Location   string `json:"location,omitempty"`
 }
 
+// richSyntheticBoldAdvanceRatio 与OOXGo合成粗体对齐的单字步进增量比例
+const richSyntheticBoldAdvanceRatio = 0.032
+
 // TextLayout 本地横向段落选项
 // Shape显式启用FontShaper，保存为标准TextCode和CGTransform，不改变阅读时的原文定位
 // Shaping提供可比较的塑形选项，非零值也会启用塑形，并随排版元数据保存
@@ -59,20 +62,22 @@ type MissingGlyphError struct {
 // LeftIndent和RightIndent为左右缩进，FirstLineIndent为每段首行相对左缩进的偏移，单位为毫米
 // AutoBidi自动识别双向文字并启用塑形，零值保持显式换行和左对齐
 // AutoSpace启用中日韩文字与拉丁字母数字间的自动微距，CompressPunct启用东亚全角标点挤压
+// SyntheticBoldAdvance启用与合成粗体对齐的字符步进增量，避免无独立粗体字库在重排时整体缩窄
 type TextLayout struct {
-	AutoBidi        bool
-	AutoSpace       bool
-	CompressPunct   bool
-	Shape           bool
-	Shaping         TextShapeOptions
-	Wrap            bool
-	Align           string
-	LineHeight      float64
-	LetterSpacing   float64
-	WordSpacing     float64
-	LeftIndent      float64
-	RightIndent     float64
-	FirstLineIndent float64
+	AutoBidi             bool
+	AutoSpace            bool
+	CompressPunct        bool
+	SyntheticBoldAdvance bool
+	Shape                bool
+	Shaping              TextShapeOptions
+	Wrap                 bool
+	Align                string
+	LineHeight           float64
+	LetterSpacing        float64
+	WordSpacing          float64
+	LeftIndent           float64
+	RightIndent          float64
+	FirstLineIndent      float64
 }
 
 // TextStyle 文字样式增量

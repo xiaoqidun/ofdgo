@@ -78,9 +78,16 @@ type paragraphCandidate struct {
 	autoSpacePairs     int
 	punctCompHit       bool
 	hasFullWidthPunct  bool
-	spaceExtraMin      float64
-	spaceExtraMax      float64
-	spaceExtraCount    int
+	spaceExtraMin         float64
+	spaceExtraMax         float64
+	spaceExtraCount       int
+	synBold               bool
+	synBoldHits           int
+	synBoldPairs          int
+	synBoldExtraWidth     float64
+	synBoldLastExtra      float64
+	synBoldFirstExtra     float64
+	synBoldFirstUnitExtra float64
 }
 
 // paragraphObstacle 保存同容器内可能阻断段落聚合的非文本对象范围
@@ -2144,6 +2151,7 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	leadingSpaceCount := 0
 	var firstLineRunes []rune
 	var firstLineAdvs []float64
+	var firstLineBoldAdvs []float64
 	var bounds, nonSpaceBounds Box
 	multiLine := false
 	lineCount := 1
@@ -2152,6 +2160,10 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		scale = 1
 	}
 	sizeMM := t.Size * m.d
+	isSynBold := false
+	if t.Weight == 700 {
+		isSynBold, _ = e.richSynthetic(TextFormat{Font: t.Font, Bold: true})
+	}
 	descent := sizeMM * 0.2
 	if _, desc, _ := font.VerticalMetrics(); desc > 0 {
 		descent = float64(desc) * t.Size / upem * m.d
@@ -2164,6 +2176,8 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	autoSpaceHits, autoSpacePairs := 0, 0
 	punctCompHit, hasFullWidthPunct := false, false
 	spaceExtraMin, spaceExtraMax, spaceExtraCount := 0.0, 0.0, 0
+	synBoldHits, synBoldPairs := 0, 0
+	synBoldExtraWidth, lastNonSpaceSynBoldExtra, synBoldFirstExtra := 0.0, 0.0, 0.0
 	var prevRune rune
 	var prevX, prevAdv float64
 	hasPrevChar := false
@@ -2189,9 +2203,16 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		if !finite(adv) || adv <= 0 {
 			adv = t.Size * m.a * 0.5
 		}
+		chSynBoldExtra := 0.0
+		if isSynBold && !unicode.IsSpace(ch) && !unicode.Is(unicode.Mn, ch) && adv > 0 {
+			chSynBoldExtra = sizeMM * richSyntheticBoldAdvanceRatio
+		}
 		if !multiLine {
 			firstLineRunes = append(firstLineRunes, ch)
 			firstLineAdvs = append(firstLineAdvs, adv)
+			if isSynBold {
+				firstLineBoldAdvs = append(firstLineBoldAdvs, adv+chSynBoldExtra)
+			}
 		}
 		if isFullWidthOpenPunctRune(ch) || isFullWidthCloseOrStopPunctRune(ch) {
 			hasFullWidthPunct = true
@@ -2216,6 +2237,11 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 				if gap := step - prevAdv; gap >= sizeMM*0.14 && gap <= sizeMM*0.60 {
 					autoSpaceHits++
 				}
+			} else if isSynBold && !unicode.IsSpace(prevRune) && !unicode.Is(unicode.Mn, prevRune) && prevAdv > 0 && !(isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) {
+				synBoldPairs++
+				if gap := step - prevAdv; gap >= sizeMM*0.020 && gap <= sizeMM*0.048 {
+					synBoldHits++
+				}
 			}
 			if !unicode.IsSpace(prevRune) && (isFullWidthCloseOrStopPunctRune(prevRune) || isFullWidthOpenPunctRune(ch)) && prevAdv > 0 && step > 0 && step < prevAdv*0.92 {
 				punctCompHit = true
@@ -2224,6 +2250,7 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		prevRune, prevX, prevAdv, hasPrevChar = ch, px, adv, true
 		if !hasVisible {
 			firstPt, firstAdv, hasVisible = pt, adv, true
+			synBoldFirstExtra = chSynBoldExtra
 		}
 		lastPt, lastAdv = pt, adv
 		visibleCount++
@@ -2242,10 +2269,14 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 			}
 			nonSpaceCount++
 			totalAdv += pendingSpaceAdv + adv
+			if !multiLine {
+				synBoldExtraWidth += chSynBoldExtra
+			}
 			effectiveChars += pendingSpaceCount + 1
 			pendingSpaceAdv = 0
 			pendingSpaceCount = 0
 			lastNonSpacePt, lastNonSpaceAdv, lastNonSpaceRune = pt, adv, ch
+			lastNonSpaceSynBoldExtra = chSynBoldExtra
 			nonSpaceBounds = unionTextBox(nonSpaceBounds, charBox)
 		}
 	}
@@ -2262,6 +2293,11 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 	}
 	leadingSpaceWidth := math.Max(0, visibleLeft-fx)
 	firstUnitAdv, firstUnitOpen := paragraphFirstUnitAdvance(firstLineRunes, firstLineAdvs)
+	synBoldFirstUnitExtra := 0.0
+	if isSynBold && len(firstLineBoldAdvs) == len(firstLineRunes) {
+		boldUnitAdv, _ := paragraphFirstUnitAdvance(firstLineRunes, firstLineBoldAdvs)
+		synBoldFirstUnitExtra = math.Max(0, boldUnitAdv-firstUnitAdv)
+	}
 	rawLX, _ := m.Transform(lastPt.X, lastPt.Y)
 	rawLastRight := rawLX + lastAdv
 	endPt, endAdv := lastPt, lastAdv
@@ -2290,44 +2326,51 @@ func (e *Editor) makeParagraphCandidate(id string, index int, pos ObjectPosition
 		charGaps = effectiveChars - 1
 	}
 	return paragraphCandidate{
-		id:                 id,
-		index:              index,
-		position:           pos,
-		bounds:             effBounds,
-		baseline:           fy,
-		endBaseline:        ly,
-		left:               fx,
-		minLeft:            minLeft,
-		visibleLeft:        visibleLeft,
-		leadingSpaceWidth:  leadingSpaceWidth,
-		leadingSpaceCount:  leadingSpaceCount,
-		right:              right,
-		lastRight:          lastRight,
-		rawLastRight:       rawLastRight,
-		hangRight:          hangRight,
-		size:               sizeMM,
-		descent:            descent,
-		firstAdvance:       firstAdv,
-		firstUnitAdvance:   firstUnitAdv,
-		firstUnitOpen:      firstUnitOpen,
-		nativeWidth:        nativeWidth,
-		charGaps:           charGaps,
-		trailingSpaceAdv:   pendingSpaceAdv,
-		trailingSpaceCount: pendingSpaceCount,
-		text:               text,
-		color:              colorKey,
-		bold:               t.Weight == 700,
-		leader:             isLeaderText(text),
-		nonSpaceCount:      nonSpaceCount,
-		multiLine:          multiLine,
-		lineCount:          lineCount,
-		autoSpaceHits:      autoSpaceHits,
-		autoSpacePairs:     autoSpacePairs,
-		punctCompHit:       punctCompHit,
-		hasFullWidthPunct:  hasFullWidthPunct,
-		spaceExtraMin:      spaceExtraMin,
-		spaceExtraMax:      spaceExtraMax,
-		spaceExtraCount:    spaceExtraCount,
+		id:                    id,
+		index:                 index,
+		position:              pos,
+		bounds:                effBounds,
+		baseline:              fy,
+		endBaseline:           ly,
+		left:                  fx,
+		minLeft:               minLeft,
+		visibleLeft:           visibleLeft,
+		leadingSpaceWidth:     leadingSpaceWidth,
+		leadingSpaceCount:     leadingSpaceCount,
+		right:                 right,
+		lastRight:             lastRight,
+		rawLastRight:          rawLastRight,
+		hangRight:             hangRight,
+		size:                  sizeMM,
+		descent:               descent,
+		firstAdvance:          firstAdv,
+		firstUnitAdvance:      firstUnitAdv,
+		firstUnitOpen:         firstUnitOpen,
+		nativeWidth:           nativeWidth,
+		charGaps:              charGaps,
+		trailingSpaceAdv:      pendingSpaceAdv,
+		trailingSpaceCount:    pendingSpaceCount,
+		text:                  text,
+		color:                 colorKey,
+		bold:                  t.Weight == 700,
+		leader:                isLeaderText(text),
+		nonSpaceCount:         nonSpaceCount,
+		multiLine:             multiLine,
+		lineCount:             lineCount,
+		autoSpaceHits:         autoSpaceHits,
+		autoSpacePairs:        autoSpacePairs,
+		punctCompHit:          punctCompHit,
+		hasFullWidthPunct:     hasFullWidthPunct,
+		spaceExtraMin:         spaceExtraMin,
+		spaceExtraMax:         spaceExtraMax,
+		spaceExtraCount:       spaceExtraCount,
+		synBold:               isSynBold,
+		synBoldHits:           synBoldHits,
+		synBoldPairs:          synBoldPairs,
+		synBoldExtraWidth:     synBoldExtraWidth,
+		synBoldLastExtra:      lastNonSpaceSynBoldExtra,
+		synBoldFirstExtra:     synBoldFirstExtra,
+		synBoldFirstUnitExtra: synBoldFirstUnitExtra,
 	}, true
 }
 
@@ -2471,6 +2514,61 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 			return cand, spaceAdv, true
 		}
 		return TextFormat{}, 0, false
+	}
+	synBoldHits, synBoldPairs := 0, 0
+	for i := range lines {
+		for _, item := range lines[i].items {
+			synBoldHits += item.synBoldHits
+			synBoldPairs += item.synBoldPairs
+		}
+	}
+	synBoldAdvance := synBoldHits > 0 && synBoldHits*2 >= synBoldPairs
+	if synBoldAdvance {
+		for i := range lines {
+			line := &lines[i]
+			items := slices.Clone(line.items)
+			line.items = items
+			for j := range items {
+				if !items[j].synBold {
+					continue
+				}
+				if line.nativeWidth > 0 {
+					line.nativeWidth += items[j].synBoldExtraWidth
+				}
+				if extra := items[j].synBoldLastExtra; extra > 0 {
+					items[j].lastRight += extra
+					if items[j].trailingSpaceCount == 0 {
+						items[j].rawLastRight += extra
+					}
+					if items[j].right < items[j].lastRight {
+						items[j].right = items[j].lastRight
+					}
+					if items[j].hangRight == items[j].right-extra {
+						items[j].hangRight = items[j].right
+					}
+				}
+				if j == 0 {
+					line.firstAdv += items[j].synBoldFirstExtra
+					line.firstUnitAdv += items[j].synBoldFirstUnitExtra
+				}
+			}
+			if len(items) > 0 {
+				lastItem := items[len(items)-1]
+				if lastItem.lastRight > line.lastRight {
+					line.lastRight = lastItem.lastRight
+				}
+				if lastItem.right > line.right {
+					if line.hangRight == line.right {
+						line.hangRight = lastItem.right
+					}
+					line.right = lastItem.right
+				}
+				if line.right > paraRight {
+					paraRight = line.right
+				}
+			}
+		}
+		wrapRight, _ = paragraphContentRight(lines, paraLeft, paraRight, maxSize)
 	}
 	lineRunsList := make([][]RichTextRun, len(lines))
 	lineLastFmts := make([]TextFormat, len(lines))
@@ -2719,19 +2817,29 @@ func (e *Editor) buildTextParagraph(page int, root *ObjectPath, lines []paragrap
 		}
 	}
 	paraWidth := paragraphReflowWidth(lines, softWrapped, paraLeft, paraRight, firstIndent, letterSpacing, wordSpacing, maxSize, autoSpace, compressPunct)
-	bounds := Box{X: paraLeft, Y: top, W: paraWidth, H: math.Max(maxSize, bottom-top)}
+	boundsX := paraLeft
+	if extra := paraWidth - (paraRight - paraLeft); extra > 0 {
+		switch align {
+		case "center":
+			boundsX -= extra / 2
+		case "right":
+			boundsX -= extra
+		}
+	}
+	bounds := Box{X: boundsX, Y: top, W: paraWidth, H: math.Max(maxSize, bottom-top)}
 	rich := RichText{
 		Runs: runs,
 		Layout: TextLayout{
-			Wrap:            totalLines > 1,
-			Align:           align,
-			LineHeight:      lineHeight,
-			LetterSpacing:   letterSpacing,
-			WordSpacing:     wordSpacing,
-			FirstLineIndent: firstIndent,
-			AutoBidi:        true,
-			AutoSpace:       autoSpace,
-			CompressPunct:   compressPunct,
+			Wrap:                 totalLines > 1,
+			Align:                align,
+			LineHeight:           lineHeight,
+			LetterSpacing:        letterSpacing,
+			WordSpacing:          wordSpacing,
+			FirstLineIndent:      firstIndent,
+			AutoBidi:             true,
+			AutoSpace:            autoSpace,
+			CompressPunct:        compressPunct,
+			SyntheticBoldAdvance: synBoldAdvance,
 		},
 	}
 	return TextParagraph{

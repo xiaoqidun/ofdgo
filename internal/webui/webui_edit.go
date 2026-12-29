@@ -7380,7 +7380,7 @@ func (e *businessEngine) browserRichText(value ofdgo.RichText) map[string]any {
 	}
 	layout := value.Layout
 	return map[string]any{"autoWidth": value.AutoWidth, "runs": runs, "paragraphs": paragraphs, "layout": map[string]any{
-		"autoBidi": layout.AutoBidi, "autoSpace": layout.AutoSpace, "compressPunct": layout.CompressPunct, "shape": layout.Shape,
+		"autoBidi": layout.AutoBidi, "autoSpace": layout.AutoSpace, "compressPunct": layout.CompressPunct, "syntheticBoldAdvance": layout.SyntheticBoldAdvance, "shape": layout.Shape,
 		"shaping": map[string]any{
 			"Bidi": layout.Shaping.Bidi, "Direction": layout.Shaping.Direction,
 			"Script": layout.Shaping.Script, "Language": layout.Shaping.Language, "Features": layout.Shaping.Features,
