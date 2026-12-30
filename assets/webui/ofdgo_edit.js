@@ -1819,7 +1819,7 @@ export class CanvasEditor {
 		};
 		Object.assign(item, detail, kept);
 		item.lite = false;
-		item.framed = Boolean(item.frame && !item.shape && !item.oriented);
+		item.framed = Boolean(item.frame && !item.shape && !item.oriented || framedShape(item.shape) || framedShape(item.oriented?.kind));
 		item.needContour = item.type === "PathObject" && Boolean(item.shape || item.oriented || item.framed || item.outline || item.contours?.length);
 		delete item._contourKey;
 		delete item.hitPaths;
@@ -1960,7 +1960,7 @@ export class CanvasEditor {
 			const object = ranked[order].object;
 			const oldItem = !seenIds.has(object.id) ? oldById?.get(object.id) : null;
 			seenIds.add(object.id);
-			const framed = Boolean(object.frame && !object.shape && !object.oriented);
+			const framed = Boolean(object.frame && !object.shape && !object.oriented || framedShape(object.shape) || framedShape(object.oriented?.kind));
 			const needContour = object.type === "PathObject" && Boolean(object.shape || object.oriented || framed || object.outline || object.contours?.length);
 			const isSelected = selected.has(object.id);
 			const isHovered = prevHoveredId !== null && object.id === prevHoveredId;
@@ -2496,10 +2496,14 @@ export class CanvasEditor {
 		const frame = item.oriented;
 		const bounds = this.placeFramedBox(item, frame.matrix, box, change);
 		if (item.contour?.svg) {
-			const { svg, path } = item.contour;
+			const { svg, path, frame: rect } = item.contour;
 			svg.setAttribute("viewBox", `${bounds.x} ${bounds.y} ${bounds.width} ${bounds.height}`);
 			path.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
 			paintShape(path, frame.kind, box);
+			if (rect) {
+				rect.setAttribute("transform", `matrix(${frame.matrix.join(" ")})`);
+				paintShape(rect, "rectangle", box);
+			}
 		}
 	}
 
@@ -2599,13 +2603,17 @@ export class CanvasEditor {
 			}
 		}
 		if (item.contour?.svg) {
-			const { svg, path } = item.contour;
+			const { svg, path, frame: rect } = item.contour;
 			const width = Math.abs(box.width), height = Math.abs(box.height);
 			path.removeAttribute("transform");
 			svg.setAttribute("viewBox", `0 0 ${width || 1} ${height || 1}`);
 			paintShape(path, item.shape, lineShape(item.shape)
 				? { x: box.x - x, y: box.y - y, width: box.width, height: box.height }
 				: { x: 0, y: 0, width, height });
+			if (rect) {
+				rect.removeAttribute("transform");
+				paintShape(rect, "rectangle", { x: 0, y: 0, width, height });
+			}
 		}
 	}
 

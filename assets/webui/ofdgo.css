@@ -6559,7 +6559,7 @@ button.outline-toggle:not(:disabled):hover {
 .edit-handle {
 	display: none;
 	position: absolute;
-	z-index: 1;
+	z-index: 2;
 	width: 9px;
 	height: 9px;
 	border: 1px solid var(--accent);
@@ -6664,10 +6664,11 @@ button.outline-toggle:not(:disabled):hover {
 }
 
 .edit-rotate {
+	z-index: 1;
 	left: 50%;
 	top: calc(-22px / var(--surface-scale));
-	width: 10px;
-	height: 10px;
+	width: 11px;
+	height: 11px;
 	border-radius: 50%;
 	cursor: grab;
 }
@@ -6680,13 +6681,13 @@ button.outline-toggle:not(:disabled):hover {
 
 .edit-rotate::after {
 	position: absolute;
-	left: 50%;
-	top: 50%;
+	left: 4px;
+	top: 4.5px;
 	width: 1px;
 	height: 17px;
 	background: var(--accent);
-	transform-origin: top center;
-	transform: translate(-50%, 0) rotate(var(--rotate-stem, 0deg)) translateY(5px);
+	transform-origin: 0.5px 0;
+	transform: rotate(var(--rotate-stem, 0deg)) translateY(5px);
 	pointer-events: none;
 	content: "";
 }

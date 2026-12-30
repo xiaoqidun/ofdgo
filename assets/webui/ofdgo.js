@@ -2517,7 +2517,7 @@ el.insertPanel.addEventListener("close", () => {
 el.insertForm.addEventListener("submit", insertObject);
 el.saveButton.addEventListener("click", () => exportFile(true, null, "ofd", false));
 el.saveAsButton.addEventListener("click", () => exportFile(true, null, "ofd", true));
-editorClick(el.encryptSaveButton, openEncryptionPanel);
+editorClick(el.encryptSaveButton, openEncryptionPanel, false, false);
 el.signButton.addEventListener("click", async () => {
 	const tab = documentTab();
 	if (!state.doc || document.body.hasAttribute("data-busy")) return;
@@ -9173,7 +9173,9 @@ function updateDrawingControls() {
 	setDisabled(el.shapeButton, insertDisabled);
 	setDisabled(el.shapeTool, insertDisabled);
 	setAttr(el.shapeButton, "data-pressed", framedShape(tool));
-	if (el.shapeTool.dataset.activeValue !== shapeToolMode) el.shapeTool.dataset.activeValue = shapeToolMode;
+	const selectedShape = pathShapeKind(path);
+	const nextShapeValue = !tool && framedShape(selectedShape) ? selectedShape : shapeToolMode;
+	if (el.shapeTool.dataset.activeValue !== nextShapeValue) el.shapeTool.dataset.activeValue = nextShapeValue;
 	setDisabled(el.insertTableButton, insertDisabled);
 	if (el.insertTableButton.disabled) tableController.closeGridPopover();
 	setDisabled(el.penButton, insertDisabled);
