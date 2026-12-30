@@ -1788,6 +1788,8 @@ export class CanvasEditor {
 				handle.className = `edit-handle edit-${corner}`;
 				handle.dataset.corner = corner;
 				item.node.append(handle);
+			} else {
+				clearSelectionHandleStyle(handle);
 			}
 			if (item.type === "TextObject" && (corner === "w" || corner === "e")) {
 				const title = isFixedTextWidth(item) ? "拖动调宽，双击自适应" : "拖动调宽";
@@ -2457,6 +2459,7 @@ export class CanvasEditor {
 			left: `${(item.x + change.x) * PX_PER_MM}px`, top: `${(item.y + change.y) * PX_PER_MM}px`,
 			width: `${item.width * change.scale * PX_PER_MM}px`, height: `${item.height * change.scale * PX_PER_MM}px`,
 		});
+		clearSelectionHandleStyles(item.node);
 		if (item.contour?.svg) item.contour.svg.setAttribute("viewBox", `${item.x} ${item.y} ${item.width} ${item.height}`);
 		if (item.textFrame) this.placeTextHandles(item, textFrameBox(item), item, change.scale);
 	}
@@ -2565,6 +2568,7 @@ export class CanvasEditor {
 			const corner = handle.dataset.corner;
 			if (!corner) continue;
 			if (corner === "rotate") {
+				handle.style.cursor = "";
 				const topX = a * (box.x + box.width / 2) + c * box.y + e;
 				const topY = b * (box.x + box.width / 2) + d * box.y + f;
 				const nyLen = Math.hypot(c, d) || 1;
@@ -2576,6 +2580,7 @@ export class CanvasEditor {
 			handle.style.left = `${(a * x + c * y + e - bounds.x) * scale * PX_PER_MM}px`;
 			handle.style.top = `${(b * x + d * y + f - bounds.y) * scale * PX_PER_MM}px`;
 			handle.style.cursor = orientedCursor(corner, matrix, this.options.rotation());
+			handle.style.removeProperty("--rotate-stem");
 		}
 		return bounds;
 	}
@@ -2594,13 +2599,18 @@ export class CanvasEditor {
 			for (const handle of item.node.children) {
 				if (!handle.dataset.corner) continue;
 				if (handle.dataset.corner === "rotate") {
+					handle.style.cursor = "";
 					placeRotateHandle(handle, mx, my, ux, uy);
 					continue;
 				}
 				const end = handle.dataset.corner === "end";
 				handle.style.left = `${(box.x + (end ? box.width : 0) - x) * PX_PER_MM}px`;
 				handle.style.top = `${(box.y + (end ? box.height : 0) - y) * PX_PER_MM}px`;
+				handle.style.cursor = "";
+				handle.style.removeProperty("--rotate-stem");
 			}
+		} else {
+			clearSelectionHandleStyles(item.node);
 		}
 		if (item.contour?.svg) {
 			const { svg, path, frame: rect } = item.contour;
@@ -6561,6 +6571,21 @@ function isAxisAlignedMatrix(matrix) {
 	if (!matrix) return true;
 	const [a, b, c, d] = matrix;
 	return Math.abs(b) < 1e-9 && Math.abs(c) < 1e-9 || Math.abs(a) < 1e-9 && Math.abs(d) < 1e-9;
+}
+
+function clearSelectionHandleStyle(handle) {
+	if (!handle) return;
+	handle.style.left = "";
+	handle.style.top = "";
+	handle.style.cursor = "";
+	handle.style.removeProperty("--rotate-stem");
+}
+
+function clearSelectionHandleStyles(node) {
+	if (!node) return;
+	for (const handle of node.children) {
+		if (handle.dataset.corner) clearSelectionHandleStyle(handle);
+	}
 }
 
 function placeRotateHandle(handle, x, y, ux, uy) {

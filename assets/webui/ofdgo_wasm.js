@@ -172,6 +172,23 @@ function isSVGMarkupSafeFast(markup) {
 	return true;
 }
 
+function revokeRenderResultResources(data) {
+	if (!data || typeof data !== "object") return;
+	if (data.bitmap && typeof data.bitmap.close === "function") {
+		try { data.bitmap.close(); } catch {}
+		data.bitmap = null;
+	}
+	const images = data.images;
+	if (!Array.isArray(images)) return;
+	for (let i = 0; i < images.length; i++) {
+		const url = images[i]?.url;
+		if (typeof url === "string" && url.startsWith("blob:")) {
+			try { URL.revokeObjectURL(url); } catch {}
+			images[i].url = "";
+		}
+	}
+}
+
 async function prepareRenderPageResult(engine, data, isAborted = null) {
 	if (!data || typeof data !== "object") return;
 	const wasmBuffer = engineMemory?.buffer || null;
@@ -668,6 +685,7 @@ async function handleMessage(engine, { id, name, args }) {
 	let saveFile;
 	let saveStamp;
 	let yielder;
+	let renderResultData = null;
 	const secrets = collectCallSecrets(name, args);
 	const operationEntry = operations.get(id);
 	const signal = operationEntry?.controller.signal;
@@ -838,12 +856,11 @@ async function handleMessage(engine, { id, name, args }) {
 		if (result.ok && (name === "ofdgoCreateDocument" || name === "ofdgoImportImages" && Number(args[2]) < 0)) engine.source = null;
 		if (result.ok && name === "ofdgoLoadSource" && result.data.done) { engine.convertingSource = false; engine.sourceContextBound = false; }
 		if (result.ok && name === "ofdgoRenderPage") {
+			renderResultData = result.data;
 			await prepareRenderPageResult(engine, result.data, isAborted);
 			if (isAborted()) {
-				if (result.data?.bitmap && typeof result.data.bitmap.close === "function") {
-					try { result.data.bitmap.close(); } catch {}
-					result.data.bitmap = null;
-				}
+				revokeRenderResultResources(result.data);
+				renderResultData = null;
 				throwIfAborted();
 			}
 		}
@@ -869,7 +886,12 @@ async function handleMessage(engine, { id, name, args }) {
 		const transfer = collectTransferables(result.data);
 		const flushMetrics = MEMORY_FLUSH_OPERATIONS.has(name) || !result.ok;
 		postMessage({ id, ...result, ...memoryMetrics(flushMetrics) }, transfer);
+		renderResultData = null;
 	} catch (err) {
+		if (renderResultData) {
+			revokeRenderResultResources(renderResultData);
+			renderResultData = null;
+		}
 		await output?.abort().catch(() => {});
 		const result = { id, ok: false, error: err.message, errorName: err.name, ...memoryMetrics(true) };
 		if (isAborted()) {

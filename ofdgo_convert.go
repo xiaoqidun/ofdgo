@@ -402,7 +402,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, fmt.Errorf("empty document input")
 	}
 	size := input.Size()
-	operationInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: size}
+	operationInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: size, path: input.path}
 	report.InputFormat = strings.ToLower(strings.TrimSpace(options.InputFormat))
 	encryptedOOX := false
 	var zipHint *fastZipOpenHint
@@ -509,9 +509,12 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		defer cfg.release()
 		warnings := newOOXWarningCollector()
-		fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(effectiveRuntime, cfg.renderer)
+		fontCache, fontOpts, hasCustomFonts, closeFontCache := ooxResolveFontCache(effectiveRuntime, cfg.renderer)
+		if closeFontCache != nil {
+			defer closeFontCache()
+		}
 		ooxOpenOpts := ooxBuildOpenOptions(effectiveRuntime, operationInput, password, decrypter, options.Strict, false, false, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
-		ooxOpenOpts = append(ooxOpenOpts, ooxOpenTuningOptions(ctx, effectiveRuntime, true, nil, "")...)
+		ooxOpenOpts = append(ooxOpenOpts, ooxOpenTuningOptions(ctx, effectiveRuntime, true)...)
 		ooxDoc, openErr := ooxgo.OpenContext(ctx, operationInput, size, ooxOpenOpts...)
 		if openErr != nil {
 			return report, wrapOOXOpenError(openErr, len(password) > 0 || decrypter != nil)
@@ -533,6 +536,10 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			return report, nil
 		}
 		_ = ooxDoc.Close()
+		if closeFontCache != nil {
+			closeFontCache()
+			closeFontCache = nil
+		}
 		if writer == nil && options.PageOutput == nil {
 			return report, fmt.Errorf("missing output writer")
 		}
@@ -549,7 +556,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			return pdfReport, pdfErr
 		}
 	}
-	if report.InputFormat == FormatPDF && (format == FormatDOCX || format == FormatXLSX || format == FormatPPTX) && (options.Backends == nil || rendererUsesDefaultBackends(*options.Backends)) {
+	if report.InputFormat == FormatPDF && (format == FormatDOCX || format == FormatXLSX || format == FormatPPTX) && (options.Backends == nil || ooxBackendsAreDefault(*options.Backends)) {
 		if len(outPassword) == 0 && options.KeepPassword {
 			keptPwd, encErr := resolvePDFKeepPassword(operationInput, size, format, effectiveRuntime, password, options.PasswordUTF8)
 			if encErr != nil {
@@ -1144,6 +1151,9 @@ func isDefaultXPSBackend(backend XPSBackend) bool {
 // 入参: ctx 取消上下文, reader 源OFD阅读器, format 目标格式, writer 输出流, options 转换选项, progress 进度回调
 // 返回: int 总页数, error 导出错误
 func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, writer io.Writer, options ConvertOptions, progress func(string, int, int) error) (int, error) {
+	if progress == nil {
+		progress = func(string, int, int) error { return nil }
+	}
 	xpsFormat, err := codecxps.OutputFormat(format)
 	if err != nil {
 		return 0, err
@@ -1154,6 +1164,9 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 	renderers := make([]*Renderer, 0, docCount)
 	docPages := make([][]RenderDocumentPage, 0, docCount)
 	defer func() {
+		for _, r := range renderers {
+			_ = r.Close()
+		}
 		for _, dr := range docReaders {
 			_ = dr.Close()
 		}
@@ -1173,6 +1186,7 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		}
 		docReaders = append(docReaders, dr)
 		r := NewRenderer(dr, options.RendererOptions...)
+		renderers = append(renderers, r)
 		if err := r.compatibility.Validate(); err != nil {
 			return 0, err
 		}
@@ -1187,7 +1201,6 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		if pErr != nil {
 			return 0, pErr
 		}
-		renderers = append(renderers, r)
 		docPages = append(docPages, pages)
 		totalPages += len(pages)
 	}

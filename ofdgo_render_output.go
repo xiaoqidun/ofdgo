@@ -1045,7 +1045,12 @@ func (r *Renderer) RenderToMultiPageTextContext(ctx context.Context, writer io.W
 	}
 	prevCtx, prevContentOnly := r.pageContext, r.textContentOnly
 	r.pageContext, r.textContentOnly = ctx, pageCompiler
-	defer func() { r.pageContext, r.textContentOnly = prevCtx, prevContentOnly }()
+	defer func() {
+		r.pageContext, r.textContentOnly = prevCtx, prevContentOnly
+		if !prevContentOnly && r.fontSourcesCache != nil {
+			r.fontSourcesCache.preparedLight = nil
+		}
+	}()
 	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {
 		return err

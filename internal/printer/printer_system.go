@@ -49,8 +49,11 @@ func normalizeSystemIPPURL(raw string) string {
 		return strings.TrimRight(strings.ToLower(trimmed), "/")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	if scheme == "ipp" {
+	switch scheme {
+	case "ipp":
 		scheme = "http"
+	case "ipps":
+		scheme = "https"
 	}
 	path := parsed.Path
 	if path == "" {
@@ -59,13 +62,18 @@ func normalizeSystemIPPURL(raw string) string {
 	return scheme + "://" + strings.ToLower(parsed.Host) + strings.TrimRight(path, "/")
 }
 
-// validateSystemIPPURL 校验即将注册到系统打印队列的IPP地址合法性，仅允许指向本机监听端点
+// validateSystemIPPURL 校验即将注册到系统打印队列的IPP地址合法性
 // 入参: raw 原始地址文本
 // 返回: string 校验后的可用地址, error 校验错误
 func validateSystemIPPURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "ipp") || parsed.Host == "" {
+	if err != nil || parsed.Host == "" {
+		return "", errors.New("虚拟打印服务地址无效")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "ipp", "ipps":
+	default:
 		return "", errors.New("虚拟打印服务地址无效")
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
@@ -74,51 +82,69 @@ func validateSystemIPPURL(raw string) (string, error) {
 	if parsed.Path != IPPPath {
 		return "", errors.New("虚拟打印服务端点无效")
 	}
-	host, portText, err := net.SplitHostPort(parsed.Host)
-	if err != nil {
-		return "", errors.New("虚拟打印服务地址无效")
+	var host string
+	if strings.Contains(parsed.Host, ":") && !(strings.HasPrefix(parsed.Host, "[") && strings.HasSuffix(parsed.Host, "]")) {
+		var portText string
+		host, portText, err = net.SplitHostPort(parsed.Host)
+		if err != nil || portText == "" {
+			return "", errors.New("虚拟打印服务地址无效")
+		}
+		port, portErr := strconv.Atoi(portText)
+		if portErr != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portText {
+			return "", errors.New("虚拟打印服务端口无效")
+		}
+	} else {
+		host = parsed.Hostname()
+		if strings.HasPrefix(parsed.Host, "[") && net.ParseIP(host) == nil {
+			return "", errors.New("虚拟打印服务地址无效")
+		}
 	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return "", errors.New("虚拟打印服务端口无效")
-	}
-	if !isAllowedSystemIPPHost(host) {
-		return "", errors.New("系统打印队列仅允许绑定本机地址")
+	if !isValidSystemIPPHost(host) {
+		return "", errors.New("虚拟打印服务主机无效")
 	}
 	return trimmed, nil
 }
 
-// isSystemIPPURLPrefix 判断文本是否带有http或ipp协议前缀
+// isSystemIPPURLPrefix 判断文本是否带有http、https、ipp或ipps协议前缀
 // 入参: raw 原始文本
 // 返回: bool 是否为IPP地址前缀
 func isSystemIPPURLPrefix(raw string) bool {
 	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "ipp://")
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "ipp://") || strings.HasPrefix(lower, "ipps://")
 }
 
-// isAllowedSystemIPPHost 判断主机是否为本机回环或本机有效网卡IP地址
+// isValidSystemIPPHost 判断主机是否为合法的IPv4/IPv6地址、主机名或域名
 // 入参: host 主机名或IP文本
-// 返回: bool 是否为允许的本机地址
-func isAllowedSystemIPPHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+// 返回: bool 是否为合法目标主机
+func isValidSystemIPPHost(host string) bool {
+	if host == "" {
 		return false
 	}
-	if ip.IsLoopback() {
-		return true
+	if ip := net.ParseIP(host); ip != nil {
+		return !ip.IsUnspecified()
 	}
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
+	if strings.ContainsAny(host, ":[] \t\r\n/\\") {
 		return false
 	}
-	for _, addr := range addrs {
-		ipNet, ok := addr.(*net.IPNet)
-		if ok && ipNet.IP.Equal(ip) {
-			return true
+	trimmed := strings.TrimSuffix(host, ".")
+	if len(trimmed) == 0 || len(trimmed) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(trimmed, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if isAlphaNum {
+				continue
+			}
+			if c == '-' && i > 0 && i < len(label)-1 {
+				continue
+			}
+			return false
 		}
 	}
-	return false
+	return true
 }

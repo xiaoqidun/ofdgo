@@ -546,6 +546,27 @@ func pruneEditorStateResources(state *Editor, dead map[string]bool) {
 	}
 }
 
+// clonePrecollectedFontUsage 深拷贝文档级预收集字体用字表，隔离事务与主编辑器的共享底层映射
+// 入参: src 源预收集用字表
+// 返回: map[string]*editorFontUsage 独立深拷贝副本
+func clonePrecollectedFontUsage(src map[string]*editorFontUsage) map[string]*editorFontUsage {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]*editorFontUsage, len(src))
+	for id, u := range src {
+		if u == nil {
+			dst[id] = nil
+			continue
+		}
+		copied := *u
+		copied.chars = maps.Clone(u.chars)
+		copied.glyphs = maps.Clone(u.glyphs)
+		dst[id] = &copied
+	}
+	return dst
+}
+
 // Changes 获取最近一次有效修改的独立刷新范围
 // 返回: EditorChanges 变化范围；未发生修改时为空
 func (e *Editor) Changes() EditorChanges {
@@ -643,10 +664,20 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 	if e.xmlRefCache == nil {
 		e.xmlRefCache = before.xmlRefCache
 	}
+	precollectValid := e.precollectedFontValid && e.precollectedFontRevision == e.revision && e.source == nil && len(e.origins) == 0
 	if changed {
-		e.serial, e.revision = before.serial, before.revision
+		e.serial = max(before.serial, e.serial)
+		e.revision = before.revision
 		e.recordTransactionConsumed(before, changes, pendingConsumed)
+		if precollectValid {
+			e.precollectedFontRevision = e.revision
+		} else {
+			e.clearPrecollectedFontUsage()
+		}
 	} else {
+		if !precollectValid {
+			e.clearPrecollectedFontUsage()
+		}
 		before.pageCOW.release()
 		if changes.FontsChanged || changes.FontsOverwritten {
 			if before.transactionChanges != nil {
@@ -750,6 +781,7 @@ func (e *Editor) Undo() bool {
 	e.changes, e.objectIndices = change.changes, nil
 	e.invalidatePreviewPages(change.changes)
 	e.revision = change.before
+	e.clearPrecollectedFontUsage()
 	e.invalidatePageRefCache(change.changes, e.revision)
 	return true
 }
@@ -769,6 +801,7 @@ func (e *Editor) Redo() bool {
 	e.invalidatePreviewPages(change.changes)
 	e.historyIndex++
 	e.revision = change.after
+	e.clearPrecollectedFontUsage()
 	e.invalidatePageRefCache(change.changes, e.revision)
 	return true
 }
@@ -810,7 +843,10 @@ func (e *Editor) transactionState() Editor {
 	next.nameCache = nil
 	next.richIndex = nil
 	next.tableIndex = nil
+	next.barcodeIndex = nil
 	next.xmlRefCache = nil
+	next.resetFontByID()
+	next.clearPrecollectedFontUsage()
 	next.source = cloneEditorSourceFields(e.source, true)
 	return next
 }
@@ -845,6 +881,14 @@ func (e *Editor) transactionStateSharedSource() Editor {
 	next.nameCache = nil
 	next.richIndex = nil
 	next.tableIndex = nil
+	next.barcodeIndex = nil
+	next.resetFontByID()
+	if e.precollectedFontValid && e.precollectedFontRevision == e.revision {
+		next.precollectedFontUsage = clonePrecollectedFontUsage(e.precollectedFontUsage)
+		next.precollectedFontMapped = maps.Clone(e.precollectedFontMapped)
+	} else {
+		next.clearPrecollectedFontUsage()
+	}
 	next.source = cloneEditorSourceFields(e.source, false)
 	return next
 }
@@ -904,6 +948,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 		}
 		state.pendingMatSeq = ps.seq
 	}
+	state.clearPrecollectedFontUsage()
 	*e = state
 	e.syncLoadedSourcePages()
 	e.invalidatePageRefCache(EditorChanges{All: true}, e.revision)
@@ -1514,6 +1559,10 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 			after := e.transactionStateSharedSource()
 			before.pages, after.pages, before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil, nil, nil
 			before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
+			before.barcodeIndex, after.barcodeIndex = nil, nil
+			before.resetFontByID()
+			before.clearPrecollectedFontUsage()
+			after.clearPrecollectedFontUsage()
 			beforeState, afterState := &before, &after
 			change.undo = func(e *Editor) {
 				afterState.retainDocumentResources(e)
@@ -1535,6 +1584,10 @@ func (e *Editor) recordTransactionConsumed(before Editor, scope EditorChanges, e
 		after.pageCOW = e.pageCOW.clone()
 		before.history, after.history, before.previewPages, after.previewPages = nil, nil, nil, nil
 		before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
+		before.barcodeIndex, after.barcodeIndex = nil, nil
+		before.resetFontByID()
+		before.clearPrecollectedFontUsage()
+		after.clearPrecollectedFontUsage()
 		beforeState, afterState := &before, &after
 		change.undo = func(e *Editor) {
 			afterState.retainDocumentResources(e)

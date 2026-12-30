@@ -112,7 +112,9 @@ type htmlOutlineNode struct {
 type htmlDestAnchor struct {
 	id      string
 	pageIdx int
+	hasLeft bool
 	leftMM  float64
+	hasTop  bool
 	topMM   float64
 }
 
@@ -149,8 +151,10 @@ type htmlFontDedupKey struct {
 	style  string
 }
 
-// htmlRenderedSVGPage 保存单页固定版式或幻灯片SVG片段、物理尺寸、批注与坐标锚点
+// htmlRenderedSVGPage 保存单页固定版式或幻灯片SVG片段、物理尺寸、原点偏移、批注与坐标锚点
 type htmlRenderedSVGPage struct {
+	originXMM float64
+	originYMM float64
 	widthMM   float64
 	heightMM  float64
 	sizeClass string
@@ -527,6 +531,7 @@ func htmlCollectAttachments(ctx context.Context, reader *Reader) ([]htmlAttachme
 	}
 	items := make([]htmlAttachmentItem, 0, len(atts))
 	byID := make(map[string]htmlAttachmentItem, len(atts)*2)
+	usedSafeIDs := make(map[string]bool, len(atts))
 	for i, att := range atts {
 		if !att.Visible {
 			continue
@@ -538,7 +543,12 @@ func htmlCollectAttachments(ctx context.Context, reader *Reader) ([]htmlAttachme
 		if name == "" {
 			name = fmt.Sprintf("附件%d", i+1)
 		}
-		safeID := "att-" + htmlSafeAnchorID(att.ID, strconv.Itoa(i+1))
+		baseID := "att-" + htmlSafeAnchorID(att.ID, strconv.Itoa(i+1))
+		safeID := baseID
+		for seq := 2; usedSafeIDs[safeID]; seq++ {
+			safeID = baseID + "-" + strconv.Itoa(seq)
+		}
+		usedSafeIDs[safeID] = true
 		item := htmlAttachmentItem{
 			id:     att.ID,
 			safeID: safeID,
@@ -622,19 +632,22 @@ func htmlRegisterDestAnchor(pageIdx int, dest *Dest, byPage map[int][]htmlDestAn
 		return baseID
 	}
 	leftMM, topMM := 0.0, 0.0
-	if dest.Left != nil && finite(*dest.Left) && *dest.Left > 0 {
+	hasLeft, hasTop := false, false
+	if dest.Left != nil && finite(*dest.Left) {
+		hasLeft = true
 		leftMM = *dest.Left
 	}
-	if dest.Top != nil && finite(*dest.Top) && *dest.Top > 0 {
+	if dest.Top != nil && finite(*dest.Top) {
+		hasTop = true
 		topMM = *dest.Top
 	}
-	if leftMM == 0 && topMM == 0 {
+	if !hasLeft && !hasTop {
 		return baseID
 	}
 	id := "dest-p" + strconv.Itoa(pageIdx+1) + "-" + strconv.Itoa(int(math.Round(leftMM*10))) + "-" + strconv.Itoa(int(math.Round(topMM*10)))
 	if byPage != nil && !seen[id] {
 		seen[id] = true
-		byPage[pageIdx] = append(byPage[pageIdx], htmlDestAnchor{id: id, pageIdx: pageIdx, leftMM: leftMM, topMM: topMM})
+		byPage[pageIdx] = append(byPage[pageIdx], htmlDestAnchor{id: id, pageIdx: pageIdx, hasLeft: hasLeft, leftMM: leftMM, hasTop: hasTop, topMM: topMM})
 	}
 	return id
 }
@@ -1190,6 +1203,20 @@ func htmlMergeSVGOpenTagAttrs(svgRaw string, setAttrs [][2]string) string {
 // 入参: svgRaw 页面原始SVG字符串, assets 跨页图像资产表
 // 返回: string 自包含且跨页去重后的SVG字符串
 func htmlRewriteSVGExternalImages(svgRaw string, assets map[string]*htmlSharedImageAsset) string {
+	return htmlRewriteSVGImages(svgRaw, assets, true)
+}
+
+// htmlInlineSVGExternalImages 将SVG中的外部图像引用全部内联为独立Data URI以供沙箱img自包含渲染
+// 入参: svgRaw 页面原始SVG字符串, assets 图像资产表
+// 返回: string 全内联Data URI后的SVG字符串
+func htmlInlineSVGExternalImages(svgRaw string, assets map[string]*htmlSharedImageAsset) string {
+	return htmlRewriteSVGImages(svgRaw, assets, false)
+}
+
+// htmlRewriteSVGImages 扫描SVG中的image标签并按需重写为跨页共享symbol或内联Data URI，跳过引号内尖括号
+// 入参: svgRaw 页面原始SVG字符串, assets 图像资产表, allowSymbol 是否允许复用跨页symbol
+// 返回: string 重写后的SVG字符串
+func htmlRewriteSVGImages(svgRaw string, assets map[string]*htmlSharedImageAsset, allowSymbol bool) string {
 	if len(assets) == 0 || !strings.Contains(svgRaw, "<image") {
 		return svgRaw
 	}
@@ -1210,41 +1237,63 @@ func htmlRewriteSVGExternalImages(svgRaw string, assets map[string]*htmlSharedIm
 			pos = nextIdx
 			continue
 		}
-		end := strings.IndexByte(svgRaw[nextIdx:], '>')
-		if end < 0 {
+		inQuote := byte(0)
+		tagClose := -1
+		for i := nextIdx; i < len(svgRaw); i++ {
+			ch := svgRaw[i]
+			if inQuote != 0 {
+				if ch == inQuote {
+					inQuote = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				inQuote = ch
+				continue
+			}
+			if ch == '>' {
+				tagClose = i
+				break
+			}
+		}
+		if tagClose < 0 {
 			out.WriteString(svgRaw[start:])
 			break
 		}
-		tagEnd := nextIdx + end + 1
+		tagEnd := tagClose + 1
 		tag := svgRaw[start:tagEnd]
 		selfClose := len(tag) >= 2 && tag[len(tag)-2] == '/'
-		hrefAttr := `xlink:href="`
-		hPos := strings.Index(tag, hrefAttr)
-		if hPos < 0 {
-			hrefAttr = `href="`
-			hPos = strings.Index(tag, hrefAttr)
+		bodyEnd := len(tag) - 1
+		if selfClose {
+			bodyEnd--
 		}
-		if hPos < 0 {
+		attrs := htmlParseTagAttrs(tag[len("<image"):bodyEnd])
+		name := ""
+		hasHref := false
+		for _, attr := range attrs {
+			low := strings.ToLower(attr[0])
+			if low == "xlink:href" {
+				name = attr[1]
+				hasHref = true
+				break
+			}
+			if low == "href" && !hasHref {
+				name = attr[1]
+				hasHref = true
+			}
+		}
+		if !hasHref {
 			out.WriteString(tag)
 			pos = tagEnd
 			continue
 		}
-		valStart := hPos + len(hrefAttr)
-		valEndRel := strings.IndexByte(tag[valStart:], '"')
-		if valEndRel < 0 {
-			out.WriteString(tag)
-			pos = tagEnd
-			continue
-		}
-		valEnd := valStart + valEndRel
-		name := html.UnescapeString(tag[valStart:valEnd])
 		asset, ok := assets[name]
 		if !ok {
 			out.WriteString(tag)
 			pos = tagEnd
 			continue
 		}
-		if selfClose && asset.useSym {
+		if allowSymbol && selfClose && asset.useSym {
 			out.WriteString(htmlRewriteSVGTagHref(tag, "use", "#"+asset.id))
 		} else {
 			out.WriteString(htmlRewriteSVGTagHref(tag, "image", asset.dataURI))
@@ -1363,6 +1412,13 @@ func htmlWriteOverlaySpanText(dst *strings.Builder, text string, pageBox Box, m 
 // 入参: svgRaw 单页SVG字符串, pageBox 页面物理毫米框, pageText 页面提取文本层, links 页面链接列表, pageIndexByID 页面ID到导出页索引映射, attachByID 附件映射, destAnchors 按页收集的坐标锚点表, anchorSeen 锚点去重集
 // 返回: string 注入交互层后的SVG字符串
 func htmlInjectSVGOverlaysWithContext(svgRaw string, pageBox Box, pageText *PageText, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, destAnchors map[int][]htmlDestAnchor, anchorSeen map[string]bool) string {
+	return htmlInjectSVGOverlaysWithLabel(svgRaw, pageBox, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen, "")
+}
+
+// htmlInjectSVGOverlaysWithLabel 在SVG关闭标签前注入透明选字层与本地化附件提示热区
+// 入参: svgRaw 单页SVG字符串, pageBox 页面物理毫米框, pageText 页面提取文本层, links 页面链接列表, pageIndexByID 页面ID到导出页索引映射, attachByID 附件映射, destAnchors 按页收集的坐标锚点表, anchorSeen 锚点去重集, attachLabel 附件提示前缀
+// 返回: string 注入交互层后的SVG字符串
+func htmlInjectSVGOverlaysWithLabel(svgRaw string, pageBox Box, pageText *PageText, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, destAnchors map[int][]htmlDestAnchor, anchorSeen map[string]bool, attachLabel string) string {
 	closePos := strings.LastIndex(svgRaw, "</svg>")
 	if closePos < 0 {
 		return svgRaw
@@ -1475,12 +1531,16 @@ func htmlInjectSVGOverlaysWithContext(svgRaw string, pageBox Box, pageText *Page
 				}
 			}
 			if href == "" && len(attachByID) > 0 && strings.TrimSpace(lk.Attachment) != "" {
+				prefix := strings.TrimSpace(attachLabel)
+				if prefix == "" {
+					prefix = "附件"
+				}
 				if att, ok := attachByID[lk.Attachment]; ok {
 					href = "#" + att.safeID
-					titleText = "附件: " + att.name
+					titleText = prefix + ": " + att.name
 				} else if att, ok := attachByID[editorResourceID(lk.Attachment)]; ok {
 					href = "#" + att.safeID
-					titleText = "附件: " + att.name
+					titleText = prefix + ": " + att.name
 				}
 			}
 			if href == "" && lk.URI != "" {
@@ -2508,11 +2568,15 @@ func htmlDetectParagraphAlign(lines []*ooxVisualLine, contentLeft, contentRight 
 }
 
 // htmlMatchCellLink 查找中心点落在指定单元格物理毫米区域内的页面超链接目标
-// 入参: cellBox 单元格物理毫米框, links 页面超链接切片, pageIndexByID 页面ID索引表, attachByID 附件映射
+// 入参: cellBox 单元格物理毫米框, links 页面超链接切片, pageIndexByID 页面ID索引表, attachByID 附件映射, attachLabel 附件提示标签
 // 返回: string 安全链接地址, string 提示标题, int 目标零基页索引（非页内跳转返回-1）
-func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem) (string, string, int) {
+func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]int, attachByID map[string]htmlAttachmentItem, attachLabel string) (string, string, int) {
 	if len(links) == 0 || cellBox.W <= 0 || cellBox.H <= 0 {
 		return "", "", -1
+	}
+	prefix := strings.TrimSpace(attachLabel)
+	if prefix == "" {
+		prefix = "附件"
 	}
 	for _, lk := range links {
 		if lk.Box.W <= 0 || lk.Box.H <= 0 {
@@ -2530,10 +2594,10 @@ func htmlMatchCellLink(cellBox Box, links []PageLink, pageIndexByID map[string]i
 		}
 		if strings.TrimSpace(lk.Attachment) != "" {
 			if att, ok := attachByID[lk.Attachment]; ok {
-				return "#" + att.safeID, "附件: " + att.name, -1
+				return "#" + att.safeID, prefix + ": " + att.name, -1
 			}
 			if att, ok := attachByID[editorResourceID(lk.Attachment)]; ok {
-				return "#" + att.safeID, "附件: " + att.name, -1
+				return "#" + att.safeID, prefix + ": " + att.name, -1
 			}
 		}
 		if safe := sanitizeLinkURI(lk.URI, true); safe != "" {
@@ -2689,7 +2753,7 @@ func htmlWriteFlowTable(bw *bufio.Writer, et ooxExportTable, pageBox Box, pageLi
 				W: colOffsets[c+cs] - colOffsets[c],
 				H: rowOffsets[r+rs] - rowOffsets[r],
 			}
-			cellHref, cellTitle, cellDataPage := htmlMatchCellLink(cellBox, pageLinks, pageIndexByID, attachByID)
+			cellHref, cellTitle, cellDataPage := htmlMatchCellLink(cellBox, pageLinks, pageIndexByID, attachByID, attachLabel)
 			hasRunText := false
 			for _, run := range cell.Content.Runs {
 				if run.Text != "" {
@@ -3333,6 +3397,8 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 	if err := r.exportProgress(0, len(pages)); err != nil {
 		return err
 	}
+	lang := htmlEffectiveLang(r.htmlOptions)
+	l10n := htmlStringsForLang(lang)
 	pageIndexByID := htmlBuildPageIndexByID(pages)
 	attachments, attachByID := htmlCollectAttachments(ctx, r.reader)
 	destAnchors := make(map[int][]htmlDestAnchor)
@@ -3395,6 +3461,24 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 			svgHTML = htmlRewriteSVGExternalImages(svgBuf.String(), imageAssets)
 		} else {
 			untrustedRaw := bytes.Clone(svgBuf.Bytes())
+			inlineUntrusted := func() []byte {
+				untrustedAssets := make(map[string]*htmlSharedImageAsset, len(imageAssets)+len(res.Images))
+				for k, v := range imageAssets {
+					untrustedAssets[k] = v
+				}
+				for _, im := range res.Images {
+					if im.Name != "" && len(im.Data) > 0 {
+						mime := htmlSanitizeImageMIME(im.MIME)
+						untrustedAssets[im.Name] = &htmlSharedImageAsset{
+							dataURI: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(im.Data),
+						}
+					}
+				}
+				if len(untrustedAssets) == 0 {
+					return untrustedRaw
+				}
+				return []byte(htmlInlineSVGExternalImages(string(untrustedRaw), untrustedAssets))
+			}
 			svgBuf.Reset()
 			rasterRes, rErr := r.RenderPreviewContext(renderCtx, content, &svgBuf, PreviewOptions{
 				Raster:            true,
@@ -3407,7 +3491,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				svgHTML = htmlWrapUntrustedSVGAsImage(untrustedRaw, wMM, hMM)
+				svgHTML = htmlWrapUntrustedSVGAsImage(inlineUntrusted(), wMM, hMM)
 			} else if rasterRes.TrustedSVG {
 				for _, im := range rasterRes.Images {
 					if im.Name != "" && len(im.Data) > 0 {
@@ -3417,7 +3501,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 				}
 				svgHTML = htmlRewriteSVGExternalImages(svgBuf.String(), imageAssets)
 			} else {
-				svgHTML = htmlWrapUntrustedSVGAsImage(untrustedRaw, wMM, hMM)
+				svgHTML = htmlWrapUntrustedSVGAsImage(inlineUntrusted(), wMM, hMM)
 			}
 		}
 		var pageText *PageText
@@ -3428,7 +3512,7 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		if lks, lErr := r.PageLinksContext(ctx, content); lErr == nil {
 			links = lks
 		}
-		svgHTML = htmlMergeSVGOpenTagAttrs(htmlInjectSVGOverlaysWithContext(svgHTML, box, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen), nil)
+		svgHTML = htmlMergeSVGOpenTagAttrs(htmlInjectSVGOverlaysWithLabel(svgHTML, box, pageText, links, pageIndexByID, attachByID, destAnchors, anchorSeen, l10n.attachLabel), nil)
 		var notes []ooxExtractedComment
 		if r.htmlOptions.IncludeNotes && r.reader != nil {
 			pageID := editorResourceID(pg.Source.ID)
@@ -3444,6 +3528,8 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 		}
 		sizeClass := htmlAllocPageSizeMM(wMM, hMM, sizeReg, &pageSizes)
 		rendered = append(rendered, htmlRenderedSVGPage{
+			originXMM: box.X,
+			originYMM: box.Y,
 			widthMM:   wMM,
 			heightMM:  hMM,
 			sizeClass: sizeClass,
@@ -3455,8 +3541,6 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 			return err
 		}
 	}
-	lang := htmlEffectiveLang(r.htmlOptions)
-	l10n := htmlStringsForLang(lang)
 	fallbackTitle := l10n.docTitle
 	if slidesMode {
 		fallbackTitle = l10n.presTitle
@@ -3701,8 +3785,16 @@ func (r *Renderer) renderFixedOrSlidesHTMLPagesContext(ctx context.Context, page
 			_, _ = bw.WriteString(htmlFormatNonNegMM(rp.heightMM))
 			_, _ = bw.WriteString(`">`)
 			for _, anc := range rp.anchors {
-				topPct := min(max(anc.topMM/rp.heightMM*100.0, 0.0), 100.0)
-				leftPct := min(max(anc.leftMM/rp.widthMM*100.0, 0.0), 100.0)
+				relTop := 0.0
+				if anc.hasTop {
+					relTop = anc.topMM - rp.originYMM
+				}
+				relLeft := 0.0
+				if anc.hasLeft {
+					relLeft = anc.leftMM - rp.originXMM
+				}
+				topPct := min(max(relTop/rp.heightMM*100.0, 0.0), 100.0)
+				leftPct := min(max(relLeft/rp.widthMM*100.0, 0.0), 100.0)
 				_, _ = bw.WriteString(`<span id="`)
 				_, _ = bw.WriteString(html.EscapeString(anc.id))
 				_, _ = bw.WriteString(`" class="ofd-dest-anchor" style="top:`)

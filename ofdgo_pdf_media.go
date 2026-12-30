@@ -1180,41 +1180,67 @@ func (c *pdfSharedThreeDCache) has(key pdfThreeDKey) bool {
 	}
 }
 
-// load 并发去重解码并缓存只读U3D模型，失败时不占位
+// load 并发去重解码并缓存只读U3D模型，失败或panic时不占位且不传染取消给其他协程
 // 入参: ctx 取消Context, key 模型键, decode 实际解码函数
 // 返回: *basethreed.U3DModel 只读模型, error 解码或取消错误
 func (c *pdfSharedThreeDCache) load(ctx context.Context, key pdfThreeDKey, decode func() (*basethreed.U3DModel, error)) (*basethreed.U3DModel, error) {
 	if c == nil || (key.ref == (pdfgo.Reference{}) && key.stream == nil) {
 		return decode()
 	}
-	c.mu.Lock()
-	if entry, ok := c.entries[key]; ok {
-		c.mu.Unlock()
-		select {
-		case <-entry.done:
-			return entry.model, entry.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
-	}
-	if len(c.entries) >= pdfModelAttachmentLimit {
-		c.mu.Unlock()
-		return decode()
-	}
-	entry := &pdfSharedThreeDEntry{done: make(chan struct{})}
-	c.entries[key] = entry
-	c.mu.Unlock()
-	model, err := decode()
-	entry.model, entry.err = model, err
-	if err != nil {
 		c.mu.Lock()
-		if c.entries[key] == entry {
-			delete(c.entries, key)
+		if entry, ok := c.entries[key]; ok {
+			c.mu.Unlock()
+			if ctx != nil {
+				select {
+				case <-entry.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			} else {
+				<-entry.done
+			}
+			if entry.err != nil && (errors.Is(entry.err, context.Canceled) || errors.Is(entry.err, context.DeadlineExceeded)) && (ctx == nil || ctx.Err() == nil) {
+				continue
+			}
+			return entry.model, entry.err
 		}
+		if len(c.entries) >= pdfModelAttachmentLimit {
+			c.mu.Unlock()
+			return decode()
+		}
+		entry := &pdfSharedThreeDEntry{done: make(chan struct{})}
+		c.entries[key] = entry
 		c.mu.Unlock()
+		completed := false
+		defer func() {
+			if !completed {
+				entry.err = fmt.Errorf("PDF 3D model decode aborted")
+				c.mu.Lock()
+				if c.entries[key] == entry {
+					delete(c.entries, key)
+				}
+				c.mu.Unlock()
+			}
+			close(entry.done)
+		}()
+		model, err := decode()
+		entry.model, entry.err = model, err
+		if err != nil || model == nil {
+			c.mu.Lock()
+			if c.entries[key] == entry {
+				delete(c.entries, key)
+			}
+			c.mu.Unlock()
+		}
+		completed = true
+		return model, err
 	}
-	close(entry.done)
-	return model, err
 }
 
 // threeDModelKey 为PDF三维模型流构造稳定去重键

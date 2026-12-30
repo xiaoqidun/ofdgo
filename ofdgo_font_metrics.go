@@ -815,7 +815,7 @@ func (p *PreparedFont) materializeData() ([]byte, error) {
 	if p == nil {
 		return nil, fmt.Errorf("empty font data")
 	}
-	if len(p.Data) > 0 && !(len(p.Data) == len(lightMetricsSentinel) && p.Data[0] == lightMetricsSentinel[0]) {
+	if len(p.Data) > 0 && !isLightMetricsSentinel(p.Data) {
 		return p.Data, nil
 	}
 	if p.lazyMetrics != nil {
@@ -852,6 +852,9 @@ func (r *Renderer) ResolveFont(id string, exact bool) (ResolvedFont, error) {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return ResolvedFont{}, err
+	}
+	if isLightMetricsSentinel(resolved.Data) {
+		return resolved, err
 	}
 	key.definition = r.fontDefinition(id)
 	if key.definition != nil && key.definition.ID != "" {
@@ -909,6 +912,14 @@ func (r *Renderer) prepareFontLazy(id string) (*PreparedFont, error) {
 			return cached, nil
 		}
 	}
+	if r.textContentOnly && r.fontSourcesCache != nil && r.fontSourcesCache.preparedLight != nil {
+		if cached := r.fontSourcesCache.preparedLight[id]; cached != nil && cached.definition == definition {
+			if origID != id {
+				r.fontSourcesCache.preparedLight[origID] = cached
+			}
+			return cached, nil
+		}
+	}
 	resolved, err := r.resolveFontSourceMode(r.backends.Fonts, id, false, true)
 	if err != nil {
 		return nil, err
@@ -921,6 +932,18 @@ func (r *Renderer) prepareFontLazy(id string) (*PreparedFont, error) {
 		return r.prepareFont(id, false)
 	}
 	prepared := &PreparedFont{ResolvedFont: resolved, definition: definition}
+	if isLightMetricsSentinel(resolved.Data) {
+		if r.textContentOnly && r.fontSourcesCache != nil {
+			if r.fontSourcesCache.preparedLight == nil {
+				r.fontSourcesCache.preparedLight = make(map[string]*PreparedFont)
+			}
+			r.fontSourcesCache.preparedLight[id] = prepared
+			if origID != id {
+				r.fontSourcesCache.preparedLight[origID] = prepared
+			}
+		}
+		return prepared, nil
+	}
 	if r.fontSourcesCache != nil {
 		if r.fontSourcesCache.preparedLazy == nil {
 			r.fontSourcesCache.preparedLazy = make(map[string]*PreparedFont)
@@ -967,6 +990,14 @@ func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 		}
 		return cached, nil
 	}
+	if r.textContentOnly && r.fontSourcesCache != nil && r.fontSourcesCache.preparedLight != nil {
+		if cached := r.fontSourcesCache.preparedLight[id]; cached != nil && cached.definition == definition {
+			if origID != id {
+				r.fontSourcesCache.preparedLight[origID] = cached
+			}
+			return cached, nil
+		}
+	}
 	var resolved ResolvedFont
 	var err error
 	if isBuiltinSFNTBackend(r.backends.Fonts) && definition != nil && definition.FontFile != "" {
@@ -982,10 +1013,15 @@ func (r *Renderer) prepareFont(id string, fixCmap bool) (*PreparedFont, error) {
 		id = definition.ID
 	}
 	prepared := &PreparedFont{ResolvedFont: resolved, definition: definition}
-	if r.textContentOnly && len(resolved.Data) == len(lightMetricsSentinel) && resolved.Data[0] == lightMetricsSentinel[0] && resolved.digest != ([32]byte{}) {
-		localCache[id] = prepared
-		if origID != id {
-			localCache[origID] = prepared
+	if isLightMetricsSentinel(resolved.Data) {
+		if r.textContentOnly && resolved.digest != ([32]byte{}) && r.fontSourcesCache != nil {
+			if r.fontSourcesCache.preparedLight == nil {
+				r.fontSourcesCache.preparedLight = make(map[string]*PreparedFont)
+			}
+			r.fontSourcesCache.preparedLight[id] = prepared
+			if origID != id {
+				r.fontSourcesCache.preparedLight[origID] = prepared
+			}
 		}
 		return prepared, nil
 	}
@@ -1106,6 +1142,7 @@ func (r *Renderer) resetFontBackendCache() {
 		r.fontSourcesCache.lazyFallback = ResolvedFont{}
 		r.fontSourcesCache.lazyFallbackRead = false
 		r.fontSourcesCache.preparedLazy = nil
+		r.fontSourcesCache.preparedLight = nil
 	}
 	r.fontMetrics = newRenderCache[[32]byte, FontMetrics](runtime, 64<<20)
 	r.glyphOutlines = newShardedGlyphOutlineCache(runtime, 16<<20)

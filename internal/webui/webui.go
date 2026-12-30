@@ -3576,7 +3576,7 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 			}
 			if v := obj.Get("excelEvaluateFormulasOnOpen"); !isNilValue(v) {
 				if v.Type() != platformTypeBoolean {
-					return fmt.Errorf("invalid ooxExcelEvaluateFormulasOnOpen option")
+					return fmt.Errorf("Excel公式重算选项无效")
 				}
 				dst.ExcelEvaluateFormulasOnOpen = v.Bool()
 				has = true
@@ -3645,7 +3645,7 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 		}
 		if v := obj.Get("ooxExcelEvaluateFormulasOnOpen"); !isNilValue(v) {
 			if v.Type() != platformTypeBoolean {
-				return fmt.Errorf("invalid ooxExcelEvaluateFormulasOnOpen option")
+				return fmt.Errorf("Excel公式重算选项无效")
 			}
 			dst.ExcelEvaluateFormulasOnOpen = v.Bool()
 			has = true
@@ -8191,7 +8191,7 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 		return fmt.Errorf("PPTX import options require an unedited PPTX source")
 	}
 	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || opts.ooxImport.ExcelEvaluateFormulasOnOpen || opts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(opts.ooxImport.SheetFilter) > 0) {
-		return fmt.Errorf("XLSX import options require an unedited XLSX source")
+		return fmt.Errorf("XLSX导入选项仅适用于未编辑的XLSX源文档")
 	}
 	if s.ooxImportOptionsChanged(opts) && !s.canConvertOOXSource() {
 		return fmt.Errorf("cannot apply changed Office import options without original unedited source")
@@ -19232,7 +19232,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
 		}
 		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || saveOpts.ooxImport.ExcelEvaluateFormulasOnOpen || saveOpts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(saveOpts.ooxImport.SheetFilter) > 0) {
-			return nil, fmt.Errorf("XLSX import options require an unedited XLSX source")
+			return nil, fmt.Errorf("XLSX导入选项仅适用于未编辑的XLSX源文档")
 		}
 		importChanged := e.currentSession.ooxImportOptionsChanged(saveOpts)
 		if importChanged {

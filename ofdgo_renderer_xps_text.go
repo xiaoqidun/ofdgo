@@ -1576,10 +1576,15 @@ func (r *xpsPageRenderer) fillGradient(path GeometryPath, paint Paint, evenOdd b
 				effMat = effMat.Multiply(view)
 			}
 		}
+		centerDist := math.Hypot(s.End.X-s.Start.X, s.End.Y-s.Start.Y)
 		if min(s.StartRadius, s.EndRadius) > 1e-6 && math.Hypot(effEnd.X-effStart.X, effEnd.Y-effStart.Y) > 1e-6 {
 			canNative = false
 		}
-		if spread != xpsgo.SpreadPad && (min(s.StartRadius, s.EndRadius) > 1e-6 || (s.MapUnit > 0 && math.Abs(s.MapUnit-max(s.StartRadius, s.EndRadius)) > 1e-6)) {
+		mapBase := max(s.StartRadius, s.EndRadius)
+		if centerDist > 1e-9 {
+			mapBase = centerDist
+		}
+		if spread != xpsgo.SpreadPad && (min(s.StartRadius, s.EndRadius) > 1e-6 || (s.MapUnit > 0 && math.Abs(s.MapUnit-mapBase) > 1e-6)) {
 			canNative = false
 		}
 	}

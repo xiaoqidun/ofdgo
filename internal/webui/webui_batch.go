@@ -162,11 +162,11 @@ func readFiniteFloat(v platformValue, name string) (float64, bool, error) {
 		return 0, false, nil
 	}
 	if v.Type() != platformTypeNumber {
-		return 0, false, fmt.Errorf("invalid %s", name)
+		return 0, false, fmt.Errorf("参数%s无效", name)
 	}
 	f := v.Float()
 	if math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false, fmt.Errorf("%s must be finite", name)
+		return 0, false, fmt.Errorf("参数%s必须为有限数值", name)
 	}
 	return f, true, nil
 }
@@ -213,7 +213,7 @@ func readBoxFromOp(op platformValue, nestedKey string) (ofdgo.Box, bool, error) 
 		return ofdgo.Box{}, false, nil
 	}
 	if !hasX || !hasY || !hasW || !hasH {
-		return ofdgo.Box{}, false, fmt.Errorf("incomplete box coordinates")
+		return ofdgo.Box{}, false, fmt.Errorf("矩形边界坐标不完整")
 	}
 	return ofdgo.Box{X: x, Y: y, W: w, H: h}, true, nil
 }
@@ -448,7 +448,7 @@ func (t *batchOpTracker) resolveTargetIDs(ids []string) ([]string, error) {
 	for _, id := range ids {
 		resolved, alive := t.resolveIDState(id)
 		if !alive || resolved == "" {
-			return nil, fmt.Errorf("object %q no longer exists", id)
+			return nil, fmt.Errorf("对象%q已不存在", id)
 		}
 		if seen[resolved] {
 			continue
@@ -709,7 +709,7 @@ func (e *businessEngine) parseBatchPaint(op platformValue) (ofdgo.PathStyle, ofd
 	hasExtra := false
 	if rawExtra, ok := readJSONFieldText(op.Get("extra")); ok {
 		if err := json.Unmarshal([]byte(rawExtra), &extra); err != nil {
-			return pStyle, oStyle, pathExtraStyle{}, false, fmt.Errorf("invalid path extra style: %w", err)
+			return pStyle, oStyle, pathExtraStyle{}, false, fmt.Errorf("图形扩展样式无效: %w", err)
 		}
 		hasExtra = extra.Opacity != nil || extra.Alpha != nil || extra.FillGradient != nil || extra.StrokeGradient != nil
 	}
@@ -728,7 +728,7 @@ func (e *businessEngine) parseBatchPaint(op platformValue) (ofdgo.PathStyle, ofd
 	if text, ok := readJSONFieldText(op.Get("fillGradient")); ok {
 		var g ofdgo.Gradient
 		if err := json.Unmarshal([]byte(text), &g); err != nil {
-			return pStyle, oStyle, pathExtraStyle{}, false, fmt.Errorf("invalid fillGradient: %w", err)
+			return pStyle, oStyle, pathExtraStyle{}, false, fmt.Errorf("填充渐变配置无效: %w", err)
 		}
 		extra.FillGradient = &g
 		hasExtra = true
@@ -736,7 +736,7 @@ func (e *businessEngine) parseBatchPaint(op platformValue) (ofdgo.PathStyle, ofd
 	if text, ok := readJSONFieldText(op.Get("strokeGradient")); ok {
 		var g ofdgo.Gradient
 		if err := json.Unmarshal([]byte(text), &g); err != nil {
-			return pStyle, oStyle, pathExtraStyle{}, false, fmt.Errorf("invalid strokeGradient: %w", err)
+			return pStyle, oStyle, pathExtraStyle{}, false, fmt.Errorf("描边渐变配置无效: %w", err)
 		}
 		extra.StrokeGradient = &g
 		hasExtra = true
@@ -752,7 +752,7 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 		return nil, err
 	}
 	if len(args) == 0 || isNilValue(args[0]) {
-		return nil, fmt.Errorf("missing object batch arguments")
+		return nil, fmt.Errorf("缺少批量对象操作参数")
 	}
 	defaultPage := -1
 	var opsVal platformValue
@@ -766,7 +766,7 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 		optsVal = req
 	} else {
 		if args[0].Type() != platformTypeNumber {
-			return nil, fmt.Errorf("invalid page index")
+			return nil, fmt.Errorf("页码无效")
 		}
 		defaultPage = args[0].Int()
 		if len(args) > 1 {
@@ -788,7 +788,7 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 				ObjectsLite    bool `json:"objectsLite"`
 			}
 			if err := json.Unmarshal([]byte(optsVal.String()), &parsed); err != nil {
-				return nil, fmt.Errorf("invalid batch options: %w", err)
+				return nil, fmt.Errorf("批处理选项无效: %w", err)
 			}
 			includeObjects = parsed.IncludeObjects
 			objectsLite = parsed.ObjectsLite
@@ -797,7 +797,7 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 	if opsVal.Type() == platformTypeString {
 		parsed, err := platformValueFromJSON(opsVal.String())
 		if err != nil {
-			return nil, fmt.Errorf("invalid ops payload: %w", err)
+			return nil, fmt.Errorf("操作列表格式无效: %w", err)
 		}
 		opsVal = parsed
 	}
@@ -810,7 +810,7 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 		}
 	}
 	if len(opItems) == 0 {
-		return nil, fmt.Errorf("ops list is empty")
+		return nil, fmt.Errorf("操作列表不能为空")
 	}
 	tracker := &batchOpTracker{
 		dirtySet:       make(map[string]bool),
@@ -824,10 +824,10 @@ func (e *businessEngine) applyObjectOps(args []platformValue) (any, error) {
 	if err := e.currentEditor.Transaction(func(*ofdgo.Editor) error {
 		for idx, opVal := range opItems {
 			if isNilValue(opVal) || opVal.Type() != platformTypeObject {
-				return fmt.Errorf("op[%d] must be an object", idx)
+				return fmt.Errorf("第%d项操作必须为对象", idx)
 			}
 			if err := e.executeSingleObjectOp(defaultPage, opVal, tracker); err != nil {
-				return fmt.Errorf("op[%d]: %w", idx, err)
+				return fmt.Errorf("第%d项操作失败: %w", idx, err)
 			}
 			appliedOps++
 		}
@@ -916,14 +916,14 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 		opName = strings.TrimSpace(optionalString(op.Get("type")))
 	}
 	if opName == "" {
-		return fmt.Errorf("missing op name")
+		return fmt.Errorf("缺少操作名称")
 	}
 	page := defaultPage
 	if p := op.Get("page"); p.Type() == platformTypeNumber {
 		page = p.Int()
 	}
 	if page < 0 {
-		return fmt.Errorf("missing page index")
+		return fmt.Errorf("缺少页码")
 	}
 	explicitIDs := e.parseOpObjectIDs(op, nil)
 	var ids []string
@@ -937,7 +937,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 		ids = slices.Clone(tracker.currentIDs)
 	}
 	if len(ids) == 0 {
-		return fmt.Errorf("missing target object id")
+		return fmt.Errorf("缺少目标对象标识")
 	}
 	rawScope := strings.TrimSpace(optionalString(op.Get("scope")))
 	explicitScope := ""
@@ -948,7 +948,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 			var alive bool
 			explicitScope, alive = tracker.resolveIDState(rawScope)
 			if !alive || explicitScope == "" {
-				return fmt.Errorf("scope %q no longer exists", rawScope)
+				return fmt.Errorf("父容器%q已不存在", rawScope)
 			}
 		}
 	}
@@ -1018,7 +1018,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 	case "visible", "setvisible":
 		visField := op.Get("visible")
 		if visField.Type() != platformTypeBoolean {
-			return fmt.Errorf("missing visible boolean")
+			return fmt.Errorf("缺少可见性布尔值")
 		}
 		if err := e.applyBatchVisibleOp(page, ids, scope, visField.Bool()); err != nil {
 			return err
@@ -1102,7 +1102,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("missing angle")
+			return fmt.Errorf("缺少旋转角度")
 		}
 		if err := e.applyBatchRotateOp(page, ids, scope, angle); err != nil {
 			return err
@@ -1179,7 +1179,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 		tracker.currentIDs = nil
 		return nil
 	default:
-		return fmt.Errorf("unsupported object op %q", opName)
+		return fmt.Errorf("不支持的对象操作%q", opName)
 	}
 }
 
@@ -1188,7 +1188,7 @@ func (e *businessEngine) executeSingleObjectOp(defaultPage int, op platformValue
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchTextOp(page int, ids []string, scope objectOpScope, op platformValue) error {
 	if len(ids) != 1 {
-		return fmt.Errorf("text op requires single target id")
+		return fmt.Errorf("文本操作仅支持单个目标对象")
 	}
 	fontData, err := e.readOpBytes(op.Get("fontData"))
 	if err != nil {
@@ -1296,7 +1296,7 @@ func (e *businessEngine) applyBatchStyleTextOp(page int, ids []string, op platfo
 			}
 			if object.Type == "TextObject" {
 				if object.TextObject == nil {
-					return fmt.Errorf("object %q is not text", id)
+					return fmt.Errorf("对象%q不是文本对象", id)
 				}
 				value.WriteString(object.TextObject.Text())
 			} else {
@@ -1407,7 +1407,7 @@ func (e *businessEngine) applyBatchStyleTextFontsOp(page int, ids []string, op p
 	}
 	changesText, ok := readJSONFieldText(op.Get("changes"))
 	if !ok {
-		return fmt.Errorf("missing styleTextFonts changes")
+		return fmt.Errorf("缺少文本字体样式变更项")
 	}
 	var changes []ofdgo.TextFontChange
 	if err := json.Unmarshal([]byte(changesText), &changes); err != nil {
@@ -1503,7 +1503,7 @@ func (e *businessEngine) applyBatchRichTextOp(page int, id string, op platformVa
 	}
 	modelText, ok := readJSONFieldText(modelField)
 	if !ok {
-		return "", fmt.Errorf("missing richText model")
+		return "", fmt.Errorf("缺少富文本模型")
 	}
 	var value ofdgo.RichText
 	if err := json.Unmarshal([]byte(modelText), &value); err != nil {
@@ -1525,7 +1525,7 @@ func (e *businessEngine) applyBatchRichTextOp(page int, id string, op platformVa
 			entry := fonts.Index(i)
 			key := optionalString(entry.Get("key"))
 			if key == "" || data[key] != nil {
-				return "", fmt.Errorf("invalid rich text font key")
+				return "", fmt.Errorf("富文本字体键无效")
 			}
 			raw, err := e.readOpBytes(entry.Get("data"))
 			if err != nil {
@@ -1574,7 +1574,7 @@ func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op 
 	}
 	modelText, ok := readJSONFieldText(modelField)
 	if !ok {
-		return nil, batchIDStep{}, fmt.Errorf("missing paragraph richText model")
+		return nil, batchIDStep{}, fmt.Errorf("缺少段落富文本模型")
 	}
 	var value ofdgo.RichText
 	if err := json.Unmarshal([]byte(modelText), &value); err != nil {
@@ -1596,7 +1596,7 @@ func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op 
 			entry := fonts.Index(i)
 			key := optionalString(entry.Get("key"))
 			if key == "" || data[key] != nil {
-				return nil, batchIDStep{}, fmt.Errorf("invalid rich text font key")
+				return nil, batchIDStep{}, fmt.Errorf("富文本字体键无效")
 			}
 			raw, err := e.readOpBytes(entry.Get("data"))
 			if err != nil {
@@ -1615,7 +1615,7 @@ func (e *businessEngine) applyBatchCommitParagraphOp(page int, ids []string, op 
 		return nil, batchIDStep{}, err
 	}
 	if !hasFrame {
-		return nil, batchIDStep{}, fmt.Errorf("missing paragraph frame")
+		return nil, batchIDStep{}, fmt.Errorf("缺少段落排版区域")
 	}
 	pageBox, err := e.editorPageBox(page)
 	if err != nil {
@@ -1936,7 +1936,7 @@ func (e *businessEngine) applySelectionAppearance(page int, paths []ofdgo.Object
 func (e *businessEngine) applyBatchVisibleOp(page int, ids []string, scope objectOpScope, visible bool) error {
 	for _, id := range ids {
 		if strings.HasPrefix(id, "signature:") {
-			return fmt.Errorf("signature %q does not support visible", id)
+			return fmt.Errorf("签章%q不支持设置可见性", id)
 		}
 	}
 	style := ofdgo.ObjectStyle{Visible: &visible}
@@ -1967,7 +1967,7 @@ func (e *businessEngine) applyBatchVisibleOp(page int, ids []string, scope objec
 func (e *businessEngine) applyBatchActionsOp(page int, ids []string, op platformValue) error {
 	actionsText, ok := readJSONFieldText(op.Get("actions"))
 	if !ok {
-		return fmt.Errorf("missing actions payload")
+		return fmt.Errorf("缺少动作载荷")
 	}
 	var actions []ofdgo.Action
 	if err := json.Unmarshal([]byte(actionsText), &actions); err != nil {
@@ -1988,7 +1988,7 @@ func (e *businessEngine) applyBatchActionsOp(page int, ids []string, op platform
 				return pathErr
 			}
 			if len(path.Children) == 0 {
-				return fmt.Errorf("composite action update requires a member index")
+				return fmt.Errorf("更新复合对象动作需指定成员序号")
 			}
 			parent := ofdgo.ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children[:len(path.Children)-1])}
 			if err := e.currentEditor.SetCompositeObjectActions(page, parent, []int{path.Children[len(path.Children)-1]}, actions); err != nil {
@@ -2008,7 +2008,7 @@ func (e *businessEngine) applyBatchActionsOp(page int, ids []string, op platform
 // 返回: string 替换后的对象标识, error 执行错误
 func (e *businessEngine) applyBatchReplaceImageOp(page int, ids []string, scope objectOpScope, op platformValue) (string, error) {
 	if len(ids) != 1 {
-		return "", fmt.Errorf("replaceImage requires single target id")
+		return "", fmt.Errorf("替换图片仅支持单个目标对象")
 	}
 	data, err := e.readOpBytes(op.Get("data"))
 	if err != nil {
@@ -2021,7 +2021,7 @@ func (e *businessEngine) applyBatchReplaceImageOp(page int, ids []string, scope 
 		}
 	}
 	if len(data) == 0 {
-		return "", fmt.Errorf("missing image bytes")
+		return "", fmt.Errorf("缺少图片数据")
 	}
 	fit := optionalString(op.Get("fit"))
 	id := ids[0]
@@ -2051,7 +2051,7 @@ func (e *businessEngine) applyBatchReplaceImageOp(page int, ids []string, scope 
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchCropImageOp(page int, ids []string, scope objectOpScope, op platformValue) error {
 	if len(ids) != 1 {
-		return fmt.Errorf("crop requires single target id")
+		return fmt.Errorf("裁剪图片仅支持单个目标对象")
 	}
 	rawBox, hasBox, err := readBoxFromOp(op, "crop")
 	if err != nil {
@@ -2064,7 +2064,7 @@ func (e *businessEngine) applyBatchCropImageOp(page int, ids []string, scope obj
 		}
 	}
 	if !hasBox {
-		return fmt.Errorf("missing crop box")
+		return fmt.Errorf("缺少裁剪区域")
 	}
 	box, err := e.pageBoxFromViewport(page, rawBox)
 	if err != nil {
@@ -2097,7 +2097,7 @@ func (e *businessEngine) applyBatchCropImageOp(page int, ids []string, scope obj
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchResetCropOp(page int, ids []string, scope objectOpScope) error {
 	if len(ids) != 1 {
-		return fmt.Errorf("resetCrop requires single target id")
+		return fmt.Errorf("重置裁剪仅支持单个目标对象")
 	}
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
@@ -2126,7 +2126,7 @@ func (e *businessEngine) applyBatchResetCropOp(page int, ids []string, scope obj
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchFitImageOp(page int, ids []string, scope objectOpScope, fit string) error {
 	if len(ids) != 1 {
-		return fmt.Errorf("fit requires single target id")
+		return fmt.Errorf("图片适配仅支持单个目标对象")
 	}
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
@@ -2192,14 +2192,14 @@ func (e *businessEngine) applyBatchBarcodeOp(page int, ids []string, op platform
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchReshapeOp(page int, ids []string, scope objectOpScope, op platformValue) error {
 	if len(ids) != 1 {
-		return fmt.Errorf("reshape requires single target id")
+		return fmt.Errorf("重塑图形仅支持单个目标对象")
 	}
 	rawBox, hasBox, err := readBoxFromOp(op, "box")
 	if err != nil {
 		return err
 	}
 	if !hasBox {
-		return fmt.Errorf("missing reshape box")
+		return fmt.Errorf("缺少重塑边界")
 	}
 	localFrame := optionalBool(op.Get("frame"))
 	if scope.mode == "composite" {
@@ -2225,7 +2225,7 @@ func (e *businessEngine) applyBatchReshapeOp(page int, ids []string, scope objec
 		return err
 	}
 	if object.Type != "PathObject" || object.PathObject == nil {
-		return fmt.Errorf("object is not a path")
+		return fmt.Errorf("对象不是图形对象")
 	}
 	var reshaped ofdgo.PathObject
 	if localFrame {
@@ -2249,14 +2249,14 @@ func (e *businessEngine) applyBatchReshapeOp(page int, ids []string, scope objec
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchReshapeLineOp(page int, ids []string, scope objectOpScope, op platformValue) error {
 	if len(ids) != 1 {
-		return fmt.Errorf("line reshape requires single target id")
+		return fmt.Errorf("调整线段仅支持单个目标对象")
 	}
 	rawBox, hasBox, err := readBoxFromOp(op, "box")
 	if err != nil {
 		return err
 	}
 	if !hasBox {
-		return fmt.Errorf("missing line box")
+		return fmt.Errorf("缺少线段边界")
 	}
 	kind := optionalString(op.Get("shapeKind"))
 	if kind == "" {
@@ -2282,7 +2282,7 @@ func (e *businessEngine) applyBatchReshapeLineOp(page int, ids []string, scope o
 		return err
 	}
 	if object.Type != "PathObject" || object.PathObject == nil {
-		return fmt.Errorf("object is not a path")
+		return fmt.Errorf("对象不是图形对象")
 	}
 	reshaped, err := object.PathObject.ReshapeLine(ofdgo.ShapeKind(kind), box)
 	if err != nil {
@@ -2301,7 +2301,7 @@ func (e *businessEngine) applyBatchResizeOp(page int, ids []string, scope object
 		return err
 	}
 	if !hasBox {
-		return fmt.Errorf("missing resize box")
+		return fmt.Errorf("缺少目标尺寸边界")
 	}
 	box, err := e.pageBoxFromViewport(page, rawBox)
 	if err != nil {
@@ -2348,7 +2348,7 @@ func (e *businessEngine) applyBatchTransformOp(page int, ids []string, scope obj
 		scale = 1
 	}
 	if scale <= 0 {
-		return fmt.Errorf("scale must be positive")
+		return fmt.Errorf("缩放比例必须为正数")
 	}
 	tdx, tdy, err := e.pageTransformFromViewport(page, dx, dy, scale)
 	if err != nil {
@@ -2388,7 +2388,7 @@ func (e *businessEngine) applyBatchMatrixOp(page int, ids []string, scope object
 		for i := range 6 {
 			f, ok, err := readFiniteFloat(mField.Index(i), "matrix")
 			if err != nil || !ok {
-				return fmt.Errorf("invalid matrix component")
+				return fmt.Errorf("变换矩阵分量无效")
 			}
 			vals[i] = f
 		}
@@ -2397,7 +2397,7 @@ func (e *businessEngine) applyBatchMatrixOp(page int, ids []string, scope object
 		for i, name := range names {
 			f, ok, err := readFiniteFloat(op.Get(name), name)
 			if err != nil || !ok {
-				return fmt.Errorf("missing matrix component %s", name)
+				return fmt.Errorf("缺少变换矩阵分量%s", name)
 			}
 			vals[i] = f
 		}
@@ -2512,7 +2512,7 @@ func (e *businessEngine) applyBatchOrderOp(page int, ids []string, scope objectO
 		return nextIDs, batchIDStep{remap: remap}, nil
 	}
 	if scope.mode == "selection" {
-		return nil, batchIDStep{}, fmt.Errorf("mixed selection does not support order")
+		return nil, batchIDStep{}, fmt.Errorf("混合选区不支持调整层级")
 	}
 	return nil, batchIDStep{}, e.currentEditor.OrderObjects(page, ids, action)
 }
@@ -2605,7 +2605,7 @@ func (e *businessEngine) applyBatchGroupOp(page int, ids []string, scope objectO
 		}
 		if ungroup {
 			if len(indexes) != 1 {
-				return nil, batchIDStep{}, fmt.Errorf("ungrouping requires one member")
+				return nil, batchIDStep{}, fmt.Errorf("拆分组合仅支持单个成员")
 			}
 			targetIdx := indexes[0]
 			selected, err := e.currentEditor.UngroupCompositeObject(page, path, targetIdx)
@@ -2675,11 +2675,11 @@ func (e *businessEngine) applyBatchGroupOp(page int, ids []string, scope objectO
 		return []string{groupID}, batchIDStep{remap: remap, exactOnly: exact, childPrefix: childPrefix}, nil
 	}
 	if scope.mode == "selection" {
-		return nil, batchIDStep{}, fmt.Errorf("mixed selection does not support group")
+		return nil, batchIDStep{}, fmt.Errorf("混合选区不支持组合操作")
 	}
 	if ungroup {
 		if len(ids) != 1 {
-			return nil, batchIDStep{}, fmt.Errorf("ungrouping requires one object")
+			return nil, batchIDStep{}, fmt.Errorf("拆分组合仅支持单个对象")
 		}
 		newIDs, err := e.currentEditor.UngroupObject(page, ids[0])
 		if err != nil {
@@ -2746,7 +2746,7 @@ func (e *businessEngine) applyBatchDeleteOp(page int, ids []string, scope object
 			}
 			sep := strings.LastIndex(id, "/")
 			if sep <= 0 {
-				return nil, nil, fmt.Errorf("invalid composite member")
+				return nil, nil, fmt.Errorf("复合对象成员无效")
 			}
 			parentKey := id[:sep]
 			idx := paths[i].Children[len(paths[i].Children)-1]

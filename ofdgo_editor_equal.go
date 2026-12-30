@@ -496,14 +496,11 @@ func textObjectEqualCore(a, b *TextObject, ignoreLayout, preservedMode bool) boo
 	if a.Name != b.Name || a.DrawParam != b.DrawParam || a.Font != b.Font || a.Size != b.Size || a.Weight != b.Weight || a.Italic != b.Italic || a.HScale != b.HScale || a.ReadDirection != b.ReadDirection || a.CharDirection != b.CharDirection || a.WeightSet != b.WeightSet || a.ItalicSet != b.ItalicSet {
 		return false
 	}
-	if !equalPtr(a.Visible, b.Visible) {
-		return false
-	}
 	if !preservedMode {
 		if a.ID != b.ID || a.Boundary != b.Boundary || a.CTM != b.CTM || a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.DashPattern != b.DashPattern || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.LineWidthSet != b.LineWidthSet || a.MiterLimitSet != b.MiterLimitSet || a.DashPatternSet != b.DashPatternSet {
 			return false
 		}
-		if !equalPtr(a.Alpha, b.Alpha) || !equalPtr(a.Fill, b.Fill) || !equalPtr(a.Stroke, b.Stroke) || !equalPtr(a.DashOffset, b.DashOffset) {
+		if !equalPtr(a.Visible, b.Visible) || !equalPtr(a.Alpha, b.Alpha) || !equalPtr(a.Fill, b.Fill) || !equalPtr(a.Stroke, b.Stroke) || !equalPtr(a.DashOffset, b.DashOffset) {
 			return false
 		}
 		if !fillColorPtrEqual(a.FillColor, b.FillColor) || !strokeColorPtrEqual(a.StrokeColor, b.StrokeColor) {
@@ -548,14 +545,14 @@ func pathObjectEqualCore(a, b *PathObject, preservedMode bool) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	if a.Name != b.Name || a.DrawParam != b.DrawParam || a.Rule != b.Rule || a.AbbreviatedData != b.AbbreviatedData || !equalPtr(a.Visible, b.Visible) {
+	if a.Name != b.Name || a.DrawParam != b.DrawParam || a.Rule != b.Rule || a.AbbreviatedData != b.AbbreviatedData {
 		return false
 	}
 	if !preservedMode {
 		if a.ID != b.ID || a.Boundary != b.Boundary || a.CTM != b.CTM || a.LineWidth != b.LineWidth || a.Join != b.Join || a.Cap != b.Cap || a.DashPattern != b.DashPattern || a.MiterLimit != b.MiterLimit || a.LineWidthSet != b.LineWidthSet || a.MiterLimitSet != b.MiterLimitSet || a.DashPatternSet != b.DashPatternSet {
 			return false
 		}
-		if !equalPtr(a.Alpha, b.Alpha) || !equalPtr(a.Stroke, b.Stroke) || !equalPtr(a.Fill, b.Fill) || !equalPtr(a.DashOffset, b.DashOffset) {
+		if !equalPtr(a.Visible, b.Visible) || !equalPtr(a.Alpha, b.Alpha) || !equalPtr(a.Stroke, b.Stroke) || !equalPtr(a.Fill, b.Fill) || !equalPtr(a.DashOffset, b.DashOffset) {
 			return false
 		}
 		if !fillColorPtrEqual(a.FillColor, b.FillColor) || !strokeColorPtrEqual(a.StrokeColor, b.StrokeColor) {
@@ -597,11 +594,11 @@ func imageObjectEqualCore(a, b *ImageObject, preservedMode bool) bool {
 	if a.Name != b.Name || a.DrawParam != b.DrawParam || a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPattern != b.DashPattern || a.ResourceID != b.ResourceID || a.Substitution != b.Substitution || a.ImageMask != b.ImageMask || a.LineWidthSet != b.LineWidthSet || a.MiterLimitSet != b.MiterLimitSet || a.DashPatternSet != b.DashPatternSet {
 		return false
 	}
-	if !equalPtr(a.DashOffset, b.DashOffset) || !equalPtr(a.Visible, b.Visible) || !equalPtr(a.interpolate, b.interpolate) || !imageBorderPtrEqual(a.Border, b.Border) {
+	if !equalPtr(a.DashOffset, b.DashOffset) || !equalPtr(a.interpolate, b.interpolate) || !imageBorderPtrEqual(a.Border, b.Border) {
 		return false
 	}
 	if !preservedMode {
-		if a.ID != b.ID || a.Boundary != b.Boundary || a.CTM != b.CTM || !equalPtr(a.Alpha, b.Alpha) || !clipsPtrEqual(a.Clips, b.Clips) {
+		if a.ID != b.ID || a.Boundary != b.Boundary || a.CTM != b.CTM || !equalPtr(a.Visible, b.Visible) || !equalPtr(a.Alpha, b.Alpha) || !clipsPtrEqual(a.Clips, b.Clips) {
 			return false
 		}
 	} else if !clipsPreservedEqual(a.Clips, b.Clips) {
@@ -637,11 +634,11 @@ func compositeObjectEqualCore(a, b *CompositeObject, ignoreStates, preservedMode
 	if a.Name != b.Name || a.ResourceID != b.ResourceID || a.DrawParam != b.DrawParam || a.LineWidth != b.LineWidth || a.Cap != b.Cap || a.Join != b.Join || a.MiterLimit != b.MiterLimit || a.DashPattern != b.DashPattern || a.LineWidthSet != b.LineWidthSet || a.MiterLimitSet != b.MiterLimitSet || a.DashPatternSet != b.DashPatternSet {
 		return false
 	}
-	if !equalPtr(a.DashOffset, b.DashOffset) || !equalPtr(a.Visible, b.Visible) {
+	if !equalPtr(a.DashOffset, b.DashOffset) {
 		return false
 	}
 	if !preservedMode {
-		if a.ID != b.ID || a.Boundary != b.Boundary || a.CTM != b.CTM || !equalPtr(a.Alpha, b.Alpha) || !clipsPtrEqual(a.Clips, b.Clips) {
+		if a.ID != b.ID || a.Boundary != b.Boundary || a.CTM != b.CTM || !equalPtr(a.Visible, b.Visible) || !equalPtr(a.Alpha, b.Alpha) || !clipsPtrEqual(a.Clips, b.Clips) {
 			return false
 		}
 	} else if !clipsPreservedEqual(a.Clips, b.Clips) {

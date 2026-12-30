@@ -23,11 +23,36 @@ import (
 	"github.com/xiaoqidun/jxlgo"
 )
 
-// JPEG XL解码单图最大像素与工作内存预算上限
-const (
-	jxlMaxImagePixels uint64 = 128 << 20
-	jxlMaxMemoryBytes uint64 = 1 << 30
-)
+// DecodeLimits 配置图像解码的输入字节、像素数与工作内存上限，零值表示不限
+type DecodeLimits struct {
+	MaxInputBytes  uint64
+	MaxPixels      uint64
+	MaxMemoryBytes uint64
+}
+
+// decodeLimitsCtxKey 标识上下文中的图像解码限额键
+type decodeLimitsCtxKey struct{}
+
+// WithDecodeLimits 将图像解码限额绑定到上下文，零值字段表示不限
+// 入参: ctx 父级上下文，nil时使用Background, limits 解码限额配置
+// 返回: context.Context 携带解码限额的新上下文
+func WithDecodeLimits(ctx context.Context, limits DecodeLimits) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, decodeLimitsCtxKey{}, limits)
+}
+
+// decodeLimitsFromContext 从上下文读取图像解码限额，未配置时返回零值
+// 入参: ctx 上下文
+// 返回: DecodeLimits 解码限额配置
+func decodeLimitsFromContext(ctx context.Context) DecodeLimits {
+	if ctx == nil {
+		return DecodeLimits{}
+	}
+	limits, _ := ctx.Value(decodeLimitsCtxKey{}).(DecodeLimits)
+	return limits
+}
 
 // IsJXL 判断是否为JPEG XL裸码流或容器数据
 // 入参: data 图片数据
@@ -48,10 +73,13 @@ func DecodeJXLContext(ctx context.Context, data []byte) (image.Image, error) {
 // 入参: ctx 取消上下文, data JPEG XL图片数据, workers 并发上限，0表示自动, warning 诊断警告回调
 // 返回: image.Image 显示图像, jxlgo.Info 图像元数据, error 解码或取消错误
 func DecodeJXLWithInfoContext(ctx context.Context, data []byte, workers int, warning func(jxlgo.Diagnostic)) (image.Image, jxlgo.Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, jxlgo.Info{}, err
 	}
-	dec, err := jxlgo.NewDecoderBytes(ctx, data, jxlDecodeOptions(workers, warning))
+	dec, err := jxlgo.NewDecoderBytes(ctx, data, jxlDecodeOptionsContext(ctx, workers, warning))
 	if err != nil {
 		return nil, jxlgo.Info{}, err
 	}
@@ -61,7 +89,7 @@ func DecodeJXLWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if err != nil {
 		return nil, jxlgo.Info{}, err
 	}
-	img, err := raster.Display(ctx, &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlLimits()})
+	img, err := raster.Display(ctx, &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlLimits(ctx)})
 	if err != nil {
 		return nil, jxlgo.Info{}, err
 	}
@@ -87,10 +115,13 @@ func DecodeJXLConfigContext(ctx context.Context, data []byte) (image.Config, err
 // 入参: ctx 取消上下文, data JPEG XL图片数据
 // 返回: jxlgo.Info 图像元数据, error 读取或取消错误
 func DecodeJXLInfoContext(ctx context.Context, data []byte) (jxlgo.Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return jxlgo.Info{}, err
 	}
-	return jxlgo.DecodeInfoBytes(ctx, data, jxlDecodeOptions(0, ignoreJXLWarning))
+	return jxlgo.DecodeInfoBytes(ctx, data, jxlDecodeOptionsContext(ctx, 0, ignoreJXLWarning))
 }
 
 // ValidateStaticJXL 校验JPEG XL不包含多帧动画，供OFD静态资源导入入口复用
@@ -124,15 +155,38 @@ func JXLPageDensity(info jxlgo.Info, fallback float64) (float64, float64, bool) 
 // 入参: _ 诊断记录
 func ignoreJXLWarning(_ jxlgo.Diagnostic) {}
 
-// jxlLimits 返回与OFD高清图像能力一致的JPEG XL解码资源上限
+// jxlLimits 根据上下文解码限额构造JPEG XL资源上限，未配置字段保持不限
+// 入参: ctx 上下文
 // 返回: jxlgo.Limits 解码资源上限
-func jxlLimits() jxlgo.Limits {
-	return jxlgo.Limits{MaxPixels: jxlMaxImagePixels, MaxMemoryBytes: jxlMaxMemoryBytes}
+func jxlLimits(ctx context.Context) jxlgo.Limits {
+	cfg := decodeLimitsFromContext(ctx)
+	out := jxlgo.Limits{
+		MaxInputBytes:  jxlgo.LimitsUnlimited,
+		MaxPixels:      jxlgo.LimitsUnlimited,
+		MaxMemoryBytes: jxlgo.LimitsUnlimited,
+	}
+	if cfg.MaxInputBytes > 0 {
+		out.MaxInputBytes = cfg.MaxInputBytes
+	}
+	if cfg.MaxPixels > 0 {
+		out.MaxPixels = cfg.MaxPixels
+	}
+	if cfg.MaxMemoryBytes > 0 {
+		out.MaxMemoryBytes = cfg.MaxMemoryBytes
+	}
+	return out
 }
 
-// jxlDecodeOptions 构造带并发上限与资源限额的JPEG XL解码配置
+// jxlDecodeOptionsContext 构造带上下文资源限额、并发上限与诊断回调的JPEG XL解码配置
+// 入参: ctx 上下文, workers 最大并发协程数，0表示自动, warning 诊断警告回调
+// 返回: *jxlgo.DecodeOptions 解码配置
+func jxlDecodeOptionsContext(ctx context.Context, workers int, warning func(jxlgo.Diagnostic)) *jxlgo.DecodeOptions {
+	return &jxlgo.DecodeOptions{Workers: max(0, workers), Limits: jxlLimits(ctx), Warning: warning}
+}
+
+// jxlDecodeOptions 构造带并发上限与无硬截断策略的JPEG XL解码配置
 // 入参: workers 最大并发协程数，0表示自动, warning 诊断警告回调
 // 返回: *jxlgo.DecodeOptions 解码配置
 func jxlDecodeOptions(workers int, warning func(jxlgo.Diagnostic)) *jxlgo.DecodeOptions {
-	return &jxlgo.DecodeOptions{Workers: max(0, workers), Limits: jxlLimits(), Warning: warning}
+	return jxlDecodeOptionsContext(context.Background(), workers, warning)
 }

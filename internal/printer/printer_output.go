@@ -135,6 +135,7 @@ func isReservedWindowsName(name string) bool {
 	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
 		stem = stem[:dot]
 	}
+	stem = strings.TrimRight(stem, " .")
 	switch strings.ToUpper(stem) {
 	case "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
 		return true
@@ -238,15 +239,14 @@ func SaveToFileContext(ctx context.Context, srcPath, targetPath string) error {
 	return writer.Commit()
 }
 
-// runConvertWorker 从有界转换队列并发消费打印作业并将源文档转为临时OFD
+// runConvertWorker 从动态转换队列并发消费打印作业并将源文档转为临时OFD
 func (s *Server) runConvertWorker() {
 	for {
-		select {
-		case <-s.ctx.Done():
+		job, ok := s.dequeueJob()
+		if !ok {
 			return
-		case job := <-s.queue:
-			s.convertJob(job)
 		}
+		s.convertJob(job)
 	}
 }
 

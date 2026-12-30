@@ -1743,6 +1743,15 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 	}
 	prevRev := e.revision
 	canKeepPrecollect := e.precollectedFontValid && e.precollectedFontRevision == prevRev && !e.materializingPending && e.source == nil && len(e.origins) == 0
+	precollectOK := false
+	if canKeepPrecollect {
+		ok, err := e.collectPrecollectedObjects(ctx, objects)
+		if err != nil {
+			e.precollectedFontValid = false
+			return err
+		}
+		precollectOK = ok
+	}
 	layers := copyEditorPage(e.pages[page]).Content.Layer
 	target := 0
 	if e.originalPage(page) {
@@ -1756,6 +1765,7 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 		layerID, err := e.nextID()
 		if err != nil {
 			e.maxID -= uint64(len(objects))
+			e.precollectedFontValid = false
 			return err
 		}
 		layers = append(layers, Layer{ID: layerID, Type: "Body"})
@@ -1767,17 +1777,8 @@ func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, obj
 		layers[target].Objects = append(layers[target].Objects, objects...)
 	}
 	e.replacePreparedLayers(page, layers)
-	if canKeepPrecollect {
-		ok, err := e.collectPrecollectedObjects(ctx, objects)
-		if err != nil {
-			e.precollectedFontValid = false
-			return err
-		}
-		if ok {
-			e.precollectedFontRevision = e.revision
-		} else {
-			e.precollectedFontValid = false
-		}
+	if precollectOK {
+		e.precollectedFontRevision = e.revision
 	} else {
 		e.precollectedFontValid = false
 	}

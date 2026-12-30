@@ -2354,7 +2354,11 @@ func (e *Editor) validateSelectionOrder(page int, selection TextSelection, parts
 					if selected[pos] {
 						continue
 					}
-					if boxesIntersect(cache.compositeMembers[group[pos]].Bounds, bounds) {
+					member := cache.compositeMembers[group[pos]]
+					if paragraphObjectHidden(member.Object) {
+						continue
+					}
+					if boxesIntersect(member.Bounds, bounds) {
 						return fmt.Errorf("text selection skips overlapping container members")
 					}
 				}
@@ -2367,7 +2371,7 @@ func (e *Editor) validateSelectionOrder(page int, selection TextSelection, parts
 			if node.span.parent != parent {
 				continue
 			}
-			if order > minPos && order < maxPos && !selected[order] {
+			if order > minPos && order < maxPos && !selected[order] && !paragraphObjectHidden(node.object) {
 				skipped = append(skipped, i)
 			}
 			order++
@@ -2380,6 +2384,9 @@ func (e *Editor) validateSelectionOrder(page int, selection TextSelection, parts
 			return fmt.Errorf("text selection skips unselected container members")
 		}
 		for _, member := range members {
+			if paragraphObjectHidden(member.Object) {
+				continue
+			}
 			if boxesIntersect(member.Bounds, bounds) {
 				return fmt.Errorf("text selection skips overlapping container members")
 			}
@@ -2399,7 +2406,11 @@ func (e *Editor) validateSelectionOrder(page int, selection TextSelection, parts
 		if pos <= minPos || pos >= maxPos || selected[pos] {
 			continue
 		}
-		box, ok := objectBoundaryBox(layer.Objects[layerIdx])
+		object := layer.Objects[layerIdx]
+		if paragraphObjectHidden(object) {
+			continue
+		}
+		box, ok := objectBoundaryBox(object)
 		if !ok || boxesIntersect(box, bounds) {
 			return fmt.Errorf("text selection skips overlapping container members")
 		}

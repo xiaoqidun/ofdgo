@@ -75,18 +75,18 @@ type xlsxPagedPrintCache struct {
 // 返回: ofdgo.Box 页面区域, error 格式错误
 func printPageBoxFromJS(item platformValue) (ofdgo.Box, error) {
 	if isNilValue(item) || item.Type() != platformTypeObject {
-		return ofdgo.Box{}, fmt.Errorf("invalid page box")
+		return ofdgo.Box{}, fmt.Errorf("页面尺寸参数无效")
 	}
 	var x, y float64
 	if xv := item.Get("x"); !isNilValue(xv) {
 		if xv.Type() != platformTypeNumber {
-			return ofdgo.Box{}, fmt.Errorf("invalid page box")
+			return ofdgo.Box{}, fmt.Errorf("页面尺寸参数无效")
 		}
 		x = xv.Float()
 	}
 	if yv := item.Get("y"); !isNilValue(yv) {
 		if yv.Type() != platformTypeNumber {
-			return ofdgo.Box{}, fmt.Errorf("invalid page box")
+			return ofdgo.Box{}, fmt.Errorf("页面尺寸参数无效")
 		}
 		y = yv.Float()
 	}
@@ -99,7 +99,7 @@ func printPageBoxFromJS(item platformValue) (ofdgo.Box, error) {
 		hv = item.Get("height")
 	}
 	if wv.Type() != platformTypeNumber || hv.Type() != platformTypeNumber {
-		return ofdgo.Box{}, fmt.Errorf("invalid page box")
+		return ofdgo.Box{}, fmt.Errorf("页面尺寸参数无效")
 	}
 	return ofdgo.Box{X: x, Y: y, W: wv.Float(), H: hv.Float()}, nil
 }
@@ -112,7 +112,7 @@ func parsePrintOptionsFromJS(value platformValue) (ofdgo.PrintOptions, xlsxPrint
 		return ofdgo.PrintOptions{}, xlsxPrintOptions{}, nil
 	}
 	if value.Type() != platformTypeObject || isArrayValue(value) {
-		return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid print options")
+		return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("打印选项无效")
 	}
 	var options ofdgo.PrintOptions
 	if err := json.Unmarshal([]byte(platformJSON(value)), &options); err != nil {
@@ -121,7 +121,7 @@ func parsePrintOptionsFromJS(value platformValue) (ofdgo.PrintOptions, xlsxPrint
 	var excelOpts xlsxPrintOptions
 	if lv := value.Get("excelLayout"); !isNilValue(lv) {
 		if lv.Type() != platformTypeString {
-			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid excel print layout")
+			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("电子表格打印排版方式无效")
 		}
 		layout := strings.TrimSpace(lv.String())
 		switch layout {
@@ -129,12 +129,12 @@ func parsePrintOptionsFromJS(value platformValue) (ofdgo.PrintOptions, xlsxPrint
 		case "fitWidth", "paged", "sheet":
 			excelOpts.layout = layout
 		default:
-			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid excel print layout")
+			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("电子表格打印排版方式无效")
 		}
 	}
 	if av := value.Get("excelAutoLandscape"); !isNilValue(av) {
 		if av.Type() != platformTypeBoolean {
-			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("invalid excel print autoLandscape")
+			return ofdgo.PrintOptions{}, xlsxPrintOptions{}, fmt.Errorf("电子表格自动横向参数无效")
 		}
 		excelOpts.autoLandscape = av.Bool()
 	}
@@ -403,7 +403,7 @@ func (e *businessEngine) withXLSXPagedPrint(ctx context.Context, sourceInput *of
 	if cache.closed {
 		cache.mu.Unlock()
 		_ = reader.Close()
-		return fmt.Errorf("ofd document is closed")
+		return fmt.Errorf("OFD文档已关闭")
 	}
 	if cache.valid && cache.reader != nil && cache.key.equal(key) {
 		err = fn(cache.reader, cache.boxes, rendererOpts)
@@ -429,7 +429,7 @@ func (e *businessEngine) withXLSXPagedPrint(ctx context.Context, sourceInput *of
 // 返回: any 纸面布局, error 参数或排版错误
 func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 	if len(args) < 2 {
-		return nil, fmt.Errorf("missing print plan arguments")
+		return nil, fmt.Errorf("缺少打印排版规划参数")
 	}
 	options, excelOpts, err := parsePrintOptionsFromJS(args[1])
 	if err != nil {
@@ -438,7 +438,7 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 	var pages []ofdgo.Box
 	if isNilValue(args[0]) {
 		if e.currentSession == nil || e.currentSession.doc == nil {
-			return nil, fmt.Errorf("ofd document is not opened")
+			return nil, fmt.Errorf("OFD文档未打开")
 		}
 		if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok && !excelOpts.usesSheet() {
 			if err := e.withXLSXPagedPrint(e.operationContext(), sourceInput, excelOpts, func(_ *ofdgo.Reader, boxes []ofdgo.Box, _ []ofdgo.RendererOption) error {
@@ -460,7 +460,7 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 		}
 	} else {
 		if !isArrayValue(args[0]) {
-			return nil, fmt.Errorf("invalid print pages")
+			return nil, fmt.Errorf("打印页面列表无效")
 		}
 		n := args[0].Length()
 		pages = make([]ofdgo.Box, n)
@@ -489,7 +489,7 @@ func (e *businessEngine) planPrint(args []platformValue) (any, error) {
 // 返回: any 纸面布局, error 快照、权限或排版错误
 func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	if e.currentSession == nil || len(args) == 0 {
-		return nil, fmt.Errorf("ofd document is not opened")
+		return nil, fmt.Errorf("OFD文档未打开")
 	}
 	options, excelOpts, err := parsePrintOptionsFromJS(args[0])
 	if err != nil {
@@ -502,6 +502,9 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	source := e.currentSession.Renderer
+	if options.Contents == "" && source != nil && !source.RenderAnnotations() {
+		options.Contents = ofdgo.PrintContentsDocument
+	}
 	var document *ofdgo.PrintDocument
 	var appliedExcelOpts xlsxPrintOptions
 	if sourceInput, ok := e.uneditedSheetXLSXPrintSource(); ok {
@@ -571,6 +574,7 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 			ofdgo.WithCompression(source.Compression()),
 			ofdgo.WithDPI(source.DPI()),
 			ofdgo.WithSVGPathMerge(source.SVGPathMerge()),
+			ofdgo.WithAnnotations(source.RenderAnnotations()),
 			ofdgo.WithFontDirs(dirs...),
 			ofdgo.WithFontFS(fonts...),
 		)
@@ -596,7 +600,7 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 // 返回: any 新纸面布局, error 状态、权限或排版错误
 func (e *businessEngine) layoutPrint(args []platformValue) (any, error) {
 	if e.printDocument == nil || len(args) == 0 {
-		return nil, fmt.Errorf("print document is not prepared")
+		return nil, fmt.Errorf("打印文档尚未准备就绪")
 	}
 	options, excelOpts, err := parsePrintOptionsFromJS(args[0])
 	if err != nil {
@@ -604,6 +608,9 @@ func (e *businessEngine) layoutPrint(args []platformValue) (any, error) {
 	}
 	if _, ok := e.uneditedSheetXLSXPrintSource(); ok && excelOpts != e.printExcelOpts {
 		return e.preparePrint(args)
+	}
+	if options.Contents == "" && e.currentSession != nil && e.currentSession.Renderer != nil && !e.currentSession.Renderer.RenderAnnotations() {
+		options.Contents = ofdgo.PrintContentsDocument
 	}
 	ctx := e.operationContext()
 	if len(args) > 1 {
@@ -629,7 +636,7 @@ func (e *businessEngine) layoutPrint(args []platformValue) (any, error) {
 // 返回: any 内嵌资源的SVG纸面, error 状态或渲染错误
 func (e *businessEngine) printSide(args []platformValue) (any, error) {
 	if e.printDocument == nil || len(args) == 0 {
-		return nil, fmt.Errorf("print document is not prepared")
+		return nil, fmt.Errorf("打印文档尚未准备就绪")
 	}
 	ctx := e.operationContext()
 	if len(args) > 1 {
@@ -649,7 +656,7 @@ func (e *businessEngine) printSide(args []platformValue) (any, error) {
 // 返回: any 图像字节、媒体类型及像素宽高, error 状态、参数或渲染错误
 func (e *businessEngine) printSideImage(args []platformValue) (any, error) {
 	if e.printDocument == nil || len(args) == 0 {
-		return nil, fmt.Errorf("print document is not prepared")
+		return nil, fmt.Errorf("打印文档尚未准备就绪")
 	}
 	side := args[0].Int()
 	dpi := 0.0
@@ -708,7 +715,7 @@ func (e *businessEngine) printSideImage(args []platformValue) (any, error) {
 		}
 		err = gfxgo.EncodeJPEGContext(ctx, &output, img, gfxgo.JPEGEncodeOptions{Quality: q, ExtraSegments: webuiJPEGExtraSegments})
 	default:
-		return nil, fmt.Errorf("unsupported print image format %q", format)
+		return nil, fmt.Errorf("不支持的打印图像格式%q", format)
 	}
 	if err != nil {
 		return nil, err
@@ -722,7 +729,7 @@ func (e *businessEngine) printSideImage(args []platformValue) (any, error) {
 // 返回: any 结果及媒体类型, error 状态或输出错误
 func (e *businessEngine) printHTML(args []platformValue) (any, error) {
 	if e.printDocument == nil {
-		return nil, fmt.Errorf("print document is not prepared")
+		return nil, fmt.Errorf("打印文档尚未准备就绪")
 	}
 	title := ""
 	if len(args) > 0 {
@@ -734,7 +741,7 @@ func (e *businessEngine) printHTML(args []platformValue) (any, error) {
 		}
 	}
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
-		return nil, fmt.Errorf("missing output callback")
+		return nil, fmt.Errorf("缺少输出回调函数")
 	}
 	ctx := e.operationContext()
 	if len(args) > 1 && !isNilValue(args[1]) {
@@ -757,7 +764,7 @@ func (e *businessEngine) printHTML(args []platformValue) (any, error) {
 // 返回: any 结果及媒体类型, error 状态、格式或输出错误
 func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 	if e.printDocument == nil {
-		return nil, fmt.Errorf("print document is not prepared")
+		return nil, fmt.Errorf("打印文档尚未准备就绪")
 	}
 	format := "pdf"
 	if len(args) > 0 {
@@ -771,7 +778,7 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 		}
 	}
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
-		return nil, fmt.Errorf("missing output callback")
+		return nil, fmt.Errorf("缺少输出回调函数")
 	}
 	ctx := e.operationContext()
 	if len(args) > 1 && !isNilValue(args[1]) {
@@ -793,7 +800,7 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 		mime = "application/oxps"
 		err = e.printDocument.WriteOpenXPS(ctx, writer)
 	default:
-		return nil, fmt.Errorf("unsupported print export format %q", format)
+		return nil, fmt.Errorf("不支持的打印导出格式%q", format)
 	}
 	if err != nil {
 		return nil, err

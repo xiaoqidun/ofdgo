@@ -716,9 +716,22 @@ class BrowserWorker {
 		}
 		this.worker.onmessage = event => {
 			const msg = event.data;
-			if (this.closed || msg.type === "module") return;
+			if (msg.type === "module") return;
+			if (this.closed) {
+				if (!msg.type) revokeResponseBlobImages(msg.data);
+				return;
+			}
 			if (!this.shared && msg.engineID && msg.engineID !== this.engineID) {
 				if (!msg.type) revokeResponseBlobImages(msg.data);
+				return;
+			}
+			if (this.shared && !msg.type && msg.engineID && !this.sessions.has(msg.engineID)) {
+				const key = requestKey(this, msg);
+				this.releaseCancelSlot(key);
+				this.canceledIDs.delete(key);
+				revokeResponseBlobImages(msg.data);
+				engineScheduler.complete(this, msg);
+				engineScheduler.drain();
 				return;
 			}
 			if (!msg.type && msg.id != null) {
@@ -806,16 +819,23 @@ class BrowserWorker {
 	}
 
 	receive(event) {
-		if (!event.data.engineID && !["progress", "exit"].includes(event.data.type)) return;
-		if (!this.shared) {
-			if (event.data.engineID && event.data.engineID !== this.engineID) return;
-			this.onmessage?.(event);
+		const msg = event.data;
+		if (!msg.engineID && !["progress", "exit"].includes(msg.type)) {
+			if (!msg.type) revokeResponseBlobImages(msg.data);
 			return;
 		}
-		if (event.data.type === "closed") {
-			if (!this.closingSessions.delete(event.data.engineID)) return;
-			const prefix = `${event.data.engineID}:`;
-			for (const [key, data] of this.operations) if (data.engineID === event.data.engineID) {
+		if (!this.shared) {
+			if (msg.engineID && msg.engineID !== this.engineID || !this.onmessage) {
+				if (!msg.type) revokeResponseBlobImages(msg.data);
+				return;
+			}
+			this.onmessage(event);
+			return;
+		}
+		if (msg.type === "closed") {
+			if (!this.closingSessions.delete(msg.engineID)) return;
+			const prefix = `${msg.engineID}:`;
+			for (const [key, data] of this.operations) if (data.engineID === msg.engineID) {
 				this.releaseCancelSlot(key);
 				this.canceledIDs.delete(key);
 				this.requests.delete(key);
@@ -830,8 +850,15 @@ class BrowserWorker {
 			if (!this.sessions.size && !this.closingSessions.size) this.terminate();
 			return;
 		}
-		const targets = event.data.engineID ? [this.sessions.get(event.data.engineID)] : [...this.sessions.values()];
-		for (const session of targets) session?.receive(event);
+		const targets = msg.engineID ? [this.sessions.get(msg.engineID)] : [...this.sessions.values()];
+		let delivered = false;
+		for (const session of targets) {
+			if (session && !session.closed) {
+				delivered = true;
+				session.receive(event);
+			}
+		}
+		if (!delivered && !msg.type) revokeResponseBlobImages(msg.data);
 	}
 
 	fail(name, event) {
@@ -970,10 +997,13 @@ class BrowserSession {
 	}
 
 	receive(event) {
-		if (this.closed) return;
+		if (this.closed || !this.onmessage) {
+			if (!event.data?.type) revokeResponseBlobImages(event.data?.data);
+			return;
+		}
 		if (event.data.id != null && !event.data.type) this.requests.delete(event.data.id);
 		if (event.data.type === "exit") this.terminate();
-		this.onmessage?.(event);
+		this.onmessage(event);
 	}
 
 	postMessage(data, transfer) {
@@ -1042,7 +1072,8 @@ class BrowserEngine {
 			}
 			const finished = data.id != null && !data.type;
 			if (finished) this.requests.delete(data.id);
-			this.onmessage?.(event);
+			if (!this.closed && this.onmessage) this.onmessage(event);
+			else if (!data.type) revokeResponseBlobImages(data.data);
 			if (finished) this.dispatchPages();
 		};
 		this.primary.onerror = event => {
@@ -1419,10 +1450,16 @@ class BrowserEngine {
 				}
 				if (data.type) return;
 				const request = slot.pending.get(data.id);
-				if (!request) return;
+				if (!request || this.closed || !this.slots.has(slot)) {
+					revokeResponseBlobImages(data.data);
+					return;
+				}
 				slot.pending.delete(data.id);
 				if (data.ok) request.resolve(data);
-				else request.reject(Object.assign(new Error(data.error), {code:data.code, name:data.canceled ? "AbortError" : "Error"}));
+				else {
+					revokeResponseBlobImages(data.data);
+					request.reject(Object.assign(new Error(data.error), {code:data.code, name:data.canceled ? "AbortError" : "Error"}));
+				}
 			};
 			worker.onerror = worker.onmessageerror = () => this.closeSlot(slot, new Error("页面加载失败"));
 		});
@@ -1680,7 +1717,7 @@ class BrowserEngine {
 			});
 		}).then(async result => {
 			active.callID = null;
-			if (active.canceled || revision !== this.revision) {
+			if (active.canceled || revision !== this.revision || this.closed) {
 				revokeResponseBlobImages(result?.data);
 				throw new DOMException("页面加载已取消", "AbortError");
 			}
@@ -1701,7 +1738,7 @@ class BrowserEngine {
 								id => { active.primaryCallID = id; },
 							);
 							active.primaryCallID = null;
-							if (active.canceled || revision !== this.revision) {
+							if (active.canceled || revision !== this.revision || this.closed) {
 								revokeResponseBlobImages(result?.data);
 								throw new DOMException("页面加载已取消", "AbortError");
 							}
@@ -1709,7 +1746,7 @@ class BrowserEngine {
 							if (hasAnnotations && patch?.data && "annotations" in patch.data) result.data.annotations = patch.data.annotations;
 						} catch (patchError) {
 							active.primaryCallID = null;
-							if (active.canceled || revision !== this.revision || patchError?.name === "AbortError") {
+							if (active.canceled || revision !== this.revision || this.closed || patchError?.name === "AbortError") {
 								revokeResponseBlobImages(result?.data);
 								throw patchError?.name === "AbortError" ? patchError : new DOMException("页面加载已取消", "AbortError");
 							}
@@ -1729,7 +1766,8 @@ class BrowserEngine {
 				slot.pages.add(slot.lastPage);
 				if (slot.pages.size > 16) slot.pages.delete(slot.pages.values().next().value);
 			}
-			if (!this.closed) this.onmessage?.({data: {...result, engineID:this.engineID, id: data.id}});
+			if (!this.closed && this.onmessage) this.onmessage({data: {...result, engineID:this.engineID, id: data.id}});
+			else revokeResponseBlobImages(result?.data);
 		}).catch(error => {
 			if (!this.closed && revision === this.revision && !active.canceled && error.name !== "AbortError") {
 				this.closeSlot(slot, error);
@@ -2669,9 +2707,13 @@ export async function aiStream(req, onLine, signal) {
 			}
 			signal?.addEventListener("abort", onAbort, { once: true });
 			aiStreamListeners.set(id, payload => {
+				if (settled) return;
 				if (payload.type === "lines" && Array.isArray(payload.lines)) {
 					try {
-						for (const line of payload.lines) onLine(line || "");
+						for (const line of payload.lines) {
+							if (settled) break;
+							onLine(line || "");
+						}
 					} catch (err) {
 						nativeHost.notify("intelligence.cancel", { id });
 						finish(err);

@@ -89,7 +89,7 @@ var svgNamedColors = map[string]string{
 
 // SVGOptions 配置原生SVG转OFD矢量导入选项
 type SVGOptions struct {
-	Font string `json:"font,omitempty"`
+	Font string
 }
 
 // svgNode 表示解析后的轻量SVG元素树节点

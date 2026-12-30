@@ -76,19 +76,19 @@ type OOXRevocationCheckFunc func(ctx context.Context, req OOXRevocationRequest) 
 // SignatureVerifyOptions非nil时导入阶段将执行X.509证书链与TSA时间戳证书链校验（传入空结构体时使用系统信任根）
 // SignatureRevocationVerifier非nil时导入阶段将执行数字签名证书链CRL/OCSP吊销状态校验
 type OOXImportOptions struct {
-	ExcelFitToWidth             int                    `json:"excelFitToWidth,omitempty"`
-	ExcelAutoLandscape          bool                   `json:"excelAutoLandscape,omitempty"`
-	ExcelShowGridLines          *bool                  `json:"excelShowGridLines,omitempty"`
-	ExcelEvaluateAutoFilter     bool                   `json:"excelEvaluateAutoFilter,omitempty"`
-	ExcelEvaluateFormulasOnOpen bool                   `json:"excelEvaluateFormulasOnOpen,omitempty"`
-	ExcelSheetLayout            OOXSheetLayout         `json:"excelSheetLayout,omitempty"`
-	SourceFileName              string                 `json:"sourceFileName,omitempty"`
-	SheetFilter                 []string               `json:"sheetFilter,omitempty"`
-	IncludeNotesSlides          bool                   `json:"includeNotesSlides,omitempty"`
-	RevisionMode                string                 `json:"revisionMode,omitempty"`
-	ShowComments                *bool                  `json:"showComments,omitempty"`
-	SignatureVerifyOptions      *x509.VerifyOptions    `json:"-"`
-	SignatureRevocationVerifier OOXRevocationCheckFunc `json:"-"`
+	ExcelFitToWidth             int
+	ExcelAutoLandscape          bool
+	ExcelShowGridLines          *bool
+	ExcelEvaluateAutoFilter     bool
+	ExcelEvaluateFormulasOnOpen bool
+	ExcelSheetLayout            OOXSheetLayout
+	SourceFileName              string
+	SheetFilter                 []string
+	IncludeNotesSlides          bool
+	RevisionMode                string
+	ShowComments                *bool
+	SignatureVerifyOptions      *x509.VerifyOptions
+	SignatureRevocationVerifier OOXRevocationCheckFunc
 }
 
 // ImportedSignature 描述外部文档导入时校验提取的数字签名摘要与证书链/时间戳状态
@@ -115,9 +115,9 @@ type ImportedSignature struct {
 
 // OOXExportOptions 配置DOCX、XLSX、PPTX导出的版面模式与资源策略
 type OOXExportOptions struct {
-	LayoutMode      OOXLayoutMode `json:"layoutMode,omitempty"`
-	EmbedFonts      bool          `json:"embedFonts,omitempty"`
-	PreserveVectors *bool         `json:"preserveVectors,omitempty"`
+	LayoutMode      OOXLayoutMode
+	EmbedFonts      bool
+	PreserveVectors *bool
 }
 
 // cloneX509VerifyOptions 深拷贝X.509证书链校验选项以隔离证书池与用途切片引用

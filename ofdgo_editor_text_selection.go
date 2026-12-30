@@ -1217,6 +1217,7 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 	if err := e.editCompositeObjects(page, *selection.Root, selection.Indexes, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
 		for i, node := range nodes {
 			if selection.Indexes[i] != first.Index {
+				removeCompositeStates(node.owner.states, node.node)
 				node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
 				continue
 			}

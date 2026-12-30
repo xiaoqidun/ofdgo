@@ -324,12 +324,19 @@ func verifySignatureOCSP(raw, cert, issuer []byte, at time.Time, maxAge time.Dur
 		var data struct {
 			Version    int `asn1:"optional,explicit,tag:0"`
 			Responder  asn1.RawValue
-			ProducedAt time.Time `asn1:"generalized"`
+			ProducedAt asn1.RawValue
 			Responses  []asn1.RawValue
 			Extensions []pkix.Extension `asn1:"optional,explicit,tag:1"`
 		}
 		rest, err = asn1.Unmarshal(basic.TBSResponseData.FullBytes, &data)
 		if err != nil || len(rest) != 0 || data.Version != 0 {
+			return fmt.Errorf("invalid OCSP response data")
+		}
+		if data.ProducedAt.Class != asn1.ClassUniversal || data.ProducedAt.Tag != asn1.TagGeneralizedTime || data.ProducedAt.IsCompound {
+			return fmt.Errorf("invalid OCSP response data")
+		}
+		producedAt, err := asn1Time(data.ProducedAt)
+		if err != nil {
 			return fmt.Errorf("invalid OCSP response data")
 		}
 		for _, ext := range data.Extensions {
@@ -373,7 +380,7 @@ func verifySignatureOCSP(raw, cert, issuer []byte, at time.Time, maxAge time.Dur
 				return fmt.Errorf("unauthorized OCSP responder")
 			}
 		}
-		if len(responder.UnhandledCriticalExtensions) != 0 || !timeInRange(at, responder.NotBefore, responder.NotAfter) || !timeInRange(data.ProducedAt, responder.NotBefore, responder.NotAfter) {
+		if len(responder.UnhandledCriticalExtensions) != 0 || !timeInRange(at, responder.NotBefore, responder.NotAfter) || !timeInRange(producedAt, responder.NotBefore, responder.NotAfter) {
 			return fmt.Errorf("OCSP responder certificate not valid")
 		}
 		if err := verifyOCSPResponseSignature(responder, sigMethod, basic.SignatureAlgorithm, basic.TBSResponseData.FullBytes, basic.Signature.RightAlign()); err != nil {
@@ -384,7 +391,7 @@ func verifySignatureOCSP(raw, cert, issuer []byte, at time.Time, maxAge time.Dur
 			return err
 		}
 		result.ThisUpdate, result.NextUpdate, result.RevokedAt = thisUpdate, nextUpdate, revokedAt
-		if !signatureEvidenceFresh(thisUpdate, nextUpdate, at, maxAge) || data.ProducedAt.After(at) || data.ProducedAt.Before(thisUpdate) {
+		if !signatureEvidenceFresh(thisUpdate, nextUpdate, at, maxAge) || producedAt.After(at) || producedAt.Before(thisUpdate) {
 			return fmt.Errorf("stale or future OCSP response")
 		}
 		switch status {
@@ -537,9 +544,13 @@ func parseOCSPSingleResponse(responses []asn1.RawValue, cert, issuer *smx509.Cer
 	for _, extra := range hit[3:] {
 		switch {
 		case extra.Class == asn1.ClassContextSpecific && extra.Tag == 0:
-			var t time.Time
-			rest, err := asn1.Unmarshal(extra.Bytes, &t)
-			if err != nil || len(rest) != 0 {
+			var rawTime asn1.RawValue
+			rest, err := asn1.Unmarshal(extra.Bytes, &rawTime)
+			if err != nil || len(rest) != 0 || !extra.IsCompound || rawTime.Class != asn1.ClassUniversal || rawTime.Tag != asn1.TagGeneralizedTime || rawTime.IsCompound {
+				return 0, time.Time{}, time.Time{}, time.Time{}, fmt.Errorf("invalid OCSP nextUpdate")
+			}
+			t, err := asn1Time(rawTime)
+			if err != nil {
 				return 0, time.Time{}, time.Time{}, time.Time{}, fmt.Errorf("invalid OCSP nextUpdate")
 			}
 			nextUpdate = t

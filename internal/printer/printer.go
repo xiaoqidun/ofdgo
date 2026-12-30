@@ -36,19 +36,18 @@ import (
 
 // 虚拟打印服务默认监听地址、名称、端点路径、运行模式与协议头上限
 const (
-	DefaultListenAddr      = "127.0.0.1:8631"
-	DefaultName            = "OFDGo Virtual Printer"
-	IPPPath                = "/ipp/print"
-	ModeStandalone         = "standalone"
-	ModeDesktop            = "desktop"
-	headerPrinterMode      = "X-OFDGo-Printer"
-	maxRetainedJobs        = 64
-	maxPendingJobs         = 16
-	defaultConvertQueueCap = maxPendingJobs * 2
-	staleJobAgeSec         = 600
-	maxIPPHeaderBytes      = 1 << 20
-	spoolCopyBufSize       = 32 << 10
-	maxSaveNameAttempts    = 10000
+	DefaultListenAddr   = "127.0.0.1:8631"
+	DefaultName         = "OFDGo Virtual Printer"
+	IPPPath             = "/ipp/print"
+	ModeStandalone      = "standalone"
+	ModeDesktop         = "desktop"
+	headerPrinterMode   = "X-OFDGo-Printer"
+	maxRetainedJobs     = 64
+	maxConvertWorkers   = 16
+	staleJobAgeSec      = 600
+	maxIPPHeaderBytes   = 1 << 20
+	spoolCopyBufSize    = 32 << 10
+	maxSaveNameAttempts = 10000
 )
 
 // Options 配置纯Go无依赖IPP 2.0虚拟打印服务参数
@@ -118,22 +117,25 @@ type queuedJob struct {
 
 // Server 提供基于标准库net/http的IPP 2.0虚拟打印服务与异步OFD转换队列
 type Server struct {
-	options   Options
-	uuid      string
-	startedAt time.Time
-	tempDir   string
-	listener  net.Listener
-	httpSrv   *http.Server
-	ctx       context.Context
-	cancel    context.CancelFunc
-	queue     chan queuedJob
-	wg        sync.WaitGroup
-	reqWG     sync.WaitGroup
-	mu        sync.Mutex
-	nextJobID int32
-	jobs      map[int32]*jobState
-	jobOrder  []int32
-	closed    bool
+	options     Options
+	uuid        string
+	startedAt   time.Time
+	tempDir     string
+	listener    net.Listener
+	httpSrv     *http.Server
+	ctx         context.Context
+	cancel      context.CancelFunc
+	queueMu     sync.Mutex
+	queue       []queuedJob
+	queueHead   int
+	queueNotify chan struct{}
+	wg          sync.WaitGroup
+	reqWG       sync.WaitGroup
+	mu          sync.Mutex
+	nextJobID   int32
+	jobs        map[int32]*jobState
+	jobOrder    []int32
+	closed      bool
 }
 
 // ValidateListenAddr 校验并规范化host:port监听地址，端口需在1至65535之间
@@ -352,21 +354,21 @@ func Start(parent context.Context, options Options) (*Server, error) {
 	if workers <= 0 {
 		workers = min(max(runtime.GOMAXPROCS(0), 2), 4)
 	}
-	if workers > maxPendingJobs {
-		workers = maxPendingJobs
+	if workers > maxConvertWorkers {
+		workers = maxConvertWorkers
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
-		options:   options,
-		uuid:      stableUUID(options.Name),
-		startedAt: time.Now(),
-		tempDir:   tempDir,
-		listener:  listener,
-		ctx:       ctx,
-		cancel:    cancel,
-		queue:     make(chan queuedJob, defaultConvertQueueCap),
-		nextJobID: 1,
-		jobs:      make(map[int32]*jobState),
+		options:     options,
+		uuid:        stableUUID(options.Name),
+		startedAt:   time.Now(),
+		tempDir:     tempDir,
+		listener:    listener,
+		ctx:         ctx,
+		cancel:      cancel,
+		queueNotify: make(chan struct{}, 1),
+		nextJobID:   1,
+		jobs:        make(map[int32]*jobState),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
@@ -439,6 +441,10 @@ func (s *Server) Close() error {
 	err := s.httpSrv.Close()
 	s.reqWG.Wait()
 	s.wg.Wait()
+	s.queueMu.Lock()
+	s.queue = nil
+	s.queueHead = 0
+	s.queueMu.Unlock()
 	_ = os.RemoveAll(s.tempDir)
 	return err
 }

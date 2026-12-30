@@ -504,15 +504,21 @@ func ooxEncodeExportImage(ctx context.Context, img image.Image, rawBytes []byte,
 	return nil, "", false
 }
 
-// ooxApplyClipMaskToImage 使用矢量裁剪路径在目标像素分辨率下离屏预裁剪图像并按压缩档位编码
-// 入参: ctx 取消上下文, src 源图像, imgBoundsPt 图像在页面中的位置框pt, clipPathPt 页面坐标系裁剪路径pt, limitRect 可选可见区域限制框pt, comp 压缩选项
+// ooxApplyClipMaskToTransformedImage 使用仿射变换与矢量裁剪路径离屏预裁剪图像并按等比缩放编码
+// 入参: ctx 取消上下文, src 源图像, unitToPagePt 单位图像空间[0,1]x[0,1]到页面pt空间的仿射变换, clipPathPt 页面坐标系裁剪路径pt（可为空）, clipRule 裁剪填充规则, limitRect 可选可见区域限制框pt, comp 压缩选项
 // 返回: []byte 裁剪后编码图像字节, string 最终格式名("png"/"jpeg"), gfxgo.Rect 裁剪后页面可见边界pt, bool 是否成功裁剪
-func ooxApplyClipMaskToImage(ctx context.Context, src image.Image, imgBoundsPt gfxgo.Rect, clipPathPt gfxgo.Path, limitRect gfxgo.Rect, comp CompressionOptions) ([]byte, string, gfxgo.Rect, bool) {
-	if src == nil || imgBoundsPt.Empty() || clipPathPt.Empty() {
+func ooxApplyClipMaskToTransformedImage(ctx context.Context, src image.Image, unitToPagePt gfxgo.Matrix, clipPathPt gfxgo.Path, clipRule gfxgo.FillRule, limitRect gfxgo.Rect, comp CompressionOptions) ([]byte, string, gfxgo.Rect, bool) {
+	if src == nil || unitToPagePt.IsZero() {
 		return nil, "", gfxgo.Rect{}, false
 	}
-	clipB := clipPathPt.Bounds()
-	vis := imgBoundsPt.Intersect(clipB)
+	imgWorld := gfxgo.RectXYWH(0, 0, 1, 1).Transform(unitToPagePt)
+	if imgWorld.Empty() {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	vis := imgWorld
+	if !clipPathPt.Empty() {
+		vis = vis.Intersect(clipPathPt.Bounds())
+	}
 	if !limitRect.Empty() {
 		vis = vis.Intersect(limitRect)
 	}
@@ -524,12 +530,23 @@ func ooxApplyClipMaskToImage(ctx context.Context, src image.Image, imgBoundsPt g
 	if srcSz.X <= 0 || srcSz.Y <= 0 {
 		return nil, "", gfxgo.Rect{}, false
 	}
-	natDPI := max(float64(srcSz.X)*72.0/max(imgBoundsPt.Width(), 1.0), float64(srcSz.Y)*72.0/max(imgBoundsPt.Height(), 1.0))
+	p := unitToPagePt.AffineParams()
+	imgW := max(math.Hypot(p[0], p[1]), 1.0)
+	imgH := max(math.Hypot(p[2], p[3]), 1.0)
+	natDPI := max(float64(srcSz.X)*72.0/imgW, float64(srcSz.Y)*72.0/imgH)
 	if natDPI < dpi {
 		dpi = max(natDPI, 72.0)
 	}
-	pxW := min(max(1, int(math.Ceil(vis.Width()*dpi/72.0))), 2400)
-	pxH := min(max(1, int(math.Ceil(vis.Height()*dpi/72.0))), 2400)
+	rawW := vis.Width() * dpi / 72.0
+	rawH := vis.Height() * dpi / 72.0
+	const maxClipDim = 2400.0
+	if maxSide := max(rawW, rawH); maxSide > maxClipDim {
+		s := maxClipDim / maxSide
+		rawW *= s
+		rawH *= s
+	}
+	pxW := max(1, int(math.Round(rawW)))
+	pxH := max(1, int(math.Round(rawH)))
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -538,9 +555,16 @@ func ooxApplyClipMaskToImage(ctx context.Context, src image.Image, imgBoundsPt g
 		return nil, "", gfxgo.Rect{}, false
 	}
 	rec := gfxgo.NewRecorder()
-	rec.PushClip(clipPathPt, gfxgo.FillNonZero)
-	rec.DrawImage(surf, imgBoundsPt, gfxgo.FilterAuto, 1.0)
-	rec.PopClip()
+	if !clipPathPt.Empty() {
+		rec.PushClip(clipPathPt, clipRule)
+	}
+	rec.Save()
+	rec.Concat(unitToPagePt)
+	rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, 1, 1), gfxgo.FilterAuto, 1.0)
+	rec.Restore()
+	if !clipPathPt.Empty() {
+		rec.PopClip()
+	}
 	scene := rec.Finish()
 	rgba, err := gfxgo.RenderImage(ctx, scene, pxW, pxH, gfxgo.RenderOptions{
 		Transform: gfxgo.Scale(float64(pxW)/vis.Width(), float64(pxH)/vis.Height()).Mul(gfxgo.Translate(-vis.Min.X, -vis.Min.Y)),
@@ -553,6 +577,17 @@ func ooxApplyClipMaskToImage(ctx context.Context, src image.Image, imgBoundsPt g
 		return nil, "", gfxgo.Rect{}, false
 	}
 	return data, format, vis, true
+}
+
+// ooxApplyClipMaskToImage 使用矢量裁剪路径在目标像素分辨率下离屏预裁剪图像并按压缩档位编码
+// 入参: ctx 取消上下文, src 源图像, imgBoundsPt 图像在页面中的位置框pt, clipPathPt 页面坐标系裁剪路径pt, clipRule 裁剪填充规则, limitRect 可选可见区域限制框pt, comp 压缩选项
+// 返回: []byte 裁剪后编码图像字节, string 最终格式名("png"/"jpeg"), gfxgo.Rect 裁剪后页面可见边界pt, bool 是否成功裁剪
+func ooxApplyClipMaskToImage(ctx context.Context, src image.Image, imgBoundsPt gfxgo.Rect, clipPathPt gfxgo.Path, clipRule gfxgo.FillRule, limitRect gfxgo.Rect, comp CompressionOptions) ([]byte, string, gfxgo.Rect, bool) {
+	if src == nil || imgBoundsPt.Empty() || clipPathPt.Empty() {
+		return nil, "", gfxgo.Rect{}, false
+	}
+	unitToPagePt := gfxgo.Translate(imgBoundsPt.Min.X, imgBoundsPt.Min.Y).Mul(gfxgo.Scale(imgBoundsPt.Width(), imgBoundsPt.Height()))
+	return ooxApplyClipMaskToTransformedImage(ctx, src, unitToPagePt, clipPathPt, clipRule, limitRect, comp)
 }
 
 // ooxIsEastAsiaFontFamily 判断规范化字族名是否属于东亚中文字族

@@ -1409,7 +1409,26 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		if removed == nil {
 			removed = make(map[string]bool, len(reader.deleted))
 		}
-		maps.Copy(removed, reader.deleted)
+		alive := make(map[string]bool, len(reader.files)+len(parts))
+		for name := range reader.files {
+			alive[cleanPackagePath(name)] = true
+		}
+		for name, data := range parts {
+			if data != nil || generated[name].staged != nil {
+				alive[cleanPackagePath(name)] = true
+			}
+		}
+		for name, ok := range reader.deleted {
+			if ok && !alive[cleanPackagePath(name)] {
+				removed[name] = true
+			}
+		}
+	}
+	for name, data := range parts {
+		if data != nil || generated[name].staged != nil {
+			delete(removed, name)
+			delete(removed, cleanPackagePath(name))
+		}
 	}
 	remaining := maps.Clone(reader.files)
 	if remaining == nil {

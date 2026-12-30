@@ -43,6 +43,9 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// ooxPDFImageCacheMaxBytes 限制PDF直连导出会话内单次图像编码缓存的常驻内存字节预算
+const ooxPDFImageCacheMaxBytes = 64 << 20
+
 // ooxPDFImageCacheKey 区分直连PDF导出Office时的图像对象引用、资源键、模板填充色、目标像素、透明度与压缩配置
 type ooxPDFImageCacheKey struct {
 	ref         pdfgo.Reference
@@ -142,22 +145,32 @@ type ooxPDFTTCFaceEntry struct {
 
 // ooxPDFDirectCache 在单次PDF直连Office导出会话中并发安全复用图像编码、父节点索引与嵌入式字体集合
 type ooxPDFDirectCache struct {
-	imagesMu        sync.Mutex
-	images          map[ooxPDFImageCacheKey]ooxExportImageEntry
-	inflight        map[ooxPDFImageCacheKey]*ooxPDFImageCacheCall
-	semParents      map[*pdfgo.SemanticNode]*pdfgo.SemanticNode
-	ttcFacesMu      sync.Mutex
-	ttcFaces        map[ooxPDFTTCFaceCacheKey]ooxPDFTTCFaceEntry
-	toUniMu         sync.Mutex
-	toUniCache      map[*pdfgo.Font]map[rune]uint16
-	embedFontMu     sync.Mutex
-	streamEmbedMode bool
-	embedRawAgg     map[[32]byte]*ooxPDFEmbedRawAgg
-	embedSlotByRaw  map[ooxPDFEmbedRawStyleKey]*ooxPDFEmbedSlotRec
-	embedSlotOwner  map[ooxPDFEmbedSlotKey][32]byte
-	embedSlotOrder  []*ooxPDFEmbedSlotRec
-	embedDropped    map[ooxPDFEmbedRawStyleKey]bool
-	embedFonts      []ooxExportEmbeddedFont
+	imagesMu          sync.Mutex
+	images            map[ooxPDFImageCacheKey]ooxExportImageEntry
+	imageOrder        []ooxPDFImageCacheKey
+	imagesBytes       int64
+	imageMaxBytes     int64
+	inflight          map[ooxPDFImageCacheKey]*ooxPDFImageCacheCall
+	semParents        map[*pdfgo.SemanticNode]*pdfgo.SemanticNode
+	targetFormat      string
+	pageRefToLocal    map[pdfgo.Reference]int
+	selectedPages     []*pdfgo.Page
+	pageBookmarks     map[int]string
+	pageSheetNames    map[int]string
+	internalTargetMu  sync.Mutex
+	internalTargetTop map[int]float64
+	ttcFacesMu        sync.Mutex
+	ttcFaces          map[ooxPDFTTCFaceCacheKey]ooxPDFTTCFaceEntry
+	toUniMu           sync.Mutex
+	toUniCache        map[*pdfgo.Font]map[rune]uint16
+	embedFontMu       sync.Mutex
+	streamEmbedMode   bool
+	embedRawAgg       map[[32]byte]*ooxPDFEmbedRawAgg
+	embedSlotByRaw    map[ooxPDFEmbedRawStyleKey]*ooxPDFEmbedSlotRec
+	embedSlotOwner    map[ooxPDFEmbedSlotKey][32]byte
+	embedSlotOrder    []*ooxPDFEmbedSlotRec
+	embedDropped      map[ooxPDFEmbedRawStyleKey]bool
+	embedFonts        []ooxExportEmbeddedFont
 }
 
 // ooxPDFSemTextMeta 保存单条文本节点从PDF语义结构树解析出的标题级别、列表标记与嵌套深度及表格单元格归属
@@ -647,10 +660,10 @@ func ooxPDFDictTextString(pr *pdfgo.Reader, dict pdfgo.Dictionary, key pdfgo.Nam
 	return strings.TrimSpace(decoded)
 }
 
-// ooxExtractPDFPageAnnotations 单遍扫描PDF页面注解同步提取Link外部超链接与文本/高亮批注
-// 入参: ctx 取消上下文, pr PDF阅读器, page 目标页面, pageMat 页面pt变换矩阵
-// 返回: []ooxLinkPt 外部链接热区切片, []ooxExtractedComment 页面批注切片, error 取消错误
-func ooxExtractPDFPageAnnotations(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, pageMat pdfgo.Matrix) ([]ooxLinkPt, []ooxExtractedComment, error) {
+// ooxExtractPDFPageAnnotationsWithCache 单遍扫描PDF页面注解提取外部URI、内部Dest/GoTo跳转链接与批注，并按目标格式转换内部跳转目标
+// 入参: ctx 取消上下文, pr PDF阅读器, page 目标页面, pageMat 页面pt变换矩阵, cache 可选直连导出缓存（提供目标页索引与格式转换上下文）
+// 返回: []ooxLinkPt 链接热区切片, []ooxExtractedComment 页面批注切片, error 取消错误
+func ooxExtractPDFPageAnnotationsWithCache(ctx context.Context, pr *pdfgo.Reader, page *pdfgo.Page, pageMat pdfgo.Matrix, cache *ooxPDFDirectCache) ([]ooxLinkPt, []ooxExtractedComment, error) {
 	annots, err := page.AnnotationsContext(ctx)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -664,6 +677,62 @@ func ooxExtractPDFPageAnnotations(ctx context.Context, pr *pdfgo.Reader, page *p
 	baseURI, _ := pr.BaseURI()
 	var links []ooxLinkPt
 	var comments []ooxExtractedComment
+	resolveInternalLink := func(destObj pdfgo.Object, rect gfxgo.Rect) {
+		if destObj == nil || rect.Empty() {
+			return
+		}
+		dest, dErr := pr.ReadDestination(ctx, destObj)
+		if dErr != nil || dest.Page.Number <= 0 {
+			return
+		}
+		targetPageObj := page
+		localIdx := -1
+		if cache != nil && len(cache.pageRefToLocal) > 0 {
+			if idx, ok := cache.pageRefToLocal[dest.Page]; ok && idx >= 0 && idx < len(cache.selectedPages) {
+				localIdx = idx
+				targetPageObj = cache.selectedPages[idx]
+			} else {
+				return
+			}
+		} else if dest.Page != page.Reference {
+			targetPageObj = nil
+		}
+		var topPt float64
+		var hasTop bool
+		if targetPageObj != nil {
+			topPt, hasTop = ooxPDFDestTopPt(pr, targetPageObj, dest)
+		}
+		ofdDest := &Dest{
+			Type:   string(dest.Mode),
+			PageID: fmt.Sprintf("%d %d", dest.Page.Number, dest.Page.Generation),
+		}
+		if ofdDest.Type == "" {
+			ofdDest.Type = "XYZ"
+		}
+		if hasTop {
+			topMM := topPt * ooxMMPerPt
+			ofdDest.Top = &topMM
+		}
+		var uri string
+		if cache != nil && localIdx >= 0 {
+			switch cache.targetFormat {
+			case FormatPPTX:
+				uri = fmt.Sprintf("ppt/slides/slide%d.xml", localIdx+1)
+			case FormatDOCX:
+				if bmName := cache.pageBookmarks[localIdx]; bmName != "" {
+					uri = "#" + bmName
+					cache.recordInternalTarget(localIdx, topPt, hasTop)
+				}
+			case FormatXLSX:
+				shName := cache.pageSheetNames[localIdx]
+				if shName == "" {
+					shName = fmt.Sprintf("Page %d", localIdx+1)
+				}
+				uri = fmt.Sprintf("#'%s'!A1", strings.ReplaceAll(shName, "'", "''"))
+			}
+		}
+		links = append(links, ooxLinkPt{uri: uri, dest: ofdDest, rect: rect})
+	}
 	for _, an := range annots {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, nil, ctxErr
@@ -672,6 +741,10 @@ func ooxExtractPDFPageAnnotations(ctx context.Context, pr *pdfgo.Reader, page *p
 		p1 := pageMat.Apply(pdfgo.Point{X: an.Rect.XMax, Y: an.Rect.YMax})
 		rect := gfxgo.Rect{Min: gfxgo.Pt(min(p0.X, p1.X), min(p0.Y, p1.Y)), Max: gfxgo.Pt(max(p0.X, p1.X), max(p0.Y, p1.Y))}
 		if an.Subtype == "Link" {
+			if destObj, okDest := an.Dictionary["Dest"]; okDest && destObj != nil {
+				resolveInternalLink(destObj, rect)
+				continue
+			}
 			actObj, ok := an.Dictionary["A"]
 			if !ok {
 				continue
@@ -684,23 +757,26 @@ func ooxExtractPDFPageAnnotations(ctx context.Context, pr *pdfgo.Reader, page *p
 			if !ok {
 				continue
 			}
-			if sVal, _ := pr.Resolve(dict["S"]); sVal != pdfgo.Name("URI") {
-				continue
-			}
-			uVal, uErr := pr.Resolve(dict["URI"])
-			if uErr != nil {
-				continue
-			}
-			uStr, ok := uVal.(pdfgo.String)
-			if !ok || strings.TrimSpace(string(uStr)) == "" {
-				continue
-			}
-			uri := strings.TrimSpace(string(uStr))
-			if baseURI != "" && !strings.Contains(uri, "://") && !strings.HasPrefix(uri, "mailto:") {
-				uri = strings.TrimRight(baseURI, "/") + "/" + strings.TrimLeft(uri, "/")
-			}
-			if !rect.Empty() {
-				links = append(links, ooxLinkPt{uri: uri, rect: rect})
+			sVal, _ := pr.Resolve(dict["S"])
+			switch sVal {
+			case pdfgo.Name("URI"):
+				uVal, uErr := pr.Resolve(dict["URI"])
+				if uErr != nil {
+					continue
+				}
+				uStr, ok := uVal.(pdfgo.String)
+				if !ok || strings.TrimSpace(string(uStr)) == "" {
+					continue
+				}
+				uri := strings.TrimSpace(string(uStr))
+				if baseURI != "" && !strings.Contains(uri, "://") && !strings.HasPrefix(uri, "mailto:") {
+					uri = strings.TrimRight(baseURI, "/") + "/" + strings.TrimLeft(uri, "/")
+				}
+				if !rect.Empty() {
+					links = append(links, ooxLinkPt{uri: uri, rect: rect})
+				}
+			case pdfgo.Name("GoTo"):
+				resolveInternalLink(dict["D"], rect)
 			}
 			continue
 		}
@@ -1672,18 +1748,23 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 	var pageComments []ooxExtractedComment
 	if renderAnnotations {
 		var linkErr error
-		linksPt, pageComments, linkErr = ooxExtractPDFPageAnnotations(ctx, pr, page, pageMat)
+		linksPt, pageComments, linkErr = ooxExtractPDFPageAnnotationsWithCache(ctx, pr, page, pageMat, cache)
 		if linkErr != nil {
 			return nil, nil, linkErr
 		}
 	}
-	matchLink := func(b gfxgo.Rect) string {
+	matchLink := func(b gfxgo.Rect) (string, *Dest) {
 		for _, lk := range linksPt {
 			if ooxBoxCenterInRect(b, lk.rect) {
-				return lk.uri
+				var d *Dest
+				if lk.dest != nil {
+					cp := *lk.dest
+					d = &cp
+				}
+				return lk.uri, d
 			}
 		}
-		return ""
+		return "", nil
 	}
 	nodeHint := len(scene.Nodes)
 	texts := make([]ooxExtractedText, 0, min(max(nodeHint, 16), 2048))
@@ -1830,41 +1911,48 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 		}
 		return fv.sum, true
 	}
-	intersectClips := func(clips []pdfgo.SceneClip) (gfxgo.Rect, bool, bool, string, map[string]float64, gfxgo.Path) {
+	intersectClips := func(clips []pdfgo.SceneClip) (gfxgo.Rect, bool, bool, string, map[string]float64, gfxgo.Path, gfxgo.FillRule) {
 		if len(clips) == 0 {
-			return gfxgo.Rect{}, false, false, "", nil, gfxgo.Path{}
+			return gfxgo.Rect{}, false, false, "", nil, gfxgo.Path{}, gfxgo.FillNonZero
 		}
 		cur := pageRect
 		hasClip := false
 		presetGeom := ""
 		var adjVals map[string]float64
 		var nonRectPath gfxgo.Path
+		nonRectRule := gfxgo.FillNonZero
 		for _, cl := range clips {
 			gp, cb, ok := ooxPDFPathToGFX(cl.Path, pageMat)
 			if !ok {
-				return gfxgo.Rect{}, true, true, "", nil, gfxgo.Path{}
+				return gfxgo.Rect{}, true, true, "", nil, gfxgo.Path{}, gfxgo.FillNonZero
 			}
 			cur = cur.Intersect(cb)
 			hasClip = true
 			if cur.Empty() {
-				return gfxgo.Rect{}, true, true, "", nil, gfxgo.Path{}
+				return gfxgo.Rect{}, true, true, "", nil, gfxgo.Path{}, gfxgo.FillNonZero
 			}
 			if cl.Geometry != pdfgo.PathGeometryRect {
 				prName, isCust, isLn, _, _, _, cornerR := ooxClassifyGFXPath(gp, cb)
-				if !isLn && !isCust && (prName == "roundRect" || prName == "ellipse") {
+				if !isLn && !isCust && !cl.Path.EvenOdd && (prName == "roundRect" || prName == "ellipse") {
 					presetGeom = prName
 					if prName == "roundRect" && cornerR > 0 {
 						adjVals = map[string]float64{"adj": cornerR}
 					}
 					nonRectPath = gfxgo.Path{}
-				} else if isCust {
+					nonRectRule = gfxgo.FillNonZero
+				} else if isCust || cl.Path.EvenOdd {
 					nonRectPath = gp
+					if cl.Path.EvenOdd {
+						nonRectRule = gfxgo.FillEvenOdd
+					} else {
+						nonRectRule = gfxgo.FillNonZero
+					}
 					presetGeom = ""
 					adjVals = nil
 				}
 			}
 		}
-		return cur, hasClip, false, presetGeom, adjVals, nonRectPath
+		return cur, hasClip, false, presetGeom, adjVals, nonRectPath, nonRectRule
 	}
 	var walkNodes func(nodes []*pdfgo.SceneNode, groupAlpha float64) error
 	walkNodes = func(nodes []*pdfgo.SceneNode, groupAlpha float64) error {
@@ -1895,7 +1983,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				if st == nil {
 					continue
 				}
-				clipRect, hasClip, emptyClip, _, _, _ := intersectClips(node.Clips)
+				clipRect, hasClip, emptyClip, _, _, _, _ := intersectClips(node.Clips)
 				if emptyClip {
 					continue
 				}
@@ -1988,6 +2076,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 						return
 					}
 					order++
+					linkURI, linkDest := matchLink(segBounds)
 					rec := ooxExtractedText{
 						text:          segText,
 						bounds:        segBounds,
@@ -2003,7 +2092,8 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 						readDirection: readDir,
 						hScale:        hScale,
 						color:         clr,
-						linkURI:       matchLink(segBounds),
+						linkURI:       linkURI,
+						linkDest:      linkDest,
 						semHeading:    semMeta.heading,
 						semList:       semMeta.isList,
 						semListLevel:  semMeta.listLevel,
@@ -2158,7 +2248,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				if sp == nil || (!sp.Fill && !sp.Stroke) {
 					continue
 				}
-				clipRect, hasClip, emptyClip, _, _, _ := intersectClips(node.Clips)
+				clipRect, hasClip, emptyClip, _, _, _, _ := intersectClips(node.Clips)
 				if emptyClip {
 					continue
 				}
@@ -2226,6 +2316,10 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				if fillPaint == nil && stroke == nil {
 					continue
 				}
+				fillRule := gfxgo.FillNonZero
+				if sp.Path.EvenOdd {
+					fillRule = gfxgo.FillEvenOdd
+				}
 				order++
 				paths = append(paths, ooxExtractedPath{
 					bounds:      boundsPt,
@@ -2238,6 +2332,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 					rotation:    rotDeg,
 					cornerRatio: cornerRatio,
 					fill:        fillPaint,
+					fillRule:    fillRule,
 					stroke:      stroke,
 					order:       order,
 				})
@@ -2246,7 +2341,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				if sh == nil {
 					continue
 				}
-				clipRect, hasClip, emptyClip, _, _, _ := intersectClips(node.Clips)
+				clipRect, hasClip, emptyClip, _, _, _, _ := intersectClips(node.Clips)
 				if emptyClip {
 					continue
 				}
@@ -2299,20 +2394,26 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 				if boundsPt.Width() < 0.5 || boundsPt.Height() < 0.5 {
 					continue
 				}
-				clipRect, hasClip, emptyClip, presetGeom, adjVals, nonRectClip := intersectClips(node.Clips)
+				unitToPage := imgMat.Mul(pdfgo.Matrix{1, 0, 0, -1, 0, 1})
+				unitToPageGFX := gfxgo.Affine(unitToPage[0], unitToPage[1], unitToPage[2], unitToPage[3], unitToPage[4], unitToPage[5])
+				worldBounds := gfxgo.RectXYWH(0, 0, 1, 1).Transform(unitToPageGFX)
+				clipRect, hasClip, emptyClip, presetGeom, adjVals, nonRectClip, nonRectRule := intersectClips(node.Clips)
 				if emptyClip {
 					continue
 				}
 				origBounds := boundsPt
 				var crop gfxgo.Rect
-				visRect := boundsPt.Intersect(pageRect)
+				visRect := worldBounds.Intersect(pageRect)
 				if hasClip {
 					visRect = visRect.Intersect(clipRect)
 				}
 				if visRect.Empty() || visRect.Width() < 0.5 || visRect.Height() < 0.5 {
 					continue
 				}
-				if math.Abs(rotDeg) < 0.05 && !flipH && !flipV && nonRectClip.Empty() && (visRect.Min.X > boundsPt.Min.X+0.25 || visRect.Min.Y > boundsPt.Min.Y+0.25 || visRect.Max.X < boundsPt.Max.X-0.25 || visRect.Max.Y < boundsPt.Max.Y-0.25) {
+				rectClipped := visRect.Min.X > worldBounds.Min.X+0.25 || visRect.Min.Y > worldBounds.Min.Y+0.25 || visRect.Max.X < worldBounds.Max.X-0.25 || visRect.Max.Y < worldBounds.Max.Y-0.25
+				hasTransform := math.Abs(rotDeg) >= 0.05 || flipH || flipV
+				needClipRaster := !nonRectClip.Empty() || (hasTransform && rectClipped)
+				if !hasTransform && nonRectClip.Empty() && rectClipped {
 					crop = gfxgo.Rect{
 						Min: gfxgo.Pt((visRect.Min.X-boundsPt.Min.X)/boundsPt.Width(), (visRect.Min.Y-boundsPt.Min.Y)/boundsPt.Height()),
 						Max: gfxgo.Pt((visRect.Max.X-boundsPt.Min.X)/boundsPt.Width(), (visRect.Max.Y-boundsPt.Min.Y)/boundsPt.Height()),
@@ -2346,7 +2447,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 					ref = si.Image.Stream.Reference
 				}
 				resKey := si.Image.ResourceKey()
-				useCache := cache != nil && (ref.Number > 0 || resKey != "") && nonRectClip.Empty()
+				useCache := cache != nil && (ref.Number > 0 || resKey != "") && !needClipRaster
 				cacheKey := ooxPDFImageCacheKey{
 					ref:         ref,
 					resourceKey: resKey,
@@ -2431,7 +2532,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 						var rawBytes []byte
 						rawFmt := ""
 						needsResize := tw > 0 && th > 0 && (si.Image.Width > tw || si.Image.Height > th)
-						if !hasMask && nonRectClip.Empty() && rawInfo.IsJPEG && rawInfo.ColorSpaceName != "DeviceCMYK" && (comp.Mode != CompressionLossy || !needsResize) {
+						if !hasMask && !needClipRaster && rawInfo.IsJPEG && rawInfo.ColorSpaceName != "DeviceCMYK" && (comp.Mode != CompressionLossy || !needsResize) {
 							jpgRaw, jErr := si.Image.JPEGFileWithOptions(ctx, pdfgo.JPEGFileOptions{})
 							if jErr != nil {
 								if err := ctx.Err(); err != nil {
@@ -2472,11 +2573,24 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 								}
 							}
 						}
-						if !nonRectClip.Empty() && decoded != nil {
-							if clippedBytes, clippedFmt, clippedRect, okC := ooxApplyClipMaskToImage(ctx, decoded, origBounds, nonRectClip, visRect, comp); okC {
+						if needClipRaster && decoded != nil {
+							clipPath := nonRectClip
+							clipRule := nonRectRule
+							if clipPath.Empty() {
+								var rpb gfxgo.PathBuilder
+								rpb.AddRect(visRect)
+								clipPath = rpb.Build()
+								clipRule = gfxgo.FillNonZero
+							}
+							if clippedBytes, clippedFmt, clippedRect, okC := ooxApplyClipMaskToTransformedImage(ctx, decoded, unitToPageGFX, clipPath, clipRule, visRect, comp); okC {
 								data, imgFmt, okImg = clippedBytes, clippedFmt, true
 								boundsPt = clippedRect
+								rotDeg = 0
+								flipH = false
+								flipV = false
 								crop = gfxgo.Rect{}
+								presetGeom = ""
+								adjVals = nil
 							} else if err := ctx.Err(); err != nil {
 								return failCache(err)
 							}
@@ -2495,10 +2609,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 							if okImg && len(data) > 0 {
 								entry := ooxExportImageEntry{data: data, format: imgFmt, ok: true}
 								cacheCall.entry = entry
-								if cache.images == nil {
-									cache.images = make(map[ooxPDFImageCacheKey]ooxExportImageEntry)
-								}
-								cache.images[cacheKey] = entry
+								cache.putImageLocked(cacheKey, entry)
 							}
 							delete(cache.inflight, cacheKey)
 							cache.imagesMu.Unlock()
@@ -2514,6 +2625,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 					continue
 				}
 				order++
+				imgLinkURI, imgLinkDest := matchLink(boundsPt)
 				images = append(images, ooxExtractedImage{
 					bounds:       boundsPt,
 					rotation:     rotDeg,
@@ -2524,7 +2636,8 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 					adjustValues: adjVals,
 					data:         data,
 					format:       imgFmt,
-					linkURI:      matchLink(boundsPt),
+					linkURI:      imgLinkURI,
+					linkDest:     imgLinkDest,
 					order:        order,
 				})
 			}
@@ -2709,6 +2822,30 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 			})
 		}
 	}
+	var pageLinks []PageLink
+	if len(linksPt) > 0 {
+		pageLinks = make([]PageLink, 0, len(linksPt))
+		for _, lk := range linksPt {
+			if lk.rect.Empty() {
+				continue
+			}
+			var destCopy *Dest
+			if lk.dest != nil {
+				cp := *lk.dest
+				destCopy = &cp
+			}
+			pageLinks = append(pageLinks, PageLink{
+				Box: Box{
+					X: lk.rect.Min.X * ooxMMPerPt,
+					Y: lk.rect.Min.Y * ooxMMPerPt,
+					W: lk.rect.Width() * ooxMMPerPt,
+					H: lk.rect.Height() * ooxMMPerPt,
+				},
+				URI:  lk.uri,
+				Dest: destCopy,
+			})
+		}
+	}
 	ep := &ooxExtractedPage{
 		width:       pageW,
 		height:      pageH,
@@ -2718,6 +2855,7 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 		paths:       paths,
 		images:      images,
 		comments:    pageComments,
+		links:       pageLinks,
 		compression: options.Compression,
 		fallbackDPI: options.FallbackRasterDPI,
 		ooxExport:   options.OOXExport,
@@ -2750,52 +2888,101 @@ func ooxPDFDocProperties(pr *pdfgo.Reader) ooxgo.DocumentProperties {
 	return props
 }
 
-// ooxPDFDestTopPt 从PDF跳转目标参数计算目标页内距顶纵坐标（单位pt）
+// ooxPDFDestTopPt 从PDF跳转目标参数结合UserUnit、页面旋转与CropBox计算目标页内距顶纵坐标（单位pt）
 // 入参: pr PDF阅读器, page 目标PDF页面, dest 解析后的PDF目标
 // 返回: float64 距页面顶部纵坐标pt, bool 是否解析出有效纵坐标
 func ooxPDFDestTopPt(pr *pdfgo.Reader, page *pdfgo.Page, dest pdfgo.Destination) (float64, bool) {
 	if pr == nil || page == nil || len(dest.Parameters) == 0 {
 		return 0, false
 	}
-	var topObj pdfgo.Object
+	resolveNum := func(obj pdfgo.Object) (float64, bool) {
+		if obj == nil {
+			return 0, false
+		}
+		val, err := pr.Resolve(obj)
+		if err != nil {
+			return 0, false
+		}
+		var v float64
+		switch n := val.(type) {
+		case pdfgo.Real:
+			v = float64(n)
+		case pdfgo.Integer:
+			v = float64(n)
+		default:
+			return 0, false
+		}
+		if !finite(v) {
+			return 0, false
+		}
+		return v, true
+	}
+	pageMat, _, pageH := ooxPDFPageMatrixPt(page)
+	if !finite(pageH) || pageH <= 0 {
+		return 0, false
+	}
+	rot := ((page.Rotation % 360) + 360) % 360
+	clampY := func(y float64) (float64, bool) {
+		if !finite(y) {
+			return 0, false
+		}
+		return min(max(y, 0.0), pageH), true
+	}
 	switch dest.Mode {
 	case pdfgo.Name("XYZ"):
-		if len(dest.Parameters) >= 2 {
-			topObj = dest.Parameters[1]
+		var leftPDF, topPDF float64
+		var hasLeft, hasTop bool
+		if len(dest.Parameters) >= 1 {
+			leftPDF, hasLeft = resolveNum(dest.Parameters[0])
 		}
+		if len(dest.Parameters) >= 2 {
+			topPDF, hasTop = resolveNum(dest.Parameters[1])
+		}
+		if rot == 90 || rot == 270 {
+			if !hasLeft {
+				return 0, false
+			}
+			pt := pageMat.Apply(pdfgo.Point{X: leftPDF, Y: topPDF})
+			return clampY(pt.Y)
+		}
+		if !hasTop {
+			return 0, false
+		}
+		pt := pageMat.Apply(pdfgo.Point{X: leftPDF, Y: topPDF})
+		return clampY(pt.Y)
 	case pdfgo.Name("FitH"), pdfgo.Name("FitBH"):
-		topObj = dest.Parameters[0]
+		topPDF, ok := resolveNum(dest.Parameters[0])
+		if !ok || rot == 90 || rot == 270 {
+			return 0, false
+		}
+		pt := pageMat.Apply(pdfgo.Point{X: 0, Y: topPDF})
+		return clampY(pt.Y)
+	case pdfgo.Name("FitV"), pdfgo.Name("FitBV"):
+		leftPDF, ok := resolveNum(dest.Parameters[0])
+		if !ok || (rot != 90 && rot != 270) {
+			return 0, false
+		}
+		pt := pageMat.Apply(pdfgo.Point{X: leftPDF, Y: 0})
+		return clampY(pt.Y)
+	case pdfgo.Name("FitR"):
+		if len(dest.Parameters) < 4 {
+			return 0, false
+		}
+		x0, ok0 := resolveNum(dest.Parameters[0])
+		y0, ok1 := resolveNum(dest.Parameters[1])
+		x1, ok2 := resolveNum(dest.Parameters[2])
+		y1, ok3 := resolveNum(dest.Parameters[3])
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			return 0, false
+		}
+		p0 := pageMat.Apply(pdfgo.Point{X: x0, Y: y0})
+		p1 := pageMat.Apply(pdfgo.Point{X: x1, Y: y1})
+		p2 := pageMat.Apply(pdfgo.Point{X: x0, Y: y1})
+		p3 := pageMat.Apply(pdfgo.Point{X: x1, Y: y0})
+		return clampY(min(min(p0.Y, p1.Y), min(p2.Y, p3.Y)))
 	default:
 		return 0, false
 	}
-	if topObj == nil {
-		return 0, false
-	}
-	val, err := pr.Resolve(topObj)
-	if err != nil {
-		return 0, false
-	}
-	var topPDF float64
-	switch v := val.(type) {
-	case pdfgo.Real:
-		topPDF = float64(v)
-	case pdfgo.Integer:
-		topPDF = float64(v)
-	default:
-		return 0, false
-	}
-	if !finite(topPDF) {
-		return 0, false
-	}
-	crop := page.CropBox
-	if crop.XMax-crop.XMin <= 0 || crop.YMax-crop.YMin <= 0 {
-		crop = page.MediaBox
-	}
-	pageH := crop.YMax - crop.YMin
-	if pageH <= 0 {
-		return 0, false
-	}
-	return min(max(crop.YMax-topPDF, 0.0), pageH), true
 }
 
 // ooxPDFOutlineData 遍历PDF书签大纲构建规范化标题文本到层级（1至6）的映射及目标页书签列表
@@ -2879,7 +3066,22 @@ func ooxDirectWriteOptions(props ooxgo.DocumentProperties, comp CompressionOptio
 	return opts, cleanup
 }
 
-// convertPDFDirectFallbackToOFDOOX 在PDF转Office存在自定义字体源、兼容开关或OnPageText回调时经完整OFD导入与渲染链路透传全部配置
+// ooxBackendsAreDefault 判断给定后端组合是否完全等同于内置默认后端（任意自定义或显式置nil禁用均返回false）
+// 入参: b 渲染后端组合
+// 返回: bool 是否完全未改动默认后端
+func ooxBackendsAreDefault(b RenderBackends) bool {
+	def := defaultRenderBackends()
+	return sameBackend(b.FontResources, def.FontResources) &&
+		sameBackend(b.Fonts, def.Fonts) &&
+		sameBackend(b.Geometry, def.Geometry) &&
+		sameBackend(b.Compiler, def.Compiler) &&
+		sameBackend(b.Raster, def.Raster) &&
+		sameBackend(b.SVG, def.SVG) &&
+		sameBackend(b.PDF, def.PDF) &&
+		sameBackend(b.XPS, def.XPS)
+}
+
+// convertPDFDirectFallbackToOFDOOX 在PDF转Office存在自定义字体源、后端配置、兼容开关或OnPageText回调时经完整OFD导入与渲染链路透传全部配置
 // 入参: ctx 取消上下文, input PDF输入源, writer 输出流, format 目标Office格式, options 转换选项, parsedReaderOpts 已解析的阅读选项, effectiveCompat 合并后的兼容选项, password 解密口令, outPassword 输出加密口令, report 转换报告模板, progress 进度回调
 // 返回: ConvertReport 转换报告, error 转换错误
 func convertPDFDirectFallbackToOFDOOX(ctx context.Context, input *Input, writer io.Writer, format string, options ConvertOptions, parsedReaderOpts readerOptions, effectiveCompat CompatibilityOptions, password, outPassword []byte, report ConvertReport, progress func(string, int, int) error) (ConvertReport, error) {
@@ -3015,7 +3217,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if err := parsedReaderOpts.compatibility.Validate(); err != nil {
 		return report, err
 	}
-	probe := Renderer{renderAnnotations: true}
+	probe := Renderer{renderAnnotations: true, backends: defaultRenderBackends()}
 	defer probe.Close()
 	if len(options.RendererOptions) > 0 {
 		for _, opt := range options.RendererOptions {
@@ -3032,6 +3234,9 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 		if options.FallbackRasterDPI <= 0 && probe.dpi > 0 {
 			options.FallbackRasterDPI = probe.dpi
 		}
+	}
+	if options.Backends != nil {
+		WithRenderBackends(*options.Backends)(&probe)
 	}
 	if len(outPassword) == 0 {
 		if renPwd := extractRendererOutputPassword(options.RendererOptions); len(renPwd) > 0 {
@@ -3052,7 +3257,7 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	if effectiveCompat == (CompatibilityOptions{}) {
 		effectiveCompat = parsedReaderOpts.compatibility
 	}
-	if len(probe.fontDirs) > 0 || len(probe.fontFS) > 0 || probe.OnPageText != nil || effectiveCompat != (CompatibilityOptions{}) {
+	if len(probe.fontDirs) > 0 || len(probe.fontFS) > 0 || probe.OnPageText != nil || effectiveCompat != (CompatibilityOptions{}) || !ooxBackendsAreDefault(probe.backends) || probe.rasterDisabled {
 		return convertPDFDirectFallbackToOFDOOX(ctx, input, writer, format, options, parsedReaderOpts, effectiveCompat, password, outPassword, report, progress)
 	}
 	renderAnnotations := probe.renderAnnotations
@@ -3122,10 +3327,29 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 		}
 		semTree = nil
 	}
+	pageRefToLocal := make(map[pdfgo.Reference]int, len(indices))
+	selectedPages := make([]*pdfgo.Page, len(indices))
+	hasAnyAnnots := false
+	for pos, pIdx := range indices {
+		pg := allPages[pIdx]
+		selectedPages[pos] = pg
+		if pg != nil {
+			if pg.Reference.Number > 0 {
+				pageRefToLocal[pg.Reference] = pos
+			}
+			if pg.Dictionary != nil && pg.Dictionary["Annots"] != nil {
+				hasAnyAnnots = true
+			}
+		}
+	}
 	cache := &ooxPDFDirectCache{
 		images:         make(map[ooxPDFImageCacheKey]ooxExportImageEntry),
+		imageMaxBytes:  ooxPDFImageCacheMaxBytes,
 		inflight:       make(map[ooxPDFImageCacheKey]*ooxPDFImageCacheCall),
 		semParents:     ooxBuildSemParentIndex(semTree),
+		targetFormat:   format,
+		pageRefToLocal: pageRefToLocal,
+		selectedPages:  selectedPages,
 		embedRawAgg:    make(map[[32]byte]*ooxPDFEmbedRawAgg),
 		embedSlotByRaw: make(map[ooxPDFEmbedRawStyleKey]*ooxPDFEmbedSlotRec),
 		embedSlotOwner: make(map[ooxPDFEmbedSlotKey][32]byte),
@@ -3184,6 +3408,45 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	streamPPTX := format == FormatPPTX && len(indices) >= ooxStreamPageThreshold
 	streamXLSX := format == FormatXLSX && len(indices) >= ooxStreamPageThreshold
 	streamDOCX := format == FormatDOCX && (options.OOXExport.LayoutMode == OOXLayoutExact || len(indices) >= ooxStreamPageThreshold)
+	if format == FormatDOCX {
+		usedBM := make(map[string]bool, len(bookmarks)+len(indices))
+		pageBookmarks := make(map[int]string, len(indices))
+		for _, bm := range bookmarks {
+			sanitized := ooxSanitizeBookmarkName(bm.name, usedBM)
+			if bm.pageIdx >= 0 {
+				if _, exists := pageBookmarks[bm.pageIdx]; !exists {
+					pageBookmarks[bm.pageIdx] = sanitized
+				}
+			}
+		}
+		for pos := range indices {
+			if _, exists := pageBookmarks[pos]; !exists {
+				name := ooxSanitizeBookmarkName("pdf_page_"+strconv.Itoa(pos+1), usedBM)
+				pageBookmarks[pos] = name
+				if streamDOCX && hasAnyAnnots {
+					bookmarks = append(bookmarks, ooxDocxBookmarkTarget{name: name, pageIdx: pos})
+				}
+			}
+		}
+		cache.pageBookmarks = pageBookmarks
+		if !streamDOCX {
+			cache.internalTargetTop = make(map[int]float64)
+		}
+	} else if format == FormatXLSX {
+		pageSheets := make(map[int]string, len(indices))
+		usedSheets := make(map[string]bool, len(indices))
+		for pos := range indices {
+			rawTitle := ""
+			if pageOutlineTitles != nil {
+				rawTitle = pageOutlineTitles[pos]
+			}
+			if rawTitle == "" {
+				rawTitle = fmt.Sprintf("Page %d", pos+1)
+			}
+			pageSheets[pos] = ooxSanitizeXLSXSheetName(rawTitle, pos+1, usedSheets)
+		}
+		cache.pageSheetNames = pageSheets
+	}
 	cache.streamEmbedMode = options.OOXExport.EmbedFonts && (streamDOCX || streamPPTX)
 	var pptxStream *ooxPPTXStreamSession
 	var xlsxStream *ooxXLSXStreamSession
@@ -3546,7 +3809,31 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 		}
 	}
 	cache.images = nil
+	cache.imageOrder = nil
+	cache.imagesBytes = 0
 	cache.inflight = nil
+	if format == FormatDOCX && !streamDOCX && len(cache.internalTargetTop) > 0 {
+		existingPage := make(map[int]bool, len(bookmarks))
+		for _, bm := range bookmarks {
+			if bm.pageIdx >= 0 {
+				existingPage[bm.pageIdx] = true
+			}
+		}
+		targetPages := make([]int, 0, len(cache.internalTargetTop))
+		for pIdx := range cache.internalTargetTop {
+			if !existingPage[pIdx] && cache.pageBookmarks[pIdx] != "" {
+				targetPages = append(targetPages, pIdx)
+			}
+		}
+		slices.Sort(targetPages)
+		for _, pIdx := range targetPages {
+			bookmarks = append(bookmarks, ooxDocxBookmarkTarget{
+				name:    cache.pageBookmarks[pIdx],
+				pageIdx: pIdx,
+				topPt:   cache.internalTargetTop[pIdx],
+			})
+		}
+	}
 	var finalEmbedFonts []ooxExportEmbeddedFont
 	if options.OOXExport.EmbedFonts {
 		finalEmbedFonts = cache.finalizeEmbedFonts(ctx)
@@ -3606,6 +3893,68 @@ func convertPDFDirectToOOX(ctx context.Context, input *Input, size int64, writer
 	}
 	flushWarnings()
 	return report, writeErr
+}
+
+// putImageLocked 在持锁状态下向有界图像编码缓存写入条目并按字节预算FIFO淘汰最旧缓存
+// 入参: key 图像缓存键, entry 已编码图像缓存条目
+func (c *ooxPDFDirectCache) putImageLocked(key ooxPDFImageCacheKey, entry ooxExportImageEntry) {
+	if !entry.ok || len(entry.data) == 0 {
+		return
+	}
+	maxBytes := c.imageMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = ooxPDFImageCacheMaxBytes
+	}
+	entryBytes := int64(len(entry.data))
+	if entryBytes > maxBytes {
+		return
+	}
+	if c.images == nil {
+		c.images = make(map[ooxPDFImageCacheKey]ooxExportImageEntry)
+	}
+	if prev, exists := c.images[key]; exists {
+		c.imagesBytes -= int64(len(prev.data))
+		c.images[key] = entry
+		c.imagesBytes += entryBytes
+	} else {
+		c.images[key] = entry
+		c.imageOrder = append(c.imageOrder, key)
+		c.imagesBytes += entryBytes
+	}
+	for c.imagesBytes > maxBytes && len(c.imageOrder) > 0 {
+		oldest := c.imageOrder[0]
+		c.imageOrder = c.imageOrder[1:]
+		if oldest == key {
+			c.imageOrder = append(c.imageOrder, oldest)
+			break
+		}
+		if prev, ok := c.images[oldest]; ok {
+			delete(c.images, oldest)
+			c.imagesBytes -= int64(len(prev.data))
+		}
+	}
+	if len(c.imageOrder) == 0 {
+		c.imageOrder = nil
+	} else if cap(c.imageOrder) > 64 && len(c.imageOrder)*2 < cap(c.imageOrder) {
+		c.imageOrder = slices.Clone(c.imageOrder)
+	}
+}
+
+// recordInternalTarget 并发安全记录DOCX内部链接实际引用到的目标页与首选距顶纵坐标
+// 入参: localPage 目标局部零基页码, topPt 距页顶纵坐标pt, hasTop 是否有效纵坐标
+func (c *ooxPDFDirectCache) recordInternalTarget(localPage int, topPt float64, hasTop bool) {
+	if c == nil || c.internalTargetTop == nil || localPage < 0 {
+		return
+	}
+	c.internalTargetMu.Lock()
+	if prev, exists := c.internalTargetTop[localPage]; !exists || (hasTop && (prev == 0 || topPt < prev)) {
+		if hasTop {
+			c.internalTargetTop[localPage] = topPt
+		} else if !exists {
+			c.internalTargetTop[localPage] = 0
+		}
+	}
+	c.internalTargetMu.Unlock()
 }
 
 // resolveSingleFaceSFNT 将TTF/OTF或TTC字体程序解析为独立单字面SFNT字节并按单字面计算SHA-256哈希

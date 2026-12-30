@@ -295,11 +295,15 @@ func (e *Editor) compressPatternPaints() error {
 		}
 		object := &layer.Objects[use.object]
 		if object.Type == "PathObject" {
-			object.PathObject.DrawParam = use.paint.id
-			object.PathObject.FillColor, object.PathObject.StrokeColor = nil, nil
+			copiedPath := *object.PathObject
+			copiedPath.DrawParam = use.paint.id
+			copiedPath.FillColor, copiedPath.StrokeColor = nil, nil
+			object.PathObject = &copiedPath
 		} else {
-			object.TextObject.DrawParam = use.paint.id
-			object.TextObject.FillColor, object.TextObject.StrokeColor = nil, nil
+			copiedText := *object.TextObject
+			copiedText.DrawParam = use.paint.id
+			copiedText.FillColor, copiedText.StrokeColor = nil, nil
+			object.TextObject = &copiedText
 		}
 	}
 	return nil

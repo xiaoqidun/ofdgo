@@ -90,7 +90,6 @@ let missingGlyphMessage = (diagnostic, action = "请更换字体") => {
 const COMPACT_LAYOUT = window.matchMedia("(max-width: 900px)");
 const DEFAULT_IMAGE_DPI = 300;
 const BUSY_VISUAL_DELAY_MS = 120;
-const SEARCH_MATCH_LIMIT = 10000;
 const PAGE_SELECT_LIMIT = 1000;
 const OBJECT_CLIPBOARD_TYPE = "application/x-ofdgo-objects";
 const RESOURCE_KINDS = [["Font", "字体"], ["Image", "图片"], ["Audio", "音频"], ["Video", "视频"], ["Attachment", "附件"], ["ColorSpace", "色彩"], ["DrawParam", "样式"]];
@@ -608,13 +607,14 @@ function ensureNativeConfigHydrated(force = false) {
 	if (nativeConfigHydrated && !force) return Promise.resolve(true);
 	if (nativeConfigHydratePromise) return nativeConfigHydratePromise;
 	const task = nativeHost.call("config.query", {}).then(async stored => {
+		if (!stored || typeof stored !== "object") return false;
+		const normalizedIntel = window.ofdgoConfig.normalizeIntelligence(stored.intelligence);
+		if (normalizedIntel.profiles.some(p => p.hasKey && !p.key)) return false;
 		nativeConfigHydrated = true;
-		if (stored && typeof stored === "object") {
-			if (typeof stored.associationSupported === "boolean") el.associationCategory.hidden = !stored.associationSupported;
-			applyCompatibilitySettings(stored.compatibility, false);
-			if (assistantFeature) await assistantFeature.applySettings(stored.intelligence, false);
-			else assistantPendingSettings = stored.intelligence;
-		}
+		if (typeof stored.associationSupported === "boolean") el.associationCategory.hidden = !stored.associationSupported;
+		applyCompatibilitySettings(stored.compatibility, false);
+		if (assistantFeature) await assistantFeature.applySettings(stored.intelligence, false);
+		else assistantPendingSettings = stored.intelligence;
 		return true;
 	}).catch(() => false).finally(() => {
 		if (nativeConfigHydratePromise === task) nativeConfigHydratePromise = null;
@@ -639,6 +639,7 @@ let wasmWorker = null;
 let wasmRequestID = 0;
 let wasmRecoveryTimer = 0;
 let credentialRequest = null;
+let credentialRequestSeq = 0;
 let documentDialogs = null;
 let confirmationTask = Promise.resolve();
 let cancelPageTouch = null;
@@ -757,7 +758,6 @@ function createDocumentState() {
 		searchScanned: 0,
 		searchCompleted: false,
 		searchPaused: false,
-		searchTruncated: false,
 		imagePastePage: "",
 		imagePasteStep: 0,
 		outlinesDirty: false,
@@ -2593,27 +2593,29 @@ el.credentialsPanel.addEventListener("close", () => { if (!el.credentialsPanel.o
 el.credentialsType.addEventListener("change", updateCredentialsType);
 el.credentialsForm.addEventListener("submit", async event => {
 	event.preventDefault();
-	if (!credentialRequest) return;
+	if (!credentialRequest || el.credentialsForm.inert) return;
 	if (el.credentialsType.value === "certificate") {
 		const request = credentialRequest;
 		let key;
 		const keyPassword = new TextEncoder().encode(el.credentialsKeyPassword.value);
-		el.credentialsKeyPassword.value = "";
+		el.credentialsForm.inert = true;
 		try {
 			key = (await securityFiles(el.credentialsKey))[0];
 			const certificate = (await securityFiles(el.credentialsCertificate))[0];
 			if (credentialRequest !== request) { key?.fill(0); keyPassword.fill(0); return; }
 			if (!key || !certificate) { el.credentialsStatus.textContent = "请选择证书和私钥"; key?.fill(0); keyPassword.fill(0); return; }
-			finishCredentials({password:new Uint8Array(), key, keyPassword, certificate, userName:el.credentialsUser.value.trim()});
+			finishCredentials({password:new Uint8Array(), key, keyPassword, certificate, userName:el.credentialsUser.value.trim()}, request);
 		} catch {
 			key?.fill(0);
 			keyPassword.fill(0);
 			if (credentialRequest === request) el.credentialsStatus.textContent = "文件读取失败";
+		} finally {
+			el.credentialsForm.inert = false;
 		}
 		return;
 	}
 	if (!el.credentialsPassword.value) return;
-	finishCredentials({ password: new TextEncoder().encode(el.credentialsPassword.value), userName: el.credentialsUser.value.trim() });
+	finishCredentials({ password: new TextEncoder().encode(el.credentialsPassword.value), userName: el.credentialsUser.value.trim() }, credentialRequest);
 });
 el.togglePagesButton.addEventListener("click", () => toggleSidebar("pages"));
 el.toggleMetaButton.addEventListener("click", () => toggleSidebar("meta"));
@@ -3268,8 +3270,9 @@ function ensureAppearanceCategoryData(category) {
 		void Promise.all([
 			ensureAssistantFeature().catch(() => null),
 			needHydrate ? ensureNativeConfigHydrated() : Promise.resolve(true),
-		]).then(([feature]) => {
+		]).then(([feature, hydrated]) => {
 			if (feature) feature.syncControls();
+			if (needHydrate && !hydrated) setAppearanceStatus("读取配置失败", false, "assistant", true);
 		}).finally(() => {
 			if (needHydrate && section) section.inert = Boolean(!assistantFeature && assistantModulePromise);
 		});
@@ -4781,9 +4784,6 @@ function flushPendingViewDetach(clearDOM = false) {
 		pageView.stashVisiblePagesForTabSwitch(pending.state, pending.snapshot);
 	}
 	pageView.releasePendingTabSwitchStash(pending.snapshot);
-	if (pending.assistantPending && isForegroundDocument(pending.assistantPending)) {
-		assistantFeature?.switchSession(pending.assistantPending.id);
-	}
 	if (pending.sidePanelsPending && isForegroundDocument(pending.sidePanelsPending)) {
 		resetTabSidePanels(pending.sidePanelsPending, pending.searchReset);
 	}
@@ -4848,8 +4848,8 @@ function attachDocumentTab(tab) {
 	el.pageFrame.style.visibility = "";
 	const willMountDocument = Boolean(state.doc && !tab.opening && !tab.error && !(state.wasmExited && state.editorInfo));
 	const deferSidePanels = Boolean(willMountDocument && workspace.pendingViewDetach);
+	assistantFeature?.switchSession(tab.id);
 	if (!deferSidePanels) {
-		assistantFeature?.switchSession(tab.id);
 		clearSearchHighlights();
 		clearRegionHighlights();
 	}
@@ -4862,7 +4862,6 @@ function attachDocumentTab(tab) {
 	state.searchOptions = { caseSensitive: false, wholeWord: false, regex: false, crossLine: false, ...(tab.view?.searchOptions || state.searchOptions || {}) };
 	if (deferSidePanels) {
 		workspace.pendingViewDetach.sidePanelsPending = tab;
-		workspace.pendingViewDetach.assistantPending = tab;
 		workspace.pendingViewDetach.clearHighlightsPending = true;
 	} else {
 		resetTabSidePanels(tab);
@@ -11142,7 +11141,9 @@ async function boot() {
 				configTask = Promise.resolve();
 			} else {
 				configTask = nativeHost.call("config.query", {}).then(stored => {
-					nativeConfigHydrated = true;
+					if (!stored || typeof stored !== "object") return;
+					const normalizedIntel = window.ofdgoConfig.normalizeIntelligence(stored.intelligence);
+					if (!normalizedIntel.profiles.some(p => p.hasKey && !p.key)) nativeConfigHydrated = true;
 					applyInitConfig(stored);
 				}).catch(() => {});
 			}
@@ -11813,8 +11814,6 @@ async function recoverWASM() {
 	}
 }
 
-const MAX_REMOTE_DOCUMENT_BYTES = 256 * 1024 * 1024;
-
 function remoteDocumentOptions(hash) {
 	if (nativeHost) return null;
 	const params = new URLSearchParams(hash.replace(/^#/, ""));
@@ -11847,10 +11846,6 @@ async function downloadRemoteDocument(options, tab = documentTab(), controller =
 		const response = await fetch(options.url, { mode: "cors", credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", signal: controller.signal });
 		if (!response.ok) throw new Error(`文件下载失败（HTTP ${response.status}）`);
 		const total = Number(response.headers.get("Content-Length")) || 0;
-		if (total > MAX_REMOTE_DOCUMENT_BYTES) {
-			await response.body?.cancel?.().catch(() => {});
-			throw new Error("远程文档超出 256 MB 大小限制");
-		}
 		if (!response.body) throw new Error("下载内容为空");
 		const chunks = [];
 		let received = 0;
@@ -11860,10 +11855,6 @@ async function downloadRemoteDocument(options, tab = documentTab(), controller =
 				const { done, value } = await reader.read();
 				if (done) break;
 				received += value.byteLength;
-				if (received > MAX_REMOTE_DOCUMENT_BYTES) {
-					await reader.cancel().catch(() => {});
-					throw new Error("远程文档超出 256 MB 大小限制");
-				}
 				chunks.push(value);
 				setProgress(`正在下载文档 · ${(received / 1048576).toFixed(1)} MB`, total > 0 && received <= total ? received / total * 20 : null, "", tab);
 			}
@@ -13000,9 +12991,15 @@ function notifyCredentialsAvailable() {
 	for (const resolve of credentialWaiters.splice(0)) resolve();
 }
 
-function finishCredentials(credentials) {
+function finishCredentials(credentials, expectedRequest = null) {
 	const request = credentialRequest;
-	if (!request) return;
+	if (!request || (expectedRequest && (request !== expectedRequest || request.seq !== expectedRequest.seq))) {
+		credentials?.password?.fill(0);
+		credentials?.key?.fill(0);
+		credentials?.keyPassword?.fill(0);
+		return;
+	}
+	const stillCurrent = request.batch ? workspace.batchCredentials === request : request.tab?.credentials === request;
 	if (request.batch) batch.credentialType = el.credentialsType.value;
 	else if (request.tab) request.tab.credentialType = el.credentialsType.value;
 	credentialRequest = null;
@@ -13011,6 +13008,7 @@ function finishCredentials(credentials) {
 	} else if (request.tab && request.tab.credentials === request) {
 		request.tab.credentials = null;
 	}
+	el.credentialsForm.inert = false;
 	el.credentialsPassword.value = "";
 	el.credentialsUser.value = "";
 	releaseFormFiles(el.credentialsForm);
@@ -13021,7 +13019,18 @@ function finishCredentials(credentials) {
 	el.credentialsFileRow.hidden = true;
 	if (el.credentialsPanel.open) el.credentialsPanel.close();
 	const complete = () => {
-		const valid = request.batch ? !batch.canceled : !request.tab?.closed && (!request.tab?.opening || !request.tab.opening.controller.signal.aborted) && (request.tab?.opening || request.openSeq === state.openSeq || request.tab === workspace.active);
+		const tab = request.tab;
+		const targetState = tab?.state;
+		const valid = request.batch
+			? stillCurrent && !batch.canceled
+			: Boolean(
+				stillCurrent && tab && !tab.closed && targetState
+				&& (request.importing
+					? targetState.wasmSeq === request.wasmSeq && targetState.importSeq === request.openSeq
+					: request.opening
+						? tab.opening === request.opening && !request.opening.controller.signal.aborted
+						: !tab.opening && targetState.wasmSeq === request.wasmSeq && targetState.openSeq === request.openSeq)
+			);
 		if (valid) request.resolve(credentials);
 		else {
 			credentials?.password?.fill(0);
@@ -13037,6 +13046,7 @@ function finishCredentials(credentials) {
 
 function prepareCredentialsDialog(request, code, passwordOnly, fileName, type) {
 	credentialRequest = request;
+	el.credentialsForm.inert = false;
 	el.credentialsFileRow.hidden = !fileName;
 	el.credentialsFile.textContent = fileName;
 	el.credentialsFile.title = fileName;
@@ -13048,11 +13058,24 @@ function prepareCredentialsDialog(request, code, passwordOnly, fileName, type) {
 	el.credentialsStatus.textContent = code === "invalidCredentials" ? "解锁失败，请重试" : "";
 }
 
-async function requestCredentials(code, openSeq, passwordOnly = false, tab = documentTab(), fileName = tab.state?.fileName || "") {
+async function requestCredentials(code, openSeq, passwordOnly = false, tab = documentTab(), fileName = tab.state?.fileName || "", importing = false) {
 	let resolveRequest;
 	const promise = new Promise(resolve => { resolveRequest = resolve; });
-	const request = { resolve: resolveRequest, openSeq, tab };
-	tab.credentials?.resolve(null);
+	const request = {
+		seq: ++credentialRequestSeq,
+		resolve: resolveRequest,
+		openSeq,
+		tab,
+		importing: Boolean(importing),
+		wasmSeq: tab.state?.wasmSeq ?? 0,
+		opening: tab.opening || null,
+	};
+	if (tab.credentials) {
+		const prev = tab.credentials;
+		tab.credentials = null;
+		if (credentialRequest === prev) credentialRequest = null;
+		prev.resolve(null);
+	}
 	tab.credentials = request;
 	while (isForegroundDocument(tab) && (workspace.batchCredentials || credentialRequest?.batch)) {
 		await new Promise(resolve => credentialWaiters.push(resolve));
@@ -13078,7 +13101,7 @@ async function requestBatchCredentials(code, passwordOnly = false, fileName = ""
 			continue;
 		}
 		return new Promise(resolve => {
-			const request = { resolve, batch: true };
+			const request = { seq: ++credentialRequestSeq, resolve, batch: true };
 			workspace.batchCredentials = request;
 			prepareCredentialsDialog(request, code, passwordOnly, fileName, batch.credentialType);
 			documentDialogs.showApplication(el.credentialsPanel, { allowStacked: true });
@@ -13128,7 +13151,7 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 				credentials?.password.fill(0);
 				credentials?.key?.fill(0);
 				credentials?.keyPassword?.fill(0);
-				credentials = await requestCredentials(code, openSeq, passwordOnly, tab, fileName);
+				credentials = await requestCredentials(code, openSeq, passwordOnly, tab, fileName, importing);
 				if (!credentials || !current()) {
 					const canceled = new Error("打开已取消");
 					canceled.name = "AbortError";
@@ -16770,6 +16793,10 @@ async function applyEncryption(event) {
 		: mode === "password" ? "保存后将改密" : "保存后将生效";
 	const options = mode === "none" ? null : { password: new TextEncoder().encode(el.encryptionPassword.value), userName: el.encryptionUser.value.trim() };
 	const certificates = Array.from(el.encryptionCertificates.files || []);
+	const source = state.ofdBytes;
+	let adopted = false;
+	let keepPendingSource = false;
+	let stalePendingRelease = null;
 	el.encryptionForm.inert = true;
 	setBusy(true, "正在处理文档", null, "", tab);
 	try {
@@ -16778,6 +16805,8 @@ async function applyEncryption(event) {
 		const prevRevision = state.editorInfo?.revision;
 		const doc = await callTabWASM(tab, "ofdgoSetEncryption", options);
 		if (!valid()) return;
+		adopted = true;
+		keepPendingSource = Boolean(doc.pendingSource);
 		if (!state.editorInfo || prevRevision === state.savedRevision) state.savedRevision = doc.revision;
 		if (prevRevision !== undefined && prevRevision !== doc.revision && state.savedRevision === doc.revision) state.editorViews.set(doc.revision, { reading: true });
 		state.encryptionDirty = state.savedEncrypted || Boolean(doc.encryption?.encrypted);
@@ -16785,20 +16814,39 @@ async function applyEncryption(event) {
 		if (!state.editing) state.editorSyncPending = true;
 		state.dirty = state.encryptionDirty || state.fontDirty || doc.revision !== state.savedRevision;
 		state.doc.encryption = doc.encryption;
+		state.doc.pendingSource = keepPendingSource;
+		if (keepPendingSource) {
+			state.sourceComplete = false;
+			if (source) {
+				if (state.pendingSourceRelease && state.pendingSourceRelease !== source) stalePendingRelease = state.pendingSourceRelease;
+				state.pendingSourceRelease = source;
+			}
+		} else if (state.pendingSourceRelease) {
+			stalePendingRelease = state.pendingSourceRelease;
+			state.pendingSourceRelease = null;
+		}
 		state.ofdBytes = null;
 		tab.status = status;
 		updateWorkspaceDirty();
 		update(() => { el.encryptionPanel.close(); renderSecurity(); setStatus(status); });
+		if (keepPendingSource) completeSource(tab);
 	} catch (err) {
 		if (valid()) tab.status = err.message;
 		update(() => { el.encryptionStatus.textContent = err.message; });
 	} finally {
-		options?.password.fill(0);
-		update(() => {
-			el.encryptionPassword.value = el.encryptionConfirm.value = "";
-			el.encryptionForm.inert = false;
-		});
-		if (valid()) setBusy(false, "", 0, "", tab);
+		try {
+			const releases = [];
+			if (nativeHost && adopted && !keepPendingSource && source) releases.push(source);
+			if (nativeHost && stalePendingRelease && stalePendingRelease !== source) releases.push(stalePendingRelease);
+			if (releases.length) await releaseNative(releases);
+		} finally {
+			options?.password.fill(0);
+			update(() => {
+				el.encryptionPassword.value = el.encryptionConfirm.value = "";
+				el.encryptionForm.inert = false;
+			});
+			if (valid()) setBusy(false, "", 0, "", tab);
+		}
 	}
 }
 
@@ -19069,9 +19117,7 @@ async function selectDocumentText() {
 	const openSeq = target.openSeq;
 	const count = target.doc?.pageCount || 0;
 	if (!count) return;
-	const pageLimit = 2000;
-	const totalPages = Math.min(count, pageLimit);
-	const truncated = count > pageLimit;
+	const totalPages = count;
 	const chunkSize = 100;
 	cancelDocumentTextSelection(tab);
 	let resolveText;
@@ -19083,7 +19129,7 @@ async function selectDocumentText() {
 	range.selectNodeContents(el.svgHost);
 	selection.removeAllRanges();
 	selection.addRange(range);
-	setStatus(truncated ? `正在全选前${totalPages}页文字` : "正在全选文字");
+	setStatus("正在全选文字");
 	try {
 		const parts = [];
 		for (let start = 0; start < totalPages; start += chunkSize) {
@@ -19103,14 +19149,14 @@ async function selectDocumentText() {
 				return;
 			}
 			try {
-				if (await writeTextToClipboard(current.text)) setStatus(truncated ? `已复制前${totalPages}页文字（超出${pageLimit}页上限，全书请导出TXT）` : "已复制全部文字");
+				if (await writeTextToClipboard(current.text)) setStatus("已复制全部文字");
 				else setStatus("文字已全选，请再按复制");
 			} catch {
 				setStatus("文字已全选，请再按复制");
 			}
 			return;
 		}
-		setStatus(current.text ? truncated ? `已全选前${totalPages}页文字（全书请导出TXT）` : "文字已全选" : "暂无文字");
+		setStatus(current.text ? "文字已全选" : "暂无文字");
 	} catch (err) {
 		if (err.name === "AbortError") return;
 		if (active()) {
@@ -20029,7 +20075,6 @@ function resetSearch(clearInput = true, clearDOM = true) {
 	state.searchController?.abort();
 	state.searchController = null;
 	cancelSearchRequests();
-	state.searchTruncated = false;
 	state.searchRunning = false;
 	state.searchStartPage = 0;
 	state.searchScanned = 0;
@@ -20102,12 +20147,26 @@ async function replaceCurrentSearchMatch() {
 	const payload = JSON.stringify({ id: match.id, run: match.run, start: match.start, end: match.end, before: match.before, text: match.text, after: match.after, parts: match.parts || [] });
 	const prevIndex = state.searchIndex;
 	const matchPage = match.page;
-	const lastPart = match.parts?.length ? match.parts.at(-1) : null;
-	const anchorRun = lastPart?.run ?? match.run ?? 0;
-	const anchorEnd = lastPart
-		? (match.parts.length === 1 ? (lastPart.start ?? 0) + replacement.length : (lastPart.end ?? 0))
-		: (match.start ?? 0) + replacement.length;
-	const anchorID = lastPart?.id ?? match.id ?? "";
+	const matchParts = match.parts?.length ? match.parts : [{ id: match.id, run: match.run, start: match.start, end: match.end }];
+	const firstPart = matchParts[0];
+	const lastPart = matchParts.at(-1);
+	const firstRun = firstPart.run ?? match.run ?? 0;
+	const firstStart = firstPart.start ?? match.start ?? 0;
+	const firstID = firstPart.id ?? match.id ?? "";
+	const lastRun = lastPart.run ?? match.run ?? 0;
+	const lastStart = lastPart.start ?? 0;
+	const lastEnd = lastPart.end ?? 0;
+	const lastID = lastPart.id ?? match.id ?? "";
+	const repChars = Array.from(replacement);
+	const repLen = repChars.length;
+	const prefixSpan = matchParts.slice(0, -1).reduce((sum, part) => sum + Math.max(0, (part.end ?? 0) - (part.start ?? 0)), 0);
+	const lastSpan = Math.max(0, lastEnd - lastStart);
+	const totalSpan = prefixSpan + lastSpan;
+	const isCrossRun = matchParts.length > 1;
+	const inPlaceEqualCross = isCrossRun && !opts.regex && repLen === totalSpan;
+	const repTail = inPlaceEqualCross ? repChars.slice(prefixSpan).join("") : "";
+	const middleIDs = isCrossRun ? new Set(matchParts.slice(1, -1).map(part => part.id).filter(Boolean)) : null;
+	const anchorEnd = isCrossRun ? lastStart : firstStart + repLen;
 	const pageCount = state.doc?.pageCount || 0;
 	const startPage = state.searchStartPage || 0;
 	const orderOf = p => pageCount > 0 ? (p - startPage + pageCount) % pageCount : p;
@@ -20115,7 +20174,7 @@ async function replaceCurrentSearchMatch() {
 	const saved = await changeDocument("ofdgoReplaceTextMatch", null, matchPage, payload, query, replacement, opts);
 	if (!saved || !isForegroundDocument(tab)) return;
 	if (state.searchRefreshPromise) await state.searchRefreshPromise;
-	else if (state.searchQuery === query && !state.searchTruncated && !state.searchRunning) await refreshSearchPages([matchPage], state.openSeq);
+	else if (state.searchQuery === query && !state.searchRunning) await refreshSearchPages([matchPage], state.openSeq);
 	else {
 		resetSearch(false);
 		await searchDocument();
@@ -20124,11 +20183,34 @@ async function replaceCurrentSearchMatch() {
 		const updatedPageMatches = state.searchMatchMap?.get(matchPage) || [];
 		let nextIndex = -1;
 		for (const candidate of updatedPageMatches) {
-			const candRun = candidate.parts?.length ? (candidate.parts[0].run ?? candidate.run ?? 0) : (candidate.run ?? 0);
-			const candStart = candidate.parts?.length ? (candidate.parts[0].start ?? candidate.start ?? 0) : (candidate.start ?? 0);
-			const candID = candidate.parts?.length ? (candidate.parts[0].id ?? candidate.id ?? "") : (candidate.id ?? "");
-			const strictlyAfter = candRun > anchorRun
-				|| candRun === anchorRun && (!anchorID || !candID || candID === anchorID) && candStart >= anchorEnd;
+			const candFirst = candidate.parts?.length ? candidate.parts[0] : candidate;
+			const candRun = candFirst.run ?? candidate.run ?? 0;
+			const candStart = candFirst.start ?? candidate.start ?? 0;
+			const candID = candFirst.id ?? candidate.id ?? "";
+			let strictlyAfter = false;
+			if (!isCrossRun) {
+				strictlyAfter = candRun > firstRun
+					|| candRun === firstRun && (candStart >= anchorEnd || Boolean(firstID && candID && candID !== firstID));
+			} else if (candRun > lastRun) {
+				strictlyAfter = true;
+			} else if (candRun === lastRun) {
+				if (lastID && candID && candID !== lastID) {
+					strictlyAfter = candRun > firstRun || candStart >= firstStart + repLen;
+				} else if (inPlaceEqualCross && candStart >= lastStart && candStart < lastEnd) {
+					const tailSlice = Array.from(repTail).slice(candStart - lastStart).join("");
+					const candText = String(candidate.text || "");
+					const overlapsReplacement = Boolean(tailSlice) && (opts.caseSensitive
+						? candText.startsWith(tailSlice)
+						: candText.toLowerCase().startsWith(tailSlice.toLowerCase()));
+					strictlyAfter = !overlapsReplacement;
+				} else {
+					strictlyAfter = candStart >= anchorEnd;
+				}
+			} else if (candRun > firstRun) {
+				strictlyAfter = !(inPlaceEqualCross && candID && middleIDs.has(candID));
+			} else if (candRun === firstRun) {
+				strictlyAfter = candStart >= firstStart + repLen;
+			}
 			if (strictlyAfter) {
 				nextIndex = state.searchMatches.indexOf(candidate);
 				break;
@@ -20165,7 +20247,7 @@ async function replaceAllSearchMatches() {
 
 async function refreshSearchPages(pages, openSeq) {
 	const tab = documentTab(), target = tab.state, query = target.searchQuery;
-	if (!query.length || target.searchRunning || target.searchTruncated) { resetSearch(false); return; }
+	if (!query.length || target.searchRunning) { resetSearch(false); return; }
 	pages = pages.filter(page => isSearchPageScanned(target, page));
 	if (!pages.length) return;
 	const seq = ++target.searchSeq;
@@ -20177,24 +20259,14 @@ async function refreshSearchPages(pages, openSeq) {
 	if (!target.searchMatchMap) rebuildSearchMatchMap(target);
 	const pageSet = new Set(pages);
 	try {
-		let baseCount = previous.length;
-		for (const page of pageSet) baseCount -= target.searchMatchMap.get(page)?.length || 0;
 		const opts = { ...(target.searchOptions || {}) };
 		const updates = new Map();
-		let addedCount = 0;
-		let truncated = false;
 		for (const page of pageSet) {
-			const limit = Math.max(1, SEARCH_MATCH_LIMIT - (baseCount + addedCount) + 1);
-			const result = await callTabWASM(tab, "ofdgoSearchPage", page, query, limit, opts);
+			const result = await callTabWASM(tab, "ofdgoSearchPage", page, query, 0x7fffffff, opts);
 			if (tab.closed || target.openSeq !== openSeq || target.searchSeq !== seq) return;
 			const bucket = [];
-			for (const match of result || []) {
-				if (baseCount + addedCount >= SEARCH_MATCH_LIMIT) { truncated = true; break; }
-				bucket.push({...match, page});
-				addedCount++;
-			}
+			for (const match of result || []) bucket.push({...match, page});
 			updates.set(page, bucket);
-			if (truncated) break;
 		}
 		for (const page of pageSet) target.searchMatchMap.delete(page);
 		for (const [page, bucket] of updates) {
@@ -20213,14 +20285,13 @@ async function refreshSearchPages(pages, openSeq) {
 			}
 		}
 		target.searchMatches = nextMatches;
-		target.searchTruncated = truncated;
-		target.searchCompleted = !truncated && target.searchScanned >= pageCount;
-		if (target.searchCompleted || truncated) target.searchPaused = false;
+		target.searchCompleted = target.searchScanned >= pageCount;
+		if (target.searchCompleted) target.searchPaused = false;
 		target.searchIndex = selected && !pageSet.has(selected.page) ? nextMatches.indexOf(selected) : -1;
 		if (isForegroundDocument(tab)) {
 			el.searchResults.replaceChildren();
 			clearSearchHighlights();
-			el.searchStatus.textContent = target.searchTruncated ? "上限" : target.searchCompleted ? nextMatches.length ? "完成" : "暂无" : target.searchPaused ? "暂停" : target.searchScanned > 0 && pageCount > 0 ? `搜索 ${target.searchScanned} / ${pageCount}` : "停止";
+			el.searchStatus.textContent = target.searchCompleted ? nextMatches.length ? "完成" : "暂无" : target.searchPaused ? "暂停" : target.searchScanned > 0 && pageCount > 0 ? `搜索 ${target.searchScanned} / ${pageCount}` : "停止";
 			renderSearchResults();
 			for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
 		}
@@ -20249,7 +20320,7 @@ async function searchDocument() {
 	const query = el.searchInput.value;
 	const optionKey = searchOptionKey(state.searchOptions);
 	if (query.length > 0 && query === state.searchQuery && state.searchOptionKey === optionKey
-		&& (state.searchRunning || state.searchTruncated || state.searchCompleted)) {
+		&& (state.searchRunning || state.searchCompleted)) {
 		await selectSearchMatch(state.searchIndex + 1);
 		return;
 	}
@@ -20332,39 +20403,29 @@ async function searchDocument() {
 			target.searchScanned += entry.count;
 			if (entry.matches?.length) {
 				for (const match of entry.matches) {
-					if (target.searchMatches.length === SEARCH_MATCH_LIMIT) {
-						target.searchTruncated = true;
-						break;
-					}
 					appendSearchMatch(target, match);
 					pendingDirtyPages.add(match.page);
 					added = true;
 				}
 			}
-			if (target.searchTruncated) {
-				controller.abort();
-				break;
-			}
 		}
-		flushUI(added && !autoSelected || target.searchTruncated);
+		flushUI(added && !autoSelected);
 	};
 	const runWorker = async () => {
-		while (active() && !target.searchTruncated && !fatalError && nextOffset < pageCount) {
+		while (active() && !fatalError && nextOffset < pageCount) {
 			const start = (target.searchStartPage + nextOffset) % pageCount;
 			const remaining = pageCount - nextOffset;
 			const batchNo = nextBatchNo++;
 			const count = Math.min(batchSizeFor(batchNo), remaining, pageCount - start);
 			nextOffset += count;
-			const limit = Math.max(1, SEARCH_MATCH_LIMIT - target.searchMatches.length + 1);
 			try {
-				const matches = await callTabWASM(tab, "ofdgoSearchPages", start, count, query, limit, opts, wasmCallOptions({ signal: controller.signal, priority: 7, background: true }));
-				if (!active() && !target.searchTruncated) return;
+				const matches = await callTabWASM(tab, "ofdgoSearchPages", start, count, query, 0x7fffffff, opts, wasmCallOptions({ signal: controller.signal, priority: 7, background: true }));
+				if (!active()) return;
 				if (target !== state || seq !== target.searchSeq || openSeq !== target.openSeq) return;
-				if (target.searchTruncated) return;
 				completed.set(batchNo, { count, matches });
 				commitReady();
 			} catch (err) {
-				if (err?.name === "AbortError" || controller.signal.aborted || target.searchTruncated) return;
+				if (err?.name === "AbortError" || controller.signal.aborted) return;
 				fatalError = err;
 				controller.abort();
 				return;
@@ -20382,8 +20443,8 @@ async function searchDocument() {
 			return;
 		}
 		flushUI(true);
-		target.searchCompleted = !target.searchTruncated && target.searchScanned >= pageCount;
-		el.searchStatus.textContent = target.searchTruncated ? "上限" : state.searchMatches.length ? "完成" : "暂无";
+		target.searchCompleted = target.searchScanned >= pageCount;
+		el.searchStatus.textContent = state.searchMatches.length ? "完成" : "暂无";
 		for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
 		if (!autoSelected && state.searchIndex < 0 && state.searchMatches.length && !el.searchPanel.hidden && state.showPages) {
 			await selectSearchMatch(0);

@@ -13576,7 +13576,7 @@ func (e *businessEngine) insertBarcode(args []platformValue) (any, error) {
 		if err != nil {
 			return err
 		}
-		id, err = e.currentEditor.InsertBarcode(page, box, opts)
+		id, err = e.currentEditor.AddBarcode(page, box, opts)
 		return err
 	})
 	return tableSelectionResult(result, err, id)
@@ -13654,9 +13654,16 @@ func (e *businessEngine) buildDirtyPagePatch(ctx context.Context, sess *session,
 	if err != nil || afterBox != beforeBox {
 		return nil
 	}
-	if sess.Renderer.RenderAnnotations() && sess.doc.Annotations != "" {
-		afterAnnots, annotErr := sess.Reader.PageAnnotationsContext(ctx, beforePageID)
-		if annotErr != nil || !reflect.DeepEqual(beforeAnnots, afterAnnots) {
+	if sess.Renderer.RenderAnnotations() {
+		var afterAnnots []ofdgo.Annotation
+		if sess.doc.Annotations != "" {
+			var annotErr error
+			afterAnnots, annotErr = sess.Reader.PageAnnotationsContext(ctx, beforePageID)
+			if annotErr != nil {
+				return nil
+			}
+		}
+		if len(beforeAnnots) != len(afterAnnots) || (len(beforeAnnots) > 0 && !reflect.DeepEqual(beforeAnnots, afterAnnots)) {
 			return nil
 		}
 	}

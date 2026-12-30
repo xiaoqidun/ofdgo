@@ -239,6 +239,7 @@ type pdfStreamSession struct {
 	tilingSeq             int
 	sharedTemplates       map[*PageContent]bool
 	templateForms         map[pdfTemplateFormKey]*pdfFormEntry
+	stampSizes            map[[16]byte][2]float64
 	stampForms            map[pdfStampFormKey]*pdfStampFormGroup
 	compForms             map[pdfCompositeFormKey]*pdfFormEntry
 	tilingPatterns        map[pdfTilingPatternKey]*pdfTilingPatternEntry
@@ -299,14 +300,24 @@ type pdfTextPreparedGlyph struct {
 	missing       bool
 }
 
+// pdfRawSource 记录直通原始图像所属的阅读器、包路径及RGBA分流开关，供按需重载与像素回退解码复用
+type pdfRawSource struct {
+	reader       *Reader
+	path         string
+	allowRGBAPNG bool
+}
+
 // pdfRawImage 封装可直通写入PDF的JPEG、PNG、JPX或JBIG2原始图像流，支持池化句柄托管、引用计数与按需重载
 type pdfRawImage struct {
-	mu       sync.Mutex
-	raw      *codecpdf.RawImage
-	release  func()
-	refCount int
-	released bool
-	reload   func(context.Context, *Reader) ([]byte, func(), error)
+	mu        sync.Mutex
+	raw       *codecpdf.RawImage
+	release   func()
+	refCount  int
+	released  bool
+	sources   []pdfRawSource
+	reload    func(context.Context, *Reader) ([]byte, func(), error)
+	reloadRaw func(context.Context, *Reader) (codecpdf.RawImage, func(), error)
+	decode    func(context.Context, *Reader) (image.Image, error)
 }
 
 // pdfTextFallbackCtx 封装原生PDF文本逐字缺失回退所需的描边样式与渲染状态
@@ -394,6 +405,7 @@ func newPDFStreamSession(writer *pdfgo.StreamWriter, compression CompressionOpti
 		rawDigest:      make(map[[16]byte]*pdfRawImage),
 		imgEntries:     make(map[pdfImageCacheKey]*pdfEncodedImageEntry),
 		templateForms:  make(map[pdfTemplateFormKey]*pdfFormEntry),
+		stampSizes:     make(map[[16]byte][2]float64),
 		stampForms:     make(map[pdfStampFormKey]*pdfStampFormGroup),
 		compForms:      make(map[pdfCompositeFormKey]*pdfFormEntry),
 		tilingPatterns: make(map[pdfTilingPatternKey]*pdfTilingPatternEntry),
@@ -1280,6 +1292,200 @@ func isPDFCancelError(ctx context.Context, err error) bool {
 	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() != nil))
 }
 
+// attachSource 登记直通图像对应的包内来源路径并绑定按需重载与回退像素解码回调
+// 入参: reader 所属阅读器, srcPath 规范化包内路径, allowRGBAPNG 是否启用RGBA PNG流式分流
+func (p *pdfRawImage) attachSource(reader *Reader, srcPath string, allowRGBAPNG bool) {
+	if p == nil || reader == nil || srcPath == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	found := false
+	for i := range p.sources {
+		if p.sources[i].reader == reader && p.sources[i].path == srcPath {
+			if allowRGBAPNG {
+				p.sources[i].allowRGBAPNG = true
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		p.sources = append(p.sources, pdfRawSource{reader: reader, path: srcPath, allowRGBAPNG: allowRGBAPNG})
+	}
+	if p.reloadRaw == nil {
+		p.reloadRaw = func(rctx context.Context, src *Reader) (codecpdf.RawImage, func(), error) {
+			p.mu.Lock()
+			list := slices.Clone(p.sources)
+			p.mu.Unlock()
+			var lastErr error
+			tryOne := func(r *Reader, item pdfRawSource) (codecpdf.RawImage, func(), bool) {
+				if r == nil || item.path == "" {
+					return codecpdf.RawImage{}, nil, false
+				}
+				reloaded, rrel, rerr := r.readFileViewPooledDetachedContext(rctx, item.path)
+				if rerr != nil {
+					rrel()
+					lastErr = rerr
+					return codecpdf.RawImage{}, nil, false
+				}
+				next := tryPDFRawImageMode(rctx, reloaded, item.allowRGBAPNG)
+				if next == nil || next.raw == nil || len(next.raw.Data) == 0 {
+					rrel()
+					return codecpdf.RawImage{}, nil, false
+				}
+				out := *next.raw
+				out.Key = p
+				if !sliceSharesBacking(out.Data, reloaded) {
+					rrel()
+					return out, nil, true
+				}
+				return out, rrel, true
+			}
+			if src != nil {
+				for _, item := range list {
+					if item.reader == src {
+						if out, rel, ok := tryOne(src, item); ok {
+							return out, rel, nil
+						}
+					}
+				}
+			}
+			for _, item := range list {
+				if item.reader != nil && item.reader != src {
+					if out, rel, ok := tryOne(item.reader, item); ok {
+						return out, rel, nil
+					}
+				}
+			}
+			return codecpdf.RawImage{}, nil, lastErr
+		}
+	}
+	if p.decode == nil {
+		p.decode = func(rctx context.Context, src *Reader) (image.Image, error) {
+			p.mu.Lock()
+			list := slices.Clone(p.sources)
+			p.mu.Unlock()
+			var lastErr error
+			tryOne := func(r *Reader, item pdfRawSource) (image.Image, bool) {
+				if r == nil || item.path == "" {
+					return nil, false
+				}
+				reloaded, rrel, rerr := r.readFileViewPooledDetachedContext(rctx, item.path)
+				if rerr != nil {
+					rrel()
+					lastErr = rerr
+					return nil, false
+				}
+				pixels, _, derr := baseimage.DecodePixelsContext(rctx, reloaded)
+				rrel()
+				if derr != nil {
+					lastErr = derr
+					return nil, false
+				}
+				return pixels, true
+			}
+			if src != nil {
+				for _, item := range list {
+					if item.reader == src {
+						if pixels, ok := tryOne(src, item); ok {
+							return pixels, nil
+						}
+					}
+				}
+			}
+			for _, item := range list {
+				if item.reader != nil && item.reader != src {
+					if pixels, ok := tryOne(item.reader, item); ok {
+						return pixels, nil
+					}
+				}
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, fmt.Errorf("PDF raw image source unavailable for pixel fallback")
+		}
+	}
+}
+
+// canAcquire 判断直通图像当前是否持有有效原始流或可按需重载
+// 返回: bool 是否可获取原始图像流
+func (p *pdfRawImage) canAcquire() bool {
+	if p == nil || p.raw == nil {
+		return false
+	}
+	p.mu.Lock()
+	ok := (!p.released && len(p.raw.Data) > 0) || p.reloadRaw != nil || p.reload != nil
+	p.mu.Unlock()
+	return ok
+}
+
+// decodeFallback 在直通编码不可用或回退时解码真实像素，绝不返回透明占位图
+// 入参: ctx 取消Context, src 调用方私有Reader
+// 返回: image.Image 真实解码像素, error 无法获取像素时的错误
+func (p *pdfRawImage) decodeFallback(ctx context.Context, src *Reader) (image.Image, error) {
+	if p == nil {
+		return nil, fmt.Errorf("PDF raw image fallback unavailable")
+	}
+	p.mu.Lock()
+	decFn := p.decode
+	var heldData []byte
+	var releaseHeld func()
+	if !p.released && p.raw != nil && len(p.raw.Data) > 0 && (p.raw.Filter == "DCTDecode" || p.raw.Filter == "JPXDecode" || p.raw.Filter == "JBIG2Decode") {
+		heldData = p.raw.Data
+		p.refCount++
+		var once sync.Once
+		releaseHeld = func() {
+			once.Do(func() {
+				p.mu.Lock()
+				p.refCount--
+				var rel func()
+				if p.released && p.refCount == 0 {
+					p.raw.Data = nil
+					rel = p.release
+					p.release = nil
+				}
+				p.mu.Unlock()
+				if rel != nil {
+					rel()
+				}
+			})
+		}
+	}
+	p.mu.Unlock()
+	if releaseHeld != nil {
+		defer releaseHeld()
+	}
+	if decFn != nil {
+		img, err := decFn(ctx, src)
+		if err == nil && img != nil {
+			if _, isPlaceholder := img.(*pdfRawImage); !isPlaceholder {
+				return img, nil
+			}
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if len(heldData) == 0 {
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("PDF raw image fallback decoded empty image")
+		}
+	}
+	if len(heldData) > 0 {
+		img, _, err := baseimage.DecodePixelsContext(ctx, heldData)
+		if err != nil {
+			return nil, err
+		}
+		if _, isPlaceholder := img.(*pdfRawImage); !isPlaceholder && img != nil {
+			return img, nil
+		}
+	}
+	return nil, fmt.Errorf("PDF raw image fallback pixels unavailable")
+}
+
 // acquireData 线程安全获取完整RawImage值副本与归还回调，若已释放则按需经调用方Reader重载
 // 入参: ctx 取消Context, src 调用方私有Reader
 // 返回: codecpdf.RawImage 原始图像值副本, func() 归还回调, bool 是否可用
@@ -1313,19 +1519,29 @@ func (p *pdfRawImage) acquireData(ctx context.Context, src *Reader) (codecpdf.Ra
 	}
 	rawCopy := *p.raw
 	rawCopy.Data = nil
+	reloadRaw := p.reloadRaw
 	reload := p.reload
 	p.mu.Unlock()
+	if reloadRaw != nil {
+		reloaded, rel, err := reloadRaw(ctx, src)
+		if err == nil && len(reloaded.Data) > 0 {
+			return reloaded, rel, true
+		}
+		if rel != nil {
+			rel()
+		}
+	}
 	if reload == nil {
 		return codecpdf.RawImage{}, nil, false
 	}
-	reloaded, rel, err := reload(ctx, src)
-	if err != nil || len(reloaded) == 0 {
+	reloadedBytes, rel, err := reload(ctx, src)
+	if err != nil || len(reloadedBytes) == 0 {
 		if rel != nil {
 			rel()
 		}
 		return codecpdf.RawImage{}, nil, false
 	}
-	rawCopy.Data = reloaded
+	rawCopy.Data = reloadedBytes
 	return rawCopy, rel, true
 }
 
@@ -1558,9 +1774,25 @@ func (s *pdfStreamSession) registerImage(ctx context.Context, src *Reader, img i
 			acquiredRelease()
 		}
 	}()
+	encodeFallback := func(rawImg *pdfRawImage) (codecpdf.EncodedImageStream, error) {
+		fallbackImg := unwrapped
+		if placeholder, isPlaceholder := fallbackImg.(*pdfRawImage); isPlaceholder {
+			if rawImg == nil {
+				rawImg = placeholder
+			}
+			decoded, derr := rawImg.decodeFallback(ctx, src)
+			if derr != nil {
+				return codecpdf.EncodedImageStream{}, derr
+			}
+			fallbackImg = decoded
+		}
+		return codecpdf.EncodePDFImageStreamInterpolate(ctx, fallbackImg, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
+	}
 	if rawPass != nil {
 		var rawCopy codecpdf.RawImage
-		if rawImg, ok := rawPass.Key.(*pdfRawImage); ok && rawImg != nil {
+		var rawImg *pdfRawImage
+		if candidate, ok := rawPass.Key.(*pdfRawImage); ok && candidate != nil {
+			rawImg = candidate
 			entry.rawSource = rawImg
 			if acquired, rel, ok := rawImg.acquireData(ctx, src); ok {
 				rawCopy = acquired
@@ -1572,16 +1804,16 @@ func (s *pdfStreamSession) registerImage(ctx context.Context, src *Reader, img i
 		if len(rawCopy.Data) > 0 {
 			rawCopy.Interpolate = interpolate
 			encoded, err = codecpdf.EncodeRawImageStream(ctx, &rawCopy, s.compression.pdfOptions(), target)
-			if err != nil && rawCopy.Filter == "PNGRGBA" && ctx.Err() == nil {
+			if err != nil && rawCopy.Filter == "PNGRGBA" && (ctx == nil || ctx.Err() == nil) {
 				if acquiredRelease != nil {
 					acquiredRelease()
 					acquiredRelease = nil
 				}
+				encoded, err = encodeFallback(rawImg)
 				if entry.rawSource != nil {
 					entry.rawSource.releaseData()
 					entry.rawSource = nil
 				}
-				encoded, err = codecpdf.EncodePDFImageStreamInterpolate(ctx, unwrapped, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
 			} else if err == nil && !sliceSharesBacking(encoded.Data, rawCopy.Data) {
 				if acquiredRelease != nil {
 					acquiredRelease()
@@ -1589,14 +1821,14 @@ func (s *pdfStreamSession) registerImage(ctx context.Context, src *Reader, img i
 				}
 			}
 		} else {
+			encoded, err = encodeFallback(rawImg)
 			if entry.rawSource != nil {
 				entry.rawSource.releaseData()
 				entry.rawSource = nil
 			}
-			encoded, err = codecpdf.EncodePDFImageStreamInterpolate(ctx, unwrapped, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
 		}
 	} else {
-		encoded, err = codecpdf.EncodePDFImageStreamInterpolate(ctx, unwrapped, s.compression.pdfOptions(), target, s.compressLevel, interpolate)
+		encoded, err = encodeFallback(nil)
 	}
 	if err == nil && len(encoded.SMaskData) > 0 {
 		entry.smaskRef = s.writer.AllocRef()
@@ -2419,12 +2651,86 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 	alpha := p.renderer.compatibility.stampAlphaByte()
 	needGroup := alpha < 255
 	digest := pdfFastHash128(s.Data)
+	type loadedStampPage struct {
+		content *PageContent
+		box     Box
+	}
+	var preReader *Reader
+	var preChild *Renderer
+	var prePages []loadedStampPage
+	p.session.formMu.Lock()
+	refSize, hasRefSize := p.session.stampSizes[digest]
+	p.session.formMu.Unlock()
+	if !hasRefSize {
+		reader, err := NewReader(&Input{reader: bytes.NewReader(s.Data), size: int64(len(s.Data))}, readerOpts...)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		doc, err := reader.docContext(ctx)
+		if err != nil {
+			return err
+		}
+		child := p.renderer.syncChildRenderer(reader)
+		defer child.Close()
+		child.transparentBackground = true
+		child.compactStrokes = true
+		child.compatibility = CompatibilityOptions{
+			IgnorePathCase:             p.renderer.compatibility.IgnorePathCase,
+			RelaxImageMask:             p.renderer.compatibility.RelaxImageMask,
+			TransparentStampBackground: p.renderer.compatibility.TransparentStampBackground,
+		}
+		child.renderingStamp = true
+		prePages = make([]loadedStampPage, 0, len(doc.Pages.Page))
+		for _, ref := range doc.Pages.Page {
+			content, err := reader.readPageContentReadOnly(ctx, ref, false, false)
+			if err != nil {
+				return err
+			}
+			sealBox, err := child.PageBoxContext(ctx, content)
+			if err != nil {
+				return err
+			}
+			if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
+				continue
+			}
+			prePages = append(prePages, loadedStampPage{content: content, box: sealBox})
+			if !hasRefSize {
+				refSize = [2]float64{sealBox.W, sealBox.H}
+				hasRefSize = true
+			} else {
+				refSize[0] = min(refSize[0], sealBox.W)
+				refSize[1] = min(refSize[1], sealBox.H)
+			}
+		}
+		preReader = reader
+		preChild = child
+		if hasRefSize {
+			p.session.formMu.Lock()
+			p.session.stampSizes[digest] = refSize
+			p.session.formMu.Unlock()
+		}
+	}
+	scale := 1.0
+	if hasRefSize && refSize[0] > 0 && refSize[1] > 0 {
+		scale = max(s.Box.W/refSize[0], s.Box.H/refSize[1])
+	}
+	if p.imageScale > 1 {
+		scale *= p.imageScale
+	}
+	scaleStep := 0
+	var subScale float64
+	if scale > 1+1e-6 {
+		scaleStep = int(math.Ceil(scale * 4))
+		subScale = float64(scaleStep) / 4
+	}
 	key := pdfStampFormKey{
 		digest:           digest,
 		printing:         p.renderer.printing,
 		printContents:    p.renderer.printContents,
 		annotations:      p.renderer.renderAnnotations,
 		highRes:          p.renderer.dpi >= 300,
+		scaleStep:        scaleStep,
 		ignorePathCase:   p.renderer.compatibility.IgnorePathCase,
 		relaxMask:        p.renderer.compatibility.RelaxImageMask,
 		transparentWhite: p.renderer.compatibility.TransparentStampBackground,
@@ -2456,44 +2762,55 @@ func (p *pdfRenderer) drawOFDStamp(s Stamp) error {
 				}
 				close(group.done)
 			}()
-			reader, err := NewReader(&Input{reader: bytes.NewReader(s.Data), size: int64(len(s.Data))}, readerOpts...)
-			if err != nil {
-				compileErr = err
-				return
-			}
-			defer reader.Close()
-			doc, err := reader.docContext(ctx)
-			if err != nil {
-				compileErr = err
-				return
-			}
-			child := p.renderer.syncChildRenderer(reader)
-			child.transparentBackground = true
-			child.compactStrokes = true
-			child.compatibility = CompatibilityOptions{
-				IgnorePathCase:             p.renderer.compatibility.IgnorePathCase,
-				RelaxImageMask:             p.renderer.compatibility.RelaxImageMask,
-				TransparentStampBackground: p.renderer.compatibility.TransparentStampBackground,
-			}
-			child.renderingStamp = true
-			forms := make([]pdfStampPageForm, 0, len(doc.Pages.Page))
-			for _, ref := range doc.Pages.Page {
-				content, err := reader.readPageContentReadOnly(ctx, ref, false, false)
+			child := preChild
+			pages := prePages
+			if preReader == nil {
+				reader, err := NewReader(&Input{reader: bytes.NewReader(s.Data), size: int64(len(s.Data))}, readerOpts...)
 				if err != nil {
 					compileErr = err
-					break
+					return
 				}
-				sealBox, err := child.PageBoxContext(ctx, content)
+				defer reader.Close()
+				doc, err := reader.docContext(ctx)
 				if err != nil {
 					compileErr = err
-					break
+					return
 				}
-				if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
-					continue
+				child = p.renderer.syncChildRenderer(reader)
+				defer child.Close()
+				child.transparentBackground = true
+				child.compactStrokes = true
+				child.compatibility = CompatibilityOptions{
+					IgnorePathCase:             p.renderer.compatibility.IgnorePathCase,
+					RelaxImageMask:             p.renderer.compatibility.RelaxImageMask,
+					TransparentStampBackground: p.renderer.compatibility.TransparentStampBackground,
 				}
+				child.renderingStamp = true
+				pages = make([]loadedStampPage, 0, len(doc.Pages.Page))
+				for _, ref := range doc.Pages.Page {
+					content, err := reader.readPageContentReadOnly(ctx, ref, false, false)
+					if err != nil {
+						compileErr = err
+						return
+					}
+					sealBox, err := child.PageBoxContext(ctx, content)
+					if err != nil {
+						compileErr = err
+						return
+					}
+					if !rasterPositive(sealBox.W) || !rasterPositive(sealBox.H) {
+						continue
+					}
+					pages = append(pages, loadedStampPage{content: content, box: sealBox})
+				}
+			}
+			forms := make([]pdfStampPageForm, 0, len(pages))
+			for _, item := range pages {
+				sealBox := item.box
 				subPDF := newPDFFormRenderer(p.session, ctx, child, sealBox.W, sealBox.H, p.zw)
 				subPDF.activeComp = p.activeComp
-				if err := subPDF.renderPage(content, false); err != nil {
+				subPDF.imageScale = subScale
+				if err := subPDF.renderPage(item.content, false); err != nil {
 					compileErr = err
 					break
 				}
@@ -3120,6 +3437,9 @@ func (p *pdfRenderer) fillRasterizedShading(path GeometryPath, paint Paint, even
 		return err
 	}
 	dpi := max(p.renderer.dpi, 150.0)
+	if p.imageScale > 1 {
+		dpi *= p.imageScale
+	}
 	maxSide := 2048.0
 	if wPx, hPx := box.W*dpi/25.4, box.H*dpi/25.4; wPx > maxSide || hPx > maxSide {
 		dpi *= maxSide / max(wPx, hPx)
@@ -5508,9 +5828,13 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 	} else {
 		cacheKey = pdfRawCacheKey{reader: renderer.reader, path: clean}
 	}
+	allowRGBAPNG := p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0
 	p.session.rawMu.Lock()
 	if cached, found := p.session.rawCache[cacheKey]; found {
 		p.session.rawMu.Unlock()
+		if cached != nil {
+			cached.attachSource(renderer.reader, clean, allowRGBAPNG)
+		}
 		return cached
 	}
 	p.session.rawMu.Unlock()
@@ -5533,10 +5857,12 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 		p.session.rawCache[cacheKey] = cached
 		p.session.rawMu.Unlock()
 		release()
+		if cached != nil {
+			cached.attachSource(renderer.reader, clean, allowRGBAPNG)
+		}
 		return cached
 	}
 	p.session.rawMu.Unlock()
-	allowRGBAPNG := p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0
 	raw := tryPDFRawImageMode(ctx, data, allowRGBAPNG)
 	if raw == nil && ctx.Err() != nil {
 		release()
@@ -5548,27 +5874,7 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 			raw.release = release
 			release = nil
 		}
-		srcPath := clean
-		raw.reload = func(rctx context.Context, src *Reader) ([]byte, func(), error) {
-			if src == nil {
-				return nil, nil, nil
-			}
-			reloaded, rrel, rerr := src.readFileViewPooledDetachedContext(rctx, srcPath)
-			if rerr != nil {
-				rrel()
-				return nil, nil, rerr
-			}
-			next := tryPDFRawImageMode(rctx, reloaded, allowRGBAPNG)
-			if next == nil || next.raw == nil {
-				rrel()
-				return nil, nil, nil
-			}
-			if !sliceSharesBacking(next.raw.Data, reloaded) {
-				rrel()
-				return next.raw.Data, nil, nil
-			}
-			return next.raw.Data, rrel, nil
-		}
+		raw.attachSource(renderer.reader, clean, allowRGBAPNG)
 	}
 	if release != nil {
 		release()
@@ -5579,6 +5885,9 @@ func (p *pdfRenderer) rawImageResource(renderer *Renderer, obj ImageObject) *pdf
 		p.session.rawMu.Unlock()
 		if raw != nil {
 			raw.releaseData()
+		}
+		if existing != nil {
+			existing.attachSource(renderer.reader, clean, allowRGBAPNG)
 		}
 		return existing
 	}
@@ -5600,9 +5909,12 @@ func (p *pdfRenderer) rawJPEGFromEncoded(encoded *EncodedImage) *pdfRawImage {
 	p.session.rawMu.Lock()
 	if cached, found := p.session.rawDigest[digest]; found {
 		p.session.rawMu.Unlock()
-		return cached
+		if cached == nil || cached.canAcquire() {
+			return cached
+		}
+	} else {
+		p.session.rawMu.Unlock()
 	}
-	p.session.rawMu.Unlock()
 	w, h, colorSpace, ok := probePDFRawJPEG(p.ctx, data, false)
 	if !ok || encoded.Bounds() != image.Rect(0, 0, w, h) {
 		return nil
@@ -5614,7 +5926,7 @@ func (p *pdfRenderer) rawJPEGFromEncoded(encoded *EncodedImage) *pdfRawImage {
 	raw := &pdfRawImage{raw: &codecpdf.RawImage{Filter: "DCTDecode", Width: w, Height: h, BitsPerComponent: 8, ColorSpace: colorSpace, Data: data}}
 	raw.raw.Key = raw
 	p.session.rawMu.Lock()
-	if existing, found := p.session.rawDigest[digest]; found {
+	if existing, found := p.session.rawDigest[digest]; found && (existing == nil || existing.canAcquire()) {
 		p.session.rawMu.Unlock()
 		return existing
 	}
@@ -5635,9 +5947,12 @@ func (p *pdfRenderer) rawPNGFromEncoded(encoded *EncodedImage) *pdfRawImage {
 	p.session.rawMu.Lock()
 	if cached, found := p.session.rawDigest[digest]; found {
 		p.session.rawMu.Unlock()
-		return cached
+		if cached == nil || cached.canAcquire() {
+			return cached
+		}
+	} else {
+		p.session.rawMu.Unlock()
 	}
-	p.session.rawMu.Unlock()
 	rawInfo := probePDFRawPNG(p.ctx, data, false)
 	if rawInfo == nil && p.session.compression.Mode != CompressionLossy && p.session.compression.ImageDPI() == 0 {
 		rawInfo = probePDFRawRGBAPNG(p.ctx, data, false)
@@ -5648,7 +5963,7 @@ func (p *pdfRenderer) rawPNGFromEncoded(encoded *EncodedImage) *pdfRawImage {
 	raw := &pdfRawImage{raw: rawInfo}
 	raw.raw.Key = raw
 	p.session.rawMu.Lock()
-	if existing, found := p.session.rawDigest[digest]; found {
+	if existing, found := p.session.rawDigest[digest]; found && (existing == nil || existing.canAcquire()) {
 		p.session.rawMu.Unlock()
 		return existing
 	}

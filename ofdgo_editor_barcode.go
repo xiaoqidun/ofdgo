@@ -194,10 +194,10 @@ func barcodeInfoFromMeta(id string, meta barcodeMetadata, bounds Box) BarcodeInf
 	}
 }
 
-// InsertBarcode 在指定页面原子插入纯矢量条码复合对象并持久化OFDGo.Barcode标引
+// AddBarcode 在指定页面原子添加纯矢量条码复合对象并持久化OFDGo.Barcode标引
 // 入参: page 零基页面索引, box 条码目标区域（毫米）, options 条码编码与外观参数
 // 返回: string 条码复合对象标识, error 校验、编码或提交错误
-func (e *Editor) InsertBarcode(page int, box Box, options BarcodeOptions) (string, error) {
+func (e *Editor) AddBarcode(page int, box Box, options BarcodeOptions) (string, error) {
 	var id string
 	err := e.Transaction(func(e *Editor) error {
 		if _, err := e.page(page); err != nil {

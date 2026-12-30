@@ -20,6 +20,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/xiaoqidun/gfxgo"
 )
@@ -834,9 +835,9 @@ func (b DefaultBackend) Region(region *Region, matrix Matrix) (GeometryPath, err
 				}
 			case "Arc":
 				size, end := parseFloats(command.EllipseSize), parseFloats(command.EndPoint)
-				angle, err := strconv.ParseFloat(command.RotationAngle, 64)
-				large, largeErr := strconv.ParseBool(command.LargeArc)
-				sweep, sweepErr := strconv.ParseBool(command.SweepDirection)
+				angle, err := strconv.ParseFloat(strings.TrimSpace(command.RotationAngle), 64)
+				large, largeErr := strconv.ParseBool(strings.TrimSpace(command.LargeArc))
+				sweep, sweepErr := strconv.ParseBool(strings.TrimSpace(command.SweepDirection))
 				if len(end) == 2 && finite(end[0]) && finite(end[1]) && err == nil && finite(angle) && largeErr == nil && sweepErr == nil {
 					rx, ry := 0.0, 0.0
 					if len(size) == 1 {

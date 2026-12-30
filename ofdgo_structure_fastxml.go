@@ -1785,6 +1785,18 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 	nonWS := false
 	for i := 0; i < len(raw); {
 		b := raw[i]
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRune(raw[i:])
+			if r == utf8.RuneError && size == 1 {
+				s.fallback = true
+				return false
+			}
+			if !unicode.IsSpace(r) {
+				nonWS = true
+			}
+			i += size
+			continue
+		}
 		if b == '\r' || !cdata && b == '&' {
 			hasSpecial = true
 		}
@@ -1794,15 +1806,6 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 		}
 		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
 			nonWS = true
-		}
-		if b >= utf8.RuneSelf {
-			r, size := utf8.DecodeRune(raw[i:])
-			if r == utf8.RuneError && size == 1 {
-				s.fallback = true
-				return false
-			}
-			i += size
-			continue
 		}
 		i++
 	}

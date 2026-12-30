@@ -141,14 +141,6 @@ type fastZipOpenHint struct {
 	cdBuf      []byte
 }
 
-// probeZipFormatContext 通过流式分块扫描ZIP Central Directory探测OFD与Office格式，不物化标准zip.Reader
-// 入参: ctx 取消Context, r 随机读取源, size 归档字节数, ignorePathCase 是否忽略路径大小写
-// 返回: fastZipFormatProbe 容器格式特征, error 读取、取消或非ZIP格式错误
-func probeZipFormatContext(ctx context.Context, r io.ReaderAt, size int64, ignorePathCase bool) (fastZipFormatProbe, error) {
-	probe, _, err := probeZipFormatWithHintContext(ctx, r, size, ignorePathCase)
-	return probe, err
-}
-
 // probeZipFormatWithHintContext 扫描ZIP Central Directory探测容器格式并返回可复用的目录尾与完整小目录缓冲
 // 入参: ctx 取消Context, r 随机读取源, size 归档字节数, ignorePathCase 是否忽略路径大小写
 // 返回: fastZipFormatProbe 容器格式特征, *fastZipOpenHint 可复用目录提示, error 读取、取消或非ZIP格式错误

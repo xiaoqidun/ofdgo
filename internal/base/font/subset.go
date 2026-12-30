@@ -30,7 +30,7 @@ import (
 // 入参: sfnt 已解析字体
 // 返回: bool 是否支持裁剪
 func Subsettable(sfnt *SFNT) bool {
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasColorTables() {
+	if sfnt.hasColorTables() {
 		return false
 	}
 	if sfnt.IsCFF {
@@ -45,21 +45,6 @@ func Subsettable(sfnt *SFNT) bool {
 		return err == nil && len(cid.fonts[0].chars) == int(sfnt.NumGlyphs())
 	}
 	return sfnt.IsTrueType && (!sfnt.hasTable("fvar") || variableSFNTSubsettable(sfnt))
-}
-
-// ValidateEmbedding 校验字体是否允许作为可编辑轮廓字体嵌入
-// 入参: data 独立OpenType字体
-// 返回: error 字体解析或嵌入限制
-func ValidateEmbedding(data []byte) error {
-	sfnt, err := ParseSFNT(data)
-	if err != nil {
-		return err
-	}
-	flags := fontEmbeddingFlags(sfnt)
-	if flags&0x0200 != 0 || flags&0x000e != 0 && flags&0x0008 == 0 {
-		return fmt.Errorf("font does not permit editable embedding")
-	}
-	return nil
 }
 
 // SFNTName 获取字体中的名称
@@ -102,7 +87,7 @@ func SubsetSFNTParsed(sfnt *SFNT, data []byte, glyphs []uint16, mapped bool) ([]
 	if sfnt == nil {
 		return nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasColorTables() {
+	if sfnt.hasColorTables() {
 		if data != nil {
 			return bytes.Clone(data), nil
 		}
@@ -268,7 +253,7 @@ func SubsetSFNTCompactWithRemap(sfnt *SFNT, glyphs []uint16) ([]byte, map[uint16
 	if sfnt == nil {
 		return nil, nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasTable("fvar") || sfnt.hasColorTables() || sfnt.hasCmapVariations {
+	if sfnt.hasTable("fvar") || sfnt.hasColorTables() || sfnt.hasCmapVariations {
 		return nil, nil, fmt.Errorf("font does not support compact remap subsetting")
 	}
 	if sfnt.IsCFF {
@@ -311,7 +296,7 @@ func SubsetSFNTForPDFParsed(sfnt *SFNT, glyphs []uint16) ([]byte, error) {
 	if sfnt == nil {
 		return nil, fmt.Errorf("nil SFNT font")
 	}
-	if fontEmbeddingFlags(sfnt)&0x0100 != 0 || sfnt.hasTable("fvar") || sfnt.hasColorTables() {
+	if sfnt.hasTable("fvar") || sfnt.hasColorTables() {
 		return nil, fmt.Errorf("font does not support PDF subsetting")
 	}
 	if sfnt.IsCFF {
@@ -395,16 +380,6 @@ func materializeSFNT(sfnt *SFNT) (*SFNT, error) {
 // 返回: bool 是否含彩色字体表
 func hasColorTables(tables map[string][]byte) bool {
 	return tables["COLR"] != nil || tables["CBDT"] != nil || tables["sbix"] != nil || tables["SVG "] != nil
-}
-
-// fontEmbeddingFlags 读取OpenType的嵌入标志，未提供OS/2表时返回零
-// 入参: sfnt 已解析字体
-// 返回: uint16 嵌入标志
-func fontEmbeddingFlags(sfnt *SFNT) uint16 {
-	if table := sfnt.Tables["OS/2"]; len(table) >= 10 {
-		return binary.BigEndian.Uint16(table[8:10])
-	}
-	return 0
 }
 
 // hasBitmapTables 判断字体是否包含嵌入式点阵表
@@ -534,7 +509,7 @@ func normalizeSubsetTablesMode(tables map[string][]byte, isCFF, requireName bool
 // 入参: sfnt 已解析字体, baseTables 参与输出的表映射, usage 用字记录, size 原编码长度
 // 返回: []byte 更小的字体子集，无确定收益时为空
 func subsetSourceSFNTTables(sfnt *SFNT, baseTables map[string][]byte, usage *Usage, size int) []byte {
-	if usage == nil || usage.Unsafe || len(usage.Characters)+len(usage.Glyphs) == 0 || !sfnt.IsTrueType && !sfnt.IsCFF || fontEmbeddingFlags(sfnt)&0x0100 != 0 {
+	if usage == nil || usage.Unsafe || len(usage.Characters)+len(usage.Glyphs) == 0 || !sfnt.IsTrueType && !sfnt.IsCFF {
 		return nil
 	}
 	var primaryTables []sfntCmap

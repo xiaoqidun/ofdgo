@@ -2590,6 +2590,21 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			loadedPages[pageKey] = true
 		}
 	}
+	activeTemplates := make(map[string]bool)
+	if e.source.document != nil {
+		for _, tpl := range e.source.document.CommonData.TemplatePage {
+			if key := editorResourceID(tpl.ID); key != "" {
+				activeTemplates[key] = true
+			}
+		}
+	}
+	if e.source.reader != nil {
+		for _, tpl := range e.source.reader.currentTemplates() {
+			if key := editorResourceID(tpl.ID); key != "" {
+				activeTemplates[key] = true
+			}
+		}
+	}
 	e.source.forEachPage(func(pageID string, _ *editorSourcePage) bool {
 		if key := editorResourceID(pageID); key != "" && !activePages[key] {
 			loadedPages[key] = true
@@ -2694,7 +2709,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		for key := range existing.layouts {
 			if slash := strings.IndexByte(key, '/'); slash > 0 {
 				pKey := key[:slash]
-				if loadedPages[pKey] || annotChangedPages[pKey] || templateChangedPages[pKey] || dirtyTemplates[pKey] || !activePages[pKey] || e.pruneComposites {
+				if loadedPages[pKey] || annotChangedPages[pKey] || templateChangedPages[pKey] || dirtyTemplates[pKey] || (!activePages[pKey] && !activeTemplates[pKey]) || e.pruneComposites {
 					hasExistingTouched = true
 					break
 				}
@@ -2747,11 +2762,11 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		keptCount := 0
 		updatedTag, rwErr := rewriteStructureReferences(ctx, tagData, tagMeta, func(pageID string, ids []string) (string, []string, error) {
 			pKey := editorResourceID(pageID)
-			if loadedPages[pKey] || !activePages[pKey] {
+			if loadedPages[pKey] || (!activePages[pKey] && !activeTemplates[pKey]) {
 				return pageID, nil, nil
 			}
 			var live map[string]bool
-			needLive := e.pruneComposites || templateChangedPages[pKey]
+			needLive := e.pruneComposites || templateChangedPages[pKey] || dirtyTemplates[pKey]
 			if needLive {
 				if liveObjects == nil {
 					liveObjects = make(map[string]map[string]bool)

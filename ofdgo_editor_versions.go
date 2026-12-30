@@ -297,7 +297,10 @@ func (e *Editor) AddVersionContext(ctx context.Context, name string) (string, er
 			patch = editorXMLPatch{position, position, list}
 		}
 		reader.files[location] = descriptor
-		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, []editorXMLPatch{patch})
+		reader.clearPackageFileDeleted(location)
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		reader.files[ofdPath] = editorPatchXML(data, []editorXMLPatch{patch})
+		reader.clearPackageFileDeleted(ofdPath)
 		reader.selectedVersion = &id
 		return reader.documentIndex, nil
 	}, func(next *Editor, _ *Reader) {
@@ -370,7 +373,9 @@ func (e *Editor) SetDefaultVersionContext(ctx context.Context, id string) error 
 		if err != nil {
 			return 0, err
 		}
-		reader.files[reader.resolvePackagePath("OFD.xml")], reader.selectedVersion = updated, &current
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		reader.files[ofdPath], reader.selectedVersion = updated, &current
+		reader.clearPackageFileDeleted(ofdPath)
 		return reader.documentIndex, nil
 	})
 }
@@ -478,6 +483,7 @@ func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) erro
 		}
 		if !verShared && !verProtected {
 			reader.files[verLoc] = updated
+			reader.clearPackageFileDeleted(verLoc)
 			return reader.documentIndex, nil
 		}
 		location := packageAvailableName(reader, nil, verLoc)
@@ -491,11 +497,14 @@ func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) erro
 				if err != nil {
 					return 0, err
 				}
-				reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, []editorXMLPatch{{node.start, node.end, fragment}})
+				ofdPath := reader.resolvePackagePath("OFD.xml")
+				reader.files[ofdPath] = editorPatchXML(data, []editorXMLPatch{{node.start, node.end, fragment}})
+				reader.clearPackageFileDeleted(ofdPath)
 				break
 			}
 		}
 		reader.files[location] = updated
+		reader.clearPackageFileDeleted(location)
 		if err := reader.retireVersionFiles(ctx, map[string]bool{verLoc: true}); err != nil {
 			return 0, err
 		}
@@ -612,7 +621,11 @@ func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 				}
 			}
 			maps.Copy(reader.files, sigPlan.updatedFiles)
+			for name := range sigPlan.updatedFiles {
+				reader.clearPackageFileDeleted(name)
+			}
 		}
+		reader.clearPackageFileDeleted(ofdPath)
 		if current == id {
 			reader.selectedVersion = nil
 		}

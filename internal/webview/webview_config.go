@@ -130,6 +130,49 @@ func parseIntelligenceConfig(args map[string]any) (applicationIntelligence, erro
 	return cfg, nil
 }
 
+// sameEndpointHost 判断两个HTTP或HTTPS接口地址的主机名与有效端口是否一致，空值或无效地址返回false
+// 入参: a 既有接口地址, b 目标接口地址
+// 返回: bool 主机与有效端口是否一致
+func sameEndpointHost(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ua, errA := url.Parse(a)
+	ub, errB := url.Parse(b)
+	if errA != nil || errB != nil || ua == nil || ub == nil {
+		return false
+	}
+	sa := strings.ToLower(ua.Scheme)
+	sb := strings.ToLower(ub.Scheme)
+	if (sa != "http" && sa != "https") || (sb != "http" && sb != "https") {
+		return false
+	}
+	ha := strings.ToLower(ua.Hostname())
+	hb := strings.ToLower(ub.Hostname())
+	if ha == "" || hb == "" || ha != hb {
+		return false
+	}
+	pa := ua.Port()
+	if pa == "" {
+		if sa == "https" {
+			pa = "443"
+		} else {
+			pa = "80"
+		}
+	}
+	pb := ub.Port()
+	if pb == "" {
+		if sb == "https" {
+			pb = "443"
+		} else {
+			pb = "80"
+		}
+	}
+	return pa == pb
+}
+
 // validate 校验外观主题与窗口材质枚举值
 // 返回: error 校验错误
 func (a applicationAppearance) validate() error {
@@ -209,6 +252,13 @@ func (v applicationVirtualPrinter) normalize() (applicationVirtualPrinter, error
 // normalize 校验并规范化智能引擎多配置项
 // 返回: applicationIntelligence 规范化后的配置, error 校验错误
 func (i applicationIntelligence) normalize() (applicationIntelligence, error) {
+	return i.normalizeWithExisting(applicationIntelligence{})
+}
+
+// normalizeWithExisting 校验并规范化智能引擎配置，对脱敏回传项按既有持久化配置自动回填密钥
+// 入参: existing 当前已持久化的智能引擎配置
+// 返回: applicationIntelligence 规范化后的配置, error 校验错误
+func (i applicationIntelligence) normalizeWithExisting(existing applicationIntelligence) (applicationIntelligence, error) {
 	out := applicationIntelligence{
 		Enabled:  i.Enabled,
 		Profiles: make([]applicationIntelligenceProfile, 0, len(i.Profiles)),
@@ -216,8 +266,16 @@ func (i applicationIntelligence) normalize() (applicationIntelligence, error) {
 	if len(i.Profiles) == 0 {
 		return out, nil
 	}
+	prevByName := make(map[string]int, len(existing.Profiles))
+	for idx, prev := range existing.Profiles {
+		if keyName := strings.TrimSpace(prev.Name); keyName != "" {
+			prevByName[keyName] = idx
+		}
+	}
+	claimed := make([]bool, len(existing.Profiles))
+	pendingRestore := make([]int, 0)
 	seen := make(map[string]struct{}, len(i.Profiles))
-	for _, src := range i.Profiles {
+	for idx, src := range i.Profiles {
 		name := strings.TrimSpace(src.Name)
 		if name == "" {
 			return applicationIntelligence{}, fmt.Errorf("配置名不能为空")
@@ -244,13 +302,50 @@ func (i applicationIntelligence) normalize() (applicationIntelligence, error) {
 				return applicationIntelligence{}, fmt.Errorf("接口地址无效")
 			}
 		}
+		key := strings.TrimSpace(src.Key)
+		if prevIdx, ok := prevByName[name]; ok {
+			claimed[prevIdx] = true
+			if key == "" && src.HasKey && sameEndpointHost(existing.Profiles[prevIdx].Endpoint, ep) {
+				key = existing.Profiles[prevIdx].Key
+			}
+		} else if key == "" && src.HasKey {
+			pendingRestore = append(pendingRestore, idx)
+		}
 		out.Profiles = append(out.Profiles, applicationIntelligenceProfile{
 			Name:     name,
 			Protocol: proto,
 			Endpoint: ep,
-			Key:      strings.TrimSpace(src.Key),
+			Key:      key,
 			Model:    strings.TrimSpace(src.Model),
 		})
+	}
+	for _, idx := range pendingRestore {
+		cur := &out.Profiles[idx]
+		if idx < len(existing.Profiles) && !claimed[idx] && existing.Profiles[idx].Key != "" && existing.Profiles[idx].Protocol == cur.Protocol && existing.Profiles[idx].Endpoint == cur.Endpoint {
+			cur.Key = existing.Profiles[idx].Key
+			claimed[idx] = true
+			continue
+		}
+		matchIdx := -1
+		matchCount := 0
+		for prevIdx, prev := range existing.Profiles {
+			if claimed[prevIdx] || prev.Key == "" {
+				continue
+			}
+			if prev.Protocol == cur.Protocol && prev.Endpoint == cur.Endpoint {
+				matchIdx = prevIdx
+				matchCount++
+			}
+		}
+		if matchCount == 1 {
+			cur.Key = existing.Profiles[matchIdx].Key
+			claimed[matchIdx] = true
+			continue
+		}
+		if idx < len(existing.Profiles) && !claimed[idx] && existing.Profiles[idx].Key != "" && sameEndpointHost(existing.Profiles[idx].Endpoint, cur.Endpoint) {
+			cur.Key = existing.Profiles[idx].Key
+			claimed[idx] = true
+		}
 	}
 	current := strings.TrimSpace(i.Current)
 	if _, ok := seen[current]; !ok {
@@ -421,12 +516,12 @@ func (h *host) initConfigSnapshot() applicationConfigSnapshot {
 // 入参: value 智能引擎配置
 // 返回: applicationIntelligence 已生效配置, error 校验或保存错误
 func (h *host) setIntelligence(value applicationIntelligence) (applicationIntelligence, error) {
-	normalized, err := value.normalize()
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
+	normalized, err := value.normalizeWithExisting(h.config.Intelligence)
 	if err != nil {
 		return applicationIntelligence{}, err
 	}
-	h.configMu.Lock()
-	defer h.configMu.Unlock()
 	if h.config.Intelligence.Enabled == normalized.Enabled && h.config.Intelligence.Current == normalized.Current && slices.Equal(h.config.Intelligence.Profiles, normalized.Profiles) {
 		return normalized, nil
 	}

@@ -63,13 +63,17 @@ func layoutWatermark(ctx context.Context, base GraphicObject, bounds, box Box, o
 		angle := math.Mod(options.Angle, 360) * math.Pi / 180
 		width := math.Max(bounds.W, (math.Abs(math.Cos(angle))*box.W+math.Abs(math.Sin(angle))*box.H)*scale)
 		height := math.Max(bounds.H, (math.Abs(math.Sin(angle))*box.W+math.Abs(math.Cos(angle))*box.H)*scale)
-		columns = math.Max(1, math.Floor((area.W+options.Gap)/(width+options.Gap)))
-		rows = math.Max(1, math.Floor((area.H+options.Gap)/(height+options.Gap)))
+		stepX, stepY := width+options.Gap, height+options.Gap
+		if !finite(stepX) || !finite(stepY) || stepX <= 0 || stepY <= 0 {
+			return Annotation{}, fmt.Errorf("invalid watermark tile step")
+		}
+		columns = math.Max(1, math.Floor((area.W+options.Gap)/stepX))
+		rows = math.Max(1, math.Floor((area.H+options.Gap)/stepY))
 	} else {
 		area = Box{X: area.X + (area.W-bounds.W)/2, Y: area.Y + (area.H-bounds.H)/2, W: bounds.W, H: bounds.H}
 	}
-	if !finite(columns*rows) || columns*rows > 100000 {
-		return Annotation{}, fmt.Errorf("too many watermark tiles")
+	if !finite(columns) || !finite(rows) || !finite(columns*rows) || columns < 1 || rows < 1 || columns*rows > float64(math.MaxInt) {
+		return Annotation{}, fmt.Errorf("invalid watermark tile count")
 	}
 	annotation := Annotation{Type: "Watermark", Creator: options.Creator, Appearance: &Appearance{Boundary: editorBoxString(area)}}
 	annotation.Appearance.Objects = make([]GraphicObject, 0, int(columns*rows))

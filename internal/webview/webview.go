@@ -5447,10 +5447,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if flag("raw") {
 			return guigo.Result{RawBytes: rawJSON, ContentType: "application/json"}, nil
 		}
-		if len(rawJSON) <= inlinePayloadMaxBytes {
-			return guigo.Result{Value: json.RawMessage(rawJSON), RawBytes: rawJSON, ContentType: "application/json"}, nil
-		}
-		delivered, wasStreamed := h.maybeStreamPayload("", "", h.fonts)
+		delivered, wasStreamed := h.maybeStreamRawPayload("", "", rawJSON)
 		var discard func()
 		if wasStreamed {
 			discard = func() { h.discard(delivered) }
@@ -7006,18 +7003,11 @@ func (h *host) encodeValueTracked(ctx context.Context, value any) (any, bool, bo
 	}
 }
 
-// maybeStreamPayload 当任意调用JSON序列化结果超过64KiB阈值时统一分流至一次性/__native/payload/内存流，未超阈值直接返回已序列化RawMessage
-// 入参: engineID 会话标识, docToken 当前文档资源令牌, encoded 已编码调用结果
+// maybeStreamRawPayload 当已序列化的JSON字节超过内联阈值时分流至一次性/__native/payload/内存流，避免重复编码
+// 入参: engineID 会话标识, docToken 当前文档资源令牌, raw 已序列化的JSON字节
 // 返回: any 替换后的载荷描述符或已序列化RawMessage, bool 是否已分流至一次性载荷流
-func (h *host) maybeStreamPayload(engineID, docToken string, encoded any) (any, bool) {
-	if h.svgStreams == nil || encoded == nil || !mayExceedInlinePayload(encoded, inlinePayloadMaxBytes) {
-		return encoded, false
-	}
-	raw, err := marshalNoEscape(encoded)
-	if err != nil {
-		return encoded, false
-	}
-	if len(raw) <= inlinePayloadMaxBytes {
+func (h *host) maybeStreamRawPayload(engineID, docToken string, raw []byte) (any, bool) {
+	if h.svgStreams == nil || len(raw) <= inlinePayloadMaxBytes {
 		return json.RawMessage(raw), false
 	}
 	var payloadURL string
@@ -7030,6 +7020,20 @@ func (h *host) maybeStreamPayload(engineID, docToken string, encoded any) (any, 
 		return json.RawMessage(raw), false
 	}
 	return map[string]any{nativePayloadURLKey: payloadURL}, true
+}
+
+// maybeStreamPayload 当任意调用JSON序列化结果超过64KiB阈值时统一分流至一次性/__native/payload/内存流，未超阈值直接返回已序列化RawMessage
+// 入参: engineID 会话标识, docToken 当前文档资源令牌, encoded 已编码调用结果
+// 返回: any 替换后的载荷描述符或已序列化RawMessage, bool 是否已分流至一次性载荷流
+func (h *host) maybeStreamPayload(engineID, docToken string, encoded any) (any, bool) {
+	if h.svgStreams == nil || encoded == nil || !mayExceedInlinePayload(encoded, inlinePayloadMaxBytes) {
+		return encoded, false
+	}
+	raw, err := marshalNoEscape(encoded)
+	if err != nil {
+		return encoded, false
+	}
+	return h.maybeStreamRawPayload(engineID, docToken, raw)
 }
 
 // discard 释放页面未接收的临时结果、大SVG流及JSON大载荷流

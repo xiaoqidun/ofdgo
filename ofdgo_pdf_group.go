@@ -683,18 +683,41 @@ func pdfEncodeGeometryPathsOFD(paths []GeometryPath, offsetX, offsetY float64) (
 	return string(buf), nil
 }
 
-// clonePDFImageIDs 复制图像资源索引映射及其值切片，防止局部导入器污染父级切片
-// 入参: source 源图像索引表
-// 返回: map[pdfImageKey][]pdfImageResource 独立浅拷贝映射
-func clonePDFImageIDs(source map[pdfImageKey][]pdfImageResource) map[pdfImageKey][]pdfImageResource {
-	if len(source) == 0 {
-		return nil
+// collectLiveOwnerResourceIDs 统计父级编辑器链中仍持有有效字节数据或无需文件载荷的资源ID集合
+// 入参: owners 父级编辑器列表
+// 返回: map[string]bool 可安全复用的资源ID集合, bool 是否存在任意图像资源数据已清空
+func collectLiveOwnerResourceIDs(owners []*Editor) (map[string]bool, bool) {
+	namedData := make(map[string]bool)
+	for _, owner := range owners {
+		for _, res := range owner.resources {
+			if res.name != "" && len(res.data) != 0 {
+				namedData[cleanPackagePath(res.name)] = true
+			}
+		}
 	}
-	cloned := make(map[pdfImageKey][]pdfImageResource, len(source))
-	for k, v := range source {
-		cloned[k] = slices.Clone(v)
+	live := make(map[string]bool)
+	hasClearedImage := false
+	for _, owner := range owners {
+		for _, res := range owner.resources {
+			switch {
+			case res.font != nil:
+				if res.font.FontFile == "" || len(res.data) != 0 || (owner.fonts[res.font.ID] != nil && len(owner.fonts[res.font.ID].Data) != 0) {
+					live[res.font.ID] = true
+				}
+			case res.image != nil:
+				if len(res.data) != 0 || (res.image.MediaFile != "" && namedData[cleanPackagePath(res.image.MediaFile)]) {
+					live[res.image.ID] = true
+				} else {
+					hasClearedImage = true
+				}
+			case res.space != nil:
+				if res.space.Profile == "" || len(res.data) != 0 || namedData[cleanPackagePath(res.space.Profile)] {
+					live[res.space.ID] = true
+				}
+			}
+		}
 	}
-	return cloned
+	return live, hasClearedImage
 }
 
 // add 将新的覆盖形状列表加入索引
@@ -1254,16 +1277,18 @@ func (p *pdfImporter) syncReferencedResources() {
 			presentNames[cleanPackagePath(res.name)] = true
 		}
 	}
-	attachNamed := func(owner *Editor, rawName string) {
+	attachNamed := func(rawName string) {
 		target := cleanPackagePath(rawName)
 		if target == "" || target == "." || presentNames[target] {
 			return
 		}
-		for _, item := range owner.resources {
-			if item.name != "" && cleanPackagePath(item.name) == target && len(item.data) != 0 {
-				p.editor.resources = append(p.editor.resources, editorResource{name: item.name, data: item.data})
-				presentNames[target] = true
-				return
+		for _, owner := range p.resourceOwners {
+			for _, item := range owner.resources {
+				if item.name != "" && cleanPackagePath(item.name) == target && len(item.data) != 0 {
+					p.editor.resources = append(p.editor.resources, editorResource{name: item.name, data: item.data})
+					presentNames[target] = true
+					return
+				}
 			}
 		}
 	}
@@ -1323,6 +1348,9 @@ func (p *pdfImporter) syncReferencedResources() {
 					p.editor.fonts = make(map[string]*FontResource)
 				}
 				p.editor.fonts[id] = parsed
+				if res.font.FontFile != "" && len(res.data) == 0 && len(parsed.Data) != 0 {
+					res.data = parsed.Data
+				}
 			}
 			if metrics, ok := owner.fontMetrics[id]; ok {
 				if p.editor.fontMetrics == nil {
@@ -1340,14 +1368,14 @@ func (p *pdfImporter) syncReferencedResources() {
 		}
 		present[id] = true
 		p.editor.resources = append(p.editor.resources, res)
-		if res.name != "" {
+		if res.name != "" && len(res.data) != 0 {
 			presentNames[cleanPackagePath(res.name)] = true
 		}
 		if res.image != nil && res.image.MediaFile != "" && len(res.data) == 0 {
-			attachNamed(owner, res.image.MediaFile)
+			attachNamed(res.image.MediaFile)
 		}
 		if res.space != nil && res.space.Profile != "" && len(res.data) == 0 {
-			attachNamed(owner, res.space.Profile)
+			attachNamed(res.space.Profile)
 		}
 		if res.composite != "" {
 			for _, ref := range res.references {
@@ -1597,15 +1625,42 @@ func (p *pdfImporter) compileGroup(build func(*pdfImporter) error) (*RasterPage,
 		owners = append(owners, p.editor)
 		owners = append(owners, p.resourceOwners...)
 		local.resourceOwners = owners
+		liveIDs, hasClearedImage := collectLiveOwnerResourceIDs(owners)
 		local.cmykSpace = p.cmykSpace
 		local.rgbSpace = p.rgbSpace
-		local.iccSpaces = maps.Clone(p.iccSpaces)
-		local.imageIDs = clonePDFImageIDs(p.imageIDs)
-		local.imageContents = p.imageContents
+		if len(p.iccSpaces) != 0 {
+			local.iccSpaces = make(map[pdfICCKey]string, len(p.iccSpaces))
+			for k, id := range p.iccSpaces {
+				if liveIDs[id] {
+					local.iccSpaces[k] = id
+				}
+			}
+		}
+		if len(p.imageIDs) != 0 {
+			local.imageIDs = make(map[pdfImageKey][]pdfImageResource, len(p.imageIDs))
+			for k, list := range p.imageIDs {
+				var kept []pdfImageResource
+				for _, item := range list {
+					if liveIDs[item.id] {
+						kept = append(kept, item)
+					}
+				}
+				if len(kept) != 0 {
+					local.imageIDs[k] = kept
+				}
+			}
+		}
+		if !hasClearedImage {
+			local.imageContents = p.imageContents
+		}
 		local.patternCells = p.patternCells
 		local.clipTexts = maps.Clone(p.clipTexts)
 		if len(p.fontIDs) != 0 {
-			local.fontIDs = maps.Clone(p.fontIDs)
+			for f, id := range p.fontIDs {
+				if liveIDs[id] {
+					local.fontIDs[f] = id
+				}
+			}
 		}
 		if len(p.externalFonts) != 0 {
 			local.externalFonts = maps.Clone(p.externalFonts)

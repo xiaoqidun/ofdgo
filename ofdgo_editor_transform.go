@@ -771,14 +771,23 @@ func pruneRedundantOuterClips(clips **Clips, objectCTM Matrix, after Box) {
 		return
 	}
 	usesObj := (*clips).usesObjectMatrix()
-	kept := (*clips).Clip[:0]
+	orig := (*clips).Clip
+	var kept []Clip
 	changed := false
-	for _, clip := range (*clips).Clip {
+	for i, clip := range orig {
 		if corners, ok := clipRectCorners(clip, usesObj, objectCTM); ok && cornersMatchBox(corners, after.W, after.H) {
-			changed = true
+			if !changed {
+				changed = true
+				if i > 0 {
+					kept = make([]Clip, i, len(orig)-1)
+					copy(kept, orig[:i])
+				}
+			}
 			continue
 		}
-		kept = append(kept, clip)
+		if changed {
+			kept = append(kept, clip)
+		}
 	}
 	if !changed {
 		return
@@ -788,7 +797,7 @@ func pruneRedundantOuterClips(clips **Clips, objectCTM Matrix, after Box) {
 		return
 	}
 	copyClips := **clips
-	copyClips.Clip = slices.Clone(kept)
+	copyClips.Clip = kept
 	*clips = &copyClips
 }
 
@@ -1424,7 +1433,18 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 	if err != nil {
 		return GraphicObject{}, err
 	}
-	visible, err := renderer.ObjectBounds(object, layerDrawParam)
+	probe := cloneEditorData(object)
+	switch probe.Type {
+	case "ImageObject":
+		probe.ImageObject.Visible, probe.ImageObject.Alpha = nil, nil
+	case "PathObject":
+		probe.PathObject.Visible, probe.PathObject.Alpha = nil, nil
+	case "TextObject":
+		probe.TextObject.Visible, probe.TextObject.Alpha = nil, nil
+	case "CompositeObject":
+		probe.CompositeObject.Visible, probe.CompositeObject.Alpha = nil, nil
+	}
+	visible, err := renderer.ObjectBounds(probe, layerDrawParam)
 	if err != nil {
 		return GraphicObject{}, err
 	}
@@ -1439,15 +1459,21 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 		return GraphicObject{}, err
 	}
 	shifted := editorBoxString(Box{X: box.X - extent.X, Y: box.Y - extent.Y, W: box.W, H: box.H})
+	var liftedVisible *bool
+	var liftedAlpha *int
 	switch child.Type {
 	case "ImageObject":
-		child.ImageObject.ID, child.ImageObject.Boundary = childID, shifted
+		liftedVisible, liftedAlpha = child.ImageObject.Visible, child.ImageObject.Alpha
+		child.ImageObject.ID, child.ImageObject.Boundary, child.ImageObject.Visible, child.ImageObject.Alpha = childID, shifted, nil, nil
 	case "PathObject":
-		child.PathObject.ID, child.PathObject.Boundary = childID, shifted
+		liftedVisible, liftedAlpha = child.PathObject.Visible, child.PathObject.Alpha
+		child.PathObject.ID, child.PathObject.Boundary, child.PathObject.Visible, child.PathObject.Alpha = childID, shifted, nil, nil
 	case "TextObject":
-		child.TextObject.ID, child.TextObject.Boundary = childID, shifted
+		liftedVisible, liftedAlpha = child.TextObject.Visible, child.TextObject.Alpha
+		child.TextObject.ID, child.TextObject.Boundary, child.TextObject.Visible, child.TextObject.Alpha = childID, shifted, nil, nil
 	case "CompositeObject":
-		child.CompositeObject.ID, child.CompositeObject.Boundary = childID, shifted
+		liftedVisible, liftedAlpha = child.CompositeObject.Visible, child.CompositeObject.Alpha
+		child.CompositeObject.ID, child.CompositeObject.Boundary, child.CompositeObject.Visible, child.CompositeObject.Alpha = childID, shifted, nil, nil
 	}
 	var data []byte
 	if origin == nil {
@@ -1519,7 +1545,7 @@ func (e *Editor) transformObjectResource(object GraphicObject, matrix Matrix, or
 		}
 	}
 	e.resources = append(e.resources, resource)
-	object = GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{ID: origID, ResourceID: id, Boundary: editorBoxString(extent)}}
+	object = GraphicObject{Type: "CompositeObject", CompositeObject: &CompositeObject{ID: origID, ResourceID: id, Boundary: editorBoxString(extent), Visible: liftedVisible, Alpha: liftedAlpha}}
 	return transformEditorMatrixWithExtent(object, matrix, Box{W: extent.W, H: extent.H}), nil
 }
 

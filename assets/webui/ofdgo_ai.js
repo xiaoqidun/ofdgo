@@ -4735,10 +4735,33 @@ const AI_TOOLS = [
 		async run(ctx, args) {
 			await ctx.ensureEditing();
 			const countNodes = list => Array.isArray(list) ? list.reduce((acc, it) => acc + 1 + countNodes(it?.children), 0) : 0;
-			const act = String(args.action || "");
+			const act = String(args.action || "").trim();
+			const pageCount = ctx.getState().doc?.pageCount || 0;
+			const parseStrictInt = raw => {
+				if (typeof raw === "number") return Number.isInteger(raw) ? raw : NaN;
+				if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) return Number(raw.trim());
+				return NaN;
+			};
+			const validatePageNumber = rawPage => {
+				const p = parseStrictInt(rawPage);
+				if (!Number.isInteger(p) || p < 1 || p > pageCount) {
+					throw new Error(pageCount > 0 ? `页码超出范围：1-${pageCount}` : "当前文档无页面");
+				}
+				return p;
+			};
+			const validateTreePages = items => {
+				if (!Array.isArray(items)) return;
+				for (const it of items) {
+					if (!it || typeof it !== "object") continue;
+					if (it.page !== undefined && it.page !== null && it.page !== "") validatePageNumber(it.page);
+					if (Array.isArray(it.children)) validateTreePages(it.children);
+				}
+			};
 			if (act === "replace") {
+				if (!Array.isArray(args.items) || !args.items.length) throw new Error("缺少目录项列表");
+				validateTreePages(args.items);
 				const tree = normalizeOutlineTreeInput(args.items);
-				if (!tree.length) throw new Error("替换目录至少需要一项有效标题（清空请使用clear）");
+				if (!tree.length) throw new Error("缺少有效目录标题");
 				const ok = await ctx.changeDocument("ofdgoChangeOutline", "replace", [], JSON.stringify(tree), -1);
 				if (!ok) throw new Error("替换目录失败");
 				const total = countNodes(ctx.getState().doc?.outlines);
@@ -4749,9 +4772,27 @@ const AI_TOOLS = [
 				if (!ok) throw new Error("清空目录失败");
 				return { detail: "已清空", result: { ok: true, total: 0 } };
 			}
-			const path = Array.isArray(args.path) ? args.path.map(n => Number(n)).filter(Number.isInteger) : [];
-			const page = Number(args.page) > 0 ? Number(args.page) - 1 : -1;
-			const ok = await ctx.changeDocument("ofdgoChangeOutline", act, path, String(args.title || ""), page);
+			if (act !== "add" && act !== "update" && act !== "delete") {
+				throw new Error(`不支持的目录操作：${act}`);
+			}
+			if (args.path !== undefined && args.path !== null) {
+				if (!Array.isArray(args.path) || args.path.some(n => { const v = parseStrictInt(n); return !Number.isInteger(v) || v < 0; })) {
+					throw new Error("目录路径必须为非负整数数组");
+				}
+			}
+			const path = Array.isArray(args.path) ? args.path.map(n => parseStrictInt(n)) : [];
+			if ((act === "update" || act === "delete") && !path.length) {
+				throw new Error("缺少目录节点路径");
+			}
+			const title = String(args.title ?? "").trim();
+			if ((act === "add" || act === "update") && !title) {
+				throw new Error("缺少目录标题");
+			}
+			let page = -1;
+			if (args.page !== undefined && args.page !== null && args.page !== "") {
+				page = validatePageNumber(args.page) - 1;
+			}
+			const ok = await ctx.changeDocument("ofdgoChangeOutline", act, path, title, page);
 			if (!ok) throw new Error("目录操作失败");
 			const total = countNodes(ctx.getState().doc?.outlines);
 			return { detail: `共${total}项`, result: { ok: true, total } };
@@ -4800,9 +4841,20 @@ const AI_TOOLS = [
 		},
 		async run(ctx, args) {
 			await ctx.ensureEditing();
-			const pages = Number(args.page) > 0 ? [Number(args.page) - 1] : [];
+			const query = typeof args.query === "string" ? args.query : "";
+			if (!query) throw new Error("缺少查找内容");
+			if (typeof args.replacement !== "string") throw new Error("替换内容必须为字符串");
+			let pages = [];
+			if (args.page !== undefined && args.page !== null && args.page !== "") {
+				const pageCount = ctx.getState().doc?.pageCount || 0;
+				const p = typeof args.page === "number" ? (Number.isInteger(args.page) ? args.page : NaN) : (typeof args.page === "string" && /^-?\d+$/.test(args.page.trim()) ? Number(args.page.trim()) : NaN);
+				if (!Number.isInteger(p) || p < 1 || p > pageCount) {
+					throw new Error(pageCount > 0 ? `页码超出范围：1-${pageCount}` : "当前文档无页面");
+				}
+				pages = [p - 1];
+			}
 			const opts = { regex: Boolean(args.regex), caseSensitive: Boolean(args.caseSensitive), wholeWord: false, crossLine: true, reflow: true };
-			const ok = await ctx.changeDocument("ofdgoReplaceText", pages, String(args.query || ""), String(args.replacement ?? ""), opts);
+			const ok = await ctx.changeDocument("ofdgoReplaceText", pages, query, args.replacement, opts);
 			if (!ok) throw new Error("替换失败");
 			const res = ctx.getState().lastReplaceResult || {};
 			return { detail: `共${res.replaced || 0}处`, result: res };
@@ -6160,8 +6212,14 @@ function isPayloadTooLargeError(err) {
 
 function isVisionUnsupportedError(err) {
 	const msg = String(err?.message || err || "");
-	return (/(image|vision|multimodal|media|input_image)/i.test(msg) && /(not support|unsupported|does not support|cannot|invalid|unknown|only text|not allow|not accept|bad request|unrecognized)/i.test(msg))
-		|| /(不支持|无法处理|仅支持纯文本).*(图|视觉|多模态)|(图|视觉|多模态).*(不支持|不可用)/.test(msg);
+	if (!msg) return false;
+	if (/(corrupt|malformed|decode|invalid base64|base64|too large|file size|dimensions|resolution|aspect ratio|image format|media[_ ]?type|mime|download.*image|fetch.*image|图片格式|图像格式|无法解码|图片过大|图片损坏)/i.test(msg)) {
+		return false;
+	}
+	return /(does not support|do not support|not support|unsupported|cannot (?:read|process|accept|handle)|not allow|not accept|no vision|without vision|text[- ]only|only text)[^.\n]{0,40}\b(image|images|vision|multimodal|input_image|image_url|visual)\b/i.test(msg)
+		|| /\b(image(?:s| input|_url)?|input_image|vision|multimodal)\b[^.\n]{0,40}(is not supported|are not supported|not supported|unsupported|not allowed|not accepted|disabled|unavailable|only text|text[- ]only)/i.test(msg)
+		|| /(unknown|unrecognized|unsupported)\s+(?:content\s+)?(?:block\s+|part\s+|item\s+)?type[^.\n]{0,30}\b(image|input_image|image_url)\b/i.test(msg)
+		|| /(不支持|仅支持纯文本|无视觉|未开启视觉).{0,16}(图片|图像|视觉|多模态|识图)|(图片|图像|视觉|多模态|识图).{0,16}(不支持|不可用|未开启)/.test(msg);
 }
 
 function isToolOutputArrayUnsupportedError(err) {
@@ -6285,13 +6343,32 @@ async function runSSEStream(req, onJSON, signal) {
 	parser.end();
 }
 
+function isPlainObject(val) {
+	return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+
+function parseToolArguments(raw, fallbackObj = null) {
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (!trimmed) return { args: isPlainObject(fallbackObj) ? fallbackObj : {}, parseError: false };
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (isPlainObject(parsed)) return { args: parsed, parseError: false };
+			return { args: {}, parseError: true };
+		} catch {
+			return { args: {}, parseError: true };
+		}
+	}
+	if (raw !== undefined && raw !== null) {
+		if (isPlainObject(raw)) return { args: raw, parseError: false };
+		return { args: {}, parseError: true };
+	}
+	return { args: isPlainObject(fallbackObj) ? fallbackObj : {}, parseError: false };
+}
+
 function collectOpenAIFunctionCall(item, toolCalls) {
 	if (item?.type !== "function_call") return;
-	let parsedArgs = {};
-	let parseError = false;
-	if (typeof item.arguments === "string" && item.arguments.trim()) {
-		try { parsedArgs = JSON.parse(item.arguments); } catch { parseError = true; }
-	}
+	const { args: parsedArgs, parseError } = parseToolArguments(item.arguments);
 	toolCalls.push({ id: item.call_id || item.id, name: item.name, args: parsedArgs, parseError });
 }
 
@@ -6491,7 +6568,15 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 	let streamCompleted = false;
 	let interactionId = session.geminiInteractionId || "";
 	const steps = new Map();
+	const stepsById = new Map();
 	const toolCalls = [];
+	const findStep = obj => {
+		const primaryKey = obj.index ?? obj.step_id ?? obj.step?.id;
+		if (primaryKey != null && steps.has(primaryKey)) return steps.get(primaryKey);
+		const stepId = obj.step_id ?? obj.step?.id;
+		if (stepId != null && stepsById.has(stepId)) return stepsById.get(stepId);
+		return undefined;
+	};
 	const emitDelta = delta => {
 		const now = performance.now();
 		if (!firstDeltaAt) firstDeltaAt = now;
@@ -6538,17 +6623,22 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 		}
 		if (type === "step.start" && obj.step) {
 			const k = obj.index ?? obj.step_id ?? obj.step.id;
-			steps.set(k, {
+			const rawArgs = obj.step.arguments;
+			const entry = {
 				type: obj.step.type,
 				name: obj.step.name || "",
 				callId: obj.step.call_id || obj.step.id || String(k),
-				argsText: "",
-				argsObj: obj.step.arguments && typeof obj.step.arguments === "object" ? obj.step.arguments : null,
-			});
+				argsText: typeof rawArgs === "string" ? rawArgs : "",
+				argsObj: isPlainObject(rawArgs) ? rawArgs : null,
+				argsInvalid: rawArgs !== undefined && rawArgs !== null && typeof rawArgs !== "string" && !isPlainObject(rawArgs),
+			};
+			steps.set(k, entry);
+			if (obj.step.id != null) stepsById.set(obj.step.id, entry);
+			if (obj.step_id != null) stepsById.set(obj.step_id, entry);
 			return;
 		}
 		if (type === "step.delta" && obj.delta) {
-			const step = steps.get(obj.index ?? obj.step_id);
+			const step = findStep(obj);
 			const d = obj.delta;
 			if (d.type === "text" && typeof d.text === "string") {
 				if (step?.type === "thought") {
@@ -6570,14 +6660,13 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 			return;
 		}
 		if (type === "step.stop") {
-			const step = steps.get(obj.index ?? obj.step_id);
+			const step = findStep(obj);
 			if (step?.type === "function_call") {
-				let parsedArgs = step.argsObj && Object.keys(step.argsObj).length ? step.argsObj : {};
-				let parseError = false;
-				if (step.argsText.trim()) {
-					try { parsedArgs = JSON.parse(step.argsText); } catch { parseError = true; }
-				}
-				toolCalls.push({ id: step.callId, name: step.name, args: parsedArgs, parseError });
+				const initialArgs = isPlainObject(step.argsObj) && Object.keys(step.argsObj).length ? step.argsObj : null;
+				const parsed = step.argsText.trim()
+					? parseToolArguments(step.argsText)
+					: { args: initialArgs || {}, parseError: Boolean(!initialArgs && step.argsInvalid) };
+				toolCalls.push({ id: step.callId, name: step.name, args: parsed.args, parseError: parsed.parseError });
 			}
 			return;
 		}
@@ -6592,11 +6681,7 @@ async function streamTurnGemini(profile, systemPrompt, tools, session, inputPayl
 					const cid = out.call_id || out.id || String(toolCalls.length);
 					if (!seenCalls.has(cid)) {
 						seenCalls.add(cid);
-						let parsedArgs = out.arguments && typeof out.arguments === "object" ? out.arguments : {};
-						let parseError = false;
-						if (typeof out.arguments === "string" && out.arguments.trim()) {
-							try { parsedArgs = JSON.parse(out.arguments); } catch { parseError = true; }
-						}
+						const { args: parsedArgs, parseError } = parseToolArguments(out.arguments);
 						toolCalls.push({ id: cid, name: out.name || "", args: parsedArgs, parseError });
 					}
 				} else if ((out.type === "model_output" || out.type === "text") && !text) {
@@ -6682,7 +6767,7 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 			thinking += obj.delta;
 			emitDelta({ type: "thinking", text: obj.delta });
 		} else if (type === "response.output_item.added" && obj.item?.type === "function_call") {
-			const key = String(obj.item.id || obj.item.call_id || obj.output_index || pendingFnCalls.size);
+			const key = String(obj.item.id || obj.item.call_id || (obj.output_index != null ? obj.output_index : pendingFnCalls.size));
 			pendingFnCalls.set(key, {
 				type: "function_call",
 				id: obj.item.id || "",
@@ -6691,20 +6776,33 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 				arguments: typeof obj.item.arguments === "string" ? obj.item.arguments : "",
 			});
 		} else if (type === "response.function_call_arguments.delta" && typeof obj.delta === "string") {
-			const key = String(obj.item_id || obj.call_id || obj.output_index || "");
+			const key = String(obj.item_id || obj.call_id || (obj.output_index != null ? obj.output_index : ""));
 			const pending = pendingFnCalls.get(key) || [...pendingFnCalls.values()].at(-1);
 			if (pending) pending.arguments += obj.delta;
 			emitDelta({ type: "tool", text: obj.delta });
 		} else if (type === "response.output_item.done" && obj.item) {
-			if (obj.item.type === "function_call") {
+			let doneItem = obj.item;
+			if (doneItem.type === "function_call") {
+				let matchedPending = null;
+				const itemId = doneItem.id ? String(doneItem.id) : "";
+				const callId = doneItem.call_id ? String(doneItem.call_id) : "";
+				const outIdx = obj.output_index != null ? String(obj.output_index) : "";
 				for (const [k, v] of pendingFnCalls.entries()) {
-					if (k === String(obj.item.id || "") || k === String(obj.item.call_id || "") || k === String(obj.output_index || "") || (v.call_id && v.call_id === (obj.item.call_id || obj.item.id))) {
+					if ((itemId && k === itemId) || (callId && k === callId) || (outIdx && k === outIdx) || (v.call_id && v.call_id === (doneItem.call_id || doneItem.id))) {
+						if (!matchedPending) matchedPending = v;
 						pendingFnCalls.delete(k);
 					}
 				}
+				const hasDoneArgs = typeof doneItem.arguments === "string" ? doneItem.arguments.trim().length > 0 : doneItem.arguments != null;
+				if (!hasDoneArgs && matchedPending?.arguments) {
+					doneItem = { ...doneItem, arguments: matchedPending.arguments };
+				}
+				if (!doneItem.name && matchedPending?.name) {
+					doneItem = { ...doneItem, name: matchedPending.name };
+				}
 			}
-			completedItems.push(obj.item);
-			collectOpenAIFunctionCall(obj.item, toolCalls);
+			completedItems.push(doneItem);
+			collectOpenAIFunctionCall(doneItem, toolCalls);
 		} else if (type === "response.completed" || type === "response.incomplete") {
 			streamCompleted = true;
 			if (type === "response.incomplete" || obj.response?.status === "incomplete") truncated = true;
@@ -6717,18 +6815,32 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 				if (outTok > 0) outputTokens = outTok;
 				if (rTok > 0) thoughtTokens = rTok;
 			}
+			const mergePendingFnCall = item => {
+				if (item?.type !== "function_call") return item;
+				const hasArgs = typeof item.arguments === "string" ? item.arguments.trim().length > 0 : item.arguments != null;
+				if (hasArgs && item.name) return item;
+				for (const [k, v] of pendingFnCalls.entries()) {
+					if ((item.id && k === String(item.id)) || (item.call_id && k === String(item.call_id)) || (v.call_id && v.call_id === (item.call_id || item.id))) {
+						pendingFnCalls.delete(k);
+						return { ...item, arguments: hasArgs ? item.arguments : (v.arguments || ""), name: item.name || v.name || "" };
+					}
+				}
+				return item;
+			};
 			if (Array.isArray(obj.response?.output)) {
 				if (!completedItems.length) {
-					for (const item of obj.response.output) {
+					for (const rawItem of obj.response.output) {
+						const item = mergePendingFnCall(rawItem);
 						completedItems.push(item);
 						collectOpenAIFunctionCall(item, toolCalls);
 					}
 				} else {
 					const seenCalls = new Set(toolCalls.map(tc => tc.id).filter(Boolean));
-					for (const item of obj.response.output) {
-						const cid = item?.type === "function_call" ? (item.call_id || item.id) : "";
+					for (const rawItem of obj.response.output) {
+						const cid = rawItem?.type === "function_call" ? (rawItem.call_id || rawItem.id) : "";
 						if (cid && !seenCalls.has(cid)) {
 							seenCalls.add(cid);
+							const item = mergePendingFnCall(rawItem);
 							completedItems.push(item);
 							collectOpenAIFunctionCall(item, toolCalls);
 						}
@@ -6737,7 +6849,7 @@ async function streamTurnOpenAI(profile, systemPrompt, tools, session, onDelta, 
 			}
 		}
 	}, signal);
-	if (!streamCompleted && (pendingFnCalls.size > 0 || !completedItems.length)) {
+	if (!streamCompleted) {
 		const err = new Error("模型响应流异常中断");
 		err.incompleteStream = true;
 		throw err;
@@ -6820,10 +6932,27 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, budget
 		}
 		if (type === "content_block_start" && obj.content_block) {
 			const b = obj.content_block;
-			if (b.type === "thinking") blocks.set(obj.index, { type: "thinking", thinking: b.thinking || "", signature: b.signature || "" });
-			else if (b.type === "redacted_thinking") blocks.set(obj.index, { type: "redacted_thinking", data: b.data || "" });
-			else if (b.type === "text") blocks.set(obj.index, { type: "text", text: b.text || "" });
-			else if (b.type === "tool_use") blocks.set(obj.index, { type: "tool_use", id: b.id, name: b.name, inputText: "" });
+			if (b.type === "thinking") {
+				const initThinking = typeof b.thinking === "string" ? b.thinking : "";
+				blocks.set(obj.index, { type: "thinking", thinking: initThinking, signature: b.signature || "" });
+				if (initThinking) {
+					thinking += initThinking;
+					emitDelta({ type: "thinking", text: initThinking });
+				}
+			} else if (b.type === "redacted_thinking") {
+				blocks.set(obj.index, { type: "redacted_thinking", data: b.data || "" });
+			} else if (b.type === "text") {
+				const initText = typeof b.text === "string" ? b.text : "";
+				blocks.set(obj.index, { type: "text", text: initText });
+				if (initText) {
+					text += initText;
+					emitDelta({ type: "text", text: initText });
+				}
+			} else if (b.type === "tool_use") {
+				const initialInput = isPlainObject(b.input) && Object.keys(b.input).length ? b.input : null;
+				const invalidInitial = b.input !== undefined && b.input !== null && !isPlainObject(b.input);
+				blocks.set(obj.index, { type: "tool_use", id: b.id, name: b.name, inputText: "", initialInput, invalidInitial });
+			}
 			return;
 		}
 		if (type === "content_block_delta" && obj.delta) {
@@ -6869,13 +6998,11 @@ async function streamTurnAnthropic(profile, systemPrompt, tools, session, budget
 		} else if (b.type === "text") {
 			if (b.text) assistantContent.push({ type: "text", text: b.text });
 		} else if (b.type === "tool_use") {
-			let parsedInput = {};
-			let parseError = false;
-			if (b.inputText.trim()) {
-				try { parsedInput = JSON.parse(b.inputText); } catch { parseError = true; }
-			}
-			assistantContent.push({ type: "tool_use", id: b.id, name: b.name, input: parsedInput });
-			toolCalls.push({ id: b.id, name: b.name, args: parsedInput, parseError });
+			const parsed = b.inputText.trim()
+				? parseToolArguments(b.inputText)
+				: { args: b.initialInput || {}, parseError: Boolean(!b.initialInput && b.invalidInitial) };
+			assistantContent.push({ type: "tool_use", id: b.id, name: b.name, input: parsed.args });
+			toolCalls.push({ id: b.id, name: b.name, args: parsed.args, parseError: parsed.parseError });
 		}
 	}
 	if (assistantContent.length) {
@@ -7006,7 +7133,11 @@ function sanitizeOpenAIInput(list) {
 }
 
 function normalizeAnthropicBlocks(content) {
-	if (Array.isArray(content)) return content.filter(b => b && !(b.type === "thinking" && !b.signature));
+	if (Array.isArray(content)) {
+		return content
+			.filter(b => b && !(b.type === "thinking" && !b.signature))
+			.map(b => b.type === "tool_use" && !isPlainObject(b.input) ? { ...b, input: {} } : b);
+	}
 	const text = String(content || "");
 	return text ? [{ type: "text", text }] : [];
 }
@@ -8084,6 +8215,7 @@ class AssistantController {
 	}
 
 	renderAttachments(ts = this.getTabState()) {
+		if (this.getTabState() !== ts) return;
 		const bar = this.options.attachments;
 		if (!bar) return;
 		const list = ts.pendingAttachments || [];
@@ -8166,15 +8298,19 @@ class AssistantController {
 	}
 
 	async addAttachments(files) {
-		const ts = this.getTabState();
+		const ownerTab = this.options.getTab();
+		const ownerTabId = this.currentTabId;
+		const ts = this.getTabState(ownerTabId);
 		const valid = [...(files || [])].filter(isSupportedImageFile);
 		if (!valid.length) return;
 		const room = Math.max(0, MAX_PENDING_IMAGES - ts.pendingAttachments.length);
 		if (!room) return;
+		const isStillActive = () => !ownerTab?.closed && this.currentTabId === ownerTabId && this.tabStates.get(ownerTabId) === ts;
 		for (const file of valid.slice(0, room)) {
+			if (!isStillActive()) break;
 			try {
 				const prepared = await prepareAttachmentImage(file);
-				if (ts.pendingAttachments.length >= MAX_PENDING_IMAGES) {
+				if (!isStillActive() || ts.pendingAttachments.length >= MAX_PENDING_IMAGES) {
 					revokeAttachmentThumbURL(prepared);
 					break;
 				}
@@ -8182,7 +8318,7 @@ class AssistantController {
 				ts.pendingAttachments.push({ ...prepared, ref });
 			} catch {}
 		}
-		if (this.getTabState() === ts) {
+		if (isStillActive()) {
 			this.renderAttachments(ts);
 			this.syncSendState();
 		}
@@ -8630,27 +8766,61 @@ class AssistantController {
 	}
 
 	async sendPrompt(userText, turnAttachments = []) {
-		const currentTab = this.options.getTab();
-		if (currentTab && currentTab.id !== this.currentTabId) this.switchTab(currentTab.id);
-		const ts = this.getTabState();
-		if (ts.running || this.hydratingConfig) return;
+		let ownerTab = this.options.getTab();
+		if (!ownerTab || ownerTab.closed) {
+			for (const att of turnAttachments) revokeAttachmentThumbURL(att);
+			return;
+		}
+		const ownerTabId = ownerTab.id;
+		if (ownerTabId !== this.currentTabId) this.switchTab(ownerTabId);
+		const ts = this.getTabState(ownerTabId);
+		const initialSession = ts.session;
+		const restoreOrRevokeAttachments = () => {
+			if (!turnAttachments.length) return;
+			if (!ownerTab.closed && this.tabStates.get(ownerTabId) === ts && ts.session === initialSession) {
+				ts.pendingAttachments.unshift(...turnAttachments);
+				if (this.getTabState() === ts) {
+					this.renderAttachments(ts);
+					this.syncSendState();
+				}
+			} else {
+				for (const att of turnAttachments) revokeAttachmentThumbURL(att);
+			}
+		};
+		if (ts.running || this.hydratingConfig) {
+			restoreOrRevokeAttachments();
+			return;
+		}
 		const preProfile = this.activeProfile();
 		if (this.options.ensureConfig && ((preProfile?.hasKey && !preProfile?.key) || this.options.needsConfigHydration?.())) {
 			this.hydratingConfig = true;
+			let hydrated = false;
 			try {
-				await this.options.ensureConfig();
+				hydrated = Boolean(await this.options.ensureConfig());
+			} catch {
+				hydrated = false;
 			} finally {
 				this.hydratingConfig = false;
 			}
+			const stillOwned = !ownerTab.closed && this.tabStates.get(ownerTabId) === ts && ts.session === initialSession && !ts.running;
+			if (!stillOwned) {
+				restoreOrRevokeAttachments();
+				return;
+			}
+			if (!hydrated) {
+				restoreOrRevokeAttachments();
+				this.appendMessage("error", ts).textContent = "读取配置失败";
+				return;
+			}
+		}
+		if (ownerTab.closed || this.tabStates.get(ownerTabId) !== ts || ts.session !== initialSession || ts.running) {
+			restoreOrRevokeAttachments();
+			return;
 		}
 		const session = ts.session;
 		const profile = this.activeProfile();
 		if (!profile) {
-			if (turnAttachments.length) {
-				ts.pendingAttachments.unshift(...turnAttachments);
-				this.renderAttachments(ts);
-				this.syncSendState();
-			}
+			restoreOrRevokeAttachments();
 			this.appendMessage("error", ts).textContent = "请先新增配置";
 			return;
 		}
@@ -8658,11 +8828,7 @@ class AssistantController {
 		try {
 			({ ep } = validateProfile(profile, true));
 		} catch (err) {
-			if (turnAttachments.length) {
-				ts.pendingAttachments.unshift(...turnAttachments);
-				this.renderAttachments(ts);
-				this.syncSendState();
-			}
+			restoreOrRevokeAttachments();
 			this.appendMessage("error", ts).textContent = err.message || "配置无效";
 			return;
 		}
@@ -8701,8 +8867,6 @@ class AssistantController {
 		textBody.className = "ai-text";
 		turnNode.append(stepsWrap, textBody);
 		const mdRenderer = createMarkdownStreamRenderer(textBody);
-
-		let ownerTab = this.options.getTab();
 		const finishThink = () => {
 			if (!thinkDetails.hidden && thinkDetails.classList.contains("running")) {
 				thinkDetails.className = "ai-think done";
@@ -8928,6 +9092,14 @@ class AssistantController {
 
 		let gotAssistantTurn = false;
 		let userMsgPushedLen = -1;
+		let pendingGeminiToolResult = false;
+		const resetGeminiInteraction = () => {
+			if (protocol !== "gemini" || !session.geminiInteractionId) return;
+			session.summary = AI_PROMPTS.buildFallbackSummary(session.summary, [...session.transcript, turnRecord].slice(-12));
+			session.geminiInteractionId = "";
+			session.geminiEstTokens = 0;
+			pendingGeminiToolResult = false;
+		};
 
 		try {
 			const contextHeader = await this.options.getContextPrompt(abortController.signal, ownerTab);
@@ -9002,8 +9174,43 @@ class AssistantController {
 					}
 				}
 				const estRawReqTokens = estimateSessionTokens(session, protocol, systemPrompt, tools, protocol === "gemini" ? geminiInput : null, false);
+				const stepFullTextBase = fullText;
+				const stepThinkBaseLen = (thinkTextNode ? thinkTextNode.data.length : 0) + pendingThink.length;
+				const stepThinkWasHidden = thinkDetails.hidden;
+				const stepThinkPrevClass = thinkDetails.className;
+				const stepThinkPrevSummary = thinkSummary.textContent;
+				const stepFirstTokenMsBase = firstTokenMs;
 				let turnText = "";
 				let receivedAnyDelta = false;
+				const rollbackStepStream = () => {
+					if (renderRaf) {
+						cancelAnimationFrame(renderRaf);
+						renderRaf = 0;
+					}
+					turnText = "";
+					receivedAnyDelta = false;
+					stepGenStart = 0;
+					stepLastDelta = 0;
+					stepEstTokens = 0;
+					stepThinkEstTokens = 0;
+					firstTokenMs = stepFirstTokenMsBase;
+					if (fullText !== stepFullTextBase || renderDirty) {
+						fullText = stepFullTextBase;
+						renderDirty = false;
+						mdRenderer.update(fullText);
+					}
+					pendingThink = "";
+					if (thinkTextNode && thinkTextNode.data.length > stepThinkBaseLen) {
+						thinkTextNode.data = thinkTextNode.data.slice(0, stepThinkBaseLen);
+					}
+					if (stepThinkBaseLen === 0 && thinkTextNode) {
+						thinkTextNode.remove();
+						thinkTextNode = null;
+					}
+					thinkDetails.hidden = stepThinkWasHidden;
+					thinkDetails.className = stepThinkPrevClass;
+					thinkSummary.textContent = stepThinkPrevSummary;
+				};
 				stepReqStart = performance.now();
 				stepGenStart = 0;
 				stepLastDelta = 0;
@@ -9054,7 +9261,8 @@ class AssistantController {
 							}
 							break;
 						} catch (streamErr) {
-							if (!receivedAnyDelta && attempt < STREAM_RETRY_DELAYS.length && isRetryableStreamError(streamErr)) {
+							if ((!receivedAnyDelta || streamErr?.incompleteStream) && attempt < STREAM_RETRY_DELAYS.length && isRetryableStreamError(streamErr)) {
+								rollbackStepStream();
 								const delayMs = Number(streamErr?.retryAfterMs) > 0 ? Math.min(30000, Math.round(Number(streamErr.retryAfterMs))) : STREAM_RETRY_DELAYS[attempt];
 								const retryChip = this.appendStepNote(stepsWrap, "running", `重试请求 · 第${attempt + 1}次`, ts);
 								await abortableDelay(delayMs, abortController.signal);
@@ -9070,11 +9278,13 @@ class AssistantController {
 						sentArrayToolOutput = false;
 						unsupportedMultimodalToolOutput.add(visionKey);
 						if (downgradeOpenAIToolOutputImages(session)) {
+							rollbackStepStream();
 							step--;
 							continue;
 						}
 					}
 					if (sentImageInStep && !payloadImageRetried && isPayloadTooLargeError(err)) {
+						rollbackStepStream();
 						payloadImageRetried = true;
 						sentImageInStep = false;
 						sentArrayToolOutput = false;
@@ -9084,6 +9294,7 @@ class AssistantController {
 						continue;
 					}
 					if (sentImageInStep && !visionRetried && isVisionUnsupportedError(err)) {
+						rollbackStepStream();
 						visionRetried = true;
 						sentImageInStep = false;
 						sentArrayToolOutput = false;
@@ -9093,6 +9304,7 @@ class AssistantController {
 						continue;
 					}
 					if (consecutiveOverflowRetries < MAX_CONSECUTIVE_OVERFLOW_RETRIES && (isContextOverflowError(err) || isPayloadTooLargeError(err))) {
+						rollbackStepStream();
 						lastCompactStep = step;
 						consecutiveOverflowRetries++;
 						const reported = parseOverflowContextLimit(err);
@@ -9115,11 +9327,9 @@ class AssistantController {
 						continue;
 					}
 					if (protocol === "gemini" && session.geminiInteractionId && !geminiResetRetried && isGeminiInteractionResetError(err)) {
+						rollbackStepStream();
 						geminiResetRetried = true;
-						const records = [...session.transcript, turnRecord];
-						session.summary = AI_PROMPTS.buildFallbackSummary(session.summary, records.slice(-12));
-						session.geminiInteractionId = "";
-						session.geminiEstTokens = 0;
+						resetGeminiInteraction();
 						geminiInput = await buildResumePrompt();
 						step--;
 						continue;
@@ -9127,6 +9337,7 @@ class AssistantController {
 					throw err;
 				}
 				gotAssistantTurn = true;
+				pendingGeminiToolResult = protocol === "gemini" && result.toolCalls.length > 0;
 				consecutiveOverflowRetries = 0;
 				geminiResetRetried = false;
 				payloadImageRetried = false;
@@ -9378,12 +9589,15 @@ class AssistantController {
 					if (protocol === "anthropic") {
 						session.anthropicMessages.push({ role: "assistant", content: [{ type: "text", text: `${haltNote}。` }] });
 					}
+					if (protocol === "gemini") resetGeminiInteraction();
 					break;
 				}
 			}
+			if (protocol === "gemini" && pendingGeminiToolResult) resetGeminiInteraction();
 			turnRecord.reply = fullText.trim();
 			session.transcript.push(turnRecord);
 		} catch (err) {
+			if (protocol === "gemini" && pendingGeminiToolResult) resetGeminiInteraction();
 			if (!gotAssistantTurn && userMsgPushedLen >= 0) {
 				if (protocol === "openai" && session.openaiInput.length > userMsgPushedLen) session.openaiInput.length = userMsgPushedLen;
 				if (protocol === "anthropic" && session.anthropicMessages.length > userMsgPushedLen) session.anthropicMessages.length = userMsgPushedLen;
@@ -9488,6 +9702,23 @@ export function createAssistantFeature(api) {
 	let settings = window.ofdgoConfig.defaultIntelligence();
 	let busy = false;
 	let saveQueue = Promise.resolve();
+	const hasRedactedKeys = (cfg = settings) => Boolean(cfg?.profiles?.some(p => p.hasKey && !p.key));
+	const ensureHydratedConfig = async (force = false) => {
+		const missingKey = hasRedactedKeys();
+		const need = force || api.isIntelligenceHydrated?.() === false || missingKey;
+		if (!need) return true;
+		let ok = false;
+		try {
+			ok = Boolean(await api.ensureIntelligenceConfig?.(force || missingKey));
+		} catch {
+			ok = false;
+		}
+		if (!ok || api.isIntelligenceHydrated?.() === false || hasRedactedKeys()) {
+			api.reportError(new Error("读取配置失败"));
+			return false;
+		}
+		return true;
+	};
 	const persistModelCache = (profiles = settings.profiles) => {
 		const validNames = profiles.map(p => p.name);
 		saveCachedModels(controller.cachedModels, validNames);
@@ -9595,9 +9826,7 @@ export function createAssistantFeature(api) {
 					btn.dataset.selected = String(Boolean(activeProf && profile.name === activeProf.name && id === activeProf.model));
 					btn.addEventListener("click", async () => {
 						hideMenu(ui.quickModelMenu);
-						if (api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key)) {
-							await api.ensureIntelligenceConfig?.(true);
-						}
+						if (!await ensureHydratedConfig()) return;
 						const next = window.ofdgoConfig.normalizeIntelligence(settings);
 						next.current = profile.name;
 						next.profiles = next.profiles.map(p => p.name === profile.name ? { ...p, model: id } : p);
@@ -9721,6 +9950,12 @@ export function createAssistantFeature(api) {
 			return Promise.resolve(true);
 		}
 		const task = saveQueue.catch(() => {}).then(async () => {
+			if (api.isIntelligenceHydrated?.() === false || hasRedactedKeys(settings) || hasRedactedKeys(target)) {
+				syncControls();
+				controller.setConfig(settings);
+				api.reportError(new Error("配置尚未加载"));
+				return false;
+			}
 			const prev = settings;
 			settings = target;
 			syncControls();
@@ -10244,11 +10479,12 @@ export function createAssistantFeature(api) {
 		beginToolBatch: api.beginToolBatch,
 		flushToolBatch: api.flushToolBatch,
 		onInfoVisible: api.onInfoVisible,
-		needsConfigHydration: () => api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key),
+		needsConfigHydration: () => api.isIntelligenceHydrated?.() === false || hasRedactedKeys(),
 		ensureConfig: async () => {
-			const missingKey = settings.profiles.some(p => p.hasKey && !p.key);
+			const missingKey = hasRedactedKeys();
 			if (!missingKey && api.isIntelligenceHydrated?.() !== false) return true;
-			return Boolean(await api.ensureIntelligenceConfig?.(missingKey));
+			const ok = Boolean(await api.ensureIntelligenceConfig?.(missingKey));
+			return ok && api.isIntelligenceHydrated?.() !== false && !hasRedactedKeys();
 		},
 	});
 	ui.quickModelButton.addEventListener("click", () => {
@@ -10365,9 +10601,7 @@ export function createAssistantFeature(api) {
 	}
 	ui.modelsButton.addEventListener("click", async () => {
 		if (busy) return;
-		if (api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key)) {
-			await api.ensureIntelligenceConfig?.(true);
-		}
+		if (!await ensureHydratedConfig()) return;
 		const res = await commitControls();
 		if (!res.saved || res.hostChanged || res.nameError) return;
 		const active = getActiveProfile(settings);
@@ -10397,9 +10631,7 @@ export function createAssistantFeature(api) {
 	});
 	ui.testButton.addEventListener("click", async () => {
 		if (busy) return;
-		if (api.isIntelligenceHydrated?.() === false || settings.profiles.some(p => p.hasKey && !p.key)) {
-			await api.ensureIntelligenceConfig?.(true);
-		}
+		if (!await ensureHydratedConfig()) return;
 		const res = await commitControls();
 		if (!res.saved || res.hostChanged || res.nameError) return;
 		const active = getActiveProfile(settings);

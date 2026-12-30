@@ -807,25 +807,56 @@ func cffCIDToGIDFromCFF(cffData []byte) map[uint16]uint16 {
 
 // replaceCFFCharstrings 替换字形索引并调整后续数据及顶层字典的偏移
 // 入参: data 原始字体, dict 输出字典, topStart 顶层索引起点, topSize 顶层索引大小, charStart 字形索引起点, charSize 字形索引大小, chars 字形程序, explicitCharset 追加字符集
-// 返回: []byte 重建后的字体数据, error 索引编码错误
+// 返回: []byte 重建后的字体数据, error 索引编码或收敛错误
 func replaceCFFCharstrings(data []byte, dict cffDict, topStart, topSize, charStart, charSize int, chars [][]byte, explicitCharset []byte) ([]byte, error) {
+	if topStart < 0 || topSize <= 0 || topStart+topSize > len(data) || charStart < topStart+topSize || charSize <= 0 || charStart+charSize > len(data) {
+		return nil, fmt.Errorf("invalid CFF section bounds")
+	}
 	encodedChars, err := encodeCFFIndexChecked(chars)
 	if err != nil {
 		return nil, err
 	}
 	topEnd := topStart + topSize
 	topData, _ := getCFFIndexData(data, topStart)
-	originalDict := parseCFFDict(topData)
+	if topData == nil {
+		return nil, fmt.Errorf("invalid CFF top dictionary")
+	}
+	originalDict, err := readCFFDict(topData)
+	if err != nil {
+		return nil, err
+	}
+	for _, op := range []int{15, 16, 17, 1236, 1237} {
+		if op == 15 && explicitCharset != nil {
+			continue
+		}
+		values := dict[op]
+		if len(values) != 1 || op == 15 && values[0] <= 2 || op == 16 && values[0] <= 1 {
+			continue
+		}
+		if original := originalDict[op]; len(original) < 1 || !finite(original[0]) {
+			return nil, fmt.Errorf("invalid original CFF dictionary offset %d", op)
+		}
+	}
+	if values := dict[18]; len(values) == 2 && values[0] != 0 {
+		if original := originalDict[18]; len(original) < 2 || !finite(original[1]) {
+			return nil, fmt.Errorf("invalid original CFF private dictionary offset")
+		}
+	}
 	newTop, err := encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
 	if err != nil {
 		return nil, err
 	}
-	for range 6 {
+	converged := false
+	for range 32 {
 		shift := len(newTop) - topSize
 		shiftTail := shift + len(encodedChars) - charSize
 		for _, op := range []int{15, 16, 17, 1236, 1237} {
 			if op == 15 && explicitCharset != nil {
-				dict[op] = []float64{float64(len(data) + shiftTail)}
+				target := len(data) + shiftTail
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF charset offset %d", target)
+				}
+				dict[op] = []float64{float64(target)}
 				continue
 			}
 			values := dict[op]
@@ -835,18 +866,34 @@ func replaceCFFCharstrings(data []byte, dict cffDict, topStart, topSize, charSta
 			original := originalDict[op]
 			offset := int(original[0])
 			if offset >= charStart+charSize {
-				dict[op] = []float64{float64(offset + shiftTail)}
+				target := offset + shiftTail
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF offset %d for operator %d", target, op)
+				}
+				dict[op] = []float64{float64(target)}
 			} else if offset >= topEnd {
-				dict[op] = []float64{float64(offset + shift)}
+				target := offset + shift
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF offset %d for operator %d", target, op)
+				}
+				dict[op] = []float64{float64(target)}
 			}
 		}
 		if values := dict[18]; len(values) == 2 && values[0] != 0 {
 			original := originalDict[18]
 			offset := int(original[1])
 			if offset >= charStart+charSize {
-				dict[18] = []float64{values[0], float64(offset + shiftTail)}
+				target := offset + shiftTail
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF private offset %d", target)
+				}
+				dict[18] = []float64{values[0], float64(target)}
 			} else if offset >= topEnd {
-				dict[18] = []float64{values[0], float64(offset + shift)}
+				target := offset + shift
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF private offset %d", target)
+				}
+				dict[18] = []float64{values[0], float64(target)}
 			}
 		}
 		updated, err := encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
@@ -855,9 +902,13 @@ func replaceCFFCharstrings(data []byte, dict cffDict, topStart, topSize, charSta
 		}
 		if len(updated) == len(newTop) {
 			newTop = updated
+			converged = true
 			break
 		}
 		newTop = updated
+	}
+	if !converged {
+		return nil, fmt.Errorf("CFF top dictionary offsets did not converge")
 	}
 	result := make([]byte, 0, len(data)+len(newTop)-topSize+len(encodedChars)-charSize+len(explicitCharset))
 	result = append(result, data[:topStart]...)
@@ -1145,7 +1196,8 @@ func normalizeCFFHeader(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for range 6 {
+	converged := false
+	for range 32 {
 		shift := (4 - hdrSize) + (len(newTop) - topSize)
 		for _, op := range []int{15, 16, 17} {
 			values := originalDict[op]
@@ -1154,13 +1206,21 @@ func normalizeCFFHeader(data []byte) ([]byte, error) {
 			}
 			offset := int(values[0])
 			if offset >= topEnd {
-				dict[op] = []float64{float64(offset + shift)}
+				target := offset + shift
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF header offset %d for operator %d", target, op)
+				}
+				dict[op] = []float64{float64(target)}
 			}
 		}
 		if values := originalDict[18]; len(values) == 2 && values[0] != 0 {
 			offset := int(values[1])
 			if offset >= topEnd {
-				dict[18] = []float64{values[0], float64(offset + shift)}
+				target := offset + shift
+				if target < 0 {
+					return nil, fmt.Errorf("invalid CFF header private offset %d", target)
+				}
+				dict[18] = []float64{values[0], float64(target)}
 			}
 		}
 		updated, err := encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
@@ -1169,9 +1229,13 @@ func normalizeCFFHeader(data []byte) ([]byte, error) {
 		}
 		if len(updated) == len(newTop) {
 			newTop = updated
+			converged = true
 			break
 		}
 		newTop = updated
+	}
+	if !converged {
+		return nil, fmt.Errorf("CFF header offsets did not converge")
 	}
 	result := make([]byte, 0, 4+nameSize+len(newTop)+len(data)-topEnd)
 	result = append(result, 1, 0, 4, 4)

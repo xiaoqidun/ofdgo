@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -917,17 +918,17 @@ func pdfSFNTMissingPadding(program []byte) bool {
 func pdfMissingLeftBearings(tbls map[string][]byte, start, count int) ([]byte, error) {
 	head, loca, glyf := tbls["head"], tbls["loca"], tbls["glyf"]
 	if len(head) < 54 || len(glyf) == 0 {
-		return nil, fmt.Errorf("embedded PDF font lacks glyph outlines for missing metrics")
+		return nil, fmt.Errorf("embedded font lacks glyph outlines for missing metrics")
 	}
 	format := int(int16(binary.BigEndian.Uint16(head[50:52])))
 	entrySize := 2
 	if format == 1 {
 		entrySize = 4
 	} else if format != 0 {
-		return nil, fmt.Errorf("invalid embedded PDF font location format")
+		return nil, fmt.Errorf("invalid embedded font location format")
 	}
 	if len(loca) < (count+1)*entrySize {
-		return nil, fmt.Errorf("incomplete embedded PDF font glyph locations")
+		return nil, fmt.Errorf("incomplete embedded font glyph locations")
 	}
 	location := func(index int) uint64 {
 		if format == 0 {
@@ -939,7 +940,7 @@ func pdfMissingLeftBearings(tbls map[string][]byte, start, count int) ([]byte, e
 	for glyph := start; glyph < count; glyph++ {
 		begin, end := location(glyph), location(glyph+1)
 		if end < begin || end > uint64(len(glyf)) {
-			return nil, fmt.Errorf("invalid embedded PDF font glyph location")
+			return nil, fmt.Errorf("invalid embedded font glyph location")
 		}
 		var lsb uint16
 		if end-begin >= 4 {
@@ -993,7 +994,7 @@ func pdfExtractEmbeddedTables(data []byte, recoverProgram bool) (map[string][]by
 	if recoverProgram {
 		count := int(binary.BigEndian.Uint16(data[4:6]))
 		if count == 0 || count > (len(data)-12)/16 {
-			return nil, nil, false, false, fmt.Errorf("unrecoverable PDF font directory size")
+			return nil, nil, false, false, fmt.Errorf("unrecoverable font directory size")
 		}
 		first := len(data)
 		for n := 0; n < count; n++ {
@@ -1005,7 +1006,7 @@ func pdfExtractEmbeddedTables(data []byte, recoverProgram bool) (map[string][]by
 		}
 		if first < 12+count*16 {
 			if (first-12)%16 != 0 {
-				return nil, nil, false, false, fmt.Errorf("ambiguous PDF font directory overlap")
+				return nil, nil, false, false, fmt.Errorf("ambiguous font directory overlap")
 			}
 			actual := (first - 12) / 16
 			for n := 0; n < count; n++ {
@@ -1015,12 +1016,12 @@ func pdfExtractEmbeddedTables(data []byte, recoverProgram bool) (map[string][]by
 					printable = printable && b >= 32 && b <= 126
 				}
 				if printable != (n < actual) {
-					return nil, nil, false, false, fmt.Errorf("ambiguous PDF font table count")
+					return nil, nil, false, false, fmt.Errorf("ambiguous font table count")
 				}
 				if n < actual {
 					start, size := uint64(binary.BigEndian.Uint32(record[8:])), uint64(binary.BigEndian.Uint32(record[12:]))
 					if size != 0 && (start < uint64(first) || start+size > uint64(len(data))) {
-						return nil, nil, false, false, fmt.Errorf("incomplete PDF font table")
+						return nil, nil, false, false, fmt.Errorf("incomplete font table")
 					}
 				}
 			}
@@ -1216,11 +1217,11 @@ func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWe
 		}
 	}
 	if len(tbls["head"]) < 54 || len(tbls["maxp"]) < 6 || len(tbls["hhea"]) < 36 || len(tbls["hmtx"]) == 0 {
-		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: embedded PDF font lacks required metrics", source.Name)
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: embedded font lacks required metrics", source.Name)
 	}
 	count := binary.BigEndian.Uint16(tbls["maxp"][4:6])
 	if count == 0 {
-		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: embedded PDF font has no glyphs", source.Name)
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: embedded font has no glyphs", source.Name)
 	}
 	var err error
 	repair.Locations, err = basefont.NormalizeTrueTypeLocations(tbls)
@@ -1255,12 +1256,12 @@ func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWe
 	}
 	metrics := int(binary.BigEndian.Uint16(tbls["hhea"][34:36]))
 	if metrics == 0 || metrics > int(count) {
-		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: invalid embedded PDF font metric count", source.Name)
+		return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: invalid embedded font metric count", source.Name)
 	}
 	metricLength := 4*metrics + 2*(int(count)-metrics)
 	if len(tbls["hmtx"]) < metricLength {
 		if len(tbls["hmtx"]) < 4*metrics || len(tbls["hmtx"])%2 != 0 {
-			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: incomplete embedded PDF font metrics: have %d, need %d", source.Name, len(tbls["hmtx"]), metricLength)
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: incomplete embedded font metrics: have %d, need %d", source.Name, len(tbls["hmtx"]), metricLength)
 		}
 		limit := metrics + (len(tbls["hmtx"])-4*metrics)/2
 		missing, mErr := pdfMissingLeftBearings(tbls, limit, int(count))
@@ -1301,7 +1302,7 @@ func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWe
 		}
 		for _, glyph := range mapping {
 			if glyph >= count {
-				return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: PDF font glyph %d exceeds glyph count %d", source.Name, glyph, count)
+				return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: glyph %d exceeds glyph count %d", source.Name, glyph, count)
 			}
 		}
 		basefont.AddPackedGlyphMapping(mapping, count)
@@ -1312,7 +1313,7 @@ func pdfBuildEmbeddedFontProgram(ctx context.Context, source *pdfgo.Font, descWe
 		fontName := pdfFontIdentity(source)
 		name := utf16.Encode([]rune(fontName))
 		if len(name) > 32767 {
-			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: PDF font name exceeds name table capacity", source.Name)
+			return nil, repair, nil, programRecovered, fmt.Errorf("PDF font %s program: name exceeds name table capacity", source.Name)
 		}
 		data := make([]byte, 42+len(name)*2)
 		binary.BigEndian.PutUint16(data[2:], 3)
@@ -4986,37 +4987,52 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	useShared := p.sharedFonts != nil && canShareImportedFont(p.editor.backends)
 	if useShared {
 		sourceKey = pdfSharedSourceKey{source: source, strict: p.warning == nil}
-		p.sharedFonts.mu.Lock()
-		if p.sharedFonts.bySource == nil {
-			p.sharedFonts.bySource = make(map[pdfSharedSourceKey]*pdfSharedFontEntry)
-		}
-		var existing *pdfSharedFontEntry
-		var ok bool
-		if hasRefKey {
-			if p.sharedFonts.byRef == nil {
-				p.sharedFonts.byRef = make(map[pdfSharedFontRefKey]*pdfSharedFontEntry)
+		for {
+			if p.ctx != nil {
+				if err := p.ctx.Err(); err != nil {
+					return nil, err
+				}
 			}
-			existing, ok = p.sharedFonts.byRef[refKey]
-		}
-		if !ok {
-			existing, ok = p.sharedFonts.bySource[sourceKey]
-		}
-		if !ok {
-			sharedEntry = &pdfSharedFontEntry{done: make(chan struct{})}
-			p.sharedFonts.bySource[sourceKey] = sharedEntry
+			p.sharedFonts.mu.Lock()
+			if p.sharedFonts.bySource == nil {
+				p.sharedFonts.bySource = make(map[pdfSharedSourceKey]*pdfSharedFontEntry)
+			}
+			var existing *pdfSharedFontEntry
+			var ok bool
 			if hasRefKey {
-				p.sharedFonts.byRef[refKey] = sharedEntry
-				registeredRef = true
+				if p.sharedFonts.byRef == nil {
+					p.sharedFonts.byRef = make(map[pdfSharedFontRefKey]*pdfSharedFontEntry)
+				}
+				existing, ok = p.sharedFonts.byRef[refKey]
 			}
-		}
-		p.sharedFonts.mu.Unlock()
-		if ok {
-			select {
-			case <-existing.done:
-			case <-p.ctx.Done():
-				return nil, p.ctx.Err()
+			if !ok {
+				existing, ok = p.sharedFonts.bySource[sourceKey]
+			}
+			if !ok {
+				sharedEntry = &pdfSharedFontEntry{done: make(chan struct{})}
+				p.sharedFonts.bySource[sourceKey] = sharedEntry
+				if hasRefKey {
+					p.sharedFonts.byRef[refKey] = sharedEntry
+					registeredRef = true
+				}
+			}
+			p.sharedFonts.mu.Unlock()
+			if !ok {
+				break
+			}
+			if p.ctx != nil {
+				select {
+				case <-existing.done:
+				case <-p.ctx.Done():
+					return nil, p.ctx.Err()
+				}
+			} else {
+				<-existing.done
 			}
 			if existing.err != nil {
+				if (errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded)) && (p.ctx == nil || p.ctx.Err() == nil) {
+					continue
+				}
 				return nil, existing.err
 			}
 			if existing.font != nil {
@@ -5094,22 +5110,38 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 			srcProgramSum = pdfFastHash128(source.Program)
 			hasSrcProgramSum = true
 			sharedKey = pdfSharedFontKey{sum: srcProgramSum, size: len(source.Program), name: source.Name, subtype: source.Subtype, programType: source.ProgramType, glyphMapSum: glyphMapSum, hasGlyphMap: hasGlyphMap, descWeight: descWeight, descBold: descBold, descItalic: descItalic, strict: p.warning == nil}
-			p.sharedFonts.mu.Lock()
-			existing, ok := p.sharedFonts.entries[sharedKey]
-			if !ok {
-				p.sharedFonts.entries[sharedKey] = sharedEntry
-				registeredEntry = true
-			}
-			p.sharedFonts.mu.Unlock()
-			if ok {
-				select {
-				case <-existing.done:
-				case <-p.ctx.Done():
-					err := p.ctx.Err()
-					finishShared(nil, false, false, err)
-					return nil, err
+			for {
+				if p.ctx != nil {
+					if err := p.ctx.Err(); err != nil {
+						finishShared(nil, false, false, err)
+						return nil, err
+					}
+				}
+				p.sharedFonts.mu.Lock()
+				existing, ok := p.sharedFonts.entries[sharedKey]
+				if !ok {
+					p.sharedFonts.entries[sharedKey] = sharedEntry
+					registeredEntry = true
+				}
+				p.sharedFonts.mu.Unlock()
+				if !ok {
+					break
+				}
+				if p.ctx != nil {
+					select {
+					case <-existing.done:
+					case <-p.ctx.Done():
+						err := p.ctx.Err()
+						finishShared(nil, false, false, err)
+						return nil, err
+					}
+				} else {
+					<-existing.done
 				}
 				if existing.err != nil {
+					if (errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded)) && (p.ctx == nil || p.ctx.Err() == nil) {
+						continue
+					}
 					finishShared(nil, false, false, existing.err)
 					return nil, existing.err
 				}
@@ -5128,7 +5160,7 @@ func (p *pdfImporter) importedFont(source *pdfgo.Font) (*pdfImportedFont, error)
 	}
 	result.type1Glyphs = type1Glyphs
 	if p.editor.backends.FontResources == nil {
-		err = fmt.Errorf("PDF font %s resource: font resources: %w", source.Name, ErrBackendUnavailable)
+		err = fmt.Errorf("PDF font %s resource: %w", source.Name, ErrBackendUnavailable)
 		finishShared(nil, false, false, err)
 		return nil, err
 	}

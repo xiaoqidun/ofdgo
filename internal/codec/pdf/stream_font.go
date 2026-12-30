@@ -1067,19 +1067,19 @@ func buildCIDEncodingCMap(cmapName, registry, ordering string, supplement, wMode
 	var ranges []cidRangeItem
 	var chars []cidCharItem
 	if len(targetCIDs) > 0 {
-		startCode := uint16(0)
-		startCID := targetCIDs[0]
-		length := uint16(1)
+		startCode := uint32(0)
+		startCID := uint32(targetCIDs[0])
+		length := uint32(1)
 		flush := func() {
 			if length > 1 {
-				ranges = append(ranges, cidRangeItem{start: startCode, end: startCode + length - 1, cid: startCID})
+				ranges = append(ranges, cidRangeItem{start: uint16(startCode), end: uint16(startCode + length - 1), cid: uint16(startCID)})
 			} else {
-				chars = append(chars, cidCharItem{code: startCode, cid: startCID})
+				chars = append(chars, cidCharItem{code: uint16(startCode), cid: uint16(startCID)})
 			}
 		}
-		for idx := 1; idx < len(targetCIDs); idx++ {
-			code := uint16(idx)
-			cid := targetCIDs[idx]
+		for idx := 1; idx < len(targetCIDs) && idx <= 0xFFFF; idx++ {
+			code := uint32(idx)
+			cid := uint32(targetCIDs[idx])
 			if code == startCode+length && cid == startCID+length && (startCode>>8) == (code>>8) {
 				length++
 			} else {

@@ -382,6 +382,7 @@ func (e *Editor) eraseCompositeObjects(page int, path ObjectPath, indexes []int,
 				if len(remainder) == 0 {
 					deleted = append(deleted, node)
 					modified = true
+					removeCompositeStates(node.owner.states, node.node)
 					node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
 					continue
 				}
@@ -1967,7 +1968,7 @@ func (e *Editor) redactCompositePath(page int, path ObjectPath, selfID string, b
 		if len(path.Children) == 0 {
 			return true, true, e.DeleteObject(page, path.ID)
 		}
-		if e.source != nil && (len(e.richTextMetadataIndex().entries) > 0 || len(e.tableMetadataIndex().entries) > 0) {
+		if e.source != nil && (len(e.richTextMetadataIndex().entries) > 0 || len(e.tableMetadataIndex().entries) > 0 || len(e.barcodeMetadataIndex().entries) > 0) {
 			removed := make(map[string]bool)
 			if key := editorResourceID(selfID); key != "" {
 				removed[key] = true

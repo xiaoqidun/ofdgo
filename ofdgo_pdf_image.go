@@ -1559,6 +1559,16 @@ func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.I
 	}
 	c.compEntries[key] = append(c.compEntries[key], entry)
 	c.mu.Unlock()
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			entry.err = fmt.Errorf("PDF image components decode aborted")
+			c.removeCompEntryLocked(entry)
+			close(entry.done)
+			c.mu.Unlock()
+		}
+	}()
 	comp, err := img.DecodeComponentsViewContext(ctx)
 	c.mu.Lock()
 	entry.comp, entry.err = comp, err
@@ -1579,6 +1589,7 @@ func (c *pdfSharedImageCache) decodeComponents(ctx context.Context, img *pdfgo.I
 			c.evictCompLocked(limit)
 		}
 	}
+	completed = true
 	close(entry.done)
 	c.mu.Unlock()
 	return comp, err
@@ -1811,18 +1822,40 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 		var sharedEntry *pdfSharedImageEntry
 		sharedOwner := false
 		if allowRefKey && p.sharedImages != nil && key.process == "" && p.sharedImages.shouldCache(key.ref) {
-			sharedEntry, sharedOwner = p.sharedImages.acquire(key, source.ColorSpace)
-			if !sharedOwner {
+			for {
+				if err := p.ctx.Err(); err != nil {
+					return err
+				}
+				sharedEntry, sharedOwner = p.sharedImages.acquire(key, source.ColorSpace)
+				if sharedOwner {
+					break
+				}
 				select {
 				case <-sharedEntry.done:
 					if sharedEntry.err != nil {
+						if (errors.Is(sharedEntry.err, context.Canceled) || errors.Is(sharedEntry.err, context.DeadlineExceeded)) && p.ctx.Err() == nil {
+							sharedEntry = nil
+							continue
+						}
 						return sharedEntry.err
+					}
+					if len(sharedEntry.data) == 0 {
+						sharedEntry = nil
+						continue
 					}
 					data, size, format, checksum, prepared, optimized = sharedEntry.data, sharedEntry.size, sharedEntry.format, sharedEntry.checksum, sharedEntry.prepared, sharedEntry.optimized
 				case <-p.ctx.Done():
 					return p.ctx.Err()
 				}
+				break
 			}
+		}
+		if sharedOwner {
+			defer func() {
+				if sharedOwner && sharedEntry != nil {
+					p.sharedImages.finish(key, sharedEntry, nil, image.Point{}, "", [32]byte{}, false, false, fmt.Errorf("PDF image encoding aborted"))
+				}
+			}()
 		}
 		if len(data) == 0 {
 			var encodeErr error
@@ -2010,6 +2043,7 @@ func (p *pdfImporter) image(mark pdfgo.ImageMark) error {
 			}
 			if sharedOwner {
 				p.sharedImages.finish(key, sharedEntry, data, size, format, checksum, prepared, optimized, encodeErr)
+				sharedOwner = false
 			}
 			if encodeErr != nil {
 				return encodeErr

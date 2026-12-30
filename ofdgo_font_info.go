@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"reflect"
 	"slices"
@@ -1218,34 +1219,53 @@ func (r *Reader) embeddedFontFaceAt(of Font, fontPath string) (*FontFace, error)
 		if err != nil {
 			return nil, err
 		}
-		var zhFaces []*FontFace
-		zhComplete := false
-		if decoded, decErr := decodeFontContainer(data); decErr == nil {
-			if count, cntErr := basefont.FileCount(decoded); cntErr == nil {
-				faces = make([]*FontFace, count)
-				if count > 0 {
-					zhFaces = make([]*FontFace, count)
-					zhComplete = true
+		decoded, decErr := decodeFontContainer(data)
+		if decErr != nil {
+			release()
+			return nil, decErr
+		}
+		count, cntErr := basefont.FileCount(decoded)
+		if cntErr != nil {
+			release()
+			return nil, cntErr
+		}
+		if count <= 0 {
+			release()
+			return nil, fmt.Errorf("font faces empty")
+		}
+		faces = make([]*FontFace, count)
+		zhFaces := make([]*FontFace, count)
+		zhComplete := true
+		validFaces := 0
+		var firstErr error
+		for index := range faces {
+			tables, tblErr := basefont.FileTables(decoded, index)
+			if tblErr != nil {
+				zhComplete = false
+				if firstErr == nil {
+					firstErr = tblErr
 				}
-				for index := range faces {
-					if tables, tblErr := basefont.FileTables(decoded, index); tblErr == nil {
-						info := FontFace(basefont.TableFaceInfo(tables, index, 0xffff, 0xffff))
-						faces[index] = &info
-						if zhComplete {
-							zhInfo := FontFace(basefont.TableFaceInfo(tables, index, 3, 0x0804))
-							if zhInfo.FullName != "" {
-								zhFaces[index] = &zhInfo
-							} else {
-								zhComplete = false
-							}
-						}
-					} else {
-						zhComplete = false
-					}
+				continue
+			}
+			validFaces++
+			info := FontFace(basefont.TableFaceInfo(tables, index, 0xffff, 0xffff))
+			faces[index] = &info
+			if zhComplete {
+				zhInfo := FontFace(basefont.TableFaceInfo(tables, index, 3, 0x0804))
+				if zhInfo.FullName != "" {
+					zhFaces[index] = &zhInfo
+				} else {
+					zhComplete = false
 				}
 			}
 		}
 		release()
+		if validFaces == 0 {
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return nil, fmt.Errorf("invalid embedded font %q", name)
+		}
 		if r.fontFaces == nil {
 			r.fontFaces = make(map[string][]*FontFace)
 		}
@@ -1262,7 +1282,7 @@ func (r *Reader) embeddedFontFaceAt(of Font, fontPath string) (*FontFace, error)
 		}
 	}
 	if len(faces) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("font faces empty")
 	}
 	names := make([][]string, len(faces))
 	for index, face := range faces {
@@ -1272,7 +1292,7 @@ func (r *Reader) embeddedFontFaceAt(of Font, fontPath string) (*FontFace, error)
 	}
 	index := basefont.NameIndex(names, []string{of.FontName, of.FamilyName}, of.Bold, of.Italic)
 	if faces[index] == nil {
-		return nil, nil
+		return nil, fmt.Errorf("invalid embedded font %q", name)
 	}
 	face := *faces[index]
 	face.Names = slices.Clone(face.Names)
@@ -1527,7 +1547,11 @@ func (r *Renderer) fontInfo(font Font, fontPath string) FontInfo {
 			info.Detail = "使用内嵌字体文件"
 		} else {
 			info.Status = FontStatusMissing
-			info.Detail = "内嵌字体文件缺失"
+			if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "file not found") {
+				info.Detail = "内嵌字体文件缺失"
+			} else {
+				info.Detail = "内嵌字体文件损坏"
+			}
 		}
 		return info
 	}

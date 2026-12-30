@@ -4339,7 +4339,7 @@ func (e *Editor) writeConvertedPDF(ctx context.Context, writer io.Writer, option
 				return 0, err
 			}
 			defer reader.Close()
-			_, snapshot.output.sizes, err = reader.compressionImagePlanProtected(ctx, options, nil, nil)
+			_, snapshot.output.sizes, err = reader.compressionImagePlanProtected(ctx, options, nil)
 			if err != nil {
 				return 0, err
 			}

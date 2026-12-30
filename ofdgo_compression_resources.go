@@ -992,7 +992,12 @@ func scanResourceRefsFast(ctx context.Context, data []byte, name string, dst *ed
 						directText = nil
 						hasDirectText = false
 					}
-					sc.text.Write(data[pos+9 : pos+9+idx])
+					cdata := data[pos+9 : pos+9+idx]
+					if bytes.IndexByte(cdata, '\r') >= 0 {
+						sc.text.WriteString(normalizeXMLNewlines(cdata))
+					} else {
+						sc.text.Write(cdata)
+					}
 				}
 				pos += 9 + idx + 3
 				continue
@@ -1472,7 +1477,12 @@ func scanResFontAndMediaFast(ctx context.Context, data []byte) (fastResSummary, 
 					return fastResSummary{}, false, nil
 				}
 				if sc.stack[len(sc.stack)-1].capture {
-					sc.text.Write(data[pos+9 : pos+9+idx])
+					cdata := data[pos+9 : pos+9+idx]
+					if bytes.IndexByte(cdata, '\r') >= 0 {
+						sc.text.WriteString(normalizeXMLNewlines(cdata))
+					} else {
+						sc.text.Write(cdata)
+					}
 				}
 				pos += 9 + idx + 3
 				continue

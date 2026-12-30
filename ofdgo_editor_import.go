@@ -2886,6 +2886,12 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	maps.Copy(files, parts)
 	reader := base.reader.deriveView(files, base.reader.documentIndex, base.reader.selectedVersion)
 	defer reader.releaseZipScratch()
+	if len(reader.deleted) > 0 {
+		reader.deleted = maps.Clone(reader.deleted)
+		for name := range parts {
+			reader.clearPackageFileDeleted(name)
+		}
+	}
 	if err := reader.initRoot(); err != nil {
 		return nil, err
 	}
@@ -2900,7 +2906,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	}
 	next := *base
 	next.reader, next.document = reader, doc
-	next.pageOverrides, next.origins = maps.Clone(base.pageOverrides), maps.Clone(base.origins)
+	next.pageOverrides, next.loadedPages, next.origins, next.objectPage = maps.Clone(base.pageOverrides), maps.Clone(base.loadedPages), maps.Clone(base.origins), maps.Clone(base.objectPage)
 	if next.pageOverrides == nil {
 		next.pageOverrides = make(map[string]*editorSourcePage)
 	}

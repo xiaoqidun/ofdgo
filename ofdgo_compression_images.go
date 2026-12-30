@@ -38,9 +38,6 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
-// compressionPatternImageLimit 限制底纹尺寸分析的变换组合数，超限时保留原图尺寸
-const compressionPatternImageLimit = 65536
-
 // outputImageWorkingSetLimit 指定未提供任务预算时的图像成本估算上限
 const outputImageWorkingSetLimit = 256 << 20
 
@@ -55,6 +52,7 @@ type compressionImages struct {
 	ctx           context.Context
 	dpi           int
 	sizes         map[string]image.Point
+	preserve      map[string]bool
 	renderer      *Renderer
 	patternPage   *Matrix
 	patterns      map[*Pattern]bool
@@ -1054,8 +1052,9 @@ func (v *compressionImages) patternImages(color *FillColor, object Matrix) error
 	if v.patternVisits[key] {
 		return nil
 	}
-	if len(v.patternVisits) >= compressionPatternImageLimit {
-		return fmt.Errorf("pattern image analysis limit exceeded")
+	if len(v.patternVisits) >= 1<<20 {
+		v.markPatternOriginal(pattern, make(map[*Pattern]bool), make(map[*CompositeGraphicUnit]bool))
+		return nil
 	}
 	if v.patterns == nil {
 		v.patterns = make(map[*Pattern]bool)
@@ -1107,10 +1106,109 @@ func (v *compressionImages) patternImages(color *FillColor, object Matrix) error
 	return nil
 }
 
-// compressionImagePlanProtected 按签名与全包历史版本保护边界分文档合并图片需求，受保护文档和文件不参与有损降采样
-// 入参: ctx 取消Context, options 压缩配置, protectedDocs 受签名保护的文档索引, protectedFiles 受签名保护的文件路径
+// markResourceOriginal 标记指定图像资源标识保留原始像素尺寸，避免超深底纹截断展开时误降采样
+// 入参: ids 图像资源标识列表
+func (v *compressionImages) markResourceOriginal(ids ...string) {
+	r := v.renderer.reader
+	for _, raw := range ids {
+		id := editorResourceID(raw)
+		if id == "" {
+			continue
+		}
+		rel, ok := r.resolveResPathScoped(v.renderer.pageResources, id)
+		if !ok {
+			continue
+		}
+		name := r.ResPath(rel)
+		if name == "" || name == "." {
+			continue
+		}
+		if v.preserve == nil {
+			v.preserve = make(map[string]bool)
+		}
+		v.preserve[name] = true
+	}
+}
+
+// markPatternOriginal 递归收集超大底纹内直接或间接引用的图像并标记保留原图尺寸，不中断压缩流程
+// 入参: pattern 底纹定义, seenPatterns 已访问底纹集合, seenComposites 已访问复合图元集合
+func (v *compressionImages) markPatternOriginal(pattern *Pattern, seenPatterns map[*Pattern]bool, seenComposites map[*CompositeGraphicUnit]bool) {
+	if pattern == nil || seenPatterns[pattern] {
+		return
+	}
+	seenPatterns[pattern] = true
+	if pattern.CellContent.Thumbnail != "" {
+		v.markResourceOriginal(pattern.CellContent.Thumbnail)
+	}
+	for member := range pattern.CellContent.objects() {
+		v.markObjectOriginal(member, seenPatterns, seenComposites)
+	}
+}
+
+// markObjectOriginal 递归标记图形对象及其关联底纹与复合图元中的图像保留原图尺寸
+// 入参: object 图形对象, seenPatterns 已访问底纹集合, seenComposites 已访问复合图元集合
+func (v *compressionImages) markObjectOriginal(object GraphicObject, seenPatterns map[*Pattern]bool, seenComposites map[*CompositeGraphicUnit]bool) {
+	switch object.Type {
+	case "ImageObject":
+		if img := object.ImageObject; img != nil {
+			v.markResourceOriginal(img.ResourceID, img.Substitution)
+			if img.Border != nil && img.Border.BorderColor != nil && img.Border.BorderColor.Pattern != nil {
+				v.markPatternOriginal(img.Border.BorderColor.Pattern, seenPatterns, seenComposites)
+			}
+		}
+	case "PathObject":
+		if pathObj := object.PathObject; pathObj != nil {
+			if pathObj.FillColor != nil && pathObj.FillColor.Pattern != nil {
+				v.markPatternOriginal(pathObj.FillColor.Pattern, seenPatterns, seenComposites)
+			}
+			if pathObj.StrokeColor != nil && pathObj.StrokeColor.Pattern != nil {
+				v.markPatternOriginal(pathObj.StrokeColor.Pattern, seenPatterns, seenComposites)
+			}
+			if defaults := v.renderer.drawParamDefaults(pathObj.DrawParam, nil); defaults != nil {
+				if defaults.FillColor != nil && defaults.FillColor.Pattern != nil {
+					v.markPatternOriginal(defaults.FillColor.Pattern, seenPatterns, seenComposites)
+				}
+				if defaults.StrokeColor != nil && defaults.StrokeColor.Pattern != nil {
+					v.markPatternOriginal(defaults.StrokeColor.Pattern, seenPatterns, seenComposites)
+				}
+			}
+		}
+	case "TextObject":
+		if textObj := object.TextObject; textObj != nil {
+			if textObj.FillColor != nil && textObj.FillColor.Pattern != nil {
+				v.markPatternOriginal(textObj.FillColor.Pattern, seenPatterns, seenComposites)
+			}
+			if textObj.StrokeColor != nil && textObj.StrokeColor.Pattern != nil {
+				v.markPatternOriginal(textObj.StrokeColor.Pattern, seenPatterns, seenComposites)
+			}
+			if defaults := v.renderer.drawParamDefaults(textObj.DrawParam, nil); defaults != nil {
+				if defaults.FillColor != nil && defaults.FillColor.Pattern != nil {
+					v.markPatternOriginal(defaults.FillColor.Pattern, seenPatterns, seenComposites)
+				}
+				if defaults.StrokeColor != nil && defaults.StrokeColor.Pattern != nil {
+					v.markPatternOriginal(defaults.StrokeColor.Pattern, seenPatterns, seenComposites)
+				}
+			}
+		}
+	case "CompositeObject":
+		if comp := object.CompositeObject; comp != nil && comp.ResourceID != "" {
+			unit := v.renderer.compositeDefinition(comp.ResourceID)
+			if unit == nil || seenComposites[unit] {
+				return
+			}
+			seenComposites[unit] = true
+			v.markResourceOriginal(unit.Thumbnail, unit.Substitution)
+			for child := range unit.objects() {
+				v.markObjectOriginal(child, seenPatterns, seenComposites)
+			}
+		}
+	}
+}
+
+// compressionImagePlanProtected 按签名与全包历史版本保护边界分文档合并图片需求，按实际受保护文件集合保护对应资源
+// 入参: ctx 取消Context, options 压缩配置, protectedFiles 受签名保护的文件路径
 // 返回: map[string]bool 可有损处理的路径, map[string]image.Point 像素需求, error 读取或取消错误
-func (r *Reader) compressionImagePlanProtected(ctx context.Context, options CompressionOptions, protectedDocs map[int]bool, protectedFiles map[string]bool) (map[string]bool, map[string]image.Point, error) {
+func (r *Reader) compressionImagePlanProtected(ctx context.Context, options CompressionOptions, protectedFiles map[string]bool) (map[string]bool, map[string]image.Point, error) {
 	if options.Mode != CompressionLossy {
 		return nil, nil, ctx.Err()
 	}
@@ -1143,9 +1241,6 @@ func (r *Reader) compressionImagePlanProtected(ctx context.Context, options Comp
 		index := offset
 		if currentVersioned {
 			index = (r.documentIndex + offset) % r.DocumentCount()
-		}
-		if protectedDocs[index] {
-			continue
 		}
 		document := r
 		if index != r.DocumentIndex() {
@@ -1281,6 +1376,10 @@ func (r *Reader) compressionImageSizes(ctx context.Context, images []ImageInfo, 
 	result := make(map[string]image.Point)
 	for _, img := range images {
 		name := cleanPackagePath(img.Location)
+		if visitor.preserve[name] {
+			result[name] = image.Point{}
+			continue
+		}
 		size := visitor.sizes[name]
 		old := result[name]
 		result[name] = image.Pt(max(old.X, size.X), max(old.Y, size.Y))

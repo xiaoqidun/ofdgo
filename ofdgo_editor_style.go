@@ -523,7 +523,7 @@ func (e *Editor) AddDrawParam(draw DrawParam) (string, error) {
 	return id, err
 }
 
-// StyleObjects 原子更新对象透明度及文字、路径的填充和描边样式
+// StyleObjects 原子更新对象透明度、无损显隐及文字、路径的填充和描边样式
 // 入参: page 页面索引, ids 对象标识, style 待修改属性
 // 返回: error 错误信息
 func (e *Editor) StyleObjects(page int, ids []string, style ObjectStyle) error {

@@ -424,7 +424,7 @@ func signatureWriteOverlayPackage(ctx context.Context, baseZipPtr **zip.Reader, 
 			}
 		}
 		if compressProtected != nil {
-			images, sizes, err := r.compressionImagePlanProtected(ctx, options.Compression, nil, compressProtected)
+			images, sizes, err := r.compressionImagePlanProtected(ctx, options.Compression, compressProtected)
 			if err != nil {
 				return err
 			}

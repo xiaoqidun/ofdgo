@@ -2731,6 +2731,7 @@ export function createPageView(context) {
 	let appliedWidthFitTarget = 0;
 	const thumbRefreshTimers = new Map();
 	let rasterUpgradeTimer = 0;
+	let rasterUpgradeForce = false;
 	let lastHairlineDPR = window.devicePixelRatio || 1;
 	let hairlineSnapTimer = 0;
 	let hairlineSnapFrame = 0;
@@ -2744,13 +2745,17 @@ export function createPageView(context) {
 			hairlineSnapFrame = 0;
 		}
 	};
+	const handleDPRChange = () => {
+		if (pageView.displayMode() === "raster") pageView.scheduleRasterClarityCheck(true);
+		else pageView.scheduleHairlineSnap();
+	};
 	const watchHairlineDPR = () => {
 		if (typeof window.matchMedia !== "function") return;
 		const media = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
 		const onChange = () => {
 			if (typeof media.addEventListener !== "function" && typeof media.removeListener === "function") media.removeListener(onChange);
 			lastHairlineDPR = window.devicePixelRatio || 1;
-			pageView.scheduleHairlineSnap();
+			handleDPRChange();
 			watchHairlineDPR();
 		};
 		if (typeof media.addEventListener === "function") media.addEventListener("change", onChange, { once: true });
@@ -2761,7 +2766,7 @@ export function createPageView(context) {
 		const nextDPR = window.devicePixelRatio || 1;
 		if (Math.abs(nextDPR - lastHairlineDPR) > 1e-4) {
 			lastHairlineDPR = nextDPR;
-			pageView.scheduleHairlineSnap();
+			handleDPRChange();
 		}
 	}, { passive: true });
 	const clearThumbRefreshTimers = () => {
@@ -2776,6 +2781,7 @@ export function createPageView(context) {
 			clearTimeout(rasterUpgradeTimer);
 			rasterUpgradeTimer = 0;
 		}
+		rasterUpgradeForce = false;
 	};
 	const clearRelativeScrollTimer = view => {
 		if (!view) return;
@@ -2908,14 +2914,31 @@ export function createPageView(context) {
 		}
 		rt.interactionYieldFrames = 0;
 	};
-	const isPageTextSelected = shell => {
+	const isPageTextSelected = (shell, pageIndex = null) => {
 		if (!shell) return false;
 		const selection = document.getSelection();
 		if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
 		const range = selection.getRangeAt(0);
 		if (context.state?.documentSelection && context.isDocumentSelection(range)) return false;
 		const endpointShell = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest?.(".page-shell");
-		return endpointShell(range.startContainer) === shell || endpointShell(range.endContainer) === shell || range.intersectsNode(shell);
+		const startShell = endpointShell(range.startContainer);
+		const endShell = endpointShell(range.endContainer);
+		if (startShell === shell || endShell === shell) return true;
+		const targetIndex = Number.isInteger(pageIndex) ? pageIndex : Number.parseInt(shell.dataset.pageIndex, 10);
+		if (startShell && endShell && Number.isInteger(targetIndex)) {
+			const startIndex = Number.parseInt(startShell.dataset.pageIndex, 10);
+			const endIndex = Number.parseInt(endShell.dataset.pageIndex, 10);
+			if (Number.isInteger(startIndex) && Number.isInteger(endIndex)) {
+				const minIndex = Math.min(startIndex, endIndex);
+				const maxIndex = Math.max(startIndex, endIndex);
+				if (targetIndex >= minIndex && targetIndex <= maxIndex) return true;
+			}
+		}
+		try {
+			return range.intersectsNode(shell);
+		} catch {
+			return false;
+		}
 	};
 	const trimHydratedTextLayers = (state, limit = TEXT_LAYER_ACTIVE_LIMIT) => {
 		const rt = state ? stateRuntime.get(state) : null;
@@ -4378,11 +4401,7 @@ export function createPageView(context) {
 			const shell = pageView.pageShell(index);
 			if (!shell) return;
 			const state = context.state;
-			const selection = document.getSelection();
-			const range = !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : null;
-			const endpointShell = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest?.(".page-shell");
-			const selectedEndpoint = range && (!state.documentSelection || !context.isDocumentSelection(range))
-				&& (endpointShell(range.startContainer) === shell || endpointShell(range.endContainer) === shell);
+			const selectedPage = isPageTextSelected(shell, index);
 			const editor = context.canvasEditor;
 			const hasPendingInk = editor.hasPageInk(index);
 			const isActiveEditPage = Boolean(
@@ -4394,7 +4413,7 @@ export function createPageView(context) {
 				|| hasPendingInk
 				|| Boolean(shell.querySelector(".edit-hf-slot:focus"))
 			);
-			if (isActiveEditPage || selectedEndpoint) {
+			if (isActiveEditPage || selectedPage) {
 				state.selectedPages.add(index);
 				return;
 			}
@@ -4547,18 +4566,22 @@ export function createPageView(context) {
 			return Math.max(floor, Math.min(cap, desired));
 		},
 
-		scheduleRasterClarityCheck() {
+		scheduleRasterClarityCheck(force = false) {
 			const tab = context.documentTab(), state = tab.state;
 			if (!state.doc || pageView.displayMode() !== "raster") return;
+			const nextForce = rasterUpgradeForce || Boolean(force);
 			clearRasterUpgradeTimer();
+			rasterUpgradeForce = nextForce;
 			const openSeq = state.openSeq, loadSeq = state.pageLoadSeq;
 			rasterUpgradeTimer = setTimeout(() => {
+				const forced = rasterUpgradeForce;
 				rasterUpgradeTimer = 0;
-				pageView.checkRasterClarity(openSeq, loadSeq, tab);
+				rasterUpgradeForce = false;
+				pageView.checkRasterClarity(openSeq, loadSeq, tab, forced);
 			}, RASTER_UPGRADE_DELAY);
 		},
 
-		checkRasterClarity(openSeq = context.state.openSeq, loadSeq = context.state.pageLoadSeq, tab = context.documentTab()) {
+		checkRasterClarity(openSeq = context.state.openSeq, loadSeq = context.state.pageLoadSeq, tab = context.documentTab(), force = false) {
 			const state = tab.state;
 			if (!context.isForegroundDocument(tab) || !state.doc || openSeq !== state.openSeq || loadSeq !== state.pageLoadSeq || state.viewerFastScroll || pageView.displayMode() !== "raster") return;
 			const candidates = new Set([state.pageIndex, ...state.visiblePages]);
@@ -4568,13 +4591,14 @@ export function createPageView(context) {
 				const cached = state.pageCache.get(index);
 				if (!cached || cached.previewOnly || !cached.raster) continue;
 				const targetDPI = pageView.targetRasterDPI(index, false, state);
-				if ((cached.renderDPI || 0) < targetDPI * 0.75) {
-					pageView.upgradeRasterPage(index, openSeq, loadSeq, tab);
+				const needUpgrade = force ? Math.abs((cached.renderDPI || 0) - targetDPI) >= 4 : (cached.renderDPI || 0) < targetDPI * 0.75;
+				if (needUpgrade) {
+					pageView.upgradeRasterPage(index, openSeq, loadSeq, tab, force);
 				}
 			}
 		},
 
-		async upgradeRasterPage(index, openSeq = context.state.openSeq, loadSeq = context.state.pageLoadSeq, tab = context.documentTab()) {
+		async upgradeRasterPage(index, openSeq = context.state.openSeq, loadSeq = context.state.pageLoadSeq, tab = context.documentTab(), force = false) {
 			const state = tab.state;
 			const current = () => context.isForegroundDocument(tab) && openSeq === state.openSeq && loadSeq === state.pageLoadSeq && pageView.displayMode() === "raster";
 			if (!current()) return;
@@ -4585,6 +4609,7 @@ export function createPageView(context) {
 					view: true,
 					refresh: true,
 					upgrade: true,
+					forceUpgrade: Boolean(force),
 				});
 				if (!current() || !page || state.pageCache.get(index) !== page) return;
 				releaseDetachedPage(state.detachedPages, index);
@@ -4638,8 +4663,9 @@ export function createPageView(context) {
 			}
 			const current = state.pageInFlight.get(key);
 			if (current) {
+				const targetDPI = pageView.targetRasterDPI(index, false, state);
 				const rasterUpgrade = !preview && options.upgrade && pageView.displayMode() === "raster"
-					&& (current.renderDPI || 0) < pageView.targetRasterDPI(index, false, state) * 0.75;
+					&& (options.forceUpgrade ? Math.abs((current.renderDPI || 0) - targetDPI) >= 4 : (current.renderDPI || 0) < targetDPI * 0.75);
 				const textUpgrade = !preview && !!options.withText && !current.withText && !(state.editing && state.editorInfo);
 				if (current.preview && !preview || !preview && current.editing !== !!state.editing || rasterUpgrade || textUpgrade) {
 					if (!current.dispatched) {

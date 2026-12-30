@@ -5595,39 +5595,18 @@ func (s *fastXMLScanner) tryFastSkipTextSubElement(allowSkipCG bool) (bool, bool
 		len(local) == 7 && string(local) == "Actions") {
 		return false, false, true
 	}
-	fullName := d[nameStart:p]
-	inQuote := byte(0)
-	selfEnd := false
-	for p < n {
-		b := d[p]
-		if inQuote != 0 {
-			if b == inQuote {
-				inQuote = 0
-			}
-			p++
-			continue
-		}
-		if b == '"' || b == '\'' {
-			inQuote = b
-			p++
-			continue
-		}
-		if b == '>' {
-			selfEnd = d[p-1] == '/'
-			p++
-			break
-		}
-		p++
-	}
-	if inQuote != 0 || p > n {
+	nsMark := len(s.ns)
+	fullName, endPos, selfEnd, _, ok := s.skipStartTagStrict(s.pos, false)
+	if !ok {
+		s.popNS(nsMark)
 		s.failed = true
 		return true, isCG, false
 	}
-	s.pos = p
+	s.pos = endPos
 	if selfEnd {
 		return true, isCG, true
 	}
-	return true, isCG, s.skipElement(fastXMLTag{fullName: fullName, nsMark: len(s.ns)})
+	return true, isCG, s.skipElement(fastXMLTag{fullName: fullName, nsMark: nsMark})
 }
 
 // nextTextChildOrEnd 在TextObject内部扫描下一个需解析子节点，自动免属性快速跳过非TextCode元素

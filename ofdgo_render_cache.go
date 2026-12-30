@@ -50,11 +50,10 @@ const svgCompactGlyphShardCount = 64
 // ooxFontDigestCacheLimit 定义跨文档OOX字体字节摘要缓存的最大条目数
 const ooxFontDigestCacheLimit = 64
 
-// defaultOOXFontOnce、defaultOOXFontCache与defaultOOXFontDigests为无显式Runtime时跨文档复用的默认系统字体缓存与字体摘要缓存
+// defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用的默认系统字体缓存
 var (
-	defaultOOXFontOnce    sync.Once
-	defaultOOXFontCache   *ooxgo.FontCache
-	defaultOOXFontDigests = newOOXFontDigestCache()
+	defaultOOXFontOnce  sync.Once
+	defaultOOXFontCache *ooxgo.FontCache
 )
 
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
@@ -263,7 +262,7 @@ type gfxSurfaceCache struct {
 	inflight map[string]*gfxSurfaceCall
 }
 
-// ooxFontDigestKey 按不可变字体切片首地址与字节长度标识单飞摘要缓存键
+// ooxFontDigestKey 按不可变字体切片首地址与字节长度标识并发去重摘要缓存键
 type ooxFontDigestKey struct {
 	ptr  *byte
 	size int
@@ -275,27 +274,58 @@ type ooxFontDigestEntry struct {
 	sum [32]byte
 }
 
-// ooxFontDigestCall 表示同一不可变字体切片并发计算SHA-256的单飞状态
+// ooxFontDigestCall 表示同一不可变字体切片并发计算SHA-256的并发去重状态
 type ooxFontDigestCall struct {
 	done chan struct{}
 	sum  [32]byte
 }
 
-// ooxFontDigestCache 提供并发安全且有界的不可变OOX字体SHA-256单飞缓存，消除重复哈希开销
+// ooxFontDigestCache 提供并发安全且有界的不可变OOX字体SHA-256并发去重缓存，消除重复哈希开销
 type ooxFontDigestCache struct {
+	runtime  *Runtime
+	used     atomic.Int64
 	mu       sync.RWMutex
 	entries  map[ooxFontDigestKey]ooxFontDigestEntry
 	order    []ooxFontDigestKey
 	inflight map[ooxFontDigestKey]*ooxFontDigestCall
 }
 
-// newOOXFontDigestCache 创建独立的有界OOX字体SHA-256单飞缓存
+// newOOXFontDigestCache 创建独立的有界OOX字体SHA-256并发去重缓存
 // 返回: *ooxFontDigestCache 字体摘要缓存实例
 func newOOXFontDigestCache() *ooxFontDigestCache {
 	return &ooxFontDigestCache{
 		entries:  make(map[ooxFontDigestKey]ooxFontDigestEntry, 16),
 		inflight: make(map[ooxFontDigestKey]*ooxFontDigestCall),
 	}
+}
+
+// newRuntimeOOXFontDigestCache 创建受Runtime缓存策略、禁用语义与内存预算托管的OOX字体摘要缓存
+// 入参: runtime 共享运行时策略
+// 返回: *ooxFontDigestCache 字体摘要缓存实例
+func newRuntimeOOXFontDigestCache(runtime *Runtime) *ooxFontDigestCache {
+	cache := &ooxFontDigestCache{
+		runtime:  runtime,
+		entries:  make(map[ooxFontDigestKey]ooxFontDigestEntry, 16),
+		inflight: make(map[ooxFontDigestKey]*ooxFontDigestCall),
+	}
+	if runtime != nil {
+		ref := weak.Make(cache)
+		runtime.registerShardedCache(shardedCacheHook{
+			alive: func() bool { return ref.Value() != nil },
+			evict: func(bool) bool {
+				if c := ref.Value(); c != nil {
+					return c.evictOldest()
+				}
+				return false
+			},
+			clear: func() {
+				if c := ref.Value(); c != nil {
+					c.clear()
+				}
+			},
+		})
+	}
+	return cache
 }
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
@@ -694,17 +724,17 @@ func (r *Runtime) ooxDefaultFontCache() *ooxgo.FontCache {
 	return r.ooxFontCache.Load()
 }
 
-// ooxFontDigestCache 返回与默认ooxgo系统字体缓存同生命周期的并发安全字体摘要缓存
-// 返回: *ooxFontDigestCache 共享字体摘要缓存
+// ooxFontDigestCache 返回受Runtime缓存策略与预算托管的字体摘要缓存，Runtime为空时返回独立会话实例避免跨文档滞留
+// 返回: *ooxFontDigestCache 字体摘要缓存
 func (r *Runtime) ooxFontDigestCache() *ooxFontDigestCache {
 	if r == nil {
-		return defaultOOXFontDigests
+		return newOOXFontDigestCache()
 	}
 	if dc := r.ooxFontDigests.Load(); dc != nil {
 		return dc
 	}
 	r.ooxDigestOnce.Do(func() {
-		r.ooxFontDigests.Store(newOOXFontDigestCache())
+		r.ooxFontDigests.Store(newRuntimeOOXFontDigestCache(r))
 	})
 	return r.ooxFontDigests.Load()
 }
@@ -1092,7 +1122,33 @@ func (c *renderCache[K, V]) attachBudget(b *imageCacheBudget) {
 		b.used.Add(used)
 	}
 	c.mu.Unlock()
+	if prev != nil {
+		prev.unregister(c)
+	}
 	b.register(c)
+}
+
+// detachBudget 清空缓存条目并从联合图像水位控制器注销，归还全部本地、联合水位与全局预算计数
+func (c *renderCache[K, V]) detachBudget() {
+	if c == nil {
+		return
+	}
+	var detached []*cacheNode
+	c.mu.Lock()
+	for c.tail != nil {
+		if node := c.removeLocal(c.tail); node != nil {
+			detached = append(detached, node)
+		}
+	}
+	prev := c.budget
+	c.budget = nil
+	c.mu.Unlock()
+	if c.runtime != nil {
+		c.runtime.detachNodes(detached)
+	}
+	if prev != nil {
+		prev.unregister(c)
+	}
 }
 
 // delete 精准移除指定键对应的缓存条目并归还本地、联合水位与全局预算计数
@@ -1330,7 +1386,7 @@ func (imageEffectCacheKey) clearOnPathCaseChange() {}
 // clearOnPathCaseChange 标记光栅图像Surface缓存受包路径大小写兼容模式影响
 func (gfxSurfaceCacheKey) clearOnPathCaseChange() {}
 
-// clear 释放共享Surface缓存及已见资源路径集合
+// clear 释放共享Surface缓存及已见资源路径与SVG图像键集合
 func (c *gfxSurfaceCache) clear() {
 	if c == nil {
 		return
@@ -1338,6 +1394,7 @@ func (c *gfxSurfaceCache) clear() {
 	c.cache.clear()
 	c.mu.Lock()
 	c.seenPath = nil
+	c.seenSVG = nil
 	c.byPath = nil
 	c.mu.Unlock()
 }
@@ -2030,6 +2087,25 @@ func (b *imageCacheBudget) register(member imageBudgetMember) {
 	b.mu.Unlock()
 }
 
+// unregister 将指定缓存成员从联合图像水位控制器移除并置零末尾槽位
+// 入参: member 待注销缓存成员
+func (b *imageCacheBudget) unregister(member imageBudgetMember) {
+	if b == nil || member == nil {
+		return
+	}
+	b.mu.Lock()
+	for i, existing := range b.members {
+		if existing == member {
+			last := len(b.members) - 1
+			b.members[i] = b.members[last]
+			b.members[last] = nil
+			b.members = b.members[:last]
+			break
+		}
+	}
+	b.mu.Unlock()
+}
+
 // trim 轮询淘汰联合水位控制器下各缓存最冷条目直至总占用回到水位以内
 func (b *imageCacheBudget) trim() {
 	if b == nil || b.limit <= 0 {
@@ -2148,22 +2224,23 @@ func (r *Renderer) sharedPNGEncoder() *gfxgo.PNGEncoder {
 	if r == nil {
 		return nil
 	}
-	if r.pngEncoder != nil {
-		return r.pngEncoder
-	}
 	r.sharedBackendMu.RLock()
-	state, ok := r.sharedBackendStates[pngEncoderCacheKey{}]
-	r.sharedBackendMu.RUnlock()
-	if ok {
-		enc := state.(*gfxgo.PNGEncoder)
-		r.pngEncoder = enc
+	if r.pngEncoder != nil {
+		enc := r.pngEncoder
+		r.sharedBackendMu.RUnlock()
 		return enc
 	}
+	r.sharedBackendMu.RUnlock()
 	r.sharedBackendMu.Lock()
-	if state, ok = r.sharedBackendStates[pngEncoderCacheKey{}]; ok {
+	if r.pngEncoder != nil {
+		enc := r.pngEncoder
 		r.sharedBackendMu.Unlock()
+		return enc
+	}
+	if state, ok := r.sharedBackendStates[pngEncoderCacheKey{}]; ok {
 		enc := state.(*gfxgo.PNGEncoder)
 		r.pngEncoder = enc
+		r.sharedBackendMu.Unlock()
 		return enc
 	}
 	if r.sharedBackendStates == nil {
@@ -2171,8 +2248,8 @@ func (r *Renderer) sharedPNGEncoder() *gfxgo.PNGEncoder {
 	}
 	enc := gfxgo.NewPNGEncoder()
 	r.sharedBackendStates[pngEncoderCacheKey{}] = enc
-	r.sharedBackendMu.Unlock()
 	r.pngEncoder = enc
+	r.sharedBackendMu.Unlock()
 	return enc
 }
 
@@ -2209,12 +2286,12 @@ func (DefaultBackend) forkSharedState(src, dst *Renderer) {
 	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = gfxSurf
 	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = gfxPat
 	dst.sharedBackendStates[pngEncoderCacheKey{}] = pngEnc
+	dst.pngEncoder = pngEnc
 	if stampState != nil {
 		dst.sharedBackendStates[stampContentStateKey{}] = stampState
 		dst.sharedBackendStates[svgStampCacheKey{}] = svgStamp
 	}
 	dst.sharedBackendMu.Unlock()
-	dst.pngEncoder = pngEnc
 	if dst.imageCache != nil && imgBudget != nil {
 		dst.imageCache.attachBudget(imgBudget)
 	}
@@ -2253,7 +2330,7 @@ func (r *Runtime) applyXPSLimits(limits *xpsgo.Limits) {
 	}
 }
 
-// sum 单飞计算并缓存不可变字体字节切片的SHA-256摘要
+// sum 并发去重计算并按Runtime策略与预算缓存不可变字体字节切片的SHA-256摘要
 // 入参: data 只读不可变字体字节切片
 // 返回: [32]byte SHA-256摘要
 func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
@@ -2262,6 +2339,14 @@ func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 	}
 	if c == nil {
 		return sha256.Sum256(data)
+	}
+	r := c.runtime
+	cost := int64(len(data)) + 128
+	storeAllowed := true
+	if r != nil {
+		r.refresh()
+		limit := r.limit.Load()
+		storeAllowed = limit > 0 && cost <= limit
 	}
 	key := ooxFontDigestKey{ptr: unsafe.SliceData(data), size: len(data)}
 	c.mu.RLock()
@@ -2285,29 +2370,83 @@ func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
 	c.mu.Unlock()
 	sum := sha256.Sum256(data)
 	call.sum = sum
+	if storeAllowed && r != nil {
+		r.reserve(cost)
+	}
+	var delta int64
 	c.mu.Lock()
 	delete(c.inflight, key)
-	if _, exists := c.entries[key]; !exists {
-		if len(c.order) >= ooxFontDigestCacheLimit {
-			oldest := c.order[0]
-			c.order = c.order[1:]
-			delete(c.entries, oldest)
+	if storeAllowed {
+		if _, exists := c.entries[key]; !exists {
+			if len(c.order) >= ooxFontDigestCacheLimit {
+				oldest := c.order[0]
+				copy(c.order, c.order[1:])
+				c.order[len(c.order)-1] = ooxFontDigestKey{}
+				c.order = c.order[:len(c.order)-1]
+				if evicted, ok := c.entries[oldest]; ok {
+					delete(c.entries, oldest)
+					freed := int64(len(evicted.raw)) + 128
+					c.used.Add(-freed)
+					delta -= freed
+				}
+			}
+			c.entries[key] = ooxFontDigestEntry{raw: data, sum: sum}
+			c.order = append(c.order, key)
+			c.used.Add(cost)
+			delta += cost
 		}
-		c.entries[key] = ooxFontDigestEntry{raw: data, sum: sum}
-		c.order = append(c.order, key)
 	}
 	c.mu.Unlock()
 	close(call.done)
+	if r != nil && delta != 0 {
+		total := r.used.Add(delta)
+		if limit := r.limit.Load(); total > limit {
+			r.trim(limit)
+		}
+	}
 	return sum
 }
 
-// clear 清空已缓存的字体摘要与底层字节引用
+// evictOldest 淘汰最旧一条字体摘要并置零队列槽位，同步扣减本地与Runtime缓存占用
+// 返回: bool 是否成功淘汰条目
+func (c *ooxFontDigestCache) evictOldest() bool {
+	if c == nil {
+		return false
+	}
+	var freed int64
+	c.mu.Lock()
+	if len(c.order) == 0 {
+		c.mu.Unlock()
+		return false
+	}
+	oldest := c.order[0]
+	copy(c.order, c.order[1:])
+	c.order[len(c.order)-1] = ooxFontDigestKey{}
+	c.order = c.order[:len(c.order)-1]
+	if evicted, ok := c.entries[oldest]; ok {
+		delete(c.entries, oldest)
+		freed = int64(len(evicted.raw)) + 128
+		c.used.Add(-freed)
+	}
+	c.mu.Unlock()
+	if c.runtime != nil && freed > 0 {
+		c.runtime.used.Add(-freed)
+	}
+	return true
+}
+
+// clear 清空已缓存的字体摘要与底层字节引用，同步归还Runtime缓存占用
 func (c *ooxFontDigestCache) clear() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
+	freed := c.used.Swap(0)
 	clear(c.entries)
+	clear(c.order)
 	c.order = nil
 	c.mu.Unlock()
+	if c.runtime != nil && freed > 0 {
+		c.runtime.used.Add(-freed)
+	}
 }

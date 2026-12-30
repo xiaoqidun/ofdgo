@@ -64,6 +64,7 @@ type Renderer struct {
 	templatePageCache     map[string]*PageContent
 	templatePages         *renderCache[string, *PageContent]
 	imageCache            *renderCache[string, image.Image]
+	sharedImageCache      bool
 	fontDirs              []string
 	fontFS                []fs.FS
 	pageText              *PageText
@@ -244,7 +245,8 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 	}
 	rt := reader.runtime
 	imgCache := src.imageCache
-	if !shareImage || imgCache == nil {
+	sharedImage := shareImage && imgCache != nil
+	if !sharedImage {
 		imgCache = newRenderCache[string, image.Image](rt, imageCacheLimit)
 	}
 	prepCache := src.fontPreparations
@@ -273,6 +275,12 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 	sharedStates := make(map[any]any, len(src.sharedBackendStates))
 	maps.Copy(sharedStates, src.sharedBackendStates)
 	src.sharedBackendMu.RUnlock()
+	if !shareImage {
+		delete(sharedStates, imageBudgetCacheKey{})
+		delete(sharedStates, imageEffectCacheKey{})
+		delete(sharedStates, gfxSurfaceCacheKey{})
+		delete(sharedStates, svgResourceCacheKey{})
+	}
 	_, drawParams := reader.currentDrawParams()
 	_, composites := reader.currentComposites()
 	next := &Renderer{
@@ -286,6 +294,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		compositeGraphicUnits: composites,
 		templatePageCache:     tplCache,
 		imageCache:            imgCache,
+		sharedImageCache:      sharedImage,
 		fontDirs:              slices.Clone(src.fontDirs),
 		fontFS:                slices.Clone(src.fontFS),
 		printing:              src.printing,
@@ -829,14 +838,19 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	return next, nil
 }
 
-// Close 仅关闭Fork派生渲染器自有的Reader以释放加密凭据租约，不清理共享缓存，幂等且nil安全
+// Close 释放渲染器自有图像缓存水位绑定并关闭Fork派生渲染器自有的Reader，不清理共享缓存，幂等且nil安全
 // 返回: error 关闭错误
 func (r *Renderer) Close() error {
 	if r == nil {
 		return nil
 	}
+	if !r.sharedImageCache {
+		r.imageCache.detachBudget()
+	}
 	r.renderRGBA = nil
+	r.sharedBackendMu.Lock()
 	r.pngEncoder = nil
+	r.sharedBackendMu.Unlock()
 	clear(r.outputPassword)
 	r.outputPassword = nil
 	if !r.ownsReader {
@@ -854,7 +868,7 @@ func (r *Renderer) ClearCache() {
 	if r == nil {
 		return
 	}
-	r.imageCache.clear()
+	r.imageCache.detachBudget()
 	r.templatePages.clear()
 	for _, state := range r.backendStates {
 		if cache, ok := state.(interface{ clear() }); ok {
@@ -874,12 +888,13 @@ func (r *Renderer) ClearCache() {
 	}
 	r.sharedBackendStates = make(map[any]any)
 	r.templatePages = nil
+	r.pngEncoder = nil
 	r.sharedBackendMu.Unlock()
 	r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
+	r.sharedImageCache = false
 	r.templatePageCache = make(map[string]*PageContent)
 	r.transparentEdges = nil
 	r.renderRGBA = nil
-	r.pngEncoder = nil
 	r.directOutlineFuncs = nil
 	r.directGlyphBuf = nil
 	r.trEntryBuf = nil
@@ -950,19 +965,31 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.scopedDrawParams = nil
 	r.scopedComposites = nil
 	r.pageResources = nil
+	r.imageCache.detachBudget()
 	r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
+	r.sharedImageCache = false
 	r.templatePageCache = make(map[string]*PageContent)
+	var oldSurf *gfxSurfaceCache
 	r.sharedBackendMu.Lock()
 	r.templatePages = nil
+	r.pngEncoder = nil
 	if r.sharedBackendStates != nil {
+		if surf, ok := r.sharedBackendStates[gfxSurfaceCacheKey{}].(*gfxSurfaceCache); ok {
+			oldSurf = surf
+		}
+		delete(r.sharedBackendStates, gfxSurfaceCacheKey{})
+		delete(r.sharedBackendStates, gfxSharedPatternCacheKey{})
 		delete(r.sharedBackendStates, searchTemplateCacheKey{})
 		delete(r.sharedBackendStates, svgTemplateCacheKey{})
 	}
 	r.sharedBackendMu.Unlock()
+	if oldSurf != nil {
+		oldSurf.clear()
+		oldSurf.cache.detachBudget()
+	}
 	r.backendStates = make(map[any]any)
 	r.transparentEdges = nil
 	r.renderRGBA = nil
-	r.pngEncoder = nil
 	r.directOutlineFuncs = nil
 	r.directGlyphBuf = nil
 	r.trEntryBuf = nil
@@ -1011,14 +1038,23 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 	r.scopedComposites = nil
 	r.pageResources = nil
 	r.templatePageCache = make(map[string]*PageContent)
+	var oldSurf *gfxSurfaceCache
 	r.sharedBackendMu.Lock()
 	r.templatePages = nil
 	if !appendOnly && r.sharedBackendStates != nil {
+		if surf, ok := r.sharedBackendStates[gfxSurfaceCacheKey{}].(*gfxSurfaceCache); ok {
+			oldSurf = surf
+		}
+		delete(r.sharedBackendStates, gfxSurfaceCacheKey{})
 		delete(r.sharedBackendStates, gfxSharedPatternCacheKey{})
 		delete(r.sharedBackendStates, searchTemplateCacheKey{})
 		delete(r.sharedBackendStates, svgTemplateCacheKey{})
 	}
 	r.sharedBackendMu.Unlock()
+	if oldSurf != nil {
+		oldSurf.clear()
+		oldSurf.cache.detachBudget()
+	}
 	r.transparentEdges = nil
 	r.backendStates = make(map[any]any)
 	if !appendOnly {
@@ -1027,10 +1063,14 @@ func (r *Renderer) RebindReaderIncremental(reader *Reader) {
 		r.preparedNativeFonts = make(map[string]*PreparedFont)
 		if r.fontSourcesCache != nil {
 			r.fontSourcesCache.preparedLazy = nil
+			r.fontSourcesCache.preparedLight = nil
 		}
+		r.imageCache.detachBudget()
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
+		r.sharedImageCache = false
 	} else if r.imageCache == nil {
 		r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
+		r.sharedImageCache = false
 	}
 	if r.fontSourcesCache == nil {
 		r.fontSourcesCache = newFontSourceCache(reader.runtime)

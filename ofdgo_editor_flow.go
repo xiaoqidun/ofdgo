@@ -455,26 +455,58 @@ func normalizeFlowText(raw string, singleLine bool) string {
 	return s
 }
 
-// sliceRichText 按逻辑rune偏移截取富文本片段区间，可选清除首行缩进用于跨页续段
+// sliceRichText 按逻辑rune偏移截取富文本片段区间并同步切分段落选项，可选清除续段首行缩进
 // 入参: rt 原富文本, from 起始rune索引, to 结束rune索引, dropIndent 是否清除首行缩进
 // 返回: RichText 截取后的富文本片段
 func sliceRichText(rt RichText, from, to int, dropIndent bool) RichText {
 	out := RichText{Layout: rt.Layout, AutoWidth: rt.AutoWidth}
-	if dropIndent {
-		out.Layout.FirstLineIndent = 0
-	}
 	pos := 0
+	beforeNL := 0
+	insideNL := 0
 	for _, run := range rt.Runs {
 		runes := []rune(run.Text)
 		end := pos + len(runes)
+		if len(rt.Paragraphs) > 0 && pos < from {
+			limit := min(from, end) - pos
+			for i := range limit {
+				if runes[i] == '\n' {
+					beforeNL++
+				}
+			}
+		}
 		if end > from && pos < to {
 			lo := max(from, pos) - pos
 			hi := min(to, end) - pos
 			if hi > lo {
+				if len(rt.Paragraphs) > 0 {
+					for i := lo; i < hi; i++ {
+						if runes[i] == '\n' {
+							insideNL++
+						}
+					}
+				}
 				out.Runs = append(out.Runs, RichTextRun{Text: string(runes[lo:hi]), Format: run.Format})
 			}
 		}
 		pos = end
+	}
+	if len(rt.Paragraphs) > 0 {
+		first := min(beforeNL, len(rt.Paragraphs))
+		last := min(first+insideNL+1, len(rt.Paragraphs))
+		if first < last {
+			out.Paragraphs = cloneEditorData(rt.Paragraphs[first:last])
+		}
+	}
+	if dropIndent {
+		if len(out.Paragraphs) > 1 {
+			zero := 0.0
+			out.Paragraphs[0].FirstLineIndent = &zero
+		} else {
+			out.Layout.FirstLineIndent = 0
+			if len(out.Paragraphs) == 1 {
+				out.Paragraphs[0].FirstLineIndent = nil
+			}
+		}
 	}
 	return out
 }

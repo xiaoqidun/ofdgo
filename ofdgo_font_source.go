@@ -213,6 +213,7 @@ type fontSourceCache struct {
 	lazyFallback     ResolvedFont
 	lazyFallbackRead bool
 	preparedLazy     map[string]*PreparedFont
+	preparedLight    map[string]*PreparedFont
 }
 
 // Standard14FontMetrics 按字体名称与款式返回PDF标准14字体的轻量内置度量，免触盘查询字宽与行高
@@ -224,6 +225,13 @@ func Standard14FontMetrics(names []string, bold, italic bool) (FontMetrics, bool
 		return nil, false
 	}
 	return standard14FontMetrics{Standard14Metrics: m}, true
+}
+
+// isLightMetricsSentinel 判断字体字节是否为纯文本轻量垂直度量哨兵占位数据
+// 入参: data 字体字节切片
+// 返回: bool 是否为轻量度量哨兵
+func isLightMetricsSentinel(data []byte) bool {
+	return len(data) == len(lightMetricsSentinel) && data[0] == lightMetricsSentinel[0]
 }
 
 // lightMetricsDigest 计算轻量垂直度量与标准14字体的隔离缓存摘要，避免不同字体或度量类型键冲突
@@ -1045,6 +1053,9 @@ func (r *Renderer) resolveFontSourceOptions(backend FontBackend, id string, exac
 		face.Index = source.face
 		return ResolvedFont{Data: data, Source: source.name, Face: &face, Exact: source.exact, digest: digest}, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return ResolvedFont{}, err
+	}
 	if exact {
 		return ResolvedFont{}, fmt.Errorf("font %q is unavailable", id)
 	}
@@ -1090,15 +1101,27 @@ func (r *Renderer) resolveFontSourceOptions(backend FontBackend, id string, exac
 		return r.fontSourcesCache.lazyFallback, nil
 	}
 	if !r.fontSourcesCache.fallbackRead {
-		r.fontSourcesCache.fallbackRead = true
+		if err := ctx.Err(); err != nil {
+			return ResolvedFont{}, err
+		}
+		var loaded ResolvedFont
 		if basefont.CanLoadSystemFonts() {
 			for _, name := range basefont.DefaultSystemNames() {
+				if err := ctx.Err(); err != nil {
+					return ResolvedFont{}, err
+				}
 				key, ok := fontSourceCacheKey(fontSource{kind: fontSourceSystem, name: name}, &Font{})
 				if !ok {
 					continue
 				}
 				data, digest, err := r.readFontSourceKeyWithDigest(key)
 				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return ResolvedFont{}, err
+					}
+					if err := ctx.Err(); err != nil {
+						return ResolvedFont{}, err
+					}
 					continue
 				}
 				metrics, err := openFontWithDigest(backend, data, digest, true)
@@ -1113,11 +1136,16 @@ func (r *Renderer) resolveFontSourceOptions(backend FontBackend, id string, exac
 					} else {
 						written = metrics.Write()
 					}
-					r.fontSourcesCache.fallback = ResolvedFont{Data: written, digest: digest}
+					loaded = ResolvedFont{Data: written, digest: digest}
 					break
 				}
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return ResolvedFont{}, err
+		}
+		r.fontSourcesCache.fallback = loaded
+		r.fontSourcesCache.fallbackRead = true
 	}
 	return r.fontSourcesCache.fallback, nil
 }

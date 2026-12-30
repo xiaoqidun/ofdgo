@@ -48,9 +48,6 @@ type editorFontDocument struct {
 	nonTagUnsafe   bool
 	customTagsSafe bool
 	customTagFiles map[string]bool
-	protectedReady bool
-	protectedFiles map[string]bool
-	allProtected   bool
 }
 
 // editorFontXML 保存字体声明及文字引用所在的XML

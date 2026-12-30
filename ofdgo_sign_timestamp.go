@@ -208,7 +208,7 @@ func verifySignatureTimestamp(token, data []byte, altData [][]byte, o SignatureT
 	}
 	signers, err := parseGBTSignerInfos(items[idx])
 	if err != nil || len(signers) != 1 {
-		return fmt.Errorf("timestamp requires one issuer-and-serial signer")
+		return fmt.Errorf("timestamp requires one signer")
 	}
 	signer := signers[0]
 	if err := signatureSignerDigest(signer.SignatureAlg, signer.DigestAlg); err != nil {
@@ -219,7 +219,7 @@ func verifySignatureTimestamp(token, data []byte, altData [][]byte, o SignatureT
 		return fmt.Errorf("invalid timestamp digest set")
 	}
 	digestAlg, err := parseGBTAlgorithm(algorithms[0])
-	if err != nil || digestAlg != signer.DigestAlg {
+	if err != nil || !signatureDigestEquivalent(digestAlg, signer.DigestAlg) {
 		return fmt.Errorf("timestamp digest set mismatch")
 	}
 	if err := signatureAlgorithmPolicy(policy, signer.SignatureAlg, signer.DigestAlg); err != nil {
@@ -240,7 +240,16 @@ func verifySignatureTimestamp(token, data []byte, altData [][]byte, o SignatureT
 	var cert []byte
 	for _, raw := range certs {
 		c, err := parseSignatureCertificate(raw)
-		if err == nil && bytes.Equal(c.RawIssuer, signer.Issuer) && c.SerialNumber.Cmp(signer.Serial) == 0 {
+		if err != nil {
+			continue
+		}
+		var hit bool
+		if signer.Version == 3 {
+			hit = len(signer.SubjectKeyID) != 0 && bytes.Equal(c.SubjectKeyId, signer.SubjectKeyID)
+		} else {
+			hit = len(signer.Issuer) != 0 && c.SerialNumber != nil && signer.Serial != nil && bytes.Equal(c.RawIssuer, signer.Issuer) && c.SerialNumber.Cmp(signer.Serial) == 0
+		}
+		if hit {
 			if cert != nil && !bytes.Equal(cert, raw) {
 				return fmt.Errorf("ambiguous TSA certificate")
 			}
@@ -526,9 +535,9 @@ func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte, policy *Sig
 				}
 				idx++
 			}
-			if err := signatureAlgorithmPolicy(policy, "", method); err != nil {
-				return err
-			}
+		}
+		if err := signatureAlgorithmPolicy(policy, "", method); err != nil {
+			return err
 		}
 		if len(fields) < idx+1 || len(fields) > idx+2 {
 			return fmt.Errorf("invalid ESS certificate fields")
@@ -559,7 +568,7 @@ func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte, policy *Sig
 			for _, name := range names {
 				matched = matched || name.Class == asn1.ClassContextSpecific && name.Tag == 4 && bytes.Equal(name.Bytes, c.RawIssuer)
 			}
-			if !ok || !matched || serial.Cmp(c.SerialNumber) != 0 {
+			if !ok || !matched || c.SerialNumber == nil || serial.Cmp(c.SerialNumber) != 0 {
 				return fmt.Errorf("ESS issuer serial mismatch")
 			}
 		}

@@ -69,6 +69,20 @@ func isAcceptedDocumentFormat(format string) bool {
 	return ok
 }
 
+// parsePositiveJobID 解析十进制正32位作业编号，拒绝溢出或非正整数
+// 入参: raw 作业编号文本
+// 返回: int32 有效作业编号，无效时返回0
+func parsePositiveJobID(raw string) int32 {
+	if raw == "" {
+		return 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || id < 1 || id > math.MaxInt32 {
+		return 0
+	}
+	return int32(id)
+}
+
 // resolveJobID 从IPP属性、URL尾部或job-uri提取作业编号
 // 入参: req IPP请求, urlTail URL中的作业编号尾部
 // 返回: int32 作业编号，未找到返回0
@@ -76,15 +90,13 @@ func resolveJobID(req *ippMessage, urlTail string) int32 {
 	if id := req.intValue("job-id"); id > 0 {
 		return id
 	}
-	if urlTail != "" {
-		if id, err := strconv.Atoi(urlTail); err == nil && id > 0 {
-			return int32(id)
-		}
+	if id := parsePositiveJobID(urlTail); id > 0 {
+		return id
 	}
 	if jobURI := req.stringValue("job-uri"); jobURI != "" {
 		if _, tail, ok := strings.Cut(jobURI, "/jobs/"); ok {
-			if id, err := strconv.Atoi(tail); err == nil && id > 0 {
-				return int32(id)
+			if id := parsePositiveJobID(tail); id > 0 {
+				return id
 			}
 		}
 	}
@@ -671,9 +683,9 @@ func (s *Server) spoolPayloadWithLimit(ctx context.Context, path string, r io.Re
 	return total, nil
 }
 
-// newJob 分配新作业记录、清理滞留超期作业并限制活跃未完成作业并发数
+// newJob 分配新作业记录并清理滞留超期作业
 // 入参: name 作业名, user 发起用户名, format 声明格式, state 初始状态
-// 返回: *jobState 作业状态快照，活跃作业超限时返回nil
+// 返回: *jobState 作业状态快照，服务已关闭时返回nil
 func (s *Server) newJob(name, user, format string, state int32) *jobState {
 	var stalePaths []string
 	var staleCancels []context.CancelCauseFunc
@@ -688,13 +700,7 @@ func (s *Server) newJob(name, user, format string, state int32) *jobState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	stalePaths, staleCancels = s.pruneStaleJobsLocked()
-	active := 0
-	for _, existing := range s.jobs {
-		if !isTerminalJobState(existing.state) {
-			active++
-		}
-	}
-	if active >= maxPendingJobs {
+	if s.closed {
 		return nil
 	}
 	id := s.nextJobID
@@ -884,18 +890,64 @@ func (s *Server) trimJobsLocked() {
 	s.jobOrder = kept
 }
 
-// enqueueJob 将已完成校验的打印作业放入后台有界转换队列
+// enqueueJob 将已完成校验的打印作业放入动态转换队列并唤醒后台转换协程
 // 入参: job 待转换作业
 func (s *Server) enqueueJob(job queuedJob) {
 	if job.ctx.Err() != nil || s.ctx.Err() != nil {
 		_ = os.Remove(job.sourcePath)
 		return
 	}
+	s.queueMu.Lock()
+	if s.ctx.Err() != nil {
+		s.queueMu.Unlock()
+		_ = os.Remove(job.sourcePath)
+		return
+	}
+	s.queue = append(s.queue, job)
+	s.queueMu.Unlock()
 	select {
-	case s.queue <- job:
-	case <-job.ctx.Done():
-		_ = os.Remove(job.sourcePath)
-	case <-s.ctx.Done():
-		_ = os.Remove(job.sourcePath)
+	case s.queueNotify <- struct{}{}:
+	default:
+	}
+}
+
+// dequeueJob 从动态转换队列取出下一条待转换作业，服务关闭时返回false
+// 返回: queuedJob 待转换作业, bool 是否成功取出
+func (s *Server) dequeueJob() (queuedJob, bool) {
+	for {
+		if s.ctx.Err() != nil {
+			return queuedJob{}, false
+		}
+		s.queueMu.Lock()
+		if s.queueHead < len(s.queue) {
+			job := s.queue[s.queueHead]
+			s.queue[s.queueHead] = queuedJob{}
+			s.queueHead++
+			if s.queueHead == len(s.queue) {
+				s.queue = nil
+				s.queueHead = 0
+			} else if s.queueHead >= 64 && s.queueHead*2 >= len(s.queue) {
+				rem := len(s.queue) - s.queueHead
+				copy(s.queue[:rem], s.queue[s.queueHead:])
+				clear(s.queue[rem:])
+				s.queue = s.queue[:rem]
+				s.queueHead = 0
+			}
+			hasMore := s.queueHead < len(s.queue)
+			s.queueMu.Unlock()
+			if hasMore {
+				select {
+				case s.queueNotify <- struct{}{}:
+				default:
+				}
+			}
+			return job, true
+		}
+		s.queueMu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return queuedJob{}, false
+		case <-s.queueNotify:
+		}
 	}
 }

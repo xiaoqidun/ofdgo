@@ -722,10 +722,10 @@ func certMatchesPublicKeyMethod(cert []byte, method string) bool {
 	}
 }
 
-// parseRSAPSSParams 解析RSASSA-PSS算法参数中的摘要算法与盐长
+// parseRSAPSSParams 解析RSASSA-PSS算法参数中的摘要算法与盐长，区分未显式编码与显式saltLength=0
 // 入参: algRaw 签名算法AlgorithmIdentifier原始ASN.1节点, digestMethod 签名者摘要算法
-// 返回: crypto.Hash 摘要算法, int PSS盐长选项, error 参数错误
-func parseRSAPSSParams(algRaw asn1.RawValue, digestMethod string) (crypto.Hash, int, error) {
+// 返回: crypto.Hash 摘要算法, int PSS盐长, bool 是否显式编码盐长, error 参数错误
+func parseRSAPSSParams(algRaw asn1.RawValue, digestMethod string) (crypto.Hash, int, bool, error) {
 	h := crypto.SHA1
 	if digestMethod != "" {
 		if d, ok := signatureDigestHash(digestMethod); ok {
@@ -733,98 +733,172 @@ func parseRSAPSSParams(algRaw asn1.RawValue, digestMethod string) (crypto.Hash, 
 		}
 	}
 	if algRaw.Class != asn1.ClassUniversal || algRaw.Tag != asn1.TagSequence || !algRaw.IsCompound {
-		return h, rsa.PSSSaltLengthAuto, nil
+		return h, rsa.PSSSaltLengthAuto, false, nil
 	}
 	algItems, ok := asn1Children(algRaw.Bytes)
 	if !ok || len(algItems) == 0 || len(algItems) > 2 {
-		return 0, 0, fmt.Errorf("invalid RSASSA-PSS algorithm identifier")
+		return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS algorithm identifier")
 	}
 	if len(algItems) == 1 || algItems[1].Class == asn1.ClassUniversal && algItems[1].Tag == asn1.TagNull {
-		return h, rsa.PSSSaltLengthAuto, nil
+		return h, rsa.PSSSaltLengthAuto, false, nil
 	}
 	if algItems[1].Class != asn1.ClassUniversal || algItems[1].Tag != asn1.TagSequence || !algItems[1].IsCompound {
-		return 0, 0, fmt.Errorf("invalid RSASSA-PSS parameters")
+		return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS parameters")
 	}
 	paramItems, ok := asn1Children(algItems[1].Bytes)
 	if !ok {
-		return 0, 0, fmt.Errorf("invalid RSASSA-PSS parameters")
+		return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS parameters")
 	}
 	pssHash := crypto.SHA1
 	mgfHash := crypto.SHA1
 	saltLen := rsa.PSSSaltLengthAuto
+	explicitSalt := false
 	previous := -1
 	for _, item := range paramItems {
 		if item.Class != asn1.ClassContextSpecific || !item.IsCompound || item.Tag < 0 || item.Tag > 3 || item.Tag <= previous {
-			return 0, 0, fmt.Errorf("invalid RSASSA-PSS parameter tag")
+			return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS parameter tag")
 		}
 		previous = item.Tag
 		var inner asn1.RawValue
 		rest, err := asn1.Unmarshal(item.Bytes, &inner)
 		if err != nil || len(rest) != 0 {
-			return 0, 0, fmt.Errorf("invalid RSASSA-PSS parameter value")
+			return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS parameter value")
 		}
 		switch item.Tag {
 		case 0:
 			oid, err := parseGBTAlgorithm(inner)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, false, err
 			}
 			parsed, ok := signatureDigestHash(oid)
 			if !ok {
-				return 0, 0, fmt.Errorf("unsupported RSASSA-PSS hash algorithm: %s", oid)
+				return 0, 0, false, fmt.Errorf("unsupported RSASSA-PSS hash algorithm: %s", oid)
 			}
 			pssHash = parsed
 		case 1:
 			mgfItems, ok := asn1Children(inner.Bytes)
 			if !ok || inner.Class != asn1.ClassUniversal || inner.Tag != asn1.TagSequence || !inner.IsCompound || len(mgfItems) == 0 || len(mgfItems) > 2 {
-				return 0, 0, fmt.Errorf("invalid RSASSA-PSS MGF algorithm")
+				return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS MGF algorithm")
 			}
 			mgfOID, err := asn1OIDString(mgfItems[0])
 			if err != nil || mgfOID != "1.2.840.113549.1.1.8" {
-				return 0, 0, fmt.Errorf("unsupported RSASSA-PSS MGF algorithm")
+				return 0, 0, false, fmt.Errorf("unsupported RSASSA-PSS MGF algorithm")
 			}
 			if len(mgfItems) == 2 {
 				mhOID, err := parseGBTAlgorithm(mgfItems[1])
 				if err != nil {
-					return 0, 0, err
+					return 0, 0, false, err
 				}
 				parsed, ok := signatureDigestHash(mhOID)
 				if !ok {
-					return 0, 0, fmt.Errorf("unsupported RSASSA-PSS MGF hash algorithm: %s", mhOID)
+					return 0, 0, false, fmt.Errorf("unsupported RSASSA-PSS MGF hash algorithm: %s", mhOID)
 				}
 				mgfHash = parsed
 			}
 		case 2:
 			salt, err := asn1Integer(inner)
 			if err != nil || salt < 0 {
-				return 0, 0, fmt.Errorf("invalid RSASSA-PSS salt length")
+				return 0, 0, false, fmt.Errorf("invalid RSASSA-PSS salt length")
 			}
-			if salt > 0 {
-				saltLen = salt
-			}
+			saltLen = salt
+			explicitSalt = true
 		case 3:
 			trailer, err := asn1Integer(inner)
 			if err != nil || trailer != 1 {
-				return 0, 0, fmt.Errorf("unsupported RSASSA-PSS trailer field")
+				return 0, 0, false, fmt.Errorf("unsupported RSASSA-PSS trailer field")
 			}
 		}
 	}
 	if mgfHash != pssHash {
-		return 0, 0, fmt.Errorf("RSASSA-PSS MGF hash mismatch")
+		return 0, 0, false, fmt.Errorf("RSASSA-PSS MGF hash mismatch")
 	}
 	if digestMethod != "" {
 		if d, ok := signatureDigestHash(digestMethod); ok && d != pssHash {
-			return 0, 0, fmt.Errorf("RSASSA-PSS hash algorithm mismatch")
+			return 0, 0, false, fmt.Errorf("RSASSA-PSS hash algorithm mismatch")
 		}
 	}
-	return pssHash, saltLen, nil
+	return pssHash, saltLen, explicitSalt, nil
+}
+
+// verifyRSAPSSZeroSalt 按RFC8017严格验证显式saltLength=0的RSASSA-PSS签名，避免退化为自动盐长检测
+// 入参: pub RSA公钥, h 摘要算法, digest 原文摘要, sig 签名值
+// 返回: bool 是否验证通过
+func verifyRSAPSSZeroSalt(pub *rsa.PublicKey, h crypto.Hash, digest, sig []byte) bool {
+	if pub == nil || pub.N == nil || pub.N.Sign() <= 0 || pub.E < 2 || !h.Available() {
+		return false
+	}
+	hLen := h.Size()
+	if len(digest) != hLen {
+		return false
+	}
+	k := pub.Size()
+	if len(sig) != k {
+		return false
+	}
+	s := new(big.Int).SetBytes(sig)
+	if s.Cmp(pub.N) >= 0 {
+		return false
+	}
+	emBits := pub.N.BitLen() - 1
+	emLen := (emBits + 7) / 8
+	if emLen < hLen+2 {
+		return false
+	}
+	m := new(big.Int).Exp(s, big.NewInt(int64(pub.E)), pub.N)
+	if m.BitLen() > emBits {
+		return false
+	}
+	em := make([]byte, emLen)
+	m.FillBytes(em)
+	if em[emLen-1] != 0xbc {
+		return false
+	}
+	dbLen := emLen - hLen - 1
+	maskedDB := em[:dbLen]
+	hashVal := em[dbLen : emLen-1]
+	topZeroBits := uint(8*emLen - emBits)
+	if topZeroBits > 0 && maskedDB[0]&^(byte(0xff)>>topZeroBits) != 0 {
+		return false
+	}
+	db := make([]byte, dbLen)
+	copy(db, maskedDB)
+	mgf := h.New()
+	var counter [4]byte
+	var maskBuf []byte
+	for offset, c := 0, uint32(0); offset < dbLen; c++ {
+		counter[0], counter[1], counter[2], counter[3] = byte(c>>24), byte(c>>16), byte(c>>8), byte(c)
+		mgf.Reset()
+		_, _ = mgf.Write(hashVal)
+		_, _ = mgf.Write(counter[:])
+		maskBuf = mgf.Sum(maskBuf[:0])
+		for i := 0; i < len(maskBuf) && offset < dbLen; i, offset = i+1, offset+1 {
+			db[offset] ^= maskBuf[i]
+		}
+	}
+	if topZeroBits > 0 {
+		db[0] &= byte(0xff) >> topZeroBits
+	}
+	for i := 0; i < dbLen-1; i++ {
+		if db[i] != 0 {
+			return false
+		}
+	}
+	if db[dbLen-1] != 0x01 {
+		return false
+	}
+	hasher := h.New()
+	var prefix [8]byte
+	_, _ = hasher.Write(prefix[:])
+	_, _ = hasher.Write(digest)
+	expected := hasher.Sum(nil)
+	return subtle.ConstantTimeCompare(hashVal, expected) == 1
 }
 
 // verifyRSAPSSSignature 按RSASSA-PSS参数验证RSA-PSS签名
 // 入参: algRaw 签名算法AlgorithmIdentifier原始ASN.1节点, digestMethod 摘要算法, cert 证书, signedData 被签名数据, signedValue 签名值
 // 返回: bool 是否验证通过, error 错误信息
 func verifyRSAPSSSignature(algRaw asn1.RawValue, digestMethod string, cert, signedData, signedValue []byte) (bool, error) {
-	h, saltLen, err := parseRSAPSSParams(algRaw, digestMethod)
+	h, saltLen, explicitSalt, err := parseRSAPSSParams(algRaw, digestMethod)
 	if err != nil {
 		return false, err
 	}
@@ -839,6 +913,9 @@ func verifyRSAPSSSignature(algRaw asn1.RawValue, digestMethod string, cert, sign
 	pub, ok := x509Cert.PublicKey.(*rsa.PublicKey)
 	if !ok {
 		return false, nil
+	}
+	if explicitSalt && saltLen == 0 {
+		return verifyRSAPSSZeroSalt(pub, h, digest, signedValue), nil
 	}
 	return rsa.VerifyPSS(pub, h, digest, signedValue, &rsa.PSSOptions{SaltLength: saltLen, Hash: h}) == nil, nil
 }

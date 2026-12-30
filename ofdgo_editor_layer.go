@@ -826,6 +826,7 @@ func (e *Editor) commitLayerPartsIncremental(ctx context.Context, reader *Reader
 	}
 	nextSource := *e.source
 	nextSource.pageOverrides = maps.Clone(e.source.pageOverrides)
+	nextSource.loadedPages = maps.Clone(e.source.loadedPages)
 	nextSource.origins = maps.Clone(e.source.origins)
 	if len(e.source.objectPage) != 0 {
 		nextSource.objectPage = maps.Clone(e.source.objectPage)

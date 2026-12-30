@@ -1594,6 +1594,7 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 		for name, data := range updates {
 			files[name] = data
 			delete(deleted, name)
+			delete(deleted, cleanPackagePath(name))
 		}
 		copied := base.reader.detachedCopy()
 		copied.encHold = nil
@@ -1619,12 +1620,14 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 		}
 		for name, data := range updates {
 			oldData, existed := reader.files[name]
-			wasDeleted := reader.deleted[name]
+			clean := cleanPackagePath(name)
+			wasDeleted := reader.deleted[name] || reader.deleted[clean]
 			inFileNames := reader.fileNames != nil && reader.fileNames[name]
 			inBase := !existed && !wasDeleted && reader.hasPackageFile(name)
 			backups[name] = editorFileBackup{data: oldData, existed: existed, inBase: inBase, wasDeleted: wasDeleted, inFileNames: inFileNames}
 			reader.files[name] = data
 			delete(reader.deleted, name)
+			delete(reader.deleted, clean)
 			if reader.fileNames != nil {
 				reader.fileNames[name] = true
 			}
@@ -1971,6 +1974,8 @@ func (e *Editor) commitAnnotationPartsModeScopedPagesContext(ctx context.Context
 			change.redo = func(e *Editor) {
 				for name, data := range updates {
 					reader.files[name] = data
+					delete(reader.deleted, name)
+					delete(reader.deleted, cleanPackagePath(name))
 					reader.ensureFileNames()[name] = true
 				}
 				for name := range pageHeaderBackups {
@@ -2083,6 +2088,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 	deleted := maps.Clone(base.reader.currentDeleted())
 	for name := range updates {
 		delete(deleted, name)
+		delete(deleted, cleanPackagePath(name))
 	}
 	reader := &Reader{zip: base.reader.zip, fastZip: base.reader.fastZip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, deleted: deleted, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
 	committed := false

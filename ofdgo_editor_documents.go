@@ -352,7 +352,9 @@ func (e *Editor) SetDocumentInfoContext(ctx context.Context, index int, info Doc
 		if err != nil {
 			return 0, err
 		}
-		reader.files[reader.resolvePackagePath("OFD.xml")] = updated
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		reader.files[ofdPath] = updated
+		reader.clearPackageFileDeleted(ofdPath)
 		return reader.DocumentIndex(), nil
 	})
 }
@@ -427,7 +429,9 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 			if strings.EqualFold(name, "OFD.xml") {
 				continue
 			}
-			reader.files[directory+strings.TrimPrefix(name, "Doc_0")] = content
+			target := directory + strings.TrimPrefix(name, "Doc_0")
+			reader.files[target] = content
+			reader.clearPackageFileDeleted(target)
 		}
 		for name, page := range createdReader.currentMemPages() {
 			if page == nil {
@@ -440,7 +444,9 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 			if encErr != nil {
 				return 0, encErr
 			}
-			reader.files[directory+strings.TrimPrefix(name, "Doc_0")] = pageData
+			target := directory + strings.TrimPrefix(name, "Doc_0")
+			reader.files[target] = pageData
+			reader.clearPackageFileDeleted(target)
 		}
 		body, err := encodeOFDXML(func(x *ofdXML) {
 			x.root("DocBody", nil)
@@ -461,7 +467,9 @@ func (e *Editor) AddDocumentContext(ctx context.Context, title string, width, he
 		if existing := root.childAt("DocBody", at); existing != nil {
 			position = existing.start
 		}
-		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, []editorXMLPatch{{position, position, bytes.TrimPrefix(body, []byte(xml.Header))}})
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		reader.files[ofdPath] = editorPatchXML(data, []editorXMLPatch{{position, position, bytes.TrimPrefix(body, []byte(xml.Header))}})
+		reader.clearPackageFileDeleted(ofdPath)
 		return at, nil
 	}, func(next *Editor, _ *Reader) {
 		next.allocateDocumentToken(addedDir)
@@ -543,7 +551,9 @@ func (e *Editor) MoveDocumentContext(ctx context.Context, from, to int) error {
 			body := nodes[index]
 			patches = append(patches, editorXMLPatch{body.start, body.end, content})
 		}
-		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(data, patches)
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		reader.files[ofdPath] = editorPatchXML(data, patches)
+		reader.clearPackageFileDeleted(ofdPath)
 		selected := reader.DocumentIndex()
 		if selected == from {
 			selected = to
@@ -886,6 +896,7 @@ func (e *Editor) DeleteDocumentContext(ctx context.Context, index int) error {
 			}
 		}
 		reader.files[ofdPath] = editorPatchXML(data, ofdPatches)
+		reader.clearPackageFileDeleted(ofdPath)
 		selected := reader.DocumentIndex()
 		if selected > index {
 			selected--
@@ -950,12 +961,18 @@ func (e *Editor) editDocumentSnapshotCore(ctx context.Context, reader *Reader, r
 		return err
 	}
 	reader.files = maps.Clone(reader.files)
+	reader.deleted = maps.Clone(reader.currentDeleted())
 	index, sameDoc, err := edit(reader, data, root)
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(reader.deleted) > 0 {
+		for name := range reader.files {
+			reader.clearPackageFileDeleted(name)
+		}
 	}
 	before := e.transactionSnapshot()
 	reader.documentIndex, reader.doc = index, nil
@@ -1431,6 +1448,7 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 				content = bytes.Clone(content)
 			}
 			reader.files[location] = content
+			reader.clearPackageFileDeleted(location)
 			file.data = nil
 		}
 		updated, err := entry.rewrite(ctx, paths)
@@ -1510,6 +1528,7 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 							return 0, attrErr
 						}
 						reader.files[verLoc] = verUpdated
+						reader.clearPackageFileDeleted(verLoc)
 					}
 				}
 				if len(verPatches) != 0 {
@@ -1522,7 +1541,9 @@ func (e *Editor) ImportDocumentsContext(ctx context.Context, source *Reader, ind
 		if body := targetRoot.childAt("DocBody", at); body != nil {
 			position = body.start
 		}
-		reader.files[reader.resolvePackagePath("OFD.xml")] = editorPatchXML(target, []editorXMLPatch{{start: position, end: position, data: inserted.Bytes()}})
+		ofdPath := reader.resolvePackagePath("OFD.xml")
+		reader.files[ofdPath] = editorPatchXML(target, []editorXMLPatch{{start: position, end: position, data: inserted.Bytes()}})
+		reader.clearPackageFileDeleted(ofdPath)
 		if err := migration.progress.report("commit", 0, 0); err != nil {
 			return 0, err
 		}

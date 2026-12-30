@@ -877,6 +877,34 @@ func colorSpaceResourceDigest(space ColorSpace, profileData []byte) [32]byte {
 	return sum
 }
 
+// colorSpaceProfileData 解析颜色空间对应的ICC字节，支持共享Profile路径按资源切片回溯查找
+// 入参: resource 目标颜色空间资源, source 可选源文档, pools 候选资源切片列表
+// 返回: []byte ICC配置字节，无配置或未找到时返回nil
+func colorSpaceProfileData(resource editorResource, source *editorSource, pools ...[]editorResource) []byte {
+	if len(resource.data) != 0 {
+		return resource.data
+	}
+	if resource.space == nil || resource.space.Profile == "" {
+		return nil
+	}
+	target := cleanPackagePath(resource.space.Profile)
+	if target != "" && target != "." {
+		for _, pool := range pools {
+			for _, item := range pool {
+				if len(item.data) != 0 && item.name != "" && cleanPackagePath(item.name) == target {
+					return item.data
+				}
+			}
+		}
+	}
+	if source != nil && source.reader != nil {
+		if data, err := source.reader.readFile(source.reader.ResPath(resource.space.Profile)); err == nil && len(data) != 0 {
+			return data
+		}
+	}
+	return nil
+}
+
 // isPDFHalftoneDedupWarning 判断诊断信息是否为需要文档级去重的半色调告警
 // 入参: message 诊断消息
 // 返回: bool 是否需要文档级去重
@@ -2025,11 +2053,15 @@ func (p *pdfImporter) sourcePageID(sourceIndex int) string {
 }
 
 // mergeColorSpaceResource 将工作Goroutine产生的颜色空间资源按特征去重合并到主编辑器
-// 入参: resource 工作Goroutine颜色空间资源
+// 入参: resource 工作Goroutine颜色空间资源, batchResources 同页增量资源切片
 // 返回: string 主编辑器颜色空间标识, error 注册错误
-func (p *pdfImporter) mergeColorSpaceResource(resource editorResource) (string, error) {
+func (p *pdfImporter) mergeColorSpaceResource(resource editorResource, batchResources []editorResource) (string, error) {
 	space := resource.space
-	if space.Profile == "" && len(resource.data) == 0 && len(space.Palette) == 0 {
+	profileData := colorSpaceProfileData(resource, p.editor.source, batchResources, p.editor.resources)
+	if space.Profile != "" && len(profileData) == 0 {
+		return "", fmt.Errorf("missing ICC profile data for color space %s", space.Profile)
+	}
+	if space.Profile == "" && len(profileData) == 0 && len(space.Palette) == 0 {
 		if space.Type == "CMYK" && space.BitsPerComponent == 16 {
 			if p.cmykSpace == "" {
 				cmykID, err := p.editor.nextID()
@@ -2056,15 +2088,19 @@ func (p *pdfImporter) mergeColorSpaceResource(resource editorResource) (string, 
 		p.mergedColorSpaces = make(map[[32]byte]string)
 		for _, existing := range p.editor.resources {
 			if existing.space != nil {
-				p.mergedColorSpaces[colorSpaceResourceDigest(*existing.space, existing.data)] = existing.space.ID
+				existingData := colorSpaceProfileData(existing, p.editor.source, p.editor.resources)
+				if existing.space.Profile != "" && len(existingData) == 0 {
+					continue
+				}
+				p.mergedColorSpaces[colorSpaceResourceDigest(*existing.space, existingData)] = existing.space.ID
 			}
 		}
 	}
-	key := colorSpaceResourceDigest(*space, resource.data)
+	key := colorSpaceResourceDigest(*space, profileData)
 	if id, ok := p.mergedColorSpaces[key]; ok {
 		return id, nil
 	}
-	id, err := p.editor.AddColorSpace(ColorSpace{Type: space.Type, BitsPerComponent: space.BitsPerComponent, Palette: space.Palette}, resource.data)
+	id, err := p.editor.AddColorSpace(ColorSpace{Type: space.Type, BitsPerComponent: space.BitsPerComponent, Palette: space.Palette}, profileData)
 	if err != nil {
 		return "", err
 	}
@@ -4008,11 +4044,65 @@ func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageW
 					res.addedForms[item.composite] = rec
 				}
 			}
-		}
-		for i := resStart; i < len(workerEditor.resources); i++ {
-			if workerEditor.resources[i].image != nil || workerEditor.resources[i].font != nil || workerEditor.resources[i].space != nil {
-				workerEditor.resources[i].data = nil
+			if item.space != nil && item.space.Profile != "" && len(item.data) == 0 {
+				if data := colorSpaceProfileData(item, workerEditor.source, workerEditor.resources); len(data) != 0 {
+					added[i].data = data
+				}
 			}
+		}
+		var clearedIDs map[string]bool
+		clearedImage := false
+		clearedSpace := false
+		for i := resStart; i < len(workerEditor.resources); i++ {
+			resItem := &workerEditor.resources[i]
+			if resItem.image != nil {
+				if len(resItem.data) != 0 {
+					if clearedIDs == nil {
+						clearedIDs = make(map[string]bool)
+					}
+					clearedIDs[resItem.image.ID] = true
+					clearedImage = true
+				}
+				resItem.data = nil
+			} else if resItem.font != nil {
+				if len(resItem.data) != 0 {
+					if clearedIDs == nil {
+						clearedIDs = make(map[string]bool)
+					}
+					clearedIDs[resItem.font.ID] = true
+				}
+				resItem.data = nil
+			} else if resItem.space != nil {
+				if len(resItem.data) != 0 || resItem.space.Profile != "" {
+					if clearedIDs == nil {
+						clearedIDs = make(map[string]bool)
+					}
+					clearedIDs[resItem.space.ID] = true
+					clearedSpace = true
+				}
+				resItem.data = nil
+			}
+		}
+		if len(clearedIDs) != 0 {
+			for k, id := range workerEditor.resourceID {
+				if clearedIDs[id] {
+					delete(workerEditor.resourceID, k)
+				}
+			}
+			for f, id := range workerImporter.fontIDs {
+				if clearedIDs[id] {
+					delete(workerImporter.fontIDs, f)
+				}
+			}
+			if clearedImage {
+				clear(workerImporter.imageIDs)
+				workerImporter.imageContents = nil
+				clear(workerImporter.isolatedGroupImages)
+			}
+			if clearedSpace {
+				clear(workerImporter.iccSpaces)
+			}
+			workerImporter.formResources = nil
 		}
 	}
 	res.objects = objects
@@ -4110,7 +4200,7 @@ func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res
 			}
 			idMap[resource.image.ID] = mainID
 		case resource.space != nil:
-			mainID, err := importer.mergeColorSpaceResource(resource)
+			mainID, err := importer.mergeColorSpaceResource(resource, res.addedResources)
 			if err != nil {
 				return err
 			}

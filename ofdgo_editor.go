@@ -781,14 +781,8 @@ func (e *Editor) Close() error {
 	e.docTokens = nil
 	e.verTokens = nil
 	e.saveTarget = nil
-	e.fontByID = nil
-	e.fontByIDBase = nil
-	e.fontByIDLen = 0
-	e.fontByIDFirstID = ""
-	e.fontByIDLastID = ""
-	e.precollectedFontUsage = nil
-	e.precollectedFontMapped = nil
-	e.precollectedFontValid = false
+	e.resetFontByID()
+	e.clearPrecollectedFontUsage()
 	return err
 }
 
@@ -2205,6 +2199,23 @@ func (e *Editor) validateObjectClips(clips *Clips) error {
 	return (&editorValidation{Editor: e}).validateObjectClips(clips)
 }
 
+// resetFontByID 清空字体索引映射及其全部同步哨兵字段，防止快照隔离时共享底层映射
+func (e *Editor) resetFontByID() {
+	e.fontByID = nil
+	e.fontByIDBase = nil
+	e.fontByIDLen = 0
+	e.fontByIDFirstID = ""
+	e.fontByIDLastID = ""
+}
+
+// clearPrecollectedFontUsage 清空并失效字体用字预收集状态
+func (e *Editor) clearPrecollectedFontUsage() {
+	e.precollectedFontUsage = nil
+	e.precollectedFontMapped = nil
+	e.precollectedFontRevision = 0
+	e.precollectedFontValid = false
+}
+
 // recordFontResource 在新增字体追加至e.resources后同步维护O(1)字体索引
 // 入参: font 新注册的字体声明
 func (e *Editor) recordFontResource(font *Font) {
@@ -2226,6 +2237,8 @@ func (e *Editor) recordFontResource(font *Font) {
 	}
 	e.fontByIDBase = nil
 	e.fontByIDLen = 0
+	e.fontByIDFirstID = ""
+	e.fontByIDLastID = ""
 }
 
 // lookupFontResource 按资源标识O(1)查询当前编辑器已注册的字体定义，底层切片变更时自动增量或全量同步

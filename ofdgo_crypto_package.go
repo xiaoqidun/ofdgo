@@ -160,6 +160,12 @@ type unwrappedCertKey struct {
 	wrapped   string
 }
 
+// zeroingBytesReadCloser 封装明文字节读取并在Close时清零底层明文切片
+type zeroingBytesReadCloser struct {
+	reader *bytes.Reader
+	plain  []byte
+}
+
 // EncryptPackage 对完整OFD包进行GM/T0099加密，保留全部条目的原始内容
 // 先签后加密可保留对明文的验签能力；出错不返回部分密文，已有加密包须先解密
 // 入参: data 明文OFD包, options 加密策略
@@ -1544,7 +1550,32 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 		}
 		data = plain
 	}
-	return io.NopCloser(bytes.NewReader(data)), nil
+	if s.entryLimit > 0 && int64(len(data)) > s.entryLimit {
+		clear(data)
+		return nil, fmt.Errorf("package entry %s (%d bytes): %w", clean, s.entryLimit, ErrEntryTooLarge)
+	}
+	return &zeroingBytesReadCloser{reader: bytes.NewReader(data), plain: data}, nil
+}
+
+// Read 从内存明文切片读取字节
+// 入参: p 目标缓冲
+// 返回: int 读取字节数, error 读取错误
+func (r *zeroingBytesReadCloser) Read(p []byte) (int, error) {
+	if r.reader == nil {
+		return 0, io.EOF
+	}
+	return r.reader.Read(p)
+}
+
+// Close 清零底层明文切片并释放引用，支持重复调用
+// 返回: error 始终为空
+func (r *zeroingBytesReadCloser) Close() error {
+	if r.plain != nil {
+		clear(r.plain)
+		r.plain = nil
+	}
+	r.reader = nil
+	return nil
 }
 
 // materializeArchive 将加密源流式解密并物化为受溢出预算控制的只读ZIP快照
