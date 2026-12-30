@@ -95,12 +95,19 @@ type ooxDirectPDFClip struct {
 	rule gfxgo.FillRule
 }
 
+// ooxDirectPDFFontCall 保存同一字体切片在多工作协程并发解析时的单飞状态
+type ooxDirectPDFFontCall struct {
+	done chan struct{}
+	src  *codecpdf.FontSource
+}
+
 // ooxDirectPDFSession 协调OOX直出PDF全流程的共享字体子集、图像去重、图形资源与并发流式写入
 type ooxDirectPDFSession struct {
 	sw            *pdfgo.StreamWriter
 	fonts         *codecpdf.FontRegistry
 	graphics      *codecpdf.GraphicResourceRegistry
 	fontCache     *ooxgo.FontCache
+	fontDigests   *ooxFontDigestCache
 	warnings      *ooxWarningCollector
 	compression   CompressionOptions
 	pdfComp       pdfgo.CompressionOptions
@@ -111,6 +118,7 @@ type ooxDirectPDFSession struct {
 	fontMu        sync.RWMutex
 	fontSources   map[ooxFontKey]*codecpdf.FontSource
 	fontByPtr     map[ooxFontPtrKey]*codecpdf.FontSource
+	fontFlight    map[ooxFontPtrKey]*ooxDirectPDFFontCall
 	imageMu       sync.Mutex
 	images        map[ooxDirectPDFImageKey]ooxDirectPDFImageRef
 	imageSeq      int
@@ -126,6 +134,8 @@ type ooxDirectPDFPageBuilder struct {
 	ptToPDFMM  gfxgo.Matrix
 	links      []ooxDirectPDFPageLink
 	localFonts map[ooxFontPtrKey]*codecpdf.FontSource
+	glyphBuf   []codecpdf.TextGlyph
+	clipMarks  []codecpdf.TextScopeMark
 }
 
 // ooxDirectResolveRenderConfig 解析ConvertOptions与RendererOptions中的渲染参数供直通分流判定
@@ -595,6 +605,7 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(rt, cfg.renderer)
 	includeNotes := options.OOXImport.IncludeNotesSlides
 	openOpts := ooxBuildOpenOptions(rt, input, password, decrypter, options.Strict, options.SkipHiddenSlides, includeNotes, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts = append(openOpts, ooxOpenTuningOptions(ctx, rt, true, options.Pages, options.PageRange)...)
 	ooxDoc, err := ooxgo.OpenContext(ctx, input, size, openOpts...)
 	if err != nil {
 		return report, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
@@ -621,11 +632,9 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 	dpi := ooxDirectEffectiveDPI(cfg.dpi, options.Compression)
 	renderOpts := ooxgo.RenderOptions{
 		DPI:                 dpi,
-		FontCache:           fontCache,
 		PNGCompressionLevel: options.Compression.pngLevel(),
 		JPEGQuality:         ooxDirectJPEGQuality(options.Compression),
 		SceneOutlineMode:    ooxgo.SceneOutlineSkip,
-		Warning:             warnings.add,
 	}
 	if cfg.transparentBG && format == FormatPNG {
 		tr := gfxgo.Transparent
@@ -715,8 +724,6 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 				Embed:                 htmlOpts.Embed,
 				SVGOptions: ooxgo.SVGOptions{
 					TextAsPath: htmlOpts.TextAsPath,
-					FontCache:  fontCache,
-					Warning:    warnings.add,
 				},
 			})
 		}
@@ -746,7 +753,7 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 			}
 		}
 	default:
-		if err := convertOOXDirectPagedFormat(ctx, ooxRenderer, indices, format, renderOpts, fontCache, warnings, bufferedOut, &report, options.PageOutput, progress); err != nil {
+		if err := convertOOXDirectPagedFormat(ctx, ooxRenderer, indices, format, renderOpts, bufferedOut, &report, options.PageOutput, progress); err != nil {
 			return report, err
 		}
 	}
@@ -760,9 +767,9 @@ func convertOOXDirectRender(ctx context.Context, input *Input, size int64, write
 }
 
 // convertOOXDirectPagedFormat 并行或串行直出OOX单页PNG/JPG/SVG并按需写入PageOutput或标准ZIP容器
-// 入参: ctx 取消上下文, ooxRenderer ooxgo渲染器, indices 零基页索引, format 目标格式(png/jpg/svg), renderOpts 光栅渲染选项, fontCache 字体缓存, warnings 诊断收集器, writer ZIP输出流, report 转换报告指针, pageOutput 逐页回调, progress 进度回调
+// 入参: ctx 取消上下文, ooxRenderer ooxgo渲染器, indices 零基页索引, format 目标格式(png/jpg/svg), renderOpts 光栅渲染选项, writer ZIP输出流, report 转换报告指针, pageOutput 逐页回调, progress 进度回调
 // 返回: error 导出或取消错误
-func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Renderer, indices []int, format string, renderOpts ooxgo.RenderOptions, fontCache *ooxgo.FontCache, warnings *ooxWarningCollector, writer io.Writer, report *ConvertReport, pageOutput func(int, func(io.Writer) error) error, progress func(string, int, int) error) error {
+func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Renderer, indices []int, format string, renderOpts ooxgo.RenderOptions, writer io.Writer, report *ConvertReport, pageOutput func(int, func(io.Writer) error) error, progress func(string, int, int) error) error {
 	renderOne := func(runCtx context.Context, r *ooxgo.Renderer, pageIdx int, dst *bytes.Buffer) error {
 		dst.Reset()
 		switch format {
@@ -774,10 +781,7 @@ func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Rendere
 			return r.RenderPageJPEGWithOptions(runCtx, pageIdx, metaW, renderOpts.JPEGQuality, renderOpts)
 		case FormatSVG:
 			var raw bytes.Buffer
-			if err := r.RenderPageSVG(runCtx, pageIdx, &raw, ooxgo.SVGOptions{
-				FontCache: fontCache,
-				Warning:   warnings.add,
-			}); err != nil {
+			if err := r.RenderPageSVG(runCtx, pageIdx, &raw, ooxgo.SVGOptions{}); err != nil {
 				return err
 			}
 			_, err := dst.Write(ooxInjectSVGCreatorMetadata(raw.Bytes()))
@@ -911,6 +915,7 @@ func convertOOXSameFormatDirect(ctx context.Context, input *Input, size int64, w
 	warnings := newOOXWarningCollector()
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(rt, cfg.renderer)
 	openOpts := ooxBuildOpenOptions(rt, input, password, decrypter, options.Strict, false, false, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts = append(openOpts, ooxOpenTuningOptions(ctx, rt, false, nil, "")...)
 	ooxDoc, err := ooxgo.OpenContext(ctx, input, size, openOpts...)
 	if err != nil {
 		return true, report, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
@@ -1505,6 +1510,7 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 	warnings := newOOXWarningCollector()
 	fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(rt, cfg.renderer)
 	openOpts := ooxBuildOpenOptions(rt, input, password, decrypter, options.Strict, options.SkipHiddenSlides, options.OOXImport.IncludeNotesSlides, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+	openOpts = append(openOpts, ooxOpenTuningOptions(ctx, rt, true, options.Pages, options.PageRange)...)
 	ooxDoc, err := ooxgo.OpenContext(ctx, input, size, openOpts...)
 	if err != nil {
 		return report, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
@@ -1529,9 +1535,7 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 		return report, err
 	}
 	ooxRenderer, err := ooxgo.NewRenderer(ooxDoc, ooxgo.RenderOptions{
-		FontCache:        fontCache,
 		SceneOutlineMode: ooxgo.SceneOutlineSkip,
-		Warning:          warnings.add,
 	})
 	if err != nil {
 		return report, err
@@ -1588,11 +1592,16 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 	if !finite(fallbackDPI) || fallbackDPI <= 0 {
 		fallbackDPI = ooxSVGFallbackDPI
 	}
+	fontDigests := rt.ooxFontDigestCache()
+	if hasCustomFonts {
+		fontDigests = newOOXFontDigestCache()
+	}
 	session := &ooxDirectPDFSession{
 		sw:            sw,
 		fonts:         codecpdf.NewFontRegistry(sw.AllocRef, true, true, compressLevel),
 		graphics:      codecpdf.NewGraphicResourceRegistry(sw.AllocRef),
 		fontCache:     fontCache,
+		fontDigests:   fontDigests,
 		warnings:      warnings,
 		compression:   options.Compression,
 		pdfComp:       options.Compression.pdfOptions(),
@@ -1600,6 +1609,7 @@ func ooxDirectToPDF(ctx context.Context, input *Input, size int64, writer io.Wri
 		fallbackDPI:   fallbackDPI,
 		fontSources:   make(map[ooxFontKey]*codecpdf.FontSource),
 		fontByPtr:     make(map[ooxFontPtrKey]*codecpdf.FontSource),
+		fontFlight:    make(map[ooxFontPtrKey]*ooxDirectPDFFontCall),
 		images:        make(map[ooxDirectPDFImageKey]ooxDirectPDFImageRef),
 	}
 	navWriter := codecpdf.NewNavWriter(sw)
@@ -2044,7 +2054,7 @@ func (s *ooxDirectPDFSession) ShadingPattern(paint gfxgo.Paint, m gfxgo.Matrix) 
 	return s.graphics.ShadingPattern(paint, m)
 }
 
-// resolveFontSource 并发安全解析并缓存只读SFNT或TTC单字面为PDF子集字体源
+// resolveFontSource 并发安全单飞解析并缓存只读SFNT或TTC单字面为PDF子集字体源
 // 入参: data 字体原始字节, fontIdx 集合字面索引, family 字体族名
 // 返回: *codecpdf.FontSource PDF字体来源，无效返回nil
 func (s *ooxDirectPDFSession) resolveFontSource(data []byte, fontIdx int, family string) *codecpdf.FontSource {
@@ -2058,14 +2068,45 @@ func (s *ooxDirectPDFSession) resolveFontSource(data []byte, fontIdx int, family
 		return cached
 	}
 	s.fontMu.RUnlock()
-	fileHash := sha256.Sum256(data)
+	s.fontMu.Lock()
+	if cached, ok := s.fontByPtr[ptrKey]; ok {
+		s.fontMu.Unlock()
+		return cached
+	}
+	if s.fontFlight == nil {
+		s.fontFlight = make(map[ooxFontPtrKey]*ooxDirectPDFFontCall)
+	}
+	if s.fontByPtr == nil {
+		s.fontByPtr = make(map[ooxFontPtrKey]*codecpdf.FontSource)
+	}
+	if s.fontSources == nil {
+		s.fontSources = make(map[ooxFontKey]*codecpdf.FontSource)
+	}
+	if call, ok := s.fontFlight[ptrKey]; ok {
+		s.fontMu.Unlock()
+		<-call.done
+		return call.src
+	}
+	call := &ooxDirectPDFFontCall{done: make(chan struct{})}
+	s.fontFlight[ptrKey] = call
+	s.fontMu.Unlock()
+	var resolved *codecpdf.FontSource
+	defer func() {
+		call.src = resolved
+		s.fontMu.Lock()
+		delete(s.fontFlight, ptrKey)
+		if resolved != nil {
+			s.fontByPtr[ptrKey] = resolved
+		}
+		s.fontMu.Unlock()
+		close(call.done)
+	}()
+	fileHash := s.fontDigests.sum(data)
 	key := ooxFontKey{hash: fileHash, index: fontIdx}
 	s.fontMu.RLock()
 	if cached, ok := s.fontSources[key]; ok {
 		s.fontMu.RUnlock()
-		s.fontMu.Lock()
-		s.fontByPtr[ptrKey] = cached
-		s.fontMu.Unlock()
+		resolved = cached
 		return cached
 	}
 	s.fontMu.RUnlock()
@@ -2083,7 +2124,7 @@ func (s *ooxDirectPDFSession) resolveFontSource(data []byte, fontIdx int, family
 		raw = parsed.Write()
 		faceDigest = sha256.Sum256(raw)
 	}
-	sfnt, err := basefont.ParseSFNTCached(raw)
+	sfnt, err := basefont.ParseSFNTCachedImmutableByDigest(faceDigest, raw)
 	if err != nil || sfnt == nil || sfnt.UnitsPerEm() == 0 {
 		return nil
 	}
@@ -2094,13 +2135,13 @@ func (s *ooxDirectPDFSession) resolveFontSource(data []byte, fontIdx int, family
 	}
 	s.fontMu.Lock()
 	if existing, ok := s.fontSources[key]; ok {
-		s.fontByPtr[ptrKey] = existing
 		s.fontMu.Unlock()
+		resolved = existing
 		return existing
 	}
 	s.fontSources[key] = src
-	s.fontByPtr[ptrKey] = src
 	s.fontMu.Unlock()
+	resolved = src
 	return src
 }
 
@@ -2250,29 +2291,30 @@ func (b *ooxDirectPDFPageBuilder) renderScene(scene *ooxgo.PageScene) error {
 	return nil
 }
 
-// pushClips 将裁剪栈中全部非空PDF毫米路径按外到内及各自绕数规则逐层压入PDF图形状态裁剪栈
+// pushClips 将裁剪栈中全部非空PDF毫米路径按外到内及各自绕数规则逐层压入复用裁剪作用域栈并返回压入前深度
 // 入参: clips 当前裁剪路径栈
-// 返回: []codecpdf.TextScopeMark 按压入顺序记录的裁剪作用域标记
-func (b *ooxDirectPDFPageBuilder) pushClips(clips []ooxDirectPDFClip) []codecpdf.TextScopeMark {
+// 返回: int 压入前的标记栈基址，供popClips回滚
+func (b *ooxDirectPDFPageBuilder) pushClips(clips []ooxDirectPDFClip) int {
+	base := len(b.clipMarks)
 	if len(clips) == 0 {
-		return nil
+		return base
 	}
-	marks := make([]codecpdf.TextScopeMark, 0, len(clips))
 	for _, c := range clips {
 		if c.path.Empty() {
 			continue
 		}
-		marks = append(marks, b.cb.BeginNativeTextScopeWithRule(c.path, c.rule == gfxgo.FillEvenOdd, "", nil))
+		b.clipMarks = append(b.clipMarks, b.cb.BeginNativeTextScopeWithRule(c.path, c.rule == gfxgo.FillEvenOdd, "", nil))
 	}
-	return marks
+	return base
 }
 
-// popClips 按后进先出顺序闭合嵌套裁剪路径作用域并严格还原PDF图形状态栈
-// 入参: marks pushClips返回的裁剪作用域标记切片
-func (b *ooxDirectPDFPageBuilder) popClips(marks []codecpdf.TextScopeMark) {
-	for i := len(marks) - 1; i >= 0; i-- {
-		b.cb.EndNativeTextScope(marks[i], true)
+// popClips 按后进先出顺序闭合自base起压入的嵌套裁剪路径作用域并严格还原PDF图形状态栈
+// 入参: base pushClips返回的标记栈基址
+func (b *ooxDirectPDFPageBuilder) popClips(base int) {
+	for i := len(b.clipMarks) - 1; i >= base; i-- {
+		b.cb.EndNativeTextScope(b.clipMarks[i], true)
 	}
+	b.clipMarks = b.clipMarks[:base]
 }
 
 // renderPathWithClips 在完整嵌套裁剪链保护下输出单条PDF矢量路径
@@ -2899,7 +2941,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		upem := float64(fontSrc.SFNT.UnitsPerEm())
 		runStartX := gxPt
 		runBaseY := gyPt
-		var pdfGlyphs []codecpdf.TextGlyph
+		pdfGlyphs := b.glyphBuf[:0]
 		for i < len(glyphs) {
 			cur := glyphs[i]
 			if len(cur.ColorLayers) > 0 || len(cur.BitmapData) > 0 {
@@ -2954,6 +2996,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 			b.cb.RenderGlyphs(fontSrc, sizeMM, false, fillPaint, buildTextMatrix(runStartX, runBaseY), fauxBold, fauxItalic, pdfGlyphs)
 			textScopeEmitted = true
 		}
+		b.glyphBuf = pdfGlyphs[:0]
 	}
 	closeNativeScope()
 	if hasDecor {

@@ -18300,6 +18300,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		else if (!saving && fromExportPanel && isXLSXSource && el.exportOOXExcelAutoLandscape?.checked) extraExport.ooxExcelAutoLandscape = true;
 		if (typeof overrideOptions?.ooxExcelShowGridLines === "boolean") extraExport.ooxExcelShowGridLines = overrideOptions.ooxExcelShowGridLines;
 		if (typeof overrideOptions?.ooxExcelEvaluateAutoFilter === "boolean") extraExport.ooxExcelEvaluateAutoFilter = overrideOptions.ooxExcelEvaluateAutoFilter;
+		if (typeof overrideOptions?.ooxExcelEvaluateFormulasOnOpen === "boolean") extraExport.ooxExcelEvaluateFormulasOnOpen = overrideOptions.ooxExcelEvaluateFormulasOnOpen;
 		if (overrideOptions?.ooxSheetFilter !== undefined && overrideOptions?.ooxSheetFilter !== null) extraExport.ooxSheetFilter = overrideOptions.ooxSheetFilter;
 		if (typeof overrideOptions?.ooxIncludeNotesSlides === "boolean") extraExport.ooxIncludeNotesSlides = overrideOptions.ooxIncludeNotesSlides;
 		else if (!saving && fromExportPanel && isPPTXSource && el.exportOOXIncludeNotesSlides?.checked) extraExport.ooxIncludeNotesSlides = true;

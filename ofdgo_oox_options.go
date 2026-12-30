@@ -72,6 +72,7 @@ type OOXRevocationRequest struct {
 type OOXRevocationCheckFunc func(ctx context.Context, req OOXRevocationRequest) error
 
 // OOXImportOptions 配置DOCX、XLSX、PPTX导入的分页、工作表筛选、备注页与数字签名证书链及吊销校验策略
+// ExcelEvaluateFormulasOnOpen默认false直接读取工作簿缓存公式值，为true时在打开阶段重算工作簿公式
 // SignatureVerifyOptions非nil时导入阶段将执行X.509证书链与TSA时间戳证书链校验（传入空结构体时使用系统信任根）
 // SignatureRevocationVerifier非nil时导入阶段将执行数字签名证书链CRL/OCSP吊销状态校验
 type OOXImportOptions struct {
@@ -79,6 +80,7 @@ type OOXImportOptions struct {
 	ExcelAutoLandscape          bool                   `json:"excelAutoLandscape,omitempty"`
 	ExcelShowGridLines          *bool                  `json:"excelShowGridLines,omitempty"`
 	ExcelEvaluateAutoFilter     bool                   `json:"excelEvaluateAutoFilter,omitempty"`
+	ExcelEvaluateFormulasOnOpen bool                   `json:"excelEvaluateFormulasOnOpen,omitempty"`
 	ExcelSheetLayout            OOXSheetLayout         `json:"excelSheetLayout,omitempty"`
 	SourceFileName              string                 `json:"sourceFileName,omitempty"`
 	SheetFilter                 []string               `json:"sheetFilter,omitempty"`
@@ -165,7 +167,7 @@ func cloneOOXImportOptions(options OOXImportOptions) OOXImportOptions {
 // 入参: format 文档格式, options Office导入选项
 // 返回: bool 是否必须退出同格式直通改走完整转换
 func ooxImportTransformsSameFormat(format string, options OOXImportOptions) bool {
-	if options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || strings.TrimSpace(options.SourceFileName) != "" || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil {
+	if options.ExcelFitToWidth > 0 || options.ExcelAutoLandscape || options.ExcelShowGridLines != nil || options.ExcelEvaluateAutoFilter || options.ExcelEvaluateFormulasOnOpen || strings.TrimSpace(options.SourceFileName) != "" || options.IncludeNotesSlides || strings.TrimSpace(options.RevisionMode) != "" || options.ShowComments != nil {
 		return true
 	}
 	return format != FormatXLSX && len(options.SheetFilter) > 0

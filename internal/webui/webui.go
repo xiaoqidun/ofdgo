@@ -3574,6 +3574,13 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 				dst.ExcelEvaluateAutoFilter = v.Bool()
 				has = true
 			}
+			if v := obj.Get("excelEvaluateFormulasOnOpen"); !isNilValue(v) {
+				if v.Type() != platformTypeBoolean {
+					return fmt.Errorf("invalid ooxExcelEvaluateFormulasOnOpen option")
+				}
+				dst.ExcelEvaluateFormulasOnOpen = v.Bool()
+				has = true
+			}
 			if v := obj.Get("excelSheetLayout"); !isNilValue(v) {
 				mode, err := parseOOXSheetLayoutFromJS(v)
 				if err != nil {
@@ -3634,6 +3641,13 @@ func applyOOXImportFromJS(dst *ofdgo.OOXImportOptions, value platformValue) (boo
 				return fmt.Errorf("invalid ooxExcelEvaluateAutoFilter option")
 			}
 			dst.ExcelEvaluateAutoFilter = v.Bool()
+			has = true
+		}
+		if v := obj.Get("ooxExcelEvaluateFormulasOnOpen"); !isNilValue(v) {
+			if v.Type() != platformTypeBoolean {
+				return fmt.Errorf("invalid ooxExcelEvaluateFormulasOnOpen option")
+			}
+			dst.ExcelEvaluateFormulasOnOpen = v.Bool()
 			has = true
 		}
 		if v := obj.Get("ooxExcelSheetLayout"); !isNilValue(v) {
@@ -3728,7 +3742,7 @@ func hasOOXOpenOption(value platformValue) bool {
 	if isNilValue(value) || value.Type() != platformTypeObject {
 		return false
 	}
-	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxExcelSheetLayout", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "excelSheetLayout", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
+	for _, key := range []string{"ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxExcelEvaluateFormulasOnOpen", "ooxExcelSheetLayout", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "excelEvaluateFormulasOnOpen", "excelSheetLayout", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI"} {
 		if !isNilValue(value.Get(key)) {
 			return true
 		}
@@ -4471,7 +4485,8 @@ func reencryptOOXWithCert(ctx context.Context, formatValue string, plain, certDE
 // 入参: password 可选解密口令, decrypter 可选证书私钥解密器, strict 是否严格模式, xlsxImport 可选XLSX导入选项, extra 附加阅读器选项
 // 返回: []ooxgo.ReaderOption 阅读器选项切片
 func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, strict bool, xlsxImport *ofdgo.OOXImportOptions, extra ...ooxgo.ReaderOption) []ooxgo.ReaderOption {
-	openOpts := make([]ooxgo.ReaderOption, 0, len(extra)+7)
+	openOpts := make([]ooxgo.ReaderOption, 0, len(extra)+9)
+	openOpts = append(openOpts, ooxgo.WithZeroCopyReadOnly(true))
 	openOpts = append(openOpts, extra...)
 	if strict {
 		openOpts = append(openOpts, ooxgo.WithStrictValidation(true))
@@ -4494,6 +4509,9 @@ func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, stric
 		}
 		if xlsxImport.ExcelEvaluateAutoFilter {
 			openOpts = append(openOpts, ooxgo.WithSheetEvaluateAutoFilter(true))
+		}
+		if xlsxImport.ExcelEvaluateFormulasOnOpen {
+			openOpts = append(openOpts, ooxgo.WithSheetEvaluateFormulasOnOpen(true))
 		}
 		switch xlsxImport.ExcelSheetLayout {
 		case ofdgo.OOXSheetLayoutPaged:
@@ -8118,7 +8136,7 @@ func (s *session) ooxImportOptionsChanged(opts exportOptions) bool {
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
-		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || ooxImport.ExcelSheetLayout != s.sourceOOXImport.ExcelSheetLayout {
+		if ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || ooxImport.ExcelEvaluateFormulasOnOpen != s.sourceOOXImport.ExcelEvaluateFormulasOnOpen || ooxImport.ExcelSheetLayout != s.sourceOOXImport.ExcelSheetLayout {
 			return true
 		}
 		if strings.TrimSpace(ooxImport.SourceFileName) != strings.TrimSpace(s.sourceOOXImport.SourceFileName) {
@@ -8150,7 +8168,7 @@ func (s *session) ooxImportMayRepaginate(opts exportOptions) bool {
 	case ofdgo.FormatPPTX:
 		return skipHidden != s.sourceSkipHiddenSlides || ooxImport.IncludeNotesSlides != s.sourceOOXImport.IncludeNotesSlides
 	case ofdgo.FormatXLSX:
-		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || ooxImport.ExcelSheetLayout != s.sourceOOXImport.ExcelSheetLayout || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
+		return ooxImport.ExcelFitToWidth != s.sourceOOXImport.ExcelFitToWidth || ooxImport.ExcelAutoLandscape != s.sourceOOXImport.ExcelAutoLandscape || ooxImport.ExcelEvaluateAutoFilter != s.sourceOOXImport.ExcelEvaluateAutoFilter || ooxImport.ExcelEvaluateFormulasOnOpen != s.sourceOOXImport.ExcelEvaluateFormulasOnOpen || ooxImport.ExcelSheetLayout != s.sourceOOXImport.ExcelSheetLayout || !slices.Equal(ooxImport.SheetFilter, s.sourceOOXImport.SheetFilter)
 	default:
 		return false
 	}
@@ -8172,7 +8190,7 @@ func (s *session) validateOOXImportForExport(opts exportOptions) error {
 	if s.sourceFormat != ofdgo.FormatPPTX && ((opts.hasSkipHiddenSlides && opts.skipHiddenSlides) || (opts.hasOOXImport && opts.ooxImport.IncludeNotesSlides)) {
 		return fmt.Errorf("PPTX import options require an unedited PPTX source")
 	}
-	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || opts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(opts.ooxImport.SheetFilter) > 0) {
+	if s.sourceFormat != ofdgo.FormatXLSX && opts.hasOOXImport && (opts.ooxImport.ExcelFitToWidth > 0 || opts.ooxImport.ExcelAutoLandscape || opts.ooxImport.ExcelShowGridLines != nil || opts.ooxImport.ExcelEvaluateAutoFilter || opts.ooxImport.ExcelEvaluateFormulasOnOpen || opts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(opts.ooxImport.SheetFilter) > 0) {
 		return fmt.Errorf("XLSX import options require an unedited XLSX source")
 	}
 	if s.ooxImportOptionsChanged(opts) && !s.canConvertOOXSource() {
@@ -19213,7 +19231,7 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		if sourceFormat != ofdgo.FormatPPTX && ((saveOpts.hasSkipHiddenSlides && saveOpts.skipHiddenSlides) || (saveOpts.hasOOXImport && saveOpts.ooxImport.IncludeNotesSlides)) {
 			return nil, fmt.Errorf("PPTX import options require an unedited PPTX source")
 		}
-		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || saveOpts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(saveOpts.ooxImport.SheetFilter) > 0) {
+		if sourceFormat != ofdgo.FormatXLSX && saveOpts.hasOOXImport && (saveOpts.ooxImport.ExcelFitToWidth > 0 || saveOpts.ooxImport.ExcelAutoLandscape || saveOpts.ooxImport.ExcelShowGridLines != nil || saveOpts.ooxImport.ExcelEvaluateAutoFilter || saveOpts.ooxImport.ExcelEvaluateFormulasOnOpen || saveOpts.ooxImport.ExcelSheetLayout != ofdgo.OOXSheetLayoutAuto || len(saveOpts.ooxImport.SheetFilter) > 0) {
 			return nil, fmt.Errorf("XLSX import options require an unedited XLSX source")
 		}
 		importChanged := e.currentSession.ooxImportOptionsChanged(saveOpts)

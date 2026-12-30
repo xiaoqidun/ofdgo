@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // richTextTagType 标识富文本编辑标引，正文使用标准复合资源和图元
@@ -138,26 +139,92 @@ func parseRichTextMetadata(text string, meta *richTextMetadata) error {
 	return nil
 }
 
+// appendXMLEscapedText 将字节切片按与encoding/xml.EscapeText一致的规则分块转义追加至目标缓冲
+// 入参: buf 目标字节缓冲, data 原始文本字节
+func appendXMLEscapedText(buf *bytes.Buffer, data []byte) {
+	last := 0
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b >= utf8.RuneSelf {
+			r, width := utf8.DecodeRune(data[i:])
+			if r == utf8.RuneError && width == 1 {
+				buf.Write(data[last:i])
+				buf.WriteString("\uFFFD")
+				i++
+				last = i
+				continue
+			}
+			if !xmlCharValid(r) {
+				buf.Write(data[last:i])
+				buf.WriteString("\uFFFD")
+				i += width
+				last = i
+				continue
+			}
+			i += width
+			continue
+		}
+		var esc string
+		switch b {
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '\t':
+			esc = "&#x9;"
+		case '\n':
+			esc = "&#xA;"
+		case '\r':
+			esc = "&#xD;"
+		default:
+			if b < 0x20 {
+				esc = "\uFFFD"
+			} else {
+				i++
+				continue
+			}
+		}
+		buf.Write(data[last:i])
+		buf.WriteString(esc)
+		i++
+		last = i
+	}
+	buf.Write(data[last:])
+}
+
+// xmlCharValid 判断Unicode码点是否符合XML 1.0字符规范
+// 入参: r Unicode码点
+// 返回: bool 是否合法XML字符
+func xmlCharValid(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D || (r >= 0x20 && r <= 0xD7FF) || (r >= 0xE000 && r <= 0xFFFD) || (r >= 0x10000 && r <= 0x10FFFF)
+}
+
+// appendRichTextEntryFragment 将单条聚合标引Entry片段直接追加编码至目标缓冲，避免中间缓冲分配拷贝
+// 入参: buf 目标字节缓冲, pageID 页面标识, objectID 对象标识, payload 序列化后的元数据JSON
+func appendRichTextEntryFragment(buf *bytes.Buffer, pageID, objectID string, payload []byte) {
+	buf.WriteString("<Entry>")
+	appendXMLEscapedText(buf, payload)
+	buf.WriteString(`<ObjectRef PageRef="`)
+	appendXMLEscapedText(buf, []byte(pageID))
+	buf.WriteString(`">`)
+	appendXMLEscapedText(buf, []byte(objectID))
+	buf.WriteString("</ObjectRef></Entry>")
+}
+
 // encodeRichTextEntryFragment 编码聚合富文本标引内的单条Entry片段
 // 入参: pageID 页面标识, objectID 对象标识, payload 序列化后的元数据JSON
-// 返回: []byte Entry XML片段, error 转义错误
-func encodeRichTextEntryFragment(pageID, objectID string, payload []byte) ([]byte, error) {
+// 返回: []byte Entry XML片段
+func encodeRichTextEntryFragment(pageID, objectID string, payload []byte) []byte {
 	var buf bytes.Buffer
-	buf.Grow(len(payload) + 96)
-	buf.WriteString("<Entry>")
-	if err := xml.EscapeText(&buf, payload); err != nil {
-		return nil, err
-	}
-	buf.WriteString(`<ObjectRef PageRef="`)
-	if err := xml.EscapeText(&buf, []byte(pageID)); err != nil {
-		return nil, err
-	}
-	buf.WriteString(`">`)
-	if err := xml.EscapeText(&buf, []byte(objectID)); err != nil {
-		return nil, err
-	}
-	buf.WriteString("</ObjectRef></Entry>")
-	return buf.Bytes(), nil
+	buf.Grow(len(payload)*2 + len(pageID) + len(objectID) + 64)
+	appendRichTextEntryFragment(&buf, pageID, objectID, payload)
+	return buf.Bytes()
 }
 
 // richTextPlacement 根据局部逻辑坐标确定物理组合边界，负向装饰不会被资源裁剪
@@ -1585,10 +1652,7 @@ func (e *Editor) appendRichTextAggregateMetadataBatch(ctx context.Context, items
 		if pageID == "" {
 			pageID = e.pages[item.page].ID
 		}
-		fragment, encErr := encodeRichTextEntryFragment(pageID, item.id, item.payload)
-		if encErr != nil {
-			return encErr
-		}
+		fragment := encodeRichTextEntryFragment(pageID, item.id, item.payload)
 		fragBuf.Write(fragment)
 		pageKey := editorResourceID(pageID)
 		if objects[pageKey] == nil {
@@ -1738,10 +1802,7 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, pageID, id string, pa
 	}
 	curPageKey := editorResourceID(e.pages[page].ID)
 	targetPage, targetObj := editorResourceID(pageID), editorResourceID(id)
-	fragment, err := encodeRichTextEntryFragment(pageID, id, payload)
-	if err != nil {
-		return true, err
-	}
+	fragment := encodeRichTextEntryFragment(pageID, id, payload)
 	var patches []editorXMLPatch
 	matched := false
 	separated := false
@@ -2352,6 +2413,12 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 		}
 		return nil
 	}
+	hasIndexedLayouts := false
+	if e != nil {
+		if idx := e.richTextMetadataIndex(); idx != nil && len(idx.layouts) > 0 {
+			hasIndexedLayouts = true
+		}
+	}
 	visitObjects := func(pageID, altPageID string, objects []GraphicObject, states map[string]editorCompositeState) error {
 		for i := range objects {
 			if ctx != nil {
@@ -2370,7 +2437,7 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 						layout = st.layout
 					}
 				}
-				if layout == nil && e != nil {
+				if layout == nil && hasIndexedLayouts {
 					digest := objects[i].TextObject.textDigest()
 					layout = e.lookupTextLayout(pageID, objects[i].TextObject.ID, digest)
 					if layout == nil && altPageID != "" {

@@ -2544,12 +2544,12 @@ func ooxExtractPDFPageSceneCollectWithAnnotations(ctx context.Context, pr *pdfgo
 	var ocrTexts []ooxExtractedText
 	if len(invisTexts) > 0 {
 		if hasScanBgImage {
-			ocrTexts = ooxDeduplicateShadowTexts(invisTexts)
+			ocrTexts = ooxDeduplicateShadowTextsInPlace(invisTexts)
 		} else if len(texts) == 0 {
 			texts = append(texts, invisTexts...)
 		}
 	}
-	texts = ooxDeduplicateShadowTexts(texts)
+	texts = ooxDeduplicateShadowTextsInPlace(texts)
 	builtSemTables, semConsumed := ooxBuildSemTables(semTables)
 	if len(semConsumed) > 0 {
 		kept := texts[:0]

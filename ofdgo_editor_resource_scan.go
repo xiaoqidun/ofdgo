@@ -625,26 +625,43 @@ func scanEditorResourceFilesWithSource(ctx context.Context, reader *Reader, part
 				} else {
 					local = &editorResourceRefs{ids: make(map[string]bool), files: make(map[string]bool), fonts: make(map[string]*editorFontUsage)}
 				}
-				var input io.ReadCloser
-				if replaced {
-					if data == nil && known.staged != nil {
-						input = known.staged.open()
-					} else {
-						input = io.NopCloser(bytes.NewReader(data))
-					}
-				} else {
-					var err error
-					input, err = reader.openFile(name)
-					if err != nil {
-						return nil, nil, nil, false, err
-					}
-				}
 				if isCustomTag {
-					safe = local.scanCustomTagEntries(ctx, input, name, customTagMeta)
+					if replaced && data != nil {
+						safe = local.scanCustomTagEntriesBytes(ctx, data, name, customTagMeta)
+					} else if !replaced && reader != nil {
+						view, viewErr := reader.readFileViewContext(ctx, name)
+						if viewErr != nil {
+							return nil, nil, nil, false, viewErr
+						}
+						safe = local.scanCustomTagEntriesBytes(ctx, view, name, customTagMeta)
+					} else {
+						var input io.ReadCloser
+						if known.staged != nil {
+							input = known.staged.open()
+						} else {
+							input = io.NopCloser(bytes.NewReader(data))
+						}
+						safe = local.scanCustomTagEntries(ctx, input, name, customTagMeta)
+						input.Close()
+					}
 				} else {
+					var input io.ReadCloser
+					if replaced {
+						if data == nil && known.staged != nil {
+							input = known.staged.open()
+						} else {
+							input = io.NopCloser(bytes.NewReader(data))
+						}
+					} else {
+						var err error
+						input, err = reader.openFile(name)
+						if err != nil {
+							return nil, nil, nil, false, err
+						}
+					}
 					resource, safe = local.scanContext(ctx, input, name)
+					input.Close()
 				}
-				input.Close()
 				if safe && ctx.Err() == nil {
 					value := editorScanValue{refs: local, resource: resource}
 					if isImmutable {
@@ -1026,6 +1043,19 @@ func (r *editorResourceRefs) scanCustomTagEntries(ctx context.Context, input io.
 	}
 	data, err := io.ReadAll(imageInput{ReadCloser: io.NopCloser(input), ctx: ctx})
 	if err != nil {
+		return false
+	}
+	return r.scanCustomTagEntriesBytes(ctx, data, name, tags)
+}
+
+// scanCustomTagEntriesBytes 直接基于只读内存字节切片校验自定义标引入口与内部资源引用，免除大文件ReadAll拷贝
+// 入参: ctx 取消Context, data 标引文件只读字节, name 包内路径, tags 关联的标引入口列表
+// 返回: bool 是否全部入口均满足安全引用条件
+func (r *editorResourceRefs) scanCustomTagEntriesBytes(ctx context.Context, data []byte, name string, tags []CustomTag) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || len(tags) == 0 {
 		return false
 	}
 	scannedInternal := false

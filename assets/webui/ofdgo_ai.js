@@ -5747,6 +5747,7 @@ const AI_TOOLS = [
 				ooxExcelAutoLandscape: { type: "boolean", description: "XLSX源文档宽表是否自动横向分页" },
 				ooxExcelShowGridLines: { type: "boolean", description: "XLSX源文档是否显式显示或隐藏网格线" },
 				ooxExcelEvaluateAutoFilter: { type: "boolean", description: "XLSX源文档是否按自动筛选条件实时隐藏不匹配行" },
+				ooxExcelEvaluateFormulasOnOpen: { type: "boolean", description: "XLSX源文档打开时是否强制重算全部公式而非仅读取缓存值" },
 				ooxSheetFilter: { type: "array", items: { type: "string" }, description: "XLSX源文档筛选导出的工作表名称列表" },
 				ooxIncludeNotesSlides: { type: "boolean", description: "PPTX源文档是否包含备注页" },
 				revisionMode: {
@@ -5832,6 +5833,7 @@ const AI_TOOLS = [
 			if (typeof args.ooxExcelAutoLandscape === "boolean") options.ooxExcelAutoLandscape = args.ooxExcelAutoLandscape;
 			if (typeof args.ooxExcelShowGridLines === "boolean") options.ooxExcelShowGridLines = args.ooxExcelShowGridLines;
 			if (typeof args.ooxExcelEvaluateAutoFilter === "boolean") options.ooxExcelEvaluateAutoFilter = args.ooxExcelEvaluateAutoFilter;
+			if (typeof args.ooxExcelEvaluateFormulasOnOpen === "boolean") options.ooxExcelEvaluateFormulasOnOpen = args.ooxExcelEvaluateFormulasOnOpen;
 			if (Array.isArray(args.ooxSheetFilter)) {
 				options.ooxSheetFilter = args.ooxSheetFilter.map(v => String(v || "").trim()).filter(Boolean);
 			} else if (typeof args.ooxSheetFilter === "string" && args.ooxSheetFilter.trim()) {
@@ -5907,6 +5909,7 @@ const AI_TOOLS = [
 					...(typeof options.ooxExcelAutoLandscape === "boolean" ? { ooxExcelAutoLandscape: options.ooxExcelAutoLandscape } : {}),
 					...(typeof options.ooxExcelShowGridLines === "boolean" ? { ooxExcelShowGridLines: options.ooxExcelShowGridLines } : {}),
 					...(typeof options.ooxExcelEvaluateAutoFilter === "boolean" ? { ooxExcelEvaluateAutoFilter: options.ooxExcelEvaluateAutoFilter } : {}),
+					...(typeof options.ooxExcelEvaluateFormulasOnOpen === "boolean" ? { ooxExcelEvaluateFormulasOnOpen: options.ooxExcelEvaluateFormulasOnOpen } : {}),
 					...(Array.isArray(options.ooxSheetFilter) ? { ooxSheetFilter: options.ooxSheetFilter } : {}),
 					...(typeof options.ooxIncludeNotesSlides === "boolean" ? { ooxIncludeNotesSlides: options.ooxIncludeNotesSlides } : {}),
 					...(options.revisionMode ? { revisionMode: options.revisionMode } : {}),

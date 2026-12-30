@@ -244,11 +244,11 @@ func collectObjectReferences(object GraphicObject, used map[string]bool) {
 	for _, clip := range clips.Clip {
 		for _, area := range clip.Area {
 			used[area.DrawParam] = true
-			for _, path := range area.Path {
-				collectObjectReferences(GraphicObject{Type: "Path", PathObject: &path}, used)
+			for i := range area.Path {
+				collectObjectReferences(GraphicObject{Type: "Path", PathObject: &area.Path[i]}, used)
 			}
-			for _, text := range area.Text {
-				collectObjectReferences(GraphicObject{Type: "Text", TextObject: &text}, used)
+			for i := range area.Text {
+				collectObjectReferences(GraphicObject{Type: "Text", TextObject: &area.Text[i]}, used)
 			}
 		}
 	}

@@ -511,6 +511,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		warnings := newOOXWarningCollector()
 		fontCache, fontOpts, hasCustomFonts := ooxResolveFontCache(effectiveRuntime, cfg.renderer)
 		ooxOpenOpts := ooxBuildOpenOptions(effectiveRuntime, operationInput, password, decrypter, options.Strict, false, false, options.OOXImport, fontCache, fontOpts, hasCustomFonts, warnings)
+		ooxOpenOpts = append(ooxOpenOpts, ooxOpenTuningOptions(ctx, effectiveRuntime, true, nil, "")...)
 		ooxDoc, openErr := ooxgo.OpenContext(ctx, operationInput, size, ooxOpenOpts...)
 		if openErr != nil {
 			return report, wrapOOXOpenError(openErr, len(password) > 0 || decrypter != nil)
@@ -2586,6 +2587,9 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		}
 		if item.OOXImport.ExcelEvaluateAutoFilter {
 			opts.OOXImport.ExcelEvaluateAutoFilter = true
+		}
+		if item.OOXImport.ExcelEvaluateFormulasOnOpen {
+			opts.OOXImport.ExcelEvaluateFormulasOnOpen = true
 		}
 		if item.OOXImport.ExcelSheetLayout != OOXSheetLayoutAuto {
 			opts.OOXImport.ExcelSheetLayout = item.OOXImport.ExcelSheetLayout

@@ -22,6 +22,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -1812,12 +1813,40 @@ func (s *structureXMLScanner) appendVerifyText(frame *structureVerifyFrame, dept
 			}
 			return true
 		}
-		s.streamBuf.Reset()
-		if !s.writeDecodedText(&s.streamBuf, raw, cdata) {
-			return false
-		}
-		if strings.TrimSpace(s.streamBuf.String()) != "" {
-			frame.hasNonWS = true
+		for i := 0; i < len(raw); {
+			b := raw[i]
+			if b == '\r' {
+				if i+1 < len(raw) && raw[i+1] == '\n' {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			if !cdata && b == '&' {
+				r, adv, ok := decodeXMLEntity(raw[i:])
+				if !ok {
+					s.fallback = true
+					return false
+				}
+				if !unicode.IsSpace(r) {
+					frame.hasNonWS = true
+				}
+				i += adv
+				continue
+			}
+			if b >= utf8.RuneSelf {
+				r, size := utf8.DecodeRune(raw[i:])
+				if !unicode.IsSpace(r) {
+					frame.hasNonWS = true
+				}
+				i += size
+				continue
+			}
+			if b != ' ' && b != '\t' && b != '\n' {
+				frame.hasNonWS = true
+			}
+			i++
 		}
 		return true
 	}

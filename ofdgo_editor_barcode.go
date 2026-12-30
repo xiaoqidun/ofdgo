@@ -692,10 +692,7 @@ func (e *Editor) putBarcodeMetadata(page int, id string, meta barcodeMetadata, i
 	}
 	pageID := e.pages[page].ID
 	if index >= 0 && e.source != nil {
-		fragment, err := encodeRichTextEntryFragment(pageID, id, data)
-		if err != nil {
-			return err
-		}
+		fragment := encodeRichTextEntryFragment(pageID, id, data)
 		targets := map[string]bool{editorResourceID(id): true}
 		if handled, err := e.mutateBarcodeAggregateMetadata(context.Background(), page, targets, pageID, editorResourceID(id), index, fragment); err != nil || handled {
 			return err
@@ -862,10 +859,7 @@ func (e *Editor) appendBarcodeAggregateMetadataBatch(ctx context.Context, page i
 			}
 			objects[pageKey][objKey] = true
 		}
-		fragment, err := encodeRichTextEntryFragment(pageID, item.id, item.payload)
-		if err != nil {
-			return err
-		}
+		fragment := encodeRichTextEntryFragment(pageID, item.id, item.payload)
 		fragBuf.Write(fragment)
 	}
 	fragments := fragBuf.Bytes()

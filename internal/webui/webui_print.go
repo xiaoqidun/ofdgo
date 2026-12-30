@@ -39,17 +39,25 @@ type xlsxPrintOptions struct {
 
 // xlsxPagedPrintKey 标识未编辑整表模式XLSX回退分页打印缓存的配置指纹
 type xlsxPagedPrintKey struct {
-	sourceInput        *ofdgo.Input
-	fontGen            uint64
-	compatibility      ofdgo.CompatibilityOptions
-	compression        ofdgo.CompressionOptions
-	dpi                float64
-	backends           ofdgo.RenderBackends
-	renderAnnotations  bool
-	svgPathMerge       ofdgo.SVGPathMergeOptions
-	fontDirs           string
-	excelFitToWidth    int
-	excelAutoLandscape bool
+	sourceInput                 *ofdgo.Input
+	fontGen                     uint64
+	compatibility               ofdgo.CompatibilityOptions
+	compression                 ofdgo.CompressionOptions
+	dpi                         float64
+	backends                    ofdgo.RenderBackends
+	renderAnnotations           bool
+	svgPathMerge                ofdgo.SVGPathMergeOptions
+	fontDirs                    string
+	excelFitToWidth             int
+	excelAutoLandscape          bool
+	excelShowGridLinesSet       bool
+	excelShowGridLines          bool
+	excelEvaluateAutoFilter     bool
+	excelEvaluateFormulasOnOpen bool
+	sheetFilter                 []string
+	showCommentsSet             bool
+	showComments                bool
+	sourceFileName              string
 }
 
 // xlsxPagedPrintCache 并发安全缓存未编辑整表模式XLSX对应的分页打印阅读器与页面尺寸
@@ -167,7 +175,7 @@ func (o xlsxPrintOptions) applyToImport(base ofdgo.OOXImportOptions) ofdgo.OOXIm
 // 入参: other 待比较配置指纹
 // 返回: bool 是否一致
 func (k xlsxPagedPrintKey) equal(other xlsxPagedPrintKey) bool {
-	return k.sourceInput == other.sourceInput && k.fontGen == other.fontGen && k.compatibility == other.compatibility && k.compression == other.compression && k.dpi == other.dpi && sameRenderBackends(k.backends, other.backends) && k.renderAnnotations == other.renderAnnotations && k.svgPathMerge == other.svgPathMerge && k.fontDirs == other.fontDirs && k.excelFitToWidth == other.excelFitToWidth && k.excelAutoLandscape == other.excelAutoLandscape
+	return k.sourceInput == other.sourceInput && k.fontGen == other.fontGen && k.compatibility == other.compatibility && k.compression == other.compression && k.dpi == other.dpi && sameRenderBackends(k.backends, other.backends) && k.renderAnnotations == other.renderAnnotations && k.svgPathMerge == other.svgPathMerge && k.fontDirs == other.fontDirs && k.excelFitToWidth == other.excelFitToWidth && k.excelAutoLandscape == other.excelAutoLandscape && k.excelShowGridLinesSet == other.excelShowGridLinesSet && k.excelShowGridLines == other.excelShowGridLines && k.excelEvaluateAutoFilter == other.excelEvaluateAutoFilter && k.excelEvaluateFormulasOnOpen == other.excelEvaluateFormulasOnOpen && slices.Equal(k.sheetFilter, other.sheetFilter) && k.showCommentsSet == other.showCommentsSet && k.showComments == other.showComments && k.sourceFileName == other.sourceFileName
 }
 
 // reset 释放当前缓存的分页打印阅读器并允许后续再次打印时重建
@@ -278,17 +286,25 @@ func (e *businessEngine) xlsxPagedPrintKey(sourceInput *ofdgo.Input, fontDirsKey
 	sess := e.currentSession
 	source := sess.Renderer
 	return xlsxPagedPrintKey{
-		sourceInput:        sourceInput,
-		fontGen:            sess.fontGen,
-		compatibility:      source.Compatibility(),
-		compression:        source.Compression(),
-		dpi:                source.DPI(),
-		backends:           source.Backends(),
-		renderAnnotations:  source.RenderAnnotations(),
-		svgPathMerge:       source.SVGPathMerge(),
-		fontDirs:           fontDirsKey,
-		excelFitToWidth:    importOpts.ExcelFitToWidth,
-		excelAutoLandscape: importOpts.ExcelAutoLandscape,
+		sourceInput:                 sourceInput,
+		fontGen:                     sess.fontGen,
+		compatibility:               source.Compatibility(),
+		compression:                 source.Compression(),
+		dpi:                         source.DPI(),
+		backends:                    source.Backends(),
+		renderAnnotations:           source.RenderAnnotations(),
+		svgPathMerge:                source.SVGPathMerge(),
+		fontDirs:                    fontDirsKey,
+		excelFitToWidth:             importOpts.ExcelFitToWidth,
+		excelAutoLandscape:          importOpts.ExcelAutoLandscape,
+		excelShowGridLinesSet:       importOpts.ExcelShowGridLines != nil,
+		excelShowGridLines:          importOpts.ExcelShowGridLines != nil && *importOpts.ExcelShowGridLines,
+		excelEvaluateAutoFilter:     importOpts.ExcelEvaluateAutoFilter,
+		excelEvaluateFormulasOnOpen: importOpts.ExcelEvaluateFormulasOnOpen,
+		sheetFilter:                 slices.Clone(importOpts.SheetFilter),
+		showCommentsSet:             importOpts.ShowComments != nil,
+		showComments:                importOpts.ShowComments != nil && *importOpts.ShowComments,
+		sourceFileName:              strings.TrimSpace(importOpts.SourceFileName),
 	}
 }
 

@@ -67,6 +67,16 @@ const (
 	ooxMaxChartPairSteps      = 250000
 )
 
+// ooxMathAllowedFuncs 保存数学公式合法英文字母函数名只读查表
+var ooxMathAllowedFuncs = map[string]bool{
+	"sin": true, "cos": true, "tan": true, "cot": true, "sec": true, "csc": true,
+	"arcsin": true, "arccos": true, "arctan": true, "sinh": true, "cosh": true, "tanh": true,
+	"log": true, "ln": true, "exp": true, "lim": true, "max": true, "min": true,
+	"sup": true, "inf": true, "det": true, "gcd": true, "lcm": true, "mod": true,
+	"arg": true, "deg": true, "dim": true, "ker": true, "hom": true, "sqrt": true,
+	"dx": true, "dy": true, "dz": true, "dt": true,
+}
+
 // ooxPageKind 描述单页文档的结构角色以指导智能分页与分节策略
 type ooxPageKind uint8
 
@@ -629,74 +639,158 @@ func ooxApplySlideRunFonts(run *ooxgo.SlideRun, family, explicitAscii, explicitE
 	run.FontEastAsia = eaF
 }
 
+// ooxFindShadowTextDrops 按规范化文本分组与空间网格裁剪识别微偏移重叠的底层阴影复制文字索引
+// 入参: items 页面提取文本切片
+// 返回: []bool 各下标是否应剔除, int 剔除总数
+func ooxFindShadowTextDrops(items []ooxExtractedText) ([]bool, int) {
+	if len(items) < 2 {
+		return nil, 0
+	}
+	firstByTrim := make(map[string]int, len(items))
+	var dupGroups [][]int
+	for i := range items {
+		tr := strings.TrimSpace(items[i].text)
+		if tr == "" {
+			continue
+		}
+		if prev, ok := firstByTrim[tr]; !ok {
+			firstByTrim[tr] = i
+		} else if prev >= 0 {
+			gid := len(dupGroups)
+			dupGroups = append(dupGroups, []int{prev, i})
+			firstByTrim[tr] = -(gid + 1)
+		} else {
+			gid := -prev - 1
+			dupGroups[gid] = append(dupGroups[gid], i)
+		}
+	}
+	if len(dupGroups) == 0 {
+		return nil, 0
+	}
+	dropped := make([]bool, len(items))
+	dropCount := 0
+	const gridSize = 8.0
+	checkPair := func(idxA, idxB int, maxShift float64) bool {
+		a := items[idxA]
+		b := items[idxB]
+		if math.Abs(a.fontSize-b.fontSize) > max(a.fontSize*0.15, 1.2) || math.Abs(a.rotation-b.rotation) > 2.0 {
+			return false
+		}
+		dx := math.Abs(a.bounds.Min.X - b.bounds.Min.X)
+		dy := math.Abs(a.bounds.Min.Y - b.bounds.Min.Y)
+		if dx > maxShift || dy > maxShift {
+			return false
+		}
+		keepB := b.order > a.order
+		if b.order == a.order {
+			keepB = ooxColorLuminance(b.color) > ooxColorLuminance(a.color)
+		}
+		if keepB {
+			dropped[idxA] = true
+			dropCount++
+			return true
+		}
+		dropped[idxB] = true
+		dropCount++
+		return false
+	}
+	var cands []int
+	for _, grp := range dupGroups {
+		slices.SortFunc(grp, func(i, j int) int {
+			yi, yj := items[i].bounds.Min.Y, items[j].bounds.Min.Y
+			if yi != yj {
+				return cmp.Compare(yi, yj)
+			}
+			return cmp.Compare(items[i].bounds.Min.X, items[j].bounds.Min.X)
+		})
+		useGrid := false
+		if len(grp) > 64 {
+			winEnd := 0
+			for i := 0; i < len(grp); i++ {
+				yLim := items[grp[i]].bounds.Min.Y + gridSize
+				for winEnd < len(grp) && items[grp[winEnd]].bounds.Min.Y <= yLim {
+					winEnd++
+				}
+				if winEnd-i > 48 {
+					useGrid = true
+					break
+				}
+			}
+		}
+		if !useGrid {
+			for i := 0; i < len(grp); i++ {
+				idxA := grp[i]
+				if dropped[idxA] {
+					continue
+				}
+				a := items[idxA]
+				maxShift := max(3.5, min(a.fontSize*0.28, 8.0))
+				for j := i + 1; j < len(grp); j++ {
+					idxB := grp[j]
+					if items[idxB].bounds.Min.Y-a.bounds.Min.Y > maxShift {
+						break
+					}
+					if dropped[idxB] {
+						continue
+					}
+					if checkPair(idxA, idxB, maxShift) {
+						break
+					}
+				}
+			}
+			continue
+		}
+		type gridCell struct {
+			gx int
+			gy int
+		}
+		buckets := make(map[gridCell][]int, len(grp))
+		for pos, idx := range grp {
+			b := items[idx].bounds
+			cell := gridCell{gx: int(math.Floor(b.Min.X / gridSize)), gy: int(math.Floor(b.Min.Y / gridSize))}
+			buckets[cell] = append(buckets[cell], pos)
+		}
+		for pos, idxA := range grp {
+			if dropped[idxA] {
+				continue
+			}
+			a := items[idxA]
+			maxShift := max(3.5, min(a.fontSize*0.28, 8.0))
+			gx := int(math.Floor(a.bounds.Min.X / gridSize))
+			gy := int(math.Floor(a.bounds.Min.Y / gridSize))
+			cands = cands[:0]
+			for dyCell := 0; dyCell <= 1; dyCell++ {
+				for dxCell := -1; dxCell <= 1; dxCell++ {
+					list := buckets[gridCell{gx: gx + dxCell, gy: gy + dyCell}]
+					for _, cp := range list {
+						if cp > pos && !dropped[grp[cp]] {
+							cands = append(cands, cp)
+						}
+					}
+				}
+			}
+			if len(cands) > 1 {
+				slices.Sort(cands)
+			}
+			for _, cp := range cands {
+				idxB := grp[cp]
+				if dropped[idxB] {
+					continue
+				}
+				if checkPair(idxA, idxB, maxShift) {
+					break
+				}
+			}
+		}
+	}
+	return dropped, dropCount
+}
+
 // ooxDeduplicateShadowTexts 剔除微偏移重叠的底层阴影复制文字，防止双层阴影字交错拼成HHOOWW乱码
 // 入参: items 页面提取文本切片
 // 返回: []ooxExtractedText 去重后的文本切片
 func ooxDeduplicateShadowTexts(items []ooxExtractedText) []ooxExtractedText {
-	if len(items) < 2 {
-		return items
-	}
-	type indexedText struct {
-		idx  int
-		trim string
-		y    float64
-	}
-	entries := make([]indexedText, 0, len(items))
-	for i, it := range items {
-		tr := strings.TrimSpace(it.text)
-		if tr == "" {
-			continue
-		}
-		entries = append(entries, indexedText{idx: i, trim: tr, y: it.bounds.Min.Y})
-	}
-	slices.SortFunc(entries, func(a, b indexedText) int {
-		if a.y != b.y {
-			return cmp.Compare(a.y, b.y)
-		}
-		return cmp.Compare(items[a.idx].bounds.Min.X, items[b.idx].bounds.Min.X)
-	})
-	dropped := make([]bool, len(items))
-	dropCount := 0
-	for i := 0; i < len(entries); i++ {
-		idxA := entries[i].idx
-		if dropped[idxA] {
-			continue
-		}
-		a := items[idxA]
-		maxShift := max(3.5, min(a.fontSize*0.28, 8.0))
-		for j := i + 1; j < len(entries); j++ {
-			if entries[j].y-entries[i].y > maxShift {
-				break
-			}
-			idxB := entries[j].idx
-			if dropped[idxB] {
-				continue
-			}
-			if entries[i].trim != entries[j].trim {
-				continue
-			}
-			b := items[idxB]
-			if math.Abs(a.fontSize-b.fontSize) > max(a.fontSize*0.15, 1.2) || math.Abs(a.rotation-b.rotation) > 2.0 {
-				continue
-			}
-			dx := math.Abs(a.bounds.Min.X - b.bounds.Min.X)
-			dy := math.Abs(a.bounds.Min.Y - b.bounds.Min.Y)
-			if dx > maxShift || dy > maxShift {
-				continue
-			}
-			keepB := b.order > a.order
-			if b.order == a.order {
-				keepB = ooxColorLuminance(b.color) > ooxColorLuminance(a.color)
-			}
-			if keepB {
-				dropped[idxA] = true
-				dropCount++
-				break
-			}
-			dropped[idxB] = true
-			dropCount++
-		}
-	}
+	dropped, dropCount := ooxFindShadowTextDrops(items)
 	if dropCount == 0 {
 		return items
 	}
@@ -706,6 +800,24 @@ func ooxDeduplicateShadowTexts(items []ooxExtractedText) []ooxExtractedText {
 			out = append(out, it)
 		}
 	}
+	return out
+}
+
+// ooxDeduplicateShadowTextsInPlace 原地剔除微偏移重叠的底层阴影复制文字，零额外大结构体切片分配
+// 入参: items 调用方独占的页面提取文本切片
+// 返回: []ooxExtractedText 原地压缩后的文本切片
+func ooxDeduplicateShadowTextsInPlace(items []ooxExtractedText) []ooxExtractedText {
+	dropped, dropCount := ooxFindShadowTextDrops(items)
+	if dropCount == 0 {
+		return items
+	}
+	out := items[:0]
+	for i := range items {
+		if !dropped[i] {
+			out = append(out, items[i])
+		}
+	}
+	clear(items[len(out):])
 	return out
 }
 
@@ -2670,29 +2782,34 @@ func ooxIsMathWordValid(s string) bool {
 	if tr == "" {
 		return false
 	}
-	allowedFuncs := map[string]bool{
-		"sin": true, "cos": true, "tan": true, "cot": true, "sec": true, "csc": true,
-		"arcsin": true, "arccos": true, "arctan": true, "sinh": true, "cosh": true, "tanh": true,
-		"log": true, "ln": true, "exp": true, "lim": true, "max": true, "min": true,
-		"sup": true, "inf": true, "det": true, "gcd": true, "lcm": true, "mod": true,
-		"arg": true, "deg": true, "dim": true, "ker": true, "hom": true, "sqrt": true,
-		"dx": true, "dy": true, "dz": true, "dt": true,
-	}
-	var word strings.Builder
+	var wordBuf [8]byte
+	wordLen := 0
 	flushWord := func() bool {
-		if word.Len() == 0 {
+		if wordLen == 0 {
 			return true
 		}
-		w := word.String()
-		word.Reset()
-		if len(w) <= 2 {
+		n := wordLen
+		wordLen = 0
+		if n <= 2 {
 			return true
 		}
-		return allowedFuncs[strings.ToLower(w)]
+		if n > 6 {
+			return false
+		}
+		return ooxMathAllowedFuncs[string(wordBuf[:n])]
 	}
-	for _, r := range tr {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
-			word.WriteRune(r)
+	for i := 0; i < len(tr); i++ {
+		c := tr[i]
+		if c >= 'a' && c <= 'z' {
+			if wordLen < len(wordBuf) {
+				wordBuf[wordLen] = c
+			}
+			wordLen++
+		} else if c >= 'A' && c <= 'Z' {
+			if wordLen < len(wordBuf) {
+				wordBuf[wordLen] = c + ('a' - 'A')
+			}
+			wordLen++
 		} else if !flushWord() {
 			return false
 		}
@@ -3745,13 +3862,13 @@ func ooxDetectMathFormulasWithValidator(bodyTexts []ooxExtractedText, shapes []o
 			}
 		}
 	}
-	remTexts := make([]ooxExtractedText, 0, len(bodyTexts))
+	remIdxs := make([]int, 0, len(bodyTexts))
 	hasLinearMathHint := false
 	var nonCJKIdxs []int
-	for _, tx := range bodyTexts {
+	for bi := range bodyTexts {
+		tx := &bodyTexts[bi]
 		if !usedText[tx.order] && math.Abs(tx.rotation) <= 2.0 && !textInsideBox(tx.bounds) {
-			idx := len(remTexts)
-			remTexts = append(remTexts, tx)
+			remIdxs = append(remIdxs, bi)
 			hasCJK := false
 			for _, r := range tx.text {
 				if ooxIsCJKRune(r) {
@@ -3764,7 +3881,7 @@ func ooxDetectMathFormulasWithValidator(bodyTexts []ooxExtractedText, shapes []o
 					hasLinearMathHint = true
 				}
 				if len(tx.text) <= 48 && ooxIsMathTokenText(tx.text) {
-					nonCJKIdxs = append(nonCJKIdxs, idx)
+					nonCJKIdxs = append(nonCJKIdxs, bi)
 				}
 			} else if !hasLinearMathHint && (tx.isMathFont || ooxContainsMathSignal(tx.text)) {
 				hasLinearMathHint = true
@@ -3773,16 +3890,16 @@ func ooxDetectMathFormulasWithValidator(bodyTexts []ooxExtractedText, shapes []o
 	}
 	if !hasLinearMathHint && len(nonCJKIdxs) >= 2 {
 		slices.SortFunc(nonCJKIdxs, func(i, j int) int {
-			a, b := remTexts[i].bounds, remTexts[j].bounds
+			a, b := bodyTexts[i].bounds, bodyTexts[j].bounds
 			if a.Min.Y != b.Min.Y {
 				return cmp.Compare(a.Min.Y, b.Min.Y)
 			}
 			return cmp.Compare(a.Min.X, b.Min.X)
 		})
 		for i := 0; i < len(nonCJKIdxs) && !hasLinearMathHint; i++ {
-			a := remTexts[nonCJKIdxs[i]]
+			a := &bodyTexts[nonCJKIdxs[i]]
 			for j := i + 1; j < len(nonCJKIdxs); j++ {
-				b := remTexts[nonCJKIdxs[j]]
+				b := &bodyTexts[nonCJKIdxs[j]]
 				if b.bounds.Min.Y-a.bounds.Max.Y > 14.0 {
 					break
 				}
@@ -3799,6 +3916,10 @@ func ooxDetectMathFormulasWithValidator(bodyTexts []ooxExtractedText, shapes []o
 	}
 	if !hasLinearMathHint {
 		return formulas, usedText, usedShape
+	}
+	remTexts := make([]ooxExtractedText, len(remIdxs))
+	for i, bi := range remIdxs {
+		remTexts[i] = bodyTexts[bi]
 	}
 	remLines := ooxClusterTextLinesSorted(remTexts)
 	var subCandIdxs []int

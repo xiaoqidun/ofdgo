@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"image"
 	"math"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -45,10 +47,14 @@ const glyphOutlineShardCount = 64
 // svgCompactGlyphShardCount 定义紧凑SVG字形缓存的分片数量
 const svgCompactGlyphShardCount = 64
 
-// defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用默认系统字体扫描结果
+// ooxFontDigestCacheLimit 定义跨文档OOX字体字节摘要缓存的最大条目数
+const ooxFontDigestCacheLimit = 64
+
+// defaultOOXFontOnce、defaultOOXFontCache与defaultOOXFontDigests为无显式Runtime时跨文档复用的默认系统字体缓存与字体摘要缓存
 var (
-	defaultOOXFontOnce  sync.Once
-	defaultOOXFontCache *ooxgo.FontCache
+	defaultOOXFontOnce    sync.Once
+	defaultOOXFontCache   *ooxgo.FontCache
+	defaultOOXFontDigests = newOOXFontDigestCache()
 )
 
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
@@ -82,6 +88,8 @@ type Runtime struct {
 	sharded          []shardedCacheHook
 	ooxFontOnce      sync.Once
 	ooxFontCache     atomic.Pointer[ooxgo.FontCache]
+	ooxDigestOnce    sync.Once
+	ooxFontDigests   atomic.Pointer[ooxFontDigestCache]
 }
 
 // shardedCacheHook 保存分片缓存的弱存活检查、单步淘汰与全量清理回调
@@ -253,6 +261,41 @@ type gfxSurfaceCache struct {
 	seenSVG  map[svgImageResourceKey]struct{}
 	byPath   map[string]weak.Pointer[gfxgo.Surface]
 	inflight map[string]*gfxSurfaceCall
+}
+
+// ooxFontDigestKey 按不可变字体切片首地址与字节长度标识单飞摘要缓存键
+type ooxFontDigestKey struct {
+	ptr  *byte
+	size int
+}
+
+// ooxFontDigestEntry 保存字体摘要并持有只读切片头引用以防止底层数组被回收复用
+type ooxFontDigestEntry struct {
+	raw []byte
+	sum [32]byte
+}
+
+// ooxFontDigestCall 表示同一不可变字体切片并发计算SHA-256的单飞状态
+type ooxFontDigestCall struct {
+	done chan struct{}
+	sum  [32]byte
+}
+
+// ooxFontDigestCache 提供并发安全且有界的不可变OOX字体SHA-256单飞缓存，消除重复哈希开销
+type ooxFontDigestCache struct {
+	mu       sync.RWMutex
+	entries  map[ooxFontDigestKey]ooxFontDigestEntry
+	order    []ooxFontDigestKey
+	inflight map[ooxFontDigestKey]*ooxFontDigestCall
+}
+
+// newOOXFontDigestCache 创建独立的有界OOX字体SHA-256单飞缓存
+// 返回: *ooxFontDigestCache 字体摘要缓存实例
+func newOOXFontDigestCache() *ooxFontDigestCache {
+	return &ooxFontDigestCache{
+		entries:  make(map[ooxFontDigestKey]ooxFontDigestEntry, 16),
+		inflight: make(map[ooxFontDigestKey]*ooxFontDigestCall),
+	}
 }
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
@@ -570,6 +613,9 @@ func (r *Runtime) Clear() {
 	if fc := r.ooxFontCache.Load(); fc != nil {
 		fc.Clear()
 	}
+	if dc := r.ooxFontDigests.Load(); dc != nil {
+		dc.clear()
+	}
 }
 
 // registerShardedCache 向Runtime登记弱引用分片缓存回调以参与全局预算回收与Clear清理
@@ -646,6 +692,21 @@ func (r *Runtime) ooxDefaultFontCache() *ooxgo.FontCache {
 		r.ooxFontCache.Store(ooxgo.NewFontCache(ooxgo.FontOptions{}))
 	})
 	return r.ooxFontCache.Load()
+}
+
+// ooxFontDigestCache 返回与默认ooxgo系统字体缓存同生命周期的并发安全字体摘要缓存
+// 返回: *ooxFontDigestCache 共享字体摘要缓存
+func (r *Runtime) ooxFontDigestCache() *ooxFontDigestCache {
+	if r == nil {
+		return defaultOOXFontDigests
+	}
+	if dc := r.ooxFontDigests.Load(); dc != nil {
+		return dc
+	}
+	r.ooxDigestOnce.Do(func() {
+		r.ooxFontDigests.Store(newOOXFontDigestCache())
+	})
+	return r.ooxFontDigests.Load()
 }
 
 // parallelism 返回运行时允许的最大并发计算核数
@@ -2190,4 +2251,63 @@ func (r *Runtime) applyXPSLimits(limits *xpsgo.Limits) {
 			limits.MaxMetadataBytes = limit
 		}
 	}
+}
+
+// sum 单飞计算并缓存不可变字体字节切片的SHA-256摘要
+// 入参: data 只读不可变字体字节切片
+// 返回: [32]byte SHA-256摘要
+func (c *ooxFontDigestCache) sum(data []byte) [32]byte {
+	if len(data) == 0 {
+		return [32]byte{}
+	}
+	if c == nil {
+		return sha256.Sum256(data)
+	}
+	key := ooxFontDigestKey{ptr: unsafe.SliceData(data), size: len(data)}
+	c.mu.RLock()
+	if entry, ok := c.entries[key]; ok {
+		c.mu.RUnlock()
+		return entry.sum
+	}
+	c.mu.RUnlock()
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return entry.sum
+	}
+	if call, ok := c.inflight[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.sum
+	}
+	call := &ooxFontDigestCall{done: make(chan struct{})}
+	c.inflight[key] = call
+	c.mu.Unlock()
+	sum := sha256.Sum256(data)
+	call.sum = sum
+	c.mu.Lock()
+	delete(c.inflight, key)
+	if _, exists := c.entries[key]; !exists {
+		if len(c.order) >= ooxFontDigestCacheLimit {
+			oldest := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, oldest)
+		}
+		c.entries[key] = ooxFontDigestEntry{raw: data, sum: sum}
+		c.order = append(c.order, key)
+	}
+	c.mu.Unlock()
+	close(call.done)
+	return sum
+}
+
+// clear 清空已缓存的字体摘要与底层字节引用
+func (c *ooxFontDigestCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.entries)
+	c.order = nil
+	c.mu.Unlock()
 }

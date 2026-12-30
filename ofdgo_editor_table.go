@@ -1868,10 +1868,7 @@ func (e *Editor) putTableMetadataScope(page int, templateID, oldID, newID string
 	}
 	writeScopeID, isTemplate := e.tableWriteScopeID(page, templateID)
 	if entry.index >= 0 && e.source != nil {
-		fragment, err := encodeRichTextEntryFragment(writeScopeID, newID, data)
-		if err != nil {
-			return err
-		}
+		fragment := encodeRichTextEntryFragment(writeScopeID, newID, data)
 		matchPages := map[string]bool{editorResourceID(writeScopeID): true}
 		if key := editorResourceID(entry.scopeID); key != "" {
 			matchPages[key] = true
@@ -2072,8 +2069,26 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 			return err
 		}
 	}
+	tagPath, tagIndex, found, err := e.findTableAggregateTag(ctx, base)
+	if err != nil {
+		return err
+	}
 	objects := make(map[string]map[string]bool)
-	var fragBuf bytes.Buffer
+	estBytes := 0
+	if !found {
+		estBytes = len(xml.Header) + len(tableNamespace) + 48
+	}
+	for _, item := range items {
+		estBytes += len(item.payload)*2 + len(item.id) + 64
+	}
+	var outBuf bytes.Buffer
+	outBuf.Grow(estBytes)
+	if !found {
+		outBuf.WriteString(xml.Header)
+		outBuf.WriteString(`<Table xmlns="`)
+		outBuf.WriteString(tableNamespace)
+		outBuf.WriteString(`">`)
+	}
 	scopePage := page
 	multiPage := false
 	for _, item := range items {
@@ -2109,18 +2124,10 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 			}
 			objects[pageKey][objKey] = true
 		}
-		fragment, err := encodeRichTextEntryFragment(pageID, item.id, item.payload)
-		if err != nil {
-			return err
-		}
-		fragBuf.Write(fragment)
-	}
-	fragments := fragBuf.Bytes()
-	tagPath, tagIndex, found, err := e.findTableAggregateTag(ctx, base)
-	if err != nil {
-		return err
+		appendRichTextEntryFragment(&outBuf, pageID, item.id, item.payload)
 	}
 	if found {
+		fragments := outBuf.Bytes()
 		existing, err := e.readStructureTagMaterialized(ctx, base, tagIndex, tagPath)
 		if err != nil {
 			return err
@@ -2143,15 +2150,8 @@ func (e *Editor) appendTableAggregateMetadataBatch(ctx context.Context, page int
 		e.updateTableTagCache(ctx, tagPath, tagIndex)
 		return nil
 	}
-	var docBuf bytes.Buffer
-	docBuf.Grow(len(xml.Header) + len(tableNamespace) + len(fragments) + 48)
-	docBuf.WriteString(xml.Header)
-	docBuf.WriteString(`<Table xmlns="`)
-	docBuf.WriteString(tableNamespace)
-	docBuf.WriteString(`">`)
-	docBuf.Write(fragments)
-	docBuf.WriteString("</Table>")
-	tagData := docBuf.Bytes()
+	outBuf.WriteString("</Table>")
+	tagData := outBuf.Bytes()
 	filePath := packageAvailableName(base.reader, nil, e.packageName("Tags/Table.xml"))
 	tag := CustomTag{TypeID: tableTagType, NameSpace: tableNamespace, FileLoc: "/" + filePath}
 	if base.document.CustomTags.Path != "" && base.customTagCountReady {
