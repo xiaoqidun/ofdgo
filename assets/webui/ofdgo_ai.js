@@ -5939,13 +5939,7 @@ const AI_TOOLS = [
 			const effectiveKeepPassword = !hasOutputPassword && options.keepPassword === true && canKeepEncryption;
 			const preservedOFDEncryption = format === "ofd" && args.keepPassword !== false && Boolean(docEnc?.encrypted && !docEnc?.sourceCertOnly && !docEnc?.policyRequired) && !hasOutputPassword;
 			const encryptedOutput = typeof exported.encrypted === "boolean" ? exported.encrypted : (hasOutputPassword || effectiveKeepPassword || preservedOFDEncryption);
-			const layoutLabels = { auto: "自动", flow: "流式", exact: "保真" };
-			const htmlModeLabels = { auto: "自动", fixed: "保真", flow: "流式", slides: "演示" };
-			const compLabels = { unchanged: "原始", lossless: "无损", light: "轻压", medium: "均衡", strong: "强压" };
 			const parts = [format.toUpperCase()];
-			if (compressionPreset !== "unchanged") parts.push(compLabels[compressionPreset]);
-			if (isOOX && ooxLayout !== "auto") parts.push(layoutLabels[ooxLayout]);
-			if (isHTML && htmlMode !== "auto") parts.push(htmlModeLabels[htmlMode]);
 			if (encryptedOutput) parts.push("加密");
 			if (indices) parts.push(indices.length === 1 ? `第${indices[0] + 1}页` : `共${indices.length}页`);
 			return {
@@ -6039,8 +6033,14 @@ const AI_TOOLS = [
 			}
 			let detail = String(res?.variant || res?.format || fmt).toUpperCase();
 			if (res?.format === "xlsx") detail = `共${res.sheetCount || 0}表`;
-			else if (res?.format === "docx") detail = `修订${res.revisionCount || 0}处、批注${res.commentCount || 0}条`;
-			else if (res?.format === "pptx") detail = `共${res.slideCount || 0}页`;
+			else if (res?.format === "docx") {
+				const rev = res.revisionCount || 0;
+				const cmt = res.commentCount || 0;
+				if (rev && cmt) detail = `修订${rev}、批注${cmt}`;
+				else if (rev) detail = `共${rev}处修订`;
+				else if (cmt) detail = `共${cmt}条批注`;
+				else detail = "无修订批注";
+			} else if (res?.format === "pptx") detail = `共${res.slideCount || 0}页`;
 			return { detail, result: res };
 		},
 	},
@@ -6058,6 +6058,42 @@ function getActiveToolSchemas(visionEnabled) {
 function formatToolLabel(name, args) {
 	const tool = TOOL_MAP.get(name);
 	return tool ? tool.label(args) : "调用工具";
+}
+
+function formatToolErrorLabel(err) {
+	const msg = String(err?.message || err || "").trim();
+	if (!msg) return "执行失败";
+	if (/超时|繁忙/.test(msg)) return "操作超时";
+	if (/未打开文档|文档无页面|未打开/.test(msg)) return "文档未开";
+	if (/进入编辑|处于编辑状态/.test(msg)) return "编辑受限";
+	if (/证书加密|加密方式|RSA证书/.test(msg)) return "加密受限";
+	if (/跨容器混选|多容器混选/.test(msg)) return "混选受限";
+	if (/页码超出|页码范围/.test(msg)) return "页码越界";
+	if (/未找到指定段落/.test(msg)) return "段落缺失";
+	if (/未找到指定对象/.test(msg)) return "对象缺失";
+	if (/未找到贴图/.test(msg)) return "贴图缺失";
+	if (/未找到指定表格|没有可编辑表格/.test(msg)) return "表格缺失";
+	if (/未找到缓存/.test(msg)) return "缓存过期";
+	if (/不是外部Office文档|不包含结构化电子发票|无法定位电子发票/.test(msg)) return "格式不符";
+	if (/不支持|未知工具/.test(msg)) return "不支持项";
+	if (/缺少|不能为空|请提供|请至少填写|未提供/.test(msg)) return "参数缺失";
+	if (/无效|必须为|须为|至少需要|仅支持单个/.test(msg)) return "参数无效";
+	return "执行失败";
+}
+
+function formatRequestErrorLabel(err) {
+	if (isContextOverflowError(err)) return "上下文超限";
+	if (isPayloadTooLargeError(err)) return "载荷过大";
+	const status = Number(err?.status) || 0;
+	const msg = String(err?.message || err || "");
+	if (status === 401 || /unauthorized|invalid.*api.?key|authentication/i.test(msg)) return "鉴权失败";
+	if (status === 403 || /forbidden|permission denied/i.test(msg)) return "权限不足";
+	if (status === 404 || /model.*not.*(found|exist)|not found/i.test(msg)) return "模型不可用";
+	if (status === 429 || /rate limit|too many requests|quota/i.test(msg)) return "频率受限";
+	if (status >= 500 || /overloaded|unavailable|bad gateway|internal server/i.test(msg)) return "服务异常";
+	if (/timeout|timed out|deadline/i.test(msg)) return "响应超时";
+	if (/network|fetch failed|failed to fetch|econn|broken pipe|eof/i.test(msg)) return "网络异常";
+	return "接口异常";
 }
 
 function cleanEndpoint(endpoint) {
@@ -9468,7 +9504,7 @@ class AssistantController {
 												outputObj = { error: "用户已中止" };
 											} else {
 												chip.className = "ai-step failed";
-												chip.textContent = `${label} · ${err.message || err}`;
+												chip.textContent = `${label} · ${formatToolErrorLabel(err)}`;
 												outputObj = { error: String(err.message || err) };
 											}
 											runResults[i] = { tc, outputObj, imageBase64: "", imageMime: "image/png", isError: true, passthrough: false, textLabel: "" };
@@ -9547,7 +9583,7 @@ class AssistantController {
 								outputObj = { error: "用户已中止" };
 							} else {
 								chip.className = "ai-step failed";
-								chip.textContent = `${label} · ${err.message || err}`;
+								chip.textContent = `${label} · ${formatToolErrorLabel(err)}`;
 								outputObj = { error: String(err.message || err) };
 							}
 						}
@@ -9612,10 +9648,8 @@ class AssistantController {
 			}
 			if (err?.name === "AbortError") {
 				this.appendStepNote(stepsWrap, "skipped", "任务中止 · 已停止", ts);
-			} else if (isContextOverflowError(err)) {
-				this.appendStepNote(stepsWrap, "failed", "请求失败 · 上下文超限", ts);
 			} else {
-				this.appendStepNote(stepsWrap, "failed", `请求失败 · ${parseAPIError(err?.message || err, err?.status)}`, ts);
+				this.appendStepNote(stepsWrap, "failed", `请求失败 · ${formatRequestErrorLabel(err)}`, ts);
 			}
 		} finally {
 			flushRender();

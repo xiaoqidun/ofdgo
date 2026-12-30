@@ -4392,7 +4392,7 @@ async function closeWorkspace() {
 			}
 		}
 		if (dirty && (workspace.switching || workspace.tabs.some(tab => tab.closing))) {
-			setStatus("操作正在进行，请完成或取消后关闭");
+			setStatus("操作进行中，请先完成或取消");
 			return;
 		}
 		if (!dirty) {
@@ -7455,7 +7455,7 @@ async function editCanvasObject(item, point = null, singleObject = false) {
 									capabilities: { ...item.capabilities, textContent: true, reflow: true, layoutKnown: true, replaceFont: true, paint: true },
 								};
 								canvasEditor.editText(paragraphItem, firstFace, null, { model: detected.model, faces, resources, frame: detected.frame, reflow: true });
-								setStatus(`已智能聚合${detected.lineCount}行段落，支持自动换行重排（按住Ctrl双击可单行编辑）`);
+								setStatus(`已聚合${detected.lineCount}行段落，Ctrl双击单行编辑`);
 								return;
 							}
 						}
@@ -9562,7 +9562,7 @@ async function runChangeDocument(tab, state, callWASM, name, item, args, ai = fa
 				renderDocumentFonts();
 				updatePendingChanges();
 				loadDocumentDetails(openSeq);
-				if (name === "ofdgoStyleTextFonts") setStatus("已补全内嵌字体，保存时将重新裁剪");
+				if (name === "ofdgoStyleTextFonts") setStatus("已补全字体，保存时自动裁剪");
 			}
 			return true;
 		}
@@ -12377,7 +12377,7 @@ async function runPendingAutoFonts(tab = documentTab()) {
 	if (canUserMatch || (canLocal && (nativeHost || fontManager.permission === "granted" || fontManager.catalogLoaded || fontManager.catalogPromise))) {
 		await runDocumentAutoLocalFonts(openSeq, tab);
 	} else if (canLocal && fontManager.permission === "prompt" && !tab.error && !state.doc.detailsError) {
-		setStatus("文档含未内嵌字体，可点击系统字体自动匹配");
+		setStatus("含未内嵌字体，可用系统字体匹配");
 	}
 }
 
@@ -13851,7 +13851,7 @@ async function triggerDocumentFontScan(openSeq, tab = documentTab()) {
 								tab.pendingAutoFonts = true;
 							}
 						} else if (canLocal && fontManager.permission === "prompt" && !fontManager.catalogLoaded && !tab.error && !doc.detailsError && isForegroundDocument(tab) && openSeq === state.openSeq) {
-							setStatus("文档含未内嵌字体，可点击系统字体自动匹配");
+							setStatus("含未内嵌字体，可用系统字体匹配");
 						}
 					}
 					return;
@@ -16975,7 +16975,7 @@ async function openSealPosition() {
 		el.viewerPanel.classList.add("seal-picking");
 		el.signPanel.close();
 		el.signStatus.textContent = "";
-		setStatus("拖动选取签章区域，Esc 取消");
+		setStatus("拖动选区，按Esc取消");
 		el.viewerPanel.focus({preventScroll:true});
 	} catch (error) {
 		if (preview && sealPreview === preview) finishSealPosition(active() && sequence === state.openSeq);
@@ -19303,7 +19303,7 @@ async function pasteEditorContent(event) {
 			return;
 		}
 		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jp2|jxr|jxl|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|jp2|j2k|wdp|hdp|jxr|jxl|jb2|jbig2)$/i.test(files[0].name || "")) {
-			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG 2000、JPEG XR、JPEG XL、WebP、GIF图片");
+			setStatus("暂不支持该图片格式");
 			return;
 		}
 		const step = state.imagePastePage === page.id ? state.imagePasteStep || 0 : 0;
@@ -19636,7 +19636,7 @@ function copySelection(event) {
 			const current = state.documentSelection;
 			const directWrite = current.ready ? writeClipboardPromise(current.ready) : null;
 			if (directWrite) {
-				setStatus("正在提取文字，完成后自动复制");
+				setStatus("正在提取并复制文字");
 				directWrite.then(ok => {
 					if (state.documentSelection === current && current.text) {
 						setStatus(ok ? "已复制全部文字" : "文字已全选，请再按复制");
@@ -19644,7 +19644,7 @@ function copySelection(event) {
 				});
 			} else {
 				current.copyPending = true;
-				setStatus("正在提取文字，完成后自动复制");
+				setStatus("正在提取并复制文字");
 			}
 		} else {
 			event.clipboardData.setData("text/plain", state.documentSelection.text);
