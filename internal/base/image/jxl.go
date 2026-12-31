@@ -277,10 +277,3 @@ func jxlLimits(ctx context.Context) jxlgo.Limits {
 func jxlDecodeOptionsContext(ctx context.Context, workers int, warning func(jxlgo.Diagnostic)) *jxlgo.DecodeOptions {
 	return &jxlgo.DecodeOptions{Workers: max(0, workers), Limits: jxlLimits(ctx), Warning: warning}
 }
-
-// jxlDecodeOptions 构造带并发上限与无硬截断策略的JPEG XL解码配置
-// 入参: workers 最大并发协程数，0表示自动, warning 诊断警告回调
-// 返回: *jxlgo.DecodeOptions 解码配置
-func jxlDecodeOptions(workers int, warning func(jxlgo.Diagnostic)) *jxlgo.DecodeOptions {
-	return jxlDecodeOptionsContext(context.Background(), workers, warning)
-}

@@ -1,7 +1,7 @@
 import { nativeHost, createEngineWorker, directoryPicker } from "./ofdgo_host.js";
 
 const SPLICE_DOC_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx";
-const SPLICE_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx,.png,.jpg,.bmp,.tif,.tiff,.webp";
+const SPLICE_ACCEPT = ".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff,.webp,.jxl,.jxr,.wdp,.hdp,.jp2,.j2k,.jb2,.svg";
 const SPLICE_DOC_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|xlsx|pptx|docm|dotx|dotm|xlsm|xltx|xltm|pptm|potx|potm|ppsx|ppsm)$/i;
 const SPLICE_IMG_EXT_RE = /\.(png|jpe?g|bmp|gif|webp|tiff?|jxl|jxr|wdp|hdp|jp2|j2k|jpx|j2c|jb2|jbig2|gbig2|svg)$/i;
 const SPLICE_DOC_FORMATS = new Set(["ofd", "pdf", "xps", "oxps"]);
@@ -25,10 +25,16 @@ const SPLICE_MIXED_TYPES = [{
 	accept: {
 		...SPLICE_DOC_TYPES[0].accept,
 		"image/png": [".png"],
-		"image/jpeg": [".jpg"],
+		"image/jpeg": [".jpg", ".jpeg"],
 		"image/bmp": [".bmp"],
+		"image/gif": [".gif"],
 		"image/tiff": [".tif", ".tiff"],
 		"image/webp": [".webp"],
+		"image/jxl": [".jxl"],
+		"image/vnd.ms-photo": [".jxr", ".wdp", ".hdp"],
+		"image/jp2": [".jp2", ".j2k"],
+		"image/jbig2": [".jb2"],
+		"image/svg+xml": [".svg"],
 	},
 }];
 const SOURCE_COLORS = ["#0b7c6b", "#2d6cb4", "#b8741e", "#7a4fa3", "#b84b62"];
@@ -166,16 +172,17 @@ export function mountSpliceFeature(deps) {
 		extractPageOutput: nativeHost || window.showDirectoryPicker ? "directory" : "archive",
 		running: false,
 		canceled: false,
-		status: "",
 	};
 
 	const thumbCache = new Map();
 	const thumbPending = new Set();
+	let thumbObserver = null;
 	let workerSlot = null;
 	let workerPromise = null;
 	let workerSeq = 0;
 	const activeRequests = new Map();
 	let activePickTarget = "merge";
+	let loadingFiles = false;
 	let splitPlanSeq = 0;
 	let extractScanSeq = 0;
 	let assetObjectURLs = [];
@@ -324,8 +331,7 @@ export function mountSpliceFeature(deps) {
 	}
 
 	function setStatus(text) {
-		state.status = String(text || "");
-		if (statusEl) statusEl.textContent = state.status;
+		if (statusEl) statusEl.textContent = String(text || "");
 	}
 
 	function syncRunningUI() {
@@ -424,6 +430,10 @@ export function mountSpliceFeature(deps) {
 		};
 	}
 
+	function isThumbSourceAlive(sourceId) {
+		return state.mergeFiles.some(f => f.id === sourceId) || state.splitSources.some(f => f.id === sourceId);
+	}
+
 	async function requestThumbURL(source, pageIndex) {
 		if (!source || pageIndex < 0) return "";
 		const key = `${source.id}:${pageIndex}`;
@@ -432,6 +442,7 @@ export function mountSpliceFeature(deps) {
 		thumbPending.add(key);
 		try {
 			const res = await callTool("ofdgoToolThumb", [source.file, pageIndex, { maxSide: 160 }]);
+			if (!isThumbSourceAlive(source.id)) return "";
 			if (res?.bytes?.byteLength) {
 				const url = URL.createObjectURL(new Blob([res.bytes], { type: res.mime || "image/png" }));
 				thumbCache.set(key, url);
@@ -450,28 +461,55 @@ export function mountSpliceFeature(deps) {
 	}
 
 	function scheduleVisibleThumbs() {
+		if (thumbObserver) {
+			thumbObserver.disconnect();
+			thumbObserver = null;
+		}
 		const imgs = panelBody?.querySelectorAll("img[data-thumb-key]");
 		if (!imgs?.length) return;
 		const sourceById = new Map();
 		for (const f of state.mergeFiles) sourceById.set(f.id, f);
 		for (const f of state.splitSources) sourceById.set(f.id, f);
-		let budget = 24;
-		for (const img of imgs) {
-			if (budget <= 0) break;
+		const loadImg = img => {
 			const key = img.dataset.thumbKey;
-			if (!key) continue;
+			if (!key) return;
 			if (thumbCache.has(key)) {
 				img.src = thumbCache.get(key);
 				img.hidden = false;
-				continue;
+				return;
 			}
 			const cut = key.lastIndexOf(":");
 			const src = sourceById.get(key.slice(0, cut));
 			const pageIndex = Number(key.slice(cut + 1));
-			if (src && Number.isInteger(pageIndex) && pageIndex >= 0) {
-				budget--;
-				void requestThumbURL(src, pageIndex);
+			if (src && Number.isInteger(pageIndex) && pageIndex >= 0) void requestThumbURL(src, pageIndex);
+		};
+		const scrollRoot = panelBody?.querySelector(".splice-grid-scroll") || null;
+		if (typeof IntersectionObserver === "function" && scrollRoot) {
+			thumbObserver = new IntersectionObserver(entries => {
+				for (const entry of entries) {
+					if (!entry.isIntersecting) continue;
+					thumbObserver?.unobserve(entry.target);
+					loadImg(entry.target);
+				}
+			}, { root: scrollRoot, rootMargin: "240px 0px" });
+			for (const img of imgs) {
+				const key = img.dataset.thumbKey;
+				if (key && thumbCache.has(key)) loadImg(img);
+				else thumbObserver.observe(img);
 			}
+			return;
+		}
+		let budget = 24;
+		for (const img of imgs) {
+			const key = img.dataset.thumbKey;
+			if (!key) continue;
+			if (thumbCache.has(key)) {
+				loadImg(img);
+				continue;
+			}
+			if (budget <= 0) break;
+			budget--;
+			loadImg(img);
 		}
 	}
 
@@ -488,31 +526,36 @@ export function mountSpliceFeature(deps) {
 	}
 
 	async function addFilesForMode(files, targetMode = state.mode) {
-		if (state.running) return;
 		const list = Array.from(files || []).filter(Boolean);
 		if (!list.length) return;
+		if (state.running || loadingFiles) {
+			releaseFiles(list);
+			return;
+		}
+		const targetSubMode = state.extractSubMode;
+		loadingFiles = true;
 		deps.ensureFonts?.();
 		setStatus("正在读取");
 		const probed = [];
-		const rejected = [];
+		const consumed = new Set();
 		try {
 			for (const file of list) {
-				try {
-					probed.push(await probeSourceFile(file));
-				} catch (err) {
-					rejected.push(file);
-					throw err;
-				}
+				probed.push(await probeSourceFile(file));
 			}
+			if (state.running) throw new Error("任务运行中");
 			if (targetMode === "merge") {
 				for (const item of probed) {
 					item.color = SOURCE_COLORS[state.mergeFiles.length % SOURCE_COLORS.length];
 					state.mergeFiles.push(item);
+					consumed.add(item.file);
 				}
 				rebuildMergePagesFromFiles();
 			} else if (targetMode === "split") {
 				const startIdx = state.splitSources.length;
-				for (const item of probed) state.splitSources.push(item);
+				for (const item of probed) {
+					state.splitSources.push(item);
+					consumed.add(item.file);
+				}
 				state.splitActiveIndex = startIdx;
 				state.splitCuts = new Set();
 				state.splitRangeText = "";
@@ -527,23 +570,30 @@ export function mountSpliceFeature(deps) {
 						pages: item.pages,
 						rotate: 0,
 					});
+					consumed.add(item.file);
 				}
 			} else {
-				if (state.extractSubMode === "embedded") {
+				if (targetSubMode === "embedded") {
 					const oldFile = state.extractSource?.file;
-					const extra = probed.slice(1).map(p => p.file);
 					state.extractSource = probed[0];
+					consumed.add(probed[0].file);
+					const extra = list.filter(f => !consumed.has(f));
 					releaseFiles([oldFile, ...extra]);
 					await refreshExtractAssets();
 				} else {
-					for (const item of probed) state.extractPageFiles.push(item);
+					for (const item of probed) {
+						state.extractPageFiles.push(item);
+						consumed.add(item.file);
+					}
 				}
 			}
-			setStatus("");
+			if (!state.running && state.mode === targetMode) setStatus("");
 			render();
 		} catch (err) {
-			releaseFiles([...probed.map(p => p.file), ...rejected]);
-			setStatus(err?.message || "读取失败");
+			releaseFiles(list.filter(f => !consumed.has(f)));
+			if (!state.running) setStatus(err?.message || "读取失败");
+		} finally {
+			loadingFiles = false;
 		}
 	}
 
@@ -616,33 +666,33 @@ export function mountSpliceFeature(deps) {
 	}
 
 	async function refreshSplitPlans() {
+		const seq = ++splitPlanSeq;
 		const src = activeSplitSource();
 		if (!src) {
 			state.splitPlans = [];
-			render();
+			if (state.mode === "split") render();
 			return;
 		}
-		const seq = ++splitPlanSeq;
 		try {
 			const res = await callTool("ofdgoToolSplit", [src.file, buildSplitPayload(src, { planOnly: true })]);
 			if (seq !== splitPlanSeq) return;
 			state.splitPlans = Array.isArray(res?.plans) ? res.plans : [];
-			render();
+			if (state.mode === "split") render();
 		} catch (err) {
-			if (seq === splitPlanSeq) setStatus(err?.message || "预算失败");
+			if (seq === splitPlanSeq && state.mode === "split") setStatus(err?.message || "预算失败");
 		}
 	}
 
 	async function refreshExtractAssets() {
+		const seq = ++extractScanSeq;
 		const src = state.extractSource;
 		revokeAssetURLs();
 		if (!src) {
 			state.extractAssets = [];
-			render();
+			if (state.mode === "extract" && state.extractSubMode === "embedded") render();
 			return;
 		}
-		const seq = ++extractScanSeq;
-		setStatus("正在扫描");
+		if (state.mode === "extract" && state.extractSubMode === "embedded") setStatus("正在扫描");
 		try {
 			const res = await callTool("ofdgoToolExtract", [src.file, {
 				inspectOnly: true,
@@ -660,13 +710,17 @@ export function mountSpliceFeature(deps) {
 				}
 				return { ...item, thumbUrl, selected: true };
 			});
-			setStatus("");
-			render();
+			if (state.mode === "extract" && state.extractSubMode === "embedded") {
+				setStatus("");
+				render();
+			}
 		} catch (err) {
 			if (seq !== extractScanSeq) return;
 			state.extractAssets = [];
-			setStatus(err?.message || "扫描失败");
-			render();
+			if (state.mode === "extract" && state.extractSubMode === "embedded") {
+				setStatus(err?.message || "扫描失败");
+				render();
+			}
 		}
 	}
 
@@ -674,19 +728,24 @@ export function mountSpliceFeature(deps) {
 		if (!dir) return false;
 		const used = new Set();
 		for (const f of files) {
-			const base = stripExt(f.name || "output");
 			const ext = f.extension ? `.${f.extension}` : "";
+			let base = String(f.name || "output").trim() || "output";
+			if (ext && base.toLowerCase().endsWith(ext.toLowerCase())) base = base.slice(0, -ext.length) || "output";
 			let fileName = `${base}${ext}`;
 			for (let n = 2; used.has(fileName.toLowerCase()); n++) fileName = `${base}_${n}${ext}`;
 			used.add(fileName.toLowerCase());
 			const handle = await dir.getFileHandle(fileName, { create: true });
-			const writer = await handle.createWritable();
 			try {
-				await writer.write(f.bytes);
-				await writer.close();
-			} catch (err) {
-				await writer.abort?.().catch(() => {});
-				throw err;
+				const writer = await handle.createWritable();
+				try {
+					await writer.write(f.bytes);
+					await writer.close();
+				} catch (err) {
+					await writer.abort?.().catch(() => {});
+					throw err;
+				}
+			} finally {
+				releaseFiles([handle]);
 			}
 		}
 		return true;
@@ -841,13 +900,17 @@ export function mountSpliceFeature(deps) {
 						selectedIds,
 						archive: useArchive,
 					}], { task: true });
-					if (useArchive && res.bytes) {
+					const count = Number(res.count) || 0;
+					if (!count) {
+						setStatus("无匹配图片");
+					} else if (useArchive && res.bytes) {
 						await deps.downloadBytes(res.bytes, "application/zip", `${stripExt(src.name)}_原图.zip`);
+						setStatus(`完成 · ${count}张`);
 					} else if (Array.isArray(res.files) && res.files.length) {
 						if (targetDir) await writeFilesToDirHandle(targetDir, res.files);
 						else for (const f of res.files) await deps.downloadBytes(f.bytes, f.mime, `${f.name}.${f.extension}`);
+						setStatus(`完成 · ${count}张`);
 					}
-					setStatus(`完成 · ${res.count}张`);
 				} else {
 					const sources = state.extractPageFiles.slice();
 					const filesOut = [];
@@ -925,7 +988,9 @@ export function mountSpliceFeature(deps) {
 
 	function syncSplitOptionControls() {
 		const compEl = panelOptions.querySelector("#coSComp");
-		if (compEl) compEl.disabled = SPLICE_LOSSLESS_ONLY_FORMATS.has(state.splitOpts.format);
+		if (!compEl) return;
+		const effFmt = state.splitOpts.format === "same" ? (activeSplitSource()?.format || "") : state.splitOpts.format;
+		compEl.disabled = SPLICE_LOSSLESS_ONLY_FORMATS.has(effFmt);
 	}
 
 	function syncStitchOptionControls() {
@@ -1394,7 +1459,7 @@ export function mountSpliceFeature(deps) {
 		if (tileEl) tileEl.onchange = () => { state.splitTilePreset = tileEl.value; void refreshSplitPlans(); };
 		const rangeEl = panelBody.querySelector("#csRange");
 		if (rangeEl) rangeEl.onchange = () => {
-			state.splitRangeText = rangeEl.value.trim().replace(/[；,，]+/g, ";");
+			state.splitRangeText = rangeEl.value.trim().replace(/；+/g, ";").replace(/，+/g, ",");
 			if (!src) return;
 			const nextCuts = new Set();
 			for (const seg of state.splitRangeText.split(";")) {
@@ -1408,6 +1473,7 @@ export function mountSpliceFeature(deps) {
 			void refreshSplitPlans();
 		};
 		panelBody.querySelectorAll("[data-cut]").forEach(slot => slot.onclick = () => {
+			if (state.splitMode === "parity") return;
 			const pos = Number(slot.dataset.cut);
 			const next = new Set();
 			plans.forEach((pl, gi) => {
@@ -1440,6 +1506,7 @@ export function mountSpliceFeature(deps) {
 		footLeft.querySelector("#cfAdd").onclick = () => void pickFiles("split", true);
 		footLeft.querySelector("#cfCur").onclick = () => void importCurrentDocument();
 		footLeft.querySelector("#cfClr").onclick = () => {
+			splitPlanSeq++;
 			const oldFiles = state.splitSources.map(s => s.file);
 			for (const s of state.splitSources) revokeThumbsForFile(s.id);
 			state.splitSources = [];
@@ -1458,22 +1525,23 @@ export function mountSpliceFeature(deps) {
 		if (!canvas) return;
 		const ctx = canvas.getContext("2d");
 		const W = canvas.width, H = canvas.height;
+		const dark = document.documentElement.dataset.theme === "dark";
 		ctx.clearRect(0, 0, W, H);
 		const map = { "2x1": { c: 2, r: 1, w: 300, h: 170 }, "1x2": { c: 1, r: 2, w: 180, h: 186 }, a4: { c: 1, r: 3, w: 124, h: 190 }, a3: { c: 1, r: 2, w: 132, h: 190 }, "2x2": { c: 2, r: 2, w: 220, h: 180 }, "3x3": { c: 3, r: 3, w: 192, h: 186 } };
 		const cfg = map[state.splitTilePreset] || map["2x1"];
 		const sx = Math.round((W - cfg.w) / 2), sy = Math.round((H - cfg.h) / 2);
-		ctx.fillStyle = "#ffffff";
+		ctx.fillStyle = dark ? "#242a30" : "#ffffff";
 		ctx.fillRect(sx, sy, cfg.w, cfg.h);
-		ctx.strokeStyle = "#b8c2ca";
+		ctx.strokeStyle = dark ? "#45505a" : "#b8c2ca";
 		ctx.strokeRect(sx + 0.5, sy + 0.5, cfg.w - 1, cfg.h - 1);
 		const cw = cfg.w / cfg.c, ch = cfg.h / cfg.r;
 		let seq = 1;
 		for (let r = 0; r < cfg.r; r++) {
 			for (let c = 0; c < cfg.c; c++) {
 				const x = sx + c * cw, y = sy + r * ch;
-				ctx.fillStyle = seq % 2 === 1 ? "rgba(11,124,107,0.08)" : "rgba(45,108,180,0.08)";
+				ctx.fillStyle = seq % 2 === 1 ? (dark ? "rgba(45,180,156,0.16)" : "rgba(11,124,107,0.08)") : (dark ? "rgba(86,156,230,0.16)" : "rgba(45,108,180,0.08)");
 				ctx.fillRect(x + 2, y + 2, cw - 4, ch - 4);
-				ctx.fillStyle = "#1f262a";
+				ctx.fillStyle = dark ? "#e5eaee" : "#1f262a";
 				ctx.font = "600 12px 'Segoe UI','Microsoft YaHei',sans-serif";
 				ctx.textAlign = "center";
 				ctx.textBaseline = "middle";
@@ -1481,7 +1549,7 @@ export function mountSpliceFeature(deps) {
 			}
 		}
 		ctx.save();
-		ctx.strokeStyle = "#0b7c6b";
+		ctx.strokeStyle = dark ? "#2db49c" : "#0b7c6b";
 		ctx.lineWidth = 1.5;
 		ctx.setLineDash([5, 4]);
 		for (let c = 1; c < cfg.c; c++) {
@@ -1507,7 +1575,7 @@ export function mountSpliceFeature(deps) {
 			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>底色</label><select id="cstBg"><option value="#ffffff"${state.stitchBg === "#ffffff" ? " selected" : ""}>纯白</option><option value="#f4f6f8"${state.stitchBg === "#f4f6f8" ? " selected" : ""}>浅灰</option><option value="transparent"${state.stitchBg === "transparent" ? " selected" : ""}>透明</option></select></div>
 			   <div class="splice-opt"><label>裁线</label><select id="cstCut"><option value="none"${state.stitchCutMode === "none" ? " selected" : ""}>关闭</option><option value="dashed"${state.stitchCutMode === "dashed" ? " selected" : ""}>虚线</option><option value="border"${state.stitchCutMode === "border" ? " selected" : ""}>边框</option></select></div>`
-			: `<div class="splice-opt"><label>${state.stitchLayout === "vertical" ? "定宽" : "定高"}</label><div class="form-unit"><input id="cstLongSz" type="number" min="100" value="${state.stitchLongSize}"><span>px</span></div></div>
+			: `<div class="splice-opt"><label>${state.stitchLayout === "vertical" ? "定宽" : "定高"}</label><div class="form-unit"><input id="cstLongSz" type="number" min="100" value="${state.stitchLongSize}"${state.stitchLongPreset === "custom" ? "" : " disabled"}><span>px</span></div></div>
 			   <div class="splice-opt"><label>分段</label><div class="form-unit"><input id="cstSegH" type="number" min="0" value="${state.stitchSegHeight}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>间距</label><div class="form-unit"><input id="cstGap" type="number" min="0" value="${state.stitchGap}"><span>px</span></div></div>
 			   <div class="splice-opt"><label>边距</label><div class="form-unit"><input id="cstMargin" type="number" min="0" value="${state.stitchMargin}"><span>px</span></div></div>
@@ -1598,15 +1666,16 @@ export function mountSpliceFeature(deps) {
 			};
 		}
 
+		const isGrid = state.stitchLayout === "grid";
 		const sp = state.stitchPaper;
-		const showPaper = sp !== "image";
+		const showPaper = isGrid && sp !== "image";
 		const customPaper = sp === "custom";
 		panelOptions.innerHTML = `
 		<div class="splice-options-grid">
 			<div class="splice-opt"><label>格式</label><select id="coStFmt"><option value="ofd"${state.stitchFormat === "ofd" ? " selected" : ""}>OFD</option><option value="pdf"${state.stitchFormat === "pdf" ? " selected" : ""}>PDF</option><option value="png"${state.stitchFormat === "png" ? " selected" : ""}>PNG</option><option value="jpg"${state.stitchFormat === "jpg" ? " selected" : ""}>JPG</option><option value="tiff"${state.stitchFormat === "tiff" ? " selected" : ""}>TIFF</option><option value="bmp"${state.stitchFormat === "bmp" ? " selected" : ""}>BMP</option><option value="jxl"${state.stitchFormat === "jxl" ? " selected" : ""}>JXL</option><option value="jxr"${state.stitchFormat === "jxr" ? " selected" : ""}>JXR</option><option value="jp2"${state.stitchFormat === "jp2" ? " selected" : ""}>JP2</option><option value="jb2"${state.stitchFormat === "jb2" ? " selected" : ""}>JB2</option></select></div>
-			<div class="splice-opt"><label>纸张</label><select id="coStPaper"><option value="image"${sp === "image" ? " selected" : ""}>随图</option><option value="a4"${sp === "a4" ? " selected" : ""}>A4</option><option value="a3"${sp === "a3" ? " selected" : ""}>A3</option><option value="a5"${sp === "a5" ? " selected" : ""}>A5</option><option value="custom"${sp === "custom" ? " selected" : ""}>自定</option></select></div>
+			${isGrid ? `<div class="splice-opt"><label>纸张</label><select id="coStPaper"><option value="image"${sp === "image" ? " selected" : ""}>随图</option><option value="a4"${sp === "a4" ? " selected" : ""}>A4</option><option value="a3"${sp === "a3" ? " selected" : ""}>A3</option><option value="a5"${sp === "a5" ? " selected" : ""}>A5</option><option value="custom"${sp === "custom" ? " selected" : ""}>自定</option></select></div>` : ""}
 			<div class="splice-opt"><label>精度</label><select id="coStDPI"><option value="96"${state.stitchDPI === 96 ? " selected" : ""}>96 DPI</option><option value="150"${state.stitchDPI === 150 ? " selected" : ""}>150 DPI</option><option value="300"${state.stitchDPI === 300 ? " selected" : ""}>300 DPI</option><option value="600"${state.stitchDPI === 600 ? " selected" : ""}>600 DPI</option></select></div>
-			<div class="splice-opt"><label>分页</label><select id="coStPage"><option value="auto"${state.stitchPaging === "auto" ? " selected" : ""}>自动</option><option value="single"${state.stitchPaging === "single" ? " selected" : ""}>单张</option></select></div>
+			${isGrid ? `<div class="splice-opt"><label>分页</label><select id="coStPage"><option value="auto"${state.stitchPaging === "auto" ? " selected" : ""}>自动</option><option value="single"${state.stitchPaging === "single" ? " selected" : ""}>单张</option></select></div>` : ""}
 			${showPaper ? `
 			<div class="splice-opt"><label>方向</label><select id="coStDir"><option value="portrait"${state.stitchPaperDir === "portrait" ? " selected" : ""}>竖向</option><option value="landscape"${state.stitchPaperDir === "landscape" ? " selected" : ""}>横向</option></select></div>
 			<div class="splice-opt"><label>缩放</label><select id="coStFit"><option value="contain"${state.stitchPaperFit === "contain" ? " selected" : ""}>适应</option><option value="cover"${state.stitchPaperFit === "cover" ? " selected" : ""}>铺满</option></select></div>
@@ -1615,8 +1684,10 @@ export function mountSpliceFeature(deps) {
 		</div>`;
 		panelOptions.querySelector("#coStFmt").onchange = e => { state.stitchFormat = e.target.value; syncStitchOptionControls(); };
 		panelOptions.querySelector("#coStDPI").onchange = e => { state.stitchDPI = Number(e.target.value) || 300; };
-		panelOptions.querySelector("#coStPage").onchange = e => { state.stitchPaging = e.target.value; };
-		panelOptions.querySelector("#coStPaper").onchange = e => {
+		const pageEl = panelOptions.querySelector("#coStPage");
+		if (pageEl) pageEl.onchange = e => { state.stitchPaging = e.target.value; };
+		const paperEl = panelOptions.querySelector("#coStPaper");
+		if (paperEl) paperEl.onchange = e => {
 			state.stitchPaper = e.target.value;
 			syncPaperDimensions(state, "stitchPaper", "stitchPaperDir", "stitchPaperW", "stitchPaperH");
 			render();
@@ -1909,28 +1980,43 @@ export function mountSpliceFeature(deps) {
 		});
 	});
 	closeBtn.addEventListener("click", () => panel.close());
+	panel.addEventListener("close", () => {
+		splitRowObserver?.disconnect();
+		if (thumbObserver) {
+			thumbObserver.disconnect();
+			thumbObserver = null;
+		}
+	});
 	runBtn.addEventListener("click", () => void runActiveMode());
 
 	window.addEventListener("unload", () => {
 		splitRowObserver?.disconnect();
+		if (thumbObserver) {
+			thumbObserver.disconnect();
+			thumbObserver = null;
+		}
 		revokeAssetURLs();
 		revokeThumbURLs();
 		if (workerSlot) try { workerSlot.worker.terminate(); } catch {}
 	});
 
 	return {
-		open(mode = null) {
+		open() {
 			deps.detachOther?.();
-			const switchMode = Boolean(mode && !state.running && ["merge", "split", "stitch", "extract"].includes(mode) && mode !== state.mode);
-			if (switchMode) state.mode = mode;
-			if (!rendered || switchMode) render();
+			if (!rendered) render();
 			else {
 				syncCurrentDoc();
 				syncRunningUI();
+				if (state.mode === "stitch") drawStitchPreview();
+				else if (state.mode === "split" && state.splitMode === "tile") drawTileSplitPreview();
+				scheduleVisibleThumbs();
 			}
 			if (!panel.open) panel.showModal();
 			const splitStrip = panelBody.querySelector(".splice-split-strip");
-			if (splitStrip) syncSplitRowEnds(splitStrip);
+			if (splitStrip) {
+				splitRowObserver?.observe(splitStrip);
+				syncSplitRowEnds(splitStrip);
+			}
 		},
 		callTool,
 		isRunning: () => state.running,

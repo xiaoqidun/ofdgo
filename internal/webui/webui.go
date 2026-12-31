@@ -736,13 +736,23 @@ type exportOptions struct {
 	hasOOXExport        bool
 	htmlOpts            ofdgo.HTMLOptions
 	contentMode         ofdgo.ContentMode
-	hasContentMode      bool
 	dpi                 float64
 	outputPassword      []byte
 	sourcePassword      []byte
 	sourceDecrypter     crypto.Decrypter
 	sourceCertificate   []byte
 	keepPassword        bool
+	hasKeepPassword     bool
+}
+
+// snapshotRenderConfig 保存快照创建瞬间的只读渲染配置，供异步纯图快照保存复用字体、后端与批注选项
+type snapshotRenderConfig struct {
+	fontDirs          []string
+	fontFS            []fs.FS
+	backends          ofdgo.RenderBackends
+	compatibility     ofdgo.CompatibilityOptions
+	renderAnnotations bool
+	hasConfig         bool
 }
 
 // zipPageTextSplitter 流式拆分RenderToZIPContext产出的多页TXT条目，复用单解压器与单输出缓冲避免整包常驻内存
@@ -1041,6 +1051,7 @@ type businessEngine struct {
 	saveSnapshotSourceCert bool
 	saveSnapshotSourcePwd  []byte
 	saveSnapshotKeepPwd    []byte
+	saveSnapshotRender     snapshotRenderConfig
 	printDocument          *ofdgo.PrintDocument
 	printExcelOpts         xlsxPrintOptions
 	pendingImport          *ofdgo.Reader
@@ -3199,32 +3210,24 @@ func cloneWebUIHTMLOptions(options ofdgo.HTMLOptions) ofdgo.HTMLOptions {
 	return options
 }
 
-// contentModeFromJS 将前端字符串或枚举值解析为固定版式文档导出的内容形态
+// contentModeFromJS 将前端字符串解析为固定版式文档导出的内容形态
 // 入参: value 平台参数值
 // 返回: ofdgo.ContentMode 内容形态, error 参数错误
 func contentModeFromJS(value platformValue) (ofdgo.ContentMode, error) {
-	switch value.Type() {
-	case platformTypeString:
-		switch strings.ToLower(strings.TrimSpace(value.String())) {
-		case "", "vector":
-			return ofdgo.ContentModeVector, nil
-		case "image", "raster":
-			return ofdgo.ContentModeImage, nil
-		case "gray", "grayscale":
-			return ofdgo.ContentModeGray, nil
-		case "mono", "binary":
-			return ofdgo.ContentModeMono, nil
-		default:
-			return ofdgo.ContentModeVector, fmt.Errorf("invalid contentMode %q", value.String())
-		}
-	case platformTypeNumber:
-		f := value.Float()
-		if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > float64(ofdgo.ContentModeMono) {
-			return ofdgo.ContentModeVector, fmt.Errorf("invalid contentMode %v", f)
-		}
-		return ofdgo.ContentMode(int(f)), nil
-	default:
+	if value.Type() != platformTypeString {
 		return ofdgo.ContentModeVector, fmt.Errorf("invalid contentMode option")
+	}
+	switch strings.ToLower(strings.TrimSpace(value.String())) {
+	case "", "vector":
+		return ofdgo.ContentModeVector, nil
+	case "image":
+		return ofdgo.ContentModeImage, nil
+	case "gray":
+		return ofdgo.ContentModeGray, nil
+	case "mono":
+		return ofdgo.ContentModeMono, nil
+	default:
+		return ofdgo.ContentModeVector, fmt.Errorf("invalid contentMode %q", value.String())
 	}
 }
 
@@ -7973,7 +7976,7 @@ func (s *session) exportPageWithMeta(index int, value string, dpi float64, opts 
 	if !ok {
 		return ofdgo.OutputFormat{}, nil, fmt.Errorf("unsupported export format %s", value)
 	}
-	if opts.contentMode != ofdgo.ContentModeVector && format.Value != ofdgo.FormatOFD && format.Value != ofdgo.FormatPDF && format.Value != ofdgo.FormatXPS && format.Value != ofdgo.FormatOXPS {
+	if opts.contentMode != ofdgo.ContentModeVector && format.Value != ofdgo.FormatPDF && format.Value != ofdgo.FormatXPS && format.Value != ofdgo.FormatOXPS {
 		return ofdgo.OutputFormat{}, nil, fmt.Errorf("content mode requires OFD, PDF, XPS or OXPS output")
 	}
 	if err := s.checkExportEncryption(format, opts); err != nil {
@@ -8071,7 +8074,7 @@ func (s *session) exportDocument(value string, dpi float64, opts exportOptions, 
 	if !ok {
 		return ofdgo.OutputFormat{}, fmt.Errorf("unsupported export format %s", value)
 	}
-	if opts.contentMode != ofdgo.ContentModeVector && format.Value != ofdgo.FormatOFD && format.Value != ofdgo.FormatPDF && format.Value != ofdgo.FormatXPS && format.Value != ofdgo.FormatOXPS {
+	if opts.contentMode != ofdgo.ContentModeVector && format.Value != ofdgo.FormatPDF && format.Value != ofdgo.FormatXPS && format.Value != ofdgo.FormatOXPS {
 		return ofdgo.OutputFormat{}, fmt.Errorf("content mode requires OFD, PDF, XPS or OXPS output")
 	}
 	if err := s.checkExportEncryption(format, opts); err != nil {
@@ -8304,14 +8307,18 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 		return format, nil, err
 	}
 	dirs, sources := s.Renderer.FontSources()
-	rendererOpts := make([]ofdgo.RendererOption, 0, 6)
+	rendererOpts := make([]ofdgo.RendererOption, 0, 8)
 	if len(dirs) > 0 {
 		rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(dirs...))
 	}
 	if len(sources) > 0 {
 		rendererOpts = append(rendererOpts, ofdgo.WithFontFS(sources...))
 	}
-	rendererOpts = append(rendererOpts, ofdgo.WithRenderCompatibility(s.Renderer.Compatibility()))
+	rendererOpts = append(rendererOpts,
+		ofdgo.WithRenderCompatibility(s.Renderer.Compatibility()),
+		ofdgo.WithAnnotations(s.Renderer.RenderAnnotations()),
+		ofdgo.WithTransparentBackground(s.Renderer.TransparentBackground()),
+	)
 	backends := s.Renderer.Backends()
 	rendererOpts = append(rendererOpts, ofdgo.WithRenderBackends(backends))
 	var srcPwd []byte
@@ -8452,7 +8459,7 @@ func (s *session) exportOOXSource(format ofdgo.OutputFormat, dpi float64, opts e
 	tempSess.Renderer.SetTransparentBackground(s.Renderer.TransparentBackground())
 	tempSess.Renderer.SetSVGPathMerge(s.Renderer.SVGPathMerge())
 	tempSess.Renderer.SetCompression(compression)
-	if opts.hasContentMode {
+	if opts.contentMode != ofdgo.ContentModeVector {
 		tempSess.Renderer.SetContentMode(opts.contentMode)
 	}
 	if opts.hasOOXExport {
@@ -12089,23 +12096,25 @@ func (e *businessEngine) effectiveHistoryLimit() int {
 // takeSaveSnapshot 原子取出并置空已准备的保存快照，防止并发重复读取
 // 返回: *ofdgo.Editor 保存快照，未准备时为nil
 func (e *businessEngine) takeSaveSnapshot() *ofdgo.Editor {
-	snapshot, _, sourcePwd := e.takeSaveSnapshotWithMeta()
+	snapshot, _, sourcePwd, _ := e.takeSaveSnapshotWithMeta()
 	clear(sourcePwd)
 	return snapshot
 }
 
-// takeSaveSnapshotWithMeta 原子取出并置空已准备保存快照、源证书加密标记与源口令副本
-// 返回: *ofdgo.Editor 保存快照, bool 是否为仅外部Office证书加密源, []byte 源口令副本
-func (e *businessEngine) takeSaveSnapshotWithMeta() (*ofdgo.Editor, bool, []byte) {
+// takeSaveSnapshotWithMeta 原子取出并置空已准备保存快照、源证书加密标记、源口令副本与渲染配置快照
+// 返回: *ofdgo.Editor 保存快照, bool 是否为仅外部Office证书加密源, []byte 源口令副本, snapshotRenderConfig 渲染配置快照
+func (e *businessEngine) takeSaveSnapshotWithMeta() (*ofdgo.Editor, bool, []byte, snapshotRenderConfig) {
 	e.saveMu.Lock()
 	snapshot := e.saveSnapshot
 	sourceCert := e.saveSnapshotSourceCert
 	sourcePwd := e.saveSnapshotSourcePwd
+	renderCfg := e.saveSnapshotRender
 	e.saveSnapshot = nil
 	e.saveSnapshotSourceCert = false
 	e.saveSnapshotSourcePwd = nil
+	e.saveSnapshotRender = snapshotRenderConfig{}
 	e.saveMu.Unlock()
-	return snapshot, sourceCert, sourcePwd
+	return snapshot, sourceCert, sourcePwd, renderCfg
 }
 
 // setSaveSnapshot 原子替换保存快照并释放此前尚未写出的旧快照
@@ -12113,12 +12122,25 @@ func (e *businessEngine) takeSaveSnapshotWithMeta() (*ofdgo.Editor, bool, []byte
 func (e *businessEngine) setSaveSnapshot(snapshot *ofdgo.Editor) {
 	sourceCert := e.currentSession != nil && e.currentSession.sourceEncryptedCert && !e.editorEncryptionSet && !e.currentSession.editorEncryptionSet && len(e.sourcePassword) == 0 && (snapshot == nil || !snapshot.Encryption().Encrypted)
 	sourcePwd := slices.Clone(e.effectiveKeepPassword())
+	var renderCfg snapshotRenderConfig
+	if e.currentSession != nil && e.currentSession.Renderer != nil {
+		dirs, sources := e.currentSession.Renderer.FontSources()
+		renderCfg = snapshotRenderConfig{
+			fontDirs:          slices.Clone(dirs),
+			fontFS:            slices.Clone(sources),
+			backends:          e.currentSession.Renderer.Backends(),
+			compatibility:     e.currentSession.Renderer.Compatibility(),
+			renderAnnotations: e.currentSession.Renderer.RenderAnnotations(),
+			hasConfig:         true,
+		}
+	}
 	e.saveMu.Lock()
 	previous := e.saveSnapshot
 	prevPwd := e.saveSnapshotSourcePwd
 	e.saveSnapshot = snapshot
 	e.saveSnapshotSourceCert = sourceCert
 	e.saveSnapshotSourcePwd = sourcePwd
+	e.saveSnapshotRender = renderCfg
 	e.saveMu.Unlock()
 	clear(prevPwd)
 	if previous != nil && previous != snapshot {
@@ -16400,8 +16422,12 @@ func (e *businessEngine) exportPage(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer cleanup()
+	dpi := args[2].Float()
+	if math.IsNaN(dpi) || math.IsInf(dpi, 0) || dpi < 0 {
+		return nil, fmt.Errorf("invalid dpi %v", dpi)
+	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex], ctx: exportSess.outputContext()}, 1<<20)
-	format, meta, err := exportSess.exportPageWithMeta(args[0].Int(), args[1].String(), args[2].Float(), opts, e.runtime, writer)
+	format, meta, err := exportSess.exportPageWithMeta(args[0].Int(), args[1].String(), dpi, opts, e.runtime, writer)
 	if err != nil {
 		return nil, err
 	}
@@ -16460,8 +16486,12 @@ func (e *businessEngine) exportDocument(args []platformValue) (any, error) {
 			indices[i] = args[2].Index(i).Int()
 		}
 	}
+	dpi := args[1].Float()
+	if math.IsNaN(dpi) || math.IsInf(dpi, 0) || dpi < 0 {
+		return nil, fmt.Errorf("invalid dpi %v", dpi)
+	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[writerIndex], ctx: exportCtx}, 1<<20)
-	format, err := exportSess.exportDocument(args[0].String(), args[1].Float(), opts, e.runtime, writer, indices...)
+	format, err := exportSess.exportDocument(args[0].String(), dpi, opts, e.runtime, writer, indices...)
 	if err != nil {
 		return nil, err
 	}
@@ -16623,7 +16653,6 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 				return nil, 0, -1, exportOptions{}, nil, modeErr
 			}
 			opts.contentMode = mode
-			opts.hasContentMode = true
 		}
 		if v := optionsArg.Get("keepPassword"); v.Type() == platformTypeBoolean {
 			opts.keepPassword = v.Bool()
@@ -16659,7 +16688,7 @@ func (e *businessEngine) exportSession(args []platformValue, hasProgress bool) (
 	prevPathMerge := renderer.SVGPathMerge()
 	if hasOptions {
 		renderer.SetCompression(compression)
-		if opts.hasContentMode {
+		if opts.contentMode != ofdgo.ContentModeVector {
 			renderer.SetContentMode(opts.contentMode)
 		}
 		if opts.hasOOXExport {
@@ -17059,6 +17088,17 @@ func (e *businessEngine) exportVersion(args []platformValue) (any, error) {
 		return nil, fmt.Errorf("invalid version export")
 	}
 	compression, checkpoint := args[3], args[4]
+	if !isNilValue(compression) && compression.Type() == platformTypeObject {
+		if v := compression.Get("contentMode"); !isNilValue(v) {
+			mode, modeErr := contentModeFromJS(v)
+			if modeErr != nil {
+				return nil, modeErr
+			}
+			if mode != ofdgo.ContentModeVector {
+				return nil, fmt.Errorf("version export does not support raster contentMode")
+			}
+		}
+	}
 	ctx := e.newOutputContext(checkpoint)
 	defer ctx.cancel()
 	reader, err := e.activeReader(ctx)
@@ -19272,7 +19312,7 @@ func (e *businessEngine) prepareSave(args []platformValue) (any, error) {
 // 入参: args 写出回调、进度回调及输出配置
 // 返回: any 保存结果, error 保存错误
 func (e *businessEngine) savePrepared(args []platformValue) (any, error) {
-	snapshot, sourceCert, sourcePwd := e.takeSaveSnapshotWithMeta()
+	snapshot, sourceCert, sourcePwd, renderCfg := e.takeSaveSnapshotWithMeta()
 	if snapshot == nil {
 		clear(sourcePwd)
 		return nil, fmt.Errorf("save snapshot is not prepared")
@@ -19287,7 +19327,19 @@ func (e *businessEngine) savePrepared(args []platformValue) (any, error) {
 		e.saveSnapshotKeepPwd = sourcePwd
 		defer func() { e.saveSnapshotKeepPwd = nil }()
 	}
-	if len(args) > 3 && !isNilValue(args[3]) {
+	if renderCfg.hasConfig {
+		prevRender := e.saveSnapshotRender
+		e.saveSnapshotRender = renderCfg
+		defer func() { e.saveSnapshotRender = prevRender }()
+	}
+	return e.saveEditorWithOptions(snapshot, args)
+}
+
+// saveEditorWithOptions 统一分派编辑器保存，按选项中contentMode决定走纯图光栅重封还是矢量直出
+// 入参: editor 目标编辑器, args 写出回调、进度回调、页码、保存选项及取消检查
+// 返回: any 保存结果, error 保存错误
+func (e *businessEngine) saveEditorWithOptions(editor *ofdgo.Editor, args []platformValue) (any, error) {
+	if len(args) > 3 && !isNilValue(args[3]) && args[3].Type() == platformTypeObject {
 		if v := args[3].Get("contentMode"); !isNilValue(v) {
 			mode, modeErr := contentModeFromJS(v)
 			if modeErr != nil {
@@ -19302,7 +19354,7 @@ func (e *businessEngine) savePrepared(args []platformValue) (any, error) {
 				if err := e.compressionFromJS(compArg, &comp); err != nil {
 					return nil, err
 				}
-				saveOpts := exportOptions{contentMode: mode, hasContentMode: true}
+				saveOpts := exportOptions{contentMode: mode}
 				if dv := args[3].Get("dpi"); dv.Type() == platformTypeNumber {
 					f := dv.Float()
 					if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
@@ -19310,11 +19362,11 @@ func (e *businessEngine) savePrepared(args []platformValue) (any, error) {
 					}
 					saveOpts.dpi = f
 				}
-				return e.saveRasterOFD(snapshot, args, comp, saveOpts)
+				return e.saveRasterOFD(editor, args, comp, saveOpts)
 			}
 		}
 	}
-	return e.saveEditor(snapshot, args)
+	return e.saveEditor(editor, args)
 }
 
 // discardSave 释放尚未写出的保存快照
@@ -19366,12 +19418,13 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 		if err := e.compressionFromJS(compArg, &options.Compression); err != nil {
 			return nil, err
 		}
-		outPwd, keepPassword, _, pwdErr := e.savePasswordFromJS(args[3])
+		outPwd, keepPassword, hasKeepPassword, pwdErr := e.savePasswordFromJS(args[3])
 		if pwdErr != nil {
 			return nil, pwdErr
 		}
 		saveOpts.outputPassword = outPwd
 		saveOpts.keepPassword = keepPassword
+		saveOpts.hasKeepPassword = hasKeepPassword
 		defer clear(saveOpts.outputPassword)
 		skipHidden, hasSkip, skipErr := parseSkipHiddenSlidesFromJS(args[3])
 		if skipErr != nil {
@@ -19400,7 +19453,6 @@ func (e *businessEngine) saveDocument(args []platformValue) (any, error) {
 				return nil, modeErr
 			}
 			saveOpts.contentMode = mode
-			saveOpts.hasContentMode = true
 		}
 		if v := args[3].Get("dpi"); v.Type() == platformTypeNumber {
 			f := v.Float()
@@ -19534,6 +19586,7 @@ func (e *businessEngine) saveRasterOFD(editor *ofdgo.Editor, args []platformValu
 		}
 		defer clear(outPwd)
 	}
+	sourceCertOnly := e.saveSnapshotSourceCert || (e.currentSession != nil && e.currentSession.sourceEncryptedCert && !e.editorEncryptionSet && !e.currentSession.editorEncryptionSet)
 	keepPwd := e.saveSnapshotKeepPwd
 	if len(keepPwd) == 0 {
 		keepPwd = e.effectiveKeepPassword()
@@ -19557,6 +19610,14 @@ func (e *businessEngine) saveRasterOFD(editor *ofdgo.Editor, args []platformValu
 				return nil, fmt.Errorf("cannot preserve certificate encryption when saving raster OFD")
 			}
 			return nil, fmt.Errorf("cannot preserve encryption without a password when saving raster OFD")
+		}
+	} else if !ofdEnc.Encrypted && len(outPwd) == 0 && keepPassword {
+		if len(keepPwd) == 0 && sourceCertOnly {
+			return nil, fmt.Errorf("cannot preserve Office X.509 certificate encryption when saving as OFD")
+		}
+		if len(keepPwd) > 0 {
+			outPwd = slices.Clone(keepPwd)
+			defer clear(outPwd)
 		}
 	}
 	var reader *ofdgo.Reader
@@ -19589,6 +19650,18 @@ func (e *businessEngine) saveRasterOFD(editor *ofdgo.Editor, args []platformValu
 			ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()),
 			ofdgo.WithRenderCompatibility(e.currentSession.Renderer.Compatibility()),
 			ofdgo.WithAnnotations(e.currentSession.Renderer.RenderAnnotations()),
+		)
+	} else if e.saveSnapshotRender.hasConfig {
+		if len(e.saveSnapshotRender.fontDirs) > 0 {
+			rendererOpts = append(rendererOpts, ofdgo.WithFontDirs(e.saveSnapshotRender.fontDirs...))
+		}
+		if len(e.saveSnapshotRender.fontFS) > 0 {
+			rendererOpts = append(rendererOpts, ofdgo.WithFontFS(e.saveSnapshotRender.fontFS...))
+		}
+		rendererOpts = append(rendererOpts,
+			ofdgo.WithRenderBackends(e.saveSnapshotRender.backends),
+			ofdgo.WithRenderCompatibility(e.saveSnapshotRender.compatibility),
+			ofdgo.WithAnnotations(e.saveSnapshotRender.renderAnnotations),
 		)
 	} else {
 		rendererOpts = append(rendererOpts, ofdgo.WithRenderCompatibility(e.compatibility))
@@ -19683,6 +19756,7 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 				ofdgo.WithTransparentBackground(baseRenderer.TransparentBackground()),
 				ofdgo.WithSVGPathMerge(baseRenderer.SVGPathMerge()),
 			)
+			defer cloned.Close()
 			cloned.SetCompression(baseRenderer.Compression())
 			cloned.SetOOXExport(baseRenderer.OOXExport())
 			if baseRenderer.DPI() > 0 {
@@ -19690,6 +19764,14 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 			}
 			cloned.OnExportProgress = baseRenderer.OnExportProgress
 			tempRenderer = cloned
+		}
+		if len(args) > 1 && !isNilValue(args[1]) {
+			prevProg := tempRenderer.OnExportProgress
+			report := e.editorOperationProgress(args[1])
+			tempRenderer.OnExportProgress = func(completed, total int) error {
+				return report("export", completed, total)
+			}
+			defer func() { tempRenderer.OnExportProgress = prevProg }()
 		}
 		tempSess := &session{
 			Reader:                 e.currentSession.Reader,
@@ -19714,7 +19796,13 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 		encryptedOut := len(saveOpts.outputPassword) > 0 || (saveOpts.keepPassword && sourcePwdEncrypted())
 		return successResult(map[string]any{"mime": "application/ofd", "label": "OFD", "encrypted": encryptedOut}), nil
 	}
-	rendererOpts := []ofdgo.RendererOption{ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(sources...), ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends())}
+	rendererOpts := []ofdgo.RendererOption{
+		ofdgo.WithFontDirs(dirs...),
+		ofdgo.WithFontFS(sources...),
+		ofdgo.WithRenderBackends(e.currentSession.Renderer.Backends()),
+		ofdgo.WithRenderCompatibility(e.compatibility),
+		ofdgo.WithAnnotations(e.currentSession.Renderer.RenderAnnotations()),
+	}
 	if saveOpts.contentMode != ofdgo.ContentModeVector && saveOpts.dpi > 0 {
 		rendererOpts = append(rendererOpts, ofdgo.WithDPI(saveOpts.dpi))
 	}
@@ -19726,6 +19814,10 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 		}
 	}
 	skipHidden, ooxImport := e.currentSession.resolveExportOOXSourceOptions(saveOpts)
+	keepPwdFlag := saveOpts.keepPassword
+	if !saveOpts.hasKeepPassword && format == ofdgo.FormatOFD && saveOpts.contentMode != ofdgo.ContentModeVector && len(saveOpts.outputPassword) == 0 {
+		keepPwdFlag = true
+	}
 	convertOpts := ofdgo.ConvertOptions{
 		Runtime:           e.runtime,
 		InputFormat:       format,
@@ -19737,7 +19829,7 @@ func (e *businessEngine) saveSourceCompressed(input *ofdgo.Input, format string,
 		ContentMode:       saveOpts.contentMode,
 		Compatibility:     e.compatibility,
 		OutputPassword:    saveOpts.outputPassword,
-		KeepPassword:      saveOpts.keepPassword,
+		KeepPassword:      keepPwdFlag,
 		RendererOptions:   rendererOpts,
 		OnProgress:        onProgress,
 	}

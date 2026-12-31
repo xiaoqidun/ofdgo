@@ -67,26 +67,25 @@ type orientedTIFFImage struct {
 	TIFFLayout
 }
 
-// ReadTIFFLayoutContext 扫描目录链并选择主图，读取期间响应取消
-// 入参: ctx 取消上下文, input 从文件头开始的输入流
-// 返回: TIFFLayout 存储尺寸与方向, error 结构、读取或取消错误
-func ReadTIFFLayoutContext(ctx context.Context, input io.Reader) (TIFFLayout, error) {
-	var result TIFFLayout
+// scanTIFFDirectoriesContext 扫描TIFF目录链并逐目录回调，统一处理文件头校验、字节序与循环链检测
+// 入参: ctx 取消上下文, input 从文件头开始的输入流, visit 每目录回调(seenCount为此前已访问目录数)
+// 返回: error 结构、读取或取消错误
+func scanTIFFDirectoriesContext(ctx context.Context, input io.Reader, visit func(layout TIFFLayout, seenCount int) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return err
 	}
 	if input == nil {
-		return result, fmt.Errorf("nil TIFF input")
+		return fmt.Errorf("nil TIFF input")
 	}
 	var header [8]byte
 	if _, err := io.ReadFull(input, header[:]); err != nil {
-		return result, err
+		return err
 	}
 	if !IsTIFF(header[:]) {
-		return result, fmt.Errorf("invalid TIFF header")
+		return fmt.Errorf("invalid TIFF header")
 	}
 	var order binary.ByteOrder = binary.LittleEndian
 	if header[0] == 'M' {
@@ -95,27 +94,17 @@ func ReadTIFFLayoutContext(ctx context.Context, input io.Reader) (TIFFLayout, er
 	offset := int64(order.Uint32(header[4:]))
 	position := int64(8)
 	var seen map[uint32]bool
-	var transparency *TIFFLayout
+	seenCount := 0
 	for offset != 0 {
 		if seen != nil && seen[uint32(offset)] {
-			return result, fmt.Errorf("cyclic TIFF directory chain")
+			return fmt.Errorf("cyclic TIFF directory chain")
 		}
 		layout, end, err := readTIFFDirectory(ctx, input, order, offset, position)
 		if err != nil {
-			return result, err
+			return err
 		}
-		if layout.mask {
-			if !layout.Reduced {
-				if transparency != nil {
-					return result, fmt.Errorf("multiple TIFF transparency masks")
-				}
-				transparency = &layout
-			}
-		} else if !layout.Reduced || layout.Next == 0 && seen == nil {
-			if result.Offset != 0 {
-				return result, fmt.Errorf("multiple TIFF pages are not supported in OFD resources")
-			}
-			result = layout
+		if err := visit(layout, seenCount); err != nil {
+			return err
 		}
 		if layout.Next != 0 {
 			if seen == nil {
@@ -123,9 +112,35 @@ func ReadTIFFLayoutContext(ctx context.Context, input io.Reader) (TIFFLayout, er
 			}
 			seen[uint32(offset)] = true
 		}
+		seenCount++
 		offset, position = int64(layout.Next), end
 	}
-	if err := ctx.Err(); err != nil {
+	return ctx.Err()
+}
+
+// ReadTIFFLayoutContext 扫描目录链并选择主图，读取期间响应取消
+// 入参: ctx 取消上下文, input 从文件头开始的输入流
+// 返回: TIFFLayout 存储尺寸与方向, error 结构、读取或取消错误
+func ReadTIFFLayoutContext(ctx context.Context, input io.Reader) (TIFFLayout, error) {
+	var result TIFFLayout
+	var transparency *TIFFLayout
+	if err := scanTIFFDirectoriesContext(ctx, input, func(layout TIFFLayout, seenCount int) error {
+		if layout.mask {
+			if !layout.Reduced {
+				if transparency != nil {
+					return fmt.Errorf("multiple TIFF transparency masks")
+				}
+				maskCopy := layout
+				transparency = &maskCopy
+			}
+		} else if !layout.Reduced || (layout.Next == 0 && seenCount == 0) {
+			if result.Offset != 0 {
+				return fmt.Errorf("multiple TIFF pages are not supported in OFD resources")
+			}
+			result = layout
+		}
+		return nil
+	}); err != nil {
 		return TIFFLayout{}, err
 	}
 	if result.Offset == 0 {
@@ -159,13 +174,6 @@ func newTIFFDirectoryInput(data []byte, offset uint32) *tiffDirectoryInput {
 	}
 	order.PutUint32(input.directory[:], offset)
 	return input
-}
-
-// readTIFFLayout 选择主图及其蒙版，允许缩略图并拒绝循环和多个主图
-// 入参: input 从文件头开始的输入流
-// 返回: TIFFLayout 存储尺寸与方向, error 文件结构或方向错误
-func readTIFFLayout(input io.Reader) (TIFFLayout, error) {
-	return ReadTIFFLayoutContext(context.Background(), input)
 }
 
 // readTIFFDirectory 读取目录中的图像布局和子文件类型，不读取像素
@@ -413,40 +421,10 @@ func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.By
 // 入参: ctx 取消上下文, input 从文件头开始的输入流
 // 返回: []TIFFLayout 全部页面布局切片, error 结构、读取或取消错误
 func ReadTIFFLayoutsContext(ctx context.Context, input io.Reader) ([]TIFFLayout, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if input == nil {
-		return nil, fmt.Errorf("nil TIFF input")
-	}
-	var header [8]byte
-	if _, err := io.ReadFull(input, header[:]); err != nil {
-		return nil, err
-	}
-	if !IsTIFF(header[:]) {
-		return nil, fmt.Errorf("invalid TIFF header")
-	}
-	var order binary.ByteOrder = binary.LittleEndian
-	if header[0] == 'M' {
-		order = binary.BigEndian
-	}
-	offset := int64(order.Uint32(header[4:]))
-	position := int64(8)
-	var seen map[uint32]bool
 	var pages []TIFFLayout
 	var fallback []TIFFLayout
 	var pendingMask *TIFFLayout
-	for offset != 0 {
-		if seen != nil && seen[uint32(offset)] {
-			return nil, fmt.Errorf("cyclic TIFF directory chain")
-		}
-		layout, end, err := readTIFFDirectory(ctx, input, order, offset, position)
-		if err != nil {
-			return nil, err
-		}
+	if err := scanTIFFDirectoriesContext(ctx, input, func(layout TIFFLayout, _ int) error {
 		if layout.mask {
 			if !layout.Reduced {
 				maskCopy := layout
@@ -465,15 +443,8 @@ func ReadTIFFLayoutsContext(ctx context.Context, input io.Reader) ([]TIFFLayout,
 		} else {
 			fallback = append(fallback, layout)
 		}
-		if layout.Next != 0 {
-			if seen == nil {
-				seen = make(map[uint32]bool)
-			}
-			seen[uint32(offset)] = true
-		}
-		offset, position = int64(layout.Next), end
-	}
-	if err := ctx.Err(); err != nil {
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	if len(pages) == 0 && len(fallback) > 0 {
@@ -496,7 +467,7 @@ func ReadTIFFLayoutsContext(ctx context.Context, input io.Reader) ([]TIFFLayout,
 	return pages, nil
 }
 
-// EncodeMultiPageTIFFContext 将一张或多张图像编码为标准单页或多页TIFF文件
+// EncodeMultiPageTIFFContext 将一张或多张图像以两页滑动窗口流式编码为标准单页或多页TIFF文件
 // 入参: ctx 取消上下文, w 输出目标流, pages 有序图像切片, opt 可选TIFF编码参数
 // 返回: error 编码、写入或取消错误
 func EncodeMultiPageTIFFContext(ctx context.Context, w io.Writer, pages []image.Image, opt *tiff.Options) error {
@@ -523,84 +494,94 @@ func EncodeMultiPageTIFFContext(ctx context.Context, w io.Writer, pages []image.
 		order      binary.ByteOrder
 		baseOffset uint32
 	}
-	items := make([]pagePayload, len(pages))
 	var cursor uint64 = 8
-	for i, img := range pages {
+	var baseOrder binary.ByteOrder
+	encodeOne := func(img image.Image) (pagePayload, error) {
 		if err := ctx.Err(); err != nil {
-			return err
+			return pagePayload{}, err
 		}
 		var buf bytes.Buffer
 		if err := tiff.Encode(&buf, img, opt); err != nil {
-			return err
+			return pagePayload{}, err
 		}
 		raw := buf.Bytes()
 		if len(raw) < 12 || !IsTIFF(raw) {
-			return fmt.Errorf("invalid encoded TIFF page")
+			return pagePayload{}, fmt.Errorf("invalid encoded TIFF page")
 		}
 		var order binary.ByteOrder = binary.LittleEndian
 		if raw[0] == 'M' {
 			order = binary.BigEndian
 		}
-		if i > 0 && (order == binary.BigEndian) != (items[0].order == binary.BigEndian) {
-			return fmt.Errorf("inconsistent TIFF byte order")
+		if baseOrder == nil {
+			baseOrder = order
+		} else if (order == binary.BigEndian) != (baseOrder == binary.BigEndian) {
+			return pagePayload{}, fmt.Errorf("inconsistent TIFF byte order")
 		}
 		if cursor%2 == 1 {
 			cursor++
 		}
 		body := bytes.Clone(raw[8:])
 		if cursor+uint64(len(body)) > uint64(^uint32(0)) {
-			return fmt.Errorf("multi-page TIFF size exceeds 4GiB limit")
+			return pagePayload{}, fmt.Errorf("multi-page TIFF size exceeds 4GiB limit")
 		}
 		origIFDOff := order.Uint32(raw[4:8])
-		if origIFDOff < 8 {
-			return fmt.Errorf("invalid TIFF IFD offset")
+		if origIFDOff < 8 || uint64(origIFDOff) > uint64(len(body))+8 {
+			return pagePayload{}, fmt.Errorf("invalid TIFF IFD offset")
 		}
-		items[i] = pagePayload{
+		p := pagePayload{
 			body:       body,
 			origIFDOff: origIFDOff,
 			order:      order,
 			baseOffset: uint32(cursor),
 		}
 		cursor += uint64(len(body))
+		return p, nil
 	}
-	for i := range items {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var nextIFD uint32
-		if i+1 < len(items) {
-			nextIFD = items[i+1].baseOffset + (items[i+1].origIFDOff - 8)
-		}
-		if err := relocateSingleTIFFPage(items[i].body, items[i].order, items[i].origIFDOff, items[i].baseOffset, nextIFD); err != nil {
-			return err
-		}
+	cur, err := encodeOne(pages[0])
+	if err != nil {
+		return err
 	}
 	var header [8]byte
-	if items[0].order == binary.BigEndian {
+	if cur.order == binary.BigEndian {
 		copy(header[:4], "MM\x00\x2a")
 	} else {
 		copy(header[:4], "II\x2a\x00")
 	}
-	firstIFD := items[0].baseOffset + (items[0].origIFDOff - 8)
-	items[0].order.PutUint32(header[4:8], firstIFD)
+	firstIFD := cur.baseOffset + (cur.origIFDOff - 8)
+	cur.order.PutUint32(header[4:8], firstIFD)
 	if _, err := w.Write(header[:]); err != nil {
 		return err
 	}
 	var written uint64 = 8
-	for i := range items {
-		if err := ctx.Err(); err != nil {
+	writePage := func(p pagePayload, nextIFD uint32) error {
+		if err := relocateSingleTIFFPage(p.body, p.order, p.origIFDOff, p.baseOffset, nextIFD); err != nil {
 			return err
 		}
-		if written < uint64(items[i].baseOffset) {
+		if written < uint64(p.baseOffset) {
 			if _, err := w.Write([]byte{0}); err != nil {
 				return err
 			}
 			written++
 		}
-		if _, err := w.Write(items[i].body); err != nil {
+		if _, err := w.Write(p.body); err != nil {
 			return err
 		}
-		written += uint64(len(items[i].body))
+		written += uint64(len(p.body))
+		return nil
+	}
+	for i := 1; i < len(pages); i++ {
+		next, err := encodeOne(pages[i])
+		if err != nil {
+			return err
+		}
+		nextIFD := next.baseOffset + (next.origIFDOff - 8)
+		if err := writePage(cur, nextIFD); err != nil {
+			return err
+		}
+		cur = next
+	}
+	if err := writePage(cur, 0); err != nil {
+		return err
 	}
 	return ctx.Err()
 }

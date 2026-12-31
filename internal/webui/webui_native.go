@@ -1676,7 +1676,7 @@ func scrubNativeCallSecrets(name string, args []any) {
 		for i := 1; i < len(args); i++ {
 			scrubNativeSecretBytes(args[i])
 		}
-	case "ofdgoExportDocument", "ofdgoExportPage", "ofdgoSaveDocument", "ofdgoSaveSnapshot":
+	case "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportVersion", "ofdgoSaveDocument", "ofdgoSaveSnapshot":
 		for _, arg := range args {
 			if m, ok := arg.(map[string]any); ok {
 				scrubNativeSecretBytes(m)
@@ -5041,7 +5041,7 @@ func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit fun
 		stopTrack()
 		e.saves.Done()
 	}()
-	snapshot, sourceCert, sourcePwd := e.takeSaveSnapshotWithMeta()
+	snapshot, sourceCert, sourcePwd, renderCfg := e.takeSaveSnapshotWithMeta()
 	if snapshot == nil {
 		clear(sourcePwd)
 		return nativeFailure(fmt.Errorf("save snapshot is not prepared"))
@@ -5052,6 +5052,7 @@ func (e *NativeEngine) runSaveSnapshot(ctx context.Context, args []any, emit fun
 	output.currentEditor = snapshot
 	output.saveSnapshotKeepPwd = sourcePwd
 	output.saveSnapshotSourceCert = sourceCert
+	output.saveSnapshotRender = renderCfg
 	defer output.Close()
 	return output.call(ctx, "ofdgoSaveDocument", args, emit, direct)
 }
@@ -7030,8 +7031,8 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		}
 		saving := name == "ofdgoSaveDocument" || name == "ofdgoSaveSigned"
 		var indices, compression any
-		if (name == "ofdgoSaveDocument" && len(args) > 0) || (name == "ofdgoExportVersion" && len(args) > 1) {
-			if m, ok := args[len(args)-1].(map[string]any); ok && (m["mode"] != nil || m["compression"] != nil || m["contentMode"] != nil || m["dpi"] != nil || m["keepPassword"] != nil || m["outputPassword"] != nil || hasOOXOpenOption(platformValueOf(m))) {
+		if (name == "ofdgoSaveDocument" && len(args) > 1) || (name == "ofdgoExportVersion" && len(args) > 1) {
+			if m, ok := args[len(args)-1].(map[string]any); ok {
 				compression = m
 				args = args[:len(args)-1]
 			}
@@ -7064,13 +7065,6 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 			}
 		} else if name == "ofdgoExportPage" || name == "ofdgoExportDocument" {
 			args = append(args, checkpoint)
-		} else if name != "ofdgoPrintPDF" && name != "ofdgoPrintHTML" && name != "ofdgoExportVersion" {
-			for _, arg := range args {
-				if m, ok := arg.(map[string]any); ok && m["mode"] != nil {
-					args = append(args, checkpoint)
-					break
-				}
-			}
 		}
 	}
 	return args, nil

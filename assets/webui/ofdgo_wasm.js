@@ -365,22 +365,25 @@ function collectCallSecrets(name, args) {
 		}
 	}
 	else if (name === "ofdgoSetEncryption") collectSecretBuffers(args[0], out);
-	else if (name === "ofdgoExportDocument" || name === "ofdgoExportPage" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot") {
+	else if (name === "ofdgoExportDocument" || name === "ofdgoExportPage" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSnapshot") {
 		for (const arg of args) {
-			if (arg && typeof arg === "object" && !Array.isArray(arg) && !ArrayBuffer.isView(arg) && !(arg instanceof Blob)) {
-				collectSecretBuffers(arg, out);
-			}
+			if (isPlainOptionsObject(arg)) collectSecretBuffers(arg, out);
 		}
+	} else if (name === "ofdgoToolMerge" || name === "ofdgoToolStitch") {
+		if (Array.isArray(args[0])) {
+			for (let i = 0; i < args[0].length; i++) collectSecretBuffers(args[0][i], out);
+		}
+		collectSecretBuffers(args[1], out);
+	} else if (name === "ofdgoToolProbe" || name === "ofdgoToolSplit" || name === "ofdgoToolExtract") {
+		collectSecretBuffers(args[1], out);
+	} else if (name === "ofdgoToolThumb") {
+		collectSecretBuffers(args[2], out);
 	}
 	return out;
 }
 
-function isSaveExportOptions(value) {
-	if (!value || typeof value !== "object" || Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof Blob) return false;
-	for (const key of ["mode", "compression", "contentMode", "dpi", "keepPassword", "outputPassword", "html", "htmlMode", "htmlTitle", "htmlLang", "htmlIncludeOutline", "htmlIncludeNotes", "htmlInteractiveAnimations", "htmlAutoPlayMs", "htmlTextAsPath", "htmlEmbed", "ooxImport", "ooxExcelFitToWidth", "ooxExcelAutoLandscape", "ooxExcelShowGridLines", "ooxExcelEvaluateAutoFilter", "ooxExcelEvaluateFormulasOnOpen", "ooxSourceFileName", "ooxSheetFilter", "ooxIncludeNotesSlides", "excelFitToWidth", "excelAutoLandscape", "excelShowGridLines", "excelEvaluateAutoFilter", "excelEvaluateFormulasOnOpen", "sourceFileName", "sheetFilter", "includeNotesSlides", "revisionMode", "ooxRevisionMode", "showComments", "ooxShowComments", "skipHiddenSlides", "fallbackRasterDPI", "ooxLayout", "ooxEmbedFonts", "ooxPreserveVectors", "transparentBackground", "jpegQuality", "minQuality", "maxSide", "maxBytes", "allowJpegFallback", "svgPathMerge"]) {
-		if (value[key] !== undefined) return true;
-	}
-	return false;
+function isPlainOptionsObject(value) {
+	return Boolean(value && typeof value === "object" && !Array.isArray(value) && !ArrayBuffer.isView(value) && !(value instanceof Blob));
 }
 
 function collectTransferables(data) {
@@ -417,7 +420,16 @@ function collectTransferables(data) {
 	const images = data.images;
 	if (Array.isArray(images)) {
 		for (let i = 0; i < images.length; i++) {
-			if (images[i]) addView(images[i], "bytes");
+			if (images[i]) {
+				addView(images[i], "bytes");
+				addView(images[i], "thumb");
+			}
+		}
+	}
+	const files = data.files;
+	if (Array.isArray(files)) {
+		for (let i = 0; i < files.length; i++) {
+			if (files[i]) addView(files[i], "bytes");
 		}
 	}
 	const fonts = data.fonts;
@@ -786,7 +798,7 @@ async function handleMessage(engine, { id, name, args }) {
 				const file = destination?.fileHandle || destination;
 				saveFile = file;
 				saveStamp = destination?.saveStamp;
-				const compression = (saving && name !== "ofdgoSaveSigned" || name === "ofdgoExportVersion") && isSaveExportOptions(args.at(-1)) ? args.pop() : null;
+				const compression = ((saving && name !== "ofdgoSaveSigned" && args.length > 1) || (name === "ofdgoExportVersion" && args.length > 1)) && isPlainOptionsObject(args.at(-1)) ? args.pop() : null;
 				const indices = saving ? args.shift() : null;
 				if (file) output = await file.createWritable();
 				throwIfAborted();
@@ -827,7 +839,7 @@ async function handleMessage(engine, { id, name, args }) {
 					if (compression || name === "ofdgoSaveSnapshot") args.push(indices, compression || {mode: 0}, done => finish(done));
 					else if (indices != null) args.push(indices);
 				}
-				if (!saving && name !== "ofdgoPrintPDF" && name !== "ofdgoPrintHTML" && name !== "ofdgoExportVersion" && args.some(isSaveExportOptions)) args.push(done => finish(done));
+				if (name === "ofdgoExportPage" || name === "ofdgoExportDocument") args.push(done => finish(done));
 			}
 		}
 		if ((engine.convertingSource || engine.hasSource && name === "ofdgoSaveDocument") && name !== "ofdgoOpenSource" && name !== "ofdgoSaveSnapshot") {

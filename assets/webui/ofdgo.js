@@ -590,7 +590,7 @@ function ensureToolFeature() {
 		toolFeature = mountSpliceFeature({
 			hasCurrentDocument: () => Boolean(documentTab()?.state?.doc && !documentTab()?.closed),
 			getCurrentDocumentFile: () => getTabDocumentFile(documentTab()),
-			downloadBytes,
+			downloadBytes: (bytes, mime, name) => nativeHost ? nativeHost.download(bytes, mime, name) : downloadBytes(bytes, mime, name),
 			openBytesInTab,
 			releaseNative: files => releaseNative(files),
 			detachOther: () => documentDialogs?.detachOther(el.splicePanel),
@@ -17586,6 +17586,7 @@ function updateBatchControls() {
 	setHidden(batchElements.ContentRow, !hasContent);
 	setDisabled(batchElements.Content, batch.running || !hasContent);
 	setHidden(batchElements.FontRow, !hasOFD);
+	setDisabled(batchElements.FontMode, batch.running || !hasOFD);
 	setHidden(batchElements.OOXLayoutRow, !hasOOX);
 	setDisabled(batchElements.OOXLayout, batch.running || !hasOOX);
 	setHidden(batchElements.HTMLModeRow, !hasHTML);
@@ -17612,7 +17613,9 @@ function updateBatchControls() {
 	setDisabled(batchElements.Cancel, batch.canceled);
 	setText(batchElements.Close, batch.running ? "收起" : "关闭");
 	setText(batchElements.Count, batch.items.length ? `${batch.items.length}个文件` : "");
-	setHidden(batchElements.DPIRow, !targets.some(batchUsesDPI));
+	const usesDPI = targets.some(batchUsesDPI);
+	setHidden(batchElements.DPIRow, !usesDPI);
+	setDisabled(batchElements.DPI, batch.running || !usesDPI);
 	setText(batchElements.DPIValue, batchElements.DPI.value);
 	setToggleAttr(batchElements.Button, "data-running", batch.running);
 	syncBatchOptionsGrid();
@@ -18008,7 +18011,7 @@ async function runBatch() {
 								}
 								const isOfficeSource = OFFICE_ALL_EXT_RE.test(item.file.name || "");
 								const isOFDSource = /\.ofd$/i.test(item.file.name || "");
-								const isSameOFD = isOFDSource && format.value === "ofd";
+								const isSameOFD = isOFDSource && format.value === "ofd" && batchContentMode === "vector";
 								const canKeepCert = (isOfficeSource || (!isOFDSource && err.code !== "pdfPassword")) && isOOXExportFormat(format.value) && Boolean(credentials.key?.length && isRSACertificateBytes(credentials.certificate));
 								const keepPasswordFormat = (PASSWORD_EXPORT_FORMATS.has(format.value) && Boolean(credentials.password?.length)) || canKeepCert;
 								const preservesEncryption = isSameOFD || keepPasswordFormat;
@@ -18032,7 +18035,7 @@ async function runBatch() {
 							if (!options.credentials || batch.canceled) throw new DOMException("已取消转换", "AbortError");
 							const isOfficeSource = OFFICE_ALL_EXT_RE.test(item.file.name || "");
 							const isOFDSource = /\.ofd$/i.test(item.file.name || "");
-							const isSameOFD = isOFDSource && format.value === "ofd";
+							const isSameOFD = isOFDSource && format.value === "ofd" && batchContentMode === "vector";
 							const canKeepCert = (isOfficeSource || (!isOFDSource && err.code !== "pdfPassword")) && isOOXExportFormat(format.value) && Boolean(options.credentials.key?.length && isRSACertificateBytes(options.credentials.certificate));
 							options.keepPassword = !isSameOFD && ((PASSWORD_EXPORT_FORMATS.has(format.value) && Boolean(options.credentials.password?.length)) || canKeepCert);
 						}
@@ -18411,27 +18414,19 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			const htmlMode = overrideOptions?.htmlMode || (fromExportPanel ? el.exportHTMLMode?.value : "") || "auto";
 			extraExport.htmlMode = htmlMode;
 			if (typeof overrideOptions?.includeOutline === "boolean") extraExport.htmlIncludeOutline = overrideOptions.includeOutline;
-			else if (typeof overrideOptions?.htmlIncludeOutline === "boolean") extraExport.htmlIncludeOutline = overrideOptions.htmlIncludeOutline;
 			else if (fromExportPanel) {
 				const htmlOutlineChoice = el.exportHTMLOutline?.value || "auto";
 				if (htmlOutlineChoice === "true") extraExport.htmlIncludeOutline = true;
 				else if (htmlOutlineChoice === "false") extraExport.htmlIncludeOutline = false;
 			}
 			if (typeof overrideOptions?.htmlTitle === "string" && overrideOptions.htmlTitle.trim()) extraExport.htmlTitle = overrideOptions.htmlTitle.trim();
-			else if (typeof overrideOptions?.title === "string" && overrideOptions.title.trim()) extraExport.htmlTitle = overrideOptions.title.trim();
 			if (typeof overrideOptions?.htmlLang === "string" && overrideOptions.htmlLang.trim()) extraExport.htmlLang = overrideOptions.htmlLang.trim();
-			else if (typeof overrideOptions?.lang === "string" && overrideOptions.lang.trim()) extraExport.htmlLang = overrideOptions.lang.trim();
-			if (typeof overrideOptions?.interactiveAnimations === "boolean" || overrideOptions?.interactiveAnimations === "auto") extraExport.htmlInteractiveAnimations = overrideOptions.interactiveAnimations;
-			else if (typeof overrideOptions?.htmlInteractiveAnimations === "boolean" || overrideOptions?.htmlInteractiveAnimations === "auto") extraExport.htmlInteractiveAnimations = overrideOptions.htmlInteractiveAnimations;
+			if (typeof overrideOptions?.interactiveAnimations === "boolean") extraExport.htmlInteractiveAnimations = overrideOptions.interactiveAnimations;
 			if (typeof overrideOptions?.includeNotes === "boolean") extraExport.htmlIncludeNotes = overrideOptions.includeNotes;
-			else if (typeof overrideOptions?.htmlIncludeNotes === "boolean") extraExport.htmlIncludeNotes = overrideOptions.htmlIncludeNotes;
 			else if (fromExportPanel && isPPTXSource && el.exportOOXIncludeNotesSlides?.checked) extraExport.htmlIncludeNotes = true;
-			if (typeof overrideOptions?.embed === "boolean") extraExport.htmlEmbed = overrideOptions.embed;
-			else if (typeof overrideOptions?.htmlEmbed === "boolean") extraExport.htmlEmbed = overrideOptions.htmlEmbed;
+			if (typeof overrideOptions?.htmlEmbed === "boolean") extraExport.htmlEmbed = overrideOptions.htmlEmbed;
 			if (Number.isInteger(overrideOptions?.htmlAutoPlayMs) && overrideOptions.htmlAutoPlayMs >= 0) extraExport.htmlAutoPlayMs = overrideOptions.htmlAutoPlayMs;
-			else if (Number.isInteger(overrideOptions?.autoPlayMs) && overrideOptions.autoPlayMs >= 0) extraExport.htmlAutoPlayMs = overrideOptions.autoPlayMs;
 			if (typeof overrideOptions?.htmlTextAsPath === "boolean") extraExport.htmlTextAsPath = overrideOptions.htmlTextAsPath;
-			else if (typeof overrideOptions?.textAsPath === "boolean") extraExport.htmlTextAsPath = overrideOptions.textAsPath;
 		}
 		if (typeof overrideOptions?.skipHiddenSlides === "boolean") extraExport.skipHiddenSlides = overrideOptions.skipHiddenSlides;
 		else if (!saving && fromExportPanel && isPPTXSource && el.exportSkipHiddenSlides?.checked) extraExport.skipHiddenSlides = true;
@@ -25217,13 +25212,15 @@ async function flushAIBatch(tab, end = false) {
 async function getTabDocumentFile(targetTab = documentTab()) {
 	if (!targetTab || targetTab.closed || !targetTab.state?.doc) return null;
 	const targetState = targetTab.state;
-	const needSnapshot = Boolean(targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
+	const isEncrypted = Boolean(targetState.doc?.encryption?.encrypted);
+	const needSnapshot = Boolean(isEncrypted || targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
 	if (needSnapshot) {
 		if (isForegroundDocument(targetTab) && canvasEditor?.input) {
 			await commitPendingEdit(targetTab).catch(() => {});
 		}
 		if (targetTab.closed || !targetTab.state?.doc) return null;
-		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, { mode: 0 }, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
+		const saveOpts = isEncrypted ? { mode: 0, keepPassword: false } : { mode: 0 };
+		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
 		const blob = saved?.blob || saved?.bytes;
 		if (!blob) return null;
 		const outName = `${baseFileName(targetState.fileName || targetState.doc?.title || "未命名")}.ofd`;

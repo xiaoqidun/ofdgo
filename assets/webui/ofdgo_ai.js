@@ -5869,26 +5869,18 @@ const AI_TOOLS = [
 			}
 			if (isHTML) {
 				options.htmlMode = htmlMode;
-				const rawTitle = typeof args.htmlTitle === "string" ? args.htmlTitle : (typeof args.title === "string" ? args.title : "");
-				if (rawTitle.trim()) options.htmlTitle = rawTitle.trim();
-				const rawLang = typeof args.htmlLang === "string" ? args.htmlLang : (typeof args.lang === "string" ? args.lang : "");
-				if (rawLang.trim()) options.htmlLang = rawLang.trim();
+				if (typeof args.htmlTitle === "string" && args.htmlTitle.trim()) options.htmlTitle = args.htmlTitle.trim();
+				if (typeof args.htmlLang === "string" && args.htmlLang.trim()) options.htmlLang = args.htmlLang.trim();
 				if (typeof args.includeOutline === "boolean") options.includeOutline = args.includeOutline;
-				else if (typeof args.htmlIncludeOutline === "boolean") options.includeOutline = args.htmlIncludeOutline;
 				if (typeof args.includeNotes === "boolean") options.includeNotes = args.includeNotes;
-				else if (typeof args.htmlIncludeNotes === "boolean") options.includeNotes = args.htmlIncludeNotes;
-				if (typeof args.interactiveAnimations === "boolean" || args.interactiveAnimations === "auto") options.interactiveAnimations = args.interactiveAnimations;
-				else if (typeof args.htmlInteractiveAnimations === "boolean" || args.htmlInteractiveAnimations === "auto") options.interactiveAnimations = args.htmlInteractiveAnimations;
-				const rawAutoPlay = args.htmlAutoPlayMs !== undefined ? args.htmlAutoPlayMs : args.autoPlayMs;
-				if (rawAutoPlay !== undefined && rawAutoPlay !== null) {
-					const ms = Number(rawAutoPlay);
-					if (!Number.isInteger(ms) || ms < 0) throw new Error(`无效的HTML自动播放间隔：${rawAutoPlay}`);
+				if (typeof args.interactiveAnimations === "boolean") options.interactiveAnimations = args.interactiveAnimations;
+				if (args.htmlAutoPlayMs !== undefined && args.htmlAutoPlayMs !== null) {
+					const ms = Number(args.htmlAutoPlayMs);
+					if (!Number.isInteger(ms) || ms < 0) throw new Error(`无效的HTML自动播放间隔：${args.htmlAutoPlayMs}`);
 					options.htmlAutoPlayMs = ms;
 				}
 				if (typeof args.htmlTextAsPath === "boolean") options.htmlTextAsPath = args.htmlTextAsPath;
-				else if (typeof args.textAsPath === "boolean") options.htmlTextAsPath = args.textAsPath;
 				if (typeof args.htmlEmbed === "boolean") options.htmlEmbed = args.htmlEmbed;
-				else if (typeof args.embed === "boolean") options.htmlEmbed = args.embed;
 			}
 			if (typeof args.skipHiddenSlides === "boolean") options.skipHiddenSlides = args.skipHiddenSlides;
 			if (args.ooxExcelFitToWidth !== undefined && args.ooxExcelFitToWidth !== null) {
@@ -6093,8 +6085,13 @@ const AI_TOOLS = [
 			const format = String(args.format || "ofd").trim().toLowerCase();
 			if (!["ofd", "pdf", "xps", "oxps", "tiff", "jxr", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const structure = String(args.structure || "single").trim().toLowerCase();
+			if (!["single", "multi"].includes(structure)) throw new Error(`无效的合并结构：${structure}`);
 			const outlineMode = String(args.outlineMode || "filename").trim().toLowerCase();
+			if (!["filename", "keep", "none"].includes(outlineMode)) throw new Error(`无效的目录策略：${outlineMode}`);
 			const paper = String(args.paper || "keep").trim().toLowerCase();
+			if (!["keep", "a4", "a3", "a5"].includes(paper)) throw new Error(`无效的纸张规格：${paper}`);
+			const outPwd = typeof args.outputPassword === "string" ? args.outputPassword : "";
+			if (outPwd && format !== "ofd" && format !== "pdf") throw new Error(`目标格式${format.toUpperCase()}不支持口令加密`);
 			const items = selected.map(t => ({ name: t.name, input: t.file }));
 			const res = await ctx.callTool("ofdgoToolMerge", [items, {
 				format,
@@ -6103,7 +6100,7 @@ const AI_TOOLS = [
 				paper: { preset: paper },
 				padEvenPages: Boolean(args.padEvenPages),
 				continuousPageNumbers: Boolean(args.continuousPageNumbers),
-				outputPassword: typeof args.outputPassword === "string" ? args.outputPassword : "",
+				outputPassword: outPwd,
 				allowDecrypted: true,
 			}]);
 			const baseName = String(selected[0].name || "合并文档").replace(/\.[^.]+$/, "");
@@ -6149,6 +6146,8 @@ const AI_TOOLS = [
 			if (!["ranges", "pages", "parts", "outline", "size", "parity", "tile", "docs"].includes(mode)) throw new Error(`无效的拆分方式：${mode}`);
 			const format = String(args.format || "same").trim().toLowerCase();
 			if (!["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			const tilePreset = String(args.tilePreset || "2x1").trim().toLowerCase();
+			if (mode === "tile" && !["2x1", "1x2", "2x2", "3x3", "a4", "a3"].includes(tilePreset)) throw new Error(`无效的切片规格：${tilePreset}`);
 			const planOnly = Boolean(args.planOnly);
 			const res = await ctx.callTool("ofdgoToolSplit", [file, {
 				mode,
@@ -6159,10 +6158,11 @@ const AI_TOOLS = [
 				partCount: Number(args.partCount) > 0 ? Number(args.partCount) : 2,
 				outlineLevel: Number(args.outlineLevel) > 0 ? Number(args.outlineLevel) : 1,
 				maxMB: Number(args.maxMB) > 0 ? Number(args.maxMB) : 10,
-				tilePreset: String(args.tilePreset || "2x1").trim().toLowerCase(),
+				tilePreset,
 				naming: typeof args.naming === "string" && args.naming.trim() ? args.naming.trim() : "{名称}_{序号}",
 				planOnly,
 				archive: !planOnly,
+				allowDecrypted: true,
 			}]);
 			if (planOnly) {
 				const plans = Array.isArray(res?.plans) ? res.plans : [];
@@ -6202,6 +6202,11 @@ const AI_TOOLS = [
 			if (!["ofd", "pdf", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const paper = String(args.paper || "a4").trim().toLowerCase();
 			if (!["image", "a4", "a3", "a5"].includes(paper)) throw new Error(`无效的纸张规格：${paper}`);
+			const cutLine = String(args.cutLine || "dashed").trim().toLowerCase();
+			if (!["none", "dashed", "border"].includes(cutLine)) throw new Error(`无效的裁线样式：${cutLine}`);
+			const cols = args.columns !== undefined ? Number(args.columns) : 2;
+			const rows = args.rows !== undefined ? Number(args.rows) : 2;
+			if (!Number.isInteger(cols) || cols < 1 || cols > 24 || !Number.isInteger(rows) || rows < 1 || rows > 24) throw new Error("行列数须为1至24的整数");
 			const baseName = String(file.name || "拼图").replace(/\.[^.]+$/, "");
 			const res = await ctx.callTool("ofdgoToolStitch", [[{
 				name: file.name,
@@ -6211,19 +6216,19 @@ const AI_TOOLS = [
 				name: baseName,
 				layout,
 				format,
-				columns: Number(args.columns) > 0 ? Number(args.columns) : 2,
-				rows: Number(args.rows) > 0 ? Number(args.rows) : 2,
-				cutLine: String(args.cutLine || "dashed").trim().toLowerCase(),
+				columns: cols,
+				rows,
+				cutLine,
 				dpi: Number(args.dpi) > 0 ? Number(args.dpi) : 300,
 				paper: { preset: paper },
 			}]);
 			const outName = `${baseName}_拼图.${res.extension || format}`;
-			const openInTab = Boolean(args.openInTab) && ["ofd", "pdf"].includes(res.format || format);
+			const openInTab = Boolean(args.openInTab) && !res.archive && ["ofd", "pdf"].includes(res.format || format);
 			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, outName);
 			else await ctx.downloadBytes(res.bytes, res.mime, outName);
 			return {
 				detail: `${String(res.format || format).toUpperCase()}、共${res.pages || 1}页`,
-				result: { ok: true, layout, format: res.format || format, pages: res.pages || 1, fileName: outName, openedInTab: openInTab },
+				result: { ok: true, layout, format: res.format || format, archive: Boolean(res.archive), pages: res.pages || 1, fileName: outName, openedInTab: openInTab },
 			};
 		},
 	},
@@ -6256,6 +6261,9 @@ const AI_TOOLS = [
 				? ["raw", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"]
 				: ["png", "jpg", "svg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"];
 			if (!allowedFormats.includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			const rawColorMode = String(args.colorMode || "color").trim().toLowerCase();
+			if (!["color", "gray", "mono", "alpha"].includes(rawColorMode)) throw new Error(`无效的色彩模式：${rawColorMode}`);
+			const colorMode = format === "jb2" ? "mono" : ((format === "jpg" || format === "bmp") && rawColorMode === "alpha" ? "color" : rawColorMode);
 			const res = await ctx.callTool("ofdgoToolExtract", [file, {
 				mode,
 				inspectOnly,
@@ -6265,7 +6273,7 @@ const AI_TOOLS = [
 				deduplicate: args.deduplicate !== false,
 				minPx: Number(args.minPx) > 0 ? Number(args.minPx) : 0,
 				dpi: Number(args.dpi) > 0 ? Number(args.dpi) : 300,
-				colorMode: String(args.colorMode || "color").trim().toLowerCase(),
+				colorMode,
 				archive: !inspectOnly,
 			}]);
 			if (inspectOnly) {
@@ -6277,13 +6285,15 @@ const AI_TOOLS = [
 					height: it.height,
 					bytes: it.bytes,
 					pages: it.pages,
+					occurrences: it.occurrences,
 				}));
 				return { detail: `共${images.length}张`, result: { ok: true, mode, count: images.length, images } };
 			}
+			const count = Number(res?.count) || 0;
 			const baseName = String(file.name || "图片").replace(/\.[^.]+$/, "");
 			const zipName = `${baseName}_${mode === "embedded" ? "原图" : "出图"}.zip`;
-			if (res?.bytes) await ctx.downloadBytes(res.bytes, "application/zip", zipName);
-			return { detail: `共${res?.count || 0}张`, result: { ok: true, mode, count: res?.count || 0, fileName: zipName } };
+			if (count > 0 && res?.bytes) await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+			return { detail: `共${count}张`, result: { ok: true, mode, count, ...(count > 0 ? { fileName: zipName } : {}) } };
 		},
 	},
 ];

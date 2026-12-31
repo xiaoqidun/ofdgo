@@ -84,13 +84,6 @@ func jxrDecodeOptionsContext(ctx context.Context, workers int, warning func(jxrg
 	return &jxrgo.DecodeOptions{Workers: max(0, workers), Limits: jxrLimits(ctx), Warning: warning}
 }
 
-// jxrDecodeOptions 构造带可选警告回调与无硬截断策略的JPEG XR解码配置
-// 入参: workers 最大并发协程数，0表示自动, warning 非标准恢复警告回调
-// 返回: *jxrgo.DecodeOptions 解码配置
-func jxrDecodeOptions(workers int, warning func(jxrgo.Diagnostic)) *jxrgo.DecodeOptions {
-	return jxrDecodeOptionsContext(context.Background(), workers, warning)
-}
-
 // selectPrimaryJXR 定位JPEG XR容器中的唯一非预览主图，与单页TIFF约束一致
 // 入参: ctx 取消上下文, dec 根解码器
 // 返回: *jxrgo.Decoder 主图解码器, bool 是否需调用方关闭, jxrgo.Info 主图元数据, error 多页或读取错误
@@ -491,16 +484,35 @@ func jxrRasterFromImage(ctx context.Context, src image.Image, imageType jxrgo.Im
 			return nil, err
 		}
 		row := make([]byte, w*3)
+		rgbaImg, isRGBA := src.(*image.RGBA)
+		nrgbaImg, isNRGBA := src.(*image.NRGBA)
 		for y := range h {
 			if y&63 == 0 {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
 			}
-			for x := range w {
-				c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-				p := x * 3
-				row[p], row[p+1], row[p+2] = c.R, c.G, c.B
+			switch {
+			case isRGBA:
+				off := (b.Min.Y+y-rgbaImg.Rect.Min.Y)*rgbaImg.Stride + (b.Min.X-rgbaImg.Rect.Min.X)*4
+				pix := rgbaImg.Pix[off : off+w*4]
+				for x := range w {
+					s, d := x*4, x*3
+					row[d], row[d+1], row[d+2] = pix[s], pix[s+1], pix[s+2]
+				}
+			case isNRGBA:
+				off := (b.Min.Y+y-nrgbaImg.Rect.Min.Y)*nrgbaImg.Stride + (b.Min.X-nrgbaImg.Rect.Min.X)*4
+				pix := nrgbaImg.Pix[off : off+w*4]
+				for x := range w {
+					s, d := x*4, x*3
+					row[d], row[d+1], row[d+2] = pix[s], pix[s+1], pix[s+2]
+				}
+			default:
+				for x := range w {
+					c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+					p := x * 3
+					row[p], row[p+1], row[p+2] = c.R, c.G, c.B
+				}
 			}
 			if err := r.WriteRowRGB(y, row); err != nil {
 				return nil, err
@@ -525,16 +537,22 @@ func jxrRasterFromImage(ctx context.Context, src image.Image, imageType jxrgo.Im
 		return nil, err
 	}
 	row := make([]byte, w*4)
+	nrgbaImg, isNRGBA := src.(*image.NRGBA)
 	for y := range h {
 		if y&63 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		for x := range w {
-			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
-			p := x * 4
-			row[p], row[p+1], row[p+2], row[p+3] = c.R, c.G, c.B, c.A
+		if isNRGBA {
+			off := (b.Min.Y+y-nrgbaImg.Rect.Min.Y)*nrgbaImg.Stride + (b.Min.X-nrgbaImg.Rect.Min.X)*4
+			copy(row, nrgbaImg.Pix[off:off+w*4])
+		} else {
+			for x := range w {
+				c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+				p := x * 4
+				row[p], row[p+1], row[p+2], row[p+3] = c.R, c.G, c.B, c.A
+			}
 		}
 		if err := r.WriteRowNRGBA(y, row); err != nil {
 			return nil, err

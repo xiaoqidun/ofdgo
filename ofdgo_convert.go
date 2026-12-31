@@ -354,6 +354,11 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
 	}
 	isXPSOutput := format == FormatXPS || format == FormatOXPS
+	if options.ContentMode == ContentModeVector {
+		if rMode, hasMode := extractRendererContentMode(options.RendererOptions); hasMode {
+			options.ContentMode = rMode
+		}
+	}
 	if options.ContentMode > ContentModeMono {
 		return report, fmt.Errorf("invalid content mode %d", options.ContentMode)
 	}
@@ -593,7 +598,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		defer reader.Close()
 		encInfo := reader.Encryption()
-		if len(outPassword) == 0 && options.KeepPassword && !sameOFD && encInfo.Encrypted {
+		if len(outPassword) == 0 && options.KeepPassword && (!sameOFD || rasterDoc) && encInfo.Encrypted {
 			if !formatSupportsPasswordEncryption(format) {
 				return report, fmt.Errorf("cannot keep encryption when converting to %s: %w", format, ErrEncryptionPolicyRequired)
 			}
@@ -825,6 +830,13 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	if (format == FormatXPS || format == FormatOXPS) && report.InputFormat == FormatOFD && !options.ExtractDocument && options.VersionID == "" && options.DocumentIndex == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && reader.DocumentCount() > 1 {
 		report.Pages, err = renderMultiDocOFDToXPS(ctx, reader, format, bufferedOut, options, progress)
+		if err == nil && flushOut != nil {
+			err = flushOut()
+		}
+		return report, err
+	}
+	if rasterDoc && format == FormatOFD && !extractDoc && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && reader.DocumentCount() > 1 {
+		report.Pages, err = renderMultiDocRasterOFD(ctx, reader, bufferedOut, options, outPassword, progress)
 		if err == nil && flushOut != nil {
 			err = flushOut()
 		}
@@ -1216,52 +1228,62 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 	if err := progress("export", 0, totalPages); err != nil {
 		return 0, err
 	}
-	if options.ContentMode != ContentModeVector {
-		rasterEditors := make([]*Editor, 0, docCount)
-		rasterReaders := make([]*Reader, 0, docCount)
-		rasterRenderers := make([]*Renderer, 0, docCount)
-		defer func() {
-			for _, rr := range rasterRenderers {
-				_ = rr.Close()
-			}
-			for _, rd := range rasterReaders {
-				_ = rd.Close()
-			}
-			for _, ed := range rasterEditors {
-				_ = ed.Close()
-			}
-		}()
-		donePages := 0
-		for docIdx, r := range renderers {
-			baseDone := donePages
-			ed, bErr := r.buildRasterDocumentEditorContext(ctx, format, docPages[docIdx], func(completed, _ int) error {
-				return progress("export", baseDone+completed, totalPages)
-			})
-			if bErr != nil {
-				return 0, bErr
-			}
-			rasterEditors = append(rasterEditors, ed)
-			rd, rErr := ed.readerContext(ctx, nil)
-			if rErr != nil {
-				return 0, rErr
-			}
-			rasterReaders = append(rasterReaders, rd)
-			rr := NewRenderer(rd, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
-			rasterRenderers = append(rasterRenderers, rr)
-			rPages, pErr := rr.collectExportPages(ctx, nil)
-			if pErr != nil {
-				return 0, pErr
-			}
-			docPages[docIdx] = rPages
-			donePages += len(rPages)
-		}
-		renderers = rasterRenderers
-		options.Compression = CompressionOptions{}
-	}
 	if !isDefaultXPSBackend(renderers[0].backends.XPS) {
+		if options.ContentMode != ContentModeVector {
+			rasterEditors := make([]*Editor, 0, docCount)
+			rasterReaders := make([]*Reader, 0, docCount)
+			rasterRenderers := make([]*Renderer, 0, docCount)
+			defer func() {
+				for _, rr := range rasterRenderers {
+					_ = rr.Close()
+				}
+				for _, rd := range rasterReaders {
+					_ = rd.Close()
+				}
+				for _, ed := range rasterEditors {
+					_ = ed.Close()
+				}
+			}()
+			donePages := 0
+			for docIdx, r := range renderers {
+				baseDone := donePages
+				ed, bErr := r.buildRasterDocumentEditorContext(ctx, format, docPages[docIdx], func(completed, _ int) error {
+					return progress("export", baseDone+completed, totalPages)
+				})
+				if bErr != nil {
+					return 0, bErr
+				}
+				rasterEditors = append(rasterEditors, ed)
+				rd, rErr := ed.readerContext(ctx, nil)
+				if rErr != nil {
+					return 0, rErr
+				}
+				rasterReaders = append(rasterReaders, rd)
+				rr := NewRenderer(rd, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
+				rr.printing = r.printing
+				if options.Compression.Mode == CompressionLossless {
+					rr.SetCompression(CompressionOptions{Mode: CompressionLossless})
+				}
+				rasterRenderers = append(rasterRenderers, rr)
+				rPages, pErr := rr.collectExportPages(ctx, nil)
+				if pErr != nil {
+					return 0, pErr
+				}
+				docPages[docIdx] = rPages
+				donePages += len(rPages)
+			}
+			renderers = rasterRenderers
+			if options.Compression.Mode != CompressionLossless {
+				options.Compression = CompressionOptions{}
+			}
+		}
 		return renderMultiDocCustomXPS(ctx, xpsFormat, format, renderers, docPages, totalPages, writer, options, progress)
 	}
-	swOpts := xpsStreamWriteOptions(options.Compression, false)
+	streamComp := options.Compression
+	if options.ContentMode != ContentModeVector && streamComp.Mode != CompressionLossless {
+		streamComp = CompressionOptions{}
+	}
+	swOpts := xpsStreamWriteOptions(streamComp, false)
 	if reader != nil {
 		reader.runtime.applyXPSLimits(&swOpts.Limits)
 	}
@@ -1269,10 +1291,46 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 	if err != nil {
 		return 0, err
 	}
-	session := newXPSStreamSession(ctx, sw, nil, options.Compression)
+	session := newXPSStreamSession(ctx, sw, nil, streamComp)
 	defer session.close()
 	donePages := 0
 	for docIdx, r := range renderers {
+		if options.ContentMode != ContentModeVector {
+			baseDone := donePages
+			ed, bErr := r.buildRasterDocumentEditorContext(ctx, format, docPages[docIdx], func(completed, _ int) error {
+				return progress("export", baseDone+completed, totalPages)
+			})
+			if bErr != nil {
+				return 0, bErr
+			}
+			rd, rErr := ed.readerContext(ctx, nil)
+			if rErr != nil {
+				_ = ed.Close()
+				return 0, rErr
+			}
+			rr := NewRenderer(rd, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
+			rr.printing = r.printing
+			if streamComp.Mode == CompressionLossless {
+				rr.SetCompression(streamComp)
+			}
+			rPages, pErr := rr.collectExportPages(ctx, nil)
+			if pErr != nil {
+				_ = rr.Close()
+				_ = rd.Close()
+				_ = ed.Close()
+				return 0, pErr
+			}
+			session.renderer = rr
+			writeErr := session.writeDocumentPages(ctx, rr, rPages, nil)
+			_ = rr.Close()
+			_ = rd.Close()
+			_ = ed.Close()
+			if writeErr != nil {
+				return 0, writeErr
+			}
+			donePages += len(rPages)
+			continue
+		}
 		session.renderer = r
 		err := session.writeDocumentPages(ctx, r, docPages[docIdx], func(completed, _ int) error {
 			return progress("export", donePages+completed, totalPages)
@@ -1288,6 +1346,111 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 		}
 	}
 	return totalPages, sw.Close(ctx)
+}
+
+// renderMultiDocRasterOFD 将多文档OFD的所有DocBody逐卷光栅化重封为保留全卷结构与元数据的纯图OFD
+// 入参: ctx 取消上下文, reader 多文档源阅读器, writer 输出流, options 转换选项, outPassword 可选输出口令, progress 进度回调
+// 返回: int 全包总页数, error 导出或取消错误
+func renderMultiDocRasterOFD(ctx context.Context, reader *Reader, writer io.Writer, options ConvertOptions, outPassword []byte, progress func(string, int, int) error) (int, error) {
+	if progress == nil {
+		progress = func(string, int, int) error { return nil }
+	}
+	docCount := reader.DocumentCount()
+	totalPages := 0
+	for docIdx := range docCount {
+		n, err := reader.DocumentPageCountContext(ctx, docIdx)
+		if err != nil {
+			return 0, err
+		}
+		totalPages += n
+	}
+	if err := progress("export", 0, totalPages); err != nil {
+		return 0, err
+	}
+	var merged *Editor
+	defer func() {
+		if merged != nil {
+			_ = merged.Close()
+		}
+	}()
+	donePages := 0
+	for docIdx := range docCount {
+		dr, err := reader.DocumentContext(ctx, docIdx)
+		if err != nil {
+			return 0, err
+		}
+		if options.PrimaryVersion {
+			primaryRd, pErr := dr.DocumentVersionContext(ctx, "")
+			_ = dr.Close()
+			if pErr != nil {
+				return 0, pErr
+			}
+			dr = primaryRd
+		}
+		r := NewRenderer(dr, options.RendererOptions...)
+		if err := r.compatibility.Validate(); err != nil {
+			_ = r.Close()
+			_ = dr.Close()
+			return 0, err
+		}
+		r.SetCompression(options.Compression)
+		r.SetContentMode(options.ContentMode)
+		if options.Backends != nil {
+			WithRenderBackends(*options.Backends)(r)
+		}
+		pages, pErr := r.collectExportPages(ctx, nil)
+		if pErr != nil {
+			_ = r.Close()
+			_ = dr.Close()
+			return 0, pErr
+		}
+		baseDone := donePages
+		subEd, bErr := r.buildRasterDocumentEditorContext(ctx, FormatOFD, pages, func(completed, _ int) error {
+			return progress("export", baseDone+completed, totalPages)
+		})
+		_ = r.Close()
+		_ = dr.Close()
+		if bErr != nil {
+			return 0, bErr
+		}
+		if merged == nil {
+			merged = subEd
+		} else {
+			subRd, rErr := subEd.readerContext(ctx, nil)
+			if rErr != nil {
+				_ = subEd.Close()
+				return 0, rErr
+			}
+			_, impErr := merged.ImportDocumentsContext(ctx, subRd, nil, merged.DocumentCount(), DocumentImportOptions{AllowDecrypted: true})
+			_ = subRd.Close()
+			_ = subEd.Close()
+			if impErr != nil {
+				return 0, impErr
+			}
+		}
+		donePages += len(pages)
+	}
+	if merged == nil {
+		return 0, fmt.Errorf("no pages found")
+	}
+	if merged.DocumentCount() > 0 {
+		if err := merged.SelectDocumentContext(ctx, 0); err != nil {
+			return 0, err
+		}
+	}
+	if len(outPassword) > 0 {
+		if err := merged.SetEncryption(&EncryptionOptions{Password: outPassword}); err != nil {
+			return 0, err
+		}
+	}
+	writeOpts := WriteOptions{}
+	if options.Compression.Mode == CompressionLossless {
+		writeOpts.Compression = CompressionOptions{Mode: CompressionLossless}
+	}
+	if _, err := merged.WriteToWithOptions(ctx, writer, writeOpts); err != nil {
+		return 0, err
+	}
+	return totalPages, nil
 }
 
 // renderMultiDocCustomXPS 使用自定义XPSBackend逐文档渲染并通过xpsgo.Compose合成为多文档XPS包
@@ -2518,6 +2681,24 @@ func extractRendererOutputPassword(opts []RendererOption) []byte {
 	clear(probe.outputPassword)
 	probe.outputPassword = nil
 	return pwd
+}
+
+// extractRendererContentMode 从RendererOptions中提取经WithContentMode设置的内容形态
+// 入参: opts 渲染器选项切片
+// 返回: ContentMode 提取到的内容形态, bool 是否被显式设置为非矢量或非法形态
+func extractRendererContentMode(opts []RendererOption) (ContentMode, bool) {
+	if len(opts) == 0 {
+		return ContentModeVector, false
+	}
+	var probe Renderer
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&probe)
+		}
+	}
+	clear(probe.outputPassword)
+	probe.outputPassword = nil
+	return probe.contentMode, probe.contentMode != ContentModeVector
 }
 
 // resolvePDFKeepPassword 在KeepPassword启用时按PDF真实加密态解析输出口令或拦截不可保留的加密转换

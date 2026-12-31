@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 
 	"github.com/xiaoqidun/ofdgo"
 )
@@ -97,22 +98,41 @@ func toolFilesToJS(files []toolFileOutput) []any {
 	return out
 }
 
-// toolOptionalInt 读取可选整数字段，缺省或非数字时返回默认值
+// toolRendererOptions 收集当前引擎已注册的字体目录与批量字体供拼拆渲染复用
+// 返回: []ofdgo.RendererOption 渲染器字体选项列表
+func (e *businessEngine) toolRendererOptions() []ofdgo.RendererOption {
+	var opts []ofdgo.RendererOption
+	if len(e.fontDirs) > 0 {
+		opts = append(opts, ofdgo.WithFontDirs(e.fontDirs...))
+	}
+	if e.batchFontFS != nil {
+		opts = append(opts, ofdgo.WithFontFS(e.batchFontFS))
+	}
+	return opts
+}
+
+// toolOptionalInt 读取可选整数字段，缺省、非数字或非有限值时返回默认值
 // 入参: v 平台参数值, fallback 默认值
 // 返回: int 整数结果
 func toolOptionalInt(v platformValue, fallback int) int {
 	if v.Type() == platformTypeNumber {
-		return v.Int()
+		f := v.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= float64(math.MinInt32) && f <= float64(math.MaxInt32) {
+			return int(f)
+		}
 	}
 	return fallback
 }
 
-// toolOptionalFloat 读取可选浮点字段，缺省或非数字时返回默认值
+// toolOptionalFloat 读取可选浮点字段，缺省、非数字或非有限值时返回默认值
 // 入参: v 平台参数值, fallback 默认值
 // 返回: float64 浮点结果
 func toolOptionalFloat(v platformValue, fallback float64) float64 {
 	if v.Type() == platformTypeNumber {
-		return v.Float()
+		f := v.Float()
+		if !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f
+		}
 	}
 	return fallback
 }
@@ -127,94 +147,30 @@ func toolIntSliceFromJS(v platformValue) []int {
 	out := make([]int, 0, v.Length())
 	for i := 0; i < v.Length(); i++ {
 		if el := v.Index(i); el.Type() == platformTypeNumber {
-			out = append(out, el.Int())
+			f := el.Float()
+			if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= float64(math.MinInt32) && f <= float64(math.MaxInt32) {
+				out = append(out, int(f))
+			}
 		}
 	}
 	return out
 }
 
-// toolExtForWebUI 返回规范化格式对应的默认扩展名
-// 入参: format 规范化格式名
-// 返回: string 扩展名
-func toolExtForWebUI(format string) string {
-	switch ofdgo.NormalizeFormat(format) {
-	case ofdgo.FormatOFD:
-		return "ofd"
-	case ofdgo.FormatPDF:
-		return "pdf"
-	case ofdgo.FormatXPS:
-		return "xps"
-	case ofdgo.FormatOXPS:
-		return "oxps"
-	case ofdgo.FormatDOCX:
-		return "docx"
-	case ofdgo.FormatXLSX:
-		return "xlsx"
-	case ofdgo.FormatPPTX:
-		return "pptx"
-	case ofdgo.FormatPNG:
-		return "png"
-	case ofdgo.FormatJPG:
-		return "jpg"
-	case ofdgo.FormatBMP:
-		return "bmp"
-	case ofdgo.FormatTIFF:
-		return "tiff"
-	case ofdgo.FormatJXL:
-		return "jxl"
-	case ofdgo.FormatJXR:
-		return "jxr"
-	case ofdgo.FormatJP2:
-		return "jp2"
-	case ofdgo.FormatJB2:
-		return "jb2"
-	case ofdgo.FormatSVG:
-		return "svg"
-	default:
-		return "bin"
+// toolCredentialsFromJS 校验并解析可选凭据对象，非对象参数返回明确错误
+// 入参: credVal 凭据字段值
+// 返回: *ofdgo.Credentials 凭据指针（缺省时为nil）, error 参数错误
+func (e *businessEngine) toolCredentialsFromJS(credVal platformValue) (*ofdgo.Credentials, error) {
+	if isNilValue(credVal) {
+		return nil, nil
 	}
-}
-
-// toolMIMEForWebUI 返回规范化格式对应的MIME类型
-// 入参: format 规范化格式名
-// 返回: string MIME类型
-func toolMIMEForWebUI(format string) string {
-	switch ofdgo.NormalizeFormat(format) {
-	case ofdgo.FormatOFD:
-		return "application/ofd"
-	case ofdgo.FormatPDF:
-		return "application/pdf"
-	case ofdgo.FormatXPS:
-		return "application/vnd.ms-xpsdocument"
-	case ofdgo.FormatOXPS:
-		return "application/oxps"
-	case ofdgo.FormatDOCX:
-		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-	case ofdgo.FormatXLSX:
-		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-	case ofdgo.FormatPPTX:
-		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-	case ofdgo.FormatPNG:
-		return "image/png"
-	case ofdgo.FormatJPG:
-		return "image/jpeg"
-	case ofdgo.FormatBMP:
-		return "image/bmp"
-	case ofdgo.FormatTIFF:
-		return "image/tiff"
-	case ofdgo.FormatJXL:
-		return "image/jxl"
-	case ofdgo.FormatJXR:
-		return "image/vnd.ms-photo"
-	case ofdgo.FormatJP2:
-		return "image/jp2"
-	case ofdgo.FormatJB2:
-		return "image/jbig2"
-	case ofdgo.FormatSVG:
-		return "image/svg+xml"
-	default:
-		return "application/octet-stream"
+	if credVal.Type() != platformTypeObject {
+		return nil, fmt.Errorf("invalid credentials object")
 	}
+	cred, err := e.credentialsFromJS(credVal)
+	if err != nil {
+		return nil, err
+	}
+	return &cred, nil
 }
 
 // toolDiagnosticsToJS 将引擎诊断警告列表转换为前端JSON数组结构
@@ -267,13 +223,13 @@ func (e *businessEngine) toolProbe(args []platformValue) (any, error) {
 		s := args[1]
 		opts.InputFormat = optionalString(s.Get("inputFormat"))
 		opts.DocumentIndex = toolOptionalInt(s.Get("documentIndex"), 0)
-		if credVal := s.Get("credentials"); !isNilValue(credVal) {
-			cred, cErr := e.credentialsFromJS(credVal)
-			if cErr != nil {
-				return nil, cErr
-			}
+		cred, cErr := e.toolCredentialsFromJS(s.Get("credentials"))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cred != nil {
 			defer clear(cred.Password)
-			opts.Credentials = &cred
+			opts.Credentials = cred
 			opts.PasswordUTF8 = true
 		}
 	}
@@ -314,24 +270,32 @@ func (e *businessEngine) toolThumb(args []platformValue) (any, error) {
 		return nil, err
 	}
 	defer input.Close()
-	pageIndex := toolOptionalInt(args[1], 0)
+	if args[1].Type() != platformTypeNumber {
+		return nil, fmt.Errorf("invalid page index")
+	}
+	pageFloat := args[1].Float()
+	if math.IsNaN(pageFloat) || math.IsInf(pageFloat, 0) || pageFloat != math.Trunc(pageFloat) || pageFloat < 0 || pageFloat > float64(math.MaxInt32) {
+		return nil, fmt.Errorf("invalid page index %v", pageFloat)
+	}
+	pageIndex := int(pageFloat)
 	opts := ofdgo.ThumbOptions{
-		MaxSide:       200,
-		Runtime:       e.runtime,
-		Compatibility: e.compatibility,
+		MaxSide:         200,
+		Runtime:         e.runtime,
+		Compatibility:   e.compatibility,
+		RendererOptions: e.toolRendererOptions(),
 	}
 	if len(args) > 2 && !isNilValue(args[2]) && args[2].Type() == platformTypeObject {
 		s := args[2]
 		opts.MaxSide = toolOptionalInt(s.Get("maxSide"), 200)
 		opts.InputFormat = optionalString(s.Get("inputFormat"))
 		opts.DocumentIndex = toolOptionalInt(s.Get("documentIndex"), 0)
-		if credVal := s.Get("credentials"); !isNilValue(credVal) {
-			cred, cErr := e.credentialsFromJS(credVal)
-			if cErr != nil {
-				return nil, cErr
-			}
+		cred, cErr := e.toolCredentialsFromJS(s.Get("credentials"))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cred != nil {
 			defer clear(cred.Password)
-			opts.Credentials = &cred
+			opts.Credentials = cred
 			opts.PasswordUTF8 = true
 		}
 	}
@@ -364,6 +328,9 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 	}()
 	for i := range count {
 		entry := itemsArg.Index(i)
+		if isNilValue(entry) || entry.Type() != platformTypeObject {
+			return nil, fmt.Errorf("item %d: invalid merge item", i+1)
+		}
 		input, err := e.inputFromValue(entry.Get("input"))
 		if err != nil {
 			return nil, fmt.Errorf("item %d: %w", i+1, err)
@@ -378,21 +345,22 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 			PageRange:     optionalString(entry.Get("pageRange")),
 			Rotate:        toolOptionalInt(entry.Get("rotate"), 0),
 		}
-		if credVal := entry.Get("credentials"); !isNilValue(credVal) {
-			cred, cErr := e.credentialsFromJS(credVal)
-			if cErr != nil {
-				return nil, cErr
-			}
+		cred, cErr := e.toolCredentialsFromJS(entry.Get("credentials"))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cred != nil {
 			cleanups = append(cleanups, func() { clear(cred.Password) })
-			item.Credentials = &cred
+			item.Credentials = cred
 			item.PasswordUTF8 = true
 		}
 		items[i] = item
 	}
 	opts := ofdgo.MergeOptions{
-		OutputFormat:  ofdgo.FormatOFD,
-		Runtime:       e.runtime,
-		Compatibility: e.compatibility,
+		OutputFormat:    ofdgo.FormatOFD,
+		Runtime:         e.runtime,
+		Compatibility:   e.compatibility,
+		RendererOptions: e.toolRendererOptions(),
 	}
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
 		if v := optionalString(settings.Get("format")); v != "" {
@@ -406,10 +374,11 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 150)
 		opts.AllowDecrypted = optionalBool(settings.Get("allowDecrypted"))
 		if v := settings.Get("fontMode"); v.Type() == platformTypeNumber {
-			mode := v.Int()
-			if mode >= 0 && mode <= int(ofdgo.FontExternal) {
-				opts.FontMode = ofdgo.FontMode(mode)
+			f := v.Float()
+			if math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > float64(ofdgo.FontExternal) {
+				return nil, fmt.Errorf("invalid font mode %v", f)
 			}
+			opts.FontMode = ofdgo.FontMode(int(f))
 		}
 		if compVal := settings.Get("compression"); !isNilValue(compVal) {
 			if err := e.compressionFromJS(compVal, &opts.Compression); err != nil {
@@ -430,6 +399,9 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 			plan := make([]ofdgo.MergePageSpec, planVal.Length())
 			for i := 0; i < planVal.Length(); i++ {
 				sp := planVal.Index(i)
+				if isNilValue(sp) || sp.Type() != platformTypeObject {
+					return nil, fmt.Errorf("invalid pagePlan entry %d", i)
+				}
 				plan[i] = ofdgo.MergePageSpec{
 					ItemIndex: toolOptionalInt(sp.Get("itemIndex"), 0),
 					PageIndex: toolOptionalInt(sp.Get("pageIndex"), 0),
@@ -447,8 +419,8 @@ func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ext := toolExtForWebUI(rep.OutputFormat)
-	mime := toolMIMEForWebUI(rep.OutputFormat)
+	ext := ofdgo.ToolFormatExtension(rep.OutputFormat)
+	mime := ofdgo.ToolFormatMIME(rep.OutputFormat)
 	return successResult(map[string]any{
 		"format":    rep.OutputFormat,
 		"extension": ext,
@@ -475,8 +447,9 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 	defer input.Close()
 	settings := args[1]
 	opts := ofdgo.SplitOptions{
-		Runtime:       e.runtime,
-		Compatibility: e.compatibility,
+		Runtime:         e.runtime,
+		Compatibility:   e.compatibility,
+		RendererOptions: e.toolRendererOptions(),
 	}
 	var planOnly, archive bool
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
@@ -488,10 +461,22 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 		opts.PageCount = toolOptionalInt(settings.Get("pageCount"), 0)
 		opts.PartCount = toolOptionalInt(settings.Get("partCount"), 0)
 		opts.OutlineLevel = toolOptionalInt(settings.Get("outlineLevel"), 1)
-		if mb := toolOptionalFloat(settings.Get("maxMB"), 0); mb > 0 {
-			opts.MaxBytes = int64(mb * 1024 * 1024)
-		} else if maxBytes := toolOptionalFloat(settings.Get("maxBytes"), 0); maxBytes > 0 {
-			opts.MaxBytes = int64(maxBytes)
+		if mbVal := settings.Get("maxMB"); mbVal.Type() == platformTypeNumber {
+			mb := mbVal.Float()
+			if math.IsNaN(mb) || math.IsInf(mb, 0) || mb < 0 || mb*1024*1024 > float64(math.MaxInt64/2) {
+				return nil, fmt.Errorf("invalid maxMB %v", mb)
+			}
+			if mb > 0 {
+				opts.MaxBytes = int64(mb * 1024 * 1024)
+			}
+		} else if maxBytesVal := settings.Get("maxBytes"); maxBytesVal.Type() == platformTypeNumber {
+			maxBytes := maxBytesVal.Float()
+			if math.IsNaN(maxBytes) || math.IsInf(maxBytes, 0) || maxBytes < 0 || maxBytes > float64(math.MaxInt64/2) {
+				return nil, fmt.Errorf("invalid maxBytes %v", maxBytes)
+			}
+			if maxBytes > 0 {
+				opts.MaxBytes = int64(maxBytes)
+			}
 		}
 		opts.TilePreset = optionalString(settings.Get("tilePreset"))
 		opts.TileCols = toolOptionalInt(settings.Get("tileCols"), 0)
@@ -522,13 +507,13 @@ func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
 				opts.OutputPassword = outPwd
 			}
 		}
-		if credVal := settings.Get("credentials"); !isNilValue(credVal) {
-			cred, cErr := e.credentialsFromJS(credVal)
-			if cErr != nil {
-				return nil, cErr
-			}
+		cred, cErr := e.toolCredentialsFromJS(settings.Get("credentials"))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cred != nil {
 			defer clear(cred.Password)
-			opts.Credentials = &cred
+			opts.Credentials = cred
 			opts.PasswordUTF8 = true
 		}
 	}
@@ -623,6 +608,9 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 	}()
 	for i := range count {
 		entry := itemsArg.Index(i)
+		if isNilValue(entry) || entry.Type() != platformTypeObject {
+			return nil, fmt.Errorf("stitch item %d: invalid item", i+1)
+		}
 		input, err := e.inputFromValue(entry.Get("input"))
 		if err != nil {
 			return nil, fmt.Errorf("stitch item %d: %w", i+1, err)
@@ -637,20 +625,21 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 			PageRange:     optionalString(entry.Get("pageRange")),
 			Rotate:        toolOptionalInt(entry.Get("rotate"), 0),
 		}
-		if credVal := entry.Get("credentials"); !isNilValue(credVal) {
-			cred, cErr := e.credentialsFromJS(credVal)
-			if cErr != nil {
-				return nil, cErr
-			}
+		cred, cErr := e.toolCredentialsFromJS(entry.Get("credentials"))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cred != nil {
 			cleanups = append(cleanups, func() { clear(cred.Password) })
-			item.Credentials = &cred
+			item.Credentials = cred
 			item.PasswordUTF8 = true
 		}
 		items[i] = item
 	}
 	opts := ofdgo.StitchOptions{
-		Runtime:       e.runtime,
-		Compatibility: e.compatibility,
+		Runtime:         e.runtime,
+		Compatibility:   e.compatibility,
+		RendererOptions: e.toolRendererOptions(),
 	}
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
 		opts.Name = optionalString(settings.Get("name"))
@@ -693,8 +682,8 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 		return nil, err
 	}
 	isArchive := len(rep.Parts) > 1
-	ext := toolExtForWebUI(rep.OutputFormat)
-	mime := toolMIMEForWebUI(rep.OutputFormat)
+	ext := ofdgo.ToolFormatExtension(rep.OutputFormat)
+	mime := ofdgo.ToolFormatMIME(rep.OutputFormat)
 	if isArchive {
 		ext = "zip"
 		mime = "application/zip"
@@ -749,13 +738,13 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 			minPx := toolOptionalInt(settings.Get("minPx"), 0)
 			opts.MinWidth = minPx
 			opts.MinHeight = minPx
-			if credVal := settings.Get("credentials"); !isNilValue(credVal) {
-				cred, cErr := e.credentialsFromJS(credVal)
-				if cErr != nil {
-					return nil, cErr
-				}
+			cred, cErr := e.toolCredentialsFromJS(settings.Get("credentials"))
+			if cErr != nil {
+				return nil, cErr
+			}
+			if cred != nil {
 				defer clear(cred.Password)
-				opts.Credentials = &cred
+				opts.Credentials = cred
 				opts.PasswordUTF8 = true
 			}
 		}
@@ -789,9 +778,12 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		return successResult(map[string]any{"images": list}), nil
 	}
 	opts := ofdgo.ImageExtractOptions{
-		Runtime:       e.runtime,
-		Compatibility: e.compatibility,
+		Deduplicate:     true,
+		Runtime:         e.runtime,
+		Compatibility:   e.compatibility,
+		RendererOptions: e.toolRendererOptions(),
 	}
+	explicitEmptySelection := false
 	if !isNilValue(settings) && settings.Type() == platformTypeObject {
 		opts.Mode = optionalString(settings.Get("mode"))
 		opts.Name = optionalString(settings.Get("name"))
@@ -809,18 +801,30 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		minPx := toolOptionalInt(settings.Get("minPx"), 0)
 		opts.MinWidth = minPx
 		opts.MinHeight = minPx
-		if selVal := settings.Get("selectedIds"); isArrayValue(selVal) && selVal.Length() > 0 {
-			opts.SelectedIDs = e.stringsFromJS(selVal)
-		}
-		if credVal := settings.Get("credentials"); !isNilValue(credVal) {
-			cred, cErr := e.credentialsFromJS(credVal)
-			if cErr != nil {
-				return nil, cErr
+		if selVal := settings.Get("selectedIds"); isArrayValue(selVal) {
+			if selVal.Length() == 0 {
+				explicitEmptySelection = true
+			} else {
+				opts.SelectedIDs = e.stringsFromJS(selVal)
 			}
+		}
+		cred, cErr := e.toolCredentialsFromJS(settings.Get("credentials"))
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cred != nil {
 			defer clear(cred.Password)
-			opts.Credentials = &cred
+			opts.Credentials = cred
 			opts.PasswordUTF8 = true
 		}
+	}
+	if explicitEmptySelection && (opts.Mode == "" || opts.Mode == ofdgo.ImageExtractEmbedded) {
+		return successResult(map[string]any{
+			"archive": archive,
+			"mode":    ofdgo.ImageExtractEmbedded,
+			"count":   0,
+			"files":   []any{},
+		}), nil
 	}
 	if archive {
 		var zipBuf bytes.Buffer

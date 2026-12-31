@@ -75,6 +75,7 @@ const HEAVY_READ_OPERATIONS = new Set([
 	"ofdgoRenderPage", "ofdgoLoadSource", "ofdgoExportDocument", "ofdgoExportPage", "ofdgoExportImages",
 	"ofdgoExportAttachment", "ofdgoExportMedia", "ofdgoExportResource", "ofdgoExportVersion",
 	"ofdgoPrintPDF", "ofdgoPrintHTML", "ofdgoPrintSide", "ofdgoPrintSideImage",
+	"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract",
 ]);
 const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoActionList", "ofdgoAnnotationInfos", "ofdgoCheckDocument", "ofdgoCheckTextFont", "ofdgoCompositeObjects", "ofdgoDeclaredResources", "ofdgoDestinationView",
