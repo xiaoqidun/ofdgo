@@ -429,6 +429,15 @@ func WithCompression(options CompressionOptions) RendererOption {
 	}
 }
 
+// WithContentMode 设置固定版式文档导出的内容形态（矢量、纯图、灰度或黑白）
+// 入参: mode 内容形态
+// 返回: RendererOption 渲染选项
+func WithContentMode(mode ContentMode) RendererOption {
+	return func(r *Renderer) {
+		r.contentMode = mode
+	}
+}
+
 // WithOOXExport 设置Office三格式导出的版面模式与资源策略
 // 入参: options Office导出选项
 // 返回: RendererOption 渲染选项

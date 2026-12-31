@@ -316,6 +316,7 @@
 					<div class="convert-options">
 						<div class="form-row"><label for="convertFormat">格式</label><select id="convertFormat" required></select></div>
 						<div class="form-row"><label for="convertCompression">压缩</label><select id="convertCompression"><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select></div>
+						<div id="convertContentRow" class="form-row" hidden><label for="convertContent">内容</label><select id="convertContent"><option value="vector" selected>矢量</option><option value="image">纯图</option><option value="gray">灰度</option><option value="mono">黑白</option></select></div>
 						<div id="convertFontRow" class="form-row" hidden><label for="convertFontMode">字体</label><select id="convertFontMode"><option value="0">保持</option><option value="1">内嵌</option><option value="2">外部</option></select></div>
 						<div id="convertOOXLayoutRow" class="form-row" hidden><label for="convertOOXLayout">版式</label><select id="convertOOXLayout"><option value="auto" selected>自动</option><option value="flow">流式</option><option value="exact">保真</option></select></div>
 						<div id="convertHTMLModeRow" class="form-row" hidden><label for="convertHTMLMode">版式</label><select id="convertHTMLMode"><option value="auto" selected>自动</option><option value="fixed">保真</option><option value="flow">流式</option><option value="slides">演示</option></select></div>
@@ -1316,6 +1317,15 @@
 				<div class="form-row">
 					<label for="exportFormat">格式</label>
 					<select id="exportFormat" autofocus></select>
+				</div>
+				<div id="exportContentRow" class="form-row" hidden>
+					<label for="exportContent">内容</label>
+					<select id="exportContent">
+						<option value="vector" selected>矢量</option>
+						<option value="image">纯图</option>
+						<option value="gray">灰度</option>
+						<option value="mono">黑白</option>
+					</select>
 				</div>
 				<div id="exportDPIRow" class="form-row" hidden>
 					<label for="exportDPI">精度</label>

@@ -66,6 +66,18 @@ const (
 	FormatHTML = "html"
 )
 
+// 固定版式文档导出的内容形态常量
+const (
+	// ContentModeVector 保持矢量与可编辑对象
+	ContentModeVector ContentMode = iota
+	// ContentModeImage 整页原色光栅化封装
+	ContentModeImage
+	// ContentModeGray 整页灰度光栅化封装
+	ContentModeGray
+	// ContentModeMono 整页黑白二值光栅化封装
+	ContentModeMono
+)
+
 // convertBufioWriterPool 跨调用复用64KiB转换输出写缓冲，降低小文档冷启动分配
 var convertBufioWriterPool sync.Pool
 
@@ -78,6 +90,9 @@ type OutputFormat struct {
 	Paged     bool   `json:"paged,omitempty"`
 	Raster    bool   `json:"raster,omitempty"`
 }
+
+// ContentMode 选择固定版式文档导出的内容形态
+type ContentMode uint8
 
 // ConvertProgress 回报open、pages、convert、fonts、fonts.*、prepare、write、write.*及export阶段，Total为0表示总量未知
 type ConvertProgress struct {
@@ -101,6 +116,7 @@ type ConvertProgress struct {
 // 整份PDF同格式输出直接重写PDF对象，其余PDF先转换为OFD对象再输出
 // RendererOptions同时用于PDF/XPS局部合成和输出；Backends优先于RendererOptions中的后端设置
 // Compression统一配置输出及PDF/XPS图片导入，文本输出不优化图片；跨格式导出XPS默认延迟子集化，同家族XPS压缩启用字体子集化
+// ContentMode设置OFD、PDF、XPS及OpenXPS的内容形态（矢量、纯图、灰度或黑白），非矢量时按渲染DPI逐页光栅化重封
 // Compatibility配置OFD读取、转换与渲染的非标准兼容选项，零值严格遵循标准，非零值优先于ReaderOptions
 // FontMode仅用于OFD输出（支持保持、内嵌、外置，处理结果通过报告FontChanges返回）；内嵌自动按全包实际用字裁剪
 // ResolveFile与ResolveReference用于PDF外部文件及引用表单解析
@@ -130,6 +146,7 @@ type ConvertOptions struct {
 	KeepPassword      bool
 	Pool              *ConversionPool
 	Compression       CompressionOptions
+	ContentMode       ContentMode
 	OOXImport         OOXImportOptions
 	OOXExport         OOXExportOptions
 	HTML              HTMLOptions
@@ -337,6 +354,13 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, fmt.Errorf("output format %s does not support encryption: %w", format, ErrEncryptionPolicyRequired)
 	}
 	isXPSOutput := format == FormatXPS || format == FormatOXPS
+	if options.ContentMode > ContentModeMono {
+		return report, fmt.Errorf("invalid content mode %d", options.ContentMode)
+	}
+	rasterDoc := options.ContentMode != ContentModeVector
+	if rasterDoc && !formatSupportsContentMode(format) {
+		return report, fmt.Errorf("content mode requires OFD, PDF, XPS or OXPS output")
+	}
 	if options.FontMode > FontExternal || options.FontMode != FontKeep && format != FormatOFD {
 		return report, fmt.Errorf("font processing requires OFD output with a valid mode")
 	}
@@ -474,8 +498,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 	}
 	defer func() { clear(outPassword) }()
 	extractDoc := (report.InputFormat == FormatOFD || isXPSInput) && (options.ExtractDocument || options.DocumentIndex > 0 || options.VersionID != "" || options.PrimaryVersion)
-	skipUnchanged := options.SkipUnchanged && report.InputFormat != FormatPDF && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && (!options.KeepPassword || sameOFD || isXPSInput || isOOXInput) && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportTransformsSameFormat(report.InputFormat, options.OOXImport) || len(options.OOXImport.SheetFilter) > 0 || ooxExportOptionsActive(options.OOXExport)))
-	maySkipPDF := report.InputFormat == FormatPDF && format == FormatPDF && options.SkipUnchanged && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
+	skipUnchanged := !rasterDoc && options.SkipUnchanged && report.InputFormat != FormatPDF && !extractDoc && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && !encryptedOOX && report.InputFormat == format && len(outPassword) == 0 && (!options.KeepPassword || sameOFD || isXPSInput || isOOXInput) && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && !(isOOXInput && (options.SkipHiddenSlides || ooxImportTransformsSameFormat(report.InputFormat, options.OOXImport) || len(options.OOXImport.SheetFilter) > 0 || ooxExportOptionsActive(options.OOXExport)))
+	maySkipPDF := !rasterDoc && report.InputFormat == FormatPDF && format == FormatPDF && options.SkipUnchanged && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 && options.Pages == nil && strings.TrimSpace(options.PageRange) == ""
 	if !skipUnchanged && !maySkipPDF && writer == nil && options.PageOutput == nil {
 		return report, fmt.Errorf("missing output writer")
 	}
@@ -521,13 +545,13 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 			return report, fmt.Errorf("missing output writer")
 		}
 	}
-	if isOOXInput && (options.Backends == nil || rendererUsesDefaultBackends(*options.Backends)) {
+	if !rasterDoc && isOOXInput && (options.Backends == nil || rendererUsesDefaultBackends(*options.Backends)) {
 		handled, ooxReport, ooxErr := convertOOXDirect(ctx, operationInput, size, writer, format, options, effectiveRuntime, password, decrypter, outPassword, encryptedOOX, report, progress)
 		if handled {
 			return ooxReport, ooxErr
 		}
 	}
-	if report.InputFormat == FormatPDF && format == FormatPDF {
+	if !rasterDoc && report.InputFormat == FormatPDF && format == FormatPDF {
 		handled, pdfReport, pdfErr := convertPDFNative(ctx, operationInput, size, writer, options, effectiveRuntime, password, outPassword, report, writeProgress)
 		if handled {
 			return pdfReport, pdfErr
@@ -543,7 +567,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		return convertPDFDirectToOOX(ctx, operationInput, size, writer, format, options, password, outPassword, report, progress)
 	}
-	if isXPSInput && isXPSOutput {
+	if !rasterDoc && isXPSInput && isXPSOutput {
 		return convertXPSNative(ctx, operationInput, size, writer, format, options, effectiveRuntime, report, progress)
 	}
 	importedPages := 0
@@ -593,7 +617,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 				return report, fmt.Errorf("cannot keep password encryption without a password when converting to %s: %w", format, ErrEncryptionPolicyRequired)
 			}
 		}
-		ofdPassthrough := format == FormatOFD && !extractDoc && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0
+		ofdPassthrough := !rasterDoc && format == FormatOFD && !extractDoc && options.Pages == nil && strings.TrimSpace(options.PageRange) == "" && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0
 		if ofdPassthrough {
 			count, err = reader.DocumentPageCountContext(ctx, reader.documentIndex)
 		} else {
@@ -684,7 +708,7 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 	}
 	report.Pages = len(indices)
-	if report.InputFormat == FormatOFD && format == FormatOFD && !extractDoc && options.Pages == nil && reader.DocumentCount() > 1 {
+	if !rasterDoc && report.InputFormat == FormatOFD && format == FormatOFD && !extractDoc && options.Pages == nil && reader.DocumentCount() > 1 {
 		totalPages := 0
 		for docIdx := range reader.DocumentCount() {
 			if docIdx == reader.documentIndex {
@@ -699,11 +723,11 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		}
 		report.Pages = totalPages
 	}
-	if isXPSInput && format == FormatOFD && !extractDoc && options.Pages == nil && editor.DocumentCount() > 1 && importedPages > report.Pages {
+	if !rasterDoc && isXPSInput && format == FormatOFD && !extractDoc && options.Pages == nil && editor.DocumentCount() > 1 && importedPages > report.Pages {
 		report.Pages = importedPages
 	}
 	countingWriter := convertWriter{ctx: ctx, writer: writer, count: &report.Bytes}
-	if format == FormatOFD {
+	if format == FormatOFD && !rasterDoc {
 		if !extractDoc && options.Pages == nil && editor == nil && options.FontMode == FontKeep && options.Compression.Mode == CompressionUnchanged && len(outPassword) == 0 {
 			if options.SkipUnchanged {
 				report.Unchanged = true
@@ -812,6 +836,9 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return report, err
 	}
 	renderer.SetCompression(options.Compression)
+	if rasterDoc {
+		renderer.SetContentMode(options.ContentMode)
+	}
 	if options.OOXExport != (OOXExportOptions{}) {
 		renderer.SetOOXExport(options.OOXExport)
 	}
@@ -829,6 +856,8 @@ func Convert(ctx context.Context, input *Input, writer io.Writer, options Conver
 		return progress("export", completed, total)
 	}
 	switch format {
+	case FormatOFD:
+		err = renderer.RenderToMultiPageOFDContext(ctx, bufferedOut, indices...)
 	case FormatPDF:
 		err = renderer.RenderToMultiPagePDFContext(ctx, bufferedOut, indices...)
 	case FormatTXT:
@@ -1168,6 +1197,9 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 			return 0, err
 		}
 		r.SetCompression(options.Compression)
+		if options.ContentMode != ContentModeVector {
+			r.SetContentMode(options.ContentMode)
+		}
 		if options.Backends != nil {
 			WithRenderBackends(*options.Backends)(r)
 		}
@@ -1183,6 +1215,48 @@ func renderMultiDocOFDToXPS(ctx context.Context, reader *Reader, format string, 
 	}
 	if err := progress("export", 0, totalPages); err != nil {
 		return 0, err
+	}
+	if options.ContentMode != ContentModeVector {
+		rasterEditors := make([]*Editor, 0, docCount)
+		rasterReaders := make([]*Reader, 0, docCount)
+		rasterRenderers := make([]*Renderer, 0, docCount)
+		defer func() {
+			for _, rr := range rasterRenderers {
+				_ = rr.Close()
+			}
+			for _, rd := range rasterReaders {
+				_ = rd.Close()
+			}
+			for _, ed := range rasterEditors {
+				_ = ed.Close()
+			}
+		}()
+		donePages := 0
+		for docIdx, r := range renderers {
+			baseDone := donePages
+			ed, bErr := r.buildRasterDocumentEditorContext(ctx, format, docPages[docIdx], func(completed, _ int) error {
+				return progress("export", baseDone+completed, totalPages)
+			})
+			if bErr != nil {
+				return 0, bErr
+			}
+			rasterEditors = append(rasterEditors, ed)
+			rd, rErr := ed.readerContext(ctx, nil)
+			if rErr != nil {
+				return 0, rErr
+			}
+			rasterReaders = append(rasterReaders, rd)
+			rr := NewRenderer(rd, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
+			rasterRenderers = append(rasterRenderers, rr)
+			rPages, pErr := rr.collectExportPages(ctx, nil)
+			if pErr != nil {
+				return 0, pErr
+			}
+			docPages[docIdx] = rPages
+			donePages += len(rPages)
+		}
+		renderers = rasterRenderers
+		options.Compression = CompressionOptions{}
 	}
 	if !isDefaultXPSBackend(renderers[0].backends.XPS) {
 		return renderMultiDocCustomXPS(ctx, xpsFormat, format, renderers, docPages, totalPages, writer, options, progress)
@@ -2225,6 +2299,9 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		if item.Compression != (CompressionOptions{}) {
 			opts.Compression = item.Compression
 		}
+		if item.ContentMode != ContentModeVector {
+			opts.ContentMode = item.ContentMode
+		}
 		if item.OOXImport.ExcelFitToWidth != 0 {
 			opts.OOXImport.ExcelFitToWidth = item.OOXImport.ExcelFitToWidth
 		}
@@ -2349,6 +2426,13 @@ func mergeBatchItemOptions(base ConvertOptions, override *ConvertOptions, runtim
 		opts.RendererOptions = append(sharedRenderOpts, opts.RendererOptions...)
 	}
 	return opts
+}
+
+// formatSupportsContentMode 判断目标格式是否支持非矢量光栅化内容重封
+// 入参: format 规范化输出格式标识
+// 返回: bool 是否支持内容形态切换
+func formatSupportsContentMode(format string) bool {
+	return format == FormatOFD || format == FormatPDF || format == FormatXPS || format == FormatOXPS
 }
 
 // formatSupportsPasswordEncryption 判断输出格式是否支持口令加密写出

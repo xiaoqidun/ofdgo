@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/jpeg"
 	"io"
@@ -38,6 +39,7 @@ import (
 	"time"
 
 	"github.com/xiaoqidun/gfxgo"
+	"github.com/xiaoqidun/jbig2"
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -2305,6 +2307,9 @@ func (r *Renderer) renderPDFPagesContext(ctx context.Context, pages []RenderDocu
 	if r.backends.PDF == nil {
 		return fmt.Errorf("pdf: %w", ErrBackendUnavailable)
 	}
+	if r.contentMode != ContentModeVector {
+		return r.renderRasterDocumentPagesContext(ctx, FormatPDF, pages, writer, progress)
+	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
 	defer func() {
@@ -2820,6 +2825,9 @@ func (r *Renderer) renderXPSPagesContext(ctx context.Context, format string, pag
 	}
 	if r.backends.XPS == nil {
 		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
+	}
+	if r.contentMode != ContentModeVector {
+		return r.renderRasterDocumentPagesContext(ctx, normalizeOutputFormatAlias(format), pages, writer, progress)
 	}
 	prevCtx := r.pageContext
 	r.pageContext = ctx
@@ -3443,6 +3451,392 @@ func (DefaultBackend) RenderPDF(ctx context.Context, r *Renderer, pages []Render
 		}
 	}
 	return sw.Finish(catalog, info)
+}
+
+// RenderToMultiPageOFD 将文档页面导出为OFD，支持内容形态（矢量、纯图、灰度或黑白）与输出口令
+// 入参: writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 错误信息
+func (r *Renderer) RenderToMultiPageOFD(writer io.Writer, indices ...int) error {
+	return r.RenderToMultiPageOFDContext(context.Background(), writer, indices...)
+}
+
+// RenderToMultiPageOFDContext 按取消上下文将文档页面导出为OFD，非矢量模式按渲染DPI逐页光栅化重封
+// 入参: ctx 取消上下文，nil使用后台上下文, writer 输出流, indices 零基页面索引，省略则全部，按原页序去重
+// 返回: error 导出或取消错误
+func (r *Renderer) RenderToMultiPageOFDContext(ctx context.Context, writer io.Writer, indices ...int) error {
+	if r == nil || r.reader == nil {
+		return fmt.Errorf("renderer is nil")
+	}
+	if writer == nil {
+		return fmt.Errorf("missing output writer")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := r.compression.Validate(); err != nil {
+		return err
+	}
+	if err := r.compatibility.Validate(); err != nil {
+		return err
+	}
+	if r.contentMode != ContentModeVector {
+		pages, err := r.collectExportPages(ctx, indices)
+		if err != nil {
+			return err
+		}
+		return r.renderRasterDocumentPagesContext(ctx, FormatOFD, pages, writer, r.OnExportProgress)
+	}
+	ed, err := r.reader.EditorContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer ed.Close()
+	if len(r.outputPassword) > 0 {
+		if err := ed.SetEncryption(&EncryptionOptions{Password: r.outputPassword}); err != nil {
+			return err
+		}
+	}
+	writeOpts := WriteOptions{Compression: r.compression}
+	if len(indices) == 0 {
+		_, err = ed.WriteToWithOptions(ctx, writer, writeOpts)
+		return err
+	}
+	doc, err := r.reader.docStructureContext(ctx)
+	if err != nil {
+		return err
+	}
+	selected, err := exportPageIndices(len(doc.Pages.Page), indices)
+	if err != nil {
+		return err
+	}
+	_, err = ed.WritePagesTo(ctx, writer, selected, writeOpts)
+	return err
+}
+
+// renderRasterDocumentPagesContext 将页面集合按内容形态并发光栅化并封装为OFD、PDF、XPS或OpenXPS
+// 入参: ctx 取消上下文, format 目标文档格式, pages 待导出页面列表, writer 输出流, progress 页面进度回调
+// 返回: error 渲染、封装或取消错误
+func (r *Renderer) renderRasterDocumentPagesContext(ctx context.Context, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error {
+	if r.contentMode == ContentModeVector || r.contentMode > ContentModeMono {
+		return fmt.Errorf("invalid content mode %d", r.contentMode)
+	}
+	if !formatSupportsContentMode(format) {
+		return fmt.Errorf("content mode requires OFD, PDF, XPS or OXPS output")
+	}
+	ed, err := r.buildRasterDocumentEditorContext(ctx, format, pages, progress)
+	if err != nil {
+		return err
+	}
+	defer ed.Close()
+	if format == FormatOFD {
+		if len(r.outputPassword) > 0 {
+			if err := ed.SetEncryption(&EncryptionOptions{Password: r.outputPassword}); err != nil {
+				return err
+			}
+		}
+		_, err = ed.WriteToWithOptions(ctx, writer, WriteOptions{})
+		return err
+	}
+	outReader, err := ed.readerContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer outReader.Close()
+	outRenderer := NewRenderer(outReader, WithRenderCompatibility(r.compatibility), WithRenderBackends(r.Backends()))
+	defer outRenderer.Close()
+	if len(r.outputPassword) > 0 {
+		outRenderer.SetOutputPassword(r.outputPassword)
+		defer outRenderer.SetOutputPassword(nil)
+	}
+	switch format {
+	case FormatPDF:
+		return outRenderer.RenderToMultiPagePDFContext(ctx, writer)
+	case FormatXPS:
+		return outRenderer.RenderToMultiPageXPSContext(ctx, writer)
+	case FormatOXPS:
+		return outRenderer.RenderToMultiPageOpenXPSContext(ctx, writer)
+	default:
+		return fmt.Errorf("unsupported output format %s", format)
+	}
+}
+
+// buildRasterDocumentEditorContext 逐页并发光栅化并按原物理尺寸组装为纯图OFD编辑器，批处理回收像素缓冲控制峰值内存
+// 入参: ctx 取消上下文, format 目标文档格式, pages 待导出页面列表, progress 页面进度回调
+// 返回: *Editor 仅含整页位图的文档编辑器, error 渲染或取消错误
+func (r *Renderer) buildRasterDocumentEditorContext(ctx context.Context, format string, pages []RenderDocumentPage, progress func(int, int) error) (*Editor, error) {
+	if len(pages) == 0 {
+		return nil, fmt.Errorf("no pages found")
+	}
+	if progress != nil {
+		if err := progress(0, len(pages)); err != nil {
+			return nil, err
+		}
+	}
+	dpi := r.dpi
+	if !finite(dpi) || dpi <= 0 {
+		dpi = 300
+	}
+	mode := r.contentMode
+	comp := r.compression
+	pool, _ := ctx.Value(conversionPoolKey{}).(*ConversionPool)
+	ed := NewEditor()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = ed.Close()
+		}
+	}()
+	if r.reader != nil && r.reader.runtime != nil {
+		ed.SetRuntime(r.reader.runtime)
+	}
+	ed.SetCompatibility(r.compatibility)
+	ed.SetRenderBackends(r.Backends())
+	type rasterDocPage struct {
+		widthMM  float64
+		heightMM float64
+		data     []byte
+	}
+	renderOne := func(runCtx context.Context, worker *Renderer, item RenderDocumentPage) (rasterDocPage, error) {
+		if err := runCtx.Err(); err != nil {
+			return rasterDocPage{}, err
+		}
+		page, err := item.ReadContent(runCtx, worker.reader)
+		if err != nil {
+			return rasterDocPage{}, err
+		}
+		box := item.Box
+		if !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+			var err error
+			box, err = worker.PageBoxContext(runCtx, page)
+			if err != nil {
+				return rasterDocPage{}, err
+			}
+		}
+		if !finite(box.W) || !finite(box.H) || box.W <= 0 || box.H <= 0 {
+			box.W, box.H = 210, 297
+		}
+		var mem int64
+		if pool != nil {
+			mem = estimateRasterPageBytes(worker, page)
+			if err := pool.acquire(runCtx, true, mem); err != nil {
+				return rasterDocPage{}, err
+			}
+			defer pool.release(true, mem)
+		}
+		img, err := worker.RenderToImageContext(runCtx, page)
+		if err != nil {
+			return rasterDocPage{}, err
+		}
+		data, err := worker.encodeRasterPageImage(runCtx, img, format, mode, comp, dpi)
+		if err != nil {
+			return rasterDocPage{}, err
+		}
+		return rasterDocPage{widthMM: box.W, heightMM: box.H, data: data}, nil
+	}
+	appendPage := func(slot rasterDocPage, done int) error {
+		resID, err := ed.AddImageContext(ctx, slot.data)
+		if err != nil {
+			return err
+		}
+		pageIdx, err := ed.AddPage(slot.widthMM, slot.heightMM)
+		if err != nil {
+			return err
+		}
+		ctm := MatrixFromValues([6]float64{slot.widthMM, 0, 0, slot.heightMM, 0, 0})
+		if _, err := ed.AddObject(pageIdx, GraphicObject{
+			Type: "ImageObject",
+			ImageObject: &ImageObject{
+				ResourceID: resID,
+				Boundary:   fmt.Sprintf("0 0 %s %s", ofdNumber(slot.widthMM), ofdNumber(slot.heightMM)),
+				CTM:        ctm.String(),
+			},
+		}); err != nil {
+			return err
+		}
+		if progress != nil {
+			return progress(done, len(pages))
+		}
+		return ctx.Err()
+	}
+	workers := min(len(pages), conversionWorkers(ctx))
+	if workers < 1 {
+		workers = 1
+	}
+	var forked []*Renderer
+	if workers > 1 && r.reader != nil {
+		forked = make([]*Renderer, 0, workers)
+		defer func() {
+			for _, w := range forked {
+				_ = w.Close()
+			}
+		}()
+		for range workers {
+			w, fErr := r.Fork(ctx)
+			if fErr != nil {
+				break
+			}
+			w.transparentBackground = false
+			w.contentMode = ContentModeVector
+			w.dpi = dpi
+			forked = append(forked, w)
+		}
+	}
+	if len(forked) <= 1 {
+		prevTransparent := r.transparentBackground
+		prevMode := r.contentMode
+		prevDPI := r.dpi
+		r.transparentBackground = false
+		r.contentMode = ContentModeVector
+		r.dpi = dpi
+		defer func() {
+			r.transparentBackground = prevTransparent
+			r.contentMode = prevMode
+			r.dpi = prevDPI
+		}()
+		for i, item := range pages {
+			slot, err := renderOne(ctx, r, item)
+			if err != nil {
+				return nil, err
+			}
+			if err := appendPage(slot, i+1); err != nil {
+				return nil, err
+			}
+		}
+		ok = true
+		return ed, nil
+	}
+	batchSize := len(forked) * 2
+	for start := 0; start < len(pages); start += batchSize {
+		end := min(start+batchSize, len(pages))
+		batch := pages[start:end]
+		slots := make([]rasterDocPage, len(batch))
+		batchCtx, cancelBatch := context.WithCancel(ctx)
+		var nextIdx atomic.Int64
+		var errMu sync.Mutex
+		var firstErr error
+		var wg sync.WaitGroup
+		activeWorkers := min(len(forked), len(batch))
+		for wi := range activeWorkers {
+			worker := forked[wi]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(batch) || batchCtx.Err() != nil {
+						return
+					}
+					slot, err := renderOne(batchCtx, worker, batch[idx])
+					if err != nil {
+						errMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							cancelBatch()
+						}
+						errMu.Unlock()
+						return
+					}
+					slots[idx] = slot
+				}
+			}()
+		}
+		wg.Wait()
+		cancelBatch()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for k := range slots {
+			if err := appendPage(slots[k], start+k+1); err != nil {
+				return nil, err
+			}
+			slots[k].data = nil
+		}
+	}
+	ok = true
+	return ed, nil
+}
+
+// encodeRasterPageImage 按内容形态与压缩档位将光栅页图像编码为JPEG、PNG或JBIG2字节
+// 入参: ctx 取消上下文, img 页面像素图, format 目标文档格式, mode 内容形态, comp 压缩配置, dpi 物理DPI
+// 返回: []byte 编码后图像字节, error 编码或取消错误
+func (r *Renderer) encodeRasterPageImage(ctx context.Context, img image.Image, format string, mode ContentMode, comp CompressionOptions, dpi float64) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if img == nil {
+		return nil, fmt.Errorf("nil rendered page image")
+	}
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	pngLevel := PNGDefaultCompression
+	if comp.Mode == CompressionLossless {
+		pngLevel = PNGBestCompression
+	}
+	encodePNG := func(target image.Image) ([]byte, error) {
+		var buf bytes.Buffer
+		opts := gfxgo.PNGEncodeOptions{
+			CompressionLevel: gfxPNGCompressionLevel(pngLevel),
+			Workers:          1,
+			KnownOpaque:      true,
+		}
+		if err := gfxgo.EncodePNGContext(ctx, &buf, target, opts); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	switch mode {
+	case ContentModeMono:
+		mono, err := applyImageColorMode(ctx, img, ImageColorMono)
+		if err != nil {
+			return nil, err
+		}
+		pngBytes, err := encodePNG(mono)
+		if err != nil {
+			return nil, err
+		}
+		if format == FormatOFD || format == FormatPDF {
+			jbOpts := jbig2EncodeOptionsForTool(dpi)
+			jbOpts.MaxPageBytes = uint64(len(pngBytes))
+			var jbBuf bytes.Buffer
+			if jbErr := jbig2.EncodeContext(ctx, &jbBuf, mono, jbOpts); jbErr == nil && jbBuf.Len() > 0 && jbBuf.Len() < len(pngBytes) {
+				return jbBuf.Bytes(), nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		return pngBytes, nil
+	case ContentModeGray:
+		gray, err := applyImageColorMode(ctx, img, ImageColorGray)
+		if err != nil {
+			return nil, err
+		}
+		if comp.Mode == CompressionLossy {
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, gray, &jpeg.Options{Quality: comp.ImageQuality()}); err != nil {
+				return nil, err
+			}
+			return buf.Bytes(), nil
+		}
+		return encodePNG(gray)
+	default:
+		if imageHasAlpha(img) {
+			img = flattenImageOpaque(img, white)
+		}
+		if comp.Mode == CompressionLossy {
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: comp.ImageQuality()}); err != nil {
+				return nil, err
+			}
+			return buf.Bytes(), nil
+		}
+		return encodePNG(img)
+	}
 }
 
 // close 归还工作Goroutine独占复用的zlib压缩器至gfxgo池

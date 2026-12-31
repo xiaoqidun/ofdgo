@@ -7031,7 +7031,7 @@ func (c *nativeCall) prepare(name string, args []any) ([]any, error) {
 		saving := name == "ofdgoSaveDocument" || name == "ofdgoSaveSigned"
 		var indices, compression any
 		if (name == "ofdgoSaveDocument" && len(args) > 0) || (name == "ofdgoExportVersion" && len(args) > 1) {
-			if m, ok := args[len(args)-1].(map[string]any); ok && (m["mode"] != nil || m["compression"] != nil || m["keepPassword"] != nil || m["outputPassword"] != nil || hasOOXOpenOption(platformValueOf(m))) {
+			if m, ok := args[len(args)-1].(map[string]any); ok && (m["mode"] != nil || m["compression"] != nil || m["contentMode"] != nil || m["dpi"] != nil || m["keepPassword"] != nil || m["outputPassword"] != nil || hasOOXOpenOption(platformValueOf(m))) {
 				compression = m
 				args = args[:len(args)-1]
 			}

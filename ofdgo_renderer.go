@@ -46,6 +46,7 @@ type Renderer struct {
 	ownsReader            bool
 	dpi                   float64
 	compression           CompressionOptions
+	contentMode           ContentMode
 	ooxExport             OOXExportOptions
 	htmlOptions           HTMLOptions
 	renderAnnotations     bool
@@ -287,6 +288,7 @@ func newDerivedRenderer(src *Renderer, reader *Reader, shareImage, cloneSharedSt
 		reader:                reader,
 		dpi:                   src.dpi,
 		compression:           src.compression,
+		contentMode:           src.contentMode,
 		ooxExport:             cloneOOXExportOptions(src.ooxExport),
 		htmlOptions:           cloneHTMLOptions(src.htmlOptions),
 		renderAnnotations:     src.renderAnnotations,
@@ -654,6 +656,23 @@ func (r *Renderer) Compression() CompressionOptions {
 func (r *Renderer) SetCompression(options CompressionOptions) {
 	if r != nil {
 		r.compression = options
+	}
+}
+
+// ContentMode 返回固定版式文档导出的内容形态
+// 返回: ContentMode 内容形态
+func (r *Renderer) ContentMode() ContentMode {
+	if r == nil {
+		return ContentModeVector
+	}
+	return r.contentMode
+}
+
+// SetContentMode 设置固定版式文档导出的内容形态
+// 入参: mode 内容形态
+func (r *Renderer) SetContentMode(mode ContentMode) {
+	if r != nil {
+		r.contentMode = mode
 	}
 }
 

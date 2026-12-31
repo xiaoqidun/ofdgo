@@ -2701,21 +2701,31 @@ button:not(:disabled):active {
 	border-bottom: 1px solid var(--line);
 }
 
+.splice-subbar:has(.splice-src-bar) {
+	flex-wrap: nowrap;
+}
+
 .splice-subbar-row {
 	justify-content: space-between;
 	flex-wrap: nowrap;
 }
 
-.splice-subbar-head,
-.splice-split-controls {
+.splice-subbar-head {
 	display: contents;
+}
+
+.splice-split-controls {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex: none;
 }
 
 .splice-src-bar {
 	display: flex;
 	align-items: center;
 	gap: 8px;
-	flex: 0 1 auto;
+	flex: 1 1 0;
 	min-width: 0;
 }
 
@@ -2779,7 +2789,7 @@ button:not(:disabled):active {
 
 .splice-split-mode,
 .splice-split-param {
-	width: 138px;
+	width: 152px;
 	flex: none;
 }
 
@@ -2874,15 +2884,24 @@ button:not(:disabled):active {
 
 .splice-fname,
 .splice-src-name {
-	flex: 1 1 auto;
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
 
+.splice-fname {
+	flex: 1 1 auto;
+}
+
+.splice-src-name {
+	flex: 0 1 auto;
+}
+
 .splice-src-select {
-	max-width: 220px;
+	flex: 1 1 auto;
+	min-width: 0;
+	width: 100%;
 	height: 28px;
 }
 
@@ -3016,7 +3035,7 @@ button:not(:disabled):active {
 	flex: 1 1 auto;
 	min-height: 0;
 	overflow-y: auto;
-	padding: 12px;
+	padding: 12px max(6px, calc(12px - var(--scrollbar-width, 0px))) 12px 12px;
 	scrollbar-gutter: stable;
 }
 
@@ -3086,11 +3105,6 @@ button:not(:disabled):active {
 	position: relative;
 }
 
-.splice-thumb-box.small {
-	width: 66px;
-	height: 86px;
-}
-
 .splice-thumb-box img {
 	width: 100%;
 	height: 100%;
@@ -3116,19 +3130,22 @@ button:not(:disabled):active {
 }
 
 .splice-split-strip {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 8px 0;
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(114px, 1fr));
+	gap: 10px 20px;
 }
 
 .splice-split-item {
-	display: inline-flex;
+	position: relative;
+	display: flex;
 	align-items: stretch;
+	min-width: 0;
 }
 
 .splice-split-card {
-	width: 100px;
-	padding-top: 20px;
+	flex: 1 1 auto;
+	min-width: 0;
+	padding-top: 22px;
 	cursor: default;
 }
 
@@ -3148,12 +3165,21 @@ button:not(:disabled):active {
 }
 
 .splice-cut-slot {
-	width: 24px;
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	right: -20px;
+	width: 20px;
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	position: relative;
 	cursor: pointer;
+	z-index: 2;
+}
+
+.splice-split-item[data-row-end="true"] > .splice-cut-slot {
+	right: -6px;
+	width: 18px;
 }
 
 .splice-cut-slot::before {
@@ -3175,8 +3201,8 @@ button:not(:disabled):active {
 }
 
 .splice-cut-btn {
-	width: 20px;
-	height: 20px;
+	width: 18px;
+	height: 18px;
 	border-radius: 50%;
 	border: 1px solid var(--line);
 	background: var(--control-fill);
@@ -3590,13 +3616,8 @@ button:not(:disabled):active {
 		flex: 1 1 auto;
 	}
 	.splice-subbar-split .splice-src-bar {
+		flex: none;
 		width: 100%;
-	}
-	.splice-src-select {
-		flex: 1 1 auto;
-		min-width: 0;
-		width: auto;
-		max-width: none;
 	}
 	.splice-eq-4 {
 		display: grid;
@@ -3721,8 +3742,17 @@ button:not(:disabled):active {
 		grid-template-columns: repeat(2, minmax(0, 1fr));
 		gap: 8px;
 	}
-	.splice-split-card {
-		width: 92px;
+	.splice-split-strip {
+		grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+		gap: 8px 16px;
+	}
+	.splice-cut-slot {
+		right: -16px;
+		width: 16px;
+	}
+	.splice-split-item[data-row-end="true"] > .splice-cut-slot {
+		right: -6px;
+		width: 16px;
 	}
 }
 

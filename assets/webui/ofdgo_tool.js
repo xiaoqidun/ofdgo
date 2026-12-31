@@ -181,6 +181,20 @@ export function mountSpliceFeature(deps) {
 	let assetObjectURLs = [];
 	let rendered = false;
 	let hasCurrentDoc = Boolean(deps.hasCurrentDocument?.());
+	const splitRowObserver = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
+		for (const entry of entries) syncSplitRowEnds(entry.target);
+	}) : null;
+
+	function syncSplitRowEnds(strip) {
+		if (!strip) return;
+		const items = strip.children;
+		for (let i = 0; i < items.length; i++) {
+			const next = items[i + 1];
+			const rowEnd = Boolean(next && next.offsetTop > items[i].offsetTop);
+			if (rowEnd) items[i].dataset.rowEnd = "true";
+			else delete items[i].dataset.rowEnd;
+		}
+	}
 
 	function revokeAssetURLs() {
 		for (const url of assetObjectURLs) {
@@ -949,6 +963,7 @@ export function mountSpliceFeature(deps) {
 	}
 
 	function render() {
+		splitRowObserver?.disconnect();
 		rendered = true;
 		hasCurrentDoc = Boolean(deps.hasCurrentDocument?.());
 		modeTabs.querySelectorAll("[data-mode]").forEach(b => {
@@ -1315,9 +1330,14 @@ export function mountSpliceFeature(deps) {
 					const gi = pageToGroup.get(p) ?? 0;
 					const col = SOURCE_COLORS[gi % SOURCE_COLORS.length];
 					const cutAfter = activeCuts.has(p + 1);
-					itemsHTML.push(`<div class="splice-split-item"><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(plans[gi]?.title || `第${pad2(gi + 1)}份`)}</div><div class="splice-thumb-box small"><img data-thumb-key="${escapeHTML(`${src.id}:${p}`)}" alt="" hidden><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${p + 1 < maxVisual ? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>` : ""}</div>`);
+					itemsHTML.push(`<div class="splice-split-item"><div class="splice-split-card"><div class="splice-group-pill" style="background:color-mix(in srgb,${col} 15%,transparent);color:${col}">${escapeHTML(plans[gi]?.title || `第${pad2(gi + 1)}份`)}</div><div class="splice-thumb-box"><img data-thumb-key="${escapeHTML(`${src.id}:${p}`)}" alt="" hidden><span class="splice-thumb-ph">P${p + 1}</span></div><span class="splice-num">第${pad2(p + 1)}页</span></div>${p + 1 < maxVisual ? `<div class="splice-cut-slot${cutAfter ? " active" : ""}" data-cut="${p + 1}"><span class="splice-cut-btn">✂</span></div>` : ""}</div>`);
 				}
 				panelBody.innerHTML = `<div class="splice-surface">${subbar}<div class="splice-grid-scroll"><div class="splice-split-strip">${itemsHTML.join("")}</div></div>${planBar}</div>`;
+				const splitStrip = panelBody.querySelector(".splice-split-strip");
+				if (splitStrip) {
+					syncSplitRowEnds(splitStrip);
+					splitRowObserver?.observe(splitStrip);
+				}
 				scheduleVisibleThumbs();
 			}
 		} else {
@@ -1891,6 +1911,7 @@ export function mountSpliceFeature(deps) {
 	runBtn.addEventListener("click", () => void runActiveMode());
 
 	window.addEventListener("unload", () => {
+		splitRowObserver?.disconnect();
 		revokeAssetURLs();
 		revokeThumbURLs();
 		if (workerSlot) try { workerSlot.worker.terminate(); } catch {}
@@ -1907,6 +1928,8 @@ export function mountSpliceFeature(deps) {
 				syncRunningUI();
 			}
 			if (!panel.open) panel.showModal();
+			const splitStrip = panelBody.querySelector(".splice-split-strip");
+			if (splitStrip) syncSplitRowEnds(splitStrip);
 		},
 		callTool,
 		isRunning: () => state.running,

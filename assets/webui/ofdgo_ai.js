@@ -5760,7 +5760,7 @@ const AI_TOOLS = [
 	{
 		name: "export_document",
 		label: () => "导出文档",
-		description: "将当前文档或指定页范围导出/转换为OFD、PDF、HTML、DOCX、XLSX、PPTX、XPS、OXPS、PNG、JPG、SVG或TXT，支持压缩等级、HTML版式（自动/保真/流式/演示）与Office版式模式。",
+		description: "将当前文档或指定页范围导出/转换为OFD、PDF、HTML、DOCX、XLSX、PPTX、XPS、OXPS、PNG、JPG、SVG或TXT，支持压缩等级、内容形态（OFD/PDF/XPS/OXPS矢量/纯图/灰度/黑白扫描防编辑）、HTML版式与Office版式模式。",
 		parameters: {
 			type: "object",
 			properties: {
@@ -5768,6 +5768,11 @@ const AI_TOOLS = [
 					type: "string",
 					enum: ["ofd", "pdf", "html", "docx", "xlsx", "pptx", "xps", "oxps", "png", "jpg", "svg", "txt"],
 					description: "目标格式，如html、docx、xlsx、pptx、pdf、ofd",
+				},
+				contentMode: {
+					type: "string",
+					enum: ["vector", "image", "gray", "mono"],
+					description: "版式文档(ofd/pdf/xps/oxps)内容形态：vector矢量(默认)、image原色纯图、gray灰度纯图、mono黑白纯图（防编辑扫描件）",
 				},
 				compression: {
 					type: "string",
@@ -5811,7 +5816,7 @@ const AI_TOOLS = [
 				outputPassword: { type: "string", description: "可选输出加密口令（支持OFD/PDF/DOCX/XLSX/PPTX），留空不设新口令" },
 				keepPassword: { type: "boolean", description: "原文档已加密且未设新口令时是否保留原口令或原证书加密（Office证书加密仅支持在导出Office格式时保留，导出OFD/PDF不可保留）" },
 				pages: { type: "string", description: "可选页码范围如1-3,5，留空为全部页" },
-				dpi: { type: "number", description: "可选图片导出DPI，如150或300" },
+				dpi: { type: "number", description: "可选图片或纯图文档导出DPI，如150或300" },
 				fallbackRasterDPI: { type: "number", description: "可选复杂图元回退光栅DPI" },
 			},
 			required: ["format"],
@@ -5833,6 +5838,14 @@ const AI_TOOLS = [
 			if (!compression) throw new Error(`无效的压缩等级：${compressionPreset}`);
 			const isOOX = format === "docx" || format === "xlsx" || format === "pptx";
 			const isHTML = format === "html";
+			const isFixedDoc = format === "ofd" || format === "pdf" || format === "xps" || format === "oxps";
+			const contentMode = String(args.contentMode || "vector").trim().toLowerCase() || "vector";
+			if (!["vector", "image", "gray", "mono"].includes(contentMode)) {
+				throw new Error(`无效的内容形态：${contentMode}`);
+			}
+			if (contentMode !== "vector" && !isFixedDoc) {
+				throw new Error(`目标格式${format.toUpperCase()}不支持纯图内容形态`);
+			}
 			const ooxLayout = isOOX ? (String(args.ooxLayout || "auto").trim().toLowerCase() || "auto") : "";
 			if (isOOX && !["auto", "flow", "exact"].includes(ooxLayout)) {
 				throw new Error(`无效的Office版式模式：${ooxLayout}`);
@@ -5848,6 +5861,7 @@ const AI_TOOLS = [
 				if (!Array.isArray(indices) || !indices.length) throw new Error("页码范围无效");
 			}
 			const options = { compression };
+			if (contentMode !== "vector") options.contentMode = contentMode;
 			if (isOOX) {
 				options.ooxLayout = ooxLayout;
 				options.ooxEmbedFonts = typeof args.ooxEmbedFonts === "boolean" ? args.ooxEmbedFonts : false;
@@ -5909,7 +5923,7 @@ const AI_TOOLS = [
 			const docFormat = String(st.sourceFormat || st.doc?.format || "").toLowerCase();
 			const encMethods = Array.isArray(docEnc?.methods) && docEnc.methods.length ? docEnc.methods : docEnc?.method ? [docEnc.method] : [];
 			const canKeepEncryption = Boolean(docEnc?.encrypted && !docEnc?.policyRequired) && (
-				format === "ofd"
+				format === "ofd" && contentMode === "vector"
 					? !docEnc.sourceCertOnly
 					: supportsPassword && (
 						(encMethods.length === 1 && encMethods[0] === "1.1.1")
@@ -5937,9 +5951,10 @@ const AI_TOOLS = [
 				throw new Error(exported?.error || "导出失败");
 			}
 			const effectiveKeepPassword = !hasOutputPassword && options.keepPassword === true && canKeepEncryption;
-			const preservedOFDEncryption = format === "ofd" && args.keepPassword !== false && Boolean(docEnc?.encrypted && !docEnc?.sourceCertOnly && !docEnc?.policyRequired) && !hasOutputPassword;
+			const preservedOFDEncryption = format === "ofd" && args.keepPassword !== false && canKeepEncryption && !hasOutputPassword;
 			const encryptedOutput = typeof exported.encrypted === "boolean" ? exported.encrypted : (hasOutputPassword || effectiveKeepPassword || preservedOFDEncryption);
 			const parts = [format.toUpperCase()];
+			if (contentMode !== "vector") parts.push({ image: "纯图", gray: "灰度", mono: "黑白" }[contentMode]);
 			if (encryptedOutput) parts.push("加密");
 			if (indices) parts.push(indices.length === 1 ? `第${indices[0] + 1}页` : `共${indices.length}页`);
 			return {
@@ -5947,6 +5962,7 @@ const AI_TOOLS = [
 				result: {
 					ok: true,
 					format,
+					...(contentMode !== "vector" ? { contentMode } : {}),
 					compression: compressionPreset,
 					...(isOOX ? { ooxLayout, ooxPreserveVectors: options.ooxPreserveVectors, ...(options.ooxEmbedFonts ? { ooxEmbedFonts: true } : {}) } : {}),
 					...(isHTML ? { htmlMode, ...(options.htmlTitle ? { htmlTitle: options.htmlTitle } : {}), ...(options.htmlLang ? { htmlLang: options.htmlLang } : {}), ...(typeof options.includeOutline === "boolean" ? { includeOutline: options.includeOutline } : {}), ...(typeof options.includeNotes === "boolean" ? { includeNotes: options.includeNotes } : {}), ...(typeof options.interactiveAnimations === "boolean" ? { interactiveAnimations: options.interactiveAnimations } : {}), ...(options.htmlAutoPlayMs !== undefined ? { htmlAutoPlayMs: options.htmlAutoPlayMs } : {}), ...(typeof options.htmlTextAsPath === "boolean" ? { htmlTextAsPath: options.htmlTextAsPath } : {}), ...(typeof options.htmlEmbed === "boolean" ? { htmlEmbed: options.htmlEmbed } : {}) } : {}),
