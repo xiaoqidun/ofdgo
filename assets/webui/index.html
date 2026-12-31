@@ -28,7 +28,7 @@
 		</div>
 		<header class="toolbar-frame">
 			<div class="toolbar app-bar">
-				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" multiple>
+				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" multiple>
 				<input id="fontInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc,font/*" multiple>
 				<input id="fontDirectoryInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc" webkitdirectory multiple>
 				<div class="tool-group">
@@ -39,6 +39,7 @@
 					<button id="saveAsButton" class="icon-button" type="button" title="另存" disabled><span class="save-as-icon"></span></button>
 					<button id="editButton" class="icon-button" type="button" title="编辑" data-pressed="false" disabled><span class="edit-icon"></span></button>
 					<button id="convertButton" class="icon-button" type="button" title="转换"><span class="convert-icon"></span></button>
+					<button id="spliceButton" class="icon-button" type="button" title="拼拆"><span class="splice-icon"></span></button>
 					<button id="printButton" class="icon-button" type="button" title="打印" disabled><span class="print-icon"></span></button>
 					<button id="togglePagesButton" class="icon-button" type="button" title="左侧" data-pressed="true"><span class="left-sidebar-icon"></span></button>
 					<button id="toggleMetaButton" class="icon-button" type="button" title="右侧" data-pressed="true"><span class="right-sidebar-icon"></span></button>
@@ -307,7 +308,7 @@
 		<dialog id="convertPanel" class="form-dialog convert-dialog">
 			<form id="convertForm">
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
-				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" multiple>
+				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" multiple>
 				<div class="convert-table"><div class="convert-head"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead></table></div><div class="convert-body"><table><colgroup><col><col><col><col><col></colgroup><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div></div>
 				<div class="convert-progress"><div id="convertProgress" class="progress-track"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
@@ -348,6 +349,37 @@
 					<button id="convertClose" class="button" type="button">关闭</button><button id="convertCancel" class="button" type="button" hidden>取消</button><button id="convertStart" class="button" type="submit" disabled>转换</button>
 				</div>
 			</form>
+		</dialog>
+		<dialog id="splicePanel" class="form-dialog splice-dialog">
+			<div class="splice-shell">
+				<input id="spliceFileInput" class="file-input" type="file" multiple>
+				<div class="splice-head">
+					<h2 class="form-title">文档拼拆</h2>
+					<div id="spliceTabs" class="splice-tabs">
+						<button type="button" class="splice-tab" data-mode="merge" data-selected="true">合并</button>
+						<button type="button" class="splice-tab" data-mode="split" data-selected="false">拆分</button>
+						<button type="button" class="splice-tab" data-mode="stitch" data-selected="false">拼图</button>
+						<button type="button" class="splice-tab" data-mode="extract" data-selected="false">提图</button>
+					</div>
+					<div class="splice-head-right">
+						<span id="spliceStat" class="splice-stat"></span>
+						<div id="spliceViewSeg" class="splice-seg">
+							<button type="button" data-view="list" data-selected="true">列表</button>
+							<button type="button" data-view="pages" data-selected="false">页面</button>
+						</div>
+					</div>
+				</div>
+				<div id="spliceBody" class="splice-body"></div>
+				<div id="spliceOptions" class="splice-options"></div>
+				<div class="splice-foot">
+					<div id="spliceFootLeft" class="splice-foot-left"></div>
+					<div id="spliceStatus" class="splice-status"></div>
+					<div class="splice-foot-right">
+						<button id="spliceClose" class="button" type="button">关闭</button>
+						<button id="spliceRun" class="button splice-primary" type="button" disabled>合并</button>
+					</div>
+				</div>
+			</div>
 		</dialog>
 		<dialog id="batchPagesPanel" class="form-dialog">
 			<form id="batchPagesForm">
@@ -500,7 +532,7 @@
 				<div id="createImagesRow" class="form-row" hidden>
 					<span>图片</span>
 					<div class="create-image-actions"><button id="createImageAdd" class="button" type="button">添加图片</button><div id="createImageOrder" class="form-options"><label><input type="radio" name="imageOrder" value="name-asc" checked><span>名称升序</span></label><label><input type="radio" name="imageOrder" value="name-desc"><span>名称降序</span></label><label><input type="radio" name="imageOrder" value="time-asc"><span>时间升序</span></label><label><input type="radio" name="imageOrder" value="time-desc"><span>时间降序</span></label><label><input type="radio" name="imageOrder" value="added"><span>添加顺序</span></label></div></div>
-					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.jp2,.j2k,.wdp,.hdp,.jxr,.jxl" multiple hidden disabled>
+					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.jxl" multiple hidden disabled>
 				</div>
 				<div id="createImageQueue" hidden>
 					<div id="createImageList" class="create-image-list"></div>
@@ -529,7 +561,7 @@
 		<dialog id="importPanel" class="form-dialog">
 			<form id="importForm">
 				<h2 id="importTitle" class="form-title">插入页面</h2>
-				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" required autofocus></div>
+				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.xlsx,.pptx" required autofocus></div>
 				<div class="form-row"><label for="importRange">范围</label><select id="importRange"><option value="all">全部</option><option value="custom">指定</option></select></div>
 				<div id="importDocuments" class="document-list" hidden></div>
 				<div id="importPagesRow" class="form-row" hidden><label id="importPagesLabel" for="importPages">页码</label><input id="importPages" type="text" autocomplete="off" spellcheck="false" disabled></div>
@@ -933,7 +965,7 @@
 				<label class="form-row" data-annotation="replace"><span>原文</span><select id="annotationOld"></select></label>
 				<label class="form-row" data-annotation="replace"><span>字体</span><select id="annotationFont"><option value="keep">原有</option><option value="current">当前</option></select></label>
 				<label class="form-row" id="annotationTextRow"><span>内容</span><textarea id="annotationText" rows="2" required></textarea></label>
-				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.jp2,.j2k,.wdp,.hdp,.jxr,.jxl,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp,image/jxl"></label>
+				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.gif,.webp,.tif"></label>
 				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>作者</span><input id="annotationAuthor" type="text"></label>
 				<label class="form-row" data-annotation="link"><span>目标</span><select id="annotationLinkKind"><option value="uri">网址</option><option value="page">页面</option><option value="keep" hidden>原有</option></select></label>
 				<label class="form-row" data-annotation="link" id="annotationAddressRow"><span>网址</span><input id="annotationAddress" type="text"></label>
@@ -1025,7 +1057,7 @@
 							<div class="form-row"><label for="signatureColor">墨色</label><input id="signatureColor" class="color-input" type="color" value="#111827"></div>
 							<div class="form-row"><label for="signatureWidth">笔粗</label><input id="signatureWidth" type="range" min="1.5" max="8" step="0.5" value="3"></div>
 						</div>
-						<input id="signaturePhotoFile" type="file" accept=".jxl,image/png,image/jpeg,image/webp,image/bmp,image/jxl" hidden>
+						<input id="signaturePhotoFile" type="file" accept=".png,.jpg,.jpeg,.bmp,.webp" hidden>
 					</div>
 				</div>
 				<div class="settings-footer stamp-footer">
@@ -1106,7 +1138,7 @@
 				<h2 id="insertTitle" class="form-title">添加图片</h2>
 				<div class="form-row">
 					<label for="insertImage">图片</label>
-					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.jp2,.j2k,.wdp,.hdp,.jxr,.jxl,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp,image/jxl" required autofocus>
+					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.gif,.webp,.tif" required autofocus>
 				</div>
 				<div id="insertFitRow" class="form-row" hidden>
 					<label for="insertFit">缩放</label>

@@ -19,9 +19,26 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
+	"io"
 
 	"github.com/xiaoqidun/jxrgo"
 )
+
+// JXRPageInfo 保存JPEG XR容器中单页图像的尺寸与物理分辨率元数据
+type JXRPageInfo struct {
+	Width  int
+	Height int
+	XDPI   float64
+	YDPI   float64
+}
+
+// JXRPage 保存从JPEG XR容器解码出的单页显示图像与物理分辨率
+type JXRPage struct {
+	Image image.Image
+	XDPI  float64
+	YDPI  float64
+}
 
 // IsJXR 判断是否为JPEG XR容器或独立码流数据
 // 入参: data 图片数据
@@ -78,6 +95,12 @@ func jxrDecodeOptions(workers int, warning func(jxrgo.Diagnostic)) *jxrgo.Decode
 // 入参: ctx 取消上下文, dec 根解码器
 // 返回: *jxrgo.Decoder 主图解码器, bool 是否需调用方关闭, jxrgo.Info 主图元数据, error 多页或读取错误
 func selectPrimaryJXR(ctx context.Context, dec *jxrgo.Decoder) (*jxrgo.Decoder, bool, jxrgo.Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, jxrgo.Info{}, err
+	}
 	count, err := dec.ImageCount(ctx)
 	if err != nil {
 		return nil, false, jxrgo.Info{}, err
@@ -88,6 +111,9 @@ func selectPrimaryJXR(ctx context.Context, dec *jxrgo.Decoder) (*jxrgo.Decoder, 
 	primaryIdx := -1
 	var primaryInfo jxrgo.Info
 	for i := range count {
+		if err := ctx.Err(); err != nil {
+			return nil, false, jxrgo.Info{}, err
+		}
 		info, infoErr := dec.ImageInfo(ctx, i)
 		if infoErr != nil {
 			return nil, false, jxrgo.Info{}, infoErr
@@ -99,6 +125,9 @@ func selectPrimaryJXR(ctx context.Context, dec *jxrgo.Decoder) (*jxrgo.Decoder, 
 			primaryIdx = i
 			primaryInfo = info
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, jxrgo.Info{}, err
 	}
 	if primaryIdx < 0 {
 		return nil, false, jxrgo.Info{}, fmt.Errorf("multiple JPEG XR pages are not supported in OFD resources")
@@ -198,4 +227,365 @@ func DecodeJXRInfoContext(ctx context.Context, data []byte) (jxrgo.Info, error) 
 		_ = target.Close()
 	}
 	return info, nil
+}
+
+// jxrPrimaryPageIndices 收集JPEG XR容器中的全部非预览图像序号，无非预览图时回退首图
+// 入参: ctx 取消上下文, dec 根解码器
+// 返回: []int 目标页序号切片, []jxrgo.Info 对应元数据切片, error 读取或取消错误
+func jxrPrimaryPageIndices(ctx context.Context, dec *jxrgo.Decoder) ([]int, []jxrgo.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	count, err := dec.ImageCount(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if count <= 1 {
+		return []int{0}, []jxrgo.Info{dec.Info()}, nil
+	}
+	indices := make([]int, 0, count)
+	infos := make([]jxrgo.Info, 0, count)
+	for i := range count {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		info, infoErr := dec.ImageInfo(ctx, i)
+		if infoErr != nil {
+			return nil, nil, infoErr
+		}
+		if info.ImageType&jxrgo.ImageTypePreview == 0 {
+			indices = append(indices, i)
+			infos = append(infos, info)
+		}
+	}
+	if len(indices) == 0 {
+		info, infoErr := dec.ImageInfo(ctx, 0)
+		if infoErr != nil {
+			return nil, nil, infoErr
+		}
+		return []int{0}, []jxrgo.Info{info}, nil
+	}
+	return indices, infos, nil
+}
+
+// ReadJXRPagesInfoContext 零像素解码扫描单页或多页JPEG XR容器的全部主图页尺寸与物理分辨率
+// 入参: ctx 取消上下文, data JPEG XR图像数据
+// 返回: []JXRPageInfo 页元信息切片, error 解析或取消错误
+func ReadJXRPagesInfoContext(ctx context.Context, data []byte) ([]JXRPageInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dec.Close() }()
+	_, infos, err := jxrPrimaryPageIndices(ctx, dec)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]JXRPageInfo, len(infos))
+	for i, info := range infos {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sz := info.Bounds.Size()
+		out[i] = JXRPageInfo{Width: sz.X, Height: sz.Y, XDPI: info.Resolution.X, YDPI: info.Resolution.Y}
+	}
+	return out, nil
+}
+
+// DecodeJXRPagesContext 解码单页或多页JPEG XR容器中的全部非预览主图页
+// 入参: ctx 取消上下文, data JPEG XR图像数据
+// 返回: []JXRPage 解码后的页切片, error 解码或取消错误
+func DecodeJXRPagesContext(ctx context.Context, data []byte) ([]JXRPage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptionsContext(ctx, 0, ignoreJXRWarning))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dec.Close() }()
+	indices, infos, err := jxrPrimaryPageIndices(ctx, dec)
+	if err != nil {
+		return nil, err
+	}
+	pages := make([]JXRPage, 0, len(indices))
+	for i, idx := range indices {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		target := dec
+		owned := false
+		if idx != 0 {
+			subDec, subErr := dec.ImageDecoder(ctx, idx)
+			if subErr != nil {
+				return nil, subErr
+			}
+			target = subDec
+			owned = true
+		}
+		img, dErr := target.DecodeDisplay(ctx)
+		if owned {
+			_ = target.Close()
+		}
+		if dErr != nil {
+			return nil, dErr
+		}
+		info := infos[i]
+		pages = append(pages, JXRPage{Image: img, XDPI: info.Resolution.X, YDPI: info.Resolution.Y})
+	}
+	return pages, nil
+}
+
+// jxrImageIsOpaque 检查标准图像全部像素是否完全不透明，扫描过程响应上下文取消
+// 入参: ctx 取消上下文, src 源图像
+// 返回: bool 是否完全不透明, error 取消错误
+func jxrImageIsOpaque(ctx context.Context, src image.Image) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	hasCancel := ctx != nil && ctx.Done() != nil
+	switch img := src.(type) {
+	case *image.NRGBA:
+		b := img.Bounds()
+		if b.Empty() {
+			return true, nil
+		}
+		w := b.Dx()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := img.PixOffset(b.Min.X, y)
+			row := img.Pix[off : off+w*4]
+			for i := 3; i < len(row); i += 4 {
+				if row[i] != 0xff {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	case *image.RGBA:
+		b := img.Bounds()
+		if b.Empty() {
+			return true, nil
+		}
+		w := b.Dx()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			off := img.PixOffset(b.Min.X, y)
+			row := img.Pix[off : off+w*4]
+			for i := 3; i < len(row); i += 4 {
+				if row[i] != 0xff {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	}
+	if op, ok := src.(interface{ Opaque() bool }); ok {
+		return op.Opaque(), nil
+	}
+	b := src.Bounds()
+	if b.Empty() {
+		return true, nil
+	}
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := src.At(x, y).RGBA()
+			if a != 0xffff {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// jxrRasterFromImage 将标准Go图像转换为带指定图像类型标记的JPEG XR原生Raster
+// 入参: ctx 取消上下文, src 源图像, imageType 容器图像类型标记, res 可选物理分辨率
+// 返回: *jxrgo.Raster 原生图像, error 转换或取消错误
+func jxrRasterFromImage(ctx context.Context, src image.Image, imageType jxrgo.ImageType, res *jxrgo.Resolution) (*jxrgo.Raster, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if src == nil {
+		return nil, fmt.Errorf("nil image")
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("invalid image dimensions")
+	}
+	rect := image.Rect(0, 0, w, h)
+	comp := jxrgo.ComponentInfo{Bounds: rect, Format: jxrgo.SampleUnsigned, Precision: 8}
+	limits := jxrLimits(ctx)
+	if gray, ok := src.(*image.Gray); ok {
+		info := jxrgo.Info{
+			ImageType:  imageType,
+			Bounds:     rect,
+			Channels:   1,
+			ColorSpace: jxrgo.ColorGray,
+			Components: []jxrgo.ComponentInfo{comp},
+		}
+		if res != nil {
+			info.Resolution = *res
+		}
+		r, err := jxrgo.NewRaster(info, limits)
+		if err != nil {
+			return nil, err
+		}
+		row := make([]byte, w)
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			off := (b.Min.Y+y-gray.Rect.Min.Y)*gray.Stride + (b.Min.X - gray.Rect.Min.X)
+			copy(row, gray.Pix[off:off+w])
+			if err := r.WriteRowGray(y, row); err != nil {
+				return nil, err
+			}
+		}
+		return r, nil
+	}
+	opaque, err := jxrImageIsOpaque(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	if opaque {
+		info := jxrgo.Info{
+			ImageType:  imageType,
+			Bounds:     rect,
+			Channels:   3,
+			ColorSpace: jxrgo.ColorRGB,
+			ColorHint:  jxrgo.ColorHintSRGB,
+			Components: []jxrgo.ComponentInfo{comp, comp, comp},
+		}
+		if res != nil {
+			info.Resolution = *res
+		}
+		r, err := jxrgo.NewRaster(info, limits)
+		if err != nil {
+			return nil, err
+		}
+		row := make([]byte, w*3)
+		for y := range h {
+			if y&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			for x := range w {
+				c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+				p := x * 3
+				row[p], row[p+1], row[p+2] = c.R, c.G, c.B
+			}
+			if err := r.WriteRowRGB(y, row); err != nil {
+				return nil, err
+			}
+		}
+		return r, nil
+	}
+	info := jxrgo.Info{
+		ImageType:  imageType,
+		Bounds:     rect,
+		Channels:   3,
+		ColorSpace: jxrgo.ColorRGB,
+		ColorHint:  jxrgo.ColorHintSRGB,
+		Alpha:      true,
+		Components: []jxrgo.ComponentInfo{comp, comp, comp, comp},
+	}
+	if res != nil {
+		info.Resolution = *res
+	}
+	r, err := jxrgo.NewRaster(info, limits)
+	if err != nil {
+		return nil, err
+	}
+	row := make([]byte, w*4)
+	for y := range h {
+		if y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		for x := range w {
+			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+			p := x * 4
+			row[p], row[p+1], row[p+2], row[p+3] = c.R, c.G, c.B, c.A
+		}
+		if err := r.WriteRowNRGBA(y, row); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// EncodeMultiPageJXRContext 将多页标准图像编码为标准多图JPEG XR容器文件
+// 入参: ctx 取消上下文, w 输出目标流, pages 图像页列表, opts 单页编码配置，可为nil
+// 返回: error 编码、写入或取消错误
+func EncodeMultiPageJXRContext(ctx context.Context, w io.Writer, pages []image.Image, opts *jxrgo.EncodeOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || len(pages) == 0 {
+		return fmt.Errorf("missing multi-page JPEG XR output or pages")
+	}
+	for _, page := range pages {
+		if page == nil {
+			return fmt.Errorf("nil JPEG XR page image")
+		}
+	}
+	var res *jxrgo.Resolution
+	if opts != nil {
+		res = opts.Resolution
+	}
+	imageType := jxrgo.ImageTypePage
+	firstSize := pages[0].Bounds().Size()
+	for _, page := range pages[1:] {
+		if page.Bounds().Size() != firstSize {
+			imageType = jxrgo.ImageTypeDefault
+			break
+		}
+	}
+	inputs := make([]jxrgo.ImageInput, len(pages))
+	for i, page := range pages {
+		raster, err := jxrRasterFromImage(ctx, page, imageType, res)
+		if err != nil {
+			return err
+		}
+		var pageOpts *jxrgo.EncodeOptions
+		if opts != nil {
+			copied := *opts
+			copied.Limits = jxrLimits(ctx)
+			pageOpts = &copied
+		}
+		inputs[i] = jxrgo.ImageInput{Raster: raster, Options: pageOpts}
+	}
+	return jxrgo.EncodeImages(ctx, w, inputs, &jxrgo.FileEncodeOptions{Limits: jxrLimits(ctx)})
 }

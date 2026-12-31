@@ -12872,7 +12872,8 @@ func (e *businessEngine) checkDocument(name string) error {
 	}
 	switch name {
 	case "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontFace", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoInspectImage", "ofdgoGenerateVisualSeal", "ofdgoRemoveImageBackground", "ofdgoPreviewBarcode",
-		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats", "ofdgoShrinkSession":
+		"ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal", "ofdgoPlanPrint", "ofdgoMemoryStats", "ofdgoShrinkSession",
+		"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract":
 		return nil
 	case "ofdgoDiscardObjects", "ofdgoExportObjects", "ofdgoCheckDocument", "ofdgoSourceContext", "ofdgoOpenSource", "ofdgoOpen", "ofdgoLoadSource", "ofdgoEditDocument", "ofdgoPageObjects", "ofdgoListPageObjects", "ofdgoObjectDetail", "ofdgoConfigure", "ofdgoSetCompatibility", "ofdgoDocumentInfo", "ofdgoPageInfos", "ofdgoSVGFontData", "ofdgoRenderBackends", "ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoParsePageRange", "ofdgoMatchFontFiles", "ofdgoOutlineLinks", "ofdgoDestinationView", "ofdgoDocumentNavigation", "ofdgoInvoices", "ofdgoRenderPage", "ofdgoPageText", "ofdgoPageInteractions", "ofdgoSearchPage", "ofdgoSearchPages", "ofdgoPagesText", "ofdgoOpenLinks", "ofdgoDiscardPrint", "ofdgoDiscardSave", "ofdgoSaveDocument", "ofdgoDetectFormat", "ofdgoSetBatchFonts", "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoLoadImport", "ofdgoClearImport", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoLayoutPrint", "ofdgoPrintSide", "ofdgoPrintSideImage", "ofdgoPrintHTML", "ofdgoPrintPDF", "ofdgoOFDEntrySignatureProtected", "ofdgoInspectOfficeSource":
 		return nil
@@ -19615,6 +19616,12 @@ func (e *businessEngine) businessCommands() map[string]func([]platformValue) (an
 		"ofdgoConvertFile":                e.convertFile,
 		"ofdgoConvertBatch":               e.convertBatch,
 		"ofdgoPackFiles":                  e.packFiles,
+		"ofdgoToolProbe":                  e.toolProbe,
+		"ofdgoToolThumb":                  e.toolThumb,
+		"ofdgoToolMerge":                  e.toolMerge,
+		"ofdgoToolSplit":                  e.toolSplit,
+		"ofdgoToolStitch":                 e.toolStitch,
+		"ofdgoToolExtract":                e.toolExtract,
 		"ofdgoOutputFormats":              func([]platformValue) (any, error) { return ofdgo.OutputFormats(), nil },
 		"ofdgoMemoryStats":                func([]platformValue) (any, error) { return readMemoryStats(), nil },
 		"ofdgoShrinkSession":              e.shrinkSession,

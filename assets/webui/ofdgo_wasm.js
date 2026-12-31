@@ -736,6 +736,24 @@ async function handleMessage(engine, { id, name, args }) {
 			args[4] = new Uint8Array(new FileReaderSync().readAsArrayBuffer(args[4]));
 		}
 		if (name === "ofdgoImagePreview" && args[0] instanceof Blob) args[0] = new Uint8Array(new FileReaderSync().readAsArrayBuffer(args[0]));
+		if (name === "ofdgoToolProbe" || name === "ofdgoToolThumb" || name === "ofdgoToolSplit" || name === "ofdgoToolExtract") {
+			if (args[0] instanceof Blob) {
+				const file = args[0], reader = new FileReaderSync();
+				args[0] = { size: file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size))) };
+			}
+		}
+		if (name === "ofdgoToolMerge" || name === "ofdgoToolStitch") {
+			if (Array.isArray(args[0])) {
+				const reader = new FileReaderSync();
+				args[0] = args[0].map(entry => {
+					if (entry && entry.input instanceof Blob) {
+						const file = entry.input;
+						return { ...entry, input: { size: file.size, read: (offset, size) => new Uint8Array(reader.readAsArrayBuffer(file.slice(offset, offset + size))) } };
+					}
+					return entry;
+				});
+			}
+		}
 		if (name === "ofdgoImportImages") {
 			const files = args[0], reader = new FileReaderSync();
 			args[0] = files.map(file => file.name);

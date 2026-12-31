@@ -30,6 +30,7 @@ import (
 	"github.com/xiaoqidun/jbig2"
 	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
 )
 
 // transparentEdgeImage 共享只读像素并按需计算透明边缘和采样边距

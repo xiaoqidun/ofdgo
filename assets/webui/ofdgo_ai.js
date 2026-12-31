@@ -6037,11 +6037,236 @@ const AI_TOOLS = [
 				const rev = res.revisionCount || 0;
 				const cmt = res.commentCount || 0;
 				if (rev && cmt) detail = `修订${rev}、批注${cmt}`;
-				else if (rev) detail = `共${rev}处修订`;
-				else if (cmt) detail = `共${cmt}条批注`;
-				else detail = "无修订批注";
+				else if (rev) detail = `修订${rev}处`;
+				else if (cmt) detail = `批注${cmt}条`;
+				else detail = "无修订";
 			} else if (res?.format === "pptx") detail = `共${res.slideCount || 0}页`;
 			return { detail, result: res };
+		},
+	},
+	{
+		name: "merge_documents",
+		label: () => "合并文档",
+		description: "将当前已打开的多个文档标签（支持OFD/PDF/XPS/Office混排）合并为一个OFD、PDF、XPS、OXPS或多页TIFF/JXR/JB2，支持偶页补白、连续页码、纸张规格、多卷保签及新标签打开。",
+		parameters: {
+			type: "object",
+			properties: {
+				tabIndices: { type: "array", items: { type: "integer" }, description: "可选要合并的已打开标签序号列表（1基），省略合并全部已打开标签" },
+				format: { type: "string", enum: ["ofd", "pdf", "xps", "oxps", "tiff", "jxr", "jb2"], description: "输出格式，默认ofd" },
+				structure: { type: "string", enum: ["single", "multi"], description: "OFD输出结构：single单卷、multi多卷保签，默认single" },
+				outlineMode: { type: "string", enum: ["filename", "keep", "none"], description: "目录策略：filename按文件名生成、keep保留源目录、none关闭，默认filename" },
+				paper: { type: "string", enum: ["keep", "a4", "a3", "a5"], description: "纸张规格：keep原样、a4、a3、a5，默认keep" },
+				padEvenPages: { type: "boolean", description: "单文件奇数页时是否自动补白便于双面打印" },
+				continuousPageNumbers: { type: "boolean", description: "是否在合并后统一添加连续页码" },
+				outputPassword: { type: "string", description: "可选输出口令（支持OFD/PDF）" },
+				openInTab: { type: "boolean", description: "合并为文档格式时是否直接在新标签页打开，默认true" },
+			},
+		},
+		async run(ctx, args) {
+			const tabs = await ctx.getAllOpenDocumentFiles();
+			if (!tabs.length) throw new Error("未打开文档");
+			let selected = tabs;
+			if (Array.isArray(args.tabIndices) && args.tabIndices.length) {
+				selected = [];
+				for (const raw of args.tabIndices) {
+					const idx = Number(raw);
+					if (!Number.isInteger(idx) || idx < 1 || idx > tabs.length) throw new Error(`标签序号越界：${raw}`);
+					selected.push(tabs[idx - 1]);
+				}
+			}
+			const format = String(args.format || "ofd").trim().toLowerCase();
+			if (!["ofd", "pdf", "xps", "oxps", "tiff", "jxr", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			const structure = String(args.structure || "single").trim().toLowerCase();
+			const outlineMode = String(args.outlineMode || "filename").trim().toLowerCase();
+			const paper = String(args.paper || "keep").trim().toLowerCase();
+			const items = selected.map(t => ({ name: t.name, input: t.file }));
+			const res = await ctx.callTool("ofdgoToolMerge", [items, {
+				format,
+				structure,
+				outlineMode,
+				paper: { preset: paper },
+				padEvenPages: Boolean(args.padEvenPages),
+				continuousPageNumbers: Boolean(args.continuousPageNumbers),
+				outputPassword: typeof args.outputPassword === "string" ? args.outputPassword : "",
+				allowDecrypted: true,
+			}]);
+			const baseName = String(selected[0].name || "合并文档").replace(/\.[^.]+$/, "");
+			const fileName = `${baseName}_合并.${res.extension || format}`;
+			const openInTab = args.openInTab !== false && ["ofd", "pdf", "xps", "oxps"].includes(res.format || format);
+			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, fileName);
+			else await ctx.downloadBytes(res.bytes, res.mime, fileName);
+			const outFmt = String(res.format || format).toUpperCase();
+			const detailParts = [outFmt];
+			if (typeof args.outputPassword === "string" && args.outputPassword) detailParts.push("加密");
+			detailParts.push(`共${res.pages || 0}页`);
+			return {
+				detail: detailParts.join("、"),
+				result: { ok: true, format: res.format || format, pages: res.pages || 0, sources: selected.map(t => t.name), fileName, openedInTab: openInTab },
+			};
+		},
+	},
+	{
+		name: "split_document",
+		label: a => a?.planOnly ? "预览拆分" : "拆分文档",
+		description: "将当前文档按页码范围、每N页、均分N份、目录章节、体积上限、奇偶页、画幅切片（左右/上下中切、四宫/九宫、A4/A3）或多卷拆包进行拆分，支持先预览方案或直接打包下载。",
+		parameters: {
+			type: "object",
+			properties: {
+				mode: { type: "string", enum: ["ranges", "pages", "parts", "outline", "size", "parity", "tile", "docs"], description: "拆分方式，默认pages" },
+				format: { type: "string", enum: ["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"], description: "输出格式，默认same随源" },
+				rangeExpr: { type: "string", description: "mode=ranges时的页段表达式，用分号分隔如1-3;4-6;7" },
+				pageCount: { type: "integer", description: "mode=pages时每份页数，默认1" },
+				partCount: { type: "integer", description: "mode=parts时均分份数，默认2" },
+				outlineLevel: { type: "integer", description: "mode=outline时按第几级目录拆（1-3），默认1" },
+				maxMB: { type: "number", description: "mode=size时单份体积上限MB，默认10" },
+				tilePreset: { type: "string", enum: ["2x1", "1x2", "2x2", "3x3", "a4", "a3"], description: "mode=tile时切片规格，默认2x1" },
+				naming: { type: "string", description: "命名模板，如{名称}_{序号}或{名称}_{目录}" },
+				planOnly: { type: "boolean", description: "为true时仅返回拆分预览清单不生成下载" },
+			},
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			const file = await ctx.getTabDocumentFile();
+			if (!file) throw new Error("未打开文档");
+			const mode = String(args.mode || "pages").trim().toLowerCase();
+			if (!["ranges", "pages", "parts", "outline", "size", "parity", "tile", "docs"].includes(mode)) throw new Error(`无效的拆分方式：${mode}`);
+			const format = String(args.format || "same").trim().toLowerCase();
+			if (!["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			const planOnly = Boolean(args.planOnly);
+			const res = await ctx.callTool("ofdgoToolSplit", [file, {
+				mode,
+				name: file.name,
+				format,
+				rangeExpr: typeof args.rangeExpr === "string" ? args.rangeExpr : "",
+				pageCount: Number(args.pageCount) > 0 ? Number(args.pageCount) : 1,
+				partCount: Number(args.partCount) > 0 ? Number(args.partCount) : 2,
+				outlineLevel: Number(args.outlineLevel) > 0 ? Number(args.outlineLevel) : 1,
+				maxMB: Number(args.maxMB) > 0 ? Number(args.maxMB) : 10,
+				tilePreset: String(args.tilePreset || "2x1").trim().toLowerCase(),
+				naming: typeof args.naming === "string" && args.naming.trim() ? args.naming.trim() : "{名称}_{序号}",
+				planOnly,
+				archive: !planOnly,
+			}]);
+			if (planOnly) {
+				const plans = Array.isArray(res?.plans) ? res.plans : [];
+				return { detail: `共${plans.length}份`, result: { ok: true, mode, count: plans.length, plans } };
+			}
+			const baseName = String(file.name || "文档").replace(/\.[^.]+$/, "");
+			const zipName = `${baseName}_拆分.zip`;
+			if (res?.bytes) await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+			return { detail: `共${res?.count || 0}份`, result: { ok: true, mode, count: res?.count || 0, fileName: zipName } };
+		},
+	},
+	{
+		name: "stitch_pages",
+		label: () => "拼接页面",
+		description: "将当前文档全部或指定页拼合为竖拼/横拼长图或M×N宫格拼版（N-Up），支持裁切线、纸张尺寸、OFD/PDF矢量及PNG/JPG/TIFF/BMP/JXL/JXR/JP2/JB2输出。",
+		parameters: {
+			type: "object",
+			properties: {
+				pages: { type: "string", description: "可选页码范围如1-4,6，留空为全部页" },
+				layout: { type: "string", enum: ["vertical", "horizontal", "grid"], description: "拼版方式：vertical竖拼、horizontal横拼、grid宫格，默认grid" },
+				columns: { type: "integer", description: "layout=grid时的列数，默认2" },
+				rows: { type: "integer", description: "layout=grid时的行数，默认2" },
+				cutLine: { type: "string", enum: ["none", "dashed", "border"], description: "裁线样式：none关闭、dashed虚线、border边框，默认dashed" },
+				paper: { type: "string", enum: ["image", "a4", "a3", "a5"], description: "纸张规格：image随图、a4、a3、a5，默认a4" },
+				format: { type: "string", enum: ["ofd", "pdf", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"], description: "输出格式，默认ofd" },
+				dpi: { type: "number", description: "光栅DPI，默认300" },
+				openInTab: { type: "boolean", description: "输出为OFD或PDF时是否直接在新标签页打开" },
+			},
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			const file = await ctx.getTabDocumentFile();
+			if (!file) throw new Error("未打开文档");
+			const layout = String(args.layout || "grid").trim().toLowerCase();
+			if (!["vertical", "horizontal", "grid"].includes(layout)) throw new Error(`无效的拼版方式：${layout}`);
+			const format = String(args.format || "ofd").trim().toLowerCase();
+			if (!["ofd", "pdf", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			const paper = String(args.paper || "a4").trim().toLowerCase();
+			if (!["image", "a4", "a3", "a5"].includes(paper)) throw new Error(`无效的纸张规格：${paper}`);
+			const baseName = String(file.name || "拼图").replace(/\.[^.]+$/, "");
+			const res = await ctx.callTool("ofdgoToolStitch", [[{
+				name: file.name,
+				input: file,
+				pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
+			}], {
+				name: baseName,
+				layout,
+				format,
+				columns: Number(args.columns) > 0 ? Number(args.columns) : 2,
+				rows: Number(args.rows) > 0 ? Number(args.rows) : 2,
+				cutLine: String(args.cutLine || "dashed").trim().toLowerCase(),
+				dpi: Number(args.dpi) > 0 ? Number(args.dpi) : 300,
+				paper: { preset: paper },
+			}]);
+			const outName = `${baseName}_拼图.${res.extension || format}`;
+			const openInTab = Boolean(args.openInTab) && ["ofd", "pdf"].includes(res.format || format);
+			if (openInTab) await ctx.openBytesInTab(res.bytes, res.mime, outName);
+			else await ctx.downloadBytes(res.bytes, res.mime, outName);
+			return {
+				detail: `${String(res.format || format).toUpperCase()}、共${res.pages || 1}页`,
+				result: { ok: true, layout, format: res.format || format, pages: res.pages || 1, fileName: outName, openedInTab: openInTab },
+			};
+		},
+	},
+	{
+		name: "extract_images",
+		label: a => a?.mode === "pages" ? "导出图片" : (a?.inspectOnly ? "扫描图片" : "提取图片"),
+		description: "从当前文档无损扫描/提取全部内嵌原始图片（支持去重、最小边长过滤与格式转码），或将指定页面批量渲染出图为PNG/JPG/SVG/TIFF/BMP/JXL/JXR/JP2/JB2并打包下载。",
+		parameters: {
+			type: "object",
+			properties: {
+				mode: { type: "string", enum: ["embedded", "pages"], description: "embedded提取内嵌原图、pages页面出图，默认embedded" },
+				inspectOnly: { type: "boolean", description: "mode=embedded时为true仅扫描原图元数据清单不下载" },
+				pages: { type: "string", description: "可选页码范围如1-5，留空为全部页" },
+				format: { type: "string", enum: ["raw", "png", "jpg", "svg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"], description: "输出格式：原图模式支持raw(默认)及各光栅格式，出图模式支持png(默认)/jpg/svg/tiff/bmp/jxl/jxr/jp2/jb2" },
+				deduplicate: { type: "boolean", description: "原图模式是否自动去重，默认true" },
+				minPx: { type: "integer", description: "原图模式过滤小于该像素边长的小图，默认0不过滤" },
+				dpi: { type: "number", description: "出图模式渲染DPI，默认300" },
+				colorMode: { type: "string", enum: ["color", "gray", "mono", "alpha"], description: "出图色彩模式：color原色、gray灰度、mono黑白、alpha透明，默认color" },
+			},
+		},
+		async run(ctx, args) {
+			ctx.requireDoc();
+			const file = await ctx.getTabDocumentFile();
+			if (!file) throw new Error("未打开文档");
+			const mode = String(args.mode || "embedded").trim().toLowerCase();
+			if (!["embedded", "pages"].includes(mode)) throw new Error(`无效的提图模式：${mode}`);
+			const inspectOnly = mode === "embedded" && Boolean(args.inspectOnly);
+			const format = String(args.format || (mode === "embedded" ? "raw" : "png")).trim().toLowerCase();
+			const allowedFormats = mode === "embedded"
+				? ["raw", "png", "jpg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"]
+				: ["png", "jpg", "svg", "tiff", "bmp", "jxl", "jxr", "jp2", "jb2"];
+			if (!allowedFormats.includes(format)) throw new Error(`不支持的目标格式：${format}`);
+			const res = await ctx.callTool("ofdgoToolExtract", [file, {
+				mode,
+				inspectOnly,
+				name: file.name,
+				format,
+				pageRange: typeof args.pages === "string" ? args.pages.trim() : "",
+				deduplicate: args.deduplicate !== false,
+				minPx: Number(args.minPx) > 0 ? Number(args.minPx) : 0,
+				dpi: Number(args.dpi) > 0 ? Number(args.dpi) : 300,
+				colorMode: String(args.colorMode || "color").trim().toLowerCase(),
+				archive: !inspectOnly,
+			}]);
+			if (inspectOnly) {
+				const images = (Array.isArray(res?.images) ? res.images : []).map(it => ({
+					id: it.id,
+					name: it.name,
+					format: it.format,
+					width: it.width,
+					height: it.height,
+					bytes: it.bytes,
+					pages: it.pages,
+				}));
+				return { detail: `共${images.length}张`, result: { ok: true, mode, count: images.length, images } };
+			}
+			const baseName = String(file.name || "图片").replace(/\.[^.]+$/, "");
+			const zipName = `${baseName}_${mode === "embedded" ? "原图" : "出图"}.zip`;
+			if (res?.bytes) await ctx.downloadBytes(res.bytes, "application/zip", zipName);
+			return { detail: `共${res?.count || 0}张`, result: { ok: true, mode, count: res?.count || 0, fileName: zipName } };
 		},
 	},
 ];
@@ -6075,20 +6300,20 @@ function formatToolErrorLabel(err) {
 	if (/未找到指定表格|没有可编辑表格/.test(msg)) return "表格缺失";
 	if (/未找到缓存/.test(msg)) return "缓存过期";
 	if (/不是外部Office文档|不包含结构化电子发票|无法定位电子发票/.test(msg)) return "格式不符";
-	if (/不支持|未知工具/.test(msg)) return "不支持项";
+	if (/不支持|未知工具/.test(msg)) return "暂不支持";
 	if (/缺少|不能为空|请提供|请至少填写|未提供/.test(msg)) return "参数缺失";
-	if (/无效|必须为|须为|至少需要|仅支持单个/.test(msg)) return "参数无效";
+	if (/无效|必须为|须为|至少需要|仅支持单个|越界/.test(msg)) return "参数无效";
 	return "执行失败";
 }
 
 function formatRequestErrorLabel(err) {
-	if (isContextOverflowError(err)) return "上下文超限";
+	if (isContextOverflowError(err)) return "内容超限";
 	if (isPayloadTooLargeError(err)) return "载荷过大";
 	const status = Number(err?.status) || 0;
 	const msg = String(err?.message || err || "");
 	if (status === 401 || /unauthorized|invalid.*api.?key|authentication/i.test(msg)) return "鉴权失败";
 	if (status === 403 || /forbidden|permission denied/i.test(msg)) return "权限不足";
-	if (status === 404 || /model.*not.*(found|exist)|not found/i.test(msg)) return "模型不可用";
+	if (status === 404 || /model.*not.*(found|exist)|not found/i.test(msg)) return "模型无效";
 	if (status === 429 || /rate limit|too many requests|quota/i.test(msg)) return "频率受限";
 	if (status >= 500 || /overloaded|unavailable|bad gateway|internal server/i.test(msg)) return "服务异常";
 	if (/timeout|timed out|deadline/i.test(msg)) return "响应超时";
@@ -9442,7 +9667,7 @@ class AssistantController {
 				let tabClosed = false;
 				const rawToolOutputs = [];
 				const batchRefreshTools = result.toolCalls.length > 1;
-				const visualReadTools = new Set(["inspect_page_image", "navigate_page", "export_document"]);
+				const visualReadTools = new Set(["inspect_page_image", "navigate_page", "export_document", "merge_documents", "split_document", "stitch_pages", "extract_images"]);
 				const concurrentReadTools = new Set(["read_content", "read_pages_text", "search_text", "inspect_page_image", "get_document_info", "list_page_objects", "inspect_office_source"]);
 				const isConcurrentReadTool = tc => concurrentReadTools.has(tc.name) || (tc.name === "manage_table" && tc.args?.action === "read");
 				const maxReadConcurrency = nativeHost ? Math.min(4, Math.max(2, nativeHost.parallelism || 2)) : 2;
@@ -10489,6 +10714,31 @@ export function createAssistantFeature(api) {
 				assertOwnerAlive();
 				if (typeof api.exportDocument !== "function") throw new Error("当前环境暂不支持自动导出");
 				return raceAbort(api.exportDocument(ownerTab, format, indices, options), signal);
+			},
+			callTool: (name, callArgs) => {
+				assertOwnerAlive();
+				if (typeof api.callTool !== "function") throw new Error("当前环境暂不支持文档拼拆");
+				return raceAbort(api.callTool(name, callArgs, { signal }), signal);
+			},
+			getTabDocumentFile: (tab = ownerTab) => {
+				assertOwnerAlive();
+				if (typeof api.getTabDocumentFile !== "function") throw new Error("当前环境暂不支持读取文档文件");
+				return raceAbort(api.getTabDocumentFile(tab), signal);
+			},
+			getAllOpenDocumentFiles: () => {
+				assertOwnerAlive();
+				if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
+				return raceAbort(api.getAllOpenDocumentFiles(), signal);
+			},
+			downloadBytes: (bytes, mime, name) => {
+				assertOwnerAlive();
+				if (typeof api.downloadBytes !== "function") throw new Error("当前环境暂不支持下载文件");
+				return api.downloadBytes(bytes, mime, name);
+			},
+			openBytesInTab: (bytes, mime, name) => {
+				assertOwnerAlive();
+				if (typeof api.openBytesInTab !== "function") throw new Error("当前环境暂不支持打开文档");
+				return raceAbort(api.openBytesInTab(bytes, mime, name), signal);
 			},
 			getAttachment: ref => controller.getAttachment(ref, ownerTab?.id),
 		};

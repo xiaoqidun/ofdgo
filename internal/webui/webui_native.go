@@ -308,7 +308,8 @@ func nativeReadOnly(name string) bool {
 		"ofdgoResourceReferences", "ofdgoResourceTargets", "ofdgoResources", "ofdgoRichTextFonts", "ofdgoSVGFontData",
 		"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoShrinkSession", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
 		"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
-		"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp":
+		"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
+		"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract":
 		return true
 	}
 	return false
@@ -321,7 +322,8 @@ func nativeDetachedCall(name string) bool {
 	switch name {
 	case "ofdgoConvertFile", "ofdgoConvertBatch", "ofdgoPackFiles", "ofdgoDetectFormat", "ofdgoMemoryStats", "ofdgoVerifySignatureTimestamp", "ofdgoVerifySignatureRevocation", "ofdgoParseSignatureSeal",
 		"ofdgoFontFaces", "ofdgoFontFace", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoCheckTextFont", "ofdgoImagePreview", "ofdgoRemoveImageBackground", "ofdgoGenerateVisualSeal", "ofdgoPreviewBarcode",
-		"ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoRenderBackends":
+		"ofdgoOutputFormats", "ofdgoExportFormats", "ofdgoRenderBackends",
+		"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract":
 		return true
 	}
 	return false
@@ -1656,6 +1658,23 @@ func scrubNativeCallSecrets(name string, args []any) {
 					}
 				}
 			}
+		}
+	case "ofdgoToolMerge", "ofdgoToolStitch":
+		if len(args) > 1 {
+			scrubNativeSecretBytes(args[1])
+		}
+		if len(args) > 0 {
+			if items, ok := args[0].([]any); ok {
+				for _, raw := range items {
+					if m, ok := raw.(map[string]any); ok {
+						scrubNativeSecretBytes(m)
+					}
+				}
+			}
+		}
+	case "ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolSplit", "ofdgoToolExtract":
+		for i := 1; i < len(args); i++ {
+			scrubNativeSecretBytes(args[i])
 		}
 	case "ofdgoExportDocument", "ofdgoExportPage", "ofdgoSaveDocument", "ofdgoSaveSnapshot":
 		for _, arg := range args {

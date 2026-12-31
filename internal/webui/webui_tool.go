@@ -1,0 +1,866 @@
+// Copyright 2025-2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build !wasm || js
+
+package webui
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+
+	"github.com/xiaoqidun/ofdgo"
+)
+
+// toolFileOutput 保存多文件输出场景下的单个生成文件元信息与内容
+type toolFileOutput struct {
+	name      string
+	extension string
+	mime      string
+	data      []byte
+}
+
+// toolPaperFromJS 从前端选项对象读取与新建文档对齐的纸张规格参数
+// 入参: raw 纸张选项对象
+// 返回: ofdgo.PaperOptions 规范化纸张配置
+func toolPaperFromJS(raw platformValue) ofdgo.PaperOptions {
+	if isNilValue(raw) || raw.Type() != platformTypeObject {
+		return ofdgo.PaperOptions{}
+	}
+	opts := ofdgo.PaperOptions{
+		Preset:    optionalString(raw.Get("preset")),
+		Direction: optionalString(raw.Get("direction")),
+	}
+	if v := raw.Get("width"); v.Type() == platformTypeNumber {
+		opts.Width = v.Float()
+	}
+	if v := raw.Get("height"); v.Type() == platformTypeNumber {
+		opts.Height = v.Float()
+	}
+	if v := raw.Get("margin"); v.Type() == platformTypeNumber {
+		opts.Margin = v.Float()
+	}
+	if v := raw.Get("dpi"); v.Type() == platformTypeNumber {
+		opts.DPI = v.Float()
+	}
+	return opts
+}
+
+// toolOutlinesToJS 递归将引擎目录树转换为前端JSON结构
+// 入参: nodes 目录节点切片
+// 返回: []any 前端数组结构
+func toolOutlinesToJS(nodes []ofdgo.OutlineNode) []any {
+	if len(nodes) == 0 {
+		return []any{}
+	}
+	out := make([]any, len(nodes))
+	for i, n := range nodes {
+		item := map[string]any{
+			"title": n.Title,
+			"page":  n.Page,
+			"level": n.Level,
+		}
+		if len(n.Children) > 0 {
+			item["children"] = toolOutlinesToJS(n.Children)
+		}
+		out[i] = item
+	}
+	return out
+}
+
+// toolFilesToJS 将多文件写出列表打包为含Uint8Array载荷的前端结果数组
+// 入参: files 生成文件列表
+// 返回: []any 前端对象数组
+func toolFilesToJS(files []toolFileOutput) []any {
+	out := make([]any, len(files))
+	for i, f := range files {
+		out[i] = map[string]any{
+			"name":      f.name,
+			"extension": f.extension,
+			"mime":      f.mime,
+			"size":      len(f.data),
+			"bytes":     bytesToJS(f.data),
+		}
+	}
+	return out
+}
+
+// toolOptionalInt 读取可选整数字段，缺省或非数字时返回默认值
+// 入参: v 平台参数值, fallback 默认值
+// 返回: int 整数结果
+func toolOptionalInt(v platformValue, fallback int) int {
+	if v.Type() == platformTypeNumber {
+		return v.Int()
+	}
+	return fallback
+}
+
+// toolOptionalFloat 读取可选浮点字段，缺省或非数字时返回默认值
+// 入参: v 平台参数值, fallback 默认值
+// 返回: float64 浮点结果
+func toolOptionalFloat(v platformValue, fallback float64) float64 {
+	if v.Type() == platformTypeNumber {
+		return v.Float()
+	}
+	return fallback
+}
+
+// toolIntSliceFromJS 读取整数数组参数
+// 入参: v 平台数组值
+// 返回: []int 整数切片
+func toolIntSliceFromJS(v platformValue) []int {
+	if !isArrayValue(v) || v.Length() == 0 {
+		return nil
+	}
+	out := make([]int, 0, v.Length())
+	for i := 0; i < v.Length(); i++ {
+		if el := v.Index(i); el.Type() == platformTypeNumber {
+			out = append(out, el.Int())
+		}
+	}
+	return out
+}
+
+// toolExtForWebUI 返回规范化格式对应的默认扩展名
+// 入参: format 规范化格式名
+// 返回: string 扩展名
+func toolExtForWebUI(format string) string {
+	switch ofdgo.NormalizeFormat(format) {
+	case ofdgo.FormatOFD:
+		return "ofd"
+	case ofdgo.FormatPDF:
+		return "pdf"
+	case ofdgo.FormatXPS:
+		return "xps"
+	case ofdgo.FormatOXPS:
+		return "oxps"
+	case ofdgo.FormatDOCX:
+		return "docx"
+	case ofdgo.FormatXLSX:
+		return "xlsx"
+	case ofdgo.FormatPPTX:
+		return "pptx"
+	case ofdgo.FormatPNG:
+		return "png"
+	case ofdgo.FormatJPG:
+		return "jpg"
+	case ofdgo.FormatBMP:
+		return "bmp"
+	case ofdgo.FormatTIFF:
+		return "tiff"
+	case ofdgo.FormatJXL:
+		return "jxl"
+	case ofdgo.FormatJXR:
+		return "jxr"
+	case ofdgo.FormatJP2:
+		return "jp2"
+	case ofdgo.FormatJB2:
+		return "jb2"
+	case ofdgo.FormatSVG:
+		return "svg"
+	default:
+		return "bin"
+	}
+}
+
+// toolMIMEForWebUI 返回规范化格式对应的MIME类型
+// 入参: format 规范化格式名
+// 返回: string MIME类型
+func toolMIMEForWebUI(format string) string {
+	switch ofdgo.NormalizeFormat(format) {
+	case ofdgo.FormatOFD:
+		return "application/ofd"
+	case ofdgo.FormatPDF:
+		return "application/pdf"
+	case ofdgo.FormatXPS:
+		return "application/vnd.ms-xpsdocument"
+	case ofdgo.FormatOXPS:
+		return "application/oxps"
+	case ofdgo.FormatDOCX:
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ofdgo.FormatXLSX:
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case ofdgo.FormatPPTX:
+		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case ofdgo.FormatPNG:
+		return "image/png"
+	case ofdgo.FormatJPG:
+		return "image/jpeg"
+	case ofdgo.FormatBMP:
+		return "image/bmp"
+	case ofdgo.FormatTIFF:
+		return "image/tiff"
+	case ofdgo.FormatJXL:
+		return "image/jxl"
+	case ofdgo.FormatJXR:
+		return "image/vnd.ms-photo"
+	case ofdgo.FormatJP2:
+		return "image/jp2"
+	case ofdgo.FormatJB2:
+		return "image/jbig2"
+	case ofdgo.FormatSVG:
+		return "image/svg+xml"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// toolDiagnosticsToJS 将引擎诊断警告列表转换为前端JSON数组结构
+// 入参: list 诊断切片
+// 返回: []any 前端数组
+func toolDiagnosticsToJS(list []ofdgo.Diagnostic) []any {
+	if len(list) == 0 {
+		return []any{}
+	}
+	out := make([]any, len(list))
+	for i, d := range list {
+		item := map[string]any{"message": d.Message}
+		if d.Document != 0 {
+			item["document"] = d.Document
+		}
+		if d.Page != 0 {
+			item["page"] = d.Page
+		}
+		if d.Offset != 0 {
+			item["offset"] = d.Offset
+		}
+		if d.Part != "" {
+			item["part"] = d.Part
+		}
+		if d.Element != "" {
+			item["element"] = d.Element
+		}
+		out[i] = item
+	}
+	return out
+}
+
+// toolProbe 探测文档或全格式图像的页数、格式、子文档数、每页尺寸与目录树
+// 入参: args 输入源与可选配置对象
+// 返回: any 探测结果对象, error 探测或取消错误
+func (e *businessEngine) toolProbe(args []platformValue) (any, error) {
+	if len(args) < 1 || isNilValue(args[0]) {
+		return nil, fmt.Errorf("missing probe input")
+	}
+	input, err := e.inputFromValue(args[0])
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	opts := ofdgo.ProbeOptions{
+		Runtime:       e.runtime,
+		Compatibility: e.compatibility,
+	}
+	if len(args) > 1 && !isNilValue(args[1]) && args[1].Type() == platformTypeObject {
+		s := args[1]
+		opts.InputFormat = optionalString(s.Get("inputFormat"))
+		opts.DocumentIndex = toolOptionalInt(s.Get("documentIndex"), 0)
+		if credVal := s.Get("credentials"); !isNilValue(credVal) {
+			cred, cErr := e.credentialsFromJS(credVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			defer clear(cred.Password)
+			opts.Credentials = &cred
+			opts.PasswordUTF8 = true
+		}
+	}
+	info, err := ofdgo.ProbeSource(e.operationContext(), input, opts)
+	if err != nil {
+		return nil, err
+	}
+	sizes := make([]any, len(info.PageSizes))
+	for i, sz := range info.PageSizes {
+		sizes[i] = map[string]any{
+			"width":       sz.WidthMM,
+			"height":      sz.HeightMM,
+			"pixelWidth":  sz.PixelWidth,
+			"pixelHeight": sz.PixelHeight,
+		}
+	}
+	return successResult(map[string]any{
+		"format":        info.Format,
+		"isImage":       info.IsImage,
+		"pages":         info.Pages,
+		"documentCount": info.DocumentCount,
+		"bytes":         info.Bytes,
+		"encrypted":     info.Encrypted,
+		"pageSizes":     sizes,
+		"outlines":      toolOutlinesToJS(info.Outlines),
+	}), nil
+}
+
+// toolThumb 按需渲染指定页的PNG缩略图，供页面编排与可视化切刀视图懒加载
+// 入参: args 输入源、零基页码及可选尺寸配置对象
+// 返回: any 缩略图字节与MIME, error 渲染或取消错误
+func (e *businessEngine) toolThumb(args []platformValue) (any, error) {
+	if len(args) < 2 || isNilValue(args[0]) {
+		return nil, fmt.Errorf("missing thumb arguments")
+	}
+	input, err := e.inputFromValue(args[0])
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	pageIndex := toolOptionalInt(args[1], 0)
+	opts := ofdgo.ThumbOptions{
+		MaxSide:       200,
+		Runtime:       e.runtime,
+		Compatibility: e.compatibility,
+	}
+	if len(args) > 2 && !isNilValue(args[2]) && args[2].Type() == platformTypeObject {
+		s := args[2]
+		opts.MaxSide = toolOptionalInt(s.Get("maxSide"), 200)
+		opts.InputFormat = optionalString(s.Get("inputFormat"))
+		opts.DocumentIndex = toolOptionalInt(s.Get("documentIndex"), 0)
+		if credVal := s.Get("credentials"); !isNilValue(credVal) {
+			cred, cErr := e.credentialsFromJS(credVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			defer clear(cred.Password)
+			opts.Credentials = &cred
+			opts.PasswordUTF8 = true
+		}
+	}
+	data, mime, err := ofdgo.RenderThumbnail(e.operationContext(), input, pageIndex, opts)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{
+		"mime":  mime,
+		"bytes": bytesToJS(data),
+	}), nil
+}
+
+// toolMerge 执行全格式文档与图像合并，返回成品文件字节与统计报告
+// 入参: args 输入项数组与合并选项对象
+// 返回: any 合并结果字节与统计, error 合并或取消错误
+func (e *businessEngine) toolMerge(args []platformValue) (any, error) {
+	if len(args) < 2 || !isArrayValue(args[0]) {
+		return nil, fmt.Errorf("missing merge arguments")
+	}
+	itemsArg := args[0]
+	settings := args[1]
+	count := itemsArg.Length()
+	items := make([]ofdgo.MergeItem, count)
+	var cleanups []func()
+	defer func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}()
+	for i := range count {
+		entry := itemsArg.Index(i)
+		input, err := e.inputFromValue(entry.Get("input"))
+		if err != nil {
+			return nil, fmt.Errorf("item %d: %w", i+1, err)
+		}
+		cleanups = append(cleanups, func() { _ = input.Close() })
+		item := ofdgo.MergeItem{
+			Name:          optionalString(entry.Get("name")),
+			Input:         input,
+			InputFormat:   optionalString(entry.Get("inputFormat")),
+			DocumentIndex: toolOptionalInt(entry.Get("documentIndex"), 0),
+			Pages:         toolIntSliceFromJS(entry.Get("pages")),
+			PageRange:     optionalString(entry.Get("pageRange")),
+			Rotate:        toolOptionalInt(entry.Get("rotate"), 0),
+		}
+		if credVal := entry.Get("credentials"); !isNilValue(credVal) {
+			cred, cErr := e.credentialsFromJS(credVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			cleanups = append(cleanups, func() { clear(cred.Password) })
+			item.Credentials = &cred
+			item.PasswordUTF8 = true
+		}
+		items[i] = item
+	}
+	opts := ofdgo.MergeOptions{
+		OutputFormat:  ofdgo.FormatOFD,
+		Runtime:       e.runtime,
+		Compatibility: e.compatibility,
+	}
+	if !isNilValue(settings) && settings.Type() == platformTypeObject {
+		if v := optionalString(settings.Get("format")); v != "" {
+			opts.OutputFormat = v
+		}
+		opts.Structure = optionalString(settings.Get("structure"))
+		opts.OutlineMode = optionalString(settings.Get("outlineMode"))
+		opts.Paper = toolPaperFromJS(settings.Get("paper"))
+		opts.PadEvenPages = optionalBool(settings.Get("padEvenPages"))
+		opts.ContinuousPageNumbers = optionalBool(settings.Get("continuousPageNumbers"))
+		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 150)
+		opts.AllowDecrypted = optionalBool(settings.Get("allowDecrypted"))
+		if v := settings.Get("fontMode"); v.Type() == platformTypeNumber {
+			mode := v.Int()
+			if mode >= 0 && mode <= int(ofdgo.FontExternal) {
+				opts.FontMode = ofdgo.FontMode(mode)
+			}
+		}
+		if compVal := settings.Get("compression"); !isNilValue(compVal) {
+			if err := e.compressionFromJS(compVal, &opts.Compression); err != nil {
+				return nil, err
+			}
+		}
+		if pwdVal := settings.Get("outputPassword"); !isNilValue(pwdVal) {
+			pwd, pErr := e.passwordBytesFromJS(pwdVal)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if len(pwd) > 0 {
+				cleanups = append(cleanups, func() { clear(pwd) })
+				opts.OutputPassword = pwd
+			}
+		}
+		if planVal := settings.Get("pagePlan"); isArrayValue(planVal) && planVal.Length() > 0 {
+			plan := make([]ofdgo.MergePageSpec, planVal.Length())
+			for i := 0; i < planVal.Length(); i++ {
+				sp := planVal.Index(i)
+				plan[i] = ofdgo.MergePageSpec{
+					ItemIndex: toolOptionalInt(sp.Get("itemIndex"), 0),
+					PageIndex: toolOptionalInt(sp.Get("pageIndex"), 0),
+					Rotate:    toolOptionalInt(sp.Get("rotate"), 0),
+					Blank:     optionalBool(sp.Get("blank")),
+					WidthMM:   toolOptionalFloat(sp.Get("width"), 0),
+					HeightMM:  toolOptionalFloat(sp.Get("height"), 0),
+				}
+			}
+			opts.PagePlan = plan
+		}
+	}
+	var outBuf bytes.Buffer
+	rep, err := ofdgo.Merge(e.operationContext(), items, &outBuf, opts)
+	if err != nil {
+		return nil, err
+	}
+	ext := toolExtForWebUI(rep.OutputFormat)
+	mime := toolMIMEForWebUI(rep.OutputFormat)
+	return successResult(map[string]any{
+		"format":    rep.OutputFormat,
+		"extension": ext,
+		"mime":      mime,
+		"pages":     rep.Pages,
+		"documents": rep.Documents,
+		"size":      outBuf.Len(),
+		"bytes":     bytesToJS(outBuf.Bytes()),
+		"warnings":  toolDiagnosticsToJS(rep.Warnings),
+	}), nil
+}
+
+// toolSplit 执行拆分预算(planOnly)或8模式文档与图像拆分，支持打包ZIP与多文件目录双输出
+// 入参: args 输入源与拆分选项对象
+// 返回: any 预算计划或拆分产出文件集合, error 拆分或取消错误
+func (e *businessEngine) toolSplit(args []platformValue) (any, error) {
+	if len(args) < 2 || isNilValue(args[0]) {
+		return nil, fmt.Errorf("missing split arguments")
+	}
+	input, err := e.inputFromValue(args[0])
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	settings := args[1]
+	opts := ofdgo.SplitOptions{
+		Runtime:       e.runtime,
+		Compatibility: e.compatibility,
+	}
+	var planOnly, archive bool
+	if !isNilValue(settings) && settings.Type() == platformTypeObject {
+		opts.Mode = optionalString(settings.Get("mode"))
+		opts.Name = optionalString(settings.Get("name"))
+		opts.InputFormat = optionalString(settings.Get("inputFormat"))
+		opts.OutputFormat = optionalString(settings.Get("format"))
+		opts.RangeExpr = optionalString(settings.Get("rangeExpr"))
+		opts.PageCount = toolOptionalInt(settings.Get("pageCount"), 0)
+		opts.PartCount = toolOptionalInt(settings.Get("partCount"), 0)
+		opts.OutlineLevel = toolOptionalInt(settings.Get("outlineLevel"), 1)
+		if mb := toolOptionalFloat(settings.Get("maxMB"), 0); mb > 0 {
+			opts.MaxBytes = int64(mb * 1024 * 1024)
+		} else if maxBytes := toolOptionalFloat(settings.Get("maxBytes"), 0); maxBytes > 0 {
+			opts.MaxBytes = int64(maxBytes)
+		}
+		opts.TilePreset = optionalString(settings.Get("tilePreset"))
+		opts.TileCols = toolOptionalInt(settings.Get("tileCols"), 0)
+		opts.TileRows = toolOptionalInt(settings.Get("tileRows"), 0)
+		opts.NamingPattern = optionalString(settings.Get("naming"))
+		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 150)
+		opts.Quality = toolOptionalInt(settings.Get("quality"), 90)
+		opts.DocumentIndex = toolOptionalInt(settings.Get("documentIndex"), 0)
+		opts.KeepPassword = optionalBool(settings.Get("keepPassword"))
+		opts.AllowDecrypted = optionalBool(settings.Get("allowDecrypted"))
+		if rangesVal := settings.Get("ranges"); isArrayValue(rangesVal) && rangesVal.Length() > 0 {
+			opts.Ranges = e.stringsFromJS(rangesVal)
+		}
+		planOnly = optionalBool(settings.Get("planOnly"))
+		archive = optionalBool(settings.Get("archive"))
+		if compVal := settings.Get("compression"); !isNilValue(compVal) {
+			if err := e.compressionFromJS(compVal, &opts.Compression); err != nil {
+				return nil, err
+			}
+		}
+		if pwdVal := settings.Get("outputPassword"); !isNilValue(pwdVal) {
+			outPwd, pErr := e.passwordBytesFromJS(pwdVal)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if len(outPwd) > 0 {
+				defer clear(outPwd)
+				opts.OutputPassword = outPwd
+			}
+		}
+		if credVal := settings.Get("credentials"); !isNilValue(credVal) {
+			cred, cErr := e.credentialsFromJS(credVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			defer clear(cred.Password)
+			opts.Credentials = &cred
+			opts.PasswordUTF8 = true
+		}
+	}
+	if planOnly {
+		plans, err := ofdgo.PlanSplit(e.operationContext(), input, opts)
+		if err != nil {
+			return nil, err
+		}
+		list := make([]any, len(plans))
+		for i, pl := range plans {
+			pages := make([]any, len(pl.Pages))
+			for j, p := range pl.Pages {
+				pages[j] = p
+			}
+			list[i] = map[string]any{
+				"index":          pl.Index,
+				"name":           pl.Name,
+				"title":          pl.Title,
+				"pages":          pages,
+				"rangeText":      pl.RangeText,
+				"documentIndex":  pl.DocumentIndex,
+				"estimatedBytes": pl.EstimatedBytes,
+				"tileRow":        pl.TileRow,
+				"tileCol":        pl.TileCol,
+				"tileRows":       pl.TileRows,
+				"tileCols":       pl.TileCols,
+			}
+		}
+		return successResult(map[string]any{"plans": list}), nil
+	}
+	if archive {
+		var zipBuf bytes.Buffer
+		opts.Output = &zipBuf
+		rep, err := ofdgo.Split(e.operationContext(), input, opts)
+		if err != nil {
+			return nil, err
+		}
+		return successResult(map[string]any{
+			"archive":   true,
+			"format":    rep.OutputFormat,
+			"extension": "zip",
+			"mime":      "application/zip",
+			"count":     len(rep.Parts),
+			"size":      zipBuf.Len(),
+			"bytes":     bytesToJS(zipBuf.Bytes()),
+			"warnings":  toolDiagnosticsToJS(rep.Warnings),
+		}), nil
+	}
+	var files []toolFileOutput
+	opts.PartOutput = func(part ofdgo.SplitPartInfo, export func(io.Writer) error) error {
+		var buf bytes.Buffer
+		if err := export(&buf); err != nil {
+			return err
+		}
+		files = append(files, toolFileOutput{
+			name:      part.Name,
+			extension: part.Extension,
+			mime:      part.MIME,
+			data:      buf.Bytes(),
+		})
+		return nil
+	}
+	rep, err := ofdgo.Split(e.operationContext(), input, opts)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{
+		"archive":  false,
+		"format":   rep.OutputFormat,
+		"count":    len(files),
+		"files":    toolFilesToJS(files),
+		"warnings": toolDiagnosticsToJS(rep.Warnings),
+	}), nil
+}
+
+// toolStitch 执行竖拼、横拼长图与宫格N-Up拼版，返回单文件成品或分段文件集
+// 入参: args 素材列表与拼图配置对象
+// 返回: any 成品字节或文件列表, error 拼图或取消错误
+func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
+	if len(args) < 2 || !isArrayValue(args[0]) {
+		return nil, fmt.Errorf("missing stitch arguments")
+	}
+	itemsArg := args[0]
+	settings := args[1]
+	count := itemsArg.Length()
+	items := make([]ofdgo.StitchItem, count)
+	var cleanups []func()
+	defer func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}()
+	for i := range count {
+		entry := itemsArg.Index(i)
+		input, err := e.inputFromValue(entry.Get("input"))
+		if err != nil {
+			return nil, fmt.Errorf("stitch item %d: %w", i+1, err)
+		}
+		cleanups = append(cleanups, func() { _ = input.Close() })
+		item := ofdgo.StitchItem{
+			Name:          optionalString(entry.Get("name")),
+			Input:         input,
+			InputFormat:   optionalString(entry.Get("inputFormat")),
+			DocumentIndex: toolOptionalInt(entry.Get("documentIndex"), 0),
+			Pages:         toolIntSliceFromJS(entry.Get("pages")),
+			PageRange:     optionalString(entry.Get("pageRange")),
+			Rotate:        toolOptionalInt(entry.Get("rotate"), 0),
+		}
+		if credVal := entry.Get("credentials"); !isNilValue(credVal) {
+			cred, cErr := e.credentialsFromJS(credVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			cleanups = append(cleanups, func() { clear(cred.Password) })
+			item.Credentials = &cred
+			item.PasswordUTF8 = true
+		}
+		items[i] = item
+	}
+	opts := ofdgo.StitchOptions{
+		Runtime:       e.runtime,
+		Compatibility: e.compatibility,
+	}
+	if !isNilValue(settings) && settings.Type() == platformTypeObject {
+		opts.Name = optionalString(settings.Get("name"))
+		opts.Layout = optionalString(settings.Get("layout"))
+		opts.OutputFormat = optionalString(settings.Get("format"))
+		opts.Columns = toolOptionalInt(settings.Get("columns"), 2)
+		opts.Rows = toolOptionalInt(settings.Get("rows"), 2)
+		opts.LongSizeMode = optionalString(settings.Get("longSizeMode"))
+		opts.LongTargetPx = toolOptionalInt(settings.Get("longTargetPx"), 0)
+		opts.MaxSegmentPx = toolOptionalInt(settings.Get("maxSegmentPx"), 0)
+		opts.Gap = toolOptionalInt(settings.Get("gap"), 10)
+		opts.Margin = toolOptionalInt(settings.Get("margin"), 12)
+		opts.Background = optionalString(settings.Get("background"))
+		opts.Align = optionalString(settings.Get("align"))
+		opts.ScaleMode = optionalString(settings.Get("scaleMode"))
+		opts.CutLine = optionalString(settings.Get("cutLine"))
+		opts.Paging = optionalString(settings.Get("paging"))
+		opts.Paper = toolPaperFromJS(settings.Get("paper"))
+		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 300)
+		opts.Quality = toolOptionalInt(settings.Get("quality"), 90)
+		if compVal := settings.Get("compression"); !isNilValue(compVal) {
+			if err := e.compressionFromJS(compVal, &opts.Compression); err != nil {
+				return nil, err
+			}
+		}
+		if pwdVal := settings.Get("outputPassword"); !isNilValue(pwdVal) {
+			outPwd, pErr := e.passwordBytesFromJS(pwdVal)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if len(outPwd) > 0 {
+				cleanups = append(cleanups, func() { clear(outPwd) })
+				opts.OutputPassword = outPwd
+			}
+		}
+	}
+	var outBuf bytes.Buffer
+	rep, err := ofdgo.Stitch(e.operationContext(), items, &outBuf, opts)
+	if err != nil {
+		return nil, err
+	}
+	isArchive := len(rep.Parts) > 1
+	ext := toolExtForWebUI(rep.OutputFormat)
+	mime := toolMIMEForWebUI(rep.OutputFormat)
+	if isArchive {
+		ext = "zip"
+		mime = "application/zip"
+	}
+	return successResult(map[string]any{
+		"archive":   isArchive,
+		"format":    rep.OutputFormat,
+		"extension": ext,
+		"mime":      mime,
+		"pages":     rep.Pages,
+		"width":     rep.Width,
+		"height":    rep.Height,
+		"size":      outBuf.Len(),
+		"bytes":     bytesToJS(outBuf.Bytes()),
+	}), nil
+}
+
+// toolExtract 执行内嵌原图扫描(inspectOnly)、原图无损提取或页面出图与专业图像转码
+// 入参: args 输入源与提取配置对象
+// 返回: any 扫描图集或导出文件集合, error 提取或取消错误
+func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
+	if len(args) < 2 || isNilValue(args[0]) {
+		return nil, fmt.Errorf("missing extract arguments")
+	}
+	input, err := e.inputFromValue(args[0])
+	if err != nil {
+		return nil, err
+	}
+	defer input.Close()
+	settings := args[1]
+	inspectOnly := false
+	archive := false
+	if !isNilValue(settings) && settings.Type() == platformTypeObject {
+		inspectOnly = optionalBool(settings.Get("inspectOnly"))
+		archive = optionalBool(settings.Get("archive"))
+	}
+	if inspectOnly {
+		opts := ofdgo.ImageInspectOptions{
+			Deduplicate:   true,
+			IncludeThumb:  true,
+			ThumbMaxSide:  160,
+			Runtime:       e.runtime,
+			Compatibility: e.compatibility,
+		}
+		if !isNilValue(settings) && settings.Type() == platformTypeObject {
+			opts.InputFormat = optionalString(settings.Get("inputFormat"))
+			opts.PageRange = optionalString(settings.Get("pageRange"))
+			opts.DocumentIndex = toolOptionalInt(settings.Get("documentIndex"), 0)
+			if v := settings.Get("deduplicate"); v.Type() == platformTypeBoolean {
+				opts.Deduplicate = v.Bool()
+			}
+			minPx := toolOptionalInt(settings.Get("minPx"), 0)
+			opts.MinWidth = minPx
+			opts.MinHeight = minPx
+			if credVal := settings.Get("credentials"); !isNilValue(credVal) {
+				cred, cErr := e.credentialsFromJS(credVal)
+				if cErr != nil {
+					return nil, cErr
+				}
+				defer clear(cred.Password)
+				opts.Credentials = &cred
+				opts.PasswordUTF8 = true
+			}
+		}
+		infos, err := ofdgo.InspectImages(e.operationContext(), input, opts)
+		if err != nil {
+			return nil, err
+		}
+		list := make([]any, len(infos))
+		for i, info := range infos {
+			pages := make([]any, len(info.Pages))
+			for j, p := range info.Pages {
+				pages[j] = p
+			}
+			item := map[string]any{
+				"id":          info.ID,
+				"name":        info.Name,
+				"format":      info.Format,
+				"mime":        info.MIME,
+				"extension":   info.Extension,
+				"width":       info.Width,
+				"height":      info.Height,
+				"bytes":       info.Bytes,
+				"pages":       pages,
+				"occurrences": info.Occurrences,
+			}
+			if len(info.ThumbnailPNG) > 0 {
+				item["thumb"] = bytesToJS(info.ThumbnailPNG)
+			}
+			list[i] = item
+		}
+		return successResult(map[string]any{"images": list}), nil
+	}
+	opts := ofdgo.ImageExtractOptions{
+		Runtime:       e.runtime,
+		Compatibility: e.compatibility,
+	}
+	if !isNilValue(settings) && settings.Type() == platformTypeObject {
+		opts.Mode = optionalString(settings.Get("mode"))
+		opts.Name = optionalString(settings.Get("name"))
+		opts.InputFormat = optionalString(settings.Get("inputFormat"))
+		opts.OutputFormat = optionalString(settings.Get("format"))
+		opts.NamingPattern = optionalString(settings.Get("naming"))
+		opts.PageRange = optionalString(settings.Get("pageRange"))
+		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 300)
+		opts.Quality = toolOptionalInt(settings.Get("quality"), 90)
+		opts.ColorMode = optionalString(settings.Get("colorMode"))
+		opts.DocumentIndex = toolOptionalInt(settings.Get("documentIndex"), 0)
+		if v := settings.Get("deduplicate"); v.Type() == platformTypeBoolean {
+			opts.Deduplicate = v.Bool()
+		}
+		minPx := toolOptionalInt(settings.Get("minPx"), 0)
+		opts.MinWidth = minPx
+		opts.MinHeight = minPx
+		if selVal := settings.Get("selectedIds"); isArrayValue(selVal) && selVal.Length() > 0 {
+			opts.SelectedIDs = e.stringsFromJS(selVal)
+		}
+		if credVal := settings.Get("credentials"); !isNilValue(credVal) {
+			cred, cErr := e.credentialsFromJS(credVal)
+			if cErr != nil {
+				return nil, cErr
+			}
+			defer clear(cred.Password)
+			opts.Credentials = &cred
+			opts.PasswordUTF8 = true
+		}
+	}
+	if archive {
+		var zipBuf bytes.Buffer
+		opts.Output = &zipBuf
+		rep, err := ofdgo.ExtractImages(e.operationContext(), input, opts)
+		if err != nil {
+			return nil, err
+		}
+		return successResult(map[string]any{
+			"archive":   true,
+			"mode":      rep.Mode,
+			"count":     len(rep.Images),
+			"extension": "zip",
+			"mime":      "application/zip",
+			"size":      zipBuf.Len(),
+			"bytes":     bytesToJS(zipBuf.Bytes()),
+		}), nil
+	}
+	var files []toolFileOutput
+	opts.ImageOutput = func(info ofdgo.ExtractedImageInfo, export func(io.Writer) error) error {
+		var buf bytes.Buffer
+		if err := export(&buf); err != nil {
+			return err
+		}
+		files = append(files, toolFileOutput{
+			name:      info.Name,
+			extension: info.Extension,
+			mime:      info.MIME,
+			data:      buf.Bytes(),
+		})
+		return nil
+	}
+	rep, err := ofdgo.ExtractImages(e.operationContext(), input, opts)
+	if err != nil {
+		return nil, err
+	}
+	return successResult(map[string]any{
+		"archive": false,
+		"mode":    rep.Mode,
+		"count":   len(files),
+		"files":   toolFilesToJS(files),
+	}), nil
+}

@@ -23,6 +23,9 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
+
+	"golang.org/x/image/tiff"
 )
 
 // ErrTIFFRandomAccess 表示目录链需要回读，仅流式输入需重新打开资源
@@ -69,8 +72,14 @@ type orientedTIFFImage struct {
 // 返回: TIFFLayout 存储尺寸与方向, error 结构、读取或取消错误
 func ReadTIFFLayoutContext(ctx context.Context, input io.Reader) (TIFFLayout, error) {
 	var result TIFFLayout
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if input == nil {
+		return result, fmt.Errorf("nil TIFF input")
 	}
 	var header [8]byte
 	if _, err := io.ReadFull(input, header[:]); err != nil {
@@ -395,9 +404,308 @@ func readTIFFBitsPerSample(ctx context.Context, input io.Reader, order binary.By
 		read += chunk
 	}
 	if _, err := seeker.Seek(restore, io.SeekStart); err != nil {
-		return 0, 0, false, err
+		return 0, 0, false, nil
 	}
 	return maxDepth, minDepth, true, nil
+}
+
+// ReadTIFFLayoutsContext 扫描TIFF目录链并按顺序返回全部主图页面布局，支持多页TIFF
+// 入参: ctx 取消上下文, input 从文件头开始的输入流
+// 返回: []TIFFLayout 全部页面布局切片, error 结构、读取或取消错误
+func ReadTIFFLayoutsContext(ctx context.Context, input io.Reader) ([]TIFFLayout, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if input == nil {
+		return nil, fmt.Errorf("nil TIFF input")
+	}
+	var header [8]byte
+	if _, err := io.ReadFull(input, header[:]); err != nil {
+		return nil, err
+	}
+	if !IsTIFF(header[:]) {
+		return nil, fmt.Errorf("invalid TIFF header")
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if header[0] == 'M' {
+		order = binary.BigEndian
+	}
+	offset := int64(order.Uint32(header[4:]))
+	position := int64(8)
+	var seen map[uint32]bool
+	var pages []TIFFLayout
+	var fallback []TIFFLayout
+	var pendingMask *TIFFLayout
+	for offset != 0 {
+		if seen != nil && seen[uint32(offset)] {
+			return nil, fmt.Errorf("cyclic TIFF directory chain")
+		}
+		layout, end, err := readTIFFDirectory(ctx, input, order, offset, position)
+		if err != nil {
+			return nil, err
+		}
+		if layout.mask {
+			if !layout.Reduced {
+				maskCopy := layout
+				if len(pages) > 0 && pages[len(pages)-1].Transparency == nil {
+					pages[len(pages)-1].Transparency = &maskCopy
+				} else if pendingMask == nil {
+					pendingMask = &maskCopy
+				}
+			}
+		} else if !layout.Reduced {
+			if pendingMask != nil {
+				layout.Transparency = pendingMask
+				pendingMask = nil
+			}
+			pages = append(pages, layout)
+		} else {
+			fallback = append(fallback, layout)
+		}
+		if layout.Next != 0 {
+			if seen == nil {
+				seen = make(map[uint32]bool)
+			}
+			seen[uint32(offset)] = true
+		}
+		offset, position = int64(layout.Next), end
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(pages) == 0 && len(fallback) > 0 {
+		pages = fallback
+		if pendingMask != nil && pages[0].Transparency == nil {
+			pages[0].Transparency = pendingMask
+		}
+	}
+	if len(pages) == 0 {
+		return nil, fmt.Errorf("missing TIFF main image")
+	}
+	for i := range pages {
+		if pages[i].Transparency != nil {
+			size := pages[i].DisplaySize()
+			if size.X > int(^uint(0)>>1)/8/size.Y {
+				return nil, fmt.Errorf("TIFF mask image dimensions exceed capacity")
+			}
+		}
+	}
+	return pages, nil
+}
+
+// EncodeMultiPageTIFFContext 将一张或多张图像编码为标准单页或多页TIFF文件
+// 入参: ctx 取消上下文, w 输出目标流, pages 有序图像切片, opt 可选TIFF编码参数
+// 返回: error 编码、写入或取消错误
+func EncodeMultiPageTIFFContext(ctx context.Context, w io.Writer, pages []image.Image, opt *tiff.Options) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || len(pages) == 0 {
+		return fmt.Errorf("missing TIFF output or pages")
+	}
+	for _, img := range pages {
+		if img == nil {
+			return fmt.Errorf("nil TIFF page image")
+		}
+	}
+	if len(pages) == 1 {
+		return tiff.Encode(w, pages[0], opt)
+	}
+	type pagePayload struct {
+		body       []byte
+		origIFDOff uint32
+		order      binary.ByteOrder
+		baseOffset uint32
+	}
+	items := make([]pagePayload, len(pages))
+	var cursor uint64 = 8
+	for i, img := range pages {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var buf bytes.Buffer
+		if err := tiff.Encode(&buf, img, opt); err != nil {
+			return err
+		}
+		raw := buf.Bytes()
+		if len(raw) < 12 || !IsTIFF(raw) {
+			return fmt.Errorf("invalid encoded TIFF page")
+		}
+		var order binary.ByteOrder = binary.LittleEndian
+		if raw[0] == 'M' {
+			order = binary.BigEndian
+		}
+		if i > 0 && (order == binary.BigEndian) != (items[0].order == binary.BigEndian) {
+			return fmt.Errorf("inconsistent TIFF byte order")
+		}
+		if cursor%2 == 1 {
+			cursor++
+		}
+		body := bytes.Clone(raw[8:])
+		if cursor+uint64(len(body)) > uint64(^uint32(0)) {
+			return fmt.Errorf("multi-page TIFF size exceeds 4GiB limit")
+		}
+		origIFDOff := order.Uint32(raw[4:8])
+		if origIFDOff < 8 {
+			return fmt.Errorf("invalid TIFF IFD offset")
+		}
+		items[i] = pagePayload{
+			body:       body,
+			origIFDOff: origIFDOff,
+			order:      order,
+			baseOffset: uint32(cursor),
+		}
+		cursor += uint64(len(body))
+	}
+	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var nextIFD uint32
+		if i+1 < len(items) {
+			nextIFD = items[i+1].baseOffset + (items[i+1].origIFDOff - 8)
+		}
+		if err := relocateSingleTIFFPage(items[i].body, items[i].order, items[i].origIFDOff, items[i].baseOffset, nextIFD); err != nil {
+			return err
+		}
+	}
+	var header [8]byte
+	if items[0].order == binary.BigEndian {
+		copy(header[:4], "MM\x00\x2a")
+	} else {
+		copy(header[:4], "II\x2a\x00")
+	}
+	firstIFD := items[0].baseOffset + (items[0].origIFDOff - 8)
+	items[0].order.PutUint32(header[4:8], firstIFD)
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	var written uint64 = 8
+	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if written < uint64(items[i].baseOffset) {
+			if _, err := w.Write([]byte{0}); err != nil {
+				return err
+			}
+			written++
+		}
+		if _, err := w.Write(items[i].body); err != nil {
+			return err
+		}
+		written += uint64(len(items[i].body))
+	}
+	return ctx.Err()
+}
+
+// tiffTypeByteSize 返回标准TIFF字段类型对应的单个元素字节长度
+// 入参: fieldType TIFF类型编号
+// 返回: uint32 单元素字节数
+func tiffTypeByteSize(fieldType uint16) uint32 {
+	switch fieldType {
+	case 1, 2, 6, 7:
+		return 1
+	case 3, 8:
+		return 2
+	case 4, 9, 11, 13:
+		return 4
+	case 5, 10, 12:
+		return 8
+	default:
+		return 0
+	}
+}
+
+// relocateSingleTIFFPage 重定位单页TIFF主体中的IFD外部偏移、条带偏移及下一页指针
+// 入参: body 去除8字节头后的单页主体, order 字节序, origIFDOff 原始IFD绝对偏移, baseOffset 目标主体起始绝对偏移, nextIFD 下一页IFD绝对偏移
+// 返回: error 结构校验错误
+func relocateSingleTIFFPage(body []byte, order binary.ByteOrder, origIFDOff, baseOffset, nextIFD uint32) error {
+	if baseOffset < 8 || origIFDOff < 8 || uint64(origIFDOff-8)+2 > uint64(len(body)) {
+		return fmt.Errorf("invalid TIFF IFD offset")
+	}
+	delta := baseOffset - 8
+	ifdPos := int(origIFDOff - 8)
+	count := int(order.Uint16(body[ifdPos : ifdPos+2]))
+	endPos := ifdPos + 2 + count*12
+	if uint64(endPos)+4 > uint64(len(body)) {
+		return fmt.Errorf("truncated TIFF IFD")
+	}
+	for i := range count {
+		entry := body[ifdPos+2+i*12 : ifdPos+14+i*12]
+		tag := order.Uint16(entry[0:2])
+		fieldType := order.Uint16(entry[2:4])
+		num := order.Uint32(entry[4:8])
+		elemSize := tiffTypeByteSize(fieldType)
+		if elemSize == 0 {
+			return fmt.Errorf("invalid TIFF field type %d", fieldType)
+		}
+		totalBytes := uint64(num) * uint64(elemSize)
+		isOffsetTag := tag == 273 || tag == 324 || tag == 330
+		if totalBytes > 4 {
+			oldValOff := order.Uint32(entry[8:12])
+			if oldValOff < 8 || uint64(oldValOff-8)+totalBytes > uint64(len(body)) {
+				return fmt.Errorf("invalid TIFF value offset for tag %d", tag)
+			}
+			if uint64(oldValOff)+uint64(delta) > math.MaxUint32 {
+				return fmt.Errorf("TIFF value offset overflow for tag %d", tag)
+			}
+			order.PutUint32(entry[8:12], oldValOff+delta)
+			if isOffsetTag {
+				arrPos := int(oldValOff - 8)
+				switch fieldType {
+				case 4, 13:
+					for j := uint32(0); j < num; j++ {
+						p := arrPos + int(j)*4
+						val := order.Uint32(body[p : p+4])
+						if uint64(val)+uint64(delta) > math.MaxUint32 {
+							return fmt.Errorf("TIFF offset overflow for tag %d", tag)
+						}
+						order.PutUint32(body[p:p+4], val+delta)
+					}
+				case 3:
+					for j := uint32(0); j < num; j++ {
+						p := arrPos + int(j)*2
+						val := order.Uint16(body[p : p+2])
+						if uint64(val)+uint64(delta) > math.MaxUint16 {
+							return fmt.Errorf("TIFF SHORT offset overflow for tag %d", tag)
+						}
+						order.PutUint16(body[p:p+2], uint16(uint32(val)+delta))
+					}
+				default:
+					return fmt.Errorf("unsupported TIFF offset field type %d for tag %d", fieldType, tag)
+				}
+			}
+		} else if isOffsetTag && num > 0 {
+			switch fieldType {
+			case 4, 13:
+				val := order.Uint32(entry[8:12])
+				if uint64(val)+uint64(delta) > math.MaxUint32 {
+					return fmt.Errorf("TIFF offset overflow for tag %d", tag)
+				}
+				order.PutUint32(entry[8:12], val+delta)
+			case 3:
+				for j := uint32(0); j < num; j++ {
+					p := 8 + int(j)*2
+					val := order.Uint16(entry[p : p+2])
+					if uint64(val)+uint64(delta) > math.MaxUint16 {
+						return fmt.Errorf("TIFF SHORT offset overflow for tag %d", tag)
+					}
+					order.PutUint16(entry[p:p+2], uint16(uint32(val)+delta))
+				}
+			default:
+				return fmt.Errorf("unsupported TIFF offset field type %d for tag %d", fieldType, tag)
+			}
+		}
+	}
+	order.PutUint32(body[endPos:endPos+4], nextIFD)
+	return nil
 }
 
 // DisplaySize 返回同时保留主图和透明蒙版分辨率的显示尺寸

@@ -15,10 +15,12 @@
 package image
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 
 	"github.com/xiaoqidun/jxlgo"
 )
@@ -96,6 +98,98 @@ func DecodeJXLWithInfoContext(ctx context.Context, data []byte, workers int, war
 	return img, info, nil
 }
 
+// DecodeJXLFramesContext 解码静态或动画JPEG XL中的全部可见帧并执行ICC与色彩空间显示转换
+// 入参: ctx 取消上下文, data JPEG XL图片数据
+// 返回: []image.Image 显示帧切片, jxlgo.Info 容器元数据, error 解码或取消错误
+func DecodeJXLFramesContext(ctx context.Context, data []byte) ([]image.Image, jxlgo.Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, jxlgo.Info{}, err
+	}
+	dec, err := jxlgo.NewDecoderBytes(ctx, data, jxlDecodeOptionsContext(ctx, 0, ignoreJXLWarning))
+	if err != nil {
+		return nil, jxlgo.Info{}, err
+	}
+	defer func() { _ = dec.Close() }()
+	info := dec.Info()
+	if !info.HaveAnimation {
+		raster, err := dec.Decode(ctx)
+		if err != nil {
+			return nil, jxlgo.Info{}, err
+		}
+		img, err := raster.Display(ctx, &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlLimits(ctx)})
+		if err != nil {
+			return nil, jxlgo.Info{}, err
+		}
+		return []image.Image{img}, info, nil
+	}
+	anim, err := dec.DecodeAll(ctx)
+	if err != nil {
+		return nil, jxlgo.Info{}, err
+	}
+	if anim == nil || len(anim.Frames) == 0 {
+		return nil, jxlgo.Info{}, fmt.Errorf("empty JPEG XL animation")
+	}
+	frames := make([]image.Image, 0, len(anim.Frames))
+	displayOpts := &jxlgo.DisplayOptions{ApplyICC: true, UnpremultiplyAlpha: true, Limits: jxlLimits(ctx)}
+	for _, f := range anim.Frames {
+		if err := ctx.Err(); err != nil {
+			return nil, jxlgo.Info{}, err
+		}
+		if f.Raster != nil {
+			img, dErr := f.Raster.Display(ctx, displayOpts)
+			if dErr != nil {
+				return nil, jxlgo.Info{}, dErr
+			}
+			frames = append(frames, img)
+		} else if f.Image != nil {
+			frames = append(frames, f.Image)
+		}
+	}
+	if len(frames) == 0 {
+		return nil, jxlgo.Info{}, fmt.Errorf("empty JPEG XL frames")
+	}
+	return frames, info, nil
+}
+
+// TranscodeJPEGToJXLContext 将JPEG字节流执行比特级无损转码为含jbrd重建盒的JXL容器
+// 入参: ctx 取消上下文, w 输出目标流, jpegData 原始JPEG字节
+// 返回: error 转码或取消错误
+func TranscodeJPEGToJXLContext(ctx context.Context, w io.Writer, jpegData []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil {
+		return fmt.Errorf("nil JXL output writer")
+	}
+	return jxlgo.TranscodeJPEG(ctx, w, bytes.NewReader(jpegData), &jxlgo.JPEGTranscodeOptions{
+		UseCfL:       true,
+		CompressMeta: true,
+		Limits:       jxlLimits(ctx),
+	})
+}
+
+// ReconstructJPEGFromJXLContext 从含jbrd重建盒的JXL容器比特级原样还原原始JPEG字节流
+// 入参: ctx 取消上下文, w 输出目标流, jxlData 源JXL字节
+// 返回: error 还原或取消错误
+func ReconstructJPEGFromJXLContext(ctx context.Context, w io.Writer, jxlData []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil {
+		return fmt.Errorf("nil JPEG output writer")
+	}
+	return jxlgo.ReconstructJPEG(ctx, w, bytes.NewReader(jxlData), jxlDecodeOptionsContext(ctx, 0, ignoreJXLWarning))
+}
+
 // DecodeJXLConfigContext 按取消上下文读取JPEG XL图片显示尺寸与颜色模型
 // 入参: ctx 取消上下文, data JPEG XL图片数据
 // 返回: image.Config 图片配置, error 读取或取消错误
@@ -142,7 +236,7 @@ func JXLPageDensity(info jxlgo.Info, fallback float64) (float64, float64, bool) 
 		return fallback, fallback, false
 	}
 	_, x, y, err := imageExifMetadata(info.Exif[info.ExifTIFFOffset:], fallback, 0)
-	if err != nil || x <= 0 || y <= 0 {
+	if err != nil || !(x > 0 && y > 0) {
 		return fallback, fallback, false
 	}
 	if info.Orientation >= jxlgo.OrientationTranspose {

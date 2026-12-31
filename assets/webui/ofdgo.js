@@ -7,6 +7,7 @@ const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 let editModule = null;
 let editModulesPromise = null;
 let printModulePromise = null;
+let toolModulePromise = null;
 let assistantModulePromise = null;
 let assistantPendingSettings = undefined;
 let nativeConfigHydrated = !nativeHost;
@@ -169,9 +170,10 @@ const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: f
 let compatibilitySettings = loadCompatibilitySettings();
 let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
+let toolFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportHTMLModeRow exportHTMLMode exportHTMLOutlineRow exportHTMLOutline exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost xlsxSheetBar pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsTools annotationsStatus annotationsCount annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel spliceButton splicePanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportHTMLModeRow exportHTMLMode exportHTMLOutlineRow exportHTMLOutline exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost xlsxSheetBar pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsTools annotationsStatus annotationsCount annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -577,6 +579,39 @@ function loadPrintModule() {
 	});
 }
 
+function warnTool(event) {
+	if (toolFeature?.isRunning?.()) { event.preventDefault(); event.returnValue = ""; }
+}
+
+function ensureToolFeature() {
+	if (toolFeature) return Promise.resolve(toolFeature);
+	if (toolModulePromise) return toolModulePromise;
+	toolModulePromise = import("./ofdgo_tool.js").then(({ mountSpliceFeature }) => {
+		toolFeature = mountSpliceFeature({
+			hasCurrentDocument: () => Boolean(documentTab()?.state?.doc && !documentTab()?.closed),
+			getCurrentDocumentFile: () => getTabDocumentFile(documentTab()),
+			downloadBytes,
+			openBytesInTab,
+			releaseNative: files => releaseNative(files),
+			detachOther: () => documentDialogs?.detachOther(el.splicePanel),
+			closePanelAll: () => {
+				documentDialogs?.detachOther(el.splicePanel);
+				if (el.splicePanel?.open) el.splicePanel.close();
+			},
+			ensureFonts: () => { void ensureLocalFonts({ tab: documentTab(), syncEditor: false }); },
+			onRunningChange: running => {
+				if (running) window.addEventListener("beforeunload", warnTool);
+				else window.removeEventListener("beforeunload", warnTool);
+			},
+		});
+		return toolFeature;
+	}).catch(err => {
+		toolModulePromise = null;
+		throw err;
+	});
+	return toolModulePromise;
+}
+
 function ensureAssistantFeature() {
 	if (assistantFeature) return Promise.resolve(assistantFeature);
 	if (assistantModulePromise) return assistantModulePromise;
@@ -864,6 +899,7 @@ function activeNativeIDs(skipTab = null) {
 		}
 	}
 	for (const item of batch.items) collect(item.file);
+	for (const file of toolFeature?.nativeFiles?.() || []) collect(file);
 	return ids;
 }
 
@@ -2305,7 +2341,16 @@ batchElements.List.closest(".convert-body").addEventListener("scroll", () => {
 	if (batch.items.length <= 80 || batch.renderFrame) return;
 	batch.renderFrame = requestAnimationFrame(() => { batch.renderFrame = 0; renderBatchList(false); });
 });
-batchElements.Add.addEventListener("click", () => batchElements.Input.click());
+batchElements.Add.addEventListener("click", async () => {
+	if (!nativeHost && window.showOpenFilePicker) {
+		try {
+			const handles = await window.showOpenFilePicker({multiple: true, types: DOCUMENT_OPEN_TYPES});
+			addBatchFiles(await Promise.all(handles.map(handle => handle.getFile())));
+		} catch (error) { if (error.name !== "AbortError") batchElements.Status.textContent = errorMessage(error); }
+		return;
+	}
+	batchElements.Input.click();
+});
 batchElements.Input.addEventListener("change", () => { addBatchFiles(batchElements.Input.files); batchElements.Input.value = ""; });
 batchElements.Clear.addEventListener("click", () => {
 	const files = batch.items.map(item => item.file);
@@ -2959,9 +3004,11 @@ document.addEventListener("dragover", (event) => {
 	if (event.dataTransfer.types.includes("Files")) {
 		event.preventDefault();
 		const allowBatch = batchElements.Panel.open && (nativeHost || batchElements.Panel.contains(event.target)) && !batch.running && !documentDialogs.applicationOpen();
-		const blocked = workspace.closing || !allowBatch && (document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen());
+		const allowSplice = el.splicePanel.open && (nativeHost || el.splicePanel.contains(event.target)) && !toolFeature?.isRunning?.() && !documentDialogs.applicationOpen();
+		const allowToolDrop = allowBatch || allowSplice;
+		const blocked = workspace.closing || !allowToolDrop && (document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen());
 		event.dataTransfer.dropEffect = blocked ? "none" : "copy";
-		el.viewerPanel.classList.toggle("drop-active", !blocked && !allowBatch);
+		el.viewerPanel.classList.toggle("drop-active", !blocked && !allowToolDrop);
 	}
 });
 document.addEventListener("dragleave", (event) => {
@@ -3044,7 +3091,7 @@ function handleKeyDown(event) {
 	}
 	if (nativeHost && (event.ctrlKey || event.metaKey) && (key === "Tab" || key.toLowerCase() === "w")) {
 		event.preventDefault();
-		if (document.body.hasAttribute("data-busy") || documentDialogs.applicationOpen() || formDialogOpen() && !documentTab().print?.context && !batchElements.Panel.open) return;
+		if (document.body.hasAttribute("data-busy") || documentDialogs.applicationOpen() || formDialogOpen() && !documentTab().print?.context && !batchElements.Panel.open && !el.splicePanel.open) return;
 		if (key.toLowerCase() === "w") closeTab(documentTab());
 		else {
 			const count = workspace.tabs.length, index = workspace.tabs.indexOf(documentTab());
@@ -3169,7 +3216,7 @@ function handleKeyDown(event) {
 
 function formDialogOpen() {
 	if (documentTab().print?.context) return true;
-	return el.confirmPanel.open || el.appearancePanel.open || Boolean(sealPreview || resourceManager.pick) || el.aboutPanel.open || el.closePanel.open || el.attachmentDialog.open || settingsElements.Panel.open || fontBindingElements.Panel.open || el.signPanel.open || el.verifyPanel.open || el.credentialsPanel.open || el.encryptionPanel.open || batchElements.Panel.open || el.exportPanel.open || el.createPanel.open || el.insertPanel.open || el.pagePanel.open || el.paragraphPanel.open || el.importPanel.open || el.infoPanel.open || el.documentPanel.open
+	return el.confirmPanel.open || el.appearancePanel.open || Boolean(sealPreview || resourceManager.pick) || el.aboutPanel.open || el.closePanel.open || el.attachmentDialog.open || settingsElements.Panel.open || fontBindingElements.Panel.open || el.signPanel.open || el.verifyPanel.open || el.credentialsPanel.open || el.encryptionPanel.open || batchElements.Panel.open || el.splicePanel.open || el.exportPanel.open || el.createPanel.open || el.insertPanel.open || el.pagePanel.open || el.paragraphPanel.open || el.importPanel.open || el.infoPanel.open || el.documentPanel.open
 		|| resourceElements.Panel.open || el.structureDialog.open || el.versionPanel.open || el.batchPagesPanel.open || el.objectStylePanel.open || el.outlinePanel.open || el.objectBoundsPanel.open || el.barcodePanel.open || el.annotationNote.open || el.annotationCreate.open || el.objectPicker.open || el.redactPanel.open || el.stampLibraryPanel.open || el.headerFooterPanel.open || tableController.isDialogOpen();
 }
 
@@ -4361,6 +4408,12 @@ async function closeWorkspace() {
 			cancelBatch();
 			if (batchElements.Panel.open) batchElements.Panel.close();
 		}
+		if (toolFeature?.isRunning?.()) {
+			if (!await requestConfirmation("文档拼拆尚未完成，是否退出？", null)) return;
+			toolFeature.cancel();
+			documentDialogs?.detachOther(el.splicePanel);
+			if (el.splicePanel.open) el.splicePanel.close();
+		}
 		if (workspace.tabs.some(tab => tab.opening || tab.state.exporting)) {
 			if (!await requestConfirmation("文档正在处理，是否取消并退出？", null)) return;
 			for (const tab of workspace.tabs) {
@@ -4387,7 +4440,7 @@ async function closeWorkspace() {
 		const dirty = activeDirty || workspace.tabs.some(tab => tab.state.dirty || hasPendingCanvasEdit(tab));
 		if (dirty && !workspace.switching && !workspace.tabs.some(tab => tab.closing)) {
 			if (sealPreview) finishSealPosition(false);
-			for (const panel of [el.aboutPanel, el.appearancePanel, el.objectPicker, ...(!state.annotationEdit ? [el.annotationNote] : []), ...(!batch.running ? [batchElements.Panel] : [])]) {
+			for (const panel of [el.aboutPanel, el.appearancePanel, el.objectPicker, ...(!state.annotationEdit ? [el.annotationNote] : []), ...(!batch.running ? [batchElements.Panel] : []), ...(!toolFeature?.isRunning?.() ? [el.splicePanel] : [])]) {
 				if (panel.open) panel.close();
 			}
 		}
@@ -4422,6 +4475,7 @@ async function closeWorkspace() {
 function restoreCloseProtection() {
 	updateWorkspaceDirty();
 	if (batch.running) window.addEventListener("beforeunload", warnBatch);
+	if (toolFeature?.isRunning?.()) window.addEventListener("beforeunload", warnTool);
 }
 
 async function closeApplicationWindow() {
@@ -4431,6 +4485,7 @@ async function closeApplicationWindow() {
 	await window.ofdgoTheme.flush();
 	window.removeEventListener("beforeunload", warnUnsaved);
 	window.removeEventListener("beforeunload", warnBatch);
+	window.removeEventListener("beforeunload", warnTool);
 	let closed = false;
 	try {
 		closed = await nativeHost.call("window.close", {});
@@ -10603,6 +10658,8 @@ async function refreshAllPagesInPlace(doc, targetPageIndex, openSeq, clearSelect
 	}
 }
 
+const DOCUMENT_OPEN_TYPES = [{description: "支持的文件", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"], "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"]}}];
+
 async function openOFDFile() {
 	if (workspace.closing) return;
 	if (!nativeHost && fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
@@ -10610,7 +10667,7 @@ async function openOFDFile() {
 	}
 	if (!nativeHost && window.showOpenFilePicker) {
 		try {
-			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS、DOCX、XLSX、PPTX", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"], "application/vnd.ms-word.document.macroenabled.12": [".docm"], "application/vnd.openxmlformats-officedocument.wordprocessingml.template": [".dotx"], "application/vnd.ms-word.template.macroenabled.12": [".dotm"], "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"], "application/vnd.ms-excel.sheet.macroenabled.12": [".xlsm"], "application/vnd.openxmlformats-officedocument.spreadsheetml.template": [".xltx"], "application/vnd.ms-excel.template.macroenabled.12": [".xltm"], "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"], "application/vnd.ms-powerpoint.presentation.macroenabled.12": [".pptm"], "application/vnd.openxmlformats-officedocument.presentationml.template": [".potx"], "application/vnd.ms-powerpoint.template.macroenabled.12": [".potm"], "application/vnd.openxmlformats-officedocument.presentationml.slideshow": [".ppsx"], "application/vnd.ms-powerpoint.slideshow.macroenabled.12": [".ppsm"]}}]});
+			const handles = await window.showOpenFilePicker({multiple: true, types: DOCUMENT_OPEN_TYPES});
 			if (fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
 				fontManager.queryLocal().catch(() => {});
 			}
@@ -11107,7 +11164,7 @@ async function boot() {
 	});
 	documentDialogs = new DocumentDialogs({document, titlebar: el.documentTitleBar,
 		onOpen: () => { pageView.yieldForInteraction(2); fontPicker.close(); sizePicker.close(); selectPicker.close(); tableController.closeGridPopover(); closeFloatingMediaPlayers(); }});
-	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel, backdropClose: panel === el.exportPanel || panel === el.aboutPanel});
+	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel || panel === el.splicePanel, backdropClose: panel === el.exportPanel || panel === el.aboutPanel});
 	const bootTab = documentTab();
 	documentDialogs.setOwner(bootTab);
 	const openSeq = bootTab.state.openSeq;
@@ -11272,7 +11329,7 @@ async function openNativeFiles(files, launch = false) {
 	el.viewerPanel.classList.remove("drop-active");
 	if (launch) {
 		for (let i = 0; i < files.length; i++) {
-			while (!workspace.closing && (workspace.switching || batchElements.Panel.open || documentDialogs.applicationOpen())) {
+			while (!workspace.closing && (workspace.switching || batchElements.Panel.open || el.splicePanel.open || documentDialogs.applicationOpen())) {
 				await waitLaunchRetry(100);
 			}
 			if (workspace.closing) {
@@ -11288,6 +11345,12 @@ async function openNativeFiles(files, launch = false) {
 		if (batchElements.Panel.open && !batch.running && !workspace.closing && !documentDialogs.applicationOpen()) {
 			retained = files.filter(isDocumentFile);
 			addBatchFiles(files);
+			return;
+		}
+		if (el.splicePanel.open && !toolFeature?.isRunning?.() && !workspace.closing && !documentDialogs.applicationOpen()) {
+			const accepted = toolFeature?.acceptDroppedFiles?.(files) || [];
+			retained = accepted;
+			if (accepted.length) void toolFeature.addFiles(accepted);
 			return;
 		}
 		if (workspace.closing || document.body.hasAttribute("data-busy") || formDialogOpen() || documentDialogs.applicationOpen()) {
@@ -23216,6 +23279,7 @@ function applyControlsNow(options = {}) {
 	updateAnnotationButton();
 	setDisabled(el.outputCompression, !hasDoc || state.exporting);
 	setDisabled(el.exportButton, !hasDoc || state.exporting || !workspace.exportFormats.length);
+	toolFeature?.syncCurrentDoc?.(hasDoc);
 }
 
 function updateControls(options = {}) {
@@ -25086,6 +25150,55 @@ async function flushAIBatch(tab, end = false) {
 	}
 }
 
+async function getTabDocumentFile(targetTab = documentTab()) {
+	if (!targetTab || targetTab.closed || !targetTab.state?.doc) return null;
+	const targetState = targetTab.state;
+	const needSnapshot = Boolean(targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
+	if (needSnapshot) {
+		if (isForegroundDocument(targetTab) && canvasEditor?.input) {
+			await commitPendingEdit(targetTab).catch(() => {});
+		}
+		if (targetTab.closed || !targetTab.state?.doc) return null;
+		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, { mode: 0 }, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
+		const blob = saved?.blob || saved?.bytes;
+		if (!blob) return null;
+		const outName = `${baseFileName(targetState.fileName || targetState.doc?.title || "未命名")}.ofd`;
+		return new File([blob], outName, { type: "application/ofd" });
+	}
+	const raw = targetState.ofdBytes;
+	if (!raw) return null;
+	const fallbackName = targetState.fileName || `${baseFileName(targetState.doc?.title || "未命名")}.${targetState.sourceFormat || "ofd"}`;
+	if (raw.nativeFile) {
+		if (!raw.name) raw.name = fallbackName;
+		return raw;
+	}
+	if (raw instanceof File) return raw;
+	return new File([raw], fallbackName, { type: raw.type || "application/octet-stream" });
+}
+
+async function getAllOpenDocumentFiles() {
+	const items = [];
+	for (let i = 0; i < workspace.tabs.length; i++) {
+		const tab = workspace.tabs[i];
+		if (!tab || tab.closed || !tab.state?.doc) continue;
+		const file = await getTabDocumentFile(tab);
+		if (!file) continue;
+		items.push({
+			index: items.length + 1,
+			active: tab === workspace.active,
+			name: tab.state.fileName || file.name || "未命名.ofd",
+			pages: tab.state.doc?.pageCount || 0,
+			file,
+		});
+	}
+	return items;
+}
+
+async function openBytesInTab(bytes, mime, name) {
+	const file = new File([bytes], name || "未命名.ofd", { type: mime || "application/ofd" });
+	await openOFD(file);
+}
+
 function mountAssistantFeature(createAssistantFeatureFn) {
 	return createAssistantFeatureFn({
 		pageView, get canvasEditor() { return canvasEditor; }, mmToPx: MM_TO_PX,
@@ -25131,6 +25244,15 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 			if (!workspace.exportFormats.length) await loadExportFormats(target).catch(() => {});
 			return exportFile(true, indices, format, true, { ...options, copyOnly: true });
 		},
+		callTool: async (name, args, options) => {
+			const feature = await ensureToolFeature();
+			if (!feature) throw new Error("拼拆引擎未就绪");
+			return feature.callTool(name, args, options);
+		},
+		getTabDocumentFile: (t = documentTab()) => getTabDocumentFile(t),
+		getAllOpenDocumentFiles,
+		downloadBytes,
+		openBytesInTab,
 		onInfoVisible: () => {
 			if (fontListDirty && isFontListVisible()) renderFontList(true);
 			const tab = documentTab();
@@ -25494,5 +25616,19 @@ el.barcodeForm.addEventListener("submit", async event => {
 		if (owner.state.barcodeTarget) owner.state.barcodeTarget.submitting = false;
 		if (isForegroundDocument(owner)) el.barcodeSubmit.disabled = Boolean(owner.state.barcodeTarget?.submitting);
 		else documentDialogs.updateFor(owner, el.barcodePanel, () => { el.barcodeSubmit.disabled = Boolean(owner.state.barcodeTarget?.submitting); });
+	}
+});
+
+el.spliceButton?.addEventListener("click", async () => {
+	const tab = documentTab();
+	void ensureLocalFonts({ tab, syncEditor: false });
+	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
+	if (!isForegroundDocument(tab)) return;
+	try {
+		const feature = await ensureToolFeature();
+		if (!isForegroundDocument(tab)) return;
+		feature?.open();
+	} catch (err) {
+		showError(err, false);
 	}
 });

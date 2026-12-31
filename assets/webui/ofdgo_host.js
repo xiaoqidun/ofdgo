@@ -91,6 +91,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoShrinkSession", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
 	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateActionTargets", "ofdgoValidateInvoice",
 	"ofdgoVerifySignatureRevocation", "ofdgoVerifySignatureTimestamp",
+	"ofdgoToolProbe", "ofdgoToolThumb", "ofdgoToolMerge", "ofdgoToolSplit", "ofdgoToolStitch", "ofdgoToolExtract",
 ]);
 const NATIVE_HOST_READ_OPERATIONS = new Set(["ofdgoMatchNativeLocalFonts"]);
 const ONE_WAY_HOST_METHODS = new Set(["release", "drop.release", "title", "window.drag", "engine.cancel", "intelligence.cancel"]);
