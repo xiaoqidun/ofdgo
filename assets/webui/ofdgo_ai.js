@@ -6069,7 +6069,7 @@ const AI_TOOLS = [
 			properties: {
 				tabIndices: { type: "array", items: { type: "integer" }, description: "可选要合并的已打开标签序号列表（1基），省略合并全部已打开标签" },
 				format: { type: "string", enum: ["ofd", "pdf", "xps", "oxps", "tiff", "jxr", "jb2"], description: "输出格式，默认ofd" },
-				structure: { type: "string", enum: ["single", "multi"], description: "OFD输出结构：single单卷、multi多卷保签，默认single" },
+				structure: { type: "string", enum: ["single", "multi"], description: "OFD输出结构：single单卷、multi多卷（每文件独立子文档，OFD源保签），默认single" },
 				outlineMode: { type: "string", enum: ["filename", "keep", "none"], description: "目录策略：filename按文件名生成、keep保留源目录、none关闭，默认filename" },
 				paper: { type: "string", enum: ["keep", "a4", "a3", "a5"], description: "纸张规格：keep原样、a4、a3、a5，默认keep" },
 				padEvenPages: { type: "boolean", description: "单文件奇数页时是否自动补白便于双面打印" },
@@ -6113,11 +6113,12 @@ const AI_TOOLS = [
 			else await ctx.downloadBytes(res.bytes, res.mime, fileName);
 			const outFmt = String(res.format || format).toUpperCase();
 			const detailParts = [outFmt];
+			if (res.documents > 1) detailParts.push(`${res.documents}卷`);
 			if (typeof args.outputPassword === "string" && args.outputPassword) detailParts.push("加密");
 			detailParts.push(`共${res.pages || 0}页`);
 			return {
 				detail: detailParts.join("、"),
-				result: { ok: true, format: res.format || format, pages: res.pages || 0, sources: selected.map(t => t.name), fileName, openedInTab: openInTab },
+				result: { ok: true, format: res.format || format, documents: res.documents || 1, pages: res.pages || 0, sources: selected.map(t => t.name), fileName, openedInTab: openInTab },
 			};
 		},
 	},

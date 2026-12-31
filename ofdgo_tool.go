@@ -2685,22 +2685,8 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 	if err := emitProgress("open", 0, len(items)); err != nil {
 		return MergeReport{}, err
 	}
-	if strings.EqualFold(strings.TrimSpace(options.Structure), MergeStructureMulti) && outFmt == FormatOFD && len(options.PagePlan) == 0 && !options.PadEvenPages && !options.ContinuousPageNumbers {
-		allOFD := len(items) > 0
-		for _, item := range items {
-			readerOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, item.Credentials, options.ReaderOptions)
-			f, err := detectToolFormatContext(ctx, item.Input, item.InputFormat, readerOpts...)
-			if err != nil {
-				return MergeReport{}, err
-			}
-			if f != FormatOFD {
-				allOFD = false
-				break
-			}
-		}
-		if allOFD {
-			return mergeMultiDocOFD(ctx, items, output, options, emitProgress)
-		}
+	if strings.EqualFold(strings.TrimSpace(options.Structure), MergeStructureMulti) && outFmt == FormatOFD {
+		return mergeMultiDocOFD(ctx, items, output, options, emitProgress)
 	}
 	sources := make([]*preparedMergeSource, len(items))
 	defer func() {
@@ -2731,90 +2717,18 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 	if isMultiPageToolImageFormat(outFmt) {
 		return mergeToMultiPageImage(ctx, outFmt, sources, plan, output, options, emitProgress)
 	}
-	ed := NewEditor()
-	defer ed.Close()
-	if options.Runtime != nil {
-		ed.SetRuntime(options.Runtime)
-	}
-	if options.Compatibility != (CompatibilityOptions{}) {
-		ed.SetCompatibility(options.Compatibility)
-	}
-	if options.Backends != nil {
-		ed.SetRenderBackends(*options.Backends)
-	}
-	if len(options.RendererOptions) > 0 {
-		cfgRen := NewRenderer(&Reader{runtime: options.Runtime}, options.RendererOptions...)
-		if len(cfgRen.fontDirs) > 0 {
-			ed.SetFontDirs(cfgRen.fontDirs...)
-		}
-		if len(cfgRen.fontFS) > 0 {
-			ed.SetFontFS(cfgRen.fontFS...)
-		}
-		_ = cfgRen.Close()
-	}
 	if err := emitProgress("pages", 0, len(plan)); err != nil {
 		return MergeReport{}, err
 	}
-	lastW, lastH := 210.0, 297.0
-	for stepIdx, spec := range plan {
-		if err := ctx.Err(); err != nil {
-			return MergeReport{}, err
-		}
-		if spec.Blank {
-			bw, bh := spec.WidthMM, spec.HeightMM
-			if bw <= 0 || bh <= 0 {
-				bw, bh = lastW, lastH
-			}
-			bw, bh, _ = resolveToolPaperMM(options.Paper, bw, bh)
-			if _, err := ed.AddPage(bw, bh); err != nil {
-				return MergeReport{}, err
-			}
-			lastW, lastH = bw, bh
-			if err := emitProgress("pages", stepIdx+1, len(plan)); err != nil {
-				return MergeReport{}, err
-			}
-			continue
-		}
-		src := sources[spec.ItemIndex]
-		if src.isImage {
-			if spec.PageIndex < 0 || spec.PageIndex >= len(src.frames) {
-				return MergeReport{}, fmt.Errorf("image page %d out of range", spec.PageIndex+1)
-			}
-			pw, ph, err := appendMergeImagePage(ctx, ed, src.frames[spec.PageIndex], spec.Rotate, options.Paper, options.DPI)
-			if err != nil {
-				return MergeReport{}, err
-			}
-			lastW, lastH = pw, ph
-		} else {
-			pw, ph, err := appendMergeDocumentPage(ctx, ed, src, spec.PageIndex, spec.Rotate, options.Paper, options.Runtime, options.Compatibility)
-			if err != nil {
-				return MergeReport{}, err
-			}
-			lastW, lastH = pw, ph
-		}
-		if err := emitProgress("pages", stepIdx+1, len(plan)); err != nil {
-			return MergeReport{}, err
-		}
-	}
-	if err := applyMergeOutlines(ed, sources, sourceFirstPage, sourcePageMap, options.OutlineMode); err != nil {
+	ed, fontChanges, err := buildMergeDocEditor(ctx, sources, plan, sourceFirstPage, sourcePageMap, "", outFmt, options, func(done int) error {
+		return emitProgress("pages", done, len(plan))
+	}, emitProgress)
+	if err != nil {
 		return MergeReport{}, err
 	}
+	defer ed.Close()
 	if options.ContinuousPageNumbers {
-		if err := applyMergeContinuousPageNumbers(ctx, ed); err != nil {
-			return MergeReport{}, err
-		}
-	}
-	var fontChanges []FontChange
-	if outFmt == FormatOFD && options.FontMode != FontKeep {
-		if err := emitProgress("fonts", 0, 1); err != nil {
-			return MergeReport{}, err
-		}
-		changes, fErr := ed.ProcessFonts(ctx, options.FontMode)
-		if fErr != nil {
-			return MergeReport{}, fErr
-		}
-		fontChanges = changes
-		if err := emitProgress("fonts", 1, 1); err != nil {
+		if err := applyMergeContinuousPageNumbers(ctx, ed, 1, 0); err != nil {
 			return MergeReport{}, err
 		}
 	}
@@ -2841,43 +2755,364 @@ func Merge(ctx context.Context, items []MergeItem, output io.Writer, options Mer
 	}, nil
 }
 
-// mergeMultiDocOFD 按OFD原生多文档结构合并多个OFD包，完整保留各源文档独立电子签章与元数据
-// 入参: ctx 取消上下文, items 全部为OFD的输入列表, output 输出流, options 合并选项, emitProgress 进度回调
+// newMergeToolEditor 创建已注入运行时、兼容性、后端与字体来源的合并目标编辑器
+// 入参: options 合并选项
+// 返回: *Editor 配置完成的编辑器实例
+func newMergeToolEditor(options MergeOptions) *Editor {
+	ed := NewEditor()
+	if options.Runtime != nil {
+		ed.SetRuntime(options.Runtime)
+	}
+	if options.Compatibility != (CompatibilityOptions{}) {
+		ed.SetCompatibility(options.Compatibility)
+	}
+	if options.Backends != nil {
+		ed.SetRenderBackends(*options.Backends)
+	}
+	if len(options.RendererOptions) > 0 {
+		cfgRen := NewRenderer(&Reader{runtime: options.Runtime}, options.RendererOptions...)
+		if len(cfgRen.fontDirs) > 0 {
+			ed.SetFontDirs(cfgRen.fontDirs...)
+		}
+		if len(cfgRen.fontFS) > 0 {
+			ed.SetFontFS(cfgRen.fontFS...)
+		}
+		_ = cfgRen.Close()
+	}
+	return ed
+}
+
+// buildMergeDocEditor 按逐页计划构造单文档编辑器，支持标题、目录重映射与OFD字体处理
+// 入参: ctx 取消上下文, sources 来源列表, plan 逐页计划, sourceFirstPage 来源首输出页映射, sourcePageMap 来源页码映射, docTitle 可选文档标题, outFmt 输出格式, options 合并选项, onPageStep 逐页进度回调, emitProgress 阶段进度回调
+// 返回: *Editor 构建完成的编辑器, []FontChange 字体变更明细, error 构建或取消错误
+func buildMergeDocEditor(ctx context.Context, sources []*preparedMergeSource, plan []MergePageSpec, sourceFirstPage map[int]int, sourcePageMap map[int]map[int]int, docTitle, outFmt string, options MergeOptions, onPageStep func(int) error, emitProgress func(string, int, int) error) (*Editor, []FontChange, error) {
+	ed := newMergeToolEditor(options)
+	ok := false
+	defer func() {
+		if !ok {
+			_ = ed.Close()
+		}
+	}()
+	lastW, lastH := 210.0, 297.0
+	for stepIdx, spec := range plan {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if spec.Blank {
+			bw, bh := spec.WidthMM, spec.HeightMM
+			if bw <= 0 || bh <= 0 {
+				bw, bh = lastW, lastH
+			}
+			bw, bh, _ = resolveToolPaperMM(options.Paper, bw, bh)
+			if _, err := ed.AddPage(bw, bh); err != nil {
+				return nil, nil, err
+			}
+			lastW, lastH = bw, bh
+			if onPageStep != nil {
+				if err := onPageStep(stepIdx + 1); err != nil {
+					return nil, nil, err
+				}
+			}
+			continue
+		}
+		src := sources[spec.ItemIndex]
+		if src.isImage {
+			if spec.PageIndex < 0 || spec.PageIndex >= len(src.frames) {
+				return nil, nil, fmt.Errorf("image page %d out of range", spec.PageIndex+1)
+			}
+			pw, ph, err := appendMergeImagePage(ctx, ed, src.frames[spec.PageIndex], spec.Rotate, options.Paper, options.DPI)
+			if err != nil {
+				return nil, nil, err
+			}
+			lastW, lastH = pw, ph
+		} else {
+			pw, ph, err := appendMergeDocumentPage(ctx, ed, src, spec.PageIndex, spec.Rotate, options.Paper, options.Runtime, options.Compatibility)
+			if err != nil {
+				return nil, nil, err
+			}
+			lastW, lastH = pw, ph
+		}
+		if onPageStep != nil {
+			if err := onPageStep(stepIdx + 1); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if title := strings.TrimSpace(docTitle); title != "" {
+		info := ed.Info
+		if strings.TrimSpace(info.Title) == "" {
+			info.Title = title
+			ed.SetInfo(info)
+		}
+	}
+	if err := applyMergeOutlines(ed, sources, sourceFirstPage, sourcePageMap, options.OutlineMode); err != nil {
+		return nil, nil, err
+	}
+	var fontChanges []FontChange
+	if outFmt == FormatOFD && options.FontMode != FontKeep {
+		if emitProgress != nil {
+			if err := emitProgress("fonts", 0, 1); err != nil {
+				return nil, nil, err
+			}
+		}
+		changes, fErr := ed.ProcessFonts(ctx, options.FontMode)
+		if fErr != nil {
+			return nil, nil, fErr
+		}
+		fontChanges = changes
+		if emitProgress != nil {
+			if err := emitProgress("fonts", 1, 1); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	ok = true
+	return ed, fontChanges, nil
+}
+
+// canDirectImportMultiOFDItem 判断单个OFD合并项是否无需页面改写从而可原样无损直并保签
+// 入参: item 单个合并项, options 全局合并选项
+// 返回: bool 是否可直接整包导入
+func canDirectImportMultiOFDItem(item MergeItem, options MergeOptions) bool {
+	if len(options.PagePlan) > 0 || len(item.Pages) > 0 {
+		return false
+	}
+	trimmedRange := strings.TrimSpace(item.PageRange)
+	if trimmedRange != "" && trimmedRange != "全部" {
+		return false
+	}
+	if normalizeRotationDegrees(item.Rotate) != 0 {
+		return false
+	}
+	preset := strings.ToLower(strings.TrimSpace(options.Paper.Preset))
+	if preset != "" && preset != PaperKeep {
+		return false
+	}
+	if options.PadEvenPages || options.ContinuousPageNumbers || options.FontMode != FontKeep {
+		return false
+	}
+	return item.DocumentIndex == 0
+}
+
+// mergeMultiDocOFD 按OFD原生多文档结构合并多份输入，未改动OFD源保签直并，PDF/Office/图像及改页项自动分卷成独立子文档
+// 入参: ctx 取消上下文, items 合并输入列表, output 输出流, options 合并选项, emitProgress 进度回调
 // 返回: MergeReport 合并报告, error 错误信息
 func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, options MergeOptions, emitProgress func(string, int, int) error) (MergeReport, error) {
-	firstOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, items[0].Credentials, options.ReaderOptions)
-	firstReader, err := NewReaderContext(ctx, items[0].Input, firstOpts...)
-	if err != nil {
-		return MergeReport{}, err
+	allowDecrypted := options.AllowDecrypted || len(options.OutputPassword) > 0
+	var ed *Editor
+	defer func() {
+		if ed != nil {
+			_ = ed.Close()
+		}
+	}()
+	appendSubEditor := func(subEd *Editor) error {
+		if ed == nil {
+			ed = subEd
+			return nil
+		}
+		defer subEd.Close()
+		subRd, rErr := subEd.Reader(ctx)
+		if rErr != nil {
+			return rErr
+		}
+		defer subRd.Close()
+		_, impErr := ed.ImportDocumentsContext(ctx, subRd, nil, ed.DocumentCount(), DocumentImportOptions{AllowDecrypted: allowDecrypted})
+		return impErr
 	}
-	defer firstReader.Close()
-	ed, err := firstReader.EditorContext(ctx)
-	if err != nil {
-		return MergeReport{}, err
-	}
-	defer ed.Close()
-	if err := emitProgress("pages", 1, len(items)); err != nil {
-		return MergeReport{}, err
-	}
-	for i := 1; i < len(items); i++ {
-		if err := ctx.Err(); err != nil {
+	var fontChanges []FontChange
+	if len(options.PagePlan) > 0 {
+		sources := make([]*preparedMergeSource, len(items))
+		defer func() {
+			for _, src := range sources {
+				src.close()
+			}
+		}()
+		for i, item := range items {
+			if err := ctx.Err(); err != nil {
+				return MergeReport{}, err
+			}
+			src, err := prepareMergeSource(ctx, item, options)
+			if err != nil {
+				return MergeReport{}, fmt.Errorf("merge item %d: %w", i+1, err)
+			}
+			sources[i] = src
+			if err := emitProgress("open", i+1, len(items)); err != nil {
+				return MergeReport{}, err
+			}
+		}
+		plan, _, _, err := buildEffectiveMergePlan(items, sources, options)
+		if err != nil {
 			return MergeReport{}, err
 		}
-		extOpts := ExternalImportOptions{
-			InputFormat:   FormatOFD,
-			Credentials:   items[i].Credentials,
-			PasswordUTF8:  items[i].PasswordUTF8,
-			Compatibility: options.Compatibility,
-			Runtime:       options.Runtime,
-			ReaderOptions: options.ReaderOptions,
-			DocumentOptions: DocumentImportOptions{
-				AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0,
-			},
+		if len(plan) == 0 {
+			return MergeReport{}, fmt.Errorf("no pages selected for merge")
 		}
-		if _, err := ed.ImportDocumentsFromInput(ctx, items[i].Input, nil, ed.DocumentCount(), extOpts); err != nil {
-			return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, err)
+		type planSegment struct {
+			itemIdx int
+			specs   []MergePageSpec
 		}
-		if err := emitProgress("pages", i+1, len(items)); err != nil {
+		var segments []planSegment
+		for _, sp := range plan {
+			if sp.Blank {
+				if len(segments) == 0 {
+					segments = append(segments, planSegment{itemIdx: -1, specs: []MergePageSpec{sp}})
+				} else {
+					segments[len(segments)-1].specs = append(segments[len(segments)-1].specs, sp)
+				}
+				continue
+			}
+			if len(segments) == 0 {
+				segments = append(segments, planSegment{itemIdx: sp.ItemIndex, specs: []MergePageSpec{sp}})
+			} else if segments[len(segments)-1].itemIdx == -1 {
+				segments[len(segments)-1].itemIdx = sp.ItemIndex
+				segments[len(segments)-1].specs = append(segments[len(segments)-1].specs, sp)
+			} else if segments[len(segments)-1].itemIdx == sp.ItemIndex {
+				segments[len(segments)-1].specs = append(segments[len(segments)-1].specs, sp)
+			} else {
+				segments = append(segments, planSegment{itemIdx: sp.ItemIndex, specs: []MergePageSpec{sp}})
+			}
+		}
+		if err := emitProgress("pages", 0, len(segments)); err != nil {
+			return MergeReport{}, err
+		}
+		for segIdx, seg := range segments {
+			firstMap := make(map[int]int)
+			pageMap := make(map[int]map[int]int)
+			docTitle := ""
+			if seg.itemIdx >= 0 && seg.itemIdx < len(sources) {
+				docTitle = sources[seg.itemIdx].name
+			}
+			for step, sp := range seg.specs {
+				if sp.Blank {
+					continue
+				}
+				if _, ok := firstMap[sp.ItemIndex]; !ok {
+					firstMap[sp.ItemIndex] = step + 1
+				}
+				pm := pageMap[sp.ItemIndex]
+				if pm == nil {
+					pm = make(map[int]int)
+					pageMap[sp.ItemIndex] = pm
+				}
+				if _, ok := pm[sp.PageIndex+1]; !ok {
+					pm[sp.PageIndex+1] = step + 1
+				}
+			}
+			subEd, fc, bErr := buildMergeDocEditor(ctx, sources, seg.specs, firstMap, pageMap, docTitle, FormatOFD, options, nil, nil)
+			if bErr != nil {
+				return MergeReport{}, bErr
+			}
+			fontChanges = append(fontChanges, fc...)
+			if err := appendSubEditor(subEd); err != nil {
+				return MergeReport{}, fmt.Errorf("merge document %d: %w", segIdx+1, err)
+			}
+			if err := emitProgress("pages", segIdx+1, len(segments)); err != nil {
+				return MergeReport{}, err
+			}
+		}
+	} else {
+		if err := emitProgress("pages", 0, len(items)); err != nil {
+			return MergeReport{}, err
+		}
+		for i, item := range items {
+			if err := ctx.Err(); err != nil {
+				return MergeReport{}, err
+			}
+			readerOpts := buildToolReaderOptions(options.Compatibility, options.Runtime, item.Credentials, options.ReaderOptions)
+			format, err := detectToolFormatContext(ctx, item.Input, item.InputFormat, readerOpts...)
+			if err != nil {
+				return MergeReport{}, fmt.Errorf("merge item %d: %w", i+1, err)
+			}
+			if format == FormatOFD && canDirectImportMultiOFDItem(item, options) {
+				rd, rErr := NewReaderContext(ctx, item.Input, readerOpts...)
+				if rErr != nil {
+					return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, rErr)
+				}
+				if rd.encryption != nil && !allowDecrypted {
+					_ = rd.Close()
+					return MergeReport{}, ErrEncryptionPolicyRequired
+				}
+				if ed == nil {
+					firstEd, eErr := rd.EditorContext(ctx)
+					_ = rd.Close()
+					if eErr != nil {
+						return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, eErr)
+					}
+					ed = firstEd
+				} else {
+					_, impErr := ed.ImportDocumentsContext(ctx, rd, nil, ed.DocumentCount(), DocumentImportOptions{AllowDecrypted: allowDecrypted})
+					_ = rd.Close()
+					if impErr != nil {
+						return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, impErr)
+					}
+				}
+				if err := emitProgress("pages", i+1, len(items)); err != nil {
+					return MergeReport{}, err
+				}
+				continue
+			}
+			src, err := prepareMergeSource(ctx, item, options)
+			if err != nil {
+				return MergeReport{}, fmt.Errorf("merge item %d: %w", i+1, err)
+			}
+			singleOpts := options
+			singleOpts.PagePlan = nil
+			itemPlan, firstMap, pageMap, planErr := buildEffectiveMergePlan([]MergeItem{item}, []*preparedMergeSource{src}, singleOpts)
+			if planErr != nil {
+				src.close()
+				return MergeReport{}, planErr
+			}
+			if len(itemPlan) == 0 {
+				src.close()
+				if err := emitProgress("pages", i+1, len(items)); err != nil {
+					return MergeReport{}, err
+				}
+				continue
+			}
+			subEd, fc, bErr := buildMergeDocEditor(ctx, []*preparedMergeSource{src}, itemPlan, firstMap, pageMap, src.name, FormatOFD, options, nil, nil)
+			src.close()
+			if bErr != nil {
+				return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, bErr)
+			}
+			fontChanges = append(fontChanges, fc...)
+			if err := appendSubEditor(subEd); err != nil {
+				return MergeReport{}, fmt.Errorf("merge document %d: %w", i+1, err)
+			}
+			if err := emitProgress("pages", i+1, len(items)); err != nil {
+				return MergeReport{}, err
+			}
+		}
+	}
+	if ed == nil {
+		return MergeReport{}, fmt.Errorf("no pages selected for merge")
+	}
+	docCount := ed.DocumentCount()
+	docPageCounts := make([]int, docCount)
+	totalPages := 0
+	for d := range docCount {
+		if err := ed.SelectDocumentContext(ctx, d); err != nil {
+			return MergeReport{}, err
+		}
+		docPageCounts[d] = ed.PageCount()
+		totalPages += docPageCounts[d]
+	}
+	if options.ContinuousPageNumbers && totalPages > 0 {
+		pageOffset := 0
+		for d := range docCount {
+			if docPageCounts[d] == 0 {
+				continue
+			}
+			if err := ed.SelectDocumentContext(ctx, d); err != nil {
+				return MergeReport{}, err
+			}
+			if err := applyMergeContinuousPageNumbers(ctx, ed, pageOffset+1, totalPages); err != nil {
+				return MergeReport{}, err
+			}
+			pageOffset += docPageCounts[d]
+		}
+	}
+	if docCount > 0 {
+		if err := ed.SelectDocumentContext(ctx, 0); err != nil {
 			return MergeReport{}, err
 		}
 	}
@@ -2888,24 +3123,19 @@ func mergeMultiDocOFD(ctx context.Context, items []MergeItem, output io.Writer, 
 		Format:         FormatOFD,
 		Compression:    options.Compression,
 		OutputPassword: options.OutputPassword,
-		AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0,
+		AllowDecrypted: allowDecrypted,
 	}
 	written, err := ed.WriteToWithOptions(ctx, output, writeOpts)
 	if err != nil {
 		return MergeReport{}, err
 	}
-	totalPages := 0
-	for d := range ed.DocumentCount() {
-		if ed.SelectDocumentContext(ctx, d) == nil {
-			totalPages += ed.PageCount()
-		}
-	}
 	_ = emitProgress("write", 1, 1)
 	return MergeReport{
 		OutputFormat: FormatOFD,
 		Pages:        totalPages,
-		Documents:    ed.DocumentCount(),
+		Documents:    docCount,
 		Bytes:        written,
+		FontChanges:  fontChanges,
 	}, nil
 }
 
@@ -3422,21 +3652,28 @@ func resolveToolPageNumberFont(ed *Editor) (string, error) {
 	return ed.AddExternalFont("SimSun")
 }
 
-// applyMergeContinuousPageNumbers 为合并后文档的全部页面应用居中的连续页脚页码
-// 入参: ctx 取消上下文, ed 目标编辑器
+// applyMergeContinuousPageNumbers 为合并后文档的当前卷应用居中连续页脚页码，支持跨卷起始页与总页数
+// 入参: ctx 取消上下文, ed 目标编辑器, pageStart 起始页码(1基), totalPages 全包总页数(<=0时按当前卷总页数)
 // 返回: error 页码排版错误
-func applyMergeContinuousPageNumbers(ctx context.Context, ed *Editor) error {
+func applyMergeContinuousPageNumbers(ctx context.Context, ed *Editor, pageStart, totalPages int) error {
 	fontID, err := resolveToolPageNumberFont(ed)
 	if err != nil {
 		return err
 	}
+	if pageStart <= 0 {
+		pageStart = 1
+	}
+	center := "{{page}} / {{pages}}"
+	if totalPages > 0 {
+		center = fmt.Sprintf("{{page}} / %d", totalPages)
+	}
 	rule := HeaderFooterRule{
 		Name:      "合并页码",
-		PageStart: 1,
+		PageStart: pageStart,
 		PageStyle: PageNumberArabic,
 		Overlap:   HeaderFooterOverlapOverlay,
 		Footer: HeaderFooterBand{
-			Normal:     HeaderFooterSlots{Center: "{{page}} / {{pages}}"},
+			Normal:     HeaderFooterSlots{Center: center},
 			Font:       fontID,
 			Size:       defaultHeaderFooterSize,
 			Color:      defaultHeaderFooterColor,

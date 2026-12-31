@@ -754,13 +754,14 @@ export function mountSpliceFeature(deps) {
 					allowDecrypted: true,
 				}], { task: true });
 				const outName = `${stripExt(state.mergeFiles[0]?.name || "合并文档")}_合并.${res.extension}`;
+				const doneText = res.documents > 1 ? `完成 · ${res.documents}卷 · ${res.pages}页` : `完成 · ${res.pages}页`;
 				if (state.mergeOpts.output === "open" && deps.openBytesInTab && SPLICE_DOC_FORMATS.has(res.format)) {
-					setStatus(`完成 · ${res.pages}页`);
+					setStatus(doneText);
 					deps.closePanelAll?.();
 					await deps.openBytesInTab(res.bytes, res.mime, outName);
 				} else {
 					await deps.downloadBytes(res.bytes, res.mime, outName);
-					setStatus(`完成 · ${res.pages}页`);
+					setStatus(doneText);
 				}
 			} else if (state.mode === "split") {
 				const sources = state.splitSources.slice();
