@@ -189,7 +189,7 @@ const AI_PROMPTS = {
 			"用简洁中文回复最终结果，不使用表情符号。",
 		];
 		const lines = [
-			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏、导出与编辑当前OFD/PDF/XPS/DOCX/XLSX/PPTX文档，每次编辑实时生效且可撤销。",
+			"你是OFDGo智能体，通过工具解读、排版、绘图、脱敏、拼拆、导出与编辑当前OFD/PDF/XPS/OXPS/DOCX/XLSX/PPTX文档，每次编辑实时生效且可撤销。",
 			"原则：",
 			...rules.map((r, i) => `${i + 1}.${r}`),
 		];
@@ -6044,7 +6044,7 @@ const AI_TOOLS = [
 			else if (res?.format === "docx") {
 				const rev = res.revisionCount || 0;
 				const cmt = res.commentCount || 0;
-				if (rev && cmt) detail = `修订${rev}、批注${cmt}`;
+				if (rev && cmt) detail = `修订${rev}处、批注${cmt}条`;
 				else if (rev) detail = `修订${rev}处`;
 				else if (cmt) detail = `批注${cmt}条`;
 				else detail = "无修订";
@@ -6071,19 +6071,6 @@ const AI_TOOLS = [
 			},
 		},
 		async run(ctx, args) {
-			const tabs = await ctx.getAllOpenDocumentFiles();
-			if (!tabs.length) throw new Error("未打开文档");
-			let selected = tabs;
-			if (Array.isArray(args.tabIndices) && args.tabIndices.length) {
-				selected = [];
-				const byIndex = new Map(tabs.map(t => [t.index, t]));
-				for (const raw of args.tabIndices) {
-					const idx = Number(raw);
-					const hit = Number.isInteger(idx) && idx >= 1 ? byIndex.get(idx) : null;
-					if (!hit) throw new Error(`标签序号无效或未打开文档：${raw}`);
-					selected.push(hit);
-				}
-			}
 			const format = String(args.format || "ofd").trim().toLowerCase();
 			if (!["ofd", "pdf", "xps", "oxps", "tiff", "jb2", "jxr"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const structure = String(args.structure || "single").trim().toLowerCase();
@@ -6094,6 +6081,28 @@ const AI_TOOLS = [
 			if (!["keep", "a4", "a3", "a5"].includes(paper)) throw new Error(`无效的纸张规格：${paper}`);
 			const outPwd = typeof args.outputPassword === "string" ? args.outputPassword : "";
 			if (outPwd && format !== "ofd" && format !== "pdf") throw new Error(`目标格式${format.toUpperCase()}不支持口令加密`);
+			const reqTabIndices = Array.isArray(args.tabIndices) && args.tabIndices.length ? args.tabIndices : null;
+			if (reqTabIndices) {
+				for (const raw of reqTabIndices) {
+					const idx = Number(raw);
+					if (!Number.isInteger(idx) || idx < 1) throw new Error(`标签序号无效：${raw}`);
+				}
+			}
+			const tabs = await ctx.getAllOpenDocumentFiles({
+				...(reqTabIndices ? { tabIndices: reqTabIndices } : {}),
+				...(outPwd ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true }),
+			});
+			if (!tabs.length) throw new Error("未打开文档");
+			let selected = tabs;
+			if (reqTabIndices) {
+				selected = [];
+				const byIndex = new Map(tabs.map(t => [t.index, t]));
+				for (const raw of reqTabIndices) {
+					const hit = byIndex.get(Number(raw));
+					if (!hit) throw new Error(`标签序号无效：${raw}`);
+					selected.push(hit);
+				}
+			}
 			const items = selected.map(t => ({
 				name: t.name,
 				input: t.file,
@@ -6154,14 +6163,15 @@ const AI_TOOLS = [
 		},
 		async run(ctx, args) {
 			const st = ctx.requireDoc();
-			const file = await ctx.getTabDocumentFile();
-			if (!file) throw new Error("未打开文档");
 			const mode = String(args.mode || "pages").trim().toLowerCase();
 			if (!["ranges", "pages", "parts", "outline", "size", "parity", "tile", "docs"].includes(mode)) throw new Error(`无效的拆分方式：${mode}`);
 			const format = String(args.format || "same").trim().toLowerCase();
 			if (!["same", "ofd", "pdf", "xps", "oxps", "png", "jpg", "bmp", "tiff", "jb2", "jp2", "jxl", "jxr"].includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const tilePreset = String(args.tilePreset || "2x1").trim().toLowerCase();
 			if (mode === "tile" && !["2x1", "1x2", "2x2", "3x3", "a4", "a3"].includes(tilePreset)) throw new Error(`无效的切片规格：${tilePreset}`);
+			const planOnly = Boolean(args.planOnly);
+			const file = await ctx.getTabDocumentFile(planOnly ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true });
+			if (!file) throw new Error("未打开文档");
 			const rawPageCount = Number(args.pageCount);
 			const pageCount = Number.isFinite(rawPageCount) && rawPageCount > 0 ? Math.max(1, Math.trunc(rawPageCount)) : 1;
 			const rawPartCount = Number(args.partCount);
@@ -6171,7 +6181,6 @@ const AI_TOOLS = [
 			const rawMaxMB = Number(args.maxMB);
 			const maxMB = Number.isFinite(rawMaxMB) && rawMaxMB > 0 ? rawMaxMB : 10;
 			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
-			const planOnly = Boolean(args.planOnly);
 			const res = await ctx.callTool("ofdgoToolSplit", [file, {
 				mode,
 				name: file.name,
@@ -6219,8 +6228,6 @@ const AI_TOOLS = [
 		},
 		async run(ctx, args) {
 			const st = ctx.requireDoc();
-			const file = await ctx.getTabDocumentFile();
-			if (!file) throw new Error("未打开文档");
 			const layout = String(args.layout || "grid").trim().toLowerCase();
 			if (!["vertical", "horizontal", "grid"].includes(layout)) throw new Error(`无效的拼版方式：${layout}`);
 			const format = String(args.format || "ofd").trim().toLowerCase();
@@ -6232,6 +6239,8 @@ const AI_TOOLS = [
 			const cols = args.columns !== undefined ? Number(args.columns) : 2;
 			const rows = args.rows !== undefined ? Number(args.rows) : 2;
 			if (!Number.isFinite(cols) || !Number.isInteger(cols) || cols <= 0 || cols > 24 || !Number.isFinite(rows) || !Number.isInteger(rows) || rows <= 0 || rows > 24) throw new Error("行列数须为1至24的整数");
+			const file = await ctx.getTabDocumentFile({ confirmDecrypt: true });
+			if (!file) throw new Error("未打开文档");
 			const rawDPI = Number(args.dpi);
 			const dpi = Number.isFinite(rawDPI) && rawDPI > 0 ? rawDPI : 300;
 			const docIndex = Number.isInteger(Number(st.doc?.documentIndex)) && Number(st.doc?.documentIndex) > 0 ? Number(st.doc.documentIndex) : 0;
@@ -6250,6 +6259,7 @@ const AI_TOOLS = [
 				cutLine,
 				dpi,
 				paper: { preset: paper },
+				allowDecrypted: true,
 			}]);
 			if (!res?.bytes?.byteLength) throw new Error("拼图输出为空");
 			const outName = `${baseName}_拼图.${res.extension || format}`;
@@ -6281,8 +6291,6 @@ const AI_TOOLS = [
 		},
 		async run(ctx, args) {
 			const st = ctx.requireDoc();
-			const file = await ctx.getTabDocumentFile();
-			if (!file) throw new Error("未打开文档");
 			const mode = String(args.mode || "embedded").trim().toLowerCase();
 			if (!["embedded", "pages"].includes(mode)) throw new Error(`无效的提图模式：${mode}`);
 			const inspectOnly = mode === "embedded" && Boolean(args.inspectOnly);
@@ -6293,6 +6301,8 @@ const AI_TOOLS = [
 			if (!allowedFormats.includes(format)) throw new Error(`不支持的目标格式：${format}`);
 			const rawColorMode = String(args.colorMode || "color").trim().toLowerCase();
 			if (!["color", "gray", "mono", "alpha"].includes(rawColorMode)) throw new Error(`无效的色彩模式：${rawColorMode}`);
+			const file = await ctx.getTabDocumentFile(inspectOnly ? { allowDecryptedSnapshot: true } : { confirmDecrypt: true });
+			if (!file) throw new Error("未打开文档");
 			const colorMode = format === "jb2" ? "mono" : ((format === "jpg" || format === "bmp") && rawColorMode === "alpha" ? "color" : rawColorMode);
 			const rawMinPx = Number(args.minPx);
 			const minPx = Number.isFinite(rawMinPx) && rawMinPx > 0 ? Math.trunc(rawMinPx) : 0;
@@ -6311,6 +6321,7 @@ const AI_TOOLS = [
 				colorMode,
 				...(docIndex > 0 ? { documentIndex: docIndex } : {}),
 				archive: !inspectOnly,
+				...(!inspectOnly ? { allowDecrypted: true } : {}),
 			}]);
 			if (inspectOnly) {
 				const images = (Array.isArray(res?.images) ? res.images : []).map(it => ({
@@ -9639,8 +9650,12 @@ class AssistantController {
 									await abortableDelay(delayMs, abortController.signal);
 									retryChip.className = "ai-step done";
 								} catch (delayErr) {
-									retryChip.className = "ai-step failed";
-									if (delayErr?.name === "AbortError") retryChip.textContent = "重试请求 · 已取消";
+									if (delayErr?.name === "AbortError") {
+										retryChip.className = "ai-step skipped";
+										retryChip.textContent = "重试请求 · 已中止";
+									} else {
+										retryChip.className = "ai-step failed";
+									}
 									throw delayErr;
 								}
 								continue;
@@ -10878,15 +10893,15 @@ export function createAssistantFeature(api) {
 				if (typeof api.callTool !== "function") throw new Error("当前环境暂不支持文档拼拆");
 				return raceAbort(api.callTool(name, callArgs, { signal }), signal);
 			},
-			getTabDocumentFile: (tab = ownerTab) => {
+			getTabDocumentFile: (options = null, tab = ownerTab) => {
 				assertOwnerAlive();
 				if (typeof api.getTabDocumentFile !== "function") throw new Error("当前环境暂不支持读取文档文件");
-				return raceAbort(api.getTabDocumentFile(tab), signal);
+				return raceAbort(api.getTabDocumentFile(tab, options), signal);
 			},
-			getAllOpenDocumentFiles: () => {
+			getAllOpenDocumentFiles: (options = null) => {
 				assertOwnerAlive();
 				if (typeof api.getAllOpenDocumentFiles !== "function") throw new Error("当前环境暂不支持读取多标签文档");
-				return raceAbort(api.getAllOpenDocumentFiles(), signal);
+				return raceAbort(api.getAllOpenDocumentFiles(options), signal);
 			},
 			downloadBytes: async (bytes, mime, name) => {
 				assertOwnerAlive();

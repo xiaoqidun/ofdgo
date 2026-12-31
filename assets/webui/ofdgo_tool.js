@@ -957,7 +957,8 @@ export function mountSpliceFeature(deps) {
 			}
 			await addFilesForMode([current], state.mode);
 		} catch (err) {
-			setStatus(formatSpliceError(err, "导入失败"));
+			if (err?.canceled || err?.name === "AbortError") setStatus("");
+			else setStatus(formatSpliceError(err, "导入失败"));
 		}
 	}
 

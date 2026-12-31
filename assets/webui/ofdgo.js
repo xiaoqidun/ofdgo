@@ -125,7 +125,7 @@ const DOCUMENT_FILE_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|
 const EXTERNAL_FONT_EXT_RE = /\.(pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm)$/i;
 const COMPACT_CONVERT_LAYOUT = window.matchMedia("(max-width: 700px)");
 const STATUS = {
-	ready: "选择 OFD、PDF、XPS 文件",
+	ready: "选择文件",
 	opening: "正在打开文档",
 	engine: "正在准备引擎",
 	recovering: "正在恢复引擎",
@@ -589,7 +589,7 @@ function ensureToolFeature() {
 	toolModulePromise = import("./ofdgo_tool.js").then(({ mountSpliceFeature }) => {
 		toolFeature = mountSpliceFeature({
 			hasCurrentDocument: () => Boolean(documentTab()?.state?.doc && !documentTab()?.closed),
-			getCurrentDocumentFile: () => getTabDocumentFile(documentTab()),
+			getCurrentDocumentFile: () => getTabDocumentFile(documentTab(), { preserveEncrypted: true }),
 			downloadBytes: async (bytes, mime, name) => {
 				if (!bytes?.byteLength) throw new Error("输出内容为空");
 				if (nativeHost) return await nativeHost.download(bytes, mime, name);
@@ -17461,7 +17461,7 @@ function addBatchFiles(files) {
 		added = true;
 	}
 	if (discarded.length) releaseNative(discarded);
-	if (rejected) batchElements.Status.textContent = "仅支持OFD、PDF、XPS、DOCX、XLSX、PPTX";
+	if (rejected) batchElements.Status.textContent = "仅支持OFD、PDF、XPS、OXPS、DOCX、XLSX、PPTX";
 	if (added && !batch.running) {
 		if (!rejected) batchElements.Status.textContent = "";
 		setBatchProgress(0, 1);
@@ -25364,7 +25364,7 @@ async function waitTabIdleForTool(tab) {
 	return Boolean(tab && !tab.closed);
 }
 
-async function getTabDocumentFile(targetTab = documentTab()) {
+async function getTabDocumentFile(targetTab = documentTab(), options = null) {
 	if (!targetTab || targetTab.closed || !targetTab.state?.doc) return null;
 	await waitTabIdleForTool(targetTab);
 	if (targetTab.closed || !targetTab.state?.doc) return null;
@@ -25373,6 +25373,9 @@ async function getTabDocumentFile(targetTab = documentTab()) {
 		await completeSource(targetTab, true);
 		if (targetTab.closed || !targetTab.state?.doc) return null;
 	}
+	const preserveEncrypted = Boolean(options?.preserveEncrypted);
+	const confirmDecrypt = Boolean(options?.confirmDecrypt);
+	const allowDecryptedSnapshot = Boolean(options?.allowDecryptedSnapshot);
 	let isEncrypted = Boolean(
 		targetState.doc?.encryption?.encrypted
 		|| targetState.doc?.encryption?.policyRequired
@@ -25387,17 +25390,36 @@ async function getTabDocumentFile(targetTab = documentTab()) {
 		}
 		if (targetTab.closed || !targetTab.state?.doc) return null;
 	}
-	const needSnapshot = Boolean(isEncrypted || targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
+	const modifiedOrMissing = Boolean(targetState.dirty || targetState.editing || targetState.encryptionDirty || targetState.fontDirty || !targetState.ofdBytes);
+	const needSnapshot = preserveEncrypted ? modifiedOrMissing : Boolean(isEncrypted || modifiedOrMissing);
 	if (needSnapshot) {
 		if (isForegroundDocument(targetTab) && canvasEditor?.input) {
 			await commitPendingEdit(targetTab).catch(() => {});
 		}
 		if (targetTab.closed || !targetTab.state?.doc) return null;
+		const docName = targetState.fileName || targetState.doc?.title || "未命名";
+		const outName = `${baseFileName(docName)}.ofd`;
+		if (isEncrypted) {
+			if (preserveEncrypted) {
+				try {
+					const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, { mode: 0, keepPassword: true }, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
+					const blob = saved?.blob || saved?.bytes;
+					if (blob) return new File([blob], outName, { type: "application/ofd" });
+				} catch (err) {
+					if (err?.code !== "encryptionPolicyRequired" && !/owner-only|cannot preserve|请设置加密方式/i.test(String(err?.message || ""))) throw err;
+				}
+				const ok = await requestConfirmation(`“${docName}”加密方式无法保留，是否按明文导入？`, null);
+				if (!ok) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+			} else if (!allowDecryptedSnapshot) {
+				if (!confirmDecrypt) throw Object.assign(new Error("当前文档已加密，输出将不保留原加密"), { code: "encryptionPolicyRequired" });
+				const ok = await requestConfirmation(`“${docName}”处理结果将不保留原加密，是否按明文继续？`, null);
+				if (!ok) throw Object.assign(new Error("已取消"), { canceled: true, name: "AbortError" });
+			}
+		}
 		const saveOpts = isEncrypted ? { mode: 0, keepPassword: false } : { mode: 0 };
 		const saved = await callTabWASM(targetTab, "ofdgoSaveDocument", null, saveOpts, null, wasmCallOptions({ silent: true, background: true, priority: 6 }));
 		const blob = saved?.blob || saved?.bytes;
 		if (!blob) return null;
-		const outName = `${baseFileName(targetState.fileName || targetState.doc?.title || "未命名")}.ofd`;
 		return new File([blob], outName, { type: "application/ofd" });
 	}
 	const raw = targetState.ofdBytes;
@@ -25411,17 +25433,21 @@ async function getTabDocumentFile(targetTab = documentTab()) {
 	return new File([raw], fallbackName, { type: raw.type || "application/octet-stream" });
 }
 
-async function getAllOpenDocumentFiles() {
+async function getAllOpenDocumentFiles(options = null) {
 	const items = [];
 	const snapshot = workspace.tabs.slice();
+	const filterSet = Array.isArray(options?.tabIndices) && options.tabIndices.length
+		? new Set(options.tabIndices.map(v => Number(v)).filter(v => Number.isInteger(v) && v >= 1))
+		: null;
 	for (let i = 0; i < snapshot.length; i++) {
+		if (filterSet && !filterSet.has(i + 1)) continue;
 		const tab = snapshot[i];
 		if (!tab || tab.closed) continue;
 		if (tab.opening || tab.busy || tab.editSwitching || tab.editSwitchingSilent || tab.lightEditTask || tab.lightEditQueue) {
 			await waitTabIdleForTool(tab);
 		}
 		if (tab.closed || !tab.state?.doc) continue;
-		const file = await getTabDocumentFile(tab);
+		const file = await getTabDocumentFile(tab, options);
 		if (!file) continue;
 		items.push({
 			index: i + 1,
@@ -25491,8 +25517,8 @@ function mountAssistantFeature(createAssistantFeatureFn) {
 			if (!feature) throw new Error("拼拆引擎未就绪");
 			return feature.callTool(name, args, options);
 		},
-		getTabDocumentFile: (t = documentTab()) => getTabDocumentFile(t),
-		getAllOpenDocumentFiles,
+		getTabDocumentFile: (t = documentTab(), opts = null) => getTabDocumentFile(t, opts),
+		getAllOpenDocumentFiles: (opts = null) => getAllOpenDocumentFiles(opts),
 		downloadBytes: async (bytes, mime, name, signal) => {
 			if (!bytes?.byteLength) throw new Error("导出内容为空");
 			if (nativeHost) return await nativeHost.download(bytes, mime, name, signal);

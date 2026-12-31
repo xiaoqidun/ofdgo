@@ -3691,14 +3691,14 @@ func (r *Renderer) RenderPagesToOFDContext(ctx context.Context, contents []*Page
 	if err := r.compatibility.Validate(); err != nil {
 		return err
 	}
+	if r.reader == nil {
+		return fmt.Errorf("reader is nil")
+	}
 	if r.contentMode != ContentModeVector {
 		defer func() {
 			r.reader.exportTemplates = nil
 		}()
 		return r.renderRasterDocumentPagesContext(ctx, FormatOFD, pages, writer, r.OnExportProgress)
-	}
-	if r.reader == nil {
-		return fmt.Errorf("reader is nil")
 	}
 	doc, err := r.reader.docStructureContext(ctx)
 	if err != nil {

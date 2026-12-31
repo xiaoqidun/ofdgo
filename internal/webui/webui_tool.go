@@ -720,6 +720,7 @@ func (e *businessEngine) toolStitch(args []platformValue) (any, error) {
 				return nil, err
 			}
 		}
+		opts.AllowDecrypted = optionalBool(settings.Get("allowDecrypted"))
 		if pwdVal := settings.Get("outputPassword"); !isNilValue(pwdVal) {
 			outPwd, pErr := e.passwordBytesFromJS(pwdVal)
 			if pErr != nil {
@@ -853,6 +854,7 @@ func (e *businessEngine) toolExtract(args []platformValue) (any, error) {
 		opts.DPI = toolOptionalFloat(settings.Get("dpi"), 300)
 		opts.Quality = toolOptionalInt(settings.Get("quality"), 90)
 		opts.ColorMode = ofdgo.ImageColorMode(optionalString(settings.Get("colorMode")))
+		opts.AllowDecrypted = optionalBool(settings.Get("allowDecrypted"))
 		opts.DocumentIndex = toolOptionalInt(settings.Get("documentIndex"), 0)
 		if v := settings.Get("deduplicate"); v.Type() == platformTypeBoolean {
 			opts.Deduplicate = v.Bool()

@@ -551,6 +551,7 @@ type StitchOptions struct {
 	Quality         int
 	Compression     CompressionOptions
 	OutputPassword  []byte
+	AllowDecrypted  bool
 	Compatibility   CompatibilityOptions
 	OOXImport       OOXImportOptions
 	Runtime         *Runtime
@@ -636,6 +637,7 @@ type ImageExtractOptions struct {
 	ColorMode       ImageColorMode
 	Credentials     *Credentials
 	PasswordUTF8    bool
+	AllowDecrypted  bool
 	DocumentIndex   int
 	Compatibility   CompatibilityOptions
 	OOXImport       OOXImportOptions
@@ -6377,6 +6379,9 @@ func loadStitchItemImages(ctx context.Context, item StitchItem, dpi float64, opt
 	if err != nil {
 		return nil, err
 	}
+	if info.Encrypted && !options.AllowDecrypted && len(options.OutputPassword) == 0 {
+		return nil, ErrEncryptionPolicyRequired
+	}
 	indices, err := resolveItemPageIndices(item.Pages, item.PageRange, info.Pages)
 	if err != nil {
 		return nil, err
@@ -6849,7 +6854,7 @@ func stitchToDocument(ctx context.Context, images []image.Image, layout StitchLa
 			Format:         outFmt,
 			Compression:    options.Compression,
 			OutputPassword: options.OutputPassword,
-			AllowDecrypted: true,
+			AllowDecrypted: options.AllowDecrypted || len(options.OutputPassword) > 0,
 		}
 		if output == nil && options.PartOutput != nil {
 			part := StitchPartInfo{
@@ -7102,7 +7107,7 @@ func InspectImages(ctx context.Context, input *Input, options ImageInspectOption
 	if input == nil {
 		return nil, fmt.Errorf("missing input")
 	}
-	entries, _, err := collectEmbeddedImageEntries(ctx, input, options)
+	entries, _, err := collectEmbeddedImageEntries(ctx, input, options, true)
 	if err != nil {
 		return nil, err
 	}
@@ -7236,7 +7241,7 @@ func runExtractEmbeddedImages(ctx context.Context, input *Input, options ImageEx
 		Runtime:       options.Runtime,
 		ReaderOptions: options.ReaderOptions,
 	}
-	entries, inFmt, err := collectEmbeddedImageEntries(ctx, input, inspectOpts)
+	entries, inFmt, err := collectEmbeddedImageEntries(ctx, input, inspectOpts, options.AllowDecrypted)
 	if err != nil {
 		return ImageExtractReport{}, err
 	}
@@ -7462,6 +7467,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		if err != nil {
 			return ImageExtractReport{}, err
 		}
+		if info.Encrypted && !options.AllowDecrypted {
+			return ImageExtractReport{}, ErrEncryptionPolicyRequired
+		}
 		indices, err := resolveItemPageIndices(options.Pages, options.PageRange, info.Pages)
 		if err != nil {
 			return ImageExtractReport{}, err
@@ -7472,7 +7480,7 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 		}
 		defer cleanup()
 		var ofdBuf bytes.Buffer
-		if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: true}); err != nil {
+		if _, err := ed.WriteToWithOptions(ctx, &ofdBuf, WriteOptions{Format: FormatOFD, AllowDecrypted: options.AllowDecrypted || !info.Encrypted}); err != nil {
 			return ImageExtractReport{}, err
 		}
 		in, inErr := toolBytesInput(ofdBuf.Bytes())
@@ -7545,6 +7553,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 	if err != nil {
 		return ImageExtractReport{}, err
 	}
+	if probe.Encrypted && !options.AllowDecrypted {
+		return ImageExtractReport{}, ErrEncryptionPolicyRequired
+	}
 	indices, err := resolveItemPageIndices(options.Pages, options.PageRange, probe.Pages)
 	if err != nil {
 		return ImageExtractReport{}, err
@@ -7582,9 +7593,9 @@ func runExtractPageImages(ctx context.Context, input *Input, options ImageExtrac
 }
 
 // collectEmbeddedImageEntries 跨格式收集源文档内嵌的全部原始图片字节、格式、像素尺寸与页码引用
-// 入参: ctx 取消上下文, input 源输入, options 扫描选项
+// 入参: ctx 取消上下文, input 源输入, options 扫描选项, allowDecrypted 是否允许从加密源明文提取
 // 返回: []embeddedImageEntry 原始图像条目列表, string 源格式, error 错误
-func collectEmbeddedImageEntries(ctx context.Context, input *Input, options ImageInspectOptions) ([]embeddedImageEntry, string, error) {
+func collectEmbeddedImageEntries(ctx context.Context, input *Input, options ImageInspectOptions, allowDecrypted bool) ([]embeddedImageEntry, string, error) {
 	effRuntime, effCompat, password, decrypter, cleanupOpts, err := resolveToolExecutionOptions(options.Runtime, options.Compatibility, options.Credentials, options.ReaderOptions)
 	if err != nil {
 		return nil, "", err
@@ -7629,11 +7640,11 @@ func collectEmbeddedImageEntries(ctx context.Context, input *Input, options Imag
 	var raw []embeddedImageEntry
 	switch format {
 	case FormatOFD:
-		raw, err = collectOFDEmbeddedImages(ctx, input, options)
+		raw, err = collectOFDEmbeddedImages(ctx, input, options, allowDecrypted)
 	case FormatPDF:
-		raw, err = collectPDFEmbeddedImages(ctx, input, options, password)
+		raw, err = collectPDFEmbeddedImages(ctx, input, options, password, allowDecrypted)
 	case FormatDOCX, FormatXLSX, FormatPPTX, FormatXPS, FormatOXPS:
-		raw, err = collectZipPackageEmbeddedImages(ctx, input, format, options, password, decrypter)
+		raw, err = collectZipPackageEmbeddedImages(ctx, input, format, options, password, decrypter, allowDecrypted)
 	default:
 		return nil, format, fmt.Errorf("unsupported embedded image extraction format %q", format)
 	}
@@ -7946,9 +7957,9 @@ func collectOFDPageImageRefs(ctx context.Context, rd *Reader, doc *Document, pag
 }
 
 // collectOFDEmbeddedImages 收集OFD文档内声明的图片资源原始字节、尺寸与按页级作用域解析的引用映射，支持按DocumentIndex与页码筛选
-// 入参: ctx 取消上下文, input OFD输入, options 扫描选项
+// 入参: ctx 取消上下文, input OFD输入, options 扫描选项, allowDecrypted 是否允许从加密源明文提取
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
-func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions) ([]embeddedImageEntry, error) {
+func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, allowDecrypted bool) ([]embeddedImageEntry, error) {
 	if options.DocumentIndex < 0 {
 		return nil, fmt.Errorf("document index %d out of range", options.DocumentIndex)
 	}
@@ -7961,6 +7972,9 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 		return nil, err
 	}
 	defer rd.Close()
+	if rd.encryption != nil && !allowDecrypted {
+		return nil, ErrEncryptionPolicyRequired
+	}
 	doc, err := rd.docStructureContext(ctx)
 	if err != nil {
 		return nil, err
@@ -8093,9 +8107,9 @@ func collectOFDEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 }
 
 // collectPDFEmbeddedImages 遍历PDF各页面捕获全部绘制图像对象并优先以原编码(JPEG/JP2/JBIG2/JXL)无损抽出
-// 入参: ctx 取消上下文, input PDF输入, options 扫描选项, password 汇总解密口令
+// 入参: ctx 取消上下文, input PDF输入, options 扫描选项, password 汇总解密口令, allowDecrypted 是否允许从加密源明文提取
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
-func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, password []byte) ([]embeddedImageEntry, error) {
+func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageInspectOptions, password []byte, allowDecrypted bool) ([]embeddedImageEntry, error) {
 	pdfOpts := pdfgo.ReaderOptions{MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
 	if len(password) > 0 {
 		pdfOpts.Password = slices.Clone(password)
@@ -8107,6 +8121,9 @@ func collectPDFEmbeddedImages(ctx context.Context, input *Input, options ImageIn
 		return nil, wrapPDFOpenError(err, len(password) > 0)
 	}
 	defer rd.Close()
+	if rd.Encryption() != nil && !allowDecrypted {
+		return nil, ErrEncryptionPolicyRequired
+	}
 	var pages []*pdfgo.Page
 	if err := rd.WalkPages(ctx, func(_ int, pg *pdfgo.Page) error {
 		pages = append(pages, pg)
@@ -8293,9 +8310,9 @@ func isIgnoredZipEmbeddedImagePath(rawName string) bool {
 }
 
 // collectZipPackageEmbeddedImages 从Office(DOCX/XLSX/PPTX，含加密OLE2/CFBF)或XPS/OXPS包提取原始正文媒体图片
-// 入参: ctx 取消上下文, input 包输入源, format 包格式, options 扫描选项, password 汇总解密口令, decrypter 汇总证书解密器
+// 入参: ctx 取消上下文, input 包输入源, format 包格式, options 扫描选项, password 汇总解密口令, decrypter 汇总证书解密器, allowDecrypted 是否允许从加密源明文提取
 // 返回: []embeddedImageEntry 原始条目列表, error 读取错误
-func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format string, options ImageInspectOptions, password []byte, decrypter crypto.Decrypter) ([]embeddedImageEntry, error) {
+func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format string, options ImageInspectOptions, password []byte, decrypter crypto.Decrypter, allowDecrypted bool) ([]embeddedImageEntry, error) {
 	limit := toolEntryByteLimit(options.Runtime)
 	var out []embeddedImageEntry
 	appendMedia := func(partName, fallbackExt string, data []byte) error {
@@ -8353,6 +8370,9 @@ func collectZipPackageEmbeddedImages(ctx context.Context, input *Input, format s
 			return nil, wrapOOXOpenError(err, len(password) > 0 || decrypter != nil)
 		}
 		defer rd.Close()
+		if !allowDecrypted {
+			return nil, ErrEncryptionPolicyRequired
+		}
 		parts, err := rd.ListParts()
 		if err != nil {
 			return nil, err
